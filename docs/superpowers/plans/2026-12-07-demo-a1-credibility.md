@@ -1,0 +1,1137 @@
+# A1 demo 口径对齐与可验证证据 — 实施计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 让 demo 的自我描述与实跑配置完全一致（横幅不再硬编码）、把评审关心的硬指标打到终端、删除不可信产物，且**行为零变化**。
+
+**Architecture:** 呈现逻辑抽到一个单一职责的纯 Python 渲染器 `tools/demo_status_panel.py`（`stack` / `status` / `summary` 三个子命令，纯函数、无副作用、只用标准库），`scripts/demo.sh` 只负责调用它；渲染器有 pytest 单测并注册进 ctest。数据来源分两类：**配置事实**来自生效中的 pipeline JSON，**运行事实**来自 `/tmp/flow_topology.json`（monitor 聚合产物）。不改任何节点 C/C++、话题、消息布局、参数语义与 3D 前端。
+
+**Tech Stack:** Bash 3.2+（`scripts/demo.sh`）、Python 3.10+（仅标准库；测试用 pytest 9.x）、JSON 配置驱动管线、cJSON/monitor 产出的拓扑快照。
+
+## Global Constraints
+
+- 工作副本 `~/code/kunautodrive`；`~/code/FlowEngine` 是构建沙箱，**禁止改源码**（`SANDBOX-RULE.md`）。本计划的所有构建与运行都在 `~/code/kunautodrive` 内完成（其 `build/lib/` 已有 37 个节点插件 `.so`，demo 可直接起）。
+- 分支：`feat/demo-a1-credibility`（从 `main` 切出）；**不 push**，不直接落 main。
+- 不改任何 `modules/`、`src/`、`include/` 下的 C/C++ 源码；不改 `msg/`；不改 `tools/flowboard/**`；不改 `config/pipeline.json`（CI 与评估器共用默认）。
+- 新增 `config/pipeline_demo.json` 必须显式含 `"profile": "default"`（`ci/gates/topic_contract_check.py:169-175` 的 `infer_profile` 只对 `pipeline.json` / `pipeline_windows.json` 缺省为 default，其余缺省判为 experimental）。
+- 终端指标一律取 `/tmp/flow_topology.json`；**不得**自行派生拓扑未导出的量（如 TTC）。
+- `GT|SENSOR` 标签取自 pipeline 中 perception 的 `mode` 参数，**不是** `scene.source`（后者是前端渲染数据源开关，见 `monitor_node.c:1819-1821`）。
+- `bus p50` 取核心链 topic 的 `lat_us` 最大值；**不再**使用 `metrics.latency`（= fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，见 `fusion_node.cpp:659-663`）。
+- 提交规范（`CLAUDE.md`）：commit body 的文件数与行数必须与 `git show --stat` 完全一致；重构类改动同一 commit 内物理删除旧文件。
+- 运行需 `env -u LD_LIBRARY_PATH`（IDE 注入的旧 libstdc++ 会让二进制启动即报 version not found）。
+- python 测试注册方式沿用仓库既有约定：`CMakeLists.txt` 里 `add_test(NAME ... COMMAND ${Python3_EXECUTABLE} <script>)`。
+
+---
+
+## Task 0: 建分支 + 采集「改前行为基线」
+
+**Files:**
+- Create（不入库，仅本地留证）: `/tmp/a1_baseline/demo_evaluator_pre.json`、`/tmp/a1_baseline/topology_pre.json`
+
+**Interfaces:**
+- Consumes: 无
+- Produces: `/tmp/a1_baseline/` 下的改前行为基线，供 Task 9 做「行为零变化」对比。
+
+- [ ] **Step 1: 建分支**
+
+```bash
+cd ~/code/kunautodrive
+git checkout -b feat/demo-a1-credibility main
+git status -sb
+```
+
+Expected: `## feat/demo-a1-credibility...main`（无 upstream，符合预期）。
+
+- [ ] **Step 2: 确认节点插件已构建（demo 能否启动的前置）**
+
+```bash
+cd ~/code/kunautodrive
+ls build/lib/*.so | wc -l
+ls build/lib/libflowsim_node.so build/lib/libperception_node.so build/lib/libcontrol_node.so
+```
+
+Expected: 第一行 ≥ 30；第二行列出三个关键插件。若缺失，执行（仓库 handoff §6 的标准构建法）：
+
+```bash
+cd ~/code/kunautodrive
+cmake -B build/modules/adas_nodes -S modules/adas_nodes -DFLOWENGINE_BUILD="$PWD/build"
+cmake --build build/modules/adas_nodes -j"$(nproc)"
+```
+
+- [ ] **Step 3: 采集改前行为基线（demo_evaluator 45s）**
+
+```bash
+mkdir -p /tmp/a1_baseline
+cd ~/code/kunautodrive
+python3 ci/evaluators/demo_evaluator.py --duration 45 --interval 0.5 \
+  --json-out /tmp/a1_baseline/demo_evaluator_pre.json 2>&1 | tail -30
+```
+
+Expected: 评估器输出 PASS/WARN 汇总，并写出 `/tmp/a1_baseline/demo_evaluator_pre.json`。
+
+- [ ] **Step 4: 留存改前拓扑快照（用于字段核对与渲染单测）**
+
+```bash
+cp /tmp/flow_topology.json /tmp/a1_baseline/topology_pre.json
+python3 -c "import json;d=json.load(open('/tmp/a1_baseline/topology_pre.json'));print(sorted(d.get('metrics',{}).keys()))"
+```
+
+Expected: 打印 metrics 键列表，含 `scene` / `behavior` / `planning_debug` / `control_debug` / `topics` / `bus` / `odd` / `tor` / `degrade` / `safety_evidence`。
+
+---
+
+## Task 1: 新增 `config/pipeline_demo.json`（A3 高阶档落点）
+
+**Files:**
+- Create: `config/pipeline_demo.json`
+
+**Interfaces:**
+- Consumes: `config/pipeline.json`（内容源）
+- Produces: `config/pipeline_demo.json` —— 顶层含 `"profile": "default"`，多一个 `_comment_demo` 键；`processes[]` 与 `pipeline.json` 逐字段等价。
+
+- [ ] **Step 1: 生成新配置文件**
+
+```bash
+cd ~/code/kunautodrive
+python3 - <<'PY'
+import json, collections
+cfg = json.load(open("config/pipeline.json"), object_pairs_hook=collections.OrderedDict)
+out = collections.OrderedDict()
+out["_comment_demo"] = (
+    "demo 专用档：A1 阶段与 pipeline.json 行为等价（仅多一个 _comment_demo 键）；"
+    "A3 高阶档（sensor 真点云 / LTV MPC / 动态物理）只改本文件，不动 pipeline.json（CI 与评估器共用）。"
+)
+for k, v in cfg.items():
+    if k.startswith("_comment") or k == "_governance":
+        continue
+    out[k] = v
+out["_governance"] = cfg.get("_governance", "")
+json.dump(out, open("config/pipeline_demo.json", "w"), indent=2, ensure_ascii=False)
+open("config/pipeline_demo.json", "a").write("\n")
+PY
+head -6 config/pipeline_demo.json
+```
+
+Expected: 首键为 `_comment_demo`，随后 `log_file` / `log_level` / ...，文件内含 `"profile": "default"`。
+
+- [ ] **Step 2: 验证语义等价（忽略 `_comment*` / `_governance`）**
+
+```bash
+cd ~/code/kunautodrive
+python3 - <<'PY'
+import json
+def strip(d):
+    return {k: v for k, v in d.items() if not k.startswith("_")}
+a = strip(json.load(open("config/pipeline.json")))
+b = strip(json.load(open("config/pipeline_demo.json")))
+assert a == b, "pipeline_demo.json 与 pipeline.json 不等价"
+assert b.get("profile") == "default", b.get("profile")
+print("OK: 语义等价, profile=default")
+PY
+```
+
+Expected: `OK: 语义等价, profile=default`（断言失败必须先修配置再继续）。
+
+- [ ] **Step 3: 跑三个会自动纳管新配置的闸门**
+
+```bash
+cd ~/code/kunautodrive
+python3 ci/gates/topic_contract_check.py
+python3 ci/gates/sensor_wiring_check.py
+python3 ci/gates/model_takeover_boundary_check.py
+```
+
+Expected: 三条都 OK；`topic-contract-gate OK (N config(s))` 的 N 比改前 +1。
+
+- [ ] **Step 4: 提交**
+
+```bash
+cd ~/code/kunautodrive
+git add config/pipeline_demo.json
+git commit -m "feat(config): add pipeline_demo.json — demo 专用档（A1 与 pipeline.json 等价）"
+git show --stat HEAD | tail -3
+```
+
+---
+
+## Task 2: `scripts/demo.sh` 默认改读 demo 档
+
+**Files:**
+- Modify: `scripts/demo.sh:209`、`scripts/demo.sh:246`
+
+**Interfaces:**
+- Consumes: `config/pipeline_demo.json`（Task 1）
+- Produces: demo 默认使用 demo 档；`FLOW_PIPELINE` 仍可覆盖；`--manual` 仍用 `pipeline_manual.json`。
+
+- [ ] **Step 1: 改默认配置路径**
+
+`scripts/demo.sh:209`：
+
+```bash
+PIPELINE="${FLOW_PIPELINE:-$ROOT/config/pipeline.json}"
+```
+
+改为：
+
+```bash
+# 默认用 demo 专用档（A3 高阶档落点）；FLOW_PIPELINE 仍可覆盖。
+PIPELINE="${FLOW_PIPELINE:-$ROOT/config/pipeline_demo.json}"
+```
+
+`scripts/demo.sh:246`：
+
+```bash
+  PIPELINE_ORIG="${FLOW_PIPELINE:-$ROOT/config/pipeline.json}"
+```
+
+改为：
+
+```bash
+  PIPELINE_ORIG="${FLOW_PIPELINE:-$ROOT/config/pipeline_demo.json}"
+```
+
+- [ ] **Step 2: 确认 `--manual` 分支未被牵连**
+
+```bash
+cd ~/code/kunautodrive
+grep -n "pipeline_manual.json\|pipeline_demo.json\|config/pipeline.json" scripts/demo.sh
+```
+
+Expected: `pipeline_manual.json` 出现在 235/242 行（`--manual` 分支），`pipeline_demo.json` 出现在 209/246 行；**不应**再有指向 `config/pipeline.json` 的默认值。
+
+- [ ] **Step 3: 跑一次 demo 验证可启动可停（在本工作副本内跑）**
+
+```bash
+cd ~/code/kunautodrive
+env -u LD_LIBRARY_PATH timeout 240 bash scripts/demo.sh 20 --no-browser 2>&1 | tail -25
+```
+
+Expected: 正常起停，出现 `Pipeline Summary` 与 `Cleanup`。若缺插件，回到 Task 0 Step 2 构建。
+
+- [ ] **Step 4: 提交**
+
+```bash
+cd ~/code/kunautodrive
+git add scripts/demo.sh
+git commit -m "feat(demo): default pipeline -> config/pipeline_demo.json"
+git show --stat HEAD | tail -3
+```
+
+---
+
+## Task 3: 新增渲染器 `tools/demo_status_panel.py` + 单测
+
+**Files:**
+- Create: `tools/demo_status_panel.py`
+- Create: `tests/test_demo_status_panel.py`
+- Modify: `CMakeLists.txt`（注册 ctest）
+
+**Interfaces:**
+- Consumes: pipeline JSON（`stack`）、`/tmp/flow_topology.json`（`status`）
+- Produces: 命令行接口 `python3 tools/demo_status_panel.py stack <pipeline.json>` 与 `... status <topology.json> <perc_src> [width]`，两者输出都以换行结尾、失败时退出码非 0 且 stderr 有原因。可被 `scripts/demo.sh` 与 pytest 直接调用。
+
+- [ ] **Step 1: 写失败的测试**
+
+Create `tests/test_demo_status_panel.py`：
+
+```python
+#!/usr/bin/env python3
+"""demo_status_panel 的渲染契约测试。
+
+守三件容易被改坏的事：
+  1. 横幅/栈行必须**按配置生成**（感知源、物理模型、MPC 开关都从 pipeline 读），
+     不许回退成硬编码文案；
+  2. 状态行的总线延迟必须取核心链 topic 的 lat_us，**不能**用 metrics.latency
+     （那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，会显示成"零延迟"）；
+  3. 窄终端必须按固定顺序丢可选尾部字段，且缺字段时显示 "--" 而不是抛异常。
+
+运行：python3 -m pytest tests/test_demo_status_panel.py -v
+或：  python3 tests/test_demo_status_panel.py
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import pathlib
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location(
+    "demo_status_panel", ROOT / "tools" / "demo_status_panel.py")
+panel = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(panel)
+
+
+def _pipeline(perc_mode="ground_truth", ltv=0, physics="kinematic", radar=0):
+    def params(d):
+        return json.dumps(d)
+    return {
+        "processes": [
+            {"name": "flowsim", "params": params({"physics_model": physics})},
+            {"name": "perception", "params": params({"mode": perc_mode})},
+            {"name": "control", "params": params({"ltv_mpc_enable": ltv})},
+            {"name": "sensor_model", "params": params({"enable_radar": radar})},
+        ]
+    }
+
+
+def _topology(latency_avg=0, core_lat=(191, 250, 20, 57)):
+    topics = [
+        {"topic": "vehicle/state", "lat_us": core_lat[0], "freq": 59.0, "subs": 22},
+        {"topic": "perception/obstacles", "lat_us": core_lat[1], "freq": 19.9, "subs": 19},
+        {"topic": "planning/trajectory", "lat_us": core_lat[2], "freq": 20.8, "subs": 11},
+        {"topic": "control/cmd", "lat_us": core_lat[3], "freq": 20.7, "subs": 9},
+        {"topic": "sensor/gps", "lat_us": 0, "freq": 0, "subs": 3},
+    ]
+    return {
+        "metrics": {
+            "latency": {"avg_us": latency_avg},
+            "bus": {"published": 100, "delivered": 200, "dropped": 0},
+            "vehicle": {"speed": 12.34},
+            "behavior": {"state": "CRUISE", "committed_lane": 1, "best_gap": 9.5},
+            "planning_debug": {"active_scenario": "LaneFollowScenario", "n_wp": 19,
+                               "command_speed": 9.0},
+            "control_debug": {"mode": "ACCEL", "mpc_used": False, "lat_error": 0.01},
+            "odd": {"in_odd": True},
+            "tor": {"state": "ACTIVE"},
+            "degrade": {"level": 0},
+            "scene": {"perceived": [{}] * 50, "perception_entities": [{}] * 48,
+                      "predictions": [], "entities": [{}] * 40},
+            "topics": topics,
+        }
+    }
+
+
+def test_stack_reflects_perception_mode():
+    out = panel.render_stack(_pipeline(perc_mode="sensor"))
+    assert "sensor(DBSCAN)" in out
+    assert "GT(v/state)" not in out
+
+
+def test_stack_reflects_ground_truth_mode():
+    out = panel.render_stack(_pipeline(perc_mode="ground_truth"))
+    assert "GT(v/state)" in out
+
+
+def test_stack_reflects_mpc_switch():
+    assert "LTV-MPC" not in panel.render_stack(_pipeline(ltv=0))
+    assert "LTV-MPC" in panel.render_stack(_pipeline(ltv=1))
+
+
+def test_stack_reflects_physics_model():
+    assert "kinematic" in panel.render_stack(_pipeline(physics="kinematic"))
+    assert "dynamic" in panel.render_stack(_pipeline(physics="dynamic"))
+
+
+def test_stack_lines_have_fixed_inner_width():
+    for line in panel.render_stack(_pipeline()).splitlines():
+        assert len(line) == 64, f"栈行内宽不一致: {len(line)}"
+
+
+def test_status_uses_core_topic_latency_not_fusion_latency():
+    out = panel.render_status(_topology(latency_avg=0), "GT", 200)
+    assert "bus p50 250us" in out
+    assert "lat=0" not in out
+
+
+def test_status_shows_perception_source_and_counts():
+    out = panel.render_status(_topology(), "SENSOR", 200)
+    assert "perc 50 SENSOR" in out
+    assert "trk 48" in out
+    assert "pred 0" in out
+
+
+def test_status_drops_optional_tail_when_narrow():
+    wide = panel.render_status(_topology(), "GT", 400)
+    narrow = panel.render_status(_topology(), "GT", 70)
+    assert "bus p50" in wide
+    assert "bus p50" not in narrow
+    assert "v 12.3m/s" in narrow
+
+
+def test_status_handles_missing_fields_without_raising():
+    out = panel.render_status({"metrics": {}}, "GT", 200)
+    assert "--" in out
+    assert out.strip()
+
+
+def test_status_reports_mpc_runtime_flag():
+    topo = _topology()
+    topo["metrics"]["control_debug"]["mpc_used"] = True
+    assert "mpc=on" in panel.render_status(topo, "GT", 200)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+```bash
+cd ~/code/kunautodrive
+python3 -m pytest tests/test_demo_status_panel.py -v 2>&1 | tail -15
+```
+
+Expected: FAIL（`FileNotFoundError` / `No module named demo_status_panel`），因为 `tools/demo_status_panel.py` 还不存在。
+
+- [ ] **Step 3: 写最小实现**
+
+Create `tools/demo_status_panel.py`：
+
+```python
+#!/usr/bin/env python3
+"""demo_status_panel — demo 终端呈现渲染器（纯函数，无副作用）。
+
+demo.sh 只负责取数与清屏，**所有**"给人看的文案"都在这里渲染，好处：
+  1. 横幅/状态行/摘要的字段来源可单测（tests/test_demo_status_panel.py）；
+  2. 口径只在一处定义，不会出现"横幅说 MPC 开了、控制日志说没开"。
+
+三个子命令：
+  stack   <pipeline.json>                     → 两行栈行（内宽固定 62 列）
+  status  <topology.json> <perc_src> [width]  → 一行实时状态
+  summary <topology.json> <perc_src>          → 收尾证据块
+
+口径铁律（改代码前先读）：
+  * 感知源标签来自 pipeline 里 perception 的 `mode` 参数，**不是** 拓扑里的
+    `scene.source`——后者是前端渲染数据源开关（monitor_node.c:1819-1821），
+    默认恒为 ground_truth，与感知是否走真点云无关。
+  * 总线延迟取核心链 topic 的 `topics[].lat_us` 最大值；`metrics.latency` 是
+    fusion 的 GPS 路径延迟（fusion_node.cpp:659-663，无 GPS 样本时恒 0），
+    拿它当总线延迟会把"没有 GPS 样本"显示成"零延迟"。
+  * 拓扑未导出的量（如 TTC）不派生、不显示，宁可少一个字段也不给假数。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+CORE_TOPICS = ("vehicle/state", "perception/obstacles", "planning/trajectory", "control/cmd")
+STACK_INNER_WIDTH = 62
+
+
+# ── 小工具 ──────────────────────────────────────────────────
+
+def _params(cfg, name):
+    for p in cfg.get("processes") or []:
+        if p.get("name") == name:
+            raw = p.get("params")
+            if not raw:
+                return {}
+            try:
+                return json.loads(raw)
+            except (TypeError, ValueError):
+                return {}
+    return {}
+
+
+def _num(value, nd=1, dash="--"):
+    try:
+        return f"{float(value):.{nd}f}"
+    except (TypeError, ValueError):
+        return dash
+
+
+def _get(dct, key, dash="--"):
+    value = (dct or {}).get(key)
+    return dash if value is None else value
+
+
+# ── stack：按生效配置生成栈行 ───────────────────────────────
+
+def render_stack(cfg):
+    """返回两行栈行文本（不含上下边框），每行内宽恰好 STACK_INNER_WIDTH。"""
+    flow = _params(cfg, "flowsim")
+    perc = _params(cfg, "perception")
+    ctl = _params(cfg, "control")
+    sens = _params(cfg, "sensor_model")
+
+    physics = str(flow.get("physics_model", "kinematic"))
+    perc_label = "sensor(DBSCAN)" if str(perc.get("mode", "ground_truth")) == "sensor" \
+        else "GT(v/state)"
+    mpc_flag = ctl.get("ltv_mpc_enable", 0)
+    mpc_on = str(mpc_flag).lower() in ("1", "true", "yes")
+    ctl_label = "LTV-MPC" if mpc_on else "PID+PD"
+    radar = "on" if str(sens.get("enable_radar", 0)).lower() in ("1", "true", "yes") else "off"
+
+    row1 = (f"  {physics:<14}{perc_label:<14}{'FSM':<11}"
+            f"{'Frenet/ST':<13}{ctl_label:<10}")
+    row2 = (f"  MPC: {'on' if mpc_on else 'off'} (ltv_mpc_enable={mpc_flag})  "
+            f"雷达: {radar}  物理: {physics}")
+    return "\n".join([row1[:STACK_INNER_WIDTH].ljust(STACK_INNER_WIDTH),
+                      row2[:STACK_INNER_WIDTH].ljust(STACK_INNER_WIDTH)])
+
+
+# ── status：一行实时状态 ────────────────────────────────────
+
+def render_status(topology, perc_src, width=120):
+    """把拓扑快照渲染成一行状态；宽度不足时按 bus → 安全 → gap 顺序丢尾部。"""
+    metrics = topology.get("metrics") or {}
+    veh = metrics.get("vehicle") or {}
+    beh = metrics.get("behavior") or {}
+    plan = metrics.get("planning_debug") or {}
+    ctl = metrics.get("control_debug") or {}
+    scene = metrics.get("scene") or {}
+    odd = metrics.get("odd") or {}
+    tor = metrics.get("tor") or {}
+    deg = metrics.get("degrade") or {}
+    bus = metrics.get("bus") or {}
+
+    core = [
+        f"v {_num(veh.get('speed'))}m/s",
+        f"beh {_get(beh, 'state')} L{_get(beh, 'committed_lane')}",
+        f"perc {len(scene.get('perceived') or [])} {perc_src}",
+        f"trk {len(scene.get('perception_entities') or [])}",
+        f"pred {len(scene.get('predictions') or [])}",
+        f"plan {_get(plan, 'active_scenario')}/{_get(plan, 'n_wp')}wp"
+        f" v*{_num(plan.get('command_speed'))}",
+        f"ctl {_get(ctl, 'mode')} mpc={'on' if ctl.get('mpc_used') else 'off'}"
+        f" cte={_num(ctl.get('lat_error'), 2)}",
+    ]
+    opt_gap = [f"gap {_num(beh.get('best_gap'))}"]
+    opt_safety = [f"odd {'IN' if odd.get('in_odd') else 'OUT'}",
+                  f"tor {_get(tor, 'state')}",
+                  f"deg{_get(deg, 'level')}"]
+    lats = [t.get("lat_us") for t in (metrics.get("topics") or [])
+            if t.get("topic") in CORE_TOPICS and isinstance(t.get("lat_us"), (int, float))]
+    bus_p50 = int(max(lats)) if lats else None
+    opt_bus = [f"bus p50 {bus_p50}us" if bus_p50 is not None else "bus p50 --",
+               f"drop {_get(bus, 'dropped')}"]
+
+    groups = [core,
+              core + opt_gap,
+              core + opt_gap + opt_safety,
+              core + opt_gap + opt_safety + opt_bus]
+    out = ""
+    for group in groups:
+        out = " | ".join(group)
+        if len(out) <= width:
+            break
+    return out
+
+
+# ── CLI ─────────────────────────────────────────────────────
+
+def _main(argv):
+    if len(argv) < 3:
+        print(__doc__, file=sys.stderr)
+        return 2
+    cmd, path = argv[1], argv[2]
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        print(f"demo_status_panel: 无法读取 {path}: {exc}", file=sys.stderr)
+        return 1
+    if cmd == "stack":
+        print(render_stack(data))
+        return 0
+    if cmd == "status":
+        perc_src = argv[3] if len(argv) > 3 else "--"
+        width = int(argv[4]) if len(argv) > 4 and argv[4].isdigit() else 120
+        print(render_status(data, perc_src, width))
+        return 0
+    print(f"demo_status_panel: 未知子命令 {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv))
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+```bash
+cd ~/code/kunautodrive
+python3 -m pytest tests/test_demo_status_panel.py -v 2>&1 | tail -20
+```
+
+Expected: 全部 PASS（11 个用例）。
+
+- [ ] **Step 5: 注册 ctest（沿用仓库既有约定）**
+
+在 `CMakeLists.txt` 里紧跟现有 python 测试注册（搜 `add_test(NAME monitor_http_integrity`，约 1581 行）之后追加：
+
+```cmake
+add_test(NAME demo_status_panel
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_demo_status_panel.py)
+set_tests_properties(demo_status_panel PROPERTIES TIMEOUT 60)
+```
+
+- [ ] **Step 6: 重新 configure 并确认 ctest 收得到**
+
+```bash
+cd ~/code/kunautodrive
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release > /dev/null && \
+  ctest --test-dir build --output-on-failure -R demo_status_panel
+```
+
+Expected: `1/1 Test #...: demo_status_panel ... Passed`。
+
+- [ ] **Step 7: 提交**
+
+```bash
+cd ~/code/kunautodrive
+git add tools/demo_status_panel.py tests/test_demo_status_panel.py CMakeLists.txt
+git commit -m "feat(tools): add demo_status_panel renderer with pytest coverage"
+git show --stat HEAD | tail -5
+```
+
+---
+
+## Task 4: `scripts/demo.sh` 接入渲染器（横幅 + 状态栏）
+
+**Files:**
+- Modify: `scripts/demo.sh:680-683`（栈行区）、`scripts/demo.sh:735-750`（状态行区）
+
+**Interfaces:**
+- Consumes: `tools/demo_status_panel.py`（Task 3）、`$PIPELINE`、`$JSON_FILE`
+- Produces: 横幅按配置生成；状态行按拓扑生成。
+
+- [ ] **Step 1: 替换栈行区**
+
+把 `scripts/demo.sh:680-684` 的
+
+```bash
+echo "  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ┐"
+echo "  │  dynamics      DBSCAN        SM        Frenet       PID      │"
+echo "  └──────────────────────────────────────────────────────────────┘"
+echo ""
+```
+
+替换为：
+
+```bash
+# ── 栈行：按生效配置生成，不硬编码 ──────────────────────────
+# 口径铁律：横幅必须与实跑一致。物理/感知/控制标签一律从 pipeline JSON 读；
+# MPC 开关读 ltv_mpc_enable（control_node.cpp:1577 的真键，mpc_horizon 是死配置）。
+# 感知源标签给状态栏复用：GT（ground_truth 直读 vehicle/state）或 SENSOR（真点云）。
+PERC_SRC="$(python3 "$ROOT/tools/demo_status_panel.py" stack "$PIPELINE" >/dev/null 2>&1 \
+  && python3 - "$PIPELINE" <<'PY' 2>/dev/null
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(1)
+for p in cfg.get("processes") or []:
+    if p.get("name") == "perception":
+        raw = p.get("params") or "{}"
+        try:
+            mode = str(json.loads(raw).get("mode", "ground_truth"))
+        except ValueError:
+            mode = "ground_truth"
+        print("SENSOR" if mode == "sensor" else "GT")
+        break
+else:
+    print("GT")
+PY
+)" || true
+[ -n "$PERC_SRC" ] || PERC_SRC="GT"
+TERM_COLS="$(tput cols 2>/dev/null || echo "${COLUMNS:-120}")"
+case "$TERM_COLS" in ''|*[!0-9]*) TERM_COLS=120 ;; esac
+
+STACK_LINES="$(python3 "$ROOT/tools/demo_status_panel.py" stack "$PIPELINE" 2>/dev/null || true)"
+echo "  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ┐"
+if [ -n "$STACK_LINES" ]; then
+  printf '%s\n' "$STACK_LINES"
+else
+  echo "  │  (pipeline 读取失败，回退静态文案)                          │"
+fi
+echo "  └──────────────────────────────────────────────────────────────┘"
+echo ""
+```
+
+- [ ] **Step 2: 替换状态行区**
+
+把 `scripts/demo.sh:735-750` 的
+
+```bash
+  if [ -f "$JSON_FILE" ]; then
+    STATS=$(python3 -c "
+import json
+with open('$JSON_FILE') as f:
+    d=json.load(f)
+m=d.get('metrics',{})
+b=m.get('bus',{})
+l=m.get('latency',{})
+v=m.get('vehicle',{})
+beh=m.get('behavior',{})
+state=beh.get('state','?')
+lane=beh.get('committed_lane',-1)
+print(f\"pub={b.get('published',0)} del={b.get('delivered',0)} lat={l.get('avg_us',0)}us speed={v.get('speed',0):.1f}m/s beh={state} lane={lane}\")
+" 2>/dev/null)
+    printf "\r  ⏱ %3ds  |  %s  " "$ELAPSED" "$STATS"
+  else
+    printf "\r  ⏱ %3ds  |  waiting for data..." "$ELAPSED"
+  fi
+```
+
+替换为：
+
+```bash
+  if [ -f "$JSON_FILE" ]; then
+    # 总线延迟由渲染器从核心链 topic 的 lat_us 取，不再用 metrics.latency
+    # （那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，会显示成"零延迟"）。
+    STATS=$(python3 "$ROOT/tools/demo_status_panel.py" status "$JSON_FILE" "$PERC_SRC" "$TERM_COLS" 2>/dev/null || true)
+    [ -n "$STATS" ] || STATS="waiting for data..."
+    printf "\r  ⏱ %3ds  |  %s  " "$ELAPSED" "$STATS"
+  else
+    printf "\r  ⏱ %3ds  |  waiting for data..." "$ELAPSED"
+  fi
+```
+
+- [ ] **Step 3: 离线验证渲染器输出（不启动 demo）**
+
+```bash
+cd ~/code/kunautodrive
+python3 tools/demo_status_panel.py stack config/pipeline_demo.json
+python3 tools/demo_status_panel.py status /tmp/a1_baseline/topology_pre.json GT 200
+python3 tools/demo_status_panel.py status /tmp/a1_baseline/topology_pre.json GT 70
+```
+
+Expected: 第一条输出两行栈行（`kinematic` / `GT(v/state)` / `PID+PD` / `MPC: off`）；第二条含 `perc 50 GT`、`trk 48`、`bus p50 <非零>us`；第三条不含 `bus p50`（窄屏降级）。
+
+- [ ] **Step 4: 跑 demo 看横幅与状态栏**
+
+```bash
+cd ~/code/kunautodrive
+env -u LD_LIBRARY_PATH timeout 240 bash scripts/demo.sh 25 --no-browser 2>&1 | grep -E "FlowSim ─→|⏱" | tail -8
+```
+
+Expected: 栈行显示 `kinematic / GT(v/state) / FSM / Frenet/ST / PID+PD` 与 `MPC: off (ltv_mpc_enable=0)`；状态行含 `perc N GT`、`trk N`、`mpc=off`、`bus p50 ...us`。
+
+- [ ] **Step 5: 提交**
+
+```bash
+cd ~/code/kunautodrive
+git add scripts/demo.sh
+git commit -m "feat(demo): render stack banner and status line via demo_status_panel"
+git show --stat HEAD | tail -3
+```
+
+---
+
+## Task 5: 收尾证据块（summary 子命令）
+
+**Files:**
+- Modify: `tools/demo_status_panel.py`（新增 `render_summary` + `summary` 子命令）
+- Modify: `tests/test_demo_status_panel.py`（新增 summary 用例）
+- Modify: `scripts/demo.sh:765-800`（Summary 段改为调用渲染器）
+
+**Interfaces:**
+- Consumes: `/tmp/flow_topology.json`、`$PERC_SRC`
+- Produces: `python3 tools/demo_status_panel.py summary <topology.json> <perc_src>`，输出九段摘要（仿真/定位/感知/行为/规划/控制/安全/车流/总线）。
+
+- [ ] **Step 1: 写失败的测试（追加到 `tests/test_demo_status_panel.py`）**
+
+```python
+def test_summary_has_all_sections():
+    out = panel.render_summary(_topology(), "GT")
+    for section in ("Simulation", "Fusion", "Perception", "Behavior",
+                    "Planning", "Control", "Safety", "Traffic", "Bus"):
+        assert section in out, section
+
+
+def test_summary_lists_zero_frequency_topics_without_judgement():
+    out = panel.render_summary(_topology(), "GT")
+    assert "sensor/gps" in out
+    assert "零频" in out
+
+
+def test_summary_handles_missing_metrics():
+    out = panel.render_summary({"metrics": {}}, "GT")
+    assert "Simulation" in out
+    assert "?" in out or "--" in out
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+```bash
+cd ~/code/kunautodrive
+python3 -m pytest tests/test_demo_status_panel.py -v 2>&1 | tail -12
+```
+
+Expected: FAIL（`AttributeError: module 'demo_status_panel' has no attribute 'render_summary'`）。
+
+- [ ] **Step 3: 实现 `render_summary`**
+
+在 `tools/demo_status_panel.py` 的 `# ── CLI ──` 段之前插入：
+
+```python
+# ── summary：收尾证据块 ────────────────────────────────────
+
+def render_summary(topology, perc_src):
+    """九段收尾摘要：评审关心什么就给什么，不派生拓扑没有的量。"""
+    metrics = topology.get("metrics") or {}
+    veh = metrics.get("vehicle") or {}
+    loc = metrics.get("localization") or {}
+    plan = metrics.get("planning_debug") or {}
+    ctl = metrics.get("control_debug") or {}
+    beh = metrics.get("behavior") or {}
+    bev = metrics.get("bev") or {}
+    scene_all = metrics.get("scene") or {}
+    ego = scene_all.get("ego") or {}
+    odd = metrics.get("odd") or {}
+    tor = metrics.get("tor") or {}
+    deg = metrics.get("degrade") or {}
+    safe = metrics.get("safety_evidence") or {}
+    bus = metrics.get("bus") or {}
+    density = scene_all.get("traffic_density") or {}
+    npc = scene_all.get("npc") or {}
+
+    reasons = loc.get("loc_reasons")
+    loc_reasons = f", reasons={reasons}" if reasons else ""
+    zero_freq = [t.get("topic") for t in (metrics.get("topics") or [])
+                 if t.get("freq") == 0 and (t.get("subs") or 0) > 0]
+
+    lines = [
+        f"  Simulation : {_num(veh.get('speed', ego.get('speed')))} m/s, "
+        f"x={_num(ego.get('x', plan.get('ego_x')), 0)}m z={_num(ego.get('z'), 1)}m "
+        f"pitch={_num(ego.get('pitch'), 3)}rad roll={_num(ego.get('roll'), 3)}rad",
+        f"  Fusion     : {_get(loc, 'loc_mode')} "
+        f"(innovation {_num(loc.get('innovation'), 2)}, "
+        f"{'trustworthy' if loc.get('loc_trustworthy') else 'degraded'}{loc_reasons})",
+        f"  Perception : source={perc_src} "
+        f"raw={len(scene_all.get('perceived') or [])} "
+        f"tracks={len(scene_all.get('perception_entities') or [])} "
+        f"predictions={len(scene_all.get('predictions') or [])} "
+        f"(bev shadow {_get(bev, 'count')})",
+        f"  Behavior   : {_get(beh, 'state')}, lane {_get(beh, 'committed_lane')}, "
+        f"obs {_get(beh, 'obs_count', 0)}, transitions {len(beh.get('history') or [])}",
+        f"  Planning   : {_get(plan, 'seq', 0)} cycles, "
+        f"{_get(plan, 'active_scenario')}/{_get(plan, 'active_stage')}, "
+        f"v*={_num(plan.get('command_speed'))}m/s, {_get(plan, 'n_wp', 0)} wp, "
+        f"d={_num(plan.get('ego_d'), 2)}m, swept_hits={_get(plan, 'traj_swept_hits', 0)}",
+        f"  Control    : {_get(ctl, 'seq', 0)} cycles, {_get(ctl, 'mode')}, "
+        f"mpc={'on' if ctl.get('mpc_used') else 'off'}, "
+        f"lat_err={_num(ctl.get('lat_error'), 2)}m, steer={_num(ctl.get('steer'), 3)}, "
+        f"throttle={_num(ctl.get('throttle'), 2)}",
+        f"  Safety     : degrade L{_get(deg, 'level', 0)} ({_get(deg, 'reason_name')}), "
+        f"odd={'IN' if odd.get('in_odd') else 'OUT'}, tor={_get(tor, 'state')}, "
+        f"fault={_get(safe.get('fault') or {}, 'id')}",
+        f"  Traffic    : entities={len(scene_all.get('entities') or [])} (含 ego/设施), "
+        f"spawned={_get(density, 'spawned', 0)}, "
+        f"npc_route_spawned={_get(density, 'npc_route_spawned', 0)}, "
+        f"lane_changes_completed={_get(npc, 'lane_changes_completed', 0)}",
+        f"  Bus        : pub={_get(bus, 'published', 0)} del={_get(bus, 'delivered', 0)} "
+        f"drop={_get(bus, 'dropped', 0)}"
+        + (f", 零频(有订阅, 原样列出): {', '.join(zero_freq)}" if zero_freq else ""),
+    ]
+    return "\n".join(lines)
+```
+
+并在 `_main` 的 `if cmd == "status":` 之后插入：
+
+```python
+    if cmd == "summary":
+        perc_src = argv[3] if len(argv) > 3 else "--"
+        print(render_summary(data, perc_src))
+        return 0
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+```bash
+cd ~/code/kunautodrive
+python3 -m pytest tests/test_demo_status_panel.py -v 2>&1 | tail -12
+```
+
+Expected: 全部 PASS（14 个用例）。
+
+- [ ] **Step 5: 替换 demo.sh 的 Summary 段**
+
+把 `scripts/demo.sh:765-800` 的 python heredoc 整段（从 `python3 - "$JSON_FILE" <<'PY' || true` 到该段的 `PY` 行）替换为：
+
+```bash
+python3 "$ROOT/tools/demo_status_panel.py" summary "$JSON_FILE" "$PERC_SRC" || true
+```
+
+（保留其后的 `echo ""`、`Logs` / `Dashboard` / `Topology` 三行不动。）
+
+- [ ] **Step 6: 离线验证 + 跑 demo**
+
+```bash
+cd ~/code/kunautodrive
+python3 tools/demo_status_panel.py summary /tmp/a1_baseline/topology_pre.json GT
+env -u LD_LIBRARY_PATH timeout 240 bash scripts/demo.sh 25 --no-browser 2>&1 | sed -n '/Pipeline Summary/,/CI Status/p'
+```
+
+Expected: 离线输出九段齐全、含 `零频(有订阅, 原样列出): sensor/gps`；demo 收尾同样输出九段，且 `Control` 段 `mpc=off`、`Perception` 段 `source=GT`。
+
+- [ ] **Step 7: 提交**
+
+```bash
+cd ~/code/kunautodrive
+git add tools/demo_status_panel.py tests/test_demo_status_panel.py scripts/demo.sh
+git commit -m "feat(demo): render reviewer-oriented teardown summary via demo_status_panel"
+git show --stat HEAD | tail -5
+```
+
+---
+
+## Task 6: 删除硬编码 benchmark 脚本与报告
+
+**Files:**
+- Delete: `tools/run_flowengine_3d_grand_benchmark.py`
+- Delete: `runs/flowengine_3d_grand_benchmark_report.json`
+
+**Interfaces:**
+- Consumes: 无
+- Produces: 仓库中不再存在「硬编码成绩单」；可信口径改为 `artifacts/kad_*.json` + `tools/bench_kad_stanley_baseline_gate.py` / `tools/bench_kad_baseline_cte.py`。
+
+- [ ] **Step 1: 删除前确认无其他引用**
+
+```bash
+cd ~/code/kunautodrive
+git grep -n "run_flowengine_3d_grand_benchmark\|flowengine_3d_grand_benchmark_report" -- . ':!tools/run_flowengine_3d_grand_benchmark.py' ':!runs/flowengine_3d_grand_benchmark_report.json'
+echo "exit=$?"
+```
+
+Expected: 无输出（exit=1）。若 CI 或文档有引用，先改引用方再删。
+
+- [ ] **Step 2: 同一 commit 物理删除**
+
+```bash
+cd ~/code/kunautodrive
+git rm tools/run_flowengine_3d_grand_benchmark.py runs/flowengine_3d_grand_benchmark_report.json
+git commit -m "chore(tools): remove hardcoded 3D grand-benchmark script and report"
+git show --stat HEAD | tail -6
+```
+
+Expected: `--stat` 出现两行 `D`。
+
+- [ ] **Step 3: 确认替代口径仍可用**
+
+```bash
+cd ~/code/kunautodrive
+python3 tools/bench_kad_stanley_baseline_gate.py --help | head -15
+ls -la artifacts/kad_stanley_baseline_gate.json artifacts/kad_baseline_cte.json artifacts/kad_product_suite_cte.json
+```
+
+Expected: `--help` 正常打印；三份 artifacts 存在（真实跑出来的 CTE 基线，带 `tip_hash` / `non_claims`）。
+
+---
+
+## Task 7: 删除陈旧 `maps/park_to_park_city.xodr`
+
+**Files:**
+- Delete: `maps/park_to_park_city.xodr`
+
+**Interfaces:**
+- Consumes: 无
+- Produces: 仓库不再入库陈旧 OpenDRIVE 产物；运行时由 `modules/adas_nodes/flowsim_xodr_cache.h` 在**临时目录**重新生成（`flow_temp_path` → `flowsim_<base>.xodr`，不写回 `maps/`）。
+
+- [ ] **Step 1: 确认无读取方**
+
+```bash
+cd ~/code/kunautodrive
+git grep -n "park_to_park_city\.xodr" -- . ':!maps/park_to_park_city.xodr'
+echo "exit=$?"
+```
+
+Expected: 无输出。
+
+- [ ] **Step 2: 删除**
+
+```bash
+cd ~/code/kunautodrive
+git rm maps/park_to_park_city.xodr
+git commit -m "chore(maps): drop stale park_to_park_city.xodr (runtime regenerates in temp dir)"
+git show --stat HEAD | tail -4
+```
+
+- [ ] **Step 3: 验证运行时仍能生成路网**
+
+```bash
+cd ~/code/kunautodrive
+env -u LD_LIBRARY_PATH timeout 240 bash scripts/demo.sh 20 --no-browser >/tmp/a1_xodr_check.log 2>&1
+grep -i "json_to_xodr" /tmp/flow_logs/flowsim.log | head -5
+ls -la /tmp/flowsim_park_to_park_city.xodr
+```
+
+Expected: flowsim 日志出现 `json_to_xodr: ... → /tmp/flowsim_park_to_park_city.xodr`，临时 xodr 存在。
+
+- [ ] **Step 4: 确认 maps/ 没有被写回**
+
+```bash
+cd ~/code/kunautodrive
+git status --short maps/
+```
+
+Expected: 无输出。
+
+---
+
+## Task 8: 文档口径修正
+
+**Files:**
+- Modify: `docs/ALGORITHM_STACK.md:46`（控制-横向行）+ 在「模块 × 算法一览」表格下方补一段默认档说明
+
+**Interfaces:**
+- Consumes: 无
+- Produces: 文档中的 MPC 开关名与实际 JSON 键一致；文档明示默认档实跑组合。
+
+- [ ] **Step 1: 改键名**
+
+`docs/ALGORITHM_STACK.md:46` 原文：
+
+```
+| 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（`use_ltv_mpc` 参数启用，机动模式跳过） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
+```
+
+改为：
+
+```
+| 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（pipeline JSON 键 `ltv_mpc_enable=1` 启用，机动模式跳过；`control.mpc_horizon` 由 param_registry 覆盖） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
+```
+
+- [ ] **Step 2: 补「默认档实跑组合」一段**
+
+在 `docs/ALGORITHM_STACK.md` 的「模块 × 算法一览」表格**下方**插入：
+
+```markdown
+> **默认档实跑组合（`config/pipeline.json` / `config/pipeline_demo.json`，2026-12）**：物理=运动学自行车（`physics_model=kinematic`）；感知=ground_truth 直读 `vehicle/state`（`perception.mode=0`，DBSCAN 仅在 `mode=sensor` 下执行）；控制=纵向 PID + 横向级联 PD（`ltv_mpc_enable=0` → LTV MPC 关闭）；BEV 为影子节点（`bev/obstacles` 无下游消费者）。demo 的横幅/状态栏/收尾摘要由 `tools/demo_status_panel.py` **按上述配置动态生成**，不再硬编码。
+```
+
+- [ ] **Step 3: 跑文档闸门**
+
+```bash
+cd ~/code/kunautodrive
+python3 ci/gates/book_guard.py --warn-only
+git diff --stat
+```
+
+Expected: `book_guard` 不因本次改动报错（本轮未动 `docs/book/**`）；`git diff --stat` 只含 `docs/ALGORITHM_STACK.md`。
+
+- [ ] **Step 4: 提交**
+
+```bash
+cd ~/code/kunautodrive
+git add docs/ALGORITHM_STACK.md
+git commit -m "docs(algorithms): fix ltv_mpc switch name and state the default-stack truth"
+git show --stat HEAD | tail -3
+```
+
+---
+
+## Task 9: A1 总验证（行为零变化 + 全闸门）
+
+**Files:**
+- Modify: 无（只产出验证记录；若 `artifacts/` 下生成需入库的新文件，单独提交）
+
+**Interfaces:**
+- Consumes: Task 0 的 `/tmp/a1_baseline/demo_evaluator_pre.json`
+- Produces: 可复述的验证结论。
+
+- [ ] **Step 1: 静态闸门全量**
+
+```bash
+cd ~/code/kunautodrive
+for g in kad_product_suite_lock_check kad_stanley_baseline_gate_check topic_contract_check \
+         msg_layout_check frame_unit_contract_check virtual_clock_audit sensor_wiring_check \
+         zombie_ban_check ci_eigen_check behavior_fsm_check lateral_settle_gate \
+         model_takeover_boundary_check lanelet_consistency_check; do
+  echo "--- $g"; python3 "ci/gates/$g.py" || echo "FAILED: $g";
+done
+python3 ci/gates/lane_match_schema_check.py --self-test
+python3 ci/gates/book_guard.py --warn-only
+```
+
+Expected: 无 `FAILED:` 行。
+
+- [ ] **Step 2: 集成闸门**
+
+```bash
+cd ~/code/kunautodrive
+python3 ci/gates/plugin_symbol_check.py
+python3 ci/gates/determinism_gate.py
+python3 ci/gates/npc_multi_route_check.py
+python3 ci/gates/plant_determinism_gate.py
+ctest --test-dir build --output-on-failure -R demo_status_panel
+```
+
+Expected: 全部通过。
+
+- [ ] **Step 3: 行为零变化对比（核心验收）**
+
+```bash
+cd ~/code/kunautodrive
+python3 ci/evaluators/demo_evaluator.py --duration 45 --interval 0.5 \
+  --json-out /tmp/a1_baseline/demo_evaluator_post.json 2>&1 | tail -20
+python3 - <<'PY'
+import json
+pre = json.load(open("/tmp/a1_baseline/demo_evaluator_pre.json"))
+post = json.load(open("/tmp/a1_baseline/demo_evaluator_post.json"))
+keys = ("avg_speed_mps", "lane_error_m", "collisions", "stagnation_duration_s",
+        "lane_change_count", "yaw_jitter")
+for k in keys:
+    a, b = pre.get(k), post.get(k)
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        tol = max(0.05 * abs(a), 0.1)
+        print(f"{k}: pre={a} post={b} {'OK' if abs(a-b) <= tol else 'DELTA!'}")
+    else:
+        print(f"{k}: pre={a} post={b}")
+PY
+```
+
+Expected: 数值项均 `OK`；若出现 `DELTA!`，说明引入了行为变化，必须回查 Task 2/4/5 是否误改行为路径。
+
+- [ ] **Step 4: 场景矩阵回归**
+
+```bash
+cd ~/code/kunautodrive
+python3 ci/evaluators/scenario_regression.py --baseline --workers 1
+```
+
+Expected: 全部 PASS，0 回归。
+
+- [ ] **Step 5: 前端门禁（本轮未改前端，仅作回归确认）**
+
+```bash
+cd ~/code/kunautodrive
+npm run vis:check:all
+```
+
+Expected: 全绿。
+
+- [ ] **Step 6: 提交验证产物（若确有新增被跟踪文件）**
+
+```bash
+cd ~/code/kunautodrive
+git status --short
+```
+
+- 有需要入库的 `artifacts/` 新文件时：
+
+```bash
+git add artifacts/
+git commit -m "chore(artifacts): refresh A1 verification artifacts"
+```
+
+- `git status --short` 为空则**不提交**（禁止空提交）。
+
+- [ ] **Step 7: 汇报（写进最终回复，不新建文档）**
+
+汇报须包含：分支名与 commit 列表、静态/集成闸门结果、行为零变化 pre/post 对比表、场景矩阵结果、**以及仍未验证的项**（A2 的 OSM 场景可展示性、A3 的高阶档本轮均未动）。
+
+---
+
+## 自查记录（对照 spec 逐条核对）
+
+- spec §3.1 新增 `pipeline_demo.json` → Task 1 ✅
+- spec §3.2 demo.sh 默认改读 demo 档 → Task 2 ✅
+- spec §3.3 删除硬编码 benchmark 脚本与报告 → Task 6 ✅
+- spec §3.4 删除陈旧 xodr → Task 7 ✅
+- spec §3.5 文档口径修正 → Task 8 ✅
+- spec §4.1 生成式横幅 → Task 3（`render_stack`）+ Task 4（demo.sh 接入）✅
+- spec §4.2 单行状态栏 + 语义约定 + 窄屏降级 → Task 3（`render_status`）+ 单测 + Task 4 ✅
+- spec §4.3 收尾证据块九段 → Task 5 ✅
+- spec §5 错误处理（缺失显示 `--`、不改退出码）→ `render_*` 的 `_num/_get` 兜底；demo.sh 退出码分支未触碰 ✅
+- spec §6 行为零变化 + 闸门全量 + 删除项复核 + 呈现自检 → Task 0（基线）+ Task 9 ✅
+- spec §7 风险与回滚（独立 commit 可 revert）→ 每个 Task 独立 commit ✅
+- spec §8 A2/A3 验收 → 明确不在本计划范围，Task 9 Step 7 声明未验证 ✅
+- spec §9 未决（xodr 删除前复核）→ Task 7 Step 1 ✅
+- 实现细化（相对 spec 的补充，非行为变更）：呈现逻辑抽到 `tools/demo_status_panel.py` 并配 pytest + ctest，理由是让「横幅/状态栏口径」可单测；spec 已同步补充说明。
