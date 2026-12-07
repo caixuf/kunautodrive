@@ -51,7 +51,7 @@ flowsim(60Hz 真值, 6-DOF 悬架/坡道/湿滑)
 | 仿真生态桥接 (M6) | **OpenDRIVE 1.4 3D 路网/摩擦材质导出与预检** (`json_to_xodr.py` + `xodr_compat_check.py`) + **CARLA 6-DOF 双向桥接** (`carla_bridge.py`) | `tools/json_to_xodr.py` `tools/xodr_compat_check.py` `tools/carla_bridge.py` | 支持 3D 坡道高程 `elevationProfile`、超高横坡 `lateralProfile`、车道摩擦材质 `<material>`；左手系→右手 ENU 转换、6-DOF 姿态 `VehiclePose6DOF`、`friction_zones` 最小 `mu_scale` 命中与 `capabilities_6dof` 契约 |
 | 学习 | BC（tiny-MLP / PyTorch）→ DAgger 自我对弈回灌 → PPO（换老师路线）；ONNX 导出 + 等价性门禁；影子评估 + promote 门禁 + OTA | `inference_node.cpp` `tools/train_e2e/` | 详见 [LEARNING_LOOP.md](LEARNING_LOOP.md) |
 
-> **默认档实跑组合（`config/pipeline.json` / `config/pipeline_demo.json`，2026-12）**：物理=运动学自行车（`flowsim.params.physics_model=kinematic`）；感知=ground_truth 直读 `vehicle/state`（**配置未声明** `perception.mode`，取节点默认 `ground_truth`；DBSCAN 仅在 `mode=sensor` 下执行，见 `config/pipeline_sensor.json`）；控制=纵向 PID + 横向级联 PD（**配置未声明** `control.ltv_mpc_enable`，取节点默认 0 → LTV MPC 关闭）；BEV 为影子节点（`bev/obstacles` 无下游消费者）。demo 的横幅/状态栏/收尾摘要由 `tools/demo_status_panel.py` **按上述配置动态生成**，不再硬编码；配置里没声明的键，渲染器标"节点默认"而不冒充配置写了该键。
+> **默认档实跑组合（`config/pipeline.json` / `config/pipeline_demo.json`，2026-12）**：物理=运动学自行车（`flowsim.params.physics_model=kinematic`）；感知=ground_truth 直读 `vehicle/state`（**配置未声明** `perception.mode`，取节点默认 `ground_truth`；DBSCAN 仅在 `mode=sensor` 下执行，见 `config/pipeline_sensor.json`）；控制=纵向 PID + 横向级联 PD（**配置未声明** `control.ltv_mpc_enable`，取节点默认 0 → LTV MPC 关闭）；BEV 为影子节点（`bev/obstacles` 是独立影子 topic，不覆盖 `perception/obstacles`；只被 monitor 订阅做统计与门禁校验，不参与控制/决策链路）。demo 的横幅/状态栏/收尾摘要由 `tools/demo_status_panel.py` **按上述配置动态生成**，不再硬编码；配置里没声明的键，渲染器标"节点默认"而不冒充配置写了该键。
 
 ## M1~M6 全栈升级技术指标与落地基准
 

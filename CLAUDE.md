@@ -227,7 +227,7 @@ bash scripts/demo.sh --no-browser 15      # 不自动开浏览器
 |------|---------|------|
 | `config/pipeline.json` | `default` | 仿真/算法开发/可视化主路径，**CI 与评估器都用它**（19 节点，不写 PEM）；demo 走 `config/pipeline_demo.json` |
 | `config/pipeline_sensor.json` | `default` | 同上但走**真点云链路**（sensor 编排，16 节点）；nightly 的三场景门禁跑它，见"验证"节 |
-| `config/pipeline_demo.json` | `default` | demo 专用档（`scripts/demo.sh` 默认读它）：A1 阶段与 `pipeline.json` 行为等价，A3 高阶档落点；CI 与评估器仍用 `pipeline.json`。**不是** `config/pipeline_sensor.json`——后者是 16 节点的 sensor 编排变体（真点云链路已开） |
+| `config/pipeline_demo.json` | `default` | demo 专用档（`scripts/demo.sh` 默认读它）：A1 阶段与 `pipeline.json` 行为等价，A3 高阶档落点；CI 与评估器仍用 `pipeline.json`。**不是** `config/pipeline_sensor.json`——后者是 sensor 编排变体（真点云链路已开，且不含 traversability / lane_detection 两个节点） |
 | `config/pipeline_car.json` | `hw` | RC 小车真车模板（GPS/IMU/激光雷达/执行器 + `pem_collector`，19 节点） |
 | `config/pipeline_cortex.json` | `experimental` | cortex 变体，启动会打警告 |
 | `config/pipeline_manual.json` | `experimental` | `--manual` 游戏诊断模式基底 |
