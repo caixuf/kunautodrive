@@ -69,11 +69,11 @@
 数据来源：pipeline JSON 的 `flowsim.params.physics_model`、`perception.params.mode`、`control.params.ltv_mpc_enable`、`sensor_model.params.enable_radar`；运行时取 `control_debug.mpc_used`。示例（默认档）：
 
 ```
-  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ──┐
-  │ kinematic   GT(v/state)      FSM       Frenet/ST   PID+PD      │
-  │ MPC: off (节点默认)   雷达: off (enable_radar=0)              │
-  │ 物理: kinematic (physics_model)   感知: GT(v/state) (节点默认) │
-  └────────────────────────────────────────────────────────────────┘
+  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control    ┐
+  │kinematic    GT(v/state)     FSM      Frenet/ST    PID+PD     │
+  │MPC: off (节点默认)   雷达: off (enable_radar=0)              │
+  │物理: kinematic (physics_model)   感知: GT(v/state) (节点默认)│
+  └──────────────────────────────────────────────────────────────┘
 ```
 
 > 盒（含上下边框）由渲染器整体输出，各行按**终端显示宽度**等宽、宽度自适应，真实配置值不会被截断；`demo.sh` 不再自己拼边框。示例按 `config/pipeline_demo.json` 的真实声明情况渲染（该文件**没有**声明 `perception.mode` 与 `control.ltv_mpc_enable`，所以显示"节点默认"）。

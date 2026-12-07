@@ -820,7 +820,7 @@ python3 tools/demo_status_panel.py status /tmp/a1_baseline/topology_pre.json GT 
 python3 tools/demo_status_panel.py status /tmp/a1_baseline/topology_pre.json GT 70
 ```
 
-Expected: 第一条输出**五行盒**（上边框 + 三行内容 + 下边框，各行显示宽度相等；内容含 `kinematic` / `GT(v/state)` / `PID+PD` / `MPC: off` 与来源标注）；第二条含 `perc 50 GT`、`trk 48`、`bus max <非零>us`；第三条不含 `bus max`（窄屏降级）。
+Expected: 第一条输出**五行盒**（上边框 + 三行内容 + 下边框，各行显示宽度相等；内容含 `kinematic` / `GT(v/state)` / `PID+PD` / `MPC: off` 与来源标注）；第二条含 `perc 49 GT`、`trk 50`、`bus max <非零>us`；第三条不含 `bus max`（窄屏降级）。
 
 - [ ] **Step 4: 跑 demo 看横幅与状态栏**
 
@@ -829,7 +829,7 @@ cd ~/code/kunautodrive
 env -u LD_LIBRARY_PATH timeout 240 bash scripts/demo.sh 25 --no-browser 2>&1 | grep -E "FlowSim ─→|⏱" | tail -8
 ```
 
-Expected: 五行盒显示 `kinematic / GT(v/state) / FSM / Frenet/ST / PID+PD`、`MPC: off (ltv_mpc_enable=0)` 与来源标注；状态行含 `perc N GT`、`trk N`、`mpc=off`、`bus max ...us`。
+Expected: 五行盒显示 `kinematic / GT(v/state) / FSM / Frenet/ST / PID+PD`、`MPC: off (节点默认)` 与来源标注（`config/pipeline_demo.json` 未声明 `control.ltv_mpc_enable`，故标"节点默认"，不冒充配置写了该键）；状态行含 `perc N GT`、`trk N`、`mpc=off`、`bus max ...us`。
 
 - [ ] **Step 5: 提交**
 
