@@ -208,11 +208,21 @@ def render_status(topology, perc_src, width=120):
     out = ""
     for group in groups:
         out = " | ".join(group)
-        if len(out) <= width:
+        if display_width(out) <= width:
             return out
     if width <= 0:
         return ""
-    return out[:max(width - 1, 0)] + "…"
+    # 截断按**显示宽度**回退到安全边界（全角字符占 2 列，按字符数切会超预算）。
+    # 末尾的 "…" 自己占 1 列，计入 width。
+    cut = ""
+    used = 0
+    for ch in out:
+        ch_cols = display_width(ch)
+        if used + ch_cols > width - 1:
+            break
+        cut += ch
+        used += ch_cols
+    return cut + "…"
 
 
 # ── summary：收尾证据块 ────────────────────────────────────

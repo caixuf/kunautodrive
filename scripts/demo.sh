@@ -697,7 +697,19 @@ print(panel.perception_source(cfg))
 PY
 )" || true
 [ -n "$PERC_SRC" ] || PERC_SRC="GT"
-TERM_COLS="$(tput cols 2>/dev/null || echo "${COLUMNS:-120}")"
+# 终端宽度：tput cols 与 COLUMNS 取较大者。stdout 非 tty 时 tput 只报 terminfo
+# 默认值（通常 80），而 bash 交互式 shell 设置的 COLUMNS 未必导出给子进程——
+# 只看 tput 会把 200 列终端当成 80 列，状态行被过度截断。COLUMNS 只在纯数字时
+# 才参与比较；两边都拿不到合法值时仍回落到 120。
+TERM_COLS="$(tput cols 2>/dev/null || echo '')"
+case "$TERM_COLS" in ''|*[!0-9]*) TERM_COLS='' ;; esac
+_cols_env="${COLUMNS:-}"
+case "$_cols_env" in ''|*[!0-9]*) _cols_env='' ;; esac
+if [ -n "$_cols_env" ]; then
+  if [ -z "$TERM_COLS" ] || [ "$(( 10#$_cols_env ))" -gt "$(( 10#$TERM_COLS ))" ]; then
+    TERM_COLS="$_cols_env"
+  fi
+fi
 case "$TERM_COLS" in ''|*[!0-9]*) TERM_COLS=120 ;; esac
 
 # ── 状态行的宽度预算 ────────────────────────────────────────────
@@ -709,7 +721,11 @@ case "$TERM_COLS" in ''|*[!0-9]*) TERM_COLS=120 ;; esac
 # 开销 = 前缀 + 末尾，按「显示列数」与「UTF-8 字节数」取大者：⏱ 是 3 字节
 # 但只占 1 列（East-Asian Ambiguous，本仓库按 1 列计，同 tools/driving_test.py
 # 的 _disp_width），取字节数兜底，终端把它当宽字形渲染时也不会超宽。
-# 前缀里的 %3ds 至少渲染 3 位数字，宽度与实际秒数无关，故开销是常量。
+# 前缀里的 %3ds 至少渲染 3 位数字，但**不截断**：秒数 ≥1000 时前缀多占 1 列
+# （显示列 999→13、1000→14、10000→15、100000→16；字节 15/16/17/18）。
+# 开销按字节上界 15 预留（真实显示宽 13，余 2 列），所以整行宽在 1000~9999 秒
+# 时 ≤ cols−1、10000~99999 秒时 ≤ cols，仅 ≥100000 秒（27.8 小时）才超 1 列。
+# demo 默认 15~30 秒，--manual 无限模式到 10000 秒之前也不触发。
 STATUS_PREFIX='  ⏱ %3ds  |  '   # 状态行前缀（printf 格式片段）
 STATUS_SUFFIX='  '               # 状态行末尾
 STATUS_OVERHEAD="$(python3 - "$ROOT/tools/demo_status_panel.py" "$STATUS_PREFIX" "$STATUS_SUFFIX" <<'PY'
@@ -717,7 +733,7 @@ import importlib.util, sys
 spec = importlib.util.spec_from_file_location("demo_status_panel", sys.argv[1])
 panel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(panel)
-prefix = sys.argv[2] % 999          # %3ds → 999s，前缀宽度与实际秒数无关
+prefix = sys.argv[2] % 999          # %3ds → 999s（3 位秒数样本；≥1000 秒时前缀更宽）
 suffix = sys.argv[3]
 def span(text):
     # 显示列数与 UTF-8 字节数取大者

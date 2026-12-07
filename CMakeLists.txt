@@ -1592,6 +1592,15 @@ add_test(NAME demo_status_panel
 )
 set_tests_properties(demo_status_panel PROPERTIES TIMEOUT 60)
 
+# demo 状态行宽度预算：预算段从 scripts/demo.sh 原样抽取后在 bash 下执行，
+# 断言 STATUS_OVERHEAD=17、STATUS_WIDTH=max(0, TERM_COLS-17)、整行不折行，
+# 以及 python3 正常 / 桩 exit 127 / PATH 无 python3 三条降级路径一致。
+add_test(NAME demo_status_budget
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_demo_status_budget.py
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+set_tests_properties(demo_status_budget PROPERTIES TIMEOUT 60)
+
 add_test(NAME shadow_mode_evaluator_tools
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_evaluate_shadow_mode.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
