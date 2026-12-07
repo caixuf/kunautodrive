@@ -47,7 +47,7 @@
 - 横幅改为生成式（§4.1）。
 - 状态栏单行，字段见 §4.2。
 - 收尾 Summary 扩为证据块（§4.3）。
-- **呈现逻辑的落点**：横幅/状态栏/Summary 三处文案统一抽到单一职责的纯 Python 渲染器 `tools/demo_status_panel.py`（子命令 `stack` / `status` / `summary`，纯函数、无副作用、仅标准库），`scripts/demo.sh` 只负责取数与调用。理由：口径定义只留一处，且"横幅说开了 / 控制日志说没开"这类漂移能被单测挡住。配套 `tests/test_demo_status_panel.py`（pytest，并按仓库既有约定在 `CMakeLists.txt` 注册为 ctest `demo_status_panel`）。
+- **呈现逻辑的落点**：横幅/状态栏/Summary 三处文案统一抽到单一职责的纯 Python 渲染器 `tools/demo_status_panel.py`（子命令 `stack` / `status` / `summary`，纯函数、无副作用、仅标准库），`scripts/demo.sh` 只负责取数与调用。渲染器拥有整个栈行盒（含边框），各行等宽自适应；配置里没声明的键标"节点默认"，不冒充配置写了该键。测试用 **unittest** 风格（`tests/` 下 16 个 python 测试都用 unittest，CI 的 `python3 -m unittest discover -s tests` 依赖它，且 CI job 不安装 pytest）。理由：口径定义只留一处，且"横幅说开了 / 控制日志说没开"这类漂移能被单测挡住。配套 `tests/test_demo_status_panel.py`（pytest，并按仓库既有约定在 `CMakeLists.txt` 注册为 ctest `demo_status_panel`）。
 - **不改**：构建、清理、进程管理、replay、manual、record、端口探测、`PIPELINE_EXITED_EARLY` 与 `exit 4` 语义。
 
 ### 3.3 删除 `tools/run_flowengine_3d_grand_benchmark.py` 与 `runs/flowengine_3d_grand_benchmark_report.json`
@@ -69,11 +69,14 @@
 数据来源：pipeline JSON 的 `flowsim.params.physics_model`、`perception.params.mode`、`control.params.ltv_mpc_enable`、`sensor_model.params.enable_radar`；运行时取 `control_debug.mpc_used`。示例（默认档）：
 
 ```
-  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ┐
-  │  kinematic    GT(vehicle/state)   FSM      Frenet+ST   PID+PD │
-  │  MPC: off (ltv_mpc_enable=0)   雷达: off   物理: kinematic    │
-  └──────────────────────────────────────────────────────────────┘
+  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ──┐
+  │ kinematic   GT(v/state)      FSM       Frenet/ST   PID+PD      │
+  │ MPC: off (ltv_mpc_enable=0)   雷达: off (enable_radar=0)      │
+  │ 物理: kinematic (physics_model)   感知: GT(v/state) (mode)     │
+  └────────────────────────────────────────────────────────────────┘
 ```
+
+> 盒（含上下边框）由渲染器整体输出，各行等宽、宽度自适应，真实配置值不会被截断；`demo.sh` 不再自己拼边框。
 
 ### 4.2 单行状态栏
 
@@ -85,15 +88,15 @@
   | pred <len(scene.predictions)> | plan <planning_debug.active_scenario>/<n_wp>wp v*<command_speed>
   | ctl <control_debug.mode> mpc=<on|off> cte=<control_debug.lat_error>
   | gap <behavior.best_gap> | odd <IN|OUT> tor <tor.state> deg<degrade.level>
-  | bus p50 <核心链 topics.lat_us 最大值>us drop <bus.dropped>
+  | bus max <核心链 topics.lat_us 最大值>us drop <bus.dropped>
 ```
 
 语义约定（必须写进渲染器 `tools/demo_status_panel.py` 的文档字符串/注释，避免下一个人误读）：
 - `scene.perceived` = perception_node **原始输出**；`scene.perception_entities` = object_tracker **已确认航迹**；`scene.predictions` = `prediction/tracks` 透传；`scene.entities` / `scene.obstacles` = 仿真真值。依据 `monitor_node.c:2116-2195` 注释。
 - `GT|SENSOR` 标签取自 pipeline 的 perception `mode` 参数，**不是** `scene.source`——后者是前端渲染数据源开关（`monitor_node.c:1819-1821`），默认恒为 `ground_truth`，与感知模式无关。
-- `bus p50` 取核心链（`vehicle/state`、`perception/obstacles`、`planning/trajectory`、`control/cmd`）的 `topics[].lat_us` 最大值；**不再使用** `metrics.latency`（= fusion GPS 路径延迟，无 GPS 样本时为 0）。
+- `bus max` 取核心链（`vehicle/state`、`perception/obstacles`、`planning/trajectory`、`control/cmd`）的 `topics[].lat_us` **最大值**；**不再使用** `metrics.latency`（= fusion GPS 路径延迟，无 GPS 样本时为 0）。标签写 `bus max` 不写 `p50`——本仓库里 p50 一律指百分位，最大值不能挂 p50 的名字。
 - **不显示 TTC**：拓扑未导出 TTC 字段（monitor 无 ttc），不自行派生以免误导；安全侧展示 `best_gap` + `odd` / `tor` / `degrade`。
-- 窄终端按顺序丢弃尾部可选字段：`bus` → `odd/tor/deg` → `gap`；宽度取 `tput cols`（缺省 120），逐组丢弃直到放得下。
+- 窄终端按顺序丢弃尾部可选字段：`bus` → `odd/tor/deg` → `gap`；宽度取 `tput cols`（缺省 120），逐组丢弃直到放得下；连核心字段仍超宽时截断并以 `…` 标注（不让终端悄悄折行）。
 - 任一字段缺失或类型不符显示 `--`，不抛异常、不中断循环。
 
 ### 4.3 收尾证据块
