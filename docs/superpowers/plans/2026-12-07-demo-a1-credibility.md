@@ -997,6 +997,21 @@ Expected: 无输出。
 > **默认档实跑组合（`config/pipeline.json` / `config/pipeline_demo.json`，2026-12）**：物理=运动学自行车（`physics_model=kinematic`）；感知=ground_truth 直读 `vehicle/state`（`perception.mode=0`，DBSCAN 仅在 `mode=sensor` 下执行）；控制=纵向 PID + 横向级联 PD（`ltv_mpc_enable=0` → LTV MPC 关闭）；BEV 为影子节点（`bev/obstacles` 无下游消费者）。demo 的横幅/状态栏/收尾摘要由 `tools/demo_status_panel.py` **按上述配置动态生成**，不再硬编码。
 ```
 
+- [ ] **Step 2b: 补齐新增配置后的文档清单（Task 1 审阅提出，必须做）**
+
+`config/pipeline_demo.json` 加入后，仓库里两处配置清单已经过期：
+
+- `docs/BOOK.md` 中把 pipeline 配置集合描述为"六份"并附文件列表的地方（约 151、169 行）：改为七份，并把 `config/pipeline_demo.json` 加进列表，标注用途（demo 专用档，A1 阶段与 `pipeline.json` 等价）。
+- `CLAUDE.md` 的 "Pipeline profiles（`config/` 是配置驱动启动的唯一真相源）" 表（约 226-234 行）：加一行 `config/pipeline_demo.json` | `default` | demo 专用档（A1 等价副本，A3 高阶档落点；CI 与评估器仍用 `pipeline.json`）。
+
+改之前先读实际行文，按该文件既有措辞与表格格式改写，不要照抄本条的字面表述。
+
+- [ ] **Step 2c: 消歧 `_comment_demo` 与 `config/pipeline_sensor.json` 的职责**
+
+`config/pipeline_demo.json` 的 `_comment_demo` 里写了 A3 会做"sensor 真点云"，而 `CLAUDE.md` 已把 `config/pipeline_sensor.json` 记录为真点云（sensor 编排）配置。为免两份配置被误认为同一件事：
+- 在 `config/pipeline_demo.json` 的 `_comment_demo` 文案里点明它与 `config/pipeline_sensor.json` 的区别（前者是 default profile 的 demo 档，后者是 16 节点的 sensor 编排变体）；
+- 在 Step 2b 补的 `CLAUDE.md` 表格行描述里同样点明区别。
+
 - [ ] **Step 3: 跑文档闸门**
 
 ```bash
