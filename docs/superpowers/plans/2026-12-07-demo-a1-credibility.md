@@ -198,7 +198,9 @@ cd ~/code/kunautodrive
 grep -n "pipeline_manual.json\|pipeline_demo.json\|config/pipeline.json" scripts/demo.sh
 ```
 
-Expected: `pipeline_manual.json` 出现在 235/242 行（`--manual` 分支），`pipeline_demo.json` 出现在 209/246 行；**不应**再有指向 `config/pipeline.json` 的默认值。
+Expected: `pipeline_manual.json` 出现在 `--manual` 分支（加注释后约 236/243 行）；`pipeline_demo.json` 出现在两个默认点（约 210/247 行）；**不应**再有指向 `config/pipeline.json` 的默认值。
+
+> **Step 1 的注释行是硬要求**：注释行会把它之后的行号整体 +1（默认点 209/246 → 210/247，`--manual` 235/242 → 236/243）。上面的行号是加了注释之后的期望值；若不加注释，Step 1 的"只改两行"与本步的行号期望同时成立，但注释缺失会让后来人看不出"为什么默认换成 demo 档"，所以注释必须写。
 
 - [ ] **Step 3: 跑一次 demo 验证可启动可停（在本工作副本内跑）**
 
