@@ -1255,7 +1255,49 @@ git show --stat HEAD | tail -6
 - Consumes: Task 0 的 `/tmp/a1_baseline/demo_evaluator_pre.json`
 - Produces: 可复述的验证结论。
 
-- [ ] **Step 1: 静态闸门全量**
+- [ ] **Step 1: 重测 pack×6（A1 引入的 LOCK 闸门失效，唯一合规出路）**
+
+**必须先做这一步，否则 Step 2 的 `kad_stanley_baseline_gate_check` 必然失败。**
+
+`scripts/demo.sh` 是 `ci/gates/kad_stanley_baseline_gate_check.py:55-70` 的
+LOCK_SURFACE。A1 的 Task2（默认档改 pipeline_demo.json）+ Task4（横幅/状态栏接入）
+改了 demo.sh，于是闸门报：
+`tip_hash 07d30bd2 stale: lock surfaces changed since measure (scripts/demo.sh) —
+remeasure required (no greenwash)`。
+
+归属已实测确认：main 相对测量点 07d30bd2 的 LOCK_SURFACES 漂移为空（闸门在 main 上
+通过），A1 只改了 LOCK_SURFACES 里的 demo.sh 一个文件 → **失败由 A1 引入**。
+
+闸门语义（`kad_stanley_baseline_gate_check.py:214-238`）：`tip_hash` 必须是 HEAD 的
+祖先，且 LOCK_SURFACES 自测量点起未漂移。两条出路里，把 demo.sh 移出 LOCK_SURFACES
+等于削弱既有门禁，不采纳；走重测。
+
+**这次重测同时就是 A1「行为零变化」的直接证据** —— 改了 demo.sh 之后 pack×6 仍全 PASS。
+
+```bash
+cd ~/code/kunautodrive
+FLOW_SKIP_BUILD=1 python3 tools/bench_kad_stanley_baseline_gate.py \
+  --out artifacts/kad_stanley_baseline_gate.json
+```
+
+Expected: 六个场景（straight_road 45s / curve_road 60s / lane_change_traffic 45s /
+r157_cut_in 40s / oncoming 45s / dense_npc 45s）依次 PASS，合计约 5 分钟；
+`artifacts/kad_stanley_baseline_gate.json` 的 `tip_hash` 更新为当前 HEAD。
+
+跑完立刻验证闸门转绿：
+
+```bash
+cd ~/code/kunautodrive
+python3 ci/gates/kad_stanley_baseline_gate_check.py
+```
+
+Expected: PASS。
+
+注意：**必须在 Task 5（也改 demo.sh）落地之后再重测**，否则 tip_hash 又会过期。
+另外 `artifacts/kad_product_suite_cte.json` 的 tip `d12e0a64` 在 KNOWN_LOCK_TIPS
+白名单里，product_suite 闸门不受 demo.sh 漂移影响，**不要**动它。
+
+- [ ] **Step 2: 静态闸门全量**
 
 ```bash
 cd ~/code/kunautodrive
@@ -1271,7 +1313,7 @@ python3 ci/gates/book_guard.py --warn-only
 
 Expected: 无 `FAILED:` 行。
 
-- [ ] **Step 2: 集成闸门**
+- [ ] **Step 3: 集成闸门**
 
 ```bash
 cd ~/code/kunautodrive
@@ -1284,7 +1326,7 @@ ctest --test-dir build --output-on-failure -R demo_status_panel
 
 Expected: 全部通过。
 
-- [ ] **Step 3: 行为零变化对比（核心验收）**
+- [ ] **Step 4: 行为零变化对比（核心验收）**
 
 ```bash
 cd ~/code/kunautodrive
@@ -1405,7 +1447,7 @@ Expected: `DELTA 合计: 0`。容差表覆盖 EXACT(22) + RATIO(10) + ABS(15) = 
 只打印供人工核对，不自动判 DELTA）。若出现 `DELTA!`，说明引入了行为变化，
 必须回查 Task 2/4/5 是否误改行为路径。
 
-- [ ] **Step 4: 场景矩阵回归**
+- [ ] **Step 5: 场景矩阵回归**
 
 ```bash
 cd ~/code/kunautodrive
@@ -1414,7 +1456,7 @@ python3 ci/evaluators/scenario_regression.py --baseline --workers 1
 
 Expected: 全部 PASS，0 回归。
 
-- [ ] **Step 5: 前端门禁（本轮未改前端，仅作回归确认）**
+- [ ] **Step 6: 前端门禁（本轮未改前端，仅作回归确认）**
 
 ```bash
 cd ~/code/kunautodrive
@@ -1423,7 +1465,7 @@ npm run vis:check:all
 
 Expected: 全绿。
 
-- [ ] **Step 6: 提交验证产物（若确有新增被跟踪文件）**
+- [ ] **Step 7: 提交验证产物（若确有新增被跟踪文件）**
 
 ```bash
 cd ~/code/kunautodrive
@@ -1439,7 +1481,7 @@ git commit -m "chore(artifacts): refresh A1 verification artifacts"
 
 - `git status --short` 为空则**不提交**（禁止空提交）。
 
-- [ ] **Step 7: 汇报（写进最终回复，不新建文档）**
+- [ ] **Step 8: 汇报（写进最终回复，不新建文档）**
 
 汇报须包含：分支名与 commit 列表、静态/集成闸门结果、行为零变化 pre/post 对比表、场景矩阵结果、**以及仍未验证的项**（A2 的 OSM 场景可展示性、A3 的高阶档本轮均未动）。
 
