@@ -206,7 +206,8 @@ MANUAL_MODE=false
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT/build"
 LAUNCHER_BIN="$BUILD_DIR/bin/flow_launcher"
-PIPELINE="${FLOW_PIPELINE:-$ROOT/config/pipeline.json}"
+# 默认用 demo 专用档（A3 高阶档落点）；FLOW_PIPELINE 仍可覆盖。
+PIPELINE="${FLOW_PIPELINE:-$ROOT/config/pipeline_demo.json}"
 BAG_FILE="/tmp/flow_demo_$(date +%Y%m%d_%H%M%S).bag"
 
 while [ $# -gt 0 ]; do
@@ -227,7 +228,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# ── Manual mode: 用 pipeline_manual.json 替代默认 pipeline.json ──
+# ── Manual mode: 用 pipeline_manual.json 替代默认 pipeline_demo.json ──
 # 游戏模式：删除 planning/control/safety_control/inference，新增 manual_drive
 # 节点（终端 WASD 键盘 → control/cmd）。flowsim 无感知地消费 manual_drive
 # 发布的 ControlCmd 驱动 ego。--manual 与 --scenario 可组合使用。
@@ -235,15 +236,15 @@ if [ "$MANUAL_MODE" = true ]; then
   PIPELINE="$ROOT/config/pipeline_manual.json"
 fi
 
-# ── Scenario override: patch pipeline.json's scenario_file ──
-# 未指定 --scenario 时用 DEFAULT_SCENARIO（旗舰场景），patch 进临时 pipeline.json。
+# ── Scenario override: patch pipeline_demo.json's scenario_file ──
+# 未指定 --scenario 时用 DEFAULT_SCENARIO（旗舰场景），patch 进临时 pipeline_demo.json。
 # --manual 模式下 patch 基底换成 pipeline_manual.json（flowsim 仍读 scenario_file）。
 if [ "$MANUAL_MODE" = true ]; then
   PIPELINE_ORIG="$ROOT/config/pipeline_manual.json"
 else
   # FLOW_PIPELINE 允许外部注入自定义 pipeline（如 learning_loop.py 换 inference
   # model_path 做影子评估），scenario patch 以它为基底而不是覆盖它。
-  PIPELINE_ORIG="${FLOW_PIPELINE:-$ROOT/config/pipeline.json}"
+  PIPELINE_ORIG="${FLOW_PIPELINE:-$ROOT/config/pipeline_demo.json}"
 fi
 PIPELINE_TMP=""
 cleanup_pipeline_tmp() {
