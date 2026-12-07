@@ -1584,6 +1584,14 @@ add_test(NAME monitor_http_integrity
 )
 set_tests_properties(monitor_http_integrity PROPERTIES TIMEOUT 90)
 
+# demo 呈现渲染器 demo_status_panel：横幅栈行按 pipeline 配置生成，
+# 状态行按拓扑快照生成（总线延迟取核心链 topic 的 lat_us，不用 metrics.latency）。
+add_test(NAME demo_status_panel
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_demo_status_panel.py
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+set_tests_properties(demo_status_panel PROPERTIES TIMEOUT 60)
+
 add_test(NAME shadow_mode_evaluator_tools
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_evaluate_shadow_mode.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
