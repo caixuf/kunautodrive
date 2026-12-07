@@ -108,18 +108,19 @@ EKF 出来。真车模板 `config/pipeline_car.json` 里才有 `slam`，而且�
 这也是本书为什么说"仿真优先"而不是"仿真是全部"——你必须知道哪几条路径在默认配置
 下是**空的**，否则调试时会把"这条话题没数据"误当成 bug。
 
-### 六份进程表
+### 七份进程表
 
-仓库里有六份 pipeline 配置，按场景切换：
+仓库里有七份 pipeline 配置，按场景切换：
 
 | 配置 | 场景 |
 |---|---|
-| `pipeline.json` | 默认仿真全栈 |
-| `pipeline_car.json` | 真车，带 slam / 传感器驱动 / 执行器 |
-| `pipeline_manual.json` | 手动驾驶 |
-| `pipeline_sensor.json` | 只跑传感器 |
-| `pipeline_cortex.json` | Cortex 硬件 |
-| `pipeline_windows.json` | Windows 开发环境 |
+| `config/pipeline.json` | 默认仿真全栈 |
+| `config/pipeline_car.json` | 真车，带 slam / 传感器驱动 / 执行器 |
+| `config/pipeline_manual.json` | 手动驾驶 |
+| `config/pipeline_sensor.json` | 只跑传感器 |
+| `config/pipeline_cortex.json` | Cortex 硬件 |
+| `config/pipeline_windows.json` | Windows 开发环境 |
+| `config/pipeline_demo.json` | demo 专用档，A1 阶段与 `pipeline.json` 行为等价 |
 
 **它们的进程名单不一样。** 后面章节里凡是写"默认配置下……"的，指的都是
 `pipeline.json`。如果你换了配置，某个话题可能是空的——这不是 bug。

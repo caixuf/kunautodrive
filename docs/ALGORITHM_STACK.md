@@ -43,7 +43,7 @@ flowsim(60Hz 真值, 6-DOF 悬架/坡道/湿滑)
 | 规划-开放空间 (M3) | **ValetParkingScenario 开放空间泊车**（`APPROACH` → `OPEN_SPACE_CRUISE` Hybrid A* + Reeds-Shepp 尖点保留 64 点轨迹 → `PRECISION_HOLD`）+ ManeuverTracker D/R 挡闭环 | `planning_node.cpp` `tools/open_space_parking_sim.py` `scenarios/valet_parking.json` | 库位终态位置误差 < 0.25m，航向误差 < 3° (0.052 rad)，严格保证零碰撞 |
 | 规划-速度 (M2) | **ST 图 + DP 速度规划 + 交互切入预制动**（红灯墙 + 动态障碍占据 + 曲率限速，90×101 DP 表；对 Cut-In 目标提前 1.5s 柔和预降速） | `st_graph.c` `planning_node.cpp` | 由 `tools/speed_planner_sim.py --run-all` 对照验证 |
 | 规划-掉头 | N 把方向多段掉头（前进满舵弧 → 刹停换 R → 倒车反打 → 循环，≤5 把），512 点细生成 + 段感知下采样 64 | `planning_node.cpp` generate_uturn_trajectory | 生成一次即缓存重放，防「重规划抖动死循环」 |
-| 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（pipeline JSON 键 `ltv_mpc_enable=1` 启用，机动模式跳过；预测步数 `control.mpc_horizon` 恒为 param_registry 默认 60——它**不在** JSON 白名单里，写进配置不生效） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
+| 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（pipeline JSON 键 `ltv_mpc_enable=1` 启用，机动模式跳过；预测步数 `control.mpc_horizon` 走配置路径时恒为 param_registry 默认 60——它**不在** JSON 白名单里，写进配置不生效；运行时可经 `flowctl param set control.mpc_horizon` 改） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
 | 控制-纵向 | PID + ACC 跟车（anti-windup：error 翻负清正积分） | `control_node.cpp` | 20Hz |
 | 控制-机动 (M3) | ManeuverTracker：弧长推进 + D/R 挡位状态机 + 倒挡横向反馈反号 | `maneuver_tracker.h` | 掉头/泊车共用；header-only 可独立单测 |
 | 安全 | TTC 闸门（前车/迎头/行人/横向交叉，全部沿车头方向投影）+ MRM + 机动窗口豁免 + 模型置信度门（`ControlRaw.confidence < 0.5` 回退规则主干） | `safety_control_node.cpp` / `safety_arbiter.c` | FlowCoro 协程；只做限幅+紧急制动，不理解任务意图 |
