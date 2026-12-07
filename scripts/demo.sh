@@ -2,7 +2,7 @@
 # =============================================================================
 # KunAutoDrive Demo — 一键演示脚本 (v2 — 配置驱动插件架构)
 #
-# 使用 flow_launcher + pipeline.json 启动全链路节点插件。
+# 使用 flow_launcher + pipeline_demo.json（默认 demo 档；FLOW_PIPELINE 可覆盖）启动全链路节点插件。
 # 主流程不再自动弹浏览器（WSL/无头环境）；仅 --replay 模式会自动打开仪表盘。
 #
 # 用法:
@@ -679,9 +679,35 @@ PY
 TAIL_BEH_PID=$!
 record_pid "$TAIL_BEH_PID" beh_log_watcher
 
-echo "  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ┐"
-echo "  │  dynamics      DBSCAN        SM        Frenet       PID      │"
-echo "  └──────────────────────────────────────────────────────────────┘"
+# ── 栈行：按生效配置生成，不硬编码 ──────────────────────────
+# 口径铁律：横幅必须与实跑一致。物理/感知/控制标签一律从 pipeline JSON 读；
+# MPC 开关读 ltv_mpc_enable（control_node.cpp:1577 的真键，mpc_horizon 是死配置）。
+# 感知源标签（GT/SENSOR）由渲染器的 perception_source() 独家给出——demo.sh 不自己
+# 解析 perception.mode，否则节点默认值一改，横幅与状态栏的标签就会打架。
+PERC_SRC="$(python3 - "$PIPELINE" "$ROOT/tools/demo_status_panel.py" 2>/dev/null <<'PY'
+import importlib.util, json, sys
+try:
+    spec = importlib.util.spec_from_file_location("demo_status_panel", sys.argv[2])
+    panel = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(panel)
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+print(panel.perception_source(cfg))
+PY
+)" || true
+[ -n "$PERC_SRC" ] || PERC_SRC="GT"
+TERM_COLS="$(tput cols 2>/dev/null || echo "${COLUMNS:-120}")"
+case "$TERM_COLS" in ''|*[!0-9]*) TERM_COLS=120 ;; esac
+
+# 栈行盒（含上下边框）由渲染器整体输出，demo.sh 不再自己拼边框——
+# 边框宽度与内容宽度同源，不可能对不齐。
+STACK_LINES="$(python3 "$ROOT/tools/demo_status_panel.py" stack "$PIPELINE" 2>/dev/null || true)"
+if [ -n "$STACK_LINES" ]; then
+  printf '%s\n' "$STACK_LINES"
+else
+  echo "  (pipeline 读取失败，无法生成栈行；检查 config/pipeline_demo.json)"
+fi
 echo ""
 
 ELAPSED=0
@@ -734,19 +760,10 @@ while true; do
 
   # ── 主状态行 ──
   if [ -f "$JSON_FILE" ]; then
-    STATS=$(python3 -c "
-import json
-with open('$JSON_FILE') as f:
-    d=json.load(f)
-m=d.get('metrics',{})
-b=m.get('bus',{})
-l=m.get('latency',{})
-v=m.get('vehicle',{})
-beh=m.get('behavior',{})
-state=beh.get('state','?')
-lane=beh.get('committed_lane',-1)
-print(f\"pub={b.get('published',0)} del={b.get('delivered',0)} lat={l.get('avg_us',0)}us speed={v.get('speed',0):.1f}m/s beh={state} lane={lane}\")
-" 2>/dev/null)
+    # 总线延迟由渲染器从核心链 topic 的 lat_us 取，不再用 metrics.latency
+    # （那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，会显示成"零延迟"）。
+    STATS=$(python3 "$ROOT/tools/demo_status_panel.py" status "$JSON_FILE" "$PERC_SRC" "$TERM_COLS" 2>/dev/null || true)
+    [ -n "$STATS" ] || STATS="waiting for data..."
     printf "\r  ⏱ %3ds  |  %s  " "$ELAPSED" "$STATS"
   else
     printf "\r  ⏱ %3ds  |  waiting for data..." "$ELAPSED"

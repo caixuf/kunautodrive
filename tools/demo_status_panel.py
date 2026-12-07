@@ -91,6 +91,23 @@ def _truthy(value):
     return str(value).lower() in ("1", "true", "yes")
 
 
+def perception_source(cfg):
+    """感知源标签：GT（ground_truth 直读 vehicle/state）或 SENSOR（真点云）。
+
+    这是感知源标签的**唯一来源**：横幅（render_stack 的 perc_label）与状态栏
+    （render_status 的 `perc N GT|SENSOR`）都从这里派生。demo.sh 不自己解析
+    `perception.mode`——两处各写一份，节点默认值一改就会漂移。
+
+    取自 pipeline 里 perception 的 `mode` 参数，**不是** 拓扑里的 `scene.source`
+    （后者是前端渲染数据源开关，默认恒为 ground_truth）。
+    """
+    if not isinstance(cfg, dict):
+        raise TypeError("pipeline 顶层必须是对象")
+    mode, _declared_flag = _declared(_params(cfg, "perception"), "mode",
+                                      DEFAULTS[("perception", "mode")])
+    return "SENSOR" if str(mode) == "sensor" else "GT"
+
+
 # ── stack：按生效配置生成栈行盒 ─────────────────────────────
 
 def render_stack(cfg):
@@ -109,13 +126,14 @@ def render_stack(cfg):
 
     physics, physics_declared = _declared(flow, "physics_model",
                                            DEFAULTS[("flowsim", "physics_model")])
-    mode, mode_declared = _declared(perc, "mode", DEFAULTS[("perception", "mode")])
+    _mode, mode_declared = _declared(perc, "mode", DEFAULTS[("perception", "mode")])
     mpc_flag, mpc_declared = _declared(ctl, "ltv_mpc_enable",
                                         DEFAULTS[("control", "ltv_mpc_enable")])
     radar, radar_declared = _declared(sens, "enable_radar",
                                        DEFAULTS[("sensor_model", "enable_radar")])
 
-    perc_label = "sensor(DBSCAN)" if str(mode) == "sensor" else "GT(v/state)"
+    perc_label = ("sensor(DBSCAN)" if perception_source(cfg) == "SENSOR"
+                  else "GT(v/state)")
     ctl_label = "LTV-MPC" if _truthy(mpc_flag) else "PID+PD"
 
     content1 = (f"{str(physics):<12} {perc_label:<15} {'FSM':<8} "

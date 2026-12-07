@@ -131,6 +131,17 @@ class TestStack(unittest.TestCase):
         self.assertIn("节点默认", undeclared)
 
 
+class TestPerceptionSource(unittest.TestCase):
+    def test_perception_source_derives_tag_from_pipeline_mode(self):
+        self.assertEqual("SENSOR",
+                         panel.perception_source(_pipeline(perc_mode="sensor")))
+        self.assertEqual("GT",
+                         panel.perception_source(_pipeline(perc_mode="ground_truth")))
+        # 配置没声明 mode 时用节点默认值（ground_truth），不是配置写了它
+        self.assertEqual("GT",
+                         panel.perception_source(_pipeline(declare_mode=False)))
+
+
 class TestStatus(unittest.TestCase):
     def test_status_uses_core_topic_latency_not_fusion_latency(self):
         out = panel.render_status(_topology(latency_avg=0), "GT", 400)
