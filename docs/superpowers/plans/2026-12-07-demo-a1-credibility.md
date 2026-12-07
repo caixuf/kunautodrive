@@ -711,17 +711,96 @@ git show --stat HEAD | tail -5
 ## Task 4: `scripts/demo.sh` 接入渲染器（横幅 + 状态栏）
 
 **Files:**
-- Modify: `scripts/demo.sh:680-683`（栈行区）、`scripts/demo.sh:735-750`（状态行区）
+- Modify: `tools/demo_status_panel.py`（新增 public `perception_source(cfg)`；`render_stack` 改用它派生标签）
+- Modify: `tests/test_demo_status_panel.py`（新增 `TestPerceptionSource` 1 例）
+- Modify: `scripts/demo.sh`（文件头注释第 5 行、栈行区、状态行区）
 
 **Interfaces:**
 - Consumes: `tools/demo_status_panel.py`（Task 3）、`$PIPELINE`、`$JSON_FILE`
-- Produces: 横幅按配置生成；状态行按拓扑生成。
+- Produces: 横幅按配置生成；状态行按拓扑生成；感知源标签只有一个来源（渲染器的 `perception_source`）。
 
-- [ ] **Step 1: 替换栈行区**
+> **本任务的行号以内容为准**：下面给出的行号是计划撰写时的快照，之后文件已漂移
+> （实测当前：栈行区 682-685、状态行区 736-753、Summary 段 766-800）。**按代码内容
+> 定位替换**，不要按行号盲改。
+
+- [ ] **Step 1: 渲染器新增 `perception_source(cfg)`（感知源标签的唯一来源）**
+
+**为什么先做这一步**：`demo.sh` 要给状态栏一个 `GT|SENSOR` 标签，而横幅里的
+`GT(v/state)` / `sensor(DBSCAN)` 也从同一个 `perception.mode` 派生。若在 demo.sh 里
+另写一份「读 mode → 映射标签」的解析，就有了两处口径：节点默认值一改，横幅与状态栏
+的标签就会打架——这正是 A1 要消灭的病。所以把「mode → 感知源标签」这条规则收进
+渲染器，`demo.sh` 只调用，不自己解析。
+
+先写失败的测试（追加到 `tests/test_demo_status_panel.py` 的 `TestStack` 之后）：
+
+```python
+class TestPerceptionSource(unittest.TestCase):
+    def test_perception_source_derives_tag_from_pipeline_mode(self):
+        self.assertEqual("SENSOR",
+                         panel.perception_source(_pipeline(perc_mode="sensor")))
+        self.assertEqual("GT",
+                         panel.perception_source(_pipeline(perc_mode="ground_truth")))
+        # 配置没声明 mode 时用节点默认值（ground_truth），不是配置写了它
+        self.assertEqual("GT",
+                         panel.perception_source(_pipeline(declare_mode=False)))
+```
+
+运行测试确认失败：
+
+```bash
+cd ~/code/kunautodrive
+python3 -m unittest tests.test_demo_status_panel -v 2>&1 | tail -8
+```
+
+Expected: FAIL（`AttributeError: module 'demo_status_panel' has no attribute 'perception_source'`）。
+
+在 `tools/demo_status_panel.py` 的 `# ── stack：按生效配置生成栈行盒 ──` 段之前插入：
+
+```python
+def perception_source(cfg):
+    """感知源标签：GT（ground_truth 直读 vehicle/state）或 SENSOR（真点云）。
+
+    这是感知源标签的**唯一来源**：横幅（render_stack 的 perc_label）与状态栏
+    （render_status 的 `perc N GT|SENSOR`）都从这里派生。demo.sh 不自己解析
+    `perception.mode`——两处各写一份，节点默认值一改就会漂移。
+
+    取自 pipeline 里 perception 的 `mode` 参数，**不是** 拓扑里的 `scene.source`
+    （后者是前端渲染数据源开关，默认恒为 ground_truth）。
+    """
+    if not isinstance(cfg, dict):
+        raise TypeError("pipeline 顶层必须是对象")
+    mode, _declared_flag = _declared(_params(cfg, "perception"), "mode",
+                                      DEFAULTS[("perception", "mode")])
+    return "SENSOR" if str(mode) == "sensor" else "GT"
+```
+
+并把 `render_stack` 里的
+
+```python
+    perc_label = "sensor(DBSCAN)" if str(mode) == "sensor" else "GT(v/state)"
+```
+
+改为
+
+```python
+    perc_label = ("sensor(DBSCAN)" if perception_source(cfg) == "SENSOR"
+                  else "GT(v/state)")
+```
+
+再跑测试确认通过：
+
+```bash
+cd ~/code/kunautodrive
+python3 -m unittest tests.test_demo_status_panel -v 2>&1 | tail -8
+```
+
+Expected: 全部 PASS（16 个用例 = 原有 15 + 新增 1）。
+
+- [ ] **Step 2: 修文件头注释的档位漂移 + 替换栈行区**
 
 **同一步顺带修掉文件头注释的口径漂移**（Task 2 收尾时审阅发现，属 A1 造成的漂移，必须在本任务一并修掉）：`scripts/demo.sh:5` 仍写 `使用 flow_launcher + pipeline.json 启动全链路节点插件。`，而默认档已改成 `config/pipeline_demo.json`。把这一行改成指向 demo 档的表述（并保留 `FLOW_PIPELINE` 可覆盖这一事实），其余文件头内容不动。
 
-然后把 `scripts/demo.sh:680-684` 的
+然后把栈行区那三行硬编码
 
 ```bash
 echo "  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ┐"
@@ -736,25 +815,18 @@ echo ""
 # ── 栈行：按生效配置生成，不硬编码 ──────────────────────────
 # 口径铁律：横幅必须与实跑一致。物理/感知/控制标签一律从 pipeline JSON 读；
 # MPC 开关读 ltv_mpc_enable（control_node.cpp:1577 的真键，mpc_horizon 是死配置）。
-# 感知源标签给状态栏复用：GT（ground_truth 直读 vehicle/state）或 SENSOR（真点云）。
-PERC_SRC="$(python3 "$ROOT/tools/demo_status_panel.py" stack "$PIPELINE" >/dev/null 2>&1 \
-  && python3 - "$PIPELINE" <<'PY' 2>/dev/null
-import json, sys
+# 感知源标签（GT/SENSOR）由渲染器的 perception_source() 独家给出——demo.sh 不自己
+# 解析 perception.mode，否则节点默认值一改，横幅与状态栏的标签就会打架。
+PERC_SRC="$(python3 - "$PIPELINE" "$ROOT/tools/demo_status_panel.py" 2>/dev/null <<'PY'
+import importlib.util, json, sys
 try:
-    cfg = json.load(open(sys.argv[1]))
+    spec = importlib.util.spec_from_file_location("demo_status_panel", sys.argv[2])
+    panel = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(panel)
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
     raise SystemExit(1)
-for p in cfg.get("processes") or []:
-    if p.get("name") == "perception":
-        raw = p.get("params") or "{}"
-        try:
-            mode = str(json.loads(raw).get("mode", "ground_truth"))
-        except ValueError:
-            mode = "ground_truth"
-        print("SENSOR" if mode == "sensor" else "GT")
-        break
-else:
-    print("GT")
+print(panel.perception_source(cfg))
 PY
 )" || true
 [ -n "$PERC_SRC" ] || PERC_SRC="GT"
@@ -772,9 +844,9 @@ fi
 echo ""
 ```
 
-- [ ] **Step 2: 替换状态行区**
+- [ ] **Step 3: 替换状态行区**
 
-把 `scripts/demo.sh:735-750` 的
+把状态行区那整段
 
 ```bash
   if [ -f "$JSON_FILE" ]; then
@@ -811,7 +883,7 @@ print(f\"pub={b.get('published',0)} del={b.get('delivered',0)} lat={l.get('avg_u
   fi
 ```
 
-- [ ] **Step 3: 离线验证渲染器输出（不启动 demo）**
+- [ ] **Step 4: 离线验证渲染器输出（不启动 demo）**
 
 ```bash
 cd ~/code/kunautodrive
@@ -822,7 +894,7 @@ python3 tools/demo_status_panel.py status /tmp/a1_baseline/topology_pre.json GT 
 
 Expected: 第一条输出**五行盒**（上边框 + 三行内容 + 下边框，各行显示宽度相等；内容含 `kinematic` / `GT(v/state)` / `PID+PD` / `MPC: off` 与来源标注）；第二条含 `perc 49 GT`、`trk 50`、`bus max <非零>us`；第三条不含 `bus max`（窄屏降级）。
 
-- [ ] **Step 4: 跑 demo 看横幅与状态栏**
+- [ ] **Step 5: 跑 demo 看横幅与状态栏**
 
 ```bash
 cd ~/code/kunautodrive
@@ -831,11 +903,14 @@ env -u LD_LIBRARY_PATH timeout 240 bash scripts/demo.sh 25 --no-browser 2>&1 | g
 
 Expected: 五行盒显示 `kinematic / GT(v/state) / FSM / Frenet/ST / PID+PD`、`MPC: off (节点默认)` 与来源标注（`config/pipeline_demo.json` 未声明 `control.ltv_mpc_enable`，故标"节点默认"，不冒充配置写了该键）；状态行含 `perc N GT`、`trk N`、`mpc=off`、`bus max ...us`。
 
-- [ ] **Step 5: 提交**
+注意：`scripts/demo.sh` 开了 `set -e`（第 21 行），渲染器调用必须都有 `|| true` 兜底，
+否则渲染器一旦非零退出会把整个 demo 带崩。改完先确认 demo 能真正跑到状态行。
+
+- [ ] **Step 6: 提交**
 
 ```bash
 cd ~/code/kunautodrive
-git add scripts/demo.sh
+git add scripts/demo.sh tools/demo_status_panel.py tests/test_demo_status_panel.py
 git commit -m "feat(demo): render stack banner and status line via demo_status_panel"
 git show --stat HEAD | tail -3
 ```
@@ -969,7 +1044,7 @@ cd ~/code/kunautodrive
 python3 -m unittest tests.test_demo_status_panel -v 2>&1 | tail -12
 ```
 
-Expected: 全部 PASS（18 个用例 = 现有 15 个 + 新增 3 个 summary）。
+Expected: 全部 PASS（19 个用例 = 现有 16 个 + 新增 3 个 summary）。
 
 - [ ] **Step 5: 替换 demo.sh 的 Summary 段**
 
