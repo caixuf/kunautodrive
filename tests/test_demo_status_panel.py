@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """demo_status_panel 的渲染契约测试（unittest 风格，与 tests/ 下其余 python 测试一致）。
 
-守三件容易被改坏的事：
+守四件容易被改坏的事：
   1. 栈行盒必须**按配置生成**（感知源、物理模型、MPC 开关都从 pipeline 读），
-     不许回退成硬编码文案；盒内各行必须等宽、边框闭合、真实配置值不被截断；
+     不许回退成硬编码文案；盒内各行必须**显示宽度**相等、边框闭合、真实配置值
+     不被截断（CJK 是全角，按字符数等宽会让右边框在终端里歪出去）；
   2. 配置里**没声明**的键，标签要写"节点默认"，不许冒充配置写了该键；
   3. 状态行的总线延迟必须取核心链 topic 的 lat_us 最大值（标签 `bus max`），
      **不能**用 metrics.latency（那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，
      会显示成"零延迟"）；宽度不够时按 bus → 安全 → gap 顺序丢尾部。
+  4. 显示宽度必须按终端规则算（CJK 全角 2 列），不能按 len() 算。
 
 运行：python3 -m unittest tests.test_demo_status_panel -v
 或：  python3 tests/test_demo_status_panel.py
@@ -19,12 +21,19 @@ import importlib.util
 import json
 import pathlib
 import unittest
+import unicodedata
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location(
     "demo_status_panel", ROOT / "tools" / "demo_status_panel.py")
 panel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(panel)
+
+
+def display_width(text):
+    """独立于被测实现，按终端规则算显示宽度（CJK 全角算 2 列）。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in text)
 
 
 def _pipeline(perc_mode="ground_truth", ltv=0, physics="kinematic", radar=0,
@@ -95,11 +104,19 @@ class TestStack(unittest.TestCase):
     def test_stack_box_is_closed_and_evenly_widened(self):
         lines = panel.render_stack(_pipeline()).splitlines()
         self.assertEqual(5, len(lines))
-        self.assertEqual(1, len(set(len(line) for line in lines)))
+        self.assertEqual(1, len(set(display_width(line) for line in lines)))
         self.assertTrue(lines[0].startswith("  ┌") and lines[0].endswith("┐"), lines[0])
         self.assertTrue(lines[-1].startswith("  └") and lines[-1].endswith("┘"), lines[-1])
         for line in lines[1:-1]:
             self.assertTrue(line.startswith("  │") and line.endswith("│"), line)
+
+    def test_stack_box_aligns_in_display_columns_for_cjk_rows(self):
+        # 含中文的盒子必须按显示宽度对齐：右竖线的终端列必须一致。
+        lines = panel.render_stack(_pipeline()).splitlines()
+        columns = []
+        for line in lines:
+            columns.append(display_width(line[:-1]))
+        self.assertEqual(1, len(set(columns)), columns)
 
     def test_stack_does_not_truncate_real_config_values(self):
         out = panel.render_stack(_pipeline(physics="kinematic_bicycle", ltv=1))
@@ -137,6 +154,9 @@ class TestStatus(unittest.TestCase):
         out = panel.render_status(_topology(), "GT", 70)
         self.assertLessEqual(len(out), 70)
         self.assertTrue(out.endswith("…"), out)
+
+    def test_status_zero_width_returns_empty(self):
+        self.assertEqual("", panel.render_status(_topology(), "GT", 0))
 
     def test_status_handles_missing_fields_without_raising(self):
         out = panel.render_status({"metrics": {}}, "GT", 400)

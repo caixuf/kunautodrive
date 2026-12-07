@@ -20,12 +20,15 @@ demo.sh 只负责取数与清屏，**所有**"给人看的文案"都在这里渲
     不写 `p50`——本仓库里 p50 一律指百分位，最大值不能挂 p50 的名字。
   * 拓扑未导出的量（如 TTC）不派生、不显示，宁可少一个字段也不给假数。
   * 配置里没声明的参数，标签写"节点默认"，不冒充配置写了该键。
+  * 盒宽按**终端显示宽度**算（中文全角算 2 列），不按字符数——按字符数算会
+    让右边框在终端里歪 6~8 列。
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import unicodedata
 
 CORE_TOPICS = ("vehicle/state", "perception/obstacles", "planning/trajectory", "control/cmd")
 
@@ -39,6 +42,17 @@ DEFAULTS = {
     ("sensor_model", "enable_radar"): 0,
     ("flowsim", "physics_model"): "kinematic",
 }
+
+
+def display_width(text):
+    """终端显示宽度：CJK 全角/宽字符算 2 列，其余算 1 列。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in text)
+
+
+def _pad(text, width):
+    """按显示宽度右侧补空格，使文本在终端里占满 width 列。"""
+    return text + " " * max(0, width - display_width(text))
 
 
 def _params(cfg, name):
@@ -80,9 +94,9 @@ def _truthy(value):
 # ── stack：按生效配置生成栈行盒 ─────────────────────────────
 
 def render_stack(cfg):
-    """渲染五行栈行盒：上边框 + 三行内容 + 下边框，各行等宽。
+    """渲染五行栈行盒：上边框 + 三行内容 + 下边框，各行显示宽度相等。
 
-    盒宽自适应（取上边框文案宽度与最长内容行的较大值），所以真实配置值
+    盒宽自适应（取上边框文案与最长内容行的显示宽度较大值），所以真实配置值
     （physics_model=kinematic、mode=sensor 等）永远不会被截断。
     """
     if not isinstance(cfg, dict):
@@ -114,12 +128,13 @@ def render_stack(cfg):
                 f"({'physics_model' if physics_declared else '节点默认'})"
                 f"   感知: {perc_label} ({'mode' if mode_declared else '节点默认'})")
 
-    width = max(len(STACK_TOP_TEXT), len(content1), len(content2), len(content3))
+    width = max(display_width(STACK_TOP_TEXT),
+                display_width(content1), display_width(content2), display_width(content3))
     return "\n".join([
-        "  ┌" + STACK_TOP_TEXT.ljust(width, "─") + "┐",
-        "  │" + content1.ljust(width) + "│",
-        "  │" + content2.ljust(width) + "│",
-        "  │" + content3.ljust(width) + "│",
+        "  ┌" + _pad(STACK_TOP_TEXT, width) + "┐",
+        "  │" + _pad(content1, width) + "│",
+        "  │" + _pad(content2, width) + "│",
+        "  │" + _pad(content3, width) + "│",
         "  └" + "─" * width + "┘",
     ])
 
@@ -177,9 +192,9 @@ def render_status(topology, perc_src, width=120):
         out = " | ".join(group)
         if len(out) <= width:
             return out
-    if len(out) > width:
-        out = out[:max(width - 1, 0)] + "…"
-    return out
+    if width <= 0:
+        return ""
+    return out[:max(width - 1, 0)] + "…"
 
 
 # ── CLI ─────────────────────────────────────────────────────
