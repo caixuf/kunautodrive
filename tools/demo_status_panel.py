@@ -6,7 +6,7 @@ demo.sh 只负责取数与清屏，**所有**"给人看的文案"都在这里渲
   2. 口径只在一处定义，不会出现"横幅说 MPC 开了、控制日志说没开"。
 
 三个子命令：
-  stack   <pipeline.json>                     → 两行栈行（内宽固定 64 列）
+  stack   <pipeline.json>                     → 五行栈行盒（含上下边框）
   status  <topology.json> <perc_src> [width]  → 一行实时状态
   summary <topology.json> <perc_src>          → 收尾证据块
 
@@ -14,10 +14,12 @@ demo.sh 只负责取数与清屏，**所有**"给人看的文案"都在这里渲
   * 感知源标签来自 pipeline 里 perception 的 `mode` 参数，**不是** 拓扑里的
     `scene.source`——后者是前端渲染数据源开关（monitor_node.c:1819-1821），
     默认恒为 ground_truth，与感知是否走真点云无关。
-  * 总线延迟取核心链 topic 的 `topics[].lat_us` 最大值；`metrics.latency` 是
+  * 总线延迟取核心链 topic 的 `topics[].lat_us` **最大值**；`metrics.latency` 是
     fusion 的 GPS 路径延迟（fusion_node.cpp:659-663，无 GPS 样本时恒 0），
-    拿它当总线延迟会把"没有 GPS 样本"显示成"零延迟"。
+    拿它当总线延迟会把"没有 GPS 样本"显示成"零延迟"。标签写 `bus max`，
+    不写 `p50`——本仓库里 p50 一律指百分位，最大值不能挂 p50 的名字。
   * 拓扑未导出的量（如 TTC）不派生、不显示，宁可少一个字段也不给假数。
+  * 配置里没声明的参数，标签写"节点默认"，不冒充配置写了该键。
 """
 
 from __future__ import annotations
@@ -26,15 +28,23 @@ import json
 import sys
 
 CORE_TOPICS = ("vehicle/state", "perception/obstacles", "planning/trajectory", "control/cmd")
-STACK_INNER_WIDTH = 64
 
+# 栈行盒的上边框文案；盒宽自适应，保证各行等宽且真实配置值不被截断。
+STACK_TOP_TEXT = "─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control "
 
-# ── 小工具 ──────────────────────────────────────────────────
+# 配置里没声明该键时生效的节点默认值（与各节点 param_register 的默认值一致）。
+DEFAULTS = {
+    ("perception", "mode"): "ground_truth",
+    ("control", "ltv_mpc_enable"): 0,
+    ("sensor_model", "enable_radar"): 0,
+    ("flowsim", "physics_model"): "kinematic",
+}
+
 
 def _params(cfg, name):
-    for p in cfg.get("processes") or []:
-        if p.get("name") == name:
-            raw = p.get("params")
+    for proc in cfg.get("processes") or []:
+        if proc.get("name") == name:
+            raw = proc.get("params")
             if not raw:
                 return {}
             try:
@@ -42,6 +52,13 @@ def _params(cfg, name):
             except (TypeError, ValueError):
                 return {}
     return {}
+
+
+def _declared(params, key, default):
+    """返回 (有效值, 是否由配置声明)。"""
+    if key in params:
+        return params[key], True
+    return default, False
 
 
 def _num(value, nd=1, dash="--"):
@@ -56,35 +73,68 @@ def _get(dct, key, dash="--"):
     return dash if value is None else value
 
 
-# ── stack：按生效配置生成栈行 ───────────────────────────────
+def _truthy(value):
+    return str(value).lower() in ("1", "true", "yes")
+
+
+# ── stack：按生效配置生成栈行盒 ─────────────────────────────
 
 def render_stack(cfg):
-    """返回两行栈行文本（不含上下边框），每行内宽恰好 STACK_INNER_WIDTH。"""
+    """渲染五行栈行盒：上边框 + 三行内容 + 下边框，各行等宽。
+
+    盒宽自适应（取上边框文案宽度与最长内容行的较大值），所以真实配置值
+    （physics_model=kinematic、mode=sensor 等）永远不会被截断。
+    """
+    if not isinstance(cfg, dict):
+        raise TypeError("pipeline 顶层必须是对象")
+
     flow = _params(cfg, "flowsim")
     perc = _params(cfg, "perception")
     ctl = _params(cfg, "control")
     sens = _params(cfg, "sensor_model")
 
-    physics = str(flow.get("physics_model", "kinematic"))
-    perc_label = "sensor(DBSCAN)" if str(perc.get("mode", "ground_truth")) == "sensor" \
-        else "GT(v/state)"
-    mpc_flag = ctl.get("ltv_mpc_enable", 0)
-    mpc_on = str(mpc_flag).lower() in ("1", "true", "yes")
-    ctl_label = "LTV-MPC" if mpc_on else "PID+PD"
-    radar = "on" if str(sens.get("enable_radar", 0)).lower() in ("1", "true", "yes") else "off"
+    physics, physics_declared = _declared(flow, "physics_model",
+                                           DEFAULTS[("flowsim", "physics_model")])
+    mode, mode_declared = _declared(perc, "mode", DEFAULTS[("perception", "mode")])
+    mpc_flag, mpc_declared = _declared(ctl, "ltv_mpc_enable",
+                                        DEFAULTS[("control", "ltv_mpc_enable")])
+    radar, radar_declared = _declared(sens, "enable_radar",
+                                       DEFAULTS[("sensor_model", "enable_radar")])
 
-    row1 = (f"  {physics:<14}{perc_label:<14}{'FSM':<11}"
-            f"{'Frenet/ST':<13}{ctl_label:<10}")
-    row2 = (f"  MPC: {'on' if mpc_on else 'off'} (ltv_mpc_enable={mpc_flag})  "
-            f"雷达: {radar}  物理: {physics}")
-    return "\n".join([row1[:STACK_INNER_WIDTH].ljust(STACK_INNER_WIDTH),
-                      row2[:STACK_INNER_WIDTH].ljust(STACK_INNER_WIDTH)])
+    perc_label = "sensor(DBSCAN)" if str(mode) == "sensor" else "GT(v/state)"
+    ctl_label = "LTV-MPC" if _truthy(mpc_flag) else "PID+PD"
+
+    content1 = (f"{str(physics):<12} {perc_label:<15} {'FSM':<8} "
+                f"{'Frenet/ST':<12} {ctl_label:<8}")
+    content2 = (f"MPC: {'on' if _truthy(mpc_flag) else 'off'} "
+                f"({f'ltv_mpc_enable={mpc_flag}' if mpc_declared else '节点默认'})"
+                f"   雷达: {'on' if _truthy(radar) else 'off'} "
+                f"({f'enable_radar={radar}' if radar_declared else '节点默认'})")
+    content3 = (f"物理: {physics} "
+                f"({'physics_model' if physics_declared else '节点默认'})"
+                f"   感知: {perc_label} ({'mode' if mode_declared else '节点默认'})")
+
+    width = max(len(STACK_TOP_TEXT), len(content1), len(content2), len(content3))
+    return "\n".join([
+        "  ┌" + STACK_TOP_TEXT.ljust(width, "─") + "┐",
+        "  │" + content1.ljust(width) + "│",
+        "  │" + content2.ljust(width) + "│",
+        "  │" + content3.ljust(width) + "│",
+        "  └" + "─" * width + "┘",
+    ])
 
 
 # ── status：一行实时状态 ────────────────────────────────────
 
 def render_status(topology, perc_src, width=120):
-    """把拓扑快照渲染成一行状态；宽度不足时按 bus → 安全 → gap 顺序丢尾部。"""
+    """把拓扑快照渲染成一行状态；宽度不足时按 bus → 安全 → gap 顺序丢尾部。
+
+    丢完可选字段仍超宽时截断并以 "…" 标注——绝不让终端悄悄折行，
+    也不让被截掉的字段看起来还在。
+    """
+    if not isinstance(topology, dict):
+        raise TypeError("topology 顶层必须是对象")
+
     metrics = topology.get("metrics") or {}
     veh = metrics.get("vehicle") or {}
     beh = metrics.get("behavior") or {}
@@ -113,22 +163,22 @@ def render_status(topology, perc_src, width=120):
                   f"deg{_get(deg, 'level')}"]
     lats = [t.get("lat_us") for t in (metrics.get("topics") or [])
             if t.get("topic") in CORE_TOPICS and isinstance(t.get("lat_us"), (int, float))]
-    bus_p50 = int(max(lats)) if lats else None
-    opt_bus = [f"bus p50 {bus_p50}us" if bus_p50 is not None else "bus p50 --",
+    bus_max = int(max(lats)) if lats else None
+    opt_bus = [f"bus max {bus_max}us" if bus_max is not None else "bus max --",
                f"drop {_get(bus, 'dropped')}"]
 
-    groups = [core,
-              core + opt_gap,
+    # 从最宽到最窄依次尝试：先保留全部，宽度不够再按 bus → 安全 → gap 丢尾部。
+    groups = [core + opt_gap + opt_safety + opt_bus,
               core + opt_gap + opt_safety,
-              core + opt_gap + opt_safety + opt_bus]
-    # 从最全的一组往回退：宽度不够时按 bus → 安全 → gap 顺序丢尾部字段。
-    # 循环体内先赋值再判断，最后一次赋值是最小的 core 组——连 core 都放不下时
-    # 也返回它（宁可超宽也不给空行）。
+              core + opt_gap,
+              core]
     out = ""
-    for group in reversed(groups):
+    for group in groups:
         out = " | ".join(group)
         if len(out) <= width:
-            break
+            return out
+    if len(out) > width:
+        out = out[:max(width - 1, 0)] + "…"
     return out
 
 
@@ -136,7 +186,8 @@ def render_status(topology, perc_src, width=120):
 
 def _main(argv):
     if len(argv) < 3:
-        print(__doc__, file=sys.stderr)
+        print("usage: demo_status_panel.py {stack|status|summary} <input> [args]",
+              file=sys.stderr)
         return 2
     cmd, path = argv[1], argv[2]
     try:
@@ -146,15 +197,23 @@ def _main(argv):
         print(f"demo_status_panel: 无法读取 {path}: {exc}", file=sys.stderr)
         return 1
     if not isinstance(data, dict):
-        print(f"demo_status_panel: {path} 顶层不是 JSON 对象", file=sys.stderr)
+        print(f"demo_status_panel: {path} 顶层必须是 JSON 对象", file=sys.stderr)
         return 1
     if cmd == "stack":
-        print(render_stack(data))
+        try:
+            print(render_stack(data))
+        except TypeError as exc:
+            print(f"demo_status_panel: {exc}", file=sys.stderr)
+            return 1
         return 0
     if cmd == "status":
         perc_src = argv[3] if len(argv) > 3 else "--"
         width = int(argv[4]) if len(argv) > 4 and argv[4].isdigit() else 120
-        print(render_status(data, perc_src, width))
+        try:
+            print(render_status(data, perc_src, width))
+        except TypeError as exc:
+            print(f"demo_status_panel: {exc}", file=sys.stderr)
+            return 1
         return 0
     print(f"demo_status_panel: 未知子命令 {cmd}", file=sys.stderr)
     return 2

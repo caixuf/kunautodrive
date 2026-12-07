@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""demo_status_panel 的渲染契约测试。
+"""demo_status_panel 的渲染契约测试（unittest 风格，与 tests/ 下其余 python 测试一致）。
 
 守三件容易被改坏的事：
-  1. 横幅/栈行必须**按配置生成**（感知源、物理模型、MPC 开关都从 pipeline 读），
-     不许回退成硬编码文案；
-  2. 状态行的总线延迟必须取核心链 topic 的 lat_us，**不能**用 metrics.latency
-     （那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，会显示成"零延迟"）；
-  3. 窄终端必须按固定顺序丢可选尾部字段，且缺字段时显示 "--" 而不是抛异常。
+  1. 栈行盒必须**按配置生成**（感知源、物理模型、MPC 开关都从 pipeline 读），
+     不许回退成硬编码文案；盒内各行必须等宽、边框闭合、真实配置值不被截断；
+  2. 配置里**没声明**的键，标签要写"节点默认"，不许冒充配置写了该键；
+  3. 状态行的总线延迟必须取核心链 topic 的 lat_us 最大值（标签 `bus max`），
+     **不能**用 metrics.latency（那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，
+     会显示成"零延迟"）；宽度不够时按 bus → 安全 → gap 顺序丢尾部。
 
-运行：python3 -m pytest tests/test_demo_status_panel.py -v
+运行：python3 -m unittest tests.test_demo_status_panel -v
 或：  python3 tests/test_demo_status_panel.py
 """
 
@@ -17,9 +18,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
-import sys
-
-import pytest
+import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location(
@@ -28,14 +27,22 @@ panel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(panel)
 
 
-def _pipeline(perc_mode="ground_truth", ltv=0, physics="kinematic", radar=0):
-    def params(d):
-        return json.dumps(d)
+def _pipeline(perc_mode="ground_truth", ltv=0, physics="kinematic", radar=0,
+              declare_mpc=True, declare_mode=True):
+    def params(mapping):
+        return json.dumps(mapping)
+
+    perc_params = {"frequency_hz": 10.0}
+    if declare_mode:
+        perc_params["mode"] = perc_mode
+    ctl_params = {"pid_kp": 800.0}
+    if declare_mpc:
+        ctl_params["ltv_mpc_enable"] = ltv
     return {
         "processes": [
             {"name": "flowsim", "params": params({"physics_model": physics})},
-            {"name": "perception", "params": params({"mode": perc_mode})},
-            {"name": "control", "params": params({"ltv_mpc_enable": ltv})},
+            {"name": "perception", "params": params(perc_params)},
+            {"name": "control", "params": params(ctl_params)},
             {"name": "sensor_model", "params": params({"enable_radar": radar})},
         ]
     }
@@ -68,64 +75,79 @@ def _topology(latency_avg=0, core_lat=(191, 250, 20, 57)):
     }
 
 
-def test_stack_reflects_perception_mode():
-    out = panel.render_stack(_pipeline(perc_mode="sensor"))
-    assert "sensor(DBSCAN)" in out
-    assert "GT(v/state)" not in out
+class TestStack(unittest.TestCase):
+    def test_stack_reflects_perception_mode(self):
+        out = panel.render_stack(_pipeline(perc_mode="sensor"))
+        self.assertIn("sensor(DBSCAN)", out)
+        self.assertNotIn("GT(v/state)", out)
+
+    def test_stack_reflects_ground_truth_mode(self):
+        self.assertIn("GT(v/state)", panel.render_stack(_pipeline(perc_mode="ground_truth")))
+
+    def test_stack_reflects_mpc_switch(self):
+        self.assertNotIn("LTV-MPC", panel.render_stack(_pipeline(ltv=0)))
+        self.assertIn("LTV-MPC", panel.render_stack(_pipeline(ltv=1)))
+
+    def test_stack_reflects_physics_model(self):
+        self.assertIn("kinematic", panel.render_stack(_pipeline(physics="kinematic")))
+        self.assertIn("dynamic", panel.render_stack(_pipeline(physics="dynamic")))
+
+    def test_stack_box_is_closed_and_evenly_widened(self):
+        lines = panel.render_stack(_pipeline()).splitlines()
+        self.assertEqual(5, len(lines))
+        self.assertEqual(1, len(set(len(line) for line in lines)))
+        self.assertTrue(lines[0].startswith("  ┌") and lines[0].endswith("┐"), lines[0])
+        self.assertTrue(lines[-1].startswith("  └") and lines[-1].endswith("┘"), lines[-1])
+        for line in lines[1:-1]:
+            self.assertTrue(line.startswith("  │") and line.endswith("│"), line)
+
+    def test_stack_does_not_truncate_real_config_values(self):
+        out = panel.render_stack(_pipeline(physics="kinematic_bicycle", ltv=1))
+        self.assertIn("kinematic_bicycle", out)
+        self.assertIn("LTV-MPC", out)
+
+    def test_stack_marks_declared_vs_default_provenance(self):
+        declared = panel.render_stack(_pipeline(declare_mpc=True, ltv=1))
+        self.assertIn("ltv_mpc_enable=1", declared)
+        undeclared = panel.render_stack(_pipeline(declare_mpc=False))
+        self.assertNotIn("ltv_mpc_enable=", undeclared)
+        self.assertIn("节点默认", undeclared)
 
 
-def test_stack_reflects_ground_truth_mode():
-    out = panel.render_stack(_pipeline(perc_mode="ground_truth"))
-    assert "GT(v/state)" in out
+class TestStatus(unittest.TestCase):
+    def test_status_uses_core_topic_latency_not_fusion_latency(self):
+        out = panel.render_status(_topology(latency_avg=0), "GT", 400)
+        self.assertIn("bus max 250us", out)
+        self.assertNotIn("bus max 0us", out)
 
+    def test_status_shows_perception_source_and_counts(self):
+        out = panel.render_status(_topology(), "SENSOR", 400)
+        self.assertIn("perc 50 SENSOR", out)
+        self.assertIn("trk 48", out)
+        self.assertIn("pred 0", out)
 
-def test_stack_reflects_mpc_switch():
-    assert "LTV-MPC" not in panel.render_stack(_pipeline(ltv=0))
-    assert "LTV-MPC" in panel.render_stack(_pipeline(ltv=1))
+    def test_status_drops_optional_tail_when_narrow(self):
+        wide = panel.render_status(_topology(), "GT", 400)
+        narrow = panel.render_status(_topology(), "GT", len(wide) - 10)
+        self.assertIn("bus max", wide)
+        self.assertNotIn("bus max", narrow)
+        self.assertIn("v 12.3m/s", narrow)
 
+    def test_status_respects_width_when_even_core_exceeds_it(self):
+        out = panel.render_status(_topology(), "GT", 70)
+        self.assertLessEqual(len(out), 70)
+        self.assertTrue(out.endswith("…"), out)
 
-def test_stack_reflects_physics_model():
-    assert "kinematic" in panel.render_stack(_pipeline(physics="kinematic"))
-    assert "dynamic" in panel.render_stack(_pipeline(physics="dynamic"))
+    def test_status_handles_missing_fields_without_raising(self):
+        out = panel.render_status({"metrics": {}}, "GT", 400)
+        self.assertIn("--", out)
+        self.assertTrue(out.strip())
 
-
-def test_stack_lines_have_fixed_inner_width():
-    for line in panel.render_stack(_pipeline()).splitlines():
-        assert len(line) == 64, f"栈行内宽不一致: {len(line)}"
-
-
-def test_status_uses_core_topic_latency_not_fusion_latency():
-    out = panel.render_status(_topology(latency_avg=0), "GT", 200)
-    assert "bus p50 250us" in out
-    assert "lat=0" not in out
-
-
-def test_status_shows_perception_source_and_counts():
-    out = panel.render_status(_topology(), "SENSOR", 200)
-    assert "perc 50 SENSOR" in out
-    assert "trk 48" in out
-    assert "pred 0" in out
-
-
-def test_status_drops_optional_tail_when_narrow():
-    wide = panel.render_status(_topology(), "GT", 400)
-    narrow = panel.render_status(_topology(), "GT", 70)
-    assert "bus p50" in wide
-    assert "bus p50" not in narrow
-    assert "v 12.3m/s" in narrow
-
-
-def test_status_handles_missing_fields_without_raising():
-    out = panel.render_status({"metrics": {}}, "GT", 200)
-    assert "--" in out
-    assert out.strip()
-
-
-def test_status_reports_mpc_runtime_flag():
-    topo = _topology()
-    topo["metrics"]["control_debug"]["mpc_used"] = True
-    assert "mpc=on" in panel.render_status(topo, "GT", 200)
+    def test_status_reports_mpc_runtime_flag(self):
+        topo = _topology()
+        topo["metrics"]["control_debug"]["mpc_used"] = True
+        self.assertIn("mpc=on", panel.render_status(topo, "GT", 400))
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+    unittest.main()
