@@ -67,7 +67,8 @@ python3 ci/evaluators/demo_evaluator.py --duration 45 --interval 0.5 \
   --json-out /tmp/a1_baseline/demo_evaluator_pre.json 2>&1 | tail -30
 ```
 
-Expected: 评估器输出 PASS/WARN 汇总，并写出 `/tmp/a1_baseline/demo_evaluator_pre.json`。
+Expected: 评估器输出 PASS/WARN/FAIL 汇总，并写出 `/tmp/a1_baseline/demo_evaluator_pre.json`。
+**注意**：评估器会把 `config/pipeline.json` 的 `scenario_file` 临时改成 `scenarios/park_to_park_city.json` 再于收尾还原（跑完 `git status --short` 应为空）；它跑的是**旗舰场景**（600s 全程），45s 切片在"开到车位"这类判据上必然 FAIL —— 基线比较的是**数值**，不是 PASS/FAIL 判定。
 
 - [ ] **Step 4: 留存改前拓扑快照（用于字段核对与渲染单测）**
 
@@ -1065,17 +1066,31 @@ python3 - <<'PY'
 import json
 pre = json.load(open("/tmp/a1_baseline/demo_evaluator_pre.json"))
 post = json.load(open("/tmp/a1_baseline/demo_evaluator_post.json"))
-keys = ("avg_speed_mps", "lane_error_m", "collisions", "stagnation_duration_s",
-        "lane_change_count", "yaw_jitter")
-for k in keys:
-    a, b = pre.get(k), post.get(k)
+# 评估器 JSON 结构：{result, metrics:{...}, failures, warnings, samples, run}
+# 指标在 metrics.* 下；result 是总判定（PASS/FAIL）。
+pm, qm = pre.get("metrics") or {}, post.get("metrics") or {}
+print("result: pre=%s post=%s" % (pre.get("result"), post.get("result")))
+# 仿真受墙钟 pacing 影响（非确定性），阈值留噪声余量；硬判据 result 前后必须一致。
+tolerances = {
+    "avg_speed_mps": (0.20, 0.5),
+    "max_lane_error_m": (0.25, 1.0),
+    "lane_change_count": (0.50, 1.0),
+    "stagnation_duration_s": (0.30, 5.0),
+    "min_ttc_s": (0.30, 0.3),
+    "yaw_rate_rms_radps": (0.30, 0.02),
+    "max_npc_speed_mps": (0.30, 3.0),
+}
+for k, (rel, abs_tol) in tolerances.items():
+    a, b = pm.get(k), qm.get(k)
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        tol = max(0.05 * abs(a), 0.1)
-        print(f"{k}: pre={a} post={b} {'OK' if abs(a-b) <= tol else 'DELTA!'}")
+        tol = max(rel * abs(a), abs_tol)
+        print(f"{k}: pre={a:.4g} post={b:.4g} {'OK' if abs(a-b) <= tol else 'DELTA!'}")
     else:
-        print(f"{k}: pre={a} post={b}")
+        print(f"{k}: pre={a} post={b} (缺项)")
 PY
 ```
+
+Expected: `result` 前后一致（改前基线为 FAIL——45s 切片跑不完 600s 旗舰场景"开到车位"的判据，属预期，**比较的是数值不是判定**）；数值项均 `OK`。若出现 `DELTA!`，说明引入了行为变化，必须回查 Task 2/4/5 是否误改行为路径。
 
 Expected: 数值项均 `OK`；若出现 `DELTA!`，说明引入了行为变化，必须回查 Task 2/4/5 是否误改行为路径。
 
