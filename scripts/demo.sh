@@ -827,8 +827,13 @@ echo ""
 echo "═══ Pipeline Summary ═══"
 
 # 汇总唯一事实源 = /tmp/flow_topology.json（monitor 聚合后的公共数据源）。
-# 收尾证据块由渲染器统一出口（tools/demo_status_panel.py summary），文案口径
-# 与横幅/状态行同源，不会出现"横幅说 MPC 开了、收尾说没开"。
+# 收尾证据块由渲染器统一出口（tools/demo_status_panel.py summary），与状态行同源：
+# 同一套渲染器、同一份 perc_src，感知源等口径不会各说各话。
+# 但 MPC 这两处口径本就不同：横幅的 MPC 读**配置档** control.ltv_mpc_enable
+# （配置未声明则显示"节点默认"），收尾的 mpc= 读**运行时**
+# metrics.control_debug.mpc_used（这一轮是否真走了 MPC）。配置关掉而运行时
+# 回退条件成立时 control 仍可能把 mpc_used 置 true，于是横幅与收尾会不一致
+# ——那是如实呈现两个不同口径，不是 bug。
 python3 "$ROOT/tools/demo_status_panel.py" summary "$JSON_FILE" "$PERC_SRC" || true
 echo ""
 echo "  Logs       : $LOG_DIR/{launcher,flowsim,planning,control,...}.log"

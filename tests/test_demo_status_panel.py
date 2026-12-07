@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """demo_status_panel 的渲染契约测试（unittest 风格，与 tests/ 下其余 python 测试一致）。
 
-守四件容易被改坏的事：
+守五件容易被改坏的事：
   1. 栈行盒必须**按配置生成**（感知源、物理模型、MPC 开关都从 pipeline 读），
      不许回退成硬编码文案；盒内各行必须**显示宽度**相等、边框闭合、真实配置值
      不被截断（CJK 是全角，按字符数等宽会让右边框在终端里歪出去）；
@@ -10,6 +10,9 @@
      **不能**用 metrics.latency（那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，
      会显示成"零延迟"）；宽度不够时按 bus → 安全 → gap 顺序丢尾部。
   4. 显示宽度必须按终端规则算（CJK 全角 2 列），不能按 len() 算。
+  5. 收尾证据块九段的**顺序**与**字段**是契约：重排段序、字段被改名、缺字段
+     被凭空造数字（`--` 变 `0`）、零频列表口径放宽、感知源标签回退到
+     `scene.source` —— 每一条都得让对应用例变红。
 
 运行：python3 -m unittest tests.test_demo_status_panel -v
 或：  python3 tests/test_demo_status_panel.py
@@ -20,6 +23,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import re
 import unittest
 import unicodedata
 
@@ -64,6 +68,9 @@ def _topology(latency_avg=0, core_lat=(191, 250, 20, 57)):
         {"topic": "planning/trajectory", "lat_us": core_lat[2], "freq": 20.8, "subs": 11},
         {"topic": "control/cmd", "lat_us": core_lat[3], "freq": 20.7, "subs": 9},
         {"topic": "sensor/gps", "lat_us": 0, "freq": 0, "subs": 3},
+        # 零频但**无订阅**（真实拓扑里 sim/collision / model_ota/ab_result 就是
+        # 这样）：不该被列进"零频"，用来钉住 subs > 0 那一半过滤条件。
+        {"topic": "sim/collision", "lat_us": 0, "freq": 0, "subs": 0},
     ]
     return {
         "metrics": {
@@ -74,11 +81,16 @@ def _topology(latency_avg=0, core_lat=(191, 250, 20, 57)):
             "planning_debug": {"active_scenario": "LaneFollowScenario", "n_wp": 19,
                                "command_speed": 9.0},
             "control_debug": {"mode": "ACCEL", "mpc_used": False, "lat_error": 0.01},
+            "localization": {"loc_mode": "GNSS_FUSION", "innovation": 0.22,
+                            "loc_trustworthy": True, "loc_reasons": ["ok"]},
             "odd": {"in_odd": True},
             "tor": {"state": "ACTIVE"},
             "degrade": {"level": 0},
             "scene": {"perceived": [{}] * 50, "perception_entities": [{}] * 48,
-                      "predictions": [], "entities": [{}] * 40},
+                      "predictions": [], "entities": [{}] * 40,
+                      # 前端渲染数据源开关，真实拓扑里恒为 ground_truth；它与
+                      # 感知模式无关，绝不能拿它当感知源标签（spec §4.3）。
+                      "source": "ground_truth"},
             "topics": topics,
         }
     }
@@ -180,22 +192,79 @@ class TestStatus(unittest.TestCase):
         self.assertIn("mpc=on", panel.render_status(topo, "GT", 400))
 
 
+# spec §4.3 的九段顺序：仿真 → 定位 → 感知 → 行为 → 规划 → 控制 → 安全 →
+# NPC → 总线
+SUMMARY_SECTIONS = ("Simulation", "Fusion", "Perception", "Behavior",
+                    "Planning", "Control", "Safety", "Traffic", "Bus")
+
+
+def _section_label(line):
+    """取摘要一行的段标签（形如 "  Simulation : ..."）；不像摘要行则返回 None。"""
+    match = re.match(r"^ {2}(\S+)\s+:", line)
+    return match.group(1) if match else None
+
+
 class TestSummary(unittest.TestCase):
     def test_summary_has_all_sections(self):
+        # 段名**和顺序**都是契约：只断言"出现过这个字符串"的话，重排九段照样
+        # 通过，所以这里断言逐行提取到的段标签序列与 spec §4.3 完全一致。
         out = panel.render_summary(_topology(), "GT")
-        for section in ("Simulation", "Fusion", "Perception", "Behavior",
-                        "Planning", "Control", "Safety", "Traffic", "Bus"):
-            self.assertIn(section, out)
+        labels = [_section_label(line) for line in out.splitlines()]
+        self.assertEqual(list(SUMMARY_SECTIONS), labels)
+
+    def test_summary_pins_key_fields_per_section(self):
+        # 每段的关键字段都要钉住：只保留段名的话，把某段字段改名/改值照样通过。
+        out = panel.render_summary(_topology(), "GT")
+        lines = out.splitlines()
+        expected = {
+            "Simulation": "12.3 m/s",
+            "Fusion": "GNSS_FUSION",
+            "Perception": "source=GT raw=50 tracks=48 predictions=0",
+            "Behavior": "CRUISE, lane 1",
+            "Planning": "LaneFollowScenario",
+            "Control": "mpc=off",
+            "Safety": "tor=ACTIVE",
+            "Traffic": "entities=40",
+            "Bus": "drop=0",
+        }
+        for section, needle in expected.items():
+            line = next((l for l in lines if _section_label(l) == section), None)
+            self.assertIsNotNone(line, f"缺少 {section} 段")
+            self.assertIn(needle, line, f"{section} 段缺少字段 {needle!r}：{line!r}")
 
     def test_summary_lists_zero_frequency_topics_without_judgement(self):
+        # 口径 = freq == 0 且 subs > 0（spec §4.3），且**恰好等于**这份集合：
+        # 只断言"包含"的话，把过滤条件放宽成"所有 freq==0"照样通过。
         out = panel.render_summary(_topology(), "GT")
-        self.assertIn("sensor/gps", out)
-        self.assertIn("零频", out)
+        match = re.search(r"零频\(有订阅, 原样列出\):\s*(.*)$", out)
+        self.assertIsNotNone(match, out)
+        listed = [t.strip() for t in match.group(1).split(",") if t.strip()]
+        self.assertEqual(["sensor/gps"], listed)
+        # 零频但**无订阅**的 topic 不属于"有订阅"，不该被列进零频清单。
+        self.assertNotIn("sim/collision", out)
 
     def test_summary_handles_missing_metrics(self):
         out = panel.render_summary({"metrics": {}}, "GT")
         self.assertIn("Simulation", out)
-        self.assertTrue("?" in out or "--" in out)
+        # 缺字段一律 "--"（spec §4.3）：不许凭空造数字，也不许拿 "?" 当占位。
+        # _num 取的字段（速度）与 _get 取的字段（lane）各盯一半——两半默认占位
+        # 各自被改成 "0" 都得变红。
+        self.assertIn("-- m/s", out)
+        self.assertNotIn("0 m/s", out)
+        self.assertIn("lane --", out)
+        self.assertNotIn("lane 0", out)
+        self.assertNotIn("?", out)
+
+    def test_summary_perception_source_comes_from_parameter_not_scene_source(self):
+        # 夹具里 scene.source = "ground_truth"（前端渲染数据源开关，真实拓扑恒为
+        # 它）；感知源标签只能来自 pipeline 的 perception.mode，即 perc_src 参数。
+        # 任何从 scene.source 派生的实现都会在这里露馅。
+        out = panel.render_summary(_topology(), "SENSOR")
+        self.assertIn("source=SENSOR", out)
+        self.assertNotIn("source=ground_truth", out)
+        out_gt = panel.render_summary(_topology(), "GT")
+        self.assertIn("source=GT", out_gt)
+        self.assertNotIn("source=ground_truth", out_gt)
 
 
 if __name__ == "__main__":
