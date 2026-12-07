@@ -47,7 +47,7 @@
 - 横幅改为生成式（§4.1）。
 - 状态栏单行，字段见 §4.2。
 - 收尾 Summary 扩为证据块（§4.3）。
-- **呈现逻辑的落点**：横幅/状态栏/Summary 三处文案统一抽到单一职责的纯 Python 渲染器 `tools/demo_status_panel.py`（子命令 `stack` / `status` / `summary`，纯函数、无副作用、仅标准库），`scripts/demo.sh` 只负责取数与调用。渲染器拥有整个栈行盒（含边框），各行等宽自适应；配置里没声明的键标"节点默认"，不冒充配置写了该键。测试用 **unittest** 风格（`tests/` 下 16 个 python 测试都用 unittest，CI 的 `python3 -m unittest discover -s tests` 依赖它，且 CI job 不安装 pytest）。理由：口径定义只留一处，且"横幅说开了 / 控制日志说没开"这类漂移能被单测挡住。配套 `tests/test_demo_status_panel.py`（pytest，并按仓库既有约定在 `CMakeLists.txt` 注册为 ctest `demo_status_panel`）。
+- **呈现逻辑的落点**：横幅/状态栏/Summary 三处文案统一抽到单一职责的纯 Python 渲染器 `tools/demo_status_panel.py`（子命令 `stack` / `status` / `summary`，纯函数、无副作用、仅标准库），`scripts/demo.sh` 只负责取数与调用。渲染器拥有整个栈行盒（含边框），各行按**终端显示宽度**等宽自适应（CJK 全角算 2 列，不按 `len()`），真实配置值不会被截断；配置里没声明的键标"节点默认"，不冒充配置写了该键。测试用 **unittest** 风格（`tests/` 下既有 python 测试都用 unittest，CI 的 `python3 -m unittest discover -s tests` 依赖它，且 CI job 不安装 pytest）。理由：口径定义只留一处，且"横幅说开了 / 控制日志说没开"这类漂移能被单测挡住。配套 `tests/test_demo_status_panel.py`（pytest，并按仓库既有约定在 `CMakeLists.txt` 注册为 ctest `demo_status_panel`）。
 - **不改**：构建、清理、进程管理、replay、manual、record、端口探测、`PIPELINE_EXITED_EARLY` 与 `exit 4` 语义。
 
 ### 3.3 删除 `tools/run_flowengine_3d_grand_benchmark.py` 与 `runs/flowengine_3d_grand_benchmark_report.json`
@@ -71,12 +71,12 @@
 ```
   ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ──┐
   │ kinematic   GT(v/state)      FSM       Frenet/ST   PID+PD      │
-  │ MPC: off (ltv_mpc_enable=0)   雷达: off (enable_radar=0)      │
-  │ 物理: kinematic (physics_model)   感知: GT(v/state) (mode)     │
+  │ MPC: off (节点默认)   雷达: off (enable_radar=0)              │
+  │ 物理: kinematic (physics_model)   感知: GT(v/state) (节点默认) │
   └────────────────────────────────────────────────────────────────┘
 ```
 
-> 盒（含上下边框）由渲染器整体输出，各行等宽、宽度自适应，真实配置值不会被截断；`demo.sh` 不再自己拼边框。
+> 盒（含上下边框）由渲染器整体输出，各行按**终端显示宽度**等宽、宽度自适应，真实配置值不会被截断；`demo.sh` 不再自己拼边框。示例按 `config/pipeline_demo.json` 的真实声明情况渲染（该文件**没有**声明 `perception.mode` 与 `control.ltv_mpc_enable`，所以显示"节点默认"）。
 
 ### 4.2 单行状态栏
 

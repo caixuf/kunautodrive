@@ -6,7 +6,7 @@
 
 **Architecture:** 呈现逻辑抽到一个单一职责的纯 Python 渲染器 `tools/demo_status_panel.py`（`stack` / `status` / `summary` 三个子命令，纯函数、无副作用、只用标准库），`scripts/demo.sh` 只负责调用它；渲染器有 pytest 单测并注册进 ctest。数据来源分两类：**配置事实**来自生效中的 pipeline JSON，**运行事实**来自 `/tmp/flow_topology.json`（monitor 聚合产物）。不改任何节点 C/C++、话题、消息布局、参数语义与 3D 前端。
 
-**Tech Stack:** Bash 3.2+（`scripts/demo.sh`）、Python 3.10+（仅标准库；测试用 pytest 9.x）、JSON 配置驱动管线、cJSON/monitor 产出的拓扑快照。
+**Tech Stack:** Bash 3.2+（`scripts/demo.sh`）、Python 3.10+（仅标准库；测试用 unittest（仓库 `tests/` 下既有约定，CI 用 unittest discover 收集））、JSON 配置驱动管线、cJSON/monitor 产出的拓扑快照。
 
 ## Global Constraints
 
@@ -19,7 +19,8 @@
 - `bus max` 取核心链 topic 的 `lat_us` 最大值；**不再**使用 `metrics.latency`（= fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，见 `fusion_node.cpp:659-663`）。
 - 提交规范（`CLAUDE.md`）：commit body 的文件数与行数必须与 `git show --stat` 完全一致；重构类改动同一 commit 内物理删除旧文件。
 - 运行需 `env -u LD_LIBRARY_PATH`（IDE 注入的旧 libstdc++ 会让二进制启动即报 version not found）。
-- python 测试注册方式沿用仓库既有约定：`CMakeLists.txt` 里 `add_test(NAME ... COMMAND ${Python3_EXECUTABLE} <script>)`。
+- python 测试注册方式沿用仓库既有约定：`CMakeLists.txt` 里 `add_test(NAME ... COMMAND ${Python3_EXECUTABLE} <script>)`；测试风格用 **unittest**（`tests/` 下既有 python 测试都用 unittest，CI 的 `python3 -m unittest discover -s tests` 依赖它，且 CI job 不安装 pytest）。
+- 任何面向终端的等宽排版必须按**显示宽度**（CJK 全角 2 列）计算，不能按 `len()`；仓库里有现成做法可参照 `tools/driving_test.py:105`。
 
 ---
 
@@ -241,13 +242,15 @@ Create `tests/test_demo_status_panel.py`：
 #!/usr/bin/env python3
 """demo_status_panel 的渲染契约测试（unittest 风格，与 tests/ 下其余 python 测试一致）。
 
-守三件容易被改坏的事：
+守四件容易被改坏的事：
   1. 栈行盒必须**按配置生成**（感知源、物理模型、MPC 开关都从 pipeline 读），
-     不许回退成硬编码文案；盒内各行必须等宽、边框闭合、真实配置值不被截断；
+     不许回退成硬编码文案；盒内各行必须**显示宽度**相等、边框闭合、真实配置值
+     不被截断（CJK 是全角，按字符数等宽会让右边框在终端里歪出去）；
   2. 配置里**没声明**的键，标签要写"节点默认"，不许冒充配置写了该键；
   3. 状态行的总线延迟必须取核心链 topic 的 lat_us 最大值（标签 `bus max`），
      **不能**用 metrics.latency（那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，
      会显示成"零延迟"）；宽度不够时按 bus → 安全 → gap 顺序丢尾部。
+  4. 显示宽度必须按终端规则算（CJK 全角 2 列），不能按 len() 算。
 
 运行：python3 -m unittest tests.test_demo_status_panel -v
 或：  python3 tests/test_demo_status_panel.py
@@ -259,12 +262,19 @@ import importlib.util
 import json
 import pathlib
 import unittest
+import unicodedata
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location(
     "demo_status_panel", ROOT / "tools" / "demo_status_panel.py")
 panel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(panel)
+
+
+def display_width(text):
+    """独立于被测实现，按终端规则算显示宽度（CJK 全角算 2 列）。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in text)
 
 
 def _pipeline(perc_mode="ground_truth", ltv=0, physics="kinematic", radar=0,
@@ -335,11 +345,19 @@ class TestStack(unittest.TestCase):
     def test_stack_box_is_closed_and_evenly_widened(self):
         lines = panel.render_stack(_pipeline()).splitlines()
         self.assertEqual(5, len(lines))
-        self.assertEqual(1, len(set(len(line) for line in lines)))
+        self.assertEqual(1, len(set(display_width(line) for line in lines)))
         self.assertTrue(lines[0].startswith("  ┌") and lines[0].endswith("┐"), lines[0])
         self.assertTrue(lines[-1].startswith("  └") and lines[-1].endswith("┘"), lines[-1])
         for line in lines[1:-1]:
             self.assertTrue(line.startswith("  │") and line.endswith("│"), line)
+
+    def test_stack_box_aligns_in_display_columns_for_cjk_rows(self):
+        # 含中文的盒子必须按显示宽度对齐：右竖线的终端列必须一致。
+        lines = panel.render_stack(_pipeline()).splitlines()
+        columns = []
+        for line in lines:
+            columns.append(display_width(line[:-1]))
+        self.assertEqual(1, len(set(columns)), columns)
 
     def test_stack_does_not_truncate_real_config_values(self):
         out = panel.render_stack(_pipeline(physics="kinematic_bicycle", ltv=1))
@@ -378,6 +396,9 @@ class TestStatus(unittest.TestCase):
         self.assertLessEqual(len(out), 70)
         self.assertTrue(out.endswith("…"), out)
 
+    def test_status_zero_width_returns_empty(self):
+        self.assertEqual("", panel.render_status(_topology(), "GT", 0))
+
     def test_status_handles_missing_fields_without_raising(self):
         out = panel.render_status({"metrics": {}}, "GT", 400)
         self.assertIn("--", out)
@@ -397,7 +418,7 @@ if __name__ == "__main__":
 
 ```bash
 cd ~/code/kunautodrive
-python3 -m pytest tests/test_demo_status_panel.py -v 2>&1 | tail -15
+python3 -m unittest tests.test_demo_status_panel -v 2>&1 | tail -15
 ```
 
 Expected: FAIL（`FileNotFoundError` / `No module named demo_status_panel`），因为 `tools/demo_status_panel.py` 还不存在。
@@ -429,12 +450,15 @@ demo.sh 只负责取数与清屏，**所有**"给人看的文案"都在这里渲
     不写 `p50`——本仓库里 p50 一律指百分位，最大值不能挂 p50 的名字。
   * 拓扑未导出的量（如 TTC）不派生、不显示，宁可少一个字段也不给假数。
   * 配置里没声明的参数，标签写"节点默认"，不冒充配置写了该键。
+  * 盒宽按**终端显示宽度**算（中文全角算 2 列），不按字符数——按字符数算会
+    让右边框在终端里歪 6~8 列。
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import unicodedata
 
 CORE_TOPICS = ("vehicle/state", "perception/obstacles", "planning/trajectory", "control/cmd")
 
@@ -448,6 +472,17 @@ DEFAULTS = {
     ("sensor_model", "enable_radar"): 0,
     ("flowsim", "physics_model"): "kinematic",
 }
+
+
+def display_width(text):
+    """终端显示宽度：CJK 全角/宽字符算 2 列，其余算 1 列。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in text)
+
+
+def _pad(text, width):
+    """按显示宽度右侧补空格，使文本在终端里占满 width 列。"""
+    return text + " " * max(0, width - display_width(text))
 
 
 def _params(cfg, name):
@@ -489,9 +524,9 @@ def _truthy(value):
 # ── stack：按生效配置生成栈行盒 ─────────────────────────────
 
 def render_stack(cfg):
-    """渲染五行栈行盒：上边框 + 三行内容 + 下边框，各行等宽。
+    """渲染五行栈行盒：上边框 + 三行内容 + 下边框，各行显示宽度相等。
 
-    盒宽自适应（取上边框文案宽度与最长内容行的较大值），所以真实配置值
+    盒宽自适应（取上边框文案与最长内容行的显示宽度较大值），所以真实配置值
     （physics_model=kinematic、mode=sensor 等）永远不会被截断。
     """
     if not isinstance(cfg, dict):
@@ -523,12 +558,13 @@ def render_stack(cfg):
                 f"({'physics_model' if physics_declared else '节点默认'})"
                 f"   感知: {perc_label} ({'mode' if mode_declared else '节点默认'})")
 
-    width = max(len(STACK_TOP_TEXT), len(content1), len(content2), len(content3))
+    width = max(display_width(STACK_TOP_TEXT),
+                display_width(content1), display_width(content2), display_width(content3))
     return "\n".join([
-        "  ┌" + STACK_TOP_TEXT.ljust(width, "─") + "┐",
-        "  │" + content1.ljust(width) + "│",
-        "  │" + content2.ljust(width) + "│",
-        "  │" + content3.ljust(width) + "│",
+        "  ┌" + _pad(STACK_TOP_TEXT, width) + "┐",
+        "  │" + _pad(content1, width) + "│",
+        "  │" + _pad(content2, width) + "│",
+        "  │" + _pad(content3, width) + "│",
         "  └" + "─" * width + "┘",
     ])
 
@@ -586,9 +622,9 @@ def render_status(topology, perc_src, width=120):
         out = " | ".join(group)
         if len(out) <= width:
             return out
-    if len(out) > width:
-        out = out[:max(width - 1, 0)] + "…"
-    return out
+    if width <= 0:
+        return ""
+    return out[:max(width - 1, 0)] + "…"
 
 
 # ── CLI ─────────────────────────────────────────────────────
@@ -636,10 +672,10 @@ if __name__ == "__main__":
 
 ```bash
 cd ~/code/kunautodrive
-python3 -m pytest tests/test_demo_status_panel.py -v 2>&1 | tail -20
+python3 -m unittest tests.test_demo_status_panel -v 2>&1 | tail -20
 ```
 
-Expected: 全部 PASS（13 个用例：TestStack 7 + TestStatus 6）。
+Expected: 全部 PASS（15 个用例：TestStack 8 + TestStatus 7）。
 
 - [ ] **Step 5: 注册 ctest（沿用仓库既有约定）**
 
@@ -666,7 +702,7 @@ Expected: `1/1 Test #...: demo_status_panel ... Passed`。
 ```bash
 cd ~/code/kunautodrive
 git add tools/demo_status_panel.py tests/test_demo_status_panel.py CMakeLists.txt
-git commit -m "feat(tools): add demo_status_panel renderer with pytest coverage"
+git commit -m "feat(tools): add demo_status_panel renderer with unittest coverage"
 git show --stat HEAD | tail -5
 ```
 
@@ -784,7 +820,7 @@ python3 tools/demo_status_panel.py status /tmp/a1_baseline/topology_pre.json GT 
 python3 tools/demo_status_panel.py status /tmp/a1_baseline/topology_pre.json GT 70
 ```
 
-Expected: 第一条输出两行栈行（`kinematic` / `GT(v/state)` / `PID+PD` / `MPC: off`）；第二条含 `perc 50 GT`、`trk 48`、`bus max <非零>us`；第三条不含 `bus max`（窄屏降级）。
+Expected: 第一条输出**五行盒**（上边框 + 三行内容 + 下边框，各行显示宽度相等；内容含 `kinematic` / `GT(v/state)` / `PID+PD` / `MPC: off` 与来源标注）；第二条含 `perc 50 GT`、`trk 48`、`bus max <非零>us`；第三条不含 `bus max`（窄屏降级）。
 
 - [ ] **Step 4: 跑 demo 看横幅与状态栏**
 
@@ -793,7 +829,7 @@ cd ~/code/kunautodrive
 env -u LD_LIBRARY_PATH timeout 240 bash scripts/demo.sh 25 --no-browser 2>&1 | grep -E "FlowSim ─→|⏱" | tail -8
 ```
 
-Expected: 栈行显示 `kinematic / GT(v/state) / FSM / Frenet/ST / PID+PD` 与 `MPC: off (ltv_mpc_enable=0)`；状态行含 `perc N GT`、`trk N`、`mpc=off`、`bus max ...us`。
+Expected: 五行盒显示 `kinematic / GT(v/state) / FSM / Frenet/ST / PID+PD`、`MPC: off (ltv_mpc_enable=0)` 与来源标注；状态行含 `perc N GT`、`trk N`、`mpc=off`、`bus max ...us`。
 
 - [ ] **Step 5: 提交**
 
@@ -843,7 +879,7 @@ def test_summary_handles_missing_metrics():
 
 ```bash
 cd ~/code/kunautodrive
-python3 -m pytest tests/test_demo_status_panel.py -v 2>&1 | tail -12
+python3 -m unittest tests.test_demo_status_panel -v 2>&1 | tail -12
 ```
 
 Expected: FAIL（`AttributeError: module 'demo_status_panel' has no attribute 'render_summary'`）。
@@ -928,7 +964,7 @@ def render_summary(topology, perc_src):
 
 ```bash
 cd ~/code/kunautodrive
-python3 -m pytest tests/test_demo_status_panel.py -v 2>&1 | tail -12
+python3 -m unittest tests.test_demo_status_panel -v 2>&1 | tail -12
 ```
 
 Expected: 全部 PASS（14 个用例）。
@@ -1255,4 +1291,4 @@ git commit -m "chore(artifacts): refresh A1 verification artifacts"
 - spec §7 风险与回滚（独立 commit 可 revert）→ 每个 Task 独立 commit ✅
 - spec §8 A2/A3 验收 → 明确不在本计划范围，Task 9 Step 7 声明未验证 ✅
 - spec §9 未决（xodr 删除前复核）→ Task 7 Step 1 ✅
-- 实现细化（相对 spec 的补充，非行为变更）：呈现逻辑抽到 `tools/demo_status_panel.py` 并配 pytest + ctest，理由是让「横幅/状态栏口径」可单测；spec 已同步补充说明。
+- 实现细化（相对 spec 的补充，非行为变更）：呈现逻辑抽到 `tools/demo_status_panel.py` 并配 **unittest** 测试 + ctest 注册，理由是让「横幅/状态栏口径」可单测；spec 已同步补充说明。等宽排版按**终端显示宽度**计算（CJK 全角 2 列），不按 `len()`。
