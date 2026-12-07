@@ -4,7 +4,7 @@
 
 **Goal:** 让 demo 的自我描述与实跑配置完全一致（横幅不再硬编码）、把评审关心的硬指标打到终端、删除不可信产物，且**行为零变化**。
 
-**Architecture:** 呈现逻辑抽到一个单一职责的纯 Python 渲染器 `tools/demo_status_panel.py`（`stack` / `status` / `summary` 三个子命令，纯函数、无副作用、只用标准库），`scripts/demo.sh` 只负责调用它；渲染器有 pytest 单测并注册进 ctest。数据来源分两类：**配置事实**来自生效中的 pipeline JSON，**运行事实**来自 `/tmp/flow_topology.json`（monitor 聚合产物）。不改任何节点 C/C++、话题、消息布局、参数语义与 3D 前端。
+**Architecture:** 呈现逻辑抽到一个单一职责的纯 Python 渲染器 `tools/demo_status_panel.py`（`stack` / `status` / `summary` 三个子命令，纯函数、无副作用、只用标准库），`scripts/demo.sh` 只负责调用它；渲染器有 unittest 单测并注册进 ctest。数据来源分两类：**配置事实**来自生效中的 pipeline JSON，**运行事实**来自 `/tmp/flow_topology.json`（monitor 聚合产物）。不改任何节点 C/C++、话题、消息布局、参数语义与 3D 前端。
 
 **Tech Stack:** Bash 3.2+（`scripts/demo.sh`）、Python 3.10+（仅标准库；测试用 unittest（仓库 `tests/` 下既有约定，CI 用 unittest discover 收集））、JSON 配置驱动管线、cJSON/monitor 产出的拓扑快照。
 
@@ -19,7 +19,7 @@
 - `bus max` 取核心链 topic 的 `lat_us` 最大值；**不再**使用 `metrics.latency`（= fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，见 `fusion_node.cpp:659-663`）。
 - 提交规范（`CLAUDE.md`）：commit body 的文件数与行数必须与 `git show --stat` 完全一致；重构类改动同一 commit 内物理删除旧文件。
 - 运行需 `env -u LD_LIBRARY_PATH`（IDE 注入的旧 libstdc++ 会让二进制启动即报 version not found）。
-- python 测试注册方式沿用仓库既有约定：`CMakeLists.txt` 里 `add_test(NAME ... COMMAND ${Python3_EXECUTABLE} <script>)`；测试风格用 **unittest**（`tests/` 下既有 python 测试都用 unittest，CI 的 `python3 -m unittest discover -s tests` 依赖它，且 CI job 不安装 pytest）。
+- python 测试注册方式沿用仓库既有约定：`CMakeLists.txt` 里 `add_test(NAME ... COMMAND ${Python3_EXECUTABLE} <script>)`；测试风格用 **unittest**（`tests/` 下既有 python 测试基本都用 unittest，`tests/test_monitor_http_integrity.py` 是纯脚本除外；CI 的 `python3 -m unittest discover -s tests` 依赖它，且 CI job 不安装 pytest）。
 - 任何面向终端的等宽排版必须按**显示宽度**（CJK 全角 2 列）计算，不能按 `len()`；仓库里有现成做法可参照 `tools/driving_test.py:105`。
 
 ---
@@ -232,7 +232,7 @@ git show --stat HEAD | tail -3
 
 **Interfaces:**
 - Consumes: pipeline JSON（`stack`）、`/tmp/flow_topology.json`（`status`）
-- Produces: 命令行接口 `python3 tools/demo_status_panel.py stack <pipeline.json>` 与 `... status <topology.json> <perc_src> [width]`，两者输出都以换行结尾、失败时退出码非 0 且 stderr 有原因。可被 `scripts/demo.sh` 与 pytest 直接调用。
+- Produces: 命令行接口 `python3 tools/demo_status_panel.py stack <pipeline.json>` 与 `... status <topology.json> <perc_src> [width]`，两者输出都以换行结尾、失败时退出码非 0 且 stderr 有原因。可被 `scripts/demo.sh` 与 CI 的 `python3 -m unittest discover -s tests` 直接调用。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -856,24 +856,26 @@ git show --stat HEAD | tail -3
 - [ ] **Step 1: 写失败的测试（追加到 `tests/test_demo_status_panel.py`）**
 
 ```python
-def test_summary_has_all_sections():
-    out = panel.render_summary(_topology(), "GT")
-    for section in ("Simulation", "Fusion", "Perception", "Behavior",
-                    "Planning", "Control", "Safety", "Traffic", "Bus"):
-        assert section in out, section
+class TestSummary(unittest.TestCase):
+    def test_summary_has_all_sections(self):
+        out = panel.render_summary(_topology(), "GT")
+        for section in ("Simulation", "Fusion", "Perception", "Behavior",
+                        "Planning", "Control", "Safety", "Traffic", "Bus"):
+            self.assertIn(section, out)
 
+    def test_summary_lists_zero_frequency_topics_without_judgement(self):
+        out = panel.render_summary(_topology(), "GT")
+        self.assertIn("sensor/gps", out)
+        self.assertIn("零频", out)
 
-def test_summary_lists_zero_frequency_topics_without_judgement():
-    out = panel.render_summary(_topology(), "GT")
-    assert "sensor/gps" in out
-    assert "零频" in out
-
-
-def test_summary_handles_missing_metrics():
-    out = panel.render_summary({"metrics": {}}, "GT")
-    assert "Simulation" in out
-    assert "?" in out or "--" in out
+    def test_summary_handles_missing_metrics(self):
+        out = panel.render_summary({"metrics": {}}, "GT")
+        self.assertIn("Simulation", out)
+        self.assertTrue("?" in out or "--" in out)
 ```
+
+（必须是 `unittest.TestCase` 子类：CI 的 `python3 -m unittest discover -s tests`
+只收集 TestCase，模块级 `def test_*` 函数不会被收集，等于没写。）
 
 - [ ] **Step 2: 运行测试确认失败**
 
@@ -967,7 +969,7 @@ cd ~/code/kunautodrive
 python3 -m unittest tests.test_demo_status_panel -v 2>&1 | tail -12
 ```
 
-Expected: 全部 PASS（14 个用例）。
+Expected: 全部 PASS（18 个用例 = 现有 15 个 + 新增 3 个 summary）。
 
 - [ ] **Step 5: 替换 demo.sh 的 Summary 段**
 
