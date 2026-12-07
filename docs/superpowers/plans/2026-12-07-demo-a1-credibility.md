@@ -926,9 +926,9 @@ state=beh.get('state','?')
 lane=beh.get('committed_lane',-1)
 print(f\"pub={b.get('published',0)} del={b.get('delivered',0)} lat={l.get('avg_us',0)}us speed={v.get('speed',0):.1f}m/s beh={state} lane={lane}\")
 " 2>/dev/null)
-    printf "\r  ⏱ %3ds  |  %s  " "$ELAPSED" "$STATS"
+    printf "\r${STATUS_PREFIX}%s${STATUS_SUFFIX}" "$ELAPSED" "$STATS"
   else
-    printf "\r  ⏱ %3ds  |  waiting for data..." "$ELAPSED"
+    printf "\r${STATUS_PREFIX}waiting for data..." "$ELAPSED"
   fi
 ```
 
@@ -1362,8 +1362,15 @@ Expected: PASS。
 
 - [ ] **Step 2: 静态闸门全量**
 
+`lanelet_consistency_check` 有**前置生成步骤**：大地图
+`maps/osm_zhengdong/lanelet.osm` 被 `.gitignore:194` 有意忽略（63MB+，不入库），
+必须先由 `tools/build_lanelet.sh` 生成。CI 的 lanelet-consistency-gate job
+（`.github/workflows/ci.yml:253-260`）就是先生成再跑闸门 —— **照 CI 顺序执行**，
+否则闸门会误报 "missing: .../lanelet.osm"（该文件在 main 上同样不存在，非回归）。
+
 ```bash
 cd ~/code/kunautodrive
+bash tools/build_lanelet.sh --quiet          # 前置：生成缺失的 lanelet.osm（约 26s）
 for g in kad_product_suite_lock_check kad_stanley_baseline_gate_check topic_contract_check \
          msg_layout_check frame_unit_contract_check virtual_clock_audit sensor_wiring_check \
          zombie_ban_check ci_eigen_check behavior_fsm_check lateral_settle_gate \
