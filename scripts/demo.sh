@@ -700,6 +700,55 @@ PY
 TERM_COLS="$(tput cols 2>/dev/null || echo "${COLUMNS:-120}")"
 case "$TERM_COLS" in ''|*[!0-9]*) TERM_COLS=120 ;; esac
 
+# ── 状态行的宽度预算 ────────────────────────────────────────────
+# 渲染器只知道自己输出的那段内容有多宽，不知道外面还套着固定前缀和末尾空格；
+# 把整行终端宽原样交给它，窄终端下状态行会超出终端宽而折行（spec §4.2
+# 「不让终端悄悄折行」），可选字段（mpc=off / bus max）也会被挤掉。
+# 所以先把固定开销量出来，只把剩下的宽度交给渲染器。
+#
+# 开销 = 前缀 + 末尾，按「显示列数」与「UTF-8 字节数」取大者：⏱ 是 3 字节
+# 但只占 1 列（East-Asian Ambiguous，本仓库按 1 列计，同 tools/driving_test.py
+# 的 _disp_width），取字节数兜底，终端把它当宽字形渲染时也不会超宽。
+# 前缀里的 %3ds 至少渲染 3 位数字，宽度与实际秒数无关，故开销是常量。
+STATUS_PREFIX='  ⏱ %3ds  |  '   # 状态行前缀（printf 格式片段）
+STATUS_SUFFIX='  '               # 状态行末尾
+STATUS_OVERHEAD="$(python3 - "$ROOT/tools/demo_status_panel.py" "$STATUS_PREFIX" "$STATUS_SUFFIX" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("demo_status_panel", sys.argv[1])
+panel = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(panel)
+prefix = sys.argv[2] % 999          # %3ds → 999s，前缀宽度与实际秒数无关
+suffix = sys.argv[3]
+def span(text):
+    # 显示列数与 UTF-8 字节数取大者
+    return max(panel.display_width(text), len(text.encode("utf-8")))
+print(span(prefix) + span(suffix))
+PY
+)" || true
+case "$STATUS_OVERHEAD" in ''|*[!0-9]*) STATUS_OVERHEAD=0 ;; esac
+if [ "$STATUS_OVERHEAD" -eq 0 ]; then
+  # python 不可用时退回同一对字符串的 UTF-8 字节长度（字节数 >= 显示列数，
+  # 宁可少显示，也不折行）。只用 bash 内建：LC_ALL=C 下 ${#s} 按字节计，
+  # 不依赖 PATH 上的 wc/tr，PATH 坏了也不会把余量退化成 0。
+  _pre_rendered="$(printf "$STATUS_PREFIX" 999 2>/dev/null || true)"
+  _pre_bytes="$(LC_ALL=C; printf '%s' "${#_pre_rendered}")"
+  case "$_pre_bytes" in ''|*[!0-9]*) _pre_bytes=0 ;; esac
+  if [ "$_pre_bytes" -eq 0 ]; then
+    # printf 也不行时退回未展开 %3ds 的字面量长度（同样 >= 显示列数）。
+    _pre_bytes="$(LC_ALL=C; printf '%s' "${#STATUS_PREFIX}")"
+    case "$_pre_bytes" in ''|*[!0-9]*) _pre_bytes=0 ;; esac
+  fi
+  _suf_bytes="$(LC_ALL=C; printf '%s' "${#STATUS_SUFFIX}")"
+  case "$_suf_bytes" in ''|*[!0-9]*) _suf_bytes=0 ;; esac
+  STATUS_OVERHEAD=$(( _pre_bytes + _suf_bytes ))
+fi
+# 内容预算 = 终端宽 - 固定开销；窄到 <= 0 时退成 0（渲染器对 width<=0 返回空串，
+# 下面已有 "waiting for data..." 兜底），绝不给渲染器负宽度。
+STATUS_WIDTH=$(( 10#$TERM_COLS - 10#$STATUS_OVERHEAD ))
+if [ "$STATUS_WIDTH" -lt 0 ]; then
+  STATUS_WIDTH=0
+fi
+
 # 栈行盒（含上下边框）由渲染器整体输出，demo.sh 不再自己拼边框——
 # 边框宽度与内容宽度同源，不可能对不齐。
 STACK_LINES="$(python3 "$ROOT/tools/demo_status_panel.py" stack "$PIPELINE" 2>/dev/null || true)"
@@ -762,11 +811,11 @@ while true; do
   if [ -f "$JSON_FILE" ]; then
     # 总线延迟由渲染器从核心链 topic 的 lat_us 取，不再用 metrics.latency
     # （那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，会显示成"零延迟"）。
-    STATS=$(python3 "$ROOT/tools/demo_status_panel.py" status "$JSON_FILE" "$PERC_SRC" "$TERM_COLS" 2>/dev/null || true)
+    STATS=$(python3 "$ROOT/tools/demo_status_panel.py" status "$JSON_FILE" "$PERC_SRC" "$STATUS_WIDTH" 2>/dev/null || true)
     [ -n "$STATS" ] || STATS="waiting for data..."
-    printf "\r  ⏱ %3ds  |  %s  " "$ELAPSED" "$STATS"
+    printf "\r${STATUS_PREFIX}%s${STATUS_SUFFIX}" "$ELAPSED" "$STATS"
   else
-    printf "\r  ⏱ %3ds  |  waiting for data..." "$ELAPSED"
+    printf "\r${STATUS_PREFIX}waiting for data..." "$ELAPSED"
   fi
   sleep 1
   ELAPSED=$((ELAPSED + 1))
