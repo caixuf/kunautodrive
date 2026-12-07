@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """demo.sh 状态行宽度预算的回归测试（unittest 风格）。
 
-守住五件容易被改坏的事：
+守住六件容易被改坏的事：
   1. **预算算术**：宽度预算段从 `scripts/demo.sh` **原样抽取**后在 bash 下执行，
      断言 `STATUS_OVERHEAD == 17`、`STATUS_WIDTH == max(0, TERM_COLS - 17)`，
      对 60/80/120/200/203 与 5/10/16/17/18 这些边界值都成立；
@@ -13,10 +13,16 @@
   4. **TERM_COLS 取值**：tput cols 与 COLUMNS 取较大者，COLUMNS 非纯数字时忽略，
      两边都拿不到合法值时回落到 120；
   5. **宽度判定口径**：`render_status()` 必须按**显示宽度**判宽与截断——
-     状态字段一旦含全角字符，按 len() 判宽就会低估 → 状态行超预算 → 折行。
+     状态字段一旦含全角字符，按 len() 判宽就会低估 → 状态行超预算 → 折行；
+  6. **预算→渲染器的接线**：demo.sh 传给渲染器的宽度实参必须是 `$STATUS_WIDTH`
+     （内容预算），不能是整宽 `$TERM_COLS`——否则前缀/后缀与状态体一起超预算 → 折行。
 
 预算段、TERM_COLS 段、前缀/后缀字面量都**从 `scripts/demo.sh` 里取**
 （原样抽取 / 正则提取），测试里不另写一份副本——副本会随 shell 改动而漂移。
+
+本文件里的硬编码常数（`17` = STATUS_OVERHEAD、`15` = 前缀+后缀显示宽，
+以及前缀/后缀字面量）**是契约的一部分**：改动它们会让本文件的用例变红
+（前缀少一格空格就会同时杀死 4 个用例）——这是有意的，不是误报。
 
 运行：python3 -m unittest tests.test_demo_status_budget -v
 或：  python3 tests/test_demo_status_budget.py
@@ -78,6 +84,30 @@ TERM_COLS_SECTION = _slice('TERM_COLS="$(tput cols', "状态行的宽度预算")
 # 前缀/后缀字面量：正则提取，不在测试里另写一份。
 PREFIX = _literal(re.compile(r"^STATUS_PREFIX='([^']*)'", re.MULTILINE))
 SUFFIX = _literal(re.compile(r"^STATUS_SUFFIX='([^']*)'", re.MULTILINE))
+
+
+# 渲染器调用行：抓 demo.sh 里「调用 demo_status_panel.py <子命令>」的整行。
+# 关键是要抓**调用点本身**——预算段算对了，demo.sh 未必真的把预算交给渲染器。
+_RENDERER_CALL_RE = re.compile(
+    r'demo_status_panel\.py"?\s+(?P<subcmd>[a-z]+)\s+(?P<args>.*)$')
+# 调用行的位置参数：demo.sh 一律用 "$VAR"（或 "${VAR}"）形式传参。
+_VAR_ARG_RE = re.compile(r'"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"')
+
+
+def _renderer_calls():
+    """demo.sh 里所有渲染器调用行 → [(子命令, [位置参数名...], 原始行), ...]。
+
+    找不到 status 调用行时返回空列表，由调用方断言——绝不静默通过。
+    """
+    calls = []
+    for line in DEMO_LINES:
+        m = _RENDERER_CALL_RE.search(line)
+        if m is None:
+            continue
+        calls.append((m.group("subcmd"),
+                      _VAR_ARG_RE.findall(m.group("args")),
+                      line))
+    return calls
 
 
 def _run_bash(script_text, env=None):
@@ -327,6 +357,32 @@ class TestStatusDisplayWidthJudging(unittest.TestCase):
         out = panel.render_status(topo, "GT", 20)
         self.assertTrue(out.endswith("…"), out)
         self.assertLessEqual(panel.display_width(out), 20, out)
+
+
+class TestRendererCallWiring(unittest.TestCase):
+    """接线守护：渲染器拿到的宽度必须是**内容预算**，不是整宽终端宽。
+
+    预算段算对了还不够——demo.sh 必须真的把算出来的预算交给渲染器。
+    若这里传的是整宽 $TERM_COLS，状态体连同前缀/后缀就会超出终端宽 → 折行，
+    而预算段的单测全绿也发现不了（它们自己算 STATUS_WIDTH、自己喂 render_status）。
+    """
+
+    def test_status_call_passes_budget_not_full_terminal_width(self):
+        calls = _renderer_calls()
+        status_calls = [c for c in calls if c[0] == "status"]
+        # 抓不到调用行就 fail，绝不让正则静默返回空而测试照样绿。
+        self.assertGreaterEqual(
+            len(status_calls), 1, "demo.sh 里找不到渲染器的 status 调用行")
+        for subcmd, args, line in status_calls:
+            # status <topology.json> <perc_src> [width]：宽度是第 3 个位置参数。
+            self.assertGreaterEqual(len(args), 3, line)
+            self.assertEqual("STATUS_WIDTH", args[2], line)
+        # 任何渲染器调用都不得拿整宽终端宽度当内容宽度（防新增调用点时用错变量）。
+        for subcmd, args, line in calls:
+            self.assertNotIn("TERM_COLS", args,
+                             "渲染器被喂了整宽 TERM_COLS：%s" % line)
+            self.assertNotIn("TERM_COLS", line,
+                             "渲染器调用行里出现了整宽 TERM_COLS：%s" % line)
 
 
 if __name__ == "__main__":
