@@ -922,7 +922,7 @@ git show --stat HEAD | tail -3
 **Files:**
 - Modify: `tools/demo_status_panel.py`（新增 `render_summary` + `summary` 子命令）
 - Modify: `tests/test_demo_status_panel.py`（新增 summary 用例）
-- Modify: `scripts/demo.sh:765-800`（Summary 段改为调用渲染器）
+- Modify: `scripts/demo.sh`（Summary 段改为调用渲染器；**按内容定位**，行号会因 Task 4 的改动漂移）
 
 **Interfaces:**
 - Consumes: `/tmp/flow_topology.json`、`$PERC_SRC`
@@ -988,6 +988,8 @@ def render_summary(topology, perc_src):
     npc = scene_all.get("npc") or {}
 
     reasons = loc.get("loc_reasons")
+    if isinstance(reasons, (list, tuple)):
+        reasons = ", ".join(str(r) for r in reasons)
     loc_reasons = f", reasons={reasons}" if reasons else ""
     zero_freq = [t.get("topic") for t in (metrics.get("topics") or [])
                  if t.get("freq") == 0 and (t.get("subs") or 0) > 0]
@@ -1048,7 +1050,7 @@ Expected: 全部 PASS（19 个用例 = 现有 16 个 + 新增 3 个 summary）�
 
 - [ ] **Step 5: 替换 demo.sh 的 Summary 段**
 
-把 `scripts/demo.sh:765-800` 的 python heredoc 整段（从 `python3 - "$JSON_FILE" <<'PY' || true` 到该段的 `PY` 行）替换为：
+把 Summary 段那整块 python heredoc（从 `python3 - "$JSON_FILE" <<'PY' || true` 到该块的 `PY` 行）替换为：
 
 ```bash
 python3 "$ROOT/tools/demo_status_panel.py" summary "$JSON_FILE" "$PERC_SRC" || true
@@ -1064,7 +1066,10 @@ python3 tools/demo_status_panel.py summary /tmp/a1_baseline/topology_pre.json GT
 env -u LD_LIBRARY_PATH timeout 240 bash scripts/demo.sh 25 --no-browser 2>&1 | sed -n '/Pipeline Summary/,/CI Status/p'
 ```
 
-Expected: 离线输出九段齐全、含 `零频(有订阅, 原样列出): sensor/gps`；demo 收尾同样输出九段，且 `Control` 段 `mpc=off`、`Perception` 段 `source=GT`。
+Expected: 离线输出九段齐全、含 `零频(有订阅, 原样列出): sensor/radar, model_ota/active`
+（真实基线拓扑里 freq==0 且有订阅的是这两个；`sensor/gps` 的 freq 是 9.576，**有**数据，
+不在零频列表里——单测 fixture 里它才是零频，别把两者混为一谈）；demo 收尾同样输出九段，
+且 `Control` 段 `mpc=off`、`Perception` 段 `source=GT`。
 
 - [ ] **Step 7: 提交**
 
