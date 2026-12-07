@@ -1178,7 +1178,10 @@ Expected: 无输出。
 ## Task 8: 文档口径修正
 
 **Files:**
-- Modify: `docs/ALGORITHM_STACK.md:46`（控制-横向行）+ 在「模块 × 算法一览」表格下方补一段默认档说明
+- Modify: `docs/ALGORITHM_STACK.md`（控制-横向行 + 「模块 × 算法一览」表格下方补一段默认档说明）
+- Modify: `docs/BOOK.md`（配置清单"六份"→"七份"，加 `config/pipeline_demo.json`）
+- Modify: `CLAUDE.md`（Pipeline profiles 表加 `config/pipeline_demo.json` 一行）
+- Modify: `config/pipeline_demo.json`（`_comment_demo` 文案消歧）
 
 **Interfaces:**
 - Consumes: 无
@@ -1186,7 +1189,7 @@ Expected: 无输出。
 
 - [ ] **Step 1: 改键名**
 
-`docs/ALGORITHM_STACK.md:46` 原文：
+`docs/ALGORITHM_STACK.md` 的「控制-横向」行原文：
 
 ```
 | 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（`use_ltv_mpc` 参数启用，机动模式跳过） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
@@ -1195,15 +1198,15 @@ Expected: 无输出。
 改为：
 
 ```
-| 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（pipeline JSON 键 `ltv_mpc_enable=1` 启用，机动模式跳过；`control.mpc_horizon` 由 param_registry 覆盖） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
-```
+| 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（pipeline JSON 键 `ltv_mpc_enable=1` 启用，机动模式跳过；预测步数 `control.mpc_horizon` 恒为 param_registry 默认 60——它**不在** JSON 白名单里，写进配置不生效） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
+``````
 
 - [ ] **Step 2: 补「默认档实跑组合」一段**
 
 在 `docs/ALGORITHM_STACK.md` 的「模块 × 算法一览」表格**下方**插入：
 
 ```markdown
-> **默认档实跑组合（`config/pipeline.json` / `config/pipeline_demo.json`，2026-12）**：物理=运动学自行车（`physics_model=kinematic`）；感知=ground_truth 直读 `vehicle/state`（`perception.mode=0`，DBSCAN 仅在 `mode=sensor` 下执行）；控制=纵向 PID + 横向级联 PD（`ltv_mpc_enable=0` → LTV MPC 关闭）；BEV 为影子节点（`bev/obstacles` 无下游消费者）。demo 的横幅/状态栏/收尾摘要由 `tools/demo_status_panel.py` **按上述配置动态生成**，不再硬编码。
+> **默认档实跑组合（`config/pipeline.json` / `config/pipeline_demo.json`，2026-12）**：物理=运动学自行车（`flowsim.params.physics_model=kinematic`）；感知=ground_truth 直读 `vehicle/state`（**配置未声明** `perception.mode`，取节点默认 `ground_truth`；DBSCAN 仅在 `mode=sensor` 下执行，见 `config/pipeline_sensor.json`）；控制=纵向 PID + 横向级联 PD（**配置未声明** `control.ltv_mpc_enable`，取节点默认 0 → LTV MPC 关闭）；BEV 为影子节点（`bev/obstacles` 无下游消费者）。demo 的横幅/状态栏/收尾摘要由 `tools/demo_status_panel.py` **按上述配置动态生成**，不再硬编码；配置里没声明的键，渲染器标"节点默认"而不冒充配置写了该键。
 ```
 
 - [ ] **Step 2b: 补齐新增配置后的文档清单（Task 1 审阅提出，必须做）**
@@ -1229,15 +1232,16 @@ python3 ci/gates/book_guard.py --warn-only
 git diff --stat
 ```
 
-Expected: `book_guard` 不因本次改动报错（本轮未动 `docs/book/**`）；`git diff --stat` 只含 `docs/ALGORITHM_STACK.md`。
+Expected: `book_guard` 不因本次改动报错（本轮未动 `docs/book/**`）；`git diff --stat` 恰好四个文件：
+`docs/ALGORITHM_STACK.md`、`docs/BOOK.md`、`CLAUDE.md`、`config/pipeline_demo.json`。
 
 - [ ] **Step 4: 提交**
 
 ```bash
 cd ~/code/kunautodrive
-git add docs/ALGORITHM_STACK.md
+git add docs/ALGORITHM_STACK.md docs/BOOK.md CLAUDE.md config/pipeline_demo.json
 git commit -m "docs(algorithms): fix ltv_mpc switch name and state the default-stack truth"
-git show --stat HEAD | tail -3
+git show --stat HEAD | tail -6
 ```
 
 ---
@@ -1294,29 +1298,112 @@ post = json.load(open("/tmp/a1_baseline/demo_evaluator_post.json"))
 # 指标在 metrics.* 下；result 是总判定（PASS/FAIL）。
 pm, qm = pre.get("metrics") or {}, post.get("metrics") or {}
 print("result: pre=%s post=%s" % (pre.get("result"), post.get("result")))
-# 仿真受墙钟 pacing 影响（非确定性），阈值留噪声余量；硬判据 result 前后必须一致。
-tolerances = {
-    "avg_speed_mps": (0.20, 0.5),
+
+# ── 行为零变化的判据 ────────────────────────────────────────
+# 仿真受墙钟 pacing 影响（非确定性），故分三类给容差；result 前后一致是硬判据。
+#
+# EXACT：计数/布尔/事件类——行为不该变，必须完全相等。
+# RATIO ：速率/频率类——相对容差。
+# ABS   ：位置/速度/误差类——绝对+相对容差（pacing 噪声）。
+EXACT = [
+    "lane_change_count", "npc_lane_changes_completed", "critical_event_count",
+    "red_light_violation", "collision_topic_pub", "blocked", "reached_noa",
+    "left_turn_completed", "has_noa_route", "has_traffic_lights",
+    "perception_coverage", "lane_match_coverage", "recognition_rate_overall",
+    "recognition_rate_vehicle", "recognition_rate_vru",
+    "safety_evidence_present", "safety_fault_evidence_present",
+    "inference_topic_active", "route_lane_active", "worthwhile",
+    "behavior_state", "driver_modes_seen",
+]
+RATIO = {
+    "avg_speed_mps": 0.20,
+    "max_speed_mps": 0.20,
+    "inference_freq_hz": 0.05,
+    "bev_obstacles_hz": 0.20,
+    "heading_flip_rate_hz": 0.35,
+    "steer_flip_rate_hz": 0.35,
+    "perceived_count_avg": 0.20,
+    "perceived_track_count": 0.20,
+    "traffic_density_spawned": 0.20,
+    "npc_route_spawned": 0.20,
+}
+ABS = {
     "max_lane_error_m": (0.25, 1.0),
-    "lane_change_count": (0.50, 1.0),
+    "max_lane_offset_m": (0.25, 1.0),
+    "max_abs_llt_offset_m": (0.25, 1.0),
+    "min_road_margin_m": (0.30, 2.0),
+    "yaw_rate_rms_radps": (0.30, 0.02),
+    "max_yaw_rate_radps": (0.30, 0.02),
+    "max_npc_speed_mps": (0.30, 3.0),
+    "max_npc_lateral_speed_mps": (0.30, 3.0),
+    "max_steer_rate_per_s": (0.30, 0.10),
+    "steer_rate_rms_per_s": (0.30, 0.02),
     "stagnation_duration_s": (0.30, 5.0),
     "min_ttc_s": (0.30, 0.3),
-    "yaw_rate_rms_radps": (0.30, 0.02),
-    "max_npc_speed_mps": (0.30, 3.0),
+    "desired_gap_m": (0.30, 3.0),
+    "warning_lead_avg_s": (0.30, 3.0),
+    "x_delta_m": (0.10, 10.0),
 }
-for k, (rel, abs_tol) in tolerances.items():
+
+deltas = []
+
+def check(name, ok, detail):
+    mark = "OK" if ok else "DELTA!"
+    print(f"  [{name}] {detail} {mark}")
+    if not ok:
+        deltas.append(name)
+
+print("── EXACT（必须完全相等）──")
+for k in EXACT:
+    a, b = pm.get(k), qm.get(k)
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        check(k, a == b, f"pre={a:.6g} post={b:.6g}")
+    elif isinstance(a, (list, dict, str, bool)) or isinstance(b, (list, dict, str, bool)):
+        check(k, a == b, f"pre={a!r} post={b!r}")
+    else:
+        print(f"  [{k}] pre={a!r} post={b!r} (缺项)")
+
+print("── RATIO（相对容差）──")
+for k, rel in RATIO.items():
+    a, b = pm.get(k), qm.get(k)
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        check(k, abs(a - b) <= rel * max(abs(a), 1e-9), f"pre={a:.6g} post={b:.6g} tol={rel:.0%}")
+    else:
+        print(f"  [{k}] pre={a!r} post={b!r} (缺项)")
+
+print("── ABS（绝对+相对容差）──")
+for k, (rel, abs_tol) in ABS.items():
     a, b = pm.get(k), qm.get(k)
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         tol = max(rel * abs(a), abs_tol)
-        print(f"{k}: pre={a:.4g} post={b:.4g} {'OK' if abs(a-b) <= tol else 'DELTA!'}")
+        check(k, abs(a - b) <= tol, f"pre={a:.6g} post={b:.6g} tol={tol:.4g}")
     else:
-        print(f"{k}: pre={a} post={b} (缺项)")
+        print(f"  [{k}] pre={a!r} post={b!r} (缺项)")
+
+# 其余数值键未列入分组：打印出来供人工核对，不自动判 DELTA（pacing 噪声大）。
+covered = set(EXACT) | set(RATIO) | set(ABS)
+rest = sorted(k for k, v in pm.items()
+              if isinstance(v, (int, float)) and k not in covered)
+print(f"── 其余 {len(rest)} 个数值键（未分组，仅供人工核对）──")
+for k in rest:
+    print(f"  {k:38} pre={pm.get(k)} post={qm.get(k)}")
+
+print()
+print(f"DELTA 合计: {len(deltas)}")
+if deltas:
+    print("  " + ", ".join(deltas))
+    print("  → 出现 DELTA 说明可能引入了行为变化，必须回查 Task 2/4/5 是否误改行为路径。")
+else:
+    print("  → 无 DELTA")
 PY
 ```
 
 Expected: `result` 前后一致（改前基线为 FAIL——45s 切片跑不完 600s 旗舰场景"开到车位"的判据，属预期，**比较的是数值不是判定**）；数值项均 `OK`。若出现 `DELTA!`，说明引入了行为变化，必须回查 Task 2/4/5 是否误改行为路径。
 
-Expected: 数值项均 `OK`；若出现 `DELTA!`，说明引入了行为变化，必须回查 Task 2/4/5 是否误改行为路径。
+Expected: `DELTA 合计: 0`。容差表覆盖 EXACT(22) + RATIO(10) + ABS(15) = 47 个指标
+（评估器 metrics 共 109 键 / 88 数值键；其余 41 个数值键受墙钟 pacing 噪声影响大，
+只打印供人工核对，不自动判 DELTA）。若出现 `DELTA!`，说明引入了行为变化，
+必须回查 Task 2/4/5 是否误改行为路径。
 
 - [ ] **Step 4: 场景矩阵回归**
 
