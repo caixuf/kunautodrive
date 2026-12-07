@@ -1,5 +1,5 @@
 {
-  "_comment_demo": "demo 专用档：A1 阶段与 pipeline.json 行为等价（仅多一个 _comment_demo 键）；A3 高阶档（sensor 真点云 / LTV MPC / 动态物理）只改本文件，不动 pipeline.json（CI 与评估器共用）。",
+  "_comment_demo": "demo 专用档：A1 阶段与 pipeline.json 行为等价（仅多一个 _comment_demo 键）；A3 高阶档（sensor 真点云 / LTV MPC / 动态物理）只改本文件，不动 pipeline.json（CI 与评估器共用）。与 pipeline_sensor.json 是两件事：后者是 16 节点的 sensor 编排变体（perception.mode=sensor，真点云链路已开），本文件是 default profile 的 demo 档（A1 不开 sensor 模式）。",
   "log_file": "launcher.log",
   "log_level": 2,
   "monitor_interval": 5,

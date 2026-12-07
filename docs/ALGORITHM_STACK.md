@@ -43,13 +43,15 @@ flowsim(60Hz 真值, 6-DOF 悬架/坡道/湿滑)
 | 规划-开放空间 (M3) | **ValetParkingScenario 开放空间泊车**（`APPROACH` → `OPEN_SPACE_CRUISE` Hybrid A* + Reeds-Shepp 尖点保留 64 点轨迹 → `PRECISION_HOLD`）+ ManeuverTracker D/R 挡闭环 | `planning_node.cpp` `tools/open_space_parking_sim.py` `scenarios/valet_parking.json` | 库位终态位置误差 < 0.25m，航向误差 < 3° (0.052 rad)，严格保证零碰撞 |
 | 规划-速度 (M2) | **ST 图 + DP 速度规划 + 交互切入预制动**（红灯墙 + 动态障碍占据 + 曲率限速，90×101 DP 表；对 Cut-In 目标提前 1.5s 柔和预降速） | `st_graph.c` `planning_node.cpp` | 由 `tools/speed_planner_sim.py --run-all` 对照验证 |
 | 规划-掉头 | N 把方向多段掉头（前进满舵弧 → 刹停换 R → 倒车反打 → 循环，≤5 把），512 点细生成 + 段感知下采样 64 | `planning_node.cpp` generate_uturn_trajectory | 生成一次即缓存重放，防「重规划抖动死循环」 |
-| 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（`use_ltv_mpc` 参数启用，机动模式跳过） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
+| 控制-横向 | Stanley + kappa 前馈（默认）；LTV MPC（pipeline JSON 键 `ltv_mpc_enable=1` 启用，机动模式跳过；预测步数 `control.mpc_horizon` 恒为 param_registry 默认 60——它**不在** JSON 白名单里，写进配置不生效） | `control_node.cpp` `ltv_mpc.c` | MPC 求解前注入真实 steer 限幅（内外限幅必须一致） |
 | 控制-纵向 | PID + ACC 跟车（anti-windup：error 翻负清正积分） | `control_node.cpp` | 20Hz |
 | 控制-机动 (M3) | ManeuverTracker：弧长推进 + D/R 挡位状态机 + 倒挡横向反馈反号 | `maneuver_tracker.h` | 掉头/泊车共用；header-only 可独立单测 |
 | 安全 | TTC 闸门（前车/迎头/行人/横向交叉，全部沿车头方向投影）+ MRM + 机动窗口豁免 + 模型置信度门（`ControlRaw.confidence < 0.5` 回退规则主干） | `safety_control_node.cpp` / `safety_arbiter.c` | FlowCoro 协程；只做限幅+紧急制动，不理解任务意图 |
 | 数字孪生 (M5) | 3D 6-DOF 姿态渲染（`VehicleView.js` 簧上/簧下分离 `sprungGroup`）+ SR 世界模型图层（预测流光带/高度着色点云/泊车发光车位框/结冰积水贴花/高层退台建筑）与驾驶舱 HUD | `tools/flowboard/` `tools/flowboard/js/vis/view/VehicleView.js` `tools/flowboard/js/vis/view/WorldView.js` `tools/flowboard/js/vis/view/HudView.js` | 真实 3D 车辆俯仰/侧倾、路面湿滑高光与交互预测可视化 |
 | 仿真生态桥接 (M6) | **OpenDRIVE 1.4 3D 路网/摩擦材质导出与预检** (`json_to_xodr.py` + `xodr_compat_check.py`) + **CARLA 6-DOF 双向桥接** (`carla_bridge.py`) | `tools/json_to_xodr.py` `tools/xodr_compat_check.py` `tools/carla_bridge.py` | 支持 3D 坡道高程 `elevationProfile`、超高横坡 `lateralProfile`、车道摩擦材质 `<material>`；左手系→右手 ENU 转换、6-DOF 姿态 `VehiclePose6DOF`、`friction_zones` 最小 `mu_scale` 命中与 `capabilities_6dof` 契约 |
 | 学习 | BC（tiny-MLP / PyTorch）→ DAgger 自我对弈回灌 → PPO（换老师路线）；ONNX 导出 + 等价性门禁；影子评估 + promote 门禁 + OTA | `inference_node.cpp` `tools/train_e2e/` | 详见 [LEARNING_LOOP.md](LEARNING_LOOP.md) |
+
+> **默认档实跑组合（`config/pipeline.json` / `config/pipeline_demo.json`，2026-12）**：物理=运动学自行车（`flowsim.params.physics_model=kinematic`）；感知=ground_truth 直读 `vehicle/state`（**配置未声明** `perception.mode`，取节点默认 `ground_truth`；DBSCAN 仅在 `mode=sensor` 下执行，见 `config/pipeline_sensor.json`）；控制=纵向 PID + 横向级联 PD（**配置未声明** `control.ltv_mpc_enable`，取节点默认 0 → LTV MPC 关闭）；BEV 为影子节点（`bev/obstacles` 无下游消费者）。demo 的横幅/状态栏/收尾摘要由 `tools/demo_status_panel.py` **按上述配置动态生成**，不再硬编码；配置里没声明的键，渲染器标"节点默认"而不冒充配置写了该键。
 
 ## M1~M6 全栈升级技术指标与落地基准
 
