@@ -778,42 +778,9 @@ echo ""
 echo "═══ Pipeline Summary ═══"
 
 # 汇总唯一事实源 = /tmp/flow_topology.json（monitor 聚合后的公共数据源）。
-# 旧实现 grep launcher.log 的 "#N" 计数，日志格式一变就打印空值 —— demo 收尾
-# 出现 "  Simulation :  m/s" 这种半截输出。日志只作 JSON 缺失时的兜底。
-python3 - "$JSON_FILE" <<'PY' || true
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    raise SystemExit(1)
-m = d.get("metrics") or {}
-veh = m.get("vehicle") or {}
-loc = m.get("localization") or {}
-plan = m.get("planning_debug") or {}
-ctl = m.get("control_debug") or {}
-beh = m.get("behavior") or {}
-bev = m.get("bev") or {}
-sc = (m.get("scene") or {}).get("ego") or {}
-
-def f(v, nd=1, dash="?"):
-    try:
-        return f"{float(v):.{nd}f}"
-    except (TypeError, ValueError):
-        return dash
-
-print(f"  Simulation : {f(veh.get('speed', sc.get('speed')))} m/s, "
-      f"x={f(sc.get('x', plan.get('ego_x')), 0)}m z={f(sc.get('z'), 1)}m")
-print(f"  Fusion     : {loc.get('loc_mode') or 'n/a'} "
-      f"(innovation {f(loc.get('innovation'), 2)}, "
-      f"{'trustworthy' if loc.get('loc_trustworthy') else 'degraded'})")
-print(f"  Planning   : {plan.get('seq', 0)} cycles, "
-      f"{plan.get('active_scenario', '?')}/{plan.get('active_stage', '?')}, "
-      f"d={f(plan.get('ego_d'), 2)}m")
-print(f"  Control    : {ctl.get('seq', 0)} cycles, {ctl.get('mode', '?')}, "
-      f"lat_err={f(ctl.get('lat_error'), 2)}m")
-print(f"  Behavior   : {beh.get('state', '?')}, lane {beh.get('committed_lane', '?')}, "
-      f"obs {beh.get('obs_count', 0)}, BEV {bev.get('count', 0)}")
-PY
+# 收尾证据块由渲染器统一出口（tools/demo_status_panel.py summary），文案口径
+# 与横幅/状态行同源，不会出现"横幅说 MPC 开了、收尾说没开"。
+python3 "$ROOT/tools/demo_status_panel.py" summary "$JSON_FILE" "$PERC_SRC" || true
 echo ""
 echo "  Logs       : $LOG_DIR/{launcher,flowsim,planning,control,...}.log"
 echo ""

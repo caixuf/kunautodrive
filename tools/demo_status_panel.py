@@ -215,6 +215,73 @@ def render_status(topology, perc_src, width=120):
     return out[:max(width - 1, 0)] + "…"
 
 
+# ── summary：收尾证据块 ────────────────────────────────────
+
+def render_summary(topology, perc_src):
+    """九段收尾摘要：评审关心什么就给什么，不派生拓扑没有的量。"""
+    if not isinstance(topology, dict):
+        raise TypeError("topology 顶层必须是对象")
+
+    metrics = topology.get("metrics") or {}
+    veh = metrics.get("vehicle") or {}
+    loc = metrics.get("localization") or {}
+    plan = metrics.get("planning_debug") or {}
+    ctl = metrics.get("control_debug") or {}
+    beh = metrics.get("behavior") or {}
+    bev = metrics.get("bev") or {}
+    scene_all = metrics.get("scene") or {}
+    ego = scene_all.get("ego") or {}
+    odd = metrics.get("odd") or {}
+    tor = metrics.get("tor") or {}
+    deg = metrics.get("degrade") or {}
+    safe = metrics.get("safety_evidence") or {}
+    bus = metrics.get("bus") or {}
+    density = scene_all.get("traffic_density") or {}
+    npc = scene_all.get("npc") or {}
+
+    reasons = loc.get("loc_reasons")
+    if isinstance(reasons, (list, tuple)):
+        reasons = ", ".join(str(r) for r in reasons)
+    loc_reasons = f", reasons={reasons}" if reasons else ""
+    zero_freq = [t.get("topic") for t in (metrics.get("topics") or [])
+                 if t.get("freq") == 0 and (t.get("subs") or 0) > 0]
+
+    lines = [
+        f"  Simulation : {_num(veh.get('speed', ego.get('speed')))} m/s, "
+        f"x={_num(ego.get('x', plan.get('ego_x')), 0)}m z={_num(ego.get('z'), 1)}m "
+        f"pitch={_num(ego.get('pitch'), 3)}rad roll={_num(ego.get('roll'), 3)}rad",
+        f"  Fusion     : {_get(loc, 'loc_mode')} "
+        f"(innovation {_num(loc.get('innovation'), 2)}, "
+        f"{'trustworthy' if loc.get('loc_trustworthy') else 'degraded'}{loc_reasons})",
+        f"  Perception : source={perc_src} "
+        f"raw={len(scene_all.get('perceived') or [])} "
+        f"tracks={len(scene_all.get('perception_entities') or [])} "
+        f"predictions={len(scene_all.get('predictions') or [])} "
+        f"(bev shadow {_get(bev, 'count')})",
+        f"  Behavior   : {_get(beh, 'state')}, lane {_get(beh, 'committed_lane')}, "
+        f"obs {_get(beh, 'obs_count', 0)}, transitions {len(beh.get('history') or [])}",
+        f"  Planning   : {_get(plan, 'seq', 0)} cycles, "
+        f"{_get(plan, 'active_scenario')}/{_get(plan, 'active_stage')}, "
+        f"v*={_num(plan.get('command_speed'))}m/s, {_get(plan, 'n_wp', 0)} wp, "
+        f"d={_num(plan.get('ego_d'), 2)}m, swept_hits={_get(plan, 'traj_swept_hits', 0)}",
+        f"  Control    : {_get(ctl, 'seq', 0)} cycles, {_get(ctl, 'mode')}, "
+        f"mpc={'on' if ctl.get('mpc_used') else 'off'}, "
+        f"lat_err={_num(ctl.get('lat_error'), 2)}m, steer={_num(ctl.get('steer'), 3)}, "
+        f"throttle={_num(ctl.get('throttle'), 2)}",
+        f"  Safety     : degrade L{_get(deg, 'level', 0)} ({_get(deg, 'reason_name')}), "
+        f"odd={'IN' if odd.get('in_odd') else 'OUT'}, tor={_get(tor, 'state')}, "
+        f"fault={_get(safe.get('fault') or {}, 'id')}",
+        f"  Traffic    : entities={len(scene_all.get('entities') or [])} (含 ego/设施), "
+        f"spawned={_get(density, 'spawned', 0)}, "
+        f"npc_route_spawned={_get(density, 'npc_route_spawned', 0)}, "
+        f"lane_changes_completed={_get(npc, 'lane_changes_completed', 0)}",
+        f"  Bus        : pub={_get(bus, 'published', 0)} del={_get(bus, 'delivered', 0)} "
+        f"drop={_get(bus, 'dropped', 0)}"
+        + (f", 零频(有订阅, 原样列出): {', '.join(zero_freq)}" if zero_freq else ""),
+    ]
+    return "\n".join(lines)
+
+
 # ── CLI ─────────────────────────────────────────────────────
 
 def _main(argv):
@@ -244,6 +311,14 @@ def _main(argv):
         width = int(argv[4]) if len(argv) > 4 and argv[4].isdigit() else 120
         try:
             print(render_status(data, perc_src, width))
+        except TypeError as exc:
+            print(f"demo_status_panel: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "summary":
+        perc_src = argv[3] if len(argv) > 3 else "--"
+        try:
+            print(render_summary(data, perc_src))
         except TypeError as exc:
             print(f"demo_status_panel: {exc}", file=sys.stderr)
             return 1

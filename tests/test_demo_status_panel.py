@@ -180,5 +180,23 @@ class TestStatus(unittest.TestCase):
         self.assertIn("mpc=on", panel.render_status(topo, "GT", 400))
 
 
+class TestSummary(unittest.TestCase):
+    def test_summary_has_all_sections(self):
+        out = panel.render_summary(_topology(), "GT")
+        for section in ("Simulation", "Fusion", "Perception", "Behavior",
+                        "Planning", "Control", "Safety", "Traffic", "Bus"):
+            self.assertIn(section, out)
+
+    def test_summary_lists_zero_frequency_topics_without_judgement(self):
+        out = panel.render_summary(_topology(), "GT")
+        self.assertIn("sensor/gps", out)
+        self.assertIn("零频", out)
+
+    def test_summary_handles_missing_metrics(self):
+        out = panel.render_summary({"metrics": {}}, "GT")
+        self.assertIn("Simulation", out)
+        self.assertTrue("?" in out or "--" in out)
+
+
 if __name__ == "__main__":
     unittest.main()
