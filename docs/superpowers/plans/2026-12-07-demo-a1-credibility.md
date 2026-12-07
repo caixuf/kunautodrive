@@ -596,7 +596,9 @@ git show --stat HEAD | tail -5
 
 - [ ] **Step 1: 替换栈行区**
 
-把 `scripts/demo.sh:680-684` 的
+**同一步顺带修掉文件头注释的口径漂移**（Task 2 收尾时审阅发现，属 A1 造成的漂移，必须在本任务一并修掉）：`scripts/demo.sh:5` 仍写 `使用 flow_launcher + pipeline.json 启动全链路节点插件。`，而默认档已改成 `config/pipeline_demo.json`。把这一行改成指向 demo 档的表述（并保留 `FLOW_PIPELINE` 可覆盖这一事实），其余文件头内容不动。
+
+然后把 `scripts/demo.sh:680-684` 的
 
 ```bash
 echo "  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ┐"
