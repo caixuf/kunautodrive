@@ -1415,14 +1415,18 @@ print("result: pre=%s post=%s" % (pre.get("result"), post.get("result")))
 # 仿真受墙钟 pacing 影响（非确定性），故分三类给容差；result 前后一致是硬判据。
 #
 # EXACT：计数/布尔/事件类——行为不该变，必须完全相等。
-# RATIO ：速率/频率类——相对容差。
+# RATIO ：速率/频率/比率类——相对容差。
 # ABS   ：位置/速度/误差类——绝对+相对容差（pacing 噪声）。
+#
+# 分组的依据是**该指标在多次运行间是否稳定**，不是它"看起来像"什么：
+# 三个 recognition_rate_* 长得像比率、也确实按比率分组——它们在 5 次串行运行里
+# 取到 0.983/0.992/0.980/0.974/0.973（与代码版本、配置档都无关），
+# 放 EXACT 必然误报，故归 RATIO。其余 19 个 EXACT 指标在同样 5 次里逐项稳定。
 EXACT = [
     "lane_change_count", "npc_lane_changes_completed", "critical_event_count",
     "red_light_violation", "collision_topic_pub", "blocked", "reached_noa",
     "left_turn_completed", "has_noa_route", "has_traffic_lights",
-    "perception_coverage", "lane_match_coverage", "recognition_rate_overall",
-    "recognition_rate_vehicle", "recognition_rate_vru",
+    "perception_coverage", "lane_match_coverage",
     "safety_evidence_present", "safety_fault_evidence_present",
     "inference_topic_active", "route_lane_active", "worthwhile",
     "behavior_state", "driver_modes_seen",
@@ -1433,11 +1437,20 @@ RATIO = {
     "inference_freq_hz": 0.05,
     "bev_obstacles_hz": 0.20,
     "heading_flip_rate_hz": 0.35,
-    "steer_flip_rate_hz": 0.35,
     "perceived_count_avg": 0.20,
     "perceived_track_count": 0.20,
     "traffic_density_spawned": 0.20,
     "npc_route_spawned": 0.20,
+    # 识别率是**比率**（recognized/truth），不是计数：仿真受墙钟 pacing 影响，
+    # 自车轨迹逐次微差会让感知关联的边界样本判定微差。控制器实测 5 次串行运行
+    # （老代码/新代码 × pipeline.json/demo 档 × 复跑）得 0.983 / 0.992 / 0.980 /
+    # 0.974 / 0.973 —— 与代码版本、配置档都无关；同期 truth_count_* 恒为
+    # 2912/2639/273、samples 恒为 91，差异不来自采样量。
+    # 故不能放进 EXACT（要求完全相等必然误报）。观测最大相对偏差 1.73%，
+    # 取 5% 相对容差（约 3 倍余量）。
+    "recognition_rate_overall": 0.05,
+    "recognition_rate_vehicle": 0.05,
+    "recognition_rate_vru": 0.05,
 }
 ABS = {
     "max_lane_error_m": (0.25, 1.0),
@@ -1455,6 +1468,13 @@ ABS = {
     "desired_gap_m": (0.30, 3.0),
     "warning_lead_avg_s": (0.30, 3.0),
     "x_delta_m": (0.10, 10.0),
+    # steer_flip_rate_hz 的分子是**符号翻转次数**（阈值 0.03 的小整数计数），
+    # 45 秒里约 2 次 → 比率的相对容差在分子为 0 时完全失效。
+    # 控制器实测 5 次串行运行：0.04295 / 0.04286 / **0** / 0.04241 / 0.04339，
+    # 观测波动 100%，远超 RATIO 组 35% 的容差 → 归绝对容差。
+    # abs_tol=0.08 覆盖观测波动（余量 84%）；真正的 bang-bang 抖动是 ~9~10 flips/s
+    # （评估器自己注释里的量级），比容差大两个数量级，仍会被抓住。
+    "steer_flip_rate_hz": (0.30, 0.08),
 }
 
 deltas = []
@@ -1512,7 +1532,7 @@ PY
 
 Expected: `result` 前后一致（改前基线为 FAIL——45s 切片跑不完 600s 旗舰场景"开到车位"的判据，属预期，**比较的是数值不是判定**）；数值项均 `OK`。若出现 `DELTA!`，说明引入了行为变化，必须回查 Task 2/4/5 是否误改行为路径。
 
-Expected: `DELTA 合计: 0`。容差表覆盖 EXACT(22) + RATIO(10) + ABS(15) = 47 个指标
+Expected: `DELTA 合计: 0`。容差表覆盖 EXACT(19) + RATIO(12) + ABS(16) = 47 个指标
 （评估器 metrics 共 109 键 / 88 数值键；其余 41 个数值键受墙钟 pacing 噪声影响大，
 只打印供人工核对，不自动判 DELTA）。若出现 `DELTA!`，说明引入了行为变化，
 必须回查 Task 2/4/5 是否误改行为路径。
