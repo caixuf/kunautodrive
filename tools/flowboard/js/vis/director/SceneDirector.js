@@ -57,6 +57,51 @@ function entityDrKey(ent) {
   return ent.type + ':' + ent.id;
 }
 
+/* 场景级道闸（scene.etc_gates）→ etc_gate 实体。
+ *
+ * 静态路径（showcase/sceneAdapter.js）早已把 raw.etc_gates 适配成 etc_gate
+ * 实体，实时帧路径（后端 metrics.scene）此前没有消费端 —— 后端在 scene frame
+ * 里带 etc_gates 时道闸完全不渲染。这里补上消费端，形状与 sceneAdapter 保持
+ * 一致（id 空间 5000+，与后端 entity pool 索引隔离），并按 (type,id) 与 0.5m
+ * 位置与已有 etc_gate 实体去重，防止后端同时发布实体时同一道闸画两次。
+ * 标记 _fromSceneGates 便于下一帧先摘掉旧的再重建：帧里字段消失即消失。 */
+function _sceneGateEntities(gates, base) {
+  const out = [];
+  const takenIds = new Set();
+  const existing = [];
+  for (const e of base) {
+    if (!e || e.type !== 'etc_gate') continue;
+    takenIds.add(String(e.id));
+    existing.push(e);
+  }
+  for (const g of gates) {
+    if (!g) continue;
+    const gx = Number(g.x);
+    const gy = Number(g.y);
+    if (!Number.isFinite(gx) || !Number.isFinite(gy)) continue;
+    const id = 5000 + (Number(g.id) || 0);
+    if (takenIds.has(String(id))) continue;
+    let dup = false;
+    for (const e of existing) {
+      if (Math.hypot((Number(e.x) || 0) - gx, (Number(e.y) || 0) - gy) < 0.5) { dup = true; break; }
+    }
+    if (dup) continue;
+    takenIds.add(String(id));
+    out.push({
+      type: 'etc_gate',
+      id: id,
+      x: gx,
+      y: gy,
+      z: Number(g.z) || 0,
+      heading: g.heading != null ? g.heading : 0,
+      state: g.state || (g.pass_through ? 'open' : 'closed'),
+      gate_style: g.gate_style,
+      _fromSceneGates: true,
+    });
+  }
+  return out;
+}
+
 /* 架构升级：View 插件注册 + 错误隔离（Qt 对象树 + 单向依赖思路）。
  * 所有 View 工厂在模块加载时注册一次，createSceneDirector 实例化时
  * 走 ViewRegistry.instantiateAll(scene)，update() 里所有 view 方法调用
@@ -503,6 +548,17 @@ export function createSceneDirector(scene) {
       pruneEntities(new Set(store.entities.map(e => entityDrKey(e))));
     }
 
+    /* ── 场景级道闸（metrics.scene.etc_gates）──
+     * 见 _sceneGateEntities 注释。放在 entities 块之后：base 里已含后端发布的
+     * 实体，去重才有意义。pruneEntities 只按真值实体算 keep 集合，道闸是静态
+     * 设施、不进 dead-reckon Map（tickAnimation 里 getEntitySmooth 返回
+     * undefined 会被 if (sm) 跳过）。 */
+    const sceneGates = (frame && Array.isArray(frame.etc_gates)) ? frame.etc_gates : null;
+    if (sceneGates || (store.entities || []).some(e => e && e._fromSceneGates)) {
+      const baseEnts = (store.entities || []).filter(e => !(e && e._fromSceneGates));
+      store.entities = baseEnts.concat(sceneGates ? _sceneGateEntities(sceneGates, baseEnts) : []);
+    }
+
     _applyToStore(store, clean, topoData);
 
     /* 动态 View 不在 update() 里调，统一由 tickAnimation(now) 每帧走 Layer 树
@@ -630,6 +686,8 @@ export function createSceneDirector(scene) {
   const getViaductView = () => ViewRegistry.get('viaduct');
   const getVehicleView = () => ViewRegistry.get('vehicle');
   const getLaneDiagView = () => ViewRegistry.get('laneDiag');
+  /* 相机楼体避让需要建筑包围盒（BuildingView.getObstacleBoxes），main.js 走这里取。 */
+  const getBuildingView = () => ViewRegistry.get('building');
 
   /* ── Layer 树访问（调试 + dispose 用）── */
   function getRootLayer() { return rootLayer; }
@@ -646,6 +704,6 @@ export function createSceneDirector(scene) {
 
   return { init, update, tickAnimation, dispose,
            getStore, getRoadView, getGroundView, getViaductView, getVehicleView,
-           getLaneDiagView, getRootLayer, getLayer, resetWarnings,
+           getLaneDiagView, getBuildingView, getRootLayer, getLayer, resetWarnings,
            setLayerVisibility, _applyToStore, _renderViews };
 }

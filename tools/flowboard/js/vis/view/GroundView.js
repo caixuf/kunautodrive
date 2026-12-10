@@ -119,8 +119,17 @@ export function setGroundAuthoritativeMode(flag) {
   _authoritativeMapMode = Boolean(flag);
 }
 
-/* 程序化自然城市草坪/壤土地表纹理：周期无缝多尺度有机噪声，
- * 无假网格街道、无随机色块矩形、无噪点斑点，专供真实 OSM 路网与建筑垫底。 */
+/* 程序化自然城市地表纹理（周期无缝多尺度噪声 + 城市硬质铺装结构）。
+ *
+ * 2026-12-09 观感修正（近景不再是"糊状米绿噪声"）：
+ *   - 低频大色块幅度 ±16 → ±5：原先 64px(≈4.8m) 的大斑块在近景被放大成一整片
+ *     糊状米绿，远看也是一团团脏色；
+ *   - 细粒（8px≈0.6m 骨料）+ 逐像素颗粒（≈7.5cm）把"水泥/沥青"的粗糙质感做实；
+ *   - 新增 2.4m 见方的铺装板缝（错缝砌法）：只在"铺装区"出现，铺装区由 128px
+ *     (≈9.5m) 噪声掩膜决定，其余是素面沥青 —— 避免 20km 地面上出现规则重复网格
+ *     与摩尔纹，远看仍是一片均匀的城市地表；
+ *   - 所有噪声尺度都整除 512（128/64/32/8）→ 贴图周期无缝，平铺无接缝。
+ * 贴图生成在页面加载时同步执行，尺寸保持 512²（首帧预算）。 */
 function buildNaturalGroundTexture() {
   if (_naturalGroundTexture || typeof document === 'undefined') return _naturalGroundTexture;
 
@@ -131,7 +140,16 @@ function buildNaturalGroundTexture() {
   const ctx = canvas.getContext('2d');
   if (!ctx || typeof ctx.getImageData !== 'function') return null;
 
-  ctx.fillStyle = '#677055';
+  /* 基底取 SCENE.groundBase（token 单一事实源），再向"城市硬质地面基底"的中性灰
+   * 偏移：城市里楼区地面应是硬质浅灰褐，而不是草坪绿。混合 66% 让绿意退到
+   * "城市中性"的程度（通道间差 < 5%），质感全部交给纹理结构而不是底色。 */
+  const baseR = ((GROUND_BASE >> 16) & 0xff), baseG = ((GROUND_BASE >> 8) & 0xff), baseB = (GROUND_BASE & 0xff);
+  const URBAN_R = 104, URBAN_G = 101, URBAN_B = 102;
+  const MIX = 0.68;
+  const groundR = Math.round(baseR * (1 - MIX) + URBAN_R * MIX);
+  const groundG = Math.round(baseG * (1 - MIX) + URBAN_G * MIX);
+  const groundB = Math.round(baseB * (1 - MIX) + URBAN_B * MIX);
+  ctx.fillStyle = 'rgb(' + groundR + ',' + groundG + ',' + groundB + ')';
   ctx.fillRect(0, 0, SIZE, SIZE);
 
   const imageData = ctx.getImageData(0, 0, SIZE, SIZE);
@@ -168,20 +186,51 @@ function buildNaturalGroundTexture() {
     return ((h ^ (h >>> 13)) >>> 0) / 4294967296;
   };
 
-  for (let y = 0; y < SIZE; y++) {
-    for (let x = 0; x < SIZE; x++) {
-      const macro = smoothNoise(x, y, 64, 11) - 0.5;
-      const meso = smoothNoise(x, y, 24, 29) - 0.5;
-      const detail = smoothNoise(x, y, 8, 53) - 0.5;
-      const loam = smoothNoise(x, y, 48, 71) - 0.5;
-      const grain = (fineHash(x, y) - 0.5) * 7.5;
+  const smoothstep = (e0, e1, x) => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
 
-      const shade = macro * 15 + meso * 9 + detail * 5 + grain;
-      const warmth = loam * 7;
+  /* 铺装板：32px = 38.5m/16 ≈ 2.4m 见方；板缝 1px ≈ 7.5cm。 */
+  const SLAB = 32;
+  const HALF_SLAB = SLAB >> 1;
+  /* 明暗总幅度上限：比原来的 ±34 更收，避免整块地面被推成脏色。 */
+  const RANGE = 26;
+
+  for (let y = 0; y < SIZE; y++) {
+    const row = (y / SLAB) | 0;
+    const ly = y % SLAB;
+    for (let x = 0; x < SIZE; x++) {
+      /* 铺装区掩膜（128px ≈ 9.5m 噪声块）：0 = 素面沥青，1 = 铺装板地。
+       * 有了它，近景能看到"沥青 / 铺装板"两种硬质地面的交替，远景又不会
+       * 出现一整片规则重复的方格。 */
+      const paved = smoothstep(0.40, 0.56, smoothNoise(x, y, 128, 17));
+
+      const macro = smoothNoise(x, y, 64, 11) - 0.5;   // ≈4.8m 大块明暗（幅度压小）
+      const meso = smoothNoise(x, y, 32, 29) - 0.5;    // ≈2.4m 中频
+      const detail = smoothNoise(x, y, 8, 53) - 0.5;   // ≈0.6m 骨料
+      const grain = (fineHash(x, y) - 0.5) * 8;        // 逐像素颗粒（水泥/沥青砂粒）
+
+      /* 铺装板缝（错缝砌法）：奇数行横向错半格，竖缝不连成一条直线。
+       * 缝的强度再按 16px(≈1.2m) 的噪声起伏 —— 真实铺装的缝有深浅、有一段
+       * 一段无，不做起伏的话远看就是一整片规则方格（"瓷砖地板"感）。 */
+      const off = (row & 1) ? HALF_SLAB : 0;
+      const lx = (x + off) % SLAB;
+      const jointFade = 0.45 + 0.55 * smoothNoise(x, y, 16, 67);
+      const joint = (lx === 0 || ly === 0) ? paved * jointFade : 0;
+      /* 每块板自身的批次色差 + 冷暖抖动（真实铺装板砖的色差）。 */
+      const slab = (hashGrid(((x + off) / SLAB) | 0, row, 16, 91) - 0.5) * 2;
+
+      const shade = macro * 6 + meso * 8 + detail * 8 + grain
+        + paved * (slab * 3.0 - 3)      // 板间色差
+        - (1 - paved) * 4                // 素沥青比铺装板略深
+        - joint * 9;                     // 板缝（缝内阴影，强度随缝起伏）
+      const warm = slab * 1.8 * paved;
+
       const pi = (y * SIZE + x) * 4;
-      data[pi]     = Math.max(68, Math.min(138, Math.round(103 + shade + warmth)));
-      data[pi + 1] = Math.max(76, Math.min(146, Math.round(112 + shade - warmth * 0.25)));
-      data[pi + 2] = Math.max(58, Math.min(120, Math.round(85 + shade * 0.85 - warmth * 0.5)));
+      data[pi]     = Math.max(groundR - RANGE, Math.min(groundR + RANGE, Math.round(groundR + shade + warm)));
+      data[pi + 1] = Math.max(groundG - RANGE, Math.min(groundG + RANGE, Math.round(groundG + shade + warm * 0.25)));
+      data[pi + 2] = Math.max(groundB - RANGE, Math.min(groundB + RANGE, Math.round(groundB + shade - warm * 0.7)));
       data[pi + 3] = 255;
     }
   }
@@ -190,7 +239,9 @@ function buildNaturalGroundTexture() {
   _naturalGroundTexture = new THREE.CanvasTexture(canvas);
   _naturalGroundTexture.wrapS = THREE.RepeatWrapping;
   _naturalGroundTexture.wrapT = THREE.RepeatWrapping;
-  _naturalGroundTexture.repeat.set(220, 220);
+  /* 20km 地面 / 520 ≈ 38m 一个贴图周期：近景能看清板缝与骨料颗粒，
+   * 远景又不会因重复过密而出现摩尔纹。 */
+  _naturalGroundTexture.repeat.set(520, 520);
   _naturalGroundTexture.anisotropy = 8;
   _naturalGroundTexture.colorSpace = THREE.SRGBColorSpace;
   return _naturalGroundTexture;

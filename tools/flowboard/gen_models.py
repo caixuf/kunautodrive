@@ -125,6 +125,76 @@ def tapered_box_vertices(cx: float, cy: float, cz: float,
     return verts
 
 
+def loft_body_vertices(stations: list[tuple[float, float, float, float, float]]
+                      ) -> tuple[list[float], list[int]]:
+    """沿 X 轴放样车身：每个站位 (x, y_bottom, y_top, hw_bottom, hw_top)。
+
+    旧实现用 tapered_box（12 面）做车身/座舱，侧面轮廓是直上直下的方盒，
+    近景一眼就是"积木车"。这里改成多站位放样：每站位一个矩形截面
+    （下宽上窄形成肩线），相邻站位之间连成侧面四边形，首尾加端盖。
+
+    - 三角面从 12 涨到 ~48/件，但**节点数不变** —— draw call 不增
+      （NPC 车辆有 30+ 辆，每多一个节点就会多几十个 draw call）。
+    - 平面着色法线：每个三角面单独算，外向由"面心相对截面中心"判定，
+      不依赖绕序，避免镜像后法线翻面。
+    """
+    def section(i: int):
+        x, y_bot, y_top, hw_bot, hw_top = stations[i]
+        return [
+            (x, y_bot, -hw_bot),   # 0 左下
+            (x, y_bot, hw_bot),    # 1 右下
+            (x, y_top, hw_top),    # 2 右上
+            (x, y_top, -hw_top),   # 3 左上
+        ]
+
+    secs = [section(i) for i in range(len(stations))]
+    verts: list[float] = []
+    tris: list[int] = []
+
+    def emit_quad(p0, p1, p2, p3, ref):
+        """输出一个四边形（2 三角），法线朝 ref 的反方向（外法线）。"""
+        nonlocal verts, tris
+        base = len(verts) // 6
+        for a, b, c in ((p0, p1, p2), (p0, p2, p3)):
+            ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+            vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+            nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+            nl = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+            nx, ny, nz = nx / nl, ny / nl, nz / nl
+            # 面心相对截面中心的方向应与外法线同向
+            fx = (a[0] + b[0] + c[0]) / 3.0 - ref[0]
+            fy = (a[1] + b[1] + c[1]) / 3.0 - ref[1]
+            fz = (a[2] + b[2] + c[2]) / 3.0 - ref[2]
+            if nx * fx + ny * fy + nz * fz < 0:
+                b, c = c, b
+                nx, ny, nz = -nx, -ny, -nz
+            verts.extend([a[0], a[1], a[2], nx, ny, nz])
+            verts.extend([b[0], b[1], b[2], nx, ny, nz])
+            verts.extend([c[0], c[1], c[2], nx, ny, nz])
+        tris.extend([base, base + 1, base + 2, base + 3, base + 4, base + 5])
+
+    for i in range(len(secs) - 1):
+        A, B = secs[i], secs[i + 1]
+        ref = ((A[0][0] + A[2][0]) * 0.5, (A[0][1] + A[2][1]) * 0.5, 0.0)
+        emit_quad(A[0], A[1], B[1], B[0], ref)   # 底面
+        emit_quad(A[1], A[2], B[2], B[1], ref)   # 右侧
+        emit_quad(A[2], A[3], B[3], B[2], ref)   # 顶面
+        emit_quad(A[3], A[0], B[0], B[3], ref)   # 左侧
+
+    first, last = secs[0], secs[-1]
+    ref0 = ((first[0][0] + first[2][0]) * 0.5, (first[0][1] + first[2][1]) * 0.5, 0.0)
+    emit_quad(first[3], first[2], first[1], first[0], ref0)
+    refl = ((last[0][0] + last[2][0]) * 0.5, (last[0][1] + last[2][1]) * 0.5, 0.0)
+    emit_quad(last[0], last[1], last[2], last[3], refl)
+    return verts, tris
+
+
+def _box_part(cx: float, cy: float, cz: float,
+              sx: float, sy: float, sz: float) -> tuple[list[float], list[int]]:
+    """单个长方体 → (verts, idx)，便于与其它几何合并到同一 mesh。"""
+    return box_vertices(cx, cy, cz, sx, sy, sz), box_indices(0)
+
+
 def cylinder_vertices(cx: float, cy: float, cz: float,
                       radius: float, height: float, axis: str = "z",
                       segments: int = 16) -> tuple[list[float], list[int]]:
@@ -342,20 +412,58 @@ MODEL_SPECS = [
         "parts": [
             # 车身件 (car_paint, mat 0) — 目标 L=4.6 H=1.45 W=1.80 L:H≈3.2
             # body: cy=0.53 sy=0.52 → top=0.79 bottom=0.27
-            {"name": "body",     "mat": 0, "build_fn": lambda: tapered_box_vertices(
-                0.0, 0.53, 0.0, 4.6, 0.52, 1.80, 1.62, 0.18, 0.12)},
-            # cabin: cy=1.19 sy=0.52 → top=1.45 (= 目标 H)
-            {"name": "cabin",    "mat": 0, "build_fn": lambda: tapered_box_vertices(
-                0.05, 1.19, 0.0, 2.2, 0.52, 1.50, 1.24, 0.42, 0.34)},
+            # 蹦身（2026-12-09 建模改进）：旧的 tapered_box 侧面是直上直下的
+            # 方盒，近景一眼就是"积木车"。改用沿 X 放样（loft）：
+            # 6 个竖位给出下缘/上缘高度与上下宽度，车头收窄下压、
+            # 车尾收窄上提，侧面被真正放样出车身曲线。
+            # 节点数不变（draw call 不增），三角面从 12 面到 ~48 面。
+            {"name": "body",     "mat": 0, "build_fn": lambda: loft_body_vertices([
+                (-2.30, 0.34, 0.860, 0.82, 0.76),   # 车尾：收窄且下缘抬高
+                (-1.90, 0.27, 0.885, 0.88, 0.84),   # 尾档
+                (-0.90, 0.25, 0.890, 0.90, 0.88),   # 后车轴腰线
+                ( 0.50, 0.25, 0.890, 0.90, 0.88),   # 前车轴腰线
+                ( 1.70, 0.27, 0.875, 0.89, 0.86),   # 机盖位
+                ( 2.30, 0.36, 0.800, 0.83, 0.78),   # 车头：下压收窄
+            ])},
+            # 座舱：改放样后 A/C 柱有真实倾角（前风挡约 40°、
+            # C 柱更立），车顶形成弧而非平拑。后视镜嵌入后视窗
+            # 位置保持不变，新座舱体穿过它（保证玻璃不得悬空）。
+            {"name": "cabin",    "mat": 0, "build_fn": lambda: merge_meshes([
+                loft_body_vertices([
+                    (-1.15, 0.86, 1.240, 0.70, 0.56),   # 后风挡底端
+                    (-0.85, 0.86, 1.400, 0.78, 0.62),   # C 柱
+                    (-0.20, 0.86, 1.450, 0.82, 0.66),   # 车顶
+                    ( 0.45, 0.86, 1.440, 0.82, 0.66),   # 车顶前段
+                    ( 1.15, 0.86, 1.160, 0.74, 0.56),   # 前风挡底端（A 柱）
+                ]),
+                # 后视镜（同车身色）——合并到 cabin，不新增 node
+                _box_part(0.95, 1.00, -0.92, 0.16, 0.10, 0.14),
+                _box_part(0.95, 1.00,  0.92, 0.16, 0.10, 0.14),
+                _box_part(0.88, 0.99, -0.84, 0.07, 0.04, 0.07),
+                _box_part(0.88, 0.99,  0.84, 0.07, 0.04, 0.07),
+            ])},
+            # 机盖 / 后备箱盖：抬到新车身顶线上方，作为独立面板出现
             {"name": "hood",     "mat": 0, "build_fn": lambda: tapered_box_vertices(
-                1.50, 0.80, 0.0, 1.4, 0.06, 1.50, 1.34, 0.12, 0.0)},
+                1.50, 0.905, 0.0, 1.4, 0.035, 1.46, 1.30, 0.12, 0.0)},
             {"name": "trunklid", "mat": 0, "build_fn": lambda: tapered_box_vertices(
-                -1.60, 0.80, 0.0, 1.1, 0.05, 1.48, 1.34, 0.0, 0.10)},
-            # 4 车门（薄板贴车身侧面）
-            {"name": "door_FL",  "mat": 0, "build_fn": lambda: box_vertices(0.7,   0.53,  -0.91, 1.1,  0.62, 0.04)},
-            {"name": "door_FR",  "mat": 0, "build_fn": lambda: box_vertices(0.7,   0.53, 0.91, 1.1,  0.62, 0.04)},
-            {"name": "door_RL",  "mat": 0, "build_fn": lambda: box_vertices(-0.5,  0.53,  -0.91, 1.0,  0.62, 0.04)},
-            {"name": "door_RR",  "mat": 0, "build_fn": lambda: box_vertices(-0.5,  0.53, 0.91, 1.0,  0.62, 0.04)},
+                -1.60, 0.895, 0.0, 1.1, 0.035, 1.44, 1.30, 0.0, 0.10)},
+            # 4 车门（薄板贴车身侧面）+ 门把手（合并到同一 node）
+            {"name": "door_FL",  "mat": 0, "build_fn": lambda: merge_meshes([
+                (box_vertices(0.7, 0.53, -0.91, 1.1, 0.62, 0.04), box_indices(0)),
+                _box_part(0.40, 0.74, -0.935, 0.24, 0.035, 0.03),
+            ])},
+            {"name": "door_FR",  "mat": 0, "build_fn": lambda: merge_meshes([
+                (box_vertices(0.7, 0.53, 0.91, 1.1, 0.62, 0.04), box_indices(0)),
+                _box_part(0.40, 0.74, 0.935, 0.24, 0.035, 0.03),
+            ])},
+            {"name": "door_RL",  "mat": 0, "build_fn": lambda: merge_meshes([
+                (box_vertices(-0.5, 0.53, -0.91, 1.0, 0.62, 0.04), box_indices(0)),
+                _box_part(-0.72, 0.74, -0.935, 0.24, 0.035, 0.03),
+            ])},
+            {"name": "door_RR",  "mat": 0, "build_fn": lambda: merge_meshes([
+                (box_vertices(-0.5, 0.53, 0.91, 1.0, 0.62, 0.04), box_indices(0)),
+                _box_part(-0.72, 0.74, 0.935, 0.24, 0.035, 0.03),
+            ])},
             # 充电口盖板（前保险杠左侧小盖板，EV 风格）
             {"name": "chargeport_cover", "mat": 0, "build_fn": lambda: box_vertices(2.15, 0.53,  -0.62, 0.18, 0.16, 0.02)},
             # 雨刮器臂 x 2（前挡风玻璃上，压低）

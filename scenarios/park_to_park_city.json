@@ -624,22 +624,27 @@
           ],
           [
             1582.496,
-            236.323,
+            236.596,
             8.728
           ],
           [
             1593.16,
-            237.33,
+            238.205,
             8.873
           ],
           [
             1605.381,
-            237.699,
+            239.176,
             8.966
           ],
           [
             1620.0,
-            237.75,
+            239.5,
+            9.0
+          ],
+          [
+            1830.0,
+            239.5,
             9.0
           ]
         ],
@@ -666,24 +671,24 @@
         ],
         "nodes": [
           [
-            1620,
-            250,
-            9
+            1830.0,
+            250.0,
+            9.0
           ],
           [
-            1850,
-            250,
-            9
+            1850.0,
+            250.0,
+            9.0
           ],
           [
-            2100,
-            238,
-            9
+            2100.0,
+            238.0,
+            9.0
           ],
           [
-            2350,
-            210,
-            9
+            2139.751,
+            233.548,
+            9.0
           ]
         ]
       },
@@ -710,6 +715,11 @@
           }
         ],
         "nodes": [
+          [
+            2138.583,
+            223.113,
+            9.0
+          ],
           [
             2348.637,
             199.66,
@@ -937,6 +947,86 @@
             0.0
           ]
         ]
+      },
+      {
+        "id": 50,
+        "type": "viaduct_highway",
+        "name": "viaduct_west_widen",
+        "bridge": true,
+        "lanes": 6,
+        "lane_width": 3.5,
+        "speed_limit": 15.5,
+        "oneway": false,
+        "lane_taper": {
+          "from": 0,
+          "to": 6,
+          "side": -1
+        },
+        "nodes": [
+          [
+            1620.0,
+            243.0,
+            9.0
+          ],
+          [
+            1830.0,
+            243.0,
+            9.0
+          ]
+        ]
+      },
+      {
+        "id": 60,
+        "type": "viaduct_highway",
+        "name": "viaduct_east_narrow",
+        "bridge": true,
+        "lanes": 6,
+        "lane_width": 3.5,
+        "speed_limit": 15.5,
+        "oneway": false,
+        "lane_taper": {
+          "from": 6,
+          "to": 0,
+          "side": -1
+        },
+        "nodes": [
+          [
+            2138.9714,
+            226.5914,
+            8.99
+          ],
+          [
+            2349.0254,
+            203.1384,
+            8.99
+          ]
+        ]
+      },
+      {
+        "id": 42,
+        "type": "ramp_curve",
+        "name": "surface_lot_driveway",
+        "lanes": 1,
+        "lane_width": 3.5,
+        "speed_limit": 5.0,
+        "oneway": false,
+        "nodes": [
+          [
+            3203.0,
+            -3.5,
+            0.0
+          ],
+          [
+            3203.0,
+            -4.6,
+            0.1
+          ],
+          [
+            3203.0,
+            -9.5,
+            0.1
+          ]
+        ]
       }
     ],
     "cross_roads": [],
@@ -962,7 +1052,41 @@
       [
         31
       ]
-    ]
+    ],
+    "world_gen": {
+      "exclude_zones": [],
+      "edge_overrides": [
+        {
+          "edge": "viaduct_west_widen",
+          "poles": false,
+          "trees": false,
+          "signs": false,
+          "furniture": false,
+          "barrier_inset": {
+            "start": -0.855,
+            "end": -3.0
+          }
+        },
+        {
+          "edge": "viaduct_east_narrow",
+          "poles": false,
+          "trees": false,
+          "signs": false,
+          "furniture": false,
+          "barrier_inset": {
+            "start": -4.272,
+            "end": -1.204
+          }
+        },
+        {
+          "edge": "surface_lot_driveway",
+          "poles": false,
+          "trees": false,
+          "signs": false,
+          "furniture": false
+        }
+      ]
+    }
   },
   "actors": [
     {
@@ -1177,10 +1301,10 @@
     },
     {
       "id": 2,
-      "x": 3182.0,
-      "y": -1.75,
-      "z": 0.0,
-      "heading": 0.0,
+      "x": 3203.0,
+      "y": -5.0,
+      "z": 0.1,
+      "heading": 1.5708,
       "pass_through": true
     },
     {

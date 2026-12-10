@@ -26,6 +26,9 @@ let _scene = null;
 let _renderer = null;
 let _composer = null;
 let _cameraRig = null;
+let _obstacleBoxes = [];
+let _obstacleKey = '';
+
 let _lights = null;
 let _lastEnvironmentKey = '';
 let _skyEnv = null;
@@ -148,6 +151,37 @@ export function init3DScene(canvas) {
     _skyEnv.setCamera(_cameraRig.camera);
     _director = createSceneDirector(_scene);
     _director.init();
+    /* 相机楼体避让：把「建筑实际渲染出来的部件包围盒」喂给 CameraRig。
+     * 建筑是按 worldLayout/路网 hash 重建的，这里按 hash 缓存，避免每帧重算。 */
+    _cameraRig.setObstacleProvider(() => {
+      const st = _director.getStore();
+      const key = String(st.worldLayoutHash || '') + '|' + String(st.roadHash || '');
+      if (key === _obstacleKey) return _obstacleBoxes;
+      _obstacleKey = key;
+      const bv = _director.getBuildingView ? _director.getBuildingView() : null;
+      _obstacleBoxes = (bv && typeof bv.getObstacleBoxes === 'function')
+        ? (bv.getObstacleBoxes() || []) : [];
+      /* 行道树：soft 盒，只参与 CameraRig 的「近段视锥净空」判定，
+       * 不参与「相机是否落在楼里」的硬约束（否则贴着树站就算撞楼）。 */
+      const trees = (st.worldLayout && Array.isArray(st.worldLayout.trees))
+        ? st.worldLayout.trees : [];
+      for (let i = 0; i < trees.length; i++) {
+        const t = trees[i];
+        if (!t) continue;
+        const tx = Number(t.x), ty = Number(t.y);
+        if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+        const hs = Number(t.height_scale) > 0 ? Number(t.height_scale) : 1;
+        const cs = Number(t.crown_scale) > 0 ? Number(t.crown_scale) : 1;
+        const r = 1.8 * cs;
+        _obstacleBoxes.push({
+          soft: true,
+          minX: tx - r, maxX: tx + r,
+          minY: 0, maxY: 8.2 * hs,
+          minZ: -ty - r, maxZ: -ty + r,
+        });
+      }
+      return _obstacleBoxes;
+    });
     /* 烘焙 PMREM 环境贴图：把当前 scene（天空色 + hemisphere 灯光渐变）
      * 烘成预滤波 mipmap 环境贴图，赋给 scene.environment。
      * 低金属度车漆（metalness=0.15）+ clearcoat 清漆层依赖 envMap

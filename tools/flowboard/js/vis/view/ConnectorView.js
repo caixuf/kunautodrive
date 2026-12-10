@@ -161,7 +161,21 @@ export function createConnectorView(scene) {
     if (authPiers) {
       for (const pr of authPiers) {
         const zGround = pr.z_ground || 0;
-        const h = Math.max(0.5, (pr.z_top || 6.5) - zGround);
+        /* 盖梁必须落在箱梁底板之下。WorldCompiler 给的 z_top 只减了 0.45m、cap_len 按
+         * 1.95x 半宽，而 RoadView.bridgeDeckGeo 的箱梁底板在 py-deckDepth、横向只有
+         * ±bottomW：宽幅高架上盖梁会从斜腹板里穿出来（r3 观感问题）。这里按同一套
+         * 公式把盖梁顶面压到梁底、长度收到底板宽；没有 deck_half_width 的旧记录保持原样。 */
+        let zTopRaw = (pr.z_top != null ? pr.z_top : 6.5);
+        let capLenRaw = pr.cap_len || 6.0;
+        const deckHw = Number(pr.deck_half_width);
+        if (Number.isFinite(deckHw) && deckHw > 0) {
+          const deckDepth = Math.max(0.65, Math.min(1.6, deckHw * 0.12 + 0.45));
+          const totalW = deckHw + 0.6 + 0.35;              // SHOULDER_W + 0.35
+          const bottomW = Math.max(2.2, totalW * 0.62);
+          zTopRaw = Math.min(zTopRaw, zTopRaw + 0.45 - deckDepth);
+          capLenRaw = Math.min(capLenRaw, bottomW * 2 - 0.3);
+        }
+        const h = Math.max(0.5, zTopRaw - zGround);
         const radius = (pr.radius || 0.55) / 0.675;
         const heading = pr.heading || 0;
         const [fx, fy] = forwardENU(heading);
@@ -177,12 +191,12 @@ export function createConnectorView(scene) {
           pierInstances.push({ tx: cx, tz: cz, baseY: zGround, h, radius });
         }
         const capH = pr.cap_h || 0.85;
-        const zTop = pr.z_top != null ? pr.z_top : 6.5;
+        const zTop = zTopRaw;
         capInstances.push({
           tx: cx,
           ty: zTop - 0.5 * capH,
           tz: cz,
-          len: pr.cap_len || 6.0,
+          len: capLenRaw,
           h: capH,
           w: pr.cap_w || 1.5,
           rotY: directionToRotationY(lx, -ly),

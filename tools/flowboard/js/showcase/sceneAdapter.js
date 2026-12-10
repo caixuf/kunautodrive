@@ -70,6 +70,13 @@ function adaptRoadNetwork(rn) {
       detail: e.detail || 'high',
       ramp_role: e.ramp_role,
       taper_length_m: e.taper_length_m,
+      /* lane_taper（高架两端楔形过渡段）：RoadAxis / RoadView / WorldCompiler 都读它；
+       * 白名单不透传会让展示页静默退化成等宽路面，与 headless 门禁几何不一致。 */
+      lane_taper: e.lane_taper,
+      /* RoadView.buildRampTransition 读 accel_length_m / decel_length_m 决定匝道渐变段长度；
+       * 缺省会退化成 TAPER_DEFAULT_M=90。本场景实测透传前后几何逐顶点一致（no-op）。 */
+      accel_length_m: e.accel_length_m,
+      decel_length_m: e.decel_length_m,
     };
   });
   const res = { edges };
@@ -79,6 +86,10 @@ function adaptRoadNetwork(rn) {
   if (Array.isArray(rn.landuse)) res.landuse = rn.landuse;
   if (Number.isFinite(rn.focus_x)) res.focus_x = rn.focus_x;
   if (Number.isFinite(rn.focus_y)) res.focus_y = rn.focus_y;
+  /* WorldCompiler / WorldLayoutClient 读 roadNetwork.world_gen（exclude_zones、
+   * edge_overrides、preset、seed）。白名单不透传会让展示页静默退回默认预设 ——
+   * park_to_park_city 的 world_gen 就在 road_network 里，不在顶层。 */
+  if (rn.world_gen) res.world_gen = rn.world_gen;
   return res;
 }
 
@@ -221,7 +232,7 @@ export function scenarioToScene(raw, staticMap) {
       y: g.y || 0,
       z: g.z || 0,
       heading: g.heading != null ? g.heading : 0,
-      state: g.state || 'closed',
+      state: g.state || (g.pass_through ? 'open' : 'closed'),
       gate_style: g.gate_style,
     });
   }

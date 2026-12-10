@@ -31,15 +31,17 @@ export const MARKING = {
 export const STYLE = {
   real: {
     label: '写实',
-    markingEmissiveWhite: 0,
-    markingEmissiveYellow: 0,
+    /* 标线保留极弱自发光：白天几乎看不出，傍晚/阴影下漆面不会
+     * 直接消失成"看不见"。旧值恒为 0，日落时段标线整条看不见。 */
+    markingEmissiveWhite: 0.12,
+    markingEmissiveYellow: 0.08,
     groundTint: null,
     bloomTech: false,
   },
   sr: {
     label: 'SR科技',
-    markingEmissiveWhite: 0.9,
-    markingEmissiveYellow: 0.55,
+    markingEmissiveWhite: 1.0,
+    markingEmissiveYellow: 0.62,
     groundTint: SCENE.srGroundTint,
     bloomTech: true,
   },

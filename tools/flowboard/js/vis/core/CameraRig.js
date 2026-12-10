@@ -82,6 +82,213 @@ export function createCameraRig(canvas) {
   // 让用户自由环绕/缩放时仍贴着移动中的 ego，而不是钉在进入环绕时的旧位置。
   let _orbitPrevEgo = null;
 
+  /* 楼体避让（2026-12-09）：orbit 相机按 ?look=/默认机位落点时，可能正好停在某栋
+   * 楼的裙楼/塔楼内部 —— 楼体是单面材质，从里面看整面墙被背面剔除，只剩脚下的
+   * 地块铺装板露出来（表现为「一块深蓝色平面悬在空中」）。这里在每帧 orbit 更新后
+   * 把相机沿最近的那个立面推出去，位移最小、视角基本不变。
+   * 盒子由外部注入（main.js → BuildingView.getObstacleBoxes()），THREE 世界坐标：
+   * x=ENU 东、y=上、z=-ENU 北。 */
+  let _obstacleProvider = null;
+  const OBSTACLE_MARGIN = 1.2;      // 与立面保持的净距 (m)
+  const OBSTACLE_MAX_ITER = 4;      // 兜底立面外推的最大迭代次数
+  const OBSTACLE_HOP_MAX = 22;      // 允许「抬过裙楼」的最大抬升量 (m)
+  const OBSTACLE_SHRINK = 1.5;      // 抬升判定用的水平收缩量：旋转楼体的 AABB 偏保守
+  const OBSTACLE_RAY_MAX = 16;      // 近段视锥净空检查距离 (m)
+  const OBSTACLE_RAY_YAW = [-0.6, 0, 0.6];          // 水平偏角 (rad)
+  const OBSTACLE_RAY_PITCH = [0, -0.35, -0.6];      // 俯仰偏角 (rad)，向下看
+  const OBSTACLE_ROT = [0];
+  for (let i = 1; i <= 9; i++) { OBSTACLE_ROT.push(i * 0.35, -i * 0.35); }   // 绕目标旋转候选，整圈
+
+  function setObstacleProvider(fn) {
+    _obstacleProvider = (typeof fn === 'function') ? fn : null;
+  }
+
+  /** 点 (px,py,pz) 是否落在任一「实体」建筑盒内（含净距）；命中返回该盒，否则 null。
+   *  margin 传负值 = 水平收缩（抬升判定用：旋转楼体的 AABB 比真实轮廓大一圈）。 */
+  function _obstacleAt(boxes, px, py, pz, margin = OBSTACLE_MARGIN) {
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      if (!b || b.soft) continue;
+      if (px > b.minX - margin && px < b.maxX + margin &&
+          pz > b.minZ - margin && pz < b.maxZ + margin &&
+          py > b.minY - 0.2 && py < b.maxY + OBSTACLE_MARGIN) return b;
+    }
+    return null;
+  }
+
+  /** 相机点所在的最矮实体建筑盒（决定能不能「抬过裙楼」）。 */
+  function _lowestObstacleAt(boxes, px, py, pz) {
+    let best = null;
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      if (!b || b.soft) continue;
+      if (px > b.minX - OBSTACLE_MARGIN && px < b.maxX + OBSTACLE_MARGIN &&
+          pz > b.minZ - OBSTACLE_MARGIN && pz < b.maxZ + OBSTACLE_MARGIN &&
+          py > b.minY - 0.2 && py < b.maxY + OBSTACLE_MARGIN) {
+        if (!best || b.maxY < best.maxY) best = b;
+      }
+    }
+    return best;
+  }
+
+  /** 射线与 AABB 相交（slab 法），t∈(0,maxT] 内命中返回 true。 */
+  function _rayHitsBox(ox, oy, oz, dx, dy, dz, b, maxT) {
+    let t0 = 0, t1 = maxT;
+    for (let ax = 0; ax < 3; ax++) {
+      const o = ax === 0 ? ox : ax === 1 ? oy : oz;
+      const d = ax === 0 ? dx : ax === 1 ? dy : dz;
+      const mn = ax === 0 ? b.minX : ax === 1 ? b.minY : b.minZ;
+      const mx = ax === 0 ? b.maxX : ax === 1 ? b.maxY : b.maxZ;
+      if (Math.abs(d) < 1e-9) { if (o < mn || o > mx) return false; continue; }
+      let a = (mn - o) / d, c = (mx - o) / d;
+      if (a > c) { const t = a; a = c; c = t; }
+      if (a > t0) t0 = a;
+      if (c < t1) t1 = c;
+      if (t0 > t1) return false;
+    }
+    return true;
+  }
+
+  /** 射线与 AABB 的最近命中距离（slab 法），maxT 内无命中返回 maxT。 */
+  function _rayHitDist(ox, oy, oz, dx, dy, dz, b, maxT) {
+    let t0 = 0, t1 = maxT;
+    for (let ax = 0; ax < 3; ax++) {
+      const o = ax === 0 ? ox : ax === 1 ? oy : oz;
+      const d = ax === 0 ? dx : ax === 1 ? dy : dz;
+      const mn = ax === 0 ? b.minX : ax === 1 ? b.minY : b.minZ;
+      const mx = ax === 0 ? b.maxX : ax === 1 ? b.maxY : b.maxZ;
+      if (Math.abs(d) < 1e-9) { if (o < mn || o > mx) return maxT; continue; }
+      let a = (mn - o) / d, c = (mx - o) / d;
+      if (a > c) { const t = a; a = c; c = t; }
+      if (a > t0) t0 = a;
+      if (c < t1) t1 = c;
+      if (t0 > t1) return maxT;
+    }
+    return t0;
+  }
+
+  /** 候选机位近段视锥的连续遮挡量：每条射线按 (1 - 命中距离/检查距离) 累加。
+   *  0 = 完全干净；越大说明近处被挡得越厉害（树冠糊脸会拿到接近上限的分数）。 */
+  function _viewObstruction(boxes, px, py, pz, tx, ty, tz) {
+    const vx = tx - px, vy = ty - py, vz = tz - pz;
+    const len = Math.hypot(vx, vy, vz);
+    if (len < 1e-3) return 0;
+    const fx = vx / len, fy = vy / len, fz = vz / len;
+    const hl = Math.hypot(fx, fz) || 1;
+    const rx = -fz / hl, rz = fx / hl;         // 水平右向量
+    const basePitch = Math.asin(Math.max(-1, Math.min(1, fy)));
+    let total = 0;
+    for (let a = 0; a < OBSTACLE_RAY_YAW.length; a++) {
+      const cy = Math.cos(OBSTACLE_RAY_YAW[a]), sy = Math.sin(OBSTACLE_RAY_YAW[a]);
+      for (let p = 0; p < OBSTACLE_RAY_PITCH.length; p++) {
+        const pitch = basePitch + OBSTACLE_RAY_PITCH[p];
+        const cp = Math.cos(pitch), sp = Math.sin(pitch);
+        const hx = fx * cy + rx * sy, hz = fz * cy + rz * sy;
+        const hl2 = Math.hypot(hx, hz) || 1;
+        const dx = hx / hl2 * cp, dz = hz / hl2 * cp, dy = sp;
+        let near = OBSTACLE_RAY_MAX;
+        for (let i = 0; i < boxes.length; i++) {
+          const b = boxes[i];
+          if (!b) continue;
+          const t = _rayHitDist(px, py, pz, dx, dy, dz, b, near);
+          if (t < near) near = t;
+        }
+        if (near < OBSTACLE_RAY_MAX) total += 1 - near / OBSTACLE_RAY_MAX;
+      }
+    }
+    return total;
+  }
+
+  /** 相机落在建筑盒内时的多候选避让；返回是否发生位移。 */
+  function avoidObstacles() {
+    if (!_obstacleProvider) return false;
+    let boxes = null;
+    try { boxes = _obstacleProvider(); } catch (err) { return false; }
+    if (!boxes || !boxes.length) return false;
+    const px0 = camera.position.x, py0 = camera.position.y, pz0 = camera.position.z;
+    if (!_obstacleAt(boxes, px0, py0, pz0)) return false;
+
+    const tx = orbitControls.target.x, ty = orbitControls.target.y, tz = orbitControls.target.z;
+    const ox = px0 - tx, oy = py0 - ty, oz = pz0 - tz;
+    const baseDist = Math.hypot(ox, oy, oz);
+    /* 评分基准用向量量，不算角度（门禁禁止裸 atan2）：
+     * 仰角 ≈ 视线单位向量的竖直分量；方位角 ≈ 水平单位向量点积。 */
+    const baseElev = baseDist > 1e-6 ? -oy / baseDist : 0;
+    const baseHD = Math.hypot(ox, oz) || 1;
+    const baseHx = ox / baseHD, baseHz = oz / baseHD;
+
+    const cands = [];
+    /* ① 抬过裙楼：水平位置与环绕距离都不变，构图最接近原机位 */
+    const low = _lowestObstacleAt(boxes, px0, py0, pz0);
+    if (low) {
+      for (const extra of [OBSTACLE_MARGIN, 8]) {
+        const hy = low.maxY + extra;
+        if (hy - py0 <= OBSTACLE_HOP_MAX &&
+            !_obstacleAt(boxes, px0, hy, pz0, -OBSTACLE_SHRINK)) cands.push([px0, hy, pz0]);
+      }
+    }
+    /* ② 沿视线朝目标回缩到第一个净空点 */
+    if (baseDist > 1e-3) {
+      for (let s = 0.5; s <= baseDist * 0.7; s += 0.5) {
+        const k = s / baseDist;
+        const qx = px0 - ox * k, qy = py0 - oy * k, qz = pz0 - oz * k;
+        if (!_obstacleAt(boxes, qx, qy, qz)) { cands.push([qx, qy, qz]); break; }
+      }
+    }
+    /* ③ 绕目标旋转（保持半径与高度） */
+    for (let i = 0; i < OBSTACLE_ROT.length; i++) {
+      const a = OBSTACLE_ROT[i];
+      const c = Math.cos(a), s = Math.sin(a);
+      const qx = tx + ox * c - oz * s, qz = tz + ox * s + oz * c;
+      if (!_obstacleAt(boxes, qx, py0, qz)) cands.push([qx, py0, qz]);
+    }
+
+    let best = null, bestScore = Infinity;
+    for (let i = 0; i < cands.length; i++) {
+      const qx = cands[i][0], qy = cands[i][1], qz = cands[i][2];
+      const d = Math.hypot(qx - tx, qy - ty, qz - tz);
+      const elev = d > 1e-6 ? (ty - qy) / d : 0;
+      const hd = Math.hypot(qx - tx, qz - tz) || 1;
+      const yawDot = ((qx - tx) / hd) * baseHx + ((qz - tz) / hd) * baseHz;
+      let score = Math.abs(d - baseDist) / Math.max(1, baseDist) * 30
+        + Math.abs(elev - baseElev) * 40
+        + (1 - yawDot) * 45;
+      score += _viewObstruction(boxes, qx, qy, qz, tx, ty, tz) * 45;
+      if (score < bestScore) { bestScore = score; best = cands[i]; }
+    }
+    if (best) {
+      camera.position.set(best[0], best[1], best[2]);
+      camera.lookAt(tx, ty, tz);
+      return true;
+    }
+
+    /* ④ 兜底：没有候选落在楼外 → 沿最近立面外推 */
+    let moved = false;
+    for (let iter = 0; iter < OBSTACLE_MAX_ITER; iter++) {
+      const px = camera.position.x, py = camera.position.y, pz = camera.position.z;
+      const hit = _obstacleAt(boxes, px, py, pz);
+      if (!hit) break;
+      const dLeft = px - (hit.minX - OBSTACLE_MARGIN);
+      const dRight = (hit.maxX + OBSTACLE_MARGIN) - px;
+      const dNear = pz - (hit.minZ - OBSTACLE_MARGIN);
+      const dFar = (hit.maxZ + OBSTACLE_MARGIN) - pz;
+      const dRoof = (hit.maxY + OBSTACLE_MARGIN) - py;
+      let bd = dLeft, axis = 0;
+      if (dRight < bd) { bd = dRight; axis = 1; }
+      if (dNear < bd) { bd = dNear; axis = 2; }
+      if (dFar < bd) { bd = dFar; axis = 3; }
+      if (dRoof < bd * 0.5) { bd = dRoof; axis = 4; }
+      if (axis === 0) camera.position.x = hit.minX - OBSTACLE_MARGIN;
+      else if (axis === 1) camera.position.x = hit.maxX + OBSTACLE_MARGIN;
+      else if (axis === 2) camera.position.z = hit.minZ - OBSTACLE_MARGIN;
+      else if (axis === 3) camera.position.z = hit.maxZ + OBSTACLE_MARGIN;
+      else camera.position.y = hit.maxY + OBSTACLE_MARGIN;
+      moved = true;
+    }
+    if (moved) camera.lookAt(tx, ty, tz);
+    return moved;
+  }
+
   function update(ego, roadGroup, now) {
     let ex = ego ? ego.x : 0;
     const ez = ego ? -(ego.y) : 0;
@@ -223,6 +430,7 @@ export function createCameraRig(canvas) {
         }
         _orbitPrevEgo = { x: ex, y: eg, z: ez };
         orbitControls.update();
+        avoidObstacles();
         break;
       }
     }
@@ -293,5 +501,6 @@ export function createCameraRig(canvas) {
     }
   }
 
-  return { camera, update, setMode, reset, getActiveCamera, isBev, resize, setOrbitLeftAction };
+  return { camera, update, setMode, reset, getActiveCamera, isBev, resize, setOrbitLeftAction,
+           setObstacleProvider };
 }

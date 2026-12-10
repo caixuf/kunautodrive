@@ -98,10 +98,44 @@ function applyLook(topo) {
   return true;
 }
 
-function presentScene(topo) {
-  const framed = applyLook(topo);
+/**
+ * 场景级默认取景（?look= 的等价物，但只在 URL 没显式给 ?look= 时生效）。
+ *
+ * 旗舰场景 park_to_park_city 起步时 ego 停在 B1 车位（z=-4.5m），追尾相机落在
+ * 车库墙外/地下，地面被背面剔除 → 首帧整屏雾白，只剩三个速度标签。这里给它一个
+ * 「车库顶 + 坡道出库 + 城市道路」的俯瞰取景，演示第一眼就能看懂通勤路线。
+ * 坐标是 ENU（x 东 / y 北 / z 上），与 ?look= 参数同一套语义。
+ */
+const DEFAULT_LOOKS = {
+  park_to_park_city: { x: 150, y: -10.5, z: 0, h: 45, d: 70, yaw: 220 },
+};
+
+function applyDefaultLook(topo, scenario) {
+  const cfg = scenario && DEFAULT_LOOKS[scenario.name];
+  const ego = topo && topo.metrics && topo.metrics.scene && topo.metrics.scene.ego;
+  if (!cfg || !ego) return false;
+  ego.map_view_target_x = cfg.x;
+  ego.map_view_target_y = cfg.y;
+  ego.map_view_target_z = cfg.z;
+  ego.map_view_height = cfg.h;
+  ego.map_view_dist = cfg.d;
+  ego.map_view_yaw = cfg.yaw;
+  const rn = topo.metrics.scene.road_network;
+  if (rn) { rn.focus_x = cfg.x; rn.focus_y = cfg.y; }
+  return true;
+}
+
+/** 相机模式按钮的 active 态跟着真实相机模式走（程序切模式时也要同步）。 */
+function syncCamButtons(mode) {
+  document.querySelectorAll('[data-cam]').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-cam') === mode);
+  });
+}
+
+function presentScene(topo, scenario) {
+  const framed = applyLook(topo) || applyDefaultLook(topo, scenario);
   update3D(topo);
-  if (framed) setCameraMode('orbit');
+  if (framed) { setCameraMode('orbit'); syncCamButtons('orbit'); }
   else resetCamera();
 }
 
@@ -130,19 +164,19 @@ function selectScene(i) {
   try {
     if (s.map) {
       // 小地图已内联（scenes.json）
-      presentScene(scenarioToTopoData(s.raw, s.map));
+      presentScene(scenarioToTopoData(s.raw, s.map), s);
       setMsg('');
     } else if (s.map_skipped && s.raw && s.raw.map_file) {
       // 大地图未内联：懒加载 /api/map/preview，加载期间显示进度
       setMsg('加载大地图…');
       loadSkippedMap(s.raw).then((map) => {
         if (activeIndex !== i) return;   // 切换期间已点到别的场景
-        presentScene(scenarioToTopoData(s.raw, map));
+        presentScene(scenarioToTopoData(s.raw, map), s);
         setMsg(map ? '' : '大地图加载失败，请改在仪表盘「地图预览」中查看');
       });
     } else {
       // 无 map_file 的普通场景
-      presentScene(scenarioToTopoData(s.raw, null));
+      presentScene(scenarioToTopoData(s.raw, null), s);
       setMsg('');
     }
   } catch (err) {
@@ -176,8 +210,7 @@ function wireControls() {
   document.querySelectorAll('[data-cam]').forEach((btn) => {
     btn.addEventListener('click', () => {
       setCameraMode(btn.getAttribute('data-cam'));
-      document.querySelectorAll('[data-cam]').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
+      syncCamButtons(btn.getAttribute('data-cam'));
     });
   });
   window.addEventListener('resize', () => resize3D());
@@ -189,7 +222,7 @@ async function bootFromFile(file) {
   const raw = await resp.json();
   if (els.title) els.title.textContent = raw.name || file;
   if (els.desc) els.desc.textContent = raw.description || '';
-  presentScene(scenarioToTopoData(raw, null));
+  presentScene(scenarioToTopoData(raw, null), raw);
   setMsg('');
 }
 

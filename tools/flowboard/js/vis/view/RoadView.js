@@ -242,19 +242,20 @@ export function createRoadView(scene) {
     if (centers.length < 2) return null;
     const positions = [], indices = [], uvs = [];
     const invTile = 1 / ASPHALT_TILE_M;
-    const uL = -halfW * invTile;
-    const uR = halfW * invTile;
     let cumS = 0;
     for (let k = 0; k < centers.length; k++) {
       const c = centers[k];
+      /* 逐站位半宽（lane_taper 楔形过渡段）：样点自带 c.hw 时以它为准，
+         否则回退标量 halfW —— 普通道路行为零回归。 */
+      const hw = (c && c.hw !== undefined) ? c.hw : halfW;
       if (k > 0) {
         const prev = centers[k - 1];
         cumS += Math.hypot(c.px - prev.px, (c.py || 0) - (prev.py || 0), c.pz - prev.pz);
       }
-      positions.push(c.px + c.nx * halfW, c.py + yOff, c.pz + c.nz * halfW);
-      positions.push(c.px - c.nx * halfW, c.py + yOff, c.pz - c.nz * halfW);
+      positions.push(c.px + c.nx * hw, c.py + yOff, c.pz + c.nz * hw);
+      positions.push(c.px - c.nx * hw, c.py + yOff, c.pz - c.nz * hw);
       const v = cumS * invTile;
-      uvs.push(uL, v, uR, v);
+      uvs.push(-hw * invTile, v, hw * invTile, v);
     }
     const vertCount = positions.length / 3;
     for (let i = 0; i < vertCount - 2; i += 2) {
@@ -271,21 +272,33 @@ export function createRoadView(scene) {
 
   /** 从中心线样点 + 半宽构建高架桥 3D 斜腹板梯形箱梁、悬臂翼缘板与混凝土防撞侧墙。
    *  centers: [{px,py,pz,nx,nz}], halfW: 道路半宽 (m), edgeId: 所属道路 ID（做路口与邻道路缘裁剪） */
-  function bridgeDeckGeo(centers, halfW, edgeId = null) {
+  function bridgeDeckGeo(centers, halfW, edgeId = null, opts = null) {
     if (!centers || centers.length < 2) return null;
     const positions = [], indices = [], uvs = [];
-    const totalW = halfW + SHOULDER_W + 0.35;
-    const bottomW = Math.max(2.2, totalW * 0.62);
-    const deckDepth = Math.max(0.65, Math.min(1.6, halfW * 0.12 + 0.45));
     const flangeDepth = 0.22;
     const wallThick = 0.32;
     const wallHeight = 0.85;
+    /* skipSide：+1 = 不画法线右侧（切向右侧）防撞墙，-1 = 不画左侧。
+       lane_taper 楔形过渡段的锚边侧与相邻道路共用一条边，那一侧没有防撞墙。 */
+    const skipSide = opts && opts.skipSide ? opts.skipSide : 0;
+    /* 逐站位尺寸（lane_taper 楔形过渡段 c.hw 存在时以它为准，否则用标量 halfW）。
+       楔形额外把底板宽钳到 ≤ totalW，避免鼻端箱梁比桥面还宽。 */
+    const dimsAt = (c) => {
+      const taperPt = !!(c && c.hw !== undefined);
+      const hw = taperPt ? c.hw : halfW;
+      const totalW = hw + SHOULDER_W + 0.35;
+      const rawBottom = Math.max(2.2, totalW * 0.62);
+      const bottomW = taperPt ? Math.min(totalW, rawBottom) : rawBottom;
+      const deckDepth = Math.max(0.65, Math.min(1.6, hw * 0.12 + 0.45));
+      return { totalW, bottomW, deckDepth };
+    };
 
     for (let k = 0; k < centers.length; k++) {
       const c = centers[k];
       const py = c.py;
       const nx = c.nx, nz = c.nz;
       const px = c.px, pz = c.pz;
+      const { totalW, bottomW, deckDepth } = dimsAt(c);
 
       // 0: 左底
       positions.push(px - nx * bottomW, py - deckDepth, pz - nz * bottomW);
@@ -303,14 +316,18 @@ export function createRoadView(scene) {
       positions.push(px + nx * (totalW - wallThick), py + wallHeight, pz + nz * (totalW - wallThick));
       // 7: 右防撞墙顶外
       positions.push(px + nx * totalW, py + wallHeight, pz + nz * totalW);
+      // 8: 左防撞墙内立面底（落在路面高度）
+      positions.push(px - nx * (totalW - wallThick), py + Y_ROAD, pz - nz * (totalW - wallThick));
+      // 9: 右防撞墙内立面底（落在路面高度）
+      positions.push(px + nx * (totalW - wallThick), py + Y_ROAD, pz + nz * (totalW - wallThick));
 
-      uvs.push(0, k, 1, k, 0, k, 1, k, 0, k, 0.1, k, 0.9, k, 1, k);
+      uvs.push(0, k, 1, k, 0, k, 1, k, 0, k, 0.1, k, 0.9, k, 1, k, 0.1, k, 0.9, k);
     }
 
     const segs = centers.length - 1;
     for (let k = 0; k < segs; k++) {
-      const b0 = k * 8;
-      const b1 = (k + 1) * 8;
+      const b0 = k * 10;
+      const b1 = (k + 1) * 10;
       const c0 = centers[k];
       const c1 = centers[k + 1];
 
@@ -334,6 +351,9 @@ export function createRoadView(scene) {
       // 护栏侧墙生成判定：路口内或侵入邻道时坚决不画侧墙，防止匝道/立交并线穿路
       let allowLeftWall = true;
       let allowRightWall = true;
+      const d0 = dimsAt(c0), d1 = dimsAt(c1);
+      if (skipSide === -1) allowLeftWall = false;
+      if (skipSide === 1) allowRightWall = false;
       if (edgeId != null && _topo) {
         const inJunc0 = _topo.pointInJunction(edgeId, c0.px, c0.pz) || _topo.nearJunction(c0.px, c0.pz, 1.0);
         const inJunc1 = _topo.pointInJunction(edgeId, c1.px, c1.pz) || _topo.nearJunction(c1.px, c1.pz, 1.0);
@@ -343,36 +363,74 @@ export function createRoadView(scene) {
         }
       }
       if (allowLeftWall && edgeId != null) {
-        const lx0 = c0.px - c0.nx * totalW, lz0 = c0.pz - c0.nz * totalW;
-        const lx1 = c1.px - c1.nx * totalW, lz1 = c1.pz - c1.nz * totalW;
+        const lx0 = c0.px - c0.nx * d0.totalW, lz0 = c0.pz - c0.nz * d0.totalW;
+        const lx1 = c1.px - c1.nx * d1.totalW, lz1 = c1.pz - c1.nz * d1.totalW;
         if (!isClearOfOtherRoads(edgeId, c0.py || 0, lx0, lz0, 0.5) ||
           !isClearOfOtherRoads(edgeId, c1.py || 0, lx1, lz1, 0.5)) {
           allowLeftWall = false;
         }
       }
       if (allowRightWall && edgeId != null) {
-        const rx0 = c0.px + c0.nx * totalW, rz0 = c0.pz + c0.nz * totalW;
-        const rx1 = c1.px + c1.nx * totalW, rz1 = c1.pz + c1.nz * totalW;
+        const rx0 = c0.px + c0.nx * d0.totalW, rz0 = c0.pz + c0.nz * d0.totalW;
+        const rx1 = c1.px + c1.nx * d1.totalW, rz1 = c1.pz + c1.nz * d1.totalW;
         if (!isClearOfOtherRoads(edgeId, c0.py || 0, rx0, rz0, 0.5) ||
           !isClearOfOtherRoads(edgeId, c1.py || 0, rx1, rz1, 0.5)) {
           allowRightWall = false;
         }
       }
 
-      // 左侧墙外立面 (2-4) + 顶面 (4-5)
+      // 左侧墙外立面 (2-4) + 顶面 (4-5) + 内立面 (5-8)
       if (allowLeftWall) {
         indices.push(b0 + 2, b0 + 4, b1 + 2);
         indices.push(b1 + 2, b0 + 4, b1 + 4);
         indices.push(b0 + 4, b0 + 5, b1 + 4);
         indices.push(b1 + 4, b0 + 5, b1 + 5);
+        // 内立面：原先只有外立面+顶面，从路面一侧看防撞墙是空的（能直接看穿到桥下）
+        indices.push(b0 + 8, b1 + 8, b0 + 5);
+        indices.push(b1 + 8, b1 + 5, b0 + 5);
       }
 
-      // 右侧墙外立面 (3-7) + 顶面 (6-7)
+      // 右侧墙外立面 (3-7) + 顶面 (6-7) + 内立面 (6-9)
       if (allowRightWall) {
         indices.push(b0 + 3, b1 + 3, b0 + 7);
         indices.push(b0 + 7, b1 + 3, b1 + 7);
         indices.push(b0 + 6, b1 + 6, b0 + 7);
         indices.push(b0 + 7, b1 + 6, b1 + 7);
+        indices.push(b0 + 9, b0 + 6, b1 + 9);
+        indices.push(b0 + 6, b1 + 6, b1 + 9);
+      }
+    }
+
+    /* 端面封口（2026-12-09）：箱梁两端原本是敞开的空腔，桥头与匝道并入处能直接
+     * 看进梁体内部（表现为「断头」）。首尾各补一块封端板：顶边压到路面高度
+     * （Y_ROAD），不遮挡接续道路；绕序按外法线方向判定，正反面都对。 */
+    const capEnds = [0, centers.length - 1];
+    for (const k of capEnds) {
+      const c = centers[k];
+      if ((c.py || 0) < 0.35) continue;      // 接地过渡段本来就不画箱梁
+      const ref = centers[k === 0 ? 1 : centers.length - 2];
+      let ox = c.px - ref.px, oz = c.pz - ref.pz;   // 指向梁体之外
+      const ol = Math.hypot(ox, oz) || 1;
+      ox /= ol; oz /= ol;
+      const { totalW, bottomW, deckDepth } = dimsAt(c);
+      const base = positions.length / 3;
+      const ring = [
+        [-bottomW, -deckDepth], [bottomW, -deckDepth],
+        [totalW, -flangeDepth], [totalW, Y_ROAD],
+        [-totalW, Y_ROAD], [-totalW, -flangeDepth],
+      ];
+      for (const [off, dy] of ring) {
+        positions.push(c.px + c.nx * off, c.py + dy, c.pz + c.nz * off);
+        uvs.push(0.5, 0.5);
+      }
+      for (let i = 1; i < ring.length - 1; i++) {
+        const a = base, b = base + i, d = base + i + 1;
+        const ax = positions[a * 3], ay = positions[a * 3 + 1], az = positions[a * 3 + 2];
+        const ux = positions[b * 3] - ax, uy = positions[b * 3 + 1] - ay, uz = positions[b * 3 + 2] - az;
+        const vx = positions[d * 3] - ax, vy = positions[d * 3 + 1] - ay, vz = positions[d * 3 + 2] - az;
+        const nxw = uy * vz - uz * vy, nzw = ux * vy - uy * vx;
+        if (nxw * ox + nzw * oz >= 0) indices.push(a, b, d);
+        else indices.push(a, d, b);
       }
     }
 
@@ -388,13 +446,13 @@ export function createRoadView(scene) {
   function tunnelStructureGeo(centers, halfW) {
     if (!centers || centers.length < 2) return null;
     const positions = [], indices = [], uvs = [];
-    const totalW = halfW + SHOULDER_W + 0.3;
     const wallThick = 0.35;
     const wallH = 5.2;
 
     for (let k = 0; k < centers.length; k++) {
       const c = centers[k];
       const py = c.py;
+      const totalW = ((c && c.hw !== undefined) ? c.hw : halfW) + SHOULDER_W + 0.3;
       const nx = c.nx, nz = c.nz;
       const px = c.px, pz = c.pz;
 
@@ -484,8 +542,8 @@ export function createRoadView(scene) {
   }
 
   /** 把中心线整体横向偏移 d（委托 RoadAxis.offsetSpine 单一实现：曲率钳制 + 前向单调防回折环结）。 */
-  function offsetSpine(spine, d) {
-    return axisOffsetSpine(spine, d);
+  function offsetSpine(spine, d, hwOverride) {
+    return axisOffsetSpine(spine, d, hwOverride);
   }
 
   /** 沿 spine 按弧长比例插值样点 */
@@ -496,27 +554,33 @@ export function createRoadView(scene) {
     let i = 1; while (i < cum.length && cum[i] < s) i++;
     const t = (s - cum[i - 1]) / ((cum[i] - cum[i - 1]) || 1);
     const a = spine[i - 1], b = spine[i];
-    return {
+    const out = {
       px: a.px + (b.px - a.px) * t, py: a.py + (b.py - a.py) * t,
       pz: a.pz + (b.pz - a.pz) * t, nx: a.nx + (b.nx - a.nx) * t,
       nz: a.nz + (b.nz - a.nz) * t,
     };
+    if (a.hw !== undefined || b.hw !== undefined) {
+      const hwA = a.hw !== undefined ? a.hw : 0;
+      const hwB = b.hw !== undefined ? b.hw : 0;
+      out.hw = hwA + (hwB - hwA) * t;
+    }
+    return out;
   }
 
   /** 实线：沿偏移中心线铺一条连续窄 ribbon */
   function solidLine(spine, d) {
-    return ribbonGeo(offsetSpine(spine, d), LINE_W / 2, Y_MARK);
+    return ribbonGeo(offsetSpine(spine, d, LINE_W / 2), LINE_W / 2, Y_MARK);
   }
 
   /** 路缘边线（实线，比车道线略宽略高，远距离可见） */
   function edgeLine(spine, d) {
-    return ribbonGeo(offsetSpine(spine, d), EDGE_LINE_W / 2, Y_EDGE);
+    return ribbonGeo(offsetSpine(spine, d, EDGE_LINE_W / 2), EDGE_LINE_W / 2, Y_EDGE);
   }
 
   /** 外缘边线：若靠近出入库/汇入匝道锚点，则自动将该段改为白色引导虚线开口 */
   function pushEdgeLineWithAccessOpenings(outGeos, seg, d) {
     if (_accessAnchors.length > 0 && seg && seg.length >= 2) {
-      const off = offsetSpine(seg, d);
+      const off = offsetSpine(seg, d, EDGE_LINE_W / 2);
       const cum = buildCumulative(off);
       const total = cum[cum.length - 1];
       const holes = [];
@@ -1051,7 +1115,43 @@ export function createRoadView(scene) {
     const rec = _laneData && (_laneData[edge.name] || _laneData[eid]);
     const laneRec = Array.isArray(rec) && rec.length ? rec : null;
     if (!axis || !axis.ok) {
-      return { roadSpine: spine, roadHw: fallbackHw, fromLanes: false, laneRec };
+      return { roadSpine: spine, roadHw: fallbackHw, fromLanes: false, laneRec, tapered: false };
+    }
+    if (axis.tapered) {
+      /* lane_taper：本地采样密度与 RoadAxis 内部不同，不能按下标取 axis.halfWidths，
+         改为按本地 spine 自己的累计弧长重新插值车道数 → 逐站位中心偏移 + 逐站位半宽。
+         中心 = 锚边 + side*半宽，锚边恒定，只有外缘线性外扩/内收。 */
+      const lw = Number(axis.laneWidth) || LANE_WIDTH;
+      const tFrom = Number(axis.taperFrom) || 0;
+      const tTo = Number(axis.taperTo) || 0;
+      const tSide = Number(axis.taperSide) === 1 ? 1 : -1;
+      const localCum = buildCumulative(spine);
+      const localTotal = localCum[localCum.length - 1] || 0;
+      const offs = localCum.map((s) => {
+        const t = localTotal > 1e-6 ? Math.max(0, Math.min(1, s / localTotal)) : 0;
+        return tSide * (Math.max(0, tFrom + (tTo - tFrom) * t) * lw / 2);
+      });
+      const taperSpine = offsetSpine(spine, offs);
+      const cumS = buildCumulative(taperSpine);
+      const totalS = cumS[cumS.length - 1] || 0;
+      let hwMax = 0;
+      for (let i = 0; i < taperSpine.length; i++) {
+        const t = totalS > 1e-6 ? Math.max(0, Math.min(1, cumS[i] / totalS)) : 0;
+        const hw = Math.max(0, tFrom + (tTo - tFrom) * t) * lw / 2;
+        taperSpine[i].hw = hw;
+        if (hw > hwMax) hwMax = hw;
+      }
+      return {
+        roadSpine: taperSpine,
+        roadHw: hwMax > 0 ? hwMax : fallbackHw,
+        fromLanes: false,
+        laneRec,
+        tapered: true,
+        taperSide: tSide,
+        taperFrom: tFrom,
+        taperTo: tTo,
+        laneWidth: lw,
+      };
     }
     const offset = Number(axis.centerOffset) || 0;
     const roadSpine = Math.abs(offset) > 1e-6 ? offsetSpine(spine, offset) : spine;
@@ -1060,6 +1160,7 @@ export function createRoadView(scene) {
       roadHw: axis.halfWidth > 0 ? axis.halfWidth : fallbackHw,
       fromLanes: axis.fromLanes === true,
       laneRec,
+      tapered: false,
     };
   }
 
@@ -1299,9 +1400,16 @@ export function createRoadView(scene) {
     // 路肩（路口边界停；>800 边大图仅在焦点 450m 内铺设 3D 路肩，远景省三角面）
     const shoulderGeos = [];
     if (isNearFocus && !accessKind) {
+      const taperHw = aligned.tapered === true;
       for (const seg of roadMarkSpine) {
-        const sL = ribbonGeo(offsetSpine(seg, roadHw + SHOULDER_W * 0.5), SHOULDER_W * 0.5, Y_SHOULDER);
-        const sR = ribbonGeo(offsetSpine(seg, -(roadHw + SHOULDER_W * 0.5)), SHOULDER_W * 0.5, Y_SHOULDER);
+        const offL = taperHw
+          ? seg.map((c) => (c.hw !== undefined ? c.hw : roadHw) + SHOULDER_W * 0.5)
+          : (roadHw + SHOULDER_W * 0.5);
+        const offR = taperHw
+          ? seg.map((c) => -((c.hw !== undefined ? c.hw : roadHw) + SHOULDER_W * 0.5))
+          : -(roadHw + SHOULDER_W * 0.5);
+        const sL = ribbonGeo(offsetSpine(seg, offL, SHOULDER_W * 0.5), SHOULDER_W * 0.5, Y_SHOULDER);
+        const sR = ribbonGeo(offsetSpine(seg, offR, SHOULDER_W * 0.5), SHOULDER_W * 0.5, Y_SHOULDER);
         if (sL) shoulderGeos.push(sL);
         if (sR) shoulderGeos.push(sR);
       }
@@ -1326,6 +1434,26 @@ export function createRoadView(scene) {
     if (isGarageHall) {
       // B1 地下车库由 GarageView 统一绘制地坪、车位线、导向箭头与中心黄虚线，
       // 跳过 RoadView 的双向双黄实线与边线，消除地库内双黄线重叠。
+    } else if (aligned.tapered) {
+      /* lane_taper 楔形过渡段标线：外缘白实线随局部半宽走；内部车道分隔**平行于锚边**
+         （锚边系横向偏移恒为 k*laneWidth），按局部宽度裁剪 → 车道逐条出现/消失，
+         而不是整幅路面一起扇形展开。锚边侧不画线（相邻道路自带边线）。 */
+      stats.heuristicEdges++;
+      const tSide = aligned.taperSide;
+      const tLw = aligned.laneWidth;
+      const maxLanes = Math.max(aligned.taperFrom, aligned.taperTo);
+      const hwAt = (c) => (c.hw !== undefined ? c.hw : 0);
+      for (const seg of paintMarkSpine) {
+        pushEdgeLineWithAccessOpenings(whiteGeos, seg,
+          seg.map((c) => tSide * (hwAt(c) - EDGE_INSET)));
+        for (let k = 1; k < maxLanes; k++) {
+          const need = k * tLw;
+          const sub = seg.filter((c) => hwAt(c) * 2 >= need - 1e-6);
+          if (sub.length < 2) continue;
+          const offs = sub.map((c) => tSide * (need - hwAt(c)));
+          for (const g of dashedLine(sub, offs)) whiteGeos.push(g);
+        }
+      }
     } else if (laneRec && !isOpenRamp) {
       buildLaneMarkingsInto(laneRec, edge.id, whiteGeos, yellowGeos, isDistant);
       stats.p2Edges++;
@@ -1373,7 +1501,8 @@ export function createRoadView(scene) {
     const isTunnel = !isGarageOrRamp && (edge.tunnel === true || isTunnelEdge(edge) || minZ <= -1.5);
 
     if (isElevated && (_totalEdges <= 800 || distToFocus <= 900)) {
-      const deck = bridgeDeckGeo(roadSpine, roadHw, edge.id);
+      const deck = bridgeDeckGeo(roadSpine, roadHw, edge.id,
+        aligned.tapered ? { skipSide: -aligned.taperSide } : null);
       if (deck) curbGeos.push(deck);
     } else if (isTunnel && (_totalEdges <= 800 || distToFocus <= 900)) {
       const tube = tunnelStructureGeo(roadSpine, roadHw);
@@ -1397,7 +1526,7 @@ export function createRoadView(scene) {
             for (const st of strips) {
               const latOff = side * st.off;
               for (const run of splitSpineByClearance(seg, edge.id, latOff, st.hw + st.pad)) {
-                const geo = ribbonGeo(offsetSpine(run, latOff), st.hw, st.y);
+                const geo = ribbonGeo(offsetSpine(run, latOff, st.hw), st.hw, st.y);
                 if (geo) st.out.push(geo);
               }
             }
@@ -1408,12 +1537,12 @@ export function createRoadView(scene) {
           for (const side of [-1, 1]) {
             const curbOff = side * (roadHw + SHOULDER_W + CURB_W * 0.5);
             for (const cRun of splitSpineByClearance(seg, edge.id, curbOff, CURB_W * 0.5 + 0.25)) {
-              const curb = ribbonGeo(offsetSpine(cRun, curbOff), CURB_W * 0.5, Y_CURB);
+              const curb = ribbonGeo(offsetSpine(cRun, curbOff, CURB_W * 0.5), CURB_W * 0.5, Y_CURB);
               if (curb) curbGeos.push(curb);
             }
             const swOff = side * (roadHw + SHOULDER_W + CURB_W + OSM_SIDEWALK_W * 0.5);
             for (const sRun of splitSpineByClearance(seg, edge.id, swOff, OSM_SIDEWALK_W * 0.5 + 0.35)) {
-              const sidewalk = ribbonGeo(offsetSpine(sRun, swOff), OSM_SIDEWALK_W * 0.5, Y_SIDEWALK);
+              const sidewalk = ribbonGeo(offsetSpine(sRun, swOff, OSM_SIDEWALK_W * 0.5), OSM_SIDEWALK_W * 0.5, Y_SIDEWALK);
               if (sidewalk) sidewalkGeos.push(sidewalk);
             }
           }
@@ -1574,12 +1703,14 @@ export function createRoadView(scene) {
             continue;
           }
         }
-        const hw = axis.halfWidth || 3.5;
-        const pad = hw + MAX_OCC_CLEARANCE_M;
+        const hwMax = axis.halfWidth || 3.5;
+        const pad = hwMax + MAX_OCC_CLEARANCE_M;
         const stride = Math.max(1, Math.floor(sp.length / 16));
         for (let i = 0; i < sp.length - 1; i += stride) {
           const a = sp[i];
           const b = sp[Math.min(sp.length - 1, i + stride)];
+          /* lane_taper：逐段取局部半宽（保守取两端较大者），普通 edge 仍是标量。 */
+          const hw = (a.hw !== undefined && b.hw !== undefined) ? Math.max(a.hw, b.hw) : hwMax;
           const minX = Math.min(a.px, b.px) - hw;
           const maxX = Math.max(a.px, b.px) + hw;
           const minZ = Math.min(a.pz, b.pz) - hw;
@@ -1648,6 +1779,10 @@ export function createRoadView(scene) {
       for (const g of result.roadGeos) rampGeos.push(g);
       for (const g of result.shoulderGeos) shoulderGeos.push(g);
       for (const g of result.whiteGeos) whiteLineGeos.push(g);
+      /* 匝道箱梁 + 防撞墙（buildRamp 的 curbGeos）必须落地：2026-12-09 之前这里
+       * 漏搬，elevated ramp_curve 只剩裸沥青带，侧面看是悬空纸片，与高架桥头
+       * 也没有结构衔接。桥头接缝处由 bridgeDeckGeo 的邻道净空判定自动收掉侧墙。 */
+      for (const g of result.curbGeos) curbGeos.push(g);
 
       // 在几何上真正贴合主路的平行匝道上，补齐加速/减速车道、
       // 渐变并道线和导流 V 线；普通端点转弯不会误触发。

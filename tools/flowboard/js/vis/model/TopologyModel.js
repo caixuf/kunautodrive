@@ -394,13 +394,19 @@ function _build(rn) {
       const nxRaw = inPt.nx + (outPt.nx - inPt.nx) * hi;
       const nzRaw = inPt.nz + (outPt.nz - inPt.nz) * hi;
       const nl = Math.hypot(nxRaw, nzRaw) || 1;
-      return {
+      const border = {
         px: inPt.px + (outPt.px - inPt.px) * hi,
         py: (inPt.py || 0) + ((outPt.py || 0) - (inPt.py || 0)) * hi,
         pz: inPt.pz + (outPt.pz - inPt.pz) * hi,
         nx: nxRaw / nl,
         nz: nzRaw / nl,
       };
+      if (inPt.hw !== undefined || outPt.hw !== undefined) {
+        const hwA = inPt.hw !== undefined ? inPt.hw : 0;
+        const hwB = outPt.hw !== undefined ? outPt.hw : 0;
+        border.hw = hwA + (hwB - hwA) * hi;
+      }
+      return border;
     };
 
     const segs = [];

@@ -169,9 +169,8 @@ export function createETCGateView(scene) {
   }
 
   /** 判断闸门是停车场/匝道单车道道闸，还是高速公路 4 车道 ETC 收费广场 */
-  function _isParkingBarrier(store, ent) {
-    if (ent && ent.gate_style === 'etc_plaza') return false;
-    if (ent && ent.gate_style === 'parking_barrier') return true;
+  /** 找离道闸最近的 edge（_isParkingBarrier / _wantGantry 共用，避免两份查找逻辑）。 */
+  function _nearestEdge(store, ent) {
     const edges = (store && store.roadNetwork && Array.isArray(store.roadNetwork.edges))
       ? store.roadNetwork.edges
       : [];
@@ -197,6 +196,23 @@ export function createETCGateView(scene) {
         }
       }
     }
+    return bestEdge;
+  }
+
+  /** 限高龙门架是否该建。敞口坡道（open_ramp）上不建：
+   *  坡道口两台道闸的龙门架横梁高 3.15m、横跨车道，正好落在追尾相机（高 3.0m、
+   *  后方 9m）的视线上 —— 相机整个卡在横梁里、前方视野被挡死。坡道是敞口通道，
+   *  本来也不需要限高架；龙门架的作用是「区分于高速 ETC 广场」，地面停车场口保留。 */
+  function _wantGantry(store, ent) {
+    const bestEdge = _nearestEdge(store, ent);
+    if (!bestEdge) return true;
+    return String(bestEdge.type || '').toLowerCase() !== 'open_ramp';
+  }
+
+  function _isParkingBarrier(store, ent) {
+    if (ent && ent.gate_style === 'etc_plaza') return false;
+    if (ent && ent.gate_style === 'parking_barrier') return true;
+    const bestEdge = _nearestEdge(store, ent);
     if (!bestEdge) return true;
     const t = String(bestEdge.type || '').toLowerCase();
     const n = String(bestEdge.name || '').toLowerCase();
@@ -206,7 +222,8 @@ export function createETCGateView(scene) {
   }
 
   /** 停车场/坡道出口标准道闸（安全岛 + 黄色道闸机箱 + 红白条纹起落杆 + 车牌识别一体机 + LED 屏） */
-  function _createParkingBarrierGate() {
+  function _createParkingBarrierGate(opts) {
+    const withGantry = !opts || opts.gantry !== false;
     const g = new THREE.Group();
 
     const islandMat = getStdMaterial(0x3a4048, 0.8, 0.08);
@@ -294,25 +311,35 @@ export function createETCGateView(scene) {
     g.add(camLens);
 
     // 5. 限高/出入口龙门架（单跨 4.2m 窄钢架，清晰区分于高速 ETC 广场）
-    const gantryPoleGeo = new THREE.CylinderGeometry(0.07, 0.085, 3.2, 10);
-    for (const gz of [-1.95, 1.95]) {
-      const gp = new THREE.Mesh(gantryPoleGeo, poleMat);
-      gp.position.set(-0.6, 1.6, gz);
-      gp.castShadow = true;
-      g.add(gp);
+    // 单车道道闸的内侧立柱会落进相邻车道（2 车道无中央分隔带时正压道路中线），
+    // 因此只保留安全岛一侧立柱，横梁悬臂挑出并加斜撑。
+    // open_ramp 坡道口不建（见 _wantGantry）：横梁会挡住追尾相机视线。
+    const gantryPoleGeo = withGantry ? new THREE.CylinderGeometry(0.07, 0.085, 3.2, 10) : null;
+    if (withGantry) {
+      const gantryPole = new THREE.Mesh(gantryPoleGeo, poleMat);
+      gantryPole.position.set(-0.6, 1.6, 1.95);
+      gantryPole.castShadow = true;
+      g.add(gantryPole);
+      // 斜撑：立柱 (z=1.95, y=2.32) → 横梁 (z=1.05, y=3.06)，长 hypot(0.90, 0.74) = 1.165，
+      // 绕 X 轴倾角 0.6878 rad（方盒中心对称，正负等价）
+      const gantryBrace = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, 1.165), poleMat);
+      gantryBrace.position.set(-0.6, 2.69, 1.5);
+      gantryBrace.rotation.x = 0.6878;
+      g.add(gantryBrace);
+      const gantryBeam = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.18, 4.1), poleMat);
+      gantryBeam.position.set(-0.6, 3.15, 0);
+      g.add(gantryBeam);
+      const gantrySign = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.36, 2.4), hazardMat);
+      gantrySign.position.set(-0.56, 3.15, 0);
+      g.add(gantrySign);
     }
-    const gantryBeam = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.18, 4.1), poleMat);
-    gantryBeam.position.set(-0.6, 3.15, 0);
-    g.add(gantryBeam);
-    const gantrySign = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.36, 2.4), hazardMat);
-    gantrySign.position.set(-0.56, 3.15, 0);
-    g.add(gantrySign);
 
     scene.add(g);
     return {
       group: g,
       booms: [boomPivot],
       isParkingBarrier: true,
+      hasGantry: withGantry,
       statusLed,
       ledRedMat,
       ledGreenMat,
@@ -356,14 +383,16 @@ export function createETCGateView(scene) {
 
     for (const ent of all) {
       const wantParking = _isParkingBarrier(store, ent);
+      const wantGantry = wantParking && _wantGantry(store, ent);
       let entry = pool.get(ent.id);
-      if (entry && Boolean(entry.isParkingBarrier) !== wantParking) {
+      if (entry && (Boolean(entry.isParkingBarrier) !== wantParking
+                    || Boolean(entry.hasGantry) !== wantGantry)) {
         scene.remove(entry.group);
         pool.delete(ent.id);
         entry = null;
       }
       if (!entry) {
-        entry = wantParking ? _createParkingBarrierGate() : _createETCGate();
+        entry = wantParking ? _createParkingBarrierGate({ gantry: wantGantry }) : _createETCGate();
         pool.set(ent.id, entry);
       }
       const z = (typeof ent.z === 'number' && Number.isFinite(ent.z))

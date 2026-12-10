@@ -20,7 +20,7 @@ import {
   distanceENU,
 } from '../math/Coord.js';
 import { EDGE_TYPE, isGarageOrRampEdge, isTunnelEdge, LANE_WIDTH, DEFAULT_LANES } from '../core/Constants.js';
-import { computeEdgeAxis } from '../model/RoadAxis.js';
+import { computeEdgeAxis, axisHalfWidthAt } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { roadNetworkHash } from '../store/SceneStore.js';
 
@@ -166,6 +166,65 @@ function _getEdgeOverride(edge, edgeOverrides) {
 function _sampleSpineAtArc(axis, targetS) {
   const { spine, cum } = axis;
   if (!spine || spine.length === 0) return null;
+  if (axis.tapered && spine.length >= 2) {
+    /* lane_taper 楔形过渡段：中心线 = 锚边 + side*半宽。横向偏移必须沿**锚边法线**，
+       端点外推必须沿**锚边切线**（半宽在区间外钳制 → 外缘与锚边平行），否则外推到
+       相邻 edge 柱位时会带一个 2~3 度的偏角，护栏在接缝处错开十几厘米。
+       锚边点由中心点反推：anchor = center - side*hw*normal（offsetSpine 保留了锚边法线）。 */
+    const side = Number(axis.taperSide) === 1 ? 1 : -1;
+    const total = cum[cum.length - 1] || 0;
+    const hwOf = (p) => (p.hw !== undefined ? p.hw : axisHalfWidthAt(axis, 0));
+    let idx = 0;
+    let t = 0;
+    let over = 0;
+    if (targetS <= 0) { idx = 0; t = 0; over = -targetS; }
+    else if (targetS >= total) { idx = spine.length - 2; t = 1; over = targetS - total; }
+    else {
+      while (idx < cum.length - 2 && cum[idx + 1] < targetS) idx++;
+      t = (targetS - cum[idx]) / ((cum[idx + 1] - cum[idx]) || 1);
+    }
+    const c0 = spine[idx];
+    const c1 = spine[idx + 1];
+    const a0x = c0.px - side * hwOf(c0) * c0.nx;
+    const a0z = c0.pz - side * hwOf(c0) * c0.nz;
+    const a1x = c1.px - side * hwOf(c1) * c1.nx;
+    const a1z = c1.pz - side * hwOf(c1) * c1.nz;
+    let dx = a1x - a0x;
+    let dz = a1z - a0z;
+    const dl = Math.hypot(dx, dz) || 1;
+    dx /= dl;
+    dz /= dl;
+    /* 起点外推沿锚边切线**反向**（dx 指向 a0->a1），终点外推正向。 */
+    const sgn = targetS < 0 ? -1 : 1;
+    const ax = a0x + (a1x - a0x) * t + dx * over * sgn;
+    const az = a0z + (a1z - a0z) * t + dz * over * sgn;
+    const ay = (c0.py || 0) + ((c1.py || 0) - (c0.py || 0)) * t;
+    const hw = axisHalfWidthAt(axis, targetS);
+    const [ex, ey, ez] = threeToWorld(ax + side * hw * c0.nx, ay, az + side * hw * c0.nz);
+    const [h0x, h0y] = threeToWorld(a0x, c0.py, a0z);
+    const [h1x, h1y] = threeToWorld(a1x, c1.py, a1z);
+    return {
+      x: ex, y: ey, z: ez,
+      heading: headingBetweenPoints(h0x, h0y, h1x, h1y),
+      rxThree: c0.nx, rzThree: c0.nz,
+    };
+  }
+  const _total = cum[cum.length - 1] || 0;
+  if (spine.length >= 2 && (targetS < 0 || targetS > _total)) {
+    /* 端点外推（仅 edge_overrides.barrier_inset 取负值时用到）：沿端点切线把采样点推到
+       本 edge 之外，用来把楔形过渡段的防撞墙延伸到相邻 edge 的首/末柱位，闭合接缝缺口。 */
+    const atStart = targetS < 0;
+    const a = atStart ? spine[0] : spine[spine.length - 1];
+    const b = atStart ? spine[1] : spine[spine.length - 2];
+    let dx = a.px - b.px, dz = a.pz - b.pz;
+    const dl = Math.hypot(dx, dz) || 1;
+    dx /= dl; dz /= dl;
+    const over = atStart ? -targetS : (targetS - _total);
+    const [ex, ey, ez] = threeToWorld(a.px + dx * over, a.py, a.pz + dz * over);
+    const [eax, eay] = threeToWorld(b.px, b.py, b.pz);
+    const [ebx, eby] = threeToWorld(a.px, a.py, a.pz);
+    return { x: ex, y: ey, z: ez, heading: headingBetweenPoints(eax, eay, ebx, eby), rxThree: a.nx, rzThree: a.nz };
+  }
   if (spine.length === 1 || targetS <= 0) {
     const p0 = spine[0];
     const p1 = spine[Math.min(1, spine.length - 1)];
@@ -247,12 +306,50 @@ function _pointNearAnyRoadBand(x, y, z, compiledEdges, margin) {
       if (distanceENU(x, y, p[0], p[1]) < hw) return true;
       continue;
     }
+    /* lane_taper 楔形过渡段：带宽逐段取局部半宽（普通 edge 仍是标量，零回归）。 */
+    const taperHw = (ce.axis && ce.axis.tapered && Array.isArray(ce.axis.halfWidths))
+      ? ce.axis.halfWidths : null;
     for (let i = 0; i < enuPts.length - 1; i++) {
       const a = enuPts[i];
       const b = enuPts[i + 1];
       const segZ = (a[2] + b[2]) * 0.5;
       if (!isCutout && Math.abs(segZ - z) > 3.5) continue;
-      if (_pointToSegDistSq(x, y, a[0], a[1], b[0], b[1]) < hwSq) return true;
+      const hwI = taperHw
+        ? (((taperHw[i] || 0) + (taperHw[i + 1] || 0)) * 0.5) + margin + cutoutExtra
+        : hw;
+      if (_pointToSegDistSq(x, y, a[0], a[1], b[0], b[1]) < hwI * hwI) return true;
+    }
+  }
+  return false;
+}
+
+/** 点是否落在**其它** lane_taper 楔形过渡段的路面带内（梯形带，不做胶囊端帽外推）。
+ *  楔形过渡段把它锚边侧的相邻道路「吞」进同一幅路面，那一段的防撞墙/护栏已成为
+ *  内部元素，必须抑制；只对 taper edge 生效，普通路网行为零回归。 */
+function _insideOtherTaperBand(x, y, z, self, compiledEdges, margin = 0.25, anchorStrip = 1.0) {
+  for (const other of compiledEdges) {
+    if (other === self) continue;
+    const ax = other.axis;
+    if (!ax || !ax.tapered || !Array.isArray(ax.halfWidths)) continue;
+    const pts = other.enuSpine;
+    if (!pts || pts.length < 2) continue;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (Math.abs((a[2] + b[2]) * 0.5 - z) > 3.5) continue;
+      const abx = b[0] - a[0];
+      const aby = b[1] - a[1];
+      const len2 = abx * abx + aby * aby;
+      if (len2 < 1e-9) continue;
+      const t = ((x - a[0]) * abx + (y - a[1]) * aby) / len2;
+      if (t < 0 || t > 1) continue;
+      const hw = (ax.halfWidths[i] || 0) + ((ax.halfWidths[i + 1] || 0) - (ax.halfWidths[i] || 0)) * t;
+      /* 带宽 = max(局部半宽 + margin, anchorStrip)：楔形鼻端/尾端局部半宽趋于 0，
+         但锚边那一侧的相邻道路护栏仍落在锚边线上（内部元素），必须整段抑制。 */
+      const r = Math.max(hw + margin, anchorStrip);
+      const dx = x - (a[0] + abx * t);
+      const dy = y - (a[1] + aby * t);
+      if (dx * dx + dy * dy < r * r) return true;
     }
   }
   return false;
@@ -402,17 +499,37 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
     // 3. Barriers (for viaducts or elevated decks)
     if (isViaduct && totalLen > 6) {
       const bStep = profile.barrierSpacing;
-      const bOff = halfWidth + 0.45;
-      for (const side of [-1, 1]) {
+      const ins = override && override.barrier_inset;
+      const hasIns = !!(ins && typeof ins === 'object');
+      const inStart = hasIns && Number.isFinite(Number(ins.start)) ? Number(ins.start) : 3;
+      const inEnd = hasIns && Number.isFinite(Number(ins.end)) ? Number(ins.end) : 3;
+      /* lane_taper 楔形过渡段：锚边侧与相邻道路共用一条边（那一侧没有防撞墙），
+         只在外缘一侧生成；半宽逐站位取 axisHalfWidthAt。ENU 左法线 = -THREE 法线，
+         故外缘 side = -taperSide。 */
+      const tapered = !!(axis && axis.tapered);
+      const sides = tapered ? [-axis.taperSide] : [-1, 1];
+      const bSpan = totalLen - inStart - inEnd;
+      const sList = [];
+      if (hasIns && bSpan > 0.5) {
+        /* 显式 barrier_inset：柱位精确落在两端（可取负 = 沿端点切线外推到相邻 edge 的
+           首/末柱位，闭合接缝缺口），中间等分 ≈ bStep。缺省仍走原来的 3..L-3 步进。 */
+        const n = Math.max(1, Math.ceil(bSpan / bStep));
+        for (let i = 0; i <= n; i++) sList.push(inStart + (bSpan * i) / n);
+      } else {
+        for (let s = 3; s <= totalLen - 3; s += bStep) sList.push(s);
+      }
+      for (const side of sides) {
         let prev = null;
-        for (let s = 3; s <= totalLen - 3; s += bStep) {
+        for (const s of sList) {
           const sp = _sampleSpineAtArc(axis, s);
           if (!sp) continue;
+          const bOff = (tapered ? axisHalfWidthAt(axis, s) : halfWidth) + 0.45;
           const [fx, fy] = forwardENU(sp.heading);
           const lx = -fy, ly = fx;
           const px = sp.x + lx * side * bOff;
           const py = sp.y + ly * side * bOff;
           if (_isExcluded(px, py, cfg.excludeZones, 'barrier')) { prev = null; continue; }
+          if (_insideOtherTaperBand(px, py, sp.z, ce, compiledEdges)) { prev = null; continue; }
           barrierPosts.push({ x: px, y: py, z: sp.z, heading: sp.heading });
           if (prev) {
             const len = distanceENU(prev.x, prev.y, px, py);
@@ -438,15 +555,16 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
         if (!sp || sp.z < 2.2) continue;
         const [fx, fy] = forwardENU(sp.heading);
         const lx = -fy, ly = fx;
-        const wideDeck = halfWidth >= 5.5;
-        let colOff = wideDeck ? halfWidth * 0.52 : 0.0;
+        const hwHere = (axis && axis.tapered) ? axisHalfWidthAt(axis, s) : halfWidth;
+        const wideDeck = hwHere >= 5.5;
+        let colOff = wideDeck ? hwHere * 0.52 : 0.0;
         let columns = wideDeck ? 2 : 1;
         if (wideDeck) {
           const cxL = sp.x + lx * colOff, cyL = sp.y + ly * colOff;
           const cxR = sp.x - lx * colOff, cyR = sp.y - ly * colOff;
           if (_pointNearAnyRoadBand(cxL, cyL, 0.0, compiledEdges, 0.8) ||
               _pointNearAnyRoadBand(cxR, cyR, 0.0, compiledEdges, 0.8)) {
-            colOff = halfWidth + 2.0;
+            colOff = hwHere + 2.0;
             const wxL = sp.x + lx * colOff, wyL = sp.y + ly * colOff;
             const wxR = sp.x - lx * colOff, wyR = sp.y - ly * colOff;
             if (_pointNearAnyRoadBand(wxL, wyL, 0.0, compiledEdges, 0.8) ||
@@ -455,7 +573,7 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
             }
           }
         } else if (_pointNearAnyRoadBand(sp.x, sp.y, 0.0, compiledEdges, 1.2)) {
-          colOff = Math.max(halfWidth + 1.2, 5.2);
+          colOff = Math.max(hwHere + 1.2, 5.2);
           const wxL = sp.x + lx * colOff, wyL = sp.y + ly * colOff;
           const wxR = sp.x - lx * colOff, wyR = sp.y - ly * colOff;
           if (_pointNearAnyRoadBand(wxL, wyL, 0.0, compiledEdges, 0.8) ||
@@ -469,11 +587,14 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
           y: sp.y,
           z_ground: 0.0,
           z_top: sp.z - 0.45,
+          /* 桥面半宽：ConnectorView 用它按 RoadView.bridgeDeckGeo 的同一套公式
+           * 推箱梁梁底高程与底板宽，保证盖梁落在梁底之下而不是从斜腹板里穿出来。 */
+          deck_half_width: Math.round(hwHere * 1000) / 1000,
           heading: sp.heading,
           columns,
           col_offset: columns > 1 ? colOff : 0.0,
           radius: 0.55,
-          cap_len: columns > 1 ? Math.max(halfWidth * 1.95, colOff * 2.15) : Math.max(2.2, halfWidth * 1.4),
+          cap_len: columns > 1 ? Math.max(hwHere * 1.95, colOff * 2.15) : Math.max(2.2, hwHere * 1.4),
           cap_w: 1.5,
           cap_h: 0.85,
           has_collider: true,

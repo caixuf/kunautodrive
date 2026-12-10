@@ -282,6 +282,66 @@ const ENVMAP_INTENSITY = 0.9;
 
 const BODY_KEYWORDS = ['body', 'car', 'paint', 'chassis', 'body_', 'Body', 'Chassis', 'CAR', 'Paint', 'Car', 'mesh_'];
 
+/* ── NPC 车型与车漆多样化（2026-12-09 建模改进）────────────────────────
+ * 此前所有 NPC 的 type 都是 'car'，models.js 的 getModel('car') 一律映射到
+ * sedan —— 于是镜头里是一排同款同色的白模复制品。改法：
+ *   - 车型：按 entity id 做**稳定哈希**，分配到已有的 sedan / suv / truck
+ *     三种真实资产（形态本就不同：轿车 / 越野 / 带货箱的货车）；
+ *   - 车漆：按 id 从色板里选一种，逐车独立材质（getModel 已逐实例克隆材质，
+ *     不会污染缓存原型）；
+ *   - 同一 id 永远得到同一款车与同一颜色，不会每帧跳变；
+ *   - 自车（su7 授权模型）完全不受影响，这里显式排除。
+ */
+const NPC_PAINT_COLORS = [
+  0xe9ecef,  // 珍珠白
+  0x14171c,  // 曜石黑
+  0x9aa3ad,  // 银灰
+  0x1f3f6b,  // 深海蓝
+  0x7b2d2d,  // 酒红
+  0x33513f,  // 松林绿
+  0x4d5259,  // 钛灰
+  0xc8ccd2,  // 铂银
+];
+// 城区车流以轿车为主，SUV 次之，货车少量 —— 比例接近真实街道
+const NPC_MODEL_MIX = [
+  'sedan', 'sedan', 'sedan', 'sedan', 'sedan', 'sedan',
+  'suv', 'suv', 'truck',
+];
+
+/** FNV-1a 稳定哈希：同一 id 恒得同一结果（跨会话、跨帧都稳定）。 */
+function _stableHash(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/** NPC 车型解析：'car' → 稳定分配的 sedan/suv/truck；其它类型原样返回。 */
+function _resolveNpcModelType(id, type) {
+  if (type !== 'car') return type;
+  return NPC_MODEL_MIX[_stableHash('npc:' + String(id)) % NPC_MODEL_MIX.length];
+}
+
+/** 给 NPC 整车件上独立车漆色（只改车漆材质，玻璃/轮胎/灯具不动）。 */
+function _applyNpcPaint(scene, id, type) {
+  if (type === 'su7' || type === 'pedestrian') return;
+  const color = NPC_PAINT_COLORS[_stableHash('paint:' + String(id)) % NPC_PAINT_COLORS.length];
+  scene.traverse((child) => {
+    if (!child.isMesh || !child.material) return;
+    if (_isLightMesh(child)) return;
+    const mats = Array.isArray(child.material) ? child.material : [child.material];
+    for (const m of mats) {
+      if (!m || !m.color) continue;
+      const matName = (m.name || '').toLowerCase();
+      const isPaintMat = matName.indexOf('paint') >= 0;
+      if (!isPaintMat && !_isBodyMesh(child)) continue;
+      m.color.setHex(color);
+    }
+  });
+}
+
 // ═══════════════════════════════════════════════════════════
 // 全局 envMap 缓存（PMREMGenerator）
 // ═══════════════════════════════════════════════════════════
@@ -782,6 +842,8 @@ export function createVehicleView(scene, renderer, modelCache) {
     // 应用车漆升级
     if (type === 'su7') _cleanSu7Exterior(scene);
     _applyCarPaintToScene(scene, _envMap);
+    // NPC 逐车车漆（自车 su7 授权模型跳过）
+    _applyNpcPaint(scene, id, type);
     // 新能源绿牌（京A6666666，前后各一块）
     if (type === 'su7') _applyNewEnergyPlate(scene, '京A6666666');
     // 注入方向盘：sedan/suv/truck 由 gen_models.py 生成，只有四个外露车轮、
@@ -929,7 +991,9 @@ export function createVehicleView(scene, renderer, modelCache) {
     // Only clone a cached glTF when this vehicle has not adopted it yet.
     // Calling getModel() unconditionally here cloned the full SU7 hierarchy
     // (169k triangles/materials) on every animation frame.
-    const gltf = entry.modelData ? null : getModel(type);
+    // NPC 车型多样化：'car' → 稳定分配的 sedan/suv/truck
+    const modelType = _resolveNpcModelType(id, type);
+    const gltf = entry.modelData ? null : getModel(modelType);
     if (gltf && !entry.modelData) {
       // 清除旧 fallback group（避免双重模型叠加）
       if (entry.group) {
@@ -937,7 +1001,8 @@ export function createVehicleView(scene, renderer, modelCache) {
         entry.group = null;
       }
       entry.modelData = gltf;
-      entry.group = _createGltfVehicle(gltf, id, type);
+      entry.modelType = modelType;
+      entry.group = _createGltfVehicle(gltf, id, modelType);
       vehicleGroup.add(entry.group);
 
       // SU7 与 glTF 真实车辆：完全由真实 3D 灯罩与 4 透镜矩阵几何发光（emissive），
@@ -1358,7 +1423,10 @@ export function createVehicleView(scene, renderer, modelCache) {
 
     animateVehicle('ego', 'su7');
     for (const ent of entities) {
-      if (ent && ent.id) animateVehicle(ent.id, ent.type);
+      if (ent && ent.id) {
+        const entEntry = vehicleMap.get(ent.id);
+        animateVehicle(ent.id, (entEntry && entEntry.modelType) || ent.type);
+      }
     }
   }
 

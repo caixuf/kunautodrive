@@ -159,11 +159,15 @@ export function buildCumulative(spine) {
 }
 
 /** 把 spine 整体横向偏移 d（沿各点法线）。含曲率钳制与前向单调防折叠保护，杜绝急弯/掉头自相交打结。 */
-export function offsetSpine(spine, d) {
+export function offsetSpine(spine, d, hwOverride) {
   const n = spine.length;
   if (n === 0) return [];
+  /* d 可以是标量或逐站位数组（lane_taper 楔形过渡段用）；hwOverride 给偏移后的点
+     指定半宽（路肩/标线等定宽 ribbon 用），缺省则继承源点的 c.hw。 */
+  const perStation = Array.isArray(d);
   const raw = spine.map((c, i) => {
-    let off = d;
+    const want = perStation ? (Number(d[i]) || 0) : d;
+    let off = want;
     if (n >= 3) {
       const idx = i === 0 ? 1 : (i === n - 1 ? n - 2 : i);
       const a = spine[idx - 1], m = spine[idx], b = spine[idx + 1];
@@ -176,12 +180,15 @@ export function offsetSpine(spine, d) {
           const chord = (l1 + l2) * 0.5;
           const R = radiusFromChord(chord, ang);
           const maxOff = Math.max(0.25, R * 0.85 - 0.25);
-          off = Math.max(-maxOff, Math.min(d, maxOff));
+          off = Math.max(-maxOff, Math.min(want, maxOff));
         }
       }
     }
     const [opx, , opz] = offsetAlongNormal(c.px, c.pz, c.nx, c.nz, off);
-    return { px: opx, py: c.py, pz: opz, nx: c.nx, nz: c.nz };
+    const out = { px: opx, py: c.py, pz: opz, nx: c.nx, nz: c.nz };
+    if (hwOverride !== undefined) out.hw = hwOverride;
+    else if (c.hw !== undefined) out.hw = c.hw;
+    return out;
   });
   if (n <= 2) return raw;
   const out = [raw[0]];
@@ -305,9 +312,12 @@ function laneGroupEnvelope(lanes, spine, laneWidth) {
 /** 由 spine + halfWidth 生成左右缘（THREE 帧 x,z），供点-多边形测试。 */
 function edgesFromSpine(spine, halfWidth) {
   const left = [], right = [];
-  for (const c of spine) {
-    const [lx, , lz] = offsetAlongNormal(c.px, c.pz, c.nx, c.nz, -halfWidth);
-    const [rx, , rz] = offsetAlongNormal(c.px, c.pz, c.nx, c.nz, halfWidth);
+  const perStation = Array.isArray(halfWidth);
+  for (let i = 0; i < spine.length; i++) {
+    const c = spine[i];
+    const hw = perStation ? (Number(halfWidth[i]) || 0) : halfWidth;
+    const [lx, , lz] = offsetAlongNormal(c.px, c.pz, c.nx, c.nz, -hw);
+    const [rx, , rz] = offsetAlongNormal(c.px, c.pz, c.nx, c.nz, hw);
     left.push([lx, lz]);
     right.push([rx, rz]);
   }
@@ -364,6 +374,55 @@ export function computeRoadAxis(road) {
     if (elev !== null) for (const c of s) c.py = elev;
     return s;
   };
+
+  /* 1.5) lane_taper：逐站位半宽（高架两端楔形展宽/收窄过渡段）。
+   *   数据契约：road.centerline(=edge.nodes) 是**锚边线**（与相邻道路共用的那条边），
+   *   lane_taper = { from, to, side }：车道数沿弧长线性插值 → 半宽 halfWidths[]；
+   *   side=±1 表示路面向法线（THREE 法线 = 切向右侧）的哪一侧展开。
+   *   真中心 = 锚边 + side*半宽，故锚边恒定不动、只有外缘线性外扩/内收 ——
+   *   这正是「平滑楔形」的几何定义。必须放在虚拟车道合成之前：taper edge 不走车道包络。 */
+  const taperSpec = road && road.lane_taper;
+  if (taperSpec && typeof taperSpec === 'object') {
+    const tFrom = Number(taperSpec.from);
+    const tTo = Number(taperSpec.to);
+    const tSide = Number(taperSpec.side) === 1 ? 1 : -1;
+    const baseCum = buildCumulative(spine);
+    const baseTotal = baseCum[baseCum.length - 1] || 0;
+    if (Number.isFinite(tFrom) && Number.isFinite(tTo) && baseTotal > 1e-6) {
+      const anchorOff = baseCum.map((s) => {
+        const t = Math.max(0, Math.min(1, s / baseTotal));
+        return tSide * (Math.max(0, tFrom + (tTo - tFrom) * t) * laneWidth / 2);
+      });
+      const shifted = offsetSpine(spine, anchorOff);
+      if (shifted.length >= 2) {
+        const cum = buildCumulative(shifted);
+        const total = cum[cum.length - 1] || 0;
+        const halfWidths = cum.map((s) => {
+          const t = total > 1e-6 ? Math.max(0, Math.min(1, s / total)) : 0;
+          return Math.max(0, tFrom + (tTo - tFrom) * t) * laneWidth / 2;
+        });
+        for (let i = 0; i < shifted.length; i++) shifted[i].hw = halfWidths[i];
+        const hwMax = halfWidths.reduce((m, v) => Math.max(m, v), 0);
+        const { left, right } = edgesFromSpine(shifted, halfWidths);
+        return {
+          ok: true,
+          fromLanes: false,
+          spine: applyElevation(shifted),
+          cum,
+          halfWidth: hwMax,
+          centerOffset: tSide * hwMax,
+          halfWidths,
+          tapered: true,
+          taperFrom: tFrom,
+          taperTo: tTo,
+          taperSide: tSide,
+          laneWidth,
+          leftEdge: left,
+          rightEdge: right,
+        };
+      }
+    }
+  }
 
   // 2) 有车道数据或可由车道数与中心线合成虚拟车道 → 垂直投影 envelope 求 TRUE 中心
   let lanes = Array.isArray(road.lanes) ? road.lanes : [];
@@ -437,6 +496,19 @@ export function computeRoadAxis(road) {
   };
 }
 
+/** 按弧长取路轴半宽：taper edge 逐站位线性插值（区间外钳制到端值，供防撞墙端点外推），
+ *  普通 edge 直接返回标量 halfWidth。 */
+export function axisHalfWidthAt(axis, s) {
+  if (!axis) return 0;
+  if (!axis.tapered) return Number(axis.halfWidth) || 0;
+  const total = (axis.cum && axis.cum[axis.cum.length - 1]) || 0;
+  const t = total > 1e-6 ? Math.max(0, Math.min(1, s / total)) : 0;
+  const lw = Number(axis.laneWidth) || LANE_WIDTH_DEFAULT;
+  const from = Number(axis.taperFrom) || 0;
+  const to = Number(axis.taperTo) || 0;
+  return Math.max(0, from + (to - from) * t) * lw / 2;
+}
+
 /**
  * 由 roadNetwork 的一条 edge（含 lane_data）计算共享路轴——家具/护栏/路灯视图的
  * 便捷入口。集中处理：① edge.nodes 归一（兼容 {x,y,z} 对象格式）；
@@ -465,6 +537,7 @@ export function computeEdgeAxis(edge, laneData) {
     lane_width: edge.lane_width,
     lanes_count: edge.lanes,
     oneway: edge.oneway === true,
+    lane_taper: edge.lane_taper,
     id: key,
   });
 }
