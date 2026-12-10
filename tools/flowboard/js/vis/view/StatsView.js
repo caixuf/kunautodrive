@@ -24,6 +24,16 @@ import { getTextureCacheSize } from '../utils/CanvasTextureFactory.js';
 
 const UPDATE_INTERVAL = 500;  // 每 500ms 更新一次显示（避免每帧 DOM 操作）
 
+/**
+ * 默认关闭：浮层 z-index:9999 常驻会盖住工作区横幅右端、Diff 按钮、
+ * 地图预览关闭按钮与节点详情内容。调试时用 URL `?stats=1` 或 P 键打开。
+ */
+function _statsEnabledByUrl() {
+  try {
+    return /(?:^|[?&])stats=1(?:&|$)/.test(String((typeof location !== 'undefined' && location.search) || ''));
+  } catch (_) { return false; }
+}
+
 export function createStatsView() {
   const container = document.createElement('div');
   container.id = 'stats-view';
@@ -44,6 +54,7 @@ export function createStatsView() {
     user-select: none;
     min-width: 120px;
   `;
+  container.style.display = _statsEnabledByUrl() ? '' : 'none';
 
   const rows = {
     fps:   _createRow(container, 'FPS', '#0f0'),

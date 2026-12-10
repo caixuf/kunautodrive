@@ -133,17 +133,21 @@ function _drawTrajectory(canvas, traj) {
 function _renderAlerts(container, alerts) {
   if (!container) return;
   const lvl = (alerts && alerts.level) ? alerts.level : 'idle';
-  container.className = 'hmi-alerts tone-' + lvl;
   const items = (alerts && alerts.items) || [];
-  const sig = lvl + '|' + items.map((it) => (it.tone || '') + ':' + it.label).join('|');
+  /* 空态：一条告警都没有时不画整条绿底 + 一个「—」（观众读不出「这是没事」）。
+   * 改中性底 + 明确文案，tone 只在真有告警时才有意义。 */
+  const empty = items.length === 0;
+  const cls = empty ? 'hmi-alerts tone-idle is-empty' : 'hmi-alerts tone-' + lvl;
+  const sig = cls + '|' + items.map((it) => (it.tone || '') + ':' + it.label).join('|');
   if (container._sig === sig) return;
   container._sig = sig;
+  container.className = cls;
   if (typeof document.createElement !== 'function' || typeof container.appendChild !== 'function') {
     container.textContent = sig;
     return;
   }
   container.innerHTML = '';
-  if (!items.length) { container.textContent = '—'; return; }
+  if (empty) { container.textContent = '当前无告警'; return; }
   items.forEach((it) => {
     const s = document.createElement('span');
     s.className = 'hmi-alert-chip tone-' + (it.tone || 'idle');

@@ -19,24 +19,26 @@
   border:1px solid var(--border);background:var(--bg-raised);
   margin-bottom:10px;font-size:11px;min-height:26px;
 }
-.hmi-alerts.tone-ok{border-color:#2ea04366;background:#0d3320}
-.hmi-alerts.tone-warn{border-color:#d2992288;background:#4d2a0a}
-.hmi-alerts.tone-bad{border-color:var(--danger);background:#5a1616;animation:hmi-pulse 1s ease-in-out infinite}
-@keyframes hmi-pulse{0%,100%{box-shadow:0 0 0 1px #f8514933}50%{box-shadow:0 0 0 2px #f8514999}}
+.hmi-alerts.tone-ok{border-color:var(--success-a40);background:var(--tone-ok-bg)}
+/* 空态：没有告警时不该是整条绿底 + 一个「—」，改中性底 + 明确文案（见 HmiPanel._renderAlerts） */
+.hmi-alerts.is-empty{border-color:var(--border);background:var(--bg-raised);color:var(--text-faint)}
+.hmi-alerts.tone-warn{border-color:var(--warn-a53);background:var(--tone-warn-bg)}
+.hmi-alerts.tone-bad{border-color:var(--danger);background:var(--tone-bad-bg);animation:hmi-pulse 1s ease-in-out infinite}
+@keyframes hmi-pulse{0%,100%{box-shadow:0 0 0 1px var(--danger-a20)}50%{box-shadow:0 0 0 2px var(--danger-a60)}}
 .hmi-alert-chip{
   font-size:11px;padding:1px 8px;border-radius:var(--radius-sm);
   border:1px solid var(--border);background:var(--bg-inset);color:var(--text-dim);white-space:nowrap;
 }
-.hmi-alert-chip.tone-ok{color:var(--success);border-color:#2ea04366}
-.hmi-alert-chip.tone-warn{color:#ffa94d;border-color:#d2992288}
-.hmi-alert-chip.tone-bad{color:#ffdcd7;border-color:var(--danger);background:#5a1616}
-.hmi-alert-chip.tone-info{color:#79c0ff;border-color:#388bfd66}
+.hmi-alert-chip.tone-ok{color:var(--success);border-color:var(--success-a40)}
+.hmi-alert-chip.tone-warn{color:var(--text-warn-soft);border-color:var(--warn-a53)}
+.hmi-alert-chip.tone-bad{color:var(--tone-bad-text);border-color:var(--danger);background:var(--tone-bad-bg)}
+.hmi-alert-chip.tone-info{color:var(--text-accent);border-color:var(--tone-info-border)}
 
 .hmi-occ-legend{display:flex;gap:8px;align-items:center;font-size:9px;color:var(--text-dim);flex-wrap:wrap}
 .hmi-occ-legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:2px;vertical-align:-1px}
-.hmi-occ-legend .lg-free{background:rgba(63,185,80,0.6)}
-.hmi-occ-legend .lg-occ{background:rgba(248,81,73,0.85)}
-.hmi-occ-legend .lg-ego{background:rgba(88,166,255,0.95)}
+.hmi-occ-legend .lg-free{background:var(--success-a60)}
+.hmi-occ-legend .lg-occ{background:var(--danger-a85)}
+.hmi-occ-legend .lg-ego{background:var(--accent-a95)}
 
 .hmi-sec{
   background:var(--bg-inset);
@@ -94,11 +96,11 @@
   color:var(--text-dim);
   white-space:nowrap;
 }
-.hmi-chip.tone-ok{background:#0d3320;border-color:#2ea04366;color:var(--success)}
-.hmi-chip.tone-info{background:#0c2d6b;border-color:#388bfd66;color:#79c0ff}
-.hmi-chip.tone-warn{background:#4d2a0a;border-color:#d2992288;color:#ffa94d}
-.hmi-chip.tone-bad{background:#5a1616;border-color:var(--danger);color:#ffdcd7}
-.hmi-chip.tone-idle{background:var(--bg-raised);border-color:var(--border);color:#6e7681}
+.hmi-chip.tone-ok{background:var(--tone-ok-bg);border-color:var(--success-a40);color:var(--success)}
+.hmi-chip.tone-info{background:var(--tone-info-bg);border-color:var(--tone-info-border);color:var(--text-accent)}
+.hmi-chip.tone-warn{background:var(--tone-warn-bg);border-color:var(--warn-a53);color:var(--text-warn-soft)}
+.hmi-chip.tone-bad{background:var(--tone-bad-bg);border-color:var(--danger);color:var(--tone-bad-text)}
+.hmi-chip.tone-idle{background:var(--bg-raised);border-color:var(--border);color:var(--text-muted)}
 
 .hmi-bars{
   display:grid;
@@ -109,7 +111,7 @@
   color:var(--text-dim);
 }
 .hmi-bars b{color:var(--text);font-variant-numeric:tabular-nums}
-.hmi-bar{height:6px;background:#161b22;border-radius:3px;overflow:hidden;min-width:0}
+.hmi-bar{height:6px;background:var(--bg-control);border-radius:3px;overflow:hidden;min-width:0}
 .hmi-bar i{display:block;height:100%;width:0;background:var(--success);transition:width .12s linear}
 .hmi-bar.hmi-brk i{background:var(--danger)}
 
@@ -126,9 +128,9 @@
 
 /* 目标车道梯（规划意图）：当前蓝、目标琥珀 */
 .hmi-lanes{display:flex;gap:4px;align-items:flex-end;height:16px}
-.hmi-lane-box{flex:1 1 0;min-width:0;height:9px;border-radius:3px;background:#161b22;border:1px solid var(--border)}
-.hmi-lane-box.is-current{background:#0c2d6b;border-color:#388bfd;height:14px}
-.hmi-lane-box.is-target{background:#4d2a0a;border-color:var(--warn);height:14px}
+.hmi-lane-box{flex:1 1 0;min-width:0;height:9px;border-radius:3px;background:var(--bg-control);border:1px solid var(--border)}
+.hmi-lane-box.is-current{background:var(--tone-info-bg);border-color:var(--accent-strong-2);height:14px}
+.hmi-lane-box.is-target{background:var(--tone-warn-bg);border-color:var(--warn);height:14px}
 .hmi-lane-cap{font-size:10px;color:var(--text-dim);font-variant-numeric:tabular-nums}
 
 /* 规划轨迹片段（ego 相对，前向上） */

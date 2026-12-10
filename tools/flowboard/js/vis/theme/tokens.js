@@ -11,19 +11,19 @@
 
 /* ── 3D 场景调色板（number，three.js 直接用）── */
 export const SCENE = {
-  asphalt: 0x24262b,      // 主路路面（最暗带，偏蓝冷灰）
-  rampSurface: 0x2e3136,  // 匝道路面（比主路亮一档，读作支线）
-  tunnel: 0x1b1b1d,       // 隧道/地道降级（比主路更暗的地下走廊）
-  shoulder: 0x4e5257,     // 路肩
-  sidewalk: 0x7e8286,     // 人行道
-  curb: 0xa9a89e,         // 路缘石（最亮的道路家具）
+  asphalt: 0x3a3e46,      // 主路路面（冷灰蓝：比路肩暗、比隧道亮，标线不再"漂"在暗底上）
+  rampSurface: 0x4a4d54,  // 匝道路面（明显亮一档 + 偏暖，读作独立支线）
+  tunnel: 0x26282d,       // 隧道/地道降级（比主路更暗的地下走廊）
+  shoulder: 0x545962,     // 路肩（比路面亮一档，勾出车行边界）
+  sidewalk: 0x969aa0,     // 人行道（冷浅灰，与路肩拉开）
+  curb: 0xc2c1b5,         // 路缘石（最亮的道路家具，压住路沿）
   verge: 0x355d35,        // 绿化带（测试锁定值）
-  groundBase: 0x6b7257,   // 城市地块基底（无纹理兜底）
+  groundBase: 0x5f6650,   // 城市地块基底（无纹理兜底，降饱和与树冠分开）
   lineWhite: 0xcccccc,    // 白色标线（测试锁定值）
   lineYellow: 0xffd700,   // 双黄中心线（测试锁定值）
   crosswalk: 0xf5f5f0,    // 斑马线（测试锁定值）
   guideLine: 0xffffff,    // 转向导流/停止线/匝道斜纹（测试锁定值）
-  pier: 0x6b6b6b,         // 桥墩
+  pier: 0x767b83,         // 桥墩（冷灰，撑起高架轮廓）
   barrelRed: 0xd02020,    // 防撞桶红
   barrelWhite: 0xf0f0f0,  // 防撞桶白
   /* SR/BEV 科技风专用（非锁定语义色，可随换肤调整）：
@@ -31,7 +31,7 @@ export const SCENE = {
    *  - srGroundTint：SR/BEV 深色冷底，压暗地面让标线/车灯突出 */
   lineEmissiveWhite: 0x9fb8d8,
   lineEmissiveYellow: 0xffd700,
-  srGroundTint: 0x39424d,
+  srGroundTint: 0x2f3742,
   /* M5: 泊车车位、止轮器与路面摩擦系数贴花配色 */
   parkingBox: 0x00e5ff,       // 目标车位框线（科技发光青）
   parkingBoxYellow: 0xffd700, // 目标车位框线（发光黄）
@@ -120,22 +120,76 @@ export const LANE_DIAG = {
   detected:   0xff9f1c,   // 橙：感知车道线（synthetic）
 };
 
-/* ── 仪表盘 UI 调色板（CSS 字符串，与 css/style.css :root 变量一一对应）── */
+/* ── 仪表盘 UI 调色板（CSS 字符串，与 css/style.css :root 变量一一对应）──
+ * 2026-12-09 视觉统一：css/style.css 的裸色已全部收敛到 :root，
+ * 本表按同一套语义 token 重新生成（含 tone-* 语义色族与 surface/border/text 层），
+ * 保证「JS 侧看到的颜色」与「CSS 实际渲染的颜色」不再漂移。 */
 export const UI = {
-  bg: '#0d1117',          // 页面底
-  bgRaised: '#11161d',    // 卡片/弹层面板
-  bgInset: '#0a0d14',     // 画布/输入框凹陷区
-  border: '#30363d',      // 常规边框
-  borderSoft: '#252d3a',  // 弱边框
-  text: '#c9d1d9',        // 正文
-  textBright: '#f0f6fc',  // 标题/强调
-  textDim: '#8b949e',     // 次要
-  textFaint: '#484f58',   // 占位/禁用
-  accent: '#58a6ff',      // 主色（科技蓝）
-  success: '#3fb950',
-  warn: '#d29922',
-  danger: '#f85149',
-  violet: '#bc8cff',
+  bg: '#0d1117',                // --bg
+  bgRaised: '#11161d',          // --bg-raised
+  bgInset: '#0a0d14',           // --bg-inset
+  bgDeep: '#090c10',            // --bg-deep
+  bgSidebar: '#0b0f16',         // --bg-sidebar
+  bgControl: '#161b22',         // --bg-control
+  bgControlRaised: '#21262d',   // --bg-control-raised
+  bgHover: '#111820',           // --bg-hover
+  bgHoverStrong: '#111a2b',     // --bg-hover-strong
+  bgActive: '#1c2330',          // --bg-active
+  bgPanel: '#0f1726',           // --bg-panel
+  bgNav: '#101826',             // --bg-nav
+  bgTooltip: '#1c2128',         // --bg-tooltip
+  bgScene: '#5588aa',           // --bg-scene
+  border: '#30363d',            // --border
+  borderSoft: '#252d3a',        // --border-soft
+  borderFaint: '#1a1f2b',       // --border-faint
+  borderStrong: '#3d444d',      // --border-strong
+  borderAccent: '#2a3550',      // --border-accent
+  borderNav: '#2b3343',         // --border-nav
+  borderSuccess: '#1a5c38',     // --border-success
+  borderWarn: '#5c401a',        // --border-warn
+  borderDangerDeep: '#5c1a1a',  // --border-danger-deep
+  text: '#c9d1d9',              // --text
+  textBright: '#f0f6fc',        // --text-bright
+  textDim: '#8b949e',           // --text-dim
+  textFaint: '#484f58',         // --text-faint
+  textMuted: '#6e7681',         // --text-muted
+  textSoft: '#9ca7ba',          // --text-soft
+  textAccent: '#79c0ff',        // --text-accent
+  textWhite: '#ffffff',         // --text-white
+  textBlack: '#000000',         // --text-black
+  accent: '#58a6ff',            // --accent
+  accentStrong: '#1f6feb',      // --accent-strong
+  accentStrong2: '#388bfd',     // --accent-strong-2
+  violet: '#bc8cff',            // --violet
+  violetStrong: '#8b5cf6',      // --violet-strong
+  success: '#3fb950',           // --success
+  successDeep: '#238636',       // --success-deep
+  successBg2: '#1a4d30',        // --success-bg-2
+  warn: '#d29922',              // --warn
+  warnDeep: '#e36209',          // --warn-deep
+  danger: '#f85149',            // --danger
+  dangerDeep: '#da3633',        // --danger-deep
+  dangerBtn: '#b42318',         // --danger-btn
+  dangerBg: '#5a1616',          // --danger-bg
+  cyan: '#00e5ff',              // --cyan
+  cyanDeep: '#05505e',          // --cyan-deep
+  orange: '#ff9f1c',            // --orange
+  gold: '#ffd166',              // --gold
+  toneOkBg: '#0d3320',          // --tone-ok-bg
+  toneOkBorder: '#2ea04366',      // --tone-ok-border
+  toneOkText: '#3fb950',        // --tone-ok-text
+  toneInfoBg: '#0c2d6b',        // --tone-info-bg
+  toneInfoBorder: '#388bfd66',    // --tone-info-border
+  toneInfoText: '#79c0ff',      // --tone-info-text
+  toneWarnBg: '#4d2a0a',        // --tone-warn-bg
+  toneWarnBorder: '#d2992288',    // --tone-warn-border
+  toneWarnText: '#ffa94d',      // --tone-warn-text
+  toneBadBg: '#5a1616',         // --tone-bad-bg
+  toneBadBorder: '#f85149',     // --tone-bad-border
+  toneBadText: '#ffdcd7',       // --tone-bad-text
+  toneIdleBg: '#161b22',        // --tone-idle-bg
+  toneIdleBorder: '#30363d',    // --tone-idle-border
+  toneIdleText: '#6e7681',      // --tone-idle-text
 };
 
 /* ── 字阶（数据面板必须 tabular-nums，数字不跳动）── */
