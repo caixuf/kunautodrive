@@ -178,9 +178,10 @@ eq('空状态意图占位', _els['hmi-intent'].textContent, '—');
   }));
   eq('巡航 blinker 隐藏', _els['hmi-blinker'].style.display, 'none');
 
-  // 空数据 → 告警占位 '—'，无 chip
+  // 空数据 → 中性底 + 明确文案（不是整条绿底 + 一个「—」），无 chip
   updateHmiPanel(body, buildHmiState({}));
-  eq('空告警占位', _els['hmi-alerts'].textContent, '—');
+  eq('空告警文案', _els['hmi-alerts'].textContent, '当前无告警');
+  eq('空告警用中性底', _els['hmi-alerts'].className, 'hmi-alerts tone-idle is-empty');
   eq('空告警无 chip', (_els['hmi-alerts']._children || []).length, 0);
 }
 

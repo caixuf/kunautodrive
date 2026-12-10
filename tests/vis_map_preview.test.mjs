@@ -15,6 +15,24 @@ const appJs = fs.readFileSync(
 
 console.log('=== isolated map preview contracts ===\n');
 
+/* window.flowboard 命名空间切片：只在对象字面量范围内匹配实现，
+ * 避免被 app.js 其它位置的同名属性误满足。 */
+const flowboardNamespace = (() => {
+  const start = appJs.indexOf('window.flowboard = {');
+  if (start < 0) return '';
+  let depth = 0;
+  for (let i = appJs.indexOf('{', start); i < appJs.length; i++) {
+    if (appJs[i] === '{') depth++;
+    else if (appJs[i] === '}') {
+      depth--;
+      if (depth === 0) return appJs.slice(start, i + 1);
+    }
+  }
+  return appJs.slice(start);
+})();
+const hasFlowboardImpl = (name) =>
+  new RegExp('(?:^|[\\s{,])' + name + '\\s*:').test(flowboardNamespace);
+
 ok('preview owns a real canvas',
   previewHtml.includes('<canvas id="scene3d-canvas"></canvas>'));
 ok('preview initializes renderer with the canvas',
@@ -30,8 +48,11 @@ ok('modal has a dedicated draggable panel and handle',
   indexHtml.includes('id="map-preview-handle"'));
 ok('dragging uses pointer capture',
   appJs.includes('setPointerCapture') && appJs.includes("'pointermove'"));
+/* 关闭按钮：页面上要有 data-act 意图，app.js 的 window.flowboard
+ * 命名空间里也要有对应实现（否则按钮存在但点不动）。 */
 ok('modal exposes a close control',
-  indexHtml.includes('flowboard.closeMapPreview()'));
+  indexHtml.includes('data-act="closeMapPreview"') &&
+  hasFlowboardImpl('closeMapPreview'));
 ok('preview includes extentFocus auto-framing for maps without route',
   previewJs.includes('function extentFocus') && previewJs.includes('extentFocus(edges)'));
 ok('preview exports extentFocus',
