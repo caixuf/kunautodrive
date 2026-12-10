@@ -25,6 +25,16 @@ const ROOT = resolve(__dirname, '..');
 
 console.log('=== FlowBoard 真实浏览器 DOM 冒烟 ===\n');
 
+/* CDP 客户端用 Node 22 的全局 WebSocket（Node 20 及以下没有该全局对象）；
+ * 缺失时跳过并退出 0，与找不到 Chromium 时一致；
+ * 设 FLOWBOARD_REQUIRE_BROWSER=1 则视为失败。 */
+if (typeof WebSocket === 'undefined') {
+  console.log('  SKIP  当前 Node 无全局 WebSocket（需 Node 22+，当前 ' + process.version + '）');
+  if (process.env.FLOWBOARD_REQUIRE_BROWSER === '1') ok('全局 WebSocket 可用（Node 22+）', false);
+  else process.exit(0);
+  done();
+}
+
 const CHROME = [
   process.env.FLOWBOARD_CHROME,
   '/snap/bin/chromium',
