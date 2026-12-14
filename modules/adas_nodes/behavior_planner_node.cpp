@@ -198,6 +198,10 @@ struct BehaviorContext {
     int    stop_line_active{0};
     int    prev_lane_count{0};
     int    prev_road_oneway{0};
+    int    lane_model_road_id{-1};     /* 车道索引锁存对应的 road_id / 车道数：
+                                        * 换路段/换车道模型才允许索引重基线，
+                                        * 同路段内绝不因参考线投影跳变而跨多道 */
+    int    lane_model_lane_count{-1};
     int    upcoming_own_lanes{-1};      /* 前方缩减后的本向车道数（-1=无缩减） */
     double dist_to_lane_drop_m{-1.0};   /* 距前方车道缩减起点的距离 (m) */
     volatile int has_road_geometry{0};
@@ -974,6 +978,11 @@ protected:
             const double ego_lane_d = has_ego_projection ? ego_projection.d : g.ego_y;
             const int recalc_idx = planning_coord::nearest_lane(
                 ego_lane_d, lc, lw, !g.road_oneway, side_offset);
+            const bool lane_model_changed =
+                (g.road_id != g.lane_model_road_id) ||
+                (lc != g.lane_model_lane_count);
+            g.lane_model_road_id = g.road_id;
+            g.lane_model_lane_count = lc;
 
             StateId cur_sm = statem_current(&g.sm);
             bool in_lane_change = (cur_sm == BEH_ST_LEFT_CHANGE || cur_sm == BEH_ST_RIGHT_CHANGE);
@@ -995,6 +1004,15 @@ protected:
                         ego_lane_d, recalc_idx, g.committed_lane_idx,
                         lc, lw, side_offset);
                 }
+            } else if (lane_model_changed) {
+                /* 换路段/换车道数：车道索引空间变了，按新模型重新基线 */
+                g.committed_lane_idx = recalc_idx;
+            } else if (g.committed_lane_idx >= 0 &&
+                       std::abs(recalc_idx - g.committed_lane_idx) > 1) {
+                /* 同路段内单 tick 横跨多条车道不可能发生——这是参考线
+                 * 投影跨到下一路段中心线（高架 8→2 匝道接缝处中心线偏移
+                 * 10m）造成的假跳变。保持锁存索引，别让 7 突然变成 4，
+                 * 否则 route 目标把车再往"右"变道，冲出匝道。 */
             } else {
                 g.committed_lane_idx = planning_coord::hold_lane_index(
                     ego_lane_d, recalc_idx, g.committed_lane_idx,
@@ -1307,6 +1325,32 @@ protected:
             }
             bool left_turn_ahead = false;
             bool right_turn_ahead = false;
+
+            /* 导航路线目标：只在本路段有效（road/geometry 的 road_id），
+             * 掉头返程/泊车不接管。每次只走相邻一条，完成后再下一帧继续。
+             * 必须在 turn-ahead / accel-lane 之类启发式**之前**算出来：
+             * 路线目标是硬约束，任何启发式都不得把它需要的方向禁掉
+             * （2026-12 实测：高架出口引导变道需要右移 4→7，前方匝道
+             * 起始左弯被 turn-ahead 判成「左转路口」→ right_ok=false，
+             * 车被困 lane4，到匝道口被参考线硬拽出路面）。 */
+            const int route_goal_lane =
+                (g.route_lane_goal >= 0 &&
+                 (g.route_lane_goal_road < 0 || g.road_id < 0 ||
+                  g.route_lane_goal_road == g.road_id))
+                    ? g.route_lane_goal : -1;
+            const bool route_holding =
+                route_goal_lane >= 0 && route_goal_lane == current_idx;
+            const bool route_needs_right =
+                route_goal_lane >= 0 && route_goal_lane > current_idx;
+            const bool route_needs_left =
+                route_goal_lane >= 0 && route_goal_lane < current_idx;
+            /* 某次相邻变道是否朝路线目标走（已在目标道时任何移动都算远离）。 */
+            const auto toward_route = [&](int target_lane) {
+                return route_goal_lane < 0 ||
+                       std::abs(target_lane - route_goal_lane) <
+                       std::abs(current_idx - route_goal_lane);
+            };
+
             {
                 planning_coord::Projection ep;
                 int turn_dir = 0;
@@ -1317,13 +1361,14 @@ protected:
                 if (current_legal &&
                     (turn_dir > 0 ||
                      traffic_light_has_left_arrow_ahead(&g.tl_cache, g.ego_x, g.ego_y, g.ego_heading, 180.0))) {
-                    /* 接近左转路口（参考线转向或左转箭头灯拓扑）时禁止向右变道驶离左转车道 */
+                    /* 接近左转路口（参考线转向或左转箭头灯拓扑）时禁止向右变道驶离左转车道；
+                     * 但导航路线要求靠右（出口预定位）时路线优先，不许把车锁死在左车道。 */
                     left_turn_ahead = true;
-                    right_ok = false;
+                    if (!route_needs_right) right_ok = false;
                 } else if (current_legal && turn_dir < 0) {
                     /* 接近右转路口时禁止向左变道驶离右转车道 */
                     right_turn_ahead = true;
-                    left_ok = false;
+                    if (!route_needs_left) left_ok = false;
                 }
             }
 
@@ -1334,13 +1379,6 @@ protected:
                 (g.dist_to_lane_drop_m >= 0.0) &&
                 (g.dist_to_lane_drop_m <= 120.0);
 
-            /* 导航路线目标：只在本路段有效（road/geometry 的 road_id），
-             * 掉头返程/泊车不接管。每次只走相邻一条，完成后再下一帧继续。 */
-            const int route_goal_lane =
-                (g.route_lane_goal >= 0 &&
-                 (g.route_lane_goal_road < 0 || g.road_id < 0 ||
-                  g.route_lane_goal_road == g.road_id))
-                    ? g.route_lane_goal : -1;
             const behavior_route_goal::Decision route_step =
                 behavior_route_goal::next_lane(
                     current_idx, route_goal_lane, lc,
@@ -1351,16 +1389,6 @@ protected:
                     false);
             const bool route_wants_right =
                 route_step.trigger && route_step.lane > current_idx;
-            /* route 目标已到达时保持该车道：不要让「前方曲率像左转」或
-             * 「前方车道缩减」之类启发式把车从导航要求的出口车道拽走
-             * （高架出口实测 ramp 起始先向左弯 + 8→2 车道缩减，旧逻辑
-             * 把 lane7 拉回 lane6）。 */
-            const bool route_holding =
-                route_goal_lane >= 0 && route_goal_lane == current_idx;
-            const bool route_needs_right =
-                route_goal_lane >= 0 && route_goal_lane > current_idx;
-            const bool route_needs_left =
-                route_goal_lane >= 0 && route_goal_lane < current_idx;
 
             const bool lane_drop_merge_needed =
                 current_legal && lane_drop_ahead &&
@@ -1413,10 +1441,7 @@ protected:
                  (adj_gap > best_gap + 10.0));
             /* 路线目标存在时，不允许被动超车把车带离目标车道（例如出口在右、
              * 却为了超前车向左并线）。目标道不安全时宁可跟车等待。 */
-            const bool adj_toward_route =
-                (route_goal_lane < 0 || adj_idx < 0) ||
-                (std::abs(adj_idx - route_goal_lane) <
-                 std::abs(current_idx - route_goal_lane));
+            const bool adj_toward_route = (adj_idx < 0) || toward_route(adj_idx);
 
             /* ── 事件计算与状态转移 ──
              * 基于当前条件计算该发什么事件给状态机。
@@ -1758,7 +1783,12 @@ protected:
                             (accel.target_lane < current_idx)
                                 ? (left_ok && left_rear_safe)
                                 : (right_ok && right_rear_safe);
-                        if (can_change && g.cooldown <= 0.0 &&
+                        /* 路线目标优先：已在导航要求的出口车道（route_holding）
+                         * 或目标道更远时，加速车道「向内侧汇」启发式不得把车
+                         * 拉离路线车道（实测高架 lane7 被拉回 lane6 再被路线
+                         * 拽回 7，来回拉扯错过匝道）。 */
+                        if (can_change && toward_route(accel.target_lane) &&
+                            g.cooldown <= 0.0 &&
                             !carriageway_ahead_stop_light()) {
                             ev = accel.target_lane < current_idx
                                      ? BEH_EV_OVERTAKE_LEFT
@@ -1771,6 +1801,7 @@ protected:
                                  current_idx, accel.target_lane,
                                  can_change ? "ok" : "blocked", g.cfg_cruise_speed);
                     } else if (!accel.active && !g.road_oneway && !g.on_return && left_ok &&
+                               toward_route(current_idx - 1) &&
                                current_idx > planning_coord::first_legal_lane(lc, false) && g.cooldown <= 0.0 &&
                                !carriageway_ahead_stop_light() &&
                                (left_gap >= 1e8 ||
@@ -1824,6 +1855,7 @@ protected:
                         snprintf(reason, sizeof(reason),
                                  "lead lost (gap=%.1f > %.1f) → CRUISE", best_gap, blocked_range);
                     } else if (worthwhile && adj_idx >= 0 && adj_better &&
+                               adj_toward_route &&
                                !uturn_approach_active && g.cooldown <= 0.0 &&
                                !carriageway_ahead_stop_light()) {
                         ev = (adj_idx < current_idx) ? BEH_EV_OVERTAKE_LEFT : BEH_EV_OVERTAKE_RIGHT;

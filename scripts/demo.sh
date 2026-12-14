@@ -6,7 +6,7 @@
 # 主流程不再自动弹浏览器（WSL/无头环境）；仅 --replay 模式会自动打开仪表盘。
 #
 # 用法:
-#   bash scripts/demo.sh              # 默认 15 秒，dlopen 单进程模式
+#   bash scripts/demo.sh              # 默认旗舰场景 park_to_park_city（自动按场景 duration_s=600s 限时），dlopen 单进程模式
 #   bash scripts/demo.sh 30           # 30 秒演示
 #   bash scripts/demo.sh --multi      # fork+exec 多进程模式
 #   bash scripts/demo.sh --manual     # 游戏模式：终端 WASD 键盘直接驾驶 ego

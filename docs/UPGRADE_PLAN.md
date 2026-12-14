@@ -22,14 +22,14 @@
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| demo.sh 旗舰演示场景 | ✅ 已完成 | `DEFAULT_SCENARIO=scenarios/city_procedural_world.json`：4 车道 CBD → 坡道爬升 → 6m 高架桥，环境车流 10 辆；`bash scripts/demo.sh --no-browser 90` PASS（x 1021m / avg 11.43 m/s / min road margin 0.66m；关闭 NPC 变道后 3×90s 稳定）；CI 45s PASS（x 591m / avg 13.2 m/s） |
+| demo.sh 旗舰演示场景 | ✅ 已完成 | `DEFAULT_SCENARIO=scenarios/park_to_park_city.json`：车位到车位全链路（B1 泊出→坡道→高架→地面寻位倒库，600s，10 cars/km 环境车流）；`bash scripts/demo.sh --no-browser 600` 全链路验收：demo_evaluator 600s PASS（avg 5.94 m/s / x_delta 3520.9m / 泊车 0.087m · 0.75° slot 2 / 0 collision；1195 样本），已入 suite + baseline（`tests/baseline/park_to_park_city.json`）。`city_procedural_world` 保留为独立场景（CI 45s 行为回归与 vis 感知线框演示显式 `--scenario`）：4 车道 CBD → 坡道爬升 → 6m 高架桥，`--no-browser 90` PASS（x 1021m / avg 11.43 m/s / min road margin 0.66m）；CI 45s PASS（x 591m / avg 13.2 m/s） |
 | 感知 3D 线框 | ✅ 已完成 | `PerceptionView` 8 顶点 12 边完整外框 + 分类色（车青/人琥珀/两轮绿/静态灰），装饰建筑/桥墩不再画框；`tests/vis_perception_wireframe.test.mjs` 10 项断言并入 `npm run vis:check` |
 | demo 收尾汇总 | ✅ 已完成 | 改读 `/tmp/flow_topology.json`，输出车速/定位/规划/控制/行为/BEV；不再出现空值行 |
 | BEV 城市场景假 FAIL | ✅ 已完成 | 真值不再统计 WorldEngine 装饰设施（sensor_model 不对其投射 LiDAR）；城市场景 `count 1 vs truth 5` 在容差内 PASS |
 | 感知 GT/Perception/Diff 三态 | ✅ 已完成 | `store.perceptionMode` + 3D 层栏 `GT / 感知 / Diff` 按钮：GT 只画真值与静态危险物，感知只画 `perception/obstacles`，Diff 合并去重（默认）；`vis_perception_wireframe.test.mjs` 覆盖三态计数 |
 | merge 1→2 车道模型切换 | ✅ 已完成 | `intersection_merge` 已 enabled + baseline：x 270m / avg 9.08 m/s / min road margin 0.38m / max lane error 0.37m。根因不是跨模型，而是短路段 U_TURN（<360m 从起点就掉头）+ ego 起点偏离匝道车道中心 1m |
 | 环岛 / 停止标志 / 通行权 | ✅ 已完成 | `roundabout`（x 315m / 7.92 m/s / lane err 0.76m）、`stop_sign`（停在 97.4m、保持 2s 后通过）、`roundabout_yield`（NPC 沿北半环→西→南→出口，ego 在入口降到 1.76 m/s 保持 >1s 后进入）均 enabled + baseline；`unprotected_left_turn` 覆盖无信号左转几何/完成 |
-| 动态障碍扫掠 | ✅ 已完成 | `traj_swept_dynamic_*` 过滤（运动 + 目标车道 + 2s 视界）已接入 `traj.valid=0`（变道/掉头/泊车/汇入豁免）；33/33 enabled 场景重跑 0 误刹、0 reject；核心 `traj_swept_check` 正例/负例单测在 `tests/test_adas_nodes_logic.c`。无端到端正例（规划器会提前避让），检测能力由单测覆盖 |
+| 动态障碍扫掠 | ✅ 已完成 | `traj_swept_dynamic_*` 过滤（运动 + 目标车道 + 2s 视界）已接入 `traj.valid=0`（变道/掉头/泊车/汇入豁免）；35/35 enabled 场景重跑 0 误刹、0 reject；核心 `traj_swept_check` 正例/负例单测在 `tests/test_adas_nodes_logic.c`。无端到端正例（规划器会提前避让），检测能力由单测覆盖 |
 | sensor 场景矩阵 | ✅ 已完成 | nightly 扩到 6 场景：原 urban_challenge/dense_npc/lane_change_traffic + city_procedural_world/intersection_merge/intersection_fork。city sensor 单跑 90s PASS（x 1016m / avg 11.39）；此前的截断/瞬移是 2-worker 全量 suite 并发时的采样重叠，非场景缺陷 |
 | 8→2 车道缩减 | ✅ 本阶段完成 | `lane_drop_8_to_2` enabled + baseline：8 车道双向（本向 4）在 x=300 收为 2 车道（本向 1），x 600m / avg 13.4 m/s / 4 次变道 / max lane error 1.72m / min margin 0.62m。`demo_evaluator` 的 `lateral_target_offgrid`（Rule6）每 run 生效，target 保持 −1.75 车心；未观察到阶跃，slew 不需要 |
 

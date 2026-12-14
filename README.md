@@ -78,7 +78,7 @@ KunAutoDrive 是**仿真优先、可复现、可度量**的自动驾驶实验与
 git clone https://github.com/caixuf/kunautodrive.git
 cd kunautodrive
 
-# 一键构建并启动 20 节点默认仿真（默认加载 city_comprehensive.json）；浏览器打开 http://localhost:8800
+# 一键构建并启动 20 节点默认仿真（默认加载旗舰场景 park_to_park_city，600s 车位到车位全链路）；浏览器打开 http://localhost:8800
 bash scripts/demo.sh
 
 # CI / 无头环境指定场景与时长运行
