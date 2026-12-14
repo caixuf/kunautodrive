@@ -763,6 +763,10 @@ protected:
              * lat_err_n = (target - ego)·n̂ 对任意行进方向自洽。 */
             double ref_nx = -sin(ref_road_heading);
             double ref_ny =  cos(ref_road_heading);
+            /* 轨迹点 l = 相对目标车道参考线（lane_ref）的 d_out；query_ref_at
+             * 用本地点 l 重建 lane_ref 中心，再叠加 0.5s 前视点的 g.lane_d，
+             * 得 target = p_local + (d_out_look - d_out_local)·n̂：既保留前视
+             * 收敛（变道/绕行），又不会在道路连接处混淆 map_ref 段偏移。 */
             double target_px = g.road_center_x + g.lane_d * ref_nx;
             double target_py = g.road_center_y + g.lane_d * ref_ny;
             double cruise_lane_y = g.has_planning ? target_py : g.ego_y;

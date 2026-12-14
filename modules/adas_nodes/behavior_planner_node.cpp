@@ -37,6 +37,7 @@
 #include "clock_service.h"
 #include "degrade_ladder.h"   /* L3-P2 看门狗 */
 #include "planning_coordinates.h"
+#include "route_join_policy.h"
 #include "construction_zones.h"
 #include "road_speed_policy.h"
 #include "accel_lane_policy.h"
@@ -234,7 +235,14 @@ struct BehaviorContext {
     double ref_x[kMaxRefPoints]{};
     double ref_y[kMaxRefPoints]{};
     double ref_s[kMaxRefPoints]{};
+    int ref_road_id[kMaxRefPoints]{};
+    int ref_lane_count[kMaxRefPoints]{};
+    int ref_oneway[kMaxRefPoints]{};
+    double ref_lane_width[kMaxRefPoints]{};
+    double ref_shift_d[kMaxRefPoints]{}; /* 参考线平移在该点左法向上的分量（同 planning） */
     int ref_count{0};
+    int tick_road_id{-1};   /* 当前 tick 生效的 road_id（来自 ref_path 逐点拓扑，
+                             * 无拓扑时回退 road/geometry）；route 目标绑定它 */
 
     /* 进入 U_TURN 时的行进方向（on_return 快照）：掉头完成判定按进入方向
      * 对齐目标 heading —— 去程掉头（进入时朝 +x）目标 |h|≈π，返程掉头
@@ -740,22 +748,38 @@ static void on_ref_path(const Message* msg, void* user_data) {
     if (cJSON_IsArray(pts)) {
         int n = cJSON_GetArraySize(pts);
         int out_n = 0;
-        double accum_s = 0.0;
-        double prev_x = 0.0, prev_y = 0.0;
+        double raw_x[BehaviorContext::kMaxRefPoints]{};
+        double raw_y[BehaviorContext::kMaxRefPoints]{};
         for (int i = 0; i < n && out_n < BehaviorContext::kMaxRefPoints; i++) {
             cJSON* point = cJSON_GetArrayItem(pts, i);
             cJSON* jx = point ? cJSON_GetObjectItemCaseSensitive(point, "x") : nullptr;
             cJSON* jy = point ? cJSON_GetObjectItemCaseSensitive(point, "y") : nullptr;
             if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy)) continue;
-            const double x = jx->valuedouble;
-            const double y = jy->valuedouble;
-            if (out_n > 0) accum_s += std::hypot(x - prev_x, y - prev_y);
-            g.ref_x[out_n] = x;
-            g.ref_y[out_n] = y;
-            g.ref_s[out_n] = accum_s;
-            prev_x = x;
-            prev_y = y;
+            raw_x[out_n] = jx->valuedouble;
+            raw_y[out_n] = jy->valuedouble;
+            cJSON* jr = point ? cJSON_GetObjectItemCaseSensitive(point, "road_id") : nullptr;
+            cJSON* jlc = point ? cJSON_GetObjectItemCaseSensitive(point, "lane_count") : nullptr;
+            cJSON* jow = point ? cJSON_GetObjectItemCaseSensitive(point, "oneway") : nullptr;
+            cJSON* jlw = point ? cJSON_GetObjectItemCaseSensitive(point, "lane_width") : nullptr;
+            g.ref_road_id[out_n] = cJSON_IsNumber(jr) ? (int)jr->valuedouble : -1;
+            g.ref_lane_count[out_n] = cJSON_IsNumber(jlc) ? (int)jlc->valuedouble : 0;
+            g.ref_oneway[out_n] = cJSON_IsNumber(jow) ? (int)jow->valuedouble : 0;
+            g.ref_lane_width[out_n] = cJSON_IsNumber(jlw) ? jlw->valuedouble : 0.0;
             out_n++;
+        }
+        /* 与 planning 同一步：把 beside-join 的参考线台阶平移掉并记录 shift_d。
+         * 否则 projection 会落到跨路段跳变的斜线段上得到假 d（2→8 接缝实测
+         * ego_d 从 -1.7 跳到 -0.4，lane 被误判为 4）。 */
+        flowengine::align_ref_path_step(raw_x, raw_y, out_n, g.ego_x, g.ego_y,
+                                        /*taper_far_side=*/false,
+                                        /*force_far_side=*/g.on_return != 0,
+                                        g.ref_shift_d);
+        double accum_s = 0.0;
+        for (int i = 0; i < out_n; ++i) {
+            g.ref_x[i] = raw_x[i];
+            g.ref_y[i] = raw_y[i];
+            if (i > 0) accum_s += std::hypot(raw_x[i] - raw_x[i - 1], raw_y[i] - raw_y[i - 1]);
+            g.ref_s[i] = accum_s;
         }
         g.ref_count = out_n;
         if (n > 0) {
@@ -774,6 +798,35 @@ static void on_ref_path(const Message* msg, void* user_data) {
 static bool project_to_ref(double x, double y, planning_coord::Projection& out) {
     return planning_coord::project_to_path(
         x, y, g.ref_x, g.ref_y, g.ref_s, g.ref_count, out);
+}
+
+/* 取 ref_path 上弧长 s 处点的逐点车道拓扑（road_id/lane_count/oneway/lane_width）。
+ * 与 planning 的 map_ref_topology_index 同口径：ego 的横向车道网格必须跟它所
+ * 投影到的参考点所属路段一致；否则在接缝处（edge4 2 车道中心 y237.75 接
+ * edge5 8 车道中心 y250）会拿旧路的 ego_d 配新路的 lane_count，把车误判成
+ * lane4 再触发一串右变道。 */
+static bool ref_topology_at(double s, int* out_road_id, int* out_lane_count,
+                            int* out_oneway, double* out_lane_width,
+                            double* out_shift_d = nullptr) {
+    if (g.ref_count <= 0) return false;
+    int best = 0;
+    double best_d = 1e18;
+    for (int i = 0; i < g.ref_count; ++i) {
+        const double d = std::fabs(g.ref_s[i] - s);
+        /* 对齐接缝会在同一 ref_s 留下「旧路段末点+新路段首点」两个点；
+         * 平局取后者（新路段），否则公路模型会逐帧在 r4/lc2 与 r5/lc8 间翻。 */
+        if (d < best_d - 1e-9 || (std::fabs(d - best_d) <= 1e-9 && i > best)) {
+            best_d = d;
+            best = i;
+        }
+    }
+    if (g.ref_lane_count[best] <= 0 || g.ref_lane_width[best] < 1.0) return false;
+    if (out_road_id) *out_road_id = g.ref_road_id[best];
+    if (out_lane_count) *out_lane_count = g.ref_lane_count[best];
+    if (out_oneway) *out_oneway = g.ref_oneway[best] ? 1 : 0;
+    if (out_lane_width) *out_lane_width = g.ref_lane_width[best];
+    if (out_shift_d) *out_shift_d = g.ref_shift_d[best];
+    return true;
 }
 
 /* ── navigation/path 订阅 — 路线目标车道 ─────────────────────
@@ -799,7 +852,9 @@ static void on_navigation_path(const Message* msg, void* user_data) {
     if (is_lane_change && cJSON_IsNumber(jlane)) {
         const int lane = (int)jlane->valuedouble;
         g.route_lane_goal = (lane >= 0) ? lane : -1;
-        g.route_lane_goal_road = (lane >= 0 && g.has_road_geometry) ? g.road_id : -1;
+        const int eff_road = (g.tick_road_id >= 0) ? g.tick_road_id : g.road_id;
+        g.route_lane_goal_road = (lane >= 0 && (g.has_road_geometry || g.tick_road_id >= 0))
+                                     ? eff_road : -1;
         LOG_INFO("behavior", "route lane goal -> %d (road=%d, lanes=%d, oneway=%d)",
                  g.route_lane_goal, g.road_id, g.lane_count, g.road_oneway);
     } else {
@@ -940,27 +995,48 @@ protected:
             g.uturn_max_trigger_speed   = param_get_float("behavior.uturn_max_trigger_speed");
             g.uturn_timeout_s           = param_get_float("behavior.uturn_timeout_s");
 
+            /* 先投影 ego 到 ref_path；横向车道模型优先取投影点所在路段的
+             * 逐点拓扑（ref_path points 携带 road_id/lane_count/oneway/width），
+             * 避免旧路 ego_d 配新路 lane_count 的跨帧混用。 */
+            planning_coord::Projection ego_projection;
+            const bool has_ego_projection = project_to_ref(
+                g.ego_x, g.ego_y, ego_projection);
+            int road_id = g.road_id;
+            int road_oneway = g.road_oneway;
             int lc = g.has_road_geometry ? g.lane_count : 2;
             double lw = g.has_road_geometry ? g.lane_width : 3.5;
+            double lat_shift = 0.0;
+            if (has_ego_projection) {
+                int r_rid = -1, r_lc = 0, r_ow = 0;
+                double r_lw = 0.0, r_sh = 0.0;
+                if (ref_topology_at(ego_projection.s, &r_rid, &r_lc, &r_ow, &r_lw, &r_sh)) {
+                    if (r_rid >= 0) road_id = r_rid;
+                    if (r_lc >= 1) lc = r_lc;
+                    if (r_lw >= 1.0) lw = r_lw;
+                    road_oneway = r_ow ? 1 : 0;
+                    lat_shift = r_sh;
+                }
+            }
             if (lc < 1) lc = 2;
             if (lw < 1.0) lw = 3.5;
+            g.tick_road_id = road_id;
             /* 单向路车道组整体偏在 -y 侧（见 planning_coordinates.h）；
              * 双向路偏移 0。所有 lane_center_d / nearest_lane 调用共用此偏移，
              * 保证索引↔物理横向位置与 flowsim 车道对齐。 */
             const double side_offset = planning_coord::lane_group_side_offset(
-                lc, lw, g.road_oneway != 0);
+                lc, lw, road_oneway != 0);
 
             /* ── 状态计时 ── */
             g.state_timer += 0.05;
             if (g.cooldown > 0.0) g.cooldown -= 0.05;
             if (g.uturn_cooldown > 0.0) g.uturn_cooldown -= 0.05;
             if (g.prev_lane_count > 0 && g.prev_lane_count <= 2 && g.prev_road_oneway != 0 &&
-                lc >= 4 && !g.road_oneway) {
+                lc >= 4 && !road_oneway) {
                 /* 刚从单向出库/匝道汇入双向多车道主路：短暂稳定 1.0s 通过虚线汇入口，同时不耽误后续左转提前并线 */
                 if (g.cooldown < 1.0) g.cooldown = 1.0;
             }
             g.prev_lane_count = lc;
-            g.prev_road_oneway = g.road_oneway;
+            g.prev_road_oneway = road_oneway;
 
             /* ── 当前车道索引：每帧从 ego_y 重算（变道进行中由变道完成检测接管） ──
              *
@@ -972,28 +1048,36 @@ protected:
              *
              * 修复：变道进行中先检测"是否已进入目标车道"（阈值取半车道0.875m，比0.15m合理），
              * 若已进入则锁定 committed_lane_idx=target，不再重算；否则用重算值但不锁定。*/
-            planning_coord::Projection ego_projection;
-            const bool has_ego_projection = project_to_ref(
-                g.ego_x, g.ego_y, ego_projection);
             const double ego_lane_d = has_ego_projection ? ego_projection.d : g.ego_y;
+            /* 参考线在 beside-join 处被 align_ref_path_step 平移过 shift_d；
+             * 车道网格仍按原路段中心线定义 → 对齐帧 d 转回原帧 d_raw=d+shift。 */
+            const double ego_lane_d_raw = ego_lane_d + lat_shift;
             const int recalc_idx = planning_coord::nearest_lane(
-                ego_lane_d, lc, lw, !g.road_oneway, side_offset);
+                ego_lane_d_raw, lc, lw, !road_oneway, side_offset);
             const bool lane_model_changed =
-                (g.road_id != g.lane_model_road_id) ||
+                (road_id != g.lane_model_road_id) ||
                 (lc != g.lane_model_lane_count);
-            g.lane_model_road_id = g.road_id;
+            g.lane_model_road_id = road_id;
             g.lane_model_lane_count = lc;
 
             StateId cur_sm = statem_current(&g.sm);
             bool in_lane_change = (cur_sm == BEH_ST_LEFT_CHANGE || cur_sm == BEH_ST_RIGHT_CHANGE);
             bool in_uturn = (cur_sm == BEH_ST_U_TURN);
+            /* 换路段/换车道数当帧禁止立刻发起启发式变道（加速车道并入/超车/
+             * 归位）：接缝处 ego 常还在旧车道中心，新路段的 lane 索引/偏移
+             * 与横向目标尚未收敛，立刻按新网格发 LEFT/RIGHT 会被 lane_ref
+             * 平滑轨迹反拉，形成来回摆。路线目标（route_step 分支）不受
+             * cooldown 限制。 */
+            if (lane_model_changed && !in_lane_change && g.cooldown < 1.0) {
+                g.cooldown = 1.0;
+            }
             if (in_uturn) {
                 /* 掉头中：不重算 committed_lane，保持原值。
                  * 掉头期间 ego 会跨过全部车道，重算会导致 committed_lane 剧烈抖动。 */
             } else if (in_lane_change && g.target_lane_idx >= 0) {
                 double target_lane_d = planning_coord::lane_center_d(
                     g.target_lane_idx, lc, lw, side_offset);
-                double dist_to_target = fabs(ego_lane_d - target_lane_d);
+                double dist_to_target = fabs(ego_lane_d_raw - target_lane_d);
                 /* 进入目标车道中心半个车道宽度内(1.75/2≈0.875m)即判定变道完成 */
                 if (dist_to_target < lw * 0.3) {
                     g.committed_lane_idx = g.target_lane_idx;
@@ -1001,7 +1085,7 @@ protected:
                     /* 未进入目标车道：滞回，避免贴线时 committed 每帧翻转，
                      * 前车集合跟着变，巡航/跟车再被打回另一次变道。 */
                     g.committed_lane_idx = planning_coord::hold_lane_index(
-                        ego_lane_d, recalc_idx, g.committed_lane_idx,
+                        ego_lane_d_raw, recalc_idx, g.committed_lane_idx,
                         lc, lw, side_offset);
                 }
             } else if (lane_model_changed) {
@@ -1015,22 +1099,22 @@ protected:
                  * 否则 route 目标把车再往"右"变道，冲出匝道。 */
             } else {
                 g.committed_lane_idx = planning_coord::hold_lane_index(
-                    ego_lane_d, recalc_idx, g.committed_lane_idx,
+                    ego_lane_d_raw, recalc_idx, g.committed_lane_idx,
                     lc, lw, side_offset);
             }
 
             int current_idx = g.committed_lane_idx;
             if (current_idx < 0) current_idx = 0;
             const int legal_first =
-                planning_coord::first_legal_lane(lc, g.road_oneway != 0);
+                planning_coord::first_legal_lane(lc, road_oneway != 0);
             const int legal_last = lc - 1;
-            const bool current_legal = g.road_oneway ||
+            const bool current_legal = road_oneway ||
                 (current_idx >= legal_first && current_idx <= legal_last);
 
             double dist_to_target_lane = 1e9;
             if (g.target_lane_idx >= 0 && g.target_lane_idx < lc) {
                 dist_to_target_lane = fabs(
-                    ego_lane_d - planning_coord::lane_center_d(
+                    ego_lane_d_raw - planning_coord::lane_center_d(
                         g.target_lane_idx, lc, lw, side_offset));
             }
 
@@ -1053,7 +1137,7 @@ protected:
                 const double fwd_x = std::cos(g.ego_heading);
                 const double fwd_y = std::sin(g.ego_heading);
                 const double current_lane_d =
-                    planning_coord::lane_center_d(current_idx, lc, lw, side_offset);
+                    planning_coord::lane_center_d(current_idx, lc, lw, side_offset) - lat_shift;
                 /* 单向路车道组整体位于参考线负侧 (side_offset<0)；对称的
                  * |d|<N*w/2 会把外侧两条车道判成路外。用实际车道组跨度：
                  * one-way [side_offset, 0]，双向 [-N*w/2, +N*w/2]。 */
@@ -1243,8 +1327,8 @@ protected:
             behavior_gap::LaneGapResult left_res;
             if (current_idx > 0) {
                 int tl = current_idx - 1;
-                double tl_y = planning_coord::lane_center_d(tl, lc, lw, side_offset);
-                bool same_side = g.road_oneway || (tl >= legal_first && tl <= legal_last);
+                double tl_y = planning_coord::lane_center_d(tl, lc, lw, side_offset) - lat_shift;
+                bool same_side = road_oneway || (tl >= legal_first && tl <= legal_last);
                 left_res = behavior_gap::evaluate_target_lane_gap(
                     gap_cfg, tl_y, same_side, has_ego_projection,
                     g.obs_x, g.obs_y, g.obs_vx, g.obs_vy, g.obs_count, project_obs_d);
@@ -1253,8 +1337,8 @@ protected:
             behavior_gap::LaneGapResult right_res;
             if (current_idx < lc - 1) {
                 int tl = current_idx + 1;
-                double tl_y = planning_coord::lane_center_d(tl, lc, lw, side_offset);
-                bool same_side = g.road_oneway || (tl >= legal_first && tl <= legal_last);
+                double tl_y = planning_coord::lane_center_d(tl, lc, lw, side_offset) - lat_shift;
+                bool same_side = road_oneway || (tl >= legal_first && tl <= legal_last);
                 right_res = behavior_gap::evaluate_target_lane_gap(
                     gap_cfg, tl_y, same_side, has_ego_projection,
                     g.obs_x, g.obs_y, g.obs_vx, g.obs_vy, g.obs_count, project_obs_d);
@@ -1308,7 +1392,7 @@ protected:
             /* 双向路保护：合法半幅按行进方向 Frenet 坐标固定，绝不以世界 y
              * 或 on_return 再次翻转。掉头若短暂落在错误半幅，只允许恢复到
              * 最近合法车道，不参与常规 gap 竞选。 */
-            if (!g.road_oneway) {
+            if (!road_oneway) {
                 if (current_idx - 1 < legal_first || current_idx - 1 > legal_last) {
                     left_ok = false;
                 }
@@ -1335,8 +1419,8 @@ protected:
              * 车被困 lane4，到匝道口被参考线硬拽出路面）。 */
             const int route_goal_lane =
                 (g.route_lane_goal >= 0 &&
-                 (g.route_lane_goal_road < 0 || g.road_id < 0 ||
-                  g.route_lane_goal_road == g.road_id))
+                 (g.route_lane_goal_road < 0 || road_id < 0 ||
+                  g.route_lane_goal_road == road_id))
                     ? g.route_lane_goal : -1;
             const bool route_holding =
                 route_goal_lane >= 0 && route_goal_lane == current_idx;
@@ -1382,7 +1466,7 @@ protected:
             const behavior_route_goal::Decision route_step =
                 behavior_route_goal::next_lane(
                     current_idx, route_goal_lane, lc,
-                    g.road_oneway != 0, g.on_return != 0,
+                    road_oneway != 0, g.on_return != 0,
                     /* 泊车仲裁在 planning 的 active_scenario 守卫里；这里若用
                      * has_parking_destination（只要配置了终点就为 1）会把整段
                      * 城市/高架路线的出口变道也一起禁掉。 */
@@ -1405,7 +1489,7 @@ protected:
                 !route_needs_right && (current_idx > legal_first);
             flowengine::AccelLaneInput accel_in;
             accel_in.lane_count = lc;
-            accel_in.oneway = g.road_oneway != 0;
+            accel_in.oneway = road_oneway != 0;
             accel_in.current_idx = current_idx;
             accel_in.speed_mps = g.ego_v;
             accel_in.cruise_mps = g.cfg_cruise_speed;
@@ -1461,7 +1545,7 @@ protected:
                  * CRUISE/FOLLOW/LEFT_CHANGE/RIGHT_CHANGE 分支）。 */
                 /* 内侧道：掉头必须从内侧道发起。双向路内侧=本向前进半幅的最内道
                  * （lc/2）；单向路无对向半幅，最内侧真实车道为 idx0。 */
-                const int inner_lane = g.road_oneway ? 0 : (lc / 2);
+                const int inner_lane = road_oneway ? 0 : (lc / 2);
                 const bool at_inner_lane = (current_idx == inner_lane);
                 /* ── 掉头触发（优先级最高：路端是硬约束，任何状态生效）──
                  * 前进 trip：ego_x 接近 ref_path 终点 → 掉头到对向车道
@@ -1547,7 +1631,7 @@ protected:
                         const double along = rx * sch + ry * ssh;
                         const double lat = -rx * ssh + ry * sch;
                         if (along < -1.5 || along > 45.0) continue;
-                        if (std::fabs(lat) > g.lane_width * 0.5 + 1.0) continue;
+                        if (std::fabs(lat) > lw * 0.5 + 1.0) continue;
                         if (along < stop_dist) { stop_dist = along; stop_idx = si; }
                     }
                 }
@@ -1800,7 +1884,7 @@ protected:
                                  "viaduct merge in lane%d -> %d(%s) cruise=%.1f",
                                  current_idx, accel.target_lane,
                                  can_change ? "ok" : "blocked", g.cfg_cruise_speed);
-                    } else if (!accel.active && !g.road_oneway && !g.on_return && left_ok &&
+                    } else if (!accel.active && !road_oneway && !g.on_return && left_ok &&
                                toward_route(current_idx - 1) &&
                                current_idx > planning_coord::first_legal_lane(lc, false) && g.cooldown <= 0.0 &&
                                !carriageway_ahead_stop_light() &&

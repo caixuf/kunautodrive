@@ -183,6 +183,23 @@ static void test_align_ref_path_step() {
     CHECK(std::fabs(y5[0] - 237.65) < 1e-6 && std::fabs(y5[2] - 237.75) < 1e-6 &&
           std::fabs(y5[5] - 237.75) < 1e-6,
           "force-far keeps the entry carriageway instead of snapping back");
+
+    /* Ref path is sampled starting at ego route_s: as ego advances the join
+     * slides to index 0<->1. The scan must still find it (k from 0) and shift
+     * the future side; also record the lateral shift_d used to re-base lane
+     * topology offsets. */
+    double x6[6] = {1605.0, 1610.0, 1615.0, 1620.0, 1625.0, 1630.0};
+    double y6[6] = {237.75, 250.00, 250.00, 250.00, 250.00, 250.00};
+    double sd6[6] = {};
+    CHECK(flowengine::align_ref_path_step(x6, y6, 6, 1610.0, 236.0,
+                                          /*taper_far_side=*/false,
+                                          /*force_far_side=*/false, sd6),
+          "aligns join even when it sits at index 0<->1");
+    CHECK(std::fabs(y6[1] - 237.75) < 1e-6 && std::fabs(y6[5] - 237.75) < 1e-6,
+          "index-0 join shifts the far side onto the near side");
+    CHECK(std::fabs(sd6[0]) < 1e-9 && std::fabs(sd6[1] + 12.25) < 1e-3 &&
+          std::fabs(sd6[5] + 12.25) < 1e-3,
+          "shift_d records far-side lateral translation in each point normal");
 }
 
 int main() {

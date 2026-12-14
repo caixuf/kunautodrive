@@ -399,15 +399,37 @@ double Route::project(FlowRoadNetwork& roads, double x, double y,
         if (hi > total_) hi = total_;
     }
 
-    /* 粗采样：~2m 间距扫窗口内 route 中心线，找最近点。 */
+    /* 投影打分：**纵向偏差为主** + 少量横向距离 tie-break。
+     *
+     * 旧实现纯欧氏最近点。route 各段中心线在车道数/参考线偏移不同的接缝处
+     * 是不连续的（高架 8 车道中心 y=250 接匝道 2 车道中心 y=199.66，横向
+     * 跳 ~10m；车道 7 中心在 y≈198）。自车在 lane7 行驶时离本段中心线
+     * 12.25m，反而离下一段中心线更近 → 纯欧氏会把 route_s 提前 10m 吸到
+     * 下一段、ref_path 起点跑到车前、behavior/planning 参考系在接缝来回
+     * 跳（道路连接处左右摇摆的根因）。
+     *
+     * 沿路径切线方向的投影 along=(ego-p)·t 在正确路段上约等于 0（横向
+     * 偏移不改变 it），对下一段的点则是 ±路段间距。score=along²+
+     * 0.05·dist² 让「正确纵向进度」压倒 12m 级横向车道偏移，同时保留
+     * 共线/平行段之间按最近距离决胜。 */
     const double COARSE_STEP = 2.0;
-    double best_d2 = 1e18, best_rs = -1.0;
-    for (double rs = lo; rs <= hi + 1e-6; rs += COARSE_STEP) {
+    const double LAT_WEIGHT = 0.05;
+    auto score_at = [&](double rs, bool& ok) {
+        ok = false;
         double px = 0.0, py = 0.0, ph = 0.0;
-        if (!sample_pose(roads, rs, px, py, ph)) continue;
-        double dx = px - x, dy = py - y;
-        double d2 = dx * dx + dy * dy;
-        if (d2 < best_d2) { best_d2 = d2; best_rs = rs; }
+        if (!sample_pose(roads, rs, px, py, ph)) return 1e30;
+        ok = true;
+        const double ex = x - px, ey = y - py;
+        const double txr = std::cos(ph), tyr = std::sin(ph);
+        const double along = ex * txr + ey * tyr;
+        const double d2 = ex * ex + ey * ey;
+        return along * along + LAT_WEIGHT * d2;
+    };
+    double best_score = 1e30, best_rs = -1.0;
+    for (double rs = lo; rs <= hi + 1e-6; rs += COARSE_STEP) {
+        bool ok = false;
+        const double sc = score_at(rs, ok);
+        if (ok && sc < best_score) { best_score = sc; best_rs = rs; }
         if (rs >= hi) break;  /* 浮点循环边界 */
     }
     if (best_rs < 0.0) return -1.0;
@@ -418,11 +440,9 @@ double Route::project(FlowRoadNetwork& roads, double x, double y,
     if (fine_lo < lo) fine_lo = lo;
     if (fine_hi > hi) fine_hi = hi;
     for (double rs = fine_lo; rs <= fine_hi + 1e-6; rs += 0.25) {
-        double px = 0.0, py = 0.0, ph = 0.0;
-        if (!sample_pose(roads, rs, px, py, ph)) continue;
-        double dx = px - x, dy = py - y;
-        double d2 = dx * dx + dy * dy;
-        if (d2 < best_d2) { best_d2 = d2; best_rs = rs; }
+        bool ok = false;
+        const double sc = score_at(rs, ok);
+        if (ok && sc < best_score) { best_score = sc; best_rs = rs; }
         if (rs >= fine_hi) break;
     }
     return best_rs;

@@ -39,10 +39,19 @@ inline bool beside_accel_join(double gap_m, double heading_delta_rad, double alo
 inline bool align_ref_path_step(double* x, double* y, int n,
                                 double ego_x, double ego_y,
                                 bool taper_far_side = false,
-                                bool force_far_side = false) {
+                                bool force_far_side = false,
+                                double* out_shift_d = nullptr) {
+    if (out_shift_d) {
+        for (int i = 0; i < n; ++i) out_shift_d[i] = 0.0;
+    }
     if (!x || !y || n < 4) return false;
     int jump_k = -1;
-    for (int k = 1; k + 2 < n; ++k) {
+    /* k 从 0 扫到最后一条边：参考路径是「从自车当前 route_s 向前采样」，
+     * 接缝会随车前进从中间一路滑到 index 0↔1；旧循环从 k=1 开始且要求
+     * k+2<n，车一到缝前就检测不到 jump → align 静默失效 → 原始 12m
+     * 台阶重新出现，规划/行为在接缝处左右摇摆。首/尾边缺一侧邻段时
+     * 只做另一侧（或免检）连续性判定。 */
+    for (int k = 0; k + 1 < n; ++k) {
         const double dx = x[k + 1] - x[k];
         const double dy = y[k + 1] - y[k];
         const double gap = std::hypot(dx, dy);
@@ -51,9 +60,19 @@ inline bool align_ref_path_step(double* x, double* y, int n,
          * entire return route sideways (observed: office park-out shifted
          * the westbound route 6.5m south, ego wedged at the viaduct edge). */
         if (gap <= 9.0 || gap >= 24.0) continue;
-        const double h0 = std::atan2(y[k] - y[k - 1], x[k] - x[k - 1]);
-        const double h1 = std::atan2(y[k + 2] - y[k + 1], x[k + 2] - x[k + 1]);
-        if (heading_delta_abs(h0, h1) < 0.55) {
+        bool have_before = false, have_after = false;
+        double h0 = 0.0, h1 = 0.0;
+        if (k >= 1) {
+            h0 = std::atan2(y[k] - y[k - 1], x[k] - x[k - 1]);
+            have_before = true;
+        }
+        if (k + 2 < n) {
+            h1 = std::atan2(y[k + 2] - y[k + 1], x[k + 2] - x[k + 1]);
+            have_after = true;
+        }
+        const bool smooth = (!have_before || !have_after) ||
+                            heading_delta_abs(h0, h1) < 0.55;
+        if (smooth) {
             jump_k = k;
             break;
         }
@@ -66,7 +85,12 @@ inline bool align_ref_path_step(double* x, double* y, int n,
 
     const double shift_x = x[jump_k + 1] - x[jump_k];
     const double shift_y = y[jump_k + 1] - y[jump_k];
-    if (force_far_side || along <= 0.0) {
+    /* 接缝在 index 0↔1 时点 0 就是本车前方采样起点，ego 通常略在其后/前；
+     * 用 along 符号判侧会把「刚过头一点」误判成已在接缝之后而平移近侧
+     * （近侧只剩 index0 一个点 → 参考线拱起 12m）。jump_k==0 恒按远侧
+     * （未来路段）对齐。 */
+    const bool shift_far = force_far_side || jump_k == 0 || along <= 0.0;
+    if (shift_far) {
         for (int i = jump_k + 1; i < n; ++i) {
             x[i] -= shift_x;
             y[i] -= shift_y;
@@ -89,6 +113,39 @@ inline bool align_ref_path_step(double* x, double* y, int n,
         for (int i = 0; i <= jump_k; ++i) {
             x[i] += shift_x;
             y[i] += shift_y;
+        }
+    }
+    /* 记录每个点经历的平移在所在点参考线**左法向**上的分量（d 坐标）。
+     * 平移后该点不再是原路段参考中心线，但 lane_topology 仍按原路段下发；
+     * planning 计算车道中心时须用 `lane_center_d - shift_d` 把偏移折回
+     * 平移后的坐标系，否则会把 8 车道中心误当车道 7 中心再叠一次 -12.25。 */
+    if (out_shift_d) {
+        const bool far_shifted = shift_far;
+        for (int i = 0; i < n; ++i) {
+            double dx = 0.0, dy = 0.0;
+            if (far_shifted) {
+                if (i > jump_k) {
+                    double scale = 1.0;
+                    if (taper_far_side && !force_far_side) {
+                        const int t = i - (jump_k + 1);
+                        scale = (t >= 1 && t <= 8) ? (1.0 - (double)t / 8.0) : (t == 0 ? 1.0 : 0.0);
+                    }
+                    dx = -shift_x * scale;
+                    dy = -shift_y * scale;
+                }
+            } else if (i <= jump_k) {
+                dx = shift_x;
+                dy = shift_y;
+            }
+            if (dx == 0.0 && dy == 0.0) continue;
+            const int ip = (i > 0) ? i - 1 : i;
+            const int in = (i + 1 < n) ? i + 1 : i;
+            double tx = x[in] - x[ip], ty = y[in] - y[ip];
+            if (tx == 0.0 && ty == 0.0) { tx = 1.0; }
+            const double len = std::sqrt(tx * tx + ty * ty);
+            if (len < 1e-9) continue;
+            const double nx = -ty / len, ny = tx / len;
+            out_shift_d[i] = dx * nx + dy * ny;
         }
     }
     return true;

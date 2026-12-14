@@ -1706,7 +1706,14 @@ static void compute_lane_match(double x, double y, double z, double ego_heading,
                                double* out_lane_width,
                                uint64_t* out_left_lanelet_id,
                                uint64_t* out_right_lanelet_id,
-                               uint32_t* out_flags) {
+                               uint32_t* out_flags,
+                               /* 权威匹配帧（route override + 迟滞之后）：
+                                * 与 llt_id/llt_offset 同一套 lanelet，供 planning
+                                * 判断 lane_match 与 ref_path 是否同一路段参考系 */
+                               int* out_match_road_id,
+                               int* out_match_lane_id) {
+    if (out_match_road_id) *out_match_road_id = -1;
+    if (out_match_lane_id) *out_match_lane_id = 0;
     flowsim::FrenetPos fp;
     const bool ok = g.roads_loaded && g.roads.world_to_frenet(x, y, fp, z);
     if (!ok || fp.road_id < 0) {
@@ -1791,6 +1798,8 @@ static void compute_lane_match(double x, double y, double z, double ego_heading,
     *out_llt_offset = lane_off;
     *out_heading_err = err;
     *out_valid = 1;
+    if (out_match_road_id) *out_match_road_id = fp.road_id;
+    if (out_match_lane_id) *out_match_lane_id = lane_id;
 
     /* M3 字段 */
     /* curvature：±0.5m centerline 三点采样 → Menger 公式（退化返 0） */
@@ -1898,11 +1907,13 @@ static void publish_lane_match(void) {
     double curvature = 0.0, lane_width = 0.0;
     uint64_t left_lanelet_id = 0, right_lanelet_id = 0;
     uint32_t flags = 0U;
+    int match_road_id = -1, match_lane_id = 0;
     compute_lane_match(ego.x, ego.y, ego.z, ego.heading,
                        &llt_id, &llt_s, &llt_offset,
                        &llt_heading_err_rad, &valid,
                        &curvature, &lane_width,
-                       &left_lanelet_id, &right_lanelet_id, &flags);
+                       &left_lanelet_id, &right_lanelet_id, &flags,
+                       &match_road_id, &match_lane_id);
     cJSON_AddNumberToObject(j, "llt_id", (double)llt_id);
     cJSON_AddNumberToObject(j, "llt_s", llt_s);
     cJSON_AddNumberToObject(j, "llt_offset", llt_offset);
@@ -1914,6 +1925,12 @@ static void publish_lane_match(void) {
     cJSON_AddNumberToObject(j, "left_lanelet_id", (double)left_lanelet_id);
     cJSON_AddNumberToObject(j, "right_lanelet_id", (double)right_lanelet_id);
     cJSON_AddNumberToObject(j, "flags", (double)flags);
+    /* 额外字段（schema 允许 forward-compat 扩展）：llt_id/llt_offset 实际所属
+     * 的路段/车道（route override + 迟滞之后）。顶层 road_id/lane_id 是
+     * world_to_frenet 原始最近路结果，二者在分叉/接缝可能不同；planning
+     * 必须拿这份和 ref_path 对账，否则会跨参考系混用 llt_offset 造成摇摆。 */
+    cJSON_AddNumberToObject(j, "match_road_id", (double)match_road_id);
+    cJSON_AddNumberToObject(j, "match_lane_id", (double)match_lane_id);
 
 
     char* s = cJSON_PrintUnformatted(j);
@@ -2080,7 +2097,12 @@ static void publish_ref_path(void) {
                     const std::vector<int> ids = g.roads.drivable_lane_ids(pt_rid, pt_sl);
                     ow = planning_coord::infer_oneway_from_lane_ids(
                              ids.data(), (int)ids.size(), false) ? 1 : 0;
-                    lw = g.roads.lane_width(pt_rid, 0, pt_sl);
+                    /* lane 0 是 OpenDRIVE 参考线（非可行驶车道），RM_GetLaneWidth
+                     * 对它返回 0 → 下游 per-point 拓扑校验 lane_width>1 全失败，
+                     * behavior 的逐点车道模型永远不生效。用首条可行驶车道 id 查询，
+                     * 失败时回退标准 3.5m。 */
+                    lw = g.roads.lane_width(pt_rid, ids.empty() ? 0 : ids.front(), pt_sl);
+                    if (!(lw > 0.5)) lw = 3.5;
                     if (cache_n < (int)(sizeof(cache) / sizeof(cache[0]))) {
                         cache[cache_n++] = {pt_rid, lc, ow, lw};
                     }
