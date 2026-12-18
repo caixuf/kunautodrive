@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -48,6 +49,55 @@ def load_metrics(artifact_dir: Path) -> dict | None:
         return json.loads(metrics_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return {"_error": "invalid metrics.json"}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_copy_verified(source: Path, dest: Path, expected_sha256: str) -> str:
+    """原子复制并验哈希：tmp(mkstemp 同目录)+fsync+rename+fsync(目录)，
+    落盘后复算 dest 哈希与期望一致才算成功。失败抛 OSError/ValueError，
+    dest 保持原样（rename 前中止）或明确报错（rename 后校验失败）。"""
+    import tempfile
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".tmp", dir=str(dest.parent))
+    tmp = Path(tmp_name)
+    try:
+        h = hashlib.sha256()
+        with os.fdopen(fd, "wb") as out, source.open("rb") as inp:
+            for chunk in iter(lambda: inp.read(65536), b""):
+                h.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        actual = h.hexdigest()
+        if actual != expected_sha256:
+            raise ValueError(
+                f"content hash mismatch: {source} sha256={actual} "
+                f"!= expected {expected_sha256} (evaluated file was swapped?)"
+            )
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+        dir_fd = os.open(str(dest.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    landed = sha256_file(dest)
+    if landed != expected_sha256:
+        raise ValueError(
+            f"landed file hash mismatch: {dest} sha256={landed} "
+            f"!= expected {expected_sha256}"
+        )
+    return landed
 
 
 def iter_artifacts(models_dir: Path) -> list[tuple[Path, dict]]:
@@ -267,17 +317,30 @@ def cmd_promote(args: argparse.Namespace) -> int:
             "to refresh shadow_eval.json, or use --force to override (not recommended)."
         )
 
-    runtime_model.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, runtime_model)
+    # 内容哈希绑定：门禁判的是评估时那份文件，落盘的必须是同一份。
+    # gate 前算哈希、复制时边拷边验、落盘后复算，评估后换文件在此被拒。
+    source_sha256 = sha256_file(source)
+    try:
+        atomic_copy_verified(source, runtime_model, source_sha256)
+    except (OSError, ValueError) as e:
+        print(f"error: promote copy failed: {e}", file=sys.stderr)
+        return 1
     # ONNX 外置权重：torch.onnx.export 可能把权重写 model.onnx.data
     #（实测 23→64→32 模型 14KB 权重外置）。不拷则 runtime 加载报
     # "External data path does not exist"。文件名保持 .onnx.data 后缀。
     if source.suffix == ".onnx":
         data_src = source.with_suffix(".onnx.data")
         if data_src.exists():
-            shutil.copyfile(data_src, runtime_model.with_suffix(".onnx.data"))
+            try:
+                atomic_copy_verified(
+                    data_src, runtime_model.with_suffix(".onnx.data"),
+                    sha256_file(data_src))
+            except (OSError, ValueError) as e:
+                print(f"error: promote .onnx.data copy failed: {e}",
+                      file=sys.stderr)
+                return 1
             print(f"promoted {data_src} -> {runtime_model.with_suffix('.onnx.data')}")
-    print(f"promoted {source} -> {runtime_model}")
+    print(f"promoted {source} -> {runtime_model} sha256={source_sha256}")
     return 0
 
 
@@ -328,6 +391,25 @@ def promote_gate(artifact_dir: Path, force: bool = False) -> list[str]:
                 errors.append(
                     f"影子评估 evaluator 结果 = {shadow.get('evaluator_result')!r} (要求 PASS)"
                 )
+            # 内容哈希绑定：评估结论只对评估时那份模型文件有效。
+            # 缺哈希 = 无法判定评估的是不是当前文件，按 require 拒绝；
+            # 哈希不符 = 评估后换过文件，拒绝。--force 可覆盖并留痕。
+            eval_sha = shadow.get("model_sha256")
+            if not eval_sha:
+                errors.append(
+                    "shadow_eval.json 缺 model_sha256 — 评估未绑模型内容，"
+                    "无法确认评估对象即当前文件。重新跑 learning_loop 影子评估"
+                )
+            else:
+                manifest0 = load_manifest(artifact_dir)
+                model_file0 = model_file_for_artifact(artifact_dir, manifest0)
+                if not model_file0.exists():
+                    errors.append(f"模型文件不存在: {model_file0}")
+                elif sha256_file(model_file0) != eval_sha:
+                    errors.append(
+                        "模型内容与影子评估不一致 (sha256 mismatch) — "
+                        "评估后文件被替换，重新评估"
+                    )
             if not shadow.get("shadow_gate_supported", True):
                 # direct_control 模型：shadow_speed_mae 物理无意义，本次放过；
                 # 闭环门禁（下方）独立判定，不依赖本字段。
@@ -631,15 +713,79 @@ def cmd_train_status(args: argparse.Namespace) -> int:
 #  OTA 子命令 (Stage 4: model_ota_node 交互)
 # ─────────────────────────────────────────────────────────────
 
-OTA_CMD_FILE    = Path("/tmp/flow_ota_cmd.json")
-OTA_STATUS_FILE = Path("/tmp/flow_ota_status.json")
+# 可用环境变量指向非默认实例（多实例/测试隔离）；节点侧对应 params
+# cmd_file/status_file。默认仍是 /tmp 固定路径。
+OTA_CMD_FILE    = Path(os.environ.get("FLOW_OTA_CMD_FILE",
+                                      "/tmp/flow_ota_cmd.json"))
+OTA_STATUS_FILE = Path(os.environ.get("FLOW_OTA_STATUS_FILE",
+                                      "/tmp/flow_ota_status.json"))
 
 
-def _ota_write_cmd(cmd_json: str) -> None:
-    """将 OTA 命令写入命令文件，model_ota_node 会在下一个轮询周期处理。"""
-    OTA_CMD_FILE.write_text(cmd_json + "\n", encoding="utf-8")
-    print(f"OTA command written to {OTA_CMD_FILE}")
-    print("model_ota_node will process it within poll_interval_ms (default 500 ms)")
+def _ota_write_cmd(payload: dict) -> int:
+    """原子写 OTA 命令（mkstemp+rename，JSON 序列化防引号注入），带 seq
+    供 ack 对账。返回 seq。写完不等于执行成功——调用方须等 ack。"""
+    import tempfile
+    seq = int(time.time() * 1000)
+    payload = {**payload, "seq": seq}
+    fd, tmp_name = tempfile.mkstemp(prefix="flow_ota_cmd.",
+                             dir=str(OTA_CMD_FILE.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, OTA_CMD_FILE)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    print(f"OTA command queued -> {OTA_CMD_FILE} seq={seq}")
+    return seq
+
+
+def _ota_wait_ack(seq: int, timeout_s: float, expect_prefix: str) -> int:
+    """等 model_ota_node 在 status 文件确认本 seq 的执行结果。
+    成功（last_cmd_seq==seq 且 last_result 以 expect_prefix 开头）返回 0；
+    节点报错/超时返回 1——命令写出去不算成功，不假成功。"""
+    deadline = time.time() + timeout_s
+    last_seen = None
+    while time.time() < deadline:
+        try:
+            status = json.loads(OTA_STATUS_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            status = None
+        if isinstance(status, dict):
+            last_seen = status
+            if int(status.get("last_cmd_seq", 0)) == seq:
+                result = str(status.get("last_result", ""))
+                if result.startswith(expect_prefix):
+                    print(f"OTA ack ok: {result} "
+                          f"current={status.get('current_id')} "
+                          f"reload_count={status.get('reload_count')}")
+                    return 0
+                print(f"error: OTA command failed: "
+                      f"last_result={result!r} "
+                      f"last_error={status.get('last_error')!r}",
+                      file=sys.stderr)
+                return 1
+        time.sleep(0.1)
+    print(f"error: OTA ack timeout after {timeout_s:.0f}s (seq={seq}); "
+          f"model_ota_node may not be running or rejected the command. "
+          f"last status: {last_seen}", file=sys.stderr)
+    return 1
+
+
+def _ota_dispatch(payload: dict, args: argparse.Namespace,
+                  expect_prefix: str) -> int:
+    seq = _ota_write_cmd(payload)
+    if getattr(args, "no_wait", False):
+        print("WARNING: --no-wait: command queued but UNCONFIRMED; "
+              "check `modelctl ota status` for last_result/last_error",
+              file=sys.stderr)
+        return 0
+    return _ota_wait_ack(seq, float(getattr(args, "wait_timeout", 10.0)),
+                         expect_prefix)
 
 
 def cmd_ota_push(args: argparse.Namespace) -> int:
@@ -649,6 +795,7 @@ def cmd_ota_push(args: argparse.Namespace) -> int:
     完全不问 promote_gate，等于影子评估/闭环门禁可以被 `ota push` 绕过。
     现在默认要求 path 所在目录是可验证 artifact（有 manifest.json）且
     promote_gate 放行；`--force` 保留人工逃生口（会打印被覆盖的原因）。
+    命令带内容 sha256，节点激活时验哈希；默认等节点 ack 才报成功。
     """
     path = Path(args.path)
     if not path.exists():
@@ -672,31 +819,37 @@ def cmd_ota_push(args: argparse.Namespace) -> int:
             return 1
 
     version_id = args.id or path.stem
-    cmd = f'{{"cmd":"load","id":"{version_id}","path":"{path}"}}'
-    _ota_write_cmd(cmd)
-    return 0
+    # 绝对路径：节点 cwd 与 modelctl cwd 可能不同，相对路径会指错文件；
+    # 节点侧另有 model_root 收紧校验。
+    payload = {
+        "cmd": "load",
+        "id": version_id,
+        "path": str(path.resolve()),
+        "sha256": sha256_file(path),
+    }
+    return _ota_dispatch(payload, args, f"activated:{version_id}")
 
 
 def cmd_ota_rollback(args: argparse.Namespace) -> int:
-    """回滚到上一个模型版本（通过 model_ota_node）。"""
-    del args  # no arguments needed
-    _ota_write_cmd('{"cmd":"rollback"}')
-    return 0
+    """回滚到上一个模型版本（通过 model_ota_node），等 ack。"""
+    return _ota_dispatch({"cmd": "rollback"}, args, "rollback:")
 
 
 def cmd_ota_ab_test(args: argparse.Namespace) -> int:
-    """开启或关闭 A-B 测试模式（通过 model_ota_node）。"""
+    """开启或关闭 A-B 测试模式（通过 model_ota_node），等 ack。"""
     enable = not args.disable
-    cmd_parts = [f'"cmd":"ab_test"', f'"enable":{str(enable).lower()}']
+    payload: dict = {"cmd": "ab_test", "enable": enable}
     if args.ratio is not None:
-        cmd_parts.append(f'"ratio":{args.ratio}')
+        if not (0.0 <= args.ratio <= 1.0):
+            print(f"error: ratio {args.ratio} outside [0,1]", file=sys.stderr)
+            return 1
+        payload["ratio"] = args.ratio
     if args.model_b:
         mb = Path(args.model_b)
         if not mb.exists():
             raise SystemExit(f"error: model_b file not found: {mb}")
-        cmd_parts.append(f'"model_b_path":"{mb}"')
-    _ota_write_cmd("{" + ",".join(cmd_parts) + "}")
-    return 0
+        payload["model_b_path"] = str(mb.resolve())
+    return _ota_dispatch(payload, args, "ab_test:")
 
 
 def cmd_ota_status(args: argparse.Namespace) -> int:
@@ -784,9 +937,16 @@ def main() -> int:
     ota_push.add_argument("--id", default=None, help="Version ID (defaults to filename stem)")
     ota_push.add_argument("--force", action="store_true",
                           help="Skip promote gate (manual override, prints every bypassed reason)")
+    ota_push.add_argument("--no-wait", action="store_true",
+                          help="queue only, do not wait for node ack (UNCONFIRMED)")
+    ota_push.add_argument("--wait-timeout", type=float, default=10.0,
+                          help="seconds to wait for node ack (default 10)")
     ota_push.set_defaults(func=cmd_ota_push)
 
     ota_rollback = ota_cmds.add_parser("rollback", help="Rollback to the previous model version")
+    ota_rollback.add_argument("--no-wait", action="store_true",
+                              help="queue only, do not wait for node ack (UNCONFIRMED)")
+    ota_rollback.add_argument("--wait-timeout", type=float, default=10.0)
     ota_rollback.set_defaults(func=cmd_ota_rollback)
 
     ota_ab = ota_cmds.add_parser("ab-test", help="Enable or disable A-B model comparison")
@@ -795,6 +955,9 @@ def main() -> int:
                         help="Fraction of inferences using model A (0.0–1.0, default 0.5)")
     ota_ab.add_argument("--model-b", dest="model_b", default=None,
                         help="Path to model B for comparison")
+    ota_ab.add_argument("--no-wait", action="store_true",
+                        help="queue only, do not wait for node ack (UNCONFIRMED)")
+    ota_ab.add_argument("--wait-timeout", type=float, default=10.0)
     ota_ab.set_defaults(func=cmd_ota_ab_test)
 
     ota_status = ota_cmds.add_parser("status", help="Show current OTA node status")

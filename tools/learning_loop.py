@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -181,12 +182,18 @@ def stage_shadow_eval(model_dir: Path, duration: int, run_dir: Path,
         log("shadow", f"sidecar 未生成（{TINY_SIDECAR}）——模型没加载成功？")
         result["shadow_speed_mae"] = None
 
-    # 写进 artifact，promote 门禁消费
+    # 写进 artifact，promote 门禁消费。model_sha256 绑评估对象内容：
+    # promote/ota 时文件哈希不符即拒绝，评估后换文件放行不了（⑯ H3）。
+    h = hashlib.sha256()
+    with model_file.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
     shadow_eval = {
         "schema": "flowengine.shadow_eval.v1",
         "created_unix_ms": int(time.time() * 1000),
         "eval_duration_s": duration,
         "scenario": scenario or "default",
+        "model_sha256": h.hexdigest(),
         **result,
     }
     (model_dir / "shadow_eval.json").write_text(

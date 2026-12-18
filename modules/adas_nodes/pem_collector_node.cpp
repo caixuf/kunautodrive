@@ -83,6 +83,8 @@ struct Collector {
     uint64_t reported_dropped_events = 0;
     uint64_t reported_dropped_inputs = 0;
     bool opened = false;
+    bool drain_failed = false;  /* drain 失败 health 降级，不只打日志 */
+    bool pem_path_is_default_temp = false;
     struct pem_collector_Wrapper* task_wrapper = nullptr;
 } g;
 
@@ -468,8 +470,12 @@ private:
                 g.reported_dropped_events = stats.dropped_events;
         }
         if (pem_runtime_drain(&g.runtime, write_runtime_record, nullptr,
-                              PEM_RUNTIME_EVENT_CAPACITY + PEM_RUNTIME_METRIC_CAPACITY) < 0)
+                              PEM_RUNTIME_EVENT_CAPACITY + PEM_RUNTIME_METRIC_CAPACITY) < 0) {
+            g.drain_failed = true;
             LOG_ERROR("pem_collector", "PEM runtime drain failed");
+        } else {
+            g.drain_failed = false;
+        }
     }
 };
 
@@ -499,6 +505,7 @@ static int pem_collector_init(MessageBus* bus, Transport* transport,
     uint32_t retain_segments = 96;
     uint64_t retain_bytes = 1024ULL * 1024 * 1024;
     flow_temp_path(g.pem_path, sizeof(g.pem_path), "kunautodrive_pem_business");
+    g.pem_path_is_default_temp = true;
 
     cJSON* params = params_json ? cJSON_Parse(params_json) : nullptr;
     if (params) {
@@ -524,8 +531,10 @@ static int pem_collector_init(MessageBus* bus, Transport* transport,
         if (cJSON_IsString(item) && item->valuestring)
             std::snprintf(g.region, sizeof(g.region), "%s", item->valuestring);
         item = cJSON_GetObjectItemCaseSensitive(params, "pem_log_path");
-        if (cJSON_IsString(item) && item->valuestring)
+        if (cJSON_IsString(item) && item->valuestring) {
             std::snprintf(g.pem_path, sizeof(g.pem_path), "%s", item->valuestring);
+            g.pem_path_is_default_temp = false;
+        }
     }
     const int topic_config_rc = topic_manager_configure(&g.topic_manager, params);
     if (params) cJSON_Delete(params);
@@ -552,6 +561,11 @@ static int pem_collector_init(MessageBus* bus, Transport* transport,
         return -1;
     }
     g.opened = true;
+    if (g.pem_path_is_default_temp)
+        LOG_WARN("pem_collector",
+                 "PEM stream defaults to temp path %s (tmpfs: lost on power "
+                 "loss); set pem_log_path to durable storage for EDR use",
+                 g.pem_path);
     transport_advertise(transport, "perf_diag", 0u);
     for (uint32_t i = 0; i < g.topic_manager.count; ++i) {
         transport_subscribe(transport, g.topic_manager.configs[i].topic,
@@ -593,13 +607,27 @@ static void pem_collector_cleanup() {
     }
     s_plugin.taskbase = nullptr;
     if (g.opened) {
+        /* 停机最终 drain：旧实现直接 close，池里至多 64 事件+128 metric+
+         * 96 输入正常停机静默丢失。先处理残留输入再 drain 落盘，
+         * 失败明确报错（health 已无机会上报，日志是最后证据）。 */
+        process_runtime_inputs();
+        const int drained = pem_runtime_drain(
+            &g.runtime, write_runtime_record, nullptr,
+            PEM_RUNTIME_EVENT_CAPACITY + PEM_RUNTIME_METRIC_CAPACITY);
+        if (drained < 0)
+            LOG_ERROR("pem_collector",
+                      "final PEM drain failed at cleanup; queued records lost");
+        else
+            LOG_INFO("pem_collector", "final PEM drain wrote %d records", drained);
         pem_log_close(&g.log);
         g.opened = false;
     }
     pem_runtime_destroy(&g.runtime);
 }
 
-static int pem_collector_health() { return g.opened ? 0 : -1; }
+static int pem_collector_health() {
+    return (g.opened && !g.drain_failed) ? 0 : -1;
+}
 
 NodePlugin s_plugin = {
     NODE_PLUGIN_API_VERSION,

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Behavior tests for the lightweight E2E training bridge tools."""
 
+import hashlib
 import json
 import importlib.util
 import subprocess
@@ -477,6 +478,8 @@ class E2ETrainingToolsTest(unittest.TestCase):
                         "shadow_steer_mae": 0.03,
                         "shadow_ade_mean": 1.0,
                         "shadow_fde_mean": 1.8,
+                        "model_sha256": hashlib.sha256(
+                            b"artifact-model\n").hexdigest(),
                     }
                 )
                 + "\n",
@@ -567,6 +570,9 @@ class E2ETrainingToolsTest(unittest.TestCase):
                     "shadow_steer_mae": steer,
                     "shadow_ade_mean": ade,
                     "shadow_fde_mean": 1.8,
+                    # ⑯ 内容哈希绑定：评估结论绑模型文件内容
+                    "model_sha256": hashlib.sha256(
+                        b"artifact-model\n").hexdigest(),
                 }
             )
             + "\n",
@@ -679,6 +685,9 @@ class E2ETrainingToolsTest(unittest.TestCase):
                     "eval_duration_s": 30,
                     "scenario": "default",
                     "evaluator_result": "PASS",
+                    # learning_loop.stage_shadow_eval 现写 model_sha256 绑内容
+                    "model_sha256": hashlib.sha256(
+                        (artifact / "model.txt").read_bytes()).hexdigest(),
                     **summary,
                 }) + "\n",
                 encoding="utf-8",
@@ -715,7 +724,7 @@ class E2ETrainingToolsTest(unittest.TestCase):
             # 1b) 人工 --force 逃生口：放行，但必须把"绕过了什么"打到 stderr
             forced = subprocess.run(
                 [sys.executable, str(ROOT / "tools/modelctl.py"), "ota", "push",
-                 str(unverified / "model.txt"), "--force"],
+                 str(unverified / "model.txt"), "--force", "--no-wait"],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
@@ -727,7 +736,7 @@ class E2ETrainingToolsTest(unittest.TestCase):
             artifact = self._write_promotable_artifact(work)
             accepted = subprocess.run(
                 [sys.executable, str(ROOT / "tools/modelctl.py"), "ota", "push",
-                 str(artifact / "model.txt"), "--id", "tiny_v001"],
+                 str(artifact / "model.txt"), "--id", "tiny_v001", "--no-wait"],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
