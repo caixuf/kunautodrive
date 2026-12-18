@@ -157,6 +157,56 @@ static void test_open_and_write_contract(void) {
     close(master);
     PASS();
 }
+
+static void test_large_line_and_mixed_read(void) {
+    TEST("5000-char line with 8192 buf; discarding+serial_read mix");
+    int master; SerialPort* sp;
+    ASSERT(open_pty_pair(&master, &sp) == 0, "pty open");
+    /* 旧隐藏 4096 上限：bufsize=8192 的 5000 字符行仍 -2；
+     * 现 pending 动态扩容，整行交付 */
+    static char big[8192];
+    static char wire[5016];
+    memset(wire, 'a', 5000);
+    wire[5000] = '\n';
+    ssize_t off = 0;
+    while (off < 5001) {
+        ssize_t w = write(master, wire + off, (size_t)(5001 - off));
+        ASSERT(w > 0, "write big line");
+        off += w;
+    }
+    int n = serial_read_line(sp, big, sizeof(big), 2000);
+    ASSERT(n == 5001 && big[0] == 'a' && big[4999] == 'a' &&
+           big[5000] == '\n',
+           "5000-char line delivered, n=%d", n);
+
+    /* discarding 混用闭环：无换行超长行进 discarding 后
+     * serial_read 读走行尾，下一条完整行不得被误丢 */
+    char small[16];
+    const char* partial = "0123456789012345678901234567890123456789";
+    ASSERT(write(master, partial, strlen(partial)) ==
+           (ssize_t)strlen(partial), "write partial long");
+    errno = 0;
+    n = serial_read_line(sp, small, sizeof(small), 1000);
+    ASSERT(n == -2 && errno == EMSGSIZE, "overlong -2, n=%d", n);
+    ASSERT(write(master, "rest\n", 5) == 5, "write tail");
+    char raw[64] = {0};
+    int total = 0;
+    for (int i = 0; i < 10 && total < 5; i++) {
+        int r = serial_read(sp, raw + total, sizeof(raw) - 1 - (size_t)total,
+                            200);
+        if (r > 0) total += r;
+        if (total > 0 && raw[total - 1] == '\n') break;
+    }
+    ASSERT(total == 5 && strcmp(raw, "rest\n") == 0,
+           "serial_read consumed overlong tail, total=%d raw=%s", total, raw);
+    ASSERT(write(master, "NEXT\n", 5) == 5, "write NEXT");
+    n = serial_read_line(sp, small, sizeof(small), 1000);
+    ASSERT(n == 5 && strcmp(small, "NEXT\n") == 0,
+           "line after mixed read not discarded, n=%d buf=%s", n, small);
+    serial_close(sp);
+    close(master);
+    PASS();
+}
 #endif /* __linux__ */
 
 int main(void) {
@@ -167,6 +217,7 @@ int main(void) {
     test_two_lines_and_pending_drain();
     test_trickle_deadline();
     test_open_and_write_contract();
+    test_large_line_and_mixed_read();
 #else
     printf("  SKIP (non-Linux stub)\n");
 #endif

@@ -1100,6 +1100,13 @@ add_executable(test_serial_port tests/test_serial_port.c)
 target_link_libraries(test_serial_port flowengine_core)
 add_test(NAME serial_port_tests COMMAND test_serial_port)
 set_tests_properties(serial_port_tests PROPERTIES TIMEOUT 10)
+# frenet_bridge 第一刀负例（入参校验/障碍上限/陈旧状态 fail-closed；CMake 属 ⑰ 文件面合并对齐）
+if(FLOWENGINE_HAVE_EIGEN)
+add_executable(test_frenet_bridge tests/test_frenet_bridge.cpp)
+target_link_libraries(test_frenet_bridge frenet_bridge m)
+add_test(NAME frenet_bridge_tests COMMAND test_frenet_bridge)
+set_tests_properties(frenet_bridge_tests PROPERTIES TIMEOUT 30)
+endif()
 # D3-2: traffic_density scenario 契约单测
 add_executable(test_traffic_density_scenario tests/test_traffic_density_scenario.c)
 target_link_libraries(test_traffic_density_scenario flowengine_core)

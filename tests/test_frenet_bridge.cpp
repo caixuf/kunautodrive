@@ -1,0 +1,179 @@
+/**
+ * test_frenet_bridge.cpp — frenet_bridge 第一刀负例（⑮）
+ * 入参校验、障碍上限不静默截断、无效 set 不留陈旧状态、
+ * 正常参考线规划可用。仅 Eigen 在场时注册（CMake 守卫）。
+ */
+#include "frenet_bridge.h"
+
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+static int g_passed = 0, g_failed = 0;
+#define TEST(name) printf("[TEST] %s\n", name)
+#define ASSERT(cond, ...) do { \
+    if (!(cond)) { printf("  FAIL %s:%d: ", __FILE__, __LINE__); \
+        printf(__VA_ARGS__); printf("\n"); g_failed++; return; } \
+} while (0)
+#define PASS() do { g_passed++; printf("  PASS\n"); } while (0)
+
+static void make_straight_ref(std::vector<double>& wx,
+                              std::vector<double>& wy) {
+    wx.clear(); wy.clear();
+    for (int i = 0; i <= 20; i++) {
+        wx.push_back(i * 5.0);
+        wy.push_back(0.0);
+    }
+}
+
+static void test_create_validation(void) {
+    TEST("frenet_create rejects invalid limits");
+    ASSERT(frenet_create(NAN, 4.0) == nullptr, "NaN max_speed");
+    ASSERT(frenet_create(20.0, NAN) == nullptr, "NaN max_accel");
+    ASSERT(frenet_create(0.0, 4.0) == nullptr, "zero max_speed");
+    ASSERT(frenet_create(-5.0, 4.0) == nullptr, "negative max_speed");
+    ASSERT(frenet_create(20.0, -1.0) == nullptr, "negative max_accel");
+    ASSERT(frenet_create(1e308, 4.0) == nullptr, "huge max_speed");
+    FrenetHandle* fh = frenet_create(20.0, 4.0);
+    ASSERT(fh != nullptr, "valid create");
+    frenet_destroy(fh);
+    frenet_destroy(nullptr);  /* NULL-safe */
+    PASS();
+}
+
+static void test_reference_path_validation(void) {
+    TEST("reference path validation, no stale path");
+    FrenetHandle* fh = frenet_create(20.0, 4.0);
+    ASSERT(fh != nullptr, "create");
+    std::vector<double> wx, wy;
+    make_straight_ref(wx, wy);
+    double s[50], d[50], spd[50];
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 50) == 0,
+           "plan before path set fails");
+    ASSERT(frenet_set_reference_path(fh, wx.data(), wy.data(),
+                                     (int)wx.size()) == 0,
+           "valid path accepted");
+    int n = frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 50);
+    ASSERT(n >= 3, "straight plan ok, n=%d", n);
+    for (int i = 0; i < n; i++)
+        ASSERT(std::isfinite(s[i]) && std::isfinite(d[i]) &&
+               std::isfinite(spd[i]) && spd[i] >= 0,
+               "output point %d finite", i);
+    /* 无效 set 不留陈旧路径：旧实现 n<3 静默保留旧路径照常规划 */
+    ASSERT(frenet_set_reference_path(fh, wx.data(), wy.data(), 2) == -1,
+           "n<3 rejected");
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 50) == 0,
+           "plan after invalid set fails closed, no stale path");
+    ASSERT(frenet_set_reference_path(fh, nullptr, wy.data(), 10) == -1,
+           "NULL wx rejected, no crash");
+    std::vector<double> bad = wx;
+    bad[3] = NAN;
+    ASSERT(frenet_set_reference_path(fh, bad.data(), wy.data(),
+                                     (int)bad.size()) == -1,
+           "NaN waypoint rejected");
+    std::vector<double> dup = wx;
+    dup[4] = dup[3];
+    std::vector<double> dupy = wy;
+    ASSERT(frenet_set_reference_path(fh, dup.data(), dupy.data(),
+                                     (int)dup.size()) == -1,
+           "duplicate consecutive point rejected");
+    /* 恢复合法路径后仍可用 */
+    ASSERT(frenet_set_reference_path(fh, wx.data(), wy.data(),
+                                     (int)wx.size()) == 0,
+           "valid path restored");
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 50) >= 3,
+           "plan usable after recovery");
+    frenet_destroy(fh);
+    PASS();
+}
+
+static void test_obstacle_validation(void) {
+    TEST("obstacle validation, no silent truncation past 32");
+    FrenetHandle* fh = frenet_create(20.0, 4.0);
+    ASSERT(fh != nullptr, "create");
+    std::vector<double> wx, wy;
+    make_straight_ref(wx, wy);
+    ASSERT(frenet_set_reference_path(fh, wx.data(), wy.data(),
+                                     (int)wx.size()) == 0, "path");
+    double s[50], d[50], spd[50];
+
+    /* 40 个障碍（旧静默截到 32）：现全接受并规划 */
+    const int kN = 40;
+    std::vector<double> ox(kN), oy(kN), ow(kN, 1.0), ol(kN, 1.0);
+    for (int i = 0; i < kN; i++) {
+        ox[i] = 30.0 + i * 2.0;
+        oy[i] = (i % 2) ? 4.0 : -4.0;  /* 路侧，不挡中心 */
+    }
+    ASSERT(frenet_set_obstacles(fh, ox.data(), oy.data(), ow.data(),
+                                ol.data(), kN) == 0,
+           "40 obstacles accepted, not truncated");
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 50) >= 3,
+           "plan with 40 obstacles ok");
+
+    /* 超上限显式拒绝 + plan fail-closed（不留陈旧障碍集） */
+    const int kOver = FRENET_MAX_OBSTACLES + 1;
+    std::vector<double> bx(kOver, 50.0), by(kOver, 4.0),
+        bw(kOver, 1.0), bl(kOver, 1.0);
+    ASSERT(frenet_set_obstacles(fh, bx.data(), by.data(), bw.data(),
+                                bl.data(), kOver) == -1,
+           "over-cap obstacles rejected explicitly");
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 50) == 0,
+           "plan after invalid obstacle set fails closed");
+
+    /* 负宽度/NaN 位置/NULL 数组/负 n 全拒绝不崩 */
+    double one_x = 30, one_y = 0, neg_w = -1, one_l = 2;
+    ASSERT(frenet_set_obstacles(fh, &one_x, &one_y, &neg_w, &one_l, 1) == -1,
+           "negative width rejected");
+    double nan_x = NAN, one_w = 1;
+    ASSERT(frenet_set_obstacles(fh, &nan_x, &one_y, &one_w, &one_l, 1) == -1,
+           "NaN obstacle position rejected");
+    ASSERT(frenet_set_obstacles(fh, nullptr, &one_y, &one_w, &one_l, 1) == -1,
+           "NULL array with n>0 rejected");
+    ASSERT(frenet_set_obstacles(fh, &one_x, &one_y, &one_w, &one_l, -1) == -1,
+           "negative n rejected");
+    double vx = 1.0;
+    ASSERT(frenet_set_obstacles_v(fh, &one_x, &one_y, &one_w, &one_l,
+                                  &vx, nullptr, 1) == -1,
+           "exactly one velocity array NULL rejected");
+    /* 清空障碍恢复可用 */
+    ASSERT(frenet_set_obstacles(fh, nullptr, nullptr, nullptr,
+                                nullptr, 0) == 0,
+           "empty obstacle set accepted");
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 50) >= 3,
+           "plan usable after clearing obstacles");
+    frenet_destroy(fh);
+    PASS();
+}
+
+static void test_plan_input_validation(void) {
+    TEST("plan input validation");
+    FrenetHandle* fh = frenet_create(20.0, 4.0);
+    ASSERT(fh != nullptr, "create");
+    std::vector<double> wx, wy;
+    make_straight_ref(wx, wy);
+    ASSERT(frenet_set_reference_path(fh, wx.data(), wy.data(),
+                                     (int)wx.size()) == 0, "path");
+    double s[50], d[50], spd[50];
+    ASSERT(frenet_plan(fh, NAN, 0, 5, 8, s, d, spd, 50) == 0, "NaN ego_s");
+    ASSERT(frenet_plan(fh, 0, NAN, 5, 8, s, d, spd, 50) == 0, "NaN ego_d");
+    ASSERT(frenet_plan(fh, 0, 0, NAN, 8, s, d, spd, 50) == 0, "NaN ego_speed");
+    ASSERT(frenet_plan(fh, 0, 0, 5, NAN, s, d, spd, 50) == 0, "NaN target");
+    ASSERT(frenet_plan(fh, 0, 0, -1, 8, s, d, spd, 50) == 0, "negative speed");
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, nullptr, d, spd, 50) == 0, "NULL out_s");
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 0) == 0, "max_pts 0");
+    ASSERT(frenet_plan(nullptr, 0, 0, 5, 8, s, d, spd, 50) == 0, "NULL handle");
+    ASSERT(frenet_plan(fh, 0, 0, 5, 8, s, d, spd, 50) >= 3,
+           "valid plan still usable after rejections");
+    frenet_destroy(fh);
+    PASS();
+}
+
+int main(void) {
+    printf("=== frenet_bridge tests ===\n");
+    test_create_validation();
+    test_reference_path_validation();
+    test_obstacle_validation();
+    test_plan_input_validation();
+    printf("\n%d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}

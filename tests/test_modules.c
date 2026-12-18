@@ -1559,6 +1559,63 @@ static void test_nmea_freshness_and_strict_fields(void) {
     PASS();
 }
 
+static void test_nmea_timestamp_date_freshness(void) {
+    TEST("nmea timestamp date freshness: midnight rollback + RMC stop");
+    char line[192];
+    NmeaParser p;
+    GpsData g;
+    nmea_parser_init(&p);
+    /* 23:59:59 RMC 后 GGA 00:00:01：旧日期拼出回退 86398s 的
+     * 时间戳且 has_gnss_time 恒真；现失效为 0 不发布回退值 */
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,235959,A,4807.038,N,01131.000,E,022.4,084.4,230394,,"),
+        &g) == NMEA_OK && p.has_gnss_time && g.timestamp_us != 0,
+        "pre-midnight RMC timestamp valid");
+    uint64_t ts_before = g.timestamp_us;
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,000001,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"),
+        &g) == NMEA_OK && !p.has_gnss_time && g.timestamp_us == 0,
+        "cross-midnight GGA timestamp invalidated, not rolled back");
+    /* 后续 GGA 不得恢复旧日期时间戳（缓存日期已弃） */
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,000002,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"),
+        &g) == NMEA_OK && !p.has_gnss_time && g.timestamp_us == 0,
+        "stale date not resurrected by next GGA");
+    /* 新日期 RMC 恢复且时间戳单调前进（拒绝后仍可用） */
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,000003,A,4807.038,N,01131.000,E,022.4,084.4,240394,,"),
+        &g) == NMEA_OK && p.has_gnss_time &&
+        g.timestamp_us > ts_before,
+        "new-date RMC restores monotonic timestamp");
+
+    /* RMC 停发、GGA 续发：日期超过 3 条过期，timestamp 失效
+     * （旧实现连发 20 条 GGA 仍用冻结日期刷新 validity） */
+    nmea_parser_init(&p);
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,,"),
+        &g) == NMEA_OK && p.has_gnss_time, "baseline RMC");
+    for (int i = 0; i < 5; i++) {
+        char body[128];
+        snprintf(body, sizeof(body),
+                 "GPGGA,12352%d,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,",
+                 i);
+        ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line), body),
+               &g) == NMEA_OK, "GGA-only stream ok");
+    }
+    ASSERT(!p.has_gnss_time && g.timestamp_us == 0,
+           "timestamp expires when RMC stops, GGA continues");
+    /* RMC 日期回退（整天）同样失效，不发布 */
+    nmea_parser_init(&p);
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,240394,,"),
+        &g) == NMEA_OK && p.has_gnss_time, "day2 baseline");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123520,A,4807.038,N,01131.000,E,022.4,084.4,230394,,"),
+        &g) == NMEA_OK && !p.has_gnss_time && g.timestamp_us == 0,
+        "RMC date rollback invalidated");
+    PASS();
+}
+
 int main(void) {
     printf("\n╔══════════════════════════════════════════╗\n");
     printf("║  FlowEngine Unit Tests                    ║\n");
@@ -1654,6 +1711,7 @@ int main(void) {
     test_nmea_gga_reuses_rmc_date();
     test_nmea_strict_fail_closed();
     test_nmea_freshness_and_strict_fields();
+    test_nmea_timestamp_date_freshness();
 
     /* ── Summary ────────────────────────────── */
     printf("\n═══════════════════════════════════\n");

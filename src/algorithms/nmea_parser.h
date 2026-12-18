@@ -13,7 +13,8 @@
  *   nmea_parser_init(&p);
  *   GpsData gps;
  *   if (nmea_parse_line(&p, "$GPRMC,...*3F", &gps) == NMEA_OK) {
- *       // gps 已填充最新经纬度/速度/航向
+ *       // gps 为累积快照：失效字段以 NaN 显形（timestamp_us=0），
+ *       // 消费前须逐字段判有限/非零，不可整帧当全有效
  *   }
  *
  * 说明：
@@ -28,6 +29,11 @@
  *     为 0），不拿旧值冒充当前测量——GpsData 线上无 validity 字段，
  *     消费方须按 NaN/0 判无效（fusion 速度门与 EKF 入口门均拒绝
  *     非有限值）。NO_FIX 清除全部 validity 与坐标。
+ *   - timestamp 的日期分量同样有新鲜度：GGA 只复用 3 条已接受
+ *     语句内 RMC 刷新的日期；RMC 停发后日期过期、或 GGA 时分秒
+ *     跨午夜使组装时间戳回退时，timestamp 失效为 0（不拿旧日期
+ *     拼出回退近一天的时间戳），等下一条 RMC 刷新日期恢复。
+ *     时间戳单调不回退：候选值小于已发布最大值即失效。
  *   - 数值字段只认十进制数字串（无空白/加号/十六进制/科学计数）；
  *     RMC mode='N' 或 nav status='V' 按 NO_FIX；闰秒 ss=60 拒绝
  *     （该秒帧丢弃，下一帧恢复）。
@@ -80,6 +86,8 @@ typedef struct {
     uint32_t heading_seq;     /**< heading 最近刷新时的 ok_seq */
     uint32_t accuracy_seq;    /**< accuracy 最近刷新时的 ok_seq */
     uint32_t timestamp_seq;   /**< timestamp 最近刷新时的 ok_seq */
+    uint32_t date_seq;        /**< last_date 最近刷新时的 ok_seq */
+    uint64_t ts_high_water;   /**< 已发布 timestamp 最大值（防回退） */
 } NmeaParser;
 
 /* ── API ─────────────────────────────────────────────────────── */
@@ -111,7 +119,8 @@ uint8_t nmea_checksum(const char* sentence);
  */
 int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out);
 
-/** 返回当前累积的 GPS 数据快照（未解析成功过则为全 0）。 */
+/** 返回当前累积的 GPS 数据快照（未解析成功过则坐标/速度/航向/
+ *  精度为 NaN、timestamp_us=0，与字段失效哨兵同形）。 */
 const GpsData* nmea_parser_last(const NmeaParser* p);
 
 #ifdef __cplusplus

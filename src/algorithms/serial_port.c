@@ -20,6 +20,18 @@
  *   - serial_write 全写循环（旧单次 write 短写直接返回，
  *     调用方不查即丢尾字节）；未知波特率显式拒绝（旧静默
  *     降级 9600，配错波特率读到乱码还以为设备坏了）。
+ *
+ * 失败语义续（2026-12-18 ⑮下一轮，两席 8.9/8.9 一般项）：
+ *   - pending 动态扩容：旧固定 4096 是头文件契约外的隐藏
+ *     行长上限（bufsize=8192 的 5000 字符行仍 -2）；现按
+ *     bufsize 扩容、显式上限 SERIAL_MAX_LINE 写进头文件；
+ *   - discarding 与 serial_read 混用闭环：旧超长行丢弃中
+ *     改 serial_read 读走行尾后标志不清，下一条完整行被
+ *     read_line 整行误丢；现 serial_read 消费掉 '\n' 即
+ *     解除丢弃；
+ *   - serial_read timeout_ms<=0 阻塞与 read_line 同口径
+ *     写进头文件（旧只写「0 超时」，传 0 期望非阻塞会挂）；
+ *     非 Linux 桩未知波特率/空路径同返 EINVAL（旧 ENOSYS）。
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -38,13 +50,16 @@
 #include <sys/time.h>
 #include <time.h>
 
-#define SERIAL_PENDING_MAX 4096
+#define SERIAL_PENDING_INIT 4096
 
 struct SerialPort {
     int fd;
     /* 待拼行字节流：read 预读的后续行 + 超时保留的部分行。
-     * pending[rpos..rlen) 为有效区（偏移消费，不逐字节 memmove）。 */
-    char    pending[SERIAL_PENDING_MAX];
+     * pending[rpos..rlen) 为有效区（偏移消费，不逐字节 memmove）。
+     * 容量按 read_line 的 bufsize 动态扩容（上限
+     * SERIAL_MAX_LINE+1），无隐藏行长截断。 */
+    char*   pending;
+    size_t  pending_cap;
     size_t  rpos;
     size_t  rlen;
     /* 超长行丢弃中：消费到 '\n' 为止（跨调用保持） */
@@ -102,6 +117,21 @@ static int wait_readable(SerialPort* sp, int64_t deadline_ms) {
     }
 }
 
+/* pending 扩容到 need（压紧后 realloc）。0 成功、-1 ENOMEM。 */
+static int ensure_pending(SerialPort* sp, size_t need) {
+    if (sp->pending_cap >= need) return 0;
+    if (sp->rpos > 0) {
+        memmove(sp->pending, sp->pending + sp->rpos, sp->rlen - sp->rpos);
+        sp->rlen -= sp->rpos;
+        sp->rpos = 0;
+    }
+    char* grown = (char*)realloc(sp->pending, need);
+    if (!grown) { errno = ENOMEM; return -1; }
+    sp->pending = grown;
+    sp->pending_cap = need;
+    return 0;
+}
+
 /* 从 fd 读入 pending（先压紧）。返回 1 读到、0 超时、-1 错误/关闭。 */
 static int fill_pending(SerialPort* sp, int64_t deadline_ms) {
     if (sp->rpos > 0) {
@@ -109,11 +139,11 @@ static int fill_pending(SerialPort* sp, int64_t deadline_ms) {
         sp->rlen -= sp->rpos;
         sp->rpos = 0;
     }
-    if (sp->rlen >= sizeof(sp->pending)) return 1;  /* 已满，调用方处理 */
+    if (sp->rlen >= sp->pending_cap) return 1;  /* 已满，调用方处理 */
     int w = wait_readable(sp, deadline_ms);
     if (w <= 0) return w;
     ssize_t n = read(sp->fd, sp->pending + sp->rlen,
-                     sizeof(sp->pending) - sp->rlen);
+                     sp->pending_cap - sp->rlen);
     if (n < 0) {
         if (errno == EINTR || errno == EAGAIN) return 0;
         return -1;
@@ -121,6 +151,12 @@ static int fill_pending(SerialPort* sp, int64_t deadline_ms) {
     if (n == 0) { errno = EIO; return -1; }  /* 设备关闭 */
     sp->rlen += (size_t)n;
     return 1;
+}
+
+/* serial_read 消费字节后闭环 discarding：消费掉超长行行尾
+ * '\n' 即解除丢弃，后续 read_line 不误丢下一整行。 */
+static void note_consumed(SerialPort* sp, const void* buf, size_t n) {
+    if (sp->discarding && memchr(buf, '\n', n)) sp->discarding = 0;
 }
 #endif /* __linux__ */
 
@@ -174,10 +210,28 @@ SerialPort* serial_open(const char* dev, int baud) {
 
     SerialPort* sp = (SerialPort*)calloc(1, sizeof(SerialPort));
     if (!sp) { close(fd); errno = ENOMEM; return NULL; }
+    sp->pending = (char*)malloc(SERIAL_PENDING_INIT);
+    if (!sp->pending) {
+        free(sp);
+        close(fd);
+        errno = ENOMEM;
+        return NULL;
+    }
+    sp->pending_cap = SERIAL_PENDING_INIT;
     sp->fd = fd;
     return sp;
 #else
-    (void)dev; (void)baud;
+    /* 桩与 Linux 同口径先验参数：未知波特率/空路径 EINVAL，
+     * 合法参数才 ENOSYS（旧一律 ENOSYS，口径差一格） */
+    if (!dev || !dev[0]) { errno = EINVAL; return NULL; }
+    switch (baud) {
+        case 9600: case 19200: case 38400: case 57600:
+        case 115200: case 230400: case 460800: case 921600:
+            break;
+        default:
+            errno = EINVAL;
+            return NULL;
+    }
     errno = ENOSYS;
     return NULL;
 #endif
@@ -186,6 +240,12 @@ SerialPort* serial_open(const char* dev, int baud) {
 int serial_read_line(SerialPort* sp, char* buf, size_t bufsize, int timeout_ms) {
 #ifdef __linux__
     if (!sp || sp->fd < 0 || !buf || bufsize < 2) { errno = EINVAL; return -1; }
+    /* pending 扩容到能装下调用方期望的行（上限显式
+     * SERIAL_MAX_LINE+1，超限行 -2 丢弃，见头文件契约） */
+    size_t need = bufsize;
+    if (need > (size_t)SERIAL_MAX_LINE + 1) need = (size_t)SERIAL_MAX_LINE + 1;
+    if (need < SERIAL_PENDING_INIT) need = SERIAL_PENDING_INIT;
+    if (ensure_pending(sp, need) != 0) return -1;
     int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : -1;
 
     for (;;) {
@@ -205,7 +265,7 @@ int serial_read_line(SerialPort* sp, char* buf, size_t bufsize, int timeout_ms) 
             sp->rlen = 0;
         } else if (nl) {
             size_t line_len = (size_t)(nl - base) + 1;  /* 含 '\n' */
-            if (line_len >= bufsize) {
+            if (line_len >= bufsize || line_len > (size_t)SERIAL_MAX_LINE) {
                 /* 整行放不进调用方缓冲：显式 -2 并整行丢弃重同步，
                  * 不返回截断前缀冒充完整行 */
                 sp->rpos += line_len;
@@ -219,7 +279,7 @@ int serial_read_line(SerialPort* sp, char* buf, size_t bufsize, int timeout_ms) 
             if (sp->rpos >= sp->rlen) { sp->rpos = 0; sp->rlen = 0; }
             return (int)line_len;
         } else if (avail >= bufsize - 1 ||
-                   avail >= sizeof(sp->pending)) {
+                   avail > (size_t)SERIAL_MAX_LINE) {
             /* 无换行且已超调用方容量：这一行注定放不下，
              * 立即 -2 并进入丢弃重同步，不等行尾才报错 */
             sp->discarding = 1;
@@ -256,6 +316,7 @@ int serial_read(SerialPort* sp, void* buf, size_t bufsize, int timeout_ms) {
         memcpy(buf, sp->pending + sp->rpos, n);
         sp->rpos += n;
         if (sp->rpos >= sp->rlen) { sp->rpos = 0; sp->rlen = 0; }
+        note_consumed(sp, buf, n);
         return (int)n;
     }
     int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : -1;
@@ -271,6 +332,7 @@ int serial_read(SerialPort* sp, void* buf, size_t bufsize, int timeout_ms) {
             return -1;
         }
         if (n == 0) { errno = EIO; return -1; }
+        note_consumed(sp, buf, (size_t)n);
         return (int)n;
     }
 #else
@@ -321,6 +383,7 @@ void serial_close(SerialPort* sp) {
 #ifdef __linux__
     if (sp) {
         if (sp->fd >= 0) close(sp->fd);
+        free(sp->pending);
         free(sp);
     }
 #else

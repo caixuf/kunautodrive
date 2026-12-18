@@ -28,6 +28,13 @@
  *   - 尾部语义字段校验：GGA 海拔/geoid/单位/DGPS、RMC 磁偏角/
  *     mode/nav status，字段数超标准上限拒绝（旧任意垃圾尾字段 OK，
  *     mode='N' 数据无效照常发布）。
+ *
+ * 失败语义续（2026-12-18 ⑮下一轮，两席 8.9/8.9 一般项）：
+ *   - timestamp 日期分量新鲜度：旧 last_date 无年龄永不过期，
+ *     GGA 每帧用旧日期组时间戳并刷新 validity，RMC 停发后
+ *     日期冻结、跨午夜回退近一天且 has_gnss_time 恒真。现
+ *     日期与其它字段同享 3 条句序过期，组装候选小于已发布
+ *     最大值（回退）即失效并弃缓存日期，等 RMC 刷新恢复。
  */
 
 #include "nmea_parser.h"
@@ -272,6 +279,7 @@ static int nmea_no_fix(NmeaParser* p) {
     p->has_accuracy = false;
     p->has_gnss_time = false;
     nmea_sync_validity(p);
+    p->ok_seq++;        /* 已接受语句：推进句序年龄（含日期缓存） */
     p->sentences_ok++;  /* 合法语句计 ok；字段垃圾在调用前已计 bad */
     return NMEA_ERR_NO_FIX;
 }
@@ -446,10 +454,20 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
             return NMEA_ERR_FORMAT;
         }
         uint64_t ts = 0;
-        if (fields[1][0] != '\0' && p->last_date[0] != '\0') {
+        if (fields[1][0] != '\0' && p->last_date[0] != '\0' &&
+            (p->ok_seq + 1) - p->date_seq <= NMEA_FIELD_MAX_AGE) {
             ts = nmea_utc_to_epoch_us(fields[1], p->last_date);
             if (ts == 0) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
+            if (ts < p->ts_high_water) {
+                /* 跨午夜/日期陈旧：旧日期拼出的时间戳回退，
+                 * 失效并弃缓存日期，等 RMC 刷新新日期恢复，
+                 * 不发布回退近一天的时间戳冒充当前时刻 */
+                p->last_date[0] = '\0';
+                ts = 0;
+            }
         }
+        /* 日期过期（RMC 停发超 3 条）：ts 保持 0 失效，
+         * 不拿冻结日期续命 timestamp validity */
         p->ok_seq++;
         p->last.latitude = lat;
         p->last.longitude = lon;
@@ -465,8 +483,9 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
             p->last.timestamp_us = ts;
             p->has_gnss_time = true;
             p->timestamp_seq = p->ok_seq;
+            p->ts_high_water = ts;
         } else {
-            /* 无时间或无缓存日期：时间戳失效，不保留旧值冒充 */
+            /* 无时间/无缓存日期/日期过期/回退：时间戳失效 */
             p->has_gnss_time = false;
         }
         nmea_expire_stale(p);
@@ -539,6 +558,7 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
             if (has_date) {
                 memcpy(p->last_date, fields[9], 6);
                 p->last_date[6] = '\0';
+                p->date_seq = p->ok_seq + 1;  /* no_fix 将推进 ok_seq */
             }
             return nmea_no_fix(p);
         }
@@ -549,11 +569,13 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
         if (has_date) {
             memcpy(p->last_date, fields[9], 6);
             p->last_date[6] = '\0';
+            p->date_seq = p->ok_seq + 1;  /* 本帧 ok_seq 推进后对齐 */
         }
         uint64_t ts = 0;
         if (has_time) {
             ts = nmea_utc_to_epoch_us(fields[1], fields[9]);
             if (ts == 0) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
+            if (ts < p->ts_high_water) ts = 0;  /* 回退失效，不发布 */
         }
         p->ok_seq++;
         p->last.latitude = lat;
@@ -577,6 +599,7 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
             p->last.timestamp_us = ts;
             p->has_gnss_time = true;
             p->timestamp_seq = p->ok_seq;
+            p->ts_high_water = ts;
         } else {
             p->has_gnss_time = false;
         }
