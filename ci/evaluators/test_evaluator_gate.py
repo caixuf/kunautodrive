@@ -1429,6 +1429,92 @@ def run_all_checks() -> int:
           not any("fault occurrence" in x for x in _f41),
           str(_f41)[:300])
 
+    print("\n[42] ⑩ R11 负例：微增长洗白换代/确立写者豁免边界")
+    # 下降后触发前只涨 1 条：7.9s pub=0、7.95s pub=1、9s 已
+    # 重涨 90——与无微增长形态同为新一代在 fault 窗口发布约
+    # 90 条，旧 all(等值) 条件一破整段跳过换代检查（可靠性
+    # 席探针 B 亲跑）
+    _f42 = _score34(
+        _scn_fault,
+        _fault_custom([(i, i * 10) for i in range(8)] +
+                      [(7.9, 0), (7.95, 1), (8, 1), (9, 90),
+                       (10, 90), (12, 90), (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("one pre-trigger micro-growth cannot whitewash regrowth",
+          any("kept publishing" in x for x in _f42), str(_f42)[:300])
+    # 对照：微增长后触发即停、宽限零增长，dropped>0 发生
+    # 成立不误杀——触发前那 1 条不在 fault 窗口内
+    _f42 = _score34(
+        _scn_fault,
+        _fault_custom([(i, i * 10) for i in range(8)] +
+                      [(7.9, 0), (7.95, 1), (8, 1), (9, 1),
+                       (10, 1), (12, 1), (15, 1), (19, 1)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("micro-growth then stall at trigger proves fault",
+          not any("fault occurrence" in x for x in _f42),
+          str(_f42)[:300])
+    # +2 微增长同族：单区间达到基线量级也不豁免——下降距
+    # 触发只有 0.1s，新一代尚未确立
+    _f42 = _score34(
+        _scn_fault,
+        _fault_custom([(i, i * 10) for i in range(8)] +
+                      [(7.9, 0), (7.95, 2), (8, 2), (9, 90),
+                       (10, 90), (12, 90), (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("two pre-trigger micro-growth cannot whitewash regrowth",
+          any("kept publishing" in x for x in _f42), str(_f42)[:300])
+    # 下降距触发 1.5s 但触发前只涨 1 条：存在时长够、发布
+    # 基线未确立，宽限爆发 90 仍是换代重涨
+    _f42 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0),
+                       (7.9, 1), (8, 1), (9, 90), (10, 90),
+                       (12, 90), (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("old decline with only +1 growth is not established",
+          any("kept publishing" in x for x in _f42), str(_f42)[:300])
+    # 低频确立（下降后两个 +1 区间）后宽限爆发：宽限增长
+    # 远超触发前重涨量，不按普通排空豁免
+    _f42 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0),
+                       (7, 1), (8, 2), (9, 90), (10, 90),
+                       (12, 90), (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("low-rate established writer cannot burst in grace",
+          any("kept publishing" in x for x in _f42), str(_f42)[:300])
+    # 下降在触发前短窗内即使触发前已涨 40：新一代存在
+    # 不满 1s，未确立，宽限峰值整段计换代重涨
+    _f42 = _score34(
+        _scn_fault,
+        _fault_custom([(i, i * 10) for i in range(8)] +
+                      [(7.9, 0), (8, 40), (9, 90), (10, 90),
+                       (12, 90), (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("large growth in last 0.1s is not established",
+          any("kept publishing" in x for x in _f42), str(_f42)[:300])
+    # 对照边界：下降恰在触发前 1s、触发前重涨 80、宽限
+    # 增长恰为 80——已确立写者普通排空，不误杀
+    _f42 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (7, 0),
+                       (7.5, 40), (8, 80), (9, 160), (10, 160),
+                       (12, 160), (15, 160), (19, 160)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("established writer grace growth up to pre-growth proves",
+          not any("fault occurrence" in x for x in _f42),
+          str(_f42)[:300])
+    # 同形态宽限增长 81 超过触发前重涨量 80：超出部分是
+    # 换代爆发，判 FAIL
+    _f42 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (7, 0),
+                       (7.5, 40), (8, 80), (9, 161), (10, 161),
+                       (12, 161), (15, 161), (19, 161)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("established writer grace growth past pre-growth FAILs",
+          any("kept publishing" in x for x in _f42), str(_f42)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

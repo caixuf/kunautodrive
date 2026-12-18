@@ -3955,9 +3955,20 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         # 后到触发点无增长，含等值样本），新一代
                         # 在触发点的值 v 为基数，宽限窗峰值超过
                         # v 的部分即触发后换代重涨；峰值恰为 v
-                        # （下降已重涨部分发生在触发前）不误杀，
-                        # 下降后触发前已有增长的普通宽限排空
-                        # 不受影响。
+                        # （下降已重涨部分发生在触发前）不误杀。
+                        # ⑩ R11: 下降后触发前微增长不能洗白换代
+                        # ——7.9s pub=0、7.95s pub=1、9s pub=90
+                        # 与无微增长形态同为新一代在 fault 窗口
+                        # 发布约 90 条，旧口径 all(等值) 一破即
+                        # 整段跳过换代检查（可靠性席亲跑，+2
+                        # 同族）。豁免只给已确立写者：下降至少
+                        # 在触发前 1s、下降后增长区间本身合格
+                        # 基线（单区间 >=2 或 >=2 个区间，窗口/
+                        # flat/覆盖同基线口径），且宽限增长不
+                        # 超过触发前已重涨量——低频确立后宽限
+                        # 爆发同样不豁免。未确立时宽限增长整段
+                        # 计，触发前微增长不抵扣；宽限零增长
+                        # （微增长后触发即停）不误杀。
                         _seg_best = (0.0, 0.0, 0.0)
                         if _win_ok:
                             _a_idx = max(
@@ -3987,17 +3998,47 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                      if _pubs[_j][1]
                                      < _pubs[_j - 1][1]),
                                     default=-1)
-                                if _decl >= 1 and all(
-                                        _pubs[_j][1] == _pubs[_decl][1]
-                                        for _j in range(_decl,
-                                                        _pre_idx + 1)):
+                                if _decl >= 1:
                                     _v = _pubs[_decl][1]
+                                    _pre_value = _pubs[_pre_idx][1]
                                     _peak = max(
                                         _p for _t, _p in
                                         _pubs[_pre_idx + 1:_a_idx + 1])
-                                    if _peak - _v > _seg_best[0]:
-                                        _seg_best = (_peak - _v, _v,
-                                                     _peak)
+                                    _pre_growth = max(
+                                        0.0, _pre_value - _v)
+                                    _grace_growth = max(
+                                        0.0, _peak - _pre_value)
+                                    _decl_qual = []
+                                    for _j in range(_decl + 1,
+                                                    _pre_idx + 1):
+                                        _t0, _p0 = _pubs[_j - 1]
+                                        _t1, _p1 = _pubs[_j]
+                                        if _p1 <= _p0 or _t1 <= _t0:
+                                            continue
+                                        if _t0 < _after - 2.5 or \
+                                                _t1 < _after - _end_win:
+                                            continue
+                                        if _after - _t1 >= _flat_max:
+                                            continue
+                                        _decl_qual.append(_p1 - _p0)
+                                    _established = bool(
+                                        _pubs[_decl][0]
+                                        <= _after - 1.0 + 1e-9
+                                        and _after - _pubs[_pre_idx][0]
+                                        <= max(1.0, 2.0 * _med)
+                                        and (any(_g >= 2
+                                                 for _g in _decl_qual)
+                                             or len(_decl_qual) >= 2))
+                                    if _established:
+                                        _excess = (_grace_growth
+                                                   - _pre_growth)
+                                        if _excess > _seg_best[0]:
+                                            _seg_best = (
+                                                _excess,
+                                                _peak - _excess, _peak)
+                                    elif _grace_growth > _seg_best[0]:
+                                        _seg_best = (_grace_growth,
+                                                     _pre_value, _peak)
                             for _j in range(_a_idx + 1, _b_idx + 1):
                                 if _pubs[_j][1] < _pubs[_j - 1][1]:
                                     _seg_start = 0.0
