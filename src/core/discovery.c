@@ -78,11 +78,94 @@ struct DiscoveryManager {
     atomic_int mcast_done;
 
     atomic_uint_fast64_t rejected_packets;  /* 畸形/不合规 beacon 拒绝计数 */
+    atomic_uint_fast64_t rate_limited_packets; /* HELLO/QUERY 限速丢弃 */
 
-    /* 回调 */
+    /* 回调：cb_mutex 串行化 set 与 invoke，destroy 注销后
+     * 保证无回调在跑（防 transport 回调 UAF，R2） */
     TopologyChangeCallback change_cb;
     void*                  change_user_data;
+    pthread_mutex_t         cb_mutex;
+
+    /* per-source 回复限速表（HELLO/QUERY 反射面，R2） */
+    struct {
+        uint32_t ip;
+        uint64_t window_start_ms;
+        int      hello_replies;
+        int      query_replies;
+    } rate_table[64];
+    pthread_mutex_t rate_mutex;
 };
+
+/* monotonic 毫秒（限速窗口用，不受仿真时钟影响） */
+static uint64_t disc_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL +
+           (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+#define DISC_REPLY_RATE_LIMIT_PER_SEC 5
+
+/* per-source 限速：同一源 IP 每秒 HELLO/QUERY 回复各至多
+ * 5 次，超限丢弃并计数（防反射放大/printf 洪水，R2）。 */
+static bool disc_reply_rate_ok(DiscoveryManager* dm, uint32_t src_ip,
+                               bool is_query) {
+    uint64_t now = disc_monotonic_ms();
+    bool ok = false;
+    pthread_mutex_lock(&dm->rate_mutex);
+    int slot = -1, empty = -1, oldest = 0;
+    for (int i = 0; i < 64; i++) {
+        if (dm->rate_table[i].ip == src_ip) { slot = i; break; }
+        if (dm->rate_table[i].ip == 0 && empty < 0) empty = i;
+        if (dm->rate_table[i].window_start_ms <
+            dm->rate_table[oldest].window_start_ms) oldest = i;
+    }
+    if (slot < 0) {
+        slot = empty >= 0 ? empty : oldest;
+        dm->rate_table[slot].ip = src_ip;
+        dm->rate_table[slot].window_start_ms = now;
+        dm->rate_table[slot].hello_replies = 0;
+        dm->rate_table[slot].query_replies = 0;
+    }
+    if (now - dm->rate_table[slot].window_start_ms >= 1000) {
+        dm->rate_table[slot].window_start_ms = now;
+        dm->rate_table[slot].hello_replies = 0;
+        dm->rate_table[slot].query_replies = 0;
+    }
+    int* count = is_query ? &dm->rate_table[slot].query_replies
+                          : &dm->rate_table[slot].hello_replies;
+    if (*count < DISC_REPLY_RATE_LIMIT_PER_SEC) {
+        (*count)++;
+        ok = true;
+    }
+    pthread_mutex_unlock(&dm->rate_mutex);
+    if (!ok) atomic_fetch_add(&dm->rate_limited_packets, 1);
+    return ok;
+}
+
+/* 回调调用收口（R2）：graph 传堆副本（旧传 &dm->topology
+ * 裸指针，锁外回调读到撕裂图），cb_mutex 串行化 set/invoke。
+ * 锁序 cb_mutex -> topo_mutex；调用方不得持 topo_mutex。 */
+static void disc_invoke_change_cb(DiscoveryManager* dm,
+                                  const NodeInfo* changed, bool joined) {
+    pthread_mutex_lock(&dm->cb_mutex);
+    if (!dm->change_cb) {
+        pthread_mutex_unlock(&dm->cb_mutex);
+        return;
+    }
+    TopologyGraph* copy = (TopologyGraph*)malloc(sizeof(TopologyGraph));
+    if (!copy) {
+        pthread_mutex_unlock(&dm->cb_mutex);
+        return;
+    }
+    pthread_mutex_lock(&dm->topo_mutex);
+    memcpy(copy, &dm->topology, sizeof(TopologyGraph));
+    pthread_mutex_unlock(&dm->topo_mutex);
+    NodeInfo node_copy = *changed;
+    dm->change_cb(copy, &node_copy, joined, dm->change_user_data);
+    free(copy);
+    pthread_mutex_unlock(&dm->cb_mutex);
+}
 
 /* ══════════════════════════════════════════════════════════ */
 /* 序列化/反序列化 Beacon                                      */
@@ -235,7 +318,9 @@ int discovery_deserialize_beacon(const uint8_t* buf, size_t len,
 /* 拓扑更新                                                   */
 /* ══════════════════════════════════════════════════════════ */
 
-/* 返回 0 = 已入拓扑；-1 = 拓扑已满未入（调用方不得假报 joined）。
+/* 返回 0 = 已入拓扑；-1 = 拓扑已满未入（调用方不得假报
+ * joined）；-2 = 身份冲突（存活节点同 name+pid 异源 IP，
+ * 疑似 HELLO 劫持，拒绝覆盖，R2）。
  * is_new = 首次出现；revived = 已知节点由死转活。 */
 static int topology_update(DiscoveryManager* dm, const NodeInfo* node,
                            bool* is_new, bool* revived) {
@@ -261,6 +346,16 @@ static int topology_update(DiscoveryManager* dm, const NodeInfo* node,
         }
         idx = (int)dm->topology.node_count++;
         *is_new = true;
+    } else if (dm->topology.nodes[idx].alive &&
+               dm->topology.nodes[idx].ipv4_address != 0 &&
+               dm->topology.nodes[idx].ipv4_address != node->ipv4_address) {
+        /* 身份绑定（R2）：存活节点 IP 不得被同 name+pid 的
+         * 异源 beacon 覆盖——旧实现整表覆盖，伪造 HELLO 即可
+         * 把已有节点 IP/端口改指向攻击者，GOODBYE 三绑定
+         * 反而保护劫持者。合法换 IP 等节点超时/死亡后复活
+         * 路径接受（最迟 DISC_NODE_TIMEOUT_MS）。 */
+        pthread_mutex_unlock(&dm->topo_mutex);
+        return -2;
     }
 
     if (idx >= 0 && !*is_new && !dm->topology.nodes[idx].alive)
@@ -295,6 +390,8 @@ static int topology_update(DiscoveryManager* dm, const NodeInfo* node,
 
 static void check_timeouts(DiscoveryManager* dm) {
     uint64_t now = clock_now_us() / 1000ULL;
+    NodeInfo* dead = NULL;
+    int dead_count = 0;
     pthread_mutex_lock(&dm->topo_mutex);
 
     for (uint32_t i = 0; i < dm->topology.node_count; i++) {
@@ -303,17 +400,17 @@ static void check_timeouts(DiscoveryManager* dm) {
             n->alive = false;
             printf("[discovery:%s] node '%s' (pid=%u) timed out\n",
                    dm->my_name, n->name, n->pid);
-            if (dm->change_cb) {
-                /* 传副本：解锁后拓扑内指针可被并发更新覆盖 */
-                NodeInfo dead = *n;
-                pthread_mutex_unlock(&dm->topo_mutex);
-                dm->change_cb(&dm->topology, &dead, false, dm->change_user_data);
-                pthread_mutex_lock(&dm->topo_mutex);
-            }
+            if (!dead)
+                dead = (NodeInfo*)malloc(sizeof(NodeInfo) * DISC_MAX_NODES);
+            if (dead) dead[dead_count++] = *n;
         }
     }
 
     pthread_mutex_unlock(&dm->topo_mutex);
+    /* 锁外回调（graph 副本，见 disc_invoke_change_cb） */
+    for (int i = 0; i < dead_count; i++)
+        disc_invoke_change_cb(dm, &dead[i], false);
+    free(dead);
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -387,22 +484,26 @@ void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
         case DISC_MSG_HELLO:
         case DISC_MSG_HEARTBEAT: {
             bool is_new = false, revived = false;
-            if (topology_update(dm, &node, &is_new, &revived) != 0) {
-                /* 拓扑已满：不入表、不触发 joined 回调、不假报发现 */
+            int upd = topology_update(dm, &node, &is_new, &revived);
+            if (upd != 0) {
+                /* 拓扑已满(-1)/身份冲突劫持(-2)：不入表、不
+                 * 触发 joined、不回复、不假报发现，计数（R2） */
                 atomic_fetch_add(&dm->rejected_packets, 1);
                 return;
             }
-            if (msg_type == DISC_MSG_HELLO) {
+            if (msg_type == DISC_MSG_HELLO && (is_new || revived)) {
+                /* 只在新发现时打印：重复 HELLO 不刷屏（R2） */
                 printf("[discovery:%s] discovered '%s' (pid=%u, caps=0x%02x, %u topics)\n",
                        dm->my_name, node.name, node.pid,
                        node.capabilities, node.topic_count);
             }
             /* 新节点/复活才触发 joined：HEARTBEAT 补触发使错过
              * HELLO 的节点也能被上层感知（自动建连依赖此回调）。 */
-            if ((is_new || revived) && dm->change_cb)
-                dm->change_cb(&dm->topology, &node, true, dm->change_user_data);
+            if (is_new || revived)
+                disc_invoke_change_cb(dm, &node, true);
 
-            if (msg_type == DISC_MSG_HELLO) {
+            if (msg_type == DISC_MSG_HELLO &&
+                disc_reply_rate_ok(dm, node.ipv4_address, false)) {
                 /* 收到新节点 HELLO 时立即回发心跳信标，使双方瞬间完成双向拓扑发现 */
                 int rlen = serialize_beacon(reply, sizeof(reply),
                                             DISC_MSG_HEARTBEAT, dm);
@@ -439,17 +540,17 @@ void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
             if (matched) {
                 printf("[discovery:%s] '%s' left gracefully\n",
                        dm->my_name, left.name);
-                /* 回调在锁外：旧实现持 topo_mutex 调回调，
-                 * 回调里 copy_topology 即死锁。 */
-                if (dm->change_cb)
-                    dm->change_cb(&dm->topology, &left, false,
-                                  dm->change_user_data);
+                disc_invoke_change_cb(dm, &left, false);
             } else {
                 atomic_fetch_add(&dm->rejected_packets, 1);
             }
             break;
         }
         case DISC_MSG_QUERY: {
+            /* per-source 限速：QUERY 单播回大 beacon 是反射
+             * 放大面，超限丢弃计数（R2） */
+            if (!disc_reply_rate_ok(dm, node.ipv4_address, true))
+                break;
             /* Respond with our HELLO to the unicast address */
             int rlen = serialize_beacon(reply, sizeof(reply),
                                         DISC_MSG_HELLO, dm);
@@ -544,6 +645,8 @@ DiscoveryManager* discovery_create(const char* node_name, uint8_t capabilities) 
     dm->unicast_port = DISC_DEFAULT_UNICAST_PORT;
 
     pthread_mutex_init(&dm->topo_mutex, NULL);
+    pthread_mutex_init(&dm->cb_mutex, NULL);
+    pthread_mutex_init(&dm->rate_mutex, NULL);
     pthread_mutex_init(&dm->stop_mutex, NULL);
     pthread_cond_init(&dm->stop_cv, NULL);
 
@@ -576,6 +679,7 @@ DiscoveryManager* discovery_create(const char* node_name, uint8_t capabilities) 
 
     atomic_init(&dm->mcast_done, 0);
     atomic_init(&dm->rejected_packets, 0);
+    atomic_init(&dm->rate_limited_packets, 0);
     if (pthread_create(&dm->mcast_thread, NULL, mcast_join_fn, dm) == 0) {
         dm->mcast_thread_live = 1;
         for (int i = 0; i < 30 && !atomic_load(&dm->mcast_done); i++)
@@ -609,6 +713,8 @@ void discovery_destroy(DiscoveryManager* dm) {
 
     if (dm->sock_fd >= 0) close(dm->sock_fd);
     pthread_mutex_destroy(&dm->topo_mutex);
+    pthread_mutex_destroy(&dm->cb_mutex);
+    pthread_mutex_destroy(&dm->rate_mutex);
     pthread_mutex_destroy(&dm->stop_mutex);
     pthread_cond_destroy(&dm->stop_cv);
     free(dm);
@@ -712,8 +818,19 @@ int discovery_copy_topology(const DiscoveryManager* dm, TopologyGraph* out) {
 void discovery_set_change_callback(DiscoveryManager* dm,
                                    TopologyChangeCallback cb, void* user_data) {
     if (!dm) return;
+    /* 与 invoke 串行：注销返回后保证无回调在跑（R2） */
+    pthread_mutex_lock(&dm->cb_mutex);
     dm->change_cb        = cb;
     dm->change_user_data = user_data;
+    pthread_mutex_unlock(&dm->cb_mutex);
+}
+
+const char* discovery_my_name(const DiscoveryManager* dm) {
+    return dm ? dm->my_name : NULL;
+}
+
+uint32_t discovery_my_pid(const DiscoveryManager* dm) {
+    return dm ? dm->my_pid : 0;
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -905,6 +1022,11 @@ int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth) {
 uint64_t discovery_rejected_packets(const DiscoveryManager* dm) {
     if (!dm) return 0;
     return atomic_load(&((DiscoveryManager*)dm)->rejected_packets);
+}
+
+uint64_t discovery_rate_limited_packets(const DiscoveryManager* dm) {
+    if (!dm) return 0;
+    return atomic_load(&((DiscoveryManager*)dm)->rate_limited_packets);
 }
 
 int discovery_find_publishers(const TopologyGraph* g, const char* topic,

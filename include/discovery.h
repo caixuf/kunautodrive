@@ -13,17 +13,25 @@
  * 消息类型：HELLO(0)/HEARTBEAT(1)/GOODBYE(2)/QUERY(3)
  * 心跳间隔 2s，超时 10s 标记死亡
  *
- * ── 信任契约（④ 第一刀，2026-12-18）──────────────────────
+ * ── 信任契约（④ 第一刀 + R2，2026-12-18）────────────────
  * CRC32 只防随机损坏、不是认证：同组播域内任何人都能伪造
  * beacon。本层靠严格校验 + 绑定收窄伪造面：精确长度、版本/
  * 类型/caps 校验、name/topic 强制 NUL 结尾、源 IP 以 recvaddr
  * 为准、GOODBYE 必须 name+pid+源 IP 三者与拓扑记录一致才
- * 踢人、HELLO 驱动自动 connect 前校验端口与地址类别。
- * 边界明说：攻击者仍可伪造 HELLO 污染拓扑、冒充新节点触发
- * 对其自报 ip:port 的连接尝试（端口 0 不连、组播/保留地址
- * 不连）；真正的身份认证（签名/令牌）不在本刀，登记后续。
+ * 踢人、存活节点身份绑定（同 name+pid 异源 IP 的 HELLO/
+ * HEARTBEAT 拒绝并计数，不覆盖已有记录的 IP/端口；节点
+ * 死亡/超时后才接受新 IP 复活，合法换 IP 最迟等超时窗口）、
+ * HELLO/QUERY 回复 per-source 限速（防反射放大与 printf 洪水）、
+ * HELLO 驱动自动 connect 前校验端口与地址类别（0/8、127/8、
+ * 169.254/16、组播/广播不连）。
+ * 边界明说：攻击者仍可伪造 HELLO 冒充新节点污染拓扑、触发
+ * 对其自报单播 ip:port 的连接尝试；真正的身份认证（签名/
+ * 令牌）不在本刀，登记后续。
  * 判死口径与 ① heartbeat / ③ 健康对账：本层只管拓扑存活
  * （DISC_NODE_TIMEOUT_MS），不另设业务判死阈值。
+ * 回调契约：graph 参数是拓扑副本（仅回调期间有效，不得保存
+ * 指针），changed_node 同为副本；回调在内部锁下串行执行，
+ * 回调内不得调用 discovery_set_change_callback/discovery_destroy。
  *
  * 典型用法：
  *   DiscoveryManager* dm = discovery_create("perception_node", CAP_PUBLISHER);
@@ -175,6 +183,15 @@ int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth);
 
 /** 累计被拒绝的畸形/伪造不合规 beacon 数（可观测，不静默） */
 uint64_t discovery_rejected_packets(const DiscoveryManager* dm);
+
+/** 累计被 per-source 限速丢弃的 HELLO/QUERY 回复数 */
+uint64_t discovery_rate_limited_packets(const DiscoveryManager* dm);
+
+/** 本节点名（create 后不变，指针生命周期同 dm） */
+const char* discovery_my_name(const DiscoveryManager* dm);
+
+/** 本节点 pid */
+uint32_t discovery_my_pid(const DiscoveryManager* dm);
 
 /**
  * 查找发布指定 topic 的节点。

@@ -60,7 +60,9 @@ typedef struct Transport Transport;
 /**
  * 创建统一传输层。
  * @param bus        本地消息总线
- * @param discovery  发现管理器（AUTO/REMOTE 模式需要）
+ * @param discovery  发现管理器（AUTO/REMOTE 模式需要；
+ *                   discovery=NULL 时 AUTO 退化为纯本地且不打开
+ *                   TCP 入站监听，REMOTE 启动显式失败）
  * @param policy     路由策略
  */
 Transport* transport_create(MessageBus* bus, DiscoveryManager* discovery,
@@ -123,13 +125,29 @@ void transport_loan_abort(Transport* t, TransportLoan* loan);
 /**
  * 订阅 topic（自动发现发布者并建立最优通道）。
  * 回调签名与 message_bus 一致。
+ * 跨机入站口径（④ R2）：非敏感 topic 的订阅即入站意图，
+ * AUTO/REMOTE 下自动登记入站白名单，退订时回收；敏感 topic
+ * （control/cmd 段）订阅不自动放行跨机注入——本地订阅不是
+ * 跨机授权，须另行 transport_allow_remote_inbound 显式开启。
  */
 int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data);
 
-/** 取消订阅 */
+/** 取消订阅（回收该订阅登记的跨机入站白名单） */
 int transport_unsubscribe(Transport* t, const char* topic,
                           MessageCallback callback);
+
+/**
+ * 显式允许远端跨机注入此 topic（引用计数）。
+ * 敏感 topic 只能经此 API 或环境变量
+ * FLOW_NET_ALLOW_INBOUND_TOPICS 开启，开启时日志明示。
+ * 无 TCP 传输层（LOCAL/IPC 策略或 discovery=NULL 的 AUTO）
+ * 时返回 ERR_IO，不假报成功。
+ */
+int transport_allow_remote_inbound(Transport* t, const char* topic);
+
+/** 撤销一次显式跨机入站授权（引用计数 -1） */
+int transport_disallow_remote_inbound(Transport* t, const char* topic);
 
 /* ══════════════════════════════════════════════════════════ */
 /* 状态查询                                                    */

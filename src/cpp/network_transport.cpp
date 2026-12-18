@@ -30,7 +30,97 @@ int net_transport_bridge_topic(NetworkTransport* t, const char* topic) { (void)t
 int net_transport_unbridge_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return -1; }
 int net_transport_allow_inbound_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return -1; }
 int net_transport_disallow_inbound_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return -1; }
-int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) { (void)t; (void)host; (void)port; return -1; }
+int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) {
+    if (!t || !host || port == 0) return -1;
+
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    /* inet_pton 严格校验：旧 inet_addr 把非法地址变 255.255.255.255 */
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) return -1;
+    addr.sin_port = htons(port);
+
+    std::string claim_key = std::string(host) + ":" + std::to_string(port);
+    {
+        std::lock_guard<std::mutex> lock(t->peers_mutex);
+        /* 去重 + claim（R2）：已有活跃连接或另一线程正在
+         * 建连同目标，视为已连接；claim 占位消除检查与
+         * 建连之间的竞态窗口。 */
+        for (auto* peer : t->peers) {
+            if (peer->active && peer->outbound &&
+                peer->host == host && peer->port == port) {
+                t->stats.connects_deduped++;
+                return 0;
+            }
+        }
+        if (t->connect_claims.count(claim_key)) {
+            t->stats.connects_deduped++;
+            return 0;
+        }
+        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
+            t->stats.connections_rejected++;
+            return -1;
+        }
+        t->connect_claims.insert(claim_key);
+    }
+    auto release_claim = [&]() {
+        std::lock_guard<std::mutex> lock(t->peers_mutex);
+        t->connect_claims.erase(claim_key);
+    };
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { release_claim(); return -1; }
+
+    /* 非阻塞 connect + 超时（R2）：伪造 HELLO 指向黑洞
+     * 地址不得把 discovery 回调线程挂住分钟级。 */
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr*)&addr, sizeof(addr));
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        release_claim();
+        return -1;
+    }
+    if (rc < 0) {
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        int pr;
+        do { pr = poll(&pfd, 1, NET_CONNECT_TIMEOUT_MS); }
+        while (pr < 0 && errno == EINTR);
+        int err = 0;
+        socklen_t err_len = sizeof(err);
+        if (pr <= 0 ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) < 0 ||
+            err != 0) {
+            close(fd);
+            release_claim();
+            return -1;
+        }
+    }
+
+    configure_tcp_socket(fd);
+
+    auto* peer = new PeerConn();
+    peer->host   = host;
+    peer->port   = port;
+    peer->fd     = fd;
+    peer->active = true;
+    peer->outbound = true;
+    peer->last_recv_ms = monotonic_ms();
+    peer->rx_buffer.reserve(kRxChunk);
+
+    {
+        std::lock_guard<std::mutex> lock(t->peers_mutex);
+        t->connect_claims.erase(claim_key);
+        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
+            t->stats.connections_rejected++;
+            close(fd);
+            delete peer;
+            return -1;
+        }
+        t->peers.push_back(peer);
+        t->stats.connects++;
+    }
+    return 0;
+}
+
 int net_transport_disconnect(NetworkTransport* t, const char* host, uint16_t port) { (void)t; (void)host; (void)port; return -1; }
 int net_transport_connection_count(NetworkTransport* t) { (void)t; return 0; }
 void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats) {
@@ -48,6 +138,9 @@ void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats) {
 #include <flowcoro/thread_pool.h>
 
 #include <string>
+#include <unordered_set>
+#include <cstdlib>
+#include <ctime>
 #include <vector>
 #include <unordered_map>
 #include <mutex>
@@ -151,9 +244,19 @@ static bool decode_frame(const uint8_t* data, size_t len, InboundPub* out) {
     memcpy(&head, data, kWireHeaderSize);
 
     if (head.data_size > MSG_BUS_MAX_DATA_SIZE) return false;
-    const bool legacy  = (len == sizeof(Message)) &&
-                         (kWireHeaderSize + (size_t)head.data_size <= len);
     const bool compact = (len == kWireHeaderSize + (size_t)head.data_size);
+    /* legacy 整结构体帧：data_size 不得越出内联 data[] 容量，
+     * 且 data_size 之后必须全零填充——尾随垃圾一律拒绝，
+     * 与 discovery 精确长度口径一致（R2）。旧发送方若带未
+     * 清零的 data[] 残留会被拒，须升级 compact 或清零。 */
+    bool legacy = false;
+    if (!compact && len == sizeof(Message) &&
+        head.data_size <= MSG_INLINE_MAX_SIZE) {
+        legacy = true;
+        for (size_t i = kWireHeaderSize + head.data_size; i < len; i++) {
+            if (data[i] != 0) { legacy = false; break; }
+        }
+    }
     if (!legacy && !compact) return false;
 
     /* 只接受普通发布帧：REQUEST/REPLY 是进程内 RPC 语义，
@@ -231,7 +334,16 @@ struct PeerConn {
     std::atomic<bool>      active;
     std::mutex             write_mutex; // protect concurrent writes
     std::vector<uint8_t>   rx_buffer;
+    bool                   outbound = false;      /* 本端主动 connect */
+    uint64_t               last_recv_ms = 0;      /* monotonic，最近收到字节 */
+    uint64_t               partial_since_ms = 0;  /* 半帧起始，0=无半帧 */
 };
+
+static uint64_t monotonic_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 
 struct NetworkTransport {
     std::string             bind_addr;
@@ -245,9 +357,15 @@ struct NetworkTransport {
     std::vector<PeerConn*>  peers;
     std::mutex              peers_mutex;
 
-    std::vector<std::string> bridged_topics;
-    std::vector<std::string> inbound_topics;  /* 显式入站白名单 */
+    std::vector<std::string> bridged_topics;  /* 仅出站，不授予入站 */
+    /* 入站白名单引用计数：多次 allow 须多次 disallow 才撤销，
+     * 退订回收不误伤其他订阅者/显式授权（R2）。 */
+    std::unordered_map<std::string, int> inbound_topics;
     std::mutex              bridge_mutex;
+
+    /* connect claim：检查与建连之间占位，并发同目标只建一条 */
+    std::unordered_set<std::string> connect_claims;  /* 持 peers_mutex */
+    uint64_t                peer_idle_timeout_ms = NET_PEER_IDLE_TIMEOUT_MS;
 
     /* Background threads */
     std::thread             accept_thread;
@@ -336,15 +454,20 @@ static bool topic_is_sensitive(const char* topic) {
     }
 }
 
-/* 入站白名单判定：显式 allow 恒放行；桥接表仅放行非敏感。 */
+/* 入站白名单判定（方向分离，R2）：只认显式 allow/订阅意图
+ * 登记的 inbound_topics，出站 bridged_topics 不授予入站权。
+ * 总线 remap 后的最终投递 topic 同样须在白名单内——remap
+ * 不能把已授权 topic 改道成未授权（含敏感）topic。 */
 static bool inbound_topic_allowed(NetworkTransport* t, const char* topic) {
+    char resolved[MSG_BUS_MAX_TOPIC_LEN];
+    message_bus_resolve_topic(t->bus, topic, resolved);
     std::lock_guard<std::mutex> lock(t->bridge_mutex);
-    for (const auto& allowed : t->inbound_topics)
-        if (allowed == topic) return true;
-    if (topic_is_sensitive(topic)) return false;
-    for (const auto& bridged : t->bridged_topics)
-        if (bridged == topic) return true;
-    return false;
+    if (t->inbound_topics.find(topic) == t->inbound_topics.end())
+        return false;
+    if (strcmp(resolved, topic) != 0 &&
+        t->inbound_topics.find(resolved) == t->inbound_topics.end())
+        return false;
+    return true;
 }
 
 /* 单 peer 单周期有界 drain：帧数/字节预算耗尽即返回，余下数据
@@ -405,6 +528,7 @@ static void drain_peer(NetworkTransport* t, PeerConn* peer,
         }
 
         ssize_t n = recv(peer->fd, buf, buf_sz, MSG_DONTWAIT);
+        if (n > 0) peer->last_recv_ms = monotonic_ms();
         if (n == 0) {
             printf("[net_transport] peer %s:%u disconnected\n",
                    peer->host.c_str(), peer->port);
@@ -438,9 +562,41 @@ static void recv_thread_fn(NetworkTransport* t) {
              * across a waiting poll — outbound send needs it to put bytes on
              * the wire. Idle wait happens after unlock. */
             std::lock_guard<std::mutex> lock(t->peers_mutex);
+            uint64_t now_ms = monotonic_ms();
+            uint64_t partial_timeout = t->peer_idle_timeout_ms / 6;
+            if (partial_timeout == 0) partial_timeout = 1;
             for (auto* peer : t->peers) {
                 if (!peer->active || peer->fd < 0) continue;
+                /* 空闲/半帧超时回收（R2）：慢速半帧占满连接
+                 * 上限时合法对端被永久拒绝，须主动回收。
+                 * 只回收入站 peer：出站 peer 对端可能只收不发
+                 * （纯接收节点），空闲不等于死亡，判死归重连刀。 */
+                if (peer->outbound) {
+                    drain_peer(t, peer, buf, sizeof(buf), inbound);
+                    continue;
+                }
+                bool has_partial = !peer->rx_buffer.empty();
+                if (has_partial && peer->partial_since_ms == 0)
+                    peer->partial_since_ms = now_ms;
+                if (!has_partial) peer->partial_since_ms = 0;
+                bool idle_dead = peer->last_recv_ms != 0 &&
+                    now_ms - peer->last_recv_ms > t->peer_idle_timeout_ms;
+                bool partial_dead = has_partial &&
+                    now_ms - peer->partial_since_ms > partial_timeout;
+                if (idle_dead || partial_dead) {
+                    printf("[net_transport] peer %s:%u timed out (%s)\n",
+                           peer->host.c_str(), peer->port,
+                           partial_dead ? "partial frame" : "idle");
+                    t->stats.peers_timed_out++;
+                    close_peer(t, peer);
+                    continue;
+                }
                 drain_peer(t, peer, buf, sizeof(buf), inbound);
+                if (!peer->rx_buffer.empty() &&
+                    peer->partial_since_ms == 0)
+                    peer->partial_since_ms = monotonic_ms();
+                if (peer->rx_buffer.empty())
+                    peer->partial_since_ms = 0;
             }
         }
 
@@ -457,8 +613,23 @@ static void recv_thread_fn(NetworkTransport* t) {
             char sender[MSG_BUS_MAX_SENDER_LEN];
             snprintf(sender, sizeof(sender), "%s%s",
                      NET_FORWARD_PREFIX, msg.sender);
-            message_bus_publish(t->bus, msg.topic, sender,
-                                msg.data.empty() ? nullptr : msg.data.data(),
+            const void* payload =
+                msg.data.empty() ? nullptr : msg.data.data();
+            /* typed 身份保真（R2）：校验过的 type_id 以 typed
+             * publish 投递，下游可据 type_id/schema 双判，
+             * 不再降为 raw 丢身份。sender 仍是未认证自报值，
+             * @net: 前缀只标来源类别不证明身份。 */
+            if (msg.type_id != 0) {
+                const TypeRegistryEntry* entry =
+                    serializer_lookup_type(msg.type_id);
+                if (entry) {
+                    message_bus_publish_typed(t->bus, msg.topic, sender,
+                                              entry->type_name, payload,
+                                              msg.data_size);
+                    continue;
+                }
+            }
+            message_bus_publish(t->bus, msg.topic, sender, payload,
                                 msg.data_size);
         }
 
@@ -529,6 +700,8 @@ static void accept_thread_fn(NetworkTransport* t) {
             peer->port   = peer_port;
             peer->fd     = client_fd;
             peer->active = true;
+            peer->outbound = false;
+            peer->last_recv_ms = monotonic_ms();
             peer->rx_buffer.reserve(kRxChunk);
             t->peers.push_back(peer);
             t->stats.connects++;
@@ -543,32 +716,67 @@ static void accept_thread_fn(NetworkTransport* t) {
 /* Discovery 集成                                              */
 /* ══════════════════════════════════════════════════════════ */
 
+/* 地址类别：HELLO 驱动 connect 不得指向 loopback 全段、
+ * link-local、组播、广播、保留段（R2，旧只挡 127.0.0.1）。 */
+static bool addr_class_blocked(uint32_t ip_host) {
+    uint32_t a = ip_host >> 24;
+    uint32_t b = (ip_host >> 16) & 0xFF;
+    if (a == 0 || a == 127) return true;              /* 0/8, 127/8 */
+    if (a == 169 && b == 254) return true;            /* link-local */
+    if (a >= 224) return true;                        /* 组播/保留 */
+    if (ip_host == 0xFFFFFFFFu) return true;          /* 广播 */
+    return false;
+}
+
+static void maybe_connect_discovered(NetworkTransport* t,
+                                     const NodeInfo* node) {
+    if (!node->alive || node->ipv4_address == 0) return;
+    if (t->discovery &&
+        discovery_my_name(t->discovery) &&
+        strcmp(discovery_my_name(t->discovery), node->name) == 0 &&
+        discovery_my_pid(t->discovery) == node->pid)
+        return;  /* 不连自己 */
+
+    /* HELLO 驱动 connect 前校验（discovery 无认证，见其信任契约）：
+     * - unicast_port=0 表示对端未启用 TCP，不再默认猜 7700 去连；
+     * - loopback/link-local/组播/保留/广播地址不连，防伪造
+     *   HELLO 驱动 SSRF 式连接（单播内网地址仍可被伪造指向，
+     *   这是无认证发现的已知边界，靠入站白名单兜底）。 */
+    if (node->unicast_port == 0) return;
+    if (addr_class_blocked(ntohl(node->ipv4_address))) return;
+
+    /* 双向建连选举（R2）：(name,pid,port) 较小一方发起，
+     * 较大一方等对方连入，避免双连接双投递。双方同代码
+     * 同口径计算，结果一致；手动双向 connect 不在此列。 */
+    if (t->discovery) {
+        const char* my_name = discovery_my_name(t->discovery);
+        int cmp = my_name ? strcmp(my_name, node->name) : 0;
+        if (cmp == 0) {
+            uint32_t my_pid = discovery_my_pid(t->discovery);
+            if (my_pid != node->pid)
+                cmp = my_pid < node->pid ? -1 : 1;
+        }
+        if (cmp == 0 && t->port != node->unicast_port)
+            cmp = t->port < node->unicast_port ? -1 : 1;
+        if (cmp > 0) return;  /* 对方发起，本端等连入 */
+    }
+
+    struct in_addr a;
+    a.s_addr = node->ipv4_address;
+    char host[INET_ADDRSTRLEN];
+    if (!inet_ntop(AF_INET, &a, host, sizeof(host))) return;
+
+    printf("[net_transport] discovered %s \u2192 auto-connect %s:%u\n",
+           node->name, host, node->unicast_port);
+    net_transport_connect(t, host, node->unicast_port);
+}
+
 static void discovery_cb(const TopologyGraph* graph, const NodeInfo* node,
                          bool joined, void* user_data) {
     (void)graph;
     auto* t = (NetworkTransport*)user_data;
-    if (!joined || !node->alive || node->ipv4_address == 0) return;
-
-    /* HELLO 驱动 connect 前校验（discovery 无认证，见其信任契约）：
-     * - unicast_port=0 表示对端未启用 TCP，不再默认猜 7700 去连；
-     * - 组播/保留/广播地址不连，防伪造 HELLO 驱动 SSRF 式连接
-     *   到任意内网地址类别（单播内网地址仍可被伪造指向，
-     *   这是无认证发现的已知边界，靠入站白名单兜底）。 */
-    if (node->unicast_port == 0) return;
-    uint32_t ip_host = ntohl(node->ipv4_address);
-    uint32_t first_octet = ip_host >> 24;
-    if (first_octet == 0 || first_octet >= 224 ||
-        ip_host == 0xFFFFFFFFu)
-        return;
-
-    struct in_addr a;
-    a.s_addr = node->ipv4_address;
-    const char* host = inet_ntoa(a);
-    if (strcmp(host, "127.0.0.1") == 0 || strcmp(host, "0.0.0.0") == 0) return;
-
-    printf("[net_transport] discovered %s → auto-connect %s:%u\n",
-           node->name, host, node->unicast_port);
-    net_transport_connect(t, host, node->unicast_port);
+    if (!joined) return;
+    maybe_connect_discovered(t, node);
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -592,6 +800,38 @@ NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
     t->discovery  = dm;
     t->listen_fd  = -1;
 
+    /* 空闲超时可调（测试/低频部署）：FLOW_NET_PEER_IDLE_TIMEOUT_MS */
+    const char* idle_env = getenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+    if (idle_env && idle_env[0]) {
+        long v = strtol(idle_env, nullptr, 10);
+        if (v > 0) t->peer_idle_timeout_ms = (uint64_t)v;
+    }
+
+    /* 环境开关显式授权入站 topic（敏感 topic 的部署期开启
+     * 路径）：逐条日志明示未认证注入面已打开（R2）。 */
+    const char* allow_env = getenv("FLOW_NET_ALLOW_INBOUND_TOPICS");
+    if (allow_env && allow_env[0]) {
+        std::string list = allow_env;
+        size_t pos = 0;
+        while (pos <= list.size()) {
+            size_t comma = list.find(',', pos);
+            std::string topic = list.substr(
+                pos, comma == std::string::npos ? std::string::npos
+                                                : comma - pos);
+            size_t b = topic.find_first_not_of(" \t");
+            size_t e = topic.find_last_not_of(" \t");
+            if (b != std::string::npos) {
+                topic = topic.substr(b, e - b + 1);
+                printf("[net_transport] WARNING: FLOW_NET_ALLOW_INBOUND_TOPICS "
+                       "explicitly allows unauthenticated remote inbound "
+                       "topic '%s'\n", topic.c_str());
+                net_transport_allow_inbound_topic(t, topic.c_str());
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+
     if (dm) {
         discovery_set_unicast_port(dm, t->port);
         discovery_set_change_callback(dm, discovery_cb, t);
@@ -601,6 +841,11 @@ NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
 
 void net_transport_destroy(NetworkTransport* t) {
     if (!t) return;
+    /* 先注销 discovery 回调（R2）：set_callback 与回调串行，
+     * 返回后保证无回调在跑/将跑，防回调 UAF 本对象。
+     * 契约：transport 须先于 discovery 销毁。 */
+    if (t->discovery)
+        discovery_set_change_callback(t->discovery, nullptr, nullptr);
     if (t->running) net_transport_stop(t);
     for (auto* sub : t->subs) {
         message_bus_unsubscribe_ex(t->bus, sub->topic.c_str(),
@@ -649,6 +894,17 @@ int net_transport_start(NetworkTransport* t) {
     t->recv_thread   = std::thread(recv_thread_fn, t);
 
     printf("[net_transport] listening on %s:%u\n", t->bind_addr.c_str(), t->port);
+
+    /* 启动时扫一遍已有拓扑：本端是选举发起方而对端早已
+     * 在线（joined 已错过）时也能建连（R2）。 */
+    if (t->discovery) {
+        TopologyGraph* g = new TopologyGraph();
+        if (discovery_copy_topology(t->discovery, g) == 0) {
+            for (uint32_t i = 0; i < g->node_count; i++)
+                maybe_connect_discovered(t, &g->nodes[i]);
+        }
+        delete g;
+    }
     return 0;
 }
 
@@ -705,23 +961,22 @@ int net_transport_unbridge_topic(NetworkTransport* t, const char* topic) {
 
 int net_transport_allow_inbound_topic(NetworkTransport* t, const char* topic) {
     if (!t || !topic || !topic[0]) return -1;
+    if (topic_is_sensitive(topic))
+        printf("[net_transport] WARNING: explicitly allowing "
+               "unauthenticated remote inbound sensitive topic '%s'\n",
+               topic);
     std::lock_guard<std::mutex> lock(t->bridge_mutex);
-    for (const auto& allowed : t->inbound_topics)
-        if (allowed == topic) return 0;
-    t->inbound_topics.emplace_back(topic);
+    t->inbound_topics[topic]++;  /* 引用计数（R2） */
     return 0;
 }
 
 int net_transport_disallow_inbound_topic(NetworkTransport* t, const char* topic) {
     if (!t || !topic) return -1;
     std::lock_guard<std::mutex> lock(t->bridge_mutex);
-    for (auto it = t->inbound_topics.begin(); it != t->inbound_topics.end(); ++it) {
-        if (*it == topic) {
-            t->inbound_topics.erase(it);
-            return 0;
-        }
-    }
-    return -1;
+    auto it = t->inbound_topics.find(topic);
+    if (it == t->inbound_topics.end()) return -1;
+    if (--it->second <= 0) t->inbound_topics.erase(it);
+    return 0;
 }
 
 int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) {

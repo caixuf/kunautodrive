@@ -11,6 +11,7 @@
 #include "message_bus.h"
 #include "discovery_internal.h"
 #include "serializer.h"
+#include "transport.h"
 
 #include <atomic>
 #include <cmath>
@@ -29,6 +30,15 @@ static std::atomic<int> g_bad{0};
 static std::atomic<int> g_raw_received{0};
 static std::atomic<int> g_control_received{0};
 static std::atomic<int> g_unbridged_received{0};
+static std::atomic<int> g_typed_id_seen{0};
+static std::atomic<int> g_graph_is_copy{0};
+static DiscoveryManager* g_dm_for_cb = nullptr;
+
+static void on_raw(const Message* msg, void* user_data) {
+    if (msg && msg->type_id != 0)
+        g_typed_id_seen.store((int)msg->type_id);
+    ((std::atomic<int>*)user_data)->fetch_add(1);
+}
 
 static void on_large(const Message* msg, void* user_data) {
     (void)user_data;
@@ -196,8 +206,11 @@ static std::vector<uint8_t> build_beacon(const BeaconOpts& o) {
 
 static std::atomic<int> g_joined{0};
 static std::atomic<int> g_left{0};
-static void topo_cb(const TopologyGraph*, const NodeInfo*, bool joined,
-                    void*) {
+static void topo_cb(const TopologyGraph* graph, const NodeInfo*,
+                    bool joined, void*) {
+    /* graph 必须是副本，不是内部拓扑裸指针（R2） */
+    if (g_dm_for_cb && graph != discovery_get_topology(g_dm_for_cb))
+        g_graph_is_copy.fetch_add(1);
     if (joined) g_joined.fetch_add(1);
     else g_left.fetch_add(1);
 }
@@ -231,7 +244,7 @@ int main(void) {
     /* control/cmd 即使桥接出站也不自动获得入站权 */
     if (net_transport_bridge_topic(b, "control/cmd") != 0) return 3;
     message_bus_subscribe(bus_b, "net/large", on_large, nullptr);
-    message_bus_subscribe(bus_b, "net/raw", count_cb, &g_raw_received);
+    message_bus_subscribe(bus_b, "net/raw", on_raw, &g_raw_received);
     message_bus_subscribe(bus_b, "control/cmd", count_cb, &g_control_received);
     message_bus_subscribe(bus_b, "sensor/unbridged", count_cb,
                           &g_unbridged_received);
@@ -379,6 +392,9 @@ int main(void) {
           "typed frame send failed");
     CHECK(wait_until(g_raw_received, 2, 2000),
           "compatible typed frame not delivered");
+    /* typed 身份保真：下游看到 type_id，不降 raw（R2） */
+    CHECK(g_typed_id_seen.load() == (int)0xABCD1234u,
+          "typed identity dropped on inbound publish");
     close(raw);
 
     /* ── 负例 3：连接上限 ────────────────────────────────── */
@@ -409,6 +425,7 @@ int main(void) {
     DiscoveryManager* dm = discovery_create("net_boundary_test",
                                            CAP_PUBLISHER);
     CHECK(dm != nullptr, "discovery_create failed");
+    g_dm_for_cb = dm;
     discovery_set_change_callback(dm, topo_cb, nullptr);
 
     /* advertise 容量：32 个全收，第 33 个显式失败 */
@@ -523,7 +540,330 @@ int main(void) {
     CHECK(peer_alive(dm, "peer1"), "heartbeat did not revive peer");
     CHECK(g_joined.load() == 2, "revive did not fire joined");
 
+    CHECK(g_graph_is_copy.load() >= 1,
+          "topology callback graph is not a copy");
+
+    /* ── R2: HELLO 劫持存活节点被拒 ─────────────────────── */
+    {
+        uint64_t rej0 = discovery_rejected_packets(dm);
+        BeaconOpts hijack; hijack.type = 0; hijack.port = 9999;
+        auto hpkt = build_beacon(hijack);  /* 同 name+pid */
+        struct sockaddr_in from_hijack = from;
+        inet_pton(AF_INET, "10.0.0.99", &from_hijack.sin_addr);
+        discovery_handle_packet(dm, hpkt.data(), hpkt.size(),
+                                &from_hijack);
+        TopologyGraph g;
+        CHECK(discovery_copy_topology(dm, &g) == 0, "copy topo failed");
+        bool ip_kept = false, port_kept = false;
+        for (uint32_t i = 0; i < g.node_count; i++) {
+            if (std::strcmp(g.nodes[i].name, "peer1") == 0) {
+                struct in_addr expect;
+                inet_pton(AF_INET, "10.0.0.5", &expect);
+                ip_kept = g.nodes[i].ipv4_address == expect.s_addr;
+                port_kept = g.nodes[i].unicast_port == 7700;
+            }
+        }
+        CHECK(ip_kept && port_kept,
+              "HELLO hijack overwrote alive node ip/port");
+        CHECK(discovery_rejected_packets(dm) >= rej0 + 1,
+              "HELLO hijack not counted");
+        CHECK(peer_alive(dm, "peer1"), "hijack killed peer");
+    }
+
+    /* ── R2: QUERY/HELLO per-source 限速 ─────────────────── */
+    {
+        uint64_t rl0 = discovery_rate_limited_packets(dm);
+        BeaconOpts q; q.type = 3; q.name = "querier"; q.pid = 555;
+        auto qpkt = build_beacon(q);
+        struct sockaddr_in from_q = from;
+        inet_pton(AF_INET, "10.0.0.7", &from_q.sin_addr);
+        for (int i = 0; i < 12; i++)
+            discovery_handle_packet(dm, qpkt.data(), qpkt.size(), &from_q);
+        CHECK(discovery_rate_limited_packets(dm) >= rl0 + 7,
+              "QUERY replies not rate limited");
+    }
+
     discovery_destroy(dm);
+    g_dm_for_cb = nullptr;
+
+    /* ── R2: 方向分离 + 引用计数 + remap + legacy ────────── */
+    {
+        MessageBus* bus_c = message_bus_create("net_test_c");
+        CHECK(bus_c != nullptr, "bus_c failed");
+        NetworkTransport* c =
+            net_transport_create("127.0.0.1", 17803, bus_c, nullptr);
+        CHECK(c != nullptr, "transport c failed");
+        std::atomic<int> bridged_rx{0}, remap_rx{0}, ctrl_rx{0};
+        /* 只 bridge 出站，不 allow 入站 */
+        CHECK(net_transport_bridge_topic(c, "sensor/bridged") == 0,
+              "bridge failed");
+        message_bus_subscribe(bus_c, "sensor/bridged", count_cb,
+                              &bridged_rx);
+        message_bus_subscribe(bus_c, "control/cmd", count_cb, &ctrl_rx);
+        /* remap: net/src -> control/cmd，只 allow 原 topic */
+        CHECK(message_bus_add_remap(bus_c, "net/src", "control/cmd") == 0,
+              "add remap failed");
+        CHECK(net_transport_allow_inbound_topic(c, "net/src") == 0,
+              "allow net/src failed");
+        CHECK(net_transport_start(c) == 0, "start c failed");
+
+        int fd = raw_connect(17803);
+        CHECK(fd >= 0, "raw connect c failed");
+        CHECK(send_all(fd, build_frame("sensor/bridged", "x",
+                                       [](Message&) {})),
+              "send bridged failed");
+        CHECK(send_all(fd, build_frame("net/src", "evil",
+                                       [](Message&) {})),
+              "send remap failed");
+        CHECK(wait_stats(c, &NetTransportStats::msgs_rejected_topic, 2,
+                         2000),
+              "bridge-only/remap injection not rejected");
+        usleep(200000);
+        CHECK(bridged_rx.load() == 0,
+              "outbound bridge granted inbound (direction conflation)");
+        CHECK(ctrl_rx.load() == 0, "remap bypassed sensitive gate");
+
+        /* 引用计数：allow 两次、disallow 一次仍放行，再 disallow 拒绝 */
+        CHECK(net_transport_allow_inbound_topic(c, "net/ref") == 0, "allow1");
+        CHECK(net_transport_allow_inbound_topic(c, "net/ref") == 0, "allow2");
+        message_bus_subscribe(bus_c, "net/ref", count_cb, &remap_rx);
+        CHECK(net_transport_disallow_inbound_topic(c, "net/ref") == 0,
+              "disallow1");
+        CHECK(send_all(fd, build_frame("net/ref", "a", [](Message&) {})),
+              "send ref a failed");
+        CHECK(wait_until(remap_rx, 1, 2000),
+              "refcounted allow dropped early");
+        CHECK(net_transport_disallow_inbound_topic(c, "net/ref") == 0,
+              "disallow2");
+        CHECK(send_all(fd, build_frame("net/ref", "b", [](Message&) {})),
+              "send ref b failed");
+        CHECK(wait_stats(c, &NetTransportStats::msgs_rejected_topic, 3,
+                         2000),
+              "allow not revoked at refcount zero");
+        usleep(200000);
+        CHECK(remap_rx.load() == 1, "frame delivered after disallow");
+
+        /* legacy 尾随垃圾拒绝、零填充放行 */
+        CHECK(net_transport_allow_inbound_topic(c, "net/legacy") == 0,
+              "allow legacy");
+        std::atomic<int> legacy_rx{0};
+        message_bus_subscribe(bus_c, "net/legacy", count_cb, &legacy_rx);
+        auto build_legacy = [](bool garbage) {
+            Message head{};
+            std::snprintf(head.topic, sizeof(head.topic), "%s",
+                          "net/legacy");
+            std::snprintf(head.sender, sizeof(head.sender), "%s", "old");
+            head.type = MSG_TYPE_PUBLISH;
+            head.data_size = 2;
+            head.endian_marker = ENDIAN_MARKER_LE;
+            head.payload_kind = MSG_PAYLOAD_INLINE;
+            std::string frame;
+            uint32_t net_len = htonl((uint32_t)sizeof(Message));
+            frame.append((const char*)&net_len, 4);
+            std::string body(sizeof(Message), '\0');
+            std::memcpy(&body[0], &head, offsetof(Message, data));
+            body[offsetof(Message, data)] = 'h';
+            body[offsetof(Message, data) + 1] = 'i';
+            if (garbage) body[sizeof(Message) - 1] = 'X';
+            frame += body;
+            return frame;
+        };
+        NetTransportStats lst{};
+        net_transport_get_stats(c, &lst);
+        int fd2 = raw_connect(17803);
+        CHECK(fd2 >= 0 && send_all(fd2, build_legacy(true)),
+              "send legacy garbage failed");
+        CHECK(conn_closed_by_server(fd2), "legacy garbage conn not closed");
+        close(fd2);
+        CHECK(wait_stats(c, &NetTransportStats::msgs_rejected_frame,
+                         lst.msgs_rejected_frame + 1, 2000),
+              "legacy trailing garbage not rejected");
+        CHECK(send_all(fd, build_legacy(false)),
+              "send legacy clean failed");
+        CHECK(wait_until(legacy_rx, 1, 2000),
+              "zero-padded legacy frame not delivered");
+        close(fd);
+        net_transport_stop(c);
+        net_transport_destroy(c);
+        message_bus_destroy(bus_c);
+    }
+
+    /* ── R2: 半帧/空闲超时回收 ───────────────────────────── */
+    {
+        setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        MessageBus* bus_d = message_bus_create("net_test_d");
+        NetworkTransport* d =
+            net_transport_create("127.0.0.1", 17804, bus_d, nullptr);
+        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        CHECK(d != nullptr && net_transport_start(d) == 0, "start d");
+        int fd = raw_connect(17804);
+        CHECK(fd >= 0, "raw connect d");
+        /* 半帧囤积：只发 2 字节长度前缀后沉默 */
+        CHECK(send_all(fd, std::string("\x00\x00", 2)), "send half");
+        CHECK(wait_stats(d, &NetTransportStats::peers_timed_out, 1, 4000),
+              "half-frame peer not timed out");
+        CHECK(conn_closed_by_server(fd), "half-frame conn not closed");
+        close(fd);
+        net_transport_stop(d);
+        net_transport_destroy(d);
+        message_bus_destroy(bus_d);
+    }
+
+    /* ── R2: 环境开关显式授权敏感 topic ──────────────────── */
+    {
+        setenv("FLOW_NET_ALLOW_INBOUND_TOPICS", "control/cmd", 1);
+        MessageBus* bus_e = message_bus_create("net_test_e");
+        NetworkTransport* e =
+            net_transport_create("127.0.0.1", 17805, bus_e, nullptr);
+        unsetenv("FLOW_NET_ALLOW_INBOUND_TOPICS");
+        CHECK(e != nullptr && net_transport_start(e) == 0, "start e");
+        std::atomic<int> ctrl_rx{0};
+        message_bus_subscribe(bus_e, "control/cmd", count_cb, &ctrl_rx);
+        int fd = raw_connect(17805);
+        CHECK(fd >= 0 && send_all(fd, build_frame("control/cmd", "ok",
+                                                  [](Message&) {})),
+              "send env-allowed control failed");
+        CHECK(wait_until(ctrl_rx, 1, 2000),
+              "env-allowed sensitive topic not delivered");
+        close(fd);
+        net_transport_stop(e);
+        net_transport_destroy(e);
+        message_bus_destroy(bus_e);
+    }
+
+    /* ── R2: actuator 模式——订阅 control/cmd 不自动放行 ─── */
+    {
+        MessageBus* bus_f = message_bus_create("net_test_f");
+        DiscoveryManager* dm_f =
+            discovery_create("zzz_actuator_test", CAP_SUBSCRIBER);
+        CHECK(bus_f && dm_f, "actuator fixtures failed");
+        Transport* tr = transport_create(bus_f, dm_f, TRANSPORT_AUTO);
+        CHECK(tr != nullptr, "transport_create AUTO failed");
+        std::atomic<int> ctrl_rx{0}, sub_rx{0};
+        CHECK(transport_subscribe(tr, "control/cmd", count_cb,
+                                  &ctrl_rx) == 0,
+              "subscribe control/cmd failed");
+        CHECK(transport_subscribe(tr, "net/sub", count_cb, &sub_rx) == 0,
+              "subscribe net/sub failed");
+        CHECK(transport_start(tr) == 0, "transport_start failed");
+        /* AUTO net 监听默认端口 7700 loopback */
+        int fd = raw_connect(NET_DEFAULT_PORT);
+        CHECK(fd >= 0, "raw connect actuator failed");
+        CHECK(send_all(fd, build_frame("control/cmd", "evil",
+                                       [](Message&) {})),
+              "send actuator control failed");
+        CHECK(send_all(fd, build_frame("net/sub", "hi",
+                                       [](Message&) {})),
+              "send net/sub failed");
+        CHECK(wait_until(sub_rx, 1, 2000),
+              "non-sensitive subscribe inbound not delivered");
+        usleep(300000);
+        CHECK(ctrl_rx.load() == 0,
+              "subscribe auto-allowed sensitive inbound (H1)");
+        /* 显式授权后放行，撤销后拒绝 */
+        CHECK(transport_allow_remote_inbound(tr, "control/cmd") == 0,
+              "explicit allow failed");
+        CHECK(send_all(fd, build_frame("control/cmd", "ok",
+                                       [](Message&) {})),
+              "send allowed control failed");
+        CHECK(wait_until(ctrl_rx, 1, 2000),
+              "explicitly allowed control not delivered");
+        CHECK(transport_disallow_remote_inbound(tr, "control/cmd") == 0,
+              "explicit disallow failed");
+        CHECK(send_all(fd, build_frame("control/cmd", "evil2",
+                                       [](Message&) {})),
+              "send disallowed control failed");
+        usleep(300000);
+        CHECK(ctrl_rx.load() == 1, "control delivered after disallow");
+        /* 退订回收非敏感 allow */
+        CHECK(transport_unsubscribe(tr, "net/sub", count_cb) == 0,
+              "unsubscribe failed");
+        CHECK(send_all(fd, build_frame("net/sub", "hi2",
+                                       [](Message&) {})),
+              "send post-unsub failed");
+        usleep(300000);
+        CHECK(sub_rx.load() == 1, "inbound allow not reclaimed on unsub");
+        close(fd);
+        transport_stop(tr);
+        transport_destroy(tr);
+        discovery_destroy(dm_f);
+        message_bus_destroy(bus_f);
+    }
+
+    /* ── R2: discovery=NULL 不开 TCP 入站 ─────────────────── */
+    {
+        MessageBus* bus_g = message_bus_create("net_test_g");
+        Transport* tr_auto =
+            transport_create(bus_g, nullptr, TRANSPORT_AUTO);
+        CHECK(tr_auto != nullptr, "AUTO no-discovery create failed");
+        CHECK(transport_start(tr_auto) == 0,
+              "AUTO no-discovery should start local-only");
+        CHECK(transport_remote_peer_count(tr_auto) == 0,
+              "AUTO no-discovery has TCP peers");
+        CHECK(transport_allow_remote_inbound(tr_auto, "control/cmd") != 0,
+              "allow without TCP pretended success");
+        transport_stop(tr_auto);
+        transport_destroy(tr_auto);
+        Transport* tr_remote =
+            transport_create(bus_g, nullptr, TRANSPORT_REMOTE);
+        CHECK(tr_remote != nullptr, "REMOTE no-discovery create failed");
+        CHECK(transport_start(tr_remote) != 0,
+              "REMOTE no-discovery start pretended success");
+        transport_destroy(tr_remote);
+        message_bus_destroy(bus_g);
+    }
+
+    /* ── R2: discovery 选举 + 地址类别 ────────────────────── */
+    {
+        /* 本端名 zzz > 对端 aaa：对端发起，本端不 connect */
+        MessageBus* bus_h = message_bus_create("net_test_h");
+        DiscoveryManager* dm_h =
+            discovery_create("zzz_self", CAP_SUBSCRIBER);
+        NetworkTransport* h =
+            net_transport_create("127.0.0.1", 17806, bus_h, dm_h);
+        CHECK(h != nullptr && net_transport_start(h) == 0, "start h");
+        BeaconOpts peer; peer.name = "aaa_peer"; peer.pid = 4243;
+        peer.port = 17899;
+        auto ppkt = build_beacon(peer);
+        struct sockaddr_in from_p{};
+        from_p.sin_family = AF_INET;
+        from_p.sin_port = htons(5500);
+        inet_pton(AF_INET, "10.0.0.5", &from_p.sin_addr);
+        discovery_handle_packet(dm_h, ppkt.data(), ppkt.size(), &from_p);
+        usleep(300000);
+        CHECK(net_transport_connection_count(h) == 0,
+              "election loser initiated connect");
+        /* loopback 全段 / link-local 不连（本端 aaa 本应发起） */
+        DiscoveryManager* dm_i =
+            discovery_create("aaa_self", CAP_SUBSCRIBER);
+        MessageBus* bus_i = message_bus_create("net_test_i");
+        NetworkTransport* ti =
+            net_transport_create("127.0.0.1", 17807, bus_i, dm_i);
+        CHECK(ti != nullptr && net_transport_start(ti) == 0, "start i");
+        BeaconOpts bad_peer; bad_peer.name = "zzz_peer";
+        bad_peer.pid = 4244; bad_peer.port = 17899;
+        auto bpkt = build_beacon(bad_peer);
+        struct sockaddr_in from_bad = from_p;
+        inet_pton(AF_INET, "127.0.0.2", &from_bad.sin_addr);
+        discovery_handle_packet(dm_i, bpkt.data(), bpkt.size(), &from_bad);
+        BeaconOpts bad2; bad2.name = "zzz_peer2"; bad2.pid = 4245;
+        bad2.port = 17899;
+        auto bpkt2 = build_beacon(bad2);
+        inet_pton(AF_INET, "169.254.1.1", &from_bad.sin_addr);
+        discovery_handle_packet(dm_i, bpkt2.data(), bpkt2.size(),
+                                &from_bad);
+        usleep(300000);
+        CHECK(net_transport_connection_count(ti) == 0,
+              "loopback/link-local HELLO drove connect");
+        net_transport_stop(h);
+        net_transport_destroy(h);
+        discovery_destroy(dm_h);
+        message_bus_destroy(bus_h);
+        net_transport_stop(ti);
+        net_transport_destroy(ti);
+        discovery_destroy(dm_i);
+        message_bus_destroy(bus_i);
+    }
 
     std::printf("network transport boundary tests: PASS\n");
     return 0;

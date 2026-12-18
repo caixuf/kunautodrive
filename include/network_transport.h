@@ -26,19 +26,38 @@
  *   net_transport_allow_inbound_topic(t, "sensor/lidar"); // 远端 → 本地（入站白名单）
  *   net_transport_start(t);
  *
- * ── 入站信任契约（④ 第一刀，2026-12-18）──────────────────
+ * ── 入站信任契约（④ 第一刀 + R2，2026-12-18）────────────
  * 跨机默认不信任入站。TCP 对端无认证（无 TLS/令牌），因此入站帧
  * 必须同时过三道门才 publish 到本地总线：
  *   1. 帧头校验：type 必须为 PUBLISH、payload_kind 必须为 INLINE、
  *      endian_marker 只接受 0/本地序、topic/sender 必须 NUL 结尾且
  *      字符合法、type_id/schema 不丢弃——已注册类型做 schema 兼容
  *      判定，INCOMPATIBLE 或未注册 type_id 一律拒绝（fail-closed，
- *      raw 流量用 type_id=0）。
- *   2. topic 白名单：topic 必须在桥接表（bridge_topic）或入站
- *      白名单（allow_inbound_topic）内。
- *   3. 敏感 topic：含 control/cmd 段的 topic 即使已桥接也默认
- *      拒绝跨机注入，必须显式 allow_inbound_topic 才放行。
+ *      raw 流量用 type_id=0）。typed 帧入站后以 typed publish
+ *      保 type_id 身份投递，不降为 raw。残余风险明说：schema_hash
+ *      对嵌套结构/枚举布局变更可能不变，兼容判定不是布局证明，
+ *      混部升级仍须靠版本纪律（hash 覆盖面登记后续刀）。
+ *      legacy 整结构体帧只接受零填充尾随（data_size 之后全零），
+ *      带垃圾尾随的 legacy 帧拒绝；新发送方一律 compact。
+ *   2. topic 白名单（方向分离）：出站桥接（bridge_topic）不授予
+ *      入站权——advertise 一个 topic 不等于开放同名跨机注入。
+ *      入站只认显式 allow_inbound_topic / 环境变量
+ *      FLOW_NET_ALLOW_INBOUND_TOPICS（逗号分隔，create 时逐条
+ *      日志明示）/ transport_subscribe 的非敏感订阅意图。
+ *      allow 引用计数：多次 allow 须多次 disallow 才撤销，
+ *      transport_unsubscribe 自动回收其订阅登记的 allow。
+ *      总线 remap 后的最终投递 topic 同样须在白名单内，
+ *      remap 不能把白名单 topic 改道成未授权 topic。
+ *   3. 敏感 topic：含 control/cmd 段的 topic 默认拒绝跨机注入；
+ *      transport_subscribe 订阅敏感 topic 不自动放行（本地订阅
+ *      不是跨机授权），只能经显式 allow API 或环境变量开启，
+ *      且启动日志明示该未认证注入面已打开。
  * 拒绝一律计数（NetTransportStats.msgs_rejected_*），不静默。
+ * 连接面：上限 32、per-peer 空闲/半帧超时回收（默认空闲 60s、
+ * 半帧 10s，FLOW_NET_PEER_IDLE_TIMEOUT_MS 可调）、connect
+ * 非阻塞带超时且并发同目标 claim 去重；discovery 自动建连由
+ * (name,pid,port) 较小一方发起，避免双向双连接（手动双向
+ * connect 仍是两条连接，已知限制）。
  * 信任模型边界：白名单只限制「能注入哪些 topic」，不证明对端
  * 身份；同局域网攻击者仍可连上监听端口注入白名单内 topic、
  * 洪水占满连接上限。bind 默认收紧为 127.0.0.1，跨机部署必须
@@ -60,6 +79,11 @@ extern "C" {
 #define NET_RECONNECT_BASE_MS  500
 #define NET_RECONNECT_MAX_MS   30000
 #define NET_FRAME_MAX_SIZE     (MSG_BUS_MAX_DATA_SIZE + 256)
+/* per-peer 超时回收：半帧囤积/空闲连接不得永久占满连接上限。
+ * FLOW_NET_PEER_IDLE_TIMEOUT_MS 环境变量可覆盖空闲超时（测试用），
+ * 半帧超时取其 1/6（默认 60s/10s）。 */
+#define NET_PEER_IDLE_TIMEOUT_MS    60000
+#define NET_CONNECT_TIMEOUT_MS      2000
 /* 单 peer 单周期 drain 预算：合法帧洪水不得无界持 peers_mutex。 */
 #define NET_DRAIN_MAX_FRAMES_PER_CYCLE 64
 #define NET_DRAIN_MAX_BYTES_PER_CYCLE  (512u * 1024u)
@@ -99,8 +123,9 @@ void net_transport_stop(NetworkTransport* t);
 /* ══════════════════════════════════════════════════════════ */
 
 /**
- * 将本地 topic 桥接到所有远端节点。
- * 本地 pub 此 topic → 自动 TCP 转发到所有已连接远端 → 远端 bus pub。
+ * 将本地 topic 桥接到所有远端节点（仅出站）。
+ * 本地 pub 此 topic → 自动 TCP 转发到所有已连接远端。
+ * 桥接不授予入站权：远端同名 topic 注入仍须入站白名单。
  */
 int net_transport_bridge_topic(NetworkTransport* t, const char* topic);
 
@@ -108,14 +133,15 @@ int net_transport_bridge_topic(NetworkTransport* t, const char* topic);
 int net_transport_unbridge_topic(NetworkTransport* t, const char* topic);
 
 /**
- * 显式允许远端向本地注入此 topic（入站白名单）。
- * 敏感 topic（control/cmd 段）只有经此显式配置才接受跨机注入；
- * 非敏感 topic 桥接（bridge_topic）后亦可入站，但接收方只订阅
- * 不发布时应使用本 API 表达入站意图，而不是假桥接出站。
+ * 显式允许远端向本地注入此 topic（入站白名单，引用计数 +1）。
+ * 敏感 topic（control/cmd 段）只有经此显式配置（或环境变量
+ * FLOW_NET_ALLOW_INBOUND_TOPICS）才接受跨机注入，开启时日志
+ * 明示。非敏感 topic 亦须经此 API 或 transport_subscribe
+ * 订阅意图入站，bridge_topic 出站桥接不算数。
  */
 int net_transport_allow_inbound_topic(NetworkTransport* t, const char* topic);
 
-/** 撤销入站白名单条目（桥接表内的非敏感 topic 仍可入站） */
+/** 撤销一次入站白名单登记（引用计数 -1，归零才真正撤销） */
 int net_transport_disallow_inbound_topic(NetworkTransport* t, const char* topic);
 
 /**
@@ -148,6 +174,8 @@ typedef struct {
     uint64_t msgs_rejected_topic;   /**< 入站 topic 不在白名单/敏感未授权 */
     uint64_t msgs_rejected_frame;   /**< 入站帧头/长度非法（连接随之关闭） */
     uint64_t connections_rejected;  /**< 超 NET_MAX_CONNECTIONS 被拒连接 */
+    uint64_t peers_timed_out;       /**< 空闲/半帧超时被回收的 peer */
+    uint64_t connects_deduped;      /**< 并发/重复 connect 被 claim 去重 */
 } NetTransportStats;
 
 void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats);
