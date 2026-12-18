@@ -12,6 +12,13 @@ extern "C" {
 #define ROUTER_MAX_EDGES   32768   /* 完整 city_grid：~2 万有向边 */
 #define ROUTER_MAX_PATH    256
 
+/* lane id 域契约（2026-12-18 ⑮第二块收口）：id 必须是
+ * [0, ROUTER_MAX_LANES) 内唯一整数。A* 的 g_score/parent/closed
+ * 均按 id 直接索引定长数组，域外 id（负数/>=8192）此前可达
+ * 堆越界读写——add_lane/add_edge/astar 入口一律显式拒绝，
+ * 不再有「超上限回退线性扫」的兼容面（仓内调用方 id 均为
+ * 小整数顺序分配，JSON 建图 id 即 lanes[] 下标）。 */
+
 /* 车道段 */
 typedef struct {
     int     id;             /* 车道段唯一 ID */
@@ -55,6 +62,8 @@ typedef struct {
 /**
  * 初始化路由图（堆分配 lanes/edges/lane_index，清空计数）。
  * 用完后必须调用 router_graph_free() 释放。
+ * 分配失败时内部指针为 NULL，后续 add/astar 一律返回 -1
+ * 显式失败，不解引用空指针冒充空图成功。
  */
 void router_graph_init(RouterGraph* g);
 
@@ -64,7 +73,9 @@ void router_graph_init(RouterGraph* g);
 void router_graph_free(RouterGraph* g);
 
 /**
- * 添加车道段。
+ * 添加车道段。id 须在 [0, ROUTER_MAX_LANES) 且未被占用，
+ * 坐标/speed_limit 须有限、speed_limit >= 0。
+ * @return 0=成功，-1=参数非法/重复 id/图满/未初始化（不写入）
  */
 int router_add_lane(RouterGraph* g, int id, double start_x, double end_x,
                     int lane_idx, int road_id, double speed_limit);
@@ -79,25 +90,38 @@ int router_add_lane_xy(RouterGraph* g, int id, double start_x, double end_x,
 
 /**
  * 添加拓扑边。type=0(后继), 1(左邻), 2(右邻)。
- * cost 自动按 length + lane_change_penalty 计算。
+ * from_id/to_id 须为已添加的 lane（先加 lane 再加边），
+ * 指向不存在 lane 的边显式拒绝，不留给 A* 扩张时越界/幻影节点。
+ * cost 初始 0，由 router_build_topology 按 length/penalty 赋值；
+ * 不调 build_topology 直接 astar 时全部边代价为 0（合法，见 astar）。
+ * @return 0=成功，-1=参数非法/端点不存在/边表满（不写入）
  */
 int router_add_edge(RouterGraph* g, int from_id, int to_id, int type);
 
 /**
  * 自动构建车道拓扑：为同一lane_idx的相邻车道段加后继边，
- * 为同一road_id的相邻lane_idx加左右邻边。
- * lane_change_penalty: 变道惩罚代价（米等效）。
+ * 为同一road_id的相邻lane_idx加左右邻边，并给全部边赋代价
+ * （后继=源 lane 长度，邻边=lane_change_penalty）。
+ * lane_change_penalty 须有限且 >= 0（负代价破坏 A* 最优性）。
+ * @return 0=成功；-1=penalty 非法（不改图）或边表满导致拓扑
+ *         只建了一部分（已加边保留，调用方不得当完整拓扑用）
  */
-void router_build_topology(RouterGraph* g, double lane_change_penalty);
+int router_build_topology(RouterGraph* g, double lane_change_penalty);
 
 /**
- * A* 路径搜索。
+ * A* 路径搜索（decrease-key 用 lazy deletion + 陈旧条目跳过，
+ * 启发式按全图最小「代价/中心距」比缩放保证 admissible，
+ * 返回路径为真最优；边代价须有限且 >= 0，0 代价合法）。
  *
  * @param g         路由图
- * @param from_id   起点车道段 ID
- * @param to_id     终点车道段 ID
+ * @param from_id   起点车道段 ID（须存在于图中）
+ * @param to_id     终点车道段 ID（须存在于图中）
  * @param path      输出路径
- * @return          0=成功, -1=无路可达
+ * @return          0=成功（path 为完整最优路径）；
+ *                  -1=无路可达/起终点不存在或域外/边代价非法/参数非法；
+ *                  -2=最优路径超过 ROUTER_MAX_PATH 段，无法完整
+ *                     交付（path->count=0，不返回截断的半截路径
+ *                     冒充成功——旧实现静默截断且起点段丢失）
  */
 int router_astar(const RouterGraph* g, int from_id, int to_id, RouterPath* path);
 
@@ -123,8 +147,12 @@ int router_lane_at(const RouterGraph* g, int road_id, int lane_idx, double x);
  * @param g                   目标图（调用前先 router_graph_init）
  * @param road_net_json       road_network 对象 JSON 字符串（含 edges[]）
  * @param lane_change_penalty 变道惩罚（米等效）
- * @param out_lane_count      输出 lane 数（可 NULL）
- * @return 0=成功（可能 0 lane），-1=JSON 解析失败
+ * @param out_lane_count      输出已注册 lane 数（可 NULL；失败时为
+ *                            失败前已注册数，图为部分构建状态，
+ *                            调用方应 router_graph_free 后弃用）
+ * @return 0=成功（可能 0 lane）；-1=JSON 解析失败/penalty 非法/
+ *         lane 字符串 id 重复/数值字段溢出/图满或 OOM 导致
+ *         部分构建（旧实现图满/OOM 也返回 0 冒充完整图）
  */
 int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                                double lane_change_penalty, int* out_lane_count);

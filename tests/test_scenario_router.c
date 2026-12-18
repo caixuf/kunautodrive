@@ -6,6 +6,8 @@
  *   2. 二维网格大地图（>256 lane，逼近 city_grid 规模）A* 求含转向路径
  *   3. 断链不可达
  *   4. router_add_lane_xy 长度用二维欧氏
+ *   5. ⑮第二块负例：id 域/重复/端点/负代价、decrease-key 最优、
+ *      路径超长 -2、JSON seq 错位/重复 id
  */
 #include "scenario_router.h"
 #include <math.h>
@@ -230,6 +232,143 @@ static void test_map_json_turn_route(void) {
     PASS();
 }
 
+/* ── ⑮第二块负例：id 域/重复/端点/代价 fail-closed ── */
+static void test_id_domain_and_validation(void) {
+    TEST("id domain/duplicate/endpoint validation");
+    RouterGraph g;
+    router_graph_init(&g);
+    ASSERT(router_add_lane_xy(&g, 0, 0, 100, 0, 0, 0, 0, 20.0) == 0, "lane0");
+    ASSERT(router_add_lane_xy(&g, -1, 0, 100, 0, 0, 0, 0, 20.0) == -1,
+           "negative id must reject");
+    ASSERT(router_add_lane_xy(&g, ROUTER_MAX_LANES, 0, 100, 0, 0, 0, 0, 20.0) == -1,
+           "id>=MAX must reject (was heap OOB in astar)");
+    ASSERT(router_add_lane_xy(&g, 0, 0, 100, 0, 0, 0, 0, 20.0) == -1,
+           "duplicate id must reject");
+    ASSERT(router_add_lane_xy(&g, 1, NAN, 100, 0, 0, 0, 0, 20.0) == -1,
+           "NaN coord must reject");
+    ASSERT(router_add_lane_xy(&g, 1, 0, 100, 0, 0, 0, 0, -5.0) == -1,
+           "negative speed must reject");
+    ASSERT(g.lane_count == 1, "rejected lanes must not register");
+    ASSERT(router_add_lane_xy(&g, 1, 100, 200, 0, 0, 0, 0, 20.0) == 0, "lane1");
+    ASSERT(router_add_edge(&g, 0, 99, 0) == -1, "edge to nonexistent lane");
+    ASSERT(router_add_edge(&g, -1, 1, 0) == -1, "edge from negative id");
+    ASSERT(router_add_edge(&g, 0, ROUTER_MAX_LANES, 0) == -1, "edge to OOB id");
+    ASSERT(router_add_edge(&g, 0, 1, 3) == -1, "edge type out of range");
+    ASSERT(g.edge_count == 0, "rejected edges must not register");
+    ASSERT(router_add_edge(&g, 0, 1, 0) == 0, "valid edge");
+    RouterPath p;
+    ASSERT(router_astar(&g, -1, -1, &p) == -1 && p.count == 0,
+           "astar(-1,-1) must not fake success");
+    ASSERT(router_astar(&g, 99, 99, &p) == -1, "from==to nonexistent");
+    ASSERT(router_astar(&g, 0, 99, &p) == -1, "goal nonexistent");
+    ASSERT(router_astar(&g, ROUTER_MAX_LANES, 1, &p) == -1, "start OOB id");
+    ASSERT(router_astar(&g, 0, 0, &p) == 0 && p.count == 1, "from==to exists");
+    /* 负/NaN 边代价：显式失败不产次优路径 */
+    g.edges[0].cost = -1.0;
+    ASSERT(router_astar(&g, 0, 1, &p) == -1 && p.count == 0, "negative cost");
+    g.edges[0].cost = NAN;
+    ASSERT(router_astar(&g, 0, 1, &p) == -1, "NaN cost");
+    g.edges[0].cost = 100.0;
+    ASSERT(router_astar(&g, 0, 1, &p) == 0 && p.count == 2, "recovered cost");
+    ASSERT(router_build_topology(&g, -8.0) == -1, "negative penalty");
+    ASSERT(router_build_topology(&g, NAN) == -1, "NaN penalty");
+    router_graph_free(&g);
+    PASS();
+}
+
+/* decrease-key：先贵后廉的节点必须以廉代价扩张（旧实现 in_open
+ * 阻止二次 push、扩张用陈旧 cur_g，总代价报 101 而非最优 3） */
+static void test_decrease_key_optimal(void) {
+    TEST("decrease-key finds true optimum");
+    RouterGraph g;
+    router_graph_init(&g);
+    for (int i = 0; i < 4; i++)
+        router_add_lane_xy(&g, i, 0, 0, 0, 0, 0, 0, 20.0); /* 同中心 h=0 */
+    router_add_edge(&g, 0, 1, 0);
+    router_add_edge(&g, 0, 2, 0);
+    router_add_edge(&g, 2, 1, 0);
+    router_add_edge(&g, 1, 3, 0);
+    g.edges[0].cost = 100.0;
+    g.edges[1].cost = 1.0;
+    g.edges[2].cost = 1.0;
+    g.edges[3].cost = 1.0;
+    RouterPath p;
+    ASSERT(router_astar(&g, 0, 3, &p) == 0, "astar should succeed");
+    ASSERT(p.count == 4 && p.lane_ids[0] == 0 && p.lane_ids[1] == 2 &&
+           p.lane_ids[2] == 1 && p.lane_ids[3] == 3, "optimal path 0-2-1-3");
+    ASSERT(fabs(p.total_cost - 3.0) < 1e-9,
+           "total_cost must be optimum 3, got %.1f", p.total_cost);
+    router_graph_free(&g);
+    PASS();
+}
+
+/* 路径超 ROUTER_MAX_PATH：-2 显式失败，不截断半截冒充成功 */
+static void test_path_too_long(void) {
+    TEST("path longer than ROUTER_MAX_PATH returns -2");
+    RouterGraph g;
+    router_graph_init(&g);
+    int n = ROUTER_MAX_PATH + 44;  /* 300 段链 */
+    for (int i = 0; i < n; i++)
+        router_add_lane_xy(&g, i, i * 10.0, (i + 1) * 10.0, 0, 0, 0, 0, 20.0);
+    for (int i = 0; i < n - 1; i++) router_add_edge(&g, i, i + 1, 0);
+    for (int i = 0; i < g.edge_count; i++) g.edges[i].cost = 10.0;
+    RouterPath p;
+    ASSERT(router_astar(&g, 0, n - 1, &p) == -2 && p.count == 0,
+           "300-lane path must return -2 count=0");
+    ASSERT(router_astar(&g, 0, ROUTER_MAX_PATH - 1, &p) == 0 &&
+           p.count == ROUTER_MAX_PATH, "256-lane path exactly fits");
+    router_graph_free(&g);
+    PASS();
+}
+
+/* JSON：无 id lane 夹在中间时 successors 不得错挂（seq 错位回归）；
+ * 重复 lane id / NaN penalty 显式失败 */
+static const char* SEQ_SKIP_JSON =
+    "{\"edges\":["
+    " {\"id\":0,\"lanes\":["
+    "   {\"direction\":1,\"index\":9,\"centerline\":[[0,0],[50,0]]},"
+    "   {\"id\":\"a.lane.1\",\"direction\":1,\"index\":1,"
+    "    \"centerline\":[[0,0],[100,0]],\"successors\":[\"b.lane.1\"]}]},"
+    " {\"id\":1,\"lanes\":["
+    "   {\"id\":\"b.lane.1\",\"direction\":1,\"index\":1,"
+    "    \"centerline\":[[100,0],[200,0]],\"successors\":[]}]}"
+    "]}";
+static const char* DUP_ID_JSON =
+    "{\"edges\":["
+    " {\"id\":0,\"lanes\":[{\"id\":\"x.lane.1\",\"direction\":1,\"index\":1,"
+    "   \"centerline\":[[0,0],[100,0]],\"successors\":[]}]},"
+    " {\"id\":1,\"lanes\":[{\"id\":\"x.lane.1\",\"direction\":1,\"index\":1,"
+    "   \"centerline\":[[100,0],[200,0]],\"successors\":[]}]}"
+    "]}";
+
+static void test_map_json_seq_and_dup(void) {
+    TEST("map json: id-less lane seq / duplicate id");
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    ASSERT(router_build_from_map_json(&g, SEQ_SKIP_JSON, 8.0, &lane_count) == 0,
+           "build with id-less lane should succeed");
+    ASSERT(lane_count == 2, "id-less lane skipped, got %d", lane_count);
+    int a = router_lane_id_in_road(&g, 0, 1, 1);
+    int b = router_lane_id_in_road(&g, 1, 1, 1);
+    ASSERT(a >= 0 && b >= 0, "lane lookup");
+    RouterPath p;
+    ASSERT(router_astar(&g, a, b, &p) == 0 && p.count == 2,
+           "successor must hang on a->b, not self-loop");
+    router_graph_free(&g);
+
+    router_graph_init(&g);
+    ASSERT(router_build_from_map_json(&g, DUP_ID_JSON, 8.0, &lane_count) == -1,
+           "duplicate lane string id must fail");
+    router_graph_free(&g);
+
+    router_graph_init(&g);
+    ASSERT(router_build_from_map_json(&g, SEQ_SKIP_JSON, NAN, &lane_count) == -1,
+           "NaN penalty must fail");
+    router_graph_free(&g);
+    PASS();
+}
+
 int main(void) {
     printf("=== scenario_router A* tests ===\n");
     test_straight_chain();
@@ -240,6 +379,10 @@ int main(void) {
     test_map_json_build_and_astar();
     test_map_json_no_cross_direction_neighbors();
     test_map_json_turn_route();
+    test_id_domain_and_validation();
+    test_decrease_key_optimal();
+    test_path_too_long();
+    test_map_json_seq_and_dup();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
