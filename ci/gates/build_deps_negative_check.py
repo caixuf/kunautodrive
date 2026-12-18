@@ -996,7 +996,13 @@ def main() -> int:
             （--tool`chain、$strict`Args、KUN_STRICT_`DEPS
             拼回原名再判定，`$ 字面美元不算插值）；转发
             整元素匹配（x-DKUN_STRICT_DEPS=ON 子串命中不算
-            转发，变量名大小写须精确，引用只认引号外）。"""
+            转发，变量名大小写须精确，引用只认引号外）。
+            R16 架构：词法状态机认 here-string 与块注释
+            （撇号不再脱同步跳过反引号归一，注释/here-string
+            里的假转发不置来源）；cmake 裸 token 终止符只认
+            空白/行尾（=ON, 与 =ON) 的后缀是参数本体）。"""
+
+            probs = []
 
             def normalize_backticks(text: str) -> str:
                 """反引号转义归一（R15 双席）：PowerShell 转义符
@@ -1007,7 +1013,24 @@ def main() -> int:
                 后的字面标点（`$ `\" `# 等）换占位符，不再被
                 当语法/插值/引号；双引号内 `n/`t 等控制转义
                 同占位，`u{XXXX} 解码回真字符。行尾反引号
-                续行保留给逻辑行拼接。"""
+                续行保留给逻辑行拼接。
+                R16 架构：词法形态全集——块注释 <#...#>（可
+                嵌套）整段剥成空白、here-string @'...'@ /
+                @"..."@ 整段消费成空字面量，两者内容里的
+                撇号不再让扫描器误入单引号状态、跳过其后
+                代码的反引号归一（R15 亲跑逃逸：
+                here-string/块注释含 it's 后塞
+                --tool`chain / -DKUN_STRICT_`DEPS=OFF 全
+                放行）；注释与 here-string 里的假转发赋值
+                同样不置来源。here-string 内容含
+                strict/cfg/KUN/toolchain 提及、或双引号
+                here-string 含 $(...) 子表达式（可执行
+                任意代码），一律报非 canonical；简单变量
+                插值占位符保留 token 供下游判定——
+                内容是字符串值而非代码，gate 不替它背书。
+                未闭合的块注释/here-string、以及代码位置
+                出现非法 here-string 开头（@' / @" 后同行
+                还有非空白）fail-closed 报。"""
                 out, i, n = [], 0, len(text)
                 in_single = in_double = False
                 while i < n:
@@ -1028,6 +1051,98 @@ def main() -> int:
                             out.append(ch)
                             i += 1
                             continue
+                    elif text.startswith("<#", i):
+                        # 块注释（R16）：整段剥成空白（保留
+                        # 换行），可嵌套；内容里的撇号/假
+                        # 转发不进任何状态。未闭合 fail-closed。
+                        depth, j = 1, i + 2
+                        while j < n and depth:
+                            if text.startswith("<#", j):
+                                depth += 1
+                                j += 2
+                            elif text.startswith("#>", j):
+                                depth -= 1
+                                j += 2
+                            else:
+                                j += 1
+                        if depth:
+                            probs.append(
+                                f"{label} unterminated block "
+                                "comment (unscannable, "
+                                "fail-closed)")
+                            j = n
+                        out.append("".join(
+                            "\n" if c == "\n" else " "
+                            for c in text[i:j]))
+                        i = j
+                        continue
+                    elif ch == "@" and i + 1 < n \
+                            and text[i + 1] in "\"'":
+                        # here-string（R16）：开头 @' / @" 须
+                        # 是行尾（其后只许空白），结尾定界符
+                        # 须在行首。整段消费成空字面量 +
+                        # 等量换行，内容撇号不脱同步。
+                        quote = text[i + 1]
+                        eol = text.find("\n", i)
+                        if eol < 0:
+                            eol = n
+                        if text[i + 2:eol].strip():
+                            probs.append(
+                                f"{label} malformed here-string "
+                                "opener (unscannable, "
+                                "fail-closed)")
+                            out.append(ch)
+                            i += 1
+                            continue
+                        close = text.find(
+                            "\n" + quote + "@", eol)
+                        if close < 0:
+                            probs.append(
+                                f"{label} unterminated "
+                                "here-string (unscannable, "
+                                "fail-closed)")
+                            content, j = text[eol:n], n
+                        else:
+                            content = text[eol:close]
+                            j = close + 3
+                        # 内容扫描按去反引号后的运行时文本
+                        # （--tool`chain 拼回原名）；双引号
+                        # here-string 的子表达式 $(...) 可
+                        # 执行任意代码，一律报。简单变量插值
+                        # （demo.ps1 throw 里的 $winlibs）合法：
+                        # 占位符保留插值 token，下游元素/
+                        # 提及判定照常看见它（整串插值元素
+                        # 仍被 cfg_element_ok 拒）。
+                        if re.search(
+                                r"strictArgs|cfgArgs|"
+                                r"KUN_STRICT_|"
+                                r"KUN_ALLOW_(?:UNVERIFIED|CUSTOM)|"
+                                r"CMAKE_TOOLCHAIN_FILE|"
+                                r"CMAKE_PROJECT_|--toolchain|"
+                                r"Env:KUN|-U\s*\S*KUN|"
+                                r"(?<![\w-])-C(?:[\s\"',)\]]|"
+                                r"[\w./\\-]+\.cmake)",
+                                content.replace("`", ""),
+                                re.IGNORECASE) or (
+                                quote == '"' and "$(" in content):
+                            probs.append(
+                                f"{label} here-string carries "
+                                "strict/toolchain mention or "
+                                "subexpression (non-canonical)")
+                        if quote == '"':
+                            _toks = re.findall(
+                                r"\$[A-Za-z_]\w*"
+                                r"(?::[A-Za-z_]\w*)?",
+                                re.sub(r"`.", "", content,
+                                       flags=re.DOTALL))
+                            out.append(
+                                '"' + " ".join(_toks) + '"')
+                        else:
+                            out.append("''")
+                        out.append("\n" * (
+                            content.count("\n") + 1))
+                        i = j
+                        continue
                     elif ch == "'":
                         in_single = True
                         out.append(ch)
@@ -1080,7 +1195,6 @@ def main() -> int:
                     i += 1
                 return "".join(out)
 
-            probs = []
             text = normalize_backticks(text)
             # 逻辑行：反引号续行 + 括号未闭合续行（cfgArgs 多行
             # @(...) + $strictArgs 形态）。
@@ -1243,14 +1357,19 @@ def main() -> int:
                         i += 1
                 rest = "".join(residual)
                 # 引号外整 token 转发（cmake 行裸 -D 形态）：
-                # 前须是行首/空白/括号/逗号，后须是空白/逗号/
-                # 右括号/行尾，=ON;OFF 与 x-DKUN... 不在此列。
+                # 前须是行首/空白/括号/逗号，后须是空白/行尾
+                # （R16 架构：cmake 行上 , / ) / ] 是参数本体
+                # 不是终止符，-DKUN_STRICT_DEPS=ON, 的 cache
+                # 值是 "ON,"、if() 为假，此前按数组上下文
+                # 终止符放行；数组里裸元素本就过不了元素
+                # 白名单，收紧不误伤 canonical 形态）。
+                # =ON;OFF 与 x-DKUN... 不在此列。
                 tok = re.compile(
                     r"(?<![^\s(\[,+])-D\s*KUN_STRICT_DEPS"
                     r"(?::[A-Za-z]+)?=(?:(?i:ON)|"
                     r"\$\(\s*\$env:KUN_STRICT_DEPS\s*\.\s*"
                     r"Trim\s*\(\s*\)\s*\))"
-                    r"(?=$|[\s,)\]])")
+                    r"(?=$|\s)")
                 rest, cnt = tok.subn(" ", rest)
                 ok += cnt
                 if "kun_strict_deps" in rest.lower():
@@ -2069,6 +2188,60 @@ def main() -> int:
                 '$strictArgs = @("-dkun_strict_deps=on")\n'
                 'cmake --preset x @strictArgs\n',
                 "$cfgArgs = @('-DFOO=$strictArgs')\n"
+                'cmake @cfgArgs\n',
+                # R16 架构：here-string/块注释撇号脱同步
+                # （其后反引号不再归一，toolchain/OFF 全
+                # 放行）；注释/here-string 假转发不置来源；
+                # 未闭合/非法开头 fail-closed；cmake 裸
+                # token 后缀 , / ) / ] 是参数本体不是终止符。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$x = @'\nit's\n'@\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "<#\nit's\n#>\n"
+                '$cfgArgs = @("-DKUN_STRICT_`DEPS=OFF") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "<# it's #> "
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '<# outer <# inner #> '
+                "it's still comment #>\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '<# $strictArgs = '
+                '@("-DKUN_STRICT_DEPS=ON") #>\n'
+                'cmake --preset x @strictArgs\n',
+                "$x = @'\n"
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "'@\n"
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$x = @"\n$($strictArgs = @())\n"@\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '<# never closed\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$x = @'\nnever\n"
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs '
+                '-DKUN_STRICT_DEPS=ON,\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs '
+                '-DKUN_STRICT_DEPS=ON)\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs '
+                '-DKUN_STRICT_DEPS=ON]\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n$x\n"@) + $strictArgs\n'
                 'cmake @cfgArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
@@ -2117,6 +2290,29 @@ def main() -> int:
                 '+ $strictArgs\n'
                 'cmake @cfgArgs\n',
                 "$strictArgs = @('-DKUN_STRICT_DEPS=ON')\n"
+                'cmake --preset x @strictArgs\n',
+                # R16：here-string/块注释含撇号的合法形态、
+                # 注释假转发后真转发、cmake 裸 ON 整 token
+                # 不误报。
+                "$x = @'\nit's fine\n'@\n"
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                '$x = @"\nit\'s fine\n"@\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                "<# it's a comment\nspanning lines #>\n"
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                '<# $strictArgs = @() #>\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs '
+                '-DKUN_STRICT_DEPS=ON -B build\n',
+                # demo.ps1 throw here-string 简单插值形态。
+                'throw @"\nMinGW not found.\n'
+                'Place WinLibs under: $winlibs\n"@\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 'cmake --preset x @strictArgs\n']:
             if ps1_strict_problems(good_ps1, "synth.ps1"):
                 problems.append(
