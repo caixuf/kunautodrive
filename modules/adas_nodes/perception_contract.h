@@ -60,14 +60,29 @@
  *      （dropped_nonfinite_total），不许与完好帧无声同形；
  *      ObstacleList 加 degraded 字段前，计数/WARN 是唯一显形面，
  *      阈值须靠该计数在真实数据上校准后再收紧。
+ *      valid 口径（R4）：有限 **且在消费方实际量程内**（perception =
+ *      球面 [min,max] range；BEV = 光栅化网格矩形，见
+ *      bev_pre_sensor_cloud_stats）。量程外有限点既不算 valid 也不算
+ *      非有限——51 个量程外有限点 + 49 个 NaN 必须判坏帧，不得靠
+ *      量程外点凑 valid 发空帧刷 health。
  *   6. 模态降级帧（雷达单独出帧）：id 带雷达命名空间、到达新鲜度门
  *      同主输入、计数+节流 WARN，且**不刷新 health/心跳**——主模态
  *      失效必须在 health 面可见，不许被降级帧掩盖（R2 两席共抓）。
+ *   7. 降级计数导出（R4）：dropped_nonfinite_total / dropped_events /
+ *      ts_clamp_count / ts_missing_count（ts=0 缺失单独记账）/
+ *      bad_frame_count / stale_drop_count 必须机器可读：
+ *      perception/bev/stereo 每 50 帧发 perception/debug JSON（node
+ *      字段区分，格式 perception_format_debug_json 单源），
+ *      traversability 进自身 JSON。WARN 按事件计数节流（首发必报，
+ *      perception_warn_due），不得按 frame_id 取模——偶发单帧丢失
+ *      会无声。ObstacleList degraded 字段落地前（⑫+msg 门禁协同），
+ *      debug 面是下游区分阈值内降级帧与完好帧的唯一机器可读来源。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
 
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -127,46 +142,78 @@ static inline int perception_health_from_last_publish(uint64_t last_publish_us,
     return (now_us - started_us) <= PERCEPTION_HEALTH_STARTUP_GRACE_US ? 0 : -1;
 }
 
-/** 出口时间戳：输入采样时刻优先，缺失（0）才用到达时刻。
- *  注意：本函数不做合理性校验，节点出口须用下面的钳制版。 */
-static inline uint64_t perception_timestamp_or_arrival(uint64_t input_ts_us,
-                                                       uint64_t arrival_us) {
-    return input_ts_us != 0 ? input_ts_us : arrival_us;
-}
-
-/**
- * 出口时间戳校验（R3 可靠性席 H2）：input_ts 与 arrival 必须同属
- * clock_now_us() 域。返回出口时间戳，**返回 0 = 整帧拒绝**（调用方
- * 停发+计数，不许发帧）：
- *  - 采样陈旧超过 max_age_us（旧帧重放/排队）→ 拒绝。R2 版在此
- *    回退 arrival 把旧采样洗成「刚刚采样」，下游采样龄期防线被
- *    钳制本身拆掉，现封死；
- *  - arrival 为 0（到达时刻未知，无从校验）→ 拒绝；
- *  - input 缺失（0）→ 回退 arrival，*adjusted=1；
- *  - input 在未来（任意偏斜）→ 钳到 arrival，*adjusted=1（重打戳
- *    是有界修正且计数显形；不透传，下游不算负龄期）；
- *  - 界内（arrival-max_age <= input <= arrival）原样透传采样时刻。
- */
-static inline uint64_t perception_resolve_input_timestamp(uint64_t input_ts_us,
-                                                          uint64_t arrival_us,
-                                                          uint64_t max_age_us,
-                                                          int* adjusted) {
-    if (adjusted) *adjusted = 0;
+/* R3 采样时刻校验：出口时间戳 = 输入采样时刻，但必须过校验——
+ *   input_ts == 0（生产者不打戳）→ 回退到达时刻；
+ *   input_ts > arrival（未来，时钟域不一致/伪造）→ 钳到到达；
+ *   arrival - input_ts > max_age（陈旧采样，如旧帧重放）→ 返回 0，
+ *     调用方整帧拒绝，不得回退到达时刻把旧数据洗成新鲜帧；
+ *   界内 → 原样透传。
+ * arrival_us == 0（到达时刻未知）→ 返回 0 fail-closed。
+ * R4：修正原因分账——MISSING（ts=0，陈旧门整体失效、旧数据重放与
+ * 新鲜采样不可区分）与 FUTURE（时钟域不一致）是两种病，混账事后
+ * 不可见。调用方：ts_clamp_count 记总数，ts_missing_count 单记
+ * MISSING，持续 ts=0 必须 WARN 出声（首发必报）+ debug 导出。
+ * （无校验版 perception_timestamp_or_arrival 已删，R4：生产零调用
+ * 的死函数留在契约头，下个节点误用即绕过陈旧门。） */
+#define PERCEPTION_TS_OK      0
+#define PERCEPTION_TS_MISSING 1
+#define PERCEPTION_TS_FUTURE  2
+static inline uint64_t perception_resolve_input_timestamp_ex(
+        uint64_t input_ts_us, uint64_t arrival_us, uint64_t max_age_us,
+        int* adjusted_kind) {
+    if (adjusted_kind) *adjusted_kind = PERCEPTION_TS_OK;
     if (arrival_us == 0) return 0;
     if (input_ts_us == 0) {
-        if (adjusted) *adjusted = 1;
+        if (adjusted_kind) *adjusted_kind = PERCEPTION_TS_MISSING;
         return arrival_us;
     }
     if (input_ts_us > arrival_us) {
-        if (adjusted) *adjusted = 1;
+        if (adjusted_kind) *adjusted_kind = PERCEPTION_TS_FUTURE;
         return arrival_us;
     }
     if (arrival_us - input_ts_us > max_age_us) return 0;
     return input_ts_us;
 }
+static inline uint64_t perception_resolve_input_timestamp(
+        uint64_t input_ts_us, uint64_t arrival_us, uint64_t max_age_us,
+        int* adjusted) {
+    int kind = PERCEPTION_TS_OK;
+    uint64_t ts = perception_resolve_input_timestamp_ex(
+        input_ts_us, arrival_us, max_age_us, &kind);
+    if (adjusted) *adjusted = (kind != PERCEPTION_TS_OK);
+    return ts;
+}
+
+/* R4 WARN 节流：按事件计数，首发必报、其后每 50 次事件报一次。
+ * 旧写法 frame_id % 50 == 0 与丢失事件无关，偶发单帧丢失大概率
+ * 无声、首次丢失不保证可见。event_count 为自增后的事件序号（≥1）。 */
+static inline int perception_warn_due(uint32_t event_count) {
+    return event_count == 1u || (event_count % 50u) == 0u;
+}
+
+/* R4 perception/debug 统一格式（单源，perception/bev/stereo 共用）。
+ * 返回写入长度（不含 NUL），缓冲不足返回 -1 不截断发布。 */
+static inline int perception_format_debug_json(
+        char* buf, size_t cap, const char* node, uint32_t frame_id,
+        uint32_t dropped_nonfinite_total, uint32_t dropped_events,
+        uint32_t ts_clamp_count, uint32_t ts_missing_count,
+        uint32_t bad_frame_count, uint32_t stale_drop_count) {
+    if (!buf || cap == 0 || !node) return -1;
+    int n = snprintf(buf, cap,
+        "{\"node\":\"%s\",\"frame_id\":%u,"
+        "\"dropped_nonfinite_total\":%u,\"dropped_events\":%u,"
+        "\"ts_clamp_count\":%u,\"ts_missing_count\":%u,"
+        "\"bad_frame_count\":%u,\"stale_drop_count\":%u}",
+        node, frame_id, dropped_nonfinite_total, dropped_events,
+        ts_clamp_count, ts_missing_count, bad_frame_count,
+        stale_drop_count);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
 
 /**
- * 点云帧有效性（R2 可靠性席 H1 部分坏帧）：
+ * 点云帧有效性（R2 可靠性席 H1 部分坏帧；valid 口径 R4 见契约 §5：
+ * 有限且消费量程内，量程外有限点不进 valid 也不进 nonfinite）：
  *  - 契约违反（count 超容量）= 坏帧；
  *  - count>0、有效点为零且存在非有限丢弃 = 坏帧（障碍点全 NaN、
  *    其余量程外时旧判定发确证空帧假清，现封死）；

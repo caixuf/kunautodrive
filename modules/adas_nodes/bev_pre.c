@@ -10,6 +10,7 @@
  */
 #include "bev_pre.h"
 
+#include <stddef.h>
 #include <string.h>
 
 void bev_pre_config_default(BevPreConfig* cfg) {
@@ -40,6 +41,9 @@ static int cell_index(double v) {
 static int project_cell(const BevPreConfig* cfg,
                         double x_body, double y_body,
                         int* ix, int* iy) {
+    /* ⑪ R4：非有限坐标不得进 cell_index 的 floor→int 强转（UB）。
+     * 阈值内 NaN 点仍会进光栅化，在此统一判图外。 */
+    if (!isfinite(x_body) || !isfinite(y_body)) return 0;
     const double res_x = (2.0 * cfg->range_x) / cfg->w;
     const double res_y = (2.0 * cfg->range_y_half) / cfg->h;
 
@@ -49,6 +53,30 @@ static int project_cell(const BevPreConfig* cfg,
     *ix = c;
     *iy = r;
     return 1;
+}
+
+void bev_pre_sensor_cloud_stats(const BevPreConfig* cfg,
+                                const BevSensorPoint* points, int n_points,
+                                uint32_t* valid_out,
+                                uint32_t* nonfinite_out,
+                                uint32_t* out_of_grid_out) {
+    uint32_t valid = 0, nonfinite = 0, out_of_grid = 0;
+    if (cfg && points && n_points > 0) {
+        for (int i = 0; i < n_points; ++i) {
+            const BevSensorPoint* p = &points[i];
+            if (!isfinite(p->x) || !isfinite(p->y) ||
+                !isfinite(p->z) || !isfinite(p->intensity)) {
+                nonfinite++;
+                continue;
+            }
+            int ix, iy;
+            if (project_cell(cfg, p->x, p->y, &ix, &iy)) valid++;
+            else out_of_grid++;
+        }
+    }
+    if (valid_out) *valid_out = valid;
+    if (nonfinite_out) *nonfinite_out = nonfinite;
+    if (out_of_grid_out) *out_of_grid_out = out_of_grid;
 }
 
 /* 通道索引：通道优先 NCHW，index = ((ch*H) + r)*W + c */

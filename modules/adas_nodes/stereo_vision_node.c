@@ -131,7 +131,9 @@ static struct {
     uint64_t last_publish_wall_us;       /* monotonic（health） */
     uint64_t started_wall_us;            /* monotonic init 时刻（health 宽限） */
     uint32_t ts_clamp_count;
+    uint32_t ts_missing_count;        /* ts=0 缺失单账（R4） */
     uint32_t dropped_nonfinite_total; /* 阈值内非有限深度丢失累计（R3） */
+    uint32_t dropped_events;          /* 有丢失的帧数（R4 首发必报） */
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
 
@@ -360,7 +362,7 @@ static int stereo_execute(TaskBase* task) {
 
         if (nonfinite > 0) {
             g.dropped_nonfinite_total += nonfinite;
-            if (g.frame_id % 50u == 0u)
+            if (perception_warn_due(++g.dropped_events))
                 LOG_WARN("stereo_vision",
                          "dropped %u nonfinite depth sample(s) this frame"
                          " (total=%u) — publishing degraded frame",
@@ -377,10 +379,10 @@ static int stereo_execute(TaskBase* task) {
         obs_list.frame_id     = g.frame_id;
         /* ⑪ 透传输入采样时刻，不用处理时刻冒充。 */
         {
-            int ts_adjusted = 0;
-            obs_list.timestamp_us = perception_resolve_input_timestamp(
+            int ts_kind = PERCEPTION_TS_OK;
+            obs_list.timestamp_us = perception_resolve_input_timestamp_ex(
                 frame.timestamp_us, frame_arrival_us,
-                PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+                PERCEPTION_INPUT_MAX_AGE_US, &ts_kind);
             if (obs_list.timestamp_us == 0) {
                 if (++g.stale_drop_count % 50 == 1)
                     LOG_WARN("stereo_vision",
@@ -389,7 +391,15 @@ static int stereo_execute(TaskBase* task) {
                              g.stale_drop_count);
                 continue;
             }
-            if (ts_adjusted) g.ts_clamp_count++;
+            if (ts_kind != PERCEPTION_TS_OK) {
+                g.ts_clamp_count++;
+                if (ts_kind == PERCEPTION_TS_MISSING &&
+                    perception_warn_due(++g.ts_missing_count))
+                    LOG_WARN("stereo_vision",
+                             "stereo timestamp missing (ts=0, count=%u) — "
+                             "staleness gate blind, falling back to arrival",
+                             g.ts_missing_count);
+            }
         }
 
         int cnt = 0;
@@ -428,6 +438,19 @@ static int stereo_execute(TaskBase* task) {
                 transport_publish(g.transport, g.output_topic,
                                   buf, (uint32_t)len);
                 g.last_publish_wall_us = clock_now_monotonic_wall_us();
+                /* ⑪ R4 降级计数机器可读导出（每 50 帧，首帧即发） */
+                if (g.frame_id % 50u == 0u) {
+                    char dbg[384];
+                    int dn = perception_format_debug_json(
+                        dbg, sizeof(dbg), "stereo_vision", g.frame_id,
+                        g.dropped_nonfinite_total, g.dropped_events,
+                        g.ts_clamp_count, g.ts_missing_count,
+                        g.bad_frame_count, g.stale_drop_count);
+                    if (dn > 0)
+                        transport_publish(g.transport, "perception/debug",
+                                          (const uint8_t*)dbg,
+                                          (uint32_t)dn + 1u);
+                }
                 g.frame_id++;
             }
         }
@@ -461,6 +484,7 @@ static int stereo_vision_init(MessageBus* bus, Transport* transport,
     (void)bus;
     memset(&g, 0, sizeof(g));
     g.transport = transport;
+    transport_advertise(transport, "perception/debug", 0u);  /* R4 JSON 计数 */
     g.discovery = discovery;
     g.scheduler = scheduler;
 

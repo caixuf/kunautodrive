@@ -103,7 +103,9 @@ struct PerceptionContext {
     uint64_t started_wall_us{0};            /* monotonic init 时刻（health 宽限） */
     uint32_t bad_frame_count{0};    /* 坏帧停发计数（契约违反/部分坏帧/内容无效） */
     uint32_t ts_clamp_count{0};     /* 输入时间戳修正计数（缺失/未来钳制） */
+    uint32_t ts_missing_count{0};   /* ts=0 缺失单账（R4，陈旧门失效面） */
     uint32_t dropped_nonfinite_total{0}; /* 阈值内非有限点丢失累计（R3 显形） */
+    uint32_t dropped_events{0};     /* 有丢失的帧数（R4 WARN 首发必报） */
     uint32_t radar_only_count{0};   /* 雷达单独出帧（降级）计数 */
     uint32_t radar_stale_count{0};  /* 雷达帧到达陈旧丢弃计数 */
     uint32_t stale_drop_count{0};   /* 输入陈旧停发计数 */
@@ -491,9 +493,9 @@ static bool take_new_radar(ObstacleList* out) {
         return false;
     }
     radar_frame_to_obstacles(&rf, g.radar_max_range_m, out);
-    int ts_adjusted = 0;
-    out->timestamp_us = perception_resolve_input_timestamp(
-        rf.timestamp_us, arrival_us, PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+    int ts_kind = PERCEPTION_TS_OK;
+    out->timestamp_us = perception_resolve_input_timestamp_ex(
+        rf.timestamp_us, arrival_us, PERCEPTION_INPUT_MAX_AGE_US, &ts_kind);
     if (out->timestamp_us == 0) {
         /* 采样陈旧（旧雷达帧重放）：整帧拒绝，不洗成新鲜帧（R3） */
         if (++g.radar_stale_count % 50 == 1)
@@ -502,7 +504,14 @@ static bool take_new_radar(ObstacleList* out) {
                      g.radar_stale_count);
         return false;
     }
-    if (ts_adjusted) g.ts_clamp_count++;
+    if (ts_kind != PERCEPTION_TS_OK) {
+        g.ts_clamp_count++;
+        if (ts_kind == PERCEPTION_TS_MISSING &&
+            perception_warn_due(++g.ts_missing_count))
+            LOG_WARN("perception",
+                     "radar timestamp missing (ts=0, count=%u) — staleness "
+                     "gate blind, falling back to arrival", g.ts_missing_count);
+    }
     return true;
 }
 
@@ -529,6 +538,18 @@ static void publish_obstacles(ObstacleList* obs_list, bool refresh_health = true
             degrade_supervisor_record_heartbeat(
                 "perception_node", (int64_t)(g.last_publish_wall_us / 1000));
         }
+    }
+    /* ⑪ R4 降级计数机器可读导出：每 50 帧 perception/debug。
+     * 首帧（frame_id=0）即发，计数零值也可见。 */
+    if (g.frame_id % 50u == 0u) {
+        char dbg[384];
+        int dn = perception_format_debug_json(
+            dbg, sizeof(dbg), "perception", g.frame_id,
+            g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
+            g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
+        if (dn > 0)
+            transport_publish(g.transport, "perception/debug",
+                              (const uint8_t*)dbg, (uint32_t)dn + 1u);
     }
 }
 
@@ -739,10 +760,11 @@ protected:
                 }
                 /* ⑪ R3 采样时刻校验：陈旧采样（旧云重放）整帧拒绝，
                  * 不回退到达时刻洗成新鲜帧。 */
-                int ts_adjusted = 0;
-                const uint64_t cloud_ts_us = perception_resolve_input_timestamp(
-                    cloud.timestamp_us, cloud_arrival_us,
-                    PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+                int ts_kind = PERCEPTION_TS_OK;
+                const uint64_t cloud_ts_us =
+                    perception_resolve_input_timestamp_ex(
+                        cloud.timestamp_us, cloud_arrival_us,
+                        PERCEPTION_INPUT_MAX_AGE_US, &ts_kind);
                 if (cloud_ts_us == 0) {
                     if (++g.stale_drop_count % 50 == 1)
                         LOG_WARN("perception",
@@ -752,12 +774,21 @@ protected:
                     try_publish_radar_only();
                     continue;
                 }
-                if (ts_adjusted) g.ts_clamp_count++;
-                /* 阈值内非有限丢失显形（R3）：计数+节流 WARN，
+                if (ts_kind != PERCEPTION_TS_OK) {
+                    g.ts_clamp_count++;
+                    if (ts_kind == PERCEPTION_TS_MISSING &&
+                        perception_warn_due(++g.ts_missing_count))
+                        LOG_WARN("perception",
+                                 "sensor: lidar_points timestamp missing "
+                                 "(ts=0, count=%u) — staleness gate blind, "
+                                 "falling back to arrival",
+                                 g.ts_missing_count);
+                }
+                /* 阈值内非有限丢失显形（R3 计数，R4 首发必报+debug 导出）：
                  * 不与完好帧无声同形。 */
                 if (cloud_stats.dropped_nonfinite > 0) {
                     g.dropped_nonfinite_total += cloud_stats.dropped_nonfinite;
-                    if (g.frame_id % 50u == 0u)
+                    if (perception_warn_due(++g.dropped_events))
                         LOG_WARN("perception",
                                  "sensor: dropped %u nonfinite point(s) this frame"
                                  " (total=%u) — publishing degraded frame",
@@ -913,7 +944,9 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.last_publish_wall_us = 0;
     g.bad_frame_count = 0;
     g.ts_clamp_count = 0;
+    g.ts_missing_count = 0;
     g.dropped_nonfinite_total = 0;
+    g.dropped_events = 0;
     g.stale_drop_count = 0;
     g.invalid_slot_count = 0;
     g.started_wall_us = clock_now_monotonic_wall_us();
@@ -998,6 +1031,7 @@ static int perception_init(MessageBus* bus, Transport* transport,
     discovery_advertise(discovery, "perception/obstacles",  OBSTACLELIST_TYPE_ID, CAP_PUBLISHER, 20.0);
 
     transport_advertise(transport, "perception/obstacles", OBSTACLELIST_TYPE_ID);
+    transport_advertise(transport, "perception/debug", 0u);  /* R4 JSON 计数 */
 
     /* 创建 TaskBase 包装器（托管模式） */
     TaskConfig tcfg = {};

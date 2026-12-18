@@ -113,7 +113,9 @@ struct BevDetectionContext {
     int      last_publish_passthrough{0}; /* 最近一帧为真值直通（health -1） */
     uint32_t bad_frame_count{0};
     uint32_t ts_clamp_count{0};
+    uint32_t ts_missing_count{0};   /* ts=0 缺失单账（R4） */
     uint32_t dropped_nonfinite_total{0}; /* 阈值内非有限点丢失累计（R3） */
+    uint32_t dropped_events{0};     /* 有丢失的帧数（R4 WARN 首发必报） */
     uint32_t stale_drop_count{0};
     uint32_t producer_fail_count{0};
     uint32_t passthrough_count{0};
@@ -564,20 +566,16 @@ protected:
                     continue;
                 }
                 g.last_cloud_seq = cloud_seq_snap;
-                /* ⑪ R3 BEV sensor 部分坏帧门：与 perception 同口径统计
-                 * 有效/非有限点。全 NaN 云光栅化为零特征后发空帧刷
-                 * health，正是 R1 假清在 BEV 出口的残留，现封死。 */
+                /* ⑪ R3 BEV sensor 部分坏帧门 + R4 valid 量程口径：
+                 * valid = 有限且在光栅化网格内（bev_pre 同源统计），
+                 * 与 perception 的"有限且量程内"同口径。量程外有限点
+                 * 不再凑 valid——51 量程外 + 49 NaN 判坏帧停发，不发
+                 * 空 bev/空 obstacles 刷 health。 */
                 uint32_t valid_pts = 0, dropped_nonfinite = 0;
                 if (n_pts >= 0 && n_pts <= 2048) {
-                    for (int i = 0; i < n_pts; ++i) {
-                        const BevSensorPoint& p = g.sensor_pts[i];
-                        if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z) &&
-                            isfinite(p.intensity)) {
-                            valid_pts++;
-                        } else {
-                            dropped_nonfinite++;
-                        }
-                    }
+                    bev_pre_sensor_cloud_stats(&g.precfg, g.sensor_pts,
+                                               n_pts, &valid_pts,
+                                               &dropped_nonfinite, nullptr);
                 }
                 const int frame_valid = perception_cloud_frame_valid(
                     n_pts > 0 ? (uint32_t)n_pts : 0u, valid_pts,
@@ -596,17 +594,17 @@ protected:
                 }
                 if (dropped_nonfinite > 0) {
                     g.dropped_nonfinite_total += dropped_nonfinite;
-                    if (g.frame_id % 50u == 0u)
+                    if (perception_warn_due(++g.dropped_events))
                         LOG_WARN("bev_detection",
                                  "sensor: dropped %u nonfinite point(s) this frame"
                                  " (total=%u) — publishing degraded frame",
                                  dropped_nonfinite, g.dropped_nonfinite_total);
                 }
                 {
-                    int ts_adjusted = 0;
-                    input_ts_us = perception_resolve_input_timestamp(
+                    int ts_kind = PERCEPTION_TS_OK;
+                    input_ts_us = perception_resolve_input_timestamp_ex(
                         cloud_ts_snap, cloud_arrival_snap,
-                        PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+                        PERCEPTION_INPUT_MAX_AGE_US, &ts_kind);
                     if (input_ts_us == 0) {
                         if (++g.stale_drop_count % 50 == 1)
                             LOG_WARN("bev_detection",
@@ -615,7 +613,16 @@ protected:
                                      g.stale_drop_count);
                         continue;
                     }
-                    if (ts_adjusted) g.ts_clamp_count++;
+                    if (ts_kind != PERCEPTION_TS_OK) {
+                        g.ts_clamp_count++;
+                        if (ts_kind == PERCEPTION_TS_MISSING &&
+                            perception_warn_due(++g.ts_missing_count))
+                            LOG_WARN("bev_detection",
+                                     "sensor: cloud timestamp missing "
+                                     "(ts=0, count=%u) — staleness gate "
+                                     "blind, falling back to arrival",
+                                     g.ts_missing_count);
+                    }
                 }
 
                 BevSensorInput sin{};
@@ -710,6 +717,19 @@ protected:
                 transport_publish(transport_, "bev/obstacles", tx_buf, (uint32_t)len);
                 g.last_publish_wall_us = clock_now_monotonic_wall_us();
                 g.last_publish_passthrough = passthrough;
+                /* ⑪ R4 降级计数机器可读导出（每 50 帧，首帧即发） */
+                if (g.frame_id % 50u == 0u) {
+                    char dbg[384];
+                    int dn = perception_format_debug_json(
+                        dbg, sizeof(dbg), "bev_detection", g.frame_id,
+                        g.dropped_nonfinite_total, g.dropped_events,
+                        g.ts_clamp_count, g.ts_missing_count,
+                        g.bad_frame_count, g.stale_drop_count);
+                    if (dn > 0)
+                        transport_publish(transport_, "perception/debug",
+                                          (const uint8_t*)dbg,
+                                          (uint32_t)dn + 1u);
+                }
             }
 
 #if 0  /* 调试用：每 25 帧打一条链路摘要 */
@@ -778,7 +798,9 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.last_publish_passthrough = 0;
     g.bad_frame_count = 0;
     g.ts_clamp_count = 0;
+    g.ts_missing_count = 0;
     g.dropped_nonfinite_total = 0;
+    g.dropped_events = 0;
     g.stale_drop_count = 0;
     g.producer_fail_count = 0;
     g.passthrough_count = 0;
@@ -878,6 +900,7 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
 
     if (g.enable_shadow)
         transport_advertise(transport, "bev/obstacles", 0x4BE1DEa3u);
+    transport_advertise(transport, "perception/debug", 0u);  /* R4 JSON 计数 */
 
     discovery_advertise(discovery, "vehicle/state", 0xF0ED1110u, CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, "sensor/lidar", LIDARFRAME_TYPE_ID, CAP_SUBSCRIBER, 0);

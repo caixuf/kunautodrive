@@ -764,10 +764,8 @@ static void test_perception_contract_freshness_health(void) {
               "recent publish healthy");
     ASSERT_EQ(perception_health_from_last_publish(3000000, 1000000, 4500000), -1,
               "publish stalled >1s unhealthy (not forever-healthy after first frame)");
-    ASSERT_EQ(perception_timestamp_or_arrival(123, 456), 123,
-              "input timestamp wins");
-    ASSERT_EQ(perception_timestamp_or_arrival(0, 456), 456,
-              "missing input timestamp falls back to arrival");
+    /* R4：无校验版 perception_timestamp_or_arrival 已删（死函数绕陈旧门），
+     * 缺失/未来分账见 R4 测试。 */
     PASS();
 }
 
@@ -885,6 +883,48 @@ static void test_perception_contract_r2(void) {
      * started=0（未接线）立即 -1 —— stereo/traversability R2 接线回归面。 */
     ASSERT_EQ(perception_health_from_last_publish(0, 0, 1000000), -1,
               "unwired started_us is unhealthy, not grace-forever");
+    PASS();
+}
+
+/* ⑪ R4：ts 分账 / WARN 首发必报 / debug 导出格式 / BEV 形态坏帧 */
+static void test_perception_contract_r4(void) {
+    TEST("perception_contract R4: ts分账/WARN节流/debug导出/量程外凑valid");
+    int kind = -1;
+    ASSERT_EQ(perception_resolve_input_timestamp_ex(
+                  0, 1000000, PERCEPTION_INPUT_MAX_AGE_US, &kind),
+              1000000ull, "ts=0 falls back to arrival");
+    ASSERT_EQ(kind, PERCEPTION_TS_MISSING, "ts=0 counted as missing, not future");
+    ASSERT_EQ(perception_resolve_input_timestamp_ex(
+                  2000000, 1000000, PERCEPTION_INPUT_MAX_AGE_US, &kind),
+              1000000ull, "future clamped to arrival");
+    ASSERT_EQ(kind, PERCEPTION_TS_FUTURE, "future counted separately");
+    ASSERT_EQ(perception_resolve_input_timestamp_ex(
+                  900000, 1000000, PERCEPTION_INPUT_MAX_AGE_US, &kind),
+              900000ull, "in-bound passes through");
+    ASSERT_EQ(kind, PERCEPTION_TS_OK, "in-bound no adjustment");
+    /* WARN 节流：首发必报，其后每 50 次事件 */
+    ASSERT_EQ(perception_warn_due(1), 1, "first dropped event always warns");
+    ASSERT_EQ(perception_warn_due(2), 0, "second event throttled");
+    ASSERT_EQ(perception_warn_due(49), 0, "49th throttled");
+    ASSERT_EQ(perception_warn_due(50), 1, "50th warns");
+    ASSERT_EQ(perception_warn_due(100), 1, "100th warns");
+    /* debug 导出：机器可读字段齐全，缓冲不足拒绝不截断 */
+    char dbg[384];
+    int dn = perception_format_debug_json(dbg, sizeof(dbg), "perception",
+                                          50, 7, 3, 5, 4, 2, 1);
+    ASSERT(dn > 0, "debug json formatted");
+    ASSERT(strstr(dbg, "\"node\":\"perception\"") != NULL, "node field");
+    ASSERT(strstr(dbg, "\"dropped_nonfinite_total\":7") != NULL,
+                "dropped exported");
+    ASSERT(strstr(dbg, "\"ts_missing_count\":4") != NULL,
+                "ts missing exported separately");
+    ASSERT(strstr(dbg, "\"ts_clamp_count\":5") != NULL, "ts clamp exported");
+    ASSERT_EQ(perception_format_debug_json(dbg, 16, "perception",
+                                           50, 7, 3, 5, 4, 2, 1),
+              -1, "tiny buffer rejected, not truncated");
+    /* BEV R4 形态在判定层：valid=0（量程外不算）+ nonfinite=49 坏帧 */
+    ASSERT_EQ(perception_cloud_frame_valid(100, 0, 49, 0), 0,
+              "out-of-range finite points must not fake valid");
     PASS();
 }
 
@@ -2893,6 +2933,7 @@ int main(void) {
     test_perception_contract_freshness_health();
     test_perception_cloud_stats_bad_frame();
     test_perception_contract_r2();
+    test_perception_contract_r4();
     test_perception_clusters_timestamp_backfill();
     test_perception_clusters_null_and_noise();
     test_perception_clusters_type_and_geometry();

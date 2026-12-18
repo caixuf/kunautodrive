@@ -19,6 +19,7 @@ static int g_fail = 0;
 #include <time.h>
 
 #include "bev_pre.h"
+#include "perception_contract.h"
 #include "bev_post.h"
 #include "bev_cnn_native.h"
 #include "adas_msgs_gen.h"
@@ -364,8 +365,52 @@ static void test_cnn_native_inference(void) {
     printf("PASS test_cnn_native_inference (latency=%.3fms, hits=%d)\n", elapsed_ms, n_dets);
 }
 
+/* ⑪ R4 负例：51 量程外有限点 + 49 NaN。R3 口径 valid=51 判发布，
+ * 光栅化后空 bev 刷 health；R4 valid 只算网格内 → valid=0 坏帧。 */
+static void test_sensor_cloud_stats_r4(void) {
+    BevPreConfig cfg;
+    bev_pre_config_default(&cfg);  /* range_x=60, range_y_half=20 */
+    BevSensorPoint pts[100];
+    for (int i = 0; i < 51; i++) {
+        pts[i].x = 500.0f; pts[i].y = 0.0f;
+        pts[i].z = 0.0f;   pts[i].intensity = 1.0f;
+    }
+    for (int i = 51; i < 100; i++) {
+        pts[i].x = NAN; pts[i].y = 0.0f;
+        pts[i].z = 0.0f; pts[i].intensity = 1.0f;
+    }
+    uint32_t valid = 99, nonfinite = 99, out = 99;
+    bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
+    CHECK(valid == 0);
+    CHECK(nonfinite == 49);
+    CHECK(out == 51);
+    CHECK(perception_cloud_frame_valid(100, valid, nonfinite, 0) == 0);
+    /* 网格内有限点算 valid；huge 有限点是网格外不是 valid */
+    pts[0].x = 10.0f;
+    pts[1].x = 1e30f;
+    bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
+    CHECK(valid == 1);
+    CHECK(out == 50);
+    /* intensity NaN 也算 nonfinite；z 有限任意值网格内算 valid
+     * （光栅化对 z 钳制消费，口径与消费一致） */
+    pts[0].z = 1e6f;
+    pts[2].x = 10.0f; pts[2].intensity = NAN;
+    bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
+    CHECK(valid == 1);
+    CHECK(nonfinite == 50);
+    /* 全量程外无 NaN = 确证空，有效 */
+    for (int i = 0; i < 100; i++) {
+        pts[i].x = 500.0f; pts[i].intensity = 1.0f;
+    }
+    bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
+    CHECK(valid == 0 && nonfinite == 0 && out == 100);
+    CHECK(perception_cloud_frame_valid(100, valid, nonfinite, 0) == 1);
+    printf("PASS test_sensor_cloud_stats_r4\n");
+}
+
 int main(void) {
     test_pre_basic();
+    test_sensor_cloud_stats_r4();
     test_pre_rotation();
     test_pre_outside();
     test_pre_asymmetric();

@@ -155,7 +155,9 @@ static struct {
     uint64_t last_publish_wall_us;        /* monotonic（health） */
     uint64_t started_wall_us;             /* monotonic init 时刻（health 宽限） */
     uint32_t ts_clamp_count;
+    uint32_t ts_missing_count;        /* ts=0 缺失单账（R4） */
     uint32_t dropped_nonfinite_total; /* 阈值内非有限深度丢失累计（R3） */
+    uint32_t dropped_events;          /* 有丢失的帧数（R4 首发必报） */
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
     pthread_mutex_t lock;
@@ -695,12 +697,12 @@ static int traversability_execute(TaskBase* task) {
                     input_tagged_count++;
         }
         int input_degraded = input_tagged_count > 0;
-        int ts_adjusted = 0;
+        int ts_kind = PERCEPTION_TS_OK;
         uint64_t input_ts_us = use_stereo
-            ? perception_resolve_input_timestamp(frame.timestamp_us, stereo_arrival_us,
-                                                 PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted)
-            : perception_resolve_input_timestamp(obs_list.timestamp_us, obs_arrival_us,
-                                                 PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+            ? perception_resolve_input_timestamp_ex(frame.timestamp_us, stereo_arrival_us,
+                                                 PERCEPTION_INPUT_MAX_AGE_US, &ts_kind)
+            : perception_resolve_input_timestamp_ex(obs_list.timestamp_us, obs_arrival_us,
+                                                 PERCEPTION_INPUT_MAX_AGE_US, &ts_kind);
         if (input_ts_us == 0) {
             /* 采样陈旧（旧帧重放）：整帧拒绝，不洗成新鲜栅格（R3） */
             if (++g.stale_drop_count % 50 == 1)
@@ -709,7 +711,15 @@ static int traversability_execute(TaskBase* task) {
                          source, g.stale_drop_count);
             continue;
         }
-        if (ts_adjusted) g.ts_clamp_count++;
+        if (ts_kind != PERCEPTION_TS_OK) {
+            g.ts_clamp_count++;
+            if (ts_kind == PERCEPTION_TS_MISSING &&
+                perception_warn_due(++g.ts_missing_count))
+                LOG_WARN("traversability",
+                         "%s timestamp missing (ts=0, count=%u) — staleness "
+                         "gate blind, falling back to arrival",
+                         source, g.ts_missing_count);
+        }
         int input_fresh = use_stereo
             ? perception_input_fresh(stereo_wall_us, now_wall_us,
                                      PERCEPTION_INPUT_MAX_AGE_US)
@@ -742,7 +752,7 @@ static int traversability_execute(TaskBase* task) {
             }
             if (nonfinite > 0) {
                 g.dropped_nonfinite_total += nonfinite;
-                if (g.frame_id % 50u == 0u)
+                if (perception_warn_due(++g.dropped_events))
                     LOG_WARN("traversability",
                              "dropped %u nonfinite depth sample(s) this frame"
                              " (total=%u) — publishing degraded grid",
@@ -811,6 +821,12 @@ static int traversability_execute(TaskBase* task) {
         cJSON_AddNumberToObject(t_root, "bad_obs_count", bad_obs_count);
         cJSON_AddNumberToObject(t_root, "dropped_nonfinite_total",
                                 (double)g.dropped_nonfinite_total);
+        cJSON_AddNumberToObject(t_root, "dropped_events",
+                                (double)g.dropped_events);
+        cJSON_AddNumberToObject(t_root, "ts_clamp_count",
+                                (double)g.ts_clamp_count);
+        cJSON_AddNumberToObject(t_root, "ts_missing_count",
+                                (double)g.ts_missing_count);
         cJSON_AddNumberToObject(t_root, "grid_w", grid_w);
         cJSON_AddNumberToObject(t_root, "grid_h", grid_h);
         cJSON_AddNumberToObject(t_root, "cell_size_m", g.cell_size_m);
