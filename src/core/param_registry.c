@@ -673,10 +673,11 @@ int param_list_all_checked(ParamEntry* buf, int max, size_t entry_size,
     if (param_registry_abi_check(abi_version, entry_size) != ERR_OK)
         return 0;
     pthread_mutex_lock(&g_mutex);
-    int n = (g_param_count < max) ? g_param_count : max;
+    int total = g_param_count;
+    int n = (total < max) ? total : max;
     memcpy(buf, g_params, (size_t)n * sizeof(ParamEntry));
     pthread_mutex_unlock(&g_mutex);
-    return n;
+    return total;  /* snprintf 口径：>max 即截断，不静默（R7） */
 }
 
 int param_list_all(ParamEntry* buf, int max) {

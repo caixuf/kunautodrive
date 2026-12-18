@@ -216,6 +216,8 @@ int param_get_entry_copy_checked(const char* name, ParamEntry* out,
                                  size_t entry_size, int abi_version);
 /** 是否已声明 hot 消费；查无此参返回 false。 */
 bool param_is_hot_reload(const char* name);
+/* 返回参数总数（snprintf 口径，只写入 min(max,总数) 条，
+ * 返回值>max 即截断，调用方不得按返回值越界遍历）。 */
 int param_list_all_checked(ParamEntry* buf, int max, size_t entry_size,
                            int abi_version);
 int param_count(void);

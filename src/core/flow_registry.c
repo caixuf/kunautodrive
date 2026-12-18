@@ -60,6 +60,19 @@ static int io_list_check(char old_list[][FLOW_REGISTRY_NAME_LEN],
     return 0;
 }
 
+/* 列表形态校验（R7）：新注册与重名补齐同口径——超量/超长条目
+ * 拒绝不截断。校验在锁前做，拒绝不留副作用、注册表仍可用。 */
+static int io_list_validate(const char** list) {
+    if (!list) return 0;
+    int n = 0;
+    while (list[n]) {
+        if (n >= FLOW_REGISTRY_MAX_IO) return -1;
+        if (strlen(list[n]) >= FLOW_REGISTRY_NAME_LEN) return -1;
+        n++;
+    }
+    return 0;
+}
+
 static void io_list_fill(char list[][FLOW_REGISTRY_NAME_LEN], int* count,
                          const char** src) {
     *count = 0;
@@ -87,11 +100,18 @@ int flow_registry_register_task(const char* name, const char* description,
                                 const char** params) {
     if (!name) return ERR_INVALID_PARAM;
 
-    pthread_mutex_lock(&g_mutex);
-
+    /* 校验全在锁前（R7）：旧实现锁内超长 return 不解锁，拒绝一次
+     * 注册表永久挂死；新注册列表此前不校验、静默截断到 8 项/63
+     * 字符，与头文件「超长拒绝不截断」差一格，现与重名路径同口径。 */
     if (strlen(name) >= FLOW_REGISTRY_NAME_LEN ||
-        (plugin && strlen(plugin) >= FLOW_REGISTRY_PATH_LEN))
+        (description && strlen(description) >= 256) ||
+        (plugin && strlen(plugin) >= FLOW_REGISTRY_PATH_LEN) ||
+        io_list_validate(inputs) < 0 ||
+        io_list_validate(outputs) < 0 ||
+        io_list_validate(params) < 0)
         return ERR_INVALID_PARAM;
+
+    pthread_mutex_lock(&g_mutex);
     for (int i = 0; i < g_task_count; i++) {
         if (strcmp(g_tasks[i].name, name) == 0) {
             TaskMeta* t = &g_tasks[i];
@@ -132,12 +152,9 @@ int flow_registry_register_task(const char* name, const char* description,
     if (description) snprintf(t->description, 256, "%s", description);
     if (plugin) snprintf(t->plugin, FLOW_REGISTRY_PATH_LEN, "%s", plugin);
 
-    if (inputs) for (int i = 0; inputs[i] && t->input_count < FLOW_REGISTRY_MAX_IO; i++)
-        snprintf(t->inputs[t->input_count++], FLOW_REGISTRY_NAME_LEN, "%s", inputs[i]);
-    if (outputs) for (int i = 0; outputs[i] && t->output_count < FLOW_REGISTRY_MAX_IO; i++)
-        snprintf(t->outputs[t->output_count++], FLOW_REGISTRY_NAME_LEN, "%s", outputs[i]);
-    if (params) for (int i = 0; params[i] && t->param_count < FLOW_REGISTRY_MAX_IO; i++)
-        snprintf(t->params[t->param_count++], FLOW_REGISTRY_NAME_LEN, "%s", params[i]);
+    io_list_fill(t->inputs, &t->input_count, inputs);
+    io_list_fill(t->outputs, &t->output_count, outputs);
+    io_list_fill(t->params, &t->param_count, params);
 
     t->registered = true;
     pthread_mutex_unlock(&g_mutex);
@@ -159,8 +176,30 @@ const TaskMeta* flow_registry_get_task(const char* name) {
 int flow_registry_list_tasks(TaskMeta* buf, int max) {
     if (!buf || max <= 0) return 0;
     pthread_mutex_lock(&g_mutex);
-    int n = (g_task_count < max) ? g_task_count : max;
+    int total = g_task_count;
+    int n = (total < max) ? total : max;
     memcpy(buf, g_tasks, (size_t)n * sizeof(TaskMeta));
+    pthread_mutex_unlock(&g_mutex);
+    return total;  /* snprintf 口径：返回值>max 即截断（R7，不静默） */
+}
+
+int flow_registry_task_count(void) {
+    pthread_mutex_lock(&g_mutex);
+    int n = g_task_count;
+    pthread_mutex_unlock(&g_mutex);
+    return n;
+}
+
+int flow_registry_topic_count(void) {
+    pthread_mutex_lock(&g_mutex);
+    int n = g_topic_count;
+    pthread_mutex_unlock(&g_mutex);
+    return n;
+}
+
+int flow_registry_plugin_count(void) {
+    pthread_mutex_lock(&g_mutex);
+    int n = g_plugin_count;
     pthread_mutex_unlock(&g_mutex);
     return n;
 }
@@ -237,10 +276,11 @@ const TopicMeta* flow_registry_get_topic(const char* name) {
 int flow_registry_list_topics(TopicMeta* buf, int max) {
     if (!buf || max <= 0) return 0;
     pthread_mutex_lock(&g_mutex);
-    int n = (g_topic_count < max) ? g_topic_count : max;
+    int total = g_topic_count;
+    int n = (total < max) ? total : max;
     memcpy(buf, g_topics, (size_t)n * sizeof(TopicMeta));
     pthread_mutex_unlock(&g_mutex);
-    return n;
+    return total;  /* snprintf 口径：返回值>max 即截断（R7，不静默） */
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -255,6 +295,7 @@ static struct {
     size_t   struct_size;
 } g_type_cache[FLOW_REGISTRY_MAX_TYPES];
 static int g_type_cache_count = 0;
+static int g_type_cache_dropped = 0;  /* 缓存满丢弃计数，不静默（R7） */
 
 int flow_registry_register_type(const TypeRegistryEntry* entry) {
     return serializer_register_type(entry);
@@ -262,6 +303,10 @@ int flow_registry_register_type(const TypeRegistryEntry* entry) {
 
 void flow_registry_on_type_registered(const TypeRegistryEntry* entry) {
     if (!entry) return;
+    if (strlen(entry->type_name) >= sizeof(g_type_cache[0].type_name))
+        fprintf(stderr, "[flow_registry] WARN type name '%s' exceeds "
+                        "cache name buffer — cached truncated\n",
+                entry->type_name);
     pthread_mutex_lock(&g_mutex);
     /* Avoid duplicates */
     for (int i = 0; i < g_type_cache_count; i++) {
@@ -279,20 +324,29 @@ void flow_registry_on_type_registered(const TypeRegistryEntry* entry) {
                  "%s", entry->type_name);
         g_type_cache[i].type_id      = entry->type_id;
         g_type_cache[i].struct_size  = entry->struct_size;
+        pthread_mutex_unlock(&g_mutex);
+        return;
     }
+    g_type_cache_dropped++;
     pthread_mutex_unlock(&g_mutex);
+    fprintf(stderr, "[flow_registry] WARN type cache full (%d), "
+                    "type '%s' not cached for export\n",
+            FLOW_REGISTRY_MAX_TYPES, entry->type_name);
 }
 
 int flow_registry_type_count(void) {
+    pthread_mutex_lock(&g_mutex);
+    int cached = g_type_cache_count + g_type_cache_dropped;
+    pthread_mutex_unlock(&g_mutex);
     /* Prefer cached count if available, fall back to serializer */
-    int cached = g_type_cache_count;
     return cached > 0 ? cached : serializer_type_count();
 }
 
 int flow_registry_list_types(FlowTypeMeta* buf, int max) {
     if (!buf || max <= 0) return 0;
     pthread_mutex_lock(&g_mutex);
-    int n = (g_type_cache_count < max) ? g_type_cache_count : max;
+    int total = g_type_cache_count;
+    int n = (total < max) ? total : max;
     for (int i = 0; i < n; i++) {
         size_t n = strlen(g_type_cache[i].type_name);
         if (n >= sizeof(buf[i].name)) n = sizeof(buf[i].name) - 1;
@@ -302,7 +356,7 @@ int flow_registry_list_types(FlowTypeMeta* buf, int max) {
         buf[i].struct_size = g_type_cache[i].struct_size;
     }
     pthread_mutex_unlock(&g_mutex);
-    return n;
+    return total;  /* >max 即截断（R7） */
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -357,14 +411,18 @@ const FlowSchemaEntry* flow_registry_get_schema(const char* topic) {
 int flow_registry_list_schemas(FlowSchemaEntry* buf, int max) {
     if (!buf || max <= 0) return 0;
     pthread_mutex_lock(&g_mutex);
-    int n = (g_schema_count < max) ? g_schema_count : max;
+    int total = g_schema_count;
+    int n = (total < max) ? total : max;
     memcpy(buf, g_schemas, (size_t)n * sizeof(FlowSchemaEntry));
     pthread_mutex_unlock(&g_mutex);
-    return n;
+    return total;  /* snprintf 口径：返回值>max 即截断（R7，不静默） */
 }
 
 int flow_registry_schema_count(void) {
-    return g_schema_count;
+    pthread_mutex_lock(&g_mutex);
+    int n = g_schema_count;
+    pthread_mutex_unlock(&g_mutex);
+    return n;
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -376,7 +434,9 @@ int flow_registry_register_plugin(const char* name, const char* path,
     if (!name) return ERR_INVALID_PARAM;
 
     if (strlen(name) >= FLOW_REGISTRY_NAME_LEN ||
-        (path && strlen(path) >= FLOW_REGISTRY_PATH_LEN))
+        (path && strlen(path) >= FLOW_REGISTRY_PATH_LEN) ||
+        io_list_validate(tasks) < 0 ||
+        io_list_validate(types) < 0)
         return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     for (int i = 0; i < g_plugin_count; i++) {
@@ -412,10 +472,8 @@ int flow_registry_register_plugin(const char* name, const char* path,
     memset(p, 0, sizeof(*p));
     snprintf(p->name, FLOW_REGISTRY_NAME_LEN, "%s", name);
     if (path) snprintf(p->path, FLOW_REGISTRY_PATH_LEN, "%s", path);
-    if (tasks) for (int i = 0; tasks[i] && p->task_count < FLOW_REGISTRY_MAX_IO; i++)
-        snprintf(p->tasks[p->task_count++], FLOW_REGISTRY_NAME_LEN, "%s", tasks[i]);
-    if (types) for (int i = 0; types[i] && p->type_count < FLOW_REGISTRY_MAX_IO; i++)
-        snprintf(p->types[p->type_count++], FLOW_REGISTRY_NAME_LEN, "%s", types[i]);
+    io_list_fill(p->tasks, &p->task_count, tasks);
+    io_list_fill(p->types, &p->type_count, types);
     p->registered = true;
     pthread_mutex_unlock(&g_mutex);
     return 0;
@@ -436,10 +494,11 @@ const PluginMeta* flow_registry_get_plugin(const char* name) {
 int flow_registry_list_plugins(PluginMeta* buf, int max) {
     if (!buf || max <= 0) return 0;
     pthread_mutex_lock(&g_mutex);
-    int n = (g_plugin_count < max) ? g_plugin_count : max;
+    int total = g_plugin_count;
+    int n = (total < max) ? total : max;
     memcpy(buf, g_plugins, (size_t)n * sizeof(PluginMeta));
     pthread_mutex_unlock(&g_mutex);
-    return n;
+    return total;  /* snprintf 口径：返回值>max 即截断（R7，不静默） */
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -505,14 +564,21 @@ int flow_registry_unregister_plugin(const char* name) {
 
 int flow_registry_list_params(FlowParamMeta* buf, int max) {
     if (!buf || max <= 0) return 0;
-    ParamEntry pe[64];
-    int n = param_list_all(pe, max < 64 ? max : 64);
-    for (int i = 0; i < n && i < max; i++) {
+    /* R7：旧实现内部 64 上限静默截断（param 上限 128，52 个 hot
+     * 参数再加节点参数很容易越过 64，export 的 summary 与 params
+     * 数组对不上账）。按实际总数堆分配，返回值=总数（>max 即截断，
+     * 调用方据此可知）。 */
+    int total = param_count();
+    if (total <= 0) return 0;
+    ParamEntry* pe = malloc((size_t)total * sizeof(ParamEntry));
+    if (!pe) return 0;
+    int got = param_list_all(pe, total);
+    int n = got < max ? got : max;
+    for (int i = 0; i < n; i++) {
         snprintf(buf[i].name, sizeof(buf[i].name), "%s", pe[i].name);
         buf[i].type = (int)pe[i].type;
         buf[i].hot_reload = pe[i].hot_reload;
         snprintf(buf[i].description, sizeof(buf[i].description), "%s", pe[i].description);
-        /* Serialize current value to string */
         switch (pe[i].type) {
             case PARAM_INT:
                 snprintf(buf[i].value_str, sizeof(buf[i].value_str), "%ld",
@@ -529,7 +595,8 @@ int flow_registry_list_params(FlowParamMeta* buf, int max) {
             default: buf[i].value_str[0] = '\0'; break;
         }
     }
-    return n;
+    free(pe);
+    return got;
 }
 
 int flow_registry_param_count(void) {
@@ -539,7 +606,10 @@ int flow_registry_param_count(void) {
 /* ══════════════════════════════════════════════════════════ */
 
 int flow_registry_total_count(void) {
-    return g_task_count + g_topic_count + g_plugin_count + g_schema_count + serializer_type_count();
+    pthread_mutex_lock(&g_mutex);
+    int n = g_task_count + g_topic_count + g_plugin_count + g_schema_count;
+    pthread_mutex_unlock(&g_mutex);
+    return n + serializer_type_count();
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -613,8 +683,11 @@ char* flow_registry_export_json(void) {
     /* Params */
     cJSON* params = cJSON_CreateArray();
     {
-        FlowParamMeta pm[64];
-        int pn = flow_registry_list_params(pm, 64);
+        int ptotal = flow_registry_param_count();
+        FlowParamMeta* pm = ptotal > 0
+            ? malloc((size_t)ptotal * sizeof(FlowParamMeta)) : NULL;
+        int pn = pm ? flow_registry_list_params(pm, ptotal) : 0;
+        if (pn > ptotal) pn = ptotal;
         for (int i = 0; i < pn; i++) {
             cJSON* param = cJSON_CreateObject();
             cJSON_AddStringToObject(param, "name", pm[i].name);
@@ -626,6 +699,7 @@ char* flow_registry_export_json(void) {
             cJSON_AddBoolToObject(param, "hot_reload", pm[i].hot_reload);
             cJSON_AddItemToArray(params, param);
         }
+        free(pm);
     }
     cJSON_AddItemToObject(root, "params", params);
 
@@ -649,7 +723,8 @@ char* flow_registry_export_json(void) {
     cJSON_AddNumberToObject(summary, "plugins", g_plugin_count);
     cJSON_AddNumberToObject(summary, "schemas", g_schema_count);
     cJSON_AddNumberToObject(summary, "params", flow_registry_param_count());
-    cJSON_AddNumberToObject(summary, "types", flow_registry_type_count());
+    cJSON_AddNumberToObject(summary, "types",
+                                g_type_cache_count + g_type_cache_dropped);
     cJSON_AddItemToObject(root, "summary", summary);
 
     char* out = cJSON_PrintUnformatted(root);

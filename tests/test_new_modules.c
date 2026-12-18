@@ -862,7 +862,7 @@ static void test_freg_list_types(void) {
     int n = flow_registry_list_types(types, 64);
     ASSERT(n > 0, "list_types should return > 0, got %d", n);
     int found = 0;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n && i < 64; i++) {
         if (types[i].type_id == 0xABCD1234) {
             ASSERT(strcmp(types[i].name, "TestTypeMeta") == 0, "type name mismatch");
             ASSERT(types[i].struct_size == 48, "struct size mismatch");
@@ -929,11 +929,12 @@ static void test_param_registry_bridge(void) {
     int n = flow_registry_list_params(pm, PM_BUF_MAX);
     ASSERT(n > 0, "list_params should return > 0, got %d", n);
     int found = 0;
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n && i < PM_BUF_MAX; i++)
         if (strcmp(pm[i].name, "test.speed") == 0) found = 1;
     ASSERT(found, "test.speed not visible through flow_registry");
-    ASSERT(flow_registry_param_count() == n || n == PM_BUF_MAX,
-           "param_count inconsistent with list_params");
+    ASSERT(flow_registry_param_count() == n,
+           "list_params returns total (R7), count=%d n=%d",
+           flow_registry_param_count(), n);
     PASS();
 }
 
@@ -2233,6 +2234,168 @@ static void test_auto_tuner_r6_contract(void) {
     PASS();
 }
 
+
+/* ── ⑤ R7：锁泄漏 / 新注册截断 / library 身份 / list 总数 ── */
+
+static void test_registry_r7_reject_then_usable(void) {
+    TEST("registry R7: overlong rejected, registry still usable");
+    char long_name[96];
+    memset(long_name, 'x', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    /* R6 两席探针原样：超长 task 拒绝后第二次注册挂死（锁泄漏） */
+    ASSERT_EQ(flow_registry_register_task(long_name, "d", "liba.so",
+                                          NULL, NULL, NULL),
+              ERR_INVALID_PARAM, "overlong task name refused");
+    ASSERT_EQ(flow_registry_register_task("r7_after_reject", "d",
+                                          "liba.so", NULL, NULL, NULL),
+              0, "registry usable after task rejection (no lock leak)");
+    ASSERT_EQ(msg_schema_register(long_name, 32, "R7Msg"),
+              ERR_INVALID_PARAM, "overlong schema topic refused");
+    ASSERT_EQ(msg_schema_register("r7/after_reject", 32, "R7Msg"), 0,
+              "msg_schema usable after rejection (no lock leak)");
+    ASSERT_EQ(flow_registry_register_schema(long_name, 32, "R7Msg"),
+              ERR_INVALID_PARAM, "overlong flow schema refused");
+    ASSERT_EQ(flow_registry_register_topic("r7/after_reject", 0, NULL), 0,
+              "flow_registry usable after schema rejection");
+    /* 新注册列表超量/超长拒绝不截断（R6 只覆盖重名路径） */
+    const char* many[] = {"a","b","c","d","e","f","g","h","i",NULL};
+    ASSERT_EQ(flow_registry_register_task("r7_many_inputs", "d", "liba.so",
+                                          many, NULL, NULL),
+              ERR_INVALID_PARAM, "9 inputs refused, not truncated to 8");
+    ASSERT(flow_registry_get_task("r7_many_inputs") == NULL,
+           "rejected task not half-registered");
+    char long_entry[80];
+    memset(long_entry, 'y', sizeof(long_entry) - 1);
+    long_entry[sizeof(long_entry) - 1] = '\0';
+    const char* long_list[] = {long_entry, NULL};
+    ASSERT_EQ(flow_registry_register_task("r7_long_input", "d", "liba.so",
+                                          long_list, NULL, NULL),
+              ERR_INVALID_PARAM, "overlong input entry refused");
+    ASSERT_EQ(flow_registry_register_plugin("r7_plugin_many", "liba.so",
+                                            many, NULL),
+              ERR_INVALID_PARAM, "plugin 9 tasks refused, not truncated");
+    ASSERT_EQ(flow_registry_register_plugin("r7_plugin_long", "liba.so",
+                                            long_list, NULL),
+              ERR_INVALID_PARAM, "plugin overlong task entry refused");
+    char long_desc[300];
+    memset(long_desc, 'z', sizeof(long_desc) - 1);
+    long_desc[sizeof(long_desc) - 1] = '\0';
+    ASSERT_EQ(flow_registry_register_task("r7_long_desc", long_desc,
+                                          "liba.so", NULL, NULL, NULL),
+              ERR_INVALID_PARAM, "overlong description refused");
+    /* 拒绝后仍可用 + 恰好上限合法 */
+    const char* eight[] = {"a","b","c","d","e","f","g","h",NULL};
+    ASSERT_EQ(flow_registry_register_task("r7_eight_inputs", "d", "liba.so",
+                                          eight, NULL, NULL),
+              0, "exactly 8 inputs loads");
+    const TaskMeta* t8 = flow_registry_get_task("r7_eight_inputs");
+    ASSERT(t8 && t8->input_count == 8, "8 inputs recorded");
+    PASS();
+}
+
+static void test_config_r7_library_identity(void) {
+    TEST("config R7: key binding follows library, not instance name");
+    char path[108];
+    snprintf(path, sizeof(path), "/tmp/flow_cfg_r7_%ld.json", (long)getpid());
+    /* 改名：my_behavior 跑 behavior 库，pid_kp 仍须失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"my_behavior\","
+        "\"library_path\":\"build/lib/libbehavior_planner_node.so\","
+        "\"params\":{\"pid_kp\":1.0}}]}");
+    ASSERT(config_load(path) == NULL,
+           "renamed behavior instance + pid_kp must fail");
+    /* 多实例：control_2 跑 control 库，cruise_speed（waypoint 单归属）失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"control_2\","
+        "\"library_path\":\"build/lib/libcontrol_node.so\","
+        "\"params\":{\"cruise_speed\":1.0}}]}");
+    ASSERT(config_load(path) == NULL,
+           "control_2 (control lib) + cruise_speed must fail");
+    /* 冒名：name=control 跑 behavior 库，pid_kp 失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"control\","
+        "\"library_path\":\"build/lib/libbehavior_planner_node.so\","
+        "\"params\":{\"pid_kp\":1.0}}]}");
+    ASSERT(config_load(path) == NULL,
+           "impostor name=control on behavior lib + pid_kp must fail");
+    /* 改名合法：my_control 跑 control 库写自己的键放行 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"my_control\","
+        "\"library_path\":\"build/lib/libcontrol_node.so\","
+        "\"params\":{\"pid_kp\":1.0}}]}");
+    LauncherConfig* cfg = config_load(path);
+    ASSERT(cfg != NULL, "renamed control instance + own key loads");
+    config_free(cfg);
+    /* 别名 actuator_pwm→actuator */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"my_act\","
+        "\"library_path\":\"build/lib/libactuator_pwm_node.so\","
+        "\"params\":{\"esc_channel\":1}}]}");
+    cfg = config_load(path);
+    ASSERT(cfg != NULL, "actuator_pwm alias + own key loads");
+    config_free(cfg);
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"actuator\","
+        "\"library_path\":\"build/lib/libactuator_pwm_node.so\","
+        "\"params\":{\"pid_kp\":1.0}}]}");
+    ASSERT(config_load(path) == NULL,
+           "actuator alias + pid_kp must fail");
+    /* Windows dll 形态 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"ctrl2\","
+        "\"library_path\":\"build-win/lib/control_node.dll\","
+        "\"params\":{\"cruise_speed\":1.0}}]}");
+    ASSERT(config_load(path) == NULL,
+           "dll identity control + cruise_speed must fail");
+    unlink(path);
+    PASS();
+}
+
+static void test_registry_r7_list_total(void) {
+    TEST("registry R7: list returns total, params not capped at 64");
+    TaskMeta one_task[1];
+    int total_tasks = flow_registry_list_tasks(one_task, 1);
+    ASSERT_EQ(total_tasks, flow_registry_task_count(),
+              "list_tasks returns total");
+    ASSERT(total_tasks > 1, "truncation detectable (total=%d > max=1)",
+           total_tasks);
+    TopicMeta one_topic[1];
+    ASSERT_EQ(flow_registry_list_topics(one_topic, 1),
+              flow_registry_topic_count(), "list_topics returns total");
+    PluginMeta one_plugin[1];
+    ASSERT_EQ(flow_registry_list_plugins(one_plugin, 1),
+              flow_registry_plugin_count(), "list_plugins returns total");
+    FlowSchemaEntry one_schema[1];
+    ASSERT_EQ(flow_registry_list_schemas(one_schema, 1),
+              flow_registry_schema_count(), "list_schemas returns total");
+    /* params 越过旧 64 上限：list 与 export 都须全量对账 */
+    char pname[32];
+    for (int i = 0; param_count() <= 64 && i < 80; i++) {
+        snprintf(pname, sizeof(pname), "r7.p%d", i);
+        if (param_register_float(pname, 1.0, 0.0, 10.0, "r7") != 0) break;
+    }
+    ASSERT(param_count() > 64, "params exceed old 64 cap (%d)",
+           param_count());
+    FlowParamMeta few[4];
+    ASSERT_EQ(flow_registry_list_params(few, 4), param_count(),
+              "list_params returns total beyond 64");
+    ParamEntry pent[2];
+    ASSERT_EQ(param_list_all(pent, 2), param_count(),
+              "param_list_all returns total");
+    char* json = flow_registry_export_json();
+    ASSERT(json != NULL, "export json");
+    if (json) {
+        /* 最后一个注册的参数名必须出现在 export 里（旧 64 截断丢尾） */
+        ASSERT(strstr(json, "\"r7.p") != NULL, "export contains r7 params");
+        char needle[64];
+        snprintf(needle, sizeof(needle), "\"name\":\"%s\"", pname);
+        ASSERT(strstr(json, needle) != NULL,
+               "export contains last param %s (no 64 truncation)", pname);
+        free(json);
+    }
+    PASS();
+}
+
 int main(void) {
     printf("\n\xE2\x95\x94\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x97\n");
     printf("\xE2\x95\x91  FlowEngine New Module Tests                    \xE2\x95\x91\n");
@@ -2323,6 +2486,9 @@ int main(void) {
     test_param_r6_hot_owner();
     test_flow_registry_r6_conflicts();
     test_auto_tuner_r6_contract();
+    test_registry_r7_reject_then_usable();
+    test_config_r7_library_identity();
+    test_registry_r7_list_total();
 
     /* ── Summary ────────────────────────────── */
     printf("\n╔════════════════════════════════╗\n");

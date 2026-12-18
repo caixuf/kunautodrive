@@ -147,7 +147,8 @@ static const char* const kKnownParamsKeys[] = {
  * 默认值——正是本模块病根的残面。下表是存量 pipeline 实测的
  * 节点→顶层 params 键集（31 节点 208 对 + manual_drive 空集），
  * 与存量双向对账由漂移门禁钉住（config_params_node_*）。
- * 判定口径：节点在表内且顶层键是单归属已知键（只属于一个
+ * 身份由 library_path 基名推导（R7，见 derive_node_identity），
+ * 不绑实例名，改名/冒名不绕过。判定口径：节点在表内且顶层键是单归属已知键（只属于一个
  * 节点，如 control 的 pid_kp）、却写到别的节点 → 失败点名
  * 归属；嵌套内层通用键 kind/topic 等写到顶层同样失败（只在
  * 嵌套层合法）。多归属通用键（frequency_hz/enable/mode 等，
@@ -328,6 +329,50 @@ static const NodeParamsKeys kNodeParamsKeys[] = {
     { "traversability", kNodeKeys_traversability, 15 },
     { "waypoint_follower", kNodeKeys_waypoint_follower, 7 },
 };
+
+/* 节点身份推导（R7）：绑键身份绑消费 params 的 library 代码，
+ * 不绑部署实例名——实例改名（my_behavior 跑 behavior 库）或冒名
+ * （name=control 跑 behavior 库）此前整段绕过绑键。由
+ * library_path 基名推导：去目录、去扩展名（.so/.dll/.dylib 及
+ * .so.N 版本后缀）、去 lib 前缀、去 _node 后缀；存量别名
+ * actuator_pwm→actuator。推导结果在绑键表内即为权威身份，
+ * 实例名只作展示；推导不出表内节点（自定义库/占位路径）时回退
+ * 实例名判定（库身份未知时名字是仅有线索，仍绑不错放）。
+ * 残余：把 .so 文件本身改名/拷贝成另一节点文件名无法由路径
+ * 识破（不读文件内容），登记。 */
+static void derive_node_identity(const char* instance_name,
+                                 const char* library_path,
+                                 char* out, size_t out_size) {
+    char base[128] = "";
+    if (library_path && library_path[0]) {
+        const char* slash = strrchr(library_path, '/');
+        const char* back = strrchr(library_path, '\\');
+        const char* name = library_path;
+        if (slash && slash + 1 > name) name = slash + 1;
+        if (back && back + 1 > name) name = back + 1;
+        snprintf(base, sizeof(base), "%s", name);
+        char* dot = strchr(base, '.');
+        if (dot) *dot = '\0';  /* .so/.dll/.so.1 一并截掉 */
+    }
+    const char* stem = base;
+    if (strncmp(stem, "lib", 3) == 0 && stem[3]) stem += 3;
+    char stem_buf[128];
+    snprintf(stem_buf, sizeof(stem_buf), "%s", stem);
+    size_t len = strlen(stem_buf);
+    if (len > 5 && strcmp(stem_buf + len - 5, "_node") == 0)
+        stem_buf[len - 5] = '\0';
+    if (strcmp(stem_buf, "actuator_pwm") == 0)
+        snprintf(stem_buf, sizeof(stem_buf), "actuator");
+    /* 表内身份才权威；否则回退实例名 */
+    for (size_t i = 0; i < sizeof(kNodeParamsKeys) /
+                            sizeof(kNodeParamsKeys[0]); i++) {
+        if (strcmp(stem_buf, kNodeParamsKeys[i].node) == 0) {
+            snprintf(out, out_size, "%s", stem_buf);
+            return;
+        }
+    }
+    snprintf(out, out_size, "%s", instance_name ? instance_name : "");
+}
 
 static const NodeParamsKeys* find_node_params_keys(const char* node) {
     if (!node) return NULL;
@@ -894,6 +939,10 @@ LauncherConfig* config_load(const char* config_file) {
                             &pc->resources.max_cpu_percent) < 0) CFG_FAIL();
             }
 
+            /* 绑键身份由 library 推导（R7），不绑实例名。 */
+            char node_identity[64];
+            derive_node_identity(pc->name, pc->library_path,
+                                 node_identity, sizeof(node_identity));
             /* params：内嵌对象或转义 JSON 字符串两种形态都支持；
              * 其他类型 / 超长严格报错，不静默丢弃或截断。 */
             const cJSON* jprm = cJSON_GetObjectItemCaseSensitive(item, "params");
@@ -901,7 +950,7 @@ LauncherConfig* config_load(const char* config_file) {
                 char pp[96];
                 snprintf(pp, sizeof(pp), "%s.params", path);
                 if (cJSON_IsObject(jprm)) {
-                    if (check_params_keys(jprm, pp, 0, pc->name) < 0) CFG_FAIL();
+                    if (check_params_keys(jprm, pp, 0, node_identity) < 0) CFG_FAIL();
                     char* ps = cJSON_PrintUnformatted(jprm);
                     if (!ps) { cfg_err(pp, "cannot serialize params object"); CFG_FAIL(); }
                     if (strlen(ps) >= sizeof(pc->params)) {
@@ -928,7 +977,7 @@ LauncherConfig* config_load(const char* config_file) {
                     /* 字符串形态同样查重复键与键名拼写（R3：此前
                      * {"pid_kp":1,"pid_kp":999} 静默加载取第一个）。 */
                     if (pok && (check_duplicate_keys(pj, pp) < 0 ||
-                                check_params_keys(pj, pp, 0, pc->name) < 0)) {
+                                check_params_keys(pj, pp, 0, node_identity) < 0)) {
                         cJSON_Delete(pj);
                         CFG_FAIL();   /* 具体原因已由检查函数点名 */
                     }

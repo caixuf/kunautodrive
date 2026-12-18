@@ -20,11 +20,13 @@ static pthread_mutex_t g_schema_mutex = PTHREAD_MUTEX_INITIALIZER;
 int msg_schema_register(const char* topic, size_t struct_size, const char* type_name) {
     if (!topic || !type_name || struct_size == 0) return ERR_INVALID_PARAM;
 
-    pthread_mutex_lock(&g_schema_mutex);
-
+    /* 校验在锁前（R7）：锁内 return 不解锁会让注册表永久挂死，
+     * 拒绝后必须仍可用。 */
     if (strlen(topic) >= sizeof(g_schema_table[0].topic) ||
         strlen(type_name) >= sizeof(g_schema_table[0].type_name))
         return ERR_INVALID_PARAM;
+
+    pthread_mutex_lock(&g_schema_mutex);
     /* 重名契约（⑤ R6，与 flow_registry 同口径）：同 topic 同
      * size/type 幂等；不同返回 ERR_BUSY 保留原条目，不静默
      * 覆盖——schema 被改大小后 check 判定基准悄悄漂移正是病根。 */
