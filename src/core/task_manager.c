@@ -184,17 +184,16 @@ int task_manager_start_task(TaskManager* mgr, const char* name) {
     pthread_mutex_unlock(&mgr->mutex);
     if (!node) return ERR_NOT_FOUND;
 
-    /* Reflective check: can this task accept START? */
-    if (node->task->sm_enabled && !task_can_event(node->task, SM_EVENT_START)) {
-        fprintf(stderr, "[task_manager] '%s': cannot START — current state=%s, allowed=[",
-                name, statem_state_name(&node->task->sm, statem_current(&node->task->sm)));
-        EventId allowed[8];
-        int n = task_allowed_events(node->task, allowed, 8);
-        for (int i = 0; i < n; i++)
-            fprintf(stderr, "%s%s", statem_event_name(&node->task->sm, allowed[i]),
-                    (i < n - 1) ? "," : "");
-        fprintf(stderr, "]\n");
-        return ERR_NOT_FOUND;
+    /* Lifecycle gate reads the single source of truth (TaskState),
+     * never the SM projection: only INITIALIZED may start, terminal
+     * STOPPED/ERROR must go through restart. */
+    TaskState cur = task_get_state(node->task);
+    if (cur != TASK_STATE_INITIALIZED) {
+        fprintf(stderr,
+                "[task_manager] '%s': cannot START from %s "
+                "(only INITIALIZED; terminal states need restart)\n",
+                name, task_state_name(cur));
+        return ERR_ILLEGAL_TRANSITION;
     }
 
     TaskState old = task_get_state(node->task);

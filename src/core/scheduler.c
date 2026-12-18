@@ -39,7 +39,10 @@ void rate_control_init(RateControl* rc, double max_hz) {
 bool rate_control_acquire(RateControl* rc) {
     if (!rc || rc->period_us == 0) return true;  /* no limit */
 
-    uint64_t now = clock_now_us();
+    /* Dispatch pacing is a freshness decision: monotonic wall clock,
+     * never the simulation clock (frozen sim time would wedge the gate,
+     * fast-forward would burst it). */
+    uint64_t now = clock_now_monotonic_wall_us();
     /* Simple check: if enough time has passed, allow */
     if (rc->last_run_us == 0 || (now - rc->last_run_us) >= rc->period_us) {
         /* Use atomic swap/comparison — here we just update */
@@ -147,6 +150,7 @@ typedef struct {
     /* Choreo mode */
     char            trigger_topic[64];   /**< 触发的 topic（空=无） */
     bool            choreo_triggered;    /**< 是否有待处理的触发 */
+    uint64_t        wake_epoch;         /**< stop/unregister 时递增，唤醒 waiter */
     pthread_cond_t  trigger_cv;          /**< 触发条件变量 */
     pthread_mutex_t trigger_mutex;       /**< 保护 trigger_cv */
     ChoreoStats     choreo_stats;
@@ -158,6 +162,7 @@ struct Scheduler {
     int              entry_count;
     pthread_mutex_t  mutex;
     bool             running;
+    bool             started_once; /**< start 后 stop 再 start 须可恢复 */
     pthread_t*       workers;
     uint32_t         worker_count;
     pthread_mutex_t  worker_mutex;    /**< Serializes worker joins */
@@ -178,6 +183,22 @@ static TaskPriority entry_priority(const SchedTaskEntry* entry) {
     TaskPriority priority = entry->task->config.priority;
     return priority >= TASK_PRIORITY_LOW && priority <= TASK_PRIORITY_CRITICAL
         ? priority : TASK_PRIORITY_NORMAL;
+}
+
+/* Lifecycle gate (② contract): only INITIALIZED/RUNNING tasks may be
+ * dispatched.  STOPPED/ERROR are terminal-absorbing, STOPPING is on its
+ * way out, UNKNOWN was never task_base_init'ed.  Checked before quota/
+ * shed/rate so terminal tasks consume nothing. */
+static bool entry_dispatchable(SchedTaskEntry* entry) {
+    if (!entry->task || !entry->task->vtable ||
+        !entry->task->vtable->execute) {
+        return false;
+    }
+    TaskState state = task_get_state(entry->task);
+    if (state != TASK_STATE_INITIALIZED && state != TASK_STATE_RUNNING) {
+        return false;
+    }
+    return !task_should_stop(entry->task);
 }
 
 /* sched->mutex must be held.  A dispatch can only be contained after it
@@ -342,8 +363,10 @@ static void* scheduler_monitor_fn(void* arg) {
 }
 
 int scheduler_start(Scheduler* sched) {
-    if (!sched || sched->running) return ERR_INVALID_PARAM;
+    if (!sched) return ERR_INVALID_PARAM;
+    if (sched->running) return 0;  /* idempotent: shared by managed nodes */
     sched->running = true;
+    sched->started_once = true;
 
     /* 启动后台监控线程：周期性检查所有任务的延迟，超阈值时告警 */
     SchedMonitorArgs* ma = (SchedMonitorArgs*)malloc(sizeof(SchedMonitorArgs));
@@ -381,13 +404,17 @@ void scheduler_stop(Scheduler* sched) {
     pthread_cond_signal(&sched->monitor_cv);
     pthread_mutex_unlock(&sched->monitor_mutex);
 
-    /* Wake all choreo waiters so they can exit */
+    /* Wake all choreo waiters so they can exit.  Entries stay registered
+     * (active is registration, not run state): a later scheduler_start /
+     * run_loop must resume dispatching the same tasks instead of
+     * reporting Started while dispatching nothing.  The wake epoch is
+     * what tells a waiter this stop happened. */
     pthread_mutex_lock(&sched->mutex);
     for (int i = 0; i < sched->entry_count; i++) {
         SchedTaskEntry* e = &sched->entries[i];
         if (e->active) {
             pthread_mutex_lock(&e->trigger_mutex);
-            e->active = false;
+            e->wake_epoch++;
             pthread_cond_signal(&e->trigger_cv);
             pthread_mutex_unlock(&e->trigger_mutex);
         }
@@ -446,6 +473,8 @@ static void* scheduler_worker_fn(void* arg) {
                     continue;
                 }
 
+                if (!entry_dispatchable(e)) continue;
+
                 if (!resource_usage_check(&e->resource)) {
                     e->runtime_stats.quota_denied_count++;
                     continue;
@@ -467,12 +496,31 @@ static void* scheduler_worker_fn(void* arg) {
                 LatencyTracker* lt = &e->latency;
                 pthread_mutex_unlock(&sched->mutex);
 
-                uint64_t t0 = clock_now_us();
-                if (task->vtable && task->vtable->execute) {
-                    task->vtable->execute(task);
+                /* Scheduler-driven lifecycle: first dispatch claims
+                 * INITIALIZED -> RUNNING.  If the task raced into a
+                 * terminal state, the transition is rejected and the
+                 * dispatch is dropped, never executed. */
+                if (task_get_state(task) == TASK_STATE_INITIALIZED &&
+                    task_transition_state(task, TASK_STATE_RUNNING) != 0) {
+                    pthread_mutex_lock(&sched->mutex);
+                    atomic_store(&e->executing, false);
+                    continue;
                 }
-                uint64_t dt = clock_now_us() - t0;
+
+                uint64_t t0 = clock_now_monotonic_wall_us();
+                int exec_ret = task->vtable->execute(task);
+                uint64_t dt = clock_now_monotonic_wall_us() - t0;
                 any_ran = true;
+
+                /* execute 返回值必须入账：失败 -> error_count+1 且落
+                 * ERROR 终态（此后不再调度）；停机竞态下 STOPPING ->
+                 * STOPPED。拒绝都由 task_transition_state 显式计数。 */
+                task_note_execution_result(task, exec_ret);
+                if (exec_ret != 0) {
+                    task_transition_state(task, TASK_STATE_ERROR);
+                } else if (task_get_state(task) == TASK_STATE_STOPPING) {
+                    task_transition_state(task, TASK_STATE_STOPPED);
+                }
 
                 pthread_mutex_lock(&sched->mutex);
                 latency_tracker_record(lt, dt);
@@ -493,7 +541,8 @@ static void* scheduler_worker_fn(void* arg) {
 }
 
 int scheduler_run_loop(Scheduler* sched) {
-    if (!sched || sched->running) return ERR_INVALID_PARAM;
+    if (!sched) return ERR_INVALID_PARAM;
+    if (sched->running) return ERR_BUSY;
     if (sched->entry_count == 0) {
         printf("[scheduler] No tasks registered, run_loop returns immediately\n");
         return 0;
@@ -588,7 +637,12 @@ int scheduler_unregister_task(Scheduler* sched, int task_id) {
     if (!sched || task_id < 0 || task_id >= sched->entry_count) return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&sched->mutex);
-    sched->entries[task_id].active = false;
+    SchedTaskEntry* e = &sched->entries[task_id];
+    e->active = false;
+    pthread_mutex_lock(&e->trigger_mutex);
+    e->wake_epoch++;
+    pthread_cond_signal(&e->trigger_cv);
+    pthread_mutex_unlock(&e->trigger_mutex);
     pthread_mutex_unlock(&sched->mutex);
     return 0;
 }
@@ -692,6 +746,13 @@ static void choreo_trigger_callback(const Message* msg, void* user_data) {
         if (!e->active || e->trigger_topic[0] == '\0') continue;
         if (strcmp(e->trigger_topic, msg->topic) != 0) continue;
 
+        /* Terminal/stopping tasks are not woken: no dispatch after
+         * STOPPED/ERROR, and the miss is counted, not silent. */
+        if (!entry_dispatchable(e)) {
+            e->choreo_stats.triggers_missed++;
+            continue;
+        }
+
         if (!resource_usage_check(&e->resource)) {
             e->runtime_stats.quota_denied_count++;
             e->choreo_stats.triggers_missed++;
@@ -737,6 +798,19 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
 
     pthread_mutex_lock(&e->trigger_mutex);
 
+    /* Stopped scheduler (started once, not running): explicit -2,
+     * same as the old active=false behaviour, but entries survive
+     * for the next start.  Before the first start, waiting is allowed
+     * (legacy choreo-only usage). */
+    if (sched->started_once && !sched->running) {
+        pthread_mutex_unlock(&e->trigger_mutex);
+        return -2;
+    }
+    if (!e->active) {
+        pthread_mutex_unlock(&e->trigger_mutex);
+        return -2;
+    }
+
     /* If already triggered, consume and return immediately */
     if (e->choreo_triggered) {
         e->choreo_triggered = false;
@@ -744,9 +818,11 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
         return 0;
     }
 
+    uint64_t epoch0 = e->wake_epoch;
     if (timeout_us == 0) {
         /* Infinite wait */
-        while (!e->choreo_triggered && e->active) {
+        while (!e->choreo_triggered && e->active &&
+               e->wake_epoch == epoch0) {
             pthread_cond_wait(&e->trigger_cv, &e->trigger_mutex);
         }
     } else {
@@ -758,7 +834,8 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
         ts.tv_nsec  = (long)(ns % 1000000000ULL);
 
         int ret = 0;
-        while (!e->choreo_triggered && e->active && ret == 0) {
+        while (!e->choreo_triggered && e->active &&
+               e->wake_epoch == epoch0 && ret == 0) {
             ret = pthread_cond_timedwait(&e->trigger_cv, &e->trigger_mutex, &ts);
         }
         if (ret == ETIMEDOUT) {
@@ -768,9 +845,9 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
         }
     }
 
-    if (!e->active) {
+    if (!e->active || e->wake_epoch != epoch0) {
         pthread_mutex_unlock(&e->trigger_mutex);
-        return -2;  /* Stopped */
+        return -2;  /* Stopped / unregistered while waiting */
     }
 
     e->choreo_triggered = false;

@@ -155,7 +155,11 @@ Scheduler* scheduler_create(const SchedulerConfig* config);
 /** Destroy scheduler (must be stopped first). */
 void scheduler_destroy(Scheduler* scheduler);
 
-/** Start scheduler monitoring; scheduler_run_loop() creates worker threads. */
+/**
+ * Start scheduler monitoring; scheduler_run_loop() creates worker threads.
+ * Idempotent while running.  After scheduler_stop(), starting again
+ * resumes with the same registered entries (stop does not unregister).
+ */
 int scheduler_start(Scheduler* sched);
 
 /**
@@ -169,6 +173,11 @@ int scheduler_start(Scheduler* sched);
  * to drive task execution (M:N model) rather than each task having
  * its own dedicated thread.
  *
+ * Dispatch lifecycle gate: only INITIALIZED/RUNNING tasks are executed
+ * (first dispatch claims INITIALIZED -> RUNNING).  STOPPED/ERROR are
+ * terminal and never dispatched again; execute() returning non-zero
+ * lands the task in ERROR.  May be called again after a stop.
+ *
  * @param sched  Scheduler with registered tasks
  * @return 0 on success, error code on failure
  */
@@ -177,7 +186,8 @@ int scheduler_run_loop(Scheduler* sched);
 /** Set the message bus for choreo trigger routing. */
 void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus);
 
-/** Stop the scheduler and join its monitor and worker threads. */
+/** Stop the scheduler and join its monitor and worker threads.
+ * Registered entries survive: a later start/run_loop resumes them. */
 void scheduler_stop(Scheduler* sched);
 
 /** Register a task with the scheduler. Returns internal task ID. */

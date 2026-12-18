@@ -12,6 +12,28 @@ extern "C" {
 
 /**
  * 任务状态枚举
+ *
+ * ── 生命周期契约（② 第 0 刀钉死，2026-12-18）──────────────────
+ * 单一真相源：TaskBase.state（由 task->mutex 保护、经
+ * task_transition_state() 的转移表裁决）是任务生命周期的唯一权威。
+ * 内嵌反射状态机 sm 只是投影/反射层：每次合法转移尽力镜像，
+ * 镜像被 SM 标准表拒绝时显式计数（sm_mirror_reject_count）并打日志，
+ * 绝不静默吞掉；任何调度/启停/判死决策都不得读 sm.current。
+ * 之所以不以 SM 为权威：SM 标准表（③ 地盘）缺 INITIALIZED->STOPPED、
+ * STOPPING->ERROR 两条真实边，以它裁决会把这两类落点吞掉。
+ *
+ * 合法转移（其余一律 ERR_ILLEGAL_TRANSITION，状态不变，拒绝计数+1）：
+ *   INITIALIZED -> RUNNING | STOPPED | ERROR
+ *   RUNNING     -> STOPPING | STOPPED | ERROR
+ *   STOPPING    -> STOPPED | ERROR
+ *   STOPPED     -> INITIALIZED   （仅经 task_restart / 重新 task_base_init）
+ *   ERROR       -> INITIALIZED   （同上）
+ *   UNKNOWN     -> 无            （未 task_base_init 的任务不可启停/调度）
+ * STOPPED/ERROR 为终态吸收：不得再被调度、不得 task_start 直达 RUNNING。
+ *
+ * 时基：判死/新鲜度/心跳/运行时长一律 monotonic 墙钟
+ * （clock_now_monotonic_wall_us）；仿真时钟只管场景逻辑。
+ * 健康/降级判死权威在 ③，本层不另设判死阈值。
  */
 typedef enum {
     TASK_STATE_UNKNOWN = 0,
@@ -73,7 +95,7 @@ struct TaskInterface;
 typedef struct TaskBase {
     // 基类数据成员
     TaskConfig config;              // 任务配置
-    TaskState state;                // 当前状态（与 sm.current 保持同步）
+    TaskState state;                // 当前状态（生命周期单一真相源，见上契约）
     TaskStats stats;                // 统计信息
     pthread_t thread;               // 任务线程
     pthread_mutex_t mutex;          // 状态保护互斥锁
@@ -84,8 +106,15 @@ typedef struct TaskBase {
     const struct TaskInterface* vtable;
 
     /* ── Phase 2: 反射式状态机 ─────────────────────────── */
-    ReflectiveStateMachine sm;      /**< 反射式状态机（转移表可查询/可打印） */
+    ReflectiveStateMachine sm;      /**< 反射式状态机（仅投影，非权威） */
     bool sm_enabled;                /**< true = 启用状态机反射层 */
+
+    /* ── 生命周期收口（2026-12-18 ② 第一刀，尾部追加）────── */
+    pthread_mutex_t lifecycle_mutex; /**< 串行化状态转移+启停 claim */
+    bool thread_joinable;            /**< thread 句柄可 join 且尚未被 claim */
+    bool thread_join_claimed;        /**< 已有 stop claim 了 join（防双 join） */
+    uint32_t transition_reject_count;/**< 非法转移被拒次数（显式入账） */
+    uint32_t sm_mirror_reject_count; /**< SM 投影镜像被拒次数（③ 表缺边） */
 } TaskBase;
 
 /**
@@ -177,31 +206,53 @@ void task_base_destroy(TaskBase* task);
 
 /**
  * 启动任务 - 创建线程执行任务
- * @param task 任务基类指针
- * @return 0成功，非0失败
+ * 仅 INITIALIZED 可启动（原子 claim 到 RUNNING 后再建线程，
+ * 并发双 start 不会建两个线程）。
+ * @return 0 成功；ERR_BUSY 已 RUNNING/STOPPING；
+ *         ERR_ILLEGAL_TRANSITION 终态/UNKNOWN（终态须 task_restart）
  */
 int task_start(TaskBase* task);
 
 /**
  * 停止任务
- * @param task 任务基类指针
- * @return 0成功，非0失败
+ * INITIALIZED -> STOPPED（无线程）；RUNNING -> STOPPING 后 join，
+ * 线程落点 STOPPED（execute 正常）或 ERROR（execute/initialize 失败，
+ * 含 STOPPING 期间出错）；STOPPED/ERROR 幂等返回 0 并回收未 join 线程。
+ * @return 0 成功；ERR_BUSY 并发 stop 已在 join 中；
+ *         ERR_ILLEGAL_TRANSITION UNKNOWN
  */
 int task_stop(TaskBase* task);
 
 /**
- * 重启任务
- * @param task 任务基类指针
- * @return 0成功，非0失败
+ * 重启任务：stop 后经 INITIALIZED 重新 start（终态唯一复活路径）。
+ * @return 0 成功，非0失败（原样透传 stop/start 的错误码）
  */
 int task_restart(TaskBase* task);
 
 /**
- * 获取任务状态
+ * 获取任务状态（单一真相源 TaskBase.state）
  * @param task 任务基类指针
  * @return 任务状态
  */
 TaskState task_get_state(TaskBase* task);
+
+/** 状态名（日志用，永不返回 NULL） */
+const char* task_state_name(TaskState state);
+
+/**
+ * 请求一次生命周期转移（调度器等基础设施用）。
+ * 合法转移表见文件头契约；非法转移显式返回
+ * ERR_ILLEGAL_TRANSITION、状态不变、transition_reject_count+1，
+ * 不许静默吞。SM 投影镜像失败只计数+日志，不回滚权威状态。
+ * @return 0 成功；ERR_ILLEGAL_TRANSITION 非法；ERR_INVALID_PARAM 空指针
+ */
+int task_transition_state(TaskBase* task, TaskState new_state);
+
+/**
+ * 入账一次 execute 结果：execution_count+1，ret!=0 时 error_count+1。
+ * 供调度器 worker 与任务线程共用，避免错误计数口径分叉。
+ */
+void task_note_execution_result(TaskBase* task, int ret);
 
 /**
  * 查询：任务能否从当前状态接收指定事件？
@@ -240,7 +291,7 @@ static inline void task_dump_sm(const TaskBase* task) {
 const TaskStats* task_get_stats(TaskBase* task);
 
 /**
- * 更新心跳时间
+ * 更新心跳时间（monotonic 墙钟，判死口径；不用仿真时钟）
  * @param task 任务基类指针
  */
 void task_update_heartbeat(TaskBase* task);

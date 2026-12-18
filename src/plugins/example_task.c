@@ -1,4 +1,5 @@
 #include "task_interface.h"
+#include "clock_service.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,10 +178,14 @@ static bool example_task_health_check(TaskBase* base_task) {
     bool healthy = true;
     
     // 检查任务是否卡死(例如：长时间没有更新计数器)
-    uint64_t current_time = time(NULL);
-    if (task->base.state == TASK_STATE_RUNNING) {
+    /* Heartbeat stamps are monotonic-wall microseconds (lifecycle
+     * contract); comparing against time(NULL) seconds never fired. */
+    uint64_t current_time = clock_now_monotonic_wall_us();
+    if (task->base.state == TASK_STATE_RUNNING &&
+        task->base.stats.last_heartbeat > 0) {
         // 如果超过工作间隔的3倍时间没有心跳，认为不健康
-        if (current_time - task->base.stats.last_heartbeat > (uint64_t)(task->work_interval * 3)) {
+        if (current_time - task->base.stats.last_heartbeat >
+            (uint64_t)task->work_interval * 3ULL * 1000000ULL) {
             healthy = false;
             printf("示例任务 %s 心跳超时，可能已卡死\n", task->base.config.name);
         }
