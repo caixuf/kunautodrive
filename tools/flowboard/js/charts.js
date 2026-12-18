@@ -22,7 +22,9 @@ var chartLastSampleMs = 0;
 var _chartFreshness = 'unknown';
 var _lastDraw = null;
 export function setChartFreshness(state, ageMs) {
-  _chartFreshness = state || 'unknown';
+  var next = state || 'unknown';
+  if (next === _chartFreshness) return; // 状态未变不重绘，不绕过 1Hz 节流
+  _chartFreshness = next;
   var badge = document.getElementById('charts-badge');
   if (badge) {
     var map = { live: ['实时', 'ok'], stale: ['数据陈旧', 'warn'], disconnected: ['已断连', 'bad'], demo: ['演示模式', 'demo'] };
@@ -103,8 +105,8 @@ export function updateCharts(data) {
   // 而非冻结。之前这里用 early return 跳过 push，导致 history 永远 < 2 条，
   // 图表永久显示 "Waiting for data..."（误把"无流量"当成"无数据"）。
   var nowMs = Date.now();
+  // elapsed 以距上个采样点为准（分子是该区间增量），停滞恢复不虚高
   var elapsed = (chartLastSampleMs > 0) ? Math.max(0.05, (nowMs - chartLastSampleMs) / 1000) : 1;
-  chartLastSampleMs = nowMs;
 
   var dp = counterRate(chartPrevPub, nowPub, elapsed);
   var dd = counterRate(chartPrevDel, nowDel, elapsed);
@@ -119,6 +121,7 @@ export function updateCharts(data) {
 
     chartPrevPub = nowPub;
     chartPrevDel = nowDel;
+    chartLastSampleMs = nowMs;
 
     ['rate', 'latency', 'frames'].forEach(function(a) {
       while (chartHistory[a].length > chartHistory.maxLen) chartHistory[a].shift();
@@ -153,7 +156,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   var bg = ctx.createLinearGradient(0, 0, 0, H);
   bg.addColorStop(0, '#0d1117'); bg.addColorStop(1, '#090c10');
   ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-  if (!data || data.length < 2) {
+  if (!data || data.length < 2 || data.every(function(d) { return !(d.v > 0) && !(d.p99 > 0); })) {
     var es = emptyState('charts', _chartFreshness, false);
     ctx.fillStyle = '#c9d1d9'; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
     ctx.fillText(es.title, W / 2, H / 2 - 8);
@@ -187,7 +190,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   // Area
   ctx.fillStyle = color + '15'; ctx.beginPath();
   data.forEach(function(d, i) {
-    var x = pad.l + i * xs, y = pad.t + (maxV - (d.v != null ? d.v : d)) * ys;
+    var x = pad.l + i * xs, y = pad.t + (maxV - Math.min(maxV, d.v != null ? d.v : d)) * ys;
     i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
   });
   ctx.lineTo(pad.l + (data.length - 1) * xs, pad.t + h);
@@ -195,7 +198,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   // Line
   ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.beginPath();
   data.forEach(function(d, i) {
-    var x = pad.l + i * xs, y = pad.t + (maxV - (d.v != null ? d.v : d)) * ys;
+    var x = pad.l + i * xs, y = pad.t + (maxV - Math.min(maxV, d.v != null ? d.v : d)) * ys;
     i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
   });
   ctx.stroke();
@@ -204,7 +207,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     ctx.strokeStyle = '#f85149'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 5]);
     ctx.beginPath();
     data.forEach(function(d, i) {
-      var x = pad.l + i * xs, y = pad.t + (maxV - d.p99) * ys;
+      var x = pad.l + i * xs, y = pad.t + (maxV - Math.min(maxV, d.p99)) * ys;
       i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
     });
     ctx.stroke(); ctx.setLineDash([]);
@@ -234,11 +237,12 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.fillStyle = '#484f58'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
   if (_chartFreshness === 'stale' || _chartFreshness === 'disconnected') {
-    ctx.fillStyle = _chartFreshness === 'stale' ? 'rgba(210,153,34,.10)' : 'rgba(248,81,73,.10)';
-    ctx.fillRect(pad.l, pad.t, w, h);
+    ctx.strokeStyle = _chartFreshness === 'stale' ? '#d29922' : '#f85149';
+    ctx.lineWidth = 1; ctx.setLineDash([5, 4]);
+    ctx.strokeRect(pad.l + .5, pad.t + .5, w - 1, h - 1); ctx.setLineDash([]);
     ctx.fillStyle = _chartFreshness === 'stale' ? '#d29922' : '#f85149';
-    ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText(_chartFreshness === 'stale' ? '数据陈旧 · 最后已知曲线' : '已断连 · 最后已知曲线', pad.l + w / 2, pad.t + 14);
+    ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
+    ctx.fillText(_chartFreshness === 'stale' ? '数据陈旧 · 最后已知' : '已断连 · 最后已知', pad.l + 6, pad.t + 14);
   }
   // Hover
   c.onmousemove = function(e) {

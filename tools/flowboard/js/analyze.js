@@ -32,16 +32,18 @@ export function fmtHz(v) {
 // pub=0 或 subs=0（无订阅者）时无定义返回 null，不许编 0%/100%。
 export function deliveryRatio(t) {
   var pub = num(t && t.pub), del = num(t && t.del);
-  var subs = t && t.subs != null ? num(t.subs) : 1;
+  if (!t || t.subs == null) return null; // subs 缺失=未知，不编造
+  var subs = num(t.subs);
   if (pub <= 0 || subs <= 0) return null;
   return Math.min(1, Math.max(0, del / (pub * subs)));
 }
 
 export function topicRisk(t) {
-  var drop = num(t && t.drop), dl = num(t && t.deadline_violations);
+  var dl = num(t && t.deadline_violations);
   var ratio = deliveryRatio(t);
-  if (drop > 0 || dl > 0 || (ratio !== null && ratio < 0.9)) return 'bad';
-  if (ratio !== null && ratio < 0.99) return 'warn';
+  var dropRate = num(t && t.pub) > 0 ? num(t && t.drop) / num(t.pub) : 0;
+  if (dropRate > 0.01 || dl > 0 || (ratio !== null && ratio < 0.9)) return 'bad';
+  if (dropRate > 0 || (ratio !== null && ratio < 0.99)) return 'warn';
   if (num(t && t.pub) > 0 && t && t.subs != null && num(t.subs) <= 0) return 'warn';
   if (num(t && t.freq) <= 0 && num(t && t.pub) > 0) return 'warn';
   return 'ok';
@@ -53,38 +55,42 @@ export function sortTopics(list) {
   return (list || []).slice().sort(function (a, b) {
     var ra = rank[topicRisk(a)], rb = rank[topicRisk(b)];
     if (ra !== rb) return ra - rb;
-    var da = num(a.drop) + num(a.deadline_violations);
-    var db = num(b.drop) + num(b.deadline_violations);
-    if (da !== db) return db - da;
     var pa = deliveryRatio(a), pb = deliveryRatio(b);
     pa = pa === null ? 1 : pa; pb = pb === null ? 1 : pb;
     if (pa !== pb) return pa - pb;
+    var da = num(a.deadline_violations), db = num(b.deadline_violations);
+    if (da !== db) return db - da;
     return num(b.freq) - num(a.freq);
   });
 }
 
 export function summarizeTopics(list) {
-  var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, maxLatUs: 0, reliable: 0 };
+  var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, nosub: 0, maxLatUs: 0, reliable: 0 };
   (list || []).forEach(function (t) {
     s.count++;
     s.pub += num(t.pub); s.del += num(t.del);
     s.drop += num(t.drop); s.deadline += num(t.deadline_violations);
     var r = topicRisk(t);
     if (r === 'bad') s.bad++; else if (r === 'warn') s.warn++;
+    if (num(t.pub) > 0 && (t.subs == null || num(t.subs) <= 0)) s.nosub++;
     if (num(t.lat_us) > s.maxLatUs) s.maxLatUs = num(t.lat_us);
     if ((t.qos_reliability || t.reliability) === 'reliable') s.reliable++;
   });
   var expected = 0, delivered = 0;
   (list || []).forEach(function (t) {
-    var subs = t.subs != null ? num(t.subs) : 1;
-    if (num(t.pub) > 0 && subs > 0) { expected += num(t.pub) * subs; delivered += num(t.del); }
+    if (t.subs == null) return;
+    var subs = num(t.subs);
+    if (num(t.pub) > 0 && subs > 0) {
+      var exp = num(t.pub) * subs;
+      expected += exp; delivered += Math.min(num(t.del), exp); // 逐话题钳制，超额不抵消
+    }
   });
   s.ratio = expected > 0 ? Math.min(1, delivered / expected) : null;
   return s;
 }
 
 export function summarizeEndpoints(list) {
-  var nodes = {}, topics = {};
+  var nodes = Object.create(null), topics = Object.create(null);
   var s = { count: 0, nodes: 0, topics: 0, pub: 0, sub: 0, pubsub: 0, unknown: 0, active: 0, maxFreq: 0 };
   (list || []).forEach(function (e) {
     s.count++;
@@ -109,7 +115,7 @@ export function frameSampleDecision(prev, cur, nowMs, heartbeatMs) {
   if (!prev) return { record: true, silent: false, reset: false };
   var reset = cur.pub < prev.pub || cur.del < prev.del || cur.drop < prev.drop;
   var changed = reset || cur.pub !== prev.pub || cur.del !== prev.del ||
-    cur.drop !== prev.drop || cur.mode !== prev.mode || cur.lat !== prev.lat;
+    cur.drop !== prev.drop || cur.mode !== prev.mode; // lat 抖动不构成新帧
   if (changed) return { record: true, silent: false, reset: reset };
   if (nowMs - (prev.atMs || 0) >= (heartbeatMs || 5000)) {
     return { record: true, silent: true, reset: false };
@@ -119,13 +125,12 @@ export function frameSampleDecision(prev, cur, nowMs, heartbeatMs) {
 
 export function frameDelta(prev, cur) {
   if (!prev) return { dPub: 0, dDel: 0, dDrop: 0, reset: false };
-  var reset = cur.pub < prev.pub || cur.del < prev.del || cur.drop < prev.drop;
-  if (reset) return { dPub: cur.pub, dDel: cur.del, dDrop: cur.drop, reset: true };
+  function d(a, b) { return b >= a ? b - a : 0; } // 逐计数器回退报 0，不编造增量
   return {
-    dPub: cur.pub - prev.pub,
-    dDel: cur.del - prev.del,
-    dDrop: cur.drop - prev.drop,
-    reset: false,
+    dPub: d(prev.pub, cur.pub),
+    dDel: d(prev.del, cur.del),
+    dDrop: d(prev.drop, cur.drop),
+    reset: cur.pub < prev.pub || cur.del < prev.del || cur.drop < prev.drop,
   };
 }
 
@@ -154,9 +159,18 @@ export function emptyState(kind, freshnessState, hasFilter) {
 
 // 图表量程：包含 p99 在内取 nice 上限，p99 不许画出图外。
 export function chartScale(values, p99s) {
+  var vals = (values || []).map(num).filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
   var maxV = 1;
-  (values || []).forEach(function (v) { if (num(v) > maxV) maxV = num(v); });
-  (p99s || []).forEach(function (v) { if (num(v) > maxV) maxV = num(v); });
+  if (vals.length) {
+    // 窗口自适应：以 p95 为主量程，单点尖峰不压扁曲线（超量程点绘制时钳制+标注）
+    var p95 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))];
+    maxV = Math.max(p95 * 1.25, vals[vals.length - 1] * 0.35, 1);
+  }
+  var p99vals = (p99s || []).map(num).filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
+  if (p99vals.length) {
+    var p99med = p99vals[Math.floor(p99vals.length / 2)];
+    maxV = Math.max(maxV, Math.min(p99med * 1.25, maxV * 3));
+  }
   var pow = Math.pow(10, Math.floor(Math.log10(maxV)));
   var norm = maxV / pow;
   var nice = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
@@ -178,6 +192,6 @@ export function fmtAxis(v) {
 export function counterRate(prev, cur, elapsedSec) {
   if (prev == null || prev < 0) return 0;
   var e = Math.max(0.05, num(elapsedSec) || 1);
-  if (cur < prev) return cur / e;
+  if (cur < prev) return 0; // 重启首帧不编造速率
   return (cur - prev) / e;
 }

@@ -663,7 +663,7 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .inc-table .num{text-align:right}
 .inc-table .topic-ns{color:#484f58}
 .inc-table .topic-leaf{color:#58a6ff;font-weight:600}
-.freq-bar{display:inline-block;vertical-align:middle;width:44px;height:5px;border-radius:3px;background:#161b22;margin-right:6px;overflow:hidden}
+.freq-bar{display:inline-block;vertical-align:middle;width:72px;height:5px;border-radius:3px;background:#161b22;margin-right:6px;overflow:hidden}
 .freq-bar i{display:block;height:100%;background:linear-gradient(90deg,#1f6feb,#3fb950);border-radius:3px}
 .frame-line .f-ts{color:#484f58;min-width:82px}
 .frame-line .f-delta{font-weight:700}
