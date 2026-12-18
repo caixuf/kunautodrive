@@ -25,6 +25,18 @@
  *     尝试且失败泄漏明说，不再静默提前返回；
  *   - destroy seal 后 drive release 失败不 free（终局 sealed，
  *     只许重试 destroy），owner_ref 不悬空。
+ * R5 收口（两席 8.9/8.9）：
+ *   - 终局码 -3 只绑 destroy_sealed（free 已成定局）：destroy
+ *     尝试期（destroying 未 seal）的 choreo waiter 等结局，
+ *     尝试失败 claim 释放后返 -2 可重试、调度器复活后等待
+ *     循环仍可消费触发，不再假终局摘掉 waiter；
+ *   - 全部公开入口 api_inflight 计数纳入 destroy pre-free
+ *     握手：在 lifecycle_cv 上等待的 start/stop、长驻
+ *     run_loop、check-then-act 的 task_count/set_choreo_bus/
+ *     get_choreo_stats 等已进入的调用全部离开后才 free，
+ *     门查过了不等于对象还活着的窗口关闭；
+ *   - 四入口 destroying 判定移入门内锁域（run_loop claim/
+ *     task_count/set_choreo_bus+ensure/get_choreo_stats 拷贝）。
  * R3 收口（两席 8.7/8.5）:
  *   - DISPATCH execute 中 unregister 显式 ERR_BUSY 无副作用；
  *     OBSERVE 运行中注销只 detach，转 DISPATCH 被 task 侧
@@ -203,6 +215,7 @@ struct Scheduler {
     atomic_bool      destroying;          /**< destroy claim in flight (R4: all entries check) */
     atomic_bool      destroy_sealed;      /**< entries collected; terminal, destroy-retry only */
     int              destroy_inflight;    /**< under lifecycle_mutex; threads inside destroy */
+    int              api_inflight;        /**< under lifecycle_mutex; threads inside any public API (R5 pre-free handshake) */
     bool             destroy_done;        /**< under lifecycle_mutex; winner finished, pre-free */
     pthread_t        destroy_owner;       /**< under lifecycle_mutex */
     bool             destroy_owner_valid; /**< under lifecycle_mutex */
@@ -384,6 +397,36 @@ static bool sched_destroying(Scheduler* sched) {
            atomic_load(&sched->destroy_sealed);
 }
 
+/* R5: -3 terminal is bound to sealed only.  destroying without
+ * sealed is an attempt whose outcome is undecided (worker
+ * self-destroy / DISPATCH in flight fail and release the claim,
+ * scheduler stays usable); issuing -3 then would permanently
+ * detach OBSERVE wait loops from a scheduler that revives. */
+static bool sched_sealed(Scheduler* sched) {
+    return atomic_load(&sched->destroy_sealed);
+}
+
+/* R5: every public entry counts itself in api_inflight for its
+ * whole call.  Destroy's pre-free handshake waits until only
+ * destroy callers remain (api_inflight == destroy_inflight), so
+ * a start/stop blocked on lifecycle_cv, a long-lived run_loop,
+ * or a check-then-act getter that already entered can never
+ * wake up / act on freed memory.  A call that has not yet
+ * entered when destruction completes is a dangling-pointer call
+ * after destroy, outside any in-object gate's power. */
+static void sched_api_enter(Scheduler* sched) {
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    sched->api_inflight++;
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
+}
+
+static void sched_api_leave(Scheduler* sched) {
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    sched->api_inflight--;
+    pthread_cond_broadcast(&sched->lifecycle_cv);
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
+}
+
 /* Release the destroy claim after a failed attempt (scheduler
  * still alive; sealed stays sealed).  Double-destroy waiters
  * wake and one takes over the retry. */
@@ -394,6 +437,20 @@ static void destroy_claim_release(Scheduler* sched) {
     sched->destroy_inflight--;
     pthread_cond_broadcast(&sched->lifecycle_cv);
     pthread_mutex_unlock(&sched->lifecycle_mutex);
+    /* R5: wake choreo waiters parked on the destroy outcome.
+     * Broadcast every entry (active or not: a waiter whose entry
+     * was unregistered just before the claim is parked too) while
+     * holding each trigger_mutex, so no wakeup is missed between
+     * the waiter's destroying check and its cond_wait.  They
+     * recheck: sealed -> -3, claim released -> -2 (stop already
+     * happened) and the wait loop may retry after a restart. */
+    pthread_mutex_lock(&sched->mutex);
+    for (int i = 0; i < sched->entry_count; i++) {
+        pthread_mutex_lock(&sched->entries[i].trigger_mutex);
+        pthread_cond_broadcast(&sched->entries[i].trigger_cv);
+        pthread_mutex_unlock(&sched->entries[i].trigger_mutex);
+    }
+    pthread_mutex_unlock(&sched->mutex);
 }
 
 /* Is the caller one of this scheduler's worker threads?  Such a
@@ -438,8 +495,8 @@ Scheduler* scheduler_create(const SchedulerConfig* config) {
     return s;
 }
 
-void scheduler_destroy(Scheduler* sched) {
-    if (!sched) return;
+static bool scheduler_destroy_impl(Scheduler* sched) {
+    if (!sched) return false;
     /* R4: single destroy claim, but a concurrent second destroy
      * no longer returns silently while destruction is still in
      * flight: the loser waits for the winner, and if the
@@ -457,14 +514,14 @@ void scheduler_destroy(Scheduler* sched) {
             sched->destroy_inflight--;
             pthread_cond_broadcast(&sched->lifecycle_cv);
             pthread_mutex_unlock(&sched->lifecycle_mutex);
-            return;  /* winner finished; free waited for us */
+            return false;  /* winner finished; free waited for us */
         }
         if (!atomic_load(&sched->destroying)) {
             if (attempted) {
                 sched->destroy_inflight--;
                 pthread_cond_broadcast(&sched->lifecycle_cv);
                 pthread_mutex_unlock(&sched->lifecycle_mutex);
-                return;  /* own attempt already failed loudly */
+                return false;  /* own attempt already failed loudly */
             }
             atomic_store(&sched->destroying, true);
             sched->destroy_owner = pthread_self();
@@ -478,7 +535,7 @@ void scheduler_destroy(Scheduler* sched) {
             pthread_cond_broadcast(&sched->lifecycle_cv);
             pthread_mutex_unlock(&sched->lifecycle_mutex);
             fprintf(stderr, "[scheduler] recursive destroy refused\n");
-            return;
+            return false;
         }
         if (self_is_worker ||
             (sched->monitor_joinable &&
@@ -491,7 +548,7 @@ void scheduler_destroy(Scheduler* sched) {
             pthread_mutex_unlock(&sched->lifecycle_mutex);
             fprintf(stderr, "[scheduler] destroy from own "
                     "worker/monitor during destroy refused\n");
-            return;
+            return false;
         }
         pthread_cond_wait(&sched->lifecycle_cv, &sched->lifecycle_mutex);
     }
@@ -510,7 +567,7 @@ void scheduler_destroy(Scheduler* sched) {
         fprintf(stderr, "[scheduler] destroy while shutdown incomplete "
                 "(called from own thread?), refusing to free\n");
         destroy_claim_release(sched);
-        return;
+        return false;
     }
     scheduler_join_workers(sched);
     /* Join the monitor thread itself (not just monitor_active):
@@ -544,7 +601,7 @@ void scheduler_destroy(Scheduler* sched) {
                 fprintf(stderr, "[scheduler] destroy refused: DISPATCH "
                         "task '%s' execute still in flight\n", e->name);
                 destroy_claim_release(sched);
-                return;
+                return false;
             }
         }
     }
@@ -559,10 +616,13 @@ void scheduler_destroy(Scheduler* sched) {
     int task_count = 0;
     for (int i = 0; i < sched->entry_count; i++) {
         SchedTaskEntry* e = &sched->entries[i];
-        if (atomic_load(&e->active)) {
+        if (atomic_load(&e->active))
             atomic_store(&e->active, false);
-            entry_wake_all(e, true);
-        }
+        /* Wake every entry, active or not: a waiter parked on
+         * the destroy outcome whose entry was unregistered just
+         * before the claim must still observe sealed -> -3, or
+         * the drain below deadlocks against it. */
+        entry_wake_all(e, true);
         if (e->task) {
             bool seen = false;
             for (int k = 0; k < task_count; k++)
@@ -593,21 +653,32 @@ void scheduler_destroy(Scheduler* sched) {
         fprintf(stderr, "[scheduler] destroy sealed but drive "
                 "release failed; leaking, retry destroy\n");
         destroy_claim_release(sched);
-        return;
+        return false;
     }
     for (int i = 0; i < entry_count; i++) {
         pthread_cond_destroy(&sched->entries[i].trigger_cv);
         pthread_mutex_destroy(&sched->entries[i].trigger_mutex);
     }
 
-    /* Pre-free handshake: double-destroy losers waiting on
-     * lifecycle_cv must observe destroy_done and leave before
-     * the sync primitives they wait on are destroyed. */
+    /* Pre-free handshake (R5): wait until only destroy callers
+     * remain inside the object.  Double-destroy losers observe
+     * destroy_done and leave; start/stop waiters on lifecycle_cv,
+     * a long-lived run_loop, choreo waiters and check-then-act
+     * getters are all counted in api_inflight for their whole
+     * call, so none of them can wake up / act after free. */
     pthread_mutex_lock(&sched->lifecycle_mutex);
     sched->destroy_done = true;
     pthread_cond_broadcast(&sched->lifecycle_cv);
-    while (sched->destroy_inflight > 1)
+    /* Both clauses: a double-destroy loser counts in both
+     * tallies, so api==destroy alone would free while the
+     * loser still waits on lifecycle_cv (TSAN-caught). */
+    while (sched->api_inflight > sched->destroy_inflight ||
+           sched->destroy_inflight > 1)
         pthread_cond_wait(&sched->lifecycle_cv, &sched->lifecycle_mutex);
+    /* Winner leaves the counts here, before free: the wrapper
+     * must not api_leave on freed memory (returns true). */
+    sched->api_inflight--;
+    sched->destroy_inflight--;
     pthread_mutex_unlock(&sched->lifecycle_mutex);
 
     pthread_mutex_destroy(&sched->mutex);
@@ -619,6 +690,7 @@ void scheduler_destroy(Scheduler* sched) {
     pthread_cond_destroy(&sched->monitor_cv);
     pthread_cond_destroy(&sched->destroy_cv);
     free(sched);
+    return true;
 }
 
 /* ── 调度器监控线程 ────────────────────────────────────────── */
@@ -691,7 +763,7 @@ static void* scheduler_monitor_fn(void* arg) {
     return NULL;
 }
 
-int scheduler_start(Scheduler* sched) {
+static int scheduler_start_impl(Scheduler* sched) {
     if (!sched) return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&sched->lifecycle_mutex);
@@ -759,7 +831,7 @@ int scheduler_start(Scheduler* sched) {
     return 0;
 }
 
-void scheduler_stop(Scheduler* sched) {
+static void scheduler_stop_impl(Scheduler* sched) {
     if (!sched) return;
 
     pthread_mutex_lock(&sched->lifecycle_mutex);
@@ -982,11 +1054,19 @@ static void* scheduler_worker_fn(void* arg) {
     return NULL;
 }
 
-int scheduler_run_loop(Scheduler* sched) {
+static int scheduler_run_loop_impl(Scheduler* sched) {
     if (!sched) return ERR_INVALID_PARAM;
-    if (sched_destroying(sched)) return ERR_BUSY;
 
+    /* R5: destroying check and workers claim under the same
+     * worker_mutex hold (no check-then-act window); the whole
+     * call is api_inflight-counted, so a destroy that claims
+     * after us stops/joins and its pre-free handshake waits for
+     * this run_loop to leave before freeing. */
     pthread_mutex_lock(&sched->worker_mutex);
+    if (sched_destroying(sched)) {
+        pthread_mutex_unlock(&sched->worker_mutex);
+        return ERR_BUSY;
+    }
     if (sched->workers_claimed || sched->workers_creating ||
         sched->workers_joining || sched->workers) {
         pthread_mutex_unlock(&sched->worker_mutex);
@@ -1096,7 +1176,7 @@ int scheduler_run_loop(Scheduler* sched) {
 
 /* ── Registration ─────────────────────────────────────────── */
 
-int scheduler_register_task_ex(Scheduler* sched, TaskBase* task,
+static int scheduler_register_task_ex_impl(Scheduler* sched, TaskBase* task,
                                const char* name, SchedulerDriveMode mode) {
     if (!sched || !task) return ERR_INVALID_PARAM;
     if (mode != SCHEDULER_DRIVE_DISPATCH && mode != SCHEDULER_DRIVE_OBSERVE)
@@ -1169,12 +1249,12 @@ int scheduler_register_task_ex(Scheduler* sched, TaskBase* task,
     return id;
 }
 
-int scheduler_register_task(Scheduler* sched, TaskBase* task, const char* name) {
-    return scheduler_register_task_ex(sched, task, name,
+static int scheduler_register_task_impl(Scheduler* sched, TaskBase* task, const char* name) {
+    return scheduler_register_task_ex_impl(sched, task, name,
                                       SCHEDULER_DRIVE_DISPATCH);
 }
 
-int scheduler_unregister_task(Scheduler* sched, int task_id) {
+static int scheduler_unregister_task_impl(Scheduler* sched, int task_id) {
     if (!sched) return ERR_INVALID_PARAM;
     /* R4: lifecycle held across flip+release+rollback so destroy
      * cannot seal/collect between them. */
@@ -1235,7 +1315,7 @@ static SchedTaskEntry* entry_active_locked(Scheduler* sched, int task_id) {
     return atomic_load(&e->active) ? e : NULL;
 }
 
-int scheduler_set_params(Scheduler* sched, int task_id,
+static int scheduler_set_params_impl(Scheduler* sched, int task_id,
                          TaskPriority prio, uint64_t cpu_mask,
                          double max_freq_hz) {
     if (!sched) return ERR_INVALID_PARAM;
@@ -1260,7 +1340,7 @@ int scheduler_set_params(Scheduler* sched, int task_id,
     return 0;
 }
 
-int scheduler_set_quota(Scheduler* sched, int task_id,
+static int scheduler_set_quota_impl(Scheduler* sched, int task_id,
                         const ResourceQuota* quota) {
     if (!sched) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&sched->mutex);
@@ -1279,7 +1359,7 @@ int scheduler_set_quota(Scheduler* sched, int task_id,
     return 0;
 }
 
-int scheduler_set_execution_budget(Scheduler* sched, int task_id,
+static int scheduler_set_execution_budget_impl(Scheduler* sched, int task_id,
                                    uint64_t budget_us) {
     if (!sched) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&sched->mutex);
@@ -1298,7 +1378,7 @@ int scheduler_set_execution_budget(Scheduler* sched, int task_id,
     return 0;
 }
 
-int scheduler_record_execution(Scheduler* sched, int task_id,
+static int scheduler_record_execution_impl(Scheduler* sched, int task_id,
                                uint64_t elapsed_us) {
     if (!sched) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&sched->mutex);
@@ -1317,7 +1397,7 @@ int scheduler_record_execution(Scheduler* sched, int task_id,
     return 0;
 }
 
-void scheduler_get_task_stats(Scheduler* sched, int task_id,
+static void scheduler_get_task_stats_impl(Scheduler* sched, int task_id,
                               SchedulerTaskStats* stats) {
     if (!stats) return;
     memset(stats, 0, sizeof(*stats));
@@ -1329,7 +1409,7 @@ void scheduler_get_task_stats(Scheduler* sched, int task_id,
     pthread_mutex_unlock(&sched->mutex);
 }
 
-LatencyTracker* scheduler_get_latency(Scheduler* sched, int task_id) {
+static LatencyTracker* scheduler_get_latency_impl(Scheduler* sched, int task_id) {
     if (!sched) return NULL;
     pthread_mutex_lock(&sched->mutex);
     LatencyTracker* lt = (!sched_destroying(sched) &&
@@ -1339,7 +1419,7 @@ LatencyTracker* scheduler_get_latency(Scheduler* sched, int task_id) {
     return lt;
 }
 
-RateControl* scheduler_get_rate_control(Scheduler* sched, int task_id) {
+static RateControl* scheduler_get_rate_control_impl(Scheduler* sched, int task_id) {
     if (!sched) return NULL;
     pthread_mutex_lock(&sched->mutex);
     RateControl* rc = (!sched_destroying(sched) &&
@@ -1349,10 +1429,13 @@ RateControl* scheduler_get_rate_control(Scheduler* sched, int task_id) {
     return rc;
 }
 
-int scheduler_task_count(Scheduler* sched) {
+static int scheduler_task_count_impl(Scheduler* sched) {
     if (!sched) return 0;
-    if (sched_destroying(sched)) return 0;
     pthread_mutex_lock(&sched->mutex);
+    if (sched_destroying(sched)) {
+        pthread_mutex_unlock(&sched->mutex);
+        return 0;
+    }
     int count = 0;
     for (int i = 0; i < sched->entry_count; i++)
         if (atomic_load(&sched->entries[i].active)) count++;
@@ -1364,7 +1447,9 @@ int scheduler_task_count(Scheduler* sched) {
 /* Choreo 模式: 数据流驱动                                    */
 /* ══════════════════════════════════════════════════════════ */
 
-static void choreo_trigger_callback(const Message* msg, void* user_data) {
+static void choreo_trigger_callback(const Message* msg, void* user_data);
+
+static void choreo_trigger_callback_impl(const Message* msg, void* user_data) {
     Scheduler* sched = (Scheduler*)user_data;
     if (!sched || !msg) return;
     pthread_mutex_lock(&sched->mutex);
@@ -1434,8 +1519,13 @@ static void choreo_trigger_callback(const Message* msg, void* user_data) {
  * however many entries trigger on it (duplicate subscriptions would
  * multiply-count every trigger). */
 static int ensure_topic_subscribed(Scheduler* sched, const char* topic) {
-    if (sched_destroying(sched)) return ERR_BUSY;
+    /* Caller is api_inflight-counted (set_choreo_bus/trigger_on);
+     * destroying check and slot claim under sched->mutex. */
     pthread_mutex_lock(&sched->mutex);
+    if (sched_destroying(sched)) {
+        pthread_mutex_unlock(&sched->mutex);
+        return ERR_BUSY;
+    }
     MessageBus* bus = sched->choreo_bus;
     if (!bus) {
         pthread_mutex_unlock(&sched->mutex);
@@ -1472,18 +1562,27 @@ static int ensure_topic_subscribed(Scheduler* sched, const char* topic) {
         pthread_mutex_unlock(&sched->mutex);
         return ERR_INTERNAL;
     }
-    return 0;
+    /* Destroy may have claimed while subscribe was in flight
+     * (outside the mutex): the subscription stays (callback
+     * drops while destroying, and is correct again if the
+     * attempt fails), but this call reports BUSY rather than a
+     * success landing in a destroying scheduler. */
+    pthread_mutex_lock(&sched->mutex);
+    bool destroying = sched_destroying(sched);
+    pthread_mutex_unlock(&sched->mutex);
+    return destroying ? ERR_BUSY : 0;
 }
 
-void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus) {
+static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
     if (!sched) return;
-    if (sched_destroying(sched)) {
-        fprintf(stderr, "[scheduler] set_choreo_bus refused: destroying\n");
-        return;
-    }
     char topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
     int topic_count = 0;
     pthread_mutex_lock(&sched->mutex);
+    if (sched_destroying(sched)) {
+        pthread_mutex_unlock(&sched->mutex);
+        fprintf(stderr, "[scheduler] set_choreo_bus refused: destroying\n");
+        return;
+    }
     if (sched->choreo_bus == bus) {
         pthread_mutex_unlock(&sched->mutex);
         return;
@@ -1509,7 +1608,7 @@ void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus) {
     }
 }
 
-int scheduler_choreo_trigger_on(Scheduler* sched, int task_id, const char* topic) {
+static int scheduler_choreo_trigger_on_impl(Scheduler* sched, int task_id, const char* topic) {
     if (!sched || !topic || topic[0] == '\0' || strlen(topic) >= 64)
         return ERR_INVALID_PARAM;
 
@@ -1541,23 +1640,24 @@ int scheduler_choreo_trigger_on(Scheduler* sched, int task_id, const char* topic
     return 0;
 }
 
-int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
+static int scheduler_choreo_wait_impl(Scheduler* sched, int task_id, uint64_t timeout_us) {
     if (!sched) return -2;
     pthread_mutex_lock(&sched->mutex);
-    if (sched_destroying(sched)) {
-        /* R4 terminal signal: scheduler is being destroyed and
-         * will be freed; the caller must never call again
-         * (distinct from -2 stop/unregister, which may retry
-         * after a restart).  Checked under sched->mutex, atomic
-         * with destroy's seal, so no waiter registers after the
-         * drain begins. */
+    if (sched_sealed(sched)) {
+        /* Terminal: sealed under this same mutex by destroy, so
+         * no waiter registers after the drain begins.  -3 means
+         * free is a foregone conclusion; never call again. */
         pthread_mutex_unlock(&sched->mutex);
         return -3;
     }
     SchedTaskEntry* e = entry_active_locked(sched, task_id);
     if (e && e->drive_mode == SCHEDULER_DRIVE_OBSERVE) {
-        /* R3: register as an in-flight waiter under sched mutex so
-         * scheduler_destroy drains us before freeing the entry. */
+        /* Register as an in-flight waiter under sched mutex so
+         * scheduler_destroy drains us before freeing the entry.
+         * R5: this includes arrival during a destroy attempt
+         * (destroying, not yet sealed): we park on the outcome
+         * below instead of taking a terminal -3 for an attempt
+         * that may fail and let the scheduler revive. */
         e->waiter_count++;
         sched->total_waiters++;
     } else {
@@ -1579,15 +1679,38 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
     pthread_mutex_lock(&e->trigger_mutex);
     uint64_t epoch0 = e->wake_epoch;
     for (;;) {
-        /* Recheck every wakeup: stop/unregister (epoch/active),
-         * scheduler running, and task state.  Pending flag makes
-         * trigger-before-wait and broadcast races lossless; exactly
-         * one waiter consumes each trigger. */
-        if (sched_destroying(sched)) {
+        /* R5: terminal -3 is bound to sealed only.  While a
+         * destroy attempt is in flight (destroying, unsealed)
+         * park on its outcome: seal broadcasts every entry and
+         * we return -3; claim release broadcasts every entry
+         * and we fall through to the stop checks (-2, retryable
+         * after a restart).  The deadline still applies: expiry
+         * during an attempt is a plain timeout -1, never a
+         * terminal signal for an undecided outcome. */
+        if (sched_sealed(sched)) {
             e->choreo_triggered = false;
             result = -3;  /* terminal: never retry this scheduler */
             break;
         }
+        if (atomic_load(&sched->destroying)) {
+            int rc;
+            if (has_deadline) {
+                rc = pthread_cond_timedwait(&e->trigger_cv,
+                                            &e->trigger_mutex, &deadline);
+                if (rc == ETIMEDOUT && !sched_sealed(sched)) {
+                    e->choreo_stats.wait_timeouts++;
+                    result = -1;
+                    break;
+                }
+            } else {
+                pthread_cond_wait(&e->trigger_cv, &e->trigger_mutex);
+            }
+            continue;
+        }
+        /* Recheck every wakeup: stop/unregister (epoch/active),
+         * scheduler running, and task state.  Pending flag makes
+         * trigger-before-wait and broadcast races lossless; exactly
+         * one waiter consumes each trigger. */
         if (!atomic_load(&sched->running) || !atomic_load(&e->active) ||
             e->wake_epoch != epoch0) {
             e->choreo_triggered = false;
@@ -1601,9 +1724,9 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
         }
         if (e->choreo_triggered) {
             e->choreo_triggered = false;
-            /* R3: rate slot consumed here, by the consuming
-             * waiter, not at trigger time.  A denial (slot taken
-             * since the trigger) counts missed and returns -1. */
+            /* Rate slot consumed here, by the consuming waiter,
+             * not at trigger time.  A denial (slot taken since
+             * the trigger) counts missed and returns -1. */
             if (rate_control_acquire(&e->rate_control)) {
                 result = 0;
             } else {
@@ -1617,9 +1740,16 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
             rc = pthread_cond_timedwait(&e->trigger_cv, &e->trigger_mutex,
                                         &deadline);
             if (rc == ETIMEDOUT) {
-                if (sched_destroying(sched)) {
+                if (sched_sealed(sched)) {
                     e->choreo_triggered = false;
                     result = -3;
+                    break;
+                }
+                if (atomic_load(&sched->destroying)) {
+                    /* Deadline expired during an undecided
+                     * destroy attempt: timeout, not terminal. */
+                    e->choreo_stats.wait_timeouts++;
+                    result = -1;
                     break;
                 }
                 /* Final recheck before declaring timeout. */
@@ -1653,16 +1783,202 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
     return result;
 }
 
-void scheduler_get_choreo_stats(Scheduler* sched, int task_id, ChoreoStats* stats) {
+static void scheduler_get_choreo_stats_impl(Scheduler* sched, int task_id, ChoreoStats* stats) {
     if (!sched || !stats) return;
     memset(stats, 0, sizeof(*stats));
+    /* R5: gate check and copy in one sched->mutex hold (lock
+     * order sched > trigger, as entry_wake_all); previously the
+     * entry pointer escaped the mutex and the trigger_mutex
+     * copy could race destroy destroying that mutex. */
     pthread_mutex_lock(&sched->mutex);
-    SchedTaskEntry* e = (!sched_destroying(sched) &&
-                         task_id >= 0 && task_id < sched->entry_count)
-        ? &sched->entries[task_id] : NULL;
+    if (!sched_destroying(sched) &&
+        task_id >= 0 && task_id < sched->entry_count) {
+        SchedTaskEntry* e = &sched->entries[task_id];
+        pthread_mutex_lock(&e->trigger_mutex);
+        *stats = e->choreo_stats;
+        pthread_mutex_unlock(&e->trigger_mutex);
+    }
     pthread_mutex_unlock(&sched->mutex);
-    if (!e) return;
-    pthread_mutex_lock(&e->trigger_mutex);
-    *stats = e->choreo_stats;
-    pthread_mutex_unlock(&e->trigger_mutex);
+}
+
+/* ── R5 public entry gate ─────────────────────────────────── */
+/* Every public entry counts itself in api_inflight for its
+ * whole call (see sched_api_enter); destroy's pre-free
+ * handshake waits until only destroy callers remain.  Internal
+ * cross-calls (destroy->stop, run_loop->start/stop) nest the
+ * count, which is harmless: they leave before any handshake. */
+
+void scheduler_destroy(Scheduler* sched) {
+    if (!sched) return;
+    sched_api_enter(sched);
+    /* Impl returns true only for the winner that freed the
+     * scheduler (it pre-decremented both counts in the
+     * handshake); leaving then would touch freed memory. */
+    if (!scheduler_destroy_impl(sched))
+        sched_api_leave(sched);
+}
+
+int scheduler_start(Scheduler* sched) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_start_impl(sched);
+    sched_api_leave(sched);
+    return rc;
+}
+
+void scheduler_stop(Scheduler* sched) {
+    if (!sched) return;
+    sched_api_enter(sched);
+    scheduler_stop_impl(sched);
+    sched_api_leave(sched);
+}
+
+int scheduler_run_loop(Scheduler* sched) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_run_loop_impl(sched);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_register_task_ex(Scheduler* sched, TaskBase* task,
+                               const char* name, SchedulerDriveMode mode) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_register_task_ex_impl(sched, task, name, mode);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_register_task(Scheduler* sched, TaskBase* task, const char* name) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_register_task_impl(sched, task, name);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_unregister_task(Scheduler* sched, int task_id) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_unregister_task_impl(sched, task_id);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_set_params(Scheduler* sched, int task_id,
+                         TaskPriority prio, uint64_t cpu_mask,
+                         double max_freq_hz) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_set_params_impl(sched, task_id, prio, cpu_mask,
+                                       max_freq_hz);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_set_quota(Scheduler* sched, int task_id,
+                        const ResourceQuota* quota) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_set_quota_impl(sched, task_id, quota);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_set_execution_budget(Scheduler* sched, int task_id,
+                                   uint64_t budget_us) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_set_execution_budget_impl(sched, task_id, budget_us);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_record_execution(Scheduler* sched, int task_id,
+                               uint64_t elapsed_us) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_record_execution_impl(sched, task_id, elapsed_us);
+    sched_api_leave(sched);
+    return rc;
+}
+
+void scheduler_get_task_stats(Scheduler* sched, int task_id,
+                              SchedulerTaskStats* stats) {
+    if (!sched) {
+        scheduler_get_task_stats_impl(sched, task_id, stats);
+        return;
+    }
+    sched_api_enter(sched);
+    scheduler_get_task_stats_impl(sched, task_id, stats);
+    sched_api_leave(sched);
+}
+
+LatencyTracker* scheduler_get_latency(Scheduler* sched, int task_id) {
+    if (!sched) return NULL;
+    sched_api_enter(sched);
+    LatencyTracker* lt = scheduler_get_latency_impl(sched, task_id);
+    sched_api_leave(sched);
+    return lt;
+}
+
+RateControl* scheduler_get_rate_control(Scheduler* sched, int task_id) {
+    if (!sched) return NULL;
+    sched_api_enter(sched);
+    RateControl* rc = scheduler_get_rate_control_impl(sched, task_id);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_task_count(Scheduler* sched) {
+    if (!sched) return 0;
+    sched_api_enter(sched);
+    int count = scheduler_task_count_impl(sched);
+    sched_api_leave(sched);
+    return count;
+}
+
+void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus) {
+    if (!sched) return;
+    sched_api_enter(sched);
+    scheduler_set_choreo_bus_impl(sched, bus);
+    sched_api_leave(sched);
+}
+
+int scheduler_choreo_trigger_on(Scheduler* sched, int task_id,
+                                const char* topic) {
+    if (!sched) return ERR_INVALID_PARAM;
+    sched_api_enter(sched);
+    int rc = scheduler_choreo_trigger_on_impl(sched, task_id, topic);
+    sched_api_leave(sched);
+    return rc;
+}
+
+int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
+    if (!sched) return -2;
+    sched_api_enter(sched);
+    int rc = scheduler_choreo_wait_impl(sched, task_id, timeout_us);
+    sched_api_leave(sched);
+    return rc;
+}
+
+void scheduler_get_choreo_stats(Scheduler* sched, int task_id,
+                                ChoreoStats* stats) {
+    if (!sched) return;
+    sched_api_enter(sched);
+    scheduler_get_choreo_stats_impl(sched, task_id, stats);
+    sched_api_leave(sched);
+}
+
+/* Bus callback entry: counted like any public entry so a
+ * publish racing destroy drops on the destroying gate instead
+ * of acting on a scheduler being freed.  (Publish after destroy
+ * has returned remains the bus-lifetime contract, S8.) */
+static void choreo_trigger_callback(const Message* msg, void* user_data) {
+    Scheduler* sched = (Scheduler*)user_data;
+    if (!sched || !msg) return;
+    sched_api_enter(sched);
+    choreo_trigger_callback_impl(msg, user_data);
+    sched_api_leave(sched);
 }

@@ -1418,8 +1418,20 @@ static void test_destroying_covers_entries(void) {
           "run_loop during destroy refused ERR_BUSY");
     CHECK(scheduler_unregister_task(scheduler, gid) == ERR_BUSY,
           "unregister during destroy refused ERR_BUSY");
-    CHECK(scheduler_choreo_wait(scheduler, oid, 1000) == -3,
-          "choreo_wait during destroy returns terminal -3");
+    /* R5: -3 is bound to sealed.  During an undecided destroy
+     * attempt a short-timeout waiter times out plainly (-1),
+     * never terminal; a blocked waiter parks on the outcome
+     * and takes -3 only once destroy seals. */
+    CHECK(scheduler_choreo_wait(scheduler, oid, 1000) == -1,
+          "choreo_wait timeout during destroy attempt is -1, not -3");
+    WaitArgs late_waiter = { scheduler, oid, 0, -99 };
+    pthread_t late_wt;
+    pthread_create(&late_wt, NULL, wait_thread, &late_waiter);
+    ChoreoStats dstry_stats;
+    scheduler_get_choreo_stats(scheduler, oid, &dstry_stats);
+    CHECK(dstry_stats.triggers_fired == 0 &&
+          dstry_stats.triggers_missed == 0,
+          "get_choreo_stats during destroy returns zeroed stats");
     CHECK(scheduler_choreo_trigger_on(scheduler, oid, "r4/topic") ==
               ERR_BUSY,
           "trigger_on during destroy refused ERR_BUSY");
@@ -1441,6 +1453,9 @@ static void test_destroying_covers_entries(void) {
     pthread_join(dt1, NULL);
     pthread_join(dt2, NULL);
     pthread_join(rl_thread, NULL);
+    pthread_join(late_wt, NULL);
+    CHECK(late_waiter.result == -3,
+          "waiter parked on destroy outcome takes -3 at seal");
     CHECK(atomic_load(&d1.done) == 1 && atomic_load(&d2.done) == 1,
           "both destroys return after destruction completes");
     CHECK(task_get_drive_owner(&gated) == TASK_DRIVE_NONE,
@@ -1539,6 +1554,181 @@ static void test_destroy_from_worker_retry(void) {
     CHECK(task_base_destroy(&task) == 0, "destroy self-dstry task");
 }
 
+/* ── ② R5：-3 绑 sealed + lifecycle 等待者握手 ────────────── */
+
+/* Failed destroy (worker self-destroy cannot join itself) must
+ * not issue terminal -3: the OBSERVE waiter takes -2, ownership
+ * is retained, the scheduler revives, and a later trigger still
+ * wakes the wait loop.  External destroy then succeeds. */
+static void test_failed_destroy_waiter_revives(void) {
+    Scheduler* scheduler = make_scheduler();
+    MessageBus* bus = message_bus_create("failed-destroy-test");
+    CHECK(scheduler != NULL && bus != NULL, "create failed-destroy");
+    if (!scheduler || !bus) return;
+    TaskBase dispatch, observe;
+    init_task(&dispatch, &self_destroy_vtable, TASK_PRIORITY_NORMAL,
+              "fail-dstry-disp");
+    init_task(&observe, &blocking_vtable, TASK_PRIORITY_NORMAL,
+              "fail-dstry-obs");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int did = scheduler_register_task(scheduler, &dispatch, "fail-dstry-disp");
+    int oid = scheduler_register_task_ex(scheduler, &observe, "fail-dstry-obs",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    CHECK(did >= 0 && oid >= 0, "register failed-destroy tasks");
+    scheduler_set_choreo_bus(scheduler, bus);
+    CHECK(scheduler_choreo_trigger_on(scheduler, oid, "r5/topic") == 0,
+          "trigger r5/topic");
+    CHECK(task_start(&observe) == 0, "start failed-destroy observe");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+    g_self_sched = scheduler;
+    atomic_store(&g_self_destroy_called, 0);
+
+    /* Waiter blocked before the destroy attempt. */
+    CHECK(scheduler_start(scheduler) == 0, "start failed-destroy scheduler");
+    WaitArgs w = { scheduler, oid, 0, -99 };
+    pthread_t wt;
+    pthread_create(&wt, NULL, wait_thread, &w);
+    usleep(50000);
+
+    RunLoopArgs rl = { .scheduler = scheduler, .result = -1 };
+    pthread_t rl_thread;
+    pthread_create(&rl_thread, NULL, run_loop, &rl);
+    for (int i = 0; i < 500 && !atomic_load(&g_self_destroy_called); i++)
+        usleep(1000);
+    CHECK(atomic_load(&g_self_destroy_called) == 1,
+          "worker attempted destroy from execute (will fail)");
+    pthread_join(rl_thread, NULL);  /* attempt stops scheduler */
+    pthread_join(wt, NULL);
+    CHECK(w.result == -2,
+          "failed destroy wakes waiter with -2, not terminal -3");
+    CHECK(task_get_drive_owner(&observe) == TASK_DRIVE_SCHEDULER_OBSERVE,
+          "observe ownership retained after failed destroy");
+
+    /* Scheduler revives; the wait loop can consume a trigger. */
+    CHECK(scheduler_start(scheduler) == 0,
+          "scheduler revives after failed destroy");
+    int payload = 1;
+    message_bus_publish(bus, "r5/topic", "test", &payload, sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, oid, 1000000) == 0,
+          "trigger wakes waiter after revival");
+    scheduler_stop(scheduler);
+    scheduler_destroy(scheduler);   /* external destroy succeeds */
+    CHECK(task_get_drive_owner(&observe) == TASK_DRIVE_NONE,
+          "ownership released by external destroy");
+    message_bus_destroy(bus);
+    CHECK(task_stop(&observe) == 0, "stop failed-destroy observe");
+    task_stop(&dispatch);
+    CHECK(task_base_destroy(&observe) == 0, "destroy fail-dstry-obs");
+    CHECK(task_base_destroy(&dispatch) == 0, "destroy fail-dstry-disp");
+}
+
+typedef struct { Scheduler* scheduler; int result; atomic_int done; } StartSchedArgs;
+static void* start_sched_thread(void* arg) {
+    StartSchedArgs* a = (StartSchedArgs*)arg;
+    a->result = scheduler_start(a->scheduler);
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+typedef struct { Scheduler* scheduler; atomic_int done; } StopSchedArgs;
+static void* stop_sched_thread(void* arg) {
+    StopSchedArgs* a = (StopSchedArgs*)arg;
+    scheduler_stop(a->scheduler);
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+/* Destroy racing lifecycle_cv waiters (reviewer ASAN morphology):
+ * stop claims STOPPING and blocks joining the gated worker,
+ * start parks on lifecycle_cv, destroy claims and parks in its
+ * own stop.  Releasing the gate must give: start ERR_BUSY (never
+ * revival), stop returns, destroy frees only after every
+ * entered caller (start/stop/run_loop) has left.  Under ASAN
+ * this is the heap-use-after-free regression. */
+static void test_destroy_races_lifecycle_waiters(void) {
+    for (int iter = 0; iter < 20; iter++) {
+        Scheduler* scheduler = make_scheduler();
+        CHECK(scheduler != NULL, "create lifecycle-race scheduler");
+        if (!scheduler) return;
+        TaskBase gated, observe;
+        init_task(&gated, &gated_vtable, TASK_PRIORITY_NORMAL, "lc-race");
+        init_task(&observe, &blocking_vtable, TASK_PRIORITY_NORMAL,
+                  "lc-race-obs");
+        atomic_store(&blocking_entries, 0);
+        atomic_store(&lifecycle_ret, 0);
+        int gid = scheduler_register_task(scheduler, &gated, "lc-race");
+        int oid = scheduler_register_task_ex(scheduler, &observe,
+                                             "lc-race-obs",
+                                             SCHEDULER_DRIVE_OBSERVE);
+        CHECK(gid >= 0 && oid >= 0, "register lifecycle-race tasks");
+        CHECK(task_start(&observe) == 0, "start lifecycle-race observe");
+        gate_reset(0);
+        RunLoopArgs rl = { .scheduler = scheduler, .result = -1 };
+        pthread_t rl_thread;
+        pthread_create(&rl_thread, NULL, run_loop, &rl);
+        gate_wait_entered();  /* DISPATCH execute in flight */
+
+        /* Waiter wake (-2) proves stop claimed STOPPING before
+         * the start thread is spawned (no idempotent-0 race). */
+        WaitArgs stop_witness = { scheduler, oid, 0, -99 };
+        pthread_t witness_thread;
+        pthread_create(&witness_thread, NULL, wait_thread, &stop_witness);
+        usleep(50000);
+        StopSchedArgs stop_args = { .scheduler = scheduler, .done = 0 };
+        pthread_t stop_thread_id;
+        pthread_create(&stop_thread_id, NULL, stop_sched_thread, &stop_args);
+        pthread_join(witness_thread, NULL);
+        CHECK(stop_witness.result == -2,
+              "stop claimed STOPPING (waiter woken -2)");
+        StartSchedArgs start_args = { .scheduler = scheduler, .result = -99,
+                                 .done = 0 };
+        pthread_t start_thread_id;
+        pthread_create(&start_thread_id, NULL, start_sched_thread,
+                       &start_args);
+        usleep(30000);  /* start parks on lifecycle_cv */
+        DestroySchedArgs d = { .scheduler = scheduler, .done = 0 };
+        pthread_t dt;
+        pthread_create(&dt, NULL, destroy_sched_thread, &d);
+        /* task_count is 0 only once the destroy claim has landed. */
+        for (int i = 0; i < 500 && scheduler_task_count(scheduler) != 0; i++)
+            usleep(1000);
+        CHECK(scheduler_task_count(scheduler) == 0,
+              "destroy claim landed during lifecycle race");
+        /* Start may already have woken on a lifecycle broadcast,
+         * seen destroying and returned BUSY; stop/destroy must
+         * still be parked on the gated worker join. */
+        CHECK(atomic_load(&stop_args.done) == 0 &&
+              atomic_load(&d.done) == 0,
+              "stop/destroy parked while gate blocked");
+        /* Check-then-act entries during the attempt refuse/zero. */
+        ChoreoStats race_stats;
+        scheduler_get_choreo_stats(scheduler, gid, &race_stats);
+        CHECK(race_stats.triggers_fired == 0,
+              "get_choreo_stats during destroy zeroed");
+        scheduler_set_choreo_bus(scheduler, NULL);  /* refused, no crash */
+
+        gate_open();
+        pthread_join(dt, NULL);
+        pthread_join(start_thread_id, NULL);
+        pthread_join(stop_thread_id, NULL);
+        pthread_join(rl_thread, NULL);
+        CHECK(start_args.result == ERR_BUSY,
+              "parked start refuses ERR_BUSY, never revives");
+        CHECK(atomic_load(&stop_args.done) == 1 &&
+              atomic_load(&d.done) == 1,
+              "stop and destroy return after gate opens");
+        CHECK(rl.result == 0, "run_loop returns cleanly in race");
+        CHECK(task_get_drive_owner(&gated) == TASK_DRIVE_NONE,
+              "ownership released in lifecycle race");
+        task_stop(&gated);
+        CHECK(task_stop(&observe) == 0, "stop lc-race observe");
+        CHECK(task_base_destroy(&gated) == 0, "destroy lc-race task");
+        CHECK(task_base_destroy(&observe) == 0, "destroy lc-race observe");
+        if (failures) return;
+    }
+}
+
 int main(void) {
     test_classic_priority_and_shedding();
     test_choreo_accounting_and_shedding();
@@ -1565,6 +1755,8 @@ int main(void) {
     test_destroying_covers_entries();
     test_observe_waiter_terminal_signal();
     test_destroy_from_worker_retry();
+    test_failed_destroy_waiter_revives();
+    test_destroy_races_lifecycle_waiters();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);

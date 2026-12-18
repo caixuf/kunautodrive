@@ -163,8 +163,17 @@ Scheduler* scheduler_create(const SchedulerConfig* config);
  * ownership and frees.  While destroy is in flight every other
  * entry refuses explicitly: start/register/run_loop/unregister/
  * set_X/trigger_on return ERR_BUSY (a destroying scheduler is
- * never revived and no new registration lands in it), and
- * choreo_wait returns the terminal code -3.  OBSERVE tasks may
+ * never revived and no new registration lands in it).
+ * choreo_wait's terminal code -3 is bound to sealing (free is
+ * a foregone conclusion): during a destroy attempt that has
+ * not sealed, waiters park on the outcome -- sealed returns
+ * -3, a failed attempt (claim released) returns -2 and the
+ * wait loop may retry after a restart, so a failed destroy
+ * never permanently detaches OBSERVE waiters from a scheduler
+ * that revives.  Every public entry is counted in flight for
+ * its whole call and the pre-free handshake waits for all
+ * non-destroy callers (lifecycle waiters, run_loop, getters)
+ * to leave before freeing.  OBSERVE tasks may
  * still run their own thread (detached; DISPATCH claim stays
  * blocked until it ends); their wait loop must exit on -3 and
  * never call scheduler APIs again (drive ownership is released
@@ -187,7 +196,10 @@ void scheduler_destroy(Scheduler* scheduler);
  * After scheduler_stop(), starting again resumes with the same
  * registered entries (stop does not unregister, but clears pending
  * choreo triggers so no stale wakeup survives a restart).
- * While scheduler_destroy() is in flight: ERR_BUSY.
+ * While scheduler_destroy() is in flight: ERR_BUSY.  A start
+ * that claimed STARTING before the destroy claim linearizes
+ * first (returns 0, destroy then stops it); a start arriving
+ * after the claim never revives the scheduler.
  */
 int scheduler_start(Scheduler* sched);
 
@@ -229,7 +241,10 @@ void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus);
  * Pending choreo triggers are cleared and all waiters woken (-2).
  * Concurrent stops wait for the in-flight stop.  Calling stop from
  * a worker/monitor thread initiates shutdown without joining itself;
- * the run_loop caller (or a later stop) completes it. */
+ * the run_loop caller (or a later stop) completes it.  Stop during
+ * a destroy attempt is idempotent shutdown only: it waits for /
+ * performs the stop and never revives the scheduler; the destroy
+ * pre-free handshake waits for the stop caller to leave. */
 void scheduler_stop(Scheduler* sched);
 
 /**
@@ -349,9 +364,11 @@ int scheduler_choreo_trigger_on(Scheduler* sched, int task_id, const char* topic
  * @param sched    调度器
  * @param task_id  任务 ID
  * @param timeout_us 超时（微秒, 0=无限等待）
- * @return 0=触发, -1=超时, -2=停止/注销/状态不可等待（重启后可重试）,
- *         -3=调度器销毁中/已封存（终局信号：等待循环必须退出，
- *         永不再调本调度器任何 API）
+ * @return 0=触发, -1=超时（destroy 尝试期到期同样 -1，非终局）,
+ *         -2=停止/注销/状态不可等待/destroy 尝试失败（重启后可重试）,
+ *         -3=调度器已封存销毁（终局信号：等待循环必须退出，
+ *         永不再调本调度器任何 API）。destroy 尝试期（未封存）
+ *         waiter 等结局：封存返 -3，尝试失败返 -2。
  */
 int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us);
 
