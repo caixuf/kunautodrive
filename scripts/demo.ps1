@@ -129,13 +129,19 @@ if (-not $SkipBuild) {
             Remove-Item -Recurse -Force $BuildDir
         }
     }
+    # strict 转发（R9）：env KUN_STRICT_DEPS 在场时主/插件 configure
+    # 同口径传 -D，与 build.sh/scripts/*.sh 一致；本地未设不 strict。
+    $strictArgs = @()
+    if ($env:KUN_STRICT_DEPS) {
+        $strictArgs = @("-DKUN_STRICT_DEPS=$env:KUN_STRICT_DEPS")
+    }
     Write-Host "[demo] configure preset=$Preset ..."
     if ($isMingw) {
-        cmake --preset $Preset "-DCMAKE_BUILD_TYPE=$BuildType"
+        cmake --preset $Preset "-DCMAKE_BUILD_TYPE=$BuildType" @strictArgs
     } elseif ($isVs) {
-        cmake --preset $Preset -DCMAKE_BUILD_TYPE=Release
+        cmake --preset $Preset -DCMAKE_BUILD_TYPE=Release @strictArgs
     } else {
-        cmake --preset $Preset
+        cmake --preset $Preset @strictArgs
     }
     if ($LASTEXITCODE -ne 0) { throw "failed to configure KunAutoDrive" }
     Write-Host "[demo] build core ..."
@@ -154,7 +160,7 @@ if (-not $SkipBuild) {
         "-G", $(if ($isVs) { "Visual Studio 17 2022" } else { "Ninja" }),
         "-DFLOWENGINE_BUILD=$BuildDir",
         "-DCMAKE_BUILD_TYPE=$BuildType"
-    )
+    ) + $strictArgs
     if ($isMingw) {
         $cfgArgs += @("-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++")
 

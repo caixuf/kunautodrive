@@ -1,4 +1,4 @@
-# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2–R8）
+# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2–R9）
 #
 # 主工程与插件子项目（modules/adas_nodes）是两次独立 configure，依赖来源
 # 必须在两次之间可对账，否则「主编 A 版 flowcoro、插件编 B 版」这类 ABI
@@ -28,7 +28,22 @@
 #      env=ON、脚本经 env 转发、deploy 默认 export ON，全部 sanctioned
 #      路径 env 都在场；任何形态把 cache 里的 strict 清掉/覆盖掉，
 #      都在 configure 当场被对账拦下，不依赖扫描器认不认那个形态。
-#      env 未设（本地默认）不做断言，口径不变。
+#      env 未设（本地默认）不做断言，口径不变；env 为空串/纯空白
+#      与未设同口径（R9：strip 后为空按未设，不误报非布尔）。
+#      R9 封对账意图擦除：preset 的 toolchainFile（或 -DCMAKE_TOOLCHAIN_FILE
+#      / CMAKE_PROJECT_INCLUDE）能在本文件 include 之前 set(ENV{...} "")
+#      擦掉 env 意图再 FORCE 覆盖 cache，对账看 env 已空便跳过（R8
+#      可靠性席亲跑 preset 形态 rc=0 strict=OFF）。故非 allowlist
+#      toolchain / project-include 在此直接 FATAL，确需自定义 toolchain
+#      显式 -DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON（可 grep 的选择，且其
+#      内容不许动 KUN_STRICT_DEPS 仍靠 gate 扫 presets/scripts 纵深）。
+#      Eigen/cJSON（R9 第二块第一刀）：系统版此前任意版本静默优先、
+#      主/插件各选各的。现版本单源钉死（Eigen 3.4.0 / cJSON 1.7.17，
+#      与 FetchContent/下载口径一致），实际版本从头文件宏解析，
+#      不符 WARNING、strict FATAL；主 configure 落
+#      kun_<dep>_source.txt 版本记录（source/version/origin），插件
+#      对账 source+version，偏斜 FATAL、记录缺失 fail-closed
+#      （opt-out 同 flowcoro 口径）。
 #   3. 记录缺失 fail-closed：插件找不到主构建记录（老主构建未重新
 #      configure，或 FLOWENGINE_BUILD 指错目录）→ FATAL，不许 WARNING
 #      放行装作校验过。确需跳过（如只编插件做本地联调）显式传
@@ -72,9 +87,12 @@ option(KUN_ALLOW_UNVERIFIED_DEPS
 # env/cache 对账（R8，见文件头）：env 在场即意图，cache 是实际。
 # -U 通配、-C、toolchain FORCE、引号 -D 覆盖等形态无论 scanner
 # 认不认，最终都表现为 cache 值与 env 意图不一致，在这里 FATAL。
-if(DEFINED ENV{KUN_STRICT_DEPS} AND NOT "$ENV{KUN_STRICT_DEPS}" STREQUAL "")
+set(_kun_strict_env "")
+if(DEFINED ENV{KUN_STRICT_DEPS})
   string(STRIP "$ENV{KUN_STRICT_DEPS}" _kun_strict_env)
   string(TOUPPER "${_kun_strict_env}" _kun_strict_env)
+endif()
+if(_kun_strict_env)
   if(_kun_strict_env MATCHES "^(ON|TRUE|YES|Y|1)$")
     if(NOT KUN_STRICT_DEPS)
       message(FATAL_ERROR
@@ -104,6 +122,43 @@ if(DEFINED ENV{KUN_STRICT_DEPS} AND NOT "$ENV{KUN_STRICT_DEPS}" STREQUAL "")
   unset(_kun_strict_env)
 endif()
 
+
+# toolchain / project-include 守卫（R9，见文件头）：这两类文件在
+# project() 期、本契约 include 之前执行，能擦 env 意图 + FORCE 覆盖
+# cache，是 env/cache 对账的盲区。只放行仓内已知 mingw toolchain；
+# 其余一律 FATAL，自定义 toolchain 须显式 opt-in。
+option(KUN_ALLOW_CUSTOM_TOOLCHAIN
+  "Allow a non-allowlisted CMAKE_TOOLCHAIN_FILE / CMAKE_PROJECT_INCLUDE (can override KUN_STRICT_DEPS before the contract runs)" OFF)
+if(NOT KUN_ALLOW_CUSTOM_TOOLCHAIN)
+  if(CMAKE_TOOLCHAIN_FILE)
+    string(REPLACE "\\" "/" _kun_tc "${CMAKE_TOOLCHAIN_FILE}")
+    if(NOT _kun_tc MATCHES "(^|/)cmake/mingw-w64-x86_64\\.cmake$")
+      message(FATAL_ERROR
+        "Non-allowlisted CMAKE_TOOLCHAIN_FILE '${CMAKE_TOOLCHAIN_FILE}' "
+        "refused: a toolchain file runs before the dependency contract "
+        "and can erase the KUN_STRICT_DEPS environment intent and "
+        "FORCE-override the cache (preset toolchainFile form). Use the "
+        "in-tree cmake/mingw-w64-x86_64.cmake, or pass "
+        "-DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON as an explicit, greppable "
+        "choice for a custom toolchain that does not touch "
+        "KUN_STRICT_DEPS.")
+    endif()
+    unset(_kun_tc)
+  endif()
+  foreach(_kun_inc_var CMAKE_PROJECT_INCLUDE
+      CMAKE_PROJECT_TOP_LEVEL_INCLUDES CMAKE_PROJECT_INCLUDE_BEFORE)
+    if(${_kun_inc_var})
+      message(FATAL_ERROR
+        "${_kun_inc_var}='${${_kun_inc_var}}' refused: project-include "
+        "files run before the dependency contract and can erase the "
+        "KUN_STRICT_DEPS environment intent and FORCE-override the "
+        "cache. Remove it, or pass -DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON as "
+        "an explicit, greppable choice.")
+    endif()
+  endforeach()
+  unset(_kun_inc_var)
+endif()
+
 # 旧名兼容：R3 的 KUN_ALLOW_UNVERIFIED_FLOWCORO 改名为
 # KUN_ALLOW_UNVERIFIED_DEPS（放行口实际覆盖 flowcoro+Lanelet2 全部依赖
 # 记录，旧名误导）。旧名传 ON 仍生效但 WARNING 提示改名，不静默 breaking。
@@ -125,6 +180,150 @@ endif()
 # 干净构建就静默换版，红绿不可复现。
 set(KUN_FLOWCORO_PINNED_REV "aaac885e673e01b6f21037a47930ef744668d26b")
 set(KUN_LANELET2_PINNED_REV "de0b1789fa2c8966815dd6f99eeb1d09825f0111")
+
+
+# Eigen/cJSON 版本单源（R9）：与下载/FetchContent 口径一致。系统包
+# 版本不符时 WARNING、strict FATAL —— CI ubuntu-24.04 的
+# libeigen3-dev=3.4.0 / libcjson-dev=1.7.17 与钉版一致。
+set(KUN_EIGEN_PINNED_VERSION "3.4.0")
+set(KUN_CJSON_PINNED_VERSION "1.7.17")
+set(KUN_CJSON_PINNED_REV "87d8f0961a01bf09bef98ff89bae9fdec42181ee")
+
+# kun_dep_parse_eigen_version(<include_dir> <out>)：从
+# Eigen/src/Core/util/Macros.h 解析 x.y.z，解析不到 out=unknown。
+function(kun_dep_parse_eigen_version dir out)
+  set(${out} "unknown" PARENT_SCOPE)
+  set(_macros "${dir}/Eigen/src/Core/util/Macros.h")
+  if(EXISTS "${_macros}")
+    file(STRINGS "${_macros}" _lines
+      REGEX "^#define EIGEN_(WORLD|MAJOR|MINOR)_VERSION ")
+    set(_v "")
+    foreach(_ln IN LISTS _lines)
+      if(_ln MATCHES "^#define EIGEN_(WORLD|MAJOR|MINOR)_VERSION ([0-9]+)")
+        set(_v_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+      endif()
+    endforeach()
+    if(DEFINED _v_WORLD AND DEFINED _v_MAJOR AND DEFINED _v_MINOR)
+      set(${out} "${_v_WORLD}.${_v_MAJOR}.${_v_MINOR}" PARENT_SCOPE)
+    endif()
+  endif()
+endfunction()
+
+# kun_dep_parse_cjson_version(<header> <out>)：从 cJSON.h 解析 x.y.z。
+function(kun_dep_parse_cjson_version header out)
+  set(${out} "unknown" PARENT_SCOPE)
+  if(EXISTS "${header}")
+    file(STRINGS "${header}" _lines
+      REGEX "^#define CJSON_VERSION_(MAJOR|MINOR|PATCH) ")
+    foreach(_ln IN LISTS _lines)
+      if(_ln MATCHES "^#define CJSON_VERSION_(MAJOR|MINOR|PATCH) ([0-9]+)")
+        set(_v_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+      endif()
+    endforeach()
+    if(DEFINED _v_MAJOR AND DEFINED _v_MINOR AND DEFINED _v_PATCH)
+      set(${out} "${_v_MAJOR}.${_v_MINOR}.${_v_PATCH}" PARENT_SCOPE)
+    endif()
+  endif()
+endfunction()
+
+# kun_dep_check_version(<name> <version> <pinned> <origin>)
+function(kun_dep_check_version name version pinned origin)
+  if(version STREQUAL pinned)
+    message(STATUS "${name} version ${version} (${origin}) matches pin")
+    return()
+  endif()
+  if(KUN_STRICT_DEPS)
+    message(FATAL_ERROR
+      "${name} version '${version}' (${origin}) != pinned '${pinned}' "
+      "under KUN_STRICT_DEPS=ON. Install the pinned version or use the "
+      "vendored/FetchContent source; refusing a silent version skew.")
+  endif()
+  message(WARNING
+    "${name} version '${version}' (${origin}) != pinned '${pinned}' — "
+    "NOT using the pinned version (KUN_STRICT_DEPS=ON makes this fatal).")
+endfunction()
+
+# 版本记录（Eigen/cJSON）：source/version/origin 三键。主写插件对账，
+# 口径同 flowcoro 记录：缺失/损坏 fail-closed（opt-out 放行明示），
+# source 或 version 偏斜 FATAL 不吃 opt-out。disabled 形态
+# source 空、version=none、origin=disabled（仅 Eigen ALLOW_NO_EIGEN）。
+function(kun_dep_write_version_record path source version origin)
+  get_filename_component(_dir "${path}" DIRECTORY)
+  file(MAKE_DIRECTORY "${_dir}")
+  string(RANDOM LENGTH 8 _suffix)
+  set(_tmp "${path}.tmp.${_suffix}")
+  file(WRITE "${_tmp}"
+    "source=${source}\nversion=${version}\norigin=${origin}\n")
+  file(RENAME "${_tmp}" "${path}")
+endfunction()
+
+function(kun_dep_verify_version_record name record_path source version)
+  if(NOT EXISTS "${record_path}")
+    if(KUN_DEP_ALLOW_UNVERIFIED)
+      message(WARNING
+        "${name} consistency UNVERIFIED: main-build record "
+        "${record_path} not found and KUN_ALLOW_UNVERIFIED_DEPS=ON. "
+        "Plugins selected '${source}' version=${version} with no proof "
+        "the main build used the same. Do not ship .so built this way.")
+      return()
+    endif()
+    message(FATAL_ERROR
+      "${name} consistency cannot be verified: main-build record "
+      "${record_path} not found. Re-run the main project configure, "
+      "pass -DFLOWENGINE_BUILD=<main build dir>, or — local "
+      "plugin-only iteration only — pass "
+      "-DKUN_ALLOW_UNVERIFIED_DEPS=ON to proceed unverified.")
+  endif()
+  file(STRINGS "${record_path}" _lines)
+  set(_rec_SOURCE "")
+  set(_rec_VERSION "")
+  set(_rec_ORIGIN "")
+  set(_bad "")
+  foreach(_line IN LISTS _lines)
+    if(_line MATCHES "^(source|version|origin)=(.*)$")
+      string(TOUPPER "${CMAKE_MATCH_1}" _k)
+      if(_rec_${_k})
+        list(APPEND _bad "duplicate:${_k}")
+      endif()
+      set(_rec_${_k} "${CMAKE_MATCH_2}")
+    elseif(NOT _line STREQUAL "")
+      list(APPEND _bad "garbage-line")
+    endif()
+  endforeach()
+  if(NOT _rec_VERSION OR NOT _rec_ORIGIN)
+    list(APPEND _bad "missing version/origin")
+  endif()
+  if(_bad)
+    string(REPLACE ";" ", " _bad_str "${_bad}")
+    if(KUN_DEP_ALLOW_UNVERIFIED)
+      message(WARNING
+        "${name} consistency UNVERIFIED: record ${record_path} is "
+        "invalid (${_bad_str}) and KUN_ALLOW_UNVERIFIED_DEPS=ON.")
+      return()
+    endif()
+    message(FATAL_ERROR
+      "${name} main-build record ${record_path} is invalid "
+      "(${_bad_str}); re-run the main project configure to rewrite it.")
+  endif()
+  get_filename_component(_rec_real "${_rec_SOURCE}" REALPATH)
+  get_filename_component(_src_real "${source}" REALPATH)
+  if(NOT _src_real STREQUAL _rec_real
+     OR NOT version STREQUAL _rec_VERSION)
+    message(FATAL_ERROR
+      "${name} source skew: plugins selected '${_src_real}' "
+      "version=${version} but the main build used '${_rec_real}' "
+      "version=${_rec_VERSION} (recorded in ${record_path}). "
+      "Building plugins against a different ${name} than "
+      "libflowengine_core risks silent ABI/behaviour skew. Fix: "
+      "point the plugin configure at the main build's source, or "
+      "reconfigure the main build with the ${name} you want both "
+      "sides to use. (KUN_ALLOW_UNVERIFIED_DEPS does not bypass a "
+      "proven skew.)")
+  endif()
+  message(STATUS
+    "${name} source verified vs main build: ${_src_real} "
+    "version=${version} (${_rec_ORIGIN})")
+endfunction()
 
 # ── 候选链单源 ────────────────────────────────────────────────────────
 # kun_dep_flowcoro_candidates(<out> <repo_root> <main_build_dir>)

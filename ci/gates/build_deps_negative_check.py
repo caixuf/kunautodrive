@@ -38,7 +38,7 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
     FATAL 报 skew。
 17. strict+dirty：记录与实际一致但树 dirty，strict → FATAL。
 18. opt-out 遇 skew：记录可用且来源偏斜时 opt-out 不放行，仍 FATAL。
-20. 静态门禁：全部 workflow/build.sh/scripts/*.sh 不许出现未校验
+20. 静态门禁：全部 workflow/build.sh/scripts/*.sh+*.ps1/CMakePresets.json 不许出现未校验
     放行口（新旧名都禁）；workflow 每条 cmake configure（续行合并、
     行尾注释剥离、多命令拆分后逐条判定，含无空格 -S./-Bbuild 与
     --preset 形态）必须带 -DKUN_STRICT_DEPS=ON（容忍 -D 空格与
@@ -88,6 +88,16 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
 39. env/cache 对账：env KUN_STRICT_DEPS=ON 时没传 -D、或
     toolchain FORCE 覆盖 cache，configure 当场 FATAL；env ON +
     -D ON 通过。scanner 枚举形态之外的根治层。
+40. preset/toolchain 擦 env：toolchain 在契约 include 前擦掉
+    KUN_STRICT_DEPS env 意图 + FORCE 覆盖 cache（R8 可靠性席
+    preset toolchainFile 亲跑 rc=0 strict=OFF），非 allowlist
+    toolchain / project-include configure 当场 FATAL；显式
+    KUN_ALLOW_CUSTOM_TOOLCHAIN=ON 才放行。
+41. env 空白口径：env 纯空白 = 未设（不误报非布尔）、env
+    " ON " + -D ON 通过。
+42. Eigen/cJSON 版本记录：头文件版本解析、strict 版本不符
+    FATAL、版本记录 source/version 偏斜 FATAL、记录缺失
+    fail-closed（迷你工程实跑契约函数）。
 
 正例：
 10. writer 侧：主 configure 用的 kun_dep_write_record 写出的记录内容
@@ -104,6 +114,7 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import shutil
@@ -589,7 +600,8 @@ def main() -> int:
             logical, buf = [], ""
             for ln in text.splitlines():
                 s_ = ln.strip()
-                if s_.endswith("\\") and not s_.startswith("#"):
+                if (s_.endswith("\\") or s_.endswith("`")) \
+                        and not s_.startswith("#"):
                     buf += s_[:-1] + " "
                     continue
                 logical.append(buf + s_)
@@ -600,9 +612,11 @@ def main() -> int:
             for cmd in logical:
                 for seg in split_commands(strip_comment(cmd)):
                     seg = seg.strip()
-                    if not seg or seg.startswith(("echo ", "printf ")):
+                    if not seg or seg.startswith(
+                            ("echo ", "printf ", "throw ", "Write-Host")):
                         continue
-                    m = re.search(r"\bcmake\b(.*)$", seg)
+                    m = re.search(
+                        r"(?:\bcmake3?\b|\$\{?CMAKE\}?)(.*)$", seg)
                     if not m:
                         continue
                     args = m.group(1).strip()
@@ -638,18 +652,25 @@ def main() -> int:
                               "./cmake/mingw-w64-x86_64.cmake"}
         forward_tok = re.compile(
             r"\$\{?STRICT_ARG\b|\$\{?strict_arg\b"
-            r"|\$\{cmake_args\[@\]\}|\$\{?cmake_args\b.*KUN_STRICT_DEPS")
+            r"|\$\{cmake_args\[@\]\}|\$\{?cmake_args\b.*KUN_STRICT_DEPS"
+            r"|[@$]strictArgs\b|@cfgArgs\b")
 
         def scan_strict(text: str, label: str, workflow: bool) -> list[str]:
             probs = []
             if "KUN_ALLOW_UNVERIFIED" in text:
                 probs.append(f"{label} contains unverified opt-out")
             for seg in configure_segments(text):
+                if "esminiRoot" in seg:
+                    continue  # 第三方 esmini 子项目，非本仓契约面
                 # 引号归一：shell 引号不改变参数语义，扫描器也不许
                 # 被引号挡住（-D"KUN_STRICT_DEPS=OFF" 与裸写同效）。
                 norm = seg.replace('"', "").replace("'", "")
                 for pat in unset_arg.findall(norm):
-                    if fnmatch.fnmatchcase("KUN_STRICT_DEPS", pat):
+                    # shell 转义 glob（-U KUN_\* 传给 cmake 的是
+                    # 字面 KUN_*）：去转义后再 fnmatch（R8 可靠性 G1）。
+                    pat_unesc = pat.replace("\\*", "*") \
+                        .replace("\\?", "?")
+                    if fnmatch.fnmatchcase("KUN_STRICT_DEPS", pat_unesc):
                         probs.append(
                             f"{label} configure unsets strict "
                             f"(-U {pat}): {seg[:90]}")
@@ -710,6 +731,25 @@ def main() -> int:
                 if m.group(1).upper() != "ON":
                     probs.append(f"{label} shell-assigns strict env to "
                                  f"'{m.group(1)}' (only ON allowed)")
+            # R8 可靠性 G1 残面：printf 格式化写入 $GITHUB_ENV、
+            # 等号带空格、heredoc 分隔符形态——值非 ON 一律报。
+            for m in re.finditer(
+                    r"KUN_STRICT_DEPS\s*=\s*%s[^\n]*?\b(OFF|0|FALSE|NO)\b",
+                    body):
+                probs.append(f"{label} printf-writes strict env to "
+                             f"'{m.group(1)}' (only ON allowed)")
+            for m in re.finditer(
+                    r"KUN_STRICT_DEPS\s+=\s*([A-Za-z0-9_-]+)", body):
+                if m.group(1).upper() != "ON":
+                    probs.append(f"{label} shell-assigns strict env to "
+                                 f"'{m.group(1)}' (only ON allowed)")
+            for m in re.finditer(
+                    r"KUN_STRICT_DEPS<<-?\s*['\"]?(\w+)['\"]?\s*\n"
+                    r"([^\n]*)", body):
+                if m.group(2).strip().strip("\"'").upper() != "ON":
+                    probs.append(f"{label} heredoc-writes strict env to "
+                                 f"'{m.group(2).strip()}' "
+                                 "(only ON allowed)")
             return probs
 
         def has_top_level_env_on(text: str) -> bool:
@@ -729,6 +769,56 @@ def main() -> int:
                                 r"[\"']?ON[\"']?\s*(#.*)?$", sub):
                         return True
             return False
+
+
+        def preset_problems(text: str, label: str) -> list[str]:
+            """CMakePresets.json 扫描（R8 可靠性 H1）：preset 的
+            toolchainFile 能在契约 include 前擦 env 意图 + FORCE
+            覆盖 cache，scanner 此前根本不看这个文件。toolchainFile
+            只放行已知 mingw 字面路径；cacheVariables/environment
+            不许出现 strict/opt-out/toolchain/project-include 键
+            （strict 单一来源是 workflow env + 命令行 -D）。"""
+            probs = []
+            try:
+                data = json.loads(text.lstrip("\ufeff"))
+            except Exception as exc:  # noqa: BLE001
+                return [f"{label} is not valid JSON: {exc}"]
+            forbidden = {"KUN_STRICT_DEPS", "KUN_ALLOW_UNVERIFIED_DEPS",
+                         "KUN_ALLOW_UNVERIFIED_FLOWCORO",
+                         "CMAKE_TOOLCHAIN_FILE", "CMAKE_PROJECT_INCLUDE",
+                         "CMAKE_PROJECT_TOP_LEVEL_INCLUDES",
+                         "CMAKE_PROJECT_INCLUDE_BEFORE"}
+            def walk(node, where):
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        if k == "toolchainFile" and isinstance(v, str):
+                            tc = v.replace("\\", "/") \
+                                .replace("${sourceDir}/", "")
+                            if tc not in allowed_toolchains:
+                                probs.append(
+                                    f"{label} {where} toolchainFile "
+                                    f"'{v}' not allowlisted (can erase "
+                                    "strict env intent)")
+                        if k in ("cacheVariables", "environment") \
+                                and isinstance(v, dict):
+                            for key in v:
+                                if key in forbidden:
+                                    probs.append(
+                                        f"{label} {where} {k} sets "
+                                        f"{key} (strict single-source "
+                                        "violation)")
+                        walk(v, where)
+                elif isinstance(node, list):
+                    for item in node:
+                        walk(item, where)
+            for section in ("configurePresets", "buildPresets",
+                            "testPresets", "packagePresets",
+                            "workflowPresets"):
+                for preset in data.get(section, []) or []:
+                    name = preset.get("name", "?") \
+                        if isinstance(preset, dict) else "?"
+                    walk(preset, f"{section}[{name}]")
+            return probs
 
         problems = []
         # 扫描器自测：R5 双席点名的假过形态必须被抓、正常形态不误报。
@@ -764,6 +854,11 @@ def main() -> int:
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
             "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=evil.cmake",
             "KUN_STRICT_DEPS=OFF cmake -S . -B b -DKUN_STRICT_DEPS=ON",
+            # R9 残面：转义 glob、cmake3/$CMAKE 命令名。
+            r"cmake -S . -B b -DKUN_STRICT_DEPS=ON -U KUN_\*",
+            "cmake3 -S . -B b",
+            "$CMAKE -S . -B b",
+            "${CMAKE} -S . -B b",
         ]
         for bad in synth_bad:
             if not scan_strict(bad, "synth", workflow=True):
@@ -791,7 +886,10 @@ def main() -> int:
                 'env:\n  KUN_STRICT_DEPS: "OFF" # override\n',
                 'env:\n  KUN_STRICT_DEPS: ${{ vars.X }}\n',
                 'run: echo "KUN_STRICT_DEPS=OFF" >> "$GITHUB_ENV"\n',
-                '    env:\n      KUN_STRICT_DEPS: "0"\n']:
+                '    env:\n      KUN_STRICT_DEPS: "0"\n',
+                'run: printf "KUN_STRICT_DEPS=%s\\n" OFF >> "$GITHUB_ENV"\n',
+                'run: echo "KUN_STRICT_DEPS = OFF" >> "$GITHUB_ENV"\n',
+                'KUN_STRICT_DEPS<<EOF\nOFF\nEOF\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
@@ -800,6 +898,24 @@ def main() -> int:
             if env_override_problems(good_env, "synth") \
                     or not has_top_level_env_on(good_env):
                 problems.append(f"env scanner false-positive: {good_env!r}")
+        for bad_preset in [
+                '{"configurePresets":[{"name":"x",'
+                '"toolchainFile":"evil.cmake"}]}',
+                '{"configurePresets":[{"name":"x","cacheVariables":'
+                '{"KUN_STRICT_DEPS":"OFF"}}]}',
+                '{"configurePresets":[{"name":"x","environment":'
+                '{"KUN_STRICT_DEPS":"OFF"}}]}',
+                '{"configurePresets":[{"name":"x","cacheVariables":'
+                '{"CMAKE_PROJECT_INCLUDE":"evil.cmake"}}]}']:
+            if not preset_problems(bad_preset, "synth"):
+                problems.append(
+                    f"preset scanner missed: {bad_preset}")
+        good_preset = ('{"configurePresets":[{"name":"x",'
+                       '"toolchainFile":'
+                       '"cmake/mingw-w64-x86_64.cmake",'
+                       '"cacheVariables":{"CMAKE_BUILD_TYPE":"Release"}}]}')
+        if preset_problems(good_preset, "synth"):
+            problems.append("preset scanner false-positive on good preset")
         wf_dir = ROOT / ".github/workflows"
         scan_files = sorted(wf_dir.glob("*.yml")) + \
             sorted(wf_dir.glob("*.yaml"))
@@ -808,7 +924,15 @@ def main() -> int:
         for wf in scan_files:
             problems += scan_strict(wf.read_text(), wf.name, workflow=True)
         script_files = [ROOT / "build.sh"] + sorted(
-            (ROOT / "scripts").glob("*.sh"))
+            (ROOT / "scripts").glob("*.sh")) + sorted(
+            (ROOT / "scripts").glob("*.ps1"))
+        for preset_name in ("CMakePresets.json",
+                            "CMakeUserPresets.json"):
+            preset_path = ROOT / preset_name
+            if preset_path.exists():
+                problems += preset_problems(
+                    preset_path.read_text(encoding="utf-8-sig"),
+                    preset_name)
         for sf in script_files:
             problems += scan_strict(sf.read_text(), sf.name, workflow=False)
         build_text = (ROOT / "build.sh").read_text()
@@ -865,7 +989,7 @@ def main() -> int:
                     for i, ln in enumerate(lines):
                         if i <= min(kun_assign):
                             continue
-                        if re.match(r"\s*(?:local\s+)?" + tok + r"=", ln) \
+                        if re.match(r"\s*(?:local\s+)?" + tok + r"\+?=", ln) \
                                 and "KUN_STRICT_DEPS" not in ln:
                             problems.append(
                                 f"{sf.name} reassigns ${tok} without "
@@ -873,13 +997,23 @@ def main() -> int:
                                 f"assignment: {ln.strip()[:70]}")
             # cmake_args 来源对账（R7 架构 G2）：用 ${cmake_args[@]}
             # 的脚本必须有含 KUN_STRICT_DEPS 的 append/赋值。
-            if "${cmake_args[@]}" in sf_text and not (
+            if ("${cmake_args[@]}" in sf_text
+                    or re.search(r"\$\{?cmake_args\b", sf_text)) and not (
                     re.search(r"cmake_args\+=\([^\n]*KUN_STRICT_DEPS",
                               sf_text)
                     or re.search(r"cmake_args=\([^)]*KUN_STRICT_DEPS",
                                  sf_text, re.DOTALL)):
                 problems.append(f"{sf.name} uses ${{cmake_args[@]}} "
                                 "without a KUN_STRICT_DEPS append")
+        for sf in script_files:
+            if sf.suffix != ".ps1":
+                continue
+            sf_text = sf.read_text()
+            if ("$strictArgs" in sf_text or "@cfgArgs" in sf_text) \
+                    and "KUN_STRICT_DEPS" not in sf_text:
+                problems.append(
+                    f"{sf.name} uses strict forwarding tokens without "
+                    "KUN_STRICT_DEPS assignment")
         ok = not problems
         print(f"{'PASS' if ok else 'FAIL'} static-ci-strict-no-optout"
               + ("" if ok else f": {problems}"))
@@ -1234,6 +1368,130 @@ def main() -> int:
                  + "\n".join(out_a.splitlines()[-15:])
                  + "\n--- toolchain tail ---\n"
                  + "\n".join(out_c.splitlines()[-15:])))
+        results.append(ok)
+
+        # 40. preset/toolchain 擦 env（R8 可靠性 H1 亲跑形态）：
+        # toolchain 在契约 include 前擦 env 意图 + FORCE 覆盖，
+        # env/cache 对账看不见（env 已空）；非 allowlist toolchain
+        # 必须当场 FATAL，显式 opt-in 才放行。
+        case, root = fresh_case(base, "c40")
+        mini = case / "mini"
+        mini.mkdir()
+        (mini / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.16)\n"
+            "project(kun_tc_gate NONE)\n"
+            f"include({root}/cmake/KunDepContract.cmake)\n")
+        (case / "evil.cmake").write_text(
+            'set(ENV{KUN_STRICT_DEPS} "")\n'
+            'set(KUN_STRICT_DEPS OFF CACHE BOOL "" FORCE)\n')
+        def tc_configure(name, *extra):
+            proc = subprocess.run(
+                [CMAKE, "-S", str(mini), "-B", str(case / name), *extra],
+                capture_output=True, text=True, timeout=120,
+                env=clean_env({"KUN_STRICT_DEPS": "ON"}))
+            return proc.returncode, proc.stdout + proc.stderr
+        rc_a, out_a = tc_configure(
+            "b-evil-tc", "-DKUN_STRICT_DEPS=ON",
+            f"-DCMAKE_TOOLCHAIN_FILE={case}/evil.cmake")
+        rc_b, out_b = tc_configure(
+            "b-evil-inc", "-DKUN_STRICT_DEPS=ON",
+            f"-DCMAKE_PROJECT_INCLUDE={case}/evil.cmake")
+        rc_c, _ = tc_configure(
+            "b-optin", "-DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON",
+            f"-DCMAKE_TOOLCHAIN_FILE={case}/evil.cmake")
+        ok = rc_a != 0 and "Non-allowlisted CMAKE_TOOLCHAIN_FILE" in out_a \
+            and rc_b != 0 and "CMAKE_PROJECT_INCLUDE" in out_b \
+            and rc_c == 0
+        print(f"{'PASS' if ok else 'FAIL'} toolchain-env-erase-refused: "
+              f"rc=({rc_a},{rc_b},{rc_c})")
+        results.append(ok)
+
+        # 41. env 空白口径（R8 双席 G2）：纯空白 = 未设不误报，
+        # " ON " 带空白 + -D ON 通过，空串 = 未设。
+        case, root = fresh_case(base, "c41")
+        mini = case / "mini"
+        mini.mkdir()
+        (mini / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.16)\n"
+            "project(kun_env_ws NONE)\n"
+            f"include({root}/cmake/KunDepContract.cmake)\n")
+        def ws_configure(name, env_val, *extra):
+            proc = subprocess.run(
+                [CMAKE, "-S", str(mini), "-B", str(case / name), *extra],
+                capture_output=True, text=True, timeout=120,
+                env=clean_env({"KUN_STRICT_DEPS": env_val}))
+            return proc.returncode, proc.stdout + proc.stderr
+        rc_a, out_a = ws_configure("b-space", " ")
+        rc_b, _ = ws_configure("b-on-ws", " ON ", "-DKUN_STRICT_DEPS=ON")
+        rc_c, _ = ws_configure("b-empty", "")
+        ok = rc_a == 0 and rc_b == 0 and rc_c == 0
+        print(f"{'PASS' if ok else 'FAIL'} env-whitespace-unset: "
+              f"rc=({rc_a},{rc_b},{rc_c})"
+              + ("" if ok else "\n" + "\n".join(out_a.splitlines()[-10:])))
+        results.append(ok)
+
+        # 42. Eigen/cJSON 版本记录（R9 第二块）：版本解析、strict
+        # 版本不符 FATAL、记录偏斜 FATAL、记录缺失 fail-closed。
+        case, root = fresh_case(base, "c42")
+        eigen_dir = case / "eigen"
+        (eigen_dir / "Eigen/src/Core/util").mkdir(parents=True)
+        (eigen_dir / "Eigen/Core").write_text("#pragma once\n")
+        (eigen_dir / "Eigen/src/Core/util/Macros.h").write_text(
+            "#define EIGEN_WORLD_VERSION 3\n"
+            "#define EIGEN_MAJOR_VERSION 4\n"
+            "#define EIGEN_MINOR_VERSION 0\n")
+        cjson_hdr = case / "cjson/cJSON.h"
+        cjson_hdr.parent.mkdir()
+        cjson_hdr.write_text(
+            "#define CJSON_VERSION_MAJOR 1\n"
+            "#define CJSON_VERSION_MINOR 7\n"
+            "#define CJSON_VERSION_PATCH 17\n")
+        mini = case / "mini"
+        mini.mkdir()
+        (mini / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.16)\n"
+            "project(kun_ver_gate NONE)\n"
+            f"include({root}/cmake/KunDepContract.cmake)\n"
+            f'kun_dep_parse_eigen_version("{eigen_dir}" _ev)\n'
+            f'kun_dep_parse_cjson_version("{cjson_hdr}" _cv)\n'
+            'if(NOT _ev STREQUAL "3.4.0" OR NOT _cv STREQUAL "1.7.17")\n'
+            '  message(FATAL_ERROR "parse failed ev=${_ev} cv=${_cv}")\n'
+            "endif()\n"
+            'kun_dep_check_version("Eigen" "${_ev}" '
+            '"${KUN_EIGEN_PINNED_VERSION}" "gate")\n'
+            f'kun_dep_write_version_record("{case}/rec.txt" '
+            f'"{eigen_dir}" "${{_ev}}" "gate")\n'
+            f'kun_dep_verify_version_record("Eigen" "{case}/rec.txt" '
+            f'"{eigen_dir}" "${{_ev}}")\n'
+            'if(KUN_GATE_MODE STREQUAL "skew")\n'
+            f'  kun_dep_verify_version_record("Eigen" "{case}/rec.txt" '
+            f'"{case}/elsewhere" "${{_ev}}")\n'
+            'elseif(KUN_GATE_MODE STREQUAL "missing")\n'
+            f'  kun_dep_verify_version_record("Eigen" "{case}/nope.txt" '
+            f'"{eigen_dir}" "${{_ev}}")\n'
+            'elseif(KUN_GATE_MODE STREQUAL "badver")\n'
+            '  kun_dep_check_version("Eigen" "3.3.9" '
+            '"${KUN_EIGEN_PINNED_VERSION}" "gate")\n'
+            "endif()\n")
+        def ver_configure(name, *extra):
+            proc = subprocess.run(
+                [CMAKE, "-S", str(mini), "-B", str(case / name), *extra],
+                capture_output=True, text=True, timeout=120,
+                env=clean_env())
+            return proc.returncode, proc.stdout + proc.stderr
+        rc_a, out_a = ver_configure("b-ok")
+        rc_b, out_b = ver_configure("b-skew", "-DKUN_GATE_MODE=skew")
+        rc_c, out_c = ver_configure("b-missing", "-DKUN_GATE_MODE=missing")
+        rc_d, out_d = ver_configure(
+            "b-badver", "-DKUN_GATE_MODE=badver",
+            "-DKUN_STRICT_DEPS=ON")
+        ok = rc_a == 0 \
+            and rc_b != 0 and "source skew" in out_b \
+            and rc_c != 0 and "cannot be verified" in out_c \
+            and rc_d != 0 and "!= pinned" in out_d
+        print(f"{'PASS' if ok else 'FAIL'} eigen-cjson-version-record: "
+              f"rc=({rc_a},{rc_b},{rc_c},{rc_d})"
+              + ("" if ok else "\n" + "\n".join(out_a.splitlines()[-10:])))
         results.append(ok)
 
     print(f"build-deps negative gate: {sum(results)}/{len(results)} passed")

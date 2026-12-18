@@ -175,6 +175,11 @@ add_custom_target(msg_codegen DEPENDS ${GEN_HEADERS})
 # flowcoro — C++20 高性能协程库 (https://github.com/caixuf/flowcoro)
 include(FetchContent)
 
+# 依赖契约须在 cJSON/Eigen 选择之前 include：strict env/cache 对账、
+# toolchain 守卫、版本单源都在契约里（R9；下方 flowcoro 段的重复
+# include 由契约 include guard 幂等跳过）。
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/KunDepContract.cmake)
+
 # 查找cjson库 — 优先使用系统版本，否则从源码构建
 # PKG_CONFIG_FOUND 为假时(如 macOS 无 pkg-config)跳过探测,直接走 FetchContent。
 # 交叉编译(mingw 目标 Windows, WIN32=TRUE)时宿主 pkg-config 返回 Linux 路径
@@ -190,7 +195,7 @@ if(NOT CJSON_FOUND)
         GIT_REPOSITORY https://github.com/DaveGamble/cJSON.git
         # 锁 SHA 不锁 tag 名：v1.7.17 轻量 tag 指向此 commit（ls-remote 核实
         # 2026-12-18），tag 被上游挪动时干净构建不许静默换版。
-        GIT_TAG        87d8f0961a01bf09bef98ff89bae9fdec42181ee
+        GIT_TAG        ${KUN_CJSON_PINNED_REV}
         GIT_SHALLOW    TRUE
     )
     set(ENABLE_CJSON_TEST   OFF CACHE BOOL "" FORCE)
@@ -218,7 +223,23 @@ if(NOT CJSON_FOUND)
     set(CJSON_LIBRARIES    cjson)
     set(CJSON_INCLUDE_DIRS "${CMAKE_BINARY_DIR}/_cjson_include")
     set(CJSON_CFLAGS_OTHER "")
+    set(_CJSON_ORIGIN "FetchContent pinned rev")
+else()
+    set(_CJSON_ORIGIN "system pkg-config")
 endif()
+# cJSON 版本钉死 + 记录落盘（R9）：系统版此前任意版本静默优先，
+# 主/插件各选各的。实际版本从头文件宏解析（pkg-config 版本只作
+# 交叉参考），不符 pinned WARNING、strict FATAL；记录给插件对账。
+list(GET CJSON_INCLUDE_DIRS 0 _CJSON_INC0)
+kun_dep_parse_cjson_version("${_CJSON_INC0}/cjson/cJSON.h" _CJSON_VERSION)
+if(_CJSON_VERSION STREQUAL "unknown" AND CJSON_VERSION)
+    set(_CJSON_VERSION "${CJSON_VERSION}")
+endif()
+kun_dep_check_version("cJSON" "${_CJSON_VERSION}"
+    "${KUN_CJSON_PINNED_VERSION}" "${_CJSON_ORIGIN}")
+get_filename_component(_CJSON_REAL "${_CJSON_INC0}" REALPATH)
+kun_dep_write_version_record("${CMAKE_BINARY_DIR}/kun_cjson_source.txt"
+    "${_CJSON_REAL}" "${_CJSON_VERSION}" "${_CJSON_ORIGIN}")
 
 
 # 查找顺序（与 modules/adas_nodes 插件子项目严格对齐，同一顺序同一集合，
@@ -365,107 +386,128 @@ endif()
 # 链接 flowcoro_net 即可拿到 C ABI 符号。
 
 # ── Eigen3 (header-only linear algebra, for Frenet planner) ──
+# R9 版本/来源契约：版本钉死 KUN_EIGEN_PINNED_VERSION（契约单源），
+# 实际版本从 Macros.h 解析，不符 WARNING、strict FATAL；来源落盘
+# kun_eigen_source.txt 给插件对账（主/插件各选各的是 ABI 偏斜面）。
+# 选择顺序与插件严格对齐：显式 KUN_EIGEN_SOURCE_DIR → 系统
+# find_package → _deps 已下载树 → third_party/eigen → 系统头文件
+# 路径 → 联网下载钉版。系统在场时不再先联网克隆（旧顺序每次干净
+# 构建都克隆一遍再被系统版顶替，网络抖动白等 90s×2）。
 set(EIGEN_BUILD_DOC OFF CACHE BOOL "" FORCE)
 set(EIGEN_BUILD_PKGCONFIG OFF CACHE BOOL "" FORCE)
-# Try to get Eigen 3.4.0; degrade gracefully if network is unavailable.
-# Eigen is header-only so we only need the source tree, not a full CMake build.
-set(_EIGEN_SRC_DIR "${CMAKE_BINARY_DIR}/_deps/eigen-src")
-set(_EIGEN_VENDOR_DIR "${CMAKE_SOURCE_DIR}/third_party/eigen")
-# Prefer vendored tree (offline Windows / CI mirror) before network clone.
-if(NOT EXISTS "${_EIGEN_SRC_DIR}/Eigen/Core" AND EXISTS "${_EIGEN_VENDOR_DIR}/Eigen/Core")
-    set(_EIGEN_SRC_DIR "${_EIGEN_VENDOR_DIR}")
-    message(STATUS "Eigen found (third_party/eigen)")
+option(FLOWENGINE_ALLOW_NO_EIGEN "Permit building without Eigen (planning_node skipped; NOT a supported runtime path)" OFF)
+set(KUN_EIGEN_SOURCE_DIR "" CACHE PATH
+    "Explicit Eigen source tree (must contain Eigen/Core); empty = auto-detect")
+set(_EIGEN_INC "")
+set(_EIGEN_ORIGIN "")
+if(KUN_EIGEN_SOURCE_DIR)
+    get_filename_component(KUN_EIGEN_SOURCE_DIR "${KUN_EIGEN_SOURCE_DIR}"
+        ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(NOT EXISTS "${KUN_EIGEN_SOURCE_DIR}/Eigen/Core")
+        message(FATAL_ERROR
+            "KUN_EIGEN_SOURCE_DIR='${KUN_EIGEN_SOURCE_DIR}' does not "
+            "contain Eigen/Core. Point it at an Eigen checkout, or clear "
+            "it to auto-detect: re-run with -DKUN_EIGEN_SOURCE_DIR= "
+            "(empty) or delete CMakeCache.txt.")
+    endif()
+    set(_EIGEN_INC "${KUN_EIGEN_SOURCE_DIR}")
+    set(_EIGEN_ORIGIN "explicit KUN_EIGEN_SOURCE_DIR")
 endif()
-if(NOT EXISTS "${_EIGEN_SRC_DIR}/Eigen/Core")
-    message(STATUS "Attempting to download Eigen 3.4.0 (non-interactive)...")
+if(NOT _EIGEN_INC)
+    find_package(Eigen3 3.3 QUIET NO_MODULE)
+    if(Eigen3_FOUND AND Eigen3_INCLUDE_DIRS)
+        list(GET Eigen3_INCLUDE_DIRS 0 _EIGEN_INC)
+        set(_EIGEN_ORIGIN "system find_package")
+    elseif(EXISTS "${CMAKE_BINARY_DIR}/_deps/eigen-src/Eigen/Core")
+        set(_EIGEN_INC "${CMAKE_BINARY_DIR}/_deps/eigen-src")
+        set(_EIGEN_ORIGIN "downloaded _deps")
+    elseif(EXISTS "${CMAKE_SOURCE_DIR}/third_party/eigen/Eigen/Core")
+        set(_EIGEN_INC "${CMAKE_SOURCE_DIR}/third_party/eigen")
+        set(_EIGEN_ORIGIN "vendored third_party/eigen")
+    elseif(EXISTS "/usr/include/eigen3/Eigen/Core")
+        set(_EIGEN_INC "/usr/include/eigen3")
+        set(_EIGEN_ORIGIN "system headers")
+    elseif(EXISTS "/usr/local/include/eigen3/Eigen/Core")
+        set(_EIGEN_INC "/usr/local/include/eigen3")
+        set(_EIGEN_ORIGIN "system headers")
+    endif()
+endif()
+if(NOT _EIGEN_INC AND NOT FLOWENGINE_ALLOW_NO_EIGEN)
+    # 联网下载钉版（tag 名口径与版本校验双保险：克隆后解析版本，
+    # 不符 pinned 在下方 check_version 拦，strict FATAL）。
+    set(_EIGEN_DL_DIR "${CMAKE_BINARY_DIR}/_deps/eigen-src")
+    if(EXISTS "${_EIGEN_DL_DIR}" AND NOT EXISTS "${_EIGEN_DL_DIR}/Eigen/Core")
+        # 残缺 clone 陷阱：半截目录让后续 clone 永远因目标非空失败。
+        # 移开留证（不直接删），再克隆。
+        string(TIMESTAMP _eigen_stamp "%Y%m%d%H%M%S")
+        file(RENAME "${_EIGEN_DL_DIR}" "${_EIGEN_DL_DIR}.partial-${_eigen_stamp}")
+        message(WARNING
+            "Partial Eigen tree at ${_EIGEN_DL_DIR} (no Eigen/Core) "
+            "moved aside to ${_EIGEN_DL_DIR}.partial-${_eigen_stamp}; "
+            "re-downloading pinned Eigen ${KUN_EIGEN_PINNED_VERSION}.")
+    endif()
+    message(STATUS "Attempting to download Eigen ${KUN_EIGEN_PINNED_VERSION} (non-interactive)...")
     find_package(Git QUIET)
     if(Git_FOUND OR GIT_FOUND)
         set(_GIT_EXE "${GIT_EXECUTABLE}")
     else()
         find_program(_GIT_EXE git)
     endif()
-    set(_EIGEN_SRC_DIR "${CMAKE_BINARY_DIR}/_deps/eigen-src")
-    execute_process(
-        COMMAND ${_GIT_EXE} clone
-            --depth 1 --branch 3.4.0 --quiet
-            -c credential.helper=   # disable interactive credential prompts so the clone fails fast if auth is needed
-            https://gitlab.com/libeigen/eigen.git
-            "${_EIGEN_SRC_DIR}"
-        TIMEOUT 90
-        RESULT_VARIABLE _eigen_clone_result
-        OUTPUT_QUIET
-        ERROR_QUIET
-    )
-    if(NOT _eigen_clone_result EQUAL 0)
-        # Fallback: GitHub mirror
+    foreach(_eigen_url
+            "https://gitlab.com/libeigen/eigen.git"
+            "https://github.com/libeigen/eigen.git")
         execute_process(
             COMMAND ${_GIT_EXE} clone
-                --depth 1 --branch 3.4.0 --quiet
+                --depth 1 --branch ${KUN_EIGEN_PINNED_VERSION} --quiet
                 -c credential.helper=
-                https://github.com/libeigen/eigen.git
-                "${_EIGEN_SRC_DIR}"
+                ${_eigen_url} "${_EIGEN_DL_DIR}"
             TIMEOUT 90
             RESULT_VARIABLE _eigen_clone_result
-            OUTPUT_QUIET
-            ERROR_QUIET
-        )
-    endif()
-    if(_eigen_clone_result EQUAL 0)
-        message(STATUS "Eigen 3.4.0 downloaded to ${_EIGEN_SRC_DIR}")
+            OUTPUT_QUIET ERROR_QUIET)
+        if(_eigen_clone_result EQUAL 0
+           AND EXISTS "${_EIGEN_DL_DIR}/Eigen/Core")
+            break()
+        endif()
+        if(EXISTS "${_EIGEN_DL_DIR}")
+            file(REMOVE_RECURSE "${_EIGEN_DL_DIR}")
+        endif()
+    endforeach()
+    if(EXISTS "${_EIGEN_DL_DIR}/Eigen/Core")
+        set(_EIGEN_INC "${_EIGEN_DL_DIR}")
+        set(_EIGEN_ORIGIN "downloaded pinned version")
+        message(STATUS "Eigen ${KUN_EIGEN_PINNED_VERSION} downloaded to ${_EIGEN_DL_DIR}")
     else()
-        message(STATUS "Eigen download failed (network unavailable) — frenet planner will be skipped")
+        message(STATUS "Eigen download failed (network unavailable)")
     endif()
 endif()
-
-set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-# Use system-installed Eigen if available (fastest path, no network/download needed)
-option(FLOWENGINE_ALLOW_NO_EIGEN "Permit building without Eigen (planning_node skipped; NOT a supported runtime path)" OFF)
-find_package(Eigen3 3.3 QUIET NO_MODULE)
-if(Eigen3_FOUND)
-    set(FLOWENGINE_HAVE_EIGEN TRUE)
-    message(STATUS "Eigen found (system, find_package) — frenet planner will be built")
-elseif(EXISTS "${_EIGEN_SRC_DIR}/Eigen/Core")
-    # Eigen is header-only: just expose the include dir, no need to add_subdirectory
-    # (Eigen's CMakeLists.txt creates an "uninstall" target that conflicts with cJSON's)
+if(_EIGEN_INC)
     if(NOT TARGET Eigen3::Eigen)
         add_library(Eigen3::Eigen INTERFACE IMPORTED GLOBAL)
-        target_include_directories(Eigen3::Eigen INTERFACE "${_EIGEN_SRC_DIR}")
+        target_include_directories(Eigen3::Eigen INTERFACE "${_EIGEN_INC}")
     endif()
     set(FLOWENGINE_HAVE_EIGEN TRUE)
-    message(STATUS "Eigen found (local/downloaded) — frenet planner will be built")
-elseif(EXISTS "/usr/include/eigen3/Eigen/Core" OR EXISTS "/usr/local/include/eigen3/Eigen/Core")
-    # libeigen3-dev headers ARE installed, but the CMake config package
-    # (Eigen3Config.cmake) wasn't found by find_package (e.g. config not shipped
-    # on this distro / non-standard prefix). Eigen is header-only, so just expose
-    # the include dir via the imported target other targets (frenet_bridge /
-    # frenet_planner) already consume.
-    if(NOT TARGET Eigen3::Eigen)
-        add_library(Eigen3::Eigen INTERFACE IMPORTED GLOBAL)
-        if(EXISTS "/usr/include/eigen3/Eigen/Core")
-            target_include_directories(Eigen3::Eigen INTERFACE "/usr/include/eigen3")
-        else()
-            target_include_directories(Eigen3::Eigen INTERFACE "/usr/local/include/eigen3")
-        endif()
-    endif()
-    set(FLOWENGINE_HAVE_EIGEN TRUE)
-    message(STATUS "Eigen found (system headers /usr/include/eigen3) — frenet planner will be built")
+    kun_dep_parse_eigen_version("${_EIGEN_INC}" _EIGEN_VERSION)
+    kun_dep_check_version("Eigen" "${_EIGEN_VERSION}"
+        "${KUN_EIGEN_PINNED_VERSION}" "${_EIGEN_ORIGIN}")
+    get_filename_component(_EIGEN_REAL "${_EIGEN_INC}" REALPATH)
+    message(STATUS "Eigen found (${_EIGEN_ORIGIN}): ${_EIGEN_REAL} "
+        "version=${_EIGEN_VERSION} — frenet planner will be built")
+    kun_dep_write_version_record(
+        "${CMAKE_BINARY_DIR}/kun_eigen_source.txt"
+        "${_EIGEN_REAL}" "${_EIGEN_VERSION}" "${_EIGEN_ORIGIN}")
 elseif(FLOWENGINE_ALLOW_NO_EIGEN)
     set(FLOWENGINE_HAVE_EIGEN FALSE)
+    kun_dep_write_version_record(
+        "${CMAKE_BINARY_DIR}/kun_eigen_source.txt" "" "none" "disabled")
     message(WARNING
         "Eigen3 not found but FLOWENGINE_ALLOW_NO_EIGEN=ON — building WITHOUT the "
         "Frenet planner. planning_node degrades to lane-keep-only: the ego will "
         "NEVER change lanes or overtake. This is a diagnostics-only path.")
 else()
     set(FLOWENGINE_HAVE_EIGEN FALSE)
-    # 缺 Eigen 时**直接构建失败**，不再静默退化（L3-P0③）。
-    # 旧行为：planning_node 退化为 lane-keep-only，ego 永不变道/超车，但构建成功、
-    # CI 绿 —— 于是"换台机器忘了装 libeigen3-dev"表现为"算法变差"而非"环境坏了"，
-    # 排查方向被彻底带偏。
-    # ⚠️ 不写具体行号：这里原先写死「ci.yml:278/312/412」，随 ci.yml 增删行而腐烂，
-    # 且当时 build-release/build-asan/viz 三个 job 其实**没装** libeigen3-dev，只能
-    # 联网下载 Eigen —— 网络一抖三个 job 齐红（2026-10-22 实测，已补齐 apt 包）。
-    # 判据改为可 grep 的不变量：每个会跑 `cmake -S . -B` 的 Linux job，
-    # 其 apt install 行必须含 libeigen3-dev。
+    # 缺 Eigen 时**直接构建失败**，不再静默退化（L3-P0③）。判据：
+    # 每个会跑 `cmake -S . -B` 的 Linux job，其 apt install 行必须含
+    # libeigen3-dev（ci-eigen-gate 静态断言）。
     message(FATAL_ERROR
         "Eigen3 not found — refusing to build. The Frenet planner (planning_node) "
         "requires Eigen; without it the ego silently degrades to lane-keep-only and "

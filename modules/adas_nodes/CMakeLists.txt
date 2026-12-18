@@ -316,7 +316,39 @@ if(CJSON_FOUND)
         include_directories("${FLOWENGINE_BUILD}/_cjson_include")
     endif()
 else()
-    message(WARNING "cJSON not found — node plugins may fail at dlopen due to undefined cJSON symbols")
+    # R9 fail-closed：cJSON 缺失此前只 WARNING，插件编得过、dlopen
+    # 才爆 undefined symbol。主构建必有 cJSON（系统或 FetchContent），
+    # 插件找不到即 FLOWENGINE_BUILD 指错或主构建未 configure。
+    if(KUN_DEP_ALLOW_UNVERIFIED)
+        message(WARNING "cJSON not found — node plugins may fail at dlopen due to undefined cJSON symbols (UNVERIFIED opt-out)")
+    else()
+        message(FATAL_ERROR
+            "cJSON not found for node plugins: neither system libcjson "
+            "nor ${FLOWENGINE_BUILD}/lib/libcjson.a. Re-run the main "
+            "project configure or pass -DFLOWENGINE_BUILD=<main build "
+            "dir>; local plugin-only iteration may pass "
+            "-DKUN_ALLOW_UNVERIFIED_DEPS=ON.")
+    endif()
+endif()
+if(CJSON_FOUND)
+    # 版本 + 来源对账（R9）：与主构建 kun_cjson_source.txt 比
+    # source+version，偏斜 FATAL。include 目录口径与主侧一致：
+    # 系统 pkg-config 首个 include，或 FetchContent wrapper 目录。
+    if(CJSON_INCLUDE_DIRS)
+        list(GET CJSON_INCLUDE_DIRS 0 _CJSON_INC0)
+    else()
+        set(_CJSON_INC0 "${FLOWENGINE_BUILD}/_cjson_include")
+    endif()
+    kun_dep_parse_cjson_version("${_CJSON_INC0}/cjson/cJSON.h" _CJSON_VERSION)
+    if(_CJSON_VERSION STREQUAL "unknown" AND CJSON_VERSION)
+        set(_CJSON_VERSION "${CJSON_VERSION}")
+    endif()
+    kun_dep_check_version("cJSON" "${_CJSON_VERSION}"
+        "${KUN_CJSON_PINNED_VERSION}" "plugin selection")
+    get_filename_component(_CJSON_REAL "${_CJSON_INC0}" REALPATH)
+    kun_dep_verify_version_record("cJSON"
+        "${FLOWENGINE_BUILD}/kun_cjson_source.txt"
+        "${_CJSON_REAL}" "${_CJSON_VERSION}")
 endif()
 
 # ── 编译选项 ──────────────────────────────────────────────────
@@ -603,9 +635,24 @@ endif()
 # without downloading) — so a machine WITH libeigen3-dev installed still fell
 # back to "no Eigen". Now we probe all four sources.
 set(_EIGEN_INC "")
+set(KUN_EIGEN_SOURCE_DIR "" CACHE PATH
+    "Explicit Eigen source tree (must contain Eigen/Core); empty = auto-detect")
+if(KUN_EIGEN_SOURCE_DIR)
+    get_filename_component(KUN_EIGEN_SOURCE_DIR "${KUN_EIGEN_SOURCE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    if(NOT EXISTS "${KUN_EIGEN_SOURCE_DIR}/Eigen/Core")
+        message(FATAL_ERROR
+            "KUN_EIGEN_SOURCE_DIR='${KUN_EIGEN_SOURCE_DIR}' does not "
+            "contain Eigen/Core. Clear it to auto-detect: "
+            "-DKUN_EIGEN_SOURCE_DIR= (empty) or delete CMakeCache.txt.")
+    endif()
+    set(_EIGEN_INC "${KUN_EIGEN_SOURCE_DIR}")
+    message(STATUS "Eigen found (explicit KUN_EIGEN_SOURCE_DIR): ${_EIGEN_INC}")
+endif()
+if(NOT _EIGEN_INC)
 find_package(Eigen3 3.3 QUIET NO_MODULE)
 if(Eigen3_FOUND AND Eigen3_INCLUDE_DIRS)
-    set(_EIGEN_INC "${Eigen3_INCLUDE_DIRS}")
+    list(GET Eigen3_INCLUDE_DIRS 0 _EIGEN_INC)
     message(STATUS "Eigen found (system, find_package): ${_EIGEN_INC}")
 elseif(EXISTS "${FLOWENGINE_BUILD}/_deps/eigen-src/Eigen/Core")
     set(_EIGEN_INC "${FLOWENGINE_BUILD}/_deps/eigen-src")
@@ -619,7 +666,19 @@ elseif(EXISTS "/usr/include/eigen3/Eigen/Core")
 elseif(EXISTS "/usr/local/include/eigen3/Eigen/Core")
     set(_EIGEN_INC "/usr/local/include/eigen3")
     message(STATUS "Eigen found (system /usr/local/include/eigen3): ${_EIGEN_INC}")
+endif()
+endif()
+if(_EIGEN_INC)
+    kun_dep_parse_eigen_version("${_EIGEN_INC}" _EIGEN_VERSION)
+    kun_dep_check_version("Eigen" "${_EIGEN_VERSION}"
+        "${KUN_EIGEN_PINNED_VERSION}" "plugin selection")
+    get_filename_component(_EIGEN_REAL "${_EIGEN_INC}" REALPATH)
+    kun_dep_verify_version_record("Eigen"
+        "${FLOWENGINE_BUILD}/kun_eigen_source.txt"
+        "${_EIGEN_REAL}" "${_EIGEN_VERSION}")
 elseif(FLOWENGINE_ALLOW_NO_EIGEN)
+    kun_dep_verify_version_record("Eigen"
+        "${FLOWENGINE_BUILD}/kun_eigen_source.txt" "" "none")
     message(WARNING
         "Eigen NOT found but FLOWENGINE_ALLOW_NO_EIGEN=ON — planning_node builds "
         "in fallback mode (lane-keep-only; ego will never change lanes). "
