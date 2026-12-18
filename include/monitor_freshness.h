@@ -78,4 +78,19 @@
 /** health 面最近错误窗口：窗口内有错误报 HEALTH_ERROR。 */
 #define MONITOR_HEALTH_ERROR_WINDOW_SEC        5
 
+/** exec 类路由（modelctl/opsctl/incident trace fork+exec Python）
+ *  生命周期上界（R3）：子进程超过此秒数未退出即整组 SIGKILL
+ *  并回 504，不许挂死脚本永久占 handler 线程+fd。30s 覆盖
+ *  opsctl 内部 bag_info 的 20s 子超时；env
+ *  FLOWMOND_EXEC_TIMEOUT_SEC 可覆盖（钳 1..120，测试用）。 */
+#define MONITOR_EXEC_TIMEOUT_SEC               30
+
+/** exec 并发上限：超限回 503，不排队。防重复请求 fork 耗尽。 */
+#define MONITOR_EXEC_MAX_CONCURRENT            4
+
+/** exec 输出上限：超过显式回 502，不静默截断后回 200 冒充
+ *  完整 JSON。incident trace 摘要体量大，单独放宽。 */
+#define MONITOR_EXEC_MAX_OUTPUT_BYTES          (256 * 1024)
+#define MONITOR_INCIDENT_MAX_OUTPUT_BYTES      (4 * 1024 * 1024)
+
 #endif /* MONITOR_FRESHNESS_H */

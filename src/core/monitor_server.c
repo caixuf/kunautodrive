@@ -37,6 +37,9 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/wait.h>
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 static pthread_mutex_t g_route_demo_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_route_demo_pid = 0;
@@ -121,6 +124,8 @@ struct MonitorServer {
     bool              control_token_invalid;/**< env token 超长：显式 fail-closed，
                                               *  不静默截断成另一个 token */
     bool              bind_is_loopback;     /**< 默认防线：只绑 loopback */
+    double            exec_timeout_sec;     /**< exec 子进程上界（单源表） */
+    volatile int      exec_inflight;        /**< exec 并发计数（atomic） */
     pthread_mutex_t   freshness_mutex;
 };
 
@@ -188,19 +193,21 @@ static ReadinessDetail readiness_snapshot(MonitorServer* ms) {
     d.reason = "no_dashboard";
     if (!ms) return d;
     pthread_mutex_lock(&ms->freshness_mutex);
-    uint64_t last = ms->last_dashboard_data_us;
     d.ipc_degraded = ms->ipc_degraded;
     pthread_mutex_unlock(&ms->freshness_mutex);
+    /* age 锚点与 degrade 三字段同锁同帧读（cached 域），不跨锁
+     * 撕裂出「新锚点配旧 degrade」的单拍误判（R3）。 */
+    pthread_mutex_lock(&ms->cached_mutex);
+    uint64_t last = ms->cached_json ? ms->cached_json_time_us : 0;
+    d.degrade_level = ms->last_degrade_level;
+    d.degrade_timed_out = ms->last_degrade_timed_out;
+    d.degrade_node_count = ms->last_degrade_node_count;
+    pthread_mutex_unlock(&ms->cached_mutex);
     if (last) {
         uint64_t now = clock_now_monotonic_wall_us();
         d.dashboard_age_sec = now > last
             ? (double)(now - last) / 1000000.0 : 0.0;
     }
-    pthread_mutex_lock(&ms->cached_mutex);
-    d.degrade_level = ms->last_degrade_level;
-    d.degrade_timed_out = ms->last_degrade_timed_out;
-    d.degrade_node_count = ms->last_degrade_node_count;
-    pthread_mutex_unlock(&ms->cached_mutex);
     d.dashboard_ready = d.dashboard_age_sec <= ms->dashboard_stale_sec;
     if (!d.dashboard_ready) {
         d.reason = last ? "dashboard_stale" : "no_dashboard";
@@ -208,6 +215,14 @@ static ReadinessDetail readiness_snapshot(MonitorServer* ms) {
         d.reason = "degrade_active";
     } else if (d.degrade_timed_out > 0) {
         d.reason = "nodes_timed_out";
+    } else if (d.degrade_level < 0 || d.degrade_timed_out < 0 ||
+               d.degrade_node_count <= 0) {
+        /* degrade 未知 fail-closed（R3）：快照不带 degrade、只带
+         * 部分字段、或 supervisor 表为空（node_count==0，无任何
+         * 节点证据）都不许 ready——省略字段不能换 ready。仓内
+         * 生产者 monitor_node 恒带完整三字段，无兼容代价；
+         * bag_demo 回放无 degrade，如实 not_ready。 */
+        d.reason = "degrade_unknown";
     } else {
         d.ready = true;
         d.reason = "ok";
@@ -935,6 +950,145 @@ static void resolve_tools_script_path(MonitorServer* ms, const char* script_name
     snprintf(out, out_sz, "tools/%s", script_name);
 }
 
+
+/* ── exec 生命周期（R3）：超时整组杀、并发上限、输出上限 ──
+ * 此前 read/waitpid 无截止：python 挂死即 handler 线程+fd 永久
+ * 占用，重复请求可耗尽；8KB 输出静默截断仍回 200。现口径：
+ *   - 并发 MONITOR_EXEC_MAX_CONCURRENT，超限 503 不排队；
+ *   - 子进程 setsid 自成进程组，超时/超限 kill(-pid) 整组
+ *     SIGKILL（连 python 拉起的子进程一起收），回 504/502；
+ *   - 输出动态增长到上限，超限显式 502，不截断冒充完整；
+ *   - 子进程非零退出但有输出时仍回 200 带原文（modelctl 以
+ *     JSON 报业务错误、退出码非零，前端按 body 判，口径不变）；
+ *     无输出回 500 并带退出状态。 */
+#ifndef _WIN32
+typedef struct {
+    char*  buf;
+    size_t len;
+    bool   timed_out;
+    bool   too_large;
+    int    status;      /**< waitpid status，-1=未回收到 */
+} ExecCollect;
+
+static bool exec_acquire(MonitorServer* ms) {
+    int cur = __atomic_add_fetch(&ms->exec_inflight, 1, __ATOMIC_SEQ_CST);
+    if (cur > MONITOR_EXEC_MAX_CONCURRENT) {
+        __atomic_sub_fetch(&ms->exec_inflight, 1, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    return true;
+}
+
+static void exec_release(MonitorServer* ms) {
+    __atomic_sub_fetch(&ms->exec_inflight, 1, __ATOMIC_SEQ_CST);
+}
+
+static void exec_kill_group(pid_t pid) {
+    /* setsid 竞态：组还没建好时 kill(-pid) 失败，退回杀单进程。 */
+    if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
+}
+
+/* 读 stdout 到 EOF/超时/超限，并回收子进程。out_fd 归本函数关。 */
+static void exec_collect(pid_t pid, int out_fd, double timeout_sec,
+                         size_t max_bytes, ExecCollect* res) {
+    memset(res, 0, sizeof(*res));
+    res->status = -1;
+    size_t cap = 8192;
+    res->buf = (char*)malloc(cap);
+    if (!res->buf) {
+        exec_kill_group(pid);
+        close(out_fd);
+        while (waitpid(pid, &res->status, 0) < 0 && errno == EINTR) {}
+        return;
+    }
+    uint64_t deadline = clock_now_monotonic_wall_us() +
+                        (uint64_t)(timeout_sec * 1000000.0);
+    bool eof = false, reaped = false;
+    while (!eof || !reaped) {
+        uint64_t now = clock_now_monotonic_wall_us();
+        if (now >= deadline) { res->timed_out = true; break; }
+        int slice_ms = (int)((deadline - now) / 1000);
+        if (slice_ms > 50) slice_ms = 50;
+        if (!eof) {
+            struct pollfd pfd = { .fd = out_fd, .events = POLLIN };
+            int pr = poll(&pfd, 1, slice_ms);
+            if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+                if (res->len + 4096 + 1 > cap) {
+                    size_t want = cap * 2;
+                    if (want > max_bytes + 4096 + 1)
+                        want = max_bytes + 4096 + 1;
+                    char* grown = (char*)realloc(res->buf, want);
+                    if (!grown) { res->too_large = true; break; }
+                    res->buf = grown;
+                    cap = want;
+                }
+                ssize_t n = read(out_fd, res->buf + res->len,
+                                 cap - 1 - res->len);
+                if (n > 0) {
+                    res->len += (size_t)n;
+                    if (res->len > max_bytes) {
+                        res->too_large = true;
+                        break;
+                    }
+                } else if (n == 0) {
+                    eof = true;
+                } else if (errno != EINTR && errno != EAGAIN) {
+                    eof = true;
+                }
+            } else if (pr < 0 && errno != EINTR) {
+                eof = true;
+            }
+        } else {
+            usleep(10000);
+        }
+        if (!reaped) {
+            pid_t w = waitpid(pid, &res->status, WNOHANG);
+            if (w == pid) reaped = true;
+            else if (w < 0 && errno == ECHILD) reaped = true;
+        }
+        /* 子进程已退出且管道已空：poll 会给 HUP，eof 随之置位；
+         * 孙进程若持有 stdout 不放，靠 deadline 兜底整组杀。 */
+    }
+    if (res->timed_out || res->too_large) {
+        exec_kill_group(pid);
+        if (!reaped) {
+            /* SIGKILL 后回收必达；仍给 2s 上界防 D 状态进程
+             * 把 handler 再挂死（超时后 status=-1 如实）。 */
+            uint64_t reap_deadline = clock_now_monotonic_wall_us() +
+                                     2000000ULL;
+            while (clock_now_monotonic_wall_us() < reap_deadline) {
+                pid_t w = waitpid(pid, &res->status, WNOHANG);
+                if (w == pid || (w < 0 && errno == ECHILD)) break;
+                usleep(10000);
+            }
+        }
+    }
+    close(out_fd);
+    res->buf[res->len] = '\0';
+}
+
+static void exec_send_result(int fd, MonitorServer* ms, ExecCollect* res) {
+    char body[256];
+    if (res->timed_out) {
+        snprintf(body, sizeof(body),
+                 "{\"ok\":false,\"error\":\"exec timeout\","
+                 "\"timeout_sec\":%.0f}", ms->exec_timeout_sec);
+        send_response(fd, "504 Gateway Timeout", "application/json", body);
+    } else if (res->too_large) {
+        send_response(fd, "502 Bad Gateway", "application/json",
+                      "{\"ok\":false,\"error\":\"exec output too large\"}");
+    } else if (res->len > 0) {
+        send_response(fd, "200 OK", "application/json", res->buf);
+    } else {
+        snprintf(body, sizeof(body),
+                 "{\"ok\":false,\"error\":\"no output\","
+                 "\"exit_status\":%d}", res->status);
+        send_response(fd, "500 Internal Server Error",
+                      "application/json", body);
+    }
+}
+#endif /* !_WIN32 */
+
 static void exec_python_tool(int fd, const char* script_name, const char* cmd,
                              const char* json_body, MonitorServer* ms) {
 #if defined(_WIN32)
@@ -943,14 +1097,21 @@ static void exec_python_tool(int fd, const char* script_name, const char* cmd,
                   "{\"ok\":false,\"error\":\"python tool bridge is not available on native Windows\"}");
     close(fd);
 #else
-    int stdin_pipe[2];
-    int stdout_pipe[2];
-
+    if (!exec_acquire(ms)) {
+        send_response(fd, "503 Service Unavailable", "application/json",
+                      "{\"ok\":false,\"error\":\"exec busy\"}");
+        close(fd);
+        return;
+    }
+    int stdin_pipe[2] = {-1, -1};
+    int stdout_pipe[2] = {-1, -1};
     if (pipe(stdin_pipe) == -1 || pipe(stdout_pipe) == -1) {
         if (stdin_pipe[0] >= 0) { close(stdin_pipe[0]); close(stdin_pipe[1]); }
+        if (stdout_pipe[0] >= 0) { close(stdout_pipe[0]); close(stdout_pipe[1]); }
         send_response(fd, "500 Internal Server Error", "application/json",
                       "{\"ok\":false,\"error\":\"pipe failed\"}");
         close(fd);
+        exec_release(ms);
         return;
     }
 
@@ -961,10 +1122,12 @@ static void exec_python_tool(int fd, const char* script_name, const char* cmd,
         send_response(fd, "500 Internal Server Error", "application/json",
                       "{\"ok\":false,\"error\":\"fork failed\"}");
         close(fd);
+        exec_release(ms);
         return;
     }
 
     if (pid == 0) {
+        setsid();  /* 自成进程组：超时整组回收，不留孙进程 */
         close(stdin_pipe[1]);
         close(stdout_pipe[0]);
         dup2(stdin_pipe[0], STDIN_FILENO);
@@ -983,32 +1146,27 @@ static void exec_python_tool(int fd, const char* script_name, const char* cmd,
     close(stdin_pipe[0]);
     close(stdout_pipe[1]);
 
+    /* body 上限 16KB（调用方 read_post_body 钳制）小于 pipe
+     * 容量，子进程不读也不会堵满；仍循环写防 partial/EINTR。 */
     if (json_body) {
-        size_t len = strlen(json_body);
-        ssize_t w = write(stdin_pipe[1], json_body, len);
-        (void)w;
+        const char* p = json_body;
+        size_t left = strlen(json_body);
+        while (left > 0) {
+            ssize_t w = write(stdin_pipe[1], p, left);
+            if (w > 0) { p += w; left -= (size_t)w; }
+            else if (w < 0 && errno == EINTR) continue;
+            else break;  /* EPIPE：子进程已死，collect 面报无输出 */
+        }
     }
     close(stdin_pipe[1]);
 
-    char result[8192];
-    size_t total = 0;
-    ssize_t nread;
-    while (total < sizeof(result) - 1 &&
-           (nread = read(stdout_pipe[0], result + total,
-                         sizeof(result) - 1 - total)) > 0) {
-        total += (size_t)nread;
-    }
-    result[total] = '\0';
-    close(stdout_pipe[0]);
-    waitpid(pid, NULL, 0);
-
-    if (total > 0) {
-        send_response(fd, "200 OK", "application/json", result);
-    } else {
-        send_response(fd, "500 Internal Server Error", "application/json",
-                      "{\"ok\":false,\"error\":\"no output\"}");
-    }
+    ExecCollect res;
+    exec_collect(pid, stdout_pipe[0], ms->exec_timeout_sec,
+                 MONITOR_EXEC_MAX_OUTPUT_BYTES, &res);
+    exec_send_result(fd, ms, &res);
+    free(res.buf);
     close(fd);
+    exec_release(ms);
 #endif
 }
 
@@ -1037,11 +1195,18 @@ static void exec_incident_trace(int fd, const char* topology_file, MonitorServer
                   "{\"ok\":false,\"error\":\"incident trace is not available on Windows\"}");
     close(fd);
 #else
-    int stdout_pipe[2];
+    if (!exec_acquire(ms)) {
+        send_response(fd, "503 Service Unavailable", "application/json",
+                      "{\"ok\":false,\"error\":\"exec busy\"}");
+        close(fd);
+        return;
+    }
+    int stdout_pipe[2] = {-1, -1};
     if (pipe(stdout_pipe) == -1) {
         send_response(fd, "500 Internal Server Error", "application/json",
                       "{\"ok\":false,\"error\":\"pipe failed\"}");
         close(fd);
+        exec_release(ms);
         return;
     }
 
@@ -1051,10 +1216,12 @@ static void exec_incident_trace(int fd, const char* topology_file, MonitorServer
         send_response(fd, "500 Internal Server Error", "application/json",
                       "{\"ok\":false,\"error\":\"fork failed\"}");
         close(fd);
+        exec_release(ms);
         return;
     }
 
     if (pid == 0) {
+        setsid();
         close(stdout_pipe[0]);
         dup2(stdout_pipe[1], STDOUT_FILENO);
         close(stdout_pipe[1]);
@@ -1069,48 +1236,24 @@ static void exec_incident_trace(int fd, const char* topology_file, MonitorServer
 
     close(stdout_pipe[1]);
 
-    size_t cap = 65536;
-    size_t total = 0;
-    char* result = (char*)malloc(cap);
-    if (!result) {
-        close(stdout_pipe[0]);
-        waitpid(pid, NULL, 0);
-        send_response(fd, "500 Internal Server Error", "application/json",
-                      "{\"ok\":false,\"error\":\"out of memory\"}");
-        close(fd);
-        return;
-    }
-
-    ssize_t nread;
-    while ((nread = read(stdout_pipe[0], result + total, cap - 1 - total)) > 0) {
-        total += (size_t)nread;
-        if (total + 1024 >= cap) {
-            cap *= 2;
-            char* tmp = (char*)realloc(result, cap);
-            if (!tmp) break;
-            result = tmp;
-        }
-    }
-    result[total] = '\0';
-    close(stdout_pipe[0]);
-    waitpid(pid, NULL, 0);
-
-    if (total > 0 && result[0] == '{') {
-        send_response(fd, "200 OK", "application/json", result);
-    } else if (total > 0) {
+    ExecCollect res;
+    exec_collect(pid, stdout_pipe[0], ms->exec_timeout_sec,
+                 MONITOR_INCIDENT_MAX_OUTPUT_BYTES, &res);
+    if (res.timed_out || res.too_large || res.len == 0 ||
+        res.buf[0] == '{') {
+        exec_send_result(fd, ms, &res);
+    } else {
         cJSON* wrap = cJSON_CreateObject();
         cJSON_AddBoolToObject(wrap, "ok", false);
-        cJSON_AddStringToObject(wrap, "raw_output", result);
+        cJSON_AddStringToObject(wrap, "raw_output", res.buf);
         char* wrap_s = cJSON_PrintUnformatted(wrap);
         send_response(fd, "200 OK", "application/json", wrap_s ? wrap_s : "{\"ok\":false}");
         if (wrap_s) free(wrap_s);
         cJSON_Delete(wrap);
-    } else {
-        send_response(fd, "500 Internal Server Error", "application/json",
-                      "{\"ok\":false,\"error\":\"no output from trace_incident\"}");
     }
-    free(result);
+    free(res.buf);
     close(fd);
+    exec_release(ms);
 #endif
 }
 
@@ -1154,7 +1297,15 @@ static bool header_value(const char* req, const char* name,
             while (*v == ' ' || *v == '\t') v++;
             const char* e = strstr(v, "\r\n");
             size_t len = e ? (size_t)(e - v) : strlen(v);
-            if (len >= out_sz) len = out_sz - 1;
+            while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t'))
+                len--;  /* 去尾随 OWS */
+            if (len >= out_sz) {
+                /* 超长不静默截断成另一个值（截断前缀可能恰好
+                 * 冒充 loopback Host/Origin）：回空值，调用方
+                 * 按不合法处理（Host/Origin/token 均 fail-closed）。 */
+                out[0] = '\0';
+                return true;
+            }
             memcpy(out, v, len);
             out[len] = '\0';
             return true;
@@ -1163,22 +1314,80 @@ static bool header_value(const char* req, const char* name,
     return false;
 }
 
-/* Origin 是否 loopback 源：http(s)://127.x|localhost|[::1][:port] */
-static bool origin_is_loopback(const char* origin) {
-    const char* host = strstr(origin, "://");
-    if (!host) return false;
-    host += 3;
-    if (strncmp(host, "127.", 4) == 0) {
-        /* 127. 后必须是纯数字点分且以 : / 或结尾终止，
-         * 防 127.evil.com 这类域名冒充 loopback。 */
-        const char* q = host + 4;
-        while ((*q >= '0' && *q <= '9') || *q == '.') q++;
-        return *q == '\0' || *q == ':' || *q == '/';
+/* 同名头出现次数（只数头区）。重复 Host 按 HTTP 规范拒收：
+ * 首胜会让前置代理与本服务对 Host 理解不一致（走私面，R3）。 */
+static int header_count(const char* req, const char* name) {
+    size_t nlen = strlen(name);
+    int count = 0;
+    const char* p = req;
+    while ((p = strstr(p, "\r\n")) != NULL) {
+        p += 2;
+        if (p[0] == '\r' || p[0] == '\0') break;
+        if (strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') count++;
     }
-    if (strncmp(host, "localhost", 9) == 0 &&
-        (host[9] == '\0' || host[9] == ':' || host[9] == '/')) return true;
-    if (strncmp(host, "[::1]", 5) == 0) return true;
-    return false;
+    return count;
+}
+
+/* 严格点分四段 IPv4：每段 1-3 位纯数字、值 <=255、无前导
+ * 空段。Host 与 Origin 共用同一解析（R3：此前 Origin 只查
+ * 127. 前缀后数字点，127.999.999.999 也被判 loopback）。 */
+static bool parse_ipv4_strict(const char* s, size_t len, int* first_out) {
+    size_t i = 0;
+    for (int part = 0; part < 4; part++) {
+        if (i >= len || s[i] < '0' || s[i] > '9') return false;
+        int val = 0, digits = 0;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            val = val * 10 + (s[i] - '0');
+            if (++digits > 3 || val > 255) return false;
+            i++;
+        }
+        if (part == 0 && first_out) *first_out = val;
+        if (part < 3) {
+            if (i >= len || s[i] != '.') return false;
+            i++;
+        }
+    }
+    return i == len;
+}
+
+/* 可选 :port 校验：p 指向 ':' 或串尾。port 须 1-5 位数字、
+ * 1..65535，其后只许串尾（allow_slash 时许单个 '/' 收尾）。 */
+static bool port_suffix_ok(const char* p, bool allow_slash) {
+    if (*p == '\0') return true;
+    if (allow_slash && strcmp(p, "/") == 0) return true;
+    if (*p != ':') return false;
+    p++;
+    if (!*p) return false;
+    long val = 0;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10 + (*p - '0');
+        if (++digits > 5 || val > 65535) return false;
+        p++;
+    }
+    if (digits == 0 || val == 0) return false;
+    if (*p == '\0') return true;
+    return allow_slash && strcmp(p, "/") == 0;
+}
+
+/* Origin 是否 loopback 源：http(s)://127.0.0.0/8|localhost|
+ * [::1]，可选合法 :port，其后只许串尾或单个 '/'。与 Host
+ * 同一严格解析：127.999.999.999、[::1]evil.example、
+ * 127.evil.com、带 userinfo/路径的形态一律不算 loopback。 */
+static bool origin_is_loopback(const char* origin) {
+    const char* host = NULL;
+    if (strncmp(origin, "http://", 7) == 0) host = origin + 7;
+    else if (strncmp(origin, "https://", 8) == 0) host = origin + 8;
+    else return false;
+    if (strncmp(host, "[::1]", 5) == 0)
+        return port_suffix_ok(host + 5, true);
+    if (strncasecmp(host, "localhost", 9) == 0)
+        return port_suffix_ok(host + 9, true);
+    /* IPv4 主机部分到 ':'/'/'/串尾为止，整体严格点分且首段 127 */
+    size_t hlen = strcspn(host, ":/");
+    int first = -1;
+    return parse_ipv4_strict(host, hlen, &first) && first == 127 &&
+           port_suffix_ok(host + hlen, true);
 }
 
 static bool const_time_eq(const char* a, const char* b) {
@@ -1213,47 +1422,39 @@ static bool guard_403(int fd, const char* error) {
 }
 
 /* Host 是否在 allowlist：localhost / 127.0.0.0/8 / [::1] /
- * bind 地址本身（可带 :port）。通配 bind 放行（见上注释）。 */
+ * bind 地址本身（可带合法 :port）。通配 bind 放行（见上注释）。
+ * port 须纯数字 1..65535，[::1] 后只许 :port 或串尾——
+ * [::1]evil、localhost:abc 这类形态不放行。 */
 static bool host_is_allowed(MonitorServer* ms, const char* host_hdr) {
     if (!host_hdr || !host_hdr[0]) return false;
     if (strcmp(ms->bind_addr, "0.0.0.0") == 0 ||
         strcmp(ms->bind_addr, "::") == 0) return true;
     char host[256];
     snprintf(host, sizeof(host), "%s", host_hdr);
-    /* 去掉 :port（[::1]:8800 / localhost:8800 形态） */
     if (host[0] == '[') {
         char* close_b = strchr(host, ']');
         if (!close_b) return false;
-        if (close_b[1] == ':') close_b[1] = '\0';
-        else if (close_b[1] != '\0') return false;
-    } else {
-        char* colon = strrchr(host, ':');
-        if (colon && strchr(host, ':') == colon) *colon = '\0';
+        if (!port_suffix_ok(close_b + 1, false)) return false;
+        close_b[1] = '\0';
+        return strcmp(host, "[::1]") == 0;
+    }
+    /* 去掉 :port：只许单个冒号且 port 合法；多冒号只认裸 ::1 */
+    char* colon = strchr(host, ':');
+    if (colon) {
+        if (strchr(colon + 1, ':') != NULL)
+            return strcmp(host, "::1") == 0;
+        if (!port_suffix_ok(colon, false)) return false;
+        *colon = '\0';
     }
     size_t hlen = strlen(host);
-    if (hlen > 1 && host[hlen - 1] == '.') host[hlen - 1] = '\0';
+    if (hlen > 1 && host[hlen - 1] == '.' &&
+        strncasecmp(host, "localhost", 9) == 0)
+        host[hlen - 1] = '\0';  /* localhost. 根点形态 */
     if (strcasecmp(host, "localhost") == 0) return true;
-    if (strcmp(host, "[::1]") == 0 || strcmp(host, "::1") == 0) return true;
+    if (strcmp(host, "::1") == 0) return true;
     if (strcasecmp(host, ms->bind_addr) == 0) return true;
-    if (strncmp(host, "127.", 4) == 0) {
-        /* 严格点分四段纯数字，防 127.evil.com 冒充 */
-        int parts = 0;
-        const char* q = host;
-        while (*q) {
-            if (*q < '0' || *q > '9') return false;
-            int val = 0, digits = 0;
-            while (*q >= '0' && *q <= '9') {
-                val = val * 10 + (*q - '0');
-                if (++digits > 3 || val > 255) return false;
-                q++;
-            }
-            parts++;
-            if (*q == '.') { q++; if (!*q) return false; }
-            else if (*q) return false;
-        }
-        return parts == 4;
-    }
-    return false;
+    int first = -1;
+    return parse_ipv4_strict(host, strlen(host), &first) && first == 127;
 }
 
 /* exec 类 GET：无 body 但会 fork+exec Python，有副作用与
@@ -1274,9 +1475,13 @@ static bool token_ok(MonitorServer* ms, const char* req) {
 static bool request_guard(int fd, MonitorServer* ms, const char* req,
                           const char* method, const char* path) {
     char host[256];
-    if (!header_value(req, "Host", host, sizeof(host)) ||
+    if (header_count(req, "Host") != 1 ||
+        !header_value(req, "Host", host, sizeof(host)) ||
         !host_is_allowed(ms, host)) {
         return guard_403(fd, "host not allowed");
+    }
+    if (header_count(req, "Origin") > 1) {
+        return guard_403(fd, "duplicate origin");
     }
     bool is_post = strcmp(method, "POST") == 0;
     bool is_get = strcmp(method, "GET") == 0;
@@ -2000,7 +2205,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             ? "invalid-token-config"
             : ms->control_token[0] ? "token"
             : ms->bind_is_loopback ? "loopback-only" : "disabled";
-        char body[1280];
+        char body[1408];
         snprintf(body, sizeof(body),
             "{\"status\":\"%s\",\"liveness\":\"ok\","
             "\"readiness\":\"%s\",\"readiness_reason\":\"%s\","
@@ -2011,6 +2216,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             "\"thresholds\":{\"dashboard_stale_sec\":%.1f,"
             "\"remote_stats_stale_sec\":%.1f,"
             "\"producer_future_skew_sec\":%d,"
+            "\"exec_timeout_sec\":%.0f,"
             "\"health_stale_sec\":%d},"
             "\"rejected_payloads\":%lu,"
             "\"dashboard_rejected_schema\":%lu,"
@@ -2025,7 +2231,8 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             rd.degrade_level, rd.degrade_timed_out, rd.degrade_node_count,
             rd.ipc_degraded ? "true" : "false", control_auth,
             ms->dashboard_stale_sec, ms->remote_stale_sec,
-            MONITOR_PRODUCER_FUTURE_SKEW_SEC, MONITOR_HEALTH_STALE_SEC,
+            MONITOR_PRODUCER_FUTURE_SKEW_SEC, ms->exec_timeout_sec,
+            MONITOR_HEALTH_STALE_SEC,
             (unsigned long)rejected_total(&fst),
             (unsigned long)fst.dashboard_rejected_schema,
             (unsigned long)fst.dashboard_rejected_stale_producer,
@@ -2620,6 +2827,8 @@ MonitorServer* monitor_server_create(MessageBus* bus, DiscoveryManager* discover
         "FLOWMOND_DASHBOARD_STALE_SEC", MONITOR_DASHBOARD_STALE_SEC, 1, 60);
     ms->remote_stale_sec = env_sec_clamped(
         "FLOWMOND_REMOTE_STATS_STALE_SEC", MONITOR_REMOTE_STATS_STALE_SEC, 1, 300);
+    ms->exec_timeout_sec = env_sec_clamped(
+        "FLOWMOND_EXEC_TIMEOUT_SEC", MONITOR_EXEC_TIMEOUT_SEC, 1, 120);
     {
         const char* tok = getenv("FLOWMOND_CONTROL_TOKEN");
         if (tok && tok[0]) {
@@ -2891,7 +3100,8 @@ static bool dashboard_schema_ok(cJSON* root, const char** self_out,
     if (json_object_has_duplicate_keys(metrics)) return false;
     /* degrade 快照供 readiness：带了就必须形状合法（level/
      * timed_out_count/node_count 为非负整数），畸形 degrade
-     * 不许让 readiness 读到垃圾；没带则未知（-1）明示。 */
+     * 不许让 readiness 读到垃圾；没带/残缺则未知（-1），
+     * readiness 按 degrade_unknown fail-closed（R3）。 */
     cJSON* degrade = cJSON_GetObjectItemCaseSensitive(metrics, "degrade");
     if (degrade) {
         if (!cJSON_IsObject(degrade) ||

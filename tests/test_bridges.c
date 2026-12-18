@@ -1121,9 +1121,12 @@ static void test_monitor_freshness_wall_clock(void) {
 
 
 static void make_dashboard_json(char* buf, size_t sz, double ts_offset_sec) {
+    /* R3：readiness 要求 degrade 三字段齐全且 node_count>0，
+     * 标准新鲜帧带完整 degrade；未知形态在 R3 负例单独测。 */
     snprintf(buf, sz,
              "{\"self\":\"flow_launcher\",\"timestamp\":%.3f,"
-             "\"nodes\":[],\"metrics\":{}}",
+             "\"nodes\":[],\"metrics\":{\"degrade\":{\"level\":0,"
+             "\"timed_out_count\":0,\"node_count\":1}}}",
              (double)clock_now_realtime_us() / 1000000.0 + ts_offset_sec);
 }
 
@@ -1283,7 +1286,9 @@ static void test_monitor_r2_dashboard_negative(void) {
     ASSERT(monitor_server_is_ready(ms, NULL), "not ready after real frame");
 
     /* 异 self 旧帧不得盖新帧把 age 拉回去 */
-    make_dashboard_json_self(json, sizeof(json), "other", -10.0, "{}");
+    make_dashboard_json_self(json, sizeof(json), "other", -10.0,
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1}}");
     monitor_server_inject_dashboard_json(ms, json, strlen(json));
     monitor_server_get_freshness_stats(ms, &st);
     ASSERT(st.dashboard_accepted == 2, "cross-self old frame accepted");
@@ -1404,6 +1409,52 @@ static void test_monitor_r2_remote_negative(void) {
     PASS();
 }
 
+/* ⑦ R3 负例：degrade 未知 fail-closed——不带 degrade / 字段
+ * 残缺 / node_count==0 的新鲜帧都不许 ready，完整帧才 ready。
+ * 全部走真实 inject 入口。 */
+static void test_monitor_r3_degrade_unknown(void) {
+    TEST("monitor R3: degrade unknown is not ready");
+    MessageBus* bus = message_bus_create("t_monitor_r3");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18998, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[640];
+    MonitorFreshnessStats st;
+
+    /* 不带 degrade：帧接受（dashboard 新鲜）但不 ready */
+    make_dashboard_json_self(json, sizeof(json), "flow_launcher", -3.0, "{}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready without degrade snapshot");
+    /* 字段残缺：只有 level */
+    make_dashboard_json_self(json, sizeof(json), "flow_launcher", -2.0,
+        "{\"degrade\":{\"level\":0}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready with partial degrade fields");
+    /* 三字段齐全但 node_count==0：无节点证据 */
+    make_dashboard_json_self(json, sizeof(json), "flow_launcher", -1.0,
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":0}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready with node_count=0");
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 3,
+           "unknown-degrade frames should be accepted, not dropped: %lu",
+           (unsigned long)st.dashboard_accepted);
+    /* 完整健康帧才 ready */
+    make_dashboard_json_self(json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":2}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "not ready after complete healthy degrade");
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* main                                                        */
 /* ══════════════════════════════════════════════════════════ */
@@ -1455,6 +1506,7 @@ int main(void) {
     test_monitor_readiness_flip_and_remote_expiry();
     test_monitor_r2_dashboard_negative();
     test_monitor_r2_remote_negative();
+    test_monitor_r3_degrade_unknown();
 
     printf("\n╔════════════════════════════════╗\n");
     printf("║  Tests: %3d passed, %3d failed  ║\n", g_passed, g_failed);

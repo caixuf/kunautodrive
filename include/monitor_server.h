@@ -96,9 +96,11 @@ void monitor_server_get_freshness_stats(MonitorServer* ms,
 /**
  * Readiness 判定（与 liveness 分开）：dashboard 快照新鲜
  * （生产时刻年龄 <= 生效 stale 阈值）且快照自报的节点健康
- * 无降级（metrics.degrade.level==0 且 timed_out_count==0；
- * 快照未带 degrade 时该项未知、只按新鲜度判，health 面以
- * degrade_level=-1 明示未知）。monitor_node 活着持续发帧但
+ * 无降级（metrics.degrade.level==0 且 timed_out_count==0 且
+ * node_count>0 三字段齐全；快照未带 degrade / 字段残缺 /
+ * node_count==0 一律 degrade_unknown、fail-closed 不 ready，
+ * health 面以 degrade_level=-1 等明示未知——生产者省略字段
+ * 不许拿到 ready，R3）。monitor_node 活着持续发帧但
  * 节点全死/降级时 not ready——ready 证明的是「数据新鲜且
  * 节点健康」，不只是生产者活着。ipc_degraded 单独暴露、
  * 拉低 status，但不单独否决 readiness（文件桥新鲜数据时

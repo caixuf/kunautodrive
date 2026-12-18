@@ -46,6 +46,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -275,6 +276,8 @@ def _check_large_snapshot_no_truncation(port: int, topo_file: Path, failures: li
         "timestamp": time.time(),  # 生产者时刻，旧时间戳会被拒收
         "nodes": [],
         "metrics": {
+            # R3: readiness 要求 degrade 三字段齐全且 node_count>0
+            "degrade": {"level": 0, "timed_out_count": 0, "node_count": 1},
             "scene": {
                 "predictions": [
                     {"id": i, "pts": [{"x": float(i), "y": -1.75, "z": 0.0}]}
@@ -489,6 +492,38 @@ def main() -> int:
                       b"Connection: close\r\n\r\n")
             if code != 403:
                 failures.append(f"跨站 Origin exec GET ops/status 未被 403: {code}")
+            # 0.7) ⑦ R3 防线负例：重复 Host 拒收、畸形 Origin
+            # 不判 loopback（127.999.../[::1]evil 两形态亲跑实锤过）。
+            for dup_host in (
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Host: evil.example\r\nConnection: close\r\n\r\n",
+                b"GET /api/health HTTP/1.1\r\nHost: evil.example\r\n"
+                b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            ):
+                code, _ = _raw_status_line(port, dup_host)
+                if code != 403:
+                    failures.append(f"重复 Host 未被 403: {code}")
+            for bad_origin in (b"http://127.999.999.999",
+                               b"http://[::1]evil.example",
+                               b"http://127.0.0.1:99999"):
+                code, _ = _raw_status_line(
+                    port, b"POST /api/sim/run HTTP/1.1\r\n"
+                          b"Host: 127.0.0.1\r\nOrigin: " + bad_origin +
+                          b"\r\nContent-Type: application/json\r\n"
+                          b"Content-Length: 2\r\nConnection: close\r\n\r\n{}")
+                if code != 403:
+                    failures.append(
+                        f"畸形 Origin {bad_origin!r} 未被 403: {code}")
+            # 合法 loopback Origin 预检仍回 ACAO
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+                sock.sendall(
+                    b"OPTIONS /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Origin: http://127.0.0.1:5173\r\n"
+                    b"Connection: close\r\n\r\n")
+                sock.settimeout(10.0)
+                resp = sock.recv(4096)
+            if b"Access-Control-Allow-Origin: http://127.0.0.1:5173" not in resp:
+                failures.append(f"合法 loopback Origin 预检未回 ACAO: {resp[:120]!r}")
             code, vis = _raw_status_line(
                 port, b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                       b"Content-Type: application/json\r\n"
@@ -640,6 +675,110 @@ def main() -> int:
                         proc2.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         proc2.kill()
+            # 8) ⑦ R3 exec 生命周期：挂死脚本超时整组杀回 504、
+            # 并发超限 503、输出超限 502 不截断冒充 200。
+            # resolve_tools_script_path 从 html_path 上溯两级找
+            # modelctl.py，故假脚本放 exec_tmp/tools/modelctl.py。
+            exec_tmp = tmp / "exec_case"
+            exec_html = _make_doc_root(exec_tmp)
+            pid_file = exec_tmp / "exec.pids"
+            (exec_tmp / "tools" / "modelctl.py").write_text(
+                "import os, time\n"
+                f"open({str(pid_file)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
+                "time.sleep(30)\n")
+            port3 = _free_port()
+            env3 = _env_without_ld_library_path(topo_file)
+            env3["FLOWMOND_EXEC_TIMEOUT_SEC"] = "2"
+            proc3 = subprocess.Popen(
+                [str(FLOWMOND), "--port", str(port3),
+                 "--html-path", str(exec_html)],
+                cwd=str(ROOT), env=env3,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                if not _wait_ready(port3):
+                    failures.append("exec-case: flowmond 起不来")
+                else:
+                    results: list[int] = []
+                    def _hang_req() -> None:
+                        try:
+                            c, _ = _raw_status_line(
+                                port3,
+                                b"GET /api/training/status HTTP/1.1\r\n"
+                                b"Host: 127.0.0.1\r\n"
+                                b"Connection: close\r\n\r\n",
+                                timeout=15.0)
+                            results.append(c)
+                        except Exception:  # noqa: BLE001
+                            results.append(-1)
+                    threads = [threading.Thread(target=_hang_req)
+                               for _ in range(4)]
+                    t0 = time.time()
+                    for t in threads:
+                        t.start()
+                    # 等 4 个假脚本都起来（并发槽占满）再发第 5 个
+                    deadline = time.time() + 8.0
+                    pids: list[int] = []
+                    while time.time() < deadline:
+                        if pid_file.exists():
+                            pids = [int(x) for x in
+                                    pid_file.read_text().split()]
+                            if len(pids) >= 4:
+                                break
+                        time.sleep(0.1)
+                    if len(pids) < 4:
+                        failures.append(
+                            f"exec 假脚本未起满 4 个: pids={pids}")
+                    code, _ = _raw_status_line(
+                        port3,
+                        b"GET /api/training/status HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                        timeout=15.0)
+                    if code != 503:
+                        failures.append(
+                            f"exec 并发超限应 503，实得 {code}")
+                    for t in threads:
+                        t.join(timeout=15.0)
+                    elapsed = time.time() - t0
+                    if sorted(results) != [504, 504, 504, 504]:
+                        failures.append(
+                            f"挂死 exec 应全 504，实得 {results}")
+                    if elapsed > 10.0:
+                        failures.append(
+                            f"exec 超时回收太慢: {elapsed:.1f}s")
+                    for pid in pids:
+                        try:
+                            os.kill(pid, 0)
+                            failures.append(
+                                f"超时后 exec 子进程 {pid} 仍存活")
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError:
+                            failures.append(
+                                f"超时后 exec 子进程 {pid} 仍存活(perm)")
+                    code, _ = _raw_status_line(
+                        port3,
+                        b"GET /api/health/live HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                    if code != 200:
+                        failures.append(
+                            f"exec 超时后 live 应仍 200: {code}")
+                    # 输出超限：300KB > 256KB 上限，显式 502
+                    (exec_tmp / "tools" / "modelctl.py").write_text(
+                        "print('x' * 300000)\n")
+                    code, body3 = _raw_status_line(
+                        port3,
+                        b"GET /api/training/status HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                        timeout=15.0)
+                    if code != 502 or body3.get("ok") is not False:
+                        failures.append(
+                            f"exec 输出超限应 502，实得 {code} {body3}")
+            finally:
+                proc3.terminate()
+                try:
+                    proc3.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc3.kill()
         finally:
             proc.terminate()
             try:
