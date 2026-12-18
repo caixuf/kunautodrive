@@ -135,16 +135,37 @@ export function statusColor(alive, freshnessState) {
   }
 }
 
-/* chip 内可容纳字符数估算：11.5px 等宽近似 6.6px/字符（下划线/小写），
- * 预留状态点 + 左右内边距 + 右侧话题数。超长截断加 …，fullName 保留。 */
-export function truncateLabel(name, chipWidth) {
+/* chip 标签截断：标签 11.5px、x=22 起（边条+状态点之后），右侧话题数
+ * 10px mono 右对齐于 w-8（约 6.2px/位）。可用宽 = chipW - 标签起点 22
+ * - 右内边距 8 - 标签与计数间隙 8（目标 ≥6，多预留 2px 字体余量）
+ * - 计数宽度（按位数，两位数多预留一位），保证标签与计数不贴死。字宽按 11.5px 保守估算
+ * （DejaVu 实测上界：m/w 宽字单独计，i/l/j 窄字，余 6.9px），逐字累加
+ * 而非按字符数——sensor_model 这类 m 多的名字按字符数会贴死计数。
+ * 超长截断加 …，fullName 保留。窄 chip（<96）计数隐藏（渲染层 showCount
+ * 同口径），只预留边条+状态点+内边距。 */
+function estCharWidth(ch) {
+  if (ch === 'm' || ch === 'w') return 10.4;
+  if (ch === 'i' || ch === 'l' || ch === 'j' || ch === 'I') return 3.2;
+  if (ch === 'f' || ch === 't' || ch === 'r') return 4.4;
+  if (ch >= 'A' && ch <= 'Z') return 8.0;
+  return 6.9; // 其余小写 / 下划线 / 数字 / …
+}
+export function truncateLabel(name, chipWidth, topicCount) {
   var full = String(name == null ? '' : name);
-  // 窄 chip 时右侧计数隐藏（渲染层按 showCount），只预留边条+状态点+内边距
-  var reserve = chipWidth < 96 ? 26 : 38;
+  var digits = chipWidth >= 96 ? String(Math.max(0, topicCount | 0)).length : 0;
+  var reserve = chipWidth < 96 ? 26 : 22 + 8 + 8 + digits * 6.2;
   var avail = Math.max(0, chipWidth - reserve);
-  var maxChars = Math.max(3, Math.floor(avail / 5.8));
-  if (full.length <= maxChars) return full;
-  return full.slice(0, Math.max(1, maxChars - 1)) + '…';
+  var w = 0, i;
+  for (i = 0; i < full.length; i++) w += estCharWidth(full[i]);
+  if (w <= avail) return full;
+  var budget = avail - estCharWidth('…');
+  w = 0;
+  for (i = 0; i < full.length; i++) {
+    var cw = estCharWidth(full[i]);
+    if (w + cw > budget && i >= 2) break;
+    w += cw;
+  }
+  return full.slice(0, Math.max(2, i)) + '…';
 }
 
 /**
@@ -213,14 +234,15 @@ export function layoutTopology(nodes, links, width, height) {
     sorted.forEach(function (n, ri) {
       var x = colX + (colW - chipW) / 2;
       var y = startY + ri * (chipH + rowGap);
+      var topicCount = (n.topics || []).length;
       items.push({
         name: n.name, fullName: n.name,
-        label: truncateLabel(n.name, chipW),
+        label: truncateLabel(n.name, chipW, topicCount),
         stage: key, color: meta.color,
         x: x, y: y, w: chipW, h: chipH,
         cx: x + chipW / 2, cy: y + chipH / 2,
         degree: deg[n.name] || 0,
-        topicCount: (n.topics || []).length,
+        topicCount: topicCount,
         showCount: chipW >= 96,
       });
     });

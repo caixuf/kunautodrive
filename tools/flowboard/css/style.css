@@ -532,7 +532,9 @@ input:focus,select:focus{border-color:#58a6ff}
 /* ── Node detail panel ─────────────────────── */
 #detail-panel{position:fixed;right:-380px;top:0;width:360px;height:100vh;background:#0b0f16;border-left:1px solid#1a1f2b;z-index:50;transition:right .3s;padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
 #detail-panel.open{right:0}
-#detail-overlay{position:fixed;inset:0;background:#0006;z-index:49;display:none}
+/* 非模态 inspector：overlay 只做视觉压暗，pointer-events:none 让点击穿透到
+   拓扑/节点列表/话题矩阵，可直接切换选中节点；关闭走面板 X、拓扑空白、Esc */
+#detail-overlay{position:fixed;inset:0;background:#0006;z-index:49;display:none;pointer-events:none}
 #detail-overlay.show{display:block}
 
 /* ── Export menu ──────────────────────────── */

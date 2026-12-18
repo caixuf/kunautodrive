@@ -888,7 +888,7 @@ function _renderNodeStatus() {
     var apText = n.alive === false ? (ap.icon + ' 离线')
       : (ap.icon + ' ' + ap.short + ' · PID ' + (n.pid||'—'));
     return '<div class="stat-row"><span>'+(n.name||'?')+'</span>'+
-      '<span style="color:'+ap.color+';cursor:pointer" onclick="showNodeDetail(\''+(n.name||'')+'\')">'+
+      '<span style="color:'+ap.color+';cursor:pointer" onclick="flowboard.showNodeDetail(\''+(n.name||'')+'\')">'+
       apText+'</span></div>';
   }).join('') || '<span style="color:#484f58">暂无节点</span>';
 }
@@ -1207,6 +1207,7 @@ function updateTopo(data) {
     if (_topoSelectedName === name) {
       _topoSelectedName = null; selectedNode = null;
       chipSel.classed('is-selected', false);
+      closeDetail();
     } else {
       _topoSelectedName = name; selectedNode = byName[name];
       chipSel.classed('is-selected', function(d) { return d.name === name; });
@@ -1284,12 +1285,14 @@ function updateTopo(data) {
     .on('mouseleave', function() { applyHighlight(); hideTooltip(); });
 
   svg.on('click', function() {
+    // 点击拓扑空白：清选中并关详情（详情也可能由节点列表/话题矩阵打开，
+    // 此时无拓扑选中，同样要能点空白关闭）
     if (_topoSelectedName) {
       _topoSelectedName = null; selectedNode = null;
       chipSel.classed('is-selected', false);
       applyHighlight();
-      closeDetail();
     }
+    closeDetail();
   });
 
   // ── zoom/pan：保留 d3.zoom；chip 上拖拽不触发 pan，滚轮仍可缩放 ──
@@ -2691,7 +2694,7 @@ function updateMetrics() {
           var stateIcon = th.state === 'R' ? '🟢' : (th.state === 'S' ? '💤' : '<svg class="ic" aria-hidden="true"><use href="#i-pause"/></svg>');
           var matchedNode = nodeNames.find(function(nm){ return nm && th.name && th.name.indexOf(nm) >= 0; });
           var nameDisplay = matchedNode ? '<span style="color:#58a6ff">'+matchedNode+'</span>' : '<span>'+th.name+'</span>';
-          return '<div class="thread-row" onclick="showNodeDetail(\''+(matchedNode||'')+'\')" style="cursor:'+(matchedNode?'pointer':'default')+'">'+
+          return '<div class="thread-row" onclick="flowboard.showNodeDetail(\''+(matchedNode||'')+'\')" style="cursor:'+(matchedNode?'pointer':'default')+'">'+
             '<span class="th-state" title="'+th.state+'">'+stateIcon+'</span>'+
             '<span class="th-name">'+nameDisplay+'</span>'+
             '<span class="th-tid">TID '+th.tid+'</span>'+
@@ -2974,6 +2977,13 @@ function showNodeDetail(name) {
 function closeDetail() {
   document.getElementById('detail-panel').classList.remove('open');
   document.getElementById('detail-overlay').classList.remove('show');
+  // 关闭详情同步清拓扑选中（X / Esc / 点击空白 / 再点已选中统一语义）：
+  // 否则面板关了 chip 还高亮，再点同节点会被当成取消选中而打不开详情。
+  // 有选中才重建拓扑刷新高亮/变淡；无选中（如详情由列表打开）不重建。
+  if (_topoSelectedName) {
+    _topoSelectedName = null; selectedNode = null;
+    updateTopo(topoData);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -3380,6 +3390,10 @@ document.addEventListener('keydown', function(e) {
   }
   if (e.key === 't' || e.key === 'T') { e.preventDefault(); toggleHmiCard(); }
   if (e.key === 'Escape') {
+    // Esc 关闭详情面板并清选中（非模态 inspector 的键盘关闭路径）；
+    // 面板未开且无选中时不拦截、不重建拓扑
+    var panel = document.getElementById('detail-panel');
+    if (!_topoSelectedName && !(panel && panel.classList.contains('open'))) return;
     e.preventDefault();
     selectedNode = null;
     _topoSelectedName = null;

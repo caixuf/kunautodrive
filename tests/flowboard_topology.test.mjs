@@ -124,6 +124,40 @@ ok('超长截断加省略号', trunc.endsWith('…') && trunc.length < 'behavior
 var narrowItem = narrow.items.filter(function (i) { return i.name === 'behavior_planner'; })[0];
 eq('窄容器 fullName 保留', narrowItem.fullName, 'behavior_planner');
 ok('窄容器 label 已截断', narrowItem.label.endsWith('…'));
+// 小窗（900×700，拓扑容器约 874 宽）两位数话题数：标签与计数不贴死。
+// 几何模型（字宽取 11.5px 实测上界，略高于实现估算）：标签 x=22 起，
+// m/w 10.6、i/l/j 3.4、f/t/r 4.6、余 7.0px；计数 10px mono ≤6.2px/位
+// 右对齐 w-8。标签与计数间隙须 ≥6px（真机 DOM 实测另行验收）。
+var smallNodes = realNames.map(function (n) {
+  return { name: n, alive: true,
+           topics: Array.from({ length: n === 'behavior_planner' ? 10 : 3 },
+                              function (_, i) { return { topic: 't/' + i, role: 'sub' }; }) };
+});
+var small = layoutTopology(smallNodes, [], 874, 196);
+var bp = small.items.filter(function (i) { return i.name === 'behavior_planner'; })[0];
+eq('小窗 behavior_planner 显示计数', bp.showCount, true);
+eq('小窗 behavior_planner 计数两位数', bp.topicCount, 10);
+function labelWidthUpper(label) {
+  return label.split('').reduce(function (acc, ch) {
+    if (ch === 'm' || ch === 'w') return acc + 10.6;
+    if (ch === 'i' || ch === 'l' || ch === 'j') return acc + 3.4;
+    if (ch === 'f' || ch === 't' || ch === 'r') return acc + 4.6;
+    return acc + 7.0;
+  }, 0);
+}
+var bpGap = (bp.w - 8 - 2 * 6.2) - (22 + labelWidthUpper(bp.label));
+ok('小窗标签与两位数计数间隙≥6px（模型 ' + bpGap.toFixed(1) + 'px，label=' + bp.label + '）', bpGap >= 6);
+// 全部 chip 同口径不贴计数（显示计数者；含 sensor_model 这类宽字 m 名字）
+ok('小窗全部 chip 标签不贴计数', small.items.every(function (i) {
+  if (!i.showCount) return true;
+  var d = String(i.topicCount).length;
+  return (i.w - 8 - d * 6.2) - (22 + labelWidthUpper(i.label)) >= 6;
+}));
+// 两位数比一位数多预留：同宽下截断更短
+ok('两位数计数截断更短于一位数',
+   truncateLabel('behavior_planner', 117, 10).length <
+   truncateLabel('behavior_planner', 117, 9).length);
+eq('宽 chip 两位数计数不误截全名', truncateLabel('behavior_planner', 180, 10), 'behavior_planner');
 
 // ── 4. aggregateLinks ──
 var aggNodes = [
