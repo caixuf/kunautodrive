@@ -22,6 +22,7 @@
 #include "clock_service.h"
 #include "serializer.h"
 #include "error_codes.h"
+#include "record_snapshot.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -542,7 +543,7 @@ int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats) {
         rc = ERR_IO;
 #endif
     uint32_t records_crc = 0;
-    if (fseek(w->fp, BAG_HEADER_SIZE, SEEK_SET) != 0) {
+    if (record_fseek64(w->fp, BAG_HEADER_SIZE, SEEK_SET) != 0) {
         if (rc == ERR_OK) rc = ERR_IO;
     } else {
         uint64_t left = w->complete_bytes;
@@ -555,7 +556,7 @@ int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats) {
             left -= got;
         }
     }
-    if (fseek(w->fp, (long)index_offset, SEEK_SET) != 0 && rc == ERR_OK)
+    if (record_fseek64(w->fp, (int64_t)(index_offset), SEEK_SET) != 0 && rc == ERR_OK)
         rc = ERR_IO;
 
     uint64_t entry_count = 0;
@@ -595,7 +596,7 @@ int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats) {
         flags |= BAG_FLAG_INCOMPLETE;
     if (w->index_overflow_records > 0 || w->index_conflicts > 0)
         flags |= BAG_FLAG_INDEX_PARTIAL;
-    if (fseek(w->fp, 0, SEEK_SET) != 0 && rc == ERR_OK) rc = ERR_IO;
+    if (record_fseek64(w->fp, 0, SEEK_SET) != 0 && rc == ERR_OK) rc = ERR_IO;
     uint8_t header[BAG_HEADER_SIZE];
     memset(header, 0, sizeof(header));
     uint32_t magic = BAG_MAGIC;
@@ -671,42 +672,6 @@ struct BagReader {
 };
 
 
-/* strict 快照：把源文件整份拷贝到匿名临时文件，预验与交付只读
- * 快照。源文件在 open 后被改写/覆盖不影响已交付数据（预验保证
- * 绑定到交付的同一份字节，不是打开时刻的路径）。拷贝期间源文件
- * 变长/变短显式失败；拷贝中途被改的撕裂快照过不了 CRC 预验，
- * fail-closed。代价：strict 打开多一份文件大小的临时磁盘。 */
-static FILE* snapshot_file(const char* path) {
-    FILE* src = fopen(path, "rb");
-    if (!src) return NULL;
-    if (fseek(src, 0, SEEK_END) != 0) { fclose(src); return NULL; }
-    long size = ftell(src);
-    if (size < 0 || fseek(src, 0, SEEK_SET) != 0) {
-        fclose(src); return NULL;
-    }
-    FILE* snap = tmpfile();
-    if (!snap) { fclose(src); return NULL; }
-    uint8_t buf[65536];
-    long left = size;
-    while (left > 0) {
-        size_t want = left > (long)sizeof(buf) ? sizeof(buf)
-                                               : (size_t)left;
-        size_t got = fread(buf, 1, want, src);
-        if (got == 0 || fwrite(buf, 1, got, snap) != got) {
-            fclose(src); fclose(snap); return NULL;
-        }
-        left -= (long)got;
-    }
-    if (fgetc(src) != EOF || !feof(src)) {
-        fclose(src); fclose(snap); return NULL;  /* 拷贝期间变长 */
-    }
-    fclose(src);
-    if (fflush(snap) != 0 || fseek(snap, 0, SEEK_SET) != 0) {
-        fclose(snap); return NULL;
-    }
-    return snap;
-}
-
 /* 接管 fp 所有权（失败时关闭）；path 只作显示名。 */
 static BagReader* bag_reader_open_fp(FILE* fp, const char* path) {
     if (!path || !fp) { if (fp) fclose(fp); return NULL; }
@@ -742,8 +707,8 @@ static BagReader* bag_reader_open_fp(FILE* fp, const char* path) {
 
         /* 文件大小与版本/索引边界全校验：截断与损坏显式 open 失败，
          * 不降级成「无索引全扫描」冒充正常。 */
-        long file_end = -1;
-        if (header_ok && fseek(fp, 0, SEEK_END) == 0) file_end = ftell(fp);
+        int64_t file_end = -1;
+        if (header_ok && record_fseek64(fp, 0, SEEK_END) == 0) file_end = record_ftell64(fp);
         size_t entry_size = (version >= 4) ? BAG_INDEX_ENTRY_SIZE_V4
                                            : BAG_INDEX_ENTRY_SIZE_LEGACY;
         if (!header_ok || file_end < BAG_HEADER_SIZE ||
@@ -779,7 +744,7 @@ static BagReader* bag_reader_open_fp(FILE* fp, const char* path) {
         r->data_start = BAG_HEADER_SIZE;
 
         /* Read + validate index (v4 CRC 真验；v2/v3 按实际布局解析) */
-        if (fseek(fp, (long)index_offset, SEEK_SET) != 0) {
+        if (record_fseek64(fp, (int64_t)(index_offset), SEEK_SET) != 0) {
             fclose(fp); free(r); return NULL;
         }
         uint64_t entry_count = 0;
@@ -861,7 +826,7 @@ static BagReader* bag_reader_open_fp(FILE* fp, const char* path) {
             bool* last_seen = (bool*)calloc(
                 r->index_count > 0 ? (size_t)r->index_count : 1, sizeof(bool));
             if (!actual || !last_seen ||
-                fseek(fp, BAG_HEADER_SIZE, SEEK_SET) != 0) {
+                record_fseek64(fp, BAG_HEADER_SIZE, SEEK_SET) != 0) {
                 free(actual); free(last_seen); fclose(fp); free(r);
                 return NULL;
             }
@@ -982,14 +947,14 @@ static BagReader* bag_reader_open_fp(FILE* fp, const char* path) {
             free(actual); free(last_seen);
             if (!scan_ok) { fclose(fp); free(r); return NULL; }
         }
-        fseek(fp, (long)r->data_start, SEEK_SET);
+        record_fseek64(fp, (int64_t)(r->data_start), SEEK_SET);
     } else {
         /* ── Legacy format：空文件/首记录不合规显式失败，
          * magic 损坏的 v2+ 文件不换身份蒙混。无完整性保证。 ── */
         r->is_v2       = false;
         r->data_start  = 0;
-        if (fseek(fp, 0, SEEK_END) != 0 || ftell(fp) <= 0 ||
-            fseek(fp, 0, SEEK_SET) != 0) {
+        if (record_fseek64(fp, 0, SEEK_END) != 0 || record_ftell64(fp) <= 0 ||
+            record_fseek64(fp, 0, SEEK_SET) != 0) {
             fclose(fp); free(r); return NULL;
         }
         /* 首记录合理性在 read_record 定义后无法前置调用，改在下方
@@ -997,17 +962,17 @@ static BagReader* bag_reader_open_fp(FILE* fp, const char* path) {
         uint64_t ts = 0;
         uint8_t tlen = 0;
         uint32_t dsize = 0;
-        long fsize = 0;
-        fseek(fp, 0, SEEK_END); fsize = ftell(fp); fseek(fp, 0, SEEK_SET);
+        int64_t fsize = 0;
+        record_fseek64(fp, 0, SEEK_END); fsize = record_ftell64(fp); record_fseek64(fp, 0, SEEK_SET);
         bool ok = fread(&ts, sizeof(ts), 1, fp) == 1 &&
                   fread(&tlen, sizeof(tlen), 1, fp) == 1 &&
                   tlen > 0 && tlen < MSG_BUS_MAX_TOPIC_LEN &&
-                  fseek(fp, tlen, SEEK_CUR) == 0 &&
+                  record_fseek64(fp, tlen, SEEK_CUR) == 0 &&
                   fread(&dsize, sizeof(dsize), 1, fp) == 1 &&
                   dsize <= MSG_BUS_MAX_DATA_SIZE &&
-                  (uint64_t)ftell(fp) + dsize <= (uint64_t)fsize;
+                  (uint64_t)record_ftell64(fp) + dsize <= (uint64_t)fsize;
         if (!ok) { fclose(fp); free(r); return NULL; }
-        fseek(fp, 0, SEEK_SET);
+        record_fseek64(fp, 0, SEEK_SET);
         /* msg_count and duration computed on first info() call */
     }
 
@@ -1052,7 +1017,7 @@ BagReader* bag_reader_open_strict(const char* path) {
     if (!path) return NULL;
     /* 与 MCAP strict 同口径：验证与交付绑定同一份快照字节，
      * 源文件 open 后被改写不影响回放数据。 */
-    BagReader* r = bag_reader_open_fp(snapshot_file(path), path);
+    BagReader* r = bag_reader_open_fp(record_snapshot_file(path), path);
     if (!r) return NULL;
     r->strict_snapshot = true;
     if (bag_reader_level(r) != BAG_INTEGRITY_FULL_CRC || r->flags != 0) {
@@ -1076,7 +1041,7 @@ BagReader* bag_reader_open_strict(const char* path) {
 static int attach_record_payload(FILE* fp, uint32_t dsize, Message* msg_out) {
     if (dsize > MSG_BUS_MAX_DATA_SIZE) return ERR_IO;
     if (!msg_out) {
-        return (dsize == 0 || fseek(fp, (long)dsize, SEEK_CUR) == 0) ? 0 : ERR_IO;
+        return (dsize == 0 || record_fseek64(fp, (int64_t)(dsize), SEEK_CUR) == 0) ? 0 : ERR_IO;
     }
     if (dsize == 0) {
         msg_out->payload_kind = MSG_PAYLOAD_INLINE;
@@ -1254,7 +1219,7 @@ static int read_record_legacy(FILE* fp, uint64_t* ts_out, Message* msg_out) {
 
 static int read_record(BagReader* r, uint64_t* ts_out, Message* msg_out) {
     if (r && r->is_v2 && r->index_offset >= r->data_start) {
-        long pos = ftell(r->fp);
+        int64_t pos = record_ftell64(r->fp);
         if (pos >= 0 && (uint64_t)pos >= r->index_offset)
             return 0;
     }
@@ -1263,7 +1228,7 @@ static int read_record(BagReader* r, uint64_t* ts_out, Message* msg_out) {
         int rc = (r->bag_version >= 3) ? read_record_v3(r->fp, ts_out, msg_out)
                                        : read_record_v2(r->fp, ts_out, msg_out);
         if (rc == 1) {
-            long pos = ftell(r->fp);
+            int64_t pos = record_ftell64(r->fp);
             if (pos < 0 || (uint64_t)pos > r->index_offset) return ERR_IO;
         }
         return rc;
@@ -1330,24 +1295,24 @@ int bag_reader_get_time_bounds(BagReader* r, uint64_t* first_ts_us, uint64_t* la
         return ERR_OK;
     }
 
-    long saved_pos = ftell(r->fp);
+    int64_t saved_pos = record_ftell64(r->fp);
     if (saved_pos < 0) saved_pos = (long)r->data_start;
 
     if (r->is_v2) {
         Message msg;
         uint64_t ts = 0;
-        fseek(r->fp, (long)r->data_start, SEEK_SET);
+        record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET);
         int rc = read_record(r, &ts, &msg);
         if (rc != 1) {
             release_record_payload(&msg);
-            fseek(r->fp, saved_pos, SEEK_SET);
+            record_fseek64(r->fp, saved_pos, SEEK_SET);
             return ERR_IO;
         }
         release_record_payload(&msg);
         r->first_ts_us = ts;
         r->last_ts_us = ts + r->duration_us;
     } else {
-        fseek(r->fp, (long)r->data_start, SEEK_SET);
+        record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET);
         Message msg;
         uint64_t ts = 0;
         bool first = true;
@@ -1361,7 +1326,7 @@ int bag_reader_get_time_bounds(BagReader* r, uint64_t* first_ts_us, uint64_t* la
             r->last_ts_us = ts;
         }
         if (rc < 0) {
-            fseek(r->fp, saved_pos, SEEK_SET);
+            record_fseek64(r->fp, saved_pos, SEEK_SET);
             return rc;
         }
         if (first) {
@@ -1371,7 +1336,7 @@ int bag_reader_get_time_bounds(BagReader* r, uint64_t* first_ts_us, uint64_t* la
     }
 
     r->time_bounds_valid = true;
-    fseek(r->fp, saved_pos, SEEK_SET);
+    record_fseek64(r->fp, saved_pos, SEEK_SET);
     if (first_ts_us) *first_ts_us = r->first_ts_us;
     if (last_ts_us)  *last_ts_us  = r->last_ts_us;
     return ERR_OK;
@@ -1404,7 +1369,7 @@ static int bag_reader_play_absolute_window(BagReader* r,
 
     do {
         if (should_stop_replay(options)) break;
-        fseek(r->fp, (long)r->data_start, SEEK_SET);
+        record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET);
 
         uint64_t prev_ts = 0;
         bool first_emitted = true;
@@ -1532,7 +1497,7 @@ int bag_reader_info(BagReader* r, uint64_t* msg_count, uint64_t* duration_us) {
     }
 
     /* v2-v4/legacy: header 未验证，全扫描实数不冒充事实 */
-    fseek(r->fp, (long)r->data_start, SEEK_SET);
+    record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET);
 
     uint64_t count    = 0;
     uint64_t first_ts = 0;
@@ -1560,7 +1525,7 @@ int bag_reader_info(BagReader* r, uint64_t* msg_count, uint64_t* duration_us) {
     r->last_ts_us = first ? 0 : last_ts;
     r->time_bounds_valid = true;
 
-    fseek(r->fp, (long)r->data_start, SEEK_SET);
+    record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET);
     return 0;
 }
 
@@ -1588,7 +1553,7 @@ int bag_reader_get_topics(BagReader* r, char topics[][64], int max_count,
 
     /* INDEX_PARTIAL / 旧格式 / legacy：全扫描精确计数，不拿残缺索引
      * 或未验证索引冒充完整清单（溢出 topic 不静默缺席）。 */
-    fseek(r->fp, (long)r->data_start, SEEK_SET);
+    record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET);
 
     typedef struct { char topic[64]; uint64_t count; } SeenTopic;
     SeenTopic* seen = NULL;
@@ -1632,7 +1597,7 @@ int bag_reader_get_topics(BagReader* r, char topics[][64], int max_count,
         if (counts) counts[i] = seen[i].count;
     }
     free(seen);
-    fseek(r->fp, (long)r->data_start, SEEK_SET);
+    record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET);
     return n;
 }
 

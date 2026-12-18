@@ -5,6 +5,7 @@
 #include "transport.h"
 #include "mcap_reader.h"
 #include "mcap_writer.h"
+#include "../src/core/record_snapshot.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -85,6 +86,7 @@ static void cleanup_artifacts(void) {
     unlink(ARTIFACT_DIR "/check.bag");
     unlink(ARTIFACT_DIR "/strict.mcap");
     unlink(ARTIFACT_DIR "/midreg.mcap");
+    unlink(ARTIFACT_DIR "/r6.mcap");
     rmdir(ARTIFACT_DIR);
 }
 
@@ -1886,6 +1888,182 @@ static void test_r5_strict_snapshot_and_defaults(void) {
     PASS();
 }
 
+/* R6: 流式分区与 strict 同口径 + 64 位定位 + 共用快照 */
+static uint8_t* insert_bytes(const uint8_t* buf, long size, long pos,
+                             const uint8_t* rec, long rec_len,
+                             long* new_size) {
+    *new_size = size + rec_len;
+    uint8_t* out = (uint8_t*)malloc((size_t)*new_size);
+    if (!out) return NULL;
+    memcpy(out, buf, (size_t)pos);
+    memcpy(out + pos, rec, (size_t)rec_len);
+    memcpy(out + pos + rec_len, buf + pos, (size_t)(size - pos));
+    return out;
+}
+
+static int streaming_rc(const char* path, int* seen_out) {
+    McapReader* reader = mcap_reader_open(path);
+    if (!reader) { *seen_out = 0; return -2; }
+    McapMessage msg;
+    int rc, seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    *seen_out = seen;
+    mcap_reader_close(reader);
+    return rc;
+}
+
+static void test_r6_streaming_partition_and_snapshot64(void) {
+    TEST("r6 streaming partition, snapshot64");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/std.mcap";
+    const char* path = ARTIFACT_DIR "/r6.mcap";
+    long size = file_size_of(src);
+    ASSERT(size > 100, "std mcap missing");
+    uint8_t* buf = load_file_bytes(src, size);
+    ASSERT(buf != NULL, "load failed");
+    long data_end_pos = find_mcap_record(buf, size, 15);
+    long footer_pos = find_mcap_record(buf, size, 2);
+    long stats_pos = find_mcap_record(buf, size, 11);
+    long schema_pos = find_mcap_record(buf, size, 3);
+    ASSERT(data_end_pos > 0 && footer_pos > data_end_pos &&
+           stats_pos > data_end_pos && schema_pos > 0,
+           "record scan failed");
+    int seen = 0, rc;
+    long new_size;
+    uint8_t* crafted;
+
+    /* 第二条 Header（data 区插入首条 Header 副本）：流式 -1 */
+    uint64_t hdr_len;
+    memcpy(&hdr_len, buf + 8 + 1, 8);
+    crafted = insert_bytes(buf, size, data_end_pos, buf + 8,
+                           9 + (long)hdr_len, &new_size);
+    ASSERT(crafted != NULL, "alloc failed");
+    ASSERT(store_file_bytes(path, crafted, new_size) == 0, "store");
+    free(crafted);
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == -1, "second Header streaming rc=%d seen=%d", rc, seen);
+
+    /* Statistics 藏 data 区：流式 -1（R5 只验 strict） */
+    uint64_t stats_len;
+    memcpy(&stats_len, buf + stats_pos + 1, 8);
+    long stats_rec = 9 + (long)stats_len;
+    crafted = insert_bytes(buf, size, data_end_pos, buf + stats_pos,
+                           stats_rec, &new_size);
+    ASSERT(crafted != NULL, "alloc failed");
+    ASSERT(store_file_bytes(path, crafted, new_size) == 0, "store");
+    free(crafted);
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == -1 && seen == 3,
+           "data-section Statistics streaming rc=%d seen=%d", rc, seen);
+
+    /* 重复相同 Statistics（重算 summary_crc）：流式第二条 -1，
+     * strict 预验同样拒绝 */
+    crafted = insert_bytes(buf, size, footer_pos, buf + stats_pos,
+                           stats_rec, &new_size);
+    ASSERT(crafted != NULL, "alloc failed");
+    long new_footer = footer_pos + stats_rec;
+    uint64_t summary_start;
+    memcpy(&summary_start, crafted + new_footer + 9, 8);
+    uint32_t summary_crc = test_crc32(
+        crafted + summary_start,
+        (size_t)(new_footer + 9 + 16) - (size_t)summary_start);
+    memcpy(crafted + new_footer + 9 + 16, &summary_crc, 4);
+    ASSERT(store_file_bytes(path, crafted, new_size) == 0, "store");
+    free(crafted);
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == -1 && seen == 3,
+           "duplicate identical Statistics streaming rc=%d seen=%d",
+           rc, seen);
+    McapReader* strict = mcap_reader_open_strict(path);
+    ASSERT(strict == NULL, "strict must reject duplicate Statistics");
+    if (strict) mcap_reader_close(strict);
+
+    /* summary 索引记录（SummaryOffset）出现在 DataEnd 前：流式 -1 */
+    uint8_t summary_offset_rec[9] = {14, 0, 0, 0, 0, 0, 0, 0, 0};
+    crafted = insert_bytes(buf, size, data_end_pos, summary_offset_rec,
+                           9, &new_size);
+    ASSERT(crafted != NULL, "alloc failed");
+    ASSERT(store_file_bytes(path, crafted, new_size) == 0, "store");
+    free(crafted);
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == -1, "summary index before DataEnd rc=%d", rc);
+
+    /* DataEnd 后新 schema（id 改 99，重算 summary_crc）：流式 -1 */
+    uint64_t schema_len;
+    memcpy(&schema_len, buf + schema_pos + 1, 8);
+    long schema_rec = 9 + (long)schema_len;
+    crafted = insert_bytes(buf, size, footer_pos, buf + schema_pos,
+                           schema_rec, &new_size);
+    ASSERT(crafted != NULL, "alloc failed");
+    uint16_t new_id = 99;
+    memcpy(crafted + footer_pos + 9, &new_id, 2);
+    new_footer = footer_pos + schema_rec;
+    memcpy(&summary_start, crafted + new_footer + 9, 8);
+    summary_crc = test_crc32(
+        crafted + summary_start,
+        (size_t)(new_footer + 9 + 16) - (size_t)summary_start);
+    memcpy(crafted + new_footer + 9 + 16, &summary_crc, 4);
+    ASSERT(store_file_bytes(path, crafted, new_size) == 0, "store");
+    free(crafted);
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == -1 && seen == 3,
+           "new schema after DataEnd rc=%d seen=%d", rc, seen);
+
+    /* 第二条 DataEnd：流式 -1 */
+    crafted = insert_bytes(buf, size, data_end_pos + 13,
+                           buf + data_end_pos, 13, &new_size);
+    ASSERT(crafted != NULL, "alloc failed");
+    ASSERT(store_file_bytes(path, crafted, new_size) == 0, "store");
+    free(crafted);
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == -1, "second DataEnd streaming rc=%d", rc);
+
+    /* 缺 DataEnd 的 Footer（删 DataEnd 记录）：流式 -1 不冒充 EOF */
+    new_size = size - 13;
+    crafted = (uint8_t*)malloc((size_t)new_size);
+    ASSERT(crafted != NULL, "alloc failed");
+    memcpy(crafted, buf, (size_t)data_end_pos);
+    memcpy(crafted + data_end_pos, buf + data_end_pos + 13,
+           (size_t)(size - data_end_pos - 13));
+    ASSERT(store_file_bytes(path, crafted, new_size) == 0, "store");
+    free(crafted);
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == -1 && seen == 3,
+           "footer without DataEnd rc=%d seen=%d", rc, seen);
+    free(buf);
+
+    /* 共用快照：源不存在显式 NULL；完好源快照可读且定位在头 */
+    ASSERT(record_snapshot_file(ARTIFACT_DIR "/no-such.mcap") == NULL,
+           "snapshot of missing file must fail");
+    FILE* snap = record_snapshot_file(src);
+    ASSERT(snap != NULL, "snapshot failed");
+    uint8_t magic[8];
+    ASSERT(fread(magic, 1, 8, snap) == 8 &&
+           memcmp(magic, "\x89MCAP0\r\n", 8) == 0, "snapshot magic");
+    ASSERT(record_fseek64(snap, 0, SEEK_END) == 0 &&
+           record_ftell64(snap) == size, "snapshot size64");
+    fclose(snap);
+
+#if !defined(_WIN32)
+    /* 64 位定位：3GB sparse 文件 seek/tell 不截断（不真写 3GB） */
+    FILE* sparse = tmpfile();
+    ASSERT(sparse != NULL, "tmpfile failed");
+    const int64_t three_gb = (int64_t)3 * 1024 * 1024 * 1024;
+    ASSERT(ftruncate(fileno(sparse), (off_t)three_gb) == 0,
+           "ftruncate sparse failed");
+    ASSERT(record_fseek64(sparse, 0, SEEK_END) == 0 &&
+           record_ftell64(sparse) == three_gb,
+           "ftell64=%lld", (long long)record_ftell64(sparse));
+    const int64_t pos25 = (int64_t)5 * 512 * 1024 * 1024;
+    ASSERT(record_fseek64(sparse, pos25, SEEK_SET) == 0 &&
+           fputc(0x5A, sparse) != EOF &&
+           record_fseek64(sparse, pos25, SEEK_SET) == 0 &&
+           fgetc(sparse) == 0x5A, "seek64 beyond 2GB readback");
+    fclose(sparse);
+#endif
+    PASS();
+}
+
 int main(void) {
     cleanup_artifacts();
     ensure_artifact_dir();
@@ -1919,6 +2097,7 @@ int main(void) {
     test_flowctl_check_exit_codes();
     test_mcap_strict_preverify();
     test_r5_strict_snapshot_and_defaults();
+    test_r6_streaming_partition_and_snapshot64();
     cleanup_artifacts();
 
     if (g_failed != 0) {

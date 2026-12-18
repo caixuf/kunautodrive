@@ -13,7 +13,13 @@
  *   mcap_reader_open        流式：消息先交付、DataEnd/Footer 处才
  *                           验 CRC，损坏数据可能已交付后才报错；
  *                           CRC 字段为 0（规范允许未提供）时等级
- *                           显形 none/partial，照常交付。
+ *                           显形 none/partial，照常交付。标准分帧
+ *                           的结构分区与 strict 同口径（第二条
+ *                           Header、data 区/重复 Statistics、第二
+ *                           条 DataEnd、DataEnd 后新 schema、
+ *                           DataEnd 前 summary 索引记录、缺
+ *                           DataEnd 的 Footer 均显式 -1）；私有/
+ *                           旧形态按旧口径只读兼容，无分区保证。
  *   mcap_reader_open_strict 证据级：open 时先把文件快照到匿名
  *                           临时文件，预验与交付只读快照（源文件
  *                           open 后被改写不影响交付字节）；全文件
@@ -94,6 +100,7 @@ typedef struct {
     int      strict;             /**< open_strict 预验通过（双 CRC 非零相符） */
     int      snapshot;           /**< strict 快照交付（源文件后改不影响） */
     int      seen_data_end;      /**< 本趟已过 DataEnd（其后新 channel 拒绝） */
+    int      statistics_records; /**< 本趟已见 Statistics 条数（seek_start 清零） */
     /* Statistics 对账：summary 宣称 vs 本趟实际交付（seek_start 清零） */
     int      stats_present;
     uint64_t stats_message_count;
@@ -133,7 +140,8 @@ McapReader* mcap_reader_open(const char* path);
  * 任一不符返回 NULL 且不交付任何消息——CRC 清零降级、payload
  * 翻字节、summary 说谎都在交付前挡住；源文件 open 后被改写
  * 也不影响交付（快照绑定）。私有/旧形态一律拒绝。代价：多
- * 一份文件大小的临时磁盘。
+ * 一份文件大小的临时磁盘（tmpfs 临时目录下占内存，空间不足
+ * 显式失败不降级；尺寸 64 位，>2GB 不截断）。
  */
 McapReader* mcap_reader_open_strict(const char* path);
 

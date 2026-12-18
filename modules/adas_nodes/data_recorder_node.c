@@ -15,6 +15,14 @@
  *     场景特征训练使用；v3 样本额外写入 features_v3(23维) + scene_context，
  *     含红绿灯/道路几何场景上下文。features 保持 v1 兼容。
  *   - 轻量: 只写文本 JSONL，不引入 Bag v2 二进制依赖，便于 Python 直接解析。
+ *   - 落盘契约 (R6): 样本计数只计真写成功（fwrite+fputc+fflush 全查）；
+ *     写失败锁存 write_error、health 降级、后续样本计 reject_write
+ *     不再冒充已存（恢复靠重启节点）；cleanup 做 fflush+fsync+fclose
+ *     全查。必填源 fusion/planning 锁存带 monotonic 时间戳，超过
+ *     max_input_age_ms（默认 500ms）不采样计 reject_stale——源死了
+ *     不拿陈旧特征配新标签刷训练样本；可选源（obstacles/control/
+ *     scene）陈旧回占位/默认值，不用旧值冒充当前帧。全特征+标签
+ *     有限性全查，非有限计 reject_nan 不写 null 样本。
  *
  * NodePlugin 接口，编译为 libdata_recorder_node.so。
  */
@@ -33,6 +41,9 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <io.h>
+#endif
 #include <time.h>
 #include <math.h>
 
@@ -51,6 +62,9 @@ static struct {
 
     FILE* out;
     char  out_path[256];
+    int   write_error;       /* 写失败锁存 errno（非 0 后不再写，health -1） */
+    pthread_mutex_t lock;    /* 锁存状态：回调写 / execute 快照读 */
+    int   lock_ready;
 
     /* 最新锁存值 */
     double ego_x, ego_y, ego_v, ego_heading, ego_yaw_rate;
@@ -74,42 +88,54 @@ static struct {
     double plan_ref_y;
     volatile int has_plan_ref;
     volatile int has_scene;
+    /* 各源最近一次有效帧的 monotonic 接收时刻（新鲜度门） */
+    uint64_t fusion_rx_us, planning_rx_us, obstacles_rx_us;
+    uint64_t control_rx_us, scene_rx_us;
 
     double cfg_frequency_hz;
+    double cfg_max_input_age_ms;  /* 必填源新鲜度上限，默认 500 */
     /* 数据质量过滤（pause 时通过参数热调，见 recorder_init 解析） */
     int    filter_reverse;       /* 剔除倒车样本（v < -0.5） */
     int    filter_inconsistent;  /* 剔除油门刹车同时踩（throttle>0.1 && brake>0.1） */
     int    filter_stalled;       /* 剔除长时间停滞（连续 |v|<0.5 超过 STALL_KEEP 帧） */
-    int    sample_count;
+    int    sample_count;     /* 只计真写成功的样本 */
     /* 过滤统计（在任务退出时汇总打印） */
     long   keep_count;
     long   reject_nan;
     long   reject_reverse;
     long   reject_inconsistent;
     long   reject_stalled;
+    long   reject_stale;     /* 必填源超龄未采样 */
+    long   reject_write;     /* 写失败/锁存后丢弃（未落盘） */
+    long   reject_parse;     /* 必填源帧畸形/非有限，未刷新锁存 */
     int    stall_count;          /* 连续停滞帧计数 */
 } g;
 
 static void on_fusion(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
-    /* fusion/localization now publishes cJSON */
+    /* fusion/localization now publishes cJSON。五字段必须齐全且有限
+     * 才刷新锁存：畸形帧不把陈旧值续命成"刚收到"。 */
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (root) {
-        cJSON* j;
-        j = cJSON_GetObjectItemCaseSensitive(root, "x");
-        if (cJSON_IsNumber(j)) g.ego_x = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(root, "y");
-        if (cJSON_IsNumber(j)) g.ego_y = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(root, "v");
-        if (cJSON_IsNumber(j)) g.ego_v = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(root, "heading");
-        if (cJSON_IsNumber(j)) g.ego_heading = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(root, "yaw_rate");
-        if (cJSON_IsNumber(j)) g.ego_yaw_rate = j->valuedouble;
-        cJSON_Delete(root);
+    double vals[5];
+    const char* keys[5] = {"x", "y", "v", "heading", "yaw_rate"};
+    int ok = root != NULL;
+    for (int i = 0; ok && i < 5; i++) {
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(root, keys[i]);
+        if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble)) ok = 0;
+        else vals[i] = j->valuedouble;
     }
-    g.has_fusion = 1;
+    if (root) cJSON_Delete(root);
+    pthread_mutex_lock(&g.lock);
+    if (ok) {
+        g.ego_x = vals[0]; g.ego_y = vals[1]; g.ego_v = vals[2];
+        g.ego_heading = vals[3]; g.ego_yaw_rate = vals[4];
+        g.has_fusion = 1;
+        g.fusion_rx_us = clock_now_monotonic_wall_us();
+    } else {
+        g.reject_parse++;
+    }
+    pthread_mutex_unlock(&g.lock);
 }
 
 static void on_planning(const Message* msg, void* user_data) {
@@ -123,12 +149,21 @@ static void on_planning(const Message* msg, void* user_data) {
     Trajectory traj;
     memset(&traj, 0, sizeof(traj));
     if (Trajectory_deserialize(&traj, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0
-        && traj.point_count > 0) {
+        && traj.point_count > 0
+        && isfinite(traj.points[0].v) && isfinite(traj.points[0].x)
+        && isfinite(traj.points[0].y)) {
+        pthread_mutex_lock(&g.lock);
         g.planning_target_speed = (double)traj.points[0].v;
         g.plan_ref_x = (double)traj.points[0].x;
         g.plan_ref_y = (double)traj.points[0].y;
         g.has_plan_ref = 1;
         g.has_planning = 1;
+        g.planning_rx_us = clock_now_monotonic_wall_us();
+        pthread_mutex_unlock(&g.lock);
+    } else {
+        pthread_mutex_lock(&g.lock);
+        g.reject_parse++;
+        pthread_mutex_unlock(&g.lock);
     }
 }
 
@@ -137,9 +172,12 @@ static void on_obstacles(const Message* msg, void* user_data) {
     if (!msg) return;
     ObstacleList obs;
     if (ObstacleList_deserialize(&obs, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0) {
+        pthread_mutex_lock(&g.lock);
         g.obstacles = obs;
         if (g.obstacles.count > RECORDER_MAX_OBSTACLES) g.obstacles.count = RECORDER_MAX_OBSTACLES;
         g.has_obstacles = 1;
+        g.obstacles_rx_us = clock_now_monotonic_wall_us();
+        pthread_mutex_unlock(&g.lock);
     }
 }
 
@@ -148,8 +186,11 @@ static void on_control(const Message* msg, void* user_data) {
     if (!msg) return;
     ControlCmd cmd;
     if (ControlCmd_deserialize(&cmd, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0) {
+        pthread_mutex_lock(&g.lock);
         g.control = cmd;
         g.has_control = 1;
+        g.control_rx_us = clock_now_monotonic_wall_us();
+        pthread_mutex_unlock(&g.lock);
     }
 }
 
@@ -160,6 +201,7 @@ static void on_traffic_lights(const Message* msg, void* user_data) {
     /* JSON 解析统一走 traffic_light.h 的共享 traffic_lights_parse() */
     TrafficLightCache c;
     traffic_lights_parse((const char*)((const uint8_t*)message_bus_message_data(msg)), &c);
+    pthread_mutex_lock(&g.lock);
 
     double nearest_red = 1e9;
     int has_red = 0;
@@ -179,6 +221,8 @@ static void on_traffic_lights(const Message* msg, void* user_data) {
     if (has_red) { g.tl_state = 2.0; g.tl_distance = nearest_red; }
     else if (g.tl_state < 0.0) g.tl_state = 0.0;
     g.has_scene = 1;
+    g.scene_rx_us = clock_now_monotonic_wall_us();
+    pthread_mutex_unlock(&g.lock);
 }
 
 /* ── v3: 道路几何回调 ───────────────────────────────────────── */
@@ -187,6 +231,7 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
+    pthread_mutex_lock(&g.lock);
     cJSON* j;
     j = cJSON_GetObjectItem(root, "lane_width");
     if (cJSON_IsNumber(j)) g.lane_width = j->valuedouble;
@@ -202,6 +247,8 @@ static void on_road_geometry(const Message* msg, void* user_data) {
         if (len > 1.0) g.road_curvature = 2.0 * fabs(off) / (len * len);
     }
     g.has_scene = 1;
+    g.scene_rx_us = clock_now_monotonic_wall_us();
+    pthread_mutex_unlock(&g.lock);
     cJSON_Delete(root);
 }
 
@@ -269,12 +316,50 @@ static int recorder_execute(TaskBase* task) {
     while (!task->should_stop) {
         usleep(sleep_us);
         if (task->should_stop) break;
-        /* 只在两路数据都到齐时采样，保证 (特征,标签) 完整 */
-        if (!g.has_fusion || !g.has_planning || !g.out) continue;
+        if (!g.out) continue;
+        if (g.write_error) { g.reject_write++; continue; }
+
+        /* 锁存快照（回调并发写，execute 不裸读撕裂值） */
+        pthread_mutex_lock(&g.lock);
+        int has_fusion = g.has_fusion, has_planning = g.has_planning;
+        int has_obstacles = g.has_obstacles, has_control = g.has_control;
+        int has_scene = g.has_scene, has_plan_ref = g.has_plan_ref;
+        double ego_x = g.ego_x, ego_y = g.ego_y, ego_v = g.ego_v;
+        double ego_heading = g.ego_heading, ego_yaw_rate = g.ego_yaw_rate;
+        double planning_target_speed = g.planning_target_speed;
+        double plan_ref_x = g.plan_ref_x, plan_ref_y = g.plan_ref_y;
+        double tl_state = g.tl_state, tl_distance = g.tl_distance;
+        double road_curvature = g.road_curvature;
+        double road_speed_limit = g.road_speed_limit;
+        double lane_count = g.lane_count, lane_width = g.lane_width;
+        ObstacleList obstacles_snap = g.obstacles;
+        ControlCmd control_snap = g.control;
+        uint64_t fusion_rx = g.fusion_rx_us, planning_rx = g.planning_rx_us;
+        uint64_t obstacles_rx = g.obstacles_rx_us;
+        uint64_t control_rx = g.control_rx_us, scene_rx = g.scene_rx_us;
+        pthread_mutex_unlock(&g.lock);
+
+        /* 必填源新鲜度门：fusion/planning 任一超龄不采样。源死了
+         * 锁存值永不过期地刷样本 = 拿陈旧特征配新标签污染训练集。 */
+        uint64_t now_us = clock_now_monotonic_wall_us();
+        uint64_t max_age_us = (uint64_t)(g.cfg_max_input_age_ms * 1000.0);
+        if (!has_fusion || !has_planning ||
+            now_us - fusion_rx > max_age_us ||
+            now_us - planning_rx > max_age_us) {
+            if (has_fusion && has_planning) g.reject_stale++;
+            continue;
+        }
+        /* 可选源陈旧回占位/默认值，不用旧帧冒充当前帧 */
+        int obstacles_eff = has_obstacles && now_us - obstacles_rx <= max_age_us;
+        int control_eff = has_control && now_us - control_rx <= max_age_us;
+        if (!has_scene || now_us - scene_rx > max_age_us) {
+            tl_state = -1.0; tl_distance = -1.0; road_curvature = 0.0;
+            road_speed_limit = 30.0; lane_count = 2.0; lane_width = 3.5;
+        }
 
         const Obstacle* front0 = NULL;
         const Obstacle* front1 = NULL;
-        select_front_obstacles(g.has_obstacles ? &g.obstacles : NULL, &front0, &front1);
+        select_front_obstacles(obstacles_eff ? &obstacles_snap : NULL, &front0, &front1);
 
         /* 数据质量：缺失障碍物用"远处无车"占位（type=1, conf=1, 车体系 x=500）。
          * 与 inference_node.cpp / feature_schema.py 的占位口径完全一致，保证
@@ -296,14 +381,14 @@ static int recorder_execute(TaskBase* task) {
             f1[0] = 520.0; f1[1] = 0.0; f1[2] = 0.0; f1[3] = 1.0; f1[4] = 1.0;
         }
 
-        double control_brake = g.has_control ? g.control.brake : 0.0;
-        int control_emergency_stop = g.has_control ? (g.control.emergency_stop ? 1 : 0) : 0;
-        double control_throttle = g.has_control ? g.control.throttle : 0.0;
+        double control_brake = control_eff ? control_snap.brake : 0.0;
+        int control_emergency_stop = control_eff ? (control_snap.emergency_stop ? 1 : 0) : 0;
+        double control_throttle = control_eff ? control_snap.throttle : 0.0;
 
         /* 数据质量过滤：丢脏样本（倒车/油门刹车同时踩/长时间停滞/NaN）。
          * 过滤后的样本才是干净分布，避免模型学到"倒车""原地停死"等坏行为。 */
         int reject_reason = 0;
-        if (!sample_acceptable(g.ego_v, control_throttle, control_brake, &reject_reason)) {
+        if (!sample_acceptable(ego_v, control_throttle, control_brake, &reject_reason)) {
             switch (reject_reason) {
                 case 1: g.reject_nan++; break;
                 case 2: g.reject_reverse++; break;
@@ -313,13 +398,28 @@ static int recorder_execute(TaskBase* task) {
             }
             continue;
         }
-        g.keep_count++;
+        /* 全特征+标签有限性：任一非有限不写（cJSON 会把 NaN 写成
+         * null，训练侧静默吃脏样本）。front 占位值恒有限。 */
+        {
+            double chk[] = {ego_x, ego_y, ego_v, ego_heading, ego_yaw_rate,
+                            planning_target_speed, plan_ref_x, plan_ref_y,
+                            f0[0], f0[1], f0[2], f0[4],
+                            f1[0], f1[1], f1[2], f1[4],
+                            tl_state, tl_distance, road_curvature,
+                            road_speed_limit, lane_count, lane_width,
+                            control_brake, control_throttle,
+                            control_eff ? control_snap.steering : 0.0};
+            int finite = 1;
+            for (size_t i = 0; i < sizeof(chk) / sizeof(chk[0]); i++)
+                if (!isfinite(chk[i])) finite = 0;
+            if (!finite) { g.reject_nan++; continue; }
+        }
 
         cJSON* root = cJSON_CreateObject();
         cJSON_AddStringToObject(root, "schema_version", "flowengine.e2e_sample.v2");
         cJSON_AddNumberToObject(root, "t", (double)(clock_now_realtime_us() / 1000));
 
-        {   double arr[] = {g.ego_v, g.ego_y, g.ego_heading, g.ego_yaw_rate};
+        {   double arr[] = {ego_v, ego_y, ego_heading, ego_yaw_rate};
             cJSON_AddItemToObject(root, "features", cJSON_CreateDoubleArray(arr, 4)); }
 
         /* C-3 修复：features_v2 必须为 16 维，含 front1_confidence。
@@ -331,7 +431,7 @@ static int recorder_execute(TaskBase* task) {
          * 旧 15 维数据缺 front1_confidence，导致索引错位；temporal_train.py 已改为
          * 维度不匹配硬报错，禁止静默补零混训。 */
         {   double arr[] = {
-                g.ego_v, g.ego_y, g.ego_heading, g.ego_yaw_rate,
+                ego_v, ego_y, ego_heading, ego_yaw_rate,
                 f0[0], f0[1], f0[2], f0[3], f0[4],
                 f1[0], f1[1], f1[2], f1[3], f1[4],
                 control_brake, (double)control_emergency_stop };
@@ -342,51 +442,52 @@ static int recorder_execute(TaskBase* task) {
          *   0-15: 同 features_v2
          *   16 tl_state, 17 tl_distance, 18 road_curvature,
          *   19 road_speed_limit, 20 lane_count, 21 lane_width, 22 ego_lane_offset */
-        if (g.has_plan_ref) {
-            double dx = g.plan_ref_x - g.ego_x;
-            double dy = g.plan_ref_y - g.ego_y;
-            g.ego_lane_offset = sin(g.ego_heading) * dx - cos(g.ego_heading) * dy;
+        double ego_lane_offset;
+        if (has_plan_ref) {
+            double dx = plan_ref_x - ego_x;
+            double dy = plan_ref_y - ego_y;
+            ego_lane_offset = sin(ego_heading) * dx - cos(ego_heading) * dy;
         } else {
-            g.ego_lane_offset = g.ego_y;
+            ego_lane_offset = ego_y;
         }
         {   double v3[23] = {
-                g.ego_v, g.ego_y, g.ego_heading, g.ego_yaw_rate,
+                ego_v, ego_y, ego_heading, ego_yaw_rate,
                 f0[0], f0[1], f0[2], f0[3], f0[4],
                 f1[0], f1[1], f1[2], f1[3], f1[4],
                 control_brake, (double)control_emergency_stop,
-                g.tl_state, g.tl_distance, g.road_curvature,
-                g.road_speed_limit, g.lane_count, g.lane_width, g.ego_lane_offset };
+                tl_state, tl_distance, road_curvature,
+                road_speed_limit, lane_count, lane_width, ego_lane_offset };
             cJSON_AddItemToObject(root, "features_v3", cJSON_CreateDoubleArray(v3, 23)); }
 
         /* scene_context 供 PyTorch 训练侧 build_v3_features 重建特征 */
         cJSON* scene_ctx = cJSON_CreateObject();
-        cJSON_AddNumberToObject(scene_ctx, "tl_state", g.tl_state);
-        cJSON_AddNumberToObject(scene_ctx, "tl_distance", g.tl_distance);
-        cJSON_AddNumberToObject(scene_ctx, "curvature", g.road_curvature);
-        cJSON_AddNumberToObject(scene_ctx, "speed_limit", g.road_speed_limit);
-        cJSON_AddNumberToObject(scene_ctx, "lane_count", g.lane_count);
-        cJSON_AddNumberToObject(scene_ctx, "lane_width", g.lane_width);
-        cJSON_AddNumberToObject(scene_ctx, "ego_lane_offset", g.ego_lane_offset);
+        cJSON_AddNumberToObject(scene_ctx, "tl_state", tl_state);
+        cJSON_AddNumberToObject(scene_ctx, "tl_distance", tl_distance);
+        cJSON_AddNumberToObject(scene_ctx, "curvature", road_curvature);
+        cJSON_AddNumberToObject(scene_ctx, "speed_limit", road_speed_limit);
+        cJSON_AddNumberToObject(scene_ctx, "lane_count", lane_count);
+        cJSON_AddNumberToObject(scene_ctx, "lane_width", lane_width);
+        cJSON_AddNumberToObject(scene_ctx, "ego_lane_offset", ego_lane_offset);
         cJSON_AddItemToObject(root, "scene_context", scene_ctx);
 
-        cJSON_AddNumberToObject(root, "label", g.planning_target_speed);
+        cJSON_AddNumberToObject(root, "label", planning_target_speed);
 
         cJSON* ego = cJSON_CreateObject();
-        cJSON_AddNumberToObject(ego, "x", g.ego_x);
-        cJSON_AddNumberToObject(ego, "y", g.ego_y);
-        cJSON_AddNumberToObject(ego, "v", g.ego_v);
-        cJSON_AddNumberToObject(ego, "heading", g.ego_heading);
-        cJSON_AddNumberToObject(ego, "yaw_rate", g.ego_yaw_rate);
+        cJSON_AddNumberToObject(ego, "x", ego_x);
+        cJSON_AddNumberToObject(ego, "y", ego_y);
+        cJSON_AddNumberToObject(ego, "v", ego_v);
+        cJSON_AddNumberToObject(ego, "heading", ego_heading);
+        cJSON_AddNumberToObject(ego, "yaw_rate", ego_yaw_rate);
         cJSON_AddItemToObject(root, "ego", ego);
 
         cJSON* planning = cJSON_CreateObject();
-        cJSON_AddNumberToObject(planning, "target_speed", g.planning_target_speed);
+        cJSON_AddNumberToObject(planning, "target_speed", planning_target_speed);
         cJSON_AddItemToObject(root, "planning", planning);
 
         cJSON* control = cJSON_CreateObject();
-        cJSON_AddNumberToObject(control, "throttle", g.has_control ? g.control.throttle : 0.0);
+        cJSON_AddNumberToObject(control, "throttle", control_eff ? control_snap.throttle : 0.0);
         cJSON_AddNumberToObject(control, "brake", control_brake);
-        cJSON_AddNumberToObject(control, "steering", g.has_control ? g.control.steering : 0.0);
+        cJSON_AddNumberToObject(control, "steering", control_eff ? control_snap.steering : 0.0);
         cJSON_AddBoolToObject(control, "emergency_stop", control_emergency_stop ? 1 : 0);
         cJSON_AddItemToObject(root, "control", control);
 
@@ -397,9 +498,9 @@ static int recorder_execute(TaskBase* task) {
 
         /* ── instant_reward（用于 learner reward-weighted 训练）── */
         {
-            double speed = g.ego_v;
-            double cte = g.ego_y;  /* 直路场景 ≈ CTE */
-            double steer = g.has_control ? g.control.steering : 0.0;
+            double speed = ego_v;
+            double cte = ego_y;  /* 直路场景 ≈ CTE */
+            double steer = control_eff ? control_snap.steering : 0.0;
             double r = 0.5;
             if (speed >= 8.0 && speed <= 15.0) r += 0.2;
             else if (speed < 2.0)              r -= 0.3;
@@ -415,21 +516,49 @@ static int recorder_execute(TaskBase* task) {
         }
 
         char* s = cJSON_PrintUnformatted(root);
-        fprintf(g.out, "%s\n", s);
-        free(s);
         cJSON_Delete(root);
+        if (!s) {
+            g.write_error = ENOMEM;
+            g.reject_write++;
+            LOG_ERROR("recorder", "sample serialize failed (ENOMEM), "
+                      "recording latched unhealthy after %d samples",
+                      g.sample_count);
+            continue;
+        }
+        size_t slen = strlen(s);
+        int write_ok = fwrite(s, 1, slen, g.out) == slen &&
+                       fputc('\n', g.out) != EOF &&
+                       fflush(g.out) == 0;
+        int write_errno = errno;
+        free(s);
+        if (!write_ok) {
+            /* 写失败锁存：计数不涨、health 降级、后续样本计
+             * reject_write。末行可能撕裂，JSONL 消费者须容忍
+             * 尾行不完整（与 bag salvage 同口径）。 */
+            g.write_error = write_errno ? write_errno : EIO;
+            g.reject_write++;
+            LOG_ERROR("recorder", "sample write failed (%s) after %d "
+                      "samples -> %s; recording latched unhealthy",
+                      strerror(g.write_error), g.sample_count, g.out_path);
+            continue;
+        }
         g.sample_count++;
+        g.keep_count++;
 
         if (g.sample_count % 50 == 1) {
             LOG_INFO("recorder", "#%d sample: v=%.1f y=%.2f → label(target_speed)=%.1f",
-                     g.sample_count, g.ego_v, g.ego_y, g.planning_target_speed);
+                     g.sample_count, ego_v, ego_y, planning_target_speed);
         }
     }
 
-    LOG_INFO("recorder", "stopped (%d samples → %s)", g.sample_count, g.out_path);
-    LOG_INFO("recorder", "quality: kept=%ld NaN=%ld reverse=%ld inconsistent=%ld stalled=%ld",
+    LOG_INFO("recorder", "stopped (%d samples written → %s%s)",
+             g.sample_count, g.out_path,
+             g.write_error ? ", WRITE ERROR latched" : "");
+    LOG_INFO("recorder", "quality: kept=%ld NaN=%ld reverse=%ld inconsistent=%ld "
+             "stalled=%ld stale=%ld write=%ld parse=%ld",
              g.keep_count, g.reject_nan, g.reject_reverse,
-             g.reject_inconsistent, g.reject_stalled);
+             g.reject_inconsistent, g.reject_stalled,
+             g.reject_stale, g.reject_write, g.reject_parse);
     statem_send_event(&g.sm, SM_EVENT_STOP, NULL);
     statem_send_event(&g.sm, SM_EVENT_DONE, NULL);
     return 0;
@@ -458,6 +587,7 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     g.scheduler   = scheduler;
 
     g.cfg_frequency_hz = 10.0;
+    g.cfg_max_input_age_ms = 500.0;
     strncpy(g.out_path, "/tmp/flow_train_samples.jsonl", sizeof(g.out_path) - 1);
 
     /* 数据质量过滤默认开启：正向前向驾驶模型，倒车/油门刹车同踩/长停滞都是脏样本 */
@@ -474,14 +604,27 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     g.lane_width = 3.5;
     g.ego_lane_offset = 0.0;
 
-    if (params_json) {
+    if (params_json && params_json[0]) {
         cJSON* p = cJSON_Parse(params_json);
-        if (p) {
+        if (!p) {
+            LOG_ERROR("recorder", "params_json parse failed, refusing defaults");
+            return -1;
+        }
+        {
             cJSON* j;
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "frequency_hz")) && cJSON_IsNumber(j))
                 g.cfg_frequency_hz = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "output_path")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "max_input_age_ms")) && cJSON_IsNumber(j))
+                g.cfg_max_input_age_ms = j->valuedouble;
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "output_path")) && cJSON_IsString(j)) {
+                if (strlen(j->valuestring) >= sizeof(g.out_path)) {
+                    LOG_ERROR("recorder", "output_path too long (%zu >= %zu)",
+                              strlen(j->valuestring), sizeof(g.out_path));
+                    cJSON_Delete(p);
+                    return -1;
+                }
                 strncpy(g.out_path, j->valuestring, sizeof(g.out_path) - 1);
+            }
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "filter_reverse")) && cJSON_IsNumber(j))
                 g.filter_reverse = j->valueint != 0;
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "filter_inconsistent")) && cJSON_IsNumber(j))
@@ -491,10 +634,27 @@ static int recorder_init(MessageBus* bus, Transport* transport,
             cJSON_Delete(p);
         }
     }
+    if (!isfinite(g.cfg_frequency_hz) || g.cfg_frequency_hz <= 0.0 ||
+        g.cfg_frequency_hz > 1000.0 ||
+        !isfinite(g.cfg_max_input_age_ms) ||
+        g.cfg_max_input_age_ms <= 0.0 || g.cfg_max_input_age_ms > 60000.0) {
+        LOG_ERROR("recorder", "invalid config frequency_hz=%.3f "
+                  "max_input_age_ms=%.3f",
+                  g.cfg_frequency_hz, g.cfg_max_input_age_ms);
+        return -1;
+    }
+    if (pthread_mutex_init(&g.lock, NULL) != 0) {
+        LOG_ERROR("recorder", "mutex init failed");
+        return -1;
+    }
+    g.lock_ready = 1;
 
     g.out = fopen(g.out_path, "w");
     if (!g.out) {
-        LOG_ERROR("recorder", "cannot open output file %s", g.out_path);
+        LOG_ERROR("recorder", "cannot open output file %s: %s",
+                  g.out_path, strerror(errno));
+        pthread_mutex_destroy(&g.lock);
+        g.lock_ready = 0;
         return -1;
     }
 
@@ -531,6 +691,9 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     cfg.enable_stats     = true;
     if (task_base_init(&g.taskbase, &recorder_vtable, &cfg) != 0) {
         LOG_WARN("data_recorder", "task_base_init failed");
+        fclose(g.out); g.out = NULL;
+        pthread_mutex_destroy(&g.lock);
+        g.lock_ready = 0;
         return -1;
     }
     return 0;
@@ -560,11 +723,36 @@ static void recorder_cleanup(void) {
      * 返回 0），随后释放 TaskBase 资源（互斥锁等）。 */
     task_stop(&g.taskbase);
     task_base_destroy(&g.taskbase);
-    if (g.out) { fclose(g.out); g.out = NULL; }
+    if (g.out) {
+        /* 耐久收尾全查：fflush+fsync+fclose 任一失败显式报错，
+         * 不把可能未落盘的样本报成已存。 */
+        int rc = fflush(g.out);
+#if defined(_WIN32)
+        if (rc == 0) rc = _commit(_fileno(g.out));
+#else
+        if (rc == 0) rc = fsync(fileno(g.out));
+#endif
+        int saved_errno = errno;
+        if (fclose(g.out) != 0 && rc == 0) {
+            rc = -1;
+            saved_errno = errno;
+        }
+        g.out = NULL;
+        if (rc != 0)
+            LOG_ERROR("recorder", "final flush/fsync/close failed (%s) "
+                      "for %s after %d samples written",
+                      strerror(saved_errno), g.out_path, g.sample_count);
+    }
+    if (g.lock_ready) {
+        pthread_mutex_destroy(&g.lock);
+        g.lock_ready = 0;
+    }
     LOG_INFO("recorder", "cleanup done");
 }
 
-static int recorder_health(void) { return g.out ? 0 : -1; }
+static int recorder_health(void) {
+    return (g.out && !g.write_error) ? 0 : -1;
+}
 
 static NodePlugin s_plugin = {
     .api_version   = NODE_PLUGIN_API_VERSION,

@@ -26,6 +26,7 @@
  */
 
 #include "mcap_reader.h"
+#include "record_snapshot.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -80,9 +81,9 @@ static uint32_t mcap_crc32_update(uint32_t crc, const uint8_t* data, size_t len)
 /* 校验文件区间 [start, end) 的 CRC32。0=相符，-1=不符/读失败。
  * 调用后文件位置恢复到 saved_pos。 */
 static int verify_file_crc(McapReader* r, uint64_t start, uint64_t end,
-                           uint32_t expected, long saved_pos) {
+                           uint32_t expected, int64_t saved_pos) {
     if (end < start || end > r->file_size) return -1;
-    if (fseek(r->fp, (long)start, SEEK_SET) != 0) return -1;
+    if (record_fseek64(r->fp, (int64_t)(start), SEEK_SET) != 0) return -1;
     uint32_t crc = 0;
     uint64_t left = end - start;
     uint8_t buf[65536];
@@ -93,7 +94,7 @@ static int verify_file_crc(McapReader* r, uint64_t start, uint64_t end,
         crc = mcap_crc32_update(crc, buf, got);
         left -= got;
     }
-    if (saved_pos >= 0) fseek(r->fp, saved_pos, SEEK_SET);
+    if (saved_pos >= 0) record_fseek64(r->fp, saved_pos, SEEK_SET);
     return crc == expected ? 0 : -1;
 }
 
@@ -124,9 +125,9 @@ static int read_record_header(McapReader* r, uint8_t* op, uint64_t* len) {
 
 /* 跳过 len 字节并校验不越过文件尾（fseek 越界不报错，必须先查剩余）。 */
 static int skip_record(McapReader* r, uint64_t len) {
-    long pos = ftell(r->fp);
+    int64_t pos = record_ftell64(r->fp);
     if (pos < 0 || (uint64_t)pos + len > r->file_size) return -1;
-    return fseek(r->fp, (long)len, SEEK_CUR) == 0 ? 0 : -1;
+    return record_fseek64(r->fp, (int64_t)(len), SEEK_CUR) == 0 ? 0 : -1;
 }
 
 /* 字符串字段：标准/R2 u32 长度 / legacy u16 长度。成功推进 *off。 */
@@ -409,7 +410,7 @@ static int detect_framing(FILE* fp, uint64_t file_size) {
     uint8_t buf[9 + 4096];
     size_t want = file_size - MCAP_MAGIC_LEN;
     if (want > sizeof(buf)) want = sizeof(buf);
-    if (fseek(fp, MCAP_MAGIC_LEN, SEEK_SET) != 0 ||
+    if (record_fseek64(fp, MCAP_MAGIC_LEN, SEEK_SET) != 0 ||
         fread(buf, 1, want, fp) != want)
         return -1;
     if (buf[0] != MCAP_OP_HEADER) return -1;
@@ -433,42 +434,6 @@ static int detect_framing(FILE* fp, uint64_t file_size) {
 /* ══════════════════════════════════════════════════════════ */
 
 
-/* strict 快照：把源文件整份拷贝到匿名临时文件，预验与交付只读
- * 快照。源文件在 open 后被改写/覆盖不影响已交付数据（预验保证
- * 绑定到交付的同一份字节，不是打开时刻的路径）。拷贝期间源文件
- * 变长/变短显式失败；拷贝中途被改的撕裂快照过不了 CRC 预验，
- * fail-closed。代价：strict 打开多一份文件大小的临时磁盘。 */
-static FILE* snapshot_file(const char* path) {
-    FILE* src = fopen(path, "rb");
-    if (!src) return NULL;
-    if (fseek(src, 0, SEEK_END) != 0) { fclose(src); return NULL; }
-    long size = ftell(src);
-    if (size < 0 || fseek(src, 0, SEEK_SET) != 0) {
-        fclose(src); return NULL;
-    }
-    FILE* snap = tmpfile();
-    if (!snap) { fclose(src); return NULL; }
-    uint8_t buf[65536];
-    long left = size;
-    while (left > 0) {
-        size_t want = left > (long)sizeof(buf) ? sizeof(buf)
-                                               : (size_t)left;
-        size_t got = fread(buf, 1, want, src);
-        if (got == 0 || fwrite(buf, 1, got, snap) != got) {
-            fclose(src); fclose(snap); return NULL;
-        }
-        left -= (long)got;
-    }
-    if (fgetc(src) != EOF || !feof(src)) {
-        fclose(src); fclose(snap); return NULL;  /* 拷贝期间变长 */
-    }
-    fclose(src);
-    if (fflush(snap) != 0 || fseek(snap, 0, SEEK_SET) != 0) {
-        fclose(snap); return NULL;
-    }
-    return snap;
-}
-
 /* 接管 fp 所有权（失败时关闭）。 */
 static McapReader* mcap_reader_open_fp(FILE* fp) {
     if (!fp) return NULL;
@@ -480,8 +445,8 @@ static McapReader* mcap_reader_open_fp(FILE* fp) {
         memcmp(magic, MCAP_MAGIC_LEGACY, MCAP_MAGIC_LEN) == 0;
     if (!is_std_magic && !is_legacy_magic) { fclose(fp); return NULL; }
 
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
-    long fsize = ftell(fp);
+    if (record_fseek64(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    int64_t fsize = record_ftell64(fp);
     if (fsize < 2 * MCAP_MAGIC_LEN) { fclose(fp); return NULL; }
 
     int framing = is_legacy_magic
@@ -497,7 +462,7 @@ static McapReader* mcap_reader_open_fp(FILE* fp) {
     r->speed = 1.0;
     r->loop = 0;
     r->file_size = (uint64_t)fsize;
-    fseek(fp, MCAP_MAGIC_LEN, SEEK_SET);
+    record_fseek64(fp, MCAP_MAGIC_LEN, SEEK_SET);
 
     /* Parse records up to first Message/Footer/Chunk/DataEnd/summary
      * to build channel map. 截断/越界/畸形/超限显式 open 失败，不把
@@ -508,7 +473,7 @@ static McapReader* mcap_reader_open_fp(FILE* fp) {
     int seen_header = 0;
 
     for (;;) {
-        long rec_pos = ftell(fp);
+        int64_t rec_pos = record_ftell64(fp);
         uint8_t op;
         uint64_t len64;
         if (rec_pos < 0 || read_record_header(r, &op, &len64) != 1) {
@@ -577,7 +542,7 @@ static McapReader* mcap_reader_open_fp(FILE* fp) {
         free(buf);
         if (parse_rc != 0) { fclose(fp); free(r); return NULL; }
     }
-    fseek(fp, (long)r->data_start, SEEK_SET);
+    record_fseek64(fp, (int64_t)(r->data_start), SEEK_SET);
     return r;
 }
 
@@ -596,9 +561,9 @@ static int mcap_preverify(McapReader* r) {
     uint64_t delivered_min_log_ns = 0, delivered_max_log_ns = 0;
     int saw_data_end = 0;
     int stats_records = 0;
-    if (fseek(r->fp, (long)r->data_start, SEEK_SET) != 0) return -1;
+    if (record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET) != 0) return -1;
     for (;;) {
-        long rec_pos = ftell(r->fp);
+        int64_t rec_pos = record_ftell64(r->fp);
         uint8_t op;
         uint64_t len64;
         if (rec_pos < 0 || read_record_header(r, &op, &len64) != 1)
@@ -619,7 +584,7 @@ static int mcap_preverify(McapReader* r) {
             if (read_exact(r->fp, magic, MCAP_MAGIC_LEN) != 1 ||
                 memcmp(magic, MCAP_MAGIC_STD, MCAP_MAGIC_LEN) != 0)
                 return -1;
-            long tail_pos = ftell(r->fp);
+            int64_t tail_pos = record_ftell64(r->fp);
             if (tail_pos < 0 || (uint64_t)tail_pos != r->file_size)
                 return -1;
             if (summary_start > (uint64_t)rec_pos ||
@@ -648,7 +613,7 @@ static int mcap_preverify(McapReader* r) {
                 return -1;
             uint32_t data_crc = r32(crc_buf);
             if (data_crc == 0) return -1;  /* CRC 清零降级拒绝 */
-            long saved = ftell(r->fp);
+            int64_t saved = record_ftell64(r->fp);
             if (verify_file_crc(r, 0, (uint64_t)rec_pos, data_crc,
                                 saved) != 0)
                 return -1;
@@ -734,18 +699,19 @@ static int mcap_preverify(McapReader* r) {
         return -1;  /* Chunk/Attachment/未知 op */
     }
     r->seen_data_end = 0;
+    r->statistics_records = 0;
     r->delivered_total = 0;
     r->delivered_min_log_ns = 0;
     r->delivered_max_log_ns = 0;
     memset(r->delivered_by_channel, 0, sizeof(r->delivered_by_channel));
-    return fseek(r->fp, (long)r->data_start, SEEK_SET) == 0 ? 0 : -1;
+    return record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET) == 0 ? 0 : -1;
 }
 
 McapReader* mcap_reader_open_strict(const char* path) {
     if (!path) return NULL;
     /* 预验与交付绑定同一份快照字节：源文件 open 后被改写，
      * 交付的仍是预验通过的那份，不先交付篡改消息后报错。 */
-    McapReader* r = mcap_reader_open_fp(snapshot_file(path));
+    McapReader* r = mcap_reader_open_fp(record_snapshot_file(path));
     if (!r) return NULL;
     if (r->framing != MCAP_FRAMING_STD) {
         mcap_reader_close(r);
@@ -764,7 +730,7 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
     if (!r || !msg) return -1;
 
     for (;;) {
-        long rec_pos = ftell(r->fp);
+        int64_t rec_pos = record_ftell64(r->fp);
         uint8_t op;
         uint64_t len64;
         if (rec_pos < 0 || read_record_header(r, &op, &len64) != 1)
@@ -776,6 +742,8 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
 
         if (op == MCAP_OP_FOOTER) {
             if (len64 != 20) return -1;
+            if (r->framing == MCAP_FRAMING_STD && !r->seen_data_end)
+                return -1;  /* 标准分区：Footer 前必须有 DataEnd */
             uint8_t footer[20];
             if (read_exact(r->fp, footer, sizeof(footer)) != 1) return -1;
             uint64_t summary_start = r64(footer);
@@ -787,7 +755,7 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
                                                : MCAP_MAGIC_STD,
                        MCAP_MAGIC_LEN) != 0)
                 return -1;       /* 尾 magic 缺失/与头不一致 = 截断 */
-            long tail_pos = ftell(r->fp);
+            int64_t tail_pos = record_ftell64(r->fp);
             if (tail_pos < 0 || (uint64_t)tail_pos != r->file_size)
                 return -1;       /* 尾随垃圾 ≠ 干净 EOF */
             if (summary_start > (uint64_t)rec_pos ||
@@ -832,7 +800,7 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
         if (op == MCAP_OP_CHUNK || op == MCAP_OP_ATTACHMENT)
             return -1;           /* 不支持显式报错，不静默丢数据 */
         if (r->framing != MCAP_FRAMING_LEGACY && op == MCAP_OP_DATA_END) {
-            if (len64 != 4) return -1;
+            if (len64 != 4 || r->seen_data_end) return -1;  /* 只许一条 */
             uint8_t crc_buf[4];
             if (read_exact(r->fp, crc_buf, sizeof(crc_buf)) != 1)
                 return -1;
@@ -841,7 +809,7 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
                 return -1;       /* strict 不接受 CRC 清零降级 */
             if (data_crc != 0) {
                 /* 规范：文件头到 DataEnd 记录前全部字节 */
-                long saved = ftell(r->fp);
+                int64_t saved = record_ftell64(r->fp);
                 if (verify_file_crc(r, 0, (uint64_t)rec_pos, data_crc,
                                     saved) != 0)
                     return -1;
@@ -851,6 +819,12 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
             continue;
         }
         if (op == MCAP_OP_STATISTICS && r->framing == MCAP_FRAMING_STD) {
+            /* 分区与 strict 同口径：Statistics 只许 summary 区一条。
+             * strict 交付趟重读预验已存档的同一条由 parse_statistics
+             * 相同内容放行（文件里真有两条 strict 预验已拒绝）；
+             * 流式第二条一律拒绝，不分相同与否。 */
+            if (!r->seen_data_end) return -1;
+            if (r->statistics_records > 0 && !r->strict) return -1;
             if (len64 >= 4096) return -1;
             uint8_t* buf = (uint8_t*)malloc(len ? len : 1);
             if (!buf || read_exact(r->fp, buf, len) != 1) {
@@ -859,11 +833,21 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
             int rc = parse_statistics(r, buf, len);
             free(buf);
             if (rc != 0) return -1;  /* 畸形 Statistics 不静默跳过 */
+            r->statistics_records++;
             continue;
         }
-        if (op_is_skippable(r, op) || op == MCAP_OP_HEADER ||
-            op == MCAP_OP_STATISTICS) {
-            /* 非标准形态的 Statistics 按旧口径跳过（无对账保证） */
+        if (op == MCAP_OP_HEADER)
+            return -1;  /* Header 只许首条（open 已消费），再现即分区损坏 */
+        if (op_is_skippable(r, op) || op == MCAP_OP_STATISTICS) {
+            /* summary 索引记录只许 DataEnd 后（标准分帧，与 strict
+             * 同口径）；Metadata/MessageIndex 属 data 区可先行。
+             * 非标准形态按旧口径跳过（无分区/对账保证，明说）。 */
+            if (r->framing == MCAP_FRAMING_STD && !r->seen_data_end &&
+                (op == MCAP_OP_SUMMARY_OFFSET ||
+                 op == MCAP_OP_CHUNK_INDEX ||
+                 op == MCAP_OP_METADATA_INDEX ||
+                 op == MCAP_OP_ATTACHMENT_IDX))
+                return -1;
             if (skip_record(r, len64) != 0) return -1;
             continue;
         }
@@ -879,6 +863,14 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
                                   &schema_id, schema_name,
                                   sizeof(schema_name));
             free(buf);
+            if (rc == 0 && r->framing == MCAP_FRAMING_STD &&
+                r->seen_data_end) {
+                /* summary 区只许复制已知 schema（与 strict 同口径） */
+                int known = 0;
+                for (int i = 0; i < r->schema_count; i++)
+                    if (r->schemas[i].id == schema_id) known = 1;
+                if (!known) return -1;
+            }
             if (rc != 0 ||
                 register_schema(r, schema_id, schema_name) != 0)
                 return -1;
@@ -938,10 +930,11 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
 
 int mcap_reader_seek_start(McapReader* r) {
     if (!r) return -1;
-    if (fseek(r->fp, (long)r->data_start, SEEK_SET) != 0) return -1;
+    if (record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET) != 0) return -1;
     /* 本趟交付计数清零，Statistics 对账按趟算；已登记的
      * channel/schema 与 CRC 已验标志保留。 */
     r->seen_data_end = 0;
+    r->statistics_records = 0;
     r->delivered_total = 0;
     r->delivered_min_log_ns = 0;
     r->delivered_max_log_ns = 0;

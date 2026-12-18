@@ -89,6 +89,9 @@ typedef struct {
     bool        loop;
     bool        enabled;
     bool        allow_legacy;  /* 默认 strict 回放，显式才放行降级 */
+    BagReader*  reader;        /* 全程单 reader：strict 快照只拷一份，
+                                  prepare/pre-advertise/run_replay 共用，
+                                  main 收尾统一 close */
     char        selected_topics[64][64];
     int         selected_topic_count;
 } ReplayConfig;
@@ -220,15 +223,35 @@ static int replay_consumer_count(const char* topic) {
     return consumers;
 }
 
+/* 打开（或复用）回放 reader。strict 快照整份拷贝不便宜，
+ * prepare 枚举 topic、multi 预 advertise、run_replay 播放三处
+ * 共用同一 reader，一趟启动只拷一份；所有权在 ReplayConfig，
+ * 调用方不 close，main 收尾 replay_close_reader 统一释放。
+ * play/get_topics/get_type_info 均自行定位/恢复文件位置，
+ * 顺序复用安全。 */
+static BagReader* replay_open_reader(ReplayConfig* replay) {
+    if (!replay->reader) {
+        replay->reader = replay->allow_legacy
+                             ? bag_reader_open(replay->bag_path)
+                             : bag_reader_open_strict(replay->bag_path);
+    }
+    return replay->reader;
+}
+
+static void replay_close_reader(ReplayConfig* replay) {
+    if (replay && replay->reader) {
+        bag_reader_close(replay->reader);
+        replay->reader = NULL;
+    }
+}
+
 static int prepare_replay_nodes(ReplayConfig* replay,
                                 char* error, size_t error_size) {
     if (!replay || !replay->enabled) return ERR_OK;
     if (!replay->bag_path) return ERR_INVALID_PARAM;
     replay->selected_topic_count = 0;
 
-    BagReader* reader = replay->allow_legacy
-                            ? bag_reader_open(replay->bag_path)
-                            : bag_reader_open_strict(replay->bag_path);
+    BagReader* reader = replay_open_reader(replay);
     if (!reader) {
         snprintf(error, error_size,
                  "cannot open replay bag '%s'%s", replay->bag_path,
@@ -258,7 +281,6 @@ static int prepare_replay_nodes(ReplayConfig* replay,
 
     char bag_topics[64][64];
     int total_topics = bag_reader_get_topics(reader, bag_topics, 64, NULL);
-    bag_reader_close(reader);
     if (total_topics < 0) {
         snprintf(error, error_size, "cannot enumerate replay topics from '%s'",
                  replay->bag_path);
@@ -356,9 +378,7 @@ static int run_replay(ReplayConfig* replay,
                       int duration) {
     if (!replay || !replay->enabled || !replay->bag_path) return ERR_OK;
 
-    BagReader* reader = replay->allow_legacy
-                            ? bag_reader_open(replay->bag_path)
-                            : bag_reader_open_strict(replay->bag_path);
+    BagReader* reader = replay_open_reader(replay);
     if (!reader) {
         LOG_WARN("launcher",
                  "replay: cannot open bag '%s'%s", replay->bag_path,
@@ -373,7 +393,6 @@ static int run_replay(ReplayConfig* replay,
     int rc = prepare_replay_nodes(replay, error, sizeof(error));
     if (rc != ERR_OK) {
         LOG_WARN("launcher", "replay setup failed: %s", error[0] ? error : err_str(rc));
-        bag_reader_close(reader);
         return rc;
     }
 
@@ -382,7 +401,6 @@ static int run_replay(ReplayConfig* replay,
                                  replay->selected_topic_count);
     if (rc != ERR_OK) {
         LOG_WARN("launcher", "replay advertise failed: %s", err_str(rc));
-        bag_reader_close(reader);
         return rc;
     }
 
@@ -428,7 +446,6 @@ static int run_replay(ReplayConfig* replay,
     uint64_t played = 0;
     rc = bag_reader_play_with_options(reader, &options, &played);
     if (!use_ipc) clock_set_sim_mode(false);
-    bag_reader_close(reader);
 
     if (rc == ERR_OK) {
         LOG_INFO("launcher", "replay complete: %" PRIu64 " message(s)", played);
@@ -852,6 +869,7 @@ int main(int argc, char** argv) {
         int rc = prepare_replay_nodes(&replay, error, sizeof(error));
         if (rc != ERR_OK) {
             LOG_WARN("launcher", "replay setup failed: %s", error[0] ? error : err_str(rc));
+            replay_close_reader(&replay);
             log_shutdown();
             return 1;
         }
@@ -897,25 +915,23 @@ int main(int argc, char** argv) {
                 LOG_WARN("launcher", "failed to initialize IPC replay injector");
                 if (replay_transport) transport_destroy(replay_transport);
                 if (replay_bus) message_bus_destroy(replay_bus);
+                replay_close_reader(&replay);
                 log_shutdown();
                 return 1;
             }
-            BagReader* replay_reader = replay.allow_legacy
-                ? bag_reader_open(replay.bag_path)
-                : bag_reader_open_strict(replay.bag_path);
+            BagReader* replay_reader = replay_open_reader(&replay);
             if (!replay_reader ||
                 advertise_replay_topics(replay_transport, replay_reader,
                                         replay.selected_topics,
                                         replay.selected_topic_count) != ERR_OK) {
                 LOG_WARN("launcher", "failed to pre-advertise replay IPC topics");
-                if (replay_reader) bag_reader_close(replay_reader);
+                replay_close_reader(&replay);
                 transport_stop(replay_transport);
                 transport_destroy(replay_transport);
                 message_bus_destroy(replay_bus);
                 log_shutdown();
                 return 1;
             }
-            bag_reader_close(replay_reader);
         }
 
         run_multi_process_mode(duration, stagger_ms, argv[0], config_path,
@@ -1063,6 +1079,7 @@ int main(int argc, char** argv) {
         LOG_INFO("launcher", "shutdown complete");
     }
 
+    replay_close_reader(&replay);
     clock_detach_shm();
     log_shutdown();
     return nodes_rc == 0 ? 0 : 1;
