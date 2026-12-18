@@ -81,8 +81,28 @@ bool ipc_channel_message_is_fresh(uint64_t timestamp_us, uint64_t now_us) {
  * source of truth: IPC_CHANNEL_OWNER_HEARTBEAT_TIMEOUT_SEC. */
 static bool ipc_heartbeat_stale(uint64_t heartbeat_us, uint64_t now_us) {
     if (heartbeat_us == 0) return true;
-    if (heartbeat_us > now_us) return false;  /* small clock skew */
+    if (heartbeat_us > now_us) {
+        /* Future heartbeat: same skew gate as message freshness
+         * (R3 M4). A heartbeat stamped far in the future would
+         * otherwise never age out and the hung/forged publisher
+         * would look live forever. */
+        return heartbeat_us - now_us > IPC_MESSAGE_MAX_FUTURE_SKEW_US;
+    }
     return now_us - heartbeat_us > IPC_OWNER_HEARTBEAT_TIMEOUT_US;
+}
+
+bool ipc_channel_heartbeat_is_stale(uint64_t heartbeat_us, uint64_t now_us) {
+    return ipc_heartbeat_stale(heartbeat_us, now_us);
+}
+
+/* Heartbeat age for health reporting: far-future stamps report
+ * as huge age (stale), within-skew future stamps as 0. */
+static double ipc_heartbeat_age_sec(uint64_t heartbeat_us, uint64_t now_us) {
+    if (heartbeat_us == 0) return 1e9;
+    if (heartbeat_us > now_us)
+        return heartbeat_us - now_us > IPC_MESSAGE_MAX_FUTURE_SKEW_US
+                   ? 1e9 : 0.0;
+    return (double)(now_us - heartbeat_us) / 1000000.0;
 }
 
 /* 槽内消息的结构完整性（防外来/撕裂写入被当正常消息解析）。 */
@@ -102,16 +122,22 @@ static bool ipc_message_shape_valid(const Message* msg) {
 #include <windows.h>
 #include <process.h>
 
+/* Every field a subscriber may read without the named mutex is
+ * _Atomic (R3 M2): lock-free header reads during an in-place
+ * generation swap then observe defined (possibly transient)
+ * values and fail closed via epoch/ready, never torn reads.
+ * head is only touched under the named mutex. Layout/sizes are
+ * unchanged from R2, so IPC_SHM_VERSION stays 2. */
 typedef struct {
-    uint32_t magic;
-    uint32_t version;
+    _Atomic uint32_t magic;
+    _Atomic uint32_t version;
     _Atomic uint64_t epoch;
     _Atomic int32_t  owner_pid;
-    uint32_t queue_depth;
-    uint64_t created_us;
+    _Atomic uint32_t queue_depth;
+    _Atomic uint64_t created_us;
     _Atomic uint64_t heartbeat_us;
     uint64_t head;
-    uint64_t owner_start_ticks;  /* process creation FILETIME, anti pid-reuse */
+    _Atomic uint64_t owner_start_ticks;  /* process creation FILETIME */
     _Atomic uint32_t ready;      /* release-stored last by publisher */
 } WinShmHeader;
 
@@ -155,10 +181,18 @@ struct IpcChannel {
     _Atomic uint64_t drop_count;
     _Atomic uint64_t reconnect_count;
     _Atomic int degraded;
+    _Atomic int draining;  /* degraded but draining fresh frames */
     uint64_t last_reconnect_attempt_us;
     uint64_t last_owner_check_us;
     bool owner_alive_cached;
     bool degraded_logged;
+
+    /* Local mutex serializing health snapshots against the
+     * reconnect swap/unmap and every shm_ptr/epoch/depth access
+     * (R3 M1). Lock order: state_lock -> named mutex. Functions
+     * suffixed _locked require it held. */
+    CRITICAL_SECTION state_lock;
+    bool state_lock_init;
 };
 
 static WinShmHeader* win_get_header(IpcChannel* ch) {
@@ -167,6 +201,23 @@ static WinShmHeader* win_get_header(IpcChannel* ch) {
 
 static WinShmSlot* win_get_slots(IpcChannel* ch) {
     return (WinShmSlot*)((char*)ch->shm_ptr + sizeof(WinShmHeader));
+}
+
+static void win_state_lock(IpcChannel* ch) {
+    EnterCriticalSection(&ch->state_lock);
+}
+static void win_state_unlock(IpcChannel* ch) {
+    LeaveCriticalSection(&ch->state_lock);
+}
+
+static bool win_header_identity_valid(WinShmHeader* hdr, uint64_t epoch) {
+    if (atomic_load_explicit(&hdr->ready, memory_order_acquire) != 1)
+        return false;
+    uint64_t seg_epoch = atomic_load_explicit(&hdr->epoch, memory_order_acquire);
+    return atomic_load_explicit(&hdr->magic, memory_order_acquire) == IPC_SHM_MAGIC &&
+           atomic_load_explicit(&hdr->version, memory_order_acquire) == IPC_SHM_VERSION &&
+           seg_epoch != 0 &&
+           (epoch == 0 || seg_epoch == epoch);
 }
 
 static size_t win_shm_total_size(uint32_t depth) {
@@ -245,19 +296,18 @@ static uint64_t win_make_epoch(void) {
  * ch->epoch. Returns true when the bound publisher is gone
  * (closed/dead/replaced) or its heartbeat timed out: the channel
  * is degraded and must reconnect, never silently pretend live. */
-static bool win_subscriber_degraded_now(IpcChannel* ch) {
+static bool win_subscriber_degraded_now_locked(IpcChannel* ch) {
     WinShmHeader* hdr = win_get_header(ch);
     if (!hdr) return true;
-    if (atomic_load_explicit(&hdr->ready, memory_order_acquire) != 1 ||
-        hdr->magic != IPC_SHM_MAGIC || hdr->version != IPC_SHM_VERSION ||
-        atomic_load_explicit(&hdr->epoch, memory_order_acquire) != ch->epoch)
-        return true;
+    if (!win_header_identity_valid(hdr, ch->epoch)) return true;
     int32_t owner = atomic_load_explicit(&hdr->owner_pid, memory_order_acquire);
     if (owner <= 0) return true;
     uint64_t now = win_now_us();
     if (now - ch->last_owner_check_us >= 200000ULL) {
         ch->last_owner_check_us = now;
-        ch->owner_alive_cached = win_owner_alive(owner, hdr->owner_start_ticks);
+        ch->owner_alive_cached = win_owner_alive(
+            owner, atomic_load_explicit(&hdr->owner_start_ticks,
+                                        memory_order_acquire));
     }
     if (!ch->owner_alive_cached) return true;
     uint64_t hb = atomic_load_explicit(&hdr->heartbeat_us, memory_order_acquire);
@@ -276,8 +326,13 @@ static void win_mark_degraded(IpcChannel* ch, const char* why) {
 
 /* Re-open the named mapping and adopt a newer segment generation.
  * Same-epoch + healthy clears degraded; same-epoch + stale stays
- * degraded (hung publisher, visible). Throttled by the caller. */
-static void win_try_reconnect(IpcChannel* ch) {
+ * degraded (hung publisher, visible). Throttled by the caller.
+ * Caller holds state_lock: the swap/unmap below can never race a
+ * concurrent health snapshot (R3 M1).
+ * A new generation may carry a different queue_depth: adopt the
+ * segment's actual depth/size like POSIX does from fstat
+ * (R3 M2), instead of requiring the old depth forever. */
+static void win_try_reconnect_locked(IpcChannel* ch) {
     uint64_t now = win_now_us();
     if (now - ch->last_reconnect_attempt_us < 200000ULL) return;
     ch->last_reconnect_attempt_us = now;
@@ -292,23 +347,32 @@ static void win_try_reconnect(IpcChannel* ch) {
         CloseHandle(map);
         return;
     }
-    void* ptr = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, ch->shm_size);
+    /* Map the whole mapping (size 0) and measure it: the new
+     * generation's depth is whatever the segment actually holds. */
+    void* ptr = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (!ptr) {
         CloseHandle(evt); CloseHandle(mtx); CloseHandle(map);
         return;
     }
+    MEMORY_BASIC_INFORMATION mbi;
+    size_t region = 0;
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == sizeof(mbi))
+        region = (size_t)mbi.RegionSize;
     WinShmHeader* hdr = (WinShmHeader*)ptr;
     bool adopt = false, healthy_same = false;
     uint64_t new_epoch = 0;
-    if (win_mutex_wait_ok(WaitForSingleObject(mtx, 1000))) {
+    uint32_t new_depth = 0;
+    if (region >= sizeof(WinShmHeader) &&
+        win_mutex_wait_ok(WaitForSingleObject(mtx, 1000))) {
         new_epoch = atomic_load_explicit(&hdr->epoch, memory_order_acquire);
+        new_depth = atomic_load_explicit(&hdr->queue_depth, memory_order_acquire);
         int32_t owner = atomic_load_explicit(&hdr->owner_pid, memory_order_acquire);
         uint64_t hb = atomic_load_explicit(&hdr->heartbeat_us, memory_order_acquire);
-        bool valid = atomic_load_explicit(&hdr->ready, memory_order_acquire) == 1 &&
-                     hdr->magic == IPC_SHM_MAGIC &&
-                     hdr->version == IPC_SHM_VERSION && new_epoch != 0 &&
-                     hdr->queue_depth == ch->queue_depth &&
-                     win_owner_alive(owner, hdr->owner_start_ticks);
+        bool valid = win_header_identity_valid(hdr, 0) && new_depth != 0 &&
+                     win_shm_total_size(new_depth) <= region &&
+                     win_owner_alive(owner,
+                         atomic_load_explicit(&hdr->owner_start_ticks,
+                                              memory_order_acquire));
         if (valid && new_epoch != ch->epoch) adopt = true;
         if (valid && new_epoch == ch->epoch &&
             !ipc_heartbeat_stale(hb, win_now_us())) healthy_same = true;
@@ -320,6 +384,8 @@ static void win_try_reconnect(IpcChannel* ch) {
         CloseHandle(ch->mutex_handle);
         CloseHandle(ch->map_handle);
         ch->shm_ptr = ptr;
+        ch->shm_size = win_shm_total_size(new_depth);
+        ch->queue_depth = new_depth;
         ch->map_handle = map;
         ch->mutex_handle = mtx;
         ch->event_handle = evt;
@@ -328,6 +394,7 @@ static void win_try_reconnect(IpcChannel* ch) {
         ch->last_owner_check_us = 0;  /* new owner: recheck liveness */
         atomic_fetch_add_explicit(&ch->reconnect_count, 1, memory_order_relaxed);
         atomic_store_explicit(&ch->degraded, 0, memory_order_release);
+        atomic_store_explicit(&ch->draining, 0, memory_order_release);
         ch->degraded_logged = false;
         fprintf(stderr, "[ipc_channel] channel '%s' reconnected to new "
                         "publisher generation\n", ch->channel_name);
@@ -335,34 +402,47 @@ static void win_try_reconnect(IpcChannel* ch) {
     }
     if (healthy_same) {
         atomic_store_explicit(&ch->degraded, 0, memory_order_release);
+        atomic_store_explicit(&ch->draining, 0, memory_order_release);
         ch->degraded_logged = false;
     }
     UnmapViewOfFile(ptr);
     CloseHandle(evt); CloseHandle(mtx); CloseHandle(map);
 }
 
-static int win_try_read_one(IpcChannel* ch, Message* out) {
-    if (!ch || !out) return ERR_IO;
+/* Returns ERR_OK, ERR_IO (caught up / degraded), or 1 = retry
+ * immediately (reconnected to a new generation). Caller holds
+ * state_lock for the whole read so the mapping cannot be swapped
+ * or unmapped under it (R3 M1). */
+static int win_try_read_one_locked(IpcChannel* ch, Message* out) {
     /* Drain still-fresh messages from the bound generation first;
      * reconnect happens when caught up (below), so a publisher
      * that died right after publishing does not lose its last
-     * fresh frames. */
-    bool degraded = win_subscriber_degraded_now(ch);
+     * fresh frames. Draining is explicit state: delivering a
+     * drained frame must NOT clear degraded (R3 general). */
+    bool degraded = win_subscriber_degraded_now_locked(ch);
     if (degraded)
         win_mark_degraded(ch, "publisher dead/closed/heartbeat timeout");
     WinShmHeader* hdr = win_get_header(ch);
-    if (!win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE))) return ERR_IO;
+    if (!hdr) return ERR_IO;
+    if (!win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE)))
+        return ERR_IO;
 
-    /* 段身份/代际与打开时不一致：残留段被换代或外来写入，不投递。 */
-    if (hdr->magic != IPC_SHM_MAGIC || hdr->version != IPC_SHM_VERSION ||
-        atomic_load_explicit(&hdr->epoch, memory_order_acquire) != ch->epoch ||
-        hdr->queue_depth == 0) {
+    /* Segment identity/generation changed under the mapping
+     * (in-place Windows generation swap): never serve it, and
+     * trigger reconnect here so recv_once callers also self-heal
+     * instead of spinning on the dead epoch forever (R3 M2). */
+    uint32_t depth = atomic_load_explicit(&hdr->queue_depth,
+                                          memory_order_acquire);
+    if (depth == 0 || depth != ch->queue_depth ||
+        !win_header_identity_valid(hdr, ch->epoch)) {
         ReleaseMutex(ch->mutex_handle);
         win_mark_degraded(ch, "segment generation changed");
-        return ERR_IO;
+        atomic_store_explicit(&ch->draining, 0, memory_order_release);
+        win_try_reconnect_locked(ch);
+        return atomic_load_explicit(&ch->degraded, memory_order_acquire)
+                   ? ERR_IO : 1;
     }
 
-    uint32_t depth = hdr->queue_depth;
     WinShmSlot* slots = win_get_slots(ch);
     uint64_t now_us = win_now_us();
 
@@ -382,10 +462,11 @@ static int win_try_read_one(IpcChannel* ch, Message* out) {
         }
         if (ch->read_cursor >= head) {
             ReleaseMutex(ch->mutex_handle);
+            atomic_store_explicit(&ch->draining, 0, memory_order_release);
             if (degraded) {
-                win_try_reconnect(ch);
+                win_try_reconnect_locked(ch);
                 if (!atomic_load_explicit(&ch->degraded, memory_order_acquire))
-                    return win_try_read_one(ch, out);  /* new generation */
+                    return 1;  /* new generation: retry */
             }
             return ERR_IO;
         }
@@ -400,10 +481,41 @@ static int win_try_read_one(IpcChannel* ch, Message* out) {
         }
         *out = slot->msg;
         ReleaseMutex(ch->mutex_handle);
-        atomic_store_explicit(&ch->degraded, 0, memory_order_release);
-        ch->degraded_logged = false;
+        if (degraded) {
+            /* Still draining the dead generation's fresh frames:
+             * degraded stays set until reconnect/heal. */
+            atomic_store_explicit(&ch->draining, 1, memory_order_release);
+        } else {
+            atomic_store_explicit(&ch->degraded, 0, memory_order_release);
+            atomic_store_explicit(&ch->draining, 0, memory_order_release);
+            ch->degraded_logged = false;
+        }
         return ERR_OK;
     }
+}
+
+static int win_try_read_one(IpcChannel* ch, Message* out) {
+    if (!ch || !out) return ERR_IO;
+    win_state_lock(ch);
+    int rc;
+    do {
+        rc = win_try_read_one_locked(ch, out);
+    } while (rc == 1);
+    win_state_unlock(ch);
+    return rc;
+}
+
+/* Snapshot callbacks under state_lock, invoke outside it. */
+static int win_snapshot_callbacks(IpcChannel* ch, MessageCallback* cbs,
+                                  void** datas) {
+    win_state_lock(ch);
+    int n = ch->cb_count;
+    for (int i = 0; i < n; i++) {
+        cbs[i] = ch->callbacks[i];
+        datas[i] = ch->callback_data[i];
+    }
+    win_state_unlock(ch);
+    return n;
 }
 
 static unsigned __stdcall win_recv_thread_fn(void* arg) {
@@ -413,26 +525,44 @@ static unsigned __stdcall win_recv_thread_fn(void* arg) {
         int delivered = 0;
         while (win_try_read_one(ch, &msg) == ERR_OK) {
             delivered = 1;
-            for (int i = 0; i < ch->cb_count; i++) {
-                if (ch->callbacks[i]) ch->callbacks[i](&msg, ch->callback_data[i]);
-            }
+            MessageCallback cbs[8]; void* datas[8];
+            int n = win_snapshot_callbacks(ch, cbs, datas);
+            for (int i = 0; i < n; i++)
+                if (cbs[i]) cbs[i](&msg, datas[i]);
         }
         if (delivered) continue;
-        if (win_subscriber_degraded_now(ch)) {
+        win_state_lock(ch);
+        if (win_subscriber_degraded_now_locked(ch)) {
             win_mark_degraded(ch, "publisher dead/closed/heartbeat timeout");
-            win_try_reconnect(ch);
+            win_try_reconnect_locked(ch);
         }
+        /* Wait holding state_lock (bounded 50ms): reconnect swaps
+         * and closes the event handle under the same lock, so the
+         * handle waited on can never be closed under us. */
         (void)WaitForSingleObject(ch->event_handle, 50);
+        win_state_unlock(ch);
     }
     return 0;
 }
 
+static IpcChannel* win_open_fail(IpcChannel* ch) {
+    if (ch->shm_ptr) UnmapViewOfFile(ch->shm_ptr);
+    if (ch->event_handle) CloseHandle(ch->event_handle);
+    if (ch->mutex_handle) CloseHandle(ch->mutex_handle);
+    if (ch->map_handle) CloseHandle(ch->map_handle);
+    if (ch->state_lock_init) DeleteCriticalSection(&ch->state_lock);
+    free(ch);
+    return NULL;
+}
+
 IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
                               uint32_t queue_depth) {
-    if (!channel_name || queue_depth == 0) return NULL;
+    if (!channel_name || !channel_name[0] || queue_depth == 0) return NULL;
 
     IpcChannel* ch = (IpcChannel*)calloc(1, sizeof(IpcChannel));
     if (!ch) return NULL;
+    InitializeCriticalSection(&ch->state_lock);
+    ch->state_lock_init = true;
 
     ch->role = role;
     ch->queue_depth = queue_depth;
@@ -448,57 +578,63 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
          * place, so the mutex + epoch check is the equivalent
          * protocol — semantics aligned, mechanism differs. */
         ch->mutex_handle = CreateMutexA(NULL, FALSE, ch->mutex_name);
-        if (!ch->mutex_handle) { free(ch); return NULL; }
+        if (!ch->mutex_handle) return win_open_fail(ch);
         ch->event_handle = CreateEventA(NULL, FALSE, FALSE, ch->event_name);
-        if (!ch->event_handle) {
-            CloseHandle(ch->mutex_handle); free(ch); return NULL;
-        }
+        if (!ch->event_handle) return win_open_fail(ch);
         ch->map_handle = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
                                             0, (DWORD)ch->shm_size, ch->map_name);
-        if (!ch->map_handle) {
-            CloseHandle(ch->event_handle); CloseHandle(ch->mutex_handle);
-            free(ch); return NULL;
-        }
+        if (!ch->map_handle) return win_open_fail(ch);
         bool already_existed = (GetLastError() == ERROR_ALREADY_EXISTS);
-        ch->shm_ptr = MapViewOfFile(ch->map_handle, FILE_MAP_ALL_ACCESS, 0, 0, ch->shm_size);
-        if (!ch->shm_ptr) {
-            CloseHandle(ch->event_handle); CloseHandle(ch->mutex_handle);
-            CloseHandle(ch->map_handle); free(ch); return NULL;
+        /* Map whole mapping: an existing segment may be larger
+         * (previous generation with a bigger depth). */
+        ch->shm_ptr = MapViewOfFile(ch->map_handle, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!ch->shm_ptr) return win_open_fail(ch);
+        /* An existing mapping cannot grow: if the previous
+         * generation was smaller than this depth needs, fail
+         * explicitly instead of memset-ing past the mapping.
+         * (Depth shrink/equal adopts fine; grow requires the old
+         * mapping to be fully released first.) */
+        MEMORY_BASIC_INFORMATION mbi;
+        size_t region = 0;
+        if (VirtualQuery(ch->shm_ptr, &mbi, sizeof(mbi)) == sizeof(mbi))
+            region = (size_t)mbi.RegionSize;
+        if (region < ch->shm_size) {
+            fprintf(stderr, "[ipc_channel] channel '%s': existing mapping "
+                            "too small for depth %u; refusing\n",
+                    channel_name, queue_depth);
+            return win_open_fail(ch);
         }
-        if (!win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE))) {
-            UnmapViewOfFile(ch->shm_ptr);
-            CloseHandle(ch->event_handle); CloseHandle(ch->mutex_handle);
-            CloseHandle(ch->map_handle); free(ch); return NULL;
-        }
+        if (!win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE)))
+            return win_open_fail(ch);
         WinShmHeader* hdr = win_get_header(ch);
         /* Single-publisher invariant: a live publisher already owns
          * this segment — refuse explicitly instead of split-brain. */
-        if (already_existed &&
-            atomic_load_explicit(&hdr->ready, memory_order_acquire) == 1 &&
-            hdr->magic == IPC_SHM_MAGIC && hdr->version == IPC_SHM_VERSION &&
+        if (already_existed && win_header_identity_valid(hdr, 0) &&
             win_owner_alive(atomic_load_explicit(&hdr->owner_pid, memory_order_acquire),
-                            hdr->owner_start_ticks)) {
+                            atomic_load_explicit(&hdr->owner_start_ticks,
+                                                 memory_order_acquire))) {
             fprintf(stderr, "[ipc_channel] channel '%s' already has a live "
                             "publisher; refusing second publisher\n", channel_name);
             ReleaseMutex(ch->mutex_handle);
-            UnmapViewOfFile(ch->shm_ptr);
-            CloseHandle(ch->event_handle); CloseHandle(ch->mutex_handle);
-            CloseHandle(ch->map_handle); free(ch); return NULL;
+            return win_open_fail(ch);
         }
         /* Generation swap under the named mutex: mapped subscribers
          * block in try_read, then observe the new epoch and go
-         * degraded/reconnect instead of reading torn state. */
+         * degraded/reconnect instead of reading torn state. Only
+         * our own generation's footprint is cleared. */
         memset(ch->shm_ptr, 0, ch->shm_size);
-        hdr->magic = IPC_SHM_MAGIC;
-        hdr->version = IPC_SHM_VERSION;
+        uint64_t created_us = win_now_us();
+        atomic_store_explicit(&hdr->magic, IPC_SHM_MAGIC, memory_order_relaxed);
+        atomic_store_explicit(&hdr->version, IPC_SHM_VERSION, memory_order_relaxed);
         atomic_store_explicit(&hdr->epoch, win_make_epoch(), memory_order_relaxed);
         atomic_store_explicit(&hdr->owner_pid, (int32_t)GetCurrentProcessId(),
                               memory_order_relaxed);
-        hdr->owner_start_ticks = win_self_start_ticks();
-        hdr->created_us = win_now_us();
-        atomic_store_explicit(&hdr->heartbeat_us, hdr->created_us, memory_order_relaxed);
+        atomic_store_explicit(&hdr->owner_start_ticks, win_self_start_ticks(),
+                              memory_order_relaxed);
+        atomic_store_explicit(&hdr->created_us, created_us, memory_order_relaxed);
+        atomic_store_explicit(&hdr->heartbeat_us, created_us, memory_order_relaxed);
         hdr->head = 0;
-        hdr->queue_depth = queue_depth;
+        atomic_store_explicit(&hdr->queue_depth, queue_depth, memory_order_relaxed);
         atomic_thread_fence(memory_order_release);
         atomic_store_explicit(&hdr->ready, 1, memory_order_release);
         ch->epoch = atomic_load_explicit(&hdr->epoch, memory_order_relaxed);
@@ -506,39 +642,41 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
         SetEvent(ch->event_handle);  /* wake subscribers to reconnect */
     } else {
         ch->map_handle = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, ch->map_name);
-        if (!ch->map_handle) { free(ch); return NULL; }
+        if (!ch->map_handle) return win_open_fail(ch);
         ch->mutex_handle = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, ch->mutex_name);
-        if (!ch->mutex_handle) { CloseHandle(ch->map_handle); free(ch); return NULL; }
+        if (!ch->mutex_handle) return win_open_fail(ch);
         ch->event_handle = OpenEventA(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, ch->event_name);
-        if (!ch->event_handle) {
-            CloseHandle(ch->mutex_handle); CloseHandle(ch->map_handle);
-            free(ch); return NULL;
-        }
-        ch->shm_ptr = MapViewOfFile(ch->map_handle, FILE_MAP_ALL_ACCESS, 0, 0, ch->shm_size);
-        if (!ch->shm_ptr) {
-            CloseHandle(ch->event_handle); CloseHandle(ch->mutex_handle);
-            CloseHandle(ch->map_handle); free(ch); return NULL;
-        }
+        if (!ch->event_handle) return win_open_fail(ch);
+        /* Adopt the publisher's actual depth (POSIX parity, R3 M2):
+         * map the whole mapping and measure it. */
+        ch->shm_ptr = MapViewOfFile(ch->map_handle, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!ch->shm_ptr) return win_open_fail(ch);
+        MEMORY_BASIC_INFORMATION mbi;
+        size_t region = 0;
+        if (VirtualQuery(ch->shm_ptr, &mbi, sizeof(mbi)) == sizeof(mbi))
+            region = (size_t)mbi.RegionSize;
         /* Header validation under the named mutex: never read a
          * segment mid-generation-swap. */
         WinShmHeader* hdr = win_get_header(ch);
         bool valid = false;
-        if (win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE))) {
-            valid = atomic_load_explicit(&hdr->ready, memory_order_acquire) == 1 &&
-                    hdr->magic == IPC_SHM_MAGIC && hdr->version == IPC_SHM_VERSION &&
-                    atomic_load_explicit(&hdr->epoch, memory_order_acquire) != 0 &&
-                    hdr->queue_depth == queue_depth &&
-                    win_owner_alive(atomic_load_explicit(&hdr->owner_pid, memory_order_acquire),
-                                    hdr->owner_start_ticks);
-            if (valid)
+        if (region >= sizeof(WinShmHeader) &&
+            win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE))) {
+            uint32_t depth = atomic_load_explicit(&hdr->queue_depth,
+                                                  memory_order_acquire);
+            valid = win_header_identity_valid(hdr, 0) && depth != 0 &&
+                    win_shm_total_size(depth) <= region &&
+                    win_owner_alive(
+                        atomic_load_explicit(&hdr->owner_pid, memory_order_acquire),
+                        atomic_load_explicit(&hdr->owner_start_ticks,
+                                             memory_order_acquire));
+            if (valid) {
                 ch->epoch = atomic_load_explicit(&hdr->epoch, memory_order_acquire);
+                ch->queue_depth = depth;
+                ch->shm_size = win_shm_total_size(depth);
+            }
             ReleaseMutex(ch->mutex_handle);
         }
-        if (!valid) {
-            UnmapViewOfFile(ch->shm_ptr);
-            CloseHandle(ch->event_handle); CloseHandle(ch->mutex_handle);
-            CloseHandle(ch->map_handle); free(ch); return NULL;
-        }
+        if (!valid) return win_open_fail(ch);
     }
     return ch;
 }
@@ -546,6 +684,10 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
 void ipc_channel_close(IpcChannel* ch) {
     if (!ch) return;
     ipc_channel_stop(ch);
+    /* state_lock: unmap cannot race a health snapshot or an
+     * in-flight reconnect swap (R3 M1). Callers must still not
+     * use the handle after close (object lifetime). */
+    win_state_lock(ch);
     if (ch->role == IPC_ROLE_PUBLISHER && ch->shm_ptr && ch->mutex_handle &&
         win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE))) {
         WinShmHeader* hdr = win_get_header(ch);
@@ -557,9 +699,12 @@ void ipc_channel_close(IpcChannel* ch) {
         if (ch->event_handle) SetEvent(ch->event_handle);
     }
     if (ch->shm_ptr) UnmapViewOfFile(ch->shm_ptr);
+    ch->shm_ptr = NULL;
     if (ch->event_handle) CloseHandle(ch->event_handle);
     if (ch->mutex_handle) CloseHandle(ch->mutex_handle);
     if (ch->map_handle) CloseHandle(ch->map_handle);
+    win_state_unlock(ch);
+    if (ch->state_lock_init) DeleteCriticalSection(&ch->state_lock);
     free(ch);
 }
 
@@ -567,17 +712,22 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
                         const void* data, uint32_t size) {
     if (!ch || ch->role != IPC_ROLE_PUBLISHER) return ERR_IO;
     if (!topic || size > MSG_BUS_MAX_DATA_SIZE) return ERR_IO;
-    if (!win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE)))
+    win_state_lock(ch);
+    if (!win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE))) {
+        win_state_unlock(ch);
         return ERR_IO;
+    }
     WinShmHeader* hdr = win_get_header(ch);
-    if (!hdr || hdr->queue_depth == 0 || hdr->magic != IPC_SHM_MAGIC ||
-        atomic_load_explicit(&hdr->epoch, memory_order_acquire) != ch->epoch) {
+    uint32_t depth = hdr ? atomic_load_explicit(&hdr->queue_depth,
+                                                memory_order_acquire) : 0;
+    if (!hdr || depth == 0 || !win_header_identity_valid(hdr, ch->epoch)) {
         ReleaseMutex(ch->mutex_handle);
+        win_state_unlock(ch);
         return ERR_IO;
     }
     WinShmSlot* slots = win_get_slots(ch);
     uint64_t idx = hdr->head;
-    WinShmSlot* slot = &slots[idx % hdr->queue_depth];
+    WinShmSlot* slot = &slots[idx % depth];
     memset(&slot->msg, 0, sizeof(slot->msg));
     snprintf(slot->msg.topic, MSG_BUS_MAX_TOPIC_LEN, "%s", topic);
     if (sender) snprintf(slot->msg.sender, MSG_BUS_MAX_SENDER_LEN, "%s", sender);
@@ -591,22 +741,28 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
     hdr->head = idx + 1;
     ReleaseMutex(ch->mutex_handle);
     SetEvent(ch->event_handle);
+    win_state_unlock(ch);
     return ERR_OK;
 }
 
 int ipc_channel_subscribe(IpcChannel* ch, MessageCallback callback, void* user_data) {
     if (!ch || !callback) return ERR_IO;
-    if (ch->cb_count >= 8) return ERR_IO;
+    win_state_lock(ch);
+    if (ch->cb_count >= 8) {
+        win_state_unlock(ch);
+        return ERR_IO;
+    }
     ch->callbacks[ch->cb_count] = callback;
     ch->callback_data[ch->cb_count] = user_data;
     ch->cb_count++;
+    win_state_unlock(ch);
     return ERR_OK;
 }
 
 int ipc_channel_start(IpcChannel* ch) {
     if (!ch) return ERR_IO;
-    if (ch->recv_running) return ERR_OK;
-    InterlockedExchange(&ch->recv_running, 1);
+    if (InterlockedCompareExchange(&ch->recv_running, 1, 0) != 0)
+        return ERR_OK;
     uintptr_t h = _beginthreadex(NULL, 0, win_recv_thread_fn, ch, 0, NULL);
     if (!h) {
         InterlockedExchange(&ch->recv_running, 0);
@@ -617,9 +773,12 @@ int ipc_channel_start(IpcChannel* ch) {
 }
 
 void ipc_channel_stop(IpcChannel* ch) {
-    if (!ch || !ch->recv_running) return;
-    InterlockedExchange(&ch->recv_running, 0);
-    SetEvent(ch->event_handle);
+    if (!ch) return;
+    if (InterlockedExchange(&ch->recv_running, 0) == 0 && !ch->recv_thread)
+        return;
+    win_state_lock(ch);
+    if (ch->event_handle) SetEvent(ch->event_handle);
+    win_state_unlock(ch);
     if (ch->recv_thread) {
         WaitForSingleObject(ch->recv_thread, INFINITE);
         CloseHandle(ch->recv_thread);
@@ -633,15 +792,19 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
     for (;;) {
         Message msg;
         if (win_try_read_one(ch, &msg) == ERR_OK) {
-            for (int i = 0; i < ch->cb_count; i++) {
-                if (ch->callbacks[i]) ch->callbacks[i](&msg, ch->callback_data[i]);
-            }
+            MessageCallback cbs[8]; void* datas[8];
+            int n = win_snapshot_callbacks(ch, cbs, datas);
+            for (int i = 0; i < n; i++)
+                if (cbs[i]) cbs[i](&msg, datas[i]);
             return ERR_OK;
         }
         if (timeout_ms != 0 && win_now_us() >= deadline) return ERR_IO;
-        /* Bounded wait so degraded/reconnect is rechecked even when
-         * no event fires (publisher crashed without signaling). */
+        /* Bounded wait under state_lock (handle cannot be closed
+         * by a concurrent reconnect) so degraded/reconnect is
+         * rechecked even when no event fires. */
+        win_state_lock(ch);
         (void)WaitForSingleObject(ch->event_handle, 50);
+        win_state_unlock(ch);
     }
 }
 
@@ -656,21 +819,26 @@ void ipc_channel_reset_drop_count(IpcChannel* ch) {
 int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out) {
     if (!ch || !out) return ERR_IO;
     memset(out, 0, sizeof(*out));
+    /* Whole snapshot under state_lock: epoch/owner/heartbeat all
+     * describe the same mapping generation, and the mapping
+     * cannot be unmapped by a concurrent reconnect (R3 M1). */
+    win_state_lock(ch);
     out->degraded = atomic_load_explicit(&ch->degraded, memory_order_acquire) != 0 ||
-                    (ch->role == IPC_ROLE_SUBSCRIBER && win_subscriber_degraded_now(ch));
+                    (ch->role == IPC_ROLE_SUBSCRIBER &&
+                     win_subscriber_degraded_now_locked(ch));
+    out->draining = out->degraded &&
+        atomic_load_explicit(&ch->draining, memory_order_acquire) != 0;
     out->drop_count = ipc_channel_get_drop_count(ch);
     out->reconnect_count = atomic_load_explicit(&ch->reconnect_count, memory_order_relaxed);
     out->epoch = ch->epoch;
     WinShmHeader* hdr = win_get_header(ch);
+    out->heartbeat_age_sec = 1e9;
     if (hdr) {
         out->owner_pid = atomic_load_explicit(&hdr->owner_pid, memory_order_acquire);
         uint64_t hb = atomic_load_explicit(&hdr->heartbeat_us, memory_order_acquire);
-        uint64_t now = win_now_us();
-        out->heartbeat_age_sec = (hb == 0) ? 1e9
-            : (hb > now ? 0.0 : (double)(now - hb) / 1000000.0);
-    } else {
-        out->heartbeat_age_sec = 1e9;
+        out->heartbeat_age_sec = ipc_heartbeat_age_sec(hb, win_now_us());
     }
+    win_state_unlock(ch);
     return ERR_OK;
 }
 
@@ -700,15 +868,19 @@ bool ipc_channel_is_degraded(IpcChannel* ch) {
 typedef struct {
     pthread_mutex_t mutex;      /* protects head + slot array */
     pthread_cond_t  cond;       /* broadcast by publisher after each write */
-    uint32_t  magic;        /* IPC_SHM_MAGIC */
-    uint32_t  version;      /* IPC_SHM_VERSION */
+    /* Every field read without the segment mutex is _Atomic
+     * (R3 M2 parity): lock-free identity/health reads observe
+     * defined values, never torn ones. head is mutex-only.
+     * Layout/sizes unchanged from R2; version stays 2. */
+    _Atomic uint32_t magic;        /* IPC_SHM_MAGIC */
+    _Atomic uint32_t version;      /* IPC_SHM_VERSION */
     _Atomic uint64_t epoch;        /* generation id of this publisher incarnation */
     _Atomic int32_t  owner_pid;    /* publisher pid; 0 = explicitly closed */
-    uint32_t  queue_depth;  /* capacity (number of slots) */
-    uint64_t  created_us;   /* monotonic us at segment creation */
+    _Atomic uint32_t queue_depth;  /* capacity (number of slots) */
+    _Atomic uint64_t created_us;   /* monotonic us at segment creation */
     _Atomic uint64_t heartbeat_us; /* monotonic us of last publish; 0 = closed */
     uint64_t  head;         /* monotonic count of messages ever written */
-    uint64_t  owner_start_ticks; /* /proc/<pid>/stat starttime, anti pid-reuse */
+    _Atomic uint64_t owner_start_ticks; /* /proc/<pid>/stat starttime */
     _Atomic uint32_t ready; /* release-stored last; subscribers acquire-load
                                it before trusting any other header field,
                                so lock-free header reads cannot tear */
@@ -768,6 +940,7 @@ struct IpcChannel {
     _Atomic uint64_t drop_count;
     _Atomic uint64_t reconnect_count;
     _Atomic int      degraded;
+    _Atomic int      draining;  /* degraded but draining fresh frames */
     uint64_t  last_reconnect_attempt_us;
     uint64_t  last_owner_check_us;
     bool      owner_alive_cached;
@@ -777,13 +950,27 @@ struct IpcChannel {
     int       cb_count;
 
     pthread_t recv_thread;
-    volatile bool recv_running;   /* read by recv thread + writer; volatile for visibility */
+    _Atomic int recv_running;
+
+    /* Local mutex serializing health snapshots against the
+     * reconnect swap/unmap and every shm_ptr/epoch/depth/arena
+     * access (R3 M1). Lock order: state_mutex -> segment mutex.
+     * Functions suffixed _locked require it held. */
+    pthread_mutex_t state_mutex;
+    bool state_mutex_init;
 
     ShmArena* arena;              /* >4KB payload SHM arena */
     char      arena_name[SHM_ARENA_NAME_MAX];
 };
 
 /* ── Helpers ─────────────────────────────────────────── */
+
+static void ipc_state_lock(IpcChannel* ch) {
+    pthread_mutex_lock(&ch->state_mutex);
+}
+static void ipc_state_unlock(IpcChannel* ch) {
+    pthread_mutex_unlock(&ch->state_mutex);
+}
 
 static ShmHeader* get_header(IpcChannel* ch) {
     return (ShmHeader*)ch->shm_ptr;
@@ -874,8 +1061,8 @@ static bool ipc_header_identity_valid(const ShmHeader* hdr, uint64_t epoch) {
     if (atomic_load_explicit(&hdr->ready, memory_order_acquire) != 1)
         return false;
     uint64_t seg_epoch = atomic_load_explicit(&hdr->epoch, memory_order_acquire);
-    return hdr->magic == IPC_SHM_MAGIC &&
-           hdr->version == IPC_SHM_VERSION &&
+    return atomic_load_explicit(&hdr->magic, memory_order_acquire) == IPC_SHM_MAGIC &&
+           atomic_load_explicit(&hdr->version, memory_order_acquire) == IPC_SHM_VERSION &&
            seg_epoch != 0 &&
            (epoch == 0 || seg_epoch == epoch);
 }
@@ -915,10 +1102,12 @@ static bool ipc_map_subscriber_segment(const char* shm_name, IpcSegMap* out) {
      * torn even though this read is lock-free (R2 G7). */
     uint32_t depth = (uint32_t)(slots_size / sizeof(ShmSlot));
     bool valid = ipc_header_identity_valid(hdr, 0) &&
-                 hdr->queue_depth == depth &&
+                 atomic_load_explicit(&hdr->queue_depth,
+                                      memory_order_acquire) == depth &&
                  ipc_owner_alive(
                      atomic_load_explicit(&hdr->owner_pid, memory_order_acquire),
-                     hdr->owner_start_ticks);
+                     atomic_load_explicit(&hdr->owner_start_ticks,
+                                          memory_order_acquire));
     if (!valid) {
         flow_pal_shared_memory_unmap(ptr, actual);
         close(fd);
@@ -932,7 +1121,7 @@ static bool ipc_map_subscriber_segment(const char* shm_name, IpcSegMap* out) {
     return true;
 }
 
-static bool ipc_subscriber_degraded_now(IpcChannel* ch) {
+static bool ipc_subscriber_degraded_now_locked(IpcChannel* ch) {
     if (!ch->shm_ptr || ch->shm_ptr == MAP_FAILED) return true;
     ShmHeader* hdr = get_header(ch);
     if (!ipc_header_identity_valid(hdr, ch->epoch)) return true;
@@ -944,7 +1133,9 @@ static bool ipc_subscriber_degraded_now(IpcChannel* ch) {
     uint64_t now = clock_now_monotonic_wall_us();
     if (now - ch->last_owner_check_us >= 200000ULL) {
         ch->last_owner_check_us = now;
-        ch->owner_alive_cached = ipc_owner_alive(owner, hdr->owner_start_ticks);
+        ch->owner_alive_cached = ipc_owner_alive(
+            owner, atomic_load_explicit(&hdr->owner_start_ticks,
+                                        memory_order_acquire));
     }
     if (!ch->owner_alive_cached) return true;
     uint64_t hb = atomic_load_explicit(&hdr->heartbeat_us, memory_order_acquire);
@@ -966,7 +1157,7 @@ static void ipc_mark_degraded(IpcChannel* ch, const char* why) {
  * subscriber must not sit on the dead mapping forever silently.
  * Same-epoch healthy clears degraded; same-epoch stale (hung
  * publisher) stays degraded and visible. Throttled to 5 Hz. */
-static void ipc_try_reconnect(IpcChannel* ch) {
+static void ipc_try_reconnect_locked(IpcChannel* ch) {
     uint64_t now = clock_now_monotonic_wall_us();
     if (now - ch->last_reconnect_attempt_us < 200000ULL) return;
     ch->last_reconnect_attempt_us = now;
@@ -977,6 +1168,7 @@ static void ipc_try_reconnect(IpcChannel* ch) {
         uint64_t hb = atomic_load_explicit(&hdr->heartbeat_us, memory_order_acquire);
         if (!ipc_heartbeat_stale(hb, clock_now_monotonic_wall_us())) {
             atomic_store_explicit(&ch->degraded, 0, memory_order_release);
+            atomic_store_explicit(&ch->draining, 0, memory_order_release);
             ch->degraded_logged = false;
         }
         flow_pal_shared_memory_unmap(seg.ptr, seg.size);
@@ -1005,6 +1197,7 @@ static void ipc_try_reconnect(IpcChannel* ch) {
     if (old_fd >= 0) close(old_fd);
     atomic_fetch_add_explicit(&ch->reconnect_count, 1, memory_order_relaxed);
     atomic_store_explicit(&ch->degraded, 0, memory_order_release);
+    atomic_store_explicit(&ch->draining, 0, memory_order_release);
     ch->degraded_logged = false;
     fprintf(stderr, "[ipc_channel] channel '%s' reconnected to new "
                     "publisher generation\n", ch->channel_name);
@@ -1012,9 +1205,21 @@ static void ipc_try_reconnect(IpcChannel* ch) {
 
 /* ── Open ─────────────────────────────────────────────── */
 
+static IpcChannel* ipc_open_fail(IpcChannel* ch, int lock_fd, bool unlink_seg) {
+    if (ch->arena) shm_arena_destroy(ch->arena, false);
+    if (ch->shm_ptr && ch->shm_ptr != MAP_FAILED)
+        flow_pal_shared_memory_unmap(ch->shm_ptr, ch->shm_size);
+    if (ch->shm_fd >= 0) close(ch->shm_fd);
+    if (unlink_seg) flow_pal_shared_memory_unlink(ch->shm_name);
+    if (lock_fd >= 0) close(lock_fd);  /* releases flock */
+    if (ch->state_mutex_init) pthread_mutex_destroy(&ch->state_mutex);
+    free(ch);
+    return NULL;
+}
+
 IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
                               uint32_t queue_depth) {
-    if (!channel_name || queue_depth == 0) return NULL;
+    if (!channel_name || !channel_name[0] || queue_depth == 0) return NULL;
     if (!flow_pal_has_capability(FLOW_PAL_CAP_SHARED_MEMORY_IPC)) {
         errno = ENOTSUP;
         return NULL;
@@ -1022,6 +1227,11 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
 
     IpcChannel* ch = (IpcChannel*)calloc(1, sizeof(IpcChannel));
     if (!ch) return NULL;
+    if (pthread_mutex_init(&ch->state_mutex, NULL) != 0) {
+        free(ch);
+        return NULL;
+    }
+    ch->state_mutex_init = true;
 
     ch->role        = role;
     ch->queue_depth = queue_depth;
@@ -1035,14 +1245,38 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
         /* Serialize publisher creation per channel with an flock:
          * check-live + unlink + O_EXCL create + ready must be one
          * critical section, otherwise two racing publishers can
-         * unlink each other's fresh segment (split-brain). */
+         * unlink each other's fresh segment (split-brain).
+         * Fail-closed (R3 M3): if the lock file cannot be opened,
+         * owned, chmodded or flocked, refuse to create the
+         * segment at all — proceeding unlocked reopens the
+         * split-brain race this lock exists to close. */
+        char safe_name[64];
+        snprintf(safe_name, sizeof(safe_name), "%s", channel_name);
+        for (char* q = safe_name; *q; q++) {
+            char c = *q;
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) *q = '_';
+        }
         char lock_path[160];
         snprintf(lock_path, sizeof(lock_path), "/dev/shm/flowipc_%s_pub.lock",
-                 channel_name);
-        for (char* q = lock_path + 20; *q; q++)
-            if (*q == '/') *q = '_';
-        int lock_fd = open(lock_path, O_CREAT | O_RDWR, 0600);
-        if (lock_fd >= 0) flock(lock_fd, LOCK_EX);
+                 safe_name);
+        int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+        if (lock_fd < 0) {
+            fprintf(stderr, "[ipc_channel] channel '%s': publisher lock "
+                            "open failed (%s); refusing unlocked create\n",
+                    channel_name, strerror(errno));
+            return ipc_open_fail(ch, -1, false);
+        }
+        struct stat lst;
+        if (fstat(lock_fd, &lst) != 0 || lst.st_uid != getuid() ||
+            !S_ISREG(lst.st_mode) || fchmod(lock_fd, 0600) != 0 ||
+            flock(lock_fd, LOCK_EX) != 0) {
+            fprintf(stderr, "[ipc_channel] channel '%s': publisher lock "
+                            "not ownable/flockable (%s); refusing\n",
+                    channel_name, strerror(errno));
+            return ipc_open_fail(ch, lock_fd, false);
+        }
         uint64_t created_us = clock_now_monotonic_wall_us();
         uint64_t epoch = ipc_make_epoch(created_us);
 
@@ -1055,10 +1289,8 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
                             "publisher; refusing second publisher\n", channel_name);
             flow_pal_shared_memory_unmap(existing.ptr, existing.size);
             close(existing.fd);
-            if (lock_fd >= 0) close(lock_fd);
-            free(ch);
             errno = EEXIST;
-            return NULL;
+            return ipc_open_fail(ch, lock_fd, false);
         }
 
         /* Replace stale/foreign/closed segment. O_EXCL after the
@@ -1067,63 +1299,57 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
         flow_pal_shared_memory_unlink(ch->shm_name);
         ch->shm_fd = flow_pal_shared_memory_open(
             ch->shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
-        if (ch->shm_fd < 0) { if (lock_fd >= 0) close(lock_fd); free(ch); return NULL; }
+        if (ch->shm_fd < 0) return ipc_open_fail(ch, lock_fd, false);
+        if (fchmod(ch->shm_fd, 0600) != 0)
+            return ipc_open_fail(ch, lock_fd, true);
 
-        if (flow_pal_shared_memory_resize(ch->shm_fd, (off_t)ch->shm_size) != 0) {
-            close(ch->shm_fd);
-            flow_pal_shared_memory_unlink(ch->shm_name);
-            if (lock_fd >= 0) close(lock_fd);
-            free(ch);
-            return NULL;
-        }
+        if (flow_pal_shared_memory_resize(ch->shm_fd, (off_t)ch->shm_size) != 0)
+            return ipc_open_fail(ch, lock_fd, true);
         ch->shm_ptr = flow_pal_shared_memory_map(ch->shm_fd, ch->shm_size);
-        if (ch->shm_ptr == MAP_FAILED) {
-            close(ch->shm_fd);
-            flow_pal_shared_memory_unlink(ch->shm_name);
-            if (lock_fd >= 0) close(lock_fd);
-            free(ch);
-            return NULL;
-        }
+        if (ch->shm_ptr == MAP_FAILED)
+            return ipc_open_fail(ch, lock_fd, true);
 
         ShmHeader* hdr = get_header(ch);
         memset(ch->shm_ptr, 0, ch->shm_size);
-        if (flow_pal_ipc_sync_init(&hdr->mutex, &hdr->cond) != 0) {
-            flow_pal_shared_memory_unmap(ch->shm_ptr, ch->shm_size);
-            close(ch->shm_fd);
-            flow_pal_shared_memory_unlink(ch->shm_name);
-            if (lock_fd >= 0) close(lock_fd);
-            free(ch);
-            return NULL;
-        }
+        if (flow_pal_ipc_sync_init(&hdr->mutex, &hdr->cond) != 0)
+            return ipc_open_fail(ch, lock_fd, true);
 
         /* Arena bound to this channel epoch (R2 G6), created
          * before ready is published so subscribers resolving
-         * payload refs always find the matching generation. */
+         * payload refs always find the matching generation.
+         * Fail-closed (R3 M3): no arena = no channel, instead of
+         * a publisher that silently cannot carry >inline payloads
+         * while looking healthy. */
         ch->arena = shm_arena_create_epoch(ch->arena_name, 2u,
                                            SHM_ARENA_DEFAULT_CAPACITY, epoch);
+        if (!ch->arena) {
+            fprintf(stderr, "[ipc_channel] channel '%s': arena create "
+                            "failed; refusing publisher create\n",
+                    channel_name);
+            return ipc_open_fail(ch, lock_fd, true);
+        }
 
-        hdr->magic = IPC_SHM_MAGIC;
-        hdr->version = IPC_SHM_VERSION;
-        hdr->created_us = created_us;
+        atomic_store_explicit(&hdr->magic, IPC_SHM_MAGIC, memory_order_relaxed);
+        atomic_store_explicit(&hdr->version, IPC_SHM_VERSION, memory_order_relaxed);
+        atomic_store_explicit(&hdr->created_us, created_us, memory_order_relaxed);
         atomic_store_explicit(&hdr->epoch, epoch, memory_order_relaxed);
         atomic_store_explicit(&hdr->owner_pid, (int32_t)getpid(),
                               memory_order_relaxed);
-        hdr->owner_start_ticks = ipc_self_start_ticks();
+        atomic_store_explicit(&hdr->owner_start_ticks, ipc_self_start_ticks(),
+                              memory_order_relaxed);
         atomic_store_explicit(&hdr->heartbeat_us, created_us, memory_order_relaxed);
         hdr->head = 0;
-        hdr->queue_depth = queue_depth;
+        atomic_store_explicit(&hdr->queue_depth, queue_depth, memory_order_relaxed);
         /* Publish: fence + release-store ready last. Subscribers
          * acquire-load ready before trusting identity fields. */
         atomic_thread_fence(memory_order_release);
         atomic_store_explicit(&hdr->ready, 1, memory_order_release);
         ch->epoch = epoch;
-        if (lock_fd >= 0) close(lock_fd);  /* releases flock */
+        close(lock_fd);  /* releases flock */
     } else {
         IpcSegMap seg;
-        if (!ipc_map_subscriber_segment(ch->shm_name, &seg)) {
-            free(ch);
-            return NULL;
-        }
+        if (!ipc_map_subscriber_segment(ch->shm_name, &seg))
+            return ipc_open_fail(ch, -1, false);
         ch->shm_fd = seg.fd;
         ch->shm_ptr = seg.ptr;
         ch->shm_size = seg.size;
@@ -1141,6 +1367,10 @@ void ipc_channel_close(IpcChannel* ch) {
 
     ipc_channel_stop(ch);
 
+    /* state_mutex: unmap cannot race a health snapshot or an
+     * in-flight reconnect swap (R3 M1). Callers must still not
+     * use the handle after close (object lifetime). */
+    ipc_state_lock(ch);
     /* Publisher explicitly marks the segment closed before unmapping:
      * new subscribers are rejected (owner cleared) instead of
      * replaying residual messages as live data. Subscribers that
@@ -1166,24 +1396,21 @@ void ipc_channel_close(IpcChannel* ch) {
 
     if (ch->shm_ptr && ch->shm_ptr != MAP_FAILED)
         flow_pal_shared_memory_unmap(ch->shm_ptr, ch->shm_size);
+    ch->shm_ptr = NULL;
     if (ch->shm_fd >= 0)
         close(ch->shm_fd);
+    ch->shm_fd = -1;
     if (ch->arena) {
         shm_arena_destroy(ch->arena, false);
         ch->arena = NULL;
     }
+    ipc_state_unlock(ch);
 
-    if (ch->role == IPC_ROLE_PUBLISHER) {
-        /* Do NOT unlink the shared memory here, and do NOT destroy the
-         * process-shared mutex/cond: subscribers may still have the region
-         * mapped and may still be waiting on the condvar. POSIX guarantees
-         * an existing mmap remains valid after shm_unlink (the name is
-         * removed but the backing object lives until all processes close
-         * their last mmap/fd reference). Cleanup of stale names is already
-         * performed at the start of ipc_channel_open() (IPC_ROLE_PUBLISHER
-         * branch) so there is no permanent name leak. */
-    }
-
+    /* Do NOT unlink the shared memory here, and do NOT destroy the
+     * process-shared mutex/cond: subscribers may still have the region
+     * mapped and may still be waiting on the condvar. Cleanup of stale
+     * names is performed by the next publisher open. */
+    if (ch->state_mutex_init) pthread_mutex_destroy(&ch->state_mutex);
     free(ch);
 }
 
@@ -1194,32 +1421,40 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
     if (!ch || ch->role != IPC_ROLE_PUBLISHER) return ERR_IO;
     if (!topic || size > MSG_ARENA_MAX_PAYLOAD_SIZE) return ERR_IO;
 
-    /* Prepare SHM arena payload outside the channel mutex if > MSG_INLINE_MAX_SIZE */
+    /* Snapshot the arena under state_mutex, prepare the payload
+     * outside every lock, then write the slot under
+     * state_mutex + segment mutex (lock order, R3 M1). */
+    ipc_state_lock(ch);
+    ShmArena* arena = ch->arena;
+    ipc_state_unlock(ch);
+
     ShmPayloadRef arena_ref;
     bool use_arena = false;
     if (data && size > MSG_INLINE_MAX_SIZE) {
         void* arena_ptr = NULL;
-        if (!ch->arena || shm_arena_alloc(ch->arena, size, 8u, &arena_ref, &arena_ptr) != 0) {
+        if (!arena || shm_arena_alloc(arena, size, 8u, &arena_ref, &arena_ptr) != 0)
             return ERR_OVERFLOW;
-        }
         memcpy(arena_ptr, data, size);
         use_arena = true;
     }
 
-    /* Broadcast ring: never block. Overwrite the oldest slot (drop_oldest for
-     * any subscriber that has fallen behind). This avoids publisher stalls that
-     * previously occurred when a slow/absent subscriber left the ring full. */
+    ipc_state_lock(ch);
     ShmHeader* hdr = get_header(ch);
-    if (ipc_lock(hdr) != ERR_OK) return ERR_IO;
-
-    if (!ipc_header_identity_valid(hdr, ch->epoch)) {
+    if (!hdr || ipc_lock(hdr) != ERR_OK) {
+        ipc_state_unlock(ch);
+        return ERR_IO;
+    }
+    uint32_t depth = atomic_load_explicit(&hdr->queue_depth,
+                                          memory_order_acquire);
+    if (depth == 0 || !ipc_header_identity_valid(hdr, ch->epoch)) {
         pthread_mutex_unlock(&hdr->mutex);
+        ipc_state_unlock(ch);
         return ERR_IO;
     }
 
     ShmSlot*   arr = get_slot_array(ch);
     uint64_t   idx = hdr->head;
-    ShmSlot*   slot = &arr[idx % hdr->queue_depth];
+    ShmSlot*   slot = &arr[idx % depth];
 
     memset(&slot->msg, 0, sizeof(slot->msg));
     snprintf(slot->msg.topic, MSG_BUS_MAX_TOPIC_LEN, "%s", topic);
@@ -1244,10 +1479,9 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
     slot->seq = idx + 1;      /* stamp before advancing head */
     hdr->head = idx + 1;
 
-    /* Wake every subscriber process/thread waiting on this channel — this is
-     * the event-driven replacement for the old fixed-interval polling loop. */
     pthread_cond_broadcast(&hdr->cond);
     pthread_mutex_unlock(&hdr->mutex);
+    ipc_state_unlock(ch);
     return 0;
 }
 
@@ -1255,68 +1489,74 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
 
 int ipc_channel_subscribe(IpcChannel* ch, MessageCallback callback, void* user_data) {
     if (!ch || !callback) return ERR_IO;
-    if (ch->cb_count >= IPC_MAX_CALLBACKS) return ERR_IO;
+    ipc_state_lock(ch);
+    if (ch->cb_count >= IPC_MAX_CALLBACKS) {
+        ipc_state_unlock(ch);
+        return ERR_IO;
+    }
     ch->callbacks[ch->cb_count].cb        = callback;
     ch->callbacks[ch->cb_count].user_data = user_data;
     ch->cb_count++;
+    ipc_state_unlock(ch);
     return 0;
+}
+
+/* Snapshot callbacks under state_mutex, invoke outside it. */
+static int ipc_snapshot_callbacks(IpcChannel* ch, CbEntry* out) {
+    ipc_state_lock(ch);
+    int n = ch->cb_count;
+    for (int i = 0; i < n; i++) out[i] = ch->callbacks[i];
+    ipc_state_unlock(ch);
+    return n;
 }
 
 /* ── Receive one message ──────────────────────────────── */
 
-/* Try to read a single message at the subscriber's cursor (non-blocking).
- * Returns 0 and fills *out if a message was available, ERR_IO if caught up. */
-static int try_read_one(IpcChannel* ch, Message* out) {
+/* Try to read a single message at the subscriber's cursor.
+ * Returns 0 (filled *out), ERR_IO (caught up/degraded), or 1 =
+ * retry immediately (reconnected to a new generation).
+ * Caller holds state_mutex for the whole read: the mapping and
+ * arena cannot be swapped/unmapped under it (R3 M1). */
+static int try_read_one_locked(IpcChannel* ch, Message* out) {
     /* Publisher restart self-heal (R2 H3): dead/closed/hung owner
      * means degraded + reconnect, never silent no-data. Still-
      * fresh messages from the bound generation drain first;
-     * reconnect happens when caught up (below). */
-    bool degraded = ipc_subscriber_degraded_now(ch);
+     * reconnect happens when caught up (below). Draining is
+     * explicit state: delivering a drained frame must NOT clear
+     * degraded (R3 general). */
+    bool degraded = ipc_subscriber_degraded_now_locked(ch);
     if (degraded)
         ipc_mark_degraded(ch, "publisher dead/closed/heartbeat timeout");
     ShmHeader* hdr = get_header(ch);
-    if (ipc_lock(hdr) != ERR_OK) {
+    if (!hdr || ipc_lock(hdr) != ERR_OK) {
         ipc_mark_degraded(ch, "segment mutex lock failed");
         return ERR_IO;
     }
     ShmSlot*   arr = get_slot_array(ch);
-    uint32_t   depth = hdr->queue_depth;
+    uint32_t   depth = atomic_load_explicit(&hdr->queue_depth,
+                                            memory_order_acquire);
 
-    /* Segment identity/generation must still match what this
-     * subscriber bound at open; a replaced or foreign segment
-     * under the mapping is never served. */
-    if (depth == 0 || !ipc_header_identity_valid(hdr, ch->epoch)) {
+    if (depth == 0 || depth != ch->queue_depth ||
+        !ipc_header_identity_valid(hdr, ch->epoch)) {
         pthread_mutex_unlock(&hdr->mutex);
-        return ERR_IO;
+        ipc_mark_degraded(ch, "segment generation changed");
+        atomic_store_explicit(&ch->draining, 0, memory_order_release);
+        ipc_try_reconnect_locked(ch);
+        return atomic_load_explicit(&ch->degraded, memory_order_acquire)
+                   ? ERR_IO : 1;
     }
 
     uint64_t now_us = clock_now_monotonic_wall_us();
     for (;;) {
         uint64_t head = hdr->head;
 
-        /* Lazily anchor the cursor to the publisher's current window so a
-         * late subscriber starts from recent history (up to `depth`
-         * messages) instead of replaying the entire ring. The freshness
-         * gate below decides which of that history may still be served:
-         * only messages inside the age contract count as live. */
         if (!ch->cursor_init) {
             ch->read_cursor = (head > depth) ? head - depth : 0;
             ch->cursor_init = true;
         }
-
         if (head < ch->read_cursor) {
-            /* head moved backwards: segment was reset in place, the
-             * old cursor is meaningless. Re-anchor instead of letting
-             * the unsigned gap arithmetic below explode. */
             ch->read_cursor = head;
         }
-
-        /* Fell behind further than the ring can hold: skip to the oldest
-         * valid message still present (drop the overwritten ones). The
-         * gap between the stale cursor and the new window is exactly the
-         * number of messages that have been overwritten and are therefore
-         * lost to this subscriber — accumulate it into drop_count for
-         * QoS/telemetry. */
         if (head - ch->read_cursor > depth) {
             atomic_fetch_add_explicit(&ch->drop_count,
                 (head - depth) - ch->read_cursor, memory_order_relaxed);
@@ -1325,10 +1565,11 @@ static int try_read_one(IpcChannel* ch, Message* out) {
 
         if (ch->read_cursor >= head) {
             pthread_mutex_unlock(&hdr->mutex);
+            atomic_store_explicit(&ch->draining, 0, memory_order_release);
             if (degraded) {
-                ipc_try_reconnect(ch);
+                ipc_try_reconnect_locked(ch);
                 if (!atomic_load_explicit(&ch->degraded, memory_order_acquire))
-                    return try_read_one(ch, out);  /* new generation */
+                    return 1;  /* new generation: retry */
             }
             return ERR_IO; /* caught up, nothing new */
         }
@@ -1340,9 +1581,7 @@ static int try_read_one(IpcChannel* ch, Message* out) {
         /* Sequence stamp, structural shape and freshness are all
          * delivery gates: a slot failing any of them is residual,
          * torn or foreign data. Skip it (counted as dropped) and
-         * keep scanning — never hand it to callbacks as new data.
-         * This is what stops a dead publisher's ring (or a hung
-         * publisher's old frames) from being replayed as live. */
+         * keep scanning — never hand it to callbacks as new data. */
         if (slot->seq != expect_seq ||
             !ipc_message_shape_valid(&slot->msg) ||
             !ipc_message_is_fresh(slot->msg.timestamp_us, now_us)) {
@@ -1364,9 +1603,8 @@ static int try_read_one(IpcChannel* ch, Message* out) {
             shm_arena_destroy(ch->arena, false);
             ch->arena = NULL;
         }
-        if (!ch->arena) {
+        if (!ch->arena)
             ch->arena = shm_arena_open_epoch(ch->arena_name, ch->epoch);
-        }
         out->_shm_ptr = ch->arena
             ? (const uint8_t*)shm_arena_resolve(ch->arena, &out->shm_ref)
             : NULL;
@@ -1375,15 +1613,28 @@ static int try_read_one(IpcChannel* ch, Message* out) {
             return ERR_IO;  /* unresolvable ref: counted drop, not fake data */
         }
     }
-    atomic_store_explicit(&ch->degraded, 0, memory_order_release);
-    ch->degraded_logged = false;
+    if (degraded) {
+        atomic_store_explicit(&ch->draining, 1, memory_order_release);
+    } else {
+        atomic_store_explicit(&ch->degraded, 0, memory_order_release);
+        atomic_store_explicit(&ch->draining, 0, memory_order_release);
+        ch->degraded_logged = false;
+    }
     return 0;
 }
 
+static int try_read_one(IpcChannel* ch, Message* out) {
+    ipc_state_lock(ch);
+    int rc;
+    do {
+        rc = try_read_one_locked(ch, out);
+    } while (rc == 1);
+    ipc_state_unlock(ch);
+    return rc;
+}
+
 /* Compute an absolute deadline `IPC_RECV_WAIT_MS` in the future, using the
- * same clock the process-shared condvar was configured with. Shared by every
- * caller of pthread_cond_timedwait() on this channel to avoid duplicating
- * (and risking divergence in) the overflow-carry arithmetic. */
+ * same clock the process-shared condvar was configured with. */
 static void compute_wait_deadline(struct timespec* ts) {
 #if FLOW_PAL_HAS_MONOTONIC_COND_CLOCK
     uint64_t deadline_us = clock_now_monotonic_wall_us() +
@@ -1396,31 +1647,27 @@ static void compute_wait_deadline(struct timespec* ts) {
     ts->tv_nsec = (long)((deadline_us % 1000000ULL) * 1000ULL);
 }
 
-/* Block (bounded by IPC_RECV_WAIT_MS) until the publisher signals new data,
- * or until it becomes available anyway. Returns immediately if data is
- * already there. This replaces the old fixed-interval usleep() spin. */
-static void wait_for_data(IpcChannel* ch) {
+/* Block (bounded by IPC_RECV_WAIT_MS) until the publisher signals
+ * new data. Caller holds state_mutex: the cond wait releases the
+ * segment mutex but not state_mutex, so health snapshots may
+ * wait at most IPC_RECV_WAIT_MS and the mapping/condvar can
+ * never be unmapped under the waiter (R3 M1). */
+static void wait_for_data_locked(IpcChannel* ch) {
     ShmHeader* hdr = get_header(ch);
-    if (ipc_lock(hdr) != ERR_OK) {
+    if (!hdr || ipc_lock(hdr) != ERR_OK) {
         ipc_mark_degraded(ch, "segment mutex lock failed");
         usleep(10000);
         return;
     }
 
-    /* Apply the same sliding-window clamp as try_read_one() before deciding
-     * whether data is already available: a read_cursor that fell behind by
-     * more than queue_depth is stale and must be pulled back into the valid
-     * window, otherwise this fast path could wrongly conclude "nothing new"
-     * (or wait on a cursor that no longer points at a real message). */
     if (ch->cursor_init) {
         uint64_t head  = hdr->head;
-        uint32_t depth = hdr->queue_depth;
-        if (head < ch->read_cursor) {
+        uint32_t depth = atomic_load_explicit(&hdr->queue_depth,
+                                              memory_order_acquire);
+        if (head < ch->read_cursor)
             ch->read_cursor = head;
-        }
-        if (depth > 0 && head - ch->read_cursor > depth) {
+        if (depth > 0 && head - ch->read_cursor > depth)
             ch->read_cursor = head - depth;
-        }
         if (ch->read_cursor < head) {
             pthread_mutex_unlock(&hdr->mutex);
             return; /* already have data, no need to wait */
@@ -1446,18 +1693,17 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
 
     for (;;) {
         if (try_read_one(ch, &msg) == 0) {
-            for (int i = 0; i < ch->cb_count; i++) {
-                ch->callbacks[i].cb(&msg, ch->callbacks[i].user_data);
-            }
+            CbEntry cbs[IPC_MAX_CALLBACKS];
+            int n = ipc_snapshot_callbacks(ch, cbs);
+            for (int i = 0; i < n; i++)
+                cbs[i].cb(&msg, cbs[i].user_data);
             return 0;
         }
-        if (timeout_ms == 0) {
-            /* Block until a message arrives (event-driven wait). */
-            wait_for_data(ch);
-            continue;
-        }
-        if (clock_now_monotonic_wall_us() >= deadline_us) return ERR_IO;
-        wait_for_data(ch);
+        if (timeout_ms != 0 &&
+            clock_now_monotonic_wall_us() >= deadline_us) return ERR_IO;
+        ipc_state_lock(ch);
+        wait_for_data_locked(ch);
+        ipc_state_unlock(ch);
     }
 }
 
@@ -1466,39 +1712,51 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
 static void* recv_thread_fn(void* arg) {
     IpcChannel* ch = (IpcChannel*)arg;
     Message msg;
-    while (ch->recv_running) {
-        /* Drain all messages currently available (batched delivery), then
-         * sleep on the condvar until the publisher signals more (or the
-         * bounded fallback timeout elapses so recv_running is rechecked). */
+    while (atomic_load_explicit(&ch->recv_running, memory_order_acquire)) {
         int drained = 0;
-        while (ch->recv_running && try_read_one(ch, &msg) == 0) {
-            for (int i = 0; i < ch->cb_count; i++) {
-                ch->callbacks[i].cb(&msg, ch->callbacks[i].user_data);
-            }
+        while (atomic_load_explicit(&ch->recv_running, memory_order_acquire) &&
+               try_read_one(ch, &msg) == 0) {
+            CbEntry cbs[IPC_MAX_CALLBACKS];
+            int n = ipc_snapshot_callbacks(ch, cbs);
+            for (int i = 0; i < n; i++)
+                cbs[i].cb(&msg, cbs[i].user_data);
             drained = 1;
         }
-        if (!drained && ch->recv_running) {
-            if (ipc_subscriber_degraded_now(ch)) {
-                ipc_mark_degraded(ch, "publisher dead/closed/heartbeat timeout");
-                ipc_try_reconnect(ch);
+        if (!drained &&
+            atomic_load_explicit(&ch->recv_running, memory_order_acquire)) {
+            ipc_state_lock(ch);
+            if (ipc_subscriber_degraded_now_locked(ch)) {
+                ipc_mark_degraded(ch,
+                    "publisher dead/closed/heartbeat timeout");
+                ipc_try_reconnect_locked(ch);
             }
-            wait_for_data(ch);
+            wait_for_data_locked(ch);
+            ipc_state_unlock(ch);
         }
     }
     return NULL;
 }
 
 int ipc_channel_start(IpcChannel* ch) {
-    if (!ch || ch->recv_running) return 0;
-    ch->recv_running = true;
+    if (!ch) return ERR_IO;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &ch->recv_running, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire))
+        return 0;  /* already running */
     int ret = pthread_create(&ch->recv_thread, NULL, recv_thread_fn, ch);
-    if (ret != 0) { ch->recv_running = false; return ERR_IO; }
+    if (ret != 0) {
+        atomic_store_explicit(&ch->recv_running, 0, memory_order_release);
+        return ERR_IO;
+    }
     return 0;
 }
 
 void ipc_channel_stop(IpcChannel* ch) {
-    if (!ch || !ch->recv_running) return;
-    ch->recv_running = false;
+    if (!ch) return;
+    if (atomic_exchange_explicit(&ch->recv_running, 0,
+                                 memory_order_acq_rel) == 0)
+        return;
     pthread_join(ch->recv_thread, NULL);
 }
 
@@ -1515,9 +1773,16 @@ void ipc_channel_reset_drop_count(IpcChannel* ch) {
 int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out) {
     if (!ch || !out) return ERR_IO;
     memset(out, 0, sizeof(*out));
+    /* Whole snapshot under state_mutex: epoch/owner/heartbeat
+     * describe the same mapping generation, and the mapping
+     * cannot be swapped/unmapped by a concurrent reconnect
+     * (R3 M1). */
+    ipc_state_lock(ch);
     out->degraded = atomic_load_explicit(&ch->degraded, memory_order_acquire) != 0 ||
                     (ch->role == IPC_ROLE_SUBSCRIBER &&
-                     ipc_subscriber_degraded_now(ch));
+                     ipc_subscriber_degraded_now_locked(ch));
+    out->draining = out->degraded &&
+        atomic_load_explicit(&ch->draining, memory_order_acquire) != 0;
     out->drop_count = ipc_channel_get_drop_count(ch);
     out->reconnect_count =
         atomic_load_explicit(&ch->reconnect_count, memory_order_relaxed);
@@ -1529,11 +1794,10 @@ int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out) {
             atomic_load_explicit(&hdr->owner_pid, memory_order_acquire);
         uint64_t hb =
             atomic_load_explicit(&hdr->heartbeat_us, memory_order_acquire);
-        uint64_t now = clock_now_monotonic_wall_us();
-        if (hb != 0)
-            out->heartbeat_age_sec = hb > now ? 0.0
-                : (double)(now - hb) / 1000000.0;
+        out->heartbeat_age_sec =
+            ipc_heartbeat_age_sec(hb, clock_now_monotonic_wall_us());
     }
+    ipc_state_unlock(ch);
     return ERR_OK;
 }
 

@@ -31,8 +31,11 @@ extern "C" {
  * 订阅端投递消息的最大年龄（秒，按 Message.timestamp_us 的
  * CLOCK_MONOTONIC 墙钟计）。超过这个年龄的消息视为陈旧残留：
  * 订阅端跳过并计入 drop_count，绝不作为「新数据」投递。
- * 与 flowmond 的 IPC_RECONNECT_STALE_SEC（5s 静默判死重连）同口径：
- * 一条比「判死阈值」还老的消息，不可能同时是 live 数据。
+ * 一条比新鲜度上限还老的消息，不可能同时是 live 数据。
+ * 判死/重连的单一权威是本通道层（owner 存活 + 下面的心跳
+ * 阈值 + 代际重连）；flowmond 等调用方只消费
+ * ipc_channel_get_health().degraded 展示降级，不再自创
+ * 静默判死关通道重开（双判死会让低频 topic 周期 churn）。
  */
 #define IPC_CHANNEL_MAX_MESSAGE_AGE_SEC 5
 
@@ -144,6 +147,9 @@ uint64_t ipc_channel_get_drop_count(IpcChannel* ch);
  */
 typedef struct {
     bool     degraded;          /**< 发布者失效/重连中 */
+    bool     draining;          /**< degraded 但仍在排空本代新鲜帧；
+                                     排空不清除 degraded，排空完
+                                     才重连新代际 */
     uint64_t drop_count;        /**< 累计丢弃（落后/陈旧/形状非法） */
     uint64_t reconnect_count;   /**< 成功重连到新代际段的次数 */
     uint64_t epoch;             /**< 当前绑定的段代际（0=未绑定） */
@@ -151,7 +157,11 @@ typedef struct {
     double   heartbeat_age_sec; /**< 距最近 publish 的秒数（无段=大值） */
 } IpcChannelHealth;
 
-/** 读取健康快照（ch 为 NULL 返回 -1）。 */
+/**
+ * 读取健康快照（ch 为 NULL 返回 -1）。线程安全：可与接收
+ * 线程的代际重连（swap/unmap）并发调用，快照在本地互斥下
+ * 一致读取，不会读到已解除映射的段。heartbeat 未来偏斜
+ * >1s 与消息新鲜度门同口径判 stale（degraded）。 */
 int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out);
 
 /** 订阅端是否处于降级（发布者失效/重连中）。 */
@@ -164,6 +174,13 @@ bool ipc_channel_is_degraded(IpcChannel* ch);
  * 时间戳为同机 monotonic 墙钟微秒。
  */
 bool ipc_channel_message_is_fresh(uint64_t timestamp_us, uint64_t now_us);
+
+/**
+ * 发布者心跳判死判定（通道层单一权威口径，导出复用）：
+ * heartbeat 为 0、未来偏斜 >1s（与消息新鲜度门同口径）或
+ * 年龄超过 IPC_CHANNEL_OWNER_HEARTBEAT_TIMEOUT_SEC 均判 stale。
+ */
+bool ipc_channel_heartbeat_is_stale(uint64_t heartbeat_us, uint64_t now_us);
 
 /**
  * 将丢包计数器清零。常用于统计窗口重置 / 分段上报场景。

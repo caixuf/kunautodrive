@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #if !defined(_WIN32)
 #include <sys/wait.h>
 #include <sys/mman.h>
@@ -1093,6 +1094,270 @@ static void test_shm_arena_epoch_binding(void) {
 }
 #endif /* !_WIN32 */
 
+/* ── R3 must-fix regressions ─────────────────────────────── */
+
+static void test_ipc_heartbeat_future_skew(void) {
+    TEST("ipc heartbeat: future skew judged stale (M4)");
+    uint64_t now = 100000000ULL;
+    ASSERT(ipc_channel_heartbeat_is_stale(0, now), "zero hb not stale");
+    ASSERT(!ipc_channel_heartbeat_is_stale(now, now), "now hb stale");
+    ASSERT(!ipc_channel_heartbeat_is_stale(now + 500000ULL, now),
+           "within-skew future hb stale");
+    ASSERT(ipc_channel_heartbeat_is_stale(now + 2000000ULL, now),
+           "far-future hb not stale (never ages out)");
+    ASSERT(ipc_channel_heartbeat_is_stale(UINT64_MAX - 10, now),
+           "overflow future hb not stale");
+    ASSERT(ipc_channel_heartbeat_is_stale(now - 16000000ULL, now),
+           "aged hb not stale");
+    ASSERT(!ipc_channel_heartbeat_is_stale(now - 14000000ULL, now),
+           "within-timeout hb stale");
+    PASS();
+}
+
+#if !defined(_WIN32)
+static void test_ipc_draining_state_explicit(void) {
+    TEST("ipc draining: degraded stays while draining fresh frames");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "drain");
+    stale_test_unlink(channel);
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(sub != NULL, "subscriber open failed");
+    LocalCounter c; memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    ipc_channel_subscribe(sub, local_counter_cb, &c);
+    for (int v = 1; v <= 3; v++)
+        ASSERT(ipc_channel_publish(pub, "t/drain", "pub", &v, sizeof(v)) == 0,
+               "publish %d failed", v);
+    ipc_channel_close(pub);  /* owner cleared: degraded, frames still fresh */
+
+    IpcChannelHealth h;
+    ASSERT(ipc_channel_get_health(sub, &h) == 0, "health failed");
+    ASSERT(h.degraded, "closed publisher not degraded");
+    ASSERT(ipc_channel_recv_once(sub, 1000) == 0, "drain recv 1 failed");
+    ASSERT(ipc_channel_get_health(sub, &h) == 0, "health2 failed");
+    ASSERT(h.degraded && h.draining,
+           "draining frame cleared degraded (degraded=%d draining=%d)",
+           h.degraded, h.draining);
+    ASSERT(ipc_channel_recv_once(sub, 1000) == 0, "drain recv 2 failed");
+    ASSERT(ipc_channel_recv_once(sub, 1000) == 0, "drain recv 3 failed");
+    ASSERT(ipc_channel_recv_once(sub, 300) != 0, "phantom 4th frame");
+    ASSERT(ipc_channel_get_health(sub, &h) == 0, "health3 failed");
+    ASSERT(h.degraded && !h.draining,
+           "after drain: degraded=%d draining=%d", h.degraded, h.draining);
+    pthread_mutex_lock(&c.m); int cnt = c.count; pthread_mutex_unlock(&c.m);
+    ipc_channel_close(sub);
+    stale_test_unlink(channel);
+    ASSERT(cnt == 3, "drained %d frames, want 3", cnt);
+    PASS();
+}
+
+static void test_ipc_publisher_lock_fail_closed(void) {
+    TEST("ipc publisher lock: unopenable lock refuses create (M3)");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "lockfc");
+    stale_test_unlink(channel);
+    char lock_path[192];
+    snprintf(lock_path, sizeof(lock_path), "/dev/shm/flowipc_%s_pub.lock",
+             channel);
+    unlink(lock_path);
+    ASSERT(mkdir(lock_path, 0700) == 0, "mkdir lock path failed");
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    if (pub) ipc_channel_close(pub);
+    rmdir(lock_path);
+    ASSERT(pub == NULL, "publisher created segment without flock");
+    /* After removing the obstruction, create works again. */
+    pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open after lock cleanup failed");
+    ipc_channel_close(pub);
+    stale_test_unlink(channel);
+    PASS();
+}
+
+static void test_shm_arena_permissions_0600(void) {
+    TEST("shm arena: segment mode 0600 (M5)");
+    char name[96];
+    snprintf(name, sizeof(name), "test_arena_perm_%ld", (long)getpid());
+    ShmArena* w = shm_arena_create_epoch(name, 2u, 65536, 7);
+    ASSERT(w != NULL, "arena create failed");
+    char path[160];
+    snprintf(path, sizeof(path), "/dev/shm/%s", name);
+    struct stat st;
+    int rc = stat(path, &st);
+    shm_arena_destroy(w, true);
+    ASSERT(rc == 0, "stat arena segment failed");
+    ASSERT((st.st_mode & 0777) == 0600, "arena mode %o, want 600",
+           (unsigned)(st.st_mode & 0777));
+    PASS();
+}
+
+typedef struct {
+    IpcChannel* sub;
+    _Atomic int stop;
+    _Atomic long calls;
+    _Atomic int errors;
+} HealthHammer;
+
+static void* health_hammer_fn(void* arg) {
+    HealthHammer* hh = (HealthHammer*)arg;
+    while (!atomic_load_explicit(&hh->stop, memory_order_acquire)) {
+        IpcChannelHealth h;
+        if (ipc_channel_get_health(hh->sub, &h) != 0)
+            atomic_fetch_add_explicit(&hh->errors, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&hh->calls, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+/* M1 stress: health snapshots hammered from another thread while
+ * the publisher is killed and restarted across generations; the
+ * reconnect swap/unmap must never race a health read (also the
+ * TSAN定向 workload). */
+static void test_ipc_concurrent_health_restart_stress(void) {
+    TEST("ipc stress: concurrent health + publisher restarts (M1)");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "stress");
+    stale_test_unlink(channel);
+
+    IpcChannel* sub = NULL;
+    LocalCounter c; memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    HealthHammer hh; memset(&hh, 0, sizeof(hh));
+    pthread_t hammer;
+    int hammer_started = 0;
+    pid_t kids[3] = {0, 0, 0};
+    int ok = 1;
+
+    for (int gen = 1; gen <= 3 && ok; gen++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            IpcChannel* pub = NULL;
+            for (int i = 0; i < 50 && !pub; i++) {
+                pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+                if (!pub) usleep(100000);
+            }
+            if (!pub) _exit(2);
+            for (int i = 0; i < 200; i++) {
+                int v = gen;
+                ipc_channel_publish(pub, "t/stress", "pub", &v, sizeof(v));
+                usleep(50000);
+            }
+            _exit(0);
+        }
+        if (pid < 0) { ok = 0; break; }
+        kids[gen - 1] = pid;
+        if (!sub) {
+            for (int i = 0; i < 50 && !sub; i++) {
+                sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+                if (!sub) usleep(100000);
+            }
+            if (!sub) { ok = 0; break; }
+            ipc_channel_subscribe(sub, local_counter_cb, &c);
+            if (ipc_channel_start(sub) != 0) { ok = 0; break; }
+            hh.sub = sub;
+            if (pthread_create(&hammer, NULL, health_hammer_fn, &hh) == 0)
+                hammer_started = 1;
+        }
+        int got = 0;
+        for (int i = 0; i < 100 && !got; i++) {
+            pthread_mutex_lock(&c.m);
+            got = (c.last_val == gen);
+            pthread_mutex_unlock(&c.m);
+            if (!got) usleep(100000);
+        }
+        if (!got) ok = 0;
+        if (gen < 3) {
+            kill(pid, SIGKILL);
+            int status = 0;
+            waitpid(pid, &status, 0);
+            kids[gen - 1] = 0;
+            usleep(300000);  /* degraded window under health hammer */
+        }
+    }
+
+    IpcChannelHealth h;
+    int health_rc = sub ? ipc_channel_get_health(sub, &h) : -1;
+    if (hammer_started) {
+        atomic_store_explicit(&hh.stop, 1, memory_order_release);
+        pthread_join(hammer, NULL);
+    }
+    long calls = atomic_load_explicit(&hh.calls, memory_order_relaxed);
+    int errors = atomic_load_explicit(&hh.errors, memory_order_relaxed);
+    if (sub) {
+        ipc_channel_stop(sub);
+        ipc_channel_close(sub);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (kids[i] > 0) {
+            kill(kids[i], SIGKILL);
+            int status = 0;
+            waitpid(kids[i], &status, 0);
+        }
+    }
+    stale_test_unlink(channel);
+    ASSERT(ok, "a generation's message was not received");
+    ASSERT(health_rc == 0, "final health failed");
+    ASSERT(h.reconnect_count >= 2, "reconnects=%llu, want >=2",
+           (unsigned long long)h.reconnect_count);
+    ASSERT(!h.degraded, "still degraded after final heal");
+    ASSERT(calls > 100, "health hammer only %ld calls", calls);
+    ASSERT(errors == 0, "health hammer %d errors", errors);
+    PASS();
+}
+
+static void test_transport_fallback_retry_recovers(void) {
+    TEST("transport fallback: periodic IPC retry recovers");
+    char topic[96];
+    snprintf(topic, sizeof(topic), "test/fallback_retry_%ld", (long)getpid());
+    char ch_name[128];
+    snprintf(ch_name, sizeof(ch_name), "flow_test_fallback_retry_%ld",
+             (long)getpid());
+    stale_test_unlink(ch_name);
+
+    MessageBus* bus = message_bus_create("t_fallback_retry");
+    ASSERT(bus != NULL, "bus create failed");
+    Transport* t = transport_create(bus, NULL, TRANSPORT_IPC);
+    ASSERT(t != NULL, "transport create failed");
+    LocalCounter c; memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    /* No publisher yet: subscribe retries 2s, then falls back. */
+    ASSERT(transport_subscribe(t, topic, local_counter_cb, &c) == 0,
+           "subscribe failed");
+    TransportStats stats;
+    transport_get_stats(t, &stats);
+    ASSERT(stats.ipc_fallback_channels >= 1,
+           "fallback not visible in stats (%u)", stats.ipc_fallback_channels);
+
+    /* Publisher appears later: retry thread must recover IPC. */
+    IpcChannel* pub = ipc_channel_open(ch_name, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    int recovered = 0;
+    for (int i = 0; i < 60 && !recovered; i++) {
+        transport_get_stats(t, &stats);
+        recovered = (stats.ipc_fallback_channels == 0);
+        if (!recovered) usleep(100000);
+    }
+    int v = 42;
+    for (int i = 0; i < 30; i++) {
+        ipc_channel_publish(pub, topic, "pub", &v, sizeof(v));
+        usleep(100000);
+        pthread_mutex_lock(&c.m); int cnt = c.count; pthread_mutex_unlock(&c.m);
+        if (cnt >= 1) break;
+    }
+    pthread_mutex_lock(&c.m);
+    int cnt = c.count, last = c.last_val;
+    pthread_mutex_unlock(&c.m);
+    ipc_channel_close(pub);
+    transport_destroy(t);
+    message_bus_destroy(bus);
+    stale_test_unlink(ch_name);
+    ASSERT(recovered, "fallback never recovered to IPC");
+    ASSERT(cnt >= 1 && last == 42, "relayed payload cnt=%d last=%d", cnt, last);
+    PASS();
+}
+#endif /* !_WIN32 */
+
 static void test_monitor_freshness_wall_clock(void) {
     TEST("monitor freshness: sim clock frozen, age still grows");
     MessageBus* bus = message_bus_create("t_monitor_clock");
@@ -1160,7 +1425,13 @@ int main(void) {
     test_ipc_pid_reuse_starttime_mismatch();
     test_ipc_publisher_restart_subscriber_heals();
     test_shm_arena_epoch_binding();
+    test_ipc_draining_state_explicit();
+    test_ipc_publisher_lock_fail_closed();
+    test_shm_arena_permissions_0600();
+    test_ipc_concurrent_health_restart_stress();
+    test_transport_fallback_retry_recovers();
 #endif
+    test_ipc_heartbeat_future_skew();
     test_monitor_freshness_wall_clock();
 
     printf("\n╔════════════════════════════════╗\n");

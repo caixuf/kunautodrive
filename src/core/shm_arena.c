@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
 #endif
 
 typedef struct {
@@ -18,8 +19,11 @@ typedef struct {
     uint32_t _pad0;
     uint64_t data_capacity;
     _Atomic uint64_t head_seq;
-    uint64_t epoch;          /* IPC channel generation this arena belongs to */
-    uint8_t  _reserved[24];
+    _Atomic uint64_t epoch;  /* IPC channel generation this arena belongs to */
+    _Atomic uint32_t ready;  /* release-stored last by creator; openers
+                                acquire-load it before trusting any other
+                                header field (atomic publish, R3 general) */
+    uint8_t  _reserved[20];
 } ShmArenaHeader;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -72,9 +76,22 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     a->is_writer = true;
     normalize_shm_name(name, a->shm_name, sizeof(a->shm_name));
 
-    shm_unlink(a->shm_name);
-    a->fd = shm_open(a->shm_name, O_CREAT | O_RDWR | O_EXCL, 0660);
+    /* Checked unlink (R3 M3): a stale segment we cannot remove
+     * must not be silently adopted; ENOENT is the only benign
+     * failure. Permissions unified to 0600 (R3 M5), same as the
+     * channel segment — the arena carries the same payloads. */
+    if (shm_unlink(a->shm_name) != 0 && errno != ENOENT) {
+        free(a);
+        return NULL;
+    }
+    a->fd = shm_open(a->shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
     if (a->fd < 0) {
+        free(a);
+        return NULL;
+    }
+    if (fchmod(a->fd, 0600) != 0) {
+        close(a->fd);
+        shm_unlink(a->shm_name);
         free(a);
         return NULL;
     }
@@ -102,9 +119,12 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     a->hdr->magic = SHM_ARENA_MAGIC;
     a->hdr->version = SHM_ARENA_VERSION;
     a->hdr->arena_id = arena_id;
-    a->hdr->epoch = epoch;
+    atomic_init(&a->hdr->epoch, epoch);
     a->hdr->data_capacity = (uint64_t)data_capacity;
     atomic_init(&a->hdr->head_seq, 0);
+    /* Publish: fence + release-store ready last. */
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&a->hdr->ready, 1, memory_order_release);
     return a;
 #endif
 }
@@ -161,9 +181,15 @@ ShmArena* shm_arena_open_epoch(const char* name, uint64_t epoch) {
     }
 
     a->hdr = (ShmArenaHeader*)a->map_base;
-    if (a->hdr->magic != SHM_ARENA_MAGIC ||
+    /* Acquire-load ready first: creator release-stored it after
+     * writing every identity field, so the plain fields below
+     * are not torn. Not-ready (creator mid-init) is rejected;
+     * callers retry via channel reconnect/open loops. */
+    if (atomic_load_explicit(&a->hdr->ready, memory_order_acquire) != 1 ||
+        a->hdr->magic != SHM_ARENA_MAGIC ||
         a->hdr->version != SHM_ARENA_VERSION ||
-        (epoch != 0 && a->hdr->epoch != epoch) ||
+        (epoch != 0 &&
+         atomic_load_explicit(&a->hdr->epoch, memory_order_acquire) != epoch) ||
         sizeof(ShmArenaHeader) + a->hdr->data_capacity > a->map_size) {
         munmap(a->map_base, a->map_size);
         close(a->fd);
@@ -181,7 +207,9 @@ ShmArena* shm_arena_open(const char* name) {
 }
 
 uint64_t shm_arena_epoch(const ShmArena* arena) {
-    return (arena && arena->hdr) ? arena->hdr->epoch : 0;
+    return (arena && arena->hdr)
+        ? atomic_load_explicit(&arena->hdr->epoch, memory_order_acquire)
+        : 0;
 }
 
 void shm_arena_destroy(ShmArena* arena, bool unlink_shm) {

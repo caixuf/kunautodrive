@@ -68,19 +68,26 @@ typedef struct {
  * Background thread: keep trying to connect to the stats IPC channel
  * published by business processes (e.g., flow_launcher).
  *
- * Same reconnect-on-idle logic as the dashboard bridge: when the publisher
- * restarts it creates new shm/sem, so the subscriber must detect the silence
- * and reconnect.
+ * Death detection has ONE authority: the IPC channel layer
+ * (owner liveness + heartbeat timeout + generation reconnect,
+ * surfaced as ipc_channel_get_health().degraded). flowmond must
+ * NOT run a second silence-based judge that closes/reopens the
+ * channel (R3 H-d): the old 5s age rule fought the channel's
+ * 15s heartbeat contract and churned low-frequency topics
+ * through close/open cycles while the publisher was alive.
+ * Here we only open when absent and log degraded transitions.
  */
 static void* stats_bridge_reconnect_fn(void* arg) {
     ReconnectArgs* ra = (ReconnectArgs*)arg;
     IpcChannel* sub = NULL;
+    bool was_degraded = false;
 
     while (g_running) {
         if (!sub) {
             sub = stats_bridge_subscriber_open(on_remote_stats, ra->ms);
             if (sub) {
                 ipc_channel_start(sub);
+                was_degraded = false;
                 LOG_INFO("flowmond", "stats bridge: connected to IPC channel '%s'",
                          STATS_BRIDGE_CHANNEL);
             } else {
@@ -88,12 +95,17 @@ static void* stats_bridge_reconnect_fn(void* arg) {
             }
         } else {
             sleep(1);
-            double age = monitor_server_stats_age_sec(ra->ms);
-            if (age > (double)IPC_RECONNECT_STALE_SEC) {
-                ipc_channel_stop(sub);
-                ipc_channel_close(sub);
-                sub = NULL;
-                sleep(1);  /* let publisher unlink old shm before retry */
+            IpcChannelHealth health;
+            if (ipc_channel_get_health(sub, &health) == 0 &&
+                health.degraded != was_degraded) {
+                was_degraded = health.degraded;
+                LOG_INFO("flowmond", "stats bridge: IPC %s "
+                         "(reconnects=%llu drops=%llu)",
+                         health.degraded ? "degraded, channel layer "
+                                           "reconnecting"
+                                         : "recovered",
+                         (unsigned long long)health.reconnect_count,
+                         (unsigned long long)health.drop_count);
             }
         }
     }
@@ -115,10 +127,13 @@ static void on_dashboard_json(const char* json, size_t len, void* user_data) {
  * Background thread: keep trying to connect to the dashboard IPC channel
  * published by monitor_node.
  *
- * When the pipeline is killed and restarted, the IPC publisher creates NEW
- * shared memory and semaphores.  The subscriber must detect this (by
- * observing that no data has arrived for IPC_RECONNECT_STALE_SEC seconds)
- * and reconnect to the new channel.
+ * Same single-authority rule as the stats bridge (R3 H-d): the
+ * channel layer detects publisher death/restart and reconnects
+ * to the new generation itself; flowmond only reports
+ * health.degraded into the monitor envelope. No silence-based
+ * close/reopen here — a live but low-frequency publisher must
+ * not be churned, and a dead one is already degraded-visible
+ * and self-healing inside the channel.
  */
 static void* dashboard_bridge_reconnect_fn(void* arg) {
     MonitorServer* ms = (MonitorServer*)arg;
@@ -148,16 +163,8 @@ static void* dashboard_bridge_reconnect_fn(void* arg) {
                 sleep(2);  /* publisher not up yet, retry */
             }
         } else {
-            sleep(1);
-            double age = monitor_server_dashboard_age_sec(ms);
-            if (age > (double)IPC_RECONNECT_STALE_SEC) {
-                ipc_channel_stop(sub);
-                ipc_channel_close(sub);
-                sub = NULL;
-                /* Brief sleep so the publisher has time to unlink old shm
-                 * before we retry — avoids reconnecting to a dead channel. */
-                sleep(1);
-            }
+            sleep(1);  /* health reported at loop top; channel
+                          layer owns death detection + reconnect */
         }
     }
 

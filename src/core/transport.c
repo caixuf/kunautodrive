@@ -65,7 +65,17 @@ struct Transport {
     TopicRoute         routes[TRANSPORT_MAX_TOPICS];
     int                route_count;
     pthread_mutex_t    mutex;
+
+    /* Fallback IPC retry thread (R3 general): routes that fell
+     * back to local bus because the publisher segment was absent
+     * at subscribe time are retried periodically until the IPC
+     * channel opens; fallback is a visible degraded state
+     * (stats), not a permanent silent downgrade. */
+    pthread_t          ipc_retry_thread;
+    _Atomic int        ipc_retry_running;
 };
+
+static void* transport_ipc_retry_fn(void* arg);
 
 /* ── 内部辅助 ────────────────────────────────────────────── */
 
@@ -159,7 +169,14 @@ Transport* transport_create(MessageBus* bus, DiscoveryManager* discovery,
     atomic_init(&t->ipc_published, 0);
     atomic_init(&t->ipc_delivered, 0);
     atomic_init(&t->ipc_dropped_incompat, 0);
+    atomic_init(&t->ipc_retry_running, 1);
     pthread_mutex_init(&t->mutex, NULL);
+    if (pthread_create(&t->ipc_retry_thread, NULL,
+                       transport_ipc_retry_fn, t) != 0) {
+        atomic_store(&t->ipc_retry_running, 0);
+        LOG_WARN("transport", "IPC fallback retry thread failed to start; "
+                              "fallback routes will not self-heal");
+    }
 
     if (!discovery && policy != TRANSPORT_LOCAL) {
         LOG_WARN("transport", "policy=%d but discovery=NULL, all topics will fall back to LOCAL bus",
@@ -179,6 +196,10 @@ Transport* transport_create(MessageBus* bus, DiscoveryManager* discovery,
 void transport_destroy(Transport* t) {
     if (!t) return;
     if (t->running) transport_stop(t);
+    /* Stop the fallback retry thread before closing channels so
+     * it cannot adopt a fresh channel into a dying transport. */
+    if (atomic_exchange(&t->ipc_retry_running, 0) != 0)
+        pthread_join(t->ipc_retry_thread, NULL);
 
     /* 关闭所有 IPC 通道 */
     for (int i = 0; i < t->route_count; i++) {
@@ -423,6 +444,77 @@ static void ipc_to_bus_relay(const Message* msg, void* user_data) {
     const void* payload = message_bus_message_data(msg);
     if (!payload && msg->data_size > 0) return;
     message_bus_publish(ctx->bus, msg->topic, msg->sender, payload, msg->data_size);
+}
+
+/* Periodic fallback retry: every 500ms, try once per fallback
+ * route to open its IPC subscriber channel. Open is done
+ * outside t->mutex; adoption is rechecked under the mutex
+ * (route may have unsubscribed or been adopted meanwhile). */
+static void* transport_ipc_retry_fn(void* arg) {
+    Transport* t = (Transport*)arg;
+    while (atomic_load(&t->ipc_retry_running)) {
+        for (int i = 0; i < 10 &&
+                        atomic_load(&t->ipc_retry_running); i++)
+            usleep(50000);
+        if (!atomic_load(&t->ipc_retry_running)) break;
+
+        char topics[TRANSPORT_MAX_TOPICS][MSG_BUS_MAX_TOPIC_LEN];
+        int n = 0;
+        pthread_mutex_lock(&t->mutex);
+        for (int i = 0; i < t->route_count; i++) {
+            if (t->routes[i].ipc_fallback && t->routes[i].is_subscriber &&
+                !t->routes[i].ipc_channel) {
+                snprintf(topics[n], MSG_BUS_MAX_TOPIC_LEN, "%s",
+                         t->routes[i].topic);
+                n++;
+            }
+        }
+        pthread_mutex_unlock(&t->mutex);
+
+        for (int i = 0; i < n &&
+                        atomic_load(&t->ipc_retry_running); i++) {
+            char ch_name[256];
+            topic_to_ipc_name(topics[i], ch_name, sizeof(ch_name));
+            IpcChannel* ipc_ch =
+                ipc_channel_open(ch_name, IPC_ROLE_SUBSCRIBER, 32);
+            if (!ipc_ch) continue;
+            IpcRelayCtx* ctx = (IpcRelayCtx*)malloc(sizeof(IpcRelayCtx));
+            if (!ctx) {
+                ipc_channel_close(ipc_ch);
+                continue;
+            }
+            ctx->bus = t->bus;
+            ctx->transport = t;
+            ipc_channel_subscribe(ipc_ch, ipc_to_bus_relay, ctx);
+            ipc_channel_start(ipc_ch);
+
+            bool adopted = false;
+            pthread_mutex_lock(&t->mutex);
+            for (int j = 0; j < t->route_count; j++) {
+                if (strcmp(t->routes[j].topic, topics[i]) == 0) {
+                    if (t->routes[j].ipc_fallback &&
+                        t->routes[j].is_subscriber &&
+                        !t->routes[j].ipc_channel) {
+                        t->routes[j].ipc_channel = ipc_ch;
+                        t->routes[j].ipc_relay_ctx = ctx;
+                        t->routes[j].ipc_fallback = false;
+                        adopted = true;
+                    }
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&t->mutex);
+            if (adopted) {
+                LOG_INFO("transport",
+                         "IPC channel '%s' recovered from fallback",
+                         ch_name);
+            } else {
+                ipc_channel_close(ipc_ch);
+                free(ctx);
+            }
+        }
+    }
+    return NULL;
 }
 
 int transport_subscribe(Transport* t, const char* topic,

@@ -75,6 +75,12 @@ struct DiscoveryManager {
     int       mcast_thread_live;
     atomic_int mcast_done;
 
+    /* IPC channel creation outcome counters (R3 general):
+     * degraded opens are visible in stats via
+     * discovery_ipc_stats(), not only in stderr logs. */
+    atomic_int ipc_channels_created;
+    atomic_int ipc_channels_degraded;
+
     /* 回调 */
     TopologyChangeCallback change_cb;
     void*                  change_user_data;
@@ -789,12 +795,14 @@ int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth) {
                                dm->my_name, ch_name, pub->topics[ai].topic,
                                (role == IPC_ROLE_PUBLISHER) ? "pub" : "sub");
                         created++;
+                        atomic_fetch_add(&dm->ipc_channels_created, 1);
                         ipc_channel_start(ch);
                     } else if (role == IPC_ROLE_SUBSCRIBER &&
                                pending_count < 64) {
                         snprintf(pending[pending_count], 256, "%s", ch_name);
                         pending_count++;
                     } else {
+                        atomic_fetch_add(&dm->ipc_channels_degraded, 1);
                         fprintf(stderr, "[discovery:%s] IPC channel '%s' open "
                                         "failed (role=%s) — degraded\n",
                                 dm->my_name, ch_name,
@@ -819,8 +827,10 @@ int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth) {
         }
         if (ch) {
             created++;
+            atomic_fetch_add(&dm->ipc_channels_created, 1);
             ipc_channel_start(ch);
         } else {
+            atomic_fetch_add(&dm->ipc_channels_degraded, 1);
             fprintf(stderr, "[discovery:%s] IPC subscriber channel '%s' "
                             "still unavailable after retry — degraded\n",
                     dm->my_name, pending[i]);
@@ -829,6 +839,11 @@ int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth) {
 
     printf("[discovery:%s] auto-created %d IPC channels\n", dm->my_name, created);
     return created;
+}
+
+void discovery_ipc_stats(DiscoveryManager* dm, int* created, int* degraded) {
+    if (created) *created = dm ? atomic_load(&dm->ipc_channels_created) : 0;
+    if (degraded) *degraded = dm ? atomic_load(&dm->ipc_channels_degraded) : 0;
 }
 
 int discovery_find_publishers(const TopologyGraph* g, const char* topic,
