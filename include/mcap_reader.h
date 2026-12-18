@@ -9,6 +9,18 @@
  * 规范），mcap_reader_integrity 显形验到哪一层；CRC 只防损坏
  * 不防伪造。Chunk 解压未实现，显式报错不静默丢数据。
  *
+ * 两种打开模式：
+ *   mcap_reader_open        流式：消息先交付、DataEnd/Footer 处才
+ *                           验 CRC，损坏数据可能已交付后才报错；
+ *                           CRC 字段为 0（规范允许未提供）时等级
+ *                           显形 none/partial，照常交付。
+ *   mcap_reader_open_strict 证据级：open 时全文件预验——标准分帧、
+ *                           双 CRC 必须非零且相符、Statistics（若
+ *                           有）与实际消息数对账，全部通过才返回
+ *                           reader，损坏/降级文件一条消息都不交付。
+ * Statistics 的 message_count 与逐 channel 计数在 Footer 处与实际
+ * 交付数对账（两种模式），summary 说谎显式 -1，不冒充播完。
+ *
  * 用法:
  *   McapReader* r = mcap_reader_open("demo.mcap");
  *   McapMessage msg;
@@ -64,10 +76,29 @@ typedef struct {
 
     McapChannelInfo channels[MCAP_READER_MAX_CHANNELS];
     uint16_t channel_count;
+    struct { uint16_t id; char name[64]; }
+             schemas[MCAP_READER_MAX_CHANNELS];
+    uint16_t schema_count;
     int      legacy_format;      /**< 1=旧私有 magic/u16 字符串格式（只读兼容） */
     int      framing;            /**< 0=标准 u64 分帧, 1=R2 u32 分帧, 2=旧私有 */
     int      data_crc_verified;  /**< DataEnd data_section_crc 已真验 */
     int      summary_crc_verified; /**< Footer summary_crc 已真验 */
+    int      strict;             /**< open_strict 预验通过（双 CRC 非零相符） */
+    int      seen_data_end;      /**< 本趟已过 DataEnd（其后新 channel 拒绝） */
+    /* Statistics 对账：summary 宣称 vs 本趟实际交付（seek_start 清零） */
+    int      stats_present;
+    uint64_t stats_message_count;
+    uint16_t stats_schema_count;
+    uint32_t stats_channel_count;
+    uint64_t stats_start_time_ns;
+    uint64_t stats_end_time_ns;
+    uint16_t stats_channel_ids[MCAP_READER_MAX_CHANNELS];
+    uint64_t stats_channel_counts[MCAP_READER_MAX_CHANNELS];
+    uint16_t stats_channel_n;
+    uint64_t delivered_total;
+    uint64_t delivered_by_channel[MCAP_READER_MAX_CHANNELS];
+    uint64_t delivered_min_log_ns;
+    uint64_t delivered_max_log_ns;
 
     /* 回放控制 */
     uint64_t base_time_ns;       /**< 第一条消息的时间戳 */
@@ -85,13 +116,26 @@ typedef struct {
 McapReader* mcap_reader_open(const char* path);
 
 /**
+ * 严格打开：全文件预验后才返回 reader。要求标准 u64 分帧、
+ * DataEnd data_section_crc 与 Footer summary_crc 均非零且相符、
+ * 结构全程合法（chunk/未知 op/未知 channel/中途注册于 DataEnd
+ * 后等一律拒绝）、Statistics（若有）与实际消息数对账。任一不符
+ * 返回 NULL 且不交付任何消息——CRC 清零降级、payload 翻字节、
+ * summary 说谎都在交付前挡住。私有/旧形态一律拒绝。
+ */
+McapReader* mcap_reader_open_strict(const char* path);
+
+/**
  * 读取下一条消息。
  * @param r     reader
  * @param msg   输出消息（调用者提供内存）
  * @return      1=成功, 0=文件结束, -1=错误/不支持
  * Chunk/Attachment/未知 op 显式 -1，不静默跳过冒充播完（chunk 解压
- * 未实现，登记后续）；唯一正常 EOF 是 Footer+尾 magic+真文件尾。
- * data_len == MCAP_READER_MAX_MSG_LEN 时 data 不保证 NUL 结尾。
+ * 未实现，登记后续）；唯一正常 EOF 是 Footer+尾 magic+真文件尾，
+ * 且 Statistics（若有）与实际交付数对账相符。DataEnd 之前出现的
+ * 新 Channel 记录（中途注册，标准允许）动态登记，channel 列表随
+ * 回放增长；DataEnd 之后的新 channel 拒绝。data_len ==
+ * MCAP_READER_MAX_MSG_LEN 时 data 不保证 NUL 结尾。
  */
 int mcap_reader_next(McapReader* r, McapMessage* msg);
 

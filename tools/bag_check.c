@@ -2,9 +2,12 @@
  * bag_check.c — Bag 文件一致性校验工具
  *
  * 编译: gcc -I include tools/bag_check.c -L build/lib -lflowengine_core -o build/bin/bag_check
- * 用法: ./bag_check [--strict] data.bag [--verbose]
- * --strict 只认完整性 full-crc 且 flags==0 的完整录制；默认模式
- * 低完整性/INCOMPLETE 显式 WARN，不与完整录制同报 PASSED。
+ * 用法: ./bag_check [--strict|--allow-legacy] data.bag [--verbose]
+ * 退出码: 0=完整 full-crc 录制通过；1=损坏/打不开/strict 拒绝；
+ * 2=可读但低完整性或 INCOMPLETE（降级/旧格式/salvage）——默认不
+ * 放行，脚本门禁按退出码判定不会把降级文件当绿。--allow-legacy
+ * 显式接受低完整性（退 0，WARN 照打）；--strict 只认 full-crc
+ * 且 flags==0，低完整性直接退 1。
  *
  * 检查项:
  *   1. 文件头 magic + version
@@ -25,19 +28,23 @@ int main(int argc, char** argv) {
     const char* path = NULL;
     bool verbose = false;
     bool strict = false;
+    bool allow_legacy = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--verbose") == 0) verbose = true;
         else if (strcmp(argv[i], "--strict") == 0) strict = true;
-        else if (!path) path = argv[i];
+        else if (strcmp(argv[i], "--allow-legacy") == 0) allow_legacy = true;
+        else if (!path && argv[i][0] != '-') path = argv[i];
         else {
-            fprintf(stderr, "Usage: %s [--strict] <file.bag> [--verbose]\n",
-                    argv[0]);
+            fprintf(stderr,
+                    "Usage: %s [--strict|--allow-legacy] <file.bag> "
+                    "[--verbose]\n", argv[0]);
             return 1;
         }
     }
-    if (!path) {
-        fprintf(stderr, "Usage: %s [--strict] <file.bag> [--verbose]\n",
-                argv[0]);
+    if (!path || (strict && allow_legacy)) {
+        fprintf(stderr,
+                "Usage: %s [--strict|--allow-legacy] <file.bag> "
+                "[--verbose]\n", argv[0]);
         return 1;
     }
 
@@ -65,7 +72,8 @@ int main(int argc, char** argv) {
     printf("  Flags:      0x%x%s%s\n", bag_flags,
            (bag_flags & BAG_FLAG_INCOMPLETE) ? " INCOMPLETE" : "",
            (bag_flags & BAG_FLAG_INDEX_PARTIAL) ? " INDEX_PARTIAL" : "");
-    if (level != BAG_INTEGRITY_FULL_CRC || bag_flags != 0) {
+    bool degraded = level != BAG_INTEGRITY_FULL_CRC || bag_flags != 0;
+    if (degraded) {
         printf("  ⚠ Warning: not a complete verified recording "
                "(integrity=%s flags=0x%x) — must not be treated as "
                "full-run evidence\n",
@@ -126,6 +134,14 @@ int main(int argc, char** argv) {
     if (errors > 0) {
         printf("❌ FAILED: %d errors, %d warnings\n", errors, warnings);
         return 1;
+    }
+    if (degraded && !allow_legacy) {
+        /* 可读但低完整性：退出码与完整录制分开，CI/脚本门禁不放行 */
+        printf("⚠ DEGRADED: readable but not a complete verified "
+               "recording (integrity=%s flags=0x%x); pass "
+               "--allow-legacy to accept explicitly\n",
+               bag_integrity_level_name(level), bag_flags);
+        return 2;
     }
     printf("✅ PASSED");
     if (warnings > 0) printf(" (%d warnings)", warnings);

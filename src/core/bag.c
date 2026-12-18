@@ -831,6 +831,7 @@ BagReader* bag_reader_open(const char* path) {
             uint32_t rcrc = 0;
             uint64_t pos = BAG_HEADER_SIZE;
             uint64_t scanned = 0;
+            uint64_t first_ts = 0, last_ts = 0;
             int last_idx = -1;
             bool scan_ok = true;
             while (scan_ok && pos < index_offset) {
@@ -847,6 +848,10 @@ BagReader* bag_reader_open(const char* path) {
                 memcpy(&schema_hash, fixed + 4, 4);
                 uint8_t schema_ver = fixed[8];
                 uint8_t endian = fixed[9];
+                uint64_t rec_ts;
+                memcpy(&rec_ts, fixed + 10, 8);
+                if (scanned == 0) first_ts = rec_ts;
+                last_ts = rec_ts;
                 uint8_t tlen = fixed[18];
                 if ((endian != 0 && endian != 0x12 && endian != 0x21) ||
                     tlen == 0 || tlen >= MSG_BUS_MAX_TOPIC_LEN ||
@@ -887,12 +892,24 @@ BagReader* bag_reader_open(const char* path) {
                         scan_ok = false;
                 } else {
                     BagIndexEntry* e = &r->index[idx];
-                    if (actual[idx] == 0 &&
-                        (e->first_offset != rec_pos ||
-                         e->type_id != type_id ||
+                    if (actual[idx] == 0 && e->first_offset != rec_pos)
+                        scan_ok = false;
+                    /* 逐条类型对账：非 partial 文件每条记录的
+                     * type/schema 必须与索引一致——只验首条时 crafted
+                     * 文件改后续记录类型+重算 CRC 能以 full-crc/flags=0
+                     * 过 strict，而 writer 对同形态必打 INDEX_PARTIAL。
+                     * partial 文件允许冲突记录（flags 已显形、strict
+                     * 拒绝），索引 type 只代表首条。 */
+                    if (!(r->flags & BAG_FLAG_INDEX_PARTIAL) &&
+                        (e->type_id != type_id ||
                          e->schema_hash != schema_hash ||
                          e->schema_version != schema_ver))
                         scan_ok = false;
+                    if (actual[idx] == 0 &&
+                        (e->type_id != type_id ||
+                         e->schema_hash != schema_hash ||
+                         e->schema_version != schema_ver))
+                        scan_ok = false;  /* 首条与索引不一致，partial 也不许 */
                     if (rec_pos == e->last_offset) last_seen[idx] = true;
                     actual[idx]++;
                 }
@@ -909,8 +926,14 @@ BagReader* bag_reader_open(const char* path) {
                 scanned++;
             }
             if (scan_ok) {
+                /* header duration 与首末记录时间戳对账（writer 口径：
+                 * last>first ? last-first : 0，空 bag 为 0） */
+                uint64_t expect_dur =
+                    (scanned > 0 && last_ts > first_ts)
+                        ? last_ts - first_ts : 0;
                 scan_ok = pos == index_offset && rcrc == v5_records_crc &&
-                          scanned == r->msg_count;
+                          scanned == r->msg_count &&
+                          r->duration_us == expect_dur;
                 for (int i = 0; scan_ok && i < r->index_count; i++) {
                     if (!last_seen[i]) scan_ok = false;
                     else if (r->flags & BAG_FLAG_INDEX_PARTIAL)

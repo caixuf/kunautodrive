@@ -5,7 +5,9 @@
  * 经过 DBSCAN→EKF→Frenet→PID 管线处理。
  *
  * 用法:
- *   flow_mcap_replay <demo.mcap> [speed=1.0] [loop=0]
+ *   flow_mcap_replay <demo.mcap> [speed=1.0] [loop=0] [--allow-unverified]
+ *   默认 strict 预验（双 CRC 非零相符才播）；--allow-unverified
+ *   显式接受未验/旧格式文件。
  *
  * 示例:
  *   # 先录制
@@ -160,10 +162,29 @@ int main(int argc, char** argv) {
     const char* mcap_path = "demo.mcap";
     double speed = 1.0;
     int loop = 0;
+    int allow_unverified = 0;
 
-    if (argc > 1) mcap_path = argv[1];
-    if (argc > 2) speed = atof(argv[2]);
-    if (argc > 3) loop = atoi(argv[3]);
+    /* 用法: mcap_replay [file.mcap] [speed] [loop] [--allow-unverified]
+     * 默认 strict 预验打开：双 CRC 非零相符才播，损坏/CRC 清零
+     * 降级/私有旧格式在交付任何消息前拒绝退 1。--allow-unverified
+     * 显式接受未验文件流式回放（完整性等级照常显形 WARN）。 */
+    int positional = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--allow-unverified") == 0) {
+            allow_unverified = 1;
+        } else if (positional == 0) {
+            mcap_path = argv[i]; positional++;
+        } else if (positional == 1) {
+            speed = atof(argv[i]); positional++;
+        } else if (positional == 2) {
+            loop = atoi(argv[i]); positional++;
+        } else {
+            fprintf(stderr,
+                    "Usage: %s [file.mcap] [speed] [loop] "
+                    "[--allow-unverified]\n", argv[0]);
+            return 1;
+        }
+    }
     if (speed <= 0) speed = 1.0;
 
     /* ── 初始化 ── */
@@ -178,12 +199,21 @@ int main(int argc, char** argv) {
     LOG_INFO("replay", "║  Speed: %.1fx  Loop: %d                   ║", speed, loop);
     LOG_INFO("replay", "╚══════════════════════════════════════════╝");
 
-    /* ── MCAP Reader ── */
-    g_reader = mcap_reader_open(mcap_path);
+    /* ── MCAP Reader（默认 strict 预验，损坏不交付）── */
+    g_reader = allow_unverified ? mcap_reader_open(mcap_path)
+                                : mcap_reader_open_strict(mcap_path);
     if (!g_reader) {
-        fprintf(stderr, "Failed to open %s\n", mcap_path);
+        fprintf(stderr,
+                "Failed to open %s%s\n", mcap_path,
+                allow_unverified
+                    ? ""
+                    : " (strict: not a complete CRC-verified MCAP; "
+                      "pass --allow-unverified to replay unverified)");
         return 1;
     }
+    if (allow_unverified)
+        LOG_WARN("replay",
+                 "--allow-unverified: replaying without CRC pre-verify");
 
     /* Print channels */
     int nc = mcap_reader_channel_count(g_reader);

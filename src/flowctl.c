@@ -423,20 +423,24 @@ static int cmd_topic_stats(const char* topic) {
     return 0;
 }
 
-/* 完整性显形：低完整性/INCOMPLETE 不许和完整录制长一个样。 */
-static void print_bag_integrity(BagReader* r, const char* path) {
+/* 完整性显形：低完整性/INCOMPLETE 不许和完整录制长一个样。
+ * 返回 1=低完整性/带 flags（degraded），0=完整 full-crc。 */
+static int print_bag_integrity(BagReader* r, const char* path) {
     BagIntegrityLevel level = BAG_INTEGRITY_NONE;
     uint32_t flags = 0;
-    if (bag_reader_integrity(r, &level, &flags) != 0) return;
+    if (bag_reader_integrity(r, &level, &flags) != 0) return 1;
     printf("  Integrity: %s  Flags: 0x%x%s%s\n",
            bag_integrity_level_name(level), flags,
            (flags & BAG_FLAG_INCOMPLETE) ? " INCOMPLETE" : "",
            (flags & BAG_FLAG_INDEX_PARTIAL) ? " INDEX_PARTIAL" : "");
-    if (level != BAG_INTEGRITY_FULL_CRC || flags != 0)
+    if (level != BAG_INTEGRITY_FULL_CRC || flags != 0) {
         fprintf(stderr,
                 "WARN: '%s' is not a complete verified recording "
                 "(integrity=%s flags=0x%x)\n",
                 path, bag_integrity_level_name(level), flags);
+        return 1;
+    }
+    return 0;
 }
 
 /* ── bag info ─────────────────────────────────────────────── */
@@ -836,7 +840,28 @@ int main(int argc, char** argv) {
         if (strcmp(arg1, "info") == 0 && arg2) return cmd_bag_info(arg2);
         if (strcmp(arg1, "play") == 0) return cmd_bag_play(argc, argv);
         if (strcmp(arg1, "check") == 0 && arg2) {
-            int strict = argc > 4 && strcmp(argv[4], "--strict") == 0;
+            /* 退出码: 0=完整 full-crc; 1=损坏/strict 拒绝;
+             * 2=可读但低完整性/INCOMPLETE（默认不放行，脚本门禁
+             * 按退出码判定不把降级文件当绿；--allow-legacy 显式
+             * 接受退 0） */
+            int strict = 0, allow_legacy = 0;
+            for (int i = 4; i < argc; i++) {
+                if (strcmp(argv[i], "--strict") == 0) strict = 1;
+                else if (strcmp(argv[i], "--allow-legacy") == 0)
+                    allow_legacy = 1;
+                else {
+                    fprintf(stderr,
+                            "Usage: flowctl bag check <file.bag> "
+                            "[--strict|--allow-legacy]\n");
+                    return 1;
+                }
+            }
+            if (strict && allow_legacy) {
+                fprintf(stderr,
+                        "Usage: flowctl bag check <file.bag> "
+                        "[--strict|--allow-legacy]\n");
+                return 1;
+            }
             BagReader* r = strict ? bag_reader_open_strict(arg2)
                                   : bag_reader_open(arg2);
             if (!r) {
@@ -847,12 +872,17 @@ int main(int argc, char** argv) {
             }
             uint64_t count, dur;
             bag_reader_info(r, &count, &dur);
-            printf("✓ Bag file valid: %" PRIu64 " msgs, %.1fs\n", count, (double)dur/1000000.0);
-            print_bag_integrity(r, arg2);
+            printf("✓ Bag file readable: %" PRIu64 " msgs, %.1fs\n", count, (double)dur/1000000.0);
+            int degraded = print_bag_integrity(r, arg2);
             char topics[64][64];
             int n = bag_reader_get_topics(r, topics, 64, NULL);
             printf("  Topics: %d\n", n);
             bag_reader_close(r);
+            if (degraded && !allow_legacy) {
+                printf("⚠ DEGRADED: not a complete verified recording; "
+                       "pass --allow-legacy to accept explicitly\n");
+                return 2;
+            }
             return 0;
         }
         print_usage(); return 1;

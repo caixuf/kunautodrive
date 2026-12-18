@@ -82,6 +82,9 @@ static void cleanup_artifacts(void) {
     unlink(ARTIFACT_DIR "/downgrade.bag");
     unlink(ARTIFACT_DIR "/std.mcap");
     unlink(ARTIFACT_DIR "/r2.mcap");
+    unlink(ARTIFACT_DIR "/check.bag");
+    unlink(ARTIFACT_DIR "/strict.mcap");
+    unlink(ARTIFACT_DIR "/midreg.mcap");
     rmdir(ARTIFACT_DIR);
 }
 
@@ -1485,6 +1488,257 @@ static void test_mcap_standard_framing_and_crc(void) {
 }
 
 
+/* R4: 后续记录类型变更 + 重算 CRC 不得过 open/strict；duration 伪造同理 */
+static void test_bag_type_and_duration_forgery_rejected(void) {
+    TEST("later-record type change / duration forgery rejected");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/integrity.bag";
+    long size = file_size_of(src);
+    ASSERT(size > 100, "source bag missing");
+    const char* path = ARTIFACT_DIR "/check.bag";
+    uint8_t* buf = (uint8_t*)malloc((size_t)size);
+    ASSERT(buf != NULL, "malloc failed");
+
+    /* 改 t/alpha 最后一条记录的 type_id，重算 records+header CRC：
+     * flags 保持 0 的 crafted 文件必须 open 失败（writer 对同形态
+     * 必打 INDEX_PARTIAL|INCOMPLETE） */
+    ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
+    FILE* fp = fopen(path, "r+b");
+    ASSERT(fp != NULL && fread(buf, 1, (size_t)size, fp) == (size_t)size,
+           "read failed");
+    uint64_t index_offset;
+    memcpy(&index_offset, buf + 24, 8);
+    uint64_t last_offset;
+    memcpy(&last_offset, buf + index_offset + 8 + 80, 8);
+    ASSERT(last_offset > 64 && last_offset < index_offset,
+           "last_offset=%llu", (unsigned long long)last_offset);
+    buf[last_offset] ^= 0xFF;
+    uint32_t records_crc = test_crc32(buf + 64,
+                                      (size_t)index_offset - 64);
+    memcpy(buf + 36, &records_crc, 4);
+    memset(buf + 40, 0, 4);
+    uint32_t header_crc = test_crc32(buf, 64);
+    memcpy(buf + 40, &header_crc, 4);
+    ASSERT(fseek(fp, 0, SEEK_SET) == 0 &&
+           fwrite(buf, 1, (size_t)size, fp) == (size_t)size &&
+           fclose(fp) == 0, "rewrite failed");
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader == NULL,
+           "later-record type change must fail open despite valid CRCs");
+    if (reader) bag_reader_close(reader);
+    reader = bag_reader_open_strict(path);
+    ASSERT(reader == NULL, "strict must reject type-change forgery");
+    if (reader) bag_reader_close(reader);
+
+    /* header duration 伪造 + 重算 header CRC：与首末时间戳对账挡住 */
+    ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
+    fp = fopen(path, "r+b");
+    ASSERT(fp != NULL && fread(buf, 1, (size_t)size, fp) == (size_t)size,
+           "read failed");
+    uint64_t fake_dur = 999999999ULL;
+    memcpy(buf + 16, &fake_dur, 8);
+    memset(buf + 40, 0, 4);
+    header_crc = test_crc32(buf, 64);
+    memcpy(buf + 40, &header_crc, 4);
+    ASSERT(fseek(fp, 0, SEEK_SET) == 0 &&
+           fwrite(buf, 1, (size_t)size, fp) == (size_t)size &&
+           fclose(fp) == 0, "rewrite failed");
+    free(buf);
+    reader = bag_reader_open(path);
+    ASSERT(reader == NULL, "duration forgery must fail open");
+    if (reader) bag_reader_close(reader);
+    PASS();
+}
+
+/* R4: flowctl bag check 默认退出码区分完整/降级，--allow-legacy 显式放行 */
+static void test_flowctl_check_exit_codes(void) {
+    TEST("flowctl bag check exit codes: complete 0, degraded 2");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/integrity.bag";
+    long size = file_size_of(src);
+    ASSERT(size > 100, "source bag missing");
+    const char* path = ARTIFACT_DIR "/check.bag";
+    char output[2048];
+
+    char* complete_argv[] = {
+        FLOWCTL_TEST_BIN, "bag", "check", (char*)src, NULL
+    };
+    int rc = run_flowctl_capture(complete_argv, output, sizeof(output));
+    ASSERT(rc == 0, "complete bag check rc=%d out=%s", rc, output);
+
+    /* v5->v4 降级：默认 rc=2 不放行，--allow-legacy rc=0，--strict rc=1 */
+    ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
+    ASSERT(set_byte_at(path, 4, 4) == 0, "downgrade failed");
+    char* degraded_argv[] = {
+        FLOWCTL_TEST_BIN, "bag", "check", (char*)path, NULL
+    };
+    rc = run_flowctl_capture(degraded_argv, output, sizeof(output));
+    ASSERT(rc == 2, "degraded bag check rc=%d out=%s", rc, output);
+    ASSERT(strstr(output, "DEGRADED") != NULL,
+           "missing DEGRADED marker: %s", output);
+    char* allow_argv[] = {
+        FLOWCTL_TEST_BIN, "bag", "check", (char*)path,
+        "--allow-legacy", NULL
+    };
+    rc = run_flowctl_capture(allow_argv, output, sizeof(output));
+    ASSERT(rc == 0, "allow-legacy check rc=%d out=%s", rc, output);
+    char* strict_argv[] = {
+        FLOWCTL_TEST_BIN, "bag", "check", (char*)path, "--strict", NULL
+    };
+    rc = run_flowctl_capture(strict_argv, output, sizeof(output));
+    ASSERT(rc == 1, "strict check rc=%d out=%s", rc, output);
+    PASS();
+}
+
+static long find_mcap_record(const uint8_t* buf, long size, uint8_t want) {
+    long pos = 8;
+    while (pos + 9 <= size - 8) {
+        uint64_t len;
+        memcpy(&len, buf + pos + 1, 8);
+        if (buf[pos] == want) return pos;
+        pos += 9 + (long)len;
+    }
+    return -1;
+}
+
+static uint8_t* load_file_bytes(const char* path, long size) {
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    uint8_t* buf = (uint8_t*)malloc((size_t)size);
+    if (!buf || fread(buf, 1, (size_t)size, fp) != (size_t)size) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    return buf;
+}
+
+static int store_file_bytes(const char* path, const uint8_t* buf, long size) {
+    FILE* fp = fopen(path, "wb");
+    if (!fp) return -1;
+    int ok = fwrite(buf, 1, (size_t)size, fp) == (size_t)size;
+    return fclose(fp) == 0 && ok ? 0 : -1;
+}
+
+/* R4: MCAP strict 预验（交付前拒绝）+ Statistics 对账 + 中途注册往返 */
+static void test_mcap_strict_preverify(void) {
+    TEST("mcap strict pre-verify, stats reconcile, mid-register");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/std.mcap";
+    long size = file_size_of(src);
+    ASSERT(size > 100, "std mcap missing");
+    const char* path = ARTIFACT_DIR "/strict.mcap";
+    McapMessage msg;
+    int rc, seen;
+
+    /* 完好文件 strict 打开即 full-crc，播 3 条干净 EOF */
+    McapReader* reader = mcap_reader_open_strict(src);
+    ASSERT(reader != NULL, "strict must accept complete std mcap");
+    McapIntegrityLevel mlevel = MCAP_INTEGRITY_NONE;
+    ASSERT(mcap_reader_integrity(reader, &mlevel) == 0 &&
+           mlevel == MCAP_INTEGRITY_FULL,
+           "strict integrity at open=%s",
+           mcap_integrity_level_name(mlevel));
+    seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(rc == 0 && seen == 3, "seen=%d rc=%d", seen, rc);
+    mcap_reader_close(reader);
+
+    uint8_t* buf = load_file_bytes(src, size);
+    ASSERT(buf != NULL, "load failed");
+    long marker = -1;
+    for (long i = 0; i + 13 < size; i++)
+        if (memcmp(buf + i, "PAYLOADMARKER", 13) == 0) { marker = i; break; }
+    long data_end_pos = find_mcap_record(buf, size, 15);
+    long footer_pos = find_mcap_record(buf, size, 2);
+    long stats_pos = find_mcap_record(buf, size, 11);
+    ASSERT(marker > 0 && data_end_pos > 0 && footer_pos > 0 &&
+           stats_pos > 0, "record scan failed");
+
+    /* payload 翻字节：strict 交付前拒绝（open 返回 NULL） */
+    buf[marker] ^= 0xFF;
+    ASSERT(store_file_bytes(path, buf, size) == 0, "store failed");
+    reader = mcap_reader_open_strict(path);
+    ASSERT(reader == NULL, "strict must reject payload flip at open");
+    if (reader) mcap_reader_close(reader);
+
+    /* payload 翻字节 + 双 CRC 清零：strict 拒绝；普通模式照常交付
+     * 但等级 none 显形（降级不冒充 full） */
+    memset(buf + data_end_pos + 9, 0, 4);
+    memset(buf + footer_pos + 9 + 16, 0, 4);
+    ASSERT(store_file_bytes(path, buf, size) == 0, "store failed");
+    reader = mcap_reader_open_strict(path);
+    ASSERT(reader == NULL, "strict must reject CRC-zeroed downgrade");
+    if (reader) mcap_reader_close(reader);
+    reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "normal open of CRC-zeroed file");
+    seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(rc == 0 && seen == 3, "seen=%d rc=%d", seen, rc);
+    ASSERT(mcap_reader_integrity(reader, &mlevel) == 0 &&
+           mlevel == MCAP_INTEGRITY_NONE,
+           "CRC-zeroed integrity must be none, got %s",
+           mcap_integrity_level_name(mlevel));
+    mcap_reader_close(reader);
+    free(buf);
+
+    /* Statistics 说谎（message_count+1，重算 summary_crc）：
+     * strict 预验对账拒绝；普通模式播完 Footer 处 -1 不冒充 EOF */
+    buf = load_file_bytes(src, size);
+    ASSERT(buf != NULL, "reload failed");
+    uint64_t stats_count;
+    memcpy(&stats_count, buf + stats_pos + 9, 8);
+    stats_count++;
+    memcpy(buf + stats_pos + 9, &stats_count, 8);
+    uint64_t summary_start;
+    memcpy(&summary_start, buf + footer_pos + 9, 8);
+    ASSERT(summary_start > 0 && summary_start < (uint64_t)footer_pos,
+           "summary_start=%llu", (unsigned long long)summary_start);
+    uint32_t summary_crc = test_crc32(
+        buf + summary_start,
+        (size_t)(footer_pos + 9 + 16) - (size_t)summary_start);
+    memcpy(buf + footer_pos + 9 + 16, &summary_crc, 4);
+    ASSERT(store_file_bytes(path, buf, size) == 0, "store failed");
+    free(buf);
+    reader = mcap_reader_open_strict(path);
+    ASSERT(reader == NULL, "strict must reject lying Statistics");
+    if (reader) mcap_reader_close(reader);
+    reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "normal open of stats-lying file");
+    seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(seen == 3 && rc == -1,
+           "stats lie must error at footer, seen=%d rc=%d", seen, rc);
+    mcap_reader_close(reader);
+
+    /* 中途注册 channel：writer 写消息后注册新 channel，自家 reader
+     * （含 strict）必须读回两条不同 topic */
+    const char* mid = ARTIFACT_DIR "/midreg.mcap";
+    McapWriter* writer = mcap_writer_open(mid, "x-json");
+    ASSERT(writer != NULL, "midreg writer open failed");
+    uint16_t ch1 = mcap_writer_register_channel(writer, "t/first", "T", "{}");
+    ASSERT(ch1 >= 1, "ch1 failed");
+    ASSERT(mcap_writer_write_msg(writer, ch1, 1000000000ULL,
+                                 "{}", 2) == 0, "write1 failed");
+    uint16_t ch2 = mcap_writer_register_channel(writer, "t/second", "T", "{}");
+    ASSERT(ch2 >= 1 && ch2 != ch1, "mid-register ch2=%u", ch2);
+    ASSERT(mcap_writer_write_msg(writer, ch2, 1001000000ULL,
+                                 "{}", 2) == 0, "write2 failed");
+    ASSERT(mcap_writer_close(&writer) == 0, "midreg close failed");
+    reader = mcap_reader_open_strict(mid);
+    ASSERT(reader != NULL, "strict must read mid-register file");
+    ASSERT(mcap_reader_next(reader, &msg) == 1 &&
+           strcmp(msg.topic, "t/first") == 0, "first topic=%s", msg.topic);
+    ASSERT(mcap_reader_next(reader, &msg) == 1 &&
+           strcmp(msg.topic, "t/second") == 0, "second topic=%s", msg.topic);
+    ASSERT(mcap_reader_next(reader, &msg) == 0, "midreg clean EOF");
+    ASSERT(mcap_reader_channel_count(reader) == 2,
+           "channels=%d", mcap_reader_channel_count(reader));
+    mcap_reader_close(reader);
+    PASS();
+}
+
 int main(void) {
     cleanup_artifacts();
     ensure_artifact_dir();
@@ -1514,6 +1768,9 @@ int main(void) {
     test_integrity_levels_and_strict();
     test_index_semantic_forgery_rejected();
     test_mcap_standard_framing_and_crc();
+    test_bag_type_and_duration_forgery_rejected();
+    test_flowctl_check_exit_codes();
+    test_mcap_strict_preverify();
     cleanup_artifacts();
 
     if (g_failed != 0) {

@@ -30,8 +30,11 @@
  *          类型冲突记录不计入索引计数）。
  *   威胁模型：CRC 只防损坏（截断/翻字节/写坏），不防伪造——能重算
  *   全部 CRC 的 crafted 文件必然通过，records_crc 不是防篡改签名。
- *   v5 open 同趟做记录解析+索引语义对账（计数/首尾偏移/首条类型），
- *   crafted 文件的索引与记录区不一致也在 open 拒绝。
+ *   v5 open 同趟做记录解析+索引语义对账（计数/首尾偏移/逐条类型/
+ *   header duration 与首末记录时间戳），crafted 文件的索引与记录区
+ *   不一致也在 open 拒绝。非 INDEX_PARTIAL 时每条记录的 type/schema
+ *   必须与索引一致；INDEX_PARTIAL 允许同 topic 类型冲突记录（flags
+ *   显形、strict 拒绝），但首条仍须与索引一致。
  *
  * 兼容口径（reader 按 version 分发，写读一致）：
  *   v5 = 当前格式（上）。
