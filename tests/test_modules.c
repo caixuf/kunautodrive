@@ -1725,6 +1725,116 @@ static void test_scenario_load_r4_hardening(void) {
     PASS();
 }
 
+
+/* ── ⑨ R5 负例（2026-12-18 两席 8.9/8.9 必须改）──────────────────
+ * map 入口退化几何（可靠性 H1 亲跑：lanes [null]+零长 nodes 经
+ * map_file 曾干净加载）、XY 投影（纯 z 折线）、双几何都验
+ * （nodes 好+centerline 零长）、lane id 判重（同 road/跨 road/
+ * 归一化）。map 短几何 stub 加载但 degraded，不干净。 */
+static ScenarioConfig* _load_with_map(const char* tag, const char* map_json,
+                                      char* map_abs, size_t map_cap) {
+    const char* mp = _write_fixture(tag, map_json);
+    snprintf(map_abs, map_cap, "%s", mp);
+    char scen[1024];
+    char stag[128];
+    snprintf(stag, sizeof(stag), "%s_scen", tag);
+    snprintf(scen, sizeof(scen),
+             "{\"name\":\"r5\",\"duration_s\":10,\"map_file\":\"%s\","
+             "\"ego\":{\"x\":0,\"y\":-1.75},\"actors\":[]}", map_abs);
+    const char* path = _write_fixture(stag, scen);
+    ScenarioConfig* sc = scenario_load(path);
+    remove(path);
+    return sc;
+}
+
+static void test_scenario_load_r5_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    char map_abs[256];
+
+    TEST("map degenerate road (lanes [null], zero nodes) -> load fails");
+    ScenarioConfig* sc = _load_with_map("kun9_r5_degen_map",
+        "{\"roads\":[{\"id\":\"r1\",\"lanes\":[null],"
+        "\"nodes\":[[0,0],[0,0]]}]}", map_abs, sizeof(map_abs));
+    ASSERT(sc == NULL, "map entry must not be the unguarded twin");
+    remove(map_abs);
+
+    TEST("map short-geometry stub loads DEGRADED, not clean");
+    sc = _load_with_map("kun9_r5_stub_map",
+        "{\"roads\":[{\"id\":\"r1\",\"lanes\":[{\"id\":\"r1.lane.1\","
+        "\"direction\":1,\"index\":1,\"width\":3.5,"
+        "\"centerline\":[[0,0],[0,0]],\"successors\":[]}],"
+        "\"centerline\":[[0,0],[0,0]]}]}", map_abs, sizeof(map_abs));
+    ASSERT(sc != NULL, "junction stub should load degraded (stock OSM)");
+    ASSERT(sc->load_degraded, "stub geometry must mark degraded");
+    ASSERT(strstr(sc->load_degraded_reason, "degenerate/short") != NULL,
+           "reason must name stub geometry: %s", sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(map_abs);
+
+    TEST("map duplicate lane id across roads -> load fails");
+    sc = _load_with_map("kun9_r5_duplane_map",
+        "{\"roads\":["
+        "{\"id\":\"r1\",\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"dup.lane.1\",\"centerline\":[[0,0],[100,0]]}]},"
+        "{\"id\":\"r2\",\"centerline\":[[100,0],[200,0]],\"lanes\":["
+        "{\"id\":\"dup.lane.1\",\"centerline\":[[100,0],[200,0]]}]}]}",
+        map_abs, sizeof(map_abs));
+    ASSERT(sc == NULL, "global duplicate lane id must fail at loader");
+    remove(map_abs);
+
+    TEST("map malformed centerline (1 point) -> load fails");
+    sc = _load_with_map("kun9_r5_badcl_map",
+        "{\"roads\":[{\"id\":\"r1\",\"centerline\":[[0,0]],\"lanes\":["
+        "{\"id\":\"r1.lane.1\",\"centerline\":[[0,0],[100,0]]}]}]}",
+        map_abs, sizeof(map_abs));
+    ASSERT(sc == NULL, "malformed map polyline must fail");
+    remove(map_abs);
+
+    const char* path = _write_fixture("z_only_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[0,0,0],[0,0,10]]}]},\"actors\":[]}");
+    TEST("z-only polyline (XY zero) -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "pure-z polyline is not a road (downstream consumes XY)");
+    remove(path);
+
+    path = _write_fixture("dual_geom_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[0,0],[100,0]],"
+        "\"centerline\":[[0,0],[0,0]]}]},\"actors\":[]}");
+    TEST("good nodes + zero centerline -> load fails (both checked)");
+    ASSERT(scenario_load(path) == NULL,
+           "secondary geometry must not escape validation");
+    remove(path);
+
+    path = _write_fixture("dup_lane_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"nodes\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\"},{\"id\":\"a\"}]}]},\"actors\":[]}");
+    TEST("duplicate lane id in embedded edge -> load fails");
+    ASSERT(scenario_load(path) == NULL, "duplicate lane id must fail");
+    remove(path);
+
+    path = _write_fixture("dup_lane_norm_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"nodes\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":1},{\"id\":\"1\"}]}]},\"actors\":[]}");
+    TEST("lane id 1 vs \"1\" (normalized dup) -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "canonical duplicate lane id must fail");
+    remove(path);
+
+    path = _write_fixture("lane_cl_zero_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"nodes\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"centerline\":[[0,0],[0,0]]}]}]},\"actors\":[]}");
+    TEST("zero lane centerline in embedded edge -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "lane geometry downstream consumes must be validated");
+    remove(path);
+    PASS();
+}
+
 /* ── ⑨ 存量漂移门禁（R4 架构席 G3）──────────────────────────────
  * 已知字段表是手抄副本：新增读键未登记会在存量全量加载时冒出
  * unknown degraded。把「内嵌场景全量加载 + degraded 基线」钉进
@@ -1751,6 +1861,7 @@ static void test_scenario_stock_drift_gate(void) {
         return;
     }
     int total = 0, embedded = 0, ok = 0, degraded = 0;
+    char degraded_names[1024] = {0};
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL) {
         const char* name = ent->d_name;
@@ -1768,15 +1879,46 @@ static void test_scenario_stock_drift_gate(void) {
         size_t rd = fread(buf, 1, (size_t)len, fp);
         fclose(fp);
         buf[rd] = '\0';
-        bool declares_map = strstr(buf, "\"map_file\"") != NULL ||
-                            strstr(buf, "\"map_id\"") != NULL;
+        /* Top-level key check, not strstr: a comment mentioning
+         * "map_file" must not skip an embedded scenario (R5 arch G2).
+         * Cheap scan for the key at line start-ish positions is still
+         * text; use brace-depth tracking over the raw buffer. */
+        bool declares_map = false;
+        {
+            int depth = 0; bool in_str = false, esc = false;
+            for (size_t i = 0; buf[i]; i++) {
+                char ch = buf[i];
+                if (in_str) {
+                    if (esc) esc = false;
+                    else if (ch == '\\') esc = true;
+                    else if (ch == '"') in_str = false;
+                    continue;
+                }
+                if (ch == '"') {
+                    if (depth == 1 &&
+                        (strncmp(buf + i, "\"map_file\"", 10) == 0 ||
+                         strncmp(buf + i, "\"map_id\"", 8) == 0))
+                        declares_map = true;
+                    in_str = true;
+                } else if (ch == '{' || ch == '[') depth++;
+                else if (ch == '}' || ch == ']') depth--;
+            }
+        }
         free(buf);
         if (declares_map) continue;
         embedded++;
         ScenarioConfig* sc = scenario_load(path);
         if (sc) {
             ok++;
-            if (sc->load_degraded) degraded++;
+            if (sc->load_degraded) {
+                degraded++;
+                /* Pin identity + reason, not just the net count: one
+                 * fixed + one new degraded must not cancel out. */
+                size_t cur = strlen(degraded_names);
+                snprintf(degraded_names + cur,
+                         sizeof(degraded_names) - cur, "%s(%s);", name,
+                         sc->load_degraded_reason);
+            }
             scenario_free(sc);
         } else {
             printf("\n    stock scenario failed to load: %s\n", path);
@@ -1790,7 +1932,11 @@ static void test_scenario_stock_drift_gate(void) {
     /* 基线：suite.json scenarios 截断 + right_turn_side_parking
      * length_m/curvature 声明几何 degraded。新增 degraded 先查
      * 是不是字段表未登记新读键，再更新基线并说明。 */
-    ASSERT_EQ(degraded, 2, "embedded degraded baseline drifted");
+    ASSERT_EQ(degraded, 2, "embedded degraded baseline drifted: %s",
+              degraded_names);
+    ASSERT(strstr(degraded_names, "suite.json(") != NULL &&
+           strstr(degraded_names, "right_turn_side_parking.json(") != NULL,
+           "degraded identity drifted: %s", degraded_names);
     PASS();
 #else
     printf("⏭ SKIP (dirent gate POSIX only)\n");
@@ -2077,6 +2223,7 @@ int main(void) {
     test_scenario_load_candidate_and_landmarks();
     test_scenario_load_r3_hardening();
     test_scenario_load_r4_hardening();
+    test_scenario_load_r5_hardening();
     test_scenario_stock_drift_gate();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */

@@ -217,17 +217,34 @@ static int cmp_str_ptr(const void* a, const void* b) {
     return strcmp(*(const char* const*)a, *(const char* const*)b);
 }
 
+
+/* R5: geometry/lane validation shared by embedded edges and map roads.
+ * Defined below (canonical_edge_id lives with the embedded validator). */
+static bool canonical_edge_id(cJSON* eid, char* out, size_t cap);
+static int edge_geometry_class_ex(cJSON* edge, bool is_map, int* short_lane_cls);
+
 /* roads 结构校验：非空数组、条目全为带字符串 id 的对象、id 不重复。
  * 非对象条目旧实现静默跳过且 index 递增错位 id，重复 id 时 chain
  * 查找取第一个——都属拓扑悄悄变样，严格模式直接失败。 */
+static int cmp_lane_id(const void* a, const void* b) {
+    return strcmp((const char*)a, (const char*)b);
+}
+
 static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
     if (!cJSON_IsArray(roads) || cJSON_GetArraySize(roads) == 0)
         return diag_fail(diag, "map '%s' has no roads array", map_path);
     int n = cJSON_GetArraySize(roads);
     const char** ids = (const char**)malloc((size_t)n * sizeof(char*));
     if (!ids) return diag_fail(diag, "out of memory validating map '%s'", map_path);
+    /* Lane ids are global in the router graph (strid_map), so duplicates
+     * across roads are as broken as duplicates within one road. Collect
+     * canonical lane ids for a sorted duplicate check (stock 8 maps:
+     * 0 duplicates, prescanned 2026-12-18 R5). */
+    char (*lane_ids)[80] = NULL;
+    size_t lane_cap = 0, lane_n = 0;
     int rc = 0;
-    for (int i = 0; i < n; i++) {
+    int short_roads = 0, short_lane_cls = 0;
+    for (int i = 0; i < n && rc == 0; i++) {
         cJSON* road = cJSON_GetArrayItem(roads, i);
         cJSON* rid = cJSON_IsObject(road)
             ? cJSON_GetObjectItemCaseSensitive(road, "id") : NULL;
@@ -237,6 +254,49 @@ static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
             break;
         }
         ids[i] = rid->valuestring;
+        /* R5 (reliability H1): map entry must not be the unguarded twin of
+         * the embedded entry. Structural defects (lanes [null], duplicate
+         * lane id, malformed polyline, no geometry at all) fail strictly,
+         * same as embedded. Short/zero XY geometry only degrades: stock
+         * OSM maps carry 709 junction-stub roads <=0.5m XY (211+8+7 of
+         * them exactly zero) that are real generated topology; failing
+         * them would break 3 stock map scenarios, loading them clean
+         * would repeat the R3 fake-road bug. Degraded + counted it is. */
+        int cls = edge_geometry_class_ex(road, true, &short_lane_cls);
+        if (cls < 0) {
+            rc = diag_fail(diag, "map '%s' roads[%d] (id %s) has degenerate "
+                           "geometry or invalid lanes", map_path, i,
+                           rid->valuestring);
+            break;
+        }
+        if (cls == 0) short_roads++;
+        cJSON* lanes = cJSON_GetObjectItemCaseSensitive(road, "lanes");
+        if (cJSON_IsArray(lanes)) {
+            cJSON* lane = NULL;
+            cJSON_ArrayForEach(lane, lanes) {
+                if (lane_n == lane_cap) {
+                    size_t ncap = lane_cap ? lane_cap * 2 : 256;
+                    char (*grown)[80] = (char (*)[80])realloc(
+                        lane_ids, ncap * sizeof(*grown));
+                    if (!grown) {
+                        rc = diag_fail(diag, "out of memory validating map '%s'",
+                                       map_path);
+                        break;
+                    }
+                    lane_ids = grown;
+                    lane_cap = ncap;
+                }
+                cJSON* lid = cJSON_GetObjectItemCaseSensitive(lane, "id");
+                if (!canonical_edge_id(lid, lane_ids[lane_n],
+                                       sizeof(lane_ids[lane_n]))) {
+                    rc = diag_fail(diag, "map '%s' roads[%d] (id %s) has a "
+                                   "lane with no valid id", map_path, i,
+                                   rid->valuestring);
+                    break;
+                }
+                lane_n++;
+            }
+        }
     }
     if (rc == 0) {
         qsort(ids, (size_t)n, sizeof(char*), cmp_str_ptr);
@@ -248,6 +308,22 @@ static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
             }
         }
     }
+    if (rc == 0 && lane_n > 1) {
+        qsort(lane_ids, lane_n, sizeof(*lane_ids), cmp_lane_id);
+        for (size_t i = 1; i < lane_n; i++) {
+            if (strcmp(lane_ids[i - 1], lane_ids[i]) == 0) {
+                rc = diag_fail(diag, "map '%s' has duplicate lane id '%s'",
+                               map_path, lane_ids[i]);
+                break;
+            }
+        }
+    }
+    if (rc == 0 && (short_roads > 0 || short_lane_cls > 0))
+        diag_warn(diag, "map '%s' has %d road(s) with degenerate/short XY "
+                  "geometry (<=0.5m junction stubs) and %d short lane "
+                  "centerline(s); loaded degraded, not clean",
+                  map_path, short_roads, short_lane_cls);
+    free(lane_ids);
     free(ids);
     return rc;
 }
@@ -303,23 +379,59 @@ static bool canonical_edge_id(cJSON* eid, char* out, size_t cap) {
     return false;
 }
 
-/* edge 几何分级（R4 两席 8.8/8.8）：
- *   1 = 真几何：nodes/centerline 折线总长 > 0.5m，下游 world_engine /
- *       physics_world / scenario_router 实际消费的形态；
- *   0 = 声明几何：只有 length_m / curvature_profile。下游零消费者
- *       （grep 实测），edge 不会被建进世界——加载但 degraded 点名，
- *       不冒充有图（存量 right_turn_side_parking 2 条此形态）；
- *  -1 = 无效：lanes 非整数/超界/数组条目非带 id 对象、折线零长、
- *       lane_count 与 lanes 不一致等退化形态（R3 只查在场性，
- *       {"lanes":[null],"nodes":[[0,0],[0,0]]} 曾干净加载）。
- * 存量 88 edge：86 带 nodes（折线最短 12.25m）、1 length_m、1 curvature；
- * lanes 全为整数 1/2/4/8。edges 互连通性未查（登记：连通性归 router
- * 建图 -2 与 flowsim fallback 面，loader 只保证单 edge 非退化）。 */
+/* edge/road 几何分级（R4 两席 8.8/8.8，R5 两席 8.9/8.9 补双入口）：
+ *   1 = 真几何：nodes/centerline 折线 XY 投影总长 > 0.5m。下游
+ *       router/world 只消费 XY（json_pt_xy），z 不计长——纯 z 折线
+ *       [[0,0,0],[0,0,10]] 不是道路（R5 可靠性 G1 亲跑实锤）。
+ *       在场的 nodes 与 centerline 两个都验：router 回退几何优先读
+ *       centerline，loader 只验先到者等于验的和用的不是同一条线
+ *       （R5 可靠性 G2）。lane centerline 在场同样验。
+ *   0 = 声明/退化几何：只有 length_m/curvature_profile（下游零消费
+ *       者，grep 实测），或 map 入口 XY <=0.5m 的 junction stub
+ *       （存量 OSM 图 709 条，见 validate_roads）——加载但 degraded
+ *       点名，不冒充有图。内嵌入口短几何直接 -1（手写场景无 stub
+ *       借口，存量最短 12.25m）。
+ *  -1 = 无效：lanes 非整数/超界/数组条目非带 id 对象/lane id 重复
+ *       （归一化判重，1 与 "1" 同 id）、折线畸形、lane_count 不一致、
+ *       无任何几何。map 与内嵌同口径（R5 可靠性 H1：退化形态换
+ *       map_file 入口曾干净加载 degraded=0）。
+ * edges 互连通性未查（登记：连通性归 router 建图 -2 与 flowsim
+ * fallback 面，loader 只保证单 edge/road 非退化）。 */
 #define EDGE_MIN_GEOMETRY_M 0.5
 #define EDGE_MAX_LANES 64
-static int edge_geometry_class(cJSON* edge) {
+
+/* 折线 XY 投影总长。畸形（非数组/<2 点/坐标非有限数）返回 false；
+ * z 及更高维坐标只查有限、不计长。 */
+static bool polyline_xy_length(cJSON* pts, double* len_out) {
+    if (!cJSON_IsArray(pts) || cJSON_GetArraySize(pts) < 2) return false;
+    double total = 0.0, px = 0.0, py = 0.0;
+    bool first = true;
+    cJSON* pt = NULL;
+    cJSON_ArrayForEach(pt, pts) {
+        if (!cJSON_IsArray(pt) || cJSON_GetArraySize(pt) < 2) return false;
+        double c[2] = {0.0, 0.0};
+        for (int k = 0; k < cJSON_GetArraySize(pt); k++) {
+            cJSON* coord = cJSON_GetArrayItem(pt, k);
+            if (!cJSON_IsNumber(coord) || !isfinite(coord->valuedouble))
+                return false;
+            if (k < 2) c[k] = coord->valuedouble;
+        }
+        if (!first) {
+            double dx = c[0] - px, dy = c[1] - py;
+            total += sqrt(dx * dx + dy * dy);
+        }
+        px = c[0]; py = c[1];
+        first = false;
+    }
+    *len_out = total;
+    return true;
+}
+
+static int edge_geometry_class_ex(cJSON* edge, bool is_map,
+                                  int* short_lane_cls) {
     cJSON* lanes = cJSON_GetObjectItemCaseSensitive(edge, "lanes");
     int lane_n = -1;
+    bool lane_cl_any = false, lane_cl_long = false;
     if (cJSON_IsNumber(lanes) && isfinite(lanes->valuedouble)) {
         double v = lanes->valuedouble;
         if (v != floor(v) || v < 1.0 || v > EDGE_MAX_LANES) return -1;
@@ -327,14 +439,30 @@ static int edge_geometry_class(cJSON* edge) {
     } else if (cJSON_IsArray(lanes)) {
         lane_n = cJSON_GetArraySize(lanes);
         if (lane_n < 1 || lane_n > EDGE_MAX_LANES) return -1;
+        char seen[EDGE_MAX_LANES][80];
+        int i = 0;
         cJSON* lane = NULL;
         cJSON_ArrayForEach(lane, lanes) {
             cJSON* lid = cJSON_IsObject(lane)
                 ? cJSON_GetObjectItemCaseSensitive(lane, "id") : NULL;
-            bool id_ok = (cJSON_IsString(lid) && lid->valuestring &&
-                          lid->valuestring[0]) ||
-                         (cJSON_IsNumber(lid) && isfinite(lid->valuedouble));
-            if (!id_ok) return -1;
+            if (!canonical_edge_id(lid, seen[i], sizeof(seen[i])))
+                return -1;
+            for (int j = 0; j < i; j++)
+                if (strcmp(seen[j], seen[i]) == 0) return -1;
+            i++;
+            /* lane centerline 是 router 实际消费的几何，在场必须验：
+             * 畸形两入口都失败；短/零内嵌失败、map 计数 degraded。 */
+            cJSON* lcl = cJSON_GetObjectItemCaseSensitive(lane, "centerline");
+            if (lcl) {
+                double llen = 0.0;
+                if (!polyline_xy_length(lcl, &llen)) return -1;
+                lane_cl_any = true;
+                if (llen > EDGE_MIN_GEOMETRY_M) lane_cl_long = true;
+                if (llen <= EDGE_MIN_GEOMETRY_M) {
+                    if (!is_map) return -1;
+                    if (short_lane_cls) (*short_lane_cls)++;
+                }
+            }
         }
     } else {
         return -1;
@@ -352,39 +480,12 @@ static int edge_geometry_class(cJSON* edge) {
                    v->valuedouble > 0.0))
             return -1;
     }
-    const char* line_fields[] = {"nodes", "centerline"};
-    for (size_t i = 0; i < 2; i++) {
-        cJSON* pts = cJSON_GetObjectItemCaseSensitive(edge, line_fields[i]);
-        if (!pts) continue;
-        if (!cJSON_IsArray(pts) || cJSON_GetArraySize(pts) < 2) return -1;
-        double total = 0.0, px = 0.0, py = 0.0, pz = 0.0;
-        bool first = true;
-        cJSON* pt = NULL;
-        cJSON_ArrayForEach(pt, pts) {
-            if (!cJSON_IsArray(pt) || cJSON_GetArraySize(pt) < 2) return -1;
-            double c[3] = {0.0, 0.0, 0.0};
-            for (int k = 0; k < cJSON_GetArraySize(pt); k++) {
-                cJSON* coord = cJSON_GetArrayItem(pt, k);
-                if (!cJSON_IsNumber(coord) || !isfinite(coord->valuedouble))
-                    return -1;
-                if (k < 3) c[k] = coord->valuedouble;
-            }
-            if (!first) {
-                double dx = c[0] - px, dy = c[1] - py, dz = c[2] - pz;
-                total += sqrt(dx * dx + dy * dy + dz * dz);
-            }
-            px = c[0]; py = c[1]; pz = c[2];
-            first = false;
-        }
-        return total > EDGE_MIN_GEOMETRY_M ? 1 : -1;
-    }
-    cJSON* len = cJSON_GetObjectItemCaseSensitive(edge, "length_m");
-    if (cJSON_IsNumber(len) && isfinite(len->valuedouble) &&
-        len->valuedouble > EDGE_MIN_GEOMETRY_M)
-        return 0;
+    /* curvature_profile 在场就验（次级几何字段不因 nodes 合法而免检）。 */
     cJSON* curv = cJSON_GetObjectItemCaseSensitive(edge, "curvature_profile");
-    if (cJSON_IsArray(curv) && cJSON_GetArraySize(curv) > 0) {
-        double arc_total = 0.0;
+    double arc_total = 0.0;
+    bool curv_ok = false;
+    if (curv) {
+        if (!cJSON_IsArray(curv) || cJSON_GetArraySize(curv) == 0) return -1;
         cJSON* seg = NULL;
         cJSON_ArrayForEach(seg, curv) {
             cJSON* arc = cJSON_IsObject(seg)
@@ -394,9 +495,34 @@ static int edge_geometry_class(cJSON* edge) {
                 return -1;
             arc_total += arc->valuedouble;
         }
-        return arc_total > EDGE_MIN_GEOMETRY_M ? 0 : -1;
+        curv_ok = arc_total > EDGE_MIN_GEOMETRY_M;
     }
+    const char* line_fields[] = {"nodes", "centerline"};
+    bool any_line = false, any_long = false;
+    for (size_t i = 0; i < 2; i++) {
+        cJSON* pts = cJSON_GetObjectItemCaseSensitive(edge, line_fields[i]);
+        if (!pts) continue;
+        double len = 0.0;
+        if (!polyline_xy_length(pts, &len)) return -1;
+        any_line = true;
+        if (len > EDGE_MIN_GEOMETRY_M) any_long = true;
+        else if (!is_map) return -1;
+    }
+    /* Lane centerlines are geometry the router actually consumes, so a
+     * road/edge whose lanes carry long centerlines has real geometry
+     * even without a road-level polyline. */
+    if (any_line || lane_cl_any)
+        return (any_long || lane_cl_long) ? 1 : 0;
+    cJSON* len = cJSON_GetObjectItemCaseSensitive(edge, "length_m");
+    if (cJSON_IsNumber(len) && isfinite(len->valuedouble) &&
+        len->valuedouble > EDGE_MIN_GEOMETRY_M)
+        return 0;
+    if (curv_ok) return 0;
     return -1;
+}
+
+static int edge_geometry_class(cJSON* edge) {
+    return edge_geometry_class_ex(edge, false, NULL);
 }
 
 static bool id_in_set(char (*ids)[80], int n, const char* id) {
