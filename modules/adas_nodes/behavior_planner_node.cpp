@@ -41,6 +41,7 @@
 #include "construction_zones.h"
 #include "road_speed_policy.h"
 #include "accel_lane_policy.h"
+#include "merge_back_policy.h"
 #include <cjson/cJSON.h>
 
 #include <stdlib.h>
@@ -270,6 +271,20 @@ struct BehaviorContext {
     double posted_speed_mps{0.0};   /* flowsim 当前道路限速，0 = 还没收到 */
     int    speed_camera{0};         /* 当前道路有测速摄像头 */
     double ahead_kappa{0.0};        /* 前方约 40m 最大曲率 */
+    /* 归位拓扑门状态：turn-ahead 上一帧值与出弯冷却剩余秒数。
+     * turn-ahead 在 fillet 内就释放（车头转过约 70°），释放后 3s
+     * 内禁启发式归位（merge_back_policy.h）。 */
+    bool prev_turn_ahead{false};
+    double turn_end_cooldown_s{0.0};
+    /* 最近一次非空决策 reason（供 behavior/state 观测，区分归位
+     * 变道与接缝 committed 翻转）；last_reason_seq 为其帧号。 */
+    char last_reason[128]{};
+    uint64_t last_reason_seq{0};
+    /* 本帧门状态快照（behavior/state 发布用） */
+    bool dbg_left_turn_ahead{false};
+    bool dbg_right_turn_ahead{false};
+    int dbg_merge_back_block{0};
+    bool dbg_accel_drop_zone{false};
     uint32_t follow_obs_id{0};
 
     /* 超车参数 */
@@ -1030,6 +1045,7 @@ protected:
             g.state_timer += 0.05;
             if (g.cooldown > 0.0) g.cooldown -= 0.05;
             if (g.uturn_cooldown > 0.0) g.uturn_cooldown -= 0.05;
+            if (g.turn_end_cooldown_s > 0.0) g.turn_end_cooldown_s -= 0.05;
             if (g.prev_lane_count > 0 && g.prev_lane_count <= 2 && g.prev_road_oneway != 0 &&
                 lc >= 4 && !road_oneway) {
                 /* 刚从单向出库/匝道汇入双向多车道主路：短暂稳定 1.0s 通过虚线汇入口，同时不耽误后续左转提前并线 */
@@ -1499,8 +1515,32 @@ protected:
             accel_in.inner_lead_mps = left_lead_v;
             accel_in.carriageway_stop_ahead = carriageway_ahead_stop_light();
             accel_in.cooldown_active = g.cooldown > 0.0;
+            /* 缩减拓扑喂给 accel 策略：250m 禁区内禁 holding 外移 */
+            accel_in.upcoming_own_lanes = g.upcoming_own_lanes;
+            accel_in.dist_to_lane_drop_m = g.dist_to_lane_drop_m;
             const flowengine::AccelLaneDecision accel =
                 flowengine::decide_accel_lane(accel_in);
+            /* 出弯边沿：turn-ahead true->false 起 3s 禁归位。检测在
+             * fillet 内提前释放，冷却覆盖剩余转弯+出弯稳定期。 */
+            {
+                const bool turn_ahead_now = left_turn_ahead || right_turn_ahead;
+                if (g.prev_turn_ahead && !turn_ahead_now)
+                    g.turn_end_cooldown_s =
+                        flowengine::kMergeBackTurnEndCooldownS;
+                g.prev_turn_ahead = turn_ahead_now;
+            }
+            flowengine::MergeBackInput merge_back_in;
+            merge_back_in.left_turn_ahead = left_turn_ahead;
+            merge_back_in.right_turn_ahead = right_turn_ahead;
+            merge_back_in.ahead_kappa = g.ahead_kappa;
+            merge_back_in.sec_since_turn_end =
+                flowengine::kMergeBackTurnEndCooldownS - g.turn_end_cooldown_s;
+            const flowengine::MergeBackBlock merge_back_block =
+                flowengine::merge_back_block(merge_back_in);
+            g.dbg_left_turn_ahead = left_turn_ahead;
+            g.dbg_right_turn_ahead = right_turn_ahead;
+            g.dbg_merge_back_block = (int)merge_back_block;
+            g.dbg_accel_drop_zone = accel.drop_zone;
             const bool right_turn_merge_needed =
                 current_legal && right_turn_ahead && !route_holding &&
                 !route_needs_left && (current_idx < legal_last);
@@ -1885,6 +1925,7 @@ protected:
                                  current_idx, accel.target_lane,
                                  can_change ? "ok" : "blocked", g.cfg_cruise_speed);
                     } else if (!accel.active && !road_oneway && !g.on_return && left_ok &&
+                               merge_back_block == flowengine::MergeBackBlock::kAllowed &&
                                toward_route(current_idx - 1) &&
                                current_idx > planning_coord::first_legal_lane(lc, false) && g.cooldown <= 0.0 &&
                                !carriageway_ahead_stop_light() &&
@@ -2180,6 +2221,10 @@ protected:
                 }
             }
 
+            if (reason[0] != '\0') {
+                snprintf(g.last_reason, sizeof(g.last_reason), "%s", reason);
+                g.last_reason_seq = g.seq;
+            }
             /* 同步 state 镜像 */
             g.state = beh_state_to_cmd(statem_current(&g.sm));
             /* 应用新速度/车道/跟车目标（状态机转移时计算的新值） */
@@ -2258,6 +2303,23 @@ protected:
                     cJSON_AddNumberToObject(root, "upcoming_own_lanes", g.upcoming_own_lanes);
                     cJSON_AddNumberToObject(root, "dist_to_lane_drop_m", g.dist_to_lane_drop_m);
                     cJSON_AddNumberToObject(root, "route_lane_goal", g.route_lane_goal);
+                    /* 归位 vs 接缝翻转判读：last_reason 有 "merge back"
+                     * 才是归位变道；committed 变而无新 reason 是接缝
+                     * 重基线。门状态同帧发布。 */
+                    cJSON_AddStringToObject(root, "last_reason", g.last_reason);
+                    cJSON_AddNumberToObject(root, "last_reason_seq",
+                                            (double)g.last_reason_seq);
+                    cJSON_AddBoolToObject(root, "left_turn_ahead",
+                                          g.dbg_left_turn_ahead);
+                    cJSON_AddBoolToObject(root, "right_turn_ahead",
+                                          g.dbg_right_turn_ahead);
+                    cJSON_AddNumberToObject(root, "ahead_kappa", g.ahead_kappa);
+                    cJSON_AddNumberToObject(root, "turn_end_cooldown_s",
+                                            g.turn_end_cooldown_s);
+                    cJSON_AddNumberToObject(root, "merge_back_block",
+                                            g.dbg_merge_back_block);
+                    cJSON_AddBoolToObject(root, "accel_drop_zone",
+                                          g.dbg_accel_drop_zone);
                     cJSON_AddNumberToObject(root, "route_lane_goal_road", g.route_lane_goal_road);
                     /* 横向目标/本车道中心用「参考线路面中心 + 车道偏移」算：
                      * 旧实现把 road_c 固定成 0，在 y≠0 的匝道/车库（如
@@ -2410,6 +2472,14 @@ static int behavior_init(MessageBus* bus, Transport* transport,
     g.route_lane_goal_road = -1;
     g.upcoming_own_lanes = -1;
     g.dist_to_lane_drop_m = -1.0;
+    g.prev_turn_ahead = false;
+    g.turn_end_cooldown_s = 0.0;
+    g.last_reason[0] = '\0';
+    g.last_reason_seq = 0;
+    g.dbg_left_turn_ahead = false;
+    g.dbg_right_turn_ahead = false;
+    g.dbg_merge_back_block = 0;
+    g.dbg_accel_drop_zone = false;
 
     /* 初始化框架状态机 */
     statem_init(&g.sm, BEH_TRANSITIONS, BEH_ST_CRUISE, "behavior");

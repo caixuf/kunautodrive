@@ -41,6 +41,7 @@
 #include "degrade_ladder.h"
 #include "param_registry.h"
 #include <cjson/cJSON.h>
+#include <cmath>
 
 #include "construction_zones.h"
 #include "planning_ttc_candidate.h"   /* D2-06: TTC follow lead 候选选择 helper */
@@ -347,6 +348,12 @@ struct PlanningContext {
     int    overtake_state{0};       /* 0=巡航, 1=左变道, 2=右变道（缓存 behavior.command） */
     double target_lane_offset{0.0}; /* 当前目标车道偏移 (m, 相对于道路中心) */
     int    committed_lane_idx{-1}; /* 巡航车道滞回锁存；-1 = 尚未采纳。变道中写入目标车道 */
+    /* committed 翻转观测：区分归位变道（翻转时 beh_cmd=LEFT_CHANGE）
+     * 与接缝重基线翻转（beh_cmd=CRUISE 且无 behavior reason）。 */
+    int    prev_committed_lane_idx{-999};
+    uint32_t committed_lane_changes{0};
+    uint32_t committed_lane_last_change_seq{0};
+    int    committed_lane_change_beh_cmd{-1};
     Behavior current_behavior{};    /* 最新 behavior 指令 */
     volatile int has_behavior{0};
 
@@ -2768,6 +2775,15 @@ protected:
              * Frenet 参考线即目标车道中心（d=0）。无新鲜 map_ref 时 lane_ref_count=0，
              * 后续回退到 map_ref/直线逻辑。 */
             build_lane_reference(g.last_ref_topo_idx, g.committed_lane_idx);
+            if (g.committed_lane_idx != g.prev_committed_lane_idx) {
+                if (g.prev_committed_lane_idx != -999) {
+                    g.committed_lane_changes++;
+                    g.committed_lane_last_change_seq = (uint32_t)g.plan_count;
+                    g.committed_lane_change_beh_cmd =
+                        g.has_behavior ? (int)g.current_behavior.command : -1;
+                }
+                g.prev_committed_lane_idx = g.committed_lane_idx;
+            }
 
             /* 规划轨迹 */
             TrajectoryPoint points[64];
@@ -3736,6 +3752,17 @@ publish_trajectory:
             traj.valid = 1;  /* 默认有效 */
             if (n_wp > 1) {
                 for (int i = 0; i < n_pts && i < 64; i++) {
+                    /* 有限性门：NaN 的大小比较全为 false，旧检查会把
+                     * NaN 轨迹标 valid=1 下发（假成功）。任一点非有限
+                     * 整条轨迹判 invalid，control 走 park 兜底。 */
+                    if (!std::isfinite((double)traj.points[i].x) ||
+                        !std::isfinite((double)traj.points[i].y) ||
+                        !std::isfinite((double)traj.points[i].v) ||
+                        !std::isfinite((double)traj.points[i].kappa) ||
+                        !std::isfinite((double)traj.points[i].heading)) {
+                        traj.valid = 0;
+                        break;
+                    }
                     /* kappa 超限检查 */
                     if (fabs((double)traj.points[i].kappa) > 0.25) {  /* ~14deg steer equivalent */
                         traj.valid = 0;
@@ -3832,7 +3859,8 @@ publish_trajectory:
                     double k = fabs((double)traj.points[i].kappa);
                     double v = (double)traj.points[i].v;
                     double al = v * v * k;
-                    if (k > 0.25 || al > 5.0 || v < -0.5 || v > flowengine::kVehicleMaxMps * 1.1) {
+                    if (!std::isfinite(k) || !std::isfinite(v) ||
+                        k > 0.25 || al > 5.0 || v < -0.5 || v > flowengine::kVehicleMaxMps * 1.1) {
                         LOG_WARN("planning",
                                  "  feasibility first-violation: pt[%d] s=%.1f kappa=%.3f v=%.1f a_lat=%.2f (lim κ0.25 a5.0)",
                                  i, (double)traj.points[i].s, k, v, al);
@@ -3908,6 +3936,19 @@ publish_trajectory:
                 cJSON_AddNumberToObject(dbg, "command_speed", command_speed);
                 cJSON_AddNumberToObject(dbg, "n_wp", n_wp);
                 cJSON_AddNumberToObject(dbg, "traj_valid", traj.valid ? 1.0 : 0.0);
+                /* 归位 vs 接缝翻转判读（与 behavior/state.last_reason
+                 * 对照）：committed_lane + ego 处 lane_ref_off +
+                 * 翻转计数/翻转时 beh_cmd。 */
+                cJSON_AddNumberToObject(dbg, "committed_lane", g.committed_lane_idx);
+                cJSON_AddNumberToObject(dbg, "lane_ref_off_ego",
+                    lane_ref_offset_at_s(dbg_ref_s, g.target_lane_offset));
+                cJSON_AddNumberToObject(dbg, "lane_ref_count", g.lane_ref_count);
+                cJSON_AddNumberToObject(dbg, "committed_lane_changes",
+                                        (double)g.committed_lane_changes);
+                cJSON_AddNumberToObject(dbg, "committed_lane_last_change_seq",
+                                        (double)g.committed_lane_last_change_seq);
+                cJSON_AddNumberToObject(dbg, "committed_lane_change_beh_cmd",
+                                        g.committed_lane_change_beh_cmd);
                 /* W3 诊断（扫掠碰撞）：累计命中帧/次数，供长时间统计 */
                 cJSON_AddNumberToObject(dbg, "traj_swept_hit_frames", (double)g.traj_swept_hit_frames);
                 cJSON_AddNumberToObject(dbg, "traj_swept_hits", (double)g.traj_swept_hits);
@@ -4246,6 +4287,10 @@ static int planning_init(MessageBus* bus, Transport* transport,
     g.has_behavior = 0;
     g.overtake_state = 0;
     g.committed_lane_idx = -1;
+    g.prev_committed_lane_idx = -999;
+    g.committed_lane_changes = 0;
+    g.committed_lane_last_change_seq = 0;
+    g.committed_lane_change_beh_cmd = -1;
     g.target_lane_offset = 0.0;
     g.lane_match = {};
     g.lane_match.lane_width = 3.5;

@@ -19,6 +19,13 @@ struct AccelLaneInput {
     double inner_lead_mps{0.0};
     bool carriageway_stop_ahead{false};
     bool cooldown_active{false};
+    /* 前方车道缩减拓扑（flowsim road/geometry）：缩减后本向车道数与
+     * 距缩减起点距离。-1 = 无缩减信息。启发式不得在缩减禁区内把车
+     * 往即将消失的外侧车道赶（lane_drop_8_to_2 实测赶到 lane6 再逐条
+     * 并回，路缘余量 0.619->0.243m）。显式变道（route/lane_drop 并线/
+     * 转弯）不走本策略，不受此门影响。 */
+    int upcoming_own_lanes{-1};
+    double dist_to_lane_drop_m{-1.0};
 };
 
 struct AccelLaneDecision {
@@ -26,7 +33,14 @@ struct AccelLaneDecision {
     bool holding{false};
     bool merge_inward{false};
     int target_lane{-1};
+    /* 本帧落在车道缩减禁区（缩减 250m 内）：holding 不再外移，
+     * target_lane 钳到当前车道。供 behavior/debug 观测与单测断言。 */
+    bool drop_zone{false};
 };
+
+/* 缩减禁区半径：250m。flowsim upcoming 前视须 >= 此值（现 300m），
+ * 否则禁区外圈拿不到缩减信息、门形同虚设。 */
+inline constexpr double kAccelLaneDropForbiddenM = 250.0;
 
 inline int accel_outer_lane(int lane_count) {
     if (lane_count <= 0) return 0;
@@ -45,11 +59,30 @@ inline AccelLaneDecision decide_accel_lane(const AccelLaneInput& in) {
     if (in.current_idx < legal_first || in.current_idx >= in.lane_count) return d;
     d.active = true;
     const int outer = accel_outer_lane(in.lane_count);
+    const int own_lanes = in.lane_count - legal_first;
+    /* upcoming 表明本向车道将变少且距离不在禁区外（距离未知/NaN 时
+     * !(dist>250) 为真，按禁区处理，fail-closed）即禁外移。upcoming
+     * 不小于当前本向车道数不是缩减，不触发。 */
+    const bool drop_known = in.upcoming_own_lanes > 0 &&
+                            in.upcoming_own_lanes < own_lanes;
+    d.drop_zone = drop_known &&
+                  !(in.dist_to_lane_drop_m > kAccelLaneDropForbiddenM);
+    /* 缩减后幸存的最外车道：已知前方缩减时（lookahead 内），目标
+     * 车道超出幸存集的外移一律禁止，不等进 250m——lane_drop 场景
+     * 起步距缩减 280m，250m 门放行了 lane5->6 一格，随后还要逐条
+     * 并回。250m 门管幸存集内的外移，幸存集外是拓扑禁区。 */
+    const int max_surviving_lane = drop_known
+        ? legal_first + in.upcoming_own_lanes - 1 : outer;
     if (in.speed_mps < in.cruise_mps * 0.85) {
         d.holding = true;
         int toward = outer;
         if (in.current_idx < outer) toward = in.current_idx + 1;
         else if (in.current_idx > outer) toward = in.current_idx - 1;
+        /* 禁区内只许保持当前车道（或已在外侧时不继续外移）；向内并线
+         * 由显式 lane_drop 分支在 120m 内接管，这里不抢。 */
+        if (toward > in.current_idx &&
+            (d.drop_zone || toward > max_surviving_lane))
+            toward = in.current_idx;
         d.target_lane = toward;
         return d;
     }

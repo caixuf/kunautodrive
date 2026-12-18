@@ -1389,7 +1389,9 @@ struct RoadGeometrySnapshot {
 };
 
 /**
- * 查询 ego 当前路段几何与前方 120m 内首个车道缩减提示（含 per-road 单双向判定）。
+ * 查询 ego 当前路段几何与前方 300m 内首个车道缩减提示（含 per-road 单双向判定）。
+ * 前视须覆盖 accel 启发式 250m 缩减禁区（accel_lane_policy.h），
+ * 旧 120m 使加速段全在感知窗外、车先被赶到外侧再逐条并回。
  */
 static RoadGeometrySnapshot infer_road_geometry_snapshot(void) {
     RoadGeometrySnapshot snap;
@@ -1422,7 +1424,7 @@ static RoadGeometrySnapshot infer_road_geometry_snapshot(void) {
             if (cur_idx >= 0) {
                 const int cur_own = planning_coord::own_direction_lane_count(
                     snap.lane_count, snap.oneway != 0);
-                constexpr double kLookaheadM = 120.0;
+                constexpr double kLookaheadM = 300.0;
                 for (int j = cur_idx + 1; j < g.route.count(); ++j) {
                     const flowsim::RouteSeg& seg = g.route.seg(j);
                     const double dist = seg.s_start - ego_rs;
