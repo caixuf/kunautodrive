@@ -861,10 +861,34 @@ def main() -> int:
                     body431.get("error", "")):
                 failures.append(
                     f"超限头应 431 点名，实得 {code} {body431}")
-            # 路由名单对账（R4）：敏感路由单表与 dispatch 分支
+            # 0.11) ⑦ R7：重复 Connection/Accept-Encoding/Expect
+            # 一律 403（此前首胜：keep-alive+close 双头第二个
+            # close 被忽略，与重复 Host/CL 口径不一致）。
+            for dup_hdr in (
+                b"GET /api/health/live HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\nConnection: keep-alive\r\n"
+                b"Connection: close\r\n\r\n",
+                b"GET /api/health/live HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\nConnection: close\r\n"
+                b"Connection: keep-alive\r\n\r\n",
+                b"GET /api/health/live HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\nAccept-Encoding: gzip\r\n"
+                b"Accept-Encoding: identity\r\n"
+                b"Connection: close\r\n\r\n",
+                b"POST /api/vis/health HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\nContent-Length: 10\r\n"
+                b"Expect: 100-continue\r\nExpect: 100-continue\r\n"
+                b"Connection: close\r\n\r\n{\"fps\":60}",
+            ):
+                code, _ = _raw_status_line(port, dup_hdr)
+                if code != 403:
+                    failures.append(
+                        f"重复 Connection/Accept-Encoding/Expect "
+                        f"未被 403: {code} {dup_hdr[:60]!r}")
+            # 路由名单对账（R4+R7）：敏感路由单表与 dispatch 分支
             # 必须对齐——POST 分支除只读 map/* 外恰等于控制集，
-            # 调 exec_* 的 GET 分支恰等于 exec 集。新增副作用
-            # 路由漏登记名单在此红，不静默降级为只读面。
+            # 副作用集（传递污染，见下）恰等于敏感名单。新增
+            # 副作用路由漏登记名单在此红，不静默降级为只读面。
             _src = (ROOT / "src" / "core" / "monitor_server.c").read_text()
             import re as _re
             _table = set(_re.findall(
@@ -903,22 +927,290 @@ def main() -> int:
                 failures.append(
                     f"dispatch 有非字面路径比较: {_strcmp_all} vs {_strcmp_lit}")
             # fork 只许 sim/run 一处（控制集内）；system/popen 不许
+            # 直接出现在 dispatch（helper 形态由下面传递污染抓）。
             if len(_re.findall(r"\bfork\(\)", _dispatch_body)) != 1:
                 failures.append("dispatch fork 点数 != 1（sim/run）")
             if _re.search(r"\b(system|popen)\s*\(", _dispatch_body):
                 failures.append("dispatch 出现 system/popen")
-            _exec_dispatch = set()
-            for _m in _re.finditer(
-                    r'strcmp\(path,\s*"(/api/[^"]+)"\)', _dispatch[_get_at:]):
-                _seg = _dispatch[_get_at + _m.end():][:4000]
-                if _re.search(r"(exec_\w+\(fd|\bfork\(\)|"
-                              r"\b(system|popen)\s*\()",
-                              _seg.split("strcmp(path")[0]):
-                    _exec_dispatch.add(_m.group(1))
-            if _exec_dispatch != _exec:
+            # 副作用传递污染对账（R7，收 R6 架构 G1）：此前 GET
+            # exec 对账是分支后 4000 字符窗内找 exec_*/fork 的
+            # 静态正则，新增 GET 路由调不以 exec_ 命名的 helper
+            # （helper 内调 exec_python_tool/写文件/fork）即绕过
+            # 名单按只读面放行。现口径全文件传递污染：
+            #   危险原语（fork/exec*/system/popen/kill/写文件/
+            #   health 状态写/未登记外部调用）污染其所在函数，
+            #   再沿调用链污染调用者（helper 多跳同理）；
+            #   dispatch 分支调到任一污染函数或原语即副作用
+            #   分支。POST 副作用集须恰等于控制集、GET 副作用
+            #   集须恰等于 exec 集。未登记外部调用默认污染：
+            #   新外部调用必须先在 _SAFE_EXTERNAL 分类登记，
+            #   不许默认当只读。
+            _SAFE_EXTERNAL = {
+                "FD_SET", "FD_ZERO", "access", "auto_tuner_get_all",
+                "calloc", "close", "deflate", "deflateBound",
+                "deflateEnd", "deflateInit2", "discovery_copy_topology",
+                "fclose", "fdopen", "fflush", "flow_temp_path",
+                "fprintf", "fputs", "fread", "free", "fseek", "ftell",
+                "getenv", "health_get_all", "health_is_all_ok",
+                "htonl", "htons", "inet_pton", "isfinite", "malloc",
+                "message_bus_get_all_topic_stats",
+                "message_bus_get_stats",
+                "monitor_remote_stats_stale_sec", "poll", "printf",
+                "pthread_cond_destroy", "pthread_cond_init",
+                "pthread_cond_signal", "pthread_cond_timedwait",
+                "pthread_detach", "pthread_join",
+                "pthread_mutex_destroy", "pthread_mutex_init",
+                "pthread_mutex_lock", "pthread_mutex_unlock",
+                "qsort", "read", "realloc", "select", "snprintf",
+                "usleep", "va_copy", "va_end", "va_start",
+                "vsnprintf", "waitpid", "write", "fp_env_init",
+                "clock_now_monotonic_wall_us",
+                "clock_now_realtime_us", "clock_gettime",
+            }
+            _PRIMITIVES = {
+                "fork", "vfork", "clone", "system", "popen", "kill",
+                "raise", "signal", "pthread_create", "unlink",
+                "remove", "rename", "mkdir", "rmdir", "mkstemp",
+                "creat", "truncate", "chmod", "chown", "symlink",
+                "link", "setenv", "putenv", "unsetenv", "abort",
+                "_exit", "dup2", "setsid", "pipe", "socket", "bind",
+                "listen", "accept", "setsockopt", "shutdown",
+                "health_heartbeat", "health_register", "health_init",
+                "health_record_latency", "health_record_stall",
+            }
+            _KEYWORDS = {"if", "for", "while", "return", "sizeof",
+                         "defined", "else", "switch"}
+
+            def _strip_c(text, keep_strings):
+                out = []
+                i = 0
+                while i < len(text):
+                    if text.startswith("/*", i):
+                        j = text.find("*/", i + 2)
+                        j = len(text) if j < 0 else j + 2
+                        out.append("".join(
+                            "\n" if c == "\n" else " "
+                            for c in text[i:j]))
+                        i = j
+                    elif text.startswith("//", i):
+                        j = text.find("\n", i)
+                        j = len(text) if j < 0 else j
+                        out.append(" " * (j - i))
+                        i = j
+                    elif text[i] in "\"'":
+                        q = text[i]
+                        j = i + 1
+                        while j < len(text):
+                            if text[j] == "\\":
+                                j += 2
+                                continue
+                            if text[j] == q:
+                                j += 1
+                                break
+                            j += 1
+                        seg = text[i:j]
+                        out.append(seg if keep_strings else "".join(
+                            "\n" if c == "\n" else " " for c in seg))
+                        i = j
+                    else:
+                        out.append(text[i])
+                        i += 1
+                return "".join(out)
+
+            def _is_primitive(name, seg_with_strings, pos):
+                if name in _PRIMITIVES:
+                    return True
+                if _re.fullmatch(r"exec[lv]p?e?", name) or \
+                        name.startswith("posix_spawn"):
+                    return True
+                if name == "fopen":
+                    mm = _re.search(r',\s*"([^"]*)"',
+                                    seg_with_strings[pos:pos + 200])
+                    return bool(mm and _re.search(r"[wa+]", mm.group(1)))
+                if name == "open":
+                    return bool(_re.search(
+                        r"O_(WRONLY|RDWR|CREAT|TRUNC|APPEND)",
+                        seg_with_strings[pos:pos + 200]))
+                return False
+
+            def _is_safe_external(name):
+                # fopen/open 本名放行：写模式/写标志已由
+                # _is_primitive 先行判定，只读打开不算副作用。
+                return (name in _SAFE_EXTERNAL or name in _KEYWORDS
+                        or name in ("fopen", "open")
+                        or name.startswith(("cJSON_", "__atomic_",
+                                            "str", "mem")))
+
+            def _effect_sets(text):
+                code = _strip_c(text, False)
+                code_str = _strip_c(text, True)
+                funcs = {}
+                for m in _re.finditer(
+                        r"(?m)^(?:static\s+)?(?:inline\s+)?"
+                        r"[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*"
+                        r"\((?:[^;{}]*)\)\s*\{", code):
+                    depth = 0
+                    i = m.end() - 1
+                    while i < len(code):
+                        if code[i] == "{":
+                            depth += 1
+                        elif code[i] == "}":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        i += 1
+                    funcs[m.group(1)] = (m.start(), i + 1)
+                calls = {}
+                tainted = set()
+                for fname, (a, b) in funcs.items():
+                    body = code[a:b]
+                    body_str = code_str[a:b]
+                    cs = []
+                    for cm in _re.finditer(r"\b([A-Za-z_]\w*)\s*\(",
+                                           body):
+                        cname = cm.group(1)
+                        if cname == fname:
+                            continue
+                        cs.append(cname)
+                        if _is_primitive(cname, body_str, cm.start()):
+                            tainted.add(fname)
+                        elif cname not in funcs and \
+                                not _is_safe_external(cname):
+                            # 未登记外部调用默认污染所在函数
+                            tainted.add(fname)
+                    calls[fname] = cs
+                changed = True
+                while changed:
+                    changed = False
+                    for fname, cs in calls.items():
+                        if fname == "dispatch_request" or \
+                                fname in tainted:
+                            continue
+                        if any(c in tainted for c in cs):
+                            tainted.add(fname)
+                            changed = True
+                da, db = funcs["dispatch_request"]
+                dbody = code[da:db]
+                dbody_str = code_str[da:db]
+                starts = list(_re.finditer(
+                    r"if\s*\(\s*strcmp\(path,", dbody))
+                post_effect, get_effect = set(), set()
+                post_paths, get_paths = set(), set()
+                for idx, m in enumerate(starts):
+                    seg_end = (starts[idx + 1].start()
+                               if idx + 1 < len(starts) else len(dbody))
+                    seg = dbody[m.start():seg_end]
+                    seg_str = dbody_str[m.start():seg_end]
+                    cond_end = seg_str.find(") {")
+                    cond = seg_str[:cond_end] if cond_end >= 0 \
+                        else seg_str[:300]
+                    paths = _re.findall(
+                        r'strcmp\(path,\s*"([^"]+)"\)', cond)
+                    # 分支深度：POST 分支在 POST 块内 depth=2，
+                    # GET 分支 depth=1，其它深度即结构漂移。
+                    depth = (dbody[:m.start()].count("{")
+                             - dbody[:m.start()].count("}"))
+                    effect = False
+                    for cm in _re.finditer(r"\b([A-Za-z_]\w*)\s*\(",
+                                           seg):
+                        cname = cm.group(1)
+                        if cname in tainted or _is_primitive(
+                                cname, seg_str, cm.start()) or (
+                                cname not in funcs
+                                and not _is_safe_external(cname)):
+                            effect = True
+                            break
+                    if depth == 2:
+                        post_paths.update(paths)
+                        if effect:
+                            post_effect.update(paths)
+                    elif depth == 1:
+                        get_paths.update(paths)
+                        if effect:
+                            get_effect.update(paths)
+                    else:
+                        post_effect.add(f"<bad-depth-{depth}>")
+                return post_effect, get_effect, post_paths, get_paths
+
+            (_post_effect, _get_effect,
+             _post_all, _get_all) = _effect_sets(_src)
+            if _post_effect != _control:
                 failures.append(
-                    f"GET exec dispatch 与 exec 名单不对账: "
-                    f"dispatch={sorted(_exec_dispatch)} exec={sorted(_exec)}")
+                    f"POST 副作用集与控制名单不对账: "
+                    f"effect={sorted(_post_effect)} "
+                    f"control={sorted(_control)}")
+            if _get_effect != _exec:
+                failures.append(
+                    f"GET 副作用集与 exec 名单不对账: "
+                    f"effect={sorted(_get_effect)} "
+                    f"exec={sorted(_exec)}")
+            # 变异自测：对账逻辑本身须有检出力。合成 helper
+            # 形态（直调 exec helper/写文件/未登记外部/两跳
+            # fork）喂给同一分析器必须变红，只读 helper 不误杀。
+            _stream_anchor = \
+                '    if (strcmp(path, "/api/stream") == 0) {'
+            _sim_anchor = \
+                '        if (strcmp(path, "/api/sim/run") == 0) {'
+            for _label, _helper, _branch, _anchor, _want in (
+                ("exec-helper",
+                 "static void run_tool(int fd, MonitorServer* ms) {"
+                 " exec_python_tool(fd, \"x.py\", \"y\", \"{}\", ms,"
+                 " false); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(fd, ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("fopen-write",
+                 "static void run_tool(void) {"
+                 " FILE* f = fopen(\"/tmp/x\", \"w\");"
+                 " if (f) fclose(f); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("unknown-external",
+                 "static void run_tool(void) { external_writer(); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("two-hop-fork",
+                 "static void mid_tool(void) { if (fork() == 0)"
+                 " _exit(0); }\n"
+                 "static void run_tool(void) { mid_tool(); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("post-helper",
+                 "static void run_tool(void) { if (fork() == 0)"
+                 " _exit(0); }\n",
+                 '        if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _sim_anchor, True),
+                ("readonly-helper",
+                 "static void run_tool(void) { size_t n = 0;"
+                 " char* b = read_file(\"x\", &n); free(b); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
+            ):
+                _mut = _src.replace(
+                    "\nstatic bool dispatch_request(",
+                    "\n" + _helper + "static bool dispatch_request(",
+                    1).replace(_anchor, _branch + _anchor, 1)
+                if _mut == _src or "/api/newtool" not in _mut:
+                    failures.append(f"变异自测 {_label} 锚点失效")
+                    continue
+                _mp, _mg, _, _ = _effect_sets(_mut)
+                _hit = "/api/newtool" in (_mp | _mg)
+                if _hit != _want:
+                    failures.append(
+                        f"对账变异自测 {_label} 检出力异常: "
+                        f"hit={_hit} want={_want} "
+                        f"post={sorted(_mp)} get={sorted(_mg)}")
             code, vis = _raw_status_line(
                 port, b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                       b"Content-Type: application/json\r\n"

@@ -1529,9 +1529,14 @@ static bool const_time_eq(const char* a, const char* b) {
  * 这一张表定义，is_control_post/is_exec_get 都从它派生；
  * dispatch 的 strcmp 分支与本表由
  * test_monitor_http_integrity 的对账断言守（POST 分支除只读
- * map 只读三条外必须恰等于控制集、调 exec 的 GET 分支恰
- * 等于 exec 集），新增副作用路由漏登记名单会让测试红，
- * 不再静默降级为只读面（R2 GET exec 裸奔正是此形态）。 */
+ * map 只读三条外必须恰等于控制集；副作用判定是全文件传递
+ * 污染分析——危险原语 fork/exec-family/system/popen/kill/写文件/
+ * 未登记外部调用先污染其所在函数，再沿调用链污染 helper，
+ * 分支调到任一污染函数即算副作用分支，POST 副作用集须恰
+ * 等于控制集、GET 副作用集须恰等于 exec 集），新增副作用
+ * 路由哪怕经不以 exec_ 命名的 helper 间接触发、漏登记名单
+ * 也会让测试红，不再静默降级为只读面（R2 GET exec 裸奔、
+ * R6 架构席 helper 形态绕过正是此形态）。 */
 typedef enum { ROUTE_CONTROL_POST, ROUTE_EXEC_GET } SensitiveRouteKind;
 static const struct {
     const char* method;
@@ -1635,9 +1640,15 @@ static bool request_guard(int fd, MonitorServer* ms, const char* req,
         return guard_403(fd, "duplicate origin");
     }
     /* 重复 token/Sec-Fetch-Site 同拒（R4）：首胜读取与代理/
-     * 浏览器口径分叉面与重复 Host 同族，不留例外。 */
+     * 浏览器口径分叉面与重复 Host 同族，不留例外。R7 补齐
+     * Connection/Accept-Encoding/Expect：此前三者首胜，
+     * "Connection: keep-alive" + "Connection: close" 第二个
+     * close 被忽略，与重复 Host/CL 的口径不一致。 */
     if (header_count(req, "X-Flowmond-Token") > 1 ||
-        header_count(req, "Sec-Fetch-Site") > 1) {
+        header_count(req, "Sec-Fetch-Site") > 1 ||
+        header_count(req, "Connection") > 1 ||
+        header_count(req, "Accept-Encoding") > 1 ||
+        header_count(req, "Expect") > 1) {
         return guard_403(fd, "duplicate header");
     }
     /* 重复 Content-Length 首胜、TE+CL 共存是请求走私最经典
@@ -3028,7 +3039,10 @@ static void handle_client(int fd, MonitorServer* ms) {
                     /* Expect: 100-continue 客户端等 interim
                      * 才发 body，不回它就只能等超时。 */
                     char expect_hdr[64];
-                    if (header_value(buf, "Expect", expect_hdr,
+                    /* 重复 Expect 由 guard 403（R7），interim
+                     * 100 只对单 Expect 发，不先认首胜再拒。 */
+                    if (header_count(buf, "Expect") == 1 &&
+                        header_value(buf, "Expect", expect_hdr,
                                      sizeof(expect_hdr)) &&
                         strcasecmp(expect_hdr, "100-continue") == 0) {
                         static const char kContinue[] =
