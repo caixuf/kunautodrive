@@ -512,6 +512,15 @@ static bool canonical_edge_id(cJSON* eid, char* out, size_t cap) {
         if (isspace((unsigned char)str[0]) ||
             isspace((unsigned char)str[sl0 - 1]) || str[0] == '+')
             return false;
+        /* R10 reliability G3: internal whitespace other than a
+         * plain space (stock Munich ids) is a second spelling --
+         * "7\n8" loaded clean next to "7" and atoi-class
+         * consumers read it back as 7. Control chars likewise. */
+        for (size_t k = 0; k < sl0; k++) {
+            unsigned char c = (unsigned char)str[k];
+            if ((isspace(c) && c != ' ') || c < 0x20 || c == 0x7f)
+                return false;
+        }
         if (str[0] == '-' && str[1] == '0') {
             bool all_zero = true;
             for (size_t k = 1; k < sl0; k++)
@@ -922,18 +931,30 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
              decl->valuedouble > 2.0 * eff_max))
             gd->declared_mismatch++;
     }
-    /* Lane length_m ratio (R9 architecture H1): reference is the
-     * lane centerline when present, else the edge centerline the
-     * router falls back to, else the longest road line. Stub
-     * references floor at EDGE_MIN_GEOMETRY_M: a declared length
-     * up to 1m on a stub is tolerated, 999999 is not. No reference
-     * geometry at all + declared length = strict fail (the
-     * consumption contract below rejects that shape anyway). */
+    /* Lane length_m ratio (R9 architecture H1, R10 both seats
+     * G1): ONE reference definition, shared verbatim with the
+     * router twin -- R9 loader used lane>edge>nodes priority
+     * while the router used max(lane, edge, nodes), so a stub
+     * lane + 100m edge + length_m=100 failed here and built
+     * there, and lane 10m + nodes 500km + length_m=999999
+     * failed here and set A* cost there. Reference:
+     *   lane centerline if long (> stub threshold);
+     *   else edge centerline if present (router fallback; a
+     *        stub lane does not mask it);
+     *   else nodes polyline if present (no centerline at all);
+     *   else the stub lane centerline itself.
+     * Stub references floor at EDGE_MIN_GEOMETRY_M. No reference
+     * geometry at all + declared length = strict fail. */
     for (int i = 0; i < lane_decl_n; i++) {
-        double ref = lane_ref_len[i];
-        if (ref < 0.0)
-            ref = road_lines[1] ? road_lens[1]
-                                : (road_lines[0] ? road_lens[0] : -1.0);
+        double ref;
+        if (lane_ref_len[i] > EDGE_MIN_GEOMETRY_M)
+            ref = lane_ref_len[i];
+        else if (road_lines[1])
+            ref = road_lens[1];
+        else if (road_lines[0])
+            ref = road_lens[0];
+        else
+            ref = lane_ref_len[i];
         if (ref < 0.0) return -1;
         double eff = ref > EDGE_MIN_GEOMETRY_M ? ref
                                                : EDGE_MIN_GEOMETRY_M;
@@ -1651,32 +1672,88 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                 continue;
             }
             int cnt = cJSON_GetArraySize(extra);
-            /* R9 landmarks assessment first cut: within-cap entries
-             * were injected unvalidated -- a garbage light ({},
-             * x=1e308, green_s=-5) parsed into defaults and ran.
-             * Validate the whole group before injecting any of it:
-             * object entries; traffic_lights need finite in-range
-             * x/green_s and any present phase/heading/y_lane field
-             * finite in range. Invalid group = none injected +
-             * degraded counted, same as over-cap. Binding (road_id)
-             * still absent -- see report assessment. */
+            /* R10 both seats G2: R9 validated only traffic_lights
+             * fields -- stop_lines [{}] / [{"x":1e308,"y":"bad"}]
+             * and construction_zones garbage injected clean, and
+             * traffic_light id (duplicate / 1e308 / string) was
+             * unchecked. All three groups now validate whole-group:
+             * object entries, known keys only, id (if present) an
+             * int with no duplicates in the group, required fields
+             * present, every present numeric field finite in range.
+             * Invalid group = none injected + degraded counted. */
+            typedef struct { const char* k; double lo, hi; bool req; }
+                LmField;
+            static const LmField lm_traffic[] = {
+                {"x", 0.0, 1e6, true}, {"y_lane", -50.0, 50.0, false},
+                {"heading", -12.566370614, 12.566370614, false},
+                {"red_s", 0.0, 3600.0, false},
+                {"yellow_s", 0.0, 3600.0, false},
+                {"green_s", 0.0, 3600.0, true},
+                {"phase_offset_s", 0.0, 3600.0, false},
+                {"left_green_s", 0.0, 3600.0, false},
+                {"left_yellow_s", 0.0, 3600.0, false},
+                {"left_red_s", 0.0, 3600.0, false},
+                {"left_phase_offset_s", 0.0, 3600.0, false},
+            };
+            static const LmField lm_stop[] = {
+                {"x", -1e6, 1e6, true}, {"y", -1e6, 1e6, false},
+                {"heading", -12.566370614, 12.566370614, false},
+            };
+            static const LmField lm_construction[] = {
+                {"x", -1e6, 1e6, true}, {"y", -1e6, 1e6, false},
+                {"length", 0.0, 1e6, false},
+                {"width", 0.0, 100.0, false},
+            };
+            const LmField* lf = lm_traffic;
+            size_t lf_n = sizeof(lm_traffic) / sizeof(lm_traffic[0]);
+            if (strcmp(static_fields[i].field, "stop_lines") == 0) {
+                lf = lm_stop;
+                lf_n = sizeof(lm_stop) / sizeof(lm_stop[0]);
+            } else if (strcmp(static_fields[i].field,
+                              "construction_zones") == 0) {
+                lf = lm_construction;
+                lf_n = sizeof(lm_construction) /
+                       sizeof(lm_construction[0]);
+            }
             bool entries_ok = true;
+            long long seen_ids[64];
+            int seen_id_n = 0;
             for (int e = 0; e < cnt && entries_ok; e++) {
                 cJSON* ent = cJSON_GetArrayItem(extra, e);
                 if (!cJSON_IsObject(ent)) { entries_ok = false; break; }
-                if (strcmp(static_fields[i].field, "traffic_lights") != 0)
-                    continue;
-                const struct { const char* k; double lo, hi; bool req; }
-                lf[] = {
-                    {"x", 0.0, 1e6, true}, {"y_lane", -50.0, 50.0, false},
-                    {"heading", -12.566370614, 12.566370614, false},
-                    {"red_s", 0.0, 3600.0, false},
-                    {"yellow_s", 0.0, 3600.0, false},
-                    {"green_s", 0.0, 3600.0, true},
-                    {"phase_offset_s", 0.0, 3600.0, false},
-                };
-                for (size_t k = 0; k < sizeof(lf) / sizeof(lf[0]); k++) {
-                    cJSON* v = cJSON_GetObjectItemCaseSensitive(ent, lf[k].k);
+                /* Known keys only: x_start/x_end-style garbage is
+                 * not a field any consumer reads. */
+                cJSON* child = NULL;
+                cJSON_ArrayForEach(child, ent) {
+                    if (!child->string) { entries_ok = false; break; }
+                    if (strcmp(child->string, "id") == 0 ||
+                        strcmp(child->string, "has_left_arrow") == 0)
+                        continue;
+                    bool known = false;
+                    for (size_t k = 0; k < lf_n; k++)
+                        if (strcmp(child->string, lf[k].k) == 0)
+                            known = true;
+                    if (!known) entries_ok = false;
+                }
+                if (!entries_ok) break;
+                cJSON* jid = cJSON_GetObjectItemCaseSensitive(ent, "id");
+                if (jid) {
+                    long long idv = 0;
+                    if (!json_int_value(jid, INT_MIN, INT_MAX, &idv)) {
+                        entries_ok = false;
+                        break;
+                    }
+                    for (int s = 0; s < seen_id_n; s++)
+                        if (seen_ids[s] == idv) entries_ok = false;
+                    if (seen_id_n < 64) seen_ids[seen_id_n++] = idv;
+                    if (!entries_ok) break;
+                }
+                cJSON* jla = cJSON_GetObjectItemCaseSensitive(
+                    ent, "has_left_arrow");
+                if (jla && !cJSON_IsBool(jla)) entries_ok = false;
+                for (size_t k = 0; k < lf_n && entries_ok; k++) {
+                    cJSON* v = cJSON_GetObjectItemCaseSensitive(
+                        ent, lf[k].k);
                     if (!v) {
                         if (lf[k].req) entries_ok = false;
                         continue;
@@ -1685,6 +1762,8 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                         v->valuedouble < lf[k].lo ||
                         v->valuedouble > lf[k].hi ||
                         (strcmp(lf[k].k, "green_s") == 0 &&
+                         v->valuedouble <= 0.0) ||
+                        (strcmp(lf[k].k, "length") == 0 &&
                          v->valuedouble <= 0.0))
                         entries_ok = false;
                 }
@@ -1702,11 +1781,13 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                 continue;
             }
             if (cnt > 0) {
-                /* 上限内注入的 landmarks 灯同样无 road 绑定（弧长坐标），
-                 * 注入可以，但必须 degraded 点名，不冒充绑定灯。 */
-                if (strcmp(static_fields[i].field, "traffic_lights") == 0)
-                    diag_warn(diag, "landmarks.traffic_lights %d injected "
-                              "unbound (no road binding)", cnt);
+                /* 上限内注入的 landmarks 同样无 road 绑定（弧长坐标），
+                 * 三组同口径（R10：stop/construction 此前注入干净，
+                 * 与 traffic_lights 的 unbound 点名不一致）：注入
+                 * 可以，但必须 degraded 点名，不冒充绑定。 */
+                diag_warn(diag, "landmarks.%s %d injected "
+                          "unbound (no road binding)",
+                          static_fields[i].field, cnt);
                 cJSON_AddItemToObject(scenario, static_fields[i].field,
                                       cJSON_Duplicate(extra, 1));
             }

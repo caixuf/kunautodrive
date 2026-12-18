@@ -460,6 +460,12 @@ static int router_canon_id(const char* str, char* out, size_t cap) {
     if (isspace((unsigned char)str[0]) ||
         isspace((unsigned char)str[sl0 - 1]) || str[0] == '+')
         return 0;
+    /* R10 reliability G3: same internal-control gate as loader. */
+    for (size_t k = 0; k < sl0; k++) {
+        unsigned char c = (unsigned char)str[k];
+        if ((isspace(c) && c != ' ') || c < 0x20 || c == 0x7f)
+            return 0;
+    }
     if (str[0] == '-' && str[1] == '0') {
         int all_zero = 1;
         for (size_t k = 1; k < sl0; k++)
@@ -549,28 +555,29 @@ static int router_node_xy(cJSON* nodes, int index, double* x, double* y) {
 }
 
 static cJSON* router_make_lane(int edge_id, int index, int direction,
-                               double x0, double y0, double x1, double y1,
-                               double length_m) {
+                               cJSON* nodes) {
     cJSON* lane = cJSON_CreateObject();
     char id[64];
     snprintf(id, sizeof id, "%d.lane.%d", edge_id, direction > 0 ? index : index + 100);
     cJSON_AddStringToObject(lane, "id", id);
     cJSON_AddNumberToObject(lane, "index", index);
     cJSON_AddNumberToObject(lane, "direction", direction);
+    /* R10 both seats G1: synth centerline is the full nodes
+     * polyline (reversed for reverse lanes), not endpoints +
+     * declared length_m. The endpoints+length_m form needed a
+     * nodes-length reference exception in the length_m guard --
+     * exactly the max() reference that let user JSON hijack cost
+     * via giant nodes. Full polyline: lane cost is the polyline
+     * length itself (closed loop no longer costs 0, R7 G2) and
+     * the guard needs no synth exception. */
     cJSON* cl = cJSON_CreateArray();
-    cJSON* p0 = cJSON_CreateArray();
-    cJSON* p1 = cJSON_CreateArray();
-    cJSON_AddItemToArray(p0, cJSON_CreateNumber(x0));
-    cJSON_AddItemToArray(p0, cJSON_CreateNumber(y0));
-    cJSON_AddItemToArray(p1, cJSON_CreateNumber(x1));
-    cJSON_AddItemToArray(p1, cJSON_CreateNumber(y1));
-    cJSON_AddItemToArray(cl, p0);
-    cJSON_AddItemToArray(cl, p1);
+    int nn = cJSON_GetArraySize(nodes);
+    for (int i = 0; i < nn; i++) {
+        int src = direction > 0 ? i : nn - 1 - i;
+        cJSON_AddItemToArray(cl, cJSON_Duplicate(
+            cJSON_GetArrayItem(nodes, src), 1));
+    }
     cJSON_AddItemToObject(lane, "centerline", cl);
-    /* Synth centerline is endpoints only; carry the nodes polyline
-     * length so a closed/curved edge does not cost endpoint distance
-     * (0 for a loop) in A* (R7 G2). */
-    if (length_m > 0.0) cJSON_AddNumberToObject(lane, "length_m", length_m);
     cJSON_AddItemToObject(lane, "successors", cJSON_CreateArray());
     return lane;
 }
@@ -619,8 +626,7 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
         cJSON* arr = cJSON_CreateArray();
         if (n_fwd > 0 && ns >= ROUTER_SYNTH_MAX) synth_truncated = 1;
         for (int i = 1; i <= n_fwd && ns < ROUTER_SYNTH_MAX; i++) {
-            cJSON* lane = router_make_lane(edge_id, i, 1, x0, y0, x1, y1,
-                                           nodes_len);
+            cJSON* lane = router_make_lane(edge_id, i, 1, jnodes);
             if (!lane) break;
             cJSON_AddItemToArray(arr, lane);
             synth[ns].successors = cJSON_GetObjectItemCaseSensitive(lane, "successors");
@@ -632,8 +638,7 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
         }
         if (n_rev > 0 && ns >= ROUTER_SYNTH_MAX) synth_truncated = 1;
         for (int i = 1; i <= n_rev && ns < ROUTER_SYNTH_MAX; i++) {
-            cJSON* lane = router_make_lane(edge_id, i, -1, x1, y1, x0, y0,
-                                           nodes_len);
+            cJSON* lane = router_make_lane(edge_id, i, -1, jnodes);
             if (!lane) break;
             cJSON_AddItemToArray(arr, lane);
             synth[ns].successors = cJSON_GetObjectItemCaseSensitive(lane, "successors");
@@ -722,10 +727,8 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
             }
         }
 
-        /* R9 architecture H1 (router twin): reference geometry for
-         * declared lane length_m -- synth lanes carry the nodes
-         * polyline length in length_m with an endpoints-only
-         * centerline, so nodes length is a legitimate reference. */
+        /* Nodes length: length_m reference only when no
+         * centerline exists at all (R10 unified definition). */
         double edge_nodes_len = -1.0;
         cJSON* jedge_nodes = cJSON_GetObjectItemCaseSensitive(edge, "nodes");
         if (jedge_nodes) edge_nodes_len = json_polyline_length(jedge_nodes);
@@ -784,9 +787,11 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
             double sx = 0, sy = 0, ex = 0, ey = 0;
             int has_geom = 0;
             double lane_len = -1.0;
+            double lane_cl_len = -1.0;  /* own centerline, pre-fallback */
             cJSON* jcl = cJSON_GetObjectItemCaseSensitive(lane, "centerline");
             if (jcl) {
                 lane_len = json_polyline_length(jcl);
+                lane_cl_len = lane_len;
                 if (lane_len < 0.0) incomplete++;
                 else {
                     cJSON* p0 = cJSON_GetArrayItem(jcl, 0);
@@ -801,23 +806,38 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                 sx = esx; sy = esy; ex = eex; ey = eey;
                 if (lane_len < 0.0) lane_len = edge_cl_len;
             }
-            /* Synth lanes carry nodes polyline length in length_m;
-             * never let a declared length shrink below the centerline
-             * polyline length actually present. */
+            /* Declared length_m: adopted only if consistent with
+             * the unified reference (below); never shrinks below
+             * the centerline polyline length actually present. */
             cJSON* jlen = cJSON_GetObjectItemCaseSensitive(lane, "length_m");
             if (jlen) {
                 if (cJSON_IsNumber(jlen) && isfinite(jlen->valuedouble) &&
                     jlen->valuedouble > 0.0 && jlen->valuedouble <= 1e6) {
-                    /* Declared length must agree with some geometry
-                     * actually present (lane cl / edge cl / nodes):
-                     * no-centerline and stub lanes used to let
-                     * length_m=999999 set A* cost directly. Ratio
-                     * [0.5,2] vs the longest reference; stub
-                     * reference floors at 0.5m (cap 1m declared).
-                     * Inconsistent = incomplete, length not adopted. */
-                    double ref = lane_len;
-                    if (edge_cl_len > ref) ref = edge_cl_len;
-                    if (edge_nodes_len > ref) ref = edge_nodes_len;
+                    /* R10 both seats G1: ONE reference definition,
+                     * verbatim the loader's -- R9 router used
+                     * max(lane, edge, nodes) while the loader used
+                     * priority, so lane 10m + nodes 500km +
+                     * length_m=999999 built here at cost 999999
+                     * and stub lane + 100m edge + length_m=100
+                     * built here but failed the loader. Reference:
+                     * lane cl if long (>0.5m); else edge cl if
+                     * present; else nodes if present; else the
+                     * stub lane cl. Malformed present geometry
+                     * (len < 0) rejects: no reference laundering
+                     * through a sibling line. Ratio [0.5,2], stub
+                     * floors at 0.5m. Inconsistent = incomplete,
+                     * length not adopted. */
+                    double ref;
+                    if (jcl && lane_cl_len < 0.0)
+                        ref = -1.0;
+                    else if (lane_cl_len > 0.5)
+                        ref = lane_cl_len;
+                    else if (jedge_cl)
+                        ref = edge_cl_len;
+                    else if (jedge_nodes)
+                        ref = edge_nodes_len;
+                    else
+                        ref = lane_cl_len;
                     double eff = ref > 0.5 ? ref : 0.5;
                     if (ref < 0.0 || jlen->valuedouble < 0.5 * eff ||
                         jlen->valuedouble > 2.0 * eff) {

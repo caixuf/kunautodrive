@@ -430,6 +430,92 @@ static void test_r9_length_m_and_id_spelling(void) {
     PASS();
 }
 
+
+/* R10 both seats G1/G3: unified length_m reference (no max()
+ * laundering via giant nodes, stub lane does not mask edge cl),
+ * synth lanes carry full nodes polyline, internal-control ids. */
+static void test_r10_reference_and_id(void) {
+    RouterGraph g;
+    int lane_count = 0, rc;
+
+    const char* hijack =
+        "{\"edges\":[{\"id\":0,\"nodes\":[[0,0],[500000,0]],"
+        "\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[10,0]],\"length_m\":999999,"
+        "\"successors\":[]}]}]}";
+    TEST("lane 10m + nodes 500km + length_m=999999 -> -2, len 10");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, hijack, 8.0, &lane_count);
+    ASSERT(rc == -2 && lane_count == 1 &&
+           g.lanes[0].length > 9.9 && g.lanes[0].length < 10.1,
+           "giant nodes must not launder length (rc=%d len=%.1f)",
+           rc, lane_count ? g.lanes[0].length : -1.0);
+    router_graph_free(&g);
+
+    const char* stub_ok =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[0.3,0]],\"length_m\":100,"
+        "\"successors\":[]}]}]}";
+    TEST("stub lane + edge cl 100 + length_m=100 -> rc 0 len 100");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, stub_ok, 8.0, &lane_count);
+    ASSERT(rc == 0 && lane_count == 1 &&
+           g.lanes[0].length > 99.9 && g.lanes[0].length < 100.1,
+           "stub lane must not mask edge reference (rc=%d len=%.1f)",
+           rc, lane_count ? g.lanes[0].length : -1.0);
+    router_graph_free(&g);
+
+    const char* nodes_launder =
+        "{\"edges\":[{\"id\":0,\"nodes\":[[0,0],[1010,0]],"
+        "\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":1010,\"successors\":[]}]}]}";
+    TEST("no lane cl + edge cl 10 + length_m=1010 -> -2");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, nodes_launder, 8.0,
+                                    &lane_count);
+    ASSERT(rc == -2, "nodes laundering must be incomplete (%d)", rc);
+    router_graph_free(&g);
+
+    const char* synth =
+        "{\"edges\":[{\"id\":0,\"lanes\":1,\"oneway\":true,"
+        "\"nodes\":[[0,0],[100,0],[100,100],[0,100]]}]}";
+    TEST("synth lane full polyline length 300");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, synth, 8.0, &lane_count);
+    ASSERT(rc == 0 && lane_count == 1 &&
+           g.lanes[0].length > 299.9 && g.lanes[0].length < 300.1,
+           "synth cost must be polyline length (rc=%d len=%.1f)",
+           rc, lane_count ? g.lanes[0].length : -1.0);
+    router_graph_free(&g);
+
+    const char* badid =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],"
+        "\"lanes\":[{\"id\":\"7\\n8\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[10,0]],\"successors\":[]}]}]}";
+    TEST("lane id internal newline -> -2");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, badid, 8.0, &lane_count);
+    ASSERT(rc == -2 && lane_count == 0,
+           "internal control id must reject (%d/%d)", rc, lane_count);
+    router_graph_free(&g);
+
+    const char* spaceid =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],"
+        "\"lanes\":[{\"id\":\"7 8\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[10,0]],\"successors\":[]}]}]}";
+    TEST("lane id internal plain space -> rc 0");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, spaceid, 8.0, &lane_count);
+    ASSERT(rc == 0 && lane_count == 1,
+           "stock internal-space id must build (%d/%d)", rc,
+           lane_count);
+    router_graph_free(&g);
+    PASS();
+}
+
 int main(void) {
     printf("=== scenario_router A* tests ===\n");
     test_straight_chain();
@@ -445,6 +531,7 @@ int main(void) {
     test_r7_closed_loop_and_int_range();
     test_r8_alias_successor();
     test_r9_length_m_and_id_spelling();
+    test_r10_reference_and_id();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

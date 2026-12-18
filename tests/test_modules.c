@@ -2593,6 +2593,123 @@ static void test_scenario_load_r9_hardening(void) {
     PASS();
 }
 
+
+/* ── ⑨ R10（两席 8.9/8.9）─────────────────────────────────────
+ * router/loader length_m 参考量单源（两席 G1）、landmarks 三组
+ * 条目校验+id（两席 G2）、id 内部控制字符（可靠性 G3）。 */
+static void test_scenario_load_r10_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    ScenarioConfig* sc;
+    const char* path;
+
+    /* nodes 1010m + edge centerline 10m + lane no cl +
+     * length_m=1010: reference is edge centerline (router
+     * fallback), nodes must not launder the declared length. */
+    path = _write_fixture("r10_len_nodes_launder",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"nodes\":[[0,0],[1010,0]],"
+        "\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":1010}]}]},\"actors\":[]}");
+    TEST("length_m=1010 vs edge cl 10 (nodes 1010) -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "nodes must not launder declared length past edge cl");
+    remove(path);
+
+    /* Internal newline id: second spelling of 7. Internal plain
+     * space (stock Munich) stays legal. */
+    path = _write_fixture("r10_id_internal_newline",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":\"7\\n8\",\"lanes\":2,\"nodes\":[[0,0],[100,0]]}]},"
+        "\"actors\":[]}");
+    TEST("edge id with internal newline -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "internal control char id must reject");
+    remove(path);
+
+    path = _write_fixture("r10_id_internal_space",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":\"7 8\",\"lanes\":2,\"nodes\":[[0,0],[100,0]]}]},"
+        "\"actors\":[]}");
+    TEST("edge id with internal plain space -> loads");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL, "stock internal-space ids must load");
+    scenario_free(sc);
+    remove(path);
+
+    /* Landmarks: stub lane + 100m edge + length_m=100 loads via
+     * map (stub degraded, not strict); garbage stop/construction
+     * groups inject none; duplicate traffic id injects none;
+     * valid stop+construction inject but degraded unbound. */
+    {
+        const char* mp = _write_fixture("kun9_r10_lm_map",
+            "{\"roads\":[{\"id\":\"r0\","
+            "\"centerline\":[[0,0],[100,0]],\"lanes\":["
+            "{\"id\":\"r0.lane.1\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[0,0],[0.3,0]],\"length_m\":100,"
+            "\"successors\":[]}]}],"
+            "\"landmarks\":{"
+            "\"traffic_lights\":[{\"id\":1,\"x\":10,\"green_s\":10},"
+            "{\"id\":1,\"x\":20,\"green_s\":10}],"
+            "\"stop_lines\":[{}],"
+            "\"construction_zones\":[{\"x_start\":1e308,"
+            "\"x_end\":-1e308}]}}");
+        char mabs[256], scen[1024];
+        snprintf(mabs, sizeof(mabs), "%s", mp);
+        snprintf(scen, sizeof(scen),
+                 "{\"name\":\"r10lm\",\"duration_s\":10,"
+                 "\"map_file\":\"%s\",\"ego\":{\"x\":0,\"y\":0},"
+                 "\"actors\":[]}", mabs);
+        path = _write_fixture("r10_lm_scen", scen);
+        TEST("stub lane length_m=100 loads; garbage landmarks none");
+        sc = scenario_load(path);
+        ASSERT(sc != NULL && sc->load_degraded &&
+               sc->traffic_light_count == 0 &&
+               sc->stop_line_count == 0 &&
+               sc->construction_zone_count == 0,
+               "dup-id/garbage landmark groups must not inject "
+               "(tl=%d sl=%d cz=%d)",
+               sc ? sc->traffic_light_count : -1,
+               sc ? sc->stop_line_count : -1,
+               sc ? sc->construction_zone_count : -1);
+        scenario_free(sc);
+        remove(path);
+        remove(mabs);
+    }
+    {
+        const char* mp = _write_fixture("kun9_r10_lm_ok_map",
+            "{\"roads\":[{\"id\":\"r0\","
+            "\"centerline\":[[0,0],[100,0]],\"lanes\":["
+            "{\"id\":\"r0.lane.1\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}],"
+            "\"landmarks\":{"
+            "\"stop_lines\":[{\"id\":0,\"x\":50,\"y\":0}],"
+            "\"construction_zones\":[{\"id\":0,\"x\":60,\"length\":20,"
+            "\"width\":3.5}]}}");
+        char mabs[256], scen[1024];
+        snprintf(mabs, sizeof(mabs), "%s", mp);
+        snprintf(scen, sizeof(scen),
+                 "{\"name\":\"r10lmok\",\"duration_s\":10,"
+                 "\"map_file\":\"%s\",\"ego\":{\"x\":0,\"y\":0},"
+                 "\"actors\":[]}", mabs);
+        path = _write_fixture("r10_lm_ok_scen", scen);
+        TEST("valid landmarks stop/construction inject DEGRADED");
+        sc = scenario_load(path);
+        ASSERT(sc != NULL && sc->load_degraded &&
+               sc->stop_line_count == 1 &&
+               sc->construction_zone_count == 1,
+               "valid groups inject but unbound-degraded "
+               "(sl=%d cz=%d degraded=%d)",
+               sc ? sc->stop_line_count : -1,
+               sc ? sc->construction_zone_count : -1,
+               sc ? (int)sc->load_degraded : -1);
+        scenario_free(sc);
+        remove(path);
+        remove(mabs);
+    }
+    PASS();
+}
+
 /* ── ⑨ 存量漂移门禁（R4 架构席 G3）──────────────────────────────
  * 已知字段表是手抄副本：新增读键未登记会在存量全量加载时冒出
  * unknown degraded。把「内嵌场景全量加载 + degraded 基线」钉进
@@ -2982,6 +3099,7 @@ int main(void) {
     test_scenario_load_r7_hardening();
     test_scenario_load_r8_hardening();
     test_scenario_load_r9_hardening();
+    test_scenario_load_r10_hardening();
     test_scenario_stock_drift_gate();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */
