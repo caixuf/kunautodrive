@@ -39,11 +39,12 @@ export function deliveryRatio(t) {
 }
 
 export function topicRisk(t) {
-  var dl = num(t && t.deadline_violations);
+  var dlRate = num(t && t.pub) > 0 ? num(t && t.deadline_violations) / num(t.pub) : 0;
   var ratio = deliveryRatio(t);
   var dropRate = num(t && t.pub) > 0 ? num(t && t.drop) / num(t.pub) : 0;
-  if (dropRate > 0.01 || dl > 0 || (ratio !== null && ratio < 0.9)) return 'bad';
-  if (dropRate > 0 || (ratio !== null && ratio < 0.99)) return 'warn';
+  if (dropRate > 0.01 || dlRate > 0.01 || (ratio !== null && ratio < 0.9)) return 'bad';
+  if (dropRate > 0 || dlRate > 0 || (ratio !== null && ratio < 0.99)) return 'warn';
+  if (num(t && t.pub) > 0 && t && t.subs == null) return 'warn'; // 未知不冒充健康
   if (num(t && t.pub) > 0 && t && t.subs != null && num(t.subs) <= 0) return 'warn';
   if (num(t && t.freq) <= 0 && num(t && t.pub) > 0) return 'warn';
   return 'ok';
@@ -65,14 +66,15 @@ export function sortTopics(list) {
 }
 
 export function summarizeTopics(list) {
-  var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, nosub: 0, maxLatUs: 0, reliable: 0 };
+  var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, nosub: 0, unknownSubs: 0, maxLatUs: 0, reliable: 0 };
   (list || []).forEach(function (t) {
     s.count++;
     s.pub += num(t.pub); s.del += num(t.del);
     s.drop += num(t.drop); s.deadline += num(t.deadline_violations);
     var r = topicRisk(t);
     if (r === 'bad') s.bad++; else if (r === 'warn') s.warn++;
-    if (num(t.pub) > 0 && (t.subs == null || num(t.subs) <= 0)) s.nosub++;
+    if (num(t.pub) > 0 && t.subs != null && num(t.subs) <= 0) s.nosub++;
+    if (num(t.pub) > 0 && t.subs == null) s.unknownSubs++;
     if (num(t.lat_us) > s.maxLatUs) s.maxLatUs = num(t.lat_us);
     if ((t.qos_reliability || t.reliability) === 'reliable') s.reliable++;
   });
@@ -82,7 +84,7 @@ export function summarizeTopics(list) {
     var subs = num(t.subs);
     if (num(t.pub) > 0 && subs > 0) {
       var exp = num(t.pub) * subs;
-      expected += exp; delivered += Math.min(num(t.del), exp); // 逐话题钳制，超额不抵消
+      expected += exp; delivered += Math.max(0, Math.min(num(t.del), exp)); // 逐话题钳制，超额不抵消
     }
   });
   s.ratio = expected > 0 ? Math.min(1, delivered / expected) : null;
@@ -163,7 +165,7 @@ export function chartScale(values, p99s) {
   var maxV = 1;
   if (vals.length) {
     // 窗口自适应：以 p95 为主量程，单点尖峰不压扁曲线（超量程点绘制时钳制+标注）
-    var p95 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))];
+    var p95 = vals[Math.max(0, Math.min(vals.length - 2, Math.floor(vals.length * 0.95)))];
     maxV = Math.max(p95 * 1.25, vals[vals.length - 1] * 0.35, 1);
   }
   var p99vals = (p99s || []).map(num).filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });

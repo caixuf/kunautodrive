@@ -114,7 +114,7 @@ export function updateCharts(data) {
   // 只在数据变化时 push，前 2 次强制推送保证 ≥2 个点不显示 "Waiting for data"。
   // updateCharts 挂在 requestAnimationFrame（~60fps）下，但 SSE 数据每秒只到 ~10 次。
   // 无条件 push 会让 60fps * 90s = 5400 个点里只有 ~900 个非零点，图表被 0 淹没。
-  if (chartHistory.rate.length < 2 || nowPub !== chartPrevPub || nowDel !== chartPrevDel) {
+  if (true) { // 1Hz 节流下每秒采样，静默期零速率/延迟滚动不冻结
     chartHistory.rate.push({ v: dp, raw: nowPub, t: nowMs });
     chartHistory.latency.push({ v: nowLat, p99: p99Lat, t: nowMs });
     chartHistory.frames.push({ v: dd, raw: nowDel, t: nowMs });
@@ -236,6 +236,10 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.fillText(title, pad.l, pad.t - 10);
   ctx.fillStyle = '#484f58'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
+  if (vals.some(function(v) { return v > maxV; }) || data.some(function(d) { return d.p99 > maxV; })) {
+    ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'right';
+    ctx.fillText('▲ 超量程钳制', W - pad.r, pad.t + 14);
+  }
   if (_chartFreshness === 'stale' || _chartFreshness === 'disconnected') {
     ctx.strokeStyle = _chartFreshness === 'stale' ? '#d29922' : '#f85149';
     ctx.lineWidth = 1; ctx.setLineDash([5, 4]);

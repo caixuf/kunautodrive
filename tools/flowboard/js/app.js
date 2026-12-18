@@ -1445,7 +1445,7 @@ function updateTopo(data) {
     var freqNow = Object.create(null);
     var mts = (topoData && topoData.metrics && Array.isArray(topoData.metrics.topics))
       ? topoData.metrics.topics : [];
-    mts.forEach(function(t) {
+    mts.forEach(function(t, idx) {
       if (t && t.topic && typeof t.freq === 'number') freqNow[t.topic] = t.freq;
     });
     var lines = [d.source + ' → ' + d.target + '（' + d.count + ' 话题）'];
@@ -3021,14 +3021,15 @@ function updateFrames() {
     { value: fmtCount(last.pub), label: '累计发布' },
     { value: fmtCount(last.del), label: '累计投递', tone: 'ok' },
     { value: fmtCount(last.drop), label: '累计丢弃', tone: last.drop ? 'bad' : 'ok' },
-    { value: fmtLatUs(last.lat), label: '平均延迟', tone: 'warn' },
+    { value: fmtLatUs(last.lat), label: '总线平均延迟', tone: 'warn' },
     { value: String(last.mode), label: '驱动模式' },
   ] : []);
   var container = document.getElementById('frames');
   if (!container) return;
-  if (!decision.record && container.dataset.rendered) return; // 无新帧不重建 DOM
-  container.dataset.rendered = '1';
-  if (!frames.length || (!last.pub && !last.del && !last.drop)) {
+  var sig = ft.state + '|' + frames.length;
+  if (!decision.record && container.dataset.rendered === sig) return;
+  container.dataset.rendered = sig;
+  if (!frames.length || !frames.some(function(f) { return f.pub || f.del || f.drop; })) {
     _emptyBox(container, 'frames');
     return;
   }
@@ -3109,8 +3110,9 @@ function updateTopicStats() {
     { value: fmtCount(sum.drop), label: '总丢包', tone: sum.drop ? 'bad' : 'ok' },
     { value: fmtCount(sum.deadline), label: '截止超时', tone: sum.deadline ? 'bad' : 'ok' },
     { value: fmtLatUs(sum.maxLatUs), label: '最大平均延迟', tone: 'warn' },
-    { value: String(sum.bad), label: '丢包/超时话题', tone: sum.bad ? 'bad' : 'ok' },
+    { value: String(sum.bad), label: '低投递/丢包话题', tone: sum.bad ? 'bad' : 'ok' },
     { value: String(sum.nosub), label: '无订阅话题', tone: sum.nosub ? 'warn' : 'ok' },
+    ...(sum.unknownSubs ? [{ value: String(sum.unknownSubs), label: '订阅未知话题', tone: 'warn' }] : []),
   ] : []);
   if (!ts.length) { _emptyBox(container, 'qos'); _tsRowCache = Object.create(null); return; }
   var tbody = _ensureTable('topic-stats', [
@@ -3121,8 +3123,8 @@ function updateTopicStats() {
   ]);
   if (!tbody) return;
   var seen = {};
-  ts.forEach(function(t) {
-    var key = (t.source || '') + '|' + (t.topic || t.name || '?');
+  ts.forEach(function(t, idx) {
+    var key = (t.source || '') + '|' + (t.topic || t.name || '?') + '|' + idx;
     seen[key] = true;
     var cache = _tsRowCache[key];
     if (!cache) {
@@ -3216,7 +3218,7 @@ function updateProcessTopics() {
     { value: String(sum.count), label: '端点' },
     { value: String(sum.pub + sum.pubsub), label: '发布端', tone: 'ok' },
     { value: String(sum.sub + sum.pubsub), label: '订阅端' },
-    { value: sum.active + '/' + sum.count, label: '活跃端点', tone: sum.active < sum.count ? 'warn' : 'ok' },
+    { value: sum.active + '/' + sum.count, label: '发布端活跃(推断)', tone: sum.active < sum.count ? 'warn' : 'ok' },
   ] : []);
   if (!endpoints.length) {
     _emptyBox(document.getElementById('process-topics'), 'matrix');
@@ -3266,9 +3268,11 @@ function updateProcessTopics() {
       tbody.appendChild(cache.tr);
     }
     cache.tr.className = groupIdx % 2 ? 'group-alt' : '';
+    cache._firstInGroup = (idx === 0 || endpoints[idx - 1].node !== e.node);
     cache.cells[0].textContent = e.node || '?';
     cache.cells[0].style.color = '#e6edf3';
     cache.cells[0].style.fontWeight = '600';
+    cache.cells[0].style.opacity = cache._firstInGroup ? '1' : '.45';
     var role = e.role || 'unknown';
     cache.roleSpan.className = roleClass(role);
     cache.roleSpan.textContent = { pub: '发布', sub: '订阅', pubsub: '发/订', unknown: '—' }[role] || role;
@@ -3504,7 +3508,7 @@ function exportPNG() {
 function exportCSV() {
   var ts = (topoData.metrics||{}).topics||[];
   var csv = 'topic,pub,del,drop,lat_us,freq,subs\n';
-  ts.forEach(function(t) {
+  ts.forEach(function(t, idx) {
     csv += [t.topic||t.name, t.pub||0, t.del||0, t.drop||0, t.lat_us||0, t.freq||0, t.subs||0].join(',')+'\n';
   });
   var a = document.createElement('a');
