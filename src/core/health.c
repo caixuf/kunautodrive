@@ -9,6 +9,7 @@
  */
 
 #include "health.h"
+#include "monitor_freshness.h"  /* 判 stale/错误窗口阈值单源表 */
 #include "clock_service.h"
 #include <stdlib.h>
 #include <string.h>
@@ -178,10 +179,12 @@ int health_get_all(HealthSnapshot* out, int max_count) {
 
         /* 状态判定 */
         if (e->error_count > 0 &&
-            now - e->last_error_time_us < 5000000ULL) {
+            now - e->last_error_time_us <
+                (uint64_t)MONITOR_HEALTH_ERROR_WINDOW_SEC * 1000000ULL) {
             s->status = HEALTH_ERROR;
         } else if (e->last_heartbeat_us == 0 ||
-                   now - e->last_heartbeat_us > 5000000ULL) {
+                   now - e->last_heartbeat_us >
+                       (uint64_t)MONITOR_HEALTH_STALE_SEC * 1000000ULL) {
             s->status = HEALTH_STALE;
         } else if (s->avg_latency_us > 50000ULL) {
             s->status = HEALTH_DEGRADED;

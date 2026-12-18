@@ -19,6 +19,7 @@
 #include "scheduler.h"   /* scheduler_task_count 原型（否则隐式声明） */
 #include "logger.h"
 #include "stats_bridge.h"
+#include "monitor_freshness.h"  /* remote 过期/偏斜阈值单源表 */
 #include "dashboard_bridge.h"
 #include "adas_msgs_gen.h"
 #include "json_extract.h"
@@ -403,8 +404,12 @@ static struct {
         char            source_name[64];
         StatsPacket     pkt;
         int             valid;
+        uint64_t        anchor_us;   /* monotonic 有效锚点（接收-生产者年龄） */
+        double          producer_ts; /* 有效生产者时刻（钳到接收时刻） */
     } remote_stats[MONITOR_MAX_REMOTE_SRCS];
     int remote_stats_count;
+    uint64_t remote_stats_expired;   /* 死源过期计数（导出可见） */
+    uint64_t remote_stats_rejected;  /* 畸形/旧包/槽满拒收计数 */
 
     /* 跨进程 dashboard JSON bridge */
     IpcChannel* dashboard_ch;
@@ -609,18 +614,75 @@ static void on_node_info(const Message* msg, void* user_data) {
  * 过滤掉本节点自己发的包（source_name == "monitor_node"），避免自收自发
  * 导致重复计数。export_dashboard_json 读取这些聚合值输出全局指标。
  */
+/* 过期扫描（持 remote_stats_mutex 调用）：死源计数不得永久
+ * 聚合进 dashboard——dashboard 是前端主数据源，这里过期
+ * 与 flowmond summary 同口径（MONITOR_REMOTE_STATS_STALE_SEC）。
+ * 返回仍活跃的源数。 */
+static int remote_stats_prune_locked(uint64_t now_mono_us) {
+    int active = 0;
+    for (int i = 0; i < g.remote_stats_count; i++) {
+        if (!g.remote_stats[i].valid) continue;
+        double age = now_mono_us > g.remote_stats[i].anchor_us
+            ? (double)(now_mono_us - g.remote_stats[i].anchor_us) / 1000000.0
+            : 0.0;
+        if (age > (double)MONITOR_REMOTE_STATS_STALE_SEC) {
+            g.remote_stats[i].valid = 0;
+            g.remote_stats_expired++;
+        } else {
+            active++;
+        }
+    }
+    return active;
+}
+
 static void on_remote_stats(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg || msg->data_size < sizeof(StatsPacket)) return;
-    const StatsPacket* pkt = (const StatsPacket*)((const uint8_t*)message_bus_message_data(msg));
-    if (strcmp(pkt->source_name, "monitor_node") == 0) return;  /* 跳过自己 */
+    /* IPC 对端不可信：先有界拷贝再验，source_name/topic 可能
+     * 无 NUL，topic_count 可能越界，生产者时刻可能陈旧/伪造。
+     * source_name 自报无认证，信任域见 monitor_freshness.h。 */
+    StatsPacket clean = *(const StatsPacket*)message_bus_message_data(msg);
+    clean.source_name[sizeof(clean.source_name) - 1] = '\0';
+    if (!clean.source_name[0]) goto rejected;
+    if (strcmp(clean.source_name, "monitor_node") == 0) return;  /* 跳过自己 */
+    if (clean.topic_count > STATS_BRIDGE_MAX_TOPICS)
+        clean.topic_count = STATS_BRIDGE_MAX_TOPICS;
+    for (uint32_t i = 0; i < clean.topic_count; i++)
+        clean.topics[i].topic[sizeof(clean.topics[i].topic) - 1] = '\0';
+
+    double now_rt = (double)clock_now_realtime_us() / 1000000.0;
+    double producer_ts = (double)clean.producer_timestamp_sec;
+    double age = now_rt - producer_ts;
+    if (clean.producer_timestamp_sec == 0 ||
+        age > (double)MONITOR_REMOTE_STATS_STALE_SEC ||
+        age < -(double)MONITOR_PRODUCER_FUTURE_SKEW_SEC) goto rejected;
+    uint64_t now_mono_us = clock_now_monotonic_wall_us();
+    uint64_t anchor_us = now_mono_us;
+    if (age > 0) {
+        uint64_t age_us = (uint64_t)(age * 1000000.0);
+        anchor_us = now_mono_us > age_us ? now_mono_us - age_us : 0;
+    }
+    double effective_ts = producer_ts < now_rt ? producer_ts : now_rt;
 
     pthread_mutex_lock(&g.remote_stats_mutex);
+    remote_stats_prune_locked(now_mono_us);
     int slot = -1;
     for (int i = 0; i < g.remote_stats_count; i++) {
-        if (strcmp(g.remote_stats[i].source_name, pkt->source_name) == 0) {
+        if (strcmp(g.remote_stats[i].source_name, clean.source_name) == 0) {
             slot = i;
             break;
+        }
+    }
+    /* 同源旧包回放不盖新包（槽已过期时允许重锚） */
+    if (slot >= 0 && g.remote_stats[slot].valid &&
+        effective_ts < g.remote_stats[slot].producer_ts - 0.001) {
+        g.remote_stats_rejected++;
+        pthread_mutex_unlock(&g.remote_stats_mutex);
+        return;
+    }
+    if (slot < 0) {
+        for (int i = 0; i < g.remote_stats_count; i++) {
+            if (!g.remote_stats[i].valid) { slot = i; break; }
         }
     }
     if (slot < 0 && g.remote_stats_count < MONITOR_MAX_REMOTE_SRCS) {
@@ -629,10 +691,19 @@ static void on_remote_stats(const Message* msg, void* user_data) {
     if (slot >= 0) {
         snprintf(g.remote_stats[slot].source_name,
                  sizeof(g.remote_stats[slot].source_name),
-                 "%s", pkt->source_name);
-        g.remote_stats[slot].pkt   = *pkt;
-        g.remote_stats[slot].valid = 1;
+                 "%s", clean.source_name);
+        g.remote_stats[slot].pkt         = clean;
+        g.remote_stats[slot].valid       = 1;
+        g.remote_stats[slot].anchor_us   = anchor_us;
+        g.remote_stats[slot].producer_ts = effective_ts;
+    } else {
+        g.remote_stats_rejected++;  /* 槽满拒收计数，不静默丢 */
     }
+    pthread_mutex_unlock(&g.remote_stats_mutex);
+    return;
+rejected:
+    pthread_mutex_lock(&g.remote_stats_mutex);
+    g.remote_stats_rejected++;
     pthread_mutex_unlock(&g.remote_stats_mutex);
 }
 
@@ -1326,14 +1397,19 @@ static void export_dashboard_json(void) {
     uint64_t pub = 0, del = 0, drop = 0;
     if (g.bus) message_bus_get_stats(g.bus, &pub, &del, &drop);
 
-    /* 聚合远程进程的 bus 统计 */
+    /* 聚合远程进程的 bus 统计（先过期扫描，死源不聚合） */
+    int remote_active = 0;
+    uint64_t remote_expired = 0, remote_rejected = 0;
     pthread_mutex_lock(&g.remote_stats_mutex);
+    remote_active = remote_stats_prune_locked(clock_now_monotonic_wall_us());
     for (int i = 0; i < g.remote_stats_count; i++) {
         if (!g.remote_stats[i].valid) continue;
         pub  += g.remote_stats[i].pkt.bus_pub;
         del  += g.remote_stats[i].pkt.bus_del;
         drop += g.remote_stats[i].pkt.bus_drop;
     }
+    remote_expired = g.remote_stats_expired;
+    remote_rejected = g.remote_stats_rejected;
     pthread_mutex_unlock(&g.remote_stats_mutex);
 
     TransportStats ts;
@@ -1497,6 +1573,15 @@ static void export_dashboard_json(void) {
     cJSON_AddNumberToObject(bus_o, "published", (double)pub);
     cJSON_AddNumberToObject(bus_o, "delivered", (double)del);
     cJSON_AddNumberToObject(bus_o, "dropped", (double)drop);
+
+    /* remote 聚合新鲜度可见：活跃源/过期/拒收计数随 dashboard
+     * 导出，死源消失与畸形包拒收不再静默。 */
+    cJSON* remote_o = cJSON_AddObjectToObject(metrics, "remote_stats");
+    cJSON_AddNumberToObject(remote_o, "active_sources", remote_active);
+    cJSON_AddNumberToObject(remote_o, "expired_total", (double)remote_expired);
+    cJSON_AddNumberToObject(remote_o, "rejected_total", (double)remote_rejected);
+    cJSON_AddNumberToObject(remote_o, "stale_sec",
+                            MONITOR_REMOTE_STATS_STALE_SEC);
 
     cJSON* transport_o = cJSON_AddObjectToObject(metrics, "transport");
     cJSON_AddNumberToObject(transport_o, "local_pub", (double)ts.local_published);
@@ -1732,8 +1817,9 @@ static void export_dashboard_json(void) {
         merged_n++;
     }
 
-    /* 合并远程进程 topics */
+    /* 合并远程进程 topics（再扫一次过期，与 bus 聚合同口径） */
     pthread_mutex_lock(&g.remote_stats_mutex);
+    remote_stats_prune_locked(clock_now_monotonic_wall_us());
     for (int ri = 0; ri < g.remote_stats_count; ri++) {
         if (!g.remote_stats[ri].valid) continue;
         const StatsPacket* rp = &g.remote_stats[ri].pkt;

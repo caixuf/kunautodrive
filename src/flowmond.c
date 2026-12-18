@@ -64,6 +64,18 @@ typedef struct {
     MonitorServer* ms;
 } ReconnectArgs;
 
+/* 通道是否还活着（与内容是否被拒收分开）：发布者在发、段
+ * 心跳新鲜且未降级 = 通道健康。此时 accepted age 增长只
+ * 说明内容被 schema/时间戳门拒收，拆订阅重连只会 churn
+ * 健康 IPC 且治不了内容问题——拒收计数已在 health 面可见。
+ * 只有通道静默/降级（发布者死或换代）才拆重连。 */
+static bool channel_alive(IpcChannel* sub) {
+    IpcChannelHealth health;
+    if (!sub || ipc_channel_get_health(sub, &health) != 0) return false;
+    return !health.degraded &&
+           health.heartbeat_age_sec <= (double)IPC_RECONNECT_STALE_SEC;
+}
+
 /**
  * Background thread: keep trying to connect to the stats IPC channel
  * published by business processes (e.g., flow_launcher).
@@ -75,6 +87,7 @@ typedef struct {
 static void* stats_bridge_reconnect_fn(void* arg) {
     ReconnectArgs* ra = (ReconnectArgs*)arg;
     IpcChannel* sub = NULL;
+    bool warned_rejected = false;
 
     while (g_running) {
         if (!sub) {
@@ -89,12 +102,20 @@ static void* stats_bridge_reconnect_fn(void* arg) {
         } else {
             sleep(1);
             double age = monitor_server_stats_age_sec(ra->ms);
-            if (age > (double)IPC_RECONNECT_STALE_SEC) {
+            if (age > (double)IPC_RECONNECT_STALE_SEC &&
+                !channel_alive(sub)) {
                 ipc_channel_stop(sub);
                 ipc_channel_close(sub);
                 sub = NULL;
                 sleep(1);  /* let publisher unlink old shm before retry */
+            } else if (age > (double)IPC_RECONNECT_STALE_SEC &&
+                       !warned_rejected) {
+                warned_rejected = true;
+                LOG_WARN("flowmond", "stats bridge: 通道活着但内容被拒收"
+                         "（age %.0fs），不拆订阅，见 /api/health 计数", age);
             }
+            if (age <= (double)IPC_RECONNECT_STALE_SEC)
+                warned_rejected = false;
         }
     }
 
@@ -123,6 +144,7 @@ static void on_dashboard_json(const char* json, size_t len, void* user_data) {
 static void* dashboard_bridge_reconnect_fn(void* arg) {
     MonitorServer* ms = (MonitorServer*)arg;
     IpcChannel* sub = NULL;
+    bool warned_rejected = false;
 
     while (g_running) {
         /* Report IPC health to the monitor envelope every pass:
@@ -150,14 +172,23 @@ static void* dashboard_bridge_reconnect_fn(void* arg) {
         } else {
             sleep(1);
             double age = monitor_server_dashboard_age_sec(ms);
-            if (age > (double)IPC_RECONNECT_STALE_SEC) {
+            if (age > (double)IPC_RECONNECT_STALE_SEC &&
+                !channel_alive(sub)) {
                 ipc_channel_stop(sub);
                 ipc_channel_close(sub);
                 sub = NULL;
                 /* Brief sleep so the publisher has time to unlink old shm
                  * before we retry — avoids reconnecting to a dead channel. */
                 sleep(1);
+            } else if (age > (double)IPC_RECONNECT_STALE_SEC &&
+                       !warned_rejected) {
+                warned_rejected = true;
+                LOG_WARN("flowmond", "dashboard bridge: 通道活着但内容被"
+                         "拒收（age %.0fs），不拆订阅，见 /api/health 计数",
+                         age);
             }
+            if (age <= (double)IPC_RECONNECT_STALE_SEC)
+                warned_rejected = false;
         }
     }
 

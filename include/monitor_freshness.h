@@ -32,6 +32,15 @@
  * 生产者时间戳是 realtime 秒（dashboard JSON "timestamp" /
  * StatsPacket.producer_timestamp_sec），注入时换算成 monotonic
  * 锚点后只随墙钟增长，仿真时钟暂停/冻结不影响（① R2 H2）。
+ *
+ * 生产者信任边界（R2 明说）：dashboard `self` 与 stats
+ * `source_name` 都是生产者自报，IPC 通道无生产者身份认证，
+ * 信任域 = 同机同 uid 能写 SHM 的进程。⑦ 的 schema/时间戳/
+ * 全局单调门只能挡陈旧回放、乱序与畸形负载，挡不住同 uid
+ * 进程冒充生产者发新鲜帧；那是部署隔离问题，不在本表假装
+ * 解决。dashboard 缓存是单槽、单生产者权威：异 self 帧也
+ * 受全局 timestamp 单调约束，旧帧不得盖新帧，新生产者接管
+ * 须发更新的帧或等上一帧 stale 后重锚。
  */
 
 /** dashboard 缓存超过此秒数标 stale（容忍短暂 IPC 抖动）。
@@ -61,5 +70,12 @@
 /** flowmond 文件桥接巡检：IPC dashboard 年龄小于此秒数视为
  *  IPC 正常，文件桥降为低频巡检且不注入，避免双源打架。 */
 #define MONITOR_FILE_BRIDGE_IPC_ALIVE_SEC      2
+
+/** health 面节点心跳判 stale 阈值（src/core/health.c 引本表，
+ *  不再裸写 5000000）。与 ③ 判死正交：这是展示健康口径。 */
+#define MONITOR_HEALTH_STALE_SEC               5
+
+/** health 面最近错误窗口：窗口内有错误报 HEALTH_ERROR。 */
+#define MONITOR_HEALTH_ERROR_WINDOW_SEC        5
 
 #endif /* MONITOR_FRESHNESS_H */

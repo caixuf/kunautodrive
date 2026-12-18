@@ -1231,6 +1231,179 @@ static void test_monitor_readiness_flip_and_remote_expiry(void) {
     PASS();
 }
 
+
+static void make_dashboard_json_self(char* buf, size_t sz, const char* self,
+                                     double ts_offset_sec,
+                                     const char* metrics) {
+    snprintf(buf, sz,
+             "{\"self\":\"%s\",\"timestamp\":%.3f,"
+             "\"nodes\":[],\"metrics\":%s}",
+             self,
+             (double)clock_now_realtime_us() / 1000000.0 + ts_offset_sec,
+             metrics);
+}
+
+/* ⑦ R2 负例：未来帧毒化 / 异 self 旧帧 / 重复键 / degrade
+ * readiness / env 尾随垃圾。全部走真实 inject 入口。 */
+static void test_monitor_r2_dashboard_negative(void) {
+    TEST("monitor R2: future-poison/cross-self/dup-key/degrade-ready");
+    MessageBus* bus = message_bus_create("t_monitor_r2");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18994, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[640];
+    MonitorFreshnessStats st;
+
+    /* 重复键：校验取首个、前端取末个，顶层重复一律拒 */
+    double now = (double)clock_now_realtime_us() / 1000000.0;
+    snprintf(json, sizeof(json),
+             "{\"self\":\"flow_launcher\",\"timestamp\":%.3f,"
+             "\"nodes\":[],\"nodes\":[{\"name\":\"evil\"}],\"metrics\":{}}",
+             now);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    snprintf(json, sizeof(json),
+             "{\"self\":\"flow_launcher\",\"self\":\"other\","
+             "\"timestamp\":%.3f,\"nodes\":[],\"metrics\":{}}", now);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 0, "duplicate-key frame accepted");
+    ASSERT(st.dashboard_rejected_schema == 2,
+           "dup-key schema rejects=%lu",
+           (unsigned long)st.dashboard_rejected_schema);
+
+    /* 未来帧（偏斜窗内）接受后，真实帧不得被毒化成乱序 */
+    make_dashboard_json(json, sizeof(json), 1.9);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    make_dashboard_json(json, sizeof(json), 0.5);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 2,
+           "real frame after future frame poisoned: accepted=%lu",
+           (unsigned long)st.dashboard_accepted);
+    ASSERT(monitor_server_is_ready(ms, NULL), "not ready after real frame");
+
+    /* 异 self 旧帧不得盖新帧把 age 拉回去 */
+    make_dashboard_json_self(json, sizeof(json), "other", -10.0, "{}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 2, "cross-self old frame accepted");
+    ASSERT(st.dashboard_rejected_out_of_order == 1,
+           "cross-self old frame not counted out-of-order");
+    ASSERT(monitor_server_dashboard_age_sec(ms) < 2.0,
+           "age rolled back by cross-self frame: %.1f",
+           monitor_server_dashboard_age_sec(ms));
+
+    /* degrade 快照：生产者活着但节点降级 → not ready */
+    usleep(20000);
+    make_dashboard_json_self(
+        json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":2,\"timed_out_count\":1,"
+        "\"node_count\":3}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready despite degrade level 2");
+    usleep(20000);
+    make_dashboard_json_self(
+        json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":3}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "not ready after degrade cleared");
+    monitor_server_destroy(ms);
+
+    /* env 尾随垃圾不照收：5abc 回默认 15，-10s 帧仍可接受 */
+    setenv("FLOWMOND_DASHBOARD_STALE_SEC", "5abc", 1);
+    ms = monitor_server_create(bus, NULL, 18995, NULL);
+    ASSERT(ms != NULL, "monitor create failed (env)");
+    make_dashboard_json(json, sizeof(json), -10.0);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 1,
+           "env '5abc' was taken as 5 (frame rejected)");
+    monitor_server_destroy(ms);
+    unsetenv("FLOWMOND_DASHBOARD_STALE_SEC");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑦ R2 负例：remote ts=0 旧包 / 同源旧包回放 / 死槽回收。 */
+static void test_monitor_r2_remote_negative(void) {
+    TEST("monitor R2: remote legacy/replay/dead-slot reclaim");
+    MessageBus* bus = message_bus_create("t_monitor_r2_remote");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18996, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    StatsPacket pkt;
+    MonitorFreshnessStats st;
+    uint32_t topics = 0;
+    uint64_t pub = 0;
+
+    memset(&pkt, 0, sizeof(pkt));
+    snprintf(pkt.source_name, sizeof(pkt.source_name), "proc_a");
+    pkt.topic_count = 1;
+    snprintf(pkt.topics[0].topic, sizeof(pkt.topics[0].topic), "t/a");
+    pkt.topics[0].publish_count = 5;
+    pkt.producer_timestamp_sec = 0;  /* 无时间戳旧包 */
+    monitor_server_inject_remote_stats(ms, &pkt);
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(topics == 0 && pub == 0, "legacy ts=0 packet accepted");
+
+    pkt.producer_timestamp_sec =
+        (uint32_t)(clock_now_realtime_us() / 1000000ULL);
+    monitor_server_inject_remote_stats(ms, &pkt);
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(topics == 1 && pub == 5, "fresh remote pkt lost topics=%u pub=%lu",
+           topics, (unsigned long)pub);
+
+    /* 同源旧包回放（仍在 stale 窗内）不得盖新计数 */
+    pkt.producer_timestamp_sec -= 5;
+    pkt.topics[0].publish_count = 999;
+    monitor_server_inject_remote_stats(ms, &pkt);
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(pub == 5, "replayed old packet overwrote counts pub=%lu",
+           (unsigned long)pub);
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.remote_rejected >= 2, "remote rejects=%lu",
+           (unsigned long)st.remote_rejected);
+    monitor_server_destroy(ms);
+
+    /* 死槽回收：8 源占满过期后，新源注入时扫描回收，不靠读触发 */
+    setenv("FLOWMOND_REMOTE_STATS_STALE_SEC", "1", 1);
+    ms = monitor_server_create(bus, NULL, 18997, NULL);
+    ASSERT(ms != NULL, "monitor create failed (slots)");
+    for (int i = 0; i < 8; i++) {
+        memset(&pkt, 0, sizeof(pkt));
+        snprintf(pkt.source_name, sizeof(pkt.source_name), "dead_%d", i);
+        pkt.topic_count = 1;
+        snprintf(pkt.topics[0].topic, sizeof(pkt.topics[0].topic), "t/d");
+        pkt.topics[0].publish_count = 1;
+        pkt.producer_timestamp_sec =
+            (uint32_t)(clock_now_realtime_us() / 1000000ULL);
+        monitor_server_inject_remote_stats(ms, &pkt);
+    }
+    usleep(1200000);  /* 8 源全死，无人读 summary */
+    memset(&pkt, 0, sizeof(pkt));
+    snprintf(pkt.source_name, sizeof(pkt.source_name), "new_proc");
+    pkt.topic_count = 1;
+    snprintf(pkt.topics[0].topic, sizeof(pkt.topics[0].topic), "t/new");
+    pkt.topics[0].publish_count = 7;
+    pkt.producer_timestamp_sec =
+        (uint32_t)(clock_now_realtime_us() / 1000000ULL);
+    monitor_server_inject_remote_stats(ms, &pkt);
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(topics == 1 && pub == 7,
+           "new source blocked by dead slots topics=%u pub=%lu",
+           topics, (unsigned long)pub);
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.remote_expired >= 8, "dead slots not expired on inject: %lu",
+           (unsigned long)st.remote_expired);
+    monitor_server_destroy(ms);
+    unsetenv("FLOWMOND_REMOTE_STATS_STALE_SEC");
+    message_bus_destroy(bus);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* main                                                        */
 /* ══════════════════════════════════════════════════════════ */
@@ -1280,6 +1453,8 @@ int main(void) {
     test_monitor_freshness_wall_clock();
     test_monitor_inject_schema_and_producer_ts();
     test_monitor_readiness_flip_and_remote_expiry();
+    test_monitor_r2_dashboard_negative();
+    test_monitor_r2_remote_negative();
 
     printf("\n╔════════════════════════════════╗\n");
     printf("║  Tests: %3d passed, %3d failed  ║\n", g_passed, g_failed);

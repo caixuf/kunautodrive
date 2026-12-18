@@ -146,6 +146,34 @@ def _get_status(port: int, path: str) -> tuple[int, dict]:
     return status, json.loads(body)
 
 
+def _raw_status_line(port: int, req: bytes,
+                     timeout: float = 15.0) -> tuple[int, dict]:
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(req)
+        sock.settimeout(timeout)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            piece = sock.recv(4096)
+            if not piece:
+                break
+            buf += piece
+        header, _, body = buf.partition(b"\r\n\r\n")
+        status = int(header.split(b" ", 2)[1])
+        declared = -1
+        for line in header.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                declared = int(line.split(b":", 1)[1])
+        while declared >= 0 and len(body) < declared:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            body += piece
+    try:
+        return status, json.loads(body)
+    except Exception:  # noqa: BLE001
+        return status, {}
+
+
 def _get_big_while_stalled(port: int, path: str) -> tuple[int, int, float]:
     """停读若干秒再收完整响应 —— 逼出服务端的 partial write。
 
@@ -354,13 +382,20 @@ def _check_large_snapshot_no_truncation(port: int, topo_file: Path, failures: li
 
 
 def _wait_ready(port: int, timeout: float = 20.0) -> bool:
+    # 走 /api/health/live：token/非 loopback 实例数据面要 token，
+    # live 探针免 token 恒 200，是统一的判活口径。
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            _get(port, "/api/topology", timeout=2.0)
-            return True
+            code, _ = _raw_status_line(
+                port, b"GET /api/health/live HTTP/1.1\r\n"
+                      b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                timeout=2.0)
+            if code == 200:
+                return True
         except Exception:
-            time.sleep(0.25)
+            pass
+        time.sleep(0.25)
     return False
 
 
@@ -433,6 +468,48 @@ def main() -> int:
             if b" 403 " not in resp.split(b"\r\n", 1)[0]:
                 failures.append(f"跨站 Origin 控制 POST 未被 403: {resp[:80]!r}")
 
+            # 0.6) ⑦ R2 防线负例：Host allowlist（DNS rebinding）、
+            # exec 类 GET 跨站触发、fps=0 不假健康、阈值暴露。
+            for evil_path in ("/api/health", "/api/debug/nodes"):
+                code, _ = _raw_status_line(
+                    port, f"GET {evil_path} HTTP/1.1\r\n"
+                          f"Host: evil.example\r\nConnection: close\r\n\r\n"
+                          .encode())
+                if code != 403:
+                    failures.append(f"evil Host GET {evil_path} 未被 403: {code}")
+            code, _ = _raw_status_line(
+                port, b"GET /api/training/status HTTP/1.1\r\n"
+                      b"Host: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\n"
+                      b"Connection: close\r\n\r\n")
+            if code != 403:
+                failures.append(f"跨站 exec GET training/status 未被 403: {code}")
+            code, _ = _raw_status_line(
+                port, b"GET /api/ops/status HTTP/1.1\r\n"
+                      b"Host: 127.0.0.1\r\nOrigin: https://evil.example\r\n"
+                      b"Connection: close\r\n\r\n")
+            if code != 403:
+                failures.append(f"跨站 Origin exec GET ops/status 未被 403: {code}")
+            code, vis = _raw_status_line(
+                port, b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      b"Content-Type: application/json\r\n"
+                      b"Content-Length: 9\r\nConnection: close\r\n\r\n"
+                      b'{"fps":0}')
+            if code != 200 or vis.get("healthy") is not False:
+                failures.append(f"fps=0 应 200 且 healthy=false: {code} {vis}")
+            code, vis = _raw_status_line(
+                port, b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      b"Content-Type: application/json\r\n"
+                      b"Content-Length: 10\r\nConnection: close\r\n\r\n"
+                      b'{"fps":60}')
+            if code != 200 or vis.get("healthy") is not True:
+                failures.append(f"fps=60 应 healthy=true: {code} {vis}")
+            if health.get("thresholds", {}).get("dashboard_stale_sec") != 15:
+                failures.append(f"/api/health 未暴露生效阈值: {health}")
+            if health.get("control_auth") != "loopback-only":
+                failures.append(f"/api/health control_auth 异常: {health}")
+            if "degrade_level" not in health or "dashboard_ready" not in health:
+                failures.append(f"/api/health 缺 degrade/dashboard_ready: {health}")
+
             # 1) 报告现象的那个端点 + 同类端点：长度自洽 + 合法 JSON + 不得替毒负载背书
             for path in ("/api/topology", "/api/topics"):
                 declared, body = _get(port, path)
@@ -473,13 +550,96 @@ def main() -> int:
             # 5) >128KB 大快照经文件桥接注入：/api/topology、/api/topics、/api/stream 不截断
             _check_large_snapshot_no_truncation(port, topo_file, failures)
 
-            # 6) 新鲜快照注入后 readiness 翻转为 ready
+            # 6) 新鲜快照注入后 readiness 翻转为 ready。status=ok
+            # 还要求 IPC 未降级（陈旧段场景 ipc_degraded=true 时
+            # status=degraded 是如实报告，不与 readiness 混同）。
             code, health = _get_status(port, "/api/health")
-            if health.get("readiness") != "ready" or health.get("status") != "ok":
+            if health.get("readiness") != "ready" or \
+                    health.get("dashboard_ready") is not True:
                 failures.append(f"新鲜快照后 /api/health 未 ready: {health}")
+            if health.get("ipc_degraded") is False and \
+                    health.get("status") != "ok":
+                failures.append(f"ready 且 IPC 正常但 status 非 ok: {health}")
             code, _ = _get_status(port, "/api/health/ready")
             if code != 200:
                 failures.append(f"/api/health/ready ready 后应 200，实得 {code}")
+
+            # 7) ⑦ R2 token 面：非 loopback bind + token 时数据面/
+            # exec/控制面都要 token，live 探针除外；超长 token
+            # fail-closed 不静默截断。
+            for label, extra_env, checks in (
+                ("token", {"FLOWMOND_BIND_ADDR": "0.0.0.0",
+                           "FLOWMOND_CONTROL_TOKEN": "r2-secret"}, "token"),
+                ("long-token", {"FLOWMOND_CONTROL_TOKEN": "x" * 200}, "long"),
+            ):
+                port2 = _free_port()
+                env2 = _env_without_ld_library_path(topo_file)
+                env2.update(extra_env)
+                proc2 = subprocess.Popen(
+                    [str(FLOWMOND), "--port", str(port2),
+                     "--html-path", str(html_path)],
+                    cwd=str(ROOT), env=env2,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    if not _wait_ready(port2):
+                        failures.append(f"{label}: flowmond 起不来")
+                        continue
+                    if checks == "token":
+                        code, _ = _raw_status_line(
+                            port2, b"GET /api/health HTTP/1.1\r\n"
+                                   b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                        if code != 403:
+                            failures.append(
+                                f"非 loopback 无 token 数据面未 403: {code}")
+                        code, _ = _raw_status_line(
+                            port2, b"GET /api/health HTTP/1.1\r\n"
+                                   b"Host: 127.0.0.1\r\n"
+                                   b"X-Flowmond-Token: r2-secret\r\n"
+                                   b"Connection: close\r\n\r\n")
+                        if code != 200:
+                            failures.append(f"带 token 数据面应 200: {code}")
+                        code, _ = _raw_status_line(
+                            port2, b"GET /api/health/live HTTP/1.1\r\n"
+                                   b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                        if code != 200:
+                            failures.append(f"live 探针应免 token 200: {code}")
+                        code, _ = _raw_status_line(
+                            port2, b"GET /api/training/status HTTP/1.1\r\n"
+                                   b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                        if code != 403:
+                            failures.append(f"无 token exec GET 未 403: {code}")
+                        code, _ = _raw_status_line(
+                            port2, b"GET /api/training/status HTTP/1.1\r\n"
+                                   b"Host: 127.0.0.1\r\n"
+                                   b"X-Flowmond-Token: r2-secret\r\n"
+                                   b"Connection: close\r\n\r\n",
+                            timeout=30.0)
+                        if code == 403:
+                            failures.append("带 token exec GET 仍被 403")
+                    else:
+                        code, health2 = _raw_status_line(
+                            port2, b"GET /api/health HTTP/1.1\r\n"
+                                   b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                        if health2.get("control_auth") != "invalid-token-config":
+                            failures.append(
+                                f"超长 token 未显式 invalid: {health2}")
+                        code, _ = _raw_status_line(
+                            port2, b"POST /api/vis/health HTTP/1.1\r\n"
+                                   b"Host: 127.0.0.1\r\n"
+                                   b"X-Flowmond-Token: " + b"x" * 127 + b"\r\n"
+                                   b"Content-Type: application/json\r\n"
+                                   b"Content-Length: 10\r\n"
+                                   b"Connection: close\r\n\r\n"
+                                   b'{"fps":60}')
+                        if code != 403:
+                            failures.append(
+                                f"超长 token 截断前缀不应放行: {code}")
+                finally:
+                    proc2.terminate()
+                    try:
+                        proc2.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc2.kill()
         finally:
             proc.terminate()
             try:

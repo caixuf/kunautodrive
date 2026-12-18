@@ -94,9 +94,15 @@ void monitor_server_get_freshness_stats(MonitorServer* ms,
                                         MonitorFreshnessStats* out);
 
 /**
- * Readiness 判定（与 liveness 分开）：dashboard 快照生产时刻
- * 年龄 <= MONITOR_DASHBOARD_STALE_SEC 才 ready。pipeline 停
- * 发后翻转为 not ready；进程本身活着不等于 ready。
+ * Readiness 判定（与 liveness 分开）：dashboard 快照新鲜
+ * （生产时刻年龄 <= 生效 stale 阈值）且快照自报的节点健康
+ * 无降级（metrics.degrade.level==0 且 timed_out_count==0；
+ * 快照未带 degrade 时该项未知、只按新鲜度判，health 面以
+ * degrade_level=-1 明示未知）。monitor_node 活着持续发帧但
+ * 节点全死/降级时 not ready——ready 证明的是「数据新鲜且
+ * 节点健康」，不只是生产者活着。ipc_degraded 单独暴露、
+ * 拉低 status，但不单独否决 readiness（文件桥新鲜数据时
+ * IPC 降级是链路问题而非数据问题）。
  * @param dashboard_age_sec 可空，写出当前 dashboard 年龄
  *                           （从未收到写大值）
  * @return true=ready
