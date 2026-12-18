@@ -318,3 +318,104 @@ class TestGateHashBindingR2(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOtaAckR3(unittest.TestCase):
+    def _wait(self, status_dict, seq, expect, sha=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp) / "status.json"
+            status.write_text(json.dumps(status_dict), encoding="utf-8")
+            with mock.patch.object(modelctl, "OTA_STATUS_FILE", status):
+                return modelctl._ota_wait_ack(seq, 1.0, expect,
+                                              expect_sha256=sha)
+
+    def test_ack_prefix_v10_not_v1(self):
+        """R3 H2: activated:v10 不得冒充 activated:v1（亲跑实锤形态）。"""
+        sha = "e" * 64
+        rc = self._wait({
+            "last_cmd_token": "tok-r3", "last_result": "activated:v10",
+            "last_error": "", "current_id": "v10",
+            "current_sha256": sha,
+        }, "tok-r3", "activated:v1", sha)
+        self.assertEqual(rc, 1)
+
+    def test_ack_current_id_mismatch_rejected(self):
+        sha = "e" * 64
+        rc = self._wait({
+            "last_cmd_token": "tok-r3", "last_result": "activated:v1",
+            "last_error": "", "current_id": "v10",
+            "current_sha256": sha,
+        }, "tok-r3", "activated:v1", sha)
+        self.assertEqual(rc, 1)
+
+    def test_ack_busy_rejected_immediate(self):
+        rc = self._wait({
+            "last_cmd_token": "tok-first",
+            "last_result": "pending_reload:v1", "last_error": "",
+            "last_rejected_token": "tok-second",
+            "last_rejected_result": "busy:pending_reload:v1",
+        }, "tok-second", "activated:v2")
+        self.assertEqual(rc, 1)
+
+    def test_ack_rollback_current_id_checked(self):
+        bad = self._wait({
+            "last_cmd_token": "tok-rb", "last_result": "rollback:v0",
+            "last_error": "", "current_id": "v9",
+        }, "tok-rb", "rollback:")
+        self.assertEqual(bad, 1)
+        good = self._wait({
+            "last_cmd_token": "tok-rb", "last_result": "rollback:v0",
+            "last_error": "", "current_id": "v0",
+        }, "tok-rb", "rollback:")
+        self.assertEqual(good, 0)
+
+    def test_promote_onnx_pair_main_failure_restores_data(self):
+        """R3: .onnx.data 已拷、主文件拷贝失败 → 恢复旧 .data 配对。"""
+        import argparse
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            art = work / "models" / "onnx_v001"
+            art.mkdir(parents=True)
+            (art / "model.onnx").write_bytes(b"onnx-new")
+            (art / "model.onnx.data").write_bytes(b"weights-new")
+            (art / "manifest.json").write_text(json.dumps({
+                "backend": "onnx", "model_path": "model.onnx",
+            }), encoding="utf-8")
+            (art / "shadow_eval.json").write_text(json.dumps({
+                "schema": "flowengine.shadow_eval.v1",
+                "created_unix_ms": int(_time.time() * 1000),
+                "evaluator_result": "PASS", "shadow_speed_mae": 0.1,
+                "shadow_n": 100, "shadow_steer_mae": 0.01,
+                "model_sha256": hashlib.sha256(b"onnx-new").hexdigest(),
+                "model_data_sha256":
+                    hashlib.sha256(b"weights-new").hexdigest(),
+            }), encoding="utf-8")
+            (art / "closed_loop_eval.json").write_text(json.dumps({
+                "created_unix_ms": int(_time.time() * 1000),
+                "evaluator_result": "PASS",
+                "model_sha256": hashlib.sha256(b"onnx-new").hexdigest(),
+                "scenarios": {
+                    n: {"result": "PASS"}
+                    for n in modelctl.PROMOTE_CLOSED_LOOP_SCENARIOS},
+            }), encoding="utf-8")
+            runtime = work / "runtime" / "model.onnx"
+            runtime.parent.mkdir(parents=True)
+            runtime.write_bytes(b"onnx-old")
+            data_dest = runtime.with_suffix(".onnx.data")
+            data_dest.write_bytes(b"weights-old")
+            real_copy = modelctl.atomic_copy_verified
+
+            def flaky_copy(src, dst, sha):
+                if Path(dst) == runtime:
+                    raise OSError("simulated main copy failure")
+                return real_copy(src, dst, sha)
+            args = argparse.Namespace(
+                artifact=str(art), runtime_model=str(runtime),
+                force=False, json=False)
+            with mock.patch.object(modelctl, "atomic_copy_verified",
+                                   flaky_copy):
+                rc = modelctl.cmd_promote(args)
+            self.assertEqual(rc, 1)
+            self.assertEqual(runtime.read_bytes(), b"onnx-old")
+            self.assertEqual(data_dest.read_bytes(), b"weights-old")

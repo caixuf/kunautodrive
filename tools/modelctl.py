@@ -345,25 +345,51 @@ def cmd_promote(args: argparse.Namespace) -> int:
             pass
         source_sha256 = shadow.get("model_sha256") or source_sha256_before
         data_sha256 = shadow.get("model_data_sha256") or data_sha256_before
-    try:
-        atomic_copy_verified(source, runtime_model, source_sha256)
-    except (OSError, ValueError) as e:
-        print(f"error: promote copy failed: {e}", file=sys.stderr)
-        return 1
     # ONNX 外置权重：torch.onnx.export 可能把权重写 model.onnx.data
     #（实测 23→64→32 模型 14KB 权重外置）。不拷则 runtime 加载报
     # "External data path does not exist"。文件名保持 .onnx.data 后缀。
-    if data_src is not None and data_src.exists():
-        if True:
-            try:
-                atomic_copy_verified(
-                    data_src, runtime_model.with_suffix(".onnx.data"),
-                    data_sha256)
-            except (OSError, ValueError) as e:
-                print(f"error: promote .onnx.data copy failed: {e}",
-                      file=sys.stderr)
-                return 1
-            print(f"promoted {data_src} -> {runtime_model.with_suffix('.onnx.data')}")
+    # 双文件非原子收口（⑯ R3）：先双验源哈希（任一不符 dest 全不动），
+    # 再拷 .data（旧 .data 先备份），最后拷主文件为提交点；主文件失败
+    # 恢复旧 .data，绝不留「新主文件+旧权重」或反之的混搭静默成功。
+    data_dest = runtime_model.with_suffix(".onnx.data")
+    has_data = data_src is not None and data_src.exists()
+    if has_data:
+        if not data_sha256 or sha256_file(data_src) != data_sha256:
+            print("error: promote .onnx.data hash mismatch; "
+                  "runtime untouched", file=sys.stderr)
+            return 1
+    if sha256_file(source) != source_sha256:
+        print("error: promote model hash mismatch; runtime untouched",
+              file=sys.stderr)
+        return 1
+    data_backup = None
+    if has_data and data_dest.exists():
+        data_backup = data_dest.with_suffix(".onnx.data.bak")
+        shutil.copyfile(data_dest, data_backup)
+    try:
+        if has_data:
+            atomic_copy_verified(data_src, data_dest, data_sha256)
+        atomic_copy_verified(source, runtime_model, source_sha256)
+    except (OSError, ValueError) as e:
+        # 主文件未提交：恢复旧 .data（或删除新 .data），保持旧配对
+        try:
+            if has_data:
+                if data_backup is not None and data_backup.exists():
+                    os.replace(data_backup, data_dest)
+                elif data_dest.exists():
+                    data_dest.unlink()
+        except OSError as restore_err:
+            print(f"error: promote failed AND .onnx.data restore "
+                  f"failed: {restore_err}; runtime pair may be mixed, "
+                  f"manual check required", file=sys.stderr)
+            return 1
+        print(f"error: promote copy failed: {e}; runtime pair unchanged",
+              file=sys.stderr)
+        return 1
+    if data_backup is not None:
+        data_backup.unlink(missing_ok=True)
+    if has_data:
+        print(f"promoted {data_src} -> {data_dest}")
     print(f"promoted {source} -> {runtime_model} sha256={source_sha256}")
     return 0
 
@@ -814,11 +840,16 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
                   expect_sha256: str | None = None) -> int:
     """等 model_ota_node 在 status 文件确认本 token 的执行结果。
 
-    成功须同时：last_cmd_token==seq、last_result 以 expect_prefix 开头、
-    last_error 为空、（给定时期望）current_sha256 一致。pending* 继续
-    等（事务/inference 确认中）；failed/reload_failed/reload_unconfirmed
-    立即失败。同 id 旧 activated 残留 + last_error 非空不得假成功
-    （⑯ R2 H2）。节点报错/超时返回 1，不假成功。"""
+    成功须同时：last_cmd_token==seq、last_result 与期望**精确相等**
+    （expect_prefix 带 id 时；activated:v10 不得冒充 activated:v1，
+    ⑯ R3 H2 亲跑实锤）、current_id 与期望 id 一致（ab_test 除外）、
+    last_error 为空、（给定时期望）current_sha256 一致。expect 无 id
+    （rollback:）时要求 result 形如 rollback:<id> 且 current_id==<id>。
+    pending* 继续等；failed/reload_failed/reload_unconfirmed 立即失败
+    ——后两者语义为「已提交未确认」：registry/runtime 已是新模型、
+    inference 未证换模型，rc=1 不是「没变更」（⑯ R3 定案）。
+    pending 期间被 BUSY 拒绝的命令按 last_rejected_token 立即 rc=1。
+    节点报错/超时返回 1，不假成功。"""
     deadline = time.time() + timeout_s
     last_seen = None
     while time.time() < deadline:
@@ -828,6 +859,12 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
             status = None
         if isinstance(status, dict):
             last_seen = status
+            if str(status.get("last_rejected_token", "")) == str(seq):
+                print(f"error: OTA command rejected BUSY: "
+                      f"{status.get('last_rejected_result')!r} "
+                      f"(another activation awaiting inference ack; "
+                      f"retry after it confirms)", file=sys.stderr)
+                return 1
             token = status.get("last_cmd_token")
             if token is None:  # 旧节点回退数字 seq 字符串比对
                 token = str(status.get("last_cmd_seq", ""))
@@ -836,7 +873,21 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
                 if result.startswith("pending"):
                     time.sleep(0.1)
                     continue
-                if (result.startswith(expect_prefix)
+                expect_id = expect_prefix.split(":", 1)[1] \
+                    if ":" in expect_prefix else ""
+                if expect_id:
+                    result_ok = result == expect_prefix
+                    # ab_test:on/off 的后缀不是版本 id，不查 current_id
+                    id_ok = (expect_prefix.startswith("ab_test:")
+                             or status.get("current_id") == expect_id)
+                else:
+                    # rollback: —— result 须 rollback:<id> 且 current 对账
+                    suffix = result[len(expect_prefix):] \
+                        if result.startswith(expect_prefix) else ""
+                    result_ok = bool(suffix)
+                    id_ok = bool(suffix) and \
+                        status.get("current_id") == suffix
+                if (result_ok and id_ok
                         and not status.get("last_error")
                         and (expect_sha256 is None
                              or status.get("current_sha256") == expect_sha256)):
@@ -847,8 +898,19 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
                 print(f"error: OTA command failed: "
                       f"last_result={result!r} "
                       f"last_error={status.get('last_error')!r} "
+                      f"current_id={status.get('current_id')!r} "
                       f"current_sha256={status.get('current_sha256')!r}",
                       file=sys.stderr)
+                if result.startswith(("reload_failed:",
+                                      "reload_unconfirmed:")):
+                    print("note: activation COMMITTED but inference "
+                          "unconfirmed — registry/runtime already hold "
+                          "the new model, inference may still run the "
+                          "previous one, node health is degraded. "
+                          "Retry push/rollback to re-confirm, or "
+                          "restart inference on runtime. rc=1 does "
+                          "NOT mean 'nothing changed'.",
+                          file=sys.stderr)
                 return 1
         time.sleep(0.1)
     print(f"error: OTA ack timeout after {timeout_s:.0f}s (seq={seq}); "
@@ -866,7 +928,7 @@ def _ota_dispatch(payload: dict, args: argparse.Namespace,
               "check `modelctl ota status` for last_result/last_error",
               file=sys.stderr)
         return 0
-    return _ota_wait_ack(seq, float(getattr(args, "wait_timeout", 10.0)),
+    return _ota_wait_ack(seq, float(getattr(args, "wait_timeout", 35.0)),
                          expect_prefix, expect_sha256)
 
 
@@ -958,7 +1020,8 @@ def cmd_ota_ab_test(args: argparse.Namespace) -> int:
         if not mb.exists():
             raise SystemExit(f"error: model_b file not found: {mb}")
         payload["model_b_path"] = str(mb.resolve())
-    return _ota_dispatch(payload, args, "ab_test:")
+    return _ota_dispatch(payload, args,
+                         f"ab_test:{'on' if enable else 'off'}")
 
 
 def cmd_ota_status(args: argparse.Namespace) -> int:
@@ -1048,14 +1111,15 @@ def main() -> int:
                           help="Skip promote gate (manual override, prints every bypassed reason)")
     ota_push.add_argument("--no-wait", action="store_true",
                           help="queue only, do not wait for node ack (UNCONFIRMED)")
-    ota_push.add_argument("--wait-timeout", type=float, default=10.0,
-                          help="seconds to wait for node ack (default 10)")
+    ota_push.add_argument("--wait-timeout", type=float, default=35.0,
+                          help="seconds to wait for node ack (default 35, "
+                               "covers node 30s reload-confirm deadline)")
     ota_push.set_defaults(func=cmd_ota_push)
 
     ota_rollback = ota_cmds.add_parser("rollback", help="Rollback to the previous model version")
     ota_rollback.add_argument("--no-wait", action="store_true",
                               help="queue only, do not wait for node ack (UNCONFIRMED)")
-    ota_rollback.add_argument("--wait-timeout", type=float, default=10.0)
+    ota_rollback.add_argument("--wait-timeout", type=float, default=35.0)
     ota_rollback.set_defaults(func=cmd_ota_rollback)
 
     ota_ab = ota_cmds.add_parser("ab-test", help="Enable or disable A-B model comparison")

@@ -108,6 +108,7 @@ struct InferenceContext {
      * model_ota/reload_ack，model_ota 对账才报 activated（⑯ R2） */
     char pending_reload_id[64]{};
     char pending_reload_sha256[65]{};
+    char pending_reload_nonce[64]{};  /* ack 须回带（⑯ R3） */
 
     /* v1 特征: 最新 ego 状态（来自 fusion/localization） */
     double ego_x{0}, ego_y{0}, ego_v{0}, ego_heading{0}, ego_yaw_rate{0};
@@ -352,6 +353,11 @@ static void on_control_cmd(const Message* msg, void* user_data) {
  * 收到 "reload" 信号时，设置 reload_flag；inference 协程在下一个周期
  * 检测到 flag 后加锁重载模型（保证推理线程内原子更新）。
  */
+static void publish_reload_ack(Transport* transport, const char* id,
+                               const char* sha256, const char* nonce,
+                               bool ok, const char* reason,
+                               int reload_count);
+
 static void on_model_ota_active(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
@@ -359,23 +365,50 @@ static void on_model_ota_active(const Message* msg, void* user_data) {
     if (root) {
         cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "reload");
         if (cJSON_IsBool(j) && cJSON_IsTrue(j)) {
-            pthread_mutex_lock(&g.model_mutex);
-            g.pending_reload_id[0] = '\0';
-            g.pending_reload_sha256[0] = '\0';
+            char new_id[64] = {0}, new_sha[65] = {0}, new_nonce[64] = {0};
             cJSON* jid = cJSON_GetObjectItemCaseSensitive(root, "id");
             if (cJSON_IsString(jid) && jid->valuestring) {
-                strncpy(g.pending_reload_id, jid->valuestring,
-                        sizeof(g.pending_reload_id) - 1);
-                g.pending_reload_id[sizeof(g.pending_reload_id) - 1] = '\0';
+                strncpy(new_id, jid->valuestring, sizeof(new_id) - 1);
             }
             cJSON* jsha = cJSON_GetObjectItemCaseSensitive(root, "sha256");
             if (cJSON_IsString(jsha) && jsha->valuestring) {
-                strncpy(g.pending_reload_sha256, jsha->valuestring,
+                strncpy(new_sha, jsha->valuestring, sizeof(new_sha) - 1);
+            }
+            cJSON* jnonce = cJSON_GetObjectItemCaseSensitive(root, "nonce");
+            if (cJSON_IsString(jnonce) && jnonce->valuestring) {
+                strncpy(new_nonce, jnonce->valuestring,
+                        sizeof(new_nonce) - 1);
+            }
+            pthread_mutex_lock(&g.model_mutex);
+            /* 单槽忙碌拒绝（⑯ R3）：上一条 reload 尚未被 execute 消费
+             * 时新信号不得覆盖 pending——旧实现第一条永不回 ack。
+             * 同 id+sha+nonce 重发视为同一条，幂等放行。 */
+            int busy = g.reload_flag && g.pending_reload_id[0] &&
+                !(strcmp(new_id, g.pending_reload_id) == 0 &&
+                  strcmp(new_sha, g.pending_reload_sha256) == 0 &&
+                  strcmp(new_nonce, g.pending_reload_nonce) == 0);
+            if (!busy) {
+                strncpy(g.pending_reload_id, new_id,
+                        sizeof(g.pending_reload_id) - 1);
+                g.pending_reload_id[sizeof(g.pending_reload_id) - 1] = '\0';
+                strncpy(g.pending_reload_sha256, new_sha,
                         sizeof(g.pending_reload_sha256) - 1);
                 g.pending_reload_sha256[sizeof(g.pending_reload_sha256) - 1] = '\0';
+                strncpy(g.pending_reload_nonce, new_nonce,
+                        sizeof(g.pending_reload_nonce) - 1);
+                g.pending_reload_nonce[sizeof(g.pending_reload_nonce) - 1] = '\0';
             }
+            int reload_count_snap = g.reload_count;
             pthread_mutex_unlock(&g.model_mutex);
-            g.reload_flag = 1;
+            if (busy) {
+                LOG_WARN("inference",
+                         "OTA reload '%s' rejected BUSY: '%s' pending",
+                         new_id, g.pending_reload_id);
+                publish_reload_ack(g.transport, new_id, new_sha, new_nonce,
+                                   false, "busy", reload_count_snap);
+            } else {
+                g.reload_flag = 1;
+            }
         }
         cJSON_Delete(root);
     }
@@ -385,13 +418,15 @@ static void on_model_ota_active(const Message* msg, void* user_data) {
  * cortex 忽略/维度不支持/加载失败/sha 不符都发 ok=false 带 reason，
  * model_ota 据此置 reload_failed，ack 不再只证 OTA 受理（⑯ R2）。 */
 static void publish_reload_ack(Transport* transport, const char* id,
-                               const char* sha256, bool ok,
-                               const char* reason, int reload_count) {
+                               const char* sha256, const char* nonce,
+                               bool ok, const char* reason,
+                               int reload_count) {
     if (!transport || !id[0]) return;  /* 无 id 的旧信号无从对账 */
     cJSON* root = cJSON_CreateObject();
     if (!root) return;
     cJSON_AddStringToObject(root, "id", id);
     cJSON_AddStringToObject(root, "sha256", sha256);
+    cJSON_AddStringToObject(root, "nonce", nonce ? nonce : "");
     cJSON_AddBoolToObject(root, "ok", ok);
     cJSON_AddStringToObject(root, "reason", reason);
     cJSON_AddNumberToObject(root, "reload_count", reload_count);
@@ -1103,14 +1138,22 @@ protected:
 
             /* OTA 热重载: 检测 model_ota_node 发来的 reload 信号 */
             if (g.reload_flag) {
-                g.reload_flag = 0;
                 pthread_mutex_lock(&g.model_mutex);
+                g.reload_flag = 0;  /* 锁内清：回调 BUSY 判定与拷贝原子 */
+
                 char ack_id[64];
                 char ack_sha[65];
+                char ack_nonce[64];
                 strncpy(ack_id, g.pending_reload_id, sizeof(ack_id) - 1);
                 ack_id[sizeof(ack_id) - 1] = '\0';
                 strncpy(ack_sha, g.pending_reload_sha256, sizeof(ack_sha) - 1);
                 ack_sha[sizeof(ack_sha) - 1] = '\0';
+                strncpy(ack_nonce, g.pending_reload_nonce,
+                        sizeof(ack_nonce) - 1);
+                ack_nonce[sizeof(ack_nonce) - 1] = '\0';
+                g.pending_reload_id[0] = '\0';
+                g.pending_reload_sha256[0] = '\0';
+                g.pending_reload_nonce[0] = '\0';
                 bool ack_ok = false;
                 const char* ack_reason = "load_failed";
                 /* 内容对账：信号带 sha 时，model_path 当前文件必须就是
@@ -1179,8 +1222,8 @@ protected:
                 }
                 int ack_reload_count = g.reload_count;
                 pthread_mutex_unlock(&g.model_mutex);
-                publish_reload_ack(transport_, ack_id, ack_sha, ack_ok,
-                                   ack_reason, ack_reload_count);
+                publish_reload_ack(transport_, ack_id, ack_sha, ack_nonce,
+                                   ack_ok, ack_reason, ack_reload_count);
             }
 
             if (!g.has_fusion) continue;
