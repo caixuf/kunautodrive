@@ -90,6 +90,10 @@ typedef struct {
     int   dropped_nonfinite;      /**< 非有限/量程外被剔除点数 */
     int   clusters_truncated;     /**< 超 MAX_CLUSTERS 被截断簇数（保留点数最大者） */
     int   clusters_dropped_small; /**< 包围盒 <0.2x0.2m 被丢弃簇数 */
+    int   ground_removed;         /**< 本帧被地面去除删掉的点数。帽内极端
+                                   * 阈值（zcut=100/ransac_dist=10）整帧
+                                   * 删光时 nc=0 与确证无障碍同形，靠此
+                                   * 计数显形（结构尾部追加，仓外须重编） */
 } DbscanCluster;
 
 /* ── API ────────────────────────────────────────────────────── */

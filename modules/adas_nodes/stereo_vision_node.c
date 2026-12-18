@@ -468,6 +468,20 @@ static int stereo_vision_init(MessageBus* bus, Transport* transport,
         }
     }
 
+    /* 配置量程门（与 perception/lidar init 同口径）：eps/min_pts
+     * 配错旧实现 init 照常成功、每帧 dbscan_run -1 跳帧，
+     * 节点活着但障碍物永不更新。显式 init 失败。 */
+    if (!isfinite(g.dbscan_eps) || g.dbscan_eps < 1.0e-3 ||
+        g.dbscan_eps > 1000.0 ||
+        g.dbscan_min_pts < 1 || g.dbscan_min_pts > DBSCAN_MAX_POINTS ||
+        !isfinite(g.ground_z_thresh) ||
+        g.ground_z_thresh < -100.0 || g.ground_z_thresh > 100.0) {
+        LOG_ERROR("stereo_vision",
+                  "invalid config eps=%.3f min_pts=%d ground_z=%.3f, abort init",
+                  g.dbscan_eps, g.dbscan_min_pts, g.ground_z_thresh);
+        return -1;
+    }
+
     /* 初始化 DBSCAN */
     dbscan_init(&g.dbscan, (float)g.dbscan_eps, g.dbscan_min_pts);
     g.dbscan.ground_z_thresh = (float)g.ground_z_thresh;

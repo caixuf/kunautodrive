@@ -361,6 +361,18 @@ static int point_usable(const Point3D* p) {
            fabsf(p->z) <= DBSCAN_COORD_MAX;
 }
 
+/* qsort 比较器上下文：dbscan_run 非线程安全契约（同一实例
+ * 单线程调用，labels/clusters 皆实例内工作区），文件级指针
+ * 仅在 qsort 期间有效、随即清 NULL。qsort_r 在 MSVC 不存在，
+ * 不为此分叉平台实现。 */
+static const int* g_sort_counts = NULL;
+static int cand_cmp(const void* a, const void* b) {
+    int ca = *(const int*)a, cb = *(const int*)b;
+    if (g_sort_counts[ca] != g_sort_counts[cb])
+        return (g_sort_counts[ca] < g_sort_counts[cb]) ? 1 : -1;
+    return (ca < cb) ? -1 : (ca > cb) ? 1 : 0;
+}
+
 int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
     if (!db) return -1;
     /* 先清陈旧结果：任何失败/早退都不留上一帧簇冒充本帧 */
@@ -368,6 +380,7 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
     db->dropped_nonfinite = 0;
     db->clusters_truncated = 0;
     db->clusters_dropped_small = 0;
+    db->ground_removed = 0;
 
     if (!points || n_points < 0 || n_points > DBSCAN_MAX_POINTS) return -1;
     if (n_points == 0) return 0;
@@ -407,6 +420,7 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
     if (nf == 0) return 0;
 
     /* ── 第1步: 地面去除 ── */
+    int nf_before_ground = nf;
     if (db->ground_mode == GROUND_REMOVE_RANSAC) {
         float plane[4];
         int n_ground = ransac_fit_ground(points, nf,
@@ -454,6 +468,7 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
         nf = kept;
     }
 
+    db->ground_removed = nf_before_ground - nf;
     if (nf < db->min_pts) return 0;
 
     /* ── 第2步: 网格 + 工作区（全堆分配） ── */
@@ -518,23 +533,28 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
     for (int c = 0; c < cluster_id; c++)
         if (counts[c] >= db->min_pts) eligible++;
 
-    uint8_t* picked = (uint8_t*)calloc((size_t)cluster_id, 1);
-    if (!picked) {
+    /* 选簇回填：候选按点数降序排序一次（O(C log C)），再顺序
+     * 回填——小包围盒簇丢弃后继续取下一簇，直到凑满
+     * MAX_CLUSTERS 或候选耗尽。两代旧实现各错一格：只跑 want
+     * 次时 96 个小簇把名额全空置、有效簇被挤掉返回 0；
+     * while 回填每轮全扫找最大时，20000 个小簇单帧二次方
+     * 扫描 0.4s+（两席亲跑实锤），最坏 32768 小簇秒级停顿
+     * 且消费方时间预算在 dbscan_run 返回后才判定、挡不住。 */
+    int* cand = (int*)malloc((size_t)cluster_id * sizeof(int));
+    if (!cand) {
         free(counts); free(offsets); free(indices);
         return -1;
     }
-    /* 选簇回填：小包围盒簇被丢弃后继续补选下一簇，直到凑满
-     * MAX_CLUSTERS 或候选耗尽。旧实现只跑 want 次，96 个小簇
-     * 可把名额全空置、有效簇被挤掉返回 0（两席亲跑实锤）。 */
+    int n_cand = 0;
+    for (int c = 0; c < cluster_id; c++)
+        if (counts[c] >= db->min_pts) cand[n_cand++] = c;
+    /* 点数降序、同点数簇号升序（确定性序，不依赖 qsort 稳定性） */
+    g_sort_counts = counts;
+    qsort(cand, (size_t)n_cand, sizeof(int), cand_cmp);
+    g_sort_counts = NULL;
     int valid = 0;
-    while (valid < DBSCAN_MAX_CLUSTERS) {
-        int best = -1;
-        for (int c = 0; c < cluster_id; c++) {
-            if (picked[c] || counts[c] < db->min_pts) continue;
-            if (best < 0 || counts[c] > counts[best]) best = c;
-        }
-        if (best < 0) break;
-        picked[best] = 1;
+    for (int i = 0; i < n_cand && valid < DBSCAN_MAX_CLUSTERS; i++) {
+        int best = cand[i];
         ClusterBounds cb;
         fit_bounding_box(&cb, points, indices + offsets[best], counts[best]);
         if (cb.width < 0.2f && cb.length < 0.2f) {
@@ -543,10 +563,10 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
         }
         db->clusters[valid++] = cb;
     }
+    free(cand);
     /* 截断记账：eligible = 交付 + 小簇丢弃 + 截断，三账对平 */
     db->clusters_truncated =
         eligible - valid - db->clusters_dropped_small;
-    free(picked);
     free(counts);
     free(offsets);
     free(indices);

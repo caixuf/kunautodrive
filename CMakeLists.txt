@@ -1090,6 +1090,11 @@ add_executable(test_dbscan_cluster tests/test_dbscan_cluster.c)
 target_link_libraries(test_dbscan_cluster flowengine_core m)
 add_test(NAME dbscan_cluster_tests COMMAND test_dbscan_cluster)
 set_tests_properties(dbscan_cluster_tests PROPERTIES TIMEOUT 10)
+# kalman_tracker 第一刀负例（非法 dt/参数/检测、COASTING 外推、更新失败不确认）
+add_executable(test_kalman_tracker tests/test_kalman_tracker.c)
+target_link_libraries(test_kalman_tracker flowengine_core m)
+add_test(NAME kalman_tracker_tests COMMAND test_kalman_tracker)
+set_tests_properties(kalman_tracker_tests PROPERTIES TIMEOUT 10)
 # D3-2: traffic_density scenario 契约单测
 add_executable(test_traffic_density_scenario tests/test_traffic_density_scenario.c)
 target_link_libraries(test_traffic_density_scenario flowengine_core)

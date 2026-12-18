@@ -207,10 +207,12 @@ protected:
                         ? (double)(now_us - g.gps_ts_us) / 1000.0 : -1.0;
                     loc.lidar_age_ms = g.has_lidar_ts
                         ? (double)(now_us - g.lidar_ts_us) / 1000.0 : -1.0;
-                    if (ekf_->update_count + ekf_->gated_count > 0) {
+                    /* gated_ratio 按本轮（reset 后）分账：累计口径下
+                     * reset 清分母会让历史 gated 制造假 critical */
+                    if (ekf_->updates_since_reset + ekf_->gated_since_reset > 0) {
                         loc.has_gated_ratio = true;
-                        loc.gated_ratio = (double)ekf_->gated_count /
-                                          (double)(ekf_->update_count + ekf_->gated_count);
+                        loc.gated_ratio = (double)ekf_->gated_since_reset /
+                                          (double)(ekf_->updates_since_reset + ekf_->gated_since_reset);
                     }
                     double tr0 = 0.0;
                     for (int i = 0; i < 5; i++) tr0 += ekf_->P[i * 5 + i];
@@ -334,10 +336,10 @@ protected:
                         ? (_now >= g.gps_ts_us ? (double)(_now - g.gps_ts_us) / 1000.0 : 0.0) : -1.0;
                     _loc.lidar_age_ms = g.has_lidar_ts
                         ? (_now >= g.lidar_ts_us ? (double)(_now - g.lidar_ts_us) / 1000.0 : 0.0) : -1.0;
-                    if (ekf_->update_count + ekf_->gated_count > 0) {
+                    if (ekf_->updates_since_reset + ekf_->gated_since_reset > 0) {
                         _loc.has_gated_ratio = true;
-                        _loc.gated_ratio = (double)ekf_->gated_count /
-                                           (double)(ekf_->update_count + ekf_->gated_count);
+                        _loc.gated_ratio = (double)ekf_->gated_since_reset /
+                                           (double)(ekf_->updates_since_reset + ekf_->gated_since_reset);
                     }
                     double _tr = 0.0;
                     for (int i = 0; i < 5; i++) _tr += ekf_->P[i * 5 + i];
@@ -487,7 +489,7 @@ protected:
             g.fused_heading = h; g.fused_yaw_rate = yr;
             g.fused_count++;
 
-            /* 速度 sanity check：EKF 在收敛期（update_count<100）跳过 χ² gating，
+            /* 速度 sanity check：EKF 在收敛期（updates_since_reset<100）跳过 χ² gating，
              * 异常 GPS 速度观测会直接注入状态向量导致速度尖峰（实测 spd=71.7，
              * 实际速度仅 2-3 m/s）。下游 control 收到尖峰后触发 ROAD_GUARD 刹车。
              * 限幅到合理范围 [0, 50] m/s（180 km/h，远超场景限速 22 m/s）。 */
@@ -565,10 +567,10 @@ protected:
 
                 /* 滤波器健康度：gated_count 是 EKF 早已算好却从未发布的诊断量
                  * （源码注释自己写了"fusion_node 应把它发布出去"）。 */
-                if (ekf_->update_count + ekf_->gated_count > 0) {
+                if (ekf_->updates_since_reset + ekf_->gated_since_reset > 0) {
                     loc.has_gated_ratio = true;
-                    loc.gated_ratio = (double)ekf_->gated_count /
-                                      (double)(ekf_->update_count + ekf_->gated_count);
+                    loc.gated_ratio = (double)ekf_->gated_since_reset /
+                                      (double)(ekf_->updates_since_reset + ekf_->gated_since_reset);
                 }
                 {
                     double tr = 0.0;

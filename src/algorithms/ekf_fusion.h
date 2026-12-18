@@ -60,7 +60,7 @@ typedef struct {
 
     /* 诊断 */
     int    predict_count;
-    int    update_count;
+    int    update_count;     /* 累计成功更新数（生命周期诊断，reset 不清） */
     double last_innovation;  /* 最后一次更新的新息范数 */
     int    diverged;         /* 协方差是否发散 */
 
@@ -71,6 +71,15 @@ typedef struct {
     int    rejected_count;   /* 累计被入口门拒绝的非法输入数（非有限/量程外
                               * 量测、非法 R/dt/x0/seed、毒化状态下 predict）。
                               * 被拒时状态原样保留、update_count 不增。 */
+    int    updates_since_reset; /* 本轮（init/reset 后）成功更新数：收敛期
+                              * χ² 免检只看它。update_count 是累计诊断、
+                              * reset 不清——旧实现一字段三用（免检+诊断
+                              * +gated_ratio 分母），reset 清零后历史
+                              * gated 使 gated_ratio 假 critical。 */
+    int    gated_since_reset;   /* 本轮被 χ² 拒绝数：gated_ratio 须用
+                              * gated_since_reset/(updates_since_reset+
+                              * gated_since_reset) 分账，gated_count
+                              * 累计值只作生命周期诊断。 */
 } EkfFusion;
 
 /* ── API ────────────────────────────────────────────────────── */

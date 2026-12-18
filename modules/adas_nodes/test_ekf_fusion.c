@@ -274,12 +274,12 @@ static void test_invalid_inputs_fail_closed(void) {
     TEST("Case 5: 坏 seed 不锚定且 diverged",
          ekf.diverged == 1 && ekf.x[0] == 10.0);
     ekf_fusion_reset(&ekf, 1000.0, 2000.0);
-    TEST("Case 5: 好 seed 锚定且清 update_count 恢复免检",
+    TEST("Case 5: 好 seed 锚定且清本轮计数恢复免检、累计不清",
          ekf.diverged == 0 && ekf.x[0] == 1000.0 &&
-         ekf.update_count == 0);
+         ekf.updates_since_reset == 0 && ekf.update_count == 500);
     ekf_fusion_update_lidar(&ekf, 1005.0, 2000.0, NULL);
     TEST("Case 5: reset 后大 innovation 不被 χ² 门拒死",
-         ekf.update_count == 1 && ekf.gated_count == 0);
+         ekf.updates_since_reset == 1 && ekf.gated_since_reset == 0);
 
     /* Joseph 长跑：P 对称、对角非负、状态有限 */
     ekf_fusion_init(&ekf, DT_S, x0);
@@ -299,11 +299,38 @@ static void test_invalid_inputs_fail_closed(void) {
     TEST("Case 5: Joseph 长跑 P 对称/对角非负/有限",
          sym && psd_diag && fin && !ekf.diverged);
 
-    /* 大角度 heading 不死循环且归一化 */
+    /* heading 量级帽：1e12/1e308 整帧拒绝不洗白（旧 fmod 成任意角照常更新） */
     ekf_fusion_init(&ekf, DT_S, x0);
+    int rc_h = ekf.rejected_count;
     ekf_fusion_update_gps(&ekf, 5.0, 1e12, NULL);
-    TEST("Case 5: heading 1e12 归一化有限",
-         isfinite(ekf.x[3]) && fabs(ekf.x[3]) <= M_PI + 1e-9);
+    ekf_fusion_update_gps(&ekf, 5.0, 1e308, NULL);
+    ekf_fusion_update_gps_full(&ekf, 10.0, 20.0, 5.0, 1e308);
+    TEST("Case 5: heading 量级外拒绝且状态保留",
+         ekf.rejected_count == rc_h + 3 &&
+         fabs(ekf.x[3] - 0.1) < 1e-12 && ekf.update_count == 0);
+    double xh[5] = {10.0, 20.0, 5.0, 1e308, 0.0};
+    ekf_fusion_init(&ekf, DT_S, xh);
+    TEST("Case 5: x0 heading 1e308 回退默认且 diverged",
+         ekf.diverged == 1 && ekf.x[3] == 0.0);
+
+    /* predict-only 发散显形：纯 predict 长跑 trace 爆炸置 diverged
+     * （旧实现只 update 查 trace，trace=2.5e14 diverged 仍 0） */
+    ekf_fusion_init(&ekf, DT_S, x0);
+    for (int i = 0; i < 20000 && !ekf.diverged; i++)
+        ekf_fusion_predict(&ekf);
+    TEST("Case 5: predict-only 发散置 diverged", ekf.diverged == 1);
+
+    /* gated_ratio 本轮分账：历史 gated 不在 reset 后制造假 critical */
+    ekf_fusion_init(&ekf, DT_S, x0);
+    ekf.update_count = 105;
+    ekf.gated_count = 5;
+    ekf_fusion_reset(&ekf, 1000.0, 2000.0);
+    ekf_fusion_update_lidar(&ekf, 1000.0, 2000.0, NULL);
+    double ratio_since = (double)ekf.gated_since_reset /
+        (double)(ekf.updates_since_reset + ekf.gated_since_reset);
+    TEST("Case 5: reset 后 gated_ratio 本轮分账不假 critical",
+         ratio_since == 0.0 && ekf.gated_count == 5 &&
+         ekf.update_count == 106);
 
     /* NULL 安全 */
     ekf_fusion_init(NULL, DT_S, x0);

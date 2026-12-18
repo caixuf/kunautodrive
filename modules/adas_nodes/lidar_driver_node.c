@@ -273,11 +273,17 @@ static int lidar_execute(TaskBase* task) {
         /* b. DBSCAN 聚类 */
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
         if (n_clusters < 0) {
-            /* 聚类失败不发确证空帧（旧实现照常 publish count=0） */
+            /* 聚类失败不发确证空帧（旧实现照常 publish count=0）。
+             * 失败分支必须补齐剩余周期睡眠：dry_run 读帧即时
+             * 返回，旧 continue 跳过循环尾定频，坏 eps 配置下
+             * 100% CPU 忙转且 WARN 按帧计数越刷越快（亲核）。 */
             if (g.frames_read % 50 == 1)
                 LOG_WARN("lidar_driver",
                          "DBSCAN failed (eps=%.3f pts=%d) — frame not published",
                          (double)g.dbscan_eps, n);
+            long elapsed_fail = (long)(clock_now_realtime_us()/1000) - t0;
+            long remain_fail = period_ms - elapsed_fail;
+            if (remain_fail > 0) usleep((unsigned long)remain_fail * 1000UL);
             continue;
         }
         if ((g.dbscan.clusters_truncated > 0 ||
@@ -421,6 +427,22 @@ static int lidar_init(MessageBus* bus, Transport* transport,
     if (!g.enabled) {
         LOG_INFO("lidar_driver", "disabled by config (enable=0), will not publish");
         return 0;
+    }
+
+    /* 配置量程门（与 perception init 同口径）：eps/min_pts 配错
+     * 旧实现 init 照常成功、每帧 dbscan_run -1 跳帧不发布，
+     * 节点活着但障碍物永不更新且 health 报绿。显式 init 失败。 */
+    if (!isfinite(g.dbscan_eps) || g.dbscan_eps < 1.0e-3f ||
+        g.dbscan_eps > 1000.0f ||
+        g.dbscan_min_pts < 1 || g.dbscan_min_pts > DBSCAN_MAX_POINTS ||
+        !isfinite(g.ground_z_thresh) ||
+        g.ground_z_thresh < -100.0f || g.ground_z_thresh > 100.0f ||
+        g.scan_hz < 1 || g.scan_hz > 1000) {
+        LOG_ERROR("lidar_driver",
+                  "invalid config eps=%.3f min_pts=%d ground_z=%.3f scan_hz=%d, abort init",
+                  (double)g.dbscan_eps, g.dbscan_min_pts,
+                  (double)g.ground_z_thresh, g.scan_hz);
+        return -1;
     }
 
     /* 初始化 DBSCAN 聚类器 + 同步地面 z 阈值 */

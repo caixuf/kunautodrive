@@ -60,6 +60,9 @@
 #define EKF_YAWRATE_MAX 10.0    /* rad/s */
 #define EKF_DT_MAX      1.0     /* s */
 #define EKF_R_MAX       1.0e12  /* 测量噪声方差上界 */
+#define EKF_HEADING_MAX 1.0e4   /* 航向 rad 量级帽：1e308 的 fmod 结果由
+                                 * 浮点表示误差决定、与真航向无关，物理上
+                                 * 与 NaN 同级不可信，整帧拒绝不洗白 */
 
 static int ekf_state_finite(const EkfFusion* ekf) {
     for (int i = 0; i < 5; i++)
@@ -75,6 +78,20 @@ static double ekf_wrap_angle(double a) {
     double w = fmod(a + M_PI, 2.0 * M_PI);
     if (w < 0.0) w += 2.0 * M_PI;
     return w - M_PI;
+}
+
+/* 状态出域显形：入口门只守量测，predict-only 长跑可把位置
+ * 推到 3e7、协方差 trace 2.5e14 而 diverged 仍 0（两席亲跑），
+ * 下游拿 30000km 坐标当正常定位。predict/update 后同口径查。 */
+static void ekf_check_diverged(EkfFusion* ekf) {
+    if (!ekf_state_finite(ekf)) { ekf->diverged = 1; return; }
+    double trace = 0;
+    for (int i = 0; i < 5; i++) trace += ekf->P[i*5 + i];
+    if (!isfinite(trace) || trace > 1e9 ||
+        fabs(ekf->x[0]) > EKF_POS_MAX || fabs(ekf->x[1]) > EKF_POS_MAX ||
+        fabs(ekf->x[2]) > EKF_VEL_MAX ||
+        fabs(ekf->x[4]) > EKF_YAWRATE_MAX)
+        ekf->diverged = 1;
 }
 
 static void ekf_symmetrize_P(EkfFusion* ekf) {
@@ -286,11 +303,12 @@ static void ekf_update_generic(EkfFusion* ekf,
                           (m == 2) ? CHI2_THRESHOLD_2DOF :
                           (m == 4) ? CHI2_THRESHOLD_4DOF : 5.991;
         /* ── 收敛期免检 ──
-         * update_count < 100（~5s, 20Hz）为初始收敛阶段，跳过 χ² gating。
+         * updates_since_reset < 100（~5s, 20Hz）为初始收敛阶段，跳过 χ² gating。
          * 此时 P 大、innovation 大是正常现象，gating 会阻止滤波器建立正确的
          * 状态估计，导致 EKF 永远无法收敛（见 §7.2.3 的 bug 复盘）。 */
-        if (ekf->update_count >= 100 && md2 > threshold) {
+        if (ekf->updates_since_reset >= 100 && md2 > threshold) {
             ekf->chi2_fail_count++;
+            ekf->gated_since_reset++;
             /* gated_count 与 update_count 分开计：被拒的观测不是一次成功更新。
              * 混在一起会让"所有观测都被拒"在统计上完全不可见 —— 这正是上面
              * 那个维度 bug 能潜伏下来的原因。fusion_node 应把它发布出去。 */
@@ -357,15 +375,11 @@ static void ekf_update_generic(EkfFusion* ekf,
     for (int i = 0; i < m; i++) inno_norm += y[i] * y[i];
     ekf->last_innovation = sqrt(inno_norm);
 
-    /* divergence check */
-    double trace = 0;
-    for (int i = 0; i < 5; i++) trace += ekf->P[i*5 + i];
-    if (trace > 1e9) ekf->diverged = 1;
-
-    if (!ekf_state_finite(ekf)) ekf->diverged = 1;
-    else ekf->x[3] = ekf_wrap_angle(ekf->x[3]);
+    if (ekf_state_finite(ekf)) ekf->x[3] = ekf_wrap_angle(ekf->x[3]);
+    ekf_check_diverged(ekf);
 
     ekf->update_count++;
+    ekf->updates_since_reset++;
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -392,7 +406,7 @@ void ekf_fusion_init(EkfFusion* ekf, double dt, const double x0[EKF_STATE_DIM]) 
         isfinite(x0[0]) && fabs(x0[0]) <= EKF_POS_MAX &&
         isfinite(x0[1]) && fabs(x0[1]) <= EKF_POS_MAX &&
         isfinite(x0[2]) && fabs(x0[2]) <= EKF_VEL_MAX &&
-        isfinite(x0[3]) &&
+        isfinite(x0[3]) && fabs(x0[3]) <= EKF_HEADING_MAX &&
         isfinite(x0[4]) && fabs(x0[4]) <= EKF_YAWRATE_MAX;
     if (x0 && !x0_valid) {
         ekf->diverged = 1;
@@ -496,7 +510,9 @@ void ekf_fusion_predict(EkfFusion* ekf) {
 
     /* 航向归一化到 [-π, π]（fmod，inf/大角度不死循环） */
     if (isfinite(ekf->x[3])) ekf->x[3] = ekf_wrap_angle(ekf->x[3]);
-    if (!ekf_state_finite(ekf)) ekf->diverged = 1;
+    /* predict-only 发散显形：trace 爆炸/状态出域置 diverged，
+     * 与 update 路径同口径（旧实现只 update 查 trace） */
+    ekf_check_diverged(ekf);
 }
 
 void ekf_fusion_update_lidar(EkfFusion* ekf,
@@ -535,7 +551,7 @@ void ekf_fusion_update_gps(EkfFusion* ekf,
                             const double R[4]) {
     if (!ekf) return;
     if (ekf->dt <= 0.0 || !isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
-        !isfinite(z_heading)) {
+        !isfinite(z_heading) || fabs(z_heading) > EKF_HEADING_MAX) {
         ekf->rejected_count++;
         return;
     }
@@ -569,7 +585,7 @@ void ekf_fusion_update_gps_full(EkfFusion* ekf,
     if (ekf->dt <= 0.0 || !isfinite(z_x) || !isfinite(z_y) ||
         fabs(z_x) > EKF_POS_MAX || fabs(z_y) > EKF_POS_MAX ||
         !isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
-        !isfinite(z_heading)) {
+        !isfinite(z_heading) || fabs(z_heading) > EKF_HEADING_MAX) {
         ekf->rejected_count++;
         return;
     }
@@ -640,7 +656,8 @@ void ekf_fusion_reset(EkfFusion* ekf, double seed_x, double seed_y) {
     ekf->x[1] = seed_y;
     ekf->x[2] = (isfinite(saved_v) && saved_v > 0.0 && saved_v < 100.0)
                 ? saved_v : 5.0;
-    ekf->x[3] = isfinite(saved_h) ? ekf_wrap_angle(saved_h) : 0.0;
+    ekf->x[3] = (isfinite(saved_h) && fabs(saved_h) <= EKF_HEADING_MAX)
+                ? ekf_wrap_angle(saved_h) : 0.0;
 
     memset(ekf->P, 0, sizeof(ekf->P));
     ekf->P[0*5 + 0] = INIT_P_POS_VAR;
@@ -650,9 +667,12 @@ void ekf_fusion_reset(EkfFusion* ekf, double seed_x, double seed_y) {
     ekf->P[4*5 + 4] = INIT_P_YR_VAR;
     /* dt 非法时 reset 不清 diverged：病根在配置不在状态 */
     ekf->diverged = (ekf->dt <= 0.0) ? 1 : 0;
-    /* 恢复收敛期免检：旧实现不清 update_count，reset 后 χ² 门
-     * 立即生效，大 innovation 被拒、重锚后仍无法收敛 */
-    ekf->update_count = 0;
+    /* 恢复收敛期免检：只清本轮计数。update_count/gated_count
+     * 累计诊断不清——旧实现清 update_count 恢复免检，却让
+     * fusion gated_ratio 分母随之重置、历史 gated 制造假
+     * critical 窗（reset 本是恢复动作）。 */
+    ekf->updates_since_reset = 0;
+    ekf->gated_since_reset = 0;
     ekf->last_innovation = 0.0;
 
     /* χ² 连续失败计数也一并复位，让滤波器从干净的 slate 重启。
