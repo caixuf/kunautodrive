@@ -23,6 +23,7 @@
 #include "traffic_light.h"
 #include "adas_msgs_gen.h"   /* ObstacleList_deserialize */
 #include "piecewise_jerk_qp.h"
+#include <cmath>  /* std::isfinite（smooth 失败降级判定） */
 #include "planning_speed_smooth.h"
 #include "planning_tl_stop.h"
 #include "road_speed_policy.h"
@@ -3960,10 +3961,34 @@ publish_trajectory:
                     raw_y[i] = py;
                 }
 
-                /* QP 平滑 */
+                /* QP 平滑（⑮第一刀：必须查返回码，失败时 sm_x/sm_y 未写，
+                 * 不得当有效参考线发布。降级口径：原始点全有限则退回原始线
+                 * 并告警；原始点含非有限则本帧不发布参考线。）
+                 * 注：此处仅改调用点查 rc 一处，与⑬规划线协调，勿在此
+                 * 顺手改参考线语义。 */
                 double sm_x[101], sm_y[101];
                 double w_raw = 10.0;  /* 原始点信任度，越大越贴合原始线型 */
-                pjqp_smooth_2d(sm_x, sm_y, raw_x, raw_y, w_raw, n_ref);
+                int smooth_rc = pjqp_smooth_2d(sm_x, sm_y, raw_x, raw_y,
+                                               w_raw, n_ref);
+                if (smooth_rc != PJQP_OK) {
+                    bool raw_finite = true;
+                    for (int i = 0; i < n_ref; i++) {
+                        if (!std::isfinite(raw_x[i]) ||
+                            !std::isfinite(raw_y[i]))
+                            raw_finite = false;
+                    }
+                    LOG_WARN("planning",
+                             "pjqp_smooth_2d failed rc=%d -> %s",
+                             smooth_rc,
+                             raw_finite ? "fallback to raw reference line"
+                                        : "skip reference line publish");
+                    if (raw_finite) {
+                        memcpy(sm_x, raw_x, sizeof(raw_x));
+                        memcpy(sm_y, raw_y, sizeof(raw_y));
+                    } else {
+                        n_ref = 0;  /* 下方填充循环与发布均跳过 */
+                    }
+                }
 
                 /* 填充参考线点，计算 heading 和曲率 */
                 for (int i = 0; i < n_ref; i++) {
@@ -4009,7 +4034,8 @@ publish_trajectory:
                 memcpy(ref_buf, &ref_count, sizeof(ref_count));
                 memcpy(ref_buf + 2, ref_pts, n_ref * sizeof(ReferenceLinePoint));
                 ref_len_bytes = 2 + n_ref * sizeof(ReferenceLinePoint);
-                transport_publish(transport_, TOPIC_PLANNING_REFERENCE_LINE, ref_buf, ref_len_bytes);
+                if (n_ref > 0)
+                    transport_publish(transport_, TOPIC_PLANNING_REFERENCE_LINE, ref_buf, ref_len_bytes);
             }
 
             if (g.plan_count % 25 == 1) {

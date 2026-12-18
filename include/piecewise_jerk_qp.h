@@ -13,8 +13,13 @@
  *   2. Path QP (SL)：min w_l*l² + w_dl*l'² + w_ddl*l''² + w_dddl*l'''²
  *   3. Speed QP (ST)：min w_a*a² + w_j*j² + w_ref*(v−v_ref)²
  *
- * 数值方法：banded LDLᵀ + 投影 Newton active-set
- * 确定性：固定迭代上限，失败有确定返回码
+ * 数值方法：banded LDLᵀ（无约束部分真求解）
+ * 确定性：失败有确定返回码，失败时不写输出
+ *
+ * 现状（2026-12-18 ⑮第一刀）：pjqp_smooth_1d/2d 与带状求解器为真实现；
+ * pjqp_path_solve 未实现，显式返回 PJQP_ERR_NOT_IMPLEMENTED（接口无 ds
+ * 参数、l'/l'' 量纲未定义，补契约前不产假解）；pjqp_speed_solve 无约束
+ * 部分真求解、约束为投影启发式，修正后违反约束显式返回 PJQP_ERR_ITER。
  *
  * 设计约束：
  *   - 零动态分配（求解器在工作空间上操作）
@@ -38,7 +43,9 @@ extern "C" {
 #define PJQP_OK            0   /**< 求解成功 */
 #define PJQP_ERR_N         1   /**< N 超出上限 */
 #define PJQP_ERR_SINGULAR  2   /**< Hessian 奇异（接触边界极多时） */
-#define PJQP_ERR_ITER      3   /**< 迭代次数耗尽 */
+#define PJQP_ERR_ITER      3   /**< 迭代次数耗尽 / 约束修正后仍违反约束 */
+#define PJQP_ERR_INVALID   4   /**< 参数非法：NULL / 权重非正或非有限 / 输入非有限 */
+#define PJQP_ERR_NOT_IMPLEMENTED 5 /**< 未实现（path QP），不产假解 */
 
 /* ── 参考线平滑（无约束版本，只用软惩罚） ────────────────── */
 
@@ -55,7 +62,8 @@ extern "C" {
  * @param x_raw     输入：原始序列 [N]
  * @param w_raw     原始点权重（越大越不光滑）
  * @param N         点数（3 ≤ N ≤ PJQP_MAX_N）
- * @return          0=成功，负数=错误码
+ * @return          PJQP_OK，或 PJQP_ERR_N / PJQP_ERR_INVALID /
+ *                  PJQP_ERR_SINGULAR；失败时 x 不写
  */
 int pjqp_smooth_1d(double* x, const double* x_raw, double w_raw, int N);
 
@@ -68,7 +76,8 @@ int pjqp_smooth_1d(double* x, const double* x_raw, double w_raw, int N);
  * @param y_raw     输入：原始 Y [N]
  * @param w_raw     原始点权重
  * @param N         点数
- * @return          0=成功
+ * @return          PJQP_OK 或具体错误码（透传，不掩盖）；
+ *                  任一维失败两维输出都不写
  */
 int pjqp_smooth_2d(double* x_out, double* y_out,
                     const double* x_raw, const double* y_raw,
@@ -81,15 +90,15 @@ int pjqp_smooth_2d(double* x_out, double* y_out,
  *
  * 矩阵 A ∈ R^{N×N}, 非零对角带 A[i][i], A[i][i±1], A[i][i±2]
  * 存储格式（LAPACK 风格）：L 和 D 压缩在 LD[5][N]
- *   LD[0][i] = main diagonal of D  (D[i])
- *   LD[1][i] = first sub-diagonal of L  (L[i][i-1])
- *   LD[2][i] = second sub-diagonal of L (L[i][i-2])
- *   LD[3][i] = first super-diagonal of L (L[i-1][i]) == LD[1][i-1]
- *   LD[4][i] = second super-diagonal of L (L[i-2][i]) == LD[2][i-1]
+ * 输入：LD[0][i]=A[i][i]，LD[1][i]=A[i][i-1]，LD[2][i]=A[i][i-2]，
+ *       LD[3][*]/LD[4][*] 忽略。
+ * 输出：LD[0][i]=D[i]，LD[1][i]=L[i][i-1]，LD[2][i]=L[i][i-2]，
+ *       LD[3][*]/LD[4][*] 清零（对称带不另存上三角）。
  *
  * @param LD        [inout] 5×N 带状存储，输入 A，输出 LDLᵀ 因子
- * @param N         矩阵维度
- * @return          0=成功，PJQP_ERR_SINGULAR=奇异
+ * @param N         矩阵维度（1..PJQP_MAX_N）
+ * @return          PJQP_OK；非正定（D≤0/非有限）PJQP_ERR_SINGULAR，
+ *                  参数非法 PJQP_ERR_INVALID / PJQP_ERR_N；失败 LD 不写
  */
 int pjqp_banded_ldlt(double LD[5][PJQP_MAX_N], int N);
 
@@ -101,8 +110,9 @@ int pjqp_banded_ldlt(double LD[5][PJQP_MAX_N], int N);
  * @param b         右端项 [N]
  * @param LD        LDLᵀ 因子（来自 pjqp_banded_ldlt）
  * @param N         维度
+ * @return          PJQP_OK 或错误码；失败时 x 不写
  */
-void pjqp_banded_solve(double* x, const double* b,
+int pjqp_banded_solve(double* x, const double* b,
                         const double LD[5][PJQP_MAX_N], int N);
 
 /* ── 带 box 约束的 path QP（SL 坐标系） ──────────────────── */
@@ -143,7 +153,9 @@ static const PjqpConfig PJQP_DEFAULT_PATH = {
 };
 
 /**
- * 路径 QP 求解。
+ * 路径 QP 求解。**未实现**：校验参数后返回 PJQP_ERR_NOT_IMPLEMENTED，
+ * 输出不写。原实现为缩放+投影假 QP（dl/ddl 恒 0）已移除；接口缺 ds
+ * 与初值，补契约后才能真求解。以下为目标问题陈述，非已实现语义。
  *
  * min  Σ(w_l*l_i² + w_dl*l'_i² + w_ddl*l''_i² + w_dddl*l'''_i²)
  *      + w_ref Σ(l_i − l_ref_i)²
@@ -162,7 +174,8 @@ static const PjqpConfig PJQP_DEFAULT_PATH = {
  * @param ddl_max   最大 l''（曲率约束）
  * @param cfg       配置参数
  * @param N         点数（3 ≤ N ≤ PJQP_MAX_N）
- * @return          0=成功
+ * @return          PJQP_ERR_NOT_IMPLEMENTED（参数非法时先报
+ *                  PJQP_ERR_INVALID / PJQP_ERR_N）；永不返回假解
  */
 int pjqp_path_solve(double* l_out, double* dl_out, double* ddl_out,
                      const double* l_ref,
@@ -181,8 +194,9 @@ int pjqp_path_solve(double* l_out, double* dl_out, double* ddl_out,
  *      a_min ≤ a_i ≤ a_max
  *      s_i 单调递增 (s_{i+1} ≥ s_i + v_min*dt)
  *
- * 实现方式：将加速度和加加速度惩罚转为 v 的三对角系统，
- * 对 v 做 box 约束投影后，再递推 s 和 a。
+ * 实现方式：无约束正规方程（五对角）LDLᵀ 真求解，box/加速度约束
+ * 为投影+顺序修正启发式，修正后逐项复核，违反约束返回
+ * PJQP_ERR_ITER 且不写输出（不产违反约束的假解）。
  *
  * @param s_out     输出：位置 [N]
  * @param v_out     输出：速度 [N]
@@ -194,7 +208,7 @@ int pjqp_path_solve(double* l_out, double* dl_out, double* ddl_out,
  * @param cfg       配置参数
  * @param dt        时间步长
  * @param N         点数
- * @return          0=成功
+ * @return          PJQP_OK 或错误码；失败时输出不写
  */
 int pjqp_speed_solve(double* s_out, double* v_out, double* a_out,
                       const double* v_ref, const double* v_max,

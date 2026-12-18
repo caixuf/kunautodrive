@@ -1309,6 +1309,13 @@ target_link_libraries(test_ltv_mpc m)
 add_test(NAME ltv_mpc_kkt COMMAND test_ltv_mpc)
 set_tests_properties(ltv_mpc_kkt PROPERTIES TIMEOUT 10)
 
+# ⑮ QP 求解核心单测（LDLᵀ 残差/稠密参考/失败语义，2026-12-18 第一刀）
+add_executable(test_pjqp tests/test_pjqp.c src/algorithms/piecewise_jerk_qp.c)
+target_include_directories(test_pjqp PRIVATE include)
+target_link_libraries(test_pjqp m)
+add_test(NAME pjqp_tests COMMAND test_pjqp)
+set_tests_properties(pjqp_tests PROPERTIES TIMEOUT 10)
+
 # D2-06 / A11: localization/lane_match 失效降级单测 (planning nearest_lane fallback)
 add_executable(test_planning_fallback_when_match_invalid modules/adas_nodes/test_planning_fallback_when_match_invalid.cpp)
 target_include_directories(test_planning_fallback_when_match_invalid PRIVATE modules/adas_nodes)
