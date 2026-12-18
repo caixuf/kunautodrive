@@ -1995,6 +1995,183 @@ static void test_scenario_load_r6_hardening(void) {
     PASS();
 }
 
+
+/* ── ⑨ R7（两席 8.9/8.9，架构 H1 整数 UB）──────────────────────
+ * lane_count/legacy_id/lane index/edge id 量级强转 UB、id 量程、
+ * 端点退化总长帽、下限、几何跨字段不一致、连通性第一刀
+ * （successor 悬空、route chain 无 successor 相连）。 */
+static void test_scenario_load_r7_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    char map_abs[256];
+    ScenarioConfig* sc;
+    const char* path;
+
+    path = _write_fixture("r7_lane_count_huge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"lane_count\":1e308,"
+        "\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}");
+    TEST("lane_count=1e308 -> load fails, no cast UB");
+    ASSERT(scenario_load(path) == NULL, "huge lane_count must fail");
+    remove(path);
+
+    path = _write_fixture("r7_edge_id_huge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":1e12,\"lanes\":2,\"nodes\":[[0,0],[100,0]]}]},"
+        "\"actors\":[]}");
+    TEST("edge id=1e12 (out of int range) -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "numeric edge id consumed as int downstream");
+    remove(path);
+
+    sc = _load_with_map("kun9_r7_legacy_map",
+        "{\"roads\":[{\"id\":\"r1\",\"legacy_id\":1e308,\"lanes\":2,"
+        "\"nodes\":[[0,0],[100,0]]}]}", map_abs, sizeof(map_abs));
+    TEST("map legacy_id=1e308 -> load fails");
+    ASSERT(sc == NULL, "legacy_id injection cast must be range-checked");
+    remove(map_abs);
+
+    sc = _load_with_map("kun9_r7_index_map",
+        "{\"roads\":[{\"id\":\"r1\",\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"r1.lane.1\",\"index\":1e308,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}]}",
+        map_abs, sizeof(map_abs));
+    TEST("map lane index=1e308 -> load fails");
+    ASSERT(sc == NULL, "lane index consumed as int in router");
+    remove(map_abs);
+
+    sc = _load_with_map("kun9_r7_dir_map",
+        "{\"roads\":[{\"id\":\"r1\",\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"r1.lane.1\",\"index\":1,\"direction\":\"x\","
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[123]}]}]}",
+        map_abs, sizeof(map_abs));
+    TEST("map lane direction string / numeric successor -> load fails");
+    ASSERT(sc == NULL, "lane field types are part of the contract");
+    remove(map_abs);
+
+    path = _write_fixture("r7_tiny_width",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"lane_width\":0.001,\"speed_limit\":1e-9,"
+        "\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}");
+    TEST("lane_width/speed_limit below silent-replace floor -> fails");
+    ASSERT(scenario_load(path) == NULL,
+           "declared vs consumed value must not fork silently");
+    remove(path);
+
+    path = _write_fixture("r7_huge_polyline",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[1000000,0],[-1000000,0],"
+        "[1000000,0],[-1000000,0]]}]},\"actors\":[]}");
+    TEST("polyline total length over cap -> load fails");
+    ASSERT(scenario_load(path) == NULL, "total length capped like length_m");
+    remove(path);
+
+    path = _write_fixture("r7_far_geometry",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"nodes\":[[0,0],[100,0]],"
+        "\"centerline\":[[10000,0],[10100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"centerline\":[[20000,0],[20100,0]]}]}]},"
+        "\"actors\":[]}");
+    TEST("sibling geometry 10km apart -> DEGRADED, not clean");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded,
+           "cross-field geometry inconsistency must degrade");
+    ASSERT(strstr(sc->load_degraded_reason, "inconsistency") != NULL,
+           "reason must name inconsistency: %s", sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r7_declared_mismatch",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"length_m\":0.001,"
+        "\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}");
+    TEST("length_m inconsistent with polyline -> DEGRADED");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded,
+           "declared length fork must degrade");
+    scenario_free(sc);
+    remove(path);
+
+    sc = _load_with_map("kun9_r7_dangling_map",
+        "{\"roads\":[{\"id\":\"r1\",\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"r1.lane.1\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],"
+        "\"successors\":[\"ghost.lane.1\"]}]}]}",
+        map_abs, sizeof(map_abs));
+    TEST("map dangling lane successor -> load fails");
+    ASSERT(sc == NULL, "successor must resolve inside the full map");
+    remove(map_abs);
+
+    path = _write_fixture("r7_dangling_embedded",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"centerline\":[[0,0],[100,0]],"
+        "\"successors\":[\"ghost\"]}]}]},\"actors\":[]}");
+    TEST("embedded dangling lane successor -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "embedded successor must resolve in-network");
+    remove(path);
+
+    path = _write_fixture("r7_chain_gap",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{"
+        "\"route_chain\":[0,1],\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[0,0],[100,0]]},"
+        "{\"id\":1,\"lanes\":2,\"nodes\":[[10000,0],[10100,0]]}]},"
+        "\"actors\":[]}");
+    TEST("embedded route_chain 9.9km endpoint gap -> DEGRADED");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded,
+           "disconnected chain must not load clean");
+    ASSERT(strstr(sc->load_degraded_reason, "endpoint gap") != NULL,
+           "reason must name chain gap: %s", sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(path);
+
+    /* Map route chain with no successor link between consecutive
+     * roads: declared route the router cannot traverse. */
+    {
+        const char* mp = _write_fixture("kun9_r7_chain_map",
+            "{\"roads\":["
+            "{\"id\":\"r0\",\"centerline\":[[0,0],[100,0]],\"lanes\":["
+            "{\"id\":\"r0.lane.1\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]},"
+            "{\"id\":\"r1\",\"centerline\":[[100,0],[200,0]],\"lanes\":["
+            "{\"id\":\"r1.lane.1\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[100,0],[200,0]],\"successors\":[]}]}]}");
+        char mabs[256], rabs[256], scen[1200];
+        snprintf(mabs, sizeof(mabs), "%s", mp);
+        const char* rp = _write_fixture("kun9_r7_chain_routes",
+            "{\"routes\":[{\"id\":\"main\",\"road_chain\":[\"r0\",\"r1\"]}]}");
+        snprintf(rabs, sizeof(rabs), "%s", rp);
+        snprintf(scen, sizeof(scen),
+                 "{\"name\":\"r7chain\",\"duration_s\":10,"
+                 "\"map_file\":\"%s\",\"route_file\":\"%s\","
+                 "\"route_id\":\"main\","
+                 "\"ego\":{\"x\":0,\"y\":0},\"actors\":[]}", mabs, rabs);
+        path = _write_fixture("r7_chain_scen", scen);
+        TEST("map route_chain without successor link -> load fails");
+        ASSERT(scenario_load(path) == NULL,
+               "disconnected declared route must fail");
+        remove(path);
+        remove(mabs);
+        remove(rabs);
+    }
+
+    /* Parse-stage integer fields: huge actor id degrades + defaults,
+     * never UB, never silently truncates. */
+    path = _write_fixture("r7_actor_id_huge",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":["
+        "{\"id\":1e308,\"type\":\"car\",\"x\":10,\"y\":0}]}");
+    TEST("actor id=1e308 -> loads DEGRADED with default id");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded,
+           "out-of-range parse int must degrade visibly");
+    ASSERT(sc->actor_count == 1 && sc->actors[0].id == 0,
+           "default id kept, got %d", sc->actors[0].id);
+    scenario_free(sc);
+    remove(path);
+    PASS();
+}
+
 /* ── ⑨ 存量漂移门禁（R4 架构席 G3）──────────────────────────────
  * 已知字段表是手抄副本：新增读键未登记会在存量全量加载时冒出
  * unknown degraded。把「内嵌场景全量加载 + degraded 基线」钉进
@@ -2381,6 +2558,7 @@ int main(void) {
     test_scenario_load_r4_hardening();
     test_scenario_load_r5_hardening();
     test_scenario_load_r6_hardening();
+    test_scenario_load_r7_hardening();
     test_scenario_stock_drift_gate();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */

@@ -10,6 +10,8 @@
 #include <cjson/cJSON.h>
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -229,8 +231,12 @@ typedef struct {
     int short_road_lines;  /* map: present nodes/centerline <=0.5m each */
     int short_lane_cls;    /* map: lane centerlines <=0.5m */
     int declared_only;     /* class 0 via length_m/curvature only */
+    int far_lines;         /* R7: sibling/lane geometry >50m from road line */
+    int declared_mismatch; /* R7: length_m vs polyline ratio outside [0.5,2] */
 } EdgeGeomDiag;
 static bool canonical_edge_id(cJSON* eid, char* out, size_t cap);
+static bool json_int_value(cJSON* j, long long lo, long long hi,
+                           long long* out);
 static int edge_geometry_class_ex(cJSON* edge, bool is_map, EdgeGeomDiag* gd);
 
 /* roads 结构校验：非空数组、条目全为带字符串 id 的对象、id 不重复。
@@ -238,6 +244,11 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map, EdgeGeomDiag* gd);
  * 查找取第一个——都属拓扑悄悄变样，严格模式直接失败。 */
 static int cmp_lane_id(const void* a, const void* b) {
     return strcmp((const char*)a, (const char*)b);
+}
+
+static int cmp_ll(const void* a, const void* b) {
+    long long x = *(const long long*)a, y = *(const long long*)b;
+    return (x > y) - (x < y);
 }
 
 static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
@@ -252,8 +263,19 @@ static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
      * 0 duplicates, prescanned 2026-12-18 R5). */
     char (*lane_ids)[80] = NULL;
     size_t lane_cap = 0, lane_n = 0;
+    /* R7 connectivity first cut: every successor in the FULL map must
+     * resolve to a lane in the same map. Dangling successors were
+     * counted by the router as "route-filtered outside" even when the
+     * target never existed (stock prescan: 0 dangling in 8 maps,
+     * 266695 successors). legacy_id duplicates would inject duplicate
+     * numeric edge ids downstream. */
+    const char** succ_ids = NULL;
+    size_t succ_cap = 0, succ_n = 0;
+    long long* legacy_ids = NULL;
+    size_t legacy_n = 0;
     int rc = 0;
     int short_road_lines = 0, short_lane_cls = 0, declared_roads = 0;
+    int far_lines = 0, declared_mismatch = 0;
     for (int i = 0; i < n && rc == 0; i++) {
         cJSON* road = cJSON_GetArrayItem(roads, i);
         cJSON* rid = cJSON_IsObject(road)
@@ -272,7 +294,7 @@ static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
          * them exactly zero) that are real generated topology; failing
          * them would break 3 stock map scenarios, loading them clean
          * would repeat the R3 fake-road bug. Degraded + counted it is. */
-        EdgeGeomDiag gd = {0, 0, 0};
+        EdgeGeomDiag gd = {0};
         int cls = edge_geometry_class_ex(road, true, &gd);
         if (cls < 0) {
             rc = diag_fail(diag, "map '%s' roads[%d] (id %s) has degenerate "
@@ -285,6 +307,23 @@ static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
         short_road_lines += gd.short_road_lines;
         short_lane_cls += gd.short_lane_cls;
         declared_roads += gd.declared_only;
+        far_lines += gd.far_lines;
+        declared_mismatch += gd.declared_mismatch;
+        cJSON* legacy = cJSON_GetObjectItemCaseSensitive(road, "legacy_id");
+        if (legacy) {
+            long long* grown = (long long*)realloc(
+                legacy_ids, (legacy_n + 1) * sizeof(long long));
+            if (!grown) {
+                rc = diag_fail(diag, "out of memory validating map '%s'",
+                               map_path);
+                break;
+            }
+            legacy_ids = grown;
+            /* edge_geometry_class_ex already range-checked it. */
+            long long legacy_v = 0;
+            json_int_value(legacy, 0, INT_MAX, &legacy_v);
+            legacy_ids[legacy_n++] = legacy_v;
+        }
         cJSON* lanes = cJSON_GetObjectItemCaseSensitive(road, "lanes");
         if (cJSON_IsArray(lanes)) {
             cJSON* lane = NULL;
@@ -310,6 +349,28 @@ static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
                     break;
                 }
                 lane_n++;
+                cJSON* succ = cJSON_GetObjectItemCaseSensitive(
+                    lane, "successors");
+                if (cJSON_IsArray(succ)) {
+                    cJSON* one = NULL;
+                    cJSON_ArrayForEach(one, succ) {
+                        if (succ_n == succ_cap) {
+                            size_t ncap = succ_cap ? succ_cap * 2 : 1024;
+                            const char** grown = (const char**)realloc(
+                                succ_ids, ncap * sizeof(char*));
+                            if (!grown) {
+                                rc = diag_fail(
+                                    diag, "out of memory validating map '%s'",
+                                    map_path);
+                                break;
+                            }
+                            succ_ids = grown;
+                            succ_cap = ncap;
+                        }
+                        succ_ids[succ_n++] = one->valuestring;
+                    }
+                    if (rc != 0) break;
+                }
             }
         }
     }
@@ -333,6 +394,37 @@ static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
             }
         }
     }
+    if (rc == 0 && succ_n > 0) {
+        int dangling = 0;
+        const char* first = NULL;
+        for (size_t i = 0; i < succ_n; i++) {
+            char canon[80];
+            cJSON wrap = {0};
+            wrap.type = cJSON_String;
+            wrap.valuestring = (char*)succ_ids[i];
+            if (!canonical_edge_id(&wrap, canon, sizeof(canon)) ||
+                !bsearch(canon, lane_ids, lane_n, sizeof(*lane_ids),
+                         cmp_lane_id)) {
+                dangling++;
+                if (!first) first = succ_ids[i];
+            }
+        }
+        if (dangling > 0)
+            rc = diag_fail(diag, "map '%s' has %d dangling lane "
+                           "successor(s) (first '%s' resolves to no lane "
+                           "in this map)", map_path, dangling,
+                           first ? first : "?");
+    }
+    if (rc == 0 && legacy_n > 1) {
+        qsort(legacy_ids, legacy_n, sizeof(long long), cmp_ll);
+        for (size_t i = 1; i < legacy_n; i++) {
+            if (legacy_ids[i - 1] == legacy_ids[i]) {
+                rc = diag_fail(diag, "map '%s' has duplicate legacy_id %lld",
+                               map_path, legacy_ids[i]);
+                break;
+            }
+        }
+    }
     if (rc == 0 && (short_road_lines > 0 || short_lane_cls > 0 ||
                     declared_roads > 0))
         diag_warn(diag, "map '%s' degenerate/short geometry: %d short "
@@ -341,6 +433,14 @@ static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
                   "consumer); degraded, not clean",
                   map_path, short_road_lines, short_lane_cls,
                   declared_roads);
+    if (rc == 0 && (far_lines > 0 || declared_mismatch > 0))
+        diag_warn(diag, "map '%s' geometry inconsistency: %d line(s) "
+                  ">50m from the road line they belong to, %d declared "
+                  "length_m value(s) inconsistent with polyline length; "
+                  "degraded, not clean",
+                  map_path, far_lines, declared_mismatch);
+    free(succ_ids);
+    free(legacy_ids);
     free(lane_ids);
     free(ids);
     return rc;
@@ -376,21 +476,39 @@ static int find_road_index(cJSON* roads, const char* road_id) {
 /* edge id 归一化：数值 1 与字符串 "1" 是同一个 id（旧实现 n:/s: 前缀
  * 把它们当两个，语义重复不判）。数值 id 必须是安全整数——1e300 直接
  * (long long) 强转是 UB，先查范围。字符串 id 超长拒绝，不截断碰撞。 */
+/* Integer-valued JSON number inside [lo, hi], no cast before the
+ * range check (R7 architecture H1: (int)1e308 is float-cast-overflow
+ * UB on the reject path itself). */
+static bool json_int_value(cJSON* j, long long lo, long long hi,
+                           long long* out) {
+    if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble)) return false;
+    double v = j->valuedouble;
+    if (v != floor(v) || v < (double)lo || v > (double)hi) return false;
+    if (out) *out = (long long)v;
+    return true;
+}
+
 static bool canonical_edge_id(cJSON* eid, char* out, size_t cap) {
-    if (cJSON_IsNumber(eid) && isfinite(eid->valuedouble)) {
-        double v = eid->valuedouble;
-        if (v != floor(v) || fabs(v) > 9007199254740991.0) return false;
-        snprintf(out, cap, "%lld", (long long)v);
+    /* Numeric ids are consumed as C int downstream (router road_id,
+     * flowsim chain_ids, world edge id): 1e12 loaded clean in R6 and
+     * hit (int) UB there (R7 both seats). Cap at int range here, at
+     * the loader contract, not at each consumer. */
+    long long iv = 0;
+    if (json_int_value(eid, INT_MIN, INT_MAX, &iv)) {
+        snprintf(out, cap, "%lld", iv);
         return true;
     }
+    if (cJSON_IsNumber(eid)) return false;
     if (cJSON_IsString(eid) && eid->valuestring && eid->valuestring[0]) {
         const char* str = eid->valuestring;
         if (strlen(str) >= cap) return false;
         char* endp = NULL;
+        errno = 0;
         long long v = strtoll(str, &endp, 10);
-        if (endp && *endp == '\0' && endp != str)
+        if (endp && *endp == '\0' && endp != str) {
+            if (errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
             snprintf(out, cap, "%lld", v);
-        else
+        } else
             snprintf(out, cap, "%s", str);
         return true;
     }
@@ -455,8 +573,52 @@ static bool polyline_xy_length(cJSON* pts, double* len_out) {
         px = c[0]; py = c[1];
         first = false;
     }
+    /* Total-length cap (R7 reliability G2): alternating +-1e6 points
+     * made a ~4e8m polyline that loaded clean while length_m was
+     * capped at 1e6. Stock max polyline is 6212m. */
+    if (total > EDGE_MAX_LENGTH_M) return false;
     *len_out = total;
     return true;
+}
+
+/* Endpoint XY of a validated polyline (first or last point). */
+static bool polyline_endpoint(cJSON* pts, bool last, double* x, double* y) {
+    if (!cJSON_IsArray(pts) || cJSON_GetArraySize(pts) < 2) return false;
+    cJSON* pt = cJSON_GetArrayItem(
+        pts, last ? cJSON_GetArraySize(pts) - 1 : 0);
+    if (!cJSON_IsArray(pt) || cJSON_GetArraySize(pt) < 2) return false;
+    cJSON* jx = cJSON_GetArrayItem(pt, 0);
+    cJSON* jy = cJSON_GetArrayItem(pt, 1);
+    if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy)) return false;
+    *x = jx->valuedouble;
+    *y = jy->valuedouble;
+    return true;
+}
+
+/* Distance from a point to a validated polyline (XY). */
+static double point_polyline_dist(double px, double py, cJSON* pts) {
+    double best = 1e30, ax = 0, ay = 0;
+    bool first = true;
+    cJSON* pt = NULL;
+    cJSON_ArrayForEach(pt, pts) {
+        double bx = 0, by = 0;
+        cJSON* jx = cJSON_GetArrayItem(pt, 0);
+        cJSON* jy = cJSON_GetArrayItem(pt, 1);
+        if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy)) continue;
+        bx = jx->valuedouble;
+        by = jy->valuedouble;
+        if (!first) {
+            double vx = bx - ax, vy = by - ay;
+            double vv = vx * vx + vy * vy;
+            double t = vv > 0 ? ((px - ax) * vx + (py - ay) * vy) / vv : 0;
+            if (t < 0) t = 0;
+            if (t > 1) t = 1;
+            double d = hypot(px - (ax + t * vx), py - (ay + t * vy));
+            if (d < best) best = d;
+        }
+        ax = bx; ay = by; first = false;
+    }
+    return best;
 }
 
 static int edge_geometry_class_ex(cJSON* edge, bool is_map,
@@ -466,6 +628,8 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
     bool lanes_numeric = false;
     int lanes_without_cl = 0;
     bool lane_cl_any = false, lane_cl_long = false;
+    cJSON* lane_cls[EDGE_MAX_LANES];
+    int lane_cl_n = 0;
     if (cJSON_IsNumber(lanes) && isfinite(lanes->valuedouble)) {
         double v = lanes->valuedouble;
         if (v != floor(v) || v < 1.0 || v > EDGE_MAX_LANES) return -1;
@@ -489,12 +653,38 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
                 !lid->valuestring[0] ||
                 !canonical_edge_id(lid, seen[i], sizeof(seen[i])))
                 return -1;
+            /* Lower bound too (R7 reliability G3): width <=0.5 is
+             * silently replaced by 3.5 downstream, speed <=0.5 by a
+             * type table -- declared value and consumed value fork
+             * with degraded=0. Stock minima: width 2.75, speed 2.58. */
             cJSON* lwidth = cJSON_GetObjectItemCaseSensitive(lane, "width");
             if (lwidth &&
                 !(cJSON_IsNumber(lwidth) && isfinite(lwidth->valuedouble) &&
-                  lwidth->valuedouble > 0.0 &&
+                  lwidth->valuedouble > 0.5 &&
                   lwidth->valuedouble <= EDGE_MAX_LANE_WIDTH_M))
                 return -1;
+            /* Lane field types (R7 both seats G1/G2): index/direction/
+             * successors were unchecked -- index=1e308 loaded clean
+             * and hit (int) UB in the router, direction:"x" and
+             * successors:[123] loaded clean. Stock: index 1..5,
+             * direction +-1, successors all strings. */
+            cJSON* lidx = cJSON_GetObjectItemCaseSensitive(lane, "index");
+            if (lidx && !json_int_value(lidx, 0, 10000, NULL)) return -1;
+            cJSON* ldir = cJSON_GetObjectItemCaseSensitive(lane, "direction");
+            long long dir_v = 0;
+            if (ldir && (!json_int_value(ldir, -1, 1, &dir_v) || dir_v == 0))
+                return -1;
+            cJSON* lsucc = cJSON_GetObjectItemCaseSensitive(lane,
+                                                            "successors");
+            if (lsucc) {
+                if (!cJSON_IsArray(lsucc)) return -1;
+                cJSON* one = NULL;
+                cJSON_ArrayForEach(one, lsucc) {
+                    if (!cJSON_IsString(one) || !one->valuestring ||
+                        !one->valuestring[0])
+                        return -1;
+                }
+            }
             for (int j = 0; j < i; j++)
                 if (strcmp(seen[j], seen[i]) == 0) return -1;
             i++;
@@ -505,6 +695,8 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
             if (lcl) {
                 double llen = 0.0;
                 if (!polyline_xy_length(lcl, &llen)) return -1;
+                if (lane_cl_n < EDGE_MAX_LANES)
+                    lane_cls[lane_cl_n++] = lcl;
                 lane_cl_any = true;
                 if (llen > EDGE_MIN_GEOMETRY_M) lane_cl_long = true;
                 if (llen <= EDGE_MIN_GEOMETRY_M) {
@@ -516,21 +708,27 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
     } else {
         return -1;
     }
+    /* Compare in double: (int)lane_count was UB for 1e308 on the
+     * reject path itself (R7 architecture H1). */
     cJSON* lane_count = cJSON_GetObjectItemCaseSensitive(edge, "lane_count");
     if (lane_count &&
         !(cJSON_IsNumber(lane_count) && isfinite(lane_count->valuedouble) &&
-          lane_count->valuedouble == floor(lane_count->valuedouble) &&
-          (int)lane_count->valuedouble == lane_n))
+          lane_count->valuedouble == (double)lane_n))
         return -1;
-    const struct { const char* name; double cap; } pos_fields[] = {
-        {"lane_width", EDGE_MAX_LANE_WIDTH_M},
-        {"speed_limit", EDGE_MAX_SPEED_LIMIT_MPS},
-        {"length_m", EDGE_MAX_LENGTH_M},
+    /* legacy_id becomes the numeric edge id at injection; an
+     * out-of-int-range value hit (int) UB there (R7 H1). */
+    cJSON* legacy_id = cJSON_GetObjectItemCaseSensitive(edge, "legacy_id");
+    if (legacy_id && !json_int_value(legacy_id, 0, INT_MAX, NULL))
+        return -1;
+    const struct { const char* name; double lo; double cap; } pos_fields[] = {
+        {"lane_width", 0.5, EDGE_MAX_LANE_WIDTH_M},
+        {"speed_limit", 0.5, EDGE_MAX_SPEED_LIMIT_MPS},
+        {"length_m", 0.0, EDGE_MAX_LENGTH_M},
     };
     for (size_t i = 0; i < 3; i++) {
         cJSON* v = cJSON_GetObjectItemCaseSensitive(edge, pos_fields[i].name);
         if (v && !(cJSON_IsNumber(v) && isfinite(v->valuedouble) &&
-                   v->valuedouble > 0.0 &&
+                   v->valuedouble > pos_fields[i].lo &&
                    v->valuedouble <= pos_fields[i].cap))
             return -1;
     }
@@ -556,16 +754,67 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
     const char* line_fields[] = {"nodes", "centerline"};
     bool any_line = false, any_long = false;
     bool has_nodes = false, has_centerline = false;
+    cJSON* road_lines[2] = {NULL, NULL};
+    double road_lens[2] = {0.0, 0.0};
     for (size_t i = 0; i < 2; i++) {
         cJSON* pts = cJSON_GetObjectItemCaseSensitive(edge, line_fields[i]);
         if (!pts) continue;
         double len = 0.0;
         if (!polyline_xy_length(pts, &len)) return -1;
         any_line = true;
+        road_lines[i] = pts;
+        road_lens[i] = len;
         if (i == 0) has_nodes = true; else has_centerline = true;
         if (len > EDGE_MIN_GEOMETRY_M) any_long = true;
         else if (!is_map) return -1;
         else if (gd) gd->short_road_lines++;
+    }
+    /* Cross-field geometry consistency (R7 architecture G1/G3):
+     * per-field checks verified each line's length, never that the
+     * lines are in the same place -- nodes at 0..100, centerline at
+     * 10000, lane cl at 20000 loaded clean while world eats nodes
+     * and router eats lane cl. Stock prescan: lane-cl endpoint to
+     * road line max 12.88m, nodes/centerline coincide; >50m is
+     * degraded, not clean. Declared length_m vs polyline ratio
+     * stock range [0.571, 1.059]; outside [0.5, 2] degraded. */
+    if (gd && road_lines[0] && road_lines[1]) {
+        double x = 0, y = 0;
+        bool far = false;
+        if (polyline_endpoint(road_lines[0], false, &x, &y) &&
+            point_polyline_dist(x, y, road_lines[1]) > 50.0) far = true;
+        if (polyline_endpoint(road_lines[0], true, &x, &y) &&
+            point_polyline_dist(x, y, road_lines[1]) > 50.0) far = true;
+        if (polyline_endpoint(road_lines[1], false, &x, &y) &&
+            point_polyline_dist(x, y, road_lines[0]) > 50.0) far = true;
+        if (polyline_endpoint(road_lines[1], true, &x, &y) &&
+            point_polyline_dist(x, y, road_lines[0]) > 50.0) far = true;
+        if (far) gd->far_lines++;
+    }
+    if (gd && (road_lines[0] || road_lines[1])) {
+        for (int i = 0; i < lane_cl_n; i++) {
+            bool far = false;
+            for (int e = 0; e < 2; e++) {
+                double ex = 0, ey = 0;
+                if (!polyline_endpoint(lane_cls[i], e == 1, &ex, &ey))
+                    continue;
+                double d = 1e30;
+                if (road_lines[0])
+                    d = point_polyline_dist(ex, ey, road_lines[0]);
+                if (road_lines[1]) {
+                    double d2 = point_polyline_dist(ex, ey, road_lines[1]);
+                    if (d2 < d) d = d2;
+                }
+                if (d > 50.0) far = true;
+            }
+            if (far) gd->far_lines++;
+        }
+        cJSON* decl = cJSON_GetObjectItemCaseSensitive(edge, "length_m");
+        double max_len = road_lens[0] > road_lens[1] ? road_lens[0]
+                                                     : road_lens[1];
+        if (decl && cJSON_IsNumber(decl) && max_len > EDGE_MIN_GEOMETRY_M &&
+            (decl->valuedouble < 0.5 * max_len ||
+             decl->valuedouble > 2.0 * max_len))
+            gd->declared_mismatch++;
     }
     /* Consumption contract (R6 both seats G2): geometry "somewhere
      * present" is not geometry where consumers read it.
@@ -597,14 +846,32 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
     return -1;
 }
 
-static int edge_geometry_class(cJSON* edge) {
-    return edge_geometry_class_ex(edge, false, NULL);
-}
-
 static bool id_in_set(char (*ids)[80], int n, const char* id) {
     for (int i = 0; i < n; i++)
         if (strcmp(ids[i], id) == 0) return true;
     return false;
+}
+
+/* Min endpoint gap between two edges' road lines; -1 if either has
+ * no nodes/centerline (declared-only geometry, already degraded). */
+static double edge_endpoint_gap(cJSON* a, cJSON* b) {
+    cJSON* la = cJSON_GetObjectItemCaseSensitive(a, "nodes");
+    if (!la) la = cJSON_GetObjectItemCaseSensitive(a, "centerline");
+    cJSON* lb = cJSON_GetObjectItemCaseSensitive(b, "nodes");
+    if (!lb) lb = cJSON_GetObjectItemCaseSensitive(b, "centerline");
+    if (!la || !lb) return -1.0;
+    double best = 1e30;
+    for (int i = 0; i < 2; i++) {
+        double ax = 0, ay = 0;
+        if (!polyline_endpoint(la, i == 1, &ax, &ay)) return -1.0;
+        for (int j = 0; j < 2; j++) {
+            double bx = 0, by = 0;
+            if (!polyline_endpoint(lb, j == 1, &bx, &by)) return -1.0;
+            double d = hypot(ax - bx, ay - by);
+            if (d < best) best = d;
+        }
+    }
+    return best;
 }
 
 /* 内嵌 road_network 校验：对象 + 非空 edges + 每条 edge 带合法 id、
@@ -634,6 +901,8 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
      * registered; stock embedded has no array lanes at all). */
     char (*lane_ids)[80] = NULL;
     size_t lane_cap = 0, lane_n = 0;
+    const char** succ_ids = NULL;
+    size_t succ_cap = 0, succ_n = 0;
     int rc = 0;
     for (int i = 0; i < n && rc == 0; i++) {
         cJSON* edge = cJSON_GetArrayItem(edges, i);
@@ -644,7 +913,14 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
                            "integer/string id", i);
             break;
         }
-        int cls = edge_geometry_class(edge);
+        EdgeGeomDiag gd = {0};
+        int cls = edge_geometry_class_ex(edge, false, &gd);
+        if (cls >= 0 && (gd.far_lines > 0 || gd.declared_mismatch > 0))
+            diag_warn(diag, "road_network.edges[%d] (id %s) geometry "
+                      "inconsistency: %d line(s) >50m from the road "
+                      "line, %d declared length_m inconsistent with "
+                      "polyline length", i, ids[i], gd.far_lines,
+                      gd.declared_mismatch);
         if (cls < 0) {
             rc = diag_fail(diag, "road_network.edges[%d] (id %s) has no "
                            "non-degenerate geometry (nodes/centerline "
@@ -679,6 +955,27 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
                     break;
                 }
                 lane_n++;
+                cJSON* succ = cJSON_GetObjectItemCaseSensitive(
+                    lane, "successors");
+                if (cJSON_IsArray(succ)) {
+                    cJSON* one = NULL;
+                    cJSON_ArrayForEach(one, succ) {
+                        if (succ_n == succ_cap) {
+                            size_t ncap = succ_cap ? succ_cap * 2 : 64;
+                            const char** grown = (const char**)realloc(
+                                succ_ids, ncap * sizeof(char*));
+                            if (!grown) {
+                                rc = diag_fail(diag, "out of memory "
+                                               "validating road_network");
+                                break;
+                            }
+                            succ_ids = grown;
+                            succ_cap = ncap;
+                        }
+                        succ_ids[succ_n++] = one->valuestring;
+                    }
+                    if (rc != 0) break;
+                }
             }
         }
     }
@@ -692,6 +989,25 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
             }
         }
     }
+    /* Connectivity: embedded successors must resolve in-network too
+     * (same contract as the full map; stock embedded has no array
+     * lanes, so no stock impact). */
+    if (rc == 0 && succ_n > 0) {
+        if (lane_n == 1) { /* bsearch needs sorted; single is sorted */ }
+        for (size_t i = 0; i < succ_n && rc == 0; i++) {
+            char canon[80];
+            cJSON wrap = {0};
+            wrap.type = cJSON_String;
+            wrap.valuestring = (char*)succ_ids[i];
+            if (!canonical_edge_id(&wrap, canon, sizeof(canon)) ||
+                !bsearch(canon, lane_ids, lane_n, sizeof(*lane_ids),
+                         cmp_lane_id))
+                rc = diag_fail(diag, "road_network lane successor '%s' "
+                               "resolves to no lane in this network",
+                               succ_ids[i]);
+        }
+    }
+    free(succ_ids);
     free(lane_ids);
     for (int i = 0; i < n && rc == 0; i++)
         for (int j = i + 1; j < n; j++)
@@ -738,6 +1054,48 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
             if (rc != 0) break;
         }
     }
+    /* Connectivity (embedded): consecutive route_chain edges whose
+     * endpoints are far apart are not a traversable chain (router
+     * synth snap is 3m; stock max gap 12.25m across 8 chains).
+     * >30m degrades visibly instead of loading clean; declared-only
+     * edges already degraded above and have no endpoints to judge. */
+    if (rc == 0) {
+        const char* chain_keys[] = {"route_chain", "npc_route_chains"};
+        for (size_t ck = 0; ck < 2; ck++) {
+            cJSON* outer = cJSON_GetObjectItemCaseSensitive(
+                jrn, chain_keys[ck]);
+            if (!cJSON_IsArray(outer)) continue;
+            int nchains = (ck == 0) ? 1 : cJSON_GetArraySize(outer);
+            for (int ci = 0; ci < nchains; ci++) {
+                cJSON* ch = (ck == 0) ? outer
+                                      : cJSON_GetArrayItem(outer, ci);
+                if (!cJSON_IsArray(ch)) continue;
+                int cn = cJSON_GetArraySize(ch);
+                for (int i = 1; i < cn; i++) {
+                    char ca[80], cb[80];
+                    if (!canonical_edge_id(cJSON_GetArrayItem(ch, i - 1),
+                                           ca, sizeof(ca)) ||
+                        !canonical_edge_id(cJSON_GetArrayItem(ch, i),
+                                           cb, sizeof(cb)))
+                        continue;
+                    int ia = -1, ib = -1;
+                    for (int k = 0; k < n; k++) {
+                        if (strcmp(ids[k], ca) == 0) ia = k;
+                        if (strcmp(ids[k], cb) == 0) ib = k;
+                    }
+                    if (ia < 0 || ib < 0) continue;
+                    double gap = edge_endpoint_gap(
+                        cJSON_GetArrayItem(edges, ia),
+                        cJSON_GetArrayItem(edges, ib));
+                    if (gap > 30.0)
+                        diag_warn(diag, "road_network.%s edges %s -> %s "
+                                  "endpoint gap %.1fm (>30m, chain not "
+                                  "endpoint-connected)",
+                                  chain_keys[ck], ca, cb, gap);
+                }
+            }
+        }
+    }
     const char* obj_aux[] = {"cross_roads", "junctions"};
     for (size_t i = 0; i < 2 && rc == 0; i++) {
         cJSON* a = cJSON_GetObjectItemCaseSensitive(jrn, obj_aux[i]);
@@ -753,6 +1111,57 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
     }
     free(ids);
     return rc;
+}
+
+/* Connectivity (map): consecutive route_chain roads must be linked
+ * by at least one lane successor A -> B. Stock prescan: all 284
+ * chain pairs across 8 maps are successor-linked. A declared route
+ * the router cannot traverse is a broken route, not a clean load.
+ * Numeric-lane roads have no successors; fall back to endpoint
+ * proximity (<=30m, same threshold as embedded chains).
+ * Returns the index i of the first unlinked pair (i-1 -> i), or -1. */
+static int road_chain_unlinked_pair(cJSON* roads, cJSON* chain) {
+    int cn = cJSON_GetArraySize(chain);
+    for (int i = 1; i < cn; i++) {
+        cJSON* ja = cJSON_GetArrayItem(chain, i - 1);
+        cJSON* jb = cJSON_GetArrayItem(chain, i);
+        if (!cJSON_IsString(ja) || !cJSON_IsString(jb)) continue;
+        if (strcmp(ja->valuestring, jb->valuestring) == 0) continue;
+        int ia = find_road_index(roads, ja->valuestring);
+        int ib = find_road_index(roads, jb->valuestring);
+        if (ia < 0 || ib < 0) continue;  /* missing road already failed */
+        cJSON* ra = cJSON_GetArrayItem(roads, ia);
+        cJSON* rb = cJSON_GetArrayItem(roads, ib);
+        cJSON* lanes_a = cJSON_GetObjectItemCaseSensitive(ra, "lanes");
+        cJSON* lanes_b = cJSON_GetObjectItemCaseSensitive(rb, "lanes");
+        bool linked = false;
+        if (cJSON_IsArray(lanes_a) && cJSON_IsArray(lanes_b)) {
+            cJSON* lb = NULL;
+            cJSON_ArrayForEach(lb, lanes_b) {
+                cJSON* bid = cJSON_IsObject(lb)
+                    ? cJSON_GetObjectItemCaseSensitive(lb, "id") : NULL;
+                if (!cJSON_IsString(bid) || !bid->valuestring) continue;
+                cJSON* la = NULL;
+                cJSON_ArrayForEach(la, lanes_a) {
+                    cJSON* succ = cJSON_IsObject(la)
+                        ? cJSON_GetObjectItemCaseSensitive(la, "successors")
+                        : NULL;
+                    if (!cJSON_IsArray(succ)) continue;
+                    cJSON* one = NULL;
+                    cJSON_ArrayForEach(one, succ) {
+                        if (cJSON_IsString(one) && one->valuestring &&
+                            strcmp(one->valuestring, bid->valuestring) == 0)
+                            linked = true;
+                    }
+                }
+            }
+        } else {
+            double gap = edge_endpoint_gap(ra, rb);
+            linked = (gap >= 0.0 && gap <= 30.0);
+        }
+        if (!linked) return i;
+    }
+    return -1;
 }
 
 /* 解析场景声明的 map/route 引用并注入 road_network。
@@ -890,6 +1299,17 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
             cJSON_AddNumberToObject(dup, "legacy_id", found_full_idx);
             cJSON_AddItemToArray(filtered, dup);
         }
+        if (chain_ok) {
+            int bad = road_chain_unlinked_pair(roads, chain);
+            if (bad > 0) {
+                diag_fail(diag, "route '%s' chain road '%s' -> '%s' has "
+                          "no lane successor link (disconnected route)",
+                          jroute_id->valuestring,
+                          cJSON_GetArrayItem(chain, bad - 1)->valuestring,
+                          cJSON_GetArrayItem(chain, bad)->valuestring);
+                chain_ok = false;
+            }
+        }
         if (!chain_ok) {
             cJSON_Delete(filtered);
             goto done;
@@ -964,7 +1384,8 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                 cJSON_ArrayForEach(fr, roads) {
                     cJSON* lid = fr ? cJSON_GetObjectItemCaseSensitive(
                         fr, "legacy_id") : NULL;
-                    if (cJSON_IsNumber(lid) && (int)lid->valuedouble == found_idx) {
+                    if (cJSON_IsNumber(lid) &&
+                        lid->valuedouble == (double)found_idx) {
                         present = 1;
                         break;
                     }
@@ -975,6 +1396,18 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                     cJSON_DeleteItemFromObjectCaseSensitive(dup, "legacy_id");
                     cJSON_AddNumberToObject(dup, "legacy_id", found_idx);
                     cJSON_AddItemToArray(roads, dup);
+                }
+            }
+            if (npc_ok) {
+                int bad = road_chain_unlinked_pair(full_roads, nchain);
+                if (bad > 0) {
+                    diag_fail(diag, "npc_route '%s' chain road '%s' -> "
+                              "'%s' has no lane successor link "
+                              "(disconnected route)",
+                              rn->valuestring,
+                              cJSON_GetArrayItem(nchain, bad - 1)->valuestring,
+                              cJSON_GetArrayItem(nchain, bad)->valuestring);
+                    npc_ok = false;
                 }
             }
             if (!npc_ok) {
@@ -1025,7 +1458,9 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
             }
             cJSON_DeleteItemFromObjectCaseSensitive(edge, "id");
             cJSON* legacy_id = cJSON_GetObjectItemCaseSensitive(edge, "legacy_id");
-            int id = cJSON_IsNumber(legacy_id) ? (int)legacy_id->valuedouble : index;
+            long long legacy_v = 0;
+            int id = json_int_value(legacy_id, 0, INT_MAX, &legacy_v)
+                         ? (int)legacy_v : index;
             cJSON_DeleteItemFromObjectCaseSensitive(edge, "legacy_id");
             cJSON_AddNumberToObject(edge, "id", id);
             cJSON_AddItemToArray(edges, edge);
@@ -1115,6 +1550,21 @@ static void degrade_note(ScenarioConfig* sc, const char* fmt, ...) {
     va_end(ap);
     sc->load_degraded = true;
     diag_append(sc->load_degraded_reason, sizeof(sc->load_degraded_reason), buf);
+}
+
+/* Integer parse field with range check (R7): out-of-range/non-integer
+ * values degrade visibly and keep the default instead of hitting
+ * (int) float-cast-overflow UB or silently truncating 1.5 -> 1. */
+static int json_int_or(ScenarioConfig* sc, cJSON* j, int dflt,
+                       long long lo, long long hi, const char* field) {
+    if (!cJSON_IsNumber(j)) return dflt;
+    long long v = 0;
+    if (!json_int_value(j, lo, hi, &v)) {
+        degrade_note(sc, "%s value out of integer range [%lld,%lld], "
+                     "defaulted to %d", field, lo, hi, dflt);
+        return dflt;
+    }
+    return (int)v;
 }
 
 static int cap_array(ScenarioConfig* sc, const char* field, int n, int cap) {
@@ -1925,7 +2375,7 @@ ScenarioConfig* scenario_load(const char* path) {
             a->segment_id = -1;  /* 默认旧格式：无 segment，用 x/y */
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(ja, "id");
-            if (cJSON_IsNumber(j)) a->id = (int)j->valuedouble;
+            a->id = json_int_or(sc, j, a->id, INT_MIN, INT_MAX, "actors[].id");
             j = cJSON_GetObjectItemCaseSensitive(ja, "type");
             if (cJSON_IsString(j) && j->valuestring)
                 strncpy(a->type, j->valuestring, sizeof(a->type) - 1);
@@ -1958,7 +2408,8 @@ ScenarioConfig* scenario_load(const char* path) {
             if (cJSON_IsNumber(j)) a->height = j->valuedouble;
             /* road_network 新格式：s/l/segment_id → 流速仿真用 Frenet 坐标放置 NPC */
             j = cJSON_GetObjectItemCaseSensitive(ja, "segment_id");
-            if (cJSON_IsNumber(j)) a->segment_id = (int)j->valuedouble;
+            a->segment_id = json_int_or(sc, j, a->segment_id, -1, INT_MAX,
+                                        "actors[].segment_id");
             j = cJSON_GetObjectItemCaseSensitive(ja, "s");
             if (cJSON_IsNumber(j)) a->s = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(ja, "l");
@@ -2095,11 +2546,13 @@ ScenarioConfig* scenario_load(const char* path) {
                 r->has_trigger_y = true;
             }
             j = cJSON_GetObjectItemCaseSensitive(jr, "target_lane");
-            if (cJSON_IsNumber(j)) r->target_lane = (int)j->valuedouble;
+            r->target_lane = json_int_or(sc, j, r->target_lane, -1000, 1000,
+                                         "route[].target_lane");
             j = cJSON_GetObjectItemCaseSensitive(jr, "target_speed");
             if (cJSON_IsNumber(j)) r->target_speed = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jr, "branch_id");
-            if (cJSON_IsNumber(j)) r->branch_id = (int)j->valuedouble;
+            r->branch_id = json_int_or(sc, j, r->branch_id, INT_MIN, INT_MAX,
+                                       "route[].branch_id");
             /* type 字符串 → 枚举 */
             j = cJSON_GetObjectItemCaseSensitive(jr, "type");
             if (cJSON_IsString(j) && j->valuestring) {
@@ -2181,11 +2634,13 @@ ScenarioConfig* scenario_load(const char* path) {
                 cJSON* jlane_count = cJSON_GetObjectItemCaseSensitive(jedge0, "lane_count");
                 cJSON* jlanes = cJSON_GetObjectItemCaseSensitive(jedge0, "lanes");
                 if (cJSON_IsNumber(jlane_count))
-                    sc->road.lanes = (int)jlane_count->valuedouble;
+                    sc->road.lanes = json_int_or(sc, jlane_count, 0, 0,
+                                                 EDGE_MAX_LANES, "lane_count");
                 else if (cJSON_IsArray(jlanes))
                     sc->road.lanes = cJSON_GetArraySize(jlanes);
                 else if (cJSON_IsNumber(jlanes))
-                    sc->road.lanes = (int)jlanes->valuedouble;
+                    sc->road.lanes = json_int_or(sc, jlanes, 0, 0,
+                                                 EDGE_MAX_LANES, "lanes");
                 cJSON* jlwid = cJSON_GetObjectItemCaseSensitive(jedge0, "lane_width");
                 if (cJSON_IsNumber(jlwid)) sc->road.lane_width = jlwid->valuedouble;
                 cJSON* joneway = cJSON_GetObjectItemCaseSensitive(jedge0, "oneway");
@@ -2207,7 +2662,7 @@ ScenarioConfig* scenario_load(const char* path) {
             ScenarioTrafficLight* tl = &sc->traffic_lights[tlw++];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jl, "id");
-            tl->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
+            tl->id = json_int_or(sc, j, i, INT_MIN, INT_MAX, "traffic_lights[].id");
             j = cJSON_GetObjectItemCaseSensitive(jl, "x");
             if (cJSON_IsNumber(j)) tl->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jl, "y_lane");
@@ -2265,7 +2720,7 @@ ScenarioConfig* scenario_load(const char* path) {
             ScenarioETCGate* g = &sc->etc_gates[gw++];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jg, "id");
-            g->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
+            g->id = json_int_or(sc, j, i, INT_MIN, INT_MAX, "etc_gates[].id");
             j = cJSON_GetObjectItemCaseSensitive(jg, "x");
             if (cJSON_IsNumber(j)) g->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jg, "y");
@@ -2302,7 +2757,7 @@ ScenarioConfig* scenario_load(const char* path) {
             ScenarioStopLine* sl = &sc->stop_lines[slw++];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(js, "id");
-            sl->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
+            sl->id = json_int_or(sc, j, i, INT_MIN, INT_MAX, "stop_lines[].id");
             j = cJSON_GetObjectItemCaseSensitive(js, "x");
             if (cJSON_IsNumber(j)) sl->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(js, "y");
@@ -2326,7 +2781,7 @@ ScenarioConfig* scenario_load(const char* path) {
             ScenarioConstructionZone* cz = &sc->construction_zones[czw++];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jz, "id");
-            cz->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
+            cz->id = json_int_or(sc, j, i, INT_MIN, INT_MAX, "construction_zones[].id");
             j = cJSON_GetObjectItemCaseSensitive(jz, "x");
             if (cJSON_IsNumber(j)) cz->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jz, "y");
@@ -2449,7 +2904,8 @@ ScenarioConfig* scenario_load(const char* path) {
             if (!cJSON_IsObject(js)) { pswskipped++; continue; }
             ScenarioParkingSlot* slot = &sc->parking_slots[psw++];
             cJSON* jid = cJSON_GetObjectItemCaseSensitive(js, "id");
-            slot->id = cJSON_IsNumber(jid) ? (int)jid->valuedouble : i;
+            slot->id = json_int_or(sc, jid, i, INT_MIN, INT_MAX,
+                                   "parking_slots[].id");
             parse_parking_box(js,
                               &slot->x, &slot->y, &slot->z,
                               &slot->heading, &slot->width, &slot->length,
@@ -2556,7 +3012,8 @@ ScenarioConfig* scenario_load(const char* path) {
                     o->ai_state[0]   = '\0';
                     cJSON* j2;
                     j2 = cJSON_GetObjectItemCaseSensitive(jovk, "id");
-                    if (cJSON_IsNumber(j2)) o->actor_id = (int)j2->valuedouble;
+                    o->actor_id = json_int_or(sc, j2, o->actor_id, INT_MIN,
+                                              INT_MAX, "actor_overrides[].id");
                     j2 = cJSON_GetObjectItemCaseSensitive(jovk, "ai_state");
                     if (cJSON_IsString(j2) && j2->valuestring)
                         strncpy(o->ai_state, j2->valuestring, sizeof(o->ai_state) - 1);
@@ -2604,7 +3061,9 @@ ScenarioConfig* scenario_load(const char* path) {
                 if (cJSON_IsNumber(j2)) b->t = j2->valuedouble;
                 j2 = cJSON_GetObjectItemCaseSensitive(jb, "actor");
                 if (cJSON_IsNumber(j2)) {
-                    snprintf(b->actor, sizeof(b->actor), "%d", (int)j2->valuedouble);
+                    snprintf(b->actor, sizeof(b->actor), "%d",
+                             json_int_or(sc, j2, 0, INT_MIN, INT_MAX,
+                                         "choreography.beats[].actor"));
                 } else if (cJSON_IsString(j2) && j2->valuestring) {
                     strncpy(b->actor, j2->valuestring, sizeof(b->actor) - 1);
                 }

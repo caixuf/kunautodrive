@@ -297,6 +297,49 @@ static void test_map_json_duplicate_lane_id(void) {
     PASS();
 }
 
+/* R7: closed-loop lane cost is polyline length, not endpoint
+ * distance (0); huge lane index / edge id are incomplete (-2),
+ * never (int) UB; A* out-of-domain ids return -1, not OOB. */
+static void test_r7_closed_loop_and_int_range(void) {
+    TEST("closed loop lane length = polyline, huge ints incomplete");
+    const char* json =
+        "{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0],[100,100],[0,0]],"
+        "\"lanes\":[{\"id\":\"loop.lane.1\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0],[100,100],[0,0]],"
+        "\"successors\":[\"next.lane.1\"]}]},"
+        "{\"id\":1,\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"next.lane.1\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}]}";
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    ASSERT(router_build_from_map_json(&g, json, 8.0, &lane_count) == 0,
+           "closed loop build should succeed");
+    int a = router_lane_id_in_road(&g, 0, 1, 1);
+    int b = router_lane_id_in_road(&g, 1, 1, 1);
+    ASSERT(a >= 0 && b >= 0, "lane lookup failed");
+    ASSERT(g.lanes[a].length > 340.0,
+           "loop length should be ~341m, got %.1f", g.lanes[a].length);
+    RouterPath p;
+    ASSERT(router_astar(&g, a, b, &p) == 0 && p.total_cost > 340.0,
+           "loop traversal must not be free, cost %.1f", p.total_cost);
+    ASSERT(router_astar(&g, -1, b, &p) == -1, "negative id rejected");
+    ASSERT(router_astar(&g, a, 1000000000, &p) == -1,
+           "out-of-domain id rejected, not OOB");
+    router_graph_free(&g);
+
+    const char* huge =
+        "{\"edges\":[{\"id\":1e12,\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"x.lane.1\",\"index\":1e308,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    int rc = router_build_from_map_json(&g, huge, 8.0, &lane_count);
+    ASSERT(rc == -2, "huge edge id/index must be incomplete (got %d)", rc);
+    router_graph_free(&g);
+    PASS();
+}
+
 int main(void) {
     printf("=== scenario_router A* tests ===\n");
     test_straight_chain();
@@ -309,6 +352,7 @@ int main(void) {
     test_map_json_turn_route();
     test_map_json_no_id_lane_alignment();
     test_map_json_duplicate_lane_id();
+    test_r7_closed_loop_and_int_range();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
