@@ -19,6 +19,7 @@ static struct {
     bool            active;       /* 有规则 → 热路径才做窗口判断 */
     uint64_t        start_us;     /* 注入时间基（init 时刻）*/
     atomic_ullong   dropped;      /* 累计丢弃消息数 */
+    atomic_ullong   rule_dropped[FAULT_INJECT_MAX_RULES]; /* 逐规则归因 */
 } g_fi;
 
 bool fault_inject_enabled(void) {
@@ -39,38 +40,63 @@ bool fault_inject_get_rule(int index, FaultInjectRule* out) {
     return true;
 }
 
+uint64_t fault_inject_rule_dropped_count(int index) {
+    if (index < 0 || index >= g_fi.count) return 0;
+    return (uint64_t)atomic_load_explicit(&g_fi.rule_dropped[index],
+                                          memory_order_relaxed);
+}
+
 void fault_inject_clear(void) {
     memset(&g_fi, 0, sizeof(g_fi));
     atomic_init(&g_fi.dropped, 0);
+    for (int i = 0; i < FAULT_INJECT_MAX_RULES; i++)
+        atomic_init(&g_fi.rule_dropped[i], 0);
 }
 
 /* 解析一段 "<topic>:<after_ms>[:<duration_ms>]"。
- * 返回 0 成功，-1 段落非法（调用方跳过该段）。 */
+ * 返回 0 成功，-1 段落非法（调用方跳过该段）。
+ * ⑩ R5 与 flowsim fault_spec_valid / evaluator parse_fault_spec 同语法：
+ * topic 无空白/控制字符且 <64，timing 纯数字且 <=86400000，恰 2-3 段。
+ * 旧口径 strtol 接受 "+5"/" 5"/巨值（a*1000 溢出回绕）、多余冒号段
+ * 静默忽略、topic 带尾随空格永不匹配还报规则已应用。 */
+static int parse_timing_ms(const char* v, uint64_t* out_us) {
+    if (!v || !v[0] || strlen(v) > 10) return -1;
+    uint64_t n = 0;
+    for (const char* p = v; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        n = n * 10 + (uint64_t)(*p - '0');
+    }
+    if (n > 86400000ULL) return -1;
+    *out_us = n * 1000ULL;
+    return 0;
+}
+
 static int parse_segment(char* seg, FaultInjectRule* rule) {
+    /* strtok_r 跳过空段："topic:100:" / "topic::100" 须显式拒绝，
+     * 与 fault_spec_valid 同口径（空 timing 不是永久注入）。 */
+    size_t seg_len = strlen(seg);
+    if (seg_len == 0 || seg[seg_len - 1] == ':' || strstr(seg, "::"))
+        return -1;
     /* topic 名本身可能含 '/'，但不含 ':'，故按 ':' 切分是安全的。 */
     char* save = NULL;
     char* topic = strtok_r(seg, ":", &save);
     char* after = strtok_r(NULL, ":", &save);
     char* dur   = strtok_r(NULL, ":", &save);
+    char* extra = strtok_r(NULL, ":", &save);
 
-    if (!topic || !topic[0] || !after || !after[0]) return -1;
+    if (!topic || !topic[0] || !after || !after[0] || extra) return -1;
     if (strlen(topic) >= FAULT_INJECT_TOPIC_LEN) return -1;
+    for (const unsigned char* p = (const unsigned char*)topic; *p; p++)
+        if (*p <= ' ' || *p == 0x7f) return -1;
 
-    char* end = NULL;
-    long a = strtol(after, &end, 10);
-    if (end == after || *end != '\0' || a < 0) return -1;
-
-    long d = 0;
-    if (dur && dur[0]) {
-        end = NULL;
-        d = strtol(dur, &end, 10);
-        if (end == dur || *end != '\0' || d < 0) return -1;
-    }
+    uint64_t after_us = 0, dur_us = 0;
+    if (parse_timing_ms(after, &after_us) != 0) return -1;
+    if (dur && parse_timing_ms(dur, &dur_us) != 0) return -1;
 
     memset(rule, 0, sizeof(*rule));
     snprintf(rule->topic, sizeof(rule->topic), "%s", topic);
-    rule->start_after_us = (uint64_t)a * 1000ULL;
-    rule->duration_us    = (uint64_t)d * 1000ULL;
+    rule->start_after_us = after_us;
+    rule->duration_us    = dur_us;
     rule->active         = true;
     return 0;
 }
@@ -146,6 +172,8 @@ bool fault_inject_should_drop(const char* topic, uint64_t now_us) {
         if (r->duration_us > 0 && elapsed >= r->start_after_us + r->duration_us) continue;
 
         atomic_fetch_add_explicit(&g_fi.dropped, 1ULL, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_fi.rule_dropped[i], 1ULL,
+                                  memory_order_relaxed);
         return true;
     }
     return false;

@@ -2934,22 +2934,73 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
     # 场景不可能按声明运行（loader 已拒绝同口径），INCONCLUSIVE。
     _ego = scenario.get("ego")
     if isinstance(_ego, dict):
-        for _k in ("init_speed", "target_speed"):
+        # ⑩ R5: ego 全字段与 loader 同口径（旧只查速度，heading=1e308
+        # 声明检查零 issue、靠 loader 拒绝兜底，两侧口径不对齐）。
+        for _k, _lo, _hi in (("init_speed", 0.0, 55.0),
+                             ("target_speed", 0.0, 55.0),
+                             ("heading", -1e4, 1e4),
+                             ("x", -1e6, 1e6), ("y", -1e6, 1e6)):
             _v = _ego.get(_k)
             if _v is not None and (isinstance(_v, bool) or
                                    not isinstance(_v, (int, float)) or
-                                   not (0.0 <= float(_v) <= 55.0)):
-                issues.append(f"ego.{_k} {_v!r} out of range [0,55]")
+                                   not (_lo <= float(_v) <= _hi)):
+                issues.append(f"ego.{_k} {_v!r} out of range [{_lo},{_hi}]")
     _dur = scenario.get("duration_s")
     if _dur is not None and (isinstance(_dur, bool) or
                              not isinstance(_dur, (int, float)) or
                              not (0.0 <= float(_dur) <= 86400.0)):
         issues.append(f"duration_s {_dur!r} out of range [0,86400]")
+    # ⑩ R5: pass_criteria / traffic_density 数值残面与 loader 同口径。
+    # max_duration_s=1e308 旧口径直接 defeats fault 窗口门（run_s 巨值
+    # 使远期 fault 照常放行）；density 五字段 1e308 钳 INT_MAX 进 spawn。
+    _crit0 = scenario.get("pass_criteria")
+    if _crit0 is not None:
+        if not isinstance(_crit0, dict):
+            issues.append("pass_criteria is not an object")
+        else:
+            for _k, _lo, _hi in (("max_duration_s", 0.0, 86400.0),
+                                 ("min_avg_speed_mps", 0.0, 55.0),
+                                 ("min_distance_m", 0.0, 1e6)):
+                _v = _crit0.get(_k)
+                if _v is not None and (isinstance(_v, bool) or
+                                       not isinstance(_v, (int, float)) or
+                                       not (_lo < float(_v) <= _hi
+                                            if _k == "max_duration_s"
+                                            else _lo <= float(_v) <= _hi)):
+                    issues.append(f"pass_criteria.{_k} {_v!r} out of "
+                                  f"range ({_lo},{_hi}]" if _k ==
+                                  "max_duration_s" else
+                                  f"pass_criteria.{_k} {_v!r} out of "
+                                  f"range [{_lo},{_hi}]")
+    _td = scenario.get("traffic_density")
+    if _td is not None:
+        if not isinstance(_td, dict):
+            issues.append("traffic_density is not an object")
+        else:
+            for _k, _lo, _hi, _int in (
+                    ("cars_per_km", 0, 1000, True),
+                    ("max_npcs", 0, 512, True),
+                    ("random_seed_offset", 0, 1000000, True),
+                    ("spawn_jitter_m", 0.0, 100.0, False),
+                    ("npc_speed_mps", 0.0, 55.0, False),
+                    ("pedestrian_ratio", 0.0, 1.0, False)):
+                _v = _td.get(_k)
+                if _v is None:
+                    continue
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not (_lo <= float(_v) <= _hi) \
+                        or (_int and float(_v) != int(float(_v))):
+                    issues.append(f"traffic_density.{_k} {_v!r} out of "
+                                  f"range [{_lo},{_hi}]"
+                                  + (" (integer)" if _int else ""))
     _fault = scenario.get("fault_injection")
     if _fault is not None:
-        if not isinstance(_fault, str) or not _fault.strip():
-            issues.append(f"fault_injection {_fault!r} is not a non-empty "
-                          "spec string")
+        # ⑩ R5: 空/纯空白串与 loader/flowsim 同口径 = 未声明（旧
+        # evaluator 判 INCONCLUSIVE、loader 当无声明，口径分叉）。
+        if not isinstance(_fault, str):
+            issues.append(f"fault_injection {_fault!r} is not a spec string")
+        elif not _fault.strip():
+            pass
         else:
             _rules, _ferr = parse_fault_spec(_fault)
             if _ferr:
@@ -2960,7 +3011,8 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
                 if _run_s <= 0:
                     _crit = scenario.get("pass_criteria")
                     if isinstance(_crit, dict) and isinstance(
-                            _crit.get("max_duration_s"), (int, float)):
+                            _crit.get("max_duration_s"), (int, float)) \
+                            and 0 < float(_crit["max_duration_s"]) <= 86400.0:
                         _run_s = float(_crit["max_duration_s"])
                 for _r in _rules:
                     if _run_s > 0 and _r["after_ms"] >= _run_s * 1000.0:
@@ -2969,31 +3021,53 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
                             f"{_r['after_ms']}ms, at/after scenario "
                             f"duration {_run_s:.1f}s — declared fault "
                             "would never occur")
+                    elif _run_s > 0 and _r["duration_ms"] > 0 and \
+                            _r["after_ms"] + _r["duration_ms"] > \
+                            _run_s * 1000.0:
+                        # ⑩ R5: 有限时长 fault 被场景结束截断 = 声明的
+                        # 失效窗口没有完整行使，发生证据不完整。
+                        issues.append(
+                            f"fault_injection on {_r['topic']} window "
+                            f"{_r['after_ms']}.."
+                            f"{_r['after_ms'] + _r['duration_ms']}ms "
+                            f"extends past scenario duration "
+                            f"{_run_s:.1f}s — declared fault window "
+                            "would be truncated")
     return issues
 
 
 def parse_fault_spec(spec: str) -> tuple[list[dict], str | None]:
-    """解析 fault_injection 规格（与 fault_inject.c 同语法）。
+    """解析 fault_injection 规格（与 flowsim fault_spec_valid 同语法）。
 
-    `topic:after_ms[:duration_ms]`，`;` 分隔多条。返回 (rules, error)。
+    `topic:after_ms[:duration_ms]`，`;` 分隔多条，段首尾空白容忍。
+    ⑩ R5 严格对齐：topic 无空白/控制字符且 <64、timing 纯数字
+    （无符号/空格）且 ≤86400000、段数 ≤8、空段非法——旧口径
+    `sensor / lidar:8000`、`after=10**20` evaluator 接受而
+    flowsim 拒绝，声明完整性检查对这两形态不报。
+    返回 (rules, error)。
     """
     rules: list[dict] = []
     for seg in spec.split(";"):
-        seg = seg.strip()
+        seg = seg.strip(" \t")
         if not seg:
             return [], "empty rule segment"
         parts = seg.split(":")
-        if len(parts) not in (2, 3) or not parts[0].strip():
+        if len(parts) not in (2, 3):
             return [], f"rule {seg!r} is not topic:after_ms[:duration_ms]"
-        try:
-            after = int(parts[1])
-            dur = int(parts[2]) if len(parts) == 3 else 0
-        except ValueError:
-            return [], f"rule {seg!r} has non-integer timing"
-        if after < 0 or dur < 0:
-            return [], f"rule {seg!r} has negative timing"
-        rules.append({"topic": parts[0].strip(), "after_ms": after,
-                      "duration_ms": dur})
+        topic = parts[0]
+        if not topic or len(topic) >= 64 or \
+                any(ord(c) <= 0x20 or ord(c) == 0x7f for c in topic):
+            return [], f"rule {seg!r} has an invalid topic"
+        timing = []
+        for _p in parts[1:]:
+            if not _p.isdigit() or len(_p) > 10 or int(_p) > 86400000:
+                return [], f"rule {seg!r} has invalid timing {_p!r} " \
+                           "(want digits, <=86400000)"
+            timing.append(int(_p))
+        rules.append({"topic": topic, "after_ms": timing[0],
+                      "duration_ms": timing[1] if len(timing) > 1 else 0})
+        if len(rules) > 8:
+            return [], "more than 8 fault rules"
     return rules, None
 
 
@@ -3494,7 +3568,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         r"(?:\s+scenario=(\S+)\s+actors=(\d+)\s+roads=(\d+)"
         r"(?:\s+fault_declared=(\d+)\s+fault_applied=(\d+)"
         r"\s+fault_source=(\w+)\s+fault_dropped=(\d+)"
-        r"\s+dump_declared=(\d+)\s+dump_failed=(\d+)\s+dump_rows=(\d+))?)?",
+        r"\s+dump_declared=(\d+)\s+dump_failed=(\d+)\s+dump_rows=(\d+)"
+        r"(?:\s+fault_dropped_by_rule=([0-9]+(?:,[0-9]+)*))?)?)?",
         log_text))
     invariant_match = _inv_matches[-1] if _inv_matches else None
     if not invariant_match:
@@ -3552,6 +3627,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                 failures.append(
                     "deterministic dump write failed during the run "
                     "(marker dump_failed=1) — determinism evidence lost")
+            # ⑩ R5: 声明了 dump 却一行没写（execute 未真正推进）——
+            # 旧口径只查 failed，rows=0 照常过判定。plant gate 有
+            # rows 下限，场景侧同口径要求 rows>0。
+            if invariant_match.group(9) is not None and \
+                    int(invariant_match.group(9)) == 1 and \
+                    invariant_match.group(11) is not None and \
+                    int(invariant_match.group(11)) == 0:
+                failures.append(
+                    "deterministic dump declared but wrote 0 rows "
+                    "(marker dump_declared=1 dump_rows=0) — "
+                    "determinism evidence is empty")
             # ⑩ R4: 声明 fault 必须证明发生。marker 绑 source/段数/
             # 本进程丢弃计数；跨进程（multi sensor 独立进程）发生证据
             # 用样本 topic 累计 pub 在触发窗口内停滞——topic 拼错或
@@ -3578,14 +3664,39 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         f"{invariant_match.group(5)} fault_applied="
                         f"{invariant_match.group(6)} but scenario declares "
                         f"{len(_rules)} rule(s)")
-                elif int(invariant_match.group(8)) > 0 and len(_rules) == 1:
-                    pass  # 单规则且本进程确有发布被丢，发生成立；
-                    # 多规则时总数会掩盖单条未发生，逐 topic 对账
                 else:
-                    for _r in _rules:
-                        _t0 = _r["after_ms"] / 1000.0 + 2.0
-                        _t1 = ((_r["after_ms"] + _r["duration_ms"]) / 1000.0
-                               - 0.5 if _r["duration_ms"] > 0 else 1e9)
+                    # ⑩ R5: 逐规则发生证明，三证据分工——
+                    # (a) per-rule dropped>0：本进程确有该 topic 发布被
+                    #     丢，沉默 topic 的规则 dropped=0 冒充不了；
+                    # (b) pub 尾窗停滞 + 触发前基线增长：跨进程
+                    #     （multi）证据。旧口径只查窗口内不增长，声明
+                    #     一个本来就沉默的 topic 即可假过（两席亲跑）；
+                    # (c) 尾窗 pub 增长 → FAIL，即使 dropped>0（双写者
+                    #     另一进程照常发布正是要抓的形态，旧单规则
+                    #     dropped 捷径绕过 pub 对账）。
+                    # 窗口自适应：尾窗起点 after+min(2s, duration/2)
+                    # （永久 2s），终点 duration 末端/末样本；1s 短时
+                    # fault 尾窗 [after+0.5, after+1] 不再恒空。
+                    _by_rule = None
+                    if invariant_match.group(12) is not None:
+                        _by_rule = [int(x) for x in
+                                    invariant_match.group(12).split(",")]
+                        if len(_by_rule) != len(_rules):
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: marker "
+                                "fault_dropped_by_rule has "
+                                f"{len(_by_rule)} entries but scenario "
+                                f"declares {len(_rules)} rule(s) — "
+                                "per-rule attribution unverified")
+                            _by_rule = None
+                    for _ri, _r in enumerate(_rules):
+                        _after = _r["after_ms"] / 1000.0
+                        _dur_s = _r["duration_ms"] / 1000.0
+                        _dropped_rule = None
+                        if _by_rule is not None:
+                            _dropped_rule = _by_rule[_ri]
+                        elif len(_rules) == 1:
+                            _dropped_rule = int(invariant_match.group(8))
                         _pubs: list[tuple[float, float]] = []
                         for _s in samples:
                             _tm = _sample_time_seconds(_s)
@@ -3597,23 +3708,64 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                         _tp.get("name") == _r["topic"]:
                                     _pubs.append(
                                         (_tm, float(_tp.get("pub", 0) or 0)))
-                        _win = [(t, pub) for t, pub in _pubs
-                                if _t0 <= t <= _t1]
-                        if len(_win) < 2 or _win[-1][0] - _win[0][0] < 1.0:
+                        _pubs.sort()
+                        # 基线：触发前 10s 内 pub 有增长（本来在动）
+                        _pre = [(t, pub) for t, pub in _pubs
+                                if _after - 10.0 <= t <= _after]
+                        _baseline = (len(_pre) >= 2
+                                     and _pre[-1][0] - _pre[0][0] >= 0.5
+                                     and _pre[-1][1] > _pre[0][1])
+                        # 尾窗端点：起点样本取 <= 尾窗起点之末样本
+                        # （不早于触发前 0.26s，防触发前增长误判），
+                        # 终点取 <= fault 末端之末样本（永久取末样本）。
+                        _tail_start = _after + (min(2.0, _dur_s / 2.0)
+                                                if _dur_s > 0 else 2.0)
+                        _tail_end = (_after + _dur_s if _dur_s > 0
+                                     else (_pubs[-1][0] if _pubs else 0.0))
+                        _a_cand = [(t, pub) for t, pub in _pubs
+                                   if _after - 0.26 <= t <= _tail_start]
+                        _b_cand = [(t, pub) for t, pub in _pubs
+                                   if t <= _tail_end + 1e-9]
+                        _span_need = (min(1.0, _dur_s / 2.0)
+                                      if _dur_s > 0 else 1.0)
+                        _win_ok = bool(_a_cand and _b_cand
+                                       and _b_cand[-1][0] > _a_cand[-1][0]
+                                       and _b_cand[-1][0] - _a_cand[-1][0]
+                                       >= _span_need
+                                       and (_dur_s <= 0 or _b_cand[-1][0]
+                                            >= _tail_end
+                                            - max(0.51, _dur_s / 2.0)))
+                        _growth = (_win_ok
+                                   and _b_cand[-1][1] > _a_cand[-1][1])
+                        _stall = _win_ok and not _growth
+                        if _growth:
+                            failures.append(
+                                "fault occurrence: topic "
+                                f"{_r['topic']} kept publishing in the "
+                                f"fault window (pub {_a_cand[-1][1]:.0f} "
+                                f"-> {_b_cand[-1][1]:.0f}) — declared "
+                                "fault did not take effect (topic typo, "
+                                "multi-process rule never reached the "
+                                "publisher, or a second writer kept "
+                                "publishing)")
+                        elif _dropped_rule:
+                            pass  # per-rule dropped>0，发生成立
+                        elif _stall and _baseline:
+                            pass  # 基线在动 + 尾窗停滞，发生成立
+                        elif _stall:
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: topic "
+                                f"{_r['topic']} was silent in the fault "
+                                "window but showed no publishing baseline "
+                                "before the trigger — a topic that never "
+                                "published cannot prove the declared "
+                                "fault occurred")
+                        else:
                             failures.append(
                                 "INCONCLUSIVE [fault occurrence]: no "
                                 f"sample evidence for topic {_r['topic']} "
                                 "in the fault window — occurrence "
                                 "unverified")
-                        elif _win[-1][1] > _win[0][1]:
-                            failures.append(
-                                "fault occurrence: topic "
-                                f"{_r['topic']} kept publishing in the "
-                                f"fault window (pub {_win[0][1]:.0f} -> "
-                                f"{_win[-1][1]:.0f}) — declared fault did "
-                                "not take effect (topic typo or "
-                                "multi-process rule never reached the "
-                                "publisher)")
     if invariant_match and int(invariant_match.group(1)) > 0:
         failures.append(
             f"flowsim invariant failed: total={invariant_match.group(1)} "

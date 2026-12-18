@@ -637,8 +637,17 @@ ScenarioConfig* scenario_load(const char* path) {
         }
     }
 
-    /* pass_criteria */
+    /* pass_criteria。⑩ R5: 数值残面量程门——max_duration_s=1e308
+     * 旧口径照收且直接 defeats fault 窗口门（run_s 巨值使远期 fault
+     * 放行）；在场字段必须有限合量程，类型错不再静默默认。存量
+     * 52 场景实扫 max_duration 15..700、min_avg_speed 0.1..6、
+     * min_distance 30..2800，帽留足余量。 */
     cJSON* jcrit = cJSON_GetObjectItemCaseSensitive(root, "pass_criteria");
+    if (jcrit && !cJSON_IsObject(jcrit)) {
+        LOG_ERROR("scenario", "pass_criteria is not an object in '%s' "
+                  "— refusing", path);
+        scenario_free(sc); cJSON_Delete(root); return NULL;
+    }
     if (cJSON_IsObject(jcrit)) {
         cJSON* j;
         j = cJSON_GetObjectItemCaseSensitive(jcrit, "no_collision");
@@ -647,12 +656,18 @@ ScenarioConfig* scenario_load(const char* path) {
         if (!j || !cJSON_IsBool(j)) sc->criteria.no_collision = true;
         else sc->criteria.no_collision = cJSON_IsTrue(j);
 
-        j = cJSON_GetObjectItemCaseSensitive(jcrit, "max_duration_s");
-        if (cJSON_IsNumber(j)) sc->criteria.max_duration_s = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jcrit, "min_avg_speed_mps");
-        if (cJSON_IsNumber(j)) sc->criteria.min_avg_speed_mps = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jcrit, "min_distance_m");
-        if (cJSON_IsNumber(j)) sc->criteria.min_distance_m = j->valuedouble;
+        if (!json_opt_num(jcrit, "max_duration_s", 0.0, 86400.0,
+                          &sc->criteria.max_duration_s) ||
+            (cJSON_GetObjectItemCaseSensitive(jcrit, "max_duration_s") &&
+             sc->criteria.max_duration_s <= 0.0) ||
+            !json_opt_num(jcrit, "min_avg_speed_mps", 0.0, 55.0,
+                          &sc->criteria.min_avg_speed_mps) ||
+            !json_opt_num(jcrit, "min_distance_m", 0.0, 1e6,
+                          &sc->criteria.min_distance_m)) {
+            LOG_ERROR("scenario", "pass_criteria numeric field out of "
+                      "range in '%s' — refusing", path);
+            scenario_free(sc); cJSON_Delete(root); return NULL;
+        }
     } else {
         sc->criteria.no_collision = true;
     }
@@ -685,7 +700,11 @@ ScenarioConfig* scenario_load(const char* path) {
     /* traffic_density (D3-1, L3 方向三)：可选自动 NPC 密度块
      * 缺省 / 缺字段 → 全零值，flowsim_auto_populate_traffic 视为 disabled
      * （与既有 hand-list 场景完全向后兼容）。
-     * 解析独立出错 → 静默 fallback 到 0，不让单个坏字段阻塞场景加载。 */
+     * ⑩ R5: 在场字段量程门（旧口径 valueint 饱和：cars_per_km/
+     * max_npcs/random_seed_offset=1e308 钳 INT_MAX 进 spawn、
+     * jitter/npc_speed=1e308 原样进配置、pedestrian_ratio 静默钳制）。
+     * 存量实扫 cars 0..50、max_npcs 0..26、jitter 0..8，帽留余量；
+     * 与 evaluator 声明检查同口径（⑨ density 同族，合并对齐）。 */
     sc->traffic_density.cars_per_km          = 0;
     sc->traffic_density.spawn_jitter_m       = 2.0;
     sc->traffic_density.lane_spread          = 1;
@@ -709,27 +728,35 @@ ScenarioConfig* scenario_load(const char* path) {
     }
     sc->traffic_density.zone_count           = 0;
     cJSON* jtd = cJSON_GetObjectItemCaseSensitive(root, "traffic_density");
+    if (jtd && !cJSON_IsObject(jtd)) {
+        LOG_ERROR("scenario", "traffic_density is not an object in '%s' "
+                  "— refusing", path);
+        scenario_free(sc); cJSON_Delete(root); return NULL;
+    }
     if (cJSON_IsObject(jtd)) {
-        cJSON* jv;
-        jv = cJSON_GetObjectItemCaseSensitive(jtd, "cars_per_km");
-        if (cJSON_IsNumber(jv) && jv->valueint >= 0) sc->traffic_density.cars_per_km = jv->valueint;
-        jv = cJSON_GetObjectItemCaseSensitive(jtd, "spawn_jitter_m");
-        if (cJSON_IsNumber(jv) && jv->valuedouble >= 0.0) sc->traffic_density.spawn_jitter_m = jv->valuedouble;
-        jv = cJSON_GetObjectItemCaseSensitive(jtd, "lane_spread");
-        if (cJSON_IsBool(jv)) sc->traffic_density.lane_spread = cJSON_IsTrue(jv) ? 1 : 0;
-        jv = cJSON_GetObjectItemCaseSensitive(jtd, "max_npcs");
-        if (cJSON_IsNumber(jv) && jv->valueint > 0) sc->traffic_density.max_npcs = jv->valueint;
-        jv = cJSON_GetObjectItemCaseSensitive(jtd, "random_seed_offset");
-        if (cJSON_IsNumber(jv)) sc->traffic_density.random_seed_offset = jv->valueint;
-        jv = cJSON_GetObjectItemCaseSensitive(jtd, "npc_speed_mps");
-        if (cJSON_IsNumber(jv) && jv->valuedouble > 0.0)
-            sc->traffic_density.npc_speed_mps = jv->valuedouble;
-        jv = cJSON_GetObjectItemCaseSensitive(jtd, "pedestrian_ratio");
-        if (cJSON_IsNumber(jv)) {
-            double pr = jv->valuedouble;
-            if (pr < 0.0) pr = 0.0;
-            if (pr > 1.0) pr = 1.0;
-            sc->traffic_density.pedestrian_ratio = pr;
+        cJSON* jv = cJSON_GetObjectItemCaseSensitive(jtd, "lane_spread");
+        if (jv && !cJSON_IsBool(jv)) {
+            LOG_ERROR("scenario", "traffic_density.lane_spread is not "
+                      "a bool in '%s' — refusing", path);
+            scenario_free(sc); cJSON_Delete(root); return NULL;
+        }
+        if (cJSON_IsBool(jv))
+            sc->traffic_density.lane_spread = cJSON_IsTrue(jv) ? 1 : 0;
+        if (!json_opt_int(jtd, "cars_per_km", 0, 1000,
+                          &sc->traffic_density.cars_per_km) ||
+            !json_opt_num(jtd, "spawn_jitter_m", 0.0, 100.0,
+                          &sc->traffic_density.spawn_jitter_m) ||
+            !json_opt_int(jtd, "max_npcs", 0, 512,
+                          &sc->traffic_density.max_npcs) ||
+            !json_opt_int(jtd, "random_seed_offset", 0, 1000000,
+                          &sc->traffic_density.random_seed_offset) ||
+            !json_opt_num(jtd, "npc_speed_mps", 0.0, 55.0,
+                          &sc->traffic_density.npc_speed_mps) ||
+            !json_opt_num(jtd, "pedestrian_ratio", 0.0, 1.0,
+                          &sc->traffic_density.pedestrian_ratio)) {
+            LOG_ERROR("scenario", "traffic_density numeric field out "
+                      "of range in '%s' — refusing", path);
+            scenario_free(sc); cJSON_Delete(root); return NULL;
         }
         /* D3-3：时段 / 区域密度窗（可选；解析失败 = 用基线密度） */
         sc->traffic_density.time_window_count = parse_density_windows(
@@ -1222,14 +1249,19 @@ ScenarioConfig* scenario_load(const char* path) {
                     j2 = cJSON_GetObjectItemCaseSensitive(jovk, "ai_state");
                     if (cJSON_IsString(j2) && j2->valuestring)
                         strncpy(o->ai_state, j2->valuestring, sizeof(o->ai_state) - 1);
-                    j2 = cJSON_GetObjectItemCaseSensitive(jovk, "target_offset");
-                    if (cJSON_IsNumber(j2)) o->target_offset = j2->valuedouble;
-                    j2 = cJSON_GetObjectItemCaseSensitive(jovk, "target_vx");
-                    if (cJSON_IsNumber(j2)) o->target_vx = j2->valuedouble;
-                    j2 = cJSON_GetObjectItemCaseSensitive(jovk, "vx");
-                    if (cJSON_IsNumber(j2)) o->vx = j2->valuedouble;
-                    j2 = cJSON_GetObjectItemCaseSensitive(jovk, "vy");
-                    if (cJSON_IsNumber(j2)) o->vy = j2->valuedouble;
+                    /* ⑩ R5: override 数值量程（旧 vx/vy=1e308 照收
+                     * 进物理）；在场必须合量程。 */
+                    if (!json_opt_num(jovk, "target_offset", -100.0, 100.0,
+                                      &o->target_offset) ||
+                        !json_opt_num(jovk, "target_vx", -55.0, 55.0,
+                                      &o->target_vx) ||
+                        !json_opt_num(jovk, "vx", -55.0, 55.0, &o->vx) ||
+                        !json_opt_num(jovk, "vy", -55.0, 55.0, &o->vy)) {
+                        LOG_ERROR("scenario", "actor_override numeric "
+                                  "field out of range in '%s' — refusing",
+                                  path);
+                        scenario_free(sc); cJSON_Delete(root); return NULL;
+                    }
                 }
             }
             s->override_count = nov;

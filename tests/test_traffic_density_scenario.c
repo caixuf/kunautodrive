@@ -80,30 +80,37 @@ static void test_traffic_density_parse_absent(void) {
     PASS();
 }
 
-/* ── Test 3: 字段类型错 → 静默 fallback ── */
+/* ── Test 3: 字段类型错/超量程 → 拒绝加载（⑩ R5 fail-closed）──
+ * 旧契约静默 fallback：cars_per_km=1e308 钳 INT_MAX 进 spawn、
+ * 类型错字段悄悄变默认值，声明≠实际。现与 evaluator 同口径拒绝。 */
 static void test_traffic_density_parse_type_errors(void) {
-    TEST("traffic_density: 字段类型错 → 静默 fallback，不阻塞加载");
+    TEST("traffic_density: 字段类型错 → 拒绝加载（fail-closed）");
     const char* path = "/tmp/_td_typeerr.json";
     write_file(path,
         "{\"name\":\"td_typeerr\",\"actors\":[],"
         "\"traffic_density\":{"
-            "\"cars_per_km\":\"not_a_number\","     /* 类型错 */
-            "\"spawn_jitter_m\":true,"              /* 类型错 */
-            "\"lane_spread\":\"yes\","              /* 类型错 */
-            "\"max_npcs\":-5,"                      /* 负数拒绝 */
-            "\"random_seed_offset\":null"           /* 类型错 */
+            "\"cars_per_km\":\"not_a_number\","
+            "\"spawn_jitter_m\":true,"
+            "\"lane_spread\":\"yes\","
+            "\"max_npcs\":-5,"
+            "\"random_seed_offset\":null"
         "}}");
     ScenarioConfig* sc = scenario_load(path);
-    ASSERT(sc != NULL, "type errors must NOT block scenario_load");
-    if (!sc) { unlink(path); return; }
-    /* 全 default */
-    ASSERT(sc->traffic_density.cars_per_km        == 0, "type err cars_per_km → 0");
-    ASSERT(sc->traffic_density.spawn_jitter_m     > 1.9 && sc->traffic_density.spawn_jitter_m < 2.1,
-           "type err spawn_jitter_m → 2.0");
-    ASSERT(sc->traffic_density.lane_spread        == 1, "type err lane_spread → 1 (default)");
-    ASSERT(sc->traffic_density.max_npcs           == 50, "negative max_npcs → 50 (default)");
-    ASSERT(sc->traffic_density.random_seed_offset == 0, "null random_seed_offset → 0");
-    scenario_free(sc);
+    ASSERT(sc == NULL, "type errors must block scenario_load");
+    if (sc) scenario_free(sc);
+    unlink(path);
+    PASS();
+}
+
+static void test_traffic_density_giant_values_refused(void) {
+    TEST("traffic_density: 1e308 巨值 → 拒绝加载");
+    const char* path = "/tmp/_td_giant.json";
+    write_file(path,
+        "{\"name\":\"td_giant\",\"actors\":[],"
+        "\"traffic_density\":{\"cars_per_km\":1e308}}");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc == NULL, "giant cars_per_km must block scenario_load");
+    if (sc) scenario_free(sc);
     unlink(path);
     PASS();
 }
@@ -215,6 +222,7 @@ int main(void) {
     test_traffic_density_parse_full();
     test_traffic_density_parse_absent();
     test_traffic_density_parse_type_errors();
+    test_traffic_density_giant_values_refused();
     test_traffic_density_serialize_when_enabled();
     test_traffic_density_serialize_when_disabled();
     test_traffic_density_parse_windows();

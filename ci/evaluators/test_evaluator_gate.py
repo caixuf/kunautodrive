@@ -977,6 +977,103 @@ def run_all_checks() -> int:
     check("dump_failed=1 FAILs the scenario",
           any("dump write failed" in x for x in _f35), str(_f35)[:300])
 
+    print("\n[36] ⑩ R5 绕过负例：沉默 topic/短窗/dropped 捷径/dump rows/数值残面")
+    # 沉默 topic 假过：多规则第二条 topic 全程 pub=0、by_rule=5,0
+    _scn36 = dict(_scn_fault)
+    _scn36["fault_injection"] = "sensor/lidar:8000;sensor/camera:8000"
+    _samples36 = _fault_samples(lambda i: min(i, 8) * 10)
+    for _s in _samples36:
+        _s["metrics"]["topics"].append(
+            {"name": "sensor/camera", "pub": 0, "freq": 0.0})
+    _marker36 = ("[INV] summary total=0 scenario=faulty actors=1 roads=2 "
+                 "fault_declared=2 fault_applied=2 fault_source=scenario "
+                 "fault_dropped=5 dump_declared=0 dump_failed=0 "
+                 "dump_rows=0 fault_dropped_by_rule=5,0 "
+                 "(spatial+motion+temporal)\n")
+    _f36 = _score34(_scn36, _samples36, _log_with(_marker36))
+    check("silent second topic cannot prove fault occurrence",
+          any("no publishing baseline" in x for x in _f36), str(_f36)[:300])
+    # 单规则沉默 + dropped=0：停滞无基线 → INCONCLUSIVE
+    _f36 = _score34(_scn_fault, _fault_samples(lambda i: 0),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("silent single topic without baseline is INCONCLUSIVE",
+          any("no publishing baseline" in x for x in _f36), str(_f36)[:300])
+    # 单规则 dropped>0 但 pub 照常增长（双写者）→ FAIL 不走捷径
+    _f36 = _score34(_scn_fault, _fault_samples(lambda i: i * 10),
+                    _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("dropped>0 does not mask topic still publishing",
+          any("kept publishing" in x for x in _f36), str(_f36)[:300])
+    # 1s 短时 fault 真停滞（8s 触发、9s 恢复）→ 发生成立
+    _scn36s = dict(_scn_fault)
+    _scn36s["fault_injection"] = "sensor/lidar:8000:1000"
+    _f36 = _score34(
+        _scn36s,
+        _fault_samples(lambda i: i * 10 if i <= 8 else
+                       80 if i == 9 else 80 + (i - 9) * 10),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("1s fault stall proves occurrence (adaptive window)",
+          not any("fault occurrence" in x for x in _f36), str(_f36)[:300])
+    # 多规则 1s + per-rule dropped 归因 → 发生成立
+    _scn36m = dict(_scn_fault)
+    _scn36m["fault_injection"] = \
+        "sensor/lidar:8000:1000;sensor/camera:8000:1000"
+    _samples36m = _fault_samples(
+        lambda i: i * 10 if i <= 8 else 80 if i == 9 else 80 + (i - 9) * 10)
+    for _i, _s in enumerate(_samples36m):
+        _s["metrics"]["topics"].append(
+            {"name": "sensor/camera",
+             "pub": _i * 10 if _i <= 8 else 80 if _i == 9
+             else 80 + (_i - 9) * 10, "freq": 10.0})
+    _f36 = _score34(_scn36m, _samples36m, _log_with(
+        _marker36.replace("fault_dropped=5", "fault_dropped=80")
+                 .replace("fault_dropped_by_rule=5,0",
+                          "fault_dropped_by_rule=40,40")))
+    check("multi-rule 1s fault with per-rule dropped proves occurrence",
+          not any("fault occurrence" in x for x in _f36), str(_f36)[:300])
+    # dump 声明但 rows=0 → FAIL
+    _f36 = _score34(_scn_fault,
+                    _fault_samples(lambda i: min(i, 8) * 10),
+                    _log_with(_marker.format(src="scenario", drop=3, df=0)
+                              .replace("dump_declared=0", "dump_declared=1")))
+    check("dump_declared=1 with dump_rows=0 FAILs",
+          any("wrote 0 rows" in x for x in _f36), str(_f36)[:300])
+    # 数值残面声明：criteria/density/ego heading/语法不对齐/窗口截断
+    for _label, _scn36d in [
+            ("criteria max_duration 1e308",
+             {"name": "decl", "pass_criteria": {"max_duration_s": 1e308},
+              "actors": [{"id": 0, "type": "car"}]}),
+            ("density cars_per_km 1e308",
+             {"name": "decl", "traffic_density": {"cars_per_km": 1e308},
+              "actors": [{"id": 0, "type": "car"}]}),
+            ("ego heading 1e308",
+             {"name": "decl", "ego": {"heading": 1e308},
+              "actors": [{"id": 0, "type": "car"}]}),
+            ("fault topic with spaces",
+             {"name": "decl", "duration_s": 20,
+              "fault_injection": "sensor / lidar:8000",
+              "actors": [{"id": 0, "type": "car"}]}),
+            ("fault after 10^20",
+             {"name": "decl", "duration_s": 20,
+              "fault_injection": "sensor/lidar:100000000000000000000",
+              "actors": [{"id": 0, "type": "car"}]}),
+            ("finite fault window truncated",
+             {"name": "decl", "duration_s": 10,
+              "fault_injection": "sensor/lidar:8000:5000",
+              "actors": [{"id": 0, "type": "car"}]})]:
+        _f36 = _score34(_scn36d, _one_car, _log_with(
+            "[INV] summary total=0 scenario=decl actors=1 roads=2\n"))
+        check(f"declaration with {_label} is INCONCLUSIVE",
+              any("not reconcilable" in x for x in _f36), str(_f36)[:300])
+    # 空 fault 串 = 未声明（与 loader 同口径，不误报）
+    _scn36e = dict(_scn_fault)
+    _scn36e["fault_injection"] = ""
+    _f36 = _score34(_scn36e, _fault_samples(lambda i: i * 10),
+                    _log_with("[INV] summary total=0 scenario=faulty "
+                              "actors=1 roads=2\n"))
+    check("empty fault_injection is no declaration",
+          not any("fault occurrence" in x or "not reconcilable" in x
+                  for x in _f36), str(_f36)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

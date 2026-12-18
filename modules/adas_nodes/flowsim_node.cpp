@@ -335,7 +335,9 @@ static bool fault_spec_valid(const char* spec, int* out_segments,
                                               : semi - pos);
         pos = (semi == std::string::npos) ? buf.size() + 1 : semi + 1;
         size_t b = seg.find_first_not_of(" \t");
-        if (b == std::string::npos) continue;  /* 空段与 fault_inject 同口径跳过 */
+        /* ⑩ R5: 空段（含尾随 ';'）非法——旧口径跳过，env/声明
+         * "good:1000;;bad" 部分应用冒充全量；与 evaluator 同口径。 */
+        if (b == std::string::npos) return false;
         size_t e = seg.find_last_not_of(" \t");
         seg = seg.substr(b, e - b + 1);
         /* topic:after_ms[:duration_ms]，topic 不含 ':' */
@@ -3964,15 +3966,32 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
      * 清空 → scenario_load 跳过 → 默认空场景（actors=0，NPC 全灭，
      * 2026-08-03 实测回归）。重复 init 时这里同样先清旧状态再解析。 */
     reset_runtime_state();
-    /* ⑩ R4: env 显式给了 FLOW_FAULT_INJECT 却一条规则都没解析出来
-     * （写坏）——旧口径静默当未配置，场景声明顶上、操作者以为覆盖
-     * 生效。显式覆盖意图丢失必须拒绝，不跑干净世界冒充注入跑。 */
+    /* ⑩ R4/R5: env 显式给了 FLOW_FAULT_INJECT 就必须全段可应用——
+     * R4 只查零规则，"good:1000;garbage" 一好一坏时坏段被
+     * fault_inject_init 跳过只留 WARN，操作者以为两条覆盖都生效。
+     * 现在与场景声明同严：fault_spec_valid 全段校验 + 已应用规则数
+     * 对账，不符拒绝，不跑部分注入冒充全量。 */
     if (const char* env_fi = std::getenv("FLOW_FAULT_INJECT")) {
-        if (env_fi[0] != '\0' && !fault_inject_enabled()) {
-            LOG_ERROR("flowsim", "FLOW_FAULT_INJECT='%s' parsed to zero "
-                      "rules — refusing to run without the declared "
-                      "override (fix the spec or unset it)", env_fi);
-            return -1;
+        if (env_fi[0] != '\0') {
+            int env_segments = 0;
+            if (!fault_spec_valid(env_fi, &env_segments)) {
+                LOG_ERROR("flowsim", "FLOW_FAULT_INJECT='%s' is not a "
+                          "valid fault spec (every segment must be "
+                          "topic:after_ms[:duration_ms]) — refusing "
+                          "to run a partial override (fix the spec or "
+                          "unset it)", env_fi);
+                return -1;
+            }
+            if (!fault_inject_enabled() ||
+                fault_inject_rule_count() != env_segments) {
+                LOG_ERROR("flowsim", "FLOW_FAULT_INJECT='%s' is not "
+                          "fully applied (declared segments=%d, applied "
+                          "rules=%d) — refusing to run a partial "
+                          "override (fix the spec or unset it)",
+                          env_fi, env_segments,
+                          fault_inject_rule_count());
+                return -1;
+            }
         }
     }
     /* Operator overrides are scoped to one simulator run.  Other launch paths
@@ -4994,13 +5013,23 @@ static void flowsim_cleanup(void) {
     /* ⑩ R4: marker 前先关 dump、抓 fault 丢弃计数——dump 写失败与
      * fault 实际发生都进 marker 证据，evaluator 不再靠 health/日志猜。 */
     const uint64_t fault_dropped = fault_inject_dropped_count();
+    /* ⑩ R5: 逐规则 dropped 归因进 marker——多规则总数掩盖单条
+     * 未发生/沉默 topic，evaluator 按规则对账。 */
+    std::string fault_by_rule;
+    for (int i = 0; i < fault_inject_rule_count(); i++) {
+        if (i) fault_by_rule += ',';
+        fault_by_rule += std::to_string(
+            (unsigned long long)fault_inject_rule_dropped_count(i));
+    }
+    if (fault_by_rule.empty()) fault_by_rule = "0";
     close_deterministic_dump(g.started_ok);
     if (g.init_committed && g.started_ok) {
         fprintf(stderr,
                 "[INV] summary total=%u scenario=%s actors=%d roads=%d "
                 "fault_declared=%d fault_applied=%d fault_source=%s "
                 "fault_dropped=%llu dump_declared=%d dump_failed=%d "
-                "dump_rows=%llu (spatial+motion+temporal)\n",
+                "dump_rows=%llu fault_dropped_by_rule=%s "
+                "(spatial+motion+temporal)\n",
                 inv_fails, g.bound_scenario_name, g.bound_actor_count,
                 g.bound_road_count, g.bound_fault_declared,
                 g.bound_fault_applied,
@@ -5009,7 +5038,8 @@ static void flowsim_cleanup(void) {
                 (unsigned long long)fault_dropped,
                 g.deterministic_dump_path[0] ? 1 : 0,
                 g.deterministic_dump_failed ? 1 : 0,
-                (unsigned long long)g.deterministic_dump_rows);
+                (unsigned long long)g.deterministic_dump_rows,
+                fault_by_rule.c_str());
     } else {
         LOG_ERROR("flowsim",
                   "cleanup without committed+started world (committed=%d started=%d) "
