@@ -127,9 +127,19 @@ void transport_loan_abort(Transport* t, TransportLoan* loan);
 int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data);
 
-/** 取消订阅 */
+/** 取消订阅（按 topic+callback 匹配；user_data 取 route 中登记值）。
+ * 注意：同一 topic 上多个订阅者共用 callback 时匹配不精确，
+ * 精确退订（含等待在途回调完成）用 transport_unsubscribe_ex。 */
 int transport_unsubscribe(Transport* t, const char* topic,
                           MessageCallback callback);
+
+/** 精确取消订阅：按 (topic, callback, user_data) 三元组匹配，并等待
+ * 该订阅上在途回调全部完成才返回。节点 init 部分失败回滚 / cleanup
+ * 后 dlclose 前必须走此路径，否则 bus 里残留回调指针指向已卸载 .so，
+ * 后续该 topic 一发布即跳入解除映射内存（⑭ R7，⑧ R9 同族实锤）。
+ * 返回 0=找到并退订，-1=未找到。 */
+int transport_unsubscribe_ex(Transport* t, const char* topic,
+                             MessageCallback callback, void* user_data);
 
 /* ══════════════════════════════════════════════════════════ */
 /* 状态查询                                                    */

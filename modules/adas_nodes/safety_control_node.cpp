@@ -129,6 +129,13 @@ struct SafetyContext {
      * steer/mode/gear 不再能自授豁免。 */
     /* 单 atomic 打包 (wall_us<<1)|maneuver，防旧 true+新时间戳撕裂读 */
     std::atomic<uint64_t> traj_evidence_packed{0};
+    /* 已成功订阅数 + 服务注册标记（⑭ R7）：init 部分失败回滚 /
+     * cleanup 退订注销 / re-init 先退旧订以此为准。 */
+    int subscribed_count{0};
+    bool service_registered{false};
+    /* BusQueueBridge（raw 主输入）订阅是否成立：不成立 health
+     * 必须显形，看门狗制动兜底不等于节点健康。 */
+    std::atomic<int> bridge_ok{1};
 };
 
 SafetyContext g;
@@ -683,6 +690,15 @@ protected:
          * run 均在启动后 1-3s 永久挂起（control/cmd 断流 → 内置巡航追尾）。
          * 桥订阅生命周期=节点，5ms 轮询取槽，不再依赖事件唤醒。 */
         BusQueueBridge cmd_bridge(bus(), {"control/raw_cmd", "inference/raw_cmd"});
+        g.bridge_ok.store(cmd_bridge.ok() ? 1 : 0);
+        if (!cmd_bridge.ok()) {
+            LOG_ERROR("safety_control",
+                      "BusQueueBridge subscribe failed (%d topic(s)); "
+                      "raw_cmd main input surface incomplete",
+                      cmd_bridge.subscribe_failures());
+            health_record_error("safety_control",
+                                "raw_cmd bridge subscribe failed");
+        }
         ArbiterState arbiter;
 
         LOG_INFO("safety_control", "safety gate started (bus bridge polling + dynamic arbiter)");
@@ -1326,8 +1342,40 @@ const char* s_inputs[] = {"control/raw_cmd", "inference/raw_cmd", TOPIC_FUSION_L
 const char* s_outputs[] = {"control/cmd", "control/cmd/text", "safety/evidence", nullptr};
 extern NodePlugin s_plugin;
 
+/* 订阅表单源（⑭ R7）：init 顺序订阅、部分失败回滚、cleanup
+ * 退订、re-init 退旧订共用同一张表。raw 主输入走 BusQueueBridge
+ * （run() 内构造，订阅失败进 bridge_ok/health），本表是 init
+ * 显式订阅面。launcher 对 init 失败节点随即 dlclose，残留回调
+ * 指向已卸载 .so 是合并阻断级。 */
+static const struct { const char* topic; MessageCallback cb; } kSafetySubs[] = {
+    { TOPIC_FUSION_LOCALIZATION, on_fusion },
+    { TOPIC_PERCEPTION_OBSTACLES, on_perception_obstacles },
+    { TOPIC_SAFETY_MRM,          on_mrm_request },
+    { TOPIC_PLANNING_TRAJECTORY, on_trajectory_evidence },
+};
+static constexpr int kSafetySubCount =
+    (int)(sizeof(kSafetySubs) / sizeof(kSafetySubs[0]));
+
+static void safety_unsubscribe_all() {
+    while (g.subscribed_count > 0) {
+        g.subscribed_count--;
+        if (g.transport)
+            transport_unsubscribe_ex(g.transport,
+                                     kSafetySubs[g.subscribed_count].topic,
+                                     kSafetySubs[g.subscribed_count].cb,
+                                     nullptr);
+    }
+    if (g.service_registered && g.bus) {
+        message_bus_unregister_service(g.bus, "safety/status");
+        g.service_registered = false;
+    }
+}
+
 int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discovery,
                 Scheduler* scheduler, const char* params_json) {
+    /* re-init：先退旧订/注销旧服务（用旧 transport/bus）。 */
+    if (g.subscribed_count > 0 || g.service_registered)
+        safety_unsubscribe_all();
     g.bus = bus;
     g.transport = transport;
     g.discovery = discovery;
@@ -1339,6 +1387,7 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
     g.automation_stop.store(0);
     g.mrm_active.store(false);
     g.traj_evidence_packed.store(0);
+    g.bridge_ok.store(1);
     health_init();
     health_register("safety_control",
                     (HealthCapability)(HEALTH_CAP_CONTROL | HEALTH_CAP_SAFETY_CRITICAL));
@@ -1389,19 +1438,37 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
 
     /* 订阅/广播 rc 全查（⑭ R6）：状态/障碍/MRM/机动证据任一订阅
      * 失败 = 安全包络输入残缺，init 直接失败，不得带病启动。 */
-    if (transport_subscribe(transport, TOPIC_FUSION_LOCALIZATION, on_fusion, nullptr) != 0 ||
-        transport_subscribe(transport, TOPIC_PERCEPTION_OBSTACLES, on_perception_obstacles, nullptr) != 0 ||
-        transport_subscribe(transport, TOPIC_SAFETY_MRM, on_mrm_request, nullptr) != 0 ||
-        transport_subscribe(transport, TOPIC_PLANNING_TRAJECTORY, on_trajectory_evidence, nullptr) != 0 ||
-        transport_advertise(transport, "control/cmd", CONTROL_CMD_TYPE_ID) != 0 ||
-        transport_advertise(transport, "control/cmd/text", 0u) != 0 ||
-        transport_advertise(transport, "safety/evidence", 0u) != 0) {
-        LOG_ERROR("safety_control", "subscribe/advertise failed; refusing to start");
-        return -1;
+    for (int i = 0; i < kSafetySubCount; i++) {
+        if (transport_subscribe(transport, kSafetySubs[i].topic,
+                                kSafetySubs[i].cb, nullptr) != 0) {
+            LOG_ERROR("safety_control",
+                      "subscribe %s failed; refusing to start",
+                      kSafetySubs[i].topic);
+            safety_unsubscribe_all();  /* 回滚已成功的前序订阅 */
+            return -1;
+        }
+        g.subscribed_count++;
+    }
+    {
+        const struct { const char* topic; uint32_t type_id; } kAdv[] = {
+            { "control/cmd",      CONTROL_CMD_TYPE_ID },
+            { "control/cmd/text", 0u },
+            { "safety/evidence",  0u },
+        };
+        for (const auto& a : kAdv) {
+            if (transport_advertise(transport, a.topic, a.type_id) != 0) {
+                LOG_ERROR("safety_control",
+                          "advertise %s failed; refusing to start", a.topic);
+                safety_unsubscribe_all();
+                return -1;
+            }
+        }
     }
 
-    /* §n: 注册 Req/Reply 服务 — 查询安全状态 */
-    message_bus_register_service(bus, "safety/status", [](const Message* req, Message* rep, void*) {
+    /* §n: 注册 Req/Reply 服务 — 查询安全状态。rc 全查（⑭ R7）：
+     * 服务回调同样是 .so 内代码指针，注册失败/回滚注销与订阅
+     * 同口径。 */
+    if (message_bus_register_service(bus, "safety/status", [](const Message* req, Message* rep, void*) {
         (void)req;
         char buf[128];
         int n = snprintf(buf, sizeof(buf),
@@ -1412,7 +1479,13 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
             memcpy(rep->data, buf, (size_t)n);
             rep->data_size = (uint32_t)n;
         }
-    }, nullptr);
+    }, nullptr) != 0) {
+        LOG_ERROR("safety_control",
+                  "register safety/status service failed; refusing to start");
+        safety_unsubscribe_all();
+        return -1;
+    }
+    g.service_registered = true;
 
     /* discovery 拓扑声明 best-effort（dlopen 单进程共享容量 32，
      * safety 靠后启动常已满）：失败 WARN 显形，不作致命门——
@@ -1430,6 +1503,7 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
     g.task_wrapper = safety_control_create(&tcfg, bus);
     if (!g.task_wrapper) {
         LOG_ERROR("safety_control", "safety_control_create failed");
+        safety_unsubscribe_all();
         return -1;
     }
     g.task_wrapper->impl->set_params(transport, g.params);
@@ -1464,12 +1538,14 @@ void safety_cleanup() {
         safety_control_destroy(g.task_wrapper);
         g.task_wrapper = nullptr;
     }
+    /* 退订/注销服务并等待在途回调完成（⑭ R7）：dlclose 安全。 */
+    safety_unsubscribe_all();
     s_plugin.taskbase = nullptr;
     LOG_INFO("safety_control", "cleanup done");
 }
 
 int safety_health() {
-    return g.task_wrapper ? 0 : -1;
+    return (g.task_wrapper && g.bridge_ok.load()) ? 0 : -1;
 }
 
 NodePlugin s_plugin = {

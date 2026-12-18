@@ -126,20 +126,55 @@ NAME_TO_SRC = {
 # name 猜测（name 正是可伪造的那一面）；无 library_path 的旧配置
 # 才回退 name。未知身份在 check_config 里显式报错，不静默跳过。
 def library_identity(proc: dict) -> str | None:
-    lib = str(proc.get("library_path") or "")
-    if not lib:
+    """从 proc 的 library_path 推导节点身份（⑭ R5/R7）。
+
+    身份必须绑文件形态而不只是文件名（R7 架构席亲跑：manual 的
+    .so 复制改名为 /tmp/libsafety_control_node.so + control 共存，
+    只看 basename 时 gate 无报错，manual 可冒充 safety 写出口）。
+    要求路径形态为 [.../]<build 目录>/lib/<文件名>：
+      - build 目录：build / build-<后缀> / build_<后缀>
+        （存量 build、build-win；worktree 构建 build-control 等）
+      - 父目录恰为 lib
+      - 文件名精确重构：.so/.dylib 为 lib<stem>.<ext>，
+        .dll 为 <stem>.dll（Windows 存量无 lib 前缀）
+      - stem 为 <ident>_node，或存量例外 sensor_model
+    不满足任一条返回 None（调用方报错，不回退实例名）。
+    残余：把冒充文件复制进 build/lib 并改成 safety 名仍过 gate
+    ——内容/符号核对不在 gate 能力内（CI checkout 里文件可能
+    不存在），属部署面；运行层冲突锁存是纵深防线。
+    """
+    library_path = str(proc.get("library_path") or "")
+    if not library_path:
         return None
-    stem = Path(lib.replace("\\", "/")).name
-    for suffix in (".so", ".dll", ".dylib"):
-        if stem.endswith(suffix):
-            stem = stem[: -len(suffix)]
+    parts = [p for p in library_path.replace("\\", "/").split("/") if p]
+    if len(parts) < 3:
+        return None
+    filename, parent, grandparent = parts[-1], parts[-2], parts[-3]
+    if parent != "lib":
+        return None
+    if not re.fullmatch(r"build(?:[-_][A-Za-z0-9_.-]+)?", grandparent):
+        return None
+    stem = None
+    for ext in (".so", ".dylib"):
+        if filename.endswith(ext):
+            base = filename[: -len(ext)]
+            if not base.startswith("lib") or len(base) <= 3:
+                return None
+            stem = base[3:]
             break
-    if stem.startswith("lib"):
-        stem = stem[3:]
+    if stem is None and filename.endswith(".dll"):
+        stem = filename[: -len(".dll")]
+        if stem.startswith("lib"):
+            return None  # Windows 存量形态无 lib 前缀，多了即伪造形态
+    if not stem:
+        return None
     if stem in NAME_TO_SRC:
         return stem
     if stem.endswith("_node") and stem[: -len("_node")] in NAME_TO_SRC:
         return stem[: -len("_node")]
+    # 存量例外：libsensor_model.so / sensor_model.dll（无 _node 后缀）
+    if stem == "sensor_model" and "sensor_model" in NAME_TO_SRC:
+        return "sensor_model"
     return None
 
 
@@ -292,7 +327,15 @@ def check_config(path: Path, macros: dict[str, str],
 # 绕不过），且按进程条目计数：两个同名/同库进程条目就是两个写者，
 # 不因名字相同合并成一个。运行层 manual 另订阅 control/raw_cmd/text
 # 观测 control 在写 raw 时锁存停发，覆盖绕过配置门的动态共存。
-EXCLUSIVE_WRITER_TOPICS = {"control/cmd", "control/raw_cmd"}
+EXCLUSIVE_WRITER_TOPICS = {
+    "control/cmd",
+    "control/raw_cmd",
+    # 文本镜像同为单写者（⑭ R7）：cmd/text 是 manual 下游存活
+    # 证据、raw_cmd/text 是 manual 冲突检测唯一证据，非单写者
+    # 时可伪造 safety 存活 / 触发 manual 锁存停发。
+    "control/cmd/text",
+    "control/raw_cmd/text",
+}
 
 
 def check_exclusive_writers(path: Path, macros: dict[str, str]) -> list[str]:

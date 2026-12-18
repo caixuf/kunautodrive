@@ -35,6 +35,7 @@
 #include "sensor_model_weather.h"
 #include "slam_math.h"
 #include "safety_arbiter.h"
+#include "transport.h"  /* ⑭ R7 init 回滚退订负例 */
 #include "traj_safety.h"
 #include "lidar_scan.h"
 #include "radar_model.h"
@@ -63,6 +64,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>  /* usleep: R7 回滚负例等异步分发 */
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -967,6 +969,48 @@ static void test_safety_r5_vstate_fields_writer(void) {
     PASS();
 }
 
+/* ⑭ R7：init 部分失败回滚的真实模式负例——先成功订阅 A 路，
+ * 第二路订阅失败（NULL 回调，bus 拒绝），transport 必须传播
+ * 失败 rc（旧实现吞 rc 恒报 0）；随后按回滚路径
+ * transport_unsubscribe_ex 退订 A，再发布 A 不得再进回调
+ * （残留回调 + dlclose = 跳入解除映射内存）。退订后系统仍
+ * 可用：重新订阅 A 发布能收到。 */
+static int g_r7_cb_count = 0;
+static void r7_count_cb(const Message* msg, void* user_data) {
+    (void)msg; (void)user_data;
+    g_r7_cb_count++;
+}
+static void test_safety_r7_init_rollback_unsubscribe(void) {
+    TEST("safety R7: subscribe rc propagation + rollback unsubscribe");
+    MessageBus* bus = message_bus_create("r7_rollback");
+    ASSERT(bus != NULL, "bus create");
+    Transport* tr = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(tr != NULL, "transport create");
+    g_r7_cb_count = 0;
+    ASSERT_EQ(transport_subscribe(tr, "r7/topic_a", r7_count_cb, NULL), 0,
+              "first subscribe ok");
+    ASSERT(transport_subscribe(tr, "r7/topic_b", NULL, NULL) != 0,
+                "second subscribe failure must propagate rc");
+    ASSERT_EQ(transport_unsubscribe_ex(tr, "r7/topic_a", r7_count_cb, NULL),
+              0, "rollback unsubscribe found");
+    const char payload[] = "x";
+    message_bus_publish(bus, "r7/topic_a", "r7_test", payload,
+                        (uint32_t)sizeof(payload));
+    usleep(100000);  /* bus 异步分发：等足窗口再断言无回调 */
+    ASSERT_EQ(g_r7_cb_count, 0, "no callback after rollback unsubscribe");
+    ASSERT_EQ(transport_subscribe(tr, "r7/topic_a", r7_count_cb, NULL), 0,
+              "resubscribe after rollback ok");
+    message_bus_publish(bus, "r7/topic_a", "r7_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && g_r7_cb_count == 0; i++) usleep(10000);
+    ASSERT_EQ(g_r7_cb_count, 1, "callback fires after resubscribe");
+    ASSERT_EQ(transport_unsubscribe_ex(tr, "r7/topic_a", r7_count_cb, NULL),
+              0, "cleanup unsubscribe");
+    transport_destroy(tr);
+    message_bus_destroy(bus);
+    PASS();
+}
+
 /* ⑭ R6 负例：manual 改发 raw_cmd 经 safety 出口后的下游存活口径。
  * safety 缺席时 raw 无人消费，manual 不得报健康假装驾驶。 */
 static void test_safety_r6_manual_downstream(void) {
@@ -999,6 +1043,15 @@ static void test_safety_r6_manual_downstream(void) {
     /* 时钟回拨不享宽限 */
     ASSERT_EQ(safety_manual_downstream_healthy(started - 1ULL, started, 0), 0,
               "clock rollback -> no grace");
+    /* R7：镜像已见后变陈旧，哪怕还在启动宽限窗内也不健康
+     * （宽限只给从未见镜像；旧实现宽限分支不看 last_mirror）。 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  started + 1500000ULL, started, started + 100000ULL),
+              0, "seen-then-stale mirror inside grace -> unhealthy");
+    /* R7：未来镜像戳在宽限窗内同样不健康（时钟异常）。 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  started + 500000ULL, started, started + 1500000ULL),
+              0, "future mirror stamp inside grace -> unhealthy");
     PASS();
 }
 
@@ -3137,6 +3190,7 @@ int main(void) {
     test_safety_r3_tor_shape_grace_conf();
     test_safety_r4_shape_grace_brake_range();
     test_safety_r5_vstate_fields_writer();
+    test_safety_r7_init_rollback_unsubscribe();
     test_safety_r6_manual_downstream();
     test_pwm_nonfinite_fail_closed();
 

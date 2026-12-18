@@ -435,14 +435,30 @@ int transport_subscribe(Transport* t, const char* topic,
     r->local_cb       = callback;
     r->local_user_data = user_data;
     r->route = determine_route(t, topic);
+    RouteType route_snapshot = r->route;
     pthread_mutex_unlock(&t->mutex);
 
-    /* Subscribe to local bus (always, as fallback) */
-    message_bus_subscribe(t->bus, topic, callback, user_data);
+    /* Subscribe to local bus (always, as fallback)。rc 必须传播
+     * （⑭ R7）：旧实现吞掉 message_bus_subscribe 的返回值恒报 0，
+     * 订阅表满等失败时调用方 init 的 rc 全查形同虚设——防线订阅
+     * 静默不存在还报启动成功。失败时回滚 route 登记。 */
+    int bus_rc = message_bus_subscribe(t->bus, topic, callback, user_data);
+    if (bus_rc != 0) {
+        pthread_mutex_lock(&t->mutex);
+        if (r->local_cb == callback && r->local_user_data == user_data) {
+            r->is_subscriber = false;
+            r->local_cb = NULL;
+            r->local_user_data = NULL;
+        }
+        pthread_mutex_unlock(&t->mutex);
+        LOG_ERROR("transport", "subscribe '%s' failed on local bus rc=%d",
+                  topic, bus_rc);
+        return bus_rc;
+    }
 
     /* For IPC policy/routes, set up IPC subscriber.
      * Slow open done outside lock; result written back under lock. */
-    if ((t->policy == TRANSPORT_IPC || r->route == ROUTE_IPC)) {
+    if ((t->policy == TRANSPORT_IPC || route_snapshot == ROUTE_IPC)) {
         char ch_name[256];
         topic_to_ipc_name(topic, ch_name, sizeof(ch_name));
         IpcChannel* ipc_ch = NULL;
@@ -469,7 +485,7 @@ int transport_subscribe(Transport* t, const char* topic,
                 pthread_mutex_unlock(&t->mutex);
                 ipc_channel_close(ipc_ch);
                 free(ctx);
-                LOG_INFO("transport", "subscribe '%s' (route=%d)", topic, (int)r->route);
+                LOG_INFO("transport", "subscribe '%s' (route=%d)", topic, (int)route_snapshot);
                 return 0;
             }
             pthread_mutex_unlock(&t->mutex);
@@ -479,31 +495,63 @@ int transport_subscribe(Transport* t, const char* topic,
         }
     }
 
-    LOG_INFO("transport", "subscribe '%s' (route=%d)", topic, (int)r->route);
+    LOG_INFO("transport", "subscribe '%s' (route=%d)", topic, (int)route_snapshot);
     return 0;
 }
 
-int transport_unsubscribe(Transport* t, const char* topic,
-                          MessageCallback callback) {
-    if (!t || !topic) return ERR_INVALID_PARAM;
+int transport_unsubscribe_ex(Transport* t, const char* topic,
+                             MessageCallback callback, void* user_data) {
+    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
 
-    message_bus_unsubscribe(t->bus, topic, callback);
+    /* 精确三元组退订 + 等待在途回调完成（message_bus_unsubscribe_ex
+     * 语义）：返回后保证没有线程还会进入该回调，dlclose 才安全。 */
+    int rc = message_bus_unsubscribe_ex(t->bus, topic, callback, user_data);
 
     pthread_mutex_lock(&t->mutex);
     for (int i = 0; i < t->route_count; i++) {
         if (strcmp(t->routes[i].topic, topic) == 0) {
-            if (t->routes[i].ipc_channel) {
-                ipc_channel_close(t->routes[i].ipc_channel);
-                t->routes[i].ipc_channel = NULL;
-                free(t->routes[i].ipc_relay_ctx);
-                t->routes[i].ipc_relay_ctx = NULL;
+            /* route 是 transport 级单槽（多节点共享 transport 时后订
+             * 覆盖先订）：只有登记的正是本订阅者才清 route 与 IPC
+             * 中继，不得误拆别人的通道。 */
+            if (t->routes[i].local_cb == callback &&
+                t->routes[i].local_user_data == user_data) {
+                if (t->routes[i].ipc_channel) {
+                    ipc_channel_close(t->routes[i].ipc_channel);
+                    t->routes[i].ipc_channel = NULL;
+                    free(t->routes[i].ipc_relay_ctx);
+                    t->routes[i].ipc_relay_ctx = NULL;
+                }
+                t->routes[i].is_subscriber = false;
+                t->routes[i].local_cb = NULL;
+                t->routes[i].local_user_data = NULL;
             }
-            t->routes[i].is_subscriber = false;
             break;
         }
     }
     pthread_mutex_unlock(&t->mutex);
-    return 0;
+    return rc;
+}
+
+int transport_unsubscribe(Transport* t, const char* topic,
+                          MessageCallback callback) {
+    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
+    /* user_data 取 route 登记值走精确退订；route 未登记本回调时
+     * 退回旧的 callback-only 匹配（存量调用方兼容）。 */
+    void* user_data = NULL;
+    bool registered = false;
+    pthread_mutex_lock(&t->mutex);
+    for (int i = 0; i < t->route_count; i++) {
+        if (strcmp(t->routes[i].topic, topic) == 0 &&
+            t->routes[i].local_cb == callback) {
+            user_data = t->routes[i].local_user_data;
+            registered = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&t->mutex);
+    if (registered)
+        return transport_unsubscribe_ex(t, topic, callback, user_data);
+    return message_bus_unsubscribe(t->bus, topic, callback);
 }
 
 RouteType transport_route_type(Transport* t, const char* topic) {

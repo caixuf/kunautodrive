@@ -92,6 +92,12 @@ static const TransitionRule g_ctl_transitions[] = {
 
 struct ControlContext {
     Transport*        transport{nullptr};
+    /* 已成功订阅数（⑭ R7）：init 部分失败回滚 / cleanup 退订 /
+     * re-init 先退旧订以此计数为准，订阅表 kControlSubs 单源。 */
+    int subscribed_count{0};
+    /* BusQueueBridge 订阅是否成立（⑭ R7）：桥订阅失败时 fusion/
+     * trajectory 唤醒面残缺，health 必须显形不得报绿。 */
+    std::atomic<int> bridge_ok{1};
     DiscoveryManager* discovery{nullptr};
     Scheduler*        scheduler{nullptr};
 
@@ -681,6 +687,12 @@ protected:
         /* BusQueueBridge 常驻订阅，替代 select_for 每次循环反复注册/退订 */
         BusQueueBridge ctrl_bridge(bus(),
             {TOPIC_FUSION_LOCALIZATION, TOPIC_PLANNING_TRAJECTORY});
+        g.bridge_ok.store(ctrl_bridge.ok() ? 1 : 0);
+        if (!ctrl_bridge.ok())
+            LOG_ERROR("control",
+                      "BusQueueBridge subscribe failed (%d topic(s)); "
+                      "fusion/trajectory wakeup surface incomplete",
+                      ctrl_bridge.subscribe_failures());
         while (!should_stop()) {
             /* recv_any_for: 等待 fusion 或 planning 消息（消息驱动），
              * 50ms 超时兜底保持 DATA_TIMEOUT fallback 及时性。 */
@@ -1666,13 +1678,44 @@ static void on_mrm_request(const Message* msg, void* user_data) {
 }
 
 static const char* s_inputs[]  = { TOPIC_FUSION_LOCALIZATION, TOPIC_VEHICLE_STATE, TOPIC_PLANNING_TRAJECTORY, TOPIC_PLANNING_BEHAVIOR, TOPIC_SAFETY_MRM, nullptr };
-static const char* s_outputs[] = { TOPIC_CONTROL_RAW_CMD, nullptr };
+/* control/raw_cmd/text 是 control 独有文本镜像（manual 冲突检测
+ * 唯一证据）：R7 前实发未声明，gate 看不见、镜像被改掉 manual
+ * 冲突检测静默死亡。声明入册 + gate 单写者（与 safety 的
+ * control/cmd/text 同口径）。 */
+static const char* s_outputs[] = { TOPIC_CONTROL_RAW_CMD,
+                                   TOPIC_CONTROL_RAW_CMD_TEXT, nullptr };
+
+/* 订阅表单源（⑭ R7）：init 顺序订阅、部分失败回滚、cleanup
+ * 退订、re-init 退旧订共用同一张表。launcher 对 init 失败节点
+ * 随即 dlclose，残留回调指向已卸载 .so 是合并阻断级。 */
+static const struct { const char* topic; MessageCallback cb; } kControlSubs[] = {
+    { TOPIC_FUSION_LOCALIZATION, on_fusion },
+    { TOPIC_VEHICLE_STATE,       on_vehicle_state },
+    { TOPIC_PLANNING_TRAJECTORY, on_trajectory },
+    { TOPIC_PLANNING_BEHAVIOR,   on_planning_behavior },
+    { TOPIC_SAFETY_MRM,          on_mrm_request },
+};
+static constexpr int kControlSubCount =
+    (int)(sizeof(kControlSubs) / sizeof(kControlSubs[0]));
+
+static void control_unsubscribe_all() {
+    while (g.subscribed_count > 0) {
+        g.subscribed_count--;
+        if (g.transport)
+            transport_unsubscribe_ex(g.transport,
+                                     kControlSubs[g.subscribed_count].topic,
+                                     kControlSubs[g.subscribed_count].cb,
+                                     nullptr);
+    }
+}
 
 extern NodePlugin s_plugin;  /* 前向声明：定义在文件末尾 */
 
 static int control_init(MessageBus* bus, Transport* transport,
                         DiscoveryManager* discovery, Scheduler* scheduler,
                         const char* params_json) {
+    /* re-init：先退旧订（用旧 transport），不得双份订阅叠加。 */
+    if (g.subscribed_count > 0) control_unsubscribe_all();
     /* 清零并重新初始化 */
     g.transport    = transport;
     g.discovery    = discovery;
@@ -1708,6 +1751,13 @@ static int control_init(MessageBus* bus, Transport* transport,
     g.last_yaw_rate_us.store(0);
     g.last_vstate_us.store(0);
     g.last_planning_us.store(0);
+    /* R7 补齐重置清单：ref_path 戳 / MRM 锁存 / bridge 状态
+     * re-init 不得残留上一世的值。 */
+    g.last_ref_path_us.store(0);
+    g.mrm_active.store(0);
+    g.automation_stop.store(0);
+    g.bridge_ok.store(1);
+    g.last_ctrl_us = 0;
 
     g.stuck_timer = 0.0;
     g.speed_zero_timer = 0.0;
@@ -1854,17 +1904,32 @@ static int control_init(MessageBus* bus, Transport* transport,
 
     /* 订阅/广播 rc 全查（⑭ R6）：任一关键订阅失败 = 输入面残缺，
      * init 直接失败，不得带病启动后靠 DATA_TIMEOUT 假装在控制。 */
-    if (transport_subscribe(transport, TOPIC_FUSION_LOCALIZATION, on_fusion, nullptr) != 0 ||
-        transport_subscribe(transport, TOPIC_VEHICLE_STATE, on_vehicle_state, nullptr) != 0 ||
-        transport_subscribe(transport, TOPIC_PLANNING_TRAJECTORY, on_trajectory, nullptr) != 0 ||
-        transport_subscribe(transport, TOPIC_PLANNING_BEHAVIOR, on_planning_behavior, nullptr) != 0 ||
-        transport_subscribe(transport, TOPIC_SAFETY_MRM, on_mrm_request, nullptr) != 0 ||
-        transport_advertise(transport, TOPIC_CONTROL_RAW_CMD, CONTROLRAW_TYPE_ID) != 0 ||
-        transport_advertise(transport, TOPIC_CONTROL_DEBUG, 0u) != 0 ||
-        transport_advertise(transport, TOPIC_CONTROL_CTE, 0u) != 0 ||
-        transport_advertise(transport, TOPIC_CONTROL_LDW, 0u) != 0) {
-        LOG_ERROR("control", "subscribe/advertise failed; refusing to start");
-        return -1;
+    for (int i = 0; i < kControlSubCount; i++) {
+        if (transport_subscribe(transport, kControlSubs[i].topic,
+                                kControlSubs[i].cb, nullptr) != 0) {
+            LOG_ERROR("control", "subscribe %s failed; refusing to start",
+                      kControlSubs[i].topic);
+            control_unsubscribe_all();  /* 回滚已成功的前序订阅 */
+            return -1;
+        }
+        g.subscribed_count++;
+    }
+    {
+        const struct { const char* topic; uint32_t type_id; } kAdv[] = {
+            { TOPIC_CONTROL_RAW_CMD,      CONTROLRAW_TYPE_ID },
+            { TOPIC_CONTROL_RAW_CMD_TEXT, 0u },
+            { TOPIC_CONTROL_DEBUG,        0u },
+            { TOPIC_CONTROL_CTE,          0u },
+            { TOPIC_CONTROL_LDW,          0u },
+        };
+        for (const auto& a : kAdv) {
+            if (transport_advertise(transport, a.topic, a.type_id) != 0) {
+                LOG_ERROR("control", "advertise %s failed; refusing to start",
+                          a.topic);
+                control_unsubscribe_all();
+                return -1;
+            }
+        }
     }
     /* discovery 拓扑声明 best-effort（dlopen 单进程共享容量 32，
      * 后启动节点可能已满）：失败 WARN 显形，不作致命门。 */
@@ -1887,6 +1952,7 @@ static int control_init(MessageBus* bus, Transport* transport,
     g.task_wrapper = control_create(&tcfg, bus);
     if (!g.task_wrapper) {
         LOG_ERROR("control", "control_create failed");
+        control_unsubscribe_all();
         return -1;
     }
     g.task_wrapper->impl->set_params(transport);
@@ -1932,12 +1998,16 @@ static void control_cleanup(void) {
         control_destroy(g.task_wrapper);
         g.task_wrapper = nullptr;
     }
+    /* 退订并等待在途回调完成（⑭ R7）：cleanup 后 dlclose 安全。 */
+    control_unsubscribe_all();
     s_plugin.taskbase = nullptr;
     statem_cleanup(&g.sm);
     LOG_INFO("control", "cleanup done");
 }
 
-static int control_health(void) { return 0; }
+static int control_health(void) {
+    return g.bridge_ok.load() ? 0 : -1;
+}
 
 /* ── 导出入口 ────────────────────────────────────────────────── */
 

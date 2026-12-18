@@ -106,7 +106,23 @@ static struct {
     /* 最近一帧 raw 发布是否成功（序列化/transport rc）：失败 health
      * 不得报绿；后续成功帧恢复。 */
     atomic_int publish_ok;
+    /* 已成功订阅数（⑭ R7）：init 部分失败回滚 / cleanup 退订 /
+     * re-init 先退旧订都以此计数为准，订阅表 kManualSubs 单源。 */
+    int subscribed_count;
+    /* 操作者输入通道死亡锁存（⑭ R7）：stdin EOF/读错误后置 1，
+     * tick 改发 brake hold + health -1——旧实现 EOF 与无按键同为
+     * read 返回 0，油门/刹车衰减到 0 后 20Hz 零指令滑行且
+     * health 报绿，操作者通道已死与松手滑行不可区分。 */
+    atomic_int input_dead;
+    int stdin_is_tty;
+    int stdin_flags_saved;
+    int orig_stdin_flags;
 } g;
+
+/* atomic 只初始化一次（⑭ R7）：re-init 时对已初始化 atomic 再
+ * memset+atomic_init 是未定义行为，生命周期口径定案为首 init
+ * atomic_init、后续 atomic_store 复位。 */
+static int g_atomics_inited = 0;
 
 static unsigned long long manual_now_us(void) {
     struct timespec ts;
@@ -167,6 +183,10 @@ static int terminal_set_raw(void) {
 }
 
 static void terminal_restore(void) {
+    if (g.stdin_flags_saved) {
+        fcntl(STDIN_FILENO, F_SETFL, g.orig_stdin_flags);
+        g.stdin_flags_saved = 0;
+    }
     if (!g_termios_saved) return;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios) != 0) {
         fprintf(stderr, "[manual] WARNING: failed to restore terminal\n");
@@ -201,6 +221,20 @@ static int manual_tick(void) {
                 default: break;
             }
         }
+    }
+    /* 输入通道死亡判定（⑭ R7）：tty 上 VMIN=0 时无按键 read 返回
+     * 0 是常态；非 tty（pipe/文件//dev/null）read 返回 0 是 EOF。
+     * 读错误（非 EAGAIN/EINTR）同理。锁存后 tick 改发 brake
+     * hold、health -1，不得零指令滑行假装操作者在场。 */
+    if (!atomic_load(&g.input_dead) &&
+        ((n == 0 && !g.stdin_is_tty) ||
+         (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+          errno != EINTR))) {
+        atomic_store(&g.input_dead, 1);
+        LOG_ERROR("manual_drive",
+                  "operator input channel dead (stdin %s); "
+                  "holding brake, health failing",
+                  n == 0 ? "EOF" : strerror(errno));
     }
 
     /* 油门斜坡：按住升到 1.0，松开衰减到 0 */
@@ -245,6 +279,13 @@ static int manual_tick(void) {
     if (g.brake    > 1.0f) g.brake    = 1.0f;
     if (g.steering < -MANUAL_STEER_MAX) g.steering = -MANUAL_STEER_MAX;
     if (g.steering >  MANUAL_STEER_MAX) g.steering =  MANUAL_STEER_MAX;
+
+    /* 输入死亡：油门归零 + 满刹 hold（转向已按无按键回中衰减）。
+     * 仍走 raw 发布经 safety 仲裁，不直发出口。 */
+    if (atomic_load(&g.input_dead)) {
+        g.throttle = 0.0f;
+        g.brake    = 1.0f;
+    }
 
     /* 单写者冲突锁存（⑭ R6）：control 在写 raw 时 manual 停发，
      * 不与规则主干抢输入；状态行保留让操作者看见为何无响应。 */
@@ -314,24 +355,74 @@ static const char* s_inputs[]  = { "control/raw_cmd/text", "control/cmd/text", N
 static const char* s_outputs[] = { "control/raw_cmd", NULL };
 static NodePlugin  s_plugin;
 
+/* 订阅表单源（⑭ R7）：init 顺序订阅、部分失败回滚、cleanup 退订、
+ * re-init 退旧订共用同一张表，增删订阅只改一处，防回滚漏退订
+ * （launcher 对 init 失败节点随即 dlclose，残留回调指向已卸载
+ * .so，后续发布即跳入解除映射内存）。 */
+static const struct { const char* topic; MessageCallback cb; } kManualSubs[] = {
+    { "control/raw_cmd/text", on_foreign_raw_text },
+    { "control/cmd/text",     on_safety_cmd_text },
+};
+#define MANUAL_SUB_COUNT ((int)(sizeof(kManualSubs) / sizeof(kManualSubs[0])))
+
+static void manual_unsubscribe_all(void) {
+    while (g.subscribed_count > 0) {
+        g.subscribed_count--;
+        if (g.transport)
+            transport_unsubscribe_ex(g.transport,
+                                     kManualSubs[g.subscribed_count].topic,
+                                     kManualSubs[g.subscribed_count].cb,
+                                     NULL);
+    }
+}
+
 static int manual_init(MessageBus* bus, Transport* transport,
                        DiscoveryManager* discovery, Scheduler* scheduler,
                        const char* params_json) {
     (void)bus; (void)params_json;
 
-    memset(&g, 0, sizeof(g));
-    atomic_init(&g.writer_conflict, 0);
-    atomic_init(&g.last_safety_mirror_us, 0);
-    atomic_init(&g.publish_ok, 1);
+    /* re-init：先退旧订（用旧 transport），不得双份订阅叠加。 */
+    if (g.subscribed_count > 0) manual_unsubscribe_all();
+
+    if (!g_atomics_inited) {
+        memset(&g, 0, sizeof(g));
+        atomic_init(&g.writer_conflict, 0);
+        atomic_init(&g.last_safety_mirror_us, 0);
+        atomic_init(&g.publish_ok, 1);
+        atomic_init(&g.input_dead, 0);
+        g_atomics_inited = 1;
+    } else {
+        atomic_store(&g.writer_conflict, 0);
+        atomic_store(&g.last_safety_mirror_us, 0);
+        atomic_store(&g.publish_ok, 1);
+        atomic_store(&g.input_dead, 0);
+        g.throttle = g.brake = g.steering = 0.0f;
+        g.seq = 0;
+        g.key_w = g.key_s = g.key_a = g.key_d = 0;
+        g.subscribed_count = 0;
+    }
     g.started_us = manual_now_us();
     g.transport = transport;
     g.discovery = discovery;
     g.scheduler = scheduler;
 
-    /* 把 stdin 设为 raw + 非阻塞模式（保存原状态供 cleanup 恢复） */
-    if (terminal_set_raw() != 0) {
-        LOG_WARN("manual_drive", "failed to set raw terminal; "
-                 "keyboard input may not work in this environment");
+    /* stdin 非阻塞（tty 与 pipe 同口径）：pipe 无数据时 read 返回
+     * -1/EAGAIN、EOF 返回 0，tick 才能区分「没按键」与「通道
+     * 已死」；tty 靠 VMIN=0 返回 0。原 flags 保存供 cleanup 恢复。 */
+    g.stdin_is_tty = isatty(STDIN_FILENO) ? 1 : 0;
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (flags >= 0 && fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == 0) {
+        g.orig_stdin_flags = flags;
+        g.stdin_flags_saved = 1;
+    }
+    if (g.stdin_is_tty) {
+        if (terminal_set_raw() != 0)
+            LOG_WARN("manual_drive", "failed to set raw terminal; "
+                     "keyboard input may not work in this environment");
+    } else {
+        LOG_WARN("manual_drive",
+                 "stdin is not a tty; operator input via pipe/file, "
+                 "EOF will latch brake hold + health failure");
     }
 
     /* 订阅/广播 rc 全查（⑭ R6）：冲突检测订阅失败 = 单写者防线
@@ -340,15 +431,24 @@ static int manual_init(MessageBus* bus, Transport* transport,
      * manual 管线里 raw_cmd/text 无发布者时订阅本身仍成功（悬空
      * 是预期形态，config allow_hung_subs 登记），rc 失败指订阅
      * 机制本身拒绝，与有无发布者无关。 */
-    if (transport_subscribe(transport, "control/raw_cmd/text",
-                            on_foreign_raw_text, NULL) != 0 ||
-        transport_subscribe(transport, "control/cmd/text",
-                            on_safety_cmd_text, NULL) != 0 ||
-        transport_advertise(transport, "control/raw_cmd",
+    for (int i = 0; i < MANUAL_SUB_COUNT; i++) {
+        if (transport_subscribe(transport, kManualSubs[i].topic,
+                                kManualSubs[i].cb, NULL) != 0) {
+            LOG_ERROR("manual_drive",
+                      "subscribe %s failed; refusing to start without "
+                      "writer-conflict/downstream-liveness detection",
+                      kManualSubs[i].topic);
+            manual_unsubscribe_all();  /* 回滚已成功的前序订阅 */
+            terminal_restore();
+            return -1;
+        }
+        g.subscribed_count++;
+    }
+    if (transport_advertise(transport, "control/raw_cmd",
                             CONTROLRAW_TYPE_ID) != 0) {
         LOG_ERROR("manual_drive",
-                  "subscribe/advertise failed; refusing to start without "
-                  "writer-conflict/downstream-liveness detection");
+                  "advertise control/raw_cmd failed; refusing to start");
+        manual_unsubscribe_all();
         terminal_restore();
         return -1;
     }
@@ -368,6 +468,7 @@ static int manual_init(MessageBus* bus, Transport* transport,
     cfg.enable_stats     = true;
     if (task_base_init(&g.taskbase, &manual_vtable, &cfg) != 0) {
         LOG_WARN("manual_drive", "task_base_init failed");
+        manual_unsubscribe_all();
         terminal_restore();
         return -1;
     }
@@ -401,6 +502,9 @@ static void manual_cleanup(void) {
     /* stop() 已 join 线程；此处再 task_stop 一次作幂等保险，随后释放 TaskBase 资源。 */
     task_stop(&g.taskbase);
     task_base_destroy(&g.taskbase);
+    /* 退订并等待在途回调完成（⑭ R7）：cleanup 后 launcher 可能
+     * dlclose，残留回调不得指向已卸载代码。 */
+    manual_unsubscribe_all();
     /* 必须无条件恢复原 termios 状态，否则用户终端会停留在 raw 模式 */
     terminal_restore();
     LOG_INFO("manual_drive", "cleanup done");
@@ -412,6 +516,7 @@ static int manual_health(void) {
      * 下游 safety 镜像宽限后仍缺席/陈旧：raw 无人消费、车不动，
      * 报不健康而不是假装在驾驶。 */
     if (atomic_load(&g.writer_conflict)) return -1;
+    if (atomic_load(&g.input_dead)) return -1;
     if (!atomic_load(&g.publish_ok)) return -1;
     if (!safety_manual_downstream_healthy(
             manual_now_us(), g.started_us,

@@ -248,9 +248,13 @@ static inline int safety_manual_downstream_healthy(
     if (safety_arrival_is_fresh(now_us, last_mirror_us,
                                 SAFETY_MANUAL_DOWNSTREAM_FRESH_US))
         return 1;
-    /* 从未见镜像：只在启动宽限内暂报健康；时钟回拨/未打启动戳
-     * 不享宽限（fail-closed）。 */
-    return started_us != 0 && now_us >= started_us &&
+    /* 宽限只适用于从未见镜像（last_mirror_us==0，safety 可能晚
+     * 就绪）：镜像已见后变陈旧、或未来镜像戳（时钟异常），哪怕
+     * 还在启动宽限窗内也不健康——宽限分支不看 last_mirror_us
+     * 是 R6 宣称与实现差一格（⑭ R7 两席亲跑）。时钟回拨/未打
+     * 启动戳同样不享宽限（fail-closed）。 */
+    return last_mirror_us == 0 && started_us != 0 &&
+           now_us >= started_us &&
            now_us - started_us <= SAFETY_MANUAL_DOWNSTREAM_GRACE_US;
 }
 

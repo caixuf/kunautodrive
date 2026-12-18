@@ -1196,7 +1196,7 @@ add_executable(test_adas_nodes_logic tests/test_adas_nodes_logic.c
                                 # D2-04 M3 lane_match 10 字段契约 helper（纯算法）
                                 modules/adas_nodes/flowsim/lane_match_helpers.cpp)
 set_source_files_properties(tests/test_adas_nodes_logic.c PROPERTIES LANGUAGE CXX)
-target_link_libraries(test_adas_nodes_logic flowengine_core)
+target_link_libraries(test_adas_nodes_logic flowengine_core scheduler_cpp)  # R7: transport 回滚负例需 net_transport 符号
 if(TARGET kun_lanelet2)
   target_link_libraries(test_adas_nodes_logic kun_lanelet2)
   target_compile_definitions(test_adas_nodes_logic PRIVATE KUN_HAS_LANELET2=1)
