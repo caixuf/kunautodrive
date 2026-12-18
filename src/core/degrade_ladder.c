@@ -14,9 +14,7 @@
 #include "logger.h"
 #include <string.h>
 #include <stdio.h>
-#if defined(_WIN32)
 #include <pthread.h>
-#endif
 
 /* ── 原子读写(跨编译器) ─────────────────────────────────────────────────
  * GCC 与 Clang 对 C11 <stdatomic.h> 的 atomic_load/atomic_store 处理不同:
@@ -37,7 +35,11 @@ static pthread_mutex_t g_degrade_atomic_mutex = PTHREAD_MUTEX_INITIALIZER;
     do { pthread_mutex_lock(&g_degrade_atomic_mutex);                     \
          *(ptr) = (val);                                                  \
          pthread_mutex_unlock(&g_degrade_atomic_mutex); } while (0)
-#define FLOW_ATOMIC_LOAD(ptr) (*(ptr))
+/* Windows 读也走锁：裸读在多写者下可读到半写值（R3 评审点名）。 */
+#define FLOW_ATOMIC_LOAD(ptr)                                             \
+    ({ pthread_mutex_lock(&g_degrade_atomic_mutex);                       \
+       __typeof__(*(ptr) + 0) _r = *(ptr);                                \
+       pthread_mutex_unlock(&g_degrade_atomic_mutex); _r; })
 #else
 #define FLOW_ATOMIC_STORE(ptr, val)                                       \
     do { __typeof__(*(ptr) + 0) _v = (val);                               \
@@ -88,18 +90,37 @@ static int64_t g_reason_since_ms[DEGRADE_REASON_MAX + 1];
  * 会让下一次降级被"已健康 >3s"立即清掉（审计 D5）。 */
 static int64_t g_healthy_since_ms;
 static bool    g_healthy_tracking;
+static int64_t g_last_tick_ms;
+static bool    g_last_tick_seen;
 
-/* 共享时基守卫（R2）：tick / 恢复 / 心跳 / set_level_at 共用同一参考
- * ——见过的最大可信 now_ms。旧版只有 tick 有守卫，恢复 API 裸奔：
- * degrade_recover_stalled(0) 能绕过新鲜度门禁清掉心跳类 L3（可靠性席
- * 探针实锤），未来心跳能把年龄 clamp 成 0 长期装新鲜。
- * 规则（容忍窗 DEGRADE_TIMEBASE_SKEW_MS）：
- *   - 恢复类 now 过去/未来超窗 → 拒绝 + 计数 + 限频日志；
- *   - tick 过去 → 忽略；tick 未来跳变是真实流逝/暂停恢复 → 接受推进，
- *     但与真实 monotonic 墙钟相差离谱（误接 realtime epoch 等）→ 拒绝；
- *   - 心跳未来超窗 → 钳制到参考+容忍窗 + 计数；心跳不回退已存值；
+/* 全局串行化（R3）：记账表 / supervisor 表 / 投影 / 时基守卫 / 健康窗
+ * 共用一把 mutex。旧版 projection_seq 奇偶门在多写者下不成立（两写者
+ * 交错可让 seq 回到偶数而字段跨代混合），snapshot 重试耗尽还返回撕裂
+ * 读。锁内完成"改记账+重算投影"，snapshot 锁内拷贝，必然同代自洽。
+ * 内部 *_locked 函数假定已持锁，公开 API 是加锁包装，tick 内部调用
+ * set_level 走 locked 版避免自死锁。临界区只做表操作与投影重算，
+ * 不调用外部回调；日志走限频路径。 */
+static pthread_mutex_t g_degrade_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* 共享时基守卫（R2 建、R3 锚墙钟）：tick / 恢复 / 心跳 / set_level_at
+ * 共用同一参考——见过的最大可信 now_ms。旧版只有 tick 有守卫，恢复
+ * API 裸奔：degrade_recover_stalled(0) 能绕过新鲜度门禁清掉心跳类 L3
+ * （可靠性席探针实锤），未来心跳能把年龄 clamp 成 0 长期装新鲜。
+ * R2 的离谱判定要求 now 同时超墙钟+容忍窗且超参考+容忍窗，于是每次
+ * 传参考+容忍窗都不离谱、参考被一步步棘轮推到任意未来（FAST_TIME
+ * 仿真时钟小步加速正是此形态），毒化后真实 tick 全被当倒退忽略。
+ * R3 规则（容忍窗 DEGRADE_TIMEBASE_SKEW_MS）：
+ *   - 离谱未来只锚真实 monotonic 墙钟：now > 墙钟+容忍窗即离谱，
+ *     与参考无关；守卫参考永不超过真实墙钟（observe 封顶），棘轮
+ *     上限钉死，真实 tick 永不被毒化参考判倒退；
+ *   - 恢复类 now 过去/未来超窗 → 拒绝 + 计数 + 限频日志；无活跃
+ *     reason 的恢复不推进参考（不活跃调用不许当棘轮把手）；
+ *   - tick 过去 → 忽略 + 计数；tick 未来跳变在墙钟+容忍窗内是真实
+ *     流逝/暂停恢复 → 接受（判龄用传入 now，参考封顶墙钟）；
+ *   - 心跳离谱未来 → 钳制 + 计数；心跳不回退已存值，过去心跳被
+ *     忽略同样计数出声；
  *   - set_level_at 是升级方向（fail-safe），永不因时基拒绝，只钳制
- *     证据时间戳且不让离谱未来值污染守卫参考。 */
+ *     证据时间戳；同级/低级重复触发不推进参考。 */
 static int64_t g_timebase_ref_ms;
 static bool    g_timebase_seen;
 static int64_t g_timebase_rejects;
@@ -115,17 +136,23 @@ static void timebase_reject(const char* what, int64_t now_ms) {
     }
 }
 
-/* now 与真实 monotonic 墙钟相差离谱 = 时基误接（如误传 realtime epoch
- * 毫秒、仿真时钟放大值）。合成时间（测试/回放的小时间轴）远小于真实
- * 墙钟，不触发；真实调用方 now≈墙钟，不触发。 */
+static int64_t timebase_real_ms(void) {
+    return (int64_t)(clock_now_monotonic_wall_us() / 1000);
+}
+
+/* now 超真实 monotonic 墙钟+容忍窗 = 时基误接（realtime epoch、仿真
+ * 时钟加速越过墙钟等）。只锚墙钟、不看参考：参考可被步进毒化，墙钟
+ * 不能。合成时间（测试/回放的小时间轴）远小于墙钟，不触发；真实
+ * 调用方 now≈墙钟，不触发。 */
 static bool timebase_absurd_future(int64_t now_ms) {
-    int64_t real_ms = (int64_t)(clock_now_monotonic_wall_us() / 1000);
-    return now_ms > real_ms + DEGRADE_TIMEBASE_SKEW_MS &&
-           (!g_timebase_seen ||
-            now_ms > g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS);
+    return now_ms > timebase_real_ms() + DEGRADE_TIMEBASE_SKEW_MS;
 }
 
 static void timebase_observe(int64_t now_ms) {
+    /* 参考封顶真实墙钟：容忍窗内的未来值可用于判龄（方向 fail-safe），
+     * 但不许把参考推过墙钟，否则真实 tick 会被判倒退、判死被 wedge。 */
+    int64_t real_ms = timebase_real_ms();
+    if (now_ms > real_ms) now_ms = real_ms;
     if (!g_timebase_seen || now_ms > g_timebase_ref_ms) {
         g_timebase_ref_ms = now_ms;
         g_timebase_seen = true;
@@ -198,8 +225,8 @@ static void recompute_projection(void) {
         }
     }
 
-    /* 投影序号奇偶门：读者（degrade_snapshot）据此重试，避免读到跨代
-     * 撕裂的 level/reason/参数组合。记账表并发写本身（D3）第二刀。 */
+    /* 调用方已持 g_degrade_mutex：改记账与重算投影在同一临界区，
+     * snapshot 锁内拷贝必然同代。seq 仅作代际标记。 */
     int64_t seq = (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.projection_seq);
     FLOW_ATOMIC_STORE(&g_degrade.projection_seq, seq + 1);  /* 奇=写入中 */
     FLOW_ATOMIC_STORE(&g_degrade.degrade_level, best_level);
@@ -220,50 +247,56 @@ static void recompute_projection(void) {
 
 void degrade_snapshot(DegradeState* out) {
     if (!out) return;
-    for (int attempt = 0; attempt < 16; attempt++) {
-        int64_t before = (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.projection_seq);
-        if (before & 1) continue;  /* 写入中，重试 */
-        out->degrade_level = (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_level);
-        out->degrade_reason = (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_reason);
-        out->degrade_timestamp_ms =
-            (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_timestamp_ms);
-        out->l1_disable_lane_change =
-            (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.l1_disable_lane_change);
-        out->l1_speed_limit = (double)FLOW_ATOMIC_LOAD(&g_degrade.l1_speed_limit);
-        out->l1_safety_margin =
-            (double)FLOW_ATOMIC_LOAD(&g_degrade.l1_safety_margin);
-        int64_t after = (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.projection_seq);
-        out->projection_seq = after;
-        if (before == after) return;  /* 同一代，自洽 */
-    }
-    /* 重试耗尽（写者异常活跃）：返回最后一次读数，level 方向取大者
-     * 由调用方按 fail-safe 处理；不无限自旋堵住控制环。 */
+    /* 与写者同一把锁：拷贝必然同代自洽，无重试、无撕裂兜底。 */
+    pthread_mutex_lock(&g_degrade_mutex);
+    out->degrade_level = (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_level);
+    out->degrade_reason = (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_reason);
+    out->degrade_timestamp_ms =
+        (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_timestamp_ms);
+    out->l1_disable_lane_change =
+        (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.l1_disable_lane_change);
+    out->l1_speed_limit = (double)FLOW_ATOMIC_LOAD(&g_degrade.l1_speed_limit);
+    out->l1_safety_margin =
+        (double)FLOW_ATOMIC_LOAD(&g_degrade.l1_safety_margin);
+    out->projection_seq =
+        (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.projection_seq);
+    pthread_mutex_unlock(&g_degrade_mutex);
 }
 
 int64_t degrade_timebase_reject_count(void) {
-    return g_timebase_rejects;
+    pthread_mutex_lock(&g_degrade_mutex);
+    int64_t n = g_timebase_rejects;
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return n;
 }
 
-void degrade_set_level_at(int level, int reason, int64_t now_ms) {
+/* 已持 g_degrade_mutex。 */
+static void degrade_set_level_at_locked(int level, int reason, int64_t now_ms) {
     if (level <= DEGRADE_L0 || level > DEGRADE_L3) return;
     if (reason <= DEGRADE_REASON_NONE || reason > DEGRADE_REASON_MAX) return;
+
+    /* 同一来源只升不降；重复同级/低级触发不刷新触发时刻（证据时间
+     * 不漂移），也不推进守卫参考——无效果调用不许当棘轮把手。 */
+    if (level <= g_reason_level[reason]) return;
 
     /* 升级是 fail-safe 方向，永不因时基拒绝；但离谱未来值不许污染
      * 守卫参考/证据时间戳，钳制到参考（无参考则钳制到真实墙钟）。 */
     if (timebase_absurd_future(now_ms)) {
         timebase_reject("set_level_at(clamped)", now_ms);
-        now_ms = g_timebase_seen
-            ? g_timebase_ref_ms
-            : (int64_t)(clock_now_monotonic_wall_us() / 1000);
+        now_ms = g_timebase_seen ? g_timebase_ref_ms : timebase_real_ms();
     }
     timebase_observe(now_ms);
 
-    /* 同一来源只升不降；重复同级触发不刷新触发时刻（证据时间不漂移）。 */
-    if (level <= g_reason_level[reason]) return;
     g_reason_level[reason] = level;
     g_reason_since_ms[reason] = now_ms;
     g_healthy_tracking = false;
     recompute_projection();
+}
+
+void degrade_set_level_at(int level, int reason, int64_t now_ms) {
+    pthread_mutex_lock(&g_degrade_mutex);
+    degrade_set_level_at_locked(level, reason, now_ms);
+    pthread_mutex_unlock(&g_degrade_mutex);
 }
 
 void degrade_set_level(int level, int reason) {
@@ -277,12 +310,22 @@ bool degrade_recover_reason(int reason, int64_t now_ms) {
     /* 接口分权：心跳类恢复必须由心跳健康窗口/停稳新鲜度门禁证明，
      * 不许触发方一句话清掉（谁都能清心跳类 = 新鲜度门禁形同虚设）。 */
     if (degrade_reason_is_heartbeat_class(reason)) return false;
-    if (timebase_guard_recovery("recover_reason", now_ms) < 0) return false;
-    if (g_reason_level[reason] <= DEGRADE_L0) return false;
+    pthread_mutex_lock(&g_degrade_mutex);
+    /* 不活跃的恢复先返回、不碰守卫：旧版先过守卫推进参考，重复调用
+     * 不活跃 reason 也能把参考一步步棘轮推向未来。 */
+    if (g_reason_level[reason] <= DEGRADE_L0) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return false;
+    }
+    if (timebase_guard_recovery("recover_reason", now_ms) < 0) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return false;
+    }
     g_reason_level[reason] = DEGRADE_L0;
     g_reason_since_ms[reason] = 0;
     g_healthy_tracking = false;
     recompute_projection();
+    pthread_mutex_unlock(&g_degrade_mutex);
     return true;
 }
 
@@ -303,26 +346,43 @@ static bool all_heartbeats_fresh(int64_t now_ms) {
 }
 
 bool degrade_recover_stalled(int64_t now_ms) {
-    /* 时基守卫先行：过去 now（如探针 recover_stalled(0)）会把死节点
-     * 年龄算成负数绕过新鲜度门禁，未来 now 同理拒绝。 */
-    now_ms = timebase_guard_recovery("recover_stalled", now_ms);
-    if (now_ms < 0) return false;
+    pthread_mutex_lock(&g_degrade_mutex);
     bool any_active = false;
+    bool has_collision = false;
+    bool has_heartbeat = false;
     for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
         if (g_reason_level[r] <= DEGRADE_L0) continue;
         any_active = true;
-        if (r == DEGRADE_REASON_COLLISION) continue;  /* MRM 完成可清 */
-        if (degrade_reason_is_heartbeat_class(r)) continue;  /* 下面统一查新鲜度 */
+        if (r == DEGRADE_REASON_COLLISION) { has_collision = true; continue; }
+        if (degrade_reason_is_heartbeat_class(r)) { has_heartbeat = true; continue; }
         /* localization / manual / large_cte：停稳不证明条件消失。 */
+        pthread_mutex_unlock(&g_degrade_mutex);
         return false;
     }
-    if (!any_active) return false;
+    /* 无活跃降级不碰守卫（防不活跃调用棘轮推进参考）。 */
+    if (!any_active) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return false;
+    }
+    /* 时基守卫：过去 now（如探针 recover_stalled(0)）会把死节点年龄
+     * 算成负数绕过新鲜度门禁，未来超窗同样拒绝。 */
+    now_ms = timebase_guard_recovery("recover_stalled", now_ms);
+    if (now_ms < 0) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return false;
+    }
+    /* 空表一律拒绝（含 collision-only）：supervisor 没收到过任何心跳
+     * 时系统处于盲区，停稳不证明风险消失；collision 此时只能由触发
+     * 方 degrade_recover_reason() 清。空表按不新鲜的口径至此闭环。 */
+    if (g_supervisor.node_count <= 0) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return false;
+    }
+    (void)has_collision;
     /* 心跳类记账在场时，死节点挡住停稳恢复——停稳不清死节点。 */
-    for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
-        if (g_reason_level[r] > DEGRADE_L0 &&
-            degrade_reason_is_heartbeat_class(r) &&
-            !all_heartbeats_fresh(now_ms))
-            return false;
+    if (has_heartbeat && !all_heartbeats_fresh(now_ms)) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return false;
     }
     for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
         g_reason_level[r] = DEGRADE_L0;
@@ -330,6 +390,7 @@ bool degrade_recover_stalled(int64_t now_ms) {
     }
     g_healthy_tracking = false;
     recompute_projection();
+    pthread_mutex_unlock(&g_degrade_mutex);
     return true;
 }
 
@@ -391,6 +452,7 @@ DegradeAction degrade_layer_action(void) {
 
 void degrade_supervisor_record_heartbeat(const char* node_name, int64_t now_ms) {
     if (!node_name) return;
+    pthread_mutex_lock(&g_degrade_mutex);
 
     /* 找已有记录 */
     int idx = -1;
@@ -414,6 +476,7 @@ void degrade_supervisor_record_heartbeat(const char* node_name, int64_t now_ms) 
                           DEGRADE_MAX_NODES, node_name);
                 warned++;
             }
+            pthread_mutex_unlock(&g_degrade_mutex);
             return;
         }
         idx = g_supervisor.node_count++;
@@ -422,27 +485,35 @@ void degrade_supervisor_record_heartbeat(const char* node_name, int64_t now_ms) 
     }
 
     /* 未来心跳分三档：
-     *   - 与真实墙钟相差离谱（误接 epoch 等）：钳制到参考+容忍窗，
-     *     不许原样存入让年龄长期为负装新鲜，也不许毒化守卫参考；
-     *   - 超参考+容忍窗但在真实墙钟内：真实时间流逝（tick 暂停/
-     *     稀疏采样），推进守卫参考——钳制它会把活节点误判失联；
+     *   - 离谱未来（超真实墙钟+容忍窗，误接 epoch/仿真加速越界）：
+     *     钳制到参考+容忍窗（且不超墙钟+容忍窗），不许原样存入让
+     *     年龄长期为负装新鲜，也不许毒化守卫参考；
+     *   - 超参考+容忍窗但在墙钟+容忍窗内：真实时间流逝（tick 暂停/
+     *     稀疏采样），推进守卫参考（封顶墙钟）——钳制它会把活节点
+     *     误判失联；
      *   - 容忍窗内未来：原样存入但不推进参考，年龄为负按不新鲜，
      *     参考追上后自然转正。 */
     if (timebase_absurd_future(now_ms)) {
         timebase_reject("heartbeat(clamped)", now_ms);
+        int64_t cap = timebase_real_ms() + DEGRADE_TIMEBASE_SKEW_MS;
         now_ms = g_timebase_seen
             ? g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS
-            : (int64_t)(clock_now_monotonic_wall_us() / 1000);
+            : timebase_real_ms();
+        if (now_ms > cap) now_ms = cap;
     } else if (!g_timebase_seen ||
                now_ms > g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS) {
         timebase_observe(now_ms);
     }
-    /* 心跳不回退：乱序/误接时钟的旧心跳不许覆盖已存的新心跳。 */
+    /* 心跳不回退：乱序/误接时钟的旧心跳不许覆盖已存的新心跳；被忽略
+     * 的过去心跳计数出声——时基误接的早期信号不能静默。 */
     if (!g_supervisor.nodes[idx].seen ||
         now_ms > g_supervisor.nodes[idx].last_heartbeat_ms) {
         g_supervisor.nodes[idx].last_heartbeat_ms = now_ms;
+    } else if (now_ms < g_supervisor.nodes[idx].last_heartbeat_ms) {
+        timebase_reject("heartbeat(past,ignored)", now_ms);
     }
     g_supervisor.nodes[idx].seen = true;
+    pthread_mutex_unlock(&g_degrade_mutex);
 }
 
 static int reason_for_node(const char* name) {
@@ -461,7 +532,8 @@ static int reason_for_node(const char* name) {
     return DEGRADE_REASON_NODE_TO;
 }
 
-void degrade_supervisor_tick(int64_t now_ms) {
+/* 已持 g_degrade_mutex。 */
+static void degrade_supervisor_tick_locked(int64_t now_ms) {
     /* 共享时基守卫：now 倒退说明调用方接错了时钟源（仿真重置/混用），
      * 忽略这一 tick，绝不把全员年龄 clamp 成 0 判健康；与真实墙钟
      * 相差离谱的未来 now 同样拒绝，防一 tick 毒化守卫参考后全员
@@ -471,7 +543,21 @@ void degrade_supervisor_tick(int64_t now_ms) {
         timebase_reject("tick", now_ms);
         return;
     }
-    if (g_timebase_seen && now_ms < g_timebase_ref_ms) return;
+    /* 倒退 tick 忽略且计数：持续倒退是时基误接的早期信号，必须出声。 */
+    if (g_timebase_seen && now_ms < g_timebase_ref_ms) {
+        timebase_reject("tick(past,ignored)", now_ms);
+        return;
+    }
+    /* 稀疏 tick 重置健康窗（可靠性席探针实锤）：健康观测一次后 monitor
+     * 停摆 10s、末尾一帧新鲜心跳就自动恢复，"持续健康 3s"只验了首尾
+     * 时间戳差。间隔超过 DEGRADE_TICK_MAX_GAP_MS 说明中间无人观测，
+     * 本 tick 只能作为新健康窗的起点。 */
+    if (g_last_tick_seen &&
+        now_ms - g_last_tick_ms > DEGRADE_TICK_MAX_GAP_MS) {
+        g_healthy_tracking = false;
+    }
+    g_last_tick_ms = now_ms;
+    g_last_tick_seen = true;
     timebase_observe(now_ms);
 
     /* 统计各节点超时状态 */
@@ -543,7 +629,7 @@ void degrade_supervisor_tick(int64_t now_ms) {
                 break;
             }
         }
-        degrade_set_level_at(DEGRADE_L3, reason, now_ms);
+        degrade_set_level_at_locked(DEGRADE_L3, reason, now_ms);
     } else if (lost_count >= 1) {
         int reason = DEGRADE_REASON_NODE_TO;
         for (int i = 0; i < g_supervisor.node_count; i++) {
@@ -553,7 +639,7 @@ void degrade_supervisor_tick(int64_t now_ms) {
                 break;
             }
         }
-        degrade_set_level_at(DEGRADE_L2, reason, now_ms);
+        degrade_set_level_at_locked(DEGRADE_L2, reason, now_ms);
     } else if (timeout_count >= 2) {
         /* 多节点超时确认 → L2，原因取第一个确认超时节点。 */
         int reason = DEGRADE_REASON_NODE_TO;
@@ -565,7 +651,7 @@ void degrade_supervisor_tick(int64_t now_ms) {
                 break;
             }
         }
-        degrade_set_level_at(DEGRADE_L2, reason, now_ms);
+        degrade_set_level_at_locked(DEGRADE_L2, reason, now_ms);
     } else if (timeout_count >= 1) {
         int reason = DEGRADE_REASON_NODE_TO;
         for (int i = 0; i < g_supervisor.node_count; i++) {
@@ -576,16 +662,25 @@ void degrade_supervisor_tick(int64_t now_ms) {
                 break;
             }
         }
-        degrade_set_level_at(DEGRADE_L1, reason, now_ms);
+        degrade_set_level_at_locked(DEGRADE_L1, reason, now_ms);
     }
+}
+
+void degrade_supervisor_tick(int64_t now_ms) {
+    pthread_mutex_lock(&g_degrade_mutex);
+    degrade_supervisor_tick_locked(now_ms);
+    pthread_mutex_unlock(&g_degrade_mutex);
 }
 
 int degrade_supervisor_summary(char* buf, int buf_size) {
     if (!buf || buf_size <= 0) return -1;
 
-    int level  = (int)FLOW_ATOMIC_LOAD(&g_degrade.degrade_level);
-    int reason = (int)FLOW_ATOMIC_LOAD(&g_degrade.degrade_reason);
+    DegradeState snap;
+    degrade_snapshot(&snap);  /* 自洽投影，不直读全局字段 */
+    int level  = (int)snap.degrade_level;
+    int reason = (int)snap.degrade_reason;
 
+    pthread_mutex_lock(&g_degrade_mutex);
     int pos = snprintf(buf, buf_size,
         "degrade: level=%d reason=%s nodes=%d",
         level, degrade_reason_name(reason), g_supervisor.node_count);
@@ -597,6 +692,7 @@ int degrade_supervisor_summary(char* buf, int buf_size) {
                         (long long)(g_supervisor.nodes[i].last_heartbeat_ms > 0
                                     ? g_supervisor.nodes[i].last_heartbeat_ms : 0));
     }
+    pthread_mutex_unlock(&g_degrade_mutex);
 
     return 0;
 }
@@ -619,12 +715,20 @@ const char* degrade_reason_name(int reason) {
 }
 
 int degrade_supervisor_node_count(void) {
-    return g_supervisor.node_count;
+    pthread_mutex_lock(&g_degrade_mutex);
+    int n = g_supervisor.node_count;
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return n;
 }
 
 int degrade_supervisor_node_health(DegradeNodeHealth* out, int max, int64_t now_ms) {
+    pthread_mutex_lock(&g_degrade_mutex);
     /* 头文件承诺 out 可为 NULL（仅取数量），旧实现直接解引用会崩。 */
-    if (!out || max <= 0) return g_supervisor.node_count;
+    if (!out || max <= 0) {
+        int total = g_supervisor.node_count;
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return total;
+    }
     int n = g_supervisor.node_count;
     if (n > max) n = max;
     for (int i = 0; i < n; i++) {
@@ -644,5 +748,6 @@ int degrade_supervisor_node_health(DegradeNodeHealth* out, int max, int64_t now_
                         now_ms - e->timeout_since_ms >= DEGRADE_HB_CONFIRM_MS);
         h->lost = (h->age_ms > DEGRADE_HB_LOST_MS);
     }
+    pthread_mutex_unlock(&g_degrade_mutex);
     return n;
 }

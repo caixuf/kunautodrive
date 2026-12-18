@@ -13,6 +13,8 @@
 #include "health.h"
 #include "safety_evidence.h"
 #include "safety_fault_injection.h"
+#include "clock_service.h"
+#include <pthread.h>
 
 #include <cjson/cJSON.h>
 
@@ -230,6 +232,20 @@ static void refresh_all_heartbeats(int64_t now_ms, const char* except_name) {
     }
 }
 
+/* 稠密健康观测：每 250ms 刷新心跳 + tick（间隔 < DEGRADE_TICK_MAX_GAP_MS）。
+ * R3 起"持续健康"必须有观测密度，稀疏 tick 只比首尾时间戳不再算数，
+ * 旧用例的单 tick 跨 3s 写法全部改走这里。 */
+static void tick_healthy_dense(int64_t from_ms, int64_t to_ms) {
+    for (int64_t t = from_ms + 250; t <= to_ms; t += 250) {
+        refresh_all_heartbeats(t, NULL);
+        degrade_supervisor_tick(t);
+    }
+    if ((to_ms - from_ms) % 250 != 0) {
+        refresh_all_heartbeats(to_ms, NULL);
+        degrade_supervisor_tick(to_ms);
+    }
+}
+
 static void test_dead_node_still_times_out_after_recovery(void) {
     /* control 在 10000 后死亡：10600 进入确认窗，10760 确认 L1。 */
     refresh_all_heartbeats(10000, NULL);
@@ -255,8 +271,7 @@ static void test_dead_node_still_times_out_after_recovery(void) {
     /* 正常恢复路径：control 复活，全员健康持续 >3s 后自动恢复。 */
     refresh_all_heartbeats(10900, NULL);
     degrade_supervisor_tick(10900);
-    refresh_all_heartbeats(14000, NULL);
-    degrade_supervisor_tick(14000);
+    tick_healthy_dense(10900, 14000);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
           "heartbeat-class L1 must auto-recover after 3s all-healthy");
 }
@@ -266,8 +281,7 @@ static void test_collision_not_cleared_by_heartbeat_health(void) {
     degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_COLLISION, 20000);
     degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 20000);
     degrade_supervisor_tick(20000);
-    refresh_all_heartbeats(23100, NULL);
-    degrade_supervisor_tick(23100);
+    tick_healthy_dense(20000, 23100);
     /* 心跳类 L1 被自动恢复，collision L2 必须原样保留。 */
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L2,
           "collision L2 must survive heartbeat-health auto-recovery");
@@ -284,8 +298,7 @@ static void test_localization_recovery_gate(void) {
     refresh_all_heartbeats(24000, NULL);
     degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_LOCALIZATION, 24000);
     degrade_supervisor_tick(24000);
-    refresh_all_heartbeats(27100, NULL);
-    degrade_supervisor_tick(27100);
+    tick_healthy_dense(24000, 27100);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L2,
           "localization L2 must not be cleared by heartbeat health");
     CHECK(!degrade_recover_stalled(27100),
@@ -305,8 +318,7 @@ static void test_l3_recovery_gate(void) {
     refresh_all_heartbeats(28000, NULL);
     degrade_set_level_at(DEGRADE_L3, DEGRADE_REASON_HEARTBEAT, 28000);
     degrade_supervisor_tick(28000);
-    refresh_all_heartbeats(31100, NULL);
-    degrade_supervisor_tick(31100);
+    tick_healthy_dense(28000, 31100);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L3,
           "L3 must not auto-recover on heartbeat health alone");
 
@@ -338,21 +350,18 @@ static void test_healthy_since_not_residual(void) {
     refresh_all_heartbeats(34000, NULL);
     degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 34000);
     degrade_supervisor_tick(34000);
-    refresh_all_heartbeats(37300, NULL);
-    degrade_supervisor_tick(37300);
+    tick_healthy_dense(34000, 37300);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
           "first degrade auto-recovers after 3s healthy window");
     /* 立刻再降级：必须重新攒满 3s 健康窗，不许吃残留。 */
     degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 37400);
     refresh_all_heartbeats(37400, NULL);
     degrade_supervisor_tick(37400);
-    refresh_all_heartbeats(39200, NULL);
-    degrade_supervisor_tick(39200);
+    tick_healthy_dense(37400, 39200);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
           "second degrade must not be instantly cleared by residual "
           "healthy_since");
-    refresh_all_heartbeats(40500, NULL);
-    degrade_supervisor_tick(40500);
+    tick_healthy_dense(39200, 40500);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
           "second degrade auto-recovers after a fresh 3s healthy window");
 }
@@ -444,8 +453,7 @@ static void test_generic_node_reason(void) {
           "node_timeout has a stable published name");
     refresh_all_heartbeats(43300, NULL);
     degrade_supervisor_tick(43300);
-    refresh_all_heartbeats(46400, NULL);
-    degrade_supervisor_tick(46400);
+    tick_healthy_dense(43300, 46400);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
           "generic node timeout auto-recovers on heartbeat health");
 }
@@ -489,6 +497,125 @@ static void test_projection_snapshot(void) {
     CHECK(snap.degrade_level == DEGRADE_L0 &&
           snap.degrade_reason == DEGRADE_REASON_NONE,
           "snapshot reflects recovery consistently");
+}
+
+/* ── R3 回归：稀疏 tick / 棘轮毒化 / 并发快照 ───────────────────
+ * 两席 8.6/8.7 硬伤：时基守卫可 +1000ms 步进棘轮毒化、投影快照
+ * 多写者撕裂、稀疏 tick 绕过持续健康窗。时间轴接 snapshot 用例
+ * (47000) 之后；棘轮用例用真实墙钟，必须是最后一个 degrade 用例
+ * （守卫参考推进到真实墙钟后合成时间轴全部成过去）。 */
+static void test_sparse_tick_resets_healthy_window(void) {
+    refresh_all_heartbeats(48000, NULL);
+    degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 48000);
+    degrade_supervisor_tick(48000);  /* 健康窗起点观测一次 */
+
+    /* 倒退 tick / 过去心跳被忽略且计数出声（守卫可观测）。 */
+    const int64_t rejects_before = degrade_timebase_reject_count();
+    degrade_supervisor_tick(47000);
+    degrade_supervisor_record_heartbeat("control_node", 47000);
+    CHECK(degrade_timebase_reject_count() == rejects_before + 2,
+          "past tick and past heartbeat are ignored and counted");
+
+    /* 可靠性席探针原样：monitor 停摆 10s（期间节点状态未知），末尾
+     * 一帧新鲜心跳 + 一次 tick 不许自动恢复——持续健康无观测密度。 */
+    refresh_all_heartbeats(58000, NULL);
+    degrade_supervisor_tick(58000);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "sparse tick must not auto-recover: sustained health needs "
+          "observation density, not just first/last timestamps");
+
+    /* 稠密观测满 3s 后正常恢复。 */
+    tick_healthy_dense(58000, 61250);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "dense healthy observation recovers after sparse reset");
+}
+
+static void* snapshot_writer(void* arg) {
+    (void)arg;
+    for (int i = 0; i < 20000; i++) {
+        degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_COLLISION, 62000);
+        degrade_recover_reason(DEGRADE_REASON_COLLISION, 62000);
+    }
+    return NULL;
+}
+
+static void* snapshot_reader(void* arg) {
+    int* torn = (int*)arg;
+    for (int i = 0; i < 20000; i++) {
+        DegradeState snap;
+        degrade_snapshot(&snap);
+        bool consistent =
+            (snap.degrade_level == DEGRADE_L0 &&
+             snap.degrade_reason == DEGRADE_REASON_NONE &&
+             snap.l1_safety_margin == 1.0 && snap.l1_speed_limit == 0.0) ||
+            (snap.degrade_level == DEGRADE_L2 &&
+             snap.degrade_reason == DEGRADE_REASON_COLLISION &&
+             snap.l1_safety_margin == 2.0 && snap.l1_speed_limit == 3.0 &&
+             snap.l1_disable_lane_change == 1);
+        if (!consistent) (*torn)++;
+    }
+    return NULL;
+}
+
+static void test_snapshot_multi_writer_consistent(void) {
+    /* 多写者交错 set/recover + 多读者 snapshot：每组字段必须同代。
+     * 旧 projection_seq 奇偶门在此形态下可回到偶数而字段跨代。 */
+    pthread_t writers[4], readers[4];
+    int torn[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 4; i++)
+        pthread_create(&writers[i], NULL, snapshot_writer, NULL);
+    for (int i = 0; i < 4; i++)
+        pthread_create(&readers[i], NULL, snapshot_reader, &torn[i]);
+    for (int i = 0; i < 4; i++) pthread_join(writers[i], NULL);
+    for (int i = 0; i < 4; i++) pthread_join(readers[i], NULL);
+    int torn_total = torn[0] + torn[1] + torn[2] + torn[3];
+    CHECK(torn_total == 0,
+          "snapshot never returns a torn cross-generation projection");
+    degrade_recover_reason(DEGRADE_REASON_COLLISION, 62000);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "concurrency test leaves L0");
+}
+
+static void test_timebase_ratchet_capped_by_wall_clock(void) {
+    const int64_t base =
+        (int64_t)(clock_now_monotonic_wall_us() / 1000);
+    refresh_all_heartbeats(base, NULL);
+    degrade_supervisor_tick(base);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "ratchet test starts healthy on the real wall clock");
+
+    /* 架构席棘轮探针：+1000ms 步进 10 次。旧守卫每步都不离谱、
+     * 参考被推到 base+10000；新守卫锚墙钟，第 2 步起全部拒绝计数。 */
+    const int64_t rejects_before = degrade_timebase_reject_count();
+    for (int i = 1; i <= 10; i++)
+        degrade_supervisor_tick(base + i * DEGRADE_TIMEBASE_SKEW_MS);
+    CHECK(degrade_timebase_reject_count() >= rejects_before + 8,
+          "ratchet steps beyond wall clock + skew are rejected and counted");
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "rejected ratchet ticks do not degrade");
+
+    /* 参考未被毒化：真实 tick 仍被接受（不被判倒退计数）。 */
+    const int64_t rejects_after_ratchet = degrade_timebase_reject_count();
+    const int64_t now =
+        (int64_t)(clock_now_monotonic_wall_us() / 1000);
+    refresh_all_heartbeats(now, NULL);
+    degrade_supervisor_tick(now);
+    CHECK(degrade_timebase_reject_count() == rejects_after_ratchet,
+          "real tick after ratchet attempt is accepted, reference not poisoned");
+
+    /* recover 路径同样锚墙钟：未来步进恢复被拒，真实恢复通。 */
+    degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_COLLISION, now);
+    for (int i = 2; i <= 10; i++) {
+        CHECK(!degrade_recover_reason(DEGRADE_REASON_COLLISION,
+                                      base + i * DEGRADE_TIMEBASE_SKEW_MS),
+              "ratchet recovery beyond wall clock + skew is rejected");
+    }
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L2,
+          "rejected ratchet recoveries leave L2 untouched");
+    const int64_t now2 =
+        (int64_t)(clock_now_monotonic_wall_us() / 1000);
+    CHECK(degrade_recover_reason(DEGRADE_REASON_COLLISION, now2),
+          "sane recovery on the real wall clock still works");
 }
 
 static void test_health_get_and_empty_all_ok(void) {
@@ -542,6 +669,9 @@ int main(int argc, char** argv) {
     test_generic_node_reason();
     test_raw_cmd_watchdog_latch_reset();
     test_projection_snapshot();
+    test_sparse_tick_resets_healthy_window();
+    test_snapshot_multi_writer_consistent();
+    test_timebase_ratchet_capped_by_wall_clock();  /* 必须最后：参考进真实墙钟 */
 
     if (evidence_json) {
         printf("SAFETY_EVIDENCE=%s\n", evidence_json);

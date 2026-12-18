@@ -1541,7 +1541,9 @@ static void export_dashboard_json(void) {
      * metrics.degrade，让 Black-box 门禁能按名字断言。 */
     {
         const int64_t now_ms = (int64_t)(clock_now_monotonic_wall_us() / 1000ULL); /* 与 supervisor 心跳同一时基 */
-        const DegradeState* ds = degrade_global_state();
+        DegradeState ds_snap;
+        degrade_snapshot(&ds_snap);  /* 自洽投影，证据面不撕裂 */
+        const DegradeState* ds = &ds_snap;
         const int lvl = (int)ds->degrade_level;
         cJSON* dg = cJSON_AddObjectToObject(metrics, "degrade");
         cJSON_AddNumberToObject(dg, "level", lvl);
@@ -2614,7 +2616,9 @@ static int monitor_execute(TaskBase* task) {
             /* 判死权威 tick：本分支与主循环分支互斥（本分支 continue），
              * 每周期恰好 tick 一次，不是双 tick。契约见 degrade_ladder.h。 */
             degrade_supervisor_tick((int64_t)(clock_now_monotonic_wall_us() / 1000));
-            DegradeState* degrade = degrade_global_state();
+            DegradeState degrade_snap;
+            degrade_snapshot(&degrade_snap);  /* 跃迁判定与证据同代自洽 */
+            DegradeState* degrade = &degrade_snap;
             if (degrade->degrade_level != g.pem_last_degrade_level ||
                 degrade->degrade_reason != g.pem_last_degrade_reason) {
                 double values[8] = {

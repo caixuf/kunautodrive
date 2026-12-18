@@ -1217,8 +1217,9 @@ protected:
 
             /* §11.2 降级阶梯（MRM 目标已在前置块处理，此处仅标记模式） */
             {
-                DegradeState* ds = degrade_global_state();
-                if (ds->degrade_level >= DEGRADE_L2) {
+                DegradeState ds_snap;
+                degrade_snapshot(&ds_snap);  /* 自洽投影，不直读全局 */
+                if (ds_snap.degrade_level >= DEGRADE_L2) {
                     /* 机动期必须保留 +MANEUVER 标签，否则 safety 认不出机动 →
                      * 近场 TTC 全刹 → 再设 L2 → MRM 自锁环（2026-08-03）。 */
                     mode = g.maneuver_mode ? "MRM+MANEUVER" : "MRM";

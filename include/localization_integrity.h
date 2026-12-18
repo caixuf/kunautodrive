@@ -35,6 +35,7 @@ extern "C" {
 #define LOC_GATED_RATIO_MAX            0.50
 #define LOC_COV_TRACE_MAX            100.0
 #define LOC_DISAGREE_DWELL_S           1.0
+#define LOC_RECOVERY_DWELL_S           LOC_DISAGREE_DWELL_S  /* 恢复迟滞与升级去抖同源，改一处两边对称 */
 
 /* ── 原因码（稳定字符串，与 Python 侧 REASON_* 同名）── */
 #define LOC_REASON_OK                "ok"

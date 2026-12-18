@@ -27,11 +27,15 @@
  *     时判死必须继续走，FAST_TIME 下阈值语义不得被压缩。tick / 恢复 /
  *     心跳 / set_level_at 共用同一时基守卫（见 DEGRADE_TIMEBASE_SKEW_MS）：
  *     过去的 now（倒退超过容忍窗）拒绝恢复、忽略 tick，绝不把全员年龄
- *     clamp 成 0 判健康；未来的 now 超前容忍窗拒绝恢复并计数打日志
- *     （tick 的未来跳变是真实时间流逝/暂停后恢复，接受并推进守卫，
- *     但与真实 monotonic 墙钟相差离谱的未来值判时基误接拒绝）；
- *     与真实墙钟相差离谱的未来心跳钳制到守卫参考 + 容忍窗，容忍窗
- *     内未来心跳年龄为负按不新鲜处理。
+ *     clamp 成 0 判健康；未来的 now 超前容忍窗拒绝恢复并计数打日志。
+ *     离谱未来只锚真实 monotonic 墙钟判定（now > 真实墙钟 + 容忍窗），
+ *     不看守卫参考——参考可被 +容忍窗步进渐进棘轮毒化（FAST_TIME 仿真
+ *     时钟小步加速正是此形态），锚墙钟后棘轮上限被钉死在墙钟+容忍窗，
+ *     且守卫参考本身永不超过真实墙钟，真实 tick 不会被毒化参考判倒退。
+ *     合成时间轴（测试/回放）远小于真实墙钟，不触发离谱判定；要跑
+ *     超前于墙钟的合成轴必须显式登记，不得靠参考自证。未来心跳离谱
+ *     时钳制，容忍窗内未来心跳年龄为负按不新鲜处理。tick 倒退、过去
+ *     心跳被忽略同样计数出声（degrade_timebase_reject_count）。
  *   - 恢复分权：降级按来源（reason）独立记账，谁触发谁的恢复条件满足
  *     才清。心跳类 reason（*_TO / HEARTBEAT）可由 supervisor 在全员
  *     心跳健康持续 DEGRADE_RECOVERY_HEALTHY_MS 后自动恢复（仅 L1/L2）；
@@ -39,8 +43,12 @@
  *     一刀切清掉，只能由触发方在条件消失后 degrade_recover_reason()，
  *     或车辆停稳满 DEGRADE_STALL_RECOVERY_MS 后 degrade_recover_stalled()
  *     （仅 collision 与心跳类可走停稳路径，且心跳类要求全员心跳新鲜；
- *     localization/manual/large_cte 停稳也不清）。L3 不走 supervisor
- *     自动恢复，必须停稳门禁或触发方显式恢复。
+ *     localization/manual/large_cte 停稳也不清；supervisor 心跳表为空
+ *     时停稳恢复一律拒绝——没人上报的系统不许靠停稳清降级，collision
+ *     只能走触发方 recover_reason）。L3 不走 supervisor 自动恢复，必须
+ *     停稳门禁或触发方显式恢复。自动恢复的"持续健康"必须有观测密度
+ *     支撑：tick 间隔超过 DEGRADE_TICK_MAX_GAP_MS 时健康窗重新计时，
+ *     稀疏 tick 只比首尾时间戳不算持续观测。
  *   - 没有无条件 clear API：旧 degrade_clear() 会清零心跳表让死节点
  *     永不超时、且任意调用方能清掉任意来源的降级，已删除。
  *   - 恢复分权是接口级强制、不是调用方自觉：心跳类 reason 禁止走
@@ -102,6 +110,7 @@ extern "C" {
 #define DEGRADE_STALL_RECOVERY_MS    3000  /**< 车辆停稳持续此久才允许停稳恢复（MRM 完成） */
 #define DEGRADE_TIMEBASE_SKEW_MS     1000  /**< 时基守卫容忍窗：now 与守卫参考相差超此值判时基误接 */
 #define DEGRADE_RAW_CMD_TIMEOUT_MS   DEGRADE_HB_LOST_MS /**< safety raw_cmd 超时与失联阈值同源（2s） */
+#define DEGRADE_TICK_MAX_GAP_MS      DEGRADE_HB_TIMEOUT_MS /**< tick 间隔超此值健康窗重置：持续健康须有观测密度，稀疏 tick 不算 */
 
 /* ══════════════════════════════════════════════════════════ */
 /*  降级状态（全局共享）                                          */
@@ -139,9 +148,11 @@ typedef struct {
 DegradeState* degrade_global_state(void);
 
 /**
- * 一致性快照：按 projection_seq 重试读出一组自洽的投影字段，避免读者
- * 看到 level/reason/参数跨代撕裂。直读 degrade_global_state() 字段
- * 仍可能撕裂（旧调用方逐步迁移）；记账表本身的并发写（D3）不在此列。
+ * 一致性快照：与所有写者（set/recover/tick/heartbeat）共用同一把内部
+ * mutex，读出的一组投影字段必然同代自洽，多写者交错也不会撕裂。
+ * 生产读者必须走 snapshot；直读 degrade_global_state() 字段仍可能
+ * 撕裂，只许单线程测试/调试用。projection_seq 在锁内递增，仅作代际
+ * 标记，不再承担一致性保证。
  */
 void degrade_snapshot(DegradeState* out);
 
@@ -185,7 +196,8 @@ bool degrade_recover_reason(int reason, int64_t now_ms);
  *   - collision 在停稳后可清（MRM 已完成；风险若仍在，safety_control
  *     会重新升级）。
  * 全部通过才清掉所有活跃 reason。心跳表为空按不新鲜处理（没人上报
- * 不等于全员健康）。now_ms 过时基守卫：过去/未来超容忍窗拒绝。
+ * 不等于全员健康），且空表时停稳恢复一律拒绝（含 collision-only）。
+ * now_ms 过时基守卫：过去/未来超容忍窗拒绝。
  * @return 已恢复到 L0 返回 true，被门禁拒绝返回 false。
  */
 bool degrade_recover_stalled(int64_t now_ms);
