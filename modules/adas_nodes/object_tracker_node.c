@@ -192,7 +192,8 @@ static void on_obstacles(const Message* msg, void* user_data) {
             o->length < 0.0f || o->length > TRACKER_OBS_DIM_MAX_M ||
             o->height < 0.0f || o->height > TRACKER_OBS_DIM_MAX_M ||
             fabsf(o->heading) > TRACKER_HEADING_ABS_MAX ||
-            o->confidence < 0.0f || o->confidence > 1.0f) {
+            o->confidence < (float)GATE_CONFIDENCE_MIN ||
+            o->confidence > (float)GATE_CONFIDENCE_MAX) {
             g.invalid_input_count++;
             continue;
         }
