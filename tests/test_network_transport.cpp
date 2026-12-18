@@ -14,6 +14,7 @@
 #include "transport.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -57,6 +58,12 @@ static void on_large(const Message* msg, void* user_data) {
 }
 
 static void count_cb(const Message* msg, void* user_data) {
+    (void)msg;
+    ((std::atomic<int>*)user_data)->fetch_add(1);
+}
+
+/* 伪造退订负例用：与 count_cb 不同的回调身份 */
+static void count_cb_other(const Message* msg, void* user_data) {
     (void)msg;
     ((std::atomic<int>*)user_data)->fetch_add(1);
 }
@@ -570,6 +577,40 @@ int main(void) {
         CHECK(peer_alive(dm, "peer1"), "hijack killed peer");
     }
 
+    /* ── R3: 存活期同 IP 异端口变更被拒，死亡复活才接受 ─── */
+    {
+        uint64_t rej0 = discovery_rejected_packets(dm);
+        int joined0 = g_joined.load();
+        BeaconOpts portchg; portchg.type = 1; portchg.port = 9999;
+        auto ppkt = build_beacon(portchg);  /* 同 name+pid+源 IP */
+        discovery_handle_packet(dm, ppkt.data(), ppkt.size(), &from);
+        TopologyGraph g;
+        CHECK(discovery_copy_topology(dm, &g) == 0, "copy topo failed");
+        bool port_kept = false;
+        for (uint32_t i = 0; i < g.node_count; i++)
+            if (std::strcmp(g.nodes[i].name, "peer1") == 0)
+                port_kept = g.nodes[i].unicast_port == 7700;
+        CHECK(port_kept, "alive node port overwritten by same-IP beacon");
+        CHECK(discovery_rejected_packets(dm) >= rej0 + 1,
+              "port change not counted as rejected");
+        CHECK(g_joined.load() == joined0, "port change re-fired joined");
+        /* 真 GOODBYE 后以新端口复活：接受并更新端口 */
+        BeaconOpts bye2; bye2.type = 2;
+        auto bpkt = build_beacon(bye2);
+        discovery_handle_packet(dm, bpkt.data(), bpkt.size(), &from);
+        CHECK(!peer_alive(dm, "peer1"), "genuine GOODBYE ignored (R3)");
+        BeaconOpts revive; revive.type = 1; revive.port = 9999;
+        auto rpkt = build_beacon(revive);
+        discovery_handle_packet(dm, rpkt.data(), rpkt.size(), &from);
+        CHECK(peer_alive(dm, "peer1"), "revive with new port rejected");
+        CHECK(discovery_copy_topology(dm, &g) == 0, "copy topo failed");
+        bool port_new = false;
+        for (uint32_t i = 0; i < g.node_count; i++)
+            if (std::strcmp(g.nodes[i].name, "peer1") == 0)
+                port_new = g.nodes[i].unicast_port == 9999;
+        CHECK(port_new, "revived node port not updated");
+    }
+
     /* ── R2: QUERY/HELLO per-source 限速 ─────────────────── */
     {
         uint64_t rl0 = discovery_rate_limited_packets(dm);
@@ -725,6 +766,14 @@ int main(void) {
               "send env-allowed control failed");
         CHECK(wait_until(ctrl_rx, 1, 2000),
               "env-allowed sensitive topic not delivered");
+        /* R3 分账：disallow 只抵扣显式引用，撤销不了 env 授权 */
+        CHECK(net_transport_disallow_inbound_topic(e, "control/cmd") != 0,
+              "disallow revoked env-owned allow (owner conflation)");
+        CHECK(send_all(fd, build_frame("control/cmd", "ok2",
+                                       [](Message&) {})),
+              "send env-allowed control 2 failed");
+        CHECK(wait_until(ctrl_rx, 2, 2000),
+              "env allow lost after explicit disallow");
         close(fd);
         net_transport_stop(e);
         net_transport_destroy(e);
@@ -775,6 +824,32 @@ int main(void) {
               "send disallowed control failed");
         usleep(300000);
         CHECK(ctrl_rx.load() == 1, "control delivered after disallow");
+        /* R3 分账：无显式引用时 disallow 拒绝且不扣订阅引用 */
+        CHECK(transport_disallow_remote_inbound(tr, "net/sub") != 0,
+              "disallow without explicit ref succeeded");
+        CHECK(send_all(fd, build_frame("net/sub", "hi1b",
+                                       [](Message&) {})),
+              "send net/sub after bogus disallow failed");
+        CHECK(wait_until(sub_rx, 2, 2000),
+              "subscription allow deducted by explicit disallow");
+        /* 显式 allow+disallow 后订阅引用仍在 */
+        CHECK(transport_allow_remote_inbound(tr, "net/sub") == 0,
+              "explicit allow net/sub failed");
+        CHECK(transport_disallow_remote_inbound(tr, "net/sub") == 0,
+              "explicit disallow net/sub failed");
+        CHECK(send_all(fd, build_frame("net/sub", "hi1c",
+                                       [](Message&) {})),
+              "send net/sub after explicit revoke failed");
+        CHECK(wait_until(sub_rx, 3, 2000),
+              "subscription allow lost after explicit revoke");
+        /* 伪造退订（回调不符）不递减计数、不回收 allow */
+        CHECK(transport_unsubscribe(tr, "net/sub", count_cb_other) != 0,
+              "fake unsubscribe accepted");
+        CHECK(send_all(fd, build_frame("net/sub", "hi1d",
+                                       [](Message&) {})),
+              "send net/sub after fake unsub failed");
+        CHECK(wait_until(sub_rx, 4, 2000),
+              "fake unsubscribe reclaimed inbound allow");
         /* 退订回收非敏感 allow */
         CHECK(transport_unsubscribe(tr, "net/sub", count_cb) == 0,
               "unsubscribe failed");
@@ -782,7 +857,7 @@ int main(void) {
                                        [](Message&) {})),
               "send post-unsub failed");
         usleep(300000);
-        CHECK(sub_rx.load() == 1, "inbound allow not reclaimed on unsub");
+        CHECK(sub_rx.load() == 4, "inbound allow not reclaimed on unsub");
         close(fd);
         transport_stop(tr);
         transport_destroy(tr);
@@ -855,6 +930,27 @@ int main(void) {
         usleep(300000);
         CHECK(net_transport_connection_count(ti) == 0,
               "loopback/link-local HELLO drove connect");
+        /* R3: 合法发现只入队——黑洞目标 connect 在 worker 线程
+         * 跑（2s 超时），handle_packet/回调与注销不被堵住 */
+        BeaconOpts bh; bh.name = "zzz_blackhole"; bh.pid = 4246;
+        bh.port = 17899;
+        auto bhpkt = build_beacon(bh);
+        struct sockaddr_in from_bh = from_p;
+        inet_pton(AF_INET, "10.255.255.1", &from_bh.sin_addr);
+        auto t0 = std::chrono::steady_clock::now();
+        discovery_handle_packet(dm_i, bhpkt.data(), bhpkt.size(),
+                                &from_bh);
+        auto cb_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(cb_ms < 1000,
+              "discovery callback blocked on blackhole connect");
+        t0 = std::chrono::steady_clock::now();
+        discovery_set_change_callback(dm_i, nullptr, nullptr);
+        auto unreg_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+        CHECK(unreg_ms < 1000,
+              "callback unregister blocked by in-flight connect");
         net_transport_stop(h);
         net_transport_destroy(h);
         discovery_destroy(dm_h);
@@ -863,6 +959,66 @@ int main(void) {
         net_transport_destroy(ti);
         discovery_destroy(dm_i);
         message_bus_destroy(bus_i);
+    }
+
+    /* ── R3: 出站 peer 空闲不误杀 + 黑洞 connect 有界返回 ── */
+    {
+        setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        MessageBus* bus_j = message_bus_create("net_test_j");
+        NetworkTransport* j =
+            net_transport_create("127.0.0.1", 17808, bus_j, nullptr);
+        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        CHECK(j != nullptr && net_transport_start(j) == 0, "start j");
+        std::atomic<int> out_rx{0};
+        CHECK(net_transport_allow_inbound_topic(j, "net/out") == 0,
+              "allow net/out");
+        message_bus_subscribe(bus_j, "net/out", count_cb, &out_rx);
+        /* raw TCP 服务端：接受出站连接，发一帧后沉默 */
+        int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(listen_fd >= 0, "raw listen socket failed");
+        int reuse = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                   sizeof(reuse));
+        struct sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_port = htons(17809);
+        inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr);
+        CHECK(bind(listen_fd, (struct sockaddr*)&saddr,
+                   sizeof(saddr)) == 0 &&
+              listen(listen_fd, 4) == 0, "raw listen failed");
+        CHECK(net_transport_connect(j, "127.0.0.1", 17809) == 0,
+              "outbound connect failed");
+        int srv = accept(listen_fd, nullptr, nullptr);
+        CHECK(srv >= 0, "raw accept failed");
+        CHECK(send_all(srv, build_frame("net/out", "one",
+                                        [](Message&) {})),
+              "server send 1 failed");
+        CHECK(wait_until(out_rx, 1, 2000), "outbound peer frame lost");
+        /* 沉默远超空闲超时（600ms）：出站 peer 不得被回收 */
+        usleep(1500000);
+        CHECK(net_transport_connection_count(j) == 1,
+              "outbound peer reclaimed by idle timeout");
+        NetTransportStats jst{};
+        net_transport_get_stats(j, &jst);
+        CHECK(jst.peers_timed_out == 0,
+              "outbound peer counted as timed out");
+        CHECK(send_all(srv, build_frame("net/out", "two",
+                                        [](Message&) {})),
+              "server send 2 failed");
+        CHECK(wait_until(out_rx, 2, 2000),
+              "outbound peer unusable after idle period");
+        close(srv);
+        close(listen_fd);
+        /* 黑洞地址 connect 须在超时量级内返回失败，不挂 OS 超时 */
+        auto t0 = std::chrono::steady_clock::now();
+        int bh_rc = net_transport_connect(j, "10.255.255.1", 17899);
+        auto bh_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(bh_rc != 0, "blackhole connect pretended success");
+        CHECK(bh_ms < 3500, "blackhole connect not bounded by timeout");
+        net_transport_stop(j);
+        net_transport_destroy(j);
+        message_bus_destroy(bus_j);
     }
 
     std::printf("network transport boundary tests: PASS\n");

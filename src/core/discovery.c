@@ -347,13 +347,17 @@ static int topology_update(DiscoveryManager* dm, const NodeInfo* node,
         idx = (int)dm->topology.node_count++;
         *is_new = true;
     } else if (dm->topology.nodes[idx].alive &&
-               dm->topology.nodes[idx].ipv4_address != 0 &&
-               dm->topology.nodes[idx].ipv4_address != node->ipv4_address) {
-        /* 身份绑定（R2）：存活节点 IP 不得被同 name+pid 的
-         * 异源 beacon 覆盖——旧实现整表覆盖，伪造 HELLO 即可
-         * 把已有节点 IP/端口改指向攻击者，GOODBYE 三绑定
-         * 反而保护劫持者。合法换 IP 等节点超时/死亡后复活
-         * 路径接受（最迟 DISC_NODE_TIMEOUT_MS）。 */
+               ((dm->topology.nodes[idx].ipv4_address != 0 &&
+                 dm->topology.nodes[idx].ipv4_address != node->ipv4_address) ||
+                dm->topology.nodes[idx].unicast_port != node->unicast_port)) {
+        /* 身份绑定（R2 IP + R3 端口）：存活节点 IP/unicast_port
+         * 不得被同 name+pid 的 beacon 覆盖——旧实现整表覆盖，
+         * 伪造 HELLO 即可把已有节点改指向攻击者（同 IP 异
+         * 端口同样能改连接目标/给死节点续命），GOODBYE 三
+         * 绑定反而保护劫持者。合法重启 pid 必变；换 IP/端口
+         * 等节点超时/死亡后复活路径接受（最迟
+         * DISC_NODE_TIMEOUT_MS）。topics/caps 存活期更新
+         * 仍放行（节点运行期 advertise 新 topic 是常态）。 */
         pthread_mutex_unlock(&dm->topo_mutex);
         return -2;
     }

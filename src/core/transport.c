@@ -51,21 +51,6 @@ typedef struct {
     int              explicit_inbound_refs; /* 显式授权登记数 */
 } TopicRoute;
 
-/* 敏感 topic：任一段为 control/cmd（与 network_transport
- * 同口径）。订阅不自动授予跨机入站权（R2）。 */
-static bool topic_is_sensitive(const char* topic) {
-    const char* seg = topic;
-    while (true) {
-        const char* slash = strchr(seg, '/');
-        size_t seg_len = slash ? (size_t)(slash - seg) : strlen(seg);
-        if ((seg_len == 7 && strncmp(seg, "control", 7) == 0) ||
-            (seg_len == 3 && strncmp(seg, "cmd", 3) == 0))
-            return true;
-        if (!slash) return false;
-        seg = slash + 1;
-    }
-}
-
 /* ── Transport 内部结构 ──────────────────────────────────── */
 
 struct Transport {
@@ -481,6 +466,11 @@ int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data) {
     if (!t || !topic || !callback) return ERR_INVALID_PARAM;
 
+    bool sensitive = net_topic_is_sensitive(topic);
+    bool want_inbound = t->net_transport &&
+        (t->policy == TRANSPORT_REMOTE || t->policy == TRANSPORT_AUTO);
+    bool allow_failed = false;
+
     pthread_mutex_lock(&t->mutex);
     TopicRoute* r = find_or_create_route(t, topic);
     if (!r) { pthread_mutex_unlock(&t->mutex); return ERR_INVALID_PARAM; }
@@ -489,35 +479,52 @@ int transport_subscribe(Transport* t, const char* topic,
     r->local_cb       = callback;
     r->local_user_data = user_data;
     r->route = determine_route(t, topic);
-    bool first_subscriber = (r->subscriber_count == 1);
+    /* 跨机入站白名单（R2 方向分离 + R3 分账/原子化）：非敏感
+     * topic 订阅即入站意图，登记订阅所有者的 allow；敏感
+     * topic 订阅不自动放行——actuator 本地订阅 control/cmd
+     * 不等于接受未认证跨机注入，须显式开启。
+     * 登记在 t->mutex 内完成且 held 同步置位：退订不可能插在
+     * allow 与 held 之间（R2 锁外登记的残留竞态）。held 已在
+     * 册不重复登记；上次登记失败则本次订阅重试。 */
+    if (want_inbound && !sensitive && !r->inbound_allow_held) {
+        if (net_transport_allow_inbound_subscription(
+                t->net_transport, topic) == 0) {
+            r->inbound_allow_held = true;
+        } else {
+            allow_failed = true;
+        }
+    }
     pthread_mutex_unlock(&t->mutex);
 
-    /* Subscribe to local bus (always, as fallback) */
-    message_bus_subscribe(t->bus, topic, callback, user_data);
+    if (want_inbound && sensitive) {
+        LOG_WARN("transport",
+                 "subscribed sensitive topic '%s': remote inbound "
+                 "NOT auto-allowed; call transport_allow_remote_inbound "
+                 "or set FLOW_NET_ALLOW_INBOUND_TOPICS to enable",
+                 topic);
+    } else if (allow_failed) {
+        LOG_WARN("transport",
+                 "allow inbound '%s' failed; remote frames will be rejected",
+                 topic);
+    }
 
-    /* 跨机入站白名单（R2 方向分离）：非敏感 topic 订阅即
-     * 入站意图，首个订阅者登记 allow、最后一个退订回收。
-     * 敏感 topic（control/cmd）订阅不自动放行——actuator
-     * 本地订阅 control/cmd 不等于接受未认证跨机注入，
-     * 须 transport_allow_remote_inbound 或环境变量显式开启。 */
-    if (first_subscriber && t->net_transport &&
-        (t->policy == TRANSPORT_REMOTE || t->policy == TRANSPORT_AUTO)) {
-        if (topic_is_sensitive(topic)) {
-            LOG_WARN("transport",
-                     "subscribed sensitive topic '%s': remote inbound "
-                     "NOT auto-allowed; call transport_allow_remote_inbound "
-                     "or set FLOW_NET_ALLOW_INBOUND_TOPICS to enable",
-                     topic);
-        } else if (net_transport_allow_inbound_topic(
-                       t->net_transport, topic) == 0) {
-            pthread_mutex_lock(&t->mutex);
-            r->inbound_allow_held = true;
-            pthread_mutex_unlock(&t->mutex);
-        } else {
-            LOG_WARN("transport",
-                     "allow inbound '%s' failed; remote frames will be rejected",
-                     topic);
+    /* Subscribe to local bus (always, as fallback) */
+    if (message_bus_subscribe(t->bus, topic, callback, user_data) != 0) {
+        /* 总线订阅失败回滚计数/allow，不留假订阅（R3） */
+        bool reclaim_allow = false;
+        pthread_mutex_lock(&t->mutex);
+        if (r->subscriber_count > 0) r->subscriber_count--;
+        if (r->subscriber_count == 0) {
+            r->is_subscriber = false;
+            reclaim_allow = r->inbound_allow_held;
+            r->inbound_allow_held = false;
         }
+        pthread_mutex_unlock(&t->mutex);
+        if (reclaim_allow && t->net_transport)
+            net_transport_disallow_inbound_subscription(
+                t->net_transport, topic);
+        LOG_ERROR("transport", "bus subscribe '%s' failed", topic);
+        return ERR_IO;
     }
 
     /* For IPC policy/routes, set up IPC subscriber.
@@ -565,9 +572,17 @@ int transport_subscribe(Transport* t, const char* topic,
 
 int transport_unsubscribe(Transport* t, const char* topic,
                           MessageCallback callback) {
-    if (!t || !topic) return ERR_INVALID_PARAM;
+    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
 
-    message_bus_unsubscribe(t->bus, topic, callback);
+    /* 总线确认移除才递减计数/回收 allow（R3）：伪造/重复
+     * 退订（callback 不符）不得把真实订阅者的 allow 提前
+     * 回收。 */
+    if (message_bus_unsubscribe(t->bus, topic, callback) != 0) {
+        LOG_WARN("transport",
+                 "unsubscribe '%s': callback not registered, "
+                 "subscriber count and inbound allow unchanged", topic);
+        return ERR_NOT_FOUND;
+    }
 
     bool reclaim_allow = false;
     pthread_mutex_lock(&t->mutex);
@@ -583,8 +598,8 @@ int transport_unsubscribe(Transport* t, const char* topic,
                     t->routes[i].ipc_relay_ctx = NULL;
                 }
                 t->routes[i].is_subscriber = false;
-                /* 退订回收订阅登记的入站 allow（R2）：
-                 * 显式授权的引用不受影响。 */
+                /* 退订回收订阅所有者的入站 allow（R3 分账）：
+                 * 显式/env 引用不受影响。 */
                 reclaim_allow = t->routes[i].inbound_allow_held;
                 t->routes[i].inbound_allow_held = false;
             }
@@ -593,7 +608,8 @@ int transport_unsubscribe(Transport* t, const char* topic,
     }
     pthread_mutex_unlock(&t->mutex);
     if (reclaim_allow && t->net_transport)
-        net_transport_disallow_inbound_topic(t->net_transport, topic);
+        net_transport_disallow_inbound_subscription(
+            t->net_transport, topic);
     return 0;
 }
 
@@ -605,12 +621,25 @@ int transport_allow_remote_inbound(Transport* t, const char* topic) {
                   "(policy/discovery), not pretending success", topic);
         return ERR_IO;
     }
-    if (net_transport_allow_inbound_topic(t->net_transport, topic) != 0)
-        return ERR_IO;
+    /* 先在路由表预留显式引用再登记 net 层（R3）：路由表满
+     * 时显式失败，不留 net 层已登记却无人记账的泄漏引用。 */
     pthread_mutex_lock(&t->mutex);
     TopicRoute* r = find_or_create_route(t, topic);
-    if (r) r->explicit_inbound_refs++;
+    if (!r) {
+        pthread_mutex_unlock(&t->mutex);
+        LOG_ERROR("transport",
+                  "allow remote inbound '%s': route table full", topic);
+        return ERR_TABLE_FULL;
+    }
+    r->explicit_inbound_refs++;
     pthread_mutex_unlock(&t->mutex);
+
+    if (net_transport_allow_inbound_topic(t->net_transport, topic) != 0) {
+        pthread_mutex_lock(&t->mutex);
+        if (r->explicit_inbound_refs > 0) r->explicit_inbound_refs--;
+        pthread_mutex_unlock(&t->mutex);
+        return ERR_IO;
+    }
     LOG_WARN("transport",
              "explicitly allowing unauthenticated remote inbound "
              "topic '%s'", topic);
@@ -620,15 +649,34 @@ int transport_allow_remote_inbound(Transport* t, const char* topic) {
 int transport_disallow_remote_inbound(Transport* t, const char* topic) {
     if (!t || !topic) return ERR_INVALID_PARAM;
     if (!t->net_transport) return ERR_IO;
-    if (net_transport_disallow_inbound_topic(t->net_transport, topic) != 0)
-        return ERR_INVALID_PARAM;
+    /* 只抵扣显式引用（R3 分账）：无显式引用直接拒绝，
+     * 不扣订阅意图/env 的那一份。先预扣再撤销 net 层，
+     * net 层失败回滚预扣。 */
     pthread_mutex_lock(&t->mutex);
+    TopicRoute* r = NULL;
     for (int i = 0; i < t->route_count; i++) {
-        if (strcmp(t->routes[i].topic, topic) == 0 &&
-            t->routes[i].explicit_inbound_refs > 0)
-            t->routes[i].explicit_inbound_refs--;
+        if (strcmp(t->routes[i].topic, topic) == 0) {
+            r = &t->routes[i];
+            break;
+        }
     }
+    if (!r || r->explicit_inbound_refs <= 0) {
+        pthread_mutex_unlock(&t->mutex);
+        LOG_WARN("transport",
+                 "disallow remote inbound '%s': no explicit "
+                 "reference to revoke (subscription/env refs "
+                 "are not touched)", topic);
+        return ERR_NOT_FOUND;
+    }
+    r->explicit_inbound_refs--;
     pthread_mutex_unlock(&t->mutex);
+
+    if (net_transport_disallow_inbound_topic(t->net_transport, topic) != 0) {
+        pthread_mutex_lock(&t->mutex);
+        r->explicit_inbound_refs++;
+        pthread_mutex_unlock(&t->mutex);
+        return ERR_IO;
+    }
     return 0;
 }
 

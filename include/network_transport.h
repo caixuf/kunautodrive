@@ -44,8 +44,11 @@
  *      入站只认显式 allow_inbound_topic / 环境变量
  *      FLOW_NET_ALLOW_INBOUND_TOPICS（逗号分隔，create 时逐条
  *      日志明示）/ transport_subscribe 的非敏感订阅意图。
- *      allow 引用计数：多次 allow 须多次 disallow 才撤销，
- *      transport_unsubscribe 自动回收其订阅登记的 allow。
+ *      allow 按所有者分开记账（R3）：显式 API、订阅意图、
+ *      环境变量三份引用互不抵扣——disallow 只撤销显式引用，
+ *      退订只回收订阅引用，环境变量授权不被 disallow 静默
+ *      撤销；任一所有者引用 >0 即放行。多次 allow 须多次
+ *      disallow 才撤销该所有者的引用。
  *      总线 remap 后的最终投递 topic 同样须在白名单内，
  *      remap 不能把白名单 topic 改道成未授权 topic。
  *   3. 敏感 topic：含 control/cmd 段的 topic 默认拒绝跨机注入；
@@ -53,11 +56,13 @@
  *      不是跨机授权），只能经显式 allow API 或环境变量开启，
  *      且启动日志明示该未认证注入面已打开。
  * 拒绝一律计数（NetTransportStats.msgs_rejected_*），不静默。
- * 连接面：上限 32、per-peer 空闲/半帧超时回收（默认空闲 60s、
- * 半帧 10s，FLOW_NET_PEER_IDLE_TIMEOUT_MS 可调）、connect
- * 非阻塞带超时且并发同目标 claim 去重；discovery 自动建连由
- * (name,pid,port) 较小一方发起，避免双向双连接（手动双向
- * connect 仍是两条连接，已知限制）。
+ * 连接面：上限 32、入站 per-peer 空闲/半帧超时回收（默认空闲
+ * 60s、半帧 10s，FLOW_NET_PEER_IDLE_TIMEOUT_MS 可调；出站 peer
+ * 对端只收不发不算死亡，不被空闲回收）、connect 非阻塞带
+ * 2s 超时且并发同目标 claim 去重；discovery 自动建连由
+ * (name,pid,port) 较小一方发起、经内部队列异步执行（发现回调
+ * 不持锁建连，黑洞地址不堵回调/注销），避免双向双连接
+ * （手动双向 connect 仍是两条连接，已知限制）。
  * 信任模型边界：白名单只限制「能注入哪些 topic」，不证明对端
  * 身份；同局域网攻击者仍可连上监听端口注入白名单内 topic、
  * 洪水占满连接上限。bind 默认收紧为 127.0.0.1，跨机部署必须
@@ -69,6 +74,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -141,8 +147,39 @@ int net_transport_unbridge_topic(NetworkTransport* t, const char* topic);
  */
 int net_transport_allow_inbound_topic(NetworkTransport* t, const char* topic);
 
-/** 撤销一次入站白名单登记（引用计数 -1，归零才真正撤销） */
+/**
+ * 撤销一次显式入站白名单登记（显式引用计数 -1）。
+ * 只抵扣显式 allow 的引用：订阅意图与环境变量的引用不受
+ * 影响；无显式引用时返回 -1，不误扣其他所有者（R3）。
+ */
 int net_transport_disallow_inbound_topic(NetworkTransport* t, const char* topic);
+
+/**
+ * 订阅意图的入站登记（transport_subscribe 专用，R3 分账）：
+ * 与显式/环境变量引用分开计数，退订时以同名 disallow 回收
+ * 本所有者的一份引用。敏感 topic 不得经此登记（调用方把关）。
+ */
+int net_transport_allow_inbound_subscription(NetworkTransport* t, const char* topic);
+int net_transport_disallow_inbound_subscription(NetworkTransport* t, const char* topic);
+
+/**
+ * 敏感 topic 判定单源（R3）：任一段为 control/cmd。
+ * transport.c 与 network_transport.cpp 共用此实现，
+ * 不再各维护一份口径。
+ */
+static inline bool net_topic_is_sensitive(const char* topic) {
+    if (!topic) return false;
+    const char* seg = topic;
+    for (;;) {
+        const char* slash = strchr(seg, '/');
+        size_t seg_len = slash ? (size_t)(slash - seg) : strlen(seg);
+        if ((seg_len == 7 && strncmp(seg, "control", 7) == 0) ||
+            (seg_len == 3 && strncmp(seg, "cmd", 3) == 0))
+            return true;
+        if (!slash) return false;
+        seg = slash + 1;
+    }
+}
 
 /**
  * 手动连接到指定远端节点（discovery 集成时会自动调用）。
@@ -175,7 +212,8 @@ typedef struct {
     uint64_t msgs_rejected_frame;   /**< 入站帧头/长度非法（连接随之关闭） */
     uint64_t connections_rejected;  /**< 超 NET_MAX_CONNECTIONS 被拒连接 */
     uint64_t peers_timed_out;       /**< 空闲/半帧超时被回收的 peer */
-    uint64_t connects_deduped;      /**< 并发/重复 connect 被 claim 去重 */
+    uint64_t connects_deduped;      /**< 并发/重复 connect 被 claim/队列去重 */
+    uint64_t connects_queue_dropped; /**< 自动建连队列满被丢弃（R3） */
 } NetTransportStats;
 
 void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats);

@@ -133,7 +133,9 @@ void transport_loan_abort(Transport* t, TransportLoan* loan);
 int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data);
 
-/** 取消订阅（回收该订阅登记的跨机入站白名单） */
+/** 取消订阅（回收该订阅登记的跨机入站白名单）。
+ * callback 与登记不符（伪造/重复退订）返回错误且不递减
+ * 订阅计数、不回收 allow（R3）。 */
 int transport_unsubscribe(Transport* t, const char* topic,
                           MessageCallback callback);
 
@@ -146,7 +148,8 @@ int transport_unsubscribe(Transport* t, const char* topic,
  */
 int transport_allow_remote_inbound(Transport* t, const char* topic);
 
-/** 撤销一次显式跨机入站授权（引用计数 -1） */
+/** 撤销一次显式跨机入站授权（只抵扣显式引用 -1，R3 分账：
+ * 订阅意图/环境变量的引用不受影响；无显式引用返回错误） */
 int transport_disallow_remote_inbound(Transport* t, const char* topic);
 
 /* ══════════════════════════════════════════════════════════ */
