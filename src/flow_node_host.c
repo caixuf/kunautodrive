@@ -50,6 +50,16 @@
 #include "ipc_channel.h"
 
 static volatile int g_running = 1;
+
+/* 单节点生命周期 progression（⑥ R6，与 launcher 状态机同口径）：
+ * CONFIGURED → LOADED → INITED → STARTED → STOPPED → CLEANED。
+ * init 失败不调 cleanup（cleanup 契约要求 init 成功）；start 失败
+ * 调 stop+cleanup（可能已部分启动线程）。钩子调用前校验状态，
+ * 非法顺序显式报错非零退出，不靠 goto 路径自觉数次数。 */
+typedef enum {
+    HOST_CONFIGURED = 0, HOST_LOADED, HOST_INITED,
+    HOST_STARTED, HOST_STOPPED, HOST_CLEANED
+} HostLifecycle;
 static void sig_handler(int sig) { (void)sig; g_running = 0; }
 
 /* 在 config 中按名字查找节点。返回索引, 未找到返回 -1。 */
@@ -255,26 +265,34 @@ int main(int argc, char** argv) {
                  "node '%s': plugin reports name '%s' (%s) — possible "
                  "wrong/stale library loaded for this node",
                  node_name, plugin->name, pc->library_path);
+    HostLifecycle lifecycle = HOST_LOADED;  /* dlopen+校验已通过 */
     int init_rc = plugin->init(bus, transport, discovery, scheduler,
                      pc->params[0] ? pc->params : NULL);
     if (init_rc != 0) {
         LOG_ERROR("node_host", "node '%s' init() returned %d",
                   node_name, init_rc);
+        /* init 未成功不调 cleanup：插件资源状态未知，cleanup
+         * 契约要求 init 成功后才可调用（node_plugin.h）。 */
         dlclose(lib);
         exit_code = 1;
         goto teardown;
     }
+    lifecycle = HOST_INITED;
 
     int start_rc = plugin->start();
     if (start_rc != 0) {
         LOG_ERROR("node_host", "node '%s' start() returned %d",
                   node_name, start_rc);
+        /* start 失败仍 stop+cleanup：插件可能已部分启动线程。 */
         plugin->stop();
+        lifecycle = HOST_STOPPED;
         plugin->cleanup();
+        lifecycle = HOST_CLEANED;
         dlclose(lib);
         exit_code = 1;
         goto teardown;
     }
+    lifecycle = HOST_STARTED;
     /* readiness 回执：launcher --multi 靠它做依赖 settle 与摘要
      * settle（init+start 成功才算 started，pid 存活不算证据）。
      * 直跑 host 无此 env 时无操作。写后立即关，插件派生的
@@ -328,9 +346,17 @@ int main(int argc, char** argv) {
 
     /* 优雅停止 */
     if (stats_ch) { ipc_channel_close(stats_ch); stats_ch = NULL; }
+    if (lifecycle != HOST_STARTED) {
+        LOG_ERROR("node_host",
+                  "node '%s' stop() in unexpected lifecycle %d",
+                  node_name, (int)lifecycle);
+        exit_code = 1;
+    }
     plugin->stop();
+    lifecycle = HOST_STOPPED;
     sleep(1);
     plugin->cleanup();
+    lifecycle = HOST_CLEANED;
     dlclose(lib);
     LOG_INFO("node_host", "node '%s' stopped", node_name);
 

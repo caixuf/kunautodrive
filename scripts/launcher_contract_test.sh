@@ -43,7 +43,9 @@ cat > "$TMP/fake_plugin.c" <<'EOF'
  *            13=grandchild exits at once (zombie in group)
  *            14=setsid grandchild ignoring SIGTERM + leader SIGALRM
  *            15=300 setsid grandchildren ignoring SIGTERM (capacity)
- *            16=setsid grandchild forks ignoring child on SIGTERM */
+ *            16=setsid grandchild forks ignoring child on SIGTERM
+ *            17=fork-on-TERM chain (each gen delays 0.7s, forks
+ *               next gen on SIGTERM, last gen ignores SIGTERM) */
 #ifndef FAKE_MODE
 #define FAKE_MODE 0
 #endif
@@ -51,6 +53,34 @@ static int fake_init(MessageBus* b, Transport* t, DiscoveryManager* d,
                      Scheduler* s, const char* p) {
     (void)b; (void)t; (void)d; (void)s; (void)p;
     return FAKE_MODE == 1 ? 3 : 0;
+}
+static void chain_handler(int sig) {
+    (void)sig;
+    const char* rem = getenv("FAKE_CHAIN_REMAINING");
+    int remaining = rem ? atoi(rem) : 9;
+    if (remaining <= 0) return;  /* 末代忽略 SIGTERM，等 SIGKILL */
+    usleep(700000);  /* 每代熬 0.7s：10 代链总时长超旧单次宽限 */
+    pid_t b = fork();
+    if (b == 0) {
+        setsid();
+        /* handler 内 fork 的子代继承 SIGTERM 阻塞掩码，不解阻塞
+         * 下一代永远收不到 TERM（链在第 2 代断，实测抓到）。 */
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGTERM);
+        sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d", remaining - 1);
+        setenv("FAKE_CHAIN_REMAINING", buf, 1);
+        signal(SIGTERM, chain_handler);
+        const char* pf = getenv("FAKE_GRANDCHILD_PIDFILE");
+        if (pf) {
+            FILE* f = fopen(pf, "a");
+            if (f) { fprintf(f, "%d\n", (int)getpid()); fclose(f); }
+        }
+        for (;;) pause();
+    }
+    _exit(0);
 }
 static void late_fork_handler(int sig) {
     (void)sig;
@@ -81,6 +111,20 @@ static int fake_start(void) {
                 }
                 for (;;) pause();
             }
+        }
+        return 0;
+    }
+    if (FAKE_MODE == 17) {
+        pid_t gc = fork();
+        if (gc == 0) {
+            setsid();
+            signal(SIGTERM, chain_handler);
+            const char* pf = getenv("FAKE_GRANDCHILD_PIDFILE");
+            if (pf) {
+                FILE* f = fopen(pf, "a");
+                if (f) { fprintf(f, "%d\n", (int)getpid()); fclose(f); }
+            }
+            for (;;) pause();
         }
         return 0;
     }
@@ -135,7 +179,7 @@ static NodePlugin s_plugin = {
 };
 NODE_PLUGIN_EXPORT NodePlugin* node_get_plugin(void) { return &s_plugin; }
 EOF
-for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do
     cc -shared -fPIC -DFAKE_MODE=$m -I"$ROOT/include" \
        "$TMP/fake_plugin.c" -o "$TMP/fake$m.so" || {
         echo "FAIL: cannot build fake plugin mode $m"; exit 1; }
@@ -147,6 +191,7 @@ SLOWFAIL="$TMP/fake8.so"; SLOWOK="$TMP/fake9.so"; DYING="$TMP/fake10.so"
 SETSID_WEDGE="$TMP/fake11.so"; SETSID_OK="$TMP/fake12.so"
 ZOMBIE_GC="$TMP/fake13.so"; SETSID_DYING="$TMP/fake14.so"
 MANY_SETSID="$TMP/fake15.so"; LATE_FORK="$TMP/fake16.so"
+CHAIN="$TMP/fake17.so"
 MISSING="$TMP/does_not_exist.so"
 
 # mkconfig <file> <node-json>...  每节点: name|library|extra-json-fragment
@@ -196,6 +241,13 @@ cd "$ROOT" || exit 1
 mkconfig "$TMP/c_good.json" "alpha|$GOOD|" "beta|$GOOD|"
 run_case dlopen_all_good zero "all nodes running" \
     "$LAUNCHER" "$TMP/c_good.json" --duration 1
+if grep -q "lifecycle audit (dlopen):.*cleaned=2.*leaked=0 violation=0" \
+        "$TMP/out_dlopen_all_good.log"; then
+    PASS=$((PASS+1)); echo "PASS dlopen_lifecycle_audit"
+else
+    FAIL=$((FAIL+1)); echo "FAIL dlopen_lifecycle_audit"
+    grep "lifecycle" "$TMP/out_dlopen_all_good.log" | sed 's/^/    /'
+fi
 
 mkconfig "$TMP/c_missing_req.json" "alpha|$GOOD|" "ghost|$MISSING|"
 run_case dlopen_missing_required nonzero "required node 'ghost' failed" \
@@ -811,6 +863,127 @@ else
     FAIL=$((FAIL+1)); echo "FAIL dlopen_setsid_grandchild_term_ok (rc=$rc gc=$gc_pid alive=$gc_alive)"
     tail -5 "$TMP/out_dlopen_setsid_ok.log" 2>/dev/null | sed 's/^/    /'
     [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# ── R6: fork 链双界 / 降级注入 / 生命周期 ──
+# R6: 代代 fork-on-TERM 链（10 代、每代熬 0.7s、末代忽略 TERM）：
+# 旧单次宽限（timeout=1 → 截止约 6s）熬穿后末代存活 abandoned；
+# 现在每代续宽限（总上限封顶）逐代回收，全部 pid 实测死亡、非零。
+mkconfig "$TMP/c_chain.json" "alpha|$CHAIN|"
+logdir="$TMP/logs_dlopen_chain"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/chain.pids" FAKE_CHAIN_REMAINING=9 \
+    timeout -k 5s 60 "$LAUNCHER" "$TMP/c_chain.json" \
+    --duration 1 > "$TMP/out_dlopen_chain.log" 2>&1
+rc=$?
+chain_total=$(wc -l < "$TMP/chain.pids" 2>/dev/null || echo 0)
+chain_alive=0
+for _ in $(seq 1 25); do
+    chain_alive=0
+    while read -r p; do
+        [ -n "$p" ] && kill -0 "$p" 2>/dev/null && \
+            ! grep -q ") Z " "/proc/$p/stat" 2>/dev/null && \
+            chain_alive=$((chain_alive+1))
+    done < "$TMP/chain.pids" 2>/dev/null
+    [ "$chain_alive" -eq 0 ] && break
+    sleep 0.2
+done
+if [ $rc -ne 0 ] && [ "$chain_total" -ge 10 ] && [ "$chain_alive" -eq 0 ] && \
+   grep -q "descendant generation" "$TMP/out_dlopen_chain.log"; then
+    PASS=$((PASS+1)); echo "PASS dlopen_fork_chain_sweep (rc=$rc gens=$chain_total alive=$chain_alive)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL dlopen_fork_chain_sweep (rc=$rc gens=$chain_total alive=$chain_alive)"
+    tail -5 "$TMP/out_dlopen_chain.log" 2>/dev/null | sed 's/^/    /'
+    while read -r p; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null; done \
+        < "$TMP/chain.pids" 2>/dev/null
+fi
+
+# R6 降级注入：subreaper 失败 → 监督降级进退出码（好节点也非零）
+logdir="$TMP/logs_inject_subreaper"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT=subreaper \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+    > "$TMP/out_inject_subreaper.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && grep -q "PR_SET_CHILD_SUBREAPER failed (injected)" \
+        "$TMP/out_inject_subreaper.log"; then
+    PASS=$((PASS+1)); echo "PASS inject_subreaper_degraded (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL inject_subreaper_degraded (rc=$rc)"
+    tail -5 "$TMP/out_inject_subreaper.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R6 降级注入：/proc 不可读 → 降级非零
+logdir="$TMP/logs_inject_proc"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT=proc \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+    > "$TMP/out_inject_proc.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && grep -q "cannot open /proc" \
+        "$TMP/out_inject_proc.log"; then
+    PASS=$((PASS+1)); echo "PASS inject_proc_degraded (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL inject_proc_degraded (rc=$rc)"
+    tail -5 "$TMP/out_inject_proc.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R6 降级注入：快照扩容失败 → 截断降级非零
+logdir="$TMP/logs_inject_snapshot"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT=snapshot-alloc \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+    > "$TMP/out_inject_snapshot.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && grep -q "proc snapshot allocation failed (injected)" \
+        "$TMP/out_inject_snapshot.log"; then
+    PASS=$((PASS+1)); echo "PASS inject_snapshot_alloc_degraded (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL inject_snapshot_alloc_degraded (rc=$rc)"
+    tail -5 "$TMP/out_inject_snapshot.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R6 降级注入：登记表扩容失败 → 直扫收养兜底信号孙进程（服从
+# TERM 实测死亡），但监督降级使退出非零，不退 0 藏漏管。
+mkconfig "$TMP/c_inject_alloc.json" "alpha|$SETSID_OK|"
+logdir="$TMP/logs_inject_alloc"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=2 \
+    FLOW_LAUNCHER_TEST_INJECT=alloc \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/inject_alloc.pid" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_inject_alloc.json" --multi \
+    --duration 2 > "$TMP/out_inject_alloc.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/inject_alloc.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null || \
+       grep -q ") Z " "/proc/$gc_pid/stat" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -ne 0 ] && [ $gc_alive -eq 0 ] && \
+   grep -q "descendant tracking allocation failed (injected)" \
+       "$TMP/out_inject_alloc.log"; then
+    PASS=$((PASS+1)); echo "PASS inject_alloc_degraded (rc=$rc gc=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL inject_alloc_degraded (rc=$rc gc=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_inject_alloc.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# R6 降级注入：GROUP_UNKNOWN 拒绝整组信号（只单 pid 升级），
+# 楔死节点最终 SIGKILL 回收、非零，日志点名 unknown。
+mkconfig "$TMP/c_inject_group.json" "alpha|$WEDGE|"
+logdir="$TMP/logs_inject_group"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FLOW_LAUNCHER_TEST_INJECT=group-unknown \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_inject_group.json" --multi \
+    --duration 2 > "$TMP/out_inject_group.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && grep -q "group state unknown" \
+        "$TMP/out_inject_group.log"; then
+    PASS=$((PASS+1)); echo "PASS inject_group_unknown_refused (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL inject_group_unknown_refused (rc=$rc)"
+    tail -5 "$TMP/out_inject_group.log" 2>/dev/null | sed 's/^/    /'
 fi
 
 echo "launcher contract: $PASS passed, $FAIL failed"

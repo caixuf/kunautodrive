@@ -59,6 +59,41 @@
 
 /* ── 节点描述 ──────────────────────────────────────────────── */
 
+/* 节点生命周期显式状态机（⑥ R6 第二块）：此前状态靠 started/failed/
+ * reaped/ready/plugin/pid 多个 bool 拼，钩子调用顺序无守卫——cleanup
+ * 调两次、未 init 先 cleanup、stop 后再 start 都只能靠调用点自觉。
+ * 现在 progression 单一真相源是 lifecycle 枚举，钩子只能经 wrapper
+ * 调用且 wrapper 校验前置状态，非法转移显式记 violation 并拒绝执行
+ * 钩子（防 double-cleanup / use-after-unload 类事故），收尾 audit
+ * 发现节点停在 STARTED/SPAWNED/READY（泄漏 progression）同样非零。
+ * failed bool 是正交的「结果记账」（ledger 吸收态），不是 progression
+ * 的第二真相源：失败节点仍沿 progression 走完 stop/cleanup/reap。
+ *
+ * dlopen: CONFIGURED → LOADED → INITED → STARTED → STOPPED → CLEANED
+ *                   ↘ PARKED / REPLAY_DISABLED（终态，不加载）
+ *         LOADED → UNLOADED（符号/校验/init 失败后 dlclose，不调 cleanup：
+ *                   init 未成功时插件资源状态未知，cleanup 契约要求
+ *                   init 成功后才可调用，见 node_plugin.h）
+ *         INITED → CLEANED（未 start 的回收）；INITED → STOPPED
+ *                   （start 失败后的 stop，插件可能已部分启动线程）
+ * multi:  CONFIGURED → SPAWNED → READY → EXITED → REAPED
+ *                   ↘ PARKED / REPLAY_DISABLED；SPAWNED → EXITED → REAPED */
+typedef enum {
+    LC_CONFIGURED = 0,
+    LC_PARKED,
+    LC_REPLAY_DISABLED,
+    LC_LOADED,
+    LC_INITED,
+    LC_STARTED,
+    LC_STOPPED,
+    LC_CLEANED,
+    LC_UNLOADED,
+    LC_SPAWNED,
+    LC_READY,
+    LC_EXITED,
+    LC_REAPED
+} NodeLifecycle;
+
 #define MAX_NODES 32
 #define MAX_TOPICS_PER_NODE 16
 #define MAX_DEPS_PER_NODE 8
@@ -101,6 +136,7 @@ typedef struct {
     uint64_t    orphan_term_us;/* 组长已回收但进程组残留时 SIGTERM 时刻 */
     uint64_t    leader_starttime;/* /proc/<pid>/stat starttime，身份绑定防 pgid/pid 复用误杀 */
     bool        replay_disabled;
+    NodeLifecycle lifecycle;   /* progression 单一真相源（见上枚举注释） */
 } NodeDesc;
 
 static volatile int g_running = 1;
@@ -108,6 +144,166 @@ static NodeDesc g_nodes[MAX_NODES];
 static int      g_node_count = 0;
 
 static void sig_handler(int sig) { (void)sig; g_running = 0; }
+
+static bool g_lifecycle_violation = false;
+
+static const char* lifecycle_name(NodeLifecycle lc) {
+    switch (lc) {
+    case LC_CONFIGURED: return "CONFIGURED";
+    case LC_PARKED: return "PARKED";
+    case LC_REPLAY_DISABLED: return "REPLAY_DISABLED";
+    case LC_LOADED: return "LOADED";
+    case LC_INITED: return "INITED";
+    case LC_STARTED: return "STARTED";
+    case LC_STOPPED: return "STOPPED";
+    case LC_CLEANED: return "CLEANED";
+    case LC_UNLOADED: return "UNLOADED";
+    case LC_SPAWNED: return "SPAWNED";
+    case LC_READY: return "READY";
+    case LC_EXITED: return "EXITED";
+    case LC_REAPED: return "REAPED";
+    }
+    return "?";
+}
+
+static bool lifecycle_transition_allowed(NodeLifecycle from,
+                                         NodeLifecycle to) {
+    switch (from) {
+    case LC_CONFIGURED:
+        return to == LC_PARKED || to == LC_REPLAY_DISABLED ||
+               to == LC_LOADED || to == LC_SPAWNED;
+    case LC_LOADED:
+        return to == LC_INITED || to == LC_UNLOADED;
+    case LC_INITED:
+        return to == LC_STARTED || to == LC_STOPPED || to == LC_CLEANED;
+    case LC_STARTED:
+        return to == LC_STOPPED;
+    case LC_STOPPED:
+        return to == LC_CLEANED;
+    case LC_SPAWNED:
+        return to == LC_READY || to == LC_EXITED;
+    case LC_READY:
+        return to == LC_EXITED;
+    case LC_EXITED:
+        return to == LC_REAPED;
+    default:
+        return false;  /* PARKED/REPLAY_DISABLED/CLEANED/UNLOADED/REAPED 终态 */
+    }
+}
+
+/* 非法转移不静默：记 violation（收尾非零）并拒绝，状态保持原样，
+ * 调用方不得把拒绝当成功继续推进。 */
+static bool node_lifecycle_transition(NodeDesc* nd, NodeLifecycle to,
+                                      const char* why) {
+    if (!lifecycle_transition_allowed(nd->lifecycle, to)) {
+        LOG_ERROR("launcher",
+                  "node '%s' illegal lifecycle transition %s -> %s (%s) "
+                  "— refused, exit will be nonzero",
+                  nd->name, lifecycle_name(nd->lifecycle),
+                  lifecycle_name(to), why);
+        g_lifecycle_violation = true;
+        return false;
+    }
+    nd->lifecycle = to;
+    return true;
+}
+
+/* 钩子 wrapper：唯一合法调用面。直接 nd->plugin->init/start/stop/
+ * cleanup 散点调用已全部收口到此（grep 可核），前置状态不对时
+ * 拒绝执行钩子本身——double cleanup / 未 init cleanup 在机制层
+ * 不可能发生，而不是靠每个退出路径数对次数。 */
+static int node_call_init(NodeDesc* nd, MessageBus* bus,
+                          Transport* transport, DiscoveryManager* discovery,
+                          Scheduler* scheduler, const char* params) {
+    if (nd->lifecycle != LC_LOADED || !nd->plugin) {
+        LOG_ERROR("launcher",
+                  "node '%s' init() refused in lifecycle %s — exit "
+                  "will be nonzero", nd->name,
+                  lifecycle_name(nd->lifecycle));
+        g_lifecycle_violation = true;
+        return -1;
+    }
+    int rc = nd->plugin->init(bus, transport, discovery, scheduler, params);
+    if (rc == 0) node_lifecycle_transition(nd, LC_INITED, "init ok");
+    return rc;
+}
+
+static int node_call_start(NodeDesc* nd) {
+    if (nd->lifecycle != LC_INITED || !nd->plugin) {
+        LOG_ERROR("launcher",
+                  "node '%s' start() refused in lifecycle %s — exit "
+                  "will be nonzero", nd->name,
+                  lifecycle_name(nd->lifecycle));
+        g_lifecycle_violation = true;
+        return -1;
+    }
+    int rc = nd->plugin->start();
+    if (rc == 0) {
+        node_lifecycle_transition(nd, LC_STARTED, "start ok");
+        nd->started = true;
+    }
+    return rc;
+}
+
+static void node_call_stop(NodeDesc* nd) {
+    /* STARTED 正常 stop；INITED 是 start 失败后的 stop（插件可能
+     * 已部分启动线程，必须给它收尾机会，契约见 node_plugin.h）。 */
+    if ((nd->lifecycle != LC_STARTED && nd->lifecycle != LC_INITED) ||
+        !nd->plugin) {
+        LOG_ERROR("launcher",
+                  "node '%s' stop() refused in lifecycle %s — exit "
+                  "will be nonzero", nd->name,
+                  lifecycle_name(nd->lifecycle));
+        g_lifecycle_violation = true;
+        return;
+    }
+    nd->plugin->stop();
+    nd->started = false;
+    node_lifecycle_transition(nd, LC_STOPPED, "stop");
+}
+
+static void node_call_cleanup(NodeDesc* nd) {
+    if ((nd->lifecycle != LC_INITED && nd->lifecycle != LC_STOPPED) ||
+        !nd->plugin) {
+        LOG_ERROR("launcher",
+                  "node '%s' cleanup() refused in lifecycle %s — exit "
+                  "will be nonzero", nd->name,
+                  lifecycle_name(nd->lifecycle));
+        g_lifecycle_violation = true;
+        return;
+    }
+    nd->plugin->cleanup();
+    nd->plugin = NULL;  /* 置空防二次 cleanup 摸到已释放插件状态 */
+    node_lifecycle_transition(nd, LC_CLEANED, "cleanup");
+}
+
+/* 收尾 audit：progression 泄漏（停在 STARTED/SPAWNED/READY）或
+ * 任一非法转移都使退出非零；计数打日志作验收证据。CONFIGURED
+ * 是合法终点（必需失败后未尝试的节点/ spawn 失败节点），不误报。 */
+static bool lifecycle_audit(const char* mode) {
+    int counts[LC_REAPED + 1] = {0};
+    int leaked = 0;
+    for (int i = 0; i < g_node_count; i++) {
+        counts[g_nodes[i].lifecycle]++;
+        if (g_nodes[i].lifecycle == LC_STARTED ||
+            g_nodes[i].lifecycle == LC_SPAWNED ||
+            g_nodes[i].lifecycle == LC_READY) {
+            leaked++;
+            LOG_ERROR("launcher",
+                      "node '%s' lifecycle leaked in %s at %s shutdown",
+                      g_nodes[i].name,
+                      lifecycle_name(g_nodes[i].lifecycle), mode);
+        }
+    }
+    LOG_INFO("launcher",
+             "lifecycle audit (%s): configured=%d parked=%d replay=%d "
+             "cleaned=%d unloaded=%d reaped=%d leaked=%d violation=%d",
+             mode, counts[LC_CONFIGURED], counts[LC_PARKED],
+             counts[LC_REPLAY_DISABLED], counts[LC_CLEANED],
+             counts[LC_UNLOADED], counts[LC_REAPED], leaked,
+             g_lifecycle_violation ? 1 : 0);
+    return leaked == 0 && !g_lifecycle_violation;
+}
 
 typedef struct {
     const char* bag_path;
@@ -669,6 +865,57 @@ static int start_settle_sec_cached(void) {
 }
 
 #if !defined(_WIN32)
+/* 监督降级故障注入（⑥ R6，可靠性席 G2：降级路径此前只有代码审查
+ * 证据）。FLOW_LAUNCHER_TEST_INJECT 逗号分隔，取值：
+ *   subreaper       prctl(PR_SET_CHILD_SUBREAPER) 模拟失败
+ *   proc            /proc 模拟不可读
+ *   snapshot-alloc  /proc 快照扩容模拟失败（截断）
+ *   alloc           后代登记表扩容模拟失败
+ *   group-unknown   进程组状态模拟 GROUP_UNKNOWN（拒绝整组信号）
+ * 注入面刻意只朝 fail-closed 方向：每项都置监督降级并使退出非零，
+ * 无法用它伪造成功；生产误设此 env 的后果是 launcher 非零退出并
+ * 点名注入项，不会静默放行。未知 token WARN 不生效。 */
+enum {
+    INJECT_SUBREAPER = 1 << 0,
+    INJECT_PROC = 1 << 1,
+    INJECT_SNAPSHOT_ALLOC = 1 << 2,
+    INJECT_ALLOC = 1 << 3,
+    INJECT_GROUP_UNKNOWN = 1 << 4
+};
+static int test_inject_flags(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    cached = 0;
+    const char* env = getenv("FLOW_LAUNCHER_TEST_INJECT");
+    if (!env || !env[0]) return cached;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", env);
+    for (char* tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        if (strcmp(tok, "subreaper") == 0) cached |= INJECT_SUBREAPER;
+        else if (strcmp(tok, "proc") == 0) cached |= INJECT_PROC;
+        else if (strcmp(tok, "snapshot-alloc") == 0)
+            cached |= INJECT_SNAPSHOT_ALLOC;
+        else if (strcmp(tok, "alloc") == 0) cached |= INJECT_ALLOC;
+        else if (strcmp(tok, "group-unknown") == 0)
+            cached |= INJECT_GROUP_UNKNOWN;
+        else
+            LOG_WARN("launcher",
+                     "FLOW_LAUNCHER_TEST_INJECT token '%s' unknown "
+                     "— ignored", tok);
+    }
+    if (cached)
+        LOG_WARN("launcher",
+                 "FLOW_LAUNCHER_TEST_INJECT='%s' active — supervision "
+                 "degradation is being injected, exit will be nonzero",
+                 env);
+    return cached;
+}
+static bool test_inject_enabled(int flag) {
+    return (test_inject_flags() & flag) != 0;
+}
+#endif /* !_WIN32 */
+
+#if !defined(_WIN32)
 /* ── 后代进程监督（⑥ R4）─────────────────────────────────────
  * 进程组监督对 setsid() 脱组的孙进程结构性失效：组长干净退出后
  * 孙进程 ppid=1 存活、launcher 退 0（R3 可靠性席亲跑实锤）。
@@ -749,7 +996,19 @@ static void refresh_proc_snapshot(bool force) {
     if (!force && g_proc_snapshot_us &&
         now - g_proc_snapshot_us < 20000ULL)
         return;
-    DIR* d = opendir("/proc");
+    if (test_inject_enabled(INJECT_SNAPSHOT_ALLOC)) {
+        /* 注入：快照扩容失败 → 截断 + 降级，与真实 realloc 失败同路。 */
+        if (!g_proc_snapshot_truncated)
+            LOG_ERROR("launcher",
+                      "proc snapshot allocation failed (injected) — "
+                      "supervision degraded, exit will be nonzero");
+        g_proc_snapshot_truncated = true;
+        g_supervision_degraded = true;
+        g_proc_count = 0;
+        g_proc_snapshot_us = now;
+        return;
+    }
+    DIR* d = test_inject_enabled(INJECT_PROC) ? NULL : opendir("/proc");
     if (!d) {
         /* /proc 不可读 = 监督面不可见：降级记账，不当全集为空。 */
         if (!g_proc_snapshot_truncated)
@@ -786,6 +1045,19 @@ static void refresh_proc_snapshot(bool force) {
                   "proc snapshot allocation failed at %d entries — "
                   "supervision degraded, exit will be nonzero", count);
     if (truncated) g_supervision_degraded = true;
+    if (test_inject_enabled(INJECT_GROUP_UNKNOWN)) {
+        /* 注入：组状态未知面。快照本身可读（登记/收养扫描照常），
+         * 但组判定强制 UNKNOWN 且降级记账，验「拒绝整组信号」分支。 */
+        static bool logged = false;
+        if (!logged) {
+            LOG_ERROR("launcher",
+                      "process group state unknown (injected) — "
+                      "supervision degraded, exit will be nonzero");
+            logged = true;
+        }
+        truncated = true;
+        g_supervision_degraded = true;
+    }
     g_proc_snapshot_truncated = truncated;
     g_proc_count = count;
     g_proc_snapshot_us = now;
@@ -808,7 +1080,74 @@ static const ProcInfo* find_proc(pid_t pid) {
 }
 #endif /* __linux__ */
 
+/* 所有权契约（⑥ R6，架构席 G2）：launcher 直接 fork 的子进程只有
+ * 节点组长（launch_node_process 是全文件唯一 fork 点，spawn 时在此
+ * 显式登记 pid+starttime）。因此一切 ppid==launcher 的非组长进程
+ * 按契约只能是节点派生后代（插件 fork / 孤儿收养），关停末扫对它
+ * TERM→KILL 不是误杀而是契约执行。将来 launcher 若要派生合法
+ * helper 子进程，必须经 launcher_register_exempt_child 登记豁免
+ * （pid+starttime 双绑），未登记者一律按节点后代处理——豁免通道
+ * 先于需求存在，杜绝「加了 helper 被末扫杀掉且无从声明」。 */
+typedef struct {
+    pid_t    pid;
+    uint64_t starttime;
+    bool     exempt;   /* 合法 helper 豁免（当前无使用者，通道预留） */
+    bool     active;
+} LauncherChild;
+#define MAX_LAUNCHER_CHILDREN (MAX_NODES + 32)
+static LauncherChild g_launcher_children[MAX_LAUNCHER_CHILDREN];
+
+static bool register_launcher_child(pid_t pid, uint64_t starttime,
+                                    bool exempt) {
+    for (int i = 0; i < MAX_LAUNCHER_CHILDREN; i++) {
+        LauncherChild* c = &g_launcher_children[i];
+        if (c->active && c->pid == pid && c->starttime == starttime) {
+            c->exempt = exempt;
+            return true;
+        }
+        if (!c->active) {
+            c->pid = pid;
+            c->starttime = starttime;
+            c->exempt = exempt;
+            c->active = true;
+            return true;
+        }
+    }
+    LOG_ERROR("launcher",
+              "launcher child registry full (%d) — ownership of pid=%d "
+              "unrecorded, supervision degraded",
+              MAX_LAUNCHER_CHILDREN, (int)pid);
+    return false;
+}
+
+/* 豁免登记通道：launcher 自有 helper spawn 后立即调用。当前无
+ * 调用方（launcher 只 fork 节点组长），保留为显式契约面。 */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static bool launcher_register_exempt_child(pid_t pid,
+                                           uint64_t starttime) {
+    return register_launcher_child(pid, starttime, true);
+}
+
+static bool is_exempt_child(pid_t pid, uint64_t starttime) {
+    for (int i = 0; i < MAX_LAUNCHER_CHILDREN; i++) {
+        const LauncherChild* c = &g_launcher_children[i];
+        if (c->active && c->exempt && c->pid == pid &&
+            (!c->starttime || !starttime || c->starttime == starttime))
+            return true;
+    }
+    return false;
+}
+
 static bool is_node_leader_pid(pid_t pid) {
+    /* 登记表是 spawn 时的显式记录（主判据）；节点表 pid 是交叉核对
+     * （登记发生在 launch_node_process 内、caller 赋值 nd->pid 之前，
+     * 两表任一命中即组长，不把组长误认成收养孤儿）。 */
+    for (int i = 0; i < MAX_LAUNCHER_CHILDREN; i++) {
+        const LauncherChild* c = &g_launcher_children[i];
+        if (c->active && !c->exempt && c->pid == pid) return true;
+    }
     for (int i = 0; i < g_node_count; i++)
         if (g_nodes[i].pid == pid) return true;
     return false;
@@ -832,27 +1171,130 @@ static int g_descendant_cap = 0;
 static bool g_orphan_sigkill_unattributed = false;
 static uint64_t g_last_descendant_scan_us = 0;
 
-static void track_descendant(pid_t pid, uint64_t starttime, int node_idx) {
-    if (pid <= 0 || pid == getpid() || is_node_leader_pid(pid)) return;
-    TrackedDescendant* slot = NULL;
+/* pid 哈希索引（⑥ R6，架构席 G3 监督复杂度）：此前 track_descendant
+ * 与归属继承、adopted_untracked 判定都是对登记表线性扫，容量
+ * fail-closed 把漏管换成上万后代时 O(进程数×登记数) 吃满 CPU。
+ * 现在 pid→槽位开放寻址哈希（存槽位下标+1，0=空），track/继承/
+ * untracked 判定摊还 O(1)；槽位失效后哈希条目变陈旧，查找时验
+ * active+pid+starttime 跳过，装载率过高时按 active 集重建。
+ * 哈希分配失败降级为线性扫（正确性不变）并置监督降级非零——
+ * 性能面失败也不静默。/proc 全扫本身 O(全进程) 是监督的固有
+ * 成本，200ms 节流 + 快照 20ms 缓存已封顶频率。 */
+static int* g_descendant_hash = NULL;
+static int  g_descendant_hash_cap = 0;   /* 2 的幂 */
+static int  g_descendant_hash_used = 0;
+static int  g_descendant_free_hint = 0;
+
+static unsigned descendant_hash_of(pid_t pid) {
+    unsigned x = (unsigned)pid * 2654435761u;
+    return x >> 16;
+}
+
+static void descendant_hash_rebuild(void) {
+    int want = 1024;
+    while (want < g_descendant_cap * 4) want *= 2;
+    int* table = calloc((size_t)want, sizeof(int));
+    if (!table) {
+        free(g_descendant_hash);
+        g_descendant_hash = NULL;
+        g_descendant_hash_cap = 0;
+        g_descendant_hash_used = 0;
+        if (!g_supervision_degraded)
+            LOG_ERROR("launcher",
+                      "descendant hash allocation failed — supervision "
+                      "degraded (linear fallback), exit will be nonzero");
+        g_supervision_degraded = true;
+        return;
+    }
+    free(g_descendant_hash);
+    g_descendant_hash = table;
+    g_descendant_hash_cap = want;
+    g_descendant_hash_used = 0;
+    for (int i = 0; i < g_descendant_cap; i++) {
+        if (!g_descendants[i].active) continue;
+        unsigned h = descendant_hash_of(g_descendants[i].pid) &
+                     (unsigned)(want - 1);
+        while (table[h]) h = (h + 1) & (unsigned)(want - 1);
+        table[h] = i + 1;
+        g_descendant_hash_used++;
+    }
+}
+
+static void descendant_hash_insert(int slot_idx) {
+    if (!g_descendant_hash) return;
+    if (g_descendant_hash_used * 10 > g_descendant_hash_cap * 7) {
+        descendant_hash_rebuild();
+        if (!g_descendant_hash) return;
+    }
+    unsigned mask = (unsigned)(g_descendant_hash_cap - 1);
+    unsigned h = descendant_hash_of(g_descendants[slot_idx].pid) & mask;
+    while (g_descendant_hash[h]) {
+        if (g_descendant_hash[h] == slot_idx + 1) return;
+        h = (h + 1) & mask;
+    }
+    g_descendant_hash[h] = slot_idx + 1;
+    g_descendant_hash_used++;
+}
+
+/* 按 pid 查登记槽位。exact_start 时 starttime 必须相等（身份核对），
+ * 否则任一 active 同 pid 槽位即可（归属继承）。无哈希时线性兜底。 */
+static TrackedDescendant* descendant_find(pid_t pid, uint64_t starttime,
+                                          bool exact_start) {
+    if (g_descendant_hash) {
+        unsigned mask = (unsigned)(g_descendant_hash_cap - 1);
+        unsigned h = descendant_hash_of(pid) & mask;
+        while (g_descendant_hash[h]) {
+            TrackedDescendant* td =
+                &g_descendants[g_descendant_hash[h] - 1];
+            if (td->active && td->pid == pid &&
+                (!exact_start || td->starttime == starttime))
+                return td;
+            h = (h + 1) & mask;
+        }
+        return NULL;
+    }
     for (int i = 0; i < g_descendant_cap; i++) {
         TrackedDescendant* td = &g_descendants[i];
-        if (td->active && td->pid == pid && td->starttime == starttime) {
-            if (td->node_idx < 0 && node_idx >= 0) td->node_idx = node_idx;
-            return;
+        if (td->active && td->pid == pid &&
+            (!exact_start || td->starttime == starttime))
+            return td;
+    }
+    return NULL;
+}
+
+static void track_descendant(pid_t pid, uint64_t starttime, int node_idx) {
+    if (pid <= 0 || pid == getpid() || is_node_leader_pid(pid)) return;
+    if (is_exempt_child(pid, starttime)) return;
+    TrackedDescendant* existing = descendant_find(pid, starttime, true);
+    if (existing) {
+        if (existing->node_idx < 0 && node_idx >= 0)
+            existing->node_idx = node_idx;
+        return;
+    }
+    TrackedDescendant* slot = NULL;
+    for (int n = 0; n < g_descendant_cap; n++) {
+        int i = (g_descendant_free_hint + n) % g_descendant_cap;
+        if (!g_descendants[i].active) {
+            slot = &g_descendants[i];
+            g_descendant_free_hint = i + 1;
+            break;
         }
-        if (!td->active && !slot) slot = td;
     }
     if (!slot) {
         int new_cap = g_descendant_cap ? g_descendant_cap * 2 : 256;
-        TrackedDescendant* grown = realloc(
-            g_descendants, (size_t)new_cap * sizeof(*grown));
+        TrackedDescendant* grown = test_inject_enabled(INJECT_ALLOC)
+            ? NULL
+            : realloc(g_descendants,
+                      (size_t)new_cap * sizeof(*grown));
         if (!grown) {
             if (!g_supervision_degraded)
                 LOG_ERROR("launcher",
-                          "descendant tracking allocation failed "
+                          "descendant tracking allocation failed%s "
                           "(cap=%d) — supervision degraded, exit "
-                          "will be nonzero", g_descendant_cap);
+                          "will be nonzero",
+                          test_inject_enabled(INJECT_ALLOC)
+                              ? " (injected)" : "",
+                          g_descendant_cap);
             g_supervision_degraded = true;
             return;
         }
@@ -861,6 +1303,7 @@ static void track_descendant(pid_t pid, uint64_t starttime, int node_idx) {
         slot = &grown[g_descendant_cap];
         g_descendants = grown;
         g_descendant_cap = new_cap;
+        descendant_hash_rebuild();  /* 槽位下标不变，哈希按新容量重建 */
     }
     slot->pid = pid;
     slot->starttime = starttime;
@@ -868,6 +1311,7 @@ static void track_descendant(pid_t pid, uint64_t starttime, int node_idx) {
     slot->term_sent_us = 0;
     slot->kill_sent = false;
     slot->active = true;
+    descendant_hash_insert((int)(slot - g_descendants));
 }
 
 /* 后代是否仍活着且身份未变。pid 复用（starttime 不符）/已死/
@@ -910,6 +1354,16 @@ static void record_descendants(bool force) {
         if (pi->pid == getpid() || pi->state == 'Z') continue;
         if (is_node_leader_pid(pi->pid)) continue;
         if (pi->ppid == getpid()) {
+            if (is_exempt_child(pi->pid, pi->starttime)) continue;
+            /* 所有权契约：未登记的直系子进程只能是节点派生后代，
+             * 首次发现点名（登记表已有则不重复刷）。 */
+            if (!descendant_find(pi->pid, pi->starttime, true))
+                LOG_WARN("launcher",
+                         "unregistered direct child pid=%d — per "
+                         "ownership contract treating as node-derived "
+                         "descendant (launcher spawns only node "
+                         "leaders; helpers must register exempt)",
+                         (int)pi->pid);
             track_descendant(pi->pid, pi->starttime, -1);
             continue;
         }
@@ -933,19 +1387,17 @@ static void record_descendants(bool force) {
                 track_descendant(pi->pid, pi->starttime, leader_idx);
                 break;
             }
-            bool inherited = false;
-            for (int j = 0; j < g_descendant_cap; j++) {
-                TrackedDescendant* td = &g_descendants[j];
-                /* 归属未知（-1）的收养后代同样继承：A 被收养、
-                 * A 的子进程 B 此前不继承登记，A 被 SIGKILL 后
-                 * B 才成孤儿且末扫只观测不信号（R4 架构席 H2）。 */
-                if (td->active && td->pid == cur) {
-                    track_descendant(pi->pid, pi->starttime, td->node_idx);
-                    inherited = true;
-                    break;
-                }
+            /* 归属未知（-1）的收养后代同样继承：A 被收养、A 的
+             * 子进程 B 此前不继承登记，A 被 SIGKILL 后 B 才成孤儿
+             * 且末扫只观测不信号（R4 架构席 H2）。哈希 O(1) 查找
+             * 替代对登记表线性扫（R6 架构席 G3）。 */
+            TrackedDescendant* parent_td =
+                descendant_find(cur, 0, false);
+            if (parent_td) {
+                track_descendant(pi->pid, pi->starttime,
+                                 parent_td->node_idx);
+                break;
             }
-            if (inherited) break;
             const ProcInfo* parent = find_proc(cur);
             if (!parent) break;
             cur = parent->ppid;
@@ -1034,7 +1486,8 @@ static bool adopted_children_live(void) {
     for (int i = 0; i < g_proc_count; i++) {
         const ProcInfo* pi = &g_proc_snapshot[i];
         if (pi->ppid == getpid() && pi->state != 'Z' &&
-            !is_node_leader_pid(pi->pid))
+            !is_node_leader_pid(pi->pid) &&
+            !is_exempt_child(pi->pid, pi->starttime))
             return true;
     }
     return false;
@@ -1056,7 +1509,8 @@ static int signal_adopted_children(int sig) {
     for (int i = 0; i < n; i++) {
         const ProcInfo* pi = &g_proc_snapshot[i];
         if (pi->ppid == getpid() && pi->state != 'Z' &&
-            !is_node_leader_pid(pi->pid)) {
+            !is_node_leader_pid(pi->pid) &&
+            !is_exempt_child(pi->pid, pi->starttime)) {
             pids[m] = pi->pid;
             starts[m] = pi->starttime;
             m++;
@@ -1080,23 +1534,10 @@ static bool adopted_untracked_live(void) {
     for (int i = 0; i < g_proc_count; i++) {
         const ProcInfo* pi = &g_proc_snapshot[i];
         if (pi->ppid != getpid() || pi->state == 'Z' ||
-            is_node_leader_pid(pi->pid))
+            is_node_leader_pid(pi->pid) ||
+            is_exempt_child(pi->pid, pi->starttime))
             continue;
-        bool tracked = false;
-        for (int j = 0; j < g_descendant_cap; j++) {
-            TrackedDescendant* td = &g_descendants[j];
-            if (td->active && td->pid == pi->pid &&
-                td->starttime == pi->starttime) { tracked = true; break; }
-        }
-        if (!tracked) return true;
-    }
-    return false;
-}
-static bool tracked_newcomer_live(void) {
-    for (int i = 0; i < g_descendant_cap; i++) {
-        TrackedDescendant* td = &g_descendants[i];
-        if (td->active && !td->term_sent_us &&
-            tracked_descendant_alive(td))
+        if (!descendant_find(pi->pid, pi->starttime, true))
             return true;
     }
     return false;
@@ -1106,6 +1547,15 @@ static bool tracked_newcomer_live(void) {
  * init，关停时扫得到。Linux 设置失败 = 监督保证降级，置标志
  * 非零收尾，不假装保证（R4 架构席 G3 降级不进退出契约）。 */
 static void ensure_subreaper(const char* mode) {
+    if (test_inject_enabled(INJECT_SUBREAPER)) {
+        LOG_ERROR("launcher",
+                  "PR_SET_CHILD_SUBREAPER failed (injected) in %s "
+                  "mode — setsid grandchildren may escape adoption "
+                  "scan; supervision degraded, exit will be nonzero",
+                  mode);
+        g_supervision_degraded = true;
+        return;
+    }
     if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) {
         LOG_ERROR("launcher",
                   "PR_SET_CHILD_SUBREAPER failed (%s) in %s mode — "
@@ -1159,7 +1609,6 @@ static void record_descendants(bool force) { (void)force; }
 static bool adopted_children_live(void) { return false; }
 static int signal_adopted_children(int sig) { (void)sig; return 0; }
 static bool adopted_untracked_live(void) { return false; }
-static bool tracked_newcomer_live(void) { return false; }
 static void ensure_subreaper(const char* mode) {
     LOG_WARN("launcher",
              "descendant supervision is process-group only on this "
@@ -1181,6 +1630,23 @@ static void escalate_orphaned_descendants(StartLedger* led,
     (void)led; (void)shutdown_sec;
 }
 static bool g_orphan_sigkill_unattributed = false;
+/* 末扫闭环在非 Linux 上只剩进程组面：登记表恒空，桩类型/全局
+ * 使 sweep 同一份代码可编译（此前 sweep 直接引用 Linux 专有
+ * g_descendant_cap，非 Linux POSIX 构建实际是坏的）。 */
+typedef struct {
+    pid_t    pid;
+    uint64_t starttime;
+    int      node_idx;
+    uint64_t term_sent_us;
+    bool     kill_sent;
+    bool     active;
+} TrackedDescendant;
+static TrackedDescendant* g_descendants = NULL;
+static int g_descendant_cap = 0;
+static bool tracked_descendant_alive(TrackedDescendant* td) {
+    (void)td;
+    return false;
+}
 #endif /* __linux__ */
 
 /* 残留进程组状态。GROUP_REUSED = pgid 已被新进程组复用（组内
@@ -1199,6 +1665,10 @@ typedef enum { GROUP_GONE = 0, GROUP_LIVE, GROUP_REUSED,
 
 static GroupState node_group_state(NodeDesc* nd, bool force_scan) {
     if (nd->pid <= 0) return GROUP_GONE;
+    if (test_inject_enabled(INJECT_GROUP_UNKNOWN)) {
+        (void)force_scan;
+        return GROUP_UNKNOWN;  /* 注入：验拒绝整组信号分支 */
+    }
 #if defined(__linux__)
     refresh_proc_snapshot(force_scan);
     int live = 0;
@@ -1304,11 +1774,13 @@ static int run_dlopen_mode(int duration, int stagger_ms,
         if (!g_running) { interrupted = true; break; }
         NodeDesc* nd = &g_nodes[i];
         if (nd->replay_disabled) {
+            node_lifecycle_transition(nd, LC_REPLAY_DISABLED, "replay");
             LOG_INFO("launcher", "[%d/%d] skipped %-16s  (replay-supplied source)",
                      i + 1, g_node_count, nd->name);
             continue;
         }
         if (!nd->auto_start) {
+            node_lifecycle_transition(nd, LC_PARKED, "auto_start=false");
             LOG_INFO("launcher", "[%d/%d] skipped %-16s  (auto_start=false)",
                      i + 1, g_node_count, nd->name);
             continue;
@@ -1381,6 +1853,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             ledger_fail(&led, nd, why);
             continue;
         }
+        node_lifecycle_transition(nd, LC_LOADED, "dlopen ok");
 
         NodeGetPluginFn get_fn = (NodeGetPluginFn)dlsym(nd->lib_handle, NODE_PLUGIN_SYMBOL);
         if (!get_fn) {
@@ -1390,6 +1863,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             nd->failed = true;
             ledger_fail(&led, nd, why);
             dlclose(nd->lib_handle); nd->lib_handle = NULL;
+            node_lifecycle_transition(nd, LC_UNLOADED, "no symbol");
             continue;
         }
 
@@ -1405,6 +1879,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             ledger_fail(&led, nd, why);
             nd->plugin = NULL;
             dlclose(nd->lib_handle); nd->lib_handle = NULL;
+            node_lifecycle_transition(nd, LC_UNLOADED, "validate fail");
             continue;
         }
         if (vrc == 1) {
@@ -1419,8 +1894,12 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                      "node '%s': plugin reports name '%s' (%s) — possible "
                      "wrong/stale library loaded for this node",
                      nd->name, nd->plugin->name, nd->library);
-        int init_rc = nd->plugin->init(bus, transport, discovery, scheduler,
-                             nd->params_json[0] ? nd->params_json : NULL);
+        /* init 失败不调 cleanup（契约：cleanup 要求 init 成功，
+         * 失败时插件资源状态未知），直接 dlclose 卸载。 */
+        int init_rc = node_call_init(nd, bus, transport, discovery,
+                                     scheduler,
+                                     nd->params_json[0]
+                                         ? nd->params_json : NULL);
         if (init_rc != 0) {
             char why[128];
             snprintf(why, sizeof(why), "init() returned %d", init_rc);
@@ -1428,6 +1907,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             ledger_fail(&led, nd, why);
             nd->plugin = NULL;
             dlclose(nd->lib_handle); nd->lib_handle = NULL;
+            node_lifecycle_transition(nd, LC_UNLOADED, "init fail");
             continue;
         }
 
@@ -1444,7 +1924,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                   "a partial pipeline as running");
         for (int i = g_node_count - 1; i >= 0; i--) {
             if (g_nodes[i].plugin) {
-                g_nodes[i].plugin->cleanup();
+                node_call_cleanup(&g_nodes[i]);
                 g_nodes[i].plugin = NULL;
             }
         }
@@ -1468,7 +1948,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                 nd->failed = true;
                 ledger_fail(&led, nd, why);
                 if (nd->optional) {
-                    nd->plugin->cleanup();
+                    node_call_cleanup(nd);
                     nd->plugin = NULL;
                 }
                 break;
@@ -1485,7 +1965,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                   led.required_failed, led.required_names);
         for (int i = g_node_count - 1; i >= 0; i--) {
             if (g_nodes[i].plugin) {
-                g_nodes[i].plugin->cleanup();
+                node_call_cleanup(&g_nodes[i]);
                 g_nodes[i].plugin = NULL;
             }
         }
@@ -1522,20 +2002,20 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             nd->failed = true;
             ledger_fail(&led, nd, why);
             if (nd->optional) {
-                nd->plugin->cleanup();
+                node_call_cleanup(nd);
                 nd->plugin = NULL;
             }
             continue;
         }
-        int start_rc = nd->plugin->start();
+        int start_rc = node_call_start(nd);
         if (start_rc != 0) {
             char why[128];
             snprintf(why, sizeof(why), "start() returned %d", start_rc);
             nd->failed = true;
             ledger_fail(&led, nd, why);
             if (nd->optional) {
-                nd->plugin->stop();
-                nd->plugin->cleanup();
+                node_call_stop(nd);
+                node_call_cleanup(nd);
                 nd->plugin = NULL;
             }
             continue;
@@ -1550,11 +2030,11 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                   "to start [%s] — shutting down",
                   led.required_failed, led.required_names);
         for (int i = g_node_count - 1; i >= 0; i--)
-            if (g_nodes[i].plugin && g_nodes[i].started) g_nodes[i].plugin->stop();
+            if (g_nodes[i].plugin && g_nodes[i].started) node_call_stop(&g_nodes[i]);
         sleep(1);
         for (int i = g_node_count - 1; i >= 0; i--) {
             if (g_nodes[i].plugin) {
-                g_nodes[i].plugin->cleanup();
+                node_call_cleanup(&g_nodes[i]);
                 g_nodes[i].plugin = NULL;
             }
         }
@@ -1568,11 +2048,11 @@ static int run_dlopen_mode(int duration, int stagger_ms,
         LOG_ERROR("launcher", "interrupted during startup — shutting down "
                   "the %d node(s) already started", count_started_nodes());
         for (int i = g_node_count - 1; i >= 0; i--)
-            if (g_nodes[i].plugin && g_nodes[i].started) g_nodes[i].plugin->stop();
+            if (g_nodes[i].plugin && g_nodes[i].started) node_call_stop(&g_nodes[i]);
         sleep(1);
         for (int i = g_node_count - 1; i >= 0; i--) {
             if (g_nodes[i].plugin) {
-                g_nodes[i].plugin->cleanup();
+                node_call_cleanup(&g_nodes[i]);
                 g_nodes[i].plugin = NULL;
             }
         }
@@ -1592,7 +2072,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                   led.optional_names);
         for (int i = g_node_count - 1; i >= 0; i--) {
             if (g_nodes[i].plugin) {
-                g_nodes[i].plugin->cleanup();
+                node_call_cleanup(&g_nodes[i]);
                 g_nodes[i].plugin = NULL;
             }
         }
@@ -1648,12 +2128,12 @@ static int run_dlopen_mode(int duration, int stagger_ms,
     /* 先停参数服务：之后 registry 里的值不会再被外部改动，节点可以安心退出。 */
     param_bridge_server_stop(param_srv);
     for (int i = g_node_count - 1; i >= 0; i--) {
-        if (g_nodes[i].plugin && g_nodes[i].started) { g_nodes[i].plugin->stop(); }
+        if (g_nodes[i].plugin && g_nodes[i].started) { node_call_stop(&g_nodes[i]); }
     }
     sleep(1);  /* 给线程时间退出 */
     for (int i = g_node_count - 1; i >= 0; i--) {
         if (g_nodes[i].plugin) {
-            g_nodes[i].plugin->cleanup();
+            node_call_cleanup(&g_nodes[i]);
             LOG_INFO("launcher", "  stopped %s", g_nodes[i].name);
         }
         /* NOTE: dlclose 延迟到 message_bus_destroy 之后执行。
@@ -1673,6 +2153,8 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             run_rc = ERR_INTERNAL;
     }
 #endif
+    if (!lifecycle_audit("dlopen") && run_rc == 0)
+        run_rc = ERR_INTERNAL;
     return run_rc;
 }
 
@@ -1763,6 +2245,11 @@ static pid_t launch_node_process(NodeDesc* nd, const char* self_exe,
                      "pgid-reuse identity check degraded", nd->name);
     }
 #endif
+    /* 所有权登记（spawn 点断言）：launcher 唯一 fork 点在此登记
+     * 组长 pid+starttime；此后一切未登记直系子进程按契约是节点
+     * 后代。登记失败置监督降级非零，不静默失去所有权记录。 */
+    if (!register_launcher_child(pid, nd->leader_starttime, false))
+        g_supervision_degraded = true;
     close(ready_pipe[1]);
     nd->ready_fd = ready_pipe[0];
     nd->ready = false;
@@ -1799,6 +2286,8 @@ static void reap_one_shutdown(StartLedger* led, NodeDesc* nd) {
     pid_t done = waitpid(nd->pid, &status, WNOHANG);
     if (done != nd->pid && !(done < 0 && errno == ECHILD)) return;
     nd->reaped = true;
+    node_lifecycle_transition(nd, LC_EXITED, "waitpid");
+    node_lifecycle_transition(nd, LC_REAPED, "waitpid");
     (void)poll_node_ready(nd);  /* 回执可能已在 pipe 里，先读再关 */
     if (done != nd->pid) return;
     /* 关停窗口内崩溃（非零码/信号）记账：此前 status 丢弃，
@@ -1816,22 +2305,44 @@ static void reap_one_shutdown(StartLedger* led, NodeDesc* nd) {
     }
 }
 
-/* 关停末扫闭环（⑥ R5）：此前 SIGKILL 后最后一扫只打日志
- * 「still present — abandoning」，关停窗口临终 fork 的脱组子代
- * 登记到了也不信号，可选形态下退 0 留孤儿（R4 两席 H2/G2）。
- * 现在末扫发现活后代回到信号→限时等待循环：newcomer 给完整
- * TERM 宽限（timeout_sec），超时 SIGKILL 并记账（归属节点记
- * ledger、未知归属置 unattributed），总截止后仍存活置
- * g_descendant_abandoned 非零收尾。已 SIGKILL 过的残留只短等
- * 1s 复核，不把正常楔死关停再拖一轮。dlopen 模式 stop/cleanup
- * 后残留后代也走此闭环（节点 pid=0、后代归属未知）。
+/* 关停末扫闭环（⑥ R5，R6 fork 链双界）：此前 SIGKILL 后最后一扫
+ * 只打日志「still present — abandoning」，关停窗口临终 fork 的
+ * 脱组子代登记到了也不信号，可选形态下退 0 留孤儿（R4 两席
+ * H2/G2）。R5 闭环给 newcomer 一次完整 TERM 宽限，但代代
+ * fork-on-TERM 的链（每代收 TERM 时 fork 下一代再退出）可熬穿
+ * 固定总截止：abandoned 非零不假成功，末代仍存活（R5 两席
+ * G4/G1）。R6 改双界：
+ *   - 每代 newcomer（以 pid+starttime 身份识别的新后代批次）续
+ *     一次完整 TERM 宽限，逐代信号→超时 SIGKILL 记账；
+ *   - 总上限封顶：代数 ≤64 且总时长 ≤ max(30s, 4×(timeout+5s))，
+ *     超界置 g_descendant_abandoned 非零收尾并点名代数——有界
+ *     清扫边界明说，不宣称对无限 fork 链保证回收，只保证超界
+ *     必非零、界内逐代回收。
+ * 已 SIGKILL 过的残留只短等 1s 复核，不把正常楔死关停再拖一轮。
+ * dlopen 模式 stop/cleanup 后残留后代也走此闭环（节点 pid=0、
+ * 后代归属未知）。运行期不对称说明：dlopen 插件 fork 的直系
+ * 子进程 ppid 本就是 launcher 且节点仍在运行，运行期只登记不
+ * 信号（合法 helper 不误杀），stop/cleanup 后残留才信号；multi
+ * 运行期只信号组长已回收的孤儿后代。两模式口径一致：后代不得
+ * outlive 节点，信号时点在节点终结之后。
  * @return 本闭环 SIGKILL 的后代/组数 */
+typedef struct {
+    pid_t    pid;
+    uint64_t starttime;
+} SweepSeen;
+#define SWEEP_MAX_GENERATIONS 64
+
 static int close_descendant_sweep(StartLedger* led, int timeout_sec) {
     int killed = 0;
     uint64_t start = clock_now_monotonic_wall_us();
     uint64_t sweep_deadline = start + 1000000ULL;
-    uint64_t kill_at = 0;  /* newcomer 的 TERM 宽限截止 */
-    bool newcomer_grace_given = false;
+    uint64_t hard_cap_sec = (uint64_t)(4 * (timeout_sec + 5));
+    if (hard_cap_sec < 30) hard_cap_sec = 30;
+    uint64_t hard_deadline = start + hard_cap_sec * 1000000ULL;
+    uint64_t kill_at = 0;  /* 未登记收养者的 TERM 宽限截止 */
+    int generations = 0;
+    SweepSeen* seen = NULL;
+    int seen_count = 0, seen_cap = 0;
     for (;;) {
         record_descendants(true);
         reap_adopted_zombies();
@@ -1839,27 +2350,77 @@ static int close_descendant_sweep(StartLedger* led, int timeout_sec) {
             reap_one_shutdown(led, &g_nodes[i]);
         if (!shutdown_work_remains()) break;
         uint64_t now = clock_now_monotonic_wall_us();
-        bool newcomer = tracked_newcomer_live() ||
-                        adopted_untracked_live();
-        if (newcomer && !newcomer_grace_given) {
-            /* 宽限只给一次：未登记收养者持续存在（扩容失败）时
-             * newcomer 每轮为真，无条件延长截止会让闭环永不收尾。
-             * 后续 newcomer 靠各自 term_sent 年龄升级，截止后仍
-             * 存活置 abandoned 非零，不静默留孤儿。 */
-            newcomer_grace_given = true;
+        /* 身份识别 newcomer 批次：登记表 active 后代 + 直扫收养
+         * 子进程中出现未见过的 pid+starttime = 新一代。扩容失败
+         * 时 seen 不完整，置降级并按 newcomer 处理（续宽限仍受
+         * 总上限封顶，不会永不收尾）。 */
+        bool new_batch = false;
+#if defined(__linux__)
+        for (int pass = 0; pass < 2; pass++) {
+            int n = pass == 0 ? g_descendant_cap : g_proc_count;
+            for (int i = 0; i < n; i++) {
+                pid_t pid;
+                uint64_t starttime;
+                if (pass == 0) {
+                    if (!g_descendants[i].active) continue;
+                    pid = g_descendants[i].pid;
+                    starttime = g_descendants[i].starttime;
+                } else {
+                    const ProcInfo* pi = &g_proc_snapshot[i];
+                    if (pi->ppid != getpid() || pi->state == 'Z' ||
+                        is_node_leader_pid(pi->pid) ||
+                        is_exempt_child(pi->pid, pi->starttime))
+                        continue;
+                    pid = pi->pid;
+                    starttime = pi->starttime;
+                }
+                bool known = false;
+                for (int j = 0; j < seen_count; j++)
+                    if (seen[j].pid == pid &&
+                        seen[j].starttime == starttime) {
+                        known = true;
+                        break;
+                    }
+                if (known) continue;
+                new_batch = true;
+                if (seen_count >= seen_cap) {
+                    int new_cap = seen_cap ? seen_cap * 2 : 64;
+                    SweepSeen* grown = realloc(
+                        seen, (size_t)new_cap * sizeof(*grown));
+                    if (!grown) {
+                        g_supervision_degraded = true;
+                        continue;
+                    }
+                    seen = grown;
+                    seen_cap = new_cap;
+                }
+                seen[seen_count].pid = pid;
+                seen[seen_count].starttime = starttime;
+                seen_count++;
+            }
+        }
+#endif
+        if (new_batch && generations < SWEEP_MAX_GENERATIONS &&
+            now < hard_deadline) {
+            generations++;
             uint64_t grace_end = now +
                 (uint64_t)timeout_sec * 1000000ULL + 5000000ULL;
+            if (grace_end > hard_deadline) grace_end = hard_deadline;
             if (grace_end > sweep_deadline) sweep_deadline = grace_end;
             kill_at = now + (uint64_t)timeout_sec * 1000000ULL;
             LOG_WARN("launcher",
-                     "descendant(s) appeared during shutdown sweep "
-                     "— signalling and waiting for clean exit");
+                     "descendant generation %d appeared during "
+                     "shutdown sweep — signalling and waiting for "
+                     "clean exit (bounded sweep: max %d generations, "
+                     "%" PRIu64 "s total)",
+                     generations, SWEEP_MAX_GENERATIONS, hard_cap_sec);
         }
         if (now >= sweep_deadline) {
             g_descendant_abandoned = true;
             LOG_ERROR("launcher",
                       "descendant(s) still present at shutdown "
-                      "sweep deadline — abandoning, exit nonzero");
+                      "sweep deadline after %d generation(s) — "
+                      "abandoning, exit nonzero", generations);
             break;
         }
         (void)signal_tracked_descendants(-2, SIGTERM, false);
@@ -1922,6 +2483,7 @@ static int close_descendant_sweep(StartLedger* led, int timeout_sec) {
         }
         usleep(50000);
     }
+    free(seen);
     reap_adopted_zombies();
     return killed;
 }
@@ -2091,6 +2653,8 @@ static int reap_exited_children(StartLedger* led, uint64_t start_us,
         pid_t done = waitpid(nd->pid, &status, WNOHANG);
         if (done != nd->pid) continue;
         nd->reaped = true;
+        node_lifecycle_transition(nd, LC_EXITED, "waitpid");
+        node_lifecycle_transition(nd, LC_REAPED, "waitpid");
         reaped++;
         /* ready 回执可能已写进 pipe 后 host 才退出：关 fd 前先读，
          * 否则 ready 计数低估、摘要与事实不符（⑥ R3 可靠性席 G3）。 */
@@ -2150,6 +2714,10 @@ static bool poll_node_ready(NodeDesc* nd) {
     ssize_t n = read(nd->ready_fd, &buf, 1);
     if (n > 0) {
         nd->ready = true;
+        /* 回执可能在组长退出后才被读到（reap 时先读 pipe）：此时
+         * progression 已 EXITED/REAPED，只记 ready 事实不回退状态。 */
+        if (nd->lifecycle == LC_SPAWNED)
+            node_lifecycle_transition(nd, LC_READY, "ready receipt");
         close(nd->ready_fd); nd->ready_fd = -1;
         return true;
     }
@@ -2229,11 +2797,13 @@ static int run_multi_process_mode(int duration, int stagger_ms,
         if (!g_running) { interrupted = true; break; }
         NodeDesc* nd = &g_nodes[i];
         if (nd->replay_disabled) {
+            node_lifecycle_transition(nd, LC_REPLAY_DISABLED, "replay");
             LOG_INFO("launcher", "[%d/%d] skipped %-16s  (replay-supplied source)",
                      i + 1, g_node_count, nd->name);
             continue;
         }
         if (!nd->auto_start) {
+            node_lifecycle_transition(nd, LC_PARKED, "auto_start=false");
             LOG_INFO("launcher", "[%d/%d] skipped %-16s  (auto_start=false)",
                      i + 1, g_node_count, nd->name);
             continue;
@@ -2281,6 +2851,7 @@ static int run_multi_process_mode(int duration, int stagger_ms,
         attempted_spawn++;
         nd->pid = launch_node_process(nd, self_exe, config_path, duration);
         if (nd->pid > 0) {
+            node_lifecycle_transition(nd, LC_SPAWNED, "fork+exec");
             started++;
             LOG_INFO("launcher", "[%d/%d] started %-16s  pid=%d", i+1, g_node_count, nd->name, (int)nd->pid);
         } else {
@@ -2361,7 +2932,7 @@ static int run_multi_process_mode(int duration, int stagger_ms,
             LOG_INFO("launcher",
                      "all node process(es) completed during startup "
                      "settle (%.1fs)", elapsed);
-            return 0;
+            return lifecycle_audit("multi") ? 0 : ERR_INTERNAL;
         }
         LOG_ERROR("launcher",
                   "0 node process(es) running (%d configured, %d started, "
@@ -2527,6 +3098,8 @@ static int run_multi_process_mode(int duration, int stagger_ms,
     if (led.optional_failed > 0 && run_rc == 0)
         LOG_WARN("launcher", "DEGRADED shutdown: optional node(s) failed [%s]",
                  led.optional_names);
+    if (!lifecycle_audit("multi") && run_rc == 0)
+        run_rc = ERR_INTERNAL;
     return run_rc;
 #endif
 }
@@ -2844,7 +3417,22 @@ int main(int argc, char** argv) {
         LOG_INFO("launcher", "skip dlclose on Windows (process exit reclaim)");
 #else
         for (int i = 0; i < g_node_count; i++) {
-            if (g_nodes[i].lib_handle) { dlclose(g_nodes[i].lib_handle); g_nodes[i].lib_handle = NULL; }
+            if (g_nodes[i].lib_handle) {
+                /* dlclose 前 progression 必须已终结（CLEANED/UNLOADED，
+                 * 或必需失败后未尝试的 CONFIGURED 无 handle 不进此路）；
+                 * 停在 INITED/STARTED 就 dlclose 是 use-after-unload 面，
+                 * 点名且不卸载（进程退出回收），不静默。 */
+                if (g_nodes[i].lifecycle != LC_CLEANED &&
+                    g_nodes[i].lifecycle != LC_UNLOADED)
+                    LOG_ERROR("launcher",
+                              "node '%s' dlclose refused in lifecycle "
+                              "%s — leaving library mapped",
+                              g_nodes[i].name,
+                              lifecycle_name(g_nodes[i].lifecycle));
+                else
+                    dlclose(g_nodes[i].lib_handle);
+                g_nodes[i].lib_handle = NULL;
+            }
         }
 #endif
         LOG_INFO("launcher", "shutdown complete");

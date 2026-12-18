@@ -83,7 +83,20 @@ typedef struct NodePlugin {
     const char** input_topics;   /**< 订阅的 topics, NULL 结尾 */
     const char** output_topics;  /**< 发布的 topics, NULL 结尾 */
 
-    /* ── 生命周期钩子 ───────────────────────── */
+    /* ── 生命周期钩子 ─────────────────────────
+     * 宿主 progression（launcher 状态机强制，⑥ R6）：
+     *   init 成功 → start → stop → cleanup → dlclose
+     * 契约定案：
+     *   - init() 返回非 0：宿主不调 cleanup（资源状态未知），
+     *     直接 dlclose；init 失败路径须自清已分配资源。
+     *   - start() 返回非 0：宿主仍调 stop()+cleanup()（可能已
+     *     部分启动线程），stop 必须容忍 start 未完全成功。
+     *   - stop() 须幂等且限时返回；cleanup() 只调一次，须等待
+     *     自有线程退出并回收自派生子进程——派生进程不得
+     *     daemonize/脱组长驻，stop/cleanup 后残留后代会被
+     *     launcher 按孤儿 TERM→KILL 记账（multi/dlopen 同口径）。
+     *   - dlopen 模式钩子同进程同步调用，楔死无看门狗（multi
+     *     靠进程组 SIGKILL 兜底），钩子必须限时返回。 */
 
     /**
      * 初始化: 注入基础设施，解析 params_json，注册 topic 订阅/发布。
