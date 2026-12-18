@@ -14,13 +14,23 @@
  *   2. 两个时间域，禁止混用（R2 两席 H3）：
  *      - 出口 timestamp_us = 输入帧采样时刻，属 clock_now_us() 域
  *        （SOFT_RT 时即单调墙钟，仿真模式为 sim_time）；自带时间戳
- *        须经 perception_clamp_input_timestamp() 合理性钳制，未来/
- *        远古值回退到达时刻并计数，禁止原样透传让下游算出负龄期。
+ *        须经 perception_resolve_input_timestamp() 校验（R3）：采样
+ *        陈旧超 max_age = 旧帧重放/排队，整帧拒绝停发，禁止回退
+ *        到达时刻把旧采样洗成新鲜帧；未来时间戳钳到到达时刻并
+ *        计数（不透传，下游不算负龄期）；缺失（0）才回退到达。
  *      - 新鲜度门与 health 的「距今」一律锚 monotonic 墙钟
  *        clock_now_monotonic_wall_us()：sim 暂停/慢放时 age 照常增长，
  *        断流照常判陈旧、health 照常 -1，不被仿真时钟冻结续命。
  *      节点须为每个输入同时保存 sim 域到达时刻（出口打戳用）与
  *      monotonic 到达时刻（新鲜度用），两域数值不可互减。
+ *      degrade 心跳（record_heartbeat）属 supervisor tick 域：③ 分支
+ *      已把 tick 与 control/fusion/planning/behavior/tracker/
+ *      sensor_model/safety 心跳切 monotonic，perception 心跳同切
+ *      monotonic 与之对齐——**⑪ 与 ③ 必须同批合并**，任一单独合并
+ *      都会让 perception 心跳与 tick 异域（age 钳 0 永不超时）。
+ *      合并时 perception 循环心跳删除（只在成功发帧时打）与 ③ 对
+ *      该行的时基修改冲突，保留删除。health 是节点本地判定，恒
+ *      monotonic，不依赖 tick 域。
  *   3. 输入新鲜度门：主输入 monotonic 到达龄期超过
  *      PERCEPTION_INPUT_MAX_AGE_US 即停发。且新鲜度只认**内容有效**
  *      的帧：关键字段缺失/非有限的 JSON（如 {}）不刷新新鲜度、
@@ -37,10 +47,19 @@
  *      input_tagged_count 且走廊不标 verified；behavior/waypoint
  *      走廊消费与 ⑫ 融合识别仍未落地——打标 != 端到端隔离，
  *      合并本刀不宣称闭环。契约加 source/valid 字段与 ⑫ 对账单独立项。
- *   5. 部分坏帧（R2 可靠性席 H1）：有效点为零但存在非有限输入
- *      （障碍点全 NaN、其余量程外）= 坏帧停发，禁止发确证空帧假清；
- *      非有限占比过半同判坏帧。判定走 perception_cloud_frame_valid /
- *      perception_depth_frame_valid 纯函数，节点与单测共用。
+ *   5. 部分坏帧（R2 可靠性席 H1，R3 补 BEV 出口与丢失显形）：有效点
+ *      为零但存在非有限输入（障碍点全 NaN、其余量程外）= 坏帧停发，
+ *      禁止发确证空帧假清；非有限占比过半同判坏帧。判定走
+ *      perception_cloud_frame_valid / perception_depth_frame_valid
+ *      纯函数，perception/bev/stereo/traversability 四出口共用，
+ *      不许某出口写死 frame_valid=1 绕过。
+ *      阈值口径（策略，非传感器实测证据）：过半非有限 = 数据面整体
+ *      不可信，剩余点不足以确证场景；少数非有限 = 孤立坏回波，
+ *      有效点仍是场景证据，整帧停发反而把可用感知打成断流。但被
+ *      丢的点可能正是障碍物点，阈值内发布必须计数+节流 WARN
+ *      （dropped_nonfinite_total），不许与完好帧无声同形；
+ *      ObstacleList 加 degraded 字段前，计数/WARN 是唯一显形面，
+ *      阈值须靠该计数在真实数据上校准后再收紧。
  *   6. 模态降级帧（雷达单独出帧）：id 带雷达命名空间、到达新鲜度门
  *      同主输入、计数+节流 WARN，且**不刷新 health/心跳**——主模态
  *      失效必须在 health 面可见，不许被降级帧掩盖（R2 两席共抓）。
@@ -62,10 +81,6 @@ extern "C" {
 #define PERCEPTION_HEALTH_MAX_AGE_US       1000000ull
 /* health 启动宽限：从未发帧时，启动后此窗口内不判 -1。 */
 #define PERCEPTION_HEALTH_STARTUP_GRACE_US 2000000ull
-
-/* 输入自带时间戳与到达时刻（同 sim 域）的最大合理偏差：
- * 超出（未来偏斜或远古回放）即回退到达时刻。 */
-#define PERCEPTION_TIMESTAMP_MAX_SKEW_US   500000ull
 
 /* 假数据 id 命名空间（高位字节；radar 冗余已占 0x80000000）。 */
 #define PERCEPTION_ID_NS_MASK              0xFF000000u
@@ -120,30 +135,33 @@ static inline uint64_t perception_timestamp_or_arrival(uint64_t input_ts_us,
 }
 
 /**
- * 出口时间戳钳制（R2 可靠性席 G1 / 架构席 H3）：input_ts 与 arrival
- * 必须同属 clock_now_us() 域。input 缺失（0）、未来偏斜超过
- * PERCEPTION_TIMESTAMP_MAX_SKEW_US、或陈旧超过 max_age_us 时回退
- * arrival 并置 *clamped=1（调用方计数）；界内原样透传。
- * 防下游算出负龄期/天文龄期绕过陈旧判定。
+ * 出口时间戳校验（R3 可靠性席 H2）：input_ts 与 arrival 必须同属
+ * clock_now_us() 域。返回出口时间戳，**返回 0 = 整帧拒绝**（调用方
+ * 停发+计数，不许发帧）：
+ *  - 采样陈旧超过 max_age_us（旧帧重放/排队）→ 拒绝。R2 版在此
+ *    回退 arrival 把旧采样洗成「刚刚采样」，下游采样龄期防线被
+ *    钳制本身拆掉，现封死；
+ *  - arrival 为 0（到达时刻未知，无从校验）→ 拒绝；
+ *  - input 缺失（0）→ 回退 arrival，*adjusted=1；
+ *  - input 在未来（任意偏斜）→ 钳到 arrival，*adjusted=1（重打戳
+ *    是有界修正且计数显形；不透传，下游不算负龄期）；
+ *  - 界内（arrival-max_age <= input <= arrival）原样透传采样时刻。
  */
-static inline uint64_t perception_clamp_input_timestamp(uint64_t input_ts_us,
-                                                        uint64_t arrival_us,
-                                                        uint64_t max_age_us,
-                                                        int* clamped) {
-    if (clamped) *clamped = 0;
-    if (input_ts_us == 0 || arrival_us == 0) {
-        if (clamped && input_ts_us != 0) *clamped = 1;
+static inline uint64_t perception_resolve_input_timestamp(uint64_t input_ts_us,
+                                                          uint64_t arrival_us,
+                                                          uint64_t max_age_us,
+                                                          int* adjusted) {
+    if (adjusted) *adjusted = 0;
+    if (arrival_us == 0) return 0;
+    if (input_ts_us == 0) {
+        if (adjusted) *adjusted = 1;
         return arrival_us;
     }
-    if (input_ts_us > arrival_us &&
-        input_ts_us - arrival_us > PERCEPTION_TIMESTAMP_MAX_SKEW_US) {
-        if (clamped) *clamped = 1;
+    if (input_ts_us > arrival_us) {
+        if (adjusted) *adjusted = 1;
         return arrival_us;
     }
-    if (arrival_us > input_ts_us && arrival_us - input_ts_us > max_age_us) {
-        if (clamped) *clamped = 1;
-        return arrival_us;
-    }
+    if (arrival_us - input_ts_us > max_age_us) return 0;
     return input_ts_us;
 }
 

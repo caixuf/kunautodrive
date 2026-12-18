@@ -131,6 +131,7 @@ static struct {
     uint64_t last_publish_wall_us;       /* monotonic（health） */
     uint64_t started_wall_us;            /* monotonic init 时刻（health 宽限） */
     uint32_t ts_clamp_count;
+    uint32_t dropped_nonfinite_total; /* 阈值内非有限深度丢失累计（R3） */
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
 
@@ -357,6 +358,15 @@ static int stereo_execute(TaskBase* task) {
             continue;
         }
 
+        if (nonfinite > 0) {
+            g.dropped_nonfinite_total += nonfinite;
+            if (g.frame_id % 50u == 0u)
+                LOG_WARN("stereo_vision",
+                         "dropped %u nonfinite depth sample(s) this frame"
+                         " (total=%u) — publishing degraded frame",
+                         nonfinite, g.dropped_nonfinite_total);
+        }
+
         /* 2. DBSCAN 聚类 */
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
         g.clusters_total += (uint64_t)(n_clusters > 0 ? n_clusters : 0);
@@ -367,11 +377,19 @@ static int stereo_execute(TaskBase* task) {
         obs_list.frame_id     = g.frame_id;
         /* ⑪ 透传输入采样时刻，不用处理时刻冒充。 */
         {
-            int clamped = 0;
-            obs_list.timestamp_us = perception_clamp_input_timestamp(
+            int ts_adjusted = 0;
+            obs_list.timestamp_us = perception_resolve_input_timestamp(
                 frame.timestamp_us, frame_arrival_us,
-                PERCEPTION_INPUT_MAX_AGE_US, &clamped);
-            if (clamped) g.ts_clamp_count++;
+                PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+            if (obs_list.timestamp_us == 0) {
+                if (++g.stale_drop_count % 50 == 1)
+                    LOG_WARN("stereo_vision",
+                             "stereo sample stale (drops=%u)"
+                             " — dropping, not restamping",
+                             g.stale_drop_count);
+                continue;
+            }
+            if (ts_adjusted) g.ts_clamp_count++;
         }
 
         int cnt = 0;

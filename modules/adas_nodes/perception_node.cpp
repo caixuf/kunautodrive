@@ -102,7 +102,8 @@ struct PerceptionContext {
     uint64_t last_publish_wall_us{0};       /* monotonic 最近成功发帧（health） */
     uint64_t started_wall_us{0};            /* monotonic init 时刻（health 宽限） */
     uint32_t bad_frame_count{0};    /* 坏帧停发计数（契约违反/部分坏帧/内容无效） */
-    uint32_t ts_clamp_count{0};     /* 输入时间戳钳制计数 */
+    uint32_t ts_clamp_count{0};     /* 输入时间戳修正计数（缺失/未来钳制） */
+    uint32_t dropped_nonfinite_total{0}; /* 阈值内非有限点丢失累计（R3 显形） */
     uint32_t radar_only_count{0};   /* 雷达单独出帧（降级）计数 */
     uint32_t radar_stale_count{0};  /* 雷达帧到达陈旧丢弃计数 */
     uint32_t stale_drop_count{0};   /* 输入陈旧停发计数 */
@@ -490,10 +491,18 @@ static bool take_new_radar(ObstacleList* out) {
         return false;
     }
     radar_frame_to_obstacles(&rf, g.radar_max_range_m, out);
-    int clamped = 0;
-    out->timestamp_us = perception_clamp_input_timestamp(
-        rf.timestamp_us, arrival_us, PERCEPTION_INPUT_MAX_AGE_US, &clamped);
-    if (clamped) g.ts_clamp_count++;
+    int ts_adjusted = 0;
+    out->timestamp_us = perception_resolve_input_timestamp(
+        rf.timestamp_us, arrival_us, PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+    if (out->timestamp_us == 0) {
+        /* 采样陈旧（旧雷达帧重放）：整帧拒绝，不洗成新鲜帧（R3） */
+        if (++g.radar_stale_count % 50 == 1)
+            LOG_WARN("perception",
+                     "radar sample timestamp stale (drops=%u) — dropping",
+                     g.radar_stale_count);
+        return false;
+    }
+    if (ts_adjusted) g.ts_clamp_count++;
     return true;
 }
 
@@ -516,6 +525,7 @@ static void publish_obstacles(ObstacleList* obs_list, bool refresh_health = true
         transport_publish(g.transport, "perception/obstacles", obs_buf, (uint32_t)obs_len);
         if (refresh_health) {
             g.last_publish_wall_us = clock_now_monotonic_wall_us();
+            /* 心跳 monotonic 与 ③ 的 tick 域对齐，⑪③ 须同批合并（契约 §2） */
             degrade_supervisor_record_heartbeat(
                 "perception_node", (int64_t)(g.last_publish_wall_us / 1000));
         }
@@ -727,6 +737,33 @@ protected:
                     try_publish_radar_only();
                     continue;
                 }
+                /* ⑪ R3 采样时刻校验：陈旧采样（旧云重放）整帧拒绝，
+                 * 不回退到达时刻洗成新鲜帧。 */
+                int ts_adjusted = 0;
+                const uint64_t cloud_ts_us = perception_resolve_input_timestamp(
+                    cloud.timestamp_us, cloud_arrival_us,
+                    PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+                if (cloud_ts_us == 0) {
+                    if (++g.stale_drop_count % 50 == 1)
+                        LOG_WARN("perception",
+                                 "sensor: lidar_points sample stale (drops=%u)"
+                                 " — dropping, not restamping",
+                                 g.stale_drop_count);
+                    try_publish_radar_only();
+                    continue;
+                }
+                if (ts_adjusted) g.ts_clamp_count++;
+                /* 阈值内非有限丢失显形（R3）：计数+节流 WARN，
+                 * 不与完好帧无声同形。 */
+                if (cloud_stats.dropped_nonfinite > 0) {
+                    g.dropped_nonfinite_total += cloud_stats.dropped_nonfinite;
+                    if (g.frame_id % 50u == 0u)
+                        LOG_WARN("perception",
+                                 "sensor: dropped %u nonfinite point(s) this frame"
+                                 " (total=%u) — publishing degraded frame",
+                                 cloud_stats.dropped_nonfinite,
+                                 g.dropped_nonfinite_total);
+                }
 
                 /* 建筑遮挡：producer 的射线只对障碍物 AABB 投射，不含 world/buildings，
                  * 这里对收到的点补一次视线检查（点已在车体系，反变换回世界系做
@@ -787,13 +824,7 @@ protected:
                 pose.road_oneway = g.has_road_geometry ? g.road_oneway : 0;
                 pose.ego_z       = g.has_lidar ? g.lid_z : g.ego_z;
                 pose.lidar_mount_height_m = g.lidar_height_m;
-                {
-                    int clamped = 0;
-                    pose.timestamp_us = perception_clamp_input_timestamp(
-                        cloud.timestamp_us, cloud_arrival_us,
-                        PERCEPTION_INPUT_MAX_AGE_US, &clamped);
-                    if (clamped) g.ts_clamp_count++;
-                }
+                pose.timestamp_us = cloud_ts_us;  /* R3 已校验采样时刻 */
                 /* 速度由 object_tracker 节点通过 KF 跟踪提供
                  * （ALGORITHM_REFACTOR_PLAN §4：移除 ground truth 速度匹配）。 */
                 perception_clusters_to_obstacles(clusters, n_clusters, &pose, &obs_list);
@@ -881,6 +912,8 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.last_vehicle_state_us = 0;
     g.last_publish_wall_us = 0;
     g.bad_frame_count = 0;
+    g.ts_clamp_count = 0;
+    g.dropped_nonfinite_total = 0;
     g.stale_drop_count = 0;
     g.invalid_slot_count = 0;
     g.started_wall_us = clock_now_monotonic_wall_us();

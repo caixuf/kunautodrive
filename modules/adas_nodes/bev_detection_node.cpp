@@ -113,6 +113,7 @@ struct BevDetectionContext {
     int      last_publish_passthrough{0}; /* 最近一帧为真值直通（health -1） */
     uint32_t bad_frame_count{0};
     uint32_t ts_clamp_count{0};
+    uint32_t dropped_nonfinite_total{0}; /* 阈值内非有限点丢失累计（R3） */
     uint32_t stale_drop_count{0};
     uint32_t producer_fail_count{0};
     uint32_t passthrough_count{0};
@@ -563,20 +564,58 @@ protected:
                     continue;
                 }
                 g.last_cloud_seq = cloud_seq_snap;
-                if (n_pts < 0 || n_pts > 2048) {
-                    if (++g.producer_fail_count % 50 == 1) {
+                /* ⑪ R3 BEV sensor 部分坏帧门：与 perception 同口径统计
+                 * 有效/非有限点。全 NaN 云光栅化为零特征后发空帧刷
+                 * health，正是 R1 假清在 BEV 出口的残留，现封死。 */
+                uint32_t valid_pts = 0, dropped_nonfinite = 0;
+                if (n_pts >= 0 && n_pts <= 2048) {
+                    for (int i = 0; i < n_pts; ++i) {
+                        const BevSensorPoint& p = g.sensor_pts[i];
+                        if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z) &&
+                            isfinite(p.intensity)) {
+                            valid_pts++;
+                        } else {
+                            dropped_nonfinite++;
+                        }
+                    }
+                }
+                const int frame_valid = perception_cloud_frame_valid(
+                    n_pts > 0 ? (uint32_t)n_pts : 0u, valid_pts,
+                    dropped_nonfinite,
+                    (n_pts < 0 || n_pts > 2048) ? 1 : 0);
+                if (perception_decide_exit(1, frame_valid, 1) !=
+                    PERCEPTION_PUBLISH) {
+                    if (++g.bad_frame_count % 50 == 1) {
                         LOG_WARN("bev_detection",
-                                 "sensor: cloud count=%d over contract — bad frame, not publishing",
-                                 n_pts);
+                                 "sensor: bad lidar_points frame (count=%d "
+                                 "valid=%u nonfinite=%u bad=%u) — not publishing",
+                                 n_pts, valid_pts, dropped_nonfinite,
+                                 g.bad_frame_count);
                     }
                     continue;
                 }
+                if (dropped_nonfinite > 0) {
+                    g.dropped_nonfinite_total += dropped_nonfinite;
+                    if (g.frame_id % 50u == 0u)
+                        LOG_WARN("bev_detection",
+                                 "sensor: dropped %u nonfinite point(s) this frame"
+                                 " (total=%u) — publishing degraded frame",
+                                 dropped_nonfinite, g.dropped_nonfinite_total);
+                }
                 {
-                    int clamped = 0;
-                    input_ts_us = perception_clamp_input_timestamp(
+                    int ts_adjusted = 0;
+                    input_ts_us = perception_resolve_input_timestamp(
                         cloud_ts_snap, cloud_arrival_snap,
-                        PERCEPTION_INPUT_MAX_AGE_US, &clamped);
-                    if (clamped) g.ts_clamp_count++;
+                        PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+                    if (input_ts_us == 0) {
+                        if (++g.stale_drop_count % 50 == 1)
+                            LOG_WARN("bev_detection",
+                                     "sensor: cloud sample stale (drops=%u)"
+                                     " — dropping, not restamping",
+                                     g.stale_drop_count);
+                        continue;
+                    }
+                    if (ts_adjusted) g.ts_clamp_count++;
                 }
 
                 BevSensorInput sin{};
@@ -638,6 +677,7 @@ protected:
                 }
                 pthread_mutex_unlock(&g.model_mutex);
 
+                /* frame_valid 已在 sensor 入口过门（R3）；GT 直通无点云坏帧面 */
                 if (perception_decide_exit(1, 1, producer_ok) != PERCEPTION_PUBLISH) {
                     if (++g.producer_fail_count % 50 == 1) {
                         LOG_WARN("bev_detection",
@@ -738,6 +778,7 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.last_publish_passthrough = 0;
     g.bad_frame_count = 0;
     g.ts_clamp_count = 0;
+    g.dropped_nonfinite_total = 0;
     g.stale_drop_count = 0;
     g.producer_fail_count = 0;
     g.passthrough_count = 0;

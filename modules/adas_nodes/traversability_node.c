@@ -155,6 +155,7 @@ static struct {
     uint64_t last_publish_wall_us;        /* monotonic（health） */
     uint64_t started_wall_us;             /* monotonic init 时刻（health 宽限） */
     uint32_t ts_clamp_count;
+    uint32_t dropped_nonfinite_total; /* 阈值内非有限深度丢失累计（R3） */
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
     pthread_mutex_t lock;
@@ -694,13 +695,21 @@ static int traversability_execute(TaskBase* task) {
                     input_tagged_count++;
         }
         int input_degraded = input_tagged_count > 0;
-        int ts_clamped = 0;
+        int ts_adjusted = 0;
         uint64_t input_ts_us = use_stereo
-            ? perception_clamp_input_timestamp(frame.timestamp_us, stereo_arrival_us,
-                                               PERCEPTION_INPUT_MAX_AGE_US, &ts_clamped)
-            : perception_clamp_input_timestamp(obs_list.timestamp_us, obs_arrival_us,
-                                               PERCEPTION_INPUT_MAX_AGE_US, &ts_clamped);
-        if (ts_clamped) g.ts_clamp_count++;
+            ? perception_resolve_input_timestamp(frame.timestamp_us, stereo_arrival_us,
+                                                 PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted)
+            : perception_resolve_input_timestamp(obs_list.timestamp_us, obs_arrival_us,
+                                                 PERCEPTION_INPUT_MAX_AGE_US, &ts_adjusted);
+        if (input_ts_us == 0) {
+            /* 采样陈旧（旧帧重放）：整帧拒绝，不洗成新鲜栅格（R3） */
+            if (++g.stale_drop_count % 50 == 1)
+                LOG_WARN("traversability",
+                         "%s sample stale (drops=%u) — dropping, not restamping",
+                         source, g.stale_drop_count);
+            continue;
+        }
+        if (ts_adjusted) g.ts_clamp_count++;
         int input_fresh = use_stereo
             ? perception_input_fresh(stereo_wall_us, now_wall_us,
                                      PERCEPTION_INPUT_MAX_AGE_US)
@@ -716,6 +725,7 @@ static int traversability_execute(TaskBase* task) {
         }
 
         int n = 0;
+        int bad_obs_count = 0;
         int free_cnt = 0, occ_cnt = 0, unknown_cnt = 0;
         if (use_stereo) {
             /* 1. 3D 反投影 */
@@ -729,6 +739,14 @@ static int traversability_execute(TaskBase* task) {
                              "bad depth frame sampled=%u nonfinite=%u valid=%d (bad=%u)",
                              sampled, nonfinite, n, g.bad_frame_count);
                 continue;
+            }
+            if (nonfinite > 0) {
+                g.dropped_nonfinite_total += nonfinite;
+                if (g.frame_id % 50u == 0u)
+                    LOG_WARN("traversability",
+                             "dropped %u nonfinite depth sample(s) this frame"
+                             " (total=%u) — publishing degraded grid",
+                             nonfinite, g.dropped_nonfinite_total);
             }
             if (n < 4) {  /* 点太少证明不了 FREE：停发+计数，不发假栅格 */
                 if (++g.bad_frame_count % 50 == 1)
@@ -749,11 +767,15 @@ static int traversability_execute(TaskBase* task) {
                        have_plane ? &plane : NULL,
                        &free_cnt, &occ_cnt, &unknown_cnt);
         } else if (use_obs) {
-            int bad_obs = 0;
             n = tv_build_obstacle_grid(&obs_list, grid_w, grid_h,
                                        &free_cnt, &occ_cnt, &unknown_cnt,
-                                       &bad_obs);
-            if (bad_obs > 0) g.bad_frame_count += (uint32_t)bad_obs;
+                                       &bad_obs_count);
+            if (bad_obs_count > 0) {
+                /* NaN 障碍被跳过必须进输出面（R3）：降级原因可见，
+                 * 不与确证空场景同形。 */
+                g.bad_frame_count += (uint32_t)bad_obs_count;
+                input_degraded = 1;
+            }
         }
 
         /* 3. 走廊提取。obstacle-only 路径栅格全是 UNKNOWN/OCCUPIED，
@@ -786,6 +808,9 @@ static int traversability_execute(TaskBase* task) {
         cJSON_AddBoolToObject(t_root, "corridor_verified", corridor_verified);
         cJSON_AddBoolToObject(t_root, "input_degraded", input_degraded);
         cJSON_AddNumberToObject(t_root, "input_tagged_count", input_tagged_count);
+        cJSON_AddNumberToObject(t_root, "bad_obs_count", bad_obs_count);
+        cJSON_AddNumberToObject(t_root, "dropped_nonfinite_total",
+                                (double)g.dropped_nonfinite_total);
         cJSON_AddNumberToObject(t_root, "grid_w", grid_w);
         cJSON_AddNumberToObject(t_root, "grid_h", grid_h);
         cJSON_AddNumberToObject(t_root, "cell_size_m", g.cell_size_m);

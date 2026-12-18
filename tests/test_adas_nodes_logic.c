@@ -800,9 +800,9 @@ static void test_perception_cloud_stats_bad_frame(void) {
     PASS();
 }
 
-/* ⑪ R2：部分坏帧 / 时间戳钳制 / 打标识别（两席必须改负例） */
+/* ⑪ R2/R3：部分坏帧 / 时间戳校验 / 打标识别（两席必须改负例） */
 static void test_perception_contract_r2(void) {
-    TEST("perception_contract R2: 部分坏帧/时间戳钳制/打标识别");
+    TEST("perception_contract R2/R3: 部分坏帧/时间戳校验/打标识别");
     /* 部分坏帧：障碍点全 NaN + 其余量程外（valid=0, nonfinite>0）= 坏帧，
      * 旧判定在此发确证空帧假清。 */
     ASSERT_EQ(perception_cloud_frame_valid(10, 0, 3, 0), 0,
@@ -824,27 +824,52 @@ static void test_perception_contract_r2(void) {
               "all no-return depth is confirmed empty");
     ASSERT_EQ(perception_depth_frame_valid(0, 0, 0, 0), 0,
               "depth_count=0 is bad frame");
-    /* 时间戳钳制：未来/远古回退到达，界内透传，缺失用到达 */
-    int clamped = -1;
-    ASSERT_EQ(perception_clamp_input_timestamp(999999999999ull, 1000000,
-                                               PERCEPTION_INPUT_MAX_AGE_US,
-                                               &clamped),
+    /* R3 BEV 形态：全 NaN 云（valid=0, nonfinite=count）坏帧；
+     * 阈值内少数丢失仍发布（策略口径，靠计数/WARN 显形）。 */
+    ASSERT_EQ(perception_cloud_frame_valid(2048, 0, 2048, 0), 0,
+              "all-NaN cloud (BEV sensor form) must not publish empty");
+    ASSERT_EQ(perception_cloud_frame_valid(100, 51, 49, 0), 1,
+              "minority nonfinite publishes degraded, counted not silent");
+    ASSERT_EQ(perception_cloud_frame_valid(100, 1, 49, 0), 1,
+              "valid>0 minority nonfinite still publishes (policy bound)");
+    /* 时间戳校验（R3）：陈旧采样整帧拒绝（返回 0），不洗成到达；
+     * 未来钳到到达，界内透传，缺失用到达，到达未知拒绝。 */
+    int adjusted = -1;
+    ASSERT_EQ(perception_resolve_input_timestamp(999999999999ull, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
               1000000ull, "future timestamp clamped to arrival");
-    ASSERT_EQ(clamped, 1, "future clamp flagged");
-    ASSERT_EQ(perception_clamp_input_timestamp(100000, 1000000,
-                                               PERCEPTION_INPUT_MAX_AGE_US,
-                                               &clamped),
-              1000000ull, "ancient timestamp clamped to arrival");
-    ASSERT_EQ(clamped, 1, "ancient clamp flagged");
-    ASSERT_EQ(perception_clamp_input_timestamp(900000, 1000000,
-                                               PERCEPTION_INPUT_MAX_AGE_US,
-                                               &clamped),
+    ASSERT_EQ(adjusted, 1, "future clamp flagged");
+    ASSERT_EQ(perception_resolve_input_timestamp(1000400, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              1000000ull, "small future skew also clamped, not passed through");
+    ASSERT_EQ(perception_resolve_input_timestamp(100000, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              0ull, "stale sample (900ms old) rejected, not restamped fresh");
+    ASSERT_EQ(perception_resolve_input_timestamp(400000, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              0ull, "sample older than max_age rejected");
+    ASSERT_EQ(perception_resolve_input_timestamp(500000, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              500000ull, "sample exactly max_age old passes through");
+    ASSERT_EQ(perception_resolve_input_timestamp(900000, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
               900000ull, "in-bound sample timestamp passes through");
-    ASSERT_EQ(clamped, 0, "in-bound not flagged");
-    ASSERT_EQ(perception_clamp_input_timestamp(0, 1000000,
-                                               PERCEPTION_INPUT_MAX_AGE_US,
-                                               &clamped),
+    ASSERT_EQ(adjusted, 0, "in-bound not flagged");
+    ASSERT_EQ(perception_resolve_input_timestamp(0, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
               1000000ull, "missing timestamp falls back to arrival");
+    ASSERT_EQ(adjusted, 1, "missing fallback flagged");
+    ASSERT_EQ(perception_resolve_input_timestamp(900000, 0,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              0ull, "unknown arrival rejected fail-closed");
     /* 打标识别：假数据命名空间 vs 雷达降级 vs 真实小 id */
     ASSERT_EQ(perception_id_is_tagged_fake(PERCEPTION_ID_NS_GROUND_TRUTH | 42u), 1,
               "ground-truth tagged id recognized");
