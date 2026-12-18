@@ -52,7 +52,10 @@
 #define OTA_PATH_LEN     256
 #define OTA_CMD_FILE     "/tmp/flow_ota_cmd.json"
 #define OTA_STATUS_FILE  "/tmp/flow_ota_status.json"
-#define OTA_REJECT_RING  8   /* BUSY 拒绝环形表容量（⑯ R4） */
+#define OTA_REJECT_RING  32  /* BUSY 拒绝环形表容量（⑯ R4/R5）：同一 pending
+                              * 窗口内超过 32 条拒绝时最旧被覆盖，该调用方
+                              * 退化为等满超时 rc=1（假失败非假成功）；命令
+                              * 被接受时同 token 旧拒绝条目被清除（R5） */
 
 /* ── 版本条目 ──────────────────────────────────────────────── */
 
@@ -131,15 +134,15 @@ static struct {
     int  txn_inconsistent;             /* runtime/registry 账实不符未恢复 */
     /* inference reload 确认链：activated/rollback 只在 inference 回发
      * reload_ack 且 id+sha 对账后才置 last_result（⑯ R2） */
-    int  reload_pending;              /* 不变式：reload_pending == (reload_state==1)，
-                                       * 所有转移在 reg_mutex 内同步置两轴（⑯ R4） */
     char pending_id[OTA_ID_LEN];
     char pending_sha256[65];
     char pending_result[96];           /* 确认后置入 last_result 的值 */
     char pending_token[64];            /* pending 绑定的命令 token（⑯ R3） */
     char pending_nonce[64];            /* 一次性 nonce，ack 须回带（⑯ R3） */
     long pending_deadline;             /* Unix 秒，超时置 reload_unconfirmed */
-    /* reload 确认状态机（⑯ R3）：0 none / 1 pending / 2 confirmed /
+    /* reload 确认状态机（⑯ R3/R5 单轴）：0 none / 1 pending / 2 confirmed /
+     * pending 与否只由 reload_state==1 派生（ota_reload_pending_locked），
+     * 不再双轴字段人肉同步（R4 架构 G2：注释不变式不是机制）。
      * 3 failed / 4 unconfirmed。failed/unconfirmed = 事务已提交
      * （registry/runtime 已是新模型）但 inference 未确认换模型：
      * health 降级、status committed_unconfirmed=true，rc=1 语义为
@@ -163,6 +166,27 @@ static struct {
     int  reload_confirmed_count;
     int  reload_ack_mismatch_count;
 } g;
+
+/* pending 派生判定（⑯ R5）：单轴 reload_state 是唯一真相源。
+ * 调用方须持 reg_mutex（init/cleanup 单线程期除外）。 */
+static int ota_reload_pending_locked(void) { return g.reload_state == 1; }
+
+/* 同 token 旧 BUSY 拒绝条目清除（⑯ R5）：命令被接受执行时调用，
+ * 环形表只记「当前裁决」不记历史——token 复用（旧数字 seq 客户端）
+ * 时陈旧拒绝不得压过本轮终态。调用方持 reg_mutex。 */
+static void ota_purge_rejected_locked(const char* token) {
+    if (!token || !token[0]) return;
+    for (int i = 0; i < OTA_REJECT_RING; i++) {
+        if (strcmp(g.rejected_tokens[i], token) == 0) {
+            g.rejected_tokens[i][0] = '\0';
+            g.rejected_results[i][0] = '\0';
+        }
+    }
+    if (strcmp(g.last_rejected_token, token) == 0) {
+        g.last_rejected_token[0] = '\0';
+        g.last_rejected_result[0] = '\0';
+    }
+}
 
 /* ─────────────────────────────────────────────────────────── */
 /*  版本注册表 I/O                                              */
@@ -386,7 +410,7 @@ static void ota_set_error(const char* fmt, ...) {
      * modelctl 因 last_error 非空判失败——确认归属同族污染（⑯ R4）。
      * pending 终态只由 on_reload_ack / 超时裁决 / publish 失败路径
      * 置入 last_error/last_result。 */
-    int suppressed = g.reload_pending;
+    int suppressed = ota_reload_pending_locked();
     if (!suppressed) {
         strncpy(g.last_error, buf, sizeof(g.last_error) - 1);
         g.last_error[sizeof(g.last_error) - 1] = '\0';
@@ -494,9 +518,8 @@ static void ota_make_nonce_locked(char* out, size_t cap) {
 /* pending 超时裁决（调用方持 reg_mutex）：inference 长时间不回 ack，
  * pending 不得永久挂着；置 unconfirmed = 已提交未确认，health 降级。 */
 static void ota_pending_expire_locked(void) {
-    if (g.reload_pending && g.pending_deadline > 0 &&
+    if (ota_reload_pending_locked() && g.pending_deadline > 0 &&
         (long)time(NULL) > g.pending_deadline) {
-        g.reload_pending = 0;
         g.pending_token[0] = '\0';
         g.reload_state = 4;  /* unconfirmed */
         snprintf(g.last_result, sizeof(g.last_result),
@@ -649,7 +672,7 @@ static int ota_health_ok_locked(void) {
     if (g.registry_corrupt || g.txn_inconsistent || !g.model_a.loaded)
         return 0;
     if (g.reload_state == 3 || g.reload_state == 4) return 0;
-    if (g.reload_pending && g.pending_deadline > 0 &&
+    if (ota_reload_pending_locked() && g.pending_deadline > 0 &&
         (long)time(NULL) > g.pending_deadline) return 0;
     return 1;
 }
@@ -696,7 +719,7 @@ static void publish_status(void) {
     snprintf(last_cmd_token, sizeof(last_cmd_token), "%s", g.last_cmd_token);
     registry_corrupt = g.registry_corrupt;
     txn_inconsistent = g.txn_inconsistent;
-    reload_pending = g.reload_pending;
+    reload_pending = ota_reload_pending_locked();
     snprintf(pending_id, sizeof(pending_id), "%s", g.pending_id);
     reload_confirmed_count = g.reload_confirmed_count;
     reload_ack_mismatch_count = g.reload_ack_mismatch_count;
@@ -990,7 +1013,6 @@ static int activate_version(const char* id, const char* path,
     int reload_no = g.reload_count;
     /* 确认链：last_result 先 pending_reload，inference 回 ack 对账后
      * 才置 activated:/rollback:（⑯ R2，ack 证 inference 已换模型）。 */
-    g.reload_pending = 1;
     g.reload_state = 1;  /* pending */
     strncpy(g.pending_token, g.last_cmd_token, sizeof(g.pending_token) - 1);
     g.pending_token[sizeof(g.pending_token) - 1] = '\0';
@@ -1033,7 +1055,6 @@ static int activate_version(const char* id, const char* path,
         /* ota_set_error 在 pending 期间只计数+日志（⑯ R4 抑制），
          * 终态 last_result/last_error 在此显式置入。 */
         pthread_mutex_lock(&g.reg_mutex);
-        g.reload_pending = 0;
         g.pending_token[0] = '\0';
         g.reload_state = 3;  /* failed: committed, inference unconfirmed */
         snprintf(g.last_result, sizeof(g.last_result),
@@ -1102,7 +1123,7 @@ static void handle_cmd_locked(const char* json) {
         strncpy(rej_token, j_seq0->valuestring, sizeof(rej_token) - 1);
     pthread_mutex_lock(&g.reg_mutex);
     ota_pending_expire_locked();
-    int busy = g.reload_pending;
+    int busy = ota_reload_pending_locked();
     if (busy) {
         g.busy_reject_count++;
         strncpy(g.last_rejected_token, rej_token,
@@ -1158,6 +1179,8 @@ static void handle_cmd_locked(const char* json) {
     strncpy(g.last_cmd_token, seq_token, sizeof(g.last_cmd_token) - 1);
     g.last_cmd_token[sizeof(g.last_cmd_token) - 1] = '\0';
     snprintf(g.last_result, sizeof(g.last_result), "pending:%s", cmd);
+    /* 本命令已被接受：同 token 的历史 BUSY 拒绝不再是当前裁决（R5）。 */
+    ota_purge_rejected_locked(seq_token);
     pthread_mutex_unlock(&g.reg_mutex);
 
     /* "cmd":"load" */
@@ -1373,7 +1396,7 @@ static void on_reload_ack(const Message* msg, void* user_data) {
     pthread_mutex_lock(&g.reg_mutex);
     /* nonce 必须回带一致：陈旧 ack 同 id+sha 重放、伪造 ack 无 nonce
      * 均不匹配（⑯ R3）。pending_nonce 为空仅旧路径，不放行。 */
-    int match = g.reload_pending && id[0] &&
+    int match = ota_reload_pending_locked() && id[0] &&
                 strcmp(id, g.pending_id) == 0 &&
                 strcmp(sha, g.pending_sha256) == 0 &&
                 g.pending_nonce[0] &&
@@ -1385,7 +1408,6 @@ static void on_reload_ack(const Message* msg, void* user_data) {
                   "reload_ack mismatch ignored (id='%s' ok=%d)", id, ok);
         return;
     }
-    g.reload_pending = 0;
     /* ack 归属恢复（⑯ R4 防御）：终态 token 以 pending 绑定值为准，
      * pending_token 接线发布/对账后清槽。recovery pending 无 token，
      * 不动 last_cmd_token。 */
@@ -1636,7 +1658,6 @@ static void ota_send_recovery_reload(void) {
     char id[OTA_ID_LEN], sha[65], nonce[64];
     snprintf(id, sizeof(id), "%s", g.versions[g.current_idx].id);
     snprintf(sha, sizeof(sha), "%s", g.versions[g.current_idx].sha256);
-    g.reload_pending = 1;
     g.reload_state = 1;
     g.pending_token[0] = '\0';
     ota_make_nonce_locked(g.pending_nonce, sizeof(g.pending_nonce));
@@ -1670,7 +1691,6 @@ static void ota_send_recovery_reload(void) {
     }
     if (publish_rc != 0) {
         pthread_mutex_lock(&g.reg_mutex);
-        g.reload_pending = 0;
         g.reload_state = 3;
         snprintf(g.last_result, sizeof(g.last_result),
                  "reload_failed:%s", id);

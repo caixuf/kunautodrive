@@ -172,6 +172,48 @@ int main(void) {
     fclose(file);
     remove(concurrent_path);
 
+
+    /* R5: eager segment — unwritable/missing directory fails open,
+     * not first write after init reported success. */
+    {
+        char bad_base[256];
+        snprintf(bad_base, sizeof(bad_base),
+                 "%s/no_such_dir_%ld/pem", PEM_TEST_OUTPUT_DIR,
+                 (long)getpid());
+        PemLog bad;
+        CHECK(pem_log_open(&bad, bad_base, 300, 1024, 8, 1024) != 0);
+        /* Overlong base path rejects instead of truncating. */
+        char long_path[600];
+        memset(long_path, 'a', sizeof(long_path) - 1);
+        long_path[sizeof(long_path) - 1] = '\0';
+        CHECK(pem_log_open(&bad, long_path, 300, 1024, 8, 1024) != 0);
+    }
+
+    /* R5: critical flag lands in flags bit0 (pem_dump reads it),
+     * overlong record name rejects, close reports success rc. */
+    CHECK(pem_log_open(&log, base, 300, 100 * 1024 * 1024, 8,
+                       1024ULL * 1024 * 1024) == 0);
+    /* Eager segment exists before any write. */
+    CHECK(stat(log.current_path, &st) == 0 && st.st_size == 0);
+    char long_name[80];
+    memset(long_name, 'n', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    CHECK(pem_log_write(&log, PEM_RECORD_EVENT, 0, 9000, 9000,
+                        long_name, values, false) != 0);
+    CHECK(pem_log_write(&log, PEM_RECORD_EVENT, 0, 9001, 9001,
+                        "critical_flag", values, true) == 0);
+    char crit_path[sizeof(log.current_path)];
+    snprintf(crit_path, sizeof(crit_path), "%s", log.current_path);
+    CHECK(pem_log_close(&log) == 0);
+    file = fopen(crit_path, "rb");
+    CHECK(file);
+    CHECK(fread(record, sizeof(record), 1, file) == 1);
+    fclose(file);
+    /* flags offset: after sequence; layout pinned by static checks
+     * above (name at 40, flags two bytes before reserved/name). */
+    CHECK((record[PEM_RECORD_FLAGS_OFFSET] & 1u) == 1u);
+    remove(crit_path);
+
     puts("PEM log protocol PASS");
     return 0;
 }

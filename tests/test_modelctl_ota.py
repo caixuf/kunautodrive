@@ -553,5 +553,54 @@ class TestOtaAckR4(unittest.TestCase):
             self.assertEqual(data_dest.read_bytes(), b"weights-other-pair")
 
 
+class TestOtaAckR5(unittest.TestCase):
+    def _wait(self, status_dict, seq, expect, timeout=1.0):
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp) / "status.json"
+            status.write_text(json.dumps(status_dict), encoding="utf-8")
+            with mock.patch.object(modelctl, "OTA_STATUS_FILE", status):
+                return modelctl._ota_wait_ack(seq, timeout, expect)
+
+    def test_stale_rejected_entry_does_not_override_success(self):
+        """R5 架构 G1 亲跑形态：同 token 既在 rejected[] 又全对账
+        成功，终态判定先于 BUSY，必须 rc=0 不报假失败。"""
+        rc = self._wait({
+            "last_cmd_token": "tok-reused",
+            "last_result": "activated:v2", "last_error": "",
+            "current_id": "v2",
+            "last_rejected_token": "tok-reused",
+            "last_rejected_result": "busy:pending_reload:v1",
+            "rejected": [{"token": "tok-reused",
+                          "result": "busy:pending_reload:v1"}],
+        }, "tok-reused", "activated:v2")
+        self.assertEqual(rc, 0)
+
+    def test_stale_rejected_entry_does_not_override_failure(self):
+        """R5: 本 token 终态失败同样先于陈旧 BUSY 条目，立即 rc=1
+        且不误报 BUSY（失败原因以终态为准）。"""
+        rc = self._wait({
+            "last_cmd_token": "tok-reused",
+            "last_result": "failed", "last_error": "sha mismatch",
+            "current_id": "v1",
+            "rejected": [{"token": "tok-reused",
+                          "result": "busy:pending_reload:v1"}],
+        }, "tok-reused", "activated:v2")
+        self.assertEqual(rc, 1)
+
+    def test_busy_rejection_still_immediate_while_pending(self):
+        """R5 回归：pending 期间被拒（last_cmd_token 是在途命令）
+        仍立即 BUSY rc=1，不等超时。"""
+        import time as _time
+        start = _time.time()
+        rc = self._wait({
+            "last_cmd_token": "tok-first",
+            "last_result": "pending_reload:v1", "last_error": "",
+            "rejected": [{"token": "tok-second",
+                          "result": "busy:pending_reload:v1"}],
+        }, "tok-second", "activated:v2", timeout=5.0)
+        self.assertEqual(rc, 1)
+        self.assertLess(_time.time() - start, 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,7 @@
 #include "clock_service.h"
 #include <cjson/cJSON.h>
 #include <memory>
+#include <atomic>
 #include <fstream>
 
 #include <stdlib.h>
@@ -102,8 +103,10 @@ struct InferenceContext {
     char    model_path[256]{};
     int     control_mode{CTRL_MODE_SHADOW};  /* enum CtrlMode */
 
-    /* OTA 热重载: model_ota/active 收到 "reload" 信号时置 1 */
-    volatile int reload_flag{0};
+    /* OTA 热重载: model_ota/active 收到 "reload" 信号时置 1。
+     * atomic（⑯ R5）：execute 锁外读、回调锁内置位、init 清零，
+     * volatile 在弱内存序/TSan 面不成立。pending_* 仍 model_mutex。 */
+    std::atomic<int> reload_flag{0};
     /* 待确认 reload 的 id/sha（model_mutex 保护）：重载后回发
      * model_ota/reload_ack，model_ota 对账才报 activated（⑯ R2） */
     char pending_reload_id[64]{};
@@ -385,7 +388,8 @@ static void on_model_ota_active(const Message* msg, void* user_data) {
              * reload_flag 置位同一临界区——旧实现 flag 锁外置位，
              * 并发回调可双双判不忙、后者覆盖前者、第一条永不回
              * ack（⑯ R4 G2）。同 id+sha+nonce 重发幂等放行。 */
-            int busy = g.reload_flag && g.pending_reload_id[0] &&
+            int busy = g.reload_flag.load(std::memory_order_acquire) &&
+                g.pending_reload_id[0] &&
                 !(strcmp(new_id, g.pending_reload_id) == 0 &&
                   strcmp(new_sha, g.pending_reload_sha256) == 0 &&
                   strcmp(new_nonce, g.pending_reload_nonce) == 0);
@@ -403,7 +407,7 @@ static void on_model_ota_active(const Message* msg, void* user_data) {
                 strncpy(g.pending_reload_nonce, new_nonce,
                         sizeof(g.pending_reload_nonce) - 1);
                 g.pending_reload_nonce[sizeof(g.pending_reload_nonce) - 1] = '\0';
-                g.reload_flag = 1;  /* 锁内置位，与 BUSY 判定原子 */
+                g.reload_flag.store(1, std::memory_order_release);  /* 锁内置位 */
             }
             int reload_count_snap = g.reload_count;
             pthread_mutex_unlock(&g.model_mutex);
@@ -1142,14 +1146,19 @@ protected:
             co_await sleep_us(period_us_);
             if (should_stop()) break;
 
-            /* OTA 热重载: 检测 model_ota_node 发来的 reload 信号 */
-            if (g.reload_flag) {
+            /* OTA 热重载（⑯ R5 移出临界区）：锁内只快照 pending 并
+             * 清槽，sha 计算与模型加载在锁外做（旧实现持 model_mutex
+             * 做哈希+加载，回调 BUSY ack 被重载时长阻塞无界）。锁外
+             * 加载期间新信号可入 pending 单槽、下一周期消费；本轮
+             * 内容以加载前后双 sha 对账绑定 ack_sha，文件被下一轮
+             * 激活替换则 sha_after 不符、丢弃临时模型不冒充确认。
+             * 交换模型仍锁内（与回调 pending 判定互斥；推理同协程线程）。 */
+            if (g.reload_flag.load(std::memory_order_acquire)) {
+                char ack_id[64], ack_sha[65], ack_nonce[64];
+                char model_path_snap[256];
+                bool use_cortex_snap;
                 pthread_mutex_lock(&g.model_mutex);
-                g.reload_flag = 0;  /* 锁内清：回调 BUSY 判定与拷贝原子 */
-
-                char ack_id[64];
-                char ack_sha[65];
-                char ack_nonce[64];
+                g.reload_flag.store(0, std::memory_order_release);
                 strncpy(ack_id, g.pending_reload_id, sizeof(ack_id) - 1);
                 ack_id[sizeof(ack_id) - 1] = '\0';
                 strncpy(ack_sha, g.pending_reload_sha256, sizeof(ack_sha) - 1);
@@ -1157,77 +1166,121 @@ protected:
                 strncpy(ack_nonce, g.pending_reload_nonce,
                         sizeof(ack_nonce) - 1);
                 ack_nonce[sizeof(ack_nonce) - 1] = '\0';
+                strncpy(model_path_snap, g.model_path,
+                        sizeof(model_path_snap) - 1);
+                model_path_snap[sizeof(model_path_snap) - 1] = '\0';
+                use_cortex_snap = g.use_cortex;
                 g.pending_reload_id[0] = '\0';
                 g.pending_reload_sha256[0] = '\0';
                 g.pending_reload_nonce[0] = '\0';
+                pthread_mutex_unlock(&g.model_mutex);
+
                 bool ack_ok = false;
                 const char* ack_reason = "load_failed";
+                int ack_reload_count = 0;
                 /* 内容对账：信号带 sha 时，model_path 当前文件必须就是
                  * 激活的那份，否则不重载（防 runtime 被换后误报确认）。 */
                 char file_sha[65] = {0};
                 bool sha_mismatch = ack_sha[0] &&
-                    (ota_sha256_file(g.model_path, file_sha) != 0 ||
+                    (ota_sha256_file(model_path_snap, file_sha) != 0 ||
                      strcmp(file_sha, ack_sha) != 0);
                 if (sha_mismatch) {
                     ack_reason = "sha_mismatch";
                     LOG_WARN("inference",
                              "OTA reload rejected: %s sha256 != signal sha256",
-                             g.model_path);
-                } else if (g.use_cortex) {
+                             model_path_snap);
+                } else if (use_cortex_snap) {
                     /* cortex 拓扑编译期内固化（bin → C11 头），无运行时文件可热载 */
                     ack_reason = "cortex_ignored";
                     LOG_INFO("inference", "OTA reload ignored: cortex topology is compile-time fixed");
-                } else if (path_has_suffix(g.model_path, ".onnx")) {
+                } else if (path_has_suffix(model_path_snap, ".onnx")) {
                     OnnxBackend nb{};
-                    if (onnx_backend_load(&nb, g.model_path) == 0 &&
+                    if (onnx_backend_load(&nb, model_path_snap) == 0 &&
                         dims_supported(nb.in_dim, nb.out_dim)) {
-                        onnx_backend_free(&g.onnx);
-                        g.onnx = nb;
-                        g.use_onnx = true;
-                        g.reload_count++;
-                        /* 重载可能跨越维度边界（16↔115）：frame_dim 只 init 时设过
-                         * 一次，不重算会让 build_frame 按旧列数写缓冲、新模型读满
-                         * 23 列 → 场景上下文维度恒 0/陈旧。同时重置时序窗口，避免
-                         * 新旧维度帧混在 5×23 缓冲里。 */
-                        g.frame_dim = (g.onnx.in_dim == 23 || g.onnx.in_dim == 115)
-                                      ? V3_DIM : V2_DIM;
-                        g.frame_head = 0;
-                        g.frame_count = 0;
-                        ack_ok = true;
-                        ack_reason = "ok";
-                        LOG_INFO("inference", "OTA hot-reload #%d ONNX from %s (in=%d out=%d)",
-                                 g.reload_count, g.model_path, g.onnx.in_dim, g.onnx.out_dim);
+                        /* 加载后复算 sha：锁外窗口文件被替换则丢弃。 */
+                        char sha_after[65] = {0};
+                        if (ack_sha[0] &&
+                            (ota_sha256_file(model_path_snap, sha_after) != 0 ||
+                             strcmp(sha_after, ack_sha) != 0)) {
+                            ack_reason = "sha_mismatch";
+                            onnx_backend_free(&nb);
+                            LOG_WARN("inference",
+                                     "OTA reload discarded: %s changed during load",
+                                     model_path_snap);
+                        } else {
+                            pthread_mutex_lock(&g.model_mutex);
+                            onnx_backend_free(&g.onnx);
+                            g.onnx = nb;
+                            g.use_onnx = true;
+                            g.reload_count++;
+                            ack_reload_count = g.reload_count;
+                            /* 重载可能跨越维度边界（16↔115）：frame_dim 只
+                             * init 时设过一次，不重算会让 build_frame 按旧
+                             * 列数写缓冲、新模型读满 23 列。同时重置时序
+                             * 窗口，避免新旧维度帧混在 5×23 缓冲里。 */
+                            g.frame_dim = (g.onnx.in_dim == 23 ||
+                                           g.onnx.in_dim == 115)
+                                          ? V3_DIM : V2_DIM;
+                            g.frame_head = 0;
+                            g.frame_count = 0;
+                            pthread_mutex_unlock(&g.model_mutex);
+                            ack_ok = true;
+                            ack_reason = "ok";
+                            LOG_INFO("inference", "OTA hot-reload #%d ONNX from %s (in=%d out=%d)",
+                                     ack_reload_count, model_path_snap,
+                                     nb.in_dim, nb.out_dim);
+                        }
                     } else {
                         onnx_backend_free(&nb);
-                        LOG_WARN("inference", "OTA ONNX hot-reload failed/维度错: %s", g.model_path);
+                        LOG_WARN("inference", "OTA ONNX hot-reload failed/维度错: %s", model_path_snap);
                     }
                 } else {
                     TinyMLP new_model;
-                    if (tiny_mlp_load(&new_model, g.model_path) == 0) {
+                    if (tiny_mlp_load(&new_model, model_path_snap) == 0) {
                         if (!dims_supported(new_model.in_dim, new_model.out_dim)) {
                             ack_reason = "dims_unsupported";
                             LOG_WARN("inference", "OTA hot-reload 维度不支持: in=%d out=%d (%s)",
-                                     new_model.in_dim, new_model.out_dim, g.model_path);
+                                     new_model.in_dim, new_model.out_dim, model_path_snap);
                         } else {
-                            g.model = new_model;
-                            g.use_onnx = false;
-                            g.reload_count++;
-                            /* 同上：重载跨维度边界时重算 frame_dim + 重置时序窗口 */
-                            g.frame_dim = (g.model.in_dim == 23 || g.model.in_dim == 115) ? V3_DIM : V2_DIM;
-                            g.frame_head = 0;
-                            g.frame_count = 0;
-                            ack_ok = true;
-                            ack_reason = "ok";
-                            LOG_INFO("inference", "OTA hot-reload #%d from %s (in=%d hid=%d out=%d)",
-                                     g.reload_count, g.model_path,
-                                     g.model.in_dim, g.model.hid_dim, g.model.out_dim);
+                            char sha_after[65] = {0};
+                            if (ack_sha[0] &&
+                                (ota_sha256_file(model_path_snap, sha_after) != 0 ||
+                                 strcmp(sha_after, ack_sha) != 0)) {
+                                ack_reason = "sha_mismatch";
+                                LOG_WARN("inference",
+                                         "OTA reload discarded: %s changed during load",
+                                         model_path_snap);
+                            } else {
+                                pthread_mutex_lock(&g.model_mutex);
+                                g.model = new_model;
+                                g.use_onnx = false;
+                                g.reload_count++;
+                                ack_reload_count = g.reload_count;
+                                /* 同上：重载跨维度边界时重算 frame_dim +
+                                 * 重置时序窗口 */
+                                g.frame_dim = (g.model.in_dim == 23 ||
+                                               g.model.in_dim == 115)
+                                              ? V3_DIM : V2_DIM;
+                                g.frame_head = 0;
+                                g.frame_count = 0;
+                                pthread_mutex_unlock(&g.model_mutex);
+                                ack_ok = true;
+                                ack_reason = "ok";
+                                LOG_INFO("inference", "OTA hot-reload #%d from %s (in=%d hid=%d out=%d)",
+                                         ack_reload_count, model_path_snap,
+                                         new_model.in_dim, new_model.hid_dim,
+                                         new_model.out_dim);
+                            }
                         }
                     } else {
-                        LOG_WARN("inference", "OTA hot-reload failed: %s", g.model_path);
+                        LOG_WARN("inference", "OTA hot-reload failed: %s", model_path_snap);
                     }
                 }
-                int ack_reload_count = g.reload_count;
-                pthread_mutex_unlock(&g.model_mutex);
+                if (!ack_ok) {
+                    pthread_mutex_lock(&g.model_mutex);
+                    ack_reload_count = g.reload_count;
+                    pthread_mutex_unlock(&g.model_mutex);
+                }
                 publish_reload_ack(transport_, ack_id, ack_sha, ack_nonce,
                                    ack_ok, ack_reason, ack_reload_count);
             }
@@ -1524,7 +1577,12 @@ static int inference_init(MessageBus* bus, Transport* transport,
     g.scheduler   = scheduler;
     g.control_mode = CTRL_MODE_SHADOW;  /* 默认安全模式 */
 
-    g.reload_flag = 0;
+    /* init 清 flag 与 pending 残留（⑯ R5）：旧实现只清 flag，
+     * pending id/sha/nonce 残留可让首条信号误判 BUSY/幂等。 */
+    g.reload_flag.store(0, std::memory_order_release);
+    g.pending_reload_id[0] = '\0';
+    g.pending_reload_sha256[0] = '\0';
+    g.pending_reload_nonce[0] = '\0';
 
     g.ego_x = g.ego_y = g.ego_v = g.ego_heading = g.ego_yaw_rate = 0.0;
     g.has_fusion = 0;

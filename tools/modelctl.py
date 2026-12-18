@@ -861,7 +861,8 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
     ——后两者语义为「已提交未确认」：registry/runtime 已是新模型、
     inference 未证换模型，rc=1 不是「没变更」（⑯ R3 定案）。
     pending 期间被 BUSY 拒绝的命令按 rejected[] 环形表（回退
-    last_rejected_token 单槽）立即 rc=1。
+    last_rejected_token 单槽）立即 rc=1；但本 token 终态（成功
+    全对账/失败）判定先于 BUSY，陈旧拒绝条目不压当前裁决（R5）。
     节点报错/超时返回 1，不假成功。"""
     deadline = time.time() + timeout_s
     last_seen = None
@@ -872,9 +873,66 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
             status = None
         if isinstance(status, dict):
             last_seen = status
+            # 终态判定先于 BUSY（⑯ R5）：环形表记的是拒绝历史，
+            # 同 token 先被拒、后被接受并全对账成功（旧数字 seq
+            # 客户端复用 token）时，成功是当前裁决、陈旧拒绝条目
+            # 不得压过它报假失败（R4 架构 G1 亲跑实锤）。节点侧
+            # 接受命令时亦清除同 token 旧条目，双保险。
+            token = status.get("last_cmd_token")
+            if token is None:  # 旧节点回退数字 seq 字符串比对
+                token = status.get("last_cmd_seq")
+            if str(token) == str(seq):
+                result = str(status.get("last_result", ""))
+                # pending 期间不判终态，落到下方 BUSY 判定：同 token
+                # 与在途命令相同而被拒时，拒绝条目是唯一证据，跳过
+                # 会借在途命令的 ack 假成功。节点 R5 接受时清除同
+                # token 旧条目，distinct token 在途不会误判。
+                if not result.startswith("pending"):
+                    expect_id = expect_prefix.split(":", 1)[1] \
+                        if ":" in expect_prefix else ""
+                    if expect_id:
+                        result_ok = result == expect_prefix
+                        # ab_test:on/off 的后缀不是版本 id，不查 current_id
+                        id_ok = (expect_prefix.startswith("ab_test:")
+                                 or status.get("current_id") == expect_id)
+                    else:
+                        # rollback: —— result 须 rollback:<id> 且 current 对账
+                        suffix = result[len(expect_prefix):] \
+                            if result.startswith(expect_prefix) else ""
+                        result_ok = bool(suffix)
+                        id_ok = bool(suffix) and \
+                            status.get("current_id") == suffix
+                    if (result_ok and id_ok
+                            and not status.get("last_error")
+                            and (expect_sha256 is None
+                                 or status.get("current_sha256")
+                                 == expect_sha256)):
+                        print(f"OTA ack ok: {result} "
+                              f"current={status.get('current_id')} "
+                              f"reload_count={status.get('reload_count')}")
+                        return 0
+                    print(f"error: OTA command failed: "
+                          f"last_result={result!r} "
+                          f"last_error={status.get('last_error')!r} "
+                          f"current_id={status.get('current_id')!r} "
+                          f"current_sha256={status.get('current_sha256')!r}",
+                          file=sys.stderr)
+                    if result.startswith(("reload_failed:",
+                                          "reload_unconfirmed:")):
+                        print("note: activation COMMITTED but inference "
+                              "unconfirmed — registry/runtime already hold "
+                              "the new model, inference may still run the "
+                              "previous one, node health is degraded. "
+                              "Retry push/rollback to re-confirm, or "
+                              "restart inference on runtime. rc=1 does "
+                              "NOT mean 'nothing changed'.",
+                              file=sys.stderr)
+                    return 1
             # BUSY 拒绝查环形表 rejected[]（⑯ R4）：单槽
             # last_rejected_* 会被第二条拒绝覆盖，第一条错过立即
-            # 拒绝。旧节点无 rejected[] 时回退单槽字段。
+            # 拒绝。旧节点无 rejected[] 时回退单槽字段。容量 32
+            # （R5）：同一 pending 窗口超过 32 条拒绝时最旧被覆盖，
+            # 该调用方退化为等满超时 rc=1（假失败非假成功）。
             busy_result = None
             if str(status.get("last_rejected_token", "")) == str(seq):
                 busy_result = status.get("last_rejected_result") or "busy"
@@ -892,59 +950,11 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
                       f"(another activation awaiting inference ack; "
                       f"retry after it confirms)", file=sys.stderr)
                 return 1
-            token = status.get("last_cmd_token")
-            if token is None:  # 旧节点回退数字 seq 字符串比对
-                token = str(status.get("last_cmd_seq", ""))
-            if str(token) == str(seq):
-                result = str(status.get("last_result", ""))
-                if result.startswith("pending"):
-                    time.sleep(0.1)
-                    continue
-                expect_id = expect_prefix.split(":", 1)[1] \
-                    if ":" in expect_prefix else ""
-                if expect_id:
-                    result_ok = result == expect_prefix
-                    # ab_test:on/off 的后缀不是版本 id，不查 current_id
-                    id_ok = (expect_prefix.startswith("ab_test:")
-                             or status.get("current_id") == expect_id)
-                else:
-                    # rollback: —— result 须 rollback:<id> 且 current 对账
-                    suffix = result[len(expect_prefix):] \
-                        if result.startswith(expect_prefix) else ""
-                    result_ok = bool(suffix)
-                    id_ok = bool(suffix) and \
-                        status.get("current_id") == suffix
-                if (result_ok and id_ok
-                        and not status.get("last_error")
-                        and (expect_sha256 is None
-                             or status.get("current_sha256") == expect_sha256)):
-                    print(f"OTA ack ok: {result} "
-                          f"current={status.get('current_id')} "
-                          f"reload_count={status.get('reload_count')}")
-                    return 0
-                print(f"error: OTA command failed: "
-                      f"last_result={result!r} "
-                      f"last_error={status.get('last_error')!r} "
-                      f"current_id={status.get('current_id')!r} "
-                      f"current_sha256={status.get('current_sha256')!r}",
-                      file=sys.stderr)
-                if result.startswith(("reload_failed:",
-                                      "reload_unconfirmed:")):
-                    print("note: activation COMMITTED but inference "
-                          "unconfirmed — registry/runtime already hold "
-                          "the new model, inference may still run the "
-                          "previous one, node health is degraded. "
-                          "Retry push/rollback to re-confirm, or "
-                          "restart inference on runtime. rc=1 does "
-                          "NOT mean 'nothing changed'.",
-                          file=sys.stderr)
-                return 1
         time.sleep(0.1)
     print(f"error: OTA ack timeout after {timeout_s:.0f}s (seq={seq}); "
           f"model_ota_node may not be running or rejected the command. "
           f"last status: {last_seen}", file=sys.stderr)
     return 1
-
 
 def _ota_dispatch(payload: dict, args: argparse.Namespace,
                   expect_prefix: str,

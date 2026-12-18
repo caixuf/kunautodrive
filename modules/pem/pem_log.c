@@ -235,6 +235,14 @@ static int fail_stream(PemLog* log) {
 
 static int rotate_if_needed(PemLog* log, uint64_t now_us) {
     if (!log->file) return open_segment(log, now_us);
+    /* Eager segment from pem_log_open has opened_us==0: adopt the first
+     * writer's monotonic clock instead of rotating immediately (caller
+     * clocks may be sim time, unrelated to wall/monotonic host time). */
+    if (log->opened_us == 0) {
+        log->opened_us = now_us;
+        log->last_flush_us = now_us;
+        return 0;
+    }
     bool by_time = log->rotate_us > 0 && now_us - log->opened_us >= log->rotate_us;
     bool by_size = log->rotate_bytes > 0 && log->bytes_written >= log->rotate_bytes;
     if (!by_time && !by_size) return 0;
@@ -250,6 +258,13 @@ int pem_log_open(PemLog* log, const char* path, uint64_t rotate_sec,
                  uint64_t rotate_bytes, uint32_t max_segments,
                  uint64_t max_total_bytes) {
     if (!log || !path || !path[0]) return -1;
+    /* Reject instead of truncating: a truncated base path silently
+     * writes a different stream than configured (⑯ R5). Segment names
+     * append "_YYYYMMDD_HHMMSS_NNN.pem" (21 chars) to base_path. */
+    if (strlen(path) >= sizeof(log->base_path) ||
+        strlen(path) + 21 >= sizeof(log->current_path))
+        return -1;
+    if (rotate_sec > UINT64_MAX / 1000000ULL) return -1;
     memset(log, 0, sizeof(*log));
     if (pem_mutex_init(log) != 0) return -1;
     log->mutex_initialized = true;
@@ -258,6 +273,14 @@ int pem_log_open(PemLog* log, const char* path, uint64_t rotate_sec,
     log->rotate_bytes = rotate_bytes;
     log->max_segments = max_segments;
     log->max_total_bytes = max_total_bytes;
+    /* Eager first segment (⑯ R5, audit H5): path unwritable or parent
+     * missing fails open/init/health now, not at first drain after
+     * init already reported success. opened_us stays 0 until first
+     * write adopts the caller clock (see rotate_if_needed). */
+    if (open_segment(log, 0) != 0) {
+        pem_mutex_destroy(log);
+        return -1;
+    }
     return 0;
 }
 
@@ -265,6 +288,10 @@ int pem_log_write(PemLog* log, uint16_t type, uint16_t flags,
                   uint64_t monotonic_us, uint64_t realtime_us,
                   const char* name, const double values[8], bool critical) {
     if (!log || !log->mutex_initialized || !name || !values) return -1;
+    /* Overlong names reject, never truncate-collide two streams into
+     * one record name (⑯ R5). */
+    if (strnlen(name, PEM_RECORD_NAME_SIZE) >= PEM_RECORD_NAME_SIZE)
+        return -1;
     pem_mutex_lock(log);
     int rc = -1;
     if (rotate_if_needed(log, monotonic_us) != 0) goto done;
@@ -277,7 +304,10 @@ int pem_log_write(PemLog* log, uint16_t type, uint16_t flags,
     put_u64_le(record + PEM_RECORD_MONOTONIC_OFFSET, monotonic_us);
     put_u64_le(record + PEM_RECORD_REALTIME_OFFSET, realtime_us);
     put_u32_le(record + PEM_RECORD_SEQUENCE_OFFSET, log->record_sequence++);
-    put_u16_le(record + PEM_RECORD_FLAGS_OFFSET, flags);
+    /* critical 落盘到 flags bit0（⑯ R5）：pem_dump 以 flags&1 读
+     * critical，旧 writer 只 fsync 不落标记，事故分析读数误导。 */
+    put_u16_le(record + PEM_RECORD_FLAGS_OFFSET,
+               (uint16_t)(flags | (critical ? 1u : 0u)));
     size_t name_len = strnlen(name, PEM_RECORD_NAME_SIZE - 1);
     memcpy(record + PEM_RECORD_NAME_OFFSET, name, name_len);
     for (size_t i = 0; i < PEM_RECORD_VALUE_COUNT; i++) {
@@ -308,15 +338,19 @@ done:
     return rc;
 }
 
-void pem_log_close(PemLog* log) {
-    if (!log || !log->mutex_initialized) return;
+int pem_log_close(PemLog* log) {
+    if (!log || !log->mutex_initialized) return -1;
+    int rc = 0;
     pem_mutex_lock(log);
     if (log->file) {
-        fflush(log->file);
-        PEM_FSYNC(PEM_FILENO(log->file));
-        fclose(log->file);
+        /* Errors are reported, not swallowed (⑯ R5): a failed final
+         * flush/fsync/close means tail records may not be durable. */
+        if (fflush(log->file) != 0) rc = -1;
+        if (PEM_FSYNC(PEM_FILENO(log->file)) != 0) rc = -1;
+        if (fclose(log->file) != 0) rc = -1;
         log->file = NULL;
     }
     pem_mutex_unlock(log);
     pem_mutex_destroy(log);
+    return rc;
 }

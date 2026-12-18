@@ -72,13 +72,18 @@ typedef struct {
 extern "C" {
 #endif
 
+/* Eagerly creates the first segment (⑯ R5): an unwritable/nonexistent
+ * directory fails here, not at first write after init reported success.
+ * Overlong paths are rejected, never truncated to a different stream. */
 int pem_log_open(PemLog* log, const char* path, uint64_t rotate_sec,
                  uint64_t rotate_bytes, uint32_t max_segments,
                  uint64_t max_total_bytes);
 int pem_log_write(PemLog* log, uint16_t type, uint16_t flags,
                   uint64_t monotonic_us, uint64_t realtime_us,
                   const char* name, const double values[8], bool critical);
-void pem_log_close(PemLog* log);
+/* Flush+fsync+close; returns 0 only if all three succeeded (⑯ R5:
+ * close errors were silently ignored, last records could vanish). */
+int pem_log_close(PemLog* log);
 
 #ifdef __cplusplus
 }

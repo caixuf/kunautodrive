@@ -188,6 +188,35 @@ int main(void) {
     pem_runtime_get_stats(&runtime, &stats);
     CHECK(stats.cached_metrics == PEM_RUNTIME_METRIC_CAPACITY);
     CHECK(stats.dropped_metrics == 1);
+
+    /* R5: dirty metric overwritten before drain is counted, and a
+     * critical undrained value overwritten by non-critical keeps
+     * critical (drain still fsyncs). */
+    pem_runtime_destroy(&runtime);
+    CHECK(pem_runtime_init(&runtime) == PEM_RUNTIME_OK);
+    CHECK(pem_runtime_update_metric(&runtime, PEM_RECORD_EVENT, 0, 10, 20,
+                                    "crit_metric", first, true) ==
+          PEM_RUNTIME_OK);
+    CHECK(pem_runtime_update_metric(&runtime, PEM_RECORD_EVENT, 0, 11, 21,
+                                    "crit_metric", first, false) ==
+          PEM_RUNTIME_OK);
+    pem_runtime_get_stats(&runtime, &stats);
+    CHECK(stats.overwritten_metrics == 1);
+    PemRuntimeRecord got;
+    CHECK(pem_runtime_get_metric(&runtime, PEM_RECORD_EVENT,
+                                 "crit_metric", &got) == PEM_RUNTIME_OK);
+    CHECK(got.critical);
+    sink.count = 0;
+    CHECK(pem_runtime_drain(&runtime, collect_record, &sink, 4) == 1);
+    /* After drain, a fresh update is not an overwrite. */
+    CHECK(pem_runtime_update_metric(&runtime, PEM_RECORD_EVENT, 0, 12, 22,
+                                    "crit_metric", first, false) ==
+          PEM_RUNTIME_OK);
+    pem_runtime_get_stats(&runtime, &stats);
+    CHECK(stats.overwritten_metrics == 1);
+    pem_runtime_destroy(&runtime);
+    CHECK(pem_runtime_init(&runtime) == PEM_RUNTIME_OK);
+
     puts("PEM runtime bounded cache/queue PASS");
     pem_runtime_destroy(&runtime);
     return 0;

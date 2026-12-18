@@ -82,6 +82,8 @@ struct Collector {
     double driving_speed_mps = kDefaultDrivingSpeedMps;
     uint64_t reported_dropped_events = 0;
     uint64_t reported_dropped_inputs = 0;
+    uint64_t reported_dropped_metrics = 0;
+    uint64_t reported_overwritten_metrics = 0;
     bool opened = false;
     bool drain_failed = false;  /* drain 失败 health 降级，不只打日志 */
     bool pem_path_is_default_temp = false;
@@ -458,6 +460,28 @@ private:
                 g.reported_dropped_inputs = dropped_inputs;
             }
         }
+        /* dropped_metrics / overwritten_metrics 上报（⑯ R5）：旧实现
+         * 只上报 dropped inputs/events，metric 池满丢弃与未 drain
+         * 覆盖在落盘记录里无痕。 */
+        if (stats.dropped_metrics > g.reported_dropped_metrics ||
+            stats.overwritten_metrics > g.reported_overwritten_metrics) {
+            const double dropped[PEM_RECORD_VALUE_COUNT] = {
+                (double)(stats.dropped_metrics -
+                         g.reported_dropped_metrics),
+                (double)stats.dropped_metrics,
+                (double)(stats.overwritten_metrics -
+                         g.reported_overwritten_metrics),
+                (double)stats.overwritten_metrics,
+                0.0, 0.0, 0.0, 0.0,
+            };
+            if (pem_runtime_emit_event(&g.runtime, PEM_RECORD_EVENT, 1u,
+                                       now_us, realtime_us,
+                                       "collector_metric_overflow",
+                                       dropped, true) == PEM_RUNTIME_OK) {
+                g.reported_dropped_metrics = stats.dropped_metrics;
+                g.reported_overwritten_metrics = stats.overwritten_metrics;
+            }
+        }
         if (stats.dropped_events > g.reported_dropped_events) {
             const double dropped[PEM_RECORD_VALUE_COUNT] = {
                 (double)(stats.dropped_events - g.reported_dropped_events),
@@ -500,6 +524,8 @@ static int pem_collector_init(MessageBus* bus, Transport* transport,
     g.driving_speed_mps = kDefaultDrivingSpeedMps;
     g.reported_dropped_events = 0;
     g.reported_dropped_inputs = 0;
+    g.reported_dropped_metrics = 0;
+    g.reported_overwritten_metrics = 0;
     uint64_t rotate_sec = 300;
     uint64_t rotate_bytes = 100ULL * 1024 * 1024;
     uint32_t retain_segments = 96;
@@ -619,7 +645,10 @@ static void pem_collector_cleanup() {
                       "final PEM drain failed at cleanup; queued records lost");
         else
             LOG_INFO("pem_collector", "final PEM drain wrote %d records", drained);
-        pem_log_close(&g.log);
+        if (pem_log_close(&g.log) != 0)
+            LOG_ERROR("pem_collector",
+                      "PEM log close failed at cleanup; tail records "
+                      "may not be durable");
         g.opened = false;
     }
     pem_runtime_destroy(&g.runtime);
