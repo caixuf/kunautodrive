@@ -180,10 +180,15 @@ jobs:
       - name: Enforce libeigen3-dev in every CMake-configure job
         run: python3 ci/gates/ci_eigen_check.py
 
-  # ── build-deps negative gate (⑰ R2) ──────────────────────
+  # ── build-deps negative gate (⑰ R2/R4) ───────────────────
   # 构建依赖契约负例：flowcoro 无候选/显式写错/主插件来源偏斜、
-  # Lanelet2 显式 fetch 失败，都必须 configure 期明确失败，
-  # 不许静默空 include / 静默偏斜 / 静默降级。假根目录里跑，秒级。
+  # 内容变更（含 dirty 只改头文件、ignored 新增头文件）、记录缺失/
+  # 旧格式、Lanelet2 主插件不一致、strict pin 不符，都必须 configure
+  # 期明确失败，不许静默空 include / 静默偏斜 / 静默降级。假根目录
+  # 里跑，秒级。本 gate 同时静态断言：本文件与 build.sh 不许出现依赖
+  # 未校验放行口，且每个主/插件 configure 都带 -DKUN_STRICT_DEPS=ON
+  # （CI 干净环境无同级检出，flowcoro 走 FetchContent 锁定 rev，
+  # strict 应直接过；过不了说明依赖被顶替，必须红）。
   build-deps-negative-gate:
     runs-on: ubuntu-24.04
     steps:
@@ -296,7 +301,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libcjson-dev libeigen3-dev python3 libsqlite3-dev
       - name: Configure (Release)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKUN_STRICT_DEPS=ON
       - name: Build
         run: cmake --build build -j$(nproc)
       - name: Test (C++ Suites)
@@ -312,7 +317,7 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libcjson-dev libeigen3-dev python3 libsqlite3-dev
       - name: Configure (ASAN)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DKUN_STRICT_DEPS=ON -DENABLE_ASAN=ON
       - name: Build
         run: cmake --build build -j$(nproc)
       - name: Test
@@ -356,7 +361,7 @@ jobs:
       - name: Configure (mingw-w64 cross)
         run: |
           cmake -S . -B build-mingw -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -DKUN_STRICT_DEPS=ON \
             -DCMAKE_BUILD_TYPE=Release
       - name: Build (mingw-gate targets only)
         # 只构建门禁校验的三个 Windows 二进制。全量构建会连带编译 kun_quant,
@@ -385,12 +390,12 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libcjson-dev python3 libeigen3-dev
       - name: Configure (Release)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKUN_STRICT_DEPS=ON
       - name: Build framework
         run: cmake --build build -j$(nproc)
       - name: Build node plugins
         run: |
-          cmake -B build/modules/adas_nodes -S modules/adas_nodes -DFLOWENGINE_BUILD="$PWD/build"
+          cmake -B build/modules/adas_nodes -S modules/adas_nodes -DFLOWENGINE_BUILD="$PWD/build" -DKUN_STRICT_DEPS=ON
           cmake --build build/modules/adas_nodes -j$(nproc)
       - name: Plugin symbol gate (未解析的项目符号会让 launcher dlopen 失败)
         # 2026-09-21 实战：新模块 .c 漏加进节点 CMake 目标时链接器不报错，直到
@@ -452,12 +457,12 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libcjson-dev python3 libeigen3-dev
       - name: Configure (Release)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKUN_STRICT_DEPS=ON
       - name: Build framework
         run: cmake --build build -j$(nproc)
       - name: Build node plugins
         run: |
-          cmake -B build/modules/adas_nodes -S modules/adas_nodes -DFLOWENGINE_BUILD="$PWD/build"
+          cmake -B build/modules/adas_nodes -S modules/adas_nodes -DFLOWENGINE_BUILD="$PWD/build" -DKUN_STRICT_DEPS=ON
           cmake --build build/modules/adas_nodes -j$(nproc)
       - name: Regression evaluator (45s city demo)
         # 显式钉住 city_procedural_world（duration_s=90，45s 达标）。demo.sh 默认已切回
@@ -505,7 +510,7 @@ jobs:
           python -m pip install --upgrade pip -q
           pip install -q -r ci/evaluators/requirements-dev.txt
       - name: Configure (Release)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKUN_STRICT_DEPS=ON
       - name: Build flowmond
         run: cmake --build build --target flowmond -j$(nproc)
       - name: Algorithm regression tests (pytest)
@@ -575,14 +580,14 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libcjson-dev python3 lcov libeigen3-dev libsqlite3-dev
       # ── Debug build + test ──
       - name: Configure (Debug)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DKUN_STRICT_DEPS=ON
       - name: Build (Debug)
         run: cmake --build build -j$(nproc)
       - name: Test (Debug)
         run: ctest --test-dir build --output-on-failure --timeout 60 -LE "benchmark|manual|stability|integration"
       # ── UBSAN build + test ──
       - name: Configure (UBSAN)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DENABLE_UBSAN=ON
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DKUN_STRICT_DEPS=ON -DENABLE_UBSAN=ON
       - name: Build (UBSAN)
         run: cmake --build build -j$(nproc)
       - name: Test (UBSAN)
@@ -590,7 +595,7 @@ jobs:
       # ── Coverage build + test + report ──
       - name: Configure (Coverage)
         # 关掉 UBSAN：option() 进了 CMake 缓存，不显式 OFF 会和 coverage 叠在同一个 build/ 上。
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DENABLE_UBSAN=OFF -DENABLE_COVERAGE=ON
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DKUN_STRICT_DEPS=ON -DENABLE_UBSAN=OFF -DENABLE_COVERAGE=ON
       - name: Build (Coverage)
         run: cmake --build build -j$(nproc)
       - name: Test (Coverage)
@@ -607,13 +612,13 @@ jobs:
       # scenario_regression 对全部场景报 no topology samples
       # （nightly 2026-10-03 .. 2026-10-16）。行为门禁必须回到未插桩的 Release。
       - name: Configure (Release for runtime gates)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_ASAN=OFF -DENABLE_TSAN=OFF -DENABLE_UBSAN=OFF -DENABLE_COVERAGE=OFF
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKUN_STRICT_DEPS=ON -DENABLE_ASAN=OFF -DENABLE_TSAN=OFF -DENABLE_UBSAN=OFF -DENABLE_COVERAGE=OFF
       - name: Build (Release for runtime gates)
         run: cmake --build build -j$(nproc)
       - name: Build node plugins
         run: |
           rm -rf build/modules/adas_nodes
-          cmake -B build/modules/adas_nodes -S modules/adas_nodes -DFLOWENGINE_BUILD="$PWD/build"
+          cmake -B build/modules/adas_nodes -S modules/adas_nodes -DFLOWENGINE_BUILD="$PWD/build" -DKUN_STRICT_DEPS=ON
           cmake --build build/modules/adas_nodes -j$(nproc)
       - name: Stress test (15s pipeline run)
         run: timeout 35 ./build/bin/flow_launcher config/pipeline.json --duration 15

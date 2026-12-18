@@ -79,11 +79,20 @@ build_project() {
     # （C++20 协程 -std=c++20 原生支持，无需 -fcoroutines）。
     local cc_arg=""
     [ "$(uname -s)" = "Linux" ] && cc_arg="-DCMAKE_C_COMPILER=gcc"
+    # 依赖契约开关转发：KUN_STRICT_DEPS=ON 环境变量同时传主构建与插件
+    # （见 build_node_plugins），只传一边会触发 strict 未传播警告/对账
+    # 不一致。FLOWENGINE_FETCH_LANELET2 同理必须两边一致，主构建先落盘
+    # enabled 记录，插件只开一边会被对账拦下。
+    local strict_arg=""
+    [ -n "${KUN_STRICT_DEPS:-}" ] && strict_arg="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
+    local lanelet_arg=""
+    [ -n "${FLOWENGINE_FETCH_LANELET2:-}" ] && \
+        lanelet_arg="-DFLOWENGINE_FETCH_LANELET2=${FLOWENGINE_FETCH_LANELET2}"
     cmake .. \
         -DCMAKE_BUILD_TYPE=$build_type \
         -DCMAKE_INSTALL_PREFIX=$INSTALL_PREFIX \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-        $cc_arg
+        $cc_arg $strict_arg $lanelet_arg
     
     if [ $? -ne 0 ]; then
         print_error "CMake配置失败"
@@ -134,6 +143,9 @@ build_node_plugins() {
     # 源码若已在主构建目录 _deps 里（FLOWENGINE_BUILD 指向处），插件 configure 会直接命中、不再联网。
     [ -n "${FLOWENGINE_FETCH_LANELET2:-}" ] && \
         cmake_args+=("-DFLOWENGINE_FETCH_LANELET2=${FLOWENGINE_FETCH_LANELET2}")
+    # strict 与主构建同口径转发（KUN_STRICT_DEPS=ON ./build.sh release）。
+    [ -n "${KUN_STRICT_DEPS:-}" ] && \
+        cmake_args+=("-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}")
     
     cmake "${cmake_args[@]}"
     if [ $? -ne 0 ]; then

@@ -230,7 +230,7 @@ endif()
 #      插件侧对应 ${FLOWENGINE_BUILD}/_deps/flowcoro-src，同一位置）
 #   4. third_party/flowcoro (vendored)
 #   5. FetchContent 从 GitHub 拉取锁定 rev（需要网络，见 KUN_FLOWCORO_PINNED_REV）
-# 选定后把 source+rev+dirty 写进 ${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt，
+# 选定后把 source+rev+dirty+content 写进 ${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt，
 # 插件 configure 时读它对账：记录缺失/来源不一致/同路径内容已变都 FATAL
 # （契约见 cmake/KunDepContract.cmake）。
 # =============================================================================
@@ -268,20 +268,18 @@ if(KUN_FLOWCORO_SOURCE_DIR)
 else()
     # 缓存路径必须锚定 CMAKE_BINARY_DIR：写死源码树下 build/_deps 会让非 build 命名的
     # 构建目录寄生旧构建的依赖，且插件子项目在新构建目录里找不到 flowcoro 头文件。
-    set(_FLOWCORO_CANDIDATES
-        "${CMAKE_CURRENT_SOURCE_DIR}/../flowcoro"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../flowcoro-main"
-        "${CMAKE_BINARY_DIR}/_deps/flowcoro-src"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flowcoro"
-    )
+    # 候选链单源在 KunDepContract.cmake（主/插件共用同一函数），
+    # 缓存锚定 CMAKE_BINARY_DIR，插件侧对应 FLOWENGINE_BUILD 同一位置。
+    kun_dep_flowcoro_candidates(_FLOWCORO_CANDIDATES
+        "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
     set(_FLOWCORO_ORIGIN "auto-detect")
 endif()
 set(_FLOWCORO_FOUND_LOCAL FALSE)
 foreach(_cand IN LISTS _FLOWCORO_CANDIDATES)
     # 头文件 + CMakeLists 双查：只有头文件的残缺目录（如半截 clone/vendor）
     # 不能冒充完整检出，否则 add_subdirectory 阶段才爆更难懂的错。
-    if(EXISTS "${_cand}/include/flowcoro/rt_executor.h"
-       AND EXISTS "${_cand}/CMakeLists.txt")
+    kun_dep_flowcoro_tree_ok("${_cand}" _cand_ok)
+    if(_cand_ok)
         add_subdirectory("${_cand}" "${CMAKE_BINARY_DIR}/_deps/flowcoro-build")
         set(flowcoro_SOURCE_DIR "${_cand}")
         set(_FLOWCORO_FOUND_LOCAL TRUE)
@@ -317,13 +315,13 @@ endif()
 # 偏斜不许静默。pin 不符 WARNING 明示未用锁定版，KUN_STRICT_DEPS=ON 时
 # FATAL（见 cmake/KunDepContract.cmake）。
 get_filename_component(_FLOWCORO_REAL "${flowcoro_SOURCE_DIR}" REALPATH)
-kun_dep_git_state("${_FLOWCORO_REAL}" _FLOWCORO_REV _FLOWCORO_DIRTY)
+kun_dep_git_state("${_FLOWCORO_REAL}" _FLOWCORO_REV _FLOWCORO_DIRTY _FLOWCORO_CONTENT)
 message(STATUS "flowcoro source: ${_FLOWCORO_REAL} [${_FLOWCORO_ORIGIN}] rev=${_FLOWCORO_REV} dirty=${_FLOWCORO_DIRTY} pinned=${KUN_FLOWCORO_PINNED_REV}")
 kun_dep_check_pin("flowcoro" "${_FLOWCORO_REAL}" "${_FLOWCORO_REV}"
     "${_FLOWCORO_DIRTY}" "${KUN_FLOWCORO_PINNED_REV}" "${CMAKE_BINARY_DIR}/_deps")
 kun_dep_write_record("${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt"
     "${_FLOWCORO_REAL}" "${_FLOWCORO_REV}" "${_FLOWCORO_DIRTY}"
-    "${KUN_FLOWCORO_PINNED_REV}" "${_FLOWCORO_ORIGIN}")
+    "${_FLOWCORO_CONTENT}" "${KUN_FLOWCORO_PINNED_REV}" "${_FLOWCORO_ORIGIN}")
 set(KUN_FLOWCORO_RESOLVED_SOURCE_DIR "${_FLOWCORO_REAL}" CACHE INTERNAL
     "flowcoro source tree actually used by the main build" FORCE)
 

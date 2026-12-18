@@ -70,7 +70,7 @@ endif()
 #   4. third_party/flowcoro/include
 # 选定后与主构建落盘的 ${FLOWENGINE_BUILD}/kun_flowcoro_source.txt 对账
 # （source+rev+dirty）：记录缺失/来源不一致/内容已变 = ABI 偏斜风险，
-# FATAL 不许静默；显式 opt-out 见 KUN_ALLOW_UNVERIFIED_FLOWCORO。
+# FATAL 不许静默；显式 opt-out 见 KUN_ALLOW_UNVERIFIED_DEPS。
 # 找不到也必须 configure 期报错，绝不静默空 include 推迟到编译期。
 set(KUN_FLOWCORO_SOURCE_DIR "" CACHE PATH
     "Explicit flowcoro source tree (same variable as the main project); empty = auto-detect")
@@ -132,15 +132,12 @@ elseif(FLOWCORO_INCLUDE_DIR)
     endif()
     set(_FLOWCORO_ORIGIN "explicit FLOWCORO_INCLUDE_DIR")
 else()
-    set(_FLOWCORO_SRC_CANDIDATES
-        "${FLOW_ROOT}/../flowcoro"
-        "${FLOW_ROOT}/../flowcoro-main"
-        "${FLOWENGINE_BUILD}/_deps/flowcoro-src"
-        "${FLOW_ROOT}/third_party/flowcoro"
-    )
+    # 候选链单源在 KunDepContract.cmake，与主工程共用同一函数。
+    kun_dep_flowcoro_candidates(_FLOWCORO_SRC_CANDIDATES
+        "${FLOW_ROOT}" "${FLOWENGINE_BUILD}")
     foreach(_cand IN LISTS _FLOWCORO_SRC_CANDIDATES)
-        if(EXISTS "${_cand}/include/flowcoro/rt_executor.h"
-           AND EXISTS "${_cand}/CMakeLists.txt")
+        kun_dep_flowcoro_tree_ok("${_cand}" _cand_ok)
+        if(_cand_ok)
             set(_FLOWCORO_SELECTED_SRC "${_cand}")
             set(_FLOWCORO_ORIGIN "auto-detect")
             break()
@@ -165,12 +162,13 @@ set(FLOWCORO_INCLUDE_DIR "${_FLOWCORO_SELECTED_REAL}/include")
 # 主/插件来源一致性校验（偏斜 = 硬错误）：主构建把 source+rev+dirty 落盘
 # 到 kun_flowcoro_source.txt，插件在此对账 —— 记录缺失（老主构建/FLOWENGINE_BUILD
 # 指错）FATAL 不许 WARNING 放行，同路径被 pull/改脏 rev/dirty 对不上也 FATAL。
-# 唯一放行口是显式 -DKUN_ALLOW_UNVERIFIED_FLOWCORO=ON（本地联调，WARNING
+# 唯一放行口是显式 -DKUN_ALLOW_UNVERIFIED_DEPS=ON（本地联调，WARNING
 # 明示未校验）。pin 不符 WARNING 明示未用锁定版，strict 时 FATAL。
-kun_dep_git_state("${_FLOWCORO_SELECTED_REAL}" _FLOWCORO_REV _FLOWCORO_DIRTY)
+kun_dep_git_state("${_FLOWCORO_SELECTED_REAL}" _FLOWCORO_REV _FLOWCORO_DIRTY _FLOWCORO_CONTENT)
 kun_dep_verify_against_record("flowcoro"
     "${FLOWENGINE_BUILD}/kun_flowcoro_source.txt"
-    "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}" "${_FLOWCORO_DIRTY}")
+    "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}" "${_FLOWCORO_DIRTY}"
+    "${_FLOWCORO_CONTENT}")
 kun_dep_check_pin("flowcoro" "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}"
     "${_FLOWCORO_DIRTY}" "${KUN_FLOWCORO_PINNED_REV}" "${FLOWENGINE_BUILD}/_deps")
 message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} [${_FLOWCORO_ORIGIN}] rev=${_FLOWCORO_REV} dirty=${_FLOWCORO_DIRTY} pinned=${KUN_FLOWCORO_PINNED_REV}")

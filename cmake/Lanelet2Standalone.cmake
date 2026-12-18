@@ -31,9 +31,22 @@ set(KUN_LANELET2_SOURCE_DIR "" CACHE PATH
 # 完整树校验：Lanelet2 根目录没有 CMakeLists.txt（mrt 体系），只查双头文件
 # 会让半截 clone（有头无源、缺 projection）冒充可用、编译期才爆。按本文件
 # 实际编译的面查：core/io/projection 三模块头文件 + 全部被编的源文件。
+# 按编译清单逐文件必需：core/projection 是 glob 编译，少一个 .cpp 时
+# glob 不报错、链接期才爆或静默少一个 TU —— 锁定 rev 的被编源文件逐个
+# 列死（2026-12-18 对照锁定 rev 实际树核实），缺任一即树不完整。
+# 上游升 pin 时同步更新此清单。头文件只列入口面，其余头文件完整性由
+# 记录的 content 哈希（编译输入清单）在主/插件对账时绑定。
 set(_KUN_LL2_REQUIRED_FILES
   lanelet2_core/include/lanelet2_core/LaneletMap.h
+  lanelet2_core/src/Attribute.cpp
+  lanelet2_core/src/BasicRegulatoryElements.cpp
+  lanelet2_core/src/Lanelet.cpp
   lanelet2_core/src/LaneletMap.cpp
+  lanelet2_core/src/LaneletSequence.cpp
+  lanelet2_core/src/LineStringGeometry.cpp
+  lanelet2_core/src/PolygonTriangulationGeometry.cpp
+  lanelet2_core/src/RegulatoryElement.cpp
+  lanelet2_core/src/RegulatoryElementGeometry.cpp
   lanelet2_io/include/lanelet2_io/Io.h
   lanelet2_io/src/Io.cpp
   lanelet2_io/src/OsmFile.cpp
@@ -42,6 +55,9 @@ set(_KUN_LL2_REQUIRED_FILES
   lanelet2_io/src/OsmHandlerWrite.cpp
   lanelet2_projection/include/lanelet2_projection/UTM.h
   lanelet2_projection/include/lanelet2_projection/LocalCartesian.h
+  lanelet2_projection/src/Geocentric.cpp
+  lanelet2_projection/src/LocalCartesian.cpp
+  lanelet2_projection/src/UTM.cpp
 )
 function(kun_lanelet2_tree_ok dir out_var)
   foreach(_f IN LISTS _KUN_LL2_REQUIRED_FILES)
@@ -50,12 +66,6 @@ function(kun_lanelet2_tree_ok dir out_var)
       return()
     endif()
   endforeach()
-  file(GLOB _ll2_core_src "${dir}/lanelet2_core/src/*.cpp")
-  file(GLOB _ll2_proj_src "${dir}/lanelet2_projection/src/*.cpp")
-  if(NOT _ll2_core_src OR NOT _ll2_proj_src)
-    set(${out_var} FALSE PARENT_SCOPE)
-    return()
-  endif()
   set(${out_var} TRUE PARENT_SCOPE)
 endfunction()
 
@@ -91,17 +101,13 @@ function(kun_find_lanelet2_src out_var)
   endif()
   # 插件侧先认主构建 _deps（与主构建同一棵树），再认自己构建目录的残留；
   # 主侧只认自己构建目录。顺序反了会让插件先命中自己的旧残留再被对账拦下。
+  # 候选链单源在 KunDepContract.cmake（主/插件共用同一函数）。
   if(KUN_BUILD_ROLE STREQUAL "plugins" AND DEFINED FLOWENGINE_BUILD)
-    set(_cands
-      "${FLOW_ROOT}/third_party/lanelet2"
-      "${FLOWENGINE_BUILD}/_deps/lanelet2-src"
-      "${CMAKE_BINARY_DIR}/_deps/lanelet2-src"
-    )
+    kun_dep_lanelet2_candidates(_cands
+      "${FLOW_ROOT}" "${CMAKE_BINARY_DIR}" "${FLOWENGINE_BUILD}")
   else()
-    set(_cands
-      "${FLOW_ROOT}/third_party/lanelet2"
-      "${CMAKE_BINARY_DIR}/_deps/lanelet2-src"
-    )
+    kun_dep_lanelet2_candidates(_cands
+      "${FLOW_ROOT}" "${CMAKE_BINARY_DIR}" "")
   endif()
   foreach(_c IN LISTS _cands)
     kun_lanelet2_tree_ok("${_c}" _ll2_cand_ok)
@@ -146,11 +152,11 @@ function(kun_add_lanelet2)
   # 同口径，opt-out 同一变量）。
   if(_ll2_is_plugins)
     if(NOT EXISTS "${_ll2_main_record}")
-      if(KUN_ALLOW_UNVERIFIED_FLOWCORO)
+      if(KUN_DEP_ALLOW_UNVERIFIED)
         message(WARNING
           "Lanelet2 consistency UNVERIFIED: main-build record "
           "${_ll2_main_record} not found and "
-          "KUN_ALLOW_UNVERIFIED_FLOWCORO=ON.")
+          "KUN_ALLOW_UNVERIFIED_DEPS=ON.")
       else()
         message(FATAL_ERROR
           "Lanelet2 consistency cannot be verified: main-build record "
@@ -158,12 +164,29 @@ function(kun_add_lanelet2)
           "wrong directory, or the main build predates dependency "
           "records). Re-run the main project configure, pass "
           "-DFLOWENGINE_BUILD=<main build dir>, or pass "
-          "-DKUN_ALLOW_UNVERIFIED_FLOWCORO=ON for local plugin-only "
+          "-DKUN_ALLOW_UNVERIFIED_DEPS=ON for local plugin-only "
           "iteration.")
       endif()
     else()
       kun_dep_read_record("${_ll2_main_record}" _ll2_rec)
-      if(_ll2_rec_ENABLED STREQUAL "0" AND (_LL2_SRC OR FLOWENGINE_FETCH_LANELET2))
+      if(NOT _ll2_rec_VALID OR _ll2_rec_ENABLED STREQUAL "")
+        # 记录在但 schema/必需键/enabled 不可用：按记录缺失同口径
+        # fail-closed，不许 enabled 读成空串就把 mismatch 检查跳过。
+        if(KUN_DEP_ALLOW_UNVERIFIED)
+          message(WARNING
+            "Lanelet2 consistency UNVERIFIED: main-build record "
+            "${_ll2_main_record} is not a valid schema=1 record with an "
+            "enabled key, and KUN_ALLOW_UNVERIFIED_DEPS=ON.")
+        else()
+          message(FATAL_ERROR
+            "Lanelet2 main-build record ${_ll2_main_record} is not a "
+            "valid schema=1 record with an enabled key, so enabled/source "
+            "consistency cannot be verified. Re-run the main project "
+            "configure to rewrite it, or pass "
+            "-DKUN_ALLOW_UNVERIFIED_DEPS=ON for local plugin-only "
+            "iteration.")
+        endif()
+      elseif(_ll2_rec_ENABLED STREQUAL "0" AND (_LL2_SRC OR FLOWENGINE_FETCH_LANELET2))
         message(FATAL_ERROR
           "Lanelet2 enabled mismatch: main build has the real-ID path "
           "DISABLED (record ${_ll2_main_record}) but plugins would ENABLE "
@@ -259,22 +282,27 @@ function(kun_add_lanelet2)
       "  或把源码放到 third_party/lanelet2（须含 lanelet2_core + lanelet2_io + lanelet2_projection 头文件与源文件）\n"
       "  或显式指定 -DKUN_LANELET2_SOURCE_DIR=<Lanelet2 检出目录>")
     kun_dep_write_record("${CMAKE_BINARY_DIR}/kun_lanelet2_source.txt"
-      "" "unknown" "unknown" "${KUN_LANELET2_PINNED_REV}" "disabled" "0")
+      "" "unknown" "unknown" "none" "${KUN_LANELET2_PINNED_REV}" "disabled" "0")
     set(KUN_HAS_LANELET2 OFF PARENT_SCOPE)
     return()
   endif()
   get_filename_component(_LL2_REAL "${_LL2_SRC}" REALPATH)
-  kun_dep_git_state("${_LL2_REAL}" _LL2_REV _LL2_DIRTY)
-  # 插件侧与主记录对账 source/rev/dirty（enabled 已在上面拦过一轮）。
+  kun_dep_git_state("${_LL2_REAL}" _LL2_REV _LL2_DIRTY _LL2_CONTENT)
+  # 插件侧与主记录对账 source/rev/dirty/content（enabled 已在上面拦过）。
+  # opt-out 且记录缺失/不可用时上面已 WARNING 明示，这里跳过对账；
+  # 记录可用时 skew/内容变更照样 FATAL，opt-out 不放行已证偏斜。
   if(_ll2_is_plugins AND EXISTS "${_ll2_main_record}")
-    kun_dep_verify_against_record("Lanelet2" "${_ll2_main_record}"
-      "${_LL2_REAL}" "${_LL2_REV}" "${_LL2_DIRTY}")
+    kun_dep_read_record("${_ll2_main_record}" _ll2_rec2)
+    if(_ll2_rec2_VALID)
+      kun_dep_verify_against_record("Lanelet2" "${_ll2_main_record}"
+        "${_LL2_REAL}" "${_LL2_REV}" "${_LL2_DIRTY}" "${_LL2_CONTENT}")
+    endif()
   endif()
   kun_dep_check_pin("Lanelet2" "${_LL2_REAL}" "${_LL2_REV}" "${_LL2_DIRTY}"
     "${KUN_LANELET2_PINNED_REV}" "${CMAKE_BINARY_DIR}/_deps")
   message(STATUS "Lanelet2 source: ${_LL2_REAL} rev=${_LL2_REV} dirty=${_LL2_DIRTY} pinned=${KUN_LANELET2_PINNED_REV} — flowsim real-ID path ENABLED")
   kun_dep_write_record("${CMAKE_BINARY_DIR}/kun_lanelet2_source.txt"
-    "${_LL2_REAL}" "${_LL2_REV}" "${_LL2_DIRTY}"
+    "${_LL2_REAL}" "${_LL2_REV}" "${_LL2_DIRTY}" "${_LL2_CONTENT}"
     "${KUN_LANELET2_PINNED_REV}" "resolved" "1")
   set(KUN_HAS_LANELET2 ON PARENT_SCOPE)
   set(KUN_LANELET2_SRC "${_LL2_REAL}" PARENT_SCOPE)

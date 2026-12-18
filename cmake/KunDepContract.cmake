@@ -1,18 +1,36 @@
-# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2/R3）
+# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2/R3/R4）
 #
 # 主工程与插件子项目（modules/adas_nodes）是两次独立 configure，依赖来源
 # 必须在两次之间可对账，否则「主编 A 版 flowcoro、插件编 B 版」这类 ABI
 # 偏斜只能靠人肉看日志。契约三件套：
 #   1. 记录文件：主 configure 把实际选用的依赖来源落盘到
-#      <主构建目录>/kun_<dep>_source.txt（key=value：source/rev/dirty/
-#      pinned/origin，Lanelet2 另有 enabled）。记录绑内容不只绑路径：
-#      同一路径在两次 configure 之间被 pull/改脏，rev/dirty 对不上即拦。
+#      <主构建目录>/kun_<dep>_source.txt（schema=1 的 key=value：
+#      source/rev/dirty/content/pinned/origin/strict，Lanelet2 另有
+#      enabled），原子写（临时文件 + rename），读侧校验 schema 与必需键。
+#      记录绑内容不只绑路径：content 是工作树内容哈希（见
+#      kun_dep_git_state），同一路径在两次 configure 之间被 pull/改脏/
+#      增删编译输入，rev/dirty/content 任一对不上即拦。
 #   2. pin 校验：实际 rev ≠ 锁定 rev 或工作树 dirty → WARNING 明示
-#      「未用锁定版」；KUN_STRICT_DEPS=ON（CI/发布）时升 FATAL。
+#      「未用锁定版」；KUN_STRICT_DEPS=ON（CI/发布）时升 FATAL。CI 的
+#      主/插件 configure 一律传 strict（ci.yml），build.sh 经环境变量
+#      KUN_STRICT_DEPS 转发。
 #   3. 记录缺失 fail-closed：插件找不到主构建记录（老主构建未重新
 #      configure，或 FLOWENGINE_BUILD 指错目录）→ FATAL，不许 WARNING
 #      放行装作校验过。确需跳过（如只编插件做本地联调）显式传
-#      -DKUN_ALLOW_UNVERIFIED_FLOWCORO=ON，WARNING 明示未校验。
+#      -DKUN_ALLOW_UNVERIFIED_DEPS=ON，WARNING 明示未校验；opt-out 只
+#      放行「无记录/记录不可用」，来源偏斜与内容变更照样 FATAL。
+#      旧名 KUN_ALLOW_UNVERIFIED_FLOWCORO 兼容保留（传了会 WARNING 提示
+#      改名）；ci.yml/build.sh 出现任一 opt-out 名由负例 gate 拦下 ——
+#      CI 不许未校验构建，build.sh 不许把放行口转发成默认行为。
+#
+# 威胁模型明说：记录是构建目录里的明文，防的是意外偏斜/漂移（选错树、
+# 两次 configure 之间树变了），不防伪造 —— 同用户进程改记录文件或伪造
+# 一棵同 rev 的树不在防御面内，别把这套契约当签名/认证用。
+#
+# 候选链单源：flowcoro/Lanelet2 的自动候选顺序与完整树判据只在本文件
+# 定义（kun_dep_flowcoro_candidates / kun_dep_lanelet2_candidates /
+# kun_dep_flowcoro_tree_ok），主/插件共用同一函数，不许各写一份 ——
+# R1 的偏斜正是两边候选链不一致长出来的。
 #
 # 本文件被主 CMakeLists、插件 CMakeLists、Lanelet2Standalone.cmake 共用，
 # include 幂等。锁定 rev 单源定义在此，主/插件不许各写一份。
@@ -24,8 +42,23 @@ set(KUN_DEP_CONTRACT_INCLUDED TRUE)
 
 option(KUN_STRICT_DEPS
   "Require every pinned dependency to match its pinned rev with a clean tree (CI/release)" OFF)
-option(KUN_ALLOW_UNVERIFIED_FLOWCORO
-  "Allow plugin configure without main-build dependency records (skips source/rev consistency checks, loudly)" OFF)
+option(KUN_ALLOW_UNVERIFIED_DEPS
+  "Allow plugin configure without main-build dependency records (skips source/rev/content consistency checks, loudly)" OFF)
+
+# 旧名兼容：R3 的 KUN_ALLOW_UNVERIFIED_FLOWCORO 改名为
+# KUN_ALLOW_UNVERIFIED_DEPS（放行口实际覆盖 flowcoro+Lanelet2 全部依赖
+# 记录，旧名误导）。旧名传 ON 仍生效但 WARNING 提示改名，不静默 breaking。
+set(KUN_DEP_ALLOW_UNVERIFIED FALSE)
+if(KUN_ALLOW_UNVERIFIED_DEPS)
+  set(KUN_DEP_ALLOW_UNVERIFIED TRUE)
+endif()
+if(DEFINED KUN_ALLOW_UNVERIFIED_FLOWCORO AND KUN_ALLOW_UNVERIFIED_FLOWCORO)
+  set(KUN_DEP_ALLOW_UNVERIFIED TRUE)
+  message(WARNING
+    "KUN_ALLOW_UNVERIFIED_FLOWCORO is deprecated; use "
+    "KUN_ALLOW_UNVERIFIED_DEPS (the opt-out covers all dependency "
+    "records, not just flowcoro). The old name still works for now.")
+endif()
 
 # 锁版本单源：flowcoro 为 2026-12-18 基线实际拉取的 main rev（ls-remote
 # 核实与远端 main 一致）；Lanelet2 为此前实际拉取并本地验证过的 master rev
@@ -34,13 +67,78 @@ option(KUN_ALLOW_UNVERIFIED_FLOWCORO
 set(KUN_FLOWCORO_PINNED_REV "aaac885e673e01b6f21037a47930ef744668d26b")
 set(KUN_LANELET2_PINNED_REV "de0b1789fa2c8966815dd6f99eeb1d09825f0111")
 
-# kun_dep_git_state(<dir> <out_rev> <out_dirty>)
-# rev = HEAD 的完整 SHA，非 git 检出为 "unknown"；dirty = 0/1，非 git 为
-# "unknown"。dirty 只看已跟踪文件改动与未跟踪文件（porcelain 全量）：
-# 依赖树里多一个未跟踪头文件同样改变编译输入，按 dirty 算。
-function(kun_dep_git_state dir out_rev out_dirty)
+# ── 候选链单源 ────────────────────────────────────────────────────────
+# kun_dep_flowcoro_candidates(<out> <repo_root> <main_build_dir>)
+# 主侧 main_build_dir=CMAKE_BINARY_DIR，插件侧 =FLOWENGINE_BUILD，指向
+# 同一位置。显式变量（KUN_FLOWCORO_SOURCE_DIR 等）由调用方先行处理，
+# 这里只给自动候选，顺序即优先级。
+function(kun_dep_flowcoro_candidates out repo_root main_build_dir)
+  set(${out}
+    "${repo_root}/../flowcoro"
+    "${repo_root}/../flowcoro-main"
+    "${main_build_dir}/_deps/flowcoro-src"
+    "${repo_root}/third_party/flowcoro"
+    PARENT_SCOPE)
+endfunction()
+
+# flowcoro 完整树判据：头文件 + CMakeLists 双查。只有头文件的残缺目录
+# （半截 clone/vendor）不能冒充完整检出，否则 add_subdirectory 阶段才爆。
+function(kun_dep_flowcoro_tree_ok dir out_var)
+  if(EXISTS "${dir}/include/flowcoro/rt_executor.h"
+     AND EXISTS "${dir}/CMakeLists.txt")
+    set(${out_var} TRUE PARENT_SCOPE)
+  else()
+    set(${out_var} FALSE PARENT_SCOPE)
+  endif()
+endfunction()
+
+# kun_dep_lanelet2_candidates(<out> <repo_root> <binary_dir> <main_build_dir>)
+# 插件侧 main_build_dir=FLOWENGINE_BUILD：先认主构建 _deps（与主构建同一
+# 棵树），再认自己构建目录的残留，顺序反了插件会先命中自己的旧残留再被
+# 对账拦下。主侧传空串：只认 third_party 与自己构建目录。
+function(kun_dep_lanelet2_candidates out repo_root binary_dir main_build_dir)
+  if(main_build_dir)
+    set(${out}
+      "${repo_root}/third_party/lanelet2"
+      "${main_build_dir}/_deps/lanelet2-src"
+      "${binary_dir}/_deps/lanelet2-src"
+      PARENT_SCOPE)
+  else()
+    set(${out}
+      "${repo_root}/third_party/lanelet2"
+      "${binary_dir}/_deps/lanelet2-src"
+      PARENT_SCOPE)
+  endif()
+endfunction()
+
+# ── 工作树状态 + 内容哈希 ─────────────────────────────────────────────
+# kun_dep_git_state(<dir> <out_rev> <out_dirty> <out_content>)
+# rev = HEAD 完整 SHA，非 git 检出为 "unknown"；dirty = 0/1，非 git 为
+# "unknown"。dirty 看 porcelain 全量（已跟踪改动 + 未跟踪文件），另查
+# `git ls-files -v` 的隐藏标志：assume-unchanged（小写字母）/
+# skip-worktree（S）会让 status/diff 对已改文件装瞎，带这类标志的树
+# 直接按 dirty=1 算 —— strict 下即 FATAL，不给「改了还报 clean」的口子。
+#
+# content = 工作树内容哈希，绑定「实际编译输入」而不只是 rev/dirty 布尔：
+#   - git diff HEAD 全文（已跟踪文件相对 HEAD 的改动）；
+#   - 未跟踪文件清单 + 逐文件 SHA256；
+#   - 编译输入清单哈希：树内全部 *.h/*.hpp/*.c/*.cpp/*.cc/*.cxx/*.cmake
+#     与 CMakeLists.txt 的相对路径 + 逐文件 SHA256（直读文件字节，不经
+#     git）。这一层盖住 git 看不见的改动：ignored 的新增头文件、
+#     assume-unchanged/skip-worktree 隐藏的头文件改动、非 git 树的内容
+#     变化，两次 configure 之间发生都会让 content 对不上。
+# 防到什么程度明说：两次 configure 之间的编译输入变化全盖；但主
+# configure 之前就已用 assume-unchanged 改好、且 rev==pinned 的树，
+# dirty 已被隐藏标志查出（strict 拦、非 strict 记录 dirty=1 明示），
+# content 本身没有「pinned 树的期望哈希」可比（换行符/检出差异使跨机
+# 期望值不可靠），不宣称能验「内容等于 pinned 原版」。非编译输入的
+# 已跟踪文件被 skip-worktree 隐藏改动不在 content 面内（不影响编译）。
+# 顶层 build*/ 与 .git/ 不入清单（构建产物不是源码输入，同级检出里
+# 跑过构建不该让每次 reconfigure 都报内容变更）。
+function(kun_dep_git_state dir out_rev out_dirty out_content)
   set(_rev "unknown")
   set(_dirty "unknown")
+  set(_manifest "")
   find_program(_KUN_DEP_GIT git)
   if(_KUN_DEP_GIT AND EXISTS "${dir}/.git")
     execute_process(
@@ -60,49 +158,144 @@ function(kun_dep_git_state dir out_rev out_dirty)
           set(_dirty "0")
         endif()
       endif()
+      # 隐藏标志：assume-unchanged/skip-worktree 让 porcelain 装瞎。
+      execute_process(
+        COMMAND ${_KUN_DEP_GIT} -C "${dir}" ls-files -v
+        OUTPUT_VARIABLE _lsv OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _rc3 ERROR_QUIET)
+      if(_rc3 EQUAL 0 AND _lsv MATCHES "(^|\n)[a-zS] ")
+        set(_dirty "1")
+      endif()
+      execute_process(
+        COMMAND ${_KUN_DEP_GIT} -C "${dir}" diff HEAD -- .
+        OUTPUT_VARIABLE _diff RESULT_VARIABLE _rc4 ERROR_QUIET)
+      if(_rc4 EQUAL 0)
+        string(APPEND _manifest "diff:\n${_diff}\n")
+      endif()
+      execute_process(
+        COMMAND ${_KUN_DEP_GIT} -C "${dir}" ls-files --others
+                --exclude-standard
+        OUTPUT_VARIABLE _untracked OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _rc5 ERROR_QUIET)
+      if(_rc5 EQUAL 0 AND _untracked)
+        string(REPLACE "\n" ";" _untracked_list "${_untracked}")
+        foreach(_rel IN LISTS _untracked_list)
+          if(EXISTS "${dir}/${_rel}" AND NOT IS_DIRECTORY "${dir}/${_rel}")
+            file(SHA256 "${dir}/${_rel}" _h)
+          else()
+            set(_h "missing")
+          endif()
+          string(APPEND _manifest "untracked:${_rel}:${_h}\n")
+        endforeach()
+      endif()
     endif()
   endif()
+  # 编译输入清单：直读字节，git 的 ignore/隐藏标志都绕不过去。
+  file(GLOB_RECURSE _inputs LIST_DIRECTORIES false RELATIVE "${dir}"
+    "${dir}/*.h" "${dir}/*.hpp" "${dir}/*.c" "${dir}/*.cpp"
+    "${dir}/*.cc" "${dir}/*.cxx" "${dir}/*.cmake" "${dir}/CMakeLists.txt")
+  set(_kept "")
+  foreach(_rel IN LISTS _inputs)
+    if(_rel MATCHES "^\\.git/" OR _rel MATCHES "^build[^/]*/")
+      continue()
+    endif()
+    list(APPEND _kept "${_rel}")
+  endforeach()
+  list(SORT _kept)
+  list(REMOVE_DUPLICATES _kept)
+  foreach(_rel IN LISTS _kept)
+    file(SHA256 "${dir}/${_rel}" _h)
+    string(APPEND _manifest "input:${_rel}:${_h}\n")
+  endforeach()
+  string(SHA256 _content "rev=${_rev}\n${_manifest}")
   set(${out_rev} "${_rev}" PARENT_SCOPE)
   set(${out_dirty} "${_dirty}" PARENT_SCOPE)
+  set(${out_content} "${_content}" PARENT_SCOPE)
 endfunction()
 
-# kun_dep_write_record(<path> <source> <rev> <dirty> <pinned> <origin> [enabled])
+# kun_dep_write_record(<path> <source> <rev> <dirty> <content> <pinned>
+#                      <origin> [enabled])
 # enabled 仅可选依赖（Lanelet2）传 0/1；必填依赖不传则不写该键。
-function(kun_dep_write_record path source rev dirty pinned origin)
+# 原子写：先写同目录临时文件再 rename，避免并发/中断读到半截记录被当
+# 「记录损坏」误拦或误放。
+function(kun_dep_write_record path source rev dirty content pinned origin)
   if(KUN_STRICT_DEPS)
     set(_strict "1")
   else()
     set(_strict "0")
   endif()
-  set(_content
-    "source=${source}\nrev=${rev}\ndirty=${dirty}\npinned=${pinned}\norigin=${origin}\nstrict=${_strict}\n")
-  if(ARGC GREATER 6)
-    string(APPEND _content "enabled=${ARGV6}\n")
+  set(_record_content
+    "schema=1\nsource=${source}\nrev=${rev}\ndirty=${dirty}\ncontent=${content}\npinned=${pinned}\norigin=${origin}\nstrict=${_strict}\n")
+  if(ARGC GREATER 7)
+    string(APPEND _record_content "enabled=${ARGV7}\n")
   endif()
-  file(WRITE "${path}" "${_content}")
+  get_filename_component(_dir "${path}" DIRECTORY)
+  file(MAKE_DIRECTORY "${_dir}")
+  string(RANDOM LENGTH 8 _suffix)
+  set(_tmp "${path}.tmp.${_suffix}")
+  file(WRITE "${_tmp}" "${_record_content}")
+  file(RENAME "${_tmp}" "${path}")
 endfunction()
 
 # kun_dep_read_record(<path> <prefix>)
-# 解析 key=value 记录到 <prefix>_SOURCE/_REV/_DIRTY/_PINNED/_ORIGIN/_STRICT/
-# _ENABLED（缺键为空串）。R2 的旧格式（单行纯路径）解析出 _SOURCE 为空、
-# _LEGACY=1 —— 调用方按「记录不可用」处理，不许把旧记录当校验通过。
+# 解析 key=value 记录到 <prefix>_SCHEMA/_SOURCE/_REV/_DIRTY/_CONTENT/
+# _PINNED/_ORIGIN/_STRICT/_ENABLED（缺键为空串）。_VALID=1 仅当
+# schema=1 且必需键齐全（schema/source/rev/dirty/content/pinned/
+# origin/strict；enabled 仅可选依赖有，调用方按需另查）；_MISSING 列
+# 缺失必需键。R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；R3 记录
+# （无 schema/content）同样 _VALID=0 —— 调用方按「记录不可用」处理，
+# 不许把旧记录当校验通过，重跑主 configure 即升级。
 function(kun_dep_read_record path prefix)
-  foreach(_k SOURCE REV DIRTY PINNED ORIGIN STRICT ENABLED)
+  foreach(_k SCHEMA SOURCE REV DIRTY CONTENT PINNED ORIGIN STRICT ENABLED)
     set(${prefix}_${_k} "" PARENT_SCOPE)
   endforeach()
   set(${prefix}_LEGACY "0" PARENT_SCOPE)
+  set(${prefix}_VALID "0" PARENT_SCOPE)
+  set(${prefix}_MISSING "" PARENT_SCOPE)
   file(STRINGS "${path}" _lines)
   set(_saw_kv FALSE)
+  set(_seen "")
   foreach(_line IN LISTS _lines)
     if(_line MATCHES "^([a-z]+)=(.*)$")
       set(_saw_kv TRUE)
       string(TOUPPER "${CMAKE_MATCH_1}" _key)
       set(${prefix}_${_key} "${CMAKE_MATCH_2}" PARENT_SCOPE)
+      list(APPEND _seen "${_key}")
     endif()
   endforeach()
   if(NOT _saw_kv)
     set(${prefix}_LEGACY "1" PARENT_SCOPE)
+    return()
   endif()
+  set(_missing "")
+  foreach(_req SCHEMA SOURCE REV DIRTY CONTENT PINNED ORIGIN STRICT)
+    if(NOT _req IN_LIST _seen)
+      list(APPEND _missing "${_req}")
+    endif()
+  endforeach()
+  # schema 值也要对：未来 schema=2 的记录被旧代码读，必须明示不可用，
+  # 不许按 v1 语义硬解。
+  kun_dep_read_record_schema("${path}" _schema_val)
+  if(NOT _schema_val STREQUAL "1" AND NOT "SCHEMA" IN_LIST _missing)
+    list(APPEND _missing "SCHEMA=1(got '${_schema_val}')")
+  endif()
+  set(${prefix}_MISSING "${_missing}" PARENT_SCOPE)
+  if(NOT _missing)
+    set(${prefix}_VALID "1" PARENT_SCOPE)
+  endif()
+endfunction()
+
+# 读记录的 schema 值（read_record 内部用；单独函数是因为 PARENT_SCOPE
+# 变量在同一函数内读不到刚 set 的值）。
+function(kun_dep_read_record_schema path out_var)
+  file(STRINGS "${path}" _lines REGEX "^schema=")
+  set(_val "")
+  foreach(_line IN LISTS _lines)
+    if(_line MATCHES "^schema=(.*)$")
+      set(_val "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+  set(${out_var} "${_val}" PARENT_SCOPE)
 endfunction()
 
 # kun_dep_check_pin(<name> <source> <rev> <dirty> <pinned> <managed_deps_dir>)
@@ -143,18 +336,22 @@ function(kun_dep_check_pin name source rev dirty pinned managed_deps_dir)
   endif()
 endfunction()
 
-# kun_dep_verify_against_record(<name> <record_path> <source> <rev> <dirty>)
-# 插件侧对账：记录缺失/旧格式 → FATAL（KUN_ALLOW_UNVERIFIED_FLOWCORO=ON
-# 时 WARNING 明示未校验并放行）；source 不一致 → FATAL 报 skew；同路径
-# rev/dirty 与记录不一致（两次 configure 之间被 pull/改脏）→ FATAL。
-# 记录 rev=unknown（主构建用了非 git 树）时内容无法绑定 → WARNING 明示，
-# strict 下 FATAL（pin 校验另行也会拦）。
-function(kun_dep_verify_against_record name record_path source rev dirty)
+# kun_dep_verify_against_record(<name> <record_path> <source> <rev>
+#                               <dirty> <content>)
+# 插件侧对账：记录缺失/旧格式/schema 不符/必需键缺失 → FATAL
+# （KUN_ALLOW_UNVERIFIED_DEPS=ON 时 WARNING 明示未校验并放行）；
+# source 不一致 → FATAL 报 skew；同路径 rev/dirty/content 与记录不一致
+# （两次 configure 之间被 pull/改脏/增删编译输入，含 dirty→dirty 只改
+# 头文件、ignored 新增头文件这类 dirty 布尔不变的形态）→ FATAL。
+# skew 与内容变更不吃 opt-out：opt-out 是「没有记录可对」的放行口，
+# 不是「对不上也放行」。记录 rev=unknown（非 git 树）时 content 仍绑
+# 内容，strict 下另行 FATAL（pin 校验也会拦）。
+function(kun_dep_verify_against_record name record_path source rev dirty content)
   if(NOT EXISTS "${record_path}")
-    if(KUN_ALLOW_UNVERIFIED_FLOWCORO)
+    if(KUN_DEP_ALLOW_UNVERIFIED)
       message(WARNING
         "${name} consistency UNVERIFIED: main-build record ${record_path} "
-        "not found and KUN_ALLOW_UNVERIFIED_FLOWCORO=ON. Plugins selected "
+        "not found and KUN_ALLOW_UNVERIFIED_DEPS=ON. Plugins selected "
         "'${source}' rev=${rev} dirty=${dirty} with no proof the main build "
         "used the same tree. Do not ship .so built this way.")
       return()
@@ -166,23 +363,28 @@ function(kun_dep_verify_against_record name record_path source rev dirty)
       "records existed. Fix: re-run the main project configure (it writes "
       "the record), pass -DFLOWENGINE_BUILD=<main build dir>, or — local "
       "plugin-only iteration only — pass "
-      "-DKUN_ALLOW_UNVERIFIED_FLOWCORO=ON to proceed unverified.")
+      "-DKUN_ALLOW_UNVERIFIED_DEPS=ON to proceed unverified.")
   endif()
   kun_dep_read_record("${record_path}" _rec)
-  if(_rec_LEGACY OR NOT _rec_SOURCE)
-    if(KUN_ALLOW_UNVERIFIED_FLOWCORO)
+  if(NOT _rec_VALID)
+    if(_rec_LEGACY)
+      set(_why "is in the legacy path-only format (no rev/dirty/content binding)")
+    else()
+      string(REPLACE ";" ", " _missing_str "${_rec_MISSING}")
+      set(_why "is not a valid schema=1 record (missing/invalid: ${_missing_str})")
+    endif()
+    if(KUN_DEP_ALLOW_UNVERIFIED)
       message(WARNING
         "${name} consistency UNVERIFIED: main-build record ${record_path} "
-        "is in the legacy path-only format (no rev/dirty binding) and "
-        "KUN_ALLOW_UNVERIFIED_FLOWCORO=ON. Re-configure the main build to "
-        "write a content-bound record.")
+        "${_why} and KUN_ALLOW_UNVERIFIED_DEPS=ON. Re-configure the main "
+        "build to write a current content-bound record.")
       return()
     endif()
     message(FATAL_ERROR
-      "${name} main-build record ${record_path} is in the legacy path-only "
-      "format without rev/dirty binding, so content consistency cannot be "
-      "verified. Re-run the main project configure to rewrite it, or pass "
-      "-DKUN_ALLOW_UNVERIFIED_FLOWCORO=ON for local plugin-only iteration.")
+      "${name} main-build record ${record_path} ${_why}, so content "
+      "consistency cannot be verified. Re-run the main project configure "
+      "to rewrite it, or pass -DKUN_ALLOW_UNVERIFIED_DEPS=ON for local "
+      "plugin-only iteration.")
   endif()
   get_filename_component(_rec_real "${_rec_SOURCE}" REALPATH)
   get_filename_component(_src_real "${source}" REALPATH)
@@ -193,21 +395,44 @@ function(kun_dep_verify_against_record name record_path source rev dirty)
       "${record_path}). Building plugins against a different ${name} than "
       "libflowengine_core risks silent ABI skew. Fix: point the plugin "
       "configure at the main build's source, or reconfigure the main build "
-      "with the ${name} you want both sides to use.")
+      "with the ${name} you want both sides to use. "
+      "(KUN_ALLOW_UNVERIFIED_DEPS does not bypass a proven skew.)")
+  endif()
+  # strict 未传播警告放在 unknown 早返回之前：rev 不可知时更不能把
+  # 「主 strict、插件没 strict」这条一起吞掉。
+  if(_rec_STRICT STREQUAL "1" AND NOT KUN_STRICT_DEPS)
+    message(WARNING
+      "Main build was configured with KUN_STRICT_DEPS=ON but this plugin "
+      "configure is not — pin enforcement is not propagated. Pass "
+      "-DKUN_STRICT_DEPS=ON here too (CI/release).")
+  endif()
+  if(NOT content STREQUAL _rec_CONTENT)
+    message(FATAL_ERROR
+      "${name} content changed since the main build configured: "
+      "source=${_src_real} recorded rev=${_rec_REV} dirty=${_rec_DIRTY} "
+      "content=${_rec_CONTENT} but actual rev=${rev} dirty=${dirty} "
+      "content=${content} (record ${record_path}). The tree's compile "
+      "inputs changed between the two configures (pull, dirty edit, or "
+      "added/removed headers — including ignored or assume-unchanged "
+      "files git status cannot see), so plugins would compile against "
+      "different ${name} content than libflowengine_core. Fix: "
+      "re-configure (and rebuild) the main project against the current "
+      "tree, then re-configure plugins. "
+      "(KUN_ALLOW_UNVERIFIED_DEPS does not bypass a proven content change.)")
   endif()
   if(_rec_REV STREQUAL "unknown" OR rev STREQUAL "unknown")
     if(KUN_STRICT_DEPS)
       message(FATAL_ERROR
-        "${name} content cannot be bound under KUN_STRICT_DEPS=ON: "
-        "source=${_src_real} recorded rev=${_rec_REV} actual rev=${rev} "
-        "(non-git tree). Strict builds require a git checkout at the "
-        "pinned rev.")
+        "${name} content cannot be bound to a rev under "
+        "KUN_STRICT_DEPS=ON: source=${_src_real} recorded "
+        "rev=${_rec_REV} actual rev=${rev} (non-git tree). Strict builds "
+        "require a git checkout at the pinned rev.")
     endif()
     message(WARNING
-      "${name} source path matches the main build (${_src_real}) but rev "
-      "cannot be bound (recorded rev=${_rec_REV}, actual rev=${rev}; "
-      "non-git tree) — content changes between configures would go "
-      "undetected.")
+      "${name} source path and content hash match the main build "
+      "(${_src_real}) but rev cannot be bound (recorded rev=${_rec_REV}, "
+      "actual rev=${rev}; non-git tree) — content drift would be caught "
+      "by the hash, but the tree's identity vs the pin is unverified.")
     return()
   endif()
   if(NOT rev STREQUAL _rec_REV OR NOT dirty STREQUAL _rec_DIRTY)
@@ -220,12 +445,7 @@ function(kun_dep_verify_against_record name record_path source rev dirty)
       "libflowengine_core. Fix: re-configure (and rebuild) the main "
       "project against the current tree, then re-configure plugins.")
   endif()
-  if(_rec_STRICT STREQUAL "1" AND NOT KUN_STRICT_DEPS)
-    message(WARNING
-      "Main build was configured with KUN_STRICT_DEPS=ON but this plugin "
-      "configure is not — pin enforcement is not propagated. Pass "
-      "-DKUN_STRICT_DEPS=ON here too (CI/release).")
-  endif()
+  string(SUBSTRING "${content}" 0 12 _content_short)
   message(STATUS
-    "${name} source verified vs main build: ${_src_real} rev=${rev} dirty=${dirty}")
+    "${name} source verified vs main build: ${_src_real} rev=${rev} dirty=${dirty} content=${_content_short}...")
 endfunction()
