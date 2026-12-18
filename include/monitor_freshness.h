@@ -71,7 +71,9 @@
  * env FLOWMOND_REMOTE_STATS_STALE_SEC 覆盖，钳 1..300，非法/
  * 越界/尾随垃圾回默认（配置写错的 WARN 由 monitor_server_create
  * 的 env_sec_clamped 出声，本函数只算值不刷屏）。每次调用现读
- * env：env 是启动配置，两进程同 env 即同阈值。 */
+ * env：env 是启动配置，两进程同 env 即同阈值；调用方每轮
+ * 过期扫描只取一次快照（R5），同轮所有源用同一阈值判过期，
+ * 不在循环内逐源现读。 */
 static inline double monitor_remote_stats_stale_sec(void) {
     const char* v = getenv("FLOWMOND_REMOTE_STATS_STALE_SEC");
     if (!v || !v[0]) return (double)MONITOR_REMOTE_STATS_STALE_SEC;

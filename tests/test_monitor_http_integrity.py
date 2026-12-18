@@ -548,6 +548,82 @@ def main() -> int:
                 code, _ = _raw_status_line(port, malformed)
                 if code != 403:
                     failures.append(f"畸形/重复头未被 403: {code} {malformed[:60]!r}")
+            # 0.9) ⑦ R5 防线负例：重复 CL / TE+CL / CL 尾随垃圾
+            # 拒收，小写 content-length 合法执行，请求行裸 LF 与
+            # 头值控制字符拒收，Sec-Fetch-Site 值大小写变体拒收，
+            # 分段到达的合法请求不许误杀。
+            for bad_cl in (
+                b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Content-Length: 9\r\nContent-Length: 999\r\n"
+                b"Connection: close\r\n\r\n{\"fps\":0}",
+                b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Content-Length: 9\r\nTransfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n{\"fps\":0}",
+                b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n0\r\n\r\n",
+            ):
+                code, _ = _raw_status_line(port, bad_cl)
+                if code != 403:
+                    failures.append(f"重复 CL/TE 未被 403: {code} {bad_cl[:60]!r}")
+            for garbage_cl in (b"9abc", b" 9 9", b"+9", b"09", b"9,9"):
+                code, _ = _raw_status_line(
+                    port,
+                    b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Content-Length: " + garbage_cl + b"\r\n"
+                    b"Connection: close\r\n\r\n{\"fps\":0}")
+                if code == 200:
+                    failures.append(f"CL 尾随垃圾 {garbage_cl!r} 被执行: {code}")
+            code, vis = _raw_status_line(
+                port, b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      b"content-length: 10\r\nConnection: close\r\n\r\n"
+                      b'{"fps":60}')
+            if code != 200 or vis.get("healthy") is not True:
+                failures.append(f"小写 content-length 应合法执行: {code} {vis}")
+            for malformed5 in (
+                # 请求行裸 LF
+                b"GET /api/health/live HTTP/1.1\nX-A: 1\r\n"
+                b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                # 头值控制字符（VT）藏在 Sec-Fetch-Site 值尾
+                b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Sec-Fetch-Site: cross-site\x0b\r\n"
+                b"Content-Length: 9\r\nConnection: close\r\n\r\n"
+                b'{"fps":0}',
+                # Sec-Fetch-Site 值大小写变体
+                b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Sec-Fetch-Site: Cross-Site\r\n"
+                b"Content-Length: 9\r\nConnection: close\r\n\r\n"
+                b'{"fps":0}',
+                # 头区内嵌 NUL 后藏重复 Host
+                b"GET /api/health/live HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"X-A: b\x00\r\nHost: evil.example\r\n"
+                b"Connection: close\r\n\r\n",
+            ):
+                code, _ = _raw_status_line(port, malformed5)
+                if code != 403:
+                    failures.append(
+                        f"R5 畸形头未被 403: {code} {malformed5[:60]!r}")
+            # 分段到达的合法请求：头切三段、段间停顿，body 再分段
+            with socket.create_connection(("127.0.0.1", port),
+                                          timeout=10) as sock:
+                sock.sendall(b"POST /api/vis/health HTTP/1.1\r\n"
+                             b"Host: 127.0.0.1\r")
+                time.sleep(0.3)
+                sock.sendall(b"\nContent-Length: 10\r\n"
+                             b"Connection: close\r\n")
+                time.sleep(0.3)
+                sock.sendall(b"\r\n{\"fps\":")
+                time.sleep(0.2)
+                sock.sendall(b"60}")
+                sock.settimeout(10.0)
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    piece = sock.recv(4096)
+                    if not piece:
+                        break
+                    resp += piece
+                if not resp.startswith(b"HTTP/1.1 200"):
+                    failures.append(f"分段合法请求被误杀: {resp[:120]!r}")
             # 路由名单对账（R4）：敏感路由单表与 dispatch 分支
             # 必须对齐——POST 分支除只读 map/* 外恰等于控制集，
             # 调 exec_* 的 GET 分支恰等于 exec 集。新增副作用
@@ -559,6 +635,12 @@ def main() -> int:
                 _src))
             _control = {p for m, p, k in _table if k == "CONTROL_POST"}
             _exec = {p for m, p, k in _table if k == "EXEC_GET"}
+            # method 与 kind 必须一致（R5：此前 method 字段无人
+            # 消费，写错 method 对账不红）
+            for _mth, _pth, _kind in _table:
+                if (_kind == "CONTROL_POST") != (_mth == "POST"):
+                    failures.append(
+                        f"敏感路由 method/kind 不一致: {_mth} {_pth} {_kind}")
             _dispatch = _src[_src.index("static bool dispatch_request"):]
             _post_at = _dispatch.index('strcmp(method, "POST") == 0')
             _get_at = _dispatch.index('strcmp(path, "/api/health")')
@@ -571,11 +653,30 @@ def main() -> int:
                 failures.append(
                     f"POST dispatch 与控制名单不对账: "
                     f"dispatch={sorted(_post_paths)} control={sorted(_control)}")
+            # dispatch 路径比较只许 strcmp 字面形态（R5：strncmp
+            # 前缀路由/变量路径能绕过上面的集合对账）
+            _dispatch_body = _dispatch[:_dispatch.index(
+                "static void handle_client")]
+            if _re.search(r'strncmp\(path,\s*"/api/', _dispatch_body):
+                failures.append("dispatch 出现 strncmp /api 前缀路由，绕对账")
+            _strcmp_all = len(_re.findall(r"strcmp\(path,", _dispatch_body))
+            _strcmp_lit = len(_re.findall(
+                r'strcmp\(path,\s*"/', _dispatch_body))
+            if _strcmp_all != _strcmp_lit:
+                failures.append(
+                    f"dispatch 有非字面路径比较: {_strcmp_all} vs {_strcmp_lit}")
+            # fork 只许 sim/run 一处（控制集内）；system/popen 不许
+            if len(_re.findall(r"\bfork\(\)", _dispatch_body)) != 1:
+                failures.append("dispatch fork 点数 != 1（sim/run）")
+            if _re.search(r"\b(system|popen)\s*\(", _dispatch_body):
+                failures.append("dispatch 出现 system/popen")
             _exec_dispatch = set()
             for _m in _re.finditer(
                     r'strcmp\(path,\s*"(/api/[^"]+)"\)', _dispatch[_get_at:]):
-                _seg = _dispatch[_get_at + _m.end():][:1500]
-                if _re.search(r"exec_\w+\(fd", _seg.split("strcmp(path")[0]):
+                _seg = _dispatch[_get_at + _m.end():][:4000]
+                if _re.search(r"(exec_\w+\(fd|\bfork\(\)|"
+                              r"\b(system|popen)\s*\()",
+                              _seg.split("strcmp(path")[0]):
                     _exec_dispatch.add(_m.group(1))
             if _exec_dispatch != _exec:
                 failures.append(

@@ -1518,6 +1518,61 @@ static void test_monitor_r4_degrade_inconsistent(void) {
     PASS();
 }
 
+/* ⑦ R5 负例：degrade 帧内对账认身份——同名重复凑数、无
+ * name 条目、条目内重复键（校验取首个 timed_out=false、
+ * 前端取末个 true）都不许 ready；真一致帧才 ready。 */
+static void test_monitor_r5_degrade_identity(void) {
+    TEST("monitor R5: degrade node identity consistency");
+    MessageBus* bus = message_bus_create("t_monitor_r5");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 19001, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[768];
+    MonitorFreshnessStats st;
+    const char* bad[] = {
+        /* 同名重复两条凑 node_count=2 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":2,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":false},{\"name\":\"a\","
+        "\"timed_out\":false}]}}",
+        /* 条目无 name 凑数 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":2,\"nodes\":[{\"timed_out\":false},"
+        "{\"timed_out\":false}]}}",
+        /* name 空串 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1,\"nodes\":[{\"name\":\"\","
+        "\"timed_out\":false}]}}",
+        /* 条目内重复键 timed_out 首 false 末 true */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":false,\"timed_out\":true}]}}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        make_dashboard_json_self(json, sizeof(json), "flow_launcher",
+                                 -5.0 + (double)i, bad[i]);
+        monitor_server_inject_dashboard_json(ms, json, strlen(json));
+        ASSERT(!monitor_server_is_ready(ms, NULL),
+               "ready with identity-inconsistent degrade frame %zu", i);
+    }
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 4,
+           "identity frames should be accepted, not dropped: %lu",
+           (unsigned long)st.dashboard_accepted);
+    make_dashboard_json_self(
+        json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":0,\"active\":false,"
+        "\"timed_out_count\":0,\"node_count\":2,\"nodes\":["
+        "{\"name\":\"a\",\"age_ms\":10,\"timed_out\":false},"
+        "{\"name\":\"b\",\"age_ms\":20,\"timed_out\":false}]}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "not ready after identity-consistent healthy degrade");
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* main                                                        */
 /* ══════════════════════════════════════════════════════════ */
@@ -1571,6 +1626,7 @@ int main(void) {
     test_monitor_r2_remote_negative();
     test_monitor_r3_degrade_unknown();
     test_monitor_r4_degrade_inconsistent();
+    test_monitor_r5_degrade_identity();
 
     printf("\n╔════════════════════════════════╗\n");
     printf("║  Tests: %3d passed, %3d failed  ║\n", g_passed, g_failed);

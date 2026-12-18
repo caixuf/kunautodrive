@@ -556,12 +556,15 @@ static size_t build_sse_json_dyn(MonitorServer* ms, char** buf, size_t* cap) {
      * remote_expired（只计一次，valid 清除后不再重复）。 */
     pthread_mutex_lock(&ms->remote_mutex);
     uint64_t remote_now_us = clock_now_monotonic_wall_us();
+    /* 阈值每轮扫描取一次快照（R5）：循环内逐源现读 env，
+     * 并发 setenv 时同轮不同源可用不同阈值判过期。 */
+    const double remote_stale_sec = monitor_remote_stats_stale_sec();
     for (int r = 0; r < ms->remote_count; r++) {
         RemoteSource* src = &ms->remote[r];
         if (!src->valid) continue;
         double src_age = remote_now_us > src->received_us
             ? (double)(remote_now_us - src->received_us) / 1000000.0 : 0.0;
-        if (src_age > monitor_remote_stats_stale_sec()) {
+        if (src_age > remote_stale_sec) {
             src->valid = false;
             fresh_bump(ms, &ms->fresh_stats.remote_expired);
             continue;
@@ -909,12 +912,29 @@ static void handle_sse(int fd, MonitorServer* ms) {
 
 /* ── POST 请求体读取 ────────────────────────────────────── */
 
-static char* read_post_body(int fd, const char* req, ssize_t req_len, size_t max_size) {
-    const char* content_len_header = strstr(req, "Content-Length:");
-    if (!content_len_header) return NULL;
+/* header_value 定义在 guard 段（下方），body 读取与 guard 必须
+ * 同源读头：此前 strstr("Content-Length:") 大小写敏感、能在
+ * 其它头值/body 里误匹配、atoi 吃尾随垃圾（"10abc" 当 10），
+ * 与代理/浏览器的 CL 理解分叉是走私族形态（R5）。 */
+static bool header_value(const char* req, const char* name,
+                         char* out, size_t out_sz);
 
-    int content_len = atoi(content_len_header + 15);
-    if (content_len <= 0 || (size_t)content_len > max_size) return NULL;
+static char* read_post_body(int fd, const char* req, ssize_t req_len, size_t max_size) {
+    char cl_buf[32];
+    if (!header_value(req, "Content-Length", cl_buf, sizeof(cl_buf)))
+        return NULL;
+    /* CL 严格十进制：纯数字、无符号/空格/逗号/尾随垃圾、
+     * 无前导零（"010" 在个别代理按八进制理解，不留分叉）。
+     * 重复 CL / Transfer-Encoding 已在 guard 入口拒收。 */
+    if (!cl_buf[0] || (cl_buf[0] == '0' && cl_buf[1] != '\0'))
+        return NULL;
+    size_t content_len = 0;
+    for (const char* q = cl_buf; *q; q++) {
+        if (*q < '0' || *q > '9') return NULL;
+        content_len = content_len * 10 + (size_t)(*q - '0');
+        if (content_len > max_size) return NULL;
+    }
+    if (content_len == 0) return NULL;
 
     const char* body_start = strstr(req, "\r\n\r\n");
     if (!body_start) return NULL;
@@ -927,14 +947,14 @@ static char* read_post_body(int fd, const char* req, ssize_t req_len, size_t max
     size_t req_used = (size_t)(body_start - req);
     if (req_len > 0 && (size_t)req_len > req_used) {
         size_t already = (size_t)req_len - req_used;
-        if (already > (size_t)content_len) already = (size_t)content_len;
+        if (already > content_len) already = content_len;
         memcpy(body, body_start, already);
         total = already;
     }
 
     /* Loop to handle partial reads on sockets */
-    while (total < (size_t)content_len) {
-        ssize_t n = read(fd, body + total, (size_t)content_len - total);
+    while (total < content_len) {
+        ssize_t n = read(fd, body + total, content_len - total);
         if (n <= 0) {
             free(body);
             return NULL;
@@ -1348,6 +1368,14 @@ static int header_count(const char* req, const char* name) {
 static bool headers_malformed(const char* req) {
     const char* p = strstr(req, "\r\n");
     if (!p) return true;  /* 连请求行都无 CRLF */
+    /* 请求行同样扫裸 LF/CR 与控制字符（R5：此前只扫头区，
+     * "GET /x HTTP/1.1\nX-A: 1\r\n..." 裸 LF 混在请求行里
+     * 照常 200，与"裸 LF 一律拒"宣称差一格）。HTAB 在请求行
+     * 里也不是合法分隔符，一并拒。 */
+    for (const char* q = req; q < p; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (c < 0x20 || c == 0x7f) return true;
+    }
     p += 2;
     while (p[0] != '\r' && p[0] != '\0') {
         if (p[0] == ' ' || p[0] == '\t') return true;  /* obs-fold */
@@ -1358,6 +1386,13 @@ static bool headers_malformed(const char* req) {
             if (*q == '\n' || *q == '\r') return true;
         const char* colon = memchr(p, ':', (size_t)(eol - p));
         if (!colon || colon == p) return true;
+        /* 头值控制字符拒收（HTAB 除外，obs-text >=0x80 放行）：
+         * "Sec-Fetch-Site: cross-site\x0b" 精确匹配落空曾放行，
+         * 代理若规范化掉控制字符就是理解分叉（R5）。 */
+        for (const char* q = colon + 1; q < eol; q++) {
+            unsigned char c = (unsigned char)*q;
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return true;
+        }
         for (const char* q = p; q < colon; q++) {
             unsigned char c = (unsigned char)*q;
             bool token = (c >= 'a' && c <= 'z') ||
@@ -1560,6 +1595,13 @@ static bool request_guard(int fd, MonitorServer* ms, const char* req,
         header_count(req, "Sec-Fetch-Site") > 1) {
         return guard_403(fd, "duplicate header");
     }
+    /* 重复 Content-Length 首胜、TE+CL 共存是请求走私最经典
+     * 形态（R5：双 CL 此前回 200 执行）。本服务不支持
+     * chunked，Transfer-Encoding 出现即拒，不做半套解析。 */
+    if (header_count(req, "Content-Length") > 1 ||
+        header_count(req, "Transfer-Encoding") > 0) {
+        return guard_403(fd, "duplicate content-length");
+    }
     bool is_post = strcmp(method, "POST") == 0;
     bool is_get = strcmp(method, "GET") == 0;
     bool control = is_post && is_control_post(path);
@@ -1576,7 +1618,7 @@ static bool request_guard(int fd, MonitorServer* ms, const char* req,
         char fetch_site[64];
         if (header_value(req, "Sec-Fetch-Site", fetch_site,
                          sizeof(fetch_site)) &&
-            strcmp(fetch_site, "cross-site") == 0) {
+            strcasecmp(fetch_site, "cross-site") == 0) {
             return guard_403(fd, "cross-site request refused");
         }
     }
@@ -2719,9 +2761,63 @@ static void handle_client(int fd, MonitorServer* ms) {
         }
 
         char req[4096];
-        ssize_t n = read(fd, req, sizeof(req) - 1);
+        /* 分段读到头结束（R5）：此前单次 read 就 dispatch，
+         * TCP 分段（慢网/代理/大 cookie 头）把合法请求切成
+         * 两段时首段无完整头区被 guard 403 误杀。现循环读
+         * 到 \r\n\r\n、裸 LF（畸形，交 guard 拒）、缓冲满、
+         * EOF 或 5s 截止；body 字节若已随头到达原样保留在
+         * req 里给 read_post_body，不多读 body 本身。 */
+        ssize_t n = 0;
+        {
+            uint64_t deadline_us = clock_now_monotonic_wall_us() +
+                                   5000000ULL;
+            while (n < (ssize_t)sizeof(req) - 1) {
+                req[n] = '\0';
+                if (n >= 4 && strstr(req, "\r\n\r\n")) break;
+                bool bare_lf = false;
+                for (ssize_t i = 0; i < n; i++)
+                    if (req[i] == '\n' && (i == 0 || req[i - 1] != '\r'))
+                        bare_lf = true;
+                if (bare_lf) break;
+                if (n > 0) {
+                    if (!ms->running) { close(fd); return; }
+                    if (clock_now_monotonic_wall_us() >= deadline_us)
+                        break;  /* 头不完整，交 guard 403 */
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(fd, &rfds);
+                    struct timeval tv = { .tv_sec = 0,
+                                          .tv_usec = 500000 };
+                    int sret = select(fd + 1, &rfds, NULL, NULL, &tv);
+                    if (sret == 0) continue;
+                    if (sret < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                }
+                ssize_t r = read(fd, req + n, sizeof(req) - 1 - (size_t)n);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (r == 0) break;  /* EOF：已有字节交 guard 判定 */
+                n += r;
+            }
+        }
         if (n <= 0) { close(fd); return; }
         req[n] = '\0';
+        /* 头区内嵌 NUL：C 字符串解析会在 NUL 处截断，后面的
+         * 头对 guard 不可见（重复 Host/CL 可藏在 NUL 后）。
+         * 长度感知检查必须在 dispatch 前做。 */
+        {
+            const char* hdr_end = strstr(req, "\r\n\r\n");
+            size_t hdr_len = hdr_end ? (size_t)(hdr_end - req) + 4
+                                     : (size_t)n;
+            if (memchr(req, '\0', hdr_len) != NULL) {
+                guard_403(fd, "malformed header");
+                return;
+            }
+        }
 
         /* 解析 Accept-Encoding（gzip 协商） */
         char accept_encoding[64] = {0};
@@ -2984,6 +3080,30 @@ void monitor_server_stop(MonitorServer* ms) {
         usleep(10000);
     }
     #undef MONITOR_SHUTDOWN_WAIT_ITERS
+#ifndef _WIN32
+    /* sim/run demo 回收（R5）：demo setsid 自成进程组，停服
+     * 时无人 kill 它就成孤儿长驻。先 WNOHANG 收已退出的
+     * （僵尸 pid 未回收前不会被复用，kill 组安全），仍活
+     * 着则整组 SIGTERM、1s 不退 SIGKILL 并回收。 */
+    pthread_mutex_lock(&g_route_demo_mu);
+    if (g_route_demo_pid > 0) {
+        pid_t demo = g_route_demo_pid;
+        g_route_demo_pid = 0;
+        if (waitpid(demo, NULL, WNOHANG) == 0) {
+            if (kill(-demo, SIGTERM) != 0) kill(demo, SIGTERM);
+            bool reaped = false;
+            for (int i = 0; i < 100 && !reaped; i++) {
+                if (waitpid(demo, NULL, WNOHANG) > 0) reaped = true;
+                else usleep(10000);
+            }
+            if (!reaped) {
+                if (kill(-demo, SIGKILL) != 0) kill(demo, SIGKILL);
+                while (waitpid(demo, NULL, 0) < 0 && errno == EINTR) {}
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_route_demo_mu);
+#endif
     printf("[monitor_server] Stopped\n");
 }
 
@@ -3043,13 +3163,14 @@ void monitor_server_inject_remote_stats(MonitorServer* ms, const StatsPacket* pk
 
     pthread_mutex_lock(&ms->remote_mutex);
     /* 分配前先过期扫描：8 个死源占满且无人读 summary/SSE 时，
-     * 新源不许被死槽挡在门外（过期只计一次）。 */
+     * 新源不许被死槽挡在门外（过期只计一次）。阈值取一次快照。 */
+    const double remote_stale_sec = monitor_remote_stats_stale_sec();
     for (int i = 0; i < ms->remote_count; i++) {
         RemoteSource* src = &ms->remote[i];
         if (!src->valid) continue;
         double src_age = now_mono_us > src->received_us
             ? (double)(now_mono_us - src->received_us) / 1000000.0 : 0.0;
-        if (src_age > monitor_remote_stats_stale_sec()) {
+        if (src_age > remote_stale_sec) {
             src->valid = false;
             fresh_bump(ms, &ms->fresh_stats.remote_expired);
         }
@@ -3110,13 +3231,14 @@ void monitor_server_get_remote_stats_summary(MonitorServer* ms,
     uint64_t published = 0, delivered = 0, dropped = 0;
     if (ms) {
         uint64_t now_us = clock_now_monotonic_wall_us();
+        const double remote_stale_sec = monitor_remote_stats_stale_sec();
         pthread_mutex_lock(&ms->remote_mutex);
         for (int r = 0; r < ms->remote_count; r++) {
             RemoteSource* src = &ms->remote[r];
             if (!src->valid) continue;
             double age = now_us > src->received_us
                 ? (double)(now_us - src->received_us) / 1000000.0 : 0.0;
-            if (age > monitor_remote_stats_stale_sec()) {
+            if (age > remote_stale_sec) {
                 /* 死源过期：计数不再累加，过期只计一次。 */
                 src->valid = false;
                 fresh_bump(ms, &ms->fresh_stats.remote_expired);
@@ -3158,6 +3280,10 @@ static bool json_object_has_duplicate_keys(cJSON* obj) {
         }
     }
     return false;
+}
+
+static int cmp_strp(const void* a, const void* b) {
+    return strcmp(*(const char* const*)a, *(const char* const*)b);
 }
 
 static bool dashboard_schema_ok(cJSON* root, const char** self_out,
@@ -3211,14 +3337,18 @@ static bool dashboard_schema_ok(cJSON* root, const char** self_out,
                 v > 100000 || v != (double)(int)v) return false;
             *outs[i] = (int)v;
         }
-        /* 帧内对账（R4）：三字段齐全时，degrade.nodes[] 逐节点
-         * 证据必须与汇总字段自洽——长度==node_count、timed_out
-         * 为 true 的个数==timed_out_count、lost 必 timed_out、
-         * active（若带）与 level>0 一致。生产者 monitor_node
-         * 恒同源导出四者；对不上说明帧被拼凑/截断/版本漂移，
-         * readiness 按 degrade_inconsistent 不 ready（帧仍接受
-         * 展示）。nodes 缺失/非数组/条目非对象/timed_out 非
-         * bool 同样不一致，不许只报汇总数换 ready。 */
+        /* 帧内对账（R4+R5）：三字段齐全时，degrade.nodes[]
+         * 逐节点证据必须与汇总字段自洽——长度==node_count、
+         * timed_out 为 true 的个数==timed_out_count、lost 必
+         * timed_out、active（若带）与 level>0 一致；且身份
+         * 认人（R5：此前只数个数，同名重复两条/无 name 条目/
+         * 条目内重复键 timed_out 首末错位都能凑数 ready）——
+         * 每条 name 必填非空、组内不重名、条目无重复键。
+         * 生产者 monitor_node 恒同源导出；对不上说明帧被
+         * 拼凑/截断/版本漂移，readiness 按
+         * degrade_inconsistent 不 ready（帧仍接受展示）。
+         * nodes 缺失/非数组/条目非对象/timed_out 非 bool
+         * 同样不一致，不许只报汇总数换 ready。 */
         if (*degrade_level_out >= 0 && *degrade_timed_out_out >= 0 &&
             *degrade_node_count_out >= 0) {
             cJSON* dnodes =
@@ -3234,22 +3364,56 @@ static bool dashboard_schema_ok(cJSON* root, const char** self_out,
                             (*degrade_level_out > 0)));
             int timed_out_seen = 0;
             if (ok) {
-                for (cJSON* e = dnodes->child; e; e = e->next) {
+                /* 身份判重走排序 O(n log n)：node_count 上限
+                 * 100000，O(n^2) 两两比对是 crafted 帧的
+                 * CPU 放大面。 */
+                const char** names = NULL;
+                if (*degrade_node_count_out > 0) {
+                    names = (const char**)malloc(
+                        sizeof(*names) *
+                        (size_t)*degrade_node_count_out);
+                    if (!names) ok = false;
+                }
+                int name_count = 0;
+                for (cJSON* e = dnodes->child; ok && e; e = e->next) {
                     cJSON* to = cJSON_IsObject(e)
                         ? cJSON_GetObjectItemCaseSensitive(e, "timed_out")
                         : NULL;
                     cJSON* lost = cJSON_IsObject(e)
                         ? cJSON_GetObjectItemCaseSensitive(e, "lost")
                         : NULL;
+                    cJSON* nm = cJSON_IsObject(e)
+                        ? cJSON_GetObjectItemCaseSensitive(e, "name")
+                        : NULL;
+                    cJSON* age = cJSON_IsObject(e)
+                        ? cJSON_GetObjectItemCaseSensitive(e, "age_ms")
+                        : NULL;
                     if (!to || !cJSON_IsBool(to) ||
                         (lost && !cJSON_IsBool(lost)) ||
                         (lost && cJSON_IsTrue(lost) &&
-                         !cJSON_IsTrue(to))) {
+                         !cJSON_IsTrue(to)) ||
+                        json_object_has_duplicate_keys(e) ||
+                        !cJSON_IsString(nm) || !nm->valuestring[0] ||
+                        strlen(nm->valuestring) >= 128 ||
+                        (age && (!cJSON_IsNumber(age) ||
+                                 !isfinite(age->valuedouble) ||
+                                 age->valuedouble < 0))) {
                         ok = false;
                         break;
                     }
+                    names[name_count++] = nm->valuestring;
                     if (cJSON_IsTrue(to)) timed_out_seen++;
                 }
+                if (ok && name_count > 1) {
+                    qsort(names, (size_t)name_count, sizeof(*names),
+                          cmp_strp);
+                    for (int i = 1; i < name_count; i++)
+                        if (strcmp(names[i - 1], names[i]) == 0) {
+                            ok = false;
+                            break;
+                        }
+                }
+                free(names);
             }
             *degrade_consistent_out =
                 ok && timed_out_seen == *degrade_timed_out_out;
