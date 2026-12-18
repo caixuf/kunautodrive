@@ -47,12 +47,15 @@ if [ "$PACKAGE_MODE" = true ]; then
 fi
 
 echo "[1/4] Building..."
-cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCMAKE_INSTALL_PREFIX="$PREFIX" > /dev/null 2>&1
+# 发布路径依赖契约：默认 strict（pin+clean），与 CI 同口径；确需本地
+# 联调 sibling 检出时显式 KUN_STRICT_DEPS=OFF 覆盖，不许静默未校验发布。
+STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS:-ON}"
+cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCMAKE_INSTALL_PREFIX="$PREFIX" "$STRICT_ARG" > /dev/null 2>&1
 cmake --build "$BUILD_DIR" -j$(nproc) 2>/dev/null
 cmake -S "$ROOT/modules/adas_nodes" -B "$NODES_BUILD_DIR" \
     -DFLOWENGINE_BUILD="$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-    -DCMAKE_INSTALL_PREFIX="$PREFIX" > /dev/null 2>&1
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" "$STRICT_ARG" > /dev/null 2>&1
 cmake --build "$NODES_BUILD_DIR" -j$(nproc) 2>/dev/null
 echo "[2/4] Installing..."
 cmake --install "$BUILD_DIR" 2>/dev/null

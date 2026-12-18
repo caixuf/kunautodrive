@@ -45,7 +45,8 @@ jobs:
           cmake -S . -B build-win -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DFLOWENGINE_ALLOW_NO_EIGEN=ON \
-            -DFLOW_BUILD_BOOK_EXAMPLES=OFF
+            -DFLOW_BUILD_BOOK_EXAMPLES=OFF \
+            -DKUN_STRICT_DEPS=ON
 
       - name: Build Win32 IPC tests
         shell: msys2 {0}

@@ -180,7 +180,7 @@ function(kun_add_lanelet2)
         else()
           message(FATAL_ERROR
             "Lanelet2 main-build record ${_ll2_main_record} is not a "
-            "valid schema=1 record with an enabled key, so enabled/source "
+            "valid schema=1 record with an enabled key (missing/invalid: ${_ll2_rec_MISSING}), so enabled/source "
             "consistency cannot be verified. Re-run the main project "
             "configure to rewrite it, or pass "
             "-DKUN_ALLOW_UNVERIFIED_DEPS=ON for local plugin-only "

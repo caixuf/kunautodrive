@@ -38,8 +38,18 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
     FATAL 报 skew。
 17. strict+dirty：记录与实际一致但树 dirty，strict → FATAL。
 18. opt-out 遇 skew：记录可用且来源偏斜时 opt-out 不放行，仍 FATAL。
-20. 静态门禁：ci.yml/build.sh 不许出现未校验放行口（新旧名都禁），
-    ci.yml 每个主/插件 configure 带 strict，build.sh 转发 strict。
+20. 静态门禁：全部 workflow/build.sh/deploy.sh 不许出现未校验放行口
+    （新旧名都禁）；每个 workflow 里每条 cmake configure 命令块
+    （续行合并后判定）必须带 -DKUN_STRICT_DEPS=ON 且不许后置 =OFF
+    覆盖；build.sh 转发 strict，deploy.sh 发布路径默认 strict。
+21. ignored 新增 .inl：R4 清单扩展名漏网形态（亲跑 rc=0），补清单后拦。
+22. ignored 新增 builders/gen.h：R4 排除正则 ^build[^/]*/ 过宽把源码
+    目录整棵排除（亲跑 rc=0），收窄到 build//build-*/build_*/ 后拦。
+23. assume-unchanged 隐藏改头文件：porcelain 装瞎，隐藏标志+清单拦。
+24. schema=2 记录：未来格式不许按 v1 硬解，FATAL 明示不可用。
+25. 重复键记录：last-wins 不许，FATAL。
+26. enabled=2 记录：值域外不许把 mismatch 两分支都绕过，FATAL。
+27. opt-out 遇 content 变更：放行口只盖无记录，已证内容变更仍 FATAL。
 
 正例：
 10. writer 侧：主 configure 用的 kun_dep_write_record 写出的记录内容
@@ -55,6 +65,7 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -481,30 +492,172 @@ def main() -> int:
             "UNVERIFIED", "deprecated", "KUN_ALLOW_UNVERIFIED_DEPS"],
             absent=["consistency cannot be verified"]))
 
-        # 20. 静态门禁：ci.yml/build.sh 禁未校验放行口（新旧名），
-        # ci.yml 每个主/插件 configure 带 strict，build.sh 转发 strict。
-        ci_text = (ROOT / ".github/workflows/ci.yml").read_text()
-        build_sh = (ROOT / "build.sh").read_text()
+        # 20. 静态门禁：全部 workflow + build.sh/deploy.sh 禁未校验
+        # 放行口（新旧名）；每条 cmake configure 命令块（反斜杠续行
+        # 合并、注释行剔除后判定）必须带 strict=ON 且无后置 =OFF
+        # 覆盖 —— R4 只扫 ci.yml 三种行首形态，windows-ipc.yml 的
+        # configure 就在门禁眼皮底下漏了 strict。
         problems = []
-        for label, text in (("ci.yml", ci_text), ("build.sh", build_sh)):
+        wf_dir = ROOT / ".github/workflows"
+        scan_files = sorted(wf_dir.glob("*.yml")) + \
+            sorted(wf_dir.glob("*.yaml"))
+        if not scan_files:
+            problems.append("no workflow files found")
+        for wf in scan_files:
+            text = wf.read_text()
+            if "KUN_ALLOW_UNVERIFIED" in text:
+                problems.append(f"{wf.name} contains unverified opt-out")
+            # 合并续行成逻辑行，剔除纯注释行（注释含 strict 不算数）。
+            logical = []
+            buf = ""
+            for ln in text.splitlines():
+                s = ln.strip()
+                if s.startswith("#"):
+                    continue
+                if s.endswith("\\"):
+                    buf += s[:-1] + " "
+                    continue
+                logical.append(buf + s)
+                buf = ""
+            if buf:
+                logical.append(buf)
+            for cmd in logical:
+                if not re.search(r"\bcmake\b", cmd):
+                    continue
+                if re.search(r"cmake\s+--(build|install|version)", cmd) \
+                        or re.search(r"cmake\s+-E\b", cmd):
+                    continue
+                if not (re.search(r"\s-S\s", cmd)
+                        or re.search(r"cmake\s+-B\s", cmd)):
+                    continue
+                if "-DKUN_STRICT_DEPS=ON" not in cmd:
+                    problems.append(
+                        f"{wf.name} configure without strict: {cmd[:90]}")
+                if "-DKUN_STRICT_DEPS=OFF" in cmd:
+                    problems.append(
+                        f"{wf.name} configure strict overridden OFF: "
+                        f"{cmd[:90]}")
+        for label, rel in (("build.sh", "build.sh"),
+                           ("deploy.sh", "scripts/deploy.sh")):
+            text = (ROOT / rel).read_text()
             if "KUN_ALLOW_UNVERIFIED" in text:
                 problems.append(f"{label} contains unverified opt-out")
-        ci_lines = ci_text.splitlines()
-        for i, ln in enumerate(ci_lines):
-            s = ln.strip()
-            if s.startswith("run: cmake -S . -B ") \
-                    or s.startswith("cmake -S . -B ") \
-                    or s.startswith("cmake -B build/modules/adas_nodes"):
-                # 多行 configure（mingw）strict 在续行，合并后三行判。
-                joined = " ".join(ci_lines[i:i + 3])
-                if "KUN_STRICT_DEPS=ON" not in joined:
-                    problems.append(f"ci configure without strict: {s}")
-        if "KUN_STRICT_DEPS" not in build_sh:
-            problems.append("build.sh does not forward KUN_STRICT_DEPS")
+            if "KUN_STRICT_DEPS" not in text:
+                problems.append(f"{label} does not forward KUN_STRICT_DEPS")
+        deploy_text = (ROOT / "scripts/deploy.sh").read_text()
+        if "KUN_STRICT_DEPS:-ON" not in deploy_text:
+            problems.append("deploy.sh strict is not default-ON")
         ok = not problems
         print(f"{'PASS' if ok else 'FAIL'} static-ci-strict-no-optout"
               + ("" if ok else f": {problems}"))
         results.append(ok)
+
+        # 21. ignored 新增 .inl（R4 清单漏网形态，亲跑 rc=0 放行）
+        case, root = fresh_case(base, "c21")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling, git_init=True)
+        (sibling / ".gitignore").write_text("*.inl\n")
+        subprocess.run([GIT, "-C", str(sibling), "add", ".gitignore"],
+                       check=True)
+        subprocess.run([GIT, "-C", str(sibling), "-c", "user.name=gate",
+                        "-c", "user.email=gate@example.invalid",
+                        "commit", "-qm", "ignore inl"], check=True)
+        write_record_via_cmake(
+            case, root, case / "main-build/kun_flowcoro_source.txt", sibling)
+        (sibling / "include/flowcoro/detail.inl").write_text(
+            "#define KUN_ABI_BREAK 1\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("ignored-inl-added", rc, out, [
+            "content changed since the main build"]))
+
+        # 22. ignored 新增 builders/gen.h（R4 排除正则过宽漏网形态）
+        case, root = fresh_case(base, "c22")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling, git_init=True)
+        (sibling / ".gitignore").write_text("builders/\n")
+        subprocess.run([GIT, "-C", str(sibling), "add", ".gitignore"],
+                       check=True)
+        subprocess.run([GIT, "-C", str(sibling), "-c", "user.name=gate",
+                        "-c", "user.email=gate@example.invalid",
+                        "commit", "-qm", "ignore builders"], check=True)
+        write_record_via_cmake(
+            case, root, case / "main-build/kun_flowcoro_source.txt", sibling)
+        (sibling / "builders").mkdir()
+        (sibling / "builders/gen.h").write_text("#define KUN_ABI_BREAK 1\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("ignored-builders-header-added", rc, out, [
+            "content changed since the main build"]))
+
+        # 23. assume-unchanged 隐藏改头文件
+        case, root = fresh_case(base, "c23")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling, git_init=True)
+        write_record_via_cmake(
+            case, root, case / "main-build/kun_flowcoro_source.txt", sibling)
+        subprocess.run([GIT, "-C", str(sibling), "update-index",
+                        "--assume-unchanged",
+                        "include/flowcoro/rt_executor.h"], check=True)
+        (sibling / "include/flowcoro/rt_executor.h").write_text(
+            "#pragma once\n// hidden ABI change\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("assume-unchanged-hidden-edit", rc, out, [
+            "content changed since the main build"]))
+
+        # 24. schema=2 记录不许按 v1 硬解
+        case, root = fresh_case(base, "c24")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling)
+        rec = case / "main-build/kun_flowcoro_source.txt"
+        write_record(rec, str(sibling))
+        rec.write_text(rec.read_text().replace("schema=1", "schema=2", 1))
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("record-schema2-rejected", rc, out, [
+            "not a valid schema=1 record", "SCHEMA=1"]))
+
+        # 25. 重复键记录（last-wins 不许）
+        case, root = fresh_case(base, "c25")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling)
+        rec = case / "main-build/kun_flowcoro_source.txt"
+        write_record(rec, str(sibling))
+        with rec.open("a") as fh:
+            fh.write(f"source={case}/elsewhere\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("record-duplicate-key-rejected", rc, out, [
+            "not a valid schema=1 record", "duplicate:SOURCE"]))
+
+        # 26. enabled=2 记录（值域外绕过 mismatch 两分支）
+        case, root = fresh_case(base, "c26")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling)
+        write_record_via_cmake(
+            case, root, case / "main-build/kun_flowcoro_source.txt", sibling)
+        write_record(case / "main-build/kun_lanelet2_source.txt",
+                     str(case / "lanelet2-main"), enabled="2")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("record-enabled2-rejected", rc, out, [
+            "not a valid schema=1 record", "ENABLED"]))
+
+        # 27. opt-out 遇 content 变更仍 FATAL
+        case, root = fresh_case(base, "c27")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling, git_init=True)
+        write_record_via_cmake(
+            case, root, case / "main-build/kun_flowcoro_source.txt", sibling)
+        (sibling / "include/flowcoro/rt_executor.h").write_text(
+            "#pragma once\n// changed after main configure\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build",
+            "-DKUN_ALLOW_UNVERIFIED_DEPS=ON")
+        results.append(check_fail("opt-out-content-change-still-fatal",
+                                  rc, out, [
+            "content changed since the main build", "does not bypass"]))
 
     print(f"build-deps negative gate: {sum(results)}/{len(results)} passed")
     return 0 if all(results) else 1

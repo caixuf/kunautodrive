@@ -13,15 +13,25 @@
 #   2. pin 校验：实际 rev ≠ 锁定 rev 或工作树 dirty → WARNING 明示
 #      「未用锁定版」；KUN_STRICT_DEPS=ON（CI/发布）时升 FATAL。CI 的
 #      主/插件 configure 一律传 strict（ci.yml），build.sh 经环境变量
-#      KUN_STRICT_DEPS 转发。
+#      KUN_STRICT_DEPS 转发；windows-ipc.yml 同样传 strict，
+#      scripts/deploy.sh 发布路径默认 strict（env 可显式覆盖）。
 #   3. 记录缺失 fail-closed：插件找不到主构建记录（老主构建未重新
 #      configure，或 FLOWENGINE_BUILD 指错目录）→ FATAL，不许 WARNING
 #      放行装作校验过。确需跳过（如只编插件做本地联调）显式传
 #      -DKUN_ALLOW_UNVERIFIED_DEPS=ON，WARNING 明示未校验；opt-out 只
 #      放行「无记录/记录不可用」，来源偏斜与内容变更照样 FATAL。
 #      旧名 KUN_ALLOW_UNVERIFIED_FLOWCORO 兼容保留（传了会 WARNING 提示
-#      改名）；ci.yml/build.sh 出现任一 opt-out 名由负例 gate 拦下 ——
-#      CI 不许未校验构建，build.sh 不许把放行口转发成默认行为。
+#      改名）；全部 workflow/build.sh/deploy.sh 出现任一 opt-out 名
+#      由负例 gate 拦下 —— CI 不许未校验构建，脚本不许转发成默认。
+#
+# 绑定窗口明说（TOCTOU）：content 对账发生在主/插件两次 configure
+# 之间，记录是「configure 期选定的来源」，不是「构建成功」的证明；
+# 插件 configure 之后、编译之前树再变，本契约不做 build-time 复检，
+# .so 可能编进新内容。本地联调改依赖后须重跑两次 configure（或至少
+# 插件 configure 让对账重新发生），别把 content 当全程不变式。
+# opt-out 同理：-DKUN_ALLOW_UNVERIFIED_DEPS=ON 一次进 CMakeCache 后
+# 该构建目录每次 configure 都放行（每次 WARNING 明示），清 cache 或
+# 传 =OFF 才解除。
 #
 # 威胁模型明说：记录是构建目录里的明文，防的是意外偏斜/漂移（选错树、
 # 两次 configure 之间树变了），不防伪造 —— 同用户进程改记录文件或伪造
@@ -122,7 +132,8 @@ endfunction()
 # content = 工作树内容哈希，绑定「实际编译输入」而不只是 rev/dirty 布尔：
 #   - git diff HEAD 全文（已跟踪文件相对 HEAD 的改动）；
 #   - 未跟踪文件清单 + 逐文件 SHA256；
-#   - 编译输入清单哈希：树内全部 *.h/*.hpp/*.c/*.cpp/*.cc/*.cxx/*.cmake
+#   - 编译输入清单哈希：树内全部 *.h/*.hpp/*.hh/*.hxx/*.inl/*.tcc/
+#     *.ipp/*.c/*.cpp/*.cc/*.cxx/*.cu/*.cuh/*.def/*.cmake/*.cmake.in
 #     与 CMakeLists.txt 的相对路径 + 逐文件 SHA256（直读文件字节，不经
 #     git）。这一层盖住 git 看不见的改动：ignored 的新增头文件、
 #     assume-unchanged/skip-worktree 隐藏的头文件改动、非 git 树的内容
@@ -133,8 +144,11 @@ endfunction()
 # content 本身没有「pinned 树的期望哈希」可比（换行符/检出差异使跨机
 # 期望值不可靠），不宣称能验「内容等于 pinned 原版」。非编译输入的
 # 已跟踪文件被 skip-worktree 隐藏改动不在 content 面内（不影响编译）。
-# 顶层 build*/ 与 .git/ 不入清单（构建产物不是源码输入，同级检出里
-# 跑过构建不该让每次 reconfigure 都报内容变更）。
+# 顶层真实构建目录 build/、build-*/、build_*/ 与 .git/ 不入清单
+# （构建产物不是源码输入，同级检出里跑过构建不该让每次 reconfigure
+# 都报内容变更）；builders/、buildsystem/ 这类源码目录照常入清单 ——
+# R4 的 ^build[^/]*/ 过宽，整棵源码目录被排除是亲跑实锤的漏网形态。
+# 清单口径与升 pin 时同步核对：上游新增其它编译输入扩展名须补这里。
 function(kun_dep_git_state dir out_rev out_dirty out_content)
   set(_rev "unknown")
   set(_dirty "unknown")
@@ -192,11 +206,15 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
   endif()
   # 编译输入清单：直读字节，git 的 ignore/隐藏标志都绕不过去。
   file(GLOB_RECURSE _inputs LIST_DIRECTORIES false RELATIVE "${dir}"
-    "${dir}/*.h" "${dir}/*.hpp" "${dir}/*.c" "${dir}/*.cpp"
-    "${dir}/*.cc" "${dir}/*.cxx" "${dir}/*.cmake" "${dir}/CMakeLists.txt")
+    "${dir}/*.h" "${dir}/*.hpp" "${dir}/*.hh" "${dir}/*.hxx"
+    "${dir}/*.inl" "${dir}/*.tcc" "${dir}/*.ipp" "${dir}/*.c"
+    "${dir}/*.cpp" "${dir}/*.cc" "${dir}/*.cxx" "${dir}/*.cu"
+    "${dir}/*.cuh" "${dir}/*.def" "${dir}/*.cmake" "${dir}/*.cmake.in"
+    "${dir}/CMakeLists.txt")
   set(_kept "")
   foreach(_rel IN LISTS _inputs)
-    if(_rel MATCHES "^\\.git/" OR _rel MATCHES "^build[^/]*/")
+    if(_rel MATCHES "^\\.git/" OR _rel MATCHES "^build/"
+       OR _rel MATCHES "^build-[^/]*/" OR _rel MATCHES "^build_[^/]*/")
       continue()
     endif()
     list(APPEND _kept "${_rel}")
@@ -240,14 +258,19 @@ endfunction()
 # kun_dep_read_record(<path> <prefix>)
 # 解析 key=value 记录到 <prefix>_SCHEMA/_SOURCE/_REV/_DIRTY/_CONTENT/
 # _PINNED/_ORIGIN/_STRICT/_ENABLED（缺键为空串）。_VALID=1 仅当
-# schema=1 且必需键齐全（schema/source/rev/dirty/content/pinned/
-# origin/strict；enabled 仅可选依赖有，调用方按需另查）；_MISSING 列
-# 缺失必需键。R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；R3 记录
-# （无 schema/content）同样 _VALID=0 —— 调用方按「记录不可用」处理，
+# schema=1、必需键齐全且值合法：重复键、必需键空值、enabled∉{0,1}、
+# dirty∉{0,1,unknown}、strict∉{0,1}、rev 非 40 位 hex/unknown、
+# pinned 非 40 位 hex、content 非 64 位 hex（enabled=0 的禁用记录
+# content=none、source 可空，其余 source 必须非空）一律 _VALID=0，
+# _MISSING 列缺失/非法项。只查键存在不查值会让 enabled=2 这类记录
+# 把 mismatch 检查两分支都绕过去（R4 可靠性席实锤形态）。
+# R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；R3 记录（无
+# schema/content）同样 _VALID=0 —— 调用方按「记录不可用」处理，
 # 不许把旧记录当校验通过，重跑主 configure 即升级。
 function(kun_dep_read_record path prefix)
   foreach(_k SCHEMA SOURCE REV DIRTY CONTENT PINNED ORIGIN STRICT ENABLED)
     set(${prefix}_${_k} "" PARENT_SCOPE)
+    set(_v_${_k} "")
   endforeach()
   set(${prefix}_LEGACY "0" PARENT_SCOPE)
   set(${prefix}_VALID "0" PARENT_SCOPE)
@@ -255,47 +278,82 @@ function(kun_dep_read_record path prefix)
   file(STRINGS "${path}" _lines)
   set(_saw_kv FALSE)
   set(_seen "")
+  set(_bad "")
   foreach(_line IN LISTS _lines)
     if(_line MATCHES "^([a-z]+)=(.*)$")
       set(_saw_kv TRUE)
       string(TOUPPER "${CMAKE_MATCH_1}" _key)
-      set(${prefix}_${_key} "${CMAKE_MATCH_2}" PARENT_SCOPE)
+      if(_key IN_LIST _seen)
+        list(APPEND _bad "duplicate:${_key}")
+      endif()
       list(APPEND _seen "${_key}")
+      set(_v_${_key} "${CMAKE_MATCH_2}")
+      set(${prefix}_${_key} "${CMAKE_MATCH_2}" PARENT_SCOPE)
     endif()
   endforeach()
   if(NOT _saw_kv)
     set(${prefix}_LEGACY "1" PARENT_SCOPE)
     return()
   endif()
-  set(_missing "")
+  set(_missing "${_bad}")
   foreach(_req SCHEMA SOURCE REV DIRTY CONTENT PINNED ORIGIN STRICT)
     if(NOT _req IN_LIST _seen)
       list(APPEND _missing "${_req}")
     endif()
   endforeach()
-  # schema 值也要对：未来 schema=2 的记录被旧代码读，必须明示不可用，
-  # 不许按 v1 语义硬解。
-  kun_dep_read_record_schema("${path}" _schema_val)
-  if(NOT _schema_val STREQUAL "1" AND NOT "SCHEMA" IN_LIST _missing)
-    list(APPEND _missing "SCHEMA=1(got '${_schema_val}')")
+  # 值校验（键在场才查，缺键已在上面记账）。
+  if("SCHEMA" IN_LIST _seen AND NOT _v_SCHEMA STREQUAL "1")
+    list(APPEND _missing "SCHEMA=1(got '${_v_SCHEMA}')")
+  endif()
+  foreach(_req REV DIRTY CONTENT PINNED ORIGIN STRICT)
+    if(_req IN_LIST _seen AND _v_${_req} STREQUAL "")
+      list(APPEND _missing "empty:${_req}")
+    endif()
+  endforeach()
+  if("SOURCE" IN_LIST _seen AND _v_SOURCE STREQUAL ""
+     AND NOT _v_ENABLED STREQUAL "0")
+    list(APPEND _missing "empty:SOURCE")
+  endif()
+  if("ENABLED" IN_LIST _seen
+     AND NOT _v_ENABLED MATCHES "^[01]$")
+    list(APPEND _missing "ENABLED in {0,1}(got '${_v_ENABLED}')")
+  endif()
+  if("DIRTY" IN_LIST _seen AND _v_DIRTY
+     AND NOT _v_DIRTY MATCHES "^(0|1|unknown)$")
+    list(APPEND _missing "DIRTY in {0,1,unknown}(got '${_v_DIRTY}')")
+  endif()
+  if("STRICT" IN_LIST _seen AND _v_STRICT
+     AND NOT _v_STRICT MATCHES "^[01]$")
+    list(APPEND _missing "STRICT in {0,1}(got '${_v_STRICT}')")
+  endif()
+  if("REV" IN_LIST _seen AND _v_REV
+     AND NOT _v_REV STREQUAL "unknown")
+    string(LENGTH "${_v_REV}" _rlen)
+    if(NOT _rlen EQUAL 40 OR NOT _v_REV MATCHES "^[0-9a-fA-F]+$")
+      list(APPEND _missing "REV 40-hex/unknown(got '${_v_REV}')")
+    endif()
+  endif()
+  if("PINNED" IN_LIST _seen AND _v_PINNED)
+    string(LENGTH "${_v_PINNED}" _plen)
+    if(NOT _plen EQUAL 40 OR NOT _v_PINNED MATCHES "^[0-9a-fA-F]+$")
+      list(APPEND _missing "PINNED 40-hex(got '${_v_PINNED}')")
+    endif()
+  endif()
+  if("CONTENT" IN_LIST _seen AND _v_CONTENT
+     AND NOT _v_CONTENT STREQUAL "none")
+    string(LENGTH "${_v_CONTENT}" _clen)
+    if(NOT _clen EQUAL 64 OR NOT _v_CONTENT MATCHES "^[0-9a-fA-F]+$")
+      list(APPEND _missing "CONTENT 64-hex(got '${_v_CONTENT}')")
+    endif()
+  endif()
+  if("CONTENT" IN_LIST _seen AND _v_CONTENT STREQUAL "none"
+     AND NOT _v_ENABLED STREQUAL "0")
+    list(APPEND _missing "CONTENT=none only when ENABLED=0")
   endif()
   set(${prefix}_MISSING "${_missing}" PARENT_SCOPE)
   if(NOT _missing)
     set(${prefix}_VALID "1" PARENT_SCOPE)
   endif()
-endfunction()
-
-# 读记录的 schema 值（read_record 内部用；单独函数是因为 PARENT_SCOPE
-# 变量在同一函数内读不到刚 set 的值）。
-function(kun_dep_read_record_schema path out_var)
-  file(STRINGS "${path}" _lines REGEX "^schema=")
-  set(_val "")
-  foreach(_line IN LISTS _lines)
-    if(_line MATCHES "^schema=(.*)$")
-      set(_val "${CMAKE_MATCH_1}")
-    endif()
-  endforeach()
-  set(${out_var} "${_val}" PARENT_SCOPE)
 endfunction()
 
 # kun_dep_check_pin(<name> <source> <rev> <dirty> <pinned> <managed_deps_dir>)
