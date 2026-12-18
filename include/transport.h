@@ -154,6 +154,9 @@ typedef struct {
     uint64_t remote_delivered;
     uint64_t ipc_dropped;        /**< 本端作为订阅者时, IPC 广播环形缓冲因落后被丢弃的消息累计数 */
     uint64_t ipc_dropped_incompat;  /**< A-F4: schema_hash 双判为 SCHEMA_INCOMPATIBLE 而丢弃 */
+    uint64_t ipc_reconnects;        /**< IPC 订阅端重连到新代际段的累计次数 */
+    uint32_t ipc_degraded_channels; /**< 当前降级（发布者失效/重连中或 fallback 到 bus）的 IPC 通道数 */
+    uint32_t ipc_fallback_channels; /**< IPC 不可用已 fallback 到本地 bus 的通道数（可见降级，不只日志） */
 } TransportStats;
 
 void transport_get_stats(Transport* t, TransportStats* stats);

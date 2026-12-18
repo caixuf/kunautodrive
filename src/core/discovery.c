@@ -742,6 +742,10 @@ int discovery_wait_for_deps(DiscoveryManager* dm, const char** deps,
 int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth) {
     if (!dm) return ERR_INVALID_PARAM;
     int created = 0;
+    /* Subscriber channels whose publisher segment is not ready yet:
+     * retried after topo_mutex is released (never sleep under it). */
+    char pending[64][256];
+    int pending_count = 0;
 
     pthread_mutex_lock(&dm->topo_mutex);
 
@@ -786,6 +790,15 @@ int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth) {
                                (role == IPC_ROLE_PUBLISHER) ? "pub" : "sub");
                         created++;
                         ipc_channel_start(ch);
+                    } else if (role == IPC_ROLE_SUBSCRIBER &&
+                               pending_count < 64) {
+                        snprintf(pending[pending_count], 256, "%s", ch_name);
+                        pending_count++;
+                    } else {
+                        fprintf(stderr, "[discovery:%s] IPC channel '%s' open "
+                                        "failed (role=%s) — degraded\n",
+                                dm->my_name, ch_name,
+                                (role == IPC_ROLE_PUBLISHER) ? "pub" : "sub");
                     }
                 }
             }
@@ -793,6 +806,26 @@ int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth) {
     }
 
     pthread_mutex_unlock(&dm->topo_mutex);
+
+    /* Retry subscriber opens: publisher may create its segment
+     * after discovery ran. Explicit failure log if still absent —
+     * never a silent missing channel. */
+    for (int i = 0; i < pending_count; i++) {
+        IpcChannel* ch = NULL;
+        for (int attempt = 0; attempt < 20 && !ch; attempt++) {
+            ch = ipc_channel_open(pending[i], IPC_ROLE_SUBSCRIBER,
+                                  (uint32_t)max_depth);
+            if (!ch) usleep(100000);
+        }
+        if (ch) {
+            created++;
+            ipc_channel_start(ch);
+        } else {
+            fprintf(stderr, "[discovery:%s] IPC subscriber channel '%s' "
+                            "still unavailable after retry — degraded\n",
+                    dm->my_name, pending[i]);
+        }
+    }
 
     printf("[discovery:%s] auto-created %d IPC channels\n", dm->my_name, created);
     return created;

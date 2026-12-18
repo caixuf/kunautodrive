@@ -4,6 +4,8 @@
 #include "message_bus.h"
 #include "discovery.h"
 #include "stats_bridge.h"
+#include <stdbool.h>
+#include <stdint.h>
 
 /** Seconds without IPC data before the reconnect thread tears down and
  *  re-opens the channel (pipeline restart creates new shm/sem). */
@@ -62,6 +64,14 @@ double monitor_server_dashboard_age_sec(MonitorServer* ms);
  * @return 秒数，若从未注入则返回一个大值。
  */
 double monitor_server_stats_age_sec(MonitorServer* ms);
+
+/**
+ * 注入 IPC 订阅端健康（drop 计数/重连次数/降级标记），由
+ * flowmond 的 dashboard/stats bridge 周期上报；monitor 在
+ * /api/topology 信封与本地兜底视图中显式展示，降级不静默。
+ */
+void monitor_server_set_ipc_health(MonitorServer* ms, uint64_t drop_count,
+                                   uint64_t reconnect_count, bool degraded);
 
 #ifdef __cplusplus
 }

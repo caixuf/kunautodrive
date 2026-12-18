@@ -71,6 +71,9 @@ typedef struct {
     uint64_t dropped;       /**< 因队列满 / 序列化失败丢弃数 */
     uint64_t bytes;         /**< 累计转发字节数 */
     uint64_t last_ts_us;    /**< 最近一次转发的时间戳（微秒） */
+    uint64_t ipc_drop_count;    /**< IPC 通道层累计丢弃（订阅端） */
+    uint64_t ipc_reconnects;    /**< IPC 订阅端重连新代际次数 */
+    bool     ipc_degraded;      /**< IPC 发布者失效/重连中（可见降级） */
 } TopicBridgeStats;
 
 /* ── 不透明句柄 ──────────────────────────────────────────── */

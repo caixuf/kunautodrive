@@ -157,7 +157,19 @@ int topic_bridge_start(TopicBridge* bridge) {
     /* BIDIR: PUB 侧先建通道; SUB 侧由对方进程建 (约定) */
     if (bridge->direction == TOPIC_BRIDGE_BIDIR) role = IPC_ROLE_PUBLISHER;
 
-    bridge->ipc = ipc_channel_open(bridge->channel_name, role, 64);
+    /* Subscriber open retries: publisher may not have created the
+     * segment yet, or a stale segment is being replaced. Opening
+     * once and failing (or worse, silently sitting on a dead
+     * segment) is the R2 H3 failure shape. */
+    for (int attempt = 0; attempt < 20 && !bridge->ipc; attempt++) {
+        bridge->ipc = ipc_channel_open(bridge->channel_name, role, 64);
+        if (!bridge->ipc && role == IPC_ROLE_SUBSCRIBER) {
+            struct timespec ts = {0, 100000000L};
+            nanosleep(&ts, NULL);
+        } else {
+            break;
+        }
+    }
     if (!bridge->ipc) {
         LOG_WARN("topic_bridge", "ipc_channel_open('%s', role=%d) failed",
                  bridge->channel_name, (int)role);
@@ -254,6 +266,14 @@ int topic_bridge_get_stats(const TopicBridge* bridge, const char* topic,
     for (int i = 0; i < bridge->n_topics; i++) {
         if (strcmp(bridge->entries[i].topic, topic) == 0) {
             *out = bridge->entries[i].stats;
+            if (bridge->ipc) {
+                IpcChannelHealth health;
+                if (ipc_channel_get_health(bridge->ipc, &health) == 0) {
+                    out->ipc_drop_count = health.drop_count;
+                    out->ipc_reconnects = health.reconnect_count;
+                    out->ipc_degraded = health.degraded;
+                }
+            }
             return ERR_OK;
         }
     }

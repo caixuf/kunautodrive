@@ -19,6 +19,10 @@
 #include "message_bus.h"
 #include "ipc_channel.h"
 #include "error_codes.h"
+#include "monitor_server.h"
+#include "clock_service.h"
+#include "shm_arena.h"
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -725,11 +729,14 @@ static void test_ipc_foreign_segment_rejected(void) {
     snprintf(shm_name, sizeof(shm_name), "/%s_shm", channel);
     int fd = shm_open(shm_name, O_CREAT | O_RDWR, 0600);
     ASSERT(fd >= 0, "shm_open failed");
-    ASSERT(ftruncate(fd, 34856) == 0, "ftruncate failed");
-    void* p = mmap(NULL, 34856, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    /* Segment size derived from the slot structure, not a magic
+     * constant that rots when Message/header layout changes. */
+    const size_t seg_size = 4096 + 8 * (sizeof(Message) + sizeof(uint64_t));
+    ASSERT(ftruncate(fd, (off_t)seg_size) == 0, "ftruncate failed");
+    void* p = mmap(NULL, seg_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     ASSERT(p != MAP_FAILED, "mmap failed");
-    memset(p, 0xFF, 34856);
-    munmap(p, 34856);
+    memset(p, 0xFF, seg_size);
+    munmap(p, seg_size);
     close(fd);
 
     IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
@@ -832,6 +839,282 @@ static void test_ipc_stale_message_not_delivered(void) {
     PASS();
 }
 
+
+/* ── R2 must-fix regressions ─────────────────────────────── */
+
+static void test_ipc_freshness_future_timestamp(void) {
+    TEST("ipc freshness: future timestamp gate (no underflow)");
+    uint64_t now = 100000000ULL;
+    ASSERT(!ipc_channel_message_is_fresh(0, now), "zero ts fresh");
+    ASSERT(ipc_channel_message_is_fresh(now, now), "now ts not fresh");
+    ASSERT(ipc_channel_message_is_fresh(now + 500000ULL, now),
+           "within-skew future ts not fresh");
+    ASSERT(!ipc_channel_message_is_fresh(now + 2000000ULL, now),
+           "far-future ts fresh");
+    ASSERT(!ipc_channel_message_is_fresh(UINT64_MAX - 10, now),
+           "overflow future ts fresh");
+    ASSERT(!ipc_channel_message_is_fresh(now - 6000000ULL, now),
+           "aged ts fresh");
+    PASS();
+}
+
+static void test_ipc_single_publisher_refused(void) {
+    TEST("ipc single publisher: second live publisher refused");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "single");
+#if !defined(_WIN32)
+    stale_test_unlink(channel);
+#endif
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "first publisher open failed");
+    IpcChannel* pub2 = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    if (pub2) ipc_channel_close(pub2);
+    ASSERT(pub2 == NULL, "second live publisher was accepted (split-brain)");
+    /* First publisher still works after the refusal. */
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(sub != NULL, "subscriber open failed");
+    LocalCounter c; memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    ipc_channel_subscribe(sub, local_counter_cb, &c);
+    int v = 11;
+    ASSERT(ipc_channel_publish(pub, "t/single", "pub", &v, sizeof(v)) == 0,
+           "publish after refusal failed");
+    ASSERT(ipc_channel_recv_once(sub, 1000) == 0, "recv after refusal failed");
+    ipc_channel_close(sub);
+    ipc_channel_close(pub);
+#if !defined(_WIN32)
+    stale_test_unlink(channel);
+#endif
+    PASS();
+}
+
+#if !defined(_WIN32)
+static void test_ipc_zombie_owner_rejected(void) {
+    TEST("ipc stale segment: zombie owner rejected");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "zombie");
+    stale_test_unlink(channel);
+    pid_t pid = fork();
+    ASSERT(pid >= 0, "fork failed");
+    if (pid == 0) {
+        IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+        if (!pub) _exit(2);
+        int v = 42;
+        ipc_channel_publish(pub, "t/zombie", "zombie_pub", &v, sizeof(v));
+        _exit(0);  /* parent deliberately does not wait: zombie */
+    }
+    /* Wait until the child is a zombie (kill(pid,0) still succeeds). */
+    int zombie = 0;
+    for (int i = 0; i < 100 && !zombie; i++) {
+        char path[64], buf[512];
+        snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            buf[n] = '\0';
+            char* rp = strrchr(buf, ')');
+            if (rp && rp[1] == ' ' && rp[2] == 'Z') zombie = 1;
+        }
+        if (!zombie) usleep(20000);
+    }
+    ASSERT(zombie, "child did not become zombie");
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    if (sub) ipc_channel_close(sub);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    stale_test_unlink(channel);
+    ASSERT(sub == NULL, "segment with zombie owner was accepted");
+    PASS();
+}
+
+static void test_ipc_pid_reuse_starttime_mismatch(void) {
+    TEST("ipc stale segment: pid-reuse starttime mismatch rejected");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "reuse");
+    stale_test_unlink(channel);
+    pid_t pid = fork();
+    ASSERT(pid >= 0, "fork failed");
+    if (pid == 0) {
+        IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+        if (!pub) _exit(2);
+        int v = 1;
+        ipc_channel_publish(pub, "t/reuse", "pub", &v, sizeof(v));
+        sleep(10);
+        _exit(0);
+    }
+    /* Wait for the segment, then tamper owner_start_ticks in the raw
+     * mapping to simulate the pid having been recycled by a process
+     * with a different start time. The qword equal to the child's
+     * /proc starttime inside the (mostly zero) segment is the field. */
+    char shm_name[128];
+    snprintf(shm_name, sizeof(shm_name), "/%s_shm", channel);
+    int fd = -1;
+    for (int i = 0; i < 100 && fd < 0; i++) {
+        fd = shm_open(shm_name, O_RDWR, 0600);
+        if (fd < 0) usleep(20000);
+    }
+    ASSERT(fd >= 0, "segment never appeared");
+    struct stat st;
+    ASSERT(fstat(fd, &st) == 0, "fstat failed");
+    void* p = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE,
+                   MAP_SHARED, fd, 0);
+    ASSERT(p != MAP_FAILED, "mmap failed");
+    /* Child starttime from /proc. */
+    char path[64], buf[1024];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE* f = fopen(path, "r");
+    ASSERT(f != NULL, "proc stat open failed");
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f); buf[n] = '\0';
+    char* rp = strrchr(buf, ')');
+    ASSERT(rp != NULL, "proc stat parse failed");
+    char* save = NULL;
+    char* tok = strtok_r(rp + 2, " ", &save);
+    uint64_t start = 0;
+    for (int field = 4; field <= 22 && tok; field++) {
+        tok = strtok_r(NULL, " ", &save);
+        if (field == 22 && tok) start = strtoull(tok, NULL, 10);
+    }
+    ASSERT(start != 0, "starttime parse failed");
+    uint64_t* qwords = (uint64_t*)p;
+    size_t nq = (size_t)st.st_size / sizeof(uint64_t);
+    int tampered = 0;
+    for (size_t i = 0; i < nq && !tampered; i++) {
+        if (qwords[i] == start) { qwords[i] = start + 1; tampered = 1; }
+    }
+    munmap(p, (size_t)st.st_size);
+    close(fd);
+    ASSERT(tampered, "owner_start_ticks not found in segment");
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    if (sub) ipc_channel_close(sub);
+    kill(pid, SIGKILL);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    stale_test_unlink(channel);
+    ASSERT(sub == NULL, "pid-reuse segment was accepted");
+    PASS();
+}
+
+static void test_ipc_publisher_restart_subscriber_heals(void) {
+    TEST("ipc restart: open subscriber heals to new publisher");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "restart");
+    stale_test_unlink(channel);
+
+    pid_t pid1 = fork();
+    ASSERT(pid1 >= 0, "fork1 failed");
+    if (pid1 == 0) {
+        IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+        if (!pub) _exit(2);
+        int v = 1;
+        ipc_channel_publish(pub, "t/restart", "pub1", &v, sizeof(v));
+        sleep(10);
+        _exit(0);
+    }
+    IpcChannel* sub = NULL;
+    for (int i = 0; i < 50 && !sub; i++) {
+        sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+        if (!sub) usleep(100000);
+    }
+    ASSERT(sub != NULL, "subscriber open failed");
+    LocalCounter c; memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    ipc_channel_subscribe(sub, local_counter_cb, &c);
+    ASSERT(ipc_channel_start(sub) == 0, "subscriber start failed");
+    for (int i = 0; i < 50; i++) {
+        pthread_mutex_lock(&c.m); int cnt = c.count; pthread_mutex_unlock(&c.m);
+        if (cnt >= 1) break;
+        usleep(100000);
+    }
+    pthread_mutex_lock(&c.m); int cnt1 = c.count; pthread_mutex_unlock(&c.m);
+    ASSERT(cnt1 >= 1, "first publisher message not received");
+
+    /* Publisher dies (crash model: SIGKILL, no close). */
+    kill(pid1, SIGKILL);
+    int status = 0;
+    waitpid(pid1, &status, 0);
+    usleep(300000);
+    IpcChannelHealth health;
+    ASSERT(ipc_channel_get_health(sub, &health) == 0, "health failed");
+    ASSERT(health.degraded, "dead publisher not marked degraded");
+
+    /* New publisher incarnation on the same channel name. */
+    pid_t pid2 = fork();
+    ASSERT(pid2 >= 0, "fork2 failed");
+    if (pid2 == 0) {
+        IpcChannel* pub = NULL;
+        for (int i = 0; i < 50 && !pub; i++) {
+            pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+            if (!pub) usleep(100000);
+        }
+        if (!pub) _exit(2);
+        for (int i = 0; i < 100; i++) {
+            int v = 2;
+            ipc_channel_publish(pub, "t/restart", "pub2", &v, sizeof(v));
+            usleep(200000);
+        }
+        _exit(0);
+    }
+    int healed = 0;
+    for (int i = 0; i < 80 && !healed; i++) {
+        pthread_mutex_lock(&c.m);
+        healed = (c.count > cnt1 && c.last_val == 2);
+        pthread_mutex_unlock(&c.m);
+        if (!healed) usleep(100000);
+    }
+    ASSERT(ipc_channel_get_health(sub, &health) == 0, "health2 failed");
+    ipc_channel_stop(sub);
+    ipc_channel_close(sub);
+    kill(pid2, SIGKILL);
+    waitpid(pid2, &status, 0);
+    stale_test_unlink(channel);
+    ASSERT(healed, "subscriber did not heal to restarted publisher");
+    ASSERT(health.reconnect_count >= 1, "reconnect not counted");
+    ASSERT(!health.degraded, "still degraded after heal");
+    PASS();
+}
+
+static void test_shm_arena_epoch_binding(void) {
+    TEST("shm arena: epoch binding rejects other generation");
+    char name[96];
+    snprintf(name, sizeof(name), "test_arena_epoch_%ld", (long)getpid());
+    ShmArena* w = shm_arena_create_epoch(name, 2u, 65536, 111);
+    ASSERT(w != NULL, "arena create failed");
+    ShmArena* wrong = shm_arena_open_epoch(name, 222);
+    if (wrong) shm_arena_destroy(wrong, false);
+    ASSERT(wrong == NULL, "arena opened with wrong epoch");
+    ShmArena* right = shm_arena_open_epoch(name, 111);
+    ASSERT(right != NULL, "arena open with right epoch failed");
+    ASSERT(shm_arena_epoch(right) == 111, "arena epoch mismatch");
+    shm_arena_destroy(right, false);
+    shm_arena_destroy(w, true);
+    PASS();
+}
+#endif /* !_WIN32 */
+
+static void test_monitor_freshness_wall_clock(void) {
+    TEST("monitor freshness: sim clock frozen, age still grows");
+    MessageBus* bus = message_bus_create("t_monitor_clock");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18991, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    const char* json = "{\"nodes\":[]}";
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    /* Freeze the simulation clock far in the past: freshness must
+     * follow the monotonic wall clock, not sim time (R2 H2). */
+    clock_set_sim_mode(true);
+    clock_set_sim_time(1000000ULL);
+    usleep(1200000);
+    double age = monitor_server_dashboard_age_sec(ms);
+    clock_set_sim_mode(false);
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
+    ASSERT(age >= 1.0, "dashboard age frozen by sim clock: %.3f", age);
+    ASSERT(age < 10.0, "dashboard age implausible: %.3f", age);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* main                                                        */
 /* ══════════════════════════════════════════════════════════ */
@@ -870,6 +1153,15 @@ int main(void) {
 #endif
     test_ipc_closed_segment_rejected_live_path_ok();
     test_ipc_stale_message_not_delivered();
+    test_ipc_freshness_future_timestamp();
+    test_ipc_single_publisher_refused();
+#if !defined(_WIN32)
+    test_ipc_zombie_owner_rejected();
+    test_ipc_pid_reuse_starttime_mismatch();
+    test_ipc_publisher_restart_subscriber_heals();
+    test_shm_arena_epoch_binding();
+#endif
+    test_monitor_freshness_wall_clock();
 
     printf("\n╔════════════════════════════════╗\n");
     printf("║  Tests: %3d passed, %3d failed  ║\n", g_passed, g_failed);

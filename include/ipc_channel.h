@@ -36,6 +36,29 @@ extern "C" {
  */
 #define IPC_CHANNEL_MAX_MESSAGE_AGE_SEC 5
 
+/**
+ * 发布者心跳判死阈值（秒，monotonic 墙钟）。heartbeat_us 在每次
+ * publish 时刷新；超过本阈值无 publish 判定发布者挂死/停发，
+ * 订阅端进入 degraded 并尝试按名重连新代际段（不静默装活）。
+ * 与 5s 消息新鲜度门的关系（判死口径单源，勿各处自创阈值）：
+ * 新鲜度门管「单条消息能不能当 live 投递」，本阈值管「发布者
+ * 还活不活」；取 3× 新鲜度门，容忍低频 topic 的正常间隔，
+ * 又能在挂死后有界时间内检出。owner 进程死亡/显式关闭不等
+ * 本阈值，订阅端立即检出并重连。
+ */
+#define IPC_CHANNEL_OWNER_HEARTBEAT_TIMEOUT_SEC 15
+
+/**
+ * 混合版本部署契约：同机经 SHM 互通的进程必须同版本（段头布局/
+ * version 随版本演进，旧格式段被 fail-closed 拒绝）。magic 只
+ * 区分协议段与外来段，不是认证：同 uid 进程可伪造段头，
+ * 不在威胁模型内（SHM 段权限 0600 是边界）。
+ * 单发布者不变式：同一 channel_name 同时只允许一个活发布者；
+ * 第二个发布者打开同名活段会被明确拒绝（返回 NULL），
+ * 不静默 split-brain。发布者死亡/关闭后新发布者可接管建段，
+ * 已打开的订阅者自动重连到新代际（见 ipc_channel_get_health）。
+ */
+
 /* ── 角色 ─────────────────────────────────────────────── */
 typedef enum {
     IPC_ROLE_PUBLISHER  = 0,   /**< 创建/写入共享内存 */
@@ -111,6 +134,36 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms);
  * @return 累计丢包数（ch 为 NULL 时返回 0）
  */
 uint64_t ipc_channel_get_drop_count(IpcChannel* ch);
+
+/* ── 通道健康 / 降级可见性 ────────────────────────────── */
+
+/**
+ * 订阅端健康快照。degraded=true 表示发布者已死/已关闭/心跳
+ * 超时、订阅端正在按名重连新代际段——此时无新数据投递，
+ * 调用方/监控面必须把降级显式展示，不得静默装活。
+ */
+typedef struct {
+    bool     degraded;          /**< 发布者失效/重连中 */
+    uint64_t drop_count;        /**< 累计丢弃（落后/陈旧/形状非法） */
+    uint64_t reconnect_count;   /**< 成功重连到新代际段的次数 */
+    uint64_t epoch;             /**< 当前绑定的段代际（0=未绑定） */
+    int32_t  owner_pid;         /**< 当前段发布者 pid（0=无） */
+    double   heartbeat_age_sec; /**< 距最近 publish 的秒数（无段=大值） */
+} IpcChannelHealth;
+
+/** 读取健康快照（ch 为 NULL 返回 -1）。 */
+int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out);
+
+/** 订阅端是否处于降级（发布者失效/重连中）。 */
+bool ipc_channel_is_degraded(IpcChannel* ch);
+
+/**
+ * 消息新鲜度判定（投递门的同一口径，导出供调用方/测试复用，
+ * 避免各处重写年龄算术）：timestamp_us 为 0、超未来偏斜
+ * （>1s）或年龄超过 IPC_CHANNEL_MAX_MESSAGE_AGE_SEC 均不新鲜。
+ * 时间戳为同机 monotonic 墙钟微秒。
+ */
+bool ipc_channel_message_is_fresh(uint64_t timestamp_us, uint64_t now_us);
 
 /**
  * 将丢包计数器清零。常用于统计窗口重置 / 分段上报场景。

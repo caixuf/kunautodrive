@@ -18,7 +18,8 @@ typedef struct {
     uint32_t _pad0;
     uint64_t data_capacity;
     _Atomic uint64_t head_seq;
-    uint8_t  _reserved[32];
+    uint64_t epoch;          /* IPC channel generation this arena belongs to */
+    uint8_t  _reserved[24];
 } ShmArenaHeader;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -53,11 +54,13 @@ static size_t align_up_sz(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
 }
 
-ShmArena* shm_arena_create(const char* name, uint32_t arena_id, size_t data_capacity) {
+ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
+                                 size_t data_capacity, uint64_t epoch) {
 #if defined(_WIN32)
     (void)name;
     (void)arena_id;
     (void)data_capacity;
+    (void)epoch;
     return NULL;
 #else
     if (data_capacity == 0) data_capacity = SHM_ARENA_DEFAULT_CAPACITY;
@@ -99,10 +102,15 @@ ShmArena* shm_arena_create(const char* name, uint32_t arena_id, size_t data_capa
     a->hdr->magic = SHM_ARENA_MAGIC;
     a->hdr->version = SHM_ARENA_VERSION;
     a->hdr->arena_id = arena_id;
+    a->hdr->epoch = epoch;
     a->hdr->data_capacity = (uint64_t)data_capacity;
     atomic_init(&a->hdr->head_seq, 0);
     return a;
 #endif
+}
+
+ShmArena* shm_arena_create(const char* name, uint32_t arena_id, size_t data_capacity) {
+    return shm_arena_create_epoch(name, arena_id, data_capacity, 0);
 }
 
 ShmArena* shm_arena_create_auto(uint32_t arena_id, size_t data_capacity) {
@@ -118,7 +126,7 @@ ShmArena* shm_arena_create_auto(uint32_t arena_id, size_t data_capacity) {
 #endif
 }
 
-ShmArena* shm_arena_open(const char* name) {
+ShmArena* shm_arena_open_epoch(const char* name, uint64_t epoch) {
 #if defined(_WIN32)
     (void)name;
     return NULL;
@@ -155,6 +163,7 @@ ShmArena* shm_arena_open(const char* name) {
     a->hdr = (ShmArenaHeader*)a->map_base;
     if (a->hdr->magic != SHM_ARENA_MAGIC ||
         a->hdr->version != SHM_ARENA_VERSION ||
+        (epoch != 0 && a->hdr->epoch != epoch) ||
         sizeof(ShmArenaHeader) + a->hdr->data_capacity > a->map_size) {
         munmap(a->map_base, a->map_size);
         close(a->fd);
@@ -165,6 +174,14 @@ ShmArena* shm_arena_open(const char* name) {
     a->data = (uint8_t*)a->map_base + sizeof(ShmArenaHeader);
     return a;
 #endif
+}
+
+ShmArena* shm_arena_open(const char* name) {
+    return shm_arena_open_epoch(name, 0);
+}
+
+uint64_t shm_arena_epoch(const ShmArena* arena) {
+    return (arena && arena->hdr) ? arena->hdr->epoch : 0;
 }
 
 void shm_arena_destroy(ShmArena* arena, bool unlink_shm) {

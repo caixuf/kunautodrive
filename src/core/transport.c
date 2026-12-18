@@ -43,6 +43,7 @@ typedef struct {
     /* IPC 通道（跨进程同机） */
     IpcChannel*      ipc_channel;
     void*            ipc_relay_ctx;  /* IpcRelayCtx*, freed on unsubscribe/destroy */
+    bool             ipc_fallback;   /* IPC unavailable, degraded to local bus (visible in stats) */
 
     /* 远端连接（跨机） */
     bool             remote_bridged;
@@ -464,6 +465,7 @@ int transport_subscribe(Transport* t, const char* topic,
             if (!r->ipc_channel) {
                 r->ipc_channel = ipc_ch;
                 r->ipc_relay_ctx = ctx;
+                r->ipc_fallback = false;
             } else {
                 /* Another thread raced us and already set the channel */
                 pthread_mutex_unlock(&t->mutex);
@@ -474,7 +476,12 @@ int transport_subscribe(Transport* t, const char* topic,
             }
             pthread_mutex_unlock(&t->mutex);
         } else {
-            LOG_WARN("transport", "IPC channel '%s' not available, falling back to bus",
+            /* Visible degradation, not just a log line: stats expose
+             * ipc_fallback_channels / ipc_degraded_channels. */
+            pthread_mutex_lock(&t->mutex);
+            r->ipc_fallback = true;
+            pthread_mutex_unlock(&t->mutex);
+            LOG_WARN("transport", "IPC channel '%s' not available, falling back to bus (degraded)",
                      ch_name);
         }
     }
@@ -492,6 +499,7 @@ int transport_unsubscribe(Transport* t, const char* topic,
     pthread_mutex_lock(&t->mutex);
     for (int i = 0; i < t->route_count; i++) {
         if (strcmp(t->routes[i].topic, topic) == 0) {
+            t->routes[i].ipc_fallback = false;
             if (t->routes[i].ipc_channel) {
                 ipc_channel_close(t->routes[i].ipc_channel);
                 t->routes[i].ipc_channel = NULL;
@@ -562,8 +570,20 @@ void transport_get_stats(Transport* t, TransportStats* stats) {
      * safely iterate the channel pointers. */
     pthread_mutex_lock(&t->mutex);
     for (int i = 0; i < t->route_count; i++) {
+        if (t->routes[i].ipc_fallback) {
+            stats->ipc_fallback_channels++;
+            stats->ipc_degraded_channels++;
+        }
         if (t->routes[i].ipc_channel) {
-            stats->ipc_dropped += ipc_channel_get_drop_count(t->routes[i].ipc_channel);
+            IpcChannelHealth health;
+            if (ipc_channel_get_health(t->routes[i].ipc_channel, &health) == 0) {
+                stats->ipc_dropped += health.drop_count;
+                stats->ipc_reconnects += health.reconnect_count;
+                if (health.degraded) stats->ipc_degraded_channels++;
+            } else {
+                stats->ipc_dropped +=
+                    ipc_channel_get_drop_count(t->routes[i].ipc_channel);
+            }
         }
     }
     pthread_mutex_unlock(&t->mutex);

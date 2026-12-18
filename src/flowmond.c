@@ -125,6 +125,19 @@ static void* dashboard_bridge_reconnect_fn(void* arg) {
     IpcChannel* sub = NULL;
 
     while (g_running) {
+        /* Report IPC health to the monitor envelope every pass:
+         * drop count / reconnects / degraded are visible in
+         * /api/topology, not only in logs (R2 ⑦ visibility). */
+        if (sub) {
+            IpcChannelHealth health;
+            if (ipc_channel_get_health(sub, &health) == 0) {
+                monitor_server_set_ipc_health(ms, health.drop_count,
+                                              health.reconnect_count,
+                                              health.degraded);
+            }
+        } else {
+            monitor_server_set_ipc_health(ms, 0, 0, true);
+        }
         if (!sub) {
             sub = dashboard_bridge_subscriber_open(on_dashboard_json, ms);
             if (sub) {
