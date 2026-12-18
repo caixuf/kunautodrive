@@ -21,7 +21,12 @@
  *     全查。必填源 fusion/planning 锁存带 monotonic 时间戳，超过
  *     max_input_age_ms（默认 500ms）不采样计 reject_stale——源死了
  *     不拿陈旧特征配新标签刷训练样本；可选源（obstacles/control/
- *     scene）陈旧回占位/默认值，不用旧值冒充当前帧。全特征+标签
+ *     红绿灯/道路几何）陈旧回占位/默认值，不用旧值冒充当前帧。
+ *     红绿灯与道路几何是两个源、两个时间戳：任一源死了不被另一源
+ *     的帧续命；畸形帧/空对象/字段非法不刷新时间戳（计 reject_parse）。
+ *     道路几何生产者 flowsim 每 2.5s 重发（150 cycle @60Hz），其
+ *     新鲜度预算单独 geometry_max_age_ms（默认 3000ms）与生产周期
+ *     对账，不套必填源的 500ms。全特征+标签+派生量（ego_lane_offset）
  *     有限性全查，非有限计 reject_nan 不写 null 样本。
  *
  * NodePlugin 接口，编译为 libdata_recorder_node.so。
@@ -87,13 +92,16 @@ static struct {
     double plan_ref_x;
     double plan_ref_y;
     volatile int has_plan_ref;
-    volatile int has_scene;
-    /* 各源最近一次有效帧的 monotonic 接收时刻（新鲜度门） */
+    volatile int has_tl;        /* 红绿灯源收到过合法帧 */
+    volatile int has_geometry;  /* 道路几何源收到过合法帧 */
+    /* 各源最近一次有效帧的 monotonic 接收时刻（新鲜度门）。
+     * 红绿灯与道路几何分开记：一源死另一源活时陈旧值照常过期。 */
     uint64_t fusion_rx_us, planning_rx_us, obstacles_rx_us;
-    uint64_t control_rx_us, scene_rx_us;
+    uint64_t control_rx_us, tl_rx_us, geometry_rx_us;
 
     double cfg_frequency_hz;
     double cfg_max_input_age_ms;  /* 必填源新鲜度上限，默认 500 */
+    double cfg_geometry_max_age_ms; /* 几何源上限，默认 3000（生产者 2.5s 重发） */
     /* 数据质量过滤（pause 时通过参数热调，见 recorder_init 解析） */
     int    filter_reverse;       /* 剔除倒车样本（v < -0.5） */
     int    filter_inconsistent;  /* 剔除油门刹车同时踩（throttle>0.1 && brake>0.1） */
@@ -194,62 +202,122 @@ static void on_control(const Message* msg, void* user_data) {
     }
 }
 
-/* ── v3: 红绿灯状态回调 ─────────────────────────────────────── */
+/* ── v3: 红绿灯状态回调 ───────────────────────────────────────
+ * 合法帧 = JSON 对象且 lights 为数组（空数组是合法帧：无灯，
+ * tl_state=-1）。畸形帧不刷新 tl_rx_us、不动锁存——旧实现不查
+ * c.valid，垃圾帧也能把陈旧灯态续命成"刚收到"。状态只由本帧
+ * 决定（最近红 > 最近黄 > 最近绿 > 无），不沿用上一帧残值。 */
 static void on_traffic_lights(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
+    const char* json =
+        (const char*)((const uint8_t*)message_bus_message_data(msg));
+    cJSON* root = cJSON_Parse(json);
+    int legal = root && cJSON_IsObject(root) &&
+                cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(root, "lights"));
+    if (root) cJSON_Delete(root);
+    if (!legal) {
+        pthread_mutex_lock(&g.lock);
+        g.reject_parse++;
+        pthread_mutex_unlock(&g.lock);
+        return;
+    }
     /* JSON 解析统一走 traffic_light.h 的共享 traffic_lights_parse() */
     TrafficLightCache c;
-    traffic_lights_parse((const char*)((const uint8_t*)message_bus_message_data(msg)), &c);
+    traffic_lights_parse(json, &c);
     pthread_mutex_lock(&g.lock);
-
-    double nearest_red = 1e9;
-    int has_red = 0;
+    double nearest[3] = {1e18, 1e18, 1e18};  /* 绿/黄/红 */
     for (int i = 0; i < c.count; i++) {
+        if (!isfinite(c.x[i]) || !isfinite(g.ego_x)) continue;
         double dist = c.x[i] - g.ego_x;
-        if (dist < 0) continue;
-        if (c.state[i] == TL_RED) {
-            if (dist < nearest_red) { nearest_red = dist; has_red = 1; }
-        } else if (c.state[i] == TL_YELLOW) {
-            if (!has_red && dist < nearest_red) nearest_red = dist;
-        } else {
-            if (!has_red && g.tl_state < 0.0) {
-                g.tl_state = 0.0; g.tl_distance = dist;
-            }
-        }
+        if (!isfinite(dist) || dist < 0.0) continue;
+        int slot = c.state[i] == TL_RED ? 2
+                 : c.state[i] == TL_YELLOW ? 1 : 0;
+        if (dist < nearest[slot]) nearest[slot] = dist;
     }
-    if (has_red) { g.tl_state = 2.0; g.tl_distance = nearest_red; }
-    else if (g.tl_state < 0.0) g.tl_state = 0.0;
-    g.has_scene = 1;
-    g.scene_rx_us = clock_now_monotonic_wall_us();
+    if (nearest[2] < 1e17)      { g.tl_state = 2.0; g.tl_distance = nearest[2]; }
+    else if (nearest[1] < 1e17) { g.tl_state = 1.0; g.tl_distance = nearest[1]; }
+    else if (nearest[0] < 1e17) { g.tl_state = 0.0; g.tl_distance = nearest[0]; }
+    else                        { g.tl_state = -1.0; g.tl_distance = -1.0; }
+    g.has_tl = 1;
+    g.tl_rx_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.lock);
 }
 
-/* ── v3: 道路几何回调 ───────────────────────────────────────── */
+/* ── v3: 道路几何回调 ─────────────────────────────────────────
+ * 合法帧 = JSON 对象、至少一个认得的字段在场、且在场字段全部
+ * 有限且在量程内。空对象 {}、全不认得的字段、任一在场字段非法
+ * （NaN/超量程/类型错）整帧拒绝计 reject_parse，不刷新
+ * geometry_rx_us——旧实现空对象也续命、非法字段静默保留旧值
+ * 再被新时间戳洗白。curve_offset_m 与 curve_length_m 成对出现
+ * （flowsim 恒成对发）；len<=1 是直路，曲率显式归 0 不沿用旧弯道。 */
 static void on_road_geometry(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
-    pthread_mutex_lock(&g.lock);
-    cJSON* j;
-    j = cJSON_GetObjectItem(root, "lane_width");
-    if (cJSON_IsNumber(j)) g.lane_width = j->valuedouble;
-    j = cJSON_GetObjectItem(root, "lane_count");
-    if (cJSON_IsNumber(j)) g.lane_count = j->valuedouble;
-    j = cJSON_GetObjectItem(root, "speed_limit");
-    if (cJSON_IsNumber(j)) g.road_speed_limit = j->valuedouble;
-    j = cJSON_GetObjectItem(root, "curve_offset_m");
-    if (cJSON_IsNumber(j)) {
-        double off = j->valuedouble;
-        j = cJSON_GetObjectItem(root, "curve_length_m");
-        double len = cJSON_IsNumber(j) ? j->valuedouble : 0.0;
-        if (len > 1.0) g.road_curvature = 2.0 * fabs(off) / (len * len);
+    double lane_width = 0.0, lane_count = 0.0, speed_limit = 0.0;
+    double curvature = 0.0;
+    int seen = 0, bad = 0;
+    int have_width = 0, have_count = 0, have_speed = 0, have_curve = 0;
+    if (!root || !cJSON_IsObject(root)) {
+        bad = 1;
+    } else {
+        cJSON* j;
+        j = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
+        if (j) {
+            seen++;
+            if (cJSON_IsNumber(j) && isfinite(j->valuedouble) &&
+                j->valuedouble > 0.0 && j->valuedouble <= 10.0) {
+                lane_width = j->valuedouble; have_width = 1;
+            } else bad = 1;
+        }
+        j = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
+        if (j) {
+            seen++;
+            if (cJSON_IsNumber(j) && isfinite(j->valuedouble) &&
+                j->valuedouble >= 1.0 && j->valuedouble <= 64.0 &&
+                j->valuedouble == (double)(int)j->valuedouble) {
+                lane_count = j->valuedouble; have_count = 1;
+            } else bad = 1;
+        }
+        j = cJSON_GetObjectItemCaseSensitive(root, "speed_limit");
+        if (j) {
+            seen++;
+            if (cJSON_IsNumber(j) && isfinite(j->valuedouble) &&
+                j->valuedouble > 0.0 && j->valuedouble <= 60.0) {
+                speed_limit = j->valuedouble; have_speed = 1;
+            } else bad = 1;
+        }
+        cJSON* joff = cJSON_GetObjectItemCaseSensitive(root, "curve_offset_m");
+        cJSON* jlen = cJSON_GetObjectItemCaseSensitive(root, "curve_length_m");
+        if (joff || jlen) {
+            seen++;
+            if (joff && jlen && cJSON_IsNumber(joff) && cJSON_IsNumber(jlen) &&
+                isfinite(joff->valuedouble) && isfinite(jlen->valuedouble) &&
+                fabs(joff->valuedouble) <= 1e6 &&
+                jlen->valuedouble >= 0.0 && jlen->valuedouble <= 1e7) {
+                curvature = jlen->valuedouble > 1.0
+                    ? 2.0 * fabs(joff->valuedouble) /
+                          (jlen->valuedouble * jlen->valuedouble)
+                    : 0.0;
+                if (isfinite(curvature)) have_curve = 1;
+                else bad = 1;
+            } else bad = 1;
+        }
     }
-    g.has_scene = 1;
-    g.scene_rx_us = clock_now_monotonic_wall_us();
+    if (root) cJSON_Delete(root);
+    pthread_mutex_lock(&g.lock);
+    if (bad || seen == 0) {
+        g.reject_parse++;
+    } else {
+        if (have_width) g.lane_width = lane_width;
+        if (have_count) g.lane_count = lane_count;
+        if (have_speed) g.road_speed_limit = speed_limit;
+        if (have_curve) g.road_curvature = curvature;
+        g.has_geometry = 1;
+        g.geometry_rx_us = clock_now_monotonic_wall_us();
+    }
     pthread_mutex_unlock(&g.lock);
-    cJSON_Delete(root);
 }
 
 static void select_front_obstacles(const ObstacleList* src, const Obstacle** first, const Obstacle** second) {
@@ -323,7 +391,8 @@ static int recorder_execute(TaskBase* task) {
         pthread_mutex_lock(&g.lock);
         int has_fusion = g.has_fusion, has_planning = g.has_planning;
         int has_obstacles = g.has_obstacles, has_control = g.has_control;
-        int has_scene = g.has_scene, has_plan_ref = g.has_plan_ref;
+        int has_tl = g.has_tl, has_geometry = g.has_geometry;
+        int has_plan_ref = g.has_plan_ref;
         double ego_x = g.ego_x, ego_y = g.ego_y, ego_v = g.ego_v;
         double ego_heading = g.ego_heading, ego_yaw_rate = g.ego_yaw_rate;
         double planning_target_speed = g.planning_target_speed;
@@ -336,7 +405,8 @@ static int recorder_execute(TaskBase* task) {
         ControlCmd control_snap = g.control;
         uint64_t fusion_rx = g.fusion_rx_us, planning_rx = g.planning_rx_us;
         uint64_t obstacles_rx = g.obstacles_rx_us;
-        uint64_t control_rx = g.control_rx_us, scene_rx = g.scene_rx_us;
+        uint64_t control_rx = g.control_rx_us;
+        uint64_t tl_rx = g.tl_rx_us, geometry_rx = g.geometry_rx_us;
         pthread_mutex_unlock(&g.lock);
 
         /* 必填源新鲜度门：fusion/planning 任一超龄不采样。源死了
@@ -349,12 +419,20 @@ static int recorder_execute(TaskBase* task) {
             if (has_fusion && has_planning) g.reject_stale++;
             continue;
         }
-        /* 可选源陈旧回占位/默认值，不用旧帧冒充当前帧 */
+        /* 可选源陈旧回占位/默认值，不用旧帧冒充当前帧。红绿灯与
+         * 道路几何分开过期：几何预算与生产者 2.5s 重发对账
+         * （geometry_max_age_ms），不被红绿灯的 60Hz 帧续命，
+         * 也不因套 500ms 而大半时间回默认值。 */
         int obstacles_eff = has_obstacles && now_us - obstacles_rx <= max_age_us;
         int control_eff = has_control && now_us - control_rx <= max_age_us;
-        if (!has_scene || now_us - scene_rx > max_age_us) {
-            tl_state = -1.0; tl_distance = -1.0; road_curvature = 0.0;
-            road_speed_limit = 30.0; lane_count = 2.0; lane_width = 3.5;
+        uint64_t geometry_max_age_us =
+            (uint64_t)(g.cfg_geometry_max_age_ms * 1000.0);
+        if (!has_tl || now_us - tl_rx > max_age_us) {
+            tl_state = -1.0; tl_distance = -1.0;
+        }
+        if (!has_geometry || now_us - geometry_rx > geometry_max_age_us) {
+            road_curvature = 0.0; road_speed_limit = 30.0;
+            lane_count = 2.0; lane_width = 3.5;
         }
 
         const Obstacle* front0 = NULL;
@@ -398,15 +476,27 @@ static int recorder_execute(TaskBase* task) {
             }
             continue;
         }
-        /* 全特征+标签有限性：任一非有限不写（cJSON 会把 NaN 写成
-         * null，训练侧静默吃脏样本）。front 占位值恒有限。 */
+        /* 派生量先算：plan_ref 与 ego 都是 1e308 量级有限值时
+         * dx 可溢出 inf，ego_lane_offset 必须进有限性清单，
+         * 不能让 cJSON 把 inf 写成 null 进 features_v3。 */
+        double ego_lane_offset;
+        if (has_plan_ref) {
+            double dx = plan_ref_x - ego_x;
+            double dy = plan_ref_y - ego_y;
+            ego_lane_offset = sin(ego_heading) * dx - cos(ego_heading) * dy;
+        } else {
+            ego_lane_offset = ego_y;
+        }
+        /* 全特征+标签+派生有限性：任一非有限不写（cJSON 会把 NaN
+         * 写成 null，训练侧静默吃脏样本）。front 占位值恒有限。 */
         {
             double chk[] = {ego_x, ego_y, ego_v, ego_heading, ego_yaw_rate,
                             planning_target_speed, plan_ref_x, plan_ref_y,
-                            f0[0], f0[1], f0[2], f0[4],
-                            f1[0], f1[1], f1[2], f1[4],
+                            f0[0], f0[1], f0[2], f0[3], f0[4],
+                            f1[0], f1[1], f1[2], f1[3], f1[4],
                             tl_state, tl_distance, road_curvature,
                             road_speed_limit, lane_count, lane_width,
+                            ego_lane_offset,
                             control_brake, control_throttle,
                             control_eff ? control_snap.steering : 0.0};
             int finite = 1;
@@ -442,14 +532,6 @@ static int recorder_execute(TaskBase* task) {
          *   0-15: 同 features_v2
          *   16 tl_state, 17 tl_distance, 18 road_curvature,
          *   19 road_speed_limit, 20 lane_count, 21 lane_width, 22 ego_lane_offset */
-        double ego_lane_offset;
-        if (has_plan_ref) {
-            double dx = plan_ref_x - ego_x;
-            double dy = plan_ref_y - ego_y;
-            ego_lane_offset = sin(ego_heading) * dx - cos(ego_heading) * dy;
-        } else {
-            ego_lane_offset = ego_y;
-        }
         {   double v3[23] = {
                 ego_v, ego_y, ego_heading, ego_yaw_rate,
                 f0[0], f0[1], f0[2], f0[3], f0[4],
@@ -588,6 +670,7 @@ static int recorder_init(MessageBus* bus, Transport* transport,
 
     g.cfg_frequency_hz = 10.0;
     g.cfg_max_input_age_ms = 500.0;
+    g.cfg_geometry_max_age_ms = 3000.0;
     strncpy(g.out_path, "/tmp/flow_train_samples.jsonl", sizeof(g.out_path) - 1);
 
     /* 数据质量过滤默认开启：正向前向驾驶模型，倒车/油门刹车同踩/长停滞都是脏样本 */
@@ -616,6 +699,8 @@ static int recorder_init(MessageBus* bus, Transport* transport,
                 g.cfg_frequency_hz = j->valuedouble;
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "max_input_age_ms")) && cJSON_IsNumber(j))
                 g.cfg_max_input_age_ms = j->valuedouble;
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "geometry_max_age_ms")) && cJSON_IsNumber(j))
+                g.cfg_geometry_max_age_ms = j->valuedouble;
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "output_path")) && cJSON_IsString(j)) {
                 if (strlen(j->valuestring) >= sizeof(g.out_path)) {
                     LOG_ERROR("recorder", "output_path too long (%zu >= %zu)",
@@ -637,10 +722,14 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     if (!isfinite(g.cfg_frequency_hz) || g.cfg_frequency_hz <= 0.0 ||
         g.cfg_frequency_hz > 1000.0 ||
         !isfinite(g.cfg_max_input_age_ms) ||
-        g.cfg_max_input_age_ms <= 0.0 || g.cfg_max_input_age_ms > 60000.0) {
+        g.cfg_max_input_age_ms <= 0.0 || g.cfg_max_input_age_ms > 60000.0 ||
+        !isfinite(g.cfg_geometry_max_age_ms) ||
+        g.cfg_geometry_max_age_ms <= 0.0 ||
+        g.cfg_geometry_max_age_ms > 60000.0) {
         LOG_ERROR("recorder", "invalid config frequency_hz=%.3f "
-                  "max_input_age_ms=%.3f",
-                  g.cfg_frequency_hz, g.cfg_max_input_age_ms);
+                  "max_input_age_ms=%.3f geometry_max_age_ms=%.3f",
+                  g.cfg_frequency_hz, g.cfg_max_input_age_ms,
+                  g.cfg_geometry_max_age_ms);
         return -1;
     }
     if (pthread_mutex_init(&g.lock, NULL) != 0) {

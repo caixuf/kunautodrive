@@ -265,7 +265,9 @@ int main(int argc, char** argv) {
             break;
         }
         if (ret < 0) {
-            LOG_ERROR("replay", "MCAP truncated/corrupt — replay aborted");
+            const char* why = mcap_reader_last_error(g_reader);
+            LOG_ERROR("replay", "MCAP replay aborted: %s",
+                      why[0] ? why : "truncated/corrupt");
             replay_error = 1;
             break;
         }

@@ -14,8 +14,12 @@
  *   framing=2：旧私有 magic "\x89MCAP\r\n\x1a\n" + u16 字符串。
  * 两者无 data/summary CRC 保证，完整性等级 none。
  *
- * 失效语义：Chunk/Attachment/未知 op 显式 -1（不支持），不静默
- * 跳过冒充播完；唯一正常 EOF 是 Footer + 尾 magic + 真文件尾
+ * 失效语义：无压缩 chunk 真交付内层记录（头 size/CRC/时间窗
+ * 先验，内层只许 Schema/Channel/Message/MessageIndex，嵌套
+ * chunk 拒绝）；压缩 chunk/Attachment/未知 op 显式 -1 并点名
+ * 原因（last_error），不静默跳过冒充播完；Statistics 的
+ * chunk_count 与本趟实际 chunk 数在 Footer 对账。唯一正常 EOF
+ * 是 Footer + 尾 magic + 真文件尾
  * （尾随垃圾报错）且 Statistics 对账相符。MessageIndex/
  * ChunkIndex/Metadata/SummaryOffset 等索引面跳过不丢消息数据；
  * Statistics 解析存档、Footer 处与实际交付对账。channel 中途
@@ -30,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 #define MCAP_MAGIC_LEN 8
 #define MCAP_MAGIC_STD    "\x89MCAP0\r\n"
@@ -66,6 +71,18 @@ static inline uint16_t r16(const uint8_t* d) { return (uint16_t)d[0] | ((uint16_
 static inline uint32_t r32(const uint8_t* d) { return (uint32_t)d[0]|((uint32_t)d[1]<<8)|((uint32_t)d[2]<<16)|((uint32_t)d[3]<<24); }
 static inline uint64_t r64(const uint8_t* d) {
     return (uint64_t)r32(d) | ((uint64_t)r32(d+4) << 32);
+}
+
+/* 点名失败原因：-1 不再是哑巴，调用方能区分压缩 chunk 不支持
+ * 与文件损坏。返回 -1 供直接 return。 */
+static int set_error(McapReader* r, const char* fmt, ...) {
+    if (r) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(r->last_error, sizeof(r->last_error), fmt, ap);
+        va_end(ap);
+    }
+    return -1;
 }
 
 static uint32_t mcap_crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
@@ -340,6 +357,7 @@ static int parse_statistics(McapReader* r, const uint8_t* data,
         if (r->stats_message_count != msg_count ||
             r->stats_schema_count != r16(data + 8) ||
             r->stats_channel_count != r32(data + 10) ||
+            r->stats_chunk_count != r32(data + 22) ||
             r->stats_start_time_ns != r64(data + 26) ||
             r->stats_end_time_ns != r64(data + 34) ||
             r->stats_channel_n != n)
@@ -358,6 +376,7 @@ static int parse_statistics(McapReader* r, const uint8_t* data,
     r->stats_message_count = msg_count;
     r->stats_schema_count = r16(data + 8);
     r->stats_channel_count = r32(data + 10);
+    r->stats_chunk_count = r32(data + 22);
     r->stats_start_time_ns = r64(data + 26);
     r->stats_end_time_ns = r64(data + 34);
     r->stats_channel_n = (uint16_t)n;
@@ -378,6 +397,7 @@ static int reconcile_statistics(const McapReader* r,
                                 uint64_t delivered_max_log_ns) {
     if (!r->stats_present) return 0;
     if (delivered_total != r->stats_message_count) return -1;
+    if ((uint64_t)r->stats_chunk_count != r->chunks_seen) return -1;
     if (r->stats_channel_count != r->channel_count ||
         r->stats_schema_count != r->schema_count)
         return -1;
@@ -400,6 +420,203 @@ static int reconcile_statistics(const McapReader* r,
             if (!listed) return -1;
         }
     }
+    return 0;
+}
+
+
+/* 交付记账：未知 channel -1 不交付空 topic；计数供 Statistics 对账。
+ * 返回 channel 下标。外层 Message 与 chunk 内层 Message 共用。 */
+static int account_message(McapReader* r, uint16_t ch_id, uint64_t log_ns) {
+    int idx = find_channel(r, ch_id);
+    if (idx < 0) return -1;
+    r->channels[idx].message_count++;
+    if (r->delivered_total == 0 || log_ns < r->delivered_min_log_ns)
+        r->delivered_min_log_ns = log_ns;
+    if (r->delivered_total == 0 || log_ns > r->delivered_max_log_ns)
+        r->delivered_max_log_ns = log_ns;
+    r->delivered_by_channel[idx]++;
+    r->delivered_total++;
+    return idx;
+}
+
+static void chunk_clear(McapReader* r) {
+    free(r->chunk_buf);
+    r->chunk_buf = NULL;
+    r->chunk_len = 0;
+    r->chunk_pos = 0;
+    r->chunk_start_ns = 0;
+    r->chunk_end_ns = 0;
+}
+
+/* 读入一条 Chunk 记录（文件位置在记录 payload 起点，len64 为
+ * payload 长）。无压缩 chunk 验头后把内层记录装入 chunk_buf
+ * 待逐条交付；压缩 chunk 点名 compression 显式 -1（解压未
+ * 实现，不静默丢）。0 成功 -1 拒绝（last_error 点名）。 */
+static int load_chunk(McapReader* r, uint64_t len64) {
+    if (r->framing != MCAP_FRAMING_STD)
+        return set_error(r, "chunk record in private/legacy MCAP "
+                            "framing is not supported");
+    if (r->seen_data_end)
+        return set_error(r, "chunk record after DataEnd");
+    if (len64 < 40 || len64 > (uint64_t)MCAP_READER_MAX_CHUNK_LEN + 4096)
+        return set_error(r, "chunk record length %llu out of bounds",
+                         (unsigned long long)len64);
+    uint8_t* buf = (uint8_t*)malloc((size_t)len64);
+    if (!buf) return set_error(r, "chunk allocation failed");
+    if (read_exact(r->fp, buf, (size_t)len64) != 1) {
+        free(buf);
+        return set_error(r, "chunk record truncated");
+    }
+    uint64_t start_ns = r64(buf);
+    uint64_t end_ns = r64(buf + 8);
+    uint64_t uncomp_size = r64(buf + 16);
+    uint32_t uncomp_crc = r32(buf + 24);
+    uint32_t comp_len = r32(buf + 28);
+    if (32ull + comp_len + 8 > len64) {
+        free(buf);
+        return set_error(r, "chunk compression field overruns record");
+    }
+    if (comp_len > 0) {
+        char name[32];
+        uint32_t n = comp_len < sizeof(name) - 1 ? comp_len
+                                                 : sizeof(name) - 1;
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t c = buf[32 + i];
+            name[i] = c >= 0x20 && c < 0x7f ? (char)c : '?';
+        }
+        name[n] = '\0';
+        free(buf);
+        return set_error(r, "unsupported MCAP chunk compression '%s' "
+                            "(only uncompressed chunks are readable; "
+                            "zstd/lz4 decompression not implemented)",
+                         name);
+    }
+    uint64_t records_len = r64(buf + 32);
+    if (40 + records_len != len64) {
+        free(buf);
+        return set_error(r, "chunk records length mismatch");
+    }
+    if (uncomp_size != records_len ||
+        uncomp_size > MCAP_READER_MAX_CHUNK_LEN) {
+        free(buf);
+        return set_error(r, "chunk uncompressed_size %llu mismatch/"
+                            "over limit",
+                         (unsigned long long)uncomp_size);
+    }
+    if (start_ns > end_ns) {
+        free(buf);
+        return set_error(r, "chunk message time window inverted");
+    }
+    const uint8_t* records = buf + 40;
+    if (uncomp_crc != 0 &&
+        mcap_crc32_update(0, records, (size_t)records_len) != uncomp_crc) {
+        free(buf);
+        return set_error(r, "chunk uncompressed_crc mismatch");
+    }
+    uint8_t* inner = (uint8_t*)malloc(records_len ? (size_t)records_len : 1);
+    if (!inner) {
+        free(buf);
+        return set_error(r, "chunk allocation failed");
+    }
+    memcpy(inner, records, (size_t)records_len);
+    free(buf);
+    chunk_clear(r);
+    r->chunk_buf = inner;
+    r->chunk_len = (uint32_t)records_len;
+    r->chunk_pos = 0;
+    r->chunk_start_ns = start_ns;
+    r->chunk_end_ns = end_ns;
+    r->chunks_seen++;
+    return 0;
+}
+
+/* 消费当前 chunk 的下一条内层记录。msg 非 NULL 时交付消息，
+ * NULL 时只记账（strict 预验）。1=交付一条，0=chunk 耗尽，
+ * -1=损坏/不支持（last_error 点名）。内层只许 Schema/Channel/
+ * Message/MessageIndex；嵌套 chunk 与其它 op 显式拒绝。 */
+static int chunk_next(McapReader* r, McapMessage* msg) {
+    while (r->chunk_pos < r->chunk_len) {
+        uint32_t pos = r->chunk_pos;
+        if (r->chunk_len - pos < 9) {
+            chunk_clear(r);
+            return set_error(r, "chunk inner record header truncated");
+        }
+        uint8_t op = r->chunk_buf[pos];
+        uint64_t len64 = r64(r->chunk_buf + pos + 1);
+        if (len64 > r->chunk_len - pos - 9) {
+            chunk_clear(r);
+            return set_error(r, "chunk inner record overruns chunk");
+        }
+        const uint8_t* payload = r->chunk_buf + pos + 9;
+        uint32_t len = (uint32_t)len64;
+        r->chunk_pos = pos + 9 + len;
+        if (op == MCAP_OP_MESSAGE_INDEX) continue;  /* 索引面跳过 */
+        if (op == MCAP_OP_SCHEMA || op == MCAP_OP_CHANNEL) {
+            uint32_t cap = op == MCAP_OP_SCHEMA ? 65536 : 4096;
+            if (len64 >= cap) {
+                chunk_clear(r);
+                return set_error(r, "chunk inner schema/channel too large");
+            }
+            int rc;
+            if (op == MCAP_OP_SCHEMA) {
+                uint16_t schema_id;
+                char schema_name[64];
+                rc = parse_schema(payload, len, 0, &schema_id,
+                                  schema_name, sizeof(schema_name));
+                if (rc == 0) rc = register_schema(r, schema_id, schema_name);
+            } else {
+                McapChannelInfo ch;
+                memset(&ch, 0, sizeof(ch));
+                rc = parse_channel(payload, len, r->framing, &ch);
+                if (rc == 0) rc = register_channel(r, &ch);
+            }
+            if (rc != 0) {
+                chunk_clear(r);
+                return set_error(r, "chunk inner schema/channel invalid");
+            }
+            continue;
+        }
+        if (op != MCAP_OP_MESSAGE) {
+            chunk_clear(r);
+            return set_error(r, op == MCAP_OP_CHUNK
+                ? "nested chunk record not supported"
+                : "unsupported op %u inside chunk", op);
+        }
+        if (len64 < 22 || len64 - 22 > MCAP_READER_MAX_MSG_LEN) {
+            chunk_clear(r);
+            return set_error(r, "chunk inner message length invalid");
+        }
+        uint16_t ch_id = r16(payload);
+        uint64_t log_ns = r64(payload + 6);
+        if ((r->chunk_start_ns != 0 || r->chunk_end_ns != 0) &&
+            (log_ns < r->chunk_start_ns || log_ns > r->chunk_end_ns)) {
+            chunk_clear(r);
+            return set_error(r, "chunk message log_time outside "
+                                "chunk time window");
+        }
+        int idx = account_message(r, ch_id, log_ns);
+        if (idx < 0) {
+            chunk_clear(r);
+            return set_error(r, "chunk message on unknown channel %u",
+                             ch_id);
+        }
+        if (msg) {
+            msg->channel_id = ch_id;
+            msg->sequence = r32(payload + 2);
+            msg->log_time_ns = log_ns;
+            msg->publish_time_ns = r64(payload + 14);
+            if (r->base_time_ns == 0) r->base_time_ns = log_ns;
+            uint32_t data_len = len - 22;
+            memcpy(msg->data, payload + 22, data_len);
+            if (data_len < MCAP_READER_MAX_MSG_LEN)
+                msg->data[data_len] = '\0';
+            msg->data_len = data_len;
+            snprintf(msg->topic, sizeof(msg->topic), "%s",
+                     r->channels[idx].topic);
+        }
+        return 1;
+    }
+    chunk_clear(r);
     return 0;
 }
 
@@ -466,8 +683,9 @@ static McapReader* mcap_reader_open_fp(FILE* fp) {
 
     /* Parse records up to first Message/Footer/Chunk/DataEnd/summary
      * to build channel map. 截断/越界/畸形/超限显式 open 失败，不把
-     * 烂文件当空文件；Chunk/未知 op 停在 data_start，由 next() 显式
-     * -1。DataEnd/summary 面停住，避免 summary 重复 channel 被当
+     * 烂文件当空文件；Chunk/未知 op 停在 data_start，由 next()
+     * 装载交付或显式 -1 点名。DataEnd/summary 面停住，避免
+     * summary 重复 channel 被当
      * 中途注册拒绝（无消息文件 open 循环会走进 summary）。 */
     int legacy = r->legacy_format;
     int seen_header = 0;
@@ -556,13 +774,21 @@ McapReader* mcap_reader_open(const char* path) {
  * channel/schema 登记进 r（交付时再遇同记录按已知跳过）。
  * 0 通过，-1 拒绝。调用后文件位置回到 data_start。 */
 static int mcap_preverify(McapReader* r) {
-    uint64_t delivered_by_channel[MCAP_READER_MAX_CHANNELS] = {0};
-    uint64_t delivered_total = 0;
-    uint64_t delivered_min_log_ns = 0, delivered_max_log_ns = 0;
     int saw_data_end = 0;
     int stats_records = 0;
+    r->delivered_total = 0;
+    r->delivered_min_log_ns = 0;
+    r->delivered_max_log_ns = 0;
+    memset(r->delivered_by_channel, 0, sizeof(r->delivered_by_channel));
+    r->chunks_seen = 0;
+    chunk_clear(r);
     if (record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET) != 0) return -1;
     for (;;) {
+        if (r->chunk_buf) {
+            int crc_rc = chunk_next(r, NULL);
+            if (crc_rc < 0) return -1;
+            if (crc_rc == 1) continue;
+        }
         int64_t rec_pos = record_ftell64(r->fp);
         uint8_t op;
         uint64_t len64;
@@ -599,10 +825,10 @@ static int mcap_preverify(McapReader* r) {
                                 summary_crc, tail_pos) != 0)
                 return -1;
             r->summary_crc_verified = 1;
-            if (reconcile_statistics(r, delivered_total,
-                                     delivered_by_channel,
-                                     delivered_min_log_ns,
-                                     delivered_max_log_ns) != 0)
+            if (reconcile_statistics(r, r->delivered_total,
+                                     r->delivered_by_channel,
+                                     r->delivered_min_log_ns,
+                                     r->delivered_max_log_ns) != 0)
                 return -1;
             break;
         }
@@ -628,16 +854,9 @@ static int mcap_preverify(McapReader* r) {
                 return -1;
             uint8_t hdr[22];
             if (read_exact(r->fp, hdr, sizeof(hdr)) != 1) return -1;
-            int idx = find_channel(r, r16(hdr));
-            if (idx < 0) return -1;  /* 未知 channel */
             if (skip_record(r, len64 - 22) != 0) return -1;
-            uint64_t log_ns = r64(hdr + 6);
-            if (delivered_total == 0 || log_ns < delivered_min_log_ns)
-                delivered_min_log_ns = log_ns;
-            if (delivered_total == 0 || log_ns > delivered_max_log_ns)
-                delivered_max_log_ns = log_ns;
-            delivered_by_channel[idx]++;
-            delivered_total++;
+            if (account_message(r, r16(hdr), r64(hdr + 6)) < 0)
+                return -1;  /* 未知 channel */
             continue;
         }
         if (op == MCAP_OP_CHANNEL || op == MCAP_OP_SCHEMA ||
@@ -696,10 +915,18 @@ static int mcap_preverify(McapReader* r) {
             if (skip_record(r, len64) != 0) return -1;
             continue;
         }
-        return -1;  /* Chunk/Attachment/未知 op */
+        if (op == MCAP_OP_CHUNK) {
+            if (load_chunk(r, len64) != 0) return -1;
+            continue;
+        }
+        return set_error(r, "unsupported op %u in strict pre-verify", op);
     }
     r->seen_data_end = 0;
     r->statistics_records = 0;
+    r->chunks_seen = 0;
+    chunk_clear(r);
+    for (int i = 0; i < r->channel_count; i++)
+        r->channels[i].message_count = 0;  /* 预验计数不冒充已交付 */
     r->delivered_total = 0;
     r->delivered_min_log_ns = 0;
     r->delivered_max_log_ns = 0;
@@ -730,6 +957,11 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
     if (!r || !msg) return -1;
 
     for (;;) {
+        if (r->chunk_buf) {
+            int crc_rc = chunk_next(r, msg);
+            if (crc_rc != 0) return crc_rc;
+            continue;
+        }
         int64_t rec_pos = record_ftell64(r->fp);
         uint8_t op;
         uint64_t len64;
@@ -797,8 +1029,12 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
             }
             return 0;            /* 唯一正常 EOF */
         }
-        if (op == MCAP_OP_CHUNK || op == MCAP_OP_ATTACHMENT)
-            return -1;           /* 不支持显式报错，不静默丢数据 */
+        if (op == MCAP_OP_CHUNK) {
+            if (load_chunk(r, len64) != 0) return -1;
+            continue;
+        }
+        if (op == MCAP_OP_ATTACHMENT)
+            return set_error(r, "attachment records not supported");
         if (r->framing != MCAP_FRAMING_LEGACY && op == MCAP_OP_DATA_END) {
             if (len64 != 4 || r->seen_data_end) return -1;  /* 只许一条 */
             uint8_t crc_buf[4];
@@ -892,7 +1128,8 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
             if (rc != 0 || register_channel(r, &ch) != 0) return -1;
             continue;
         }
-        if (op != MCAP_OP_MESSAGE) return -1;  /* 未知 op 不静默丢帧 */
+        if (op != MCAP_OP_MESSAGE)
+            return set_error(r, "unsupported op %u", op);
         if (r->seen_data_end) return -1;  /* summary 区不许藏消息 */
         if (len64 < 22 || len64 - 22 > MCAP_READER_MAX_MSG_LEN) return -1;
 
@@ -911,19 +1148,11 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
             msg->data[data_len] = '\0';  /* 满长时不越界写，见头文件契约 */
         msg->data_len = data_len;
 
-        int ch_idx = find_channel(r, ch_id);
-        if (ch_idx < 0) return -1;  /* 未知 channel 不交付空 topic */
+        int ch_idx = account_message(r, ch_id, msg->log_time_ns);
+        if (ch_idx < 0)
+            return set_error(r, "message on unknown channel %u", ch_id);
         snprintf(msg->topic, sizeof(msg->topic), "%s",
                  r->channels[ch_idx].topic);
-        r->channels[ch_idx].message_count++;
-        if (r->delivered_total == 0 ||
-            msg->log_time_ns < r->delivered_min_log_ns)
-            r->delivered_min_log_ns = msg->log_time_ns;
-        if (r->delivered_total == 0 ||
-            msg->log_time_ns > r->delivered_max_log_ns)
-            r->delivered_max_log_ns = msg->log_time_ns;
-        r->delivered_by_channel[ch_idx]++;
-        r->delivered_total++;
         return 1;
     }
 }
@@ -935,11 +1164,18 @@ int mcap_reader_seek_start(McapReader* r) {
      * channel/schema 与 CRC 已验标志保留。 */
     r->seen_data_end = 0;
     r->statistics_records = 0;
+    r->chunks_seen = 0;
+    chunk_clear(r);
+    r->last_error[0] = '\0';
     r->delivered_total = 0;
     r->delivered_min_log_ns = 0;
     r->delivered_max_log_ns = 0;
     memset(r->delivered_by_channel, 0, sizeof(r->delivered_by_channel));
     return 0;
+}
+
+const char* mcap_reader_last_error(const McapReader* r) {
+    return r ? r->last_error : "";
 }
 
 int mcap_reader_channel_count(const McapReader* r) {
@@ -953,6 +1189,7 @@ const McapChannelInfo* mcap_reader_get_channel(const McapReader* r, int idx) {
 
 void mcap_reader_close(McapReader* r) {
     if (!r) return;
+    chunk_clear(r);
     if (r->fp) fclose(r->fp);
     free(r);
 }

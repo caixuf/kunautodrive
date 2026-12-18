@@ -7,7 +7,11 @@
  * 分帧、更旧的私有 magic+u16 字符串。完整性：标准文件 DataEnd 的
  * data_section_crc 与 Footer summary_crc 非零时真验（覆盖范围按
  * 规范），mcap_reader_integrity 显形验到哪一层；CRC 只防损坏
- * 不防伪造。Chunk 解压未实现，显式报错不静默丢数据。
+ * 不防伪造。Chunk：无压缩 chunk（compression=""，官方 writer
+ * 可选形态）真交付内层 Schema/Channel/Message，chunk 头的
+ * uncompressed_size/CRC/时间窗先验后交付；压缩 chunk（zstd/
+ * lz4 等）解压未实现，显式 -1 并经 mcap_reader_last_error
+ * 点名 compression，不静默丢数据、不冒充播完。
  *
  * 两种打开模式：
  *   mcap_reader_open        流式：消息先交付、DataEnd/Footer 处才
@@ -57,6 +61,7 @@ extern "C" {
 
 #define MCAP_READER_MAX_CHANNELS 64
 #define MCAP_READER_MAX_MSG_LEN  (64 * 1024)  /* 64KB max single message */
+#define MCAP_READER_MAX_CHUNK_LEN (64u * 1024u * 1024u) /* 单 chunk 上限，防 OOM */
 
 /* ── 单条消息 ────────────────────────────────────────────────── */
 
@@ -106,6 +111,7 @@ typedef struct {
     uint64_t stats_message_count;
     uint16_t stats_schema_count;
     uint32_t stats_channel_count;
+    uint32_t stats_chunk_count;  /**< Statistics 宣称的 chunk 数，Footer 对账 */
     uint64_t stats_start_time_ns;
     uint64_t stats_end_time_ns;
     uint16_t stats_channel_ids[MCAP_READER_MAX_CHANNELS];
@@ -115,6 +121,13 @@ typedef struct {
     uint64_t delivered_by_channel[MCAP_READER_MAX_CHANNELS];
     uint64_t delivered_min_log_ns;
     uint64_t delivered_max_log_ns;
+    uint64_t chunks_seen;        /**< 本趟已见 chunk 数（seek_start 清零） */
+    uint8_t* chunk_buf;          /**< 当前无压缩 chunk 内层记录缓冲 */
+    uint32_t chunk_len;          /**< chunk_buf 有效字节 */
+    uint32_t chunk_pos;          /**< chunk_buf 已消费偏移 */
+    uint64_t chunk_start_ns;     /**< 当前 chunk 宣称时间窗 */
+    uint64_t chunk_end_ns;
+    char     last_error[160];    /**< 最近一次 -1 的点名原因（无则空串） */
 
     /* 回放控制 */
     uint64_t base_time_ns;       /**< 第一条消息的时间戳 */
@@ -134,8 +147,8 @@ McapReader* mcap_reader_open(const char* path);
 /**
  * 严格打开：快照+全文件预验后才返回 reader，交付读快照。
  * 要求标准 u64 分帧、DataEnd data_section_crc 与 Footer
- * summary_crc 均非零且相符、结构分区合法（chunk/未知 op/未知
- * channel/重复或 data 区 Statistics/DataEnd 后新 schema 或
+ * summary_crc 均非零且相符、结构分区合法（压缩 chunk/未知 op/
+ * 未知 channel/重复或 data 区 Statistics/DataEnd 后新 schema 或
  * channel 等一律拒绝）、Statistics（若有）与实际消息数对账。
  * 任一不符返回 NULL 且不交付任何消息——CRC 清零降级、payload
  * 翻字节、summary 说谎都在交付前挡住；源文件 open 后被改写
@@ -150,14 +163,23 @@ McapReader* mcap_reader_open_strict(const char* path);
  * @param r     reader
  * @param msg   输出消息（调用者提供内存）
  * @return      1=成功, 0=文件结束, -1=错误/不支持
- * Chunk/Attachment/未知 op 显式 -1，不静默跳过冒充播完（chunk 解压
- * 未实现，登记后续）；唯一正常 EOF 是 Footer+尾 magic+真文件尾，
- * 且 Statistics（若有）与实际交付数对账相符。DataEnd 之前出现的
- * 新 Channel 记录（中途注册，标准允许）动态登记，channel 列表随
- * 回放增长；DataEnd 之后的新 channel 拒绝。data_len ==
- * MCAP_READER_MAX_MSG_LEN 时 data 不保证 NUL 结尾。
+ * 无压缩 chunk 内层消息照常交付（chunk 内注册的 channel 动态
+ * 登记，open 时 channel 列表可能还不全）；压缩 chunk（zstd/lz4）
+ * /Attachment/未知 op 显式 -1 并点名原因（mcap_reader_last_error），
+ * 不静默跳过冒充播完。唯一正常 EOF 是 Footer+尾 magic+真文件尾，
+ * 且 Statistics（若有，含 chunk_count）与实际交付对账相符。
+ * DataEnd 之前出现的新 Channel 记录（中途注册，标准允许）动态
+ * 登记，channel 列表随回放增长；DataEnd 之后的新 channel 拒绝。
+ * data_len == MCAP_READER_MAX_MSG_LEN 时 data 不保证 NUL 结尾。
  */
 int mcap_reader_next(McapReader* r, McapMessage* msg);
+
+/**
+ * 最近一次失败的点名原因（如压缩 chunk 的 compression 名）。
+ * 无失败记录时返回空串；r 为 NULL 返回空串。指针归 reader 所有，
+ * 下一次 next/seek/close 后失效。
+ */
+const char* mcap_reader_last_error(const McapReader* r);
 
 /**
  * 跳到文件开头重新回放。

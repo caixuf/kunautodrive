@@ -539,7 +539,9 @@ int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats) {
     if (ftruncate(fileno(w->fp), (off_t)index_offset) != 0 && rc == ERR_OK)
         rc = ERR_IO;
 #else
-    if (_chsize(_fileno(w->fp), (long)index_offset) != 0 && rc == ERR_OK)
+    /* _chsize_s 收 __int64：_chsize 的 long 在 Windows 是 32 位，
+     * >2GB 录制的 salvage 截断偏移会被截断成错误位置。 */
+    if (_chsize_s(_fileno(w->fp), (__int64)index_offset) != 0 && rc == ERR_OK)
         rc = ERR_IO;
 #endif
     uint32_t records_crc = 0;
