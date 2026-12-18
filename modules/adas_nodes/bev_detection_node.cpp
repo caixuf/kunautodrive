@@ -115,7 +115,7 @@ struct BevDetectionContext {
     uint64_t started_wall_us{0};
     int      last_publish_fake{0}; /* 最近一帧假源（直通或真值输入，health -1） */
     uint32_t aux_stale_count{0};   /* R8 辅助曾到达陈旧、回退默认的已发布帧数（一帧多路只计一次） */
-    uint32_t aux_reject_count{0};  /* R9 aux 坏帧拒绝（超值域/部分帧/解析失败，不刷新） */
+    uint32_t aux_reject_count{0};  /* R10 回调线程原子自增（__atomic），主循环原子读 */  /* R9 aux 坏帧拒绝（超值域/部分帧/解析失败，不刷新） */
     uint32_t aux_never_count{0};   /* R9 期望辅助超宽限从未到达的已发布帧数 */
     int      expect_road_geometry{1}; /* R9 期望声明：仓内 pipeline 均有生产者，合法缺席须显式 0 */
     int      expect_camera{-1};    /* R9 -1=自动（sensor 模式期望），0/1 显式声明 */
@@ -174,6 +174,8 @@ BevDetectionContext g;
  * perception_aux_mark_eval，本节点只留落点、快照与日志。
  * aux 缓存（sensor/camera、road/geometry）回调写、主
  * 循环读，aux_mtx 快照防撕裂读（R8 可靠性 G2）。 */
+static void aux_clear_if_poisoned(volatile int* has, uint64_t* wall_us,
+                                  int snap_has, uint64_t snap_wall_us);
 struct AuxRoadSnap { int has; uint64_t wall_us; int lane_count;
                      double lane_width; int oneway; };
 static AuxRoadSnap aux_road_snapshot(void) {
@@ -183,6 +185,8 @@ static AuxRoadSnap aux_road_snapshot(void) {
     s.lane_count = g.lane_count; s.lane_width = g.lane_width;
     s.oneway = g.road_oneway;
     pthread_mutex_unlock(&g.aux_mtx);
+    aux_clear_if_poisoned(&g.has_road_geometry,
+                          &g.road_geometry_wall_us, s.has, s.wall_us);
     return s;
 }
 struct AuxCameraSnap { int has; uint64_t wall_us; float intensity; };
@@ -192,23 +196,68 @@ static AuxCameraSnap aux_camera_snapshot(void) {
     s.has = g.has_camera_frame; s.wall_us = g.camera_frame_wall_us;
     s.intensity = g.camera_frame.intensity;
     pthread_mutex_unlock(&g.aux_mtx);
+    aux_clear_if_poisoned(&g.has_camera_frame,
+                          &g.camera_frame_wall_us, s.has, s.wall_us);
     return s;
 }
 /* R9 aux 坏帧拒绝显形：计数+节流 WARN 点名 topic。 */
 static void aux_reject(const char* name) {
-    if (perception_warn_due(++g.aux_reject_count))
+    /* R10 计数同步：多路 aux 回调可并发拒绝、主循环读
+     * debug，plain ++ 是数据竞争（丢计数/WARN 节流漂移，
+     * TSan 必报）；原子自增取新值判节流。 */
+    const uint32_t n =
+        __atomic_add_fetch(&g.aux_reject_count, 1u, __ATOMIC_RELAXED);
+    if (perception_warn_due(n))
         LOG_WARN("bev_detection",
                  "aux input %s rejected (invalid/out-of-domain, "
                  "rejects=%u) — not refreshing freshness",
-                 name, g.aux_reject_count);
+                 name, n);
+}
+/* R10 未来戳毒化清除（契约 §9）：快照检出 arrival 超前
+ * 超帽，锁内同代际（wall 仍等于快照值）清 has——回调
+ * 已写入新帧则不清。只判 STALE 不清，时钟追上后旧值
+ * 复活成 FRESH。快照本身仍返回 has=1，本帧按 STALE
+ * 盖章计数，此后按 NEVER/期望处置。 */
+static void aux_clear_if_poisoned(volatile int* has, uint64_t* wall_us,
+                                  int snap_has, uint64_t snap_wall_us) {
+    if (!perception_aux_future_poisoned(
+            snap_has, snap_wall_us, clock_now_monotonic_wall_us()))
+        return;
+    pthread_mutex_lock(&g.aux_mtx);
+    if (*has && *wall_us == snap_wall_us) {
+        *has = 0;
+        *wall_us = 0;
+    }
+    pthread_mutex_unlock(&g.aux_mtx);
+}
+/* R10 期望声明严格解析：cJSON 形态映射到契约单源判定，
+ * 写错形态返回 0 由 init 失败点名（不静默回默认）。 */
+static int parse_expect_param(cJSON* p, const char* key,
+                              int allow_auto, int* out) {
+    cJSON* j = cJSON_GetObjectItemCaseSensitive(p, key);
+    if (!j) return perception_expect_parse(
+        PERCEPTION_EXPECT_ABSENT, 0.0, allow_auto, out);
+    if (cJSON_IsBool(j)) return perception_expect_parse(
+        PERCEPTION_EXPECT_BOOL, cJSON_IsTrue(j) ? 1.0 : 0.0,
+        allow_auto, out);
+    if (cJSON_IsNumber(j)) return perception_expect_parse(
+        PERCEPTION_EXPECT_NUMBER, j->valuedouble, allow_auto, out);
+    return perception_expect_parse(
+        PERCEPTION_EXPECT_OTHER, 0.0, allow_auto, out);
 }
 /* R9 计数时点：发布成功后才计（序列化/发布失败不计数）。 */
 static void aux_count_published(const PerceptionAuxFrameMark* mark) {
     if (mark->countable &&
         perception_warn_due(++g.aux_stale_count))
         LOG_WARN("bev_detection",
-                 "aux input %s stale (age=%llums aux_stale=%u) — "
-                 "published frame stamped AUX_STALE, fell back to default",
+                 mark->future_poisoned
+                     ? "aux input %s future timestamp poisoned "
+                       "(skew=%llums aux_stale=%u) — cache cleared, "
+                       "published frame stamped AUX_STALE, fell "
+                       "back to default"
+                     : "aux input %s stale (age=%llums aux_stale=%u) — "
+                       "published frame stamped AUX_STALE, fell "
+                       "back to default",
                  mark->name, (unsigned long long)mark->age_ms,
                  g.aux_stale_count);
     if (mark->never_countable &&
@@ -351,7 +400,7 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
 
 static void on_road_geometry(const Message* msg, void* user_data) {
     (void)user_data;
-    if (!msg) return;
+    if (!msg) { aux_reject("road/geometry"); return; }  /* R10 空帧同计拒绝 */
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) { aux_reject("road/geometry"); return; }
     /* ⑪ R2+R8 内容有效性：lane_count 须整数/lane_width 在域
@@ -415,9 +464,14 @@ static void on_lidar_points(const Message* msg, void* user_data) {
 
 static void on_sensor_camera(const Message* msg, void* user_data) {
     (void)user_data;
-    if (!msg || msg->data_size == 0) return;
+    /* R10 空帧同计拒绝：持续空帧与合法无 camera 不再同形
+     * （原直接 return，reject 账为零靠 NEVER 兜底显形）。 */
+    if (!msg || msg->data_size == 0) {
+        aux_reject("sensor/camera");
+        return;
+    }
     const uint8_t* data = (const uint8_t*)message_bus_message_data(msg);
-    if (!data) return;
+    if (!data) { aux_reject("sensor/camera"); return; }
     LidarFrame tmp;
     /* R8 内容有效性：camera intensity 须在生产者域 [0,0.5]
      * （单源 perception_camera_intensity_ok），有限大值不
@@ -486,7 +540,14 @@ static void decode_passthrough(void) {
 
 /* 模型输出热图峰值解码。out_seq[0] 视为 [1,1,H,W] 占据热图（H/W 与 precfg 对齐）。 */
 static void decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
-    (void)b;  /* 解码仅依赖 precfg/obs 与输出张量，后端句柄暂未使用 */
+    /* R10 纵深：热图形状与 precfg 不对账不解码（节点 load/
+     * OTA 已过契约门，此处防手工拼 backend 直调越界读）。 */
+    if (!out_seq || !out_seq[0] ||
+        !bev_onnx_bev_contract_ok(b, g.precfg.channels, g.precfg.h,
+                                  g.precfg.w, NULL)) {
+        g.n_dets = 0;
+        return;
+    }
     const int H = g.precfg.h, W = g.precfg.w;
     const float* hm = out_seq[0];   /* 展平 NCHW，取 [0,0,:,:] → 索引 (r*W+c) */
     const double ch = cos(g.ego_heading), sh = sin(g.ego_heading);
@@ -566,7 +627,9 @@ static void publish_debug_if_due(Transport* transport) {
                                PERCEPTION_HEALTH_MAX_AGE_US),
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
-        g.aux_stale_count, g.aux_reject_count, g.aux_never_count);
+        g.aux_stale_count,
+        __atomic_load_n(&g.aux_reject_count, __ATOMIC_RELAXED),
+        g.aux_never_count);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -598,27 +661,45 @@ protected:
                 pthread_mutex_lock(&g.model_mutex);
                 if (strstr(g.model_path, ".bin")) {
                     BevCnnModel nb{};
-                    if (bev_cnn_load(&nb, g.model_path) == 0) {
+                    const char* reason = NULL;
+                    /* R10 模型契约：新模型先过契约（形状与
+                     * precfg 对账/权重有限）才替换，不合规
+                     * 保留旧模型，不带病上岗发空帧假清。 */
+                    if (bev_cnn_load(&nb, g.model_path) == 0 &&
+                        bev_cnn_model_contract_ok(&nb, &g.precfg,
+                                                  &reason)) {
                         bev_cnn_free(&g.cnn_model);
                         g.cnn_model = nb;
                         g.reload_count++;
                         LOG_INFO("bev_detection", "OTA hot-reload #%d BIN from %s",
                                  g.reload_count, g.model_path);
                     } else {
+                        LOG_WARN("bev_detection",
+                                 "OTA BIN hot-reload rejected (%s): %s "
+                                 "— keeping previous model",
+                                 reason ? reason : "load failed",
+                                 g.model_path);
                         bev_cnn_free(&nb);
-                        LOG_WARN("bev_detection", "OTA BIN hot-reload failed: %s", g.model_path);
                     }
                 } else if (strstr(g.model_path, ".onnx")) {
                     BevOnnxBackend nb{};
-                    if (bev_onnx_backend_load(&nb, g.model_path) == 0) {
+                    const char* reason = NULL;
+                    if (bev_onnx_backend_load(&nb, g.model_path) == 0 &&
+                        bev_onnx_bev_contract_ok(
+                            &nb, g.precfg.channels, g.precfg.h,
+                            g.precfg.w, &reason)) {
                         bev_onnx_backend_free(&g.onnx);
                         g.onnx = nb;
                         g.reload_count++;
                         LOG_INFO("bev_detection", "OTA hot-reload #%d ONNX from %s",
                                  g.reload_count, g.model_path);
                     } else {
+                        LOG_WARN("bev_detection",
+                                 "OTA ONNX hot-reload rejected (%s): %s "
+                                 "— keeping previous model",
+                                 reason ? reason : "load failed",
+                                 g.model_path);
                         bev_onnx_backend_free(&nb);
-                        LOG_WARN("bev_detection", "OTA ONNX hot-reload failed: %s", g.model_path);
                     }
                 }
                 pthread_mutex_unlock(&g.model_mutex);
@@ -773,7 +854,7 @@ protected:
             if (g.enable_shadow) {
                 pthread_mutex_lock(&g.model_mutex);
                 int has_cnn = g.cnn_model.loaded;
-                int has_onnx = g.onnx.loaded && (g.onnx.n_out >= 1);
+                int has_onnx = g.onnx.loaded;  /* R10 load/OTA 已过单入单出契约门 */
                 int producer_ok = 1;
                 int passthrough = 0;
                 if (has_cnn) {
@@ -790,9 +871,10 @@ protected:
                     const int64_t* in_shp[BEV_ONNX_MAX_IN] = { in_shape };
                     int in_rk[BEV_ONNX_MAX_IN] = { 4 };
 
-                    /* 输出缓冲：transient，仅解码后用（在 init 中堆分配） */
-                    float* out_seq[BEV_ONNX_MAX_OUT];
-                    for (int i = 0; i < BEV_ONNX_MAX_OUT; i++) out_seq[i] = g.out_buf ? g.out_buf : g.feat;
+                    /* R10 契约单输出：只给 out_seq[0]=out_buf
+                     * （原 8 路全别名同一缓冲，多输出互相
+                     * 覆盖、decode 读到的不是首个热图）。 */
+                    float* out_seq[BEV_ONNX_MAX_OUT] = { g.out_buf };
 
                     int n_out = bev_onnx_backend_forward(&g.onnx, in_bufs, in_shp, in_rk, out_seq);
                     if (n_out >= 1) {
@@ -950,7 +1032,7 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.last_degraded_publish_wall_us = 0;
     g.last_publish_fake = 0;
     g.aux_stale_count = 0;
-    g.aux_reject_count = 0;
+    __atomic_store_n(&g.aux_reject_count, 0u, __ATOMIC_RELAXED);
     g.aux_never_count = 0;
     g.expect_road_geometry = 1;  /* R9 默认期望，params 可声明合法缺席 */
     g.expect_camera = -1;        /* R9 自动：sensor 模式期望 */
@@ -997,12 +1079,23 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
             else if (cJSON_IsNumber(j)) g.use_sensor_input = (j->valuedouble != 0.0) ? 1 : 0;
             /* R9 期望声明（契约 §9）：合法缺席显式 0，
              * 否则超宽限 NEVER 置 AUX_STALE+计数。 */
-            j = cJSON_GetObjectItemCaseSensitive(p, "expect_road_geometry");
-            if (cJSON_IsBool(j)) g.expect_road_geometry = cJSON_IsTrue(j) ? 1 : 0;
-            else if (cJSON_IsNumber(j)) g.expect_road_geometry = (j->valuedouble != 0.0) ? 1 : 0;
-            j = cJSON_GetObjectItemCaseSensitive(p, "expect_camera");
-            if (cJSON_IsBool(j)) g.expect_camera = cJSON_IsTrue(j) ? 1 : 0;
-            else if (cJSON_IsNumber(j)) g.expect_camera = (j->valuedouble != 0.0) ? 1 : 0;
+            /* R10 严格解析：expect_camera 另认 -1=自动（原
+             * 数值解析把 -1 变 1、0.5 变 1、字符串静默回
+             * 默认）；写错形态 init 失败点名。 */
+            if (!parse_expect_param(p, "expect_road_geometry", 0,
+                                    &g.expect_road_geometry)) {
+                LOG_ERROR("bev_detection",
+                          "expect_road_geometry must be bool or 0/1");
+                cJSON_Delete(p);
+                return -1;
+            }
+            if (!parse_expect_param(p, "expect_camera", 1,
+                                    &g.expect_camera)) {
+                LOG_ERROR("bev_detection",
+                          "expect_camera must be bool, 0/1 or -1 (auto)");
+                cJSON_Delete(p);
+                return -1;
+            }
             j = cJSON_GetObjectItemCaseSensitive(p, "enable");
             if (cJSON_IsBool(j)) g.enable_shadow = cJSON_IsTrue(j) ? 1 : 0;
             else if (cJSON_IsNumber(j)) g.enable_shadow = (j->valuedouble != 0.0) ? 1 : 0;
@@ -1038,22 +1131,40 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     /* 加载模型：.bin 走纯 C 原生核；.onnx 走 ORT；否则回退直通 */
     if (g.model_path[0]) {
         if (strstr(g.model_path, ".bin")) {
-            if (bev_cnn_load(&g.cnn_model, g.model_path) == 0) {
+            const char* reason = NULL;
+            /* R10 模型契约第一刀：load 成功还要与 precfg
+             * 对账（in_c/h/w、out 10 通道热图）才上岗；
+             * 不合规释放走既有无模型路径（sensor 停发、
+             * 非 sensor 直通打标），不带病发空帧假清。
+             * 非 sensor precfg channels=4 与模型 in_c=6
+             * 不对账时由此拒绝（原 forward 越界读 feat）。 */
+            if (bev_cnn_load(&g.cnn_model, g.model_path) == 0 &&
+                bev_cnn_model_contract_ok(&g.cnn_model, &g.precfg,
+                                          &reason)) {
                 LOG_INFO("bev_detection", "BEV CNN native model loaded from %s (layers=%u)",
                          g.model_path, g.cnn_model.n_layers);
             } else {
-                LOG_WARN("bev_detection", "Failed to load BEV CNN native model from %s", g.model_path);
+                LOG_WARN("bev_detection",
+                         "BEV CNN model rejected (%s) from %s "
+                         "(precfg C=%d %dx%d) — no-model path",
+                         reason ? reason : "load failed", g.model_path,
+                         g.precfg.channels, g.precfg.h, g.precfg.w);
+                bev_cnn_free(&g.cnn_model);
             }
         } else if (strstr(g.model_path, ".onnx")) {
-            if (bev_onnx_backend_load(&g.onnx, g.model_path) == 0) {
+            const char* reason = NULL;
+            if (bev_onnx_backend_load(&g.onnx, g.model_path) == 0 &&
+                bev_onnx_bev_contract_ok(&g.onnx, g.precfg.channels,
+                                         g.precfg.h, g.precfg.w,
+                                         &reason)) {
                 LOG_INFO("bev_detection", "BEV ONNX loaded from %s (in=%d out=%d)",
                          g.model_path, g.onnx.n_in, g.onnx.n_out);
-                for (int i = 0; i < g.onnx.n_in; i++)
-                    LOG_INFO("bev_detection", "  in[%d] rank=%d", i, (int)g.onnx.in_desc[i].rank);
             } else {
-                LOG_INFO("bev_detection",
-                         "no BEV model at %s (or ORT not compiled) — passthrough baseline",
-                         g.model_path);
+                LOG_WARN("bev_detection",
+                         "BEV ONNX model rejected (%s) at %s "
+                         "(or ORT not compiled) — passthrough baseline",
+                         reason ? reason : "load failed", g.model_path);
+                bev_onnx_backend_free(&g.onnx);
             }
         }
     } else {

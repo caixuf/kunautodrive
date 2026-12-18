@@ -20,6 +20,7 @@
 #ifndef FLOW_BEV_ONNX_BACKEND_H
 #define FLOW_BEV_ONNX_BACKEND_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -70,6 +71,50 @@ typedef struct BevOnnxBackend {
 int bev_onnx_backend_load(BevOnnxBackend* b, const char* path);
 
 /**
+ * ⑪ R10 BEV 节点模型契约（纯函数，load/OTA 后与单测共用）：
+ * 本节点只喂 1 路 NCHW 特征、只解码首个输出热图，故契约
+ * 为单入单出：in_desc = [1|-1, channels, h, w]、out_desc =
+ * [1|-1, 1, h, w]（动态只许批维，elems 与 precfg 精确
+ * 对账），元素类型 float32。不对账的模型上岗即 decode
+ * 按 precfg h/w 越界读热图、或多输出互相覆盖同一缓冲，
+ * 必须在 load 期拒绝走直通打标/producer_fail 路径。
+ * @param reason 非空时写首个不合规原因（静态字符串）
+ * @return 1 合规，0 不合规
+ */
+static inline int bev_onnx_bev_contract_ok(const BevOnnxBackend* b,
+                                           int channels, int h, int w,
+                                           const char** reason) {
+#define BEV_ONNX_REJECT(msg) do { if (reason) *reason = (msg); return 0; } while (0)
+    if (reason) *reason = NULL;
+    if (!b || !b->loaded) BEV_ONNX_REJECT("backend not loaded");
+    if (channels <= 0 || h <= 0 || w <= 0)
+        BEV_ONNX_REJECT("invalid precfg grid");
+    if (b->n_in != 1) BEV_ONNX_REJECT("expected single input");
+    if (b->n_out != 1) BEV_ONNX_REJECT("expected single output");
+    const BevOnnxTensorDesc* in = &b->in_desc[0];
+    const BevOnnxTensorDesc* out = &b->out_desc[0];
+    if (in->elem_type != BEV_ONNX_ELEM_FLOAT ||
+        out->elem_type != BEV_ONNX_ELEM_FLOAT)
+        BEV_ONNX_REJECT("non-float32 tensor");
+    if (in->rank != 4 || out->rank != 4)
+        BEV_ONNX_REJECT("expected rank-4 NCHW tensors");
+    if (!((in->shape[0] == 1 || in->shape[0] < 0) &&
+          in->shape[1] == channels && in->shape[2] == h &&
+          in->shape[3] == w))
+        BEV_ONNX_REJECT("input shape != [1,channels,h,w] precfg");
+    if (!((out->shape[0] == 1 || out->shape[0] < 0) &&
+          out->shape[1] == 1 && out->shape[2] == h &&
+          out->shape[3] == w))
+        BEV_ONNX_REJECT("output shape != [1,1,h,w] heatmap");
+    if (in->elems != (int64_t)channels * h * w)
+        BEV_ONNX_REJECT("input elems != precfg feat elems");
+    if (out->elems != (int64_t)h * w)
+        BEV_ONNX_REJECT("output elems != heatmap elems");
+    return 1;
+#undef BEV_ONNX_REJECT
+}
+
+/**
  * 前向。以「每输入一个 {数据指针, shape 数组, rank}」的形式喂张量，
  * 输出写入预分配数组 out_host[i]（按 out_desc[i].elems × 4 字节）。
  *
@@ -79,7 +124,9 @@ int bev_onnx_backend_load(BevOnnxBackend* b, const char* path);
  *                  传入形状的 rank 必须与 in_desc[i].rank 一致
  * @param in_ranks  inputs_seq 对应 rank 数组
  * @param out_seq   输出主机缓冲数组，out_seq[i] 必须足够容纳 out_desc[i].elems 个 float
- * @return 成功返回已填充输出路数 n_out；未加载/不支持类型/形状不匹配等返回 0
+ * @return 成功返回已填充输出路数 n_out；未加载/不支持类型/形状不匹配等返回 0。
+ *         R10：实际输出元素数与 out_desc.elems 不符返回 0，
+ *         不再静默截断拷贝（截断热图被 decode 当完整图读）。
  */
 int bev_onnx_backend_forward(const BevOnnxBackend* b,
                              const float* const* inputs,

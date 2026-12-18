@@ -179,7 +179,27 @@
  *      到达戳未来偏斜有帽（R9）：arrival 晚于 now 超
  *      PERCEPTION_AUX_FUTURE_SKEW_MAX_US 判 STALE——迭代
  *      内刚刷新只可能偏斜一个迭代量级，极大未来戳不得
- *      永久新鲜。不拿旧辅助值冒充当前量测。
+ *      永久新鲜。超帽即毒化（R10）：只判当下 STALE 不够，
+ *      时钟追上后旧值会复活成 FRESH（arrival 超前 100s 的
+ *      静态几何 t+99s 起被当当前量测，两席探针实锤）；
+ *      节点快照检出毒化须清 has（同代际才清，防清掉回调
+ *      刚写入的新帧），此后按 NEVER/期望声明处置，直到
+ *      下一帧真实到达。WARN 龄期报真实偏斜量，不报 0。
+ *      期望声明参数严格解析（R10）：expect_* 在场只认
+ *      bool 或整数 0/1（expect_camera 另认 -1=自动），
+ *      字符串/0.5/-1（road）等形态 init 失败点名——声明
+ *      合法缺席写错形态与没声明不得同形。判定单源
+ *      perception_expect_parse()。键名拼错仍不可见（无
+ *      已知键表，登记后续）。
+ *  10. 模型契约（R10 第一刀）：带病模型不得上岗发
+ *      degraded=0 空帧。原生 CNN load 期验 version/形状
+ *      与 precfg 对账/层链/kernel/stride/activation/权重
+ *      有限/尾随字节（bev_cnn_model_contract_ok），ONNX
+ *      in/out desc 与 precfg 对账（bev_onnx_bev_contract_ok，
+ *      单入单出 [1,C,H,W]->[1,1,H,W]）；不合规 load 失败
+ *      走既有 producer_fail/直通打标路径，OTA 热重载不合规
+ *      保留旧模型。NaN 权重→热图 NaN→确证空帧的假清
+ *      形态在 load 期封死，不靠 decode 阈值兜底。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
@@ -415,7 +435,8 @@ static inline int perception_input_degraded(uint32_t source,
     return 0;
 }
 
-/* R8 辅助输入状态判定单源（契约 §9），R9 未来偏斜设帽：
+/* R8 辅助输入状态判定单源（契约 §9），R9 未来偏斜设帽，
+ * R10 超帽毒化清除（防时钟追上后旧值复活）：
  * NEVER=从未到达（是否降级由期望声明决定，见
  * perception_aux_mark_eval）、FRESH=可用、STALE=曾到达但
  * 超龄或未来偏斜超帽（回退默认+置 AUX_STALE 位+按发布
@@ -454,6 +475,52 @@ static inline int perception_aux_state(int has, uint64_t arrival_wall_us,
                ? PERCEPTION_AUX_FRESH : PERCEPTION_AUX_STALE;
 }
 
+/* R10 未来戳毒化判定：arrival 超前 now 超帽。节点快照
+ * 检出后须在 aux_mtx 内同代际清 has（wall 仍等于快照值
+ * 才清，回调已写入新帧则不清），否则时钟追上后这份旧
+ * 缓存会从 STALE 复活成 FRESH 被当当前量测消费（R9 只
+ * 封永久新鲜、没封复活，两席探针实锤）。清后按 NEVER
+ * 处置：期望声明超宽限照常置位计数，下一帧真实到达
+ * 恢复。has=0/arrival=0/偏斜在帽内不毒化。 */
+static inline int perception_aux_future_poisoned(
+        int has, uint64_t arrival_wall_us, uint64_t now_wall_us) {
+    return has && arrival_wall_us > now_wall_us &&
+           arrival_wall_us - now_wall_us >
+               PERCEPTION_AUX_FUTURE_SKEW_MAX_US;
+}
+
+/* R10 期望声明参数严格解析（契约 §9）：kind 由节点从
+ * cJSON 映射（0=键缺席、1=bool、2=number、3=其它类型），
+ * value=bool 时 0/1、number 时数值。缺席返回 1 且不写
+ * *out（保留默认）；bool 写 0/1；number 只认整数 0/1，
+ * allow_auto 时另认 -1（expect_camera 自动）；字符串
+ * "0"、0.5、-1（road）、null/数组等返回 0，节点 init
+ * 失败点名——声明写错与没声明不再同形（R9 静默回默认，
+ * 合法缺席意图丢失、帧面永久盖 AUX 位无报错）。 */
+#define PERCEPTION_EXPECT_ABSENT 0
+#define PERCEPTION_EXPECT_BOOL   1
+#define PERCEPTION_EXPECT_NUMBER 2
+#define PERCEPTION_EXPECT_OTHER  3
+static inline int perception_expect_parse(int kind, double value,
+                                          int allow_auto, int* out) {
+    if (!out) return 0;
+    if (kind == PERCEPTION_EXPECT_ABSENT) return 1;
+    if (kind == PERCEPTION_EXPECT_BOOL) {
+        if (value != 0.0 && value != 1.0) return 0;
+        *out = (int)value;
+        return 1;
+    }
+    if (kind == PERCEPTION_EXPECT_NUMBER) {
+        if (value == 0.0 || value == 1.0 ||
+            (allow_auto && value == -1.0)) {
+            *out = (int)value;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 /* R9 帧级 aux 标记单源（契约 §9）：判定+盖章+计数标记
  * 收进契约头，perception/bev 两节点只留落点与日志/计数
  * 自增（R8 标记层仍双份复制且已分叉，两席 G3）。
@@ -463,8 +530,10 @@ static inline int perception_aux_state(int has, uint64_t arrival_wall_us,
  * - NEVER 且 stamp_when_never（sensor 位姿回退真值 ego）：
  *   stamp=1，不计数（真值参与显形与曾到达陈旧分账）；
  * - NEVER 且 expected 且超启动宽限（expected_since_us=
- *   节点 init 时刻，0=未知不判）：stamp=1，
- *   never_countable=1（发布成功后计 aux_never_count）；
+ *   节点 init 时刻）：stamp=1，never_countable=1（发布
+ *   成功后计 aux_never_count）。锚为 0（调用方漏设）
+ *   按超宽限处理 fail-closed（R10，原 0=未知不判是
+ *   fail-open，新消费方漏设锚即静默回 NEVER 不可见）；
  * - NEVER 未期望/宽限内：不置位不计数（合法缺席须由
  *   expect_*=0 显式声明，默认期望见 §9）。
  * 返回 1=本路辅助可用（FRESH），0=回退默认。 */
@@ -472,8 +541,9 @@ typedef struct {
     int stamp;              /* 本帧 degraded 置 AUX_STALE */
     int countable;          /* 本帧有曾到达陈旧（发布成功计数） */
     int never_countable;    /* 本帧有期望但从未到达（同上） */
+    int future_poisoned;    /* 首个陈旧是未来戳超帽毒化（R10） */
     const char* name;       /* 首个陈旧辅助名（WARN 用） */
-    uint64_t age_ms;        /* 首个陈旧辅助龄期（WARN 用） */
+    uint64_t age_ms;        /* 首个陈旧龄期；毒化时为未来偏斜量 */
     const char* never_name; /* 首个期望 NEVER 辅助名 */
     uint64_t never_age_ms;  /* 距 init 时长（WARN 用） */
 } PerceptionAuxFrameMark;
@@ -491,24 +561,34 @@ static inline int perception_aux_mark_eval(
         if (!mark->countable) {
             mark->countable = 1;
             mark->name = name;
-            mark->age_ms = (arrival_wall_us &&
-                            now_wall_us > arrival_wall_us)
-                               ? (now_wall_us - arrival_wall_us) / 1000ull
-                               : 0;
+            /* R10：毒化报真实偏斜量（原 age_ms=0 与真实
+             * 偏斜不符、日志误导排障）。 */
+            mark->future_poisoned = perception_aux_future_poisoned(
+                has, arrival_wall_us, now_wall_us);
+            mark->age_ms = mark->future_poisoned
+                ? (arrival_wall_us - now_wall_us) / 1000ull
+                : ((arrival_wall_us && now_wall_us > arrival_wall_us)
+                       ? (now_wall_us - arrival_wall_us) / 1000ull
+                       : 0);
         }
         return 0;
     }
     /* NEVER */
     if (stamp_when_never) mark->stamp = 1;
-    if (expected && expected_since_us != 0 &&
-        now_wall_us >= expected_since_us &&
-        now_wall_us - expected_since_us > expect_grace_us) {
+    /* R10 锚为 0 按超宽限 fail-closed（见上）；锚在未来
+     * （时钟域错误）同样不给宽限。 */
+    if (expected &&
+        (expected_since_us == 0 || now_wall_us < expected_since_us ||
+         now_wall_us - expected_since_us > expect_grace_us)) {
         mark->stamp = 1;
         if (!mark->never_countable) {
             mark->never_countable = 1;
             mark->never_name = name;
             mark->never_age_ms =
-                (now_wall_us - expected_since_us) / 1000ull;
+                (expected_since_us &&
+                 now_wall_us > expected_since_us)
+                    ? (now_wall_us - expected_since_us) / 1000ull
+                    : 0;
         }
     }
     return 0;

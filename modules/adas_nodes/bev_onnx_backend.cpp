@@ -52,8 +52,8 @@ struct BevOrtHolder {
 /* 上限检查 + 把 shape 归入描述。rank 越界/元素类型非 float 返回非 0。 */
 static int capture_desc(BevOnnxTensorDesc* d, const std::vector<int64_t>& shape,
                         int elem_type) {
-    if ((int)shape.size() > BEV_ONNX_MAX_RANK) {
-        fprintf(stderr, "[bev-onnx] rank %zu 超上限 %d\n",
+    if (shape.empty() || (int)shape.size() > BEV_ONNX_MAX_RANK) {
+        fprintf(stderr, "[bev-onnx] rank %zu 不在 1..%d\n",
                 shape.size(), BEV_ONNX_MAX_RANK);
         return -1;
     }
@@ -66,8 +66,21 @@ static int capture_desc(BevOnnxTensorDesc* d, const std::vector<int64_t>& shape,
     d->elems = 1;
     for (size_t i = 0; i < shape.size(); ++i) {
         d->shape[i] = shape[i];
-        /* 动态维（<0）按 1 估，用于预分配上界；forward 由实际 shape 重算。 */
-        if (shape[i] > 0) d->elems *= shape[i];
+        /* R10 维度合法性：0 维/小于 -1 的动态标记是损坏图，
+         * elems 乘法设帽防溢出（预分配上界不得回绕成小值）。 */
+        if (shape[i] == 0 || shape[i] < -1) {
+            fprintf(stderr, "[bev-onnx] 非法维度 %lld\n",
+                    (long long)shape[i]);
+            return -1;
+        }
+        /* 动态维（-1）按 1 估，用于预分配；节点契约另行对账。 */
+        if (shape[i] > 0) {
+            if (d->elems > (int64_t)64 * 1024 * 1024 / shape[i]) {
+                fprintf(stderr, "[bev-onnx] elems 超上限\n");
+                return -1;
+            }
+            d->elems *= shape[i];
+        }
     }
     d->elem_type = elem_type;
     return 0;
@@ -82,7 +95,8 @@ extern "C" int bev_onnx_backend_load(BevOnnxBackend* b, const char* path) {
 
         size_t n_in  = h->session.GetInputCount();
         size_t n_out = h->session.GetOutputCount();
-        if (n_in > BEV_ONNX_MAX_IN || n_out > BEV_ONNX_MAX_OUT) {
+        if (n_in == 0 || n_out == 0 ||
+            n_in > BEV_ONNX_MAX_IN || n_out > BEV_ONNX_MAX_OUT) {
             fprintf(stderr, "[bev-onnx] %s: 输入/输出路数超上限 "
                     "(in=%zu/%d out=%zu/%d)\n",
                     path, n_in, BEV_ONNX_MAX_IN, n_out, BEV_ONNX_MAX_OUT);
@@ -149,27 +163,43 @@ extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
 
         for (int i = 0; i < b->n_in; ++i) {
             const BevOnnxTensorDesc& d = b->in_desc[i];
-            /* 用调用方 shape（若给）校验 rank、重算元素数；否则用图静态形状。 */
+            if (!inputs[i]) return 0;
+            /* R10 调用方 shape 须与图 desc 对账：rank 一致、
+             * 每维 >0、静态维精确相等（动态维任意正值）。
+             * 旧口径只重算 elems，错形状喂给 ORT 靠异常兜底，
+             * 且 out_names 误在输入循环里按 i 取（n_in>n_out
+             * 时越界读 out_names）。 */
             int      rank = in_ranks ? in_ranks[i] : (int)d.rank;
+            if (rank != (int)d.rank) return 0;
             int64_t  elems = 1;
             std::unique_ptr<int64_t[]> shape;
             const int64_t* sptr = d.shape;
             if (in_shapes) {
+                if (!in_shapes[i]) return 0;
                 shape.reset(new int64_t[rank]);
-                elems = 1;
                 for (int r = 0; r < rank; ++r) {
                     shape[r] = in_shapes[i][r];
-                    if (shape[r] > 0) elems *= shape[r];
+                    if (shape[r] <= 0) return 0;
+                    if (d.shape[r] > 0 && shape[r] != d.shape[r])
+                        return 0;
+                    if (elems > (int64_t)64 * 1024 * 1024 / shape[r])
+                        return 0;
+                    elems *= shape[r];
                 }
                 sptr = shape.get();
             } else {
-                for (int r = 0; r < rank; ++r)
-                    if (d.shape[r] > 0) elems *= d.shape[r];
+                for (int r = 0; r < rank; ++r) {
+                    if (d.shape[r] <= 0) return 0; /* 动态维须调用方给 shape */
+                    elems *= d.shape[r];
+                }
             }
             in_tensors.emplace_back(Ort::Value::CreateTensor<float>(
                 mem, const_cast<float*>(inputs[i]), (size_t)elems,
                 sptr, rank));
             in_names.push_back(h->in_names[i].c_str());
+        }
+        for (int i = 0; i < b->n_out; ++i) {
+            if (!out_seq[i]) return 0;
             out_names.push_back(h->out_names[i].c_str());
         }
 
@@ -183,8 +213,10 @@ extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
             const float* data   = outs[i].GetTensorData<float>();
             size_t       elems  = outs[i].GetTensorTypeAndShapeInfo().GetElementCount();
             size_t       cap    = (size_t)b->out_desc[i].elems;
-            size_t       ncopy  = elems < cap ? elems : cap;
-            memcpy(out_seq[i], data, ncopy * sizeof(float));
+            /* R10 实际输出与 desc 不符整帧拒绝，不静默截断：
+             * 截断/补零的热图被 decode 当完整图读是假清面。 */
+            if (!data || elems != cap) return 0;
+            memcpy(out_seq[i], data, elems * sizeof(float));
         }
         return b->n_out;
     } catch (const Ort::Exception& e) {

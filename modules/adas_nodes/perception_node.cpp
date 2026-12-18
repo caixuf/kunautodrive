@@ -120,7 +120,7 @@ struct PerceptionContext {
     volatile int has_road_geometry{0};
     uint64_t road_geometry_wall_us{0}; /* R7 monotonic 到达（静态辅助新鲜度） */
     uint32_t aux_stale_count{0};       /* R8 辅助曾到达陈旧、回退默认的已发布帧数（一帧多路只计一次） */
-    uint32_t aux_reject_count{0};      /* R9 aux 坏帧拒绝（超值域/部分帧/解析失败，不刷新） */
+    uint32_t aux_reject_count{0};  /* R10 回调线程原子自增（__atomic），主循环原子读 */      /* R9 aux 坏帧拒绝（超值域/部分帧/解析失败，不刷新） */
     uint32_t aux_never_count{0};       /* R9 期望辅助超宽限从未到达的已发布帧数 */
     int      expect_road_geometry{1};  /* R9 期望声明：仓内 pipeline 均有生产者，合法缺席须显式 0 */
     pthread_mutex_t aux_mtx = PTHREAD_MUTEX_INITIALIZER; /* R9 aux 缓存快照（回调写/主循环读防撕裂） */
@@ -205,6 +205,8 @@ PerceptionContext g;
  * aux 缓存（road/geometry、sensor/lidar 位姿）回调写、
  * 主循环读，aux_mtx 快照防撕裂读（新旧混合位姿/车道
  * 参数配新鲜戳，R8 可靠性 G2）。 */
+static void aux_clear_if_poisoned(volatile int* has, uint64_t* wall_us,
+                                  int snap_has, uint64_t snap_wall_us);
 struct AuxRoadSnap { int has; uint64_t wall_us; int lane_count;
                      double lane_width; int oneway; };
 static AuxRoadSnap aux_road_snapshot(void) {
@@ -214,6 +216,8 @@ static AuxRoadSnap aux_road_snapshot(void) {
     s.lane_count = g.lane_count; s.lane_width = g.lane_width;
     s.oneway = g.road_oneway;
     pthread_mutex_unlock(&g.aux_mtx);
+    aux_clear_if_poisoned(&g.has_road_geometry,
+                          &g.road_geometry_wall_us, s.has, s.wall_us);
     return s;
 }
 struct AuxLidarSnap { int has; uint64_t wall_us; double x, y, z; };
@@ -223,24 +227,69 @@ static AuxLidarSnap aux_lidar_snapshot(void) {
     s.has = g.has_lidar; s.wall_us = g.lidar_wall_us;
     s.x = g.lid_x; s.y = g.lid_y; s.z = g.lid_z;
     pthread_mutex_unlock(&g.aux_mtx);
+    aux_clear_if_poisoned(&g.has_lidar, &g.lidar_wall_us,
+                          s.has, s.wall_us);
     return s;
 }
 /* R9 aux 坏帧拒绝显形：计数+节流 WARN 点名 topic。持续
  * 坏帧与合法无编排不再同形（debug aux_reject_count）。 */
 static void aux_reject(const char* name) {
-    if (perception_warn_due(++g.aux_reject_count))
+    /* R10 计数同步：多路 aux 回调可并发拒绝、主循环读
+     * debug，plain ++ 是数据竞争（丢计数/WARN 节流漂移，
+     * TSan 必报）；原子自增取新值判节流。 */
+    const uint32_t n =
+        __atomic_add_fetch(&g.aux_reject_count, 1u, __ATOMIC_RELAXED);
+    if (perception_warn_due(n))
         LOG_WARN("perception",
                  "aux input %s rejected (invalid/out-of-domain, "
                  "rejects=%u) — not refreshing freshness",
-                 name, g.aux_reject_count);
+                 name, n);
+}
+/* R10 未来戳毒化清除（契约 §9）：快照检出 arrival 超前
+ * 超帽，锁内同代际（wall 仍等于快照值）清 has——回调
+ * 已写入新帧则不清。只判 STALE 不清，时钟追上后旧值
+ * 复活成 FRESH。快照本身仍返回 has=1，本帧按 STALE
+ * 盖章计数，此后按 NEVER/期望处置。 */
+static void aux_clear_if_poisoned(volatile int* has, uint64_t* wall_us,
+                                  int snap_has, uint64_t snap_wall_us) {
+    if (!perception_aux_future_poisoned(
+            snap_has, snap_wall_us, clock_now_monotonic_wall_us()))
+        return;
+    pthread_mutex_lock(&g.aux_mtx);
+    if (*has && *wall_us == snap_wall_us) {
+        *has = 0;
+        *wall_us = 0;
+    }
+    pthread_mutex_unlock(&g.aux_mtx);
+}
+/* R10 期望声明严格解析：cJSON 形态映射到契约单源判定，
+ * 写错形态返回 0 由 init 失败点名（不静默回默认）。 */
+static int parse_expect_param(cJSON* p, const char* key,
+                              int allow_auto, int* out) {
+    cJSON* j = cJSON_GetObjectItemCaseSensitive(p, key);
+    if (!j) return perception_expect_parse(
+        PERCEPTION_EXPECT_ABSENT, 0.0, allow_auto, out);
+    if (cJSON_IsBool(j)) return perception_expect_parse(
+        PERCEPTION_EXPECT_BOOL, cJSON_IsTrue(j) ? 1.0 : 0.0,
+        allow_auto, out);
+    if (cJSON_IsNumber(j)) return perception_expect_parse(
+        PERCEPTION_EXPECT_NUMBER, j->valuedouble, allow_auto, out);
+    return perception_expect_parse(
+        PERCEPTION_EXPECT_OTHER, 0.0, allow_auto, out);
 }
 /* R9 计数时点：发布成功后才计（序列化/发布失败不计数）。 */
 static void aux_count_published(const PerceptionAuxFrameMark* mark) {
     if (mark->countable &&
         perception_warn_due(++g.aux_stale_count))
         LOG_WARN("perception",
-                 "aux input %s stale (age=%llums aux_stale=%u) — "
-                 "published frame stamped AUX_STALE, fell back to default",
+                 mark->future_poisoned
+                     ? "aux input %s future timestamp poisoned "
+                       "(skew=%llums aux_stale=%u) — cache cleared, "
+                       "published frame stamped AUX_STALE, fell "
+                       "back to default"
+                     : "aux input %s stale (age=%llums aux_stale=%u) — "
+                       "published frame stamped AUX_STALE, fell "
+                       "back to default",
                  mark->name, (unsigned long long)mark->age_ms,
                  g.aux_stale_count);
     if (mark->never_countable &&
@@ -463,7 +512,7 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
  * 注意：障碍物不再来自这里 —— 点云走 sensor/lidar_points（见 on_lidar_points）。 */
 static void on_sensor_lidar(const Message* msg, void* user_data) {
     (void)user_data;
-    if (!msg) return;
+    if (!msg) { aux_reject("sensor/lidar"); return; }  /* R10 空帧同计拒绝 */
     /* 直接走 _msg_cast_impl：C++ 编译器会优先匹配 serializer.h 的 msg_cast 模板
      * (要求 T::TYPE_ID 形式)，故按 fusion_node.cpp 的写法显式调用底层实现。 */
     const LidarFrame* f = (const LidarFrame*)_msg_cast_impl(msg, LIDARFRAME_TYPE_ID, sizeof(LidarFrame), "LidarFrame");
@@ -645,7 +694,9 @@ static void publish_debug_if_due(Transport* transport) {
                                PERCEPTION_HEALTH_MAX_AGE_US),
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
-        g.aux_stale_count, g.aux_reject_count, g.aux_never_count);
+        g.aux_stale_count,
+        __atomic_load_n(&g.aux_reject_count, __ATOMIC_RELAXED),
+        g.aux_never_count);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -673,7 +724,7 @@ static bool try_publish_radar_only(void) {
 /* ── road/geometry 订阅 — 获取车道参数（用于 lane_id 赋值） ──── */
 static void on_road_geometry(const Message* msg, void* user_data) {
     (void)user_data;
-    if (!msg) return;
+    if (!msg) { aux_reject("road/geometry"); return; }  /* R10 空帧同计拒绝 */
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) { aux_reject("road/geometry"); return; }
     /* ⑪ R2+R8 内容有效性：lane_count 须整数/lane_width 在域
@@ -1109,7 +1160,7 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.lane_width = 3.5;
     g.road_oneway = 0;
     g.aux_stale_count = 0;
-    g.aux_reject_count = 0;
+    __atomic_store_n(&g.aux_reject_count, 0u, __ATOMIC_RELAXED);
     g.aux_never_count = 0;
     g.expect_road_geometry = 1;  /* R9 默认期望，params 可声明合法缺席 */
     g.lid_x = g.lid_y = g.lid_z = 0.0;
@@ -1169,10 +1220,15 @@ static int perception_init(MessageBus* bus, Transport* transport,
             /* R9 期望声明：合法无 road/geometry 生产者的编排
              * 显式 expect_road_geometry=0，否则超宽限 NEVER
              * 置 AUX_STALE + aux_never_count（契约 §9）。 */
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "expect_road_geometry")) &&
-                (cJSON_IsBool(j) || cJSON_IsNumber(j)))
-                g.expect_road_geometry = cJSON_IsTrue(j) ||
-                    (cJSON_IsNumber(j) && j->valuedouble != 0.0);
+            /* R10 严格解析：字符串 "0"/0.5 等写错形态 init
+             * 失败点名，不静默回默认期望（合法缺席意图丢失）。 */
+            if (!parse_expect_param(p, "expect_road_geometry", 0,
+                                    &g.expect_road_geometry)) {
+                LOG_ERROR("perception",
+                          "expect_road_geometry must be bool or 0/1");
+                cJSON_Delete(p);
+                return -1;
+            }
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "enable_radar_fusion")) && cJSON_IsNumber(j))
                 g.enable_radar_fusion = (j->valueint != 0);
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "radar_max_range_m")) && cJSON_IsNumber(j))

@@ -1147,6 +1147,74 @@ static void test_perception_contract_r6(void) {
                   1, "fresh usable");
         ASSERT_EQ(m.stamp + m.countable + m.never_countable, 0,
                   "fresh leaves mark clean");
+        /* R10 未来戳毒化：超帽判毒化、帽内/正常不毒化；
+         * mark 报真实偏斜量（原 age_ms=0）。节点快照清
+         * has 后时钟追上不复活——纯函数层锁毒化判定与
+         * 清后 NEVER 形态（节点清缓存靠同代际检查）。 */
+        ASSERT_EQ(perception_aux_future_poisoned(1, 2000001, 1000000),
+                  1, "future beyond cap poisoned");
+        ASSERT_EQ(perception_aux_future_poisoned(1, 2000000, 1000000),
+                  0, "future at cap not poisoned");
+        ASSERT_EQ(perception_aux_future_poisoned(1, 900000, 1000000),
+                  0, "past arrival not poisoned");
+        ASSERT_EQ(perception_aux_future_poisoned(0, 999999999, 1000000),
+                  0, "never not poisoned");
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 1, 101000000ull, 1000000,
+                                 PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                                 "road/geometry", 0, 1, 1000000,
+                                 PERCEPTION_AUX_STATIC_EXPECT_GRACE_US);
+        ASSERT_EQ(m.future_poisoned, 1, "mark flags poisoned cache");
+        ASSERT_EQ(m.age_ms, 100000ull,
+                  "poisoned mark reports real skew ms");
+        /* 清 has 后（节点动作）同一时刻按 NEVER+期望处置，
+         * 不再以旧几何 FRESH 复活 */
+        memset(&m, 0, sizeof(m));
+        ASSERT_EQ(perception_aux_mark_eval(
+                      &m, 0, 0, 101000000ull,
+                      PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                      "road/geometry", 0, 1, 1000000,
+                      PERCEPTION_AUX_STATIC_EXPECT_GRACE_US),
+                  0, "cleared poison falls back, not revived");
+        ASSERT_EQ(m.never_countable, 1,
+                  "cleared poison counts as expected-never");
+        /* R10 锚为 0 fail-closed：漏设 expected_since 不再
+         * 静默回 NEVER 不可见 */
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 0, 0, 1000000,
+                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                 "sensor/camera", 0, 1, 0,
+                                 PERCEPTION_AUX_EXPECT_GRACE_US);
+        ASSERT_EQ(m.stamp, 1, "zero anchor stamps (fail-closed)");
+        ASSERT_EQ(m.never_countable, 1, "zero anchor never countable");
+        /* R10 期望声明严格解析 */
+        {
+            int v = 7;
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_ABSENT, 0.0, 0, &v),
+                      1, "absent expect keeps default");
+            ASSERT_EQ(v, 7, "absent expect does not write out");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_BOOL, 0.0, 0, &v),
+                      1, "bool false expect ok");
+            ASSERT_EQ(v, 0, "bool false declares absence");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_NUMBER, 1.0, 0, &v),
+                      1, "number 1 expect ok");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_NUMBER, 0.5, 0, &v),
+                      0, "number 0.5 expect rejected");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_NUMBER, -1.0, 0, &v),
+                      0, "road expect -1 rejected");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_NUMBER, -1.0, 1, &v),
+                      1, "camera expect -1 auto ok");
+            ASSERT_EQ(v, -1, "camera auto value kept");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_OTHER, 0.0, 1, &v),
+                      0, "string/other expect rejected");
+        }
     }
     /* R8 静态窗拆分：主输入 5s、辅助 15s，不再共用放宽 */
     ASSERT_EQ(PERCEPTION_STATIC_INPUT_MAX_AGE_US, 5000000ull,

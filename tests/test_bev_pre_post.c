@@ -23,6 +23,7 @@ static int g_fail = 0;
 #include "perception_contract.h"
 #include "bev_post.h"
 #include "bev_cnn_native.h"
+#include "bev_onnx_backend.h"
 #include "adas_msgs_gen.h"
 
 static void test_pre_basic(void) {
@@ -364,6 +365,143 @@ static void test_cnn_native_inference(void) {
     printf("PASS test_cnn_native_inference (latency=%.3fms, hits=%d)\n", elapsed_ms, n_dets);
 }
 
+/* ⑪ R10 模型契约负例：截断/错形状/NaN 权重/尾随字节/
+ * 坏 version/层链断裂各一，load 期拒绝；好模型与 precfg
+ * 对账通过、precfg 不对账拒绝。合成小模型写临时文件，
+ * 不依赖仓内真模型（真模型由 test_cnn_native_inference 守）。 */
+static int write_test_model(const char* path, uint32_t version,
+                            uint32_t in_c, uint32_t out_c,
+                            uint32_t layer2_in, float w0,
+                            int trailing, int truncate) {
+    FILE* fp = fopen(path, "wb");
+    if (!fp) return -1;
+    uint32_t hdr[9] = { BEV_CNN_MAGIC, version, 2, in_c, 4, 4,
+                        out_c, 4, 4 };
+    fwrite(hdr, sizeof(uint32_t), 9, fp);
+    /* layer0: in_c -> 8, 3x3 pad1 relu */
+    uint32_t l0[6] = { in_c, 8, 3, 1, 1, 1 };
+    fwrite(l0, sizeof(uint32_t), 6, fp);
+    for (uint32_t i = 0; i < 8 * in_c * 9; ++i) {
+        float w = (i == 0) ? w0 : 0.01f;
+        fwrite(&w, sizeof(float), 1, fp);
+    }
+    for (int i = 0; i < 8; ++i) { float b = 0.0f; fwrite(&b, 4, 1, fp); }
+    /* layer1: layer2_in -> out_c, 1x1 sigmoid head */
+    uint32_t l1[6] = { layer2_in, out_c, 1, 0, 1, 2 };
+    fwrite(l1, sizeof(uint32_t), 6, fp);
+    for (uint32_t i = 0; i < out_c * layer2_in; ++i) {
+        float w = 0.01f; fwrite(&w, sizeof(float), 1, fp);
+    }
+    for (uint32_t i = 0; i < out_c; ++i) {
+        float b = 0.0f; fwrite(&b, sizeof(float), 1, fp);
+    }
+    if (trailing) fputc(0xAB, fp);
+    fclose(fp);
+    if (truncate) {
+        /* 截掉末尾 8 字节（bias 不完整），纯 C 重写不靠外部命令 */
+        FILE* in = fopen(path, "rb");
+        if (!in) return -1;
+        fseek(in, 0, SEEK_END);
+        long n = ftell(in);
+        fseek(in, 0, SEEK_SET);
+        char* buf = (char*)malloc((size_t)n);
+        if (!buf || fread(buf, 1, (size_t)n, in) != (size_t)n) {
+            free(buf); fclose(in); return -1;
+        }
+        fclose(in);
+        FILE* out = fopen(path, "wb");
+        if (!out) { free(buf); return -1; }
+        fwrite(buf, 1, (size_t)(n - 8), out);
+        fclose(out);
+        free(buf);
+    }
+    return 0;
+}
+
+static void test_model_contract_r10(void) {
+    const char* path = "/tmp/kun11_test_model.bin";
+    BevPreConfig cfg;
+    bev_pre_config_default(&cfg);
+    cfg.channels = 6; cfg.h = 4; cfg.w = 4;
+    BevCnnModel model;
+    const char* reason = NULL;
+
+    /* 好模型：load + precfg 对账通过 */
+    CHECK(write_test_model(path, 1, 6, 10, 8, 0.01f, 0, 0) == 0);
+    memset(&model, 0, sizeof(model));
+    CHECK(bev_cnn_load(&model, path) == 0);
+    CHECK(model.loaded == 1);
+    CHECK(bev_cnn_model_contract_ok(&model, &cfg, &reason) == 1);
+    /* precfg 不对账（channels=4 真值栅格喂 6 通道模型）拒绝 */
+    cfg.channels = 4;
+    CHECK(bev_cnn_model_contract_ok(&model, &cfg, &reason) == 0);
+    CHECK(reason != NULL);
+    cfg.channels = 6; cfg.h = 88; cfg.w = 88;
+    CHECK(bev_cnn_model_contract_ok(&model, &cfg, &reason) == 0);
+    cfg.h = 4; cfg.w = 4;
+    bev_cnn_free(&model);
+    CHECK(model.loaded == 0);
+
+    /* 四形态 load 期拒绝且 model 清零（拒绝后仍可 load 好模型） */
+    struct { uint32_t ver, in_c, out_c, l2in; float w0;
+             int trailing, truncate; const char* name; } bad[] = {
+        { 2, 6, 10, 8, 0.01f, 0, 0, "bad version" },
+        { 1, 6, 10, 8, NAN,   0, 0, "NaN weight" },
+        { 1, 6, 10, 8, INFINITY, 0, 0, "Inf weight" },
+        { 1, 6, 10, 8, 0.01f, 1, 0, "trailing byte" },
+        { 1, 6, 10, 8, 0.01f, 0, 1, "truncated" },
+        { 1, 6, 10, 7, 0.01f, 0, 0, "layer chain break" },
+        { 1, 6, 9,  8, 0.01f, 0, 0, "out_c != decode head (precfg)" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        CHECK(write_test_model(path, bad[i].ver, bad[i].in_c,
+                               bad[i].out_c, bad[i].l2in, bad[i].w0,
+                               bad[i].trailing, bad[i].truncate) == 0);
+        memset(&model, 0, sizeof(model));
+        int rc = bev_cnn_load(&model, path);
+        if (bad[i].out_c == 9) {
+            /* 内在合规可 load，precfg 对账拒绝（decode 读 10 通道） */
+            CHECK(rc == 0);
+            CHECK(bev_cnn_model_contract_ok(&model, &cfg, &reason) == 0);
+        } else {
+            CHECK(rc == -1);
+            CHECK(model.loaded == 0);
+        }
+        bev_cnn_free(&model);
+        printf("INFO model contract rejects: %s\n", bad[i].name);
+    }
+    /* 拒绝后好模型仍可 load（系统仍可用） */
+    CHECK(write_test_model(path, 1, 6, 10, 8, 0.01f, 0, 0) == 0);
+    memset(&model, 0, sizeof(model));
+    CHECK(bev_cnn_load(&model, path) == 0);
+    bev_cnn_free(&model);
+    remove(path);
+
+    /* ONNX desc 契约纯函数：好形态通过，错形状/多输出拒绝 */
+    BevOnnxBackend b;
+    memset(&b, 0, sizeof(b));
+    b.loaded = 1; b.n_in = 1; b.n_out = 1;
+    b.in_desc[0].rank = 4;
+    b.in_desc[0].shape[0] = -1; b.in_desc[0].shape[1] = 6;
+    b.in_desc[0].shape[2] = 4;  b.in_desc[0].shape[3] = 4;
+    b.in_desc[0].elems = 6 * 4 * 4;
+    b.in_desc[0].elem_type = BEV_ONNX_ELEM_FLOAT;
+    b.out_desc[0].rank = 4;
+    b.out_desc[0].shape[0] = 1; b.out_desc[0].shape[1] = 1;
+    b.out_desc[0].shape[2] = 4; b.out_desc[0].shape[3] = 4;
+    b.out_desc[0].elems = 4 * 4;
+    b.out_desc[0].elem_type = BEV_ONNX_ELEM_FLOAT;
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 1);
+    CHECK(bev_onnx_bev_contract_ok(&b, 4, 4, 4, &reason) == 0);
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 88, 88, &reason) == 0);
+    b.n_out = 2;
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 0);
+    b.n_out = 1; b.out_desc[0].shape[1] = 10;
+    b.out_desc[0].elems = 10 * 4 * 4;
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 0);
+    printf("PASS test_model_contract_r10\n");
+}
+
 /* ⑪ R4 负例：51 量程外有限点 + 49 NaN。R3 口径 valid=51 判发布，
  * 光栅化后空 bev 刷 health；R4 valid 只算网格内 → valid=0 坏帧。 */
 static void test_sensor_cloud_stats_r4(void) {
@@ -559,6 +697,7 @@ int main(void) {
     test_pre_asymmetric();
     test_pre_sensors();
     test_cnn_native_inference();
+    test_model_contract_r10();
     test_post_mapping();
     test_post_lane_oneway();
     test_post_truncate();

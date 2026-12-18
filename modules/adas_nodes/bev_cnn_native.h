@@ -19,6 +19,14 @@ extern "C" {
 
 #define BEV_CNN_MAGIC 0x4E4E4342u  /* "BCNN" (0x42, 0x43, 0x4E, 0x4E) in Little-Endian */
 #define BEV_CNN_MAX_LAYERS 8
+/* ⑪ R10 模型契约（perception_contract.h §10）：load 期
+ * 校验，不合规拒绝上岗——NaN 权重→热图 NaN→decode 阈值
+ * 全假=确证空帧假清，形状与 precfg 不对账即越界读/错位
+ * 解码，都不许靠 decode 兜底。 */
+#define BEV_CNN_FORMAT_VERSION 1u
+#define BEV_CNN_MAX_CHANNELS   256u
+#define BEV_CNN_MAX_DIM        1024u  /* 与 BEV_PRE_MAX_DIM 同级 */
+#define BEV_CNN_DECODE_CHANNELS 10u   /* decode 读 ch0..9（4 类+dx/dy/w/l/vx/vy） */
 
 typedef struct BevCnnLayer {
     uint32_t in_channels;
@@ -45,10 +53,31 @@ typedef struct BevCnnModel {
 } BevCnnModel;
 
 /**
- * 加载 .bin 权重文件
+ * 加载 .bin 权重文件。R10 起 load 期验内在契约：version、
+ * 维度/通道上限、层链连续（首层 in==in_c、逐层衔接、末层
+ * out==out_c）、kernel∈{1,3} 且 padding 与之匹配（1x1→0、
+ * 3x3→1，forward 两条路径的写死假设）、stride==1（空间
+ * 尺寸不变，out_h/w 须等于 in_h/w）、activation∈{0,1,2}
+ * 且 2（sigmoid 头）只许末层 1x1、权重/bias 全有限、
+ * 文件无尾随字节。任一不合规返回 -1 且 model 清零。
  * @return 0 成功，-1 失败
  */
 int bev_cnn_load(BevCnnModel* model, const char* bin_path);
+
+/**
+ * 模型契约校验（纯函数，节点 load/OTA 后与单测共用）。
+ * precfg 非空时另对账：in_c/h/w == precfg channels/h/w、
+ * out_c == BEV_CNN_DECODE_CHANNELS、out_h/w == precfg h/w
+ * ——forward 按模型 in_h/in_w 读 precfg 尺寸的 feat 缓冲、
+ * decode 按 precfg h/w 读 10 通道热图，不对账即越界读。
+ * 含权重/bias 有限性全扫描（load 期一次，不进帧循环；
+ * forward/decode 只做廉价形状复核）。
+ * @param reason 非空时写首个不合规原因（静态字符串）
+ * @return 1 合规，0 不合规
+ */
+int bev_cnn_model_contract_ok(const BevCnnModel* model,
+                              const BevPreConfig* precfg,
+                              const char** reason);
 
 /**
  * 释放模型内存
@@ -56,7 +85,9 @@ int bev_cnn_load(BevCnnModel* model, const char* bin_path);
 void bev_cnn_free(BevCnnModel* model);
 
 /**
- * 前向推理：输入 [6, 88, 88] → 输出 [10, 88, 88]
+ * 前向推理：输入 [in_c, in_h, in_w] → 输出 [out_c, in_h, in_w]
+ * （调用方缓冲须与模型形状对账，见 bev_cnn_model_contract_ok；
+ * forward 内做廉价形状复核，不合规返回 -1 不读缓冲）。
  * @return 0 成功，-1 失败
  */
 int bev_cnn_forward(const BevCnnModel* model, const float* in_feat, float* out_feat);
