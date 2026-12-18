@@ -152,16 +152,34 @@
  *      perception_road_geometry_ok 且 oneway 缺失回默认 0
  *      不保留旧值、lane_count 须整数）均不置 has、不刷戳。
  *      判定单源 perception_aux_state()（NEVER/FRESH/STALE，
- *      两节点不许手抄复制）：曾到达但陈旧而回退默认的帧
- *      必须置 AUX_STALE 位随帧下发（R8——只进 debug 计数
- *      时消费方按帧无从区分回退帧与完好帧）；sensor 位姿
- *      从未到达回退真值 ego 同样置位（真值参与的帧不得
- *      以完好真实帧下发），但不进 aux_stale_count（该计数
- *      只数曾到达陈旧）。aux_stale_count 按**确将发布的
- *      帧**计数、一帧多路陈旧只计一次（R8，旧口径按评估
- *      次数计，停发周期也计数、跨节点不可比）。从未到达
- *      的标量/车道辅助回退默认是合法编排形态（无 camera
- *      节点等），不置位不计数。不拿旧辅助值冒充当前量测。
+ *      两节点不许手抄复制），帧级标记单源
+ *      perception_aux_mark_eval()（R9，节点只留落点/日志）：
+ *      曾到达但陈旧而回退默认的帧必须置 AUX_STALE 位随帧
+ *      下发（R8——只进 debug 计数时消费方按帧无从区分回退
+ *      帧与完好帧）；sensor 位姿从未到达回退真值 ego 同样
+ *      置位（真值参与的帧不得以完好真实帧下发），但不进
+ *      aux_stale_count（该计数只数曾到达陈旧）。
+ *      aux_stale_count 按**发布成功**的帧计数、一帧多路
+ *      陈旧只计一次（R8 按帧去重，R9 计数时点移到发布
+ *      成功后——序列化/发布失败不计数）。
+ *      NEVER 语义靠期望声明不靠历史（R9）：road/geometry
+ *      在仓内全部 pipeline 都有生产者，默认期望到达
+ *      （expect_road_geometry=1），超启动宽限
+ *      PERCEPTION_AUX_STATIC_EXPECT_GRACE_US 仍 NEVER 的
+ *      帧置 AUX_STALE 位并计 aux_never_count——生产者在
+ *      首帧前死亡与合法无此节点不再同形；合法缺席的编排
+ *      须显式声明 expect_*=0 才不置位。bev sensor/camera
+ *      同理：sensor 模式默认期望（expect_camera 可覆盖），
+ *      非 sensor 不消费不期望。宽限内 NEVER 不置位（启动
+ *      排序容忍），宽限锚 = 节点 init 时刻。
+ *      aux 坏帧拒绝必须显形（R9）：超值域/部分帧/解析失败
+ *      不刷新新鲜度的同时计 aux_reject_count + 节流 WARN
+ *      点名 topic——否则生产者持续发坏帧与合法无编排在
+ *      debug 面完全同形（has 永不置位、计数全零）。
+ *      到达戳未来偏斜有帽（R9）：arrival 晚于 now 超
+ *      PERCEPTION_AUX_FUTURE_SKEW_MAX_US 判 STALE——迭代
+ *      内刚刷新只可能偏斜一个迭代量级，极大未来戳不得
+ *      永久新鲜。不拿旧辅助值冒充当前量测。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
@@ -397,30 +415,103 @@ static inline int perception_input_degraded(uint32_t source,
     return 0;
 }
 
-/* R8 辅助输入状态判定单源（契约 §9）：NEVER=从未到达（标量/
- * 车道辅助回退默认是合法编排形态；sensor 位姿回退真值 ego
- * 则必须置 AUX_STALE 位，见 §9）、FRESH=可用、STALE=曾到达
- * 但超龄（回退默认+置 AUX_STALE 位+按发布帧计数）。
- * arrival>=now 判新鲜：now 是主循环迭代初抓的，回调可能在
+/* R8 辅助输入状态判定单源（契约 §9），R9 未来偏斜设帽：
+ * NEVER=从未到达（是否降级由期望声明决定，见
+ * perception_aux_mark_eval）、FRESH=可用、STALE=曾到达但
+ * 超龄或未来偏斜超帽（回退默认+置 AUX_STALE 位+按发布
+ * 成功帧计数）。
+ * arrival 略晚于 now 判新鲜：now 可能抓在迭代初、回调在
  * 推理期间刚刷新到达戳（R7 管线实测 arrival>now 致 age
- * 下溢误判陈旧）；与 perception_input_fresh 对未来戳判陈旧
- * 的口径分叉源于 now 抓取时点不同——主输入门每周期现抓
- * now，未来戳只可能是时钟域错误；aux 判定用迭代初的 now，
- * 到达戳晚于它只可能是本周期内刚到达。两口径适用面不同，
- * 不许互相套用。has=1 但 arrival=0（回调先置 has 后写戳的
- * 竞态残留）判 STALE fail-closed，age 按 now 计。 */
+ * 下溢误判陈旧）。但偏斜必须有帽（R9 两席探针：arrival=
+ * now+1e12µs 仍判 FRESH，缓存被写成极大值即永久新鲜）：
+ * 本周期内刚到达的偏斜以迭代时长为界，取
+ * PERCEPTION_AUX_FUTURE_SKEW_MAX_US=1s（远超感知周期
+ * 50-100ms 与正常推理时长，又远小于静态辅助窗）；超帽
+ * 只可能是时钟域错误/缓存损坏，判 STALE fail-closed。
+ * 与 perception_input_fresh 对未来戳一律判陈旧的口径
+ * 分叉源于 now 抓取时点不同，不许互相套用。
+ * has=1 但 arrival=0（回调先置 has 后写戳的竞态残留）
+ * 判 STALE fail-closed。 */
 #define PERCEPTION_AUX_NEVER 0
 #define PERCEPTION_AUX_FRESH 1
 #define PERCEPTION_AUX_STALE 2
+#define PERCEPTION_AUX_FUTURE_SKEW_MAX_US 1000000ull
+/* R9 期望声明启动宽限：动态辅助（camera）2s、静态辅助
+ * （road/geometry，名义 2.5s 重发）5s；宽限内 NEVER 不
+ * 置位，超宽限仍 NEVER 置 AUX_STALE + aux_never_count。 */
+#define PERCEPTION_AUX_EXPECT_GRACE_US        2000000ull
+#define PERCEPTION_AUX_STATIC_EXPECT_GRACE_US 5000000ull
 static inline int perception_aux_state(int has, uint64_t arrival_wall_us,
                                        uint64_t now_wall_us,
                                        uint64_t max_age_us) {
     if (!has) return PERCEPTION_AUX_NEVER;
-    if (arrival_wall_us >= now_wall_us && arrival_wall_us != 0)
-        return PERCEPTION_AUX_FRESH;
-    if (perception_input_fresh(arrival_wall_us, now_wall_us, max_age_us))
-        return PERCEPTION_AUX_FRESH;
-    return PERCEPTION_AUX_STALE;
+    if (arrival_wall_us == 0) return PERCEPTION_AUX_STALE;
+    if (arrival_wall_us > now_wall_us)
+        return (arrival_wall_us - now_wall_us <=
+                PERCEPTION_AUX_FUTURE_SKEW_MAX_US)
+                   ? PERCEPTION_AUX_FRESH : PERCEPTION_AUX_STALE;
+    return perception_input_fresh(arrival_wall_us, now_wall_us, max_age_us)
+               ? PERCEPTION_AUX_FRESH : PERCEPTION_AUX_STALE;
+}
+
+/* R9 帧级 aux 标记单源（契约 §9）：判定+盖章+计数标记
+ * 收进契约头，perception/bev 两节点只留落点与日志/计数
+ * 自增（R8 标记层仍双份复制且已分叉，两席 G3）。
+ * - STALE：stamp=1，countable=1（发布成功后计
+ *   aux_stale_count，一帧多路只计一次，首个陈旧名/龄期
+ *   供 WARN）；
+ * - NEVER 且 stamp_when_never（sensor 位姿回退真值 ego）：
+ *   stamp=1，不计数（真值参与显形与曾到达陈旧分账）；
+ * - NEVER 且 expected 且超启动宽限（expected_since_us=
+ *   节点 init 时刻，0=未知不判）：stamp=1，
+ *   never_countable=1（发布成功后计 aux_never_count）；
+ * - NEVER 未期望/宽限内：不置位不计数（合法缺席须由
+ *   expect_*=0 显式声明，默认期望见 §9）。
+ * 返回 1=本路辅助可用（FRESH），0=回退默认。 */
+typedef struct {
+    int stamp;              /* 本帧 degraded 置 AUX_STALE */
+    int countable;          /* 本帧有曾到达陈旧（发布成功计数） */
+    int never_countable;    /* 本帧有期望但从未到达（同上） */
+    const char* name;       /* 首个陈旧辅助名（WARN 用） */
+    uint64_t age_ms;        /* 首个陈旧辅助龄期（WARN 用） */
+    const char* never_name; /* 首个期望 NEVER 辅助名 */
+    uint64_t never_age_ms;  /* 距 init 时长（WARN 用） */
+} PerceptionAuxFrameMark;
+static inline int perception_aux_mark_eval(
+        PerceptionAuxFrameMark* mark, int has, uint64_t arrival_wall_us,
+        uint64_t now_wall_us, uint64_t max_age_us, const char* name,
+        int stamp_when_never, int expected, uint64_t expected_since_us,
+        uint64_t expect_grace_us) {
+    const int state = perception_aux_state(has, arrival_wall_us,
+                                           now_wall_us, max_age_us);
+    if (state == PERCEPTION_AUX_FRESH) return 1;
+    if (!mark) return 0;
+    if (state == PERCEPTION_AUX_STALE) {
+        mark->stamp = 1;
+        if (!mark->countable) {
+            mark->countable = 1;
+            mark->name = name;
+            mark->age_ms = (arrival_wall_us &&
+                            now_wall_us > arrival_wall_us)
+                               ? (now_wall_us - arrival_wall_us) / 1000ull
+                               : 0;
+        }
+        return 0;
+    }
+    /* NEVER */
+    if (stamp_when_never) mark->stamp = 1;
+    if (expected && expected_since_us != 0 &&
+        now_wall_us >= expected_since_us &&
+        now_wall_us - expected_since_us > expect_grace_us) {
+        mark->stamp = 1;
+        if (!mark->never_countable) {
+            mark->never_countable = 1;
+            mark->never_name = name;
+            mark->never_age_ms =
+                (now_wall_us - expected_since_us) / 1000ull;
+        }
+    }
+    return 0;
 }
 
 /* R8 辅助输入值域（契约 §9）：内容无效不刷新新鲜度——有限
@@ -486,7 +577,8 @@ static inline int perception_format_debug_json(
         uint32_t dropped_nonfinite_total, uint32_t dropped_events,
         uint32_t ts_clamp_count, uint32_t ts_missing_count,
         uint32_t bad_frame_count, uint32_t stale_drop_count,
-        uint32_t aux_stale_count) {
+        uint32_t aux_stale_count, uint32_t aux_reject_count,
+        uint32_t aux_never_count) {
     if (!buf || cap == 0 || !node) return -1;
     int n = snprintf(buf, cap,
         "{\"node\":\"%s\",\"frame_id\":%u,\"timestamp_us\":%llu,"
@@ -494,12 +586,14 @@ static inline int perception_format_debug_json(
         "\"dropped_nonfinite_total\":%u,\"dropped_events\":%u,"
         "\"ts_clamp_count\":%u,\"ts_missing_count\":%u,"
         "\"bad_frame_count\":%u,\"stale_drop_count\":%u,"
-        "\"aux_stale_count\":%u}",
+        "\"aux_stale_count\":%u,\"aux_reject_count\":%u,"
+        "\"aux_never_count\":%u}",
         node, frame_id, (unsigned long long)timestamp_us,
         publishing ? 1 : 0, degraded_publishing ? 1 : 0,
         dropped_nonfinite_total, dropped_events,
         ts_clamp_count, ts_missing_count, bad_frame_count,
-        stale_drop_count, aux_stale_count);
+        stale_drop_count, aux_stale_count, aux_reject_count,
+        aux_never_count);
     if (n < 0 || (size_t)n >= cap) return -1;
     return n;
 }

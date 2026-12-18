@@ -120,6 +120,10 @@ struct PerceptionContext {
     volatile int has_road_geometry{0};
     uint64_t road_geometry_wall_us{0}; /* R7 monotonic 到达（静态辅助新鲜度） */
     uint32_t aux_stale_count{0};       /* R8 辅助曾到达陈旧、回退默认的已发布帧数（一帧多路只计一次） */
+    uint32_t aux_reject_count{0};      /* R9 aux 坏帧拒绝（超值域/部分帧/解析失败，不刷新） */
+    uint32_t aux_never_count{0};       /* R9 期望辅助超宽限从未到达的已发布帧数 */
+    int      expect_road_geometry{1};  /* R9 期望声明：仓内 pipeline 均有生产者，合法缺席须显式 0 */
+    pthread_mutex_t aux_mtx = PTHREAD_MUTEX_INITIALIZER; /* R9 aux 缓存快照（回调写/主循环读防撕裂） */
 
     /* DBSCAN */
     DbscanCluster dbscan{};
@@ -196,43 +200,59 @@ struct PerceptionContext {
 
 PerceptionContext g;
 
-/* R8 辅助输入新鲜度（契约 §9）：判定单源 perception_aux_state，
- * 本节点只做帧级标记——曾到达陈旧回退默认的帧置 AUX_STALE 位
- * 随帧下发，计数/WARN 延到确将发布时按帧去重（停发周期不
- * 计数、一帧多路陈旧只计一次）。stamp_when_never=1 用于
- * sensor 位姿：从未到达回退真值 ego，真值参与的帧必须置位
- * （不进 aux_stale_count，该计数只数曾到达陈旧）。 */
-struct AuxFrameMark {
-    int stamp{0};          /* 本帧 degraded 置 AUX_STALE */
-    int countable{0};      /* 本帧有曾到达陈旧的辅助（发布时计数） */
-    const char* name{""};  /* 首个陈旧辅助名（WARN 用） */
-    uint64_t age_ms{0};    /* 首个陈旧辅助龄期（WARN 用） */
-};
-static int aux_eval(int has, uint64_t arrival_wall_us,
-                    uint64_t now_wall_us, uint64_t max_age_us,
-                    const char* name, AuxFrameMark* mark,
-                    int stamp_when_never) {
-    const int state = perception_aux_state(has, arrival_wall_us,
-                                           now_wall_us, max_age_us);
-    if (state == PERCEPTION_AUX_FRESH) return 1;
-    if (mark && (state == PERCEPTION_AUX_STALE || stamp_when_never))
-        mark->stamp = 1;
-    if (mark && state == PERCEPTION_AUX_STALE && !mark->countable) {
-        mark->countable = 1;
-        mark->name = name;
-        mark->age_ms = arrival_wall_us
-            ? (now_wall_us - arrival_wall_us) / 1000ull : 0;
-    }
-    return 0;
+/* R9 辅助输入（契约 §9）：判定+帧级标记单源
+ * perception_aux_mark_eval，本节点只留落点、快照与日志。
+ * aux 缓存（road/geometry、sensor/lidar 位姿）回调写、
+ * 主循环读，aux_mtx 快照防撕裂读（新旧混合位姿/车道
+ * 参数配新鲜戳，R8 可靠性 G2）。 */
+struct AuxRoadSnap { int has; uint64_t wall_us; int lane_count;
+                     double lane_width; int oneway; };
+static AuxRoadSnap aux_road_snapshot(void) {
+    AuxRoadSnap s;
+    pthread_mutex_lock(&g.aux_mtx);
+    s.has = g.has_road_geometry; s.wall_us = g.road_geometry_wall_us;
+    s.lane_count = g.lane_count; s.lane_width = g.lane_width;
+    s.oneway = g.road_oneway;
+    pthread_mutex_unlock(&g.aux_mtx);
+    return s;
 }
-static void aux_count_if_published(const AuxFrameMark* mark) {
-    if (!mark->countable) return;
-    if (perception_warn_due(++g.aux_stale_count))
+struct AuxLidarSnap { int has; uint64_t wall_us; double x, y, z; };
+static AuxLidarSnap aux_lidar_snapshot(void) {
+    AuxLidarSnap s;
+    pthread_mutex_lock(&g.aux_mtx);
+    s.has = g.has_lidar; s.wall_us = g.lidar_wall_us;
+    s.x = g.lid_x; s.y = g.lid_y; s.z = g.lid_z;
+    pthread_mutex_unlock(&g.aux_mtx);
+    return s;
+}
+/* R9 aux 坏帧拒绝显形：计数+节流 WARN 点名 topic。持续
+ * 坏帧与合法无编排不再同形（debug aux_reject_count）。 */
+static void aux_reject(const char* name) {
+    if (perception_warn_due(++g.aux_reject_count))
+        LOG_WARN("perception",
+                 "aux input %s rejected (invalid/out-of-domain, "
+                 "rejects=%u) — not refreshing freshness",
+                 name, g.aux_reject_count);
+}
+/* R9 计数时点：发布成功后才计（序列化/发布失败不计数）。 */
+static void aux_count_published(const PerceptionAuxFrameMark* mark) {
+    if (mark->countable &&
+        perception_warn_due(++g.aux_stale_count))
         LOG_WARN("perception",
                  "aux input %s stale (age=%llums aux_stale=%u) — "
                  "published frame stamped AUX_STALE, fell back to default",
                  mark->name, (unsigned long long)mark->age_ms,
                  g.aux_stale_count);
+    if (mark->never_countable &&
+        perception_warn_due(++g.aux_never_count))
+        LOG_WARN("perception",
+                 "expected aux input %s never arrived (%llums since "
+                 "init, aux_never=%u) — published frame stamped "
+                 "AUX_STALE, fell back to default (declare "
+                 "expect_*=0 if absence is intended)",
+                 mark->never_name,
+                 (unsigned long long)mark->never_age_ms,
+                 g.aux_never_count);
 }
 
 /* ── vehicle/state 订阅 ──────────────────────────────────────── */
@@ -447,15 +467,21 @@ static void on_sensor_lidar(const Message* msg, void* user_data) {
     /* 直接走 _msg_cast_impl：C++ 编译器会优先匹配 serializer.h 的 msg_cast 模板
      * (要求 T::TYPE_ID 形式)，故按 fusion_node.cpp 的写法显式调用底层实现。 */
     const LidarFrame* f = (const LidarFrame*)_msg_cast_impl(msg, LIDARFRAME_TYPE_ID, sizeof(LidarFrame), "LidarFrame");
-    if (!f) return;
+    if (!f) { aux_reject("sensor/lidar"); return; }
     /* R7+R8 内容有效性：位姿非有限或超值域（x=1e30 类有限
-     * 大值）不置 has、不刷新辅助新鲜度（契约 §9）。 */
-    if (!perception_aux_pose_ok(f->x, f->y, f->z)) return;
+     * 大值）不置 has、不刷新辅助新鲜度（契约 §9）；R9 拒绝
+     * 计数显形，不与合法无编排同形。 */
+    if (!perception_aux_pose_ok(f->x, f->y, f->z)) {
+        aux_reject("sensor/lidar");
+        return;
+    }
+    pthread_mutex_lock(&g.aux_mtx);
     g.lid_x = (double)f->x;
     g.lid_y = (double)f->y;
     g.lid_z = (double)f->z;
     g.lidar_wall_us = clock_now_monotonic_wall_us();
     g.has_lidar = 1;  /* 先写戳后置 has，防主循环读到 wall=0 */
+    pthread_mutex_unlock(&g.aux_mtx);
 }
 
 /* ── sensor/lidar_points 订阅（真点云，sensor 模式障碍物唯一来源） ────
@@ -573,7 +599,7 @@ static bool take_new_radar(ObstacleList* out) {
  * （本仓库已多次因多发点漏字段/漏 hint 栽跟头）。 */
 /* refresh_health=0 用于雷达单独出帧（降级）：不刷新 health/心跳，
  * 主模态失效必须在 health 面可见（⑪ R2）。 */
-static void publish_obstacles(ObstacleList* obs_list, bool refresh_health = true) {
+static bool publish_obstacles(ObstacleList* obs_list, bool refresh_health = true) {
     int lm_valid_snap = 0;
     pthread_mutex_lock(&g.lm_mtx);
     lm_valid_snap = g.lm_valid;
@@ -583,8 +609,9 @@ static void publish_obstacles(ObstacleList* obs_list, bool refresh_health = true
 
     uint8_t obs_buf[sizeof(ObstacleList)];  /* wire = 16 + 128*35; sizeof has alignment pad */
     size_t obs_len = 0;
-    if (ObstacleList_serialize(obs_list, obs_buf, &obs_len) == 0 && obs_len > 0) {
-        transport_publish(g.transport, "perception/obstacles", obs_buf, (uint32_t)obs_len);
+    if (ObstacleList_serialize(obs_list, obs_buf, &obs_len) == 0 && obs_len > 0 &&
+        transport_publish(g.transport, "perception/obstacles", obs_buf,
+                          (uint32_t)obs_len) == 0) {
         if (refresh_health) {
             g.last_publish_wall_us = clock_now_monotonic_wall_us();
             /* 心跳 monotonic 与 ③ 的 tick 域对齐，⑪③ 须同批合并（契约 §2） */
@@ -595,7 +622,9 @@ static void publish_obstacles(ObstacleList* obs_list, bool refresh_health = true
              * 显形，不冒充主模态 publishing/health。 */
             g.last_degraded_publish_wall_us = clock_now_monotonic_wall_us();
         }
+        return true;
     }
+    return false;  /* R9 序列化/发布失败：调用方不计 aux 发布帧账 */
 }
 
 /* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
@@ -616,7 +645,7 @@ static void publish_debug_if_due(Transport* transport) {
                                PERCEPTION_HEALTH_MAX_AGE_US),
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
-        g.aux_stale_count);
+        g.aux_stale_count, g.aux_reject_count, g.aux_never_count);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -646,7 +675,7 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
+    if (!root) { aux_reject("road/geometry"); return; }
     /* ⑪ R2+R8 内容有效性：lane_count 须整数/lane_width 在域
      * （单源 perception_road_geometry_ok，2.9 不再静默截断）、
      * oneway 在场须 bool 或数值 0/1，否则整帧无效不置 has_、
@@ -666,14 +695,17 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     }
     if (!cJSON_IsNumber(jc) || !cJSON_IsNumber(jw) || !oneway_ok ||
         !perception_road_geometry_ok(jc->valuedouble, jw->valuedouble)) {
+        aux_reject("road/geometry");  /* R9 拒绝显形 */
         cJSON_Delete(root);
         return;
     }
+    pthread_mutex_lock(&g.aux_mtx);
     g.lane_count = (int)jc->valuedouble;
     g.lane_width = jw->valuedouble;
     g.road_oneway = oneway;
     g.road_geometry_wall_us = clock_now_monotonic_wall_us();
     g.has_road_geometry = 1;
+    pthread_mutex_unlock(&g.aux_mtx);
     cJSON_Delete(root);
 }
 
@@ -710,7 +742,7 @@ protected:
              * clusters_to_obstacles 会 memset 清章，故必须后盖）。 */
             uint32_t frame_dropped_nonfinite = 0;
             int frame_ts_kind = PERCEPTION_TS_OK;
-            AuxFrameMark frame_aux;  /* R8 本帧辅助陈旧标记（盖章+计数） */
+            PerceptionAuxFrameMark frame_aux{};  /* R9 标记单源（盖章+计数） */
             /* 打时间戳：Obstacle 是车体系坐标，消费方（monitor/evaluator）要把它
              * 映射回世界系时必须配**同一时刻**的 ego 位姿，否则一个感知周期的滞后
              * 在 20m/s 下就是米级偏移（旧代码留 0 = "无时间信息"）。 */
@@ -740,13 +772,15 @@ protected:
                 /* R7+R8 road/geometry 静态辅助新鲜度：陈旧回退
                  * 默认车道参数、本帧置 AUX_STALE 位，不拿旧
                  * 几何算 lane_id。 */
-                const int road_fresh = aux_eval(
-                    g.has_road_geometry, g.road_geometry_wall_us,
+                const AuxRoadSnap road = aux_road_snapshot();
+                const int road_fresh = perception_aux_mark_eval(
+                    &frame_aux, road.has, road.wall_us,
                     clock_now_monotonic_wall_us(),
                     PERCEPTION_AUX_STATIC_MAX_AGE_US, "road/geometry",
-                    &frame_aux, 0);
-                int lc = road_fresh ? g.lane_count : 2;
-                double lw = road_fresh ? g.lane_width : 3.5;
+                    0, g.expect_road_geometry, g.started_wall_us,
+                    PERCEPTION_AUX_STATIC_EXPECT_GRACE_US);
+                int lc = road_fresh ? road.lane_count : 2;
+                double lw = road_fresh ? road.lane_width : 3.5;
                 for (int i = 0; i < g.n_obs && obs_list.count < 128; i++) {
                     Obstacle* ob = &obs_list.obstacles[obs_list.count++];
                     /* 优先用 flowsim 实体 id（跨帧稳定）；缺失时退回帧内唯一 id。
@@ -780,7 +814,7 @@ protected:
                     const int idx = lane_idx_from_y(
                         g.obs_y[i], lc, lw, 0.0,
                         lane_group_side_offset(lc, lw,
-                                               road_fresh ? g.road_oneway : 0));
+                                               road_fresh ? road.oneway : 0));
                     ob->lane_id = (int8_t)idx;
                 }
             } else {
@@ -791,13 +825,14 @@ protected:
                  * 估计不得冒充当前位姿，回退真值 ego；陈旧或
                  * 从未到达都置 AUX_STALE 位（真值参与的帧不
                  * 得以完好真实帧下发），计数只数曾到达陈旧。 */
-                const int lidar_fresh = aux_eval(
-                    g.has_lidar, g.lidar_wall_us,
+                const AuxLidarSnap lidar = aux_lidar_snapshot();
+                const int lidar_fresh = perception_aux_mark_eval(
+                    &frame_aux, lidar.has, lidar.wall_us,
                     clock_now_monotonic_wall_us(),
                     PERCEPTION_INPUT_MAX_AGE_US, "sensor/lidar",
-                    &frame_aux, 1);
-                const double ego_ref_x = lidar_fresh ? g.lid_x : g.ego_x;
-                const double ego_ref_y = lidar_fresh ? g.lid_y : g.ego_y;
+                    1, 0, 0, 0);
+                const double ego_ref_x = lidar_fresh ? lidar.x : g.ego_x;
+                const double ego_ref_y = lidar_fresh ? lidar.y : g.ego_y;
 
                 /* 取本帧点云快照（回调在线程总线线程写，这里加锁只做拷贝） */
                 uint32_t seq;
@@ -955,15 +990,17 @@ protected:
                 pose.frame_id    = g.frame_id;
                 pose.ego_y       = ego_ref_y;
                 pose.ego_heading = g.ego_heading;
-                const int road_fresh = aux_eval(
-                    g.has_road_geometry, g.road_geometry_wall_us,
+                const AuxRoadSnap road = aux_road_snapshot();
+                const int road_fresh = perception_aux_mark_eval(
+                    &frame_aux, road.has, road.wall_us,
                     clock_now_monotonic_wall_us(),
                     PERCEPTION_AUX_STATIC_MAX_AGE_US, "road/geometry",
-                    &frame_aux, 0);
-                pose.lane_count  = road_fresh ? g.lane_count : 2;
-                pose.lane_width  = road_fresh ? g.lane_width : 3.5;
-                pose.road_oneway = road_fresh ? g.road_oneway : 0;
-                pose.ego_z       = lidar_fresh ? g.lid_z : g.ego_z;
+                    0, g.expect_road_geometry, g.started_wall_us,
+                    PERCEPTION_AUX_STATIC_EXPECT_GRACE_US);
+                pose.lane_count  = road_fresh ? road.lane_count : 2;
+                pose.lane_width  = road_fresh ? road.lane_width : 3.5;
+                pose.road_oneway = road_fresh ? road.oneway : 0;
+                pose.ego_z       = lidar_fresh ? lidar.z : g.ego_z;
                 pose.lidar_mount_height_m = g.lidar_height_m;
                 pose.timestamp_us = cloud_ts_us;  /* R3 已校验采样时刻 */
                 /* 速度由 object_tracker 节点通过 KF 跟踪提供
@@ -1012,8 +1049,8 @@ protected:
 
             /* D2-07 Prefer A: whole-publish hint from latest lane_match.valid.
              * 方向一：雷达目标也走同一入口，保持"整帧统一 hint"语义。 */
-            aux_count_if_published(&frame_aux);  /* R8 按发布帧计数 */
-            publish_obstacles(&obs_list);
+            if (publish_obstacles(&obs_list))
+                aux_count_published(&frame_aux);  /* R9 发布成功才计数 */
 
             g.frame_id++;
         }
@@ -1072,6 +1109,9 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.lane_width = 3.5;
     g.road_oneway = 0;
     g.aux_stale_count = 0;
+    g.aux_reject_count = 0;
+    g.aux_never_count = 0;
+    g.expect_road_geometry = 1;  /* R9 默认期望，params 可声明合法缺席 */
     g.lid_x = g.lid_y = g.lid_z = 0.0;
     g.lidar_height_m = 1.8;
     g.cloud_seq = 0;
@@ -1126,6 +1166,13 @@ static int perception_init(MessageBus* bus, Transport* transport,
              *     默认 2.5m < 车道中心距 3.5m（不会把相邻车道两车合并）；但雷达
              *     方位噪声 1° 在 200m 处横向约 3.5m，远距重复目标可能超出该半径 ——
              *     调大前先确认不会跨车道合并，或只在 LiDAR 失效场景开启本开关。 */
+            /* R9 期望声明：合法无 road/geometry 生产者的编排
+             * 显式 expect_road_geometry=0，否则超宽限 NEVER
+             * 置 AUX_STALE + aux_never_count（契约 §9）。 */
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "expect_road_geometry")) &&
+                (cJSON_IsBool(j) || cJSON_IsNumber(j)))
+                g.expect_road_geometry = cJSON_IsTrue(j) ||
+                    (cJSON_IsNumber(j) && j->valuedouble != 0.0);
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "enable_radar_fusion")) && cJSON_IsNumber(j))
                 g.enable_radar_fusion = (j->valueint != 0);
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "radar_max_range_m")) && cJSON_IsNumber(j))

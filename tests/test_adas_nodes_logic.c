@@ -912,7 +912,7 @@ static void test_perception_contract_r4(void) {
     char dbg[384];
     int dn = perception_format_debug_json(dbg, sizeof(dbg), "perception",
                                           50, 123456789ull, 0, 1,
-                                          7, 3, 5, 4, 2, 1, 9);
+                                          7, 3, 5, 4, 2, 1, 9, 6, 8);
     ASSERT(dn > 0, "debug json formatted");
     ASSERT(strstr(dbg, "\"node\":\"perception\"") != NULL, "node field");
     ASSERT(strstr(dbg, "\"dropped_nonfinite_total\":7") != NULL,
@@ -928,9 +928,13 @@ static void test_perception_contract_r4(void) {
                 "degraded publishing separate from primary (R6)");
     ASSERT(strstr(dbg, "\"aux_stale_count\":9") != NULL,
                 "aux stale exported (R7)");
+    ASSERT(strstr(dbg, "\"aux_reject_count\":6") != NULL,
+                "aux reject exported (R9, bad aux not silent)");
+    ASSERT(strstr(dbg, "\"aux_never_count\":8") != NULL,
+                "aux never exported (R9, expected-absent visible)");
     ASSERT_EQ(perception_format_debug_json(dbg, 16, "perception",
                                            50, 123456789ull, 0, 0,
-                                           7, 3, 5, 4, 2, 1, 0),
+                                           7, 3, 5, 4, 2, 1, 0, 0, 0),
               -1, "tiny buffer rejected, not truncated");
     /* R5 debug 周期判定：首发/到间隔/倒退必发，间隔内不发——
      * 主循环驱动故停发期同样到期，不绑成功发帧。 */
@@ -1071,6 +1075,79 @@ static void test_perception_contract_r6(void) {
     ASSERT_EQ(perception_aux_state(1, 0, 1000000,
                                    PERCEPTION_INPUT_MAX_AGE_US),
               PERCEPTION_AUX_STALE, "has without timestamp stale");
+    /* R9 未来偏斜帽：迭代内刚刷新（<=1s）新鲜，极大未来戳
+     * 不得永久新鲜（两席探针 arrival=now+1e12 形态） */
+    ASSERT_EQ(perception_aux_state(1, 2000000, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_FRESH, "future skew at cap fresh");
+    ASSERT_EQ(perception_aux_state(1, 2000001, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_STALE, "future skew beyond cap stale");
+    ASSERT_EQ(perception_aux_state(1, 1000000ull + 1000000000000ull,
+                                   1000000, PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_STALE, "far-future arrival not immortal");
+    /* R9 帧级标记单源 + NEVER 期望声明 */
+    {
+        PerceptionAuxFrameMark m;
+        memset(&m, 0, sizeof(m));
+        /* 期望 road、宽限内 NEVER：不置位不计数（启动排序） */
+        ASSERT_EQ(perception_aux_mark_eval(
+                      &m, 0, 0, 1000000, PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                      "road/geometry", 0, 1, 1000000,
+                      PERCEPTION_AUX_STATIC_EXPECT_GRACE_US),
+                  0, "expected never within grace falls back");
+        ASSERT_EQ(m.stamp, 0, "within grace no stamp");
+        ASSERT_EQ(m.never_countable, 0, "within grace no never count");
+        /* 超宽限仍 NEVER：置位+never 计数（生产者首帧前死
+         * 与合法缺席不再同形） */
+        ASSERT_EQ(perception_aux_mark_eval(
+                      &m, 0, 0, 1000000 + PERCEPTION_AUX_STATIC_EXPECT_GRACE_US + 1,
+                      PERCEPTION_AUX_STATIC_MAX_AGE_US, "road/geometry",
+                      0, 1, 1000000, PERCEPTION_AUX_STATIC_EXPECT_GRACE_US),
+                  0, "expected never beyond grace falls back");
+        ASSERT_EQ(m.stamp, 1, "beyond grace stamps AUX");
+        ASSERT_EQ(m.never_countable, 1, "beyond grace never countable");
+        ASSERT_EQ(m.countable, 0, "never not mixed into stale count");
+        /* 显式声明合法缺席 expect=0：永不置位 */
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 0, 0, 100000000ull,
+                                 PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                                 "road/geometry", 0, 0, 1000000,
+                                 PERCEPTION_AUX_STATIC_EXPECT_GRACE_US);
+        ASSERT_EQ(m.stamp, 0, "declared absence clean");
+        ASSERT_EQ(m.never_countable, 0, "declared absence not counted");
+        /* sensor 位姿 stamp_when_never：立即置位、不计数 */
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 0, 0, 1000000,
+                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                 "sensor/lidar", 1, 0, 0, 0);
+        ASSERT_EQ(m.stamp, 1, "truth-ego fallback stamps immediately");
+        ASSERT_EQ(m.countable + m.never_countable, 0,
+                  "truth-ego never not in stale/never counts");
+        /* STALE 一帧多路只计一次、首名保留；未来超帽同 stale */
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 1, 100000, 1000000,
+                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                 "sensor/camera", 0, 1, 0,
+                                 PERCEPTION_AUX_EXPECT_GRACE_US);
+        perception_aux_mark_eval(&m, 1, 1000000000000ull, 1000000,
+                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                 "road/geometry", 0, 1, 0,
+                                 PERCEPTION_AUX_EXPECT_GRACE_US);
+        ASSERT_EQ(m.stamp, 1, "stale stamps");
+        ASSERT_EQ(m.countable, 1, "multi-aux stale counted once/frame");
+        ASSERT(strcmp(m.name, "sensor/camera") == 0,
+               "first stale name kept for WARN");
+        /* FRESH 不动标记 */
+        memset(&m, 0, sizeof(m));
+        ASSERT_EQ(perception_aux_mark_eval(
+                      &m, 1, 900000, 1000000,
+                      PERCEPTION_INPUT_MAX_AGE_US, "sensor/camera",
+                      0, 1, 0, PERCEPTION_AUX_EXPECT_GRACE_US),
+                  1, "fresh usable");
+        ASSERT_EQ(m.stamp + m.countable + m.never_countable, 0,
+                  "fresh leaves mark clean");
+    }
     /* R8 静态窗拆分：主输入 5s、辅助 15s，不再共用放宽 */
     ASSERT_EQ(PERCEPTION_STATIC_INPUT_MAX_AGE_US, 5000000ull,
               "static main-input window 5s");

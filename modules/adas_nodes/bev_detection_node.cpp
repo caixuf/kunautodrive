@@ -115,6 +115,11 @@ struct BevDetectionContext {
     uint64_t started_wall_us{0};
     int      last_publish_fake{0}; /* 最近一帧假源（直通或真值输入，health -1） */
     uint32_t aux_stale_count{0};   /* R8 辅助曾到达陈旧、回退默认的已发布帧数（一帧多路只计一次） */
+    uint32_t aux_reject_count{0};  /* R9 aux 坏帧拒绝（超值域/部分帧/解析失败，不刷新） */
+    uint32_t aux_never_count{0};   /* R9 期望辅助超宽限从未到达的已发布帧数 */
+    int      expect_road_geometry{1}; /* R9 期望声明：仓内 pipeline 均有生产者，合法缺席须显式 0 */
+    int      expect_camera{-1};    /* R9 -1=自动（sensor 模式期望），0/1 显式声明 */
+    pthread_mutex_t aux_mtx = PTHREAD_MUTEX_INITIALIZER; /* R9 aux 缓存快照防撕裂 */
     uint32_t bad_frame_count{0};
     uint32_t ts_clamp_count{0};
     uint32_t ts_missing_count{0};   /* ts=0 缺失单账（R4） */
@@ -165,42 +170,57 @@ struct BevDetectionContext {
 
 BevDetectionContext g;
 
-/* R8 辅助输入新鲜度（契约 §9）：判定单源 perception_aux_state，
- * 本节点只做帧级标记——曾到达陈旧回退默认的帧置 AUX_STALE 位
- * 随帧下发，计数/WARN 延到确将发布时按帧去重（停发周期不
- * 计数、一帧多路陈旧只计一次）。从未到达回退默认是合法编排
- * 形态（无 sensor/camera 节点等），不置位不计数。 */
-struct AuxFrameMark {
-    int stamp{0};
-    int countable{0};
-    const char* name{""};
-    uint64_t age_ms{0};
-};
-static int aux_eval(int has, uint64_t arrival_wall_us,
-                    uint64_t now_wall_us, uint64_t max_age_us,
-                    const char* name, AuxFrameMark* mark) {
-    const int state = perception_aux_state(has, arrival_wall_us,
-                                           now_wall_us, max_age_us);
-    if (state == PERCEPTION_AUX_FRESH) return 1;
-    if (mark && state == PERCEPTION_AUX_STALE) {
-        mark->stamp = 1;
-        if (!mark->countable) {
-            mark->countable = 1;
-            mark->name = name;
-            mark->age_ms = arrival_wall_us
-                ? (now_wall_us - arrival_wall_us) / 1000ull : 0;
-        }
-    }
-    return 0;
+/* R9 辅助输入（契约 §9）：判定+帧级标记单源
+ * perception_aux_mark_eval，本节点只留落点、快照与日志。
+ * aux 缓存（sensor/camera、road/geometry）回调写、主
+ * 循环读，aux_mtx 快照防撕裂读（R8 可靠性 G2）。 */
+struct AuxRoadSnap { int has; uint64_t wall_us; int lane_count;
+                     double lane_width; int oneway; };
+static AuxRoadSnap aux_road_snapshot(void) {
+    AuxRoadSnap s;
+    pthread_mutex_lock(&g.aux_mtx);
+    s.has = g.has_road_geometry; s.wall_us = g.road_geometry_wall_us;
+    s.lane_count = g.lane_count; s.lane_width = g.lane_width;
+    s.oneway = g.road_oneway;
+    pthread_mutex_unlock(&g.aux_mtx);
+    return s;
 }
-static void aux_count_if_published(const AuxFrameMark* mark) {
-    if (!mark->countable) return;
-    if (perception_warn_due(++g.aux_stale_count))
+struct AuxCameraSnap { int has; uint64_t wall_us; float intensity; };
+static AuxCameraSnap aux_camera_snapshot(void) {
+    AuxCameraSnap s;
+    pthread_mutex_lock(&g.aux_mtx);
+    s.has = g.has_camera_frame; s.wall_us = g.camera_frame_wall_us;
+    s.intensity = g.camera_frame.intensity;
+    pthread_mutex_unlock(&g.aux_mtx);
+    return s;
+}
+/* R9 aux 坏帧拒绝显形：计数+节流 WARN 点名 topic。 */
+static void aux_reject(const char* name) {
+    if (perception_warn_due(++g.aux_reject_count))
+        LOG_WARN("bev_detection",
+                 "aux input %s rejected (invalid/out-of-domain, "
+                 "rejects=%u) — not refreshing freshness",
+                 name, g.aux_reject_count);
+}
+/* R9 计数时点：发布成功后才计（序列化/发布失败不计数）。 */
+static void aux_count_published(const PerceptionAuxFrameMark* mark) {
+    if (mark->countable &&
+        perception_warn_due(++g.aux_stale_count))
         LOG_WARN("bev_detection",
                  "aux input %s stale (age=%llums aux_stale=%u) — "
                  "published frame stamped AUX_STALE, fell back to default",
                  mark->name, (unsigned long long)mark->age_ms,
                  g.aux_stale_count);
+    if (mark->never_countable &&
+        perception_warn_due(++g.aux_never_count))
+        LOG_WARN("bev_detection",
+                 "expected aux input %s never arrived (%llums since "
+                 "init, aux_never=%u) — published frame stamped "
+                 "AUX_STALE, fell back to default (declare "
+                 "expect_*=0 if absence is intended)",
+                 mark->never_name,
+                 (unsigned long long)mark->never_age_ms,
+                 g.aux_never_count);
 }
 
 /* ── 订阅回调 ────────────────────────────────────────────────── */
@@ -333,7 +353,7 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
+    if (!root) { aux_reject("road/geometry"); return; }
     /* ⑪ R2+R8 内容有效性：lane_count 须整数/lane_width 在域
      * （单源 perception_road_geometry_ok）、oneway 在场须
      * bool 或数值 0/1，否则整帧无效不置 has_、不刷新；
@@ -352,14 +372,17 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     }
     if (!cJSON_IsNumber(jc) || !cJSON_IsNumber(jw) || !oneway_ok ||
         !perception_road_geometry_ok(jc->valuedouble, jw->valuedouble)) {
+        aux_reject("road/geometry");  /* R9 拒绝显形 */
         cJSON_Delete(root);
         return;
     }
+    pthread_mutex_lock(&g.aux_mtx);
     g.lane_count = (int)jc->valuedouble;
     g.lane_width = jw->valuedouble;
     g.road_oneway = oneway;
     g.road_geometry_wall_us = clock_now_monotonic_wall_us();
     g.has_road_geometry = 1;  /* 先写戳后置 has，防主循环读到 wall=0 */
+    pthread_mutex_unlock(&g.aux_mtx);
     cJSON_Delete(root);
 }
 
@@ -399,13 +422,18 @@ static void on_sensor_camera(const Message* msg, void* user_data) {
     /* R8 内容有效性：camera intensity 须在生产者域 [0,0.5]
      * （单源 perception_camera_intensity_ok），有限大值不
      * 刷新——旧口径只验有限，visibility=intensity/0.5 可
-     * 毒化 BEV 特征面（两席探针实锤）。 */
-    if (LidarFrame_deserialize(&tmp, data, msg->data_size) == 0 &&
-        perception_camera_intensity_ok(tmp.intensity)) {
-        g.camera_frame = tmp;
-        g.camera_frame_wall_us = clock_now_monotonic_wall_us();
-        g.has_camera_frame = 1;
+     * 毒化 BEV 特征面（两席探针实锤）。R9 拒绝计数显形：
+     * 持续超域帧不再与合法无 camera 编排同形。 */
+    if (LidarFrame_deserialize(&tmp, data, msg->data_size) != 0 ||
+        !perception_camera_intensity_ok(tmp.intensity)) {
+        aux_reject("sensor/camera");
+        return;
     }
+    pthread_mutex_lock(&g.aux_mtx);
+    g.camera_frame = tmp;
+    g.camera_frame_wall_us = clock_now_monotonic_wall_us();
+    g.has_camera_frame = 1;
+    pthread_mutex_unlock(&g.aux_mtx);
 }
 
 /* ── 解码：模型输出 → BevPostDet[] ───────────────────────────── */
@@ -538,7 +566,7 @@ static void publish_debug_if_due(Transport* transport) {
                                PERCEPTION_HEALTH_MAX_AGE_US),
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
-        g.aux_stale_count);
+        g.aux_stale_count, g.aux_reject_count, g.aux_never_count);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -612,7 +640,7 @@ protected:
             /* R6 整帧盖章事实（sensor 分支填充，盖章在后处理）。 */
             uint32_t frame_dropped_nonfinite = 0;
             int frame_ts_kind = PERCEPTION_TS_OK;
-            AuxFrameMark frame_aux;  /* R8 本帧辅助陈旧标记（盖章+计数） */
+            PerceptionAuxFrameMark frame_aux{};  /* R9 标记单源 */
 
             /* ── 1) 前处理：传感器/真值 → NCHW 特征图 ── */
             if (g.use_sensor_input) {
@@ -717,11 +745,18 @@ protected:
                  * 位（契约 §9）；从未到达回退 1.0 是合法编排
                  * 形态不置位。intensity 已在回调过值域，
                  * visibility ∈[0,1]。 */
+                const AuxCameraSnap camera = aux_camera_snapshot();
                 sin.camera_visibility =
-                    aux_eval(g.has_camera_frame, g.camera_frame_wall_us,
-                             now_wall_us, PERCEPTION_INPUT_MAX_AGE_US,
-                             "sensor/camera", &frame_aux)
-                        ? (g.camera_frame.intensity / 0.5f) : 1.0f;
+                    perception_aux_mark_eval(
+                        &frame_aux, camera.has, camera.wall_us,
+                        clock_now_monotonic_wall_us(),
+                        PERCEPTION_INPUT_MAX_AGE_US, "sensor/camera",
+                        0,
+                        g.expect_camera >= 0 ? g.expect_camera
+                                             : g.use_sensor_input,
+                        g.started_wall_us,
+                        PERCEPTION_AUX_EXPECT_GRACE_US)
+                        ? (camera.intensity / 0.5f) : 1.0f;
                 sin.ego_speed = (float)g.ego_speed;
 
                 bev_pre_rasterize_sensors(&g.precfg, &sin, g.feat);
@@ -796,14 +831,17 @@ protected:
                 /* R7+R8 road/geometry 静态辅助新鲜度：陈旧回退
                  * 默认车道参数、本帧置 AUX_STALE 位，不拿旧
                  * 几何算 lane_id。 */
-                const int road_fresh = aux_eval(
-                    g.has_road_geometry, g.road_geometry_wall_us,
-                    now_wall_us, PERCEPTION_AUX_STATIC_MAX_AGE_US,
-                    "road/geometry", &frame_aux);
+                const AuxRoadSnap road = aux_road_snapshot();
+                const int road_fresh = perception_aux_mark_eval(
+                    &frame_aux, road.has, road.wall_us,
+                    clock_now_monotonic_wall_us(),
+                    PERCEPTION_AUX_STATIC_MAX_AGE_US, "road/geometry",
+                    0, g.expect_road_geometry, g.started_wall_us,
+                    PERCEPTION_AUX_STATIC_EXPECT_GRACE_US);
                 bev_post_to_obstacle_list(&g.out_list, g.dets, g.n_dets, g.frame_id,
-                                          road_fresh ? g.lane_count : 2,
-                                          road_fresh ? g.lane_width : 3.5,
-                                          road_fresh ? g.road_oneway : 0);
+                                          road_fresh ? road.lane_count : 2,
+                                          road_fresh ? road.lane_width : 3.5,
+                                          road_fresh ? road.oneway : 0);
                 /* ⑪ 时基统一 clock_now_us + 输入采样时刻；假源 id 打标。 */
                 g.out_list.timestamp_us = input_ts_us;
                 /* R6 整帧盖章 + R7 真值洗白封死：非 sensor 路径
@@ -832,9 +870,11 @@ protected:
                 /* 影子发布（独立 topic，不覆盖 perception/obstacles） */
                 static thread_local uint8_t tx_buf[sizeof(ObstacleList)];
                 size_t len = sizeof(tx_buf);
-                ObstacleList_serialize(&g.out_list, tx_buf, &len);
-                aux_count_if_published(&frame_aux);  /* R8 按发布帧计数 */
-                transport_publish(transport_, "bev/obstacles", tx_buf, (uint32_t)len);
+                if (ObstacleList_serialize(&g.out_list, tx_buf, &len) == 0 &&
+                    len > 0 &&
+                    transport_publish(transport_, "bev/obstacles", tx_buf,
+                                      (uint32_t)len) == 0)
+                    aux_count_published(&frame_aux);  /* R9 发布成功才计数 */
                 /* R7 双戳：假源帧只记降级戳，不冒充主模态
                  * publishing/health（同 perception 雷达口径）。 */
                 if (fake_input)
@@ -910,6 +950,10 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.last_degraded_publish_wall_us = 0;
     g.last_publish_fake = 0;
     g.aux_stale_count = 0;
+    g.aux_reject_count = 0;
+    g.aux_never_count = 0;
+    g.expect_road_geometry = 1;  /* R9 默认期望，params 可声明合法缺席 */
+    g.expect_camera = -1;        /* R9 自动：sensor 模式期望 */
     g.bad_frame_count = 0;
     g.ts_clamp_count = 0;
     g.ts_missing_count = 0;
@@ -951,6 +995,14 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
             j = cJSON_GetObjectItemCaseSensitive(p, "use_sensor_input");
             if (cJSON_IsBool(j)) g.use_sensor_input = cJSON_IsTrue(j) ? 1 : 0;
             else if (cJSON_IsNumber(j)) g.use_sensor_input = (j->valuedouble != 0.0) ? 1 : 0;
+            /* R9 期望声明（契约 §9）：合法缺席显式 0，
+             * 否则超宽限 NEVER 置 AUX_STALE+计数。 */
+            j = cJSON_GetObjectItemCaseSensitive(p, "expect_road_geometry");
+            if (cJSON_IsBool(j)) g.expect_road_geometry = cJSON_IsTrue(j) ? 1 : 0;
+            else if (cJSON_IsNumber(j)) g.expect_road_geometry = (j->valuedouble != 0.0) ? 1 : 0;
+            j = cJSON_GetObjectItemCaseSensitive(p, "expect_camera");
+            if (cJSON_IsBool(j)) g.expect_camera = cJSON_IsTrue(j) ? 1 : 0;
+            else if (cJSON_IsNumber(j)) g.expect_camera = (j->valuedouble != 0.0) ? 1 : 0;
             j = cJSON_GetObjectItemCaseSensitive(p, "enable");
             if (cJSON_IsBool(j)) g.enable_shadow = cJSON_IsTrue(j) ? 1 : 0;
             else if (cJSON_IsNumber(j)) g.enable_shadow = (j->valuedouble != 0.0) ? 1 : 0;
