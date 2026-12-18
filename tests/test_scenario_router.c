@@ -375,9 +375,11 @@ static void test_map_json_seq_and_dup(void) {
 /* ⑮收口负例：端点合成截断 / lane_idx 极端 / 巨大代价哨兵 */
 static void test_synth_truncation_and_extremes(void) {
     TEST("synth truncation / lane_idx domain / huge cost");
-    /* 1500 条无 lanes[] 边 × 2 合成 lane = 3000 > 2048 上限：
-     * 旧实现静默截断 rc=0 残图，现显式 -1 */
-    size_t cap = 1500 * 96 + 64;
+    /* 合成上限与图容量 ROUTER_MAX_LANES=8192 对齐：
+     * 1500 边 × 2 = 3000 lane 是合法大图须成功（旧 2048 上限
+     * 把它整体拒掉落 fallback）；4097 边 × 2 = 8194 > 8192
+     * 仍显式 -1，不静默截断 rc=0 残图 */
+    size_t cap = 4097 * 96 + 64;
     char* json = (char*)malloc(cap);
     ASSERT(json != NULL, "malloc json");
     int off = snprintf(json, cap, "{\"edges\":[");
@@ -390,8 +392,20 @@ static void test_synth_truncation_and_extremes(void) {
     RouterGraph g;
     router_graph_init(&g);
     int lane_count = -1;
+    ASSERT(router_build_from_map_json(&g, json, 8.0, &lane_count) == 0 &&
+           lane_count == 3000,
+           "3000 synth lanes within graph capacity, rc/lanes=%d", lane_count);
+    router_graph_free(&g);
+    off = snprintf(json, cap, "{\"edges\":[");
+    for (int i = 0; i < 4097; i++) {
+        off += snprintf(json + off, cap - (size_t)off,
+                        "%s{\"id\":%d,\"lanes\":2,\"nodes\":[[%d,0],[%d,0]]}",
+                        i ? "," : "", i, i * 100, i * 100 + 50);
+    }
+    snprintf(json + off, cap - (size_t)off, "]}");
+    router_graph_init(&g);
     ASSERT(router_build_from_map_json(&g, json, 8.0, &lane_count) == -1,
-           "synth truncation must fail, not rc=0 partial graph");
+           "synth over graph capacity must fail, not rc=0 partial");
     router_graph_free(&g);
     free(json);
 

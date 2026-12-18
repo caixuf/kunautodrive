@@ -531,7 +531,11 @@ static int json_int_value(cJSON* j, int* out) {
 
 /* 端点相接（≤3m）才连后继。20m 的路线桥不算接上，不新加节点。 */
 #define ROUTER_ENDPOINT_SNAP_M 3.0
-#define ROUTER_SYNTH_MAX 2048
+/* 合成上限与图容量对齐：旧 2048 是合成实现细节冒充地图能力
+ * 边界，>1024 边无 lanes[] 的合法大地图整体 -1 落 fallback，
+ * 而图装得下 ROUTER_MAX_LANES（city_grid 5200 lane 已知形态）。
+ * 合成 lane 最终仍受 add_lane 的图容量/重复 id 校验兜底。 */
+#define ROUTER_SYNTH_MAX ROUTER_MAX_LANES
 
 typedef struct {
     cJSON* successors;
@@ -548,26 +552,43 @@ static int router_node_xy(cJSON* nodes, int index, double* x, double* y) {
     return json_pt_xy(cJSON_GetArrayItem(nodes, index), x, y);
 }
 
+/* 子分配全查：任一 cJSON 创建/挂载失败返回 NULL 由调用方
+ * 传播 -1。旧实现只查 CreateObject，OOM 时 lane 缺 id 被
+ * Pass1 按 skipped 跳过 rc=0、或空 lanes[] 残图冒充完整。
+ * 所有权：Add* 成功即转移（本地指针置 NULL），失败仍归本
+ * 函数，fail 路径逐个 Delete 非 NULL 者，不双重释放。 */
 static cJSON* router_make_lane(int edge_id, int index, int direction,
                                double x0, double y0, double x1, double y1) {
-    cJSON* lane = cJSON_CreateObject();
     char id[64];
     snprintf(id, sizeof id, "%d.lane.%d", edge_id, direction > 0 ? index : index + 100);
-    cJSON_AddStringToObject(lane, "id", id);
-    cJSON_AddNumberToObject(lane, "index", index);
-    cJSON_AddNumberToObject(lane, "direction", direction);
+    cJSON* lane = cJSON_CreateObject();
     cJSON* cl = cJSON_CreateArray();
     cJSON* p0 = cJSON_CreateArray();
     cJSON* p1 = cJSON_CreateArray();
-    cJSON_AddItemToArray(p0, cJSON_CreateNumber(x0));
-    cJSON_AddItemToArray(p0, cJSON_CreateNumber(y0));
-    cJSON_AddItemToArray(p1, cJSON_CreateNumber(x1));
-    cJSON_AddItemToArray(p1, cJSON_CreateNumber(y1));
-    cJSON_AddItemToArray(cl, p0);
-    cJSON_AddItemToArray(cl, p1);
-    cJSON_AddItemToObject(lane, "centerline", cl);
-    cJSON_AddItemToObject(lane, "successors", cJSON_CreateArray());
+    cJSON* succ = cJSON_CreateArray();
+    if (!lane || !cl || !p0 || !p1 || !succ) goto fail;
+    if (!cJSON_AddItemToArray(p0, cJSON_CreateNumber(x0))) goto fail;
+    if (!cJSON_AddItemToArray(p0, cJSON_CreateNumber(y0))) goto fail;
+    if (!cJSON_AddItemToArray(p1, cJSON_CreateNumber(x1))) goto fail;
+    if (!cJSON_AddItemToArray(p1, cJSON_CreateNumber(y1))) goto fail;
+    if (!cJSON_AddItemToArray(cl, p0)) goto fail;
+    p0 = NULL;
+    if (!cJSON_AddItemToArray(cl, p1)) goto fail;
+    p1 = NULL;
+    if (!cJSON_AddStringToObject(lane, "id", id)) goto fail;
+    if (!cJSON_AddNumberToObject(lane, "index", index)) goto fail;
+    if (!cJSON_AddNumberToObject(lane, "direction", direction)) goto fail;
+    if (!cJSON_AddItemToObject(lane, "centerline", cl)) goto fail;
+    cl = NULL;
+    if (!cJSON_AddItemToObject(lane, "successors", succ)) goto fail;
     return lane;
+fail:
+    cJSON_Delete(lane);
+    cJSON_Delete(cl);
+    cJSON_Delete(p0);
+    cJSON_Delete(p1);
+    cJSON_Delete(succ);
+    return NULL;
 }
 
 /** 没有 lanes[] 的边，用端点把相接的边连成车道后继。已有 lanes[] 的地图不动。
@@ -616,8 +637,9 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
         if (!arr) { free(synth); return -1; }
         for (int i = 1; i <= n_fwd; i++) {
             cJSON* lane = router_make_lane(edge_id, i, 1, x0, y0, x1, y1);
-            if (!lane) { cJSON_Delete(arr); free(synth); return -1; }
-            cJSON_AddItemToArray(arr, lane);
+            if (!lane || !cJSON_AddItemToArray(arr, lane)) {
+                cJSON_Delete(lane); cJSON_Delete(arr); free(synth); return -1;
+            }
             synth[ns].successors = cJSON_GetObjectItemCaseSensitive(lane, "successors");
             snprintf(synth[ns].id, sizeof synth[ns].id, "%d.lane.%d", edge_id, i);
             synth[ns].dir = 1;
@@ -627,8 +649,9 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
         }
         for (int i = 1; i <= n_rev; i++) {
             cJSON* lane = router_make_lane(edge_id, i, -1, x1, y1, x0, y0);
-            if (!lane) { cJSON_Delete(arr); free(synth); return -1; }
-            cJSON_AddItemToArray(arr, lane);
+            if (!lane || !cJSON_AddItemToArray(arr, lane)) {
+                cJSON_Delete(lane); cJSON_Delete(arr); free(synth); return -1;
+            }
             synth[ns].successors = cJSON_GetObjectItemCaseSensitive(lane, "successors");
             snprintf(synth[ns].id, sizeof synth[ns].id, "%d.lane.%d", edge_id, i + 100);
             synth[ns].dir = -1;
@@ -637,7 +660,9 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
             ns++;
         }
         cJSON_DeleteItemFromObject(edge, "lanes");
-        cJSON_AddItemToObject(edge, "lanes", arr);
+        if (!cJSON_AddItemToObject(edge, "lanes", arr)) {
+            cJSON_Delete(arr); free(synth); return -1;
+        }
     }
     for (int a = 0; a < ns; a++) {
         for (int b = 0; b < ns; b++) {

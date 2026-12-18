@@ -355,6 +355,7 @@ void dbscan_set_ransac(DbscanCluster* db, int max_iter,
 
 static int point_usable(const Point3D* p) {
     return isfinite(p->x) && isfinite(p->y) && isfinite(p->z) &&
+           isfinite(p->intensity) &&
            fabsf(p->x) <= DBSCAN_COORD_MAX &&
            fabsf(p->y) <= DBSCAN_COORD_MAX &&
            fabsf(p->z) <= DBSCAN_COORD_MAX;
@@ -376,11 +377,19 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
     if (db->ground_mode != GROUND_REMOVE_NONE &&
         db->ground_mode != GROUND_REMOVE_ZCUT &&
         db->ground_mode != GROUND_REMOVE_RANSAC) return -1;
+    /* 地面参数量程与 eps/min_pts 同口径：只查有限不查量程时
+     * ransac_dist_thresh=1e30 整帧点被当作地面删光、nc=0
+     * 冒充无障碍（两席亲跑实锤）；max_iter 上限防配置面
+     * CPU 放大（100000 iter x 131072 点）。 */
     if (db->ground_mode == GROUND_REMOVE_ZCUT &&
-        !isfinite(db->ground_z_thresh)) return -1;
+        (!isfinite(db->ground_z_thresh) ||
+         db->ground_z_thresh < -100.0f ||
+         db->ground_z_thresh > 100.0f)) return -1;
     if (db->ground_mode == GROUND_REMOVE_RANSAC &&
-        (db->ransac_max_iter < 1 || db->ransac_max_iter > 100000 ||
-         !isfinite(db->ransac_dist_thresh) || db->ransac_dist_thresh <= 0.0f ||
+        (db->ransac_max_iter < 1 || db->ransac_max_iter > 10000 ||
+         !isfinite(db->ransac_dist_thresh) ||
+         db->ransac_dist_thresh <= 0.0f ||
+         db->ransac_dist_thresh > 10.0f ||
          !isfinite(db->ransac_min_inlier_ratio) ||
          db->ransac_min_inlier_ratio < 0.0f ||
          db->ransac_min_inlier_ratio > 1.0f)) return -1;
@@ -508,16 +517,17 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
     int eligible = 0;
     for (int c = 0; c < cluster_id; c++)
         if (counts[c] >= db->min_pts) eligible++;
-    int want = eligible < DBSCAN_MAX_CLUSTERS ? eligible : DBSCAN_MAX_CLUSTERS;
-    db->clusters_truncated = eligible - want;
 
     uint8_t* picked = (uint8_t*)calloc((size_t)cluster_id, 1);
     if (!picked) {
         free(counts); free(offsets); free(indices);
         return -1;
     }
+    /* 选簇回填：小包围盒簇被丢弃后继续补选下一簇，直到凑满
+     * MAX_CLUSTERS 或候选耗尽。旧实现只跑 want 次，96 个小簇
+     * 可把名额全空置、有效簇被挤掉返回 0（两席亲跑实锤）。 */
     int valid = 0;
-    for (int k = 0; k < want; k++) {
+    while (valid < DBSCAN_MAX_CLUSTERS) {
         int best = -1;
         for (int c = 0; c < cluster_id; c++) {
             if (picked[c] || counts[c] < db->min_pts) continue;
@@ -533,6 +543,9 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
         }
         db->clusters[valid++] = cb;
     }
+    /* 截断记账：eligible = 交付 + 小簇丢弃 + 截断，三账对平 */
+    db->clusters_truncated =
+        eligible - valid - db->clusters_dropped_small;
     free(picked);
     free(counts);
     free(offsets);

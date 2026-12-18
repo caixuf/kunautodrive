@@ -152,6 +152,59 @@ static void test_wide_range_and_dense(void) {
     PASS();
 }
 
+static void test_refill_and_ground_range(void) {
+    TEST("small-cluster refill / ground param range / intensity");
+    static DbscanCluster db;
+    static Point3D pts[8192];
+    int n = 0;
+    /* 96 个小包围盒簇（10 点挤在 0.08x0.02 内，<0.2x0.2 被丢）
+     * + 1 个有效簇：旧选簇只跑 96 次名额全空置返回 0，
+     * 回填后有效簇须交付、截断记账为 0 */
+    for (int c = 0; c < 96; c++) {
+        for (int i = 0; i < 10; i++) {
+            pts[n].x = (float)c * 10.0f + (float)(i % 5) * 0.02f;
+            pts[n].y = (float)(i / 5) * 0.02f;
+            pts[n].z = 1.0f;
+            pts[n].intensity = 0.5f;
+            n++;
+        }
+    }
+    n = make_blob(pts, n, 2000.0f, 0.0f, 6);
+    dbscan_init(&db, 1.0f, 4);
+    dbscan_set_ground_mode(&db, GROUND_REMOVE_NONE);
+    int nc = dbscan_run(&db, pts, n);
+    ASSERT(nc == 1, "valid cluster refilled, got %d", nc);
+    ASSERT(db.clusters_dropped_small == 96,
+           "small dropped counted, got %d", db.clusters_dropped_small);
+    ASSERT(db.clusters_truncated == 0,
+           "nothing truncated after refill, got %d",
+           db.clusters_truncated);
+    const ClusterBounds* cb = dbscan_get_cluster(&db, 0);
+    ASSERT(cb && cb->point_count == 6, "refilled cluster is the valid one");
+
+    /* 地面参数量程：1e30 阈值旧实现整帧删光报 0 簇，现 -1 */
+    n = make_blob(pts, 0, 0, 0, 20);
+    dbscan_init(&db, 1.0f, 4);
+    dbscan_set_ransac(&db, 100, 1e30f, 0.3f);
+    ASSERT(dbscan_run(&db, pts, n) == -1, "ransac dist 1e30 must -1");
+    dbscan_set_ransac(&db, 100000, 0.2f, 0.3f);
+    ASSERT(dbscan_run(&db, pts, n) == -1, "ransac iter 100000 must -1");
+    dbscan_set_ground_thresh(&db, 1e30f);
+    ASSERT(dbscan_run(&db, pts, n) == -1, "ground z 1e30 must -1");
+    dbscan_set_ground_thresh(&db, NAN);
+    ASSERT(dbscan_run(&db, pts, n) == -1, "ground z NaN must -1");
+
+    /* intensity NaN 点剔除计数，不进簇 */
+    n = make_blob(pts, 0, 0, 0, 20);
+    pts[n++] = (Point3D){0.1f, 0.1f, 1.0f, NAN};
+    dbscan_init(&db, 1.0f, 4);
+    dbscan_set_ground_mode(&db, GROUND_REMOVE_NONE);
+    ASSERT(dbscan_run(&db, pts, n) == 1, "cluster survives NaN intensity");
+    ASSERT(db.dropped_nonfinite == 1,
+           "NaN intensity dropped counted, got %d", db.dropped_nonfinite);
+    PASS();
+}
+
 int main(void) {
     printf("=== dbscan_cluster tests ===\n");
     test_invalid_and_stale();
@@ -159,6 +212,7 @@ int main(void) {
     test_border_noise_reclaimed();
     test_truncation_keeps_largest();
     test_wide_range_and_dense();
+    test_refill_and_ground_range();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

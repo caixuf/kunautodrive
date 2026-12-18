@@ -204,6 +204,117 @@ static void test_gps_outage_5s_and_multipath_gate(void) {
     TEST("Case 4: GPS 遮挡 5s 横向漂移满足车道安全包络 (|dy| < 0.85m)", fabs(dy) < 0.85);
 }
 
+/* 用例 5：⑮EKF 第一刀负例 — 非法输入整帧拒绝不毒化 */
+static void test_invalid_inputs_fail_closed(void) {
+    printf("\n=== [Case 5] 非法输入 fail-closed ===\n");
+    double x0[5] = {10.0, 20.0, 5.0, 0.1, 0.0};
+    EkfFusion ekf;
+    ekf_fusion_init(&ekf, DT_S, x0);
+    for (int i = 0; i < 20; i++) {
+        ekf_fusion_predict(&ekf);
+        ekf_fusion_update_lidar(&ekf, ekf.x[0] + 0.1, ekf.x[1], NULL);
+    }
+    double xs[5], Ps[25];
+    memcpy(xs, ekf.x, sizeof(xs));
+    memcpy(Ps, ekf.P, sizeof(Ps));
+    int uc = ekf.update_count, rc0 = ekf.rejected_count;
+
+    /* NaN/Inf/量程外量测：旧实现穿 χ² 门毒化 x/P 且 update_count 照增 */
+    ekf_fusion_update_lidar(&ekf, NAN, 0.0, NULL);
+    ekf_fusion_update_lidar(&ekf, 0.0, INFINITY, NULL);
+    ekf_fusion_update_lidar(&ekf, 1e30, 0.0, NULL);
+    ekf_fusion_update_gps(&ekf, NAN, 0.0, NULL);
+    ekf_fusion_update_gps(&ekf, 5.0, NAN, NULL);
+    ekf_fusion_update_gps(&ekf, 1e30, 0.0, NULL);
+    ekf_fusion_update_gps_full(&ekf, NAN, 0.0, 5.0, 0.0);
+    TEST("Case 5: 非法量测状态原样保留",
+         memcmp(xs, ekf.x, sizeof(xs)) == 0 &&
+         memcmp(Ps, ekf.P, sizeof(Ps)) == 0);
+    TEST("Case 5: 非法量测 update_count 不增、rejected 计数",
+         ekf.update_count == uc && ekf.rejected_count == rc0 + 7);
+    TEST("Case 5: 非法量测不置 diverged", ekf.diverged == 0);
+
+    /* 非法 R：负方差/不定/NaN */
+    double Rneg[4] = {-1.0, 0.0, 0.0, 0.25};
+    double Rindef[4] = {0.25, 10.0, 10.0, 0.25};
+    double Rnan[4] = {NAN, 0.0, 0.0, 0.25};
+    ekf_fusion_update_lidar(&ekf, ekf.x[0], ekf.x[1], Rneg);
+    ekf_fusion_update_lidar(&ekf, ekf.x[0], ekf.x[1], Rindef);
+    ekf_fusion_update_gps(&ekf, 5.0, 0.1, Rnan);
+    TEST("Case 5: 非法 R 拒绝且状态保留",
+         ekf.update_count == uc &&
+         memcmp(xs, ekf.x, sizeof(xs)) == 0);
+
+    /* 拒绝后仍可用：好量测正常更新 */
+    ekf_fusion_update_lidar(&ekf, ekf.x[0] + 0.1, ekf.x[1], NULL);
+    TEST("Case 5: 拒绝后好量测仍更新", ekf.update_count == uc + 1);
+
+    /* 非法 dt：diverged + predict/update 全拒绝，reset 不修复 */
+    ekf_fusion_init(&ekf, NAN, x0);
+    TEST("Case 5: dt NaN diverged", ekf.diverged == 1 && ekf.dt == 0.0);
+    ekf_fusion_predict(&ekf);
+    ekf_fusion_update_lidar(&ekf, 10.0, 20.0, NULL);
+    TEST("Case 5: dt 非法 predict/update 拒绝",
+         ekf.predict_count == 0 && ekf.update_count == 0);
+    ekf_fusion_reset(&ekf, 10.0, 20.0);
+    TEST("Case 5: reset 不修复非法 dt", ekf.diverged == 1);
+    ekf_fusion_init(&ekf, -0.05, x0);
+    TEST("Case 5: dt 负数 diverged", ekf.diverged == 1);
+
+    /* 非法 x0 整组回退默认 + diverged，不埋 NaN */
+    double xbad[5] = {NAN, 0.0, 5.0, 0.0, 0.0};
+    ekf_fusion_init(&ekf, DT_S, xbad);
+    TEST("Case 5: x0 NaN 回退默认且 diverged",
+         ekf.diverged == 1 && isfinite(ekf.x[0]) && ekf.x[2] == 5.0);
+
+    /* 坏 seed reset 不锚定；好 seed 恢复收敛期免检 */
+    ekf_fusion_init(&ekf, DT_S, x0);
+    ekf.update_count = 500;  /* 模拟长跑后 reset */
+    ekf_fusion_reset(&ekf, NAN, 0.0);
+    TEST("Case 5: 坏 seed 不锚定且 diverged",
+         ekf.diverged == 1 && ekf.x[0] == 10.0);
+    ekf_fusion_reset(&ekf, 1000.0, 2000.0);
+    TEST("Case 5: 好 seed 锚定且清 update_count 恢复免检",
+         ekf.diverged == 0 && ekf.x[0] == 1000.0 &&
+         ekf.update_count == 0);
+    ekf_fusion_update_lidar(&ekf, 1005.0, 2000.0, NULL);
+    TEST("Case 5: reset 后大 innovation 不被 χ² 门拒死",
+         ekf.update_count == 1 && ekf.gated_count == 0);
+
+    /* Joseph 长跑：P 对称、对角非负、状态有限 */
+    ekf_fusion_init(&ekf, DT_S, x0);
+    for (int i = 0; i < 5000; i++) {
+        ekf_fusion_predict(&ekf);
+        ekf_fusion_update_lidar(&ekf, ekf.x[0] + 0.05, ekf.x[1] - 0.03, NULL);
+        ekf_fusion_update_gps(&ekf, 5.0, 0.1, NULL);
+    }
+    int sym = 1, psd_diag = 1, fin = 1;
+    for (int i = 0; i < 5; i++) {
+        if (!isfinite(ekf.x[i]) || ekf.P[i*5+i] < 0.0) psd_diag = 0;
+        for (int j = 0; j < 5; j++) {
+            if (!isfinite(ekf.P[i*5+j])) fin = 0;
+            if (fabs(ekf.P[i*5+j] - ekf.P[j*5+i]) > 1e-12) sym = 0;
+        }
+    }
+    TEST("Case 5: Joseph 长跑 P 对称/对角非负/有限",
+         sym && psd_diag && fin && !ekf.diverged);
+
+    /* 大角度 heading 不死循环且归一化 */
+    ekf_fusion_init(&ekf, DT_S, x0);
+    ekf_fusion_update_gps(&ekf, 5.0, 1e12, NULL);
+    TEST("Case 5: heading 1e12 归一化有限",
+         isfinite(ekf.x[3]) && fabs(ekf.x[3]) <= M_PI + 1e-9);
+
+    /* NULL 安全 */
+    ekf_fusion_init(NULL, DT_S, x0);
+    ekf_fusion_predict(NULL);
+    ekf_fusion_update_lidar(NULL, 0.0, 0.0, NULL);
+    ekf_fusion_reset(NULL, 0.0, 0.0);
+    ekf_fusion_get_state(NULL, NULL, NULL, NULL, NULL, NULL);
+    ekf_fusion_get_covariance_diag(&ekf, NULL);
+    TEST("Case 5: NULL 入口安全", 1);
+}
+
 int main(void) {
     printf("EKF 融合单元测试 (dt=%.3fs, hz=%d)\n", DT_S, HZ);
     printf("Layer 1: (v,ψ) 镜像归一化\n");
@@ -213,6 +324,7 @@ int main(void) {
     test_heading_wander_to_pi();
     test_covariance_floor();
     test_gps_outage_5s_and_multipath_gate();
+    test_invalid_inputs_fail_closed();
 
     printf("\n=== 汇总: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

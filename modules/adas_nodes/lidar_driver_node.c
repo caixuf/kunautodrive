@@ -272,7 +272,21 @@ static int lidar_execute(TaskBase* task) {
 
         /* b. DBSCAN 聚类 */
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
-        g.clusters_total += (uint64_t)(n_clusters > 0 ? n_clusters : 0);
+        if (n_clusters < 0) {
+            /* 聚类失败不发确证空帧（旧实现照常 publish count=0） */
+            if (g.frames_read % 50 == 1)
+                LOG_WARN("lidar_driver",
+                         "DBSCAN failed (eps=%.3f pts=%d) — frame not published",
+                         (double)g.dbscan_eps, n);
+            continue;
+        }
+        if ((g.dbscan.clusters_truncated > 0 ||
+             g.dbscan.dropped_nonfinite > 0) && g.frames_read % 50 == 1)
+            LOG_WARN("lidar_driver",
+                     "DBSCAN degraded: truncated=%d dropped_nonfinite=%d",
+                     g.dbscan.clusters_truncated,
+                     g.dbscan.dropped_nonfinite);
+        g.clusters_total += (uint64_t)n_clusters;
 
         /* c. ClusterBounds → ObstacleList（最多 8 个） */
         ObstacleList obs_list;

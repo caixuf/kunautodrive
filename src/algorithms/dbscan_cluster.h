@@ -135,7 +135,10 @@ void dbscan_set_ransac(DbscanCluster* db, int max_iter,
  * 入口先清 n_clusters：失败/早退不留上一帧陈旧簇。points 会被
  * 原地压紧（坏点与地面点移除，顺序不保证），调用者若需原帧
  * 请先复制。簇按点数降序存放，超 DBSCAN_MAX_CLUSTERS 时保留
- * 点数最大者，截断数见 db->clusters_truncated。
+ * 点数最大者（小包围盒簇丢弃后回填补选），截断数见
+ * db->clusters_truncated。返回 -1 时调用方不得把本帧当作
+ * 「确证无障碍」发布——应停发/复用上一帧并告警；诊断计数
+ * dropped_nonfinite/clusters_truncated 须有消费方读取。
  *
  * @param db        实例
  * @param points    输入点云（原地压紧）

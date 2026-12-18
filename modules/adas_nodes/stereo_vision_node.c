@@ -306,7 +306,21 @@ static int stereo_execute(TaskBase* task) {
 
         /* 2. DBSCAN 聚类 */
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
-        g.clusters_total += (uint64_t)(n_clusters > 0 ? n_clusters : 0);
+        if (n_clusters < 0) {
+            if (g.frames_received % 30 == 1)
+                LOG_WARN("stereo_vision",
+                         "DBSCAN failed (eps=%.3f pts=%d) — frame skipped",
+                         g.dbscan_eps, n);
+            continue;
+        }
+        if ((g.dbscan.clusters_truncated > 0 ||
+             g.dbscan.dropped_nonfinite > 0) &&
+            g.frames_received % 30 == 1)
+            LOG_WARN("stereo_vision",
+                     "DBSCAN degraded: truncated=%d dropped_nonfinite=%d",
+                     g.dbscan.clusters_truncated,
+                     g.dbscan.dropped_nonfinite);
+        g.clusters_total += (uint64_t)n_clusters;
 
         /* 3. ClusterBounds → ObstacleList（最多 8 个，按点数排序取前 8） */
         ObstacleList obs_list;
