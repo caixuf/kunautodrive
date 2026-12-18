@@ -44,7 +44,8 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
     --preset 形态）必须带 -DKUN_STRICT_DEPS=ON（容忍 -D 空格与
     :TYPE 类型拼写、引号归一）且不许任何非 ON 赋值覆盖
     （=OFF/=0/:BOOL=OFF/=ON-foo/引号包裹 -D 等）、不许 -U 清
-    strict（含 -UKUN_* 通配）、不许 -C cache 脚本覆盖、不许
+    strict（含 -UKUN_* 通配、shell brace expansion 按运行时
+    展开判定）、不许 -C cache 脚本覆盖、不许
     非 allowlist toolchain / CMAKE_PROJECT_INCLUDE FORCE 覆盖；
     全部 workflow 顶层 env 设 KUN_STRICT_DEPS=ON 且无 OFF 覆盖
     （flow mapping/行尾注释/表达式/$GITHUB_ENV 全形态，demo/
@@ -668,7 +669,187 @@ def main() -> int:
             parts.append(buf)
             return parts
 
-        def configure_segments(text: str) -> list[str]:
+        def brace_expand(seg: str) -> str | None:
+            """shell brace expansion 按运行时展开（R23 可靠性）。
+
+            -U{*,OTHER} / -D{KUN_STRICT_DEPS=OFF,X=1} 运行时
+            展开正是明文被抓形态，未展开文本判定整段逃逸；
+            合法 -U{OTHER_*,FOO} 与 {-DKUN_STRICT_DEPS=ON,
+            -DFOO=1} 又被未展开判定误报。展开是同命令多词
+            （不是二选一）：词内 prefix{a,b}suffix 展开为
+            prefixasuffix prefixbsuffix 两词，逐词递归处理
+            嵌套/多 brace 笛卡尔积。引号内/转义的 brace 不
+            展开（运行时同口径），${...} 参数展开不冒充
+            brace（-U$pat 已 fail-closed），无逗号无序列的
+            {a} 与含未引号空白的 {a, b} 运行时不展开、照
+            字面判定。序列 {1..5}/{a..z..2}/{-01..2} 按
+            bash 生成。展开规模上界（词数/总长/轮数）超限
+            返回 None，调用方 fail-closed 报 unscannable，
+            crafted {1..999999} 不许把 gate 挂到超时。
+            PowerShell 无 brace expansion，ps1 面不走这里。
+            """
+            for _ in range(128):
+                if len(seg) > 32768:
+                    return None
+                found = None
+                in_s = in_d = False
+                i = 0
+                while i < len(seg):
+                    ch = seg[i]
+                    if ch == "\\" and not in_s:
+                        i += 2
+                        continue
+                    if ch == "'" and not in_d:
+                        in_s = not in_s
+                    elif ch == '"' and not in_s:
+                        in_d = not in_d
+                    elif ch == "{" and not in_s and not in_d and \
+                            (i == 0 or seg[i - 1] != "$"):
+                        depth = 0
+                        in_s2 = in_d2 = False
+                        j = i
+                        while j < len(seg):
+                            c = seg[j]
+                            if c == "\\" and not in_s2:
+                                j += 2
+                                continue
+                            if c == "'" and not in_d2:
+                                in_s2 = not in_s2
+                            elif c == '"' and not in_s2:
+                                in_d2 = not in_d2
+                            elif not in_s2 and not in_d2:
+                                if c == "{":
+                                    depth += 1
+                                elif c == "}":
+                                    depth -= 1
+                                    if depth == 0:
+                                        break
+                            j += 1
+                        if j >= len(seg):
+                            i += 1
+                            continue
+                        content = seg[i + 1:j]
+                        # 顶层逗号切分 + 未引号空白判定（嵌套
+                        # brace/引号/转义内的逗号与空白不算）。
+                        parts, buf = [], ""
+                        depth = 0
+                        in_s2 = in_d2 = False
+                        has_comma = has_space = False
+                        k = 0
+                        while k < len(content):
+                            c = content[k]
+                            if c == "\\" and not in_s2:
+                                buf += content[k:k + 2]
+                                k += 2
+                                continue
+                            if c == "'" and not in_d2:
+                                in_s2 = not in_s2
+                            elif c == '"' and not in_s2:
+                                in_d2 = not in_d2
+                            elif not in_s2 and not in_d2:
+                                if c == "{":
+                                    depth += 1
+                                elif c == "}":
+                                    depth -= 1
+                                elif c == "," and depth == 0:
+                                    has_comma = True
+                                    parts.append(buf)
+                                    buf = ""
+                                    k += 1
+                                    continue
+                                elif c in " \t":
+                                    has_space = True
+                            buf += c
+                            k += 1
+                        parts.append(buf)
+                        alts = None
+                        if not has_space and has_comma:
+                            alts = parts
+                        elif not has_space:
+                            m = re.fullmatch(
+                                r"(-?\d+)\.\.(-?\d+)"
+                                r"(?:\.\.(-?\d+))?", content)
+                            if m:
+                                a, b = int(m.group(1)), int(m.group(2))
+                                step = abs(int(m.group(3))) \
+                                    if m.group(3) else 1
+                                step = step or 1
+                                if abs(b - a) // step + 1 > 1024:
+                                    return None
+                                width = max(len(m.group(1)),
+                                            len(m.group(2))) if (
+                                    re.match(r"-?0\d", m.group(1))
+                                    or re.match(r"-?0\d",
+                                                m.group(2))) else 0
+                                rng = range(a, b + (1 if b >= a else -1),
+                                            step if b >= a else -step)
+                                alts = [
+                                    ("-" if v < 0 else "")
+                                    + str(abs(v)).zfill(
+                                        width - (1 if v < 0 else 0))
+                                    if width else str(v) for v in rng]
+                            else:
+                                m = re.fullmatch(
+                                    r"([A-Za-z])\.\.([A-Za-z])"
+                                    r"(?:\.\.(-?\d+))?", content)
+                                if m:
+                                    a, b = ord(m.group(1)), ord(m.group(2))
+                                    step = abs(int(m.group(3))) \
+                                        if m.group(3) else 1
+                                    step = step or 1
+                                    rng = range(
+                                        a, b + (1 if b >= a else -1),
+                                        step if b >= a else -step)
+                                    alts = [chr(v) for v in rng]
+                        if alts is not None:
+                            found = (i, j, alts)
+                            break
+                    i += 1
+                if found is None:
+                    return seg
+                i, j, alts = found
+                if len(alts) > 1024:
+                    return None
+                # 词边界（引号感知）：brace 只展开所在词，
+                # 前后缀只拼到每个替代词上，不复制整段。
+                ws = 0
+                in_s = in_d = False
+                k = 0
+                while k < i:
+                    c = seg[k]
+                    if c == "\\" and not in_s:
+                        k += 2
+                        continue
+                    if c == "'" and not in_d:
+                        in_s = not in_s
+                    elif c == '"' and not in_s:
+                        in_d = not in_d
+                    elif c in " \t" and not in_s and not in_d:
+                        ws = k + 1
+                    k += 1
+                we = len(seg)
+                in_s = in_d = False
+                k = j + 1
+                while k < len(seg):
+                    c = seg[k]
+                    if c == "\\" and not in_s:
+                        k += 2
+                        continue
+                    if c == "'" and not in_d:
+                        in_s = not in_s
+                    elif c == '"' and not in_s:
+                        in_d = not in_d
+                    elif c in " \t" and not in_s and not in_d:
+                        we = k
+                        break
+                    k += 1
+                pre, post = seg[ws:i], seg[j + 1:we]
+                seg = seg[:ws] + " ".join(
+                    pre + a + post for a in alts) + seg[we:]
+            return None
+
+        def configure_segments(text: str,
+                               expand_brace: bool = True) -> list[tuple[str, bool]]:
             logical, buf = [], ""
             for ln in text.splitlines():
                 s_ = ln.strip()
@@ -684,7 +865,20 @@ def main() -> int:
             for cmd in logical:
                 for seg in split_commands(strip_comment(cmd)):
                     seg = seg.strip()
-                    if not seg or seg.startswith(
+                    if not seg:
+                        continue
+                    # brace expansion 在命令/参数识别之前展开
+                    # （R23）：{-S.,-Bbuild} 藏 -S/-B、{cmake,
+                    # echo} 藏命令名，未展开判定整段漏检；
+                    # {echo,cmake} 展开后是 echo 命令、照常
+                    # 跳过。展开超上界 fail-closed 交调用方报。
+                    if expand_brace:
+                        expanded = brace_expand(seg)
+                        if expanded is None:
+                            segs.append((seg, True))
+                            continue
+                        seg = expanded
+                    if seg.startswith(
                             ("echo ", "printf ", "throw ", "Write-Host")):
                         continue
                     m = re.search(
@@ -699,7 +893,7 @@ def main() -> int:
                             or "--preset" in args \
                             or "cmake_args" in args \
                             or re.match(r"(\.\.|\.|\$|/|\w)", args):
-                        segs.append(seg)
+                        segs.append((seg, False))
             return segs
 
         # strict 赋值全形态：-D 可带空格、可带 :TYPE，值须恰好 ON
@@ -735,12 +929,29 @@ def main() -> int:
                 probs.append(f"{label} contains custom-toolchain "
                              "opt-in (command-line only, never "
                              "committed)")
-            for seg in configure_segments(text):
+            for seg, brace_unscannable in configure_segments(
+                    text,
+                    expand_brace=not label.endswith(".ps1")):
+                if brace_unscannable:
+                    probs.append(
+                        f"{label} configure brace expansion "
+                        f"unscannable (over expansion cap, "
+                        f"fail-closed): {seg[:90]}")
+                    continue
                 if "esminiRoot" in seg:
                     continue  # 第三方 esmini 子项目，非本仓契约面
                 # 引号归一：shell 引号不改变参数语义，扫描器也不许
                 # 被引号挡住（-D"KUN_STRICT_DEPS=OFF" 与裸写同效）。
                 norm = seg.replace('"', "").replace("'", "")
+                # opt-out/opt-in 名被 brace 切开拼写
+                # （-DKUN_ALLOW_{UNVERIFIED_DEPS,X}=ON）整文
+                # 子串查不到，展开后段内再查（R23）。
+                for _name in ("KUN_ALLOW_UNVERIFIED",
+                              "KUN_ALLOW_CUSTOM_TOOLCHAIN"):
+                    if _name in norm and _name not in text:
+                        probs.append(
+                            f"{label} configure carries {_name} "
+                            f"(brace-split spelling): {seg[:90]}")
                 for pat in unset_arg.findall(norm):
                     # shell 转义 glob（-U KUN_\* 传给 cmake 的是
                     # 字面 KUN_*）：去转义后按 cmake glob 语义
@@ -806,6 +1017,23 @@ def main() -> int:
             body = "\n".join(
                 ln for ln in text.splitlines()
                 if not ln.strip().startswith("#"))
+            # shell 行 brace expansion（R23）：printf '%s\\n'
+            # KUN_STRICT_DEPS={ON,OFF} >> $GITHUB_ENV 运行时
+            # 写两行、末行 OFF，未展开文本查不到。只展开含
+            # KUN_STRICT_DEPS= 的行（YAML flow mapping 的
+            # env: {...} 是冒号口径、不冒充 shell 展开），
+            # 展开行与原文同扫；超上界 fail-closed。
+            for ln in body.splitlines():
+                if "KUN_STRICT_DEPS=" not in ln:
+                    continue
+                expanded = brace_expand(ln)
+                if expanded is None:
+                    probs.append(
+                        f"{label} strict env brace expansion "
+                        "unscannable (over expansion cap, "
+                        "fail-closed)")
+                elif expanded != ln:
+                    body += "\n" + expanded
             for m in re.finditer(r"KUN_STRICT_DEPS\s*:\s*([^\n#,}]+)",
                                  body):
                 val = m.group(1).strip().strip("\"'").strip()
@@ -836,7 +1064,7 @@ def main() -> int:
                     probs.append(f"{label} heredoc-writes strict env to "
                                  f"'{m.group(2).strip()}' "
                                  "(only ON allowed)")
-            return probs
+            return list(dict.fromkeys(probs))
 
         def has_top_level_env_on(text: str) -> bool:
             lines = text.splitlines()
@@ -2220,6 +2448,24 @@ def main() -> int:
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U$pat",
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U $pat",
             'cmake -S . -B b -DKUN_STRICT_DEPS=ON -U"$pat"',
+            # R23 可靠性：shell brace expansion 按运行时
+            # 展开判定（未展开文本整段逃逸、合法形态误报）。
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U{*,OTHER}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{[^k]UN_STRICT_DEPS,OTHER}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{KUN_STRICT_DEPS,OTHER}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-D{KUN_STRICT_DEPS=OFF,X=1}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON {-U*,OTHER}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{KUN_STRICT_DEP{S,T},OTHER}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -{U*,DFOO=1}",
+            "cmake {-S.,-Bbuild}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-DKUN_ALLOW_{UNVERIFIED_DEPS,X}=ON",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-UKUN_STRICT_DEP{S..T}",
             "cmake3 -S . -B b",
             "$CMAKE -S . -B b",
             "${CMAKE} -S . -B b",
@@ -2244,6 +2490,16 @@ def main() -> int:
             "-U[a-z]UN_STRICT_DEPS",
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
             "-Ukun_strict_deps",
+            # R23：合法 brace 展开不误报（同命令多词，
+            # 不是二选一；引号/转义内 brace 不展开）。
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{OTHER_*,FOO}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{[^K]UN_STRICT_DEPS,OTHER}",
+            "cmake -S . -B b {-DKUN_STRICT_DEPS=ON,-DFOO=1}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS={ON,ON}",
+            'cmake -S . -B b -DKUN_STRICT_DEPS=ON -U"{*,OTHER}"',
+            r"cmake -S . -B b -DKUN_STRICT_DEPS=ON -U\{*,OTHER}",
             'cmake -S . -B b "-DKUN_STRICT_DEPS=ON"',
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
             "-DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake",
@@ -2261,7 +2517,11 @@ def main() -> int:
                 '    env:\n      KUN_STRICT_DEPS: "0"\n',
                 'run: printf "KUN_STRICT_DEPS=%s\\n" OFF >> "$GITHUB_ENV"\n',
                 'run: echo "KUN_STRICT_DEPS = OFF" >> "$GITHUB_ENV"\n',
-                'KUN_STRICT_DEPS<<EOF\nOFF\nEOF\n']:
+                'KUN_STRICT_DEPS<<EOF\nOFF\nEOF\n',
+                # R23：brace expansion 写 $GITHUB_ENV 两行、
+                # 末行 OFF，未展开文本查不到。
+                'run: printf "%s\\n" KUN_STRICT_DEPS={ON,OFF} '
+                '>> "$GITHUB_ENV"\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
