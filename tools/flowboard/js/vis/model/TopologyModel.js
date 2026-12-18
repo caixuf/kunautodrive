@@ -35,6 +35,13 @@ import { computeEdgeAxis } from './RoadAxis.js';
  *  差达 72°，斑马线斜切路面。径向出圈语义（而非固定弧长）同时覆盖聚类
  *  中心偏移导致的端点不在圆上的情形（否则锚点可能落在路口圆内部）。 */
 export function walkFromJunction(pts, fromEnd, cx, cz, exitRadius, insideFn) {
+  /* 空/坏折线显式回退路口中心锚点（旧实现 pts[0].x 直接抛错，
+   * 一个坏 edge 炸掉整个拓扑构建）。 */
+  if (!Array.isArray(pts) || pts.length === 0 ||
+      !Number.isFinite(cx) || !Number.isFinite(cz)) {
+    return { x: Number.isFinite(cx) ? cx : 0, z: Number.isFinite(cz) ? cz : 0, ux: 1, uz: 0 };
+  }
+  if (pts.length === 1) return { x: pts[0].x, z: pts[0].z, ux: 1, uz: 0 };
   const n = pts.length;
   const step = fromEnd ? -1 : 1;
   let i = fromEnd ? n - 1 : 0;
@@ -154,7 +161,18 @@ export function buildJunctionPolygon(center, arms, extraHullPts = null) {
 function _build(rn) {
   const { centers, byId } = detectJunctions(rn);
   const edges = Array.isArray(rn.edges) ? rn.edges : [];
-  const edgeMap = new Map(edges.map((e) => [String(e.id), e]));
+  /* 重复 edge id：保留首个并显式告警（旧 Map 构造静默后覆盖前，
+   * arms/axis 查到的 edge 与 detectJunctions 看到的不是同一条）。 */
+  const edgeMap = new Map();
+  for (const e of edges) {
+    if (!e || typeof e !== 'object') continue;
+    const k = String(e.id);
+    if (edgeMap.has(k)) {
+      console.warn('[TopologyModel] duplicate edge id ' + k + '，保留首个');
+      continue;
+    }
+    edgeMap.set(k, e);
+  }
   const laneData = rn.lane_data || null;
 
   // edge 真实路轴缓存（有 lane_data 时走 RoadAxis 单一事实源，消除 OSM 左缘参考线 3~5m 侧偏，并供 RoadView 直接复用免二次计算）
@@ -447,7 +465,11 @@ function _build(rn) {
   let maxCenterRadius = 0;
   for (let i = 0; i < centers.length; i++) {
     const c = centers[i];
-    maxCenterRadius = Math.max(maxCenterRadius, c.radius || 0);
+    /* 预筛半径取 max(radius, clipRadius)：mergedFork 的 clipRadius 可
+     * 大于检测 radius，旧预筛按 radius 提前跳过，clip 环带内的点
+     * nearJunction 误报 false → 树/路灯种进路口。 */
+    c._nearRadius = Math.max(c.radius || 0, c.clipRadius || 0);
+    maxCenterRadius = Math.max(maxCenterRadius, c._nearRadius);
     const key = `${Math.floor(c.x / CENTER_CELL)},${Math.floor(c.z / CENTER_CELL)}`;
     let bucket = centerGrid.get(key);
     if (!bucket) { bucket = []; centerGrid.set(key, bucket); }
@@ -465,7 +487,7 @@ function _build(rn) {
         if (!bucket) continue;
         for (const i of bucket) {
           const c = centers[i];
-          if (Math.hypot(x - c.x, z - c.z) > (c.radius || 0) + margin) continue;
+          if (Math.hypot(x - c.x, z - c.z) > (c._nearRadius || 0) + margin) continue;
           if (centerContains(c, x, z, margin)) return true;
         }
       }
@@ -486,7 +508,7 @@ function _build(rn) {
           if (i === excludeCi) continue;
           const c = centers[i];
           if (level != null && c.level != null && c.level !== level) continue;
-          if (Math.hypot(x - c.x, z - c.z) > (c.radius || 0) + margin) continue;
+          if (Math.hypot(x - c.x, z - c.z) > (c._nearRadius || 0) + margin) continue;
           if (centerContains(c, x, z, margin)) return true;
         }
       }
@@ -502,22 +524,31 @@ function _build(rn) {
   };
 }
 
-let _cachedHash = null;
-let _cachedTopo = null;
+/* 两条目 LRU：主场景与地图预览/展厅交替取拓扑时，旧单条目缓存每次
+ * 全量重建（detectJunctions+全部路口多边形）。键=roadNetworkHash，
+ * 失效口径随 SceneStore 校验戳（注入/合并后 hash 变 → 自动重建）。 */
+const _topoCache = new Map(); // hash -> topo（插入序即 LRU 序）
+const _TOPO_CACHE_MAX = 2;
 
-/** 取 roadNetwork 的拓扑模型（按 roadNetworkHash 单条目缓存）。 */
+/** 取 roadNetwork 的拓扑模型（按 roadNetworkHash 两条目 LRU 缓存）。 */
 export function getTopology(roadNetwork) {
   if (!roadNetwork || !Array.isArray(roadNetwork.edges) || !roadNetwork.edges.length) return null;
   const h = roadNetworkHash(roadNetwork);
-  if (h !== _cachedHash) {
-    _cachedTopo = _build(roadNetwork);
-    _cachedHash = h;
+  const hit = _topoCache.get(h);
+  if (hit) {
+    _topoCache.delete(h);
+    _topoCache.set(h, hit);
+    return hit;
   }
-  return _cachedTopo;
+  const topo = _build(roadNetwork);
+  _topoCache.set(h, topo);
+  while (_topoCache.size > _TOPO_CACHE_MAX) {
+    _topoCache.delete(_topoCache.keys().next().value);
+  }
+  return topo;
 }
 
 /** 测试用：强制失效缓存 */
 export function _invalidateTopologyCache() {
-  _cachedHash = null;
-  _cachedTopo = null;
+  _topoCache.clear();
 }

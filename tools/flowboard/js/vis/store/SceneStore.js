@@ -56,6 +56,11 @@ export class SceneStore {
     // ── 性能档位 ──
     this.perfTier = 'high';         // high / medium / low
 
+    // ── 数据新鲜度（F0-C3 五态，SceneDirector.setFreshness 写入）──
+    // live/demo 才推进导演；stale/disconnected/unknown 冻结最后已知位姿。
+    // 默认 'live' = 无新鲜度信号的页面（展厅/地图预览）保持旧行为。
+    this.freshness = 'live';
+
     // ── 调试 ──
     this.showLabels = true;
     this.paused = false;
@@ -86,32 +91,81 @@ export function createSceneStore() {
 }
 
 /** 计算 road_network 的 hash，用于 diff 检测。
- *  mj/ld 标志位：MapData 注入 map_junctions/lane_data 时改变 hash，
- *  恰好触发一次 view 重建（数据到达帧）。
- *  WeakMap 缓存：OSM 大地图合成 rn（SceneDirector md.synthRN，引用稳定）
- *  含数百 edge 数千节点，每帧 JSON.stringify 是 MB/s 级 GC 垃圾；
- *  调用方约定 hash 后不再就地 mutate（注入都在 hash 前完成），可安全缓存。 */
-const _rnHashCache = new WeakMap();
+ *  缓存失效口径（V-C7 明确化，旧 WeakMap 只按对象引用缓存，注入/合并后
+ *  hash 不变 → 世界不重建的假活）：
+ *   - 校验戳：edges 数组引用/长度、首末 edge 引用、buildings 引用/长度、
+ *     map_junctions / lane_data 引用与规模、world_gen 引用。任一变化重算。
+ *     Director 每帧注入 buildings/map_junctions/lane_data、MapData 段合并
+ *     push 新 edge，都会命中校验戳变化。
+ *   - 仍不覆盖：同一 edge 对象内部 nodes 就地改写（首末引用不变）。这类
+ *     改写方必须调 invalidateRoadNetworkHash(rn) 显式失效（MapData 段合并
+ *     改已有 edge 时经 _data.version 换 synthRN 对象，见 SceneDirector）。
+ *  hash 内容含影响世界编译的字段：edge 几何/类型/车道/oneway/tunnel/
+ *  bridge/detail、buildings 规模与质心指纹、junctions/lane_data 规模。 */
+const _rnHashCache = new WeakMap(); // rn -> {hash, stamp}
+function _rnStamp(rn) {
+  const edges = Array.isArray(rn.edges) ? rn.edges : [];
+  const buildings = Array.isArray(rn.buildings) ? rn.buildings : null;
+  return {
+    edgesRef: rn.edges, edgesLen: edges.length,
+    firstEdge: edges.length ? edges[0] : null,
+    lastEdge: edges.length ? edges[edges.length - 1] : null,
+    buildingsRef: rn.buildings || null,
+    buildingsLen: buildings ? buildings.length : -1,
+    mjRef: rn.map_junctions || null,
+    mjLen: Array.isArray(rn.map_junctions) ? rn.map_junctions.length : -1,
+    ldRef: rn.lane_data || null,
+    ldLen: (rn.lane_data && typeof rn.lane_data === 'object')
+      ? Object.keys(rn.lane_data).length : -1,
+    wgRef: rn.world_gen || null,
+  };
+}
+function _stampEqual(a, b) {
+  return a.edgesRef === b.edgesRef && a.edgesLen === b.edgesLen &&
+    a.firstEdge === b.firstEdge && a.lastEdge === b.lastEdge &&
+    a.buildingsRef === b.buildingsRef && a.buildingsLen === b.buildingsLen &&
+    a.mjRef === b.mjRef && a.mjLen === b.mjLen &&
+    a.ldRef === b.ldRef && a.ldLen === b.ldLen && a.wgRef === b.wgRef;
+}
 export function roadNetworkHash(rn) {
-  if (!rn || !rn.edges) return '';
+  if (!rn || !Array.isArray(rn.edges)) return '';
+  const stamp = _rnStamp(rn);
   const cached = _rnHashCache.get(rn);
-  if (cached !== undefined) return cached;
+  if (cached && _stampEqual(cached.stamp, stamp)) return cached.hash;
+  const buildings = Array.isArray(rn.buildings) ? rn.buildings : [];
+  /* buildings 指纹：数量 + 质心量化求和（同数量换一批楼也能区分，
+   * 不必 stringify 数万栋楼）。非有限坐标跳过计数。 */
+  let bSumX = 0, bSumY = 0, bFinite = 0;
+  for (const b of buildings) {
+    const bx = b && Number(b.x), by = b && Number(b.y);
+    if (Number.isFinite(bx) && Number.isFinite(by)) {
+      bSumX += Math.round(bx * 10); bSumY += Math.round(by * 10); bFinite++;
+    }
+  }
   const h = JSON.stringify({
-    e: rn.edges.map(e => ({
+    e: rn.edges.map(e => (e && typeof e === 'object') ? ({
       id: e.id ?? 0,
       name: e.name ?? '',
       type: e.type ?? '',
       lanes: e.lanes ?? 0,
       lane_width: e.lane_width ?? 0,
       length: e.length ?? e.length_m ?? 0,
-      one_way: e.one_way ?? false,
+      one_way: e.one_way ?? e.oneway ?? false,
+      tunnel: !!e.tunnel, bridge: !!e.bridge, detail: e.detail ?? '',
       nodes: e.nodes ?? [],
-    })),
-    mj: rn.map_junctions ? 1 : 0,
-    ld: rn.lane_data ? 1 : 0,
+    }) : null),
+    b: [buildings.length, bFinite, bSumX, bSumY],
+    mj: stamp.mjLen,
+    ld: stamp.ldLen,
+    wg: rn.world_gen ? 1 : 0,
   });
-  _rnHashCache.set(rn, h);
+  _rnHashCache.set(rn, { hash: h, stamp });
   return h;
+}
+
+/** 显式失效某 roadNetwork 的 hash 缓存（就地改写 edge 内部几何后调用）。 */
+export function invalidateRoadNetworkHash(rn) {
+  if (rn && typeof rn === 'object') _rnHashCache.delete(rn);
 }
 
 /**
@@ -122,14 +176,20 @@ export function roadNetworkHash(rn) {
  * 1~3 次 → 60fps 下显著 GC 压力。重建后旧 roadGroup 被 GC，缓存条目自动
  * 回收，无需手动失效。
  */
-const _centerCache = new WeakMap();
+const _centerCache = new WeakMap(); // roadGroup -> {center, childCount, firstChild, lastChild}
 const _centerBox = new THREE.Box3();
 export function getCenter(roadGroup) {
   if (!roadGroup || !roadGroup.children || roadGroup.children.length === 0) {
     return { x: 0, z: 0 };
   }
+  /* 校验戳：子节点增删/首末替换后重算（旧缓存只按 group 引用，
+   * 同 group 内重建路面后中心点停在旧值、相机锚点漂移）。 */
   const cached = _centerCache.get(roadGroup);
-  if (cached) return cached;
+  if (cached && cached.childCount === roadGroup.children.length &&
+      cached.firstChild === roadGroup.children[0] &&
+      cached.lastChild === roadGroup.children[roadGroup.children.length - 1]) {
+    return cached.center;
+  }
   _centerBox.setFromObject(roadGroup);
   if (!isFinite(_centerBox.min.x) || !isFinite(_centerBox.max.x)) {
     return { x: 0, z: 0 };
@@ -138,6 +198,11 @@ export function getCenter(roadGroup) {
     x: (_centerBox.min.x + _centerBox.max.x) / 2,
     z: (_centerBox.min.z + _centerBox.max.z) / 2
   };
-  _centerCache.set(roadGroup, center);
+  _centerCache.set(roadGroup, {
+    center,
+    childCount: roadGroup.children.length,
+    firstChild: roadGroup.children[0],
+    lastChild: roadGroup.children[roadGroup.children.length - 1],
+  });
   return center;
 }

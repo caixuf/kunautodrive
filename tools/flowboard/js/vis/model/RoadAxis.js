@@ -45,9 +45,17 @@ const _warnedRoadIds = new Set();
  */
 export function sampleCleanPolyline(nodes, sampleCount) {
   if (!Array.isArray(nodes) || nodes.length < 2) return [];
-  const raw = nodes.map((n) => (Array.isArray(n)
-    ? [Number(n[0]) || 0, Number(n[1]) || 0, Number(n[2]) || 0]
-    : [Number(n.x) || 0, Number(n.y) || 0, Number(n.z) || 0]));
+  /* 非有限节点整点丢弃（旧 Number||0 把坏点挪到原点，spine 被拉出
+   * 千米级尖刺）；剩 <2 点返回空，调用方按 ok:false 显式处理。 */
+  const raw = [];
+  for (const n of nodes) {
+    const x = Array.isArray(n) ? Number(n[0]) : Number(n && n.x);
+    const y = Array.isArray(n) ? Number(n[1]) : Number(n && n.y);
+    const z = Array.isArray(n) ? Number(n[2]) : Number(n && n.z);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    raw.push([x, y, Number.isFinite(z) ? z : 0]);
+  }
+  if (raw.length < 2) return [];
 
   // 剔除 <0.25m 的近重合控制点（保留首尾），防止零弦长导数爆炸
   const clean = [raw[0]];
@@ -340,16 +348,21 @@ export function computeRoadAxis(road) {
     return { ok: false, fromLanes: false, spine: [], cum: [], halfWidth: 0, centerOffset: 0, leftEdge: [], rightEdge: [] };
   }
 
-  const laneWidth = Number(road.lane_width) || LANE_WIDTH_DEFAULT;
+  const laneWidthRaw = Number(road.lane_width);
+  const laneWidth = (Number.isFinite(laneWidthRaw) && laneWidthRaw > 0 && laneWidthRaw <= 10)
+    ? laneWidthRaw : LANE_WIDTH_DEFAULT;
   /* 注意：laneCount 必须区分「空数组（无车道数据）」与「有车道」。computeEdgeAxis
    * 对无 lane_data 的 edge 传 lanes=[]，若用 Array.isArray(road.lanes)?len:... 会
    * 得到 0 → fallbackHw=0 → 家具按 halfWidth=0 落位直接压在路面上（实测 straight_
    * road S 弯 277/277 压路）。空数组按"未知车道数"处理，用 lanes_count 兜底。 */
-  const laneCount = (Array.isArray(road.lanes) && road.lanes.length)
+  /* laneCount 钳制 [1,12]：坏数据 lanes=1e6 时虚拟车道合成会生成
+   * 百万条 centerline 卡死编译（数值稳定/资源界）。 */
+  const laneCountRaw = (Array.isArray(road.lanes) && road.lanes.length)
     ? road.lanes.length
     : (typeof road.lanes === 'number' && road.lanes > 0
       ? road.lanes
       : (Number(road.lanes_count) || 2));
+  const laneCount = Math.max(1, Math.min(12, Math.floor(laneCountRaw) || 2));
   const fallbackHw = laneCount * laneWidth / 2;
 
   /* 阶段2 竖向分层（安全消费，零回归）：若 road 携带逐路 elevation / level

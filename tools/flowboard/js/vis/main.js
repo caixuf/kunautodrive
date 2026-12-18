@@ -327,7 +327,13 @@ function _startRenderLoop() {
       // 架构升级：tickAnimation 内部走 Layer 树递归 update ——
       // agent 层 (vehicle) + infra 层 (trafficLight, etcGate) 都由它驱动，
       // 不再单独调 _director.getVehicleView().update(store, now)。
-      _director.tickAnimation(now);
+      /* F0-C3 新鲜度五态（app.js 写 body[data-freshness]）：stale/
+       * disconnected/unknown 时导演冻结位姿不假活推进；属性缺失
+       * （展厅/地图预览无新鲜度信号）传 undefined 保持默认 live。 */
+      _director.tickAnimation(now,
+        (typeof document !== 'undefined' && document.body)
+          ? (document.body.getAttribute('data-freshness') || undefined)
+          : undefined);
 
       // 太阳阴影相机跟随 ego（仅当开启阴影时）
       if (_renderer && _renderer.shadowMap && _renderer.shadowMap.enabled) {

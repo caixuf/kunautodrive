@@ -44,11 +44,54 @@ export const _cfg = {
   lambdaHeading: 8.0,
 };
 
+/* lambda 合法域 [0.01, 240]：0/负数让平滑永不收敛，Infinity/NaN 让 alpha
+ * 变 NaN 毒化 smooth*（且比较恒 false 无法自愈）。非法值显式拒绝并返回
+ * false，不静默吞、不改现值。240 ≈ 4×60fps 帧率，alpha 已≈1（直通）。 */
+const _LAMBDA_MIN = 0.01, _LAMBDA_MAX = 240;
+function _validLambda(v) { return typeof v === 'number' && isFinite(v) && v >= _LAMBDA_MIN && v <= _LAMBDA_MAX; }
 export function setDeadReckonConfig(p) {
-  if (!p || typeof p !== 'object') return;
-  if (typeof p.lambdaPos === 'number' && p.lambdaPos > 0)      _cfg.lambdaPos = p.lambdaPos;
-  if (typeof p.lambdaHeading === 'number' && p.lambdaHeading > 0) _cfg.lambdaHeading = p.lambdaHeading;
+  if (!p || typeof p !== 'object') return false;
+  let ok = true;
+  if (p.lambdaPos !== undefined) {
+    if (_validLambda(p.lambdaPos)) _cfg.lambdaPos = p.lambdaPos; else ok = false;
+  }
+  if (p.lambdaHeading !== undefined) {
+    if (_validLambda(p.lambdaHeading)) _cfg.lambdaHeading = p.lambdaHeading; else ok = false;
+  }
+  return ok;
 }
+
+/* 外推误差界：elapsed 钳制上限（秒）。目标位置距真值锚点 ≤ |v|×此值，
+ * 数据停更后目标不再前进（见 _advanceState）；stale 冻结见下。 */
+export const MAX_EXTRAPOLATION_SEC = 0.25;
+
+/* ── 新鲜度冻结（V-C7：stale 态导演不假活推进）────────────────────
+ * F0-C3 判读 stale/disconnected/unknown 时 SceneDirector 置冻结：
+ * tick 不再外推/平滑位置与朝向（画面停在最后已知位姿），smoothSpeed
+ * 指数衰减到 0——旧行为速度恒显最后真值（如陈旧帧 -1.96m/s 一直挂着）、
+ * 位姿还向 250ms 外推目标 creep 数秒，看着像还在动。解冻（live/demo）
+ * 时清帧时钟，首帧 dt 不跳变；新真值由下一帧 update 刷新锚点。 */
+let _frozen = false;
+export function setDeadReckonFrozen(frozen) {
+  const next = frozen === true;
+  if (next === _frozen) return _frozen;
+  _frozen = next;
+  _dr.lastFrameTime = 0;
+  _entLastFrame = 0;
+  return _frozen;
+}
+export function isDeadReckonFrozen() { return _frozen; }
+function _finite(v) { return typeof v === 'number' && isFinite(v); }
+/* 最短弧角差归一到 [-π, π]（不用裸 atan2，坐标门禁）。 */
+function _wrapAngle(a) {
+  let r = a % (2 * Math.PI);
+  if (r > Math.PI) r -= 2 * Math.PI;
+  if (r < -Math.PI) r += 2 * Math.PI;
+  return r;
+}
+/* 非有限真值拒绝计数（显式失败面：调用方可查，不静默毒化状态）。 */
+let _rejectedSamples = 0;
+export function getDeadReckonRejectedCount() { return _rejectedSamples; }
 
 export function getDeadReckonConfig() {
   return { lambdaPos: _cfg.lambdaPos, lambdaHeading: _cfg.lambdaHeading };
@@ -64,16 +107,20 @@ export function getDeadReckonConfig() {
 // 不再影响时间轴，只要内容带的 t_us 均匀，外推就均匀。
 // offset 缓慢上漂（~6ms/s 上限）防时钟漂移让 min 卡死；跳变 >1s 视为
 // 仿真重启，直接重置。
-var _simClock = { offset: null };
+var _simClock = { offset: null, lastSyncWall: 0 };
 
 function _syncSimClock(dataTs, wallNow) {
   var cand = wallNow - dataTs;
+  /* 上漂速率按墙钟限幅 6ms/s：旧式每调用 +min(差,50ms)*0.1 与调用频率
+   * 成正比，60Hz 喂入时可达 300ms/s，offset 被交付延迟拖走、外推轴漂移。 */
+  var wallDt = _simClock.lastSyncWall > 0 ? Math.max(0, wallNow - _simClock.lastSyncWall) : 0;
+  _simClock.lastSyncWall = wallNow;
   if (_simClock.offset === null || Math.abs(cand - _simClock.offset) > 1.0) {
     _simClock.offset = cand;
   } else if (cand < _simClock.offset) {
     _simClock.offset = cand;
   } else {
-    _simClock.offset += Math.min(cand - _simClock.offset, 0.05) * 0.1;
+    _simClock.offset += Math.min(cand - _simClock.offset, 0.006 * wallDt);
   }
 }
 
@@ -130,6 +177,8 @@ export function initDeadReckon() {
   _dr.lastTime = 0;
   _dr.dataTime = null;
   _simClock.offset = null;
+  _simClock.lastSyncWall = 0;
+  _frozen = false;
   _dr.targetX = 0;
   _dr.targetZ = 0;
   _dr.targetHeading = 0;
@@ -166,6 +215,12 @@ export function initDeadReckon() {
  *                         时间轴切到数据时钟，SSE 交付抖动不再影响平滑
  */
 export function updateDeadReckon(x, z, speed, heading, vx, vy, yawRate, dataTs) {
+  /* 非有限真值整帧拒绝、保留最后已知锚点：NaN 一旦写入 last/smooth 状态，
+   * 后续去重比较恒 false，状态永久毒化且无自愈路径。 */
+  if (!_finite(x) || !_finite(z) || !_finite(speed) || !_finite(heading)) {
+    _rejectedSamples++;
+    return false;
+  }
   var now = performance.now() / 1000;
   var hasTs = (typeof dataTs === 'number' && isFinite(dataTs) && dataTs > 0);
   if (hasTs) _syncSimClock(dataTs, now);
@@ -205,6 +260,7 @@ export function updateDeadReckon(x, z, speed, heading, vx, vy, yawRate, dataTs) 
       _dr.init = true;
     }
   }
+  return true;
 }
 
 /**
@@ -220,6 +276,16 @@ export function updateDeadReckon(x, z, speed, heading, vx, vy, yawRate, dataTs) 
 export function tickDeadReckon() {
   if (!_dr.init) return;
   var now = performance.now() / 1000;
+  if (_frozen) {
+    /* 冻结：位姿不动，显示速度衰减到 0（不假活）。帧时钟照常推进，
+     * 解冻首帧 dt 正常。 */
+    if (_dr.lastFrameTime === 0) _dr.lastFrameTime = now;
+    var fdt = Math.min(0.1, Math.max(0, now - _dr.lastFrameTime));
+    _dr.lastFrameTime = now;
+    _dr.smoothSpeed *= Math.exp(-_cfg.lambdaPos * fdt);
+    if (Math.abs(_dr.smoothSpeed) < 1e-4) _dr.smoothSpeed = 0;
+    return;
+  }
   if (_dr.lastFrameTime === 0) _dr.lastFrameTime = now;
   // Clamp dt: 后台切走 10s 回来不能让车一下窜出 100m。
   var dt = now - _dr.lastFrameTime;
@@ -273,13 +339,18 @@ function _newState(x, y, speed, heading, now, vx, vy, dataTs) {
  * 不刷新 lastTime，避免外推时钟被重置）。
  */
 export function updateEntityDeadReckon(id, x, y, speed, heading, vx, vy, dataTs) {
+  if (id === null || id === undefined || !_finite(x) || !_finite(y) ||
+      !_finite(speed) || !_finite(heading)) {
+    _rejectedSamples++;
+    return false;
+  }
   var now = performance.now() / 1000;
   var hasTs = (typeof dataTs === 'number' && isFinite(dataTs) && dataTs > 0);
   if (hasTs) _syncSimClock(dataTs, now);
   var s = _entities.get(id);
   if (!s) {
     _entities.set(id, _newState(x, y, speed, heading, now, vx, vy, dataTs));
-    return;
+    return true;
   }
   var hasVel = (typeof vx === 'number' && isFinite(vx) &&
                 typeof vy === 'number' && isFinite(vy));
@@ -288,6 +359,9 @@ export function updateEntityDeadReckon(id, x, y, speed, heading, vx, vy, dataTs)
     Math.abs(x - s.lastX) > 0.01 ||
     Math.abs(y - s.lastZ) > 0.01 ||
     Math.abs(speed - s.lastSpeed) > 0.1 ||
+    /* 原地转向（位置/速度不变、heading 变）旧去重会整帧吞掉，朝向永远
+     * 停在旧值；与 ego 同阈值纳入变化检测（最短弧差，防 ±π 跳变误判）。 */
+    Math.abs(_wrapAngle(heading - s.lastHeading)) > 0.002 ||
     (hasVel && (Math.abs(vx - s.lastVx) > 0.1 || Math.abs(vy - s.lastVy) > 0.1))
   ) {
     s.lastX = x;
@@ -299,6 +373,7 @@ export function updateEntityDeadReckon(id, x, y, speed, heading, vx, vy, dataTs)
     s.lastTime = now;
     s.dataTime = hasTs ? dataTs : null;
   }
+  return true;
 }
 
 /**
@@ -308,6 +383,17 @@ export function updateEntityDeadReckon(id, x, y, speed, heading, vx, vy, dataTs)
 export function tickEntityDeadReckon(nowSec) {
   if (_entities.size === 0) return;
   var now = nowSec != null ? nowSec : performance.now() / 1000;
+  if (_frozen) {
+    if (_entLastFrame === 0) _entLastFrame = now;
+    var fdt = Math.min(0.1, Math.max(0, now - _entLastFrame));
+    _entLastFrame = now;
+    var decay = Math.exp(-_cfg.lambdaPos * fdt);
+    _entities.forEach(function(s) {
+      s.smoothSpeed *= decay;
+      if (Math.abs(s.smoothSpeed) < 1e-4) s.smoothSpeed = 0;
+    });
+    return;
+  }
   if (_entLastFrame === 0) _entLastFrame = now;
   var dt = now - _entLastFrame;
   if (dt > 0.1) dt = 0.1;
@@ -334,7 +420,7 @@ function _advanceState(s, dt, now) {
     } else {
       elapsed = now - s.lastTime;
     }
-    if (elapsed > 0.25) elapsed = 0.25; // cap staleness to 250ms to prevent overshoot & snap-back
+    if (elapsed > MAX_EXTRAPOLATION_SEC) elapsed = MAX_EXTRAPOLATION_SEC; // 误差界：目标距锚点 ≤ |v|·0.25s
     // 位置外推与 heading 外推必须**同构**（否则位置与朝向解耦 → 车身侧滑）。
     // 旧实现：位置用 lastVx/lastVy 沿**切线直线**外推，heading 用 lastYawRate
     // 做**旋转**外推。急弯/掉头（高 yaw_rate）时两块 SSE 包之间（~200ms）中心
@@ -428,9 +514,15 @@ export function getEntitySmooth(id) {
  * SceneDirector.update 构建 store.entities 后调一次，防止 Map 无限增长。
  */
 export function pruneEntities(aliveIds) {
+  /* 接受 Set / 数组 / 可迭代；null/undefined 视为「无存活信息」不误删
+   * （旧实现直接 .has 抛错，director update 整帧中断）。 */
+  if (aliveIds === null || aliveIds === undefined) return 0;
+  var alive = (typeof aliveIds.has === 'function') ? aliveIds : new Set(aliveIds);
+  var removed = 0;
   _entities.forEach(function(_, id) {
-    if (!aliveIds.has(id)) _entities.delete(id);
+    if (!alive.has(id)) { _entities.delete(id); removed++; }
   });
+  return removed;
 }
 
 /** resetEntities — 清空所有实体状态（切场景 / HMR 时调）。 */

@@ -15,6 +15,8 @@ const ALIAS = { osm_city_map: 'osm_test' };
 
 let _loadedMapId = null;   // 已成功加载的 map id
 let _inflight = false;     // 有 fetch 进行中
+let _fetchToken = 0;       // 请求代次：切场景/setMapData 后旧响应不许覆盖新数据
+let _inflightId = null;    // 进行中请求的目标 map id
 /* 拉取失败冷却（替代旧版永久 _failed）：失败后冷却期内不再重试（防 404 刷请求），
  * 冷却过后自动重试——服务器短暂不可用 / CWD 未就绪等瞬时故障可自行恢复，
  * 不再永久回退到"无 lanes → 路居中左缘 → 全图左偏"。 */
@@ -41,7 +43,9 @@ export function isInternalRoad(road) {
 export function selectBuildingsForPreview(buildings, roads) {
   if (!Array.isArray(buildings) || !buildings.length) return buildings || [];
   if (!Array.isArray(roads) || !roads.length) return buildings;
-  const cell = 100;
+  /* 网格边长 = 走廊半径：near 查 3×3 邻格即可覆盖 800m。旧 cell=100
+   * 只查 ±1 格，实际走廊只有 ~100-200m，200-800m 的建筑被误丢。 */
+  const cell = BUILDING_CORRIDOR_M;
   const grid = new Map();
   const cellKey = (x, y) => `${Math.floor(x / cell)},${Math.floor(y / cell)}`;
   const addSeg = (x0, y0, x1, y1) => {
@@ -61,8 +65,11 @@ export function selectBuildingsForPreview(buildings, roads) {
     const pts = (road && (road.centerline || road.nodes)) || [];
     for (let i = 1; i < pts.length; i++) {
       const a = pts[i - 1], b = pts[i];
-      if (Array.isArray(a) && Array.isArray(b)) {
-        addSeg(Number(a[0]) || 0, Number(a[1]) || 0, Number(b[0]) || 0, Number(b[1]) || 0);
+      if (Array.isArray(a) && Array.isArray(b) &&
+          Number.isFinite(Number(a[0])) && Number.isFinite(Number(a[1])) &&
+          Number.isFinite(Number(b[0])) && Number.isFinite(Number(b[1])) &&
+          a[0] !== null && a[1] !== null && b[0] !== null && b[1] !== null) {
+        addSeg(Number(a[0]), Number(a[1]), Number(b[0]), Number(b[1]));
       }
     }
   }
@@ -85,13 +92,22 @@ export function selectBuildingsForPreview(buildings, roads) {
     return best < BUILDING_CORRIDOR_M;
   };
   return buildings.filter((b) => {
+    if (!b || typeof b !== 'object') return false;
     const fp = Array.isArray(b.footprint) ? b.footprint : null;
     let bx, by;
     if (fp && fp.length) {
-      bx = fp.reduce((s, p) => s + (Number(p[0]) || 0), 0) / fp.length;
-      by = fp.reduce((s, p) => s + (Number(p[1]) || 0), 0) / fp.length;
+      let sx = 0, sy = 0, n = 0;
+      for (const p of fp) {
+        if (Array.isArray(p) && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])) &&
+            p[0] !== null && p[1] !== null) {
+          sx += Number(p[0]); sy += Number(p[1]); n++;
+        }
+      }
+      if (!n) return false; // 质心无有限坐标：丢弃，不按 (0,0) 误判走廊
+      bx = sx / n; by = sy / n;
     } else {
-      bx = Number(b.x) || 0; by = Number(b.y) || 0;
+      bx = Number(b.x); by = Number(b.y);
+      if (!Number.isFinite(bx) || !Number.isFinite(by) || b.x === null || b.y === null) return false;
     }
     return near(bx, by);
   });
@@ -158,7 +174,7 @@ function buildIndex(map, routes) {
   const rn = (map && map.road_network) || map || {};
   const roads = selectRoadsForPreview(Array.isArray(rn.roads) ? rn.roads : [],
     Array.isArray(routes?.routes) ? routes.routes[0] : null);
-  const laneData = {};
+  const laneData = Object.create(null); // road id='__proto__' 不污染原型
   const edges = [];
   for (let i = 0; i < roads.length; i++) {
     const r = roads[i];
@@ -176,9 +192,17 @@ function buildIndex(map, routes) {
     /* edge schema 对齐 scene_pub.cpp build_road_network_json（FrameValidator
      * 必填：id/name/type/lanes/lane_width/nodes/oneway + length）；
      * name 用字符串 road id —— lane_data 键控依赖它（RoadAxis.computeEdgeAxis）。 */
+    const nodes = [];
+    for (const p of cl) {
+      if (Array.isArray(p) && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])) &&
+          p[0] !== null && p[1] !== null) {
+        nodes.push([Number(p[0]), Number(p[1]), Number.isFinite(Number(p[2])) && p[2] !== null ? Number(p[2]) : 0]);
+      }
+    }
+    if (nodes.length < 2) continue; // 全坏坐标的 road 不生成 (0,0) 假边
     let length = 0;
-    for (let k = 0; k < cl.length - 1; k++) {
-      length += Math.hypot((cl[k + 1][0] || 0) - (cl[k][0] || 0), (cl[k + 1][1] || 0) - (cl[k][1] || 0));
+    for (let k = 0; k < nodes.length - 1; k++) {
+      length += Math.hypot(nodes[k + 1][0] - nodes[k][0], nodes[k + 1][1] - nodes[k][1]);
     }
     edges.push({
       id: i,
@@ -190,7 +214,7 @@ function buildIndex(map, routes) {
       length_m: Number(r.length_m) || length,
       oneway: !!r.oneway,
       speed_limit: r.speed_limit,
-      nodes: cl.map((p) => [p[0] || 0, p[1] || 0, p[2] || 0]),
+      nodes,
       tunnel: r.tunnel != null && r.tunnel !== false,    // elevation_patch 补的 OSM tunnel 标记
       bridge: r.bridge != null && r.bridge !== false,    // elevation_patch 补的 OSM bridge 标记
       detail: r.detail || 'high',  // LOD 分级（corridor_map.py 生成，缺省高细节零回归）
@@ -199,7 +223,7 @@ function buildIndex(map, routes) {
   const junctions = Array.isArray(rn.junctions) ? rn.junctions : [];
   const buildings = selectBuildingsForPreview(
     Array.isArray(rn.buildings) ? rn.buildings : [], roads);
-  return { junctions, laneData, edges, buildings };
+  return { junctions, laneData, edges, buildings, version: 1 };
 }
 
 /** 取当前场景的权威地图数据：已加载 → {junctions, laneData}；
@@ -211,8 +235,12 @@ export function mapDataForScenario(scenarioName) {
   // 冷却期内不重试（防 404 刷请求）；冷却过后自动重试，瞬时故障自恢复。
   if (_failedAt.has(id) && Date.now() - _failedAt.get(id) < RETRY_COOLDOWN_MS) return null;
   if (_loadedMapId === id && _data) return _data;
-  if (_inflight) return null;
+  if (_inflight && _inflightId === id) return null;
+  /* 切到新场景时不排队等旧请求：代次+1 使旧响应作废，立即发新请求
+   * （旧实现全局 _inflight 串行化，旧地图回来还会短暂冒充当前场景）。 */
+  const token = ++_fetchToken;
   _inflight = true;
+  _inflightId = id;
   fetch('/api/map/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -220,6 +248,7 @@ export function mapDataForScenario(scenarioName) {
   })
     .then((r) => (r.ok ? r.json() : null))
     .then((res) => {
+      if (token !== _fetchToken) return; // 已被更新的请求取代
       if (res && res.ok && res.map) {
         _data = buildIndex(res.map, res.routes);
         _loadedMapId = id;
@@ -228,13 +257,18 @@ export function mapDataForScenario(scenarioName) {
         _failedAt.set(id, Date.now());
       }
     })
-    .catch(() => { _failedAt.set(id, Date.now()); })
-    .finally(() => { _inflight = false; });
+    .catch(() => { if (token === _fetchToken) _failedAt.set(id, Date.now()); })
+    .finally(() => {
+      if (token === _fetchToken) { _inflight = false; _inflightId = null; }
+    });
   return null;
 }
 
 /** 测试/预览直连：已有 map 对象时免 fetch 注入（mapPreview 用）。 */
 export function setMapData(mapId, map) {
+  _fetchToken++; // 在途 fetch 响应作废，不许覆盖直连注入
+  _inflight = false;
+  _inflightId = null;
   _data = buildIndex(map);
   _loadedMapId = mapId;
 }
@@ -247,12 +281,12 @@ export function setMapData(mapId, map) {
  * 故当前规模下走廊即最优加载单元——此能力为规模化预埋。
  */
 
-let _segIndex = null;        // {n_segments, segment_len_m, segments:[{index,road_ids,size}]}
-let _loadedSegs = new Set(); // 已加载段号
+let _segIndex = null;        // {mapId, index} 段索引按 map 键控（旧实现跨 map 复用）
+let _loadedSegs = new Set(); // 已加载段键 `${mapId}:${idx}`
 
 /** 拉取并缓存段索引（index.json，segment=-1）。失败返回 null（走走廊兜底）。 */
 export function fetchSegmentIndex(mapId) {
-  if (_segIndex) return Promise.resolve(_segIndex);
+  if (_segIndex && _segIndex.mapId === mapId) return Promise.resolve(_segIndex.index);
   return fetch('/api/map/segment', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -261,8 +295,8 @@ export function fetchSegmentIndex(mapId) {
     .then((r) => (r.ok ? r.json() : null))
     .then((res) => {
       if (res && res.ok && res.map && res.map.n_segments) {
-        _segIndex = res.map;
-        return _segIndex;
+        _segIndex = { mapId, index: res.map };
+        return res.map;
       }
       return null;
     })
@@ -272,8 +306,9 @@ export function fetchSegmentIndex(mapId) {
 /** 加载单个段，把 roads 合并进 _data.edges/laneData。
  *  返回 Promise<bool>：true=成功合并；false=段不存在或失败（忽略，走走廊兜底）。 */
 export function loadSegment(mapId, idx) {
-  if (!_data || _loadedSegs.has(idx)) return Promise.resolve(false);
-  _loadedSegs.add(idx);
+  const segKey = mapId + ':' + idx;
+  if (!_data || _loadedMapId !== mapId || _loadedSegs.has(segKey)) return Promise.resolve(false);
+  _loadedSegs.add(segKey);
   return fetch('/api/map/segment', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -282,13 +317,14 @@ export function loadSegment(mapId, idx) {
     .then((r) => (r.ok ? r.json() : null))
     .then((res) => {
       if (res && res.ok && res.map && Array.isArray(res.map.roads)) {
+        if (_loadedMapId !== mapId) { _loadedSegs.delete(segKey); return false; } // 期间切图：不合并进新图
         mergeSegmentRoads(res.map.roads);
         return true;
       }
-      _loadedSegs.delete(idx);   // 失败可重试
+      _loadedSegs.delete(segKey);   // 失败可重试
       return false;
     })
-    .catch(() => { _loadedSegs.delete(idx); return false; });
+    .catch(() => { _loadedSegs.delete(segKey); return false; });
 }
 
 /** 把一段 roads 转成 edges + laneData 并合并进 _data（复用 buildIndex 的 edge 派生）。
@@ -296,6 +332,9 @@ export function loadSegment(mapId, idx) {
  *  每帧读 _data 检测 edges 变化 → roadNetworkHash 变化 → RoadView 重建。 */
 function mergeSegmentRoads(roads) {
   if (!_data) return;
+  /* version+1：已有 edge 就地 Object.assign 时 roadNetworkHash 校验戳
+   * 看不见，Director 靠 version 换 synthRN 对象触发重算/重建。 */
+  _data.version = (_data.version || 1) + 1;
   for (const r of roads) {
     if (!r || r.id == null) continue;
     if (!Array.isArray(r.lanes) || !r.lanes.length) {
@@ -323,7 +362,7 @@ function mergeSegmentRoads(roads) {
       length_m: Number(r.length_m) || length,
       oneway: !!r.oneway,
       speed_limit: r.speed_limit,
-      nodes: cl.map((p) => [p[0] || 0, p[1] || 0, p[2] || 0]),
+      nodes,
       tunnel: r.tunnel != null && r.tunnel !== false,
       bridge: r.bridge != null && r.bridge !== false,
       detail: r.detail || 'high',
@@ -336,7 +375,9 @@ function mergeSegmentRoads(roads) {
 /** 测试辅助：复位全部缓存。 */
 export function resetMapData() {
   _loadedMapId = null;
+  _fetchToken++;
   _inflight = false;
+  _inflightId = null;
   _failedAt = new Map();
   _data = null;
   _segIndex = null;

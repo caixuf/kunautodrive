@@ -37,7 +37,7 @@ import { resolveWorldLayout, fetchWorldLayout } from '../model/WorldLayoutClient
 import {
   tickDeadReckon, _dr,
   updateEntityDeadReckon, tickEntityDeadReckon, getEntitySmooth,
-  pruneEntities, resetEntities,
+  pruneEntities, resetEntities, setDeadReckonFrozen,
 } from '../core/DeadReckon.js';
 import * as ViewRegistry from '../core/ViewRegistry.js';
 import { createLayer } from '../core/Layer.js';
@@ -147,6 +147,22 @@ export function createSceneDirector(scene) {
   /* 重置 warn 集合（测试 / 切场景时调用，避免漏掉新场景的问题） */
   function resetWarnings() { _warned.clear(); }
 
+  /* ── 新鲜度门控（V-C7：stale 态导演不假活推进）──────────────────
+   * F0-C3 五态经 main.js 从 body[data-freshness] 读入（app.js 已写，
+   * 不新增跨组件耦合）。live/demo 正常推进；stale/disconnected/unknown
+   * 冻结 DeadReckon（位姿停最后已知、显示速度衰减到 0），View 照常
+   * 渲染冻结帧。无信号页面（展厅/地图预览）默认 live 保持旧行为。
+   * 非法状态值显式拒绝、保持现值。 */
+  const FRESHNESS_STATES = ['live', 'stale', 'disconnected', 'unknown', 'demo'];
+  function setFreshness(state) {
+    if (!FRESHNESS_STATES.includes(state)) return false;
+    if (store.freshness === state) return true;
+    store.freshness = state;
+    setDeadReckonFrozen(state !== 'live' && state !== 'demo');
+    return true;
+  }
+  function getFreshness() { return store.freshness; }
+
   function init() {
     ViewRegistry.safeCall('ground', 'build', 20000);
     const defaultRN = {
@@ -211,7 +227,11 @@ export function createSceneDirector(scene) {
     if ((!rn || !Array.isArray(rn.edges) || rn.edges.length === 0) && !skipRoad) {
       const md0 = mapDataForScenario(store.scenarioName);
       if (md0 && md0.edges && md0.edges.length) {
-        if (!md0.synthRN) md0.synthRN = { edges: md0.edges };
+        /* MapData 段合并就地改 edge 后 version+1：换 synthRN 对象使
+         * roadNetworkHash 重算（旧引用缓存下合并永远不触发重建）。 */
+        if (!md0.synthRN || md0.synthRN._mdVersion !== (md0.version || 1)) {
+          md0.synthRN = { edges: md0.edges, _mdVersion: md0.version || 1 };
+        }
         rn = md0.synthRN;
       }
     }
@@ -247,7 +267,16 @@ export function createSceneDirector(scene) {
           ? null
           : resolveWorldLayout({ worldLayoutHash: layoutHash, roadNetwork: rn, mapData: md });
         const authTag = resolvedLayout ? `${resolvedLayout.authoritative || 'fb'}:${resolvedLayout.world_hash || ''}` : 'none';
-        const nextWorldKey = `${hash}|${layoutHash}|${authTag}`;
+        /* 停车区/施工区影响 tree/construction build，纳入 worldKey：
+         * 旧 key 只看路网+layout，停车位变化后树仍种在车位里不重建。 */
+        const pSig = Array.isArray(frame.parking_slots)
+          ? frame.parking_slots.map((ps) => ps ? `${Math.round((Number(ps.x) || 0) * 10)},${Math.round((Number(ps.y) || 0) * 10)}` : '').join(';')
+          : '';
+        const cSig = Array.isArray(frame.construction_zones)
+          ? frame.construction_zones.length + ':' + frame.construction_zones.map(
+              (cz) => cz ? `${Math.round((Number(cz.x) || 0) * 10)},${Math.round((Number(cz.y) || 0) * 10)}` : '').join(';')
+          : '';
+        const nextWorldKey = `${hash}|${layoutHash}|${authTag}|p:${pSig}|c:${cSig}`;
         const roadChanged = hash !== lastRoadHash;
         if (!roadChanged && nextWorldKey === lastWorldKey) return;
 
@@ -333,7 +362,9 @@ export function createSceneDirector(scene) {
       if (frameLayoutHash && frameLayoutHash !== requestedLayoutHash && !isViaduct) {
         requestedLayoutHash = frameLayoutHash;
         fetchWorldLayout(frameLayoutHash, () => {
-          if (!disposed && lastStaticRN === rn) {
+          /* 回调时复核仍是当前请求的 hash：场景已切走时旧 layout
+           * 不许把世界重建成上一场景的设施。 */
+          if (!disposed && lastStaticRN === rn && requestedLayoutHash === frameLayoutHash) {
             rebuildStaticWorld(frameLayoutHash);
           }
         });
@@ -371,8 +402,10 @@ export function createSceneDirector(scene) {
         roll: (typeof e.roll === 'number' && isFinite(e.roll)) ? e.roll : 0,
         mu_scale: (typeof e.mu_scale === 'number' && isFinite(e.mu_scale)) ? e.mu_scale : 1.0,
         road_grade: (typeof e.road_grade === 'number' && isFinite(e.road_grade)) ? e.road_grade : 0,
-        heading: e.heading != null ? e.heading : (e.h || 0),
-        speed: e.speed != null ? e.speed : (e.spd || 0),
+        heading: Number.isFinite(e.heading) ? e.heading
+          : (Number.isFinite(e.h) ? e.h : (store.ego ? store.ego.heading : 0)),
+        speed: Number.isFinite(e.speed) ? e.speed
+          : (Number.isFinite(e.spd) ? e.spd : 0),
         steer: e.steer || 0,
         brake: e.brake || 0,
         throttle: e.throttle || 0,
@@ -480,6 +513,7 @@ export function createSceneDirector(scene) {
         }
 
         const cleaned = cleanEntity(e);
+        if (!cleaned) return null; // 位姿非有限：丢弃，不在原点造假实体
         const ent = {
           ...cleaned,
           heading: heading,
@@ -498,7 +532,7 @@ export function createSceneDirector(scene) {
         updateEntityDeadReckon(entityDrKey(ent), ent.x, ent.y, ent.speed, ent.heading, ent.vx, ent.vy,
                                frame.t_us ? frame.t_us / 1e6 : undefined);
         return ent;
-      });
+      }).filter(Boolean);
       /* 清理消失的 NPC，防止 Map 无限增长。 */
       pruneEntities(new Set(store.entities.map(e => entityDrKey(e))));
     }
@@ -546,7 +580,8 @@ export function createSceneDirector(scene) {
    *
    * @param {number} now 当前 performance.now() 毫秒（传给 view.update 需要 simTime）
    */
-  function tickAnimation(now) {
+  function tickAnimation(now, freshness) {
+    if (freshness !== undefined) setFreshness(freshness);
     tickDeadReckon();
     if (store.ego && _dr.init) {
       const egoZ = egoLayerReset ? undefined : store.ego.z;
@@ -641,10 +676,13 @@ export function createSceneDirector(scene) {
    * 未来动态切场景、HMR、单测隔离用。 */
   function dispose() {
     disposed = true;
+    /* 清理全局 DeadReckon 实体与冻结态，不把上一场景状态带进下一实例。 */
+    resetEntities();
+    setDeadReckonFrozen(false);
     rootLayer.dispose();
   }
 
-  return { init, update, tickAnimation, dispose,
+  return { init, update, tickAnimation, dispose, setFreshness, getFreshness,
            getStore, getRoadView, getGroundView, getViaductView, getVehicleView,
            getLaneDiagView, getRootLayer, getLayer, resetWarnings,
            setLayerVisibility, _applyToStore, _renderViews };

@@ -100,28 +100,68 @@ function _detRand(seed, tag, idx) {
   return (h >>> 0) / 4294967296;
 }
 
-function _parseWorldGen(roadNetwork, rawWorldGen, seedOverride) {
+/* 严格数字解析：只接受真数字与非空数字串。null/布尔/空串/对象一律
+ * 无效（Number(null)=0、Number(true)=1 曾让坏配置静默变成 seed 0/1）。 */
+function _strictNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+
+function _parseWorldGen(roadNetwork, rawWorldGen, seedOverride, diagnostics) {
   let wg = rawWorldGen;
   if (!wg && roadNetwork && roadNetwork.world_gen) wg = roadNetwork.world_gen;
   if (typeof wg === 'string') {
-    try { wg = JSON.parse(wg); } catch { wg = null; }
+    try { wg = JSON.parse(wg); } catch {
+      diagnostics.warnings.push('world_gen 不是合法 JSON，已按默认 preset/seed 编译');
+      wg = null;
+    }
   }
   if (wg && wg.world_gen && typeof wg.world_gen === 'object') {
     wg = wg.world_gen;
   }
+  if (wg !== null && wg !== undefined && typeof wg !== 'object') {
+    diagnostics.warnings.push('world_gen 非对象（' + typeof wg + '），已按默认配置编译');
+    wg = null;
+  }
   const obj = (wg && typeof wg === 'object') ? wg : {};
-  const preset = PRESET_PROFILES[obj.preset] ? obj.preset : 'urban_arterial';
-  /* Number(null) === 0, so a null override used to force seed 0 and ignore
-   * world_gen.seed entirely. Only a real number-like value may override. */
-  const overrideNum = (seedOverride === null || seedOverride === undefined ||
-                       seedOverride === '') ? NaN : Number(seedOverride);
+  let preset = 'urban_arterial';
+  if (obj.preset !== undefined) {
+    if (PRESET_PROFILES[obj.preset]) preset = obj.preset;
+    else diagnostics.warnings.push('world_gen.preset 未知（' + String(obj.preset) + '），回退 urban_arterial');
+  }
+  const overrideNum = _strictNum(seedOverride);
+  const seedNum = _strictNum(obj.seed);
+  if (seedOverride !== null && seedOverride !== undefined && !Number.isFinite(overrideNum)) {
+    diagnostics.warnings.push('seedOverride 非有限数字，已忽略');
+  }
+  if (obj.seed !== undefined && !Number.isFinite(seedNum)) {
+    diagnostics.warnings.push('world_gen.seed 非有限数字，回退默认 seed');
+  }
   const seed = Number.isFinite(overrideNum)
     ? (overrideNum >>> 0)
-    : (Number.isFinite(Number(obj.seed)) ? (Number(obj.seed) >>> 0) : 20260401);
-  const excludeZones = Array.isArray(obj.exclude_zones) ? obj.exclude_zones : [];
+    : (Number.isFinite(seedNum) ? (seedNum >>> 0) : 20260401);
+  /* exclude_zones 逐条校验：坐标非有限的 zone 丢弃并计数（旧实现
+   * Number(zone.x)||0 把坏 zone 挪到原点，误排原点附近设施）。 */
+  const excludeZones = [];
+  if (Array.isArray(obj.exclude_zones)) {
+    for (const z of obj.exclude_zones) {
+      if (z && typeof z === 'object' &&
+          Number.isFinite(_strictNum(z.x)) && Number.isFinite(_strictNum(z.y))) {
+        excludeZones.push(z);
+      } else {
+        diagnostics.dropped.excludeZones++;
+      }
+    }
+  } else if (obj.exclude_zones !== undefined) {
+    diagnostics.warnings.push('world_gen.exclude_zones 非数组，已忽略');
+  }
   /* Accept both the engine's array form ([{edge:"..."}]) and the object form
    * ({edgeName:{...}}); otherwise preview and runtime apply different overrides. */
-  const edgeOverrides = {};
+  const edgeOverrides = Object.create(null); // edge 名 '__proto__' 不污染原型
   const rawOverrides = obj.edge_overrides;
   if (Array.isArray(rawOverrides)) {
     for (const ov of rawOverrides) {
@@ -133,6 +173,9 @@ function _parseWorldGen(roadNetwork, rawWorldGen, seedOverride) {
     Object.assign(edgeOverrides, rawOverrides);
   }
   const customProps = Array.isArray(obj.custom_props) ? obj.custom_props : [];
+  if (obj.custom_props !== undefined && !Array.isArray(obj.custom_props)) {
+    diagnostics.warnings.push('world_gen.custom_props 非数组，已忽略');
+  }
   return { preset, seed, excludeZones, edgeOverrides, customProps };
 }
 
@@ -176,8 +219,14 @@ function _sampleSpineAtArc(axis, targetS) {
   }
   const total = cum[cum.length - 1] || 0;
   const s = Math.min(targetS, total);
-  let idx = 0;
-  while (idx < cum.length - 2 && cum[idx + 1] < s) idx++;
+  /* 二分定位弧长段（旧线性扫描每采样从 0 走，长 spine 上 O(n²)）；
+   * 结果与线性版逐位一致：最大的 idx 使 cum[idx]<=s 且 idx<=len-2。 */
+  let lo = 0, hi = cum.length - 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cum[mid + 1] < s) lo = mid + 1; else hi = mid;
+  }
+  const idx = lo;
   const s0 = cum[idx];
   const s1 = cum[idx + 1];
   const t = (s1 - s0) > 1e-6 ? Math.max(0, Math.min(1, (s - s0) / (s1 - s0))) : 0;
@@ -250,6 +299,9 @@ function _pointNearAnyRoadBand(x, y, z, compiledEdges, margin) {
     for (let i = 0; i < enuPts.length - 1; i++) {
       const a = enuPts[i];
       const b = enuPts[i + 1];
+      /* 段包围盒快速拒绝（结果不变）：大图每候选点扫全部段是编译主成本。 */
+      if (x < Math.min(a[0], b[0]) - hw || x > Math.max(a[0], b[0]) + hw ||
+          y < Math.min(a[1], b[1]) - hw || y > Math.max(a[1], b[1]) + hw) continue;
       const segZ = (a[2] + b[2]) * 0.5;
       if (!isCutout && Math.abs(segZ - z) > 3.5) continue;
       if (_pointToSegDistSq(x, y, a[0], a[1], b[0], b[1]) < hwSq) return true;
@@ -281,8 +333,18 @@ function _nearestRoadZ(x, y, compiledEdges, fallbackZ = 0) {
  * @param {number|null} [seedOverride]
  */
 export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) {
+  /* 显式失败面：坏输入不静默吞——warnings 说明回退了什么，
+   * dropped 计数丢了什么；调用方/评审可直接查 layout.diagnostics。 */
+  const diagnostics = {
+    warnings: [],
+    dropped: { edges: 0, customProps: 0, excludeZones: 0 },
+  };
+  if (roadNetwork !== null && roadNetwork !== undefined &&
+      (typeof roadNetwork !== 'object' || !Array.isArray(roadNetwork.edges))) {
+    diagnostics.warnings.push('roadNetwork.edges 非数组，编译为空世界');
+  }
   const edges = (roadNetwork && Array.isArray(roadNetwork.edges)) ? roadNetwork.edges : [];
-  const cfg = _parseWorldGen(roadNetwork, worldGen, seedOverride);
+  const cfg = _parseWorldGen(roadNetwork, worldGen, seedOverride, diagnostics);
   const profile = PRESET_PROFILES[cfg.preset] || PRESET_PROFILES.urban_arterial;
   const topo = getTopology(roadNetwork);
   const nearJunctionXZ = (tx, tz) => topo && typeof topo.nearJunction === 'function' && topo.nearJunction(tx, tz);
@@ -300,9 +362,23 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
   const compiledEdges = [];
   for (let ei = 0; ei < edges.length; ei++) {
     const edge = edges[ei];
-    if (!edge || !Array.isArray(edge.nodes) || edge.nodes.length < 2) continue;
+    if (!edge || !Array.isArray(edge.nodes) || edge.nodes.length < 2) {
+      diagnostics.dropped.edges++;
+      continue;
+    }
+    /* 节点坐标非有限整边丢弃：NaN 进 spine 后所有距离比较恒 false，
+     * 设施会无避让地种满坏边且 hash 仍报正常。 */
+    const hasBadNode = edge.nodes.some((n) => {
+      const nx = Array.isArray(n) ? _strictNum(n[0]) : _strictNum(n && n.x);
+      const ny = Array.isArray(n) ? _strictNum(n[1]) : _strictNum(n && n.y);
+      return !Number.isFinite(nx) || !Number.isFinite(ny);
+    });
+    if (hasBadNode) { diagnostics.dropped.edges++; continue; }
     const axis = computeEdgeAxis(edge, roadNetwork && roadNetwork.lane_data);
-    if (!axis || !axis.ok || axis.spine.length < 2) continue;
+    if (!axis || !axis.ok || axis.spine.length < 2) {
+      diagnostics.dropped.edges++;
+      continue;
+    }
     const hw = axis.halfWidth || ((edge.lanes || DEFAULT_LANES) * (edge.lane_width || LANE_WIDTH) * 0.5);
     const totalLen = axis.cum[axis.cum.length - 1] || 0;
     const enuSpine = [];
@@ -593,31 +669,42 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
   // 8. Custom Scenario Refinement Props (road_s & world + auto_z)
   for (let i = 0; i < cfg.customProps.length; i++) {
     const cp = cfg.customProps[i];
-    if (!cp || typeof cp !== 'object') continue;
-    let px = Number(cp.x) || 0;
-    let py = Number(cp.y) || 0;
-    let pz = Number(cp.z) || 0;
-    let heading = Number(cp.heading) || 0;
+    if (!cp || typeof cp !== 'object') { diagnostics.dropped.customProps++; continue; }
+    let px = _strictNum(cp.x);
+    let py = _strictNum(cp.y);
+    let pz = _strictNum(cp.z);
+    if (!Number.isFinite(pz)) pz = 0;
+    let heading = _strictNum(cp.heading);
     if (cp.placement === 'road_s') {
       const targetKey = String(cp.road != null ? cp.road : '');
       const matched = compiledEdges.find(ce =>
         (ce.edge.name != null && String(ce.edge.name) === targetKey) ||
         (ce.edge.id != null && String(ce.edge.id) === targetKey)
       );
-      if (matched) {
-        const sp = _sampleSpineAtArc(matched.axis, Math.max(0, Number(cp.s) || 0));
-        if (sp) {
-          const [fx, fy] = forwardENU(sp.heading);
-          const dLat = Number(cp.d) || 0;
-          px = sp.x - fy * dLat;
-          py = sp.y + fx * dLat;
-          pz = sp.z;
-          heading = Number.isFinite(Number(cp.heading)) ? Number(cp.heading) : sp.heading;
-        }
+      /* road_s 找不到目标路：丢弃并计数。旧实现静默落到 cp.x/cp.y
+       * （通常缺省 0,0），原点凭空多一个道具且无任何信号。 */
+      if (!matched) { diagnostics.dropped.customProps++; continue; }
+      const sVal = _strictNum(cp.s);
+      const sp = _sampleSpineAtArc(matched.axis, Math.max(0, Number.isFinite(sVal) ? sVal : 0));
+      if (!sp) { diagnostics.dropped.customProps++; continue; }
+      const [fx, fy] = forwardENU(sp.heading);
+      const dLat = _strictNum(cp.d);
+      px = sp.x - fy * (Number.isFinite(dLat) ? dLat : 0);
+      py = sp.y + fx * (Number.isFinite(dLat) ? dLat : 0);
+      pz = sp.z;
+      if (!Number.isFinite(heading)) heading = sp.heading;
+    } else {
+      if (!Number.isFinite(px) || !Number.isFinite(py)) {
+        diagnostics.dropped.customProps++;
+        continue;
       }
-    } else if (cp.auto_z) {
-      pz = _nearestRoadZ(px, py, compiledEdges, pz);
+      if (cp.auto_z) pz = _nearestRoadZ(px, py, compiledEdges, pz);
+      if (!Number.isFinite(heading)) heading = 0;
     }
+    const dim = (v, dflt) => {
+      const n = _strictNum(v);
+      return (Number.isFinite(n) && n > 0) ? n : dflt;
+    };
     props.push({
       id: String(cp.id || `prop_${i}`),
       kind: String(cp.kind || 'bollard'),
@@ -627,9 +714,9 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
       y: py,
       z: pz,
       heading,
-      length: Number(cp.length) || 1.2,
-      width: Number(cp.width) || 1.2,
-      height: Number(cp.height) || 2.0,
+      length: dim(cp.length, 1.2),
+      width: dim(cp.width, 1.2),
+      height: dim(cp.height, 2.0),
       collider: Boolean(cp.collider),
     });
   }
@@ -649,10 +736,29 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
     floating_count: 0,
   };
 
-  const sig = _fnv1aStr(
-    `${cfg.preset}|${cfg.seed}|${roadNetworkHash(roadNetwork)}|${poles.length}|${trees.length}|${buildings.length}|${props.length}`
-  );
-  const hashHex = sig.toString(16).padStart(8, '0') + _fnv1aStr(`${props.length}:${signs.length}`).toString(16).padStart(8, '0');
+  /* world_hash = 内容指纹：逐项混入量化坐标/朝向/种类。旧式只混计数，
+   * 同数量不同布局（挪一条路、换 seed 恰好同数）hash 相同，
+   * Director nextWorldKey 误判世界未变、不重建。量化到 cm 防浮点噪声。 */
+  let sig = _fnv1aStr(`${cfg.preset}|${cfg.seed}|${roadNetworkHash(roadNetwork)}`);
+  const mixItem = (tag, x, y, z, heading, extra) => {
+    sig = _fnv1aStep(sig, Math.round(x * 100));
+    sig = _fnv1aStep(sig, Math.round(y * 100));
+    sig = _fnv1aStep(sig, Math.round((z || 0) * 100));
+    sig = _fnv1aStep(sig, Math.round((heading || 0) * 1000));
+    if (tag) sig = _fnv1aStr(tag, sig);
+    if (extra) sig = _fnv1aStr(String(extra), sig);
+  };
+  for (const p of poles) mixItem('pole', p.x, p.y, p.z, p.heading, p.side);
+  for (const t of trees) mixItem('tree', t.x, t.y, t.z, 0, t.species + ':' + t.variant);
+  for (const b of barrierSpans) mixItem('span', b.x, b.y, b.z, b.heading, Math.round(b.len * 100));
+  for (const p of piers) mixItem('pier', p.x, p.y, p.z_top, p.heading, p.columns);
+  for (const sgn of signs) mixItem('sign', sgn.x, sgn.y, sgn.z, sgn.heading, sgn.kind + ':' + sgn.label);
+  for (const f of furniture) mixItem('furn', f.x, f.y, f.z, f.heading, f.kind);
+  for (const b of buildings) mixItem('bldg', b.x, b.y, b.z, b.heading, Math.round(b.height * 100));
+  for (const p of props) mixItem('prop', p.x, p.y, p.z, p.heading, p.id + ':' + p.kind);
+  const hashHex = sig.toString(16).padStart(8, '0') +
+    _fnv1aStr(`${poles.length}:${trees.length}:${buildings.length}:${props.length}:${signs.length}`)
+      .toString(16).padStart(8, '0');
 
   return {
     schema: 1,
@@ -660,6 +766,7 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
     preset: cfg.preset,
     world_hash: hashHex,
     buildings_source: buildingsSource,
+    diagnostics,
     sanity,
     poles,
     trees,
