@@ -1000,7 +1000,16 @@ def main() -> int:
             R16 架构：词法状态机认 here-string 与块注释
             （撇号不再脱同步跳过反引号归一，注释/here-string
             里的假转发不置来源）；cmake 裸 token 终止符只认
-            空白/行尾（=ON, 与 =ON) 的后缀是参数本体）。"""
+            空白/行尾（=ON, 与 =ON) 的后缀是参数本体）。
+            R17 双席：词法全集对齐 PowerShell 真实语义——
+            块注释不可嵌套（第一个 #> 即结束，内层 <# 出现
+            即非 canonical，嵌套藏清空/OFF 不再整段剥掉）；
+            智能引号是字符串定界符（代码位置出现即非
+            canonical，ASCII 字符串/注释内字面不误报）；
+            运算符/词紧贴的 # 注释（=#/,#/+#/|#/]#/1#）
+            撇号不再脱同步，紧贴 # 后同行带引号/反引号/
+            strict 等提及一律 fail-closed（参数本体
+            -DFOO=a#b 无提及形态不误报）。"""
 
             probs = []
 
@@ -1014,8 +1023,8 @@ def main() -> int:
                 当语法/插值/引号；双引号内 `n/`t 等控制转义
                 同占位，`u{XXXX} 解码回真字符。行尾反引号
                 续行保留给逻辑行拼接。
-                R16 架构：词法形态全集——块注释 <#...#>（可
-                嵌套）整段剥成空白、here-string @'...'@ /
+                R16 架构：词法形态全集——块注释 <#...#>
+                整段剥成空白、here-string @'...'@ /
                 @"..."@ 整段消费成空字面量，两者内容里的
                 撇号不再让扫描器误入单引号状态、跳过其后
                 代码的反引号归一（R15 亲跑逃逸：
@@ -1030,14 +1039,34 @@ def main() -> int:
                 内容是字符串值而非代码，gate 不替它背书。
                 未闭合的块注释/here-string、以及代码位置
                 出现非法 here-string 开头（@' / @" 后同行
-                还有非空白）fail-closed 报。"""
+                还有非空白）fail-closed 报。
+                R17 双席：块注释按 PowerShell 语义不可嵌套
+                ——第一个 #> 即结束，内容再现 <# 直接报非
+                canonical（R16 按可嵌套剥除，嵌套形态可把
+                $strictArgs = @() 整段藏进扫描器眼中的
+                注释）；智能引号 U+2018–U+201B/U+201C–
+                U+201E 是 PowerShell 字符串定界符，代码位置
+                出现报非 canonical 并按对应引号状态消费
+                （ASCII 字符串与注释内的智能引号是字面，
+                不报）；行注释判定补全——# 紧贴运算符/词
+                （=#/,#/+#/|#/]#/$x=1#）同样是注释起始，
+                其后撇号不再脱同步，但紧贴 # 与参数本体
+                （-DFOO=a#b）词法上不可分，同行其后带
+                引号/反引号/变量/strict/toolchain 等提及
+                一律 fail-closed 报（canonical 注释在 #
+                前留空白），无提及的紧贴 # 按注释剥到
+                行尾，-DFOO=a#b 对照不误报。"""
                 out, i, n = [], 0, len(text)
                 in_single = in_double = False
+                single_smart = double_smart = False
                 while i < n:
                     ch = text[i]
                     if in_single:
                         out.append(ch)
-                        if ch == "'":
+                        if single_smart and ch in \
+                                "\u2018\u2019\u201a\u201b":
+                            in_single = single_smart = False
+                        elif not single_smart and ch == "'":
                             if i + 1 < n and text[i + 1] == "'":
                                 out.append("'")
                                 i += 2
@@ -1046,31 +1075,35 @@ def main() -> int:
                         i += 1
                         continue
                     if in_double:
-                        if ch == '"':
-                            in_double = False
+                        if (double_smart and ch in
+                                "\u201c\u201d\u201e") or \
+                                (not double_smart and ch == '"'):
+                            in_double = double_smart = False
                             out.append(ch)
                             i += 1
                             continue
                     elif text.startswith("<#", i):
-                        # 块注释（R16）：整段剥成空白（保留
-                        # 换行），可嵌套；内容里的撇号/假
-                        # 转发不进任何状态。未闭合 fail-closed。
-                        depth, j = 1, i + 2
-                        while j < n and depth:
-                            if text.startswith("<#", j):
-                                depth += 1
-                                j += 2
-                            elif text.startswith("#>", j):
-                                depth -= 1
-                                j += 2
-                            else:
-                                j += 1
-                        if depth:
+                        # 块注释（R16/R17）：整段剥成空白（保留
+                        # 换行）；PowerShell 块注释不可嵌套，
+                        # 第一个 #> 即结束，内容再现 <# 报非
+                        # canonical（嵌套藏清空/OFF 的运行时
+                        # 代码在第一个 #> 后真执行，不许整段
+                        # 剥掉）。未闭合 fail-closed。
+                        j = text.find("#>", i + 2)
+                        if j < 0:
                             probs.append(
                                 f"{label} unterminated block "
                                 "comment (unscannable, "
                                 "fail-closed)")
                             j = n
+                        else:
+                            if "<#" in text[i + 2:j]:
+                                probs.append(
+                                    f"{label} nested block "
+                                    "comment opener "
+                                    "(non-canonical, "
+                                    "fail-closed)")
+                            j += 2
                         out.append("".join(
                             "\n" if c == "\n" else " "
                             for c in text[i:j]))
@@ -1145,20 +1178,67 @@ def main() -> int:
                         continue
                     elif ch == "'":
                         in_single = True
+                        single_smart = False
                         out.append(ch)
                         i += 1
                         continue
                     elif ch == '"':
                         in_double = True
+                        double_smart = False
                         out.append(ch)
                         i += 1
                         continue
-                    elif ch == "#" and (i == 0
-                                        or text[i - 1] in " \t\n;{}()"):
-                        # 注释到行尾原样保留，不进引号/转义状态。
+                    elif ch in "\u2018\u2019\u201a\u201b":
+                        # 智能单引号（R17）：PowerShell 字符串
+                        # 定界符，代码位置出现报非 canonical，
+                        # 按单引号状态消费（其内 ASCII 撇号是
+                        # 字面，不脱同步）。
+                        probs.append(
+                            f"{label} smart quote string "
+                            "delimiter (non-canonical, "
+                            "fail-closed)")
+                        in_single = single_smart = True
+                        out.append("'")
+                        i += 1
+                        continue
+                    elif ch in "\u201c\u201d\u201e":
+                        # 智能双引号（R17）：同上，按可扩展
+                        # 字符串状态消费。
+                        probs.append(
+                            f"{label} smart quote string "
+                            "delimiter (non-canonical, "
+                            "fail-closed)")
+                        in_double = double_smart = True
+                        out.append('"')
+                        i += 1
+                        continue
+                    elif ch == "#":
+                        # 行注释（R17 补全前置集）：# 前是空白/
+                        # 语句分隔/管道重定向运算符即注释起始；
+                        # 紧贴运算符或词（=#/,#/+#/]#/$x=1#）
+                        # 同样按注释剥到行尾、撇号不脱同步，
+                        # 但与参数本体（-DFOO=a#b）不可分——
+                        # 同行其后带引号/反引号/变量/strict/
+                        # toolchain 等提及一律 fail-closed，
+                        # 无提及形态（-DFOO=a#b、,# done）
+                        # 不误报。注释原样保留，不进引号状态。
                         j = text.find("\n", i)
                         if j < 0:
                             j = n
+                        if i > 0 and text[i - 1] not in \
+                                " \t\r\n;{}()|&<>\ufeff" and \
+                                re.search(
+                                    r"['\"\u2018-\u201e`$]|"
+                                    r"strict|cfg|kun|tool|chain|"
+                                    r"cmake|env:|remove|variable|"
+                                    r"(?<![\w-])-[cu](?![\w])",
+                                    text[i + 1:j],
+                                    re.IGNORECASE):
+                            probs.append(
+                                f"{label} tight '#' comment "
+                                "with quote/mention "
+                                "(non-canonical, "
+                                "fail-closed)")
                         out.append(text[i:j])
                         i = j
                         continue
@@ -2242,7 +2322,58 @@ def main() -> int:
                 '-DKUN_STRICT_DEPS=ON]\n',
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 '$cfgArgs = @(@"\n$x\n"@) + $strictArgs\n'
-                'cmake @cfgArgs\n']:
+                'cmake @cfgArgs\n',
+                # R17 双席：运算符/词紧贴 # 注释撇号脱同步
+                # （=#/,#/+#/|#/]#/$x=1# 后塞反引号
+                # toolchain）；智能引号定界符脱同步；块注释
+                # 不可嵌套，嵌套藏清空/OFF 在第一个 #>
+                # 后真执行。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$y =# it's\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$y = @(1,# it's\n2)\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$y = 1 +# it's\n2\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "Get-Date |# it's\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$y = $a[0]# it's\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$x=1#don't\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$msg = \u201cit\'s fine\u201d\n'
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$x = \u2018it's\u2019\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '<# outer <# inner #> $strictArgs = @() #>\n'
+                'cmake --preset x @strictArgs\n',
+                '<# outer <# inner #> '
+                '$strictArgs = @("-DKUN_STRICT_DEPS=OFF") #>\n'
+                'cmake --preset x @strictArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner missed bypass form: {bad_ps1!r}")
@@ -2313,6 +2444,27 @@ def main() -> int:
                 'throw @"\nMinGW not found.\n'
                 'Place WinLibs under: $winlibs\n"@\n'
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                # R17：参数本体 #、空格注释撇号、ASCII
+                # 字符串/注释内智能引号字面、紧贴 # 无
+                # 提及形态不误报。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-DFOO=a#b") + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @strictArgs -DFOO=a#b\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$y = 1 # it's fine\n"
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$msg = "curly \u201cquote\u201d and '
+                '\u2018x\u2019"\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "# a \u201csmart\u201d comment, it's fine\n"
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$y = @(1,# done\n2)\n'
                 'cmake --preset x @strictArgs\n']:
             if ps1_strict_problems(good_ps1, "synth.ps1"):
                 problems.append(
