@@ -279,6 +279,9 @@ static void add_loc_fields(cJSON* root, const LocalizationIntegrity& loc,
     cJSON_AddNumberToObject(root, "invalid_input_count",
         (double)g.invalid_input_count);
     cJSON_AddNumberToObject(root, "gated_count", (double)g.ekf.gated_count);
+    /* gated_ratio 缺席 = 窗内观测不足弃权（loc_reasons 含
+     * gated_ratio_abstain），消费方不得按 0 读；known 字段显式钉死 */
+    cJSON_AddBoolToObject(root, "gated_ratio_known", loc.has_gated_ratio);
     if (loc.has_gated_ratio)
         cJSON_AddNumberToObject(root, "gated_ratio", loc.gated_ratio);
     cJSON* arr = cJSON_AddArrayToObject(root, "loc_reasons");

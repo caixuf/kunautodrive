@@ -51,6 +51,14 @@
 /* 输入过期阈值：与定位完整性/tracker 同口径 500ms。超龄发空 tracks +
  * degraded，旧轨迹不得 10Hz 无限重发续命。 */
 #define PRED_INPUT_STALE_MS     500.0
+/* 内容量程门（⑫ R3，与 tracker/fusion GPS 门同口径）：只查有限挡不住
+ * 1e308 坐标/负车速刷活龄期。车速 [-5,55]（倒车小负值合法）。 */
+#define PRED_EGO_POS_MAX_M      1.0e6
+#define PRED_EGO_SPEED_MIN      (-5.0)
+#define PRED_EGO_SPEED_MAX      55.0
+#define PRED_HEADING_ABS_MAX    100.0
+#define PRED_OBJ_POS_MAX_M      1000.0   /* tracked_objects 车体系 */
+#define PRED_OBJ_VEL_MAX_MPS    100.0
 
 /* ── 参考线样点结构 ─────────────────────────────────────────── */
 typedef struct {
@@ -99,14 +107,24 @@ static struct {
 } g;
 
 /* ── Callbacks ────────────────────────────────────────────────── */
-/* 条目内容有效：x/y/vx/vy 必填数值且有限（缺字段默认 0 会在自车位置
- * 造一个静止假目标）。 */
+/* 条目内容有效：x/y/vx/vy 必填数值、有限且在量程内（缺字段默认 0 会
+ * 在自车位置造一个静止假目标；1e308 坐标同样是坏帧，⑫ R3）。 */
 static int pred_object_fields_valid(cJSON* obj) {
     static const char* keys[4] = {"x", "y", "vx", "vy"};
+    static const double lim[4] = {PRED_OBJ_POS_MAX_M, PRED_OBJ_POS_MAX_M,
+                                  PRED_OBJ_VEL_MAX_MPS, PRED_OBJ_VEL_MAX_MPS};
     if (!cJSON_IsObject(obj)) return 0;
     for (int i = 0; i < 4; i++) {
         cJSON* j = cJSON_GetObjectItemCaseSensitive(obj, keys[i]);
-        if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble)) return 0;
+        if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble) ||
+            fabs(j->valuedouble) > lim[i]) return 0;
+    }
+    /* 可选字段出现则必须有限：width/length/heading/confidence 的 NaN
+     * 不得随条目进预测面（与 tracker obstacle 全字段门口径一致） */
+    static const char* opt[4] = {"width", "length", "heading", "confidence"};
+    for (int i = 0; i < 4; i++) {
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(obj, opt[i]);
+        if (j && (!cJSON_IsNumber(j) || !isfinite(j->valuedouble))) return 0;
     }
     return 1;
 }
@@ -170,7 +188,12 @@ static void on_localization(const Message* msg, void* user_data) {
     if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy) ||
         !cJSON_IsNumber(jv) || !cJSON_IsNumber(jh) ||
         !isfinite(jx->valuedouble) || !isfinite(jy->valuedouble) ||
-        !isfinite(jv->valuedouble) || !isfinite(jh->valuedouble)) {
+        !isfinite(jv->valuedouble) || !isfinite(jh->valuedouble) ||
+        fabs(jx->valuedouble) > PRED_EGO_POS_MAX_M ||
+        fabs(jy->valuedouble) > PRED_EGO_POS_MAX_M ||
+        fabs(jh->valuedouble) > PRED_HEADING_ABS_MAX ||
+        jv->valuedouble < PRED_EGO_SPEED_MIN ||
+        jv->valuedouble > PRED_EGO_SPEED_MAX) {
         g.invalid_input_count++;
         cJSON_Delete(root);
         return;
@@ -193,18 +216,30 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg || msg->data_size == 0) return;
 
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
+    if (!root) { g.invalid_input_count++; return; }
 
-    cJSON* j;
-    double csx = 0, clen = 0, coff = 0, lw = 3.75;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_start_x")) && cJSON_IsNumber(j))
-        csx = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_length_m")) && cJSON_IsNumber(j))
-        clen = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_offset_m")) && cJSON_IsNumber(j))
-        coff = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "lane_width")) && cJSON_IsNumber(j) && j->valuedouble > 1.0)
-        lw = j->valuedouble;
+    /* 内容门（⑫ R3）：四字段生产者恒发，必填有限+量程；坏帧不 latch
+     * has_geom、不覆盖旧几何（旧实现缺字段默认 0 照样置 has_geom，
+     * 1e308 弯道参数直入参考线推演）。lane_width 合法域 (1,10]，
+     * curve_length_m >= 0（0 = 无弯道段，合法）。 */
+    cJSON* jcsx = cJSON_GetObjectItemCaseSensitive(root, "curve_start_x");
+    cJSON* jclen = cJSON_GetObjectItemCaseSensitive(root, "curve_length_m");
+    cJSON* jcoff = cJSON_GetObjectItemCaseSensitive(root, "curve_offset_m");
+    cJSON* jlw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
+    if (!cJSON_IsNumber(jcsx) || !cJSON_IsNumber(jclen) ||
+        !cJSON_IsNumber(jcoff) || !cJSON_IsNumber(jlw) ||
+        !isfinite(jcsx->valuedouble) || !isfinite(jclen->valuedouble) ||
+        !isfinite(jcoff->valuedouble) || !isfinite(jlw->valuedouble) ||
+        fabs(jcsx->valuedouble) > PRED_EGO_POS_MAX_M ||
+        jclen->valuedouble < 0.0 || jclen->valuedouble > PRED_EGO_POS_MAX_M ||
+        fabs(jcoff->valuedouble) > PRED_OBJ_POS_MAX_M ||
+        jlw->valuedouble <= 1.0 || jlw->valuedouble > 10.0) {
+        g.invalid_input_count++;
+        cJSON_Delete(root);
+        return;
+    }
+    const double csx = jcsx->valuedouble, clen = jclen->valuedouble;
+    const double coff = jcoff->valuedouble, lw = jlw->valuedouble;
     cJSON_Delete(root);
 
     pthread_mutex_lock(&g.mutex);
@@ -221,10 +256,15 @@ static void on_ref_path(const Message* msg, void* user_data) {
     if (!msg || msg->data_size == 0) return;
 
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
+    if (!root) { g.invalid_input_count++; return; }
 
     cJSON* pts_arr = cJSON_GetObjectItemCaseSensitive(root, "points");
-    if (cJSON_IsArray(pts_arr)) {
+    if (!cJSON_IsArray(pts_arr)) {
+        g.invalid_input_count++;
+        cJSON_Delete(root);
+        return;
+    }
+    {
         int n = cJSON_GetArraySize(pts_arr);
         if (n > (int)PRED_MAX_REF_PTS) n = (int)PRED_MAX_REF_PTS;
 
@@ -241,14 +281,31 @@ static void on_ref_path(const Message* msg, void* user_data) {
             cJSON* jh = cJSON_GetObjectItemCaseSensitive(pt, "h");
             cJSON* jk = cJSON_GetObjectItemCaseSensitive(pt, "kappa");
             cJSON* js = cJSON_GetObjectItemCaseSensitive(pt, "rs");
-            if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy)) continue;
+            /* 内容门（⑫ R3）：x/y 必填有限+量程，h/kappa/rs 出现须有限
+             * （旧实现 1e308 样点直入折线，Frenet 投影全毒化）。
+             * 坏点跳过计数；全坏时下方 has_ref_path 按实数点判定，
+             * 不冒充有参考线。 */
+            if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy) ||
+                !isfinite(jx->valuedouble) || !isfinite(jy->valuedouble) ||
+                fabs(jx->valuedouble) > PRED_EGO_POS_MAX_M ||
+                fabs(jy->valuedouble) > PRED_EGO_POS_MAX_M ||
+                (jh && (!cJSON_IsNumber(jh) || !isfinite(jh->valuedouble) ||
+                        fabs(jh->valuedouble) > PRED_HEADING_ABS_MAX)) ||
+                (jk && (!cJSON_IsNumber(jk) || !isfinite(jk->valuedouble) ||
+                        fabs(jk->valuedouble) > 10.0)) ||
+                (js && (!cJSON_IsNumber(js) || !isfinite(js->valuedouble) ||
+                        fabs(js->valuedouble) > PRED_EGO_POS_MAX_M))) {
+                g.invalid_input_count++;
+                continue;
+            }
 
             double px = jx->valuedouble;
             double py = jy->valuedouble;
             double ph = cJSON_IsNumber(jh) ? jh->valuedouble : 0.0;
             double pk = cJSON_IsNumber(jk) ? jk->valuedouble : 0.0;
 
-            if (i == 0) {
+            if (g.n_ref_pts == 0) {
+                /* 首个有效点锚定 s（坏点跳过后 i!=0 也不从原点算距） */
                 accum_s = cJSON_IsNumber(js) ? js->valuedouble : 0.0;
             } else {
                 double ds = hypot(px - prev_x, py - prev_y);

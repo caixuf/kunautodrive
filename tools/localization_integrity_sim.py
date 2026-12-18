@@ -59,6 +59,12 @@ REASON_HEADING_MISMATCH = "heading_mismatch"
 REASON_FILTER_GATED    = "filter_gated"
 REASON_COVARIANCE_GROWN = "covariance_grown"
 REASON_INVALID_INPUT    = "invalid_input"
+# 弃权原因（非 critical，与 C 侧 LOC_REASON_*_ABSTAIN 同名）：两源都在但
+# 交叉校验无法判定，或 gated 窗内观测不足。弃权 != 通过，不得报 ok；
+# gated_ratio 缺席 = 弃权，不得按 0 读。
+REASON_SPEED_CHECK_ABSTAIN   = "speed_check_abstain"
+REASON_HEADING_CHECK_ABSTAIN = "heading_check_abstain"
+REASON_GATED_RATIO_ABSTAIN   = "gated_ratio_abstain"
 
 # 会导致"定位不可信"的原因（→ 应触发 DEGRADE_REASON_LOCALIZATION）
 CRITICAL_REASONS = (
@@ -152,18 +158,24 @@ def assess_integrity(gps_age_ms, lidar_age_ms, speed_check, heading_check,
     if input_invalid:
         reasons.append(REASON_INVALID_INPUT)
 
-    # 交叉校验只在两源都可用时才有意义（单源无从互校）
+    # 交叉校验只在两源都可用时才有意义（单源无从互校）；两源都在却
+    # 没判成 = 弃权进 reasons（非 critical），不再冒充 ok
     if gps_ok and lidar_ok:
-        if speed_check is not None and not speed_check["ok"]:
+        if speed_check is None:
+            reasons.append(REASON_SPEED_CHECK_ABSTAIN)
+        elif not speed_check["ok"]:
             reasons.append(REASON_SPEED_MISMATCH)
-        if heading_check is not None and not heading_check["ok"]:
+        if heading_check is None:
+            reasons.append(REASON_HEADING_CHECK_ABSTAIN)
+        elif not heading_check["ok"]:
             reasons.append(REASON_HEADING_MISMATCH)
 
     # 负 cov/负占比 = 滤波器/记账已坏，不是"很健康"（与 C 侧同口径；
     # gated_ratio 输入为调用方滑动窗占比，窗记账在 C 侧 loc_gated_window_ratio）
-    if gated_ratio is not None and (not math.isfinite(gated_ratio)
-                                    or gated_ratio < 0.0
-                                    or gated_ratio > p["gated_ratio_max"]):
+    if gated_ratio is None:
+        reasons.append(REASON_GATED_RATIO_ABSTAIN)
+    elif (not math.isfinite(gated_ratio) or gated_ratio < 0.0
+          or gated_ratio > p["gated_ratio_max"]):
         reasons.append(REASON_FILTER_GATED)
     if cov_trace is not None and (not math.isfinite(cov_trace)
                                   or cov_trace < 0.0
@@ -299,6 +311,13 @@ def run_all():
     if ok or REASON_FILTER_GATED not in reasons:
         failures.append(f"filter gating must be critical, got ok={ok} {reasons}")
 
+    # 弃权进 reasons 且非 critical：两源都在、低速没判成，不得报 ok
+    ok, reasons = assess_integrity(20.0, 20.0, None, None, None, 1.0)
+    if (not ok or REASON_SPEED_CHECK_ABSTAIN not in reasons
+            or REASON_HEADING_CHECK_ABSTAIN not in reasons
+            or REASON_GATED_RATIO_ABSTAIN not in reasons
+            or REASON_OK in reasons):
+        failures.append(f"abstain must surface in reasons, got {ok} {reasons}")
     # 低速时不做速度/航向比对（位置差分被噪声主导）
     if check_speed_agreement(1.0, 0.0, 0.9, 0.0, 1.0, 0.5) is not None:
         failures.append("speed check must abstain below min_speed_for_check_mps")

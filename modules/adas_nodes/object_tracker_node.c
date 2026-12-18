@@ -42,6 +42,18 @@
 /* 输入过期阈值：与定位完整性 LOC_SOURCE_STALE_MS 同口径。超龄后 misses
  * 照常累计、轨迹 coasting 到期删除，旧目标不得无限外推续命。 */
 #define TRACKER_INPUT_STALE_MS 500.0
+/* 内容量程门（⑫ R3）：只查有限挡不住 1e308 坐标/负车速刷活龄期。
+ * 车速量程与 fusion GPS 门同口径 [-5,55]（倒车小负值合法）；世界坐标
+ * 上限 1e6 m 远超场景尺度；航向容忍累积角但拒离谱值。 */
+#define TRACKER_EGO_POS_MAX_M    1.0e6
+#define TRACKER_EGO_SPEED_MIN    (-5.0)
+#define TRACKER_EGO_SPEED_MAX    55.0
+#define TRACKER_HEADING_ABS_MAX  100.0
+/* obstacle 车体系量程：感知距离/相对速度/尺寸的物理上限 */
+#define TRACKER_OBS_POS_MAX_M    1000.0
+#define TRACKER_OBS_VEL_MAX_MPS  100.0
+#define TRACKER_OBS_Z_MAX_M      100.0
+#define TRACKER_OBS_DIM_MAX_M    50.0
 
 /* ── Per-track static classification state ───────────────────── */
 typedef struct {
@@ -115,7 +127,13 @@ static void on_ego_state(const Message* msg, void* user_data) {
         !cJSON_IsNumber(jh) || !cJSON_IsNumber(jv) ||
         !isfinite(jx->valuedouble) || !isfinite(jy->valuedouble) ||
         !isfinite(jh->valuedouble) || !isfinite(jv->valuedouble) ||
-        (jz && (!cJSON_IsNumber(jz) || !isfinite(jz->valuedouble)))) {
+        fabs(jx->valuedouble) > TRACKER_EGO_POS_MAX_M ||
+        fabs(jy->valuedouble) > TRACKER_EGO_POS_MAX_M ||
+        fabs(jh->valuedouble) > TRACKER_HEADING_ABS_MAX ||
+        jv->valuedouble < TRACKER_EGO_SPEED_MIN ||
+        jv->valuedouble > TRACKER_EGO_SPEED_MAX ||
+        (jz && (!cJSON_IsNumber(jz) || !isfinite(jz->valuedouble) ||
+                fabs(jz->valuedouble) > TRACKER_OBS_Z_MAX_M))) {
         g.invalid_input_count++;
         cJSON_Delete(root);
         return;
@@ -156,8 +174,26 @@ static void on_obstacles(const Message* msg, void* user_data) {
     int kept = 0;
     for (int i = 0; i < n; i++) {
         const Obstacle* o = &obs_list.obstacles[i];
-        if (!isfinite(o->x) || !isfinite(o->y) ||
-            !isfinite(o->vx) || !isfinite(o->vy)) {
+        /* 全字段有限+量程（⑫ R3）：旧实现只查 x/y/vx/vy，z/width/
+         * length/height/heading/confidence 为 NaN 照样入轨进关联与
+         * 发布面。尺寸 0 合法（部分生产者不填），负值/超限拒绝；
+         * confidence 须在 [0,1]。坏条目丢弃计 partial_invalid，
+         * 全坏帧不刷新龄期（下同 R2）。 */
+        if (!isfinite(o->x) || !isfinite(o->y) || !isfinite(o->z) ||
+            !isfinite(o->vx) || !isfinite(o->vy) ||
+            !isfinite(o->width) || !isfinite(o->length) ||
+            !isfinite(o->height) || !isfinite(o->heading) ||
+            !isfinite(o->confidence) ||
+            fabsf(o->x) > TRACKER_OBS_POS_MAX_M ||
+            fabsf(o->y) > TRACKER_OBS_POS_MAX_M ||
+            fabsf(o->z) > TRACKER_OBS_Z_MAX_M ||
+            fabsf(o->vx) > TRACKER_OBS_VEL_MAX_MPS ||
+            fabsf(o->vy) > TRACKER_OBS_VEL_MAX_MPS ||
+            o->width < 0.0f || o->width > TRACKER_OBS_DIM_MAX_M ||
+            o->length < 0.0f || o->length > TRACKER_OBS_DIM_MAX_M ||
+            o->height < 0.0f || o->height > TRACKER_OBS_DIM_MAX_M ||
+            fabsf(o->heading) > TRACKER_HEADING_ABS_MAX ||
+            o->confidence < 0.0f || o->confidence > 1.0f) {
             g.invalid_input_count++;
             continue;
         }

@@ -61,8 +61,15 @@ extern "C" {
 #define LOC_REASON_FILTER_GATED      "filter_gated"
 #define LOC_REASON_COVARIANCE_GROWN  "covariance_grown"
 #define LOC_REASON_INVALID_INPUT     "invalid_input"
+/* 弃权原因（非 critical）：两源都在但交叉校验无法判定（低速/位移过小/
+ * 缺前帧），或 gated 窗内观测不足。弃权 != 通过——reasons 出现弃权码时
+ * 不得再报 "ok"，消费方不得把 gated_ratio 字段缺席读成 0（假健康）。
+ * trustworthy 不受弃权影响（定位仍可用，只是互校证据缺席，如实显形）。 */
+#define LOC_REASON_SPEED_CHECK_ABSTAIN   "speed_check_abstain"
+#define LOC_REASON_HEADING_CHECK_ABSTAIN "heading_check_abstain"
+#define LOC_REASON_GATED_RATIO_ABSTAIN   "gated_ratio_abstain"
 
-#define LOC_MAX_REASONS 8
+#define LOC_MAX_REASONS 10  /* 含 3 个弃权码，防截断丢 critical */
 
 typedef struct {
     /* 输入：各源龄期（ms），<0 = 该源从未到达 */
@@ -89,7 +96,9 @@ typedef struct {
     bool   heading_ok;
     double heading_diff_rad;
 
-    /* 输入：滤波器健康度 */
+    /* 输入：滤波器健康度。has_gated_ratio=false = 窗内观测不足弃权，
+     * assess 报 gated_ratio_abstain（非 critical）；发布面 gated_ratio
+     * 字段此时缺席，缺席 = 弃权，不得按 0 读。 */
     bool   has_gated_ratio;
     double gated_ratio;      /* 被 χ² 拒绝的观测占比 [0,1] */
     bool   has_cov_trace;

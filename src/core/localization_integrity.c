@@ -99,13 +99,20 @@ void localization_assess(LocalizationIntegrity* out) {
         out->critical = true;
     }
 
-    /* 交叉校验只在两源都可用时才有意义（单源无从互校） */
+    /* 交叉校验只在两源都可用时才有意义（单源无从互校）。
+     * 两源都在却没判成（低速/位移过小/缺前帧）= 弃权，如实进 reasons
+     * 且不再报 ok（⑫ R3：低速恒弃权曾让 reasons 恒为 ok，互校证据
+     * 缺席被读成互校通过）。弃权非 critical，不动 trustworthy。 */
     if (gps_ok && lidar_ok) {
-        if (out->has_speed_check && !out->speed_ok) {
+        if (!out->has_speed_check) {
+            LOC_ADD_REASON(LOC_REASON_SPEED_CHECK_ABSTAIN);
+        } else if (!out->speed_ok) {
             LOC_ADD_REASON(LOC_REASON_SPEED_MISMATCH);
             out->critical = true;
         }
-        if (out->has_heading_check && !out->heading_ok) {
+        if (!out->has_heading_check) {
+            LOC_ADD_REASON(LOC_REASON_HEADING_CHECK_ABSTAIN);
+        } else if (!out->heading_ok) {
             LOC_ADD_REASON(LOC_REASON_HEADING_MISMATCH);
             out->critical = true;
         }
@@ -116,9 +123,11 @@ void localization_assess(LocalizationIntegrity* out) {
      * 内存踩踏），不是「协方差很小」；占比为负是记账已坏。两者都
      * critical，不许以「小于上限」放行（⑫ R2 可靠性席 G1 亲跑实锤
      * cov_trace=-5 曾判 trustworthy）。 */
-    if (out->has_gated_ratio &&
-        (!isfinite(out->gated_ratio) || out->gated_ratio < 0.0 ||
-         out->gated_ratio > LOC_GATED_RATIO_MAX)) {
+    if (!out->has_gated_ratio) {
+        /* 窗内观测不足：弃权显形，发布面字段缺席不得读成占比 0 */
+        LOC_ADD_REASON(LOC_REASON_GATED_RATIO_ABSTAIN);
+    } else if (!isfinite(out->gated_ratio) || out->gated_ratio < 0.0 ||
+               out->gated_ratio > LOC_GATED_RATIO_MAX) {
         LOC_ADD_REASON(LOC_REASON_FILTER_GATED);
         out->critical = true;
     }

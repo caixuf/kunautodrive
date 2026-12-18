@@ -192,6 +192,31 @@ static void test_abstain_is_not_pass(void) {
           "non-positive dt must abstain");
 }
 
+static void test_abstain_surfaces_in_reasons(void) {
+    /* 两源都在但交叉校验没判成（低速）+ gated 窗不足：弃权进 reasons、
+     * 不报 ok、非 critical（⑫ R3） */
+    LocalizationIntegrity li = fresh();
+    li.has_cov_trace = true; li.cov_trace = 1.0;
+    localization_assess(&li);
+    CHECK(li.trustworthy && !li.critical,
+          "abstain must not be critical");
+    CHECK(has_reason(&li, LOC_REASON_SPEED_CHECK_ABSTAIN),
+          "speed abstain must surface");
+    CHECK(has_reason(&li, LOC_REASON_HEADING_CHECK_ABSTAIN),
+          "heading abstain must surface");
+    CHECK(has_reason(&li, LOC_REASON_GATED_RATIO_ABSTAIN),
+          "gated abstain must surface (absent field != ratio 0)");
+    CHECK(!has_reason(&li, LOC_REASON_OK),
+          "abstain must not report ok");
+    /* 单源时不报交叉弃权（无从互校不是弃权） */
+    li = fresh();
+    li.gps_age_ms = 5000.0;
+    li.has_gated_ratio = true; li.gated_ratio = 0.0;
+    localization_assess(&li);
+    CHECK(!has_reason(&li, LOC_REASON_SPEED_CHECK_ABSTAIN),
+          "single source must not report cross-check abstain");
+}
+
 static void test_escalation_debounce(void) {
     CHECK(!localization_should_escalate(0.05),
           "a single disagreeing frame must not escalate");
@@ -268,6 +293,7 @@ int main(void) {
     test_filter_gating_is_critical();
     test_covariance_growth_is_critical();
     test_abstain_is_not_pass();
+    test_abstain_surfaces_in_reasons();
     test_escalation_debounce();
     test_negative_filter_health_is_critical();
     test_gated_window_not_diluted_by_history();
