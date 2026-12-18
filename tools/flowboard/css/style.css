@@ -105,10 +105,13 @@ body[data-workspace="perf"] .ws-observe-analyze{display:none!important}
 .freshness-badge{margin-right:auto;position:relative;z-index:2;padding:2px 10px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;background:linear-gradient(135deg,#33220d,#4d351a);color:#f0c674;border:1px solid#5c401a}
 .freshness-badge.freshness-disconnected{background:linear-gradient(135deg,#4d1a1a,#5c1010);color:#ff7b72;border-color:#f85149}
 .freshness-badge.freshness-unknown{background:#21262d;color:#c9d1d9;border-color:#484f58}
-/* 降级滤镜只作用边/层标题层（E2）：状态点与 chip 标签不吃滤镜，
- * stale 琥珀点保持真色可与离线红/未知灰目视区分，不被洗成灰 tan。 */
-#topo.is-stale .topo-edges{filter:saturate(.25) brightness(.8)}
-#topo.is-stale .topo-headers{filter:saturate(.4) brightness(.85)}
+/* 降级滤镜只作用边层（E2/E-M3）：层标题与 chip 同待遇不吃滤镜，
+ * stale/demo 层标题与 live 同等可读；状态点/chip 标签同样不吃，
+ * stale 琥珀点保持真色。边滤镜放轻保可辨识度（另提边不透明度）。 */
+#topo.is-stale .topo-edges{filter:saturate(.45) brightness(.95)}
+#topo.is-stale .topo-edge{opacity:.4}
+#topo.is-stale .topo-edge.is-dim{opacity:.08}
+#topo.is-stale .topo-edge.is-hl{opacity:.95}
 #topo.is-stale{box-shadow:inset 0 0 0 1px #5c401a}
 /* 主数据面降级（body[data-freshness] 消费，F0-C3）：非 live 时场景
  * 去饱和、HUD/HMI 绿色语义芯片与数值转状态色——stale 琥珀、
@@ -131,8 +134,7 @@ body[data-freshness="disconnected"] #scene3d #minimap-canvas{filter:saturate(.05
 body[data-freshness="unknown"] #scene3d #minimap-canvas{filter:saturate(.15) brightness(.95)}
 body[data-freshness="demo"] #scene3d #minimap-canvas{filter:sepia(.85) hue-rotate(225deg) saturate(1.6) brightness(.95)}
 /* 拓扑图：stale/断连/校验中去饱和（#topo.is-stale），demo 紫调 */
-body[data-freshness="demo"] #topo.is-stale .topo-edges{filter:sepia(.9) hue-rotate(225deg) saturate(1.5) brightness(.9)}
-body[data-freshness="demo"] #topo.is-stale .topo-headers{filter:sepia(.6) hue-rotate(225deg) saturate(1.2)}
+body[data-freshness="demo"] #topo.is-stale .topo-edges{filter:sepia(.7) hue-rotate(225deg) saturate(1.4) brightness(1)}
 body[data-freshness="demo"] #topo.is-stale{box-shadow:inset 0 0 0 1px #6e40c9}
 .freshness-badge.freshness-demo{background:linear-gradient(135deg,#2a1a4d,#3a2566);color:#bc8cff;border-color:#6e40c9}
 /* 卡片标题绿点（含 HMI 青绿点）：非 live 转状态色，压过内联 style */
@@ -458,6 +460,9 @@ input:focus,select:focus{border-color:#58a6ff}
 .topo-chip.is-overflow{cursor:default}
 .topo-chip.is-overflow .topo-chip-bg{fill:#10151d;stroke:#3a4356;stroke-dasharray:4 3}
 .topo-chip.is-overflow .topo-chip-name{fill:#9fb0c3}
+/* G-M3：选中节点在 +N 隐藏列表里时 +N chip 标选中态 */
+.topo-chip.has-selected-hidden .topo-chip-bg{fill:#16283f;stroke:#58a6ff;stroke-width:1.6}
+.topo-chip.has-selected-hidden .topo-chip-name{fill:#e6edf3;font-weight:600}
 .topo-chip.is-offline.is-dim{opacity:.42}
 .topo-chip-name{fill:#e6edf3;font-weight:500;letter-spacing:.1px}
 .topo-chip.is-offline .topo-chip-name{fill:#8b949e}

@@ -14,14 +14,14 @@
  */
 
 export var STAGES = [
-  { key: 'sim',        label: '仿真·传感', color: '#58a6ff' },
-  { key: 'perception', label: '感知',      color: '#39c5cf' },
-  { key: 'fusion',     label: '融合·定位', color: '#2fbf9b' },
-  { key: 'prediction', label: '预测·导航', color: '#bc8cff' },
-  { key: 'decision',   label: '决策·规划', color: '#d29922' },
-  { key: 'control',    label: '控制·安全', color: '#f778ba' },
-  { key: 'platform',   label: '平台·监控', color: '#8b949e' },
-  { key: 'unknown',    label: '未分组',    color: '#6e7681' },
+  { key: 'sim',        label: '仿真·传感', short: '仿真', color: '#58a6ff' },
+  { key: 'perception', label: '感知',      short: '感知', color: '#39c5cf' },
+  { key: 'fusion',     label: '融合·定位', short: '融合', color: '#2fbf9b' },
+  { key: 'prediction', label: '预测·导航', short: '预测', color: '#bc8cff' },
+  { key: 'decision',   label: '决策·规划', short: '决策', color: '#d29922' },
+  { key: 'control',    label: '控制·安全', short: '控制', color: '#f778ba' },
+  { key: 'platform',   label: '平台·监控', short: '平台', color: '#8b949e' },
+  { key: 'unknown',    label: '未分组',    short: '未分组', color: '#6e7681' },
 ];
 
 /* 按节点名模式分层。顺序敏感：先判更具体的模式，避免
@@ -38,41 +38,50 @@ export function stageOf(name) {
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
   if (!n) return 'unknown';
   var tokens = n.split(/[^a-z0-9]+/).filter(Boolean);
-  function hasExact() {
-    for (var i = 0; i < arguments.length; i++)
-      if (tokens.indexOf(arguments[i]) >= 0) return true;
-    return false;
-  }
-  function hasStem() {
-    for (var i = 0; i < arguments.length; i++) {
-      var stem = arguments[i];
-      for (var j = 0; j < tokens.length; j++)
-        if (tokens[j] === stem || tokens[j].indexOf(stem) === 0) return true;
+  // 首 token 优先：逐 token 判定，第一个能归层的 token 决定层级
+  // （monitor_perception 是监控、perception_monitor 是感知），
+  // 不再全名扫一遍让靠后词抢层。短词只认整词（sim/bev/lane/route/
+  // tor/odd/ota/vision/guard：visionary/guardian 不误判），长词干
+  // 允许 token 前缀覆盖 controller/monitoring/planning 类派生名。
+  var EXACT = {
+    sim: 'sim', bev: 'perception', lane: 'perception', vision: 'perception',
+    slam: 'fusion', gnss: 'fusion', route: 'decision', tor: 'control',
+    guard: 'control', odd: 'platform', ota: 'platform',
+  };
+  var STEMS = [
+    ['flowsim', 'sim'], ['simulator', 'sim'], ['sensor', 'sim'],
+    ['perception', 'perception'], ['traversab', 'perception'],
+    ['inference', 'perception'], ['detection', 'perception'],
+    ['detector', 'perception'], ['lidar', 'perception'],
+    ['camera', 'perception'], ['radar', 'perception'],
+    ['segmentation', 'perception'],
+    ['fusion', 'fusion'], ['tracker', 'fusion'], ['tracking', 'fusion'],
+    ['localization', 'fusion'], ['localisation', 'fusion'],
+    ['odometry', 'fusion'],
+    ['prediction', 'prediction'], ['predict', 'prediction'],
+    ['navigation', 'prediction'], ['navigator', 'prediction'],
+    ['situation', 'prediction'], ['forecast', 'prediction'],
+    ['behavior', 'decision'], ['behaviour', 'decision'],
+    ['planning', 'decision'], ['planner', 'decision'],
+    ['decision', 'decision'],
+    ['control', 'control'], ['safety', 'control'], ['actuat', 'control'],
+    ['steering', 'control'], ['brake', 'control'],
+    ['monitor', 'platform'], ['recorder', 'platform'],
+    ['record', 'platform'], ['learner', 'platform'],
+    ['learning', 'platform'], ['logger', 'platform'],
+    ['logging', 'platform'], ['diagnostic', 'platform'],
+    ['health', 'platform'], ['watchdog', 'platform'],
+    ['bridge', 'platform'], ['gateway', 'platform'],
+    ['manager', 'platform'], ['platform', 'platform'],
+    ['sysmon', 'platform'], ['telemetry', 'platform'],
+  ];
+  for (var i = 0; i < tokens.length; i++) {
+    var tok = tokens[i];
+    if (EXACT[tok]) return EXACT[tok];
+    for (var j = 0; j < STEMS.length; j++) {
+      if (tok.indexOf(STEMS[j][0]) === 0) return STEMS[j][1];
     }
-    return false;
   }
-  // 仿真·传感
-  if (hasExact('sim') || hasStem('flowsim', 'simulator', 'sensor')) return 'sim';
-  // 感知
-  if (hasExact('bev', 'lane') ||
-      hasStem('perception', 'traversab', 'inference', 'detection', 'detect',
-              'vision', 'lidar', 'camera', 'radar', 'segmentation')) return 'perception';
-  // 融合·定位
-  if (hasExact('slam', 'gnss') ||
-      hasStem('fusion', 'tracker', 'localization', 'localisation', 'odometry')) return 'fusion';
-  // 预测·导航
-  if (hasStem('prediction', 'predict', 'navigation', 'navigator', 'situation', 'forecast')) return 'prediction';
-  // 决策·规划（route 只认整词，router/routing 不算）
-  if (hasExact('route') ||
-      hasStem('behavior', 'behaviour', 'planning', 'planner', 'decision')) return 'decision';
-  // 控制·安全（tor 只认整词）
-  if (hasExact('tor') ||
-      hasStem('control', 'safety', 'guard', 'actuat', 'steering', 'brake')) return 'control';
-  // 平台·监控（odd/ota 只认整词）
-  if (hasExact('odd', 'ota') ||
-      hasStem('monitor', 'recorder', 'record', 'learner', 'learning', 'logger',
-              'logging', 'diagnostic', 'health', 'watchdog', 'bridge', 'gateway',
-              'manager', 'platform', 'sysmon', 'telemetry')) return 'platform';
   return 'unknown';
 }
 
@@ -188,6 +197,14 @@ function estCharWidth(ch) {
   if (ch === 'f' || ch === 't' || ch === 'r') return 4.4;
   if (ch === '.' || ch === ',' || ch === ':') return 3.6;
   if (ch === '-') return 4.6;
+  // 符号宽补表（11.5px 基准保守估）：@/% 等宽符号不许压计数
+  var SYM = { '@': 10.6, '%': 10.2, '#': 7.8, '&': 8.6, '=': 7.8, '+': 7.8,
+              '*': 5.2, '/': 4.0, '\\': 4.0, '|': 3.4, '<': 7.8, '>': 7.8,
+              '^': 6.4, '~': 7.2, '$': 7.0, '?': 6.4, '!': 3.6, ';': 3.6,
+              "'": 3.6, '"': 4.4, '(': 4.6, ')': 4.6, '[': 4.2, ']': 4.2,
+              '{': 5.0, '}': 5.0, '_': 6.9 };
+  if (SYM[ch] != null) return SYM[ch];
+  if (ch >= '0' && ch <= '9') return 6.9;
   if (ch >= 'A' && ch <= 'Z') return 8.2;
   var cp = ch.codePointAt(0) || 0;
   if (cp > 127) {
@@ -289,7 +306,9 @@ export function layoutTopology(nodes, links, width, height) {
     var visible = overflow ? sorted.slice(0, Math.max(0, fitRows - 1)) : sorted;
     var hidden = overflow ? sorted.slice(visible.length) : [];
     totalHidden += hidden.length;
-    columns.push({ key: key, label: meta.label, color: meta.color, x: colX, w: colW,
+    // 极窄列层标题缩写（320px/8 列时「融合·定位」必溢出相邻列）
+    columns.push({ key: key, label: colW < 70 ? meta.short : meta.label,
+                   color: meta.color, x: colX, w: colW,
                    count: sorted.length, visibleCount: visible.length,
                    hiddenCount: hidden.length });
     var rowCount = visible.length + (overflow ? 1 : 0);

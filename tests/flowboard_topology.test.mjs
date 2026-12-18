@@ -333,4 +333,23 @@ ok('CJK 截断后模型宽不压计数', [84, 96, 117].every(function (w) {
   return 17 + labelWidthUpper(label, 10.5) <= w - 5 - 12 + 0.01;
 }));
 
+// ── 9. R2 返修：stageOf 首 token/长词干收紧、符号宽、极窄层标题 ──
+eq('visionary 不误判感知（vision 整词）', stageOf('visionary'), 'unknown');
+eq('guardian 不误判控制（guard 整词）', stageOf('guardian'), 'unknown');
+eq('vision_node 进感知', stageOf('vision_node'), 'perception');
+eq('safety_guard 进控制（首 token safety）', stageOf('safety_guard'), 'control');
+eq('首 token 优先 monitor_perception 进平台', stageOf('monitor_perception'), 'platform');
+eq('首 token 优先 perception_monitor 进感知', stageOf('perception_monitor'), 'perception');
+eq('首 token 优先 tor_manager 进控制', stageOf('tor_manager'), 'control');
+eq('首 token 优先 model_ota 进平台', stageOf('model_ota'), 'platform');
+eq('controller 词干进控制', stageOf('controller'), 'control');
+eq('monitoring 词干进平台', stageOf('monitoring'), 'platform');
+ok('@@@@@@ 窄 chip 截断（符号宽）', truncateLabel('@@@@@@', 84, 3, 10.5).endsWith('…'));
+ok('%%%%%% 窄 chip 截断（符号宽）', truncateLabel('%%%%%%', 84, 3, 10.5).endsWith('…'));
+ok('a@b%c#d$e 窄 chip 不探出', truncateLabel('a@b%c#d$e@f%g', 84, 10, 10.5).endsWith('…'));
+var tiny8 = layoutTopology(nodesOf(realNames.concat(['mystery_box'])), [], 320, 176);
+ok('极窄列层标题缩写', tiny8.columns.every(function (c) { return c.label.indexOf('·') < 0; }));
+var wide8 = layoutTopology(nodesOf(realNames.concat(['mystery_box'])), [], 1590, 216);
+ok('宽列层标题全名', wide8.columns.some(function (c) { return c.label === '融合·定位'; }));
+
 done();
