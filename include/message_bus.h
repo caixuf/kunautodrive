@@ -170,20 +170,34 @@ typedef struct MessageBus MessageBus;
 MessageBus* message_bus_create(const char* bus_name);
 
 /**
- * 停止总线并释放所有资源
+ * 停止总线并释放所有资源。
+ *
+ * 生命周期契约：destroy 开始后新 API 调用一律 ERR_BUSY（getter 返回
+ * NULL/-1）；已在途的 API 调用排空后才释放内存，req/reply 等待者以
+ * ERR_BUSY 唤醒。队列中未投递消息被丢弃（loaned release 照常调用）。
+ * 在分发回调或零拷贝回调内调用 destroy 只能延期：标记停止后立即
+ * 返回，调用方须在回调返回后再次 destroy 完成释放。重复/并发 destroy
+ * 与 free 同口径，属调用方错误。destroy 后 bus 指针失效。
+ *
+ * 并发契约：同一 topic 的消息经多分发线程并发投递，不保证顺序，
+ * 订阅回调必须线程安全。
  */
 void message_bus_destroy(MessageBus* bus);
 
 /* ── Pub/Sub ─────────────────────────────────────────────── */
 
 /**
- * 发布消息到指定主题（非阻塞）
+ * 发布消息到指定主题（非阻塞；QOS_BLOCK/RELIABLE 满仓时有界阻塞）
  * @param bus    总线
- * @param topic  主题名（如 "sensor/lidar"）
- * @param sender 发送者名称
- * @param data   数据指针（NULL 表示无负载）
- * @param size   数据字节数（<= MSG_BUS_MAX_DATA_SIZE）
- * @return 0 成功，-1 失败（队列已满或参数非法）
+ * @param topic  主题名（如 "sensor/lidar"），长度须 < MSG_BUS_MAX_TOPIC_LEN，
+ *               超长拒绝（绝不截断防碰撞误投）；"*" 不是可发布 topic
+ * @param sender 发送者名称（可为 NULL，长度须 < MSG_BUS_MAX_SENDER_LEN）
+ * @param data   数据指针（size>0 时不得为 NULL）
+ * @param size   数据字节数（<= MSG_ARENA_MAX_PAYLOAD_SIZE；超过内联容量
+ *               走 ShmArena，arena 不可用时 ERR_OVERFLOW）
+ * @return 0 已入队；ERR_OVERFLOW 队列满或 QoS 丢弃（DROP_LATEST/
+ *         BLOCK 超时）——丢弃如实报错，绝不冒充发布成功；
+ *         ERR_INVALID_PARAM 参数非法；ERR_BUSY 总线正在销毁
  */
 int message_bus_publish(MessageBus* bus, const char* topic, const char* sender,
                         const void* data, uint32_t size);
@@ -192,7 +206,8 @@ int message_bus_publish(MessageBus* bus, const char* topic, const char* sender,
  * 类型化发布：声明 type_name 后总线自动从 TypeRegistry 查 type_id + schema_hash + schema_version
  * 写入 Message 头。订阅端可据此做 type_id+schema_hash 双判（见 serializer_check_compat）。
  *
- * type_name 必须是已注册的 codegen 类型名（如 "ObstacleList"）；未知名 → 退化为普通 publish。
+ * type_name 必须是已注册的 codegen 类型名（如 "ObstacleList"）；
+ * 未注册名返回 ERR_NOT_FOUND，不静默退化为无类型发布。
  */
 int message_bus_publish_typed(MessageBus* bus, const char* topic, const char* sender,
                             const char* type_name,
@@ -200,7 +215,8 @@ int message_bus_publish_typed(MessageBus* bus, const char* topic, const char* se
 
 /**
  * 异步借用发布。总线不复制 payload，分发完成后调用 release_fn。
- * 成功返回后 payload 所有权转移给总线；失败时仍由调用者负责释放。
+ * 成功（0）返回后 payload 所有权转移给总线；失败（含 QoS 丢弃）时
+ * 总线不调用 release_fn，所有权仍归调用者负责释放。
  * 订阅回调须使用 message_bus_message_data()，不可直接假定 msg->data 有效。
  */
 int message_bus_publish_loaned(MessageBus* bus, const char* topic,
@@ -232,9 +248,11 @@ int message_bus_subscribe(MessageBus* bus, const char* topic,
                           MessageCallback callback, void* user_data);
 
 /**
- * 取消订阅
+ * 取消订阅。返回前等待在途回调全部完成，此后可安全释放 user_data；
+ * 从分发/零拷贝回调内反注册时不等（防自死锁），user_data 须活到
+ * 当前回调返回。
  * @param callback 与订阅时相同的回调指针
- * @return 0 成功，-1 未找到
+ * @return 0 成功，ERR_NOT_FOUND 未找到
  */
 int message_bus_unsubscribe(MessageBus* bus, const char* topic, MessageCallback callback);
 
@@ -255,23 +273,27 @@ int message_bus_unsubscribe_ex(MessageBus* bus, const char* topic,
  * @param data       请求数据
  * @param size       数据大小
  * @param reply      输出参数：接收回复消息
- * @param timeout_ms 超时毫秒（0 = 永不超时）
- * @return 0 成功，-1 超时或错误
+ * @param timeout_ms 超时毫秒（0 = 永不超时，但 destroy 会以 ERR_BUSY 唤醒）
+ * @return 0 成功；ERR_NOT_FOUND 无服务注册（立即返回不等超时）；
+ *         ERR_TIMEOUT 超时；ERR_BUSY 总线销毁中；ERR_OVERFLOW 槽位/队列满
  */
 int message_bus_request(MessageBus* bus, const char* topic, const char* sender,
                         const void* data, uint32_t size,
                         Message* reply, uint32_t timeout_ms);
 
 /**
- * 注册服务（req/reply 服务端）
- * @return 0 成功，-1 主题已注册或参数非法
+ * 注册服务（req/reply 服务端）。handler 在锁外执行，可安全调用
+ * register/unregister_service 与 publish；只能填 reply 的 payload，
+ * data_size 超内联容量视为非法产出，请求方得 ERR_INTERNAL。
+ * @return 0 成功，ERR_BUSY 主题已注册，ERR_INVALID_PARAM 参数非法
  */
 int message_bus_register_service(MessageBus* bus, const char* topic,
                                   ServiceHandler handler, void* user_data);
 
 /**
- * 注销服务
- * @return 0 成功，-1 未找到
+ * 注销服务。返回前等待在途 handler 完成（handler 内自注销除外），
+ * 此后可安全释放 user_data。
+ * @return 0 成功，ERR_NOT_FOUND 未找到
  */
 int message_bus_unregister_service(MessageBus* bus, const char* topic);
 
@@ -315,8 +337,9 @@ int message_bus_subscribe_zero_copy(MessageBus*      bus,
                                      void*            user_data);
 
 /**
- * 取消零拷贝订阅
- * @return 0 成功，-1 未找到
+ * 取消零拷贝订阅。返回前等待在途回调完成（回调内反注册除外），
+ * 此后可安全释放 user_data。
+ * @return 0 成功，ERR_NOT_FOUND 未找到
  */
 int message_bus_unsubscribe_zero_copy(MessageBus*      bus,
                                        const char*      topic,
@@ -333,8 +356,10 @@ int message_bus_unsubscribe_zero_copy(MessageBus*      bus,
  * 适用场景：大块数据（点云、图像帧等）对延迟敏感的场景。
  *
  * @param data      指向待发布数据的指针（函数返回前始终有效）
- * @param data_size 数据字节数（<= MSG_BUS_MAX_DATA_SIZE）
- * @return 成功通知的零拷贝订阅者数量，-1 表示参数非法
+ * @param data_size 数据字节数（<= MSG_ARENA_MAX_PAYLOAD_SIZE）
+ * @return 成功通知的零拷贝订阅者数量；copy 路径入队失败/QoS 丢弃时
+ *         返回负错误码（即使零拷贝订阅者已通知）；参数非法
+ *         ERR_INVALID_PARAM。remap 对两条路径同口径生效。
  */
 int message_bus_publish_zero_copy(MessageBus*  bus,
                                    const char*  topic,
@@ -416,14 +441,16 @@ typedef struct {
 } TopicStats;
 
 /**
- * 为指定 topic 设置 QoS 策略。
- * 必须在首次 publish 之前调用以生效。
- * @return 0 成功, -1 topic 名非法
+ * 为指定 topic 设置 QoS 策略（建议首次 publish 之前调用）。
+ * 枚举值非法或 depth 超全部分片总容量返回 ERR_INVALID_PARAM，
+ * 不静默降级为默认策略。
+ * @return 0 成功，ERR_INVALID_PARAM 参数非法，ERR_OVERFLOW topic 表满
  */
 int message_bus_set_topic_qos(MessageBus* bus, const char* topic,
                               const TopicQos* qos);
 
-/** 获取 topic 的 QoS 配置 */
+/** 获取 topic 的 QoS 配置。返回内部指针：仅 bus 存活且无人并发
+ *  set_topic_qos 时可读，调用方不得写入；不存在返回 NULL。 */
 const TopicQos* message_bus_get_topic_qos(MessageBus* bus, const char* topic);
 
 /**

@@ -833,21 +833,19 @@ static void test_bus_qos_drop_oldest(void) {
 }
 
 static void test_bus_long_topic_truncation(void) {
-    TEST("bus long topic (>cap-1) maps to one truncated entry");
+    /* ①b: 超长 topic 一律拒绝，绝不截断——截断会让仅尾部不同的两个
+     * topic 碰撞误投（旧断言"映射到一个截断条目"正是该假成功形态）。 */
+    TEST("bus long topic (>cap-1) rejected, never truncated");
     MessageBus* bus = message_bus_create("test_long_topic");
     char topic[MSG_BUS_MAX_TOPIC_LEN + 8];
     memset(topic, 'a', sizeof(topic) - 1);
     topic[sizeof(topic) - 1] = '\0';
     int v = 1;
-    ASSERT_EQ(message_bus_publish(bus, topic, "tester", &v, sizeof(v)), 0,
-              "publish 1");
-    ASSERT_EQ(message_bus_publish(bus, topic, "tester", &v, sizeof(v)), 0,
-              "publish 2");
-
+    ASSERT_EQ(message_bus_publish(bus, topic, "tester", &v, sizeof(v)),
+              ERR_INVALID_PARAM, "long topic publish must reject");
     TopicStats st[4];
     int n = message_bus_get_all_topic_stats(bus, st, 4);
-    ASSERT_EQ(n, 1, "long topic must not create duplicate entries (got %d)", n);
-    ASSERT_EQ((int)st[0].publish_count, 2, "both publishes in one entry");
+    ASSERT_EQ(n, 0, "rejected publish must not create topic entry (got %d)", n);
     message_bus_destroy(bus);
     PASS();
 }

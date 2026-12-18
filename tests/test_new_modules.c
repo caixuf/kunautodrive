@@ -339,6 +339,450 @@ static void test_bus_req_reply(void) {
 }
 
 /* ══════════════════════════════════════════════════════════ */
+/* ①b message_bus 硬伤负例（假成功/并发/生命周期）            */
+/* ══════════════════════════════════════════════════════════ */
+
+typedef struct {
+    pthread_mutex_t m;
+    pthread_cond_t  cv;
+    int entered;
+    int release;
+    int count;
+    char last_sender[MSG_BUS_MAX_SENDER_LEN];
+    uint32_t last_size;
+} BlockCtx;
+
+static void block_cb(const Message* msg, void* ud) {
+    BlockCtx* c = (BlockCtx*)ud;
+    pthread_mutex_lock(&c->m);
+    c->entered++;
+    c->count++;
+    snprintf(c->last_sender, sizeof(c->last_sender), "%s", msg->sender);
+    c->last_size = msg->data_size;
+    pthread_cond_broadcast(&c->cv);
+    while (!c->release) pthread_cond_wait(&c->cv, &c->m);
+    pthread_mutex_unlock(&c->m);
+}
+
+static void capture_cb(const Message* msg, void* ud) {
+    BlockCtx* c = (BlockCtx*)ud;
+    pthread_mutex_lock(&c->m);
+    c->entered++;
+    c->count++;
+    snprintf(c->last_sender, sizeof(c->last_sender), "%s", msg->sender);
+    c->last_size = msg->data_size;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->m);
+}
+
+static void block_wait_entered(BlockCtx* c, int n) {
+    pthread_mutex_lock(&c->m);
+    while (c->entered < n) pthread_cond_wait(&c->cv, &c->m);
+    pthread_mutex_unlock(&c->m);
+}
+
+static void block_release(BlockCtx* c) {
+    pthread_mutex_lock(&c->m);
+    c->release = 1;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->m);
+}
+
+#define BLOCK_CTX_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, \
+                         0, 0, 0, "", 0 }
+
+static void test_bus_reject_invalid(void) {
+    TEST("bus rejects long/colliding topic, bad payload, unknown type");
+    MessageBus* bus = message_bus_create("test_reject");
+    ASSERT(bus != NULL, "bus create failed");
+    BlockCtx c = BLOCK_CTX_INIT;
+    /* 仅在第 64 字节后不同的两个 topic：旧实现截断碰撞误投 */
+    char topic_a[80], topic_b[80];
+    memset(topic_a, 'a', 70); topic_a[70] = 'A'; topic_a[71] = '\0';
+    memset(topic_b, 'a', 70); topic_b[70] = 'B'; topic_b[71] = '\0';
+    int v = 1;
+    ASSERT_EQ(message_bus_publish(bus, topic_a, "t", &v, sizeof(v)),
+              ERR_INVALID_PARAM, "long topic publish must reject");
+    ASSERT_EQ(message_bus_subscribe(bus, topic_b, capture_cb, &c),
+              ERR_INVALID_PARAM, "long topic subscribe must reject");
+    ASSERT_EQ(message_bus_publish(bus, "*", "t", &v, sizeof(v)),
+              ERR_INVALID_PARAM, "publish to wildcard must reject");
+    ASSERT_EQ(message_bus_publish(bus, "", "t", &v, sizeof(v)),
+              ERR_INVALID_PARAM, "empty topic must reject");
+    ASSERT_EQ(message_bus_publish(bus, "t/ok", "t", NULL, 4),
+              ERR_INVALID_PARAM, "NULL data with size must reject");
+    ASSERT_EQ(message_bus_publish_typed(bus, "t/ok", "t", "NoSuchTypeXYZ",
+                                        &v, sizeof(v)),
+              ERR_NOT_FOUND, "unknown typed publish must not downgrade");
+    char long_sender[80];
+    memset(long_sender, 's', 70); long_sender[70] = '\0';
+    ASSERT_EQ(message_bus_publish(bus, "t/ok", long_sender, &v, sizeof(v)),
+              ERR_INVALID_PARAM, "long sender must reject");
+    TopicQos bad_qos = { .reliability = (QosReliability)99, .depth = 8,
+                         .policy = QOS_DROP_OLDEST, .transport = TRANSPORT_INTRA };
+    ASSERT_EQ(message_bus_set_topic_qos(bus, "t/ok", &bad_qos),
+              ERR_INVALID_PARAM, "invalid QoS enum must reject");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_bus_qos_drop_reports_error(void) {
+    TEST("bus QoS drop reports error (publish/loaned/zero-copy)");
+    MessageBus* bus = message_bus_create("test_qos_drop_err");
+    TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 1,
+                   .policy = QOS_DROP_LATEST, .transport = TRANSPORT_INTRA };
+    ASSERT_EQ(message_bus_set_topic_qos(bus, "t/full", &q), 0, "set qos");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/full", block_cb, &c);
+    int v = 1;
+    ASSERT_EQ(message_bus_publish(bus, "t/full", "t", &v, sizeof(v)), 0,
+              "first publish");
+    block_wait_entered(&c, 1);   /* 回调阻塞中，pending=1=depth */
+    ASSERT_EQ(message_bus_publish(bus, "t/full", "t", &v, sizeof(v)),
+              ERR_OVERFLOW, "DROP_LATEST must report, not fake success");
+
+    LoanedCounter lc = { .m = PTHREAD_MUTEX_INITIALIZER };
+    int* loaned = (int*)malloc(sizeof(int));
+    *loaned = 9;
+    ASSERT_EQ(message_bus_publish_loaned(bus, "t/full", "t", loaned,
+                                         sizeof(int), loaned_release_cb, &lc),
+              ERR_OVERFLOW, "loaned QoS drop must report error");
+    pthread_mutex_lock(&lc.m);
+    int released = lc.released;
+    pthread_mutex_unlock(&lc.m);
+    ASSERT_EQ(released, 0, "failed loaned must not be released by bus");
+    free(loaned);   /* 所有权仍归调用方 */
+
+    ASSERT(message_bus_publish_zero_copy(bus, "t/full", "t", &v, sizeof(v)) < 0,
+           "zero-copy copy-path drop must report error");
+    block_release(&c);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+typedef struct {
+    MessageBus* bus;
+    const char* topic;
+    MessageCallback cb;
+    void* ud;
+    int rc;
+    volatile int done;
+} UnsubArg;
+
+static void* unsub_thread(void* arg) {
+    UnsubArg* a = (UnsubArg*)arg;
+    a->rc = message_bus_unsubscribe(a->bus, a->topic, a->cb);
+    a->done = 1;
+    return NULL;
+}
+
+static void test_bus_unsubscribe_waits_inflight(void) {
+    TEST("bus unsubscribe waits for in-flight callback");
+    MessageBus* bus = message_bus_create("test_unsub_wait");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/block", block_cb, &c);
+    int v = 1;
+    message_bus_publish(bus, "t/block", "t", &v, sizeof(v));
+    block_wait_entered(&c, 1);
+
+    UnsubArg a = { bus, "t/block", block_cb, &c, -99, 0 };
+    pthread_t th;
+    pthread_create(&th, NULL, unsub_thread, &a);
+    usleep(100000);
+    ASSERT(!a.done, "unsubscribe returned while callback in flight");
+    block_release(&c);
+    pthread_join(th, NULL);
+    ASSERT_EQ(a.rc, 0, "unsubscribe rc");
+    message_bus_publish(bus, "t/block", "t", &v, sizeof(v));
+    usleep(50000);
+    pthread_mutex_lock(&c.m);
+    int count = c.count;
+    pthread_mutex_unlock(&c.m);
+    ASSERT_EQ(count, 1, "no delivery after unsubscribe");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void zc_block_cb(const char* topic, const char* sender, uint32_t id,
+                        uint64_t ts, const void* data, uint32_t size,
+                        void* ud) {
+    (void)topic; (void)sender; (void)id; (void)ts; (void)data; (void)size;
+    BlockCtx* c = (BlockCtx*)ud;
+    pthread_mutex_lock(&c->m);
+    c->entered++;
+    c->count++;
+    pthread_cond_broadcast(&c->cv);
+    while (!c->release) pthread_cond_wait(&c->cv, &c->m);
+    pthread_mutex_unlock(&c->m);
+}
+
+typedef struct {
+    MessageBus* bus;
+    int rc;
+    volatile int done;
+} ZcArg;
+
+static void* zc_publish_thread(void* arg) {
+    ZcArg* a = (ZcArg*)arg;
+    int v = 3;
+    a->rc = message_bus_publish_zero_copy(a->bus, "t/zcblock", "t",
+                                         &v, sizeof(v));
+    a->done = 1;
+    return NULL;
+}
+
+static void* zc_unsub_thread(void* arg) {
+    ZcArg* a = (ZcArg*)arg;
+    a->rc = message_bus_unsubscribe_zero_copy(a->bus, "t/zcblock",
+                                             zc_block_cb);
+    a->done = 1;
+    return NULL;
+}
+
+static void test_bus_zc_unsubscribe_waits(void) {
+    TEST("bus zero-copy unsubscribe waits for in-flight callback");
+    MessageBus* bus = message_bus_create("test_zc_unsub_wait");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe_zero_copy(bus, "t/zcblock", zc_block_cb, &c);
+    ZcArg pub = { bus, -99, 0 }, unsub = { bus, -99, 0 };
+    pthread_t pub_th, unsub_th;
+    pthread_create(&pub_th, NULL, zc_publish_thread, &pub);
+    block_wait_entered(&c, 1);
+    pthread_create(&unsub_th, NULL, zc_unsub_thread, &unsub);
+    usleep(100000);
+    ASSERT(!unsub.done, "zc unsubscribe returned while callback in flight");
+    block_release(&c);
+    pthread_join(pub_th, NULL);
+    pthread_join(unsub_th, NULL);
+    ASSERT_EQ(unsub.rc, 0, "zc unsubscribe rc");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void svc_echo2(const Message* req, Message* reply, void* ud) {
+    (void)ud;
+    reply->data_size = req->data_size;
+    if (req->data_size > 0) memcpy(reply->data, req->data, req->data_size);
+}
+
+static void svc_register_other(const Message* req, Message* reply, void* ud) {
+    MessageBus* bus = (MessageBus*)ud;
+    (void)req;
+    /* handler 内注册/注销服务：旧实现持 svc_mutex 调用 handler 必死锁 */
+    message_bus_register_service(bus, "svc/b", svc_echo2, NULL);
+    message_bus_unregister_service(bus, "svc/a");
+    reply->data_size = 0;
+}
+
+static void svc_oversize_reply(const Message* req, Message* reply, void* ud) {
+    (void)req; (void)ud;
+    reply->data_size = MSG_INLINE_MAX_SIZE + 100;   /* 非法产出 */
+}
+
+static void test_bus_service_lifecycle(void) {
+    TEST("bus service: no-service fast fail, handler reentrancy, bad reply");
+    MessageBus* bus = message_bus_create("test_svc_life");
+    Message reply;
+    int v = 5;
+    ASSERT_EQ(message_bus_request(bus, "svc/none", "t", &v, sizeof(v),
+                                  &reply, 5000),
+              ERR_NOT_FOUND, "no service must fail fast, not timeout");
+    ASSERT_EQ(message_bus_register_service(bus, "svc/a", svc_register_other,
+                                           bus),
+              0, "register a");
+    ASSERT_EQ(message_bus_register_service(bus, "svc/a", svc_echo2, NULL),
+              ERR_BUSY, "duplicate register must report");
+    ASSERT_EQ(message_bus_request(bus, "svc/a", "t", &v, sizeof(v),
+                                  &reply, 2000),
+              0, "request a (handler registers b, unregisters a)");
+    ASSERT_EQ(message_bus_request(bus, "svc/b", "t", &v, sizeof(v),
+                                  &reply, 2000),
+              0, "request b registered from handler");
+    int got = 0;
+    memcpy(&got, reply.data, sizeof(got));
+    ASSERT_EQ(got, 5, "echo payload");
+    ASSERT_EQ(message_bus_request(bus, "svc/a", "t", &v, sizeof(v),
+                                  &reply, 2000),
+              ERR_NOT_FOUND, "a unregistered itself");
+    message_bus_register_service(bus, "svc/bad", svc_oversize_reply, NULL);
+    ASSERT_EQ(message_bus_request(bus, "svc/bad", "t", &v, sizeof(v),
+                                  &reply, 2000),
+              ERR_INTERNAL, "oversize reply must not reach requester");
+    ASSERT_EQ(message_bus_request(bus, "svc/b", "t", NULL, 4, &reply, 100),
+              ERR_INVALID_PARAM, "NULL data with size must reject");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void svc_block(const Message* req, Message* reply, void* ud) {
+    BlockCtx* c = (BlockCtx*)ud;
+    (void)req;
+    pthread_mutex_lock(&c->m);
+    c->entered++;
+    pthread_cond_broadcast(&c->cv);
+    while (!c->release) pthread_cond_wait(&c->cv, &c->m);
+    pthread_mutex_unlock(&c->m);
+    reply->data_size = 0;
+}
+
+typedef struct {
+    MessageBus* bus;
+    int rc;
+    volatile int done;
+} ReqArg;
+
+static void* request_thread(void* arg) {
+    ReqArg* a = (ReqArg*)arg;
+    Message reply;
+    int v = 1;
+    a->rc = message_bus_request(a->bus, "svc/block", "t", &v, sizeof(v),
+                                &reply, 0 /* 永不超时 */);
+    a->done = 1;
+    return NULL;
+}
+
+static void* destroy_thread(void* arg) {
+    ReqArg* a = (ReqArg*)arg;
+    message_bus_destroy(a->bus);
+    a->done = 1;
+    return NULL;
+}
+
+static void test_bus_destroy_wakes_request(void) {
+    TEST("bus destroy wakes request waiter and rejects new publish");
+    MessageBus* bus = message_bus_create("test_destroy_wake");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_register_service(bus, "svc/block", svc_block, &c);
+    ReqArg req = { bus, -99, 0 }, dst = { bus, 0, 0 };
+    pthread_t req_th, dst_th;
+    pthread_create(&req_th, NULL, request_thread, &req);
+    block_wait_entered(&c, 1);
+    pthread_create(&dst_th, NULL, destroy_thread, &dst);
+    pthread_join(req_th, NULL);   /* destroy 必须唤醒永等请求 */
+    ASSERT_EQ(req.rc, ERR_BUSY, "request aborted by destroy");
+    int v = 1;
+    ASSERT_EQ(message_bus_publish(bus, "t/late", "t", &v, sizeof(v)),
+              ERR_BUSY, "publish during destroy must reject");
+    ASSERT(!dst.done, "destroy must wait blocked handler via join");
+    block_release(&c);
+    pthread_join(dst_th, NULL);
+    PASS();
+}
+
+static void test_bus_sender_not_stale(void) {
+    TEST("bus NULL sender does not inherit pooled message sender");
+    MessageBus* bus = message_bus_create("test_sender");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/sender", capture_cb, &c);
+    int v = 1;
+    message_bus_publish(bus, "t/sender", "alice", &v, sizeof(v));
+    block_wait_entered(&c, 1);
+    message_bus_publish(bus, "t/sender", NULL, &v, sizeof(v));
+    block_wait_entered(&c, 2);
+    pthread_mutex_lock(&c.m);
+    char sender[MSG_BUS_MAX_SENDER_LEN];
+    snprintf(sender, sizeof(sender), "%s", c.last_sender);
+    pthread_mutex_unlock(&c.m);
+    ASSERT(sender[0] == '\0', "NULL sender delivered as '%s'", sender);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_bus_slot_reuse_cycles(void) {
+    TEST("bus service/zc/remap slots reusable across cycles");
+    MessageBus* bus = message_bus_create("test_slot_reuse");
+    BlockCtx c = BLOCK_CTX_INIT;
+    for (int i = 0; i < 100; i++) {
+        ASSERT_EQ(message_bus_register_service(bus, "svc/cycle",
+                                               svc_echo2, NULL),
+                  0, "register cycle %d", i);
+        ASSERT_EQ(message_bus_unregister_service(bus, "svc/cycle"), 0,
+                  "unregister cycle %d", i);
+    }
+    for (int i = 0; i < 300; i++) {
+        ASSERT_EQ(message_bus_subscribe_zero_copy(bus, "t/cycle",
+                                                  zc_block_cb, &c),
+                  0, "zc subscribe cycle %d", i);
+        ASSERT_EQ(message_bus_unsubscribe_zero_copy(bus, "t/cycle",
+                                                    zc_block_cb),
+                  0, "zc unsubscribe cycle %d", i);
+    }
+    for (int i = 0; i < 50; i++) {
+        ASSERT_EQ(message_bus_add_remap(bus, "t/from", "t/to"), 0,
+                  "remap add cycle %d", i);
+        ASSERT_EQ(message_bus_remove_remap(bus, "t/from"), 0,
+                  "remap remove cycle %d", i);
+    }
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_bus_pending_accounting(void) {
+    TEST("bus pending accounting balances under DROP_LATEST burst");
+    MessageBus* bus = message_bus_create("test_pending");
+    TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 4,
+                   .policy = QOS_DROP_LATEST, .transport = TRANSPORT_INTRA };
+    message_bus_set_topic_qos(bus, "t/burst", &q);
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/burst", capture_cb, &c);
+    int successes = 0;
+    for (int i = 0; i < 200; i++) {
+        if (message_bus_publish(bus, "t/burst", "t", &i, sizeof(i)) == 0)
+            successes++;
+    }
+    usleep(300000);
+    TopicStats st;
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/burst", &st), 0, "stats");
+    ASSERT_EQ(message_bus_topic_pending(bus, "t/burst"), 0,
+              "pending must drain to 0 (no underflow wedge)");
+    ASSERT_EQ((int)st.publish_count, successes, "publish_count");
+    ASSERT_EQ((int)st.deliver_count, successes, "deliver_count");
+    ASSERT_EQ((int)st.drop_count, 200 - successes, "drop_count");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_bus_loan_commit_accounting(void) {
+    TEST("bus loan_commit accounted, invalid ref/type rejected");
+    MessageBus* bus = message_bus_create("test_loan_commit");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/loan", capture_cb, &c);
+    ShmPayloadRef ref;
+    void* ptr = NULL;
+    ASSERT_EQ(message_bus_loan_begin(bus, 8192, &ref, &ptr), 0, "loan begin");
+    memset(ptr, 0x5A, 8192);
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loan", "t", NULL, &ref, ptr,
+                                      8192),
+              0, "loan commit");
+    block_wait_entered(&c, 1);
+    pthread_mutex_lock(&c.m);
+    uint32_t size = c.last_size;
+    pthread_mutex_unlock(&c.m);
+    ASSERT_EQ((int)size, 8192, "delivered size");
+    usleep(50000);
+    TopicStats st;
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/loan", &st), 0, "stats");
+    ASSERT_EQ((int)st.publish_count, 1, "loan_commit publish_count");
+    ASSERT_EQ(message_bus_topic_pending(bus, "t/loan"), 0, "pending drains");
+
+    ShmPayloadRef bad_ref;
+    memset(&bad_ref, 0, sizeof(bad_ref));
+    bad_ref.size = 16;
+    char dummy[16] = {0};
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loan", "t", NULL, &bad_ref,
+                                      dummy, 16),
+              ERR_INVALID_PARAM, "forged ref must reject");
+    ShmPayloadRef ref2;
+    void* ptr2 = NULL;
+    ASSERT_EQ(message_bus_loan_begin(bus, 64, &ref2, &ptr2), 0, "loan2");
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loan", "t", "NoSuchTypeXYZ",
+                                      &ref2, ptr2, 64),
+              ERR_NOT_FOUND, "unknown loan type must reject");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ══════════════════════════════════════════════════════════ */
 /* Task Manager Tests                                         */
 /* ══════════════════════════════════════════════════════════ */
 
@@ -1015,6 +1459,16 @@ int main(void) {
     test_message_data_invalid_shm_ref();
     test_bus_subscribe_publish_race();
     test_bus_req_reply();
+    test_bus_reject_invalid();
+    test_bus_qos_drop_reports_error();
+    test_bus_unsubscribe_waits_inflight();
+    test_bus_zc_unsubscribe_waits();
+    test_bus_service_lifecycle();
+    test_bus_destroy_wakes_request();
+    test_bus_sender_not_stale();
+    test_bus_slot_reuse_cycles();
+    test_bus_pending_accounting();
+    test_bus_loan_commit_accounting();
 
     /* ── Task Manager ───────────────────────── */
     printf("\n═══ Task Manager ═══\n");
