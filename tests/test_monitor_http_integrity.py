@@ -979,6 +979,18 @@ def main() -> int:
             #   helper 里出现即污染；dispatch 段内 close 只
             #   认 close(fd) 响应面、memset/memcpy 只认本地
             #   数组/&本地目标，写任意 fd/FILE/ms 即副作用。
+            # R10（R9 两席 8.9/8.9）再收五格：⑪状态直写
+            #   ——成员/解引用/下标赋值不经调用也是副作用，
+            #   ms->running=false 在 helper/分支内即污染，
+            #   本地结构体/数组写不误杀；⑫参数写原语与
+            #   能力型名字——memcpy/snprintf/free/waitpid/
+            #   join/unlock/read/fdopen 只认本地自有目标或
+            #   逐名登记函数；⑬别名来源——本地句柄例外只
+            #   认初始化自有来源，参数/成员拷贝一跳不洗白；
+            #   ⑭全局声明全集——多声明符逐名、小写 typedef
+            #   类型、非 static 函数指针、struct 类型表、
+            #   函数内 static 状态全登记；⑮间接调用全形态
+            #   ——下标/成员/解引用被调用表达式默认副作用。
             # 危险原语/未登记外部调用污染所在函数，再沿
             # 调用+回调边传递；dispatch 分支 body（扣嵌套）
             # 触到污染即副作用分支。POST 副作用集须恰等于
@@ -1061,6 +1073,104 @@ def main() -> int:
                            "monitor_server_get_freshness_stats"},
                 "pthread_cond_signal": {
                     "monitor_server_inject_dashboard_json"},
+            }
+
+            # 能力型名字语义（R10）：free/waitpid/join/unlock/
+            # read/fdopen/memcpy/snprintf 等不是只读——作用于
+            # 参数/成员/全局目标即副作用，只许逐名登记的现存
+            # 函数内出现；作用于本函数本地自有目标（本地数组/
+            # &本地/open/malloc/read_file 等自有句柄）不误杀。
+            # 新 helper 里 free(p)/waitpid(-1)/join(ms->thread)
+            # 不再按名当只读。dispatch 段同口径（见 _seg_effect）。
+            _CAPABILITY_ALLOWED = {
+                "free": {"client_thread_fn", "dashboard_schema_ok",
+                         "exec_incident_trace", "exec_python_tool",
+                         "gzip_compress", "handle_client",
+                         "handle_sse", "monitor_server_destroy",
+                         "monitor_server_inject_dashboard_json",
+                         "read_post_body", "send_response_full_bytes",
+                         "serve_json_snapshot", "server_thread_fn"},
+                "realloc": {"ensure_heap_buf", "exec_collect"},
+                "cJSON_Delete": {"exec_incident_trace",
+                                 "monitor_server_inject_dashboard_json"},
+                "cJSON_free": set(),
+                "waitpid": {"exec_collect", "route_demo_stop"},
+                "pthread_join": {"monitor_server_stop"},
+                "pthread_detach": {"server_thread_fn"},
+                "pthread_mutex_lock": {
+                    "build_cached_dashboard_json_dyn",
+                    "build_sse_json_dyn", "client_thread_fn",
+                    "fresh_bump", "fresh_snapshot", "handle_sse",
+                    "monitor_server_dashboard_age_sec",
+                    "monitor_server_get_remote_stats_summary",
+                    "monitor_server_inject_dashboard_json",
+                    "monitor_server_inject_remote_stats",
+                    "monitor_server_set_ipc_health",
+                    "monitor_server_stats_age_sec",
+                    "monitor_server_stop", "readiness_snapshot",
+                    "route_demo_stop", "server_thread_fn"},
+                "pthread_mutex_unlock": {
+                    "build_cached_dashboard_json_dyn",
+                    "build_sse_json_dyn", "client_thread_fn",
+                    "fresh_bump", "fresh_snapshot", "handle_sse",
+                    "monitor_server_dashboard_age_sec",
+                    "monitor_server_get_remote_stats_summary",
+                    "monitor_server_inject_dashboard_json",
+                    "monitor_server_inject_remote_stats",
+                    "monitor_server_set_ipc_health",
+                    "monitor_server_stats_age_sec",
+                    "monitor_server_stop", "readiness_snapshot",
+                    "route_demo_stop", "server_thread_fn"},
+                "pthread_cond_timedwait": {"handle_sse"},
+                "pthread_cond_wait": set(),
+                "read": {"close_after_drain", "exec_collect",
+                         "handle_client", "read_post_body"},
+                "fdopen": set(),
+                "memcpy": {"build_cached_dashboard_json_dyn",
+                           "handle_client", "handle_sse",
+                           "header_value",
+                           "monitor_server_inject_dashboard_json",
+                           "read_post_body"},
+                "memmove": set(),
+                "snprintf": {"build_cached_dashboard_json_dyn",
+                             "exec_send_result", "guard_403",
+                             "host_is_allowed",
+                             "monitor_server_create",
+                             "monitor_server_inject_dashboard_json",
+                             "monitor_server_inject_remote_stats",
+                             "resolve_tools_script_path",
+                             "send_response_full_bytes",
+                             "send_response_ka", "server_thread_fn"},
+                "vsnprintf": {"appendf_dyn"},
+                "sprintf": set(), "strcpy": set(),
+                "strncpy": set(), "strcat": set(),
+            }
+            # 状态直写登记（R10）：成员/解引用/下标赋值不经
+            # 调用也是副作用。现存函数里写参数成员/出参的
+            # 逐名登记；新 helper 里 ms->running=false、
+            # *out=x、p[i]=x 即污染。本地结构体字段/本地
+            # 数组/本地自有指针的写不误杀（目标语义判定）。
+            _STATE_WRITE_ALLOWED = {
+                "appendf_dyn", "build_cached_dashboard_json_dyn",
+                "build_sse_json_dyn", "client_thread_fn",
+                "dashboard_schema_ok", "ensure_heap_buf",
+                "exec_collect", "exec_incident_trace",
+                "exec_python_tool", "gzip_compress",
+                "handle_client", "handle_sse", "header_value",
+                "json_safe_str", "monitor_server_create",
+                "monitor_server_destroy",
+                "monitor_server_get_freshness_stats",
+                "monitor_server_get_remote_stats_summary",
+                "monitor_server_inject_dashboard_json",
+                "monitor_server_inject_remote_stats",
+                "monitor_server_is_ready",
+                "monitor_server_set_ipc_health",
+                "monitor_server_start", "monitor_server_stop",
+                "parse_content_length_value", "parse_ipv4_strict",
+                "path_last_sep", "read_file", "read_post_body",
+                "resolve_tools_script_path", "route_demo_stop",
+                "send_response_full_bytes", "serve_json_snapshot",
+                "server_thread_fn", "sse_flatten_payload",
             }
 
             def _strip_c(text, keep_strings):
@@ -1242,6 +1352,158 @@ def main() -> int:
                         or name in ("fopen", "freopen",
                                     "open", "openat"))
 
+            _OWNED_CALLS = {
+                "open", "fopen", "malloc", "calloc",
+                "cJSON_CreateArray", "cJSON_CreateObject",
+                "cJSON_Parse", "cJSON_ParseWithLengthOpts",
+                "cJSON_PrintUnformatted", "cJSON_Duplicate",
+                "read_file", "gzip_compress",
+            }
+
+            def _func_ctx(body, body_str, sig_params, globals_):
+                # 参数/本地/别名/自有四集（R10）：本地句柄例外
+                # 只认初始化来源为自有（open/fopen/malloc/
+                # read_file/本地数组派生），参数/成员/全局拷贝
+                # 一跳别名不洗白。sig_params 为形参文本。
+                params = set()
+                for _p in _split_args(sig_params):
+                    _ids = _re.findall(r"[A-Za-z_]\w*", _p)
+                    _ids = [i for i in _ids if i not in (
+                        "const", "unsigned", "signed", "struct",
+                        "enum", "volatile", "void", "static")]
+                    if len(_ids) >= 2:
+                        params.add(_ids[-1])
+                    elif _ids and "*" in _p:
+                        params.add(_ids[-1])
+                locals_, arrays = set(), set()
+                for _dm in _re.finditer(
+                        r"(?:^|[;{(\n]\s*)"
+                        r"(?:static\s+|const\s+|volatile\s+|"
+                        r"unsigned\s+|signed\s+|struct\s+\w+\s+|"
+                        r"enum\s+\w+\s+)*"
+                        r"[A-Za-z_]\w*(?:\s*\*+)?\s+"
+                        r"([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*"
+                        r"(?:=|;|,|\))", body):
+                    locals_.add(_dm.group(1))
+                    if _dm.group(2):
+                        arrays.add(_dm.group(1))
+                for _dm in _re.finditer(
+                        r"\b(?:struct|union|enum)\s+"
+                        r"(?:[A-Za-z_]\w*\s*)?"
+                        r"(?:\{[^}]*\}\s*)?"
+                        r"([A-Za-z_]\w*)\s*"
+                        r"(?:\[[^\]]*\])?\s*(?:=|;|,)",
+                        body):
+                    locals_.add(_dm.group(1))
+                locals_ -= params
+                alias, owned = set(), set(arrays)
+                # 赋值/初始化传播：RHS 引用参数/成员/全局/别名
+                # 即别名；RHS 是自有调用或只引用本地即自有。
+                for _ in range(4):
+                    for _am in _re.finditer(
+                            r"\b([A-Za-z_]\w*)\s*=(?!=)\s*([^;]+);",
+                            body):
+                        _name, _rhs = _am.group(1), _am.group(2)
+                        if _name not in locals_:
+                            continue
+                        _call = _re.search(
+                            r"\b([A-Za-z_]\w*)\s*\(", _rhs)
+                        if _call and _call.group(1) in _OWNED_CALLS:
+                            owned.add(_name)
+                            alias.discard(_name)
+                            continue
+                        if _call and _call.group(1) == "fdopen":
+                            _a = _call_args(body_str, body,
+                                            _am.start(2)
+                                            + _call.start())
+                            if _a and _re.fullmatch(
+                                    r"[A-Za-z_]\w*", _a[0]) and \
+                                    _a[0] in owned:
+                                owned.add(_name)
+                                alias.discard(_name)
+                            else:
+                                alias.add(_name)
+                            continue
+                        _rhs_ids = set(_re.findall(
+                            r"\b([A-Za-z_]\w*)\b", _rhs))
+                        if "->" in _rhs or _rhs_ids & (
+                                params | alias | globals_):
+                            if _name not in owned:
+                                alias.add(_name)
+                        elif _rhs_ids & owned or \
+                                _re.fullmatch(
+                                    r"\s*&?\s*[A-Za-z_]\w*"
+                                    r"(?:\s*[+\-]\s*\w+)?\s*",
+                                    _rhs) and _rhs_ids <= locals_:
+                            owned.add(_name)
+                            alias.discard(_name)
+                return params, locals_, arrays, alias, owned
+
+            def _is_local_target(expr, ctx):
+                params, locals_, arrays, alias, owned = ctx
+                _e = expr.strip()
+                _e = _re.sub(r"^\(\s*[A-Za-z_][\w\s\*]*\)\s*",
+                             "", _e)
+                if _re.fullmatch(r"&[A-Za-z_]\w*", _e):
+                    return _e[1:] in locals_
+                _m = _re.match(r"([A-Za-z_]\w*)", _e)
+                if not _m:
+                    return False
+                _base = _m.group(1)
+                if _base in params or _base in alias:
+                    return False
+                if _base in arrays or _base in owned:
+                    return True
+                # 本地变量本身（非别名）：free(body) 的 body
+                # 是本地持有者；参数/成员拷贝已进 alias 集，
+                # 不在此列。
+                return _base in locals_ and _e == _base
+
+            def _state_write_hit(seg, ctx):
+                # 成员/解引用/下标赋值与 ++/--（R10）：目标
+                # 基名是参数/别名/未知即状态写；本地结构体
+                # 字段、本地数组、本地自有指针不误杀。
+                params, locals_, arrays, alias, owned = ctx
+                def _bad_base(base):
+                    return base in params or base in alias or \
+                        base not in locals_
+                for _m in _re.finditer(
+                        r"\b([A-Za-z_]\w*)\s*(?:->|\.)\s*"
+                        r"[A-Za-z_]\w*(?:\s*\[[^\]]*\])?\s*"
+                        r"(?:\+\+|--|[-+*/%&|^]?=(?![=]))", seg):
+                    if _m.group(0).rstrip().endswith("=") and \
+                            len(_m.group(0)) >= 2 and \
+                            _m.group(0)[-2] in "<>!":
+                        continue
+                    if _bad_base(_m.group(1)):
+                        return True
+                for _m in _re.finditer(
+                        r"(?:^|[;{}(,]\s*|\breturn\s+)"
+                        r"\*\s*([A-Za-z_]\w*)\s*"
+                        r"(?:\+\+|--|[-+*/%&|^]?=(?![=]))", seg):
+                    if _bad_base(_m.group(1)):
+                        return True
+                for _m in _re.finditer(
+                        r"\b([A-Za-z_]\w*)\s*\[[^\]]*\]\s*"
+                        r"(?:\+\+|--|[-+*/%&|^]?=(?![=]))", seg):
+                    if _bad_base(_m.group(1)):
+                        return True
+                for _m in _re.finditer(
+                        r"(?:\+\+|--)\s*(?:\*\s*)?"
+                        r"([A-Za-z_]\w*)\s*(?:->|\.|\[)", seg):
+                    if _bad_base(_m.group(1)):
+                        return True
+                return False
+
+            def _indirect_call_hit(seg):
+                # 间接调用全形态（R10）：被调用表达式非普通
+                # 标识符（下标/成员/解引用/成员链）即副作用。
+                return bool(_re.search(
+                    r"\(\s*\*[^)]*\)\s*\("
+                    r"|\b[A-Za-z_]\w*(?:\s*(?:->|\.)\s*"
+                    r"[A-Za-z_]\w*|\s*\[[^\]]*\])+\s*\(",
+                    seg))
+
             def _effect_sets(text):
                 code = _strip_c(text, False)
                 code_str = _strip_c(text, True)
@@ -1290,41 +1552,100 @@ def main() -> int:
                         _cur = []
                 for _chunk in _stmts:
                     _decl = _chunk.strip().rstrip(";").strip()
-                    if not _decl or _decl.startswith(
-                            ("typedef", "struct", "enum",
-                             "union")):
+                    if not _decl or _decl.startswith("typedef") \
+                            or (_re.search(r"\btypedef\b", _decl)
+                                and "=" not in _decl):
                         continue
-                    if not _re.match(
-                            r"(static|const|extern|volatile|"
-                            r"unsigned|signed|int|char|long|"
-                            r"short|float|double|bool|size_t|"
-                            r"ssize_t|FILE|pid_t|uint\w+|int\w+|"
-                            r"[A-Z]\w*)\b", _decl):
+                    # struct/enum/union 定义本身跳过，但
+                    # struct tbl g_tbl[] = {...} 是全局表，
+                    # 须登记（R10 全局声明全集）。
+                    if _re.match(r"(struct|enum|union)\b", _decl) \
+                            and "{" in _decl and "=" not in _decl:
+                        _after = _decl[_decl.rindex("}") + 1:].strip()
+                        if not _after:
+                            continue  # 纯类型定义
+                    elif _re.match(r"(struct|enum|union)\b",
+                                   _decl) and "=" not in _decl \
+                            and _re.fullmatch(
+                                r"(struct|enum|union)\s+\w+\s*\{.*\}",
+                                _decl, _re.S):
                         continue
-                    _lhs, _, _rhs = _decl.partition("=")
-                    _dm = _re.search(
-                        r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)",
-                        _lhs)
-                    if _dm:
-                        _gname = _dm.group(1)
-                    elif "(" in _lhs or ")" in _lhs:
-                        continue  # 函数原型/宏残段
-                    else:
-                        _nm = _re.search(
-                            r"([A-Za-z_]\w*)\s*"
-                            r"(?:\[[^\]]*\])?\s*$", _lhs)
-                        if not _nm:
-                            continue
-                        _gname = _nm.group(1)
-                    _globals.add(_gname)
-                    if _rhs:
-                        _global_inits[_gname] = _re.findall(
-                            r"\b([A-Za-z_]\w*)\b", _rhs)
+                    # 函数原型跳过：无初始化、括号在等号前；
+                    # 函数指针声明 void (*g_h)(void) = f 有
+                    # 初始化，不在此列。
+                    _eq = _decl.find("=")
+                    _paren = _decl.find("(")
+                    if _eq < 0 and _paren >= 0 and \
+                            not _re.search(
+                                r"\(\s*\*\s*[A-Za-z_]\w*\s*\)",
+                                _decl):
+                        continue
+                    # 多声明符逐名登记（R10）：顶层逗号切分，
+                    # 首个含类型，其余是声明符本体；小写
+                    # typedef 类型/void 函数指针/struct 类型
+                    # 表都不再靠类型白名单放行。
+                    _parts, _d, _cur2 = [], 0, []
+                    for _ch in _decl:
+                        if _ch in "([{":
+                            _d += 1
+                        elif _ch in ")]}":
+                            _d -= 1
+                        if _ch == "," and _d == 0:
+                            _parts.append("".join(_cur2))
+                            _cur2 = []
+                        else:
+                            _cur2.append(_ch)
+                    _parts.append("".join(_cur2))
+                    for _part in _parts:
+                        _lhs, _, _rhs = _part.partition("=")
+                        _lhs = _lhs.strip()
+                        _dm = _re.search(
+                            r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)",
+                            _lhs)
+                        if _dm:
+                            _gname = _dm.group(1)
+                        else:
+                            _lhs2 = _re.sub(
+                                r"\{.*\}", " ", _lhs,
+                                flags=_re.S)
+                            _nm = _re.search(
+                                r"([A-Za-z_]\w*)\s*"
+                                r"(?:\[[^\]]*\])?\s*$", _lhs2)
+                            if not _nm:
+                                continue
+                            _gname = _nm.group(1)
+                            if _gname in (
+                                    "struct", "enum", "union",
+                                    "typedef", "static", "const",
+                                    "extern", "volatile",
+                                    "unsigned", "signed", "void",
+                                    "int", "char", "long",
+                                    "short", "float", "double",
+                                    "bool"):
+                                continue
+                            # 首声明符须至少有类型+名字两词
+                            # （或 struct {...} name 形态），
+                            # 宏残段单词不登记。
+                            if _part is _parts[0] and \
+                                    len(_re.findall(
+                                        r"[A-Za-z_]\w*",
+                                        _lhs2)) < 2:
+                                continue
+                        _globals.add(_gname)
+                        if _rhs:
+                            _global_inits[_gname] = _re.findall(
+                                r"\b([A-Za-z_]\w*)\b", _rhs)
                 _globals.discard("kSensitiveRoutes")
                 # 调用边 + 回调引用边 + 原语/未登记污染。
-                edges, tainted = {}, set()
+                edges, tainted, _ctxs = {}, set(), {}
                 for fname, (a, b) in funcs.items():
                     body, body_str = code[a:b], code_str[a:b]
+                    _sig = body[body.index("(") + 1:
+                                _match_delim(body, body.index("("),
+                                             "(", ")")]
+                    _ctx = _func_ctx(body, body_str, _sig,
+                                     _globals)
+                    _ctxs[fname] = _ctx
                     es = set()
                     for cm in _re.finditer(r"\b([A-Za-z_]\w*)\s*\(",
                                            body):
@@ -1336,37 +1657,67 @@ def main() -> int:
                         elif cname in _WRITE_ALLOWED and \
                                 fname not in _WRITE_ALLOWED[cname]:
                             # 写面原语只许登记函数内出现（R9）；
-                            # 例外：fd/FILE 家族作用于本函数
-                            # 本地声明的 fd/FILE（open/fopen
-                            # 自有句柄的 close/write），参数
-                            # fd、全局、成员目标一律污染——
-                            # 新 IO helper 须逐名登记。
+                            # 例外只认初始化来源自有的本地
+                            # fd/FILE（R10 别名来源）：
+                            # int f = ms->listen_fd; close(f)
+                            # 的 f 是别名，不算自有句柄。
                             _args = _call_args(
                                 body_str, body, cm.start())
                             _tgt = _args[0] if _args else ""
                             _local_fd = cname in (
                                 "write", "fprintf", "fputs",
                                 "fflush", "fclose", "close") and \
-                                _re.fullmatch(
-                                    r"[A-Za-z_]\w*", _tgt) and \
-                                _re.search(
-                                    r"(?m)(?:^|[;{]\s*)"
-                                    r"(?:static\s+|const\s+)*"
-                                    r"(?:[A-Za-z_]\w*\s*\*?\s+)+"
-                                    + _tgt
-                                    + r"\s*(?:\[[^\]]*\])?\s*"
-                                      r"(?:=|;|,)",
-                                    body_str[:cm.start()])
+                                _is_local_target(_tgt, _ctx)
                             _local_mem = cname == "memset" and \
-                                _re.fullmatch(
-                                    r"&[A-Za-z_]\w*", _tgt)
+                                _is_local_target(_tgt, _ctx)
                             if not (_local_fd or _local_mem):
+                                tainted.add(fname)
+                        elif cname in _CAPABILITY_ALLOWED and \
+                                fname not in \
+                                _CAPABILITY_ALLOWED[cname]:
+                            # 能力型名字（R10）：目标非本地
+                            # 自有即污染；waitpid/join/detach
+                            # 无本地目标豁免。
+                            _args = _call_args(
+                                body_str, body, cm.start())
+                            _tgt = _args[0] if _args else ""
+                            _local_ok = cname not in (
+                                "waitpid", "pthread_join",
+                                "pthread_detach") and \
+                                _is_local_target(_tgt, _ctx)
+                            if cname == "read" and _local_ok:
+                                _local_ok = len(_args) > 1 and \
+                                    _is_local_target(
+                                        _args[1], _ctx)
+                            if not _local_ok:
                                 tainted.add(fname)
                         elif _is_primitive(cname, body_str, body,
                                            cm.start()):
                             tainted.add(fname)
                         elif not _is_safe_external(cname):
                             tainted.add(fname)
+                    # 状态直写（R10）：成员/解引用/下标赋值
+                    # 不经调用也是副作用，新 helper 写
+                    # ms->running 即污染；现存写面逐名登记。
+                    if fname != "dispatch_request" and \
+                            fname not in _STATE_WRITE_ALLOWED and \
+                            _state_write_hit(body, _ctx):
+                        tainted.add(fname)
+                    # 静态本地状态（R10）：函数内 static 变量
+                    # 是跨调用状态，引用即污染（static const
+                    # 只读表除外）。
+                    for _sm in _re.finditer(
+                            r"\bstatic\s+(?!const\b)"
+                            r"[A-Za-z_][\w\s\*]*?\b"
+                            r"([A-Za-z_]\w*)\s*"
+                            r"(?:\[[^\]]*\])?\s*(?:=|;)", body):
+                        if fname != "dispatch_request":
+                            tainted.add(fname)
+                    # 间接调用全形态（R10）：下标/成员/解引用
+                    # 被调用表达式默认副作用。
+                    if fname != "dispatch_request" and \
+                            _indirect_call_hit(body):
+                        tainted.add(fname)
                     # 回调边：引用本文件函数名即建边（传参、
                     # 取址、存表），不要求是调用形态。
                     for rm in _re.finditer(r"\b([A-Za-z_]\w*)\b",
@@ -1598,27 +1949,39 @@ def main() -> int:
                     r"(?m)(?:^|[;{]\s*)(?:static\s+)?[A-Za-z_]"
                     r"[\w\s\*]*?\b([A-Za-z_]\w*)\s*"
                     r"\[[^\]]*\]\s*(?:=|;)", dbody))
+                _dctx = _ctxs["dispatch_request"]
                 def _seg_effect_name(s0, e0):
                     seg, seg_str = dbody[s0:e0], dbody_str[s0:e0]
-                    # 间接调用默认副作用（R9 全局表/函数指针）。
-                    if _re.search(
-                            r"\(\s*\*\s*[A-Za-z_]\w*\s*\)\s*\("
-                            r"|\b[A-Za-z_]\w*\s*(?:->|\.)\s*"
-                            r"[A-Za-z_]\w*\s*\(", seg):
+                    # 间接调用全形态（R10）：下标/成员/解引用
+                    # 被调用表达式默认副作用。
+                    if _indirect_call_hit(seg):
                         return "indirect-call"
+                    # 状态直写（R10）：分支内 ms->running=false
+                    # 不经调用也是副作用；本地结构体/数组写
+                    # 不误杀。
+                    if _state_write_hit(seg, _dctx):
+                        return "state-write"
+                    if _re.search(
+                            r"\bstatic\s+(?!const\b)"
+                            r"[A-Za-z_][\w\s\*]*?\b"
+                            r"[A-Za-z_]\w*\s*"
+                            r"(?:\[[^\]]*\])?\s*(?:=|;)", seg):
+                        return "static-local"
                     for cm in _re.finditer(
                             r"\b([A-Za-z_]\w*)\s*\(", seg):
                         cname = cm.group(1)
                         if cname in tainted_globals:
                             return cname
                         if cname in _WRITE_ALLOWED or \
-                                cname == "memcpy":
-                            # dispatch 段内写面语义（R9）：
-                            # write/fprintf 等一律副作用；
-                            # close 只认 close(fd) 响应面；
-                            # memset/memcpy 只认本地数组/
-                            # &本地目标，写 ms/任意 fd 即
-                            # 副作用。
+                                cname in _CAPABILITY_ALLOWED:
+                            # dispatch 段内写面/能力型语义
+                            # （R9+R10）：write/fprintf 等一律
+                            # 副作用；close 只认 close(fd)；
+                            # free/memcpy/snprintf/read/fdopen/
+                            # unlock 等只认本地自有目标，
+                            # waitpid/join/detach 无豁免——
+                            # free(ms)/snprintf(ms->path)/
+                            # read(ms->listen_fd) 即副作用。
                             if cname in ("write", "fprintf",
                                          "printf", "fputs",
                                          "fflush", "fclose",
@@ -1631,13 +1994,16 @@ def main() -> int:
                                 if _tgt != "fd":
                                     return cname
                                 continue
-                            _base = _re.match(
-                                r"([A-Za-z_]\w*)\s*\+", _tgt)
-                            if _tgt in _local_arrays or \
-                                    _re.fullmatch(
-                                        r"&[A-Za-z_]\w*", _tgt) or \
-                                    (_base and _base.group(1)
-                                     in _local_arrays):
+                            if cname in ("waitpid",
+                                         "pthread_join",
+                                         "pthread_detach"):
+                                return cname
+                            if _is_local_target(_tgt, _dctx):
+                                if cname == "read" and not (
+                                        len(_args) > 1 and
+                                        _is_local_target(
+                                            _args[1], _dctx)):
+                                    return cname
                                 continue
                             return cname
                         if cname in tainted or _is_primitive(
@@ -2020,6 +2386,139 @@ def main() -> int:
                 ("memcpy-local-readonly", "",
                  '    if (strcmp(path, "/api/newtool") == 0) {'
                  " char buf[8]; memcpy(buf, path, 1);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
+                # R10 两席残口形态：状态直写/参数写原语、
+                # 别名来源、能力型安全名、全局声明全集、
+                # 间接调用形态。
+                ("state-write-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " ms->running = false; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("state-write-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " ms->running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("memcpy-ms-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " char z[64] = {0}; memcpy(ms, z, 64); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("snprintf-member-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 ' snprintf(ms->html_path, 8, "x");'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("free-cached-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " free(ms->cached_json); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("free-ms-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " free(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("alias-close-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " int f = ms->listen_fd; close(f); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("fdopen-alias-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 ' FILE* f = fdopen(ms->listen_fd, "w");'
+                 ' fprintf(f, "x"); }\n',
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("multi-decl-global",
+                 "static int g_counter, g_other;\n"
+                 "static void run_tool(void) { g_counter++; }\n",
+                 _get_branch, _stream_anchor, True),
+                ("typedef-type-global",
+                 "typedef struct { int x; } my_state_t;\n"
+                 "my_state_t g_state;\n"
+                 "static void run_tool(void) {"
+                 " g_state.x = 1; }\n",
+                 _get_branch, _stream_anchor, True),
+                ("nonstatic-fnptr-global",
+                 _fork_helper
+                 + "void (*g_h)(void) = run_tool;\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " (*g_h)(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("struct-type-table",
+                 _fork_helper
+                 + "struct tbl { void (*fn)(void); };\n"
+                   "struct tbl g_tbl[] = {{run_tool}};\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " g_tbl[0].fn(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("static-local-state",
+                 "static void run_tool(void) {"
+                 " static int n; n++; }\n",
+                 _get_branch, _stream_anchor, True),
+                ("indirect-subscript-member", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " ms->handlers[0]();"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("indirect-deref-member", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " (*ms->handler)();"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("capability-free-param",
+                 "static void run_tool(void* p) { free(p); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("capability-waitpid",
+                 "static void run_tool(void) {"
+                 " waitpid(-1, NULL, 0); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("capability-join",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " pthread_join(ms->server_thread, NULL); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("capability-unlock-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " pthread_mutex_unlock(&ms->cached_mutex);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("capability-read-listen",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " char b[8]; read(ms->listen_fd, b, 8); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("snprintf-local-readonly", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 ' char buf[8]; snprintf(buf, sizeof(buf), "x");'
                  " return finish_response(fd,"
                  " client_keep_alive); }\n",
                  _stream_anchor, False),
