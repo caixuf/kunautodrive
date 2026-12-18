@@ -28,12 +28,25 @@ typedef struct {
 
 /** 窗口合法性**唯一判据**：场景解析器与运行时 scale 共用，避免
  * "加载时接受、运行时按另一套规则忽略"（负倍率曾一处丢弃、一处钳到 0）。 */
+/* R9 architecture G1: multiplier/start/end had no magnitude cap --
+ * multiplier=1e308 loaded clean, and time x zone combined scale
+ * could overflow to inf at runtime. Caps: multiplier [0,100]
+ * (stock tests <=2; combined product <=1e4, finite by
+ * construction), start/end within +-1e6 (seconds for time
+ * windows, route arc metres for zones; route length itself is
+ * capped at 1e6 in the loader). One criterion for parser and
+ * runtime, as before. */
+#define TRAFFIC_DENSITY_WINDOW_MAX_MULTIPLIER 100.0
+#define TRAFFIC_DENSITY_WINDOW_MAX_COORD 1e6
 static inline int traffic_density_window_valid(const TrafficDensityWindow* w) {
     if (!w) return 0;
     if (!isfinite(w->start) || !isfinite(w->end) || !isfinite(w->multiplier))
         return 0;
     if (w->end < w->start) return 0;
-    if (w->multiplier < 0.0) return 0;
+    if (w->multiplier < 0.0 ||
+        w->multiplier > TRAFFIC_DENSITY_WINDOW_MAX_MULTIPLIER) return 0;
+    if (w->start < -TRAFFIC_DENSITY_WINDOW_MAX_COORD ||
+        w->end > TRAFFIC_DENSITY_WINDOW_MAX_COORD) return 0;
     return 1;
 }
 

@@ -391,6 +391,45 @@ static void test_r8_alias_successor(void) {
     PASS();
 }
 
+
+/* R9: declared lane length_m without geometry must not set A*
+ * cost (arch H1 router twin); padded id spellings reject. */
+static void test_r9_length_m_and_id_spelling(void) {
+    TEST("lane length_m=999999 no centerline -> incomplete -2");
+    const char* json =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":999999,\"successors\":[]}]}]}";
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    int rc = router_build_from_map_json(&g, json, 8.0, &lane_count);
+    ASSERT(rc == -2, "hijack length_m must be incomplete (got %d)", rc);
+    router_graph_free(&g);
+
+    const char* ok =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":10,\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, ok, 8.0, &lane_count);
+    ASSERT(rc == 0 && lane_count == 1,
+           "consistent length_m must build (got %d/%d)", rc, lane_count);
+    router_graph_free(&g);
+
+    const char* badid =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"7\\n\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[10,0]],\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, badid, 8.0, &lane_count);
+    ASSERT(rc == -2 && lane_count == 0,
+           "newline-padded lane id must reject (got %d/%d)",
+           rc, lane_count);
+    router_graph_free(&g);
+    PASS();
+}
+
 int main(void) {
     printf("=== scenario_router A* tests ===\n");
     test_straight_chain();
@@ -405,6 +444,7 @@ int main(void) {
     test_map_json_duplicate_lane_id();
     test_r7_closed_loop_and_int_range();
     test_r8_alias_successor();
+    test_r9_length_m_and_id_spelling();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

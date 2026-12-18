@@ -501,7 +501,23 @@ static bool canonical_edge_id(cJSON* eid, char* out, size_t cap) {
     if (cJSON_IsNumber(eid)) return false;
     if (cJSON_IsString(eid) && eid->valuestring && eid->valuestring[0]) {
         const char* str = eid->valuestring;
-        if (strlen(str) >= cap) return false;
+        size_t sl0 = strlen(str);
+        if (sl0 >= cap) return false;
+        /* R9 both seats G3: strtoll eats leading whitespace and '+',
+         * so " 7" / "+1" canonicalized clean while the report said
+         * padded ids reject; "-0" is a second spelling of 0. Reject
+         * padded/signed spellings outright (leading zeros stay: the
+         * R8 alias equivalence "001"=="1" is the declared contract;
+         * internal spaces stay: stock Munich lane ids carry them). */
+        if (isspace((unsigned char)str[0]) ||
+            isspace((unsigned char)str[sl0 - 1]) || str[0] == '+')
+            return false;
+        if (str[0] == '-' && str[1] == '0') {
+            bool all_zero = true;
+            for (size_t k = 1; k < sl0; k++)
+                if (str[k] != '0') all_zero = false;
+            if (all_zero) return false;
+        }
         char* endp = NULL;
         errno = 0;
         long long v = strtoll(str, &endp, 10);
@@ -509,16 +525,8 @@ static bool canonical_edge_id(cJSON* eid, char* out, size_t cap) {
             if (errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
             snprintf(out, cap, "%lld", v);
         } else {
-            /* R8 reliability G3: "7 " escaped duplicate detection
-             * (strtoll stops at the space, string branch) while
-             * downstream atoi-style consumers read it back as 7.
-             * Whitespace-padded ids are rejected, not trimmed into
-             * a second spelling of the same id. Stock: 0 padded
-             * ids in 8 maps + 52 scenarios. */
-            size_t sl = strlen(str);
-            if (isspace((unsigned char)str[0]) ||
-                isspace((unsigned char)str[sl - 1]))
-                return false;
+            /* Non-numeric id: padded spellings already rejected
+             * above (R8 reliability G3 / R9 both seats). */
             snprintf(out, cap, "%s", str);
         }
         return true;
@@ -641,6 +649,13 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
     bool lane_cl_any = false, lane_cl_long = false;
     cJSON* lane_cls[EDGE_MAX_LANES];
     int lane_cl_n = 0;
+    /* R9 architecture H1: lane length_m values collected here,
+     * judged after the road lines are known (below) -- a lane
+     * without centerline falls back to the edge centerline in the
+     * router, so that is the reference its length_m must match. */
+    double lane_decl_len[EDGE_MAX_LANES];
+    double lane_ref_len[EDGE_MAX_LANES];
+    int lane_decl_n = 0;
     if (cJSON_IsNumber(lanes) && isfinite(lanes->valuedouble)) {
         double v = lanes->valuedouble;
         if (v != floor(v) || v < 1.0 || v > EDGE_MAX_LANES) return -1;
@@ -682,7 +697,15 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
              * successors:[123] loaded clean. Stock: index 1..5,
              * direction +-1, successors all strings. */
             cJSON* lidx = cJSON_GetObjectItemCaseSensitive(lane, "index");
-            long long idx_v = -1;
+            /* R9 architecture G4: index absent used to skip the
+             * index+direction duplicate check entirely, while the
+             * router defaults absent index to position+1 -- two
+             * absent-index lanes were indistinguishable downstream
+             * yet loaded clean. Absent now means position+1 here
+             * too (same contract as the consumer) and participates
+             * in the duplicate check. Stock: all 58094 map lanes
+             * carry index; embedded array lanes are hand-written. */
+            long long idx_v = (long long)i + 1;
             if (lidx && !json_int_value(lidx, 0, 10000, &idx_v)) return -1;
             cJSON* ldir = cJSON_GetObjectItemCaseSensitive(lane, "direction");
             long long dir_v = 1;
@@ -691,12 +714,10 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
             /* R8 reliability G2: two lanes with the same index AND
              * direction in one edge are indistinguishable to the
              * router neighbor/lane-change logic (stock: 0 in 8
-             * maps). Index absent (-1) does not participate. */
-            if (idx_v >= 0) {
-                for (int j = 0; j < i; j++)
-                    if (seen_idx[j] == idx_v && seen_dir[j] == dir_v)
-                        return -1;
-            }
+             * maps). */
+            for (int j = 0; j < i; j++)
+                if (seen_idx[j] == idx_v && seen_dir[j] == dir_v)
+                    return -1;
             seen_idx[i] = idx_v;
             seen_dir[i] = dir_v;
             /* Lane-level speed_limit (R8 architecture G1 /
@@ -768,10 +789,14 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
                       llen_m->valuedouble > 0.0 &&
                       llen_m->valuedouble <= EDGE_MAX_LENGTH_M))
                     return -1;
-                if (lane_cl_len > EDGE_MIN_GEOMETRY_M &&
-                    (llen_m->valuedouble < 0.5 * lane_cl_len ||
-                     llen_m->valuedouble > 2.0 * lane_cl_len))
-                    return -1;
+                /* Ratio judged below once road lines are parsed:
+                 * R8 only compared when the lane had its own long
+                 * centerline, so no-centerline (router falls back
+                 * to edge centerline) and stub-centerline lanes
+                 * could still hijack router cost with 999999. */
+                lane_decl_len[lane_decl_n] = llen_m->valuedouble;
+                lane_ref_len[lane_decl_n] = lane_cl_len; /* -1 = absent */
+                lane_decl_n++;
             }
         }
     } else {
@@ -883,10 +908,37 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
         cJSON* decl = cJSON_GetObjectItemCaseSensitive(edge, "length_m");
         double max_len = road_lens[0] > road_lens[1] ? road_lens[0]
                                                      : road_lens[1];
-        if (decl && cJSON_IsNumber(decl) && max_len > EDGE_MIN_GEOMETRY_M &&
-            (decl->valuedouble < 0.5 * max_len ||
-             decl->valuedouble > 2.0 * max_len))
+        /* Edge length_m has no downstream consumer (declared-only
+         * geometry is already degraded), so a mismatch degrades;
+         * lane length_m feeds router cost directly, so it fails
+         * strictly below. That consumer difference is the reason
+         * for the two levels (R9 architecture H1). Short stub
+         * lines count too: reference floored at the geometry
+         * threshold so 999999 against a 0.3m stub still shows. */
+        double eff_max = max_len > EDGE_MIN_GEOMETRY_M
+                             ? max_len : EDGE_MIN_GEOMETRY_M;
+        if (decl && cJSON_IsNumber(decl) &&
+            (decl->valuedouble < 0.5 * eff_max ||
+             decl->valuedouble > 2.0 * eff_max))
             gd->declared_mismatch++;
+    }
+    /* Lane length_m ratio (R9 architecture H1): reference is the
+     * lane centerline when present, else the edge centerline the
+     * router falls back to, else the longest road line. Stub
+     * references floor at EDGE_MIN_GEOMETRY_M: a declared length
+     * up to 1m on a stub is tolerated, 999999 is not. No reference
+     * geometry at all + declared length = strict fail (the
+     * consumption contract below rejects that shape anyway). */
+    for (int i = 0; i < lane_decl_n; i++) {
+        double ref = lane_ref_len[i];
+        if (ref < 0.0)
+            ref = road_lines[1] ? road_lens[1]
+                                : (road_lines[0] ? road_lens[0] : -1.0);
+        if (ref < 0.0) return -1;
+        double eff = ref > EDGE_MIN_GEOMETRY_M ? ref
+                                               : EDGE_MIN_GEOMETRY_M;
+        if (lane_decl_len[i] < 0.5 * eff || lane_decl_len[i] > 2.0 * eff)
+            return -1;
     }
     /* Consumption contract (R6 both seats G2): geometry "somewhere
      * present" is not geometry where consumers read it.
@@ -1599,6 +1651,50 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                 continue;
             }
             int cnt = cJSON_GetArraySize(extra);
+            /* R9 landmarks assessment first cut: within-cap entries
+             * were injected unvalidated -- a garbage light ({},
+             * x=1e308, green_s=-5) parsed into defaults and ran.
+             * Validate the whole group before injecting any of it:
+             * object entries; traffic_lights need finite in-range
+             * x/green_s and any present phase/heading/y_lane field
+             * finite in range. Invalid group = none injected +
+             * degraded counted, same as over-cap. Binding (road_id)
+             * still absent -- see report assessment. */
+            bool entries_ok = true;
+            for (int e = 0; e < cnt && entries_ok; e++) {
+                cJSON* ent = cJSON_GetArrayItem(extra, e);
+                if (!cJSON_IsObject(ent)) { entries_ok = false; break; }
+                if (strcmp(static_fields[i].field, "traffic_lights") != 0)
+                    continue;
+                const struct { const char* k; double lo, hi; bool req; }
+                lf[] = {
+                    {"x", 0.0, 1e6, true}, {"y_lane", -50.0, 50.0, false},
+                    {"heading", -12.566370614, 12.566370614, false},
+                    {"red_s", 0.0, 3600.0, false},
+                    {"yellow_s", 0.0, 3600.0, false},
+                    {"green_s", 0.0, 3600.0, true},
+                    {"phase_offset_s", 0.0, 3600.0, false},
+                };
+                for (size_t k = 0; k < sizeof(lf) / sizeof(lf[0]); k++) {
+                    cJSON* v = cJSON_GetObjectItemCaseSensitive(ent, lf[k].k);
+                    if (!v) {
+                        if (lf[k].req) entries_ok = false;
+                        continue;
+                    }
+                    if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble) ||
+                        v->valuedouble < lf[k].lo ||
+                        v->valuedouble > lf[k].hi ||
+                        (strcmp(lf[k].k, "green_s") == 0 &&
+                         v->valuedouble <= 0.0))
+                        entries_ok = false;
+                }
+            }
+            if (!entries_ok) {
+                diag_warn(diag, "landmarks.%s has invalid entries, "
+                          "none injected", static_fields[i].field);
+                if (diag) diag->dropped += cnt;
+                continue;
+            }
             if (cnt > static_fields[i].cap) {
                 diag_warn(diag, "landmarks.%s %d>cap %d unbound, none injected",
                           static_fields[i].field, cnt, static_fields[i].cap);
@@ -2469,19 +2565,68 @@ ScenarioConfig* scenario_load(const char* path) {
                          SCENARIO_MAX_ACTORS);
             n = SCENARIO_MAX_ACTORS;
         }
+        /* R9 both seats G1/G2: position-index defaults still
+         * collided with explicit ids ([{id:1},{no id}] -> 1,1
+         * clean). Pre-scan explicit valid ids; a missing/invalid/
+         * duplicate id gets the position index when free, else the
+         * smallest unused non-negative id. Explicit duplicates
+         * degrade visibly and the later actor is reassigned --
+         * actor id is identity (overrides/choreography target it),
+         * two actors sharing one is a fork, not a default. */
+        int explicit_ids[SCENARIO_MAX_ACTORS];
+        int n_explicit = 0;
+        for (int i = 0; i < n; i++) {
+            cJSON* ja = cJSON_GetArrayItem(jactors, i);
+            if (!cJSON_IsObject(ja)) continue;
+            long long v = 0;
+            if (json_int_value(cJSON_GetObjectItemCaseSensitive(ja, "id"),
+                               INT_MIN, INT_MAX, &v))
+                explicit_ids[n_explicit++] = (int)v;
+        }
+        int used_ids[SCENARIO_MAX_ACTORS];
+        int n_used = 0;
         int aw = 0, askipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* ja = cJSON_GetArrayItem(jactors, i);
             if (!cJSON_IsObject(ja)) { askipped++; continue; }
             ScenarioActor* a = &sc->actors[aw++];
-            /* Default id = position index: a huge/missing id used
-             * to default every such actor to 0, colliding with a
-             * real id=0 actor (R8 reliability G5). */
-            a->id = aw - 1;
             a->segment_id = -1;  /* 默认旧格式：无 segment，用 x/y */
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(ja, "id");
-            a->id = json_int_or(sc, j, a->id, INT_MIN, INT_MAX, "actors[].id");
+            long long id_v = 0;
+            bool id_explicit = json_int_value(j, INT_MIN, INT_MAX, &id_v);
+            bool id_dup = false;
+            if (id_explicit)
+                for (int k = 0; k < n_used; k++)
+                    if (used_ids[k] == (int)id_v) id_dup = true;
+            if (id_explicit && !id_dup) {
+                a->id = (int)id_v;
+            } else {
+                int cand = aw - 1;
+                for (;;) {
+                    bool taken = false;
+                    for (int k = 0; k < n_explicit; k++)
+                        if (explicit_ids[k] == cand) taken = true;
+                    for (int k = 0; k < n_used; k++)
+                        if (used_ids[k] == cand) taken = true;
+                    if (!taken) break;
+                    /* position first, then scan 0,1,2,... (position
+                     * 0 taken must advance to 1, not retry 0). */
+                    cand = (cand == aw - 1 && aw - 1 != 0) ? 0 : cand + 1;
+                    if (cand == aw - 1) cand++;
+                }
+                if (id_dup) {
+                    degrade_note(sc, "actors[].id %lld duplicated, "
+                                 "reassigned to %d", id_v, cand);
+                    a->id = cand;
+                } else {
+                    /* Missing -> cand silently (position when free);
+                     * invalid -> json_int_or degrades naming cand. */
+                    a->id = json_int_or(sc, j, cand, INT_MIN, INT_MAX,
+                                        "actors[].id");
+                }
+            }
+            used_ids[n_used++] = a->id;
             j = cJSON_GetObjectItemCaseSensitive(ja, "type");
             if (cJSON_IsString(j) && j->valuestring)
                 strncpy(a->type, j->valuestring, sizeof(a->type) - 1);

@@ -2417,6 +2417,182 @@ static void test_scenario_load_r8_hardening(void) {
     PASS();
 }
 
+
+/* ── ⑨ R9（两席 8.8/8.9）──────────────────────────────────────
+ * lane length_m 无 centerline/stub 劫持（架构 H1）、actor id
+ * 默认碰撞（两席 G1/G2）、density 窗量程（架构 G1）、id 拼写
+ * （两席 G3）、index 缺席判重（架构 G4）、landmarks 条目校验。 */
+static void test_scenario_load_r9_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    ScenarioConfig* sc;
+    const char* path;
+
+    path = _write_fixture("r9_lane_len_nocl",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":999999}]}]},\"actors\":[]}");
+    TEST("lane length_m=999999 no centerline -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "declared length must match edge centerline fallback");
+    remove(path);
+
+    path = _write_fixture("r9_lane_len_nocl_ok",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":10}]}]},\"actors\":[]}");
+    TEST("lane length_m matches edge centerline -> loads");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL, "consistent declared length must load");
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r9_lane_len_stub",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[0.3,0]],\"length_m\":999999}]}]},"
+        "\"actors\":[]}");
+    TEST("lane length_m=999999 stub centerline -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "stub reference must not skip ratio check");
+    remove(path);
+
+    path = _write_fixture("r9_actor_default_collision",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":["
+        "{\"id\":1,\"type\":\"car\",\"x\":0,\"y\":0},"
+        "{\"type\":\"car\",\"x\":10,\"y\":0}]}");
+    TEST("actor [{id:1},{no id}] -> unique ids, clean");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && !sc->load_degraded && sc->actor_count == 2 &&
+           sc->actors[0].id == 1 && sc->actors[1].id == 0,
+           "ids must be 1/0 clean, got %d/%d degraded=%d",
+           sc ? sc->actors[0].id : -9, sc ? sc->actors[1].id : -9,
+           sc ? (int)sc->load_degraded : -1);
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r9_actor_default_collision2",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":["
+        "{\"type\":\"car\",\"x\":0,\"y\":0},"
+        "{\"id\":0,\"type\":\"car\",\"x\":10,\"y\":0}]}");
+    TEST("actor [{no id},{id:0}] -> unique ids, clean");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && !sc->load_degraded && sc->actor_count == 2 &&
+           sc->actors[0].id == 1 && sc->actors[1].id == 0,
+           "ids must be 1/0 clean, got %d/%d",
+           sc ? sc->actors[0].id : -9, sc ? sc->actors[1].id : -9);
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r9_actor_dup_id",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":["
+        "{\"id\":5,\"type\":\"car\",\"x\":0,\"y\":0},"
+        "{\"id\":5,\"type\":\"car\",\"x\":10,\"y\":0}]}");
+    TEST("actor explicit duplicate id -> DEGRADED, reassigned");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded && sc->actor_count == 2 &&
+           sc->actors[0].id == 5 && sc->actors[1].id != 5,
+           "duplicate identity must degrade+reassign, got %d/%d",
+           sc ? sc->actors[0].id : -9, sc ? sc->actors[1].id : -9);
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r9_density_window_huge",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"traffic_density\":{\"time_windows\":["
+        "{\"start\":0,\"end\":10,\"multiplier\":1e308}]}}");
+    TEST("density window multiplier=1e308 -> skipped DEGRADED");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded &&
+           sc->traffic_density.time_window_count == 0,
+           "huge multiplier must not load clean");
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r9_density_window_ok",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"traffic_density\":{\"time_windows\":["
+        "{\"start\":0,\"end\":10,\"multiplier\":2.0}]}}");
+    TEST("density window multiplier=2 -> clean");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && !sc->load_degraded &&
+           sc->traffic_density.time_window_count == 1,
+           "stock multiplier must load clean, reason=%s",
+           sc ? sc->load_degraded_reason : "(null)");
+    scenario_free(sc);
+    remove(path);
+
+    const char* bad_ids[] = {" 7", "+1", "-0", "7\n"};
+    for (int i = 0; i < 4; i++) {
+        char body[512];
+        snprintf(body, sizeof(body),
+                 "{\"name\":\"x\",\"duration_s\":10,\"road_network\":"
+                 "{\"edges\":[{\"id\":\"%s\",\"lanes\":2,"
+                 "\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}",
+                 bad_ids[i]);
+        path = _write_fixture("r9_bad_id_spelling", body);
+        TEST("padded/signed edge id spelling -> load fails");
+        ASSERT(scenario_load(path) == NULL,
+               "id spelling %d must reject, not canonicalize", i);
+        remove(path);
+    }
+
+    path = _write_fixture("r9_index_absent_dup",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":2,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]]},"
+        "{\"id\":\"b\",\"direction\":1,"
+        "\"centerline\":[[0,3.5],[100,3.5]]}]}]},\"actors\":[]}");
+    TEST("explicit index=2 + absent index (default 2) -> fails");
+    ASSERT(scenario_load(path) == NULL,
+           "absent index defaults to position+1 and dedups");
+    remove(path);
+
+    path = _write_fixture("r9_index_absent_ok",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]]},"
+        "{\"id\":\"b\",\"direction\":1,"
+        "\"centerline\":[[0,3.5],[100,3.5]]}]}]},\"actors\":[]}");
+    TEST("both index absent -> defaults 1/2 load");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL, "absent index defaults must load");
+    scenario_free(sc);
+    remove(path);
+
+    /* Landmarks garbage within cap: none injected, degraded. */
+    {
+        const char* mp = _write_fixture("kun9_r9_lm_map",
+            "{\"roads\":[{\"id\":\"r0\","
+            "\"centerline\":[[0,0],[100,0]],\"lanes\":["
+            "{\"id\":\"r0.lane.1\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}],"
+            "\"landmarks\":{\"traffic_lights\":["
+            "{\"id\":0,\"x\":1e308,\"green_s\":10}]}}");
+        char mabs[256], scen[1024];
+        snprintf(mabs, sizeof(mabs), "%s", mp);
+        snprintf(scen, sizeof(scen),
+                 "{\"name\":\"r9lm\",\"duration_s\":10,"
+                 "\"map_file\":\"%s\",\"ego\":{\"x\":0,\"y\":0},"
+                 "\"actors\":[]}", mabs);
+        path = _write_fixture("r9_lm_scen", scen);
+        TEST("landmarks invalid entry -> none injected DEGRADED");
+        sc = scenario_load(path);
+        ASSERT(sc != NULL && sc->load_degraded &&
+               sc->traffic_light_count == 0,
+               "garbage landmark must not inject, count=%d",
+               sc ? sc->traffic_light_count : -1);
+        scenario_free(sc);
+        remove(path);
+        remove(mabs);
+    }
+    PASS();
+}
+
 /* ── ⑨ 存量漂移门禁（R4 架构席 G3）──────────────────────────────
  * 已知字段表是手抄副本：新增读键未登记会在存量全量加载时冒出
  * unknown degraded。把「内嵌场景全量加载 + degraded 基线」钉进
@@ -2805,6 +2981,7 @@ int main(void) {
     test_scenario_load_r6_hardening();
     test_scenario_load_r7_hardening();
     test_scenario_load_r8_hardening();
+    test_scenario_load_r9_hardening();
     test_scenario_stock_drift_gate();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */

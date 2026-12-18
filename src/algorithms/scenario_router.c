@@ -10,6 +10,7 @@
 #include "scenario_router.h"
 #include "logger.h"
 #include <cjson/cJSON.h>
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -450,6 +451,21 @@ static int strid_map_add(RouterStrIdMap* m, const char* key, int id) {
  * through unchanged. */
 static int router_canon_id(const char* str, char* out, size_t cap) {
     if (!str || !str[0] || strlen(str) >= cap) return 0;
+    /* Same spelling gate as the loader (R9 both seats G3):
+     * strtoll eats leading whitespace/'+'; "-0" is a second
+     * spelling of 0; trailing whitespace of any kind (incl.
+     * '\n', which the old space/tab check missed) rejects.
+     * Internal spaces stay (stock Munich lane ids). */
+    size_t sl0 = strlen(str);
+    if (isspace((unsigned char)str[0]) ||
+        isspace((unsigned char)str[sl0 - 1]) || str[0] == '+')
+        return 0;
+    if (str[0] == '-' && str[1] == '0') {
+        int all_zero = 1;
+        for (size_t k = 1; k < sl0; k++)
+            if (str[k] != '0') all_zero = 0;
+        if (all_zero) return 0;
+    }
     char* endp = NULL;
     errno = 0;
     long long v = strtoll(str, &endp, 10);
@@ -458,10 +474,6 @@ static int router_canon_id(const char* str, char* out, size_t cap) {
         snprintf(out, cap, "%lld", v);
         return 1;
     }
-    size_t sl = strlen(str);
-    if (str[0] == ' ' || str[0] == '\t' ||
-        str[sl - 1] == ' ' || str[sl - 1] == '\t')
-        return 0;
     snprintf(out, cap, "%s", str);
     return 1;
 }
@@ -710,6 +722,14 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
             }
         }
 
+        /* R9 architecture H1 (router twin): reference geometry for
+         * declared lane length_m -- synth lanes carry the nodes
+         * polyline length in length_m with an endpoints-only
+         * centerline, so nodes length is a legitimate reference. */
+        double edge_nodes_len = -1.0;
+        cJSON* jedge_nodes = cJSON_GetObjectItemCaseSensitive(edge, "nodes");
+        if (jedge_nodes) edge_nodes_len = json_polyline_length(jedge_nodes);
+
         cJSON* jlanes = cJSON_GetObjectItemCaseSensitive(edge, "lanes");
         if (!cJSON_IsArray(jlanes)) continue;
         int n_lanes = cJSON_GetArraySize(jlanes);
@@ -788,8 +808,23 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
             if (jlen) {
                 if (cJSON_IsNumber(jlen) && isfinite(jlen->valuedouble) &&
                     jlen->valuedouble > 0.0 && jlen->valuedouble <= 1e6) {
-                    if (jlen->valuedouble > lane_len)
+                    /* Declared length must agree with some geometry
+                     * actually present (lane cl / edge cl / nodes):
+                     * no-centerline and stub lanes used to let
+                     * length_m=999999 set A* cost directly. Ratio
+                     * [0.5,2] vs the longest reference; stub
+                     * reference floors at 0.5m (cap 1m declared).
+                     * Inconsistent = incomplete, length not adopted. */
+                    double ref = lane_len;
+                    if (edge_cl_len > ref) ref = edge_cl_len;
+                    if (edge_nodes_len > ref) ref = edge_nodes_len;
+                    double eff = ref > 0.5 ? ref : 0.5;
+                    if (ref < 0.0 || jlen->valuedouble < 0.5 * eff ||
+                        jlen->valuedouble > 2.0 * eff) {
+                        incomplete++;
+                    } else if (jlen->valuedouble > lane_len) {
                         lane_len = jlen->valuedouble;
+                    }
                 } else
                     incomplete++;
             }
