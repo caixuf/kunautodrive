@@ -989,8 +989,99 @@ def main() -> int:
             + 只许数组字面量与 $strictArgs 之间；cmake 使用
             行额外裸变量/splat 报（--preset $Preset 已知位置
             除外）；cfgArgs 捕获 $strictArgs 须在转发赋值
-            之后（捕获空值再赋值等于没转发）。"""
+            之后（捕获空值再赋值等于没转发）。
+            R15 双席：插值安全边界（-D$x=OFF/-C$x/--tool$x
+            字面前缀不构成边界，插值只许在 = 值区或
+            -S/-B/-G/-A/-T 连写值区）；反引号转义先归一
+            （--tool`chain、$strict`Args、KUN_STRICT_`DEPS
+            拼回原名再判定，`$ 字面美元不算插值）；转发
+            整元素匹配（x-DKUN_STRICT_DEPS=ON 子串命中不算
+            转发，变量名大小写须精确，引用只认引号外）。"""
+
+            def normalize_backticks(text: str) -> str:
+                """反引号转义归一（R15 双席）：PowerShell 转义符
+                是反引号，--tool`chain / $strict`Args /
+                KUN_STRICT_`DEPS 运行时拼回原名，扫描前先拼回
+                再判定。单引号内反引号是字面不处理；注释内
+                不处理（引号状态不被注释里的撇号带偏）。转义
+                后的字面标点（`$ `\" `# 等）换占位符，不再被
+                当语法/插值/引号；双引号内 `n/`t 等控制转义
+                同占位，`u{XXXX} 解码回真字符。行尾反引号
+                续行保留给逻辑行拼接。"""
+                out, i, n = [], 0, len(text)
+                in_single = in_double = False
+                while i < n:
+                    ch = text[i]
+                    if in_single:
+                        out.append(ch)
+                        if ch == "'":
+                            if i + 1 < n and text[i + 1] == "'":
+                                out.append("'")
+                                i += 2
+                                continue
+                            in_single = False
+                        i += 1
+                        continue
+                    if in_double:
+                        if ch == '"':
+                            in_double = False
+                            out.append(ch)
+                            i += 1
+                            continue
+                    elif ch == "'":
+                        in_single = True
+                        out.append(ch)
+                        i += 1
+                        continue
+                    elif ch == '"':
+                        in_double = True
+                        out.append(ch)
+                        i += 1
+                        continue
+                    elif ch == "#" and (i == 0
+                                        or text[i - 1] in " \t\n;{}()"):
+                        # 注释到行尾原样保留，不进引号/转义状态。
+                        j = text.find("\n", i)
+                        if j < 0:
+                            j = n
+                        out.append(text[i:j])
+                        i = j
+                        continue
+                    if ch == "`" and i + 1 < n:
+                        nxt = text[i + 1]
+                        if nxt == "\n" or (nxt == "\r"
+                                            and i + 2 < n
+                                            and text[i + 2] == "\n"):
+                            out.append("`\n")  # 续行，逻辑行拼接
+                            i += 3 if nxt == "\r" else 2
+                            continue
+                        if in_double and nxt == "u" \
+                                and i + 2 < n and text[i + 2] == "{":
+                            j = text.find("}", i + 3)
+                            if j > 0:
+                                try:
+                                    dec = chr(int(text[i + 3:j], 16))
+                                except (ValueError, OverflowError):
+                                    dec = "\ue000"
+                                out.append(dec if dec.isalnum()
+                                           or dec in "_-"
+                                           else "\ue000")
+                                i = j + 1
+                                continue
+                        if in_double and nxt in "ntr0abefv":
+                            out.append("\ue000")
+                        elif nxt.isalnum() or nxt in "_-":
+                            out.append(nxt)
+                        else:
+                            out.append("\ue000")
+                        i += 2
+                        continue
+                    out.append(ch)
+                    i += 1
+                return "".join(out)
+
             probs = []
+            text = normalize_backticks(text)
             # 逻辑行：反引号续行 + 括号未闭合续行（cfgArgs 多行
             # @(...) + $strictArgs 形态）。
             logical, buf, depth = [], "", 0
@@ -1042,18 +1133,25 @@ def main() -> int:
             # -DKUN_STRICT_DEPS=$($env:KUN_STRICT_DEPS.Trim())，
             # Trim 必须就是该值本身，RHS 别处有 Trim 不算
             # （R12 可靠性 G3：$x="OFF" + 别处 Trim 曾放行）。
+            # 整元素匹配（R15 双席）：转发元素须整串恰为
+            # -DKUN_STRICT_DEPS=ON / env Trim 形态，
+            # x-DKUN_STRICT_DEPS=ON、-DFOO=bar-DKUN...=ON、
+            # =ON;OFF、Trim 后缀子串命中都不算转发（运行时
+            # 根本不是 -D 赋值）。CMake 变量名大小写敏感，
+            # -dkun_strict_deps=on 是另一个变量，不算转发；
+            # ON 值大小写不敏感（CMake 常量口径）。
             kun_elem = re.compile(
-                r"-D\s*KUN_STRICT_DEPS(?::[A-Za-z]+)?="
-                r"(?:ON(?![\w-])|\$\(\s*\$env:KUN_STRICT_DEPS"
-                r"\s*\.\s*Trim\s*\(\s*\)\s*\))",
-                re.IGNORECASE)
+                r"-DKUN_STRICT_DEPS(?::[A-Za-z]+)?="
+                r"(?:(?i:ON)|\$\(\s*\$env:KUN_STRICT_DEPS"
+                r"\s*\.\s*Trim\s*\(\s*\)\s*\))")
             # 通配清除（Env:KUN_*）不含完整变量名，也须进白名单
             # 判定；Variable: 驱动器形态同理。
             # 构造名（R13 架构 G2）：'strict'+'Args'、
             # 'KUN_STRICT_'+'DEPS' 拼接不含完整提及串，同样
             # 进白名单判定（命中不了允许形态即报）。
             mention = re.compile(
-                r"strictArgs|cfgArgs|KUN_STRICT_DEPS|Env:KUN|"
+                r"(?<!\ue000)strictArgs|(?<!\ue000)cfgArgs|"
+                r"KUN_STRICT_DEPS|Env:KUN|"
                 r"Variable:(?:strictArgs|cfgArgs)|"
                 r"['\"]strict['\"]\s*\+|\+\s*['\"]Args['\"]|"
                 r"['\"]cfg['\"]\s*\+|"
@@ -1088,15 +1186,79 @@ def main() -> int:
                         return stmt[:i].rstrip()
                 return stmt
 
+            def strip_literals(text: str) -> str:
+                """引号字面量整段换空格（R15）：引用只认引号外，
+                单引号元素 '-DFOO=$strictArgs' 里的 $strictArgs
+                是字面文本、不是转发来源。"""
+                out, i, n = [], 0, len(text)
+                while i < n:
+                    ch = text[i]
+                    if ch in "\"'":
+                        j = i + 1
+                        while j < n:
+                            if text[j] == ch:
+                                if ch == "'" and j + 1 < n \
+                                        and text[j + 1] == "'":
+                                    j += 2
+                                    continue
+                                break
+                            j += 1
+                        out.append(" ")
+                        i = j + 1 if j < n else n
+                    else:
+                        out.append(ch)
+                        i += 1
+                return "".join(out)
+
+            def kun_scan(text: str) -> tuple[int, bool]:
+                """转发整元素扫描（R15 双席）：返回 (转发元素数,
+                是否有非转发形态的 KUN_STRICT_DEPS 提及)。
+                引号元素整串 fullmatch 才算转发；引号外只认
+                整 token（-DKUN_STRICT_DEPS=ON 或 -D 分开
+                token 形态），子串命中不算。ON+OFF 混排、
+                前缀垃圾、=ON;OFF、Trim 后缀、大小写变体
+                全在此列。"""
+                ok, bad, residual, i, n = 0, False, [], 0, len(text)
+                while i < n:
+                    ch = text[i]
+                    if ch in "\"'":
+                        j = i + 1
+                        while j < n:
+                            if text[j] == ch:
+                                if ch == "'" and j + 1 < n \
+                                        and text[j + 1] == "'":
+                                    j += 2
+                                    continue
+                                break
+                            j += 1
+                        inner = text[i + 1:j]
+                        if kun_elem.fullmatch(inner):
+                            ok += 1
+                        elif "kun_strict_deps" in inner.lower():
+                            bad = True
+                        residual.append(" ")
+                        i = j + 1 if j < n else n
+                    else:
+                        residual.append(ch)
+                        i += 1
+                rest = "".join(residual)
+                # 引号外整 token 转发（cmake 行裸 -D 形态）：
+                # 前须是行首/空白/括号/逗号，后须是空白/逗号/
+                # 右括号/行尾，=ON;OFF 与 x-DKUN... 不在此列。
+                tok = re.compile(
+                    r"(?<![^\s(\[,+])-D\s*KUN_STRICT_DEPS"
+                    r"(?::[A-Za-z]+)?=(?:(?i:ON)|"
+                    r"\$\(\s*\$env:KUN_STRICT_DEPS\s*\.\s*"
+                    r"Trim\s*\(\s*\)\s*\))"
+                    r"(?=$|[\s,)\]])")
+                rest, cnt = tok.subn(" ", rest)
+                ok += cnt
+                if "kun_strict_deps" in rest.lower():
+                    bad = True
+                return ok, bad
+
             def kun_residue(text: str) -> bool:
-                # 逐元素判定（R13 双席 G1/H1）：剥掉全部合法
-                # 转发元素后仍残留 KUN_STRICT_DEPS 提及即非
-                # canonical——ON+OFF 混排、Trim+ON+OFF、
-                # 间接 $x、无 Trim env 全在此列。旧计数口径
-                # kun_hits<=2*kun_ok 允许每个 ON 附带一个 OFF，
-                # CMake 后 -D 胜出关 strict 而 gate 全绿。
-                return "KUN_STRICT_DEPS" in \
-                    kun_elem.sub("", text).upper()
+                return kun_scan(text)[1]
 
             def split_top(expr: str, sep: str) -> list[str]:
                 """引号/括号外按 sep 切分（元素/操作数边界）。"""
@@ -1128,16 +1290,22 @@ def main() -> int:
 
                 裸变量/子表达式/整串插值 "$x" 的值可整段变成
                 --toolchain/-C/OFF 元素，gate 无从核实，一律报。
-                双引号插值须有字面前缀（"-DFOO=$bar" 整段仍是
-                单个 -D 参数，值再怪也变不成独立元素）；子表达
-                式只许 kun env Trim 精确形态。"""
+                插值安全边界（R15 双席）：字面前缀不构成边界
+                ——"-D$x=OFF"/"-C$x"/"--tool$x"/"-$x" 的插值
+                在 flag 名区，值可拼出完整危险元素。插值只许
+                在 = 之后的值区（"-DFOO=$bar"、
+                "--install-prefix=$p"）或 -S/-B/-G/-A/-T 连写
+                值区（"-S$src"）；非 flag 元素（路径/位置参数）
+                插值不改变元素身份，但纯空白前缀后插值等同
+                整串插值，同样报。子表达式只许 kun env Trim
+                精确形态。"""
                 el = el.strip()
                 if len(el) >= 2 and el[0] == "'" and el[-1] == "'":
                     return "'" not in el[1:-1].replace("''", "")
                 if len(el) < 2 or el[0] != '"' or el[-1] != '"':
                     return False
                 inner = el[1:-1]
-                if '"' in inner.replace('`"', ""):
+                if '"' in inner:
                     return False
                 if inner.startswith("$"):
                     return False
@@ -1146,12 +1314,19 @@ def main() -> int:
                 # 只许 env Trim 转发精确形态。
                 i = 0
                 while i < len(inner):
-                    if inner[i] == "`":
-                        i += 2
-                        continue
                     if inner[i] != "$":
                         i += 1
                         continue
+                    # 插值安全边界（R15）：flag 元素插值须在
+                    # = 值区或 -S/-B/-G/-A/-T 连写值区；
+                    # 非 flag 元素纯空白前缀后插值等同整串。
+                    prefix = inner[:i]
+                    if inner.startswith("-"):
+                        if "=" not in prefix and not re.match(
+                                r"-[SBGAT]", inner):
+                            return False
+                    elif not prefix.strip():
+                        return False
                     rest = inner[i:]
                     msub = re.match(
                         r"\$\(\s*\$env:KUN_STRICT_DEPS\s*\.\s*"
@@ -1310,7 +1485,7 @@ def main() -> int:
                                 f"toolchain/project-include/-U/opt-out "
                                 f"element: {s[:80]}")
                             continue
-                        kun_ok = len(kun_elem.findall(rhs))
+                        kun_ok = kun_scan(rhs)[0]
                         kun_bad = kun_residue(rhs)
                         if var == "strictargs":
                             if op == "=" and not strict_src and \
@@ -1333,7 +1508,8 @@ def main() -> int:
                         # （编译器/esmini）合法，但间接 $变量追加、
                         # 来源后整体重赋值非来源形态一律报。
                         has_strict_ref = bool(re.search(
-                            r"\$strictArgs\b", rhs, re.IGNORECASE))
+                            r"\$strictArgs\b",
+                            strip_literals(rhs), re.IGNORECASE))
                         is_src = has_strict_ref or kun_ok >= 1
                         if kun_bad:
                             probs.append(
@@ -1371,21 +1547,24 @@ def main() -> int:
                     # 且语句内无赋值/清除动词。
                     if re.match(r"&?\s*cmake\b", s, re.IGNORECASE) \
                             and re.search(
-                                r"[@$](?:strictArgs|cfgArgs)\b", s,
+                                r"[@$](?:strictArgs|cfgArgs)\b",
+                                strip_literals(s),
                                 re.IGNORECASE) and \
                             not forbidden_elem.search(s) and \
                             not kun_residue(s) and cmake_use_ok(s):
                         # 来源/使用顺序（R13 架构 G3）：使用行在
                         # 转发赋值之前，运行时 strict 未转发，
                         # 不许靠 env 对账兜底放行。
-                        if re.search(r"[@$]strictArgs\b", s,
+                        if re.search(r"[@$]strictArgs\b",
+                                     strip_literals(s),
                                      re.IGNORECASE) \
                                 and not strict_src:
                             probs.append(
                                 f"{label} cmake uses $strictArgs "
                                 "before its forwarding assignment: "
                                 f"{s[:80]}")
-                        elif re.search(r"@cfgArgs\b", s,
+                        elif re.search(r"@cfgArgs\b",
+                                       strip_literals(s),
                                        re.IGNORECASE) \
                                 and not cfg_src:
                             probs.append(
@@ -1396,13 +1575,16 @@ def main() -> int:
                     probs.append(
                         f"{label} non-canonical strictArgs/cfgArgs/"
                         f"env statement: {s[:80]}")
-            if re.search(r"[@$]strictArgs\b", text, re.IGNORECASE) \
-                    and not strict_src:
+            code_text = strip_literals("\n".join(
+                strip_comment(stmt)
+                for ln in logical for stmt in split_stmts(ln)))
+            if re.search(r"[@$]strictArgs\b", code_text,
+                         re.IGNORECASE) and not strict_src:
                 probs.append(
                     f"{label} uses $strictArgs without a valid "
                     "KUN_STRICT_DEPS forward assignment")
-            if re.search(r"@cfgArgs\b", text, re.IGNORECASE) \
-                    and not cfg_src:
+            if re.search(r"@cfgArgs\b", code_text,
+                         re.IGNORECASE) and not cfg_src:
                 probs.append(
                     f"{label} uses @cfgArgs without strict "
                     "forwarding source ($strictArgs/KUN_STRICT_DEPS)")
@@ -1844,6 +2026,49 @@ def main() -> int:
                 '$strictArgs = @()\n'
                 '$cfgArgs = @("-S", ".") + $strictArgs\n'
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                # R15 双席：插值安全边界（字面前缀不构成边界，
+                # flag 名区插值可拼出 -D/-C/--toolchain 元素）。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-D$x=OFF") + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-C$x") + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("--tool$x") + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-$x", "-U$y") + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                # R15 双席：反引号转义拼回原名（--tool`chain、
+                # KUN_STRICT_`DEPS、$strict`Args 清空）。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-DKUN_STRICT_`DEPS=OFF") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$strict`Args = @()\n'
+                'cmake --preset x @strictArgs\n',
+                # R15 双席：转发整元素匹配（子串命中、=ON;OFF、
+                # Trim 后缀、变量名大小写变体不算转发；
+                # 单引号字面 $strictArgs 不是来源）。
+                '$strictArgs = @("x-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                '$cfgArgs = @("-DFOO=bar-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON;OFF")\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS='
+                '$($env:KUN_STRICT_DEPS.Trim())suffix")\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-dkun_strict_deps=on")\n'
+                'cmake --preset x @strictArgs\n',
+                "$cfgArgs = @('-DFOO=$strictArgs')\n"
                 'cmake @cfgArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
@@ -1883,7 +2108,16 @@ def main() -> int:
                 '+ $strictArgs\n'
                 '$cfgArgs += @("-DCMAKE_C_COMPILER=gcc")\n'
                 '$cfgArgs += "-DESMINI_RMLIB=$esminiImport"\n'
-                '& cmake @cfgArgs\n']:
+                '& cmake @cfgArgs\n',
+                # R15：= 值区/-A/-T 连写值区插值、反引号字面
+                # 美元、单引号转发元素不误报。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-A$x", "-T$y", '
+                '"--install-prefix=$p", "-DFOO=`$bar") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                "$strictArgs = @('-DKUN_STRICT_DEPS=ON')\n"
+                'cmake --preset x @strictArgs\n']:
             if ps1_strict_problems(good_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner false-positive: {good_ps1!r} "
