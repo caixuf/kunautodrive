@@ -41,8 +41,6 @@
 #include <poll.h>
 #endif
 
-static pthread_mutex_t g_route_demo_mu = PTHREAD_MUTEX_INITIALIZER;
-static pid_t g_route_demo_pid = 0;
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -61,6 +59,16 @@ static pid_t g_route_demo_pid = 0;
 #define MONITOR_MAX_CLIENTS       64
 #define MONITOR_FALLBACK_INIT_CAP 16384   /* 兜底无缓存 JSON 的初始堆容量，按需倍增 */
 #define MONITOR_MAX_REMOTE_SRCS   8
+/* 请求头区（请求行+头+CRLFCRLF）上限 16KiB（R6：此前 4KiB，
+ * 大 cookie 头合法请求被当畸形 403；超限回 431 点名，不伪装
+ * 畸形）。body 上限与 read_post_body 各路由 max_size 的最大
+ * 者（ops/run 16KiB）对齐：连接缓冲按 header+body 定容，
+ * 一次 read 过读到的 pipelined 下一请求字节留在缓冲里喂
+ * 下一轮（carryover，R6），不静默丢弃。 */
+#define MONITOR_MAX_HEADER_BYTES  16384
+#define MONITOR_MAX_BODY_BYTES    16384
+#define MONITOR_CONN_BUF_BYTES    (MONITOR_MAX_HEADER_BYTES + \
+                                   MONITOR_MAX_BODY_BYTES)
 /* 新鲜度阈值单源：include/monitor_freshness.h（与 ③ 判死权威对账在该表）。
  * dashboard/remote stale 可经 env 覆盖（钳制范围见 monitor_server_create），
  * 默认值即表内常量。 */
@@ -129,6 +137,13 @@ struct MonitorServer {
     bool              bind_is_loopback;     /**< 默认防线：只绑 loopback */
     double            exec_timeout_sec;     /**< exec 子进程上界（单源表） */
     volatile int      exec_inflight;        /**< exec 并发计数（atomic） */
+    /* sim/run demo 单实例守卫按 MonitorServer 实例记账（R6：
+     * 此前进程全局单槽，多实例时停一个回收另一个的 demo、
+     * 第二个实例 sim/run 被误 409）。route_demo_pid>0 表示
+     * 本实例已 fork 的 demo 进程组组长（setsid），停服时
+     * route_demo_stop 整组回收。 */
+    pthread_mutex_t   route_demo_mutex;
+    pid_t             route_demo_pid;
     pthread_mutex_t   freshness_mutex;
 };
 
@@ -622,8 +637,9 @@ static size_t build_sse_json_dyn(MonitorServer* ms, char** buf, size_t* cap) {
  * 会把大 body 静默截断，见 send_response 注释。 */
 static int safe_write(int fd, const void* buf, size_t len);
 
-static void send_response(int fd, const char* status, const char* content_type,
-                          const char* body) {
+static void send_response_ka(int fd, const char* status,
+                             const char* content_type, const char* body,
+                             bool keep_alive) {
     int body_len = body ? (int)strlen(body) : 0;
     char header[512];
     int hl = snprintf(header, sizeof(header),
@@ -631,9 +647,10 @@ static void send_response(int fd, const char* status, const char* content_type,
         "Content-Type: %s\r\n"
         "Cache-Control: no-cache\r\n"
         "Content-Length: %d\r\n"
-        "Connection: close\r\n"
+        "Connection: %s\r\n"
         "\r\n",
-        status, content_type, body_len);
+        status, content_type, body_len,
+        keep_alive ? "keep-alive" : "close");
     /* safe_write 而不是裸 write：裸 write 在发送缓冲填满时**只写一部分就返回**，
      * 返回值又在这里被丢掉 → 响应被静默截断（Content-Length 说 N，实际发 M<N），
      * keep-alive 复用下客户端会把**下一个响应**的字节当成这次 body 的尾巴，
@@ -641,6 +658,14 @@ static void send_response(int fd, const char* status, const char* content_type,
      * safe_write，HTTP 响应路径漏了 —— 见 docs/FAILURE_MODES.md §4 最后两行。 */
     if (safe_write(fd, header, (size_t)hl) != 0) return;
     if (body && body_len > 0) safe_write(fd, body, (size_t)body_len);
+}
+
+/* 默认 close 口径（guard/畸形/错误面）：Connection 头与实际
+ * 关连接一致，不许头说 close 还偷偷复用、或头说 keep-alive
+ * 实际关（R6 pipelining 前 POST 全走此口径并关连接）。 */
+static void send_response(int fd, const char* status, const char* content_type,
+                          const char* body) {
+    send_response_ka(fd, status, content_type, body, false);
 }
 
 /* ── P1-4: gzip + keep-alive + 路径分级缓存 ──────────────────
@@ -919,21 +944,35 @@ static void handle_sse(int fd, MonitorServer* ms) {
 static bool header_value(const char* req, const char* name,
                          char* out, size_t out_sz);
 
+/* CL 严格十进制单源解析：纯数字、无符号/空格/逗号/尾随
+ * 垃圾、无前导零（"010" 在个别代理按八进制理解，不留
+ * 分叉），且 <= max_size。连接分帧（handle_client 算
+ * carryover 消费长度）与 read_post_body 共用同一判据，
+ * 不许两处口径漂移出走私面。CL=0 合法（body 长 0）。 */
+static bool parse_content_length_value(const char* cl_buf, size_t max_size,
+                                       size_t* out_len) {
+    if (!cl_buf[0] || (cl_buf[0] == '0' && cl_buf[1] != '\0'))
+        return false;
+    size_t content_len = 0;
+    for (const char* q = cl_buf; *q; q++) {
+        if (*q < '0' || *q > '9') return false;
+        content_len = content_len * 10 + (size_t)(*q - '0');
+        if (content_len > max_size) return false;
+    }
+    *out_len = content_len;
+    return true;
+}
+
 static char* read_post_body(int fd, const char* req, ssize_t req_len, size_t max_size) {
     char cl_buf[32];
     if (!header_value(req, "Content-Length", cl_buf, sizeof(cl_buf)))
         return NULL;
-    /* CL 严格十进制：纯数字、无符号/空格/逗号/尾随垃圾、
-     * 无前导零（"010" 在个别代理按八进制理解，不留分叉）。
-     * 重复 CL / Transfer-Encoding 已在 guard 入口拒收。 */
-    if (!cl_buf[0] || (cl_buf[0] == '0' && cl_buf[1] != '\0'))
-        return NULL;
+    /* 重复 CL / Transfer-Encoding 已在 guard 入口拒收。body
+     * 已由 handle_client 按分帧预读进 req（R6），此处 fd
+     * 直读只作兜底，读长恰为剩余 body、不多读下一请求。 */
     size_t content_len = 0;
-    for (const char* q = cl_buf; *q; q++) {
-        if (*q < '0' || *q > '9') return NULL;
-        content_len = content_len * 10 + (size_t)(*q - '0');
-        if (content_len > max_size) return NULL;
-    }
+    if (!parse_content_length_value(cl_buf, max_size, &content_len))
+        return NULL;
     if (content_len == 0) return NULL;
 
     const char* body_start = strstr(req, "\r\n\r\n");
@@ -1099,40 +1138,45 @@ static void exec_collect(pid_t pid, int out_fd, double timeout_sec,
     res->buf[res->len] = '\0';
 }
 
-static void exec_send_result(int fd, MonitorServer* ms, ExecCollect* res) {
+static void exec_send_result(int fd, MonitorServer* ms, ExecCollect* res,
+                             bool keep_alive) {
     char body[256];
     if (res->timed_out) {
         snprintf(body, sizeof(body),
                  "{\"ok\":false,\"error\":\"exec timeout\","
                  "\"timeout_sec\":%.0f}", ms->exec_timeout_sec);
-        send_response(fd, "504 Gateway Timeout", "application/json", body);
+        send_response_ka(fd, "504 Gateway Timeout", "application/json",
+                         body, keep_alive);
     } else if (res->too_large) {
-        send_response(fd, "502 Bad Gateway", "application/json",
-                      "{\"ok\":false,\"error\":\"exec output too large\"}");
+        send_response_ka(fd, "502 Bad Gateway", "application/json",
+                         "{\"ok\":false,\"error\":\"exec output too large\"}",
+                         keep_alive);
     } else if (res->len > 0) {
-        send_response(fd, "200 OK", "application/json", res->buf);
+        send_response_ka(fd, "200 OK", "application/json", res->buf,
+                         keep_alive);
     } else {
         snprintf(body, sizeof(body),
                  "{\"ok\":false,\"error\":\"no output\","
                  "\"exit_status\":%d}", res->status);
-        send_response(fd, "500 Internal Server Error",
-                      "application/json", body);
+        send_response_ka(fd, "500 Internal Server Error",
+                         "application/json", body, keep_alive);
     }
 }
 #endif /* !_WIN32 */
 
 static void exec_python_tool(int fd, const char* script_name, const char* cmd,
-                             const char* json_body, MonitorServer* ms) {
+                             const char* json_body, MonitorServer* ms,
+                             bool keep_alive) {
 #if defined(_WIN32)
     (void)script_name; (void)cmd; (void)json_body; (void)ms;
-    send_response(fd, "501 Not Implemented", "application/json",
-                  "{\"ok\":false,\"error\":\"python tool bridge is not available on native Windows\"}");
-    close(fd);
+    send_response_ka(fd, "501 Not Implemented", "application/json",
+                  "{\"ok\":false,\"error\":\"python tool bridge is not available on native Windows\"}", keep_alive);
+    if (!keep_alive) close(fd);
 #else
     if (!exec_acquire(ms)) {
-        send_response(fd, "503 Service Unavailable", "application/json",
-                      "{\"ok\":false,\"error\":\"exec busy\"}");
-        close(fd);
+        send_response_ka(fd, "503 Service Unavailable", "application/json",
+                      "{\"ok\":false,\"error\":\"exec busy\"}", keep_alive);
+        if (!keep_alive) close(fd);
         return;
     }
     int stdin_pipe[2] = {-1, -1};
@@ -1140,9 +1184,9 @@ static void exec_python_tool(int fd, const char* script_name, const char* cmd,
     if (pipe(stdin_pipe) == -1 || pipe(stdout_pipe) == -1) {
         if (stdin_pipe[0] >= 0) { close(stdin_pipe[0]); close(stdin_pipe[1]); }
         if (stdout_pipe[0] >= 0) { close(stdout_pipe[0]); close(stdout_pipe[1]); }
-        send_response(fd, "500 Internal Server Error", "application/json",
-                      "{\"ok\":false,\"error\":\"pipe failed\"}");
-        close(fd);
+        send_response_ka(fd, "500 Internal Server Error", "application/json",
+                      "{\"ok\":false,\"error\":\"pipe failed\"}", keep_alive);
+        if (!keep_alive) close(fd);
         exec_release(ms);
         return;
     }
@@ -1151,9 +1195,9 @@ static void exec_python_tool(int fd, const char* script_name, const char* cmd,
     if (pid == -1) {
         close(stdin_pipe[0]);  close(stdin_pipe[1]);
         close(stdout_pipe[0]); close(stdout_pipe[1]);
-        send_response(fd, "500 Internal Server Error", "application/json",
-                      "{\"ok\":false,\"error\":\"fork failed\"}");
-        close(fd);
+        send_response_ka(fd, "500 Internal Server Error", "application/json",
+                      "{\"ok\":false,\"error\":\"fork failed\"}", keep_alive);
+        if (!keep_alive) close(fd);
         exec_release(ms);
         return;
     }
@@ -1195,9 +1239,9 @@ static void exec_python_tool(int fd, const char* script_name, const char* cmd,
     ExecCollect res;
     exec_collect(pid, stdout_pipe[0], ms->exec_timeout_sec,
                  MONITOR_EXEC_MAX_OUTPUT_BYTES, &res);
-    exec_send_result(fd, ms, &res);
+    exec_send_result(fd, ms, &res, keep_alive);
     free(res.buf);
-    close(fd);
+    if (!keep_alive) close(fd);
     exec_release(ms);
 #endif
 }
@@ -1211,33 +1255,34 @@ static void exec_python_tool(int fd, const char* script_name, const char* cmd,
  */
 
 static void exec_modelctl(int fd, const char* cmd, const char* json_body,
-                          MonitorServer* ms) {
-    exec_python_tool(fd, "modelctl.py", cmd, json_body, ms);
+                          MonitorServer* ms, bool keep_alive) {
+    exec_python_tool(fd, "modelctl.py", cmd, json_body, ms, keep_alive);
 }
 
 static void exec_opsctl(int fd, const char* cmd, const char* json_body,
-                        MonitorServer* ms) {
-    exec_python_tool(fd, "opsctl.py", cmd, json_body, ms);
+                        MonitorServer* ms, bool keep_alive) {
+    exec_python_tool(fd, "opsctl.py", cmd, json_body, ms, keep_alive);
 }
 
-static void exec_incident_trace(int fd, const char* topology_file, MonitorServer* ms) {
+static void exec_incident_trace(int fd, const char* topology_file,
+                                MonitorServer* ms, bool keep_alive) {
 #if defined(_WIN32)
     (void)topology_file; (void)ms;
-    send_response(fd, "501 Not Implemented", "application/json",
-                  "{\"ok\":false,\"error\":\"incident trace is not available on Windows\"}");
-    close(fd);
+    send_response_ka(fd, "501 Not Implemented", "application/json",
+                  "{\"ok\":false,\"error\":\"incident trace is not available on Windows\"}", keep_alive);
+    if (!keep_alive) close(fd);
 #else
     if (!exec_acquire(ms)) {
-        send_response(fd, "503 Service Unavailable", "application/json",
-                      "{\"ok\":false,\"error\":\"exec busy\"}");
-        close(fd);
+        send_response_ka(fd, "503 Service Unavailable", "application/json",
+                      "{\"ok\":false,\"error\":\"exec busy\"}", keep_alive);
+        if (!keep_alive) close(fd);
         return;
     }
     int stdout_pipe[2] = {-1, -1};
     if (pipe(stdout_pipe) == -1) {
-        send_response(fd, "500 Internal Server Error", "application/json",
-                      "{\"ok\":false,\"error\":\"pipe failed\"}");
-        close(fd);
+        send_response_ka(fd, "500 Internal Server Error", "application/json",
+                      "{\"ok\":false,\"error\":\"pipe failed\"}", keep_alive);
+        if (!keep_alive) close(fd);
         exec_release(ms);
         return;
     }
@@ -1245,9 +1290,9 @@ static void exec_incident_trace(int fd, const char* topology_file, MonitorServer
     pid_t pid = fork();
     if (pid == -1) {
         close(stdout_pipe[0]); close(stdout_pipe[1]);
-        send_response(fd, "500 Internal Server Error", "application/json",
-                      "{\"ok\":false,\"error\":\"fork failed\"}");
-        close(fd);
+        send_response_ka(fd, "500 Internal Server Error", "application/json",
+                      "{\"ok\":false,\"error\":\"fork failed\"}", keep_alive);
+        if (!keep_alive) close(fd);
         exec_release(ms);
         return;
     }
@@ -1273,18 +1318,18 @@ static void exec_incident_trace(int fd, const char* topology_file, MonitorServer
                  MONITOR_INCIDENT_MAX_OUTPUT_BYTES, &res);
     if (res.timed_out || res.too_large || res.len == 0 ||
         res.buf[0] == '{') {
-        exec_send_result(fd, ms, &res);
+        exec_send_result(fd, ms, &res, keep_alive);
     } else {
         cJSON* wrap = cJSON_CreateObject();
         cJSON_AddBoolToObject(wrap, "ok", false);
         cJSON_AddStringToObject(wrap, "raw_output", res.buf);
         char* wrap_s = cJSON_PrintUnformatted(wrap);
-        send_response(fd, "200 OK", "application/json", wrap_s ? wrap_s : "{\"ok\":false}");
+        send_response_ka(fd, "200 OK", "application/json", wrap_s ? wrap_s : "{\"ok\":false}", keep_alive);
         if (wrap_s) free(wrap_s);
         cJSON_Delete(wrap);
     }
     free(res.buf);
-    close(fd);
+    if (!keep_alive) close(fd);
     exec_release(ms);
 #endif
 }
@@ -1640,10 +1685,66 @@ static bool request_guard(int fd, MonitorServer* ms, const char* req,
     return true;
 }
 
+
+#ifndef _WIN32
+/* ── sim/run demo 生命周期（R6 实例化）────────────────────
+ * demo 由 sim/run fork+setsid 自成进程组，pid 记在所属
+ * MonitorServer 实例上（此前进程全局单槽：多实例停一个
+ * 回收另一个的 demo、第二个实例 sim/run 误 409）。
+ * 回收时先在锁内摘下 pid 再锁外等待（此前持锁等最长
+ * 1s+SIGKILL，期间 sim/run 全堵在锁上）；组长已被别处
+ * 回收（ECHILD）时仍对进程组发信号——组长退出不等于
+ * 组内子进程退出，只 waitpid 会漏杀整组。pid 复用风险
+ * 由「摘 pid 后立即信号、组长未回收前 pid 不复用」收窄，
+ * ECHILD 形态下组长已回收、pgid 理论可复用，窗口为
+ * 本实例 demo 刚退出到停服之间，明说取舍：漏杀长驻
+ * demo 的代价大于该窄窗误信号。 */
+static bool route_demo_group_alive(pid_t demo) {
+    return demo > 0 && (kill(-demo, 0) == 0 || errno == EPERM);
+}
+
+static void route_demo_signal(pid_t demo, int sig, bool leader_done) {
+    if (kill(-demo, sig) != 0 && !leader_done)
+        kill(demo, sig);  /* setsid 竞态：组未建好时杀单进程 */
+}
+
+/* 停服回收本实例 demo：SIGTERM 整组、1s 不退 SIGKILL，
+ * 组长 waitpid 回收、组内残留以 kill(-pid,0) 探活确认。 */
+static void route_demo_stop(MonitorServer* ms) {
+    pthread_mutex_lock(&ms->route_demo_mutex);
+    pid_t demo = ms->route_demo_pid;
+    ms->route_demo_pid = 0;
+    pthread_mutex_unlock(&ms->route_demo_mutex);
+    if (demo <= 0) return;
+    bool leader_done = false;
+    pid_t w = waitpid(demo, NULL, WNOHANG);
+    if (w == demo || (w < 0 && errno == ECHILD)) leader_done = true;
+    if (leader_done && !route_demo_group_alive(demo)) return;
+    route_demo_signal(demo, SIGTERM, leader_done);
+    for (int i = 0; i < 100; i++) {
+        if (!leader_done) {
+            w = waitpid(demo, NULL, WNOHANG);
+            if (w == demo || (w < 0 && errno == ECHILD))
+                leader_done = true;
+        }
+        if (leader_done && !route_demo_group_alive(demo)) return;
+        usleep(10000);
+    }
+    route_demo_signal(demo, SIGKILL, leader_done);
+    if (!leader_done) {
+        while (waitpid(demo, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    for (int i = 0; i < 100 && route_demo_group_alive(demo); i++)
+        usleep(10000);
+}
+#endif /* !_WIN32 */
+
 /* dispatch_request: 处理单个 HTTP 请求。
  * 返回 true 表示连接可继续（keep-alive），false 表示已关闭。
- * - POST / error / SSE 路径返回 false（连接关闭）。
- * - 静态资源 + JSON API 在 client_keep_alive=true 时返回 true。
+ * client_keep_alive 是 handle_client 算好的有效值（客户端
+ * 意愿 && 分帧已知）：POST/静态/JSON 在其为 true 时复用
+ * 连接，pipelined 下一请求由连接缓冲 carryover 喂入（R6）；
+ * guard 403 / 畸形 / SSE 仍关连接。
  * - 静态资源用 send_response_full（keep-alive + 路径分级缓存 + gzip）。
  * - SSE 路径绝对不走 gzip —— 压缩会缓冲实时数据，重现 "Waiting for data"。 */
 /* finish_response: 根据 client_keep_alive 决定是否保持连接。
@@ -1743,27 +1844,27 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                 }
             }
             if (!valid_id) {
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"invalid map id\"}");
+                send_response_ka(fd, "400 Bad Request", "application/json",
+                              "{\"ok\":false,\"error\":\"invalid map id\"}", client_keep_alive);
             } else {
                 size_t routes_len = 0;
                 char routes_path[PATH_MAX];
                 snprintf(routes_path, sizeof(routes_path), "maps/%s/routes.json", map_id);
                 char* routes_json = read_file(routes_path, &routes_len);
                 if (!routes_json) {
-                    send_response(fd, "404 Not Found", "application/json",
-                                  "{\"ok\":false,\"error\":\"routes not found\"}");
+                    send_response_ka(fd, "404 Not Found", "application/json",
+                                  "{\"ok\":false,\"error\":\"routes not found\"}", client_keep_alive);
                 } else {
                     size_t total = routes_len + 32;
                     char* response = (char*)malloc(total);
                     if (!response) {
                         free(routes_json);
-                        send_response(fd, "500 Internal Server Error", "application/json",
-                                      "{\"ok\":false,\"error\":\"out of memory\"}");
+                        send_response_ka(fd, "500 Internal Server Error", "application/json",
+                                      "{\"ok\":false,\"error\":\"out of memory\"}", client_keep_alive);
                     } else {
                         snprintf(response, total, "{\"ok\":true,\"routes\":%s}", routes_json);
                         send_response_full(fd, "200 OK", "application/json", response,
-                                           false, "no-cache", true, accept_encoding);
+                                           client_keep_alive, "no-cache", true, accept_encoding);
                         free(response);
                         free(routes_json);
                     }
@@ -1771,8 +1872,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             }
             cJSON_Delete(root);
             free(body);
-            close(fd);
-            return false;
+            return finish_response(fd, client_keep_alive);
         }
 
         /* POST /api/map/preview -> serve the authoritative map and routes
@@ -1796,8 +1896,8 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                 }
             }
             if (!valid_id) {
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"invalid map id\"}");
+                send_response_ka(fd, "400 Bad Request", "application/json",
+                              "{\"ok\":false,\"error\":\"invalid map id\"}", client_keep_alive);
             } else {
                 size_t map_len = 0, routes_len = 0;
                 char map_path[PATH_MAX];
@@ -1879,8 +1979,8 @@ static bool dispatch_request(int fd, MonitorServer* ms,
 
                 if (!map_json) {
                     free(routes_json);
-                    send_response(fd, "404 Not Found", "application/json",
-                                  "{\"ok\":false,\"error\":\"map not found\"}");
+                    send_response_ka(fd, "404 Not Found", "application/json",
+                                  "{\"ok\":false,\"error\":\"map not found\"}", client_keep_alive);
                 } else {
                     const char* routes_payload = routes_json ? routes_json : "{\"routes\":[]}";
                     size_t actual_routes_len = routes_json ? routes_len : strlen(routes_payload);
@@ -1889,13 +1989,13 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                     if (!response) {
                         free(map_json);
                         free(routes_json);
-                        send_response(fd, "500 Internal Server Error", "application/json",
-                                      "{\"ok\":false,\"error\":\"out of memory\"}");
+                        send_response_ka(fd, "500 Internal Server Error", "application/json",
+                                      "{\"ok\":false,\"error\":\"out of memory\"}", client_keep_alive);
                     } else {
                         snprintf(response, total, "{\"ok\":true,\"map\":%s,\"routes\":%s}",
                                  map_json, routes_payload);
                         send_response_full(fd, "200 OK", "application/json", response,
-                                           false, "no-cache", true, accept_encoding);
+                                           client_keep_alive, "no-cache", true, accept_encoding);
                         free(response);
                         free(map_json);
                         free(routes_json);
@@ -1904,8 +2004,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             }
             cJSON_Delete(root);
             free(body);
-            close(fd);
-            return false;
+            return finish_response(fd, client_keep_alive);
         }
 
         /* POST /api/map/segment -> serve one corridor segment slice（阶段4 按需加载）。
@@ -1930,8 +2029,8 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             }
             long seg_idx = cJSON_IsNumber(jseg) ? (long)jseg->valuedouble : -1;
             if (!valid_id || seg_idx < 0) {
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"invalid map/segment\"}");
+                send_response_ka(fd, "400 Bad Request", "application/json",
+                              "{\"ok\":false,\"error\":\"invalid map/segment\"}", client_keep_alive);
             } else {
                 char seg_path[PATH_MAX];
                 /* segment=-1 特例：返回 segments/index.json（段清单） */
@@ -1943,19 +2042,19 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                 size_t seg_len = 0;
                 char* seg_json = read_file(seg_path, &seg_len);
                 if (!seg_json) {
-                    send_response(fd, "404 Not Found", "application/json",
-                                  "{\"ok\":false,\"error\":\"segment not found\"}");
+                    send_response_ka(fd, "404 Not Found", "application/json",
+                                  "{\"ok\":false,\"error\":\"segment not found\"}", client_keep_alive);
                 } else {
                     size_t total = seg_len + 24;
                     char* response = (char*)malloc(total);
                     if (!response) {
                         free(seg_json);
-                        send_response(fd, "500 Internal Server Error", "application/json",
-                                      "{\"ok\":false,\"error\":\"out of memory\"}");
+                        send_response_ka(fd, "500 Internal Server Error", "application/json",
+                                      "{\"ok\":false,\"error\":\"out of memory\"}", client_keep_alive);
                     } else {
                         int n = snprintf(response, total, "{\"ok\":true,\"map\":%s}", seg_json);
                         send_response_full(fd, "200 OK", "application/json", response,
-                                           false, "no-cache", true, accept_encoding);
+                                           client_keep_alive, "no-cache", true, accept_encoding);
                         free(response);
                         free(seg_json);
                         (void)n;
@@ -1964,8 +2063,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             }
             cJSON_Delete(root);
             free(body);
-            close(fd);
-            return false;
+            return finish_response(fd, client_keep_alive);
         }
 #if !defined(_WIN32)
         /* POST /api/sim/run → start one allowlisted map route from FlowBoard.
@@ -1984,27 +2082,44 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                  strcmp(route_id, "off_ramp") == 0 ||
                  strcmp(route_id, "viaduct") == 0);
             if (!allowed) {
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"route is not allowlisted or validated\"}");
+                send_response_ka(fd, "400 Bad Request", "application/json",
+                              "{\"ok\":false,\"error\":\"route is not allowlisted or validated\"}", client_keep_alive);
             } else {
-                pthread_mutex_lock(&g_route_demo_mu);
-                if (g_route_demo_pid > 0) {
-                    if (waitpid(g_route_demo_pid, NULL, WNOHANG) > 0) g_route_demo_pid = 0;
+                /* 实例单槽 + 停服守卫同锁判定（R6）：stop 已
+                 * 置 running=false 后，卡在 body 读取的 handler
+                 * 不许再 fork 出停服回收看不见的 demo（此前
+                 * stop 等 client 2s < socket 超时 5s，回收
+                 * 检查后 fork 即成孤儿）。fork 在锁内完成，
+                 * route_demo_stop 摘 pid 时必然看见它。 */
+                pthread_mutex_lock(&ms->route_demo_mutex);
+                if (ms->route_demo_pid > 0) {
+                    pid_t old = ms->route_demo_pid;
+                    pid_t w = waitpid(old, NULL, WNOHANG);
+                    if ((w == old || (w < 0 && errno == ECHILD)) &&
+                        !route_demo_group_alive(old))
+                        ms->route_demo_pid = 0;
+                    /* 组长已退但组内子进程仍活：仍算运行中
+                     * 409，不许新 demo 与残组并存。 */
                 }
-                if (g_route_demo_pid > 0) {
-                    pthread_mutex_unlock(&g_route_demo_mu);
-                    send_response(fd, "409 Conflict", "application/json",
-                                  "{\"ok\":false,\"error\":\"a route demo is already running\"}");
+                if (!ms->running) {
+                    pthread_mutex_unlock(&ms->route_demo_mutex);
+                    send_response_ka(fd, "503 Service Unavailable",
+                                  "application/json",
+                                  "{\"ok\":false,\"error\":\"server is stopping\"}",
+                                  client_keep_alive);
+                } else if (ms->route_demo_pid > 0) {
+                    pthread_mutex_unlock(&ms->route_demo_mutex);
+                    send_response_ka(fd, "409 Conflict", "application/json",
+                                  "{\"ok\":false,\"error\":\"a route demo is already running\"}", client_keep_alive);
                 } else {
-                    char root_dir[512];
-                    if (!getcwd(root_dir, sizeof(root_dir))) root_dir[0] = '\0';
                     pid_t pid = fork();
                     if (pid == 0) {
                         /* 长驻 demo 自成进程组（R4）：与 exec 类
                          * 路由同口径整组可回收，不挂在 flowmond
-                         * 进程组里被终端信号误伤/漏杀。单实例
-                         * 409 守卫 + 下次请求 WNOHANG 回收，
-                         * 僵尸至多一个且有界。 */
+                         * 进程组里被终端信号误伤/漏杀。本实例
+                         * 单槽 409 守卫 + 下次请求 WNOHANG 回收
+                         * + 停服 route_demo_stop 整组回收（R6
+                         * 实例化），僵尸至多一个且有界。 */
                         if (setsid() < 0) _exit(127);
                         char scenario_path[256];
                         if (strcmp(map_id_run, "osm_munich") == 0) {
@@ -2022,24 +2137,23 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                         _exit(127);
                     }
                     if (pid > 0) {
-                        g_route_demo_pid = pid;
-                        pthread_mutex_unlock(&g_route_demo_mu);
+                        ms->route_demo_pid = pid;
+                        pthread_mutex_unlock(&ms->route_demo_mutex);
                         char response[128];
                         snprintf(response, sizeof(response),
                                  "{\"ok\":true,\"pid\":%ld,\"route\":\"%s\"}",
                                  (long)pid, route_id);
-                        send_response(fd, "200 OK", "application/json", response);
+                        send_response_ka(fd, "200 OK", "application/json", response, client_keep_alive);
                     } else {
-                        pthread_mutex_unlock(&g_route_demo_mu);
-                        send_response(fd, "500 Internal Server Error", "application/json",
-                                      "{\"ok\":false,\"error\":\"failed to start demo\"}");
+                        pthread_mutex_unlock(&ms->route_demo_mutex);
+                        send_response_ka(fd, "500 Internal Server Error", "application/json",
+                                      "{\"ok\":false,\"error\":\"failed to start demo\"}", client_keep_alive);
                     }
                 }
             }
             cJSON_Delete(root);
             free(body);
-            close(fd);
-            return false;
+            return finish_response(fd, client_keep_alive);
         }
 #endif /* !_WIN32 (POST /api/sim/run is POSIX-only) */
         /* POST /api/game/control → 3D 游戏模式操控注入。
@@ -2050,10 +2164,9 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             char input_path[512];
             if (flow_temp_path(mode_path, sizeof(mode_path), "game_mode") != 0 ||
                 flow_temp_path(input_path, sizeof(input_path), "game_input.json") != 0) {
-                send_response(fd, "500 Internal Server Error", "application/json",
-                              "{\"ok\":false,\"error\":\"runtime path failed\"}");
-                close(fd);
-                return false;
+                send_response_ka(fd, "500 Internal Server Error", "application/json",
+                              "{\"ok\":false,\"error\":\"runtime path failed\"}", client_keep_alive);
+                return finish_response(fd, client_keep_alive);
             }
             char* body = read_post_body(fd, req, req_len, 1024);
             cJSON* root = body ? cJSON_Parse(body) : NULL;
@@ -2064,12 +2177,12 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                 bool mode_removed = unlink(mode_path) == 0 || errno == ENOENT;
                 unlink(input_path);
                 if (mode_removed) {
-                    send_response(fd, "200 OK", "application/json",
-                                  "{\"ok\":true,\"enabled\":false}");
+                    send_response_ka(fd, "200 OK", "application/json",
+                                  "{\"ok\":true,\"enabled\":false}", client_keep_alive);
                 } else {
-                    send_response(fd, "500 Internal Server Error",
+                    send_response_ka(fd, "500 Internal Server Error",
                                   "application/json",
-                                  "{\"ok\":false,\"error\":\"release failed\"}");
+                                  "{\"ok\":false,\"error\":\"release failed\"}", client_keep_alive);
                 }
             } else if (valid_enabled) {
                 cJSON* throttle = cJSON_GetObjectItemCaseSensitive(root, "throttle");
@@ -2091,8 +2204,8 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                     (!hazard || cJSON_IsBool(hazard)) &&
                     (!low_beam || cJSON_IsBool(low_beam));
                 if (!valid_control) {
-                    send_response(fd, "400 Bad Request", "application/json",
-                                  "{\"ok\":false,\"error\":\"invalid control\"}");
+                    send_response_ka(fd, "400 Bad Request", "application/json",
+                                  "{\"ok\":false,\"error\":\"invalid control\"}", client_keep_alive);
                 } else {
                     cJSON* normalized = cJSON_CreateObject();
                     cJSON_AddNumberToObject(normalized, "throttle", throttle->valuedouble);
@@ -2120,26 +2233,25 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                     bool mode_written = mode && fputs("browser\n", mode) != EOF;
                     if (mode && fclose(mode) != 0) mode_written = false;
                     if (installed && mode_written) {
-                        send_response(fd, "200 OK", "application/json",
-                                      "{\"ok\":true,\"enabled\":true}");
+                        send_response_ka(fd, "200 OK", "application/json",
+                                      "{\"ok\":true,\"enabled\":true}", client_keep_alive);
                     } else {
                         if (tmp_fd >= 0) unlink(tmp_path);
                         unlink(mode_path);
-                        send_response(fd, "500 Internal Server Error",
+                        send_response_ka(fd, "500 Internal Server Error",
                                       "application/json",
-                                      "{\"ok\":false,\"error\":\"write failed\"}");
+                                      "{\"ok\":false,\"error\":\"write failed\"}", client_keep_alive);
                     }
                     free(json);
                     cJSON_Delete(normalized);
                 }
             } else {
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"invalid game request\"}");
+                send_response_ka(fd, "400 Bad Request", "application/json",
+                              "{\"ok\":false,\"error\":\"invalid game request\"}", client_keep_alive);
             }
             cJSON_Delete(root);
             free(body);
-            close(fd);
-            return false;
+            return finish_response(fd, client_keep_alive);
         }
         if (strcmp(path, "/api/game/rescue") == 0) {
             char mode_path[512];
@@ -2148,23 +2260,22 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                 flow_temp_path(mode_path, sizeof(mode_path), "game_mode") == 0 &&
                 flow_temp_path(rescue_path, sizeof(rescue_path), "game_rescue") == 0;
             if (!paths_ok || access(mode_path, F_OK) != 0) {
-                send_response(fd, "409 Conflict", "application/json",
-                              "{\"ok\":false,\"error\":\"game mode inactive\"}");
+                send_response_ka(fd, "409 Conflict", "application/json",
+                              "{\"ok\":false,\"error\":\"game mode inactive\"}", client_keep_alive);
             } else {
                 FILE* f = fopen(rescue_path, "w");
                 bool written = f && fputs("nearest_lane\n", f) != EOF;
                 if (f && fclose(f) != 0) written = false;
                 if (written) {
-                    send_response(fd, "200 OK", "application/json",
-                                  "{\"ok\":true}");
+                    send_response_ka(fd, "200 OK", "application/json",
+                                  "{\"ok\":true}", client_keep_alive);
                 } else {
-                    send_response(fd, "500 Internal Server Error",
+                    send_response_ka(fd, "500 Internal Server Error",
                                   "application/json",
-                                  "{\"ok\":false,\"error\":\"request failed\"}");
+                                  "{\"ok\":false,\"error\":\"request failed\"}", client_keep_alive);
                 }
             }
-            close(fd);
-            return false;
+            return finish_response(fd, client_keep_alive);
         }
         if (strcmp(path, "/api/environment") == 0) {
             char* body = read_post_body(fd, req, req_len, 1024);
@@ -2212,21 +2323,20 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                 bool installed = written && temp_paths_ok &&
                     rename(tmp_path, environment_path) == 0;
                 if (installed) {
-                    send_response(fd, "200 OK", "application/json", "{\"ok\":true}");
+                    send_response_ka(fd, "200 OK", "application/json", "{\"ok\":true}", client_keep_alive);
                 } else {
                     if (tmp_fd >= 0) unlink(tmp_path);
-                    send_response(fd, "500 Internal Server Error", "application/json",
-                                  "{\"ok\":false,\"error\":\"write failed\"}");
+                    send_response_ka(fd, "500 Internal Server Error", "application/json",
+                                  "{\"ok\":false,\"error\":\"write failed\"}", client_keep_alive);
                 }
                 free(normalized);
             } else {
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"invalid environment\"}");
+                send_response_ka(fd, "400 Bad Request", "application/json",
+                              "{\"ok\":false,\"error\":\"invalid environment\"}", client_keep_alive);
             }
             cJSON_Delete(root);
             free(body);
-            close(fd);
-            return false;
+            return finish_response(fd, client_keep_alive);
         }
         if (strcmp(path, "/api/training/start") == 0 ||
             strcmp(path, "/api/training/promote") == 0) {
@@ -2234,26 +2344,26 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             if (body) {
                 const char* cmd = (strcmp(path, "/api/training/start") == 0)
                                   ? "train-start" : "promote";
-                exec_modelctl(fd, cmd, body, ms);
+                exec_modelctl(fd, cmd, body, ms, client_keep_alive);
                 free(body);
-            } else {
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"failed to read body\"}");
-                close(fd);
+                return client_keep_alive;
             }
-            return false;
+            send_response_ka(fd, "400 Bad Request", "application/json",
+                          "{\"ok\":false,\"error\":\"failed to read body\"}",
+                          client_keep_alive);
+            return finish_response(fd, client_keep_alive);
         }
         if (strcmp(path, "/api/ops/run") == 0) {
             char* body = read_post_body(fd, req, req_len, 16384);
             if (body) {
-                exec_opsctl(fd, "run", body, ms);
+                exec_opsctl(fd, "run", body, ms, client_keep_alive);
                 free(body);
-            } else {
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"failed to read body\"}");
-                close(fd);
+                return client_keep_alive;
             }
-            return false;
+            send_response_ka(fd, "400 Bad Request", "application/json",
+                          "{\"ok\":false,\"error\":\"failed to read body\"}",
+                          client_keep_alive);
+            return finish_response(fd, client_keep_alive);
         }
         /* POST /api/vis/health → 可视化前端 PHM 上报。
          * 前端 PerfMonitor 每 5s POST {fps, tier, drawCalls, jank, ts}。
@@ -2279,10 +2389,9 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             }
             if (!fps_valid) {
                 /* 非法上报不许 heartbeat 续命：假健康与假 live 同罪。 */
-                send_response(fd, "400 Bad Request", "application/json",
-                              "{\"ok\":false,\"error\":\"fps required\"}");
-                close(fd);
-                return false;
+                send_response_ka(fd, "400 Bad Request", "application/json",
+                              "{\"ok\":false,\"error\":\"fps required\"}", client_keep_alive);
+                return finish_response(fd, client_keep_alive);
             }
             health_init();   /* 激活 health 系统（幂等） */
             health_register("vis", HEALTH_CAP_MONITOR);
@@ -2291,10 +2400,9 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                  * 记 stall 且不 heartbeat 续命，让 health 面在
                  * 阈值后如实报 stale，不许已死可视化装活。 */
                 health_record_stall("vis");
-                send_response(fd, "200 OK", "application/json",
-                              "{\"ok\":true,\"healthy\":false}");
-                close(fd);
-                return false;
+                send_response_ka(fd, "200 OK", "application/json",
+                              "{\"ok\":true,\"healthy\":false}", client_keep_alive);
+                return finish_response(fd, client_keep_alive);
             }
             health_heartbeat("vis");
             {
@@ -2302,14 +2410,12 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                 health_record_latency("vis", frame_us);
                 if (fps < 30) health_record_stall("vis");        /* 掉帧=卡顿 */
             }
-            send_response(fd, "200 OK", "application/json",
-                          "{\"ok\":true,\"healthy\":true}");
-            close(fd);
-            return false;
+            send_response_ka(fd, "200 OK", "application/json",
+                          "{\"ok\":true,\"healthy\":true}", client_keep_alive);
+            return finish_response(fd, client_keep_alive);
         }
-        send_response(fd, "404 Not Found", "text/plain", "not found");
-        close(fd);
-        return false;
+        send_response_ka(fd, "404 Not Found", "text/plain", "not found", client_keep_alive);
+        return finish_response(fd, client_keep_alive);
     }
 
     /* GET: /api/health → liveness 与 readiness 分开报。
@@ -2378,12 +2484,12 @@ static bool dispatch_request(int fd, MonitorServer* ms,
 
     /* GET: /api/training/status → modelctl.py train-status (无 JSON body) */
     if (strcmp(path, "/api/training/status") == 0) {
-        exec_modelctl(fd, "train-status", "{}", ms);
-        return false;
+        exec_modelctl(fd, "train-status", "{}", ms, client_keep_alive);
+        return client_keep_alive;
     }
     if (strcmp(path, "/api/ops/status") == 0) {
-        exec_opsctl(fd, "status", "{}", ms);
-        return false;
+        exec_opsctl(fd, "status", "{}", ms, client_keep_alive);
+        return client_keep_alive;
     }
 
     /* GET: /api/incident/trace → 事故追溯与 EDR 关键事件结构化摘要 */
@@ -2397,8 +2503,8 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                                true, accept_encoding);
             return finish_response(fd, client_keep_alive);
         }
-        exec_incident_trace(fd, tf_path, ms);
-        return false;
+        exec_incident_trace(fd, tf_path, ms, client_keep_alive);
+        return client_keep_alive;
     }
 
     /* Route: /api/stream → SSE
@@ -2418,11 +2524,13 @@ static bool dispatch_request(int fd, MonitorServer* ms,
         char* wjson = read_file(wpath, &wlen);
         if (!wjson || wlen == 0) {
             free(wjson);
-            send_response(fd, "404 Not Found", "application/json",
-                          "{\"ok\":false,\"fallback\":\"client_compiler\"}");
+            send_response_ka(fd, "404 Not Found", "application/json",
+                             "{\"ok\":false,\"fallback\":\"client_compiler\"}",
+                             client_keep_alive);
         } else {
             send_response_full_bytes(fd, "200 OK", "application/json",
-                                     wjson, wlen, false, "no-cache", true, accept_encoding);
+                                     wjson, wlen, client_keep_alive,
+                                     "no-cache", true, accept_encoding);
             free(wjson);
         }
         return finish_response(fd, client_keep_alive);
@@ -2729,60 +2837,221 @@ static bool dispatch_request(int fd, MonitorServer* ms,
     return false;
 }
 
-/* handle_client: 每连接一个线程，支持 HTTP/1.1 keep-alive 循环。
- * P1-4 优化前每请求都 Connection: close，60+ ES module 各自 TCP 握手；
- * 现在静态资源 + JSON API 在 client_keep_alive 时复用连接，握手开销归零。
- *
- * Accept-Encoding / Connection 头每个请求都重新解析（keep-alive 连接上
- * 不同请求可能携带不同头）。POST / SSE / error 仍走 close（dispatch_request
- * 返回 false），不参与复用 —— 避免 POST body 读取跨请求的字节污染问题。 */
+/* ── 连接分帧（R6）：carryover + 头上限 ───────────────────
+ * 此前 handle_client 单次缓冲 4KiB 读头、dispatch 后整段
+ * 丢弃：一次 read 过读到的 pipelined 第二请求被静默吞掉
+ * （同连接连发两 GET 只回一个响应），大 cookie 头超
+ * 4KiB 被当畸形 403。现口径：
+ *   - 头区上限 MONITOR_MAX_HEADER_BYTES（16KiB），超限回
+ *     431 点名并关连接（drain 后关，防 RST 吞响应）；
+ *   - 按 Content-Length 分帧预读完整 body（上限
+ *     MONITOR_MAX_BODY_BYTES，与 read_post_body 路由上限
+ *     最大者对齐），消费长度 = 头长 + body 长，缓冲里
+ *     超出部分是下一请求的 carryover，原样喂下一轮；
+ *   - CL 畸形/超上限/重复 CL/TE 时分帧未知：截断到头区
+ *     交 guard/read_post_body 拒收并关连接，不猜边界；
+ *   - Accept-Encoding/Connection/版本只认本请求头区，
+ *     不许 body 或下一请求的头串话。 */
+static size_t find_header_end(const char* buf, size_t len) {
+    if (len < 4) return 0;
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+            buf[i + 2] == '\r' && buf[i + 3] == '\n')
+            return i + 4;
+    }
+    return 0;
+}
+
+static bool header_region_has_bare_lf(const char* buf, size_t len) {
+    for (size_t i = 0; i < len; i++)
+        if (buf[i] == '\n' && (i == 0 || buf[i - 1] != '\r'))
+            return true;
+    return false;
+}
+
+/* Connection 头按逗号 token 判（"close" 子串会误认
+ * "closed" 之类值，R6 顺手收口）。 */
+static bool connection_has_token(const char* value, const char* token) {
+    size_t tlen = strlen(token);
+    const char* p = value;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        const char* e = p;
+        while (*e && *e != ',') e++;
+        const char* tend = e;
+        while (tend > p && (tend[-1] == ' ' || tend[-1] == '\t')) tend--;
+        if ((size_t)(tend - p) == tlen &&
+            strncasecmp(p, token, tlen) == 0)
+            return true;
+        p = *e ? e + 1 : e;
+    }
+    return false;
+}
+
+/* 回完错误响应后 drain 再关：内核接收缓冲里还有未读字节
+ * 时直接 close 会发 RST，客户端可能把已发的 431/400 响应
+ * 一并丢弃。shutdown 写端让对端先看到响应+EOF，再有界
+ * drain（200ms 静默或 256KiB 上限）后关。 */
+static void close_after_drain(int fd) {
+#ifndef _WIN32
+    shutdown(fd, SHUT_WR);
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char tmp[4096];
+    size_t drained = 0;
+    while (drained < 262144) {
+        ssize_t r = read(fd, tmp, sizeof(tmp));
+        if (r <= 0) break;
+        drained += (size_t)r;
+    }
+#endif
+    close(fd);
+}
+
+/* handle_client: 每连接一个线程，HTTP/1.1 keep-alive +
+ * pipelining 循环。分帧已知（CL 合法或无 CL）且客户端
+ * 愿意复用时 POST/GET 都保持连接，carryover 字节喂下一
+ * 轮；分帧未知/guard 403/畸形/SSE 关连接。 */
 static void handle_client(int fd, MonitorServer* ms) {
+    char* buf = (char*)malloc(MONITOR_CONN_BUF_BYTES + 1);
+    char* pending = (char*)malloc(MONITOR_CONN_BUF_BYTES + 1);
+    if (!buf || !pending) {
+        free(buf); free(pending); close(fd); return;
+    }
+    size_t buf_len = 0;
+    buf[0] = '\0';
     while (true) {
-        /* 等待客户端请求，设置 5s keep-alive 空闲超时；每 500ms 检查 ms->running 以便停服时快速退出 */
-        bool has_data = false;
-        for (int i = 0; i < 10 && ms->running; i++) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(fd, &rfds);
-            struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };  /* 500ms */
-            int sret = select(fd + 1, &rfds, NULL, NULL, &tv);
-            if (sret > 0) {
-                has_data = true;
-                break;
+        if (!ms->running) { close(fd); break; }
+        size_t header_len = 0;
+        uint64_t header_deadline_us = clock_now_monotonic_wall_us() +
+                                      5000000ULL;
+        while (!(header_len = find_header_end(buf, buf_len))) {
+            if (buf_len >= MONITOR_MAX_HEADER_BYTES) {
+                /* 头区在上限内无结束标记：头本身超限（431），
+                 * 不是畸形（403）。 */
+                send_response(fd, "431 Request Header Fields Too Large",
+                              "application/json",
+                              "{\"ok\":false,\"error\":"
+                              "\"request header too large\"}");
+                close_after_drain(fd);
+                free(buf); free(pending);
+                return;
             }
-            if (sret < 0) {
+            if (header_region_has_bare_lf(buf, buf_len))
+                break;  /* 畸形，交 guard 403 */
+            if (buf_len == 0) {
+                /* 等待下一请求：5s 空闲超时，每 500ms 查
+                 * running 以便停服快速退出。carryover 已有
+                 * 字节时不走这里（buf_len>0 直接分帧）。 */
+                bool has_data = false;
+                for (int i = 0; i < 10 && ms->running; i++) {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(fd, &rfds);
+                    struct timeval tv = { .tv_sec = 0,
+                                          .tv_usec = 500000 };
+                    int sret = select(fd + 1, &rfds, NULL, NULL, &tv);
+                    if (sret > 0) { has_data = true; break; }
+                    if (sret < 0 && errno != EINTR) break;
+                }
+                if (!has_data || !ms->running) {
+                    close(fd); free(buf); free(pending); return;
+                }
+                header_deadline_us = clock_now_monotonic_wall_us() +
+                                     5000000ULL;
+            } else {
+                if (!ms->running) {
+                    close(fd); free(buf); free(pending); return;
+                }
+                if (clock_now_monotonic_wall_us() >= header_deadline_us)
+                    break;  /* 头不完整，交 guard 403 */
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(fd, &rfds);
+                struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
+                int sret = select(fd + 1, &rfds, NULL, NULL, &tv);
+                if (sret == 0) continue;
+                if (sret < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+            }
+            ssize_t r = read(fd, buf + buf_len,
+                             MONITOR_CONN_BUF_BYTES - buf_len);
+            if (r < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
+            if (r == 0) break;  /* EOF：已有字节交 guard 判定 */
+            buf_len += (size_t)r;
+            buf[buf_len] = '\0';
         }
-        if (!has_data || !ms->running) {
-            close(fd);
+        if (buf_len == 0) { close(fd); break; }
+        buf[buf_len] = '\0';
+        if (header_len > MONITOR_MAX_HEADER_BYTES) {
+            send_response(fd, "431 Request Header Fields Too Large",
+                          "application/json",
+                          "{\"ok\":false,\"error\":"
+                          "\"request header too large\"}");
+            close_after_drain(fd);
+            free(buf); free(pending);
             return;
         }
 
-        char req[4096];
-        /* 分段读到头结束（R5）：此前单次 read 就 dispatch，
-         * TCP 分段（慢网/代理/大 cookie 头）把合法请求切成
-         * 两段时首段无完整头区被 guard 403 误杀。现循环读
-         * 到 \r\n\r\n、裸 LF（畸形，交 guard 拒）、缓冲满、
-         * EOF 或 5s 截止；body 字节若已随头到达原样保留在
-         * req 里给 read_post_body，不多读 body 本身。 */
-        ssize_t n = 0;
-        {
-            uint64_t deadline_us = clock_now_monotonic_wall_us() +
-                                   5000000ULL;
-            while (n < (ssize_t)sizeof(req) - 1) {
-                req[n] = '\0';
-                if (n >= 4 && strstr(req, "\r\n\r\n")) break;
-                bool bare_lf = false;
-                for (ssize_t i = 0; i < n; i++)
-                    if (req[i] == '\n' && (i == 0 || req[i - 1] != '\r'))
-                        bare_lf = true;
-                if (bare_lf) break;
-                if (n > 0) {
-                    if (!ms->running) { close(fd); return; }
-                    if (clock_now_monotonic_wall_us() >= deadline_us)
-                        break;  /* 头不完整，交 guard 403 */
+        bool framing_ok = false;
+        size_t body_len = 0;
+        size_t consumed = buf_len;
+        if (header_len > 0) {
+            /* 头区内嵌 NUL：C 字符串解析会在 NUL 处截断，
+             * 后面的头对 guard 不可见（重复 Host/CL 可藏
+             * 在 NUL 后），长度感知检查在 dispatch 前做。 */
+            if (memchr(buf, '\0', header_len) != NULL) {
+                guard_403(fd, "malformed header");
+                free(buf); free(pending);
+                return;
+            }
+            if (header_count(buf, "Content-Length") <= 1 &&
+                header_count(buf, "Transfer-Encoding") == 0) {
+                char cl_buf[32];
+                if (!header_value(buf, "Content-Length", cl_buf,
+                                  sizeof(cl_buf))) {
+                    framing_ok = true;  /* 无 CL：body 长 0 */
+                } else if (parse_content_length_value(
+                               cl_buf, MONITOR_MAX_BODY_BYTES,
+                               &body_len)) {
+                    framing_ok = true;
+                }
+            }
+            if (framing_ok) {
+                consumed = header_len + body_len;
+                if (buf_len < consumed) {
+                    /* Expect: 100-continue 客户端等 interim
+                     * 才发 body，不回它就只能等超时。 */
+                    char expect_hdr[64];
+                    if (header_value(buf, "Expect", expect_hdr,
+                                     sizeof(expect_hdr)) &&
+                        strcasecmp(expect_hdr, "100-continue") == 0) {
+                        static const char kContinue[] =
+                            "HTTP/1.1 100 Continue\r\n\r\n";
+                        safe_write(fd, kContinue, sizeof(kContinue) - 1);
+                    }
+                }
+                /* 预读完整 body：慢 body 以 5s 无进展为界
+                 * （与此前 SO_RCVTIMEO 单次读口径一致），
+                 * EOF/超时回 400 不 dispatch（半截 body 不
+                 * 许触发副作用）。read 可过读下一请求，
+                 * 超出 consumed 的字节即 carryover。 */
+                uint64_t last_progress_us =
+                    clock_now_monotonic_wall_us();
+                bool body_failed = false;
+                while (buf_len < consumed) {
+                    if (!ms->running) {
+                        close(fd); free(buf); free(pending); return;
+                    }
+                    if (clock_now_monotonic_wall_us() -
+                            last_progress_us >= 5000000ULL) {
+                        body_failed = true; break;
+                    }
                     fd_set rfds;
                     FD_ZERO(&rfds);
                     FD_SET(fd, &rfds);
@@ -2792,68 +3061,77 @@ static void handle_client(int fd, MonitorServer* ms) {
                     if (sret == 0) continue;
                     if (sret < 0) {
                         if (errno == EINTR) continue;
-                        break;
+                        body_failed = true; break;
                     }
+                    ssize_t r = read(fd, buf + buf_len,
+                                     MONITOR_CONN_BUF_BYTES - buf_len);
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        body_failed = true; break;
+                    }
+                    if (r == 0) { body_failed = true; break; }
+                    buf_len += (size_t)r;
+                    buf[buf_len] = '\0';
+                    last_progress_us = clock_now_monotonic_wall_us();
                 }
-                ssize_t r = read(fd, req + n, sizeof(req) - 1 - (size_t)n);
-                if (r < 0) {
-                    if (errno == EINTR) continue;
-                    break;
+                if (body_failed) {
+                    send_response(fd, "400 Bad Request",
+                                  "application/json",
+                                  "{\"ok\":false,\"error\":"
+                                  "\"failed to read body\"}");
+                    close_after_drain(fd);
+                    free(buf); free(pending);
+                    return;
                 }
-                if (r == 0) break;  /* EOF：已有字节交 guard 判定 */
-                n += r;
-            }
-        }
-        if (n <= 0) { close(fd); return; }
-        req[n] = '\0';
-        /* 头区内嵌 NUL：C 字符串解析会在 NUL 处截断，后面的
-         * 头对 guard 不可见（重复 Host/CL 可藏在 NUL 后）。
-         * 长度感知检查必须在 dispatch 前做。 */
-        {
-            const char* hdr_end = strstr(req, "\r\n\r\n");
-            size_t hdr_len = hdr_end ? (size_t)(hdr_end - req) + 4
-                                     : (size_t)n;
-            if (memchr(req, '\0', hdr_len) != NULL) {
-                guard_403(fd, "malformed header");
-                return;
+            } else {
+                /* 分帧未知：截断到头区，body/下一请求字节不
+                 * 许串进本请求解析；dispatch 拒收后关连接。 */
+                consumed = header_len;
             }
         }
 
-        /* 解析 Accept-Encoding（gzip 协商） */
+        /* Accept-Encoding / Connection 只认本请求头区
+         * （header_value 停在空行），不扫 body/carryover。 */
         char accept_encoding[64] = {0};
-        const char* ae = strcasestr(req, "Accept-Encoding:");
-        if (ae) {
-            const char* eol = strstr(ae, "\r\n");
-            if (eol) {
-                size_t aelen = (size_t)(eol - (ae + 16));
-                if (aelen >= sizeof(accept_encoding))
-                    aelen = sizeof(accept_encoding) - 1;
-                memcpy(accept_encoding, ae + 16, aelen);
-                accept_encoding[aelen] = '\0';
-            }
+        char connection_hdr[512] = {0};
+        if (header_len > 0) {
+            header_value(buf, "Accept-Encoding", accept_encoding,
+                         sizeof(accept_encoding));
+            header_value(buf, "Connection", connection_hdr,
+                         sizeof(connection_hdr));
         }
-
-        /* 解析 Connection 头：HTTP/1.1 默认 keep-alive，HTTP/1.0 默认 close */
-        char connection_hdr[32] = {0};
-        const char* conn = strcasestr(req, "Connection:");
-        if (conn) {
-            const char* eol = strstr(conn, "\r\n");
-            if (eol) {
-                size_t connlen = (size_t)(eol - (conn + 11));
-                if (connlen >= sizeof(connection_hdr))
-                    connlen = sizeof(connection_hdr) - 1;
-                memcpy(connection_hdr, conn + 11, connlen);
-                connection_hdr[connlen] = '\0';
-            }
+        bool http11 = false;
+        {
+            const char* eol = strstr(buf, "\r\n");
+            if (eol && eol - buf >= 9 &&
+                memcmp(eol - 9, " HTTP/1.1", 9) == 0)
+                http11 = true;
         }
-        bool client_keep_alive = (strstr(req, "HTTP/1.1") != NULL);
-        if (strcasestr(connection_hdr, "close")) client_keep_alive = false;
-        if (strcasestr(connection_hdr, "keep-alive")) client_keep_alive = true;
+        bool client_keep_alive = http11;
+        if (connection_has_token(connection_hdr, "keep-alive"))
+            client_keep_alive = true;
+        if (connection_has_token(connection_hdr, "close"))
+            client_keep_alive = false;  /* 冲突时 close 胜，fail-closed */
+        bool keep_open = client_keep_alive && framing_ok;
 
-        bool stay_open = dispatch_request(fd, ms, req, n,
-                                          accept_encoding, client_keep_alive);
-        if (!stay_open) return;  /* dispatch_request 已 close(fd) */
+        size_t leftover_len = (framing_ok && buf_len > consumed)
+                                  ? buf_len - consumed : 0;
+        if (leftover_len > 0)
+            memcpy(pending, buf + consumed, leftover_len);
+        buf[consumed] = '\0';
+        bool stay_open = dispatch_request(fd, ms, buf,
+                                          (ssize_t)consumed,
+                                          accept_encoding, keep_open);
+        if (!stay_open) break;  /* dispatch_request 已 close(fd) */
+        /* carryover 喂下一轮：哪怕只是半个下一请求头，
+         * 分段读循环会继续补齐，不丢字节。 */
+        if (leftover_len > 0)
+            memcpy(buf, pending, leftover_len);
+        buf_len = leftover_len;
+        buf[buf_len] = '\0';
     }
+    free(buf);
+    free(pending);
 }
 
 /* ── Server thread ───────────────────────────────────────── */
@@ -3041,6 +3319,7 @@ MonitorServer* monitor_server_create(MessageBus* bus, DiscoveryManager* discover
     pthread_mutex_init(&ms->cached_mutex, NULL);
     pthread_cond_init(&ms->cached_cond, NULL);
     pthread_mutex_init(&ms->client_mutex, NULL);
+    pthread_mutex_init(&ms->route_demo_mutex, NULL);
     pthread_mutex_init(&ms->freshness_mutex, NULL);
     return ms;
 }
@@ -3081,28 +3360,9 @@ void monitor_server_stop(MonitorServer* ms) {
     }
     #undef MONITOR_SHUTDOWN_WAIT_ITERS
 #ifndef _WIN32
-    /* sim/run demo 回收（R5）：demo setsid 自成进程组，停服
-     * 时无人 kill 它就成孤儿长驻。先 WNOHANG 收已退出的
-     * （僵尸 pid 未回收前不会被复用，kill 组安全），仍活
-     * 着则整组 SIGTERM、1s 不退 SIGKILL 并回收。 */
-    pthread_mutex_lock(&g_route_demo_mu);
-    if (g_route_demo_pid > 0) {
-        pid_t demo = g_route_demo_pid;
-        g_route_demo_pid = 0;
-        if (waitpid(demo, NULL, WNOHANG) == 0) {
-            if (kill(-demo, SIGTERM) != 0) kill(demo, SIGTERM);
-            bool reaped = false;
-            for (int i = 0; i < 100 && !reaped; i++) {
-                if (waitpid(demo, NULL, WNOHANG) > 0) reaped = true;
-                else usleep(10000);
-            }
-            if (!reaped) {
-                if (kill(-demo, SIGKILL) != 0) kill(demo, SIGKILL);
-                while (waitpid(demo, NULL, 0) < 0 && errno == EINTR) {}
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_route_demo_mu);
+    /* sim/run demo 回收（R5/R6）：本实例 demo 整组回收，
+     * 锁外等待、组长已回收仍信号整组，见 route_demo_stop。 */
+    route_demo_stop(ms);
 #endif
     printf("[monitor_server] Stopped\n");
 }
@@ -3115,6 +3375,7 @@ void monitor_server_destroy(MonitorServer* ms) {
     if (ms->cached_json) { free(ms->cached_json); ms->cached_json = NULL; }
     pthread_mutex_destroy(&ms->remote_mutex);
     pthread_mutex_destroy(&ms->client_mutex);
+    pthread_mutex_destroy(&ms->route_demo_mutex);
     pthread_mutex_destroy(&ms->freshness_mutex);
     free(ms);
 }

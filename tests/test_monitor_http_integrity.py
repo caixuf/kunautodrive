@@ -175,6 +175,47 @@ def _raw_status_line(port: int, req: bytes,
         return status, {}
 
 
+def _read_n_responses(sock: socket.socket, count: int,
+                      timeout: float = 10.0) -> list[tuple[int, dict, bytes]]:
+    """从同一连接顺序读 count 个完整响应（pipelined 连发）。
+
+    必须带缓冲解析：一次 recv 可能同时拿到两个响应，逐个
+    _read_response 会把第二份字节当第一份 body 尾巴丢掉。
+    返回 [(status, headers小写dict, body), ...]，对端提前
+    关闭则少于 count 个。"""
+    sock.settimeout(timeout)
+    buf = b""
+    out: list[tuple[int, dict, bytes]] = []
+    while len(out) < count:
+        header, sep, rest = buf.partition(b"\r\n\r\n")
+        if not sep:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            buf += piece
+            continue
+        declared = -1
+        headers: dict[str, str] = {}
+        for line in header.split(b"\r\n")[1:]:
+            if b":" in line:
+                k, v = line.split(b":", 1)
+                headers[k.strip().lower().decode()] = v.strip().decode()
+        if "content-length" in headers:
+            declared = int(headers["content-length"])
+        if declared < 0:
+            break
+        if len(rest) < declared:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            buf += piece
+            continue
+        status = int(header.split(b" ", 2)[1])
+        out.append((status, headers, rest[:declared]))
+        buf = rest[declared:]
+    return out
+
+
 def _get_big_while_stalled(port: int, path: str) -> tuple[int, int, float]:
     """停读若干秒再收完整响应 —— 逼出服务端的 partial write。
 
@@ -422,6 +463,146 @@ def _make_doc_root(tmp: Path) -> Path:
     return board / "index.html"
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True  # 存在但无权探活，仍算存活
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
+def _wait_pid_dead(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not _pid_alive(pid)
+
+
+def _check_demo_instance_lifecycle(tmp: Path, html_path: Path,
+                                   topo_file: Path,
+                                   failures: list[str]) -> None:
+    """⑦ R6 demo 实例化真跑：两个 flowmond 实例各起一个
+    sim/run demo（假 scripts/demo.sh，cwd 指向临时目录），
+    停第一个只回收它自己的 demo 整组，第二个不受影响；
+    再停第二个，同样整组回收无残留。此前 demo pid 是进程
+    全局单槽且停服回收未真跑——本用例就是那条真链路。"""
+    if os.name != "posix":
+        return
+    demo_tmp = tmp / "demo_case"
+    (demo_tmp / "scripts").mkdir(parents=True, exist_ok=True)
+    (demo_tmp / "scripts" / "demo.sh").write_text(
+        "#!/bin/bash\n"
+        "sleep 60 &\n"
+        "echo $! > \"$DEMO_CHILD_FILE\"\n"
+        "echo $$ > \"$DEMO_PID_FILE\"\n"
+        "wait\n")
+    instances = []
+    demo_pids: list[int] = []
+    try:
+        for idx in (1, 2):
+            port_d = _free_port()
+            env_d = _env_without_ld_library_path(topo_file)
+            env_d["DEMO_PID_FILE"] = str(demo_tmp / f"demo{idx}.pid")
+            env_d["DEMO_CHILD_FILE"] = str(demo_tmp / f"demo{idx}.child")
+            proc_d = subprocess.Popen(
+                [str(FLOWMOND), "--port", str(port_d),
+                 "--html-path", str(html_path)],
+                cwd=str(demo_tmp), env=env_d,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            instances.append((proc_d, port_d, idx))
+            if not _wait_ready(port_d):
+                failures.append(f"demo-case{idx}: flowmond 起不来")
+                return
+            code, body = _raw_status_line(
+                port_d, b"POST /api/sim/run HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 16\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b'{"route":"main"}')
+            pid = int(body.get("pid", 0)) if isinstance(body, dict) else 0
+            if code != 200 or pid <= 0:
+                failures.append(
+                    f"demo-case{idx} sim/run 应 200 带 pid: {code} {body}")
+                return
+            demo_pids.append(pid)
+            # 同实例第二个 sim/run 仍 409（单槽守卫不因实例化失效）
+            code, _ = _raw_status_line(
+                port_d, b"POST /api/sim/run HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 16\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b'{"route":"main"}')
+            if code != 409:
+                failures.append(
+                    f"demo-case{idx} 第二个 sim/run 应 409: {code}")
+            # 等假 demo 写下组长/子进程 pid 并核对组长即响应 pid
+            deadline = time.time() + 5.0
+            marker = child = 0
+            while time.time() < deadline:
+                pf = demo_tmp / f"demo{idx}.pid"
+                cf = demo_tmp / f"demo{idx}.child"
+                if pf.exists() and cf.exists():
+                    marker = int(pf.read_text().strip() or 0)
+                    child = int(cf.read_text().strip() or 0)
+                    if marker and child:
+                        break
+                time.sleep(0.1)
+            if marker != pid or not _pid_alive(pid) or not _pid_alive(child):
+                failures.append(
+                    f"demo-case{idx} 假 demo 未真跑: resp_pid={pid} "
+                    f"marker={marker} child={child}")
+                return
+            instances[-1] = (proc_d, port_d, idx, pid, child)
+        # 停第一个实例：只回收它自己的 demo 整组
+        proc1, _, _, pid1, child1 = instances[0]
+        _, _, _, pid2, child2 = instances[1]
+        proc1.terminate()
+        try:
+            proc1.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc1.kill()
+            failures.append("demo-case1 flowmond 停服超时")
+        if not _wait_pid_dead(pid1) or not _wait_pid_dead(child1):
+            failures.append(
+                f"停实例1 后其 demo 整组未回收: pid={pid1} child={child1}")
+        if not _pid_alive(pid2) or not _pid_alive(child2):
+            failures.append(
+                f"停实例1 误杀实例2 demo: pid={pid2} child={child2}")
+        # 停第二个实例：同样整组回收
+        proc2 = instances[1][0]
+        proc2.terminate()
+        try:
+            proc2.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc2.kill()
+            failures.append("demo-case2 flowmond 停服超时")
+        if not _wait_pid_dead(pid2) or not _wait_pid_dead(child2):
+            failures.append(
+                f"停实例2 后其 demo 整组未回收: pid={pid2} child={child2}")
+    finally:
+        for inst in instances:
+            proc_d = inst[0]
+            if proc_d.poll() is None:
+                proc_d.terminate()
+                try:
+                    proc_d.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc_d.kill()
+        for pid in demo_pids:  # 兜底清理，不留 sleep 60 残组
+            try:
+                os.killpg(pid, 9)
+            except OSError:
+                pass
+
+
 def main() -> int:
     if not FLOWMOND.exists():
         print(f"SKIP: {FLOWMOND} 不存在（先构建）")
@@ -624,6 +805,62 @@ def main() -> int:
                     resp += piece
                 if not resp.startswith(b"HTTP/1.1 200"):
                     failures.append(f"分段合法请求被误杀: {resp[:120]!r}")
+            # 0.10) ⑦ R6：pipelined carryover + 头上限 16KiB。
+            # 同连接一次 sendall 连发两请求，过读字节不许被
+            # 静默丢弃（此前只回一个响应）；POST body 后紧跟
+            # 下一请求同理按 CL 切分保留尾部。
+            with socket.create_connection(("127.0.0.1", port),
+                                          timeout=10) as sock:
+                sock.sendall(
+                    b"GET /api/health/live HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n\r\n"
+                    b"GET /api/health HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                resps = _read_n_responses(sock, 2)
+                if [r[0] for r in resps] != [200, 200]:
+                    failures.append(
+                        f"pipelined 双 GET 应回两个 200: "
+                        f"{[r[0] for r in resps]}")
+                elif resps[0][1].get("connection") != "keep-alive":
+                    failures.append(
+                        f"pipelined 首响应应 keep-alive: {resps[0][1]}")
+            with socket.create_connection(("127.0.0.1", port),
+                                          timeout=10) as sock:
+                sock.sendall(
+                    b"POST /api/vis/health HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Length: 10\r\n\r\n"
+                    b'{"fps":60}'
+                    b"GET /api/health/live HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                resps = _read_n_responses(sock, 2)
+                if [r[0] for r in resps] != [200, 200]:
+                    failures.append(
+                        f"pipelined POST+GET 应回两个 200: "
+                        f"{[r[0] for r in resps]}")
+                elif b'"healthy":true' not in resps[0][2]:
+                    failures.append(
+                        f"pipelined POST 响应异常: {resps[0][2][:80]!r}")
+                elif resps[0][1].get("connection") != "keep-alive":
+                    failures.append(
+                        f"pipelined POST 首响应应 keep-alive: "
+                        f"{resps[0][1]}")
+            # 8KiB cookie 头合法执行（此前 4KiB 上限误杀 403）
+            code, _ = _raw_status_line(
+                port, b"GET /api/health/live HTTP/1.1\r\n"
+                      b"Host: 127.0.0.1\r\nCookie: " + b"a" * 8192 +
+                      b"\r\nConnection: close\r\n\r\n")
+            if code != 200:
+                failures.append(f"8KiB cookie 头应 200，实得 {code}")
+            # 超 16KiB 头区回 431 点名，不伪装畸形 403
+            code, body431 = _raw_status_line(
+                port, b"GET /api/health/live HTTP/1.1\r\n"
+                      b"Host: 127.0.0.1\r\nCookie: " + b"a" * 17000 +
+                      b"\r\nConnection: close\r\n\r\n")
+            if code != 431 or "header too large" not in str(
+                    body431.get("error", "")):
+                failures.append(
+                    f"超限头应 431 点名，实得 {code} {body431}")
             # 路由名单对账（R4）：敏感路由单表与 dispatch 分支
             # 必须对齐——POST 分支除只读 map/* 外恰等于控制集，
             # 调 exec_* 的 GET 分支恰等于 exec 集。新增副作用
@@ -937,6 +1174,9 @@ def main() -> int:
                     proc3.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     proc3.kill()
+            # 9) ⑦ R6 demo 实例化真跑（双实例互不误杀）
+            _check_demo_instance_lifecycle(tmp, html_path, topo_file,
+                                           failures)
         finally:
             proc.terminate()
             try:
