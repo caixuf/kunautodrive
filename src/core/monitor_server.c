@@ -102,6 +102,10 @@ struct MonitorServer {
                                                  *  -1=快照未带（未知，cached_mutex） */
     int               last_degrade_timed_out;  /**< degrade.timed_out_count，-1=未知 */
     int               last_degrade_node_count; /**< degrade.node_count，-1=未知 */
+    bool              last_degrade_consistent; /**< degrade 帧内对账（R4）：
+                                                 *  nodes[] 长度==node_count、
+                                                 *  timed_out 计数==timed_out_count、
+                                                 *  active 与 level 一致 */
     pthread_mutex_t   cached_mutex;
     pthread_cond_t    cached_cond;           /**< signaled when cached_json_version changes */
     /* Count of in-flight per-connection handler threads (e.g. SSE streams).
@@ -119,7 +123,6 @@ struct MonitorServer {
     bool              ipc_degraded;
     MonitorFreshnessStats fresh_stats;  /**< 拒收/过期计数（freshness_mutex） */
     double            dashboard_stale_sec;  /**< 默认 MONITOR_DASHBOARD_STALE_SEC */
-    double            remote_stale_sec;     /**< 默认 MONITOR_REMOTE_STATS_STALE_SEC */
     char              control_token[128];   /**< FLOWMOND_CONTROL_TOKEN，空=未设 */
     bool              control_token_invalid;/**< env token 超长：显式 fail-closed，
                                               *  不静默截断成另一个 token */
@@ -179,6 +182,7 @@ typedef struct {
     int         degrade_level;    /**< -1=快照未带 degrade（未知） */
     int         degrade_timed_out;
     int         degrade_node_count;
+    bool        degrade_consistent;
     bool        ipc_degraded;
     const char* reason;
 } ReadinessDetail;
@@ -202,6 +206,7 @@ static ReadinessDetail readiness_snapshot(MonitorServer* ms) {
     d.degrade_level = ms->last_degrade_level;
     d.degrade_timed_out = ms->last_degrade_timed_out;
     d.degrade_node_count = ms->last_degrade_node_count;
+    d.degrade_consistent = ms->last_degrade_consistent;
     pthread_mutex_unlock(&ms->cached_mutex);
     if (last) {
         uint64_t now = clock_now_monotonic_wall_us();
@@ -223,6 +228,13 @@ static ReadinessDetail readiness_snapshot(MonitorServer* ms) {
          * 生产者 monitor_node 恒带完整三字段，无兼容代价；
          * bag_demo 回放无 degrade，如实 not_ready。 */
         d.reason = "degrade_unknown";
+    } else if (!d.degrade_consistent) {
+        /* 帧内自相矛盾（R4）：三字段齐全但 degrade.nodes[]
+         * 长度/timed_out 计数/active 与汇总字段对不上——
+         * ready 宣称「节点无降级」须与同帧证据自洽，矛盾帧
+         * 接受展示但不 ready。顶层 nodes[] 是拓扑节点集，与
+         * supervisor 表不是同一集合，不拿它对账。 */
+        d.reason = "degrade_inconsistent";
     } else {
         d.ready = true;
         d.reason = "ok";
@@ -540,7 +552,7 @@ static size_t build_sse_json_dyn(MonitorServer* ms, char** buf, size_t* cap) {
     }
 
     /* Remote topic stats (from other processes via IPC bridge)。
-     * 死源过期：超过 remote_stale_sec 无新包的源不再展示并计
+     * 死源过期：超过 remote stale 阈值无新包的源不再展示并计
      * remote_expired（只计一次，valid 清除后不再重复）。 */
     pthread_mutex_lock(&ms->remote_mutex);
     uint64_t remote_now_us = clock_now_monotonic_wall_us();
@@ -549,7 +561,7 @@ static size_t build_sse_json_dyn(MonitorServer* ms, char** buf, size_t* cap) {
         if (!src->valid) continue;
         double src_age = remote_now_us > src->received_us
             ? (double)(remote_now_us - src->received_us) / 1000000.0 : 0.0;
-        if (src_age > ms->remote_stale_sec) {
+        if (src_age > monitor_remote_stats_stale_sec()) {
             src->valid = false;
             fresh_bump(ms, &ms->fresh_stats.remote_expired);
             continue;
@@ -1328,6 +1340,37 @@ static int header_count(const char* req, const char* name) {
     return count;
 }
 
+/* 头区畸形扫描（R4）：字段名与冒号间空白（"Host : evil"）、
+ * obs-fold 折叠行（行首空白）、无冒号行、字段名含非 token
+ * 字符、裸 LF/CR——本服务此前整行忽略这类头，前置代理若认
+ * 它就是与重复 Host 同族的理解不一致走私面（RFC 7230 要求
+ * 400 拒收）。一律在 guard 入口拒，不数一套读一套。 */
+static bool headers_malformed(const char* req) {
+    const char* p = strstr(req, "\r\n");
+    if (!p) return true;  /* 连请求行都无 CRLF */
+    p += 2;
+    while (p[0] != '\r' && p[0] != '\0') {
+        if (p[0] == ' ' || p[0] == '\t') return true;  /* obs-fold */
+        const char* eol = strstr(p, "\r\n");
+        if (!eol) return true;
+        /* 裸 LF/CR：行内出现 \n 或 \r 即与 CRLF 分行口径分叉 */
+        for (const char* q = p; q < eol; q++)
+            if (*q == '\n' || *q == '\r') return true;
+        const char* colon = memchr(p, ':', (size_t)(eol - p));
+        if (!colon || colon == p) return true;
+        for (const char* q = p; q < colon; q++) {
+            unsigned char c = (unsigned char)*q;
+            bool token = (c >= 'a' && c <= 'z') ||
+                         (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9') ||
+                         strchr("!#$%&'*+-.^_`|~", c) != NULL;
+            if (!token) return true;  /* 含名后空白 */
+        }
+        p = eol + 2;
+    }
+    return false;
+}
+
 /* 严格点分四段 IPv4：每段 1-3 位纯数字、值 <=255、无前导
  * 空段。Host 与 Origin 共用同一解析（R3：此前 Origin 只查
  * 127. 前缀后数字点，127.999.999.999 也被判 loopback）。 */
@@ -1402,14 +1445,37 @@ static bool const_time_eq(const char* a, const char* b) {
     return diff == 0;
 }
 
+/* 敏感路由单源表（R4）：控制 POST 与 exec GET 的分类只在
+ * 这一张表定义，is_control_post/is_exec_get 都从它派生；
+ * dispatch 的 strcmp 分支与本表由
+ * test_monitor_http_integrity 的对账断言守（POST 分支除只读
+ * map 只读三条外必须恰等于控制集、调 exec 的 GET 分支恰
+ * 等于 exec 集），新增副作用路由漏登记名单会让测试红，
+ * 不再静默降级为只读面（R2 GET exec 裸奔正是此形态）。 */
+typedef enum { ROUTE_CONTROL_POST, ROUTE_EXEC_GET } SensitiveRouteKind;
+static const struct {
+    const char* method;
+    const char* path;
+    SensitiveRouteKind kind;
+} kSensitiveRoutes[] = {
+    {"POST", "/api/sim/run", ROUTE_CONTROL_POST},
+    {"POST", "/api/game/control", ROUTE_CONTROL_POST},
+    {"POST", "/api/game/rescue", ROUTE_CONTROL_POST},
+    {"POST", "/api/environment", ROUTE_CONTROL_POST},
+    {"POST", "/api/training/start", ROUTE_CONTROL_POST},
+    {"POST", "/api/training/promote", ROUTE_CONTROL_POST},
+    {"POST", "/api/ops/run", ROUTE_CONTROL_POST},
+    {"POST", "/api/vis/health", ROUTE_CONTROL_POST},
+    {"GET", "/api/training/status", ROUTE_EXEC_GET},
+    {"GET", "/api/ops/status", ROUTE_EXEC_GET},
+    {"GET", "/api/incident/trace", ROUTE_EXEC_GET},
+};
+
 static bool is_control_post(const char* path) {
-    static const char* kControl[] = {
-        "/api/sim/run", "/api/game/control", "/api/game/rescue",
-        "/api/environment", "/api/training/start", "/api/training/promote",
-        "/api/ops/run", "/api/vis/health",
-    };
-    for (size_t i = 0; i < sizeof(kControl) / sizeof(kControl[0]); i++)
-        if (strcmp(path, kControl[i]) == 0) return true;
+    for (size_t i = 0; i < sizeof(kSensitiveRoutes) /
+                                sizeof(kSensitiveRoutes[0]); i++)
+        if (kSensitiveRoutes[i].kind == ROUTE_CONTROL_POST &&
+            strcmp(path, kSensitiveRoutes[i].path) == 0) return true;
     return false;
 }
 
@@ -1460,9 +1526,11 @@ static bool host_is_allowed(MonitorServer* ms, const char* host_hdr) {
 /* exec 类 GET：无 body 但会 fork+exec Python，有副作用与
  * 资源消耗，按控制面口径管，不按只读 GET 放行。 */
 static bool is_exec_get(const char* path) {
-    return strcmp(path, "/api/training/status") == 0 ||
-           strcmp(path, "/api/ops/status") == 0 ||
-           strcmp(path, "/api/incident/trace") == 0;
+    for (size_t i = 0; i < sizeof(kSensitiveRoutes) /
+                                sizeof(kSensitiveRoutes[0]); i++)
+        if (kSensitiveRoutes[i].kind == ROUTE_EXEC_GET &&
+            strcmp(path, kSensitiveRoutes[i].path) == 0) return true;
+    return false;
 }
 
 static bool token_ok(MonitorServer* ms, const char* req) {
@@ -1475,6 +1543,9 @@ static bool token_ok(MonitorServer* ms, const char* req) {
 static bool request_guard(int fd, MonitorServer* ms, const char* req,
                           const char* method, const char* path) {
     char host[256];
+    if (headers_malformed(req)) {
+        return guard_403(fd, "malformed header");
+    }
     if (header_count(req, "Host") != 1 ||
         !header_value(req, "Host", host, sizeof(host)) ||
         !host_is_allowed(ms, host)) {
@@ -1482,6 +1553,12 @@ static bool request_guard(int fd, MonitorServer* ms, const char* req,
     }
     if (header_count(req, "Origin") > 1) {
         return guard_403(fd, "duplicate origin");
+    }
+    /* 重复 token/Sec-Fetch-Site 同拒（R4）：首胜读取与代理/
+     * 浏览器口径分叉面与重复 Host 同族，不留例外。 */
+    if (header_count(req, "X-Flowmond-Token") > 1 ||
+        header_count(req, "Sec-Fetch-Site") > 1) {
+        return guard_403(fd, "duplicate header");
     }
     bool is_post = strcmp(method, "POST") == 0;
     bool is_get = strcmp(method, "GET") == 0;
@@ -1881,6 +1958,12 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                     if (!getcwd(root_dir, sizeof(root_dir))) root_dir[0] = '\0';
                     pid_t pid = fork();
                     if (pid == 0) {
+                        /* 长驻 demo 自成进程组（R4）：与 exec 类
+                         * 路由同口径整组可回收，不挂在 flowmond
+                         * 进程组里被终端信号误伤/漏杀。单实例
+                         * 409 守卫 + 下次请求 WNOHANG 回收，
+                         * 僵尸至多一个且有界。 */
+                        if (setsid() < 0) _exit(127);
                         char scenario_path[256];
                         if (strcmp(map_id_run, "osm_munich") == 0) {
                             snprintf(scenario_path, sizeof(scenario_path), "scenarios/osm_munich.json");
@@ -2212,6 +2295,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             "\"dashboard_ready\":%s,\"dashboard_age_sec\":%.1f,"
             "\"stats_age_sec\":%.1f,\"degrade_level\":%d,"
             "\"degrade_timed_out_count\":%d,\"degrade_node_count\":%d,"
+            "\"degrade_consistent\":%s,"
             "\"ipc_degraded\":%s,\"control_auth\":\"%s\","
             "\"thresholds\":{\"dashboard_stale_sec\":%.1f,"
             "\"remote_stats_stale_sec\":%.1f,"
@@ -2229,8 +2313,9 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             rd.dashboard_age_sec > 1e8 ? -1.0 : rd.dashboard_age_sec,
             stats_age > 1e8 ? -1.0 : stats_age,
             rd.degrade_level, rd.degrade_timed_out, rd.degrade_node_count,
+            rd.degrade_consistent ? "true" : "false",
             rd.ipc_degraded ? "true" : "false", control_auth,
-            ms->dashboard_stale_sec, ms->remote_stale_sec,
+            ms->dashboard_stale_sec, monitor_remote_stats_stale_sec(),
             MONITOR_PRODUCER_FUTURE_SKEW_SEC, ms->exec_timeout_sec,
             MONITOR_HEALTH_STALE_SEC,
             (unsigned long)rejected_total(&fst),
@@ -2260,8 +2345,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
     }
 
     /* GET: /api/incident/trace → 事故追溯与 EDR 关键事件结构化摘要 */
-    if (strcmp(path, "/api/incident/trace") == 0 ||
-        strncmp(path, "/api/incident/trace?", 20) == 0) {
+    if (strcmp(path, "/api/incident/trace") == 0) {
         const char* env_tf = getenv("FLOW_TOPOLOGY_FILE");
         const char* tf_path = (env_tf && env_tf[0]) ? env_tf : "/tmp/flow_topology.json";
         if (access(tf_path, R_OK) != 0) {
@@ -2366,7 +2450,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             cJSON_AddNumberToObject(fr, "dashboard_stale_sec",
                                     ms->dashboard_stale_sec);
             cJSON_AddNumberToObject(fr, "remote_stats_stale_sec",
-                                    ms->remote_stale_sec);
+                                    monitor_remote_stats_stale_sec());
         }
 
         char* json = cJSON_PrintUnformatted(root);
@@ -2821,12 +2905,16 @@ MonitorServer* monitor_server_create(MessageBus* bus, DiscoveryManager* discover
     ms->last_degrade_level = -1;
     ms->last_degrade_timed_out = -1;
     ms->last_degrade_node_count = -1;
+    ms->last_degrade_consistent = false;
     /* 新鲜度阈值默认单源表常量，env 覆盖钳制（测试/运维调优，
      * 不许调到把 stale 判据调没）。 */
     ms->dashboard_stale_sec = env_sec_clamped(
         "FLOWMOND_DASHBOARD_STALE_SEC", MONITOR_DASHBOARD_STALE_SEC, 1, 60);
-    ms->remote_stale_sec = env_sec_clamped(
-        "FLOWMOND_REMOTE_STATS_STALE_SEC", MONITOR_REMOTE_STATS_STALE_SEC, 1, 300);
+    /* remote stale 生效值走单源函数 monitor_remote_stats_stale_sec()
+     * （与 monitor_node 同口径，R4）；此处只借 env_sec_clamped
+     * 对非法配置出声，不存第二份值。 */
+    (void)env_sec_clamped("FLOWMOND_REMOTE_STATS_STALE_SEC",
+                          MONITOR_REMOTE_STATS_STALE_SEC, 1, 300);
     ms->exec_timeout_sec = env_sec_clamped(
         "FLOWMOND_EXEC_TIMEOUT_SEC", MONITOR_EXEC_TIMEOUT_SEC, 1, 120);
     {
@@ -2941,7 +3029,7 @@ void monitor_server_inject_remote_stats(MonitorServer* ms, const StatsPacket* pk
     double producer_ts = (double)clean.producer_timestamp_sec;
     double age = now_rt - producer_ts;
     if (clean.producer_timestamp_sec == 0 ||
-        age > ms->remote_stale_sec ||
+        age > monitor_remote_stats_stale_sec() ||
         age < -(double)MONITOR_PRODUCER_FUTURE_SKEW_SEC) {
         fresh_bump(ms, &ms->fresh_stats.remote_rejected);
         return;
@@ -2961,7 +3049,7 @@ void monitor_server_inject_remote_stats(MonitorServer* ms, const StatsPacket* pk
         if (!src->valid) continue;
         double src_age = now_mono_us > src->received_us
             ? (double)(now_mono_us - src->received_us) / 1000000.0 : 0.0;
-        if (src_age > ms->remote_stale_sec) {
+        if (src_age > monitor_remote_stats_stale_sec()) {
             src->valid = false;
             fresh_bump(ms, &ms->fresh_stats.remote_expired);
         }
@@ -3028,7 +3116,7 @@ void monitor_server_get_remote_stats_summary(MonitorServer* ms,
             if (!src->valid) continue;
             double age = now_us > src->received_us
                 ? (double)(now_us - src->received_us) / 1000000.0 : 0.0;
-            if (age > ms->remote_stale_sec) {
+            if (age > monitor_remote_stats_stale_sec()) {
                 /* 死源过期：计数不再累加，过期只计一次。 */
                 src->valid = false;
                 fresh_bump(ms, &ms->fresh_stats.remote_expired);
@@ -3075,10 +3163,12 @@ static bool json_object_has_duplicate_keys(cJSON* obj) {
 static bool dashboard_schema_ok(cJSON* root, const char** self_out,
                                 double* ts_out, int* degrade_level_out,
                                 int* degrade_timed_out_out,
-                                int* degrade_node_count_out) {
+                                int* degrade_node_count_out,
+                                bool* degrade_consistent_out) {
     *degrade_level_out = -1;
     *degrade_timed_out_out = -1;
     *degrade_node_count_out = -1;
+    *degrade_consistent_out = false;
     if (!cJSON_IsObject(root)) return false;
     if (json_object_has_duplicate_keys(root)) return false;
     if (cJSON_GetObjectItemCaseSensitive(root, "source") ||
@@ -3121,6 +3211,49 @@ static bool dashboard_schema_ok(cJSON* root, const char** self_out,
                 v > 100000 || v != (double)(int)v) return false;
             *outs[i] = (int)v;
         }
+        /* 帧内对账（R4）：三字段齐全时，degrade.nodes[] 逐节点
+         * 证据必须与汇总字段自洽——长度==node_count、timed_out
+         * 为 true 的个数==timed_out_count、lost 必 timed_out、
+         * active（若带）与 level>0 一致。生产者 monitor_node
+         * 恒同源导出四者；对不上说明帧被拼凑/截断/版本漂移，
+         * readiness 按 degrade_inconsistent 不 ready（帧仍接受
+         * 展示）。nodes 缺失/非数组/条目非对象/timed_out 非
+         * bool 同样不一致，不许只报汇总数换 ready。 */
+        if (*degrade_level_out >= 0 && *degrade_timed_out_out >= 0 &&
+            *degrade_node_count_out >= 0) {
+            cJSON* dnodes =
+                cJSON_GetObjectItemCaseSensitive(degrade, "nodes");
+            cJSON* active =
+                cJSON_GetObjectItemCaseSensitive(degrade, "active");
+            bool ok = cJSON_IsArray(dnodes) &&
+                      cJSON_GetArraySize(dnodes) ==
+                          *degrade_node_count_out &&
+                      (!active ||
+                       (cJSON_IsBool(active) &&
+                        cJSON_IsTrue(active) ==
+                            (*degrade_level_out > 0)));
+            int timed_out_seen = 0;
+            if (ok) {
+                for (cJSON* e = dnodes->child; e; e = e->next) {
+                    cJSON* to = cJSON_IsObject(e)
+                        ? cJSON_GetObjectItemCaseSensitive(e, "timed_out")
+                        : NULL;
+                    cJSON* lost = cJSON_IsObject(e)
+                        ? cJSON_GetObjectItemCaseSensitive(e, "lost")
+                        : NULL;
+                    if (!to || !cJSON_IsBool(to) ||
+                        (lost && !cJSON_IsBool(lost)) ||
+                        (lost && cJSON_IsTrue(lost) &&
+                         !cJSON_IsTrue(to))) {
+                        ok = false;
+                        break;
+                    }
+                    if (cJSON_IsTrue(to)) timed_out_seen++;
+                }
+            }
+            *degrade_consistent_out =
+                ok && timed_out_seen == *degrade_timed_out_out;
+        }
     }
     *self_out = self->valuestring;
     *ts_out = ts->valuedouble;
@@ -3159,8 +3292,10 @@ void monitor_server_inject_dashboard_json(MonitorServer* ms,
     const char* self = NULL;
     double producer_ts = 0;
     int degrade_level = -1, degrade_timed_out = -1, degrade_node_count = -1;
+    bool degrade_consistent = false;
     if (!dashboard_schema_ok(probe, &self, &producer_ts, &degrade_level,
-                             &degrade_timed_out, &degrade_node_count)) {
+                             &degrade_timed_out, &degrade_node_count,
+                             &degrade_consistent)) {
         cJSON_Delete(probe);
         fresh_bump(ms, &ms->fresh_stats.dashboard_rejected_schema);
         return;
@@ -3226,6 +3361,7 @@ void monitor_server_inject_dashboard_json(MonitorServer* ms,
     ms->last_degrade_level = degrade_level;
     ms->last_degrade_timed_out = degrade_timed_out;
     ms->last_degrade_node_count = degrade_node_count;
+    ms->last_degrade_consistent = degrade_consistent;
     pthread_cond_signal(&ms->cached_cond);  /* wake SSE handler */
     pthread_mutex_unlock(&ms->cached_mutex);
 

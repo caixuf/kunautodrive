@@ -276,8 +276,12 @@ def _check_large_snapshot_no_truncation(port: int, topo_file: Path, failures: li
         "timestamp": time.time(),  # 生产者时刻，旧时间戳会被拒收
         "nodes": [],
         "metrics": {
-            # R3: readiness 要求 degrade 三字段齐全且 node_count>0
-            "degrade": {"level": 0, "timed_out_count": 0, "node_count": 1},
+            # R3/R4: readiness 要求 degrade 三字段齐全、node_count>0
+            # 且帧内对账一致（degrade.nodes 与汇总对齐）
+            "degrade": {"level": 0, "active": False, "timed_out_count": 0,
+                        "node_count": 1,
+                        "nodes": [{"name": "n1", "timed_out": False,
+                                   "lost": False}]},
             "scene": {
                 "predictions": [
                     {"id": i, "pts": [{"x": float(i), "y": -1.75, "z": 0.0}]}
@@ -524,6 +528,59 @@ def main() -> int:
                 resp = sock.recv(4096)
             if b"Access-Control-Allow-Origin: http://127.0.0.1:5173" not in resp:
                 failures.append(f"合法 loopback Origin 预检未回 ACAO: {resp[:120]!r}")
+            # 0.8) ⑦ R4 防线负例：头名后空白/obs-fold/裸 LF 畸形头、
+            # 重复 token/Sec-Fetch-Site 拒收（走私面同族）。
+            for malformed in (
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Host : evil.example\r\nConnection: close\r\n\r\n",
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b" evil.example\r\nConnection: close\r\n\r\n",
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\n"
+                b"Host: evil.example\r\nConnection: close\r\n\r\n",
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"X-Flowmond-Token: a\r\nX-Flowmond-Token: b\r\n"
+                b"Connection: close\r\n\r\n",
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Sec-Fetch-Site: same-origin\r\n"
+                b"Sec-Fetch-Site: cross-site\r\n"
+                b"Connection: close\r\n\r\n",
+            ):
+                code, _ = _raw_status_line(port, malformed)
+                if code != 403:
+                    failures.append(f"畸形/重复头未被 403: {code} {malformed[:60]!r}")
+            # 路由名单对账（R4）：敏感路由单表与 dispatch 分支
+            # 必须对齐——POST 分支除只读 map/* 外恰等于控制集，
+            # 调 exec_* 的 GET 分支恰等于 exec 集。新增副作用
+            # 路由漏登记名单在此红，不静默降级为只读面。
+            _src = (ROOT / "src" / "core" / "monitor_server.c").read_text()
+            import re as _re
+            _table = set(_re.findall(
+                r'\{"(POST|GET)",\s*"(/api/[^"]+)",\s*ROUTE_(CONTROL_POST|EXEC_GET)\}',
+                _src))
+            _control = {p for m, p, k in _table if k == "CONTROL_POST"}
+            _exec = {p for m, p, k in _table if k == "EXEC_GET"}
+            _dispatch = _src[_src.index("static bool dispatch_request"):]
+            _post_at = _dispatch.index('strcmp(method, "POST") == 0')
+            _get_at = _dispatch.index('strcmp(path, "/api/health")')
+            _post_paths = set(_re.findall(
+                r'strcmp\(path,\s*"(/api/[^"]+)"\)',
+                _dispatch[_post_at:_get_at]))
+            _readonly_post = {"/api/map/routes", "/api/map/preview",
+                              "/api/map/segment"}
+            if _post_paths - _readonly_post != _control:
+                failures.append(
+                    f"POST dispatch 与控制名单不对账: "
+                    f"dispatch={sorted(_post_paths)} control={sorted(_control)}")
+            _exec_dispatch = set()
+            for _m in _re.finditer(
+                    r'strcmp\(path,\s*"(/api/[^"]+)"\)', _dispatch[_get_at:]):
+                _seg = _dispatch[_get_at + _m.end():][:1500]
+                if _re.search(r"exec_\w+\(fd", _seg.split("strcmp(path")[0]):
+                    _exec_dispatch.add(_m.group(1))
+            if _exec_dispatch != _exec:
+                failures.append(
+                    f"GET exec dispatch 与 exec 名单不对账: "
+                    f"dispatch={sorted(_exec_dispatch)} exec={sorted(_exec)}")
             code, vis = _raw_status_line(
                 port, b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                       b"Content-Type: application/json\r\n"

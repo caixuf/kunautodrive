@@ -1121,12 +1121,15 @@ static void test_monitor_freshness_wall_clock(void) {
 
 
 static void make_dashboard_json(char* buf, size_t sz, double ts_offset_sec) {
-    /* R3：readiness 要求 degrade 三字段齐全且 node_count>0，
-     * 标准新鲜帧带完整 degrade；未知形态在 R3 负例单独测。 */
+    /* R3/R4：readiness 要求 degrade 三字段齐全、node_count>0
+     * 且帧内对账一致（degrade.nodes[] 长度/计数与汇总对齐），
+     * 标准新鲜帧带完整一致 degrade；未知/矛盾形态单独测。 */
     snprintf(buf, sz,
              "{\"self\":\"flow_launcher\",\"timestamp\":%.3f,"
              "\"nodes\":[],\"metrics\":{\"degrade\":{\"level\":0,"
-             "\"timed_out_count\":0,\"node_count\":1}}}",
+             "\"active\":false,\"timed_out_count\":0,\"node_count\":1,"
+             "\"nodes\":[{\"name\":\"n1\",\"timed_out\":false,"
+             "\"lost\":false}]}}}",
              (double)clock_now_realtime_us() / 1000000.0 + ts_offset_sec);
 }
 
@@ -1310,8 +1313,11 @@ static void test_monitor_r2_dashboard_negative(void) {
     usleep(20000);
     make_dashboard_json_self(
         json, sizeof(json), "flow_launcher", 0.0,
-        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
-        "\"node_count\":3}}");
+        "{\"degrade\":{\"level\":0,\"active\":false,"
+        "\"timed_out_count\":0,\"node_count\":3,\"nodes\":["
+        "{\"name\":\"a\",\"timed_out\":false},"
+        "{\"name\":\"b\",\"timed_out\":false},"
+        "{\"name\":\"c\",\"timed_out\":false}]}}");
     monitor_server_inject_dashboard_json(ms, json, strlen(json));
     ASSERT(monitor_server_is_ready(ms, NULL),
            "not ready after degrade cleared");
@@ -1445,11 +1451,68 @@ static void test_monitor_r3_degrade_unknown(void) {
            (unsigned long)st.dashboard_accepted);
     /* 完整健康帧才 ready */
     make_dashboard_json_self(json, sizeof(json), "flow_launcher", 0.0,
-        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
-        "\"node_count\":2}}");
+        "{\"degrade\":{\"level\":0,\"active\":false,"
+        "\"timed_out_count\":0,\"node_count\":2,\"nodes\":["
+        "{\"name\":\"a\",\"timed_out\":false},"
+        "{\"name\":\"b\",\"timed_out\":false}]}}");
     monitor_server_inject_dashboard_json(ms, json, strlen(json));
     ASSERT(monitor_server_is_ready(ms, NULL),
            "not ready after complete healthy degrade");
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑦ R4 负例：degrade 帧内对账——三字段齐全但 nodes[] 证据
+ * 与汇总矛盾的帧接受展示但不 ready；一致帧才 ready。 */
+static void test_monitor_r4_degrade_inconsistent(void) {
+    TEST("monitor R4: degrade frame-internal consistency");
+    MessageBus* bus = message_bus_create("t_monitor_r4");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18999, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[768];
+    MonitorFreshnessStats st;
+    const char* bad[] = {
+        /* nodes 缺失：只报汇总数 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1}}",
+        /* nodes 长度与 node_count 对不上 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":2,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":false}]}}",
+        /* timed_out_count=0 但逐节点有 timed_out */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":true}]}}",
+        /* active 与 level 矛盾 */
+        "{\"degrade\":{\"level\":0,\"active\":true,"
+        "\"timed_out_count\":0,\"node_count\":1,\"nodes\":["
+        "{\"name\":\"a\",\"timed_out\":false}]}}",
+        /* lost 但未 timed_out */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":false,\"lost\":true}]}}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        make_dashboard_json_self(json, sizeof(json), "flow_launcher",
+                                 -5.0 + (double)i, bad[i]);
+        monitor_server_inject_dashboard_json(ms, json, strlen(json));
+        ASSERT(!monitor_server_is_ready(ms, NULL),
+               "ready with inconsistent degrade frame %zu", i);
+    }
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 5,
+           "inconsistent frames should be accepted, not dropped: %lu",
+           (unsigned long)st.dashboard_accepted);
+    make_dashboard_json_self(
+        json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":0,\"active\":false,"
+        "\"timed_out_count\":0,\"node_count\":1,\"nodes\":["
+        "{\"name\":\"a\",\"timed_out\":false,\"lost\":false}]}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "not ready after consistent healthy degrade");
     monitor_server_destroy(ms);
     message_bus_destroy(bus);
     PASS();
@@ -1507,6 +1570,7 @@ int main(void) {
     test_monitor_r2_dashboard_negative();
     test_monitor_r2_remote_negative();
     test_monitor_r3_degrade_unknown();
+    test_monitor_r4_degrade_inconsistent();
 
     printf("\n╔════════════════════════════════╗\n");
     printf("║  Tests: %3d passed, %3d failed  ║\n", g_passed, g_failed);

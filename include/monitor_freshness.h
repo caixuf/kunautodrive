@@ -1,6 +1,9 @@
 #ifndef MONITOR_FRESHNESS_H
 #define MONITOR_FRESHNESS_H
 
+#include <math.h>
+#include <stdlib.h>
+
 /**
  * @file monitor_freshness.h
  * @brief ⑦ 监控新鲜度/判死阈值单源表（2026-12-18 第一刀）
@@ -61,6 +64,26 @@
  *  计入，死进程计数不得永远累加。stats 约 10Hz 上报，15s
  *  与 dashboard stale 同口径。 */
 #define MONITOR_REMOTE_STATS_STALE_SEC         15
+
+/** remote stats 过期阈值生效值（R4 单源）：flowmond
+ * (monitor_server.c) 与 monitor_node 两份过期逻辑共用本函数，
+ * 不再一侧读 env、一侧用常量导致同一死源两面过期时刻分叉。
+ * env FLOWMOND_REMOTE_STATS_STALE_SEC 覆盖，钳 1..300，非法/
+ * 越界/尾随垃圾回默认（配置写错的 WARN 由 monitor_server_create
+ * 的 env_sec_clamped 出声，本函数只算值不刷屏）。每次调用现读
+ * env：env 是启动配置，两进程同 env 即同阈值。 */
+static inline double monitor_remote_stats_stale_sec(void) {
+    const char* v = getenv("FLOWMOND_REMOTE_STATS_STALE_SEC");
+    if (!v || !v[0]) return (double)MONITOR_REMOTE_STATS_STALE_SEC;
+    char* end = NULL;
+    double d = strtod(v, &end);
+    if (end != v) {
+        while (*end == ' ' || *end == '\t') end++;
+    }
+    if (end == v || *end != '\0' || !isfinite(d) || d < 1.0 || d > 300.0)
+        return (double)MONITOR_REMOTE_STATS_STALE_SEC;
+    return d;
+}
 
 /** flowmond IPC 重连判死：dashboard/stats 通道超过此秒数无
  *  新数据，拆订阅重连（发布者重启换段）。与 ① 消息新鲜度门

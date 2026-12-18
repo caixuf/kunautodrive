@@ -616,7 +616,7 @@ static void on_node_info(const Message* msg, void* user_data) {
  */
 /* 过期扫描（持 remote_stats_mutex 调用）：死源计数不得永久
  * 聚合进 dashboard——dashboard 是前端主数据源，这里过期
- * 与 flowmond summary 同口径（MONITOR_REMOTE_STATS_STALE_SEC）。
+ * 与 flowmond summary 同口径（monitor_remote_stats_stale_sec() 单源，R4）。
  * 返回仍活跃的源数。 */
 static int remote_stats_prune_locked(uint64_t now_mono_us) {
     int active = 0;
@@ -625,7 +625,7 @@ static int remote_stats_prune_locked(uint64_t now_mono_us) {
         double age = now_mono_us > g.remote_stats[i].anchor_us
             ? (double)(now_mono_us - g.remote_stats[i].anchor_us) / 1000000.0
             : 0.0;
-        if (age > (double)MONITOR_REMOTE_STATS_STALE_SEC) {
+        if (age > monitor_remote_stats_stale_sec()) {
             g.remote_stats[i].valid = 0;
             g.remote_stats_expired++;
         } else {
@@ -654,7 +654,7 @@ static void on_remote_stats(const Message* msg, void* user_data) {
     double producer_ts = (double)clean.producer_timestamp_sec;
     double age = now_rt - producer_ts;
     if (clean.producer_timestamp_sec == 0 ||
-        age > (double)MONITOR_REMOTE_STATS_STALE_SEC ||
+        age > monitor_remote_stats_stale_sec() ||
         age < -(double)MONITOR_PRODUCER_FUTURE_SKEW_SEC) goto rejected;
     uint64_t now_mono_us = clock_now_monotonic_wall_us();
     uint64_t anchor_us = now_mono_us;
@@ -1581,7 +1581,7 @@ static void export_dashboard_json(void) {
     cJSON_AddNumberToObject(remote_o, "expired_total", (double)remote_expired);
     cJSON_AddNumberToObject(remote_o, "rejected_total", (double)remote_rejected);
     cJSON_AddNumberToObject(remote_o, "stale_sec",
-                            MONITOR_REMOTE_STATS_STALE_SEC);
+                            monitor_remote_stats_stale_sec());
 
     cJSON* transport_o = cJSON_AddObjectToObject(metrics, "transport");
     cJSON_AddNumberToObject(transport_o, "local_pub", (double)ts.local_published);
