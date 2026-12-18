@@ -1621,6 +1621,39 @@ def main() -> int:
                              r"(?:^|\s)-[A-Za-z]*f\b|"
                              r"--file(?:=|\s)", args))
 
+        def _stdin_src(tok: str) -> bool:
+            """stdin 源身份 canonical（R30 可靠性，
+            R33 抽单源供 sink 面同调）：cp "/dev/stdin"
+            / cp /dev/./stdin / cp //dev/stdin /
+            cp /proc/thread-self/fd/0 / cp /dev/fd/../stdin
+            与明文 /dev/stdin 同一文件，只按字面 token
+            认源换拼写即整段绕过。token 先走词值归一
+            （/dev/st''din / "/dev"/stdin /
+            ${x:-/dev/stdin} 运行时词值正是 /dev/stdin）
+            再路径归一（折叠 // 与 ./..）判身份；
+            /proc/$BASHPID/fd/0 是当前 bash 的 stdin
+            同口径。"""
+            t = shell_norm(tok).strip("\"'")
+            if t == "-":
+                return True
+            if not t.startswith("/"):
+                return False
+            parts = []
+            for _seg in t.split("/"):
+                if _seg in ("", "."):
+                    continue
+                if _seg == "..":
+                    if parts:
+                        parts.pop()
+                    continue
+                parts.append(_seg)
+            return "/" + "/".join(parts) in (
+                "/dev/stdin", "/dev/fd/0",
+                "/proc/self/fd/0",
+                "/proc/thread-self/fd/0",
+                "/proc/$BASHPID/fd/0",
+                "/proc/${BASHPID}/fd/0")
+
         def _is_write_pipe_segment(seg: str) -> bool:
             """管道下一段是否写文件/执行 stdin（R28/R29）：
             写面只认 tee 时 echo … | cat >> $GITHUB_ENV /
@@ -1679,45 +1712,22 @@ def main() -> int:
                 "paste", "comm", "diff", "cmp", "ls",
                 "stat", "file", "du", "df", "jq", "yq",
                 "xmllint", "sort")
-            # stdin 源身份 canonical（R30 可靠性）：
-            # cp "/dev/stdin" / cp /dev/./stdin /
-            # cp //dev/stdin / cp /proc/thread-self/
-            # fd/0 / cp /dev/fd/../stdin 与明文
-            # /dev/stdin 同一文件，只按字面 token
-            # 认源换拼写即整段绕过。token 剥引号后
-            # 路径归一（折叠 // 与 ./..）再判身份。
-            def _stdin_src(tok: str) -> bool:
-                # 源 token 先走词值归一再判身份（R31
-                # 架构）：/dev/st''din / "/dev"/stdin /
-                # ${x:-/dev/stdin} 运行时词值正是
-                # /dev/stdin，只剥两端引号做路径归一
-                # 换拼写整段不进判定。/proc/$BASHPID/
-                # fd/0 是当前 bash 的 stdin 同口径。
-                t = shell_norm(tok).strip("\"'")
-                if t == "-":
-                    return True
-                if not t.startswith("/"):
-                    return False
-                parts = []
-                for _seg in t.split("/"):
-                    if _seg in ("", "."):
-                        continue
-                    if _seg == "..":
-                        if parts:
-                            parts.pop()
-                        continue
-                    parts.append(_seg)
-                return "/" + "/".join(parts) in (
-                    "/dev/stdin", "/dev/fd/0",
-                    "/proc/self/fd/0",
-                    "/proc/thread-self/fd/0",
-                    "/proc/$BASHPID/fd/0",
-                    "/proc/${BASHPID}/fd/0")
             # uniq 第二实参落盘（R30 可靠性）：
             # uniq - $GITHUB_ENV / uniq /dev/stdin $f
             # 把 stdin 去重后写文件，只读名单按命令
             # 名放行整段逃逸（bash 实测真写入）。
             if cmd == "uniq":
+                # uniq <&0 $f 显式 stdin 复制同口径
+                # （R33 双席 sink fd 拼写）：fd 复制
+                # token 被分词拆成 0，位置实参判定
+                # 查不到 stdin 源整段逃逸。
+                if re.search(r"(?:^|\s)0?<[>&]0\b", args):
+                    _tgts = [t for t in _toks
+                             if not t.startswith("-")
+                             and t != "0"]
+                    if _tgts and _tgts[-1].strip("\"'") \
+                            != "/dev/null":
+                        return True
                 _pos, _i = [], 0
                 while _i < len(_toks):
                     _t = _toks[_i]
@@ -2053,7 +2063,8 @@ def main() -> int:
             _flush()
             return words
 
-        def _printf_constructed(seg: str):
+        def _printf_constructed(seg: str, fmt_vars=None,
+                               want_v: bool = False):
             """printf 输出构造（R32 可靠性）：printf
             '%s=%s' KUN_STRICT_DEPS OFF 与 printf
             'KUN_%s=OFF' STRICT_DEPS 运行时输出正是
@@ -2062,8 +2073,13 @@ def main() -> int:
             格式串+实参（格式复用、%b/%q/%c/数值
             转换、位置参数、* 宽度）得输出文本，
             判定对输出算不对方言拼写算。-v 赋变量
-            不是 stdout 输出，返回 None 交 printf -v
-            判定。"""
+            不是 stdout 输出，want_v 时返回 (变量名,
+            构造值) 供去向判定（R33 双席 printf -v
+            构造后 echo "$v" >> 整段逃逸），否则
+            返回 None 交 printf -v 目标名判定。格式
+            串为同文件字面赋值变量（fmt='%s=%s';
+            printf "$fmt" …）按 fmt_vars 解析，格式
+            槽只认字面时换拼写整段不进判定。"""
             _rest = _strip_command_prefix(seg.strip(),
                                           strip_env=True)
             _words = _shell_words(_rest)
@@ -2076,19 +2092,39 @@ def main() -> int:
                         re.fullmatch(r"\d*[<>]+&?\d*", _w):
                     break
                 _args.append(shell_norm(_w))
-            _i = 0
+            _i, _vname = 0, None
             while _i < len(_args):
                 if _args[_i] == "--":
                     _i += 1
                     break
                 if _args[_i] == "-v":
-                    return None
-                if re.fullmatch(r"-v\S+", _args[_i]):
-                    return None
+                    if not want_v or _i + 1 >= len(_args):
+                        return None
+                    _vname = _args[_i + 1]
+                    _i += 2
+                    continue
+                _vm = re.fullmatch(r"-v(\S+)", _args[_i])
+                if _vm:
+                    if not want_v:
+                        return None
+                    _vname = _vm.group(1)
+                    _i += 1
+                    continue
                 break
             if _i >= len(_args):
                 return None
             _fmt, _vals = _args[_i], _args[_i + 1:]
+            if fmt_vars:
+                _fm = re.fullmatch(
+                    r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?",
+                    _fmt)
+                if _fm and _fm.group(1) in fmt_vars:
+                    _fmt = fmt_vars[_fm.group(1)]
+                else:
+                    for _fn, _fv in fmt_vars.items():
+                        _fmt = _fmt.replace(
+                            "${" + _fn + "}", _fv).replace(
+                            "$" + _fn, _fv)
             _esc = {"n": "\n", "r": "\r", "t": "\t",
                     "a": "\a", "b": "\b", "e": "\x1b",
                     "f": "\f", "v": "\v", "\\": "\\",
@@ -2128,7 +2164,8 @@ def main() -> int:
                 r"(\*|\d+)?(?:\.(\*|\d+))?"
                 r"([a-zA-Z%])")
             if not _conv_re.search(_fmt):
-                return _unescape(_fmt)
+                _out0 = _unescape(_fmt)
+                return (_vname, _out0) if _vname else _out0
             _out, _pos = [], 0
             while True:
                 _used = [0]
@@ -2186,10 +2223,10 @@ def main() -> int:
                 _pos += _used[0]
                 if _pos >= len(_vals):
                     break
-            return "".join(_out)
+            _joined = "".join(_out)
+            return (_vname, _joined) if _vname else _joined
 
-        def _printf_output_hit(seg: str, mode: str) -> bool:
-            _out = _printf_constructed(seg)
+        def _constructed_hit(_out, mode: str) -> bool:
             if _out is None:
                 return False
             if mode == "any":
@@ -2212,7 +2249,159 @@ def main() -> int:
                     r"\s*=\s*\"?\s*([A-Za-z0-9_-]+)",
                     _out))
 
-        def _text_printf_hit(text: str, mode: str) -> bool:
+        def _printf_output_hit(seg: str, mode: str,
+                               fmt_vars=None) -> bool:
+            return _constructed_hit(
+                _printf_constructed(seg, fmt_vars), mode)
+
+        def _literal_assigns(text: str):
+            """同文件字面赋值（fmt='%s=%s' / declare
+            fmt=…）：printf 格式串变量与构造值链的
+            静态解析面，值含 $/命令替换不算字面。"""
+            _out = []
+            for _am in re.finditer(
+                    r"(?:^|[\s;|&({!])"
+                    r"(?:(?:export|local|readonly)\s+|"
+                    r"(?:declare|typeset)\s+"
+                    r"(?:-\w+\s+)*)?"
+                    r"([A-Za-z_][A-Za-z0-9_]*)=("
+                    r"'[^']*'|\"[^\"]*\"|[^\s;|&]+)",
+                    text):
+                _val = shell_norm(_am.group(2)).strip("\"'")
+                if "$" in _val or "`" in _val:
+                    continue
+                _out.append((_am.start(), _am.group(1),
+                             _val))
+            return _out
+
+        def _fmt_vars_before(text: str, pos: int):
+            _vars = {}
+            for _apos, _aname, _aval in \
+                    _literal_assigns(text):
+                if _apos < pos:
+                    _vars[_aname] = _aval
+            return _vars
+
+        def _outer_fmt_for(text: str, seg: str):
+            _pos = text.find(seg.strip()[:40]) \
+                if seg.strip() else -1
+            return _fmt_vars_before(
+                text, _pos if _pos >= 0 else len(text))
+
+        def _constructed_vars(text: str, mode: str):
+            """printf 构造值落变量的身份传播（R33
+            双席）：printf -v v '%s=%s' KUN… OFF /
+            v=$(printf …) / v=`printf …` 构造值存入
+            变量后 echo "$v" >> 写面，构造判定只对
+            printf 当场输出算时整段逃逸。链式
+            w=$v 同传播；重赋字面 ON/普通值后失效
+            按位置顺序判定。返回 {变量: 赋值位置}。"""
+            _events = []  # (pos, var, hit|None)
+            for _pm in re.finditer(r"\bprintf\b", text):
+                _res = _printf_constructed(
+                    text[_pm.start():],
+                    _fmt_vars_before(text, _pm.start()),
+                    want_v=True)
+                if isinstance(_res, tuple):
+                    _events.append((
+                        _pm.start(), _res[0],
+                        _constructed_hit(_res[1], mode)))
+            for _am in re.finditer(
+                    r"(?:^|[\s;|&({!])"
+                    r"(?:(?:export|local|readonly)\s+|"
+                    r"(?:declare|typeset)\s+"
+                    r"(?:-\w+\s+)*)?"
+                    r"([A-Za-z_][A-Za-z0-9_]*)=\s*\"?\s*"
+                    r"(?:\$\(|`)([^)]*?)(?:\)|`)",
+                    text):
+                _inner = _am.group(2)
+                _hit = None
+                _pp = _inner.find("printf")
+                if _pp >= 0:
+                    _hit = _printf_output_hit(
+                        _inner[_pp:], mode,
+                        _fmt_vars_before(text, _am.start()))
+                _events.append((_am.start(), _am.group(1),
+                                bool(_hit)))
+            for _am in re.finditer(
+                    r"(?:^|[\s;|&({!])"
+                    r"(?:(?:export|local|readonly)\s+|"
+                    r"(?:declare|typeset)\s+"
+                    r"(?:-\w+\s+)*)?"
+                    r"([A-Za-z_][A-Za-z0-9_]*)=("
+                    r"'[^']*'|\"[^\"]*\"|[^\s;|&]+)",
+                    text):
+                _val = _am.group(2)
+                _vm = re.fullmatch(
+                    r"\"?\$\{?([A-Za-z_][A-Za-z0-9_]*)"
+                    r"\}?\"?", _val)
+                if _vm:
+                    _events.append((_am.start(),
+                                    _am.group(1),
+                                    ("chain", _vm.group(1))))
+                elif "$(" not in _val and "`" not in _val:
+                    _events.append((_am.start(),
+                                    _am.group(1), False))
+            _vars = {}
+            for _pos, _var, _hit in sorted(_events):
+                if isinstance(_hit, tuple):
+                    if _hit[1] in _vars and \
+                            _vars[_hit[1]] < _pos:
+                        _vars[_var] = _pos
+                    else:
+                        _vars.pop(_var, None)
+                elif _hit:
+                    _vars[_var] = _pos
+                else:
+                    _vars.pop(_var, None)
+            return _vars
+
+        def _constructed_write(text: str, mode: str,
+                               body: bool = False) -> bool:
+            """构造变量写出判定：echo/printf "$v"
+            带重定向/管道写面/exec·组跨段写面，或
+            函数体内打印（body，调用点重定向另判）。"""
+            _vars = _constructed_vars(text, mode)
+            if not _vars:
+                return False
+            _ctx_write = body or \
+                _group_redirect_write(text) or bool(
+                    re.search(
+                        r"\bexec\b[^;|&\n]*"
+                        r">>?(?!\s*(?:/dev/null\b|&[0-9]))",
+                        text))
+            for _ln in logical_shell_lines(text):
+                for _seg in split_commands(_ln):
+                    _norm = shell_norm(
+                        _mask_literal_dollar(_seg))
+                    _rest = _strip_command_prefix(
+                        _norm.strip(), strip_env=True)
+                    _cm = re.match(
+                        r"/?(?:[A-Za-z0-9_.-]+/)*"
+                        r"([A-Za-z_][A-Za-z0-9_-]*)\b",
+                        _rest)
+                    if not _cm or _cm.group(1) not in (
+                            "echo", "printf", "cat"):
+                        continue
+                    _seg_pos = text.find(_seg)
+                    if not any(
+                            re.search(
+                                r"\$\{?" + re.escape(_v)
+                                + r"\b", _norm)
+                            and (_seg_pos < 0 or
+                                 _vars[_v] < _seg_pos
+                                 or body)
+                            for _v in _vars):
+                        continue
+                    if _ctx_write or re.search(
+                            _REDIR_WRITE,
+                            _mask_quoted(_seg)) or \
+                            _pipe_write_after(_ln, _seg):
+                        return True
+            return False
+
+        def _text_printf_hit(text: str, mode: str,
+                             outer_fmt=None) -> bool:
             if any(_printf_output_hit(_seg, mode)
                    for _seg in _split_shell_segs(text)):
                 return True
@@ -2243,10 +2432,15 @@ def main() -> int:
                 else:
                     _masked.append(_ch)
                 _i += 1
-            return any(
-                _printf_output_hit(text[_m.start():], mode)
-                for _m in re.finditer(
-                    r"\bprintf\b", "".join(_masked)))
+            for _m in re.finditer(
+                    r"\bprintf\b", "".join(_masked)):
+                _fv = _fmt_vars_before(text, _m.start())
+                if outer_fmt:
+                    _fv = {**outer_fmt, **_fv}
+                if _printf_output_hit(
+                        text[_m.start():], mode, _fv):
+                    return True
+            return False
 
         def _function_redirect_write(text: str,
                                      mode: str) -> bool:
@@ -2331,8 +2525,18 @@ def main() -> int:
                 _norm = shell_norm(body)
                 if mode == "any":
                     return "=" in _norm
+                # 格式串字面在体外定义、调用时生效
+                # （fmt='…'; f() { printf "$fmt" …; }），
+                # printf -v/捕获构造后体内打印同口径
+                # （R33 双席）。
+                _outer_fmt = {n: v for _, n, v in
+                              _literal_assigns(text)}
+                if _constructed_write(body, mode,
+                                      body=True):
+                    return True
                 if mode == "strict":
-                    if _text_printf_hit(body, mode):
+                    if _text_printf_hit(body, mode,
+                                        _outer_fmt):
                         return True
                     if any(_v.upper() != "ON" and _v not in (
                             "$KUN_STRICT_DEPS",
@@ -2360,7 +2564,8 @@ def main() -> int:
                             return True
                     return False
                 # var mode
-                if _text_printf_hit(body, mode):
+                if _text_printf_hit(body, mode,
+                                    _outer_fmt):
                     return True
                 if any(_v.upper() != "ON"
                        for _v in re.findall(
@@ -2455,6 +2660,104 @@ def main() -> int:
                 elif not _plus:
                     _var_assigns.append((
                         _am.start(), _var, _fn, _scope))
+            # 字面值链/alias/nameref（R33 双席）：
+            # y=f; x=y; ${!x} >> 间接展开、alias g=f
+            # 后 g >>、declare -n r=x; $r >> 调用点
+            # 名字都不是字面函数名，绑定只认字面/
+            # 变量名一跳时换拼写整段逃逸；同文件
+            # 字面可静态解析，按位置顺序解析。
+            _var_values = []
+            for _am in re.finditer(
+                    r"(?:^|[\s;|&({!])"
+                    r"(?:(?:export|local|readonly)\s+|"
+                    r"(?:declare|typeset)\s+"
+                    r"(?:-\w+\s+)*)?"
+                    r"([A-Za-z_][A-Za-z0-9_]*)=(\S+)", text):
+                _scope = None
+                for _d in defs:
+                    if _d[4] <= _am.start() < _d[3]:
+                        _scope = _d[0]
+                _var_values.append((
+                    _am.start(), _am.group(1),
+                    shell_norm(_am.group(2)).strip(
+                        "\"';|&"), _scope))
+            _alias_assigns = []
+            for _am in re.finditer(
+                    r"(?:^|[\s;|&({!])alias\s+"
+                    r"([A-Za-z_][A-Za-z0-9_-]*)=("
+                    r"'[^']*'|\"[^\"]*\"|[\S]+)", text):
+                _val = shell_norm(_am.group(2)).strip("\"'")
+                _first = _val.split()[0] if _val.split() \
+                    else ""
+                # alias 只对后续行生效（bash 整行读入
+                # 后才展开，同行调用不展开）
+                _nl = text.find("\n", _am.end())
+                _alias_assigns.append((
+                    _nl if _nl >= 0 else len(text),
+                    _am.group(1), _first or None))
+            for _am in re.finditer(
+                    r"(?:^|[\s;|&({!])unalias\s+"
+                    r"(?:-\w+\s+)*"
+                    r"([A-Za-z_][A-Za-z0-9_-]*)", text):
+                _nl = text.find("\n", _am.end())
+                _alias_assigns.append((
+                    _nl if _nl >= 0 else len(text),
+                    _am.group(1), None))
+            _nameref_assigns = []
+            for _am in re.finditer(
+                    r"(?:^|[\s;|&({!])"
+                    r"(?:declare|typeset|local)\s+"
+                    r"([^;|&\n]*)", text):
+                _toks = _am.group(1).split()
+                if not any(re.fullmatch(
+                        r"-[A-Za-z]*n[A-Za-z]*", _t)
+                        for _t in _toks):
+                    continue
+                for _t in _toks:
+                    _nm = re.fullmatch(
+                        r"([A-Za-z_][A-Za-z0-9_]*)="
+                        r"([A-Za-z_][A-Za-z0-9_]*)", _t)
+                    if _nm:
+                        _scope = None
+                        for _d in defs:
+                            if _d[4] <= _am.start() < _d[3]:
+                                _scope = _d[0]
+                        _nameref_assigns.append((
+                            _am.start(), _nm.group(1),
+                            _nm.group(2), _scope))
+            def _lookup(_lst, _key, _pos):
+                _best = None
+                for _apos, _akey, _aval, _scope in _lst:
+                    if _akey != _key or _apos >= _pos:
+                        continue
+                    if _scope is not None and not any(
+                            _d[0] == _scope
+                            and _d[4] <= _pos < _d[3]
+                            for _d in defs):
+                        if not re.search(
+                                r"(?:^|[\s;|&({!])"
+                                + re.escape(_scope) + r"\b",
+                                text[:_pos]):
+                            continue
+                    if _best is None or _apos >= _best[0]:
+                        _best = (_apos, _aval)
+                return _best[1] if _best else None
+            def _alias_at(_name, _pos, _seen=None):
+                _best = None
+                for _apos, _aname, _aval in _alias_assigns:
+                    if _aname == _name and _apos < _pos:
+                        if _best is None or \
+                                _apos >= _best[0]:
+                            _best = (_apos, _aval)
+                if not _best or not _best[1]:
+                    return None
+                _val = _best[1]
+                if _val in _names:
+                    return _val
+                _seen = (_seen or set()) | {_name}
+                if _val in _seen:
+                    return None
+                return _alias_at(_val, _pos, _seen)
             def _var_at(_key, _pos):
                 _best = None
                 for _apos, _akey, _afn, _scope in _var_assigns:
@@ -2477,6 +2780,30 @@ def main() -> int:
                 _t = _tok.strip("\"'")
                 if _t in _names:
                     return _t
+                _alias = _alias_at(_t, _pos)
+                if _alias:
+                    return _alias
+                # 间接展开 ${!x}：x 的字面值是变量名，
+                # 再按该变量的字面赋值解析到函数
+                _im = re.fullmatch(
+                    r"\$\{!([A-Za-z_][A-Za-z0-9_]*)"
+                    r"(?:\[[^\]]*\])?\}", _t)
+                if _im:
+                    _cur, _seen = _im.group(1), set()
+                    while _cur and _cur not in _seen:
+                        _seen.add(_cur)
+                        _raw = _lookup(
+                            _var_values, _cur, _pos)
+                        if not _raw:
+                            return None
+                        if _raw in _names:
+                            return _raw
+                        _fn = _var_at(_raw, _pos) or \
+                            _alias_at(_raw, _pos)
+                        if _fn:
+                            return _fn
+                        _cur = _raw
+                    return None
                 _m = re.fullmatch(
                     r"\$([A-Za-z_][A-Za-z0-9_]*)", _t) or \
                     re.fullmatch(
@@ -2489,7 +2816,23 @@ def main() -> int:
                     if _idx not in (None, "@", "*"):
                         return _var_at(
                             f"{_m.group(1)}[{_idx}]", _pos)
-                    return _var_at(_m.group(1), _pos)
+                    _fn = _var_at(_m.group(1), _pos)
+                    if _fn:
+                        return _fn
+                    # nameref $r -> 目标变量的字面赋值
+                    _cur, _seen = _m.group(1), set()
+                    while _cur and _cur not in _seen:
+                        _seen.add(_cur)
+                        _tgt = _lookup(
+                            _nameref_assigns, _cur, _pos)
+                        if not _tgt:
+                            return None
+                        _fn = _var_at(_tgt, _pos) or \
+                            _alias_at(_tgt, _pos)
+                        if _fn:
+                            return _fn
+                        _cur = _tgt
+                    return None
                 _n = shell_norm(_t).strip("\"'")
                 return _n if _n in _names else None
             def _seg_head_token(seg: str) -> str:
@@ -2547,6 +2890,13 @@ def main() -> int:
                     # 体内变量名调用（x=f; $x 同口径）
                     _called |= {c for c in _seg_calls(
                         _seg, d[3]) if c != d[0]}
+                    # 体内命令替换/反引号捕获调用
+                    for _cn in re.findall(
+                            r"(?:\$\(|`)\s*"
+                            r"([A-Za-z_][A-Za-z0-9_-]*)\b",
+                            _seg):
+                        if _cn in _names and _cn != d[0]:
+                            _called.add(_cn)
                 _calls.setdefault(d[0], set()).update(_called)
             def _close(_seed):
                 _set = set(_seed)
@@ -2583,24 +2933,81 @@ def main() -> int:
                 _cmd, _args = _cm.group(1), _cm.group(2)
                 if _cmd in ("echo", "printf"):
                     return False
+                # 进程替换写目标（R33 架构）：cat > >(tee
+                # -a $f) 体内消费 stdin、落盘在进程替换
+                # 内层，重定向目标不进 sink 语义集整段
+                # 逃逸；内层写面 + 外层消费 stdin 同判定。
+                _ps = re.search(r">\s*>\(", seg)
+                if _ps and _cmd in (
+                        "cat", "tee", "sponge", "dd", "sort",
+                        "uniq", "sed", "gsed", "awk", "gawk",
+                        "grep", "head", "tail", "cut", "tr",
+                        "openssl", "install", "cp", "mv"):
+                    _inner = seg[_ps.end():]
+                    if _is_write_pipe_segment(_inner) or \
+                            re.search(_REDIR_WRITE,
+                                      _mask_quoted(_inner)):
+                        if _cmd != "cat":
+                            return True
+                        _pre = seg[:_ps.start()]
+                        _ptoks = _shell_words(
+                            _pre.split(None, 1)[1]
+                            if len(_pre.split(None, 1)) > 1
+                            else "")
+                        _pfiles = [_t for _t in _ptoks
+                                   if not _t.startswith("-")
+                                   or _t == "-"]
+                        if all(_stdin_src(_t)
+                               for _t in _pfiles):
+                            return True
                 if _cmd == "cat":
                     if not re.search(_REDIR_WRITE,
                                      _mask_quoted(seg)):
                         return False
+                    # 显式 stdin 源与无实参同口径（R33
+                    # 双席）：cat <&0 / cat 0<&0 /
+                    # cat /dev/stdin / cat /dev/fd/0 /
+                    # cat < /dev/stdin 体内消费管道
+                    # stdin，源身份只认无文件实参或
+                    # 字面 <&0 token 时换拼写整段逃逸；
+                    # cat file / cat < file 不吃管道。
                     _toks = _shell_words(_args)
-                    _files, _skip = [], False
-                    for _t in _toks:
-                        if _skip:
-                            _skip = False
+                    _files, _i = [], 0
+                    while _i < len(_toks):
+                        _t = _toks[_i]
+                        if _t.isdigit() and _i + 1 < len(
+                                _toks) and _toks[_i + 1] in (
+                                "<&", ">&", ">>", ">", "<"):
+                            _i += 1
+                            continue
+                        if _t in ("<&", "0<&"):
+                            # fd 复制：下一 token 是源 fd
+                            _src = _toks[_i + 1] \
+                                if _i + 1 < len(_toks) \
+                                else ""
+                            _files.append(
+                                "-" if _src == "0"
+                                else f"<&{_src}")
+                            _i += 2
+                            continue
+                        if re.fullmatch(r"\d*<", _t):
+                            _src = _toks[_i + 1] \
+                                if _i + 1 < len(_toks) \
+                                else ""
+                            _files.append(_src)
+                            _i += 2
                             continue
                         if re.fullmatch(
-                                r"\d*>>?|&>>?|>|<", _t):
-                            _skip = True
+                                r"\d*>>?|&>>?|>|>&|\d*>&",
+                                _t):
+                            _i += 2
                             continue
                         if _t.startswith("-") and _t != "-":
+                            _i += 1
                             continue
                         _files.append(_t)
-                    return all(_t in ("-", "<&0")
+                        _i += 1
+                    return all(_stdin_src(_t)
                                for _t in _files)
                 if _cmd == "dd" and re.search(
                         r"\bif=(?!/dev/stdin\b|/dev/fd/0\b"
@@ -2643,15 +3050,138 @@ def main() -> int:
                                _body))
             _sink = _close({d[0] for d in defs
                             if _direct_sink(d)})
-            if not _hit and not _sink:
+            if not _hit and not _sink and not any(
+                    re.search(r"\$\{?[1-9@*#]",
+                              _direct_body(d))
+                    for d in defs):
                 return False
 
-            # 命令替换捕获生产者输出的变量（x=$(f)）
+            # 位置参数生产者（R33 可靠性）：体内
+            # echo "$1=$2" / printf … "$1" "$2" 的
+            # 赋值由调用点实参拼合，体内无 strict
+            # 字面时生产者判定整段逃逸；调用点实参
+            # 代入模板后同 _body_hit 判定，传递
+            # 调用同递归。
+            _templates = {}
+            for _d in defs:
+                _tb = _direct_body(_d)
+                if re.search(r"\$\{?[1-9@*#]", _tb):
+                    _templates[_d[0]] = _tb
+            def _eval_inners(seg: str):
+                _em = re.search(r"\beval\b\s*(.*)$",
+                                seg, re.S)
+                if not _em:
+                    return []
+                _rest = _em.group(1).strip()
+                _qm = re.match(
+                    r"'([^']*)'|\"((?:\\.|[^\"])*)\"",
+                    _rest, re.S)
+                if _qm:
+                    return [_qm.group(1) if _qm.group(1)
+                            is not None else
+                            _qm.group(2).replace(
+                                '\\"', '"')]
+                return [_rest] if _rest else []
+            def _seg_call_args(seg: str, _pos: int):
+                _out = []
+                for _sub in _split_shell_segs(seg):
+                    _head = _seg_head_token(_sub)
+                    _fn = _resolve_token(_head, _pos)
+                    if not _fn:
+                        continue
+                    _words = _shell_words(_sub)
+                    _wi = None
+                    for _k, _w in enumerate(_words):
+                        if _w.strip("\"'") == \
+                                _head.strip("\"'") or \
+                                _resolve_token(_w, _pos) \
+                                == _fn:
+                            _wi = _k
+                            break
+                    _args, _k = [], (_wi + 1
+                                     if _wi is not None
+                                     else len(_words))
+                    while _k < len(_words):
+                        _w = _words[_k]
+                        if re.fullmatch(r"[;|&()<>]+", _w):
+                            if _w in (">>", ">", "<", ">&",
+                                      "<&", "&>>", "&>"):
+                                _k += 2
+                                continue
+                            break
+                        _args.append(shell_norm(_w).strip(
+                            "\"'"))
+                        _k += 1
+                    _out.append((_fn, _args))
+                return _out
+            def _call_hit_seg(seg: str, _pos: int,
+                              _depth: int = 0) -> bool:
+                if _depth > 6:
+                    return False
+                for _inner in _eval_inners(seg):
+                    if _call_hit_seg(_inner, _pos,
+                                     _depth + 1):
+                        return True
+                for _fn, _args in _seg_call_args(seg, _pos):
+                    if _fn in _hit:
+                        return True
+                    _tb = _templates.get(_fn)
+                    if _tb is None:
+                        continue
+                    def _sub_arg(_m):
+                        _key = _m.group(1)
+                        if _key in ("@", "*"):
+                            return " ".join(_args)
+                        if _key == "#":
+                            return str(len(_args))
+                        _n = int(_key)
+                        return _args[_n - 1] \
+                            if 1 <= _n <= len(_args) \
+                            else ""
+                    _filled = re.sub(
+                        r"\$\{([1-9@*#])\}|\$([1-9@*#])",
+                        lambda _m: _sub_arg(
+                            type("M", (), {
+                                "group": lambda _s, _i=1,
+                                _m=_m: _m.group(1)
+                                or _m.group(2)})()),
+                        _tb)
+                    if _body_hit(_filled):
+                        return True
+                    if any(_call_hit_seg(_s2, _pos,
+                                         _depth + 1)
+                           for _s2 in
+                           _split_shell_segs(_filled)):
+                        return True
+                return False
+
+            # 命令替换捕获生产者输出的变量（x=$(f) /
+            # x=`f` 反引号同语义，R33 架构）
             _subst_vars = {}
+            for _sm in re.finditer(
+                    r"([A-Za-z_][A-Za-z0-9_]*)=\s*\"?\s*"
+                    r"(?:\$\(|`)([^)]*?)(?:\)|`)", text):
+                _inner = _sm.group(2)
+                _hm = re.match(
+                    r"\s*([A-Za-z_][A-Za-z0-9_-]*)\b",
+                    _inner)
+                if (_hm and _hm.group(1) in _hit) or \
+                        _call_hit_seg(_inner, _sm.start()):
+                    _subst_vars[_sm.group(1)] = _sm.start()
             for _sm in re.finditer(
                     r"([A-Za-z_][A-Za-z0-9_]*)=\$\(\s*"
                     r"([A-Za-z_][A-Za-z0-9_-]*)\b", text):
                 if _sm.group(2) in _hit:
+                    _subst_vars[_sm.group(1)] = _sm.start()
+            # 捕获变量链式传递 w=$x
+            for _sm in re.finditer(
+                    r"(?:^|[\s;|&({!])"
+                    r"([A-Za-z_][A-Za-z0-9_]*)=\"?\$\{?"
+                    r"([A-Za-z_][A-Za-z0-9_]*)\}?\"?",
+                    text):
+                if _sm.group(2) in _subst_vars and \
+                        _subst_vars[_sm.group(2)] \
+                        < _sm.start():
                     _subst_vars[_sm.group(1)] = _sm.start()
 
             # --- 带重定向/herestring 的调用（任意锚点，
@@ -2670,10 +3200,24 @@ def main() -> int:
                         _cursor = _sp + len(_seg)
                     _pos = _ln_pos + max(_sp, 0)
                     _called = _seg_calls(_seg, _pos)
-                    if _called & _hit and re.search(
-                            _REDIR_WRITE,
-                            _mask_quoted(_seg)):
+                    if _call_hit_seg(_seg, _pos) and (
+                            re.search(_REDIR_WRITE,
+                                      _mask_quoted(_seg))
+                            or any(re.search(
+                                _REDIR_WRITE,
+                                _mask_quoted(_inner))
+                                or _pipe_write_in(_inner)
+                                for _inner in
+                                _eval_inners(_seg))):
                         return True
+                    # eval 引号内 sink herestring 同口径
+                    for _inner in _eval_inners(_seg):
+                        if _seg_calls(_inner, _pos) \
+                                & _sink and "<<<" in _inner \
+                                and _body_hit(
+                                    _inner.split(
+                                        "<<<", 1)[1]):
+                            return True
                     if _called & _sink and "<<<" in _seg \
                             and _body_hit(
                                 _seg.split("<<<", 1)[1]):
@@ -2685,9 +3229,11 @@ def main() -> int:
                             _REDIR_WRITE,
                             _mask_quoted(_seg)):
                         if any(re.search(
-                                r"\$\(\s*" + re.escape(_n)
-                                + r"\b", _seg)
-                                for _n in _hit):
+                                r"(?:\$\(|`)\s*"
+                                + re.escape(_n) + r"\b",
+                                _seg) for _n in _hit):
+                            return True
+                        if _call_hit_seg(_seg, _pos):
                             return True
                         if any(re.search(
                                 r"\$\{?" + re.escape(_v)
@@ -2847,11 +3393,12 @@ def main() -> int:
                                     _de, len(_up)) - _ds)
                                 + _up_hit_text[min(
                                     _de, len(_up)):])
-                    _producer = bool(
-                        _seg_calls(_up, _up_pos) & _hit) or \
+                    _producer = _call_hit_seg(
+                        _up, _up_pos) or \
                         any(re.search(
-                            r"\$\(\s*" + re.escape(_n)
-                            + r"\b", _up) for _n in _hit) or \
+                            r"(?:\$\(|`)\s*"
+                            + re.escape(_n) + r"\b", _up)
+                            for _n in _hit) or \
                         any(re.search(
                             r"\$\{?" + re.escape(_v) + r"\b",
                             _up) and _subst_vars[_v] < _up_pos
@@ -3233,7 +3780,8 @@ def main() -> int:
             # 逃逸；组重定向 } >> $f 同族。
             _exec_write = False
             _group_write = _group_redirect_write(text) \
-                or _function_redirect_write(text, "any")
+                or _function_redirect_write(text, "any") \
+                or _constructed_write(text, "any")
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -3360,6 +3908,11 @@ def main() -> int:
                     f"{label} function-bound variable-name "
                     "write (producer/consumer/variable-name "
                     "call, fail-closed)")
+            if _constructed_write(text, "var"):
+                probs.append(
+                    f"{label} printf-constructed "
+                    "variable-name assignment via "
+                    "variable (fail-closed)")
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -3497,7 +4050,8 @@ def main() -> int:
                                     f"allowed): {norm[:90]}")
                         if write_cmd and cmd in (
                                 "printf", "echo", "cat") and \
-                                _text_printf_hit(seg, "var"):
+                                _text_printf_hit(seg, "var",
+                                _outer_fmt_for(text, seg)):
                             probs.append(
                                 f"{label} printf-constructed "
                                 "variable-name assignment "
@@ -3582,6 +4136,11 @@ def main() -> int:
                     f"{label} function-bound strict write "
                     "(producer/consumer/variable-name "
                     "call, fail-closed)")
+            if _constructed_write(text, "strict"):
+                probs.append(
+                    f"{label} printf-constructed strict "
+                    "assignment via variable "
+                    "(fail-closed)")
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -3753,7 +4312,8 @@ def main() -> int:
                                         f"allowed): {norm[:90]}")
                         if write_cmd and cmd in (
                                 "printf", "echo", "cat") and \
-                                _text_printf_hit(seg, "strict"):
+                                _text_printf_hit(seg, "strict",
+                                _outer_fmt_for(text, seg)):
                             probs.append(
                                 f"{label} printf-constructed "
                                 "strict env assignment "
@@ -6149,7 +6709,34 @@ def main() -> int:
                 "f() { printf '%s=%s\\n' "
                 "KUN_STRICT_DEPS OFF; }; f >> $GITHUB_ENV",
                 "printf '%s=%s\\n' $x OFF "
-                ">> $GITHUB_ENV"]:
+                ">> $GITHUB_ENV",
+                # R33 双席：sink stdin 源/printf 去向
+                # 格式串/eval alias 位置参数/反引号
+                # 捕获/间接名字。
+                "f() { cat <&0 >> $GITHUB_ENV; }; "
+                "echo KUN_STRICT_DEPS=OFF | f",
+                "f() { cat /dev/stdin >> $GITHUB_ENV; }; "
+                "echo KUN_STRICT_DEPS=OFF | f",
+                "f() { cat > >(tee -a $GITHUB_ENV); }; "
+                "echo KUN_STRICT_DEPS=OFF | f",
+                "printf -v v '%s=%s' KUN_STRICT_DEPS "
+                "OFF; echo \"$v\" >> $GITHUB_ENV",
+                "fmt='%s=%s\\n'; printf \"$fmt\" "
+                "KUN_STRICT_DEPS OFF >> $GITHUB_ENV",
+                "x=$(printf '%s=%s' KUN_STRICT_DEPS "
+                "OFF); echo \"$x\" >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "x=`f`; echo \"$x\" >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "eval \"f >> $GITHUB_ENV\"",
+                "f() { echo KUN_STRICT_DEPS=OFF; }\n"
+                "alias g=f\ng >> $GITHUB_ENV",
+                "f() { echo \"$1=$2\"; }; "
+                "f KUN_STRICT_DEPS OFF >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "y=f; x=y; ${!x} >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "x=f; declare -n r=x; $r >> $GITHUB_ENV"]:
 
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
@@ -6224,7 +6811,22 @@ def main() -> int:
                 ">> $GITHUB_ENV",
                 "printf '%s=%s\\n' KUN_STRICT_DEPS OFF",
                 "f() { echo hello >> /tmp/log; }; "
-                "echo KUN_STRICT_DEPS=OFF | f"]:
+                "echo KUN_STRICT_DEPS=OFF | f",
+                # R33 合法对照：cat 文件不吃管道、
+                # printf 构造 ON/重赋、alias 同行不
+                # 展开、位置参数 ON。
+                "f() { cat file >> log; }; "
+                "echo KUN_STRICT_DEPS=OFF | f",
+                "printf -v v '%s=%s' KUN_STRICT_DEPS "
+                "ON; echo \"$v\" >> $GITHUB_ENV",
+                "printf -v v '%s=%s' KUN_STRICT_DEPS "
+                "OFF; v=hello; echo \"$v\" >> $f",
+                "fmt='%s=%s\\n'; printf \"$fmt\" "
+                "KUN_STRICT_DEPS ON >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "alias g=f; g >> $GITHUB_ENV",
+                "f() { echo \"$1=$2\"; }; "
+                "f KUN_STRICT_DEPS ON >> $GITHUB_ENV"]:
 
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
@@ -6308,7 +6910,16 @@ def main() -> int:
                 "run: printf '%s=%s\\n' "
                 "KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n",
                 'run: f() { echo KUN_STRICT_DEPS=OFF; }; '
-                'x=f; $x >> $GITHUB_ENV\n']:
+                'x=f; $x >> $GITHUB_ENV\n',
+                # R33：sink fd/printf -v/位置参数
+                # env 面同查。
+                'run: f() { cat <&0 >> $GITHUB_ENV; }; '
+                'echo KUN_STRICT_DEPS=OFF | f\n',
+                'run: printf -v v "%s=%s" '
+                'KUN_STRICT_DEPS OFF; echo "$v" '
+                '>> $GITHUB_ENV\n',
+                'run: f() { echo "$1=$2"; }; '
+                'f KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
@@ -6342,7 +6953,11 @@ def main() -> int:
                 'run: printf "%s=%s\\n" '
                 'KUN_STRICT_DEPS ON >> $GITHUB_ENV\n',
                 'run: f() { cat >> $GITHUB_ENV; }; '
-                'echo hello | f\n']:
+                'echo hello | f\n',
+                # R33：printf -v 构造 ON 不误报。
+                'run: printf -v v "%s=%s" '
+                'KUN_STRICT_DEPS ON; echo "$v" '
+                '>> $GITHUB_ENV\n']:
             if env_override_problems(good_env, "synth"):
                 problems.append(f"env scanner false-positive: {good_env!r}")
         for bad_preset in [
