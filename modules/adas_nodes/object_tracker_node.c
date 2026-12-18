@@ -249,18 +249,22 @@ static int tracker_execute(TaskBase* task) {
         /* ── Step a: Predict ── */
         const int rej_before = g.kt.rejected_frames;
         const int upd_before = g.kt.update_rejected;
+        const int det_before = g.kt.rejected_dets;
+        const int drop_before = g.kt.dropped_tracks;
         ktracker_predict(&g.kt);
 
         /* ── Step b+c: Associate & update (only if we have ego + detections) ── */
         if (has_data && has_ego) {
             ktracker_associate_and_update(&g.kt, dets, n_dets);
         }
-        /* 诊断计数零消费者修复：整帧拒绝/update 失败增长
-         * 即 health 降级（旧 tracker_health 恒 0，dt 配错
-         * 每帧拒绝仍报绿） */
+        /* 诊断计数零消费者修复：整帧拒绝/update 失败/检测全坏
+         * 洪水/轨迹丢弃任一增长即 health 降级（旧 tracker_health
+         * 恒 0；后只看前两项，rejected_dets 洪水仍报绿） */
         atomic_store(&g.health_degraded,
                      (g.kt.rejected_frames != rej_before ||
-                      g.kt.update_rejected != upd_before)
+                      g.kt.update_rejected != upd_before ||
+                      g.kt.rejected_dets != det_before ||
+                      g.kt.dropped_tracks != drop_before)
                          ? 1 : 0);
 
         /* ── 日志：每10帧打一次track状态 ── */
@@ -423,9 +427,26 @@ static int tracker_init(MessageBus* bus, Transport* transport,
      * 转无符号巨额睡眠且 should_stop 不响应；dt=1/rate
      * 须落 kalman (0,1] 域，故 rate ∈ [1,1000]。 */
     if (params_json && params_json[0]) {
-        cJSON* p = cJSON_Parse(params_json);
+        /* 严格 params：尾随垃圾/未知键/重复键拒绝（旧 cJSON_Parse
+         * 不查尾随、rate_hzz 拼写错误静默走默认 rate、重复键取首值） */
+        cJSON* p = cJSON_ParseWithOpts(params_json, NULL, 1);
         if (!p || !cJSON_IsObject(p)) {
             LOG_WARN("tracker", "params_json not a JSON object");
+            cJSON_Delete(p);
+            return -1;
+        }
+        int n_rate = 0;
+        for (cJSON* item = p->child; item; item = item->next) {
+            if (!item->string || strcmp(item->string, "rate_hz") != 0) {
+                LOG_WARN("tracker", "unknown params key: %s",
+                         item->string ? item->string : "(null)");
+                cJSON_Delete(p);
+                return -1;
+            }
+            n_rate++;
+        }
+        if (n_rate > 1) {
+            LOG_WARN("tracker", "duplicate rate_hz in params");
             cJSON_Delete(p);
             return -1;
         }

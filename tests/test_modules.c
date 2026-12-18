@@ -1441,6 +1441,124 @@ static void test_nmea_strict_fail_closed(void) {
     PASS();
 }
 
+/* 带校验和拼句 helper（body 不含 $ 与 *HH） */
+static const char* nmea_mk(char* buf, size_t cap, const char* body) {
+    unsigned cs = 0;
+    for (const char* c = body; *c; c++) cs ^= (unsigned char)*c;
+    snprintf(buf, cap, "$%s*%02X", body, cs);
+    return buf;
+}
+
+static void test_nmea_freshness_and_strict_fields(void) {
+    TEST("nmea field freshness/validity + strict decimal/tail");
+    char line[192];
+    NmeaParser p;
+    GpsData g;
+    nmea_parser_init(&p);
+    /* 基线 RMC+GGA：速度/航向/精度/时间全有效 */
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W,A"),
+        &g) == NMEA_OK, "baseline RMC ok");
+    ASSERT(p.has_speed && p.has_heading && p.has_gnss_time &&
+           g.speed_mps > 11.0f, "baseline velocity valid");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,123520,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"),
+        &g) == NMEA_OK, "baseline GGA ok");
+    ASSERT(p.has_accuracy && g.accuracy_m > 4.0f && g.speed_mps > 11.0f,
+           "GGA keeps fresh RMC speed + own accuracy");
+
+    /* RMC 速度/航向字段为空：立即失效 NaN，不保留旧值冒充 */
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123521,A,4807.038,N,01131.000,E,,,230394,,"),
+        &g) == NMEA_OK, "empty speed/course RMC ok");
+    ASSERT(!p.has_speed && !p.has_heading && !p.has_velocity &&
+           isnan(g.speed_mps) && isnan(g.heading_deg),
+           "empty speed/course invalidated, not stale");
+
+    /* 恢复速度后 RMC 停发、GGA 续发：超过 3 条过期失效 */
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123522,A,4807.038,N,01131.000,E,022.4,084.4,230394,,"),
+        &g) == NMEA_OK && p.has_speed, "speed restored");
+    for (int i = 0; i < 4; i++) {
+        char body[128];
+        snprintf(body, sizeof(body),
+                 "GPGGA,12352%d,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,",
+                 3 + i);
+        ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line), body),
+               &g) == NMEA_OK, "GGA stream ok");
+    }
+    ASSERT(!p.has_speed && isnan(g.speed_mps),
+           "speed expires when RMC stops, GGA continues");
+
+    /* HDOP=0 / 空 HDOP：0 拒绝整帧，空使 accuracy 失效 */
+    uint32_t bad0 = p.sentences_bad;
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,123530,4807.038,N,01131.000,E,1,08,0,545.4,M,46.9,M,,"),
+        &g) == NMEA_ERR_FORMAT && p.sentences_bad == bad0 + 1,
+           "HDOP=0 rejected");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,123531,4807.038,N,01131.000,E,1,08,,545.4,M,46.9,M,,"),
+        &g) == NMEA_OK && !p.has_accuracy && isnan(g.accuracy_m),
+           "empty HDOP invalidates accuracy");
+
+    /* 十进制严格：十六进制/科学计数/空白/加号全拒绝 */
+    const char* bad_speeds[] = {"0x1p4", "1e2", " 22.4", "+22.4", "22.4 "};
+    for (size_t i = 0; i < sizeof(bad_speeds) / sizeof(bad_speeds[0]); i++) {
+        char body[160];
+        snprintf(body, sizeof(body),
+                 "GPRMC,123532,A,4807.038,N,01131.000,E,%s,084.4,230394,,",
+                 bad_speeds[i]);
+        ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line), body),
+               &g) == NMEA_ERR_FORMAT, "non-decimal speed rejected: %s",
+               bad_speeds[i]);
+    }
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,123533,4807.038,N,01131.000,E,+1,08,0.9,545.4,M,46.9,M,,"),
+        &g) == NMEA_ERR_FORMAT, "fix=+1 rejected");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,123533,4807.038,N,01131.000,E,1, 8,0.9,545.4,M,46.9,M,,"),
+        &g) == NMEA_ERR_FORMAT, "nsat with space rejected");
+
+    /* 尾部语义字段：海拔垃圾/mode 垃圾/超字段数拒绝；mode=N 无定位 */
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,123534,4807.038,N,01131.000,E,1,08,0.9,GARBAGE,M,46.9,M,,"),
+        &g) == NMEA_ERR_FORMAT, "garbage altitude rejected");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123535,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W,Z"),
+        &g) == NMEA_ERR_FORMAT, "garbage mode rejected");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123535,A,4807.038,N,01131.000,E,022.4,084.4,230394,,,A,S,EXTRA"),
+        &g) == NMEA_ERR_FORMAT, "excess tail fields rejected");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123536,A,4807.038,N,01131.000,E,022.4,084.4,230394,,,N"),
+        &g) == NMEA_ERR_NO_FIX && !p.has_position,
+           "mode=N is NO_FIX and clears position");
+
+    /* NO_FIX 先验字段：垃圾坐标的 V 帧计 bad 不计 ok */
+    uint32_t ok0 = p.sentences_ok;
+    bad0 = p.sentences_bad;
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123537,V,GARBAGE,N,GARBAGE,E,,,230394,,"),
+        &g) == NMEA_ERR_FORMAT &&
+           p.sentences_ok == ok0 && p.sentences_bad == bad0 + 1,
+           "void frame with garbage fields counted bad");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,123538,,,,,0,,,,,,,,"),
+        &g) == NMEA_ERR_NO_FIX && !p.has_position && isnan(p.last.latitude),
+           "fix=0 empty fields NO_FIX clears state");
+
+    /* 时间字段双空：时间戳失效清 0，不保留旧值 */
+    nmea_parser_init(&p);
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,,"),
+        &g) == NMEA_OK && g.timestamp_us != 0, "timestamp baseline");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,,A,4807.038,N,01131.000,E,022.4,084.4,,,"),
+        &g) == NMEA_OK && !p.has_gnss_time && g.timestamp_us == 0,
+           "empty time/date invalidates timestamp");
+    PASS();
+}
+
 int main(void) {
     printf("\n╔══════════════════════════════════════════╗\n");
     printf("║  FlowEngine Unit Tests                    ║\n");
@@ -1535,6 +1653,7 @@ int main(void) {
     test_nmea_rmc_sets_gnss_timestamp();
     test_nmea_gga_reuses_rmc_date();
     test_nmea_strict_fail_closed();
+    test_nmea_freshness_and_strict_fields();
 
     /* ── Summary ────────────────────────────── */
     printf("\n═══════════════════════════════════\n");

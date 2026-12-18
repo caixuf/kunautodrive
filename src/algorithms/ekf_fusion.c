@@ -6,7 +6,7 @@
  *
  * 失败语义（2026-12-18 ⑮第四块 EKF 第一刀）：
  *   - 量测/R/dt/x0/seed 有限性+量程门在入口：非法输入整帧
- *     拒绝（rejected_count++），状态与协方差原样保留，
+ *     拒绝（rejected_count 饱和计数），状态与协方差原样保留，
  *     update_count 不增——旧实现 NaN 量测穿 χ² 门（md2=NaN
  *     比较恒假）把 x/P 永久毒化且 update_count 照增冒充成功；
  *   - 协方差更新用 Joseph 形式 + 对称化，保 PSD（旧 (I-KH)P
@@ -26,6 +26,12 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+/* 诊断/生命周期计数饱和：长跑/坏数据洪水下 int 溢出即 UB
+ * （累计计数 update/gated/chi2/rejected 与本轮计数同口径） */
+static void ekf_sat_inc(int* counter) {
+    if (*counter < INT_MAX) (*counter)++;
+}
 
 /* ── 默认噪声参数 ────────────────────────────────────────────── */
 
@@ -178,25 +184,25 @@ static void ekf_update_generic(EkfFusion* ekf,
                                 int m) {
     /* 入口门：维度/innovation/R/状态任一非法整帧拒绝，
      * 状态原样保留、update_count 不增（不冒充成功更新） */
-    if (m != 2 && m != 4) { ekf->rejected_count++; return; }
+    if (m != 2 && m != 4) { ekf_sat_inc(&ekf->rejected_count); return; }
     if (!ekf_state_finite(ekf)) {
         ekf->diverged = 1;
-        ekf->rejected_count++;
+        ekf_sat_inc(&ekf->rejected_count);
         return;
     }
     for (int i = 0; i < m; i++) {
         if (!isfinite(y[i]) || fabs(y[i]) > EKF_POS_MAX) {
-            ekf->rejected_count++;
+            ekf_sat_inc(&ekf->rejected_count);
             return;
         }
     }
     for (int i = 0; i < m * m; i++) {
         if (!isfinite(R[i]) || fabs(R[i]) > EKF_R_MAX) {
-            ekf->rejected_count++;
+            ekf_sat_inc(&ekf->rejected_count);
             return;
         }
     }
-    if (m == 2 && !ekf_R_valid_2d(R)) { ekf->rejected_count++; return; }
+    if (m == 2 && !ekf_R_valid_2d(R)) { ekf_sat_inc(&ekf->rejected_count); return; }
     /* R 对称化副本：非对称 R 直接进 S/Joseph 会破坏 P 对称性 */
     double R_sym[16];
     memcpy(R_sym, R, (size_t)(m * m) * sizeof(double));
@@ -235,7 +241,7 @@ static void ekf_update_generic(EkfFusion* ekf,
          * 合法 S 误杀；det<=0 说明 S 非正定（P 已坏或 R 不定） */
         if (!isfinite(det) || det <= 1e-12 * (S[0] * S[3]) ||
             S[0] <= 0.0 || S[3] <= 0.0) {
-            ekf->rejected_count++;
+            ekf_sat_inc(&ekf->rejected_count);
             return;
         }
         Sinv[0] =  S[3] / det;
@@ -262,7 +268,7 @@ static void ekf_update_generic(EkfFusion* ekf,
                 /* 主元接近 0/非有限，矩阵奇异，整体 abort 本次更新 */
                 fprintf(stderr, "ekf_fusion: 4x4 S matrix near-singular at col %d "
                                 "(pivot=%.3e), update aborted\n", col, max_abs);
-                ekf->rejected_count++;
+                ekf_sat_inc(&ekf->rejected_count);
                 return;
             }
             /* 交换 piv_row 与 col 行（含右侧单位矩阵部分） */
@@ -301,7 +307,7 @@ static void ekf_update_generic(EkfFusion* ekf,
             /* md2 非有限/显著为负 = S 非正定，拒绝而非穿门：
              * 旧实现 md2=NaN 时 md2>threshold 恒假，NaN 量测
              * 直达 K*y 毒化状态 */
-            ekf->rejected_count++;
+            ekf_sat_inc(&ekf->rejected_count);
             return;
         }
         if (md2 < 0.0) md2 = 0.0;
@@ -313,12 +319,12 @@ static void ekf_update_generic(EkfFusion* ekf,
          * 此时 P 大、innovation 大是正常现象，gating 会阻止滤波器建立正确的
          * 状态估计，导致 EKF 永远无法收敛（见 §7.2.3 的 bug 复盘）。 */
         if (ekf->updates_since_reset >= 100 && md2 > threshold) {
-            ekf->chi2_fail_count++;
-            if (ekf->gated_since_reset < INT_MAX) ekf->gated_since_reset++;
+            ekf_sat_inc(&ekf->chi2_fail_count);
+            ekf_sat_inc(&ekf->gated_since_reset);
             /* gated_count 与 update_count 分开计：被拒的观测不是一次成功更新。
              * 混在一起会让"所有观测都被拒"在统计上完全不可见 —— 这正是上面
              * 那个维度 bug 能潜伏下来的原因。fusion_node 应把它发布出去。 */
-            ekf->gated_count++;
+            ekf_sat_inc(&ekf->gated_count);
             if (ekf->chi2_fail_count > CHI2_MAX_CONSECUTIVE)
                 ekf->diverged = 1;
             /* skip update — 观测与预测不一致，保持预测状态 */
@@ -384,8 +390,8 @@ static void ekf_update_generic(EkfFusion* ekf,
     if (ekf_state_finite(ekf)) ekf->x[3] = ekf_wrap_angle(ekf->x[3]);
     ekf_check_diverged(ekf);
 
-    ekf->update_count++;
-    if (ekf->updates_since_reset < INT_MAX) ekf->updates_since_reset++;
+    ekf_sat_inc(&ekf->update_count);
+    ekf_sat_inc(&ekf->updates_since_reset);
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -400,7 +406,7 @@ void ekf_fusion_init(EkfFusion* ekf, double dt, const double x0[EKF_STATE_DIM]) 
     if (!isfinite(dt) || dt <= 0.0 || dt > EKF_DT_MAX) {
         ekf->dt = 0.0;
         ekf->diverged = 1;
-        ekf->rejected_count++;
+        ekf_sat_inc(&ekf->rejected_count);
         dt = 0.0;
     } else {
         ekf->dt = dt;
@@ -416,7 +422,7 @@ void ekf_fusion_init(EkfFusion* ekf, double dt, const double x0[EKF_STATE_DIM]) 
         isfinite(x0[4]) && fabs(x0[4]) <= EKF_YAWRATE_MAX;
     if (x0 && !x0_valid) {
         ekf->diverged = 1;
-        ekf->rejected_count++;
+        ekf_sat_inc(&ekf->rejected_count);
     }
     if (x0_valid) {
         memcpy(ekf->x, x0, EKF_STATE_DIM * sizeof(double));
@@ -465,7 +471,7 @@ void ekf_fusion_predict(EkfFusion* ekf) {
         /* dt 非法或状态已毒化：拒绝推演、保留现场等 reset/init，
          * 不把 NaN 扩散进 P 后假装 predict 成功 */
         ekf->diverged = 1;
-        ekf->rejected_count++;
+        ekf_sat_inc(&ekf->rejected_count);
         return;
     }
     double  v     = ekf->x[2];
@@ -527,7 +533,7 @@ void ekf_fusion_update_lidar(EkfFusion* ekf,
     if (!ekf) return;
     if (ekf->dt <= 0.0 || !isfinite(z_x) || !isfinite(z_y) ||
         fabs(z_x) > EKF_POS_MAX || fabs(z_y) > EKF_POS_MAX) {
-        ekf->rejected_count++;
+        ekf_sat_inc(&ekf->rejected_count);
         return;
     }
     /* h(x) = [x, y]ᵀ → H = [[1,0,0,0,0], [0,1,0,0,0]] */
@@ -558,7 +564,7 @@ void ekf_fusion_update_gps(EkfFusion* ekf,
     if (!ekf) return;
     if (ekf->dt <= 0.0 || !isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
         !isfinite(z_heading) || fabs(z_heading) > EKF_HEADING_MAX) {
-        ekf->rejected_count++;
+        ekf_sat_inc(&ekf->rejected_count);
         return;
     }
     /* h(x) = [v, heading]ᵀ → H = [[0,0,1,0,0], [0,0,0,1,0]] */
@@ -592,7 +598,7 @@ void ekf_fusion_update_gps_full(EkfFusion* ekf,
         fabs(z_x) > EKF_POS_MAX || fabs(z_y) > EKF_POS_MAX ||
         !isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
         !isfinite(z_heading) || fabs(z_heading) > EKF_HEADING_MAX) {
-        ekf->rejected_count++;
+        ekf_sat_inc(&ekf->rejected_count);
         return;
     }
     /* h(x) = [x, y, v, heading]ᵀ → H = 4×5 */
@@ -652,7 +658,7 @@ void ekf_fusion_reset(EkfFusion* ekf, double seed_x, double seed_y) {
         /* 坏种子不锚定：保留现场 + diverged，等下一个好种子，
          * 不把 NaN 写进状态冒充已恢复 */
         ekf->diverged = 1;
-        ekf->rejected_count++;
+        ekf_sat_inc(&ekf->rejected_count);
         return;
     }
     double saved_v = ekf->x[2];

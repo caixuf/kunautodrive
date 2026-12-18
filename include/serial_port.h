@@ -52,31 +52,37 @@ typedef enum {
 /**
  * 打开串口设备并配置为 raw 模式（8N1，无流控）。
  * @param dev       设备路径，如 "/dev/ttyUSB0"、"/dev/ttyAMA0"
- * @param baud      波特率（SerialBaud 枚举）
- * @return 串口句柄，失败返回 NULL（errno 保留失败原因）
+ * @param baud      波特率（SerialBaud 枚举；未知值显式拒绝，
+ *                  不静默降级 9600）
+ * @return 串口句柄，失败返回 NULL（errno 保留失败原因，
+ *         未知波特率/空路径为 EINVAL）
  */
 SerialPort* serial_open(const char* dev, int baud);
 
 /**
  * 读取一行（以 '\n' 结尾）。NMEA/GPGGA 等 ASCII 行协议友好。
- * 阻塞最多 timeout_ms 毫秒，读到 '\n' 或 buffer 满立即返回。
+ * timeout_ms 是总预算（涓流字节不延长）；超时时已读部分行
+ * 留在内部缓冲，下次调用续拼，不把部分行当整行返回。
  * @param sp          串口句柄
  * @param buf         输出缓冲区
- * @param bufsize     缓冲区大小
- * @param timeout_ms  超时（毫秒），<=0 表示阻塞直到读到数据
- * @return >0 实际读取字节数（含 '\n'，不含末尾 '\0'）；0 超时；<0 错误/设备关闭
+ * @param bufsize     缓冲区大小（行长含 '\n' 须 < bufsize）
+ * @param timeout_ms  总超时（毫秒），<=0 表示阻塞直到读到整行
+ * @return >0 整行字节数（含 '\n'，不含末尾 '\0'）；0 超时
+ *         （部分行已保留）；-2 行超长（errno=EMSGSIZE，该行
+ *         已丢弃并重同步到行尾）；-1 错误/设备关闭
  */
 int serial_read_line(SerialPort* sp, char* buf, size_t bufsize, int timeout_ms);
 
 /**
- * 读取裸字节（不按行）。
+ * 读取裸字节（不按行）。先排空 read_line 预读缓冲。
+ * 与 read_line 混用不推荐（缓冲里可能是半行）。
  * @return >0 实际读取字节数；0 超时；<0 错误
  */
 int serial_read(SerialPort* sp, void* buf, size_t bufsize, int timeout_ms);
 
 /**
- * 写入数据。
- * @return >0 实际写入字节数；<0 错误
+ * 写入数据（全写：短写续写直到 len 字节或错误）。
+ * @return len 全部写入；<0 错误（不冒充部分成功）
  */
 int serial_write(SerialPort* sp, const void* data, size_t len);
 

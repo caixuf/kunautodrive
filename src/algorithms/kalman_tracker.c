@@ -109,7 +109,8 @@ static int kt_track_healthy(const KTrack* t) {
            isfinite(t->height) && t->height >= 0.0f &&
            t->height <= KT_SIZE_MAX &&
            isfinite(t->heading) && fabsf(t->heading) <= KT_HEADING_MAX &&
-           t->hits >= 0 && t->misses >= 0 && t->age >= 0;
+           t->id >= 1 && t->hits >= 0 && t->hits_streak >= 0 &&
+           t->misses >= 0 && t->age >= 0;
 }
 
 /* 清除毒化轨迹并计数；n_tracks 本身被写坏时钳回合法域 */
@@ -211,9 +212,15 @@ static int kf_update(KTrack* t, double zx, double zy, double r_pos) {
         t->P[12],t->P[13],
     };
 
+    /* S = H P Hᵀ + R = [[P00, P01], [P10, P11]] + rI。
+     * PHT 是 4×2 行主序，下行须取 PHT[2]/PHT[3]（即 P[4]/P[5]）；
+     * 旧实现误取 PHT[4]/PHT[5]（速度交叉项 P[8]/P[9]），P 交叉项
+     * 长大后 det 转负、S 正定门大面积拒绝更新（完美检测连喂
+     * 40 帧仅 6 帧 confirmed、28 次 update_rejected 实锤），
+     * 与 mahalanobis_dist 的 S 口径也不一致。 */
     double S[4] = {
         PHT[0] + r_pos,  PHT[1],
-        PHT[4],           PHT[5] + r_pos,
+        PHT[2],           PHT[3] + r_pos,
     };
 
     /* S 须正定：对角 >0 且 det 相对阈值（旧 fabs(det)<1e-12

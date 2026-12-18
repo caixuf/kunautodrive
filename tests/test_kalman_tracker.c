@@ -238,6 +238,61 @@ static void test_metadata_poison_and_noise_cap(void) {
     PASS();
 }
 
+/* 长跑完美检测：S 索引错位回归（旧 PHT[4]/PHT[5] 误作 S 下行，
+ * 静止完美检测 40 帧仅 6 帧 confirmed、28 次 update_rejected、
+ * P[5]=833；旧长跑用例只查对称/有限没抓住） */
+static void test_long_run_perfect_detection(void) {
+    TEST("long run perfect detection stays confirmed (S index)");
+    static KalmanTracker kt;
+    /* 静止目标 60 帧 */
+    ktracker_init(&kt, 0.05);
+    int confirmed_frames = 0;
+    for (int i = 0; i < 60; i++) {
+        KTrackDetection d = make_det(10.0f, 5.0f);
+        ktracker_predict(&kt);
+        ktracker_associate_and_update(&kt, &d, 1);
+        if (ktracker_confirmed_count(&kt) == 1) confirmed_frames++;
+    }
+    ASSERT(confirmed_frames >= 58,
+           "stationary confirmed %d/60", confirmed_frames);
+    ASSERT(kt.update_rejected == 0,
+           "stationary update_rejected=%d", kt.update_rejected);
+    ASSERT(kt.n_tracks == 1 && kt.tracks[0].P[5] < 10.0 &&
+           kt.tracks[0].P[0] < 10.0,
+           "stationary P diag bounded P0=%.3f P5=%.3f",
+           kt.tracks[0].P[0], kt.tracks[0].P[5]);
+    ASSERT(fabs(kt.tracks[0].x[0] - 10.0) < 0.5 &&
+           fabs(kt.tracks[0].x[1] - 5.0) < 0.5,
+           "stationary position converged");
+
+    /* 匀速目标 60 帧（vx=2 m/s） */
+    ktracker_init(&kt, 0.05);
+    confirmed_frames = 0;
+    for (int i = 0; i < 60; i++) {
+        KTrackDetection d = make_det(10.0f + 0.1f * (float)i, 5.0f);
+        d.vx = 2.0f;
+        ktracker_predict(&kt);
+        ktracker_associate_and_update(&kt, &d, 1);
+        if (ktracker_confirmed_count(&kt) == 1) confirmed_frames++;
+    }
+    ASSERT(confirmed_frames >= 58,
+           "uniform confirmed %d/60", confirmed_frames);
+    ASSERT(kt.update_rejected == 0,
+           "uniform update_rejected=%d", kt.update_rejected);
+    ASSERT(kt.n_tracks == 1 && kt.tracks[0].P[5] < 10.0 &&
+           fabs(kt.tracks[0].x[2] - 2.0) < 0.5,
+           "uniform vx converged vx=%.3f P5=%.3f",
+           kt.tracks[0].x[2], kt.tracks[0].P[5]);
+
+    /* hits_streak/id 毒化清除（旧健康检查不覆盖） */
+    kt.tracks[0].hits_streak = -5;
+    ASSERT(ktracker_confirmed_count(&kt) == 0,
+           "negative hits_streak not confirmed-counted");
+    ktracker_predict(&kt);
+    ASSERT(kt.n_tracks == 0, "negative hits_streak purged");
+    PASS();
+}
+
 int main(void) {
     printf("=== kalman_tracker tests ===\n");
     test_invalid_dt_params_dets();
@@ -245,6 +300,7 @@ int main(void) {
     test_update_failure_and_poison();
     test_long_run_psd();
     test_metadata_poison_and_noise_cap();
+    test_long_run_perfect_detection();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

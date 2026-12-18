@@ -1095,6 +1095,11 @@ add_executable(test_kalman_tracker tests/test_kalman_tracker.c)
 target_link_libraries(test_kalman_tracker flowengine_core m)
 add_test(NAME kalman_tracker_tests COMMAND test_kalman_tracker)
 set_tests_properties(kalman_tracker_tests PROPERTIES TIMEOUT 10)
+# serial_port 第一刀负例（pty：部分行保留/超长 -2 重同步/deadline）
+add_executable(test_serial_port tests/test_serial_port.c)
+target_link_libraries(test_serial_port flowengine_core)
+add_test(NAME serial_port_tests COMMAND test_serial_port)
+set_tests_properties(serial_port_tests PROPERTIES TIMEOUT 10)
 # D3-2: traffic_density scenario 契约单测
 add_executable(test_traffic_density_scenario tests/test_traffic_density_scenario.c)
 target_link_libraries(test_traffic_density_scenario flowengine_core)

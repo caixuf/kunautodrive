@@ -21,6 +21,16 @@
  *     超长行、字段非法、数值量程外整帧拒绝且不污染累积状态。
  *   - GGA 与 RMC 字段互补：解析器内部维护累积状态，
  *     每成功解析一条会把已知字段合并进输出，避免单条语句字段缺失。
+ *   - 字段级新鲜度：speed/heading/accuracy/timestamp 各有 validity
+ *     （has_speed/has_heading/has_accuracy/has_gnss_time）。本句型
+ *     字段为空立即失效；异句型未刷新超过 3 条已接受语句（GGA/RMC
+ *     计数）过期失效。失效字段在 GpsData 里以 NaN 显形（timestamp
+ *     为 0），不拿旧值冒充当前测量——GpsData 线上无 validity 字段，
+ *     消费方须按 NaN/0 判无效（fusion 速度门与 EKF 入口门均拒绝
+ *     非有限值）。NO_FIX 清除全部 validity 与坐标。
+ *   - 数值字段只认十进制数字串（无空白/加号/十六进制/科学计数）；
+ *     RMC mode='N' 或 nav status='V' 按 NO_FIX；闰秒 ss=60 拒绝
+ *     （该秒帧丢弃，下一帧恢复）。
  *   - 经纬度按 NMEA ddmm.mmmm / dddmm.mmmm 格式转换为十进制度，
  *     并根据 N/S、E/W 象限取正负号。
  *   - RMC 地速单位为节(knots)，转换为 m/s（1 knot = 0.514444 m/s）。
@@ -55,12 +65,21 @@ typedef enum {
 /* ── 解析器状态（累积 GGA/RMC 字段）─────────────────────────── */
 typedef struct {
     GpsData  last;            /**< 最近一次合并后的 GPS 数据 */
-    bool     has_position;    /**< 是否已获得过有效经纬度 */
-    bool     has_velocity;    /**< 是否已获得过有效速度/航向 */
+    bool     has_position;    /**< 经纬度当前有效（NO_FIX 后清除） */
+    bool     has_velocity;    /**< has_speed || has_heading（派生） */
     uint32_t sentences_ok;    /**< 成功解析的语句计数 */
     uint32_t sentences_bad;   /**< 解析失败（校验/格式）的语句计数 */
     char     last_date[7];    /**< 最近一次 RMC 日期 "ddmmyy\0"，供 GGA 复用 */
-    bool     has_gnss_time;   /**< 是否已获得有效 GNSS UTC 时间戳（timestamp_us 可信） */
+    bool     has_gnss_time;   /**< timestamp_us 当前有效（未过期/未清空） */
+    /* 字段级 validity 与句序新鲜度（尾部追加，仓外调用方须重编） */
+    bool     has_speed;       /**< speed_mps 当前有效 */
+    bool     has_heading;     /**< heading_deg 当前有效 */
+    bool     has_accuracy;    /**< accuracy_m 当前有效 */
+    uint32_t ok_seq;          /**< 已接受 GGA/RMC 语句序号 */
+    uint32_t speed_seq;       /**< speed 最近刷新时的 ok_seq */
+    uint32_t heading_seq;     /**< heading 最近刷新时的 ok_seq */
+    uint32_t accuracy_seq;    /**< accuracy 最近刷新时的 ok_seq */
+    uint32_t timestamp_seq;   /**< timestamp 最近刷新时的 ok_seq */
 } NmeaParser;
 
 /* ── API ─────────────────────────────────────────────────────── */

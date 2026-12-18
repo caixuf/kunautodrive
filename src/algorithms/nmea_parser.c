@@ -13,6 +13,21 @@
  *   - 整帧事务性：任一在场字段非法整帧拒绝且不污染累积状态
  *     （旧坐标坏但速度好仍更新速度并报 OK）；
  *   - 日期按真实日历验（旧 2 月 31 日照常换算 epoch）。
+ *
+ * 失败语义续（2026-12-18 ⑮收口轮，两席 8.9/8.6 一般项）：
+ *   - 字段级新鲜度：累积状态旧实现无 validity/年龄，RMC 速度
+ *     字段为空保留上一帧速度以 OK 发布、RMC 停发 GGA 续发时
+ *     速度永久冻结冒充当前值。现空字段立即失效、异句型超过
+ *     3 条已接受语句未刷新过期，失效字段 NaN 显形（timestamp 0）；
+ *   - NO_FIX 先验在场字段：旧 fix=0/status=V 短路在校验之前，
+ *     坐标/时间全垃圾也计 sentences_ok；现垃圾帧 FORMAT 计 bad，
+ *     合法 NO_FIX 清除全部 validity（旧 has_position 不清）；
+ *   - 数值全串严格收紧为十进制数字串：旧 strtod 放行十六进制
+ *     浮点 0x1p4、科学计数、前导空白/加号；HDOP 量程对齐
+ *     宣称 (0,100]（旧 [0,100]，HDOP=0 照常 OK 且 accuracy 陈旧）；
+ *   - 尾部语义字段校验：GGA 海拔/geoid/单位/DGPS、RMC 磁偏角/
+ *     mode/nav status，字段数超标准上限拒绝（旧任意垃圾尾字段 OK，
+ *     mode='N' 数据无效照常发布）。
  */
 
 #include "nmea_parser.h"
@@ -45,25 +60,55 @@ uint8_t nmea_checksum(const char* sentence) {
     return cs;
 }
 
-/* 全串严格数值：strtod 必须吃完整串、有限、落量程。
- * 空串返回 false（调用方决定空字段是否允许）。 */
+/* 十进制数字串严格数值：-?digits(.digits)? 全串。
+ * strtod/strtol 本身放行前导空白、加号、十六进制浮点（0x1p4）、
+ * 科学计数（1e2）——真实接收机不产生这些形态，严格口径先做
+ * 字符集门再转换。空串返回 false（调用方决定空字段是否允许）。 */
+static bool decimal_syntax(const char* field, bool allow_frac) {
+    const char* c = field;
+    if (*c == '-') c++;
+    if (*c < '0' || *c > '9') return false;
+    while (*c >= '0' && *c <= '9') c++;
+    if (*c == '.') {
+        if (!allow_frac) return false;
+        c++;
+        if (*c < '0' || *c > '9') return false;
+        while (*c >= '0' && *c <= '9') c++;
+    }
+    return *c == '\0';
+}
+
 static bool parse_num(const char* field, double lo, double hi, double* out) {
-    if (!field || !*field) return false;
-    char* end = NULL;
-    double v = strtod(field, &end);
-    if (!end || *end != '\0' || !isfinite(v) || v < lo || v > hi)
-        return false;
+    if (!field || !*field || !decimal_syntax(field, true)) return false;
+    double v = strtod(field, NULL);
+    if (!isfinite(v) || v < lo || v > hi) return false;
     *out = v;
     return true;
 }
 
 static bool parse_int(const char* field, long lo, long hi, long* out) {
-    if (!field || !*field) return false;
-    char* end = NULL;
-    long v = strtol(field, &end, 10);
-    if (!end || *end != '\0' || v < lo || v > hi) return false;
+    if (!field || !*field || !decimal_syntax(field, false)) return false;
+    if (strlen(field) > 10) return false;  /* 防 strtol 溢出饱和 */
+    long v = strtol(field, NULL, 10);
+    if (v < lo || v > hi) return false;
     *out = v;
     return true;
+}
+
+/* 可选数值字段：空 = 缺席（present=false，合法）；
+ * 在场必须严格十进制且落量程。 */
+static bool parse_opt_num(const char* field, double lo, double hi,
+                          bool* present, double* out) {
+    *present = field && field[0] != '\0';
+    if (!*present) return true;
+    return parse_num(field, lo, hi, out);
+}
+
+static bool parse_opt_int(const char* field, long lo, long hi,
+                          bool* present, long* out) {
+    *present = field && field[0] != '\0';
+    if (!*present) return true;
+    return parse_int(field, lo, hi, out);
 }
 
 /* ddmm.mmmm（纬，整数部恰 4 位）/ dddmm.mmmm（经，恰 5 位） */
@@ -119,9 +164,24 @@ static int nmea_split(char* buf, char* fields[], int max_fields) {
     return n;
 }
 
+/* validity -> 输出哨兵同步：失效字段 NaN 显形（timestamp 0），
+ * 不拿旧值/0 冒充当前测量。has_velocity 为派生标志。 */
+static void nmea_sync_validity(NmeaParser* p) {
+    if (!p->has_position) {
+        p->last.latitude = NAN;
+        p->last.longitude = NAN;
+    }
+    if (!p->has_speed) p->last.speed_mps = NAN;
+    if (!p->has_heading) p->last.heading_deg = NAN;
+    if (!p->has_accuracy) p->last.accuracy_m = NAN;
+    if (!p->has_gnss_time) p->last.timestamp_us = 0;
+    p->has_velocity = p->has_speed || p->has_heading;
+}
+
 void nmea_parser_init(NmeaParser* p) {
     if (!p) return;
     memset(p, 0, sizeof(*p));
+    nmea_sync_validity(p);
 }
 
 const GpsData* nmea_parser_last(const NmeaParser* p) {
@@ -185,6 +245,54 @@ uint64_t nmea_utc_to_epoch_us(const char* time_field, const char* date_field) {
     return (uint64_t)epoch_us;
 }
 
+/* 异句型字段最大年龄（已接受 GGA/RMC 语句数）：GGA/RMC 交替
+ * 1Hz 时对方字段年龄恒 1；一方停发后约 3 条语句过期失效，
+ * 不永久冻结冒充当前值。本句型字段为空则立即失效（不等过期）。 */
+#define NMEA_FIELD_MAX_AGE 3u
+
+static void nmea_expire_stale(NmeaParser* p) {
+    if (p->has_speed && p->ok_seq - p->speed_seq > NMEA_FIELD_MAX_AGE)
+        p->has_speed = false;
+    if (p->has_heading && p->ok_seq - p->heading_seq > NMEA_FIELD_MAX_AGE)
+        p->has_heading = false;
+    if (p->has_accuracy && p->ok_seq - p->accuracy_seq > NMEA_FIELD_MAX_AGE)
+        p->has_accuracy = false;
+    if (p->has_gnss_time &&
+        p->ok_seq - p->timestamp_seq > NMEA_FIELD_MAX_AGE)
+        p->has_gnss_time = false;
+    nmea_sync_validity(p);
+}
+
+/* NO_FIX：清除全部 validity 与坐标（旧 has_position/last 保留，
+ * 靠消费方不发布 NO_FIX 兜底，状态机本身不自洽）。 */
+static int nmea_no_fix(NmeaParser* p) {
+    p->has_position = false;
+    p->has_speed = false;
+    p->has_heading = false;
+    p->has_accuracy = false;
+    p->has_gnss_time = false;
+    nmea_sync_validity(p);
+    p->sentences_ok++;  /* 合法语句计 ok；字段垃圾在调用前已计 bad */
+    return NMEA_ERR_NO_FIX;
+}
+
+static bool time_syntax_ok(const char* field) {
+    return nmea_utc_to_epoch_us(field, "010100") != 0;
+}
+
+static bool date_syntax_ok(const char* field) {
+    return nmea_utc_to_epoch_us("000000", field) != 0;
+}
+
+/* 坐标对可选校验（NO_FIX 帧）：两字段全空合法；任一在场则
+ * 必须成对且坐标合法。present 表示坐标对在场。 */
+static bool coord_pair_opt(const char* coord, const char* quad, bool is_lat,
+                           bool* present, double* out) {
+    *present = coord[0] != '\0' || quad[0] != '\0';
+    if (!*present) return true;
+    return nmea_coord_to_deg(coord, quad, is_lat, out);
+}
+
 int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
     if (!p || !line) return NMEA_ERR_ARG;
 
@@ -194,7 +302,6 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
     size_t len = 0;
     for (const char* s = line; *s; ++s) {
         if (*s == '\r' || *s == '\n') {
-            /* CR/LF 后只允许 CR/LF */
             for (const char* t = s; *t; ++t)
                 if (*t != '\r' && *t != '\n') {
                     p->sentences_bad++;
@@ -219,8 +326,7 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
         return NMEA_ERR_FORMAT;
     }
 
-    /* 校验和必填且恰在句尾 *HH（旧：无校验和接受、*HH 后
-     * 尾随垃圾忽略） */
+    /* 校验和必填且恰在句尾 *HH */
     char* star = strchr(buf, '*');
     if (!star || star != buf + len - 3) {
         p->sentences_bad++;
@@ -242,8 +348,7 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
         return NMEA_ERR_FORMAT;
     }
 
-    /* 消息 id 恰 5 字符 talker+type（旧任意长后缀匹配，
-     * "$XXXXGGA" 也算 GGA） */
+    /* 消息 id 恰 5 字符 talker+type */
     const char* id = fields[0] + 1;
     if (strlen(id) != 5) {
         p->sentences_bad++;
@@ -260,106 +365,222 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
     bool is_rmc = strncmp(id + 2, "RMC", 3) == 0;
     if (!is_gga && !is_rmc) return NMEA_ERR_UNSUPPORTED;
 
-    /* 事务性：先全解析到局部，任一在场字段非法整帧拒绝，
-     * 累积状态原样保留。 */
+    /* 事务性：先全解析到局部（含 NO_FIX 帧的在场字段），
+     * 任一在场字段非法整帧拒绝计 bad，累积状态原样保留。 */
     if (is_gga) {
-        /* 0=id 1=utc 2=lat 3=NS 4=lon 5=EW 6=fix 7=nsat 8=hdop 9=alt */
-        if (nf < 10) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
+        /* 0=id 1=utc 2=lat 3=NS 4=lon 5=EW 6=fix 7=nsat 8=hdop
+         * 9=alt 10=alt_unit 11=geoid 12=geoid_unit 13=dgps_age
+         * 14=station_id（标准上限 15 字段） */
+        if (nf < 10 || nf > 15) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
         long fix;
         if (!parse_int(fields[6], 0, 9, &fix)) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
         }
-        if (fix == 0) {
-            p->sentences_ok++;
-            return NMEA_ERR_NO_FIX;
-        }
-        double lat, lon;
-        if (!nmea_coord_to_deg(fields[2], fields[3], true, &lat) ||
-            !nmea_coord_to_deg(fields[4], fields[5], false, &lon)) {
+        if (fields[1][0] != '\0' && !time_syntax_ok(fields[1])) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
         }
-        double hdop = -1.0;
-        if (fields[8][0] != '\0' &&
-            !parse_num(fields[8], 0.0, NMEA_HDOP_MAX, &hdop)) {
+        double lat = 0.0, lon = 0.0;
+        bool has_lat, has_lon;
+        if (!coord_pair_opt(fields[2], fields[3], true, &has_lat, &lat) ||
+            !coord_pair_opt(fields[4], fields[5], false, &has_lon, &lon)) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
         }
+        bool has_nsat, has_hdop;
         long nsat;
-        if (fields[7][0] != '\0' && !parse_int(fields[7], 0, 999, &nsat)) {
+        double hdop = 0.0;
+        if (!parse_opt_int(fields[7], 0, 999, &has_nsat, &nsat)) {
+            p->sentences_bad++;
+            return NMEA_ERR_FORMAT;
+        }
+        /* HDOP (0,100]：0 不是合法精度（旧 [0,100] 照常 OK） */
+        has_hdop = fields[8][0] != '\0';
+        if (has_hdop &&
+            (!parse_num(fields[8], 0.0, NMEA_HDOP_MAX, &hdop) ||
+             hdop <= 0.0)) {
+            p->sentences_bad++;
+            return NMEA_ERR_FORMAT;
+        }
+        /* 尾部字段在场即验（旧海拔/geoid 垃圾照常 OK） */
+        bool has_alt, has_geoid, has_dgps;
+        double alt, geoid, dgps_age;
+        if (nf > 9 &&
+            !parse_opt_num(fields[9], -1000.0, 20000.0, &has_alt, &alt)) {
+            p->sentences_bad++;
+            return NMEA_ERR_FORMAT;
+        }
+        if (nf > 10 && fields[10][0] != '\0' &&
+            strcmp(fields[10], "M") != 0) {
+            p->sentences_bad++;
+            return NMEA_ERR_FORMAT;
+        }
+        if (nf > 11 &&
+            !parse_opt_num(fields[11], -200.0, 200.0, &has_geoid, &geoid)) {
+            p->sentences_bad++;
+            return NMEA_ERR_FORMAT;
+        }
+        if (nf > 12 && fields[12][0] != '\0' &&
+            strcmp(fields[12], "M") != 0) {
+            p->sentences_bad++;
+            return NMEA_ERR_FORMAT;
+        }
+        if (nf > 13 &&
+            !parse_opt_num(fields[13], 0.0, 86400.0, &has_dgps, &dgps_age)) {
+            p->sentences_bad++;
+            return NMEA_ERR_FORMAT;
+        }
+        if (nf > 14 && fields[14][0] != '\0') {
+            long station;
+            if (strlen(fields[14]) > 4 ||
+                !parse_int(fields[14], 0, 9999, &station)) {
+                p->sentences_bad++;
+                return NMEA_ERR_FORMAT;
+            }
+        }
+        (void)has_nsat; (void)nsat;
+        if (fix == 0) return nmea_no_fix(p);
+        if (!has_lat || !has_lon) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
         }
         uint64_t ts = 0;
-        if (fields[1][0] != '\0' &&
-            nmea_utc_to_epoch_us(fields[1], "010100") == 0) {
-            p->sentences_bad++;
-            return NMEA_ERR_FORMAT;
-        }
         if (fields[1][0] != '\0' && p->last_date[0] != '\0') {
             ts = nmea_utc_to_epoch_us(fields[1], p->last_date);
             if (ts == 0) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
         }
+        p->ok_seq++;
         p->last.latitude = lat;
         p->last.longitude = lon;
         p->has_position = true;
-        if (hdop > 0.0) p->last.accuracy_m = (float)(hdop * HDOP_TO_METERS);
+        if (has_hdop) {
+            p->last.accuracy_m = (float)(hdop * HDOP_TO_METERS);
+            p->has_accuracy = true;
+            p->accuracy_seq = p->ok_seq;
+        } else {
+            p->has_accuracy = false;  /* 本句型字段为空立即失效 */
+        }
         if (ts > 0) {
             p->last.timestamp_us = ts;
             p->has_gnss_time = true;
+            p->timestamp_seq = p->ok_seq;
+        } else {
+            /* 无时间或无缓存日期：时间戳失效，不保留旧值冒充 */
+            p->has_gnss_time = false;
         }
+        nmea_expire_stale(p);
     } else {
-        /* 0=id 1=utc 2=status 3=lat 4=NS 5=lon 6=EW 7=spd 8=course 9=date */
-        if (nf < 10) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
+        /* 0=id 1=utc 2=status 3=lat 4=NS 5=lon 6=EW 7=spd
+         * 8=course 9=date 10=magvar 11=magvar_EW 12=mode
+         * 13=nav_status（标准上限 14 字段） */
+        if (nf < 10 || nf > 14) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
         if (fields[2][0] == '\0' || fields[2][1] != '\0' ||
             (fields[2][0] != 'A' && fields[2][0] != 'V')) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
         }
-        if (fields[2][0] == 'V') {
-            p->sentences_ok++;
-            return NMEA_ERR_NO_FIX;
-        }
-        double lat, lon;
-        if (!nmea_coord_to_deg(fields[3], fields[4], true, &lat) ||
-            !nmea_coord_to_deg(fields[5], fields[6], false, &lon)) {
+        /* 时间/日期成对：全空合法（时间戳失效），单缺拒绝 */
+        bool has_time = fields[1][0] != '\0';
+        bool has_date = fields[9][0] != '\0';
+        if (has_time != has_date ||
+            (has_time && !time_syntax_ok(fields[1])) ||
+            (has_date && !date_syntax_ok(fields[9]))) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
         }
-        double speed_kn = -1.0, course = -1.0;
-        if (fields[7][0] != '\0' &&
-            !parse_num(fields[7], 0.0, NMEA_SPEED_KN_MAX, &speed_kn)) {
+        double lat = 0.0, lon = 0.0;
+        bool has_lat, has_lon;
+        if (!coord_pair_opt(fields[3], fields[4], true, &has_lat, &lat) ||
+            !coord_pair_opt(fields[5], fields[6], false, &has_lon, &lon)) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
         }
-        if (fields[8][0] != '\0' &&
-            !parse_num(fields[8], 0.0, 360.0, &course)) {
+        bool has_speed, has_course;
+        double speed_kn = 0.0, course = 0.0;
+        if (!parse_opt_num(fields[7], 0.0, NMEA_SPEED_KN_MAX,
+                           &has_speed, &speed_kn) ||
+            !parse_opt_num(fields[8], 0.0, 360.0, &has_course, &course)) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
+        }
+        /* 磁偏角成对校验（旧整片不验） */
+        if (nf > 11 || (nf > 10 && fields[10][0] != '\0')) {
+            bool has_magvar;
+            double magvar;
+            const char* quad = nf > 11 ? fields[11] : "";
+            if (!parse_opt_num(fields[10], 0.0, 180.0, &has_magvar, &magvar) ||
+                (has_magvar && !(quad[0] && !quad[1] &&
+                                 (quad[0] == 'E' || quad[0] == 'W'))) ||
+                (!has_magvar && quad[0] != '\0')) {
+                p->sentences_bad++;
+                return NMEA_ERR_FORMAT;
+            }
+        }
+        /* mode/nav status 是有效性语义字段，与 status 同级 */
+        bool mode_no_fix = false;
+        if (nf > 12 && fields[12][0] != '\0') {
+            if (fields[12][1] != '\0' ||
+                !strchr("ADEFMNPRS", fields[12][0])) {
+                p->sentences_bad++;
+                return NMEA_ERR_FORMAT;
+            }
+            mode_no_fix = fields[12][0] == 'N';
+        }
+        if (nf > 13 && fields[13][0] != '\0') {
+            if (fields[13][1] != '\0' || !strchr("SCUV", fields[13][0])) {
+                p->sentences_bad++;
+                return NMEA_ERR_FORMAT;
+            }
+            if (fields[13][0] == 'V') mode_no_fix = true;
+        }
+        if (fields[2][0] == 'V' || mode_no_fix) {
+            /* 合法 NO_FIX 的日期可缓存供后续 GGA 组时间戳 */
+            if (has_date) {
+                memcpy(p->last_date, fields[9], 6);
+                p->last_date[6] = '\0';
+            }
+            return nmea_no_fix(p);
+        }
+        if (!has_lat || !has_lon) {
+            p->sentences_bad++;
+            return NMEA_ERR_FORMAT;
+        }
+        if (has_date) {
+            memcpy(p->last_date, fields[9], 6);
+            p->last_date[6] = '\0';
         }
         uint64_t ts = 0;
-        if (fields[9][0] != '\0' || fields[1][0] != '\0') {
+        if (has_time) {
             ts = nmea_utc_to_epoch_us(fields[1], fields[9]);
             if (ts == 0) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
         }
+        p->ok_seq++;
         p->last.latitude = lat;
         p->last.longitude = lon;
         p->has_position = true;
-        if (speed_kn >= 0.0) {
+        if (has_speed) {
             p->last.speed_mps = (float)(speed_kn * KNOTS_TO_MPS);
-            p->has_velocity = true;
+            p->has_speed = true;
+            p->speed_seq = p->ok_seq;
+        } else {
+            p->has_speed = false;
         }
-        if (course >= 0.0) {
+        if (has_course) {
             p->last.heading_deg = (float)course;
-            p->has_velocity = true;
+            p->has_heading = true;
+            p->heading_seq = p->ok_seq;
+        } else {
+            p->has_heading = false;
         }
         if (ts > 0) {
             p->last.timestamp_us = ts;
             p->has_gnss_time = true;
-            memcpy(p->last_date, fields[9], 6);
-            p->last_date[6] = '\0';
+            p->timestamp_seq = p->ok_seq;
+        } else {
+            p->has_gnss_time = false;
         }
+        nmea_expire_stale(p);
     }
 
     p->sentences_ok++;

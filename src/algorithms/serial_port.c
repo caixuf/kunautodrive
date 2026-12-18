@@ -1,9 +1,29 @@
 /**
  * serial_port.c — 串口抽象层实现（POSIX termios）
  *
- * 仅 Linux 实现。非 Linux 提供 stub 返回 NULL/-1，让驱动节点能编译。
+ * 仅 Linux 实现。非 Linux 提供 stub 返回 NULL/-1（errno=ENOSYS），
+ * 让驱动节点能编译。
+ *
+ * 失败语义（2026-12-18 ⑮解析器第二块 serial 第一刀）：
+ *   - read_line 超时保留部分行：旧实现超时把已读部分行当整行
+ *     返回（>0 且无 '\n'），调用方拿半句 NMEA/半个点行去解析，
+ *     余下半句下一轮再报一次错——一句拆两错。现部分行留在
+ *     内部 pending 缓冲，超时返回 0，下次调用续拼；
+ *   - 超长行显式 -2（errno=EMSGSIZE）并丢弃到行尾重同步：
+ *     旧实现 buffer 满返回截断块，与完整行不可区分，截断的
+ *     NMEA 前缀/点行坐标照常进解析器；
+ *   - timeout_ms 是总预算（单调时钟 deadline）：旧实现每次
+ *     select 重给满额超时，涓流字节可无限延长阻塞，停机
+ *     should_stop 迟迟得不到响应；
+ *   - serial_read 先排空 read_line 的 pending 缓冲（旧实现
+ *     read_line 预读的后续行字节对 serial_read 不可见、丢失）；
+ *   - serial_write 全写循环（旧单次 write 短写直接返回，
+ *     调用方不查即丢尾字节）；未知波特率显式拒绝（旧静默
+ *     降级 9600，配错波特率读到乱码还以为设备坏了）。
  */
 
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #include "serial_port.h"
 
 #include <errno.h>
@@ -16,16 +36,28 @@
 #include <termios.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <time.h>
+
+#define SERIAL_PENDING_MAX 4096
 
 struct SerialPort {
     int fd;
-    /* 行读取缓冲：termios read 是流式的，一次 read 可能读到多行或半行，
-     * 用 ring buffer 缓存剩余字节，保证 read_line 能按 '\n' 切分。 */
-    char    rbuf[2048];
-    size_t  rlen;   /* rbuf 中已缓存的有效字节数 */
+    /* 待拼行字节流：read 预读的后续行 + 超时保留的部分行。
+     * pending[rpos..rlen) 为有效区（偏移消费，不逐字节 memmove）。 */
+    char    pending[SERIAL_PENDING_MAX];
+    size_t  rpos;
+    size_t  rlen;
+    /* 超长行丢弃中：消费到 '\n' 为止（跨调用保持） */
+    int     discarding;
 };
 
-/* 波特率常量映射 */
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 波特率常量映射：未知返回 (speed_t)-1 显式拒绝，不静默降级 */
 static speed_t baud_to_speed(int baud) {
     switch (baud) {
         case 9600:    return B9600;
@@ -42,23 +74,85 @@ static speed_t baud_to_speed(int baud) {
 #ifdef B921600
         case 921600:  return B921600;
 #endif
-        default:      return B9600;  /* 未知波特率降级到 9600，调用方应检查 */
+        default:      return (speed_t)-1;
     }
+}
+
+/* 等待可读，deadline_ms<0 表示无限。返回 1 可读、0 超时、-1 错误。 */
+static int wait_readable(SerialPort* sp, int64_t deadline_ms) {
+    for (;;) {
+        struct timeval tv;
+        struct timeval* ptv = NULL;
+        if (deadline_ms >= 0) {
+            int64_t remain = deadline_ms - mono_ms();
+            if (remain <= 0) return 0;
+            tv.tv_sec = (time_t)(remain / 1000);
+            tv.tv_usec = (suseconds_t)((remain % 1000) * 1000);
+            ptv = &tv;
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sp->fd, &rfds);
+        int rv = select(sp->fd + 1, &rfds, NULL, NULL, ptv);
+        if (rv < 0) {
+            if (errno == EINTR) continue;  /* 按剩余预算重试 */
+            return -1;
+        }
+        return rv > 0 ? 1 : 0;
+    }
+}
+
+/* 从 fd 读入 pending（先压紧）。返回 1 读到、0 超时、-1 错误/关闭。 */
+static int fill_pending(SerialPort* sp, int64_t deadline_ms) {
+    if (sp->rpos > 0) {
+        memmove(sp->pending, sp->pending + sp->rpos, sp->rlen - sp->rpos);
+        sp->rlen -= sp->rpos;
+        sp->rpos = 0;
+    }
+    if (sp->rlen >= sizeof(sp->pending)) return 1;  /* 已满，调用方处理 */
+    int w = wait_readable(sp, deadline_ms);
+    if (w <= 0) return w;
+    ssize_t n = read(sp->fd, sp->pending + sp->rlen,
+                     sizeof(sp->pending) - sp->rlen);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN) return 0;
+        return -1;
+    }
+    if (n == 0) { errno = EIO; return -1; }  /* 设备关闭 */
+    sp->rlen += (size_t)n;
+    return 1;
 }
 #endif /* __linux__ */
 
 SerialPort* serial_open(const char* dev, int baud) {
 #ifdef __linux__
-    if (!dev) { errno = EINVAL; return NULL; }
+    if (!dev || !dev[0]) { errno = EINVAL; return NULL; }
+    speed_t speed = baud_to_speed(baud);
+    if (speed == (speed_t)-1) { errno = EINVAL; return NULL; }
     int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) return NULL;
+    if (fd >= FD_SETSIZE) {  /* select 无法表示 */
+        close(fd);
+        errno = EINVAL;
+        return NULL;
+    }
 
     /* 取消 O_NONBLOCK，改用 select 做超时控制 */
     int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return NULL;
+    }
 
     struct termios tty;
-    if (tcgetattr(fd, &tty) != 0) { close(fd); return NULL; }
+    if (tcgetattr(fd, &tty) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return NULL;
+    }
 
     /* 配置 raw 模式（cfmakeraw 等价） */
     cfmakeraw(&tty);
@@ -70,16 +164,17 @@ SerialPort* serial_open(const char* dev, int baud) {
     tty.c_cflag |= CS8;       /* 8 数据位 */
     tty.c_cflag |= CLOCAL | CREAD;  /* 启用接收，无 modem 控制 */
 
-    cfsetispeed(&tty, baud_to_speed(baud));
-    cfsetospeed(&tty, baud_to_speed(baud));
-
-    if (tcsetattr(fd, TCSANOW, &tty) != 0) { close(fd); return NULL; }
-    tcflush(fd, TCIOFLUSH);  /* 清空内核缓冲区里的脏数据 */
+    if (cfsetispeed(&tty, speed) != 0 || cfsetospeed(&tty, speed) != 0 ||
+        tcsetattr(fd, TCSANOW, &tty) != 0 || tcflush(fd, TCIOFLUSH) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return NULL;
+    }
 
     SerialPort* sp = (SerialPort*)calloc(1, sizeof(SerialPort));
     if (!sp) { close(fd); errno = ENOMEM; return NULL; }
     sp->fd = fd;
-    sp->rlen = 0;
     return sp;
 #else
     (void)dev; (void)baud;
@@ -91,50 +186,61 @@ SerialPort* serial_open(const char* dev, int baud) {
 int serial_read_line(SerialPort* sp, char* buf, size_t bufsize, int timeout_ms) {
 #ifdef __linux__
     if (!sp || sp->fd < 0 || !buf || bufsize < 2) { errno = EINVAL; return -1; }
+    int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : -1;
 
-    size_t out = 0;
-    while (out < bufsize - 1) {
-        /* 先从缓存里找 '\n' */
-        while (sp->rlen > 0) {
-            char c = sp->rbuf[0];
-            sp->rlen--;
-            memmove(sp->rbuf, sp->rbuf + 1, sp->rlen);  /* 弹出首字节 */
-            buf[out++] = c;
-            if (c == '\n' || out >= bufsize - 1) {
-                buf[out] = '\0';
-                return (int)out;
+    for (;;) {
+        size_t avail = sp->rlen - sp->rpos;
+        const char* base = sp->pending + sp->rpos;
+        const char* nl = memchr(base, '\n', avail);
+
+        if (sp->discarding) {
+            /* 超长行重同步：丢弃到行尾后继续读下一行 */
+            if (nl) {
+                sp->rpos += (size_t)(nl - base) + 1;
+                if (sp->rpos >= sp->rlen) { sp->rpos = 0; sp->rlen = 0; }
+                sp->discarding = 0;
+                continue;
             }
+            sp->rpos = 0;
+            sp->rlen = 0;
+        } else if (nl) {
+            size_t line_len = (size_t)(nl - base) + 1;  /* 含 '\n' */
+            if (line_len >= bufsize) {
+                /* 整行放不进调用方缓冲：显式 -2 并整行丢弃重同步，
+                 * 不返回截断前缀冒充完整行 */
+                sp->rpos += line_len;
+                if (sp->rpos >= sp->rlen) { sp->rpos = 0; sp->rlen = 0; }
+                errno = EMSGSIZE;
+                return -2;
+            }
+            memcpy(buf, base, line_len);
+            buf[line_len] = '\0';
+            sp->rpos += line_len;
+            if (sp->rpos >= sp->rlen) { sp->rpos = 0; sp->rlen = 0; }
+            return (int)line_len;
+        } else if (avail >= bufsize - 1 ||
+                   avail >= sizeof(sp->pending)) {
+            /* 无换行且已超调用方容量：这一行注定放不下，
+             * 立即 -2 并进入丢弃重同步，不等行尾才报错 */
+            sp->discarding = 1;
+            sp->rpos = 0;
+            sp->rlen = 0;
+            errno = EMSGSIZE;
+            return -2;
         }
-        /* 缓存空，select 等待数据 */
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sp->fd, &rfds);
-        struct timeval tv;
-        tv.tv_sec  = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        int rv = select(sp->fd + 1, &rfds, NULL, NULL, timeout_ms > 0 ? &tv : NULL);
-        if (rv < 0) {
-            if (errno == EINTR) continue;  /* 被信号中断，重试 */
-            return -1;
+
+        int f = fill_pending(sp, deadline);
+        if (f == 0) {
+            /* 超时：部分行留在 pending，下次调用续拼（旧实现
+             * 把部分行当整行返回，一句拆两错） */
+            if (deadline >= 0 && mono_ms() >= deadline) return 0;
+            continue;  /* EINTR/EAGAIN 瞬时，预算内重试 */
         }
-        if (rv == 0) {
-            /* 超时：若已读到部分数据则返回，否则返回 0 */
-            if (out > 0) { buf[out] = '\0'; return (int)out; }
-            return 0;
-        }
-        /* 有数据，读入缓存 */
-        ssize_t n = read(sp->fd, sp->rbuf, sizeof(sp->rbuf));
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            return -1;
-        }
-        if (n == 0) return -1;  /* 设备关闭 */
-        sp->rlen = (size_t)n;
+        if (f < 0) return -1;
     }
-    buf[out] = '\0';
-    return (int)out;
 #else
     (void)sp; (void)buf; (void)bufsize; (void)timeout_ms;
+    errno = ENOSYS;
     return -1;
 #endif
 }
@@ -142,32 +248,58 @@ int serial_read_line(SerialPort* sp, char* buf, size_t bufsize, int timeout_ms) 
 int serial_read(SerialPort* sp, void* buf, size_t bufsize, int timeout_ms) {
 #ifdef __linux__
     if (!sp || sp->fd < 0 || !buf || bufsize == 0) { errno = EINVAL; return -1; }
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(sp->fd, &rfds);
-    struct timeval tv;
-    tv.tv_sec  = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int rv = select(sp->fd + 1, &rfds, NULL, NULL, timeout_ms > 0 ? &tv : NULL);
-    if (rv < 0) { return errno == EINTR ? 0 : -1; }
-    if (rv == 0) return 0;
-    ssize_t n = read(sp->fd, buf, bufsize);
-    if (n < 0) return (errno == EINTR || errno == EAGAIN) ? 0 : -1;
-    return (int)n;
+    /* 先排空 read_line 预读的 pending，不丢字节（混用行/裸读
+     * 仍不推荐：pending 里可能是半行，见头文件契约） */
+    size_t avail = sp->rlen - sp->rpos;
+    if (avail > 0) {
+        size_t n = avail < bufsize ? avail : bufsize;
+        memcpy(buf, sp->pending + sp->rpos, n);
+        sp->rpos += n;
+        if (sp->rpos >= sp->rlen) { sp->rpos = 0; sp->rlen = 0; }
+        return (int)n;
+    }
+    int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : -1;
+    for (;;) {
+        int w = wait_readable(sp, deadline);
+        if (w <= 0) return w;
+        ssize_t n = read(sp->fd, buf, bufsize);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN) {
+                if (deadline >= 0 && mono_ms() >= deadline) return 0;
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) { errno = EIO; return -1; }
+        return (int)n;
+    }
 #else
     (void)sp; (void)buf; (void)bufsize; (void)timeout_ms;
+    errno = ENOSYS;
     return -1;
 #endif
 }
 
 int serial_write(SerialPort* sp, const void* data, size_t len) {
 #ifdef __linux__
-    if (!sp || sp->fd < 0 || !data) { errno = EINVAL; return -1; }
-    ssize_t n = write(sp->fd, data, len);
-    if (n < 0) return -1;
-    return (int)n;
+    if (!sp || sp->fd < 0 || (!data && len > 0)) { errno = EINVAL; return -1; }
+    /* 全写循环：短写续写、EINTR 重试；中途错误返回 -1
+     * （已写字节数不冒充全写成功，errno 保留原因） */
+    const uint8_t* p = (const uint8_t*)data;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(sp->fd, p + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) { errno = EIO; return -1; }
+        done += (size_t)n;
+    }
+    return (int)done;
 #else
     (void)sp; (void)data; (void)len;
+    errno = ENOSYS;
     return -1;
 #endif
 }
@@ -176,7 +308,9 @@ void serial_flush(SerialPort* sp) {
 #ifdef __linux__
     if (sp && sp->fd >= 0) {
         tcflush(sp->fd, TCIOFLUSH);
+        sp->rpos = 0;
         sp->rlen = 0;
+        sp->discarding = 0;
     }
 #else
     (void)sp;
