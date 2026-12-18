@@ -672,8 +672,9 @@ static void test_dashboard_bridge_multi_chunk(void) {
 /* Hand-publish one raw DashboardChunk (bypasses the bridge's own
  * seq counter) so a test can stage residual chunks from a dead
  * publisher generation. */
-static int publish_raw_chunk(IpcChannel* pub, uint32_t seq, uint16_t idx,
-                             uint16_t count, const char* text) {
+static int publish_raw_chunk_ex(IpcChannel* pub, uint32_t seq, uint16_t idx,
+                                uint16_t count, const char* text,
+                                int pad_nonfinal) {
     DashboardChunk chunk;
     memset(&chunk, 0, sizeof(chunk));
     chunk.seq = seq;
@@ -682,8 +683,26 @@ static int publish_raw_chunk(IpcChannel* pub, uint32_t seq, uint16_t idx,
     size_t n = strlen(text);
     if (n > DASHBOARD_CHUNK_DATA_SIZE) n = DASHBOARD_CHUNK_DATA_SIZE;
     memcpy(chunk.data, text, n);
+    /* A real publisher's non-final chunks are always full
+     * (R11 shape gate); pad with '.' so staged chunks match
+     * the wire shape unless a test asks for a short chunk. */
+    if (pad_nonfinal && count > 1 && idx + 1 < count &&
+        n < DASHBOARD_CHUNK_DATA_SIZE)
+        memset(chunk.data + n, '.', DASHBOARD_CHUNK_DATA_SIZE - n);
     return ipc_channel_publish(pub, DASHBOARD_BRIDGE_TOPIC,
                                "monitor_node", &chunk, sizeof(chunk));
+}
+
+static int publish_raw_chunk(IpcChannel* pub, uint32_t seq, uint16_t idx,
+                             uint16_t count, const char* text) {
+    return publish_raw_chunk_ex(pub, seq, idx, count, text, 1);
+}
+
+/* Malformed short non-final chunk (R11 negative). */
+static int publish_raw_chunk_short(IpcChannel* pub, uint32_t seq,
+                                   uint16_t idx, uint16_t count,
+                                   const char* text) {
+    return publish_raw_chunk_ex(pub, seq, idx, count, text, 0);
 }
 
 static int sink_received(JsonSink* s) {
@@ -864,6 +883,209 @@ static void test_dashboard_bridge_reassembly_crosstalk(void) {
     ipc_channel_stop(sub);
     free(s.last);
     dashboard_bridge_subscriber_close(sub);
+    ipc_channel_close(pub);
+    PASS();
+}
+
+
+/* R11: short non-final chunk must not splice residual bytes
+ * of the previous snapshot; regressed/replayed seq must not
+ * deliver after a newer snapshot; malformed single-chunk
+ * shapes (idx!=0, seq!=0 with count=1) dropped. Every
+ * rejection leaves the reassembler usable. */
+static void test_dashboard_bridge_chunk_shape_seq(void) {
+    TEST("dashboard_bridge short chunk + seq monotonic");
+    IpcChannel* pub = dashboard_bridge_publisher_open();
+    ASSERT(pub != NULL, "publisher open failed");
+    JsonSink s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.m, NULL);
+    IpcChannel* sub = open_dashboard_subscriber_retry(&s);
+    ASSERT(sub != NULL, "subscriber open failed");
+    ipc_channel_start(sub);
+    usleep(50000);
+
+    ASSERT(publish_raw_chunk(pub, 1001, 0, 2, "OLDHEAD") == 0, "pub 1001/0");
+    ASSERT(publish_raw_chunk(pub, 1001, 1, 2, "OLDTAIL") == 0, "pub 1001/1");
+    ASSERT(wait_sink_received(&s, 1, 5000), "baseline snapshot missing");
+
+    /* Short non-final: 'B' + tail previously delivered
+     * len=full+tail headed "BLDHEAD" (residual splice). */
+    ASSERT(publish_raw_chunk_short(pub, 1002, 0, 2, "B") == 0, "pub 1002/0");
+    ASSERT(publish_raw_chunk(pub, 1002, 1, 2, "Z") == 0, "pub 1002/1");
+    usleep(300000);
+    ASSERT(sink_received(&s) == 1,
+           "short non-final chunk spliced (received=%d)",
+           sink_received(&s));
+
+    /* Regressed and replayed seq after delivery: stale. */
+    ASSERT(publish_raw_chunk(pub, 1000, 0, 2, "STALE") == 0, "pub 1000/0");
+    ASSERT(publish_raw_chunk(pub, 1000, 1, 2, "STALE-T") == 0, "pub 1000/1");
+    ASSERT(publish_raw_chunk(pub, 1001, 0, 2, "REPLAY") == 0, "pub replay/0");
+    ASSERT(publish_raw_chunk(pub, 1001, 1, 2, "REPLAY-T") == 0, "pub replay/1");
+    usleep(300000);
+    ASSERT(sink_received(&s) == 1,
+           "regressed/replayed seq delivered (received=%d)",
+           sink_received(&s));
+
+    /* Malformed single-chunk shapes. */
+    ASSERT(publish_raw_chunk(pub, 0, 5, 1, "bad-idx") == 0, "pub bad idx");
+    ASSERT(publish_raw_chunk(pub, 999, 0, 1, "bad-seq") == 0, "pub bad seq");
+    usleep(300000);
+    ASSERT(sink_received(&s) == 1,
+           "malformed single chunk delivered (received=%d)",
+           sink_received(&s));
+
+    /* Rejections leave the reassembler usable. */
+    ASSERT(publish_raw_chunk(pub, 1003, 0, 2, "NEWHEAD") == 0, "pub 1003/0");
+    ASSERT(publish_raw_chunk(pub, 1003, 1, 2, "NEWTAIL") == 0, "pub 1003/1");
+    ASSERT(wait_sink_received(&s, 2, 5000),
+           "snapshot after rejections not delivered");
+    pthread_mutex_lock(&s.m);
+    int head_ok = s.last && strncmp(s.last, "NEWHEAD", 7) == 0;
+    pthread_mutex_unlock(&s.m);
+    ASSERT(head_ok, "post-rejection snapshot head wrong");
+
+    ipc_channel_stop(sub);
+    free(s.last);
+    dashboard_bridge_subscriber_close(sub);
+    ipc_channel_close(pub);
+    PASS();
+}
+
+/* R11: callback may nest ipc_channel_recv_once on its own
+ * channel (previously POSIX self-deadlock under the
+ * reassembly lock, Windows recursed); close attempts from
+ * inside the callback are refused and the channel keeps
+ * working. No recv thread: delivery is recv_once-driven. */
+typedef struct {
+    IpcChannel* pub;
+    IpcChannel* sub;
+    _Atomic int received;
+    _Atomic int nested_rc;
+    char order[4];
+} NestedCtx;
+
+static void nested_cb(const char* json, size_t len, void* ud) {
+    NestedCtx* c = (NestedCtx*)ud;
+    int n = atomic_fetch_add(&c->received, 1);
+    if (n < 3) c->order[n] = (len > 0) ? json[0] : '?';
+    if (n == 0) {
+        /* Refused, must not deadlock or kill the channel. */
+        dashboard_bridge_subscriber_close(c->sub);
+        ipc_channel_close(c->sub);
+        const char* second = "2-second";
+        dashboard_bridge_publish(c->pub, second, strlen(second));
+        int rc = ipc_channel_recv_once(c->sub, 3000);
+        atomic_store(&c->nested_rc, rc);
+    }
+}
+
+static void test_dashboard_bridge_nested_recv_once(void) {
+    TEST("dashboard_bridge nested recv_once in callback");
+    IpcChannel* pub = dashboard_bridge_publisher_open();
+    ASSERT(pub != NULL, "publisher open failed");
+    NestedCtx c;
+    memset(&c, 0, sizeof(c));
+    c.pub = pub;
+    atomic_store(&c.nested_rc, -99);
+    IpcChannel* sub = NULL;
+    for (int i = 0; i < 20 && !sub; i++) {
+        sub = dashboard_bridge_subscriber_open(nested_cb, &c);
+        if (!sub) usleep(50000);
+    }
+    ASSERT(sub != NULL, "subscriber open failed");
+    c.sub = sub;
+
+    const char* first = "1-first";
+    ASSERT(dashboard_bridge_publish(pub, first, strlen(first)) == 0,
+           "publish first failed");
+    ASSERT(ipc_channel_recv_once(sub, 3000) == 0, "outer recv_once failed");
+    ASSERT(atomic_load(&c.received) == 2,
+           "nested snapshot not delivered (received=%d)",
+           atomic_load(&c.received));
+    ASSERT(atomic_load(&c.nested_rc) == 0,
+           "nested recv_once rc=%d", atomic_load(&c.nested_rc));
+    ASSERT(c.order[0] == '1' && c.order[1] == '2',
+           "delivery order wrong: %c%c", c.order[0], c.order[1]);
+
+    dashboard_bridge_subscriber_close(sub);
+    ipc_channel_close(pub);
+    PASS();
+}
+
+/* R11: subscriber_close drains a pending/in-progress
+ * recv_once delivery instead of freeing reassembly state
+ * under it. Callback blocks on a gate; close must not
+ * return until the callback is released. */
+typedef struct {
+    _Atomic int entered;
+    _Atomic int release_gate;
+    _Atomic int received;
+} GateCtx;
+
+static void gate_cb(const char* json, size_t len, void* ud) {
+    (void)json; (void)len;
+    GateCtx* c = (GateCtx*)ud;
+    atomic_store(&c->entered, 1);
+    while (!atomic_load(&c->release_gate)) usleep(5000);
+    atomic_fetch_add(&c->received, 1);
+}
+
+typedef struct { IpcChannel* ch; _Atomic int done; } CloseArg;
+
+static void* close_thread_fn(void* arg) {
+    CloseArg* a = (CloseArg*)arg;
+    dashboard_bridge_subscriber_close(a->ch);
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+static void* recv_once_thread_fn(void* arg) {
+    CloseArg* a = (CloseArg*)arg;
+    ipc_channel_recv_once(a->ch, 5000);
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+static void test_dashboard_bridge_close_drains_delivery(void) {
+    TEST("dashboard_bridge close drains recv_once delivery");
+    IpcChannel* pub = dashboard_bridge_publisher_open();
+    ASSERT(pub != NULL, "publisher open failed");
+    GateCtx c;
+    memset(&c, 0, sizeof(c));
+    IpcChannel* sub = NULL;
+    for (int i = 0; i < 20 && !sub; i++) {
+        sub = dashboard_bridge_subscriber_open(gate_cb, &c);
+        if (!sub) usleep(50000);
+    }
+    ASSERT(sub != NULL, "subscriber open failed");
+
+    const char* json = "{\"gated\":true}";
+    ASSERT(dashboard_bridge_publish(pub, json, strlen(json)) == 0,
+           "publish failed");
+    CloseArg recv_arg = { sub, 0 };
+    pthread_t recv_thr;
+    ASSERT(pthread_create(&recv_thr, NULL, recv_once_thread_fn,
+                          &recv_arg) == 0, "recv thread create failed");
+    for (int i = 0; i < 500 && !atomic_load(&c.entered); i++)
+        usleep(10000);
+    ASSERT(atomic_load(&c.entered), "callback never entered");
+
+    CloseArg close_arg = { sub, 0 };
+    pthread_t close_thr;
+    ASSERT(pthread_create(&close_thr, NULL, close_thread_fn,
+                          &close_arg) == 0, "close thread create failed");
+    usleep(400000);
+    ASSERT(!atomic_load(&close_arg.done),
+           "close returned while delivery callback still running");
+    atomic_store(&c.release_gate, 1);
+    pthread_join(close_thr, NULL);
+    pthread_join(recv_thr, NULL);
+    ASSERT(atomic_load(&close_arg.done), "close never completed");
+    ASSERT(atomic_load(&c.received) == 1,
+           "gated snapshot lost (received=%d)", atomic_load(&c.received));
+
     ipc_channel_close(pub);
     PASS();
 }
@@ -2209,6 +2431,9 @@ int main(void) {
     test_dashboard_bridge_multi_chunk();
     test_dashboard_bridge_epoch_binding();
     test_dashboard_bridge_reassembly_crosstalk();
+    test_dashboard_bridge_chunk_shape_seq();
+    test_dashboard_bridge_nested_recv_once();
+    test_dashboard_bridge_close_drains_delivery();
     test_ipc_get_epoch_closing();
 
     printf("\n═══ ipc_channel stale/freshness ═══\n");

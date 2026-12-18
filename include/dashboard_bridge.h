@@ -55,7 +55,10 @@ extern "C" {
  * afterwards would deliver a stale snapshot out of order (R10).
  * count>1 means the receiver must wait for all chunks of the same seq.
  *
- * Reassembly is bound to (epoch, seq, count): seq restarts
+ * Reassembly is bound to (epoch, seq, count, chunk shape):
+ * non-final chunks must be full-size, seq is monotonic per
+ * epoch (stale/regressed seq dropped, single-chunk supersedes
+ * all multi seq seen so far; R11). Seq restarts
  * at 1 for every publisher incarnation, so a chunk arriving under
  * a new epoch discards any partial reassembly from the previous
  * generation instead of splicing residual chunks with new ones
@@ -119,10 +122,15 @@ IpcChannel* dashboard_bridge_subscriber_open(DashboardJsonCallback callback,
 
 /**
  * Close the subscriber IPC channel and release all reassembly resources.
- * Stops the channel before freeing reassembly state, so no
- * in-flight delivery can touch freed memory. Must not be
- * called from inside the delivery callback (refused, channel
- * left running). At most 16 bridge subscribers may be open
+ * Stops the channel before freeing reassembly state; the
+ * channel drain covers pending and in-progress deliveries
+ * (R11), so no delivery can touch freed memory. Must not be
+ * called from inside any dashboard delivery callback --
+ * own or another subscriber's (refused, channels left
+ * running; mutual close from callbacks could deadlock).
+ * The callback itself runs outside the reassembly lock and
+ * may call ipc_channel_recv_once() on its own channel for
+ * nested delivery. At most 16 bridge subscribers may be open
  * concurrently; opening a 17th fails explicitly with NULL.
  * @param ch Subscriber channel from dashboard_bridge_subscriber_open()
  */

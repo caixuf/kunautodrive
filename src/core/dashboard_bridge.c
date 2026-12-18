@@ -13,12 +13,23 @@
  *   - Multi-chunk messages set seq to a monotonic counter, count>1,
  *     and idx from 0 to count-1. The receiver waits for all chunks of
  *     the same seq before delivering the reassembled JSON to the callback.
- *   - Reassembly is bound to (epoch, seq, count): a chunk from a
- *     new channel epoch, or same seq+epoch with a different count,
- *     never splices into the partial. A duplicate idx with
- *     identical content is idempotent; a duplicate idx with
- *     different content is crosstalk and discards the whole
- *     snapshot (never deliver OLD0+NEW1 splices).
+ *   - Reassembly is bound to (epoch, seq, count, chunk shape):
+ *     a chunk from a new channel epoch, or same seq+epoch with
+ *     a different count, never splices into the partial. A
+ *     duplicate idx with identical content is idempotent; a
+ *     duplicate idx with different content is crosstalk and
+ *     discards the whole snapshot (never deliver OLD0+NEW1
+ *     splices). Non-final chunks must be full
+ *     (DASHBOARD_CHUNK_DATA_SIZE bytes, no NUL): a short
+ *     non-final chunk is malformed and poisons its seq --
+ *     total length is computed from full chunks, so accepting
+ *     a short one would splice residual bytes of a previous
+ *     snapshot into the delivered JSON (R11).
+ *   - Seq is monotonic per epoch (R11): chunks at or below the
+ *     last delivered/superseded seq, or below the highest seq
+ *     seen, are stale and dropped, so an old snapshot can
+ *     never be delivered after a newer one. A single-chunk
+ *     snapshot supersedes every multi-chunk seq seen so far.
  */
 
 #include "dashboard_bridge.h"
@@ -35,15 +46,26 @@
 #include <pthread.h>
 #endif
 
-/* Reassembly state lock (R10): concurrent recv_once callers /
+/* Reassembly locks (R10/R11): concurrent recv_once callers /
  * recv thread + recv_once can deliver chunks on several
  * threads; BridgeSubState was lock-free, so concurrent
- * callbacks raced the mask/buffer. The lock is held across
- * the user callback to keep snapshot delivery serial and
- * ordered -- the callback must therefore not call
- * dashboard_bridge_subscriber_close() on its own channel
- * (detected via TLS below and refused, mirroring
- * ipc_channel_close-from-callback). */
+ * callbacks raced the mask/buffer.
+ *   - delivery_lock serializes whole chunk processing +
+ *     user callback, keeping snapshot delivery ordered.
+ *   - lock (state) guards the reassembly fields only and is
+ *     RELEASED before the user callback runs on a copied
+ *     snapshot (R11): holding it across the callback made a
+ *     nested ipc_channel_recv_once() from inside the callback
+ *     self-deadlock on POSIX (non-recursive mutex) while
+ *     Windows CRITICAL_SECTION recursed -- platform-divergent
+ *     semantics. A nested delivery for the same state skips
+ *     delivery_lock (TLS-detected; the outer frame holds it)
+ *     and delivers reentrantly, identically on both platforms.
+ *   - dashboard_bridge_subscriber_close() from inside ANY
+ *     dashboard delivery callback is refused (TLS, checked
+ *     before the registry is touched): closing another
+ *     subscriber from a callback could AB-BA deadlock against
+ *     that subscriber's callback closing this one (R11). */
 #if defined(_WIN32)
 typedef CRITICAL_SECTION BridgeLock;
 #define bridge_lock_init(l)    InitializeCriticalSection(l)
@@ -66,7 +88,8 @@ typedef struct {
     DashboardJsonCallback callback;
     void*                 user_data;
     IpcChannel*           ch;  /* for epoch reads in the callback */
-    BridgeLock            lock;  /* serializes reassembly (R10) */
+    BridgeLock            lock;  /* guards reassembly fields */
+    BridgeLock            delivery_lock;  /* serializes delivery */
 
     /* Reassembly buffer (heap, grows as needed) */
     char*    buf;
@@ -104,6 +127,16 @@ typedef struct {
      * buffer; identical is idempotent, different is
      * crosstalk and discards the whole snapshot. */
     size_t   chunk_lens[64];
+    /* Seq monotonicity per epoch (R11): highest multi-chunk
+     * seq accepted, and the delivered/superseded barrier.
+     * Chunks below the high-water mark, or at/below the
+     * barrier, are stale. Compared with int32 difference so
+     * uint32 seq wraparound stays forward. Reset on epoch
+     * change (seq restarts at 1 per incarnation). */
+    uint32_t seq_high_water;
+    int      seq_high_water_valid;
+    uint32_t seq_barrier;
+    int      seq_barrier_valid;
 } BridgeSubState;
 
 /* Thread currently inside on_raw_chunk for this state, for
@@ -175,6 +208,19 @@ int dashboard_bridge_publish(IpcChannel* ch, const char* json, size_t len) {
 
 /* ── Subscriber: IPC raw message → reassembly callback ── */
 
+static int bridge_seq_after(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) > 0;
+}
+
+/* Raise the delivered/superseded barrier to seq (never lower
+ * it): chunks at/below it are stale forever in this epoch. */
+static void bridge_raise_barrier(BridgeSubState* st, uint32_t seq) {
+    if (!st->seq_barrier_valid || bridge_seq_after(seq, st->seq_barrier)) {
+        st->seq_barrier = seq;
+        st->seq_barrier_valid = 1;
+    }
+}
+
 static void on_raw_chunk(const Message* msg, void* user_data) {
     if (!msg || msg->data_size < sizeof(DashboardChunk)) return;
 
@@ -182,9 +228,19 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
     const DashboardChunk* chunk = (const DashboardChunk*)message_bus_message_data(msg);
     if (!chunk) return;
 
+    /* Nested delivery for this same state (callback called
+     * ipc_channel_recv_once): the outer frame holds
+     * delivery_lock on this thread; taking it again would
+     * deadlock on POSIX and recurse on Windows (R11).
+     * Deliver reentrantly instead -- the state lock is free
+     * because the outer callback runs outside it. */
+    int nested = (tls_delivering_state == st);
+    if (!nested) bridge_lock(&st->delivery_lock);
+
+    char*  deliver_buf = NULL;
+    size_t deliver_len = 0;
+
     bridge_lock(&st->lock);
-    BridgeSubState* prev_delivering = tls_delivering_state;
-    tls_delivering_state = st;
 
     /* Epoch gate (R9/R10), before everything including the
      * single-chunk path: ipc_channel_get_epoch() inside this
@@ -192,11 +248,14 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
      * frame-read time under the channel state lock, so it is
      * this chunk's generation even if another thread has
      * since reconnected the channel. A change discards any
-     * partial reassembly from the previous incarnation. */
+     * partial reassembly from the previous incarnation and
+     * resets seq monotonicity (seq restarts per epoch). */
     uint64_t epoch = ipc_channel_get_epoch(st->ch);
     if (epoch != st->current_epoch) {
         st->current_epoch = epoch;
         bridge_reset_partial(st);
+        st->seq_high_water_valid = 0;
+        st->seq_barrier_valid = 0;
     }
 
     uint32_t seq   = chunk->seq;
@@ -213,28 +272,58 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
         payload_len = i;
     }
 
+    /* Header shape before anything else (R11): count/idx in
+     * range; single-chunk is exactly seq=0, idx=0, count=1
+     * with a non-empty payload (seq=999/count=1 or idx=5/
+     * count=1 previously delivered as a snapshot). */
+    if (count == 0 || count > 64 || idx >= count) goto out;
+    if (count == 1 && (seq != 0 || idx != 0 || payload_len == 0))
+        goto out;
+
     /* Single-chunk message: deliver immediately. It also
-     * discards any partial multi-chunk reassembly (R10): the
-     * partial is an older snapshot, and letting later chunks
-     * complete it would deliver stale JSON after this newer
-     * complete one. */
-    if (count == 1 && seq == 0) {
+     * discards any partial multi-chunk reassembly (R10) and
+     * supersedes every multi-chunk seq seen so far (R11):
+     * a delayed chunk of an older multi snapshot arriving
+     * after this newer complete one must not resurrect it. */
+    if (count == 1) {
+        if (st->seq_high_water_valid)
+            bridge_raise_barrier(st, st->seq_high_water);
         bridge_reset_partial(st);
-        if (st->callback) {
-            char* tmp = (char*)malloc(payload_len + 1);
-            if (tmp) {
-                memcpy(tmp, chunk->data, payload_len);
-                tmp[payload_len] = '\0';
-                st->callback(tmp, payload_len, st->user_data);
-                free(tmp);
-            }
+        deliver_buf = (char*)malloc(payload_len + 1);
+        if (deliver_buf) {
+            memcpy(deliver_buf, chunk->data, payload_len);
+            deliver_buf[payload_len] = '\0';
+            deliver_len = payload_len;
         }
         goto out;
     }
 
-    /* Validate chunk header BEFORE any allocation. */
-    if (count == 0 || count > 64 || idx >= count) goto out;
-    if (seq == 0) goto out;
+    if (seq == 0 || payload_len == 0) goto out;
+
+    /* Seq monotonicity (R11): at/below the delivered/
+     * superseded barrier, below the high-water mark, or a
+     * high-water seq whose partial is already gone
+     * (discarded/superseded) are all stale. Only the live
+     * partial's own seq may continue at the high-water. */
+    if (st->seq_barrier_valid && !bridge_seq_after(seq, st->seq_barrier))
+        goto out;
+    if (st->seq_high_water_valid) {
+        if (bridge_seq_after(st->seq_high_water, seq)) goto out;
+        if (seq == st->seq_high_water && seq != st->current_seq)
+            goto out;
+    }
+
+    /* Chunk shape (R11): every non-final chunk of a real
+     * snapshot is full. A short one is malformed/crosstalk;
+     * accepting it would splice residual bytes of a previous
+     * snapshot into the delivered JSON because total length
+     * assumes full chunks. Poison the seq so the snapshot
+     * can never complete from later chunks either. */
+    if (idx < (uint16_t)(count - 1) && payload_len != chunk_data_size) {
+        if (seq == st->current_seq) bridge_reset_partial(st);
+        bridge_raise_barrier(st, seq);
+        goto out;
+    }
 
     /* Same seq+epoch, different count: crosstalk (R9), and
      * checked BEFORE any reset (R10): an idx=0 chunk with a
@@ -251,16 +340,20 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
      * more (R10): the publisher never retries a seq, so a
      * duplicate goes through the duplicate check below --
      * identical is idempotent, different discards the whole
-     * snapshot as crosstalk. */
+     * snapshot as crosstalk. A newer seq supersedes an
+     * incomplete older partial (its chunks are stale now). */
     if (seq != st->current_seq) {
         bridge_reset_partial(st);
         st->current_seq     = seq;
         st->chunks_expected = (int)count;
+        st->seq_high_water  = seq;
+        st->seq_high_water_valid = 1;
         size_t needed = (size_t)count * chunk_data_size + 1;
         if (st->buf_cap < needed) {
             char* newbuf = (char*)realloc(st->buf, needed);
             if (!newbuf) {          /* OOM — skip snapshot */
                 bridge_reset_partial(st);
+                bridge_raise_barrier(st, seq);
                 goto out;
             }
             st->buf     = newbuf;
@@ -271,13 +364,15 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
     /* Duplicate idx (R10): identical content is idempotent;
      * different content under the same (epoch, seq, count,
      * idx) means two snapshots are being spliced -- discard
-     * the whole partial rather than deliver OLD+NEW. */
+     * the whole partial rather than deliver OLD+NEW, and
+     * poison the seq against resurrection (R11). */
     size_t offset = (size_t)idx * chunk_data_size;
     if (st->received_mask & (1ULL << idx)) {
         if (st->chunk_lens[idx] == payload_len &&
             memcmp(st->buf + offset, chunk->data, payload_len) == 0)
             goto out;               /* exact duplicate: keep */
         bridge_reset_partial(st);   /* crosstalk: drop all */
+        bridge_raise_barrier(st, seq);
         goto out;
     }
 
@@ -288,25 +383,35 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
     if (idx == (uint16_t)count - 1)
         st->last_chunk_len = payload_len;
 
-    /* Complete iff every expected chunk bit is set. */
+    /* Complete iff every expected chunk bit is set. Copy the
+     * snapshot out so the user callback runs outside the
+     * state lock (R11). */
     uint64_t expected_mask = (count == 64) ? ~0ULL : ((1ULL << count) - 1);
     if (st->received_mask == expected_mask) {
         size_t total_len = (size_t)(st->chunks_expected - 1) * chunk_data_size
                            + st->last_chunk_len;
-        if (total_len < st->buf_cap) {
-            st->buf[total_len] = '\0';
-        } else if (st->buf_cap > 0) {
-            st->buf[st->buf_cap - 1] = '\0';
+        deliver_buf = (char*)malloc(total_len + 1);
+        if (deliver_buf) {
+            memcpy(deliver_buf, st->buf, total_len);
+            deliver_buf[total_len] = '\0';
+            deliver_len = total_len;
         }
-        if (st->callback) {
-            st->callback(st->buf, total_len, st->user_data);
-        }
+        bridge_raise_barrier(st, seq);
         bridge_reset_partial(st);
     }
 
 out:
-    tls_delivering_state = prev_delivering;
     bridge_unlock(&st->lock);
+    if (deliver_buf) {
+        if (st->callback) {
+            BridgeSubState* prev_delivering = tls_delivering_state;
+            tls_delivering_state = st;
+            st->callback(deliver_buf, deliver_len, st->user_data);
+            tls_delivering_state = prev_delivering;
+        }
+        free(deliver_buf);
+    }
+    if (!nested) bridge_unlock(&st->delivery_lock);
 }
 
 /* Subscriber registry, lock-guarded (R10): concurrent
@@ -331,11 +436,13 @@ IpcChannel* dashboard_bridge_subscriber_open(DashboardJsonCallback callback,
     st->callback  = callback;
     st->user_data = user_data;
     bridge_lock_init(&st->lock);
+    bridge_lock_init(&st->delivery_lock);
 
     IpcChannel* ch = ipc_channel_open(DASHBOARD_BRIDGE_CHANNEL,
                                       IPC_ROLE_SUBSCRIBER,
                                       DASHBOARD_BRIDGE_QUEUE_DEPTH);
     if (!ch) {
+        bridge_lock_destroy(&st->delivery_lock);
         bridge_lock_destroy(&st->lock);
         free(st);
         return NULL;
@@ -344,6 +451,7 @@ IpcChannel* dashboard_bridge_subscriber_open(DashboardJsonCallback callback,
     st->ch = ch;
     if (ipc_channel_subscribe(ch, on_raw_chunk, st) != 0) {
         ipc_channel_close(ch);
+        bridge_lock_destroy(&st->delivery_lock);
         bridge_lock_destroy(&st->lock);
         free(st);
         return NULL;
@@ -356,6 +464,7 @@ IpcChannel* dashboard_bridge_subscriber_open(DashboardJsonCallback callback,
          * reassembly state on close. */
         sub_unlock();
         ipc_channel_close(ch);
+        bridge_lock_destroy(&st->delivery_lock);
         bridge_lock_destroy(&st->lock);
         free(st);
         return NULL;
@@ -370,6 +479,19 @@ IpcChannel* dashboard_bridge_subscriber_open(DashboardJsonCallback callback,
 
 void dashboard_bridge_subscriber_close(IpcChannel* ch) {
     if (!ch) return;
+    /* Close from inside ANY dashboard delivery callback is
+     * refused BEFORE the registry is touched (R11): closing
+     * own state would free it under on_raw_chunk's frame;
+     * closing another subscriber could AB-BA deadlock
+     * against that subscriber's callback closing this one.
+     * Checking first also removes the old remove-then-
+     * re-register race (registry filling in the window lost
+     * the state permanently). Channel(s) left running. */
+    if (tls_delivering_state != NULL) {
+        fprintf(stderr, "[dashboard_bridge] subscriber_close "
+                        "from delivery callback refused\n");
+        return;
+    }
     BridgeSubState* st = NULL;
     sub_lock();
     for (int i = 0; i < s_sub_count; i++) {
@@ -383,34 +505,19 @@ void dashboard_bridge_subscriber_close(IpcChannel* ch) {
     }
     sub_unlock();
 
-    /* Self-close from inside the delivery callback would
-     * free the state under on_raw_chunk's own frame: refuse
-     * and leave the channel running, mirroring
-     * ipc_channel_close-from-callback (R10). */
-    if (st && tls_delivering_state == st) {
-        fprintf(stderr, "[dashboard_bridge] subscriber_close "
-                        "from delivery callback refused\n");
-        sub_lock();
-        if (s_sub_count < 16) {
-            s_sub_channels[s_sub_count] = ch;
-            s_sub_states[s_sub_count]   = st;
-            s_sub_count++;
-        }
-        sub_unlock();
-        return;
-    }
-
-    /* Stop the channel FIRST (joins the recv thread, drains
-     * in-flight reads), then take the state lock to wait out
-     * any recv_once-thread callback still inside
-     * on_raw_chunk, and only then free (R10). The old order
-     * freed the reassembly state while the recv thread could
-     * still be delivering into it. */
+    /* Stop the channel FIRST: joins the recv thread and
+     * drains in-flight recv_once deliveries -- in_flight
+     * covers the callback batch since R11, including a
+     * frame read but not yet delivered, so no delivery can
+     * touch the state after this returns. Only then free. */
     ipc_channel_close(ch);
     if (st) {
+        bridge_lock(&st->delivery_lock);
         bridge_lock(&st->lock);
         bridge_unlock(&st->lock);
+        bridge_unlock(&st->delivery_lock);
         free(st->buf);
+        bridge_lock_destroy(&st->delivery_lock);
         bridge_lock_destroy(&st->lock);
         free(st);
     }

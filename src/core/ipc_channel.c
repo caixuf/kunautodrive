@@ -1141,10 +1141,15 @@ void ipc_channel_release(IpcChannel* ch) {
 
 void ipc_channel_close(IpcChannel* ch) {
     if (!ch) return;
-    /* Self-close from the recv callback would join itself. */
+    /* Self-close from a delivery callback would join itself
+     * (recv thread) or drain-wait on its own in-flight
+     * recv_once delivery (R11: in_flight now covers the
+     * callback batch, so close can never free callback
+     * user_data under a pending/in-progress delivery). */
     win_state_lock(ch);
-    bool self = ch->recv_state == IPC_RECV_RUNNING &&
-                ch->recv_thread_id == GetCurrentThreadId();
+    bool self = (ch->recv_state == IPC_RECV_RUNNING &&
+                 ch->recv_thread_id == GetCurrentThreadId()) ||
+                ipc_tls_delivery_channel == (const void*)ch;
     win_state_unlock(ch);
     if (self) {
         fprintf(stderr, "[ipc_channel] close from recv callback "
@@ -1324,8 +1329,9 @@ int ipc_channel_start(IpcChannel* ch) {
 void ipc_channel_stop(IpcChannel* ch) {
     if (!ch) return;
     win_state_lock(ch);
-    bool self = ch->recv_state == IPC_RECV_RUNNING &&
-                ch->recv_thread_id == GetCurrentThreadId();
+    bool self = (ch->recv_state == IPC_RECV_RUNNING &&
+                 ch->recv_thread_id == GetCurrentThreadId()) ||
+                ipc_tls_delivery_channel == (const void*)ch;
     win_state_unlock(ch);
     if (self) {
         fprintf(stderr, "[ipc_channel] stop from recv callback "
@@ -1348,15 +1354,22 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
         MessageCallback cbs[8]; void* datas[8];
         int n = 0;
         if (got) n = win_snapshot_callbacks(ch, cbs, datas);
-        win_exit_op(ch);
         if (got) {
+            /* In-flight covers the callback batch (R11): a
+             * concurrent close drains this delivery instead
+             * of returning while a read-but-not-yet-delivered
+             * frame is still heading into user_data that the
+             * closer may free. Self-close/stop from the
+             * callback is refused via the TLS stamp. */
             IpcDeliveryStamp prev =
                 ipc_delivery_stamp_push(ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 if (cbs[i]) cbs[i](&msg, datas[i]);
             ipc_delivery_stamp_pop(prev);
+            win_exit_op(ch);
             return ERR_OK;
         }
+        win_exit_op(ch);
         if (timeout_ms != 0 && win_now_us() >= deadline) return ERR_IO;
         if (!win_enter_op(ch)) return ERR_IO;
         win_wait_for_data(ch);
@@ -2382,7 +2395,8 @@ void ipc_channel_release(IpcChannel* ch) {
 
 void ipc_channel_close(IpcChannel* ch) {
     if (!ch) return;
-    if (ipc_is_recv_thread(ch)) {
+    if (ipc_is_recv_thread(ch) ||
+        ipc_tls_delivery_channel == (const void*)ch) {
         fprintf(stderr, "[ipc_channel] close from recv callback "
                         "refused (would self-join)\n");
         return;
@@ -2789,24 +2803,31 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
                            (uint64_t)timeout_ms * 1000ULL;
 
     for (;;) {
-        /* In-flight only around the read/wait slices, not the
-         * callback: close drains reads, never waits on user
-         * callback code, and a closing channel fails explicitly
-         * instead of blocking recv_once forever. */
+        /* In-flight covers the read AND the callback batch
+         * (R11): close drains a read-but-not-yet-delivered
+         * frame instead of returning while it is still
+         * heading into callback user_data the closer may
+         * free (dashboard_bridge subscriber_close). A hung
+         * callback therefore delays close, with the drain
+         * WARN cadence naming it -- same as the recv-thread
+         * path, where stop joins the thread. Self-close/
+         * stop from the callback is refused via the TLS
+         * delivery stamp, so this cannot self-deadlock. */
         if (!ipc_enter_op(ch)) return ERR_IO;
         uint64_t frame_epoch = 0;
         int got = try_read_one(ch, &msg, &frame_epoch) == 0;
         CbEntry cbs[IPC_MAX_CALLBACKS];
         int n = got ? ipc_snapshot_callbacks(ch, cbs) : 0;
-        ipc_exit_op(ch);
         if (got) {
             IpcDeliveryStamp prev =
                 ipc_delivery_stamp_push(ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 cbs[i].cb(&msg, cbs[i].user_data);
             ipc_delivery_stamp_pop(prev);
+            ipc_exit_op(ch);
             return 0;
         }
+        ipc_exit_op(ch);
         if (timeout_ms != 0 &&
             clock_now_monotonic_wall_us() >= deadline_us) return ERR_IO;
         if (!ipc_enter_op(ch)) return ERR_IO;
@@ -2905,7 +2926,8 @@ int ipc_channel_start(IpcChannel* ch) {
 
 void ipc_channel_stop(IpcChannel* ch) {
     if (!ch) return;
-    if (ipc_is_recv_thread(ch)) {
+    if (ipc_is_recv_thread(ch) ||
+        ipc_tls_delivery_channel == (const void*)ch) {
         fprintf(stderr, "[ipc_channel] stop from recv callback "
                         "refused (would self-join)\n");
         return;

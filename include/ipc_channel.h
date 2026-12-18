@@ -214,6 +214,11 @@ void ipc_channel_stop(IpcChannel* ch);
 
 /**
  * 阻塞读取一条消息并投递给所有回调（Subscriber 调用）
+ * 投递（含已读帧未进回调的 pending 投递）计入 in-flight：
+ * 并发 close 会等投递完成再解除映射/返回，回调 user_data
+ * 不会被 close 方提前释放（R11）；回调挂死会延迟 close，
+ * drain WARN 会点名。回调内 close/stop 本通道被拒绝
+ * （防自等待），回调内嵌套 recv_once 本通道允许。
  * @param timeout_ms  超时毫秒；0 = 永不超时
  * @return 0 收到消息，-1 超时或错误
  */
