@@ -173,7 +173,6 @@ add_custom_target(msg_codegen DEPENDS ${GEN_HEADERS})
 
 # =============================================================================
 # flowcoro — C++20 高性能协程库 (https://github.com/caixuf/flowcoro)
-# =============================================================================
 include(FetchContent)
 
 # 查找cjson库 — 优先使用系统版本，否则从源码构建
@@ -219,14 +218,18 @@ if(NOT CJSON_FOUND)
     set(CJSON_CFLAGS_OTHER "")
 endif()
 
-# =============================================================================
-# flowcoro — C++20 高性能协程库 (https://github.com/caixuf/flowcoro)
-# 查找顺序：
+
+# 查找顺序（与 modules/adas_nodes 插件子项目严格对齐，同一顺序同一集合，
+# 防主/插件静默选到不同 flowcoro 编出 ABI 偏斜的 .so）：
 #   0. -DKUN_FLOWCORO_SOURCE_DIR=<flowcoro 检出目录>（显式指定，写错直接报错）
-#   1. ../flowcoro  (与FlowEngine同级目录的本地仓库，无网络依赖)
-#   2. ${CMAKE_BINARY_DIR}/_deps/flowcoro-src（本构建目录的 FetchContent 缓存）
-#   3. third_party/flowcoro (vendored)
-#   4. FetchContent 从 GitHub 拉取（需要网络）
+#   1. ../flowcoro       (与本仓同级的本地仓库)
+#   2. ../flowcoro-main  (同级备用名；此前只有插件认它，主工程不认 = 偏斜源)
+#   3. ${CMAKE_BINARY_DIR}/_deps/flowcoro-src（本构建目录的 FetchContent 缓存；
+#      插件侧对应 ${FLOWENGINE_BUILD}/_deps/flowcoro-src，同一位置）
+#   4. third_party/flowcoro (vendored)
+#   5. FetchContent 从 GitHub 拉取锁定 rev（需要网络，见 KUN_FLOWCORO_PINNED_REV）
+# 选定后把真实路径写进 ${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt，插件
+# configure 时读它校验自己选的 include 来源一致，不一致 FATAL（见插件 CMake）。
 # =============================================================================
 # 关闭 flowcoro 自身的测试/示例/文档，只编译核心库
 set(FLOWCORO_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
@@ -239,32 +242,43 @@ if(WIN32)
     set(FLOWENGINE_COMPAT_WIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include/compat_win" CACHE PATH "" FORCE)
 endif()
 
+# 锁版本：2026-12-18 基线实际拉取的 main rev（ls-remote 核实与远端 main 一致）。
+# 不锁 GIT_TAG main —— 上游一推新提交，干净构建就静默换版，红绿不可复现。
+set(KUN_FLOWCORO_PINNED_REV "aaac885e673e01b6f21037a47930ef744668d26b")
+
 set(KUN_FLOWCORO_SOURCE_DIR "" CACHE PATH
-    "Explicit flowcoro source tree (must contain include/flowcoro/rt_executor.h); empty = auto-detect")
+    "Explicit flowcoro source tree (must contain include/flowcoro/rt_executor.h and CMakeLists.txt); empty = auto-detect")
 if(KUN_FLOWCORO_SOURCE_DIR)
     get_filename_component(KUN_FLOWCORO_SOURCE_DIR "${KUN_FLOWCORO_SOURCE_DIR}"
         ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-    if(NOT EXISTS "${KUN_FLOWCORO_SOURCE_DIR}/include/flowcoro/rt_executor.h")
+    if(NOT EXISTS "${KUN_FLOWCORO_SOURCE_DIR}/include/flowcoro/rt_executor.h"
+       OR NOT EXISTS "${KUN_FLOWCORO_SOURCE_DIR}/CMakeLists.txt")
         message(FATAL_ERROR
             "KUN_FLOWCORO_SOURCE_DIR='${KUN_FLOWCORO_SOURCE_DIR}' does not contain "
-            "include/flowcoro/rt_executor.h. Point it at a flowcoro checkout, or leave "
-            "it empty to auto-detect (../flowcoro, third_party/flowcoro, or FetchContent).")
+            "include/flowcoro/rt_executor.h + CMakeLists.txt. Point it at a flowcoro "
+            "checkout, or clear it to auto-detect: re-run with "
+            "-DKUN_FLOWCORO_SOURCE_DIR= (empty) or delete CMakeCache.txt in the "
+            "build dir (a stale cache entry keeps failing every reconfigure).")
     endif()
     set(_FLOWCORO_CANDIDATES "${KUN_FLOWCORO_SOURCE_DIR}")
+    set(_FLOWCORO_ORIGIN "explicit KUN_FLOWCORO_SOURCE_DIR")
 else()
-    # 候选路径：同级目录 > 本构建目录的 FetchContent 缓存 > third_party > FetchContent。
     # 缓存路径必须锚定 CMAKE_BINARY_DIR：写死源码树下 build/_deps 会让非 build 命名的
     # 构建目录寄生旧构建的依赖，且插件子项目在新构建目录里找不到 flowcoro 头文件。
     set(_FLOWCORO_CANDIDATES
         "${CMAKE_CURRENT_SOURCE_DIR}/../flowcoro"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../flowcoro-main"
         "${CMAKE_BINARY_DIR}/_deps/flowcoro-src"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flowcoro"
     )
+    set(_FLOWCORO_ORIGIN "auto-detect")
 endif()
 set(_FLOWCORO_FOUND_LOCAL FALSE)
 foreach(_cand IN LISTS _FLOWCORO_CANDIDATES)
-    if(EXISTS "${_cand}/include/flowcoro/rt_executor.h")
-        message(STATUS "Using local flowcoro from: ${_cand}")
+    # 头文件 + CMakeLists 双查：只有头文件的残缺目录（如半截 clone/vendor）
+    # 不能冒充完整检出，否则 add_subdirectory 阶段才爆更难懂的错。
+    if(EXISTS "${_cand}/include/flowcoro/rt_executor.h"
+       AND EXISTS "${_cand}/CMakeLists.txt")
         add_subdirectory("${_cand}" "${CMAKE_BINARY_DIR}/_deps/flowcoro-build")
         set(flowcoro_SOURCE_DIR "${_cand}")
         set(_FLOWCORO_FOUND_LOCAL TRUE)
@@ -273,24 +287,50 @@ foreach(_cand IN LISTS _FLOWCORO_CANDIDATES)
 endforeach()
 
 if(NOT _FLOWCORO_FOUND_LOCAL)
-    message(STATUS "Local flowcoro not found, fetching from GitHub...")
+    message(STATUS "Local flowcoro not found, fetching pinned rev ${KUN_FLOWCORO_PINNED_REV} from GitHub...")
     FetchContent_Declare(
         flowcoro
         GIT_REPOSITORY https://github.com/caixuf/flowcoro.git
-        GIT_TAG        main
+        GIT_TAG        ${KUN_FLOWCORO_PINNED_REV}
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(flowcoro)
+    set(_FLOWCORO_ORIGIN "FetchContent pinned rev")
 endif()
 
-if(NOT EXISTS "${flowcoro_SOURCE_DIR}/include/flowcoro/rt_executor.h")
+if(NOT EXISTS "${flowcoro_SOURCE_DIR}/include/flowcoro/rt_executor.h"
+   OR NOT EXISTS "${flowcoro_SOURCE_DIR}/CMakeLists.txt")
     message(FATAL_ERROR
-        "flowcoro headers not found under '${flowcoro_SOURCE_DIR}' (expected "
-        "include/flowcoro/rt_executor.h). Clone flowcoro next to this repo "
-        "(../flowcoro), vendor it at third_party/flowcoro, set "
+        "flowcoro source incomplete under '${flowcoro_SOURCE_DIR}' (expected "
+        "include/flowcoro/rt_executor.h + CMakeLists.txt). Clone flowcoro next "
+        "to this repo (../flowcoro), vendor it at third_party/flowcoro, set "
         "-DKUN_FLOWCORO_SOURCE_DIR=<flowcoro checkout>, or allow FetchContent "
-        "network access.")
+        "network access. If a stale cache points at a deleted tree, re-run "
+        "with -DKUN_FLOWCORO_SOURCE_DIR= (empty) or delete CMakeCache.txt.")
 endif()
+
+# 来源汇总 + 落盘给插件校验：同级检出顶替锁定 rev 时，路径与实际 git rev
+# 必须在 configure 日志里可见，偏斜不许静默。
+get_filename_component(_FLOWCORO_REAL "${flowcoro_SOURCE_DIR}" REALPATH)
+set(_FLOWCORO_REV "unknown (not a git checkout)")
+find_program(_KUN_GIT git)
+if(_KUN_GIT AND EXISTS "${_FLOWCORO_REAL}/.git")
+    execute_process(
+        COMMAND ${_KUN_GIT} -C "${_FLOWCORO_REAL}" rev-parse HEAD
+        OUTPUT_VARIABLE _FLOWCORO_REV OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    execute_process(
+        COMMAND ${_KUN_GIT} -C "${_FLOWCORO_REAL}" status --porcelain
+        OUTPUT_VARIABLE _FLOWCORO_DIRTY OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(_FLOWCORO_DIRTY)
+        string(APPEND _FLOWCORO_REV " (dirty working tree)")
+    endif()
+endif()
+message(STATUS "flowcoro source: ${_FLOWCORO_REAL} [${_FLOWCORO_ORIGIN}] rev=${_FLOWCORO_REV} pinned=${KUN_FLOWCORO_PINNED_REV}")
+file(WRITE "${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt" "${_FLOWCORO_REAL}\n")
+set(KUN_FLOWCORO_RESOLVED_SOURCE_DIR "${_FLOWCORO_REAL}" CACHE INTERNAL
+    "flowcoro source tree actually used by the main build" FORCE)
 
 # flowcoro >= 9a7d9ea 已修复 Windows 下的 0ms 字面量问题，无需再打补丁
 

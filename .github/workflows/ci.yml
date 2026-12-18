@@ -180,6 +180,17 @@ jobs:
       - name: Enforce libeigen3-dev in every CMake-configure job
         run: python3 ci/gates/ci_eigen_check.py
 
+  # ── build-deps negative gate (⑰ R2) ──────────────────────
+  # 构建依赖契约负例：flowcoro 无候选/显式写错/主插件来源偏斜、
+  # Lanelet2 显式 fetch 失败，都必须 configure 期明确失败，
+  # 不许静默空 include / 静默偏斜 / 静默降级。假根目录里跑，秒级。
+  build-deps-negative-gate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enforce configure-time failure on broken build deps
+        run: python3 ci/gates/build_deps_negative_check.py
+
   # ── behavior FSM gate (L3-P0) ──────────────────────────────
   # 模块职责铁律：「状态转移表缺行」此前只写在文档里、无门禁。本 gate 解析
   # behavior_planner_node.cpp 的 BEH_TRANSITIONS[]，断言无死状态 / 无死事件 /

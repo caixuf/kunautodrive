@@ -19,9 +19,16 @@ enable_testing()
 # modules/adas_nodes/ 从项目根向上三级: modules/adas_nodes -> modules -> root
 get_filename_component(FLOW_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 
-# 允许外部传入 build 目录（主项目 build）
+# 允许外部传入 build 目录（主项目 build）。不传时默认 ${FLOW_ROOT}/build ——
+# 保留默认是为不破坏 build.sh/CI 老路径，但必须 WARNING 明示：主构建目录
+# 不叫 build 时，这个默认值会静默指向旧构建，插件会链错版 libflowengine_core。
 if(NOT DEFINED FLOWENGINE_BUILD)
     set(FLOWENGINE_BUILD "${FLOW_ROOT}/build")
+    message(WARNING
+        "FLOWENGINE_BUILD not set — defaulting to ${FLOWENGINE_BUILD}. "
+        "If the main project was built in a differently named directory, "
+        "pass -DFLOWENGINE_BUILD=<main build dir> explicitly, otherwise "
+        "plugins link against whatever stale build happens to sit there.")
 else()
     # 确保 FLOWENGINE_BUILD 是绝对路径，避免相对路径被 CMake 解析为子项目源目录下的相对路径
     get_filename_component(FLOWENGINE_BUILD "${FLOWENGINE_BUILD}" ABSOLUTE BASE_DIR "${FLOW_ROOT}")
@@ -53,45 +60,107 @@ if(WIN32)
 endif()
 
 # ── 头文件目录 ────────────────────────────────────────────────
-# flowcoro 路径优先级：0. 显式 -DFLOWCORO_INCLUDE_DIR 1. 同级目录本地仓库
-# 2. third_party 3. 主构建目录的 FetchContent 缓存（FLOWENGINE_BUILD 指向处，
-# 与主构建目录叫什么名字无关）。找不到必须在 configure 期报错，绝不静默空
-# include 把问题推迟到编译期才爆头文件缺失。
+# flowcoro 查找顺序与主工程 CMakeLists 严格对齐（同一顺序同一集合）：
+#   0. -DKUN_FLOWCORO_SOURCE_DIR=<检出目录>（与主工程同名变量，取其 include/）
+#   0b. -DFLOWCORO_INCLUDE_DIR=<检出目录>/include（插件专属显式覆盖）
+#   1. ../flowcoro/include  2. ../flowcoro-main/include
+#   3. ${FLOWENGINE_BUILD}/_deps/flowcoro-src/include（主构建 FetchContent 缓存）
+#   4. third_party/flowcoro/include
+# 选定后与主构建落盘的 ${FLOWENGINE_BUILD}/kun_flowcoro_source.txt 校验：
+# 来源不一致 = 主/插件编了不同 flowcoro，ABI 偏斜风险，FATAL 不许静默。
+# 找不到也必须 configure 期报错，绝不静默空 include 推迟到编译期。
+set(KUN_FLOWCORO_SOURCE_DIR "" CACHE PATH
+    "Explicit flowcoro source tree (same variable as the main project); empty = auto-detect")
 set(FLOWCORO_INCLUDE_DIR "" CACHE PATH
     "Explicit flowcoro include dir (must contain flowcoro/rt_executor.h); empty = auto-detect")
-if(FLOWCORO_INCLUDE_DIR)
+set(_FLOWCORO_SELECTED_SRC "")
+set(_FLOWCORO_ORIGIN "")
+if(KUN_FLOWCORO_SOURCE_DIR)
+    get_filename_component(KUN_FLOWCORO_SOURCE_DIR "${KUN_FLOWCORO_SOURCE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    if(NOT EXISTS "${KUN_FLOWCORO_SOURCE_DIR}/include/flowcoro/rt_executor.h"
+       OR NOT EXISTS "${KUN_FLOWCORO_SOURCE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR
+            "KUN_FLOWCORO_SOURCE_DIR='${KUN_FLOWCORO_SOURCE_DIR}' does not contain "
+            "include/flowcoro/rt_executor.h + CMakeLists.txt. Point it at a flowcoro "
+            "checkout, or clear it to auto-detect: re-run with "
+            "-DKUN_FLOWCORO_SOURCE_DIR= (empty) or delete CMakeCache.txt in the "
+            "plugin build dir (a stale cache entry keeps failing every reconfigure).")
+    endif()
+    set(_FLOWCORO_SELECTED_SRC "${KUN_FLOWCORO_SOURCE_DIR}")
+    set(_FLOWCORO_ORIGIN "explicit KUN_FLOWCORO_SOURCE_DIR")
+elseif(FLOWCORO_INCLUDE_DIR)
     get_filename_component(FLOWCORO_INCLUDE_DIR "${FLOWCORO_INCLUDE_DIR}"
         ABSOLUTE BASE_DIR "${FLOW_ROOT}")
-    if(NOT EXISTS "${FLOWCORO_INCLUDE_DIR}/flowcoro/rt_executor.h")
+    get_filename_component(_FLOWCORO_SELECTED_SRC "${FLOWCORO_INCLUDE_DIR}" DIRECTORY)
+    if(NOT EXISTS "${FLOWCORO_INCLUDE_DIR}/flowcoro/rt_executor.h"
+       OR NOT EXISTS "${_FLOWCORO_SELECTED_SRC}/CMakeLists.txt")
         message(FATAL_ERROR
             "FLOWCORO_INCLUDE_DIR='${FLOWCORO_INCLUDE_DIR}' does not contain "
-            "flowcoro/rt_executor.h. Point it at a flowcoro checkout's include/ "
-            "directory, or leave it empty to auto-detect.")
+            "flowcoro/rt_executor.h with a CMakeLists.txt in its parent. Point it "
+            "at a flowcoro checkout's include/ directory, or clear it to "
+            "auto-detect: re-run with -DFLOWCORO_INCLUDE_DIR= (empty) or delete "
+            "CMakeCache.txt in the plugin build dir.")
     endif()
-    message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} (explicit)")
+    set(_FLOWCORO_ORIGIN "explicit FLOWCORO_INCLUDE_DIR")
 else()
-    set(_FLOWCORO_INCLUDE_CANDIDATES
-        "${FLOW_ROOT}/../flowcoro/include"
-        "${FLOW_ROOT}/../flowcoro-main/include"
-        "${FLOW_ROOT}/third_party/flowcoro/include"
-        "${FLOWENGINE_BUILD}/_deps/flowcoro-src/include"
+    set(_FLOWCORO_SRC_CANDIDATES
+        "${FLOW_ROOT}/../flowcoro"
+        "${FLOW_ROOT}/../flowcoro-main"
+        "${FLOWENGINE_BUILD}/_deps/flowcoro-src"
+        "${FLOW_ROOT}/third_party/flowcoro"
     )
-    foreach(_cand IN LISTS _FLOWCORO_INCLUDE_CANDIDATES)
-        if(EXISTS "${_cand}/flowcoro/rt_executor.h")
-            set(FLOWCORO_INCLUDE_DIR "${_cand}")
-            message(STATUS "flowcoro include: ${_cand}")
+    foreach(_cand IN LISTS _FLOWCORO_SRC_CANDIDATES)
+        if(EXISTS "${_cand}/include/flowcoro/rt_executor.h"
+           AND EXISTS "${_cand}/CMakeLists.txt")
+            set(_FLOWCORO_SELECTED_SRC "${_cand}")
+            set(_FLOWCORO_ORIGIN "auto-detect")
             break()
         endif()
     endforeach()
-    if(NOT FLOWCORO_INCLUDE_DIR)
-        string(REPLACE ";" "\n  " _FLOWCORO_TRIED "${_FLOWCORO_INCLUDE_CANDIDATES}")
+    if(NOT _FLOWCORO_SELECTED_SRC)
+        string(REPLACE ";" "\n  " _FLOWCORO_TRIED "${_FLOWCORO_SRC_CANDIDATES}")
         message(FATAL_ERROR
-            "flowcoro headers not found. Tried:\n  ${_FLOWCORO_TRIED}\n"
+            "flowcoro headers not found. Tried (each must contain "
+            "include/flowcoro/rt_executor.h + CMakeLists.txt):\n  ${_FLOWCORO_TRIED}\n"
             "Build the main project first and pass -DFLOWENGINE_BUILD=<main build dir> "
             "(flowcoro is fetched into <main build dir>/_deps/flowcoro-src), clone "
             "flowcoro next to this repo, or set "
-            "-DFLOWCORO_INCLUDE_DIR=<flowcoro checkout>/include.")
+            "-DKUN_FLOWCORO_SOURCE_DIR=<flowcoro checkout>. If a stale cache "
+            "points at a deleted tree, re-run with -DKUN_FLOWCORO_SOURCE_DIR= "
+            "-DFLOWCORO_INCLUDE_DIR= (empty) or delete CMakeCache.txt.")
     endif()
+endif()
+get_filename_component(_FLOWCORO_SELECTED_REAL "${_FLOWCORO_SELECTED_SRC}" REALPATH)
+set(FLOWCORO_INCLUDE_DIR "${_FLOWCORO_SELECTED_REAL}/include")
+
+# 主/插件来源一致性校验（偏斜 = 硬错误）：主构建 configure 时把实际用的
+# flowcoro 真实路径写进 kun_flowcoro_source.txt。老主构建没有这个文件时
+# 只能 WARNING 无法校验 —— 重新 configure 主构建即可生成。
+set(_KUN_MAIN_FLOWCORO_RECORD "${FLOWENGINE_BUILD}/kun_flowcoro_source.txt")
+if(EXISTS "${_KUN_MAIN_FLOWCORO_RECORD}")
+    file(STRINGS "${_KUN_MAIN_FLOWCORO_RECORD}" _KUN_MAIN_FLOWCORO_SRC LIMIT_COUNT 1)
+    get_filename_component(_KUN_MAIN_FLOWCORO_REAL "${_KUN_MAIN_FLOWCORO_SRC}" REALPATH)
+    if(NOT _FLOWCORO_SELECTED_REAL STREQUAL _KUN_MAIN_FLOWCORO_REAL)
+        message(FATAL_ERROR
+            "flowcoro source skew: plugins selected '${_FLOWCORO_SELECTED_REAL}' "
+            "[${_FLOWCORO_ORIGIN}] but the main build in '${FLOWENGINE_BUILD}' "
+            "used '${_KUN_MAIN_FLOWCORO_REAL}' (recorded in "
+            "kun_flowcoro_source.txt). Building plugins against a different "
+            "flowcoro than libflowengine_core risks silent ABI skew. Fix: pass "
+            "-DKUN_FLOWCORO_SOURCE_DIR=${_KUN_MAIN_FLOWCORO_REAL} to the plugin "
+            "configure, or reconfigure the main build with the flowcoro you "
+            "want both sides to use.")
+    endif()
+    message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} [${_FLOWCORO_ORIGIN}, matches main build]")
+else()
+    message(WARNING
+        "Cannot verify flowcoro source consistency: "
+        "${_KUN_MAIN_FLOWCORO_RECORD} not found (main build configured before "
+        "this check existed, or FLOWENGINE_BUILD points at the wrong dir). "
+        "Plugins selected '${_FLOWCORO_SELECTED_REAL}' [${_FLOWCORO_ORIGIN}]. "
+        "Re-run the main project configure to record its flowcoro source.")
+    message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} [${_FLOWCORO_ORIGIN}, unverified vs main build]")
 endif()
 
 include_directories(
