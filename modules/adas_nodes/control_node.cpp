@@ -24,6 +24,7 @@
 #include "topic_registry.h"
 #include "adas_msgs_gen.h"       /* ControlRaw_serialize, CONTROLRAW_TYPE_ID */
 #include "degrade_ladder.h"
+#include "safety_arbiter.h"  /* 降级限速单源解析（static inline） */
 #include "ltv_mpc.h"
 #include "coroutine_task.h"
 #include "logger.h"
@@ -123,6 +124,7 @@ struct ControlContext {
     double target_speed{0};
     int    has_target_speed{0};  /* trajectory 回调是否已设置 target_speed */
     volatile int mrm_active{0};  /* L3-P1：safety/mrm_request.active → 纵向目标 0（车道内停）*/
+    volatile int automation_stop{0}; /* TOR 接管/MRM/OFF：纵向目标 0，自动化真停 */
     double ego_x{0}, ego_y{0}, ego_z{0};
     double road_grade{0.0};
     double lane_d{0};          /* 从 trajectory 解析的横向偏移（Frenet d） */
@@ -654,7 +656,10 @@ protected:
                 g.prev_steer = fb_steer;
 
                 ControlRaw raw;
+                memset(&raw, 0, sizeof(raw));  /* 禁未初始化字段（垃圾 gear 曾可概率触发机动豁免） */
                 raw.seq      = g.cycle;
+                raw.gear     = GEAR_DRIVE;
+                raw.hazard   = true;
                 raw.throttle = 0.0f;
                 raw.brake    = 0.25f;  /* 温和减速，防止无人加速撞前车 */
                 raw.steering = (float)fb_steer;
@@ -843,7 +848,9 @@ protected:
             /* L3-P1 MRM（safety/mrm_request）：tor_manager 请求最小风险停车 →
              * 纵向目标强制 0，**保留横向跟随**（沿轨迹车道内减速停车）。
              * 与 degrade_ladder 正交（不碰其单调升级/自动清除语义）。 */
-            if (g.mrm_active) {
+            if (g.mrm_active || g.automation_stop) {
+                /* MRM / TOR 接管 / MRM 完成 OFF：纵向目标强制 0。
+                 * 接管后自动化不再给油，OFF 后不自动起步（safety 出口同口径锁存）。 */
                 acc_target = 0.0;
                 g.integral = 0;
             }
@@ -865,9 +872,13 @@ protected:
              * 导致碰撞后 safety_control 设 L2 → 车卡在 0 永不解锁
              * （2026-08-03 事故链：冷启动碰撞 → L2 → 永久 MRM）。 */
             {
-                DegradeState* ds = degrade_global_state();
+                /* 降级单源：只读 ③ degrade_layer_action，不再裸读全局字段
+                 * （旧双消费路径与 safety 出口分叉，L1 限速两边都不落地）。 */
+                const DegradeAction degrade_action = degrade_layer_action();
+                const double degrade_limit = safety_degrade_speed_limit(
+                    degrade_action.degrade_level, degrade_action.speed_limit);
                 bool stalled = (fabs(g.current_speed) < 0.5);
-                if (ds->degrade_level >= DEGRADE_L3) {
+                if (degrade_action.degrade_level >= DEGRADE_L3) {
                     g.target_speed = 0.0;
                     acc_target = 0.0;
                     g.integral = 0;
@@ -884,9 +895,8 @@ protected:
                     } else {
                         g.mrm_stall_us = 0;
                     }
-                } else if (ds->degrade_level >= DEGRADE_L2) {
-                    double lim = ds->l1_speed_limit > 0.0 ? ds->l1_speed_limit : 3.0;
-                    if (acc_target > lim) acc_target = lim;   /* 爬行，不停车 */
+                } else if (degrade_action.degrade_level >= DEGRADE_L2) {
+                    if (acc_target > degrade_limit) acc_target = degrade_limit;   /* 爬行，不停车 */
                     /* L2 自动恢复：停稳 3s 后清降级。与 L3 同理——
                      * 碰撞后 safety_control 设 L2，车已停但降级永不解锁。 */
                     if (stalled) {
@@ -902,6 +912,11 @@ protected:
                     } else {
                         g.mrm_stall_us = 0;
                     }
+                } else if (degrade_action.degrade_level >= DEGRADE_L1) {
+                    /* L1 限速落地：action.speed_limit 为 0 哨兵时由
+                     * safety_degrade_speed_limit 兜底，禁止降级不限速。 */
+                    if (acc_target > degrade_limit) acc_target = degrade_limit;
+                    g.mrm_stall_us = 0;
                 } else {
                     g.mrm_stall_us = 0;
                 }
@@ -1212,10 +1227,7 @@ protected:
 
             /* §11.2 降级阶梯（MRM 目标已在前置块处理，此处仅标记模式） */
             {
-                DegradeState* ds = degrade_global_state();
-                if (ds->degrade_level >= DEGRADE_L2) {
-                    /* 机动期必须保留 +MANEUVER 标签，否则 safety 认不出机动 →
-                     * 近场 TTC 全刹 → 再设 L2 → MRM 自锁环（2026-08-03）。 */
+                if (degrade_layer_action().degrade_level >= DEGRADE_L2) {
                     mode = g.maneuver_mode ? "MRM+MANEUVER" : "MRM";
                 }
                 /* L1: 禁变道——planning 的 overtake_state 会被忽略，control 只巡航 */
@@ -1323,7 +1335,19 @@ protected:
             }
 
             /* ── 发布控制指令 (二进制序列化 ControlRaw) ── */
+            /* 出口有限守卫：NaN 毒化锁存（integral/prev_steer 等）时
+             * 不把非有限指令发给 safety，收敛为紧急刹并清积分。 */
+            if (!isfinite(throttle) || !isfinite(brake) || !isfinite(steer) ||
+                !isfinite(g.current_speed) || !isfinite(acc_target)) {
+                throttle = 0.0;
+                brake = 1.0;
+                steer = 0.0;
+                g.integral = 0;
+                g.prev_steer = 0.0;
+                mode = "NONFINITE+SAFE";
+            }
             ControlRaw raw;
+            memset(&raw, 0, sizeof(raw));
             raw.seq      = g.cycle;
             raw.throttle = (float)throttle;
             raw.brake    = (float)brake;
@@ -1337,10 +1361,9 @@ protected:
             raw.gear     = g.gear;
             raw.confidence = 1.0f;   /* 规则主干：自评满置信 */
             memset(raw.mode, 0, sizeof(raw.mode));
-            /* 机动期（掉头/倒车）打 MANEUVER 标签：safety_control 据此放行
-             * 满舵/豁免巡航级 TTC（Phase 1 直行减速段 steer 还小、挡位还是 D，
-             * safety 无法从 steer/gear 推断机动 → 施工区被当前车全刹 →
-             * v=0 掉头死锁）。mode 是 control→safety 的唯一带外信号通道。 */
+            /* MANEUVER 标签仅作可观测标记，不再是 safety 豁免授权：
+             * 豁免改由 safety 独立订阅 planning 轨迹分类判定，
+             * 被审查指令不得自授豁免。 */
             snprintf(raw.mode, sizeof(raw.mode) - 1, "%s%s",
                      mode,
                      (g.maneuver_mode && strcmp(mode, "MANEUVER") != 0) ? "+MANEUVER" : "");
@@ -1470,6 +1493,12 @@ static void on_mrm_request(const Message* msg, void* user_data) {
     if (!root) return;
     cJSON* a = cJSON_GetObjectItemCaseSensitive(root, "active");
     if (cJSON_IsBool(a)) g.mrm_active = cJSON_IsTrue(a) ? 1 : 0;
+    cJSON* stop = cJSON_GetObjectItemCaseSensitive(root, "automation_stop");
+    if (cJSON_IsBool(stop)) {
+        g.automation_stop = cJSON_IsTrue(stop) ? 1 : 0;
+    } else {
+        g.automation_stop = g.mrm_active;  /* 旧版 tor 兜底 */
+    }
     cJSON_Delete(root);
 }
 

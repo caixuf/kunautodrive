@@ -34,6 +34,52 @@ typedef struct {
 #define SAFETY_ARBITER_MODEL_THROTTLE_CAP  0.85
 /** 模型命令自评置信度低于该值 → 回退规则主干（"逐步接管"的置信度门）。 */
 #define SAFETY_ARBITER_MODEL_CONF_MIN      0.50
+/** 规则主干陈旧阈值（us）：距上次 rule cmd >= 该值时模型指令不得裸奔，
+ *  出口直接紧急刹（fail-closed）。control 标称 40Hz（25ms），100ms=连丢 4 拍。 */
+#define SAFETY_RULE_STALE_US               100000ULL
+/** L1 降级限速默认值（m/s）：③ degrade_layer_action 在 L1 时 speed_limit
+ *  可能为 0（"不限"哨兵与未写字段同形），⑭ 消费侧以此兜底，禁止 L1 不限速。 */
+#define SAFETY_L1_SPEED_LIMIT_MPS          8.0
+/** L2 爬行限速默认值（m/s），与 degrade_ladder 的 3.0 口径一致。 */
+#define SAFETY_L2_SPEED_LIMIT_MPS          3.0
+
+/** 命令全部数值字段有限（throttle/brake/steer）。NULL → 0。 */
+int safety_cmd_is_finite(const SafetyArbiterCmd* cmd);
+
+/** 紧急刹命令：throttle=0、brake=1、steer=0、双闪开。fail-closed 出口统一形态。 */
+SafetyArbiterCmd safety_emergency_stop_cmd(int gear);
+
+/**
+ * 规则主干是否陈旧：从未收到（last_rule_us==0）或 now-last >= SAFETY_RULE_STALE_US。
+ * now < last（时钟回拨/时基误接）同样判陈旧——不可判定即 fail-closed。
+ */
+int safety_rule_is_stale(unsigned long long now_us, unsigned long long last_rule_us);
+
+/**
+ * 降级限速单源解析：输入 ③ degrade_layer_action 的 (level, speed_limit)，
+ * 输出 ⑭ 实际执行的速度上限（m/s）；-1 = 不限（仅 L0）。
+ * L1 时 action 给 0/非有限 → SAFETY_L1_SPEED_LIMIT_MPS 兜底，禁止"降级不限速"；
+ * L2 同理兜底爬行速；L3 → 0。未知等级按 L3 处理（fail-closed）。
+ */
+/* static inline：control_node 与 safety_control 两个 .so 共用同一份解析，
+ * 不依赖链接关系（safety_arbiter.c 只编进 safety_control 与单测）。 */
+static inline double safety_degrade_speed_limit(int degrade_level,
+                                                double action_speed_limit) {
+    switch (degrade_level) {
+    case 0:
+        return -1.0;
+    case 1:
+        return (action_speed_limit > 0.0 && action_speed_limit < 1e9)
+                   ? action_speed_limit
+                   : SAFETY_L1_SPEED_LIMIT_MPS;
+    case 2:
+        return (action_speed_limit > 0.0 && action_speed_limit < 1e9)
+                   ? action_speed_limit
+                   : SAFETY_L2_SPEED_LIMIT_MPS;
+    default:
+        return 0.0; /* L3 与未知等级：停 */
+    }
+}
 
 /**
  * 仲裁规则主干与模型命令。
@@ -44,7 +90,8 @@ typedef struct {
  *            否则 throttle = min(model.throttle, max(rule.throttle, 0.85))、brake 采纳模型
  *   4) 灯光/档位：转向灯规则优先、双闪取或、档位透传规则
  *
- * @param rule_cmd         规则主干命令（NULL → 返回全零、无干预）
+ * @param rule_cmd         规则主干命令（NULL 或任一字段非有限 → 紧急刹、标记干预；
+ *                         模型任一字段非有限 → 整帧拒绝回退规则、标记干预）
  * @param model_cmd        模型命令（NULL 视为无新鲜模型）
  * @param has_fresh_model  模型是否新鲜
  * @param is_degraded      系统是否降级

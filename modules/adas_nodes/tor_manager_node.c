@@ -191,11 +191,23 @@ static void on_safety_evidence(const Message* msg, void* ud) {
 
 /* ───────────────────────── 发布 ───────────────────────── */
 static void publish_mrm(void) {
-    int active = (statem_current(&g.sm) == TOR_ST_MRM);
+    int st = statem_current(&g.sm);
+    int active = (st == TOR_ST_MRM);
+    /* 自动化停驶信号（control/safety 双消费，唯一权威在此）：
+     * DRIVER_TAKEOVER → 自动化释放；MRM → 制动下限；
+     * MRM 完成 OFF（activated 后）→ 全刹锁存不自动起步，
+     * 直到 RESET 回 ACTIVE。旧实现只发 active，接管/OFF 后
+     * control 照常自动驾驶。启动前 OFF（未 activated）不锁存。 */
+    int takeover = (st == TOR_ST_DRIVER_TAKEOVER);
+    int automation_stop = takeover || active ||
+                          (st == TOR_ST_OFF && g.activated);
     cJSON* root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "active", active);
+    cJSON_AddBoolToObject(root, "automation_stop", automation_stop);
+    cJSON_AddBoolToObject(root, "takeover", takeover);
+    cJSON_AddStringToObject(root, "state", tor_state_name(st));
     cJSON_AddNumberToObject(root, "target_speed", 0.0);
-    cJSON_AddBoolToObject(root, "hold", active);
+    cJSON_AddBoolToObject(root, "hold", automation_stop);
     cJSON_AddStringToObject(root, "reason", active ? (g.odd_reason[0] ? g.odd_reason : "system_fault") : "");
     char* s = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);

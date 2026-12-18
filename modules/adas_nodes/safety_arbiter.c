@@ -10,6 +10,26 @@
 #include <math.h>
 #include <string.h>
 
+int safety_cmd_is_finite(const SafetyArbiterCmd* cmd) {
+    return cmd && isfinite(cmd->throttle) && isfinite(cmd->brake) &&
+           isfinite(cmd->steer);
+}
+
+SafetyArbiterCmd safety_emergency_stop_cmd(int gear) {
+    SafetyArbiterCmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.brake = 1.0;
+    cmd.hazard = 1;
+    cmd.gear = gear;
+    return cmd;
+}
+
+int safety_rule_is_stale(unsigned long long now_us,
+                         unsigned long long last_rule_us) {
+    if (last_rule_us == 0 || now_us < last_rule_us) return 1;
+    return (now_us - last_rule_us) >= SAFETY_RULE_STALE_US;
+}
+
 SafetyArbiterCmd safety_arbiter_apply_ex(const SafetyArbiterCmd* rule_cmd,
                                          const SafetyArbiterCmd* model_cmd,
                                          int has_fresh_model,
@@ -17,11 +37,19 @@ SafetyArbiterCmd safety_arbiter_apply_ex(const SafetyArbiterCmd* rule_cmd,
                                          double model_conf,
                                          double conf_min,
                                          int* out_intervened) {
-    SafetyArbiterCmd zero;
-    memset(&zero, 0, sizeof(zero));
-    if (!rule_cmd) {
-        if (out_intervened) *out_intervened = 0;
-        return zero;
+    /* 入口有限性门（fail-closed）：规则主干本身不可信（NULL/NaN/Inf）时
+     * 没有可回退的基线，出口只能紧急刹——旧行为返回全零=不刹车滑行，
+     * 且 clamp 会把 NaN 洗成满左打/油门 0.85。 */
+    if (!safety_cmd_is_finite(rule_cmd)) {
+        if (out_intervened) *out_intervened = 1;
+        return safety_emergency_stop_cmd(rule_cmd ? rule_cmd->gear : 0);
+    }
+    /* 模型整帧有限性：任一字段 NaN/Inf 整帧拒绝回退规则。
+     * 旧行为 steer NaN 时 delta 比较恒假→采纳 NaN，throttle NaN 时
+     * fmin(NaN, cap)=cap→油门 0.85，均在此封死。 */
+    if (has_fresh_model && model_cmd && !safety_cmd_is_finite(model_cmd)) {
+        if (out_intervened) *out_intervened = 1;
+        return *rule_cmd;
     }
     if (!has_fresh_model || is_degraded || !model_cmd) {
         if (out_intervened) *out_intervened = 0;

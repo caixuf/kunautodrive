@@ -112,15 +112,24 @@ struct SafetyContext {
     VehicleState latest_state;
     bool has_state{false};
     std::atomic<bool> mrm_active{false};  /* L3-P1：safety/mrm_request.active → 制动下限+双闪 */
+    /* TOR/MRM 自动化停驶（safety/mrm_request.automation_stop）：
+     * 0=自动化正常，1=驾驶员接管（自动化释放油门/转向），
+     * 2=MRM 执行中（制动下限），3=MRM 完成 OFF 保持（全刹锁存，
+     * 直到 TOR RESET 回 ACTIVE 才解除——OFF 态不许自动驾驶）。 */
+    std::atomic<int> automation_stop{0};
+    /* 机动豁免的独立证据：planning/trajectory 分类（倒车点/大曲率，
+     * 与 control 机动分类器同口径）+ 新鲜度。被审查指令自身声明的
+     * steer/mode/gear 不再能自授豁免。 */
+    std::atomic<bool> traj_maneuver{false};
+    std::atomic<uint64_t> traj_maneuver_us{0};
 };
 
 SafetyContext g;
 
 double clamp(double value, double lo, double hi) {
-    /* IEEE-754 下 NaN < x 恒为 false，未加防护时 clamp(NaN, 0.0, max_brake) 会
-     * 返回 0.0（不刹车），clamp(NaN, -steer_limit, steer_limit) 会返回 -steer_limit
-     * （一侧打死）。NaN/Inf 输入直接返回 lo（"不刹车/不转向"安全侧）；brake 的
-     * 安全侧在 publish_cmd 里再做一次显式 isfinite 紧急刹车兜底。 */
+    /* 入口有限性门（parse_control_cmd 整帧拒绝 + apply_safety 前置守卫）
+     * 已保证进到这里的数值有限；此处非有限返回 lo 只是纵深防御，
+     * 不再是 NaN 的主处理路径（旧实现靠它把 NaN 洗成满左打/不刹车）。 */
     if (!std::isfinite(value)) return lo;
     return std::max(lo, std::min(value, hi));
 }
@@ -140,7 +149,11 @@ std::string scan_mode(const char* text) {
     return "RAW";
 }
 
-ControlCmd parse_control_cmd(const Message& msg) {
+/* 入口有限性校验（fail-closed）：任一数值字段 NaN/Inf、文本帧缺
+ * throttle/brake/steer 任一字段、档位/转向灯越界 → 整帧拒绝（返回 false），
+ * 调用方不得更新仲裁基线、不得刷新超时看门狗。旧实现解析失败产出默认
+ * 零指令且刷新计时，畸形流量能喂狗；NaN 则被 clamp 洗成满左打。 */
+bool parse_control_cmd(const Message& msg, ControlCmd* out) {
     ControlCmd cmd;
 
     /* Try binary deserialization first (serializer path) */
@@ -158,30 +171,50 @@ ControlCmd parse_control_cmd(const Message& msg) {
             cmd.turn_signal = (int)raw.turn_signal;
             cmd.hazard      = raw.hazard;
             cmd.gear        = (int)raw.gear;
-            return cmd;
+            if (!std::isfinite(cmd.throttle) || !std::isfinite(cmd.brake) ||
+                !std::isfinite(cmd.steer) || !std::isfinite(cmd.speed) ||
+                !std::isfinite(cmd.target) || !std::isfinite(cmd.error) ||
+                !std::isfinite(cmd.confidence) ||
+                cmd.turn_signal < 0 || cmd.turn_signal > 2 ||
+                cmd.gear < -2 || cmd.gear > 3) {
+                return false;
+            }
+            *out = cmd;
+            return true;
         }
     }
 
-    /* Fallback: text format parsing */
-    const char* text = reinterpret_cast<const char*>(msg.data);
-    if (!text) return cmd;
-    scan_double(text, "throttle=", &cmd.throttle);
-    scan_double(text, "brake=", &cmd.brake);
-    scan_double(text, "steer=", &cmd.steer);
-    scan_double(text, "speed=", &cmd.speed);
-    scan_double(text, "target=", &cmd.target);
-    scan_double(text, "error=", &cmd.error);
+    /* Fallback: text format parsing（有界拷贝，msg.data 不保证 NUL 结尾） */
+    if (msg.data_size == 0) return false;
+    std::string text(reinterpret_cast<const char*>(msg.data),
+                     std::min<size_t>(msg.data_size, 1024));
+    if (!scan_double(text.c_str(), "throttle=", &cmd.throttle) ||
+        !scan_double(text.c_str(), "brake=", &cmd.brake) ||
+        !scan_double(text.c_str(), "steer=", &cmd.steer)) {
+        return false;
+    }
+    scan_double(text.c_str(), "speed=", &cmd.speed);
+    scan_double(text.c_str(), "target=", &cmd.target);
+    scan_double(text.c_str(), "error=", &cmd.error);
     double conf = 1.0;
-    if (scan_double(text, "confidence=", &conf)) cmd.confidence = (float)conf;
-    cmd.mode = scan_mode(text);
-    /* 灯光指令：turn_signal 和 hazard 从 text 解析 */
+    if (scan_double(text.c_str(), "confidence=", &conf)) cmd.confidence = conf;
+    cmd.mode = scan_mode(text.c_str());
     {
         double ts = 0, hz = 0, gv = 0;
-        if (scan_double(text, "turn_signal=", &ts)) cmd.turn_signal = (int)ts;
-        if (scan_double(text, "hazard=", &hz))     cmd.hazard = (hz != 0.0);
-        if (scan_double(text, "gear=", &gv))       cmd.gear = (int)gv;
+        if (scan_double(text.c_str(), "turn_signal=", &ts)) cmd.turn_signal = (int)ts;
+        if (scan_double(text.c_str(), "hazard=", &hz))     cmd.hazard = (hz != 0.0);
+        if (scan_double(text.c_str(), "gear=", &gv))       cmd.gear = (int)gv;
     }
-    return cmd;
+    if (!std::isfinite(cmd.throttle) || !std::isfinite(cmd.brake) ||
+        !std::isfinite(cmd.steer) || !std::isfinite(cmd.speed) ||
+        !std::isfinite(cmd.target) || !std::isfinite(cmd.error) ||
+        !std::isfinite(cmd.confidence) ||
+        cmd.turn_signal < 0 || cmd.turn_signal > 2 ||
+        cmd.gear < -2 || cmd.gear > 3) {
+        return false;
+    }
+    *out = cmd;
+    return true;
 }
 
 void on_fusion(const Message* msg, void*) {
@@ -205,14 +238,64 @@ void on_fusion(const Message* msg, void*) {
     cJSON_Delete(root);
 }
 
-/* L3-P1：tor_manager 的最小风险停车请求（active=true → 制动下限 + 双闪）。 */
+/* L3-P1：tor_manager 的最小风险停车请求（active=true → 制动下限 + 双闪）。
+ * automation_stop/takeover/state：TOR 接管与 MRM 完成后自动化真停的
+ * 唯一信号源（tor_manager 发布）。旧版 tor 只发 active 时按 active 兜底。 */
 void on_mrm_request(const Message* msg, void*) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
     cJSON* a = cJSON_GetObjectItemCaseSensitive(root, "active");
-    if (cJSON_IsBool(a)) g.mrm_active.store(cJSON_IsTrue(a));
+    bool active = cJSON_IsBool(a) && cJSON_IsTrue(a);
+    if (cJSON_IsBool(a)) g.mrm_active.store(active);
+    cJSON* stop = cJSON_GetObjectItemCaseSensitive(root, "automation_stop");
+    if (cJSON_IsBool(stop)) {
+        if (!cJSON_IsTrue(stop)) {
+            g.automation_stop.store(0);
+        } else {
+            cJSON* tk = cJSON_GetObjectItemCaseSensitive(root, "takeover");
+            cJSON* st = cJSON_GetObjectItemCaseSensitive(root, "state");
+            if (cJSON_IsBool(tk) && cJSON_IsTrue(tk)) {
+                g.automation_stop.store(1);
+            } else if (cJSON_IsString(st) && std::strcmp(st->valuestring, "OFF") == 0) {
+                g.automation_stop.store(3);
+            } else {
+                g.automation_stop.store(2);
+            }
+        }
+    } else {
+        g.automation_stop.store(active ? 2 : 0);
+    }
     cJSON_Delete(root);
+}
+
+/* 机动豁免独立证据：planning 轨迹分类与 control 机动分类器同口径
+ * （任一点 v<-0.05 或 max|kappa|>0.12）。轨迹无效/含非有限点 → 无证据。
+ * 证据只由 planning 通道产生，被审查的 control/model 指令无权自授。 */
+void on_trajectory_evidence(const Message* msg, void*) {
+    if (!msg || msg->data_size == 0) return;
+    Trajectory traj;
+    std::memset(&traj, 0, sizeof(traj));
+    if (Trajectory_deserialize(&traj,
+            (const uint8_t*)message_bus_message_data(msg), msg->data_size) != 0 ||
+        !traj.valid || traj.point_count == 0 || traj.point_count > 64) {
+        g.traj_maneuver.store(false);
+        return;
+    }
+    bool has_reverse = false;
+    double max_kappa = 0.0;
+    for (uint32_t i = 0; i < traj.point_count; i++) {
+        double k = std::fabs((double)traj.points[i].kappa);
+        double v = (double)traj.points[i].v;
+        if (!std::isfinite(k) || !std::isfinite(v)) {
+            g.traj_maneuver.store(false);
+            return;
+        }
+        if (k > max_kappa) max_kappa = k;
+        if (v < -0.05) has_reverse = true;
+    }
+    g.traj_maneuver.store(has_reverse || max_kappa > 0.12);
+    g.traj_maneuver_us.store(clock_now_us());
 }
 
 void on_perception_obstacles(const Message* msg, void*) {
@@ -543,16 +626,48 @@ protected:
             if (cmd_bridge.try_take_any(&topic, &msg)) {
                 uint64_t now_us = clock_now_us();
                 bool is_rule = (topic == "control/raw_cmd");
+                ControlCmd parsed;
+                if (!parse_control_cmd(msg, &parsed)) {
+                    /* 整帧拒绝：不更新仲裁基线、不刷新看门狗。
+                     * rule 帧不可信 → 无可回退基线，出口紧急刹；
+                     * model 帧不可信 → 丢弃模型，规则新鲜时等规则拍仲裁，
+                     * 规则陈旧时同样紧急刹（模型不得裸奔）。 */
+                    LOG_ERROR("safety_control",
+                              "invalid %s frame rejected (non-finite/malformed)",
+                              is_rule ? "rule" : "model");
+                    health_record_error("safety_control", "invalid control frame");
+                    if (!is_rule) arbiter.last_model_cmd_us = 0;
+                    if (is_rule || safety_rule_is_stale(now_us, arbiter.last_rule_cmd_us)) {
+                        ControlCmd emergency;
+                        emergency.brake = 1.0;
+                        emergency.hazard = true;
+                        emergency.mode = "INVALID_CMD+SAFE";
+                        publish_cmd(emergency, true);
+                    }
+                    continue;
+                }
                 if (is_rule) {
-                    arbiter.last_rule_cmd = parse_control_cmd(msg);
+                    arbiter.last_rule_cmd = parsed;
                     arbiter.last_rule_cmd_us = now_us;
                 } else {
-                    arbiter.last_model_cmd = parse_control_cmd(msg);
+                    arbiter.last_model_cmd = parsed;
                     arbiter.last_model_cmd_us = now_us;
-                    /* 若规则主拍仍在活跃期 (100ms 内有 rule cmd)，则由规则主拍统一仲裁，避免双倍频率重发 */
-                    if (now_us - arbiter.last_rule_cmd_us < 100000ULL) {
+                    /* 模型指令无条件走仲裁，永不裸奔：
+                     * 规则新鲜（<100ms）→ 由规则主拍统一仲裁，避免双倍频率重发；
+                     * 规则陈旧 >=100ms（含从未到达，如 cortex 无 control 配置）
+                     * → 出口紧急刹，不刷新看门狗，2s 超时仍会升 L3。 */
+                    if (!safety_rule_is_stale(now_us, arbiter.last_rule_cmd_us)) {
                         continue;
                     }
+                    LOG_ERROR("safety_control",
+                              "rule cmd stale >=100ms with model cmd present: emergency brake");
+                    health_record_error("safety_control", "rule cmd stale");
+                    ControlCmd emergency;
+                    emergency.brake = 1.0;
+                    emergency.hazard = true;
+                    emergency.mode = "RULE_STALE+SAFE";
+                    publish_cmd(emergency, true);
+                    continue;
                 }
 
                 if (safety_fault_injection_drop_raw_command(&fault_injection, now_us)) {
@@ -571,15 +686,15 @@ protected:
 
                     bool has_fresh_model = (arbiter.last_model_cmd_us > 0 &&
                                             (now_us - arbiter.last_model_cmd_us) < 250000ULL);
-                    bool is_degraded = (degrade_global_state()->degrade_level > DEGRADE_L0);
+                    /* 降级单源：只读 ③ degrade_layer_action，不再裸读全局字段 */
+                    bool is_degraded = (degrade_layer_action().degrade_level > DEGRADE_L0);
                     bool arbiter_intervened = false;
-                    ControlCmd base_cmd = is_rule ? arbiter.last_rule_cmd : arbiter.last_model_cmd;
-                    ControlCmd cmd = is_rule
-                        ? arbitrate_control(arbiter.last_rule_cmd, arbiter.last_model_cmd,
-                                            has_fresh_model, is_degraded,
-                                            g.params.model_conf_min,
-                                            &arbiter_intervened)
-                        : base_cmd;
+                    /* 出口唯一权威：任何路径都过 arbitrate_control，
+                     * 不存在模型原样下发的分支。 */
+                    ControlCmd cmd = arbitrate_control(
+                        arbiter.last_rule_cmd, arbiter.last_model_cmd,
+                        has_fresh_model, is_degraded,
+                        g.params.model_conf_min, &arbiter_intervened);
 
                     VehicleState state;
                     bool has_state = false;
@@ -654,6 +769,17 @@ protected:
 
 private:
     bool apply_safety(ControlCmd& cmd, const VehicleState& state, bool has_state) const {
+        /* 纵深防御：入口已整帧拒绝非有限帧；万一仍漏到这里，
+         * 直接收敛为紧急刹，绝不让 clamp 把 NaN 洗成满左打/不刹车。 */
+        if (!std::isfinite(cmd.throttle) || !std::isfinite(cmd.brake) ||
+            !std::isfinite(cmd.steer)) {
+            cmd.throttle = 0.0;
+            cmd.brake = 1.0;
+            cmd.steer = 0.0;
+            cmd.hazard = true;
+            if (cmd.mode.find("SAFE") == std::string::npos) cmd.mode += "+SAFE";
+            return true;
+        }
         bool changed = false;
         auto set_changed = [&](double& field, double value) {
             if (std::fabs(field - value) > 1e-6) changed = true;
@@ -669,16 +795,18 @@ private:
         }
 
         /* ── 机动窗口（掉头/倒车）──
-         * control 巡航钳位上限 0.16rad，只有 maneuver_mode（掉头/倒车轨迹）
-         * 会发出 |steer|>0.30 或倒挡。此时 safety 的巡航级钳位/TTC 规则会
-         * 直接杀死掉头：low_speed_steer=0.18 → 转弯半径 R=L/tan(0.18)≈15m，
-         * 14m 路宽物理上掉不过来；施工区/停车被近场 TTC 当前车全刹 → v=0
-         * → yaw_rate=v/L·tan(δ)=0 转不动 → 车横漂进对向车道定格"逆行"
-         * （2026-08-03 死锁现场）。机动窗口内放行满舵、豁免巡航级 TTC，
-         * 只保留 <2.0m 硬碰撞保护——这是 planning 掉头轨迹的执行前提。 */
-        const bool maneuver = (cmd.gear == GEAR_REVERSE) ||
-                              std::fabs(cmd.steer) > 0.30 ||
-                              cmd.mode.find("MANEUVER") != std::string::npos;
+         * 豁免授权改独立证据：planning 轨迹分类（倒车点/大曲率，与 control
+         * 机动分类器同口径）新鲜（<=500ms）且车速 <=4m/s 才成立。
+         * 旧实现由被审查指令自身声明（gear==REVERSE || |steer|>0.30 ||
+         * mode 含 "MANEUVER"），任何上游发 steer=0.31 即自授豁免绕过
+         * gap/TTC/对向/行人全部巡航防护——自授条件全部删除。
+         * 无证据时按巡航防护处理（fail-closed），伪机动帧会被 TTC 刹住。 */
+        const uint64_t evidence_us = g.traj_maneuver_us.load();
+        const uint64_t now_us = clock_now_us();
+        const bool maneuver = g.traj_maneuver.load() && evidence_us > 0 &&
+                              now_us >= evidence_us &&
+                              (now_us - evidence_us) <= 500000ULL &&
+                              has_state && std::fabs(state.speed) <= 4.0;
 
         /* 倒挡时油门为负（flowsim 负油门=倒车驱动），钳位下界随挡位放开 */
         const double thr_lo = (cmd.gear == GEAR_REVERSE) ? -params_.max_throttle : 0.0;
@@ -875,6 +1003,27 @@ private:
             set_changed(cmd.brake, std::max(cmd.brake, 0.60));
             cmd.hazard = true;
         }
+        /* TOR/MRM 自动化停驶：接管后自动化释放（油门/转向归零、刹车放开
+         * 给驾驶员）；MRM 中制动下限；MRM 完成 OFF 全刹锁存，直到 TOR
+         * RESET 回 ACTIVE。旧实现接管/OFF 后 control 照常自动驾驶。 */
+        const int automation_stop = g.automation_stop.load();
+        if (automation_stop == 1) {
+            set_changed(cmd.throttle, 0.0);
+            set_changed(cmd.brake, 0.0);
+            set_changed(cmd.steer, 0.0);
+        } else if (automation_stop == 2) {
+            set_changed(cmd.throttle, 0.0);
+            set_changed(cmd.brake, std::max(cmd.brake, 0.60));
+            cmd.hazard = true;
+        } else if (automation_stop == 3) {
+            set_changed(cmd.throttle, 0.0);
+            set_changed(cmd.brake, 1.0);
+            set_changed(cmd.steer, 0.0);
+            cmd.hazard = true;
+        }
+        /* 降级单源：只读 ③ degrade_layer_action，限速经
+         * safety_degrade_speed_limit 解析（L1 的 0 哨兵在此兜底，
+         * 禁止"降级不限速"）。control 侧同口径钳 acc_target。 */
         const DegradeAction degrade_action = degrade_layer_action();
         if (degrade_action.immediate_stop) {
             set_changed(cmd.throttle, 0.0);
@@ -885,6 +1034,13 @@ private:
             set_changed(cmd.throttle, 0.0);
             set_changed(cmd.brake, std::max(cmd.brake, 0.70));
             cmd.hazard = true;
+        } else if (degrade_action.degrade_level == DEGRADE_L1 && has_state) {
+            const double limit = safety_degrade_speed_limit(
+                degrade_action.degrade_level, degrade_action.speed_limit);
+            if (limit >= 0.0 && state.speed > limit) {
+                set_changed(cmd.throttle, 0.0);
+                set_changed(cmd.brake, std::max(cmd.brake, 0.30));
+            }
         }
 
         if (changed && cmd.mode.find("SAFE") == std::string::npos) {
@@ -1004,7 +1160,7 @@ private:
 /* ── TaskBase 包装器（宏生成） — 必须在 safety_init 前展开 ─────── */
 EXPORT_COROUTINE_TASK(SafetyControlTask, safety_control)
 
-const char* s_inputs[] = {"control/raw_cmd", TOPIC_FUSION_LOCALIZATION, TOPIC_PERCEPTION_OBSTACLES, TOPIC_SAFETY_MRM, nullptr};
+const char* s_inputs[] = {"control/raw_cmd", "inference/raw_cmd", TOPIC_FUSION_LOCALIZATION, TOPIC_PERCEPTION_OBSTACLES, TOPIC_SAFETY_MRM, TOPIC_PLANNING_TRAJECTORY, nullptr};
 const char* s_outputs[] = {"control/cmd", "safety/evidence", nullptr};
 extern NodePlugin s_plugin;
 
@@ -1058,6 +1214,7 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
     transport_subscribe(transport, TOPIC_FUSION_LOCALIZATION, on_fusion, nullptr);
     transport_subscribe(transport, TOPIC_PERCEPTION_OBSTACLES, on_perception_obstacles, nullptr);
     transport_subscribe(transport, TOPIC_SAFETY_MRM, on_mrm_request, nullptr);  /* L3-P1 MRM 请求 */
+    transport_subscribe(transport, TOPIC_PLANNING_TRAJECTORY, on_trajectory_evidence, nullptr);
     transport_advertise(transport, "control/cmd", CONTROL_CMD_TYPE_ID);
     transport_advertise(transport, "safety/evidence", 0u);
 

@@ -580,6 +580,83 @@ static void test_arbiter_conf_gate(void) {
     PASS();
 }
 
+/* ⑭ 第一刀故障注入负例：原绕过路径必须被拒（fail-closed）。
+ * kill control（rule 陈旧）/ NaN 注入 / L1 限速的纯逻辑面在此；
+ * 节点级注入（伪机动帧 TTC、TOR 停驶）靠 safety 出口同口径代码路径，
+ * 场景级验收见 fix-safety-arbiter 报告未验证项。 */
+static void test_arbiter_nonfinite_fail_closed(void) {
+    TEST("arbiter: NaN/Inf 整帧拒绝，throttle NaN 不得变 0.85、steer NaN 不得采纳");
+    SafetyArbiterCmd rule = make_cmd(0.4, 0.0, 0.05, 1);
+    int intervened = 0;
+    /* 模型 throttle NaN：旧 fmin(NaN,cap)=cap → 油门 0.85 */
+    SafetyArbiterCmd model = make_cmd(NAN, 0.0, 0.05, 1);
+    SafetyArbiterCmd out = safety_arbiter_apply_ex(
+        &rule, &model, 1, 0, 0.95, SAFETY_ARBITER_MODEL_CONF_MIN, &intervened);
+    ASSERT_NEAR(out.throttle, 0.4, 1e-6, "model throttle NaN must fall back to rule, not 0.85");
+    ASSERT_EQ(intervened, 1, "non-finite model counts as intervention");
+    /* 模型 steer NaN：旧 delta 比较恒假 → 采纳 NaN */
+    model = make_cmd(0.8, 0.0, NAN, 1);
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.95,
+                                  SAFETY_ARBITER_MODEL_CONF_MIN, &intervened);
+    ASSERT_NEAR(out.steer, 0.05, 1e-6, "model steer NaN must fall back to rule steer");
+    ASSERT_NEAR(out.throttle, 0.4, 1e-6, "whole model frame rejected on steer NaN");
+    /* 模型 brake Inf */
+    model = make_cmd(0.8, INFINITY, 0.05, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.4, 1e-6, "model brake Inf must fall back to rule");
+    /* 规则主干 NaN：无可回退基线 → 紧急刹，不得滑行/满左打 */
+    SafetyArbiterCmd bad_rule = make_cmd(NAN, NAN, NAN, 1);
+    model = make_cmd(0.8, 0.0, 0.0, 1);
+    out = safety_arbiter_apply(&bad_rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.brake, 1.0, 1e-6, "non-finite rule must emergency brake");
+    ASSERT_NEAR(out.throttle, 0.0, 1e-6, "non-finite rule throttle must be 0");
+    ASSERT_NEAR(out.steer, 0.0, 1e-6, "non-finite rule steer must be 0, not full lock");
+    ASSERT_EQ(intervened, 1, "non-finite rule counts as intervention");
+    /* rule NULL 同样紧急刹（旧行为全零滑行） */
+    out = safety_arbiter_apply(NULL, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.brake, 1.0, 1e-6, "NULL rule must emergency brake");
+    PASS();
+}
+
+static void test_rule_stale_and_degrade_limit(void) {
+    TEST("arbiter: rule 陈旧 >=100ms 判陈旧；L1 限速 0 哨兵兜底");
+    /* kill control：rule 停发后模型帧到达时距上次 rule >=100ms → 紧急刹路径 */
+    ASSERT_EQ(safety_rule_is_stale(1000000ULL, 900001ULL), 0,
+              "rule age 99999us still fresh");
+    ASSERT_EQ(safety_rule_is_stale(1000000ULL, 900000ULL), 1,
+              "rule age exactly 100ms is stale");
+    ASSERT_EQ(safety_rule_is_stale(1000000ULL, 0ULL), 1,
+              "rule never arrived (cortex without control) is stale");
+    ASSERT_EQ(safety_rule_is_stale(500ULL, 1000ULL), 1,
+              "clock rollback is stale (fail-closed)");
+    /* L1 限速落地：action 给 0/NaN/Inf 不得不限速 */
+    ASSERT_NEAR(safety_degrade_speed_limit(1, 0.0), SAFETY_L1_SPEED_LIMIT_MPS, 1e-6,
+                "L1 with 0 sentinel must use default limit");
+    ASSERT_NEAR(safety_degrade_speed_limit(1, NAN), SAFETY_L1_SPEED_LIMIT_MPS, 1e-6,
+                "L1 with NaN limit must use default limit");
+    ASSERT_NEAR(safety_degrade_speed_limit(1, 5.0), 5.0, 1e-6,
+                "L1 explicit limit respected");
+    ASSERT_NEAR(safety_degrade_speed_limit(2, 0.0), SAFETY_L2_SPEED_LIMIT_MPS, 1e-6,
+                "L2 crawl default");
+    ASSERT_NEAR(safety_degrade_speed_limit(3, 8.0), 0.0, 1e-6, "L3 stop");
+    ASSERT_NEAR(safety_degrade_speed_limit(0, 0.0), -1.0, 1e-6, "L0 unlimited");
+    ASSERT_NEAR(safety_degrade_speed_limit(9, 8.0), 0.0, 1e-6,
+                "unknown level fail-closed stop");
+    PASS();
+}
+
+static void test_pwm_nonfinite_fail_closed(void) {
+    TEST("pwm: NaN 输入 → 制动脉宽+转向回中，不得 UB 强转");
+    int esc = 0, steer = 0;
+    pwm_map_control_cmd(NAN, 0.0, NAN, 0, 500.0, 500.0, &esc, &steer);
+    ASSERT_EQ(esc, 1000, "NaN throttle must map to full brake pulse");
+    ASSERT_EQ(steer, 1500, "NaN steer must center");
+    pwm_map_control_cmd(0.5, INFINITY, 0.1, 0, 500.0, 500.0, &esc, &steer);
+    ASSERT_EQ(esc, 1000, "Inf brake must map to full brake pulse");
+    ASSERT_EQ(steer, 1500, "non-finite frame centers steering");
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* 轨迹扫掠碰撞检查（traj_safety.{h,c}）—— W3 的证据         */
 /* ══════════════════════════════════════════════════════════ */
@@ -2695,6 +2772,9 @@ int main(void) {
     test_arbiter_steer_reject();
     test_arbiter_brake_priority();
     test_arbiter_conf_gate();
+    test_arbiter_nonfinite_fail_closed();
+    test_rule_stale_and_degrade_limit();
+    test_pwm_nonfinite_fail_closed();
 
     printf("\n═══ Trajectory Swept Collision Check (W3) ═══\n");
     test_swept_catches_thin_obstacle_between_samples();
