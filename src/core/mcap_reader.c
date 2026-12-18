@@ -323,6 +323,36 @@ static int parse_statistics(McapReader* r, const uint8_t* data,
     if (map_bytes % 10 != 0 || 46 + (uint64_t)map_bytes != len) return -1;
     uint32_t n = map_bytes / 10;
     if (n > MCAP_READER_MAX_CHANNELS) return -1;
+    uint16_t ids[MCAP_READER_MAX_CHANNELS];
+    uint64_t counts[MCAP_READER_MAX_CHANNELS];
+    for (uint32_t i = 0; i < n; i++) {
+        ids[i] = r16(data + 46 + i * 10);
+        counts[i] = r64(data + 46 + i * 10 + 2);
+        for (uint32_t j = 0; j < i; j++)
+            if (ids[j] == ids[i])
+                return -1;  /* map 内重复 channel id */
+    }
+    if (r->stats_present) {
+        /* 第二条 Statistics：与已存档逐字段相同才放行（strict 预验
+         * 后交付趟重读同一条）；内容不同 = 重复 Statistics 后者
+         * 覆盖前者的 crafted 形态，显式拒绝不静默换账。 */
+        if (r->stats_message_count != msg_count ||
+            r->stats_schema_count != r16(data + 8) ||
+            r->stats_channel_count != r32(data + 10) ||
+            r->stats_start_time_ns != r64(data + 26) ||
+            r->stats_end_time_ns != r64(data + 34) ||
+            r->stats_channel_n != n)
+            return -1;
+        for (uint32_t i = 0; i < n; i++) {
+            int found = 0;
+            for (int j = 0; j < r->stats_channel_n; j++)
+                if (r->stats_channel_ids[j] == ids[i] &&
+                    r->stats_channel_counts[j] == counts[i])
+                    found = 1;
+            if (!found) return -1;
+        }
+        return 0;
+    }
     r->stats_present = 1;
     r->stats_message_count = msg_count;
     r->stats_schema_count = r16(data + 8);
@@ -331,11 +361,8 @@ static int parse_statistics(McapReader* r, const uint8_t* data,
     r->stats_end_time_ns = r64(data + 34);
     r->stats_channel_n = (uint16_t)n;
     for (uint32_t i = 0; i < n; i++) {
-        r->stats_channel_ids[i] = r16(data + 46 + i * 10);
-        r->stats_channel_counts[i] = r64(data + 46 + i * 10 + 2);
-        for (uint32_t j = 0; j < i; j++)
-            if (r->stats_channel_ids[j] == r->stats_channel_ids[i])
-                return -1;  /* map 内重复 channel id */
+        r->stats_channel_ids[i] = ids[i];
+        r->stats_channel_counts[i] = counts[i];
     }
     return 0;
 }
@@ -405,8 +432,45 @@ static int detect_framing(FILE* fp, uint64_t file_size) {
 /*  Public API                                                */
 /* ══════════════════════════════════════════════════════════ */
 
-McapReader* mcap_reader_open(const char* path) {
-    FILE* fp = fopen(path, "rb");
+
+/* strict 快照：把源文件整份拷贝到匿名临时文件，预验与交付只读
+ * 快照。源文件在 open 后被改写/覆盖不影响已交付数据（预验保证
+ * 绑定到交付的同一份字节，不是打开时刻的路径）。拷贝期间源文件
+ * 变长/变短显式失败；拷贝中途被改的撕裂快照过不了 CRC 预验，
+ * fail-closed。代价：strict 打开多一份文件大小的临时磁盘。 */
+static FILE* snapshot_file(const char* path) {
+    FILE* src = fopen(path, "rb");
+    if (!src) return NULL;
+    if (fseek(src, 0, SEEK_END) != 0) { fclose(src); return NULL; }
+    long size = ftell(src);
+    if (size < 0 || fseek(src, 0, SEEK_SET) != 0) {
+        fclose(src); return NULL;
+    }
+    FILE* snap = tmpfile();
+    if (!snap) { fclose(src); return NULL; }
+    uint8_t buf[65536];
+    long left = size;
+    while (left > 0) {
+        size_t want = left > (long)sizeof(buf) ? sizeof(buf)
+                                               : (size_t)left;
+        size_t got = fread(buf, 1, want, src);
+        if (got == 0 || fwrite(buf, 1, got, snap) != got) {
+            fclose(src); fclose(snap); return NULL;
+        }
+        left -= (long)got;
+    }
+    if (fgetc(src) != EOF || !feof(src)) {
+        fclose(src); fclose(snap); return NULL;  /* 拷贝期间变长 */
+    }
+    fclose(src);
+    if (fflush(snap) != 0 || fseek(snap, 0, SEEK_SET) != 0) {
+        fclose(snap); return NULL;
+    }
+    return snap;
+}
+
+/* 接管 fp 所有权（失败时关闭）。 */
+static McapReader* mcap_reader_open_fp(FILE* fp) {
     if (!fp) return NULL;
 
     uint8_t magic[MCAP_MAGIC_LEN];
@@ -441,6 +505,7 @@ McapReader* mcap_reader_open(const char* path) {
      * -1。DataEnd/summary 面停住，避免 summary 重复 channel 被当
      * 中途注册拒绝（无消息文件 open 循环会走进 summary）。 */
     int legacy = r->legacy_format;
+    int seen_header = 0;
 
     for (;;) {
         long rec_pos = ftell(fp);
@@ -488,6 +553,10 @@ McapReader* mcap_reader_open(const char* path) {
         }
         int parse_rc = 0;
         if (op == MCAP_OP_HEADER) {
+            if (seen_header) {  /* Header 只许是首条记录 */
+                free(buf); fclose(fp); free(r); return NULL;
+            }
+            seen_header = 1;
             parse_rc = parse_header(buf, len, legacy,
                                     r->profile, sizeof(r->profile));
         } else if (op == MCAP_OP_SCHEMA) {
@@ -512,6 +581,11 @@ McapReader* mcap_reader_open(const char* path) {
     return r;
 }
 
+McapReader* mcap_reader_open(const char* path) {
+    if (!path) return NULL;
+    return mcap_reader_open_fp(fopen(path, "rb"));
+}
+
 /* strict 预验：从 data_start 全程扫描到 Footer，结构/双 CRC/
  * Statistics 对账全部通过才算数。消息只计数不交付；中途注册的
  * channel/schema 登记进 r（交付时再遇同记录按已知跳过）。
@@ -521,6 +595,7 @@ static int mcap_preverify(McapReader* r) {
     uint64_t delivered_total = 0;
     uint64_t delivered_min_log_ns = 0, delivered_max_log_ns = 0;
     int saw_data_end = 0;
+    int stats_records = 0;
     if (fseek(r->fp, (long)r->data_start, SEEK_SET) != 0) return -1;
     for (;;) {
         long rec_pos = ftell(r->fp);
@@ -609,6 +684,12 @@ static int mcap_preverify(McapReader* r) {
                 free(buf); return -1;
             }
             int rc;
+            if (op == MCAP_OP_STATISTICS &&
+                (!saw_data_end || ++stats_records > 1)) {
+                /* Statistics 只许在 summary 区出现一次：data 区藏
+                 * Statistics / 重复 Statistics 均拒绝（结构分区） */
+                free(buf); return -1;
+            }
             if (op == MCAP_OP_CHANNEL) {
                 McapChannelInfo ch;
                 memset(&ch, 0, sizeof(ch));
@@ -619,6 +700,14 @@ static int mcap_preverify(McapReader* r) {
                 char schema_name[64];
                 rc = parse_schema(buf, len, 0, &schema_id, schema_name,
                                   sizeof(schema_name));
+                if (rc == 0 && saw_data_end) {
+                    /* summary 区只许复制已知 schema，新 schema 登记
+                     * 必须在 DataEnd 前（与 channel 同口径） */
+                    int known = 0;
+                    for (int i = 0; i < r->schema_count; i++)
+                        if (r->schemas[i].id == schema_id) known = 1;
+                    if (!known) rc = -1;
+                }
                 if (rc == 0) rc = register_schema(r, schema_id,
                                                   schema_name);
             } else {
@@ -628,7 +717,17 @@ static int mcap_preverify(McapReader* r) {
             if (rc != 0) return -1;
             continue;
         }
-        if (op_is_skippable(r, op) || op == MCAP_OP_HEADER) {
+        if (op == MCAP_OP_HEADER) return -1;  /* Header 只许首条 */
+        if (op_is_skippable(r, op)) {
+            /* summary 面索引记录（SummaryOffset/ChunkIndex/
+             * MetadataIndex/AttachmentIndex）只许在 DataEnd 后；
+             * Metadata/MessageIndex 属 data 区可先行。 */
+            if (!saw_data_end &&
+                (op == MCAP_OP_SUMMARY_OFFSET ||
+                 op == MCAP_OP_CHUNK_INDEX ||
+                 op == MCAP_OP_METADATA_INDEX ||
+                 op == MCAP_OP_ATTACHMENT_IDX))
+                return -1;
             if (skip_record(r, len64) != 0) return -1;
             continue;
         }
@@ -643,13 +742,17 @@ static int mcap_preverify(McapReader* r) {
 }
 
 McapReader* mcap_reader_open_strict(const char* path) {
-    McapReader* r = mcap_reader_open(path);
+    if (!path) return NULL;
+    /* 预验与交付绑定同一份快照字节：源文件 open 后被改写，
+     * 交付的仍是预验通过的那份，不先交付篡改消息后报错。 */
+    McapReader* r = mcap_reader_open_fp(snapshot_file(path));
     if (!r) return NULL;
     if (r->framing != MCAP_FRAMING_STD) {
         mcap_reader_close(r);
         return NULL;  /* 私有/旧形态无 CRC 保证，strict 拒绝 */
     }
     r->strict = 1;
+    r->snapshot = 1;
     if (mcap_preverify(r) != 0) {
         mcap_reader_close(r);
         return NULL;

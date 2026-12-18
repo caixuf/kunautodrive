@@ -217,6 +217,8 @@ int bag_reader_integrity(BagReader* r, BagIntegrityLevel* level,
 /**
  * 严格打开：只接受 full-crc 且 flags==0 的完整录制；降级/旧格式/
  * salvage 前缀（INCOMPLETE/INDEX_PARTIAL）一律拒绝返回 NULL。
+ * 打开时把文件快照到匿名临时文件，验证与回放只读快照——源
+ * 文件 open 后被改写不影响交付字节（代价多一份临时磁盘）。
  * 事故复盘/评估判定等不许拿残缺录制冒充完整证据的入口用这个。
  */
 BagReader* bag_reader_open_strict(const char* path);

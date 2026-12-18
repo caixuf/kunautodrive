@@ -14,10 +14,18 @@
  *                           验 CRC，损坏数据可能已交付后才报错；
  *                           CRC 字段为 0（规范允许未提供）时等级
  *                           显形 none/partial，照常交付。
- *   mcap_reader_open_strict 证据级：open 时全文件预验——标准分帧、
- *                           双 CRC 必须非零且相符、Statistics（若
- *                           有）与实际消息数对账，全部通过才返回
- *                           reader，损坏/降级文件一条消息都不交付。
+ *   mcap_reader_open_strict 证据级：open 时先把文件快照到匿名
+ *                           临时文件，预验与交付只读快照（源文件
+ *                           open 后被改写不影响交付字节）；全文件
+ *                           预验——标准分帧、双 CRC 必须非零且
+ *                           相符、结构分区合法（Header 只许首条、
+ *                           Statistics 只许 summary 区一条、summary
+ *                           索引记录只许 DataEnd 后、新 schema/
+ *                           channel 只许 DataEnd 前登记）、
+ *                           Statistics（若有；strict 不保证其存在，
+ *                           无 Statistics 时只验双 CRC）与实际
+ *                           消息数对账，全部通过才返回 reader，
+ *                           损坏/降级文件一条消息都不交付。
  * Statistics 的 message_count 与逐 channel 计数在 Footer 处与实际
  * 交付数对账（两种模式），summary 说谎显式 -1，不冒充播完。
  *
@@ -84,6 +92,7 @@ typedef struct {
     int      data_crc_verified;  /**< DataEnd data_section_crc 已真验 */
     int      summary_crc_verified; /**< Footer summary_crc 已真验 */
     int      strict;             /**< open_strict 预验通过（双 CRC 非零相符） */
+    int      snapshot;           /**< strict 快照交付（源文件后改不影响） */
     int      seen_data_end;      /**< 本趟已过 DataEnd（其后新 channel 拒绝） */
     /* Statistics 对账：summary 宣称 vs 本趟实际交付（seek_start 清零） */
     int      stats_present;
@@ -116,12 +125,15 @@ typedef struct {
 McapReader* mcap_reader_open(const char* path);
 
 /**
- * 严格打开：全文件预验后才返回 reader。要求标准 u64 分帧、
- * DataEnd data_section_crc 与 Footer summary_crc 均非零且相符、
- * 结构全程合法（chunk/未知 op/未知 channel/中途注册于 DataEnd
- * 后等一律拒绝）、Statistics（若有）与实际消息数对账。任一不符
- * 返回 NULL 且不交付任何消息——CRC 清零降级、payload 翻字节、
- * summary 说谎都在交付前挡住。私有/旧形态一律拒绝。
+ * 严格打开：快照+全文件预验后才返回 reader，交付读快照。
+ * 要求标准 u64 分帧、DataEnd data_section_crc 与 Footer
+ * summary_crc 均非零且相符、结构分区合法（chunk/未知 op/未知
+ * channel/重复或 data 区 Statistics/DataEnd 后新 schema 或
+ * channel 等一律拒绝）、Statistics（若有）与实际消息数对账。
+ * 任一不符返回 NULL 且不交付任何消息——CRC 清零降级、payload
+ * 翻字节、summary 说谎都在交付前挡住；源文件 open 后被改写
+ * 也不影响交付（快照绑定）。私有/旧形态一律拒绝。代价：多
+ * 一份文件大小的临时磁盘。
  */
 McapReader* mcap_reader_open_strict(const char* path);
 

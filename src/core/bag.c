@@ -662,6 +662,7 @@ struct BagReader {
     uint64_t index_offset;       /* v2: first byte of index section; 0 if absent */
     uint32_t flags;              /* v5 BAG_FLAG_*；旧格式 0 */
     bool     integrity_warned;   /* play 入口完整性 WARN 只打一次 */
+    bool     strict_snapshot;    /* strict 快照交付（源后改不影响） */
     /* Index (v2 only) */
     BagIndexEntry index[BAG_MAX_INDEX_ENTRIES];
     int      index_count;
@@ -669,10 +670,46 @@ struct BagReader {
     uint64_t data_start;
 };
 
-BagReader* bag_reader_open(const char* path) {
-    if (!path) return NULL;
-    FILE* fp = fopen(path, "rb");
-    if (!fp) return NULL;
+
+/* strict 快照：把源文件整份拷贝到匿名临时文件，预验与交付只读
+ * 快照。源文件在 open 后被改写/覆盖不影响已交付数据（预验保证
+ * 绑定到交付的同一份字节，不是打开时刻的路径）。拷贝期间源文件
+ * 变长/变短显式失败；拷贝中途被改的撕裂快照过不了 CRC 预验，
+ * fail-closed。代价：strict 打开多一份文件大小的临时磁盘。 */
+static FILE* snapshot_file(const char* path) {
+    FILE* src = fopen(path, "rb");
+    if (!src) return NULL;
+    if (fseek(src, 0, SEEK_END) != 0) { fclose(src); return NULL; }
+    long size = ftell(src);
+    if (size < 0 || fseek(src, 0, SEEK_SET) != 0) {
+        fclose(src); return NULL;
+    }
+    FILE* snap = tmpfile();
+    if (!snap) { fclose(src); return NULL; }
+    uint8_t buf[65536];
+    long left = size;
+    while (left > 0) {
+        size_t want = left > (long)sizeof(buf) ? sizeof(buf)
+                                               : (size_t)left;
+        size_t got = fread(buf, 1, want, src);
+        if (got == 0 || fwrite(buf, 1, got, snap) != got) {
+            fclose(src); fclose(snap); return NULL;
+        }
+        left -= (long)got;
+    }
+    if (fgetc(src) != EOF || !feof(src)) {
+        fclose(src); fclose(snap); return NULL;  /* 拷贝期间变长 */
+    }
+    fclose(src);
+    if (fflush(snap) != 0 || fseek(snap, 0, SEEK_SET) != 0) {
+        fclose(snap); return NULL;
+    }
+    return snap;
+}
+
+/* 接管 fp 所有权（失败时关闭）；path 只作显示名。 */
+static BagReader* bag_reader_open_fp(FILE* fp, const char* path) {
+    if (!path || !fp) { if (fp) fclose(fp); return NULL; }
 
     BagReader* r = (BagReader*)calloc(1, sizeof(BagReader));
     if (!r) { fclose(fp); return NULL; }
@@ -1006,9 +1043,18 @@ int bag_reader_integrity(BagReader* r, BagIntegrityLevel* level,
     return ERR_OK;
 }
 
+BagReader* bag_reader_open(const char* path) {
+    if (!path) return NULL;
+    return bag_reader_open_fp(fopen(path, "rb"), path);
+}
+
 BagReader* bag_reader_open_strict(const char* path) {
-    BagReader* r = bag_reader_open(path);
+    if (!path) return NULL;
+    /* 与 MCAP strict 同口径：验证与交付绑定同一份快照字节，
+     * 源文件 open 后被改写不影响回放数据。 */
+    BagReader* r = bag_reader_open_fp(snapshot_file(path), path);
     if (!r) return NULL;
+    r->strict_snapshot = true;
     if (bag_reader_level(r) != BAG_INTEGRITY_FULL_CRC || r->flags != 0) {
         bag_reader_close(r);
         return NULL;  /* 降级/旧格式/salvage 前缀不冒充完整证据 */

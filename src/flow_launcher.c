@@ -88,6 +88,7 @@ typedef struct {
     uint64_t    end_offset_us;
     bool        loop;
     bool        enabled;
+    bool        allow_legacy;  /* 默认 strict 回放，显式才放行降级 */
     char        selected_topics[64][64];
     int         selected_topic_count;
 } ReplayConfig;
@@ -225,14 +226,22 @@ static int prepare_replay_nodes(ReplayConfig* replay,
     if (!replay->bag_path) return ERR_INVALID_PARAM;
     replay->selected_topic_count = 0;
 
-    BagReader* reader = bag_reader_open(replay->bag_path);
+    BagReader* reader = replay->allow_legacy
+                            ? bag_reader_open(replay->bag_path)
+                            : bag_reader_open_strict(replay->bag_path);
     if (!reader) {
-        snprintf(error, error_size, "cannot open replay bag '%s'", replay->bag_path);
+        snprintf(error, error_size,
+                 "cannot open replay bag '%s'%s", replay->bag_path,
+                 replay->allow_legacy
+                     ? ""
+                     : " (strict: not a complete full-crc recording; "
+                       "pass --replay-allow-legacy to replay "
+                       "degraded/legacy explicitly)");
         return ERR_IO;
     }
 
-    /* INCOMPLETE/低完整性回放显式 WARN：salvage 前缀不许照常
-     * 冒充完整录制跑评估（严格拒绝走 flowctl bag play --strict）。 */
+    /* 默认 strict 已拒绝降级；--replay-allow-legacy 放行时
+     * INCOMPLETE/低完整性仍显式 WARN，不冒充完整录制。 */
     BagIntegrityLevel level = BAG_INTEGRITY_NONE;
     uint32_t bag_flags = 0;
     if (bag_reader_integrity(reader, &level, &bag_flags) == 0 &&
@@ -347,9 +356,16 @@ static int run_replay(ReplayConfig* replay,
                       int duration) {
     if (!replay || !replay->enabled || !replay->bag_path) return ERR_OK;
 
-    BagReader* reader = bag_reader_open(replay->bag_path);
+    BagReader* reader = replay->allow_legacy
+                            ? bag_reader_open(replay->bag_path)
+                            : bag_reader_open_strict(replay->bag_path);
     if (!reader) {
-        LOG_WARN("launcher", "replay: cannot open bag '%s'", replay->bag_path);
+        LOG_WARN("launcher",
+                 "replay: cannot open bag '%s'%s", replay->bag_path,
+                 replay->allow_legacy
+                     ? ""
+                     : " (strict: not a complete full-crc recording; "
+                       "pass --replay-allow-legacy explicitly)");
         return ERR_IO;
     }
 
@@ -401,11 +417,13 @@ static int run_replay(ReplayConfig* replay,
     options.should_stop = replay_stop_requested;
     options.should_stop_user_data = &stop_ctx;
 
-    LOG_INFO("launcher", "replay start: bag=%s rate=%.3fx topic=%s loop=%s mode=%s",
+    LOG_INFO("launcher",
+             "replay start: bag=%s rate=%.3fx topic=%s loop=%s mode=%s integrity=%s",
              replay->bag_path, replay->speed,
              replay->topic_filter && replay->topic_filter[0] ? replay->topic_filter : "*",
              replay->loop ? "on" : "off",
-             use_ipc ? "ipc" : "local");
+             use_ipc ? "ipc" : "local",
+             replay->allow_legacy ? "allow-legacy" : "strict");
 
     uint64_t played = 0;
     rc = bag_reader_play_with_options(reader, &options, &played);
@@ -776,6 +794,8 @@ int main(int argc, char** argv) {
             }
         }
         else if (strcmp(argv[i], "--replay-loop") == 0) replay.loop = true;
+        else if (strcmp(argv[i], "--replay-allow-legacy") == 0)
+            replay.allow_legacy = true;
         else if (strcmp(argv[i], "--multi") == 0) multi_mode = 1;
         else if (argv[i][0] != '-') config_path = argv[i];
     }
@@ -880,7 +900,9 @@ int main(int argc, char** argv) {
                 log_shutdown();
                 return 1;
             }
-            BagReader* replay_reader = bag_reader_open(replay.bag_path);
+            BagReader* replay_reader = replay.allow_legacy
+                ? bag_reader_open(replay.bag_path)
+                : bag_reader_open_strict(replay.bag_path);
             if (!replay_reader ||
                 advertise_replay_topics(replay_transport, replay_reader,
                                         replay.selected_topics,

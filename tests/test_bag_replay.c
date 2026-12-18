@@ -1739,6 +1739,153 @@ static void test_mcap_strict_preverify(void) {
     PASS();
 }
 
+/* R5: strict 快照绑定 + Statistics 唯一/分区 + 回放默认 strict */
+static void test_r5_strict_snapshot_and_defaults(void) {
+    TEST("r5 strict snapshot, stats partition, replay defaults");
+    ensure_artifact_dir();
+    char output[2048];
+    int rc, seen;
+    McapMessage msg;
+
+    /* MCAP strict 打开后源文件被截断：交付仍是预验通过的快照 */
+    const char* msrc = ARTIFACT_DIR "/std.mcap";
+    long msize = file_size_of(msrc);
+    ASSERT(msize > 100, "std mcap missing");
+    const char* mpath = ARTIFACT_DIR "/snap.mcap";
+    ASSERT(copy_prefix(msrc, mpath, msize) == 0, "copy failed");
+    McapReader* mreader = mcap_reader_open_strict(mpath);
+    ASSERT(mreader != NULL && mreader->snapshot == 1,
+           "strict mcap must snapshot");
+    ASSERT(copy_prefix(msrc, mpath, 100) == 0, "truncate source");
+    seen = 0;
+    while ((rc = mcap_reader_next(mreader, &msg)) == 1) {
+        ASSERT(strstr((const char*)msg.data, "PAYLOADMARKER") != NULL,
+               "snapshot payload corrupted: %s", msg.data);
+        seen++;
+    }
+    ASSERT(rc == 0 && seen == 3,
+           "snapshot delivery seen=%d rc=%d", seen, rc);
+    mcap_reader_close(mreader);
+
+    /* bag strict 同口径：打开后截断源文件，回放快照 3 条 */
+    const char* bsrc = ARTIFACT_DIR "/integrity.bag";
+    long bsize = file_size_of(bsrc);
+    ASSERT(bsize > 100, "integrity bag missing");
+    const char* bpath = ARTIFACT_DIR "/snap.bag";
+    ASSERT(copy_prefix(bsrc, bpath, bsize) == 0, "copy failed");
+    BagReader* breader = bag_reader_open_strict(bpath);
+    ASSERT(breader != NULL, "strict bag open failed");
+    ASSERT(copy_prefix(bsrc, bpath, 100) == 0, "truncate source");
+    BagReplayOptions options;
+    memset(&options, 0, sizeof(options));
+    options.publish_fn = noop_publish_cb;
+    uint64_t played = 0;
+    ASSERT(bag_reader_play_with_options(breader, &options, &played) ==
+               ERR_OK && played == 3,
+           "snapshot play played=%llu",
+           (unsigned long long)played);
+    bag_reader_close(breader);
+
+    /* 重复 Statistics（第二条说谎 999，重算 summary_crc）：
+     * strict 预验拒绝；流式交付后 Footer 前显式 -1 不换账 */
+    uint8_t* buf = load_file_bytes(msrc, msize);
+    ASSERT(buf != NULL, "load failed");
+    long stats_pos = find_mcap_record(buf, msize, 11);
+    long footer_pos = find_mcap_record(buf, msize, 2);
+    long data_end_pos = find_mcap_record(buf, msize, 15);
+    ASSERT(stats_pos > 0 && footer_pos > stats_pos &&
+           data_end_pos > 0 && data_end_pos < stats_pos,
+           "record scan failed");
+    uint64_t stats_len;
+    memcpy(&stats_len, buf + stats_pos + 1, 8);
+    long stats_rec = 9 + (long)stats_len;
+    long new_size = msize + stats_rec;
+    uint8_t* dup = (uint8_t*)malloc((size_t)new_size);
+    ASSERT(dup != NULL, "alloc failed");
+    memcpy(dup, buf, (size_t)footer_pos);
+    memcpy(dup + footer_pos, buf + stats_pos, (size_t)stats_rec);
+    uint64_t lie = 999;
+    memcpy(dup + footer_pos + 9, &lie, 8);
+    memcpy(dup + footer_pos + stats_rec, buf + footer_pos,
+           (size_t)(msize - footer_pos));
+    long new_footer = footer_pos + stats_rec;
+    uint64_t summary_start;
+    memcpy(&summary_start, dup + new_footer + 9, 8);
+    uint32_t summary_crc = test_crc32(
+        dup + summary_start,
+        (size_t)(new_footer + 9 + 16) - (size_t)summary_start);
+    memcpy(dup + new_footer + 9 + 16, &summary_crc, 4);
+    const char* dpath = ARTIFACT_DIR "/dupstats.mcap";
+    ASSERT(store_file_bytes(dpath, dup, new_size) == 0, "store failed");
+    free(dup);
+    mreader = mcap_reader_open_strict(dpath);
+    ASSERT(mreader == NULL, "strict must reject duplicate Statistics");
+    if (mreader) mcap_reader_close(mreader);
+    mreader = mcap_reader_open(dpath);
+    ASSERT(mreader != NULL, "streaming open dup stats");
+    seen = 0;
+    while ((rc = mcap_reader_next(mreader, &msg)) == 1) seen++;
+    ASSERT(seen == 3 && rc == -1,
+           "dup stats streaming seen=%d rc=%d", seen, rc);
+    mcap_reader_close(mreader);
+
+    /* Statistics 藏进 data 区（DataEnd 前插入同内容，重算双 CRC
+     * 与 summary 偏移）：strict 分区校验拒绝 */
+    uint8_t* ins = (uint8_t*)malloc((size_t)new_size);
+    ASSERT(ins != NULL, "alloc failed");
+    memcpy(ins, buf, (size_t)data_end_pos);
+    memcpy(ins + data_end_pos, buf + stats_pos, (size_t)stats_rec);
+    memcpy(ins + data_end_pos + stats_rec, buf + data_end_pos,
+           (size_t)(msize - data_end_pos));
+    long new_data_end = data_end_pos + stats_rec;
+    new_footer = footer_pos + stats_rec;
+    uint32_t data_crc = test_crc32(ins, (size_t)new_data_end);
+    memcpy(ins + new_data_end + 9, &data_crc, 4);
+    memcpy(&summary_start, ins + new_footer + 9, 8);
+    summary_start += (uint64_t)stats_rec;
+    memcpy(ins + new_footer + 9, &summary_start, 8);
+    uint64_t summary_offset_start;
+    memcpy(&summary_offset_start, ins + new_footer + 9 + 8, 8);
+    if (summary_offset_start != 0) {
+        summary_offset_start += (uint64_t)stats_rec;
+        memcpy(ins + new_footer + 9 + 8, &summary_offset_start, 8);
+    }
+    summary_crc = test_crc32(
+        ins + summary_start,
+        (size_t)(new_footer + 9 + 16) - (size_t)summary_start);
+    memcpy(ins + new_footer + 9 + 16, &summary_crc, 4);
+    ASSERT(store_file_bytes(dpath, ins, new_size) == 0, "store failed");
+    free(ins);
+    free(buf);
+    mreader = mcap_reader_open_strict(dpath);
+    ASSERT(mreader == NULL,
+           "strict must reject Statistics in data section");
+    if (mreader) mcap_reader_close(mreader);
+
+    /* flowctl 默认口径：info 降级 rc=2；play 默认 strict 拒绝
+     * 降级并提示 --allow-legacy（播前门，不启 pipeline） */
+    const char* degraded = ARTIFACT_DIR "/r5degraded.bag";
+    ASSERT(copy_prefix(bsrc, degraded, bsize) == 0, "copy failed");
+    ASSERT(set_byte_at(degraded, 4, 4) == 0, "downgrade failed");
+    char* info_ok_argv[] = {
+        FLOWCTL_TEST_BIN, "bag", "info", (char*)bsrc, NULL
+    };
+    rc = run_flowctl_capture(info_ok_argv, output, sizeof(output));
+    ASSERT(rc == 0, "info complete rc=%d out=%s", rc, output);
+    char* info_deg_argv[] = {
+        FLOWCTL_TEST_BIN, "bag", "info", (char*)degraded, NULL
+    };
+    rc = run_flowctl_capture(info_deg_argv, output, sizeof(output));
+    ASSERT(rc == 2, "info degraded rc=%d out=%s", rc, output);
+    char* play_deg_argv[] = {
+        FLOWCTL_TEST_BIN, "bag", "play", (char*)degraded, NULL
+    };
+    rc = run_flowctl_capture(play_deg_argv, output, sizeof(output));
+    ASSERT(rc == 1 && strstr(output, "--allow-legacy") != NULL,
+           "play default strict rc=%d out=%s", rc, output);
+    PASS();
+}
+
 int main(void) {
     cleanup_artifacts();
     ensure_artifact_dir();
@@ -1771,6 +1918,7 @@ int main(void) {
     test_bag_type_and_duration_forgery_rejected();
     test_flowctl_check_exit_codes();
     test_mcap_strict_preverify();
+    test_r5_strict_snapshot_and_defaults();
     cleanup_artifacts();
 
     if (g_failed != 0) {
