@@ -1711,6 +1711,51 @@ static void test_ipc_stop_join_warn_single_stopper(void) {
     PASS();
 }
 
+
+/* R7: start racing close must never leave a running recv
+ * thread behind close's stop+drain (double-axis gate: start
+ * re-checks closing under the state lock). Either start wins
+ * (close joins the thread) or close wins (start refuses);
+ * both are legal, a crash/hang/leaked thread is not. */
+typedef struct { IpcChannel* sub; _Atomic int rc; } R7StartRace;
+static void* r7_start_fn(void* arg) {
+    R7StartRace* r = (R7StartRace*)arg;
+    atomic_store_explicit(&r->rc, ipc_channel_start(r->sub),
+                          memory_order_release);
+    return NULL;
+}
+static void test_ipc_start_close_race(void) {
+    TEST("ipc lifecycle: start vs close race (R7)");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "startclose");
+    stale_test_unlink(channel);
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    int started = 0, refused = 0;
+    for (int i = 0; i < 200; i++) {
+        IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+        ASSERT(sub != NULL, "subscriber open failed iter %d", i);
+        ASSERT(ipc_channel_retain(sub) == sub, "retain failed");
+        R7StartRace r; r.sub = sub; atomic_init(&r.rc, -999);
+        pthread_t th;
+        ASSERT(pthread_create(&th, NULL, r7_start_fn, &r) == 0,
+               "starter create failed");
+        ipc_channel_close(sub);
+        pthread_join(th, NULL);
+        int rc = atomic_load_explicit(&r.rc, memory_order_acquire);
+        ASSERT(rc == 0 || rc == ERR_IO, "start rc=%d iter %d", rc, i);
+        if (rc == 0) started++; else refused++;
+        /* Tombstone: start after close must refuse. */
+        ASSERT(ipc_channel_start(sub) == ERR_IO,
+               "start after close succeeded iter %d", i);
+        ipc_channel_release(sub);
+    }
+    ipc_channel_close(pub);
+    stale_test_unlink(channel);
+    printf("(started %d, refused %d) ", started, refused);
+    PASS();
+}
+
 typedef struct {
     char name[96];
     uint64_t epoch;
@@ -1894,6 +1939,7 @@ int main(void) {
     test_ipc_lifecycle_close_concurrent();
     test_ipc_start_stop_state_machine();
     test_ipc_stop_join_warn_single_stopper();
+    test_ipc_start_close_race();
     test_shm_arena_create_serialized_replace();
     test_transport_fallback_retry_recovers();
 #endif

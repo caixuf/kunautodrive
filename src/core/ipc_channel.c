@@ -164,12 +164,52 @@ static void ipc_wait_warn_init(IpcWaitWarn* w) {
 /* True (with real elapsed seconds) once per warn interval. */
 static bool ipc_wait_warn_due(IpcWaitWarn* w, uint64_t* elapsed_sec) {
     uint64_t now = clock_now_monotonic_wall_us();
-    if (now < w->next_warn_us) return false;
+    /* 250ms tolerance (R7): a 5s timeout slice can return a
+     * hair before the monotonic mark (clock granularity);
+     * without it the first Windows join WARN slipped to 10s.
+     * Elapsed is rounded so the wording stays honest. */
+    if (now + 250000ULL < w->next_warn_us) return false;
     uint64_t elapsed = now - w->start_us;
-    *elapsed_sec = elapsed / 1000000ULL;
+    *elapsed_sec = (elapsed + 500000ULL) / 1000000ULL;
     w->next_warn_us = w->start_us +
         (elapsed / IPC_WAIT_WARN_INTERVAL_US + 1) *
             IPC_WAIT_WARN_INTERVAL_US;
+    return true;
+}
+
+/* Recv-thread axis, mechanismized (R7): every recv_state
+ * write on both platforms goes through this transition table
+ * (caller holds the state lock). Legal: STOPPED->RUNNING
+ * (start; caller re-checked closing under the same lock hold
+ * before creating the thread, so a close racing the create
+ * either blocks in stop until RUNNING is published and joins
+ * it, or has already exchanged closing and start refuses),
+ * RUNNING->STOPPING (main stopper), STOPPING->STOPPED
+ * (join done). Anything else is a programming error: WARN
+ * and refuse instead of silently corrupting the axis. The
+ * closing axis stays atomic (enter_op/retain/health read it
+ * lock-free); collapsing both into one enum would force
+ * those paths under the state lock and break bounded health,
+ * so the mechanism is the table + the under-lock closing
+ * re-check in start, not a single-axis rewrite. */
+enum {
+    IPC_RECV_STOPPED = 0,
+    IPC_RECV_RUNNING = 1,
+    IPC_RECV_STOPPING = 2
+};
+static bool ipc_recv_state_transition(int* state, int to,
+                                      const char* channel_name) {
+    int from = *state;
+    bool legal = (from == IPC_RECV_STOPPED && to == IPC_RECV_RUNNING) ||
+                 (from == IPC_RECV_RUNNING && to == IPC_RECV_STOPPING) ||
+                 (from == IPC_RECV_STOPPING && to == IPC_RECV_STOPPED);
+    if (!legal) {
+        fprintf(stderr, "[ipc_channel] illegal recv_state "
+                        "transition %d->%d refused (channel '%s')\n",
+                from, to, channel_name);
+        return false;
+    }
+    *state = to;
     return true;
 }
 
@@ -247,16 +287,18 @@ struct IpcChannel {
     HANDLE recv_thread;
     DWORD recv_thread_id;
     volatile LONG recv_running;
-    int recv_state;  /* 0 stopped, 1 running, 2 stopping (state_lock) */
+    int recv_state;  /* IPC_RECV_* (state_lock) */
 
     /* Lifecycle (R4): closing transition + in-flight drain +
      * external refcount. close shuts the channel down; the
      * struct is freed only when the last reference is released.
-     * Two-axis invariant (R5, arch G2): header state machine is
-     * derived from closing (atomic) x recv_state (state lock).
-     * closing==1 is terminal: enter_op rejects new ops (so no
-     * new start), and recv_state may only move 1->2->0 toward
-     * stopped, never back to running. */
+     * Two-axis invariant (R5; mechanismized R7): header state
+     * machine is closing (atomic) x recv_state (state lock).
+     * All recv_state writes go through
+     * ipc_recv_state_transition's table; start re-checks
+     * closing under the state lock before creating the
+     * thread, so close-vs-start cannot leave a running
+     * thread behind close's stop+drain. */
     _Atomic int closing;
     _Atomic int in_flight;
     _Atomic int ref_count;
@@ -873,11 +915,11 @@ static void win_stop_internal(IpcChannel* ch) {
     ipc_wait_warn_init(&stop_warn);
     for (;;) {
         win_state_lock(ch);
-        if (ch->recv_state == 0) {  /* stopped */
+        if (ch->recv_state == IPC_RECV_STOPPED) {  /* stopped */
             win_state_unlock(ch);
             return;
         }
-        if (ch->recv_state == 2) {  /* another thread is stopping */
+        if (ch->recv_state == IPC_RECV_STOPPING) {  /* another thread is stopping */
             win_state_unlock(ch);
             Sleep(1);
             uint64_t waited_sec = 0;
@@ -888,7 +930,9 @@ static void win_stop_internal(IpcChannel* ch) {
                         (unsigned long long)waited_sec, ch->channel_name);
             continue;
         }
-        ch->recv_state = 2;
+        ipc_recv_state_transition(&ch->recv_state,
+                                  IPC_RECV_STOPPING,
+                                  ch->channel_name);
         InterlockedExchange(&ch->recv_running, 0);
         HANDLE thread = ch->recv_thread;
         if (ch->event_handle) SetEvent(ch->event_handle);
@@ -901,22 +945,43 @@ static void win_stop_internal(IpcChannel* ch) {
              * abandoning the thread would race unmap/free. */
             IpcWaitWarn join_warn;
             ipc_wait_warn_init(&join_warn);
-            while (WaitForSingleObject(thread, 5000) == WAIT_TIMEOUT) {
-                uint64_t waited_sec = 0;
-                if (ipc_wait_warn_due(&join_warn, &waited_sec))
-                    fprintf(stderr, "[ipc_channel] stop waiting %llus "
-                                    "joining recv thread (channel "
-                                    "'%s'); recv callback may be "
-                                    "hung\n",
-                            (unsigned long long)waited_sec,
-                            ch->channel_name);
+            for (;;) {
+                DWORD wr = WaitForSingleObject(thread, 5000);
+                if (wr == WAIT_OBJECT_0) break;
+                if (wr == WAIT_TIMEOUT) {
+                    uint64_t waited_sec = 0;
+                    if (ipc_wait_warn_due(&join_warn, &waited_sec))
+                        fprintf(stderr, "[ipc_channel] stop waiting "
+                                        "%llus joining recv thread "
+                                        "(channel '%s'); recv "
+                                        "callback may be hung\n",
+                                (unsigned long long)waited_sec,
+                                ch->channel_name);
+                    continue;
+                }
+                /* WAIT_FAILED / unexpected: the thread may
+                 * still be running, so proceeding to
+                 * close/unmap would race it. WARN with the
+                 * error and keep waiting (sleep-paced, same
+                 * cadence) -- never silently abandon (R7). */
+                fprintf(stderr, "[ipc_channel] stop join wait "
+                                "failed (result %lu, error %lu, "
+                                "channel '%s'); recv thread state "
+                                "unknown, still waiting, not "
+                                "force-unmapping\n",
+                        (unsigned long)wr,
+                        (unsigned long)GetLastError(),
+                        ch->channel_name);
+                Sleep(5000);
             }
             CloseHandle(thread);
         }
         win_state_lock(ch);
         ch->recv_thread = NULL;
         ch->recv_thread_id = 0;
-        ch->recv_state = 0;
+        ipc_recv_state_transition(&ch->recv_state,
+                                  IPC_RECV_STOPPED,
+                                  ch->channel_name);
         win_state_unlock(ch);
         return;
     }
@@ -952,7 +1017,7 @@ void ipc_channel_close(IpcChannel* ch) {
     if (!ch) return;
     /* Self-close from the recv callback would join itself. */
     win_state_lock(ch);
-    bool self = ch->recv_state == 1 &&
+    bool self = ch->recv_state == IPC_RECV_RUNNING &&
                 ch->recv_thread_id == GetCurrentThreadId();
     win_state_unlock(ch);
     if (self) {
@@ -1083,9 +1148,11 @@ int ipc_channel_start(IpcChannel* ch) {
     if (!win_enter_op(ch)) return ERR_IO;
     win_state_lock(ch);
     int rc = ERR_OK;
-    if (ch->recv_state == 1) {
+    if (atomic_load_explicit(&ch->closing, memory_order_acquire)) {
+        rc = ERR_IO;  /* close won the race: never start (R7) */
+    } else if (ch->recv_state == IPC_RECV_RUNNING) {
         /* already running: idempotent */
-    } else if (ch->recv_state == 2) {
+    } else if (ch->recv_state == IPC_RECV_STOPPING) {
         rc = ERR_IO;  /* stopping: busy, retry */
     } else {
         InterlockedExchange(&ch->recv_running, 1);
@@ -1097,7 +1164,9 @@ int ipc_channel_start(IpcChannel* ch) {
         } else {
             ch->recv_thread = (HANDLE)h;
             ch->recv_thread_id = (DWORD)tid;
-            ch->recv_state = 1;
+            ipc_recv_state_transition(&ch->recv_state,
+                                      IPC_RECV_RUNNING,
+                                      ch->channel_name);
         }
     }
     win_state_unlock(ch);
@@ -1108,7 +1177,7 @@ int ipc_channel_start(IpcChannel* ch) {
 void ipc_channel_stop(IpcChannel* ch) {
     if (!ch) return;
     win_state_lock(ch);
-    bool self = ch->recv_state == 1 &&
+    bool self = ch->recv_state == IPC_RECV_RUNNING &&
                 ch->recv_thread_id == GetCurrentThreadId();
     win_state_unlock(ch);
     if (self) {
@@ -1345,16 +1414,18 @@ struct IpcChannel {
     pthread_t recv_thread;
     pthread_t recv_thread_id;
     _Atomic int recv_running;
-    int recv_state;  /* 0 stopped, 1 running, 2 stopping (state_mutex) */
+    int recv_state;  /* IPC_RECV_* (state_mutex) */
 
     /* Lifecycle (R4): closing transition + in-flight drain +
      * external refcount. close shuts the channel down; the
      * struct is freed only when the last reference is released.
-     * Two-axis invariant (R5, arch G2): header state machine is
-     * derived from closing (atomic) x recv_state (state lock).
-     * closing==1 is terminal: enter_op rejects new ops (so no
-     * new start), and recv_state may only move 1->2->0 toward
-     * stopped, never back to running. */
+     * Two-axis invariant (R5; mechanismized R7): header state
+     * machine is closing (atomic) x recv_state (state lock).
+     * All recv_state writes go through
+     * ipc_recv_state_transition's table; start re-checks
+     * closing under the state lock before creating the
+     * thread, so close-vs-start cannot leave a running
+     * thread behind close's stop+drain. */
     _Atomic int closing;
     _Atomic int in_flight;
     _Atomic int ref_count;
@@ -1892,11 +1963,11 @@ static void ipc_stop_internal(IpcChannel* ch) {
     ipc_wait_warn_init(&stop_warn);
     for (;;) {
         ipc_state_lock(ch);
-        if (ch->recv_state == 0) {
+        if (ch->recv_state == IPC_RECV_STOPPED) {
             ipc_state_unlock(ch);
             return;
         }
-        if (ch->recv_state == 2) {
+        if (ch->recv_state == IPC_RECV_STOPPING) {
             ipc_state_unlock(ch);
             usleep(1000);
             uint64_t waited_sec = 0;
@@ -1907,7 +1978,9 @@ static void ipc_stop_internal(IpcChannel* ch) {
                         (unsigned long long)waited_sec, ch->channel_name);
             continue;
         }
-        ch->recv_state = 2;
+        ipc_recv_state_transition(&ch->recv_state,
+                                  IPC_RECV_STOPPING,
+                                  ch->channel_name);
         atomic_store_explicit(&ch->recv_running, 0, memory_order_release);
         pthread_t thread = ch->recv_thread;
         ipc_state_unlock(ch);
@@ -1924,12 +1997,24 @@ static void ipc_stop_internal(IpcChannel* ch) {
             ipc_wait_warn_init(&join_warn);
             for (;;) {
                 struct timespec deadline;
-                clock_gettime(CLOCK_MONOTONIC, &deadline);
+                /* pthread_timedjoin_np abstime is CLOCK_REALTIME
+                 * (R7 fix: R6 passed a MONOTONIC deadline, i.e.
+                 * an abstime in the past -- every slice returned
+                 * ETIMEDOUT immediately and the join busy-spun
+                 * until the thread exited; the due-gated WARN
+                 * masked it). */
+                clock_gettime(CLOCK_REALTIME, &deadline);
                 deadline.tv_sec += 5;
                 int rc = pthread_timedjoin_np(thread, NULL, &deadline);
                 if (rc == 0) break;
                 if (rc != ETIMEDOUT) {
-                    pthread_join(thread, NULL);
+                    int jrc = pthread_join(thread, NULL);
+                    if (jrc != 0)
+                        fprintf(stderr, "[ipc_channel] stop join "
+                                        "failed (timedjoin rc %d, "
+                                        "join rc %d, channel '%s'); "
+                                        "recv thread state unknown\n",
+                                rc, jrc, ch->channel_name);
                     break;
                 }
                 uint64_t waited_sec = 0;
@@ -1946,7 +2031,9 @@ static void ipc_stop_internal(IpcChannel* ch) {
         pthread_join(thread, NULL);
 #endif
         ipc_state_lock(ch);
-        ch->recv_state = 0;
+        ipc_recv_state_transition(&ch->recv_state,
+                                  IPC_RECV_STOPPED,
+                                  ch->channel_name);
         ipc_state_unlock(ch);
         return;
     }
@@ -1954,7 +2041,7 @@ static void ipc_stop_internal(IpcChannel* ch) {
 
 static bool ipc_is_recv_thread(IpcChannel* ch) {
     ipc_state_lock(ch);
-    bool self = ch->recv_state == 1 &&
+    bool self = ch->recv_state == IPC_RECV_RUNNING &&
                 pthread_equal(ch->recv_thread_id, pthread_self());
     ipc_state_unlock(ch);
     return self;
@@ -2431,9 +2518,11 @@ int ipc_channel_start(IpcChannel* ch) {
     if (!ipc_enter_op(ch)) return ERR_IO;
     ipc_state_lock(ch);
     int rc = 0;
-    if (ch->recv_state == 1) {
+    if (atomic_load_explicit(&ch->closing, memory_order_acquire)) {
+        rc = ERR_IO;  /* close won the race: never start (R7) */
+    } else if (ch->recv_state == IPC_RECV_RUNNING) {
         /* already running: idempotent */
-    } else if (ch->recv_state == 2) {
+    } else if (ch->recv_state == IPC_RECV_STOPPING) {
         rc = ERR_IO;  /* stopping: busy, retry (no double-start) */
     } else {
         atomic_store_explicit(&ch->recv_running, 1, memory_order_release);
@@ -2447,7 +2536,9 @@ int ipc_channel_start(IpcChannel* ch) {
             rc = ERR_IO;
         } else {
             ch->recv_thread_id = ch->recv_thread;
-            ch->recv_state = 1;
+            ipc_recv_state_transition(&ch->recv_state,
+                                      IPC_RECV_RUNNING,
+                                      ch->channel_name);
         }
     }
     ipc_state_unlock(ch);
