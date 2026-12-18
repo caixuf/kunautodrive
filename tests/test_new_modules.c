@@ -23,6 +23,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
 
 /* ── 测试宏 ─────────────────────────────────────────────── */
 
@@ -1110,6 +1111,135 @@ static void test_bus_qos_timing_concurrent_flip(void) {
     PASS();
 }
 
+
+/* R5 负例：loan 哈希索引满仓定位 + cb 帧栈 OOM 注入记账 */
+
+static void test_bus_loan_hash_full_registry(void) {
+    TEST("bus loan hash index at 4096 outstanding");
+    MessageBus* bus = message_bus_create("test_loan_hash");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/loanhash", capture_cb, &c);
+    static ShmPayloadRef refs[4096];
+    static void* ptrs[4096];
+    int failures = 0;
+    for (int i = 0; i < 4096; i++)
+        if (message_bus_loan_begin(bus, 1024, &refs[i], &ptrs[i]) != 0)
+            failures++;
+    ASSERT_EQ(failures, 0, "4096 outstanding begins");
+    ShmPayloadRef extra; void* ep = NULL;
+    ASSERT_EQ(message_bus_loan_begin(bus, 1024, &extra, &ep),
+              ERR_OVERFLOW, "4097th outstanding rejected");
+    /* 伪造 ref 哈希定位不到、不误杀真 loan */
+    ShmPayloadRef forged = refs[2048];
+    forged.size += 1024;
+    ASSERT_EQ(message_bus_loan_abort(bus, &forged), ERR_NOT_FOUND,
+              "forged abort not found");
+    memset(ptrs[2048], 'H', 1024);
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanhash", "t", NULL,
+                                      &refs[2048], ptrs[2048], 1024),
+              0, "middle loan commit via hash");
+    block_wait_entered(&c, 1);
+    /* 逆序 abort 全部：旧线性扫描满仓 O(n^2) 持锁，哈希应远快于
+     * 2s 上界（高负载下仍宽裕）。 */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    failures = 0;
+    for (int i = 4095; i >= 0; i--) {
+        if (i == 2048) continue;
+        if (message_bus_loan_abort(bus, &refs[i]) != 0) failures++;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double elapsed = (double)(t1.tv_sec - t0.tv_sec) +
+                     (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    ASSERT_EQ(failures, 0, "abort all outstanding");
+    ASSERT(elapsed < 2.0, "full-registry abort took %.3fs", elapsed);
+    ASSERT_EQ(message_bus_loan_begin(bus, 1024, &extra, &ep), 0,
+              "begin after mass abort");
+    ASSERT_EQ(message_bus_loan_abort(bus, &extra), 0, "cleanup abort");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static int g_svc_calls;
+static void counting_svc_handler(const Message* req, Message* reply,
+                                 void* ud) {
+    (void)ud; g_svc_calls++;
+    reply->data_size = req->data_size;
+    if (req->data_size > 0) memcpy(reply->data, req->data, req->data_size);
+}
+
+static void test_bus_cb_oom_injection_accounting(void) {
+    TEST("bus cb frame OOM injection plain/zc/svc accounting");
+    int v = 7;
+    /* plain：注入 1 次，回调跳过、全局+topic 两账都记，之后恢复 */
+    setenv("FLOW_MSG_BUS_CB_OOM_INJECT", "1", 1);
+    MessageBus* bus = message_bus_create("test_cb_oom_plain");
+    unsetenv("FLOW_MSG_BUS_CB_OOM_INJECT");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/cboom", capture_cb, &c);
+    ASSERT_EQ(message_bus_publish(bus, "t/cboom", "t", &v, sizeof(v)),
+              0, "publish queued");
+    uint64_t dropped = 0;
+    for (int i = 0; i < 200 && dropped != 1; i++) {
+        usleep(10000);
+        message_bus_get_stats(bus, NULL, NULL, &dropped);
+    }
+    ASSERT(dropped == 1, "plain OOM skip counted globally (%lu)",
+           (unsigned long)dropped);
+    TopicStats ts;
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/cboom", &ts), 0,
+              "topic stats");
+    ASSERT(ts.drop_count == 1, "plain OOM skip counted per-topic (%lu)",
+           (unsigned long)ts.drop_count);
+    pthread_mutex_lock(&c.m); int cnt = c.count; pthread_mutex_unlock(&c.m);
+    ASSERT_EQ(cnt, 0, "plain callback skipped under OOM");
+    ASSERT_EQ(message_bus_publish(bus, "t/cboom", "t", &v, sizeof(v)),
+              0, "publish after injection exhausted");
+    block_wait_entered(&c, 1);
+    message_bus_destroy(bus);
+
+    /* zc：注入 1 次，回调跳过、返回值不冒充已通知，之后恢复 */
+    setenv("FLOW_MSG_BUS_CB_OOM_INJECT", "1", 1);
+    bus = message_bus_create("test_cb_oom_zc");
+    unsetenv("FLOW_MSG_BUS_CB_OOM_INJECT");
+    message_bus_subscribe_zero_copy(bus, "t/cboomzc", counting_zc_cb, NULL);
+    g_zc_calls = 0;
+    ASSERT_EQ(message_bus_publish_zero_copy(bus, "t/cboomzc", "t",
+                                            &v, sizeof(v)),
+              0, "zc OOM skip returns 0 notified");
+    ASSERT_EQ(g_zc_calls, 0, "zc callback skipped under OOM");
+    message_bus_get_stats(bus, NULL, NULL, &dropped);
+    ASSERT(dropped == 1, "zc OOM skip counted (%lu)",
+           (unsigned long)dropped);
+    ASSERT_EQ(message_bus_publish_zero_copy(bus, "t/cboomzc", "t",
+                                            &v, sizeof(v)),
+              1, "zc after injection exhausted");
+    ASSERT_EQ(g_zc_calls, 1, "zc callback runs after injection");
+    message_bus_destroy(bus);
+
+    /* svc：注入 1 次，handler 不执行、请求方得 ERR_INTERNAL 不冒充
+     * 空回复，之后恢复 */
+    setenv("FLOW_MSG_BUS_CB_OOM_INJECT", "1", 1);
+    bus = message_bus_create("test_cb_oom_svc");
+    unsetenv("FLOW_MSG_BUS_CB_OOM_INJECT");
+    g_svc_calls = 0;
+    message_bus_register_service(bus, "svc/cboom",
+                                 counting_svc_handler, NULL);
+    Message reply;
+    memset(&reply, 0, sizeof(reply));
+    ASSERT_EQ(message_bus_request(bus, "svc/cboom", "t", &v, sizeof(v),
+                                  &reply, 2000),
+              ERR_INTERNAL, "svc OOM skip explicit internal error");
+    ASSERT_EQ(g_svc_calls, 0, "svc handler skipped under OOM");
+    memset(&reply, 0, sizeof(reply));
+    ASSERT_EQ(message_bus_request(bus, "svc/cboom", "t", &v, sizeof(v),
+                                  &reply, 2000),
+              0, "svc after injection exhausted");
+    ASSERT_EQ(g_svc_calls, 1, "svc handler runs after injection");
+    message_bus_destroy(bus);
+    PASS();
+}
+
 typedef struct {
     MessageBus* bus;
     volatile int unsub_done;
@@ -1958,6 +2088,8 @@ int main(void) {
     test_bus_loan_expired_commit_consumes();
     test_bus_topic_table_full_rejects();
     test_bus_qos_timing_concurrent_flip();
+    test_bus_loan_hash_full_registry();
+    test_bus_cb_oom_injection_accounting();
     test_bus_cross_callback_unsubscribe_waits();
     test_bus_slot_generation_isolation();
     test_bus_tls_deep_nesting_destroy();

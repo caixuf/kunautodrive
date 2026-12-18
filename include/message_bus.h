@@ -196,8 +196,14 @@ void message_bus_destroy(MessageBus* bus);
  * @param size   数据字节数（<= MSG_ARENA_MAX_PAYLOAD_SIZE；超过内联容量
  *               走 ShmArena，arena 不可用时 ERR_OVERFLOW）
  * @return 0 已入队；ERR_OVERFLOW 队列满、QoS 丢弃（DROP_LATEST/
- *         BLOCK 超时）或 topic 条目表满（128 个不同 topic 后新 topic
- *         拒绝入队，不再无 QoS/统计照常发布）——丢弃如实报错，
+ *         BLOCK 超时）或 topic 条目表满——条目表上限 128 是 bus
+ *         生命周期内**累计**不同 topic 数（含 set_topic_qos 预建），
+ *         条目不回收（名字不变是无锁读不变式，回收须先原子化
+ *         名字存储）；表满后新 topic 在 publish/publish_typed/
+ *         publish_loaned/publish_zero_copy/loan_commit 五条路径
+ *         一律 ERR_OVERFLOW 拒绝（loaned 不替 release、zero_copy
+ *         不先投回调、loan_commit 退回可改投已有 topic），不再
+ *         无 QoS/统计照常发布——丢弃如实报错，
  *         绝不冒充发布成功；
  *         ERR_INVALID_PARAM 参数非法；ERR_BUSY 总线正在销毁
  */
@@ -217,8 +223,9 @@ int message_bus_publish_typed(MessageBus* bus, const char* topic, const char* se
 
 /**
  * 异步借用发布。总线不复制 payload，分发完成后调用 release_fn。
- * 成功（0）返回后 payload 所有权转移给总线；失败（含 QoS 丢弃）时
- * 总线不调用 release_fn，所有权仍归调用者负责释放。
+ * 成功（0）返回后 payload 所有权转移给总线；失败（含 QoS 丢弃、
+ * topic 条目表满 ERR_OVERFLOW）时总线不调用 release_fn，
+ * 所有权仍归调用者负责释放。
  * 订阅回调须使用 message_bus_message_data()，不可直接假定 msg->data 有效。
  */
 int message_bus_publish_loaned(MessageBus* bus, const char* topic,
@@ -241,7 +248,8 @@ int message_bus_loan_begin(MessageBus* bus, uint32_t size,
  * ptr 必须与 loan_begin 返回的指针一致（与 ref 解析地址核对），
  * ref 必须与 loan_begin 登记逐字段一致（size/seq_end 伪造放大、
  * 未登记、已消费的重复 commit 均 ERR_INVALID_PARAM 不投递）。
- * actual_size 不得超过 loan 实际分配大小。 */
+ * actual_size 不得超过 loan 实际分配大小。topic 条目表满时
+ * ERR_OVERFLOW，loan 退回待 commit 可改投已有 topic 或 abort。 */
 int message_bus_loan_commit(MessageBus* bus, const char* topic,
                             const char* sender, const char* type_name,
                             const ShmPayloadRef* ref, const void* ptr,
@@ -379,7 +387,8 @@ int message_bus_unsubscribe_zero_copy(MessageBus*      bus,
  * @param data      指向待发布数据的指针（函数返回前始终有效）
  * @param data_size 数据字节数（<= MSG_ARENA_MAX_PAYLOAD_SIZE）
  * @return 成功通知的零拷贝订阅者数量；copy 路径入队失败/QoS 丢弃时
- *         返回负错误码（即使零拷贝订阅者已通知）；参数非法
+ *         返回负错误码（即使零拷贝订阅者已通知）；topic 条目表满
+ *         时在通知零拷贝回调之前 ERR_OVERFLOW（不部分投递）；参数非法
  *         ERR_INVALID_PARAM。remap 对两条路径同口径生效。
  */
 int message_bus_publish_zero_copy(MessageBus*  bus,

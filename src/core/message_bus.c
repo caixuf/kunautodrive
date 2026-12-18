@@ -381,10 +381,23 @@ struct MessageBus {
         ShmPayloadRef ref;
         int state;      /**< 0=空槽 1=待 commit 2=commit 中 3=begin 预留中 */
         int next_free;  /**< state==0 时的空闲链表后继，-1=链尾 */
+        int hash_next;  /**< state 1/2 时的哈希链后继，-1=链尾 */
     }* loans;
     int loans_cap;
     int loans_free_head; /**< 空闲槽链表头，-1=无空闲（begin 免 O(n) 扫描） */
+    /* commit/abort 按 ref 全字段哈希定位：旧实现持 loan_mutex 线性
+     * 扫至多 4096 槽，满仓批量放弃 O(n^2) 且阻塞全部 loan 操作
+     * （两席 R4）。桶数=上限 2 倍，链长期望 <1；槽位下标在
+     * realloc 后不变，链不因扩容失效。 */
+#define BUS_LOAN_HASH_BUCKETS 8192
+    int loan_buckets[BUS_LOAN_HASH_BUCKETS];
     pthread_mutex_t loan_mutex;
+    /* cb 帧栈 OOM 故障注入（默认 0=关）：create 时读
+     * FLOW_MSG_BUS_CB_OOM_INJECT=<n>，前 n 次 bus_cb_push 模拟
+     * realloc 失败。R3/R4 两轮 OOM 跳过记账只有代码审查、无注入
+     * 实测（可靠性席 R4）；注入面显式开启才生效且 create 打 WARN，
+     * 不静默改变生产行为。 */
+    atomic_int cb_oom_inject_remaining;
 };
 
 /* 分配一块 Message：优先复用池块，池空才 malloc（避免每条 64KB 分配） */
@@ -482,6 +495,12 @@ static void bus_tls_ensure_cleanup(void) {
 }
 
 static bool bus_cb_push(MessageBus* bus, int kind, const void* entry) {
+    if (atomic_load(&bus->cb_oom_inject_remaining) > 0 &&
+        atomic_fetch_sub(&bus->cb_oom_inject_remaining, 1) > 0) {
+        LOG_ERROR("message_bus", "callback frame stack OOM "
+                  "(injected): callback skipped");
+        return false;
+    }
     bus_tls_ensure_cleanup();
     if (tls_cb_depth == tls_cb_cap) {
         int ncap = tls_cb_cap ? tls_cb_cap * 2 : 16;
@@ -1421,6 +1440,27 @@ MessageBus* message_bus_create(const char* bus_name) {
     atomic_init(&bus->sub_count, 0);
     pthread_mutex_init(&bus->loan_mutex, NULL);
     bus->loans_free_head = -1;
+    for (int i = 0; i < BUS_LOAN_HASH_BUCKETS; i++)
+        bus->loan_buckets[i] = -1;
+    atomic_init(&bus->cb_oom_inject_remaining, 0);
+    {
+        const char* inj = getenv("FLOW_MSG_BUS_CB_OOM_INJECT");
+        if (inj && inj[0]) {
+            char* end = NULL;
+            long n = strtol(inj, &end, 10);
+            if (end && *end == '\0' && n > 0 && n <= 1000000) {
+                atomic_store(&bus->cb_oom_inject_remaining, (int)n);
+                LOG_WARN("message_bus",
+                         "FLOW_MSG_BUS_CB_OOM_INJECT=%ld: first %ld "
+                         "callback frame pushes will fail (fault "
+                         "injection)", n, n);
+            } else {
+                LOG_ERROR("message_bus",
+                          "FLOW_MSG_BUS_CB_OOM_INJECT='%s' invalid: "
+                          "injection disabled", inj);
+            }
+        }
+    }
     pthread_mutex_init(&bus->zc_mutex, NULL);
     pthread_cond_init(&bus->zc_cv, NULL);
     pthread_mutex_init(&bus->svc_mutex, NULL);
@@ -2095,6 +2135,7 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
     }
     pthread_mutex_unlock(&bus->zc_mutex);
 
+    int zc_delivered = 0;
     for (int i = 0; i < snap_count; i++) {
         if (!bus_cb_push(bus, BUS_CB_ZC, snap[i].src)) {
             atomic_fetch_add(&bus->stat_dropped, 1);  /* OOM 跳过显形 */
@@ -2104,6 +2145,7 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
                    data, data_size, snap[i].ud);
         bus_cb_pop(bus, BUS_CB_ZC, snap[i].src);
         atomic_fetch_add(&bus->stat_zc_delivered, 1);
+        zc_delivered++;
     }
     for (int i = 0; i < snap_count; i++)
         atomic_fetch_sub(&snap[i].src->in_flight, 1);
@@ -2118,7 +2160,9 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
     int copy_ret = publish_typed_impl(bus, resolved_topic, sender, NULL,
                                       data, data_size, true);
     bus_api_leave(bus);
-    return copy_ret != 0 ? copy_ret : snap_count;
+    /* 返回实际通知数：OOM 跳过的回调不算通知（旧实现返回快照数，
+     * 跳过也报已通知）。 */
+    return copy_ret != 0 ? copy_ret : zc_delivered;
 }
 
 /* ── Stats ───────────────────────────────────────────── */
@@ -2464,6 +2508,7 @@ ShmArena* message_bus_arena(MessageBus* bus) {
  * 的短暂窗口，上限防 begin 不 commit 无界积压。满时 loan_begin
  * 显式 ERR_OVERFLOW，不静默丢登记（丢了 commit 必被拒、更误导）。 */
 #define BUS_MAX_OUTSTANDING_LOANS 4096
+static void bus_loan_hash_insert_locked(MessageBus* bus, int slot);
 
 int message_bus_loan_begin(MessageBus* bus, uint32_t size,
                            ShmPayloadRef* out_ref, void** out_ptr) {
@@ -2518,6 +2563,7 @@ int message_bus_loan_begin(MessageBus* bus, uint32_t size,
     pthread_mutex_lock(&bus->loan_mutex);
     bus->loans[slot].ref = *out_ref;
     bus->loans[slot].state = 1;
+    bus_loan_hash_insert_locked(bus, slot);
     pthread_mutex_unlock(&bus->loan_mutex);
     bus_api_leave(bus);
     return 0;
@@ -2535,16 +2581,61 @@ static bool bus_loan_ref_matches(const ShmPayloadRef* r,
  * state=2 防并发重复 commit 同一 loan；commit 失败由
  * bus_loan_settle 退回待 commit 可重试（终态失败直接销账），
  * 成功销账。返回槽位号，-1=未登记/不一致/已在 commit 中。 */
+static uint32_t bus_loan_hash(const ShmPayloadRef* r) {
+    uint64_t h = 1469598103934665603ULL;
+    const uint64_t fields[] = {
+        r->arena_id, r->generation, r->offset,
+        r->size, r->flags, r->seq_end,
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        h ^= fields[i] + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h *= 1099511628211ULL;
+    }
+    return (uint32_t)(h >> 32) ^ (uint32_t)h;
+}
+
+/* 调用方须持 loan_mutex。 */
+static void bus_loan_hash_insert_locked(MessageBus* bus, int slot) {
+    unsigned b = bus_loan_hash(&bus->loans[slot].ref) &
+                 (BUS_LOAN_HASH_BUCKETS - 1);
+    bus->loans[slot].hash_next = bus->loan_buckets[b];
+    bus->loan_buckets[b] = slot;
+}
+
+/* 调用方须持 loan_mutex；槽位不在链上时无操作。 */
+static void bus_loan_hash_remove_locked(MessageBus* bus, int slot) {
+    unsigned b = bus_loan_hash(&bus->loans[slot].ref) &
+                 (BUS_LOAN_HASH_BUCKETS - 1);
+    int* cur = &bus->loan_buckets[b];
+    while (*cur >= 0) {
+        if (*cur == slot) {
+            *cur = bus->loans[slot].hash_next;
+            bus->loans[slot].hash_next = -1;
+            return;
+        }
+        cur = &bus->loans[*cur].hash_next;
+    }
+}
+
+/* 按 ref 全字段哈希定位已登记槽位（state 1/2），未登记返回 -1。
+ * 调用方须持 loan_mutex。链上只挂 state 1/2 槽位，begin 预留
+ * （state=3）与空槽不入链，伪造 ref 哈希落空链即拒绝。 */
+static int bus_loan_find_locked(MessageBus* bus, const ShmPayloadRef* ref) {
+    unsigned b = bus_loan_hash(ref) & (BUS_LOAN_HASH_BUCKETS - 1);
+    for (int i = bus->loan_buckets[b]; i >= 0;
+         i = bus->loans[i].hash_next) {
+        if (bus_loan_ref_matches(&bus->loans[i].ref, ref)) return i;
+    }
+    return -1;
+}
+
 static int bus_loan_claim(MessageBus* bus, const ShmPayloadRef* ref) {
     int slot = -1;
     pthread_mutex_lock(&bus->loan_mutex);
-    for (int i = 0; i < bus->loans_cap; i++) {
-        if (bus->loans[i].state != 1) continue;
-        if (bus_loan_ref_matches(&bus->loans[i].ref, ref)) {
-            bus->loans[i].state = 2;
-            slot = i;
-            break;
-        }
+    int i = bus_loan_find_locked(bus, ref);
+    if (i >= 0 && bus->loans[i].state == 1) {
+        bus->loans[i].state = 2;
+        slot = i;
     }
     pthread_mutex_unlock(&bus->loan_mutex);
     return slot;
@@ -2555,6 +2646,7 @@ static void bus_loan_settle(MessageBus* bus, int slot, bool consumed) {
     pthread_mutex_lock(&bus->loan_mutex);
     if (slot < bus->loans_cap && bus->loans[slot].state == 2) {
         if (consumed) {
+            bus_loan_hash_remove_locked(bus, slot);
             bus->loans[slot].state = 0;
             bus->loans[slot].next_free = bus->loans_free_head;
             bus->loans_free_head = slot;
@@ -2574,19 +2666,17 @@ int message_bus_loan_abort(MessageBus* bus, const ShmPayloadRef* ref) {
      * （两席亲跑实锤），除 destroy 外无恢复。 */
     int ret = ERR_NOT_FOUND;
     pthread_mutex_lock(&bus->loan_mutex);
-    for (int i = 0; i < bus->loans_cap; i++) {
-        if (bus->loans[i].state != 1 && bus->loans[i].state != 2)
-            continue;
-        if (!bus_loan_ref_matches(&bus->loans[i].ref, ref)) continue;
+    int i = bus_loan_find_locked(bus, ref);
+    if (i >= 0) {
         if (bus->loans[i].state == 2) {
             ret = ERR_BUSY;   /* commit 进行中，不与 claim 抢账 */
-        } else {
+        } else if (bus->loans[i].state == 1) {
+            bus_loan_hash_remove_locked(bus, i);
             bus->loans[i].state = 0;
             bus->loans[i].next_free = bus->loans_free_head;
             bus->loans_free_head = i;
             ret = 0;
         }
-        break;
     }
     pthread_mutex_unlock(&bus->loan_mutex);
     bus_api_leave(bus);
