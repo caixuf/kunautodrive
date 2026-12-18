@@ -181,13 +181,22 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
     const double ch = cos(pose->ego_heading);
     const double sh = sin(pose->ego_heading);
 
-    /* 先收有效簇，再把同一目标的碎片并回一个（见上面的说明） */
+    /* 先收有效簇，再把同一目标的碎片并回一个（见上面的说明）。
+     * R13 截断显形：有效簇超容量不静默丢弃，整帧置
+     * TRUNCATED 位（碎片合并只在容量内进行，超容量簇
+     * 未参与合并即部分帧，保守显形）。 */
     ClusterBounds merged[PERCEPTION_MAX_OBSTACLES];
     int n_merged = 0;
-    for (int ci = 0; ci < n_clusters && n_merged < (int)PERCEPTION_MAX_OBSTACLES; ci++) {
+    uint32_t n_valid = 0;
+    for (int ci = 0; ci < n_clusters; ci++) {
         if (clusters[ci].point_count < 3) continue;
-        merged[n_merged++] = clusters[ci];
+        n_valid++;
+        if (n_merged < (int)PERCEPTION_MAX_OBSTACLES)
+            merged[n_merged++] = clusters[ci];
     }
+    if (n_valid > PERCEPTION_MAX_OBSTACLES)
+        out->degraded = (uint8_t)(out->degraded |
+                                  PERCEPTION_DEGRADED_TRUNCATED);
     n_merged = fragment_merge_inplace(merged, n_merged);
 
     uint32_t n = 0;

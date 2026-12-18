@@ -150,6 +150,17 @@ static void test_post_truncate(void) {
     int n = bev_post_to_obstacle_list(&ol, dets, 200, 1, 2, 3.5, 0);
     CHECK(n == BEV_POST_MAX_DET);   /* 截断到 128 */
     CHECK(ol.count == BEV_POST_MAX_DET);
+    /* R13 截断显形：旧入口置 TRUNCATED 位、ex 版回填数 */
+    CHECK((ol.degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0);
+    uint32_t truncated = 0;
+    memset(&ol, 0, sizeof(ol));
+    CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 200, 1, 2, 3.5, 0,
+                                       &truncated) == BEV_POST_MAX_DET);
+    CHECK(truncated == 72);
+    truncated = 99;
+    CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 3, 1, 2, 3.5, 0,
+                                       &truncated) == 3);
+    CHECK(truncated == 0);
     printf("PASS test_post_truncate (%d)\n", n);
 }
 
@@ -340,7 +351,7 @@ static void test_cnn_native_inference(void) {
 #endif
 
     BevPostDet dets[BEV_POST_MAX_DET];
-    int n_dets = bev_cnn_decode(&model, out_feat, 10 * 88 * 88, &cfg, 0.0, 0.0, dets, BEV_POST_MAX_DET);
+    int n_dets = bev_cnn_decode(&model, out_feat, 10 * 88 * 88, &cfg, 0.0, 0.0, dets, BEV_POST_MAX_DET, NULL);
     printf("INFO decoded detections: %d targets\n", n_dets);
     CHECK(n_dets >= 2);
 
@@ -561,24 +572,24 @@ static void test_forward_capacity_finiteness_r11(void) {
     BevPostDet dets[BEV_POST_MAX_DET];
     memset(out, 0, sizeof(out));
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == 0);
+                         dets, BEV_POST_MAX_DET, NULL) == 0);
     out[0] = NAN;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     out[0] = INFINITY;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     out[0] = 0.0f;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4 - 1, &cfg, 0.0,
-                         0.0, dets, BEV_POST_MAX_DET) == -1);
+                         0.0, dets, BEV_POST_MAX_DET, NULL) == -1);
     /* 峰值置信度 >1 钳 [0,1]；回归头 NaN 整帧 -1 */
     out[(0 * 4 + 1) * 4 + 1] = 2.0f;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == 1);
+                         dets, BEV_POST_MAX_DET, NULL) == 1);
     CHECK(dets[0].confidence == 1.0f);
     out[(8 * 4 + 1) * 4 + 1] = NAN;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     bev_cnn_free(&model);
     remove(path);
 
@@ -628,40 +639,40 @@ static void test_decode_domain_r12(void) {
     out[(7 * 4 + 1) * 4 + 1] = 4.6f;   /* l */
     out[(8 * 4 + 1) * 4 + 1] = 80.0f;  /* vx 域界 */
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == 1);
+                         dets, BEV_POST_MAX_DET, NULL) == 1);
     CHECK(dets[0].vx == 80.0f);
     out[(8 * 4 + 1) * 4 + 1] = 1.0e30f;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     out[(8 * 4 + 1) * 4 + 1] = 0.0f;
     out[(9 * 4 + 1) * 4 + 1] = -80.1f;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     out[(9 * 4 + 1) * 4 + 1] = 0.0f;
     out[(0 * 4 + 1) * 4 + 1] = 1.0e30f;  /* 置信度毛值 */
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     out[(0 * 4 + 1) * 4 + 1] = 0.9f;
     out[(4 * 4 + 1) * 4 + 1] = 100.0f;   /* dx 毛值 */
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     out[(4 * 4 + 1) * 4 + 1] = 0.0f;
     out[(6 * 4 + 1) * 4 + 1] = 1.0e30f;  /* w 毛值 */
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     out[(6 * 4 + 1) * 4 + 1] = 2.0f;
     /* range 量级：极大/极小拒绝，域界 1000 通过（确证空/峰） */
     BevPreConfig bad = cfg; bad.range_x = 1.0e308;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &bad, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     bad = cfg; bad.range_y_half = 1.0e-9;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &bad, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     bad = cfg; bad.range_x = 1000.0; bad.range_y_half = 0.5;
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &bad, 0.0, 0.0,
-                         dets, BEV_POST_MAX_DET) == 1);
+                         dets, BEV_POST_MAX_DET, NULL) == 1);
     CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 1.0e30,
-                         dets, BEV_POST_MAX_DET) == -1);
+                         dets, BEV_POST_MAX_DET, NULL) == -1);
     bev_cnn_free(&model);
     remove(path);
 
@@ -685,6 +696,63 @@ static void test_decode_domain_r12(void) {
     CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, NAN, 0) == -1);
     CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, 3.5, 0) == 1);
     printf("PASS test_decode_domain_r12\n");
+}
+
+/* ⑪ R13 负例：热图毛值整段扫描 + decode 截断显形。
+ * 非峰极大/极负整图/超容量峰值计数，域界恢复可用。 */
+static void test_heatmap_raw_truncate_r13(void) {
+    const char* path = "/tmp/kun11_test_model_r13.bin";
+    BevPreConfig cfg;
+    bev_pre_config_default(&cfg);
+    cfg.channels = 6; cfg.h = 4; cfg.w = 4;
+    CHECK(write_test_model(path, 1, 6, 10, 8, 0.01f, 0, 0) == 0);
+    BevCnnModel model;
+    memset(&model, 0, sizeof(model));
+    CHECK(bev_cnn_load(&model, path) == 0);
+    float out[10 * 4 * 4] = {0};
+    BevPostDet dets[BEV_POST_MAX_DET];
+    uint32_t truncated = 99;
+    out[(0 * 4 + 1) * 4 + 1] = 0.9f;
+    out[(6 * 4 + 1) * 4 + 1] = 2.0f;
+    out[(7 * 4 + 1) * 4 + 1] = 4.6f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET, &truncated) == 1);
+    CHECK(truncated == 0);
+    /* 非峰极大值（另一类通道角落）整段扫描拒绝 */
+    out[(1 * 4 + 0) * 4 + 0] = 1.0e30f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET, &truncated) == -1);
+    out[(1 * 4 + 0) * 4 + 0] = -1.0e30f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET, &truncated) == -1);
+    out[(1 * 4 + 0) * 4 + 0] = 0.0f;
+    /* 毛值域界 10 通过钳 1，10.1 拒绝 */
+    out[(0 * 4 + 1) * 4 + 1] = 10.0f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET, &truncated) == 1);
+    CHECK(dets[0].confidence == 1.0f);
+    out[(0 * 4 + 1) * 4 + 1] = 10.1f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET, &truncated) == -1);
+    out[(0 * 4 + 1) * 4 + 1] = 0.9f;
+    /* 第二峰 + max_dets=1：截断计数 1，恢复容量后 2 */
+    out[(0 * 4 + 3) * 4 + 3] = 0.8f;
+    out[(6 * 4 + 3) * 4 + 3] = 2.0f;
+    out[(7 * 4 + 3) * 4 + 3] = 4.6f;
+    truncated = 0;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, 1, &truncated) == 1);
+    CHECK(truncated == 1);
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET, &truncated) == 2);
+    CHECK(truncated == 0);
+    /* 超容量峰值域外仍整帧 -1，不被截断吞掉 */
+    out[(8 * 4 + 3) * 4 + 3] = 1.0e30f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, 1, &truncated) == -1);
+    bev_cnn_free(&model);
+    remove(path);
+    printf("PASS test_heatmap_raw_truncate_r13\n");
 }
 
 /* ⑪ R4 负例：51 量程外有限点 + 49 NaN。R3 口径 valid=51 判发布，
@@ -885,6 +953,7 @@ int main(void) {
     test_model_contract_r10();
     test_forward_capacity_finiteness_r11();
     test_decode_domain_r12();
+    test_heatmap_raw_truncate_r13();
     test_post_mapping();
     test_post_lane_oneway();
     test_post_truncate();

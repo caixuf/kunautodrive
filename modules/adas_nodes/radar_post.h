@@ -27,6 +27,7 @@
  */
 
 #include "adas_msgs_gen.h"
+#include "perception_contract.h"  /* R13 TRUNCATED 位单源 */
 #include "radar_model.h"
 
 #include <math.h>
@@ -86,7 +87,12 @@ static inline uint32_t radar_frame_to_obstacles(const RadarFrame* frame,
     out->frame_id = frame->frame_id;
 
     uint32_t cap = frame->count;
-    if (cap > RADAR_MAX_TARGETS) cap = RADAR_MAX_TARGETS;
+    if (cap > RADAR_MAX_TARGETS) {
+        cap = RADAR_MAX_TARGETS;
+        /* R13 截断显形：超容量量测不静默丢弃。 */
+        out->degraded = (uint8_t)(out->degraded |
+                                  PERCEPTION_DEGRADED_TRUNCATED);
+    }
 
     uint32_t n = 0;
     for (uint32_t i = 0; i < cap; i++) {
@@ -146,7 +152,6 @@ static inline uint32_t radar_merge_into_obstacles(const ObstacleList* radar,
 
     uint32_t added = 0;
     for (uint32_t i = 0; i < radar->count && i < RADAR_OBSTACLE_CAPACITY; i++) {
-        if (out->count >= RADAR_OBSTACLE_CAPACITY) break;
         const Obstacle* cand = &radar->obstacles[i];
 
         int duplicate = 0;
@@ -157,7 +162,14 @@ static inline uint32_t radar_merge_into_obstacles(const ObstacleList* radar,
             if (dx * dx + dy * dy <= r2) { duplicate = 1; break; }
         }
         if (duplicate) continue;
-
+        /* R13 截断显形：主帧已满且雷达目标非重复被丢弃
+         * 时置 TRUNCATED 位（全重复不算截断，继续扫描
+         * 判定不提前 break）。 */
+        if (out->count >= RADAR_OBSTACLE_CAPACITY) {
+            out->degraded = (uint8_t)(out->degraded |
+                                      PERCEPTION_DEGRADED_TRUNCATED);
+            continue;
+        }
         out->obstacles[out->count++] = *cand;
         added++;
     }

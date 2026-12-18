@@ -85,6 +85,7 @@ static struct {
     uint64_t started_wall_us;            /* monotonic init 时刻（health 宽限） */
     uint32_t stale_drop_count;
     uint32_t bad_frame_count;
+    uint32_t truncated_events; /* R13 边界截断帧数 */
 } g;
 
 /* ── Smoothstep road center (matches road_geometry.h) ───── */
@@ -111,7 +112,7 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     if (!cJSON_IsNumber(jh)) jh = cJSON_GetObjectItemCaseSensitive(root, "hdg");
     if (!cJSON_IsNumber(jx) || !isfinite(jx->valuedouble) ||
         !cJSON_IsNumber(jy) || !isfinite(jy->valuedouble) ||
-        !cJSON_IsNumber(jh) || !isfinite(jh->valuedouble)) {
+        !cJSON_IsNumber(jh) || !perception_heading_ok(jh->valuedouble)) {
         if (++g.bad_frame_count % 50 == 1)
             LOG_WARN("lane_detection",
                      "vehicle/state content invalid (bad=%u) — not refreshing freshness",
@@ -242,7 +243,10 @@ static const char* boundary_type(int boundary_idx, int total_boundaries) {
 static int lane_detection_execute(TaskBase* task) {
     pthread_setname_np(pthread_self(), "lane_detect");
 
-    long period_us = (g.frequency_hz > 0.0)
+    /* R13 频率纵深：域外（params 入口已拒绝，此处防
+     * 直调/内存损坏）回默认 10Hz，极小值不强转溢出
+     * 近乎永睡、极大值不忙等。 */
+    long period_us = perception_frequency_ok(g.frequency_hz)
         ? (long)(1000000.0 / g.frequency_hz)
         : 100000L;  /* default 10 Hz */
 
@@ -269,10 +273,22 @@ static int lane_detection_execute(TaskBase* task) {
             }
         }
 
-        /* Number of boundaries = lane_count + 1 */
-        int num = g.lane_count + 1;
+        /* Number of boundaries = lane_count + 1。
+         * R13 截断显形：lane_count 域内可达 16（边界
+         * 17 条），出口上限 8 条截断时 JSON 带
+         * truncated/boundaries_total + WARN 计数，
+         * 部分边界不得冒充完整道路。 */
+        int boundaries_total = g.lane_count + 1;
+        int num = boundaries_total;
         if (num < 2) num = 2;          /* at least 2 boundaries */
         if (num > 8) num = 8;          /* clamp to MAX boundaries */
+        const int truncated = boundaries_total > num;
+        if (truncated &&
+            perception_warn_due(++g.truncated_events))
+            LOG_WARN("lane_detection",
+                     "boundaries truncated %d/%d (events=%u) "
+                     "— partial lane frame",
+                     num, boundaries_total, g.truncated_events);
 
         cJSON* root = cJSON_CreateObject();
         cJSON_AddNumberToObject(root, "frame_id", (double)g.frame_id);
@@ -286,6 +302,10 @@ static int lane_detection_execute(TaskBase* task) {
         cJSON_AddNumberToObject(ego_obj, "heading", g.ego_heading);
         cJSON_AddItemToObject(root, "ego", ego_obj);
         cJSON_AddStringToObject(root, "model_frame", "ego_forward_world_x");
+        cJSON_AddBoolToObject(root, "truncated", truncated);
+        cJSON_AddNumberToObject(root, "boundary_count", num);
+        cJSON_AddNumberToObject(root, "boundaries_total",
+                                boundaries_total);
 
         cJSON* boundaries = cJSON_CreateArray();
 
@@ -387,14 +407,59 @@ static int lane_detection_init(MessageBus* bus, Transport* transport,
     g.lane_width = 3.5;
     g.lane_count = 2;
 
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
-        if (p) {
-            cJSON* j;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "frequency_hz")) && cJSON_IsNumber(j))
-                g.frequency_hz = j->valuedouble;
+    /* R13 params 入口（契约 §11，与 perception/bev 同
+     * 口径）：非空须合法 JSON 对象、键不重复、只认
+     * frequency_hz 且 [1,200]Hz。旧口径任意值静默接受
+     * ——0.5Hz 帧间恒判陈旧、1e-12 period 强转溢出
+     * 近乎永睡、拼错键静默回默认。写错 init 失败点名，
+     * 在订阅/广告之前拒绝。 */
+    if (params_json && params_json[0] != '\0') {
+        static const char* const kKnown[] = { "frequency_hz" };
+        const char* end = NULL;
+        cJSON* p = cJSON_ParseWithOpts(params_json, &end, 1);
+        if (!p || !cJSON_IsObject(p)) {
+            LOG_ERROR("lane_detection",
+                      "params_json must be a JSON object: %.64s",
+                      params_json);
             cJSON_Delete(p);
+            return -1;
         }
+        int ok = 1;
+        for (cJSON* c = p->child; c && ok; c = c->next) {
+            if (!c->string ||
+                !perception_param_key_known(
+                    c->string, kKnown,
+                    sizeof(kKnown) / sizeof(kKnown[0]))) {
+                LOG_ERROR("lane_detection", "unknown params key: %s",
+                          c->string ? c->string : "(null)");
+                ok = 0;
+                break;
+            }
+            for (cJSON* d = c->next; d; d = d->next) {
+                if (d->string && strcmp(c->string, d->string) == 0) {
+                    LOG_ERROR("lane_detection",
+                              "duplicate params key: %s", c->string);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(p, "frequency_hz");
+        if (ok && j) {
+            if (!cJSON_IsNumber(j) ||
+                !perception_param_number_ok(
+                    j->valuedouble, PERCEPTION_FREQ_MIN_HZ,
+                    PERCEPTION_FREQ_MAX_HZ, 0, 0) ||
+                !perception_frequency_ok(j->valuedouble)) {
+                LOG_ERROR("lane_detection",
+                          "params frequency_hz out of range/type");
+                ok = 0;
+            } else {
+                g.frequency_hz = j->valuedouble;
+            }
+        }
+        cJSON_Delete(p);
+        if (!ok) return -1;
     }
 
     /* Subscribe to road geometry and vehicle state.

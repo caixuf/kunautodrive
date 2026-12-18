@@ -39,7 +39,9 @@ typedef struct BevPostDet {
  *
  * @param list        目标 ObstacleList（count 会被重写）
  * @param dets        检测目标数组（车体坐标）
- * @param n_dets      有效目标数（>BEV_POST_MAX_DET 截断）
+ * @param n_dets      有效目标数（>BEV_POST_MAX_DET 截断，
+ *                    R13 截断显形：ex 版回填截断数、旧版
+ *                    在 list.degraded 置 TRUNCATED 位）
  * @param frame_id    ObstacleList.frame_id
  * @param n_lanes     车道数
  * @param lane_width  车道宽 m
@@ -51,6 +53,14 @@ int bev_post_to_obstacle_list(void* list,
                               uint32_t frame_id,
                               int n_lanes, double lane_width,
                               int road_oneway);
+/* R13 ex 版：*truncated_out 回填超容量被截目标数
+ * （可为 NULL）；调用方据此置 TRUNCATED 位/计数。 */
+int bev_post_to_obstacle_list_ex(void* list,
+                                 const BevPostDet* dets, int n_dets,
+                                 uint32_t frame_id,
+                                 int n_lanes, double lane_width,
+                                 int road_oneway,
+                                 uint32_t* truncated_out);
 
 #ifdef __cplusplus
 }

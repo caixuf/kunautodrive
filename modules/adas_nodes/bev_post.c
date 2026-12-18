@@ -18,11 +18,13 @@
  * 由于本头文件在编译期强类型，且 perception_node 也是这么用的，故按项目惯例直接引。 */
 #include "adas_msgs_gen.h"
 
-int bev_post_to_obstacle_list(void* list,
-                              const BevPostDet* dets, int n_dets,
-                              uint32_t frame_id,
-                              int n_lanes, double lane_width,
-                              int road_oneway) {
+int bev_post_to_obstacle_list_ex(void* list,
+                                 const BevPostDet* dets, int n_dets,
+                                 uint32_t frame_id,
+                                 int n_lanes, double lane_width,
+                                 int road_oneway,
+                                 uint32_t* truncated_out) {
+    if (truncated_out) *truncated_out = 0;
     if (!list || !dets) return -1;
     ObstacleList* ol = (ObstacleList*)list;
     /* R12 值域门：负计数/车道几何损坏/det 任一字段超域
@@ -34,7 +36,11 @@ int bev_post_to_obstacle_list(void* list,
         ol->count = 0;
         return -1;
     }
-    if (n_dets > BEV_POST_MAX_DET) n_dets = BEV_POST_MAX_DET;
+    if (n_dets > BEV_POST_MAX_DET) {
+        if (truncated_out)
+            *truncated_out = (uint32_t)(n_dets - BEV_POST_MAX_DET);
+        n_dets = BEV_POST_MAX_DET;
+    }
     for (int i = 0; i < n_dets; ++i) {
         const BevPostDet* d = &dets[i];
         if (!perception_det_domain_ok(
@@ -80,5 +86,24 @@ int bev_post_to_obstacle_list(void* list,
         cnt++;
     }
     ol->count = (uint32_t)cnt;
+    return cnt;
+}
+/* R13 旧入口截断显形：超容量时在 list.degraded 置
+ * TRUNCATED 位，部分帧不得冒充完整场景（调用方若
+ * 随后整表重写 degraded 须改用 ex 版合并计数）。 */
+int bev_post_to_obstacle_list(void* list,
+                              const BevPostDet* dets, int n_dets,
+                              uint32_t frame_id,
+                              int n_lanes, double lane_width,
+                              int road_oneway) {
+    uint32_t truncated = 0;
+    int cnt = bev_post_to_obstacle_list_ex(
+        list, dets, n_dets, frame_id, n_lanes, lane_width,
+        road_oneway, &truncated);
+    if (cnt >= 0 && truncated > 0 && list) {
+        ObstacleList* ol = (ObstacleList*)list;
+        ol->degraded = (uint8_t)(ol->degraded |
+                                 PERCEPTION_DEGRADED_TRUNCATED);
+    }
     return cnt;
 }

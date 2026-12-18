@@ -111,6 +111,10 @@ int bev_cnn_forward(const BevCnnModel* model,
  * 容量不合规返回 -1（与确证空场景 0 可区分，调用方
  * 按 producer_fail 停发）；峰值回归头非有限的目标不
  * 产出（纵深，整段门已先行）。
+ * R13：4 类热图毛值整段扫描 |v|<=10，超域整帧 -1；
+ * 峰值超 max_dets 不静默截断——继续扫描计数，
+ * *truncated_out 回填被截目标数（可为 NULL，调用方
+ * 须据此置 TRUNCATED 位），域外峰值仍整帧 -1。
  * @return 解码出的目标数，-1 失败
  */
 int bev_cnn_decode(const BevCnnModel* model,
@@ -119,7 +123,8 @@ int bev_cnn_decode(const BevCnnModel* model,
                    double ego_heading,
                    double ego_y,
                    BevPostDet* dets,
-                   int max_dets);
+                   int max_dets,
+                   uint32_t* truncated_out);
 
 #ifdef __cplusplus
 }

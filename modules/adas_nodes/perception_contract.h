@@ -117,7 +117,10 @@
  *        TS_UNVERIFIED=本帧采样时刻缺失/未来被钳（陈旧门
  *        部分失效）、AUX_STALE=本帧辅助输入曾到达但已陈旧
  *        （或 sensor 位姿从未到达）而回退默认/真值 ego
- *        （R8，见 §9）。完好真实帧 degraded 必须为 0。
+ *        （R8，见 §9）、TRUNCATED=本帧目标数超出口容量被
+ *        截断（R13，峰值/聚类/雷达并入/bev_post 任一面，
+ *        部分帧不得冒充完整场景；截断计数进 debug/WARN）。
+ *        完好真实帧 degraded 必须为 0。
  *        AUX_STALE 是 R8 新增位：R8 前的消费方按未知位判
  *        盖章不一致→降级，方向 fail-closed，不会把回退帧
  *        当完好帧。
@@ -327,7 +330,8 @@ static inline int perception_point_domain_ok(float z, float intensity) {
 #define PERCEPTION_DEGRADED_MODALITY          0x04u /* 降级模态帧 */
 #define PERCEPTION_DEGRADED_TS_UNVERIFIED     0x08u /* 采样时刻缺失/被钳 */
 #define PERCEPTION_DEGRADED_AUX_STALE         0x10u /* 辅助输入陈旧回退默认/真值（R8） */
-#define PERCEPTION_DEGRADED_KNOWN_MASK        0x1Fu
+#define PERCEPTION_DEGRADED_TRUNCATED         0x20u /* 目标超容量截断，部分帧（R13） */
+#define PERCEPTION_DEGRADED_KNOWN_MASK        0x3Fu
 
 /** source 自身是否即假数据源（GT/直通，与 id 打标、FAKE 位
  *  必须一致）。注意覆盖不全（R7）：lidar_driver dry_run 与
@@ -431,11 +435,10 @@ static inline uint64_t perception_resolve_input_timestamp(
  * 位掩码在此组装，不许
  * 手写位运算分叉。ts_kind != PERCEPTION_TS_OK 即采样时刻未经
  * 校验（缺失回退到达/未来钳制），陈旧门部分失效必须显形。 */
-static inline uint32_t perception_degraded_bits(uint32_t dropped_nonfinite,
-                                                int fake_source,
-                                                int degraded_modality,
-                                                int ts_kind,
-                                                int aux_stale) {
+static inline uint32_t perception_degraded_bits_ex(
+        uint32_t dropped_nonfinite, int fake_source,
+        int degraded_modality, int ts_kind, int aux_stale,
+        int truncated) {
     uint32_t bits = 0;
     if (dropped_nonfinite > 0) bits |= PERCEPTION_DEGRADED_PARTIAL_DROP;
     if (fake_source)           bits |= PERCEPTION_DEGRADED_FAKE_SOURCE;
@@ -443,7 +446,17 @@ static inline uint32_t perception_degraded_bits(uint32_t dropped_nonfinite,
     if (ts_kind != PERCEPTION_TS_OK)
         bits |= PERCEPTION_DEGRADED_TS_UNVERIFIED;
     if (aux_stale)             bits |= PERCEPTION_DEGRADED_AUX_STALE;
+    if (truncated)             bits |= PERCEPTION_DEGRADED_TRUNCATED;
     return bits;
+}
+static inline uint32_t perception_degraded_bits(uint32_t dropped_nonfinite,
+                                                int fake_source,
+                                                int degraded_modality,
+                                                int ts_kind,
+                                                int aux_stale) {
+    return perception_degraded_bits_ex(dropped_nonfinite, fake_source,
+                                       degraded_modality, ts_kind,
+                                       aux_stale, 0);
 }
 
 /* R7 盖章一致性（消费侧反查）：生产者 bug/伪造帧的盖章
@@ -629,6 +642,36 @@ static inline int perception_det_domain_ok(
            height >= 0.0f && height <= PERCEPTION_DET_HEIGHT_MAX_M &&
            fabsf(heading) <= 3.14159265f;
 }
+/* R13 热图置信度毛值域（契约 §10）：线性头小超 [0,1]
+ * 钳制，毛值 |v|>10 是模型损坏——选中峰钳成置信度 1
+ * 假目标、非峰极大值压制真峰发确证空帧、极负整图
+ * 假清，三面同处置整帧拒绝。原生 4 类热图与 ONNX
+ * 占据热图整段扫描共用单源，不许只查选中峰。 */
+#define PERCEPTION_HEATMAP_RAW_MAX    10.0f
+static inline int perception_heatmap_raw_ok(float v) {
+    return isfinite(v) && fabsf(v) <= PERCEPTION_HEATMAP_RAW_MAX;
+}
+static inline int perception_heatmap_raw_scan(const float* v, size_t n) {
+    if (!v || n == 0) return 0;
+    for (size_t i = 0; i < n; ++i)
+        if (!perception_heatmap_raw_ok(v[i])) return 0;
+    return 1;
+}
+/* R13 heading 域 + 归一化有界（契约 §10）：输入 heading
+ * 有限且 |h|<=1e6（与 R12 ego_heading 帽同级，超域按
+ * 内容无效整帧不刷新）；差值归一化用 remainder O(1)，
+ * 禁 while 逐圈减 2π——dh=1e30 时旧写法近乎死循环
+ * 挂死发布线程。非有限差值返回 0 由调用方整帧拒绝，
+ * 不产出 NaN heading。 */
+#define PERCEPTION_HEADING_MAX_RAD    1000000.0
+static inline int perception_heading_ok(double h) {
+    return isfinite(h) && fabs(h) <= PERCEPTION_HEADING_MAX_RAD;
+}
+static inline int perception_heading_normalize(double dh, double* out) {
+    if (!out || !isfinite(dh)) return 0;
+    *out = remainder(dh, 6.28318530717958647692);
+    return isfinite(*out) && fabs(*out) <= 3.14159265358979323846;
+}
 
 /* R11 params 入口判定（契约 §11）：已知键表成员判定。
  * 节点 init 遍历 params 对象逐键过此门，拼错/写错节点
@@ -788,14 +831,15 @@ static inline int perception_debug_due(uint64_t last_debug_wall_us,
  * （雷达单独/BEV 直通）仍在 health 窗内，两者分开，消费者据此
  * 区分主模态停发、降级出口活着与节点已死旧零值）。
  * 返回写入长度（不含 NUL），缓冲不足返回 -1 不截断发布。 */
-static inline int perception_format_debug_json(
+static inline int perception_format_debug_json_ex(
         char* buf, size_t cap, const char* node, uint32_t frame_id,
         uint64_t timestamp_us, int publishing, int degraded_publishing,
         uint32_t dropped_nonfinite_total, uint32_t dropped_events,
         uint32_t ts_clamp_count, uint32_t ts_missing_count,
         uint32_t bad_frame_count, uint32_t stale_drop_count,
         uint32_t aux_stale_count, uint32_t aux_reject_count,
-        uint32_t aux_never_count) {
+        uint32_t aux_never_count, uint32_t truncated_total,
+        uint32_t truncated_events) {
     if (!buf || cap == 0 || !node) return -1;
     int n = snprintf(buf, cap,
         "{\"node\":\"%s\",\"frame_id\":%u,\"timestamp_us\":%llu,"
@@ -804,15 +848,31 @@ static inline int perception_format_debug_json(
         "\"ts_clamp_count\":%u,\"ts_missing_count\":%u,"
         "\"bad_frame_count\":%u,\"stale_drop_count\":%u,"
         "\"aux_stale_count\":%u,\"aux_reject_count\":%u,"
-        "\"aux_never_count\":%u}",
+        "\"aux_never_count\":%u,\"truncated_total\":%u,"
+        "\"truncated_events\":%u}",
         node, frame_id, (unsigned long long)timestamp_us,
         publishing ? 1 : 0, degraded_publishing ? 1 : 0,
         dropped_nonfinite_total, dropped_events,
         ts_clamp_count, ts_missing_count, bad_frame_count,
         stale_drop_count, aux_stale_count, aux_reject_count,
-        aux_never_count);
+        aux_never_count, truncated_total, truncated_events);
     if (n < 0 || (size_t)n >= cap) return -1;
     return n;
+}
+static inline int perception_format_debug_json(
+        char* buf, size_t cap, const char* node, uint32_t frame_id,
+        uint64_t timestamp_us, int publishing, int degraded_publishing,
+        uint32_t dropped_nonfinite_total, uint32_t dropped_events,
+        uint32_t ts_clamp_count, uint32_t ts_missing_count,
+        uint32_t bad_frame_count, uint32_t stale_drop_count,
+        uint32_t aux_stale_count, uint32_t aux_reject_count,
+        uint32_t aux_never_count) {
+    return perception_format_debug_json_ex(
+        buf, cap, node, frame_id, timestamp_us, publishing,
+        degraded_publishing, dropped_nonfinite_total, dropped_events,
+        ts_clamp_count, ts_missing_count, bad_frame_count,
+        stale_drop_count, aux_stale_count, aux_reject_count,
+        aux_never_count, 0, 0);
 }
 
 /**

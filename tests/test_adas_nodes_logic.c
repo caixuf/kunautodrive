@@ -1292,6 +1292,98 @@ static void test_perception_contract_r6(void) {
                           NAN, 0.0f, 0.0f, 0.0f, 2.0f, 4.6f,
                           0.9f, 0.0f, 0.0f, 1.5f, 0.0f), 0,
                       "det NaN rejected");
+            /* R13 热图毛值/heading 归一化有界/截断位 */
+            ASSERT_EQ(perception_heatmap_raw_ok(10.0f), 1,
+                      "heatmap raw bound inclusive");
+            ASSERT_EQ(perception_heatmap_raw_ok(10.1f), 0,
+                      "heatmap raw huge rejected");
+            ASSERT_EQ(perception_heatmap_raw_ok(-1e30f), 0,
+                      "heatmap raw negative huge rejected");
+            ASSERT_EQ(perception_heatmap_raw_ok(NAN), 0,
+                      "heatmap raw NaN rejected");
+            {
+                float hm[4] = {0.9f, 0.0f, 0.0f, 1e30f};
+                ASSERT_EQ(perception_heatmap_raw_scan(hm, 4), 0,
+                          "non-peak raw poison scanned");
+                hm[3] = 0.0f;
+                ASSERT_EQ(perception_heatmap_raw_scan(hm, 4), 1,
+                          "clean heatmap passes");
+                ASSERT_EQ(perception_heatmap_raw_scan(hm, 0), 0,
+                          "empty heatmap not valid");
+            }
+            ASSERT_EQ(perception_heading_ok(1000000.0), 1,
+                      "heading bound inclusive");
+            ASSERT_EQ(perception_heading_ok(1e30), 0,
+                      "heading huge rejected");
+            ASSERT_EQ(perception_heading_ok(NAN), 0,
+                      "heading NaN rejected");
+            {
+                double dh = 0.0;
+                ASSERT_EQ(perception_heading_normalize(1e12, &dh), 1,
+                          "huge dh normalized O(1) bounded");
+                ASSERT(dh >= -3.141592653589793 &&
+                       dh <= 3.141592653589793,
+                       "normalized dh in [-pi,pi]");
+                ASSERT_EQ(perception_heading_normalize(
+                              3.141592653589793, &dh), 1,
+                          "pi normalize ok");
+                ASSERT(dh > 3.14, "pi stays pi");
+                ASSERT_EQ(perception_heading_normalize(
+                              -4.71238898038469, &dh), 1,
+                          "-3pi/2 normalize ok");
+                ASSERT(dh > 1.57 && dh < 1.58,
+                       "-3pi/2 wraps to pi/2");
+                ASSERT_EQ(perception_heading_normalize(NAN, &dh), 0,
+                          "NaN dh rejected");
+                ASSERT_EQ(perception_heading_normalize(INFINITY, &dh),
+                          0, "Inf dh rejected");
+                ASSERT_EQ(perception_heading_normalize(0.0, NULL), 0,
+                          "null out rejected");
+            }
+            ASSERT_EQ(perception_degraded_bits_ex(
+                          0, 0, 0, PERCEPTION_TS_OK, 0, 1),
+                      PERCEPTION_DEGRADED_TRUNCATED,
+                      "truncated sets truncated bit");
+            ASSERT_EQ(perception_input_degraded(
+                          PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                          PERCEPTION_DEGRADED_TRUNCATED, 0, 0), 1,
+                      "truncated frame degraded not clean");
+            ASSERT_EQ(perception_stamp_inconsistent(
+                          PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                          PERCEPTION_DEGRADED_TRUNCATED, 0), 0,
+                      "truncated bit known consistent");
+            /* R13 聚类截断显形：129 有效簇 -> 128 + 位 */
+            {
+                static ClusterBounds many[129];
+                memset(many, 0, sizeof(many));
+                for (int i = 0; i < 129; i++) {
+                    many[i].point_count = 3;
+                    many[i].cx = (float)(10 + i * 10);
+                    many[i].cy = 0.0f;
+                    many[i].width = 2.0f;
+                    many[i].length = 4.0f;
+                    many[i].confidence = 0.9f;
+                }
+                PerceptionFramePose pose;
+                memset(&pose, 0, sizeof(pose));
+                pose.frame_id = 1;
+                pose.lane_count = 2;
+                pose.lane_width = 3.5;
+                ObstacleList out;
+                ASSERT_EQ(perception_clusters_to_obstacles(
+                              many, 129, &pose, &out), 128,
+                          "clusters capped at capacity");
+                ASSERT_EQ(out.count, 128, "cluster count capped");
+                ASSERT((out.degraded &
+                        PERCEPTION_DEGRADED_TRUNCATED) != 0,
+                       "cluster truncation visible");
+                ASSERT_EQ(perception_clusters_to_obstacles(
+                              many, 3, &pose, &out), 3,
+                          "clusters recover under capacity");
+                ASSERT_EQ(out.degraded &
+                              PERCEPTION_DEGRADED_TRUNCATED, 0,
+                          "no truncation bit under capacity");
+            }
         }
     }
     /* R8 静态窗拆分：主输入 5s、辅助 15s，不再共用放宽 */
@@ -3054,10 +3146,20 @@ static void test_radar_post_merge_dedupes_and_appends(void) {
     ASSERT_EQ(out.obstacles[0].confidence, 0.9f,
               "existing perception obstacle must be untouched");
 
-    /* 容量守卫 */
+    /* 容量守卫 + R13 截断显形（非重复目标被丢置位，
+     * 全重复不算截断） */
     out.count = 128;
+    out.degraded = 0;
     ASSERT_EQ(radar_merge_into_obstacles(&radar, &out, 0.0f), 0,
               "full ObstacleList (128) must not be overrun");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0,
+           "radar merge truncation visible");
+    out.degraded = 0;
+    radar.count = 1;  /* (11,0) 与已有 (10,0) 在去重半径内 */
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &out, 2.5f), 0,
+              "all-duplicate radar adds nothing");
+    ASSERT_EQ(out.degraded & PERCEPTION_DEGRADED_TRUNCATED, 0,
+              "all-duplicate is not truncation");
     ASSERT_EQ(radar_merge_into_obstacles(NULL, &out, 2.5f), 0, "null radar → 0");
     PASS();
 }

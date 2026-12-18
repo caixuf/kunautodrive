@@ -129,6 +129,9 @@ struct BevDetectionContext {
     uint64_t last_debug_wall_us{0}; /* R5 debug 周期发布 */
     uint32_t producer_fail_count{0};
     uint32_t passthrough_count{0};
+    uint32_t frame_truncated_count{0}; /* R13 本帧解码截断数 */
+    uint32_t truncated_total{0};       /* R13 累计截断目标数 */
+    uint32_t truncated_events{0};      /* R13 有截断的帧数 */
 
     /* 阱物真值（来自 vehicle/state：oxN/oyN/ozN/ovN/ovyN/otN/olN/owN/ohN/ohdgN） */
     BevPreObs obs[128]{};
@@ -356,10 +359,33 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
         cJSON* jn = cJSON_GetObjectItemCaseSensitive(root, "n_obs");
         int ego_ok = cJSON_IsNumber(jx) && isfinite(jx->valuedouble) &&
                      cJSON_IsNumber(jy) && isfinite(jy->valuedouble) &&
-                     cJSON_IsNumber(jh) && isfinite(jh->valuedouble);
-        int nobs_ok = g.use_sensor_input ||
-                      (cJSON_IsNumber(jn) && isfinite(jn->valuedouble) &&
-                       jn->valuedouble >= 0.0 && jn->valuedouble <= 128.0);
+                     cJSON_IsNumber(jh) &&
+                     perception_heading_ok(jh->valuedouble);
+        /* R13 n_obs 在场须整数 0..128（sensor 模式缺席
+         * 合法、在场超域/小数/极大值整帧无效——旧口径
+         * sensor 路径不查、(int) 强转溢出后静默截断）；
+         * obs heading 在场须在 heading 域，超域整帧无效
+         * 不刷新（归一化 while 挂死/NaN heading 封死）。 */
+        int nobs_ok;
+        if (jn) {
+            nobs_ok = cJSON_IsNumber(jn) &&
+                      perception_param_number_ok(jn->valuedouble,
+                                                 0.0, 128.0, 0, 1);
+            if (nobs_ok) {
+                for (int i = 0; i < (int)jn->valuedouble; i++) {
+                    char key[16];
+                    snprintf(key, sizeof(key), "ohdg%d", i);
+                    cJSON* joh = cJSON_GetObjectItemCaseSensitive(root, key);
+                    if (joh && (!cJSON_IsNumber(joh) ||
+                                !perception_heading_ok(joh->valuedouble))) {
+                        nobs_ok = 0;
+                        break;
+                    }
+                }
+            }
+        } else {
+            nobs_ok = g.use_sensor_input;
+        }
         if (!ego_ok || !nobs_ok) {
             if (++g.bad_frame_count % 50 == 1)
                 LOG_WARN("bev_detection",
@@ -387,8 +413,7 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     /* 阱物真值（字段名与 perception_node 完全一致） */
     cJSON* n_obs_j = cJSON_GetObjectItemCaseSensitive(root, "n_obs");
     int no = cJSON_IsNumber(n_obs_j) ? (int)n_obs_j->valuedouble : 0;
-    if (no > BEV_POST_MAX_DET) no = BEV_POST_MAX_DET;
-    if (no < 0) no = 0;
+    /* R13 入口门已保证 0..128 整数，此处不再静默截断。 */
     int w = 0;  /* 有效槽位压实：缺 ox/oy 的槽位不以 (0,0) 冒充障碍物 */
     for (int i = 0; i < no; i++) {
         char key[16];
@@ -572,7 +597,8 @@ static void on_sensor_camera(const Message* msg, void* user_data) {
  *   decode_passthrough() 无模型：真值直通（"完美检测"基线），同时验证了
  *                    bev_pre→bev_post 全链路在无 ORT 情况下也自洽。
  */
-static void decode_passthrough(void) {
+static int decode_passthrough(void) {
+    g.frame_truncated_count = 0;
     const double ch = cos(g.ego_heading), sh = sin(g.ego_heading);
     int n = 0;
     for (int i = 0; i < g.n_obs; i++) {
@@ -596,14 +622,18 @@ static void decode_passthrough(void) {
         d->z = (float)(g.obs_z[i] - g.ego_z);
         d->height = (float)g.obs_h[i];
         {
-            double dh = g.obs_heading[i] - g.ego_heading;
-            while (dh >  M_PI) dh -= 2.0 * M_PI;
-            while (dh < -M_PI) dh += 2.0 * M_PI;
+            double dh = 0.0;
+            if (!perception_heading_normalize(
+                    g.obs_heading[i] - g.ego_heading, &dh)) {
+                g.n_dets = 0;
+                return 0;
+            }
             d->heading = (float)dh;
         }
         n++;
     }
     g.n_dets = n;
+    return 1;
 }
 
 /* 模型输出热图峰值解码。out_seq[0] 视为 [1,1,H,W] 占据热图（H/W 与 precfg 对齐）。
@@ -627,13 +657,21 @@ static int decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
         g.n_dets = 0;
         return 0;
     }
+    /* R13 热图毛值整段扫描：v=1e30 峰值旧口径钳成置信
+     * 度 1.0 假目标、非峰极大压制真峰假清、极负整图
+     * 假清，整帧失败与原生 decode 同口径。 */
+    if (!perception_heatmap_raw_scan(hm, (size_t)H * (size_t)W)) {
+        g.n_dets = 0;
+        return 0;
+    }
+    g.frame_truncated_count = 0;
     const double ch = cos(g.ego_heading), sh = sin(g.ego_heading);
     const double res_x = (2.0 * g.precfg.range_x) / W;
     const double res_y = (2.0 * g.precfg.range_y_half) / H;
 
     int n = 0;
-    for (int r = 0; r < H && n < BEV_POST_MAX_DET; r++) {
-        for (int c = 0; c < W && n < BEV_POST_MAX_DET; c++) {
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
             float v = hm[r * W + c];
             /* 局部极大 + 阈值：高于 4-邻域且 >0.5 */
             if (!(v >= 0.5f)) continue;  /* NaN 峰值不得穿透（NaN 比较全假） */
@@ -645,6 +683,11 @@ static int decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
             double xb = -g.precfg.range_x + ((double)c + 0.5) * res_x;
             double yb =  g.precfg.range_y_half - ((double)r + 0.5) * res_y;
 
+            /* R13 截断显形：超容量峰值计数不静默丢弃。 */
+            if (n >= BEV_POST_MAX_DET) {
+                g.frame_truncated_count++;
+                continue;
+            }
             BevPostDet* d = &g.dets[n];
             d->x = (float)xb;
             d->y = (float)yb;
@@ -666,9 +709,12 @@ static int decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
                 d->z = (float)(g.obs_z[bi] - g.ego_z);
                 d->height = (float)g.obs_h[bi];
                 {
-                    double dh = g.obs_heading[bi] - g.ego_heading;
-                    while (dh >  M_PI) dh -= 2.0 * M_PI;
-                    while (dh < -M_PI) dh += 2.0 * M_PI;
+                    double dh = 0.0;
+                    if (!perception_heading_normalize(
+                            g.obs_heading[bi] - g.ego_heading, &dh)) {
+                        g.n_dets = 0;
+                        return 0;
+                    }
                     d->heading = (float)dh;
                 }
             } else {
@@ -696,8 +742,8 @@ static void publish_debug_if_due(Transport* transport) {
     uint64_t now_wall_us = clock_now_monotonic_wall_us();
     if (!perception_debug_due(g.last_debug_wall_us, now_wall_us)) return;
     g.last_debug_wall_us = now_wall_us;
-    char dbg[384];
-    int dn = perception_format_debug_json(
+    char dbg[512];
+    int dn = perception_format_debug_json_ex(
         dbg, sizeof(dbg), "bev_detection", g.frame_id, now_wall_us,
         perception_input_fresh(g.last_publish_wall_us, now_wall_us,
                                PERCEPTION_HEALTH_MAX_AGE_US),
@@ -707,7 +753,7 @@ static void publish_debug_if_due(Transport* transport) {
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
         g.aux_stale_count,
         __atomic_load_n(&g.aux_reject_count, __ATOMIC_RELAXED),
-        g.aux_never_count);
+        g.aux_never_count, g.truncated_total, g.truncated_events);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -952,7 +998,8 @@ protected:
                         g.n_dets = bev_cnn_decode(
                             &g.cnn_model, g.out_buf, out_elems,
                             &g.precfg, g.ego_heading, g.ego_y,
-                            g.dets, BEV_POST_MAX_DET);
+                            g.dets, BEV_POST_MAX_DET,
+                            &g.frame_truncated_count);
                         if (g.n_dets < 0) {
                             g.n_dets = 0;
                             producer_ok = 0;
@@ -983,14 +1030,21 @@ protected:
                     if (n_out >= 1 && decode_heatmap(&g.onnx, out_seq)) {
                         /* 热图有限性门在 decode_heatmap 内 */
                     } else if (!g.use_sensor_input) {
-                        decode_passthrough();  /* 非 sensor 前向失败 → 直通基线（打标） */
-                        passthrough = 1;
+                        /* 非 sensor 前向失败 → 直通基线（打标）；
+                         * 直通自身失败（heading 域）停发。 */
+                        if (decode_passthrough())
+                            passthrough = 1;
+                        else
+                            producer_ok = 0;
                     } else {
                         producer_ok = 0;  /* sensor 前向失败：停发 */
                     }
                 } else if (!g.use_sensor_input) {
-                    decode_passthrough();  /* 无模型直通基线（打标，非检测结果） */
-                    passthrough = 1;
+                    /* 无模型直通基线（打标，非检测结果） */
+                    if (decode_passthrough())
+                        passthrough = 1;
+                    else
+                        producer_ok = 0;
                 } else {
                     producer_ok = 0;  /* sensor 无模型：停发，不发空帧/不直通 */
                 }
@@ -1026,11 +1080,13 @@ protected:
                 /* R12 det 值域门在 bev_post 内：拒绝即
                  * producer_fail 停发，不发空帧假清（旧口径
                  * 返回值被忽略、超域 det 直发）。 */
-                if (bev_post_to_obstacle_list(
+                uint32_t post_truncated = 0;
+                if (bev_post_to_obstacle_list_ex(
                         &g.out_list, g.dets, g.n_dets, g.frame_id,
                         road_fresh ? road.lane_count : 2,
                         road_fresh ? road.lane_width : 3.5,
-                        road_fresh ? road.oneway : 0) < 0) {
+                        road_fresh ? road.oneway : 0,
+                        &post_truncated) < 0) {
                     if (++g.producer_fail_count % 50 == 1)
                         LOG_WARN("bev_detection",
                                  "det domain rejected — not publishing");
@@ -1049,9 +1105,19 @@ protected:
                 g.out_list.source = (uint8_t)(passthrough
                     ? PERCEPTION_SOURCE_BEV_PASSTHROUGH
                     : PERCEPTION_SOURCE_BEV_MODEL);
-                g.out_list.degraded = (uint8_t)perception_degraded_bits(
+                const uint32_t frame_truncated =
+                    g.frame_truncated_count + post_truncated;
+                if (frame_truncated > 0) {
+                    g.truncated_total += frame_truncated;
+                    if (perception_warn_due(++g.truncated_events))
+                        LOG_WARN("bev_detection",
+                                 "truncated %u det(s) over capacity "
+                                 "(total=%u) — publishing partial frame",
+                                 frame_truncated, g.truncated_total);
+                }
+                g.out_list.degraded = (uint8_t)perception_degraded_bits_ex(
                     frame_dropped_nonfinite, fake_input, 0, frame_ts_kind,
-                    frame_aux.stamp);
+                    frame_aux.stamp, frame_truncated > 0);
                 g.out_list.dropped_nonfinite = frame_dropped_nonfinite;
                 if (fake_input) {
                     const uint32_t ns = passthrough
@@ -1157,6 +1223,9 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.last_debug_wall_us = 0;
     g.producer_fail_count = 0;
     g.passthrough_count = 0;
+    g.frame_truncated_count = 0;
+    g.truncated_total = 0;
+    g.truncated_events = 0;
     g.started_wall_us = clock_now_monotonic_wall_us();
     g.use_sensor_input = 0;
     g.n_obs = 0;

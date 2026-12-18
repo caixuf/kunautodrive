@@ -112,6 +112,8 @@ struct PerceptionContext {
     uint32_t stale_drop_count{0};   /* 输入陈旧停发计数 */
     uint64_t last_debug_wall_us{0}; /* R5 debug 周期发布（monotonic） */
     uint32_t invalid_slot_count{0}; /* vehicle/state 缺 ox/oy 的槽位计数 */
+    uint32_t truncated_total{0};    /* R13 累计截断帧目标下限计数 */
+    uint32_t truncated_events{0};   /* R13 有截断的帧数 */
 
     /* 道路几何缓存（从 road/geometry 订阅，用于 lane_id 赋值） */
     int    lane_count{2};
@@ -422,10 +424,31 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
         cJSON* jn = cJSON_GetObjectItemCaseSensitive(root, "n_obs");
         int ego_ok = cJSON_IsNumber(jx) && isfinite(jx->valuedouble) &&
                      cJSON_IsNumber(jy) && isfinite(jy->valuedouble) &&
-                     cJSON_IsNumber(jh) && isfinite(jh->valuedouble);
-        int nobs_ok = (g.mode != 0) ||
-                      (cJSON_IsNumber(jn) && isfinite(jn->valuedouble) &&
-                       jn->valuedouble >= 0.0 && jn->valuedouble <= 128.0);
+                     cJSON_IsNumber(jh) &&
+                     perception_heading_ok(jh->valuedouble);
+        /* R13 n_obs 在场须整数 0..128（sensor 缺席合法、
+         * 在场超域整帧无效，不静默截断/(int) 强转溢出）；
+         * obs heading 在场须在 heading 域。 */
+        int nobs_ok;
+        if (jn) {
+            nobs_ok = cJSON_IsNumber(jn) &&
+                      perception_param_number_ok(jn->valuedouble,
+                                                 0.0, 128.0, 0, 1);
+            if (nobs_ok) {
+                for (int i = 0; i < (int)jn->valuedouble; i++) {
+                    char key[16];
+                    snprintf(key, sizeof(key), "ohdg%d", i);
+                    cJSON* joh = cJSON_GetObjectItemCaseSensitive(root, key);
+                    if (joh && (!cJSON_IsNumber(joh) ||
+                                !perception_heading_ok(joh->valuedouble))) {
+                        nobs_ok = 0;
+                        break;
+                    }
+                }
+            }
+        } else {
+            nobs_ok = (g.mode != 0);
+        }
         if (!ego_ok || !nobs_ok) {
             if (++g.bad_frame_count % 50 == 1)
                 LOG_WARN("perception",
@@ -453,8 +476,7 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     cJSON* n_obs_j = cJSON_GetObjectItemCaseSensitive(root, "n_obs");
     if (cJSON_IsNumber(n_obs_j)) {
         int no = (int)n_obs_j->valuedouble;
-        if (no > 128) no = 128;
-        if (no < 0) no = 0;
+        /* R13 入口门已保证 0..128 整数，不再静默截断。 */
         int valid_idx[128];
         int w = 0;  /* 有效槽位计数：缺 ox/oy 不计数、不保留旧坐标复读 */
         for (int i = 0; i < no; i++) {
@@ -706,7 +728,11 @@ static bool take_new_radar(ObstacleList* out) {
     /* R6 整帧盖章：雷达帧 source=RADAR + 降级模态位（单独出帧
      * 时随帧下发；并入主帧时 source 不覆盖主模态，见 run()）。 */
     out->source = (uint8_t)PERCEPTION_SOURCE_RADAR;
-    out->degraded = (uint8_t)perception_degraded_bits(0, 0, 1, ts_kind, 0);
+    /* R13 保留 radar_frame_to_obstacles 的 TRUNCATED 位，
+     * 整表重写盖章不得把截断显形抹掉。 */
+    out->degraded = (uint8_t)perception_degraded_bits_ex(
+        0, 0, 1, ts_kind, 0,
+        (out->degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0);
     out->dropped_nonfinite = 0;
     return true;
 }
@@ -760,8 +786,8 @@ static void publish_debug_if_due(Transport* transport) {
     uint64_t now_wall_us = clock_now_monotonic_wall_us();
     if (!perception_debug_due(g.last_debug_wall_us, now_wall_us)) return;
     g.last_debug_wall_us = now_wall_us;
-    char dbg[384];
-    int dn = perception_format_debug_json(
+    char dbg[512];
+    int dn = perception_format_debug_json_ex(
         dbg, sizeof(dbg), "perception", g.frame_id, now_wall_us,
         perception_input_fresh(g.last_publish_wall_us, now_wall_us,
                                PERCEPTION_HEALTH_MAX_AGE_US),
@@ -771,7 +797,7 @@ static void publish_debug_if_due(Transport* transport) {
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
         g.aux_stale_count,
         __atomic_load_n(&g.aux_reject_count, __ATOMIC_RELAXED),
-        g.aux_never_count);
+        g.aux_never_count, g.truncated_total, g.truncated_events);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -868,6 +894,7 @@ protected:
              * clusters_to_obstacles 会 memset 清章，故必须后盖）。 */
             uint32_t frame_dropped_nonfinite = 0;
             int frame_ts_kind = PERCEPTION_TS_OK;
+            int frame_heading_bad = 0;  /* R13 heading 归一化失败停发 */
             PerceptionAuxFrameMark frame_aux{};  /* R9 标记单源（盖章+计数） */
             /* 打时间戳：Obstacle 是车体系坐标，消费方（monitor/evaluator）要把它
              * 映射回世界系时必须配**同一时刻**的 ego 位姿，否则一个感知周期的滞后
@@ -930,9 +957,12 @@ protected:
                     ob->height = (float)g.obs_height[i];
                     ob->z = (float)(g.obs_z[i] - g.ego_z);
                     {
-                        double dh = g.obs_heading[i] - g.ego_heading;
-                        while (dh >  M_PI) dh -= 2.0 * M_PI;
-                        while (dh < -M_PI) dh += 2.0 * M_PI;
+                        double dh = 0.0;
+                        if (!perception_heading_normalize(
+                                g.obs_heading[i] - g.ego_heading, &dh)) {
+                            frame_heading_bad = 1;
+                            break;
+                        }
                         ob->heading = (float)dh;
                     }
                     ob->confidence = 1.0f;
@@ -1134,18 +1164,39 @@ protected:
                 perception_clusters_to_obstacles(clusters, n_clusters, &pose, &obs_list);
             }
 
+            if (frame_heading_bad) {
+                if (++g.bad_frame_count % 50 == 1)
+                    LOG_WARN("perception",
+                             "heading normalize failed (bad=%u) "
+                             "— not publishing", g.bad_frame_count);
+                continue;
+            }
+            /* R13 sensor 聚类截断位在 clusters_to_obstacles
+             * 内置，盖章整表重写前先摘出合并（GT n_obs
+             * 入口门 <=128 无截断）。 */
+            const int frame_truncated =
+                (obs_list.degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0;
+            if (frame_truncated) {
+                g.truncated_total++;
+                if (perception_warn_due(++g.truncated_events))
+                    LOG_WARN("perception",
+                             "cluster truncation over capacity "
+                             "(events=%u) — publishing partial frame",
+                             g.truncated_events);
+            }
             /* R6 整帧盖章（契约 §8）：GT=假源位+source 显形，
              * sensor 按本帧丢点/ts 事实组装 degraded 位。 */
             if (g.mode == 0) {
                 obs_list.source = (uint8_t)PERCEPTION_SOURCE_GROUND_TRUTH;
-                obs_list.degraded = (uint8_t)perception_degraded_bits(
-                    0, 1, 0, PERCEPTION_TS_OK, frame_aux.stamp);
+                obs_list.degraded = (uint8_t)perception_degraded_bits_ex(
+                    0, 1, 0, PERCEPTION_TS_OK, frame_aux.stamp,
+                    frame_truncated);
                 obs_list.dropped_nonfinite = 0;
             } else {
                 obs_list.source = (uint8_t)PERCEPTION_SOURCE_LIDAR_DBSCAN;
-                obs_list.degraded = (uint8_t)perception_degraded_bits(
+                obs_list.degraded = (uint8_t)perception_degraded_bits_ex(
                     frame_dropped_nonfinite, 0, 0, frame_ts_kind,
-                    frame_aux.stamp);
+                    frame_aux.stamp, frame_truncated);
                 obs_list.dropped_nonfinite = frame_dropped_nonfinite;
             }
 
@@ -1163,6 +1214,15 @@ protected:
                     obs_list.degraded = (uint8_t)(obs_list.degraded |
                         (radar_obs.degraded &
                          PERCEPTION_DEGRADED_TS_UNVERIFIED));
+                if ((obs_list.degraded & PERCEPTION_DEGRADED_TRUNCATED) &&
+                    !frame_truncated) {
+                    g.truncated_total++;
+                    if (perception_warn_due(++g.truncated_events))
+                        LOG_WARN("perception",
+                                 "radar merge truncated over capacity "
+                                 "(events=%u) — partial frame",
+                                 g.truncated_events);
+                }
                 if (added > 0 && (g.frame_id % 100u) == 0) {
                     LOG_INFO("perception",
                              "radar redundancy: +%u target(s) (total=%u, list=%u)",
@@ -1256,6 +1316,8 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.stale_drop_count = 0;
     g.last_debug_wall_us = 0;
     g.invalid_slot_count = 0;
+    g.truncated_total = 0;
+    g.truncated_events = 0;
     g.started_wall_us = clock_now_monotonic_wall_us();
     g.transport    = transport;
     g.discovery    = discovery;

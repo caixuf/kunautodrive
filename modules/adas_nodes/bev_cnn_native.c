@@ -426,7 +426,9 @@ int bev_cnn_decode(const BevCnnModel* model,
                    double ego_heading,
                    double ego_y,
                    BevPostDet* dets,
-                   int max_dets) {
+                   int max_dets,
+                   uint32_t* truncated_out) {
+    if (truncated_out) *truncated_out = 0;
     /* R10 decode 按 precfg h/w 读 10 通道热图，模型输出
      * 形状不对账即越界读；R11 容量随调用传入、整段输出
      * 有限性门，失败返回 -1 与确证空场景 0 可区分
@@ -436,7 +438,7 @@ int bev_cnn_decode(const BevCnnModel* model,
     /* R12 range 量级 + ego 值域：range 极大坐标强转 Inf、
      * 极小全目标塌缩原点、ego_y 极大 world_y Inf，均整帧
      * 拒绝不发貌似确证的假帧。 */
-    if (!isfinite(ego_heading) || fabs(ego_heading) > 1.0e6 ||
+    if (!perception_heading_ok(ego_heading) ||
         !isfinite(ego_y) || fabs(ego_y) > 1000000.0)
         return -1;
     if (!perception_bev_range_ok(precfg->range_x,
@@ -446,6 +448,17 @@ int bev_cnn_decode(const BevCnnModel* model,
                         (size_t)precfg->h * (size_t)precfg->w;
     if (out_elems < need) return -1;
     if (!perception_floats_finite(out_feat, need)) return -1;
+    /* R13 热图毛值整段扫描（4 类通道）：非峰极大值压制
+     * 真峰、极负整图假清与选中峰钳 1 同处置整帧 -1，
+     * 不只查选中峰。回归通道（dx/尺寸/速度）各有值域
+     * 门，不在此扫。 */
+    for (int cls = 0; cls < 4; ++cls) {
+        if (!perception_heatmap_raw_scan(
+                out_feat + (size_t)cls * (size_t)precfg->h *
+                               (size_t)precfg->w,
+                (size_t)precfg->h * (size_t)precfg->w))
+            return -1;
+    }
     const int H = precfg->h;
     const int W = precfg->w;
     const double res_x = (2.0 * precfg->range_x) / W;
@@ -456,8 +469,9 @@ int bev_cnn_decode(const BevCnnModel* model,
     const float conf_thresh = 0.33f;
     int n_dets = 0;
 
-    for (int r = 0; r < H && n_dets < max_dets; ++r) {
-        for (int c = 0; c < W && n_dets < max_dets; ++c) {
+    uint32_t truncated = 0;
+    for (int r = 0; r < H; ++r) {
+        for (int c = 0; c < W; ++c) {
             /* Cross-class argmax per cell so one object never duplicates across classes */
             int best_cls = -1;
             float best_v = conf_thresh;
@@ -491,9 +505,10 @@ int bev_cnn_decode(const BevCnnModel* model,
                 }
             }
             if (!is_max) continue;
-            /* R12 置信度毛值域：线性头小超 1 钳制（R11），
-             * 毛值极大是模型损坏，不钳成置信度 1 假目标。 */
-            if (best_v > 10.0f) return -1;
+            /* R12/R13 置信度毛值域单源（整段扫描已先行，
+             * 此处纵深）：线性头小超 1 钳制，毛值极大是
+             * 模型损坏，不钳成置信度 1 假目标。 */
+            if (!perception_heatmap_raw_ok(best_v)) return -1;
 
             /* Sub-pixel offset (ch4: dx, ch5: dy) */
             float dx = out_feat[(4 * H + r) * W + c];
@@ -524,6 +539,9 @@ int bev_cnn_decode(const BevCnnModel* model,
             if (fabs(ego_y + xb * sh + yb * ch) > 1000000.0)
                 return -1;
 
+            /* R13 截断显形：超容量峰值继续过值域门后计数，
+             * 不静默丢弃冒充完整场景。 */
+            if (n_dets >= max_dets) { truncated++; continue; }
             BevPostDet* d = &dets[n_dets++];
             d->x = (float)xb;
             d->y = (float)yb;
@@ -541,5 +559,6 @@ int bev_cnn_decode(const BevCnnModel* model,
             d->heading = 0.0f;
         }
     }
+    if (truncated_out) *truncated_out = truncated;
     return n_dets;
 }
