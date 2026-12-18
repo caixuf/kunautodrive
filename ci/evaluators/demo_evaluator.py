@@ -1753,17 +1753,86 @@ def _sample_time_identity(sample: dict) -> float | None:
     的负落点同样能藏任意 pub 证据（-0.5 探针已实锤），
     容忍窗本身就是未登记的证据删除通道；时钟原点小负
     偏的样本整条规则 INCONCLUSIVE 显形，不静默定位。
+
+    ⑩ R16: 上界/尺度维同属定义域，判定在 fault 收集期
+    按运行时长域对账（见 `_fault_runtime_domain_s`）——
+    本函数只给身份值与来源：t_demo 是已历秒数、绝对域；
+    timestamp 原点未知（已历秒/unix 秒/单调微秒），须与
+    样本集时间轴同尺度对账后才判越界，均匀 unix 轴不
+    因原点大被误杀、elapsed 轴混入 unix 样本则整条
+    INCONCLUSIVE。
     """
+    return _sample_time_identity_source(sample)[0]
+
+
+def _sample_time_identity_source(
+        sample: dict) -> tuple[float | None, str | None]:
+    """时间身份值 + 来源（t_demo 绝对域 / timestamp 待对账）。"""
     if not isinstance(sample, dict):
-        return None
+        return None, None
     if sample.get("t_demo") is not None:
         demo_time = _finite_number(sample.get("t_demo"))
-        return demo_time if demo_time is not None and \
-            demo_time >= 0 else None
+        if demo_time is None or demo_time < 0:
+            return None, None
+        return demo_time, "t_demo"
     raw = _finite_number(sample.get("timestamp"))
     if raw is None or raw < 0:
-        return None
-    return raw / 1_000_000.0 if raw > 100_000_000_000.0 else raw
+        return None, None
+    return (raw / 1_000_000.0 if raw > 100_000_000_000.0
+            else raw), "timestamp"
+
+
+# ⑩ R16: 运行时长域余量——采样轮询/cleanup 收尾可越过
+# 声明时长少许（collect interval 0.25s + monitor 收尾），
+# 2s 覆盖收尾抖动；余量外的时间身份不是本趟运行的样本。
+_FAULT_TIME_DOMAIN_MARGIN_S = 2.0
+# 无声明时长域时的轴断裂界：monitor 采样 0.25s 量级，
+# 证据时间轴出现 >30s 空洞即与样本集主轴脱节（远期
+# 搬移形态），不靠 86400 绝对帽放行 t=999。
+_FAULT_AXIS_GAP_S = 30.0
+
+
+def _fault_runtime_domain_s(
+        scenario: dict | None, criteria: dict | None,
+        expected_duration_s: float | None) -> tuple[float, bool]:
+    """⑩ R16: fault 证据时间身份的运行时长定义域上界。
+
+    有限时长 fault 下，尾窗增长样本把时间身份搬到远超
+    场景时长处（t_demo=25/999/1e308、混入 unix 量级
+    timestamp，duration 20s），证据整条落到 fault 窗外
+    被段扫描忽略、判发生成立——与 R15 负时间搬到触发
+    前同一删证据通道，只是换了方向（架构席亲跑）。
+    定义域取声明运行时长，与声明完整性 `_run_s` 同
+    层级：duration_s > pass_criteria.max_duration_s
+    （r157 形态 duration_s=0、max=60）> criteria
+    max_duration_s > expected_duration_s；量程与声明
+    检查同口径 (0,86400]，bool/非有限不算声明。无
+    声明时退回声明量程绝对帽 86400 并标记未声明，
+    收集期再以样本轴断裂对账兜底。返回 (上界, 是否
+    有声明)。
+    """
+    def _declared(value) -> float | None:
+        num = _finite_number(value)
+        return num if num is not None and 0 < num <= 86400.0 \
+            else None
+
+    if isinstance(scenario, dict):
+        bound = _declared(scenario.get("duration_s"))
+        if bound is not None:
+            return bound, True
+        crit = scenario.get("pass_criteria")
+        if isinstance(crit, dict):
+            bound = _declared(crit.get("max_duration_s"))
+            if bound is not None:
+                return bound, True
+    if isinstance(criteria, dict):
+        bound = _declared(criteria.get("max_duration_s"))
+        if bound is not None:
+            return bound, True
+    bound = _finite_number(expected_duration_s)
+    if bound is not None and bound > 0:
+        return min(bound, 86400.0), True
+    return 86400.0, False
 
 
 def _timestamp_delta_seconds(value: float, origin: float) -> float:
@@ -3847,6 +3916,45 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 f"declares {len(_rules)} rule(s) — "
                                 "per-rule attribution unverified")
                             _by_rule = None
+                    # ⑩ R16: 时间身份上界/尺度对账——定义域
+                    # 上界取声明运行时长 + 2s 收尾余量。t_demo
+                    # 是已历秒数、绝对域直接判；timestamp 原点
+                    # 未知，先与样本集时间轴对账：全集原点本身
+                    # 超出定义域（均匀 unix/单调轴）时按相对
+                    # 轴长判，不因原点大误杀真实 monitor 路径；
+                    # 原点在域内（elapsed 轴）时混入 unix 量级
+                    # 样本相对值即其本身，越界判损坏。反向混排
+                    # （unix 轴混入 elapsed 样本）原点被拉回
+                    # 域内、unix 样本整批越界，同样显形。无
+                    # 声明时长时绝对帽 86400 之外再查轴断裂：
+                    # 主轴首个 >30s 空洞之后的证据与样本集
+                    # 脱节，不靠绝对帽放行 t=999。
+                    _run_domain, _domain_declared = \
+                        _fault_runtime_domain_s(
+                            scenario, criteria, expected_duration_s)
+                    _domain_cap = (_run_domain
+                                   + _FAULT_TIME_DOMAIN_MARGIN_S)
+                    _axis_ids = [
+                        _v for _v, _src in
+                        (_sample_time_identity_source(_s)
+                         for _s in samples) if _v is not None]
+                    _axis_origin = min(_axis_ids) if _axis_ids \
+                        else None
+                    _axis_offset = bool(
+                        _axis_origin is not None
+                        and _axis_origin > _domain_cap)
+                    _axis_cluster_end = None
+                    if not _domain_declared and _axis_ids:
+                        _axis_rel = sorted(
+                            _v - _axis_origin if _axis_offset
+                            else _v for _v in _axis_ids)
+                        _axis_cluster_end = _axis_rel[0]
+                        for _prev_t, _cur_t in zip(
+                                _axis_rel, _axis_rel[1:]):
+                            if _cur_t - _prev_t > \
+                                    _FAULT_AXIS_GAP_S:
+                                break
+                            _axis_cluster_end = _cur_t
                     for _ri, _r in enumerate(_rules):
                         _after = _r["after_ms"] / 1000.0
                         _dur_s = _r["duration_ms"] / 1000.0
@@ -3858,7 +3966,24 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         _pubs: list[tuple[float, float]] = []
                         _pub_bad = False
                         for _s in samples:
-                            _tm = _sample_time_identity(_s)
+                            _tm, _tm_src = \
+                                _sample_time_identity_source(_s)
+                            # ⑩ R16: 上界/尺度——相对轴长超
+                            # 定义域（或无声明时脱离主轴
+                            # 断裂点）即损坏身份，与负值同
+                            # 口径整条 INCONCLUSIVE，不让
+                            # 远期搬移把尾窗增长证据落到
+                            # fault 窗外删掉。
+                            _tm_rel = _tm
+                            if _tm is not None and \
+                                    _tm_src == "timestamp" and \
+                                    _axis_offset:
+                                _tm_rel = _tm - _axis_origin
+                            _tm_bad = _tm is None or \
+                                _tm_rel > _domain_cap or \
+                                (_axis_cluster_end is not None
+                                 and _tm_rel > _axis_cluster_end
+                                 + _FAULT_TIME_DOMAIN_MARGIN_S)
                             _topics = (_s.get("metrics", {})
                                        .get("topics", [])
                                        if isinstance(_s, dict) else [])
@@ -3882,8 +4007,9 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                     # 样本时间身份损坏（t_demo/
                                     # timestamp 非有限/非数值/
                                     # bool/皆缺席/负值，R15 符号
-                                    # 维）同口径，不回退搬移样本
-                                    # 删证据。
+                                    # 维；超运行时长定义域/异尺
+                                    # 度混排，R16 上界维）同口径，
+                                    # 不回退搬移样本删证据。
                                     _raw_pub = _tp.get("pub", 0)
                                     # ⑩ R15: 上界查强转前原值——
                                     # int 型 2^53+1 经 float 强转
@@ -3900,7 +4026,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                             _pub_val < 0 or \
                                             _pub_val > 2 ** 53 or \
                                             not _pub_val.is_integer() or \
-                                            _tm is None:
+                                            _tm_bad:
                                         _pub_bad = True
                                         continue
                                     _pubs.append((_tm, _pub_val))
@@ -3914,7 +4040,9 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 "beyond exact-integer domain) or "
                                 "corrupt sample time identity "
                                 "(t_demo/timestamp non-finite/"
-                                "non-numeric/bool/absent/negative) — "
+                                "non-numeric/bool/absent/negative/"
+                                "beyond the declared runtime domain "
+                                "or off the sample time axis) — "
                                 "occurrence evidence is corrupt and "
                                 "cannot prove the declared fault")
                             continue

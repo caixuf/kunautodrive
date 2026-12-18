@@ -1822,6 +1822,116 @@ def run_all_checks() -> int:
               any("INCONCLUSIVE [fault occurrence]" in x
                   for x in _f46), str(_f46)[:300])
 
+    print("\n[47] ⑩ R16 负例：时间身份上界/运行时长域/异尺度混排")
+    # 有限时长 fault（8-13s、duration 20s）下，尾窗增长
+    # 样本把时间身份搬到远超场景时长处，证据整条落到
+    # fault 窗外被段扫描忽略判发生成立（架构席亲跑
+    # t_demo=25/100/999/1e308、unix/micro timestamp 混入）：
+    # 与 R15 负时间搬到触发前同一删证据通道，只是换了
+    # 方向。定义域 = 声明运行时长 + 2s 收尾余量，越界
+    # 整条规则 INCONCLUSIVE。
+    _scn47 = dict(_scn_fault,
+                  fault_injection="sensor/lidar:8000:5000")
+    # 对照：fault 结束后时长内恢复增长（13.5s）成立
+    _f47 = _score34(_scn47,
+                    _hidden45(lambda h: h.update(timestamp=13.5)),
+                    _log_with(_marker.format(src="scenario",
+                                             drop=0, df=0)))
+    check("post-fault recovery within runtime proves fault",
+          not any("fault occurrence" in x for x in _f47),
+          str(_f47)[:300])
+    for _label47, _mut47 in [
+            ("t_demo 25", lambda h: h.update(t_demo=25.0)),
+            ("t_demo 999", lambda h: h.update(t_demo=999.0)),
+            ("t_demo 1e308", lambda h: h.update(t_demo=1e308)),
+            ("timestamp 25", lambda h: h.update(timestamp=25.0)),
+            ("timestamp unix",
+             lambda h: h.update(timestamp=1700000011.0)),
+            ("timestamp micro-unix",
+             lambda h: h.update(timestamp=1700000011000000.0)),
+            ("timestamp 11e6",
+             lambda h: h.update(timestamp=11000000.0))]:
+        _f47 = _score34(_scn47, _hidden45(_mut47),
+                        _log_with(_marker.format(src="scenario",
+                                                 drop=0, df=0)))
+        check(f"hidden tail growth with {_label47} is INCONCLUSIVE",
+              any("INCONCLUSIVE [fault occurrence]" in x
+                  for x in _f47), str(_f47)[:300])
+    # 余量边界两侧：duration+2s 收尾样本不误杀，越余量
+    # 即损坏身份
+    _f47 = _score34(_scn47,
+                    _hidden45(lambda h: h.update(t_demo=22.0)),
+                    _log_with(_marker.format(src="scenario",
+                                             drop=0, df=0)))
+    check("sample at runtime+margin boundary proves fault",
+          not any("fault occurrence" in x for x in _f47),
+          str(_f47)[:300])
+    _f47 = _score34(_scn47,
+                    _hidden45(lambda h: h.update(t_demo=22.5)),
+                    _log_with(_marker.format(src="scenario",
+                                             drop=0, df=0)))
+    check("sample past runtime+margin is INCONCLUSIVE",
+          any("INCONCLUSIVE [fault occurrence]" in x for x in _f47),
+          str(_f47)[:300])
+    # 对照：永久 fault 域内远期增长（19s）照常 FAIL，
+    # 上界不吞域内证据
+    _f47 = _score34(_scn_fault,
+                    _hidden45(lambda h: h.update(timestamp=19.0)),
+                    _log_with(_marker.format(src="scenario",
+                                             drop=0, df=0)))
+    check("permanent fault in-domain tail growth FAILs",
+          any("kept publishing" in x for x in _f47),
+          str(_f47)[:300])
+    # 对照：均匀 unix 轴（真实 monitor timestamp 尺度）
+    # dropped 证据照常成立，不因原点大误杀
+    _f47 = _score34(
+        _scn47,
+        _fault_custom([(1700000000 + _t, _p)
+                       for _t, _p in _base45]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("uniform unix time axis proves fault via dropped",
+          not any("fault occurrence" in x for x in _f47),
+          str(_f47)[:300])
+    # 反向混排：unix 轴混入 elapsed 样本同样显形
+    _f47 = _score34(
+        _scn47,
+        _fault_custom([(1700000000 + _t, _p)
+                       for _t, _p in _base45])
+        + _fault_custom([(15, 999)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("elapsed sample mixed into unix axis is INCONCLUSIVE",
+          any("INCONCLUSIVE [fault occurrence]" in x for x in _f47),
+          str(_f47)[:300])
+    # max_duration 回退（r157 形态 duration_s=0/max=60）：
+    # 域内恢复（25s）成立、远期搬移（999）损坏
+    _scn47max = dict(_scn47, duration_s=0,
+                     pass_criteria={"max_duration_s": 60.0})
+    _f47 = _score34(_scn47max,
+                    _hidden45(lambda h: h.update(t_demo=25.0)),
+                    _log_with(_marker.format(src="scenario",
+                                             drop=0, df=0)))
+    check("recovery within max_duration domain proves fault",
+          not any("fault occurrence" in x for x in _f47),
+          str(_f47)[:300])
+    _f47 = _score34(_scn47max,
+                    _hidden45(lambda h: h.update(t_demo=999.0)),
+                    _log_with(_marker.format(src="scenario",
+                                             drop=0, df=0)))
+    check("far relocation past max_duration is INCONCLUSIVE",
+          any("INCONCLUSIVE [fault occurrence]" in x for x in _f47),
+          str(_f47)[:300])
+    # 无声明时长：绝对帽之外靠样本轴断裂对账，t=999
+    # 与主轴脱节不放行
+    _scn47nodur = {k: v for k, v in _scn47.items()
+                   if k != "duration_s"}
+    _f47 = _score34(_scn47nodur,
+                    _hidden45(lambda h: h.update(t_demo=999.0)),
+                    _log_with(_marker.format(src="scenario",
+                                             drop=0, df=0)))
+    check("far relocation off sample axis is INCONCLUSIVE",
+          any("INCONCLUSIVE [fault occurrence]" in x for x in _f47),
+          str(_f47)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:
