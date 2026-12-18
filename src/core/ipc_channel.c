@@ -121,7 +121,12 @@ static double ipc_heartbeat_age_sec(uint64_t heartbeat_us, uint64_t now_us) {
  * Truncation made distinct long names collide into one segment /
  * lock / mapping name (Windows _map/_mtx/_evt suffixes fell off
  * the end of fixed buffers), and an unbounded depth let a caller
- * (or a foreign segment) force a multi-GB memset/mmap. */
+ * (or a foreign segment) force a multi-GB memset/mmap.
+ * Backslash is rejected on both platforms (R5): it is the Windows
+ * named-object namespace separator, so a name POSIX happily
+ * accepts ("a\\evil") would silently fail to open on Windows
+ * (Local\\flowipc_...\\evil_map is not a legal object name).
+ * One contract, both platforms: no '/', no '\\', no controls. */
 static bool ipc_name_depth_valid(const char* channel_name,
                                  uint32_t queue_depth) {
     if (!channel_name || !channel_name[0]) return false;
@@ -129,7 +134,7 @@ static bool ipc_name_depth_valid(const char* channel_name,
     if (len > IPC_CHANNEL_MAX_NAME_LEN) return false;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)channel_name[i];
-        if (c == '/' || c < 0x20 || c == 0x7f) return false;
+        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f) return false;
     }
     if (queue_depth == 0 || queue_depth > IPC_CHANNEL_MAX_QUEUE_DEPTH)
         return false;
@@ -214,7 +219,12 @@ struct IpcChannel {
 
     /* Lifecycle (R4): closing transition + in-flight drain +
      * external refcount. close shuts the channel down; the
-     * struct is freed only when the last reference is released. */
+     * struct is freed only when the last reference is released.
+     * Two-axis invariant (R5, arch G2): header state machine is
+     * derived from closing (atomic) x recv_state (state lock).
+     * closing==1 is terminal: enter_op rejects new ops (so no
+     * new start), and recv_state may only move 1->2->0 toward
+     * stopped, never back to running. */
     _Atomic int closing;
     _Atomic int in_flight;
     _Atomic int ref_count;
@@ -827,6 +837,7 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
  * thread outside the lock; concurrent stoppers wait for the
  * STOPPING -> STOPPED transition instead of double-joining. */
 static void win_stop_internal(IpcChannel* ch) {
+    int stop_wait_ms = 0;  /* R5: unbounded wait, but not silent */
     for (;;) {
         win_state_lock(ch);
         if (ch->recv_state == 0) {  /* stopped */
@@ -836,6 +847,11 @@ static void win_stop_internal(IpcChannel* ch) {
         if (ch->recv_state == 2) {  /* another thread is stopping */
             win_state_unlock(ch);
             Sleep(1);
+            if (++stop_wait_ms % 5000 == 0)
+                fprintf(stderr, "[ipc_channel] stop waiting %ds for "
+                                "concurrent stopper (channel '%s'); "
+                                "recv callback may be hung\n",
+                        stop_wait_ms / 1000, ch->channel_name);
             continue;
         }
         ch->recv_state = 2;
@@ -902,8 +918,18 @@ void ipc_channel_close(IpcChannel* ch) {
      * health/recv/subscribe may be mid-flight): they either
      * complete against the still-mapped segment or have already
      * failed on the closing flag. */
-    while (atomic_load_explicit(&ch->in_flight, memory_order_acquire) > 0)
+    int drain_wait_ms = 0;  /* R5: unbounded wait, but not silent */
+    while (atomic_load_explicit(&ch->in_flight, memory_order_acquire) > 0) {
         Sleep(1);
+        if (++drain_wait_ms % 5000 == 0)
+            fprintf(stderr, "[ipc_channel] close draining %ds: %d "
+                            "in-flight op(s) still running (channel "
+                            "'%s'); waiting, not force-unmapping\n",
+                    drain_wait_ms / 1000,
+                    atomic_load_explicit(&ch->in_flight,
+                                         memory_order_acquire),
+                    ch->channel_name);
+    }
     win_state_lock(ch);
     if (ch->role == IPC_ROLE_PUBLISHER && ch->shm_ptr && ch->mutex_handle) {
         WinShmHeader* hdr = win_get_header(ch);
@@ -1271,7 +1297,12 @@ struct IpcChannel {
 
     /* Lifecycle (R4): closing transition + in-flight drain +
      * external refcount. close shuts the channel down; the
-     * struct is freed only when the last reference is released. */
+     * struct is freed only when the last reference is released.
+     * Two-axis invariant (R5, arch G2): header state machine is
+     * derived from closing (atomic) x recv_state (state lock).
+     * closing==1 is terminal: enter_op rejects new ops (so no
+     * new start), and recv_state may only move 1->2->0 toward
+     * stopped, never back to running. */
     _Atomic int closing;
     _Atomic int in_flight;
     _Atomic int ref_count;
@@ -1805,6 +1836,7 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
 /* Internal stop: joins recv thread outside state_mutex;
  * concurrent stoppers wait for STOPPING -> STOPPED. */
 static void ipc_stop_internal(IpcChannel* ch) {
+    int stop_wait_ms = 0;  /* R5: unbounded wait, but not silent */
     for (;;) {
         ipc_state_lock(ch);
         if (ch->recv_state == 0) {
@@ -1814,6 +1846,11 @@ static void ipc_stop_internal(IpcChannel* ch) {
         if (ch->recv_state == 2) {
             ipc_state_unlock(ch);
             usleep(1000);
+            if (++stop_wait_ms % 5000 == 0)
+                fprintf(stderr, "[ipc_channel] stop waiting %ds for "
+                                "concurrent stopper (channel '%s'); "
+                                "recv callback may be hung\n",
+                        stop_wait_ms / 1000, ch->channel_name);
             continue;
         }
         ch->recv_state = 2;
@@ -1874,8 +1911,18 @@ void ipc_channel_close(IpcChannel* ch) {
      * payload outside state_mutex is counted here, so arena
      * destroy/unmap below can never race it. Ops that arrive
      * after the closing transition fail explicitly. */
-    while (atomic_load_explicit(&ch->in_flight, memory_order_acquire) > 0)
+    int drain_wait_ms = 0;  /* R5: unbounded wait, but not silent */
+    while (atomic_load_explicit(&ch->in_flight, memory_order_acquire) > 0) {
         usleep(1000);
+        if (++drain_wait_ms % 5000 == 0)
+            fprintf(stderr, "[ipc_channel] close draining %ds: %d "
+                            "in-flight op(s) still running (channel "
+                            "'%s'); waiting, not force-unmapping\n",
+                    drain_wait_ms / 1000,
+                    atomic_load_explicit(&ch->in_flight,
+                                         memory_order_acquire),
+                    ch->channel_name);
+    }
 
     ipc_state_lock(ch);
     /* Publisher explicitly marks the segment closed before unmapping:

@@ -110,7 +110,10 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     (void)epoch;
     return NULL;
 #else
-    if (!name || !name[0] || strchr(name + (name[0] == '/' ? 1 : 0), '/'))
+    /* Backslash rejected like ipc_channel names (R5): Windows
+     * named-object namespace separator, one contract both sides. */
+    if (!name || !name[0] || strchr(name + (name[0] == '/' ? 1 : 0), '/') ||
+        strchr(name, '\\'))
         return NULL;
     if (data_capacity == 0) data_capacity = SHM_ARENA_DEFAULT_CAPACITY;
     if (data_capacity > SHM_ARENA_MAX_CAPACITY) return NULL;
@@ -222,7 +225,7 @@ ShmArena* shm_arena_open_epoch(const char* name, uint64_t epoch) {
     (void)name;
     return NULL;
 #else
-    if (!name || !name[0]) return NULL;
+    if (!name || !name[0] || strchr(name, '\\')) return NULL;
     ShmArena* a = (ShmArena*)calloc(1, sizeof(ShmArena));
     if (!a) return NULL;
     a->fd = -1;

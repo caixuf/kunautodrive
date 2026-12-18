@@ -1340,6 +1340,17 @@ static void test_ipc_name_depth_limits(void) {
            "huge depth accepted (OOM memset)");
     ASSERT(ipc_channel_open("bad/name", IPC_ROLE_PUBLISHER, 8) == NULL,
            "slash name accepted");
+    /* R5: backslash is the Windows named-object namespace
+     * separator; POSIX used to accept it and Windows silently
+     * could not open. Both roles must reject explicitly. */
+    ASSERT(ipc_channel_open("bad\\name", IPC_ROLE_PUBLISHER, 8) == NULL,
+           "backslash name accepted (publisher)");
+    ASSERT(ipc_channel_open("bad\\name", IPC_ROLE_SUBSCRIBER, 8) == NULL,
+           "backslash name accepted (subscriber)");
+    ASSERT(shm_arena_create_epoch("bad\\arena", 1, 4096, 1) == NULL,
+           "backslash arena name accepted (create)");
+    ASSERT(shm_arena_open_epoch("bad\\arena", 1) == NULL,
+           "backslash arena name accepted (open)");
     ASSERT(ipc_channel_open("", IPC_ROLE_PUBLISHER, 8) == NULL,
            "empty name accepted");
     /* Boundary values must work: 96-char name, max depth. */

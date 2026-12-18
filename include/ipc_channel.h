@@ -53,9 +53,11 @@ extern "C" {
  */
 #define IPC_CHANNEL_OWNER_HEARTBEAT_TIMEOUT_SEC 15
 
-/** channel_name 最大长度（字节，不含 NUL）。超长、含 '/' 或
- * 控制字符的名字在 open 时明确拒绝（NULL/EINVAL），绝不静默
- * 截断——截断会让不同 channel 撞成同一段/锁/映射名。 */
+/** channel_name 最大长度（字节，不含 NUL）。超长、含 '/'、
+ * '\\' 或控制字符的名字在 open 时明确拒绝（NULL/EINVAL），
+ * 绝不静默截断——截断会让不同 channel 撞成同一段/锁/映射
+ * 名。反斜杠是 Windows 命名对象命名空间分隔符：POSIX 接受
+ * 而 Windows 静默打不开的名字双平台一律拒绝（R5）。 */
 #define IPC_CHANNEL_MAX_NAME_LEN 96
 
 /** queue_depth 上限。超限在 open 时明确拒绝，避免超大段
@@ -63,12 +65,16 @@ extern "C" {
  * 上限，订阅端采纳外来段时同样校验。存量深度均 <=64。 */
 #define IPC_CHANNEL_MAX_QUEUE_DEPTH 1024
 
-/** ipc_channel_get_health 的最大等待（毫秒）。健康面是报告
- * 故障的路，本身绝不能被故障劫持：段锁被挂死进程持有、
- * 接收线程在等待切片里时，health 超过本界即返回 degraded
- * 快照（原子计数 + degraded=true），不无限期阻塞。段锁的
- * 获取在 publish/try_read/wait/close 路径同样有界（内部
- * 100ms），失败显式报错/标 degraded，不无界等待。 */
+/** ipc_channel_get_health 等待本地状态锁的上限（毫秒）。
+ * 健康面是报告故障的路，本身绝不能被故障劫持：段锁被挂死
+ * 进程持有、接收线程在等待切片里时，health 等状态锁超过
+ * 本界即返回 degraded 快照（原子计数 + degraded=true），不
+ * 无限期阻塞。总延迟口径（R5 与机制对齐）：状态锁等待
+ * <=100ms，其后段锁探针另有 <=20ms 上限，再加 owner 存活
+ * 检查（节流后读 /proc），总延迟有界、约 <=120ms 量级，
+ * 不是字面 100ms 封顶。段锁的获取在 publish/try_read/
+ * wait/close 路径同样有界（内部 100ms），失败显式报错/标
+ * degraded，不无界等待。 */
 #define IPC_CHANNEL_HEALTH_MAX_WAIT_MS 100
 
 /**
@@ -93,7 +99,10 @@ extern "C" {
  *   调用；与 close 并发时，已进入的操作要么完成要么显式失败
  *   （ERR_IO；health 返回 degraded 快照），不会 use-after-unmap
  *   或 use-after-free：close 先转 CLOSING、停接收线程、等在途
- *   操作排空，再解除映射。
+ *   操作排空，再解除映射。前提（R5 明说）：与 close 并发的
+ *   调用方必须先 retain 持有引用；借用指针（未 retain）与
+ *   close 并发不在保证内——close 释放 open 引用后句柄可能
+ *   已被释放，借用方连查 closing 都可能触碰已释放内存。
  * - 引用计数：open 返回 1 个引用。需要跨线程长期持有句柄的
  *   调用方先 ipc_channel_retain()、用完 ipc_channel_release()；
  *   close 只释放 open 的那个引用并关闭通道，句柄内存等引用
@@ -104,6 +113,10 @@ extern "C" {
  *   （仍持有引用时）。回调内不得 close/stop 本通道（stop 要
  *   join 接收线程并等回调返回，自调用会自死锁，内部检测到
  *   后拒绝执行并打日志，句柄保持原状态）。
+ * - close 排空在途操作、并发 stopper 等待均无界（强拆即
+ *   use-after-unmap，不做超时强拆），但不静默：每 5s 打
+ *   WARN 点名 in_flight 数与 channel 名，在途操作/回调挂死
+ *   时可定位（R5）。
  * - start 已在 RUNNING 时幂等返回 0；stop 正在进行时 start
  *   返回 ERR_IO（busy），调用方稍后重试，不静默双启接收线程。
  *   stop 等在途回调返回，回调挂死则 stop 挂死（回调契约）。
@@ -129,8 +142,8 @@ typedef struct IpcChannel IpcChannel;
  *                      IPC_CHANNEL_MAX_QUEUE_DEPTH，超限拒绝）。订阅者会映射
  *                      发布者已创建的实际容量，避免两端本地 QoS 配置不一致时
  *                      缓冲区越界。
- * @param channel_name  长度 1..IPC_CHANNEL_MAX_NAME_LEN，不含 '/' 与
- *                      控制字符，违规拒绝（不截断）。
+ * @param channel_name  长度 1..IPC_CHANNEL_MAX_NAME_LEN，不含 '/'、'\\'
+ *                      与控制字符，违规拒绝（不截断）。
  * @return 通道指针，失败返回 NULL。订阅者打开时校验段头
  *         magic/version/epoch 与发布者存活：发布进程已退出/已关闭
  *         通道后残留的共享内存段会被拒绝（返回 NULL），残留消息
@@ -229,8 +242,10 @@ typedef struct {
  * 读取健康快照（ch 为 NULL 返回 -1）。线程安全且有界：可与
  * 接收线程的代际重连（swap/unmap）、close 并发调用；等待
  * 本地状态锁超过 IPC_CHANNEL_HEALTH_MAX_WAIT_MS 即返回
- * degraded 快照（不读段），总延迟有界，健康面不被它要报告
- * 的挂死故障劫持。draining 按当前游标与段 head 动态计算，
+ * degraded 快照（不读段）；总延迟 = 状态锁等待（<=100ms）
+ * + 段锁探针（<=20ms）+ owner 存活检查，有界但非字面
+ * 100ms 封顶（R5），健康面不被它要报告的挂死故障劫持。
+ * draining 按当前游标与段 head 动态计算，
  * 不滞后一帧。heartbeat 未来偏斜 >1s 与消息新鲜度门同
  * 口径判 stale（degraded）。 */
 int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out);
