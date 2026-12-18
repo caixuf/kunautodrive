@@ -132,12 +132,21 @@
  * 新连接救不了它。淘汰最新而非最旧（R10）：慢合法
  * 握手永远最旧、洪水永远年轻，淘汰最旧恰好先踢先
  * 到的合法者；淘汰最新让洪水后来者踢自己人。合法
- * 者后到且洪水持续 churn 时它一度是最新者、仍可能
- * 被淘汰，靠退避重试胜出——确定性饿死降为竞态，
- * 不宣称根除。出站预检放行不预留槽：总表满含未认
- * 证时并发手动 connect 各自先握手、发布时逐个淘汰/
- * 拒绝，fd 放大由调用方并发度决定（自动目标另有
- * 128 期望上限）。淘汰计
+ * 者后到时一度是最新者，下一条 churn 曾可确定性淘
+ * 汰它（R10 两席亲跑实锤），R11 加淘汰宽限：入表
+ * 后 NET_AUTH_EVICT_GRACE_MS（握手预算一半）内不可
+ * 淘汰，候选取宽限外最新者；无可淘汰者（全表宽限
+ * 内）时新连接拒绝、子上限硬顶，靠退避重试——被拒
+ * 连接不入表不刷新表龄，表内 peer 必然老化出宽限，
+ * 重试必在宽限量级内连入（自动建连退避 500ms 起）。
+ * 代价明说：宽限内新连接可能被拒（旧口径淘汰最新
+ * 必接纳），手动 connect 须重试；超宽限仍未完成握
+ * 手的慢合法者与静默洪水不可区分，仍可被淘汰，靠
+ * 重试胜出，不宣称根除。出站预检放行不预留槽：总
+ * 表满含未认证时并发手动 connect 各自先握手、发布
+ * 时逐个淘汰/拒绝；在途建连 claim 上限
+ * NET_MAX_CONNECTIONS 个不同目标，fd 放大有界（自
+ * 动目标另有 128 期望上限、worker 池 8 并发）。淘汰计
  * connections_rejected。
  * connection_count 只数已认
  * 证（可投递/可出站）连接，未认证 peer 不冒充已连接。
@@ -181,6 +190,13 @@ extern "C" {
 #define NET_AUTH_PSK_MAX_LEN        128
 #define NET_AUTH_TIMEOUT_MS         2000
 #define NET_MAX_UNAUTH_CONNECTIONS  16
+/* 未认证淘汰宽限（R11）：入表后 NET_AUTH_EVICT_GRACE_MS
+ * 内不可被淘汰，候选取宽限外最新者；无可淘汰者时新
+ * 连接拒绝（子上限硬顶）靠退避重试——被拒连接不入表
+ * 不刷新表龄，表内 peer 必然老化出宽限，重试必胜。
+ * 宽限取握手预算一半：合法握手在宽限内完成即免疫
+ * churn 淘汰，超宽限仍未完成者与静默洪水不可区分。 */
+#define NET_AUTH_EVICT_GRACE_MS     1000
 /* 单 peer 单周期 drain 预算：合法帧洪水不得无界持 peers_mutex。 */
 #define NET_DRAIN_MAX_FRAMES_PER_CYCLE 64
 #define NET_DRAIN_MAX_BYTES_PER_CYCLE  (512u * 1024u)
@@ -354,7 +370,7 @@ typedef struct {
     uint64_t connects_departed_closed; /**< 离开拓扑的自动出站/关联入站 peer 被对账回收（R5/R6） */
     uint64_t connects_flap_backoffs;   /**< 短命断开/短命 departed 按失败记账退避次数（R5/R7） */
     uint64_t auth_rejected;            /**< PSK 非超时握手失败数：证明验不过/对端未配/入站或出站 EOF/坏 magic/随机源失败（R7–R10，不含超时、lifecycle 中止与发送硬错误） */
-    uint64_t auth_timeouts;            /**< PSK 握手超 NET_AUTH_TIMEOUT_MS 被关/失败数（R8，与 auth_rejected 分账） */
+    uint64_t auth_timeouts;            /**< PSK 握手超时被关/失败数：超 NET_AUTH_TIMEOUT_MS，或未认证期半帧/空闲停滞先于 deadline 被回收（R8/R11，与 auth_rejected 分账） */
 } NetTransportStats;
 
 void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats);

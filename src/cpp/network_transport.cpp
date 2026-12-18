@@ -829,6 +829,14 @@ static void recv_thread_fn(NetworkTransport* t) {
                     printf("[net_transport] peer %s:%u timed out (%s)\n",
                            peer->host.c_str(), peer->port,
                            partial_dead ? "partial frame" : "idle");
+                    /* R11 分账：未认证 peer 半帧/空闲停滞
+                     * 先于 auth deadline 被回收（partial
+                     * 超时配置短于握手预算形态）同属握手
+                     * 超时，计 auth_timeouts，不让监控面
+                     * 只看到 peers_timed_out（R10 可靠性席
+                     * G2）。出站 peer 恒已认证不误计。 */
+                    if (!peer->authenticated)
+                        t->stats.auth_timeouts++;
                     t->stats.peers_timed_out++;
                     close_peer(t, peer);
                     continue;
@@ -916,25 +924,37 @@ static int count_unauth_locked(NetworkTransport* t) {
     return unauth;
 }
 
-/* 调用方持 peers_mutex。淘汰最新未认证入站者（R8 子
- * 上限 / R9 总上限让位共用单源）：淘汰计
+/* 调用方持 peers_mutex。淘汰宽限外最新未认证入站者
+ * （R8 子上限 / R9 总上限让位共用单源）：淘汰计
  * connections_rejected，返回是否真淘汰。R10 公平性
  * 方向修正：旧口径淘汰最旧者，慢合法握手（跨机 RTT/
  * 调度延迟，应答稍慢）永远最旧、洪水连接永远年轻，
  * 合法者先到时第 16 条洪水触发淘汰恰好先踢合法者
  * （两席亲跑实锤）；改淘汰最新者后洪水后来者踢自己
- * 人，先到的合法握手不被后到洪水挤掉。残余竞态明
- * 说：合法者后到且洪水持续 churn 时它一度是最新者、
- * 仍可能被下一条洪水淘汰，靠退避重试胜出（重试时
- * 它作为新连接触发淘汰最新洪水连入）；无认证下慢合
- * 法与静默洪水在应答到达前不可区分，不宣称根除。
+ * 人，先到的合法握手不被后到洪水挤掉。R11 宽限修
+ * 正另一半形态：合法者后到时一度是最新者，下一条
+ * churn 连接确定性淘汰它（R10 两席亲跑实锤，退避重
+ * 试在 churn 间隔短于握手延迟时也赢不了）——入表后
+ * NET_AUTH_EVICT_GRACE_MS 内不可淘汰，候选取宽限外
+ * 最新者；无可淘汰者时返回 false，调用方拒绝新连接
+ * （子上限硬顶，被拒者不入表不刷新表龄，表内 peer
+ * 必然老化出宽限，退避重试必胜）。残余明说：超宽限
+ * 仍未完成握手的慢合法者与静默洪水在应答到达前不
+ * 可区分，仍可被淘汰，靠重试胜出，不宣称根除。
  * close_peer 在上方已定义。 */
 static bool evict_newest_unauth_locked(NetworkTransport* t) {
+    uint64_t now_ms = monotonic_ms();
     PeerConn* newest = nullptr;
     for (auto* peer : t->peers) {
         if (!is_unauth_inbound(peer)) continue;
-        /* deadline = accept 时刻 + 握手预算，最大者最新；
-         * 同毫秒 tie 取表内靠后者（push_back 顺序）。 */
+        /* deadline = accept 时刻 + 握手预算；宽限内
+         * （accept 后 NET_AUTH_EVICT_GRACE_MS）不可淘汰。 */
+        uint64_t accept_ms =
+            peer->auth_deadline_ms - NET_AUTH_TIMEOUT_MS;
+        if (now_ms - accept_ms < NET_AUTH_EVICT_GRACE_MS)
+            continue;
+        /* 宽限外最大 deadline 者最新；同毫秒 tie 取表
+         * 内靠后者（push_back 顺序）。 */
         if (!newest ||
             peer->auth_deadline_ms >= newest->auth_deadline_ms)
             newest = peer;
@@ -984,18 +1004,19 @@ static void accept_thread_fn(NetworkTransport* t) {
         {
             std::lock_guard<std::mutex> lock(t->peers_mutex);
             /* R8 未认证子上限 + 淘汰，R9 顺序修正，R10
-             * 淘汰最新（公平性见 helper 注释）：
-             * 淘汰判定必须排在总上限检查之前——R8 先查总
-             * 上限，16 已认证 + 16 未认证混合占满 32 时新
-             * 合法连接在总上限处直接被拒、淘汰根本不执行，
-             * 攻击者滚动维持 16 条未认证即可确定性饿死合
-             * 法新节点（两席亲跑实锤）。现口径：未认证达
-             * 子上限、或总表满且存在未认证 peer 时，先淘
-             * 汰最新未认证给新连接让位，再查总上限（合法
-             * 对端握手前同样未认证，直接拒绝救不了它）。
-             * 静止洪水淘汰自己、合法握手毫秒级完成；持续
-             * 高速洪水下合法握手仍可能被淘汰，靠自动建连
-             * 退避重试胜出，确定性饿死降为竞态。淘汰计
+             * 淘汰最新，R11 淘汰宽限（公平性见 helper
+             * 注释）：淘汰判定必须排在总上限检查之前——
+             * R8 先查总上限，16 已认证 + 16 未认证混合占
+             * 满 32 时新合法连接在总上限处直接被拒、淘汰
+             * 根本不执行，攻击者滚动维持 16 条未认证即可
+             * 确定性饿死合法新节点（两席亲跑实锤）。现口
+             * 径：未认证达子上限、或总表满且存在未认证
+             * peer 时，先淘汰宽限外最新未认证给新连接让
+             * 位，再查总上限。无可淘汰者（未认证全在宽
+             * 限内）时拒绝新连接、子上限硬顶：被拒者不
+             * 入表不刷新表龄，表内 peer 必然老化出宽限，
+             * 退避重试必在宽限量级内连入；已入表的合法
+             * 握手宽限内免疫 churn 淘汰。淘汰与拒绝均计
              * connections_rejected。 */
             int active = reap_and_count_active(t);
             std::string accept_psk = auth_psk_snapshot(t);
@@ -1003,8 +1024,13 @@ static void accept_thread_fn(NetworkTransport* t) {
                 int unauth = count_unauth_locked(t);
                 if (unauth >= NET_MAX_UNAUTH_CONNECTIONS ||
                     (active >= NET_MAX_CONNECTIONS && unauth > 0)) {
-                    if (evict_newest_unauth_locked(t))
+                    if (evict_newest_unauth_locked(t)) {
                         active--;
+                    } else {
+                        t->stats.connections_rejected++;
+                        close(client_fd);
+                        continue;
+                    }
                 }
             }
             /* 连接上限：超限立即关闭并计数，不给洪水留无界 fd/
@@ -1784,6 +1810,18 @@ static int connect_impl(NetworkTransport* t, const char* host,
             }
             return claim->result;
         }
+        /* R11 在途建连上限：不同目标 claim 至多
+         * NET_MAX_CONNECTIONS 个，每 claim owner 持一
+         * fd，fd 放大有界（R10 架构席 G2：预检放行不
+         * 预留槽，并发手动 connect 原由调用方并发度
+         * 决定 fd 数）。同目标等待者不新增 claim 不受
+         * 限；自动 worker 池 8 并发远低于上限。 */
+        if (t->connect_claims.size() >=
+                (size_t)NET_MAX_CONNECTIONS) {
+            t->stats.connections_rejected++;
+            t->stats.connects_failed++;
+            return -1;
+        }
         /* R9：总表满但含未认证入站时不预先拒绝出站建
          * 连——未认证洪水不该饿死本端主动连接，发布时
          * （握手已证明对端）再淘汰最新未认证让位（见
@@ -2007,10 +2045,12 @@ static int connect_impl(NetworkTransport* t, const char* host,
             t->connect_claim_cv.notify_all();  /* 持锁 notify（R6） */
             return -1;
         }
-        /* R9 发布让位：总表满且存在未认证入站时先淘汰
-         * 最新未认证（本连接已完成握手证明对端，未认证
-         * 洪水不该把它挤掉）；仍满（已认证真占满）才
-         * 拒绝。淘汰计 connections_rejected。 */
+        /* R9 发布让位 + R11 宽限：总表满且存在未认证
+         * 入站时先淘汰宽限外最新未认证（本连接已完成
+         * 握手证明对端，未认证洪水不该把它挤掉）；无
+         * 可淘汰者（全在宽限内）或已认证真占满则拒绝，
+         * 自动建连退避重试、手动须重试。淘汰计
+         * connections_rejected。 */
         if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS)
             evict_newest_unauth_locked(t);
         if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {

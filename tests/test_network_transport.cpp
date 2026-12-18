@@ -2024,12 +2024,13 @@ int main(void) {
                          1, 2000),
               "auth reject not counted");
 
-        /* R8 未认证洪水子上限 + 淘汰（R10 改最新）：20 条未认证
-         * 连接至多同时占 NET_MAX_UNAUTH_CONNECTIONS 槽，
-         * 后来者淘汰最新者（每条都拿到挑战、淘汰计数）；
-         * 洪水期间合法同钥客户端仍连得上（旧口径 32 槽
-         * 全占满时合法 connect 立即失败）；未认证 peer
-         * 不计入 connection_count。 */
+        /* R8 未认证洪水子上限 + 淘汰（R10 改最新，R11
+         * 宽限）：20 条未认证连接至多同时占
+         * NET_MAX_UNAUTH_CONNECTIONS 槽；宽限内无可淘
+         * 汰者时后来者被拒（子上限硬顶，R11），洪水老
+         * 化出宽限后合法同钥客户端靠淘汰宽限外最新者
+         * 连入（退避重试必胜，被拒连接不刷新表龄）；
+         * 未认证 peer 不计入 connection_count。 */
         {
             NetTransportStats w_before{};
             net_transport_get_stats(w, &w_before);
@@ -2043,8 +2044,8 @@ int main(void) {
                 if (n == 36 && std::memcmp(buf, "KNA1", 4) == 0)
                     challenges++;
             }
-            CHECK(challenges == 20,
-                  "unauth eviction did not admit newcomers");
+            CHECK(challenges == NET_MAX_UNAUTH_CONNECTIONS,
+                  "unauth subcap not hard within grace");
             CHECK(net_transport_connection_count(w) == 1,
                   "unauth peers counted as connected");
             MessageBus* bus_z = message_bus_create("net_test_z");
@@ -2054,6 +2055,11 @@ int main(void) {
             CHECK(net_transport_set_auth_psk(z, kPsk) == 0,
                   "set psk z failed");
             CHECK(net_transport_start(z) == 0, "start z");
+            /* 洪水全在宽限内时合法 connect 被拒（硬顶），
+             * 老化出宽限后重试靠淘汰连入。 */
+            CHECK(net_transport_connect(z, "127.0.0.1", 17871) != 0,
+                  "legit admitted over unauth subcap in grace");
+            usleep((NET_AUTH_EVICT_GRACE_MS + 200) * 1000);
             CHECK(net_transport_connect(z, "127.0.0.1", 17871) == 0,
                   "legit client starved by unauth flood");
             CHECK(net_transport_connection_count(w) == 2,
@@ -2135,6 +2141,9 @@ int main(void) {
             CHECK(net_transport_set_auth_psk(z2, kPsk) == 0,
                   "set psk z2 failed");
             CHECK(net_transport_start(z2) == 0, "start z2");
+            /* R11 宽限：洪水老化出宽限后合法靠淘汰连入
+             * （宽限内无可淘汰者时拒绝，见 R8 段）。 */
+            usleep((NET_AUTH_EVICT_GRACE_MS + 200) * 1000);
             CHECK(net_transport_connect(z2, "127.0.0.1", 17871) == 0,
                   "legit client starved by mixed occupancy");
             CHECK(net_transport_connection_count(w) == 17,
@@ -2172,13 +2181,18 @@ int main(void) {
                   std::memcmp(challenge, "KNA1", 4) == 0,
                   "slow legit challenge missing");
             int flood3[16];
+            int flood3_challenges = 0;
             for (int i = 0; i < 16; i++) {
                 flood3[i] = raw_connect(17871);
                 CHECK(flood3[i] >= 0, "r10 flood connect failed");
                 char buf[36];
-                CHECK(recv(flood3[i], buf, sizeof(buf), 0) == 36,
-                      "r10 flood challenge missing");
+                if (recv(flood3[i], buf, sizeof(buf), 0) == 36)
+                    flood3_challenges++;
             }
+            /* 合法者占 1 未认证槽，洪水前 15 条入表凑满
+             * 子上限，第 16 条宽限内无可淘汰者被拒。 */
+            CHECK(flood3_challenges == 15,
+                  "r10 flood subcap/grace mismatch");
             usleep(800000);  /* 慢应答：仍在 2s 握手预算内 */
             uint8_t client_nonce[32];
             for (int j = 0; j < 32; j++)
@@ -2221,6 +2235,82 @@ int main(void) {
             CHECK(wait_stats(w, &NetTransportStats::auth_rejected,
                              w_before.auth_rejected + 1, 2000),
                   "inbound EOF not counted as auth_rejected");
+        }
+
+        /* R11 淘汰宽限：合法者后到（洪水预先占位且已
+         * 老化出宽限），其后 churn 连接曾确定性淘汰最
+         * 新的合法者（R10 两席亲跑实锤）；现合法者宽限
+         * 内不可淘汰，churn 淘汰宽限外洪水，合法者应
+         * 答延迟约 700ms 仍完成握手。 */
+        {
+            for (int i = 0; i < 200 &&
+                        net_transport_connection_count(w) != 1; i++)
+                usleep(10000);
+            CHECK(net_transport_connection_count(w) == 1,
+                  "r11 baseline not settled");
+            usleep(300000);  /* 等上一段未认证残留回收 */
+            int flood4[15];
+            for (int i = 0; i < 15; i++) {
+                flood4[i] = raw_connect(17871);
+                CHECK(flood4[i] >= 0, "r11 flood connect failed");
+                char buf[36];
+                CHECK(recv(flood4[i], buf, sizeof(buf), 0) == 36,
+                      "r11 flood challenge missing");
+            }
+            /* 洪水老化出宽限（仍在 2s 握手预算内） */
+            usleep((NET_AUTH_EVICT_GRACE_MS + 100) * 1000);
+            NetTransportStats w_before{};
+            net_transport_get_stats(w, &w_before);
+            int late_legit = raw_connect(17871);
+            CHECK(late_legit >= 0, "late legit connect failed");
+            uint8_t challenge[36];
+            CHECK(recv(late_legit, challenge,
+                       sizeof(challenge), 0) == 36 &&
+                  std::memcmp(challenge, "KNA1", 4) == 0,
+                  "late legit challenge missing");
+            int churn[3];
+            for (int i = 0; i < 3; i++) {
+                churn[i] = raw_connect(17871);
+                CHECK(churn[i] >= 0, "churn connect failed");
+                char buf[36];
+                CHECK(recv(churn[i], buf, sizeof(buf), 0) == 36,
+                      "churn challenge missing (no eviction?)");
+            }
+            usleep(700000);  /* 慢应答：宽限内完成 */
+            uint8_t client_nonce[32];
+            for (int j = 0; j < 32; j++)
+                client_nonce[j] = (uint8_t)(j + 11);
+            std::string msg = "kun-net-auth-v1/client";
+            msg.append((const char*)challenge + 4, 32);
+            msg.append((const char*)client_nonce, 32);
+            uint8_t proof[32];
+            kun_net_auth::hmac_sha256(
+                (const uint8_t*)kPsk, std::strlen(kPsk),
+                (const uint8_t*)msg.data(), msg.size(), proof);
+            std::string resp = "KNA2";
+            resp.append((const char*)client_nonce, 32);
+            resp.append((const char*)proof, 32);
+            CHECK(send_all(late_legit, resp),
+                  "late legit resp send failed (evicted?)");
+            uint8_t kna3[36];
+            struct timeval tv{3, 0};
+            setsockopt(late_legit, SOL_SOCKET, SO_RCVTIMEO,
+                       &tv, sizeof(tv));
+            ssize_t pn = recv(late_legit, kna3, sizeof(kna3), 0);
+            CHECK(pn == 36 &&
+                  std::memcmp(kna3, "KNA3", 4) == 0,
+                  "late legit evicted by churn in grace");
+            CHECK(net_transport_connection_count(w) == 2,
+                  "late legit not counted after auth");
+            NetTransportStats w_after{};
+            net_transport_get_stats(w, &w_after);
+            CHECK(w_after.connections_rejected >=
+                      w_before.connections_rejected + 3,
+                  "churn evictions not counted");
+            for (int fd : flood4) close(fd);
+            for (int fd : churn) close(fd);
+            close(late_legit);
+            usleep(500000);  /* EOF/超时计数落账 */
         }
 
         /* R8 入站握手超时分账：读挑战后不回话，deadline
@@ -2473,6 +2563,109 @@ int main(void) {
             std::printf("[test] no non-loopback IPv4, "
                         "r8 auto slow-handshake segment skipped\n");
         }
+    }
+
+    /* ── R11: 未认证半帧停滞分账 + 在途建连上限 ───────── */
+    {
+        const char* kPsk = "r7-test-psk-0123456789abcdef";
+        /* partial 超时（idle/6=100ms）短于握手预算：
+         * 未认证 peer 发半截应答停滞被回收，计
+         * auth_timeouts 不计 auth_rejected。 */
+        setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        MessageBus* bus_p = message_bus_create("net_test_r11p");
+        NetworkTransport* p = net_transport_create(
+            "127.0.0.1", 17884, bus_p, nullptr);
+        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        CHECK(p != nullptr, "create r11 partial");
+        CHECK(net_transport_set_auth_psk(p, kPsk) == 0,
+              "set psk r11 partial failed");
+        CHECK(net_transport_start(p) == 0, "start r11 partial");
+        int raw = raw_connect(17884);
+        CHECK(raw >= 0, "r11 partial connect failed");
+        char buf[36];
+        CHECK(recv(raw, buf, sizeof(buf), 0) == 36,
+              "r11 partial challenge missing");
+        CHECK(send_all(raw, std::string("KNA2partial!", 12)),
+              "r11 partial send failed");
+        struct timeval tv{3, 0};
+        setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                   sizeof(tv));
+        auto t0 = std::chrono::steady_clock::now();
+        char c;
+        ssize_t n = recv(raw, &c, 1, 0);
+        auto elapsed = std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(n <= 0, "unauth partial conn not closed");
+        CHECK(elapsed < 1500,
+              "unauth partial not closed before auth deadline");
+        close(raw);
+        CHECK(wait_stats(p, &NetTransportStats::auth_timeouts,
+                         1, 2000),
+              "unauth partial stall not counted auth_timeouts");
+        NetTransportStats pst{};
+        net_transport_get_stats(p, &pst);
+        CHECK(pst.auth_rejected == 0,
+              "unauth partial stall misaccounted as rejected");
+        net_transport_stop(p);
+        net_transport_destroy(p);
+        message_bus_destroy(bus_p);
+    }
+    {
+        /* 在途建连 claim 上限：40 个不同目标并发手动
+         * connect 沉默服务器（握手占 claim 约 2s），
+         * 超 NET_MAX_CONNECTIONS 的被拒计数，fd 有界。 */
+        const char* kPsk = "r7-test-psk-0123456789abcdef";
+        int listeners[40];
+        for (int i = 0; i < 40; i++) {
+            listeners[i] = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(listeners[i] >= 0, "claim-cap listen socket");
+            int reuse = 1;
+            setsockopt(listeners[i], SOL_SOCKET, SO_REUSEADDR,
+                       &reuse, sizeof(reuse));
+            struct sockaddr_in saddr{};
+            saddr.sin_family = AF_INET;
+            saddr.sin_port = htons((uint16_t)(19100 + i));
+            inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr);
+            CHECK(bind(listeners[i],
+                       (struct sockaddr*)&saddr,
+                       sizeof(saddr)) == 0 &&
+                  listen(listeners[i], 4) == 0,
+                  "claim-cap listen failed");
+        }
+        MessageBus* bus_c = message_bus_create("net_test_r11c");
+        NetworkTransport* ct = net_transport_create(
+            "127.0.0.1", 17885, bus_c, nullptr);
+        CHECK(ct != nullptr, "create claim-cap");
+        CHECK(net_transport_set_auth_psk(ct, kPsk) == 0,
+              "set psk claim-cap failed");
+        CHECK(net_transport_start(ct) == 0, "start claim-cap");
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 40; i++) {
+            threads.emplace_back([&, i]() {
+                if (net_transport_connect(
+                        ct, "127.0.0.1",
+                        (uint16_t)(19100 + i)) != 0)
+                    failures++;
+            });
+        }
+        for (auto& th : threads) th.join();
+        auto elapsed = std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(failures.load() == 40,
+              "claim-cap silent connects not all failed");
+        NetTransportStats cst{};
+        net_transport_get_stats(ct, &cst);
+        CHECK(cst.connections_rejected >= 1,
+              "in-flight claim cap never rejected");
+        CHECK(elapsed < 4000, "claim-cap segment too slow");
+        for (int fd : listeners) close(fd);
+        net_transport_stop(ct);
+        net_transport_destroy(ct);
+        message_bus_destroy(bus_c);
     }
 
     std::printf("network transport boundary tests: PASS\n");
