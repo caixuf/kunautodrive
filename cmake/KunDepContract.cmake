@@ -1,10 +1,10 @@
-# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2–R6）
+# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2–R7）
 #
 # 主工程与插件子项目（modules/adas_nodes）是两次独立 configure，依赖来源
 # 必须在两次之间可对账，否则「主编 A 版 flowcoro、插件编 B 版」这类 ABI
 # 偏斜只能靠人肉看日志。契约三件套：
 #   1. 记录文件：主 configure 把实际选用的依赖来源落盘到
-#      <主构建目录>/kun_<dep>_source.txt（schema=2 的 key=value：
+#      <主构建目录>/kun_<dep>_source.txt（schema=3 的 key=value：
 #      source/rev/dirty/content/pinned/origin/strict，Lanelet2 另有
 #      enabled），原子写（临时文件 + rename），读侧校验 schema 与必需键。
 #      记录绑内容不只绑路径：content 是工作树内容哈希（见
@@ -16,8 +16,10 @@
 #      KUN_STRICT_DEPS 转发；windows-ipc.yml 同样传 strict，
 #      scripts/deploy.sh 发布路径默认 strict（env 可显式覆盖），
 #      demo/ci_sanitizers/longevity/perf/launcher_smoke 等脚本经
-#      KUN_STRICT_DEPS 环境变量转发（本地默认不 strict，CI 里设了
-#      环境变量即两边同口径，不靠 CMakeCache 残留）。
+#      KUN_STRICT_DEPS 环境变量转发（本地默认不 strict）；全部
+#      workflow 顶层 env 设 KUN_STRICT_DEPS=ON，demo/evaluator 等
+#      间接链脚本在 CI 里拿到环境变量即两边同口径，不靠
+#      CMakeCache 残留（gate 静态断言 env 在场且无 OFF 覆盖）。
 #   3. 记录缺失 fail-closed：插件找不到主构建记录（老主构建未重新
 #      configure，或 FLOWENGINE_BUILD 指错目录）→ FATAL，不许 WARNING
 #      放行装作校验过。确需跳过（如只编插件做本地联调）显式传
@@ -150,13 +152,48 @@ endfunction()
 # dirty 已被隐藏标志查出（strict 拦、非 strict 记录 dirty=1 明示），
 # content 本身没有「pinned 树的期望哈希」可比（换行符/检出差异使跨机
 # 期望值不可靠），不宣称能验「内容等于 pinned 原版」。
-# 排除面只有两类：.git（目录或 gitdir 文件）与真实构建目录——含
-# CMakeCache.txt 的子目录整棵排除（构建产物不是源码输入，同级检出里
-# 跑过构建不该让每次 reconfigure 都报内容变更）。按 cache 判定不按
-# 名字形态：build-foo/ 是源码目录就入清单（R5 亲跑漏网形态），
-# 叫什么名字但含 CMakeCache.txt 就是构建目录。根目录自身的
-# CMakeCache.txt（in-source 构建）不触发整树排除，只排除该文件本身
-# 与 CMakeFiles/，其余文件照常入清单。
+# 排除面只有两类：.git（目录或 gitdir 文件，含嵌套子模块的 .git）与
+# 经核实的真实构建目录。R6 只凭「子目录含 CMakeCache.txt」整棵排除，
+# 双席亲跑实锤误放的 stray cache 能把 include/ 整棵解绑且零提示
+# （R6 H1/H2）；R7 收紧：子目录须同时满足 cache 内
+# CMAKE_CACHEFILE_DIR 与该目录真实路径一致、且 CMakeFiles/ 目录
+# 在场，才整棵排除，且排除时 WARNING 列名显形——stray cache 不再
+# 解绑任何源码，真构建目录排除也不再静默。按核实判定不按名字
+# 形态：build-foo/ 是源码目录就入清单（R5 亲跑漏网形态）。根目录
+# 自身的 CMakeCache.txt（in-source 构建）不触发整树排除，只排除
+# 该文件本身与 CMakeFiles/，其余文件照常入清单。
+# 符号链接目录跟随入清单（FOLLOW_SYMLINKS，编译器跟随、哈希也
+# 跟随，R6 外链目录漂移静默实锤），链接本身另记目标路径；指向
+# 祖先的环 CMake glob 不展开环内内容，链接目标记录仍在清单里。
+# 特殊文件（FIFO/socket/设备）不读字节——file(SHA256) 读 FIFO 会
+# 无限挂死 configure（R6 亲跑实锤）——只记类型标记入清单并
+# WARNING 列名，增删特殊文件仍让 content 变化、可见不挂死。
+# kun_dep_file_digest(<path> <out>): 普通文件 SHA256；特殊文件
+# （FIFO/socket/设备）只记 "special" 标记 + WARNING，绝不读字节
+# （读 FIFO 无写端时无限阻塞，configure 挂死且无诊断）。UNIX 用
+# test -f 判普通文件（跟随符号链接）；Windows 无 FIFO 语义，
+# 存在且非目录即按普通文件哈希。
+function(kun_dep_file_digest path out_var)
+  if(NOT EXISTS "${path}" OR IS_DIRECTORY "${path}")
+    set(${out_var} "missing" PARENT_SCOPE)
+    return()
+  endif()
+  if(CMAKE_HOST_UNIX)
+    execute_process(COMMAND test -f "${path}"
+      RESULT_VARIABLE _rc OUTPUT_QUIET ERROR_QUIET)
+    if(NOT _rc EQUAL 0)
+      message(WARNING
+        "kun_dep_git_state: special file (FIFO/socket/device) in "
+        "dependency tree, recording type marker instead of hashing "
+        "bytes: ${path}")
+      set(${out_var} "special" PARENT_SCOPE)
+      return()
+    endif()
+  endif()
+  file(SHA256 "${path}" _h)
+  set(${out_var} "${_h}" PARENT_SCOPE)
+endfunction()
+
 function(kun_dep_git_state dir out_rev out_dirty out_content)
   set(_rev "unknown")
   set(_dirty "unknown")
@@ -202,11 +239,7 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
       if(_rc5 EQUAL 0 AND _untracked)
         string(REPLACE "\n" ";" _untracked_list "${_untracked}")
         foreach(_rel IN LISTS _untracked_list)
-          if(EXISTS "${dir}/${_rel}" AND NOT IS_DIRECTORY "${dir}/${_rel}")
-            file(SHA256 "${dir}/${_rel}" _h)
-          else()
-            set(_h "missing")
-          endif()
+          kun_dep_file_digest("${dir}/${_rel}" _h)
           string(APPEND _manifest "untracked:${_rel}:${_h}\n")
         endforeach()
       endif()
@@ -214,18 +247,48 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
   endif()
   # 全文件清单：直读字节，git 的 ignore/隐藏标志都绕不过去，
   # 扩展名也不再是正确性边界（.tpp/.inc/无扩展名一并盖住）。
-  file(GLOB_RECURSE _all_files LIST_DIRECTORIES false RELATIVE "${dir}"
-    "${dir}/*")
-  # 真实构建目录 = 含 CMakeCache.txt 的子目录（根目录除外，见上）。
+  # FOLLOW_SYMLINKS：外链目录内容跟随入清单（编译器跟随）。
+  file(GLOB_RECURSE _all_files FOLLOW_SYMLINKS LIST_DIRECTORIES false
+    RELATIVE "${dir}" "${dir}/*")
+  # 核实的真实构建目录：cache 的 CMAKE_CACHEFILE_DIR 与目录真实
+  # 路径一致 + CMakeFiles/ 在场（根目录除外，见上）。stray cache
+  # 两条都不满足，所在子树照常入清单。
   set(_build_dirs "")
   foreach(_rel IN LISTS _all_files)
     if(_rel MATCHES "^(.+)/CMakeCache\\.txt$")
-      list(APPEND _build_dirs "${CMAKE_MATCH_1}")
+      set(_cand "${CMAKE_MATCH_1}")
+      if(NOT IS_DIRECTORY "${dir}/${_cand}/CMakeFiles")
+        continue()
+      endif()
+      file(STRINGS "${dir}/${_rel}" _cache_lines
+        REGEX "^CMAKE_CACHEFILE_DIR:[^=]*=")
+      set(_cache_dir "")
+      foreach(_ln IN LISTS _cache_lines)
+        string(REGEX REPLACE "^CMAKE_CACHEFILE_DIR:[^=]*=" "" _cache_dir
+          "${_ln}")
+      endforeach()
+      if(NOT _cache_dir)
+        continue()
+      endif()
+      get_filename_component(_cand_real "${dir}/${_cand}" REALPATH)
+      get_filename_component(_cache_real "${_cache_dir}" REALPATH)
+      if(_cand_real STREQUAL _cache_real)
+        list(APPEND _build_dirs "${_cand}")
+      endif()
     endif()
   endforeach()
+  if(_build_dirs)
+    list(REMOVE_DUPLICATES _build_dirs)
+    string(REPLACE ";" ", " _bd_str "${_build_dirs}")
+    message(WARNING
+      "kun_dep_git_state(${dir}): excluding verified build dir(s) "
+      "from the content hash: ${_bd_str} (CMakeCache CMAKE_CACHEFILE_DIR "
+      "verified + CMakeFiles present). Files under them are build "
+      "outputs, not bound compile inputs.")
+  endif()
   set(_kept "")
   foreach(_rel IN LISTS _all_files)
-    if(_rel STREQUAL ".git" OR _rel MATCHES "^\\.git/"
+    if(_rel MATCHES "(^|/)\\.git(/|$)"
        OR _rel STREQUAL "CMakeCache.txt"
        OR _rel MATCHES "^CMakeFiles/")
       continue()
@@ -246,12 +309,29 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
   list(SORT _kept)
   list(REMOVE_DUPLICATES _kept)
   foreach(_rel IN LISTS _kept)
-    if(EXISTS "${dir}/${_rel}" AND NOT IS_DIRECTORY "${dir}/${_rel}")
-      file(SHA256 "${dir}/${_rel}" _h)
-    else()
-      set(_h "missing")
-    endif()
+    kun_dep_file_digest("${dir}/${_rel}" _h)
     string(APPEND _manifest "file:${_rel}:${_h}\n")
+  endforeach()
+  # 符号链接本身记目标：目标换了但内容恰好相同也要可见（环链接的
+  # 内容 glob 不展开，靠这条记录绑定）。
+  file(GLOB_RECURSE _all_entries LIST_DIRECTORIES true RELATIVE "${dir}"
+    "${dir}/*")
+  foreach(_rel IN LISTS _all_entries)
+    if(IS_SYMLINK "${dir}/${_rel}"
+       AND NOT _rel MATCHES "(^|/)\\.git(/|$)")
+      set(_in_build_dir FALSE)
+      foreach(_bd IN LISTS _build_dirs)
+        string(FIND "${_rel}" "${_bd}/" _pos)
+        if(_pos EQUAL 0)
+          set(_in_build_dir TRUE)
+          break()
+        endif()
+      endforeach()
+      if(NOT _in_build_dir)
+        file(READ_SYMLINK "${dir}/${_rel}" _tgt)
+        string(APPEND _manifest "symlink:${_rel}->${_tgt}\n")
+      endif()
+    endif()
   endforeach()
   string(SHA256 _content "rev=${_rev}\n${_manifest}")
   set(${out_rev} "${_rev}" PARENT_SCOPE)
@@ -271,7 +351,7 @@ function(kun_dep_write_record path source rev dirty content pinned origin)
     set(_strict "0")
   endif()
   set(_record_content
-    "schema=2\nsource=${source}\nrev=${rev}\ndirty=${dirty}\ncontent=${content}\npinned=${pinned}\norigin=${origin}\nstrict=${_strict}\n")
+    "schema=3\nsource=${source}\nrev=${rev}\ndirty=${dirty}\ncontent=${content}\npinned=${pinned}\norigin=${origin}\nstrict=${_strict}\n")
   if(ARGC GREATER 7)
     string(APPEND _record_content "enabled=${ARGV7}\n")
   endif()
@@ -286,16 +366,16 @@ endfunction()
 # kun_dep_read_record(<path> <prefix>)
 # 解析 key=value 记录到 <prefix>_SCHEMA/_SOURCE/_REV/_DIRTY/_CONTENT/
 # _PINNED/_ORIGIN/_STRICT/_ENABLED（缺键为空串）。_VALID=1 仅当
-# schema=2、必需键齐全且值合法：重复键、未知键、非 key=value 垃圾行、
+# schema=3、必需键齐全且值合法：重复键、未知键、非 key=value 垃圾行、
 # 必需键空值、origin 不在已知枚举、enabled∉{0,1}、
 # dirty∉{0,1,unknown}、strict∉{0,1}、rev 非 40 位 hex/unknown、
 # pinned 非 40 位 hex、content 非 64 位 hex（enabled=0 的禁用记录
 # content=none、source 可空，其余 source 必须非空）一律 _VALID=0，
 # _MISSING 列缺失/非法项。只查键存在不查值会让 enabled=2 这类记录
 # 把 mismatch 检查两分支都绕过去（R4 可靠性席实锤形态）。
-# R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；schema<2 的旧记录
-# （R3 无 schema/content、R5 content 是扩展名清单哈希与 R6 全文件
-# 哈希不可比）同样 _VALID=0 —— 调用方按「记录不可用」处理，
+# R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；schema<3 的旧记录
+# （R3 无 schema/content、R5 清单哈希、R6 全文件哈希但排除面/
+# 外链/特殊文件口径不同）同样 _VALID=0 —— 调用方按「记录不可用」处理，
 # 不许把旧记录当校验通过，重跑主 configure 即升级。
 function(kun_dep_read_record path prefix)
   foreach(_k SCHEMA SOURCE REV DIRTY CONTENT PINNED ORIGIN STRICT ENABLED)
@@ -347,8 +427,8 @@ function(kun_dep_read_record path prefix)
     endif()
   endforeach()
   # 值校验（键在场才查，缺键已在上面记账）。
-  if("SCHEMA" IN_LIST _seen AND NOT _v_SCHEMA STREQUAL "2")
-    list(APPEND _missing "SCHEMA=2(got '${_v_SCHEMA}')")
+  if("SCHEMA" IN_LIST _seen AND NOT _v_SCHEMA STREQUAL "3")
+    list(APPEND _missing "SCHEMA=3(got '${_v_SCHEMA}')")
   endif()
   if("ORIGIN" IN_LIST _seen AND _v_ORIGIN
      AND NOT _v_ORIGIN MATCHES
@@ -482,7 +562,7 @@ function(kun_dep_verify_against_record name record_path source rev dirty content
       set(_why "is in the legacy path-only format (no rev/dirty/content binding)")
     else()
       string(REPLACE ";" ", " _missing_str "${_rec_MISSING}")
-      set(_why "is not a valid schema=2 record (missing/invalid: ${_missing_str})")
+      set(_why "is not a valid schema=3 record (missing/invalid: ${_missing_str})")
     endif()
     if(KUN_DEP_ALLOW_UNVERIFIED)
       message(WARNING

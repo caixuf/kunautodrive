@@ -51,11 +51,13 @@ fi
 DEPLOY_LOG="$(mktemp /tmp/kun_deploy.XXXXXX.log)"
 trap 'rm -f "$DEPLOY_LOG"; [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"' EXIT
 run_logged() {
-    if ! "$@" > "$DEPLOY_LOG" 2>&1; then
-        echo "FAILED: $*" >&2
+    local rc=0
+    "$@" > "$DEPLOY_LOG" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "FAILED (rc=$rc): $*" >&2
         echo "--- last 50 lines of output ---" >&2
         tail -n 50 "$DEPLOY_LOG" >&2
-        exit 1
+        exit "$rc"
     fi
 }
 

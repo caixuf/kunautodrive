@@ -16,6 +16,12 @@ on:
 permissions:
   contents: read
 
+# 依赖契约 strict 口径走环境变量全 job 生效：demo/evaluator 等间接链
+# 脚本经 KUN_STRICT_DEPS 转发，不靠先行 configure 的 CMakeCache 残留
+# （⑰ R7，gate 静态断言此 env 在场且无 OFF 覆盖）。
+env:
+  KUN_STRICT_DEPS: "ON"
+
 jobs:
   # ── scenario_file existence gate ──────────────────────────
   # Every scenario_file referenced in config/*.json must exist on
