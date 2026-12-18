@@ -282,6 +282,18 @@ int main(int argc, char** argv) {
     else
         LOG_WARN("replay", "  EKF: diverged during replay");
 
+    /* 完整性等级显形：私有/旧格式或 CRC 未验不许和标准全验同报 */
+    McapIntegrityLevel mcap_level = MCAP_INTEGRITY_NONE;
+    if (mcap_reader_integrity(g_reader, &mcap_level) == 0) {
+        if (mcap_level == MCAP_INTEGRITY_FULL)
+            LOG_INFO("replay", "  MCAP integrity: %s",
+                     mcap_integrity_level_name(mcap_level));
+        else
+            LOG_WARN("replay",
+                     "  MCAP integrity: %s — not fully CRC-verified",
+                     mcap_integrity_level_name(mcap_level));
+    }
+
     /* ── 清理 ── */
     frenet_destroy(g_frenet);
     mcap_reader_close(g_reader);

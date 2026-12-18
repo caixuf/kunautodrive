@@ -2,7 +2,9 @@
  * bag_check.c — Bag 文件一致性校验工具
  *
  * 编译: gcc -I include tools/bag_check.c -L build/lib -lflowengine_core -o build/bin/bag_check
- * 用法: ./bag_check data.bag
+ * 用法: ./bag_check [--strict] data.bag [--verbose]
+ * --strict 只认完整性 full-crc 且 flags==0 的完整录制；默认模式
+ * 低完整性/INCOMPLETE 显式 WARN，不与完整录制同报 PASSED。
  *
  * 检查项:
  *   1. 文件头 magic + version
@@ -20,17 +22,31 @@
 #include <inttypes.h>
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <file.bag> [--verbose]\n", argv[0]);
+    const char* path = NULL;
+    bool verbose = false;
+    bool strict = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--verbose") == 0) verbose = true;
+        else if (strcmp(argv[i], "--strict") == 0) strict = true;
+        else if (!path) path = argv[i];
+        else {
+            fprintf(stderr, "Usage: %s [--strict] <file.bag> [--verbose]\n",
+                    argv[0]);
+            return 1;
+        }
+    }
+    if (!path) {
+        fprintf(stderr, "Usage: %s [--strict] <file.bag> [--verbose]\n",
+                argv[0]);
         return 1;
     }
 
-    const char* path = argv[1];
-    bool verbose = (argc > 2 && strcmp(argv[2], "--verbose") == 0);
-
-    BagReader* r = bag_reader_open(path);
+    BagReader* r = strict ? bag_reader_open_strict(path)
+                          : bag_reader_open(path);
     if (!r) {
-        fprintf(stderr, "✗ Cannot open '%s'\n", path);
+        fprintf(stderr, "✗ Cannot open '%s'%s\n", path,
+                strict ? " (strict: not a complete full-crc recording)"
+                       : "");
         return 1;
     }
 
@@ -42,11 +58,30 @@ int main(int argc, char** argv) {
 
     printf("  Messages:   %" PRIu64 "\n", msg_count);
     printf("  Duration:   %.2fs\n", (double)duration_us / 1000000.0);
+    BagIntegrityLevel level = BAG_INTEGRITY_NONE;
+    uint32_t bag_flags = 0;
+    bag_reader_integrity(r, &level, &bag_flags);
+    printf("  Integrity:  %s\n", bag_integrity_level_name(level));
+    printf("  Flags:      0x%x%s%s\n", bag_flags,
+           (bag_flags & BAG_FLAG_INCOMPLETE) ? " INCOMPLETE" : "",
+           (bag_flags & BAG_FLAG_INDEX_PARTIAL) ? " INDEX_PARTIAL" : "");
+    if (level != BAG_INTEGRITY_FULL_CRC || bag_flags != 0) {
+        printf("  ⚠ Warning: not a complete verified recording "
+               "(integrity=%s flags=0x%x) — must not be treated as "
+               "full-run evidence\n",
+               bag_integrity_level_name(level), bag_flags);
+        warnings++;
+    }
 
     /* Topic list */
     char topics[64][64];
     uint64_t counts[64];
     int n = bag_reader_get_topics(r, topics, 64, counts);
+    if (n < 0) {
+        printf("  ✗ Error: cannot enumerate topics\n");
+        errors++;
+        n = 0;
+    }
     printf("  Topics:     %d\n", n);
     for (int i = 0; i < n; i++) {
         printf("    %-30s %" PRIu64 " msgs", topics[i], counts[i]);

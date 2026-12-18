@@ -1,8 +1,13 @@
 /**
  * mcap_reader.h — 轻量 MCAP 回放器
  *
- * 读取 FlowEngine 录制的 .mcap 文件（JSON 编码），
- * 按 topic 和 timestamp 顺序回放消息。
+ * 读取标准 MCAP 文件（mcap.dev/spec：记录分帧 opcode+u64 长度、
+ * 字符串 u32 长度、map u32 字节长），按 topic 和 timestamp 顺序
+ * 回放消息。兼容两种历史私有形态（只读）：R2 的标准 magic+u32
+ * 分帧、更旧的私有 magic+u16 字符串。完整性：标准文件 DataEnd 的
+ * data_section_crc 与 Footer summary_crc 非零时真验（覆盖范围按
+ * 规范），mcap_reader_integrity 显形验到哪一层；CRC 只防损坏
+ * 不防伪造。Chunk 解压未实现，显式报错不静默丢数据。
  *
  * 用法:
  *   McapReader* r = mcap_reader_open("demo.mcap");
@@ -60,6 +65,9 @@ typedef struct {
     McapChannelInfo channels[MCAP_READER_MAX_CHANNELS];
     uint16_t channel_count;
     int      legacy_format;      /**< 1=旧私有 magic/u16 字符串格式（只读兼容） */
+    int      framing;            /**< 0=标准 u64 分帧, 1=R2 u32 分帧, 2=旧私有 */
+    int      data_crc_verified;  /**< DataEnd data_section_crc 已真验 */
+    int      summary_crc_verified; /**< Footer summary_crc 已真验 */
 
     /* 回放控制 */
     uint64_t base_time_ns;       /**< 第一条消息的时间戳 */
@@ -106,6 +114,22 @@ const McapChannelInfo* mcap_reader_get_channel(const McapReader* r, int idx);
  * 关闭并释放资源。
  */
 void mcap_reader_close(McapReader* r);
+
+/** MCAP 完整性等级（运行时显形，不靠猜格式年代）。 */
+typedef enum {
+    MCAP_INTEGRITY_NONE = 0,     /**< 私有/旧格式或 CRC 字段为 0，未验 */
+    MCAP_INTEGRITY_PARTIAL = 1,  /**< data/summary CRC 只验了一层 */
+    MCAP_INTEGRITY_FULL = 2,     /**< data_section_crc + summary_crc 全验 */
+} McapIntegrityLevel;
+
+const char* mcap_integrity_level_name(McapIntegrityLevel level);
+
+/**
+ * 取完整性等级。data_crc_verified 在读到 DataEnd 后才置位，
+ * summary_crc_verified 在读到 Footer 后才置位——播完（next 返回 0）
+ * 后查才是最终等级。0 成功，-1 参数非法。
+ */
+int mcap_reader_integrity(const McapReader* r, McapIntegrityLevel* level);
 
 #ifdef __cplusplus
 }

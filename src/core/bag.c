@@ -231,13 +231,20 @@ static void bag_flush_chunk(BagWriter* w, const uint8_t* chunk, size_t n) {
                     e->type_id = rec->type_id;
                     e->schema_hash = rec->schema_hash;
                     e->schema_version = rec->schema_version;
-                } else if (e->type_id != rec->type_id ||
-                           e->schema_hash != rec->schema_hash ||
-                           e->schema_version != rec->schema_version) {
-                    w->index_conflicts++;
                 }
-                e->last_offset = rec->offset;
-                e->count++;
+                if (e->count > 0 &&
+                    (e->type_id != rec->type_id ||
+                     e->schema_hash != rec->schema_hash ||
+                     e->schema_version != rec->schema_version)) {
+                    /* 类型冲突记录不计入索引计数/last_offset：索引只代表
+                     * 首条类型，差值由 INDEX_PARTIAL 解释。否则 indexed
+                     * == msg_count 与 partial 例外自相矛盾，自产文件被
+                     * 自家 reader 拒开（R2 评审 H1）。 */
+                    w->index_conflicts++;
+                } else {
+                    e->last_offset = rec->offset;
+                    e->count++;
+                }
             } else {
                 w->index_overflow_records++;
             }
@@ -579,7 +586,10 @@ int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats) {
         rc = ERR_IO;
 
     /* Rewrite header v5: msg_count=written，flags 显形丢失，
-     * records/header 双 CRC。 */
+     * records/header 双 CRC。flags 在索引写完后按当时 rc 定稿；
+     * 其后 header 写/fflush/fsync/fclose 再失败时 close 返回非零，
+     * 调用方须以 rc 为准——rc 非零的文件整体不可信，flags 仅供
+     * 参考，不许只看 flags=0 就当完整录制。 */
     uint32_t flags = 0;
     if (rc != ERR_OK || w->dropped > 0 || w->written != w->enqueued)
         flags |= BAG_FLAG_INCOMPLETE;
@@ -651,6 +661,7 @@ struct BagReader {
     bool     time_bounds_valid;
     uint64_t index_offset;       /* v2: first byte of index section; 0 if absent */
     uint32_t flags;              /* v5 BAG_FLAG_*；旧格式 0 */
+    bool     integrity_warned;   /* play 入口完整性 WARN 只打一次 */
     /* Index (v2 only) */
     BagIndexEntry index[BAG_MAX_INDEX_ENTRIES];
     int      index_count;
@@ -707,10 +718,11 @@ BagReader* bag_reader_open(const char* path) {
             free(r);
             return NULL;
         }
+        uint32_t v5_records_crc = 0;
         if (version >= 5) {
-            uint32_t flags = 0, records_crc = 0, header_crc = 0;
+            uint32_t flags = 0, header_crc = 0;
             memcpy(&flags, header + 32, 4);
-            memcpy(&records_crc, header + 36, 4);
+            memcpy(&v5_records_crc, header + 36, 4);
             memcpy(&header_crc, header + 40, 4);
             uint8_t zeroed[BAG_HEADER_SIZE];
             memcpy(zeroed, header, sizeof(zeroed));
@@ -724,21 +736,8 @@ BagReader* bag_reader_open(const char* path) {
                 fclose(fp); free(r); return NULL;  /* header 伪造/损坏 */
             }
             r->flags = flags;
-            /* 记录区整段 CRC：payload 翻字节挡在 open */
-            if (fseek(fp, BAG_HEADER_SIZE, SEEK_SET) != 0) {
-                fclose(fp); free(r); return NULL;
-            }
-            uint32_t crc = 0;
-            uint64_t left = index_offset - BAG_HEADER_SIZE;
-            uint8_t buf[65536];
-            while (left > 0) {
-                size_t want = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
-                size_t got = fread(buf, 1, want, fp);
-                if (got == 0) { fclose(fp); free(r); return NULL; }
-                crc = bag_crc32_update(crc, buf, got);
-                left -= got;
-            }
-            if (crc != records_crc) { fclose(fp); free(r); return NULL; }
+            /* 记录区 CRC+语义对账在索引读完后同趟做（见下方），
+             * payload 翻字节与索引/记录不一致都挡在 open。 */
         }
         r->data_start = BAG_HEADER_SIZE;
 
@@ -797,12 +796,14 @@ BagReader* bag_reader_open(const char* path) {
         }
         uint32_t stored_crc = 0;
         /* v4/v5 索引计数和须等于 msg_count；唯一例外 v5 INDEX_PARTIAL
-         * （须同时 INCOMPLETE 且 indexed_total < msg_count，差值有标记
-         * 解释）。msg_count 伪造大/小都挡在这里。 */
+         * （须同时 INCOMPLETE 且 indexed_total <= msg_count，差值有标记
+         * 解释；<= 兼容 R2 已写出的类型冲突文件，其索引计数含冲突
+         * 记录 indexed==msg_count）。msg_count 伪造大/小都挡在这里，
+         * v5 另有下方记录扫描对账兜底。 */
         bool count_ok;
         if (version >= 5 && (r->flags & BAG_FLAG_INDEX_PARTIAL))
             count_ok = (r->flags & BAG_FLAG_INCOMPLETE) &&
-                       indexed_total < r->msg_count;
+                       indexed_total <= r->msg_count;
         else if (version >= 4)
             count_ok = indexed_total == r->msg_count;
         else
@@ -811,6 +812,115 @@ BagReader* bag_reader_open(const char* path) {
             !count_ok ||
             (version >= 4 && stored_crc != crc)) {
             fclose(fp); free(r); return NULL;
+        }
+        if (version >= 5) {
+            /* 记录区同趟 CRC + 语义对账：逐条解析记录，计数/首尾偏移/
+             * 首条类型与索引对账。CRC 只防损坏不防伪造，但重算 CRC 的
+             * crafted 文件索引与记录不一致也在这里拒绝，不让 info/
+             * get_topics 报与记录区不符的事实。 */
+            uint64_t* actual = (uint64_t*)calloc(
+                r->index_count > 0 ? (size_t)r->index_count : 1,
+                sizeof(uint64_t));
+            bool* last_seen = (bool*)calloc(
+                r->index_count > 0 ? (size_t)r->index_count : 1, sizeof(bool));
+            if (!actual || !last_seen ||
+                fseek(fp, BAG_HEADER_SIZE, SEEK_SET) != 0) {
+                free(actual); free(last_seen); fclose(fp); free(r);
+                return NULL;
+            }
+            uint32_t rcrc = 0;
+            uint64_t pos = BAG_HEADER_SIZE;
+            uint64_t scanned = 0;
+            int last_idx = -1;
+            bool scan_ok = true;
+            while (scan_ok && pos < index_offset) {
+                uint64_t rec_pos = pos;
+                uint8_t fixed[19];
+                if (index_offset - pos < sizeof(fixed) + 4 ||
+                    fread(fixed, 1, sizeof(fixed), fp) != sizeof(fixed)) {
+                    scan_ok = false; break;
+                }
+                rcrc = bag_crc32_update(rcrc, fixed, sizeof(fixed));
+                pos += sizeof(fixed);
+                uint32_t type_id, schema_hash;
+                memcpy(&type_id, fixed, 4);
+                memcpy(&schema_hash, fixed + 4, 4);
+                uint8_t schema_ver = fixed[8];
+                uint8_t endian = fixed[9];
+                uint8_t tlen = fixed[18];
+                if ((endian != 0 && endian != 0x12 && endian != 0x21) ||
+                    tlen == 0 || tlen >= MSG_BUS_MAX_TOPIC_LEN ||
+                    index_offset - pos < (uint64_t)tlen + 4) {
+                    scan_ok = false; break;
+                }
+                char topic[MSG_BUS_MAX_TOPIC_LEN];
+                memset(topic, 0, sizeof(topic));
+                uint8_t dsize_buf[4];
+                if (fread(topic, 1, tlen, fp) != tlen ||
+                    fread(dsize_buf, 1, 4, fp) != 4) {
+                    scan_ok = false; break;
+                }
+                rcrc = bag_crc32_update(rcrc, (const uint8_t*)topic, tlen);
+                rcrc = bag_crc32_update(rcrc, dsize_buf, 4);
+                pos += (uint64_t)tlen + 4;
+                uint32_t dsize;
+                memcpy(&dsize, dsize_buf, 4);
+                if (dsize > MSG_BUS_MAX_DATA_SIZE ||
+                    index_offset - pos < dsize) {
+                    scan_ok = false; break;
+                }
+                int idx = -1;
+                if (last_idx >= 0 &&
+                    strcmp(r->index[last_idx].topic, topic) == 0) {
+                    idx = last_idx;
+                } else {
+                    for (int i = 0; i < r->index_count; i++) {
+                        if (strcmp(r->index[i].topic, topic) == 0) {
+                            idx = i; break;
+                        }
+                    }
+                    last_idx = idx;
+                }
+                if (idx < 0) {
+                    /* 索引外 topic 只许 INDEX_PARTIAL（溢出）解释 */
+                    if (!(r->flags & BAG_FLAG_INDEX_PARTIAL))
+                        scan_ok = false;
+                } else {
+                    BagIndexEntry* e = &r->index[idx];
+                    if (actual[idx] == 0 &&
+                        (e->first_offset != rec_pos ||
+                         e->type_id != type_id ||
+                         e->schema_hash != schema_hash ||
+                         e->schema_version != schema_ver))
+                        scan_ok = false;
+                    if (rec_pos == e->last_offset) last_seen[idx] = true;
+                    actual[idx]++;
+                }
+                uint32_t left = dsize;
+                uint8_t buf[65536];
+                while (scan_ok && left > 0) {
+                    size_t want = left > sizeof(buf) ? sizeof(buf) : left;
+                    size_t got = fread(buf, 1, want, fp);
+                    if (got == 0) { scan_ok = false; break; }
+                    rcrc = bag_crc32_update(rcrc, buf, got);
+                    left -= (uint32_t)got;
+                    pos += got;
+                }
+                scanned++;
+            }
+            if (scan_ok) {
+                scan_ok = pos == index_offset && rcrc == v5_records_crc &&
+                          scanned == r->msg_count;
+                for (int i = 0; scan_ok && i < r->index_count; i++) {
+                    if (!last_seen[i]) scan_ok = false;
+                    else if (r->flags & BAG_FLAG_INDEX_PARTIAL)
+                        scan_ok = actual[i] >= r->index[i].count;
+                    else
+                        scan_ok = actual[i] == r->index[i].count;
+                }
+            }
+            free(actual); free(last_seen);
+            if (!scan_ok) { fclose(fp); free(r); return NULL; }
         }
         fseek(fp, (long)r->data_start, SEEK_SET);
     } else {
@@ -848,6 +958,39 @@ void bag_reader_close(BagReader* r) {
     if (!r) return;
     if (r->fp) fclose(r->fp);
     free(r);
+}
+
+const char* bag_integrity_level_name(BagIntegrityLevel level) {
+    switch (level) {
+        case BAG_INTEGRITY_FULL_CRC:  return "full-crc";
+        case BAG_INTEGRITY_INDEX_CRC: return "index-crc-only";
+        default:                      return "none";
+    }
+}
+
+static BagIntegrityLevel bag_reader_level(const BagReader* r) {
+    if (!r || !r->is_v2) return BAG_INTEGRITY_NONE;
+    if (r->bag_version >= 5) return BAG_INTEGRITY_FULL_CRC;
+    if (r->bag_version == 4) return BAG_INTEGRITY_INDEX_CRC;
+    return BAG_INTEGRITY_NONE;
+}
+
+int bag_reader_integrity(BagReader* r, BagIntegrityLevel* level,
+                         uint32_t* flags) {
+    if (!r) return ERR_INVALID_PARAM;
+    if (level) *level = bag_reader_level(r);
+    if (flags) *flags = r->flags;
+    return ERR_OK;
+}
+
+BagReader* bag_reader_open_strict(const char* path) {
+    BagReader* r = bag_reader_open(path);
+    if (!r) return NULL;
+    if (bag_reader_level(r) != BAG_INTEGRITY_FULL_CRC || r->flags != 0) {
+        bag_reader_close(r);
+        return NULL;  /* 降级/旧格式/salvage 前缀不冒充完整证据 */
+    }
+    return r;
 }
 
 /* ── Read one record ──────────────────────────────────────── */
@@ -1172,6 +1315,19 @@ static int bag_reader_play_absolute_window(BagReader* r,
                                            uint64_t* played_count) {
     if (!r || !r->fp || !options) return ERR_INVALID_PARAM;
     if (options->speed < 0.0) return ERR_INVALID_PARAM;
+    if (!r->integrity_warned) {
+        r->integrity_warned = true;
+        BagIntegrityLevel level = bag_reader_level(r);
+        if (level != BAG_INTEGRITY_FULL_CRC || r->flags != 0) {
+            fprintf(stderr,
+                    "[bag] WARN replaying '%s': integrity=%s flags=0x%x"
+                    "%s%s — not a complete verified recording\n",
+                    r->path, bag_integrity_level_name(level), r->flags,
+                    (r->flags & BAG_FLAG_INCOMPLETE) ? " INCOMPLETE" : "",
+                    (r->flags & BAG_FLAG_INDEX_PARTIAL)
+                        ? " INDEX_PARTIAL" : "");
+        }
+    }
     if (end_us > 0 && end_us < start_us) return ERR_INVALID_PARAM;
 
     uint64_t total = 0;
@@ -1349,8 +1505,10 @@ int bag_reader_get_topics(BagReader* r, char topics[][64], int max_count,
                           uint64_t* counts) {
     if (!r || !r->fp || !topics || max_count <= 0) return ERR_INVALID_PARAM;
 
-    if (r->is_v2 && r->index_count > 0) {
-        /* Use index (fast path) */
+    if (r->is_v2 && r->msg_count == 0) return 0;
+    if (r->is_v2 && r->bag_version >= 5 &&
+        !(r->flags & BAG_FLAG_INDEX_PARTIAL) && r->index_count > 0) {
+        /* v5 非 partial：索引已在 open 与记录区对账，快路径可信 */
         int n = (r->index_count < max_count) ? r->index_count : max_count;
         for (int i = 0; i < n; i++) {
             snprintf(topics[i], 64, "%s", r->index[i].topic);
@@ -1359,42 +1517,52 @@ int bag_reader_get_topics(BagReader* r, char topics[][64], int max_count,
         return n;
     }
 
-    /* Legacy / no index: full scan */
+    /* INDEX_PARTIAL / 旧格式 / legacy：全扫描精确计数，不拿残缺索引
+     * 或未验证索引冒充完整清单（溢出 topic 不静默缺席）。 */
     fseek(r->fp, (long)r->data_start, SEEK_SET);
 
-    /* Simple hash-map-like accumulation */
-    char seen_topics[256][64];
-    uint64_t seen_counts[256];
-    int seen_count = 0;
-
+    typedef struct { char topic[64]; uint64_t count; } SeenTopic;
+    SeenTopic* seen = NULL;
+    size_t seen_count = 0, seen_cap = 0;
+    uint64_t scanned = 0;
     uint64_t ts;
     Message msg;
-
     int scan_rc = 0;
     while ((scan_rc = read_record(r, &ts, &msg)) == 1) {
         release_record_payload(&msg);
-        bool found = false;
-        for (int i = 0; i < seen_count; i++) {
-            if (strcmp(seen_topics[i], msg.topic) == 0) {
-                seen_counts[i]++;
-                found = true;
+        scanned++;
+        size_t i;
+        for (i = 0; i < seen_count; i++) {
+            if (strcmp(seen[i].topic, msg.topic) == 0) {
+                seen[i].count++;
                 break;
             }
         }
-        if (!found && seen_count < 256) {
-            snprintf(seen_topics[seen_count], 64, "%s", msg.topic);
-            seen_counts[seen_count] = 1;
+        if (i == seen_count) {
+            if (seen_count == seen_cap) {
+                size_t cap = seen_cap ? seen_cap * 2 : 64;
+                SeenTopic* grown =
+                    (SeenTopic*)realloc(seen, cap * sizeof(SeenTopic));
+                if (!grown) { free(seen); return ERR_NOMEM; }
+                seen = grown;
+                seen_cap = cap;
+            }
+            snprintf(seen[seen_count].topic, 64, "%s", msg.topic);
+            seen[seen_count].count = 1;
             seen_count++;
         }
     }
-
-    if (scan_rc < 0) return scan_rc;
-    int n = (seen_count < max_count) ? seen_count : max_count;
-    for (int i = 0; i < n; i++) {
-        snprintf(topics[i], 64, "%s", seen_topics[i]);
-        if (counts) counts[i] = seen_counts[i];
+    if (scan_rc < 0) { free(seen); return scan_rc; }
+    if (r->is_v2 && scanned != r->msg_count) {
+        free(seen);
+        return ERR_IO;  /* 索引/header 与记录区不一致显形 */
     }
-
+    int n = seen_count < (size_t)max_count ? (int)seen_count : max_count;
+    for (int i = 0; i < n; i++) {
+        snprintf(topics[i], 64, "%s", seen[i].topic);
+        if (counts) counts[i] = seen[i].count;
+    }
+    free(seen);
     fseek(r->fp, (long)r->data_start, SEEK_SET);
     return n;
 }

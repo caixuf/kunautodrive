@@ -423,6 +423,22 @@ static int cmd_topic_stats(const char* topic) {
     return 0;
 }
 
+/* 完整性显形：低完整性/INCOMPLETE 不许和完整录制长一个样。 */
+static void print_bag_integrity(BagReader* r, const char* path) {
+    BagIntegrityLevel level = BAG_INTEGRITY_NONE;
+    uint32_t flags = 0;
+    if (bag_reader_integrity(r, &level, &flags) != 0) return;
+    printf("  Integrity: %s  Flags: 0x%x%s%s\n",
+           bag_integrity_level_name(level), flags,
+           (flags & BAG_FLAG_INCOMPLETE) ? " INCOMPLETE" : "",
+           (flags & BAG_FLAG_INDEX_PARTIAL) ? " INDEX_PARTIAL" : "");
+    if (level != BAG_INTEGRITY_FULL_CRC || flags != 0)
+        fprintf(stderr,
+                "WARN: '%s' is not a complete verified recording "
+                "(integrity=%s flags=0x%x)\n",
+                path, bag_integrity_level_name(level), flags);
+}
+
 /* ── bag info ─────────────────────────────────────────────── */
 
 static int cmd_bag_info(const char* path) {
@@ -445,6 +461,7 @@ static int cmd_bag_info(const char* path) {
     printf("  Duration:   %.1f seconds\n", (double)duration_us / 1000000.0);
     printf("  Avg rate:   %.1f Hz\n",
            duration_us > 0 ? (double)msg_count / ((double)duration_us / 1000000.0) : 0);
+    print_bag_integrity(r, path);
 
     /* Topic list */
     char topics[64][64];
@@ -502,7 +519,7 @@ static void resolve_sibling_executable(const char* argv0, const char* name,
 
 static int cmd_bag_play(int argc, char** argv) {
     if (argc < 4 || !argv[3]) {
-        fprintf(stderr, "Usage: flowctl bag play <file.bag> [--config <pipeline.json>] [--multi] [--rate <x>] [--topic <topic>] [--start <sec>] [--end <sec>] [--loop] [--duration <sec>]\n");
+        fprintf(stderr, "Usage: flowctl bag play <file.bag> [--config <pipeline.json>] [--multi] [--rate <x>] [--topic <topic>] [--start <sec>] [--end <sec>] [--loop] [--duration <sec>] [--strict]\n");
         return 1;
     }
 
@@ -515,6 +532,7 @@ static int cmd_bag_play(int argc, char** argv) {
     double end_sec = 0.0;
     int multi_mode = 0;
     int loop = 0;
+    int strict = 0;
 
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -540,6 +558,8 @@ static int cmd_bag_play(int argc, char** argv) {
             }
         } else if (strcmp(argv[i], "--loop") == 0) {
             loop = 1;
+        } else if (strcmp(argv[i], "--strict") == 0) {
+            strict = 1;
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             duration_arg = argv[++i];
         } else if (strcmp(argv[i], "--attach") == 0 ||
@@ -557,11 +577,17 @@ static int cmd_bag_play(int argc, char** argv) {
         return 1;
     }
 
-    BagReader* reader = bag_reader_open(bag_path);
+    /* 播前完整性门：--strict 只播完整 full-crc 录制；默认模式
+     * INCOMPLETE/低完整性显式 WARN，不照常冒充完整回放。 */
+    BagReader* reader = strict ? bag_reader_open_strict(bag_path)
+                               : bag_reader_open(bag_path);
     if (!reader) {
-        fprintf(stderr, "Error: cannot open '%s'\n", bag_path);
+        fprintf(stderr, "Error: cannot open '%s'%s\n", bag_path,
+                strict ? " (strict: not a complete full-crc recording)"
+                       : "");
         return 1;
     }
+    print_bag_integrity(reader, bag_path);
     bag_reader_close(reader);
 
     char flow_launcher_path[512];
@@ -810,11 +836,19 @@ int main(int argc, char** argv) {
         if (strcmp(arg1, "info") == 0 && arg2) return cmd_bag_info(arg2);
         if (strcmp(arg1, "play") == 0) return cmd_bag_play(argc, argv);
         if (strcmp(arg1, "check") == 0 && arg2) {
-            BagReader* r = bag_reader_open(arg2);
-            if (!r) { printf("✗ Cannot open '%s'\n", arg2); return 1; }
+            int strict = argc > 4 && strcmp(argv[4], "--strict") == 0;
+            BagReader* r = strict ? bag_reader_open_strict(arg2)
+                                  : bag_reader_open(arg2);
+            if (!r) {
+                printf("✗ Cannot open '%s'%s\n", arg2,
+                       strict ? " (strict: not a complete full-crc recording)"
+                              : "");
+                return 1;
+            }
             uint64_t count, dur;
             bag_reader_info(r, &count, &dur);
             printf("✓ Bag file valid: %" PRIu64 " msgs, %.1fs\n", count, (double)dur/1000000.0);
+            print_bag_integrity(r, arg2);
             char topics[64][64];
             int n = bag_reader_get_topics(r, topics, 64, NULL);
             printf("  Topics: %d\n", n);

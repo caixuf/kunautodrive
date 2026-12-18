@@ -78,6 +78,10 @@ static void cleanup_artifacts(void) {
     unlink(ARTIFACT_DIR "/chunk.mcap");
     unlink(ARTIFACT_DIR "/legacy.mcap");
     unlink(ARTIFACT_DIR "/big.mcap");
+    unlink(ARTIFACT_DIR "/conflict.bag");
+    unlink(ARTIFACT_DIR "/downgrade.bag");
+    unlink(ARTIFACT_DIR "/std.mcap");
+    unlink(ARTIFACT_DIR "/r2.mcap");
     rmdir(ARTIFACT_DIR);
 }
 
@@ -1001,40 +1005,45 @@ static void test_mcap_unsupported_and_trailing(void) {
     McapMessage msg;
     int rc = 0;
 
+    /* 标准分帧手工文件：Header(profile+library) + 目标记录 + Footer */
+    uint8_t header_rec[9 + 18] = {1, 18, 0, 0, 0, 0, 0, 0, 0,
+                                  6, 0, 0, 0, 'x', '-', 'j', 's', 'o', 'n',
+                                  4, 0, 0, 0, 't', 'e', 's', 't'};
+    uint8_t footer[29] = {2, 20, 0, 0, 0, 0, 0, 0, 0};
+
     /* chunk-only：标准 writer 常态形态，不许干净 EOF 零消息 */
     fp = fopen(path, "wb");
     ASSERT(fp != NULL, "create chunk mcap failed");
     fwrite("\x89MCAP0\r\n", 1, 8, fp);
-    uint8_t chunk_hdr[5] = {6, 4, 0, 0, 0};
-    fwrite(chunk_hdr, 1, 5, fp);
+    fwrite(header_rec, 1, sizeof(header_rec), fp);
+    uint8_t chunk_hdr[9] = {6, 4, 0, 0, 0, 0, 0, 0, 0};
+    fwrite(chunk_hdr, 1, 9, fp);
     fwrite("junk", 1, 4, fp);
-    uint8_t footer[25] = {2, 20, 0, 0, 0};
-    fwrite(footer, 1, 25, fp);
+    fwrite(footer, 1, sizeof(footer), fp);
     fwrite("\x89MCAP0\r\n", 1, 8, fp);
     ASSERT(fclose(fp) == 0, "close chunk mcap failed");
     McapReader* reader = mcap_reader_open(path);
-    if (reader) {
-        rc = mcap_reader_next(reader, &msg);
-        ASSERT(rc == -1, "chunk must error explicitly, rc=%d", rc);
-        mcap_reader_close(reader);
-    }
+    ASSERT(reader != NULL, "chunk mcap must open, error at next");
+    rc = mcap_reader_next(reader, &msg);
+    ASSERT(rc == -1, "chunk must error explicitly, rc=%d", rc);
+    mcap_reader_close(reader);
 
     /* 未知 op 99：显式 -1，不静默丢帧 */
     fp = fopen(path, "wb");
     ASSERT(fp != NULL, "create unknown-op mcap failed");
     fwrite("\x89MCAP0\r\n", 1, 8, fp);
-    uint8_t unk_hdr[5] = {99, 4, 0, 0, 0};
-    fwrite(unk_hdr, 1, 5, fp);
+    fwrite(header_rec, 1, sizeof(header_rec), fp);
+    uint8_t unk_hdr[9] = {99, 4, 0, 0, 0, 0, 0, 0, 0};
+    fwrite(unk_hdr, 1, 9, fp);
     fwrite("junk", 1, 4, fp);
-    fwrite(footer, 1, 25, fp);
+    fwrite(footer, 1, sizeof(footer), fp);
     fwrite("\x89MCAP0\r\n", 1, 8, fp);
     ASSERT(fclose(fp) == 0, "close unknown-op mcap failed");
     reader = mcap_reader_open(path);
-    if (reader) {
-        rc = mcap_reader_next(reader, &msg);
-        ASSERT(rc == -1, "unknown op must error explicitly, rc=%d", rc);
-        mcap_reader_close(reader);
-    }
+    ASSERT(reader != NULL, "unknown-op mcap must open, error at next");
+    rc = mcap_reader_next(reader, &msg);
+    ASSERT(rc == -1, "unknown op must error explicitly, rc=%d", rc);
+    mcap_reader_close(reader);
 
     /* 尾随垃圾 */
     ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
@@ -1166,7 +1175,312 @@ static void test_index_overflow_partial_flagged(void) {
     uint64_t count = 0;
     ASSERT(bag_reader_info(reader, &count, NULL) == ERR_OK && count == 257,
            "count=%llu", (unsigned long long)count);
+    /* partial 索引下 get_topics 全扫描：溢出的第 257 个 topic 不缺席 */
+    static char topics[300][64];
+    static uint64_t counts[300];
+    int n = bag_reader_get_topics(reader, topics, 300, counts);
+    ASSERT(n == 257, "partial get_topics must scan all, n=%d", n);
+    int found_last = 0;
+    for (int i = 0; i < n; i++)
+        if (strcmp(topics[i], "t/256") == 0 && counts[i] == 1)
+            found_last = 1;
+    ASSERT(found_last, "overflow topic t/256 missing from get_topics");
     bag_reader_close(reader);
+    PASS();
+}
+
+
+/* ── R3: 类型冲突 / 完整性等级 / MCAP 标准分帧 ─────────────── */
+
+static void test_type_conflict_partial_roundtrip(void) {
+    TEST("type-conflict partial bag readable, flagged, playable");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/conflict.bag";
+    BagWriter* writer = bag_writer_open(path);
+    ASSERT(writer != NULL, "open failed");
+    /* 同 topic 中途换 type_id：writer 能写，reader 必须能读回 */
+    write_typed_record(writer, "t/conflict", 1000000ULL, 1, 0xAAAAu, 0x1111u, 1);
+    write_typed_record(writer, "t/conflict", 1100000ULL, 2, 0xBBBBu, 0x2222u, 2);
+    write_typed_record(writer, "t/conflict", 1200000ULL, 3, 0xAAAAu, 0x1111u, 1);
+    BagWriterStats stats;
+    int rc = bag_writer_close_with_stats(writer, &stats);
+    ASSERT(rc != ERR_OK, "conflict close must not report success");
+    ASSERT(stats.written == 3 && stats.index_conflicts == 1,
+           "written=%llu conflicts=%llu",
+           (unsigned long long)stats.written,
+           (unsigned long long)stats.index_conflicts);
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader != NULL, "conflict partial bag must open");
+    BagIntegrityLevel level = BAG_INTEGRITY_NONE;
+    uint32_t flags = 0;
+    ASSERT(bag_reader_integrity(reader, &level, &flags) == ERR_OK &&
+           level == BAG_INTEGRITY_FULL_CRC &&
+           (flags & BAG_FLAG_INCOMPLETE) &&
+           (flags & BAG_FLAG_INDEX_PARTIAL),
+           "level=%s flags=0x%x", bag_integrity_level_name(level), flags);
+    uint64_t count = 0;
+    ASSERT(bag_reader_info(reader, &count, NULL) == ERR_OK && count == 3,
+           "count=%llu", (unsigned long long)count);
+    char topics[4][64];
+    uint64_t counts[4];
+    int n = bag_reader_get_topics(reader, topics, 4, counts);
+    ASSERT(n == 1 && strcmp(topics[0], "t/conflict") == 0 && counts[0] == 3,
+           "get_topics n=%d count=%llu", n, (unsigned long long)counts[0]);
+    /* 索引 type 只代表首条类型（明说口径） */
+    uint32_t type_id = 0;
+    uint8_t schema_ver = 0;
+    ASSERT(bag_reader_get_type_info(reader, "t/conflict",
+                                    &type_id, &schema_ver) == ERR_OK &&
+           type_id == 0xAAAAu, "index type_id=0x%x", type_id);
+    /* 全播 3 条（含冲突记录），不丢 */
+    IntCollector collector = {0};
+    BagReplayOptions options;
+    memset(&options, 0, sizeof(options));
+    options.publish_fn = collect_int_cb;
+    options.publish_user_data = &collector;
+    uint64_t played = 0;
+    ASSERT(bag_reader_play_with_options(reader, &options, &played) == ERR_OK &&
+           played == 3 && collector.count == 3,
+           "played=%llu collected=%d",
+           (unsigned long long)played, collector.count);
+    bag_reader_close(reader);
+    /* strict 拒绝 INCOMPLETE */
+    reader = bag_reader_open_strict(path);
+    ASSERT(reader == NULL, "strict must reject incomplete bag");
+    if (reader) bag_reader_close(reader);
+    PASS();
+}
+
+static int set_byte_at(const char* path, long offset, uint8_t value) {
+    FILE* fp = fopen(path, "r+b");
+    if (!fp) return -1;
+    int ok = fseek(fp, offset, SEEK_SET) == 0 && fputc(value, fp) != EOF;
+    return fclose(fp) == 0 && ok ? 0 : -1;
+}
+
+static void test_integrity_levels_and_strict(void) {
+    TEST("integrity levels visible, downgrade flagged, strict gates");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/integrity.bag";
+    long size = file_size_of(src);
+    ASSERT(size > 100, "source bag missing");
+    const char* path = ARTIFACT_DIR "/downgrade.bag";
+
+    /* 完好 v5：full-crc + strict 通过 */
+    BagReader* reader = bag_reader_open_strict(src);
+    ASSERT(reader != NULL, "strict must accept complete v5");
+    BagIntegrityLevel level = BAG_INTEGRITY_NONE;
+    uint32_t flags = 1;
+    ASSERT(bag_reader_integrity(reader, &level, &flags) == ERR_OK &&
+           level == BAG_INTEGRITY_FULL_CRC && flags == 0,
+           "level=%s flags=0x%x", bag_integrity_level_name(level), flags);
+    bag_reader_close(reader);
+
+    /* 版本降级 v5->v4 + payload 翻字节：能开（v4 口径）但等级
+     * 显形 index-crc-only，strict 拒绝——不许与完好 v5 同报 */
+    ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
+    ASSERT(set_byte_at(path, 4, 4) == 0, "downgrade failed");
+    ASSERT(flip_byte_at(path, 64 + 30) == 0, "flip failed");
+    reader = bag_reader_open(path);
+    ASSERT(reader != NULL, "v4-downgraded bag opens under v4 rules");
+    ASSERT(bag_reader_integrity(reader, &level, &flags) == ERR_OK &&
+           level == BAG_INTEGRITY_INDEX_CRC,
+           "downgraded level must be index-crc-only, got %s",
+           bag_integrity_level_name(level));
+    bag_reader_close(reader);
+    reader = bag_reader_open_strict(path);
+    ASSERT(reader == NULL, "strict must reject downgraded bag");
+    if (reader) bag_reader_close(reader);
+    PASS();
+}
+
+static uint32_t test_crc32(const uint8_t* data, size_t len) {
+    uint32_t crc = ~0u;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return ~crc;
+}
+
+static void test_index_semantic_forgery_rejected(void) {
+    TEST("index count forgery w/ recomputed CRCs rejected at open");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/integrity.bag";
+    long size = file_size_of(src);
+    ASSERT(size > 100, "source bag missing");
+    const char* path = ARTIFACT_DIR "/downgrade.bag";
+    ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
+    FILE* fp = fopen(path, "r+b");
+    ASSERT(fp != NULL, "open failed");
+    uint8_t* buf = (uint8_t*)malloc((size_t)size);
+    ASSERT(buf && fread(buf, 1, (size_t)size, fp) == (size_t)size,
+           "read failed");
+    uint64_t index_offset;
+    memcpy(&index_offset, buf + 24, 8);
+    /* 首条索引 count 2->1（t/alpha），msg_count 同步 3->2，并重算
+     * index_crc + header_crc：字节 CRC 全过，语义对账必须挡住 */
+    uint64_t* entry_count = (uint64_t*)(buf + index_offset + 8 + 64);
+    ASSERT(*entry_count == 2, "fixture entry count=%llu",
+           (unsigned long long)*entry_count);
+    *entry_count = 1;
+    uint64_t* msg_count = (uint64_t*)(buf + 8);
+    *msg_count = 2;
+    uint32_t index_crc = test_crc32(buf + index_offset,
+                                    (size_t)size - (size_t)index_offset - 4);
+    memcpy(buf + size - 4, &index_crc, 4);
+    memset(buf + 40, 0, 4);
+    uint32_t header_crc = test_crc32(buf, 64);
+    memcpy(buf + 40, &header_crc, 4);
+    ASSERT(fseek(fp, 0, SEEK_SET) == 0 &&
+           fwrite(buf, 1, (size_t)size, fp) == (size_t)size,
+           "rewrite failed");
+    free(buf);
+    ASSERT(fclose(fp) == 0, "close failed");
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader == NULL,
+           "semantic index forgery must fail open despite valid CRCs");
+    if (reader) bag_reader_close(reader);
+    PASS();
+}
+
+static void test_mcap_standard_framing_and_crc(void) {
+    TEST("mcap std u64 framing, data+summary CRC, R2 compat");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/std.mcap";
+    McapWriter* writer = mcap_writer_open(path, "x-json");
+    ASSERT(writer != NULL, "open failed");
+    uint16_t ch = mcap_writer_register_channel(writer, "t/std", "T", "{}");
+    ASSERT(ch >= 1, "channel failed");
+    const char* payload = "{\"mark\":\"PAYLOADMARKER\"}";
+    for (int i = 0; i < 3; i++)
+        ASSERT(mcap_writer_write_msg(writer, ch,
+                                     1000000000ULL + (uint64_t)i * 1000000ULL,
+                                     payload, (uint32_t)strlen(payload)) == 0,
+               "write failed");
+    ASSERT(mcap_writer_close(&writer) == 0, "close failed");
+
+    long size = file_size_of(path);
+    ASSERT(size > 100, "std mcap too small");
+    FILE* fp = fopen(path, "rb");
+    ASSERT(fp != NULL, "reopen failed");
+    uint8_t* buf = (uint8_t*)malloc((size_t)size);
+    ASSERT(buf && fread(buf, 1, (size_t)size, fp) == (size_t)size &&
+           fclose(fp) == 0, "read failed");
+    /* 首记录 Header：op=1，u64 长度高 dword 必须为 0（标准分帧） */
+    ASSERT(buf[8] == 1 && memcmp(buf + 13, "\0\0\0\0", 4) == 0,
+           "first record not u64-framed");
+    /* 扫描标准分帧：DataEnd 存在、footer summary_crc 非零 */
+    int saw_data_end = 0;
+    uint32_t summary_crc = 0;
+    long pos = 8;
+    while (pos + 9 <= size - 8) {
+        uint8_t op = buf[pos];
+        uint64_t len;
+        memcpy(&len, buf + pos + 1, 8);
+        ASSERT(pos + 9 + (long)len <= size - 8, "record overruns file");
+        if (op == 15) saw_data_end = 1;
+        if (op == 2) {
+            ASSERT(len == 20, "footer len=%llu", (unsigned long long)len);
+            memcpy(&summary_crc, buf + pos + 9 + 16, 4);
+        }
+        pos += 9 + (long)len;
+    }
+    ASSERT(pos == size - 8, "records must tile file exactly");
+    ASSERT(saw_data_end, "DataEnd record missing");
+    ASSERT(summary_crc != 0, "summary_crc must be computed, not zero");
+    long marker = -1;
+    for (long i = 0; i + 13 < size; i++)
+        if (memcmp(buf + i, "PAYLOADMARKER", 13) == 0) { marker = i; break; }
+    ASSERT(marker > 0, "payload marker missing");
+    free(buf);
+
+    /* 正常播完 + 完整性 full-crc */
+    McapReader* reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "reader open failed");
+    McapMessage msg;
+    int rc, seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(rc == 0 && seen == 3, "seen=%d rc=%d", seen, rc);
+    McapIntegrityLevel mlevel = MCAP_INTEGRITY_NONE;
+    ASSERT(mcap_reader_integrity(reader, &mlevel) == 0 &&
+           mlevel == MCAP_INTEGRITY_FULL,
+           "integrity=%s", mcap_integrity_level_name(mlevel));
+    mcap_reader_close(reader);
+
+    /* payload 翻字节：data_section_crc 必须挡住（不再零完整性） */
+    const char* corrupt = ARTIFACT_DIR "/r2.mcap";
+    ASSERT(copy_prefix(path, corrupt, size) == 0, "copy failed");
+    ASSERT(flip_byte_at(corrupt, marker) == 0, "flip failed");
+    reader = mcap_reader_open(corrupt);
+    ASSERT(reader != NULL, "corrupt reader open");
+    seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(rc == -1, "payload flip must error via data CRC, rc=%d", rc);
+    mcap_reader_close(reader);
+
+    /* summary 区翻字节：summary_crc 必须挡住 */
+    ASSERT(copy_prefix(path, corrupt, size) == 0, "copy failed");
+    ASSERT(flip_byte_at(corrupt, size - 8 - 29 - 6) == 0, "flip failed");
+    reader = mcap_reader_open(corrupt);
+    ASSERT(reader != NULL, "summary-corrupt reader open");
+    seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(rc == -1, "summary flip must error via summary CRC, rc=%d", rc);
+    mcap_reader_close(reader);
+
+    /* R2 私有形态（标准 magic + u32 分帧）只读兼容，等级 none */
+    fp = fopen(corrupt, "wb");
+    ASSERT(fp != NULL, "create r2 failed");
+    fwrite("\x89MCAP0\r\n", 1, 8, fp);
+    uint8_t rec[256];
+    size_t n = 0;
+    rec[n++] = 1;
+    uint32_t hlen = 4 + 6 + 4 + 4;
+    memcpy(rec + n, &hlen, 4); n += 4;
+    uint32_t sl = 6; memcpy(rec + n, &sl, 4); n += 4;
+    memcpy(rec + n, "x-json", 6); n += 6;
+    sl = 4; memcpy(rec + n, &sl, 4); n += 4;
+    memcpy(rec + n, "test", 4); n += 4;
+    fwrite(rec, 1, n, fp);
+    n = 0;
+    rec[n++] = 4;
+    uint32_t clen = 2 + 2 + 4 + 4 + 4 + 4 + 4;
+    memcpy(rec + n, &clen, 4); n += 4;
+    uint16_t v16 = 1; memcpy(rec + n, &v16, 2); n += 2;
+    memcpy(rec + n, &v16, 2); n += 2;
+    sl = 4; memcpy(rec + n, &sl, 4); n += 4;
+    memcpy(rec + n, "t/r2", 4); n += 4;
+    sl = 4; memcpy(rec + n, &sl, 4); n += 4;
+    memcpy(rec + n, "json", 4); n += 4;
+    sl = 0; memcpy(rec + n, &sl, 4); n += 4;  /* metadata 条数 */
+    fwrite(rec, 1, n, fp);
+    n = 0;
+    rec[n++] = 5;
+    uint32_t mlen = 22 + 2;
+    memcpy(rec + n, &mlen, 4); n += 4;
+    memcpy(rec + n, &v16, 2); n += 2;
+    uint32_t seq = 1; memcpy(rec + n, &seq, 4); n += 4;
+    uint64_t ts = 1000000000ULL;
+    memcpy(rec + n, &ts, 8); n += 8;
+    memcpy(rec + n, &ts, 8); n += 8;
+    memcpy(rec + n, "{}", 2); n += 2;
+    fwrite(rec, 1, n, fp);
+    uint8_t footer[25] = {2, 20, 0, 0, 0};
+    fwrite(footer, 1, 25, fp);
+    fwrite("\x89MCAP0\r\n", 1, 8, fp);
+    ASSERT(fclose(fp) == 0, "close r2 failed");
+    reader = mcap_reader_open(corrupt);
+    ASSERT(reader != NULL, "R2 private framing must stay readable");
+    ASSERT(mcap_reader_next(reader, &msg) == 1 &&
+           strcmp(msg.topic, "t/r2") == 0, "R2 message mismatch");
+    ASSERT(mcap_reader_next(reader, &msg) == 0, "R2 clean EOF");
+    ASSERT(mcap_reader_integrity(reader, &mlevel) == 0 &&
+           mlevel == MCAP_INTEGRITY_NONE,
+           "R2 integrity must be none, got %s",
+           mcap_integrity_level_name(mlevel));
+    mcap_reader_close(reader);
     PASS();
 }
 
@@ -1196,6 +1510,10 @@ int main(void) {
     test_mcap_unsupported_and_trailing();
     test_mcap_legacy_and_big_message();
     test_index_overflow_partial_flagged();
+    test_type_conflict_partial_roundtrip();
+    test_integrity_levels_and_strict();
+    test_index_semantic_forgery_rejected();
+    test_mcap_standard_framing_and_crc();
     cleanup_artifacts();
 
     if (g_failed != 0) {

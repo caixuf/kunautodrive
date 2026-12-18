@@ -23,8 +23,15 @@
  *   flags: BAG_FLAG_INCOMPLETE = 录制有丢失（dropped/写错误 salvage/
  *          索引溢出），文件只含已落盘前缀且可读，但不是完整录制；
  *          BAG_FLAG_INDEX_PARTIAL = 索引未覆盖全部记录（topic 超上限
- *          或同 topic 类型变更），get_topics 清单不完整。
- *          无 INDEX_PARTIAL 时索引计数和必须等于 msg_count。
+ *          或同 topic 类型变更），索引清单不完整（get_topics 此时全
+ *          扫描给精确计数，不拿残缺索引冒充完整清单）。
+ *          无 INDEX_PARTIAL 时索引计数和必须等于 msg_count；
+ *          INDEX_PARTIAL 时索引计数和 <= msg_count（差值由标记解释，
+ *          类型冲突记录不计入索引计数）。
+ *   威胁模型：CRC 只防损坏（截断/翻字节/写坏），不防伪造——能重算
+ *   全部 CRC 的 crafted 文件必然通过，records_crc 不是防篡改签名。
+ *   v5 open 同趟做记录解析+索引语义对账（计数/首尾偏移/首条类型），
+ *   crafted 文件的索引与记录区不一致也在 open 拒绝。
  *
  * 兼容口径（reader 按 version 分发，写读一致）：
  *   v5 = 当前格式（上）。
@@ -40,6 +47,13 @@
  *   未知 version / 截断 / CRC 不符一律显式失败，不冒充正常 EOF。
  *   bag_reader_info 对 v5 返回已验证 header；对 v2-v4/legacy 全扫描
  *   实数，不把未验证 header 当事实报。
+ *   完整性等级必须显形（bag_reader_integrity）：v5=full-crc、
+ *   v4=index-crc-only、v2/v3/legacy=none。降级文件（改 version 字节）
+ *   与可信录制在运行时可区分：info/check 打印等级、play 对非
+ *   full-crc 或 INCOMPLETE 打 WARN，严格用途用 bag_reader_open_strict
+ *   直接拒绝非 full-crc / 带 flags 的文件。
+ *   v2-v4/legacy 的 open 只保证结构（v4 另验索引 CRC）；索引与记录
+ *   区的语义一致性在 info/play/get_topics 全扫描时暴露。
  *
  * 录制：
  *   BagWriter* w = bag_writer_open("out.bag");
@@ -183,6 +197,27 @@ typedef struct {
  */
 BagReader* bag_reader_open(const char* path);
 
+/** 完整性等级：文件自带校验覆盖到哪一层，运行时显形不靠猜 version。 */
+typedef enum {
+    BAG_INTEGRITY_NONE = 0,      /**< v2/v3/legacy：无 CRC，损坏不可检 */
+    BAG_INTEGRITY_INDEX_CRC = 1, /**< v4：只有索引 CRC，记录区裸奔 */
+    BAG_INTEGRITY_FULL_CRC = 2,  /**< v5：header+记录区+索引三 CRC 全验 */
+} BagIntegrityLevel;
+
+/** 等级名（"none"/"index-crc-only"/"full-crc"），info/check 打印用。 */
+const char* bag_integrity_level_name(BagIntegrityLevel level);
+
+/** 取完整性等级与 flags（任一输出可为 NULL）。0 成功，负数错误。 */
+int bag_reader_integrity(BagReader* r, BagIntegrityLevel* level,
+                         uint32_t* flags);
+
+/**
+ * 严格打开：只接受 full-crc 且 flags==0 的完整录制；降级/旧格式/
+ * salvage 前缀（INCOMPLETE/INDEX_PARTIAL）一律拒绝返回 NULL。
+ * 事故复盘/评估判定等不许拿残缺录制冒充完整证据的入口用这个。
+ */
+BagReader* bag_reader_open_strict(const char* path);
+
 /**
  * 回放整个 bag 到 message_bus
  * @param bus    目标总线（若为 NULL 则仅打印消息）
@@ -240,7 +275,9 @@ int bag_reader_get_time_bounds(BagReader* r,
  * @param topics    输出缓冲区（每个 topic 64 字节）
  * @param max_count 最多返回的 topic 数
  * @param counts    各 topic 的消息计数（可为 NULL）
- * @return 实际 topic 数，-1 失败
+ * @return 返回的 topic 数（<= max_count，超出截断），负数失败。
+ *         INDEX_PARTIAL / 旧格式时全扫描给精确计数，不返回残缺索引
+ *         清单；调用方要判完整性查 bag_reader_integrity 的 flags。
  */
 int bag_reader_get_topics(BagReader* r, char topics[][64], int max_count,
                           uint64_t* counts);
@@ -278,7 +315,9 @@ int bag_reader_get_index_entry(BagReader* r, const char* topic,
 #define BAG_FLAG_INCOMPLETE    0x1u  /**< 录制有丢失，只含已落盘前缀 */
 #define BAG_FLAG_INDEX_PARTIAL 0x2u  /**< 索引未覆盖全部记录，清单不完整 */
 
-/** 取文件 flags。0 成功，负数错误。回放/复盘前应查 INCOMPLETE。 */
+/** 取文件 flags。0 成功，负数错误。回放/复盘前应查 INCOMPLETE；
+ *  play 入口已对 INCOMPLETE/非 full-crc 打 WARN，严格入口用
+ *  bag_reader_open_strict 直接拒绝。 */
 int bag_reader_flags(BagReader* r, uint32_t* flags);
 
 /**

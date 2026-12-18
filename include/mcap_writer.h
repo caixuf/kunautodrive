@@ -4,8 +4,9 @@
 
 typedef struct McapWriter McapWriter;
 
-/** 创建 MCAP 文件并写 Header（标准 magic \x89MCAP0\r\n、标准
- *  Header/Schema/Channel 字符串编码、无 summary/chunk）。
+/** 创建 MCAP 文件并写 Header（标准 MCAP 格式：magic、u64 记录
+ *  分帧、u32 字符串、map 字节长；close 写 DataEnd+summary+
+ *  Statistics+SummaryOffset+Footer，双 CRC 真算；无 chunk）。
  *  profile: "x-json" 或 "ros2" 等 */
 McapWriter* mcap_writer_open(const char* path, const char* profile);
 
@@ -26,7 +27,10 @@ int         mcap_writer_write_json(McapWriter* w, uint16_t channel_id,
                                    uint64_t log_time_ns,
                                    const char* fmt, ...);
 
-/** 关闭文件，写入 Footer 和 trailing magic */
+/** 关闭文件：写 DataEnd（data_section_crc）、summary 区
+ *  （Schema/Channel 复制+Statistics）、SummaryOffset、Footer
+ *  （summary_crc 真算）和 trailing magic。任一写失败（含此前
+ *  register/write 锁存的失败）返回 -1，文件不可信。 */
 int         mcap_writer_close(McapWriter** pw);
 
 /* ── 全局单例 ────────────────────────────────────────────── */

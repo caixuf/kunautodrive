@@ -231,6 +231,22 @@ static int prepare_replay_nodes(ReplayConfig* replay,
         return ERR_IO;
     }
 
+    /* INCOMPLETE/低完整性回放显式 WARN：salvage 前缀不许照常
+     * 冒充完整录制跑评估（严格拒绝走 flowctl bag play --strict）。 */
+    BagIntegrityLevel level = BAG_INTEGRITY_NONE;
+    uint32_t bag_flags = 0;
+    if (bag_reader_integrity(reader, &level, &bag_flags) == 0 &&
+        (level != BAG_INTEGRITY_FULL_CRC || bag_flags != 0)) {
+        LOG_WARN("launcher",
+                 "replay bag '%s' is not a complete verified recording: "
+                 "integrity=%s flags=0x%x%s%s",
+                 replay->bag_path, bag_integrity_level_name(level),
+                 bag_flags,
+                 (bag_flags & BAG_FLAG_INCOMPLETE) ? " INCOMPLETE" : "",
+                 (bag_flags & BAG_FLAG_INDEX_PARTIAL) ? " INDEX_PARTIAL"
+                                                      : "");
+    }
+
     char bag_topics[64][64];
     int total_topics = bag_reader_get_topics(reader, bag_topics, 64, NULL);
     bag_reader_close(reader);
