@@ -277,6 +277,14 @@ struct PeerConn {
     std::vector<uint8_t>   rx_buffer;
     bool                   outbound = false;      /* 本端主动 connect */
     bool                   auto_managed = false;  /* discovery 自动建连（R5 departed 回收面） */
+    /* R6 departed 入站面：入站 peer 源 IP 曾与存活拓扑节点
+     * 相同即关联该节点（选举落败方等连入的连接）；节点
+     * 离开拓扑后对账关闭。未关联的入站（手动/未知来源）
+     * 不被 departed 回收。身份只绑源 IP（临时源端口无法
+     * 对账，无认证下同 IP 多节点不可区分，明说边界）。 */
+    bool                   discovery_associated = false;
+    /* 以下活动时间戳读写全在 peers_mutex 下（bridge 发送、
+     * recv drain、dedup 判定同锁），无裸写竞态。 */
     uint64_t               last_recv_ms = 0;      /* monotonic，最近收到字节 */
     uint64_t               last_send_ms = 0;      /* monotonic，最近成功发送（R5 dedup 活跃） */
     uint64_t               connected_since_ms = 0;
@@ -347,6 +355,26 @@ struct NetworkTransport {
     };
     std::deque<std::string> connect_queue;  /* auto_targets 的 key */
     std::unordered_map<std::string, AutoConnectTarget> auto_targets;
+    /* R6 退避记忆跨 departed 保留：目标离开拓扑被剪除时
+     * failures 不清零，快速 GOODBYE->HELLO 重入恢复计数
+     * 且首连不早于 departed 时刻+退避，防拓扑抖动洗掉
+     * 抖动记忆。记忆过期（retry 时刻+健康窗）后遗忘，
+     * 合法晚重入不被旧退避拖延。持 connect_queue_mutex，
+     * 上限同 auto_targets，满时淘汰最早过期者。stop 清空
+     * （与 R5 stop 重置退避记忆口径一致）。 */
+    struct BackoffMemory {
+        uint32_t failures = 0;
+        uint64_t retry_not_before_ms = 0;
+        uint64_t expires_ms = 0;
+    };
+    std::unordered_map<std::string, BackoffMemory> backoff_memory;
+    /* 存活拓扑 IP 缓存（R6 入站关联）：reconcile 每周期
+     * 重建、joined 回调即时加入；accept 只查缓存不拷贝
+     * 整张拓扑图（连接洪水下拷贝是大对象放大）。缓存
+     * 最多滞后一个对账周期，滞后期间关联的入站 peer
+     * 由下轮对账按新鲜存活集判定去留。 */
+    std::unordered_set<std::string> discovery_alive_ips;
+    std::mutex              discovery_alive_mutex;
     std::mutex              connect_queue_mutex;
     std::condition_variable connect_queue_cv;
     bool                    connect_worker_stop = false;  /* 持 queue 锁 */
@@ -359,6 +387,12 @@ struct NetworkTransport {
     struct ConnectClaim {
         bool done = false;
         int  result = -1;
+        /* R6：手动 connect 等待者在等待前登记 pin 意图，
+         * owner 发布 peer 的同一临界区据此落 pin——只靠
+         * 等待者唤醒后补 pin 时，departed 对账可能已在
+         * 唤醒前关闭这条 auto peer，手动成功却无连接。
+         * 持 peers_mutex 读写。 */
+        bool manual_pin = false;
     };
     std::unordered_map<std::string, std::shared_ptr<ConnectClaim>>
         connect_claims;  /* 持 peers_mutex */
@@ -681,6 +715,17 @@ static int reap_and_count_active(NetworkTransport* t) {
     return active;
 }
 
+/* 入站源 IP 是否与存活拓扑节点相同（R6 departed 入站
+ * 关联判定）：查缓存集，不看选举结果——选举落败方等
+ * 连入时对端不在期望集，但其入站连接仍应在 departed
+ * 时回收。调用方不持 peers_mutex。 */
+static bool discovery_ip_alive(NetworkTransport* t,
+                               const std::string& host) {
+    if (!t->discovery) return false;
+    std::lock_guard<std::mutex> lock(t->discovery_alive_mutex);
+    return t->discovery_alive_ips.count(host) > 0;
+}
+
 static void accept_thread_fn(NetworkTransport* t) {
     while (t->running) {
         int listen_fd = t->listen_fd;
@@ -705,6 +750,7 @@ static void accept_thread_fn(NetworkTransport* t) {
 
         std::string peer_host = inet_ntoa(client_addr.sin_addr);
         uint16_t peer_port = ntohs(client_addr.sin_port);
+        bool associated = discovery_ip_alive(t, peer_host);
         {
             std::lock_guard<std::mutex> lock(t->peers_mutex);
             /* 连接上限：超限立即关闭并计数，不给洪水留无界 fd/
@@ -726,6 +772,7 @@ static void accept_thread_fn(NetworkTransport* t) {
             peer->fd     = client_fd;
             peer->active = true;
             peer->outbound = false;
+            peer->discovery_associated = associated;
             peer->last_recv_ms = monotonic_ms();
             peer->rx_buffer.reserve(kRxChunk);
             t->peers.push_back(peer);
@@ -787,6 +834,62 @@ static uint64_t reconnect_backoff_ms(uint32_t failures) {
     return delay;
 }
 
+/* 调用方持 connect_queue_mutex。departed 剪除目标时保存
+ * 退避记忆（R6）；存活满健康窗的连接 failures 视为已清，
+ * 不保存。 */
+static void remember_backoff_locked(
+        NetworkTransport* t, const std::string& key,
+        const NetworkTransport::AutoConnectTarget& target,
+        uint64_t now) {
+    uint32_t failures = target.failures;
+    if (target.connected &&
+        now - target.connected_since_ms >= kAutoHealthyMs)
+        failures = 0;
+    if (failures == 0) return;
+    for (auto it = t->backoff_memory.begin();
+         it != t->backoff_memory.end();) {
+        if (now > it->second.expires_ms)
+            it = t->backoff_memory.erase(it);
+        else
+            ++it;
+    }
+    if (!t->backoff_memory.count(key) &&
+        t->backoff_memory.size() >= kAutoTargetsMax) {
+        auto oldest = t->backoff_memory.begin();
+        for (auto it = t->backoff_memory.begin();
+             it != t->backoff_memory.end(); ++it) {
+            if (it->second.expires_ms < oldest->second.expires_ms)
+                oldest = it;
+        }
+        t->backoff_memory.erase(oldest);
+    }
+    uint64_t retry = std::max(
+        target.next_attempt_ms, now + reconnect_backoff_ms(failures));
+    auto& mem = t->backoff_memory[key];
+    mem.failures = std::max(mem.failures, failures);
+    mem.retry_not_before_ms =
+        std::max(mem.retry_not_before_ms, retry);
+    mem.expires_ms = mem.retry_not_before_ms + kAutoHealthyMs;
+}
+
+/* 调用方持 connect_queue_mutex。新建期望目标时恢复未过期
+ * 的退避记忆：failures 计数延续，首连不早于记忆的
+ * retry 时刻（已过则立即）。恢复后记忆条目删除，目标
+ * 再次 departed 时重新保存。 */
+static void restore_backoff_locked(
+        NetworkTransport* t, const std::string& key,
+        NetworkTransport::AutoConnectTarget& target, uint64_t now) {
+    auto it = t->backoff_memory.find(key);
+    if (it == t->backoff_memory.end()) return;
+    if (now <= it->second.expires_ms) {
+        target.failures = std::max(target.failures,
+                                   it->second.failures);
+        target.next_attempt_ms = std::max(
+            target.next_attempt_ms, it->second.retry_not_before_ms);
+    }
+    t->backoff_memory.erase(it);
+}
+
 /* 调用方持 connect_queue_mutex。尝试把期望目标入队；
  * 已排队/在途/退避未到期不重复入队。返回是否新入队。 */
 static bool queue_auto_target_locked(NetworkTransport* t,
@@ -839,12 +942,19 @@ static void enqueue_connect(NetworkTransport* t, const char* host,
             target.host = host;
             target.port = port;
             target.next_attempt_ms = 0;
-        } else if (it->second.queued || it->second.inflight ||
-                   it->second.connected) {
-            t->stats.connects_deduped++;
-            return;
+            restore_backoff_locked(t, key, target, monotonic_ms());
         } else {
-            it->second.departed = false;  /* 重新 joined 复活 */
+            /* 重新 joined 复活（R6）：queued/inflight/connected
+             * 去重返回前同样清 departed——在途期间离开又快速
+             * 重入时，worker 完成不得再按 departed 回收刚
+             * 连上的 peer（旧实现靠下轮对账重连自愈，注释
+             * 宣称与机制差一格）。 */
+            it->second.departed = false;
+            if (it->second.queued || it->second.inflight ||
+                it->second.connected) {
+                t->stats.connects_deduped++;
+                return;
+            }
         }
         queued = queue_auto_target_locked(t, key, true);
     }
@@ -920,6 +1030,30 @@ static void reconcile_auto_connect(NetworkTransport* t) {
         return;
     }
     std::unordered_map<std::string, std::pair<std::string, uint16_t>> desired;
+    /* 存活拓扑 IP 集（R6 departed 入站面）：不看选举，
+     * 选举落败方等连入的对端也在集内，其入站 peer
+     * 关联后在 departed 时回收。自身不算。 */
+    std::unordered_set<std::string> alive_ips;
+    {
+        const char* my_name = discovery_my_name(t->discovery);
+        uint32_t my_pid = discovery_my_pid(t->discovery);
+        for (uint32_t i = 0; i < g->node_count; i++) {
+            const NodeInfo& node = g->nodes[i];
+            if (!node.alive || node.ipv4_address == 0) continue;
+            if (my_name && strcmp(my_name, node.name) == 0 &&
+                my_pid == node.pid)
+                continue;
+            struct in_addr a;
+            a.s_addr = node.ipv4_address;
+            char buf[INET_ADDRSTRLEN];
+            if (inet_ntop(AF_INET, &a, buf, sizeof(buf)))
+                alive_ips.insert(buf);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(t->discovery_alive_mutex);
+        t->discovery_alive_ips = alive_ips;
+    }
     for (uint32_t i = 0; i < g->node_count; i++) {
         std::string host;
         uint16_t port = 0;
@@ -961,6 +1095,8 @@ static void reconcile_auto_connect(NetworkTransport* t) {
                     q.erase(std::remove(q.begin(), q.end(), it->first),
                             q.end());
                 }
+                remember_backoff_locked(t, it->first, it->second,
+                                        now);
                 it = t->auto_targets.erase(it);
             } else {
                 it->second.departed = false;
@@ -993,6 +1129,7 @@ static void reconcile_auto_connect(NetworkTransport* t) {
                 target.host = kv.second.first;
                 target.port = kv.second.second;
                 target.next_attempt_ms = 0;
+                restore_backoff_locked(t, kv.first, target, now);
                 it = t->auto_targets.find(kv.first);
             } else if (it->second.connected) {
                 /* 连接已断开：短命断开按失败记账退避
@@ -1022,18 +1159,38 @@ static void reconcile_auto_connect(NetworkTransport* t) {
         }
     }
 
-    /* departed 回收（R5）：已离开拓扑的自动建连 peer
-     * 关闭，桥接不再向 departed 节点发送。只关
-     * auto_managed peer，手动 connect 的连接不受对账
-     * 影响（手动 pin）。在途建连完成时另行回收。 */
+    /* departed 回收（R5 出站 + R6 入站）：已离开拓扑的
+     * 自动建连 peer 关闭，桥接不再向 departed 节点发送。
+     * 只关 auto_managed 出站 peer，手动 connect 的连接
+     * 不受对账影响（手动 pin）。在途建连完成时另行回收。
+     * 入站面（R6）：源 IP 与存活拓扑节点相同的入站 peer
+     * 标记关联（accept 时已判一次，对账再补——连接先于
+     * HELLO 到达时靠这里关联）；关联 peer 的源 IP 不再
+     * 在存活集时关闭并计数，持续发帧也不能无限期保留
+     * 注入/接收面。未关联入站（手动/未知来源）不回收。
+     * 边界明说：入站身份只绑源 IP，同 IP 另一存活节点
+     * 在场时不关闭（无认证下不可区分），手动 pin 只
+     * 覆盖本端主动 connect 的出站连接。 */
     {
         std::lock_guard<std::mutex> lock(t->peers_mutex);
         for (auto* peer : t->peers) {
-            if (peer->active && peer->outbound && peer->auto_managed &&
-                !desired.count(connect_key(peer->host.c_str(),
-                                           peer->port))) {
-                printf("[net_transport] closing departed auto peer "
-                       "%s:%u\n", peer->host.c_str(), peer->port);
+            if (!peer->active) continue;
+            if (peer->outbound) {
+                if (peer->auto_managed &&
+                    !desired.count(connect_key(peer->host.c_str(),
+                                               peer->port))) {
+                    printf("[net_transport] closing departed auto "
+                           "peer %s:%u\n", peer->host.c_str(),
+                           peer->port);
+                    t->stats.connects_departed_closed++;
+                    close_peer(t, peer);
+                }
+            } else if (alive_ips.count(peer->host)) {
+                peer->discovery_associated = true;
+            } else if (peer->discovery_associated) {
+                printf("[net_transport] closing departed inbound "
+                       "peer %s:%u\n", peer->host.c_str(),
+                       peer->port);
                 t->stats.connects_departed_closed++;
                 close_peer(t, peer);
             }
@@ -1069,7 +1226,11 @@ static void connect_worker_fn(NetworkTransport* t) {
                         auto it = t->auto_targets.find(key);
                         if (it != t->auto_targets.end()) {
                             if (it->second.departed) {
-                                /* 出队前已离开拓扑：不建连。 */
+                                /* 出队前已离开拓扑：不建连，
+                                 * 退避记忆跨 departed 保留。 */
+                                remember_backoff_locked(
+                                    t, key, it->second,
+                                    monotonic_ms());
                                 t->auto_targets.erase(it);
                             } else {
                                 it->second.queued = false;
@@ -1109,8 +1270,11 @@ static void connect_worker_fn(NetworkTransport* t) {
                 it->second.inflight = false;
                 if (rc == 0 && it->second.departed) {
                     /* 在途期间离开拓扑：刚连上即回收（R5），
-                     * 不留 departed peer 长期发送。 */
+                     * 不留 departed peer 长期发送；退避
+                     * 记忆跨 departed 保留（R6）。 */
                     close_departed = true;
+                    remember_backoff_locked(t, key, it->second,
+                                            monotonic_ms());
                     t->auto_targets.erase(it);
                 } else if (rc == 0) {
                     /* 已连上：保留期望目标与 failures 退避
@@ -1157,6 +1321,20 @@ static void discovery_cb(const TopologyGraph* graph, const NodeInfo* node,
     (void)graph;
     auto* t = (NetworkTransport*)user_data;
     if (!joined) return;
+    /* joined 即时加入存活 IP 缓存（R6）：HELLO 后随即
+     * 连入的入站 peer 在 accept 时即可关联，不等下轮
+     * 对账。left 不在此删除——同 IP 可能有其他存活
+     * 节点，缓存由对账周期重建纠正。 */
+    if (node && node->ipv4_address != 0) {
+        struct in_addr a;
+        a.s_addr = node->ipv4_address;
+        char buf[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &a, buf, sizeof(buf))) {
+            std::lock_guard<std::mutex> lock(
+                t->discovery_alive_mutex);
+            t->discovery_alive_ips.insert(buf);
+        }
+    }
     maybe_connect_discovered(t, node);
 }
 
@@ -1179,10 +1357,14 @@ static int connect_impl(NetworkTransport* t, const char* host,
             t->connect_api_inflight++;
         }
         ~ApiGuard() {
-            {
-                std::lock_guard<std::mutex> lock(t->connect_api_mutex);
-                t->connect_api_inflight--;
-            }
+            /* notify 必须在持锁区内（R6 H1）：旧实现解锁后
+             * notify，递减与 notify 之间 destroy 可被虚假
+             * 唤醒、查到 inflight==0 后 delete 本对象，本
+             * 线程随后对已释放的 cv notify——正是 R5 宣称
+             * 封死的 UAF 形态只收窄到通知一格。持锁 notify
+             * 时等待者重获锁前本线程不再触碰 t。 */
+            std::lock_guard<std::mutex> lock(t->connect_api_mutex);
+            t->connect_api_inflight--;
             t->connect_api_cv.notify_all();
         }
     } api_guard(t);
@@ -1234,6 +1416,14 @@ static int connect_impl(NetworkTransport* t, const char* host,
                     t->stats.connects_deduped++;
                     return 0;
                 }
+                if (auto_managed && !peer->auto_managed) {
+                    /* 自动建连不得关闭手动 pin 的静默连接
+                     * 再重建成 auto（R6）：手动意图优先，
+                     * 期望集已有连接即视为满足。手动 caller
+                     * 的再验证重连不受此限。 */
+                    t->stats.connects_deduped++;
+                    return 0;
+                }
                 printf("[net_transport] outbound peer %s:%u silent "
                        "%llums > dedup window %llums, reconnecting\n",
                        host, port,
@@ -1249,9 +1439,23 @@ static int connect_impl(NetworkTransport* t, const char* host,
              * 同报成败。旧实现见 claim 即返回 0，首个
              * 随后失败时第二调用方假报成功且永不重试。 */
             claim = it->second;
+            /* 手动等待者登记 pin 意图（R6）：owner 发布
+             * peer 时同临界区落 pin，不等唤醒后补——
+             * departed 对账插不进发布与 pin 之间。 */
+            if (!auto_managed) claim->manual_pin = true;
             t->stats.connects_deduped++;
             t->connect_claim_cv.wait(lock, [&claim] { return claim->done; });
-            if (claim->result != 0) t->stats.connects_failed++;
+            if (claim->result != 0) {
+                t->stats.connects_failed++;
+            } else if (!auto_managed) {
+                /* 双保险：owner 已落 pin，这里对仍活跃的
+                 * peer 再确认一次（同锁，无竞态）。 */
+                for (auto* peer : t->peers) {
+                    if (peer->active && peer->outbound &&
+                        peer->host == host && peer->port == port)
+                        peer->auto_managed = false;
+                }
+            }
             return claim->result;
         }
         if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
@@ -1264,14 +1468,15 @@ static int connect_impl(NetworkTransport* t, const char* host,
     }
     /* 所有失败路径统一收尾 claim：等待者同报失败。 */
     auto finish_claim = [&](int result) {
-        {
-            std::lock_guard<std::mutex> lock(t->peers_mutex);
-            auto it = t->connect_claims.find(claim_key);
-            if (it != t->connect_claims.end() && it->second == claim)
-                t->connect_claims.erase(it);
-            claim->result = result;
-            claim->done = true;
-        }
+        /* notify 持锁（R6，与 ApiGuard 同口径）：等待者
+         * 重获 peers_mutex 前 owner 不再触碰 claim/t，
+         * destroy 等 ApiGuard 退出后 delete 无窗口。 */
+        std::lock_guard<std::mutex> lock(t->peers_mutex);
+        auto it = t->connect_claims.find(claim_key);
+        if (it != t->connect_claims.end() && it->second == claim)
+            t->connect_claims.erase(it);
+        claim->result = result;
+        claim->done = true;
         t->connect_claim_cv.notify_all();
         return result;
     };
@@ -1359,7 +1564,7 @@ static int connect_impl(NetworkTransport* t, const char* host,
                 t->connect_claims.erase(it);
             claim->result = -1;
             claim->done = true;
-            t->connect_claim_cv.notify_all();
+            t->connect_claim_cv.notify_all();  /* 持锁 notify（R6） */
             return -1;
         }
         if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
@@ -1372,11 +1577,14 @@ static int connect_impl(NetworkTransport* t, const char* host,
                 t->connect_claims.erase(it);
             claim->result = -1;
             claim->done = true;
-            t->connect_claim_cv.notify_all();
+            t->connect_claim_cv.notify_all();  /* 持锁 notify（R6） */
             return -1;
         }
         /* peer 入表与 claim 完成同一临界区：等待者拿到
-         * 0 时连接确实已在表内。 */
+         * 0 时连接确实已在表内。手动等待者的 pin 意图
+         * 在此同临界区落到 peer 上（R6），departed
+         * 对账插不进发布与 pin 之间。 */
+        if (claim->manual_pin) peer->auto_managed = false;
         t->peers.push_back(peer);
         t->stats.connects++;
         auto it = t->connect_claims.find(claim_key);
@@ -1384,8 +1592,8 @@ static int connect_impl(NetworkTransport* t, const char* host,
             t->connect_claims.erase(it);
         claim->result = 0;
         claim->done = true;
+        t->connect_claim_cv.notify_all();  /* 持锁 notify（R6） */
     }
-    t->connect_claim_cv.notify_all();
     return 0;
 }
 
@@ -1405,6 +1613,11 @@ static void stop_transport_locked(
         std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
         t->connect_queue.clear();
         t->auto_targets.clear();
+        t->backoff_memory.clear();  /* stop 重置退避记忆（R5 口径） */
+    }
+    {
+        std::lock_guard<std::mutex> lock(t->discovery_alive_mutex);
+        t->discovery_alive_ips.clear();
     }
     t->connect_queue_cv.notify_all();
     if (t->listen_fd >= 0) { close(t->listen_fd); t->listen_fd = -1; }
@@ -1512,6 +1725,7 @@ void net_transport_destroy(NetworkTransport* t) {
             t->connect_worker_stop = true;
             t->connect_queue.clear();
             t->auto_targets.clear();
+            t->backoff_memory.clear();
         }
         t->connect_queue_cv.notify_all();
         for (auto& th : t->connect_threads)

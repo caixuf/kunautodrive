@@ -79,10 +79,20 @@
  * name+pid+IP+port 绑定口径不同，明说不混淆）。节点
  * 离开拓扑后其自动建连 peer 被对账关闭（在途建连完成
  * 时回收），桥接不再向 departed 节点发送；手动 connect
- * 的连接是手动 pin，不被对账回收。建连成功保留退避
- * 记忆：连接存活满 10s 健康窗才清 failures，短命断开
- * （连上即断）按失败记账指数退避，不形成约 1Hz 重连
- * 风暴。手动 connect 去重绑收发活跃：已有连接无活动
+ * 的连接是手动 pin，不被对账回收——手动成功三条路径
+ * （新建/dedup/并发 claim 等待者）都 pin，pin 无解除
+ * API，只能 disconnect/stop 后重连恢复自动管理（R6）。
+ * 入站面（R6）：源 IP 与存活拓扑节点相同的入站 peer
+ * 关联该节点（选举落败方等连入的连接），节点 departed
+ * 后对账关闭并计数，持续发帧不能无限期保留；未关联
+ * 入站（手动/未知来源）不被 departed 回收。入站身份
+ * 只绑源 IP（临时源端口无法对账），同 IP 另一存活
+ * 节点在场时不关闭，无认证下不可区分。建连成功保留
+ * 退避记忆：连接存活满 10s 健康窗才清 failures，短命
+ * 断开（连上即断）按失败记账指数退避，不形成约 1Hz
+ * 重连风暴；退避记忆跨 departed 保留（R6），快速
+ * GOODBYE->HELLO 重入恢复 failures 且首连不早于
+ * departed 时刻+退避，记忆过期后遗忘，stop 清空。手动 connect 去重绑收发活跃：已有连接无活动
  * 超过活跃窗（空闲超时的 1/6，默认 10s）时关闭重连
  * 据实返回成败，不对静默死亡 peer 假报成功；代价是
  * 健康但长期空闲的连接被手动 connect 回收重建。自动
@@ -227,8 +237,10 @@ static inline bool net_topic_is_sensitive(const char* topic) {
  * 并发同目标只建一条连接，等待者与首个建连同报成败。
  * 已有连接但无收发活动超过活跃窗（默认 10s，见文件头
  * R5 口径）时关闭重连：手动 connect 是再验证请求，
- * 不对静默死亡 peer 假报成功。手动成功 pin 住连接，
- * departed 对账不回收。
+ * 不对静默死亡 peer 假报成功。手动成功 pin 住连接
+ * （新建/dedup/claim 等待者三路一致，R6），departed
+ * 对账不回收；pin 无解除 API，disconnect/stop 后
+ * 重连才恢复自动管理。
  * @param host  远端 IPv4 字面量（不解析 hostname）
  * @param port  远端端口
  * @return 0 成功（连接真实存在）, -1 失败
@@ -262,7 +274,7 @@ typedef struct {
     uint64_t connects_queue_dropped; /**< 自动建连队列满被丢弃（R3；目标保留待对账重试） */
     uint64_t connects_failed;        /**< connect 失败（含超时/拒绝/非运行态） */
     uint64_t connects_dropped_not_running; /**< 非运行态自动建连被丢弃（R4） */
-    uint64_t connects_departed_closed; /**< 离开拓扑的自动 peer 被对账回收（R5） */
+    uint64_t connects_departed_closed; /**< 离开拓扑的自动出站/关联入站 peer 被对账回收（R5/R6） */
     uint64_t connects_flap_backoffs;   /**< 短命断开按失败记账退避次数（R5） */
 } NetTransportStats;
 

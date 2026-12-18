@@ -1502,7 +1502,53 @@ int main(void) {
             usleep(1500000);
             CHECK(accepts.load() <= accepts_at_backoff + 1,
                   "flap reconnect storm despite backoff memory");
+            /* R6 退避记忆跨 departed：抖动 failures>=2 后
+             * GOODBYE 剪除目标，立即 HELLO 重入不得洗掉
+             * 退避——首连不早于 departed+退避（>=1000ms，
+             * 断言下限 700ms 留负载裕量；无记忆时约立即
+             * 连上），且最终仍能连上（记忆不永久拒绝）。 */
             flap_mode = false;
+            bool held_conn = false;
+            for (int i = 0; i < 800; i++) {
+                if (net_transport_connection_count(q) == 1) {
+                    held_conn = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(held_conn, "r6 held conn before departed");
+            discovery_handle_packet(dm_q, bye_pkt.data(),
+                                    bye_pkt.size(), &from_peer);
+            bool pruned = false;
+            for (int i = 0; i < 400; i++) {
+                if (net_transport_connection_count(q) == 0) {
+                    pruned = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(pruned, "r6 departed prune before rejoin");
+            int accepts_before_rejoin = accepts.load();
+            auto rejoin_t0 = std::chrono::steady_clock::now();
+            discovery_handle_packet(dm_q, hello.data(), hello.size(),
+                                    &from_peer);
+            bool rejoined = false;
+            long long rejoin_ms = 0;
+            for (int i = 0; i < 800; i++) {
+                if (accepts.load() > accepts_before_rejoin) {
+                    rejoined = true;
+                    rejoin_ms =
+                        std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() -
+                            rejoin_t0).count();
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(rejoined, "r6 rejoin after departed never connected");
+            CHECK(rejoin_ms >= 700,
+                  "r6 backoff memory washed by departed/rejoin");
             net_transport_stop(q);
             net_transport_destroy(q);
             srv_stop = true;
@@ -1515,6 +1561,195 @@ int main(void) {
         } else {
             std::printf("[test] no non-loopback IPv4, "
                         "departed/flap segment skipped\n");
+        }
+    }
+
+    /* ── R6: 手动 pin + departed 入站回收 ─────────────────── */
+    {
+        std::string local_ip;
+        struct ifaddrs* ifs = nullptr;
+        if (getifaddrs(&ifs) == 0) {
+            for (auto* ifa = ifs; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr ||
+                    ifa->ifa_addr->sa_family != AF_INET ||
+                    (ifa->ifa_flags & IFF_LOOPBACK))
+                    continue;
+                char buf[INET_ADDRSTRLEN] = {};
+                auto* sin = (struct sockaddr_in*)ifa->ifa_addr;
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf,
+                              sizeof(buf))) {
+                    local_ip = buf;
+                    break;
+                }
+            }
+            freeifaddrs(ifs);
+        }
+        if (!local_ip.empty()) {
+            auto raw_connect_ip = [](const std::string& ip,
+                                     uint16_t port) {
+                int fd = socket(AF_INET, SOCK_STREAM, 0);
+                if (fd < 0) return -1;
+                struct sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(port);
+                inet_pton(AF_INET, ip.c_str(), &addr.sin_addr);
+                if (connect(fd, (struct sockaddr*)&addr,
+                            sizeof(addr)) < 0) {
+                    close(fd);
+                    return -1;
+                }
+                return fd;
+            };
+
+            /* 手动 pin：auto 连接被手动 connect dedup pin 后，
+             * GOODBYE departed 对账不回收。 */
+            int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(listen_fd >= 0, "r6 raw listen socket failed");
+            int reuse = 1;
+            setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                       sizeof(reuse));
+            struct sockaddr_in saddr{};
+            saddr.sin_family = AF_INET;
+            saddr.sin_port = htons(17831);
+            saddr.sin_addr.s_addr = INADDR_ANY;
+            CHECK(bind(listen_fd, (struct sockaddr*)&saddr,
+                       sizeof(saddr)) == 0 &&
+                  listen(listen_fd, 8) == 0, "r6 raw listen failed");
+            std::atomic<int> accepts{0};
+            std::atomic<bool> srv_stop{false};
+            std::atomic<int> held_srv{-1};
+            std::thread srv_thread([&] {
+                while (!srv_stop.load()) {
+                    struct pollfd pfd = { listen_fd, POLLIN, 0 };
+                    if (poll(&pfd, 1, 100) <= 0) continue;
+                    int c = accept(listen_fd, nullptr, nullptr);
+                    if (c < 0) continue;
+                    accepts++;
+                    int old = held_srv.exchange(c);
+                    if (old >= 0) close(old);
+                }
+            });
+            MessageBus* bus_r = message_bus_create("net_test_r");
+            DiscoveryManager* dm_r =
+                discovery_create("aaa_r6", CAP_SUBSCRIBER);
+            NetworkTransport* r =
+                net_transport_create("127.0.0.1", 17830, bus_r, dm_r);
+            CHECK(r != nullptr && net_transport_start(r) == 0,
+                  "start r");
+            BeaconOpts peer; peer.name = "zzz_r6peer";
+            peer.pid = 4305; peer.port = 17831;
+            struct sockaddr_in from_peer{};
+            from_peer.sin_family = AF_INET;
+            from_peer.sin_port = htons(5503);
+            inet_pton(AF_INET, local_ip.c_str(), &from_peer.sin_addr);
+            auto hello = build_beacon(peer);
+            discovery_handle_packet(dm_r, hello.data(), hello.size(),
+                                    &from_peer);
+            CHECK(wait_until(accepts, 1, 4000),
+                  "r6 auto-connect never accepted");
+            CHECK(net_transport_connect(r, local_ip.c_str(),
+                                        17831) == 0,
+                  "r6 manual dedup connect failed");
+            BeaconOpts bye = peer; bye.type = 2;
+            auto bye_pkt = build_beacon(bye);
+            discovery_handle_packet(dm_r, bye_pkt.data(),
+                                    bye_pkt.size(), &from_peer);
+            usleep(2500000);  /* 跨至少两轮对账 */
+            CHECK(net_transport_connection_count(r) == 1,
+                  "r6 manual pin reclaimed by departed reconcile");
+            CHECK(accepts.load() == 1,
+                  "r6 pin segment reconnected unexpectedly");
+            CHECK(net_transport_disconnect(r, local_ip.c_str(),
+                                           17831) == 0,
+                  "r6 manual disconnect failed");
+            net_transport_stop(r);
+            net_transport_destroy(r);
+            srv_stop = true;
+            srv_thread.join();
+            int held = held_srv.load();
+            if (held >= 0) close(held);
+            close(listen_fd);
+            discovery_destroy(dm_r);
+            message_bus_destroy(bus_r);
+
+            /* departed 入站：选举落败方（zzz）等连入，
+             * 源 IP 与存活节点相同的入站关联后在 GOODBYE
+             * 后被对账关闭；未知来源（127.0.0.1）入站保留。 */
+            MessageBus* bus_s = message_bus_create("net_test_s");
+            DiscoveryManager* dm_s =
+                discovery_create("zzz_r6self", CAP_SUBSCRIBER);
+            NetworkTransport* t2 =
+                net_transport_create("0.0.0.0", 17840, bus_s, dm_s);
+            CHECK(t2 != nullptr && net_transport_start(t2) == 0,
+                  "start t2");
+            BeaconOpts peer2; peer2.name = "aaa_r6peer";
+            peer2.pid = 4306; peer2.port = 17841;
+            auto hello2 = build_beacon(peer2);
+            discovery_handle_packet(dm_s, hello2.data(),
+                                    hello2.size(), &from_peer);
+            int assoc_fd = raw_connect_ip(local_ip, 17840);
+            CHECK(assoc_fd >= 0, "r6 associated inbound connect");
+            int unknown_fd = raw_connect_ip("127.0.0.1", 17840);
+            CHECK(unknown_fd >= 0, "r6 unknown inbound connect");
+            bool two_conns = false;
+            for (int i = 0; i < 200; i++) {
+                if (net_transport_connection_count(t2) == 2) {
+                    two_conns = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(two_conns, "r6 inbound conns not accepted");
+            BeaconOpts bye2 = peer2; bye2.type = 2;
+            auto bye2_pkt = build_beacon(bye2);
+            discovery_handle_packet(dm_s, bye2_pkt.data(),
+                                    bye2_pkt.size(), &from_peer);
+            bool assoc_closed = false;
+            for (int i = 0; i < 500; i++) {
+                struct pollfd pfd = { assoc_fd, POLLIN, 0 };
+                if (poll(&pfd, 1, 10) > 0 &&
+                    (pfd.revents & (POLLHUP | POLLERR))) {
+                    assoc_closed = true;
+                    break;
+                }
+                char c;
+                ssize_t n = recv(assoc_fd, &c, 1, MSG_DONTWAIT);
+                if (n == 0) {
+                    assoc_closed = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(assoc_closed,
+                  "r6 departed inbound peer never reclaimed");
+            CHECK(wait_stats(
+                      t2, &NetTransportStats::connects_departed_closed,
+                      1, 1000),
+                  "r6 departed inbound close not counted");
+            bool one_left = false;
+            for (int i = 0; i < 200; i++) {
+                if (net_transport_connection_count(t2) == 1) {
+                    one_left = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(one_left,
+                  "r6 unknown inbound wrongly reclaimed");
+            struct pollfd upfd = { unknown_fd, POLLIN, 0 };
+            int upr = poll(&upfd, 1, 300);
+            CHECK(upr == 0 ||
+                      !(upfd.revents & (POLLHUP | POLLERR)),
+                  "r6 unknown inbound closed by server");
+            close(assoc_fd);
+            close(unknown_fd);
+            net_transport_stop(t2);
+            net_transport_destroy(t2);
+            discovery_destroy(dm_s);
+            message_bus_destroy(bus_s);
+        } else {
+            std::printf("[test] no non-loopback IPv4, "
+                        "r6 pin/inbound segment skipped\n");
         }
     }
 
