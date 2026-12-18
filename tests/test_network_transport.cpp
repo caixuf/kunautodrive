@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <poll.h>
 
 static std::atomic<int> g_received{0};
 static std::atomic<int> g_bad{0};
@@ -1306,6 +1307,215 @@ int main(void) {
         net_transport_stop(n);
         net_transport_destroy(n);
         message_bus_destroy(bus_n);
+    }
+
+    /* ── R5: dedup 绑活跃 + destroy 等在途 connect 退出 ──── */
+    {
+        setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        MessageBus* bus_o = message_bus_create("net_test_o");
+        NetworkTransport* o =
+            net_transport_create("127.0.0.1", 17816, bus_o, nullptr);
+        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        CHECK(o != nullptr && net_transport_start(o) == 0, "start o");
+        int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(listen_fd >= 0, "o raw listen socket failed");
+        int reuse = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                   sizeof(reuse));
+        struct sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_port = htons(17817);
+        inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr);
+        CHECK(bind(listen_fd, (struct sockaddr*)&saddr,
+                   sizeof(saddr)) == 0 &&
+              listen(listen_fd, 4) == 0, "o raw listen failed");
+        CHECK(net_transport_connect(o, "127.0.0.1", 17817) == 0,
+              "o outbound connect failed");
+        int srv = accept(listen_fd, nullptr, nullptr);
+        CHECK(srv >= 0, "o raw accept failed");
+        /* 活跃窗内（600/6=100ms）重复 connect 去重报成功 */
+        NetTransportStats ost0{};
+        net_transport_get_stats(o, &ost0);
+        CHECK(net_transport_connect(o, "127.0.0.1", 17817) == 0,
+              "fresh dedup connect failed");
+        NetTransportStats ost1{};
+        net_transport_get_stats(o, &ost1);
+        CHECK(ost1.connects_deduped == ost0.connects_deduped + 1,
+              "fresh dedup not counted");
+        CHECK(net_transport_connection_count(o) == 1,
+              "fresh dedup created second connection");
+        /* 静默超过活跃窗：旧实现只查 active 假报成功，
+         * R5 关闭旧连接真实重连（服务端见第二条连接） */
+        usleep(300000);
+        CHECK(net_transport_connect(o, "127.0.0.1", 17817) == 0,
+              "stale dedup reconnect failed");
+        NetTransportStats ost2{};
+        net_transport_get_stats(o, &ost2);
+        CHECK(ost2.connects_deduped == ost1.connects_deduped,
+              "silent peer still deduped as success");
+        CHECK(ost2.connects == ost1.connects + 1,
+              "silent peer not actually reconnected");
+        struct pollfd pfd = { listen_fd, POLLIN, 0 };
+        CHECK(poll(&pfd, 1, 2000) > 0, "no second connection accepted");
+        int srv2 = accept(listen_fd, nullptr, nullptr);
+        CHECK(srv2 >= 0, "o raw accept 2 failed");
+        close(srv);
+        close(srv2);
+        close(listen_fd);
+        net_transport_stop(o);
+        net_transport_destroy(o);
+        message_bus_destroy(bus_o);
+    }
+    {
+        /* destroy 与在途 claim owner+waiter 并发：destroy
+         * 等全部调用方退出才释放，两调用方都报失败不崩 */
+        MessageBus* bus_p = message_bus_create("net_test_p");
+        NetworkTransport* p =
+            net_transport_create("127.0.0.1", 17818, bus_p, nullptr);
+        CHECK(p != nullptr && net_transport_start(p) == 0, "start p");
+        std::atomic<int> rc1{-99}, rc2{-99};
+        auto t0 = std::chrono::steady_clock::now();
+        std::thread th1([&] {
+            rc1 = net_transport_connect(p, "10.255.255.1", 17899);
+        });
+        std::thread th2([&] {
+            rc2 = net_transport_connect(p, "10.255.255.1", 17899);
+        });
+        usleep(300000);  /* 确保 owner+waiter 都已进入 */
+        net_transport_destroy(p);
+        th1.join();
+        th2.join();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(rc1.load() != 0 && rc2.load() != 0,
+              "destroy during connect false success");
+        CHECK(ms < 3500, "destroy during connect unbounded");
+        message_bus_destroy(bus_p);
+    }
+
+    /* ── R5: departed 回收 + 抖动退避记忆 ─────────────────── */
+    {
+        std::string local_ip;
+        struct ifaddrs* ifs = nullptr;
+        if (getifaddrs(&ifs) == 0) {
+            for (auto* ifa = ifs; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr ||
+                    ifa->ifa_addr->sa_family != AF_INET ||
+                    (ifa->ifa_flags & IFF_LOOPBACK))
+                    continue;
+                char buf[INET_ADDRSTRLEN] = {};
+                auto* sin = (struct sockaddr_in*)ifa->ifa_addr;
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf,
+                              sizeof(buf))) {
+                    local_ip = buf;
+                    break;
+                }
+            }
+            freeifaddrs(ifs);
+        }
+        if (!local_ip.empty()) {
+            int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(listen_fd >= 0, "r5 raw listen socket failed");
+            int reuse = 1;
+            setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                       sizeof(reuse));
+            struct sockaddr_in saddr{};
+            saddr.sin_family = AF_INET;
+            saddr.sin_port = htons(17821);
+            saddr.sin_addr.s_addr = INADDR_ANY;
+            CHECK(bind(listen_fd, (struct sockaddr*)&saddr,
+                       sizeof(saddr)) == 0 &&
+                  listen(listen_fd, 8) == 0, "r5 raw listen failed");
+            std::atomic<int> accepts{0};
+            std::atomic<bool> flap_mode{false};
+            std::atomic<bool> srv_stop{false};
+            std::atomic<int> held_srv{-1};
+            std::thread srv_thread([&] {
+                while (!srv_stop.load()) {
+                    struct pollfd pfd = { listen_fd, POLLIN, 0 };
+                    if (poll(&pfd, 1, 100) <= 0) continue;
+                    int c = accept(listen_fd, nullptr, nullptr);
+                    if (c < 0) continue;
+                    accepts++;
+                    if (flap_mode.load()) {
+                        close(c);  /* 连上即断 */
+                    } else {
+                        int old = held_srv.exchange(c);
+                        if (old >= 0) close(old);
+                    }
+                }
+            });
+
+            MessageBus* bus_q = message_bus_create("net_test_q");
+            DiscoveryManager* dm_q =
+                discovery_create("aaa_r5", CAP_SUBSCRIBER);
+            NetworkTransport* q =
+                net_transport_create("127.0.0.1", 17820, bus_q, dm_q);
+            CHECK(q != nullptr && net_transport_start(q) == 0,
+                  "start q");
+            BeaconOpts peer; peer.name = "zzz_r5peer";
+            peer.pid = 4303; peer.port = 17821;
+            struct sockaddr_in from_peer{};
+            from_peer.sin_family = AF_INET;
+            from_peer.sin_port = htons(5502);
+            inet_pton(AF_INET, local_ip.c_str(), &from_peer.sin_addr);
+            auto hello = build_beacon(peer);
+            discovery_handle_packet(dm_q, hello.data(), hello.size(),
+                                    &from_peer);
+            CHECK(wait_until(accepts, 1, 4000),
+                  "r5 auto-connect never accepted");
+            CHECK(net_transport_connection_count(q) == 1,
+                  "r5 auto peer not connected");
+            /* 真 GOODBYE 离开拓扑：对账回收 auto peer，
+             * 不再向 departed 节点保留连接/发送 */
+            BeaconOpts bye = peer; bye.type = 2;
+            auto bye_pkt = build_beacon(bye);
+            discovery_handle_packet(dm_q, bye_pkt.data(),
+                                    bye_pkt.size(), &from_peer);
+            bool departed_closed = false;
+            for (int i = 0; i < 400; i++) {
+                if (net_transport_connection_count(q) == 0) {
+                    departed_closed = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(departed_closed,
+                  "departed auto peer never reclaimed");
+            CHECK(wait_stats(q,
+                             &NetTransportStats::connects_departed_closed,
+                             1, 1000),
+                  "departed close not counted");
+            usleep(1500000);
+            CHECK(accepts.load() == 1,
+                  "reconnected to departed peer");
+            /* 抖动：复活后连上即断，退避记忆记账，
+             * 不形成无退避重连风暴 */
+            flap_mode = true;
+            discovery_handle_packet(dm_q, hello.data(), hello.size(),
+                                    &from_peer);
+            CHECK(wait_stats(q,
+                             &NetTransportStats::connects_flap_backoffs,
+                             2, 8000),
+                  "flap backoff memory never engaged");
+            int accepts_at_backoff = accepts.load();
+            usleep(1500000);
+            CHECK(accepts.load() <= accepts_at_backoff + 1,
+                  "flap reconnect storm despite backoff memory");
+            flap_mode = false;
+            net_transport_stop(q);
+            net_transport_destroy(q);
+            srv_stop = true;
+            srv_thread.join();
+            int held = held_srv.load();
+            if (held >= 0) close(held);
+            close(listen_fd);
+            discovery_destroy(dm_q);
+            message_bus_destroy(bus_q);
+        } else {
+            std::printf("[test] no non-loopback IPv4, "
+                        "departed/flap segment skipped\n");
+        }
     }
 
     std::printf("network transport boundary tests: PASS\n");

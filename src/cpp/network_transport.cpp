@@ -276,7 +276,10 @@ struct PeerConn {
     std::mutex             write_mutex; // protect concurrent writes
     std::vector<uint8_t>   rx_buffer;
     bool                   outbound = false;      /* 本端主动 connect */
+    bool                   auto_managed = false;  /* discovery 自动建连（R5 departed 回收面） */
     uint64_t               last_recv_ms = 0;      /* monotonic，最近收到字节 */
+    uint64_t               last_send_ms = 0;      /* monotonic，最近成功发送（R5 dedup 活跃） */
+    uint64_t               connected_since_ms = 0;
     uint64_t               partial_since_ms = 0;  /* 半帧起始，0=无半帧 */
 };
 
@@ -335,6 +338,12 @@ struct NetworkTransport {
         uint32_t    failures = 0;
         bool        queued = false;
         bool        inflight = false;
+        /* R5 抖动退避记忆：建连成功不删期望目标，保留
+         * failures 直到连接存活满健康窗；短命断开按失败
+         * 记账退避，防「连上即断」约 1Hz 重连风暴。 */
+        bool        connected = false;
+        uint64_t    connected_since_ms = 0;
+        bool        departed = false;  /* 已离开拓扑（在途完成时回收） */
     };
     std::deque<std::string> connect_queue;  /* auto_targets 的 key */
     std::unordered_map<std::string, AutoConnectTarget> auto_targets;
@@ -354,6 +363,14 @@ struct NetworkTransport {
     std::unordered_map<std::string, std::shared_ptr<ConnectClaim>>
         connect_claims;  /* 持 peers_mutex */
     std::condition_variable connect_claim_cv;  /* 配 peers_mutex */
+    /* R5 destroy 寿命：已进入 connect_impl 的调用方计数。
+     * stop/destroy 等其全部退出才返回/释放对象——旧实现
+     * 只等 claim 清空，等待者被唤醒后仍读 stats，destroy
+     * 可在其返回前 delete 本对象。契约：destroy 前须停止
+     * 新 API 调用进入，已进入者由 destroy 等待退出。 */
+    std::mutex              connect_api_mutex;
+    std::condition_variable connect_api_cv;
+    int                     connect_api_inflight = 0;  /* 持 connect_api_mutex */
     uint64_t                peer_idle_timeout_ms = NET_PEER_IDLE_TIMEOUT_MS;
 
     /* Background threads */
@@ -379,6 +396,8 @@ struct NetworkTransport {
         std::atomic<uint64_t> connects_queue_dropped{0};
         std::atomic<uint64_t> connects_failed{0};
         std::atomic<uint64_t> connects_dropped_not_running{0};
+        std::atomic<uint64_t> connects_departed_closed{0};
+        std::atomic<uint64_t> connects_flap_backoffs{0};
     };
     AtomicStats             stats;
 
@@ -431,6 +450,7 @@ static void bridge_outbound_cb(const Message* msg, void* user_data) {
             break;
         }
         if (sent == frame.size()) {
+            peer->last_send_ms = monotonic_ms();
             t->stats.bytes_sent += (uint64_t)sent;
             t->stats.msgs_sent++;
         }
@@ -746,12 +766,15 @@ static bool addr_class_blocked(uint32_t ip_host) {
  * - 周期对账扫描 discovery 拓扑（电平触发），同时剪除
  *   已离开拓扑的期望目标，防伪造目标无界堆积。 */
 static int connect_impl(NetworkTransport* t, const char* host,
-                        uint16_t port, uint64_t timeout_ms);
+                        uint16_t port, uint64_t timeout_ms,
+                        bool auto_managed);
 
 static constexpr size_t kConnectQueueMax = 128;
 static constexpr size_t kAutoTargetsMax = 128;
 static constexpr int    kConnectWorkers = 8;
 static constexpr uint64_t kReconcileIntervalMs = 1000;
+/* 连接存活满此窗才清 failures 退避记忆（R5）。 */
+static constexpr uint64_t kAutoHealthyMs = 10000;
 
 static std::string connect_key(const char* host, uint16_t port) {
     return std::string(host) + ":" + std::to_string(port);
@@ -772,7 +795,9 @@ static bool queue_auto_target_locked(NetworkTransport* t,
     auto it = t->auto_targets.find(key);
     if (it == t->auto_targets.end()) return false;
     auto& target = it->second;
-    if (target.queued || target.inflight) return false;
+    if (target.queued || target.inflight || target.connected ||
+        target.departed)
+        return false;
     if (target.next_attempt_ms > monotonic_ms()) return false;
     if (t->connect_queue.size() >= kConnectQueueMax) {
         if (count_drop) {
@@ -814,9 +839,12 @@ static void enqueue_connect(NetworkTransport* t, const char* host,
             target.host = host;
             target.port = port;
             target.next_attempt_ms = 0;
-        } else if (it->second.queued || it->second.inflight) {
+        } else if (it->second.queued || it->second.inflight ||
+                   it->second.connected) {
             t->stats.connects_deduped++;
             return;
+        } else {
+            it->second.departed = false;  /* 重新 joined 复活 */
         }
         queued = queue_auto_target_locked(t, key, true);
     }
@@ -900,14 +928,15 @@ static void reconcile_auto_connect(NetworkTransport* t) {
     }
     delete g;
 
-    /* 已连接目标不占期望表；先在 peers 锁下查（不与 queue
-     * 锁嵌套，避免锁序环），竞态由 connect claim 兜底。 */
-    for (auto it = desired.begin(); it != desired.end();) {
-        if (has_active_outbound(t, it->second.first, it->second.second))
-            it = desired.erase(it);
-        else
-            ++it;
-    }
+    /* 先在 peers 锁下查已连接（不与 queue 锁嵌套，避免
+     * 锁序环），竞态由 connect claim 兜底。期望集身份
+     * = host:port（R5 明说）：同址同端口被另一节点接管
+     * 视为同一目标，无认证下身份不可证，与 discovery
+     * 的 name+pid+IP+port 绑定口径不同。 */
+    std::unordered_map<std::string, bool> has_peer;
+    for (const auto& kv : desired)
+        has_peer[kv.first] =
+            has_active_outbound(t, kv.second.first, kv.second.second);
 
     bool queued_any = false;
     {
@@ -915,10 +944,18 @@ static void reconcile_auto_connect(NetworkTransport* t) {
         if (t->connect_worker_stop ||
             t->lifecycle.load() != NetworkTransport::Lifecycle::kRunning)
             return;
-        /* 剪除离开拓扑的期望目标（在途的等其完成自理）。 */
+        uint64_t now = monotonic_ms();
+        /* 剪除离开拓扑的期望目标（在途的标记 departed，
+         * 完成时回收其连接，R5）；已连接目标同样剪除，
+         * 其 peer 在下方 departed 回收面关闭。 */
         for (auto it = t->auto_targets.begin();
              it != t->auto_targets.end();) {
-            if (!it->second.inflight && !desired.count(it->first)) {
+            if (!desired.count(it->first)) {
+                if (it->second.inflight) {
+                    it->second.departed = true;
+                    ++it;
+                    continue;
+                }
                 if (it->second.queued) {
                     auto& q = t->connect_queue;
                     q.erase(std::remove(q.begin(), q.end(), it->first),
@@ -926,11 +963,27 @@ static void reconcile_auto_connect(NetworkTransport* t) {
                 }
                 it = t->auto_targets.erase(it);
             } else {
+                it->second.departed = false;
                 ++it;
             }
         }
         for (const auto& kv : desired) {
             auto it = t->auto_targets.find(kv.first);
+            if (has_peer[kv.first]) {
+                /* 已连接不占队列；期望目标保留退避记忆，
+                 * 存活满健康窗清 failures。手动连接的 peer
+                 * 不建期望目标（手动 pin 不被对账回收）。 */
+                if (it != t->auto_targets.end()) {
+                    if (!it->second.connected) {
+                        it->second.connected = true;
+                        it->second.connected_since_ms = now;
+                    } else if (now - it->second.connected_since_ms >=
+                               kAutoHealthyMs) {
+                        it->second.failures = 0;
+                    }
+                }
+                continue;
+            }
             if (it == t->auto_targets.end()) {
                 if (t->auto_targets.size() >= kAutoTargetsMax) {
                     t->stats.connects_queue_dropped++;
@@ -940,8 +993,50 @@ static void reconcile_auto_connect(NetworkTransport* t) {
                 target.host = kv.second.first;
                 target.port = kv.second.second;
                 target.next_attempt_ms = 0;
+                it = t->auto_targets.find(kv.first);
+            } else if (it->second.connected) {
+                /* 连接已断开：短命断开按失败记账退避
+                 * （抖动记忆，R5），存活满健康窗则立即
+                 * 重连。旧实现成功即删目标，连上即断的
+                 * 对端造成约 1Hz 无限重连。 */
+                uint64_t uptime =
+                    now - it->second.connected_since_ms;
+                it->second.connected = false;
+                if (uptime >= kAutoHealthyMs) {
+                    it->second.failures = 0;
+                    it->second.next_attempt_ms = 0;
+                } else {
+                    it->second.failures++;
+                    it->second.next_attempt_ms =
+                        now + reconnect_backoff_ms(it->second.failures);
+                    t->stats.connects_flap_backoffs++;
+                    printf("[net_transport] auto-connect %s flapped "
+                           "after %llums, backoff to %llums\n",
+                           kv.first.c_str(),
+                           (unsigned long long)uptime,
+                           (unsigned long long)reconnect_backoff_ms(
+                               it->second.failures));
+                }
             }
             queued_any |= queue_auto_target_locked(t, kv.first, false);
+        }
+    }
+
+    /* departed 回收（R5）：已离开拓扑的自动建连 peer
+     * 关闭，桥接不再向 departed 节点发送。只关
+     * auto_managed peer，手动 connect 的连接不受对账
+     * 影响（手动 pin）。在途建连完成时另行回收。 */
+    {
+        std::lock_guard<std::mutex> lock(t->peers_mutex);
+        for (auto* peer : t->peers) {
+            if (peer->active && peer->outbound && peer->auto_managed &&
+                !desired.count(connect_key(peer->host.c_str(),
+                                           peer->port))) {
+                printf("[net_transport] closing departed auto peer "
+                       "%s:%u\n", peer->host.c_str(), peer->port);
+                t->stats.connects_departed_closed++;
+                close_peer(t, peer);
+            }
         }
     }
     if (queued_any) t->connect_queue_cv.notify_all();
@@ -973,10 +1068,15 @@ static void connect_worker_fn(NetworkTransport* t) {
                         t->connect_queue.pop_front();
                         auto it = t->auto_targets.find(key);
                         if (it != t->auto_targets.end()) {
-                            it->second.queued = false;
-                            it->second.inflight = true;
-                            host = it->second.host;
-                            port = it->second.port;
+                            if (it->second.departed) {
+                                /* 出队前已离开拓扑：不建连。 */
+                                t->auto_targets.erase(it);
+                            } else {
+                                it->second.queued = false;
+                                it->second.inflight = true;
+                                host = it->second.host;
+                                port = it->second.port;
+                            }
                         }
                         break;
                     }
@@ -1000,21 +1100,42 @@ static void connect_worker_fn(NetworkTransport* t) {
         if (host.empty()) continue;  /* 目标已被剪除 */
         /* 自动建连短超时：黑洞洪水不长期占 worker，
          * 失败靠退避重试；手动 connect 仍 2s。 */
-        int rc = connect_impl(t, host.c_str(), port, 500);
+        int rc = connect_impl(t, host.c_str(), port, 500, true);
+        bool close_departed = false;
         {
             std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
             auto it = t->auto_targets.find(key);
             if (it != t->auto_targets.end()) {
                 it->second.inflight = false;
-                if (rc == 0) {
-                    /* 已连上：清除期望；日后断开由对账重发现。 */
+                if (rc == 0 && it->second.departed) {
+                    /* 在途期间离开拓扑：刚连上即回收（R5），
+                     * 不留 departed peer 长期发送。 */
+                    close_departed = true;
                     t->auto_targets.erase(it);
+                } else if (rc == 0) {
+                    /* 已连上：保留期望目标与 failures 退避
+                     * 记忆（R5），存活满健康窗由对账清零；
+                     * 短命断开由对账按失败记账。 */
+                    it->second.connected = true;
+                    it->second.connected_since_ms = monotonic_ms();
                 } else if (t->lifecycle.load() ==
                            NetworkTransport::Lifecycle::kRunning) {
+                    it->second.connected = false;
                     it->second.failures++;
                     it->second.next_attempt_ms =
                         monotonic_ms() +
                         reconnect_backoff_ms(it->second.failures);
+                }
+            }
+        }
+        if (close_departed) {
+            std::lock_guard<std::mutex> lock(t->peers_mutex);
+            for (auto* peer : t->peers) {
+                if (peer->active && peer->outbound &&
+                    peer->auto_managed && peer->host == host &&
+                    peer->port == port) {
+                    t->stats.connects_departed_closed++;
+                    close_peer(t, peer);
                 }
             }
         }
@@ -1045,8 +1166,26 @@ static void discovery_cb(const TopologyGraph* graph, const NodeInfo* node,
 
 
 static int connect_impl(NetworkTransport* t, const char* host,
-                        uint16_t port, uint64_t timeout_ms) {
+                        uint16_t port, uint64_t timeout_ms,
+                        bool auto_managed) {
     if (!t || !host || port == 0) return -1;
+    /* R5 destroy 寿命：登记在途调用方，stop/destroy 等
+     * 全部退出才释放对象（等待者唤醒后读 stats 的窗口
+     * 一并覆盖）。 */
+    struct ApiGuard {
+        NetworkTransport* t;
+        explicit ApiGuard(NetworkTransport* t_) : t(t_) {
+            std::lock_guard<std::mutex> lock(t->connect_api_mutex);
+            t->connect_api_inflight++;
+        }
+        ~ApiGuard() {
+            {
+                std::lock_guard<std::mutex> lock(t->connect_api_mutex);
+                t->connect_api_inflight--;
+            }
+            t->connect_api_cv.notify_all();
+        }
+    } api_guard(t);
 
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
@@ -1069,13 +1208,39 @@ static int connect_impl(NetworkTransport* t, const char* host,
     std::shared_ptr<NetworkTransport::ConnectClaim> claim;
     {
         std::unique_lock<std::mutex> lock(t->peers_mutex);
-        /* 已有活跃出站连接：连接真实存在，报成功。入站
-         * peer（对方连入的临时端口）不算已连接目标。 */
+        /* 已有活跃出站连接且近期有收发活动：报成功。
+         * 入站 peer（对方连入的临时端口）不算已连接目标。
+         * dedup 绑活跃（R5）：静默死亡 peer（分区/对端
+         * 猝死无 RST）只查 active 会假报成功直到 keepalive
+         * 判死（约 60s）；无活动超过活跃窗（空闲超时的
+         * 1/6，默认 10s）则关闭旧连接真实重连，成败据实
+         * 返回。代价明说：手动 connect 是再验证请求，
+         * 健康但长期空闲的连接会被回收重建；自动对账
+         * 不走此路（has_active_outbound 不 churn 空闲
+         * 连接，静默死亡由 keepalive 判死后对账重连）。 */
+        uint64_t now_ms = monotonic_ms();
+        uint64_t fresh_window = t->peer_idle_timeout_ms / 6;
+        if (fresh_window == 0) fresh_window = 1;
         for (auto* peer : t->peers) {
             if (peer->active && peer->outbound &&
                 peer->host == host && peer->port == port) {
-                t->stats.connects_deduped++;
-                return 0;
+                uint64_t activity = std::max(
+                    peer->connected_since_ms,
+                    std::max(peer->last_recv_ms, peer->last_send_ms));
+                if (now_ms - activity <= fresh_window) {
+                    /* 手动 connect 成功 pin 住连接：之后
+                     * departed 对账不回收（手动意图优先）。 */
+                    if (!auto_managed) peer->auto_managed = false;
+                    t->stats.connects_deduped++;
+                    return 0;
+                }
+                printf("[net_transport] outbound peer %s:%u silent "
+                       "%llums > dedup window %llums, reconnecting\n",
+                       host, port,
+                       (unsigned long long)(now_ms - activity),
+                       (unsigned long long)fresh_window);
+                close_peer(t, peer);
+                break;
             }
         }
         auto it = t->connect_claims.find(claim_key);
@@ -1174,7 +1339,9 @@ static int connect_impl(NetworkTransport* t, const char* host,
      * 半帧停滞双向回收（R4）。last_recv 初始化使口径
      * 从建连时刻起算。 */
     peer->outbound = true;
-    peer->last_recv_ms = monotonic_ms();
+    peer->auto_managed = auto_managed;
+    peer->connected_since_ms = monotonic_ms();
+    peer->last_recv_ms = peer->connected_since_ms;
     peer->rx_buffer.reserve(kRxChunk);
 
     {
@@ -1249,6 +1416,17 @@ static void stop_transport_locked(
             return t->connect_claims.empty();
         });
         for (auto* peer : t->peers) close_peer(t, peer);
+    }
+    /* R5：等已进入 connect_impl 的调用方全部退出——
+     * claim 清空只保证 owner 收尾，等待者被唤醒后还要
+     * 读 stats 返回，destroy 在此之前 delete 是 UAF。
+     * 在途 connect 已被 lifecycle 中止（poll 分片），
+     * 等待有界。 */
+    {
+        std::unique_lock<std::mutex> lock(t->connect_api_mutex);
+        t->connect_api_cv.wait(lock, [t] {
+            return t->connect_api_inflight == 0;
+        });
     }
 }
 
@@ -1522,7 +1700,7 @@ int net_transport_disallow_inbound_subscription(NetworkTransport* t, const char*
 }
 
 int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) {
-    return connect_impl(t, host, port, NET_CONNECT_TIMEOUT_MS);
+    return connect_impl(t, host, port, NET_CONNECT_TIMEOUT_MS, false);
 }
 
 int net_transport_disconnect(NetworkTransport* t, const char* host, uint16_t port) {
@@ -1567,6 +1745,10 @@ void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats) {
     stats->connects_failed = t->stats.connects_failed.load();
     stats->connects_dropped_not_running =
         t->stats.connects_dropped_not_running.load();
+    stats->connects_departed_closed =
+        t->stats.connects_departed_closed.load();
+    stats->connects_flap_backoffs =
+        t->stats.connects_flap_backoffs.load();
 }
 
 } /* extern "C" */
