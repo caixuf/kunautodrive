@@ -113,6 +113,39 @@ def _get(port: int, path: str, timeout: float = 15.0) -> tuple[int, bytes]:
     return (int(declared) if declared is not None else -1), body
 
 
+def _raw_request(port: int, req: bytes) -> tuple[int, bytes]:
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(req)
+        declared, body = _read_response(sock, timeout=10.0)
+    return declared, body
+
+
+def _get_status(port: int, path: str) -> tuple[int, dict]:
+    """返回 (HTTP 状态码, JSON body)；503 不抛异常。"""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     f"Connection: close\r\n\r\n".encode())
+        sock.settimeout(10.0)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            piece = sock.recv(4096)
+            if not piece:
+                break
+            buf += piece
+        header, _, body = buf.partition(b"\r\n\r\n")
+        status = int(header.split(b" ", 2)[1])
+        declared = -1
+        for line in header.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                declared = int(line.split(b":", 1)[1])
+        while declared >= 0 and len(body) < declared:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            body += piece
+    return status, json.loads(body)
+
+
 def _get_big_while_stalled(port: int, path: str) -> tuple[int, int, float]:
     """停读若干秒再收完整响应 —— 逼出服务端的 partial write。
 
@@ -211,7 +244,7 @@ def _check_large_snapshot_no_truncation(port: int, topo_file: Path, failures: li
     """大于 128KB 的实时快照经文件桥接注入后，/api/topology、/api/topics 与 /api/stream 均不得截断。"""
     large_payload = {
         "self": "flow_launcher",
-        "timestamp": 1794711500.0,
+        "timestamp": time.time(),  # 生产者时刻，旧时间戳会被拒收
         "nodes": [],
         "metrics": {
             "scene": {
@@ -375,6 +408,31 @@ def main() -> int:
                 print(f"FAIL: flowmond 起不来（{log}）")
                 return 1
 
+            # 0.5) 健康面：pipeline 未发数据时 liveness ok 但
+            # readiness 必须 not_ready，status 不无条件 ok；
+            # /api/health/ready 回 503。跨站 Origin 控制 POST 403。
+            code, health = _get_status(port, "/api/health")
+            if code != 200 or health.get("liveness") != "ok":
+                failures.append(f"/api/health liveness 异常: {code} {health}")
+            if health.get("readiness") != "not_ready" or health.get("status") == "ok":
+                failures.append(
+                    f"/api/health 无 pipeline 数据却报 ready/ok: {health}")
+            if "rejected_payloads" not in health:
+                failures.append("/api/health 未暴露 rejected_payloads 计数")
+            code, _ = _get_status(port, "/api/health/ready")
+            if code != 503:
+                failures.append(f"/api/health/ready 未 ready 应 503，实得 {code}")
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+                sock.sendall(
+                    b"POST /api/sim/run HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Origin: https://evil.example\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 2\r\nConnection: close\r\n\r\n{}")
+                sock.settimeout(10.0)
+                resp = sock.recv(4096)
+            if b" 403 " not in resp.split(b"\r\n", 1)[0]:
+                failures.append(f"跨站 Origin 控制 POST 未被 403: {resp[:80]!r}")
+
             # 1) 报告现象的那个端点 + 同类端点：长度自洽 + 合法 JSON + 不得替毒负载背书
             for path in ("/api/topology", "/api/topics"):
                 declared, body = _get(port, path)
@@ -414,6 +472,14 @@ def main() -> int:
 
             # 5) >128KB 大快照经文件桥接注入：/api/topology、/api/topics、/api/stream 不截断
             _check_large_snapshot_no_truncation(port, topo_file, failures)
+
+            # 6) 新鲜快照注入后 readiness 翻转为 ready
+            code, health = _get_status(port, "/api/health")
+            if health.get("readiness") != "ready" or health.get("status") != "ok":
+                failures.append(f"新鲜快照后 /api/health 未 ready: {health}")
+            code, _ = _get_status(port, "/api/health/ready")
+            if code != 200:
+                failures.append(f"/api/health/ready ready 后应 200，实得 {code}")
         finally:
             proc.terminate()
             try:

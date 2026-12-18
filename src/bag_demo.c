@@ -115,7 +115,8 @@ static void on_replay_state(const Message* msg, void* user_data) {
     /* Build dashboard JSON using cJSON */
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "self", "replay");
-    cJSON_AddNumberToObject(root, "timestamp", 0);
+    cJSON_AddNumberToObject(root, "timestamp",
+        (double)clock_now_realtime_us() / 1000000.0);  /* 生产者时刻，monitor 校验新鲜度 */
     cJSON_AddItemToObject(root, "nodes", cJSON_CreateArray());
 
     /* Metrics */

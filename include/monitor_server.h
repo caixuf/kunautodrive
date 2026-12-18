@@ -4,12 +4,14 @@
 #include "message_bus.h"
 #include "discovery.h"
 #include "stats_bridge.h"
+#include "monitor_freshness.h"
 #include <stdbool.h>
 #include <stdint.h>
 
 /** Seconds without IPC data before the reconnect thread tears down and
- *  re-opens the channel (pipeline restart creates new shm/sem). */
-#define IPC_RECONNECT_STALE_SEC 5
+ *  re-opens the channel (pipeline restart creates new shm/sem).
+ *  单源定义见 monitor_freshness.h，此处保留旧名兼容 flowmond。 */
+#define IPC_RECONNECT_STALE_SEC MONITOR_IPC_RECONNECT_STALE_SEC
 
 #ifdef __cplusplus
 extern "C" {
@@ -72,6 +74,34 @@ double monitor_server_stats_age_sec(MonitorServer* ms);
  */
 void monitor_server_set_ipc_health(MonitorServer* ms, uint64_t drop_count,
                                    uint64_t reconnect_count, bool degraded);
+
+/** ⑦ 新鲜度计数快照：拒收必须可观测，不许只进 stderr。
+ *  dashboard 拒收按原因分账（非 JSON / schema / 生产者过旧或
+ *  未来偏斜 / 乱序回放），remote stats 拒收与过期单独计数。 */
+typedef struct {
+    uint64_t dashboard_accepted;
+    uint64_t dashboard_rejected_non_json;
+    uint64_t dashboard_rejected_schema;
+    uint64_t dashboard_rejected_stale_producer;
+    uint64_t dashboard_rejected_out_of_order;
+    uint64_t remote_accepted;
+    uint64_t remote_rejected;
+    uint64_t remote_expired;
+    uint64_t remote_topic_count_clamped;
+} MonitorFreshnessStats;
+
+void monitor_server_get_freshness_stats(MonitorServer* ms,
+                                        MonitorFreshnessStats* out);
+
+/**
+ * Readiness 判定（与 liveness 分开）：dashboard 快照生产时刻
+ * 年龄 <= MONITOR_DASHBOARD_STALE_SEC 才 ready。pipeline 停
+ * 发后翻转为 not ready；进程本身活着不等于 ready。
+ * @param dashboard_age_sec 可空，写出当前 dashboard 年龄
+ *                           （从未收到写大值）
+ * @return true=ready
+ */
+bool monitor_server_is_ready(MonitorServer* ms, double* dashboard_age_sec);
 
 #ifdef __cplusplus
 }

@@ -181,7 +181,7 @@ static void* dashboard_file_watcher_fn(void* arg) {
     while (g_running) {
         /* IPC 正常时低频巡检，断开后恢复 5Hz */
         double age = monitor_server_dashboard_age_sec(ms);
-        bool ipc_alive = (age >= 0.0 && age < 2.0);
+        bool ipc_alive = (age >= 0.0 && age < (double)MONITOR_FILE_BRIDGE_IPC_ALIVE_SEC);
         int sleep_us = ipc_alive ? 1000000 : 200000;  /* 1Hz vs 5Hz */
 
         struct stat st;

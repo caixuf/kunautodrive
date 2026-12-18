@@ -15,6 +15,7 @@
  *   monitor_server_stop(ms);
  */
 
+#include "monitor_server.h"
 #include "message_bus.h"
 #include "discovery.h"
 #include "serializer.h"
@@ -25,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -43,6 +45,9 @@ static pid_t g_route_demo_pid = 0;
 #include <stdint.h>
 
 #include "health.h"
+#include "monitor_freshness.h"
+#include "dashboard_bridge.h"
+#include <math.h>
 #include "auto_tuner.h"
 #include "clock_service.h"
 #include <cjson/cJSON.h>
@@ -53,16 +58,19 @@ static pid_t g_route_demo_pid = 0;
 #define MONITOR_MAX_CLIENTS       64
 #define MONITOR_FALLBACK_INIT_CAP 16384   /* 兜底无缓存 JSON 的初始堆容量，按需倍增 */
 #define MONITOR_MAX_REMOTE_SRCS   8
-#define DASHBOARD_CACHE_STALE_SEC 15  /* tolerate short IPC jitter before marking stale */
-#define DASHBOARD_CACHE_DROP_SEC  300 /* keep last snapshot longer to avoid topology flicker */
+/* 新鲜度阈值单源：include/monitor_freshness.h（与 ③ 判死权威对账在该表）。
+ * dashboard/remote stale 可经 env 覆盖（钳制范围见 monitor_server_create），
+ * 默认值即表内常量。 */
 
 /* ── Remote source entry (stats from another process via IPC) */
 typedef struct {
     char        source_name[64];
     StatsPacket pkt;
     bool        valid;
+    uint64_t    received_us;  /**< monotonic 有效锚点：接收时刻减生产者年龄，
+                               *  死源过期按此算，不按最后一次被读的时刻 */ 
 } RemoteSource;
-typedef struct {
+struct MonitorServer {
     MessageBus*       bus;
     DiscoveryManager* discovery;
     int               port;
@@ -78,9 +86,11 @@ typedef struct {
     /* Cached full dashboard JSON from monitor_node via IPC */
     char*             cached_json;
     size_t            cached_json_len;
-    uint64_t          cached_json_time_us;
+    uint64_t          cached_json_time_us;  /**< monotonic 有效锚点 = 接收时刻
+                                             *  减生产者年龄，age 按生产时刻算 */
     uint64_t          cached_json_version;  /**< bumped on every fresh dashboard payload */
-    uint64_t          rejected_payloads;    /**< 非 JSON 负载被拒次数（陈旧 SHM 探测） */
+    char              last_dashboard_self[64]; /**< 上一帧生产者 self（乱序判定，cached_mutex） */
+    double            last_producer_ts;        /**< 上一帧生产者 timestamp 秒（cached_mutex） */
     pthread_mutex_t   cached_mutex;
     pthread_cond_t    cached_cond;           /**< signaled when cached_json_version changes */
     /* Count of in-flight per-connection handler threads (e.g. SSE streams).
@@ -96,8 +106,52 @@ typedef struct {
     uint64_t          ipc_drop_count;
     uint64_t          ipc_reconnect_count;
     bool              ipc_degraded;
+    MonitorFreshnessStats fresh_stats;  /**< 拒收/过期计数（freshness_mutex） */
+    double            dashboard_stale_sec;  /**< 默认 MONITOR_DASHBOARD_STALE_SEC */
+    double            remote_stale_sec;     /**< 默认 MONITOR_REMOTE_STATS_STALE_SEC */
+    char              control_token[128];   /**< FLOWMOND_CONTROL_TOKEN，空=未设 */
+    bool              bind_is_loopback;     /**< 默认防线：只绑 loopback */
     pthread_mutex_t   freshness_mutex;
-} MonitorServer;
+};
+
+/* ── 新鲜度/控制面小工具 ─────────────────────────────────── */
+
+/* env 秒数覆盖，钳制防把新鲜度调没：非法/越界回默认值。 */
+static double env_sec_clamped(const char* name, double def, double lo, double hi) {
+    const char* v = getenv(name);
+    if (!v || !v[0]) return def;
+    char* end = NULL;
+    double d = strtod(v, &end);
+    if (end == v || !isfinite(d) || d < lo || d > hi) return def;
+    return d;
+}
+
+static bool addr_is_loopback(const char* a) {
+    return a && (strcmp(a, "127.0.0.1") == 0 || strcmp(a, "::1") == 0 ||
+                 strcmp(a, "localhost") == 0 ||
+                 strncmp(a, "127.", 4) == 0);
+}
+
+/* 计数自增（freshness_mutex 域）。锁序约定：cached/remote -> freshness，
+ * 本函数只拿 freshness，调用方不得已持 freshness 时再拿 cached/remote。 */
+static void fresh_bump(MonitorServer* ms, uint64_t* field) {
+    pthread_mutex_lock(&ms->freshness_mutex);
+    (*field)++;
+    pthread_mutex_unlock(&ms->freshness_mutex);
+}
+
+static MonitorFreshnessStats fresh_snapshot(MonitorServer* ms) {
+    pthread_mutex_lock(&ms->freshness_mutex);
+    MonitorFreshnessStats st = ms->fresh_stats;
+    pthread_mutex_unlock(&ms->freshness_mutex);
+    return st;
+}
+
+static uint64_t rejected_total(const MonitorFreshnessStats* st) {
+    return st->dashboard_rejected_non_json + st->dashboard_rejected_schema +
+           st->dashboard_rejected_stale_producer +
+           st->dashboard_rejected_out_of_order + st->remote_rejected;
+}
 
 /* ── File read helper ────────────────────────────────────── */
 
@@ -181,7 +235,7 @@ static size_t build_cached_dashboard_json_dyn(MonitorServer* ms, char** buf, siz
         uint64_t age_us = (now_us > ms->cached_json_time_us)
                           ? now_us - ms->cached_json_time_us : 0;
         double age_sec = (double)age_us / 1000000.0;
-        bool stale = (age_sec > (double)DASHBOARD_CACHE_STALE_SEC);
+        bool stale = (age_sec > ms->dashboard_stale_sec);
 
         /* Only drop the cache entirely once it is *very* old (pipeline truly
          * stopped). A brief IPC hiccup (a few late dashboard packets) used to
@@ -191,7 +245,7 @@ static size_t build_cached_dashboard_json_dyn(MonitorServer* ms, char** buf, siz
          * "flicker" in multi-process mode. Instead we keep serving the last
          * known-good frame, flagged stale, so the topology stays stable and the
          * front-end shows a "● stale" badge rather than blanking out. */
-        if (age_sec <= (double)DASHBOARD_CACHE_DROP_SEC) {
+        if (age_sec <= (double)MONITOR_DASHBOARD_DROP_SEC) {
             const char* start = ms->cached_json;
             const char* end = ms->cached_json + ms->cached_json_len;
             while (start < end &&
@@ -205,15 +259,17 @@ static size_t build_cached_dashboard_json_dyn(MonitorServer* ms, char** buf, siz
                 uint64_t ipc_drops = ms->ipc_drop_count;
                 uint64_t ipc_reconnects = ms->ipc_reconnect_count;
                 bool ipc_degraded = ms->ipc_degraded;
+                MonitorFreshnessStats fst = ms->fresh_stats;
                 pthread_mutex_unlock(&ms->freshness_mutex);
-                char prefix[224];
+                char prefix[320];
                 int plen = snprintf(prefix, sizeof(prefix),
                     "{\"source\":\"%s\",\"stale\":%s,\"age_sec\":%.1f,"
                     "\"ipc_drop_count\":%lu,\"ipc_reconnects\":%lu,"
-                    "\"ipc_degraded\":%s,",
+                    "\"ipc_degraded\":%s,\"rejected_payloads\":%lu,",
                     src, stale ? "true" : "false", age_sec,
                     (unsigned long)ipc_drops, (unsigned long)ipc_reconnects,
-                    ipc_degraded ? "true" : "false");
+                    ipc_degraded ? "true" : "false",
+                    (unsigned long)rejected_total(&fst));
                 const char* body = start + 1;
                 size_t body_len = (size_t)(end - body);
                 if (plen > 0 && (size_t)plen < sizeof(prefix)) {
@@ -290,13 +346,16 @@ static size_t build_sse_json_dyn(MonitorServer* ms, char** buf, size_t* cap) {
     uint64_t ipc_drops = ms->ipc_drop_count;
     uint64_t ipc_reconnects = ms->ipc_reconnect_count;
     bool ipc_degraded = ms->ipc_degraded;
+    MonitorFreshnessStats fst = ms->fresh_stats;
     pthread_mutex_unlock(&ms->freshness_mutex);
     if (!appendf_dyn(buf, cap, &off,
             "{\"self\":\"flowmond\",\"source\":\"local-fallback\","
             "\"stale\":true,\"ipc_drop_count\":%lu,"
-            "\"ipc_reconnects\":%lu,\"ipc_degraded\":%s,",
+            "\"ipc_reconnects\":%lu,\"ipc_degraded\":%s,"
+            "\"rejected_payloads\":%lu,",
             (unsigned long)ipc_drops, (unsigned long)ipc_reconnects,
-            ipc_degraded ? "true" : "false")) return 0;
+            ipc_degraded ? "true" : "false",
+            (unsigned long)rejected_total(&fst))) return 0;
 
     /* Nodes + endpoints from discovery topology */
     TopologyGraph topo;
@@ -397,12 +456,24 @@ static size_t build_sse_json_dyn(MonitorServer* ms, char** buf, size_t* cap) {
         total++;
     }
 
-    /* Remote topic stats (from other processes via IPC bridge) */
+    /* Remote topic stats (from other processes via IPC bridge)。
+     * 死源过期：超过 remote_stale_sec 无新包的源不再展示并计
+     * remote_expired（只计一次，valid 清除后不再重复）。 */
     pthread_mutex_lock(&ms->remote_mutex);
+    uint64_t remote_now_us = clock_now_monotonic_wall_us();
     for (int r = 0; r < ms->remote_count; r++) {
-        const RemoteSource* src = &ms->remote[r];
+        RemoteSource* src = &ms->remote[r];
         if (!src->valid) continue;
-        for (uint32_t i = 0; i < src->pkt.topic_count; i++) {
+        double src_age = remote_now_us > src->received_us
+            ? (double)(remote_now_us - src->received_us) / 1000000.0 : 0.0;
+        if (src_age > ms->remote_stale_sec) {
+            src->valid = false;
+            fresh_bump(ms, &ms->fresh_stats.remote_expired);
+            continue;
+        }
+        uint32_t n_topics = src->pkt.topic_count;
+        if (n_topics > STATS_BRIDGE_MAX_TOPICS) n_topics = STATS_BRIDGE_MAX_TOPICS;
+        for (uint32_t i = 0; i < n_topics; i++) {
             const RemoteTopicStat* t = &src->pkt.topics[i];
             uint64_t lat = t->deliver_count > 0
                 ? t->total_latency_us / t->deliver_count : 0;
@@ -460,7 +531,6 @@ static void send_response(int fd, const char* status, const char* content_type,
     int hl = snprintf(header, sizeof(header),
         "HTTP/1.1 %s\r\n"
         "Content-Type: %s\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
         "Cache-Control: no-cache\r\n"
         "Content-Length: %d\r\n"
         "Connection: close\r\n"
@@ -569,7 +639,6 @@ static void send_response_full_bytes(int fd, const char* status, const char* con
     int hl = snprintf(header, sizeof(header),
         "HTTP/1.1 %s\r\n"
         "Content-Type: %s\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
         "Cache-Control: %s\r\n"
         "%s"
         "Content-Length: %d\r\n"
@@ -670,7 +739,6 @@ static void handle_sse(int fd, MonitorServer* ms) {
     const char* sse_header =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
         "Cache-Control: no-cache\r\n"
         "Connection: keep-alive\r\n"
         "\r\n";
@@ -980,6 +1048,124 @@ static void exec_incident_trace(int fd, const char* topology_file, MonitorServer
 
 /* ── 处理单个连接 ────────────────────────────────────────── */
 
+
+/* ── 控制面防线（CORS/CSRF/token）────────────────────────────
+ * 默认防线是 bind loopback（monitor_server_create），但浏览器
+ * 跨站简单 POST 打 localhost 不受 CORS 预检拦截，任意网页都
+ * 能触发 sim/run、game/control 等控制面。故：
+ *   1. 响应不再发 Access-Control-Allow-Origin: *（前端同源
+ *       served by flowmond，跨源读不需要也不该给）；
+ *   2. POST 带 Origin 且非 loopback 源 → 403；Sec-Fetch-Site:
+ *      cross-site → 403（同源/无头工具不受影响）；
+ *   3. 设了 FLOWMOND_CONTROL_TOKEN 时控制 POST 必须带
+ *      X-Flowmond-Token 头（常时比较）；
+ *   4. bind 非 loopback 且未设 token → 控制 POST 一律 403，
+ *      不许 env 改 0.0.0.0 后裸奔。只读 POST（map 查询）与
+ *      GET 不受 token 约束，但仍受 Origin 校验。 */
+
+static bool header_value(const char* req, const char* name,
+                         char* out, size_t out_sz) {
+    size_t nlen = strlen(name);
+    const char* p = req;
+    while ((p = strstr(p, "\r\n")) != NULL) {
+        p += 2;
+        if (p[0] == '\r' || p[0] == '\0') break;  /* 头结束 */
+        if (strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') {
+            const char* v = p + nlen + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            const char* e = strstr(v, "\r\n");
+            size_t len = e ? (size_t)(e - v) : strlen(v);
+            if (len >= out_sz) len = out_sz - 1;
+            memcpy(out, v, len);
+            out[len] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Origin 是否 loopback 源：http(s)://127.x|localhost|[::1][:port] */
+static bool origin_is_loopback(const char* origin) {
+    const char* host = strstr(origin, "://");
+    if (!host) return false;
+    host += 3;
+    if (strncmp(host, "127.", 4) == 0) {
+        /* 127. 后必须是纯数字点分且以 : / 或结尾终止，
+         * 防 127.evil.com 这类域名冒充 loopback。 */
+        const char* q = host + 4;
+        while ((*q >= '0' && *q <= '9') || *q == '.') q++;
+        return *q == '\0' || *q == ':' || *q == '/';
+    }
+    if (strncmp(host, "localhost", 9) == 0 &&
+        (host[9] == '\0' || host[9] == ':' || host[9] == '/')) return true;
+    if (strncmp(host, "[::1]", 5) == 0) return true;
+    return false;
+}
+
+static bool const_time_eq(const char* a, const char* b) {
+    size_t la = strlen(a), lb = strlen(b);
+    unsigned diff = (unsigned)(la ^ lb);
+    size_t n = la > lb ? la : lb;
+    for (size_t i = 0; i < n; i++) {
+        unsigned ca = i < la ? (unsigned char)a[i] : 0;
+        unsigned cb = i < lb ? (unsigned char)b[i] : 0;
+        diff |= ca ^ cb;
+    }
+    return diff == 0;
+}
+
+static bool is_control_post(const char* path) {
+    static const char* kControl[] = {
+        "/api/sim/run", "/api/game/control", "/api/game/rescue",
+        "/api/environment", "/api/training/start", "/api/training/promote",
+        "/api/ops/run", "/api/vis/health",
+    };
+    for (size_t i = 0; i < sizeof(kControl) / sizeof(kControl[0]); i++)
+        if (strcmp(path, kControl[i]) == 0) return true;
+    return false;
+}
+
+/* @return true 允许；false 已回 403 并关连接，调用方直接 return false */
+static bool post_guard(int fd, MonitorServer* ms, const char* req,
+                       const char* path) {
+    char origin[256];
+    if (header_value(req, "Origin", origin, sizeof(origin)) &&
+        !origin_is_loopback(origin)) {
+        send_response(fd, "403 Forbidden", "application/json",
+                      "{\"ok\":false,\"error\":\"cross-origin POST refused\"}");
+        close(fd);
+        return false;
+    }
+    char fetch_site[64];
+    if (header_value(req, "Sec-Fetch-Site", fetch_site, sizeof(fetch_site)) &&
+        strcmp(fetch_site, "cross-site") == 0) {
+        send_response(fd, "403 Forbidden", "application/json",
+                      "{\"ok\":false,\"error\":\"cross-site POST refused\"}");
+        close(fd);
+        return false;
+    }
+    if (!is_control_post(path)) return true;
+    if (ms->control_token[0]) {
+        char tok[160];
+        if (!header_value(req, "X-Flowmond-Token", tok, sizeof(tok)) ||
+            !const_time_eq(tok, ms->control_token)) {
+            send_response(fd, "403 Forbidden", "application/json",
+                          "{\"ok\":false,\"error\":\"control token required\"}");
+            close(fd);
+            return false;
+        }
+        return true;
+    }
+    if (!ms->bind_is_loopback) {
+        send_response(fd, "403 Forbidden", "application/json",
+                      "{\"ok\":false,\"error\":\"control POST requires "
+                      "FLOWMOND_CONTROL_TOKEN on non-loopback bind\"}");
+        close(fd);
+        return false;
+    }
+    return true;
+}
+
 /* dispatch_request: 处理单个 HTTP 请求。
  * 返回 true 表示连接可继续（keep-alive），false 表示已关闭。
  * - POST / error / SSE 路径返回 false（连接关闭）。
@@ -1033,12 +1219,23 @@ static bool dispatch_request(int fd, MonitorServer* ms,
         return false;
     }
 
-    /* CORS preflight */
+    /* CORS preflight：只给 loopback 源回 ACAO（本地 dev 前端），
+     * 其它源不回，浏览器自然拦下跨源读/写。 */
     if (strcmp(method, "OPTIONS") == 0) {
-        const char* cors = "HTTP/1.1 204\r\nAccess-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type\r\n\r\n";
-        safe_write(fd, cors, strlen(cors));
+        char origin[256];
+        char cors[640];
+        int cl;
+        if (header_value(req, "Origin", origin, sizeof(origin)) &&
+            origin_is_loopback(origin)) {
+            cl = snprintf(cors, sizeof(cors),
+                "HTTP/1.1 204\r\nAccess-Control-Allow-Origin: %s\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, X-Flowmond-Token\r\n"
+                "Vary: Origin\r\n\r\n", origin);
+        } else {
+            cl = snprintf(cors, sizeof(cors), "HTTP/1.1 204\r\n\r\n");
+        }
+        if (cl > 0) safe_write(fd, cors, (size_t)cl);
         close(fd);
         return false;
     }
@@ -1050,8 +1247,8 @@ static bool dispatch_request(int fd, MonitorServer* ms,
         return false;
     }
 
-    /* POST: /api/training/start|promote → fork+exec modelctl.py */
     if (strcmp(method, "POST") == 0) {
+        if (!post_guard(fd, ms, req, path)) return false;
         /* POST /api/map/routes -> serve only routes metadata (fast, lightweight ~2KB)
          * Avoids sending the entire 35MB map.json just to populate the route dropdown. */
         if (strcmp(path, "/api/map/routes") == 0) {
@@ -1585,14 +1782,26 @@ static bool dispatch_request(int fd, MonitorServer* ms,
         if (strcmp(path, "/api/vis/health") == 0) {
             char* body = read_post_body(fd, req, req_len, 1024);
             int fps = 0;
+            bool fps_valid = false;
             if (body) {
                 cJSON* root = cJSON_Parse(body);
                 if (root) {
                     cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "fps");
-                    if (cJSON_IsNumber(j)) fps = (int)j->valuedouble;
+                    if (cJSON_IsNumber(j) && isfinite(j->valuedouble) &&
+                        j->valuedouble >= 0 && j->valuedouble <= 1000) {
+                        fps = (int)j->valuedouble;
+                        fps_valid = true;
+                    }
                     cJSON_Delete(root);
                 }
                 free(body);
+            }
+            if (!fps_valid) {
+                /* 非法上报不许 heartbeat 续命：假健康与假 live 同罪。 */
+                send_response(fd, "400 Bad Request", "application/json",
+                              "{\"ok\":false,\"error\":\"fps required\"}");
+                close(fd);
+                return false;
             }
             health_init();   /* 激活 health 系统（幂等） */
             health_register("vis", HEALTH_CAP_MONITOR);
@@ -1611,10 +1820,41 @@ static bool dispatch_request(int fd, MonitorServer* ms,
         return false;
     }
 
-    /* GET: /api/health → liveness check for dashboard/script polling */
-    if (strcmp(path, "/api/health") == 0) {
-        send_response_full(fd, "200 OK", "application/json",
-                           "{\"status\":\"ok\"}",
+    /* GET: /api/health → liveness 与 readiness 分开报。
+     * liveness=进程活着（HTTP 200，脚本轮询判活语义不变）；
+     * readiness=dashboard 快照新鲜（pipeline 在发数据），
+     * status 不再无条件 ok：pipeline 停发即 degraded。
+     * /api/health/ready 在 not ready 时回 503 供编排探针用；
+     * /api/health/live 恒 200 只报 liveness。 */
+    if (strcmp(path, "/api/health") == 0 ||
+        strcmp(path, "/api/health/live") == 0 ||
+        strcmp(path, "/api/health/ready") == 0) {
+        double dash_age = 1e9;
+        bool ready = monitor_server_is_ready(ms, &dash_age);
+        double stats_age = monitor_server_stats_age_sec(ms);
+        MonitorFreshnessStats fst = fresh_snapshot(ms);
+        char body[768];
+        snprintf(body, sizeof(body),
+            "{\"status\":\"%s\",\"liveness\":\"ok\","
+            "\"readiness\":\"%s\",\"dashboard_age_sec\":%.1f,"
+            "\"stats_age_sec\":%.1f,\"rejected_payloads\":%lu,"
+            "\"dashboard_rejected_schema\":%lu,"
+            "\"dashboard_rejected_stale_producer\":%lu,"
+            "\"remote_expired\":%lu,\"remote_rejected\":%lu}",
+            ready ? "ok" : "degraded",
+            ready ? "ready" : "not_ready",
+            dash_age > 1e8 ? -1.0 : dash_age,
+            stats_age > 1e8 ? -1.0 : stats_age,
+            (unsigned long)rejected_total(&fst),
+            (unsigned long)fst.dashboard_rejected_schema,
+            (unsigned long)fst.dashboard_rejected_stale_producer,
+            (unsigned long)fst.remote_expired,
+            (unsigned long)fst.remote_rejected);
+        bool want_ready = strcmp(path, "/api/health/ready") == 0;
+        send_response_full(fd,
+                           (want_ready && !ready)
+                               ? "503 Service Unavailable" : "200 OK",
+                           "application/json", body,
                            client_keep_alive, "no-cache",
                            true, accept_encoding);
         return finish_response(fd, client_keep_alive);
@@ -1711,6 +1951,30 @@ static bool dispatch_request(int fd, MonitorServer* ms,
         }
         cJSON_AddItemToObject(root, "nodes", arr);
         cJSON_AddBoolToObject(root, "all_ok", health_is_all_ok());
+        {
+            MonitorFreshnessStats fst = fresh_snapshot(ms);
+            cJSON* fr = cJSON_AddObjectToObject(root, "freshness");
+            cJSON_AddNumberToObject(fr, "dashboard_accepted",
+                                    (double)fst.dashboard_accepted);
+            cJSON_AddNumberToObject(fr, "rejected_payloads",
+                                    (double)rejected_total(&fst));
+            cJSON_AddNumberToObject(fr, "dashboard_rejected_non_json",
+                                    (double)fst.dashboard_rejected_non_json);
+            cJSON_AddNumberToObject(fr, "dashboard_rejected_schema",
+                                    (double)fst.dashboard_rejected_schema);
+            cJSON_AddNumberToObject(fr, "dashboard_rejected_stale_producer",
+                                    (double)fst.dashboard_rejected_stale_producer);
+            cJSON_AddNumberToObject(fr, "dashboard_rejected_out_of_order",
+                                    (double)fst.dashboard_rejected_out_of_order);
+            cJSON_AddNumberToObject(fr, "remote_accepted",
+                                    (double)fst.remote_accepted);
+            cJSON_AddNumberToObject(fr, "remote_rejected",
+                                    (double)fst.remote_rejected);
+            cJSON_AddNumberToObject(fr, "remote_expired",
+                                    (double)fst.remote_expired);
+            cJSON_AddNumberToObject(fr, "remote_topic_count_clamped",
+                                    (double)fst.remote_topic_count_clamped);
+        }
 
         char* json = cJSON_PrintUnformatted(root);
         send_response_full(fd, "200 OK", "application/json", json,
@@ -2160,6 +2424,22 @@ MonitorServer* monitor_server_create(MessageBus* bus, DiscoveryManager* discover
         snprintf(ms->bind_addr, sizeof(ms->bind_addr), "%s",
                  (env && env[0]) ? env : "127.0.0.1");
     }
+    ms->bind_is_loopback = addr_is_loopback(ms->bind_addr);
+    /* 新鲜度阈值默认单源表常量，env 覆盖钳制（测试/运维调优，
+     * 不许调到把 stale 判据调没）。 */
+    ms->dashboard_stale_sec = env_sec_clamped(
+        "FLOWMOND_DASHBOARD_STALE_SEC", MONITOR_DASHBOARD_STALE_SEC, 1, 60);
+    ms->remote_stale_sec = env_sec_clamped(
+        "FLOWMOND_REMOTE_STATS_STALE_SEC", MONITOR_REMOTE_STATS_STALE_SEC, 1, 300);
+    {
+        const char* tok = getenv("FLOWMOND_CONTROL_TOKEN");
+        if (tok && tok[0])
+            snprintf(ms->control_token, sizeof(ms->control_token), "%s", tok);
+    }
+    if (!ms->bind_is_loopback && !ms->control_token[0]) {
+        fprintf(stderr, "[monitor_server] WARN: bind %s 非 loopback 且未设 "
+                "FLOWMOND_CONTROL_TOKEN，控制 POST 将被拒绝\n", ms->bind_addr);
+    }
     if (html_path && html_path[0])
         snprintf(ms->html_path, sizeof(ms->html_path), "%s", html_path);
     pthread_mutex_init(&ms->remote_mutex, NULL);
@@ -2223,32 +2503,78 @@ void monitor_server_destroy(MonitorServer* ms) {
 void monitor_server_inject_remote_stats(MonitorServer* ms, const StatsPacket* pkt) {
     if (!ms || !pkt) return;
 
-    pthread_mutex_lock(&ms->remote_mutex);
+    /* 畸形包先取界再入槽：topic_count 不与容量取界会越界读；
+     * source_name/topic 可能无 NUL（IPC 对端不可信），一律
+     * 有界拷贝并强制终止。 */
+    StatsPacket clean = *pkt;
+    clean.source_name[sizeof(clean.source_name) - 1] = '\0';
+    if (!clean.source_name[0]) {
+        fresh_bump(ms, &ms->fresh_stats.remote_rejected);
+        return;
+    }
+    bool clamped = false;
+    if (clean.topic_count > STATS_BRIDGE_MAX_TOPICS) {
+        clean.topic_count = STATS_BRIDGE_MAX_TOPICS;
+        clamped = true;
+    }
+    for (uint32_t i = 0; i < clean.topic_count; i++)
+        clean.topics[i].topic[sizeof(clean.topics[i].topic) - 1] = '\0';
 
-    /* Find existing slot for this source or allocate a new one */
+    /* 生产者时间戳校验：旧包/未来包不刷新死源。0=旧版生产者
+     * 未知，退回接收时刻（兼容窗口，过期仍由 received_us 管）。 */
+    uint64_t now_mono_us = clock_now_monotonic_wall_us();
+    uint64_t anchor_us = now_mono_us;
+    if (clean.producer_timestamp_sec != 0) {
+        double now_rt = (double)clock_now_realtime_us() / 1000000.0;
+        double age = now_rt - (double)clean.producer_timestamp_sec;
+        if (age > ms->remote_stale_sec ||
+            age < -(double)MONITOR_PRODUCER_FUTURE_SKEW_SEC) {
+            fresh_bump(ms, &ms->fresh_stats.remote_rejected);
+            return;
+        }
+        if (age > 0) {
+            uint64_t age_us = (uint64_t)(age * 1000000.0);
+            anchor_us = now_mono_us > age_us ? now_mono_us - age_us : 0;
+        }
+    }
+
+    pthread_mutex_lock(&ms->remote_mutex);
     RemoteSource* slot = NULL;
     for (int i = 0; i < ms->remote_count; i++) {
-        if (strcmp(ms->remote[i].source_name, pkt->source_name) == 0) {
+        if (strcmp(ms->remote[i].source_name, clean.source_name) == 0) {
             slot = &ms->remote[i];
             break;
+        }
+    }
+    /* 过期槽位可回收给新源，避免死源占满后新源永远进不来。 */
+    if (!slot) {
+        for (int i = 0; i < ms->remote_count; i++) {
+            if (!ms->remote[i].valid) { slot = &ms->remote[i]; break; }
         }
     }
     if (!slot && ms->remote_count < MONITOR_MAX_REMOTE_SRCS) {
         slot = &ms->remote[ms->remote_count++];
     }
-
+    bool accepted = false;
     if (slot) {
         snprintf(slot->source_name, sizeof(slot->source_name),
-                 "%s", pkt->source_name);
-        slot->pkt   = *pkt;
+                 "%s", clean.source_name);
+        slot->pkt = clean;
         slot->valid = true;
+        slot->received_us = anchor_us;
+        accepted = true;
     }
-
     pthread_mutex_unlock(&ms->remote_mutex);
 
-    /* Update freshness timestamp for IPC reconnect detection */
+    if (!accepted) {
+        /* 槽满拒收不许刷新 freshness：没收下的数据不算活着。 */
+        fresh_bump(ms, &ms->fresh_stats.remote_rejected);
+        return;
+    }
     pthread_mutex_lock(&ms->freshness_mutex);
-    ms->last_stats_data_us = clock_now_monotonic_wall_us();
+    ms->last_stats_data_us = anchor_us;
+    ms->fresh_stats.remote_accepted++;
+    if (clamped) ms->fresh_stats.remote_topic_count_clamped++;
     pthread_mutex_unlock(&ms->freshness_mutex);
 }
 
@@ -2260,12 +2586,23 @@ void monitor_server_get_remote_stats_summary(MonitorServer* ms,
     uint32_t topics = 0;
     uint64_t published = 0, delivered = 0, dropped = 0;
     if (ms) {
+        uint64_t now_us = clock_now_monotonic_wall_us();
         pthread_mutex_lock(&ms->remote_mutex);
         for (int r = 0; r < ms->remote_count; r++) {
-            const RemoteSource* src = &ms->remote[r];
+            RemoteSource* src = &ms->remote[r];
             if (!src->valid) continue;
-            topics += src->pkt.topic_count;
-            for (uint32_t i = 0; i < src->pkt.topic_count; i++) {
+            double age = now_us > src->received_us
+                ? (double)(now_us - src->received_us) / 1000000.0 : 0.0;
+            if (age > ms->remote_stale_sec) {
+                /* 死源过期：计数不再累加，过期只计一次。 */
+                src->valid = false;
+                fresh_bump(ms, &ms->fresh_stats.remote_expired);
+                continue;
+            }
+            uint32_t n = src->pkt.topic_count;
+            if (n > STATS_BRIDGE_MAX_TOPICS) n = STATS_BRIDGE_MAX_TOPICS;
+            topics += n;
+            for (uint32_t i = 0; i < n; i++) {
                 published += src->pkt.topics[i].publish_count;
                 delivered += src->pkt.topics[i].deliver_count;
                 dropped += src->pkt.topics[i].drop_count;
@@ -2279,55 +2616,132 @@ void monitor_server_get_remote_stats_summary(MonitorServer* ms,
     if (drop_count) *drop_count = dropped;
 }
 
+/* dashboard 注入 schema（生产者契约，monitor_node/bag_demo）：
+ * 根对象 + self 非空字符串 + timestamp 有限正数（realtime 秒）
+ * + nodes 数组 + metrics 对象。保留信封字段 source/stale/
+ * age_sec 不许生产者自带（重复键后写覆盖信封=伪造 live）。
+ * topic 字段若出现必须等于 DASHBOARD_BRIDGE_TOPIC，错 topic
+ * 的合法 JSON 不许刷新 live。空对象/任意合法 JSON 在此拒收。 */
+static bool dashboard_schema_ok(cJSON* root, const char** self_out,
+                                double* ts_out) {
+    if (!cJSON_IsObject(root)) return false;
+    if (cJSON_GetObjectItemCaseSensitive(root, "source") ||
+        cJSON_GetObjectItemCaseSensitive(root, "stale") ||
+        cJSON_GetObjectItemCaseSensitive(root, "age_sec")) return false;
+    cJSON* topic = cJSON_GetObjectItemCaseSensitive(root, "topic");
+    if (topic && (!cJSON_IsString(topic) ||
+                  strcmp(topic->valuestring, DASHBOARD_BRIDGE_TOPIC) != 0))
+        return false;
+    cJSON* self = cJSON_GetObjectItemCaseSensitive(root, "self");
+    cJSON* ts = cJSON_GetObjectItemCaseSensitive(root, "timestamp");
+    cJSON* nodes = cJSON_GetObjectItemCaseSensitive(root, "nodes");
+    cJSON* metrics = cJSON_GetObjectItemCaseSensitive(root, "metrics");
+    if (!cJSON_IsString(self) || !self->valuestring[0] ||
+        strlen(self->valuestring) >= 64) return false;
+    if (!cJSON_IsNumber(ts) || !isfinite(ts->valuedouble) ||
+        ts->valuedouble <= 0) return false;
+    if (!cJSON_IsArray(nodes) || !cJSON_IsObject(metrics)) return false;
+    *self_out = self->valuestring;
+    *ts_out = ts->valuedouble;
+    return true;
+}
+
 void monitor_server_inject_dashboard_json(MonitorServer* ms,
                                           const char* json, size_t len) {
     if (!ms || !json || len == 0) return;
 
-    /* ── 先验负载是不是 JSON ──────────────────────────────────────
-     * 只看长度/首字符不够：**陈旧的 IPC 共享内存段**会被订阅端读成"一帧新快照"。
-     * 实测（2026-10-24 定位）：`tests/test_bridges.c` 往 dashboard 通道发布的
-     * 10000 字节 'ABCDEFG…' 字母负载，在测试进程退出后仍留在
-     * /dev/shm/flow_dashboard_shm；随后启动的 flowmond 连上这段陈旧 SHM，把它
-     * 当数据缓存下来 → `/api/topology` 变成「合法前缀 + 垃圾尾巴」、JSON 解析
-     * 失败（`{"source":"live","stale":false,"age_sec":2.0,BCDEFGHIJKLMNOP…`，
-     * 10044 字节，与 docs/FAILURE_MODES.md §4 登记的原文一致；首字符 'A' 被
-     * 缓存拼接逻辑当作 JSON 的 '{' 吃掉了）。
-     * 管线被 kill 或前一个进程崩溃同样会留下这种段 —— 所以这是**消费侧**必须
-     * 自己守住的边界，不能假设对端一定写过合法负载。
-     * 用 cJSON_Parse 而不是手写嗅探：本仓库 JSON 判据唯一合法入口。 */
-    cJSON* probe = cJSON_ParseWithLength(json, len);
+    /* 先验 JSON 再验 schema 再验生产者时间戳：任意合法 JSON、
+     * 错 topic、空对象、旧回放都不许把 age 清零标 live
+     * （审计 ⑦ 实锤 1；陈旧 SHM 合法 JSON 毒负载同理）。 */
+    const char* parse_end = NULL;
+    cJSON* probe = cJSON_ParseWithLengthOpts(json, len, &parse_end, 0);
+    if (probe && parse_end) {
+        /* 尾随垃圾不许混过：合法前缀 + 垃圾尾巴正是陈旧 SHM 形态。 */
+        while (parse_end < json + len &&
+               (*parse_end == ' ' || *parse_end == '\n' ||
+                *parse_end == '\r' || *parse_end == '\t')) parse_end++;
+        if (parse_end != json + len) {
+            cJSON_Delete(probe);
+            probe = NULL;
+        }
+    }
     if (!probe) {
-        if (!ms->rejected_payloads) {   /* 只吵一次，防刷屏 */
+        MonitorFreshnessStats st = fresh_snapshot(ms);
+        if (!st.dashboard_rejected_non_json) {   /* 只吵一次，防刷屏 */
             fprintf(stderr, "[monitor_server] WARN: 拒收非 JSON dashboard 负载 "
                     "(%zu 字节) —— 通常是陈旧 IPC 共享内存段"
                     "（前一个进程崩溃/测试退出后残留）\n", len);
         }
-        ms->rejected_payloads++;
+        fresh_bump(ms, &ms->fresh_stats.dashboard_rejected_non_json);
         return;
     }
+    const char* self = NULL;
+    double producer_ts = 0;
+    if (!dashboard_schema_ok(probe, &self, &producer_ts)) {
+        cJSON_Delete(probe);
+        fresh_bump(ms, &ms->fresh_stats.dashboard_rejected_schema);
+        return;
+    }
+    char self_copy[64];
+    snprintf(self_copy, sizeof(self_copy), "%s", self);
     cJSON_Delete(probe);
 
-    pthread_mutex_lock(&ms->cached_mutex);
-
-    /* Free old cache */
-    if (ms->cached_json) free(ms->cached_json);
-
-    /* Copy the JSON string */
-    ms->cached_json = (char*)malloc(len + 1);
-    if (ms->cached_json) {
-        memcpy(ms->cached_json, json, len);
-        ms->cached_json[len] = '\0';
-        ms->cached_json_len = len;
-        ms->cached_json_time_us = clock_now_monotonic_wall_us();
-        ms->cached_json_version++;
-        pthread_cond_signal(&ms->cached_cond);  /* wake SSE handler */
+    double now_rt = (double)clock_now_realtime_us() / 1000000.0;
+    double producer_age = now_rt - producer_ts;
+    if (producer_age > ms->dashboard_stale_sec ||
+        producer_age < -(double)MONITOR_PRODUCER_FUTURE_SKEW_SEC) {
+        /* 生产时刻已老/未来偏斜过大：拒收，不刷新 live。 */
+        fresh_bump(ms, &ms->fresh_stats.dashboard_rejected_stale_producer);
+        return;
     }
 
+    /* 先分配后替换：malloc 失败保留旧缓存且不更新 freshness
+     * （审计实锤 5：旧实现 free 旧缓存后照常刷新时间戳）。 */
+    char* copy = (char*)malloc(len + 1);
+    if (!copy) {
+        fresh_bump(ms, &ms->fresh_stats.dashboard_rejected_schema);
+        return;
+    }
+    memcpy(copy, json, len);
+    copy[len] = '\0';
+
+    uint64_t now_mono_us = clock_now_monotonic_wall_us();
+    uint64_t anchor_us = now_mono_us;
+    if (producer_age > 0) {
+        uint64_t age_us = (uint64_t)(producer_age * 1000000.0);
+        anchor_us = now_mono_us > age_us ? now_mono_us - age_us : 0;
+    }
+
+    pthread_mutex_lock(&ms->cached_mutex);
+    /* 乱序回放：同一生产者 timestamp 倒退的帧拒收（旧帧盖新帧）。
+     * 逃生口：上一帧已 stale（生产者重启/时钟回拨后恢复），
+     * 允许重新锚定，不永久锁死。 */
+    bool same_self = ms->last_dashboard_self[0] &&
+                     strcmp(ms->last_dashboard_self, self_copy) == 0;
+    double last_age = ms->cached_json_time_us &&
+                      now_mono_us > ms->cached_json_time_us
+        ? (double)(now_mono_us - ms->cached_json_time_us) / 1000000.0 : 1e9;
+    if (same_self && producer_ts < ms->last_producer_ts - 0.001 &&
+        last_age <= ms->dashboard_stale_sec) {
+        pthread_mutex_unlock(&ms->cached_mutex);
+        free(copy);
+        fresh_bump(ms, &ms->fresh_stats.dashboard_rejected_out_of_order);
+        return;
+    }
+    free(ms->cached_json);
+    ms->cached_json = copy;
+    ms->cached_json_len = len;
+    ms->cached_json_time_us = anchor_us;
+    ms->cached_json_version++;
+    snprintf(ms->last_dashboard_self, sizeof(ms->last_dashboard_self),
+             "%s", self_copy);
+    ms->last_producer_ts = producer_ts;
+    pthread_cond_signal(&ms->cached_cond);  /* wake SSE handler */
     pthread_mutex_unlock(&ms->cached_mutex);
 
-    /* Update freshness timestamp for IPC reconnect detection */
     pthread_mutex_lock(&ms->freshness_mutex);
-    ms->last_dashboard_data_us = clock_now_monotonic_wall_us();
+    ms->last_dashboard_data_us = anchor_us;
+    ms->fresh_stats.dashboard_accepted++;
     pthread_mutex_unlock(&ms->freshness_mutex);
 }
 
@@ -2359,4 +2773,18 @@ void monitor_server_set_ipc_health(MonitorServer* ms, uint64_t drop_count,
     ms->ipc_reconnect_count = reconnect_count;
     ms->ipc_degraded = degraded;
     pthread_mutex_unlock(&ms->freshness_mutex);
+}
+
+void monitor_server_get_freshness_stats(MonitorServer* ms,
+                                        MonitorFreshnessStats* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (ms) *out = fresh_snapshot(ms);
+}
+
+bool monitor_server_is_ready(MonitorServer* ms, double* dashboard_age_sec) {
+    double age = monitor_server_dashboard_age_sec(ms);
+    if (dashboard_age_sec) *dashboard_age_sec = age;
+    if (!ms) return false;
+    return age <= ms->dashboard_stale_sec;
 }
