@@ -682,7 +682,7 @@ def load_scenario_criteria_from_pipeline() -> tuple[dict, str | None, bool, dict
     if not scenario_path.is_absolute():
         scenario_path = ROOT / scenario_path
 
-    scenario = load_json(scenario_path)
+    scenario = load_scenario_json(scenario_path)
     if not isinstance(scenario, dict):
         return {}, None, False, None, []
 
@@ -1068,6 +1068,44 @@ def load_json(path: Path) -> dict | None:
         with path.open("r", encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+
+def parse_scenario_json_text(text: str) -> dict | None:
+    """⑩ R8: 解析场景 JSON 并记录重复键。
+
+    重复键在普通 dict 解析时已被末个覆盖，声明检查无从看见；
+    loader 侧 cJSON 取首个、Python 取末个，两边读到的是不同声明
+    （density 窗重复键 R7 已在 loader 拒绝，evaluator 侧旧口径
+    宣称同步拒绝却查不到——可靠性席亲跑）。此处用
+    object_pairs_hook 在解析期收集任意层级的重复键，挂到
+    ``_duplicate_keys`` 哨兵，scenario_declaration_issues 据此
+    INCONCLUSIVE，不再靠 loader 单侧兜底冒充双侧同口径。
+    """
+    _dups: list[str] = []
+
+    def _hook(pairs):
+        obj = {}
+        for _k, _v in pairs:
+            if _k in obj and _k not in _dups:
+                _dups.append(_k)
+            obj[_k] = _v
+        return obj
+
+    try:
+        data = json.loads(text, object_pairs_hook=_hook)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict) and _dups:
+        data["_duplicate_keys"] = _dups
+    return data
+
+
+def load_scenario_json(path: Path) -> dict | None:
+    try:
+        return parse_scenario_json_text(
+            path.read_text(encoding="utf-8"))
+    except OSError:
         return None
 
 
@@ -2892,6 +2930,12 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
     issues: list[str] = []
     if not isinstance(scenario, dict):
         return issues
+    _dup_keys = scenario.get("_duplicate_keys")
+    if _dup_keys:
+        issues.append(
+            f"duplicate JSON keys {_dup_keys!r} in scenario file "
+            "— loader (cJSON, first wins) and evaluator (last wins) "
+            "read different declarations")
     name = scenario.get("name")
     if not isinstance(name, str) or not name or len(name) >= 64 or \
             any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f
@@ -3801,10 +3845,12 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         # dropped 证据不受影响，仍可独立成立）。
                         _pre = [(t, pub) for t, pub in _pubs
                                 if t <= _after]
+                        # ⑩ R8: cadence 只取触发前样本——触发后采样
+                        # 变稀会回溯放宽基线容忍（架构席登记）。
                         _diffs = sorted(
-                            _pubs[_j][0] - _pubs[_j - 1][0]
-                            for _j in range(1, len(_pubs))
-                            if _pubs[_j][0] > _pubs[_j - 1][0])
+                            _pre[_j][0] - _pre[_j - 1][0]
+                            for _j in range(1, len(_pre))
+                            if _pre[_j][0] > _pre[_j - 1][0])
                         _med = (_diffs[len(_diffs) // 2]
                                 if _diffs else 1.0)
                         _end_win = min(2.5, max(1.5, 2.0 * _med))
@@ -3818,23 +3864,38 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         for _j in range(1, len(_pre)):
                             _t0, _p0 = _pre[_j - 1]
                             _t1, _p1 = _pre[_j]
-                            if _p1 <= _p0:
+                            if _p1 <= _p0 or _t1 <= _t0:
+                                # 零时长区间（同时间戳重复条目
+                                # 0->50 瞬时跳变）不是发布基线。
                                 continue
                             if _t0 < _after - 2.5 or \
                                     _t1 < _after - _end_win or \
                                     _t0 < _last_reset:
                                 continue
                             # 增长后平坦到触发：样本证明已沉默
-                            # >= _flat_max 的不算紧邻基线。末个
-                            # 触发前样本即 _pre[-1]（pub 若再增长
-                            # 会是更晚的合格区间，不在此误杀）。
-                            if _pre and _pre[-1][1] == _p1 and \
+                            # >= _flat_max 的不算紧邻基线。⑩ R8:
+                            # 对所有区间判定——旧口径只查终点 pub
+                            # 等于末样本的区间，渐进增长的更早
+                            # 区间全跳过 flat 检查，沉默 1.25s
+                            # （> flat_max 1.0s）仍判基线成立，
+                            # 实际容忍由 end_win 决定与宣称分叉
+                            # （可靠性席亲跑）。真临近增长的最近
+                            # 区间 flat 时长小，不在此误杀。
+                            if _pre and \
                                     _pre[-1][0] - _t1 >= _flat_max:
                                 continue
                             _qual.append(_p1 - _p0)
+                        # 触发点样本覆盖：末个触发前样本距触发
+                        # > max(1s, 2×cadence) 时触发前状态无
+                        # 样本证明（增长止于 6.5s、6.5->8.1s
+                        # 空洞、触发 8s 旧口径照判发生，架构席
+                        # 登记），基线不成立。
                         _baseline = bool(
-                            any(_g >= 2 for _g in _qual)
-                            or len(_qual) >= 2)
+                            _pre
+                            and _after - _pre[-1][0]
+                            <= max(1.0, 2.0 * _med)
+                            and (any(_g >= 2 for _g in _qual)
+                                 or len(_qual) >= 2))
                         _a_cand = [(t, pub) for t, pub in _pubs
                                    if _after - 0.26 <= t <= _tail_start]
                         _b_cand = [(t, pub) for t, pub in _pubs
@@ -3848,15 +3909,42 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                        and (_dur_s <= 0 or _b_cand[-1][0]
                                             >= _tail_end
                                             - max(0.51, _dur_s / 2.0)))
+                        # ⑩ R8: 尾窗增长查单调段，不只比端点。
+                        # pub 尾窗内重置（100->0）后重涨到 90 时
+                        # 端点 90<100 不报增长、重置失效只作用于
+                        # 基线侧，dropped>0 时 topic 明明在 fault
+                        # 窗口内发布 90 条却判发生成立（可靠性席
+                        # 亲跑）。任一单调段内增长即仍在发布；
+                        # 重置后停在 0 的对照段增长为 0，不误杀。
+                        _seg_best = (0.0, 0.0, 0.0)
+                        if _win_ok:
+                            _a_idx = max(
+                                _j for _j, (_t, _p) in enumerate(_pubs)
+                                if _after - 0.26 <= _t <= _tail_start)
+                            _b_idx = max(
+                                _j for _j, (_t, _p) in enumerate(_pubs)
+                                if _t <= _tail_end + 1e-9)
+                            _seg_start = _pubs[_a_idx][1]
+                            _seg_best = (0.0, _seg_start, _seg_start)
+                            for _j in range(_a_idx + 1, _b_idx + 1):
+                                if _pubs[_j][1] < _pubs[_j - 1][1]:
+                                    _seg_start = _pubs[_j][1]
+                                _seg_g = _pubs[_j][1] - _seg_start
+                                if _seg_g > _seg_best[0]:
+                                    _seg_best = (_seg_g, _seg_start,
+                                                 _pubs[_j][1])
                         _growth = (_win_ok
-                                   and _b_cand[-1][1] > _a_cand[-1][1])
+                                   and (_b_cand[-1][1] > _a_cand[-1][1]
+                                        or _seg_best[0] > 0))
                         _stall = _win_ok and not _growth
                         if _growth:
                             failures.append(
                                 "fault occurrence: topic "
                                 f"{_r['topic']} kept publishing in the "
                                 f"fault window (pub {_a_cand[-1][1]:.0f} "
-                                f"-> {_b_cand[-1][1]:.0f}) — declared "
+                                f"-> {_b_cand[-1][1]:.0f}, max in-window "
+                                f"segment {_seg_best[1]:.0f} -> "
+                                f"{_seg_best[2]:.0f}) — declared "
                                 "fault did not take effect (topic typo, "
                                 "multi-process rule never reached the "
                                 "publisher, or a second writer kept "
@@ -5635,7 +5723,7 @@ def main() -> int:
         _scn_path = Path(_scn_file)
         if not _scn_path.is_absolute():
             _scn_path = ROOT / _scn_path
-        _scn_dict = load_json(_scn_path)
+        _scn_dict = load_scenario_json(_scn_path)
         if isinstance(_scn_dict, dict):
             # 城市地图场景：从内联 road_network 或外部 map_file 构建评分
             # 用的路网几何，注入 scenario 供 score()/sample_metrics() 使用。

@@ -1223,6 +1223,68 @@ def run_all_checks() -> int:
     check("legal lane_spread and 8 windows not flagged",
           not any("not reconcilable" in x for x in _f38), str(_f38)[:300])
 
+    print("\n[39] ⑩ R8 负例：尾窗重置重涨/flat 全区间/样本覆盖/重复键")
+    # 尾窗重置+重涨：pub 涨到 100（尾窗起点 10s）、11s 重置 0、
+    # 重涨到 90——端点 90<100 旧口径不报增长，dropped>0 假过
+    def _regrow(i):
+        if i <= 10:
+            return i * 10
+        if i == 11:
+            return 0
+        return min(90, (i - 11) * 30)
+    _f39 = _score34(_scn_fault, _fault_samples(_regrow),
+                    _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("tail-window reset+regrowth FAILs despite dropped>0",
+          any("kept publishing" in x for x in _f39), str(_f39)[:300])
+    _f39 = _score34(_scn_fault, _fault_samples(_regrow),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("tail-window reset+regrowth FAILs with dropped=0",
+          any("kept publishing" in x for x in _f39), str(_f39)[:300])
+    # 对照：尾窗重置后停在 0 + dropped>0，发生成立不误杀
+    _f39 = _score34(
+        _scn_fault,
+        _fault_samples(lambda i: i * 10 if i <= 10 else 0),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("tail-window reset then stall with dropped>0 proves fault",
+          not any("fault occurrence" in x for x in _f39), str(_f39)[:300])
+    # flat 全区间：渐进增长止于 6.75s、沉默 1.25s（> flat_max
+    # 1.0s）触发 8s——旧口径更早区间跳过 flat 检查判基线成立
+    _dense39 = [(i * 0.25, i * 0.25 / 6.75 * 80 if i * 0.25 < 6.75 else 80)
+                for i in range(77)]
+    _f39 = _score34(_scn_fault, _fault_custom(_dense39),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("gradual growth silent 1.25s before trigger cannot prove fault",
+          any("no publishing baseline" in x for x in _f39), str(_f39)[:300])
+    # 样本空洞：增长止于 6.5s、6.5->8.25s 无样本、触发 8s
+    _hole39 = [(i * 0.25, i * 0.25 / 6.5 * 80 if i * 0.25 < 6.5 else 80)
+               for i in range(27)] + [(8.25, 80), (10, 80), (12, 80),
+                                      (15, 80), (19, 80)]
+    _f39 = _score34(_scn_fault, _fault_custom(_hole39),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("sample hole before trigger cannot prove fault",
+          any("no publishing baseline" in x for x in _f39), str(_f39)[:300])
+    # 零时长跳变：同时间戳重复条目 0->50 不是发布基线
+    _zero39 = [(i * 0.25, 0) for i in range(32)] + \
+        [(7.9, 0), (7.9, 50), (9, 50), (12, 50), (15, 50), (19, 50)]
+    _f39 = _score34(_scn_fault, _fault_custom(_zero39),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("zero-duration pub jump is not a baseline",
+          any("no publishing baseline" in x for x in _f39), str(_f39)[:300])
+    # 重复键：解析期收集，声明检查 INCONCLUSIVE（旧 dict 层查不到）
+    _dup39 = de.parse_scenario_json_text(
+        '{"name": "decl", "actors": [{"id": 0, "type": "car"}],'
+        ' "traffic_density": {"zones": [{"start": 0, "start": 5,'
+        ' "end": 9, "multiplier": 1.0}]}}')
+    _f39 = _score34(_dup39, _one_car, _log_with(
+        "[INV] summary total=0 scenario=decl actors=1 roads=2\n"))
+    check("duplicate JSON keys in scenario are INCONCLUSIVE",
+          any("duplicate JSON keys" in x for x in _f39), str(_f39)[:300])
+    _ok39 = de.parse_scenario_json_text(
+        '{"name": "decl", "actors": [{"id": 0, "type": "car"}]}')
+    check("scenario without duplicate keys parses clean",
+          de.scenario_declaration_issues(_ok39) == [],
+          str(de.scenario_declaration_issues(_ok39))[:200])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:
