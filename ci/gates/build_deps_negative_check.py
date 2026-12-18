@@ -665,6 +665,12 @@ def main() -> int:
                         parts.append(buf); buf = ""; i += 2; continue
                     if ch in ";|":
                         parts.append(buf); buf = ""; i += 1; continue
+                    # 单 & 后台分隔（R24）：cmake ... & cmake ...
+                    # 第二条 configure 不许被第一条的 strict
+                    # 掩盖；>& / &> / 2>&1 是重定向不是分隔。
+                    if ch == "&" and not buf.rstrip().endswith((">", "<")) \
+                            and cmd[i + 1:i + 2] != ">":
+                        parts.append(buf); buf = ""; i += 1; continue
                 buf += ch; i += 1
             parts.append(buf)
             return parts
@@ -687,6 +693,12 @@ def main() -> int:
             返回 None，调用方 fail-closed 报 unscannable，
             crafted {1..999999} 不许把 gate 挂到超时。
             PowerShell 无 brace expansion，ps1 面不走这里。
+            R24：词边界与 shell 分词同口径——元字符
+            ;&|()<> 与反引号贴边时不进词（-U{*,OTHER}>log /
+            (cmake ... -U{*,OTHER}) / $(echo -U{*,OTHER})），
+            只认空白会把 >log / ) 复制到每个替代词上改样
+            判定输入；${...} 参数展开内的 brace 不展开
+            （${x:-{a,b}} 运行时字面）。
             """
             for _ in range(128):
                 if len(seg) > 32768:
@@ -703,6 +715,25 @@ def main() -> int:
                         in_s = not in_s
                     elif ch == '"' and not in_s:
                         in_d = not in_d
+                    elif ch == "$" and not in_s and not in_d and \
+                            seg[i + 1:i + 2] == "{":
+                        # ${...} 参数展开整段跳过，内部 brace
+                        # 运行时不做 brace expansion。
+                        depth = 0
+                        j = i + 1
+                        while j < len(seg):
+                            if seg[j] == "\\":
+                                j += 2
+                                continue
+                            if seg[j] == "{":
+                                depth += 1
+                            elif seg[j] == "}":
+                                depth -= 1
+                                if depth == 0:
+                                    break
+                            j += 1
+                        i = j + 1
+                        continue
                     elif ch == "{" and not in_s and not in_d and \
                             (i == 0 or seg[i - 1] != "$"):
                         depth = 0
@@ -824,10 +855,19 @@ def main() -> int:
                         in_s = not in_s
                     elif c == '"' and not in_s:
                         in_d = not in_d
-                    elif c in " \t" and not in_s and not in_d:
+                    elif c in " \t;&|()<>`" and not in_s and not in_d:
                         ws = k + 1
                     k += 1
                 we = len(seg)
+                # }2>log 形态：数字贴 > 按 fd 重定向边界
+                # 处理（fail-safe，-U{*,OTHER}2>/dev/null
+                # 不许把 2 复制进 pattern 改样判定）。
+                if re.match(r"\d+[<>]", seg[j + 1:]):
+                    we = j + 1
+                    pre, post = seg[ws:i], ""
+                    seg = seg[:ws] + " ".join(
+                        pre + a + post for a in alts) + seg[we:]
+                    continue
                 in_s = in_d = False
                 k = j + 1
                 while k < len(seg):
@@ -839,7 +879,7 @@ def main() -> int:
                         in_s = not in_s
                     elif c == '"' and not in_s:
                         in_d = not in_d
-                    elif c in " \t" and not in_s and not in_d:
+                    elif c in " \t;&|()<>`" and not in_s and not in_d:
                         we = k
                         break
                     k += 1
@@ -848,6 +888,57 @@ def main() -> int:
                     pre + a + post for a in alts) + seg[we:]
             return None
 
+        def logical_shell_lines(text: str) -> list[str]:
+            """续行按零宽删除合并（R24）：bash 反斜杠换行
+            是零宽的，-U{*,\\<换行>OTHER} 与
+            KUN_STRICT_DEPS={ON,\\<换行>OFF} 运行时正是
+            未切开形态；合并时插入空格会把 brace 内容判成
+            含未引号空白而不展开。续行行首空白是 YAML
+            block 缩进、shell 看不见，合并时剥掉。奇数个
+            尾随反斜杠才是续行（偶数是转义反斜杠字面）。"""
+            logical, buf = [], ""
+            for ln in text.splitlines():
+                stripped = ln.rstrip()
+                trailing = len(stripped) - len(stripped.rstrip("\\"))
+                if trailing % 2 == 1 and \
+                        not stripped.lstrip().startswith("#"):
+                    buf += stripped[:-1]
+                    continue
+                logical.append(buf + stripped.lstrip()
+                               if buf else ln)
+                buf = ""
+            if buf:
+                logical.append(buf)
+            return logical
+
+        _brace_markers = ("KUN", "STRICT", "ALLOW", "UNVERIFIED",
+                          "CUSTOM_TOOLCHAIN", "DEPS")
+
+        def brace_expanded_relevant(text: str) -> tuple[list[str], bool]:
+            """含相关名字片段的 shell 行先 brace 展开再同扫
+            （R24）：名字被 brace 切开的行
+            （KUN_STRICT_{DEPS,X}=OFF /
+            export KUN_ALLOW_{UNVERIFIED_DEPS,FOO}=ON）整文
+            子串与字面 KUN_STRICT_DEPS= 前置过滤都查不到，
+            展开面必须铺到全部 shell 消费面，不只
+            configure 段与含字面等号的 env 行。只展开含
+            标记片段的行：无关大 brace（echo {1..99999}）
+            不进展开、不误报 unscannable；YAML flow
+            mapping 含空白不展开、合法形态不误报。返回
+            (展开行, 是否超上界)。"""
+            expanded_lines, unscannable = [], False
+            for ln in logical_shell_lines(text):
+                code = strip_comment(ln)
+                if "{" not in code or not any(
+                        m in code for m in _brace_markers):
+                    continue
+                expanded = brace_expand(code)
+                if expanded is None:
+                    unscannable = True
+                elif expanded != code:
+                    expanded_lines.append(expanded)
+            return expanded_lines, unscannable
+
         def configure_segments(text: str,
                                expand_brace: bool = True) -> list[tuple[str, bool]]:
             logical, buf = [], ""
@@ -855,7 +946,9 @@ def main() -> int:
                 s_ = ln.strip()
                 if (s_.endswith("\\") or s_.endswith("`")) \
                         and not s_.startswith("#"):
-                    buf += s_[:-1] + " "
+                    # 续行零宽删除（R24）：插入空格会切开
+                    # -U{*,\\<换行>OTHER} 的 brace 词。
+                    buf += s_[:-1]
                     continue
                 logical.append(buf + s_)
                 buf = ""
@@ -872,10 +965,22 @@ def main() -> int:
                     # echo} 藏命令名，未展开判定整段漏检；
                     # {echo,cmake} 展开后是 echo 命令、照常
                     # 跳过。展开超上界 fail-closed 交调用方报。
+                    if seg.startswith(
+                            ("echo ", "printf ", "throw ", "Write-Host")):
+                        continue
                     if expand_brace:
                         expanded = brace_expand(seg)
                         if expanded is None:
-                            segs.append((seg, True))
+                            # 无关段大 brace 不误报（R24）：
+                            # echo/for 的 {1..99999} 不是
+                            # configure 面；像 configure 的段
+                            # 超上界才 fail-closed。
+                            _low = seg.lower()
+                            if any(t in _low for t in (
+                                    "cmake", "kun", "strict",
+                                    "-s", "-b", "-d", "-u",
+                                    "preset")):
+                                segs.append((seg, True))
                             continue
                         seg = expanded
                     if seg.startswith(
@@ -904,13 +1009,19 @@ def main() -> int:
         # toolchain/project-include 可 FORCE 覆盖，只放行已知
         # mingw toolchain 字面路径，其余一律报。静态扫描终究是
         # 纵深，根治靠 KunDepContract 的 env/cache 对账（c39）。
+        # token 边界与 shell 分词同口径（R24）：值/pattern
+        # 止于未转义元字符 ;&|()<>（-U*>log / $(echo -U*) /
+        # (cmake ...=ON)），转义空格是词内字符
+        # （{-U\\ *,OTHER} 的单参数 -U * cmake 真清）。
+        _tok = r"(?:\\.|[^\s;&|()<>])"
         strict_assign = re.compile(
-            r"-D\s*KUN_STRICT_DEPS(?::[A-Za-z]+)?=([^\s]*)")
-        unset_arg = re.compile(r"(?:^|\s)-U\s*([^\s]+)")
+            r"-D\s*KUN_STRICT_DEPS(?::[A-Za-z]+)?=(" + _tok + r"*)")
+        unset_arg = re.compile(
+            r"(?:^|[\s;&|()<>`])-U\s*(" + _tok + r"+)")
         cache_script = re.compile(r"(?:^|\s)-C\s*\S")
         toolchain_arg = re.compile(
             r"(?:-D\s*CMAKE_TOOLCHAIN_FILE(?::[A-Za-z]+)?=|--toolchain[=\s])"
-            r"([^\s]+)")
+            r"(" + _tok + r"+)")
         project_include = re.compile(
             r"-D\s*CMAKE_PROJECT_(?:TOP_LEVEL_)?INCLUDES?(?:_BEFORE)?"
             r"(?::[A-Za-z]+)?=")
@@ -929,6 +1040,27 @@ def main() -> int:
                 probs.append(f"{label} contains custom-toolchain "
                              "opt-in (command-line only, never "
                              "committed)")
+            # opt-out/opt-in 名被 brace 切开的非 configure 行
+            # （R24）：export KUN_ALLOW_{UNVERIFIED_DEPS,FOO}=ON
+            # 整文子串查不到，展开后同查；ps1 无 brace
+            # expansion 不走展开。
+            if not label.endswith(".ps1"):
+                _exp_lines, _unscannable = brace_expanded_relevant(text)
+                if _unscannable:
+                    probs.append(
+                        f"{label} brace expansion unscannable "
+                        "(over expansion cap, fail-closed)")
+                for _ln in _exp_lines:
+                    for _name, _what in (
+                            ("KUN_ALLOW_UNVERIFIED",
+                             "unverified opt-out"),
+                            ("KUN_ALLOW_CUSTOM_TOOLCHAIN",
+                             "custom-toolchain opt-in")):
+                        if _name in _ln and _name not in text:
+                            probs.append(
+                                f"{label} contains {_what} "
+                                f"(brace-split spelling): "
+                                f"{_ln.strip()[:90]}")
             for seg, brace_unscannable in configure_segments(
                     text,
                     expand_brace=not label.endswith(".ps1")):
@@ -965,7 +1097,12 @@ def main() -> int:
                     # pattern 含 $/反引号（变量/命令替换展开
                     # 不可核实）与 ps1 面同口径 fail-closed：
                     # -U$pat 展开值可以是任意 glob。
-                    pat_unesc = re.sub(r"\\(.)", r"\1", pat)
+                    # 单参数 "-U *"（转义空格拼写）cmake 按
+                    # pattern * 真清：-U 后前导空白不入
+                    # pattern，尾随空白入（实测不清），只
+                    # lstrip 不 strip（R24）。
+                    pat_unesc = re.sub(
+                        r"\\(.)", r"\1", pat).lstrip(" \t")
                     if "$" in pat or "`" in pat \
                             or cmake_glob_clears_strict(pat_unesc):
                         probs.append(
@@ -986,7 +1123,8 @@ def main() -> int:
                         f"(can FORCE-override strict): {seg[:90]}")
                 if workflow:
                     m_env = re.search(
-                        r"(?:^|\s)(?:export\s+)?KUN_STRICT_DEPS=([^\s]+)",
+                        r"(?:^|\s)(?:export\s+)?KUN_STRICT_DEPS=("
+                        + _tok + r"+)",
                         norm)
                     if m_env and m_env.group(1).upper() != "ON":
                         probs.append(
@@ -1014,27 +1152,28 @@ def main() -> int:
             表达式、$GITHUB_ENV 写入——值不是字面 ON 一律报，
             不靠行尾锚正则（R7 双席亲跑三形态全假过）。"""
             probs = []
+            # 续行零宽合并（R24）：KUN_STRICT_DEPS={ON,\\
+            # <换行>OFF} 运行时末行 OFF，逐行扫查不到。
             body = "\n".join(
-                ln for ln in text.splitlines()
+                ln for ln in logical_shell_lines(text)
                 if not ln.strip().startswith("#"))
-            # shell 行 brace expansion（R23）：printf '%s\\n'
-            # KUN_STRICT_DEPS={ON,OFF} >> $GITHUB_ENV 运行时
-            # 写两行、末行 OFF，未展开文本查不到。只展开含
-            # KUN_STRICT_DEPS= 的行（YAML flow mapping 的
-            # env: {...} 是冒号口径、不冒充 shell 展开），
-            # 展开行与原文同扫；超上界 fail-closed。
-            for ln in body.splitlines():
-                if "KUN_STRICT_DEPS=" not in ln:
-                    continue
-                expanded = brace_expand(ln)
-                if expanded is None:
-                    probs.append(
-                        f"{label} strict env brace expansion "
-                        "unscannable (over expansion cap, "
-                        "fail-closed)")
-                elif expanded != ln:
-                    body += "\n" + expanded
-            for m in re.finditer(r"KUN_STRICT_DEPS\s*:\s*([^\n#,}]+)",
+            # shell 行 brace expansion（R23/R24）：
+            # printf '%s\\n' KUN_STRICT_DEPS={ON,OFF} 与
+            # 名字切开 KUN_STRICT_{DEPS,X}=OFF /
+            # export KUN_STRICT_{DEPS=OFF,FOO=1} 运行时都
+            # 写 OFF，未展开文本/字面等号前置过滤查不到。
+            # 含标记片段的行先展开再同扫（YAML flow
+            # mapping 含空白不展开、不误报）；超上界
+            # fail-closed，无关大 brace 不进展开。
+            _exp_lines, _unscannable = brace_expanded_relevant(body)
+            if _unscannable:
+                probs.append(
+                    f"{label} strict env brace expansion "
+                    "unscannable (over expansion cap, "
+                    "fail-closed)")
+            for _ln in _exp_lines:
+                body += "\n" + _ln
+            for m in re.finditer(r"KUN_STRICT_DEPS\s*:\s*([^\n#,}\s]+)",
                                  body):
                 val = m.group(1).strip().strip("\"'").strip()
                 if val != "ON":
@@ -2466,6 +2605,25 @@ def main() -> int:
             "-DKUN_ALLOW_{UNVERIFIED_DEPS,X}=ON",
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
             "-UKUN_STRICT_DEP{S..T}",
+            # R24 双席：brace 词边界元字符贴边、续行切开、
+            # -U token 边界（转义空格/命令替换）、opt-out
+            # 独立 export 行切名。
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{*,OTHER}>/tmp/log",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{*,OTHER}2>/dev/null",
+            "(cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{*,OTHER})",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U*>log",
+            r"cmake -S . -B b -DKUN_STRICT_DEPS=ON {-U\ *,OTHER}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "$(echo -U{*,OTHER})",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON $(echo -U*)",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U{*,\\\nOTHER}",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-D{KUN_STRICT_DEPS=OFF,\\\nX=1}",
+            "export KUN_ALLOW_{UNVERIFIED_DEPS,FOO}=ON",
+            "export KUN_ALLOW_{CUSTOM_TOOLCHAIN,FOO}=ON",
             "cmake3 -S . -B b",
             "$CMAKE -S . -B b",
             "${CMAKE} -S . -B b",
@@ -2501,6 +2659,13 @@ def main() -> int:
             'cmake -S . -B b -DKUN_STRICT_DEPS=ON -U"{*,OTHER}"',
             r"cmake -S . -B b -DKUN_STRICT_DEPS=ON -U\{*,OTHER}",
             'cmake -S . -B b "-DKUN_STRICT_DEPS=ON"',
+            # R24：元字符贴边合法对照、子shell 合法、
+            # 无关大 brace 不误报。
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U{OTHER_*,FOO}>/tmp/log",
+            "(cmake -S . -B b -DKUN_STRICT_DEPS=ON)",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON 2>&1",
+            "echo {1..99999}",
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
             "-DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake",
         ]
@@ -2521,7 +2686,13 @@ def main() -> int:
                 # R23：brace expansion 写 $GITHUB_ENV 两行、
                 # 末行 OFF，未展开文本查不到。
                 'run: printf "%s\\n" KUN_STRICT_DEPS={ON,OFF} '
-                '>> "$GITHUB_ENV"\n']:
+                '>> "$GITHUB_ENV"\n',
+                # R24：名字切开与续行切开的 env brace。
+                'run: printf "%s\\n" KUN_STRICT_{DEPS=OFF,FOO=1} '
+                '>> "$GITHUB_ENV"\n',
+                'run: export KUN_STRICT_{DEPS,X}=OFF\n',
+                'run: printf "%s\\n" KUN_STRICT_DEPS={ON,\\\n'
+                'OFF} >> "$GITHUB_ENV"\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
@@ -2529,6 +2700,15 @@ def main() -> int:
                 'env: {KUN_STRICT_DEPS: "ON"}\n']:
             if env_override_problems(good_env, "synth") \
                     or not has_top_level_env_on(good_env):
+                problems.append(f"env scanner false-positive: {good_env!r}")
+        # R24：flow mapping 合法、无关大 brace、名字切开
+        # 但值 ON 不误报（只断言 env 面）。
+        for good_env in [
+                'env: {KUN_STRICT_DEPS: ON, OTHER: x}\n',
+                'run: echo {1..99999}\n',
+                'run: printf "%s\\n" KUN_STRICT_{DEPS=ON,FOO=1} '
+                '>> "$GITHUB_ENV"\n']:
+            if env_override_problems(good_env, "synth"):
                 problems.append(f"env scanner false-positive: {good_env!r}")
         for bad_preset in [
                 '{"configurePresets":[{"name":"x",'
