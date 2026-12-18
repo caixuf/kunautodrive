@@ -5,8 +5,9 @@
  * @file ipc_channel.h
  * @brief 跨进程共享内存通信通道
  *
- * 基于 POSIX shm_open + mmap + 命名信号量实现，
- * 复用现有 Message 结构，接口对齐 message_bus。
+ * POSIX: shm_open + mmap + 段内 process-shared mutex/cond；
+ * Windows: 命名 file mapping + 命名 mutex/event。复用现有
+ * Message 结构，接口对齐 message_bus。
  *
  * 典型用法（发布进程）：
  *   IpcChannel* ch = ipc_channel_open("adas_lidar", IPC_ROLE_PUBLISHER, 32);
@@ -15,7 +16,8 @@
  * 典型用法（订阅进程）：
  *   IpcChannel* ch = ipc_channel_open("adas_lidar", IPC_ROLE_SUBSCRIBER, 32);
  *   ipc_channel_subscribe(ch, on_lidar, NULL);
- *   ipc_channel_spin(ch);   // 阻塞循环，收到消息后调用回调
+ *   ipc_channel_start(ch);  // 后台接收线程回调投递
+ *   ipc_channel_stop(ch);
  */
 
 #include "message_bus.h"   /* 复用 Message, MessageCallback */
@@ -51,6 +53,24 @@ extern "C" {
  */
 #define IPC_CHANNEL_OWNER_HEARTBEAT_TIMEOUT_SEC 15
 
+/** channel_name 最大长度（字节，不含 NUL）。超长、含 '/' 或
+ * 控制字符的名字在 open 时明确拒绝（NULL/EINVAL），绝不静默
+ * 截断——截断会让不同 channel 撞成同一段/锁/映射名。 */
+#define IPC_CHANNEL_MAX_NAME_LEN 96
+
+/** queue_depth 上限。超限在 open 时明确拒绝，避免超大段
+ * memset/mmap 把创建者与订阅者拖进 OOM；段总大小另有内部
+ * 上限，订阅端采纳外来段时同样校验。存量深度均 <=64。 */
+#define IPC_CHANNEL_MAX_QUEUE_DEPTH 1024
+
+/** ipc_channel_get_health 的最大等待（毫秒）。健康面是报告
+ * 故障的路，本身绝不能被故障劫持：段锁被挂死进程持有、
+ * 接收线程在等待切片里时，health 超过本界即返回 degraded
+ * 快照（原子计数 + degraded=true），不无限期阻塞。段锁的
+ * 获取在 publish/try_read/wait/close 路径同样有界（内部
+ * 100ms），失败显式报错/标 degraded，不无界等待。 */
+#define IPC_CHANNEL_HEALTH_MAX_WAIT_MS 100
+
 /**
  * 混合版本部署契约：同机经 SHM 互通的进程必须同版本（段头布局/
  * version 随版本演进，旧格式段被 fail-closed 拒绝）。magic 只
@@ -60,6 +80,36 @@ extern "C" {
  * 第二个发布者打开同名活段会被明确拒绝（返回 NULL），
  * 不静默 split-brain。发布者死亡/关闭后新发布者可接管建段，
  * 已打开的订阅者自动重连到新代际（见 ipc_channel_get_health）。
+ */
+
+/**
+ * 句柄生命周期契约（状态机，R4）：
+ *
+ *   open ──► OPEN ──start──► RUNNING ──stop──► OPEN
+ *              │                  │
+ *              └──────close───────┴──► CLOSING ──► (引用归零后释放)
+ *
+ * - publish/subscribe/recv_once/health/start/stop 可多线程并发
+ *   调用；与 close 并发时，已进入的操作要么完成要么显式失败
+ *   （ERR_IO；health 返回 degraded 快照），不会 use-after-unmap
+ *   或 use-after-free：close 先转 CLOSING、停接收线程、等在途
+ *   操作排空，再解除映射。
+ * - 引用计数：open 返回 1 个引用。需要跨线程长期持有句柄的
+ *   调用方先 ipc_channel_retain()、用完 ipc_channel_release()；
+ *   close 只释放 open 的那个引用并关闭通道，句柄内存等引用
+ *   归零才释放，CLOSING 后所有操作显式失败/降级。retain 只能
+ *   在已持有引用时调用。未 retain 时，close 返回后任何使用
+ *   都是 use-after-free（与 free 后用指针同级，契约禁止）。
+ * - close 恰好调用一次；CLOSING 期间的第二次 close 是 no-op
+ *   （仍持有引用时）。回调内不得 close/stop 本通道（stop 要
+ *   join 接收线程并等回调返回，自调用会自死锁，内部检测到
+ *   后拒绝执行并打日志，句柄保持原状态）。
+ * - start 已在 RUNNING 时幂等返回 0；stop 正在进行时 start
+ *   返回 ERR_IO（busy），调用方稍后重试，不静默双启接收线程。
+ *   stop 等在途回调返回，回调挂死则 stop 挂死（回调契约）。
+ * - 接收等待不持有本地状态锁（等待者引用 + 旧映射延迟
+ *   解除，换代不关等待者脚下的映射），health 不被等待
+ *   切片饿死；段锁被挂死进程持有时 health 走有界兜底。
  */
 
 /* ── 角色 ─────────────────────────────────────────────── */
@@ -75,9 +125,12 @@ typedef struct IpcChannel IpcChannel;
  * 打开（或创建）一个 IPC 通道
  * @param channel_name  通道名称（用作 shm 名称前缀，无需 '/' 前缀）
  * @param role          IPC_ROLE_PUBLISHER 或 IPC_ROLE_SUBSCRIBER
- * @param queue_depth   发布者的环形缓冲区容量（建议 8~64）。订阅者会映射
+ * @param queue_depth   发布者的环形缓冲区容量（建议 8~64，上限
+ *                      IPC_CHANNEL_MAX_QUEUE_DEPTH，超限拒绝）。订阅者会映射
  *                      发布者已创建的实际容量，避免两端本地 QoS 配置不一致时
  *                      缓冲区越界。
+ * @param channel_name  长度 1..IPC_CHANNEL_MAX_NAME_LEN，不含 '/' 与
+ *                      控制字符，违规拒绝（不截断）。
  * @return 通道指针，失败返回 NULL。订阅者打开时校验段头
  *         magic/version/epoch 与发布者存活：发布进程已退出/已关闭
  *         通道后残留的共享内存段会被拒绝（返回 NULL），残留消息
@@ -94,9 +147,21 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
  */
 void ipc_channel_close(IpcChannel* ch);
 
+/** 增加句柄引用（见生命周期契约）。只能在已持有引用时调用；
+ * 通道已 CLOSING 时返回 NULL。成功返回 ch 本身。 */
+IpcChannel* ipc_channel_retain(IpcChannel* ch);
+
+/** 释放一个 retain 的引用；归零且已 close 时释放句柄内存。
+ * close 负责停线程/标记段关闭/解除映射，release 只管内存，
+ * 不要用 release 代替 close。 */
+void ipc_channel_release(IpcChannel* ch);
+
 /**
- * 发布消息（仅 Publisher 调用）
- * @return 0 成功，-1 失败（队列满或角色错误）
+ * 发布消息（仅 Publisher 调用）。段锁获取有界（100ms）：
+ * 段锁被挂死进程持有时显式失败并计入 health 的
+ * publish_failure_count、标 publisher degraded，下一次成功
+ * 发布清除 degraded，不无限期阻塞发布线程。
+ * @return 0 成功，-1 失败（角色错误/关闭中/段锁超时/段失效）
  */
 int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
                         const void* data, uint32_t size);
@@ -141,9 +206,11 @@ uint64_t ipc_channel_get_drop_count(IpcChannel* ch);
 /* ── 通道健康 / 降级可见性 ────────────────────────────── */
 
 /**
- * 订阅端健康快照。degraded=true 表示发布者已死/已关闭/心跳
- * 超时、订阅端正在按名重连新代际段——此时无新数据投递，
- * 调用方/监控面必须把降级显式展示，不得静默装活。
+ * 通道健康快照。订阅端 degraded=true 表示发布者已死/已关闭/
+ * 心跳超时、订阅端正在按名重连新代际段——此时无新数据投递；
+ * 发布端 degraded=true 表示段已被换代/关闭标记、或最近一次
+ * 发布因段锁超时/段失效失败（成功发布后清除）。调用方/监控
+ * 面必须把降级显式展示，不得静默装活。
  */
 typedef struct {
     bool     degraded;          /**< 发布者失效/重连中 */
@@ -155,16 +222,21 @@ typedef struct {
     uint64_t epoch;             /**< 当前绑定的段代际（0=未绑定） */
     int32_t  owner_pid;         /**< 当前段发布者 pid（0=无） */
     double   heartbeat_age_sec; /**< 距最近 publish 的秒数（无段=大值） */
+    uint64_t publish_failure_count; /**< 发布端累计失败发布次数 */
 } IpcChannelHealth;
 
 /**
- * 读取健康快照（ch 为 NULL 返回 -1）。线程安全：可与接收
- * 线程的代际重连（swap/unmap）并发调用，快照在本地互斥下
- * 一致读取，不会读到已解除映射的段。heartbeat 未来偏斜
- * >1s 与消息新鲜度门同口径判 stale（degraded）。 */
+ * 读取健康快照（ch 为 NULL 返回 -1）。线程安全且有界：可与
+ * 接收线程的代际重连（swap/unmap）、close 并发调用；等待
+ * 本地状态锁超过 IPC_CHANNEL_HEALTH_MAX_WAIT_MS 即返回
+ * degraded 快照（不读段），总延迟有界，健康面不被它要报告
+ * 的挂死故障劫持。draining 按当前游标与段 head 动态计算，
+ * 不滞后一帧。heartbeat 未来偏斜 >1s 与消息新鲜度门同
+ * 口径判 stale（degraded）。 */
 int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out);
 
-/** 订阅端是否处于降级（发布者失效/重连中）。 */
+/** 通道是否处于降级（订阅端发布者失效/重连中，或发布端
+ * 段失效/最近发布失败）。 */
 bool ipc_channel_is_degraded(IpcChannel* ch);
 
 /**

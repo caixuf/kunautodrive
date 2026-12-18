@@ -34,7 +34,9 @@
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <fcntl.h>
+#include <time.h>
 #endif
 
 /* ── 测试宏（与 test_new_modules.c 保持一致风格）──────────── */
@@ -978,11 +980,17 @@ static void test_ipc_pid_reuse_starttime_mismatch(void) {
         if (field == 22 && tok) start = strtoull(tok, NULL, 10);
     }
     ASSERT(start != 0, "starttime parse failed");
-    uint64_t* qwords = (uint64_t*)p;
-    size_t nq = (size_t)st.st_size / sizeof(uint64_t);
+    /* The segment file can appear before the publisher finishes
+     * writing the header (load-dependent): rescan for a few
+     * seconds instead of assuming first sight means ready. */
     int tampered = 0;
-    for (size_t i = 0; i < nq && !tampered; i++) {
-        if (qwords[i] == start) { qwords[i] = start + 1; tampered = 1; }
+    for (int attempt = 0; attempt < 250 && !tampered; attempt++) {
+        uint64_t* qwords = (uint64_t*)p;
+        size_t nq = (size_t)st.st_size / sizeof(uint64_t);
+        for (size_t i = 0; i < nq && !tampered; i++) {
+            if (qwords[i] == start) { qwords[i] = start + 1; tampered = 1; }
+        }
+        if (!tampered) usleep(20000);
     }
     munmap(p, (size_t)st.st_size);
     close(fd);
@@ -1135,6 +1143,8 @@ static void test_ipc_draining_state_explicit(void) {
     IpcChannelHealth h;
     ASSERT(ipc_channel_get_health(sub, &h) == 0, "health failed");
     ASSERT(h.degraded, "closed publisher not degraded");
+    ASSERT(h.draining,
+           "draining not dynamic before first drain read (lag)");
     ASSERT(ipc_channel_recv_once(sub, 1000) == 0, "drain recv 1 failed");
     ASSERT(ipc_channel_get_health(sub, &h) == 0, "health2 failed");
     ASSERT(h.degraded && h.draining,
@@ -1306,6 +1316,345 @@ static void test_ipc_concurrent_health_restart_stress(void) {
     PASS();
 }
 
+/* ── R4 must-fix regressions ─────────────────────────────── */
+
+static uint64_t r4_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+#if !defined(_WIN32)
+static void test_ipc_name_depth_limits(void) {
+    TEST("ipc limits: overlong name/depth rejected, max ok (H1)");
+    char long_name[128];
+    memset(long_name, 'a', 97);
+    long_name[97] = '\0';
+    ASSERT(ipc_channel_open(long_name, IPC_ROLE_PUBLISHER, 8) == NULL,
+           "97-char name accepted (truncation collision)");
+    ASSERT(ipc_channel_open("test_r4_depth", IPC_ROLE_PUBLISHER,
+                            IPC_CHANNEL_MAX_QUEUE_DEPTH + 1) == NULL,
+           "depth over cap accepted");
+    ASSERT(ipc_channel_open("test_r4_depth", IPC_ROLE_PUBLISHER,
+                            UINT32_MAX) == NULL,
+           "huge depth accepted (OOM memset)");
+    ASSERT(ipc_channel_open("bad/name", IPC_ROLE_PUBLISHER, 8) == NULL,
+           "slash name accepted");
+    ASSERT(ipc_channel_open("", IPC_ROLE_PUBLISHER, 8) == NULL,
+           "empty name accepted");
+    /* Boundary values must work: 96-char name, max depth. */
+    char max_name[128];
+    memset(max_name, 'b', IPC_CHANNEL_MAX_NAME_LEN);
+    max_name[IPC_CHANNEL_MAX_NAME_LEN] = '\0';
+    /* Unique-ish suffix inside the limit. */
+    snprintf(max_name + IPC_CHANNEL_MAX_NAME_LEN - 12, 13, "_%ld",
+             (long)getpid());
+    stale_test_unlink(max_name);
+    IpcChannel* pub = ipc_channel_open(max_name, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "96-char name refused");
+    ipc_channel_close(pub);
+    stale_test_unlink(max_name);
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "maxdepth");
+    stale_test_unlink(channel);
+    pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER,
+                           IPC_CHANNEL_MAX_QUEUE_DEPTH);
+    ASSERT(pub != NULL, "max depth refused");
+    ipc_channel_close(pub);
+    stale_test_unlink(channel);
+    PASS();
+}
+
+static void test_ipc_health_bounded_hung_segment_lock(void) {
+    TEST("ipc health bounded: hung segment lock (H2/G3)");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "hunglock");
+    stale_test_unlink(channel);
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(sub != NULL, "subscriber open failed");
+    LocalCounter c; memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    ipc_channel_subscribe(sub, local_counter_cb, &c);
+    ASSERT(ipc_channel_start(sub) == 0, "subscriber start failed");
+    int v = 1;
+    ASSERT(ipc_channel_publish(pub, "t/hung", "pub", &v, sizeof(v)) == 0,
+           "initial publish failed");
+
+    /* Child process grabs the segment mutex and hangs holding it:
+     * robust mutexes rescue a dead owner, not a hung one. */
+    int pipefd[2];
+    ASSERT(pipe(pipefd) == 0, "pipe failed");
+    pid_t kid = fork();
+    ASSERT(kid >= 0, "fork failed");
+    if (kid == 0) {
+        close(pipefd[0]);
+        char name[160];
+        snprintf(name, sizeof(name), "/%s_shm", channel);
+        int fd = shm_open(name, O_RDWR, 0600);
+        if (fd < 0) _exit(2);
+        struct stat st;
+        if (fstat(fd, &st) != 0) _exit(3);
+        void* ptr = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE,
+                         MAP_SHARED, fd, 0);
+        if (ptr == MAP_FAILED) _exit(4);
+        /* Segment mutex is the first header field. */
+        if (pthread_mutex_lock((pthread_mutex_t*)ptr) != 0) _exit(5);
+        char ready = 'R';
+        if (write(pipefd[1], &ready, 1) != 1) _exit(6);
+        for (;;) pause();
+    }
+    close(pipefd[1]);
+    char ready = 0;
+    ASSERT(read(pipefd[0], &ready, 1) == 1 && ready == 'R',
+           "lock holder child did not grab segment mutex");
+    close(pipefd[0]);
+
+    uint64_t t0 = r4_now_ms();
+    int pub_rc = ipc_channel_publish(pub, "t/hung", "pub", &v, sizeof(v));
+    uint64_t pub_ms = r4_now_ms() - t0;
+    IpcChannelHealth h;
+    t0 = r4_now_ms();
+    int health_rc = ipc_channel_get_health(pub, &h);
+    uint64_t health_ms = r4_now_ms() - t0;
+    /* Subscriber degraded is marked by the receive path hitting
+     * the segment-lock timeout; poll briefly for the mark while
+     * each individual health call stays bounded. */
+    IpcChannelHealth hs;
+    int sub_health_rc = -1;
+    uint64_t sub_health_ms = 0;
+    for (int i = 0; i < 40; i++) {
+        t0 = r4_now_ms();
+        sub_health_rc = ipc_channel_get_health(sub, &hs);
+        sub_health_ms = r4_now_ms() - t0;
+        if (sub_health_rc == 0 && hs.degraded) break;
+        usleep(50000);
+    }
+
+    kill(kid, SIGKILL);
+    int status = 0;
+    waitpid(kid, &status, 0);
+
+    /* Robust mutex: after the holder dies, publish recovers. */
+    int recovered = 0;
+    for (int i = 0; i < 50 && !recovered; i++) {
+        recovered = ipc_channel_publish(pub, "t/hung", "pub", &v,
+                                        sizeof(v)) == 0;
+        if (!recovered) usleep(100000);
+    }
+    IpcChannelHealth h2;
+    int health2_rc = ipc_channel_get_health(pub, &h2);
+    ipc_channel_stop(sub);
+    ipc_channel_close(sub);
+    ipc_channel_close(pub);
+    stale_test_unlink(channel);
+
+    ASSERT(pub_rc != 0, "publish succeeded under hung segment lock");
+    ASSERT(pub_ms < 1000, "publish blocked %llums under hung lock",
+           (unsigned long long)pub_ms);
+    ASSERT(health_rc == 0 && health_ms < 500,
+           "publisher health blocked %llums", (unsigned long long)health_ms);
+    ASSERT(h.degraded, "publisher health not degraded after lock timeout");
+    ASSERT(h.publish_failure_count >= 1,
+           "publish_failure_count=%llu",
+           (unsigned long long)h.publish_failure_count);
+    ASSERT(sub_health_rc == 0 && sub_health_ms < 500,
+           "subscriber health blocked %llums",
+           (unsigned long long)sub_health_ms);
+    ASSERT(hs.degraded, "subscriber health not degraded under hung lock");
+    ASSERT(recovered, "publish did not recover after lock holder died");
+    ASSERT(health2_rc == 0 && !h2.degraded,
+           "publisher still degraded after successful publish");
+    PASS();
+}
+
+static void test_ipc_publisher_lock_bounded(void) {
+    TEST("ipc publisher lock: held flock refuses bounded (G2)");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "lockbound");
+    stale_test_unlink(channel);
+    char lock_path[224];
+    snprintf(lock_path, sizeof(lock_path), "/dev/shm/flowipc_%s_pub.lock",
+             channel);
+    int fd = open(lock_path, O_CREAT | O_RDWR, 0600);
+    ASSERT(fd >= 0, "open lock file failed");
+    ASSERT(flock(fd, LOCK_EX) == 0, "flock lock file failed");
+    uint64_t t0 = r4_now_ms();
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    uint64_t elapsed = r4_now_ms() - t0;
+    flock(fd, LOCK_UN);
+    close(fd);
+    if (pub) ipc_channel_close(pub);
+    ASSERT(pub == NULL, "publisher created while flock held");
+    ASSERT(elapsed < 3000, "publisher open blocked %llums on flock",
+           (unsigned long long)elapsed);
+    pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open after flock release failed");
+    ipc_channel_close(pub);
+    stale_test_unlink(channel);
+    PASS();
+}
+
+typedef struct {
+    IpcChannel* pub;
+    _Atomic int successes;
+    _Atomic int failures;
+} R4PublishLoop;
+
+static void* r4_publish_loop_fn(void* arg) {
+    R4PublishLoop* pl = (R4PublishLoop*)arg;
+    static uint8_t payload[8192];  /* > inline: arena path */
+    memset(payload, 0x5a, sizeof(payload));
+    for (;;) {
+        if (ipc_channel_publish(pl->pub, "t/lifecycle", "pub", payload,
+                                sizeof(payload)) == 0)
+            atomic_fetch_add_explicit(&pl->successes, 1,
+                                      memory_order_relaxed);
+        else {
+            atomic_fetch_add_explicit(&pl->failures, 1,
+                                      memory_order_relaxed);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void test_ipc_lifecycle_close_concurrent(void) {
+    TEST("ipc lifecycle: close vs publish/health, retain (G1)");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "lifecycle");
+    stale_test_unlink(channel);
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    ASSERT(ipc_channel_retain(pub) == pub, "retain failed");
+    R4PublishLoop pl; memset(&pl, 0, sizeof(pl));
+    pl.pub = pub;
+    pthread_t th;
+    ASSERT(pthread_create(&th, NULL, r4_publish_loop_fn, &pl) == 0,
+           "publish thread create failed");
+    usleep(150000);
+    ipc_channel_close(pub);  /* drains in-flight arena publish */
+    pthread_join(th, NULL);
+    /* Tombstone semantics while our reference is held. */
+    IpcChannelHealth h;
+    ASSERT(ipc_channel_get_health(pub, &h) == 0 && h.degraded,
+           "health after close not degraded");
+    int v = 1;
+    ASSERT(ipc_channel_publish(pub, "t/lifecycle", "pub", &v,
+                               sizeof(v)) != 0,
+           "publish after close succeeded");
+    ASSERT(ipc_channel_retain(pub) == NULL, "retain after close succeeded");
+    ipc_channel_close(pub);  /* second close: no-op */
+    ipc_channel_release(pub);
+    stale_test_unlink(channel);
+    int successes = atomic_load_explicit(&pl.successes, memory_order_relaxed);
+    int failures = atomic_load_explicit(&pl.failures, memory_order_relaxed);
+    ASSERT(successes > 0, "no publish succeeded before close");
+    ASSERT(failures == 1, "publish loop failures=%d, want exactly 1",
+           failures);
+    PASS();
+}
+
+static void* r4_stop_fn(void* arg) {
+    ipc_channel_stop((IpcChannel*)arg);
+    return NULL;
+}
+
+static void test_ipc_start_stop_state_machine(void) {
+    TEST("ipc lifecycle: start/stop state machine");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "startstop");
+    stale_test_unlink(channel);
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(sub != NULL, "subscriber open failed");
+    LocalCounter c; memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    ipc_channel_subscribe(sub, local_counter_cb, &c);
+    ASSERT(ipc_channel_start(sub) == 0, "start failed");
+    ASSERT(ipc_channel_start(sub) == 0, "second start not idempotent");
+    /* Concurrent stoppers: exactly one joins, the other waits. */
+    pthread_t t1, t2;
+    ASSERT(pthread_create(&t1, NULL, r4_stop_fn, sub) == 0, "stopper1");
+    ASSERT(pthread_create(&t2, NULL, r4_stop_fn, sub) == 0, "stopper2");
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    ipc_channel_stop(sub);  /* already stopped: no-op */
+    ASSERT(ipc_channel_start(sub) == 0, "restart after stop failed");
+    int v = 7;
+    ASSERT(ipc_channel_publish(pub, "t/startstop", "pub", &v,
+                               sizeof(v)) == 0, "publish failed");
+    int got = 0;
+    for (int i = 0; i < 50 && !got; i++) {
+        pthread_mutex_lock(&c.m);
+        got = (c.count >= 1 && c.last_val == 7);
+        pthread_mutex_unlock(&c.m);
+        if (!got) usleep(100000);
+    }
+    ipc_channel_stop(sub);
+    ipc_channel_close(sub);
+    ipc_channel_close(pub);
+    stale_test_unlink(channel);
+    ASSERT(got, "message not received after restart");
+    PASS();
+}
+
+typedef struct {
+    char name[96];
+    uint64_t epoch;
+    ShmArena* arena;
+} R4ArenaCreator;
+
+static void* r4_arena_create_fn(void* arg) {
+    R4ArenaCreator* ac = (R4ArenaCreator*)arg;
+    ac->arena = shm_arena_create_epoch(ac->name, 2u, 65536, ac->epoch);
+    return NULL;
+}
+
+static void test_shm_arena_create_serialized_replace(void) {
+    TEST("shm arena: serialized create, successor unlink guard (G4)");
+    char name[96];
+    snprintf(name, sizeof(name), "test_arena_r4_%ld", (long)getpid());
+    ShmArena* a = shm_arena_create_epoch(name, 2u, 65536, 111);
+    ASSERT(a != NULL, "arena A create failed");
+    ShmArena* b = shm_arena_create_epoch(name, 2u, 65536, 222);
+    ASSERT(b != NULL, "arena B replace failed");
+    shm_arena_destroy(a, true);  /* must not unlink B's segment */
+    ShmArena* opened = shm_arena_open_epoch(name, 222);
+    ASSERT(opened != NULL, "successor arena unlinked by predecessor");
+    shm_arena_destroy(opened, false);
+    shm_arena_destroy(b, true);
+    ASSERT(shm_arena_open_epoch(name, 222) == NULL,
+           "arena still openable after owner unlink");
+
+    /* Concurrent creators: all succeed serialized, exactly one
+     * epoch is the live segment afterwards. */
+    R4ArenaCreator creators[4];
+    pthread_t threads[4];
+    for (int i = 0; i < 4; i++) {
+        memset(&creators[i], 0, sizeof(creators[i]));
+        snprintf(creators[i].name, sizeof(creators[i].name), "%s", name);
+        creators[i].epoch = (uint64_t)(1000 + i);
+        ASSERT(pthread_create(&threads[i], NULL, r4_arena_create_fn,
+                              &creators[i]) == 0, "creator thread");
+    }
+    for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+    int created = 0, live = 0;
+    for (int i = 0; i < 4; i++) {
+        if (creators[i].arena) created++;
+        ShmArena* o = shm_arena_open_epoch(name, creators[i].epoch);
+        if (o) { live++; shm_arena_destroy(o, false); }
+    }
+    for (int i = 0; i < 4; i++)
+        if (creators[i].arena) shm_arena_destroy(creators[i].arena, true);
+    ASSERT(created == 4, "concurrent creators succeeded %d/4", created);
+    ASSERT(live == 1, "live arena epochs=%d, want exactly 1", live);
+    PASS();
+}
+#endif /* !_WIN32 */
+
 static void test_transport_fallback_retry_recovers(void) {
     TEST("transport fallback: periodic IPC retry recovers");
     char topic[96];
@@ -1429,6 +1778,12 @@ int main(void) {
     test_ipc_publisher_lock_fail_closed();
     test_shm_arena_permissions_0600();
     test_ipc_concurrent_health_restart_stress();
+    test_ipc_name_depth_limits();
+    test_ipc_health_bounded_hung_segment_lock();
+    test_ipc_publisher_lock_bounded();
+    test_ipc_lifecycle_close_concurrent();
+    test_ipc_start_stop_state_machine();
+    test_shm_arena_create_serialized_replace();
     test_transport_fallback_retry_recovers();
 #endif
     test_ipc_heartbeat_future_skew();

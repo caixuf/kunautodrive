@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/file.h>
 #endif
 
 typedef struct {
@@ -33,6 +34,8 @@ _Static_assert(sizeof(ShmArenaHeader) == 64, "ShmArenaHeader must be 64 bytes");
 struct ShmArena {
     char            shm_name[SHM_ARENA_NAME_MAX];
     int             fd;
+    dev_t           seg_dev;   /* identity for safe unlink */
+    ino_t           seg_ino;
     void*           map_base;
     size_t          map_size;
     ShmArenaHeader* hdr;
@@ -54,6 +57,46 @@ static void normalize_shm_name(const char* name, char* out, size_t out_sz) {
     }
 }
 
+#define SHM_ARENA_MAX_CAPACITY (256u * 1024u * 1024u)
+#define SHM_ARENA_CREATE_LOCK_TIMEOUT_MS 1000
+
+/* Per-name creation lock (R4 G4): unlink+O_EXCL create+init is
+ * one critical section, so two direct creators cannot unlink
+ * each other's segment mid-init. Bounded wait; squatted or
+ * unownable lock files refuse creation explicitly. Returns the
+ * lock fd (close to release) or -1. */
+#if !defined(_WIN32)
+static int arena_create_lock(const char* shm_name) {
+    char base[SHM_ARENA_NAME_MAX];
+    snprintf(base, sizeof(base), "%s",
+             shm_name[0] == '/' ? shm_name + 1 : shm_name);
+    for (char* q = base; *q; q++) {
+        char c = *q;
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) *q = '_';
+    }
+    char lock_path[SHM_ARENA_NAME_MAX + 32];
+    snprintf(lock_path, sizeof(lock_path), "/dev/shm/%s_arena.lock", base);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    struct stat lst;
+    if (fstat(fd, &lst) != 0 || lst.st_uid != getuid() ||
+        !S_ISREG(lst.st_mode) || fchmod(fd, 0600) != 0) {
+        close(fd);
+        return -1;
+    }
+    for (int waited = 0; waited <= SHM_ARENA_CREATE_LOCK_TIMEOUT_MS;
+         waited += 10) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno != EWOULDBLOCK) break;
+        usleep(10000);
+    }
+    close(fd);
+    return -1;
+}
+#endif
+
 static size_t align_up_sz(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
 }
@@ -67,7 +110,10 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     (void)epoch;
     return NULL;
 #else
+    if (!name || !name[0] || strchr(name + (name[0] == '/' ? 1 : 0), '/'))
+        return NULL;
     if (data_capacity == 0) data_capacity = SHM_ARENA_DEFAULT_CAPACITY;
+    if (data_capacity > SHM_ARENA_MAX_CAPACITY) return NULL;
     data_capacity = align_up_sz(data_capacity, 4096u);
 
     ShmArena* a = (ShmArena*)calloc(1, sizeof(ShmArena));
@@ -75,23 +121,45 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     a->fd = -1;
     a->is_writer = true;
     normalize_shm_name(name, a->shm_name, sizeof(a->shm_name));
+    /* Reject names that would truncate into another arena's. */
+    if (strlen(name) + (name[0] == '/' ? 0 : 1) >= sizeof(a->shm_name)) {
+        free(a);
+        return NULL;
+    }
+
+    int lock_fd = arena_create_lock(a->shm_name);
+    if (lock_fd < 0) {
+        free(a);
+        return NULL;
+    }
 
     /* Checked unlink (R3 M3): a stale segment we cannot remove
      * must not be silently adopted; ENOENT is the only benign
      * failure. Permissions unified to 0600 (R3 M5), same as the
-     * channel segment — the arena carries the same payloads. */
+     * channel segment — the arena carries the same payloads.
+     * The whole replace+init runs under the creation lock (R4
+     * G4), so a concurrent creator waits, then replaces a fully
+     * initialized segment instead of unlinking a half-built one. */
     if (shm_unlink(a->shm_name) != 0 && errno != ENOENT) {
+        close(lock_fd);
         free(a);
         return NULL;
     }
     a->fd = shm_open(a->shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
     if (a->fd < 0) {
+        close(lock_fd);
         free(a);
         return NULL;
+    }
+    struct stat seg_st;
+    if (fstat(a->fd, &seg_st) == 0) {
+        a->seg_dev = seg_st.st_dev;
+        a->seg_ino = seg_st.st_ino;
     }
     if (fchmod(a->fd, 0600) != 0) {
         close(a->fd);
         shm_unlink(a->shm_name);
+        close(lock_fd);
         free(a);
         return NULL;
     }
@@ -100,6 +168,7 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     if (ftruncate(a->fd, (off_t)a->map_size) != 0) {
         close(a->fd);
         shm_unlink(a->shm_name);
+        close(lock_fd);
         free(a);
         return NULL;
     }
@@ -109,6 +178,7 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
         a->map_base = NULL;
         close(a->fd);
         shm_unlink(a->shm_name);
+        close(lock_fd);
         free(a);
         return NULL;
     }
@@ -125,6 +195,7 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     /* Publish: fence + release-store ready last. */
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&a->hdr->ready, 1, memory_order_release);
+    close(lock_fd);  /* releases creation flock */
     return a;
 #endif
 }
@@ -157,6 +228,10 @@ ShmArena* shm_arena_open_epoch(const char* name, uint64_t epoch) {
     a->fd = -1;
     a->is_writer = false;
     normalize_shm_name(name, a->shm_name, sizeof(a->shm_name));
+    if (strlen(name) + (name[0] == '/' ? 0 : 1) >= sizeof(a->shm_name)) {
+        free(a);
+        return NULL;
+    }
 
     a->fd = shm_open(a->shm_name, O_RDONLY, 0);
     if (a->fd < 0) {
@@ -165,6 +240,10 @@ ShmArena* shm_arena_open_epoch(const char* name, uint64_t epoch) {
     }
 
     struct stat st;
+    if (fstat(a->fd, &st) == 0) {
+        a->seg_dev = st.st_dev;
+        a->seg_ino = st.st_ino;
+    }
     if (fstat(a->fd, &st) != 0 || (size_t)st.st_size <= sizeof(ShmArenaHeader)) {
         close(a->fd);
         free(a);
@@ -224,8 +303,17 @@ void shm_arena_destroy(ShmArena* arena, bool unlink_shm) {
     if (arena->fd >= 0) {
         close(arena->fd);
     }
-    if (unlink_shm && arena->shm_name[0]) {
-        shm_unlink(arena->shm_name);
+    if (unlink_shm && arena->shm_name[0] && arena->seg_ino != 0) {
+        /* Only unlink if the name still points at our inode: a
+         * replaced arena's destroy must not unlink its successor. */
+        char path[SHM_ARENA_NAME_MAX + 16];
+        snprintf(path, sizeof(path), "/dev/shm/%s",
+                 arena->shm_name[0] == '/' ? arena->shm_name + 1
+                                           : arena->shm_name);
+        struct stat st;
+        if (stat(path, &st) == 0 && st.st_dev == arena->seg_dev &&
+            st.st_ino == arena->seg_ino)
+            shm_unlink(arena->shm_name);
     }
     free(arena);
 #endif
