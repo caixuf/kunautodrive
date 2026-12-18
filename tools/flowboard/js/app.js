@@ -3106,7 +3106,7 @@ function updateTopicStats() {
   var sum = summarizeTopics(ts);
   _summaryChips('qos-summary', ts.length ? [
     { value: String(sum.count), label: '话题' },
-    { value: sum.ratio === null ? '—' : (sum.ratio * 100).toFixed(1) + '%', label: '投递率', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok' },
+    { value: sum.ratio === null ? '—' : (Math.min(99.9, sum.ratio * 100)).toFixed(1) + '%', label: '投递率', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok' },
     { value: fmtCount(sum.drop), label: '总丢包', tone: sum.drop ? 'bad' : 'ok' },
     { value: fmtCount(sum.deadline), label: '截止超时', tone: sum.deadline ? 'bad' : 'ok' },
     { value: fmtLatUs(sum.maxLatUs), label: '最大平均延迟', tone: 'warn' },
@@ -3218,7 +3218,7 @@ function updateProcessTopics() {
     { value: String(sum.count), label: '端点' },
     { value: String(sum.pub + sum.pubsub), label: '发布端', tone: 'ok' },
     { value: String(sum.sub + sum.pubsub), label: '订阅端' },
-    { value: sum.active + '/' + sum.count, label: '发布端活跃(推断)', tone: sum.active < sum.count ? 'warn' : 'ok' },
+    { value: sum.active + '/' + (sum.pub + sum.pubsub), label: '发布端活跃(推断)', tone: sum.active < sum.count ? 'warn' : 'ok' },
   ] : []);
   if (!endpoints.length) {
     _emptyBox(document.getElementById('process-topics'), 'matrix');
