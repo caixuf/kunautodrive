@@ -1822,6 +1822,21 @@ def run_all_checks() -> int:
               any("INCONCLUSIVE [fault occurrence]" in x
                   for x in _f46), str(_f46)[:300])
 
+    # ⑩ R18: 带 fault epoch 锚的 marker（提交点墙钟秒）。
+    # offset 轴相对化锚绑 fault 计时起点，不取首样本
+    # 原点——首帧滞后形态见 [49]。[47]/[48] offset
+    # 形态的 epoch 即轴基数（首样本恰在起点对照）。
+    def _marker_anchor(drop, unix_s, mono_s=500000.0):
+        return ("[INV] summary total=0 scenario=faulty actors=1 "
+                "roads=2 fault_declared=1 fault_applied=1 "
+                "fault_source=scenario "
+                f"fault_dropped={drop} dump_declared=0 "
+                "dump_failed=0 dump_rows=0 "
+                f"fault_dropped_by_rule={drop} "
+                f"fault_start_unix_s={unix_s:.6f} "
+                f"fault_start_mono_s={mono_s:.6f} "
+                "(spatial+motion+temporal)\n")
+
     print("\n[47] ⑩ R16 负例：时间身份上界/运行时长域/异尺度混排")
     # 有限时长 fault（8-13s、duration 20s）下，尾窗增长
     # 样本把时间身份搬到远超场景时长处，证据整条落到
@@ -1883,22 +1898,24 @@ def run_all_checks() -> int:
           any("kept publishing" in x for x in _f47),
           str(_f47)[:300])
     # 对照：均匀 unix 轴（真实 monitor timestamp 尺度）
-    # dropped 证据照常成立，不因原点大误杀
+    # 带 fault epoch 锚时 dropped 证据照常成立，不因
+    # 原点大误杀（R18 锚缺失形态见 [49]）
     _f47 = _score34(
         _scn47,
         _fault_custom([(1700000000 + _t, _p)
                        for _t, _p in _base45]),
-        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+        _log_with(_marker_anchor(5, 1700000000.0)))
     check("uniform unix time axis proves fault via dropped",
           not any("fault occurrence" in x for x in _f47),
           str(_f47)[:300])
-    # 反向混排：unix 轴混入 elapsed 样本同样显形
+    # 反向混排：unix 轴混入 elapsed 样本同样显形（带锚
+    # 也不跨尺度对齐冒充）
     _f47 = _score34(
         _scn47,
         _fault_custom([(1700000000 + _t, _p)
                        for _t, _p in _base45])
         + _fault_custom([(15, 999)]),
-        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+        _log_with(_marker_anchor(5, 1700000000.0)))
     check("elapsed sample mixed into unix axis is INCONCLUSIVE",
           any("INCONCLUSIVE [fault occurrence]" in x for x in _f47),
           str(_f47)[:300])
@@ -1942,8 +1959,9 @@ def run_all_checks() -> int:
     # （只能靠 dropped）。生产路径 score() 在 t_demo
     # 回填前跑，monitor 样本正是 timestamp-only offset
     # 轴。相对化须覆盖全部消费面：基线/尾窗/段扫描
-    # 与越界判定同用相对轴（原点=样本集最早样本，
-    # 与 main 首帧 t_demo 归一化同口径）。
+    # 与越界判定同用相对轴（R17 原点=样本集最早样本；
+    # R18 改绑 fault epoch 锚，本节 epoch=轴基数，
+    # 首样本恰在起点对照，首帧滞后见 [49]）。
     _grow48 = [(0, 0), (7, 70), (8, 80), (9, 80), (10, 80),
                (11, 120), (12, 120), (15, 120), (19, 120)]
     # 对照：elapsed 原轴尾窗增长 + dropped>0 照常 FAIL
@@ -1963,8 +1981,10 @@ def run_all_checks() -> int:
             _scn47,
             _fault_custom([(_off48 + _t, _p)
                            for _t, _p in _grow48]),
-            _log_with(_marker.format(src="scenario",
-                                     drop=5, df=0)))
+            _log_with(_marker_anchor(
+                5,
+                1700000000.0 if _off48 == 500000.0 else _off48,
+                _off48 if _off48 == 500000.0 else 500000.0)))
         check(f"{_label48} axis tail growth FAILs despite dropped>0",
               any("kept publishing" in x for x in _f48),
               str(_f48)[:300])
@@ -1973,7 +1993,7 @@ def run_all_checks() -> int:
         _scn47,
         _fault_custom([((1700000000.0 + _t) * 1000000.0, _p)
                        for _t, _p in _grow48]),
-        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+        _log_with(_marker_anchor(5, 1700000000.0)))
     check("microsecond unix axis tail growth FAILs despite dropped>0",
           any("kept publishing" in x for x in _f48),
           str(_f48)[:300])
@@ -1982,7 +2002,7 @@ def run_all_checks() -> int:
         _scn_fault,
         _fault_custom([(1700000000.0 + _t, _p)
                        for _t, _p in _grow48]),
-        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+        _log_with(_marker_anchor(5, 1700000000.0)))
     check("permanent fault unix-axis tail growth FAILs",
           any("kept publishing" in x for x in _f48),
           str(_f48)[:300])
@@ -1993,23 +2013,25 @@ def run_all_checks() -> int:
         _scn47,
         _fault_custom([(1700000000.0 + _t, _p)
                        for _t, _p in _regrow48]),
-        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+        _log_with(_marker_anchor(5, 1700000000.0)))
     check("unix-axis tail reset+regrowth FAILs despite dropped>0",
           any("kept publishing" in x for x in _f48),
           str(_f48)[:300])
     # stall+baseline 两条腿在 offset 轴上都活：真停滞
     # dropped=0 靠基线+停滞成立，不只靠 dropped
-    for _label48, _pairs48 in [
+    for _label48, _pairs48, _epoch48 in [
             ("unix seconds",
-             [(1700000000.0 + _t, _p) for _t, _p in _base45]),
+             [(1700000000.0 + _t, _p) for _t, _p in _base45],
+             1700000000.0),
             ("microsecond unix",
              [((1700000000.0 + _t) * 1000000.0, _p)
-              for _t, _p in _base45]),
+              for _t, _p in _base45],
+             1700000000.0),
             ("elapsed shifted +100",
-             [(100.0 + _t, _p) for _t, _p in _base45])]:
+             [(100.0 + _t, _p) for _t, _p in _base45],
+             100.0)]:
         _f48 = _score34(_scn47, _fault_custom(_pairs48),
-                        _log_with(_marker.format(src="scenario",
-                                                 drop=0, df=0)))
+                        _log_with(_marker_anchor(0, _epoch48)))
         check(f"{_label48} axis stall+baseline proves fault",
               not any("fault occurrence" in x for x in _f48),
               str(_f48)[:300])
@@ -2020,7 +2042,7 @@ def run_all_checks() -> int:
         _scn47,
         _fault_custom([(1700000000.0 + _t, _p)
                        for _t, _p in _silent48]),
-        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+        _log_with(_marker_anchor(0, 1700000000.0)))
     check("unix-axis pre-trigger silence has no baseline",
           any("no publishing baseline" in x for x in _f48),
           str(_f48)[:300])
@@ -2031,10 +2053,145 @@ def run_all_checks() -> int:
         _scn47,
         _fault_custom([(1700000000.0 + _t, _p)
                        for _t, _p in _recover48]),
-        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+        _log_with(_marker_anchor(0, 1700000000.0)))
     check("unix-axis post-fault recovery proves fault",
           not any("fault occurrence" in x for x in _f48),
           str(_f48)[:300])
+
+    print("\n[49] ⑩ R18 负例：锚绑 fault epoch / 首帧滞后")
+    # R17 相对化原点取样本集最早样本并宣称即 demo 起点，
+    # 但 fault 计时起点是 flowsim 提交点，monitor 首帧
+    # 滞后无界：首帧滞后 3s 时尾窗增长整段平移到触发
+    # 前、dropped>0 判发生成立，elapsed 对照同数据判
+    # FAIL（架构席亲跑，滞后 3/4/4.5/5/6s 全放行）。
+    # marker 现带提交点墙钟锚 fault_start_unix_s/mono_s，
+    # offset 轴按锚相对化；锚缺失/矛盾整条
+    # INCONCLUSIVE，不退回首样本原点冒充。
+    _epoch49 = 1700000000.0
+    # 首帧滞后 3s/6s 尾窗增长（真时间 11s 增长）+ 真锚
+    for _lag49, _pairs49 in [
+            (3, [(3, 30), (7, 70), (8, 80), (9, 80),
+                 (10, 80), (11, 120), (12, 120),
+                 (15, 120), (19, 120)]),
+            (6, [(6, 60), (7, 70), (8, 80), (9, 80),
+                 (10, 80), (11, 120), (12, 120),
+                 (15, 120), (19, 120)])]:
+        _f49 = _score34(
+            _scn47,
+            _fault_custom([(_epoch49 + _t, _p)
+                           for _t, _p in _pairs49]),
+            _log_with(_marker_anchor(5, _epoch49)))
+        check(f"first-frame lag {_lag49}s tail growth FAILs "
+              "with fault epoch anchor",
+              any("kept publishing" in x for x in _f49),
+              str(_f49)[:300])
+    # 滞后下真停滞 dropped=0 靠基线+停滞成立，不误杀
+    for _lag49, _pairs49 in [
+            (3, [(3, 30), (7, 70), (8, 80), (9, 80),
+                 (10, 80), (12, 80), (15, 80), (19, 80)]),
+            (6, [(6, 60), (7, 70), (8, 80), (9, 80),
+                 (10, 80), (12, 80), (15, 80), (19, 80)])]:
+        _f49 = _score34(
+            _scn47,
+            _fault_custom([(_epoch49 + _t, _p)
+                           for _t, _p in _pairs49]),
+            _log_with(_marker_anchor(0, _epoch49)))
+        check(f"first-frame lag {_lag49}s true stall proves fault",
+              not any("fault occurrence" in x for x in _f49),
+              str(_f49)[:300])
+    # 锚缺失：offset 轴旧 marker（无锚字段）不退回
+    # 首样本原点——滞后形态与无滞后形态都 INCONCLUSIVE
+    _f49 = _score34(
+        _scn47,
+        _fault_custom([(_epoch49 + _t, _p) for _t, _p in
+                       [(3, 30), (7, 70), (8, 80), (9, 80),
+                        (10, 80), (11, 120), (12, 120),
+                        (15, 120), (19, 120)]]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("offset axis without fault epoch anchor is "
+          "INCONCLUSIVE (lagged)",
+          any("fault epoch anchor" in x for x in _f49),
+          str(_f49)[:300])
+    _f49 = _score34(
+        _scn47,
+        _fault_custom([(_epoch49 + _t, _p)
+                       for _t, _p in _base45]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("offset axis without fault epoch anchor is "
+          "INCONCLUSIVE (no lag)",
+          any("fault epoch anchor" in x for x in _f49),
+          str(_f49)[:300])
+    # 锚矛盾：锚远在全部样本之后，无候选能把样本落进
+    # 运行域
+    _f49 = _score34(
+        _scn47,
+        _fault_custom([(_epoch49 + _t, _p)
+                       for _t, _p in _base45]),
+        _log_with(_marker_anchor(5, _epoch49 + 1000.0)))
+    check("fault epoch anchor contradicting sample axis is "
+          "INCONCLUSIVE",
+          any("fault epoch anchor" in x for x in _f49),
+          str(_f49)[:300])
+    # 锚异尺度：单调轴只配 unix 锚（mono 锚为 0）
+    _f49 = _score34(
+        _scn47,
+        _fault_custom([(500000.0 + _t, _p)
+                       for _t, _p in _grow48]),
+        _log_with(_marker_anchor(5, _epoch49, mono_s=0.0)))
+    check("monotonic axis with only unix anchor is "
+          "INCONCLUSIVE",
+          any("fault epoch anchor" in x for x in _f49),
+          str(_f49)[:300])
+    # 证据整批在锚前：锚与样本轴矛盾，不靠 dropped 假过
+    _f49 = _score34(
+        _scn47,
+        _fault_custom([(_epoch49 + _t, _p) for _t, _p in
+                       [(-20, 0), (-13, 70), (-12, 80),
+                        (-11, 80), (-10, 80), (-9, 120),
+                        (-8, 120), (-5, 120), (-1, 120)]]),
+        _log_with(_marker_anchor(5, _epoch49)))
+    check("evidence entirely before fault epoch anchor is "
+          "INCONCLUSIVE",
+          any("entirely before the fault epoch anchor" in x
+              for x in _f49),
+          str(_f49)[:300])
+    # 对照不误杀：锚前预启动帧 + 滞后真停滞照常成立
+    _f49 = _score34(
+        _scn47,
+        _fault_custom([(_epoch49 + _t, _p) for _t, _p in
+                       [(-2, 0), (3, 30), (7, 70), (8, 80),
+                        (9, 80), (10, 80), (12, 80),
+                        (19, 80)]]),
+        _log_with(_marker_anchor(0, _epoch49)))
+    check("pre-anchor frame plus lagged stall proves fault",
+          not any("fault occurrence" in x for x in _f49),
+          str(_f49)[:300])
+    # 单调轴滞后增长配 mono 锚同样 FAIL
+    _f49 = _score34(
+        _scn47,
+        _fault_custom([(500000.0 + _t, _p) for _t, _p in
+                       [(3, 30), (7, 70), (8, 80), (9, 80),
+                        (10, 80), (11, 120), (12, 120),
+                        (15, 120), (19, 120)]]),
+        _log_with(_marker_anchor(5, _epoch49,
+                                 mono_s=500000.0)))
+    check("monotonic axis lagged tail growth FAILs with "
+          "mono anchor",
+          any("kept publishing" in x for x in _f49),
+          str(_f49)[:300])
+    # 小偏移轴锚匹配尺度同样按锚相对化（epoch 在
+    # timestamp 0.5，首样本 3.5 即滞后 3s）
+    _f49 = _score34(
+        _scn47,
+        _fault_custom([(0.5 + _t, _p) for _t, _p in
+                       [(3, 30), (7, 70), (8, 80), (9, 80),
+                        (10, 80), (11, 120), (12, 120),
+                        (15, 120), (19, 120)]]),
+        _log_with(_marker_anchor(5, 0.5)))
+    check("small-shift axis lagged tail growth FAILs with "
+          "anchor",
+          any("kept publishing" in x for x in _f49),
+          str(_f49)[:300])
 
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)

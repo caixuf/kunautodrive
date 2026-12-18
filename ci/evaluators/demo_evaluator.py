@@ -1763,7 +1763,11 @@ def _sample_time_identity(sample: dict) -> float | None:
     INCONCLUSIVE。⑩ R17: 相对化同时进证据定位——
     offset 轴 _pubs 存相对值，基线/尾窗/段扫描与越界
     判定同用相对轴，只归一判定面不归一定位面照样删
-    证据。
+    证据。⑩ R18: 相对化锚绑 fault epoch（marker
+    fault_start_unix_s/mono_s），不取首样本原点——
+    monitor 首帧滞后无界，首样本当原点会把证据窗口
+    整体平移滞后量；offset 轴锚缺失/矛盾整条
+    INCONCLUSIVE。
     """
     return _sample_time_identity_source(sample)[0]
 
@@ -3788,7 +3792,12 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         r"(?:\s+fault_declared=(\d+)\s+fault_applied=(\d+)"
         r"\s+fault_source=(\w+)\s+fault_dropped=(\d+)"
         r"\s+dump_declared=(\d+)\s+dump_failed=(\d+)\s+dump_rows=(\d+)"
-        r"(?:\s+fault_dropped_by_rule=([0-9]+(?:,[0-9]+)*))?)?)?",
+        r"(?:\s+fault_dropped_by_rule=([0-9]+(?:,[0-9]+)*))?"
+        # ⑩ R18: fault 计时起点墙钟锚（flowsim 提交点同刻
+        # 捕获 realtime/monotonic 秒）——offset 轴相对化
+        # 的原点绑 fault epoch，不再取样本集最早样本。
+        r"(?:\s+fault_start_unix_s=([0-9]+(?:\.[0-9]+)?)"
+        r"\s+fault_start_mono_s=([0-9]+(?:\.[0-9]+)?))?)?)?",
         log_text))
     invariant_match = _inv_matches[-1] if _inv_matches else None
     if not invariant_match:
@@ -3947,6 +3956,24 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     # 口径；含 t_demo 来源使混合轴原点被拉
                     # 回域内、timestamp 证据整批越界
                     # INCONCLUSIVE，不跨帧对齐冒充。
+                    # ⑩ R18: 原点=最早样本仍是假锚——fault
+                    # 计时起点是 flowsim 提交点，monitor 首
+                    # 帧滞后无界（CI 冷启动可 >15s），首帧
+                    # 滞后 3s 时尾窗增长整段平移到触发前、
+                    # dropped>0 照常判发生成立，elapsed 对照
+                    # 同数据判 FAIL（架构席亲跑）。相对化锚
+                    # 改绑 fault epoch：marker 带提交点同刻
+                    # 捕获的 realtime/monotonic 墙钟秒
+                    # （fault_start_unix_s/mono_s，monitor
+                    # timestamp 是 unix 秒、单调源同理），
+                    # offset 轴按锚相对化，首帧滞后只让证据
+                    # 起点后移、不再平移窗口。锚缺失或与样
+                    # 本轴尺度矛盾（无候选能把样本落进运行
+                    # 域、或轴内混入异尺度身份）整条
+                    # INCONCLUSIVE，不退回首样本原点冒充。
+                    # 非 offset 轴（elapsed/t_demo 已历秒数）
+                    # 无锚匹配时保持绝对域；锚与轴尺度匹配
+                    # 时（平移 elapsed 轴）同样按锚相对化。
                     _run_domain, _domain_declared = \
                         _fault_runtime_domain_s(
                             scenario, criteria, expected_duration_s)
@@ -3961,19 +3988,88 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     _axis_offset = bool(
                         _axis_origin is not None
                         and _axis_origin > _domain_cap)
+                    # ⑩ R18: 锚候选（unix/mono 双墙钟）按尺度
+                    # 匹配选一：候选须把至少一个样本落进运行
+                    # 域 [-cap, cap]（锚前样本是 monitor 先于
+                    # 提交点启动的预启动帧，定位仍按锚），且
+                    # 轴内不得混入异尺度身份（相对值超出
+                    # ±86400 量级是另一时钟尺度，如 unix 轴
+                    # 混入 elapsed/t_demo 身份）。offset 轴无
+                    # 匹配锚即锚缺失/矛盾，整条 INCONCLUSIVE。
+                    _anchor_candidates = []
+                    for _ag in (13, 14):
+                        _raw_anchor = invariant_match.group(_ag)
+                        if _raw_anchor is None:
+                            continue
+                        try:
+                            _anchor_val = float(_raw_anchor)
+                        except ValueError:
+                            continue
+                        if math.isfinite(_anchor_val) and \
+                                _anchor_val > 0:
+                            _anchor_candidates.append(_anchor_val)
+                    _axis_anchor = None
+                    if _axis_ids and _anchor_candidates:
+                        _best_anchor = None
+                        for _cand in _anchor_candidates:
+                            _rels = [_v - _cand
+                                     for _v in _axis_ids]
+                            if any(_x < -86400.0 or
+                                   _x > 86400.0 + _domain_cap
+                                   for _x in _rels):
+                                continue
+                            _in_domain = sum(
+                                1 for _x in _rels
+                                if -_domain_cap <= _x
+                                <= _domain_cap)
+                            if not _in_domain:
+                                continue
+                            _score = (_in_domain,
+                                      -abs(_axis_origin - _cand))
+                            if _best_anchor is None or \
+                                    _score > _best_anchor[0]:
+                                _best_anchor = (_score, _cand)
+                        if _best_anchor is not None:
+                            _axis_anchor = _best_anchor[1]
+                    _anchor_bad = bool(_axis_offset
+                                       and _axis_anchor is None)
                     _axis_cluster_end = None
                     if not _domain_declared and _axis_ids:
                         _axis_rel = sorted(
-                            _v - _axis_origin if _axis_offset
-                            else _v for _v in _axis_ids)
-                        _axis_cluster_end = _axis_rel[0]
-                        for _prev_t, _cur_t in zip(
-                                _axis_rel, _axis_rel[1:]):
-                            if _cur_t - _prev_t > \
-                                    _FAULT_AXIS_GAP_S:
-                                break
-                            _axis_cluster_end = _cur_t
+                            _v - _axis_anchor
+                            if _axis_anchor is not None else _v
+                            for _v in _axis_ids)
+                        # 锚前预启动帧不定义主轴起点（R18）：
+                        # 集群从锚前余量内的首样本起算，远期
+                        # 脱节样本仍被 >30s 空洞断裂拦下。
+                        _axis_rel = [
+                            _x for _x in _axis_rel
+                            if _x >= -_FAULT_TIME_DOMAIN_MARGIN_S]
+                        if _axis_rel:
+                            _axis_cluster_end = _axis_rel[0]
+                            for _prev_t, _cur_t in zip(
+                                    _axis_rel, _axis_rel[1:]):
+                                if _cur_t - _prev_t > \
+                                        _FAULT_AXIS_GAP_S:
+                                    break
+                                _axis_cluster_end = _cur_t
                     for _ri, _r in enumerate(_rules):
+                        if _anchor_bad:
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: "
+                                "sample time axis is offset "
+                                "(unix/monotonic scale) but the "
+                                "[INV] marker carries no fault "
+                                "epoch anchor matching the axis "
+                                "(fault_start_unix_s/"
+                                "fault_start_mono_s missing or "
+                                "contradicting the sample axis) — "
+                                "evidence cannot be localized to "
+                                "the fault window, and the first "
+                                "sample is not the fault epoch "
+                                "(monitor first-frame lag is "
+                                "unbounded)")
+                            break
                         _after = _r["after_ms"] / 1000.0
                         _dur_s = _r["duration_ms"] / 1000.0
                         _dropped_rule = None
@@ -3995,10 +4091,14 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                             _tm_rel = _tm
                             if _tm is not None and \
                                     _tm_src == "timestamp" and \
-                                    _axis_offset:
-                                _tm_rel = _tm - _axis_origin
+                                    _axis_anchor is not None:
+                                # ⑩ R18: 按 fault epoch 锚相对
+                                # 化，不按首样本原点——首帧滞
+                                # 后不再平移证据窗口。
+                                _tm_rel = _tm - _axis_anchor
                             _tm_bad = _tm is None or \
                                 _tm_rel > _domain_cap or \
+                                _tm_rel < -86400.0 or \
                                 (_axis_cluster_end is not None
                                  and _tm_rel > _axis_cluster_end
                                  + _FAULT_TIME_DOMAIN_MARGIN_S)
@@ -4047,12 +4147,13 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                             _tm_bad:
                                         _pub_bad = True
                                         continue
-                                    # ⑩ R17: 存相对值——offset
-                                    # 轴证据定位与越界判定同
-                                    # 用相对轴（见上原点口径），
-                                    # 原始值进 _pubs 会让基线/
-                                    # 尾窗/段扫描整段落到
-                                    # fault 窗外删证据。
+                                    # ⑩ R17/R18: 存相对值——
+                                    # offset 轴证据定位与越界
+                                    # 判定同用锚相对轴（见上
+                                    # fault epoch 口径），原始
+                                    # 值进 _pubs 会让基线/尾窗/
+                                    # 段扫描整段落到 fault 窗
+                                    # 外删证据。
                                     _pubs.append((_tm_rel, _pub_val))
                         _pubs.sort()
                         if _pub_bad:
@@ -4069,6 +4170,21 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 "or off the sample time axis) — "
                                 "occurrence evidence is corrupt and "
                                 "cannot prove the declared fault")
+                            continue
+                        if _axis_anchor is not None and _pubs and \
+                                _pubs[-1][0] < 0:
+                            # ⑩ R18: 证据整批在 fault epoch
+                            # 锚前——锚与样本轴矛盾（锚晚于
+                            # 全部证据），尾窗增长无从定位，
+                            # 不靠 dropped 捷径假过。锚前个
+                            # 别预启动帧不触发此门。
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: "
+                                f"topic {_r['topic']} pub evidence "
+                                "lies entirely before the fault "
+                                "epoch anchor — anchor contradicts "
+                                "the sample axis, occurrence "
+                                "unverified")
                             continue
                         # 尾窗端点：起点样本取 <= 尾窗起点之末样本
                         # （不早于触发前 0.26s，防触发前增长误判），

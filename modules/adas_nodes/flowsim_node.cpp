@@ -274,6 +274,14 @@ struct FlowSimContext {
     int                    bound_fault_declared{0};
     int                    bound_fault_applied{0};
     int                    bound_fault_source{0};
+    /* ⑩ R18: fault 计时起点墙钟锚（提交点 fault_inject_init
+     * 同刻捕获的 realtime/monotonic 秒）。evaluator offset
+     * 轴证据定位按此锚相对化——monitor 首帧滞后无界，
+     * 首样本原点会把 fault 窗口整体平移滞后量。source
+     * 非 scenario 时为 0（env 规则计时起点在 launcher，
+     * 本节点无权冒充其 epoch）。 */
+    double                 bound_fault_start_unix_s{0.0};
+    double                 bound_fault_start_mono_s{0.0};
     std::string            buildings_broadcast_json;
     std::string            world_layout_written_path;
 
@@ -443,6 +451,8 @@ static void reset_runtime_state() {
     g.bound_fault_declared = 0;
     g.bound_fault_applied = 0;
     g.bound_fault_source = 0;
+    g.bound_fault_start_unix_s = 0.0;
+    g.bound_fault_start_mono_s = 0.0;
     g.buildings_broadcast_json.clear();
     g.world_layout_written_path.clear();
     close_deterministic_dump(false);
@@ -4846,8 +4856,20 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
     } else if (g.scenario && g.scenario->fault_injection[0]) {
         int declared_segments = 0;
         fault_spec_valid(g.scenario->fault_injection, &declared_segments);
+        /* ⑩ R18: fault epoch 锚与计时起点同刻捕获——
+         * fault_inject_init 的 start_us 是 after_ms 的
+         * 计时原点，锚取同一时刻的 realtime（monitor
+         * timestamp 尺度）与 monotonic（单调源尺度）
+         * 墙钟秒进 marker，evaluator 按锚定位证据，
+         * 不再拿 monitor 首样本当原点（首帧滞后无界，
+         * 窗口会被整体平移滞后量）。 */
+        const uint64_t fault_start_us = clock_now_us();
+        g.bound_fault_start_unix_s =
+            (double)clock_now_realtime_us() / 1000000.0;
+        g.bound_fault_start_mono_s =
+            (double)clock_now_monotonic_wall_us() / 1000000.0;
         const int nfi = fault_inject_init(g.scenario->fault_injection,
-                                          clock_now_us());
+                                          fault_start_us);
         g.bound_fault_declared = declared_segments;
         g.bound_fault_applied = nfi > 0 ? nfi : 0;
         g.bound_fault_source = 1;
@@ -5029,6 +5051,7 @@ static void flowsim_cleanup(void) {
                 "fault_declared=%d fault_applied=%d fault_source=%s "
                 "fault_dropped=%llu dump_declared=%d dump_failed=%d "
                 "dump_rows=%llu fault_dropped_by_rule=%s "
+                "fault_start_unix_s=%.6f fault_start_mono_s=%.6f "
                 "(spatial+motion+temporal)\n",
                 inv_fails, g.bound_scenario_name, g.bound_actor_count,
                 g.bound_road_count, g.bound_fault_declared,
@@ -5039,7 +5062,9 @@ static void flowsim_cleanup(void) {
                 g.deterministic_dump_path[0] ? 1 : 0,
                 g.deterministic_dump_failed ? 1 : 0,
                 (unsigned long long)g.deterministic_dump_rows,
-                fault_by_rule.c_str());
+                fault_by_rule.c_str(),
+                g.bound_fault_start_unix_s,
+                g.bound_fault_start_mono_s);
     } else {
         LOG_ERROR("flowsim",
                   "cleanup without committed+started world (committed=%d started=%d) "
