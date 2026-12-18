@@ -663,7 +663,11 @@ def main() -> int:
                     two = cmd[i:i + 2]
                     if two in ("&&", "||"):
                         parts.append(buf); buf = ""; i += 2; continue
-                    if ch in ";|":
+                    if ch in ";|\n":
+                        # 换行是命令分隔（R31 逻辑行合并
+                        # 复合/函数体后，体内逐行命令不
+                        # 切分会串段误判 nameref 等）；
+                        # 引号内换行是字面不切。
                         parts.append(buf); buf = ""; i += 1; continue
                     # 单 & 后台分隔（R24）：cmake ... & cmake ...
                     # 第二条 configure 不许被第一条的 strict
@@ -895,17 +899,124 @@ def main() -> int:
             未切开形态；合并时插入空格会把 brace 内容判成
             含未引号空白而不展开。续行行首空白是 YAML
             block 缩进、shell 看不见，合并时剥掉。奇数个
-            尾随反斜杠才是续行（偶数是转义反斜杠字面）。"""
-            logical, buf = [], ""
+            尾随反斜杠才是续行（偶数是转义反斜杠字面）。
+            未闭合引号/复合命令/尾随管道同样是同一条
+            shell 命令（R31 双席）：sed 多行 brace 脚本
+            '1{<换行>p<换行>w /tmp/f<换行>}'、管道进
+            while-read 多行循环体、echo … |<换行>while …
+            逐行切分时写面行与上游 strict 行不在同一
+            逻辑行整段逃逸。复合嵌套按命令位置计数：
+            echo done 的 done 是参数不闭合、echo if 的
+            if 不开启；YAML 的 if: 键不是 shell if。"""
+            def _incomplete(buf: str) -> bool:
+                depth = brace = paren = 0
+                cmd_pos = True
+                in_s = in_d = False
+                i, n = 0, len(buf)
+                while i < n:
+                    ch = buf[i]
+                    if in_s:
+                        if ch == "'":
+                            in_s = False
+                        i += 1
+                        continue
+                    if in_d:
+                        if ch == "\\":
+                            i += 2
+                            continue
+                        if ch == '"':
+                            in_d = False
+                        i += 1
+                        continue
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == "'":
+                        in_s = True
+                        i += 1
+                        continue
+                    if ch == '"':
+                        in_d = True
+                        i += 1
+                        continue
+                    if ch == "#" and (i == 0 or
+                                      buf[i - 1] in " \t\n;&|("):
+                        while i < n and buf[i] != "\n":
+                            i += 1
+                        continue
+                    if ch.isalpha() or ch == "_":
+                        j = i
+                        while j < n and (buf[j].isalnum()
+                                         or buf[j] in "_-"):
+                            j += 1
+                        word = buf[i:j]
+                        if cmd_pos and buf[j:j + 1] != ":":
+                            if word in ("while", "until",
+                                        "if"):
+                                depth += 1
+                                cmd_pos = True
+                            elif word in ("for", "select",
+                                          "case"):
+                                depth += 1
+                                cmd_pos = False
+                            elif word in ("done", "fi",
+                                          "esac"):
+                                depth = max(0, depth - 1)
+                                cmd_pos = False
+                            elif word in ("do", "then",
+                                          "else", "elif",
+                                          "time", "command",
+                                          "builtin", "exec",
+                                          "nohup", "coproc"):
+                                cmd_pos = True
+                            else:
+                                cmd_pos = False
+                        else:
+                            cmd_pos = False
+                        i = j
+                        continue
+                    if ch == "{":
+                        brace += 1
+                        cmd_pos = True
+                    elif ch == "}":
+                        brace = max(0, brace - 1)
+                        cmd_pos = False
+                    elif ch == "(":
+                        paren += 1
+                        cmd_pos = True
+                    elif ch == ")":
+                        paren = max(0, paren - 1)
+                        cmd_pos = True
+                    elif ch in ";|&\n":
+                        cmd_pos = True
+                    elif ch == "!":
+                        cmd_pos = True
+                    i += 1
+                if in_s or in_d or depth or brace or paren:
+                    return True
+                tail = buf.rstrip()
+                return tail.endswith(("|", "&&", "||", "|&")) \
+                    and not tail.endswith("||=")
+            logical, buf, cont = [], "", False
             for ln in text.splitlines():
-                stripped = ln.rstrip()
-                trailing = len(stripped) - len(stripped.rstrip("\\"))
+                if cont:
+                    buf += ln.lstrip()
+                elif buf:
+                    buf += "\n" + ln
+                else:
+                    buf = ln
+                stripped = buf.rstrip()
+                trailing = len(stripped) - \
+                    len(stripped.rstrip("\\"))
                 if trailing % 2 == 1 and \
-                        not stripped.lstrip().startswith("#"):
-                    buf += stripped[:-1]
+                        not ln.lstrip().startswith("#"):
+                    buf = stripped[:-1]
+                    cont = True
                     continue
-                logical.append(buf + stripped.lstrip()
-                               if buf else ln)
+                cont = False
+                if _incomplete(buf):
+                    continue
+                logical.append(buf)
                 buf = ""
             if buf:
                 logical.append(buf)
@@ -1471,14 +1582,25 @@ def main() -> int:
             # 地址文法：行号/$/正则（/…/ 与 \%…% 分隔）
             # 可带 ,第二地址 与 ! 否定，命令后须跟
             # 文件名（空白分隔或 w/path 无空格形）。
-            _addr = (r"(?:\d+|\$|/(?:\\.|[^/])*/|"
-                     r"\\%(?:\\.|[^%])*%)")
-            if re.search(
-                    r"(?:^|[\s;{'\"])" + _addr +
-                    r"(?:\s*,\s*(?:\+?\d+|~\d+|" +
-                    _addr + r"))?\s*!?\s*[wWe]"
-                    r"(?:\s+\S|/\S)", args):
-                return True
+            # GNU 步进地址 first~step 与替代分隔符
+            # \#…# 同属地址文法（R31 双席）：'1~2w' /
+            # '\#OFF#w' / 'p;1w'（分号分隔的地址命令，
+            # 管道 tail 截断须引号感知，见
+            # _pipe_write_after）换拼写整段逃逸。
+            for _delim in ("", "#", "%", "@", "!", "|",
+                           ":", ";", ","):
+                _alt = (r"|\\" + re.escape(_delim) +
+                        r"(?:\\.|[^" + re.escape(_delim) +
+                        r"])*" + re.escape(_delim)
+                        if _delim else "")
+                _addr = (r"(?:\d+(?:~\d+)?|\$|"
+                         r"/(?:\\.|[^/])*/" + _alt + r")")
+                if re.search(
+                        r"(?:^|[\s;{'\"])" + _addr +
+                        r"(?:\s*,\s*(?:\+?\d+|~\d+|" +
+                        _addr + r"))?\s*!?\s*[wWe]"
+                        r"(?:\s+\S|/\S)", args):
+                    return True
             # s<delim>...<delim>...<delim>flags 含 w
             for _m in re.finditer(
                     r"s([^A-Za-z0-9\s\\])"
@@ -1543,7 +1665,7 @@ def main() -> int:
                        "Rscript", "pwsh", "powershell",
                        "deno", "bun", "tclsh", "groovy"):
                 return True
-            if cmd == "sed":
+            if cmd in ("sed", "gsed"):
                 return _sed_writes(args)
             if cmd in ("awk", "gawk", "mawk"):
                 return _awk_writes(rest, args)
@@ -1565,7 +1687,13 @@ def main() -> int:
             # 认源换拼写即整段绕过。token 剥引号后
             # 路径归一（折叠 // 与 ./..）再判身份。
             def _stdin_src(tok: str) -> bool:
-                t = tok.strip("\"'")
+                # 源 token 先走词值归一再判身份（R31
+                # 架构）：/dev/st''din / "/dev"/stdin /
+                # ${x:-/dev/stdin} 运行时词值正是
+                # /dev/stdin，只剥两端引号做路径归一
+                # 换拼写整段不进判定。/proc/$BASHPID/
+                # fd/0 是当前 bash 的 stdin 同口径。
+                t = shell_norm(tok).strip("\"'")
                 if t == "-":
                     return True
                 if not t.startswith("/"):
@@ -1582,7 +1710,9 @@ def main() -> int:
                 return "/" + "/".join(parts) in (
                     "/dev/stdin", "/dev/fd/0",
                     "/proc/self/fd/0",
-                    "/proc/thread-self/fd/0")
+                    "/proc/thread-self/fd/0",
+                    "/proc/$BASHPID/fd/0",
+                    "/proc/${BASHPID}/fd/0")
             # uniq 第二实参落盘（R30 可靠性）：
             # uniq - $GITHUB_ENV / uniq /dev/stdin $f
             # 把 stdin 去重后写文件，只读名单按命令
@@ -1645,129 +1775,649 @@ def main() -> int:
             return bool(re.search(
                 r">>?(?!\s*(?:/dev/null\b|&[12]\b))", args))
 
-        def _compound_pipe_write(tail: str) -> bool:
-            """管道进复合命令的写面（R30 架构）：echo …
-            | while IFS= read -r l; do echo "$l" >>
-            $GITHUB_ENV; done 循环体是跨段写面，按段
-            切分时 body 被 ; 切掉、管道段只剩 while
-            头整段逃逸（bash 实测真写入）。管道段是
-            while/until/for/select/if/case/组/子shell
-            时取到配对收尾（done/fi/esac/}/)）整段
-            判定：体内重定向/管道写面即写面；收尾后
-            的后续命令不算（纯打印循环不误报）。"""
+        # stdout 写重定向运算符单源（R31 可靠性）：
+        # &> / &>> 与 >> 同是落盘，exec 面认、复合/
+        # 函数面不认时 fi &>> / f &>> 整段逃逸；
+        # 2>> 是 stderr 不算，>&2/&1 与 /dev/null 除外，
+        # >&3 是 exec 打开文件的 fd 同属写面。
+        _REDIR_WRITE = (
+            r"(?:&>>|&>(?!>)|1>>|1>(?!>)|"
+            r"(?<![0-9])>>|>\||(?<![0-9])>(?![>])|"
+            r">&(?:[3-9]|\$[A-Za-z_{]))"
+            r"(?!\s*(?:/dev/null\b|&[12]\b))")
+
+        def _mask_quoted(text: str) -> str:
+            """引号内文本掩码（重定向判定用）：echo '>>'
+            的 >> 是字面不是运算符；>> "/dev/null" 的
+            目标字面保留供除外判定。"""
+            out, i, n = [], 0, len(text)
+            while i < n:
+                ch = text[i]
+                if ch in "'\"":
+                    j = i + 1
+                    while j < n and text[j] != ch:
+                        if ch == '"' and text[j] == "\\":
+                            j += 1
+                        j += 1
+                    inner = text[i + 1:j]
+                    out.append(inner if inner == "/dev/null"
+                               else " " * (j - i + 1))
+                    i = j + 1
+                    continue
+                if ch == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                out.append(ch)
+                i += 1
+            return "".join(out)
+
+        def _split_shell_segs(text: str) -> list[str]:
+            """复合体内逐条命令切分：换行（引号外）与
+            ; | & 同是命令边界，体内 sed/dd/openssl
+            等写语义逐条走 _is_write_pipe_segment
+            同口径（R31 架构），只认重定向时体内
+            sed w / dd of= / openssl -out 整段逃逸。"""
+            lines, buf, in_s, in_d, i = [], "", False, False, 0
+            while i < len(text):
+                ch = text[i]
+                if ch == "'" and not in_d:
+                    in_s = not in_s
+                elif ch == '"' and not in_s:
+                    in_d = not in_d
+                elif ch == "\\" and not in_s and \
+                        i + 1 < len(text):
+                    buf += text[i:i + 2]
+                    i += 2
+                    continue
+                if ch == "\n" and not in_s and not in_d:
+                    lines.append(buf)
+                    buf = ""
+                else:
+                    buf += ch
+                i += 1
+            lines.append(buf)
+            segs = []
+            for ln in lines:
+                segs.extend(split_commands(ln))
+            return segs
+
+        def _compound_chunk(tail: str):
+            """管道进复合命令的配对 chunk（R31 架构）：
+            收尾按嵌套深度与命令位置配对，体内
+            echo done / echo fi 的 done/fi 是参数不
+            截断；只取首个收尾词时其后重定向不在
+            判定面整段逃逸。返回 (chunk, after) 或
+            None（管道后不是复合命令）。"""
             _m = re.match(
-                r"\s*\|&?\s*(while|until|for|select|"
-                r"if|case|\{|\()", tail)
+                r"\s*\|&?\s*(?:time\s+|!\s*)?"
+                r"(while|until|for|select|if|case|\{|\()",
+                tail)
             if not _m:
+                return None
+            stack, cmd_pos = [], True
+            in_s = in_d = False
+            i, n = _m.start(1), len(tail)
+            _closers = {"done": ("while", "until", "for",
+                                  "select"),
+                        "fi": ("if",), "esac": ("case",)}
+            while i < n:
+                ch = tail[i]
+                if in_s:
+                    if ch == "'":
+                        in_s = False
+                    i += 1
+                    continue
+                if in_d:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_d = False
+                    i += 1
+                    continue
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_s = True
+                    i += 1
+                    continue
+                if ch == '"':
+                    in_d = True
+                    i += 1
+                    continue
+                if ch == "#" and (i == 0 or
+                                  tail[i - 1] in " \t\n;&|("):
+                    while i < n and tail[i] != "\n":
+                        i += 1
+                    continue
+                if ch.isalpha() or ch == "_":
+                    j = i
+                    while j < n and (tail[j].isalnum()
+                                     or tail[j] in "_-"):
+                        j += 1
+                    word = tail[i:j]
+                    if cmd_pos and tail[j:j + 1] != ":":
+                        if word in ("while", "until", "if",
+                                    "for", "select", "case"):
+                            stack.append(word)
+                            cmd_pos = word in ("while",
+                                               "until", "if")
+                        elif word in _closers:
+                            if stack and stack[-1] in \
+                                    _closers[word]:
+                                stack.pop()
+                                if not stack:
+                                    return tail[:j], tail[j:]
+                            cmd_pos = False
+                        elif word in ("do", "then", "else",
+                                      "elif", "time",
+                                      "command", "builtin",
+                                      "exec", "nohup",
+                                      "coproc"):
+                            cmd_pos = True
+                        else:
+                            cmd_pos = False
+                    else:
+                        cmd_pos = False
+                    i = j
+                    continue
+                if ch == "{":
+                    if cmd_pos and (i == 0 or
+                                    tail[i - 1] != "$"):
+                        stack.append("{")
+                    cmd_pos = True
+                elif ch == "}":
+                    if stack and stack[-1] == "{":
+                        stack.pop()
+                        if not stack:
+                            return tail[:i + 1], tail[i + 1:]
+                    cmd_pos = False
+                elif ch == "(":
+                    if cmd_pos or (i > 0 and
+                                   tail[i - 1] in "$<>=("):
+                        stack.append("(")
+                    cmd_pos = True
+                elif ch == ")":
+                    if stack and stack[-1] == "(":
+                        stack.pop()
+                        if not stack:
+                            return tail[:i + 1], tail[i + 1:]
+                    cmd_pos = True
+                elif ch in ";|&\n!":
+                    cmd_pos = True
+                i += 1
+            return tail, ""
+
+        def _compound_pipe_write(tail: str) -> bool:
+            """管道进复合命令的写面（R30 架构，R31
+            补配对/体内语义）：echo … | while read;
+            do echo done; echo "$l" >> $f; done 体内
+            写面跨段，chunk 按嵌套配对整段判定，
+            体内逐条命令走管道写面语义集（重定向/
+            sed w/dd/openssl/uniq 同口径），收尾
+            自带重定向（done &>> $f）同属写面；
+            收尾后后续命令不算、纯打印不误报。"""
+            _got = _compound_chunk(tail)
+            if _got is None:
                 return False
-            _end_kw = {"while": "done", "until": "done",
-                       "for": "done", "select": "done",
-                       "if": "fi", "case": "esac",
-                       "{": "}", "(": ")"}[_m.group(1)]
-            if _end_kw in ("}", ")"):
-                _em = re.search(re.escape(_end_kw), tail)
-            else:
-                _em = re.search(r"\b" + _end_kw + r"\b",
-                                tail)
-            chunk = tail[:_em.end()] if _em else tail
-            # 收尾自带重定向（done >> $f）同属写面
-            _after = tail[_em.end():] if _em else ""
-            if re.match(r"\s*>>?(?!\s*/dev/null\b)",
-                        _after):
+            chunk, after = _got
+            if re.match(r"\s*(?:(?:\d+>>?|<\S*)\s*\S+"
+                        r"\s+)*?" + _REDIR_WRITE, after):
                 return True
-            if re.search(
-                    r">>?(?!\s*(?:/dev/null\b|&[12]\b))",
-                    chunk):
+            if re.search(_REDIR_WRITE, _mask_quoted(chunk)):
                 return True
-            return any(
-                _is_write_pipe_segment(_p)
-                for _p in re.split(r"\|&?", chunk)[1:])
+            return any(_is_write_pipe_segment(_seg)
+                       for _seg in _split_shell_segs(chunk))
+
+        def _group_redirect_write(text: str) -> bool:
+            """组/复合收尾重定向单源（R30/R31）：
+            } >> / done >> / fi &>> / esac >| 同族
+            跨段写面，运算符集与 exec 面同口径。"""
+            return bool(re.search(
+                r"(?:^|\n|;)\s*(?:[})]|done|fi|esac)"
+                r"\s*(?:(?:\d+>>?|<\S*)\s*\S+\s+)*?" +
+                _REDIR_WRITE, text))
 
         def _function_redirect_write(text: str,
                                      mode: str) -> bool:
-            """函数调用重定向跨段写面（R30 双席）：
-            f() { echo KUN_STRICT_DEPS=OFF; };
+            """函数调用重定向跨段写面（R30 双席，R31
+            补定义/调用文法）：f() { echo …=OFF; };
             f >> $GITHUB_ENV 定义体与调用点重定向
-            绑定不在判定面整段逃逸（bash 实测真
-            写入，存量脚本函数习语遍地）。定义体
-            含相关赋值 token（mode=strict 查 strict
-            非 ON、var 查 $名=非 ON、any 查任意赋值
-            token 供超上界形态）且同名调用带
-            > / >> 重定向（/dev/null 除外）即写面；
-            体内 ON/无相关 token 不误报。"""
+            绑定不在判定面整段逃逸。定义认 {} 体与
+            子shell 体 f() ( … )、function 关键字；
+            体内 token 走词值归一（echo KUN''=OFF、
+            printf 'KUN=%s' OFF 格式串）；传递调用
+            f() { g; }; g() { echo …; }; f >> 与
+            嵌套定义 g() { f() { …; }; f >>; }; g
+            按调用图闭包判定；调用锚点认 if/{/(/!/
+            coproc/重定向前置 >> $f f 与 &>> 运算符，
+            不只行首/; 后。mode=strict 查 strict 非
+            ON、var 查 $名=非 ON、any 查任意赋值
+            token 供超上界形态；体内 ON 不误报。"""
+            # --- 定义解析（体跨度引号感知配对） ---
+            defs = []  # (name, def_start, body, body_end)
             for _dm in re.finditer(
-                    r"(?:^|[\n;|&]\s*)(?:function\s+)?"
-                    r"([A-Za-z_][A-Za-z0-9_-]*)\s*"
-                    r"(?:\(\s*\))?\s*\{", text):
-                _name = _dm.group(1)
+                    r"(?:function\s+([A-Za-z_][A-Za-z0-9_-]*)"
+                    r"\s*(?:\(\s*\))?|"
+                    r"([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\))"
+                    r"\s*([{(])", text):
+                _name = _dm.group(1) or _dm.group(2)
                 if _name in ("if", "while", "until",
                              "for", "select", "case"):
                     continue
+                _open = _dm.group(3)
+                _close = "}" if _open == "{" else ")"
                 _depth, _j = 1, _dm.end()
+                _in_s = _in_d = False
                 while _j < len(text) and _depth:
-                    if text[_j] == "{":
+                    _ch = text[_j]
+                    if _in_s:
+                        if _ch == "'":
+                            _in_s = False
+                    elif _in_d:
+                        if _ch == "\\":
+                            _j += 1
+                        elif _ch == '"':
+                            _in_d = False
+                    elif _ch == "'":
+                        _in_s = True
+                    elif _ch == '"':
+                        _in_d = True
+                    elif _ch == "\\":
+                        _j += 1
+                    elif _ch == _open:
                         _depth += 1
-                    elif text[_j] == "}":
+                    elif _ch == _close:
                         _depth -= 1
                     _j += 1
-                _body = text[_dm.end():_j - 1]
+                defs.append((_name, _dm.start(),
+                             text[_dm.end():_j - 1], _j,
+                             _dm.end()))
+            if not defs:
+                return False
+            _names = {d[0] for d in defs}
+
+            def _direct_body(d) -> str:
+                # 嵌套定义体不算外层直接输出（调用图
+                # 闭包另行判定），从直接体中挖掉。
+                _name, _start, _body, _end, _bstart = d
+                _out, _last = [], 0
+                for _o in sorted(defs, key=lambda x: x[1]):
+                    if _o is d:
+                        continue
+                    if _bstart <= _o[1] and _o[3] <= _end:
+                        _rel_s = _o[1] - _bstart
+                        _rel_e = _o[3] - _bstart
+                        if _rel_s >= _last:
+                            _out.append(_body[_last:_rel_s])
+                            _last = _rel_e
+                _out.append(_body[_last:])
+                return "".join(_out)
+
+            def _body_hit(body: str) -> bool:
+                _norm = shell_norm(body)
+                if mode == "any":
+                    return "=" in _norm
                 if mode == "strict":
-                    _hit = any(
-                        _v.upper() != "ON" and _v not in (
+                    if any(_v.upper() != "ON" and _v not in (
                             "$KUN_STRICT_DEPS",
                             "${KUN_STRICT_DEPS}")
-                        for _v in re.findall(
+                           for _v in re.findall(
+                               r"KUN_STRICT_DEPS\s*=\s*"
+                               r"([A-Za-z0-9_$-]+)", _norm)):
+                        return True
+                    # printf 'KUN_STRICT_DEPS=%s' OFF
+                    # 格式串 + 实参（R31 架构）
+                    for _fm in re.finditer(
                             r"KUN_STRICT_DEPS\s*=\s*"
-                            r"([A-Za-z0-9_$-]+)", _body))
-                elif mode == "var":
-                    _hit = any(
-                        _v.upper() != "ON"
-                        for _v in re.findall(
-                            r"\$\{?[A-Za-z_][^\s;|&}]*"
-                            r"\}?\s*=\s*"
-                            r"([A-Za-z0-9_-]+)", _body))
-                else:
-                    _hit = "=" in _body
-                if not _hit:
+                            r"%[-+ #0-9.]*[A-Za-z%]", _norm):
+                        _rest = _norm[_fm.end():].split()
+                        _arg = _rest[0].strip(";)}'\"") \
+                            if _rest else ""
+                        # 格式串尾巴（\n 等）不是实参
+                        if _arg.startswith("\\"):
+                            _arg = _rest[1].strip(";)}'\"") \
+                                if len(_rest) > 1 else ""
+                        if _arg and _arg.upper() != "ON" \
+                                and _arg not in (
+                                    "$KUN_STRICT_DEPS",
+                                    "${KUN_STRICT_DEPS}"):
+                            return True
+                    return False
+                # var mode
+                if any(_v.upper() != "ON"
+                       for _v in re.findall(
+                           r"\$\{?[A-Za-z_][^\s;|&}]*"
+                           r"\}?\s*=\s*"
+                           r"([A-Za-z0-9_-]+)", _norm)):
+                    return True
+                for _fm in re.finditer(
+                        r"\$\{?[A-Za-z_][^\s;|&}]*\}?"
+                        r"\s*=\s*%[-+ #0-9.]*[A-Za-z%]",
+                        _norm):
+                    _rest = _norm[_fm.end():].split()
+                    _arg = _rest[0].strip(";)}'\"") \
+                        if _rest else ""
+                    if _arg.startswith("\\"):
+                        _arg = _rest[1].strip(";)}'\"") \
+                            if len(_rest) > 1 else ""
+                    if _arg and _arg.upper() != "ON":
+                        return True
+                return False
+
+            def _seg_command(seg: str):
+                """段首真命令名：剥复合关键字/wrapper/
+                否定/括号/重定向前置/coproc/命令替换
+                前缀后取词；echo f 的 f 是参数不算。"""
+                _rest = seg.strip()
+                for _ in range(12):
+                    _prev = _rest
+                    _rest = _strip_command_prefix(
+                        _rest, strip_env=True)
+                    _rest = re.sub(
+                        r"^(?:coproc\b\s*|!\s*|"
+                        r"\$\(\s*|`\s*|<\(\s*|"
+                        r">\(\s*)", "", _rest)
+                    _rest = re.sub(
+                        r"^(?:\d*>>?|&>>?|>|\d*>&\d+|"
+                        r"<<<|<<-?\s*\S+|<)\s*\S+\s*",
+                        "", _rest)
+                    _rest = _rest.lstrip()
+                    if _rest == _prev:
+                        break
+                _cm = re.match(
+                    r"([A-Za-z_][A-Za-z0-9_-]*)\b", _rest)
+                return _cm.group(1) if _cm else ""
+
+            # --- 调用图闭包（传递/嵌套/环） ---
+            _hit = {d[0] for d in defs
+                    if _body_hit(_direct_body(d))}
+            _calls = {}
+            for d in defs:
+                _called = set()
+                for _seg in _split_shell_segs(
+                        _direct_body(d)):
+                    _cmd = _seg_command(_seg)
+                    if _cmd in _names and _cmd != d[0]:
+                        _called.add(_cmd)
+                    # 管道/替换内调用同段多命令
+                    for _sub in re.split(r"\|&?", _seg):
+                        _cmd = _seg_command(_sub)
+                        if _cmd in _names and _cmd != d[0]:
+                            _called.add(_cmd)
+                _calls.setdefault(d[0], set()).update(_called)
+            _changed = True
+            while _changed:
+                _changed = False
+                for _name, _called in _calls.items():
+                    if _name not in _hit and \
+                            _called & _hit:
+                        _hit.add(_name)
+                        _changed = True
+            if not _hit:
+                return False
+            # --- 带重定向的调用（任意锚点） ---
+            for _seg in _split_shell_segs(text):
+                if _seg_command(_seg) not in _hit:
                     continue
-                if re.search(
-                        r"(?:^|[\n;|&]\s*)"
-                        r"(?:(?:timeout|nice|sudo|env|"
-                        r"command|builtin|time|stdbuf|"
-                        r"taskset|ionice|chrt|setsid|"
-                        r"nohup|exec)\b[^;&|\n]*?\s+)?" +
-                        re.escape(_name) +
-                        r"\b[^;&|\n]*>>?"
-                        r"(?!\s*/dev/null\b)", text):
+                if re.search(_REDIR_WRITE,
+                             _mask_quoted(_seg)):
                     return True
             return False
 
+        def _pipe_positions(text: str) -> list[int]:
+            """引号外单管道位置（|| 不是管道、|& 是）；
+            括号/花括号深度内的管道是内层命令的，
+            不冒充本段下游。"""
+            pos, depth, in_s, in_d, i = [], 0, False, False, 0
+            while i < len(text):
+                ch = text[i]
+                if in_s:
+                    if ch == "'":
+                        in_s = False
+                    i += 1
+                    continue
+                if in_d:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_d = False
+                    i += 1
+                    continue
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_s = True
+                elif ch == '"':
+                    in_d = True
+                elif ch in "{(":
+                    depth += 1
+                elif ch in "})":
+                    depth -= 1
+                elif ch == "|" and depth <= 0:
+                    if text[i + 1:i + 2] == "|":
+                        i += 1
+                    else:
+                        pos.append(i)
+                i += 1
+            return pos
+
+        def _between_ok(between: str) -> bool:
+            """本段与下游管道之间没有顶层命令分隔：
+            echo OFF; cat | tee 的 tee 不是 echo 的
+            下游；{ echo OFF; } | tee 的 ; 在组内、
+            tee 是组下游。分隔深度与最小深度对账：
+            分隔发生在比最外层收尾更深处即在复合
+            体内，不切断管道关系（R31 架构，非首
+            管道段 cat | while 同口径）。"""
+            depth = min_depth = 0
+            sep_depths = []
+            stack, cmd_pos = [], True
+            in_s = in_d = False
+            i, n = 0, len(between)
+            _closers = {"done": ("while", "until", "for",
+                                  "select"),
+                        "fi": ("if",), "esac": ("case",)}
+            while i < n:
+                ch = between[i]
+                if in_s:
+                    if ch == "'":
+                        in_s = False
+                    i += 1
+                    continue
+                if in_d:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_d = False
+                    i += 1
+                    continue
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_s = True
+                    i += 1
+                    continue
+                if ch == '"':
+                    in_d = True
+                    i += 1
+                    continue
+                if ch.isalpha() or ch == "_":
+                    j = i
+                    while j < n and (between[j].isalnum()
+                                     or between[j] in "_-"):
+                        j += 1
+                    word = between[i:j]
+                    if cmd_pos and between[j:j + 1] != ":":
+                        if word in ("while", "until", "if",
+                                    "for", "select", "case"):
+                            stack.append(word)
+                            depth += 1
+                            cmd_pos = word in ("while",
+                                               "until", "if")
+                        elif word in _closers:
+                            if stack and stack[-1] in \
+                                    _closers[word]:
+                                stack.pop()
+                            depth -= 1
+                            min_depth = min(min_depth, depth)
+                            cmd_pos = False
+                        elif word in ("do", "then", "else",
+                                      "elif", "time",
+                                      "command", "builtin",
+                                      "exec", "nohup",
+                                      "coproc"):
+                            cmd_pos = True
+                        else:
+                            cmd_pos = False
+                    else:
+                        cmd_pos = False
+                    i = j
+                    continue
+                if ch == "{":
+                    if cmd_pos and (i == 0 or
+                                    between[i - 1] != "$"):
+                        stack.append("{")
+                        depth += 1
+                    cmd_pos = True
+                elif ch == "}":
+                    if stack and stack[-1] == "{":
+                        stack.pop()
+                    depth -= 1
+                    min_depth = min(min_depth, depth)
+                    cmd_pos = False
+                elif ch == "(":
+                    if cmd_pos or (i > 0 and
+                                   between[i - 1] in "$<>=("):
+                        stack.append("(")
+                        depth += 1
+                    cmd_pos = True
+                elif ch == ")":
+                    if stack and stack[-1] == "(":
+                        stack.pop()
+                        depth -= 1
+                        min_depth = min(min_depth, depth)
+                    cmd_pos = True
+                elif ch in ";\n":
+                    sep_depths.append(depth)
+                    cmd_pos = True
+                elif ch == "&":
+                    if between[i + 1:i + 2] == "&":
+                        sep_depths.append(depth)
+                        i += 1
+                    elif between[i + 1:i + 2] == ">":
+                        pass
+                    else:
+                        sep_depths.append(depth)
+                    cmd_pos = True
+                elif ch == "|":
+                    if between[i + 1:i + 2] == "|":
+                        sep_depths.append(depth)
+                        i += 1
+                    cmd_pos = True
+                elif ch == "!":
+                    cmd_pos = True
+                i += 1
+            return all(d > min_depth for d in sep_depths)
+
+        def _downstream_seg(tail: str, pos: int) -> str:
+            """管道后一段命令文本：止于引号外顶层
+            ;/换行/&&/||/下一管道，sed 脚本内的 ;
+            在引号内不截断（R31 架构 'p;1w'）。"""
+            i = pos + 1
+            if tail[i:i + 1] == "&":
+                i += 1
+            start, depth = i, 0
+            in_s = in_d = False
+            while i < len(tail):
+                ch = tail[i]
+                if in_s:
+                    if ch == "'":
+                        in_s = False
+                    i += 1
+                    continue
+                if in_d:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_d = False
+                    i += 1
+                    continue
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_s = True
+                elif ch == '"':
+                    in_d = True
+                elif ch in "{(":
+                    depth += 1
+                elif ch in "})":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0 and ch in ";\n|":
+                    break
+                elif depth == 0 and ch == "&" and \
+                        tail[i + 1:i + 2] != ">":
+                    break
+                i += 1
+            return tail[start:i]
+
+        def _downstream_write(tail: str, pos: int) -> bool:
+            """管道下游段写面：普通段止于顶层分隔；
+            sed/awk 脚本内分号在词值归一后引号已剥、
+            与命令分隔不可分（超上界形态走 normed
+            文本），脚本命令段扩展到下一管道再判
+            （R31 架构 'p;1w' 超上界同口径）。"""
+            _seg = _downstream_seg(tail, pos)
+            if _is_write_pipe_segment(_seg):
+                return True
+            _rest = _strip_command_prefix(
+                _seg.strip().lstrip("&").strip(),
+                strip_env=True)
+            if not re.match(
+                    r"/?(?:[A-Za-z0-9_.-]+/)*"
+                    r"(?:sed|gsed|awk|gawk|mawk|nawk)\b",
+                    _rest):
+                return False
+            _ext = re.split(r"\|&?|&&|\|\||\n",
+                            tail[pos + 1:].lstrip("&"))[0]
+            return _is_write_pipe_segment(_ext)
+
         def _pipe_write_after(var: str, seg: str) -> bool:
-            """本段之后管道是否写文件/执行（R27/R28）：
-            只看本段之后、下一条命令之前的管道，不被
-            同行后续命令的 tee 误伤纯打印段；|& 与
-            wrapper 前缀（env/timeout tee）同口径。"""
+            """本段之后管道是否写文件/执行（R27/R28，
+            R31 补非首段与引号感知切分）：下游任意
+            管道段（cat | while …、cat | tee）同
+            口径，只看与本段同一管道关系的下游，
+            不被同行后续命令的 tee 误伤纯打印段。"""
             idx = var.find(seg)
             tail = var[idx + len(seg):] if idx >= 0 else ""
-            if _compound_pipe_write(tail):
-                return True
-            tail = re.split(r"&&|\|\||;", tail)[0]
-            parts = re.split(r"\|&?", tail)
-            return any(_is_write_pipe_segment(_p)
-                       for _p in parts[1:])
+            for pos in _pipe_positions(tail):
+                if not _between_ok(tail[:pos]):
+                    continue
+                if _compound_pipe_write(tail[pos:]):
+                    return True
+                if _downstream_write(tail, pos):
+                    return True
+            return False
 
         def _pipe_write_in(text: str) -> bool:
             """整行任一管道段是否写文件/执行（超上界
-            形态判定用，R28）：| dd of= / |& tee /
-            | env tee / | timeout 5 tee / | cat >> /
-            | sh 与 | tee 同口径。"""
-            for _pm in re.finditer(r"\|&?", text):
-                if _compound_pipe_write(text[_pm.start():]):
+            形态判定用，R28/R31 引号感知）：| dd of= /
+            |& tee / | sed -n 'p;1w' / | cat | while …
+            与 | tee 同口径。"""
+            for pos in _pipe_positions(text):
+                if _compound_pipe_write(text[pos:]):
                     return True
-            for _chunk in re.split(r";|&&|\|\|", text):
-                parts = re.split(r"\|&?", _chunk)
-                if any(_is_write_pipe_segment(_p)
-                       for _p in parts[1:]):
+                if _downstream_write(text, pos):
                     return True
             return False
 
@@ -1872,9 +2522,7 @@ def main() -> int:
             # 重定向仍真写文件，判定只看本段整段
             # 逃逸；组重定向 } >> $f 同族。
             _exec_write = False
-            _group_write = bool(re.search(
-                r"(?:^|\n|;)\s*(?:[})]|done|fi|esac)"
-                r"\s*>>?(?!\s*/dev/null\b)", text)) \
+            _group_write = _group_redirect_write(text) \
                 or _function_redirect_write(text, "any")
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
@@ -1993,9 +2641,7 @@ def main() -> int:
             # 双席）：if …; fi >> $f / case … esac >>
             # $f / f >> $f 与 done >> 同族跨段写面，
             # 只认循环收尾整段逃逸。
-            _group_write = bool(re.search(
-                r"(?:^|\n|;)\s*(?:[})]|done|fi|esac)"
-                r"\s*>>?(?!\s*/dev/null\b)", text)) \
+            _group_write = _group_redirect_write(text) \
                 or _function_redirect_write(text, "var")
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
@@ -2066,7 +2712,7 @@ def main() -> int:
                                 continue
                         if cmd not in ("echo", "printf",
                                        "grep", "egrep", "fgrep",
-                                       "rg", "sed", "awk", "cat",
+                                       "rg", "sed", "gsed", "awk", "cat",
                                        "test", "head", "tail"):
                             _inner_sh = re.search(
                                 r"\b(?:sh|bash|zsh|dash|ksh)"
@@ -2192,7 +2838,7 @@ def main() -> int:
             export -n / declare +x 摘除 strict 同报。"""
             probs = []
             _readonly_cmds = (
-                "grep", "egrep", "fgrep", "rg", "sed", "awk",
+                "grep", "egrep", "fgrep", "rg", "sed", "gsed", "awk",
                 "head", "tail", "less", "more", "diff", "cmp",
                 "test", "true", "false")
             # exec 持久重定向跨段状态（R29 架构）：
@@ -2203,9 +2849,7 @@ def main() -> int:
             # 逃逸。coproc 数组名是无等号赋值文法
             # （R29 可靠性）。
             _exec_write = False
-            _group_write = bool(re.search(
-                r"(?:^|\n|;)\s*(?:[})]|done|fi|esac)"
-                r"\s*>>?(?!\s*/dev/null\b)", text)) \
+            _group_write = _group_redirect_write(text) \
                 or _function_redirect_write(
                     text, "strict")
             for ln in logical_shell_lines(text):
@@ -2258,7 +2902,7 @@ def main() -> int:
                                 continue
                         if cmd not in ("echo", "printf",
                                        "grep", "egrep", "fgrep",
-                                       "rg", "sed", "awk", "cat",
+                                       "rg", "sed", "gsed", "awk", "cat",
                                        "test", "head", "tail"):
                             _inner_sh = re.search(
                                 r"\b(?:sh|bash|zsh|dash|ksh)"
@@ -2335,7 +2979,7 @@ def main() -> int:
                             r">>?(?!\s*(?:/dev/null\b|"
                             r"&[12]\b))", norm))
                         _pipe_write = _pipe_write_after(var, seg)
-                        _sed_write = cmd == "sed" and \
+                        _sed_write = cmd in ("sed", "gsed") and \
                             _sed_writes(args)
                         _awk_write = cmd in (
                             "awk", "gawk", "mawk") and \
@@ -2364,6 +3008,30 @@ def main() -> int:
                             # 写面下按出现判定，值 ON /
                             # 恒等转发放行。
                             for _sm in re.finditer(
+                                    r"KUN_STRICT_DEPS\s*=\s*"
+                                    r"([A-Za-z0-9_$-]+)", norm):
+                                _sv = _sm.group(1)
+                                if _sv.upper() != "ON" and \
+                                        _sv not in (
+                                            "$KUN_STRICT_DEPS",
+                                            "${KUN_STRICT_DEPS}"):
+                                    probs.append(
+                                        f"{label} shell-assigns "
+                                        f"strict env to "
+                                        f"'{_sv}' (only ON / "
+                                        f"default-ON forwarding "
+                                        f"allowed): {norm[:90]}")
+                        if write_cmd and cmd in (
+                                "printf", "echo", "cat"):
+                            # printf 'x\\nKUN_STRICT_DEPS=OFF'
+                            # 输出第二行才是赋值行，token
+                            # 头是 x\\n 不在名字头（R31
+                            # 架构体内 sed 形态上游）；
+                            # 写面下按行首出现判定，值
+                            # ON/恒等转发放行。
+                            for _sm in re.finditer(
+                                    r"(?:\\[nr]|\n|^|"
+                                    r"[\s;'\"(])"
                                     r"KUN_STRICT_DEPS\s*=\s*"
                                     r"([A-Za-z0-9_$-]+)", norm):
                                 _sv = _sm.group(1)
@@ -2540,10 +3208,10 @@ def main() -> int:
                                 r"\b(?:docker|podman|"
                                 r"nerdctl)\b[^;|&]*"
                                 r"--entrypoint(?:=|\s+)"
-                                r"(\$[^\s;|&]+)", _cand)
-                            if _ep and _ep.group(1) not in (
+                                r"([^\s;|&]*\$[^\s;|&]*)", _cand)
+                            if _ep and not _ep.group(1).endswith((
                                     "$CMAKE",
-                                    "${CMAKE}") and \
+                                    "${CMAKE}")) and \
                                     re.search(
                                         r"(?:^|\s)(?:-S|-B|"
                                         r"--preset)"
@@ -2596,7 +3264,7 @@ def main() -> int:
                             _excluded = (
                                 "echo", "printf", "grep",
                                 "egrep", "fgrep", "rg",
-                                "sed", "awk", "gawk",
+                                "sed", "gsed", "awk", "gawk",
                                 "mawk", "cat", "test",
                                 "head", "tail", "less",
                                 "more", "diff", "cmp",
@@ -4459,6 +5127,14 @@ def main() -> int:
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | sed -n '1w /tmp/f'",
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | uniq - $f",
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | while read -r l; do echo \"$l\" >> $f; done",
+            # R31 双席：entrypoint 路径内变量、超上界
+            # sed 步进地址/分号脚本/复合体内 echo done
+            # 截断、非首管道段复合写面。
+            "docker run --rm --entrypoint /usr/bin/$y alpine -S . -B b",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | sed -n '1~2w /tmp/f'",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | sed -n 'p;1w /tmp/f'",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | while read -r l; do echo done; echo \"$l\" >> $f; done",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | cat | while read -r l; do echo \"$l\" >> $f; done",
         ]
         for bad in synth_bad:
             if not scan_strict(bad, "synth", workflow=True):
@@ -4537,6 +5213,9 @@ def main() -> int:
             # R30：entrypoint 字面 cmake 合法对照。
             "docker run --entrypoint cmake alpine -S . -B b "
             "-DKUN_STRICT_DEPS=ON",
+            # R31：entrypoint 字面路径合法对照。
+            "docker run --entrypoint /usr/bin/cmake alpine "
+            "-S . -B b -DKUN_STRICT_DEPS=ON",
         ]
         for good in synth_good:
             if scan_strict(good, "synth", workflow=True):
@@ -4645,7 +5324,67 @@ def main() -> int:
                 "mapfile -d ''\"\" KUN_STRICT_DEPS "
                 "<<< OFF",
                 "coproc ${x} { echo OFF; }",
-                "coproc ${x:-FOO} { echo OFF; }"]:
+                "coproc ${x:-FOO} { echo OFF; }",
+                # R31 双席：复合管道配对截断/体内写
+                # 语义/非首段、函数子shell体/传递/
+                # 嵌套/printf 格式/调用锚点、sed
+                # 步进/替代分隔符/分号脚本/gsed、
+                # stdin 词归一、&>> 复合重定向。
+                "echo KUN_STRICT_DEPS=OFF | while "
+                "read -r l; do echo done; echo \"$l\" "
+                ">> $GITHUB_ENV; done",
+                "echo KUN_STRICT_DEPS=OFF | if read -r l; "
+                "then echo fi; echo \"$l\" >> "
+                "$GITHUB_ENV; fi",
+                "printf 'x\\nKUN_STRICT_DEPS=OFF\\n' | "
+                "while read -r l; do sed -n '1w /tmp/f'; "
+                "done",
+                "echo KUN_STRICT_DEPS=OFF | while "
+                "read -r l; do dd of=$GITHUB_ENV; done",
+                "echo KUN_STRICT_DEPS=OFF | cat | while "
+                "read -r l; do echo \"$l\" >> "
+                "$GITHUB_ENV; done",
+                "f() ( echo KUN_STRICT_DEPS=OFF ); "
+                "f >> $GITHUB_ENV",
+                "f() { g; }; g() { echo "
+                "KUN_STRICT_DEPS=OFF; }; f >> $GITHUB_ENV",
+                "g() { f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "f >> $GITHUB_ENV; }; g",
+                "f() { printf 'KUN_STRICT_DEPS=%s\\n' "
+                "OFF; }; f >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS''=OFF; }; "
+                "f >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "if f >> $GITHUB_ENV; then :; fi",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "! f >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                ">> $GITHUB_ENV f",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "coproc f >> $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "f &>> $GITHUB_ENV",
+                "if true; then echo KUN_STRICT_DEPS=OFF; "
+                "fi &>> $GITHUB_ENV",
+                "{ echo KUN_STRICT_DEPS=OFF; } "
+                "&>> $GITHUB_ENV",
+                "echo KUN_STRICT_DEPS=OFF | sed -n "
+                "'1~2w /tmp/f'",
+                r"echo KUN_STRICT_DEPS=OFF | sed -n "
+                r"'\#OFF#w /tmp/f'",
+                "echo KUN_STRICT_DEPS=OFF | sed -n "
+                "'p;1w /tmp/f'",
+                "echo KUN_STRICT_DEPS=OFF | gsed -n "
+                "'1w /tmp/f'",
+                "echo KUN_STRICT_DEPS=OFF | cp "
+                "/dev/st''din $GITHUB_ENV",
+                'echo KUN_STRICT_DEPS=OFF | cp '
+                '"/dev"/stdin $GITHUB_ENV',
+                "echo KUN_STRICT_DEPS=OFF | cp "
+                "${x:-/dev/stdin} $GITHUB_ENV",
+                "echo KUN_STRICT_DEPS=OFF | cp "
+                "/proc/$BASHPID/fd/0 $GITHUB_ENV"]:
+
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
                 problems.append(
@@ -4689,7 +5428,22 @@ def main() -> int:
                 "echo hello | uniq - $f",
                 "echo hello | openssl enc -out "
                 "/dev/null",
-                "mapfile -d ''\"\" arr <<< hello"]:
+                "mapfile -d ''\"\" arr <<< hello",
+                # R31 合法对照：纯打印复合体、函数体
+                # ON/printf ON、sed 步进打印、&>>
+                # 上游非 strict、/dev/null 重定向。
+                "echo hello | while read -r l; do "
+                "echo done; echo \"$l\"; done",
+                "echo KUN_STRICT_DEPS=ON | cat | while "
+                "read -r l; do echo \"$l\" >> $f; done",
+                "f() ( echo KUN_STRICT_DEPS=ON ); f >> $f",
+                "f() { printf 'KUN_STRICT_DEPS=%s\\n' "
+                "ON; }; f >> $f",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "f >> /dev/null",
+                "echo hello | sed -n '1~2p'",
+                "if true; then echo hello; fi &>> $f"]:
+
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
                 problems.append(
