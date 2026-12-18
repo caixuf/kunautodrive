@@ -3106,15 +3106,16 @@ function updateTopicStats() {
   var sum = summarizeTopics(ts);
   _summaryChips('qos-summary', ts.length ? [
     { value: String(sum.count), label: '话题' },
-    { value: sum.ratio === null ? '—' : (Math.min(99.9, sum.ratio * 100)).toFixed(1) + '%', label: '投递率', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok' },
+    { value: sum.ratio === null ? '—' : ((sum.ratio < 1 && sum.ratio * 100 >= 99.95) ? '99.9' : (sum.ratio * 100).toFixed(1)) + '%', label: '投递率(' + (sum.count - sum.nosub - sum.unknownSubs) + '/' + sum.count + '话题)', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok' },
     { value: fmtCount(sum.drop), label: '总丢包', tone: sum.drop ? 'bad' : 'ok' },
     { value: fmtCount(sum.deadline), label: '截止超时', tone: sum.deadline ? 'bad' : 'ok' },
     { value: fmtLatUs(sum.maxLatUs), label: '最大平均延迟', tone: 'warn' },
-    { value: String(sum.bad), label: '低投递/丢包话题', tone: sum.bad ? 'bad' : 'ok' },
+    { value: String(sum.bad), label: '低投递/丢包/超时话题', tone: sum.bad ? 'bad' : 'ok' },
     { value: String(sum.nosub), label: '无订阅话题', tone: sum.nosub ? 'warn' : 'ok' },
     ...(sum.unknownSubs ? [{ value: String(sum.unknownSubs), label: '订阅未知话题', tone: 'warn' }] : []),
   ] : []);
   if (!ts.length) { _emptyBox(container, 'qos'); _tsRowCache = Object.create(null); return; }
+  if (container.scrollTop > 0 && !container.querySelector('tbody tr')) container.scrollTop = 0;
   var tbody = _ensureTable('topic-stats', [
     { label: '话题' }, { label: 'QoS' }, { label: '发布', style: 'text-align:right' },
     { label: '接收', style: 'text-align:right' }, { label: '投递率', style: 'text-align:right' },
@@ -3162,7 +3163,7 @@ function updateTopicStats() {
     c[0].appendChild(leaf);
     c[0].title = topicName + (t.source ? '（来源 ' + t.source + '）' : '');
     var rel = t.qos_reliability || t.reliability || 'best_effort';
-    c[1].textContent = rel === 'reliable' ? '可靠' : '尽力';
+    c[1].textContent = rel === 'reliable' ? '可靠' : rel === 'best_effort' ? '尽力' : '未知';
     c[1].title = rel;
     c[1].style.color = rel === 'reliable' ? '#3fb950' : '#8b949e';
     c[2].textContent = fmtCount(t.pub || 0);
@@ -3218,7 +3219,7 @@ function updateProcessTopics() {
     { value: String(sum.count), label: '端点' },
     { value: String(sum.pub + sum.pubsub), label: '发布端', tone: 'ok' },
     { value: String(sum.sub + sum.pubsub), label: '订阅端' },
-    { value: sum.active + '/' + (sum.pub + sum.pubsub), label: '发布端活跃(推断)', tone: sum.active < sum.count ? 'warn' : 'ok' },
+    { value: (sum.pub + sum.pubsub) ? sum.active + '/' + (sum.pub + sum.pubsub) : '—', label: '发布端活跃(推断)', tone: sum.active < (sum.pub + sum.pubsub) ? 'warn' : 'ok' },
   ] : []);
   if (!endpoints.length) {
     _emptyBox(document.getElementById('process-topics'), 'matrix');
@@ -3234,7 +3235,7 @@ function updateProcessTopics() {
   var ths = tbody.parentElement.querySelectorAll('th');
   if (ths[3]) ths[3].style.display = hasType ? '' : 'none';
   var seen = {};
-  var lastNode = null, groupIdx = -1;
+  var lastNode = null, groupIdx = -1, _prevMatrixNode = null;
   endpoints.slice().sort(function(a, b) {
     return (a.node || '').localeCompare(b.node || '') || (a.topic || '').localeCompare(b.topic || '');
   }).forEach(function(e, idx) {
@@ -3268,7 +3269,7 @@ function updateProcessTopics() {
       tbody.appendChild(cache.tr);
     }
     cache.tr.className = groupIdx % 2 ? 'group-alt' : '';
-    cache._firstInGroup = (idx === 0 || endpoints[idx - 1].node !== e.node);
+    cache._firstInGroup = (e.node !== _prevMatrixNode); _prevMatrixNode = e.node;
     cache.cells[0].textContent = e.node || '?';
     cache.cells[0].style.color = '#e6edf3';
     cache.cells[0].style.fontWeight = '600';

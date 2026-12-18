@@ -52,6 +52,7 @@ export function topicRisk(t) {
 
 // 风险优先排序：丢包/超时多的在前，其次投递率低，其次频率高。
 export function sortTopics(list) {
+  list = (list || []).filter(Boolean);
   var rank = { bad: 0, warn: 1, ok: 2 };
   return (list || []).slice().sort(function (a, b) {
     var ra = rank[topicRisk(a)], rb = rank[topicRisk(b)];
@@ -66,6 +67,7 @@ export function sortTopics(list) {
 }
 
 export function summarizeTopics(list) {
+  list = (list || []).filter(Boolean);
   var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, nosub: 0, unknownSubs: 0, maxLatUs: 0, reliable: 0 };
   (list || []).forEach(function (t) {
     s.count++;
@@ -92,6 +94,7 @@ export function summarizeTopics(list) {
 }
 
 export function summarizeEndpoints(list) {
+  list = (list || []).filter(Boolean);
   var nodes = Object.create(null), topics = Object.create(null);
   var s = { count: 0, nodes: 0, topics: 0, pub: 0, sub: 0, pubsub: 0, unknown: 0, active: 0, maxFreq: 0 };
   (list || []).forEach(function (e) {
@@ -103,7 +106,7 @@ export function summarizeEndpoints(list) {
     else if (role === 'sub') s.sub++;
     else if (role === 'pubsub') s.pubsub++;
     else s.unknown++;
-    if (num(e.freq) > 0) s.active++;
+    if (num(e.freq) > 0 && (role === 'pub' || role === 'pubsub')) s.active++;
     if (num(e.freq) > s.maxFreq) s.maxFreq = num(e.freq);
   });
   s.nodes = Object.keys(nodes).length;

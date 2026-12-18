@@ -90,6 +90,8 @@ export function updateCharts(data) {
       nowLat = t.lat_us || 0;
       p99Lat = t.p99_us || 0;
     } else {
+      // 话题暂时消失：标记缺失不写 prev=0，回归首帧不造尖峰
+      chartPrevPub = -1; chartPrevDel = -1;
       nowPub = 0; nowDel = 0; nowLat = 0; p99Lat = 0;
     }
   } else {
@@ -170,7 +172,14 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   var scale = chartScale(vals, data.map(function(d) { return d.p99; }));
   var maxV = scale.max, minV = 0, range = maxV || 1;
   var latest = vals[vals.length - 1], avg = vals.reduce(function(a, b) { return a + b; }, 0) / vals.length;
-  var xs = w / Math.max(data.length - 1, 1), ys = h / range;
+  var ys = h / range;
+  var tEnd = data[data.length - 1].t || Date.now();
+  var tStart = tEnd - chartHistory.maxLen * 1000;
+  function xOf(d, i) {
+    if (!d.t) return pad.l + i * (w / Math.max(data.length - 1, 1));
+    return pad.l + Math.max(0, Math.min(1, (d.t - tStart) / (chartHistory.maxLen * 1000))) * w;
+  }
+  var xs = w / Math.max(data.length - 1, 1);
   // Grid
   var yTicks = 4;
   ctx.strokeStyle = '#161b22'; ctx.lineWidth = 0.5;
@@ -190,15 +199,15 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   // Area
   ctx.fillStyle = color + '15'; ctx.beginPath();
   data.forEach(function(d, i) {
-    var x = pad.l + i * xs, y = pad.t + (maxV - Math.min(maxV, d.v != null ? d.v : d)) * ys;
+    var x = xOf(d, i), y = pad.t + (maxV - Math.min(maxV, d.v != null ? d.v : d)) * ys;
     i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
   });
-  ctx.lineTo(pad.l + (data.length - 1) * xs, pad.t + h);
-  ctx.lineTo(pad.l, pad.t + h); ctx.closePath(); ctx.fill();
+  ctx.lineTo(xOf(data[data.length - 1], data.length - 1), pad.t + h);
+  ctx.lineTo(xOf(data[0], 0), pad.t + h); ctx.closePath(); ctx.fill();
   // Line
   ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.beginPath();
   data.forEach(function(d, i) {
-    var x = pad.l + i * xs, y = pad.t + (maxV - Math.min(maxV, d.v != null ? d.v : d)) * ys;
+    var x = xOf(d, i), y = pad.t + (maxV - Math.min(maxV, d.v != null ? d.v : d)) * ys;
     i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
   });
   ctx.stroke();
@@ -207,11 +216,11 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     ctx.strokeStyle = '#f85149'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 5]);
     ctx.beginPath();
     data.forEach(function(d, i) {
-      var x = pad.l + i * xs, y = pad.t + (maxV - Math.min(maxV, d.p99)) * ys;
+      var x = xOf(d, i), y = pad.t + (maxV - Math.min(maxV, d.p99)) * ys;
       i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
     });
     ctx.stroke(); ctx.setLineDash([]);
-    var lastP99 = data[data.length - 1].p99, p99Y = pad.t + (maxV - lastP99) * ys;
+    var lastP99 = data[data.length - 1].p99, p99Y = pad.t + (maxV - Math.min(maxV, lastP99)) * ys;
     ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'left';
     ctx.fillText('p99 ' + Math.round(lastP99), W - pad.r + 4, p99Y + 3);
     ctx.fillStyle = color; ctx.font = '9px system-ui'; ctx.textAlign = 'left';
@@ -238,7 +247,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
   if (vals.some(function(v) { return v > maxV; }) || data.some(function(d) { return d.p99 > maxV; })) {
     ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'right';
-    ctx.fillText('▲ 超量程钳制', W - pad.r, pad.t + 14);
+    ctx.textAlign = 'left'; ctx.fillText('▲ 超量程钳制', pad.l + 6, pad.t + 14); ctx.textAlign = 'right';
   }
   if (_chartFreshness === 'stale' || _chartFreshness === 'disconnected') {
     ctx.strokeStyle = _chartFreshness === 'stale' ? '#d29922' : '#f85149';
