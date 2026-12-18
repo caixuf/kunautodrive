@@ -699,6 +699,69 @@ static void test_frenet_tracker_hysteresis() {
         CHECK(ms.on_non_frenet(50000ULL, 0.0) && !ms.degraded,
               "stopped in non-frenet mode clears immediately");
     }
+    /* ST 重算有界（R6，两席）：近停 dt/t_rel、陡降小 ds 的
+     * a/jerk、饱和单调、非有限输入，输出恒有限。 */
+    {
+        using flowengine::FrenetFallbackRecompute;
+        /* 正常段不被钳改：ds=5、10->9，a=-1.9、dt=5/9.5 */
+        FrenetFallbackRecompute rc;
+        auto seg = rc.next(5.0, 10.0, 9.0);
+        CHECK(std::fabs(seg.a_mps2 + 1.9) < 1e-9 &&
+                  std::fabs(seg.dt_s - 5.0 / 9.5) < 1e-9 &&
+                  seg.jerk_mps3 == 0.0 &&
+                  seg.t_rel_us == (uint32_t)(5.0 / 9.5 * 1e6),
+              "recompute normal segment unchanged, first jerk zero");
+        seg = rc.next(5.0, 9.0, 7.894736842105263);
+        CHECK(std::fabs(seg.jerk_mps3) < 1.0,
+              "recompute steady decel jerk near zero");
+        /* 近停蠕行（可靠性 G1 形态）：ds=5.5556、0.002->0，
+         * 旧 dt=5555.6s、t_rel 强转溢出；现 dt 钳 2s。 */
+        FrenetFallbackRecompute creep;
+        seg = creep.next(5.5556, 0.002, 0.0);
+        CHECK(seg.dt_s == flowengine::kFrenetFallbackDtMaxS &&
+                  seg.t_rel_us == 2000000u &&
+                  std::isfinite(seg.a_mps2) &&
+                  std::isfinite(seg.jerk_mps3),
+              "recompute near-stop dt bounded, t_rel no overflow");
+        const uint32_t t1 = seg.t_rel_us;
+        seg = creep.next(5.5556, 0.0, 0.0);
+        CHECK(seg.t_rel_us > t1 && seg.a_mps2 == 0.0,
+              "recompute stopped segments t_rel monotonic");
+        /* 陡降 + 小 ds（架构形态）：a/jerk 钳到平滑口径界 */
+        FrenetFallbackRecompute steep;
+        seg = steep.next(0.01, 10.0, 0.0);
+        CHECK(seg.a_mps2 == -flowengine::kFrenetFallbackDecelMaxMps2 &&
+                  seg.dt_s == flowengine::kFrenetFallbackDtMinS &&
+                  std::isfinite(seg.jerk_mps3),
+              "recompute steep drop small ds accel bounded");
+        seg = steep.next(0.01, 0.0, 10.0);
+        CHECK(seg.a_mps2 == flowengine::kFrenetFallbackAccelMaxMps2 &&
+                  seg.jerk_mps3 == flowengine::kFrenetFallbackJerkMaxMps3,
+              "recompute jerk bounded on accel reversal");
+        /* 长跑饱和：t_rel 钳 uint32 上限、单调不回绕 */
+        FrenetFallbackRecompute sat;
+        uint32_t prev_t = 0;
+        bool monotonic = true;
+        for (int i = 0; i < 3000; ++i) {
+            seg = sat.next(5.5556, 0.0, 0.0);
+            if (seg.t_rel_us < prev_t) monotonic = false;
+            prev_t = seg.t_rel_us;
+        }
+        CHECK(monotonic && prev_t == 4294967295u,
+              "recompute t_rel saturates monotonic no wrap");
+        /* 非有限/负输入：输出恒有限 */
+        FrenetFallbackRecompute bad;
+        seg = bad.next(std::numeric_limits<double>::quiet_NaN(),
+                       std::numeric_limits<double>::infinity(), -3.0);
+        CHECK(std::isfinite(seg.a_mps2) &&
+                  std::isfinite(seg.jerk_mps3) && seg.dt_s > 0.0,
+              "recompute nonfinite inputs finite outputs");
+        seg = bad.next(1e308, 1e308, 0.0);
+        CHECK(std::isfinite(seg.a_mps2) &&
+                  std::isfinite(seg.jerk_mps3) &&
+                  seg.dt_s <= flowengine::kFrenetFallbackDtMaxS,
+              "recompute huge inputs bounded");
+    }
 }
 
 int main() {

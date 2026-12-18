@@ -3791,11 +3791,11 @@ protected:
                         /* 钳后重算 a/jerk/t_rel（R5）：旧口径只钳 v，
                          * a/jerk 仍是 ST 平滑剖面的、t_rel 恒
                          * 100ms/点，与发布 v/s 互相不一致。按钳后
-                         * v(s) 逐段重算：a=(v_i²-v_{i-1}²)/(2ds)，
-                         * dt=ds/平均速度（停稳段 dt 取 100ms 名义
-                         * 防除零、t_rel 单调），jerk=da/dt。 */
-                        double t_acc_s = 0.0;
-                        double prev_a = 0.0;
+                         * v(s) 逐段重算（R6 有界化，见
+                         * FrenetFallbackRecompute：a/jerk/dt 全钳、
+                         * t_rel 饱和不回绕、输出恒有限）。ST 成功/
+                         * 失败两路都在此重算（本块在分支之后）。 */
+                        flowengine::FrenetFallbackRecompute recompute;
                         for (int i = 0; i < n_pts; i++) {
                             if (i == 0) {
                                 points[i].t_rel_us = 0;
@@ -3803,25 +3803,14 @@ protected:
                                 points[i].jerk = 0.0f;
                                 continue;
                             }
-                            const double ds = (double)points[i].s -
-                                              (double)points[i - 1].s;
-                            const double v_prev = (double)points[i - 1].v;
-                            const double v_cur = (double)points[i].v;
-                            double a_i = 0.0;
-                            double dt = 0.1;
-                            if (ds > 1e-6) {
-                                a_i = (v_cur * v_cur - v_prev * v_prev) /
-                                      (2.0 * ds);
-                                const double v_avg = 0.5 * (v_prev + v_cur);
-                                if (v_avg > 1e-3) dt = ds / v_avg;
-                            }
-                            t_acc_s += dt;
-                            points[i].a = (float)a_i;
-                            points[i].jerk =
-                                (float)((a_i - prev_a) / dt);
-                            points[i].t_rel_us =
-                                (uint32_t)(t_acc_s * 1e6);
-                            prev_a = a_i;
+                            const auto seg = recompute.next(
+                                (double)points[i].s -
+                                    (double)points[i - 1].s,
+                                (double)points[i - 1].v,
+                                (double)points[i].v);
+                            points[i].a = (float)seg.a_mps2;
+                            points[i].jerk = (float)seg.jerk_mps3;
+                            points[i].t_rel_us = seg.t_rel_us;
                         }
                     }
                 }

@@ -230,6 +230,95 @@ inline double frenet_fallback_profile_speed(double cap_mps, double ego_v_mps,
     return std::sqrt(rest > floor_sq ? rest : floor_sq);
 }
 
+/**
+ * 降级帧钳后 v(s) 的 a/jerk/t_rel 重算（R6 有界化）。
+ *
+ * R5 重算无界：a=(v_i^2-v_{i-1}^2)/(2ds) 对 ds 只设 1e-6
+ * 下限，ST 剖面陡降/点距异常小时 a/jerk 可冲到极大甚至
+ * 非有限，降级帧被发布边界有限性门整条判 invalid；
+ * dt=ds/v_avg 只在 v_avg<=1e-3 时回退 0.1s，近停蠕行
+ * （v_avg 刚过阈值、ds=5.56m 失败帧真实点距）dt 可达
+ * 数千秒，t_rel_us 的 uint32 强转溢出是 UB 且回绕后不再
+ * 单调。现全部有界且与 ST 平滑剖面同口径：
+ * - a 钳 [-kFrenetFallbackDecelMax, kFrenetFallbackAccelMax]
+ *   （smooth_speed_profile 的减/加速上限 4.0/3.0）；
+ * - dt 钳 [kFrenetFallbackDtMinS, kFrenetFallbackDtMaxS]：
+ *   近停段 dt 取上限（点在前方但近乎不可达，t_rel 大而
+ *   有界、单调），点距异常小段 dt 取下限防 jerk 爆炸；
+ * - jerk 钳 ±kFrenetFallbackJerkMax（降级减速度 2.5 在
+ *   名义 0.1s 点周期内建立即 25，取此为界）；首段无前段
+ *   a，jerk=0（与 smooth a_out[0]=a_out[1] 同口径，不再
+ *   人造 prev_a=0 起步尖峰）；
+ * - t_rel_us 饱和到 uint32 上限，强转前钳制、永不回绕。
+ * 输入非有限/负速度按 0，ds 非正/非有限按零长段（a=0、
+ * dt 名义 0.1s），输出恒有限、t_rel 单调不减。
+ */
+inline constexpr double kFrenetFallbackAccelMaxMps2 = 3.0;
+inline constexpr double kFrenetFallbackDecelMaxMps2 = 4.0;
+inline constexpr double kFrenetFallbackJerkMaxMps3 = 25.0;
+inline constexpr double kFrenetFallbackDtMinS = 0.01;
+inline constexpr double kFrenetFallbackDtMaxS = 2.0;
+
+struct FrenetFallbackSegment {
+    double a_mps2{0.0};
+    double jerk_mps3{0.0};
+    double dt_s{0.1};
+    uint32_t t_rel_us{0};
+};
+
+struct FrenetFallbackRecompute {
+    double t_acc_s{0.0};
+    double prev_a_mps2{0.0};
+    bool has_prev{false};
+
+    FrenetFallbackSegment next(double ds_m, double v_prev_mps,
+                               double v_cur_mps) {
+        const double v_prev = std::isfinite(v_prev_mps) && v_prev_mps > 0.0
+                                  ? v_prev_mps : 0.0;
+        const double v_cur = std::isfinite(v_cur_mps) && v_cur_mps > 0.0
+                                 ? v_cur_mps : 0.0;
+        FrenetFallbackSegment seg;
+        if (std::isfinite(ds_m) && ds_m > 1e-6) {
+            double a = (v_cur * v_cur - v_prev * v_prev) / (2.0 * ds_m);
+            if (!std::isfinite(a)) a = v_cur >= v_prev
+                ? kFrenetFallbackAccelMaxMps2
+                : -kFrenetFallbackDecelMaxMps2;
+            if (a > kFrenetFallbackAccelMaxMps2)
+                a = kFrenetFallbackAccelMaxMps2;
+            if (a < -kFrenetFallbackDecelMaxMps2)
+                a = -kFrenetFallbackDecelMaxMps2;
+            seg.a_mps2 = a;
+            const double v_avg = 0.5 * (v_prev + v_cur);
+            double dt = v_avg > 1e-9 ? ds_m / v_avg
+                                     : kFrenetFallbackDtMaxS;
+            if (!std::isfinite(dt) || dt > kFrenetFallbackDtMaxS)
+                dt = kFrenetFallbackDtMaxS;
+            if (dt < kFrenetFallbackDtMinS) dt = kFrenetFallbackDtMinS;
+            seg.dt_s = dt;
+        }
+        if (has_prev) {
+            double jerk = (seg.a_mps2 - prev_a_mps2) / seg.dt_s;
+            if (!std::isfinite(jerk))
+                jerk = seg.a_mps2 >= prev_a_mps2
+                           ? kFrenetFallbackJerkMaxMps3
+                           : -kFrenetFallbackJerkMaxMps3;
+            if (jerk > kFrenetFallbackJerkMaxMps3)
+                jerk = kFrenetFallbackJerkMaxMps3;
+            if (jerk < -kFrenetFallbackJerkMaxMps3)
+                jerk = -kFrenetFallbackJerkMaxMps3;
+            seg.jerk_mps3 = jerk;
+        }
+        prev_a_mps2 = seg.a_mps2;
+        has_prev = true;
+        t_acc_s += seg.dt_s;
+        const double t_us = t_acc_s * 1e6;
+        seg.t_rel_us = t_us >= 4294967295.0
+                           ? 4294967295u
+                           : (uint32_t)t_us;
+        return seg;
+    }
+};
+
 /* Frenet 输出点有限性：bridge 只在 x_path NaN 处截断，s/d/speed
  * 本身非有限时旧口径照样进轨迹构建（靠发布边界有限性门判
  * invalid，但那时已无降级轨迹、control 走 park）。规划层先验：
