@@ -36,6 +36,43 @@
 #include <string.h>
 #include <stdio.h>
 
+/* ── 段头契约（POSIX / Windows 共用）─────────────────────
+ * 共享内存段在发布进程退出/崩溃后不会自动消失（close 不 unlink，
+ * 见 ipc_channel_close 注释）。因此段必须自带身份与代际，订阅端
+ * 打开时先验明正身，残留段一律 fail-closed：
+ *   magic/version —— 区分本协议段与外来/旧格式段；
+ *   epoch         —— 每一任发布者建段时生成的代际号，订阅端绑定
+ *                    打开时看到的 epoch，段被换代后旧映射不再投递；
+ *   owner_pid     —— 发布进程 pid，订阅端打开时验存活，发布端
+ *                    close 时清零（显式关闭标记）；
+ *   heartbeat_us  —— 最近一次 publish 的 monotonic 时间戳。
+ * 另外投递侧还有消息新鲜度门（IPC_CHANNEL_MAX_MESSAGE_AGE_SEC）：
+ * 即使发布者还活着但已挂死/停发，环里超过年龄上限的消息也不得
+ * 被迟到订阅者回放成新数据。 */
+#define IPC_SHM_MAGIC   0x46495043u  /* "FIPC" */
+#define IPC_SHM_VERSION 1u
+#define IPC_MESSAGE_MAX_AGE_US \
+    ((uint64_t)IPC_CHANNEL_MAX_MESSAGE_AGE_SEC * 1000000ULL)
+#define IPC_MESSAGE_MAX_FUTURE_SKEW_US 1000000ULL
+
+/* 消息是否可作为 live 数据投递：时间戳必须存在、不在未来、
+ * 且年龄不超过契约上限。timestamp_us 是同机 CLOCK_MONOTONIC
+ * 墙钟（Windows 为 GetTickCount64 同源换算），跨进程可比。 */
+static bool ipc_message_is_fresh(uint64_t timestamp_us, uint64_t now_us) {
+    if (timestamp_us == 0) return false;
+    if (timestamp_us > now_us + IPC_MESSAGE_MAX_FUTURE_SKEW_US) return false;
+    return now_us - timestamp_us <= IPC_MESSAGE_MAX_AGE_US;
+}
+
+/* 槽内消息的结构完整性（防外来/撕裂写入被当正常消息解析）。 */
+static bool ipc_message_shape_valid(const Message* msg) {
+    if (msg->data_size > MSG_ARENA_MAX_PAYLOAD_SIZE) return false;
+    if (msg->payload_kind > MSG_PAYLOAD_LOANED) return false;
+    if (!memchr(msg->topic, '\0', MSG_BUS_MAX_TOPIC_LEN)) return false;
+    if (!memchr(msg->sender, '\0', MSG_BUS_MAX_SENDER_LEN)) return false;
+    return true;
+}
+
 #if defined(_WIN32)
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -45,8 +82,13 @@
 #include <process.h>
 
 typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t epoch;
+    int32_t  owner_pid;
     uint32_t queue_depth;
-    uint32_t _pad;
+    uint64_t created_us;
+    uint64_t heartbeat_us;
     uint64_t head;
 } WinShmHeader;
 
@@ -75,6 +117,7 @@ struct IpcChannel {
     void* shm_ptr;
     size_t shm_size;
     uint32_t queue_depth;
+    uint64_t epoch;          /* 打开时绑定的段代际 */
 
     uint64_t read_cursor;
     bool cursor_init;
@@ -122,35 +165,75 @@ static void win_make_names(IpcChannel* ch, const char* channel_name) {
     snprintf(ch->event_name, sizeof(ch->event_name), "Local\\flowipc_%s_evt", channel_name);
 }
 
+static uint64_t win_now_us(void) {
+    return (uint64_t)GetTickCount64() * 1000ULL;
+}
+
+static bool win_owner_alive(int32_t pid) {
+    if (pid <= 0) return false;
+    if ((DWORD)pid == GetCurrentProcessId()) return true;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (h) { CloseHandle(h); return true; }
+    return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+static uint64_t win_make_epoch(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t epoch = ((uint64_t)GetCurrentProcessId() << 32) ^
+                     ((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime) ^
+                     win_now_us();
+    return epoch ? epoch : 1;
+}
+
 static int win_try_read_one(IpcChannel* ch, Message* out) {
     if (!ch || !out) return ERR_IO;
     WinShmHeader* hdr = win_get_header(ch);
     if (!win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE))) return ERR_IO;
 
-    uint64_t head = hdr->head;
-    uint32_t depth = hdr->queue_depth;
-    WinShmSlot* slots = win_get_slots(ch);
-
-    if (!ch->cursor_init) {
-        ch->read_cursor = (head > depth) ? (head - depth) : 0;
-        ch->cursor_init = true;
-    }
-
-    if (head - ch->read_cursor > depth) {
-        ch->drop_count += (head - depth) - ch->read_cursor;
-        ch->read_cursor = head - depth;
-    }
-
-    if (ch->read_cursor >= head) {
+    /* 段身份/代际与打开时不一致：残留段被换代或外来写入，不投递。 */
+    if (hdr->magic != IPC_SHM_MAGIC || hdr->version != IPC_SHM_VERSION ||
+        hdr->epoch != ch->epoch || hdr->queue_depth == 0) {
         ReleaseMutex(ch->mutex_handle);
         return ERR_IO;
     }
 
-    WinShmSlot* slot = &slots[ch->read_cursor % depth];
-    *out = slot->msg;
-    ch->read_cursor++;
-    ReleaseMutex(ch->mutex_handle);
-    return ERR_OK;
+    uint32_t depth = hdr->queue_depth;
+    WinShmSlot* slots = win_get_slots(ch);
+    uint64_t now_us = win_now_us();
+
+    for (;;) {
+        uint64_t head = hdr->head;
+        if (!ch->cursor_init) {
+            ch->read_cursor = (head > depth) ? (head - depth) : 0;
+            ch->cursor_init = true;
+        }
+        if (head < ch->read_cursor) {
+            /* head 回退 = 段被原地重置，旧游标无意义，重新锚定。 */
+            ch->read_cursor = head;
+        }
+        if (head - ch->read_cursor > depth) {
+            ch->drop_count += (head - depth) - ch->read_cursor;
+            ch->read_cursor = head - depth;
+        }
+        if (ch->read_cursor >= head) {
+            ReleaseMutex(ch->mutex_handle);
+            return ERR_IO;
+        }
+        WinShmSlot* slot = &slots[ch->read_cursor % depth];
+        uint64_t expect_seq = ch->read_cursor + 1;
+        ch->read_cursor++;
+        /* 序号/形状/新鲜度任一不过：跳过并计数，绝不冒充新数据。 */
+        if (slot->seq != expect_seq ||
+            !ipc_message_shape_valid(&slot->msg) ||
+            !ipc_message_is_fresh(slot->msg.timestamp_us, now_us)) {
+            ch->drop_count++;
+            continue;
+        }
+        *out = slot->msg;
+        ReleaseMutex(ch->mutex_handle);
+        return ERR_OK;
+    }
 }
 
 static unsigned __stdcall win_recv_thread_fn(void* arg) {
@@ -213,13 +296,21 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
             return NULL;
         }
 
-        /* Initialize memory if freshly created. */
-        if (map_last_error != ERROR_ALREADY_EXISTS) {
-            memset(ch->shm_ptr, 0, ch->shm_size);
-            WinShmHeader* hdr = win_get_header(ch);
-            hdr->queue_depth = queue_depth;
-            hdr->head = 0;
-        }
+        (void)map_last_error;
+        /* Publisher 建段即换代：无论映射是新建还是残留段复用，
+         * 都整段重置并写入新 epoch/owner，旧残留消息不跨代存活
+         * （与 POSIX unlink+重建同语义）。 */
+        memset(ch->shm_ptr, 0, ch->shm_size);
+        WinShmHeader* hdr = win_get_header(ch);
+        hdr->magic = IPC_SHM_MAGIC;
+        hdr->version = IPC_SHM_VERSION;
+        hdr->epoch = win_make_epoch();
+        hdr->owner_pid = (int32_t)GetCurrentProcessId();
+        hdr->created_us = win_now_us();
+        hdr->heartbeat_us = hdr->created_us;
+        hdr->head = 0;
+        hdr->queue_depth = queue_depth;  /* 最后写：就绪标志 */
+        ch->epoch = hdr->epoch;
     } else {
         ch->map_handle = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, ch->map_name);
         if (!ch->map_handle) { free(ch); return NULL; }
@@ -241,6 +332,21 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
             free(ch);
             return NULL;
         }
+
+        /* 残留段拒绝：外来/旧格式段、发布者已退出或已关闭的段
+         * 一律 fail-closed，调用方重试等待新发布者建段。 */
+        WinShmHeader* hdr = win_get_header(ch);
+        if (hdr->magic != IPC_SHM_MAGIC || hdr->version != IPC_SHM_VERSION ||
+            hdr->epoch == 0 || hdr->queue_depth != queue_depth ||
+            !win_owner_alive(hdr->owner_pid)) {
+            UnmapViewOfFile(ch->shm_ptr);
+            CloseHandle(ch->event_handle);
+            CloseHandle(ch->mutex_handle);
+            CloseHandle(ch->map_handle);
+            free(ch);
+            return NULL;
+        }
+        ch->epoch = hdr->epoch;
     }
 
     return ch;
@@ -250,6 +356,19 @@ void ipc_channel_close(IpcChannel* ch) {
     if (!ch) return;
 
     ipc_channel_stop(ch);
+
+    /* 发布端显式标记段已关闭：新订阅者将被拒绝，残留消息
+     * 不得被回放成 live 数据。 */
+    if (ch->role == IPC_ROLE_PUBLISHER && ch->shm_ptr && ch->mutex_handle &&
+        win_mutex_wait_ok(WaitForSingleObject(ch->mutex_handle, INFINITE))) {
+        WinShmHeader* hdr = win_get_header(ch);
+        if (hdr->epoch == ch->epoch) {
+            hdr->owner_pid = 0;
+            hdr->heartbeat_us = 0;
+        }
+        ReleaseMutex(ch->mutex_handle);
+        if (ch->event_handle) SetEvent(ch->event_handle);
+    }
 
     if (ch->shm_ptr) UnmapViewOfFile(ch->shm_ptr);
     if (ch->event_handle) CloseHandle(ch->event_handle);
@@ -278,7 +397,8 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
     }
 
     WinShmHeader* hdr = win_get_header(ch);
-    if (!hdr || hdr->queue_depth == 0) {
+    if (!hdr || hdr->queue_depth == 0 || hdr->magic != IPC_SHM_MAGIC ||
+        hdr->epoch != ch->epoch) {
         if (win_ipc_debug_enabled()) fprintf(stderr, "[ipc_channel_win] invalid header hdr=%p depth=%u channel=%s topic=%s\n",
                                              (void*)hdr, hdr ? hdr->queue_depth : 0, ch->channel_name, topic);
         ReleaseMutex(ch->mutex_handle);
@@ -293,7 +413,8 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
     if (sender) snprintf(slot->msg.sender, MSG_BUS_MAX_SENDER_LEN, "%s", sender);
     slot->msg.type = MSG_TYPE_PUBLISH;
     slot->msg.data_size = size;
-    slot->msg.timestamp_us = (uint64_t)GetTickCount64() * 1000ULL;
+    slot->msg.timestamp_us = win_now_us();
+    hdr->heartbeat_us = slot->msg.timestamp_us;
     if (data && size > 0) memcpy(slot->msg.data, data, size);
 
     slot->seq = idx + 1;
@@ -373,6 +494,7 @@ void ipc_channel_reset_drop_count(IpcChannel* ch) {
 #include <unistd.h>
 #include <pthread.h>
 #include <errno.h>
+#include <signal.h>
 
 #include <time.h>
 
@@ -384,8 +506,13 @@ void ipc_channel_reset_drop_count(IpcChannel* ch) {
 typedef struct {
     pthread_mutex_t mutex;      /* protects head + slot array */
     pthread_cond_t  cond;       /* broadcast by publisher after each write */
-    uint32_t  queue_depth;  /* capacity (number of slots) */
-    uint32_t  _pad;         /* alignment */
+    uint32_t  magic;        /* IPC_SHM_MAGIC */
+    uint32_t  version;      /* IPC_SHM_VERSION */
+    uint64_t  epoch;        /* generation id of this publisher incarnation */
+    int32_t   owner_pid;    /* publisher pid; 0 = explicitly closed */
+    uint32_t  queue_depth;  /* capacity (number of slots); written last = ready */
+    uint64_t  created_us;   /* monotonic us at segment creation */
+    uint64_t  heartbeat_us; /* monotonic us of last publish; 0 = closed */
     uint64_t  head;         /* monotonic count of messages ever written */
 } ShmHeader;
 
@@ -425,6 +552,7 @@ struct IpcChannel {
     void*     shm_ptr;        /* mmap pointer */
     size_t    shm_size;
     uint32_t  queue_depth;
+    uint64_t  epoch;          /* segment generation bound at open */
 
     /* Subscriber-side independent read cursor (broadcast semantics).
      * cursor_init defers initialization until the first receive so the
@@ -462,6 +590,30 @@ static ShmSlot* get_slot_array(IpcChannel* ch) {
 
 static size_t shm_total_size(uint32_t depth) {
     return sizeof(ShmHeader) + (size_t)depth * sizeof(ShmSlot);
+}
+
+static bool ipc_owner_alive(int32_t pid) {
+    if (pid <= 0) return false;
+    if (pid == (int32_t)getpid()) return true;
+    if (kill((pid_t)pid, 0) == 0) return true;
+    return errno == EPERM;  /* exists, just not ours to signal */
+}
+
+static uint64_t ipc_make_epoch(uint64_t created_us) {
+    uint64_t epoch = ((uint64_t)(uint32_t)getpid() << 32) ^
+                     clock_now_realtime_us() ^ created_us ^
+                     (uint64_t)(uintptr_t)&epoch;
+    return epoch ? epoch : 1;
+}
+
+/* Segment identity check shared by subscriber open and delivery:
+ * foreign/old-format segments and segments from a previous
+ * publisher incarnation must never be served as live data. */
+static bool ipc_header_identity_valid(const ShmHeader* hdr, uint64_t epoch) {
+    return hdr->magic == IPC_SHM_MAGIC &&
+           hdr->version == IPC_SHM_VERSION &&
+           hdr->epoch != 0 &&
+           (epoch == 0 || hdr->epoch == epoch);
 }
 
 /* ── Open ─────────────────────────────────────────────── */
@@ -526,11 +678,19 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
             return NULL;
         }
 
-        /* Set last: a subscriber which opens while initialization is in
-         * progress treats queue_depth==0 as not ready and retries instead of
-         * locking an uninitialized process-shared mutex. */
-        hdr->queue_depth = queue_depth;
+        /* Identity first, queue_depth last: a subscriber which opens
+         * while initialization is in progress treats queue_depth==0
+         * (or a mismatched identity) as not ready and retries instead
+         * of locking an uninitialized process-shared mutex. */
+        hdr->magic = IPC_SHM_MAGIC;
+        hdr->version = IPC_SHM_VERSION;
+        hdr->created_us = clock_now_monotonic_wall_us();
+        hdr->epoch = ipc_make_epoch(hdr->created_us);
+        hdr->owner_pid = (int32_t)getpid();
+        hdr->heartbeat_us = hdr->created_us;
         hdr->head = 0;
+        hdr->queue_depth = queue_depth;
+        ch->epoch = hdr->epoch;
     } else {
         /* Subscriber: map the publisher's actual allocation rather than the
          * caller's requested depth.  The publisher owns ring capacity; a
@@ -564,14 +724,24 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
             return NULL;
         }
 
-        /* queue_depth is written after pthread primitives are initialized;
-         * retrying here handles a subscriber racing publisher startup. */
-        if (get_header(ch)->queue_depth != ch->queue_depth) {
+        /* queue_depth is written after pthread primitives and identity
+         * are initialized; retrying here handles a subscriber racing
+         * publisher startup. Beyond readiness, reject stale segments
+         * fail-closed: foreign/old-format segment, or a segment whose
+         * publisher has exited (owner dead) or explicitly closed the
+         * channel (owner cleared). Its residual messages must never
+         * be replayed as live data; the caller retries until a new
+         * publisher creates a fresh segment. */
+        ShmHeader* hdr = get_header(ch);
+        if (hdr->queue_depth != ch->queue_depth ||
+            !ipc_header_identity_valid(hdr, 0) ||
+            !ipc_owner_alive(hdr->owner_pid)) {
             flow_pal_shared_memory_unmap(ch->shm_ptr, ch->shm_size);
             close(ch->shm_fd);
             free(ch);
             return NULL;
         }
+        ch->epoch = hdr->epoch;
     }
 
     return ch;
@@ -583,6 +753,23 @@ void ipc_channel_close(IpcChannel* ch) {
     if (!ch) return;
 
     ipc_channel_stop(ch);
+
+    /* Publisher explicitly marks the segment closed before unmapping:
+     * new subscribers are rejected (owner cleared) instead of
+     * replaying residual messages as live data. Subscribers that
+     * already mapped the segment keep a valid mapping and may drain
+     * still-fresh messages; the freshness gate bounds that drain. */
+    if (ch->role == IPC_ROLE_PUBLISHER && ch->shm_ptr &&
+        ch->shm_ptr != MAP_FAILED) {
+        ShmHeader* hdr = get_header(ch);
+        flow_pal_ipc_mutex_lock(&hdr->mutex);
+        if (hdr->epoch == ch->epoch) {
+            hdr->owner_pid = 0;
+            hdr->heartbeat_us = 0;
+            pthread_cond_broadcast(&hdr->cond);
+        }
+        pthread_mutex_unlock(&hdr->mutex);
+    }
 
     if (ch->shm_ptr && ch->shm_ptr != MAP_FAILED)
         flow_pal_shared_memory_unmap(ch->shm_ptr, ch->shm_size);
@@ -632,6 +819,11 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
     ShmHeader* hdr = get_header(ch);
     flow_pal_ipc_mutex_lock(&hdr->mutex);
 
+    if (!ipc_header_identity_valid(hdr, ch->epoch)) {
+        pthread_mutex_unlock(&hdr->mutex);
+        return ERR_IO;
+    }
+
     ShmSlot*   arr = get_slot_array(ch);
     uint64_t   idx = hdr->head;
     ShmSlot*   slot = &arr[idx % hdr->queue_depth];
@@ -643,6 +835,7 @@ int ipc_channel_publish(IpcChannel* ch, const char* topic, const char* sender,
     slot->msg.data_size = size;
 
     slot->msg.timestamp_us = clock_now_monotonic_wall_us();
+    hdr->heartbeat_us = slot->msg.timestamp_us;
 
     if (use_arena) {
         slot->msg.payload_kind = MSG_PAYLOAD_SHM_REF;
@@ -683,35 +876,73 @@ static int try_read_one(IpcChannel* ch, Message* out) {
     ShmHeader* hdr = get_header(ch);
     flow_pal_ipc_mutex_lock(&hdr->mutex);
     ShmSlot*   arr = get_slot_array(ch);
-    uint64_t   head  = hdr->head;
     uint32_t   depth = hdr->queue_depth;
 
-    /* Lazily anchor the cursor to the publisher's current window so a late
-     * subscriber starts from recent history (up to `depth` messages) instead
-     * of replaying the entire ring. */
-    if (!ch->cursor_init) {
-        ch->read_cursor = (head > depth) ? head - depth : 0;
-        ch->cursor_init = true;
-    }
-
-    /* Fell behind further than the ring can hold: skip to the oldest valid
-     * message still present (drop the overwritten ones). The gap between
-     * the stale cursor and the new window is exactly the number of messages
-     * that have been overwritten and are therefore lost to this subscriber —
-     * accumulate it into drop_count for QoS/telemetry. */
-    if (head - ch->read_cursor > depth) {
-        ch->drop_count += (head - depth) - ch->read_cursor;
-        ch->read_cursor = head - depth;
-    }
-
-    if (ch->read_cursor >= head) {
+    /* Segment identity/generation must still match what this
+     * subscriber bound at open; a replaced or foreign segment
+     * under the mapping is never served. */
+    if (depth == 0 || !ipc_header_identity_valid(hdr, ch->epoch)) {
         pthread_mutex_unlock(&hdr->mutex);
-        return ERR_IO; /* caught up, nothing new */
+        return ERR_IO;
     }
 
-    ShmSlot* slot = &arr[ch->read_cursor % depth];
-    *out = slot->msg;           /* copy payload under the mutex (no torn read) */
-    ch->read_cursor++;
+    uint64_t now_us = clock_now_monotonic_wall_us();
+    for (;;) {
+        uint64_t head = hdr->head;
+
+        /* Lazily anchor the cursor to the publisher's current window so a
+         * late subscriber starts from recent history (up to `depth`
+         * messages) instead of replaying the entire ring. The freshness
+         * gate below decides which of that history may still be served:
+         * only messages inside the age contract count as live. */
+        if (!ch->cursor_init) {
+            ch->read_cursor = (head > depth) ? head - depth : 0;
+            ch->cursor_init = true;
+        }
+
+        if (head < ch->read_cursor) {
+            /* head moved backwards: segment was reset in place, the
+             * old cursor is meaningless. Re-anchor instead of letting
+             * the unsigned gap arithmetic below explode. */
+            ch->read_cursor = head;
+        }
+
+        /* Fell behind further than the ring can hold: skip to the oldest
+         * valid message still present (drop the overwritten ones). The
+         * gap between the stale cursor and the new window is exactly the
+         * number of messages that have been overwritten and are therefore
+         * lost to this subscriber — accumulate it into drop_count for
+         * QoS/telemetry. */
+        if (head - ch->read_cursor > depth) {
+            ch->drop_count += (head - depth) - ch->read_cursor;
+            ch->read_cursor = head - depth;
+        }
+
+        if (ch->read_cursor >= head) {
+            pthread_mutex_unlock(&hdr->mutex);
+            return ERR_IO; /* caught up, nothing new */
+        }
+
+        ShmSlot* slot = &arr[ch->read_cursor % depth];
+        uint64_t expect_seq = ch->read_cursor + 1;
+        ch->read_cursor++;
+
+        /* Sequence stamp, structural shape and freshness are all
+         * delivery gates: a slot failing any of them is residual,
+         * torn or foreign data. Skip it (counted as dropped) and
+         * keep scanning — never hand it to callbacks as new data.
+         * This is what stops a dead publisher's ring (or a hung
+         * publisher's old frames) from being replayed as live. */
+        if (slot->seq != expect_seq ||
+            !ipc_message_shape_valid(&slot->msg) ||
+            !ipc_message_is_fresh(slot->msg.timestamp_us, now_us)) {
+            ch->drop_count++;
+            continue;
+        }
+
+        *out = slot->msg;       /* copy payload under the mutex (no torn read) */
+        break;
+    }
     pthread_mutex_unlock(&hdr->mutex);
 
     out->_shm_ptr = NULL;
@@ -757,7 +988,10 @@ static void wait_for_data(IpcChannel* ch) {
     if (ch->cursor_init) {
         uint64_t head  = hdr->head;
         uint32_t depth = hdr->queue_depth;
-        if (head - ch->read_cursor > depth) {
+        if (head < ch->read_cursor) {
+            ch->read_cursor = head;
+        }
+        if (depth > 0 && head - ch->read_cursor > depth) {
             ch->read_cursor = head - depth;
         }
         if (ch->read_cursor < head) {

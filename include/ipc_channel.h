@@ -26,6 +26,16 @@
 extern "C" {
 #endif
 
+/* ── 新鲜度契约 ───────────────────────────────────────── */
+/**
+ * 订阅端投递消息的最大年龄（秒，按 Message.timestamp_us 的
+ * CLOCK_MONOTONIC 墙钟计）。超过这个年龄的消息视为陈旧残留：
+ * 订阅端跳过并计入 drop_count，绝不作为「新数据」投递。
+ * 与 flowmond 的 IPC_RECONNECT_STALE_SEC（5s 静默判死重连）同口径：
+ * 一条比「判死阈值」还老的消息，不可能同时是 live 数据。
+ */
+#define IPC_CHANNEL_MAX_MESSAGE_AGE_SEC 5
+
 /* ── 角色 ─────────────────────────────────────────────── */
 typedef enum {
     IPC_ROLE_PUBLISHER  = 0,   /**< 创建/写入共享内存 */
@@ -42,14 +52,19 @@ typedef struct IpcChannel IpcChannel;
  * @param queue_depth   发布者的环形缓冲区容量（建议 8~64）。订阅者会映射
  *                      发布者已创建的实际容量，避免两端本地 QoS 配置不一致时
  *                      缓冲区越界。
- * @return 通道指针，失败返回 NULL
+ * @return 通道指针，失败返回 NULL。订阅者打开时校验段头
+ *         magic/version/epoch 与发布者存活：发布进程已退出/已关闭
+ *         通道后残留的共享内存段会被拒绝（返回 NULL），残留消息
+ *         不会被回放成新数据；调用方应重试等待新发布者建段。
  */
 IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
                               uint32_t queue_depth);
 
 /**
  * 关闭通道并释放资源
- * Publisher 关闭时会 unlink 共享内存和信号量。
+ * Publisher 关闭时把段头标记为已关闭（owner 清零）后解除映射；
+ * 段本身保留给仍映射的订阅者收尾，但新订阅者会被拒绝，
+ * 不会把残留消息当 live 数据。下一任 Publisher 打开时重建段。
  */
 void ipc_channel_close(IpcChannel* ch);
 

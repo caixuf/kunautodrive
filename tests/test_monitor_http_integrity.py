@@ -144,15 +144,24 @@ def _plant_stale_dashboard_shm() -> bool:
 
     本用例据此**自己制造复现前提**，不依赖"上一个测试刚好跑过"这种顺序运气。
     """
-    bridges = ROOT / "build" / "bin" / "test_bridges"
-    if not bridges.exists():
-        return False
-    try:
-        subprocess.run([str(bridges)], cwd=str(ROOT), env=_env_without_ld_library_path(),
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    planted = False
+    for name in ("test_bridges", "test_windows_ipc_roundtrip"):
+        # test_windows_ipc_roundtrip 最后跑：它往 dashboard 通道发布的
+        # 70KB **合法 JSON**（{"head":"ABC…"}）在进程退出后残留成段，
+        # 正是 2026-12-18 基线失败的原样前提——合法 JSON 能骗过
+        # monitor 的 cJSON 探针，只有段头身份/存活/新鲜度契约能拦。
+        binary = ROOT / "build" / "bin" / name
+        if not binary.exists():
+            continue
+        try:
+            subprocess.run([str(binary)], cwd=str(ROOT),
+                           env=_env_without_ld_library_path(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=120)
+            planted = True
+        except Exception:  # noqa: BLE001
+            pass
+    return planted
 
 
 def _alphabet_run(body: bytes) -> int:

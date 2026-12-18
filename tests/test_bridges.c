@@ -27,6 +27,9 @@
 #include <pthread.h>
 #if !defined(_WIN32)
 #include <sys/wait.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #endif
 
 /* ── 测试宏（与 test_new_modules.c 保持一致风格）──────────── */
@@ -659,6 +662,177 @@ static void test_dashboard_bridge_multi_chunk(void) {
 }
 
 /* ══════════════════════════════════════════════════════════ */
+/* ipc_channel 陈旧段 / 新鲜度契约                              */
+/*                                                             */
+/* 守的不变量：发布进程退出/崩溃/关闭后残留在 /dev/shm 的段，  */
+/* 以及环里超过 IPC_CHANNEL_MAX_MESSAGE_AGE_SEC 的旧消息，      */
+/* 都不得被新订阅者回放成 live 数据（monitor_http_integrity     */
+/* 基线失败的机制层回归：70KB 合法 JSON 残留段曾被 flowmond     */
+/* 标 stale:false, age_sec:0.0 下发）。活数据路径必须照常通。   */
+/* ══════════════════════════════════════════════════════════ */
+
+static void stale_test_channel_name(char* buf, size_t cap, const char* tag) {
+    snprintf(buf, cap, "test_stale_%s_%ld", tag, (long)getpid());
+}
+
+#if !defined(_WIN32)
+static void stale_test_unlink(const char* channel) {
+    char name[160];
+    snprintf(name, sizeof(name), "/%s_shm", channel);
+    shm_unlink(name);
+    snprintf(name, sizeof(name), "/flow_ipc_arena_%s", channel);
+    shm_unlink(name);
+}
+
+static void test_ipc_dead_publisher_segment_rejected(void) {
+    TEST("ipc stale segment: dead publisher rejected");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "dead");
+    stale_test_unlink(channel);
+
+    pid_t pid = fork();
+    ASSERT(pid >= 0, "fork failed");
+    if (pid == 0) {
+        /* 崩溃模型：建段、发布、直接 _exit，不 close 不清理。 */
+        IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+        if (!pub) _exit(2);
+        int v = 42;
+        if (ipc_channel_publish(pub, "t/stale", "dead_pub", &v, sizeof(v)) != 0)
+            _exit(3);
+        _exit(0);
+    }
+    int status = 0;
+    ASSERT(waitpid(pid, &status, 0) == pid, "waitpid failed");
+    ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+           "publisher child failed: status=%d", status);
+
+    /* 发布者已死：残留段必须被拒绝，而不是回放那条 42。 */
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    if (sub) ipc_channel_close(sub);
+    stale_test_unlink(channel);
+    ASSERT(sub == NULL, "stale segment from dead publisher was accepted");
+    PASS();
+}
+
+static void test_ipc_foreign_segment_rejected(void) {
+    TEST("ipc stale segment: foreign segment rejected");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "foreign");
+    stale_test_unlink(channel);
+
+    /* 外来段：同名 shm 里填满垃圾（无 magic/version/epoch）。 */
+    char shm_name[128];
+    snprintf(shm_name, sizeof(shm_name), "/%s_shm", channel);
+    int fd = shm_open(shm_name, O_CREAT | O_RDWR, 0600);
+    ASSERT(fd >= 0, "shm_open failed");
+    ASSERT(ftruncate(fd, 34856) == 0, "ftruncate failed");
+    void* p = mmap(NULL, 34856, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ASSERT(p != MAP_FAILED, "mmap failed");
+    memset(p, 0xFF, 34856);
+    munmap(p, 34856);
+    close(fd);
+
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    if (sub) ipc_channel_close(sub);
+    stale_test_unlink(channel);
+    ASSERT(sub == NULL, "foreign segment was accepted");
+    PASS();
+}
+#endif /* !_WIN32 */
+
+static void test_ipc_closed_segment_rejected_live_path_ok(void) {
+    TEST("ipc stale segment: closed rejected, live ok");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "closed");
+#if !defined(_WIN32)
+    stale_test_unlink(channel);
+#endif
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(sub != NULL, "subscriber open on live segment failed");
+
+    LocalCounter c;
+    memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    ASSERT(ipc_channel_subscribe(sub, local_counter_cb, &c) == 0,
+           "subscribe failed");
+    int v = 7;
+    ASSERT(ipc_channel_publish(pub, "t/live", "pub", &v, sizeof(v)) == 0,
+           "publish failed");
+    ASSERT(ipc_channel_recv_once(sub, 1000) == 0, "live recv failed");
+    pthread_mutex_lock(&c.m);
+    int count = c.count, last = c.last_val;
+    pthread_mutex_unlock(&c.m);
+    ASSERT(count == 1 && last == 7, "live payload mismatch count=%d last=%d",
+           count, last);
+
+    ipc_channel_close(sub);
+    ipc_channel_close(pub);
+
+    /* 发布端已显式关闭（进程还活着）：新订阅者必须被拒绝。 */
+    IpcChannel* sub2 = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    if (sub2) ipc_channel_close(sub2);
+#if !defined(_WIN32)
+    stale_test_unlink(channel);
+#endif
+    ASSERT(sub2 == NULL, "closed segment was accepted by new subscriber");
+    PASS();
+}
+
+static void test_ipc_stale_message_not_delivered(void) {
+    TEST("ipc freshness: aged message skipped, fresh ok");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "fresh");
+#if !defined(_WIN32)
+    stale_test_unlink(channel);
+#endif
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(sub != NULL, "subscriber open failed");
+
+    LocalCounter c;
+    memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.m, NULL);
+    ASSERT(ipc_channel_subscribe(sub, local_counter_cb, &c) == 0,
+           "subscribe failed");
+
+    /* 发布者活着但停发：消息在环里老化超过契约上限后，
+     * 迟读不得把它当新数据投递（挂死发布者的回放防护）。 */
+    int old_v = 1;
+    ASSERT(ipc_channel_publish(pub, "t/fresh", "pub", &old_v,
+                               sizeof(old_v)) == 0, "publish old failed");
+    sleep(IPC_CHANNEL_MAX_MESSAGE_AGE_SEC + 1);
+    int rc = ipc_channel_recv_once(sub, 300);
+    pthread_mutex_lock(&c.m);
+    int count_after_stale = c.count;
+    pthread_mutex_unlock(&c.m);
+    ASSERT(rc != 0 && count_after_stale == 0,
+           "aged message delivered as live (rc=%d count=%d)",
+           rc, count_after_stale);
+    ASSERT(ipc_channel_get_drop_count(sub) >= 1,
+           "aged message not counted as dropped");
+
+    int new_v = 2;
+    ASSERT(ipc_channel_publish(pub, "t/fresh", "pub", &new_v,
+                               sizeof(new_v)) == 0, "publish fresh failed");
+    ASSERT(ipc_channel_recv_once(sub, 1000) == 0, "fresh recv failed");
+    pthread_mutex_lock(&c.m);
+    int count = c.count, last = c.last_val;
+    pthread_mutex_unlock(&c.m);
+    ASSERT(count == 1 && last == 2, "fresh payload mismatch count=%d last=%d",
+           count, last);
+
+    ipc_channel_close(sub);
+    ipc_channel_close(pub);
+#if !defined(_WIN32)
+    stale_test_unlink(channel);
+#endif
+    PASS();
+}
+
+/* ══════════════════════════════════════════════════════════ */
 /* main                                                        */
 /* ══════════════════════════════════════════════════════════ */
 
@@ -688,6 +862,14 @@ int main(void) {
     printf("\n═══ dashboard_bridge ═══\n");
     test_dashboard_bridge_single_chunk();
     test_dashboard_bridge_multi_chunk();
+
+    printf("\n═══ ipc_channel stale/freshness ═══\n");
+#if !defined(_WIN32)
+    test_ipc_dead_publisher_segment_rejected();
+    test_ipc_foreign_segment_rejected();
+#endif
+    test_ipc_closed_segment_rejected_live_path_ok();
+    test_ipc_stale_message_not_delivered();
 
     printf("\n╔════════════════════════════════╗\n");
     printf("║  Tests: %3d passed, %3d failed  ║\n", g_passed, g_failed);
