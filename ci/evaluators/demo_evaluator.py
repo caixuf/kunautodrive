@@ -3847,10 +3847,21 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 if t <= _after]
                         # ⑩ R8: cadence 只取触发前样本——触发后采样
                         # 变稀会回溯放宽基线容忍（架构席登记）。
+                        # ⑩ R9: cadence 只取基线窗（触发前 2.5s）内
+                        # 结束的间隔——稀疏历史样本拉高全程中位间隔
+                        # 同样回溯放宽 flat/覆盖容忍（可靠性席亲跑：
+                        # 历史 2s 间隔 + 触发前密集采样，沉默 1.25s
+                        # 仍判基线成立）。窗内无间隔才退回全程。
                         _diffs = sorted(
                             _pre[_j][0] - _pre[_j - 1][0]
                             for _j in range(1, len(_pre))
-                            if _pre[_j][0] > _pre[_j - 1][0])
+                            if _pre[_j][0] > _pre[_j - 1][0]
+                            and _pre[_j][0] > _after - 2.5)
+                        if not _diffs:
+                            _diffs = sorted(
+                                _pre[_j][0] - _pre[_j - 1][0]
+                                for _j in range(1, len(_pre))
+                                if _pre[_j][0] > _pre[_j - 1][0])
                         _med = (_diffs[len(_diffs) // 2]
                                 if _diffs else 1.0)
                         _end_win = min(2.5, max(1.5, 2.0 * _med))
@@ -3872,17 +3883,19 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                     _t1 < _after - _end_win or \
                                     _t0 < _last_reset:
                                 continue
-                            # 增长后平坦到触发：样本证明已沉默
-                            # >= _flat_max 的不算紧邻基线。⑩ R8:
-                            # 对所有区间判定——旧口径只查终点 pub
-                            # 等于末样本的区间，渐进增长的更早
-                            # 区间全跳过 flat 检查，沉默 1.25s
-                            # （> flat_max 1.0s）仍判基线成立，
-                            # 实际容忍由 end_win 决定与宣称分叉
-                            # （可靠性席亲跑）。真临近增长的最近
-                            # 区间 flat 时长小，不在此误杀。
-                            if _pre and \
-                                    _pre[-1][0] - _t1 >= _flat_max:
+                            # 增长后平坦到触发：沉默 >= _flat_max 的
+                            # 不算紧邻基线。⑩ R8: 对所有区间判定
+                            # ——旧口径只查终点 pub 等于末样本的
+                            # 区间，渐进增长的更早区间全跳过 flat
+                            # 检查。⑩ R9: flat 量到触发点而非末个
+                            # 触发前样本——旧口径 flat（增长止于
+                            # 6.75s、flat 样本到 7.0s 记 0.25s）与
+                            # 覆盖容忍（末样本到触发 1.0s）首尾
+                            # 相接，沉默 1.25s > flat_max 1.0s 仍
+                            # 判基线成立（可靠性席亲跑）。两容忍
+                            # 共用 flat_max 预算，不再叠加；真临近
+                            # 增长的最近区间 flat 时长小，不误杀。
+                            if _after - _t1 >= _flat_max:
                                 continue
                             _qual.append(_p1 - _p0)
                         # 触发点样本覆盖：末个触发前样本距触发
@@ -3916,6 +3929,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         # 窗口内发布 90 条却判发生成立（可靠性席
                         # 亲跑）。任一单调段内增长即仍在发布；
                         # 重置后停在 0 的对照段增长为 0，不误杀。
+                        # ⑩ R9: 下降样本值本身计入段增长——重置
+                        # 在采样间隔内完成且已重涨时（100->50 后
+                        # 停滞）下降证明计数换代，新值 50 即重置
+                        # 后已发布数，旧口径把下降样本当新段起点
+                        # 记增长 0（可靠性席亲跑）。段起点按 0 计，
+                        # 重置后停在 0 的对照增长仍为 0。
+                        # 同族：重置+重涨全程落在宽限窗内（触发后
+                        # 2s 内重置 0、尾窗起点前已重涨 90 后停滞）
+                        # 段扫描起点在尾窗起点同样吞掉——宽限容忍
+                        # 普通增长在途排空，不容忍换代重涨，触发
+                        # 后下降样本到尾窗起点的峰值计入段增长。
                         _seg_best = (0.0, 0.0, 0.0)
                         if _win_ok:
                             _a_idx = max(
@@ -3926,9 +3950,18 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 if _t <= _tail_end + 1e-9)
                             _seg_start = _pubs[_a_idx][1]
                             _seg_best = (0.0, _seg_start, _seg_start)
+                            for _j in range(1, _a_idx + 1):
+                                if _pubs[_j][0] > _after and \
+                                        _pubs[_j][1] < _pubs[_j - 1][1]:
+                                    _grace_peak = max(
+                                        _p for _t, _p in
+                                        _pubs[_j:_a_idx + 1])
+                                    if _grace_peak > _seg_best[0]:
+                                        _seg_best = (_grace_peak, 0.0,
+                                                     _grace_peak)
                             for _j in range(_a_idx + 1, _b_idx + 1):
                                 if _pubs[_j][1] < _pubs[_j - 1][1]:
-                                    _seg_start = _pubs[_j][1]
+                                    _seg_start = 0.0
                                 _seg_g = _pubs[_j][1] - _seg_start
                                 if _seg_g > _seg_best[0]:
                                     _seg_best = (_seg_g, _seg_start,

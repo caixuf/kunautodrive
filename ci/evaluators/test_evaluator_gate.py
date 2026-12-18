@@ -1285,6 +1285,64 @@ def run_all_checks() -> int:
           de.scenario_declaration_issues(_ok39) == [],
           str(de.scenario_declaration_issues(_ok39))[:200])
 
+    print("\n[40] ⑩ R9 负例：下降样本已重涨/flat 量到触发点")
+    # 重置在采样间隔内完成且已重涨：尾窗 10s pub=100、11s pub=50
+    # 后停滞——下降本身证明重置，50 即重置后已发布数，旧段扫描把
+    # 下降样本当新段起点记增长 0，dropped>0 假过（可靠性席亲跑）
+    _f40 = _score34(
+        _scn_fault,
+        _fault_samples(lambda i: i * 10 if i <= 10 else 50),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("tail reset already regrown at decline sample FAILs",
+          any("kept publishing" in x for x in _f40), str(_f40)[:300])
+    # 同族：重置+重涨全程落在宽限窗内（9s 重置 0、10s 已重涨 90
+    # 后停滞）——宽限容忍普通增长在途排空，不容忍换代重涨
+    _f40 = _score34(
+        _scn_fault,
+        _fault_samples(lambda i: i * 10 if i <= 8 else
+                       0 if i == 9 else 90),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("grace-window reset+regrowth FAILs despite dropped>0",
+          any("kept publishing" in x for x in _f40), str(_f40)[:300])
+    # 对照：宽限窗普通增长（无重置）后尾窗停滞，发生成立不误杀
+    _f40 = _score34(
+        _scn_fault,
+        _fault_samples(lambda i: min(i, 10) * 10),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("ordinary grace-window growth then stall proves fault",
+          not any("fault occurrence" in x for x in _f40), str(_f40)[:300])
+    # 对照：宽限窗重置后停在 0 + dropped>0，发生成立不误杀
+    _f40 = _score34(
+        _scn_fault,
+        _fault_samples(lambda i: i * 10 if i <= 8 else 0),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("grace-window reset then stall with dropped>0 proves fault",
+          not any("fault occurrence" in x for x in _f40), str(_f40)[:300])
+    # flat+覆盖容忍叠加：渐进增长止于 6.75s、flat 样本到 7.0s、
+    # 7->9s 空洞、触发 8s——旧 flat 只量到末个触发前样本（0.25s）
+    # 与覆盖容忍（1.0s）首尾相接，沉默 1.25s 仍判基线成立
+    _hole40 = [(i * 0.25, i * 0.25 / 6.75 * 80 if i * 0.25 < 6.75 else 80)
+               for i in range(29)] + [(9, 80), (10, 80), (12, 80),
+                                      (15, 80), (19, 80)]
+    _f40 = _score34(_scn_fault, _fault_custom(_hole40),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("flat+hole tolerances cannot stack past flat_max",
+          any("no publishing baseline" in x for x in _f40), str(_f40)[:300])
+    # 稀疏历史拉高 cadence：触发 30s，0->20s 每 2s 一样本、触发前
+    # 密集采样增长止于 28.75s、沉默 1.25s——全程中位间隔被历史
+    # 稀疏样本拉到 2s 放宽 flat_max，旧口径判基线成立
+    _scn40late = dict(_scn_fault)
+    _scn40late["duration_s"] = 40
+    _scn40late["fault_injection"] = "sensor/lidar:30000"
+    _late40 = [(i * 2, i * 10) for i in range(11)] + \
+        [(27.5, 100), (27.75, 105), (28, 110), (28.25, 115),
+         (28.5, 120), (28.75, 125), (29.75, 125), (31, 125),
+         (32, 125), (35, 125), (39, 125)]
+    _f40 = _score34(_scn40late, _fault_custom(_late40),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("sparse history cannot inflate cadence tolerance",
+          any("no publishing baseline" in x for x in _f40), str(_f40)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:
