@@ -154,10 +154,14 @@ if (-not $SkipBuild) {
 
     Write-Host "[demo] build node plugins ..."
     $nodesB = Join-Path $BuildDir "modules\adas_nodes"
+    $nodesS = Join-Path $Root "modules\adas_nodes"
+    $gen = if ($isVs) { "Visual Studio 17 2022" } else { "Ninja" }
+    # cfgArgs 元素只许字面字符串（gate 元素白名单 R14）：
+    # -S/-B/-G 用连写形态，值插值在字面前缀之后。
     $cfgArgs = @(
-        "-S", (Join-Path $Root "modules\adas_nodes"),
-        "-B", $nodesB,
-        "-G", $(if ($isVs) { "Visual Studio 17 2022" } else { "Ninja" }),
+        "-S$nodesS",
+        "-B$nodesB",
+        "-G$gen",
         "-DFLOWENGINE_BUILD=$BuildDir",
         "-DCMAKE_BUILD_TYPE=$BuildType"
     ) + $strictArgs

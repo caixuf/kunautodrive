@@ -981,7 +981,15 @@ def main() -> int:
             @strictArgs/@cfgArgs 使用、env 只读条件、
             $env:KUN_STRICT_DEPS 字面 ON 赋值。cfgArgs 来源后
             整体重赋值非来源形态即报（等价清空）。PowerShell
-            大小写不敏感，全部 IGNORECASE。"""
+            大小写不敏感，全部 IGNORECASE。
+            R14 双席：cfgArgs RHS 元素级白名单——元素只许
+            字面字符串（双引号内插值须有字面前缀，整串
+            "$x"/子表达式/裸变量/拼接构造一律报，toolchain
+            藏进变量或 "--tool"+"chain" 拼接不再逃逸）；
+            + 只许数组字面量与 $strictArgs 之间；cmake 使用
+            行额外裸变量/splat 报（--preset $Preset 已知位置
+            除外）；cfgArgs 捕获 $strictArgs 须在转发赋值
+            之后（捕获空值再赋值等于没转发）。"""
             probs = []
             # 逻辑行：反引号续行 + 括号未闭合续行（cfgArgs 多行
             # @(...) + $strictArgs 形态）。
@@ -1090,6 +1098,174 @@ def main() -> int:
                 return "KUN_STRICT_DEPS" in \
                     kun_elem.sub("", text).upper()
 
+            def split_top(expr: str, sep: str) -> list[str]:
+                """引号/括号外按 sep 切分（元素/操作数边界）。"""
+                out, cur, quote, depth = [], "", "", 0
+                for ch in expr:
+                    if quote:
+                        cur += ch
+                        if ch == quote:
+                            quote = ""
+                    elif ch in "\"'":
+                        quote = ch
+                        cur += ch
+                    elif ch in "([{":
+                        depth += 1
+                        cur += ch
+                    elif ch in ")]}":
+                        depth = max(0, depth - 1)
+                        cur += ch
+                    elif ch == sep and depth == 0:
+                        out.append(cur)
+                        cur = ""
+                    else:
+                        cur += ch
+                out.append(cur)
+                return out
+
+            def cfg_element_ok(el: str) -> bool:
+                """cfgArgs 元素只许字面字符串（R14 双席 G1）。
+
+                裸变量/子表达式/整串插值 "$x" 的值可整段变成
+                --toolchain/-C/OFF 元素，gate 无从核实，一律报。
+                双引号插值须有字面前缀（"-DFOO=$bar" 整段仍是
+                单个 -D 参数，值再怪也变不成独立元素）；子表达
+                式只许 kun env Trim 精确形态。"""
+                el = el.strip()
+                if len(el) >= 2 and el[0] == "'" and el[-1] == "'":
+                    return "'" not in el[1:-1].replace("''", "")
+                if len(el) < 2 or el[0] != '"' or el[-1] != '"':
+                    return False
+                inner = el[1:-1]
+                if '"' in inner.replace('`"', ""):
+                    return False
+                if inner.startswith("$"):
+                    return False
+                # 逐个插值核实：$var/${var} 简单变量（strictArgs/
+                # cfgArgs/args 本体插值不算字面元素）；$(...)
+                # 只许 env Trim 转发精确形态。
+                i = 0
+                while i < len(inner):
+                    if inner[i] == "`":
+                        i += 2
+                        continue
+                    if inner[i] != "$":
+                        i += 1
+                        continue
+                    rest = inner[i:]
+                    msub = re.match(
+                        r"\$\(\s*\$env:KUN_STRICT_DEPS\s*\.\s*"
+                        r"Trim\s*\(\s*\)\s*\)", rest,
+                        re.IGNORECASE)
+                    if msub:
+                        i += msub.end()
+                        continue
+                    mvar = re.match(
+                        r"\$(?:\{([A-Za-z_]\w*(?::[A-Za-z_]\w*)?)\}"
+                        r"|([A-Za-z_]\w*(?::[A-Za-z_]\w*)?))", rest)
+                    if not mvar:
+                        return False
+                    name = (mvar.group(1) or mvar.group(2)).lower()
+                    if name in ("strictargs", "cfgargs", "args"):
+                        return False
+                    i += mvar.end()
+                return True
+
+            def cfg_operand_ok(operand: str, single: bool) -> bool:
+                """cfgArgs RHS 操作数：数组字面量（元素全字面）、
+                $strictArgs 本体；单操作数时另许单个字面元素
+                （+= "-DFOO=$bar"）。拼接 "a"+"b" 的操作数是
+                裸字面元素出现在多操作数表达式里，不在此列。"""
+                operand = operand.strip()
+                if re.fullmatch(r"\$strictArgs", operand,
+                                re.IGNORECASE):
+                    return True
+                marr = re.fullmatch(r"@\((.*)\)", operand,
+                                    re.DOTALL)
+                if marr:
+                    inner = marr.group(1).strip()
+                    if not inner:
+                        return True
+                    elems = split_top(inner, ",")
+                    if elems and not elems[-1].strip():
+                        elems.pop()  # 尾逗号
+                    return bool(elems) and all(
+                        cfg_element_ok(e) for e in elems)
+                return single and cfg_element_ok(operand)
+
+            def cfg_rhs_ok(rhs: str) -> bool:
+                operands = split_top(rhs, "+")
+                return all(cfg_operand_ok(o, len(operands) == 1)
+                           for o in operands)
+
+            def cmake_use_ok(s: str) -> bool:
+                """cmake 使用行 token 白名单（R14 可靠性）：
+                @strictArgs/@cfgArgs、--preset <字面|$Preset>、
+                字面 flag/引号元素/裸字面位置参数；额外裸变量/
+                splat/子表达式/拼接一律报（$x 里可藏 toolchain
+                元素，gate 无从核实）。"""
+                toks, cur, quote, depth = [], "", "", 0
+                for ch in s:
+                    if quote:
+                        cur += ch
+                        if ch == quote:
+                            quote = ""
+                    elif ch in "\"'":
+                        quote = ch
+                        cur += ch
+                    elif ch in "([{":
+                        depth += 1
+                        cur += ch
+                    elif ch in ")]}":
+                        depth = max(0, depth - 1)
+                        cur += ch
+                    elif ch.isspace() and depth == 0:
+                        if cur:
+                            toks.append(cur)
+                            cur = ""
+                    else:
+                        cur += ch
+                if cur:
+                    toks.append(cur)
+                if toks and toks[0] == "&":
+                    toks = toks[1:]
+                if not toks or toks[0].lower() != "cmake":
+                    return False
+                i = 1
+                while i < len(toks):
+                    tok = toks[i]
+                    if re.fullmatch(r"@(?:strictArgs|cfgArgs)", tok,
+                                    re.IGNORECASE):
+                        i += 1
+                    elif tok.lower() == "--preset":
+                        if i + 1 >= len(toks):
+                            return False
+                        val = toks[i + 1]
+                        if not (re.fullmatch(r"\$Preset", val,
+                                             re.IGNORECASE)
+                                or cfg_element_ok(val)
+                                or re.fullmatch(r"[\w][\w.-]*", val)):
+                            return False
+                        i += 2
+                    elif re.fullmatch(
+                            r"--preset=(?:\$Preset|[\w][\w.-]*)",
+                            tok, re.IGNORECASE):
+                        i += 1
+                    elif tok[:1] in "\"'":
+                        if not cfg_element_ok(tok):
+                            return False
+                        i += 1
+                    elif '"' not in tok and "'" not in tok and \
+                            re.fullmatch(
+                                r"-{1,2}[A-Za-z][\w.-]*"
+                                r"(?:=[^\s$+]*)?", tok):
+                        i += 1
+                    elif re.fullmatch(r"[\w][\w./\\:-]*", tok):
+                        i += 1
+                    else:
+                        return False
+                return True
+
             strict_src = False
             cfg_src = False
             for ln in logical:
@@ -1164,11 +1340,23 @@ def main() -> int:
                                 f"{label} $cfgArgs strict value is "
                                 f"not literal-ON/env-Trim: {s[:80]}")
                             continue
-                        if op == "+=" and re.fullmatch(
-                                r"\$\w+", rhs) and not has_strict_ref:
+                        if has_strict_ref and not strict_src:
+                            # 捕获顺序（R14 架构 G2）：cfgArgs 在
+                            # 转发赋值前捕获 $strictArgs（初始
+                            # @() 或未赋值），运行时捕获的是
+                            # 空值，之后再赋值 strict 也进不了
+                            # cfgArgs；来源不成立，不置 cfg_src。
                             probs.append(
-                                f"{label} $cfgArgs indirect append "
-                                f"of {rhs} (unverifiable element)")
+                                f"{label} $cfgArgs captures "
+                                "$strictArgs before its forwarding "
+                                f"assignment: {s[:80]}")
+                            continue
+                        if not cfg_rhs_ok(rhs):
+                            probs.append(
+                                f"{label} $cfgArgs element is not "
+                                "a literal string / $strictArgs "
+                                f"(indirect or constructed): "
+                                f"{s[:80]}")
                             continue
                         if op == "=" and cfg_src and not is_src:
                             probs.append(
@@ -1186,7 +1374,7 @@ def main() -> int:
                                 r"[@$](?:strictArgs|cfgArgs)\b", s,
                                 re.IGNORECASE) and \
                             not forbidden_elem.search(s) and \
-                            not kun_residue(s):
+                            not kun_residue(s) and cmake_use_ok(s):
                         # 来源/使用顺序（R13 架构 G3）：使用行在
                         # 转发赋值之前，运行时 strict 未转发，
                         # 不许靠 env 对账兜底放行。
@@ -1592,7 +1780,71 @@ def main() -> int:
                 "[Environment]::SetEnvironmentVariable("
                 "'KUN_STRICT_' + 'DEPS', $null)\n"
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
-                'cmake --preset x @strictArgs\n']:
+                'cmake --preset x @strictArgs\n',
+                # R14 双席：cfgArgs 裸变量/拼接/子表达式元素
+                # （toolchain 藏进变量、"--tool"+"chain" 构造、
+                # @($x)/($x) 包一层）与 cmake 行额外裸变量。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$x = "--toolchain=evil.cmake"\n'
+                '$cfgArgs = @("-S", ".", '
+                '"-DKUN_STRICT_DEPS=ON", $x)\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs + $x\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += @($x)\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += ($x)\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += @($args)\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs '
+                '+ $env:EXTRA_ARGS\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += "--tool" + "chain=evil.cmake"\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += "-" + "Cevil.cmake"\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += "-DKUN_STRICT_" + "DEPS=OFF"\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".", $x) + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += "$x"\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                'cmake @cfgArgs $x\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                'cmake @cfgArgs @x\n',
+                # R14 架构 G2：cfgArgs 捕获先于转发赋值
+                # （含初始 @() 后捕获），捕获的是空值。
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                '$cfgArgs += $strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @()\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner missed bypass form: {bad_ps1!r}")
@@ -1619,7 +1871,19 @@ def main() -> int:
                 'cmake --preset x @strictArgs\n',
                 '$cfgArgs = @("-S", ".", '
                 '"-DKUN_STRICT_DEPS=ON")\n'
-                'cmake @cfgArgs\n']:
+                'cmake @cfgArgs\n',
+                # R14：demo.ps1 canonical 形态（-S/-B/-G 连写
+                # 字面元素 + 内插值、--preset $Preset 已知
+                # 位置）不误报。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset $Preset '
+                '"-DCMAKE_BUILD_TYPE=$BuildType" @strictArgs\n'
+                '$cfgArgs = @("-S$nodesS", "-B$nodesB", '
+                '"-G$gen", "-DFLOWENGINE_BUILD=$BuildDir") '
+                '+ $strictArgs\n'
+                '$cfgArgs += @("-DCMAKE_C_COMPILER=gcc")\n'
+                '$cfgArgs += "-DESMINI_RMLIB=$esminiImport"\n'
+                '& cmake @cfgArgs\n']:
             if ps1_strict_problems(good_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner false-positive: {good_ps1!r} "
