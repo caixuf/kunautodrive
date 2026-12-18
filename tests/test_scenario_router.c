@@ -340,6 +340,57 @@ static void test_r7_closed_loop_and_int_range(void) {
     PASS();
 }
 
+
+/* R8: alias successor ids resolve in the router exactly as in
+ * the loader (arch H1); alias duplicates and self-loops are
+ * incomplete (-2), never rc=0 with a disconnected graph. */
+static void test_r8_alias_successor(void) {
+    TEST("alias successor 001->\"2\"->002 builds connected graph");
+    const char* json =
+        "{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"001\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[\"2\"]}]},"
+        "{\"id\":1,\"centerline\":[[100,0],[200,0]],\"lanes\":["
+        "{\"id\":\"002\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[100,0],[200,0]],\"successors\":[]}]}]}";
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    ASSERT(router_build_from_map_json(&g, json, 8.0, &lane_count) == 0,
+           "alias build should succeed");
+    ASSERT(g.edge_count >= 1, "alias successor edge must exist");
+    int a = router_lane_id_in_road(&g, 0, 1, 1);
+    int b = router_lane_id_in_road(&g, 1, 1, 1);
+    RouterPath p;
+    ASSERT(a >= 0 && b >= 0 && router_astar(&g, a, b, &p) == 0,
+           "A* must traverse the alias link");
+    router_graph_free(&g);
+
+    const char* dup =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"001\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]},"
+        "{\"id\":\"1\",\"index\":2,\"direction\":1,"
+        "\"centerline\":[[0,3.5],[100,3.5]],\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    int rc = router_build_from_map_json(&g, dup, 8.0, &lane_count);
+    ASSERT(rc == -2 && lane_count == 1,
+           "alias duplicate lane id must be -2/1 (got %d/%d)",
+           rc, lane_count);
+    router_graph_free(&g);
+
+    const char* selfloop =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[\"a\"]}]}]}";
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, selfloop, 8.0, &lane_count);
+    ASSERT(rc == -2, "self-loop successor must be -2 (got %d)", rc);
+    router_graph_free(&g);
+    PASS();
+}
+
 int main(void) {
     printf("=== scenario_router A* tests ===\n");
     test_straight_chain();
@@ -353,6 +404,7 @@ int main(void) {
     test_map_json_no_id_lane_alignment();
     test_map_json_duplicate_lane_id();
     test_r7_closed_loop_and_int_range();
+    test_r8_alias_successor();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

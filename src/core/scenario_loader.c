@@ -508,8 +508,19 @@ static bool canonical_edge_id(cJSON* eid, char* out, size_t cap) {
         if (endp && *endp == '\0' && endp != str) {
             if (errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
             snprintf(out, cap, "%lld", v);
-        } else
+        } else {
+            /* R8 reliability G3: "7 " escaped duplicate detection
+             * (strtoll stops at the space, string branch) while
+             * downstream atoi-style consumers read it back as 7.
+             * Whitespace-padded ids are rejected, not trimmed into
+             * a second spelling of the same id. Stock: 0 padded
+             * ids in 8 maps + 52 scenarios. */
+            size_t sl = strlen(str);
+            if (isspace((unsigned char)str[0]) ||
+                isspace((unsigned char)str[sl - 1]))
+                return false;
             snprintf(out, cap, "%s", str);
+        }
         return true;
     }
     return false;
@@ -639,6 +650,8 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
         lane_n = cJSON_GetArraySize(lanes);
         if (lane_n < 1 || lane_n > EDGE_MAX_LANES) return -1;
         char seen[EDGE_MAX_LANES][80];
+        long long seen_idx[EDGE_MAX_LANES];
+        long long seen_dir[EDGE_MAX_LANES];
         int i = 0;
         cJSON* lane = NULL;
         cJSON_ArrayForEach(lane, lanes) {
@@ -669,10 +682,33 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
              * successors:[123] loaded clean. Stock: index 1..5,
              * direction +-1, successors all strings. */
             cJSON* lidx = cJSON_GetObjectItemCaseSensitive(lane, "index");
-            if (lidx && !json_int_value(lidx, 0, 10000, NULL)) return -1;
+            long long idx_v = -1;
+            if (lidx && !json_int_value(lidx, 0, 10000, &idx_v)) return -1;
             cJSON* ldir = cJSON_GetObjectItemCaseSensitive(lane, "direction");
-            long long dir_v = 0;
+            long long dir_v = 1;
             if (ldir && (!json_int_value(ldir, -1, 1, &dir_v) || dir_v == 0))
+                return -1;
+            /* R8 reliability G2: two lanes with the same index AND
+             * direction in one edge are indistinguishable to the
+             * router neighbor/lane-change logic (stock: 0 in 8
+             * maps). Index absent (-1) does not participate. */
+            if (idx_v >= 0) {
+                for (int j = 0; j < i; j++)
+                    if (seen_idx[j] == idx_v && seen_dir[j] == dir_v)
+                        return -1;
+            }
+            seen_idx[i] = idx_v;
+            seen_dir[i] = dir_v;
+            /* Lane-level speed_limit (R8 architecture G1 /
+             * reliability G5): R7 capped only the edge-level field;
+             * a lane speed_limit=0.001 loaded clean. Same contract
+             * as edge level (stock: no lane speed_limit at all). */
+            cJSON* lspd = cJSON_GetObjectItemCaseSensitive(lane,
+                                                           "speed_limit");
+            if (lspd &&
+                !(cJSON_IsNumber(lspd) && isfinite(lspd->valuedouble) &&
+                  lspd->valuedouble > 0.5 &&
+                  lspd->valuedouble <= EDGE_MAX_SPEED_LIMIT_MPS))
                 return -1;
             cJSON* lsucc = cJSON_GetObjectItemCaseSensitive(lane,
                                                             "successors");
@@ -683,6 +719,16 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
                     if (!cJSON_IsString(one) || !one->valuestring ||
                         !one->valuestring[0])
                         return -1;
+                    /* Successor ids go through the same canonical
+                     * form as lane ids (R8 architecture H1): alias
+                     * spellings ("2" -> lane "002") resolve, padded
+                     * spellings ("2 ") reject. Self-loop successor
+                     * is a cycle of length 1, not connectivity
+                     * (stock: 0 self-loops in 8 maps). */
+                    char scanon[80];
+                    if (!canonical_edge_id(one, scanon, sizeof(scanon)))
+                        return -1;
+                    if (strcmp(scanon, seen[i]) == 0) return -1;
                 }
             }
             for (int j = 0; j < i; j++)
@@ -692,6 +738,7 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
              * 畸形两入口都失败；短/零内嵌失败、map 计数 degraded。 */
             cJSON* lcl = cJSON_GetObjectItemCaseSensitive(lane, "centerline");
             if (!lcl) lanes_without_cl++;
+            double lane_cl_len = -1.0;
             if (lcl) {
                 double llen = 0.0;
                 if (!polyline_xy_length(lcl, &llen)) return -1;
@@ -703,6 +750,28 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
                     if (!is_map) return -1;
                     if (gd) gd->short_lane_cls++;
                 }
+                lane_cl_len = llen;
+            }
+            /* Lane length_m (R8 architecture G1): the router takes
+             * max(centerline length, length_m) as lane cost, but
+             * the loader never validated the lane-level field --
+             * centerline 10m + length_m=999999 loaded clean and
+             * A* cost 999999. Range + consistency with the lane
+             * centerline it claims to measure (stock: no lane
+             * length_m in 8 maps; router synth lanes are built
+             * downstream of the loader, unaffected). */
+            cJSON* llen_m = cJSON_GetObjectItemCaseSensitive(lane,
+                                                             "length_m");
+            if (llen_m) {
+                if (!(cJSON_IsNumber(llen_m) &&
+                      isfinite(llen_m->valuedouble) &&
+                      llen_m->valuedouble > 0.0 &&
+                      llen_m->valuedouble <= EDGE_MAX_LENGTH_M))
+                    return -1;
+                if (lane_cl_len > EDGE_MIN_GEOMETRY_M &&
+                    (llen_m->valuedouble < 0.5 * lane_cl_len ||
+                     llen_m->valuedouble > 2.0 * lane_cl_len))
+                    return -1;
             }
         }
     } else {
@@ -747,7 +816,10 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
                 arc->valuedouble > EDGE_MAX_LENGTH_M)
                 return -1;
             arc_total += arc->valuedouble;
-            if (!isfinite(arc_total)) return -1;
+            /* R8 reliability G5: per-segment cap only let two
+             * 600000m arcs total 1.2e6 past the length cap. */
+            if (!isfinite(arc_total) || arc_total > EDGE_MAX_LENGTH_M)
+                return -1;
         }
         curv_ok = arc_total > EDGE_MIN_GEOMETRY_M;
     }
@@ -1140,17 +1212,35 @@ static int road_chain_unlinked_pair(cJSON* roads, cJSON* chain) {
             cJSON_ArrayForEach(lb, lanes_b) {
                 cJSON* bid = cJSON_IsObject(lb)
                     ? cJSON_GetObjectItemCaseSensitive(lb, "id") : NULL;
-                if (!cJSON_IsString(bid) || !bid->valuestring) continue;
+                char bcanon[80];
+                if (!canonical_edge_id(bid, bcanon, sizeof(bcanon)))
+                    continue;
                 cJSON* la = NULL;
                 cJSON_ArrayForEach(la, lanes_a) {
-                    cJSON* succ = cJSON_IsObject(la)
-                        ? cJSON_GetObjectItemCaseSensitive(la, "successors")
-                        : NULL;
+                    if (!cJSON_IsObject(la)) continue;
+                    /* R8 reliability G2: a link that exists only on
+                     * a direction=-1 lane of A does not make the
+                     * forward route A -> B traversable. Stock:
+                     * 284/284 chain pairs have a forward link. */
+                    long long dir_v = 1;
+                    cJSON* ldir = cJSON_GetObjectItemCaseSensitive(
+                        la, "direction");
+                    if (ldir && json_int_value(ldir, -1, 1, &dir_v) &&
+                        dir_v == -1)
+                        continue;
+                    cJSON* succ = cJSON_GetObjectItemCaseSensitive(
+                        la, "successors");
                     if (!cJSON_IsArray(succ)) continue;
                     cJSON* one = NULL;
                     cJSON_ArrayForEach(one, succ) {
-                        if (cJSON_IsString(one) && one->valuestring &&
-                            strcmp(one->valuestring, bid->valuestring) == 0)
+                        /* Canonical compare (R8 architecture H1):
+                         * successor "2" links lane "002" here, in
+                         * validate_roads, and in the router -- one
+                         * id equivalence, everywhere. */
+                        char scanon[80];
+                        if (canonical_edge_id(one, scanon,
+                                              sizeof(scanon)) &&
+                            strcmp(scanon, bcanon) == 0)
                             linked = true;
                     }
                 }
@@ -2311,9 +2401,21 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsString(jdesc) && jdesc->valuestring)
         strncpy(sc->description, jdesc->valuestring, sizeof(sc->description) - 1);
 
-    /* random_seed */
+    /* random_seed: integer in [0, UINT32_MAX] or degraded+42.
+     * R8 reliability H1: (uint32_t)1e308 was float-cast-overflow
+     * UB on a clean load (degraded=0, seed silently 0, flowsim
+     * then swapped in its own seed -- determinism claim forked
+     * from reality). Same contract as ⑩ params random_seed. */
     cJSON* jseed = cJSON_GetObjectItemCaseSensitive(root, "random_seed");
-    sc->random_seed = cJSON_IsNumber(jseed) ? (uint32_t)jseed->valuedouble : 42u;
+    sc->random_seed = 42u;
+    if (jseed) {
+        long long seed_v = 0;
+        if (json_int_value(jseed, 0, 4294967295LL, &seed_v))
+            sc->random_seed = (uint32_t)seed_v;
+        else
+            degrade_note(sc, "random_seed out of integer range "
+                         "[0,4294967295], defaulted to 42");
+    }
 
     /* duration_s */
     cJSON* jdur = cJSON_GetObjectItemCaseSensitive(root, "duration_s");
@@ -2372,6 +2474,10 @@ ScenarioConfig* scenario_load(const char* path) {
             cJSON* ja = cJSON_GetArrayItem(jactors, i);
             if (!cJSON_IsObject(ja)) { askipped++; continue; }
             ScenarioActor* a = &sc->actors[aw++];
+            /* Default id = position index: a huge/missing id used
+             * to default every such actor to 0, colliding with a
+             * real id=0 actor (R8 reliability G5). */
+            a->id = aw - 1;
             a->segment_id = -1;  /* 默认旧格式：无 segment，用 x/y */
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(ja, "id");
@@ -2487,26 +2593,59 @@ ScenarioConfig* scenario_load(const char* path) {
     sc->traffic_density.zone_count           = 0;
     cJSON* jtd = cJSON_GetObjectItemCaseSensitive(root, "traffic_density");
     if (cJSON_IsObject(jtd)) {
+        /* R8 both seats G1/G2: density numerics read cJSON valueint
+         * (saturating) or unbounded valuedouble -- 1e308 loaded
+         * clean degraded=0 with cars=max_npcs=INT_MAX and
+         * jitter/speed=1e308 in the config, fractions truncated
+         * silently. Same contract as the other parse ints:
+         * integer fields range-checked, out-of-range degrades
+         * visibly and keeps the default; double fields capped.
+         * Caps vs stock (19 density scenarios): cars_per_km <=50
+         * -> 1000 (1m spacing), max_npcs <=26 -> 1000,
+         * seed_offset 0..3 -> +-1000000, jitter <=8 -> 1000m,
+         * npc_speed 3.0 -> 100m/s (speed_limit cap). max_npcs=0
+         * is a stock value (disabled blocks) and is kept as 0. */
         cJSON* jv;
         jv = cJSON_GetObjectItemCaseSensitive(jtd, "cars_per_km");
-        if (cJSON_IsNumber(jv) && jv->valueint >= 0) sc->traffic_density.cars_per_km = jv->valueint;
+        if (jv) sc->traffic_density.cars_per_km = json_int_or(
+            sc, jv, sc->traffic_density.cars_per_km, 0, 1000,
+            "traffic_density.cars_per_km");
         jv = cJSON_GetObjectItemCaseSensitive(jtd, "spawn_jitter_m");
-        if (cJSON_IsNumber(jv) && jv->valuedouble >= 0.0) sc->traffic_density.spawn_jitter_m = jv->valuedouble;
+        if (jv) {
+            if (cJSON_IsNumber(jv) && isfinite(jv->valuedouble) &&
+                jv->valuedouble >= 0.0 && jv->valuedouble <= 1000.0)
+                sc->traffic_density.spawn_jitter_m = jv->valuedouble;
+            else
+                degrade_note(sc, "traffic_density.spawn_jitter_m out "
+                             "of range [0,1000], defaulted");
+        }
         jv = cJSON_GetObjectItemCaseSensitive(jtd, "lane_spread");
         if (cJSON_IsBool(jv)) sc->traffic_density.lane_spread = cJSON_IsTrue(jv) ? 1 : 0;
         jv = cJSON_GetObjectItemCaseSensitive(jtd, "max_npcs");
-        if (cJSON_IsNumber(jv) && jv->valueint > 0) sc->traffic_density.max_npcs = jv->valueint;
+        if (jv) sc->traffic_density.max_npcs = json_int_or(
+            sc, jv, sc->traffic_density.max_npcs, 0, 1000,
+            "traffic_density.max_npcs");
         jv = cJSON_GetObjectItemCaseSensitive(jtd, "random_seed_offset");
-        if (cJSON_IsNumber(jv)) sc->traffic_density.random_seed_offset = jv->valueint;
+        if (jv) sc->traffic_density.random_seed_offset = json_int_or(
+            sc, jv, sc->traffic_density.random_seed_offset,
+            -1000000, 1000000, "traffic_density.random_seed_offset");
         jv = cJSON_GetObjectItemCaseSensitive(jtd, "npc_speed_mps");
-        if (cJSON_IsNumber(jv) && jv->valuedouble > 0.0)
-            sc->traffic_density.npc_speed_mps = jv->valuedouble;
+        if (jv) {
+            if (cJSON_IsNumber(jv) && isfinite(jv->valuedouble) &&
+                jv->valuedouble >= 0.0 && jv->valuedouble <= 100.0)
+                sc->traffic_density.npc_speed_mps = jv->valuedouble;
+            else
+                degrade_note(sc, "traffic_density.npc_speed_mps out "
+                             "of range [0,100], defaulted");
+        }
         jv = cJSON_GetObjectItemCaseSensitive(jtd, "pedestrian_ratio");
-        if (cJSON_IsNumber(jv)) {
-            double pr = jv->valuedouble;
-            if (pr < 0.0) pr = 0.0;
-            if (pr > 1.0) pr = 1.0;
-            sc->traffic_density.pedestrian_ratio = pr;
+        if (jv) {
+            if (cJSON_IsNumber(jv) && isfinite(jv->valuedouble) &&
+                jv->valuedouble >= 0.0 && jv->valuedouble <= 1.0)
+                sc->traffic_density.pedestrian_ratio = jv->valuedouble;
+            else
+                degrade_note(sc, "traffic_density.pedestrian_ratio "
+                             "out of range [0,1], defaulted");
         }
         /* D3-3：时段 / 区域密度窗（可选；解析失败 = 用基线密度） */
         sc->traffic_density.time_window_count = parse_density_windows(

@@ -10,6 +10,7 @@
 #include "scenario_router.h"
 #include "logger.h"
 #include <cjson/cJSON.h>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -438,6 +439,33 @@ static int strid_map_add(RouterStrIdMap* m, const char* key, int id) {
     return 0;
 }
 
+/* Canonical lane-id key, same equivalence as the loader
+ * (canonical_edge_id): a pure-integer string id normalizes to its
+ * decimal form, so successor "2" resolves lane "002" here exactly
+ * as it does in loader validation (R8 architecture H1: loader
+ * resolved the alias, router counted it route-filtered outside,
+ * rc=0 with the declared chain actually disconnected).
+ * Whitespace-padded / out-of-int-range integer spellings are not
+ * valid ids (loader rejects them); return 0. Non-integer ids pass
+ * through unchanged. */
+static int router_canon_id(const char* str, char* out, size_t cap) {
+    if (!str || !str[0] || strlen(str) >= cap) return 0;
+    char* endp = NULL;
+    errno = 0;
+    long long v = strtoll(str, &endp, 10);
+    if (endp && *endp == '\0' && endp != str) {
+        if (errno == ERANGE || v < INT_MIN || v > INT_MAX) return 0;
+        snprintf(out, cap, "%lld", v);
+        return 1;
+    }
+    size_t sl = strlen(str);
+    if (str[0] == ' ' || str[0] == '\t' ||
+        str[sl - 1] == ' ' || str[sl - 1] == '\t')
+        return 0;
+    snprintf(out, cap, "%s", str);
+    return 1;
+}
+
 static int strid_map_find(const RouterStrIdMap* m, const char* key) {
     for (int i = 0; i < m->count; i++) {
         if (strcmp(m->items[i].key, key) == 0) return m->items[i].id;
@@ -695,7 +723,13 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                 incomplete++;
                 continue;
             }
-            if (strid_map_find(&strmap, jname->valuestring) >= 0) {
+            char canon_id[80];
+            if (!router_canon_id(jname->valuestring, canon_id,
+                                 sizeof(canon_id))) {
+                incomplete++;
+                continue;
+            }
+            if (strid_map_find(&strmap, canon_id) >= 0) {
                 /* 重复 lane id：旧实现存两份、查找取第一个，后继边可能
                  * 连到错的 lane。拒绝第二份并报不完整。 */
                 LOG_WARN("router", "duplicate lane id '%s' skipped",
@@ -772,7 +806,7 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                 incomplete++;
                 goto done;
             }
-            if (strid_map_add(&strmap, jname->valuestring, lane_id) != 0) {
+            if (strid_map_add(&strmap, canon_id, lane_id) != 0) {
                 incomplete++;
                 goto done;
             }
@@ -785,6 +819,18 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
      * Pass1 跳过无 id/重复 lane 后 seq 与图 id 错位，旧实现会把后续
      * successors 全部连到别的 lane 上。 */
     int succ_outside = 0;
+    /* Zero-length lanes (junction stubs in stock OSM maps: 1501
+     * short lane centerlines in zhengdong alone) stay traversable
+     * at ~0 cost -- that is their real geometry, and failing the
+     * build would -2 every stock map route. Counted and logged
+     * so the free traversal is visible, not silent (R8 rel G4). */
+    int zero_len_lanes = 0;
+    for (int i = 0; i < g->lane_count; i++)
+        if (g->lanes[i].length <= 0.0) zero_len_lanes++;
+    if (zero_len_lanes > 0)
+        LOG_WARN("router", "%d zero-length lane(s) in graph "
+                 "(junction stubs traverse at zero cost)",
+                 zero_len_lanes);
     for (int ei = 0; ei < n_edges; ei++) {
         cJSON* edge = cJSON_GetArrayItem(jedges, ei);
         if (!cJSON_IsObject(edge)) continue;
@@ -797,7 +843,11 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
             if (!cJSON_IsObject(lane)) continue;
             cJSON* jname = cJSON_GetObjectItemCaseSensitive(lane, "id");
             if (!cJSON_IsString(jname) || !jname->valuestring) continue;
-            int graph_id = strid_map_find(&strmap, jname->valuestring);
+            char canon_id[80];
+            if (!router_canon_id(jname->valuestring, canon_id,
+                                 sizeof(canon_id)))
+                continue;  /* Pass1 counted it incomplete */
+            int graph_id = strid_map_find(&strmap, canon_id);
             if (graph_id < 0) continue;  /* Pass1 已计数（重复/超限） */
 
             /* successors：字符串 id → 图 id */
@@ -811,11 +861,26 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                         incomplete++;
                         continue;
                     }
-                    int tid = strid_map_find(&strmap, js->valuestring);
+                    char scanon[80];
+                    int tid = router_canon_id(js->valuestring, scanon,
+                                              sizeof(scanon))
+                        ? strid_map_find(&strmap, scanon) : -1;
                     if (tid < 0) {
                         /* 指向图外 road（route 过滤掉的段）属合法，
-                         * 只计数汇总，不判不完整。 */
+                         * 只计数汇总，不判不完整。Router alone
+                         * cannot tell route-filtered from truly
+                         * dangling; the loader is the authority and
+                         * strict-fails dangling successors in the
+                         * full map / embedded network (R7/R8), so a
+                         * dangling id here means the caller fed the
+                         * router unvalidated JSON directly. */
                         succ_outside++;
+                        continue;
+                    }
+                    if (tid == graph_id) {
+                        /* Self-loop successor: cycle of length 1,
+                         * not connectivity (loader rejects too). */
+                        incomplete++;
                         continue;
                     }
                     if (router_add_edge(g, graph_id, tid, 0) != 0)

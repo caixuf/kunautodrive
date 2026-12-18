@@ -62,8 +62,13 @@ if(ENABLE_TSAN)
     message(STATUS "TSAN enabled")
 endif()
 if(ENABLE_UBSAN)
-    add_compile_options(-fsanitize=undefined -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=undefined)
+    # float-cast-overflow is NOT part of GCC's -fsanitize=undefined
+    # (R8 reliability H2: (int)1e308 passed a UBSan build silently,
+    # which is how the random_seed cast survived R7 acceptance).
+    # Name it explicitly so the sanitizer actually covers the
+    # integer-cast contract this codebase keeps fixing.
+    add_compile_options(-fsanitize=undefined,float-cast-overflow -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=undefined,float-cast-overflow)
     add_compile_definitions(FLOWENGINE_UBSAN=1)
     message(STATUS "UBSAN enabled")
 endif()

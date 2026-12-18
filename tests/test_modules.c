@@ -2172,6 +2172,251 @@ static void test_scenario_load_r7_hardening(void) {
     PASS();
 }
 
+
+/* ── ⑨ R8（两席 8.8/8.8）──────────────────────────────────────
+ * 别名 successor 口径统一（架构 H1）、random_seed 强转 UB
+ * （可靠性 H1）、density 数值面（两席 G1/G2）、lane
+ * length_m/speed_limit、方向链接/自环/index 判重、尾随空格 id。 */
+static void test_scenario_load_r8_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    ScenarioConfig* sc;
+    const char* path;
+
+    /* Alias successor: lane "001" -> successor "2" -> lane "002"
+     * is one id equivalence in loader AND router (arch H1). */
+    path = _write_fixture("r8_alias_embedded",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{"
+        "\"route_chain\":[0,1],\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"001\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[\"2\"]}]},"
+        "{\"id\":1,\"centerline\":[[100,0],[200,0]],\"lanes\":["
+        "{\"id\":\"002\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[100,0],[200,0]],\"successors\":[]}]}]},"
+        "\"actors\":[]}");
+    TEST("alias successor 001->\"2\"->002 loads clean");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && !sc->load_degraded,
+           "alias successor must resolve, reason=%s",
+           sc ? sc->load_degraded_reason : "(null)");
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r8_selfloop",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"centerline\":[[0,0],[100,0]],"
+        "\"successors\":[\"a\"]}]}]},\"actors\":[]}");
+    TEST("self-loop successor -> load fails");
+    ASSERT(scenario_load(path) == NULL, "self-loop is not connectivity");
+    remove(path);
+
+    path = _write_fixture("r8_trailing_space_id",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":7,\"lanes\":2,\"nodes\":[[0,0],[100,0]]},"
+        "{\"id\":\"7 \",\"lanes\":2,\"nodes\":[[100,0],[200,0]]}]},"
+        "\"actors\":[]}");
+    TEST("edge id \"7 \" padded -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "padded id must not escape duplicate detection");
+    remove(path);
+
+    path = _write_fixture("r8_lane_length_m",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"centerline\":[[0,0],[10,0]],"
+        "\"length_m\":999999,\"speed_limit\":0.1}]}]},\"actors\":[]}");
+    TEST("lane length_m=999999 vs 10m centerline -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "lane declared length fork must fail (router cost)");
+    remove(path);
+
+    path = _write_fixture("r8_lane_speed",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"centerline\":[[0,0],[100,0]],"
+        "\"speed_limit\":0.001}]}]},\"actors\":[]}");
+    TEST("lane speed_limit below floor -> load fails");
+    ASSERT(scenario_load(path) == NULL, "lane speed same contract as edge");
+    remove(path);
+
+    path = _write_fixture("r8_index_dir_dup",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]]},"
+        "{\"id\":\"b\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,3.5],[100,3.5]]}]}]},\"actors\":[]}");
+    TEST("same index+direction lanes in one edge -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "indistinguishable lanes must fail");
+    remove(path);
+
+    path = _write_fixture("r8_curvature_total",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"curvature_profile\":"
+        "[{\"arc\":600000},{\"arc\":600000}]}]},\"actors\":[]}");
+    TEST("curvature arc total over length cap -> load fails");
+    ASSERT(scenario_load(path) == NULL, "arc total capped like length_m");
+    remove(path);
+
+    /* random_seed: huge/negative/fractional degrade + default 42,
+     * never cast UB, never clean (reliability H1). */
+    const char* seed_forms[] = {"1e308", "-1.5", "1.5", "4294967296"};
+    for (int i = 0; i < 4; i++) {
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "{\"name\":\"x\",\"duration_s\":10,"
+                 "\"random_seed\":%s,\"actors\":[]}", seed_forms[i]);
+        path = _write_fixture("r8_seed_bad", body);
+        TEST("random_seed out of range -> DEGRADED seed=42");
+        sc = scenario_load(path);
+        ASSERT(sc != NULL && sc->load_degraded && sc->random_seed == 42u,
+               "seed %s must degrade to 42, got degraded=%d seed=%u",
+               seed_forms[i], sc ? (int)sc->load_degraded : -1,
+               sc ? sc->random_seed : 0u);
+        scenario_free(sc);
+        remove(path);
+    }
+    path = _write_fixture("r8_seed_ok",
+        "{\"name\":\"x\",\"duration_s\":10,\"random_seed\":20261108,"
+        "\"actors\":[]}");
+    TEST("random_seed valid -> clean, value kept");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && !sc->load_degraded &&
+           sc->random_seed == 20261108u, "valid seed must load clean");
+    scenario_free(sc);
+    remove(path);
+
+    /* Density numerics: 1e308 everywhere degrades + defaults,
+     * fractions do not truncate silently (both seats). */
+    path = _write_fixture("r8_density_huge",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"traffic_density\":{\"cars_per_km\":1e308,"
+        "\"max_npcs\":1e308,\"random_seed_offset\":1e308,"
+        "\"spawn_jitter_m\":1e308,\"npc_speed_mps\":1e308,"
+        "\"pedestrian_ratio\":2.5}}");
+    TEST("traffic_density 1e308 fields -> DEGRADED with defaults");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded, "density overflow must degrade");
+    ASSERT(sc->traffic_density.cars_per_km == 0 &&
+           sc->traffic_density.max_npcs == 50 &&
+           sc->traffic_density.random_seed_offset == 0 &&
+           sc->traffic_density.spawn_jitter_m == 2.0 &&
+           sc->traffic_density.npc_speed_mps == 0.0 &&
+           sc->traffic_density.pedestrian_ratio == 0.0,
+           "defaults kept, got cars=%d max=%d off=%d jitter=%.1f",
+           sc->traffic_density.cars_per_km, sc->traffic_density.max_npcs,
+           sc->traffic_density.random_seed_offset,
+           sc->traffic_density.spawn_jitter_m);
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r8_density_fraction",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"traffic_density\":{\"cars_per_km\":1.9,\"max_npcs\":2.9,"
+        "\"random_seed_offset\":3.9}}");
+    TEST("traffic_density fractional ints -> DEGRADED, no truncation");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded &&
+           sc->traffic_density.cars_per_km == 0 &&
+           sc->traffic_density.max_npcs == 50,
+           "fractions must not truncate to 1/2/3 cleanly");
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("r8_density_ok",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"traffic_density\":{\"cars_per_km\":50,\"max_npcs\":0,"
+        "\"random_seed_offset\":3,\"spawn_jitter_m\":8.0,"
+        "\"npc_speed_mps\":3.0,\"pedestrian_ratio\":0.3}}");
+    TEST("traffic_density stock-range values -> clean");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && !sc->load_degraded &&
+           sc->traffic_density.cars_per_km == 50 &&
+           sc->traffic_density.max_npcs == 0,
+           "stock density values must load clean, reason=%s",
+           sc ? sc->load_degraded_reason : "(null)");
+    scenario_free(sc);
+    remove(path);
+
+    /* Actor id default collision: huge id defaults to position. */
+    path = _write_fixture("r8_actor_id_collision",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":["
+        "{\"id\":0,\"type\":\"car\",\"x\":0,\"y\":0},"
+        "{\"id\":1e308,\"type\":\"car\",\"x\":10,\"y\":0}]}");
+    TEST("huge actor id defaults to position, no id=0 collision");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded && sc->actor_count == 2 &&
+           sc->actors[0].id == 0 && sc->actors[1].id == 1,
+           "ids must be 0/1, got %d/%d",
+           sc ? sc->actors[0].id : -1, sc ? sc->actors[1].id : -1);
+    scenario_free(sc);
+    remove(path);
+
+    /* Map route chain: alias link counts, reverse-only does not. */
+    {
+        const char* mp = _write_fixture("kun9_r8_alias_map",
+            "{\"roads\":["
+            "{\"id\":\"r0\",\"centerline\":[[0,0],[100,0]],\"lanes\":["
+            "{\"id\":\"001\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[0,0],[100,0]],\"successors\":[\"2\"]}]},"
+            "{\"id\":\"r1\",\"centerline\":[[100,0],[200,0]],\"lanes\":["
+            "{\"id\":\"002\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[100,0],[200,0]],\"successors\":[]}]}]}");
+        char mabs[256], rabs[256], scen[1200];
+        snprintf(mabs, sizeof(mabs), "%s", mp);
+        const char* rp = _write_fixture("kun9_r8_alias_routes",
+            "{\"routes\":[{\"id\":\"main\","
+            "\"road_chain\":[\"r0\",\"r1\"]}]}");
+        snprintf(rabs, sizeof(rabs), "%s", rp);
+        snprintf(scen, sizeof(scen),
+                 "{\"name\":\"r8alias\",\"duration_s\":10,"
+                 "\"map_file\":\"%s\",\"route_file\":\"%s\","
+                 "\"route_id\":\"main\","
+                 "\"ego\":{\"x\":0,\"y\":0},\"actors\":[]}", mabs, rabs);
+        path = _write_fixture("r8_alias_scen", scen);
+        TEST("map route_chain alias successor link -> loads");
+        sc = scenario_load(path);
+        ASSERT(sc != NULL,
+               "alias link must count as linked in chain check");
+        scenario_free(sc);
+        remove(path);
+        remove(mabs);
+        remove(rabs);
+    }
+    {
+        const char* mp = _write_fixture("kun9_r8_rev_map",
+            "{\"roads\":["
+            "{\"id\":\"r0\",\"centerline\":[[0,0],[100,0]],\"lanes\":["
+            "{\"id\":\"r0.lane.101\",\"index\":1,\"direction\":-1,"
+            "\"centerline\":[[100,0],[0,0]],"
+            "\"successors\":[\"r1.lane.1\"]}]},"
+            "{\"id\":\"r1\",\"centerline\":[[100,0],[200,0]],\"lanes\":["
+            "{\"id\":\"r1.lane.1\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[100,0],[200,0]],\"successors\":[]}]}]}");
+        char mabs[256], rabs[256], scen[1200];
+        snprintf(mabs, sizeof(mabs), "%s", mp);
+        const char* rp = _write_fixture("kun9_r8_rev_routes",
+            "{\"routes\":[{\"id\":\"main\","
+            "\"road_chain\":[\"r0\",\"r1\"]}]}");
+        snprintf(rabs, sizeof(rabs), "%s", rp);
+        snprintf(scen, sizeof(scen),
+                 "{\"name\":\"r8rev\",\"duration_s\":10,"
+                 "\"map_file\":\"%s\",\"route_file\":\"%s\","
+                 "\"route_id\":\"main\","
+                 "\"ego\":{\"x\":0,\"y\":0},\"actors\":[]}", mabs, rabs);
+        path = _write_fixture("r8_rev_scen", scen);
+        TEST("map route_chain reverse-lane-only link -> load fails");
+        ASSERT(scenario_load(path) == NULL,
+               "forward route needs a forward lane link");
+        remove(path);
+        remove(mabs);
+        remove(rabs);
+    }
+    PASS();
+}
+
 /* ── ⑨ 存量漂移门禁（R4 架构席 G3）──────────────────────────────
  * 已知字段表是手抄副本：新增读键未登记会在存量全量加载时冒出
  * unknown degraded。把「内嵌场景全量加载 + degraded 基线」钉进
@@ -2559,6 +2804,7 @@ int main(void) {
     test_scenario_load_r5_hardening();
     test_scenario_load_r6_hardening();
     test_scenario_load_r7_hardening();
+    test_scenario_load_r8_hardening();
     test_scenario_stock_drift_gate();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */
