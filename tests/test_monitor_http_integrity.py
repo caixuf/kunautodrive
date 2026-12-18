@@ -2930,7 +2930,7 @@ def main() -> int:
                 return _names or {None}
 
             def _call_leaf_names(leaf, alias_returning=frozenset(), _depth=0):
-                # 值叶子调用名集单源（R21-R24）：
+                # 值叶子调用名集单源（R21-R25）：
                 # 普通调用、declarator 归一剥掉单
                 # 标识符实参括号的形态（ident(ms)
                 # ->ident ms）、括号/取址/解引用
@@ -2948,7 +2948,19 @@ def main() -> int:
                 # (0,malloc)(1) 按名认自有，不靠
                 # 未知调用兜底误报。非调用叶子回
                 # 空集，调用但 callee 未命名回
-                # {None}。
+                # {None}。实参括号定位先于简单名
+                # 捷径（R25）：逗号/三元 callee 左
+                # 操作数是裸自有/safe 调用时
+                # (malloc(1),ident)(ms)/
+                # (malloc(1)?ident:ident)(ms)，
+                # 叶内首个调用名不是被调用名，
+                # 按首名短路整段洗白；匹配到叶子
+                # 末尾的开括号才是实参段，其前
+                # 整段 callee 过值叶子名集。顶层
+                # 二元运算尾巴（ident(ms)+n/
+                # n+ident(ms)/(malloc(1),ident)
+                # (ms)+n）按操作数名集并集，任一
+                # 操作数别名即别名、全自有才自有。
                 if _depth > 64:
                     return {None}
                 _lf = leaf.strip()
@@ -2986,6 +2998,101 @@ def main() -> int:
                         _lf = _lf[:_tm.start()].strip()
                         continue
                     break
+                def _top_binary(text, allow_assign=False):
+                    # 顶层二元运算符位置（R25）：
+                    # 括号/下标/花括号外的算术/位/
+                    # 比较/逻辑/赋值运算符，-> 成员
+                    # 链与 ++/-- 后缀不是二元运算，
+                    # 一元前缀（位置 0）不算。callee
+                    # 段含顶层二元运算时末尾括号是
+                    # 右操作数实参或分组尾巴，不是
+                    # 整叶实参段；整叶含顶层二元
+                    # 运算时按操作数名集并集判定。
+                    _d = 0
+                    for _i, _ch in enumerate(text):
+                        if _ch in "([{":
+                            _d += 1
+                        elif _ch in ")]}":
+                            _d -= 1
+                        elif _d == 0 and _i > 0 and \
+                                _ch in "+-*/%&|^<>=":
+                            if text.startswith("->", _i) or \
+                                    text[_i - 1:_i] == "-" \
+                                    and _ch == ">":
+                                continue
+                            if _ch in "+-" and \
+                                    text[_i + 1:_i + 2] \
+                                    == _ch:
+                                continue
+                            if _ch in "+-" and \
+                                    text[_i - 1:_i] == _ch:
+                                continue
+                            # 一元 +/-/&/* 贴在运算符
+                            # 后（a*-b/a+&x）不是二元。
+                            _prev = text[:_i].rstrip()
+                            if _prev and _prev[-1] in \
+                                    "+-*/%&|^<>=(,?:":
+                                continue
+                            # 赋值 callee (fp=ident)
+                            # (ms) 的 = 是值叶子赋值，
+                            # 不是二元运算尾巴。
+                            if allow_assign and \
+                                    _ch == "=" and \
+                                    text[_i + 1:_i + 2] \
+                                    != "=":
+                                continue
+                            return _i
+                    return -1
+                # 实参括号定位先行（R25）：匹配到
+                # 叶子末尾的开括号即实参段，其前
+                # 整段是 callee 表达式，过 callee
+                # 值叶子名集判定——逗号/三元 callee
+                # 左操作数裸调用 (malloc(1),ident)
+                # (ms) 不被首名捷径抢先洗白。callee
+                # 段以运算符收尾（ident(ms)+(1)
+                # 分组尾巴）或含顶层二元运算
+                # （n+ident(ms)）时末尾括号不是
+                # 整叶实参段，落回二元切分。
+                for _i, _ch in enumerate(_lf):
+                    if _ch == "(" and _i > 0 and \
+                            _match_delim(
+                                _lf, _i, "(", ")") == \
+                            len(_lf) - 1:
+                        _callee = _lf[:_i].rstrip()
+                        if _callee and \
+                                _callee[-1] not in \
+                                "+-*/%&|^<>=!~?:" and \
+                                _top_binary(
+                                    _callee,
+                                    allow_assign=True) < 0:
+                            return _callee_leaf_names(
+                                _callee, _depth + 1)
+                        break
+                # 顶层二元运算按操作数名集并集
+                # （R25）：指针算术/比较尾巴不因
+                # 换拼写整段不进判定，左操作数
+                # 自有不洗白右操作数别名。
+                _bin = _top_binary(_lf)
+                if _bin > 0:
+                    _op_len = 2 if _lf[_bin:_bin + 2] \
+                        in ("==", "!=", "<=", ">=",
+                            "&&", "||", "<<", ">>",
+                            "+=", "-=", "*=", "/=",
+                            "%=", "&=", "|=", "^=") \
+                        else 1
+                    _left = _lf[:_bin].strip()
+                    _right = _lf[_bin + _op_len:].strip()
+                    if _left and _right:
+                        return _call_leaf_names(
+                            _left, alias_returning,
+                            _depth + 1) | \
+                            _call_leaf_names(
+                                _right, alias_returning,
+                                _depth + 1)
+                # 简单/包裹名捷径只认整叶调用或
+                # 后缀成员/下标链（R25）：其后跟
+                # 逗号/三元/归一裸名时首名是左
+                # 操作数调用，不是被调用名。
                 _cm = _re.match(
                     r"(?:\(\s*[&*]*\s*)*([A-Za-z_]\w*)"
                     r"(?:\s*\))*\s*\(",
@@ -2993,7 +3100,16 @@ def main() -> int:
                 if _cm and _cm.group(1) not in (
                         "_Generic",
                         "__builtin_choose_expr"):
-                    return {_cm.group(1)}
+                    _close = _match_delim(
+                        _lf, _cm.end() - 1, "(", ")")
+                    _rest = _lf[_close + 1:].strip() \
+                        if _close >= 0 else ""
+                    if not _rest or _re.fullmatch(
+                            r"(?:(?:->|\.)\s*"
+                            r"[A-Za-z_]\w*"
+                            r"|\[[^\[\]]*\]"
+                            r"|\+\+|--)+", _rest):
+                        return {_cm.group(1)}
                 _nm = _re.fullmatch(
                     r"(?:\(\s*[&*]*\s*)*([A-Za-z_]\w*)"
                     r"(?:\s*\))*\s+([A-Za-z_]\w*)",
@@ -3005,30 +3121,10 @@ def main() -> int:
                             _nm.group(1) in _OWNED_CALLS or
                             _nm.group(1) == "fdopen"):
                     return {_nm.group(1)}
-                if "(" not in _lf:
-                    # 归一形态 callee 值叶子 +
-                    # 单标识符实参：(0,ident) ms
-                    # 的实参括号已被归一剥掉，
-                    # 只剩 callee 括号段 + 裸名。
-                    _nm2 = _re.fullmatch(
-                        r"(.+\))\s+([A-Za-z_]\w*)",
-                        _lf, _re.S)
-                    if _nm2:
-                        return _callee_leaf_names(
-                            _nm2.group(1), _depth + 1)
-                    return set()
-                # 实参括号定位：匹配到叶子末尾的
-                # 开括号即实参段，其前整段是
-                # callee 表达式，过 callee 值
-                # 叶子名集判定。归一形态
-                # (0,ident) ms 实参是尾随裸名。
-                for _i, _ch in enumerate(_lf):
-                    if _ch == "(" and _i > 0 and \
-                            _match_delim(
-                                _lf, _i, "(", ")") == \
-                            len(_lf) - 1:
-                        return _callee_leaf_names(
-                            _lf[:_i], _depth + 1)
+                # 归一形态 callee 值叶子 + 单标识符
+                # 实参：(0,ident) ms/(malloc(1),
+                # ident) ms 的实参括号已被归一剥
+                # 掉，只剩 callee 括号段 + 裸名。
                 _nm2 = _re.fullmatch(
                     r"(.+\))\s+([A-Za-z_]\w*)",
                     _lf, _re.S)
@@ -7098,6 +7194,67 @@ def main() -> int:
                  _get_branch, _stream_anchor, False),
                 ("fp-decl-local-readonly",
                  "static void run_tool(void) { void* (*fp)(size_t)=malloc; (void)fp; }\n",
+                 _get_branch, _stream_anchor, False),
+                # R25 可靠性席残口：逗号 callee
+                # 左操作数裸自有/safe 调用，首名
+                # 不是被调用名。
+                ("comma-left-malloc-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(malloc(1),ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-left-calloc-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(calloc(1,1),ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-left-strlen-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(strlen(\"x\"),ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-left-malloc-getenv",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(malloc(1),getenv)(\"X\"); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-left-malloc-container",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; ps[0]=(malloc(1),ident)(ms); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-left-malloc-return",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void* pick(void* x){ return(malloc(1),ident)(x); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-cond-malloc-callee",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(malloc(1)?ident:ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-left-member-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(cJSON_Parse(\"{}\")->type,ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-callee-arith-n",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { int n=1; void* q=malloc(1); q=(malloc(1),ident)(ms)+n; free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("n-plus-ident",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { int n=1; void* q=malloc(1); q=n+ident(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-left-malloc-memcpy-ms",
+                 "static void run_tool(MonitorServer* ms) { char b[8]; (malloc(1),memcpy)(ms, b, 8); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-left-free-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(free(q),malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("comma-left-malloc-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(malloc(1),malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("comma-left-strlen-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(strlen(\"x\"),malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("tern-cond-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(malloc(1)?malloc:malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("comma-left-malloc-arith-local-readonly",
+                 "static void run_tool(void) { int n=1; void* q=malloc(1); q=(malloc(1),malloc)(8)+n; free(q); }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
