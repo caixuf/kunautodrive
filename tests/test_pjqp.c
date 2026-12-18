@@ -12,6 +12,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 
 static int failures = 0;
 #define CHECK(cond, ...) do { \
@@ -270,12 +273,127 @@ static void test_speed(void) {
           PJQP_ERR_INVALID, "speed a_min>a_max");
 }
 
+
+/* R2：极端权重 / 大坐标 / 别名 / ldlt 写回范围 */
+static void test_extreme_and_alias(void) {
+    /* w 极小：解趋线性拟合，有限且残差相对尺度成立 */
+    double raw[21], x[21];
+    for (int i = 0; i < 21; i++) raw[i] = (i % 2) ? 1.0 : -1.0;
+    CHECK(pjqp_smooth_1d(x, raw, 1e-12, 21) == PJQP_OK, "w=1e-12 rc");
+    for (int i = 0; i < 21; i++)
+        CHECK(isfinite(x[i]) && fabs(x[i]) < 0.1,
+              "w=1e-12 x[%d]=%g not near linear fit", i, x[i]);
+    /* w 极大：解趋原始序列 */
+    CHECK(pjqp_smooth_1d(x, raw, 1e12, 21) == PJQP_OK, "w=1e12 rc");
+    for (int i = 0; i < 21; i++)
+        CHECK(fabs(x[i] - raw[i]) < 1e-6, "w=1e12 x[%d]=%g", i, x[i]);
+    /* w 极端到溢出：显式失败或有限解，不产 NaN/Inf */
+    int rc = pjqp_smooth_1d(x, raw, 1e308, 21);
+    if (rc == PJQP_OK)
+        for (int i = 0; i < 21; i++)
+            CHECK(isfinite(x[i]), "w=1e308 non-finite x[%d]", i);
+    /* 大坐标常数/线性序列是 D2 零空间，平滑原样 */
+    double big[9], bx[9];
+    for (int i = 0; i < 9; i++) big[i] = 1e150 + 1e148 * i;
+    CHECK(pjqp_smooth_1d(bx, big, 10.0, 9) == PJQP_OK, "big coord rc");
+    for (int i = 0; i < 9; i++)
+        CHECK(fabs(bx[i] - big[i]) <= 1e-12 * fabs(big[i]),
+              "big coord x[%d] rel err", i);
+    /* 别名：smooth_1d 原地允许；smooth_2d 两输出同址拒绝 */
+    double inplace[5] = {0, 1, 2, 1, 0};
+    CHECK(pjqp_smooth_1d(inplace, inplace, 1.0, 5) == PJQP_OK,
+          "smooth in-place alias");
+    double xo[5], yr[5] = {0, 1, 2, 1, 0};
+    CHECK(pjqp_smooth_2d(xo, xo, yr, yr, 1.0, 5) == PJQP_ERR_INVALID,
+          "smooth2d x_out==y_out must reject");
+    /* ldlt 写回只到列 < N，列 >= N 调用方数据保留 */
+    double LD[5][PJQP_MAX_N];
+    for (int r = 0; r < 5; r++)
+        for (int i = 0; i < PJQP_MAX_N; i++) LD[r][i] = 4242.0;
+    for (int i = 0; i < 5; i++) { LD[0][i] = 4.0; LD[1][i] = -1.0; LD[2][i] = 0.0; }
+    LD[1][0] = 0.0;
+    CHECK(pjqp_banded_ldlt(LD, 5) == PJQP_OK, "ldlt preserve rc");
+    for (int r = 0; r < 5; r++)
+        for (int i = 5; i < PJQP_MAX_N; i++)
+            CHECK(LD[r][i] == 4242.0, "ldlt clobbered col>=N r=%d i=%d", r, i);
+    CHECK(LD[3][0] == 0.0 && LD[4][4] == 0.0, "ldlt rows3/4 zeroed <N");
+}
+
+/* R2：path 全参数校验（NaN cfg / ddl_max 先报 INVALID） */
+static void test_path_validation_r2(void) {
+    double l[5], dl[5], ddl[5], ref[5] = {0, 1, 2, 1, 0};
+    PjqpConfig cfg = PJQP_DEFAULT_PATH;
+    PjqpConfig bad = cfg; bad.w_dl = NAN;
+    CHECK(pjqp_path_solve(l, dl, ddl, ref, NULL, NULL, 0.1, &bad, 5) ==
+          PJQP_ERR_INVALID, "path NaN cfg weight");
+    bad = cfg; bad.max_iter = NAN;
+    CHECK(pjqp_path_solve(l, dl, ddl, ref, NULL, NULL, 0.1, &bad, 5) ==
+          PJQP_ERR_INVALID, "path NaN reserved field");
+    bad = cfg; bad.w_l = -1.0;
+    CHECK(pjqp_path_solve(l, dl, ddl, ref, NULL, NULL, 0.1, &bad, 5) ==
+          PJQP_ERR_INVALID, "path negative weight");
+    CHECK(pjqp_path_solve(l, dl, ddl, ref, NULL, NULL, NAN, &cfg, 5) ==
+          PJQP_ERR_INVALID, "path NaN ddl_max");
+    CHECK(pjqp_path_solve(l, dl, ddl, ref, NULL, NULL, -0.1, &cfg, 5) ==
+          PJQP_ERR_INVALID, "path negative ddl_max");
+    CHECK(pjqp_path_solve(l, l, ddl, ref, NULL, NULL, 0.1, &cfg, 5) ==
+          PJQP_ERR_INVALID, "path aliased outputs");
+}
+
+/* R2：speed w_ref>0 / 纯制动 / 末点延续 / 别名 / cfg 校验 */
+static void test_speed_r2(void) {
+    PjqpConfig cfg = PJQP_DEFAULT_PATH;
+    cfg.w_a = 1.0; cfg.w_j = 1.0; cfg.w_ref = 1.0;
+    double vref[10], vmax[10], s[10], v[10], a[10];
+    for (int i = 0; i < 10; i++) { vref[i] = 5.0; vmax[i] = 8.0; }
+
+    /* w_ref=0 退化权重：任何尺度都显式拒绝，不随舍入翻转 */
+    const double scales[] = {1e-12, 1e-6, 1.0, 1e6, 1e12};
+    for (size_t t = 0; t < sizeof(scales) / sizeof(scales[0]); t++) {
+        PjqpConfig deg = cfg;
+        deg.w_ref = 0.0; deg.w_a = scales[t]; deg.w_j = scales[t];
+        CHECK(pjqp_speed_solve(s, v, a, vref, vmax, 2.0, -2.0, &deg,
+                               0.5, 10) == PJQP_ERR_INVALID,
+              "speed w_ref=0 scale=%g must reject", scales[t]);
+    }
+    /* 只设 w_s_ref（预留字段）不生效：w_ref=0 仍拒绝 */
+    PjqpConfig sref = cfg; sref.w_ref = 0.0; sref.w_s_ref = 10.0;
+    CHECK(pjqp_speed_solve(s, v, a, vref, vmax, 2.0, -2.0, &sref,
+                           0.5, 10) == PJQP_ERR_INVALID,
+          "speed w_s_ref alone must not substitute w_ref");
+    /* cfg 预留字段 NaN 同样拒绝 */
+    PjqpConfig bad = cfg; bad.tol = NAN;
+    CHECK(pjqp_speed_solve(s, v, a, vref, vmax, 2.0, -2.0, &bad,
+                           0.5, 10) == PJQP_ERR_INVALID,
+          "speed NaN reserved cfg field");
+    /* 输出别名拒绝 */
+    CHECK(pjqp_speed_solve(s, s, a, vref, vmax, 2.0, -2.0, &cfg,
+                           0.5, 10) == PJQP_ERR_INVALID,
+          "speed aliased outputs");
+
+    /* 纯制动 a_max<0：可行剖面不再恒 ERR_ITER，末点延续 a[N-2] */
+    for (int i = 0; i < 10; i++) { vref[i] = 3.0; vmax[i] = 8.0; }
+    CHECK(pjqp_speed_solve(s, v, a, vref, vmax, -0.5, -2.0, &cfg,
+                           0.5, 10) == PJQP_OK, "speed pure braking rc");
+    for (int i = 0; i < 10; i++) {
+        CHECK(a[i] >= -2.0 - 1e-9 && a[i] <= -0.5 + 1e-9,
+              "pure braking a[%d]=%g", i, a[i]);
+        CHECK(v[i] >= 0.0, "pure braking v[%d]=%g", i, v[i]);
+        if (i > 0) CHECK(s[i] >= s[i - 1] - 1e-9, "pure braking s mono");
+    }
+    CHECK(a[9] == a[8], "a[N-1] must continue a[N-2]: %g vs %g", a[9], a[8]);
+    CHECK(s[0] == 0.0, "s[0] contract = 0");
+}
+
 int main(void) {
     test_random_spd_residual();
     test_smooth_vs_dense();
     test_failure_semantics();
     test_path_not_implemented();
     test_speed();
+    test_extreme_and_alias();
+    test_path_validation_r2();
+    test_speed_r2();
     if (failures) {
         printf("test_pjqp: %d failure(s)\n", failures);
         return 1;

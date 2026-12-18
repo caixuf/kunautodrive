@@ -26,6 +26,19 @@ static int all_finite(const double* v, int N) {
     return 1;
 }
 
+/* PjqpConfig 全字段校验（path/speed 共用，语义见头文件）：
+ * 全部有限、权重非负、max_iter/tol 非负。预留字段同样校验，
+ * 不许 NaN cfg 混进 NOT_IMPLEMENTED / 求解路径。 */
+static int cfg_valid(const PjqpConfig* cfg) {
+    const double w[] = {cfg->w_l, cfg->w_dl, cfg->w_ddl, cfg->w_dddl,
+                        cfg->w_ref, cfg->w_a, cfg->w_j, cfg->w_s_ref};
+    for (size_t i = 0; i < sizeof(w) / sizeof(w[0]); i++)
+        if (!isfinite(w[i]) || w[i] < 0.0) return 0;
+    if (!isfinite(cfg->max_iter) || cfg->max_iter < 0.0) return 0;
+    if (!isfinite(cfg->tol) || cfg->tol < 0.0) return 0;
+    return 1;
+}
+
 /* ================================================================== */
 /*  五对角 LDLᵀ 分解                                                   */
 /* ================================================================== */
@@ -99,7 +112,10 @@ int pjqp_banded_ldlt(double LD[5][PJQP_MAX_N], int N) {
         if (i >= 2) F[2][i] = l_i_i2;
     }
 
-    memcpy(LD, F, sizeof(F));
+    /* 只写回列 < N 的 5 行；列 >= N 是调用方数据，原样保留
+     * （整块 memcpy 会清零列 >= N，R2 收窄写回范围）。 */
+    for (int r = 0; r < 5; r++)
+        memcpy(LD[r], F[r], (size_t)N * sizeof(double));
     return PJQP_OK;
 }
 
@@ -213,6 +229,7 @@ int pjqp_smooth_2d(double* x_out, double* y_out,
                    const double* x_raw, const double* y_raw,
                    double w_raw, int N) {
     if (!x_out || !y_out || !x_raw || !y_raw) return PJQP_ERR_INVALID;
+    if (x_out == y_out) return PJQP_ERR_INVALID;  /* 两维互相覆盖 */
     if (N < 3 || N > PJQP_MAX_N) return PJQP_ERR_N;
 
     /* 两维都先解到临时量：任一维失败，两维输出都不写，
@@ -250,10 +267,13 @@ int pjqp_path_solve(double* l_out, double* dl_out, double* ddl_out,
                     const double* l_low, const double* l_up,
                     double ddl_max,
                     const PjqpConfig* cfg, int N) {
-    (void)ddl_max;
     if (!l_out || !dl_out || !ddl_out || !l_ref || !cfg)
         return PJQP_ERR_INVALID;
+    if (l_out == dl_out || l_out == ddl_out || dl_out == ddl_out)
+        return PJQP_ERR_INVALID;
     if (N < 3 || N > PJQP_MAX_N) return PJQP_ERR_N;
+    if (!isfinite(ddl_max) || ddl_max < 0.0) return PJQP_ERR_INVALID;
+    if (!cfg_valid(cfg)) return PJQP_ERR_INVALID;
     if (!all_finite(l_ref, N)) return PJQP_ERR_INVALID;
     if (l_low && !all_finite(l_low, N)) return PJQP_ERR_INVALID;
     if (l_up && !all_finite(l_up, N)) return PJQP_ERR_INVALID;
@@ -265,7 +285,7 @@ int pjqp_path_solve(double* l_out, double* dl_out, double* ddl_out,
 }
 
 /* ══════════════════════════════════════════════════════════════ */
-/*  Speed QP — 五对角无约束求解 + 投影启发式，约束违反显式报错      */
+/*  Speed 启发式 — 五对角无约束求解 + 投影修正，非 QP 最优解        */
 /* ══════════════════════════════════════════════════════════════ */
 
 /**
@@ -286,7 +306,10 @@ int pjqp_speed_solve(double* s_out, double* v_out, double* a_out,
                      const PjqpConfig* cfg, double dt, int N) {
     if (!s_out || !v_out || !a_out || !v_ref || !cfg)
         return PJQP_ERR_INVALID;
+    if (s_out == v_out || s_out == a_out || v_out == a_out)
+        return PJQP_ERR_INVALID;
     if (N < 2 || N > PJQP_MAX_N) return PJQP_ERR_N;
+    if (!cfg_valid(cfg)) return PJQP_ERR_INVALID;
     if (!isfinite(dt) || dt <= 0.0) return PJQP_ERR_INVALID;
     if (!isfinite(a_max) || !isfinite(a_min) || a_min > a_max)
         return PJQP_ERR_INVALID;
@@ -299,10 +322,10 @@ int pjqp_speed_solve(double* s_out, double* v_out, double* a_out,
     const double w_a   = cfg->w_a;
     const double w_j   = cfg->w_j;
     const double w_ref = cfg->w_ref;
-    if (!isfinite(w_a) || !isfinite(w_j) || !isfinite(w_ref) ||
-        w_a < 0.0 || w_j < 0.0 || w_ref < 0.0 ||
-        (w_a == 0.0 && w_j == 0.0 && w_ref == 0.0))
-        return PJQP_ERR_INVALID;
+    /* w_ref 必须 > 0：w_ref=0 时 Hessian 有常数零空间（理论奇异），
+     * 实测随权重尺度在 SINGULAR/OK 间翻转、解由舍入决定。
+     * 显式拒绝，不靠 LDLᵀ 撞运气。w_a/w_j 非负已由 cfg_valid 保证。 */
+    if (w_ref <= 0.0) return PJQP_ERR_INVALID;
 
     const double dt2 = dt * dt;
     const double dt4 = dt2 * dt2;
@@ -337,7 +360,9 @@ int pjqp_speed_solve(double* s_out, double* v_out, double* a_out,
         if (a[i] > a_max) a[i] = a_max;
         if (a[i] < a_min) a[i] = a_min;
     }
-    a[N-1] = 0.0;
+    /* 末点加速度延续 a[N-2]（契约明说）：写死 0 是发明值，
+     * a_max<0 纯制动配置会因此恒 ERR_ITER 误拒可行剖面。 */
+    a[N-1] = a[N-2];
     for (int i = 0; i < N - 1; i++)
         v[i+1] = v[i] + a[i] * dt;
 

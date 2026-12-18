@@ -135,6 +135,7 @@ struct PlanningContext {
     void*         frenet{nullptr};  /* unused stub */
 #endif
     int           plan_count{0};
+    uint64_t      ref_smooth_fallback_frames{0};  /* ⑮R2: pjqp_smooth_2d 失败降级帧数，进 planning/debug */
     double        target_speed{0.0};
 
     /* 从 fusion/localization 或 vehicle/state 解析的最新状态。
@@ -3915,6 +3916,7 @@ publish_trajectory:
                 cJSON_AddNumberToObject(dbg, "traj_swept_check_frames", (double)g.traj_swept_check_frames);
                 cJSON_AddNumberToObject(dbg, "traj_swept_static_hits", (double)g.traj_swept_static_hits);
                 cJSON_AddNumberToObject(dbg, "traj_swept_reject_frames", (double)g.traj_swept_reject_frames);
+                cJSON_AddNumberToObject(dbg, "ref_smooth_fallback_frames", (double)g.ref_smooth_fallback_frames);
                 cJSON_AddNumberToObject(dbg, "traj_swept_dynamic_frames", (double)g.traj_swept_dynamic_frames);
                 cJSON_AddNumberToObject(dbg, "traj_swept_dynamic_hits", (double)g.traj_swept_dynamic_hits);
                 cJSON_AddNumberToObject(dbg, "traj_swept_dynamic_close_frames", (double)g.traj_swept_dynamic_close_frames);
@@ -3971,18 +3973,29 @@ publish_trajectory:
                 int smooth_rc = pjqp_smooth_2d(sm_x, sm_y, raw_x, raw_y,
                                                w_raw, n_ref);
                 if (smooth_rc != PJQP_OK) {
-                    bool raw_finite = true;
+                    /* ⑮R2: 降级计数进 planning/debug（上方 dbg 发布在本
+                     * 帧平滑之前，计数滞后一帧可见），日志限频防刷屏；
+                     * 原始点除有限外还要量级可转 float，否则降级线
+                     * 强转溢出成 inf 照样是假参考线。 */
+                    g.ref_smooth_fallback_frames++;
+                    bool raw_usable = true;
                     for (int i = 0; i < n_ref; i++) {
                         if (!std::isfinite(raw_x[i]) ||
-                            !std::isfinite(raw_y[i]))
-                            raw_finite = false;
+                            !std::isfinite(raw_y[i]) ||
+                            std::fabs(raw_x[i]) > 3.0e38 ||
+                            std::fabs(raw_y[i]) > 3.0e38)
+                            raw_usable = false;
                     }
-                    LOG_WARN("planning",
-                             "pjqp_smooth_2d failed rc=%d -> %s",
-                             smooth_rc,
-                             raw_finite ? "fallback to raw reference line"
-                                        : "skip reference line publish");
-                    if (raw_finite) {
+                    if (g.ref_smooth_fallback_frames % 100 == 1)
+                        LOG_WARN("planning",
+                                 "pjqp_smooth_2d failed rc=%d -> %s "
+                                 "(fallback_frames=%llu)",
+                                 smooth_rc,
+                                 raw_usable ? "fallback to raw reference line"
+                                            : "skip reference line publish",
+                                 (unsigned long long)
+                                     g.ref_smooth_fallback_frames);
+                    if (raw_usable) {
                         memcpy(sm_x, raw_x, sizeof(raw_x));
                         memcpy(sm_y, raw_y, sizeof(raw_y));
                     } else {
