@@ -1815,6 +1815,235 @@ static void test_set_choreo_bus_same_bus_retry(void) {
 }
 
 
+/* ── ② R7：换 bus 退订旧订阅，账面与实际同源 ─────────────── */
+
+/* Publish and require exactly one subscription's worth of
+ * accounting: fired+1, missed unchanged (a duplicate subscription
+ * would count the second callback as coalesced/missed). */
+static void check_one_trigger(Scheduler* scheduler, int task_id,
+                              MessageBus* bus, const char* topic,
+                              const char* message) {
+    ChoreoStats before, after;
+    int payload = 1;
+    scheduler_get_choreo_stats(scheduler, task_id, &before);
+    message_bus_publish(bus, topic, "test", &payload, sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, task_id, 1000000) == 0,
+          message);
+    scheduler_get_choreo_stats(scheduler, task_id, &after);
+    CHECK(after.triggers_fired == before.triggers_fired + 1 &&
+          after.triggers_missed == before.triggers_missed, message);
+}
+
+/* Publish and require no subscription at all on this bus: no
+ * wakeup and neither fired nor missed moves (a leftover
+ * subscription on a running scheduler would count one of them). */
+static void check_no_trigger(Scheduler* scheduler, int task_id,
+                             MessageBus* bus, const char* topic,
+                             const char* message) {
+    ChoreoStats before, after;
+    int payload = 1;
+    scheduler_get_choreo_stats(scheduler, task_id, &before);
+    message_bus_publish(bus, topic, "test", &payload, sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, task_id, 200000) == -1,
+          message);
+    scheduler_get_choreo_stats(scheduler, task_id, &after);
+    CHECK(after.triggers_fired == before.triggers_fired &&
+          after.triggers_missed == before.triggers_missed, message);
+}
+
+typedef struct {
+    Scheduler* scheduler;
+    MessageBus* a;
+    MessageBus* b;
+    int rounds;
+} SwitchBusArgs;
+
+static void* switch_bus_thread(void* arg) {
+    SwitchBusArgs* args = (SwitchBusArgs*)arg;
+    for (int i = 0; i < args->rounds; i++)
+        scheduler_set_choreo_bus(args->scheduler,
+                                 (i % 2 == 0) ? args->a : args->b);
+    return NULL;
+}
+
+/* Reviewer morphology: A->B reset the slot table but never
+ * unsubscribed A, so the old bus kept triggering, A->B->A and
+ * A->NULL->A stacked a second subscription on A (fired+1/
+ * missed+1 per publish), and concurrent alternating switches
+ * accumulated one subscription per switch.  Switching must
+ * unsubscribe every subscribed topic on the old bus (by
+ * callback+user_data identity) inside the serialized unit. */
+static void test_set_choreo_bus_switch_unsubscribes(void) {
+    Scheduler* scheduler = make_scheduler();
+    MessageBus* bus_a = message_bus_create("set-bus-switch-a");
+    MessageBus* bus_b = message_bus_create("set-bus-switch-b");
+    CHECK(scheduler != NULL && bus_a != NULL && bus_b != NULL,
+          "create set-bus-switch");
+    if (!scheduler || !bus_a || !bus_b) return;
+    TaskBase observe;
+    init_task(&observe, &blocking_vtable, TASK_PRIORITY_NORMAL,
+              "bus-switch-obs");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int oid = scheduler_register_task_ex(scheduler, &observe,
+                                         "bus-switch-obs",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    CHECK(oid >= 0, "register bus-switch observe");
+    CHECK(scheduler_choreo_trigger_on(scheduler, oid, "r7/topic") == 0,
+          "trigger r7/topic");
+    CHECK(scheduler_choreo_trigger_on(scheduler, oid, "r7/topic2") == 0,
+          "trigger r7/topic2");
+    CHECK(task_start(&observe) == 0, "start bus-switch observe");
+    CHECK(scheduler_start(scheduler) == 0, "start bus-switch scheduler");
+
+    scheduler_set_choreo_bus(scheduler, bus_a);
+    check_one_trigger(scheduler, oid, bus_a, "r7/topic",
+                      "bus A triggers after set A");
+
+    /* A->B: old bus detached on every subscribed topic. */
+    scheduler_set_choreo_bus(scheduler, bus_b);
+    check_no_trigger(scheduler, oid, bus_a, "r7/topic",
+                     "old bus A silent after switch to B");
+    check_no_trigger(scheduler, oid, bus_a, "r7/topic2",
+                     "old bus A silent on second topic after switch");
+    check_one_trigger(scheduler, oid, bus_b, "r7/topic",
+                      "bus B triggers after switch to B");
+    check_one_trigger(scheduler, oid, bus_b, "r7/topic2",
+                      "bus B second topic triggers after switch");
+
+    /* B->A round trip: exactly one subscription on A again. */
+    scheduler_set_choreo_bus(scheduler, bus_a);
+    check_no_trigger(scheduler, oid, bus_b, "r7/topic",
+                     "bus B silent after switch back to A");
+    check_one_trigger(scheduler, oid, bus_a, "r7/topic",
+                      "exactly one subscription after A-B-A round trip");
+
+    /* A->NULL detaches; NULL->A resubscribes exactly once. */
+    scheduler_set_choreo_bus(scheduler, NULL);
+    check_no_trigger(scheduler, oid, bus_a, "r7/topic",
+                     "bus A silent after set NULL");
+    scheduler_set_choreo_bus(scheduler, bus_a);
+    check_one_trigger(scheduler, oid, bus_a, "r7/topic",
+                      "exactly one subscription after NULL round trip");
+
+    /* Switch onto a full bus: old bus is detached, the new
+     * subscriptions are refused and logged (half-published, not
+     * silently done), and a same-bus retry after freeing slots
+     * completes exactly one subscription on the new bus. */
+    int filled = 0;
+    for (int i = 0; i < MSG_BUS_MAX_SUBSCRIBERS; i++) {
+        if (message_bus_subscribe(bus_b, "r7/filler",
+                                  noop_bus_callback, NULL) != 0)
+            break;
+        filled++;
+    }
+    CHECK(filled == MSG_BUS_MAX_SUBSCRIBERS,
+          "bus B subscriber table filled for switch injection");
+    scheduler_set_choreo_bus(scheduler, bus_b);  /* ensure refused */
+    check_no_trigger(scheduler, oid, bus_a, "r7/topic",
+                     "old bus A detached even when switch ensure fails");
+    check_no_trigger(scheduler, oid, bus_b, "r7/topic",
+                     "full bus B has no subscription yet");
+    for (int i = 0; i < filled; i++)
+        CHECK(message_bus_unsubscribe(bus_b, "r7/filler",
+                                      noop_bus_callback) == 0,
+              "free bus B filler slot");
+    scheduler_set_choreo_bus(scheduler, bus_b);  /* same-bus retry */
+    check_one_trigger(scheduler, oid, bus_b, "r7/topic",
+                      "same-bus retry completes switch subscription");
+    scheduler_set_choreo_bus(scheduler, bus_a);
+    check_no_trigger(scheduler, oid, bus_b, "r7/topic",
+                     "bus B silent after switching back to A");
+    check_one_trigger(scheduler, oid, bus_a, "r7/topic",
+                      "bus A triggers again after full-bus switch cycle");
+
+    /* Concurrent alternating switches must not accumulate
+     * subscriptions: after settling on A, B is silent and A
+     * counts exactly one. */
+    enum { NSWITCH = 8 };
+    pthread_t threads[NSWITCH];
+    SwitchBusArgs args = { .scheduler = scheduler, .a = bus_a,
+                           .b = bus_b, .rounds = 50 };
+    for (int i = 0; i < NSWITCH; i++)
+        CHECK(pthread_create(&threads[i], NULL, switch_bus_thread,
+                             &args) == 0, "spawn switch thread");
+    for (int i = 0; i < NSWITCH; i++) pthread_join(threads[i], NULL);
+    scheduler_set_choreo_bus(scheduler, bus_a);
+    check_no_trigger(scheduler, oid, bus_b, "r7/topic",
+                     "bus B silent after concurrent switches settle on A");
+    check_one_trigger(scheduler, oid, bus_a, "r7/topic",
+                      "exactly one subscription after concurrent switches");
+
+    scheduler_stop(scheduler);
+    scheduler_destroy(scheduler);
+    message_bus_destroy(bus_a);
+    message_bus_destroy(bus_b);
+    CHECK(task_stop(&observe) == 0, "stop bus-switch observe");
+    CHECK(task_base_destroy(&observe) == 0, "destroy bus-switch observe");
+}
+
+/* Unsubscribe identity is (topic, callback, user_data): switching
+ * one scheduler off a shared bus/topic must not remove another
+ * scheduler's subscription on the same topic (the bare
+ * callback-only unsubscribe would). */
+static void test_set_choreo_bus_switch_isolates_schedulers(void) {
+    Scheduler* first = make_scheduler();
+    Scheduler* second = make_scheduler();
+    MessageBus* bus_a = message_bus_create("set-bus-isolate-a");
+    MessageBus* bus_b = message_bus_create("set-bus-isolate-b");
+    CHECK(first != NULL && second != NULL && bus_a != NULL &&
+          bus_b != NULL, "create set-bus-isolate");
+    if (!first || !second || !bus_a || !bus_b) return;
+    TaskBase task1, task2;
+    init_task(&task1, &blocking_vtable, TASK_PRIORITY_NORMAL,
+              "bus-isolate-1");
+    init_task(&task2, &blocking_vtable, TASK_PRIORITY_NORMAL,
+              "bus-isolate-2");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int id1 = scheduler_register_task_ex(first, &task1, "bus-isolate-1",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    int id2 = scheduler_register_task_ex(second, &task2, "bus-isolate-2",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    CHECK(id1 >= 0 && id2 >= 0, "register isolate observes");
+    CHECK(scheduler_choreo_trigger_on(first, id1, "r7/shared") == 0,
+          "first trigger r7/shared");
+    CHECK(scheduler_choreo_trigger_on(second, id2, "r7/shared") == 0,
+          "second trigger r7/shared");
+    CHECK(task_start(&task1) == 0 && task_start(&task2) == 0,
+          "start isolate observes");
+    CHECK(scheduler_start(first) == 0 && scheduler_start(second) == 0,
+          "start isolate schedulers");
+    scheduler_set_choreo_bus(first, bus_a);
+    scheduler_set_choreo_bus(second, bus_a);
+
+    scheduler_set_choreo_bus(first, bus_b);
+    /* Publish A once: second wakes exactly once, first untouched. */
+    ChoreoStats before1, after1;
+    scheduler_get_choreo_stats(first, id1, &before1);
+    check_one_trigger(second, id2, bus_a, "r7/shared",
+                      "second scheduler still on A after first switches");
+    scheduler_get_choreo_stats(first, id1, &after1);
+    CHECK(after1.triggers_fired == before1.triggers_fired &&
+          after1.triggers_missed == before1.triggers_missed,
+          "first scheduler detached from A");
+    check_one_trigger(first, id1, bus_b, "r7/shared",
+                      "first scheduler triggers on B");
+    check_no_trigger(second, id2, bus_b, "r7/shared",
+                     "second scheduler not subscribed to B");
+
+    scheduler_stop(first);
+    scheduler_stop(second);
+    scheduler_destroy(first);
+    scheduler_destroy(second);
+    message_bus_destroy(bus_a);
+    message_bus_destroy(bus_b);
+    CHECK(task_stop(&task1) == 0 && task_stop(&task2) == 0,
+          "stop isolate observes");
+    CHECK(task_base_destroy(&task1) == 0 &&
+          task_base_destroy(&task2) == 0, "destroy isolate observes");
+}
+
 int main(void) {
     test_classic_priority_and_shedding();
     test_choreo_accounting_and_shedding();
@@ -1844,6 +2073,8 @@ int main(void) {
     test_failed_destroy_waiter_revives();
     test_destroy_races_lifecycle_waiters();
     test_set_choreo_bus_same_bus_retry();
+    test_set_choreo_bus_switch_unsubscribes();
+    test_set_choreo_bus_switch_isolates_schedulers();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);

@@ -243,8 +243,24 @@ int scheduler_run_loop(Scheduler* sched);
  * every registered topic, so after fixing the cause (freeing
  * bus slots, or a failed destroy attempt releasing its claim
  * and the scheduler reviving) a same-bus retry completes the
- * subscriptions.  Concurrent set/trigger_on calls are
- * serialized; each topic gets exactly one subscription. */
+ * subscriptions.  Switching to a different bus (including
+ * NULL, which detaches) first unsubscribes every subscribed
+ * topic from the old bus -- by callback+user_data identity, so
+ * another scheduler on the same bus/topic is untouched -- and
+ * only then publishes the new bus and subscribes there: after
+ * a switch returns, the old bus no longer triggers this
+ * scheduler, round trips (A->B->A, A->NULL->A) and concurrent
+ * alternating switches never stack duplicate subscriptions,
+ * and the subscription ledger matches the real subscriptions.
+ * The old bus must stay alive for the duration of a switch
+ * call (it is unsubscribed from), and a published bus must
+ * outlive triggers.  A switch that races a destroy attempt
+ * is refused before publishing (logged; the old bus stays
+ * published with its subscriptions detached, and retrying
+ * the switch or a same-bus set after the scheduler revives
+ * completes it).  Concurrent set/trigger_on calls are
+ * serialized; each topic gets exactly one subscription on the
+ * current bus. */
 void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus);
 
 /** Stop the scheduler and join its monitor and worker threads.
