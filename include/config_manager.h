@@ -113,6 +113,16 @@ typedef struct {
 LauncherConfig* config_load(const char* config_file);
 
 /**
+ * params 已知键表只读视图（⑤ R5 漂移门禁）：config_load 的 params
+ * 拼写门以此表判定近似拼写。表与存量 config/pipeline*.json 的
+ * params 全部键（顶层+嵌套）双向对账由 test_new_modules 钉住：
+ * 新键先补表再进 pipeline，删键同步删表。表保持字典序无重复。
+ */
+int config_params_known_key_count(void);
+const char* config_params_known_key_at(int index);  /* 越界返回 NULL */
+bool config_params_key_is_known(const char* key);
+
+/**
  * 释放配置
  * @param config 配置结构体指针
  */

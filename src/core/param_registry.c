@@ -535,7 +535,14 @@ int param_registry_abi_check(int abi_version, size_t entry_size) {
     return ERR_OK;
 }
 
-/* 返回内部指针（兼容旧调用方）；并发读方用 param_get_entry_copy。 */
+/* R5 收口：不再返回 registry 内部可变指针（旧实现解锁后返回，
+ * 调用方可无锁读撕裂、cast 后改 on_change/user_data 绕过派发锁
+ * 与祖先帧门）。改为锁内拷贝到线程本地快照再返回其地址：快照
+ * 与 registry 脱钩，改它不影响注册表；指针只保证到本线程下一次
+ * param_get_entry 调用为止。新代码仍应优先 param_get_entry_copy
+ * （快照寿命由调用方自己管）。仓内无生产调用方用本入口。 */
+static __thread ParamEntry g_get_entry_snapshot;
+
 const ParamEntry* param_get_entry_checked(const char* name, size_t entry_size,
                                           int abi_version) {
     if (!name) return NULL;
@@ -543,8 +550,9 @@ const ParamEntry* param_get_entry_checked(const char* name, size_t entry_size,
         return NULL;
     pthread_mutex_lock(&g_mutex);
     ParamEntry* e = find_param(name);
+    if (e) g_get_entry_snapshot = *e;
     pthread_mutex_unlock(&g_mutex);
-    return e;
+    return e ? &g_get_entry_snapshot : NULL;
 }
 
 const ParamEntry* param_get_entry(const char* name) {

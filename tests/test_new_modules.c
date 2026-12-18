@@ -27,6 +27,8 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <dirent.h>
+#include <cjson/cJSON.h>
 
 /* ── 测试宏 ─────────────────────────────────────────────── */
 
@@ -1745,6 +1747,195 @@ static void test_config_strict(void) {
     PASS();
 }
 
+
+/* ── ⑤ R5：嵌套内层键 / get_entry 快照 / 键表漂移门禁 ── */
+
+static void test_config_r5_nested_params_keys(void) {
+    TEST("config R5: nested params inner keys checked recursively");
+    char path[108];
+    snprintf(path, sizeof(path), "/tmp/flow_cfg_r5_%ld.json", (long)getpid());
+    /* R4 可靠性席探针原样：内层 _pid_kp 旧实现 LOADED 零检查 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"pid\":{\"_pid_kp\":1}}}]}");
+    ASSERT(config_load(path) == NULL, "nested _pid_kp must fail");
+    /* 数组元素对象内层大小写变体同样拒绝 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"topics\":[{\"topic\":\"t\",\"PID_KP\":1}]}}]}");
+    ASSERT(config_load(path) == NULL, "array inner PID_KP must fail");
+    /* 字符串形态嵌套同样递归 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":\"{\\\"pid\\\":{\\\"cruise_sped\\\":2}}\"}]}");
+    ASSERT(config_load(path) == NULL, "string-form nested typo must fail");
+    /* 存量嵌套形态（pem_runtime）合法加载：内层键已入已知表 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"pem_runtime\":{\"schema_version\":1,\"topics\":["
+        "{\"topic\":\"sensor/gps\",\"kind\":\"gps\",\"priority\":\"metric\","
+        "\"heartbeat_timeout_ms\":200}]}}}]}");
+    LauncherConfig* cfg = config_load(path);
+    ASSERT(cfg != NULL, "legit nested pem_runtime params must load");
+    config_free(cfg);
+    /* 超深度嵌套明确失败，不静默跳过内层 */
+    char deep[1024];
+    int off = snprintf(deep, sizeof(deep),
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\",\"params\":");
+    for (int i = 0; i < 12; i++)
+        off += snprintf(deep + off, sizeof(deep) - (size_t)off,
+                        "{\"brand_new_layer_%d\":", i);
+    off += snprintf(deep + off, sizeof(deep) - (size_t)off, "1");
+    for (int i = 0; i < 12; i++)
+        off += snprintf(deep + off, sizeof(deep) - (size_t)off, "}");
+    snprintf(deep + off, sizeof(deep) - (size_t)off, "}]}");
+    write_temp_config(path, deep);
+    ASSERT(config_load(path) == NULL, "over-deep params nesting must fail");
+    unlink(path);
+    PASS();
+}
+
+static void test_param_r5_get_entry_snapshot(void) {
+    TEST("param R5: get_entry returns detached snapshot, not internal ptr");
+    ASSERT_EQ(param_register_float("r5.snap", 1.0, 0.0, 10.0, "c"), 0, "reg");
+    const ParamEntry* snap = param_get_entry("r5.snap");
+    ASSERT(snap != NULL, "snapshot must exist");
+    ASSERT(snap->current_value.float_val == 1.0, "snapshot value");
+    /* cast 改快照不得污染 registry（旧内部指针可绕派发锁改回调） */
+    ParamEntry* mut = (ParamEntry*)snap;
+    mut->current_value.float_val = 9.0;
+    mut->on_change = (ParamChangeCallback)(uintptr_t)0x1;
+    mut->hot_reload = true;
+    ParamEntry copy;
+    ASSERT_EQ(param_get_entry_copy("r5.snap", &copy), ERR_OK, "copy");
+    ASSERT(copy.current_value.float_val == 1.0,
+           "registry value must be unaffected by snapshot mutation");
+    ASSERT(copy.on_change == NULL, "registry callback must be unaffected");
+    ASSERT(!copy.hot_reload, "registry hot flag must be unaffected");
+    /* SET 后再取快照看到新值（快照是拷贝时点状态，非活视图） */
+    ASSERT_EQ(param_set_float("r5.snap", 2.0), 0, "set");
+    snap = param_get_entry("r5.snap");
+    ASSERT(snap && snap->current_value.float_val == 2.0,
+           "fresh snapshot must see new value");
+    ASSERT(param_get_entry("r5.no_such") == NULL, "missing -> NULL");
+    PASS();
+}
+
+/* 漂移门禁辅助：递归收集 params 全部键（顶层+嵌套） */
+static char g_r5_stock_keys[512][64];
+static int g_r5_stock_key_count = 0;
+static void r5_collect_keys(const cJSON* node) {
+    if (cJSON_IsObject(node)) {
+        const cJSON* child;
+        cJSON_ArrayForEach(child, node) {
+            if (child->string &&
+                strcmp(child->string, "_comment") != 0 &&
+                strncmp(child->string, "_comment_", 9) != 0 &&
+                strcmp(child->string, "_governance") != 0) {
+                int seen = 0;
+                for (int i = 0; i < g_r5_stock_key_count; i++)
+                    if (strcmp(g_r5_stock_keys[i], child->string) == 0)
+                        seen = 1;
+                if (!seen && g_r5_stock_key_count < 512)
+                    snprintf(g_r5_stock_keys[g_r5_stock_key_count++], 64,
+                             "%s", child->string);
+            }
+            r5_collect_keys(child);
+        }
+    } else if (cJSON_IsArray(node)) {
+        const cJSON* item;
+        cJSON_ArrayForEach(item, node) r5_collect_keys(item);
+    }
+}
+
+static void test_config_r5_known_keys_drift_gate(void) {
+    TEST("config R5: known params keys drift gate vs stock pipelines");
+    /* 表本身：字典序、无重复、at/is_known 一致 */
+    int n = config_params_known_key_count();
+    ASSERT(n > 100, "known key table must be populated (%d)", n);
+    for (int i = 0; i < n; i++) {
+        const char* k = config_params_known_key_at(i);
+        ASSERT(k != NULL && config_params_key_is_known(k),
+               "known key %d must round-trip", i);
+        if (i > 0)
+            ASSERT(strcmp(config_params_known_key_at(i - 1), k) < 0,
+                   "known table must be sorted unique at %s", k);
+    }
+    ASSERT(config_params_known_key_at(-1) == NULL, "at(-1) NULL");
+    ASSERT(config_params_known_key_at(n) == NULL, "at(n) NULL");
+    ASSERT(!config_params_key_is_known("pid_kpp"), "typo not known");
+    ASSERT(!config_params_key_is_known(NULL), "NULL not known");
+    /* 定位存量 config 目录（CTest 在 build/ 下跑，仓库根在上一级） */
+    const char* dirs[] = {"config", "../config", "../../config"};
+    const char* dir = NULL;
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        char probe[256];
+        snprintf(probe, sizeof(probe), "%s/pipeline.json", dirs[i]);
+        if (access(probe, R_OK) == 0) { dir = dirs[i]; break; }
+    }
+    ASSERT(dir != NULL, "stock config dir must be findable from CTest cwd");
+    DIR* d = opendir(dir);
+    ASSERT(d != NULL, "opendir stock config");
+    g_r5_stock_key_count = 0;
+    int files = 0;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        size_t len = strlen(ent->d_name);
+        if (strncmp(ent->d_name, "pipeline", 8) != 0 || len < 5 ||
+            strcmp(ent->d_name + len - 5, ".json") != 0)
+            continue;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        /* 存量必须仍可加载（严格化不误伤） */
+        LauncherConfig* cfg = config_load(path);
+        ASSERT(cfg != NULL, "stock %s must load", path);
+        config_free(cfg);
+        FILE* f = fopen(path, "rb");
+        ASSERT(f != NULL, "open %s", path);
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        char* buf = malloc((size_t)sz + 1);
+        ASSERT(buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz,
+               "read %s", path);
+        fclose(f);
+        buf[sz] = '\0';
+        cJSON* root = cJSON_Parse(buf);
+        free(buf);
+        ASSERT(root != NULL, "parse %s", path);
+        const cJSON* procs = cJSON_GetObjectItemCaseSensitive(root, "processes");
+        const cJSON* proc;
+        cJSON_ArrayForEach(proc, procs) {
+            const cJSON* prm = cJSON_GetObjectItemCaseSensitive(proc, "params");
+            if (cJSON_IsObject(prm)) {
+                r5_collect_keys(prm);
+            } else if (cJSON_IsString(prm) && prm->valuestring) {
+                cJSON* pj = cJSON_Parse(prm->valuestring);
+                if (pj) { r5_collect_keys(pj); cJSON_Delete(pj); }
+            }
+        }
+        cJSON_Delete(root);
+        files++;
+    }
+    closedir(d);
+    ASSERT(files >= 7, "must scan >=7 stock pipelines (%d)", files);
+    /* 双向对账：存量键全在表内（新键未补表即红），表内键全在
+     * 存量出现（删键未删表即红）——漂移不再靠人肉记得。 */
+    for (int i = 0; i < g_r5_stock_key_count; i++)
+        ASSERT(config_params_key_is_known(g_r5_stock_keys[i]),
+               "stock params key '%s' missing from known table "
+               "(add it to kKnownParamsKeys)", g_r5_stock_keys[i]);
+    for (int i = 0; i < n; i++) {
+        const char* k = config_params_known_key_at(i);
+        int seen = 0;
+        for (int j = 0; j < g_r5_stock_key_count; j++)
+            if (strcmp(g_r5_stock_keys[j], k) == 0) seen = 1;
+        ASSERT(seen, "known key '%s' no longer in stock pipelines "
+                     "(remove it from kKnownParamsKeys)", k);
+    }
+    PASS();
+}
+
 int main(void) {
     printf("\n\xE2\x95\x94\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x97\n");
     printf("\xE2\x95\x91  FlowEngine New Module Tests                    \xE2\x95\x91\n");
@@ -1828,6 +2019,9 @@ int main(void) {
     test_config_r4_params_key_variants();
     test_param_r4_nested_ancestor_unregister();
     test_param_r4_register_hot_idempotent();
+    test_config_r5_nested_params_keys();
+    test_param_r5_get_entry_snapshot();
+    test_config_r5_known_keys_drift_gate();
 
     /* ── Summary ────────────────────────────── */
     printf("\n╔════════════════════════════════╗\n");

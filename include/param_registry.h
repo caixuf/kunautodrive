@@ -66,6 +66,10 @@
  *   符号；旧布局插件引用的无校验符号保留但显式拒绝（返回
  *   ERR_SIZE_MISMATCH/NULL/0 并 stderr 点名），不再按新 sizeof 往
  *   旧缓冲溢写。仓外插件重编即自动走 checked 路径。
+ * get_entry 契约（R5）：param_get_entry 不再返回 registry 内部指针，
+ *   返回锁内拷贝的线程本地快照（改快照不影响注册表，指针有效到
+ *   本线程下一次 param_get_entry 调用）；已弃用，新代码用
+ *   param_get_entry_copy 自管快照寿命。
  * 查询契约：param_try_get_*() 区分 ERR_NOT_FOUND / ERR_TYPE_MISMATCH；
  *   param_try_get_string 缓冲不足返回 ERR_OVERFLOW 不截断；
  *   旧 param_get_*() 查无此参返回 0/false/NULL，与真值不可区分，
@@ -190,6 +194,8 @@ int param_set_string(const char* name, const char* val);
 
 /* ABI 握手：插件 init 时可显式核对；entry_size 传 sizeof(ParamEntry)。 */
 int param_registry_abi_check(int abi_version, size_t entry_size);
+/* 已弃用（R5）：返回线程本地快照而非内部指针，有效到本线程下一次
+ * param_get_entry 调用；新代码用 param_get_entry_copy。 */
 const ParamEntry* param_get_entry_checked(const char* name, size_t entry_size,
                                           int abi_version);
 /** 锁内拷贝一份 entry 快照（bridge 等并发读方用这个，不拿内部指针）。 */

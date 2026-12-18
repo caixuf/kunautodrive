@@ -25,6 +25,10 @@
  * 前缀变体与普通键同走拼写门。近似比对大小写不敏感：PID_KP 与
  * 已知键仅大小写不同同样按拼写错误失败，不 WARN 放行落默认值。
  * params 字符串形态的重复键同样递归拒绝（对象形态由根检查覆盖）。
+ * params 嵌套对象/数组内层键同走拼写门（R5）：{"pid":{"_pid_kp":1}}
+ * 内层变体不再零检查静默落默认；嵌套深度上限 8 层，超限明确失败。
+ * 已知键表含存量嵌套键（pem_runtime 内层等），与存量 pipeline 的
+ * 双向对账由 test_new_modules 漂移门禁钉住（config_params_known_*）。
  * 重复 JSON 键、尾随垃圾、processes 缺失/为空同样失败。
  * 缺省值只在字段缺席时使用，字段在场但写错必须暴露。
  * 注意与 ⑥ 分支合并时：其新增字段（optional/has_* 等）须同步进
@@ -87,7 +91,11 @@ static int check_duplicate_keys(const cJSON* node, const char* path) {
     return 0;
 }
 
-/* params 已知键集：存量 config/pipeline*.json 实测键（R3 生成）。
+/* params 已知键集：存量 config/pipeline*.json 实测键（R3 生成，
+ * R5 补嵌套内层键 heartbeat_timeout_ms/kind/priority/schema_version/
+ * topic/topics）。表须保持字典序无重复，漂移门禁双向对账：存量
+ * params 全部键（顶层+嵌套）须在表内，表内键须都在存量出现——
+ * 新键先补表再进 pipeline，删键同步删表，不靠人肉记得。
  * 新节点引入新键时：距离已知键 >2 的键 WARN 放行，不必先登记；
  * 但若新键与已知键距离 ≤2 会被误判拼写——届时把新键补进本表。 */
 static const char* const kKnownParamsKeys[] = {
@@ -99,10 +107,11 @@ static const char* const kKnownParamsKeys[] = {
     "enable_radar", "enable_simple_occlusion", "esc_channel", "export_scene",
     "fov_deg", "fps", "frequency_hz", "full_finetune",
     "gpio_esc_pin", "gpio_steer_pin", "gravity", "ground_tol_m",
-    "ground_z_thresh", "heading_obs_min_disp", "height", "highway_speed_mps",
+    "ground_z_thresh", "heading_obs_min_disp", "heartbeat_timeout_ms",
+    "height", "highway_speed_mps",
     "i2c_addr", "i2c_bus", "init_speed", "initial_heading",
     "initial_x", "initial_y", "input_a_topic", "input_b_topic",
-    "jpeg_quality", "k_v_lat", "k_vy", "k_vy_damp",
+    "jpeg_quality", "k_v_lat", "k_vy", "k_vy_damp", "kind",
     "lat_kd_heading", "lat_kp", "ldw_cooldown", "ldw_min_speed",
     "ldw_threshold", "lidar_azimuth_rays", "lidar_channels", "lidar_fov_deg",
     "lidar_height_m", "lidar_max_range_m", "lidar_mode", "lidar_noise_rel",
@@ -116,15 +125,15 @@ static const char* const kKnownParamsKeys[] = {
     "obstacle_height_m", "obstacle_slow_dist", "obstacle_stop_dist", "odd_min_visibility_m",
     "output_path", "output_topic", "pem_runtime", "physics_model",
     "pid_kd", "pid_ki", "pid_kp", "plan_hz",
-    "poll_interval_ms", "publish_hz", "pwm_freq_hz", "radar_fov_deg",
+    "poll_interval_ms", "priority", "publish_hz", "pwm_freq_hz", "radar_fov_deg",
     "radar_max_range_m", "radar_rate_hz", "random_seed", "rate_hz",
     "ref_path_length_m", "region", "registry_path", "retain_mb",
     "retain_segments", "rotate_mb", "rotate_sec", "route_max_age_ms",
     "runtime_model_path", "sample_hz", "save_interval", "save_path",
-    "scan_hz", "scenario_file", "serial_port", "startup_grace_s",
+    "scan_hz", "scenario_file", "schema_version", "serial_port", "startup_grace_s",
     "state_file", "status_hz", "steer_channel", "steer_min_clamp",
     "steering_scale", "stride", "target_speed", "throttle_scale",
-    "time_headway", "tor_countdown_s", "tor_odd_exit_dwell_s", "tor_odd_reenter_dwell_s",
+    "time_headway", "topic", "topics", "tor_countdown_s", "tor_odd_exit_dwell_s", "tor_odd_reenter_dwell_s",
     "train_hz", "use_imu", "use_lidar", "use_sensor_input",
     "v_fov_deg", "watchdog_timeout_s", "waypoints_file", "wheelbase",
     "width", "x_range_m", "y_range_m", "yaw_damping",
@@ -160,10 +169,42 @@ static int edit_distance_le2(const char* a, const char* b) {
     return prev[lb] > 2 ? 3 : prev[lb];
 }
 
-/* params 顶层键检查：键名须为标识符形态；近似已知键的未知键按
- * 拼写错误失败（节点按已知键取值，写错静默落默认值正是病根）；
- * 远离已知键的未知键 WARN 点名放行（schema 在节点侧，可扩展）。 */
-static int check_params_keys(const cJSON* params_obj, const char* path) {
+/* params 键检查（R5 起递归）：键名须为标识符形态；近似已知键的
+ * 未知键按拼写错误失败（节点按已知键取值，写错静默落默认值正是
+ * 病根）；远离已知键的未知键 WARN 点名放行（schema 在节点侧，
+ * 可扩展）。嵌套对象与数组内对象的内层键同走此门——只查顶层时
+ * {"pid":{"_pid_kp":1}} 内层变体零检查（R4 可靠性席亲跑实锤）。
+ * 深度上限防病态嵌套爆栈，超限明确失败不静默跳过。 */
+#define PARAMS_KEY_MAX_DEPTH 8
+static int check_params_keys(const cJSON* params_obj, const char* path,
+                             int depth);
+/* params 值下钻：对象查键，数组逐元素下钻，标量无键可查。 */
+static int check_params_value(const cJSON* value, const char* path,
+                              int depth) {
+    if (depth > PARAMS_KEY_MAX_DEPTH) {
+        cfg_err(path, "params nesting too deep (refusing to skip inner keys)");
+        return -1;
+    }
+    if (cJSON_IsObject(value))
+        return check_params_keys(value, path, depth);
+    if (cJSON_IsArray(value)) {
+        int idx = 0;
+        const cJSON* item;
+        cJSON_ArrayForEach(item, value) {
+            char ip[224];
+            snprintf(ip, sizeof(ip), "%s[%d]", path, idx++);
+            if (check_params_value(item, ip, depth + 1) < 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int check_params_keys(const cJSON* params_obj, const char* path,
+                             int depth) {
+    if (depth > PARAMS_KEY_MAX_DEPTH) {
+        cfg_err(path, "params nesting too deep (refusing to skip inner keys)");
+        return -1;
+    }
     const cJSON* child;
     cJSON_ArrayForEach(child, params_obj) {
         if (!child->string) continue;
@@ -197,7 +238,10 @@ static int check_params_keys(const cJSON* params_obj, const char* path) {
         /* near_dist==0 有两种：与已知键逐字相同（上方 strcmp 命中，
          * near_key 未置）放行；仅大小写不同（near_key 已置）是拼写
          * 错误，落入下方失败分支（阈值判定对 0 恒成立）。 */
-        if (near_dist == 0 && !near_key) continue;
+        if (near_dist == 0 && !near_key) {
+            /* 已知键放行，但其嵌套内层键仍须过门（见下方递归）。 */
+            goto recurse;
+        }
         /* 短键距离天然小（k 距 lr 为 2），阈值随长度收紧防误伤：
          * len<5 只拦距离 1，len>=5 拦距离 <=2。 */
         int typo_thresh = strlen(k) >= 5 ? 2 : 1;
@@ -211,8 +255,31 @@ static int check_params_keys(const cJSON* params_obj, const char* path) {
         }
         fprintf(stderr, "[config] WARN %s: unknown params key "
                         "(not in known set; node schema decides)\n", p);
+    recurse:
+        /* 嵌套内层同门：对象/数组值递归下钻查内层键。注释白名单
+         * 键上方已 continue，其值不查（注释内容任意）。 */
+        if (check_params_value(child, p, depth + 1) < 0) return -1;
     }
     return 0;
+}
+
+/* 已知键表只读暴露（R5 漂移门禁）：test_new_modules 双向对账
+ * 存量 pipeline params 全部键与本表，防表与存量静默漂移。 */
+int config_params_known_key_count(void) {
+    return (int)(sizeof(kKnownParamsKeys) / sizeof(kKnownParamsKeys[0]));
+}
+
+const char* config_params_known_key_at(int index) {
+    if (index < 0 || index >= config_params_known_key_count())
+        return NULL;
+    return kKnownParamsKeys[index];
+}
+
+bool config_params_key_is_known(const char* key) {
+    if (!key) return false;
+    for (int i = 0; i < config_params_known_key_count(); i++)
+        if (strcmp(key, kKnownParamsKeys[i]) == 0) return true;
+    return false;
 }
 
 /* 返回 1=在场且已写入，0=缺席，-1=写错（已点名报错）。 */
@@ -554,7 +621,7 @@ LauncherConfig* config_load(const char* config_file) {
                 char pp[96];
                 snprintf(pp, sizeof(pp), "%s.params", path);
                 if (cJSON_IsObject(jprm)) {
-                    if (check_params_keys(jprm, pp) < 0) CFG_FAIL();
+                    if (check_params_keys(jprm, pp, 0) < 0) CFG_FAIL();
                     char* ps = cJSON_PrintUnformatted(jprm);
                     if (!ps) { cfg_err(pp, "cannot serialize params object"); CFG_FAIL(); }
                     if (strlen(ps) >= sizeof(pc->params)) {
@@ -581,7 +648,7 @@ LauncherConfig* config_load(const char* config_file) {
                     /* 字符串形态同样查重复键与键名拼写（R3：此前
                      * {"pid_kp":1,"pid_kp":999} 静默加载取第一个）。 */
                     if (pok && (check_duplicate_keys(pj, pp) < 0 ||
-                                check_params_keys(pj, pp) < 0)) {
+                                check_params_keys(pj, pp, 0) < 0)) {
                         cJSON_Delete(pj);
                         CFG_FAIL();   /* 具体原因已由检查函数点名 */
                     }
