@@ -1249,14 +1249,14 @@ def run_all_checks() -> int:
           not any("fault occurrence" in x for x in _f39), str(_f39)[:300])
     # flat 全区间：渐进增长止于 6.75s、沉默 1.25s（> flat_max
     # 1.0s）触发 8s——旧口径更早区间跳过 flat 检查判基线成立
-    _dense39 = [(i * 0.25, i * 0.25 / 6.75 * 80 if i * 0.25 < 6.75 else 80)
+    _dense39 = [(i * 0.25, round(i * 0.25 / 6.75 * 80) if i * 0.25 < 6.75 else 80)
                 for i in range(77)]
     _f39 = _score34(_scn_fault, _fault_custom(_dense39),
                     _log_with(_marker.format(src="scenario", drop=0, df=0)))
     check("gradual growth silent 1.25s before trigger cannot prove fault",
           any("no publishing baseline" in x for x in _f39), str(_f39)[:300])
     # 样本空洞：增长止于 6.5s、6.5->8.25s 无样本、触发 8s
-    _hole39 = [(i * 0.25, i * 0.25 / 6.5 * 80 if i * 0.25 < 6.5 else 80)
+    _hole39 = [(i * 0.25, round(i * 0.25 / 6.5 * 80) if i * 0.25 < 6.5 else 80)
                for i in range(27)] + [(8.25, 80), (10, 80), (12, 80),
                                       (15, 80), (19, 80)]
     _f39 = _score34(_scn_fault, _fault_custom(_hole39),
@@ -1321,7 +1321,7 @@ def run_all_checks() -> int:
     # flat+覆盖容忍叠加：渐进增长止于 6.75s、flat 样本到 7.0s、
     # 7->9s 空洞、触发 8s——旧 flat 只量到末个触发前样本（0.25s）
     # 与覆盖容忍（1.0s）首尾相接，沉默 1.25s 仍判基线成立
-    _hole40 = [(i * 0.25, i * 0.25 / 6.75 * 80 if i * 0.25 < 6.75 else 80)
+    _hole40 = [(i * 0.25, round(i * 0.25 / 6.75 * 80) if i * 0.25 < 6.75 else 80)
                for i in range(29)] + [(9, 80), (10, 80), (12, 80),
                                       (15, 80), (19, 80)]
     _f40 = _score34(_scn_fault, _fault_custom(_hole40),
@@ -1678,6 +1678,88 @@ def run_all_checks() -> int:
         check(f"{_label44} pub is corrupt evidence, inconclusive",
               any("INCONCLUSIVE [fault occurrence]" in x
                   for x in _f44), str(_f44)[:300])
+
+    print("\n[45] ⑩ R14 负例：t_demo 时间身份/pub 整数域")
+    # 尾窗增长证据样本 pub=999 藏在 t=11：t_demo 合法时判
+    # kept publishing FAIL（对照）；t_demo 损坏时旧口径
+    # _sample_time_seconds 回退 timestamp/0 把样本搬到 t=0，
+    # 证据整条消失判发生成立（可靠性席亲跑）。时间身份损坏
+    # 须整条规则 INCONCLUSIVE，不回退删证据。
+    _base45 = [(0, 0), (7, 70), (8, 80), (9, 80), (10, 80),
+               (12, 80), (15, 80), (19, 80)]
+
+    def _hidden45(mut):
+        _samples = _fault_custom(_base45)
+        _h = _fault_custom([(11, 999)])[0]
+        mut(_h)
+        return _samples + [_h]
+
+    _f45 = _score34(_scn_fault,
+                    _hidden45(lambda h: h.update(t_demo=11.0)),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("tail growth with valid t_demo FAILs (control)",
+          any("kept publishing" in x for x in _f45), str(_f45)[:300])
+    for _label45, _mut45 in [
+            ("t_demo inf", lambda h: (h.update(t_demo=float("inf")),
+                                      h.pop("timestamp"))),
+            ("t_demo nan", lambda h: (h.update(t_demo=float("nan")),
+                                      h.pop("timestamp"))),
+            ("t_demo string", lambda h: (h.update(t_demo="11"),
+                                         h.pop("timestamp"))),
+            ("t_demo bool", lambda h: (h.update(t_demo=True),
+                                       h.pop("timestamp"))),
+            # t_demo 坏不许拿合法 timestamp 顶替身份
+            ("t_demo inf with valid timestamp",
+             lambda h: h.update(t_demo=float("inf"))),
+            ("timestamp string", lambda h: h.update(timestamp="11")),
+            ("timestamp non-numeric",
+             lambda h: h.update(timestamp="abc")),
+            ("timestamp inf",
+             lambda h: h.update(timestamp=float("inf"))),
+            ("no time identity", lambda h: h.pop("timestamp"))]:
+        _f45 = _score34(_scn_fault, _hidden45(_mut45),
+                        _log_with(_marker.format(src="scenario",
+                                                 drop=0, df=0)))
+        check(f"hidden tail growth with {_label45} is INCONCLUSIVE",
+              any("INCONCLUSIVE [fault occurrence]" in x for x in _f45),
+              str(_f45)[:300])
+    # 对照：t_demo=None 是缺席语义，timestamp=11 照常定位
+    # 尾窗增长判 FAIL，不误杀
+    _f45 = _score34(_scn_fault,
+                    _hidden45(lambda h: h.update(t_demo=None)),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("t_demo None falls back to timestamp (control)",
+          any("kept publishing" in x for x in _f45), str(_f45)[:300])
+    # pub 整数域：小数/巨值累计计数是损坏数据，旧口径
+    # 2.5 基线、80.5 合格增长、1e308 全判发生成立
+    # （可靠性席亲跑）；巨 int 还会 float 强转 OverflowError
+    for _label45, _pairs45 in [
+            ("fractional baseline pub",
+             [(0, 0), (7, 2.5), (8, 80), (9, 80), (12, 80),
+              (19, 80)]),
+            ("fractional qualified pub",
+             [(0, 0), (7, 0), (7.5, 40.5), (8, 80.5), (9, 160.5),
+              (12, 160.5), (19, 160.5)]),
+            ("giant pub 1e308",
+             [(0, 0), (7, 0), (8, 1e308), (9, 1e308), (12, 1e308),
+              (19, 1e308)]),
+            ("huge int pub",
+             [(0, 0), (7, 70), (8, 10 ** 400), (9, 10 ** 400),
+              (19, 10 ** 400)])]:
+        _f45 = _score34(_scn_fault, _fault_custom(_pairs45),
+                        _log_with(_marker.format(src="scenario",
+                                                 drop=0, df=0)))
+        check(f"{_label45} is corrupt evidence, inconclusive",
+              any("INCONCLUSIVE [fault occurrence]" in x for x in _f45),
+              str(_f45)[:300])
+    # 对照：整数值 float pub（80.0）是合法计数，不误杀
+    _f45 = _score34(_scn_fault,
+                    _fault_custom([(0, 0.0), (7, 70.0), (8, 80.0),
+                                   (9, 80.0), (12, 80.0), (19, 80.0)]),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("integral float pub proves fault (control)",
+          not any("fault occurrence" in x for x in _f45),
+          str(_f45)[:300])
 
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)

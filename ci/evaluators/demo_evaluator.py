@@ -1709,14 +1709,49 @@ def sample_metrics(sample: dict, road: dict | None = None,
     }
 
 
+def _finite_number(value) -> float | None:
+    """有限数值（bool/字符串/巨 int 不算），否则 None，不抛异常。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _sample_time_seconds(sample: dict) -> float:
     """Normalize evaluator timestamps without changing the legacy summary path."""
-    demo_time = sample.get("t_demo")
-    if isinstance(demo_time, (int, float)) and math.isfinite(float(demo_time)):
-        return float(demo_time)
-    raw = float(sample.get("timestamp", 0.0) or 0.0)
+    demo_time = _finite_number(sample.get("t_demo"))
+    if demo_time is not None:
+        return demo_time
+    raw = _finite_number(sample.get("timestamp"))
+    if raw is None:
+        return 0.0
     # Dashboard samples use Unix seconds; low-level message timestamps use
     # monotonic/realtime microseconds. Only the latter reach this magnitude.
+    return raw / 1_000_000.0 if abs(raw) > 100_000_000_000.0 else raw
+
+
+def _sample_time_identity(sample: dict) -> float | None:
+    """⑩ R14: fault 证据样本的时间身份，损坏返回 None 不回退。
+
+    `_sample_time_seconds` 的回退（t_demo 坏 → timestamp → 0）对
+    汇总路径无害，对证据判定是删证据通道：尾窗增长样本
+    t_demo=inf/nan/字符串被静默搬到 t=0，证据整条消失、fault
+    判发生成立（可靠性席亲跑）。证据口径：t_demo 在场（非
+    None）必须有限数值，坏了不许拿 timestamp 顶替；t_demo
+    缺席/None 才认 timestamp，同样必须有限数值；两者皆无
+    时间身份同样损坏。None = 缺席语义（既有代码以
+    `get("t_demo") is not None` 判在场），不误杀。
+    """
+    if not isinstance(sample, dict):
+        return None
+    if sample.get("t_demo") is not None:
+        return _finite_number(sample.get("t_demo"))
+    raw = _finite_number(sample.get("timestamp"))
+    if raw is None:
+        return None
     return raw / 1_000_000.0 if abs(raw) > 100_000_000_000.0 else raw
 
 
@@ -3324,7 +3359,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
     steer_values = [m["steer"] for m in series]
     steer_signed = [m["steer_signed"] for m in series]
     headings = [m["heading"] for m in series]
-    timestamps = [float(s.get("timestamp", 0.0) or 0.0) for s in samples]
+    timestamps = [(_finite_number(s.get("timestamp")) or 0.0)
+                  for s in samples]
     # 仿真时间戳（metrics.scene.t_us，flowsim 的仿真钟）。判"这一趟跑了多久"必须
     # 用它而不是墙钟：墙钟跨度含 demo.sh 启动/收尾 + 机器负载，2026-09-23 实测
     # curve_road 墙钟 63.3s 而仿真只有 59.3s（场景声明 60s）→ 被 +1.0s 容差判
@@ -3811,7 +3847,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         _pubs: list[tuple[float, float]] = []
                         _pub_bad = False
                         for _s in samples:
-                            _tm = _sample_time_seconds(_s)
+                            _tm = _sample_time_identity(_s)
                             _topics = (_s.get("metrics", {})
                                        .get("topics", [])
                                        if isinstance(_s, dict) else [])
@@ -3825,30 +3861,40 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                     # 抬高豁免上限判发生成立（可
                                     # 靠性席亲跑）。损坏证据整条
                                     # 规则 INCONCLUSIVE，不给额度、
-                                    # 不靠 dropped 捷径假过；样本
-                                    # 时间非有限同口径。
+                                    # 不靠 dropped 捷径假过。
+                                    # ⑩ R14: 域再收两格——小数/
+                                    # 超 2^53 巨值同样是损坏计数
+                                    # （2.5 基线、80.5 合格增长、
+                                    # 1e308 旧口径全判发生成立，
+                                    # 可靠性席亲跑），pub 须有限
+                                    # 非负整数且在精确整数域内；
+                                    # 样本时间身份损坏（t_demo/
+                                    # timestamp 非有限/非数值/
+                                    # bool/皆缺席）同口径，不回
+                                    # 退搬移样本删证据。
                                     _raw_pub = _tp.get("pub", 0)
-                                    if isinstance(_raw_pub, bool) or \
-                                            not isinstance(
-                                                _raw_pub, (int, float)) or \
-                                            not math.isfinite(
-                                                float(_raw_pub)) or \
-                                            float(_raw_pub) < 0 or \
-                                            not math.isfinite(_tm):
+                                    _pub_val = _finite_number(_raw_pub)
+                                    if _pub_val is None or \
+                                            _pub_val < 0 or \
+                                            _pub_val > 2 ** 53 or \
+                                            not _pub_val.is_integer() or \
+                                            _tm is None:
                                         _pub_bad = True
                                         continue
-                                    _pubs.append(
-                                        (_tm, float(_raw_pub)))
+                                    _pubs.append((_tm, _pub_val))
                         _pubs.sort()
                         if _pub_bad:
                             failures.append(
                                 "INCONCLUSIVE [fault occurrence]: topic "
                                 f"{_r['topic']} pub samples contain "
-                                "negative/non-finite/non-numeric "
-                                "cumulative counts (or non-finite "
-                                "sample times) — occurrence evidence "
-                                "is corrupt and cannot prove the "
-                                "declared fault")
+                                "corrupt cumulative counts (negative/"
+                                "non-finite/non-numeric/fractional/"
+                                "beyond exact-integer domain) or "
+                                "corrupt sample time identity "
+                                "(t_demo/timestamp non-finite/"
+                                "non-numeric/bool/absent) — "
+                                "occurrence evidence is corrupt and "
+                                "cannot prove the declared fault")
                             continue
                         # 尾窗端点：起点样本取 <= 尾窗起点之末样本
                         # （不早于触发前 0.26s，防触发前增长误判），
@@ -5526,7 +5572,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         warnings.extend(pg_summary["warnings"])
 
     time_axis = sim_timestamps if len(sim_timestamps) == len(series) else [
-        _sample_time_seconds(s) if "t_demo" in s else float(s.get("timestamp", 0.0) or 0.0)
+        _sample_time_seconds(s) if "t_demo" in s
+        else (_finite_number(s.get("timestamp")) or 0.0)
         for s in samples
     ]
     # Sum only intervals whose two endpoints are both moving. The old
@@ -5549,7 +5596,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         "parking_goal_heading_err_deg": pg_summary["heading_err_deg"] if pg_summary else None,
         "selected_slot_index": pg_summary["selected_slot_index"] if pg_summary else None,
         "samples": len(samples),
-        "duration_s": max(0.0, samples[-1].get("timestamp", 0) - samples[0].get("timestamp", 0)),
+        "duration_s": max(0.0, (_finite_number(samples[-1].get("timestamp")) or 0.0) - (_finite_number(samples[0].get("timestamp")) or 0.0)),
         # 仿真钟跨度（权威）；None = 样本里没有 metrics.scene.t_us（回退墙钟）
         "sim_duration_s": (sim_timestamps[-1] - sim_timestamps[0]) if sim_timestamps else None,
         "active_duration_s": active_duration_s,
@@ -5557,7 +5604,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         "avg_speed_mps": avg_speed,
         "max_speed_mps": max(speeds),
         "max_lane_error_m": max_lane_error,
-        "max_lane_error_at_s": max(0.0, samples[max_lane_index].get("timestamp", 0) - samples[0].get("timestamp", 0)),
+        "max_lane_error_at_s": max(0.0, (_finite_number(samples[max_lane_index].get("timestamp")) or 0.0) - (_finite_number(samples[0].get("timestamp")) or 0.0)),
         "max_lane_error_y": series[max_lane_index]["y"],
         "max_lane_error_speed_mps": series[max_lane_index]["speed"],
         "lane_match_coverage": lm_coverage,
@@ -5571,7 +5618,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         "max_abs_llt_offset_m": max_abs_llt_offset_m,
         "max_lane_offset_m": max_lane_offset_m,
         "min_road_margin_m": min_road_margin,
-        "min_road_margin_at_s": max(0.0, samples[min_road_margin_index].get("timestamp", 0) - samples[0].get("timestamp", 0)),
+        "min_road_margin_at_s": max(0.0, (_finite_number(samples[min_road_margin_index].get("timestamp")) or 0.0) - (_finite_number(samples[0].get("timestamp")) or 0.0)),
         "steer_saturation_ratio": steer_saturation_ratio,
         "yaw_rate_rms_radps": yaw_rate_rms,
         "max_yaw_rate_radps": max_yaw_rate,
