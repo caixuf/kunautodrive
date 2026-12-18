@@ -911,33 +911,163 @@ def main() -> int:
                 logical.append(buf)
             return logical
 
-        _brace_markers = ("KUN", "STRICT", "ALLOW", "UNVERIFIED",
-                          "CUSTOM_TOOLCHAIN", "DEPS")
+        def shell_norm(s: str) -> str:
+            """shell 词值归一（R25 双席）：引号拼接、ANSI-C
+            $'...' 转义编码、反斜杠转义按运行时词值判定。
+            export KUN_"STRICT"_DEPS=OFF /
+            export $'KUN_STRICT_DEPS\\x3dOFF' /
+            export $'\\113UN_STRICT_DEPS=OFF' /
+            export KUN_STRICT_DEPS\\=OFF /
+            export KUN_STRICT_DEPS=$'OFF' 运行时与明文
+            同值，只剥引号字符的归一整段逃逸。单引号内
+            字面、双引号内 \\x 不解码（运行时同口径，
+            "KUN_STRICT_DEPS\\x3dOFF" 不误报）；ANSI-C
+            未知转义保留反斜杠（$'\\=' 运行时字面）。
+            顺序钉死：brace 先展开、归一在后——
+            $'KUN_{STRICT,X}_DEPS=OFF' 的 brace 在引号内
+            运行时不展开、不是合法标识符，不许归一后
+            再展开误报。ps1 不走这里。"""
+            out, i, n = [], 0, len(s)
+            _ansi_simple = {"a": "\a", "b": "\b", "e": "\x1b",
+                            "E": "\x1b", "f": "\f", "n": "\n",
+                            "r": "\r", "t": "\t", "v": "\v",
+                            "\\": "\\", "'": "'", '"': '"',
+                            "?": "?"}
+            while i < n:
+                c = s[i]
+                if c == "$" and s[i + 1:i + 2] == "'":
+                    i += 2
+                    while i < n and s[i] != "'":
+                        if s[i] != "\\" or i + 1 >= n:
+                            out.append(s[i])
+                            i += 1
+                            continue
+                        e = s[i + 1]
+                        if e in _ansi_simple:
+                            out.append(_ansi_simple[e])
+                            i += 2
+                        elif e == "x":
+                            m = re.match(r"[0-9A-Fa-f]{1,2}",
+                                         s[i + 2:])
+                            if m:
+                                out.append(chr(int(m.group(), 16)))
+                                i += 2 + len(m.group())
+                            else:
+                                out.append("\\x")
+                                i += 2
+                        elif e in "uU":
+                            width = 4 if e == "u" else 8
+                            m = re.match(
+                                r"[0-9A-Fa-f]{1,%d}" % width,
+                                s[i + 2:])
+                            if m and int(m.group(), 16) < 0x110000:
+                                out.append(chr(int(m.group(), 16)))
+                                i += 2 + len(m.group())
+                            else:
+                                out.append("\\" + e)
+                                i += 2
+                        elif e == "c" and i + 2 < n:
+                            out.append(chr(ord(s[i + 2]) ^ 64))
+                            i += 3
+                        elif e in "01234567":
+                            m = re.match(r"[0-7]{1,3}", s[i + 1:])
+                            out.append(chr(int(m.group(), 8)
+                                           & 0xFF))
+                            i += 1 + len(m.group())
+                        else:
+                            out.append("\\" + e)
+                            i += 2
+                    i += 1  # 跳过闭合单引号（或越界无害）
+                    continue
+                if c == "'":
+                    j = s.find("'", i + 1)
+                    if j < 0:
+                        out.append(s[i + 1:])
+                        break
+                    out.append(s[i + 1:j])
+                    i = j + 1
+                    continue
+                if c == '"' or (c == "$" and s[i + 1:i + 2] == '"'):
+                    i += 2 if c == "$" else 1
+                    while i < n and s[i] != '"':
+                        if s[i] == "\\" and s[i + 1:i + 2] in \
+                                ('$', "`", '"', "\\"):
+                            out.append(s[i + 1])
+                            i += 2
+                        elif s[i] == "\\" and s[i + 1:i + 2] == "\n":
+                            i += 2
+                        else:
+                            out.append(s[i])
+                            i += 1
+                    i += 1
+                    continue
+                if c == "\\" and i + 1 < n:
+                    if s[i + 1] != "\n":
+                        out.append(s[i + 1])
+                    i += 2
+                    continue
+                out.append(c)
+                i += 1
+            return "".join(out)
 
-        def brace_expanded_relevant(text: str) -> tuple[list[str], bool]:
-            """含相关名字片段的 shell 行先 brace 展开再同扫
-            （R24）：名字被 brace 切开的行
-            （KUN_STRICT_{DEPS,X}=OFF /
-            export KUN_ALLOW_{UNVERIFIED_DEPS,FOO}=ON）整文
-            子串与字面 KUN_STRICT_DEPS= 前置过滤都查不到，
-            展开面必须铺到全部 shell 消费面，不只
-            configure 段与含字面等号的 env 行。只展开含
-            标记片段的行：无关大 brace（echo {1..99999}）
-            不进展开、不误报 unscannable；YAML flow
-            mapping 含空白不展开、合法形态不误报。返回
-            (展开行, 是否超上界)。"""
-            expanded_lines, unscannable = [], False
+        _relevant_names = ("KUN_STRICT_DEPS",
+                           "KUN_ALLOW_UNVERIFIED",
+                           "KUN_ALLOW_CUSTOM_TOOLCHAIN")
+
+        def _is_subsequence(needle: str, hay: str) -> bool:
+            it = iter(hay)
+            return all(ch in it for ch in needle)
+
+        def shell_expanded_lines(text: str) -> tuple[list[str], bool]:
+            """全部 shell 行 brace 展开 + 词值归一后同扫
+            （R25 双席）：展开触发不许按标记子串——
+            R24 的 brace_expanded_relevant 只展开含
+            KUN/STRICT/ALLOW 等片段的行，名字每段都切
+            一刀（{K,FOO}UN_{S,FOO}TRICT_{D,FOO}EPS=OFF /
+            K{U,X}N_S{T,X}RICT_D{E,X}PS=OFF）行内只剩
+            UN_/TRICT/EPS，整段不进展开面。前置过滤就是
+            判定入口，过滤条件必须对展开不变，词表补多
+            全、切得越碎越逃。改：含 brace 的行一律先
+            尝试展开（展开本身有规模上界），展开行与
+            原行都做 shell_norm（引号/ANSI-C/转义拼写
+            同口径），只返回与原行不同的归一行供同扫。
+            超上界 fail-closed 只限可能相关的行：相关
+            名字字符在归一后行内成子序列（brace 切名
+            后名字字符仍按序在场，展开不变的判定），或
+            赋值/export/declare/printf 写 GITHUB_ENV 等
+            赋值形态（序列生成名字字母时子序列查不到，
+            靠形态兜）；无关大 brace（echo {1..99999} /
+            for 循环）不误报 unscannable。YAML flow
+            mapping 含空白不展开、合法形态不误报。
+            返回 (归一行, 是否超上界且相关)。"""
+            lines, unscannable = [], False
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
-                if "{" not in code or not any(
-                        m in code for m in _brace_markers):
+                if not code.strip():
                     continue
-                expanded = brace_expand(code)
-                if expanded is None:
-                    unscannable = True
-                elif expanded != code:
-                    expanded_lines.append(expanded)
-            return expanded_lines, unscannable
+                variants = [code]
+                if "{" in code:
+                    expanded = brace_expand(code)
+                    if expanded is None:
+                        normed = shell_norm(code)
+                        shape = re.match(
+                            r"\s*(?:-\s+)?(?:run:\s*)?"
+                            r"(?:export|declare|typeset|local|"
+                            r"readonly)\b", code) or \
+                            "GITHUB_ENV" in code or \
+                            re.match(r"\s*(?:-\s+)?(?:run:\s*)?"
+                                     r"[^\s;&|()<>]*=", code)
+                        if shape or any(
+                                _is_subsequence(name, normed)
+                                for name in _relevant_names):
+                            unscannable = True
+                    elif expanded != code:
+                        variants.append(expanded)
+                for var in variants:
+                    normed = shell_norm(var)
+                    if normed != code and normed not in lines:
+                        lines.append(normed)
+            return lines, unscannable
 
         def configure_segments(text: str,
                                expand_brace: bool = True) -> list[tuple[str, bool]]:
@@ -1040,12 +1170,18 @@ def main() -> int:
                 probs.append(f"{label} contains custom-toolchain "
                              "opt-in (command-line only, never "
                              "committed)")
-            # opt-out/opt-in 名被 brace 切开的非 configure 行
-            # （R24）：export KUN_ALLOW_{UNVERIFIED_DEPS,FOO}=ON
-            # 整文子串查不到，展开后同查；ps1 无 brace
-            # expansion 不走展开。
+            # opt-out/opt-in 名被 brace/引号/ANSI-C 切开编码
+            # 的非 configure 行（R24/R25）：
+            # export KUN_ALLOW_{UNVERIFIED_DEPS,FOO}=ON /
+            # export {K,FOO}UN_{A,FOO}LLOW_...=ON /
+            # export KUN_ALLOW_"UNVERIFIED"_DEPS=ON /
+            # export $'\113UN_ALLOW_UNVERIFIED_DEPS=ON'
+            # 整文子串查不到，展开+词值归一后同查；展开
+            # 触发不按标记子串（名字切碎整段不进展开面
+            # 是 R24 残口）。ps1 无 brace expansion、
+            # 引号语义不同，不走 shell 归一。
             if not label.endswith(".ps1"):
-                _exp_lines, _unscannable = brace_expanded_relevant(text)
+                _exp_lines, _unscannable = shell_expanded_lines(text)
                 if _unscannable:
                     probs.append(
                         f"{label} brace expansion unscannable "
@@ -1059,7 +1195,7 @@ def main() -> int:
                         if _name in _ln and _name not in text:
                             probs.append(
                                 f"{label} contains {_what} "
-                                f"(brace-split spelling): "
+                                f"(brace/quote-split spelling): "
                                 f"{_ln.strip()[:90]}")
             for seg, brace_unscannable in configure_segments(
                     text,
@@ -1072,18 +1208,24 @@ def main() -> int:
                     continue
                 if "esminiRoot" in seg:
                     continue  # 第三方 esmini 子项目，非本仓契约面
-                # 引号归一：shell 引号不改变参数语义，扫描器也不许
-                # 被引号挡住（-D"KUN_STRICT_DEPS=OFF" 与裸写同效）。
-                norm = seg.replace('"', "").replace("'", "")
-                # opt-out/opt-in 名被 brace 切开拼写
+                # 词值归一：shell 引号/ANSI-C/转义不改变参数
+                # 语义，扫描器也不许被挡住（-D"KUN_STRICT_DEPS
+                # =OFF" / KUN_STRICT_DEPS=$'OFF' cmake /
+                # -DKUN_ALLOW_"UNVERIFIED"_DEPS=ON 与裸写
+                # 同效，R25 与 env 面同口径 shell_norm）。
+                # ps1 引号/转义语义不同，只剥引号字符。
+                norm = seg.replace('"', "").replace("'", "") \
+                    if label.endswith(".ps1") else shell_norm(seg)
+                # opt-out/opt-in 名被 brace/引号切开拼写
                 # （-DKUN_ALLOW_{UNVERIFIED_DEPS,X}=ON）整文
-                # 子串查不到，展开后段内再查（R23）。
+                # 子串查不到，展开+归一后段内再查（R23/R25）。
                 for _name in ("KUN_ALLOW_UNVERIFIED",
                               "KUN_ALLOW_CUSTOM_TOOLCHAIN"):
                     if _name in norm and _name not in text:
                         probs.append(
                             f"{label} configure carries {_name} "
-                            f"(brace-split spelling): {seg[:90]}")
+                            f"(brace/quote-split spelling): "
+                            f"{seg[:90]}")
                 for pat in unset_arg.findall(norm):
                     # shell 转义 glob（-U KUN_\* 传给 cmake 的是
                     # 字面 KUN_*）：去转义后按 cmake glob 语义
@@ -1157,15 +1299,22 @@ def main() -> int:
             body = "\n".join(
                 ln for ln in logical_shell_lines(text)
                 if not ln.strip().startswith("#"))
-            # shell 行 brace expansion（R23/R24）：
-            # printf '%s\\n' KUN_STRICT_DEPS={ON,OFF} 与
-            # 名字切开 KUN_STRICT_{DEPS,X}=OFF /
-            # export KUN_STRICT_{DEPS=OFF,FOO=1} 运行时都
-            # 写 OFF，未展开文本/字面等号前置过滤查不到。
-            # 含标记片段的行先展开再同扫（YAML flow
-            # mapping 含空白不展开、不误报）；超上界
-            # fail-closed，无关大 brace 不进展开。
-            _exp_lines, _unscannable = brace_expanded_relevant(body)
+            # shell 行 brace 展开 + 词值归一（R23/R24/R25）：
+            # printf '%s\\n' KUN_STRICT_DEPS={ON,OFF}、
+            # 名字切开 KUN_STRICT_{DEPS,X}=OFF、名字切碎
+            # {K,FOO}UN_{S,FOO}TRICT_{D,FOO}EPS=OFF、
+            # 引号拼接 KUN_"STRICT"_DEPS=OFF、ANSI-C 编码
+            # $'KUN_STRICT_DEPS\\x3dOFF' / $'\\113UN_...=OFF'、
+            # 转义等号 KUN_STRICT_DEPS\\=OFF、值编码
+            # KUN_STRICT_DEPS=$'OFF' 运行时都写 OFF，
+            # 未展开/未归一文本查不到。展开触发不按标记
+            # 子串（切碎名字整段不进展开面是 R24 残口），
+            # 含 brace 行一律展开、全部行词值归一后同扫；
+            # YAML flow mapping 含空白不展开、不误报，
+            # 双引号内 \\x 不解码不误报；超上界只限
+            # 可能相关行 fail-closed，无关大 brace
+            # （echo {1..99999}）不误报。
+            _exp_lines, _unscannable = shell_expanded_lines(body)
             if _unscannable:
                 probs.append(
                     f"{label} strict env brace expansion "
@@ -2624,6 +2773,19 @@ def main() -> int:
             "-D{KUN_STRICT_DEPS=OFF,\\\nX=1}",
             "export KUN_ALLOW_{UNVERIFIED_DEPS,FOO}=ON",
             "export KUN_ALLOW_{CUSTOM_TOOLCHAIN,FOO}=ON",
+            # R25 双席：名字切到标记粒度以下（展开触发
+            # 按标记子串时整段不进展开面）、引号拼接、
+            # ANSI-C 编码的 opt-out/opt-in 独立行与
+            # configure 段内拼写。
+            "export {K,FOO}UN_{A,FOO}LLOW_{U,FOO}NVERIFIED_"
+            "{D,FOO}EPS=ON",
+            "export K{U,X}N_A{L,X}LOW_C{U,X}STOM_T{O,X}OLCHAIN=ON",
+            'export KUN_ALLOW_"UNVERIFIED"_DEPS=ON',
+            "export $'\\113UN_ALLOW_UNVERIFIED_DEPS=ON'",
+            'cmake -S . -B b -DKUN_STRICT_DEPS=ON '
+            '-DKUN_ALLOW_"UNVERIFIED"_DEPS=ON',
+            "cmake -S . -B b KUN_STRICT_DEPS=$'OFF' "
+            "-DKUN_STRICT_DEPS=ON",
             "cmake3 -S . -B b",
             "$CMAKE -S . -B b",
             "${CMAKE} -S . -B b",
@@ -2666,6 +2828,11 @@ def main() -> int:
             "(cmake -S . -B b -DKUN_STRICT_DEPS=ON)",
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON 2>&1",
             "echo {1..99999}",
+            # R25：无关大 brace for 循环、ANSI-C 引号内
+            # brace 字面（运行时不展开、非合法标识符）
+            # 不误报。
+            "for i in {1..99999}; do echo $i; done",
+            "export $'KUN_{STRICT,X}_DEPS=OFF'",
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
             "-DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake",
         ]
@@ -2692,7 +2859,21 @@ def main() -> int:
                 '>> "$GITHUB_ENV"\n',
                 'run: export KUN_STRICT_{DEPS,X}=OFF\n',
                 'run: printf "%s\\n" KUN_STRICT_DEPS={ON,\\\n'
-                'OFF} >> "$GITHUB_ENV"\n']:
+                'OFF} >> "$GITHUB_ENV"\n',
+                # R25 双席：名字切碎（标记子串触发整段
+                # 不进展开面）、引号拼接、ANSI-C/转义
+                # 编码的 env 拼写，运行时都真写 OFF。
+                'run: export {K,FOO}UN_{S,FOO}TRICT_{D,FOO}EPS'
+                '=OFF\n',
+                'run: printf "%s\\n" {K,FOO}UN_{S,FOO}TRICT_'
+                '{D,FOO}EPS=OFF >> "$GITHUB_ENV"\n',
+                'run: export K{U,X}N_S{T,X}RICT_D{E,X}PS=OFF\n',
+                'run: export KUN_"STRICT"_DEPS=OFF\n',
+                "run: export $'KUN_STRICT_DEPS\\x3dOFF'\n",
+                "run: export $'\\113UN_STRICT_DEPS=OFF'\n",
+                'run: export KUN_STRICT_DEPS\\=OFF\n',
+                "run: export KUN_STRICT_DEPS=$'OFF'\n",
+                'run: export KUN_{"STRICT",X}_DEPS=OFF\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
@@ -2707,7 +2888,15 @@ def main() -> int:
                 'env: {KUN_STRICT_DEPS: ON, OTHER: x}\n',
                 'run: echo {1..99999}\n',
                 'run: printf "%s\\n" KUN_STRICT_{DEPS=ON,FOO=1} '
-                '>> "$GITHUB_ENV"\n']:
+                '>> "$GITHUB_ENV"\n',
+                # R25：引号/ANSI-C 拼写值 ON、ANSI-C 引号
+                # 内 brace 字面、双引号内 \x 不解码、
+                # 无关大 brace for 循环不误报。
+                'run: export KUN_"STRICT"_DEPS=ON\n',
+                "run: export KUN_STRICT_DEPS=$'ON'\n",
+                "run: export $'KUN_{STRICT,X}_DEPS=OFF'\n",
+                'run: echo "KUN_STRICT_DEPS\\x3dOFF"\n',
+                'run: for i in {1..99999}; do echo $i; done\n']:
             if env_override_problems(good_env, "synth"):
                 problems.append(f"env scanner false-positive: {good_env!r}")
         for bad_preset in [
