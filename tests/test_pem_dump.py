@@ -85,7 +85,7 @@ class TestPemDumpSalvage(unittest.TestCase):
             bad = Path(tmp) / "bad.pem"
             good = Path(tmp) / "good.pem"
             bad.write_bytes(record(0) + record(1, corrupt=True))
-            good.write_bytes(record(0) + record(1))
+            good.write_bytes(record(1) + record(2))
             result = subprocess.run(
                 [sys.executable, str(PEM_DUMP), "--salvage", "--jsonl",
                  str(bad), str(good)],
@@ -102,6 +102,36 @@ class TestPemDumpSalvage(unittest.TestCase):
         result = self._run(record(0) + record(1), "--salvage")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(len(result.stdout.splitlines()), 2)
+
+    def test_cross_file_sequence_gap(self):
+        # R7: whole missing segment between files is a gap too.
+        with tempfile.TemporaryDirectory() as tmp:
+            a = Path(tmp) / "a.pem"
+            b = Path(tmp) / "b.pem"
+            a.write_bytes(record(0) + record(1))
+            b.write_bytes(record(7) + record(8))
+            strict = subprocess.run(
+                [sys.executable, str(PEM_DUMP), "--jsonl", str(a), str(b)],
+                capture_output=True, text=True)
+            self.assertEqual(strict.returncode, 0)
+            self.assertIn("sequence gap", strict.stderr)
+            salvage = subprocess.run(
+                [sys.executable, str(PEM_DUMP), "--salvage", "--jsonl",
+                 str(a), str(b)], capture_output=True, text=True)
+            self.assertEqual(salvage.returncode, 2)
+            self.assertEqual(len(salvage.stdout.splitlines()), 4)
+
+    def test_cross_file_sequence_continuous_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = Path(tmp) / "a.pem"
+            b = Path(tmp) / "b.pem"
+            a.write_bytes(record(0) + record(1))
+            b.write_bytes(record(2) + record(3))
+            result = subprocess.run(
+                [sys.executable, str(PEM_DUMP), "--salvage", "--jsonl",
+                 str(a), str(b)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn("sequence gap", result.stderr)
 
 
 if __name__ == "__main__":

@@ -328,6 +328,104 @@ int main(void) {
         rmdir(dir);
     }
 
+
+    /* R7 H2 ownership: a live peer's stale eager segment must not
+     * be unlinked by a same-base opener (flock), and retention must
+     * not delete a live peer's data segment either. */
+    {
+        char base4[160];
+        snprintf(base4, sizeof(base4), "%s_peer", base);
+        PemLog peer;
+        CHECK(pem_log_open(&peer, base4, 300, 100 * 1024 * 1024, 1,
+                           1024 * 1024) == 0);
+        char peer_path[sizeof(peer.current_path)];
+        snprintf(peer_path, sizeof(peer_path), "%s", peer.current_path);
+        struct timespec old_ts[2] = {{946684800, 0}, {946684800, 0}};
+        CHECK(utimensat(AT_FDCWD, peer_path, old_ts, 0) == 0);
+        CHECK(pem_log_open(&log, base4, 300, 100 * 1024 * 1024, 1,
+                           1024 * 1024) == 0);
+        CHECK(stat(peer_path, &st) == 0);       /* not unlinked */
+        CHECK(log.prune_skipped_locked >= 1);
+        /* Peer writes into its segment: evidence lands, rc=0. */
+        CHECK(pem_log_write(&peer, PEM_RECORD_SYSTEM, 0, 13000, 13000,
+                            "peer", values, false) == 0);
+        CHECK(utimensat(AT_FDCWD, peer_path, old_ts, 0) == 0);
+        /* Our first write triggers retention (max 1): peer's older
+         * data segment is locked, must survive. */
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 13001, 13001,
+                            "ours", values, false) == 0);
+        CHECK(stat(peer_path, &st) == 0 && st.st_size > 0);
+        CHECK(pem_log_close(&peer) == 0);
+        CHECK(pem_log_close(&log) == 0);
+        char pattern4[sizeof(base4) + 8];
+        snprintf(pattern4, sizeof(pattern4), "%s_*.pem", base4);
+        memset(&matches, 0, sizeof(matches));
+        if (glob(pattern4, 0, NULL, &matches) == 0) {
+            for (size_t i = 0; i < matches.gl_pathc; i++)
+                remove(matches.gl_pathv[i]);
+            globfree(&matches);
+        }
+    }
+
+    /* R7 H2 second layer: own segment unlinked under us. Empty
+     * eager segment recovers into a fresh segment rc=0; a data
+     * segment recovers too but close reports the loss. */
+    {
+        char base5[160];
+        snprintf(base5, sizeof(base5), "%s_unlinked", base);
+        CHECK(pem_log_open(&log, base5, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        CHECK(unlink(log.current_path) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 14000, 14000,
+                            "recovered", values, false) == 0);
+        CHECK(log.unlinked_recoveries == 1);
+        char rec_path[sizeof(log.current_path)];
+        snprintf(rec_path, sizeof(rec_path), "%s", log.current_path);
+        CHECK(stat(rec_path, &st) == 0 &&
+              st.st_size == (off_t)PEM_RECORD_SIZE);
+        CHECK(pem_log_close(&log) == 0);
+        remove(rec_path);
+
+        CHECK(pem_log_open(&log, base5, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 14001, 14001,
+                            "lost", values, false) == 0);
+        CHECK(unlink(log.current_path) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 14002, 14002,
+                            "after_loss", values, false) == 0);
+        CHECK(log.unlinked_recoveries == 1);
+        snprintf(rec_path, sizeof(rec_path), "%s", log.current_path);
+        CHECK(stat(rec_path, &st) == 0 &&
+              st.st_size == (off_t)PEM_RECORD_SIZE);
+        CHECK(pem_log_close(&log) != 0);  /* lost record not clean */
+        remove(rec_path);
+    }
+
+    /* R7 prune 分账: glob metacharacters in base_path still match
+     * own segments; a dangling symlink matching the pattern is a
+     * foreign object, not a prune failure poisoning close. */
+    {
+        char dir[160], base6[224], link_path[288];
+        snprintf(dir, sizeof(dir), "%s_d[3]", base);
+        CHECK(mkdir(dir, 0755) == 0);
+        snprintf(base6, sizeof(base6), "%s/pem", dir);
+        snprintf(link_path, sizeof(link_path),
+                 "%s/pem_20000101_000000_000.pem", dir);
+        CHECK(symlink("nonexistent_target", link_path) == 0);
+        CHECK(pem_log_open(&log, base6, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 15000, 15000,
+                            "meta", values, false) == 0);
+        char meta_path[sizeof(log.current_path)];
+        snprintf(meta_path, sizeof(meta_path), "%s", log.current_path);
+        CHECK(log.prune_failures == 0);
+        CHECK(pem_log_close(&log) == 0);
+        CHECK(stat(meta_path, &st) == 0 && st.st_size > 0);
+        remove(meta_path);
+        unlink(link_path);
+        rmdir(dir);
+    }
+
     puts("PEM log protocol PASS");
     return 0;
 }

@@ -41,6 +41,7 @@
 #include <string.h>
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #include <string.h>
@@ -345,13 +346,11 @@ static inline int tiny_mlp_load(TinyMLP* m, const char* path) {
  * 多隐层模型写入 v3 格式（w_out）。
  * 成功返回 0，失败返回 -1。
  */
-static inline int tiny_mlp_save(const TinyMLP* m, const char* path) {
-    if (!m || !path || !m->loaded) return -1;
-    /* 有限性门：NaN/Inf 权重拒绝落盘（learner 一条毒标签训成 NaN 模型
-     * 一路 save→OTA→inference，⑯ H4）。写错误同样报失败，不假成功。 */
+/* 写到已打开的流（⑯ R7）：原子保存 fdopen mkstemp 的 fd 直写，
+ * 不再 close 后按路径重开——临时名窗口内可被换成符号链接写穿。 */
+static inline int tiny_mlp_save_stream(const TinyMLP* m, FILE* f) {
+    if (!m || !f || !m->loaded) return -1;
     if (!tiny_mlp_weights_finite(m)) return -1;
-    FILE* f = fopen(path, "w");
-    if (!f) return -1;
 
     fprintf(f, "# flowengine-tinymlp v%d\n", m->hidden_count > 1 ? 3 : 1);
     fprintf(f, "in %d\n", m->in_dim);
@@ -420,14 +419,28 @@ static inline int tiny_mlp_save(const TinyMLP* m, const char* path) {
     for (int k = 0; k < m->out_dim; k++) fprintf(f, " %g", (double)m->b_out[k]);
     fprintf(f, "\n");
 
-    if (ferror(f)) { fclose(f); return -1; }
-    if (fclose(f) != 0) return -1;
+    if (ferror(f)) return -1;
+    if (fflush(f) != 0) return -1;
     return 0;
 }
 
+static inline int tiny_mlp_save(const TinyMLP* m, const char* path) {
+    if (!m || !path || !m->loaded) return -1;
+    /* 有限性门：NaN/Inf 权重拒绝落盘（learner 一条毒标签训成 NaN 模型
+     * 一路 save→OTA→inference，⑯ H4）。写错误同样报失败，不假成功。 */
+    if (!tiny_mlp_weights_finite(m)) return -1;
+    FILE* f = fopen(path, "w");
+    if (!f) return -1;
+    int rc = tiny_mlp_save_stream(m, f);
+    if (fclose(f) != 0) rc = -1;
+    return rc;
+}
+
 /**
- * 原子保存（⑯ R6 learner save_path 面）：同目录 mkstemp 临时文件
- * → tiny_mlp_save → fsync → rename → fsync 目录。直写 save_path
+ * 原子保存（⑯ R6 learner save_path 面，R7 fdopen 直写）：同目录
+ * mkstemp → fdopen 写流 → fsync → rename → fsync 目录。返回
+ * 0 成功；-1 未保存；-2 rename 已提交但目录 fsync 未证耐久。
+ * 直写 save_path
  * 跟随符号链接且原地截断，崩溃留半个模型；rename 替换符号链接
  * 本身不跟随目标，读者永远看到完整旧版或完整新版。
  * Windows 无 mkstemp/fsync 目录语义，退化为直写并明说（节点
@@ -457,27 +470,42 @@ static inline int tiny_mlp_save_atomic(const TinyMLP* m, const char* path) {
         return -1;
     int fd = mkstemp(tmp_path);
     if (fd < 0) return -1;
-    close(fd);
-    if (tiny_mlp_save(m, tmp_path) != 0) {
+    /* mkstemp 落 0600：异 uid 的 inference/OTA 读者会断（⑯ R7）。
+     * 对齐既有 save_path 的 mode，无既有文件用旧直写口径 0644。 */
+    {
+        struct stat st;
+        mode_t mode = (stat(path, &st) == 0 && S_ISREG(st.st_mode))
+                          ? (st.st_mode & 0777) : 0644;
+        if (fchmod(fd, mode) != 0) {
+            close(fd);
+            unlink(tmp_path);
+            return -1;
+        }
+    }
+    FILE* f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
         unlink(tmp_path);
         return -1;
     }
-    fd = open(tmp_path, O_RDONLY);
-    if (fd < 0 || fsync(fd) != 0) {
-        if (fd >= 0) close(fd);
+    int rc = tiny_mlp_save_stream(m, f);
+    if (rc == 0 && fsync(fileno(f)) != 0) rc = -1;
+    if (fclose(f) != 0) rc = -1;
+    if (rc != 0) {
         unlink(tmp_path);
         return -1;
     }
-    close(fd);
     if (rename(tmp_path, path) != 0) {
         unlink(tmp_path);
         return -1;
     }
+    /* rename 已提交：目录 fsync 失败是「已保存、耐久未证」，
+     * 返回 -2 与未保存分账（⑯ R7），调用方不得报假失败锁存。 */
     int dfd = open(dir, O_RDONLY);
-    if (dfd < 0) return -1;
-    int rc = fsync(dfd);
+    if (dfd < 0) return -2;
+    rc = fsync(dfd);
     close(dfd);
-    return rc == 0 ? 0 : -1;
+    return rc == 0 ? 0 : -2;
 #endif
 }
 

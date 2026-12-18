@@ -98,7 +98,9 @@ static struct {
     long align_rejected;
     long duplicate_skipped;
     long save_failures;
+    long save_durability_failures;  /* rename 已提交但目录 fsync 未证耐久（R7 分账） */
     int last_save_failed;  /* 最近一次保存结果，成功即清（health 口径） */
+    uint64_t init_wall_us;  /* health 宽限锚：必填源长期未到/恒 stale 判不健康 */
     uint32_t rng_state;
 
     /* 样本环形缓冲 */
@@ -145,21 +147,30 @@ static cJSON* learner_parse_json_bounded(const Message* msg) {
 static void on_fusion(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
-    /* fusion/localization now publishes cJSON */
-    cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;  /* 解析失败不置 has_*（旧实现照置，锁存假数据训练） */
-    cJSON* j;
-    int any = 0;
-    j = cJSON_GetObjectItemCaseSensitive(root, "v");
-    if (cJSON_IsNumber(j) && isfinite(j->valuedouble)) { g.ego_v = j->valuedouble; any = 1; }
-    j = cJSON_GetObjectItemCaseSensitive(root, "y");
-    if (cJSON_IsNumber(j) && isfinite(j->valuedouble)) { g.ego_y = j->valuedouble; any = 1; }
-    j = cJSON_GetObjectItemCaseSensitive(root, "heading");
-    if (cJSON_IsNumber(j) && isfinite(j->valuedouble)) { g.ego_heading = j->valuedouble; any = 1; }
-    j = cJSON_GetObjectItemCaseSensitive(root, "yaw_rate");
-    if (cJSON_IsNumber(j) && isfinite(j->valuedouble)) { g.ego_yaw_rate = j->valuedouble; any = 1; }
+    /* fusion/localization publishes cJSON. 四字段全必填全量程才采纳
+     * 整帧并写到达时刻（⑯ R7 H1 接线）：R6 只写了契约纯函数，
+     * on_fusion 仍是旧实现——任一字段置 has_fusion、fusion_rx_us
+     * 全仓零赋值，新鲜度门把每个样本恒判 stale、learner 永不训练
+     * 而 health 报 0。坏帧/部分帧不刷新到达时刻、不拼陈旧值。 */
+    cJSON* root = learner_parse_json_bounded(msg);
+    if (!root) return;
+    cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "v");
+    cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+    cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "heading");
+    cJSON* jr = cJSON_GetObjectItemCaseSensitive(root, "yaw_rate");
+    int ok = cJSON_IsNumber(jv) && cJSON_IsNumber(jy) &&
+             cJSON_IsNumber(jh) && cJSON_IsNumber(jr) &&
+             learner_fusion_valid(jv->valuedouble, jy->valuedouble,
+                                  jh->valuedouble, jr->valuedouble);
+    if (ok) {
+        g.ego_v = jv->valuedouble;
+        g.ego_y = jy->valuedouble;
+        g.ego_heading = jh->valuedouble;
+        g.ego_yaw_rate = jr->valuedouble;
+        g.fusion_rx_us = clock_now_monotonic_wall_us();
+        g.has_fusion = 1;
+    }
     cJSON_Delete(root);
-    if (any) g.has_fusion = 1;
 }
 
 static void on_planning(const Message* msg, void* user_data) {
@@ -213,6 +224,12 @@ static void on_obstacles(const Message* msg, void* user_data) {
             }
             fi++;
         }
+        if (n > 0 && fi == 0) {
+            /* 全坏帧不刷新到达时刻、不清旧特征（⑯ R7）：旧实现
+             * 前两条全坏仍续命 obstacles_rx_us 并清零，坏帧同时
+             * 续命+抹证据。旧特征由 build_features 陈旧清零。 */
+            return;
+        }
         if (fi == 0) {
             g.front0_x = 0; g.front0_y = 0; g.front0_vx = 0;
             g.front0_type = 0; g.front0_confidence = 0;
@@ -242,18 +259,17 @@ static void on_control_cmd(const Message* msg, void* user_data) {
     }
     cJSON* root = learner_parse_json_bounded(msg);
     if (!root) return;  /* 解析失败不置 has_control */
-    /* JSON 形态须真带合法 brake 或 mode 才算到场（⑯ R6）：旧实现
-     * 任意 JSON 都置 has_control 并刷新锁存。 */
+    /* JSON 形态须真带合法 brake 才算到场（⑯ R7 收紧 R6）：任意
+     * mode 字符串（如 "foo"）曾单独置 has_control、清 emergency
+     * 并刷新锁存。mode 只在 brake 合法时作 emergency 辅助判定。 */
     cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "brake");
     int any = 0;
     if (cJSON_IsNumber(j) && learner_control_valid(j->valuedouble)) {
         g.ctrl_brake = j->valuedouble;
         any = 1;
-    }
-    j = cJSON_GetObjectItemCaseSensitive(root, "mode");
-    if (cJSON_IsString(j) && j->valuestring) {
-        g.ctrl_emergency_stop = (strstr(j->valuestring, "AEB") || strstr(j->valuestring, "BRAKE")) ? 1 : 0;
-        any = 1;
+        j = cJSON_GetObjectItemCaseSensitive(root, "mode");
+        if (cJSON_IsString(j) && j->valuestring)
+            g.ctrl_emergency_stop = (strstr(j->valuestring, "AEB") || strstr(j->valuestring, "BRAKE")) ? 1 : 0;
     }
     cJSON_Delete(root);
     if (any) {
@@ -318,9 +334,10 @@ static void push_sample(void) {
         g.align_rejected++;
         return;
     }
-    /* 去重：两必填源都没新帧就不复制样本（20 Hz 采样对低频源
-     * 原先把同一帧灌满环形缓冲，mini-batch 全是同一帧）。 */
-    if (g.fusion_rx_us == g.last_sample_fusion_us &&
+    /* 去重：两必填源都须有新帧才成样本（⑯ R7 收紧 R6）：只要求
+     * 任一新帧时 fusion 20Hz + planning 1Hz 会把同一标签复制
+     * 约 20 份进缓冲。每样本一份新特征配一份新标签。 */
+    if (g.fusion_rx_us == g.last_sample_fusion_us ||
         g.planning_rx_us == g.last_sample_planning_us) {
         g.duplicate_skipped++;
         return;
@@ -508,11 +525,17 @@ static int learner_execute(TaskBase* task) {
             pthread_mutex_lock(&g.model_mutex);
             int ret = learner_save_atomic_locked();
             pthread_mutex_unlock(&g.model_mutex);
-            g.last_save_failed = ret != 0;
+            g.last_save_failed = ret == -1;
             if (ret == 0)
                 LOG_INFO("learner", "step=%d loss=%.4f → saved %s",
                          g.train_step, g.running_loss, g.save_path);
-            else {
+            else if (ret == -2) {
+                /* rename 已提交、目录 fsync 未证耐久：模型已换，
+                 * 与未保存分账（⑯ R7），不锁存 health 假失败。 */
+                g.save_durability_failures++;
+                LOG_WARN("learner", "step=%d saved but dir fsync unproven: %s",
+                         g.train_step, g.save_path);
+            } else {
                 g.save_failures++;
                 LOG_WARN("learner", "step=%d save failed: %s",
                          g.train_step, g.save_path);
@@ -543,6 +566,19 @@ static int learner_execute(TaskBase* task) {
                                     (double)g.duplicate_skipped);
             cJSON_AddNumberToObject(s_root, "save_failures",
                                     (double)g.save_failures);
+            cJSON_AddNumberToObject(s_root, "save_durability_failures",
+                                    (double)g.save_durability_failures);
+            /* 在学 vs 恒 stale 可区分（⑯ R7 H1）：必填源新鲜度
+             * 与样本缓冲同报，health 同口径。 */
+            {
+                uint64_t now_us = clock_now_monotonic_wall_us();
+                cJSON_AddNumberToObject(s_root, "fusion_fresh",
+                    learner_fresh(now_us, g.fusion_rx_us,
+                                  LEARNER_MAX_INPUT_AGE_US) ? 1 : 0);
+                cJSON_AddNumberToObject(s_root, "planning_fresh",
+                    learner_fresh(now_us, g.planning_rx_us,
+                                  LEARNER_MAX_INPUT_AGE_US) ? 1 : 0);
+            }
             cJSON_AddStringToObject(s_root, "save_path", g.save_path);
             char* s = cJSON_PrintUnformatted(s_root);
             if (s && g.transport)
@@ -640,7 +676,18 @@ static int learner_init(MessageBus* bus, Transport* transport,
                 LOG_ERROR("learner", "unknown params key: %s",
                           item->string ? item->string : "(null)");
                 bad = 1;
+                break;
             }
+            /* 重复键拒绝（⑯ R7）：cJSON 取首值、后值静默丢弃，
+             * 与 ⑤ 参数契约同族。 */
+            for (cJSON* prev = p->child; prev != item; prev = prev->next)
+                if (prev->string && item->string &&
+                    strcmp(prev->string, item->string) == 0) {
+                    LOG_ERROR("learner", "duplicate params key: %s",
+                              item->string);
+                    bad = 1;
+                    break;
+                }
         }
         cJSON* j;
         j = cJSON_GetObjectItemCaseSensitive(p, "train_hz");
@@ -652,13 +699,19 @@ static int learner_init(MessageBus* bus, Transport* transport,
                    learner_in_range(j->valuedouble, 1e-6, 0.1))) bad = 1;
         else if (j) g.cfg_lr = (float)j->valuedouble;
         j = cJSON_GetObjectItemCaseSensitive(p, "batch_size");
-        if (j && !(cJSON_IsNumber(j) && j->valuedouble == (double)(int)j->valuedouble &&
-                   learner_in_range(j->valuedouble, 1, 4096))) bad = 1;
-        else if (j) g.cfg_batch_size = j->valueint;
+        /* 量程先行再判整数（⑯ R7）：1e30 先 (int) 强转是
+         * float-cast-overflow UB，量程内才安全强转。 */
+        if (j && !(cJSON_IsNumber(j) &&
+                   learner_in_range(j->valuedouble, 1, 4096) &&
+                   j->valuedouble == (double)(int)j->valuedouble)) bad = 1;
+        else if (j) g.cfg_batch_size = (int)j->valuedouble;
         j = cJSON_GetObjectItemCaseSensitive(p, "buffer_size");
-        if (j && !(cJSON_IsNumber(j) && j->valuedouble == (double)(int)j->valuedouble &&
-                   learner_in_range(j->valuedouble, 16, 4096))) bad = 1;
-        else if (j) g.buf_size = j->valueint;
+        /* 量程先行再判整数（⑯ R7）：1e30 先 (int) 强转是
+         * float-cast-overflow UB，量程内才安全强转。 */
+        if (j && !(cJSON_IsNumber(j) &&
+                   learner_in_range(j->valuedouble, 16, 4096) &&
+                   j->valuedouble == (double)(int)j->valuedouble)) bad = 1;
+        else if (j) g.buf_size = (int)j->valuedouble;
         j = cJSON_GetObjectItemCaseSensitive(p, "full_finetune");
         if (j && cJSON_IsBool(j)) g.cfg_full_finetune = cJSON_IsTrue(j) ? 1 : 0;
         else if (j && cJSON_IsNumber(j) &&
@@ -666,9 +719,12 @@ static int learner_init(MessageBus* bus, Transport* transport,
             g.cfg_full_finetune = (int)j->valuedouble;
         else if (j) bad = 1;
         j = cJSON_GetObjectItemCaseSensitive(p, "save_interval");
-        if (j && !(cJSON_IsNumber(j) && j->valuedouble == (double)(int)j->valuedouble &&
-                   learner_in_range(j->valuedouble, 0, 100000))) bad = 1;
-        else if (j) g.cfg_save_interval = j->valueint;
+        /* 量程先行再判整数（⑯ R7）：1e30 先 (int) 强转是
+         * float-cast-overflow UB，量程内才安全强转。 */
+        if (j && !(cJSON_IsNumber(j) &&
+                   learner_in_range(j->valuedouble, 0, 100000) &&
+                   j->valuedouble == (double)(int)j->valuedouble)) bad = 1;
+        else if (j) g.cfg_save_interval = (int)j->valuedouble;
         j = cJSON_GetObjectItemCaseSensitive(p, "model_path");
         if (j && !(cJSON_IsString(j) && j->valuestring && j->valuestring[0] &&
                    strlen(j->valuestring) < sizeof(g.model_path))) bad = 1;
@@ -695,6 +751,7 @@ static int learner_init(MessageBus* bus, Transport* transport,
                   g.save_path);
         return -1;
     }
+    g.init_wall_us = clock_now_monotonic_wall_us();
     g.rng_state = (uint32_t)(clock_now_monotonic_wall_us() ^
                              ((uint64_t)getpid() << 16)) | 1u;
 
@@ -781,6 +838,9 @@ static void learner_cleanup(void) {
         pthread_mutex_unlock(&g.model_mutex);
         if (ret == 0)
             LOG_INFO("learner", "final save → %s (step=%d)", g.save_path, g.train_step);
+        else if (ret == -2)
+            LOG_WARN("learner", "final save committed, dir fsync unproven: %s (step=%d)",
+                     g.save_path, g.train_step);
         else
             LOG_ERROR("learner", "final save failed: %s (step=%d)",
                       g.save_path, g.train_step);
@@ -794,9 +854,19 @@ static void learner_cleanup(void) {
 
 static int learner_health(void) {
     /* 与其它节点同口径 0/-1（旧返回 1）；模型未加载或保存
-     * 失败锁存都报不健康，不假装在学。 */
+     * 失败锁存都报不健康，不假装在学。必填源在启动宽限
+     * （10s）后仍未到或已恒 stale 同样不健康（⑯ R7 H1：
+     * fusion 未接线时样本恒 stale 而 health 报 0 的形态）。 */
     if (!g.model.loaded) return -1;
     if (g.last_save_failed) return -1;
+    uint64_t now_us = clock_now_monotonic_wall_us();
+    if (g.init_wall_us != 0 && now_us >= g.init_wall_us &&
+        now_us - g.init_wall_us > 10000000ULL &&
+        (!learner_fresh(now_us, g.fusion_rx_us,
+                        LEARNER_MAX_INPUT_AGE_US) ||
+         !learner_fresh(now_us, g.planning_rx_us,
+                        LEARNER_MAX_INPUT_AGE_US)))
+        return -1;
     return 0;
 }
 

@@ -62,7 +62,8 @@ def u64(raw: bytes, field: str) -> int:
     return int.from_bytes(raw[OFFSETS[field]:OFFSETS[field] + SIZES[field]], "little")
 
 
-def records(path: Path, salvage: bool = False, problems: list | None = None):
+def records(path: Path, salvage: bool = False, problems: list | None = None,
+            state: dict | None = None):
     """Yield decoded records.
 
     Exit-code contract (⑯ R6 salvage 口径, pinned):
@@ -80,12 +81,16 @@ def records(path: Path, salvage: bool = False, problems: list | None = None):
          emitted, because their framing cannot be trusted.
     An empty file (eager segment, no records yet) is clean: rc 0.
     Multiple files: salvage stops only the bad file and continues
-    with the next; strict aborts at the first bad record.
+    with the next; strict aborts at the first bad record. Sequence
+    continuity is checked across files too (⑯ R7): segments of one
+    stream passed in order must continue the sequence — a whole
+    missing segment is exactly the gap shape per-file checks missed.
+    Pass the same `state` dict across files to carry it.
 
     Problems are appended as (kind, message) tuples; kind is one of
     "truncated" / "corrupt" / "gap" so the exit code never depends
     on substring matching of the message text."""
-    expected_sequence = None
+    expected_sequence = state.get("expected_sequence") if state else None
     with path.open("rb") as stream:
         offset = 0
         while raw := stream.read(RECORD_SIZE):
@@ -131,6 +136,8 @@ def records(path: Path, salvage: bool = False, problems: list | None = None):
                          f"sequence gap at offset {offset}: "
                          f"expected {expected_sequence}, got {sequence}"))
             expected_sequence = (sequence + 1) & 0xFFFFFFFF
+            if state is not None:
+                state["expected_sequence"] = expected_sequence
             label = name.split(b"\0", 1)[0].decode("utf-8", errors="replace")
             if kind == 1:
                 fields = dict(zip(("cpu_pct", "mem_pct", "rss_kb", "load1", "threads"), values))
@@ -182,11 +189,12 @@ def main():
     parser.add_argument("--until-us", type=int, help="maximum realtime timestamp in us")
     args = parser.parse_args()
     problems: list[str] = []
+    state: dict = {}
     try:
         for path in args.files:
             file_problems: list[str] = []
             for record in records(path, salvage=args.salvage,
-                                  problems=file_problems):
+                                  problems=file_problems, state=state):
                 if args.type and record["type"] != args.type:
                     continue
                 if args.name and args.name not in record["name"]:

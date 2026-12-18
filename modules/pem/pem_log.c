@@ -15,6 +15,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #define PEM_FSYNC fsync
@@ -115,16 +116,72 @@ static int compare_segments(const void* lhs, const void* rhs) {
 }
 
 /* Empty segments younger than this may be another process's eager
- * segment that has not taken its first record yet; deleting one
- * would send that writer's records into an unlinked inode. Only
- * stale empties (restart-loop residue) are cleaned up. */
+ * segment that has not taken its first record yet. Age alone is not
+ * ownership (⑯ R7 H2): a live peer idle >60s had its eager segment
+ * unlinked by a same-base opener and then wrote/closed rc=0 into an
+ * unlinked inode — evidence silently gone. Ownership is now the
+ * flock the writer holds on its segment for its whole life (taken
+ * in open_segment); prune only unlinks a segment it can lock
+ * itself, i.e. one no live writer owns. The 60s threshold remains
+ * as the residue-cleanup gate for unlocked empties. */
 #define PEM_EMPTY_SEGMENT_STALE_SEC 60
+
+/* Unlink `path` only if no live writer holds its flock. The lock is
+ * held across the inode re-check + unlink so a peer cannot slip in
+ * between. Returns 1 deleted, 0 skipped (locked by a live peer, or
+ * vanished/replaced under us), -1 on a real failure. When
+ * require_stale_empty is set, the segment must still be empty and
+ * stale under the lock. */
+static int unlink_segment_if_unlocked(const char* path,
+                                      bool require_stale_empty,
+                                      time_t now) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int saved = errno;
+        close(fd);
+        return saved == EWOULDBLOCK ? 0 : -1;
+    }
+    struct stat fst, pst;
+    int rc = -1;
+    if (fstat(fd, &fst) != 0) goto done;
+    if (lstat(path, &pst) != 0) {
+        rc = errno == ENOENT ? 0 : -1;
+        goto done;
+    }
+    if (fst.st_ino != pst.st_ino || fst.st_dev != pst.st_dev) {
+        rc = 0;  /* path was replaced; the new file is not ours to judge */
+        goto done;
+    }
+    if (require_stale_empty &&
+        (fst.st_size != 0 ||
+         now - fst.st_mtime < PEM_EMPTY_SEGMENT_STALE_SEC)) {
+        rc = 0;
+        goto done;
+    }
+    rc = unlink(path) == 0 ? 1 : (errno == ENOENT ? 0 : -1);
+done:
+    close(fd);  /* releases the flock */
+    return rc;
+}
 
 static void prune_segments(PemLog* log, bool enforce_retention) {
     if (log->max_segments == 0 && log->max_total_bytes == 0 && enforce_retention) return;
-    char pattern[sizeof(log->base_path) + 8];
-    if (snprintf(pattern, sizeof(pattern), "%s_*.pem", log->base_path) >=
-        (int)sizeof(pattern)) {
+    /* Escape glob metacharacters in base_path (⑯ R7): a base like
+     * "d[3]/pem" matched nothing, retention silently never ran and
+     * every close reported prune failure. */
+    char pattern[sizeof(log->base_path) * 2 + 8];
+    size_t plen = 0;
+    for (const char* c = log->base_path; *c; c++) {
+        if (strchr("\\*?[", *c)) {
+            if (plen + 2 >= sizeof(pattern)) { log->prune_failures++; return; }
+            pattern[plen++] = '\\';
+        }
+        if (plen + 1 >= sizeof(pattern)) { log->prune_failures++; return; }
+        pattern[plen++] = *c;
+    }
+    if (snprintf(pattern + plen, sizeof(pattern) - plen, "_*.pem") >=
+        (int)(sizeof(pattern) - plen)) {
         log->prune_failures++;
         return;
     }
@@ -151,13 +208,18 @@ static void prune_segments(PemLog* log, bool enforce_retention) {
     uint64_t total = 0;
     for (size_t i = 0; i < matches.gl_pathc; i++) {
         struct stat st;
-        if (stat(matches.gl_pathv[i], &st) != 0 || !S_ISREG(st.st_mode)) {
-            /* A segment we cannot stat may be data we cannot account
-             * for; count it as a prune failure instead of silently
-             * pretending retention covers it. Symlinks are skipped
-             * by the S_ISREG check on the target; a dangling link
-             * lands here too and is reported, not followed. */
-            log->prune_failures++;
+        if (lstat(matches.gl_pathv[i], &st) != 0) {
+            /* Vanished under us is a race, not a failure; anything
+             * else means retention state is unknown (⑯ R7 分账). */
+            if (errno != ENOENT) log->prune_failures++;
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            /* Symlink/foreign object matching the pattern is not a
+             * segment we wrote: never follow, never delete, and do
+             * not poison close for it (⑯ R7: a dangling symlink
+             * used to latch prune_failures and fail every close
+             * while the evidence was intact). */
             continue;
         }
         bool is_current = strcmp(matches.gl_pathv[i], log->current_path) == 0;
@@ -166,8 +228,12 @@ static void prune_segments(PemLog* log, bool enforce_retention) {
              * toward retention (⑯ R6 eager prune). Clean up stale
              * ones; fresh ones may be a peer's eager segment. */
             if (now - st.st_mtime >= PEM_EMPTY_SEGMENT_STALE_SEC) {
-                if (unlink(matches.gl_pathv[i]) == 0)
+                int rc = unlink_segment_if_unlocked(matches.gl_pathv[i],
+                                                    true, now);
+                if (rc > 0)
                     log->pruned_empty_segments++;
+                else if (rc == 0)
+                    log->prune_skipped_locked++;  /* live peer's eager segment */
                 else
                     log->prune_failures++;
             }
@@ -205,7 +271,17 @@ static void prune_segments(PemLog* log, bool enforce_retention) {
         bool too_large = log->max_total_bytes > 0 && total > quota_before_write;
         if (!too_many && !too_large) break;
         if (strcmp(segments[i].path, log->current_path) == 0) continue;
-        if (unlink(segments[i].path) != 0) {
+        int rc = unlink_segment_if_unlocked(segments[i].path, false, now);
+        if (rc == 0) {
+            /* Oldest segment is held by a live peer writer: never
+             * unlink under it (its records would land in an
+             * unlinked inode). Oldest-first order also forbids
+             * deleting newer evidence instead; retention resumes
+             * once the peer closes. Counted, not a failure. */
+            log->prune_skipped_locked++;
+            break;
+        }
+        if (rc < 0) {
             /* Oldest-first order is the retention contract: if the
              * oldest cannot be removed, stop instead of deleting
              * newer evidence to make the numbers fit, and latch
@@ -253,6 +329,18 @@ static int open_segment(PemLog* log, uint64_t now_us, bool eager_initial) {
         if (errno != EEXIST) return -1;
     }
     if (fd < 0) return -1;
+#if !defined(_WIN32)
+    /* Ownership lock for the segment's whole life (⑯ R7 H2): prune
+     * in any same-base process must prove no live writer owns a
+     * segment before unlinking it. The name was O_EXCL-created by
+     * us, so contention means someone else grabbed it first — fail
+     * rather than share a segment. fclose releases the lock. */
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        unlink(log->current_path);
+        return -1;
+    }
+#endif
 #if defined(_WIN32)
     log->file = _fdopen(fd, "wb");
 #else
@@ -296,7 +384,41 @@ static int fail_stream(PemLog* log) {
     return -1;
 }
 
+#if !defined(_WIN32)
+/* The segment path must still name the inode we hold open. If a
+ * same-base peer (or an operator) unlinked/replaced it, writing on
+ * would land records in an unlinked inode and report success —
+ * silent evidence loss (⑯ R7 H2 second layer; the flock is the
+ * first). Returns true when path and fd agree. */
+static bool segment_path_intact(PemLog* log) {
+    struct stat fst, pst;
+    if (fstat(PEM_FILENO(log->file), &fst) != 0) return false;
+    if (stat(log->current_path, &pst) != 0) return false;
+    return fst.st_ino == pst.st_ino && fst.st_dev == pst.st_dev;
+}
+#endif
+
 static int rotate_if_needed(PemLog* log, uint64_t now_us) {
+#if !defined(_WIN32)
+    if (log->file && !segment_path_intact(log)) {
+        /* Recover into a fresh segment so future evidence lands.
+         * Records already in the unlinked segment are lost from
+         * the evidence directory: latch stream_failed so close
+         * reports -1 instead of clean. An empty eager segment
+         * loses nothing and recovers silently-but-counted. */
+        bool lost = log->bytes_written > 0;
+        fclose(log->file);
+        log->file = NULL;
+        log->pending_records = 0;
+        if (lost) log->stream_failed = true;
+        log->unlinked_recoveries++;
+        if (open_segment(log, now_us, false) != 0) {
+            log->stream_failed = true;
+            return -1;
+        }
+        return 0;
+    }
+#endif
     if (!log->file) {
         if (open_segment(log, now_us, false) != 0) {
             log->stream_failed = true;
@@ -312,7 +434,11 @@ static int rotate_if_needed(PemLog* log, uint64_t now_us) {
         log->last_flush_us = now_us;
         return 0;
     }
-    bool by_time = log->rotate_us > 0 && now_us - log->opened_us >= log->rotate_us;
+    /* Caller clock going backwards (sim reset, two producers with
+     * skewed clocks) must not underflow into an instant rotation
+     * (⑯ R7, ASAN concurrent-writer probe: 63+1 split). */
+    bool by_time = log->rotate_us > 0 && now_us >= log->opened_us &&
+                   now_us - log->opened_us >= log->rotate_us;
     bool by_size = log->rotate_bytes > 0 && log->bytes_written >= log->rotate_bytes;
     if (!by_time && !by_size) return 0;
     if (fflush(log->file) != 0 || PEM_FSYNC(PEM_FILENO(log->file)) != 0)
@@ -404,7 +530,8 @@ int pem_log_write(PemLog* log, uint16_t type, uint16_t flags,
     log->pending_records++;
     if (critical || first_record_in_segment ||
         log->pending_records >= PEM_BATCH_RECORDS ||
-        monotonic_us - log->last_flush_us >= PEM_FLUSH_INTERVAL_US) {
+        (monotonic_us >= log->last_flush_us &&
+         monotonic_us - log->last_flush_us >= PEM_FLUSH_INTERVAL_US)) {
         if (fflush(log->file) != 0) goto failed;
         log->pending_records = 0;
         log->last_flush_us = monotonic_us;
@@ -434,6 +561,13 @@ int pem_log_close(PemLog* log) {
     int rc = 0;
     pem_mutex_lock(log);
     if (log->file) {
+#if !defined(_WIN32)
+        /* Data segment unlinked/replaced since the last write:
+         * the evidence is not in the directory, close must not
+         * report clean (⑯ R7 H2). Empty eager segment: nothing
+         * was lost. */
+        if (log->bytes_written > 0 && !segment_path_intact(log)) rc = -1;
+#endif
         /* Errors are reported, not swallowed (⑯ R5): a failed final
          * flush/fsync/close means tail records may not be durable. */
         if (fflush(log->file) != 0) rc = -1;

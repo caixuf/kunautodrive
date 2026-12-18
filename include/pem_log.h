@@ -77,6 +77,13 @@ typedef struct {
     uint64_t pruned_segments;
     uint64_t pruned_empty_segments;
     uint64_t prune_failures;
+    /* Segments prune skipped because a live peer writer holds the
+     * segment flock (⑯ R7 ownership), and times this writer found
+     * its own segment unlinked/replaced and recovered into a fresh
+     * one. Neither is a failure by itself; lost records latch
+     * stream_failed instead. */
+    uint64_t prune_skipped_locked;
+    uint64_t unlinked_recoveries;
     bool stream_failed;
     PemLogMutex mutex;
     bool mutex_initialized;
@@ -94,7 +101,14 @@ extern "C" {
  * not eat recorded history one segment per restart before any new
  * record lands. Retention is enforced once the segment carries data
  * (first write / rotation); stale empty segments older than 60s are
- * cleaned up then. */
+ * cleaned up then. Segment ownership is an flock held by the writer
+ * for the segment's whole life (⑯ R7): prune never unlinks a
+ * segment a live peer owns, whatever its age, and a writer whose
+ * segment was unlinked/replaced under it recovers into a fresh
+ * segment (latching stream_failed if records were lost) instead of
+ * writing into an unlinked inode and reporting success. Windows
+ * has neither flock nor inode checks yet — same-base multi-writer
+ * there is unprotected and must not be configured. */
 int pem_log_open(PemLog* log, const char* path, uint64_t rotate_sec,
                  uint64_t rotate_bytes, uint32_t max_segments,
                  uint64_t max_total_bytes);
