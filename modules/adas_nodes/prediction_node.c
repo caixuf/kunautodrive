@@ -23,6 +23,7 @@
 
 #include "node_plugin.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include "clock_service.h"
 #include "content_range_gate.h" /* 量程单源（⑫ R4） */
 #include <cjson/cJSON.h>
@@ -1028,44 +1029,27 @@ static int prediction_init(MessageBus* bus, Transport* transport,
 
     g.rate_hz = PRED_DEFAULT_HZ;
 
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
-        if (!p || !cJSON_IsObject(p)) {
-            LOG_WARN("prediction", "params_json parse failed / not an object");
-            cJSON_Delete(p);
+    /* params 契约（⑫ R7/R8）：只认 rate_hz 一键，表驱动校验单源
+     * （params_contract.h）——未知/重复/类型错/量程外/垃圾 JSON/
+     * 尾随垃圾（{"rate_hz":10}XYZ 旧 cJSON_Parse 接受后半截
+     * 静默丢弃）一律 init 失败。pipeline 配置核过只传 rate_hz。 */
+    {
+        static const ParamSpec kSpecs[] = {
+            {"rate_hz", PARAM_DOUBLE, 0.1, 200.0, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("prediction", params_json, kSpecs, 1,
+                                  &root) != 0)
             return -1;
+        if (root) {
+            cJSON* j = cJSON_GetObjectItem(root, "rate_hz");
+            if (j) g.rate_hz = (float)j->valuedouble;
+            cJSON_Delete(root);
         }
-        /* 参数契约覆盖全部入口（⑫ R7）：本节点只认 rate_hz 一键，
-         * 未知键/重复键与 PF 同口径拒绝点名——拼错 rate_hzz 静默
-         * 走默认、重复键后一个静默无效，与类型不符同族。pipeline
-         * 配置核过只传 rate_hz（config/pipeline*.json）。 */
-        int seen_rate_hz = 0;
-        for (cJSON* k = p->child; k; k = k->next) {
-            if (!k->string || strcmp(k->string, "rate_hz") != 0) {
-                LOG_WARN("prediction", "unknown param '%s'",
-                         k->string ? k->string : "?");
-                cJSON_Delete(p);
-                return -1;
-            }
-            if (seen_rate_hz) {
-                LOG_WARN("prediction", "duplicate param 'rate_hz'");
-                cJSON_Delete(p);
-                return -1;
-            }
-            seen_rate_hz = 1;
-            /* 类型不符静默走默认与拼错键同族（⑫ R6） */
-            if (!cJSON_IsNumber(k) || !isfinite(k->valuedouble)) {
-                LOG_WARN("prediction", "rate_hz has wrong type/value");
-                cJSON_Delete(p);
-                return -1;
-            }
-            g.rate_hz = (float)k->valuedouble;
-        }
-        cJSON_Delete(p);
     }
 
-    /* 下限 0.1Hz：rate 任意小正数时 period_us=1e6/rate 超 long
-     * 范围是 UB（⑫ R6，旧门只查 >0）。 */
+    /* 量程已由 params 契约表校验 [0.1,200]（下限防 period_us
+     * 超 long 范围 UB，⑫ R6）；此处保留作纵深。 */
     if (!(g.rate_hz >= 0.1f) || g.rate_hz > 200.0f) {
         LOG_WARN("prediction", "invalid rate_hz %.3f", (double)g.rate_hz);
         return -1;

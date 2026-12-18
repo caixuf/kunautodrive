@@ -64,6 +64,7 @@
 #include "transport.h"
 #include "discovery.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include <cjson/cJSON.h>
 #include "clock_service.h"
 #include "serial_port.h"
@@ -266,29 +267,33 @@ static int imu_driver_init(MessageBus* bus, Transport* transport,
     g.dry_run    = 0;
     g.gravity    = 9.80665;
 
-    /* cJSON 参数解析（替代手写 parse_*，CLAUDE.md 规范唯一合法入口） */
-    if (params_json) {
-        cJSON* root = cJSON_Parse(params_json);
+    /* params 契约（⑫ R8）：表驱动校验，未知/重复/类型错/bool 域外/
+     * 波特率集外（旧实现静默降级 9600）/sample_hz、gravity 量程外/
+     * 超长串口路径/垃圾 JSON/尾随垃圾一律 init 失败，与 PF 同口径。 */
+    {
+        static const ParamSpec kSpecs[] = {
+            {"serial_port", PARAM_STRING, 0, 0, 0, 0,
+             sizeof(g.serial_port), NULL},
+            {"baud_rate", PARAM_BAUD, 0, 0, 0, 0, 0, NULL},
+            {"enable", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"sample_hz", PARAM_INT, 1, 1000, 0, 0, 0, NULL},
+            {"dry_run", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"gravity", PARAM_DOUBLE, 1.0, 25.0, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("imu_driver", params_json, kSpecs,
+                                  (int)(sizeof(kSpecs) / sizeof(kSpecs[0])),
+                                  &root) != 0)
+            return -1;
         if (root) {
             cJSON* j;
-            snprintf(g.serial_port, sizeof(g.serial_port), "%s", "/dev/ttyUSB2");
-            if ((j = cJSON_GetObjectItem(root, "serial_port")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "serial_port")))
                 snprintf(g.serial_port, sizeof(g.serial_port), "%s", j->valuestring);
-            g.baud_rate  = 115200;
-            if ((j = cJSON_GetObjectItem(root, "baud_rate")) && cJSON_IsNumber(j))
-                g.baud_rate = j->valueint;
-            g.enabled    = 1;
-            if ((j = cJSON_GetObjectItem(root, "enable")) && cJSON_IsNumber(j))
-                g.enabled = j->valueint;
-            g.sample_hz  = 100;
-            if ((j = cJSON_GetObjectItem(root, "sample_hz")) && cJSON_IsNumber(j))
-                g.sample_hz = j->valueint;
-            g.dry_run    = 0;
-            if ((j = cJSON_GetObjectItem(root, "dry_run")) && cJSON_IsNumber(j))
-                g.dry_run = j->valueint;
-            g.gravity    = 9.80665;
-            if ((j = cJSON_GetObjectItem(root, "gravity")) && cJSON_IsNumber(j))
-                g.gravity = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "baud_rate"))) g.baud_rate = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "enable"))) g.enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "sample_hz"))) g.sample_hz = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "dry_run"))) g.dry_run = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "gravity"))) g.gravity = j->valuedouble;
             cJSON_Delete(root);
         }
     }

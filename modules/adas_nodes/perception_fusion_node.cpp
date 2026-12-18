@@ -42,6 +42,7 @@
 #undef LOG_ERROR
 #undef LOG_FATAL
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include "hungarian_tracker.h"
 #include "fusion_lane_hint.h"
 #include "content_range_gate.h" /* 量程单源（⑫ R4/R5） */   /* D2-07: lane_match hint 纯算法（cache + compute_hint + apply_hint）*/
@@ -677,68 +678,6 @@ static const char* s_outputs[] = { "perception/obstacles", nullptr };
 extern NodePlugin s_plugin;  /* 前向声明：定义在文件末尾，供 init/start 引用 */
 
 
-/* 参数类型门（⑫ R6）：已知键出现必须类型正确，类型不符静默走默认
- * 与拼错键同族（max_age_ms:"5000" 以为改了实际没改）。整数键须
- * 整数值（10.5 截断、1e20 转 int 都是静默改义），topic 键须非空
- * 且不超缓冲（snprintf 截断会把配置的身份换成另一个 topic），
- * "*" 是订阅通配身份、不是具体 topic。重复键同样拒绝（取值只认
- * 首个、后一个静默无效）。bool 键（enable/tracking_enabled/
- * far_enabled）只许 0/1：类型对不等于域合法，2/-1 按真值静默
- * 改义与量程门同族（⑫ R7）。 */
-static int pf_params_type_ok(cJSON* root) {
-    enum { PF_STRING, PF_DOUBLE, PF_INT, PF_BOOL };
-    static const struct { const char* name; int kind; } spec[] = {
-        {"input_a_topic", PF_STRING}, {"input_b_topic", PF_STRING},
-        {"output_topic", PF_STRING},
-        {"merge_dist", PF_DOUBLE}, {"publish_hz", PF_INT},
-        {"max_age_ms", PF_INT}, {"enable", PF_BOOL},
-        {"track_assoc_dist", PF_DOUBLE}, {"track_max_missed", PF_INT},
-        {"track_ema_alpha", PF_DOUBLE}, {"tracking_enabled", PF_BOOL},
-        {"far_enabled", PF_BOOL}, {"far_persist_frames", PF_INT},
-        {"far_max_range", PF_DOUBLE}, {"far_conf_decay", PF_DOUBLE},
-        {"lm_max_age_ms", PF_INT},
-    };
-    for (cJSON* k = root->child; k; k = k->next) {
-        const int nspec = (int)(sizeof(spec) / sizeof(spec[0]));
-        int idx = -1;
-        for (int i = 0; i < nspec; i++)
-            if (k->string && strcmp(k->string, spec[i].name) == 0) idx = i;
-        if (idx < 0) {
-            LOG_ERROR("perception_fusion", "unknown param '%s'",
-                      k->string ? k->string : "?");
-            return 0;
-        }
-        for (cJSON* o = k->next; o; o = o->next)
-            if (o->string && strcmp(o->string, k->string) == 0) {
-                LOG_ERROR("perception_fusion", "duplicate param '%s'", k->string);
-                return 0;
-            }
-        int ok = 0;
-        if (spec[idx].kind == PF_STRING) {
-            ok = cJSON_IsString(k) && k->valuestring &&
-                 k->valuestring[0] != '\0' &&
-                 strlen(k->valuestring) < 64 &&
-                 strcmp(k->valuestring, "*") != 0;
-        } else if (spec[idx].kind == PF_DOUBLE) {
-            ok = cJSON_IsNumber(k) && isfinite(k->valuedouble);
-        } else if (spec[idx].kind == PF_BOOL) {
-            ok = cJSON_IsNumber(k) &&
-                 (k->valuedouble == 0.0 || k->valuedouble == 1.0);
-        } else {
-            ok = cJSON_IsNumber(k) && isfinite(k->valuedouble) &&
-                 k->valuedouble == trunc(k->valuedouble) &&
-                 k->valuedouble >= (double)INT_MIN &&
-                 k->valuedouble <= (double)INT_MAX;
-        }
-        if (!ok) {
-            LOG_ERROR("perception_fusion", "param '%s' has wrong type/value",
-                      k->string);
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static int fusion_init(MessageBus* bus, Transport* transport,
                        DiscoveryManager* discovery, Scheduler* scheduler,
                        const char* params_json) {
@@ -775,87 +714,65 @@ static int fusion_init(MessageBus* bus, Transport* transport,
                          std::memory_order_relaxed);
     g.last_fresh_wall_us.store(0, std::memory_order_relaxed);
 
-    /* cJSON 参数解析（替代手写 parse_*，CLAUDE.md 规范唯一合法入口） */
-    if (params_json) {
-        cJSON* root = cJSON_Parse(params_json);
-        if (!root) {
-            LOG_ERROR("perception_fusion", "params_json parse failed");
+    /* params 契约（⑫ R5-R8）：表驱动校验单源（params_contract.h）——
+     * 未知/重复键、类型不符、bool 键域外（2/-1 按真值静默改义）、
+     * 量程外（max_age_ms 负值曾转 uint64 巨窗永不陈旧）、topic
+     * 超缓冲截断换身份、垃圾 JSON、尾随垃圾一律 init 失败。
+     * topic "*" 通配身份在取值后单独拒（不是具体 topic）。 */
+    {
+        static const ParamSpec kSpecs[] = {
+            {"input_a_topic", PARAM_STRING, 0, 0, 0, 0, 64, NULL},
+            {"input_b_topic", PARAM_STRING, 0, 0, 0, 0, 64, NULL},
+            {"output_topic", PARAM_STRING, 0, 0, 0, 0, 64, NULL},
+            {"merge_dist", PARAM_DOUBLE, 0, 10.0, 1, 0, 0, NULL},
+            {"publish_hz", PARAM_INT, 1, 100, 0, 0, 0, NULL},
+            {"max_age_ms", PARAM_INT, 50, 5000, 0, 0, 0, NULL},
+            {"enable", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"track_assoc_dist", PARAM_DOUBLE, 0, 20.0, 1, 0, 0, NULL},
+            {"track_max_missed", PARAM_INT, 0, 30, 0, 0, 0, NULL},
+            {"track_ema_alpha", PARAM_DOUBLE, 0, 1.0, 1, 0, 0, NULL},
+            {"tracking_enabled", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"far_enabled", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"far_persist_frames", PARAM_INT, 0, 60, 0, 0, 0, NULL},
+            {"far_max_range", PARAM_DOUBLE, 0, 500.0, 1, 0, 0, NULL},
+            {"far_conf_decay", PARAM_DOUBLE, 0, 1.0, 1, 0, 0, NULL},
+            {"lm_max_age_ms", PARAM_INT, 100, 10000, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("perception_fusion", params_json, kSpecs,
+                                  (int)(sizeof(kSpecs) / sizeof(kSpecs[0])),
+                                  &root) != 0)
             return -1;
-        }
-        if (!cJSON_IsObject(root) || !pf_params_type_ok(root)) {
-            /* 未知键/类型不符/重复键拒绝：静默走默认与 ⑤ 参数契约
-             * 同族（⑫ R5/R6）。 */
-            if (!cJSON_IsObject(root))
-                LOG_ERROR("perception_fusion", "params_json is not an object");
-            cJSON_Delete(root);
-            return -1;
-        }
         if (root) {
             cJSON* j;
-            if ((j = cJSON_GetObjectItem(root, "input_a_topic")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "input_a_topic")))
                 snprintf(g.input_a_topic, sizeof(g.input_a_topic), "%s", j->valuestring);
-            if ((j = cJSON_GetObjectItem(root, "input_b_topic")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "input_b_topic")))
                 snprintf(g.input_b_topic, sizeof(g.input_b_topic), "%s", j->valuestring);
-            if ((j = cJSON_GetObjectItem(root, "output_topic")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "output_topic")))
                 snprintf(g.output_topic, sizeof(g.output_topic), "%s", j->valuestring);
-            if ((j = cJSON_GetObjectItem(root, "merge_dist")) && cJSON_IsNumber(j))
-                g.merge_dist = j->valuedouble;
-            if ((j = cJSON_GetObjectItem(root, "publish_hz")) && cJSON_IsNumber(j))
-                g.publish_hz = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "max_age_ms")) && cJSON_IsNumber(j))
-                g.max_age_ms = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "enable")) && cJSON_IsNumber(j))
-                g.enabled = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "track_assoc_dist")) && cJSON_IsNumber(j))
-                g.track_assoc_dist = j->valuedouble;
-            if ((j = cJSON_GetObjectItem(root, "track_max_missed")) && cJSON_IsNumber(j))
-                g.track_max_missed = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "track_ema_alpha")) && cJSON_IsNumber(j))
-                g.track_ema_alpha = j->valuedouble;
-            if ((j = cJSON_GetObjectItem(root, "tracking_enabled")) && cJSON_IsNumber(j))
-                g.tracking_enabled = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "far_enabled")) && cJSON_IsNumber(j))
-                g.far_enabled = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "far_persist_frames")) && cJSON_IsNumber(j))
-                g.far_persist_frames = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "far_max_range")) && cJSON_IsNumber(j))
-                g.far_max_range = j->valuedouble;
-            if ((j = cJSON_GetObjectItem(root, "far_conf_decay")) && cJSON_IsNumber(j))
-                g.far_conf_decay = j->valuedouble;
-            /* D2-07: lane_match 陈旧度阈值（默认 1s；60Hz fusion × 6 周期仍 fresh） */
-            if ((j = cJSON_GetObjectItem(root, "lm_max_age_ms")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItem(root, "merge_dist"))) g.merge_dist = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "publish_hz"))) g.publish_hz = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "max_age_ms"))) g.max_age_ms = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "enable"))) g.enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "track_assoc_dist"))) g.track_assoc_dist = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "track_max_missed"))) g.track_max_missed = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "track_ema_alpha"))) g.track_ema_alpha = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "tracking_enabled"))) g.tracking_enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "far_enabled"))) g.far_enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "far_persist_frames"))) g.far_persist_frames = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "far_max_range"))) g.far_max_range = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "far_conf_decay"))) g.far_conf_decay = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "lm_max_age_ms")))
                 g.lm_max_age_us = (uint64_t)(j->valueint) * 1000ULL;
             cJSON_Delete(root);
         }
-    }
-
-    /* 参数量程门（⑫ R5）：max_age_ms 负值曾转 uint64 巨窗永不陈旧，
-     * lm_max_age_ms 负值同族；其余参数离谱值静默生效一并拒。 */
-    if (!isfinite(g.merge_dist) || g.merge_dist <= 0.0 || g.merge_dist > 10.0 ||
-        g.publish_hz < 1 || g.publish_hz > 100 ||
-        g.max_age_ms < 50 || g.max_age_ms > 5000 ||
-        !isfinite(g.track_assoc_dist) || g.track_assoc_dist <= 0.0 ||
-        g.track_assoc_dist > 20.0 ||
-        g.track_max_missed < 0 || g.track_max_missed > 30 ||
-        !isfinite(g.track_ema_alpha) || g.track_ema_alpha <= 0.0 ||
-        g.track_ema_alpha > 1.0 ||
-        g.far_persist_frames < 0 || g.far_persist_frames > 60 ||
-        !isfinite(g.far_max_range) || g.far_max_range <= 0.0 ||
-        g.far_max_range > 500.0 ||
-        !isfinite(g.far_conf_decay) || g.far_conf_decay <= 0.0 ||
-        g.far_conf_decay > 1.0 ||
-        g.lm_max_age_us < 100000ULL || g.lm_max_age_us > 10000000ULL ||
-        g.input_a_topic[0] == '\0' || g.input_b_topic[0] == '\0' ||
-        g.output_topic[0] == '\0') {
-        LOG_ERROR("perception_fusion",
-                  "param out of range (merge=%.3f hz=%d max_age=%dms "
-                  "assoc=%.3f missed=%d ema=%.3f far_persist=%d "
-                  "far_range=%.3f far_decay=%.3f lm_max_age=%lums)",
-                  g.merge_dist, g.publish_hz, g.max_age_ms,
-                  g.track_assoc_dist, g.track_max_missed, g.track_ema_alpha,
-                  g.far_persist_frames, g.far_max_range, g.far_conf_decay,
-                  (unsigned long)(g.lm_max_age_us / 1000ULL));
-        return -1;
+        if (strcmp(g.input_a_topic, "*") == 0 ||
+            strcmp(g.input_b_topic, "*") == 0 ||
+            strcmp(g.output_topic, "*") == 0) {
+            LOG_ERROR("perception_fusion", "topic '*' is a wildcard, not a topic");
+            return -1;
+        }
     }
 
     /* topic 身份互异（⑫ R6）：output 与任一输入同名 = 节点消费

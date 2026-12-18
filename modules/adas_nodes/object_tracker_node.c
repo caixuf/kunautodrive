@@ -19,6 +19,7 @@
 #include "kalman_tracker.h"
 #include "adas_msgs_gen.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include "clock_service.h"
 #include "degrade_ladder.h"   /* L3-P2 看门狗 */
 #include "content_range_gate.h" /* 量程单源（⑫ R4） */
@@ -511,46 +512,27 @@ static int tracker_init(MessageBus* bus, Transport* transport,
 
     g.rate_hz = TRACKER_DEFAULT_HZ;
 
-    /* ── Parse parameters ── */
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
-        if (!p || !cJSON_IsObject(p)) {
-            LOG_WARN("tracker", "params_json parse failed / not an object");
-            cJSON_Delete(p);
+    /* params 契约（⑫ R7/R8）：只认 rate_hz 一键，表驱动校验单源
+     * （params_contract.h）——未知/重复/类型错/量程外/垃圾 JSON/
+     * 尾随垃圾（{"rate_hz":10}XYZ 旧 cJSON_Parse 接受后半截
+     * 静默丢弃）一律 init 失败。pipeline 配置核过只传 rate_hz。 */
+    {
+        static const ParamSpec kSpecs[] = {
+            {"rate_hz", PARAM_DOUBLE, 0.1, 200.0, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("tracker", params_json, kSpecs, 1,
+                                  &root) != 0)
             return -1;
+        if (root) {
+            cJSON* j = cJSON_GetObjectItem(root, "rate_hz");
+            if (j) g.rate_hz = (float)j->valuedouble;
+            cJSON_Delete(root);
         }
-        /* 参数契约覆盖全部入口（⑫ R7）：本节点只认 rate_hz 一键，
-         * 未知键/重复键与 PF 同口径拒绝点名——拼错 rate_hzz 静默
-         * 走默认、重复键后一个静默无效，与类型不符同族。pipeline
-         * 配置核过只传 rate_hz（config/pipeline*.json）。 */
-        int seen_rate_hz = 0;
-        for (cJSON* k = p->child; k; k = k->next) {
-            if (!k->string || strcmp(k->string, "rate_hz") != 0) {
-                LOG_WARN("tracker", "unknown param '%s'",
-                         k->string ? k->string : "?");
-                cJSON_Delete(p);
-                return -1;
-            }
-            if (seen_rate_hz) {
-                LOG_WARN("tracker", "duplicate param 'rate_hz'");
-                cJSON_Delete(p);
-                return -1;
-            }
-            seen_rate_hz = 1;
-            /* 类型不符静默走默认与拼错键同族（⑫ R6） */
-            if (!cJSON_IsNumber(k) || !isfinite(k->valuedouble)) {
-                LOG_WARN("tracker", "rate_hz has wrong type/value");
-                cJSON_Delete(p);
-                return -1;
-            }
-            g.rate_hz = (float)k->valuedouble;
-        }
-        cJSON_Delete(p);
     }
 
-    /* rate_hz 量程门（⑫ R6）：旧实现无门，0/负数使 dt 与
-     * period_us=1e6/rate 为 inf/负、任意小正数超 long 范围 UB；
-     * 与 prediction 同口径 [0.1, 200]。 */
+    /* 量程已由 params 契约表校验 [0.1,200]（⑫ R6/R8）；
+     * 此处保留作纵深。 */
     if (!(g.rate_hz >= 0.1f) || g.rate_hz > 200.0f) {
         LOG_WARN("tracker", "invalid rate_hz %.3f", (double)g.rate_hz);
         return -1;

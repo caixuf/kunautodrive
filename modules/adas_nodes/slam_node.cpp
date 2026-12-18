@@ -50,6 +50,8 @@
 #include "transport.h"
 #include "discovery.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
+#include "content_range_gate.h"
 #include "clock_service.h"
 #include "ekf_slam.h"
 #include "slam_math.h"   /* slam_dry_run_pose: dry-run 圆轨迹，与单测共用 */
@@ -496,39 +498,43 @@ static int slam_init(MessageBus* bus, Transport* transport,
     g.heading_obs_min_disp = 0.4f;
     snprintf(g.algo, sizeof(g.algo), "dead_reckon");
 
-    if (params_json) {
-        cJSON* root = cJSON_Parse(params_json);
+    /* params 契约（⑫ R8）：表驱动校验与 PF/prediction/tracker 同口径——
+     * 未知/重复键、类型错、bool 域外、量程外、未知 algo、垃圾 JSON、
+     * 尾随垃圾一律 init 失败。旧实现逐键静默默认：enable="0" 以为
+     * 禁用实际运行、publish_hz=0/-5、initial_x=1e308 转 float inf
+     * 入位姿种子、algo 拼错静默降级 dead_reckon（两席 R7 实锤）。 */
+    {
+        static const char* const kAlgos[] = {
+            "dead_reckon", "ekf_slam", "fast_lio2", "lio_sam", NULL};
+        static const ParamSpec kSpecs[] = {
+            {"enable", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"publish_hz", PARAM_INT, 1, 200, 0, 0, 0, NULL},
+            {"dry_run", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"use_lidar", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"use_imu", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"initial_x", PARAM_DOUBLE, -GATE_EGO_POS_MAX_M, GATE_EGO_POS_MAX_M, 0, 0, 0, NULL},
+            {"initial_y", PARAM_DOUBLE, -GATE_EGO_POS_MAX_M, GATE_EGO_POS_MAX_M, 0, 0, 0, NULL},
+            {"initial_heading", PARAM_DOUBLE, -GATE_HEADING_ABS_MAX_RAD, GATE_HEADING_ABS_MAX_RAD, 0, 0, 0, NULL},
+            {"heading_obs_min_disp", PARAM_DOUBLE, 0, 100.0, 1, 0, 0, NULL},
+            {"algo", PARAM_ENUM, 0, 0, 0, 0, sizeof(g.algo), kAlgos},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("slam", params_json, kSpecs,
+                                  (int)(sizeof(kSpecs) / sizeof(kSpecs[0])),
+                                  &root) != 0)
+            return -1;
         if (root) {
             cJSON* j;
-            g.enabled = 1;
-            if ((j = cJSON_GetObjectItem(root, "enable")) && cJSON_IsNumber(j))
-                g.enabled = j->valueint;
-            g.publish_hz = 20;
-            if ((j = cJSON_GetObjectItem(root, "publish_hz")) && cJSON_IsNumber(j))
-                g.publish_hz = j->valueint;
-            g.dry_run = 0;
-            if ((j = cJSON_GetObjectItem(root, "dry_run")) && cJSON_IsNumber(j))
-                g.dry_run = j->valueint;
-            g.use_lidar = 1;
-            if ((j = cJSON_GetObjectItem(root, "use_lidar")) && cJSON_IsNumber(j))
-                g.use_lidar = j->valueint;
-            g.use_imu = 1;
-            if ((j = cJSON_GetObjectItem(root, "use_imu")) && cJSON_IsNumber(j))
-                g.use_imu = j->valueint;
-            g.initial_x = (float)0.0;
-            if ((j = cJSON_GetObjectItem(root, "initial_x")) && cJSON_IsNumber(j))
-                g.initial_x = (float)j->valuedouble;
-            g.initial_y = (float)0.0;
-            if ((j = cJSON_GetObjectItem(root, "initial_y")) && cJSON_IsNumber(j))
-                g.initial_y = (float)j->valuedouble;
-            g.initial_heading = (float)0.0;
-            if ((j = cJSON_GetObjectItem(root, "initial_heading")) && cJSON_IsNumber(j))
-                g.initial_heading = (float)j->valuedouble;
-            g.heading_obs_min_disp = 0.4f;
-            if ((j = cJSON_GetObjectItem(root, "heading_obs_min_disp")) && cJSON_IsNumber(j))
-                g.heading_obs_min_disp = (float)j->valuedouble;
-            snprintf(g.algo, sizeof(g.algo), "%s", "dead_reckon");
-            if ((j = cJSON_GetObjectItem(root, "algo")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "enable"))) g.enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "publish_hz"))) g.publish_hz = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "dry_run"))) g.dry_run = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "use_lidar"))) g.use_lidar = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "use_imu"))) g.use_imu = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "initial_x"))) g.initial_x = (float)j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "initial_y"))) g.initial_y = (float)j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "initial_heading"))) g.initial_heading = (float)j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "heading_obs_min_disp"))) g.heading_obs_min_disp = (float)j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "algo")))
                 snprintf(g.algo, sizeof(g.algo), "%s", j->valuestring);
             cJSON_Delete(root);
         }

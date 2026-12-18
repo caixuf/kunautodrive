@@ -48,6 +48,7 @@
 #undef LOG_ERROR
 #undef LOG_FATAL
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 
 #include <stdlib.h>
 #include <string.h>
@@ -837,7 +838,26 @@ extern NodePlugin s_plugin;  /* 前向声明：定义在文件末尾，供 init/
 static int fusion_init(MessageBus* bus, Transport* transport,
                        DiscoveryManager* discovery, Scheduler* scheduler,
                        const char* params_json) {
-    (void)params_json;
+    /* params 契约（⑫ R8）：只认 frequency_hz 一键，表驱动校验单源。
+     * 旧实现 (void)params_json 整面忽略——pipeline_car/manual/windows
+     * 传的 frequency_hz 静默无效、拼错键/垃圾 JSON 同样无声，与
+     * PF 静默默认同族。frequency_hz 真接线到 EKF dt（默认 20Hz
+     * dt=0.05 与旧写死一致），不是校验完继续忽略。 */
+    double frequency_hz = 20.0;
+    {
+        static const ParamSpec kSpecs[] = {
+            {"frequency_hz", PARAM_DOUBLE, 0.1, 200.0, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("fusion", params_json, kSpecs, 1,
+                                  &root) != 0)
+            return -1;
+        if (root) {
+            cJSON* j = cJSON_GetObjectItem(root, "frequency_hz");
+            if (j) frequency_hz = j->valuedouble;
+            cJSON_Delete(root);
+        }
+    }
 
     g.transport  = transport;
     g.discovery  = discovery;
@@ -850,9 +870,9 @@ static int fusion_init(MessageBus* bus, Transport* transport,
     g.has_gps_ts = g.has_lidar_ts = g.has_pose_ts = false;
     memset(&g.gated_window, 0, sizeof(g.gated_window));
 
-    /* EKF: dt=0.05s, 初始状态 [0,0,5,0,0] */
+    /* EKF: dt=1/frequency_hz（默认 20Hz → 0.05s）, 初始状态 [0,0,5,0,0] */
     double x0[5] = {0.0, 0.0, 5.0, 0.0, 0.0};
-    ekf_fusion_init(&g.ekf, 0.05, x0);
+    ekf_fusion_init(&g.ekf, 1.0 / frequency_hz, x0);
 
     /* 消息缓冲区 */
     g.lidar_buf = message_buffer_create("sensor/lidar", LIDARFRAME_TYPE_ID, 32, 5000000);
@@ -873,7 +893,7 @@ static int fusion_init(MessageBus* bus, Transport* transport,
     discovery_advertise(discovery, "sensor/gps",   GPSDATA_TYPE_ID,   CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, "sensor/pose",  POSE2D_TYPE_ID,    CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, "perception/tracked_objects", 0u, CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, "fusion/localization", LOCALIZATION_TYPE_ID, CAP_FUSION | CAP_PUBLISHER, 10.0);
+    discovery_advertise(discovery, "fusion/localization", LOCALIZATION_TYPE_ID, CAP_FUSION | CAP_PUBLISHER, frequency_hz);
     discovery_advertise(discovery, "fusion/latency",      LATENCYREPORT_TYPE_ID, CAP_PUBLISHER, 2.0);
 
     /* 发布 topic 广告 */
