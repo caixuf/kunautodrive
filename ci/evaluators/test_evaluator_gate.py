@@ -853,6 +853,63 @@ def run_all_checks() -> int:
     check("traffic_density supply cannot substitute declared actors",
           any("actor id(s) [0, 1]" in x for x in _f33), str(_f33)[:300])
 
+    print("\n[34] ⑩ R3 绕过负例：混合 id/无 type/string id/legacy 吞失败/无名场景")
+    _os.environ["FLOW_PIPELINE"] = str(ROOT / "config" / "pipeline.json")
+    def _score34(scn, samples, log):
+        return de.score(samples, log, criteria=dict(_ZERO_CRIT),
+                        scenario_name=scn.get("name") if isinstance(scn, dict) else None,
+                        expected_edges=[], road=None, scenario=scn)[0]
+    _one_car = [_mk(10 + i * 3, -1.75, 12.0, 0.0, i * 0.25) for i in range(20)]
+    for _s in _one_car:
+        _s["metrics"]["scene"]["entities"] = [
+            {"id": 1, "scenario_id": 0, "type": "car", "x": 40.0, "y": -1.75}]
+    # 混合 id：声明 3 车只有 1 个带 id、真值只进 1 辆
+    _mixed = {"name": "mixed", "road_network": {"edges": [{"id": 0}]},
+              "actors": [{"id": 0, "type": "car"}, {"type": "car"},
+                         {"type": "car"}]}
+    _f34 = _score34(_mixed, _one_car,
+                    _log_with("[INV] summary total=0 scenario=mixed actors=3 roads=2\n"))
+    check("mixed id/no-id declaration cannot silently pass",
+          any("not reconcilable" in x for x in _f34)
+          and any("unidentified declared actors" in x for x in _f34),
+          str(_f34)[:300])
+    # 无 type / string id / float id
+    for _label, _actor in [("no type", {"id": 0}),
+                           ("string id", {"id": "0", "type": "car"}),
+                           ("float id", {"id": 0.5, "type": "car"}),
+                           ("unknown type", {"id": 0, "type": "hovercraft"})]:
+        _scn34 = {"name": "decl", "road_network": {"edges": [{"id": 0}]},
+                  "actors": [_actor]}
+        _f34 = _score34(_scn34, _one_car,
+                        _log_with("[INV] summary total=0 scenario=decl actors=1 roads=2\n"))
+        check(f"declaration with {_label} is INCONCLUSIVE",
+              any("not reconcilable" in x for x in _f34), str(_f34)[:240])
+    # 无 name / name 含空白
+    for _label, _scn34 in [
+            ("missing name", {"road_network": {"edges": [{"id": 0}]},
+                              "actors": [{"id": 0, "type": "car"}]}),
+            ("name with space", {"name": "my world",
+                                 "road_network": {"edges": [{"id": 0}]},
+                                 "actors": [{"id": 0, "type": "car"}]})]:
+        _f34 = _score34(_scn34, _one_car,
+                        _log_with("[INV] summary total=0 scenario=x actors=1 roads=2\n"))
+        check(f"scenario with {_label} is INCONCLUSIVE",
+              any("not reconcilable" in x for x in _f34), str(_f34)[:240])
+    # legacy 失败不被后续 summary total=0 吞
+    _f34 = _score34(_scn32, _samples32, _log_with(
+        "[INVARIANT_FAILED] total=3\n"
+        "[INV] summary total=0 scenario=world-ok actors=3 roads=2\n"))
+    check("legacy invariant failure not superseded by later summary",
+          any("legacy [INVARIANT_FAILED]" in x for x in _f34), str(_f34)[:300])
+    # nodes-only 路网声明 roads=0
+    _nodes_only = {"name": "nodes-only",
+                   "road_network": {"nodes": [{"id": 0}]},
+                   "actors": [{"id": 0, "type": "car"}]}
+    _f34 = _score34(_nodes_only, _one_car,
+                    _log_with("[INV] summary total=0 scenario=nodes-only actors=1 roads=0\n"))
+    check("nodes-only road declaration with roads=0 FAILs",
+          any("roads=0" in x for x in _f34), str(_f34)[:240])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

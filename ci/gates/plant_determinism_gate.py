@@ -105,8 +105,29 @@ def main() -> int:
                 errors.append("different-seed run produced no dump")
             # 循环次数由**墙钟 duration** 决定：负载下可能多/少最后一个 10-cycle
             # 行。只比较两份 dump 的公共前缀，并要求至少 5 行（否则样本太少）。
-            a_lines = a.splitlines()
-            b_lines = b.splitlines()
+            # ⑩ R3: dump 完整性 trailer——写失败/被杀截断的文件只有
+            # 公共前缀，旧口径照样能过。要求每份 dump 以
+            # "# complete rows=N seed=S" 收尾且 N 与数据行数对账。
+            def _strip_trailer(raw: bytes, label: str) -> list[bytes]:
+                lines = raw.splitlines()
+                if not lines or not lines[-1].startswith(b"# complete rows="):
+                    errors.append(
+                        f"{label} dump has no completeness trailer "
+                        "(truncated or write-failed trajectory evidence)")
+                    return lines
+                try:
+                    rows = int(lines[-1].split(b"rows=")[1].split()[0])
+                except (IndexError, ValueError):
+                    errors.append(f"{label} dump trailer unparseable: {lines[-1]!r}")
+                    return lines[:-1]
+                if rows != len(lines) - 1:
+                    errors.append(
+                        f"{label} dump trailer rows={rows} != "
+                        f"{len(lines) - 1} data lines")
+                return lines[:-1]
+            a_lines = _strip_trailer(a, "same-seed A")
+            b_lines = _strip_trailer(b, "same-seed B")
+            c_lines = _strip_trailer(c, "different-seed") if c else []
             common = min(len(a_lines), len(b_lines))
             if common < 5:
                 errors.append(f"dump too short ({common} lines) — determinism check weak")
@@ -115,7 +136,7 @@ def main() -> int:
                     "same scenario + same seed produced different dynamic trajectory dumps "
                     "(common-prefix mismatch)"
                 )
-            if c and a_lines[:common] == c.splitlines()[:common]:
+            if c and a_lines[:common] == c_lines[:common]:
                 errors.append(
                     "changing random_seed did NOT change the dynamic trajectory dump — "
                     "dump is not seed-derived"

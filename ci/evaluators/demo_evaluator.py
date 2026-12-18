@@ -2882,6 +2882,45 @@ def scenario_declared_actor_ids(scenario: dict | None) -> dict[str, list[int]]:
     return out
 
 
+def scenario_declaration_issues(scenario: dict | None) -> list[str]:
+    """声明完整性（⑩ R3）：混合 id/无 type/string id 曾静默卸门。
+
+    存量 52 场景 actor 全带 int id + 已知 type、name 无空白（实测），
+    故严格口径不误伤存量；新场景漏写 id/type 或 name 含空白时，
+    身份对账无从成立，必须 INCONCLUSIVE 而不是退回计数冒充。
+    """
+    issues: list[str] = []
+    if not isinstance(scenario, dict):
+        return issues
+    name = scenario.get("name")
+    if not isinstance(name, str) or not name or len(name) >= 64 or \
+            any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f
+                for ch in name):
+        issues.append(
+            f"scenario name {name!r} is missing or unbindable "
+            "(must be a non-empty string without whitespace, <64 chars)")
+    actors = scenario.get("actors", [])
+    if actors is None:
+        actors = []
+    if not isinstance(actors, list):
+        issues.append(f"scenario actors is not a list: {type(actors).__name__}")
+        return issues
+    for idx, actor in enumerate(actors):
+        if not isinstance(actor, dict):
+            issues.append(f"actor[{idx}] is not an object")
+            continue
+        atype = actor.get("type")
+        if not isinstance(atype, str) or \
+                atype.lower() not in TRUTH_LAYER_FOR_TYPE:
+            issues.append(f"actor[{idx}] type {atype!r} is missing/unknown "
+                          "— cannot assign a truth layer")
+        aid = actor.get("id")
+        if isinstance(aid, bool) or not isinstance(aid, int):
+            issues.append(f"actor[{idx}] id {aid!r} is not an integer "
+                          "— identity reconciliation cannot cover it")
+    return issues
+
+
 def _sim_timestamps(samples: list[dict]) -> list[float]:
     """从样本提取**仿真钟**（`metrics.scene.t_us` → 秒）；不可用则返回空列表。
 
@@ -3369,6 +3408,11 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
     #   - 声明了路网（road_network.edges 或 map_file）而 roads=0 → FAIL
     #     （0-actor 场景靠这条证明路网真加载，不是空世界 cleanup）。
     _declared = scenario_declared if scenario_declared is not None else isinstance(scenario, dict)
+    if _declared and isinstance(scenario, dict):
+        for _issue in scenario_declaration_issues(scenario):
+            failures.append(
+                f"INCONCLUSIVE [world integrity]: declared scenario is "
+                f"not reconcilable — {_issue}")
     _inv_matches = list(re.finditer(
         r"\[INV\]\s*summary\s*total=(\d+)"
         r"(?:\s+scenario=(\S+)\s+actors=(\d+)\s+roads=(\d+))?",
@@ -3416,7 +3460,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     f"declared actor(s), scenario declares {_exp_actors}")
             _rn = scenario.get("road_network")
             _declares_road = bool(
-                (isinstance(_rn, dict) and _rn.get("edges")) or scenario.get("map_file"))
+                (isinstance(_rn, dict) and (_rn.get("edges") or _rn.get("nodes")))
+                or scenario.get("map_file") or scenario.get("map_id"))
             if _declares_road and int(invariant_match.group(4)) == 0:
                 failures.append(
                     "world integrity: scenario declares a road network but "
@@ -3426,6 +3471,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
             f"flowsim invariant failed: total={invariant_match.group(1)} "
             f"(spatial+motion+temporal checks, see stderr for details)"
         )
+    # ⑩ R3: legacy [INVARIANT_FAILED] total>0 不被后续 summary total=0
+    # 吞掉——旧失败是这趟（或拼接日志里某趟）的真实失败证据。
+    _legacy_failed = [int(m.group(1)) for m in re.finditer(
+        r"\[INVARIANT_FAILED\]\s*total=(\d+)", log_text)
+        if int(m.group(1)) > 0]
+    if _legacy_failed and not (invariant_match and
+                               invariant_match.re.groups < 4):
+        failures.append(
+            f"flowsim invariant failed: legacy [INVARIANT_FAILED] "
+            f"total={max(_legacy_failed)} present in log "
+            f"(not superseded by a later summary)")
 
     # ── 掉头卡死检测（防回归：2026-08-03 U_TURN 触发→safety 全刹→v=0
     # 转不动→15s TIMEOUT→CRUISE→再触发 的振荡死锁）。
@@ -4502,6 +4558,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         f"{sorted(missing)} never entered the world "
                         f"(seen in <{_min_frames} sample(s); traffic_density "
                         f"supply cannot substitute for declared actors)")
+                # ⑩ R3 混合声明防御：无 id 部分不能被身份分支 continue
+                # 跳过——声明总数仍须由去重峰值覆盖（声明完整性门已
+                # INCONCLUSIVE，这里再给计数下限，不单靠一层）。
+                if declared_n > len(ids) and observed_n < declared_n:
+                    failures.append(
+                        f"world integrity: scenario declares {declared_n} "
+                        f"{layer} actor(s) ({len(ids)} with id) but "
+                        f"scene/frame truth never held more than "
+                        f"{observed_n} distinct {layer} entities — "
+                        f"unidentified declared actors did not all enter "
+                        f"the world")
                 continue
             if declared_n > 0 and observed_n < declared_n:
                 failures.append(

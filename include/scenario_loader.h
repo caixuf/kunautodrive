@@ -425,6 +425,7 @@ typedef struct {
     char             name[SCENARIO_NAME_LEN];
     char             description[SCENARIO_DESC_LEN];
     uint32_t         random_seed;      /**< 固定随机种子（确定性仿真） */
+    bool             random_seed_declared; /**< JSON 显式声明（含 0）；未声明时 params seed 生效 */
     double           duration_s;       /**< 场景最大运行时长（s，0 = 不限制） */
     ScenarioEgo      ego;
     ScenarioActor    actors[SCENARIO_MAX_ACTORS];

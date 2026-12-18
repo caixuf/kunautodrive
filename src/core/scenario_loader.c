@@ -452,19 +452,55 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jrn_keep = cJSON_GetObjectItemCaseSensitive(root, "road_network");
     if (cJSON_IsObject(jrn_keep)) sc->road_network_json = cJSON_PrintUnformatted(jrn_keep);
 
-    /* name */
+    /* name：marker 以空白分隔绑定 scenario=<name>，含空白/控制字符或超长
+     * 会让绑定不可解析或截断后与声明不一致（⑩ R3）。声明了就必须可绑定，
+     * 不静默截断/忽略。 */
     cJSON* jname = cJSON_GetObjectItemCaseSensitive(root, "name");
-    if (cJSON_IsString(jname) && jname->valuestring)
+    if (jname) {
+        bool name_ok = cJSON_IsString(jname) && jname->valuestring &&
+                       jname->valuestring[0] &&
+                       strlen(jname->valuestring) < sizeof(sc->name);
+        if (name_ok) {
+            for (const unsigned char* q =
+                     (const unsigned char*)jname->valuestring; *q; ++q) {
+                if (*q <= ' ' || *q == 0x7f) { name_ok = false; break; }
+            }
+        }
+        if (!name_ok) {
+            LOG_ERROR("scenario", "invalid scenario name in '%s' "
+                      "(must be a non-empty string without whitespace, < %zu chars)",
+                      path, sizeof(sc->name));
+            scenario_free(sc);
+            cJSON_Delete(root);
+            return NULL;
+        }
         strncpy(sc->name, jname->valuestring, sizeof(sc->name) - 1);
+    }
 
     /* description */
     cJSON* jdesc = cJSON_GetObjectItemCaseSensitive(root, "description");
     if (cJSON_IsString(jdesc) && jdesc->valuestring)
         strncpy(sc->description, jdesc->valuestring, sizeof(sc->description) - 1);
 
-    /* random_seed */
+    /* random_seed：显式声明（含 0）与未声明必须可区分（⑩ R3 确定性）——
+     * 旧口径 seed=0 被 flowsim 当未声明、params seed 又被缺省 42 覆盖，
+     * 声明的 seed 不是实际 seed。超域/小数/负数强转是 UB/截断，拒绝加载。 */
     cJSON* jseed = cJSON_GetObjectItemCaseSensitive(root, "random_seed");
-    sc->random_seed = cJSON_IsNumber(jseed) ? (uint32_t)jseed->valuedouble : 42u;
+    sc->random_seed = 42u;
+    sc->random_seed_declared = false;
+    if (jseed) {
+        double sv = cJSON_IsNumber(jseed) ? jseed->valuedouble : -1.0;
+        if (!cJSON_IsNumber(jseed) || !isfinite(sv) || sv < 0.0 ||
+            sv > 4294967295.0 || floor(sv) != sv) {
+            LOG_ERROR("scenario", "invalid random_seed in '%s' "
+                      "(must be an integer in [0, 4294967295])", path);
+            scenario_free(sc);
+            cJSON_Delete(root);
+            return NULL;
+        }
+        sc->random_seed = (uint32_t)sv;
+        sc->random_seed_declared = true;
+    }
 
     /* duration_s */
     cJSON* jdur = cJSON_GetObjectItemCaseSensitive(root, "duration_s");
@@ -588,9 +624,21 @@ ScenarioConfig* scenario_load(const char* path) {
     sc->fault_injection[0] = '\0';
     {
         cJSON* jfi = cJSON_GetObjectItemCaseSensitive(root, "fault_injection");
-        if (cJSON_IsString(jfi) && jfi->valuestring)
+        if (jfi) {
+            /* ⑩ R3：声明了失效注入却非字符串/超长，旧口径静默忽略/截断 →
+             * 传感器永不失效而场景照常 PASS。声明≠实际，拒绝加载。 */
+            if (!cJSON_IsString(jfi) || !jfi->valuestring ||
+                strlen(jfi->valuestring) >= sizeof(sc->fault_injection)) {
+                LOG_ERROR("scenario", "invalid fault_injection in '%s' "
+                          "(must be a string < %zu chars)", path,
+                          sizeof(sc->fault_injection));
+                scenario_free(sc);
+                cJSON_Delete(root);
+                return NULL;
+            }
             strncpy(sc->fault_injection, jfi->valuestring,
                     sizeof(sc->fault_injection) - 1);
+        }
     }
 
     /* npc_lane_change: NPC 启用 MOBIL 自主变道（默认 false，各守其道） */
