@@ -31,9 +31,13 @@ cat > "$TMP/fake_plugin.c" <<'EOF'
 #include "node_plugin.h"
 #include <signal.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 /* FAKE_MODE: 0=good 1=init fail 2=start fail 3=bad abi 4=no cleanup hook
- *            5=wedge (ignore SIGTERM) 6=stop wedge (ignore SIGTERM + stop hangs) */
+ *            5=wedge (ignore SIGTERM) 6=stop wedge (ignore SIGTERM + stop hangs)
+ *            7=grandchild ignoring SIGTERM 8=slow start fail (2s)
+ *            9=slow start ok (5s) 10=die by SIGALRM 2s after start */
 #ifndef FAKE_MODE
 #define FAKE_MODE 0
 #endif
@@ -44,6 +48,21 @@ static int fake_init(MessageBus* b, Transport* t, DiscoveryManager* d,
 }
 static int fake_start(void) {
     if (FAKE_MODE == 5 || FAKE_MODE == 6) signal(SIGTERM, SIG_IGN);
+    if (FAKE_MODE == 7) {
+        pid_t gc = fork();
+        if (gc == 0) {
+            signal(SIGTERM, SIG_IGN);
+            const char* pf = getenv("FAKE_GRANDCHILD_PIDFILE");
+            if (pf) {
+                FILE* f = fopen(pf, "w");
+                if (f) { fprintf(f, "%d", (int)getpid()); fclose(f); }
+            }
+            for (;;) pause();
+        }
+    }
+    if (FAKE_MODE == 8) { sleep(2); return 7; }
+    if (FAKE_MODE == 9) sleep(5);
+    if (FAKE_MODE == 10) alarm(2);
     return FAKE_MODE == 2 ? 7 : 0;
 }
 static void fake_stop(void) {
@@ -58,14 +77,15 @@ static NodePlugin s_plugin = {
 };
 NODE_PLUGIN_EXPORT NodePlugin* node_get_plugin(void) { return &s_plugin; }
 EOF
-for m in 0 1 2 3 4 5 6; do
+for m in 0 1 2 3 4 5 6 7 8 9 10; do
     cc -shared -fPIC -DFAKE_MODE=$m -I"$ROOT/include" \
        "$TMP/fake_plugin.c" -o "$TMP/fake$m.so" || {
         echo "FAIL: cannot build fake plugin mode $m"; exit 1; }
 done
 GOOD="$TMP/fake0.so"; INITFAIL="$TMP/fake1.so"; STARTFAIL="$TMP/fake2.so"
 BADABI="$TMP/fake3.so"; NOHOOK="$TMP/fake4.so"; WEDGE="$TMP/fake5.so"
-WEDGE_STOP="$TMP/fake6.so"
+WEDGE_STOP="$TMP/fake6.so"; GRANDCHILD="$TMP/fake7.so"
+SLOWFAIL="$TMP/fake8.so"; SLOWOK="$TMP/fake9.so"; DYING="$TMP/fake10.so"
 MISSING="$TMP/does_not_exist.so"
 
 # mkconfig <file> <node-json>...  每节点: name|library|extra-json-fragment
@@ -358,6 +378,113 @@ else
     FAIL=$((FAIL+1)); echo "FAIL multi_sigint_partial_start (rc=$rc)"
     tail -5 "$TMP/out_multi_sigint.log" 2>/dev/null | sed 's/^/    /'
 fi
+
+# ── R3: 孙进程孤儿（组长干净退出、孙进程忽略 SIGTERM）──
+mkconfig "$TMP/c_grandchild.json" "alpha|$GRANDCHILD|"
+logdir="$TMP/logs_multi_grandchild"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/grandchild.pid" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_grandchild.json" --multi \
+    --duration 2 > "$TMP/out_multi_grandchild.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/grandchild.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -ne 0 ] && [ $gc_alive -eq 0 ] && \
+   grep -q "process group" "$TMP/out_multi_grandchild.log"; then
+    PASS=$((PASS+1)); echo "PASS multi_grandchild_orphan_reaped (rc=$rc gc=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_grandchild_orphan_reaped (rc=$rc gc=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_multi_grandchild.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# ── R3: 运行时传递级联 A(opt)←B(opt)←C(required)，A 运行时死亡 ──
+mkconfig "$TMP/c_cascade_runtime.json" "dep|$DYING|{\"optional\":true}" \
+    "beta|$GOOD|{\"optional\":true,\"depends\":[\"dep\"]}" \
+    "main|$GOOD|{\"depends\":[\"beta\"]}"
+run_case multi_cascade_runtime_transitive nonzero \
+    "required node 'main' failed: dependency 'beta' failed" \
+    "$LAUNCHER" "$TMP/c_cascade_runtime.json" --multi --duration 10
+
+# R3: 可选依赖者被级联关停、独立必需节点跑完降级退 0
+mkconfig "$TMP/c_cascade_opt.json" "dep|$DYING|{\"optional\":true}" \
+    "beta|$GOOD|{\"optional\":true,\"depends\":[\"dep\"]}" \
+    "alpha|$GOOD|"
+run_case multi_cascade_optional_stopped zero \
+    "optional node 'beta' failed: dependency 'dep' failed" \
+    "$LAUNCHER" "$TMP/c_cascade_opt.json" --multi --duration 4
+
+# ── R3: 慢失败依赖 settle（teardown 慢于 stagger）──
+mkconfig "$TMP/c_slow_dep.json" "dep|$SLOWFAIL|{\"optional\":true}" \
+    "main|$GOOD|{\"depends\":[\"dep\"]}"
+run_case multi_slow_dep_settle nonzero \
+    "required node 'main' failed: dependency 'dep'" \
+    "$LAUNCHER" "$TMP/c_slow_dep.json" --multi --duration 5
+if grep -q "started main" "$TMP/out_multi_slow_dep_settle.log"; then
+    FAIL=$((FAIL+1)); echo "FAIL multi_slow_dep_main_started"
+else
+    PASS=$((PASS+1)); echo "PASS multi_slow_dep_main_not_started"
+fi
+
+# R3: 唯一可选慢失败，摘要 settle 后零运行非零、不报 all started
+mkconfig "$TMP/c_slow_zero.json" "only|$SLOWFAIL|{\"optional\":true}"
+run_case multi_slow_zero_settle nonzero "0 node process(es) running" \
+    "$LAUNCHER" "$TMP/c_slow_zero.json" --multi --duration 5
+if grep -q "all nodes started" "$TMP/out_multi_slow_zero_settle.log"; then
+    FAIL=$((FAIL+1)); echo "FAIL multi_slow_zero_reported_started"
+else
+    PASS=$((PASS+1)); echo "PASS multi_slow_zero_not_reported_started"
+fi
+
+# R3: settle 超时（init/start 楔死形态）记失败、依赖者级联降级
+mkconfig "$TMP/c_settle_timeout.json" "alpha|$GOOD|" \
+    "dep|$SLOWOK|{\"optional\":true}" \
+    "beta|$GOOD|{\"optional\":true,\"depends\":[\"dep\"]}"
+logdir="$TMP/logs_multi_settle_timeout"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_START_SETTLE_SEC=1 \
+    FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_settle_timeout.json" --multi \
+    --duration 4 > "$TMP/out_multi_settle_timeout.log" 2>&1
+rc=$?
+if [ $rc -eq 0 ] && \
+   grep -q "optional node 'dep' failed: did not report start-ready" \
+       "$TMP/out_multi_settle_timeout.log" && \
+   grep -q "optional node 'beta' failed: dependency 'dep'" \
+       "$TMP/out_multi_settle_timeout.log"; then
+    PASS=$((PASS+1)); echo "PASS multi_settle_timeout (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_settle_timeout (rc=$rc)"
+    tail -5 "$TMP/out_multi_settle_timeout.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# ── R3: 运行中归零非零（唯一可选运行时死亡）──
+mkconfig "$TMP/c_runtime_zero.json" "only|$DYING|{\"optional\":true}"
+run_case multi_runtime_zero nonzero "0 node process(es) running" \
+    "$LAUNCHER" "$TMP/c_runtime_zero.json" --multi --duration 10
+
+# ── R3: ledger 去重（级联记账后关停楔死不重复计数）──
+mkconfig "$TMP/c_ledger_dedup.json" "dep|$DYING|{\"optional\":true}" \
+    "main|$WEDGE|{\"depends\":[\"dep\"]}"
+logdir="$TMP/logs_multi_ledger_dedup"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_ledger_dedup.json" --multi \
+    --duration 10 > "$TMP/out_multi_ledger_dedup.log" 2>&1
+rc=$?
+main_fail_count=$(grep -c "required node 'main' failed" \
+    "$TMP/out_multi_ledger_dedup.log" || true)
+if [ $rc -ne 0 ] && [ "$main_fail_count" = "1" ]; then
+    PASS=$((PASS+1)); echo "PASS multi_ledger_dedup (rc=$rc count=$main_fail_count)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_ledger_dedup (rc=$rc count=$main_fail_count)"
+    tail -5 "$TMP/out_multi_ledger_dedup.log" 2>/dev/null | sed 's/^/    /'
+fi
+
 
 echo "launcher contract: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

@@ -275,6 +275,22 @@ int main(int argc, char** argv) {
         exit_code = 1;
         goto teardown;
     }
+    /* readiness 回执：launcher --multi 靠它做依赖 settle 与摘要
+     * settle（init+start 成功才算 started，pid 存活不算证据）。
+     * 直跑 host 无此 env 时无操作。写后立即关，插件派生的
+     * 孙进程不长期持有写端。 */
+    {
+        const char* ready_fd_env = getenv("FLOW_NODE_HOST_READY_FD");
+        if (ready_fd_env && ready_fd_env[0]) {
+            int ready_fd = atoi(ready_fd_env);
+            if (ready_fd >= 0) {
+                ssize_t w = write(ready_fd, "R", 1);
+                (void)w;
+                close(ready_fd);
+            }
+            unsetenv("FLOW_NODE_HOST_READY_FD");
+        }
+    }
     LOG_INFO("node_host", "node '%s' running (%s) — v%s: %s",
              node_name, duration > 0 ? "timed" : "until-signal",
              plugin->version ? plugin->version : "?",

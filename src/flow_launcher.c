@@ -35,6 +35,10 @@
 #include <time.h>
 #include <dlfcn.h>
 #include <inttypes.h>
+#include <fcntl.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 #include "logger.h"
 #include "node_plugin.h"
@@ -89,6 +93,11 @@ typedef struct {
     /* 多进程模式 */
     pid_t       pid;
     bool        reaped;        /* 子进程已被 waitpid 回收，禁止再 kill */
+    bool        ledger_counted;/* 失败已记账（吸收态，防重复计数/点名） */
+    int         ready_fd;      /* host start 成功回执 pipe 读端，-1=无 */
+    bool        ready;         /* host 已报告 init+start 成功 */
+    uint64_t    term_sent_us;  /* 级联/关停 SIGTERM 时刻（升级 SIGKILL 用） */
+    uint64_t    orphan_term_us;/* 组长已回收但进程组残留时 SIGTERM 时刻 */
     bool        replay_disabled;
 } NodeDesc;
 
@@ -136,8 +145,9 @@ static int find_node_index(const char* name) {
  * 全部丢弃：写了不生效且无提示。现在口径钉死：
  *   - depends：实现。按拓扑序启动（同层保持配置书写顺序）；依赖不存在、
  *     自依赖、成环、依赖 auto_start=false 的节点 → 启动前报错点名。
- *     depends 只保证启动顺序，不保证就绪（被依赖者订阅/服务未必已
- *     注册完）；需要就绪语义的节点须自己等 topic/服务，宿主不冒充。
+ *     depends 保证启动顺序，且 multi 模式下依赖者 spawn 前等被依赖者
+ *     报告 init+start 成功（readiness pipe，有界 settle）；但不保证
+ *     订阅/服务就绪，需要服务就绪语义的节点须自己等 topic/服务。
  *   - auto_start=false：实现。不启动该节点并在日志明示；parked 节点
  *     声明 scheduling/resources/priority 不拖死整批（不运行就不校验
  *     未实现字段），其 depends 也不参与环/未知校验。
@@ -265,6 +275,7 @@ static int parse_pipeline(const char* path, int* stagger_ms_out) {
         memset(nd, 0, sizeof(*nd));
         nd->stagger_after_ms = *stagger_ms_out;
         nd->pid = -1;
+        nd->ready_fd = -1;
 
         snprintf(nd->name, sizeof(nd->name), "%s", pc->name);
         snprintf(nd->library, sizeof(nd->library), "%s", pc->library_path);
@@ -593,7 +604,16 @@ typedef struct {
     char optional_names[512];
 } StartLedger;
 
-static void ledger_fail(StartLedger* led, const NodeDesc* nd, const char* why) {
+static void ledger_fail(StartLedger* led, NodeDesc* nd, const char* why) {
+    /* failed 是吸收态：同一节点只记账一次。级联已记失败的节点关停时
+     * 再楔死、被 SIGKILL 回收时 status 再异常，都只打日志不重复计数，
+     * 否则摘要计数与名单重复（⑥ R3 架构席 G5）。 */
+    if (nd->ledger_counted) {
+        LOG_WARN("launcher", "node '%s' additional failure (already "
+                 "counted): %s", nd->name, why);
+        return;
+    }
+    nd->ledger_counted = true;
     char* names = nd->optional ? led->optional_names : led->required_names;
     size_t cap = nd->optional ? sizeof(led->optional_names)
                                : sizeof(led->required_names);
@@ -608,6 +628,35 @@ static void ledger_fail(StartLedger* led, const NodeDesc* nd, const char* why) {
         LOG_ERROR("launcher", "required node '%s' failed: %s", nd->name, why);
     }
 }
+
+/* env 秒数解析：非法/越界显式 WARN 回缺省，不许 atoi 静默吞成 0 或
+ * 超大值让关停升级名存实亡（⑥ R3 可靠性席 G3）。 */
+static int env_seconds(const char* name, int def, int lo, int hi) {
+    const char* env = getenv(name);
+    if (!env || !env[0]) return def;
+    char* end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end == env || (end && *end != '\0') || v < lo || v > hi) {
+        LOG_WARN("launcher", "%s='%s' invalid (want %d..%d) — using %ds",
+                 name, env, lo, hi, def);
+        return def;
+    }
+    return (int)v;
+}
+
+#if !defined(_WIN32)
+/* 进程组是否还有成员。组长已被回收时组仍存在 ⇒ 孙进程残留；
+ * 组存在期间 pgid 不会被新进程组复用，探活后整组信号是安全的。 */
+static bool node_group_exists(pid_t pid) {
+    if (pid <= 0) return false;
+    return kill(-pid, 0) == 0 || errno == EPERM;
+}
+
+/* 整组发信号（孙进程一并关停）；组不存在时退回单 pid。 */
+static void kill_node_group(pid_t pid, int sig) {
+    if (kill(-pid, sig) != 0 && errno == ESRCH) kill(pid, sig);
+}
+#endif
 
 /* 首个已失败的依赖名（无则 NULL）。拓扑序保证依赖先于依赖者裁决，
  * start/spawn 阶段逐节点复查，堵「可选依赖 start 失败、必需依赖者
@@ -986,16 +1035,42 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 
 /* ── fork+exec 多进程模式 ─────────────────────────────────── */
 
-static pid_t launch_node_process(const NodeDesc* nd, const char* self_exe,
+static pid_t launch_node_process(NodeDesc* nd, const char* self_exe,
                                  const char* config_path, int duration) {
 #if defined(_WIN32)
     (void)nd; (void)self_exe; (void)config_path; (void)duration;
     LOG_WARN("launcher", "--multi is not supported on native Windows; use single-process mode");
     return -1;
 #else
+    /* readiness pipe：host 在 init+start 成功后写 1 字节。依赖者
+     * spawn 前与摘要前有界 settle 等这个回执，堵「可选依赖慢失败
+     * （teardown 慢于 stagger）必需依赖者照常拉起」的快照竞态。 */
+    int ready_pipe[2];
+    if (pipe(ready_pipe) != 0) {
+        LOG_WARN("launcher", "pipe for %s readiness: %s", nd->name,
+                 strerror(errno));
+        return -1;
+    }
+    /* 读端不进子进程（exec 后自动关），写端保留给本节点 host。 */
+    fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
-    if (pid < 0) { LOG_WARN("launcher", "fork %s: %s", nd->name, strerror(errno)); return -1; }
+    if (pid < 0) {
+        LOG_WARN("launcher", "fork %s: %s", nd->name, strerror(errno));
+        close(ready_pipe[0]); close(ready_pipe[1]);
+        return -1;
+    }
     if (pid == 0) {
+        close(ready_pipe[0]);
+        char fd_str[16];
+        snprintf(fd_str, sizeof(fd_str), "%d", ready_pipe[1]);
+        setenv("FLOW_NODE_HOST_READY_FD", fd_str, 1);
+#if defined(__linux__)
+        /* launcher 被 SIGKILL/崩溃时 host 收到 SIGTERM 优雅退出，
+         * 不留整队孤儿持有 SHM/端口。设置跨 exec 保留；孙进程
+         * 不继承此保护（节点自派生进程须自清，登记残余）。 */
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() == 1) _exit(1);  /* 父进程已先死，竞态兜底 */
+#endif
         /* 独立进程组：关停时整组信号，节点派生的孙进程不留孤儿
          * 继续持有 SHM/端口。 */
         setpgid(0, 0);
@@ -1023,62 +1098,95 @@ static pid_t launch_node_process(const NodeDesc* nd, const char* self_exe,
         perror("execv"); _exit(1);
     }
     setpgid(pid, pid);  /* 与子进程 setpgid 竞态容忍：任一成功即可 */
+    close(ready_pipe[1]);
+    nd->ready_fd = ready_pipe[0];
+    nd->ready = false;
+    fcntl(nd->ready_fd, F_SETFL, O_NONBLOCK);
     return pid;
 #endif
 }
 
 #if !defined(_WIN32)
 /**
- * 关停全部存活子进程：SIGTERM → 限时等待 → SIGKILL 升级。
+ * 关停全部存活子进程及残留进程组：SIGTERM → 限时等待 → SIGKILL 升级。
  * 超时被强杀的节点记入 ledger（必需节点强杀使 launcher 非零退出）。
- * 只对未回收的 pid 发信号，杜绝 pid 复用误杀。
- * @return 被 SIGKILL 强杀的节点数
+ * 组长已被回收但进程组仍有成员（孙进程忽略 SIGTERM/组长先退）时，
+ * 以 kill(-pgid,0) 探活为据整组信号——此前只信号未回收组长，
+ * 组长干净退出后孙进程成孤儿 ppid=1 继续存活（⑥ R3 可靠性席 H1
+ * 亲跑实锤）。关停期回收的异常 status 也记账，不丢弃。
+ * @return 被 SIGKILL 强杀的节点/进程组数
  */
-/* 整组发信号（孙进程一并关停）；组不存在时退回单 pid。 */
-static void kill_node_group(pid_t pid, int sig) {
-    if (kill(-pid, sig) != 0 && errno == ESRCH) kill(pid, sig);
+static bool shutdown_work_remains(void) {
+    for (int i = 0; i < g_node_count; i++) {
+        NodeDesc* nd = &g_nodes[i];
+        if (nd->pid <= 0) continue;
+        if (!nd->reaped) return true;
+        if (node_group_exists(nd->pid)) return true;
+    }
+    return false;
+}
+
+static void reap_one_shutdown(StartLedger* led, NodeDesc* nd) {
+    if (nd->pid <= 0 || nd->reaped) return;
+    int status;
+    pid_t done = waitpid(nd->pid, &status, WNOHANG);
+    if (done != nd->pid && !(done < 0 && errno == ECHILD)) return;
+    nd->reaped = true;
+    if (done != nd->pid) return;
+    /* 关停窗口内崩溃（非零码/信号）记账：此前 status 丢弃，
+     * 必需节点关停期崩溃 launcher 可退 0。ledger 去重防重复。 */
+    char why[160] = "";
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+        snprintf(why, sizeof(why), "exited with code %d during shutdown",
+                 WEXITSTATUS(status));
+    else if (WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL)
+        snprintf(why, sizeof(why), "killed by signal %d during shutdown",
+                 WTERMSIG(status));
+    if (why[0]) {
+        nd->failed = true;
+        ledger_fail(led, nd, why);
+    }
 }
 
 static int shutdown_children(StartLedger* led) {
-    int alive = 0;
+    int timeout_sec = env_seconds("FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC",
+                                  5, 1, 60);
+    bool any = false;
     for (int i = 0; i < g_node_count; i++) {
         NodeDesc* nd = &g_nodes[i];
-        if (nd->pid > 0 && !nd->reaped) {
+        if (nd->pid <= 0) continue;
+        if (!nd->reaped) {
             kill_node_group(nd->pid, SIGTERM);
-            alive++;
+            if (!nd->term_sent_us)
+                nd->term_sent_us = clock_now_monotonic_wall_us();
+            any = true;
+        } else if (node_group_exists(nd->pid)) {
+            LOG_WARN("launcher",
+                     "node '%s' leader exited but its process group "
+                     "(pgid=%d) still has members — signalling "
+                     "grandchildren", nd->name, (int)nd->pid);
+            kill(-nd->pid, SIGTERM);
+            if (!nd->orphan_term_us)
+                nd->orphan_term_us = clock_now_monotonic_wall_us();
+            any = true;
         }
     }
-    if (alive == 0) return 0;
+    if (!any) return 0;
 
-    int timeout_sec = 5;
-    const char* env = getenv("FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC");
-    if (env && env[0]) {
-        int v = atoi(env);
-        if (v > 0) timeout_sec = v;
-    }
     uint64_t deadline = clock_now_monotonic_wall_us() +
                         (uint64_t)timeout_sec * 1000000ULL;
-    /* 逐 pid 回收：waitpid(-1) 会偷走非节点子进程的 status。 */
-    while (alive > 0 && clock_now_monotonic_wall_us() < deadline) {
-        bool progressed = false;
-        for (int i = 0; i < g_node_count; i++) {
-            NodeDesc* nd = &g_nodes[i];
-            if (nd->pid <= 0 || nd->reaped) continue;
-            int status;
-            pid_t done = waitpid(nd->pid, &status, WNOHANG);
-            if (done == nd->pid || (done < 0 && errno == ECHILD)) {
-                nd->reaped = true;
-                alive--;
-                progressed = true;
-            }
-        }
-        if (!progressed) usleep(50000);
+    while (shutdown_work_remains() &&
+           clock_now_monotonic_wall_us() < deadline) {
+        for (int i = 0; i < g_node_count; i++)
+            reap_one_shutdown(led, &g_nodes[i]);
+        if (shutdown_work_remains()) usleep(50000);
     }
 
     int killed = 0;
     for (int i = 0; i < g_node_count; i++) {
         NodeDesc* nd = &g_nodes[i];
-        if (nd->pid > 0 && !nd->reaped) {
+        if (nd->pid <= 0) continue;
+        if (!nd->reaped) {
             char why[160];
             snprintf(why, sizeof(why),
                      "ignored SIGTERM for %ds during shutdown — SIGKILL",
@@ -1087,40 +1195,76 @@ static int shutdown_children(StartLedger* led) {
             ledger_fail(led, nd, why);
             kill_node_group(nd->pid, SIGKILL);
             killed++;
+        } else if (node_group_exists(nd->pid)) {
+            char why[192];
+            snprintf(why, sizeof(why),
+                     "process group remained %ds after leader exit "
+                     "(grandchildren ignored SIGTERM) — SIGKILL",
+                     timeout_sec);
+            nd->failed = true;
+            ledger_fail(led, nd, why);
+            kill(-nd->pid, SIGKILL);
+            killed++;
         }
     }
-    /* SIGKILL 后限时回收：D 状态（不可中断睡眠）子进程仍可永久挂，
-     * 不许阻塞 waitpid 把 launcher 一起拖死；超时点名放弃回收。 */
+    /* SIGKILL 后限时回收：D 状态子进程/孙进程仍可永久挂，不许
+     * 阻塞 waitpid 把 launcher 一起拖死；超时点名放弃。 */
     uint64_t kill_deadline = clock_now_monotonic_wall_us() + 5000000ULL;
+    while (shutdown_work_remains() &&
+           clock_now_monotonic_wall_us() < kill_deadline) {
+        for (int i = 0; i < g_node_count; i++)
+            reap_one_shutdown(led, &g_nodes[i]);
+        if (shutdown_work_remains()) usleep(50000);
+    }
     for (int i = 0; i < g_node_count; i++) {
         NodeDesc* nd = &g_nodes[i];
-        if (nd->pid <= 0 || nd->reaped) continue;
-        for (;;) {
-            int status;
-            pid_t done = waitpid(nd->pid, &status, WNOHANG);
-            if (done == nd->pid || (done < 0 && errno == ECHILD)) {
-                nd->reaped = true;
-                break;
-            }
-            if (clock_now_monotonic_wall_us() >= kill_deadline) {
-                LOG_ERROR("launcher",
-                          "node '%s' (pid=%d) not reaped within 5s after "
-                          "SIGKILL (uninterruptible sleep?) — abandoning reap",
-                          nd->name, (int)nd->pid);
-                break;
-            }
-            usleep(50000);
-        }
+        if (nd->pid > 0 && (!nd->reaped || node_group_exists(nd->pid)))
+            LOG_ERROR("launcher",
+                      "node '%s' (pid=%d) still present 5s after "
+                      "SIGKILL (uninterruptible sleep?) — abandoning",
+                      nd->name, (int)nd->pid);
+        if (nd->ready_fd >= 0) { close(nd->ready_fd); nd->ready_fd = -1; }
     }
     return killed;
 }
-#endif
 
-#if !defined(_WIN32)
+/* depends 运行时传递级联：任一依赖失败，全部传递依赖者前提不成立。
+ * 必需依赖者记失败并要求关停全队；可选依赖者记降级并 SIGTERM 其
+ * 进程组（此前只级联直接必需依赖者，A(optional)←B(optional)←
+ * C(required) 中 A 死后 B/C 照常运行，⑥ R3 架构席 H1）。 */
+static void cascade_dependents(StartLedger* led, bool* required_died) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int i = 0; i < g_node_count; i++) {
+            NodeDesc* dep = &g_nodes[i];
+            if (dep->failed || !dep->auto_start || dep->replay_disabled)
+                continue;
+            const char* bad = failed_dependency(dep);
+            if (!bad) continue;
+            char why[192];
+            snprintf(why, sizeof(why), "dependency '%s' failed", bad);
+            dep->failed = true;
+            ledger_fail(led, dep, why);
+            changed = true;
+            if (!dep->optional) {
+                *required_died = true;
+            } else if (dep->pid > 0 && !dep->reaped) {
+                LOG_WARN("launcher",
+                         "stopping optional dependent '%s' "
+                         "(dependency '%s' failed)", dep->name, bad);
+                kill_node_group(dep->pid, SIGTERM);
+                dep->term_sent_us = clock_now_monotonic_wall_us();
+            }
+        }
+    }
+}
+
 /**
  * 非阻塞回收已退出子进程并按契约记账。
  * 异常退出 = 非零码 / 信号 / 提前退出（duration 未到或无限运行中退出）。
- * 可选节点死亡若有必需节点依赖它，级联记必需失败。
+ * 异常死亡触发传递级联；组长回收后进程组残留（孙进程）立即
+ * SIGTERM 整组，监护/关停负责升级 SIGKILL。
  * @return 本轮回收数；*required_died 置 true 表示有必需节点异常退出
  *         （或级联），调用方应关停 pipeline。
  */
@@ -1135,6 +1279,17 @@ static int reap_exited_children(StartLedger* led, uint64_t start_us,
         if (done != nd->pid) continue;
         nd->reaped = true;
         reaped++;
+        if (nd->ready_fd >= 0) { close(nd->ready_fd); nd->ready_fd = -1; }
+        /* 孙进程残留：组长已回收但组内还有成员，立即整组 SIGTERM，
+         * 不等关停阶段（否则可选节点孙进程整轮运行期持有 SHM/端口）。 */
+        if (node_group_exists(nd->pid)) {
+            LOG_WARN("launcher",
+                     "node '%s' leader exited but process group "
+                     "(pgid=%d) remains — SIGTERM to grandchildren",
+                     nd->name, (int)nd->pid);
+            kill(-nd->pid, SIGTERM);
+            nd->orphan_term_us = clock_now_monotonic_wall_us();
+        }
         double elapsed = (double)(clock_now_monotonic_wall_us() - start_us) / 1e6;
         char why[256] = "";
         if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
@@ -1157,30 +1312,66 @@ static int reap_exited_children(StartLedger* led, uint64_t start_us,
         }
         nd->failed = true;
         ledger_fail(led, nd, why);
-        if (!nd->optional) {
-            *required_died = true;
-            continue;
-        }
-        /* depends 级联：必需节点依赖的可选节点死了，运行前提不成立 */
-        for (int i = 0; i < g_node_count; i++) {
-            NodeDesc* dep = &g_nodes[i];
-            if (dep->optional || dep->failed || !dep->auto_start ||
-                dep->replay_disabled)
-                continue;
-            for (int d = 0; d < dep->depends_count; d++) {
-                if (strcmp(dep->depends[d], nd->name) == 0) {
-                    char cwhy[192];
-                    snprintf(cwhy, sizeof(cwhy),
-                             "dependency '%s' died", nd->name);
-                    dep->failed = true;
-                    ledger_fail(led, dep, cwhy);
-                    *required_died = true;
-                    break;
-                }
-            }
-        }
+        if (!nd->optional) *required_died = true;
+        cascade_dependents(led, required_died);
     }
     return reaped;
+}
+
+/* readiness 回执轮询：host init+start 成功后写 1 字节。 */
+static bool poll_node_ready(NodeDesc* nd) {
+    if (nd->ready) return true;
+    if (nd->ready_fd < 0) return false;
+    char buf;
+    ssize_t n = read(nd->ready_fd, &buf, 1);
+    if (n > 0) {
+        nd->ready = true;
+        close(nd->ready_fd); nd->ready_fd = -1;
+        return true;
+    }
+    if (n == 0) {  /* EOF：host 未报告 ready 就退出/关 fd */
+        close(nd->ready_fd); nd->ready_fd = -1;
+    }
+    return false;
+}
+
+/* 有界 settle：等节点报告 ready 或退出，期间持续回收记账（含级联）。
+ * 超时返回 false，调用方按「init/start 楔死」记账并关停该节点。 */
+static bool settle_node_ready(StartLedger* led, uint64_t start_us,
+                              int duration, NodeDesc* nd,
+                              uint64_t deadline_us, bool* required_died) {
+    while (g_running && nd->pid > 0 && !nd->reaped) {
+        if (poll_node_ready(nd)) return true;
+        bool died = false;
+        reap_exited_children(led, start_us, duration, &died);
+        if (died) *required_died = true;
+        if (nd->reaped) break;
+        if (clock_now_monotonic_wall_us() >= deadline_us) break;
+        usleep(20000);
+    }
+    return poll_node_ready(nd);
+}
+
+static int start_settle_sec(void) {
+    return env_seconds("FLOW_LAUNCHER_START_SETTLE_SEC", 10, 1, 120);
+}
+
+/* settle 超时裁决：节点存活但未报告 ready = init/start 楔死或慢到
+ * 超界，记失败并 SIGTERM 其进程组（监护/关停升级 SIGKILL）。 */
+static void fail_unready_node(StartLedger* led, NodeDesc* nd,
+                              int settle_sec, bool* required_died) {
+    char why[192];
+    snprintf(why, sizeof(why),
+             "did not report start-ready within %ds "
+             "(init/start wedged or too slow)", settle_sec);
+    nd->failed = true;
+    ledger_fail(led, nd, why);
+    if (!nd->optional) *required_died = true;
+    if (nd->pid > 0 && !nd->reaped) {
+        kill_node_group(nd->pid, SIGTERM);
+        nd->term_sent_us = clock_now_monotonic_wall_us();
+    }
+    cascade_dependents(led, required_died);
 }
 #endif
 
@@ -1219,11 +1410,31 @@ static int run_multi_process_mode(int duration, int stagger_ms,
             continue;
         }
         if (nd->failed) continue;  /* 已被级联记账，不再拉起 */
-        /* spawn 前回收已死依赖并复查级联：可选依赖 fork/init/start
-         * 失败时必需依赖者不许照常拉起（⑥ R2）。 */
+        /* spawn 前有界 settle 依赖：等每个依赖报告 init+start 成功
+         * 或退出。可选依赖慢失败（teardown 慢于 stagger）时快照式
+         * reap 看不到死亡，必需依赖者照常拉起——settle 把判定从
+         * 快照升级为有界确认（⑥ R3 可靠性席 H2）。 */
         bool dep_died = false;
         reap_exited_children(&led, start_us, duration, &dep_died);
         if (dep_died) break;
+        if (nd->failed) continue;  /* settle 前级联已记账 */
+        for (int d = 0; d < nd->depends_count && g_running; d++) {
+            int dep_idx = find_node_index(nd->depends[d]);
+            if (dep_idx < 0) continue;
+            NodeDesc* dep = &g_nodes[dep_idx];
+            if (dep->pid <= 0 || dep->reaped || dep->failed) continue;
+            int settle_sec = start_settle_sec();
+            uint64_t dl = clock_now_monotonic_wall_us() +
+                          (uint64_t)settle_sec * 1000000ULL;
+            if (!settle_node_ready(&led, start_us, duration, dep, dl,
+                                   &dep_died) &&
+                g_running && !dep->reaped && !dep->failed)
+                fail_unready_node(&led, dep, settle_sec, &dep_died);
+            if (dep_died) break;
+        }
+        if (!g_running) { interrupted = true; break; }
+        if (dep_died) break;
+        if (nd->failed) continue;
         const char* bad_dep = failed_dependency(nd);
         if (bad_dep) {
             char why[160];
@@ -1250,14 +1461,48 @@ static int run_multi_process_mode(int duration, int stagger_ms,
         usleep((unsigned)stagger_ms * 1000);
     }
 
-    /* 摘要前先扫一遍已死子进程：init 失败的 host 在 stagger 期间就
-     * 退出了，不许先打 all nodes started 再发现。 */
+    /* 摘要前 settle 全部已 spawn 节点：等 ready 回执或退出。慢失败
+     * 的唯一可选节点此前摘要时 alive=1 报 all started、随后死亡
+     * 退 0；init/start 楔死节点此前靠 pid 存活冒充 started。
+     * settle 超时记失败并关停该节点（⑥ R3）。 */
     bool required_died = false;
     reap_exited_children(&led, start_us, duration, &required_died);
+    if (g_running && !required_died) {
+        int settle_sec = start_settle_sec();
+        uint64_t dl = clock_now_monotonic_wall_us() +
+                      (uint64_t)settle_sec * 1000000ULL;
+        for (int i = 0; i < g_node_count && g_running; i++) {
+            NodeDesc* nd = &g_nodes[i];
+            if (nd->pid <= 0 || nd->reaped || nd->failed) continue;
+            if (!settle_node_ready(&led, start_us, duration, nd, dl,
+                                   &required_died) &&
+                g_running && !nd->reaped && !nd->failed)
+                fail_unready_node(&led, nd, settle_sec, &required_died);
+            if (required_died) break;
+        }
+    }
+    if (!g_running && attempted_spawn > 0 && !required_died &&
+        led.required_failed == 0) {
+        /* settle 期间被打断：摘要未打，不报 partial pipeline started。
+         * 但若全部节点已 ready 且 duration 已到属正常收尾，交给
+         * 下面的零运行/完成判定，不误报中断。 */
+        bool all_ready = true;
+        for (int i = 0; i < g_node_count; i++)
+            if (g_nodes[i].pid > 0 && !g_nodes[i].reaped &&
+                !g_nodes[i].ready)
+                all_ready = false;
+        if (!all_ready) interrupted = true;
+    }
     if (interrupted && attempted_spawn < eligible) {
         LOG_ERROR("launcher", "interrupted during startup (%d/%d node(s) "
                   "attempted) — not reporting a partial pipeline as started",
                   attempted_spawn, eligible);
+        shutdown_children(&led);
+        return ERR_INTERNAL;
+    }
+    if (interrupted) {
+        LOG_ERROR("launcher", "interrupted during startup settle — "
+                  "not reporting a partial pipeline as started");
         shutdown_children(&led);
         return ERR_INTERNAL;
     }
@@ -1273,8 +1518,20 @@ static int run_multi_process_mode(int duration, int stagger_ms,
      * 全部可选子进程 init 即死也报 running 退 0。 */
     int alive_now = 0;
     for (int i = 0; i < g_node_count; i++)
-        if (g_nodes[i].pid > 0 && !g_nodes[i].reaped) alive_now++;
+        if (g_nodes[i].pid > 0 && !g_nodes[i].reaped && !g_nodes[i].failed)
+            alive_now++;
     if (alive_now == 0 && !(replay && replay->enabled)) {
+        double elapsed =
+            (double)(clock_now_monotonic_wall_us() - start_us) / 1e6;
+        bool completed = duration > 0 &&
+            elapsed >= (double)duration - (duration >= 10 ? 1.0 : 0.2);
+        shutdown_children(&led);  /* 收残留进程组/楔死可选节点 */
+        if (completed && led.required_failed == 0) {
+            LOG_INFO("launcher",
+                     "all node process(es) completed during startup "
+                     "settle (%.1fs)", elapsed);
+            return 0;
+        }
         LOG_ERROR("launcher",
                   "0 node process(es) running (%d configured, %d started, "
                   "%d optional failed [%s]) — refusing to idle as if running",
@@ -1282,12 +1539,18 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                   led.optional_names);
         return ERR_NOT_FOUND;
     }
+    int ready_now = 0;
+    for (int i = 0; i < g_node_count; i++)
+        if (g_nodes[i].ready) ready_now++;
     if (led.optional_failed > 0)
         LOG_WARN("launcher", "DEGRADED: %d optional node(s) failed [%s]; "
-                 "%d node process(es) running (%ds)",
-                 led.optional_failed, led.optional_names, alive_now, duration);
+                 "%d node process(es) running (%d reported ready, %ds)",
+                 led.optional_failed, led.optional_names, alive_now,
+                 ready_now, duration);
     else
-        LOG_INFO("launcher", "all nodes started (%d node process(es), %ds) — dashboard: http://localhost:8800", alive_now, duration);
+        LOG_INFO("launcher", "all nodes started (%d reported ready, "
+                 "%d still running, %ds) — dashboard: http://localhost:8800",
+                 ready_now, alive_now, duration);
 
     int run_rc = 0;
     if (replay && replay->enabled && replay_bus && replay_transport && g_running) {
@@ -1311,12 +1574,8 @@ static int run_multi_process_mode(int duration, int stagger_ms,
      * init 时间（FLOW_LAUNCHER_DURATION_GRACE_SEC 可调，缺省 5s）。 */
     uint64_t deadline_us = 0;
     if (duration > 0 && !(replay && replay->enabled)) {
-        int grace_sec = 5;
-        const char* genv = getenv("FLOW_LAUNCHER_DURATION_GRACE_SEC");
-        if (genv && genv[0]) {
-            int v = atoi(genv);
-            if (v >= 0) grace_sec = v;
-        }
+        int grace_sec = env_seconds("FLOW_LAUNCHER_DURATION_GRACE_SEC",
+                                    5, 0, 60);
         /* host 的 duration 从各自 fork 后起算，最后一个节点晚
          * stagger*eligible 才退出，截止必须把这段算进去，否则健康
          * pipeline 也会被误报 forcing shutdown。 */
@@ -1324,19 +1583,10 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                       (uint64_t)(duration + grace_sec) * 1000000ULL +
                       (uint64_t)stagger_ms * (uint64_t)eligible * 1000ULL;
     }
+    /* forcing 后节点接 SIGTERM 干净退出算成功（launcher 强制关停
+     * 本身是契约动作），但被 SIGKILL/异常 status 记账后非零；
+     * 口径明说，不把 deadline 误读为硬失败门（⑥ R3 架构席 G3）。 */
     while (g_running) {
-        int alive = 0;
-        for (int i = 0; i < g_node_count; i++)
-            if (g_nodes[i].pid > 0 && !g_nodes[i].reaped) alive++;
-        if (alive == 0) break;
-        if (deadline_us && clock_now_monotonic_wall_us() >= deadline_us) {
-            LOG_WARN("launcher",
-                     "duration %ds + grace expired with %d node process(es) "
-                     "still alive — forcing shutdown (wedged stop/init?)",
-                     duration, alive);
-            break;
-        }
-
         bool died = false;
         int n = reap_exited_children(&led, start_us, duration, &died);
         if (died) {
@@ -1344,6 +1594,70 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                       "required node died [%s] — shutting down pipeline",
                       led.required_names);
             run_rc = ERR_INTERNAL;
+            break;
+        }
+        /* 升级：级联已 SIGTERM 的可选依赖者/残留进程组超时未退
+         * → SIGKILL，不让楔死可选节点整轮挂着。 */
+        uint64_t now_us = clock_now_monotonic_wall_us();
+        int shutdown_sec = env_seconds(
+            "FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC", 5, 1, 60);
+        for (int i = 0; i < g_node_count; i++) {
+            NodeDesc* nd = &g_nodes[i];
+            if (nd->pid <= 0) continue;
+            if (!nd->reaped && nd->failed && nd->term_sent_us &&
+                now_us - nd->term_sent_us >=
+                    (uint64_t)shutdown_sec * 1000000ULL) {
+                LOG_WARN("launcher",
+                         "node '%s' ignored cascade SIGTERM for %ds "
+                         "— SIGKILL", nd->name, shutdown_sec);
+                kill_node_group(nd->pid, SIGKILL);
+                nd->term_sent_us = now_us;
+            }
+            if (nd->reaped && nd->orphan_term_us &&
+                now_us - nd->orphan_term_us >=
+                    (uint64_t)shutdown_sec * 1000000ULL &&
+                node_group_exists(nd->pid)) {
+                char why[192];
+                snprintf(why, sizeof(why),
+                         "process group remained %ds after leader "
+                         "exit (grandchildren ignored SIGTERM) "
+                         "— SIGKILL", shutdown_sec);
+                nd->failed = true;
+                ledger_fail(&led, nd, why);
+                kill(-nd->pid, SIGKILL);
+                nd->orphan_term_us = now_us;
+            }
+        }
+        int alive = 0;
+        for (int i = 0; i < g_node_count; i++)
+            if (g_nodes[i].pid > 0 && !g_nodes[i].reaped &&
+                !g_nodes[i].failed)
+                alive++;
+        if (alive == 0) {
+            /* 运行中归零：摘要时有节点在跑，duration 未到全部死亡
+             * （含全可选慢失败）不得退 0。此前 alive=0 直接 break
+             * 且 run_rc=0（⑥ R3 架构席 G1/可靠性席 H2）。 */
+            double elapsed =
+                (double)(clock_now_monotonic_wall_us() - start_us) / 1e6;
+            bool completed = duration > 0 &&
+                elapsed >= (double)duration -
+                               (duration >= 10 ? 1.0 : 0.2);
+            if (!completed && !(replay && replay->enabled)) {
+                LOG_ERROR("launcher",
+                          "0 node process(es) running after %.1fs "
+                          "(duration=%ds, %d optional failed [%s]) — "
+                          "pipeline died out, not a clean run",
+                          elapsed, duration, led.optional_failed,
+                          led.optional_names);
+                if (run_rc == 0) run_rc = ERR_NOT_FOUND;
+            }
+            break;
+        }
+        if (deadline_us && clock_now_monotonic_wall_us() >= deadline_us) {
+            LOG_WARN("launcher",
+                     "duration %ds + grace expired with %d node process(es) "
+                     "still alive — forcing shutdown (wedged stop/init?)",
+                     duration, alive);
             break;
         }
         if (n == 0) usleep(100000);
