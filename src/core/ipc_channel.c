@@ -251,23 +251,49 @@ static bool ipc_recv_state_transition(int* state, int to,
 #else
 #define IPC_TLS _Thread_local
 #endif
-static IPC_TLS const void* ipc_tls_delivery_channel;
-static IPC_TLS uint64_t    ipc_tls_delivery_epoch;
-typedef struct {
-    const void* channel;
-    uint64_t    epoch;
+/* The stamp is a STACK, not a single slot (R12): a callback
+ * may nest recv_once on another channel, whose callback may
+ * nest back -- with a single slot the innermost stamp hid
+ * every outer delivery, so close/stop of an OUTER channel
+ * from the innermost callback was not refused and drain-
+ * waited on its own stack frame forever (both review seats
+ * reproduced the hang). Each delivery site keeps its stamp
+ * node on its own stack frame and links it for the callback
+ * batch; close/stop refuse if the channel appears at ANY
+ * depth, and get_epoch returns the innermost stamp for the
+ * channel (the frame currently being delivered for it). */
+typedef struct IpcDeliveryStamp {
+    const void*              channel;
+    uint64_t                 epoch;
+    struct IpcDeliveryStamp* prev;
 } IpcDeliveryStamp;
-static IpcDeliveryStamp ipc_delivery_stamp_push(const void* ch,
-                                                uint64_t epoch) {
-    IpcDeliveryStamp prev = { ipc_tls_delivery_channel,
-                              ipc_tls_delivery_epoch };
-    ipc_tls_delivery_channel = ch;
-    ipc_tls_delivery_epoch   = epoch;
-    return prev;
+static IPC_TLS IpcDeliveryStamp* ipc_tls_delivery_top;
+static void ipc_delivery_stamp_push(IpcDeliveryStamp* stamp,
+                                    const void* ch, uint64_t epoch) {
+    stamp->channel = ch;
+    stamp->epoch   = epoch;
+    stamp->prev    = ipc_tls_delivery_top;
+    ipc_tls_delivery_top = stamp;
 }
-static void ipc_delivery_stamp_pop(IpcDeliveryStamp prev) {
-    ipc_tls_delivery_channel = prev.channel;
-    ipc_tls_delivery_epoch   = prev.epoch;
+static void ipc_delivery_stamp_pop(IpcDeliveryStamp* stamp) {
+    /* Deliveries nest strictly (push/pop bracket the callback
+     * batch on the same thread), so the top must be ours. */
+    if (ipc_tls_delivery_top == stamp)
+        ipc_tls_delivery_top = stamp->prev;
+}
+static bool ipc_delivery_in_stack(const void* ch) {
+    for (IpcDeliveryStamp* s = ipc_tls_delivery_top; s; s = s->prev)
+        if (s->channel == ch) return true;
+    return false;
+}
+static bool ipc_delivery_epoch_for(const void* ch, uint64_t* epoch_out) {
+    for (IpcDeliveryStamp* s = ipc_tls_delivery_top; s; s = s->prev) {
+        if (s->channel == ch) {
+            if (epoch_out) *epoch_out = s->epoch;
+            return true;
+        }
+    }
+    return false;
 }
 
 /* 槽内消息的结构完整性（防外来/撕裂写入被当正常消息解析）。 */
@@ -816,11 +842,11 @@ static unsigned __stdcall win_recv_thread_fn(void* arg) {
             delivered = 1;
             MessageCallback cbs[8]; void* datas[8];
             int n = win_snapshot_callbacks(ch, cbs, datas);
-            IpcDeliveryStamp prev =
-                ipc_delivery_stamp_push(ch, frame_epoch);
+            IpcDeliveryStamp stamp;
+            ipc_delivery_stamp_push(&stamp, ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 if (cbs[i]) cbs[i](&msg, datas[i]);
-            ipc_delivery_stamp_pop(prev);
+            ipc_delivery_stamp_pop(&stamp);
         }
         if (delivered) continue;
         win_state_lock(ch);
@@ -1149,7 +1175,7 @@ void ipc_channel_close(IpcChannel* ch) {
     win_state_lock(ch);
     bool self = (ch->recv_state == IPC_RECV_RUNNING &&
                  ch->recv_thread_id == GetCurrentThreadId()) ||
-                ipc_tls_delivery_channel == (const void*)ch;
+                ipc_delivery_in_stack((const void*)ch);
     win_state_unlock(ch);
     if (self) {
         fprintf(stderr, "[ipc_channel] close from recv callback "
@@ -1331,7 +1357,7 @@ void ipc_channel_stop(IpcChannel* ch) {
     win_state_lock(ch);
     bool self = (ch->recv_state == IPC_RECV_RUNNING &&
                  ch->recv_thread_id == GetCurrentThreadId()) ||
-                ipc_tls_delivery_channel == (const void*)ch;
+                ipc_delivery_in_stack((const void*)ch);
     win_state_unlock(ch);
     if (self) {
         fprintf(stderr, "[ipc_channel] stop from recv callback "
@@ -1361,11 +1387,11 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
              * frame is still heading into user_data that the
              * closer may free. Self-close/stop from the
              * callback is refused via the TLS stamp. */
-            IpcDeliveryStamp prev =
-                ipc_delivery_stamp_push(ch, frame_epoch);
+            IpcDeliveryStamp stamp;
+            ipc_delivery_stamp_push(&stamp, ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 if (cbs[i]) cbs[i](&msg, datas[i]);
-            ipc_delivery_stamp_pop(prev);
+            ipc_delivery_stamp_pop(&stamp);
             win_exit_op(ch);
             return ERR_OK;
         }
@@ -1382,8 +1408,9 @@ uint64_t ipc_channel_get_epoch(IpcChannel* ch) {
     /* Inside a delivery callback: the frame's stamped epoch
      * (R10), even if a concurrent close has begun -- the
      * frame was read from that generation. */
-    if (ipc_tls_delivery_channel == (const void*)ch)
-        return ipc_tls_delivery_epoch;
+    uint64_t stamped_epoch = 0;
+    if (ipc_delivery_epoch_for((const void*)ch, &stamped_epoch))
+        return stamped_epoch;
     /* Outside delivery: closing reports 0 like the other
      * getters (R10); a retained tombstone must not keep
      * reporting its last generation as if still bound.
@@ -2396,7 +2423,7 @@ void ipc_channel_release(IpcChannel* ch) {
 void ipc_channel_close(IpcChannel* ch) {
     if (!ch) return;
     if (ipc_is_recv_thread(ch) ||
-        ipc_tls_delivery_channel == (const void*)ch) {
+        ipc_delivery_in_stack((const void*)ch)) {
         fprintf(stderr, "[ipc_channel] close from recv callback "
                         "refused (would self-join)\n");
         return;
@@ -2819,11 +2846,11 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
         CbEntry cbs[IPC_MAX_CALLBACKS];
         int n = got ? ipc_snapshot_callbacks(ch, cbs) : 0;
         if (got) {
-            IpcDeliveryStamp prev =
-                ipc_delivery_stamp_push(ch, frame_epoch);
+            IpcDeliveryStamp stamp;
+            ipc_delivery_stamp_push(&stamp, ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 cbs[i].cb(&msg, cbs[i].user_data);
-            ipc_delivery_stamp_pop(prev);
+            ipc_delivery_stamp_pop(&stamp);
             ipc_exit_op(ch);
             return 0;
         }
@@ -2848,11 +2875,11 @@ static void* recv_thread_fn(void* arg) {
                try_read_one(ch, &msg, &frame_epoch) == 0) {
             CbEntry cbs[IPC_MAX_CALLBACKS];
             int n = ipc_snapshot_callbacks(ch, cbs);
-            IpcDeliveryStamp prev =
-                ipc_delivery_stamp_push(ch, frame_epoch);
+            IpcDeliveryStamp stamp;
+            ipc_delivery_stamp_push(&stamp, ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 cbs[i].cb(&msg, cbs[i].user_data);
-            ipc_delivery_stamp_pop(prev);
+            ipc_delivery_stamp_pop(&stamp);
             drained = 1;
         }
         if (!drained &&
@@ -2927,7 +2954,7 @@ int ipc_channel_start(IpcChannel* ch) {
 void ipc_channel_stop(IpcChannel* ch) {
     if (!ch) return;
     if (ipc_is_recv_thread(ch) ||
-        ipc_tls_delivery_channel == (const void*)ch) {
+        ipc_delivery_in_stack((const void*)ch)) {
         fprintf(stderr, "[ipc_channel] stop from recv callback "
                         "refused (would self-join)\n");
         return;
@@ -2944,8 +2971,9 @@ uint64_t ipc_channel_get_epoch(IpcChannel* ch) {
     /* Inside a delivery callback: the frame's stamped epoch
      * (R10), even if a concurrent close has begun -- the
      * frame was read from that generation. */
-    if (ipc_tls_delivery_channel == (const void*)ch)
-        return ipc_tls_delivery_epoch;
+    uint64_t stamped_epoch = 0;
+    if (ipc_delivery_epoch_for((const void*)ch, &stamped_epoch))
+        return stamped_epoch;
     /* Outside delivery: closing reports 0 like the other
      * getters (R10); a retained tombstone must not keep
      * reporting its last generation as if still bound.

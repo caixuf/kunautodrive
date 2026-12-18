@@ -21,10 +21,15 @@
  *     discards the whole snapshot (never deliver OLD0+NEW1
  *     splices). Non-final chunks must be full
  *     (DASHBOARD_CHUNK_DATA_SIZE bytes, no NUL): a short
- *     non-final chunk is malformed and poisons its seq --
- *     total length is computed from full chunks, so accepting
- *     a short one would splice residual bytes of a previous
- *     snapshot into the delivered JSON (R11).
+ *     non-final chunk is malformed -- total length is
+ *     computed from full chunks, so accepting a short one
+ *     would splice residual bytes of a previous snapshot
+ *     into the delivered JSON (R11). Inside the partial
+ *     being assembled it poisons that seq; for a never-seen
+ *     far-future seq it is only dropped, never raising the
+ *     barrier over legitimate snapshots (R12). Chunks
+ *     stamped with a retired epoch are dropped, never
+ *     re-adopted over a newer generation (R12).
  *   - Seq is monotonic per epoch (R11): chunks at or below the
  *     last delivered/superseded seq, or below the highest seq
  *     seen, are stale and dropped, so an old snapshot can
@@ -58,9 +63,15 @@
  *     nested ipc_channel_recv_once() from inside the callback
  *     self-deadlock on POSIX (non-recursive mutex) while
  *     Windows CRITICAL_SECTION recursed -- platform-divergent
- *     semantics. A nested delivery for the same state skips
- *     delivery_lock (TLS-detected; the outer frame holds it)
- *     and delivers reentrantly, identically on both platforms.
+ *     semantics. A nested delivery for a state already on
+ *     this thread's delivery STACK skips delivery_lock (the
+ *     outer frame holds it) and delivers reentrantly,
+ *     identically on both platforms. The stack -- not a
+ *     single TLS slot (R12) -- is what makes an A->B->A
+ *     callback cycle work: with one slot the innermost
+ *     state hid A, the inner A delivery re-took A's
+ *     delivery_lock, and POSIX self-deadlocked while Windows
+ *     recursed, reviving the divergence in cycle form.
  *   - dashboard_bridge_subscriber_close() from inside ANY
  *     dashboard delivery callback is refused (TLS, checked
  *     before the registry is touched): closing another
@@ -137,11 +148,40 @@ typedef struct {
     int      seq_high_water_valid;
     uint32_t seq_barrier;
     int      seq_barrier_valid;
+    /* Retired epochs (R12): generations already superseded.
+     * Concurrent recv_once callers can read a frame under
+     * the old epoch, lose the race into on_raw_chunk to a
+     * new-epoch frame, and arrive afterwards -- adopting
+     * the old epoch back would reset seq monotonicity and
+     * deliver the stale snapshot after the newer one. A
+     * chunk stamped with a retired epoch is dropped, never
+     * re-adopted. Ring of the last 16 retirements; a frame
+     * delayed across more generations than that is also
+     * far past the channel freshness gate. */
+    uint64_t retired_epochs[16];
+    int      retired_next;
 } BridgeSubState;
 
-/* Thread currently inside on_raw_chunk for this state, for
- * self-close detection (R10). */
-static BRIDGE_TLS BridgeSubState* tls_delivering_state;
+/* Delivery stack for this thread (R12): one node per
+ * on_raw_chunk frame currently inside the user callback,
+ * kept on that frame's stack. A single TLS slot (R10/R11)
+ * hid outer deliveries during cross-subscriber nesting:
+ * A callback -> recv_once(B) -> B callback -> recv_once(A)
+ * saw only B and re-took A's delivery_lock (POSIX
+ * self-deadlock, Windows recursion). Membership at any
+ * depth means this thread already holds that state's
+ * delivery_lock in an outer frame. */
+typedef struct BridgeDeliveryFrame {
+    BridgeSubState*             st;
+    struct BridgeDeliveryFrame* prev;
+} BridgeDeliveryFrame;
+static BRIDGE_TLS BridgeDeliveryFrame* tls_delivery_top;
+
+static int bridge_delivery_in_stack(const BridgeSubState* st) {
+    for (BridgeDeliveryFrame* fr = tls_delivery_top; fr; fr = fr->prev)
+        if (fr->st == st) return 1;
+    return 0;
+}
 
 static void bridge_reset_partial(BridgeSubState* st) {
     st->current_seq     = 0;
@@ -228,13 +268,17 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
     const DashboardChunk* chunk = (const DashboardChunk*)message_bus_message_data(msg);
     if (!chunk) return;
 
-    /* Nested delivery for this same state (callback called
-     * ipc_channel_recv_once): the outer frame holds
-     * delivery_lock on this thread; taking it again would
-     * deadlock on POSIX and recurse on Windows (R11).
-     * Deliver reentrantly instead -- the state lock is free
-     * because the outer callback runs outside it. */
-    int nested = (tls_delivering_state == st);
+    /* Nested delivery for a state already on this thread's
+     * delivery stack (callback nested recv_once, possibly
+     * through other subscribers A->B->A): an outer frame
+     * holds delivery_lock on this thread; taking it again
+     * would deadlock on POSIX and recurse on Windows
+     * (R11/R12). Deliver reentrantly instead -- the state
+     * lock is free because outer callbacks run outside it.
+     * Ordering note: the inner snapshot delivers before the
+     * outer callback returns; that is the nested caller's
+     * explicit request, same as the R11 same-state case. */
+    int nested = bridge_delivery_in_stack(st);
     if (!nested) bridge_lock(&st->delivery_lock);
 
     char*  deliver_buf = NULL;
@@ -252,6 +296,18 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
      * resets seq monotonicity (seq restarts per epoch). */
     uint64_t epoch = ipc_channel_get_epoch(st->ch);
     if (epoch != st->current_epoch) {
+        /* Retired generation flipping back (R12): a frame
+         * read under the old epoch but delivered after a
+         * new-epoch frame must not re-adopt the old epoch
+         * and reset seq monotonicity under the newer
+         * snapshot. Drop it; current state is untouched. */
+        for (int i = 0; i < 16; i++)
+            if (epoch != 0 && st->retired_epochs[i] == epoch)
+                goto out;
+        if (st->current_epoch != 0) {
+            st->retired_epochs[st->retired_next] = st->current_epoch;
+            st->retired_next = (st->retired_next + 1) % 16;
+        }
         st->current_epoch = epoch;
         bridge_reset_partial(st);
         st->seq_high_water_valid = 0;
@@ -320,8 +376,20 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
      * assumes full chunks. Poison the seq so the snapshot
      * can never complete from later chunks either. */
     if (idx < (uint16_t)(count - 1) && payload_len != chunk_data_size) {
-        if (seq == st->current_seq) bridge_reset_partial(st);
-        bridge_raise_barrier(st, seq);
+        /* Poison only the live partial's seq (R12): a short
+         * chunk for a never-seen far-future seq must not
+         * raise the barrier to that seq -- one malformed
+         * chunk would otherwise kill every legitimate
+         * snapshot for the rest of the epoch. An unseen
+         * seq's short chunk is simply dropped (and does not
+         * advance the high-water mark); if a well-formed
+         * full set for that seq later arrives it may still
+         * complete. A short chunk inside the partial being
+         * assembled poisons that seq against resurrection. */
+        if (seq == st->current_seq) {
+            bridge_reset_partial(st);
+            bridge_raise_barrier(st, seq);
+        }
         goto out;
     }
 
@@ -404,10 +472,13 @@ out:
     bridge_unlock(&st->lock);
     if (deliver_buf) {
         if (st->callback) {
-            BridgeSubState* prev_delivering = tls_delivering_state;
-            tls_delivering_state = st;
+            BridgeDeliveryFrame frame;
+            frame.st = st;
+            frame.prev = tls_delivery_top;
+            tls_delivery_top = &frame;
             st->callback(deliver_buf, deliver_len, st->user_data);
-            tls_delivering_state = prev_delivering;
+            if (tls_delivery_top == &frame)
+                tls_delivery_top = frame.prev;
         }
         free(deliver_buf);
     }
@@ -487,7 +558,7 @@ void dashboard_bridge_subscriber_close(IpcChannel* ch) {
      * Checking first also removes the old remove-then-
      * re-register race (registry filling in the window lost
      * the state permanently). Channel(s) left running. */
-    if (tls_delivering_state != NULL) {
+    if (tls_delivery_top != NULL) {
         fprintf(stderr, "[dashboard_bridge] subscriber_close "
                         "from delivery callback refused\n");
         return;

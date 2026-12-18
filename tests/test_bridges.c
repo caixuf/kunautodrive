@@ -946,6 +946,35 @@ static void test_dashboard_bridge_chunk_shape_seq(void) {
     pthread_mutex_unlock(&s.m);
     ASSERT(head_ok, "post-rejection snapshot head wrong");
 
+    /* R12: a short chunk for a never-seen far-future seq is
+     * dropped only -- it must not raise the barrier to
+     * 100000 and kill every legitimate snapshot after it. */
+    ASSERT(publish_raw_chunk_short(pub, 100000, 0, 2, "F") == 0,
+           "pub far short");
+    ASSERT(publish_raw_chunk(pub, 1004, 0, 2, "AFTERFAR") == 0,
+           "pub 1004/0");
+    ASSERT(publish_raw_chunk(pub, 1004, 1, 2, "TAIL4") == 0,
+           "pub 1004/1");
+    ASSERT(wait_sink_received(&s, 3, 5000),
+           "far-future short chunk poisoned the barrier");
+
+    /* R12: a short chunk inside the live partial still
+     * poisons that seq -- the snapshot can never complete. */
+    ASSERT(publish_raw_chunk(pub, 1005, 0, 3, "P0") == 0, "pub 1005/0");
+    ASSERT(publish_raw_chunk_short(pub, 1005, 1, 3, "x") == 0,
+           "pub 1005 short");
+    ASSERT(publish_raw_chunk(pub, 1005, 2, 3, "P2") == 0, "pub 1005/2");
+    usleep(300000);
+    ASSERT(sink_received(&s) == 3,
+           "short chunk inside live partial completed (received=%d)",
+           sink_received(&s));
+    ASSERT(publish_raw_chunk(pub, 1006, 0, 2, "LASTHEAD") == 0,
+           "pub 1006/0");
+    ASSERT(publish_raw_chunk(pub, 1006, 1, 2, "LASTTAIL") == 0,
+           "pub 1006/1");
+    ASSERT(wait_sink_received(&s, 4, 5000),
+           "snapshot after poisoned partial not delivered");
+
     ipc_channel_stop(sub);
     free(s.last);
     dashboard_bridge_subscriber_close(sub);
@@ -1011,6 +1040,199 @@ static void test_dashboard_bridge_nested_recv_once(void) {
 
     dashboard_bridge_subscriber_close(sub);
     ipc_channel_close(pub);
+    PASS();
+}
+
+
+/* R12: cross-subscriber nested cycle A->B->A. A's callback
+ * nests recv_once(B); B's callback nests recv_once(A) again.
+ * With a single TLS slot the inner A delivery saw only B,
+ * re-took A's delivery_lock, and self-deadlocked on POSIX
+ * (Windows recursed). Delivery-stack detection must let
+ * the inner A snapshot through, in order, no hang. */
+typedef struct CycleCtx CycleCtx;
+typedef struct {
+    CycleCtx* shared;
+    int       is_a;
+} CycleSide;
+struct CycleCtx {
+    IpcChannel* pub;
+    IpcChannel* sub_a;
+    IpcChannel* sub_b;
+    _Atomic int a_received;
+    _Atomic int b_received;
+    _Atomic int nested_b_rc;
+    _Atomic int nested_a_rc;
+    char order[8];
+    _Atomic int order_n;
+    CycleSide side_a;
+    CycleSide side_b;
+};
+
+static void cycle_cb(const char* json, size_t len, void* ud) {
+    CycleSide* side = (CycleSide*)ud;
+    CycleCtx* c = side->shared;
+    int slot = atomic_fetch_add(&c->order_n, 1);
+    if (slot < 7) c->order[slot] = (len > 0) ? json[0] : '?';
+    if (side->is_a) {
+        int n = atomic_fetch_add(&c->a_received, 1);
+        if (n == 0) {
+            const char* second = "2-second";
+            dashboard_bridge_publish(c->pub, second, strlen(second));
+            int rc = ipc_channel_recv_once(c->sub_b, 3000);
+            atomic_store(&c->nested_b_rc, rc);
+        }
+    } else {
+        int n = atomic_fetch_add(&c->b_received, 1);
+        if (n == 0) {
+            int rc = ipc_channel_recv_once(c->sub_a, 3000);
+            atomic_store(&c->nested_a_rc, rc);
+        }
+    }
+}
+
+static void test_dashboard_bridge_nested_cycle(void) {
+    TEST("dashboard_bridge nested cycle A-B-A");
+    IpcChannel* pub = dashboard_bridge_publisher_open();
+    ASSERT(pub != NULL, "publisher open failed");
+    CycleCtx c;
+    memset(&c, 0, sizeof(c));
+    c.pub = pub;
+    c.side_a.shared = &c; c.side_a.is_a = 1;
+    c.side_b.shared = &c; c.side_b.is_a = 0;
+    atomic_store(&c.nested_b_rc, -99);
+    atomic_store(&c.nested_a_rc, -99);
+    IpcChannel* sub_a = NULL;
+    IpcChannel* sub_b = NULL;
+    for (int i = 0; i < 20 && !sub_a; i++) {
+        sub_a = dashboard_bridge_subscriber_open(cycle_cb, &c.side_a);
+        if (!sub_a) usleep(50000);
+    }
+    for (int i = 0; i < 20 && !sub_b; i++) {
+        sub_b = dashboard_bridge_subscriber_open(cycle_cb, &c.side_b);
+        if (!sub_b) usleep(50000);
+    }
+    ASSERT(sub_a != NULL && sub_b != NULL, "subscriber open failed");
+    c.sub_a = sub_a;
+    c.sub_b = sub_b;
+
+    const char* first = "1-first";
+    ASSERT(dashboard_bridge_publish(pub, first, strlen(first)) == 0,
+           "publish first failed");
+    /* Outer A delivery; B still has "1-first" pending, A
+     * gets "2-second" in the innermost delivery. */
+    ASSERT(ipc_channel_recv_once(sub_a, 3000) == 0,
+           "outer recv_once A failed (cycle deadlock?)");
+    ASSERT(atomic_load(&c.a_received) == 2,
+           "A received %d, want 2", atomic_load(&c.a_received));
+    ASSERT(atomic_load(&c.b_received) == 1,
+           "B received %d, want 1", atomic_load(&c.b_received));
+    ASSERT(atomic_load(&c.nested_b_rc) == 0,
+           "nested recv B rc=%d", atomic_load(&c.nested_b_rc));
+    ASSERT(atomic_load(&c.nested_a_rc) == 0,
+           "nested recv A rc=%d", atomic_load(&c.nested_a_rc));
+    ASSERT(c.order[0] == '1' && c.order[1] == '1' && c.order[2] == '2',
+           "cycle order wrong: %c%c%c",
+           c.order[0], c.order[1], c.order[2]);
+
+    dashboard_bridge_subscriber_close(sub_a);
+    dashboard_bridge_subscriber_close(sub_b);
+    ipc_channel_close(pub);
+    PASS();
+}
+
+/* R12: raw ipc cross-channel nested close of the OUTER
+ * channel. A callback nests recv_once(B); B callback tries
+ * close/stop(A). With a single TLS stamp only B was
+ * visible, so close(A) drain-waited on A's in-flight
+ * delivery -- its own stack frame -- forever. Stack
+ * detection must refuse both, leave A working, and a
+ * normal close afterwards must succeed. */
+typedef struct XCloseCtx XCloseCtx;
+typedef struct {
+    XCloseCtx* shared;
+    int        is_a;
+} XCloseSide;
+struct XCloseCtx {
+    IpcChannel* sub_a;
+    IpcChannel* sub_b;
+    _Atomic int a_received;
+    _Atomic int b_received;
+    _Atomic int nested_rc;
+    XCloseSide side_a;
+    XCloseSide side_b;
+};
+
+static void xclose_cb(const Message* msg, void* ud) {
+    (void)msg;
+    XCloseSide* side = (XCloseSide*)ud;
+    XCloseCtx* c = side->shared;
+    if (side->is_a) {
+        int n = atomic_fetch_add(&c->a_received, 1);
+        if (n == 0) {
+            int rc = ipc_channel_recv_once(c->sub_b, 3000);
+            atomic_store(&c->nested_rc, rc);
+        }
+    } else {
+        atomic_fetch_add(&c->b_received, 1);
+        /* Both must be refused (A is an outer delivery on
+         * this thread's stack), not drain-wait forever. */
+        ipc_channel_close(c->sub_a);
+        ipc_channel_stop(c->sub_a);
+    }
+}
+
+static void test_ipc_nested_close_outer_refused(void) {
+    TEST("ipc nested close of outer channel refused");
+    char name_a[96], name_b[96];
+    snprintf(name_a, sizeof(name_a), "test_xclose_a_%ld", (long)getpid());
+    snprintf(name_b, sizeof(name_b), "test_xclose_b_%ld", (long)getpid());
+    IpcChannel* pub_a = ipc_channel_open(name_a, IPC_ROLE_PUBLISHER, 8);
+    IpcChannel* pub_b = ipc_channel_open(name_b, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub_a != NULL && pub_b != NULL, "publisher open failed");
+    XCloseCtx c;
+    memset(&c, 0, sizeof(c));
+    c.side_a.shared = &c; c.side_a.is_a = 1;
+    c.side_b.shared = &c; c.side_b.is_a = 0;
+    atomic_store(&c.nested_rc, -99);
+    IpcChannel* sub_a = ipc_channel_open(name_a, IPC_ROLE_SUBSCRIBER, 8);
+    IpcChannel* sub_b = ipc_channel_open(name_b, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(sub_a != NULL && sub_b != NULL, "subscriber open failed");
+    c.sub_a = sub_a;
+    c.sub_b = sub_b;
+    ASSERT(ipc_channel_subscribe(sub_a, xclose_cb, &c.side_a) == 0,
+           "subscribe A failed");
+    ASSERT(ipc_channel_subscribe(sub_b, xclose_cb, &c.side_b) == 0,
+           "subscribe B failed");
+
+    int v = 1;
+    ASSERT(ipc_channel_publish(pub_b, "t/x", "xclose", &v, sizeof(v)) == 0,
+           "publish B failed");
+    ASSERT(ipc_channel_publish(pub_a, "t/x", "xclose", &v, sizeof(v)) == 0,
+           "publish A failed");
+    ASSERT(ipc_channel_recv_once(sub_a, 3000) == 0,
+           "outer recv_once A failed (nested close deadlock?)");
+    ASSERT(atomic_load(&c.a_received) == 1 &&
+           atomic_load(&c.b_received) == 1,
+           "nested delivery counts a=%d b=%d",
+           atomic_load(&c.a_received), atomic_load(&c.b_received));
+    ASSERT(atomic_load(&c.nested_rc) == 0,
+           "nested recv B rc=%d", atomic_load(&c.nested_rc));
+
+    /* A survived the refused close/stop: still delivers. */
+    v = 2;
+    ASSERT(ipc_channel_publish(pub_a, "t/x", "xclose", &v, sizeof(v)) == 0,
+           "publish A2 failed");
+    ASSERT(ipc_channel_recv_once(sub_a, 3000) == 0,
+           "A broken after refused nested close");
+    ASSERT(atomic_load(&c.a_received) == 2,
+           "A second delivery missing (%d)",
+           atomic_load(&c.a_received));
+
+    ipc_channel_close(sub_a);
+    ipc_channel_close(sub_b);
+    ipc_channel_close(pub_a);
+    ipc_channel_close(pub_b);
     PASS();
 }
 
@@ -2433,6 +2655,8 @@ int main(void) {
     test_dashboard_bridge_reassembly_crosstalk();
     test_dashboard_bridge_chunk_shape_seq();
     test_dashboard_bridge_nested_recv_once();
+    test_dashboard_bridge_nested_cycle();
+    test_ipc_nested_close_outer_refused();
     test_dashboard_bridge_close_drains_delivery();
     test_ipc_get_epoch_closing();
 

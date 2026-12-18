@@ -67,7 +67,12 @@ extern "C" {
  * count is dropped as crosstalk without disturbing the partial
  * (including via idx=0, R10). A duplicate idx with identical
  * content is idempotent; with different content it discards
- * the whole snapshot rather than splicing (R10).
+ * the whole snapshot rather than splicing (R10). A short
+ * non-final chunk inside the partial being assembled poisons
+ * that seq; for a never-seen far-future seq it is only dropped
+ * and never raises the barrier over legitimate snapshots
+ * (R12). Chunks stamped with a retired epoch are dropped,
+ * never re-adopted over a newer generation (R12).
  */
 typedef struct {
     uint32_t seq;                        /**< Monotonic snapshot sequence number */
@@ -129,8 +134,12 @@ IpcChannel* dashboard_bridge_subscriber_open(DashboardJsonCallback callback,
  * own or another subscriber's (refused, channels left
  * running; mutual close from callbacks could deadlock).
  * The callback itself runs outside the reassembly lock and
- * may call ipc_channel_recv_once() on its own channel for
- * nested delivery. At most 16 bridge subscribers may be open
+ * may call ipc_channel_recv_once() for nested delivery --
+ * on its own channel, or through another subscriber and
+ * back (A->B->A cycle): delivery-stack detection (R12)
+ * keeps that from re-taking a delivery lock this thread
+ * already holds, identically on POSIX and Windows. At most
+ * 16 bridge subscribers may be open
  * concurrently; opening a 17th fails explicitly with NULL.
  * @param ch Subscriber channel from dashboard_bridge_subscriber_open()
  */

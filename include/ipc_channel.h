@@ -112,7 +112,10 @@ extern "C" {
  * - close 恰好调用一次；CLOSING 期间的第二次 close 是 no-op
  *   （仍持有引用时）。回调内不得 close/stop 本通道（stop 要
  *   join 接收线程并等回调返回，自调用会自死锁，内部检测到
- *   后拒绝执行并打日志，句柄保持原状态）。
+ *   后拒绝执行并打日志，句柄保持原状态）。检测认整条投递
+ *   栈（R12）：回调嵌套 recv_once 别的通道、再在内层回调
+ *   里 close/stop 外层通道同样被拒——外层投递就在本线程
+ *   栈下层，排空等它等于等自己。
  * - close 排空在途操作、并发 stopper 等待、主 stopper join
  *   接收线程均无界（强拆即 use-after-unmap，不做超时强拆），
  *   但不静默：按 monotonic 墙钟每约 5s 打 WARN 点名 channel
