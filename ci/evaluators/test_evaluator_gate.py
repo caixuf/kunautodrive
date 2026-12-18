@@ -2320,6 +2320,148 @@ def run_all_checks() -> int:
           any("kept publishing" in x for x in _f50),
           str(_f50)[:300])
 
+    print("\n[51] ⑩ R20 负例：增长判定脱离 _win_ok 覆盖/跨度门")
+    # 短证据删增长：_a_cand 在尾窗起点前紧邻、增长跨进
+    # 尾窗后平坦，证据跨度 <1s 时 _win_ok 不成立，端点
+    # 增长与宽限段扫描整段不算，dropped>0 判发生成立；
+    # 只多一个平坦样本即 FAIL——少一个样本结论变强
+    # （架构席亲跑，有限/永久/unix 三轴同形态）。增长
+    # 判定须整体独立于 span/coverage，_win_ok 只管停滞
+    # 证明；确立写者豁免口径不变。
+    for _label51, _scn51, _pairs51, _log51 in [
+            ("finite", _scn47,
+             [(9.99, 90), (10.4, 130), (10.6, 130)],
+             _log_with(_marker.format(src="scenario", drop=5,
+                                      df=0))),
+            ("permanent", _scn_fault,
+             [(9.99, 90), (10.4, 130), (10.6, 130)],
+             _log_with(_marker.format(src="scenario", drop=5,
+                                      df=0))),
+            ("unix", _scn47,
+             [(_epoch49 + _t, _p) for _t, _p in
+              [(9.99, 90), (10.4, 130), (10.6, 130)]],
+             _log_with(_marker_anchor(5, _epoch49)))]:
+        _f51 = _score34(_scn51, _fault_custom(_pairs51), _log51)
+        check(f"{_label51} short-evidence straddle growth FAILs "
+              "despite dropped>0",
+              any("kept publishing" in x for x in _f51),
+              str(_f51)[:300])
+    # 单尾样本 / _a_cand 在宽限内：同样短证据
+    for _label51, _pairs51 in [
+            ("single tail sample", [(9.99, 90), (10.4, 130)]),
+            ("a_cand inside grace", [(9, 90), (10.4, 130)])]:
+        _f51 = _score34(
+            _scn_fault, _fault_custom(_pairs51),
+            _log_with(_marker.format(src="scenario", drop=5,
+                                     df=0)))
+        check(f"{_label51} short-evidence growth FAILs",
+              any("kept publishing" in x for x in _f51),
+              str(_f51)[:300])
+    # coverage 门同族：跨度够但尾样本未覆盖有限 fault
+    # 窗口后段（dur 10s、coverage 须 b>=13s），增长照判
+    _scn51long = dict(_scn_fault,
+                      fault_injection="sensor/lidar:8000:10000")
+    _f51 = _score34(
+        _scn51long,
+        _fault_custom([(9.99, 90), (11.5, 130)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("coverage-short evidence growth FAILs despite dropped>0",
+          any("kept publishing" in x for x in _f51),
+          str(_f51)[:300])
+    # 宽限重置重涨短证据：段扫描同样不依赖 _win_ok，
+    # 证据恰止于尾窗起点也不删增长
+    for _label51, _scn51, _pairs51 in [
+            ("finite", _scn47,
+             [(7, 70), (9, 0), (10, 90), (10.4, 90)]),
+            ("permanent", _scn_fault,
+             [(7, 70), (9, 0), (10, 90), (10.4, 90)]),
+            ("ends at tail start", _scn_fault,
+             [(7, 70), (9, 0), (10, 90)])]:
+        _f51 = _score34(
+            _scn51, _fault_custom(_pairs51),
+            _log_with(_marker.format(src="scenario", drop=5,
+                                     df=0)))
+        check(f"{_label51} grace reset+regrowth short evidence "
+              "FAILs",
+              any("kept publishing" in x for x in _f51),
+              str(_f51)[:300])
+    # 尾窗下降样本已重涨短证据：下降值计入段增长
+    _f51 = _score34(
+        _scn_fault,
+        _fault_custom([(9.99, 100), (10.4, 50), (10.6, 50)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("short-evidence tail decline already regrown FAILs",
+          any("kept publishing" in x for x in _f51),
+          str(_f51)[:300])
+    # 对照不误杀：短证据平坦 dropped>0 成立、普通宽限
+    # 排空后平坦成立、重置停 0 成立、有限 fault 结束后
+    # 恢复增长成立
+    for _label51, _scn51, _pairs51 in [
+            ("flat", _scn47,
+             [(9.99, 90), (10.4, 90), (10.6, 90)]),
+            ("grace drain", _scn_fault,
+             [(7, 70), (8, 80), (9, 90), (10, 90),
+              (10.4, 90)]),
+            ("reset stalls at zero", _scn_fault,
+             [(7, 70), (9, 0), (10, 0), (10.4, 0)]),
+            ("post-fault recovery", _scn47,
+             [(9.99, 90), (10.4, 90), (13.5, 130)])]:
+        _f51 = _score34(
+            _scn51, _fault_custom(_pairs51),
+            _log_with(_marker.format(src="scenario", drop=5,
+                                     df=0)))
+        check(f"short-evidence {_label51} proves via dropped",
+              not any("fault occurrence" in x for x in _f51),
+              str(_f51)[:300])
+    # 确立写者豁免短证据不变：宽限增长恰为合格量成立，
+    # 超出 1 条判 FAIL（与长证据同结论）
+    _est51 = [(0, 0), (5, 50), (6, 100), (7, 0), (7.5, 40),
+              (8, 80)]
+    _f51 = _score34(
+        _scn_fault,
+        _fault_custom(_est51 + [(9, 160), (10, 160),
+                                (10.4, 160)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("established writer short evidence within cap proves",
+          not any("fault occurrence" in x for x in _f51),
+          str(_f51)[:300])
+    _f51 = _score34(
+        _scn_fault,
+        _fault_custom(_est51 + [(9, 161), (10, 161),
+                                (10.4, 161)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("established writer short evidence past cap FAILs",
+          any("kept publishing" in x for x in _f51),
+          str(_f51)[:300])
+    # 同族变体：宽限峰值后又下降（端点不增长）、确立后
+    # 尾窗内再增长、极短 fault（0.2s）短证据，同样不靠
+    # _win_ok 删增长
+    _f51 = _score34(
+        _scn_fault,
+        _fault_custom([(7, 70), (9, 0), (9.5, 90), (10, 10),
+                       (10.4, 10)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("grace peak then decline short evidence FAILs",
+          any("kept publishing" in x for x in _f51),
+          str(_f51)[:300])
+    _f51 = _score34(
+        _scn_fault,
+        _fault_custom(_est51 + [(9, 160), (10, 160),
+                                (10.4, 170)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("established writer tail growth short evidence FAILs",
+          any("kept publishing" in x for x in _f51),
+          str(_f51)[:300])
+    _scn51tiny = dict(_scn_fault,
+                      fault_injection="sensor/lidar:8000:200")
+    _f51 = _score34(
+        _scn51tiny,
+        _fault_custom([(8.09, 80), (8.15, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("tiny fault short-evidence growth FAILs",
+          any("kept publishing" in x for x in _f51),
+          str(_f51)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

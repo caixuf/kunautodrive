@@ -4407,8 +4407,23 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         # 80 被整段豁免（两席亲跑）。确立证据
                         # 与豁免额度同源：只有证明了临近发布
                         # 的区间才给额度。
+                        # ⑩ R20: 增长判定整体独立于 _win_ok
+                        # ——R19 只把尾窗内段扫描独立出来，
+                        # _a_cand 端点增长与宽限重置/确立
+                        # 写者段扫描仍只在 _win_ok 时计算：
+                        # 短证据形态（9.99s pub=90 ->
+                        # 10.4s pub=130 -> 10.6s 平坦）跨度
+                        # <1s 或 coverage 不足时同一增长被
+                        # span/coverage 门整段删掉、dropped>0
+                        # 判发生成立，多一个平坦样本反而
+                        # FAIL，少一个样本结论变强（架构席
+                        # 亲跑，有限/永久/unix 三轴同逃，
+                        # 宽限重置重涨短证据同族）。_win_ok
+                        # 只管停滞证明（stall+baseline）；
+                        # 增长证据短跨度同样 FAIL，确立写者
+                        # 豁免口径不变。
                         _seg_best = (0.0, 0.0, 0.0)
-                        if _win_ok:
+                        if _a_cand and _b_cand:
                             _a_idx = max(
                                 _j for _j, (_t, _p) in enumerate(_pubs)
                                 if _after - 0.26 <= _t <= _tail_start)
@@ -4506,14 +4521,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         # 基线 INCONCLUSIVE，不误杀）。尾窗
                         # 起点恰有样本时以其为段起点（增长
                         # 区间自宽限末端起，同样无歧义）。
+                        # ⑩ R20: seed 认 _a_cand[-1] 不只恰
+                        # 在 tail_start——差 0.01s（9.99s
+                        # 样本）旧口径换结论，与端点增长同
+                        # 口径。
                         _tail_pubs = [(t, pub) for t, pub in _pubs
                                       if _tail_start < t
                                       <= _tail_end + 1e-9]
                         _tail_seg_best = (0.0, 0.0, 0.0)
                         if _tail_pubs:
                             _tail_seed = _tail_pubs[0][1]
-                            if _a_cand and _a_cand[-1][0] \
-                                    >= _tail_start - 1e-9:
+                            if _a_cand:
                                 _tail_seed = _a_cand[-1][1]
                                 _tail_scan = _tail_pubs
                             else:
@@ -4533,11 +4551,11 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         _tail_flat = bool(
                             len(_tail_pubs) >= 2
                             and _tail_seg_best[0] == 0)
-                        _growth = ((_win_ok
-                                    and (_b_cand[-1][1]
-                                         > _a_cand[-1][1]
-                                         or _seg_best[0] > 0))
-                                   or _tail_seg_best[0] > 0)
+                        _growth = bool(
+                            (_a_cand and _b_cand
+                             and _b_cand[-1][1] > _a_cand[-1][1])
+                            or _seg_best[0] > 0
+                            or _tail_seg_best[0] > 0)
                         _stall = _win_ok and not _growth
                         if _growth:
                             _growth_from = (_a_cand[-1][1]
