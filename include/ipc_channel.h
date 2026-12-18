@@ -125,7 +125,12 @@ extern "C" {
  *   解释时才放行，R9 收窄宣称）。转移表拒绝的 fail-safe
  *   重试走 5s WARN 节拍不刷屏；STOPPED 发布被拒且轴已不
  *   在 STOPPING 时点名放弃重试（重试永不可能成功，线程已
- *   join、close/unmap 仍安全），不永久挂死 stop（R9）。
+ *   join、close/unmap 仍安全），不永久挂死 stop（R9）；
+ *   放弃后轴进终态 FAILED（R10）：后续 start 显式 ERR_IO、
+ *   health 永久 degraded，绝不留「RUNNING 但无接收线程」
+ *   的假运行；stop/close 对 FAILED 按已停处理。并发
+ *   stopper 与 close 排空等待走状态 condvar 通知（100ms
+ *   切片只复核 WARN 节拍），不再 1ms 轮询争状态锁（R10）。
  *   WARN 写 stderr，
  *   stderr 管道满时可反压等待线程（fail-safe 方向，已登记）。
  * - start 已在 RUNNING 时幂等返回 0；stop 正在进行时 start
@@ -228,12 +233,18 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms);
 uint64_t ipc_channel_get_drop_count(IpcChannel* ch);
 
 /**
- * 当前绑定的段代际 epoch（0=未绑定/ch 为 NULL），原子读、
- * 不取锁、不读段。订阅端在回调里调用得到的是正在投递的
- * 这一帧所属代际：投递串行、epoch 只在重连 swap 点切换，
- * 旧代帧排空完才换代。分块重组等跨帧状态必须绑 epoch，
- * 发布者重启后旧代残块不得与新代同 seq 块拼接（R9
- * dashboard_bridge）。与 health.epoch 同源。 */
+ * 当前绑定的段代际 epoch（0=未绑定/closing/ch 为 NULL）。
+ * 订阅端在投递回调里调用，得到的是正在投递的这一帧所属
+ * 代际：epoch 在读帧时于状态锁内盖章、投递期间经线程
+ * 本地存储暴露（R10），不依赖投递串行假设——并发
+ * recv_once/start 换代也不会把旧代帧标成新代。回调外
+ * 调用返回当前绑定代际；close 开始后返回 0（与其它
+ * getter 同口径，retained tombstone 不再报旧代际）。
+ * 生命周期：调用方必须持有引用（retain）或保证句柄在
+ * 调用期间存活；借用指针与 close 并发是 use-after-free，
+ * 不在保证内（见生命周期契约）。分块重组等跨帧状态
+ * 必须绑 epoch，发布者重启后旧代残块不得与新代同 seq
+ * 块拼接（R9 dashboard_bridge）。与 health.epoch 同源。 */
 uint64_t ipc_channel_get_epoch(IpcChannel* ch);
 
 /* ── 通道健康 / 降级可见性 ────────────────────────────── */

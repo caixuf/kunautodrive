@@ -203,14 +203,25 @@ static bool ipc_wait_warn_due(IpcWaitWarn* w, uint64_t* elapsed_sec) {
 enum {
     IPC_RECV_STOPPED = 0,
     IPC_RECV_RUNNING = 1,
-    IPC_RECV_STOPPING = 2
+    IPC_RECV_STOPPING = 2,
+    /* Terminal (R10): STOPPED publish was abandoned after the
+     * recv thread was already joined. The axis must not sit
+     * in RUNNING with no thread behind it -- a later start
+     * would idempotently return 0 and silently never receive.
+     * FAILED makes start fail explicitly (ERR_IO), stop/close
+     * treat it as already-stopped (thread joined, unmap
+     * safe), and health reports degraded permanently via
+     * recv_failed. Only reachable from the abandon path. */
+    IPC_RECV_FAILED = 3
 };
 static bool ipc_recv_state_transition(int* state, int to,
                                       const char* channel_name) {
     int from = *state;
     bool legal = (from == IPC_RECV_STOPPED && to == IPC_RECV_RUNNING) ||
                  (from == IPC_RECV_RUNNING && to == IPC_RECV_STOPPING) ||
-                 (from == IPC_RECV_STOPPING && to == IPC_RECV_STOPPED);
+                 (from == IPC_RECV_STOPPING && to == IPC_RECV_STOPPED) ||
+                 (to == IPC_RECV_FAILED && from != IPC_RECV_STOPPED &&
+                  from != IPC_RECV_FAILED);
     if (!legal) {
         fprintf(stderr, "[ipc_channel] illegal recv_state "
                         "transition %d->%d refused (channel '%s')\n",
@@ -219,6 +230,44 @@ static bool ipc_recv_state_transition(int* state, int to,
     }
     *state = to;
     return true;
+}
+
+/* Delivery epoch stamp (R10): try_read_one captures the bound
+ * epoch under the state lock at frame-read time and the
+ * delivery site publishes it in thread-local storage for the
+ * duration of the callback batch. ipc_channel_get_epoch()
+ * inside a callback therefore returns the generation the
+ * frame was read from -- not whatever epoch_mirror happens
+ * to hold when the callback runs. Before R10 the callback
+ * re-read epoch_mirror lock-free, which was only correct
+ * under a single serial delivery thread: a concurrent
+ * recv_once/start could swap the generation between read
+ * and callback and stamp an old-generation frame with the
+ * new epoch. The stamp is per-thread, so concurrent
+ * recv_once callers each see their own frame's epoch, and
+ * push/pop restores any outer stamp for nested delivery. */
+#if defined(_WIN32)
+#define IPC_TLS __declspec(thread)
+#else
+#define IPC_TLS _Thread_local
+#endif
+static IPC_TLS const void* ipc_tls_delivery_channel;
+static IPC_TLS uint64_t    ipc_tls_delivery_epoch;
+typedef struct {
+    const void* channel;
+    uint64_t    epoch;
+} IpcDeliveryStamp;
+static IpcDeliveryStamp ipc_delivery_stamp_push(const void* ch,
+                                                uint64_t epoch) {
+    IpcDeliveryStamp prev = { ipc_tls_delivery_channel,
+                              ipc_tls_delivery_epoch };
+    ipc_tls_delivery_channel = ch;
+    ipc_tls_delivery_epoch   = epoch;
+    return prev;
+}
+static void ipc_delivery_stamp_pop(IpcDeliveryStamp prev) {
+    ipc_tls_delivery_channel = prev.channel;
+    ipc_tls_delivery_epoch   = prev.epoch;
 }
 
 /* 槽内消息的结构完整性（防外来/撕裂写入被当正常消息解析）。 */
@@ -329,6 +378,11 @@ struct IpcChannel {
      * suffixed _locked require it held. */
     CRITICAL_SECTION state_lock;
     bool state_lock_init;
+    /* Bystander/drain waits sleep on this instead of 1ms
+     * polling (R10): broadcast on STOPPED/FAILED publish and
+     * when in_flight drains to zero. */
+    CONDITION_VARIABLE state_cond;
+    _Atomic int recv_failed;  /* terminal axis failure (R10) */
 
     /* Event waiters without state_lock + retired mappings, same
      * contract as POSIX (R4): reconnect must not close the event
@@ -377,7 +431,9 @@ static bool win_enter_op(IpcChannel* ch) {
     return true;
 }
 static void win_exit_op(IpcChannel* ch) {
-    atomic_fetch_sub_explicit(&ch->in_flight, 1, memory_order_acq_rel);
+    if (atomic_fetch_sub_explicit(&ch->in_flight, 1,
+                                  memory_order_acq_rel) == 1)
+        WakeAllConditionVariable(&ch->state_cond);
 }
 
 static bool win_header_identity_valid(WinShmHeader* hdr, uint64_t epoch) {
@@ -635,7 +691,8 @@ static void win_try_reconnect_locked(IpcChannel* ch) {
  * immediately (reconnected to a new generation). Caller holds
  * state_lock for the whole read so the mapping cannot be swapped
  * or unmapped under it (R3 M1). */
-static int win_try_read_one_locked(IpcChannel* ch, Message* out) {
+static int win_try_read_one_locked(IpcChannel* ch, Message* out,
+                                   uint64_t* epoch_out) {
     /* Drain still-fresh messages from the bound generation first;
      * reconnect happens when caught up (below), so a publisher
      * that died right after publishing does not lose its last
@@ -705,6 +762,10 @@ static int win_try_read_one_locked(IpcChannel* ch, Message* out) {
             continue;
         }
         *out = slot->msg;
+        /* Stamp the frame's generation here, under state_lock
+         * with identity just validated (R10): the callback
+         * must never re-derive it from epoch_mirror later. */
+        if (epoch_out) *epoch_out = ch->epoch;
         ReleaseMutex(ch->mutex_handle);
         if (degraded) {
             /* Still draining the dead generation's fresh frames:
@@ -719,12 +780,14 @@ static int win_try_read_one_locked(IpcChannel* ch, Message* out) {
     }
 }
 
-static int win_try_read_one(IpcChannel* ch, Message* out) {
+static int win_try_read_one(IpcChannel* ch, Message* out,
+                            uint64_t* epoch_out) {
     if (!ch || !out) return ERR_IO;
+    if (epoch_out) *epoch_out = 0;
     win_state_lock(ch);
     int rc;
     do {
-        rc = win_try_read_one_locked(ch, out);
+        rc = win_try_read_one_locked(ch, out, epoch_out);
     } while (rc == 1);
     win_state_unlock(ch);
     return rc;
@@ -748,12 +811,16 @@ static unsigned __stdcall win_recv_thread_fn(void* arg) {
     while (InterlockedCompareExchange(&ch->recv_running, 0, 0) != 0) {
         Message msg;
         int delivered = 0;
-        while (win_try_read_one(ch, &msg) == ERR_OK) {
+        uint64_t frame_epoch = 0;
+        while (win_try_read_one(ch, &msg, &frame_epoch) == ERR_OK) {
             delivered = 1;
             MessageCallback cbs[8]; void* datas[8];
             int n = win_snapshot_callbacks(ch, cbs, datas);
+            IpcDeliveryStamp prev =
+                ipc_delivery_stamp_push(ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 if (cbs[i]) cbs[i](&msg, datas[i]);
+            ipc_delivery_stamp_pop(prev);
         }
         if (delivered) continue;
         win_state_lock(ch);
@@ -788,6 +855,7 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
     if (!ch) return NULL;
     InitializeCriticalSection(&ch->state_lock);
     ch->state_lock_init = true;
+    InitializeConditionVariable(&ch->state_cond);
 
     ch->role = role;
     ch->queue_depth = queue_depth;
@@ -956,13 +1024,18 @@ static void win_stop_internal(IpcChannel* ch) {
     ipc_wait_warn_init(&stop_warn);
     for (;;) {
         win_state_lock(ch);
-        if (ch->recv_state == IPC_RECV_STOPPED) {  /* stopped */
+        if (ch->recv_state == IPC_RECV_STOPPED ||
+            ch->recv_state == IPC_RECV_FAILED) {  /* stopped/terminal */
             win_state_unlock(ch);
             return;
         }
         if (ch->recv_state == IPC_RECV_STOPPING) {  /* another thread is stopping */
+            /* Sleep on state_cond (broadcast at STOPPED/FAILED
+             * publish), 100ms slice only re-checks the WARN
+             * cadence -- no 1ms poll/lock contention (R10). */
+            SleepConditionVariableCS(&ch->state_cond,
+                                     &ch->state_lock, 100);
             win_state_unlock(ch);
-            Sleep(1);
             uint64_t waited_sec = 0;
             if (ipc_wait_warn_due(&stop_warn, &waited_sec))
                 fprintf(stderr, "[ipc_channel] stop waiting %llus for "
@@ -1016,12 +1089,25 @@ static void win_stop_internal(IpcChannel* ch) {
             !ipc_recv_state_transition(&ch->recv_state,
                                        IPC_RECV_STOPPED,
                                        ch->channel_name)) {
+            /* Terminal FAILED (R10): never leave the axis in
+             * RUNNING with the thread joined -- start would
+             * idempotently succeed and silently never
+             * receive. FAILED makes start fail explicitly
+             * and health degraded permanently. */
             fprintf(stderr, "[ipc_channel] stop abandoning "
                             "STOPPED publish: recv_state=%d "
                             "(channel '%s'); recv thread "
-                            "already joined\n",
+                            "already joined, axis FAILED\n",
                     ch->recv_state, ch->channel_name);
+            ipc_recv_state_transition(&ch->recv_state,
+                                      IPC_RECV_FAILED,
+                                      ch->channel_name);
+            atomic_store_explicit(&ch->recv_failed, 1,
+                                  memory_order_release);
+            atomic_store_explicit(&ch->degraded, 1,
+                                  memory_order_release);
         }
+        WakeAllConditionVariable(&ch->state_cond);
         win_state_unlock(ch);
         return;
     }
@@ -1076,7 +1162,12 @@ void ipc_channel_close(IpcChannel* ch) {
     IpcWaitWarn drain_warn;  /* unbounded wait, but not silent */
     ipc_wait_warn_init(&drain_warn);
     while (atomic_load_explicit(&ch->in_flight, memory_order_acquire) > 0) {
-        Sleep(1);
+        win_state_lock(ch);
+        if (atomic_load_explicit(&ch->in_flight,
+                                 memory_order_acquire) > 0)
+            SleepConditionVariableCS(&ch->state_cond,
+                                     &ch->state_lock, 100);
+        win_state_unlock(ch);
         uint64_t waited_sec = 0;
         if (ipc_wait_warn_due(&drain_warn, &waited_sec))
             fprintf(stderr, "[ipc_channel] close draining %llus: %d "
@@ -1194,6 +1285,8 @@ int ipc_channel_start(IpcChannel* ch) {
         /* already running: idempotent */
     } else if (ch->recv_state == IPC_RECV_STOPPING) {
         rc = ERR_IO;  /* stopping: busy, retry */
+    } else if (ch->recv_state == IPC_RECV_FAILED) {
+        rc = ERR_IO;  /* terminal axis failure (R10): explicit */
     } else {
         InterlockedExchange(&ch->recv_running, 1);
         unsigned tid = 0;
@@ -1250,14 +1343,18 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
     for (;;) {
         if (!win_enter_op(ch)) return ERR_IO;
         Message msg;
-        int got = win_try_read_one(ch, &msg) == ERR_OK;
+        uint64_t frame_epoch = 0;
+        int got = win_try_read_one(ch, &msg, &frame_epoch) == ERR_OK;
         MessageCallback cbs[8]; void* datas[8];
         int n = 0;
         if (got) n = win_snapshot_callbacks(ch, cbs, datas);
         win_exit_op(ch);
         if (got) {
+            IpcDeliveryStamp prev =
+                ipc_delivery_stamp_push(ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 if (cbs[i]) cbs[i](&msg, datas[i]);
+            ipc_delivery_stamp_pop(prev);
             return ERR_OK;
         }
         if (timeout_ms != 0 && win_now_us() >= deadline) return ERR_IO;
@@ -1269,6 +1366,20 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
 
 uint64_t ipc_channel_get_epoch(IpcChannel* ch) {
     if (!ch) return 0;
+    /* Inside a delivery callback: the frame's stamped epoch
+     * (R10), even if a concurrent close has begun -- the
+     * frame was read from that generation. */
+    if (ipc_tls_delivery_channel == (const void*)ch)
+        return ipc_tls_delivery_epoch;
+    /* Outside delivery: closing reports 0 like the other
+     * getters (R10); a retained tombstone must not keep
+     * reporting its last generation as if still bound.
+     * The caller must hold a reference (retain) or otherwise
+     * guarantee the handle outlives this call -- a borrowed
+     * pointer racing close is use-after-free, per the header
+     * lifecycle contract. */
+    if (atomic_load_explicit(&ch->closing, memory_order_acquire))
+        return 0;
     return atomic_load_explicit(&ch->epoch_mirror,
                                 memory_order_acquire);
 }
@@ -1320,6 +1431,8 @@ int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out) {
     if (ch->role == IPC_ROLE_SUBSCRIBER) {
         out->degraded =
             atomic_load_explicit(&ch->degraded, memory_order_acquire) != 0 ||
+            atomic_load_explicit(&ch->recv_failed,
+                                 memory_order_acquire) != 0 ||
             win_subscriber_degraded_now_locked(ch);
         if (out->degraded && hdr) {
             uint64_t head = atomic_load_explicit(&hdr->head,
@@ -1513,6 +1626,12 @@ struct IpcChannel {
      * Functions suffixed _locked require it held. */
     pthread_mutex_t state_mutex;
     bool state_mutex_init;
+    /* Bystander/drain waits sleep on this instead of 1ms
+     * polling (R10): broadcast on STOPPED/FAILED publish and
+     * when in_flight drains to zero. */
+    pthread_cond_t state_cond;
+    bool state_cond_init;
+    _Atomic int recv_failed;  /* terminal axis failure (R10) */
 
     ShmArena* arena;              /* >4KB payload SHM arena */
     char      arena_name[128];
@@ -1557,7 +1676,9 @@ static bool ipc_enter_op(IpcChannel* ch) {
     return true;
 }
 static void ipc_exit_op(IpcChannel* ch) {
-    atomic_fetch_sub_explicit(&ch->in_flight, 1, memory_order_acq_rel);
+    if (atomic_fetch_sub_explicit(&ch->in_flight, 1,
+                                  memory_order_acq_rel) == 1)
+        pthread_cond_broadcast(&ch->state_cond);
 }
 
 static ShmHeader* get_header(IpcChannel* ch) {
@@ -1849,6 +1970,7 @@ static IpcChannel* ipc_open_fail(IpcChannel* ch, int lock_fd, bool unlink_seg) {
     if (ch->shm_fd >= 0) close(ch->shm_fd);
     if (unlink_seg) flow_pal_shared_memory_unlink(ch->shm_name);
     if (lock_fd >= 0) close(lock_fd);  /* releases flock */
+    if (ch->state_cond_init) pthread_cond_destroy(&ch->state_cond);
     if (ch->state_mutex_init) pthread_mutex_destroy(&ch->state_mutex);
     free(ch);
     return NULL;
@@ -1872,6 +1994,12 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
         return NULL;
     }
     ch->state_mutex_init = true;
+    if (pthread_cond_init(&ch->state_cond, NULL) != 0) {
+        pthread_mutex_destroy(&ch->state_mutex);
+        free(ch);
+        return NULL;
+    }
+    ch->state_cond_init = true;
 
     ch->role        = role;
     ch->queue_depth = queue_depth;
@@ -2125,13 +2253,25 @@ static void ipc_stop_internal(IpcChannel* ch) {
     ipc_wait_warn_init(&stop_warn);
     for (;;) {
         ipc_state_lock(ch);
-        if (ch->recv_state == IPC_RECV_STOPPED) {
+        if (ch->recv_state == IPC_RECV_STOPPED ||
+            ch->recv_state == IPC_RECV_FAILED) {
             ipc_state_unlock(ch);
             return;
         }
         if (ch->recv_state == IPC_RECV_STOPPING) {
+            /* Sleep on state_cond (broadcast at STOPPED/FAILED
+             * publish); the 100ms slice only re-checks the
+             * WARN cadence -- no 1ms poll or state-lock
+             * contention while a callback is hung (R10). */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec++; ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&ch->state_cond,
+                                   &ch->state_mutex, &ts);
             ipc_state_unlock(ch);
-            usleep(1000);
             uint64_t waited_sec = 0;
             if (ipc_wait_warn_due(&stop_warn, &waited_sec))
                 fprintf(stderr, "[ipc_channel] stop waiting %llus for "
@@ -2175,16 +2315,34 @@ static void ipc_stop_internal(IpcChannel* ch) {
          * the current call graph (claim is exclusive,
          * check+transition under the same lock). */
         ipc_state_lock(ch);
+        /* Clear joined thread fields like Windows (R10): a
+         * stale pthread_t must not linger -- after an
+         * abandoned publish a later stop could otherwise
+         * re-join it, and a recycled thread id could make
+         * that join hit an unrelated thread. */
+        memset(&ch->recv_thread, 0, sizeof(ch->recv_thread));
+        memset(&ch->recv_thread_id, 0, sizeof(ch->recv_thread_id));
         if (ch->recv_state != IPC_RECV_STOPPED &&
             !ipc_recv_state_transition(&ch->recv_state,
                                        IPC_RECV_STOPPED,
                                        ch->channel_name)) {
+            /* Terminal FAILED (R10), same contract as
+             * Windows: start fails explicitly, health
+             * degraded permanently, never fake-running. */
             fprintf(stderr, "[ipc_channel] stop abandoning "
                             "STOPPED publish: recv_state=%d "
                             "(channel '%s'); recv thread "
-                            "already joined\n",
+                            "already joined, axis FAILED\n",
                     ch->recv_state, ch->channel_name);
+            ipc_recv_state_transition(&ch->recv_state,
+                                      IPC_RECV_FAILED,
+                                      ch->channel_name);
+            atomic_store_explicit(&ch->recv_failed, 1,
+                                  memory_order_release);
+            atomic_store_explicit(&ch->degraded, 1,
+                                  memory_order_release);
         }
+        pthread_cond_broadcast(&ch->state_cond);
         ipc_state_unlock(ch);
         return;
     }
@@ -2216,6 +2374,7 @@ void ipc_channel_release(IpcChannel* ch) {
     if (!ch) return;
     if (atomic_fetch_sub_explicit(&ch->ref_count, 1,
                                   memory_order_acq_rel) == 1) {
+        if (ch->state_cond_init) pthread_cond_destroy(&ch->state_cond);
         if (ch->state_mutex_init) pthread_mutex_destroy(&ch->state_mutex);
         free(ch);
     }
@@ -2239,7 +2398,19 @@ void ipc_channel_close(IpcChannel* ch) {
     IpcWaitWarn drain_warn;  /* unbounded wait, but not silent */
     ipc_wait_warn_init(&drain_warn);
     while (atomic_load_explicit(&ch->in_flight, memory_order_acquire) > 0) {
-        usleep(1000);
+        ipc_state_lock(ch);
+        if (atomic_load_explicit(&ch->in_flight,
+                                 memory_order_acquire) > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec++; ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&ch->state_cond,
+                                   &ch->state_mutex, &ts);
+        }
+        ipc_state_unlock(ch);
         uint64_t waited_sec = 0;
         if (ipc_wait_warn_due(&drain_warn, &waited_sec))
             fprintf(stderr, "[ipc_channel] close draining %llus: %d "
@@ -2417,7 +2588,8 @@ static int ipc_snapshot_callbacks(IpcChannel* ch, CbEntry* out) {
  * retry immediately (reconnected to a new generation).
  * Caller holds state_mutex for the whole read: the mapping and
  * arena cannot be swapped/unmapped under it (R3 M1). */
-static int try_read_one_locked(IpcChannel* ch, Message* out) {
+static int try_read_one_locked(IpcChannel* ch, Message* out,
+                               uint64_t* epoch_out) {
     /* Publisher restart self-heal (R2 H3): dead/closed/hung owner
      * means degraded + reconnect, never silent no-data. Still-
      * fresh messages from the bound generation drain first;
@@ -2490,6 +2662,9 @@ static int try_read_one_locked(IpcChannel* ch, Message* out) {
         }
 
         *out = slot->msg;       /* copy payload under the mutex (no torn read) */
+        /* Stamp the frame's generation here, under state_mutex
+         * with identity just validated (R10). */
+        if (epoch_out) *epoch_out = ch->epoch;
         break;
     }
     pthread_mutex_unlock(&hdr->mutex);
@@ -2523,11 +2698,13 @@ static int try_read_one_locked(IpcChannel* ch, Message* out) {
     return 0;
 }
 
-static int try_read_one(IpcChannel* ch, Message* out) {
+static int try_read_one(IpcChannel* ch, Message* out,
+                        uint64_t* epoch_out) {
+    if (epoch_out) *epoch_out = 0;
     ipc_state_lock(ch);
     int rc;
     do {
-        rc = try_read_one_locked(ch, out);
+        rc = try_read_one_locked(ch, out, epoch_out);
     } while (rc == 1);
     ipc_state_unlock(ch);
     return rc;
@@ -2617,13 +2794,17 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
          * callback code, and a closing channel fails explicitly
          * instead of blocking recv_once forever. */
         if (!ipc_enter_op(ch)) return ERR_IO;
-        int got = try_read_one(ch, &msg) == 0;
+        uint64_t frame_epoch = 0;
+        int got = try_read_one(ch, &msg, &frame_epoch) == 0;
         CbEntry cbs[IPC_MAX_CALLBACKS];
         int n = got ? ipc_snapshot_callbacks(ch, cbs) : 0;
         ipc_exit_op(ch);
         if (got) {
+            IpcDeliveryStamp prev =
+                ipc_delivery_stamp_push(ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 cbs[i].cb(&msg, cbs[i].user_data);
+            ipc_delivery_stamp_pop(prev);
             return 0;
         }
         if (timeout_ms != 0 &&
@@ -2641,12 +2822,16 @@ static void* recv_thread_fn(void* arg) {
     Message msg;
     while (atomic_load_explicit(&ch->recv_running, memory_order_acquire)) {
         int drained = 0;
+        uint64_t frame_epoch = 0;
         while (atomic_load_explicit(&ch->recv_running, memory_order_acquire) &&
-               try_read_one(ch, &msg) == 0) {
+               try_read_one(ch, &msg, &frame_epoch) == 0) {
             CbEntry cbs[IPC_MAX_CALLBACKS];
             int n = ipc_snapshot_callbacks(ch, cbs);
+            IpcDeliveryStamp prev =
+                ipc_delivery_stamp_push(ch, frame_epoch);
             for (int i = 0; i < n; i++)
                 cbs[i].cb(&msg, cbs[i].user_data);
+            ipc_delivery_stamp_pop(prev);
             drained = 1;
         }
         if (!drained &&
@@ -2675,6 +2860,8 @@ int ipc_channel_start(IpcChannel* ch) {
         /* already running: idempotent */
     } else if (ch->recv_state == IPC_RECV_STOPPING) {
         rc = ERR_IO;  /* stopping: busy, retry (no double-start) */
+    } else if (ch->recv_state == IPC_RECV_FAILED) {
+        rc = ERR_IO;  /* terminal axis failure (R10): explicit */
     } else {
         atomic_store_explicit(&ch->recv_running, 1, memory_order_release);
         /* Create under state_mutex so recv_state/handle are
@@ -2732,6 +2919,20 @@ void ipc_channel_stop(IpcChannel* ch) {
 
 uint64_t ipc_channel_get_epoch(IpcChannel* ch) {
     if (!ch) return 0;
+    /* Inside a delivery callback: the frame's stamped epoch
+     * (R10), even if a concurrent close has begun -- the
+     * frame was read from that generation. */
+    if (ipc_tls_delivery_channel == (const void*)ch)
+        return ipc_tls_delivery_epoch;
+    /* Outside delivery: closing reports 0 like the other
+     * getters (R10); a retained tombstone must not keep
+     * reporting its last generation as if still bound.
+     * The caller must hold a reference (retain) or otherwise
+     * guarantee the handle outlives this call -- a borrowed
+     * pointer racing close is use-after-free, per the header
+     * lifecycle contract. */
+    if (atomic_load_explicit(&ch->closing, memory_order_acquire))
+        return 0;
     return atomic_load_explicit(&ch->epoch_mirror,
                                 memory_order_acquire);
 }
@@ -2786,6 +2987,8 @@ int ipc_channel_get_health(IpcChannel* ch, IpcChannelHealth* out) {
     if (ch->role == IPC_ROLE_SUBSCRIBER) {
         out->degraded =
             atomic_load_explicit(&ch->degraded, memory_order_acquire) != 0 ||
+            atomic_load_explicit(&ch->recv_failed,
+                                 memory_order_acquire) != 0 ||
             ipc_subscriber_degraded_now_locked(ch);
         if (out->degraded && hdr) {
             /* Dynamic draining (no one-frame lag): pending frames

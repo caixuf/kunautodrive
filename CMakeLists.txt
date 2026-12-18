@@ -1154,7 +1154,9 @@ add_dependencies(test_bridges msg_codegen)
 target_include_directories(test_bridges PRIVATE ${GEN_DIR})
 
 add_test(NAME bridge_tests COMMAND test_bridges)
-set_tests_properties(bridge_tests PROPERTIES TIMEOUT 30)
+# R10: suite legitimately runs ~30s (5s WARN-cadence lifecycle
+# tests + freshness ageing); 30s timeout flaked under load.
+set_tests_properties(bridge_tests PROPERTIES TIMEOUT 60)
 
 # ── JSON Schema 严格校验单元测试 ──
 add_executable(test_json_schema tests/test_json_schema.c)

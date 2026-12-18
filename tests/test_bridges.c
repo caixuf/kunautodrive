@@ -802,6 +802,94 @@ static void test_dashboard_bridge_epoch_binding(void) {
     PASS();
 }
 
+/* R10: duplicate-chunk crosstalk, count crosstalk via idx=0,
+ * and single-chunk superseding a partial. Each rejection must
+ * leave the reassembler usable for the next snapshot. */
+static void test_dashboard_bridge_reassembly_crosstalk(void) {
+    TEST("dashboard_bridge duplicate/count crosstalk dropped");
+    IpcChannel* pub = dashboard_bridge_publisher_open();
+    ASSERT(pub != NULL, "publisher open failed");
+    JsonSink s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.m, NULL);
+    IpcChannel* sub = open_dashboard_subscriber_retry(&s);
+    ASSERT(sub != NULL, "subscriber open failed");
+    ipc_channel_start(sub);
+    usleep(50000);
+
+    /* Duplicate idx with different content: whole snapshot
+     * discarded, OLD0+NEW1+tail must never deliver. */
+    ASSERT(publish_raw_chunk(pub, 901, 0, 3, "OLD0") == 0, "pub 901/0");
+    ASSERT(publish_raw_chunk(pub, 901, 1, 3, "OLD1") == 0, "pub 901/1");
+    ASSERT(publish_raw_chunk(pub, 901, 1, 3, "NEW1") == 0, "pub 901/1 dup");
+    ASSERT(publish_raw_chunk(pub, 901, 2, 3, "TAIL") == 0, "pub 901/2");
+    usleep(250000);
+    ASSERT(sink_received(&s) == 0,
+           "duplicate-content splice delivered (received=%d)",
+           sink_received(&s));
+
+    /* Rejection leaves the reassembler usable; identical
+     * duplicate is idempotent and still completes once. */
+    ASSERT(publish_raw_chunk(pub, 902, 0, 2, "HEAD-A") == 0, "pub 902/0");
+    ASSERT(publish_raw_chunk(pub, 902, 0, 2, "HEAD-A") == 0, "pub 902/0 dup");
+    ASSERT(publish_raw_chunk(pub, 902, 1, 2, "TAIL-A") == 0, "pub 902/1");
+    ASSERT(wait_sink_received(&s, 1, 5000),
+           "snapshot after crosstalk rejection not delivered");
+
+    /* Count crosstalk via idx=0 must not destroy the partial:
+     * count=3 {0,1}, then idx0 count=2 dropped, idx2 count=3
+     * still completes the original snapshot. */
+    ASSERT(publish_raw_chunk(pub, 903, 0, 3, "C0") == 0, "pub 903/0");
+    ASSERT(publish_raw_chunk(pub, 903, 1, 3, "C1") == 0, "pub 903/1");
+    ASSERT(publish_raw_chunk(pub, 903, 0, 2, "EVIL") == 0, "pub 903 evil");
+    ASSERT(publish_raw_chunk(pub, 903, 2, 3, "C2") == 0, "pub 903/2");
+    ASSERT(wait_sink_received(&s, 2, 5000),
+           "partial destroyed by count crosstalk via idx0");
+    pthread_mutex_lock(&s.m);
+    int head_ok = s.last && strncmp(s.last, "C0", 2) == 0;
+    pthread_mutex_unlock(&s.m);
+    ASSERT(head_ok, "count-crosstalk chunk replaced snapshot head");
+
+    /* Single-chunk supersedes a partial: completing the older
+     * partial afterwards must not deliver stale JSON. */
+    ASSERT(publish_raw_chunk(pub, 904, 0, 2, "STALE-HEAD") == 0, "pub 904/0");
+    ASSERT(publish_raw_chunk(pub, 0, 0, 1, "fresh-single") == 0, "pub single");
+    ASSERT(wait_sink_received(&s, 3, 5000), "single-chunk not delivered");
+    ASSERT(publish_raw_chunk(pub, 904, 1, 2, "STALE-TAIL") == 0, "pub 904/1");
+    usleep(250000);
+    ASSERT(sink_received(&s) == 3,
+           "stale partial delivered after single-chunk (received=%d)",
+           sink_received(&s));
+
+    ipc_channel_stop(sub);
+    free(s.last);
+    dashboard_bridge_subscriber_close(sub);
+    ipc_channel_close(pub);
+    PASS();
+}
+
+/* R10: get_epoch reports 0 once closing begins (retained
+ * tombstone), matching the other getters; before close it
+ * reports the bound generation. */
+static void test_ipc_get_epoch_closing(void) {
+    TEST("ipc_channel get_epoch zero after close");
+    char name[96];
+    snprintf(name, sizeof(name), "test_epoch_close_%ld", (long)getpid());
+    IpcChannel* pub = ipc_channel_open(name, IPC_ROLE_PUBLISHER, 8);
+    ASSERT(pub != NULL, "publisher open failed");
+    IpcChannel* sub = ipc_channel_open(name, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(sub != NULL, "subscriber open failed");
+    ASSERT(ipc_channel_get_epoch(sub) != 0,
+           "bound subscriber reports epoch 0");
+    ASSERT(ipc_channel_retain(sub) == sub, "retain failed");
+    ipc_channel_close(sub);
+    ASSERT(ipc_channel_get_epoch(sub) == 0,
+           "closing tombstone still reports old epoch");
+    ipc_channel_release(sub);
+    ipc_channel_close(pub);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* ipc_channel 陈旧段 / 新鲜度契约                              */
 /*                                                             */
@@ -2120,6 +2208,8 @@ int main(void) {
     test_dashboard_bridge_single_chunk();
     test_dashboard_bridge_multi_chunk();
     test_dashboard_bridge_epoch_binding();
+    test_dashboard_bridge_reassembly_crosstalk();
+    test_ipc_get_epoch_closing();
 
     printf("\n═══ ipc_channel stale/freshness ═══\n");
 #if !defined(_WIN32)

@@ -49,15 +49,22 @@ extern "C" {
 
 /**
  * Each IPC Message carries one DashboardChunk as its payload.
- * seq=idx=count=0 indicates a single-chunk message (no reassembly needed).
+ * seq=0, idx=0, count=1 is a single-chunk message, delivered
+ * immediately (no reassembly); it also discards any partial
+ * multi-chunk reassembly, since completing an older partial
+ * afterwards would deliver a stale snapshot out of order (R10).
  * count>1 means the receiver must wait for all chunks of the same seq.
  *
- * Reassembly is bound to the IPC channel epoch (R9): seq restarts
+ * Reassembly is bound to (epoch, seq, count): seq restarts
  * at 1 for every publisher incarnation, so a chunk arriving under
  * a new epoch discards any partial reassembly from the previous
  * generation instead of splicing residual chunks with new ones
- * that happen to share the seq. Same seq+epoch with a different
- * count is dropped as crosstalk.
+ * that happen to share the seq (R9; the epoch is stamped at
+ * frame-read time, R10). Same seq+epoch with a different
+ * count is dropped as crosstalk without disturbing the partial
+ * (including via idx=0, R10). A duplicate idx with identical
+ * content is idempotent; with different content it discards
+ * the whole snapshot rather than splicing (R10).
  */
 typedef struct {
     uint32_t seq;                        /**< Monotonic snapshot sequence number */
@@ -112,6 +119,11 @@ IpcChannel* dashboard_bridge_subscriber_open(DashboardJsonCallback callback,
 
 /**
  * Close the subscriber IPC channel and release all reassembly resources.
+ * Stops the channel before freeing reassembly state, so no
+ * in-flight delivery can touch freed memory. Must not be
+ * called from inside the delivery callback (refused, channel
+ * left running). At most 16 bridge subscribers may be open
+ * concurrently; opening a 17th fails explicitly with NULL.
  * @param ch Subscriber channel from dashboard_bridge_subscriber_open()
  */
 void dashboard_bridge_subscriber_close(IpcChannel* ch);
