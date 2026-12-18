@@ -328,7 +328,8 @@ int main(int argc, char** argv) {
     if (!get_fn) {
         LOG_ERROR("node_host", "node '%s': %s: symbol '%s' not found",
                   node_name, pc->library_path, NODE_PLUGIN_SYMBOL);
-        hook_watchdog_dlclose(node_name, lib);
+        if (hook_watchdog_dlclose(node_name, lib) != 0)
+            g_host_violation = true;  /* R10 G1 口径对齐：rc 进账 */
         exit_code = 1;
         goto teardown;
     }
@@ -344,7 +345,8 @@ int main(int argc, char** argv) {
     if (vrc < 0) {
         LOG_ERROR("node_host", "node '%s': %s: %s",
                   node_name, pc->library_path, verr);
-        hook_watchdog_dlclose(node_name, lib);
+        if (hook_watchdog_dlclose(node_name, lib) != 0)
+            g_host_violation = true;  /* R10 G1 口径对齐：rc 进账 */
         exit_code = 1;
         goto teardown;
     }
@@ -368,7 +370,8 @@ int main(int argc, char** argv) {
                   node_name, init_rc);
         /* init 未成功不调 cleanup：插件资源状态未知，cleanup
          * 契约要求 init 成功后才可调用（node_plugin.h）。 */
-        hook_watchdog_dlclose(node_name, lib);
+        if (hook_watchdog_dlclose(node_name, lib) != 0)
+            g_host_violation = true;  /* R10 G1 口径对齐：rc 进账 */
         exit_code = 1;
         goto teardown;
     }

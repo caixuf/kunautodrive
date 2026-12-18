@@ -1263,5 +1263,124 @@ else
     tail -5 "$TMP/out_r9_inject_ws.log" 2>/dev/null | sed 's/^/    /'
 fi
 
+# R10: 纯空白 isspace 全集（\r/\v/\f/\n 此前判 unknown token 降级）
+for inject_val in $'\r' $'\v\f' $'\n' $' \r\n\t '; do
+    logdir="$TMP/logs_r10_inject_ws"; mkdir -p "$logdir"
+    FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT="$inject_val" \
+        timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+        > "$TMP/out_r10_inject_ws.log" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ]; then
+        PASS=$((PASS+1)); echo "PASS r10_inject_isspace_only_ok (rc=$rc)"
+    else
+        FAIL=$((FAIL+1)); echo "FAIL r10_inject_isspace_only_ok (rc=$rc)"
+        tail -5 "$TMP/out_r10_inject_ws.log" 2>/dev/null | sed 's/^/    /'
+    fi
+done
+
+# R10: CRLF token 两侧 isspace 裁剪（subreaper\r\n 须识别为注入项，
+# 不是 unknown token；注入生效本身降级非零）
+logdir="$TMP/logs_r10_inject_crlf"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT=$' subreaper\r\n' \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+    > "$TMP/out_r10_inject_crlf.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && grep -q "active — supervision" \
+        "$TMP/out_r10_inject_crlf.log" && \
+   ! grep -q "unknown" "$TMP/out_r10_inject_crlf.log"; then
+    PASS=$((PASS+1)); echo "PASS r10_inject_crlf_token_trimmed (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r10_inject_crlf_token_trimmed (rc=$rc)"
+    tail -5 "$TMP/out_r10_inject_crlf.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R10: 加载失败路径 dlclose rc 进账 — 可选坏 ABI 节点本走 DEGRADED
+# 退 0，dlclose 同时失败（LD_PRELOAD 只让 launcher 首个 helper
+# dlclose 失败）必须非零，不得只点名。真实 dlclose 失败无确定性
+# 形态，preload 注入是本负例的故障源（明说）。
+cat > "$TMP/dlclose_fail_once.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <string.h>
+static int calls;
+int dlclose(void* h) {
+    Dl_info info;
+    void* ra = __builtin_return_address(0);
+    if (dladdr(ra, &info) && info.dli_fname &&
+        strstr(info.dli_fname, "flow_launcher") &&
+        __sync_fetch_and_add(&calls, 1) == 0)
+        return -1;  /* 首个 launcher helper dlclose 模拟失败 */
+    static int (*real_dlclose)(void*);
+    if (!real_dlclose)
+        real_dlclose = (int (*)(void*))dlsym(RTLD_NEXT, "dlclose");
+    return real_dlclose(h);
+}
+EOF
+cc -shared -fPIC "$TMP/dlclose_fail_once.c" -o "$TMP/dlclose_fail_once.so" -ldl || {
+    echo "FAIL: cannot build dlclose_fail_once shim"; exit 1; }
+mkconfig "$TMP/c_opt_badabi.json" "alpha|$GOOD|" \
+    "broken|$BADABI|{\"optional\":true}"
+# 对照：无注入时可选坏 ABI 降级退 0
+run_case r10_opt_badabi_degraded_zero zero "DEGRADED.*broken" \
+    "$LAUNCHER" "$TMP/c_opt_badabi.json" --duration 1
+logdir="$TMP/logs_r10_dlclose_rc"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" LD_PRELOAD="$TMP/dlclose_fail_once.so" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_opt_badabi.json" --duration 1 \
+    > "$TMP/out_r10_dlclose_rc.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && \
+   grep -q "broken.*dlclose failed after load failure" \
+        "$TMP/out_r10_dlclose_rc.log"; then
+    PASS=$((PASS+1)); echo "PASS r10_load_dlclose_rc_accounted (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r10_load_dlclose_rc_accounted (rc=$rc)"
+    tail -5 "$TMP/out_r10_dlclose_rc.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R10: 嵌套看门狗机制守卫 — 外层 armed 时调 dlclose helper 须点名
+# 契约违例并置 arm_failed（此前只有注释）；非嵌套同形态不误报。
+cat > "$TMP/nested_wd_probe.c" <<'EOF'
+#include "hook_watchdog.h"
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char** argv) {
+    if (argc < 3) return 2;
+    void* h = dlopen(argv[2], RTLD_LAZY | RTLD_GLOBAL);
+    if (!h) return 2;
+    int nested = strcmp(argv[1], "nested") == 0;
+    HookWatchdog wd;
+    if (nested) hook_watchdog_arm(&wd, "probe", "dlopen/get_plugin");
+    int rc = hook_watchdog_dlclose("probe", h);
+    if (nested) hook_watchdog_disarm(&wd);
+    printf("dlclose_rc=%d arm_failed=%d\n", rc,
+           hook_watchdog_arm_failed());
+    if (rc != 0) return 3;
+    return (hook_watchdog_arm_failed() == (nested ? 1 : 0)) ? 0 : 4;
+}
+EOF
+cc -I"$ROOT/include" "$TMP/nested_wd_probe.c" \
+   -o "$TMP/nested_wd_probe" -ldl -pthread || {
+    echo "FAIL: cannot build nested_wd_probe"; exit 1; }
+"$TMP/nested_wd_probe" nested "$GOOD" > "$TMP/out_r10_nested_wd.log" 2>&1
+rc=$?
+if [ $rc -eq 0 ] && grep -q "nested watchdog contract violation" \
+        "$TMP/out_r10_nested_wd.log" && \
+   grep -q "arm_failed=1" "$TMP/out_r10_nested_wd.log"; then
+    PASS=$((PASS+1)); echo "PASS r10_nested_watchdog_guarded (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r10_nested_watchdog_guarded (rc=$rc)"
+    cat "$TMP/out_r10_nested_wd.log" 2>/dev/null | sed 's/^/    /'
+fi
+"$TMP/nested_wd_probe" plain "$GOOD" > "$TMP/out_r10_plain_wd.log" 2>&1
+rc=$?
+if [ $rc -eq 0 ] && grep -q "arm_failed=0" "$TMP/out_r10_plain_wd.log" && \
+   ! grep -q "contract violation" "$TMP/out_r10_plain_wd.log"; then
+    PASS=$((PASS+1)); echo "PASS r10_plain_dlclose_not_flagged (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r10_plain_dlclose_not_flagged (rc=$rc)"
+    cat "$TMP/out_r10_plain_wd.log" 2>/dev/null | sed 's/^/    /'
+fi
+
 echo "launcher contract: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

@@ -111,6 +111,16 @@ static int hook_watchdog_arm_failed(void) {
     return g_hook_watchdog_arm_failed;
 }
 
+/* 嵌套深度（⑥ R10 架构席 G4）：R9 嵌套契约只有注释，将来新
+ * 调用点在外层 armed 时调 dlclose helper 会原样复活误报/吞预算
+ * 且无测试能抓。arm 成功在本线程记深度、disarm 减回，helper
+ * 入口深度>0 即点名契约违例并置 arm_failed 同族标志进退出码
+ * （机制守卫替代注释契约）。只计成功 arm 的计时器：禁用
+ * （timeout=0）/线程创建失败时无外层计时器会误报，不算嵌套，
+ * 后者本身已记 arm_failed。同线程调用点是契约面；跨线程
+ * dlclose 与外层 armed 并发不在此守卫内（调用点均主线程）。 */
+static __thread int g_hook_watchdog_depth = 0;
+
 /* arm 成功返回 1；禁用返回 0；线程创建失败返回 -1 并记账。 */
 static int hook_watchdog_arm(HookWatchdog* wd, const char* node,
                              const char* hook) {
@@ -137,6 +147,7 @@ static int hook_watchdog_arm(HookWatchdog* wd, const char* node,
         return -1;
     }
     wd->started = 1;
+    g_hook_watchdog_depth++;
     return 1;
 }
 
@@ -150,12 +161,15 @@ static void hook_watchdog_disarm(HookWatchdog* wd) {
     pthread_cond_destroy(&wd->cond);
     pthread_mutex_destroy(&wd->mutex);
     wd->started = 0;
+    if (g_hook_watchdog_depth > 0) g_hook_watchdog_depth--;
 }
 #else
 static int g_hook_watchdog_arm_failed = 0;
 static int hook_watchdog_arm_failed(void) {
     return g_hook_watchdog_arm_failed;
 }
+/* Windows 无看门狗计时器，嵌套深度恒 0（无误报面，见上）。 */
+static const int g_hook_watchdog_depth = 0;
 typedef struct { int started; } HookWatchdog;
 static int hook_watchdog_arm(HookWatchdog* wd, const char* node,
                              const char* hook) {
@@ -188,9 +202,25 @@ static void hook_watchdog_disarm(HookWatchdog* wd) { (void)wd; }
  * 外层总计时杀掉）。加载失败路径须先 disarm 外层再 dlclose，
  * dlclose 独享完整预算与点名。
  * 返回值（⑥ R9 架构席 G2）：rc 非零在此点名（dlerror 取因），
- * 收尾路径调用方另须把 rc 进 violation/退出码，不得忽略。 */
+ * 调用方另须把 rc 进 violation/退出码，不得忽略——含加载失败
+ * 路径（⑥ R10 架构席 G1：可选节点加载失败走 DEGRADED 退 0，
+ * dlclose 同时失败时 .so 仍映射、RTLD_GLOBAL 符号留驻，只点名
+ * 不进账则退出码与摘要都看不见）。
+ * 嵌套守卫（⑥ R10 架构席 G4）：入口深度>0 点名契约违例并置
+ * arm_failed 标志进退出码；dlclose 照常执行（拒绝卸载只会把
+ * .so 留映射，不比嵌套计时更安全），违例本身不再静默。 */
 static int hook_watchdog_dlclose(const char* node, void* handle) {
     if (!handle) return 0;
+    if (g_hook_watchdog_depth > 0) {
+        fprintf(stderr,
+                "[hook-watchdog] node '%s' dlclose called while an "
+                "outer watchdog is armed (depth=%d) — nested "
+                "watchdog contract violation, destructor wedge "
+                "would be misreported as the outer hook; exit "
+                "will be nonzero\n",
+                node ? node : "?", g_hook_watchdog_depth);
+        g_hook_watchdog_arm_failed = 1;
+    }
     HookWatchdog wd;
     hook_watchdog_arm(&wd, node, "dlclose");
     int rc = dlclose(handle);

@@ -25,6 +25,7 @@
 #include "fp_env.h"
 #include "fault_inject.h"   /* L3-P2: env 驱动的故障注入 */
 #include <stdio.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -136,6 +137,7 @@ typedef struct {
     uint64_t    term_sent_us;  /* 级联/关停 SIGTERM 时刻（升级 SIGKILL 用） */
     uint64_t    orphan_term_us;/* 组长已回收但进程组残留时 SIGTERM 时刻 */
     uint64_t    leader_starttime;/* /proc/<pid>/stat starttime，身份绑定防 pgid/pid 复用误杀 */
+    bool        leader_identity_warned; /* 身份读不到已点名（per-node，⑥ R10 两席 G3） */
     bool        replay_disabled;
     NodeLifecycle lifecycle;   /* progression 单一真相源（见上枚举注释） */
 } NodeDesc;
@@ -908,7 +910,9 @@ static bool g_supervision_degraded = false;
  * 无法用它伪造成功；生产误设此 env 的后果是 launcher 非零退出并
  * 点名注入项，不会静默放行。未知 token / 空 token / 超长截断
  * 置监督降级非零（⑥ R7 两席 G4：拼写错误时证据静默不存在而
- * 测试照绿，与「误设必非零」口径差一格）。token 两侧空白容忍。 */
+ * 测试照绿，与「误设必非零」口径差一格）。token 两侧空白容忍，空白=isspace 全集单源（⑥ R10 两席 G2：
+ * 此前只认空格/tab，CRLF 带 \r 或纯 \r/\v/\f/\n 判 unknown
+ * token 降级，与「纯空白与空 env 同口径」差一格）。 */
 enum {
     INJECT_SUBREAPER = 1 << 0,
     INJECT_PROC = 1 << 1,
@@ -928,7 +932,7 @@ static int test_inject_flags(void) {
      * 降级，不在此放行。 */
     {
         const char* p = env;
-        while (*p == ' ' || *p == '\t') p++;
+        while (isspace((unsigned char)*p)) p++;
         if (!*p) return cached;
     }
     if (strlen(env) >= 256) {
@@ -949,9 +953,9 @@ static int test_inject_flags(void) {
         char* comma = strchr(seg, ',');
         if (comma) *comma = '\0';
         char* tok = seg;
-        while (*tok == ' ' || *tok == '\t') tok++;
+        while (isspace((unsigned char)*tok)) tok++;
         char* tail = tok + strlen(tok);
-        while (tail > tok && (tail[-1] == ' ' || tail[-1] == '\t'))
+        while (tail > tok && isspace((unsigned char)tail[-1]))
             *--tail = '\0';
         if (strcmp(tok, "subreaper") == 0) cached |= INJECT_SUBREAPER;
         else if (strcmp(tok, "proc") == 0) cached |= INJECT_PROC;
@@ -1253,7 +1257,7 @@ static bool is_node_leader_pid(pid_t pid, uint64_t starttime) {
             return true;
     }
     for (int i = 0; i < g_node_count; i++) {
-        const NodeDesc* nd = &g_nodes[i];
+        NodeDesc* nd = &g_nodes[i];
         if (nd->pid != pid) continue;
         if (nd->leader_starttime && starttime &&
             nd->leader_starttime == starttime)
@@ -1267,10 +1271,11 @@ static bool is_node_leader_pid(pid_t pid, uint64_t starttime) {
         if (!starttime && !nd->reaped) {
             /* 置降级须点名（⑥ R9 架构席 G4）：此前无日志，
              * /proc 一次解析失败整轮非零收尾却找不到原因。
-             * 本函数在扫描中高频调用，只首次点名防刷屏。 */
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+             * 本函数在扫描中高频调用，每节点只点名一次防刷屏
+             * （⑥ R10 两席 G3：此前进程级 static 只报第一个
+             * 节点，第二个身份读不到降级无点名；节点 ≤32 有界）。 */
+            if (!nd->leader_identity_warned) {
+                nd->leader_identity_warned = true;
                 LOG_WARN("launcher",
                          "node '%s' leader pid=%d identity "
                          "(starttime) unreadable — supervision "
@@ -2000,7 +2005,15 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             /* 先 disarm 外层再 dlclose（⑥ R9 两席 G1 嵌套看门狗）：
              * 否则析构楔死被误报 dlopen/get_plugin 且预算被吞。 */
             hook_watchdog_disarm(&load_wd);
-            hook_watchdog_dlclose(nd->name, nd->lib_handle);
+            if (hook_watchdog_dlclose(nd->name, nd->lib_handle) != 0) {
+                /* dlclose rc 进账（⑥ R10 架构席 G1）：可选节点
+                 * 加载失败本走 DEGRADED 退 0，dlclose 同时失败
+                 * （.so 仍映射、符号留驻）不得只点名不进账。 */
+                LOG_ERROR("launcher",
+                          "node '%s' dlclose failed after load "
+                          "failure — exit will be nonzero", nd->name);
+                g_lifecycle_violation = true;
+            }
             nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "no symbol");
             continue;
@@ -2018,7 +2031,15 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             ledger_fail(&led, nd, why);
             nd->plugin = NULL;
             hook_watchdog_disarm(&load_wd);  /* R9 G1: 同 no-symbol */
-            hook_watchdog_dlclose(nd->name, nd->lib_handle);
+            if (hook_watchdog_dlclose(nd->name, nd->lib_handle) != 0) {
+                /* dlclose rc 进账（⑥ R10 架构席 G1）：可选节点
+                 * 加载失败本走 DEGRADED 退 0，dlclose 同时失败
+                 * （.so 仍映射、符号留驻）不得只点名不进账。 */
+                LOG_ERROR("launcher",
+                          "node '%s' dlclose failed after load "
+                          "failure — exit will be nonzero", nd->name);
+                g_lifecycle_violation = true;
+            }
             nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "validate fail");
             continue;
@@ -2048,7 +2069,15 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             nd->failed = true;
             ledger_fail(&led, nd, why);
             nd->plugin = NULL;
-            hook_watchdog_dlclose(nd->name, nd->lib_handle);
+            if (hook_watchdog_dlclose(nd->name, nd->lib_handle) != 0) {
+                /* dlclose rc 进账（⑥ R10 架构席 G1）：可选节点
+                 * 加载失败本走 DEGRADED 退 0，dlclose 同时失败
+                 * （.so 仍映射、符号留驻）不得只点名不进账。 */
+                LOG_ERROR("launcher",
+                          "node '%s' dlclose failed after load "
+                          "failure — exit will be nonzero", nd->name);
+                g_lifecycle_violation = true;
+            }
             nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "init fail");
             continue;
