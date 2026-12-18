@@ -124,14 +124,20 @@
  * 直接失败，绝不静默退回明文（R8）。
  * 未认证入站子上限（R8+R9）：配了 PSK 时握手未完成
  * 的入站至多占 NET_MAX_UNAUTH_CONNECTIONS 个连接槽；
- * 子上限满、或总表满且存在未认证 peer 时，淘汰最旧
+ * 子上限满、或总表满且存在未认证 peer 时，淘汰最新
  * 未认证 peer 给新连接让位（淘汰判定排在总上限检查
  * 之前，R9 修混合占用饿死：已认证与未认证各占一半
  * 满表时合法新连接靠淘汰连入；本端出站连接发布时
  * 同口径让位）。合法对端握手前同样未认证，直接拒绝
- * 新连接救不了它。静止洪水淘汰自己、合法握手毫秒级
- * 完成，持续高速洪水下仍可能淘汰合法握手、靠退避重
- * 试胜出——确定性饿死降为竞态，不宣称根除。淘汰计
+ * 新连接救不了它。淘汰最新而非最旧（R10）：慢合法
+ * 握手永远最旧、洪水永远年轻，淘汰最旧恰好先踢先
+ * 到的合法者；淘汰最新让洪水后来者踢自己人。合法
+ * 者后到且洪水持续 churn 时它一度是最新者、仍可能
+ * 被淘汰，靠退避重试胜出——确定性饿死降为竞态，
+ * 不宣称根除。出站预检放行不预留槽：总表满含未认
+ * 证时并发手动 connect 各自先握手、发布时逐个淘汰/
+ * 拒绝，fd 放大由调用方并发度决定（自动目标另有
+ * 128 期望上限）。淘汰计
  * connections_rejected。
  * connection_count 只数已认
  * 证（可投递/可出站）连接，未认证 peer 不冒充已连接。
@@ -170,7 +176,7 @@ extern "C" {
  * 慢链路不被误判认证失败；握手超时计 auth_timeouts，
  * 与非超时握手失败的 auth_rejected 分账（lifecycle 中
  * 止不计任一账）。未认证入站子上限为总上限一半，满
- * 时淘汰最旧未认证 peer 让位。 */
+ * 时淘汰最新未认证 peer 让位。 */
 #define NET_AUTH_PSK_MIN_LEN        16
 #define NET_AUTH_PSK_MAX_LEN        128
 #define NET_AUTH_TIMEOUT_MS         2000
@@ -347,7 +353,7 @@ typedef struct {
     uint64_t connects_dropped_not_running; /**< 非运行态自动建连被丢弃（R4） */
     uint64_t connects_departed_closed; /**< 离开拓扑的自动出站/关联入站 peer 被对账回收（R5/R6） */
     uint64_t connects_flap_backoffs;   /**< 短命断开/短命 departed 按失败记账退避次数（R5/R7） */
-    uint64_t auth_rejected;            /**< PSK 非超时握手失败数：证明验不过/对端未配/EOF/坏 magic/随机源失败（R7–R9，不含超时与 lifecycle 中止） */
+    uint64_t auth_rejected;            /**< PSK 非超时握手失败数：证明验不过/对端未配/入站或出站 EOF/坏 magic/随机源失败（R7–R10，不含超时、lifecycle 中止与发送硬错误） */
     uint64_t auth_timeouts;            /**< PSK 握手超 NET_AUTH_TIMEOUT_MS 被关/失败数（R8，与 auth_rejected 分账） */
 } NetTransportStats;
 

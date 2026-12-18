@@ -5,6 +5,26 @@
 #include "network_transport.h"
 #include "serializer.h"
 
+/* PSK 合法性单源（R8 env/API 共用，R10 提到平台分支
+ * 之前供 Windows 桩共用，删双份空白判定）：长度在
+ * [MIN,MAX] 且非纯空白——空串（env 在场但未注入）与
+ * 16 个空格这类占位值一律拒绝，不静默退回明文。
+ * 长度门不保证熵：弱口令可被假服务器收割证明后离线
+ * 爆破，部署须用高熵随机串（头文件能力边界）。 */
+static bool auth_psk_valid(const char* psk) {
+    if (!psk) return false;
+    size_t len = strlen(psk);
+    if (len < NET_AUTH_PSK_MIN_LEN || len > NET_AUTH_PSK_MAX_LEN)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = psk[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' &&
+            c != '\v' && c != '\f')
+            return true;
+    }
+    return false;  /* 纯空白占位 */
+}
+
 #if defined(_WIN32)
 
 #include <cstring>
@@ -24,18 +44,8 @@ NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
      * Windows 无 TCP 实现就静默接受误配（start 恒 -1
      * 兜底无数据面风险，但宣称口径须一致）。 */
     const char* psk_env = getenv("FLOW_NET_AUTH_PSK");
-    if (psk_env) {
-        size_t len = std::strlen(psk_env);
-        bool blank = true;
-        for (size_t i = 0; i < len; i++) {
-            char c = psk_env[i];
-            if (c != ' ' && c != '\t' && c != '\r' && c != '\n' &&
-                c != '\v' && c != '\f') { blank = false; break; }
-        }
-        if (len < NET_AUTH_PSK_MIN_LEN ||
-            len > NET_AUTH_PSK_MAX_LEN || blank)
-            return nullptr;
-    }
+    if (psk_env && !auth_psk_valid(psk_env))
+        return nullptr;
     return new NetworkTransport{};
 }
 
@@ -356,25 +366,6 @@ static bool auth_random(uint8_t* out, size_t len) {
         got += (size_t)n;
     }
     return true;
-}
-
-/* PSK 合法性单源（R8）：env 与 API 共用。长度在
- * [MIN,MAX] 且非纯空白——空串（env 在场但未注入）与
- * 16 个空格这类占位值一律拒绝，不静默退回明文。
- * 长度门不保证熵：弱口令可被假服务器收割证明后离线
- * 爆破，部署须用高熵随机串（头文件能力边界）。 */
-static bool auth_psk_valid(const char* psk) {
-    if (!psk) return false;
-    size_t len = strlen(psk);
-    if (len < NET_AUTH_PSK_MIN_LEN || len > NET_AUTH_PSK_MAX_LEN)
-        return false;
-    for (size_t i = 0; i < len; i++) {
-        char c = psk[i];
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' &&
-            c != '\v' && c != '\f')
-            return true;
-    }
-    return false;  /* 纯空白占位 */
 }
 
 static void auth_proof(const std::string& psk, const char* domain,
@@ -758,12 +749,20 @@ static void drain_peer(NetworkTransport* t, PeerConn* peer,
         if (n == 0) {
             printf("[net_transport] peer %s:%u disconnected\n",
                    peer->host.c_str(), peer->port);
+            /* R10 入站 EOF 分账对齐：握手未完成就断开
+             * （读挑战后直接走人）与出站 EOF/坏 magic
+             * 同计 auth_rejected，监控面看得到未认证探
+             * 测；已认证 peer 正常断开不计。 */
+            if (!peer->authenticated)
+                t->stats.auth_rejected++;
             close_peer(t, peer);
             return;
         }
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            if (!peer->authenticated)
+                t->stats.auth_rejected++;
             close_peer(t, peer);
             return;
         }
@@ -903,29 +902,47 @@ static int reap_and_count_active(NetworkTransport* t) {
     return active;
 }
 
-/* 调用方持 peers_mutex。统计未认证入站数并淘汰最旧者
- * （R8 子上限 / R9 总上限让位共用单源）：淘汰计
- * connections_rejected，返回淘汰前未认证数（0 表示无
- * 可淘汰者、未淘汰）。close_peer 在下方定义——此处
- * 前置声明。 */
-static void close_peer(NetworkTransport* t, PeerConn* peer);
-static int evict_oldest_unauth_locked(NetworkTransport* t) {
+/* 未认证入站谓词单源（R10）：accept 预计数、出站预检、
+ * 淘汰三处共用，谓词加条件只改这里不分叉。调用方持
+ * peers_mutex。 */
+static bool is_unauth_inbound(const PeerConn* peer) {
+    return peer->active && !peer->outbound &&
+           !peer->authenticated;
+}
+static int count_unauth_locked(NetworkTransport* t) {
     int unauth = 0;
-    PeerConn* oldest = nullptr;
-    for (auto* peer : t->peers) {
-        if (!peer->active || peer->outbound ||
-            peer->authenticated)
-            continue;
-        unauth++;
-        if (!oldest ||
-            peer->auth_deadline_ms < oldest->auth_deadline_ms)
-            oldest = peer;
-    }
-    if (oldest) {
-        t->stats.connections_rejected++;
-        close_peer(t, oldest);
-    }
+    for (auto* peer : t->peers)
+        if (is_unauth_inbound(peer)) unauth++;
     return unauth;
+}
+
+/* 调用方持 peers_mutex。淘汰最新未认证入站者（R8 子
+ * 上限 / R9 总上限让位共用单源）：淘汰计
+ * connections_rejected，返回是否真淘汰。R10 公平性
+ * 方向修正：旧口径淘汰最旧者，慢合法握手（跨机 RTT/
+ * 调度延迟，应答稍慢）永远最旧、洪水连接永远年轻，
+ * 合法者先到时第 16 条洪水触发淘汰恰好先踢合法者
+ * （两席亲跑实锤）；改淘汰最新者后洪水后来者踢自己
+ * 人，先到的合法握手不被后到洪水挤掉。残余竞态明
+ * 说：合法者后到且洪水持续 churn 时它一度是最新者、
+ * 仍可能被下一条洪水淘汰，靠退避重试胜出（重试时
+ * 它作为新连接触发淘汰最新洪水连入）；无认证下慢合
+ * 法与静默洪水在应答到达前不可区分，不宣称根除。
+ * close_peer 在上方已定义。 */
+static bool evict_newest_unauth_locked(NetworkTransport* t) {
+    PeerConn* newest = nullptr;
+    for (auto* peer : t->peers) {
+        if (!is_unauth_inbound(peer)) continue;
+        /* deadline = accept 时刻 + 握手预算，最大者最新；
+         * 同毫秒 tie 取表内靠后者（push_back 顺序）。 */
+        if (!newest ||
+            peer->auth_deadline_ms >= newest->auth_deadline_ms)
+            newest = peer;
+    }
+    if (!newest) return false;
+    t->stats.connections_rejected++;
+    close_peer(t, newest);
+    return true;
 }
 
 /* 入站源 IP 是否与存活拓扑节点相同（R6 departed 入站
@@ -966,14 +983,15 @@ static void accept_thread_fn(NetworkTransport* t) {
         bool associated = discovery_ip_alive(t, peer_host);
         {
             std::lock_guard<std::mutex> lock(t->peers_mutex);
-            /* R8 未认证子上限 + 淘汰最旧，R9 顺序修正：
+            /* R8 未认证子上限 + 淘汰，R9 顺序修正，R10
+             * 淘汰最新（公平性见 helper 注释）：
              * 淘汰判定必须排在总上限检查之前——R8 先查总
              * 上限，16 已认证 + 16 未认证混合占满 32 时新
              * 合法连接在总上限处直接被拒、淘汰根本不执行，
              * 攻击者滚动维持 16 条未认证即可确定性饿死合
              * 法新节点（两席亲跑实锤）。现口径：未认证达
              * 子上限、或总表满且存在未认证 peer 时，先淘
-             * 汰最旧未认证给新连接让位，再查总上限（合法
+             * 汰最新未认证给新连接让位，再查总上限（合法
              * 对端握手前同样未认证，直接拒绝救不了它）。
              * 静止洪水淘汰自己、合法握手毫秒级完成；持续
              * 高速洪水下合法握手仍可能被淘汰，靠自动建连
@@ -982,16 +1000,11 @@ static void accept_thread_fn(NetworkTransport* t) {
             int active = reap_and_count_active(t);
             std::string accept_psk = auth_psk_snapshot(t);
             if (!accept_psk.empty()) {
-                /* 先数未认证（不淘汰）再决定是否让位 */
-                int unauth = 0;
-                for (auto* peer : t->peers)
-                    if (peer->active && !peer->outbound &&
-                        !peer->authenticated)
-                        unauth++;
+                int unauth = count_unauth_locked(t);
                 if (unauth >= NET_MAX_UNAUTH_CONNECTIONS ||
                     (active >= NET_MAX_CONNECTIONS && unauth > 0)) {
-                    evict_oldest_unauth_locked(t);
-                    active--;
+                    if (evict_newest_unauth_locked(t))
+                        active--;
                 }
             }
             /* 连接上限：超限立即关闭并计数，不给洪水留无界 fd/
@@ -1773,16 +1786,12 @@ static int connect_impl(NetworkTransport* t, const char* host,
         }
         /* R9：总表满但含未认证入站时不预先拒绝出站建
          * 连——未认证洪水不该饿死本端主动连接，发布时
-         * （握手已证明对端）再淘汰最旧未认证让位（见
+         * （握手已证明对端）再淘汰最新未认证让位（见
          * 下方发布复查）。已认证连接真占满才拒绝。 */
         {
             int active = reap_and_count_active(t);
             if (active >= NET_MAX_CONNECTIONS) {
-                int unauth = 0;
-                for (auto* peer : t->peers)
-                    if (peer->active && !peer->outbound &&
-                        !peer->authenticated)
-                        unauth++;
+                int unauth = count_unauth_locked(t);
                 if (active - unauth >= NET_MAX_CONNECTIONS) {
                     t->stats.connections_rejected++;
                     t->stats.connects_failed++;
@@ -1999,11 +2008,11 @@ static int connect_impl(NetworkTransport* t, const char* host,
             return -1;
         }
         /* R9 发布让位：总表满且存在未认证入站时先淘汰
-         * 最旧未认证（本连接已完成握手证明对端，未认证
+         * 最新未认证（本连接已完成握手证明对端，未认证
          * 洪水不该把它挤掉）；仍满（已认证真占满）才
          * 拒绝。淘汰计 connections_rejected。 */
         if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS)
-            evict_oldest_unauth_locked(t);
+            evict_newest_unauth_locked(t);
         if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
             t->stats.connections_rejected++;
             close(fd);

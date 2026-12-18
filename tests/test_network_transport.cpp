@@ -2024,9 +2024,9 @@ int main(void) {
                          1, 2000),
               "auth reject not counted");
 
-        /* R8 未认证洪水子上限 + 淘汰最旧：20 条未认证
+        /* R8 未认证洪水子上限 + 淘汰（R10 改最新）：20 条未认证
          * 连接至多同时占 NET_MAX_UNAUTH_CONNECTIONS 槽，
-         * 后来者淘汰最旧者（每条都拿到挑战、淘汰计数）；
+         * 后来者淘汰最新者（每条都拿到挑战、淘汰计数）；
          * 洪水期间合法同钥客户端仍连得上（旧口径 32 槽
          * 全占满时合法 connect 立即失败）；未认证 peer
          * 不计入 connection_count。 */
@@ -2073,7 +2073,7 @@ int main(void) {
          * 16 未认证占满 32 时，旧顺序先查总上限直接拒
          * 绝合法新连接、淘汰根本不执行，滚动维持未认
          * 证洪水即可确定性饿死。现淘汰判定排在总上限
-         * 之前，合法新连接靠淘汰最旧未认证连入。此时 w
+         * 之前，合法新连接靠淘汰最新未认证连入。此时 w
          * 已有 2 条已认证入站（v、z 已停——z 停后其入
          * 站随对端关闭回收，故先等计数落回 1 再补 15
          * 条 raw 认证入站凑 16）。 */
@@ -2149,6 +2149,78 @@ int main(void) {
             net_transport_stop(z2);
             net_transport_destroy(z2);
             message_bus_destroy(bus_z2);
+        }
+
+        /* R10 淘汰公平 + 入站 EOF 分账：慢合法握手先到
+         * （应答延迟约 800ms，跨机 RTT/调度形态），随后
+         * 16 条未认证洪水触发子上限淘汰——旧口径淘汰最
+         * 旧者恰好先踢合法者（两席亲跑实锤），现淘汰最
+         * 新者，洪水后来者踢自己人，合法者应答后仍完
+         * 成握手。入站读挑战后直接断开（EOF）计
+         * auth_rejected，与出站 EOF/坏 magic 同口径。 */
+        {
+            for (int i = 0; i < 200 &&
+                        net_transport_connection_count(w) != 1; i++)
+                usleep(10000);
+            CHECK(net_transport_connection_count(w) == 1,
+                  "r10 baseline not settled");
+            int slow_legit = raw_connect(17871);
+            CHECK(slow_legit >= 0, "slow legit connect failed");
+            uint8_t challenge[36];
+            CHECK(recv(slow_legit, challenge,
+                       sizeof(challenge), 0) == 36 &&
+                  std::memcmp(challenge, "KNA1", 4) == 0,
+                  "slow legit challenge missing");
+            int flood3[16];
+            for (int i = 0; i < 16; i++) {
+                flood3[i] = raw_connect(17871);
+                CHECK(flood3[i] >= 0, "r10 flood connect failed");
+                char buf[36];
+                CHECK(recv(flood3[i], buf, sizeof(buf), 0) == 36,
+                      "r10 flood challenge missing");
+            }
+            usleep(800000);  /* 慢应答：仍在 2s 握手预算内 */
+            uint8_t client_nonce[32];
+            for (int j = 0; j < 32; j++)
+                client_nonce[j] = (uint8_t)(j + 7);
+            std::string msg = "kun-net-auth-v1/client";
+            msg.append((const char*)challenge + 4, 32);
+            msg.append((const char*)client_nonce, 32);
+            uint8_t proof[32];
+            kun_net_auth::hmac_sha256(
+                (const uint8_t*)kPsk, std::strlen(kPsk),
+                (const uint8_t*)msg.data(), msg.size(), proof);
+            std::string resp = "KNA2";
+            resp.append((const char*)client_nonce, 32);
+            resp.append((const char*)proof, 32);
+            CHECK(send_all(slow_legit, resp),
+                  "slow legit resp send failed (evicted?)");
+            uint8_t kna3[36];
+            struct timeval tv{3, 0};
+            setsockopt(slow_legit, SOL_SOCKET, SO_RCVTIMEO,
+                       &tv, sizeof(tv));
+            ssize_t pn = recv(slow_legit, kna3, sizeof(kna3), 0);
+            CHECK(pn == 36 &&
+                  std::memcmp(kna3, "KNA3", 4) == 0,
+                  "slow legit evicted by later flood");
+            CHECK(net_transport_connection_count(w) == 2,
+                  "slow legit not counted after auth");
+            for (int fd : flood3) close(fd);
+            close(slow_legit);
+            /* 等洪水 EOF 计数落账再取基线，防假阳性 */
+            usleep(500000);
+            /* 入站 EOF：读挑战后直接断开计 auth_rejected */
+            NetTransportStats w_before{};
+            net_transport_get_stats(w, &w_before);
+            int eof_fd = raw_connect(17871);
+            CHECK(eof_fd >= 0, "eof probe connect failed");
+            char buf[36];
+            CHECK(recv(eof_fd, buf, sizeof(buf), 0) == 36,
+                  "eof probe challenge missing");
+            close(eof_fd);
+            CHECK(wait_stats(w, &NetTransportStats::auth_rejected,
+                             w_before.auth_rejected + 1, 2000),
+                  "inbound EOF not counted as auth_rejected");
         }
 
         /* R8 入站握手超时分账：读挑战后不回话，deadline
