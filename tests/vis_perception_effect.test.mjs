@@ -177,7 +177,7 @@ console.log('=== PerceptionView & EffectView 车规级几何契约测试 ===\n')
   });
   eq('EffectView 无头顶 y=2.5m 悬浮黄橙方块', hasHighFloatingMarker, false);
 
-  const chevrons = effectGroup.children.filter(c => c.isMesh);
+  const chevrons = effectGroup.children.filter(c => c.isMesh && c.visible); // V-C4 对象池：只数可见槽位
   eq('旁车切入触发 1 枚贴地警示翼', chevrons.length, 1);
   if (chevrons[0]) {
     ok('切入警示翼高于路面沥青层 (y ≈ 0.17m)', Math.abs(chevrons[0].position.y - 0.17) < 0.03);

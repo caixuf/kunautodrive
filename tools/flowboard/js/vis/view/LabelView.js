@@ -1,22 +1,41 @@
 /**
- * LabelView.js — 实体标签（NPC 头顶 speed + ai_state 文字）
+ * LabelView.js — 实体标签（头顶 速度 + ai_state/类别·置信度）
  *
- * 使用 THREE.Sprite + CanvasTextureFactory 渲染文字标签，始终面向相机。
- * 通过 Layer 树每帧 update(store) 驱动，与 VehicleView 共享 agent 层。
- *
- * 每帧 diff store.entities 与内部 Map，自动创建/更新/删除标签。
- * 标签文字格式：speed 在前，ai_state 在后（若 ai_state 非空）。
+ * V-C4 口径（判读在 PerceptionState.js 单处）：
+ * - 限量分级：最多 12 张 NPC 标签，60m 外不挂；近处/弱势者全量档
+ *   （速度+次级信息），远处紧凑档只给速度；拥挤时抬高错开或丢弃
+ *   低优先级，不糊团。
+ * - 只说真实字段：速度缺失不编造（纹理 '?' 明示未知且仅在有
+ *   ai_state/置信度可说时才挂）；置信度只认 [0,1]，无则不显示。
+ * - 新鲜度一致降级：stale/disconnected/unknown 时标签去饱和转灰、
+ *   降透明度，与感知框/轨迹同口径，不单独报喜。
+ * - 纹理生命周期：noCache 纹理归本视图所有，换纹理/删标签都
+ *   dispose（旧实现换纹理不释放、且 dispose 的是共享缓存纹理）。
  */
 
 import { worldToThree } from '../math/Coord.js';
 import { makeLabelTexture } from '../utils/CanvasTextureFactory.js';
+import { SCENE } from '../theme/tokens.js';
+import {
+  presentationOf, selectLabels, finiteOr, dimensionOr,
+} from './PerceptionState.js';
 
-const LABEL_SCALE = 2.0;       // 标签世界大小
-const LABEL_Y_OFFSET = 2.8;    // 头顶上方偏移
-const CANVAS_W = 256;          // 标签纹理分辨率
+const LABEL_SCALE_FULL = 2.0;
+const LABEL_SCALE_COMPACT = 1.55;
+const CANVAS_W = 256;
 const CANVAS_H = 64;
 
-/** 从纹理创建 Sprite 标签 */
+// 新鲜度色调：sprite material color 乘在纹理上。live 白（原样），
+// stale 琥珀灰、disconnected 灰红、unknown 灰、demo 紫灰——
+// 与 HUD/HMI 的状态色系一致（F0-C3），不新造一套。
+const TINT_BY_STATE = {
+  live: 0xffffff,
+  demo: SCENE.labelTintDemo,
+  unknown: SCENE.labelTintUnknown,
+  stale: SCENE.labelTintStale,
+  disconnected: SCENE.labelTintDisconnected,
+};
+
 function _createLabelSprite(texture) {
   const material = new THREE.SpriteMaterial({
     map: texture,
@@ -27,7 +46,6 @@ function _createLabelSprite(texture) {
   });
   const sprite = new THREE.Sprite(material);
   sprite.renderOrder = 30;
-  sprite.scale.set(LABEL_SCALE, LABEL_SCALE * (CANVAS_H / CANVAS_W), 1);
   return sprite;
 }
 
@@ -36,80 +54,92 @@ export function createLabelView(scene) {
   labelGroup.name = 'labelGroup';
   scene.add(labelGroup);
 
-  /** 内部 Map: entityId → { sprite, lastSpeed, lastState } */
+  /** key(type:id | 'ego') → { sprite, textKey } */
   const _labelMap = new Map();
 
-  /** 获取或创建标签 Sprite */
-  function _ensureLabel(id, speed, aiState) {
-    const speedKey = speed != null ? Math.round(Number(speed) * 2) / 2 : null;
-    let entry = _labelMap.get(id);
+  function _ensureLabel(key, speed, secondary) {
+    // 速度量化到 0.5 m/s 再换纹理，避免每帧重建 canvas。
+    const speedKey = speed === null ? null : Math.round(speed * 2) / 2;
+    const textKey = `${speedKey}|${secondary}`;
+    let entry = _labelMap.get(key);
     if (!entry) {
-      const tex = makeLabelTexture(speedKey, aiState, { width: CANVAS_W, height: CANVAS_H });
+      const tex = makeLabelTexture(speedKey, secondary,
+        { width: CANVAS_W, height: CANVAS_H, noCache: true });
       const sprite = _createLabelSprite(tex);
       labelGroup.add(sprite);
-      entry = { sprite, lastSpeed: speedKey, lastState: aiState };
-      _labelMap.set(id, entry);
-    } else if (entry.lastSpeed !== speedKey || entry.lastState !== aiState) {
-      const newMap = makeLabelTexture(speedKey, aiState, { width: CANVAS_W, height: CANVAS_H });
-      entry.sprite.material.map = newMap;
+      entry = { sprite, textKey };
+      _labelMap.set(key, entry);
+    } else if (entry.textKey !== textKey) {
+      const old = entry.sprite.material.map;
+      entry.sprite.material.map = makeLabelTexture(speedKey, secondary,
+        { width: CANVAS_W, height: CANVAS_H, noCache: true });
       entry.sprite.material.needsUpdate = true;
-      entry.lastSpeed = speedKey;
-      entry.lastState = aiState;
+      if (old) old.dispose();
+      entry.textKey = textKey;
     }
     return entry.sprite;
   }
 
-  /** 移除标签 */
-  function _removeLabel(id) {
-    const entry = _labelMap.get(id);
+  function _removeLabel(key) {
+    const entry = _labelMap.get(key);
     if (!entry) return;
     labelGroup.remove(entry.sprite);
-    entry.sprite.material.map?.dispose();
+    if (entry.sprite.material.map) entry.sprite.material.map.dispose();
     entry.sprite.material.dispose();
-    _labelMap.delete(id);
+    _labelMap.delete(key);
   }
 
-  /** Layer 树每帧调用 */
+  function _place(sprite, ent, yLift, scale, pres) {
+    const [tx, ty, tz] = worldToThree(
+      finiteOr(ent.x, 0), finiteOr(ent.y, 0), finiteOr(ent.z, 0));
+    // 挂在实体真实高度上方（行人低、卡车高），缺失时回退 1.5m 车高。
+    const h = dimensionOr(ent.height, 1.5, 6);
+    sprite.position.set(tx, ty + h + 1.05 + yLift, tz);
+    sprite.scale.set(scale, scale * (CANVAS_H / CANVAS_W), 1);
+    sprite.material.color.setHex(TINT_BY_STATE[pres.state]);
+    sprite.material.opacity = 0.55 + 0.45 * pres.opacity;
+  }
+
   function update(store) {
-    if (!store) return;
+    // 无 DOM 宿主（单测/SSR）没有 canvas 纹理，诚实跳过不崩。
+    if (typeof document === 'undefined') return;
+    if (!store || store.showLabels === false) {
+      for (const key of Array.from(_labelMap.keys())) _removeLabel(key);
+      return;
+    }
+    const pres = presentationOf(store);
+    const active = new Set();
 
-    const VEHICLE_TYPES = new Set(['car', 'suv', 'truck', 'pedestrian']);
-    const activeIds = new Set();
-
-    // 1. ego 标签（显示 speed + "ego"）
-    if (store.ego) {
-      activeIds.add('ego');
-      const sprite = _ensureLabel('ego', store.ego.speed, 'ego');
-      const [tx, ty, tz] = worldToThree(store.ego.x, store.ego.y, store.ego.z);
-      sprite.position.set(tx, ty + LABEL_Y_OFFSET, tz);
+    if (store.ego && finiteOr(store.ego.x, null) !== null
+        && finiteOr(store.ego.y, null) !== null) {
+      active.add('ego');
+      const egoSpeed = typeof store.ego.speed === 'number' && Number.isFinite(store.ego.speed)
+        ? store.ego.speed : null;
+      const sprite = _ensureLabel('ego', egoSpeed, 'ego');
+      _place(sprite, store.ego, 0, LABEL_SCALE_FULL, pres);
     }
 
-    // 2. NPC 标签
-    const entities = store.entities || [];
-    for (const ent of entities) {
-      if (!ent || !ent.id) continue;
-      if (!VEHICLE_TYPES.has(ent.type)) continue;
-      activeIds.add(ent.id);
-      const sprite = _ensureLabel(ent.id, ent.speed, ent.ai_state);
-      const [tx, ty, tz] = worldToThree(ent.x, ent.y, ent.z);
-      sprite.position.set(tx, ty + LABEL_Y_OFFSET, tz);
+    for (const sel of selectLabels(store.entities, store.ego)) {
+      const key = `${String(sel.ent.type).toLowerCase()}:${sel.ent.id}`;
+      active.add(key);
+      const sprite = _ensureLabel(key, sel.speed, sel.secondary);
+      _place(sprite, sel.ent, sel.yLift,
+        sel.tier === 'full' ? LABEL_SCALE_FULL : LABEL_SCALE_COMPACT, pres);
     }
 
-    // 3. 删除消失的标签
-    for (const id of Array.from(_labelMap.keys())) {
-      if (!activeIds.has(id)) {
-        _removeLabel(id);
-      }
+    for (const key of Array.from(_labelMap.keys())) {
+      if (!active.has(key)) _removeLabel(key);
     }
+  }
+
+  function clear() {
+    for (const key of Array.from(_labelMap.keys())) _removeLabel(key);
   }
 
   function dispose() {
-    for (const id of Array.from(_labelMap.keys())) {
-      _removeLabel(id);
-    }
-    _labelMap.clear();
+    clear();
     scene.remove(labelGroup);
   }
 
-  return { update, dispose };
+  return { update, clear, dispose };
 }

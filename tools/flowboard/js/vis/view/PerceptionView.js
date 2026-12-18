@@ -21,6 +21,10 @@ import {
 import { roadHeightAt } from '../math/RoadHeight.js';
 import { SCENE } from '../theme/tokens.js';
 import { VEHICLE_GROUND_Y } from './VehicleView.js';
+import {
+  presentationOf, finiteOr, finiteOrNull, dimensionOr,
+  emphasisOf, desaturateRgb, hexToRgb01,
+} from './PerceptionState.js';
 
 // ── 角标框几何常量（每实体 8 个三轴 L 角标：4 顶角 + 4 底角） ──
 const CORNER_LEN = 0.50;
@@ -74,14 +78,7 @@ const PREDICTION_COLORS = {
   default: SCENE.predDefault,
 };
 
-function _hexToRgb01(hex) {
-  const n = Number(hex) || 0;
-  return [
-    ((n >> 16) & 255) / 255,
-    ((n >> 8) & 255) / 255,
-    (n & 255) / 255,
-  ];
-}
+const _hexToRgb01 = hexToRgb01;
 
 function _createLidarSpriteTexture() {
   if (typeof document === 'undefined') return null;
@@ -150,10 +147,11 @@ function _entityDims(ent) {
     case 'car': default:
       defLen = 4.6; defWid = 2.0; defH = 1.5; break;
   }
+  // 异常尺寸（NaN/负数/千米级）回退类别默认并钳制，不画巨框/倒置框。
   return {
-    halfL: (ent.length || defLen) * 0.5,
-    halfW: (ent.width || defWid) * 0.5,
-    vehH: ent.height || defH,
+    halfL: dimensionOr(ent.length, defLen, 30) * 0.5,
+    halfW: dimensionOr(ent.width, defWid, 10) * 0.5,
+    vehH: dimensionOr(ent.height, defH, 15),
   };
 }
 
@@ -239,8 +237,14 @@ function _gatherPerceptionTargets(ego, store) {
     }
   }
   // 感知模式只看传感器输出：装饰设施是渲染/碰撞体，不是感知目标。
-  if (mode !== 'perception') {
-    for (const f of (store.facilities || [])) pushDedup(f, 0.85);
+  // 设施量可能上千：有界扫描且动态目标已满时不再收静态物，
+  // 避免去重 O(n·m) 在每帧吃掉帧预算（近处动态目标优先已入列）。
+  if (mode !== 'perception' && out.length < MAX_ENTITIES) {
+    const facs = store.facilities || [];
+    const scan = Math.min(facs.length, 1024);
+    for (let i = 0; i < scan && out.length < MAX_ENTITIES * 2; i++) {
+      pushDedup(facs[i], 0.85);
+    }
   }
   out.sort((a, b) => a._dist - b._dist);
   return out.slice(0, MAX_ENTITIES);
@@ -458,8 +462,8 @@ export function createPerceptionView(scene) {
       const out = [];
       let startIdx = 0;
       if (ent && Number.isFinite(ent.x) && Number.isFinite(ent.y)) {
-        const [efx, efy] = forwardENU(ent.heading || 0);
-        const frontOff = (ent.length || 4.6) * 0.35;
+        const [efx, efy] = forwardENU(finiteOr(ent.heading, 0));
+        const frontOff = dimensionOr(ent.length, 4.6, 30) * 0.35;
         const ax = ent.x + efx * frontOff;
         const ay = ent.y + efy * frontOff;
         while (startIdx < wps.length - 1) {
@@ -489,7 +493,7 @@ export function createPerceptionView(scene) {
     }
     if (Array.isArray(br.waypoints) && br.waypoints.length >= 2 && store.ego) {
       const ego = store.ego;
-      const [fx, fy] = forwardENU(ego.heading || 0);
+      const [fx, fy] = forwardENU(finiteOr(ego.heading, 0));
       const out = [];
       for (let k = 0; k < br.waypoints.length; k++) {
         const wp = br.waypoints[k];
@@ -543,7 +547,7 @@ export function createPerceptionView(scene) {
     return curve.getPoints(subdiv);
   }
 
-  function _syncPredictions(store) {
+  function _syncPredictions(store, pres) {
     const showPred = !store.layerVisibility || store.layerVisibility.predictions !== false;
     if (!showPred || !Array.isArray(store.predictions) || store.predictions.length === 0) {
       predGroup.visible = false;
@@ -556,8 +560,25 @@ export function createPerceptionView(scene) {
     let vCursor = 0;
     let iCursor = 0;
 
-    for (let p = 0; p < store.predictions.length; p++) {
-      const pred = store.predictions[p];
+    // 限量：最多画离自车最近的 24 个目标的预测（无坐标的排后面），
+    // 多目标场景不让丝带糊成一团；顶点缓冲上限仍是硬兜底。
+    let preds = store.predictions;
+    if (preds.length > 24 && store.ego) {
+      const ex = finiteOr(store.ego.x, 0);
+      const ey = finiteOr(store.ego.y, 0);
+      preds = preds.slice().sort((a, b) => {
+        const da = (a && finiteOrNull(a.wx) !== null && finiteOrNull(a.wy) !== null)
+          ? Math.hypot(a.wx - ex, a.wy - ey) : Infinity;
+        const db = (b && finiteOrNull(b.wx) !== null && finiteOrNull(b.wy) !== null)
+          ? Math.hypot(b.wx - ex, b.wy - ey) : Infinity;
+        return da - db;
+      }).slice(0, 24);
+    } else if (preds.length > 24) {
+      preds = preds.slice(0, 24);
+    }
+
+    for (let p = 0; p < preds.length; p++) {
+      const pred = preds[p];
       if (!pred) continue;
       const branches = Array.isArray(pred.branches)
         ? pred.branches
@@ -566,8 +587,8 @@ export function createPerceptionView(scene) {
 
       let maxProb = 0;
       for (let b = 0; b < branches.length; b++) {
-        const pr = Number(branches[b]?.probability ?? branches[b]?.prob) || 0;
-        if (pr > maxProb) maxProb = pr;
+        const pr = finiteOrNull(branches[b]?.probability ?? branches[b]?.prob);
+        if (pr !== null && pr >= 0 && pr <= 1 && pr > maxProb) maxProb = pr;
       }
 
       const matchedEnt = _findMatchedEntity(pred, store);
@@ -578,20 +599,30 @@ export function createPerceptionView(scene) {
       }
       let isOpposing = false;
       if (matchedEnt && store.ego) {
-        const [efx, efy] = forwardENU(store.ego.heading || 0);
-        const [tfx, tfy] = forwardENU(matchedEnt.heading || 0);
+        const [efx, efy] = forwardENU(finiteOr(store.ego.heading, 0));
+        const [tfx, tfy] = forwardENU(finiteOr(matchedEnt.heading, 0));
         isOpposing = (efx * tfx + efy * tfy) < -0.35;
       }
 
-      for (let b = 0; b < branches.length; b++) {
-        const br = branches[b];
+      // 每目标最多 3 条模态（按概率降序），其余是底噪不画。
+      const orderedBranches = branches.length > 3
+        ? branches.slice().sort((a, b) =>
+            (finiteOr(b && (b.probability ?? b.prob), -1)
+             - finiteOr(a && (a.probability ?? a.prob), -1))).slice(0, 3)
+        : branches;
+      for (let b = 0; b < orderedBranches.length; b++) {
+        const br = orderedBranches[b];
         if (!br) continue;
 
         const mode = br.mode || br.intent || 'lane_keep';
-        const rawProb = Number(br.probability ?? br.prob);
-        const probVal = Number.isFinite(rawProb) ? rawProb : 0.5;
-        const isPrimary = probVal >= maxProb - 1e-3;
-        if (!isPrimary && probVal < MIN_SECONDARY_PROB) continue;
+        // 概率缺失/越界不编造 0.5：probVal=null，alpha 走中性档，
+        // 次模态过滤只对真实概率生效；主模态判定退到第一条。
+        const rawProb = finiteOrNull(br.probability ?? br.prob);
+        const probVal = (rawProb !== null && rawProb >= 0 && rawProb <= 1) ? rawProb : null;
+        const isPrimary = probVal !== null
+          ? probVal >= maxProb - 1e-3
+          : b === 0;
+        if (!isPrimary && probVal !== null && probVal < MIN_SECONDARY_PROB) continue;
         if (!isPrimary && isOpposing && String(mode).startsWith('cut_in')) continue;
 
         const { pts: rawPts, hasElevation } = _extractBranchWorldPoints(pred, br, matchedEnt, store);
@@ -605,14 +636,15 @@ export function createPerceptionView(scene) {
         if (n < 2) continue;
         if (vCursor + n * 2 > MAX_PRED_VERTS || iCursor + (n - 1) * 6 > MAX_PRED_INDICES) break;
 
-        const prob = Math.max(0.1, Math.min(1.0, probVal));
         const hex = PREDICTION_COLORS[mode] || PREDICTION_COLORS.default;
-        const [baseR, baseG, baseB] = _hexToRgb01(hex);
+        const [baseR, baseG, baseB] = desaturateRgb(
+          _hexToRgb01(hex), pres.saturation);
 
         const wStart = (isPrimary ? PRIMARY_WIDTH_START : SECONDARY_WIDTH_START) * wScale;
         const wEnd = (isPrimary ? PRIMARY_WIDTH_END : SECONDARY_WIDTH_END) * wScale;
-        const alphaStart = isPrimary ? (0.66 + 0.28 * prob) : (0.38 + 0.28 * prob);
-        const alphaEnd = isPrimary ? 0.08 : 0.03;
+        const probTerm = probVal === null ? 0.14 : 0.28 * Math.max(0.1, probVal);
+        const alphaStart = (isPrimary ? (0.66 + probTerm) : (0.38 + probTerm)) * pres.opacity;
+        const alphaEnd = (isPrimary ? 0.08 : 0.03) * pres.opacity;
 
         const baseVert = vCursor;
         for (let i = 0; i < n; i++) {
@@ -686,29 +718,36 @@ export function createPerceptionView(scene) {
     predGeo.setDrawRange(0, iCursor);
   }
 
-  function _updatePointCloud(ego, entities, store) {
+  function _updatePointCloud(ego, entities, store, pres) {
     let pIdx = 0;
     const egoZ = ego.z || 0;
 
     const pushThreePt = (tx, ty, tz, r, g, b) => {
       if (pIdx >= MAX_RADAR_POINTS) return;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz)) return;
       const base = pIdx * 3;
       pointPositions[base + 0] = tx;
       pointPositions[base + 1] = ty;
       pointPositions[base + 2] = tz;
-      pointColors[base + 0] = r;
-      pointColors[base + 1] = g;
-      pointColors[base + 2] = b;
+      const [dr, dg, db] = desaturateRgb([r, g, b], pres.saturation);
+      pointColors[base + 0] = dr;
+      pointColors[base + 1] = dg;
+      pointColors[base + 2] = db;
       pIdx++;
     };
 
     if (Array.isArray(store.pointCloud) && store.pointCloud.length > 0) {
-      for (let i = 0; i < store.pointCloud.length; i++) {
+      // 超量时等距抽样覆盖全场（旧实现截断前 4096 点，远场整片消失）；
+      // NaN/缺失点跳过，不落到原点编造回波。
+      const stride = Math.max(1, Math.ceil(store.pointCloud.length / MAX_RADAR_POINTS));
+      for (let i = 0; i < store.pointCloud.length; i += stride) {
         if (pIdx >= MAX_RADAR_POINTS) break;
         const pt = store.pointCloud[i];
-        const wx = pt.x ?? pt[0] ?? 0;
-        const wy = pt.y ?? pt[1] ?? 0;
-        const wz = pt.z ?? pt[2] ?? 0;
+        if (!pt) continue;
+        const wx = finiteOrNull(pt.x ?? pt[0]);
+        const wy = finiteOrNull(pt.y ?? pt[1]);
+        const wz = finiteOrNull(pt.z ?? pt[2]);
+        if (wx === null || wy === null || wz === null) continue;
         const [tx, ty, tz] = worldToThree(wx, wy, wz);
         const relZ = Math.max(0, wz - egoZ);
 
@@ -736,18 +775,20 @@ export function createPerceptionView(scene) {
       const flankRatios = [-0.72, -0.36, 0.0, 0.36, 0.72];
       const cabinRatios = [-0.54, -0.18, 0.18, 0.54];
 
-      const maxScanEntities = Math.min(entities.length, MAX_ENTITIES);
+      // 合成轮廓点只给最近 32 个目标（entities 已按距离排序）：
+      // 远处目标有框无点，不糊团也不浪费点预算。
+      const maxScanEntities = Math.min(entities.length, 32);
       for (let i = 0; i < maxScanEntities; i++) {
         const ent = entities[i];
         if (!_isPerceivableObstacle(ent)) continue;
         const dist = distanceENU(ego.x, ego.y, ent.x || 0, ent.y || 0);
-        if (dist > 75 || dist < 0.3) continue;
+        if (dist > 55 || dist < 0.3) continue;
 
         const { halfL, halfW, vehH } = _entityDims(ent);
-        const entGroundZ = (ent.z != null) ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, egoZ);
+        const entGroundZ = finiteOrNull(ent.z) !== null ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, egoZ);
         const [cx, cy, cz] = worldToThree(ent.x || 0, ent.y || 0, entGroundZ + VEHICLE_GROUND_Y);
 
-        const [efx, efy] = forwardENU(ent.heading || 0);
+        const [efx, efy] = forwardENU(finiteOr(ent.heading, 0));
         const [fwdX, , fwdZ] = worldToThree(efx, efy, 0);
         const [normX, normZ] = tangentToNormal(fwdX, fwdZ);
 
@@ -822,14 +863,16 @@ export function createPerceptionView(scene) {
   let _frame = 0;
 
   function update(store, _now) {
-    _frame++;
+    const pres = presentationOf(store);
+    // stale/disconnected/unknown：脉冲相位冻结，不继续假动画。
+    if (pres.animate) _frame++;
     const ego = store.ego;
     const showPerc = !store.layerVisibility || store.layerVisibility.perception !== false;
 
     // 1. 同步多模态预测贴地光带
-    _syncPredictions(store);
+    _syncPredictions(store, pres);
 
-    if (!ego || !showPerc) {
+    if (!ego || finiteOrNull(ego.x) === null || finiteOrNull(ego.y) === null || !showPerc) {
       boxMesh.visible = false;
       wireMesh.visible = false;
       rayMesh.visible = false;
@@ -848,36 +891,47 @@ export function createPerceptionView(scene) {
     pointMesh.visible = true;
 
     const isNight = !!(store.env && (store.env.isNight || store.env.lighting === 'night'));
-    sweepMat.opacity = isNight ? 0.14 : 0.22;
+    // 全层一致降级：框/线框/关联线/视场/点云同乘新鲜度透明度比。
+    sweepMat.opacity = (isNight ? 0.14 : 0.22) * pres.opacity;
+    boxMat.opacity = 0.86 * pres.opacity;
+    wireMat.opacity = 0.78 * pres.opacity;
+    rayMat.opacity = 0.22 * pres.opacity;
+    sweepEdgeMat.opacity = 0.22 * pres.opacity;
+    pointMat.opacity = 0.90 * pres.opacity;
 
     const entities = _gatherPerceptionTargets(ego, store);
     const count = Math.min(entities.length, MAX_ENTITIES);
 
-    // 2. 更新 3D 感知角标框 + 完整线框（12 边，按类别着色）
-    _updateBrackets(ego, entities, count, store, boxPositions);
+    // 2. 角标框只给 60m 内目标（entities 按距离排序，取前缀）：
+    // 远处只留完整线框一层，分级而不是全叠。线框颜色按
+    // 距离/置信度/动静态分级（emphasisOf）+ 新鲜度去饱和。
+    let bracketCount = 0;
+    while (bracketCount < count && (entities[bracketCount]._dist ?? 0) <= 60) bracketCount++;
+    _updateBrackets(ego, entities, bracketCount, store, boxPositions);
     boxGeo.attributes.position.needsUpdate = true;
-    boxGeo.setDrawRange(0, count * VERTICES_PER_BOX);
+    boxGeo.setDrawRange(0, bracketCount * VERTICES_PER_BOX);
 
-    _updateWireframes(ego, entities, count, store, wirePositions, wireColors);
+    _updateWireframes(ego, entities, count, store, wirePositions, wireColors, pres);
     wireGeo.attributes.position.needsUpdate = true;
     wireGeo.attributes.color.needsUpdate = true;
     wireGeo.setDrawRange(0, count * VERTS_PER_WIRE);
 
-    // 3. 更新贴地传感器目标关联线
-    _updateRays(ego, entities, count, store, rayPositions, rayColors);
+    // 3. 关联线只给最近 24 个目标，防多目标蜘蛛网糊团。
+    const rayCount = Math.min(count, 24);
+    _updateRays(ego, entities, rayCount, store, rayPositions, rayColors, pres);
     rayGeo.attributes.position.needsUpdate = true;
     rayGeo.attributes.color.needsUpdate = true;
-    rayGeo.setDrawRange(0, count * 2);
+    rayGeo.setDrawRange(0, rayCount * 2);
 
-    // 4. 更新前保险杠传感器视场包络与脉冲弧
-    _updateSweep(ego, store, _frame, sweepPositions, sweepColors, sweepEdgePositions, sweepEdgeColors);
+    // 4. 更新前保险杠传感器视场包络与脉冲弧（stale 时相位已冻结）
+    _updateSweep(ego, store, _frame, sweepPositions, sweepColors, sweepEdgePositions, sweepEdgeColors, pres);
     sweepGeo.attributes.position.needsUpdate = true;
     sweepGeo.attributes.color.needsUpdate = true;
     sweepEdgeGeo.attributes.position.needsUpdate = true;
     sweepEdgeGeo.attributes.color.needsUpdate = true;
 
     // 5. 更新精细 LiDAR 点云
-    _updatePointCloud(ego, entities, store);
+    _updatePointCloud(ego, entities, store, pres);
   }
 
   function clear() {
@@ -949,12 +1003,12 @@ function _updateBrackets(ego, entities, count, store, positions) {
     const cl = Math.max(0.06, Math.min(CORNER_LEN, minDim * 0.24));
     const clV = Math.max(0.04, Math.min(cl, vehH * 0.45));
 
-    const entZ = (ent.z != null) ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, ego.z);
+    const entZ = finiteOrNull(ent.z) !== null ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, ego.z);
     const [cx, cyRaw, cz] = worldToThree(ent.x || 0, ent.y || 0, entZ + VEHICLE_GROUND_Y);
     const bottomY = cyRaw + 0.04;
     const roofY = cyRaw + vehH + 0.04;
 
-    const [efx, efy] = forwardENU(ent.heading || 0);
+    const [efx, efy] = forwardENU(finiteOr(ent.heading, 0));
     const [fwdX, , fwdZ] = worldToThree(efx, efy, 0);
     const [normX, normZ] = tangentToNormal(fwdX, fwdZ);
 
@@ -1002,7 +1056,7 @@ function _updateBrackets(ego, entities, count, store, positions) {
 const _wireCornerX = new Float64Array(8);
 const _wireCornerZ = new Float64Array(8);
 
-function _updateWireframes(ego, entities, count, store, positions, colors) {
+function _updateWireframes(ego, entities, count, store, positions, colors, pres) {
   const cornerX = _wireCornerX;
   const cornerZ = _wireCornerZ;
   for (let i = 0; i < count; i++) {
@@ -1019,12 +1073,12 @@ function _updateWireframes(ego, entities, count, store, positions, colors) {
     }
 
     const { halfL, halfW, vehH } = _entityDims(ent);
-    const entZ = (ent.z != null) ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, ego.z);
+    const entZ = finiteOrNull(ent.z) !== null ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, ego.z);
     const [cx, cyRaw, cz] = worldToThree(ent.x || 0, ent.y || 0, entZ + VEHICLE_GROUND_Y);
     const bottomY = cyRaw + 0.05;
     const roofY = cyRaw + vehH + 0.05;
 
-    const [efx, efy] = forwardENU(ent.heading || 0);
+    const [efx, efy] = forwardENU(finiteOr(ent.heading, 0));
     const [fwdX, , fwdZ] = worldToThree(efx, efy, 0);
     const [normX, normZ] = tangentToNormal(fwdX, fwdZ);
 
@@ -1039,7 +1093,9 @@ function _updateWireframes(ego, entities, count, store, positions, colors) {
       cornerX[c + 4] = px; cornerZ[c + 4] = pz;
     }
 
-    const [r, g, b] = _hexToRgb01(_perceptionClassColor(ent));
+    const [r, g, b] = desaturateRgb(
+      _hexToRgb01(_perceptionClassColor(ent)),
+      pres.saturation, emphasisOf(ent, dist));
     let idx = 0;
     for (let e = 0; e < WIRE_EDGES.length; e++) {
       const [a, bb] = WIRE_EDGES[e];
@@ -1053,14 +1109,14 @@ function _updateWireframes(ego, entities, count, store, positions, colors) {
   }
 }
 
-function _updateRays(ego, entities, count, store, positions, colors) {
+function _updateRays(ego, entities, count, store, positions, colors, pres) {
   const egoGroundZ = (ego.z != null) ? ego.z : roadHeightAt(store, ego.x, ego.y, ego.z);
   const [ex, ey, ez] = worldToThree(ego.x, ego.y, egoGroundZ + VEHICLE_GROUND_Y + RAY_ABOVE_ROAD_M);
-  const [efx, efy] = forwardENU(ego.heading || 0);
+  const [efx, efy] = forwardENU(finiteOr(ego.heading, 0));
   const [egoFwdX, , egoFwdZ] = worldToThree(efx, efy, 0);
   const egoHalfL = (ego.length || 4.6) * 0.5;
-  const [fovR, fovG, fovB] = _hexToRgb01(SCENE.percFov);
-  const [brkR, brkG, brkB] = _hexToRgb01(SCENE.percBracket);
+  const [fovR, fovG, fovB] = desaturateRgb(_hexToRgb01(SCENE.percFov), pres.saturation);
+  const [brkR, brkG, brkB] = desaturateRgb(_hexToRgb01(SCENE.percBracket), pres.saturation);
 
   for (let i = 0; i < count; i++) {
     const ent = entities[i];
@@ -1071,7 +1127,7 @@ function _updateRays(ego, entities, count, store, positions, colors) {
     }
 
     const dist = distanceENU(ego.x, ego.y, ent.x || 0, ent.y || 0);
-    const entGroundZ = (ent.z != null) ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, egoGroundZ);
+    const entGroundZ = finiteOrNull(ent.z) !== null ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, egoGroundZ);
     const [tx, ty, tz] = worldToThree(ent.x || 0, ent.y || 0, entGroundZ + VEHICLE_GROUND_Y + RAY_ABOVE_ROAD_M);
 
     const dirX = (tx - ex) / (dist || 1);
@@ -1105,8 +1161,8 @@ function _updateRays(ego, entities, count, store, positions, colors) {
   }
 }
 
-function _updateSweep(ego, store, frame, positions, colors, edgePositions, edgeColors) {
-  const heading = ego.heading || 0;
+function _updateSweep(ego, store, frame, positions, colors, edgePositions, edgeColors, pres) {
+  const heading = finiteOr(ego.heading, 0);
   const halfFov = Math.PI * 38 / 180;
   const sweepStart = heading - halfFov;
   const sweepEnd = heading + halfFov;
@@ -1119,7 +1175,7 @@ function _updateSweep(ego, store, frame, positions, colors, edgePositions, edgeC
   const sweepSurfaceZ = egoGroundZ + VEHICLE_GROUND_Y + SWEEP_ABOVE_ROAD_M;
   const [bx, by, bz] = worldToThree(bumperEnuX, bumperEnuY, sweepSurfaceZ);
 
-  const [fovR, fovG, fovB] = _hexToRgb01(SCENE.percFov);
+  const [fovR, fovG, fovB] = desaturateRgb(_hexToRgb01(SCENE.percFov), pres.saturation);
 
   // 扇形中心顶点（前保险杠正中央，径向亮度最高，向外缘平滑衰减至 0）
   positions[0] = bx;

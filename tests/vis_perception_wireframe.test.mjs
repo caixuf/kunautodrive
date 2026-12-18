@@ -76,7 +76,16 @@ const closeRgb = (off, hex) => {
   return Math.abs(col[off] - r) < 1e-6 && Math.abs(col[off + 1] - g) < 1e-6 && Math.abs(col[off + 2] - b) < 1e-6;
 };
 ok('行人线框使用 percPedestrian 分类色', closeRgb(0, SCENE.percPedestrian));
-ok('静态危险物线框使用 percStatic 分类色', closeRgb(24 * 3, SCENE.percStatic));
+// V-C4 分级：静态物按 emphasis 退档，色相不变、亮度按比例缩放
+{
+  const [sr, sg, sb] = rgb(SCENE.percStatic);
+  const off = 24 * 3;
+  const ratio = col[off] / sr;
+  ok('静态危险物线框 percStatic 色相退档呈现',
+    ratio > 0.4 && ratio < 1
+    && Math.abs(col[off + 1] - sg * ratio) < 1e-5
+    && Math.abs(col[off + 2] - sb * ratio) < 1e-5);
+}
 ok('车辆线框使用 percVehicle 分类色', closeRgb(48 * 3, SCENE.percVehicle));
 
 // 每框 12 条边：底环 4 / 顶环 4 / 竖边 4 —— 竖边两端 y 不同

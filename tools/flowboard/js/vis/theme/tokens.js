@@ -47,6 +47,11 @@ export const SCENE = {
   percPedestrian: 0xffb020,   // 行人（琥珀）
   percCyclist: 0x7cf28a,      // 两轮（嫩绿）
   percStatic: 0x94a3b8,       // 静态危险物/未知（石板灰）
+  /* V-C4 标签新鲜度色调（与 HUD/HMI 状态色系一致） */
+  labelTintDemo: 0xcbb8e8,    // 演示紫灰
+  labelTintUnknown: 0x9aa4ae, // 校验中灰
+  labelTintStale: 0xd8b26a,   // 陈旧琥珀灰
+  labelTintDisconnected: 0xc98a8a, // 断连灰红
   predLaneKeep: 0x00e676,     // 预测模态：车道保持（翡翠绿）
   predCutIn: 0xff9100,        // 预测模态：切入告警（琥珀橙）
   predYield: 0x2979ff,        // 预测模态：减速让行（蔚蓝）

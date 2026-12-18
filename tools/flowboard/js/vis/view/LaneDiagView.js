@@ -21,11 +21,17 @@
  * 数据缺失时本层留空——"缺失"本身就是证据，由 HUD 显式呈现。
  */
 
-import { worldToThree, tangentToNormal, offsetAlongNormal } from '../math/Coord.js';
+import {
+  worldToThree, tangentToNormal, offsetAlongNormal, forwardENU,
+} from '../math/Coord.js';
 import { LANE_DIAG } from '../theme/tokens.js';
+import {
+  presentationOf, finiteOr, finiteOrNull, desaturateRgb, hexToRgb01,
+} from './PerceptionState.js';
 
 const LINE_LIFT = 0.19;   // 高于路面(0.10m)与全部标线(<=0.17m)，避免诊断线被道路遮挡
 const MAX_LINES  = 16;    // 单类最多画多少条（防止异常数据把场景刷爆）
+const MAX_POINTS_PER_LINE = 512; // 单线点数上限（超量等距抽样）
 const DASH_SIZE  = 1.4;
 const DASH_GAP   = 1.0;
 
@@ -49,8 +55,14 @@ export function createLaneDiagView(scene) {
     }
   }
 
-  function _addLine(points3, color, dashed, opacity) {
+  function _addLine(points3, color, dashed, opacity, pres) {
     if (!Array.isArray(points3) || points3.length < 2) return false;
+    // 新鲜度一致降级：去饱和 + 降透明度（诊断线也是最后已知数据）。
+    const [r, g, b] = desaturateRgb(hexToRgb01(color), pres.saturation);
+    const tinted = (Math.round(r * 255) << 16)
+      | (Math.round(g * 255) << 8) | Math.round(b * 255);
+    color = tinted;
+    opacity = opacity * pres.opacity;
     const arr = new Float32Array(points3.length * 3);
     for (let i = 0; i < points3.length; i++) {
       arr[i * 3]     = points3[i][0];
@@ -78,7 +90,11 @@ export function createLaneDiagView(scene) {
   function _enuToThree(nodes) {
     const out = [];
     if (!Array.isArray(nodes)) return out;
-    for (let i = 0; i < nodes.length; i++) {
+    const stride = Math.max(1, Math.ceil(nodes.length / MAX_POINTS_PER_LINE));
+    for (let i = 0; i < nodes.length; i += stride) {
+      if (stride > 1 && i + stride >= nodes.length && i !== nodes.length - 1) {
+        i = nodes.length - 1; // 抽样保留末点
+      }
       const p = nodes[i];
       if (!Array.isArray(p) || p.length < 2) continue;
       const x = Number(p[0]);
@@ -105,7 +121,7 @@ export function createLaneDiagView(scene) {
   }
 
   /** ② 车道格网。返回画出的条数（0 = 无可用数据） */
-  function _buildLattice(roadNetwork, planningDebug) {
+  function _buildLattice(roadNetwork, planningDebug, pres) {
     let made = 0;
     const laneData = roadNetwork && roadNetwork.lane_data;
     if (laneData) {
@@ -116,7 +132,7 @@ export function createLaneDiagView(scene) {
         for (let li = 0; li < lanes.length && made < MAX_LINES; li++) {
           const lane = lanes[li];
           if (_addLine(_enuToThree(lane && lane.centerline),
-                       LANE_DIAG.lattice, true, 0.55)) made++;
+                       LANE_DIAG.lattice, true, 0.55, pres)) made++;
         }
       }
     }
@@ -128,18 +144,20 @@ export function createLaneDiagView(scene) {
     const edge0 = edges[0];
     const center3 = _enuToThree(edge0 && edge0.nodes);
     if (center3.length < 2) return 0;
-    const nLanes = Math.max(1, Math.min(MAX_LINES,
-      Number(planningDebug && planningDebug.n_lanes) || Number(edge0.lanes) || 2));
-    const laneW = Number((planningDebug && planningDebug.lane_width)
-      || Number(edge0.lane_width)) || 3.5;
+    const nLanesRaw = finiteOrNull(planningDebug && planningDebug.n_lanes)
+      ?? finiteOrNull(edge0.lanes) ?? 2;
+    const nLanes = Math.max(1, Math.min(MAX_LINES, Math.round(nLanesRaw)));
+    const laneWRaw = finiteOrNull(planningDebug && planningDebug.lane_width)
+      ?? finiteOrNull(edge0.lane_width) ?? 3.5;
+    const laneW = Math.max(1, Math.min(8, laneWRaw));
     for (let i = 0; i < nLanes && made < MAX_LINES; i++) {
       const off = (i - (nLanes - 1) / 2) * laneW;
-      if (_addLine(_offsetPolyline(center3, off), LANE_DIAG.lattice, true, 0.45)) made++;
+      if (_addLine(_offsetPolyline(center3, off), LANE_DIAG.lattice, true, 0.45, pres)) made++;
     }
     return made;
   }
 
-  function _rebuild(store) {
+  function _rebuild(store, pres) {
     _releaseFrom(0);
     const planningDebug = store.planningDebug || null;
     const laneMatch     = store.laneMatch || null;
@@ -152,21 +170,34 @@ export function createLaneDiagView(scene) {
       const n = Math.min(planningDebug.ref_x.length, planningDebug.ref_y.length);
       const nodes = [];
       for (let i = 0; i < n; i++) nodes.push([planningDebug.ref_x[i], planningDebug.ref_y[i]]);
-      _addLine(_enuToThree(nodes), LANE_DIAG.plannerRef, false, 0.95);
+      _addLine(_enuToThree(nodes), LANE_DIAG.plannerRef, false, 0.95, pres);
     }
 
     /* ② 车道格网 */
-    _buildLattice(store.roadNetwork || null, planningDebug);
+    _buildLattice(store.roadNetwork || null, planningDebug, pres);
 
     /* ③ 权威车道定位：在 esmini 解算出的自车位置画一段横跨本车道的法向刻度，
      * 刻度长度取一个车道宽 —— 一眼看出车压在车道内还是骑在线上。 */
-    const lx = Number(laneMatch && laneMatch.x);
-    const ly = Number(laneMatch && laneMatch.y);
-    if (Number.isFinite(lx) && Number.isFinite(ly)) {
-      const laneW = Number((planningDebug && planningDebug.lane_width)) || 3.5;
-      const half = laneW / 2;
-      _addLine(_enuToThree([[lx, ly - half], [lx, ly + half]]),
-               LANE_DIAG.laneMatch, false, 0.95);
+    const lx = finiteOrNull(laneMatch && laneMatch.x);
+    const ly = finiteOrNull(laneMatch && laneMatch.y);
+    if (lx !== null && ly !== null) {
+      const laneWRaw = finiteOrNull(planningDebug && planningDebug.lane_width) ?? 3.5;
+      const half = Math.max(1, Math.min(8, laneWRaw)) / 2;
+      // 刻度垂直于自车航向（旧实现恒沿南北向，东西向道路上读数全错）；
+      // 无航向时画十字，不假装知道方向。
+      const heading = finiteOrNull(store.ego && store.ego.heading);
+      if (heading !== null) {
+        const [fx, fy] = forwardENU(heading);
+        _addLine(_enuToThree([
+          [lx - fy * half, ly + fx * half],
+          [lx + fy * half, ly - fx * half],
+        ]), LANE_DIAG.laneMatch, false, 0.95, pres);
+      } else {
+        _addLine(_enuToThree([[lx, ly - half], [lx, ly + half]]),
+                 LANE_DIAG.laneMatch, false, 0.95, pres);
+        _addLine(_enuToThree([[lx - half, ly], [lx + half, ly]]),
+                 LANE_DIAG.laneMatch, false, 0.95, pres);
+      }
     }
 
     /* ④ 感知车道线：沙箱合成的边界折线（pts 已是世界 ENU） */
@@ -175,31 +206,47 @@ export function createLaneDiagView(scene) {
     for (let i = 0; i < boundaries.length && i < MAX_LINES; i++) {
       const b = boundaries[i];
       if (!b || !Array.isArray(b.pts)) continue;
-      _addLine(_enuToThree(b.pts), LANE_DIAG.detected, true, 0.85);
+      _addLine(_enuToThree(b.pts), LANE_DIAG.detected, true, 0.85, pres);
     }
   }
 
   /** 数据签名：变了才重建（诊断数据 ~2Hz，签名天然限流，不必每帧重建几何） */
-  function _signature(store) {
+  function _signature(store, pres) {
     const pd = store.planningDebug || {};
     const lm = store.laneMatch || {};
     const pl = store.perceivedLanes || {};
-    const ref0 = (Array.isArray(pd.ref_x) && pd.ref_x.length) ? Number(pd.ref_x[0]) : NaN;
+    // 采样校验和：首/中/末参考点 + 长度，防「首点不变、后段已变」
+    // 时签名不变导致诊断线停在旧几何（漏检比多重建一次更伤判读）。
+    const rx = Array.isArray(pd.ref_x) ? pd.ref_x : [];
+    const ry = Array.isArray(pd.ref_y) ? pd.ref_y : [];
+    const sample = (arr, i) => {
+      const v = finiteOrNull(arr[i]);
+      return v === null ? 'na' : v.toFixed(1);
+    };
+    const mid = Math.floor(rx.length / 2);
+    const bounds = Array.isArray(pl.boundaries) ? pl.boundaries : [];
+    const boundPts = bounds.reduce(
+      (n, b) => n + (b && Array.isArray(b.pts) ? b.pts.length : 0), 0);
     return [
-      Number.isFinite(ref0) ? ref0.toFixed(1) : 'na',
-      pd.target_lane_offset, pd.ego_d,
-      lm.lane_id, lm.offset,
-      pl.frame_id, (pl.boundaries || []).length,
+      pres.state,
+      rx.length, sample(rx, 0), sample(ry, 0),
+      sample(rx, mid), sample(ry, mid),
+      sample(rx, rx.length - 1), sample(ry, ry.length - 1),
+      finiteOr(pd.target_lane_offset, 'na'), finiteOr(pd.ego_d, 'na'),
+      lm.lane_id, finiteOr(lm.offset, 'na'),
+      finiteOr(lm.x, 'na'), finiteOr(lm.y, 'na'),
+      pl.frame_id, bounds.length, boundPts,
       store.roadHash,
     ].join('|');
   }
 
   function update(store) {
-    if (!visible) return;
-    const sig = _signature(store);
+    if (!visible || !store) return;
+    const pres = presentationOf(store);
+    const sig = _signature(store, pres);
     if (sig === signature) return;
     signature = sig;
-    _rebuild(store);
+    _rebuild(store, pres);
   }
 
   function setVisible(on) {
