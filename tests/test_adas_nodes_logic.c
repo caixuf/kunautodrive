@@ -911,7 +911,8 @@ static void test_perception_contract_r4(void) {
     /* debug 导出：机器可读字段齐全，缓冲不足拒绝不截断 */
     char dbg[384];
     int dn = perception_format_debug_json(dbg, sizeof(dbg), "perception",
-                                          50, 7, 3, 5, 4, 2, 1);
+                                          50, 123456789ull, 0,
+                                          7, 3, 5, 4, 2, 1);
     ASSERT(dn > 0, "debug json formatted");
     ASSERT(strstr(dbg, "\"node\":\"perception\"") != NULL, "node field");
     ASSERT(strstr(dbg, "\"dropped_nonfinite_total\":7") != NULL,
@@ -919,9 +920,21 @@ static void test_perception_contract_r4(void) {
     ASSERT(strstr(dbg, "\"ts_missing_count\":4") != NULL,
                 "ts missing exported separately");
     ASSERT(strstr(dbg, "\"ts_clamp_count\":5") != NULL, "ts clamp exported");
+    ASSERT(strstr(dbg, "\"timestamp_us\":123456789") != NULL,
+                "debug sample timestamp exported (R5)");
+    ASSERT(strstr(dbg, "\"publishing\":0") != NULL,
+                "publishing flag exported, stopped visible (R5)");
     ASSERT_EQ(perception_format_debug_json(dbg, 16, "perception",
-                                           50, 7, 3, 5, 4, 2, 1),
+                                           50, 123456789ull, 0,
+                                           7, 3, 5, 4, 2, 1),
               -1, "tiny buffer rejected, not truncated");
+    /* R5 debug 周期判定：首发/到间隔/倒退必发，间隔内不发——
+     * 主循环驱动故停发期同样到期，不绑成功发帧。 */
+    ASSERT_EQ(perception_debug_due(0, 1000000), 1, "first debug due");
+    ASSERT_EQ(perception_debug_due(1000000, 1500000), 0, "within interval");
+    ASSERT_EQ(perception_debug_due(1000000, 2000000), 1, "interval reached");
+    ASSERT_EQ(perception_debug_due(2000000, 1000000), 1,
+              "clock rollback due, fail-visible");
     /* BEV R4 形态在判定层：valid=0（量程外不算）+ nonfinite=49 坏帧 */
     ASSERT_EQ(perception_cloud_frame_valid(100, 0, 49, 0), 0,
               "out-of-range finite points must not fake valid");

@@ -54,7 +54,7 @@ uint32_t perception_points_from_cloud(const LidarPointCloud* cloud,
 /** 点云守卫统计：调用方据此区分「确证空场景」与「坏帧」（见 perception_contract.h）。 */
 typedef struct {
     int      contract_violation;  /**< count 超容量：整帧坏帧，必须停发而非发空帧 */
-    uint32_t dropped_nonfinite;   /**< x/y/z/intensity 非有限被丢弃的点数 */
+    uint32_t dropped_nonfinite;   /**< x/y/z/intensity 非有限或 intensity 超 [0,1] 域被丢弃的点数 */
     uint32_t dropped_range;       /**< 量程外被丢弃的点数 */
 } PerceptionCloudStats;
 

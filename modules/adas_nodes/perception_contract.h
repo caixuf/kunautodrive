@@ -60,23 +60,33 @@
  *      （dropped_nonfinite_total），不许与完好帧无声同形；
  *      ObstacleList 加 degraded 字段前，计数/WARN 是唯一显形面，
  *      阈值须靠该计数在真实数据上校准后再收紧。
- *      valid 口径（R4）：有限 **且在消费方实际量程内**（perception =
- *      球面 [min,max] range；BEV = 光栅化网格矩形，见
- *      bev_pre_sensor_cloud_stats）。量程外有限点既不算 valid 也不算
+ *      valid 口径（R4，R5 补 intensity）：有限 **且在消费方实际量程内**
+ *      （perception = 球面 [min,max] range；BEV = 光栅化网格矩形，见
+ *      bev_pre_sensor_cloud_stats；intensity 消费域 [0,1] 归一化，
+ *      仓内生产者均在此域，超域 = 量程/标度不匹配，按非有限同账
+ *      dropped_nonfinite 丢弃计数，不得直入 BEV 特征面毒化模型输入；
+ *      光栅化另钳 [0,1] 作直调防御）。量程外有限点既不算 valid 也不算
  *      非有限——51 个量程外有限点 + 49 个 NaN 必须判坏帧，不得靠
  *      量程外点凑 valid 发空帧刷 health。
  *   6. 模态降级帧（雷达单独出帧）：id 带雷达命名空间、到达新鲜度门
  *      同主输入、计数+节流 WARN，且**不刷新 health/心跳**——主模态
  *      失效必须在 health 面可见，不许被降级帧掩盖（R2 两席共抓）。
- *   7. 降级计数导出（R4）：dropped_nonfinite_total / dropped_events /
- *      ts_clamp_count / ts_missing_count（ts=0 缺失单独记账）/
- *      bad_frame_count / stale_drop_count 必须机器可读：
- *      perception/bev/stereo 每 50 帧发 perception/debug JSON（node
- *      字段区分，格式 perception_format_debug_json 单源），
- *      traversability 进自身 JSON。WARN 按事件计数节流（首发必报，
- *      perception_warn_due），不得按 frame_id 取模——偶发单帧丢失
- *      会无声。ObstacleList degraded 字段落地前（⑫+msg 门禁协同），
- *      debug 面是下游区分阈值内降级帧与完好帧的唯一机器可读来源。
+ * 7. 降级计数导出（R4，R5 改周期独立发布）：dropped_nonfinite_total /
+ *      dropped_events / ts_clamp_count / ts_missing_count（ts=0 缺失
+ *      单独记账）/ bad_frame_count / stale_drop_count 必须机器可读：
+ *      四出口主循环每 PERCEPTION_DEBUG_INTERVAL_US 独立发
+ *      perception/debug JSON（node 字段区分，格式
+ *      perception_format_debug_json 单源，带 monotonic timestamp_us
+ *      与 publishing 标志），**与成功发帧解耦**——坏帧/陈旧持续停发
+ *      时计数恰恰最该可见，绑成功发布会冻结在旧值冒充新鲜零值；
+ *      traversability 另进自身 JSON 全集。消费者以 timestamp_us
+ *      判 debug 新鲜度、publishing=0 判停发，不得把旧 debug 当活证据。
+ *      WARN 按事件计数节流（首发必报，perception_warn_due），不得按
+ *      frame_id 取模——偶发单帧丢失会无声。dropped 计数时点统一为
+ *      「帧已过新鲜度/采样校验、确将发布」之后（R5），文案
+ *      publishing degraded frame 与计数语义一致。ObstacleList
+ *      degraded 字段落地前（⑫+msg 门禁协同），debug 面是下游区分
+ *      阈值内降级帧与完好帧的唯一机器可读来源。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
@@ -96,6 +106,11 @@ extern "C" {
 #define PERCEPTION_HEALTH_MAX_AGE_US       1000000ull
 /* health 启动宽限：从未发帧时，启动后此窗口内不判 -1。 */
 #define PERCEPTION_HEALTH_STARTUP_GRACE_US 2000000ull
+/* R5 debug 周期独立发布间隔（主循环驱动，停发期照发）。 */
+#define PERCEPTION_DEBUG_INTERVAL_US       1000000ull
+/* intensity 消费域（归一化 [0,1]，仓内生产者同域；超域按坏点丢弃）。 */
+#define PERCEPTION_INTENSITY_MIN           0.0f
+#define PERCEPTION_INTENSITY_MAX           1.0f
 
 /* 假数据 id 命名空间（高位字节；radar 冗余已占 0x80000000）。 */
 #define PERCEPTION_ID_NS_MASK              0xFF000000u
@@ -191,20 +206,36 @@ static inline int perception_warn_due(uint32_t event_count) {
     return event_count == 1u || (event_count % 50u) == 0u;
 }
 
-/* R4 perception/debug 统一格式（单源，perception/bev/stereo 共用）。
+/* R5 debug 周期判定：从未发（0）/时钟倒退/到间隔即发，fail-visible。
+ * 主循环每周期调用，停发（continue）路径同样经过，不绑成功发帧。 */
+static inline int perception_debug_due(uint64_t last_debug_wall_us,
+                                       uint64_t now_wall_us) {
+    if (last_debug_wall_us == 0 || now_wall_us < last_debug_wall_us)
+        return 1;
+    return (now_wall_us - last_debug_wall_us) >=
+           PERCEPTION_DEBUG_INTERVAL_US;
+}
+
+/* R4 perception/debug 统一格式（单源，四出口共用；R5 加
+ * timestamp_us=monotonic 采样时刻、publishing=最近成功发帧是否
+ * 仍在 health 窗内，消费者据此区分新鲜零值与节点已死旧零值）。
  * 返回写入长度（不含 NUL），缓冲不足返回 -1 不截断发布。 */
 static inline int perception_format_debug_json(
         char* buf, size_t cap, const char* node, uint32_t frame_id,
+        uint64_t timestamp_us, int publishing,
         uint32_t dropped_nonfinite_total, uint32_t dropped_events,
         uint32_t ts_clamp_count, uint32_t ts_missing_count,
         uint32_t bad_frame_count, uint32_t stale_drop_count) {
     if (!buf || cap == 0 || !node) return -1;
     int n = snprintf(buf, cap,
-        "{\"node\":\"%s\",\"frame_id\":%u,"
+        "{\"node\":\"%s\",\"frame_id\":%u,\"timestamp_us\":%llu,"
+        "\"publishing\":%d,"
         "\"dropped_nonfinite_total\":%u,\"dropped_events\":%u,"
         "\"ts_clamp_count\":%u,\"ts_missing_count\":%u,"
         "\"bad_frame_count\":%u,\"stale_drop_count\":%u}",
-        node, frame_id, dropped_nonfinite_total, dropped_events,
+        node, frame_id, (unsigned long long)timestamp_us,
+        publishing ? 1 : 0,
+        dropped_nonfinite_total, dropped_events,
         ts_clamp_count, ts_missing_count, bad_frame_count,
         stale_drop_count);
     if (n < 0 || (size_t)n >= cap) return -1;

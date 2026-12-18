@@ -41,9 +41,20 @@ static int cell_index(double v) {
 static int project_cell(const BevPreConfig* cfg,
                         double x_body, double y_body,
                         int* ix, int* iy) {
-    /* ⑪ R4：非有限坐标不得进 cell_index 的 floor→int 强转（UB）。
-     * 阈值内 NaN 点仍会进光栅化，在此统一判图外。 */
+    /* ⑪ R4+R5：非有限与巨大有限坐标都不得进 cell_index 的
+     * floor→int 强转（溢出 UB，x=1e30 实测 float-cast-overflow）。
+     * 先验 cfg 合法（w/h/range 正有限），再矩形范围前置判定：
+     * x∈[-range_x,range_x)、y∈(-range_y_half,range_y_half]，
+     * 通过后格坐标商必在 [0,w)/[0,h)，强转无溢出。阈值内 NaN
+     * 点仍会进光栅化，在此统一判图外。 */
+    if (!cfg || cfg->w <= 0 || cfg->h <= 0 ||
+        !isfinite(cfg->range_x) || cfg->range_x <= 0.0 ||
+        !isfinite(cfg->range_y_half) || cfg->range_y_half <= 0.0)
+        return 0;
     if (!isfinite(x_body) || !isfinite(y_body)) return 0;
+    if (x_body < -cfg->range_x || x_body >= cfg->range_x ||
+        y_body <= -cfg->range_y_half || y_body > cfg->range_y_half)
+        return 0;
     const double res_x = (2.0 * cfg->range_x) / cfg->w;
     const double res_y = (2.0 * cfg->range_y_half) / cfg->h;
 
@@ -64,8 +75,11 @@ void bev_pre_sensor_cloud_stats(const BevPreConfig* cfg,
     if (cfg && points && n_points > 0) {
         for (int i = 0; i < n_points; ++i) {
             const BevSensorPoint* p = &points[i];
+            /* R5：intensity 超消费域 [0,1] 按非有限同账丢弃——
+             * 标度不匹配（如 0-255）不得凑 valid 直入特征面。 */
             if (!isfinite(p->x) || !isfinite(p->y) ||
-                !isfinite(p->z) || !isfinite(p->intensity)) {
+                !isfinite(p->z) || !isfinite(p->intensity) ||
+                p->intensity < 0.0f || p->intensity > 1.0f) {
                 nonfinite++;
                 continue;
             }
@@ -161,12 +175,17 @@ size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
             feat[i0] = fminf(1.0f, feat[i0] + 0.25f);
         }
 
-        /* ch1: 强度与归一化高度响应（[-2.0, +2.0]m 线性映射至 [0, 1]） */
+        /* ch1: 强度与归一化高度响应（[-2.0, +2.0]m 线性映射至 [0, 1]）。
+         * R5 直调防御：intensity/z 非有限或超域在此钳 [0,1]，
+         * 绕过 stats 直调光栅化也不毒化特征（stats 侧另行拒超域）。 */
         size_t i1 = idx(cfg, 1, iy, ix);
-        float norm_z = (p->z + 2.0f) / 4.0f;
+        float norm_z = isfinite(p->z) ? (p->z + 2.0f) / 4.0f : 0.0f;
         if (norm_z < 0.0f) norm_z = 0.0f;
         if (norm_z > 1.0f) norm_z = 1.0f;
-        float val1 = 0.5f * (p->intensity + norm_z);
+        float inten = isfinite(p->intensity) ? p->intensity : 0.0f;
+        if (inten < 0.0f) inten = 0.0f;
+        if (inten > 1.0f) inten = 1.0f;
+        float val1 = 0.5f * (inten + norm_z);
         if (val1 > feat[i1]) feat[i1] = val1;
 
         /* ch2: 相机前向锥能见度响应（x > 0 且 |y| <= 1.732 * x） */

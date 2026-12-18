@@ -118,8 +118,9 @@ size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
                                  float* feat);
 
 /* ⑪ R4 BEV sensor 点云统计（坏帧门 valid 口径，与光栅化同源）：
- * valid = 四字段有限且 (x,y) 落在光栅化网格内（project_cell 同一
- * 判定）；nonfinite = 任一字段非有限；out_of_grid = 有限但网格外
+ * valid = 四字段有限、intensity∈[0,1]（R5 消费域）且 (x,y) 落在
+ * 光栅化网格内（project_cell 同一判定，矩形前置防强转 UB）；
+ * nonfinite = 任一字段非有限或 intensity 超域；out_of_grid = 有限但网格外
  * （不算 valid 也不算 nonfinite）。量程外有限点凑 valid 发空帧
  * 刷 health 的假清缩小版由此封死。任一 out 指针可为 NULL。 */
 void bev_pre_sensor_cloud_stats(const BevPreConfig* cfg,

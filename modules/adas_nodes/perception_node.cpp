@@ -109,6 +109,7 @@ struct PerceptionContext {
     uint32_t radar_only_count{0};   /* 雷达单独出帧（降级）计数 */
     uint32_t radar_stale_count{0};  /* 雷达帧到达陈旧丢弃计数 */
     uint32_t stale_drop_count{0};   /* 输入陈旧停发计数 */
+    uint64_t last_debug_wall_us{0}; /* R5 debug 周期发布（monotonic） */
     uint32_t invalid_slot_count{0}; /* vehicle/state 缺 ox/oy 的槽位计数 */
 
     /* 道路几何缓存（从 road/geometry 订阅，用于 lane_id 赋值） */
@@ -539,18 +540,25 @@ static void publish_obstacles(ObstacleList* obs_list, bool refresh_health = true
                 "perception_node", (int64_t)(g.last_publish_wall_us / 1000));
         }
     }
-    /* ⑪ R4 降级计数机器可读导出：每 50 帧 perception/debug。
-     * 首帧（frame_id=0）即发，计数零值也可见。 */
-    if (g.frame_id % 50u == 0u) {
-        char dbg[384];
-        int dn = perception_format_debug_json(
-            dbg, sizeof(dbg), "perception", g.frame_id,
-            g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
-            g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
-        if (dn > 0)
-            transport_publish(g.transport, "perception/debug",
-                              (const uint8_t*)dbg, (uint32_t)dn + 1u);
-    }
+}
+
+/* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
+ * 计数照样可见；publishing=最近成功发帧仍在 health 窗内。 */
+static void publish_debug_if_due(Transport* transport) {
+    if (!transport) return;
+    uint64_t now_wall_us = clock_now_monotonic_wall_us();
+    if (!perception_debug_due(g.last_debug_wall_us, now_wall_us)) return;
+    g.last_debug_wall_us = now_wall_us;
+    char dbg[384];
+    int dn = perception_format_debug_json(
+        dbg, sizeof(dbg), "perception", g.frame_id, now_wall_us,
+        perception_input_fresh(g.last_publish_wall_us, now_wall_us,
+                               PERCEPTION_HEALTH_MAX_AGE_US),
+        g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
+        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
+    if (dn > 0)
+        transport_publish(transport, "perception/debug",
+                          (const uint8_t*)dbg, (uint32_t)dn + 1u);
 }
 
 /* LiDAR 不可用（无新帧/坏帧/超时）时雷达单独出帧：独立模态新鲜度不依赖
@@ -622,6 +630,7 @@ protected:
             clock_lockstep_sync(&g_lockstep, 100);
             co_await sleep_us(period_us_);
             if (should_stop()) break;
+            publish_debug_if_due(transport_);  /* R5 停发期计数可见 */
 
             ObstacleList obs_list;
             memset(&obs_list, 0, sizeof(obs_list));
@@ -948,6 +957,7 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.dropped_nonfinite_total = 0;
     g.dropped_events = 0;
     g.stale_drop_count = 0;
+    g.last_debug_wall_us = 0;
     g.invalid_slot_count = 0;
     g.started_wall_us = clock_now_monotonic_wall_us();
     g.transport    = transport;

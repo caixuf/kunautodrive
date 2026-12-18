@@ -160,6 +160,7 @@ static struct {
     uint32_t dropped_events;          /* 有丢失的帧数（R4 首发必报） */
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
+    uint64_t last_debug_wall_us;      /* R5 debug 周期发布 */
     pthread_mutex_t lock;
 
     /* 统计 */
@@ -634,6 +635,25 @@ static void tv_b64_encode(const uint8_t* in, int len, char* out) {
     out[o] = '\0';
 }
 
+/* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
+ * 计数照样可见；publishing=最近成功发帧仍在 health 窗内。 */
+static void publish_debug_if_due(Transport* transport) {
+    if (!transport) return;
+    uint64_t now_wall_us = clock_now_monotonic_wall_us();
+    if (!perception_debug_due(g.last_debug_wall_us, now_wall_us)) return;
+    g.last_debug_wall_us = now_wall_us;
+    char dbg[384];
+    int dn = perception_format_debug_json(
+        dbg, sizeof(dbg), "traversability", g.frame_id, now_wall_us,
+        perception_input_fresh(g.last_publish_wall_us, now_wall_us,
+                               PERCEPTION_HEALTH_MAX_AGE_US),
+        g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
+        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
+    if (dn > 0)
+        transport_publish(transport, "perception/debug",
+                          (const uint8_t*)dbg, (uint32_t)dn + 1u);
+}
+
 static int traversability_execute(TaskBase* task) {
     pthread_setname_np(pthread_self(), "traversable");
 
@@ -656,6 +676,7 @@ static int traversability_execute(TaskBase* task) {
     while (!task->should_stop) {
         usleep((useconds_t)period_us);
         if (task->should_stop) break;
+        publish_debug_if_due(g.transport);  /* R5 停发期计数可见 */
 
         StereoFrame frame;
         ObstacleList obs_list;
@@ -827,6 +848,11 @@ static int traversability_execute(TaskBase* task) {
                                 (double)g.ts_clamp_count);
         cJSON_AddNumberToObject(t_root, "ts_missing_count",
                                 (double)g.ts_missing_count);
+        /* R5 补全集：与 perception/debug 同字段，自身 JSON 不缺账 */
+        cJSON_AddNumberToObject(t_root, "bad_frame_count",
+                                (double)g.bad_frame_count);
+        cJSON_AddNumberToObject(t_root, "stale_drop_count",
+                                (double)g.stale_drop_count);
         cJSON_AddNumberToObject(t_root, "grid_w", grid_w);
         cJSON_AddNumberToObject(t_root, "grid_h", grid_h);
         cJSON_AddNumberToObject(t_root, "cell_size_m", g.cell_size_m);
@@ -1007,6 +1033,7 @@ static int traversability_init(MessageBus* bus, Transport* transport,
 
     /* 发布 output_topic（text 类型，无 type_id） */
     discovery_advertise(discovery, g.output_topic, 0, CAP_PUBLISHER, (double)g.publish_hz);
+    transport_advertise(transport, "perception/debug", 0u);  /* R5 JSON 计数 */
 
     /* 托管模式：初始化嵌入的 TaskBase 并挂上 vtable。s_plugin.taskbase 在
      * 静态初始化里已指向 &g.taskbase，故此处只需填好其内容。max_frequency_hz

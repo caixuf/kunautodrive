@@ -405,6 +405,49 @@ static void test_sensor_cloud_stats_r4(void) {
     bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
     CHECK(valid == 0 && nonfinite == 0 && out == 100);
     CHECK(perception_cloud_frame_valid(100, valid, nonfinite, 0) == 1);
+    /* ⑪ R5 负例：巨大有限坐标矩形前置判定（原 floor→int 强转 UB，
+     * -fsanitize=float-cast-overflow 下 1e30 即报）；边界语义
+     * x∈[-60,60)、y∈(-20,20]。 */
+    for (int i = 0; i < 100; i++) {
+        pts[i].x = 10.0f; pts[i].y = 0.0f;
+        pts[i].z = 0.0f;  pts[i].intensity = 1.0f;
+    }
+    pts[0].x = 1e30f;   /* 巨大有限：网格外，不进强转 */
+    pts[1].x = -1e30f;
+    pts[2].y = 1e30f;
+    pts[3].x = -60.0f;  /* 左闭：valid */
+    pts[4].x = 60.0f;   /* 右开：网格外 */
+    pts[5].y = 20.0f;   /* 上闭：valid */
+    pts[6].y = -20.0f;  /* 下开：网格外 */
+    bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
+    CHECK(valid == 95);
+    CHECK(nonfinite == 0);
+    CHECK(out == 5);
+    /* R5 intensity 超消费域 [0,1] 按非有限同账，不凑 valid */
+    pts[7].intensity = 3e38f;
+    pts[8].intensity = -0.5f;
+    pts[9].intensity = 255.0f;  /* 0-255 标度不匹配形态 */
+    bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
+    CHECK(valid == 92);
+    CHECK(nonfinite == 3);
+    /* 光栅化直调防御：超域 intensity 钳 [0,1]，特征不毒化 */
+    {
+        BevSensorPoint hot = {10.0f, 0.0f, 0.0f, 3e38f};
+        BevSensorInput sin = {&hot, 1, 0.85f, 1.0f, 0.0f};
+        static float feat[6 * 128 * 128];
+        size_t nf = bev_pre_rasterize_sensors(&cfg, &sin, feat);
+        CHECK(nf > 0);
+        float mx = 0.0f;
+        for (size_t i = 0; i < nf; i++)
+            if (feat[i] > mx) mx = feat[i];
+        CHECK(mx <= 1.0f);
+    }
+    /* cfg 非法（range 非正/非有限）全判网格外不崩 */
+    {
+        BevPreConfig bad = cfg; bad.range_x = NAN;
+        bev_pre_sensor_cloud_stats(&bad, pts, 100, &valid, &nonfinite, &out);
+        CHECK(valid == 0);
+    }
     printf("PASS test_sensor_cloud_stats_r4\n");
 }
 

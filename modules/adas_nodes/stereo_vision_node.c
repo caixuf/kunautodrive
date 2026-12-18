@@ -136,6 +136,7 @@ static struct {
     uint32_t dropped_events;          /* 有丢失的帧数（R4 首发必报） */
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
+    uint64_t last_debug_wall_us;      /* R5 debug 周期发布 */
 
     /* 托管模式：嵌入 TaskBase，由 node_start_managed 派生线程跑 stereo_execute。
      * 取代原先自管的 pthread thread / running / should_stop 三件套。 */
@@ -309,6 +310,25 @@ static int depth_to_points(const StereoFrame* frame, Point3D* points, int max_n,
     return n;
 }
 
+/* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
+ * 计数照样可见；publishing=最近成功发帧仍在 health 窗内。 */
+static void publish_debug_if_due(Transport* transport) {
+    if (!transport) return;
+    uint64_t now_wall_us = clock_now_monotonic_wall_us();
+    if (!perception_debug_due(g.last_debug_wall_us, now_wall_us)) return;
+    g.last_debug_wall_us = now_wall_us;
+    char dbg[384];
+    int dn = perception_format_debug_json(
+        dbg, sizeof(dbg), "stereo_vision", g.frame_id, now_wall_us,
+        perception_input_fresh(g.last_publish_wall_us, now_wall_us,
+                               PERCEPTION_HEALTH_MAX_AGE_US),
+        g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
+        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
+    if (dn > 0)
+        transport_publish(transport, "perception/debug",
+                          (const uint8_t*)dbg, (uint32_t)dn + 1u);
+}
+
 /* ── 托管模式主循环：收到帧 → 反投影 → DBSCAN → 发布 ──────────────
  *
  * task_thread_fn 调用本函数一次（完整主循环），循环中检查 task->should_stop
@@ -321,6 +341,7 @@ static int stereo_execute(TaskBase* task) {
     while (!task->should_stop) {
         usleep(30000);
         if (task->should_stop) break;
+        publish_debug_if_due(g.transport);  /* R5 停发期计数可见 */
 
         StereoFrame frame;
         pthread_mutex_lock(&g.lock);
@@ -360,15 +381,6 @@ static int stereo_execute(TaskBase* task) {
             continue;
         }
 
-        if (nonfinite > 0) {
-            g.dropped_nonfinite_total += nonfinite;
-            if (perception_warn_due(++g.dropped_events))
-                LOG_WARN("stereo_vision",
-                         "dropped %u nonfinite depth sample(s) this frame"
-                         " (total=%u) — publishing degraded frame",
-                         nonfinite, g.dropped_nonfinite_total);
-        }
-
         /* 2. DBSCAN 聚类 */
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
         g.clusters_total += (uint64_t)(n_clusters > 0 ? n_clusters : 0);
@@ -400,6 +412,15 @@ static int stereo_execute(TaskBase* task) {
                              "staleness gate blind, falling back to arrival",
                              g.ts_missing_count);
             }
+        }
+        /* R5 dropped 计数时点：过采样校验、确将发布后才记。 */
+        if (nonfinite > 0) {
+            g.dropped_nonfinite_total += nonfinite;
+            if (perception_warn_due(++g.dropped_events))
+                LOG_WARN("stereo_vision",
+                         "dropped %u nonfinite depth sample(s) this frame"
+                         " (total=%u) — publishing degraded frame",
+                         nonfinite, g.dropped_nonfinite_total);
         }
 
         int cnt = 0;
@@ -438,19 +459,6 @@ static int stereo_execute(TaskBase* task) {
                 transport_publish(g.transport, g.output_topic,
                                   buf, (uint32_t)len);
                 g.last_publish_wall_us = clock_now_monotonic_wall_us();
-                /* ⑪ R4 降级计数机器可读导出（每 50 帧，首帧即发） */
-                if (g.frame_id % 50u == 0u) {
-                    char dbg[384];
-                    int dn = perception_format_debug_json(
-                        dbg, sizeof(dbg), "stereo_vision", g.frame_id,
-                        g.dropped_nonfinite_total, g.dropped_events,
-                        g.ts_clamp_count, g.ts_missing_count,
-                        g.bad_frame_count, g.stale_drop_count);
-                    if (dn > 0)
-                        transport_publish(g.transport, "perception/debug",
-                                          (const uint8_t*)dbg,
-                                          (uint32_t)dn + 1u);
-                }
                 g.frame_id++;
             }
         }

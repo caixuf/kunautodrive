@@ -117,6 +117,7 @@ struct BevDetectionContext {
     uint32_t dropped_nonfinite_total{0}; /* 阈值内非有限点丢失累计（R3） */
     uint32_t dropped_events{0};     /* 有丢失的帧数（R4 WARN 首发必报） */
     uint32_t stale_drop_count{0};
+    uint64_t last_debug_wall_us{0}; /* R5 debug 周期发布 */
     uint32_t producer_fail_count{0};
     uint32_t passthrough_count{0};
 
@@ -469,6 +470,25 @@ static void decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
     g.n_dets = n;
 }
 
+/* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
+ * 计数照样可见；publishing=最近成功发帧仍在 health 窗内。 */
+static void publish_debug_if_due(Transport* transport) {
+    if (!transport) return;
+    uint64_t now_wall_us = clock_now_monotonic_wall_us();
+    if (!perception_debug_due(g.last_debug_wall_us, now_wall_us)) return;
+    g.last_debug_wall_us = now_wall_us;
+    char dbg[384];
+    int dn = perception_format_debug_json(
+        dbg, sizeof(dbg), "bev_detection", g.frame_id, now_wall_us,
+        perception_input_fresh(g.last_publish_wall_us, now_wall_us,
+                               PERCEPTION_HEALTH_MAX_AGE_US),
+        g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
+        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
+    if (dn > 0)
+        transport_publish(transport, "perception/debug",
+                          (const uint8_t*)dbg, (uint32_t)dn + 1u);
+}
+
 /* ── 协程任务 ────────────────────────────────────────────────── */
 
 class BevDetectionTask : public CoroutineTask {
@@ -487,6 +507,7 @@ protected:
         while (!should_stop()) {
             co_await sleep_us(period_us_);
             if (should_stop()) break;
+            publish_debug_if_due(transport_);  /* R5 停发期计数可见 */
 
             /* OTA 热重载：model_ota_node 发来 reload 信号时原子替换模型 */
             if (g.reload_flag) {
@@ -592,14 +613,6 @@ protected:
                     }
                     continue;
                 }
-                if (dropped_nonfinite > 0) {
-                    g.dropped_nonfinite_total += dropped_nonfinite;
-                    if (perception_warn_due(++g.dropped_events))
-                        LOG_WARN("bev_detection",
-                                 "sensor: dropped %u nonfinite point(s) this frame"
-                                 " (total=%u) — publishing degraded frame",
-                                 dropped_nonfinite, g.dropped_nonfinite_total);
-                }
                 {
                     int ts_kind = PERCEPTION_TS_OK;
                     input_ts_us = perception_resolve_input_timestamp_ex(
@@ -623,6 +636,16 @@ protected:
                                      "blind, falling back to arrival",
                                      g.ts_missing_count);
                     }
+                }
+                /* R5 dropped 计数时点：过采样校验、确将发布后才记，
+                 * 与 perception 同口径（旧时点帧可能被 stale 门拒）。 */
+                if (dropped_nonfinite > 0) {
+                    g.dropped_nonfinite_total += dropped_nonfinite;
+                    if (perception_warn_due(++g.dropped_events))
+                        LOG_WARN("bev_detection",
+                                 "sensor: dropped %u nonfinite point(s) this frame"
+                                 " (total=%u) — publishing degraded frame",
+                                 dropped_nonfinite, g.dropped_nonfinite_total);
                 }
 
                 BevSensorInput sin{};
@@ -717,19 +740,6 @@ protected:
                 transport_publish(transport_, "bev/obstacles", tx_buf, (uint32_t)len);
                 g.last_publish_wall_us = clock_now_monotonic_wall_us();
                 g.last_publish_passthrough = passthrough;
-                /* ⑪ R4 降级计数机器可读导出（每 50 帧，首帧即发） */
-                if (g.frame_id % 50u == 0u) {
-                    char dbg[384];
-                    int dn = perception_format_debug_json(
-                        dbg, sizeof(dbg), "bev_detection", g.frame_id,
-                        g.dropped_nonfinite_total, g.dropped_events,
-                        g.ts_clamp_count, g.ts_missing_count,
-                        g.bad_frame_count, g.stale_drop_count);
-                    if (dn > 0)
-                        transport_publish(transport_, "perception/debug",
-                                          (const uint8_t*)dbg,
-                                          (uint32_t)dn + 1u);
-                }
             }
 
 #if 0  /* 调试用：每 25 帧打一条链路摘要 */
@@ -802,6 +812,7 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.dropped_nonfinite_total = 0;
     g.dropped_events = 0;
     g.stale_drop_count = 0;
+    g.last_debug_wall_us = 0;
     g.producer_fail_count = 0;
     g.passthrough_count = 0;
     g.started_wall_us = clock_now_monotonic_wall_us();
