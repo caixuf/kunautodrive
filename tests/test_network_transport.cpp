@@ -1952,6 +1952,13 @@ int main(void) {
         CHECK(net_transport_create("127.0.0.1", 17870, bus_v,
                                    nullptr) == nullptr,
               "blank env psk accepted");
+        /* R9：\v/\f 也是空白占位（旧判定漏这两格，
+         * 16 个 \v/\f 交替被当真 PSK 接受） */
+        setenv("FLOW_NET_AUTH_PSK",
+               "\v\f\v\f\v\f\v\f\v\f\v\f\v\f\v\f", 1);
+        CHECK(net_transport_create("127.0.0.1", 17870, bus_v,
+                                   nullptr) == nullptr,
+              "vt/ff blank env psk accepted");
         setenv("FLOW_NET_AUTH_PSK", "short", 1);
         CHECK(net_transport_create("127.0.0.1", 17870, bus_v,
                                    nullptr) == nullptr,
@@ -1972,6 +1979,9 @@ int main(void) {
         CHECK(net_transport_set_auth_psk(
                   w, "                ") != 0,
               "blank psk accepted via API");
+        CHECK(net_transport_set_auth_psk(
+                  w, "\v\f\v\f\v\f\v\f\v\f\v\f\v\f\v\f") != 0,
+              "vt/ff blank psk accepted via API");
         CHECK(net_transport_set_auth_psk(w, kPsk) == 0,
               "set psk w failed");
         CHECK(net_transport_bridge_topic(v, "net/auth") == 0,
@@ -2057,6 +2067,88 @@ int main(void) {
             net_transport_stop(z);
             net_transport_destroy(z);
             message_bus_destroy(bus_z);
+        }
+
+        /* R9 混合满表饿死（两席亲跑实锤）：16 已认证 +
+         * 16 未认证占满 32 时，旧顺序先查总上限直接拒
+         * 绝合法新连接、淘汰根本不执行，滚动维持未认
+         * 证洪水即可确定性饿死。现淘汰判定排在总上限
+         * 之前，合法新连接靠淘汰最旧未认证连入。此时 w
+         * 已有 2 条已认证入站（v、z 已停——z 停后其入
+         * 站随对端关闭回收，故先等计数落回 1 再补 15
+         * 条 raw 认证入站凑 16）。 */
+        {
+            for (int i = 0; i < 200 &&
+                        net_transport_connection_count(w) != 1; i++)
+                usleep(10000);
+            CHECK(net_transport_connection_count(w) == 1,
+                  "mixed-occupancy baseline not settled");
+            int auth_fds[15];
+            for (int i = 0; i < 15; i++) {
+                int fd = raw_connect(17871);
+                CHECK(fd >= 0, "raw auth connect failed");
+                uint8_t challenge[36];
+                ssize_t cn = recv(fd, challenge,
+                                  sizeof(challenge), 0);
+                CHECK(cn == 36 &&
+                      std::memcmp(challenge, "KNA1", 4) == 0,
+                      "raw auth challenge missing");
+                uint8_t client_nonce[32];
+                for (int j = 0; j < 32; j++)
+                    client_nonce[j] = (uint8_t)(i * 32 + j + 1);
+                std::string msg = "kun-net-auth-v1/client";
+                msg.append((const char*)challenge + 4, 32);
+                msg.append((const char*)client_nonce, 32);
+                uint8_t proof[32];
+                kun_net_auth::hmac_sha256(
+                    (const uint8_t*)kPsk, std::strlen(kPsk),
+                    (const uint8_t*)msg.data(), msg.size(),
+                    proof);
+                std::string resp = "KNA2";
+                resp.append((const char*)client_nonce, 32);
+                resp.append((const char*)proof, 32);
+                CHECK(send_all(fd, resp), "raw auth resp failed");
+                uint8_t kna3[36];
+                ssize_t pn = recv(fd, kna3, sizeof(kna3), 0);
+                CHECK(pn == 36 &&
+                      std::memcmp(kna3, "KNA3", 4) == 0,
+                      "raw auth not accepted");
+                auth_fds[i] = fd;
+            }
+            CHECK(net_transport_connection_count(w) == 16,
+                  "mixed-occupancy auth count != 16");
+            int flood2[16];
+            for (int i = 0; i < 16; i++) {
+                flood2[i] = raw_connect(17871);
+                CHECK(flood2[i] >= 0, "mixed flood connect failed");
+                char buf[36];
+                CHECK(recv(flood2[i], buf, sizeof(buf), 0) == 36,
+                      "mixed flood challenge missing");
+            }
+            /* 32 槽满：16 已认证 + 16 未认证 */
+            NetTransportStats w_before{};
+            net_transport_get_stats(w, &w_before);
+            MessageBus* bus_z2 = message_bus_create("net_test_z2");
+            NetworkTransport* z2 = net_transport_create(
+                "127.0.0.1", 17875, bus_z2, nullptr);
+            CHECK(z2 != nullptr, "create z2");
+            CHECK(net_transport_set_auth_psk(z2, kPsk) == 0,
+                  "set psk z2 failed");
+            CHECK(net_transport_start(z2) == 0, "start z2");
+            CHECK(net_transport_connect(z2, "127.0.0.1", 17871) == 0,
+                  "legit client starved by mixed occupancy");
+            CHECK(net_transport_connection_count(w) == 17,
+                  "mixed-occupancy legit inbound not counted");
+            NetTransportStats w_after{};
+            net_transport_get_stats(w, &w_after);
+            CHECK(w_after.connections_rejected >=
+                      w_before.connections_rejected + 1,
+                  "mixed-occupancy eviction not counted");
+            for (int fd : auth_fds) close(fd);
+            for (int fd : flood2) close(fd);
+            net_transport_stop(z2);
+            net_transport_destroy(z2);
+            message_bus_destroy(bus_z2);
         }
 
         /* R8 入站握手超时分账：读挑战后不回话，deadline

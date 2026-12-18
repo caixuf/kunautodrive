@@ -122,13 +122,17 @@
  * 不降级明文。env 在场（含空串——compose/systemd 变量
  * 未注入的典型形态）即按已配置校验，非法时 create
  * 直接失败，绝不静默退回明文（R8）。
- * 未认证入站子上限（R8）：配了 PSK 时握手未完成的入
- * 站至多占 NET_MAX_UNAUTH_CONNECTIONS 个连接槽；子上
- * 限满时淘汰最旧未认证 peer 给新连接让位（合法对端
- * 握手前同样未认证，直接拒绝新连接救不了它），静止
- * 洪水淘汰自己、合法握手毫秒级完成，持续高速洪水下
- * 仍可能淘汰合法握手、靠退避重试胜出——确定性饿死
- * 降为竞态，不宣称根除。淘汰计 connections_rejected。
+ * 未认证入站子上限（R8+R9）：配了 PSK 时握手未完成
+ * 的入站至多占 NET_MAX_UNAUTH_CONNECTIONS 个连接槽；
+ * 子上限满、或总表满且存在未认证 peer 时，淘汰最旧
+ * 未认证 peer 给新连接让位（淘汰判定排在总上限检查
+ * 之前，R9 修混合占用饿死：已认证与未认证各占一半
+ * 满表时合法新连接靠淘汰连入；本端出站连接发布时
+ * 同口径让位）。合法对端握手前同样未认证，直接拒绝
+ * 新连接救不了它。静止洪水淘汰自己、合法握手毫秒级
+ * 完成，持续高速洪水下仍可能淘汰合法握手、靠退避重
+ * 试胜出——确定性饿死降为竞态，不宣称根除。淘汰计
+ * connections_rejected。
  * connection_count 只数已认
  * 证（可投递/可出站）连接，未认证 peer 不冒充已连接。
  * 未配 PSK 时信任模型不变：白名单只限制「能注入哪些
@@ -164,8 +168,9 @@ extern "C" {
  * 境变量误塞大文件。握手预算独立于 TCP connect 超时：
  * 自动建连 TCP 只给 500ms，握手仍给足 NET_AUTH_TIMEOUT_MS，
  * 慢链路不被误判认证失败；握手超时计 auth_timeouts，
- * 与证明验不过的 auth_rejected 分账。未认证入站子上限
- * 为总上限一半，满时淘汰最旧未认证 peer 让位。 */
+ * 与非超时握手失败的 auth_rejected 分账（lifecycle 中
+ * 止不计任一账）。未认证入站子上限为总上限一半，满
+ * 时淘汰最旧未认证 peer 让位。 */
 #define NET_AUTH_PSK_MIN_LEN        16
 #define NET_AUTH_PSK_MAX_LEN        128
 #define NET_AUTH_TIMEOUT_MS         2000
@@ -342,7 +347,7 @@ typedef struct {
     uint64_t connects_dropped_not_running; /**< 非运行态自动建连被丢弃（R4） */
     uint64_t connects_departed_closed; /**< 离开拓扑的自动出站/关联入站 peer 被对账回收（R5/R6） */
     uint64_t connects_flap_backoffs;   /**< 短命断开/短命 departed 按失败记账退避次数（R5/R7） */
-    uint64_t auth_rejected;            /**< PSK 证明验不过/随机源失败被拒连接数（R7/R8，不含超时） */
+    uint64_t auth_rejected;            /**< PSK 非超时握手失败数：证明验不过/对端未配/EOF/坏 magic/随机源失败（R7–R9，不含超时与 lifecycle 中止） */
     uint64_t auth_timeouts;            /**< PSK 握手超 NET_AUTH_TIMEOUT_MS 被关/失败数（R8，与 auth_rejected 分账） */
 } NetTransportStats;
 

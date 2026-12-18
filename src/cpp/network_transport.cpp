@@ -8,6 +8,7 @@
 #if defined(_WIN32)
 
 #include <cstring>
+#include <cstdlib>
 
 struct NetworkTransport {
     NetTransportStats stats;
@@ -18,6 +19,23 @@ extern "C" {
 NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
                                        MessageBus* bus, DiscoveryManager* dm) {
     (void)bind_addr; (void)port; (void)bus; (void)dm;
+    /* R9：env PSK 校验与 POSIX 同口径——在场（含空串/
+     * 纯空白，含 \v\f）即校验，非法 create 失败，不因
+     * Windows 无 TCP 实现就静默接受误配（start 恒 -1
+     * 兜底无数据面风险，但宣称口径须一致）。 */
+    const char* psk_env = getenv("FLOW_NET_AUTH_PSK");
+    if (psk_env) {
+        size_t len = std::strlen(psk_env);
+        bool blank = true;
+        for (size_t i = 0; i < len; i++) {
+            char c = psk_env[i];
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n' &&
+                c != '\v' && c != '\f') { blank = false; break; }
+        }
+        if (len < NET_AUTH_PSK_MIN_LEN ||
+            len > NET_AUTH_PSK_MAX_LEN || blank)
+            return nullptr;
+    }
     return new NetworkTransport{};
 }
 
@@ -352,7 +370,8 @@ static bool auth_psk_valid(const char* psk) {
         return false;
     for (size_t i = 0; i < len; i++) {
         char c = psk[i];
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' &&
+            c != '\v' && c != '\f')
             return true;
     }
     return false;  /* 纯空白占位 */
@@ -884,6 +903,31 @@ static int reap_and_count_active(NetworkTransport* t) {
     return active;
 }
 
+/* 调用方持 peers_mutex。统计未认证入站数并淘汰最旧者
+ * （R8 子上限 / R9 总上限让位共用单源）：淘汰计
+ * connections_rejected，返回淘汰前未认证数（0 表示无
+ * 可淘汰者、未淘汰）。close_peer 在下方定义——此处
+ * 前置声明。 */
+static void close_peer(NetworkTransport* t, PeerConn* peer);
+static int evict_oldest_unauth_locked(NetworkTransport* t) {
+    int unauth = 0;
+    PeerConn* oldest = nullptr;
+    for (auto* peer : t->peers) {
+        if (!peer->active || peer->outbound ||
+            peer->authenticated)
+            continue;
+        unauth++;
+        if (!oldest ||
+            peer->auth_deadline_ms < oldest->auth_deadline_ms)
+            oldest = peer;
+    }
+    if (oldest) {
+        t->stats.connections_rejected++;
+        close_peer(t, oldest);
+    }
+    return unauth;
+}
+
 /* 入站源 IP 是否与存活拓扑节点相同（R6 departed 入站
  * 关联判定）：查缓存集，不看选举结果——选举落败方等
  * 连入时对端不在期望集，但其入站连接仍应在 departed
@@ -922,41 +966,40 @@ static void accept_thread_fn(NetworkTransport* t) {
         bool associated = discovery_ip_alive(t, peer_host);
         {
             std::lock_guard<std::mutex> lock(t->peers_mutex);
+            /* R8 未认证子上限 + 淘汰最旧，R9 顺序修正：
+             * 淘汰判定必须排在总上限检查之前——R8 先查总
+             * 上限，16 已认证 + 16 未认证混合占满 32 时新
+             * 合法连接在总上限处直接被拒、淘汰根本不执行，
+             * 攻击者滚动维持 16 条未认证即可确定性饿死合
+             * 法新节点（两席亲跑实锤）。现口径：未认证达
+             * 子上限、或总表满且存在未认证 peer 时，先淘
+             * 汰最旧未认证给新连接让位，再查总上限（合法
+             * 对端握手前同样未认证，直接拒绝救不了它）。
+             * 静止洪水淘汰自己、合法握手毫秒级完成；持续
+             * 高速洪水下合法握手仍可能被淘汰，靠自动建连
+             * 退避重试胜出，确定性饿死降为竞态。淘汰计
+             * connections_rejected。 */
+            int active = reap_and_count_active(t);
+            std::string accept_psk = auth_psk_snapshot(t);
+            if (!accept_psk.empty()) {
+                /* 先数未认证（不淘汰）再决定是否让位 */
+                int unauth = 0;
+                for (auto* peer : t->peers)
+                    if (peer->active && !peer->outbound &&
+                        !peer->authenticated)
+                        unauth++;
+                if (unauth >= NET_MAX_UNAUTH_CONNECTIONS ||
+                    (active >= NET_MAX_CONNECTIONS && unauth > 0)) {
+                    evict_oldest_unauth_locked(t);
+                    active--;
+                }
+            }
             /* 连接上限：超限立即关闭并计数，不给洪水留无界 fd/
              * 内存占用。NET_MAX_CONNECTIONS 此前是死常量。 */
-            if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
+            if (active >= NET_MAX_CONNECTIONS) {
                 t->stats.connections_rejected++;
                 close(client_fd);
                 continue;
-            }
-            /* R8 未认证子上限 + 淘汰最旧：配了 PSK 时握
-             * 手未完成的入站至多占一半槽位；子上限满时不
-             * 直接拒绝新连接（合法对端握手前同样未认证，
-             * 直接拒绝等于洪水占满后合法者照样进不来），
-             * 而是淘汰最旧的未认证 peer 给新连接让位——
-             * 静止洪水淘汰自己、合法握手毫秒级完成；持续
-             * 高速洪水下合法握手仍可能被淘汰，靠自动建连
-             * 退避重试最终胜出，确定性饿死降为竞态。淘汰
-             * 计 connections_rejected。 */
-            std::string accept_psk = auth_psk_snapshot(t);
-            if (!accept_psk.empty()) {
-                int unauth = 0;
-                PeerConn* oldest = nullptr;
-                for (auto* peer : t->peers) {
-                    if (!peer->active || peer->outbound ||
-                        peer->authenticated)
-                        continue;
-                    unauth++;
-                    if (!oldest ||
-                        peer->auth_deadline_ms <
-                            oldest->auth_deadline_ms)
-                        oldest = peer;
-                }
-                if (unauth >= NET_MAX_UNAUTH_CONNECTIONS &&
-                    oldest) {
-                    t->stats.connections_rejected++;
-                    close_peer(t, oldest);
-                }
             }
             /* TCP_NODELAY + larger sockbuf + non-blocking */
             if (!configure_tcp_socket(client_fd)) {
@@ -991,7 +1034,8 @@ static void accept_thread_fn(NetworkTransport* t) {
                     (const char*)peer->auth_server_nonce,
                     kAuthNonceLen);
                 if (!flush_auth_tx(peer)) {
-                    t->stats.auth_rejected++;
+                    /* 发送硬错误不是证明验不过，不计
+                     * auth_rejected（R9 口径对齐）。 */
                     close(client_fd);
                     delete peer;
                     continue;
@@ -1727,10 +1771,24 @@ static int connect_impl(NetworkTransport* t, const char* host,
             }
             return claim->result;
         }
-        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
-            t->stats.connections_rejected++;
-            t->stats.connects_failed++;
-            return -1;
+        /* R9：总表满但含未认证入站时不预先拒绝出站建
+         * 连——未认证洪水不该饿死本端主动连接，发布时
+         * （握手已证明对端）再淘汰最旧未认证让位（见
+         * 下方发布复查）。已认证连接真占满才拒绝。 */
+        {
+            int active = reap_and_count_active(t);
+            if (active >= NET_MAX_CONNECTIONS) {
+                int unauth = 0;
+                for (auto* peer : t->peers)
+                    if (peer->active && !peer->outbound &&
+                        !peer->authenticated)
+                        unauth++;
+                if (active - unauth >= NET_MAX_CONNECTIONS) {
+                    t->stats.connections_rejected++;
+                    t->stats.connects_failed++;
+                    return -1;
+                }
+            }
         }
         claim = std::make_shared<NetworkTransport::ConnectClaim>();
         t->connect_claims[claim_key] = claim;
@@ -1882,12 +1940,26 @@ static int connect_impl(NetworkTransport* t, const char* host,
                                             32);
             }
             if (!ok) {
+                /* R9 分账口径：lifecycle 中止（stop/destroy
+                 * 期间握手被打断）不计 auth_rejected/
+                 * auth_timeouts——那不是对端认证失败，stop
+                 * 一次不该给监控面添假「认证被拒」。超时计
+                 * auth_timeouts；其余非超时失败（证明验不
+                 * 过/对端未配/EOF/坏 magic/随机源失败）计
+                 * auth_rejected，头文件同口径。 */
+                bool lifecycle_abort =
+                    t->lifecycle.load() !=
+                        NetworkTransport::Lifecycle::kRunning ||
+                    t->lifecycle_gen.load() != gen;
                 printf("[net_transport] auth handshake %s "
                        "%s:%u\n",
-                       auth_timed_out ? "timeout" : "failed",
+                       lifecycle_abort ? "aborted"
+                       : auth_timed_out ? "timeout" : "failed",
                        host, port);
-                if (auth_timed_out) t->stats.auth_timeouts++;
-                else t->stats.auth_rejected++;
+                if (!lifecycle_abort) {
+                    if (auth_timed_out) t->stats.auth_timeouts++;
+                    else t->stats.auth_rejected++;
+                }
                 close(fd);
                 return fail();
             }
@@ -1926,6 +1998,12 @@ static int connect_impl(NetworkTransport* t, const char* host,
             t->connect_claim_cv.notify_all();  /* 持锁 notify（R6） */
             return -1;
         }
+        /* R9 发布让位：总表满且存在未认证入站时先淘汰
+         * 最旧未认证（本连接已完成握手证明对端，未认证
+         * 洪水不该把它挤掉）；仍满（已认证真占满）才
+         * 拒绝。淘汰计 connections_rejected。 */
+        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS)
+            evict_oldest_unauth_locked(t);
         if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
             t->stats.connections_rejected++;
             close(fd);
