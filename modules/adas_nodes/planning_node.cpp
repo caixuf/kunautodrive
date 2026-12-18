@@ -135,7 +135,7 @@ struct PlanningContext {
     void*         frenet{nullptr};  /* unused stub */
 #endif
     int           plan_count{0};
-    uint64_t      ref_smooth_fallback_frames{0};  /* ⑮R2: pjqp_smooth_2d 失败降级帧数，进 planning/debug */
+    uint64_t      ref_smooth_fallback_frames{0};  /* ⑮R2/R3: pjqp_smooth_2d 失败帧数（含降级发布与跳过发布），进 planning/debug */
     double        target_speed{0.0};
 
     /* 从 fusion/localization 或 vehicle/state 解析的最新状态。
@@ -3972,6 +3972,20 @@ publish_trajectory:
                 double w_raw = 10.0;  /* 原始点信任度，越大越贴合原始线型 */
                 int smooth_rc = pjqp_smooth_2d(sm_x, sm_y, raw_x, raw_y,
                                                w_raw, n_ref);
+                /* ⑮R3: 成功路径同样过量级守卫——平滑成功但坐标量级
+                 * 超 float 范围时，下方强转溢出成 inf 仍是假参考线，
+                 * 与降级路径守卫不对称（两席一般项）。 */
+                if (smooth_rc == PJQP_OK) {
+                    for (int i = 0; i < n_ref; i++) {
+                        if (!std::isfinite(sm_x[i]) ||
+                            !std::isfinite(sm_y[i]) ||
+                            std::fabs(sm_x[i]) > 3.0e38 ||
+                            std::fabs(sm_y[i]) > 3.0e38) {
+                            smooth_rc = PJQP_ERR_ITER;
+                            break;
+                        }
+                    }
+                }
                 if (smooth_rc != PJQP_OK) {
                     /* ⑮R2: 降级计数进 planning/debug（上方 dbg 发布在本
                      * 帧平滑之前，计数滞后一帧可见），日志限频防刷屏；

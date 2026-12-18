@@ -385,6 +385,92 @@ static void test_speed_r2(void) {
     CHECK(s[0] == 0.0, "s[0] contract = 0");
 }
 
+
+/* R3：别名区间重叠 / speed 假阴性 / 相对容差（两席 8.8/8.8） */
+static void test_r3_overlap_false_negative_relative_tol(void) {
+    const double SENT = 777.0;
+    /* smooth_2d 错位重叠 y_out=x_out+1：旧版只查同址，rc=OK 互覆 */
+    double buf[32], raw[10];
+    for (int i = 0; i < 32; i++) buf[i] = SENT;
+    for (int i = 0; i < 10; i++) raw[i] = i;
+    CHECK(pjqp_smooth_2d(buf, buf + 1, raw, raw, 1.0, 10) ==
+          PJQP_ERR_INVALID, "smooth2d shifted overlap must reject");
+    CHECK(sentinel_intact(buf, 32, SENT), "smooth2d overlap wrote output");
+    CHECK(pjqp_smooth_2d(buf, buf + 9, raw, raw, 1.0, 10) ==
+          PJQP_ERR_INVALID, "smooth2d tail overlap must reject");
+    CHECK(sentinel_intact(buf, 32, SENT), "smooth2d tail overlap wrote");
+    /* 相邻不重叠允许 */
+    CHECK(pjqp_smooth_2d(buf, buf + 10, raw, raw, 1.0, 10) == PJQP_OK,
+          "smooth2d adjacent outputs must allow");
+
+    PjqpConfig cfg = PJQP_DEFAULT_PATH;
+    cfg.w_a = 1.0; cfg.w_j = 1.0; cfg.w_ref = 1.0;
+    /* path 三输出错位重叠先报 INVALID（不是 NOT_IMPLEMENTED） */
+    for (int i = 0; i < 32; i++) buf[i] = SENT;
+    CHECK(pjqp_path_solve(buf, buf + 1, buf + 20, raw, NULL, NULL,
+                          0.1, &cfg, 10) == PJQP_ERR_INVALID,
+          "path shifted overlap l/dl must reject");
+    CHECK(pjqp_path_solve(buf, buf + 10, buf + 11, raw, NULL, NULL,
+                          0.1, &cfg, 10) == PJQP_ERR_INVALID,
+          "path shifted overlap dl/ddl must reject");
+    CHECK(sentinel_intact(buf, 32, SENT), "path overlap wrote output");
+    CHECK(pjqp_path_solve(buf, buf + 10, buf + 20, raw, NULL, NULL,
+                          0.1, &cfg, 10) == PJQP_ERR_NOT_IMPLEMENTED,
+          "path adjacent outputs must allow");
+
+    /* speed 三输出错位重叠：旧版 rc=OK 且 s/v 互覆成假剖面 */
+    double vref[10], vmax[10];
+    for (int i = 0; i < 10; i++) { vref[i] = 5.0; vmax[i] = 8.0; }
+    for (int i = 0; i < 32; i++) buf[i] = SENT;
+    CHECK(pjqp_speed_solve(buf, buf + 1, buf + 20, vref, vmax,
+                           2.0, -2.0, &cfg, 0.5, 10) == PJQP_ERR_INVALID,
+          "speed shifted overlap s/v must reject");
+    CHECK(pjqp_speed_solve(buf, buf + 10, buf + 11, vref, vmax,
+                           2.0, -2.0, &cfg, 0.5, 10) == PJQP_ERR_INVALID,
+          "speed shifted overlap v/a must reject");
+    CHECK(sentinel_intact(buf, 32, SENT), "speed overlap wrote output");
+    CHECK(pjqp_speed_solve(buf, buf + 10, buf + 20, vref, vmax,
+                           2.0, -2.0, &cfg, 0.5, 10) == PJQP_OK,
+          "speed adjacent outputs must allow");
+
+    /* 假阴性锁定：可行剖面存在（v0=50、a 恒 -5）仍 ERR_ITER，
+     * 契约明说 ERR_ITER 不是不可行证明；失败不写输出。 */
+    double s[10], v[10], a[10];
+    for (int i = 0; i < 10; i++) {
+        vref[i] = 1.0; vmax[i] = 100.0; s[i] = v[i] = a[i] = SENT;
+    }
+    CHECK(pjqp_speed_solve(s, v, a, vref, vmax, -5.0, -10.0,
+                           &cfg, 1.0, 10) == PJQP_ERR_ITER,
+          "speed documented false negative");
+    CHECK(sentinel_intact(s, 10, SENT) && sentinel_intact(v, 10, SENT) &&
+          sentinel_intact(a, 10, SENT), "false negative wrote output");
+
+    /* 小尺度：违反 9.9e-11 相对 v_max=1e-10 是 99%，旧绝对容差
+     * 1e-9 会吞掉报 OK；相对容差必须显式失败。 */
+    for (int i = 0; i < 10; i++) {
+        vref[i] = 1e-10; vmax[i] = i ? 0.0 : 1e-10;
+        s[i] = v[i] = a[i] = SENT;
+    }
+    CHECK(pjqp_speed_solve(s, v, a, vref, vmax, 1e-9, -1e-12,
+                           &cfg, 1.0, 10) == PJQP_ERR_ITER,
+          "small-scale relative violation must not be swallowed");
+    CHECK(sentinel_intact(s, 10, SENT), "small-scale failure wrote output");
+
+    /* 大尺度：v_max 阶梯降 0.5（相对 5e-13）、减速度下限 -0.01，
+     * 回推超出上界约 0.49，相对容差 1e-12 内应放行；
+     * 旧绝对容差 1e-9 会误拒。 */
+    PjqpConfig flat = cfg; flat.w_a = 0.0; flat.w_j = 0.0;
+    for (int i = 0; i < 10; i++) {
+        vref[i] = 1e12; vmax[i] = i ? 1e12 - 0.5 : 1e12;
+    }
+    CHECK(pjqp_speed_solve(s, v, a, vref, vmax, 1.0, -0.01,
+                           &flat, 1.0, 10) == PJQP_OK,
+          "large-scale relative tolerance must allow");
+    for (int i = 0; i < 10; i++)
+        CHECK(v[i] <= vmax[i] + 1e-12 * vmax[i],
+              "large-scale v[%d] excess beyond relative tol", i);
+}
+
 int main(void) {
     test_random_spd_residual();
     test_smooth_vs_dense();
@@ -394,6 +480,7 @@ int main(void) {
     test_extreme_and_alias();
     test_path_validation_r2();
     test_speed_r2();
+    test_r3_overlap_false_negative_relative_tol();
     if (failures) {
         printf("test_pjqp: %d failure(s)\n", failures);
         return 1;

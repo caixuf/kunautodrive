@@ -45,7 +45,7 @@ extern "C" {
 #define PJQP_OK            0   /**< 求解成功 */
 #define PJQP_ERR_N         1   /**< N 超出上限 */
 #define PJQP_ERR_SINGULAR  2   /**< Hessian 奇异（接触边界极多时） */
-#define PJQP_ERR_ITER      3   /**< 迭代次数耗尽 / 约束修正后仍违反约束 */
+#define PJQP_ERR_ITER      3   /**< 启发式未找到可行剖面（非不可行证明，见 speed 契约） */
 #define PJQP_ERR_INVALID   4   /**< 参数非法：NULL / 权重非正或非有限 / 输入非有限 */
 #define PJQP_ERR_NOT_IMPLEMENTED 5 /**< 未实现（path QP），不产假解 */
 
@@ -86,8 +86,10 @@ int pjqp_smooth_1d(double* x, const double* x_raw, double w_raw, int N);
 /**
  * 参考线平滑 2D（x, y 独立求解）。
  *
- * 别名：输出可与任一输入同址（两维先解临时量、成功才整段写出）；
- * 但 x_out == y_out 禁止（两维互相覆盖），返回 PJQP_ERR_INVALID。
+ * 别名：输出可与任一输入重叠（两维先解临时量、成功才整段写出）；
+ * 但两输出区间 [x_out,x_out+N) 与 [y_out,y_out+N) 不得有任何重叠
+ * （含错位重叠如 y_out=x_out+1，不只同址），否则 PJQP_ERR_INVALID
+ * 且两输出都不写。相邻不重叠（y_out=x_out+N）允许。
  *
  * @param x_out     输出：平滑后 X [N]
  * @param y_out     输出：平滑后 Y [N]
@@ -162,7 +164,7 @@ typedef struct {
                             w_ref 跟踪 v_ref，只设 w_s_ref 不会生效 */
     /* Common */
     double max_iter;   /**< [预留，未使用] 无迭代求解器，勿依赖 */
-    double tol;        /**< [预留，未使用] 复核容差为内部固定 1e-9 */
+    double tol;        /**< [预留，未使用] 复核容差为内部相对尺度 1e-12 */
 } PjqpConfig;
 
 /**
@@ -182,7 +184,7 @@ static const PjqpConfig PJQP_DEFAULT_PATH = {
 };
 
 /**
- * 路径 QP 求解。**未实现且已 deprecated**：全参数校验后返回
+ * Path QP 求解。**未实现且已 deprecated**：全参数校验后返回
  * PJQP_ERR_NOT_IMPLEMENTED，输出不写。原实现为缩放+投影假 QP
  * （dl/ddl 恒 0）已移除；接口缺 ds 与初值，补契约后才能真求解。
  * 以下为目标问题陈述，非已实现语义。调用方若忽略返回码将使用
@@ -195,7 +197,8 @@ static const PjqpConfig PJQP_DEFAULT_PATH = {
  *
  * 校验口径：cfg 全部字段有限且权重非负（见 PjqpConfig）、
  * ddl_max 有限且 >= 0、l_ref/l_low/l_up 有限、l_low <= l_up、
- * 三个输出互不同址；任一不满足先报 PJQP_ERR_INVALID。
+ * 三个输出区间两两不得重叠（含错位重叠，不只同址）；
+ * 任一不满足先报 PJQP_ERR_INVALID。
  *
  * @param l_out     输出：平滑后 l [N]（永不写）
  * @param dl_out    输出：平滑后 l' [N]（永不写）
@@ -237,8 +240,25 @@ int pjqp_path_solve(double* l_out, double* dl_out, double* ddl_out,
  *   - cfg->w_ref 必须 > 0（w_ref=0 时 Hessian 有常数零空间、
  *     解随权重尺度在奇异/成功间翻转，显式拒绝）；w_a/w_j >= 0；
  *     cfg 其余字段语义见 PjqpConfig（w_s_ref/max_iter/tol 未使用）；
- *   - 别名：三个输出互不同址（同址返回 PJQP_ERR_INVALID）；
- *     输出可与 v_ref/v_max 同址（输入在写出前已消费完毕）。
+ *   - 别名：三个输出区间 [p,p+N) 两两不得重叠（含错位重叠如
+ *     v_out=s_out+1，不只同址），否则 PJQP_ERR_INVALID 且不写；
+ *     相邻不重叠允许。输出可与 v_ref/v_max 重叠（输入在写出前
+ *     已消费完毕，成功才整段写出）；
+ *   - **假阴性**：PJQP_ERR_ITER 只表示本启发式没找到可行剖面，
+ *     **不是问题不可行的证明**。顺序修正从无约束解的 v[0] 出发、
+ *     无后向可行性修复、无 v0 入参，会拒绝可行问题。实测例：
+ *     a_max=-5、a_min=-10、v_ref 恒 1、v_max 恒 100、dt=1、N=10，
+ *     可行剖面存在（v0=50、a 恒 -5），本 API 仍返回 ERR_ITER。
+ *     调用方不得把 ERR_ITER 当不可行结论，须有降级/兜底路径；
+ *     接入活路径前须补后向 pass 或精确约束解；
+ *   - 复核容差为相对尺度 1e-12（按各约束的量级缩放，如
+ *     v 上界容差 ~1e-12*max(v_max_i,|v_i|,|a|*dt)），不是绝对
+ *     1e-9：大尺度剖面不因浮点回推误差误拒，小尺度剖面的
+ *     相对显著违反也不被绝对容差吞掉；
+ *   - 适用域：派生量 w_a/dt²、w_j/dt⁴、w_ref*v_ref 须有限，
+ *     溢出/下溢（如 dt 极小）返回 PJQP_ERR_INVALID（cfg 本身
+ *     有限合法也一样）；权重比极端时正规方程条件数恶化、
+ *     解的精度退化，PJQP_OK 不保证残差/最优性容差。
  *
  * @param s_out     输出：位置 [N]，s_out[0]=0
  * @param v_out     输出：速度 [N]

@@ -1,5 +1,5 @@
 /**
- * piecewise_jerk_qp.c — 带状 QP 求解器实现
+ * piecewise_jerk_qp.c — 带状平滑求解器实现（Path/Speed 为未完契约）
  *
  * 参考线平滑的低维可复用求解器。数值方法：banded LDLᵀ。
  *
@@ -24,6 +24,15 @@ static int all_finite(const double* v, int N) {
     for (int i = 0; i < N; i++)
         if (!isfinite(v[i])) return 0;
     return 1;
+}
+
+/* 输出区间 [p,p+N) 与 [q,q+N) 是否重叠（含错位重叠，不只同址）。
+ * 用 uintptr_t 比较避免跨对象指针关系运算的 UB；调用方须先校验
+ * N 在合法范围，区间字节数才不会溢出。相邻（q=p+N）不算重叠。 */
+static int ranges_overlap(const double* p, const double* q, int N) {
+    uintptr_t ps = (uintptr_t)p, qs = (uintptr_t)q;
+    uintptr_t bytes = (uintptr_t)N * sizeof(double);
+    return ps < qs + bytes && qs < ps + bytes;
 }
 
 /* PjqpConfig 全字段校验（path/speed 共用，语义见头文件）：
@@ -229,8 +238,9 @@ int pjqp_smooth_2d(double* x_out, double* y_out,
                    const double* x_raw, const double* y_raw,
                    double w_raw, int N) {
     if (!x_out || !y_out || !x_raw || !y_raw) return PJQP_ERR_INVALID;
-    if (x_out == y_out) return PJQP_ERR_INVALID;  /* 两维互相覆盖 */
     if (N < 3 || N > PJQP_MAX_N) return PJQP_ERR_N;
+    if (ranges_overlap(x_out, y_out, N))
+        return PJQP_ERR_INVALID;  /* 两维输出区间重叠互相覆盖 */
 
     /* 两维都先解到临时量：任一维失败，两维输出都不写，
      * 不再出现一维新值一维旧值的半成品；错误码透传真实原因，
@@ -269,9 +279,11 @@ int pjqp_path_solve(double* l_out, double* dl_out, double* ddl_out,
                     const PjqpConfig* cfg, int N) {
     if (!l_out || !dl_out || !ddl_out || !l_ref || !cfg)
         return PJQP_ERR_INVALID;
-    if (l_out == dl_out || l_out == ddl_out || dl_out == ddl_out)
-        return PJQP_ERR_INVALID;
     if (N < 3 || N > PJQP_MAX_N) return PJQP_ERR_N;
+    if (ranges_overlap(l_out, dl_out, N) ||
+        ranges_overlap(l_out, ddl_out, N) ||
+        ranges_overlap(dl_out, ddl_out, N))
+        return PJQP_ERR_INVALID;
     if (!isfinite(ddl_max) || ddl_max < 0.0) return PJQP_ERR_INVALID;
     if (!cfg_valid(cfg)) return PJQP_ERR_INVALID;
     if (!all_finite(l_ref, N)) return PJQP_ERR_INVALID;
@@ -297,7 +309,9 @@ int pjqp_path_solve(double* l_out, double* dl_out, double* ddl_out,
  * box/加速度约束仍是投影+顺序修正启发式，不是约束 QP 的精确解；
  * 但修正后逐项复核 v∈[0,v_max]、a∈[a_min,a_max]、s 单调，
  * 任一违反返回 PJQP_ERR_ITER 且不写输出——不再产出违反约束的
- * PJQP_OK 假解。权重非法显式拒绝，不再静默替换默认值。
+ * PJQP_OK 假解。注意 ERR_ITER 是启发式假阴性面：只表示没找到
+ * 可行剖面，不是不可行证明（无后向修复，例见头文件）。
+ * 权重非法显式拒绝，不再静默替换默认值。
  * 全仓无调用方（2026-12-18 核）。
  */
 int pjqp_speed_solve(double* s_out, double* v_out, double* a_out,
@@ -306,9 +320,11 @@ int pjqp_speed_solve(double* s_out, double* v_out, double* a_out,
                      const PjqpConfig* cfg, double dt, int N) {
     if (!s_out || !v_out || !a_out || !v_ref || !cfg)
         return PJQP_ERR_INVALID;
-    if (s_out == v_out || s_out == a_out || v_out == a_out)
-        return PJQP_ERR_INVALID;
     if (N < 2 || N > PJQP_MAX_N) return PJQP_ERR_N;
+    if (ranges_overlap(s_out, v_out, N) ||
+        ranges_overlap(s_out, a_out, N) ||
+        ranges_overlap(v_out, a_out, N))
+        return PJQP_ERR_INVALID;
     if (!cfg_valid(cfg)) return PJQP_ERR_INVALID;
     if (!isfinite(dt) || dt <= 0.0) return PJQP_ERR_INVALID;
     if (!isfinite(a_max) || !isfinite(a_min) || a_min > a_max)
@@ -373,16 +389,29 @@ int pjqp_speed_solve(double* s_out, double* v_out, double* a_out,
         s[i+1] = s[i] + v[i] * dt + 0.5 * a[i] * dt2;
 
     /* 约束复核：顺序修正可能把 v 推出 [0,v_max] 或让 s 不单调，
-     * 违反即显式失败，不写输出。容差只吸收浮点回推误差。 */
-    const double tol = 1e-9;
+     * 违反即显式失败，不写输出。容差为相对尺度 1e-12（按各约束
+     * 量级缩放），只吸收浮点回推/累积误差：绝对 1e-9 在大尺度
+     * 剖面误拒、在小尺度剖面吞掉相对显著的违反（R3 两席）。 */
     if (!all_finite(v, N) || !all_finite(a, N) || !all_finite(s, N))
         return PJQP_ERR_ITER;
+    const double step_v = fmax(fabs(a_min), fabs(a_max)) * dt;
     for (int i = 0; i < N; i++) {
-        if (v[i] < -tol) return PJQP_ERR_ITER;
-        if (v_max && v[i] > v_max[i] + tol) return PJQP_ERR_ITER;
-        if (a[i] < a_min - tol || a[i] > a_max + tol)
+        double tol_v = 1e-12 * fmax(fabs(v[i]), step_v);
+        if (v[i] < -tol_v) return PJQP_ERR_ITER;
+        if (v_max) {
+            double tol_up = 1e-12 * fmax(fmax(v_max[i], fabs(v[i])),
+                                         step_v);
+            if (v[i] > v_max[i] + tol_up) return PJQP_ERR_ITER;
+        }
+        double tol_a = 1e-12 * fmax(fabs(a[i]),
+                                    fmax(fabs(a_min), fabs(a_max)));
+        if (a[i] < a_min - tol_a || a[i] > a_max + tol_a)
             return PJQP_ERR_ITER;
-        if (i > 0 && s[i] < s[i-1] - tol) return PJQP_ERR_ITER;
+        if (i > 0) {
+            double tol_s = 1e-12 * fmax(fmax(fabs(s[i]), fabs(s[i-1])),
+                                        fabs(v[i-1] * dt));
+            if (s[i] < s[i-1] - tol_s) return PJQP_ERR_ITER;
+        }
     }
 
     memcpy(s_out, s, (size_t)N * sizeof(double));
