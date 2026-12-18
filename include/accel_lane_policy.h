@@ -56,6 +56,27 @@ struct AccelLaneDecision {
  * 拿不到缩减信息、门形同虚设。 */
 inline constexpr double kAccelLaneDropForbiddenM = 250.0;
 
+/* 拓扑值域契约（生产者 flowsim infer_road_geometry_snapshot）：
+ * upcoming=-1 且 dist=-1 表示前视窗内确认无缩减；upcoming>=0 表示
+ * 缩减后本向剩 upcoming 条（生产者只在 seg_own<cur_own 时发，
+ * dist 为 [0, 前视窗] 内距离）。字段在场 != 值可信：旧消费口径
+ * 只查 IsNumber，upcoming=999/2.9（valueint 截断）/dist=1e308
+ * 全被当拓扑已知，drop_known=false 直接 fail-open 外移。
+ * 本校验是消费方唯一值域门，behavior 解析与策略层共用：
+ * upcoming 须整数值且在 [-1, 64]，dist 须有限；-1 必须成对；
+ * upcoming>=0 时 dist 须在 [0, 1000]（前视窗现 300m，1000 给
+ * 生产者扩窗留余量，超出即数据损坏按未知处理）。 */
+inline constexpr int kTopologyMaxOwnLanes = 64;
+inline constexpr double kTopologyMaxDropDistM = 1000.0;
+inline bool accel_topology_values_valid(double upcoming_raw, double dist_m) {
+    if (!std::isfinite(upcoming_raw) || !std::isfinite(dist_m)) return false;
+    if (upcoming_raw != std::floor(upcoming_raw)) return false;
+    if (upcoming_raw < -1.0 || upcoming_raw > (double)kTopologyMaxOwnLanes)
+        return false;
+    if (upcoming_raw == -1.0) return dist_m == -1.0;
+    return dist_m >= 0.0 && dist_m <= kTopologyMaxDropDistM;
+}
+
 inline int accel_outer_lane(int lane_count) {
     if (lane_count <= 0) return 0;
     return lane_count - 1;
@@ -80,15 +101,22 @@ inline AccelLaneDecision decide_accel_lane(const AccelLaneInput& in) {
     const int legal_first = in.lane_count / 2;
     if (in.current_idx < legal_first || in.current_idx >= in.lane_count) return d;
     d.active = true;
-    d.topology_unknown = !in.topology_known;
     const int outer = accel_outer_lane(in.lane_count);
     const int own_lanes = in.lane_count - legal_first;
+    /* 值域复核（解析层已查一遍，策略层不信任调用方）：值损坏或
+     * upcoming>=own_lanes（生产者契约只发缩减目标或 -1，>=own
+     * 不是「确认无缩减」而是契约外数据）一律按拓扑未知
+     * fail-closed，不洗成无缩减放行外移。 */
+    d.topology_unknown = !in.topology_known ||
+        !accel_topology_values_valid((double)in.upcoming_own_lanes,
+                                     in.dist_to_lane_drop_m) ||
+        in.upcoming_own_lanes >= own_lanes;
     /* upcoming 表明本向车道将变少（含缩到 0 条）且距离不在禁区外
      * （距离未知/NaN 时 !(dist>250) 为真，按禁区处理，fail-closed）
      * 即禁外移。upcoming 不小于当前本向车道数不是缩减，不触发；
      * upcoming=-1 且拓扑已知是确认无缩减。拓扑未知时 upcoming/dist
      * 不可信，drop_zone 不置位，靠 topology_unknown 单独钳外移。 */
-    const bool drop_known = in.topology_known &&
+    const bool drop_known = !d.topology_unknown &&
                             in.upcoming_own_lanes >= 0 &&
                             in.upcoming_own_lanes < own_lanes;
     d.drop_zone = drop_known &&

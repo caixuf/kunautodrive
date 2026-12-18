@@ -2,6 +2,7 @@
 #include "merge_back_policy.h"
 #include "road_speed_policy.h"
 #include "trajectory_validity.h"
+#include "frenet_failure_policy.h"
 
 #include <limits>
 
@@ -136,11 +137,13 @@ static void test_lane_drop_forbidden_zone() {
     d = flowengine::decide_accel_lane(in);
     CHECK(d.drop_zone && d.target_lane == 7, "outer lane holds inside drop zone");
 
-    /* upcoming 不小于本向车道数不是缩减 */
+    /* upcoming>=own 是契约外数据（生产者只发缩减目标或 -1），
+     * R3 起按拓扑未知 fail-closed，不再洗成确认无缩减放行外移 */
     in.current_idx = 5;
     in.upcoming_own_lanes = 4;
     d = flowengine::decide_accel_lane(in);
-    CHECK(!d.drop_zone && d.target_lane == 6, "no drop when upcoming >= own lanes");
+    CHECK(!d.drop_zone && d.topology_unknown && d.target_lane == 5,
+          "upcoming >= own lanes is out of contract, blocks outward");
 
     /* 拓扑已知且确认无缩减（upcoming=-1）：正常外移 */
     in.upcoming_own_lanes = -1;
@@ -176,11 +179,13 @@ static void test_lane_drop_forbidden_zone() {
     CHECK(d.drop_zone && d.target_lane == 5,
           "upcoming=0 inside 250m is drop zone");
 
-    /* 距离 NaN 但已知缩减：fail-closed 按禁区 */
+    /* 距离 NaN：值域损坏按拓扑未知 fail-closed（R3 前按禁区，
+     * 同样禁外移；归因口径改为未知，与损坏帧计数对齐） */
     in.upcoming_own_lanes = 2;
     in.dist_to_lane_drop_m = std::numeric_limits<double>::quiet_NaN();
     d = flowengine::decide_accel_lane(in);
-    CHECK(d.drop_zone && d.target_lane == 5, "NaN drop distance fails closed");
+    CHECK(!d.drop_zone && d.topology_unknown && d.target_lane == 5,
+          "NaN drop distance fails closed as unknown");
 
     /* 速度达标向内并线不受禁区影响（向内是脱离消失车道） */
     in.dist_to_lane_drop_m = 100.0;
@@ -263,18 +268,31 @@ static void test_merge_back_gate() {
 
 static void test_polyline_kappa_strict() {
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    /* 直道：严格口径给出真 0，不是不可信 */
-    const double sx[] = {0.0, 10.0, 20.0, 30.0};
-    const double sy[] = {0.0, 0.0, 0.0, 0.0};
-    CHECK(flowengine::polyline_max_kappa_strict(sx, sy, 4, 40.0) == 0.0,
+    /* 直道：严格口径给出真 0，不是不可信（覆盖须 >= horizon） */
+    const double sx[] = {0.0, 10.0, 20.0, 30.0, 40.0};
+    const double sy[] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    CHECK(flowengine::polyline_max_kappa_strict(sx, sy, 5, 40.0) == 0.0,
           "straight polyline strict kappa is true zero");
+    /* 覆盖不足：只伸到 30m 不能证明前方 40m 无弯，严格口径 NaN；
+     * 宽容口径（速度帽）保持旧行为。ref 近路端/采样失败形态。 */
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(sx, sy, 4, 40.0)),
+          "strict kappa NaN when coverage shorter than horizon");
+    CHECK(flowengine::polyline_max_kappa(sx, sy, 4, 40.0) == 0.0,
+          "lenient kappa unchanged on short coverage");
+    CHECK(flowengine::polyline_max_kappa_strict(sx, sy, 4, 30.0) == 0.0,
+          "strict kappa ok when coverage equals horizon");
     /* NaN 参考线：宽容口径洗成 0（速度帽旧行为），严格口径 NaN。
      * 评审实锤形态：NaN 参考线 -> kappa=0 -> 归位放行。 */
-    const double nx[] = {0.0, 10.0, nan, 30.0};
-    CHECK(flowengine::polyline_max_kappa(nx, sy, 4, 40.0) == 0.0,
+    const double nx[] = {0.0, 10.0, nan, 30.0, 40.0};
+    CHECK(flowengine::polyline_max_kappa(nx, sy, 5, 40.0) == 0.0,
           "lenient kappa keeps legacy zero on NaN polyline");
-    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(nx, sy, 4, 40.0)),
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(nx, sy, 5, 40.0)),
           "strict kappa is NaN on NaN polyline");
+    /* 坐标量级溢出：hypot=inf 时 kappa 洗成 0 的形态须被拒 */
+    const double hx[] = {0.0, 1e308, 1e308, 1e308, 1e308};
+    const double hy[] = {0.0, 0.0, 1e308, 1e308, 1e308};
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(hx, hy, 5, 40.0)),
+          "strict kappa NaN on overflowing coordinates");
     /* 点数不足 / 无可评估段 / horizon 非法：严格口径一律 NaN */
     CHECK(std::isnan(flowengine::polyline_max_kappa_strict(sx, sy, 2, 40.0)),
           "strict kappa NaN with too few points");
@@ -289,8 +307,8 @@ static void test_polyline_kappa_strict() {
     /* 弯道：两口径一致且为正 */
     const double bx[] = {0.0, 10.0, 20.0};
     const double by[] = {0.0, 0.0, 10.0};
-    const double ks = flowengine::polyline_max_kappa_strict(bx, by, 3, 40.0);
-    CHECK(ks > 0.01 && ks == flowengine::polyline_max_kappa(bx, by, 3, 40.0),
+    const double ks = flowengine::polyline_max_kappa_strict(bx, by, 3, 20.0);
+    CHECK(ks > 0.01 && ks == flowengine::polyline_max_kappa(bx, by, 3, 20.0),
           "curved polyline strict and lenient kappa agree");
 }
 
@@ -340,6 +358,89 @@ static void test_trajectory_finite() {
           "restored trajectory passes again");
 }
 
+static void test_topology_value_domain() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    using flowengine::accel_topology_values_valid;
+    /* 合法形态：确认无缩减成对 -1；缩减目标+窗内距离 */
+    CHECK(accel_topology_values_valid(-1.0, -1.0), "no-drop pair valid");
+    CHECK(accel_topology_values_valid(2.0, 240.0), "drop target valid");
+    CHECK(accel_topology_values_valid(0.0, 0.0), "drop to zero valid");
+    /* 损坏形态：旧口径只查 IsNumber 全放行 */
+    CHECK(!accel_topology_values_valid(999.0, 240.0), "upcoming 999 invalid");
+    CHECK(!accel_topology_values_valid(2.9, 240.0),
+          "fractional upcoming invalid (no valueint truncation)");
+    CHECK(!accel_topology_values_valid(-2.0, -1.0), "upcoming -2 invalid");
+    CHECK(!accel_topology_values_valid(2.0, 1e308), "dist 1e308 invalid");
+    CHECK(!accel_topology_values_valid(2.0, -5.0), "negative dist invalid");
+    CHECK(!accel_topology_values_valid(-1.0, 100.0),
+          "unpaired -1 upcoming invalid");
+    CHECK(!accel_topology_values_valid(2.0, -1.0),
+          "unpaired -1 dist invalid");
+    CHECK(!accel_topology_values_valid(nan, -1.0), "NaN upcoming invalid");
+    CHECK(!accel_topology_values_valid(-1.0, inf), "Inf dist invalid");
+    /* 策略层复核：值损坏/upcoming>=own 按拓扑未知禁外移，
+     * 不洗成确认无缩减 */
+    auto in = base_out();
+    in.current_idx = 5;
+    in.upcoming_own_lanes = 999;
+    in.dist_to_lane_drop_m = 240.0;
+    auto d = flowengine::decide_accel_lane(in);
+    CHECK(d.holding && d.topology_unknown && d.target_lane == 5,
+          "corrupt upcoming blocks outward step as unknown");
+    in.upcoming_own_lanes = 4; /* == own_lanes：契约外，不是无缩减 */
+    in.dist_to_lane_drop_m = 240.0;
+    d = flowengine::decide_accel_lane(in);
+    CHECK(d.holding && d.topology_unknown && d.target_lane == 5,
+          "upcoming >= own lanes is out of contract, blocks outward");
+    in.upcoming_own_lanes = 2;
+    in.dist_to_lane_drop_m = 1e308;
+    d = flowengine::decide_accel_lane(in);
+    CHECK(d.holding && d.topology_unknown && !d.drop_zone &&
+              d.target_lane == 5,
+          "corrupt dist blocks outward as unknown, not drop zone");
+}
+
+static void test_frenet_failure_policy() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    using flowengine::frenet_fallback_speed_cap;
+    /* 失败起始 15m/s：封顶 2.5m/s² 衰减，持续失败受控停车；
+     * 旧口径全速 command 直行。 */
+    CHECK(frenet_fallback_speed_cap(15.0, 0.0, 15.0) == 15.0,
+          "cap starts at failure speed, no acceleration");
+    CHECK(frenet_fallback_speed_cap(15.0, 0.0, 20.0) == 15.0,
+          "cap never raises above failure start speed");
+    CHECK(frenet_fallback_speed_cap(15.0, 2.0, 15.0) == 10.0,
+          "cap decays 2.5 m/s^2 with failure duration");
+    CHECK(frenet_fallback_speed_cap(15.0, 6.0, 15.0) == 0.0,
+          "persistent failure decays cap to stop");
+    CHECK(frenet_fallback_speed_cap(15.0, 60.0, 15.0) == 0.0,
+          "cap stays at zero, never negative");
+    /* 行为层已要求更慢时取更慢者，封顶不抬高 */
+    CHECK(frenet_fallback_speed_cap(15.0, 0.0, 5.0) == 5.0,
+          "slower command wins over cap");
+    /* 输入不可信按 0：起始速度未知停车，command 未知不给速度 */
+    CHECK(frenet_fallback_speed_cap(nan, 0.0, 15.0) == 0.0,
+          "NaN start speed caps to stop");
+    CHECK(frenet_fallback_speed_cap(15.0, 0.0, nan) == 0.0,
+          "NaN command gives no speed");
+    CHECK(frenet_fallback_speed_cap(15.0, nan, 15.0) == 15.0,
+          "NaN elapsed does not decay or accelerate");
+    /* 输出有限性：任一 s/d/speed 非有限整帧失败 */
+    const double s[] = {0.0, 5.0, 10.0};
+    const double dd[] = {0.0, 0.1, 0.2};
+    const double v[] = {10.0, 10.0, 10.0};
+    CHECK(flowengine::frenet_outputs_finite(s, dd, v, 3),
+          "finite frenet outputs pass");
+    const double bad_d[] = {0.0, nan, 0.2};
+    CHECK(!flowengine::frenet_outputs_finite(s, bad_d, v, 3),
+          "NaN lateral output fails whole frame");
+    CHECK(!flowengine::frenet_outputs_finite(s, dd, v, 2),
+          "too few frenet points fail");
+    CHECK(!flowengine::frenet_outputs_finite(nullptr, dd, v, 3),
+          "null frenet output fails");
+}
+
 int main() {
     test_hold_and_step();
     test_release();
@@ -349,6 +450,8 @@ int main() {
     test_merge_back_gate();
     test_polyline_kappa_strict();
     test_trajectory_finite();
+    test_topology_value_domain();
+    test_frenet_failure_policy();
     if (g_fails) {
         std::fprintf(stderr, "FAIL accel lane (%d)\n", g_fails);
         return 1;

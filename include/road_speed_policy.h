@@ -78,8 +78,11 @@ inline double command_cap_mps(double posted, bool overtaking, bool speed_camera,
  *   回退到限速口径，不因 kappa 未知把车压停。
  * - polyline_max_kappa_strict（严格，拓扑门用）：输入不可信时
  *   返回 NaN，让调用方 fail-closed。不可信 = 空指针、点数 <3、
- *   horizon 非有限/<=0、horizon 内任一点非有限、或 horizon 内
- *   没有一段可评估（段长 >=0.5m 的三点组）。旧实现只有宽容
+ *   horizon 非有限/<=0、任一点非有限、horizon 内没有一段可
+ *   评估（段长 >=0.5m 的三点组）、或折线总覆盖长度 < horizon
+ *   （ref 近路端/采样失败时只剩十余米，旧口径一段可评估就
+ *   给出「前方 40m 曲率」结论，覆盖外弯道完全不可见却放行
+ *   归位）。旧实现只有宽容
  *   口径，归位门拿它当曲率证据：NaN 参考线被洗成 kappa=0
  *   （直道）放行归位，策略层的 NaN fail-closed 形同虚设。
  *
@@ -94,6 +97,7 @@ inline double polyline_max_kappa_impl(const double* xs, const double* ys,
     if (!xs || !ys || n < 3 || !std::isfinite(horizon_m) || horizon_m <= 0.0)
         return invalid;
     double acc = 0.0;
+    double total_len = 0.0;
     double max_k = 0.0;
     bool evaluated = false;
     for (int i = 1; i + 1 < n; ++i) {
@@ -106,7 +110,12 @@ inline double polyline_max_kappa_impl(const double* xs, const double* ys,
         }
         const double ds0 = std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
         const double ds1 = std::hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i]);
+        /* 坐标量级溢出时 hypot=inf、kappa=|dh|/inf=0 会洗成直道，
+         * 严格口径直接判不可信（宽容口径保持旧行为给速度帽）。 */
+        if (strict && (!std::isfinite(ds0) || !std::isfinite(ds1)))
+            return invalid;
         acc += ds0;
+        total_len = acc + ds1;
         if (acc > horizon_m) break;
         double h0 = std::atan2(ys[i] - ys[i - 1], xs[i] - xs[i - 1]);
         double h1 = std::atan2(ys[i + 1] - ys[i], xs[i + 1] - xs[i]);
@@ -120,6 +129,10 @@ inline double polyline_max_kappa_impl(const double* xs, const double* ys,
         if (k > max_k) max_k = k;
     }
     if (strict && !evaluated) return invalid;
+    /* 覆盖门：折线没伸到 horizon 就不能证明 horizon 内无弯。
+     * total_len 在 break 时已 >horizon（acc>horizon），未 break
+     * 时为全长；非有限段长（坐标量级溢出 hypot=inf）同样不可信。 */
+    if (strict && !(total_len >= horizon_m)) return invalid;
     return max_k;
 }
 

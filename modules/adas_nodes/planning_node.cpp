@@ -27,6 +27,7 @@
 #include "planning_tl_stop.h"
 #include "road_speed_policy.h"
 #include "trajectory_validity.h"
+#include "frenet_failure_policy.h"
 
 #include "coroutine_task.h"
 #undef LOG_TRACE
@@ -355,6 +356,15 @@ struct PlanningContext {
     uint32_t committed_lane_changes{0};
     uint32_t committed_lane_last_change_seq{0};
     int    committed_lane_change_beh_cmd{-1};
+    /* Frenet 失败降级状态（frenet_failure_policy.h）：连续失败帧数/
+     * 累计失败帧数/失败起始 sim 时刻与速度（封顶衰减锚点）/
+     * 本帧是否降级与封顶值（planning/debug + health 显形）。 */
+    uint32_t frenet_consecutive_failures{0};
+    uint64_t frenet_total_failures{0};
+    uint64_t frenet_failure_start_us{0};
+    double   frenet_failure_start_speed{0.0};
+    bool     frenet_degraded{false};
+    double   frenet_fallback_cap{-1.0};  /* -1=本帧未降级 */
     Behavior current_behavior{};    /* 最新 behavior 指令 */
     volatile int has_behavior{0};
 
@@ -2790,6 +2800,7 @@ protected:
             TrajectoryPoint points[64];
             int n_pts = 0;
             int n_wp = 0;  /* 规划路径点数量（Frenet 规划器输出；UTurn 时保持 0） */
+            bool frenet_failed_frame = false;  /* 本帧 Frenet 降级（声明须在 goto 之前） */
             bool use_stitch = false;  /* 轨迹拼接标志 */
             double ego_ref_s = g.ego_x;
             double ego_ref_d = g.ego_y - road_center_y(g.ego_x, g.curve_start_x,
@@ -3089,30 +3100,85 @@ protected:
                  * Frenet 初始条件必须投影到该参考线本地弧长坐标系，不能再把全局
                  * ego_x 当 ego_s。否则右转/支路场景下 s 与参考线语义错位，control
                  * 只会忠实跟踪一条已经偏出路沿的坏轨迹。 */
-                n_wp = frenet_plan(g.frenet,
-                    ego_ref_s, ego_ref_d, g.ego_v,
-                    command_speed,
-                    s_out, d_out, spd_out, 50);
+                const bool frenet_inputs_finite =
+                    std::isfinite(ego_ref_s) && std::isfinite(ego_ref_d) &&
+                    std::isfinite(g.ego_v) && std::isfinite(command_speed);
+                n_wp = frenet_inputs_finite
+                    ? frenet_plan(g.frenet,
+                                  ego_ref_s, ego_ref_d, g.ego_v,
+                                  command_speed,
+                                  s_out, d_out, spd_out, 50)
+                    : 0;
+                if (n_wp >= 3 &&
+                    !flowengine::frenet_outputs_finite(s_out, d_out, spd_out,
+                                                       n_wp)) {
+                    /* 输出非有限整帧按规划失败：旧口径靠发布边界有限性
+                     * 门判 invalid，control 直接 park，无降级轨迹。 */
+                    n_wp = 0;
+                }
                 if (n_wp < 3) {
-                    /* Frenet 规划失败（参考路径未设/障碍物阻塞/求解失败）→ 简单路径兜底 */
-                    static int frenet_fail_logged = 0;
-                    if (!frenet_fail_logged) {
-                        LOG_WARN("planning", "frenet_plan returned n_wp=%d (path_set=%d) — using fallback",
-                                 n_wp, g.frenet ? 1 : 0);
-                        frenet_fail_logged = 1;
+                    /* Frenet 规划失败降级（frenet_failure_policy.h）：
+                     * 横向保持当前偏移，纵向封顶以失败起始速度为锚
+                     * 2.5m/s² 衰减到 0（持续失败=受控停车），封顶压
+                     * command_speed 使 ST 图速度目标同步降级。旧口径
+                     * 全速直行 50m + 日志一生一次 + valid/health 全绿，
+                     * 障碍封死候选时恰恰全速直行。 */
+                    frenet_failed_frame = true;
+                    const uint64_t now_us = clock_now_us();
+                    if (g.frenet_consecutive_failures == 0) {
+                        g.frenet_failure_start_us = now_us;
+                        g.frenet_failure_start_speed = g.ego_v;
                     }
+                    g.frenet_consecutive_failures++;
+                    g.frenet_total_failures++;
+                    const double elapsed_s =
+                        now_us >= g.frenet_failure_start_us
+                            ? (double)(now_us - g.frenet_failure_start_us) / 1e6
+                            : 0.0;
+                    const double cap = flowengine::frenet_fallback_speed_cap(
+                        g.frenet_failure_start_speed, elapsed_s,
+                        command_speed);
+                    g.frenet_degraded = true;
+                    g.frenet_fallback_cap = cap;
+                    if (g.frenet_consecutive_failures == 1 ||
+                        g.frenet_consecutive_failures % 100 == 0) {
+                        LOG_WARN("planning",
+                                 "frenet_plan failed n_wp=%d (handle=%d inputs_finite=%d) "
+                                 "— degraded fallback: hold lateral, speed cap %.2f "
+                                 "(consecutive=%u total=%llu elapsed=%.1fs)",
+                                 n_wp, g.frenet ? 1 : 0,
+                                 frenet_inputs_finite ? 1 : 0, cap,
+                                 g.frenet_consecutive_failures,
+                                 (unsigned long long)g.frenet_total_failures,
+                                 elapsed_s);
+                    }
+                    command_speed = cap;
                     double horizon = 50.0;
                     int n = 10;
                     for (int i = 0; i < n; i++) {
                         s_out[i] = ego_ref_s + horizon * (double)i / (double)(n - 1);
                         d_out[i] = ego_ref_d;  /* 保持当前横向位置 */
-                        spd_out[i] = command_speed;
+                        spd_out[i] = cap;
                     }
                     n_wp = n;
+                } else {
+                    if (g.frenet_consecutive_failures > 0) {
+                        LOG_INFO("planning",
+                                 "frenet_plan recovered after %u consecutive "
+                                 "failures (total=%llu)",
+                                 g.frenet_consecutive_failures,
+                                 (unsigned long long)g.frenet_total_failures);
+                    }
+                    g.frenet_consecutive_failures = 0;
+                    g.frenet_degraded = false;
+                    g.frenet_fallback_cap = -1.0;
                 }
             }
 #else
-            /* Fallback: 生成简单的车道保持 + 恒速轨迹 */
+            /* Fallback: 生成简单的车道保持 + 恒速轨迹。无 Frenet
+             * 构建是永久降级，degraded 恒置位、health 恒 -1，
+             * 不冒充完整规划（日志周期重复见循环尾）。 */
+            g.frenet_degraded = true;
             {
                 double horizon = 50.0;   /* 前方 50m */
                 int n = 10;              /* 10 个路径点 */
@@ -3141,7 +3207,7 @@ protected:
              *     在弯道/异常位置可能返回远点 → R 巨大 → cos 参数极小）。
              *   - D 取目标投影 d 与当前 d 之差（有界）。
              *   - 圆弧半径 R = (L²+D²)/(2|D|)，|D| 下限保护。 */
-            if (g.has_behavior && n_wp > 2 &&
+            if (!frenet_failed_frame && g.has_behavior && n_wp > 2 &&
                 (g.current_behavior.command == BEH_LEFT_CHANGE || g.current_behavior.command == BEH_RIGHT_CHANGE)) {
                 /* W1: 参考线已是目标车道中心线（lane_ref 按 target_lane_offset 平移），
                  * 变道目标在 Frenet 坐标系中即 d=0，起点 ego_ref_d（相对目标车道中心）
@@ -3213,7 +3279,10 @@ protected:
                  * 此处不覆盖 → 避障时 Frenet 横向偏移真正生效。
                  * 无 lane_ref（老场景/直线 fallback）时参考线仍是道路中心，
                  * 必须显式把 d_out 设到目标车道中心，否则车永远不变道/不居中。 */
-                if (!in_lane_change && g.lane_ref_count < 2) {
+                if (frenet_failed_frame) {
+                    /* 降级帧横向保持 ego_ref_d：不归零到车道中心、
+                     * 不设目标车道偏移，盲目横移比保持更危险。 */
+                } else if (!in_lane_change && g.lane_ref_count < 2) {
                     for (int i = 0; i < n_wp; i++) {
                         d_out[i] = g.target_lane_offset;
                     }
@@ -3944,6 +4013,16 @@ publish_trajectory:
                 cJSON_AddNumberToObject(dbg, "lane_match_llt_s", g.lane_match.llt_s);
                 cJSON_AddNumberToObject(dbg, "command_speed", command_speed);
                 cJSON_AddNumberToObject(dbg, "n_wp", n_wp);
+                /* Frenet 降级显形：degraded/连续与累计失败/封顶值 */
+                cJSON_AddBoolToObject(dbg, "frenet_degraded",
+                                      g.frenet_degraded);
+                cJSON_AddNumberToObject(
+                    dbg, "frenet_consecutive_failures",
+                    (double)g.frenet_consecutive_failures);
+                cJSON_AddNumberToObject(dbg, "frenet_total_failures",
+                                        (double)g.frenet_total_failures);
+                cJSON_AddNumberToObject(dbg, "frenet_fallback_cap",
+                                        g.frenet_fallback_cap);
                 cJSON_AddNumberToObject(dbg, "traj_valid", traj.valid ? 1.0 : 0.0);
                 /* 归位 vs 接缝翻转判读（与 behavior/state.last_reason
                  * 对照）：committed_lane + ego 处 lane_ref_off +
@@ -4300,6 +4379,12 @@ static int planning_init(MessageBus* bus, Transport* transport,
     g.committed_lane_changes = 0;
     g.committed_lane_last_change_seq = 0;
     g.committed_lane_change_beh_cmd = -1;
+    g.frenet_consecutive_failures = 0;
+    g.frenet_total_failures = 0;
+    g.frenet_failure_start_us = 0;
+    g.frenet_failure_start_speed = 0.0;
+    g.frenet_degraded = false;
+    g.frenet_fallback_cap = -1.0;
     g.target_lane_offset = 0.0;
     g.lane_match = {};
     g.lane_match.lane_width = 3.5;
@@ -4503,7 +4588,11 @@ static void planning_cleanup(void) {
     LOG_INFO("planning", "cleanup done");
 }
 
-static int planning_health(void) { return 0; }
+static int planning_health(void) {
+    /* Frenet 降级期（规划失败兜底/无 Frenet 构建）health=-1，
+     * 旧口径恒 0 与规划成功不可区分。 */
+    return g.frenet_degraded ? -1 : 0;
+}
 
 /* ── 导出入口 ────────────────────────────────────────────────── */
 
