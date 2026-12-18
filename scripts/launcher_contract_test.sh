@@ -47,6 +47,8 @@ cat > "$TMP/fake_plugin.c" <<'EOF'
  *            17=fork-on-TERM chain (each gen delays 0.7s, forks
  *               next gen on SIGTERM, last gen ignores SIGTERM)
  *            18=init wedge (pause forever in init)
+ *            19=destructor wedge (pause forever in dlclose dtor)
+ *            21=init fail + destructor wedge
  * FAKE_HOOK_TRACE=<file> 时每钩子追加一行 init/start/stop/cleanup */
 #ifndef FAKE_MODE
 #define FAKE_MODE 0
@@ -62,7 +64,7 @@ static int fake_init(MessageBus* b, Transport* t, DiscoveryManager* d,
     (void)b; (void)t; (void)d; (void)s; (void)p;
     hook_trace("init");
     if (FAKE_MODE == 18) { for (;;) pause(); }
-    return FAKE_MODE == 1 ? 3 : 0;
+    return (FAKE_MODE == 1 || FAKE_MODE == 21) ? 3 : 0;
 }
 static void chain_handler(int sig) {
     (void)sig;
@@ -190,8 +192,13 @@ static NodePlugin s_plugin = {
     .cleanup = FAKE_MODE == 4 ? NULL : fake_cleanup,
 };
 NODE_PLUGIN_EXPORT NodePlugin* node_get_plugin(void) { return &s_plugin; }
+#if FAKE_MODE == 19 || FAKE_MODE == 21
+__attribute__((destructor)) static void fake_dtor_wedge(void) {
+    for (;;) pause();  /* dlclose 析构楔死（R8 H1 原形态） */
+}
+#endif
 EOF
-for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do
+for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 21; do
     cc -shared -fPIC -DFAKE_MODE=$m -I"$ROOT/include" \
        "$TMP/fake_plugin.c" -o "$TMP/fake$m.so" || {
         echo "FAIL: cannot build fake plugin mode $m"; exit 1; }
@@ -204,6 +211,7 @@ SETSID_WEDGE="$TMP/fake11.so"; SETSID_OK="$TMP/fake12.so"
 ZOMBIE_GC="$TMP/fake13.so"; SETSID_DYING="$TMP/fake14.so"
 MANY_SETSID="$TMP/fake15.so"; LATE_FORK="$TMP/fake16.so"
 CHAIN="$TMP/fake17.so"; INITWEDGE="$TMP/fake18.so"
+DTORWEDGE="$TMP/fake19.so"; INITFAIL_DTOR="$TMP/fake21.so"
 MISSING="$TMP/does_not_exist.so"
 
 # mkconfig <file> <node-json>...  每节点: name|library|extra-json-fragment
@@ -1088,6 +1096,89 @@ if [ $rc -eq 124 ] && [ $elapsed -lt 12 ] && \
 else
     FAIL=$((FAIL+1)); echo "FAIL r7_dlopen_stop_watchdog (rc=$rc elapsed=${elapsed}s)"
     tail -5 "$TMP/out_r7_stopwedge.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R8: 注入空 token 三形态（strtok 折叠连续分隔符曾静默退 0）
+for inject_val in "," ",," ",subreaper"; do
+    logdir="$TMP/logs_r8_inject_empty"; mkdir -p "$logdir"
+    FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT="$inject_val" \
+        timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+        > "$TMP/out_r8_inject_empty.log" 2>&1
+    rc=$?
+    if [ $rc -ne 0 ] && grep -q "token '' unknown" \
+            "$TMP/out_r8_inject_empty.log"; then
+        PASS=$((PASS+1)); echo "PASS r8_inject_empty_token_degraded (inject='$inject_val' rc=$rc)"
+    else
+        FAIL=$((FAIL+1)); echo "FAIL r8_inject_empty_token_degraded (inject='$inject_val' rc=$rc)"
+        tail -5 "$TMP/out_r8_inject_empty.log" 2>/dev/null | sed 's/^/    /'
+    fi
+done
+
+# R8: dlclose 析构楔死看门狗 — dlopen 收尾形态
+mkconfig "$TMP/c_dtorwedge.json" "alpha|$DTORWEDGE|"
+logdir="$TMP/logs_r8_dtorwedge"; mkdir -p "$logdir"
+t0=$(date +%s)
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=2 \
+    timeout -k 5s 20 "$LAUNCHER" "$TMP/c_dtorwedge.json" --duration 1 \
+    > "$TMP/out_r8_dtorwedge.log" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+if [ $rc -eq 124 ] && [ $elapsed -lt 12 ] && \
+   grep -q "hook-watchdog.*alpha.*dlclose wedged" \
+        "$TMP/out_r8_dtorwedge.log"; then
+    PASS=$((PASS+1)); echo "PASS r8_dlopen_dtor_watchdog (rc=$rc elapsed=${elapsed}s)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r8_dlopen_dtor_watchdog (rc=$rc elapsed=${elapsed}s)"
+    tail -5 "$TMP/out_r8_dtorwedge.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R8: dlclose 析构楔死看门狗 — node_host 直跑形态
+logdir="$TMP/logs_r8_host_dtorwedge"; mkdir -p "$logdir"
+t0=$(date +%s)
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=2 \
+    timeout -k 5s 20 "$NODE_HOST" "$TMP/c_dtorwedge.json" alpha 1 \
+    > "$TMP/out_r8_host_dtorwedge.log" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+if [ $rc -eq 124 ] && [ $elapsed -lt 12 ] && \
+   grep -q "hook-watchdog.*alpha.*dlclose wedged" \
+        "$TMP/out_r8_host_dtorwedge.log"; then
+    PASS=$((PASS+1)); echo "PASS r8_node_host_dtor_watchdog (rc=$rc elapsed=${elapsed}s)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r8_node_host_dtor_watchdog (rc=$rc elapsed=${elapsed}s)"
+    tail -5 "$TMP/out_r8_host_dtorwedge.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R8: init 失败后 dlclose 析构楔死（加载段 disarm 之后形态）
+mkconfig "$TMP/c_initfail_dtor.json" "alpha|$INITFAIL_DTOR|"
+logdir="$TMP/logs_r8_initfail_dtor"; mkdir -p "$logdir"
+t0=$(date +%s)
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=2 \
+    timeout -k 5s 20 "$LAUNCHER" "$TMP/c_initfail_dtor.json" --duration 1 \
+    > "$TMP/out_r8_initfail_dtor.log" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+if [ $rc -eq 124 ] && [ $elapsed -lt 12 ] && \
+   grep -q "hook-watchdog.*alpha.*dlclose wedged" \
+        "$TMP/out_r8_initfail_dtor.log"; then
+    PASS=$((PASS+1)); echo "PASS r8_initfail_dtor_watchdog (rc=$rc elapsed=${elapsed}s)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r8_initfail_dtor_watchdog (rc=$rc elapsed=${elapsed}s)"
+    tail -5 "$TMP/out_r8_initfail_dtor.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R8: 看门狗 env 严格纯数字（" 2" 不再静默生效，判非法回缺省点名）
+logdir="$TMP/logs_r8_wd_env"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=" 2" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+    > "$TMP/out_r8_wd_env.log" 2>&1
+rc=$?
+if [ $rc -eq 0 ] && grep -q "HOOK_TIMEOUT_SEC=' 2' invalid" \
+        "$TMP/out_r8_wd_env.log"; then
+    PASS=$((PASS+1)); echo "PASS r8_watchdog_env_strict_digits (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r8_watchdog_env_strict_digits (rc=$rc)"
+    tail -5 "$TMP/out_r8_wd_env.log" 2>/dev/null | sed 's/^/    /'
 fi
 
 echo "launcher contract: $PASS passed, $FAIL failed"

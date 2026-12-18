@@ -1,8 +1,10 @@
 #ifndef HOOK_WATCHDOG_H
 #define HOOK_WATCHDOG_H
 
-/* 钩子看门狗（⑥ R7）：dlopen/node_host 的 init/start/stop/cleanup
- * 与 dlopen/dlsym/node_get_plugin 都是同进程同步调用，插件楔死时
+/* 钩子看门狗（⑥ R7/R8）：dlopen/node_host 的 init/start/stop/cleanup
+ * 与 dlopen/dlsym/node_get_plugin/dlclose（析构函数同为插件同步
+ * 代码，R8 两席 H1：构造器进看门狗、析构楔死却永久挂）都是
+ * 同进程同步调用，插件楔死时
  * 此前宿主永久挂（multi 靠 settle/进程组 SIGKILL 从外部兜底，
  * dlopen 无任何兜底）。看门狗不改变钩子执行线程（仍主线程同步
  * 调用，不引入插件线程亲和/TLS 变化），只在独立线程上计时：
@@ -16,6 +18,7 @@
  * Windows：无看门狗线程实现（未编译验证不硬凑 Win32 代码），
  * 首次 arm 时 WARN 明说边界，钩子楔死仍靠外部杀进程。 */
 
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,9 +34,15 @@ static int hook_watchdog_timeout_sec(void) {
     cached = 30;
     const char* env = getenv("FLOW_LAUNCHER_HOOK_TIMEOUT_SEC");
     if (!env || !env[0]) return cached;
+    /* 严格纯数字（⑥ R8 架构席 G4）：strtol 静默吞前导空白/加号，
+     * " 2"/"+2" 生效而 "2 " 判非法，同一带空白形态两种口径。
+     * 与注入面同口径：只认 [0-9]+，其余回缺省并点名。 */
+    int digits_only = 1;
+    for (const char* p = env; *p; p++)
+        if (*p < '0' || *p > '9') digits_only = 0;
     char* end = NULL;
-    long v = strtol(env, &end, 10);
-    if (!end || *end != '\0' || v < 0 || v > 600) {
+    long v = digits_only ? strtol(env, &end, 10) : -1;
+    if (!digits_only || !end || *end != '\0' || v < 0 || v > 600) {
         fprintf(stderr,
                 "[hook-watchdog] FLOW_LAUNCHER_HOOK_TIMEOUT_SEC='%s' "
                 "invalid (want 0..600) — using default 30s\n", env);
@@ -72,20 +81,37 @@ static void* hook_watchdog_main(void* arg) {
     int done = wd->done;
     pthread_mutex_unlock(&wd->mutex);
     if (!done) {
-        fprintf(stderr,
+        /* write(2) 直写（⑥ R8 架构席 G3）：楔死钩子可能正持
+         * stderr 锁半行输出，fprintf 会让看门狗线程也堵死、
+         * 永不 _exit。snprintf 只拼栈缓冲不碰 stdio 锁。 */
+        char msg[320];
+        int len = snprintf(msg, sizeof(msg),
                 "[hook-watchdog] node '%s' %s wedged for %ds — "
                 "hook did not return, exiting nonzero (124) "
                 "instead of hanging; descendant sweep cannot "
                 "run from a wedged host\n",
                 wd->node, wd->hook, wd->timeout_sec);
-        fflush(stderr);
+        if (len > 0) {
+            if (len >= (int)sizeof(msg)) len = (int)sizeof(msg) - 1;
+            ssize_t w = write(2, msg, (size_t)len);
+            (void)w;
+        }
         _exit(124);
     }
     return NULL;
 }
 
-/* arm 成功返回 1；禁用/线程创建失败返回 0（失败已点名，调用方
- * 仍执行钩子但无看门狗保护，不静默）。 */
+/* arm 失败记账（⑥ R8 两席 G2）：线程创建失败此前只打日志、
+ * 钩子无保护照跑且退出码不降级——资源耗尽正是楔死高发形态。
+ * 失败置进程级标志，宿主收尾查 hook_watchdog_arm_failed()
+ * 进退出码；钩子仍执行（不因看门狗自身失败误杀合法节点），
+ * 但不再假装受保护。 */
+static int g_hook_watchdog_arm_failed = 0;
+static int hook_watchdog_arm_failed(void) {
+    return g_hook_watchdog_arm_failed;
+}
+
+/* arm 成功返回 1；禁用返回 0；线程创建失败返回 -1 并记账。 */
 static int hook_watchdog_arm(HookWatchdog* wd, const char* node,
                              const char* hook) {
     memset(wd, 0, sizeof(*wd));
@@ -102,11 +128,13 @@ static int hook_watchdog_arm(HookWatchdog* wd, const char* node,
     if (pthread_create(&wd->thread, NULL, hook_watchdog_main, wd) != 0) {
         fprintf(stderr,
                 "[hook-watchdog] cannot create watchdog thread for "
-                "node '%s' %s — hook runs unguarded\n",
+                "node '%s' %s — hook runs unguarded, exit will "
+                "be nonzero\n",
                 wd->node, wd->hook);
+        g_hook_watchdog_arm_failed = 1;
         pthread_cond_destroy(&wd->cond);
         pthread_mutex_destroy(&wd->mutex);
-        return 0;
+        return -1;
     }
     wd->started = 1;
     return 1;
@@ -124,6 +152,10 @@ static void hook_watchdog_disarm(HookWatchdog* wd) {
     wd->started = 0;
 }
 #else
+static int g_hook_watchdog_arm_failed = 0;
+static int hook_watchdog_arm_failed(void) {
+    return g_hook_watchdog_arm_failed;
+}
 typedef struct { int started; } HookWatchdog;
 static int hook_watchdog_arm(HookWatchdog* wd, const char* node,
                              const char* hook) {
@@ -143,5 +175,19 @@ static int hook_watchdog_arm(HookWatchdog* wd, const char* node,
 }
 static void hook_watchdog_disarm(HookWatchdog* wd) { (void)wd; }
 #endif
+
+/* dlclose 同口径看门狗（⑥ R8 两席 H1）：析构函数是插件同步
+ * 代码，与构造器同族；全部 dlclose 调用点（launcher 加载失败/
+ * init 失败/收尾，node_host 五处）统一经此 helper，析构楔死
+ * 有界 _exit(124) 点名，不在关停末端永久挂。Windows arm 为
+ * 无看门狗 WARN 桩，dlclose 本身照常执行，边界明说。 */
+static int hook_watchdog_dlclose(const char* node, void* handle) {
+    if (!handle) return 0;
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, node, "dlclose");
+    int rc = dlclose(handle);
+    hook_watchdog_disarm(&wd);
+    return rc;
+}
 
 #endif /* HOOK_WATCHDOG_H */

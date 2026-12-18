@@ -125,6 +125,22 @@ static void host_call_cleanup(HostLifecycle* lc, NodePlugin* plugin) {
     hook_watchdog_disarm(&wd);
     *lc = HOST_CLEANED;
 }
+/* dlclose 生命周期守卫（⑥ R8 架构席 G5）：正常/start 失败路径
+ * cleanup 被 wrapper 拒绝时 violation 已记，但此前 dlclose 照常
+ * 执行——与 launcher 同口径，lifecycle 非 HOST_CLEANED 拒绝
+ * 卸载点名（进程退出回收）。init/校验失败路径不走此守卫：
+ * cleanup 契约要求 init 成功，那两处 dlclose 是定案路径，
+ * 但同样经看门狗 helper（析构楔死有界，R8 H1）。 */
+static void host_dlclose_checked(HostLifecycle lc, void* lib) {
+    if (lc != HOST_CLEANED) {
+        LOG_ERROR("node_host", "node '%s' dlclose refused in "
+                  "lifecycle %d — leaving library mapped, exit "
+                  "will be nonzero", g_host_node_name, (int)lc);
+        g_host_violation = true;
+        return;
+    }
+    hook_watchdog_dlclose(g_host_node_name, lib);
+}
 static void sig_handler(int sig) { (void)sig; g_running = 0; }
 
 /* 在 config 中按名字查找节点。返回索引, 未找到返回 -1。 */
@@ -306,7 +322,7 @@ int main(int argc, char** argv) {
     if (!get_fn) {
         LOG_ERROR("node_host", "node '%s': %s: symbol '%s' not found",
                   node_name, pc->library_path, NODE_PLUGIN_SYMBOL);
-        dlclose(lib);
+        hook_watchdog_dlclose(node_name, lib);
         exit_code = 1;
         goto teardown;
     }
@@ -322,7 +338,7 @@ int main(int argc, char** argv) {
     if (vrc < 0) {
         LOG_ERROR("node_host", "node '%s': %s: %s",
                   node_name, pc->library_path, verr);
-        dlclose(lib);
+        hook_watchdog_dlclose(node_name, lib);
         exit_code = 1;
         goto teardown;
     }
@@ -346,7 +362,7 @@ int main(int argc, char** argv) {
                   node_name, init_rc);
         /* init 未成功不调 cleanup：插件资源状态未知，cleanup
          * 契约要求 init 成功后才可调用（node_plugin.h）。 */
-        dlclose(lib);
+        hook_watchdog_dlclose(node_name, lib);
         exit_code = 1;
         goto teardown;
     }
@@ -358,7 +374,7 @@ int main(int argc, char** argv) {
         /* start 失败仍 stop+cleanup：插件可能已部分启动线程。 */
         host_call_stop(&lifecycle, plugin);
         host_call_cleanup(&lifecycle, plugin);
-        dlclose(lib);
+        host_dlclose_checked(lifecycle, lib);
         exit_code = 1;
         goto teardown;
     }
@@ -418,8 +434,10 @@ int main(int argc, char** argv) {
     host_call_stop(&lifecycle, plugin);
     sleep(1);
     host_call_cleanup(&lifecycle, plugin);
+    host_dlclose_checked(lifecycle, lib);
     if (g_host_violation && exit_code == 0) exit_code = 1;
-    dlclose(lib);
+    /* 看门狗线程创建失败进退出码（⑥ R8 G2） */
+    if (hook_watchdog_arm_failed() && exit_code == 0) exit_code = 1;
     LOG_INFO("node_host", "node '%s' stopped", node_name);
 
 teardown:

@@ -932,7 +932,14 @@ static int test_inject_flags(void) {
     }
     char buf[256];
     snprintf(buf, sizeof(buf), "%s", env);
-    for (char* tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+    /* 手写切分保留空段（⑥ R8 两席 G1）：strtok 折叠连续分隔符，
+     * ","/",," 的空 token 根本不产生、静默退 0，与「空 token
+     * 置降级」宣称差一格。逐段切分后空段走 unknown 分支降级；
+     * 前导/尾随逗号同理。token 两侧空白容忍不变。 */
+    for (char* seg = buf;;) {
+        char* comma = strchr(seg, ',');
+        if (comma) *comma = '\0';
+        char* tok = seg;
         while (*tok == ' ' || *tok == '\t') tok++;
         char* tail = tok + strlen(tok);
         while (tail > tok && (tail[-1] == ' ' || tail[-1] == '\t'))
@@ -951,6 +958,8 @@ static int test_inject_flags(void) {
                       tok);
             g_supervision_degraded = true;
         }
+        if (!comma) break;
+        seg = comma + 1;
     }
     if (cached)
         LOG_WARN("launcher",
@@ -1241,6 +1250,15 @@ static bool is_node_leader_pid(pid_t pid, uint64_t starttime) {
             nd->leader_starttime == starttime)
             return true;
         if (!nd->leader_starttime && !nd->reaped) return true;
+        /* 候选 starttime=0（快照该 pid 解析失败）而组长未回收
+         * （⑥ R8 可靠性席 G3）：未回收进程 pid 不会被复用，
+         * pid 命中即组长本人——此前判非组长，活组长被登记成
+         * 未登记直系后代。身份读不到与 spawn 侧同口径置监督
+         * 降级，不默认非组长去信号它。 */
+        if (!starttime && !nd->reaped) {
+            g_supervision_degraded = true;
+            return true;
+        }
     }
     return false;
 }
@@ -1958,7 +1976,8 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                      nd->library, NODE_PLUGIN_SYMBOL);
             nd->failed = true;
             ledger_fail(&led, nd, why);
-            dlclose(nd->lib_handle); nd->lib_handle = NULL;
+            hook_watchdog_dlclose(nd->name, nd->lib_handle);
+            nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "no symbol");
             hook_watchdog_disarm(&load_wd);
             continue;
@@ -1975,7 +1994,8 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             nd->failed = true;
             ledger_fail(&led, nd, why);
             nd->plugin = NULL;
-            dlclose(nd->lib_handle); nd->lib_handle = NULL;
+            hook_watchdog_dlclose(nd->name, nd->lib_handle);
+            nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "validate fail");
             hook_watchdog_disarm(&load_wd);
             continue;
@@ -2005,7 +2025,8 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             nd->failed = true;
             ledger_fail(&led, nd, why);
             nd->plugin = NULL;
-            dlclose(nd->lib_handle); nd->lib_handle = NULL;
+            hook_watchdog_dlclose(nd->name, nd->lib_handle);
+            nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "init fail");
             continue;
         }
@@ -3583,7 +3604,8 @@ int main(int argc, char** argv) {
                               lifecycle_name(g_nodes[i].lifecycle));
                     g_lifecycle_violation = true;
                 } else
-                    dlclose(g_nodes[i].lib_handle);
+                    hook_watchdog_dlclose(g_nodes[i].name,
+                                          g_nodes[i].lib_handle);
                 g_nodes[i].lib_handle = NULL;
             }
         }
@@ -3592,6 +3614,8 @@ int main(int argc, char** argv) {
     }
 
     if (g_lifecycle_violation && nodes_rc == 0) nodes_rc = 1;
+    /* 看门狗线程创建失败（钩子无保护跑过）进退出码（⑥ R8 G2） */
+    if (hook_watchdog_arm_failed() && nodes_rc == 0) nodes_rc = 1;
     clock_detach_shm();
     log_shutdown();
     return nodes_rc == 0 ? 0 : 1;
