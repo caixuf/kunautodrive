@@ -29,6 +29,9 @@ SAMPLE_SCHEMA_V3 = "flowengine.e2e_sample.v3"
 # ValueError，由调用方计数跳过，不用全默认值冒充观测。
 # partial 掩码下未置位字段取值序：scene_context 在场值 > 烘焙
 # features_v3 场景维 > 未知哨兵，不丢弃已烘焙的观测值。
+# 超大整数（JSON 合法数值形态，如 10**400）是损坏行：有限性
+# 判定单源 _finite_number 对 int 先试 float 转换、OverflowError
+# 返回 False，损坏只抛 ValueError/返回未知，不整表崩（R14）。
 SCENE_CONTEXT_SCHEMA_V1 = 1
 DF_TL = 1            # tl_state/tl_distance
 DF_LANE_WIDTH = 2
@@ -61,14 +64,11 @@ def defaulted_mask_of(sample: object) -> int | None:
     if not isinstance(ctx, dict) or "defaulted_fields" not in ctx:
         return None
     ver = ctx.get("schema_version")
-    if isinstance(ver, bool) or not isinstance(ver, (int, float)) \
-            or not math.isfinite(ver) \
+    if not _finite_number(ver) \
             or ver != SCENE_CONTEXT_SCHEMA_V1:
         return None
     v = ctx["defaulted_fields"]
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    if not math.isfinite(v) or v != int(v) or v < 0 \
+    if not _finite_number(v) or v != int(v) or v < 0 \
             or int(v) & ~DF_ALL:
         return None
     return int(v)
@@ -122,10 +122,22 @@ def sample_feature_names(sample: dict) -> list[str]:
 
 # ── 辅助函数 ──────────────────────────────────────────────────
 
+def _finite_number(value: object) -> bool:
+    """有限数判定单源：bool 不算数；超大 int（10**400，JSON
+    合法数值形态）float 转换 OverflowError 返回 False，不抛
+    异常崩数据集构建（R14）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _float(value: object) -> float:
     try:
         return float(value or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
@@ -151,7 +163,12 @@ def normalize_obstacles(obstacles: object, limit: int = 2) -> list[dict]:
     if not isinstance(obstacles, list):
         return []
     normalized = [obs for obs in obstacles if isinstance(obs, dict)]
-    normalized.sort(key=lambda obs: (float(obs.get("x", 1e9) or 1e9), abs(float(obs.get("y", 0.0) or 0.0))))
+    def _sort_key(obs: dict) -> tuple[float, float]:
+        x, y = obs.get("x"), obs.get("y")
+        kx = float(x) if _finite_number(x) and x else 1e9
+        ky = abs(float(y)) if _finite_number(y) else 0.0
+        return (kx, ky)
+    normalized.sort(key=_sort_key)
     return normalized[:limit]
 
 
@@ -183,7 +200,9 @@ def build_v2_features(ego: object, obstacles: object, control: object, fallback_
             _float(obstacle.get("x")),
             _float(obstacle.get("y")),
             _float(obstacle.get("vx")),
-            _float(obstacle.get("type")),
+            float(_obstacle_type_code(obstacle))
+            if isinstance(obstacle.get("type"), str)
+            else _float(obstacle.get("type")),
             _float(obstacle.get("confidence")),
         ])
     # 未满的 slot 用"远处无车"占位（type=1, conf=1 与训练分布一致）。
@@ -379,17 +398,11 @@ def _validated_baked(sample: dict, key: str, dim: int) -> list[float] | None:
         raise ValueError(f"sample {key} malformed")
     vals = []
     for v in feats:
-        if isinstance(v, bool) or not isinstance(v, (int, float)) \
-                or not math.isfinite(v):
+        if not _finite_number(v):
             raise ValueError(f"sample {key} not finite numbers")
         vals.append(float(v))
     return vals
 
-
-def _finite_number(value: object) -> bool:
-    return not isinstance(value, bool) \
-        and isinstance(value, (int, float)) \
-        and math.isfinite(value)
 
 
 # 原始观测字段表：已知数值键在场必须有限数；容器非空却一个
@@ -541,8 +554,7 @@ def features_from_sample(sample: dict, feature_names: list[str] | None = None) -
                     scene.append(_SCENE_UNKNOWN[key])
                 elif isinstance(ctx, dict) and key in ctx:
                     v = ctx[key]
-                    if isinstance(v, bool) or not isinstance(
-                            v, (int, float)) or not math.isfinite(v):
+                    if not _finite_number(v):
                         raise ValueError(
                             f"scene_context {key} not finite number")
                     scene.append(float(v))
