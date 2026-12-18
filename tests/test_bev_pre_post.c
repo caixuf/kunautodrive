@@ -8,7 +8,10 @@
  *   5. 后处理：det → ObstacleList 字段映射、type+1、lane_id 推导
  *   6. 后处理：越界 det（>128）被截断
  */
-#include <assert.h>
+/* ⑪: assert 在 Release(-DNDEBUG) 下空转，验收断言必须用自研 CHECK。 */
+static int g_fail = 0;
+#define CHECK(c) do { if (!(c)) { \
+    printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,20 +34,20 @@ static void test_pre_basic(void) {
     /* ego 朝 +x（东），正前方 (20,0) 世界 → 车体 x=20 超出 range_x=16 → 图外 */
     BevPreObs obs[] = { {20.0, 0.0, 5.0, 0.0, BEV_OBJ_VEHICLE} };
     size_t n = bev_pre_rasterize(&cfg, 0, 0, 0.0, obs, 1, feat);
-    assert(n == (size_t)(cfg.channels * cfg.h * cfg.w));
+    CHECK(n == (size_t)(cfg.channels * cfg.h * cfg.w));
 
     (void)n;
     /* 前向 10m → x_body=10 ∈ [0,16) → 对应 ix=floor((10+16)/4)=6，iy=floor((8-0)/2)=4 */
     BevPreObs obs2[] = { {10.0, 0.0, 5.0, 0.0, BEV_OBJ_VEHICLE} };
     bev_pre_rasterize(&cfg, 0, 0, 0.0, obs2, 1, feat);
     size_t i_occ = ((0 * 8 + 4) * 8 + 6);    /* ch0,row=4,col=6 */
-    assert(fabsf(feat[i_occ] - 1.0f) < 1e-4);
+    CHECK(fabsf(feat[i_occ] - 1.0f) < 1e-4);
     /* 速度 5/30 ≈ 0.167 */
     size_t i_v = ((1 * 8 + 4) * 8 + 6);
-    assert(fabsf(feat[i_v] - 5.0f / 30.0f) < 0.02);
+    CHECK(fabsf(feat[i_v] - 5.0f / 30.0f) < 0.02);
     /* 类型先验 0.9 */
     size_t i_t = ((2 * 8 + 4) * 8 + 6);
-    assert(fabsf(feat[i_t] - 0.9f) < 1e-4);
+    CHECK(fabsf(feat[i_t] - 0.9f) < 1e-4);
 
     printf("PASS test_pre_basic (occ=%f v=%f type=%f)\n", feat[i_occ], feat[i_v], feat[i_t]);
 }
@@ -64,7 +67,7 @@ static void test_pre_rotation(void) {
     bev_pre_rasterize(&cfg, 0, 0, M_PI / 2.0, obs, 1, feat);
     size_t i_occ = ((0 * 8 + 4) * 8 + 6);
     (void)i_occ;
-    assert(fabsf(feat[i_occ] - 1.0f) < 1e-4);
+    CHECK(fabsf(feat[i_occ] - 1.0f) < 1e-4);
     printf("PASS test_pre_rotation\n");
 }
 
@@ -80,7 +83,7 @@ static void test_pre_outside(void) {
     BevPreObs obs[] = { {50.0, 50.0, 0.0, 0.0, BEV_OBJ_VEHICLE} }; /* 图外 */
     bev_pre_rasterize(&cfg, 0, 0, 0.0, obs, 1, feat);
     for (size_t i = 0; i < sizeof(feat) / sizeof(feat[0]); ++i)
-        assert(fabsf(feat[i]) < 1e-6);
+        CHECK(fabsf(feat[i]) < 1e-6);
     printf("PASS test_pre_outside\n");
 }
 
@@ -92,25 +95,25 @@ static void test_post_mapping(void) {
         { 5.0f, 2.0f, 1.0f, 0.0f, 0.5f, 0.4f, 1, 0.8f, -3.5f, -9.0f, 1.7f, -0.5f }, /* 行人, 下层z=-9, 世界y=-3.5 */
     };
     int n = bev_post_to_obstacle_list(&ol, dets, 2, 42, 2, 3.5, 0);
-    assert(n == 2);
-    assert(ol.count == 2);
-    assert(ol.frame_id == 42);
-    assert(fabsf(ol.obstacles[0].x - 10.0f) < 1e-4);
-    assert(fabsf(ol.obstacles[0].y - 0.0f) < 1e-4);
-    assert(fabsf(ol.obstacles[0].z - 0.2f) < 1e-4);
-    assert(fabsf(ol.obstacles[0].height - 1.6f) < 1e-4);
-    assert(fabsf(ol.obstacles[0].heading - 0.35f) < 1e-4);
-    assert(ol.obstacles[0].type == OBJ_TYPE_VEHICLE);
-    assert(ol.obstacles[0].confidence == 0.9f);
-    assert(fabsf(ol.obstacles[0].length - 4.6f) < 1e-4);
-    assert(ol.obstacles[1].type == OBJ_TYPE_PEDESTRIAN);
-    assert(fabsf(ol.obstacles[1].z - (-9.0f)) < 1e-4);
-    assert(fabsf(ol.obstacles[1].height - 1.7f) < 1e-4);
-    assert(fabsf(ol.obstacles[1].heading - (-0.5f)) < 1e-4);
+    CHECK(n == 2);
+    CHECK(ol.count == 2);
+    CHECK(ol.frame_id == 42);
+    CHECK(fabsf(ol.obstacles[0].x - 10.0f) < 1e-4);
+    CHECK(fabsf(ol.obstacles[0].y - 0.0f) < 1e-4);
+    CHECK(fabsf(ol.obstacles[0].z - 0.2f) < 1e-4);
+    CHECK(fabsf(ol.obstacles[0].height - 1.6f) < 1e-4);
+    CHECK(fabsf(ol.obstacles[0].heading - 0.35f) < 1e-4);
+    CHECK(ol.obstacles[0].type == OBJ_TYPE_VEHICLE);
+    CHECK(ol.obstacles[0].confidence == 0.9f);
+    CHECK(fabsf(ol.obstacles[0].length - 4.6f) < 1e-4);
+    CHECK(ol.obstacles[1].type == OBJ_TYPE_PEDESTRIAN);
+    CHECK(fabsf(ol.obstacles[1].z - (-9.0f)) < 1e-4);
+    CHECK(fabsf(ol.obstacles[1].height - 1.7f) < 1e-4);
+    CHECK(fabsf(ol.obstacles[1].heading - (-0.5f)) < 1e-4);
     /* lane_id: world_y=0, 2 车道宽3.5 → offset=0+(1)*0.5=0.5 → idx=1 */
-    assert(ol.obstacles[0].lane_id == 1);
+    CHECK(ol.obstacles[0].lane_id == 1);
     /* world_y=-3.5 → offset=(3.5)/3.5+0.5=1.5 → idx=1 */
-    assert(ol.obstacles[1].lane_id == 1);
+    CHECK(ol.obstacles[1].lane_id == 1);
     printf("PASS test_post_mapping (objs=%d lane0=%d lane1=%d)\n", n, ol.obstacles[0].lane_id, ol.obstacles[1].lane_id);
 }
 
@@ -124,9 +127,9 @@ static void test_post_lane_oneway(void) {
         { 10.0f, 0.0f, 5.0f, 0.0f, 2.0f, 4.6f, 0, 0.9f, -5.25f, 0.0f, 1.5f, 0.0f },
     };
     int n = bev_post_to_obstacle_list(&ol, dets, 2, 43, 4, 3.5, 1);
-    assert(n == 2);
-    assert(ol.obstacles[0].lane_id == 0);  /* y=-1.75，含 side_offset */
-    assert(ol.obstacles[1].lane_id == 1);  /* y=-5.25 */
+    CHECK(n == 2);
+    CHECK(ol.obstacles[0].lane_id == 0);  /* y=-1.75，含 side_offset */
+    CHECK(ol.obstacles[1].lane_id == 1);  /* y=-5.25 */
     printf("PASS test_post_lane_oneway (n=%d lane0=%d lane1=%d)\n", n,
            ol.obstacles[0].lane_id, ol.obstacles[1].lane_id);
 }
@@ -142,8 +145,8 @@ static void test_post_truncate(void) {
         dets[i].confidence = 0.5f; dets[i].world_y = 0.0f;
     }
     int n = bev_post_to_obstacle_list(&ol, dets, 200, 1, 2, 3.5, 0);
-    assert(n == BEV_POST_MAX_DET);   /* 截断到 128 */
-    assert(ol.count == BEV_POST_MAX_DET);
+    CHECK(n == BEV_POST_MAX_DET);   /* 截断到 128 */
+    CHECK(ol.count == BEV_POST_MAX_DET);
     printf("PASS test_post_truncate (%d)\n", n);
 }
 
@@ -160,7 +163,7 @@ static void test_pre_asymmetric(void) {
     BevPreObs obs[] = { {10.0, 2.0, 0.0, 0.0, BEV_OBJ_VEHICLE} };
     bev_pre_rasterize(&cfg, 0, 0, 0.0, obs, 1, feat);
     size_t i_occ = ((0 * 8 + 3) * 16 + 10);
-    assert(fabsf(feat[i_occ] - 1.0f) < 1e-4);
+    CHECK(fabsf(feat[i_occ] - 1.0f) < 1e-4);
     printf("PASS test_pre_asymmetric (w=16,h=8 idx=%zu)\n", i_occ);
 }
 
@@ -187,7 +190,7 @@ static void test_pre_sensors(void) {
 
     size_t total = bev_pre_rasterize_sensors(&cfg, &sin, feat);
     (void)total;
-    assert(total == 6 * 88 * 88);
+    CHECK(total == 6 * 88 * 88);
 
     /* 前方 10m, 0m: c = floor((10 + 60) / (120/88)) = 51, r = floor((20 - 0) / (40/88)) = 44 */
     const double res_x = 120.0 / 88.0;
@@ -196,27 +199,27 @@ static void test_pre_sensors(void) {
     int r1 = (int)floor((20.0 - 0.0) / res_y);
 
     size_t idx0 = ((0 * 88 + r1) * 88 + c1);
-    assert(fabsf(feat[idx0] - 1.0f) < 1e-4);
+    CHECK(fabsf(feat[idx0] - 1.0f) < 1e-4);
 
     size_t idx1 = ((1 * 88 + r1) * 88 + c1);
     (void)idx1;
-    assert(feat[idx1] > 0.5f);
+    CHECK(feat[idx1] > 0.5f);
 
     size_t idx2 = ((2 * 88 + r1) * 88 + c1);
-    assert(feat[idx2] > 0.0f);
+    CHECK(feat[idx2] > 0.0f);
 
     size_t idx3 = ((3 * 88 + r1) * 88 + c1);
-    assert(fabsf(feat[idx3] - 0.5f) < 1e-4); /* 15 / 30 = 0.5 */
+    CHECK(fabsf(feat[idx3] - 0.5f) < 1e-4); /* 15 / 30 = 0.5 */
 
     size_t idx5 = ((5 * 88 + r1) * 88 + c1);
-    assert(feat[idx5] > 0.0f);
+    CHECK(feat[idx5] > 0.0f);
 
     /* 后方点验证：x=-20 < 0，无相机视野 */
     int c2 = (int)floor((-20.0 + 60.0) / res_x);
     int r2 = (int)floor((20.0 - 5.0) / res_y);
     size_t idx2_rear = ((2 * 88 + r2) * 88 + c2);
     (void)idx2_rear;
-    assert(fabsf(feat[idx2_rear]) < 1e-6);
+    CHECK(fabsf(feat[idx2_rear]) < 1e-6);
 
     printf("PASS test_pre_sensors (occ=%f, cam=%f, spd=%f, smooth=%f)\n",
            feat[idx0], feat[idx2], feat[idx3], feat[idx5]);
@@ -247,9 +250,9 @@ static void test_cnn_native_inference(void) {
     memset(&model, 0, sizeof(model));
     int rc = bev_cnn_load(&model, found_path);
     (void)rc;
-    assert(rc == 0);
-    assert(model.loaded == 1);
-    assert(model.n_layers == 4);
+    CHECK(rc == 0);
+    CHECK(model.loaded == 1);
+    CHECK(model.n_layers == 4);
 
     BevPreConfig cfg;
     bev_pre_config_default(&cfg);
@@ -301,18 +304,17 @@ static void test_cnn_native_inference(void) {
     const int n_runs = 5;
     for (int run = 0; run < n_runs; ++run) {
         rc = bev_cnn_forward(&model, feat, out_feat);
-        assert(rc == 0);
+        CHECK(rc == 0);
     }
 
     clock_gettime(CLOCK_MONOTONIC, &ts_end);
     double elapsed_ms = ((double)(ts_end.tv_sec - ts_start.tv_sec) * 1000.0 +
                         (double)(ts_end.tv_nsec - ts_start.tv_nsec) / 1000000.0) / n_runs;
 
-    /* The assert below is compiled out in Release (NDEBUG), so this gate only
-     * fires in assert-enabled builds. There, -O0 and sanitizers inflate the
-     * number 3-10x; keep a loose ceiling. gcov coverage (--coverage -O0)
-     * inflates the OpenMP CNN loop ~60x (CI >1.5 s/run), so gating there would
-     * only turn the instrumented nightly red — report it instead. */
+    /* ⑪: 功能断言已改 CHECK 在 Release 真生效；延迟是墙钟性能门，
+     * 多线并行构建时负载可达 20+，硬门禁只会假红。故默认只报告，
+     * BEV_LATENCY_GATE=1 时才硬判（专用性能机/CI perf job 用）。
+     * gcov coverage 下同样只报告。 */
 #if defined(FLOWENGINE_COVERAGE)
     printf("INFO bev_cnn_forward latency (avg of %d): %.3f ms "
            "(coverage build, wall-clock gate disabled)\n", n_runs, elapsed_ms);
@@ -328,16 +330,18 @@ static void test_cnn_native_inference(void) {
     max_latency_ms = 1000.0;
 #endif
 #endif
-    printf("INFO bev_cnn_forward latency (avg of %d): %.3f ms (gate limit < %.1f ms)\n",
-           n_runs, elapsed_ms, max_latency_ms);
+    const char* gate_env = getenv("BEV_LATENCY_GATE");
+    int gate_on = gate_env && gate_env[0] == '1';
+    printf("INFO bev_cnn_forward latency (avg of %d): %.3f ms (gate limit < %.1f ms, gate %s)\n",
+           n_runs, elapsed_ms, max_latency_ms, gate_on ? "ON" : "report-only");
     fflush(stdout);
-    assert(elapsed_ms < max_latency_ms);
+    if (gate_on) CHECK(elapsed_ms < max_latency_ms);
 #endif
 
     BevPostDet dets[BEV_POST_MAX_DET];
     int n_dets = bev_cnn_decode(&model, out_feat, &cfg, 0.0, 0.0, dets, BEV_POST_MAX_DET);
     printf("INFO decoded detections: %d targets\n", n_dets);
-    assert(n_dets >= 2);
+    CHECK(n_dets >= 2);
 
     /* 验证检测坐标精度与 20m/35m/12m 目标的对齐度 */
     int hit_target1 = 0, hit_target2 = 0;
@@ -352,7 +356,7 @@ static void test_cnn_native_inference(void) {
             hit_target2 = 1;
         }
     }
-    assert(hit_target1 && hit_target2);
+    CHECK(hit_target1 && hit_target2);
     (void)hit_target1;
     (void)hit_target2;
 
@@ -370,6 +374,7 @@ int main(void) {
     test_post_mapping();
     test_post_lane_oneway();
     test_post_truncate();
+    if (g_fail) { printf("%d CHECK(s) FAILED test_bev_pre_post\n", g_fail); return 1; }
     printf("ALL PASS test_bev_pre_post\n");
     return 0;
 }

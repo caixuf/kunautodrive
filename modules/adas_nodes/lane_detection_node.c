@@ -29,6 +29,7 @@
 
 #include "node_plugin.h"
 #include "clock_service.h"
+#include "perception_contract.h"  /* ⑪ 出口失败语义契约 */
 #include "transport.h"
 #include "discovery.h"
 #include "logger.h"
@@ -76,6 +77,12 @@ static struct {
     double ego_y;
     double ego_heading;
     volatile int has_ego_x;
+    /* ⑪ 出口契约：输入到达 / 最近成功发帧 / 启动时刻 / 停发计数 */
+    uint64_t last_road_geometry_us;
+    uint64_t last_ego_us;
+    uint64_t last_publish_us;
+    uint64_t started_us;
+    uint32_t stale_drop_count;
 } g;
 
 /* ── Smoothstep road center (matches road_geometry.h) ───── */
@@ -103,6 +110,9 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
         g.ego_y = j->valuedouble;
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "heading")) && cJSON_IsNumber(j))
         g.ego_heading = j->valuedouble;
+    else if ((j = cJSON_GetObjectItemCaseSensitive(root, "hdg")) && cJSON_IsNumber(j))
+        g.ego_heading = j->valuedouble;
+    if (g.has_ego_x) g.last_ego_us = clock_now_us();
     cJSON_Delete(root);
 }
 
@@ -124,6 +134,7 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "lane_count")) && cJSON_IsNumber(j))
         g.lane_count = (int)j->valuedouble;
     g.has_road_geometry = 1;
+    g.last_road_geometry_us = clock_now_us();
     cJSON_Delete(root);
 }
 
@@ -193,10 +204,21 @@ static int lane_detection_execute(TaskBase* task) {
         usleep((unsigned long)period_us);
         if (task->should_stop) break;
 
-        if (!g.has_road_geometry) {
-            /* No road data yet — skip this frame */
-            g.frame_id++;
-            continue;
+        /* ⑪ 新鲜度门：road/geometry 是静态输入（2.5s 重发，容忍 5s），
+         * ego 是动态输入（500ms）。任一陈旧停发，不拿旧几何+旧 ego
+         * 配新时间戳复读。 */
+        {
+            uint64_t now_us = clock_now_us();
+            if (!perception_input_fresh(g.last_road_geometry_us, now_us,
+                                        PERCEPTION_STATIC_INPUT_MAX_AGE_US) ||
+                !perception_input_fresh(g.last_ego_us, now_us,
+                                        PERCEPTION_INPUT_MAX_AGE_US)) {
+                if (++g.stale_drop_count % 50 == 1)
+                    LOG_WARN("lane_detection",
+                             "road/geometry or vehicle/state stale (drops=%u) — not publishing",
+                             g.stale_drop_count);
+                continue;
+            }
         }
 
         /* Number of boundaries = lane_count + 1 */
@@ -206,7 +228,7 @@ static int lane_detection_execute(TaskBase* task) {
 
         cJSON* root = cJSON_CreateObject();
         cJSON_AddNumberToObject(root, "frame_id", (double)g.frame_id);
-        cJSON_AddNumberToObject(root, "timestamp_us", (double)clock_now_us());
+        cJSON_AddNumberToObject(root, "timestamp_us", (double)g.last_ego_us);  /* 输入采样时刻 */
 
         /* 自车位姿：pts 与 coeffs 的共同参照。诊断面板据此把边界描回世界系，
          * 并判断沙箱模型是否在有效域内（该模型假设道路沿世界 x 展开）。 */
@@ -275,6 +297,7 @@ static int lane_detection_execute(TaskBase* task) {
         if (json_str) {
             transport_publish(g.transport, "perception/lanes",
                               (const uint8_t*)json_str, (uint32_t)strlen(json_str) + 1);
+            g.last_publish_us = clock_now_us();
             free(json_str);
         }
         cJSON_Delete(root);
@@ -310,6 +333,7 @@ static int lane_detection_init(MessageBus* bus, Transport* transport,
     g.discovery = discovery;
     g.scheduler = scheduler;
     g.frequency_hz = 10.0;
+    g.started_us = clock_now_us();
 
     /* Defaults (will be overwritten by road/geometry incoming data) */
     g.lane_width = 3.5;
@@ -382,7 +406,9 @@ static void lane_detection_cleanup(void) {
 }
 
 static int lane_detection_health(void) {
-    return g.has_road_geometry ? 0 : 1;  /* degraded if no geometry data */
+    /* ⑪ health 改真且约定统一 -1：最近成功发帧距今。 */
+    return perception_health_from_last_publish(g.last_publish_us,
+                                               g.started_us, clock_now_us());
 }
 
 static NodePlugin s_plugin = {

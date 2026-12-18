@@ -60,6 +60,7 @@
 #include "discovery.h"
 #include "logger.h"
 #include "clock_service.h"
+#include "perception_contract.h"  /* ⑪ 出口失败语义契约 */
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -124,6 +125,12 @@ static struct {
     uint64_t clusters_total;
     uint32_t frame_id;
     time_t   last_frame_time;
+    /* ⑪ 出口契约 */
+    uint64_t last_frame_arrival_us;
+    uint64_t last_publish_us;
+    uint64_t started_us;
+    uint32_t bad_frame_count;
+    uint32_t stale_drop_count;
 
     /* 托管模式：嵌入 TaskBase，由 node_start_managed 派生线程跑 stereo_execute。
      * 取代原先自管的 pthread thread / running / should_stop 三件套。 */
@@ -218,13 +225,20 @@ static void on_stereo(const Message* msg, void* user_data) {
         LOG_WARN("stereo_vision", "StereoFrame deserialize failed (size=%u)", msg->data_size);
         return;
     }
-    if (frame.depth_count == 0) return;  /* 空帧 */
+    if (frame.depth_count == 0) {  /* 坏帧：生产者无深度数据，停发+计数，不发空帧 */
+        if (++g.bad_frame_count % 50 == 1)
+            LOG_WARN("stereo_vision", "empty StereoFrame depth_count=0 (bad=%u) — dropping",
+                     g.bad_frame_count);
+        return;
+    }
 
     pthread_mutex_lock(&g.lock);
     g.last_frame = frame;
     g.has_frame = 1;
     g.frames_received++;
     g.last_frame_time = time(NULL);
+    g.started_us = clock_now_us();
+    g.last_frame_arrival_us = clock_now_us();
     pthread_mutex_unlock(&g.lock);
 }
 
@@ -297,12 +311,22 @@ static int stereo_execute(TaskBase* task) {
             continue;
         }
         frame = g.last_frame;
+        uint64_t frame_arrival_us = g.last_frame_arrival_us;
         g.has_frame = 0;  /* 消费掉，避免重复处理同一帧 */
         pthread_mutex_unlock(&g.lock);
 
-        /* 1. 深度反投影 → 点云 */
+        /* ⑪ 新鲜度门：排队过久的深度帧停发。 */
+        if (!perception_input_fresh(frame_arrival_us, clock_now_us(),
+                                    PERCEPTION_INPUT_MAX_AGE_US)) {
+            if (++g.stale_drop_count % 50 == 1)
+                LOG_WARN("stereo_vision", "stereo frame stale (drops=%u) — dropping",
+                         g.stale_drop_count);
+            continue;
+        }
+
+        /* 1. 深度反投影 → 点云。点太少（含 0）是处理成功后的确证空结果，
+         * 按契约发空帧清跟踪，不再不发帧让下游持旧。 */
         int n = depth_to_points(&frame, g.point_buf, g.point_buf_cap);
-        if (n < g.dbscan_min_pts) continue;  /* 点太少，跳过 */
 
         /* 2. DBSCAN 聚类 */
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
@@ -311,8 +335,10 @@ static int stereo_execute(TaskBase* task) {
         /* 3. ClusterBounds → ObstacleList（最多 8 个，按点数排序取前 8） */
         ObstacleList obs_list;
         memset(&obs_list, 0, sizeof(obs_list));
-        obs_list.frame_id     = g.frame_id++;
-        obs_list.timestamp_us = clock_now_us();
+        obs_list.frame_id     = g.frame_id;
+        /* ⑪ 透传输入采样时刻，不用处理时刻冒充。 */
+        obs_list.timestamp_us = perception_timestamp_or_arrival(
+            frame.timestamp_us, frame_arrival_us);
 
         int cnt = 0;
         for (int i = 0; i < n_clusters && cnt < 8; i++) {
@@ -322,7 +348,7 @@ static int stereo_execute(TaskBase* task) {
             if ((double)cb->point_count < g.min_cluster_size) continue;
 
             Obstacle* o = &obs_list.obstacles[cnt];
-            o->id         = (uint32_t)i;
+            o->id         = (uint32_t)(g.frame_id * 100u + (uint32_t)i);
             o->x          = cb->cx;        /* 聚类中心 X（前向距离） */
             o->y          = cb->cy;        /* 聚类中心 Y（横向距离） */
             o->vx         = 0.0f;          /* 单帧无速度 */
@@ -342,13 +368,15 @@ static int stereo_execute(TaskBase* task) {
         obs_list.count = (uint32_t)cnt;
         g.obstacles_published += (uint64_t)cnt;
 
-        /* 4. 序列化 + 发布到 output_topic（默认 perception/obstacles） */
-        if (cnt > 0) {
-            uint8_t buf[sizeof(ObstacleList)];  /* D2-07 M3: ObstacleList 序列化 16+128*35 wire (加 obs_lane_match_hint); sizeof 5144B 含 alignment padding 一定够用 */
+        /* 4. 序列化 + 发布。cnt==0 也发：确证空帧清跟踪（⑪ 契约）。 */
+        {
+            uint8_t buf[sizeof(ObstacleList)];
             size_t len = 0;
             if (ObstacleList_serialize(&obs_list, buf, &len) == 0 && len > 0) {
                 transport_publish(g.transport, g.output_topic,
                                   buf, (uint32_t)len);
+                g.last_publish_us = clock_now_us();
+                g.frame_id++;
             }
         }
 
@@ -532,10 +560,9 @@ static void stereo_vision_cleanup(void) {
 
 static int stereo_vision_health(void) {
     if (!g.enabled) return 0;
-    time_t now = time(NULL);
-    /* 60 秒未收到任何帧视为异常（双目相机掉线） */
-    if (g.frames_received == 0 && (now - g.last_frame_time) > 60) return -1;
-    return 0;
+    /* ⑪ health 改真：最近成功发帧距今，首帧后断流同样 -1。 */
+    return perception_health_from_last_publish(g.last_publish_us,
+                                               g.started_us, clock_now_us());
 }
 
 static NodePlugin s_plugin = {

@@ -16,11 +16,23 @@ _Static_assert(PERCEPTION_MAX_CLOUD_POINTS ==
                     sizeof(((LidarPointCloud*)0)->points[0])),
                "PERCEPTION_MAX_CLOUD_POINTS 与 LidarPointCloud.points[] 容量不一致");
 
-uint32_t perception_points_from_cloud(const LidarPointCloud* cloud,
-                                      Point3D* out, uint32_t max_out,
-                                      double max_range_m, double min_range_m) {
-    if (!cloud || !out || max_out == 0) return 0;
-    if (cloud->count > PERCEPTION_MAX_CLOUD_POINTS) return 0;  /* 契约违反 */
+uint32_t perception_points_from_cloud_ex(const LidarPointCloud* cloud,
+                                         Point3D* out, uint32_t max_out,
+                                         double max_range_m, double min_range_m,
+                                         PerceptionCloudStats* stats) {
+    if (stats) {
+        stats->contract_violation = 0;
+        stats->dropped_nonfinite = 0;
+        stats->dropped_range = 0;
+    }
+    if (!cloud || !out || max_out == 0) {
+        if (stats) stats->contract_violation = 1;
+        return 0;
+    }
+    if (cloud->count > PERCEPTION_MAX_CLOUD_POINTS) {
+        if (stats) stats->contract_violation = 1;  /* 契约违反：坏帧 */
+        return 0;
+    }
     if (max_range_m <= 0.0) max_range_m = 200.0;
     if (min_range_m < 0.0)  min_range_m = 0.0;
     const double max_range_sq = max_range_m * max_range_m;
@@ -29,10 +41,17 @@ uint32_t perception_points_from_cloud(const LidarPointCloud* cloud,
     uint32_t n = 0;
     for (uint32_t i = 0; i < cloud->count && n < max_out; i++) {
         const LidarPoint* p = &cloud->points[i];
-        if (!isfinite(p->x) || !isfinite(p->y) || !isfinite(p->z)) continue;
+        if (!isfinite(p->x) || !isfinite(p->y) || !isfinite(p->z) ||
+            !isfinite(p->intensity)) {
+            if (stats) stats->dropped_nonfinite++;
+            continue;
+        }
         const double r_sq = (double)p->x * p->x + (double)p->y * p->y +
                             (double)p->z * p->z;
-        if (r_sq > max_range_sq || r_sq < min_range_sq) continue;
+        if (r_sq > max_range_sq || r_sq < min_range_sq) {
+            if (stats) stats->dropped_range++;
+            continue;
+        }
         out[n].x         = p->x;
         out[n].y         = p->y;
         out[n].z         = p->z;
@@ -40,6 +59,13 @@ uint32_t perception_points_from_cloud(const LidarPointCloud* cloud,
         n++;
     }
     return n;
+}
+
+uint32_t perception_points_from_cloud(const LidarPointCloud* cloud,
+                                      Point3D* out, uint32_t max_out,
+                                      double max_range_m, double min_range_m) {
+    return perception_points_from_cloud_ex(cloud, out, max_out,
+                                           max_range_m, min_range_m, NULL);
 }
 
 /* ── 碎片合并（2026-09-22）────────────────────────────────────────
@@ -137,9 +163,13 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
                                           int n_clusters,
                                           const PerceptionFramePose* pose,
                                           ObstacleList* out) {
-    if (!clusters || !pose || !out) return 0;
+    if (!pose || !out) return 0;
+    if (!clusters && n_clusters > 0) return 0;  /* 无聚类（确证空帧）仍须 memset+打戳 */
     memset(out, 0, sizeof(*out));
     out->frame_id = pose->frame_id;
+    /* 时间戳回填：memset 后必须从 pose 带回输入采样时刻，否则 sensor 模式
+     * timestamp_us 恒 0，下游无法算 age（⑪ 第一刀实锤修复）。 */
+    out->timestamp_us = pose->timestamp_us;
 
     const int    lc = (pose->lane_count > 0) ? pose->lane_count : 2;
     const double lw = (pose->lane_width > 0.0) ? pose->lane_width : 3.5;

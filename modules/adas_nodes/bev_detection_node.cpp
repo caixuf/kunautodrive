@@ -47,6 +47,7 @@
 #include "bev_cnn_native.h"
 #include "bev_pre.h"
 #include "bev_post.h"
+#include "perception_contract.h"  /* ⑪ 出口失败语义契约 */
 #include "serializer.h"
 #undef LOG_TRACE
 #undef LOG_DEBUG
@@ -89,6 +90,9 @@ struct BevDetectionContext {
     LidarPointCloud cloud{};
     BevSensorPoint  sensor_pts[2048]{};
     uint32_t        cloud_seq{0};
+    uint32_t        last_cloud_seq{0};     /* 已消费点云序号（防旧云复读） */
+    uint64_t        cloud_arrival_us{0};   /* sensor_mutex 保护 */
+    uint64_t        cloud_timestamp_us{0}; /* sensor_mutex 保护 */
     LidarFrame      lidar_frame{};
     int             has_lidar_frame{0};
     LidarFrame      camera_frame{};
@@ -100,6 +104,13 @@ struct BevDetectionContext {
     /* ego（来自 vehicle/state：x/y/z/hdg/spd） */
     double  ego_x{0}, ego_y{0}, ego_z{0}, ego_heading{0}, ego_speed{0};
     volatile int has_ego{0};
+    uint64_t last_ego_us{0};
+    /* ⑪ 出口契约：最近成功发帧 / 启动时刻 / 停发计数 */
+    uint64_t last_publish_us{0};
+    uint64_t started_us{0};
+    uint32_t stale_drop_count{0};
+    uint32_t producer_fail_count{0};
+    uint32_t passthrough_count{0};
 
     /* 阱物真值（来自 vehicle/state：oxN/oyN/ozN/ovN/ovyN/otN/olN/owN/ohN/ohdgN） */
     BevPreObs obs[128]{};
@@ -229,6 +240,7 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     }
     g.n_obs = no;
     g.has_ego = 1;
+    g.last_ego_us = clock_now_us();
     cJSON_Delete(root);
 }
 
@@ -279,6 +291,8 @@ static void on_lidar_points(const Message* msg, void* user_data) {
     pthread_mutex_lock(&g.sensor_mutex);
     if (LidarPointCloud_deserialize(&g.cloud, data, msg->data_size) == 0) {
         g.cloud_seq++;
+        g.cloud_arrival_us = clock_now_us();
+        g.cloud_timestamp_us = g.cloud.timestamp_us;
     }
     pthread_mutex_unlock(&g.sensor_mutex);
 }
@@ -357,7 +371,7 @@ static void decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
         for (int c = 0; c < W && n < BEV_POST_MAX_DET; c++) {
             float v = hm[r * W + c];
             /* 局部极大 + 阈值：高于 4-邻域且 >0.5 */
-            if (v < 0.5f) continue;
+            if (!(v >= 0.5f)) continue;  /* NaN 峰值不得穿透（NaN 比较全假） */
             if (r > 0 && hm[(r - 1) * W + c] > v) continue;
             if (r < H - 1 && hm[(r + 1) * W + c] > v) continue;
             if (c > 0 && hm[r * W + c - 1] > v) continue;
@@ -397,7 +411,7 @@ static void decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
                 d->width = 2.0f; d->length = 4.6f;
                 d->z = 0.0f; d->height = 1.5f; d->heading = 0.0f;
             }
-            d->confidence = v;
+            d->confidence = v > 1.0f ? 1.0f : v;  /* 置信度钳制 [0,1] */
             d->world_y = (float)(g.ego_y + xb * sh + yb * ch);
             n++;
         }
@@ -456,21 +470,61 @@ protected:
                 pthread_mutex_unlock(&g.model_mutex);
             }
 
-            if (!g.has_ego && !g.has_lidar_frame) continue;
+            /* ⑪ 新鲜度门：ego（vehicle/state）断流停发，不拿旧 ego/旧真值
+             * 复读；sensor 模式另要求点云有新帧且到达新鲜（见下）。 */
+            const uint64_t now_us = clock_now_us();
+            if (!perception_input_fresh(g.last_ego_us, now_us,
+                                        PERCEPTION_INPUT_MAX_AGE_US)) {
+                if (++g.stale_drop_count % 50 == 1) {
+                    LOG_WARN("bev_detection",
+                             "vehicle/state stale/never arrived (drops=%u) — not publishing",
+                             g.stale_drop_count);
+                }
+                continue;
+            }
+            uint64_t input_ts_us = g.last_ego_us;  /* GT 路径出口时间戳 */
 
             /* ── 1) 前处理：传感器/真值 → NCHW 特征图 ── */
             if (g.use_sensor_input) {
                 int n_pts = 0;
+                uint32_t cloud_seq_snap;
+                uint64_t cloud_arrival_snap, cloud_ts_snap;
                 pthread_mutex_lock(&g.sensor_mutex);
                 n_pts = (int)g.cloud.count;
-                if (n_pts > 2048) n_pts = 2048;
-                for (int i = 0; i < n_pts; ++i) {
-                    g.sensor_pts[i].x = g.cloud.points[i].x;
-                    g.sensor_pts[i].y = g.cloud.points[i].y;
-                    g.sensor_pts[i].z = g.cloud.points[i].z;
-                    g.sensor_pts[i].intensity = g.cloud.points[i].intensity;
+                cloud_seq_snap = g.cloud_seq;
+                cloud_arrival_snap = g.cloud_arrival_us;
+                cloud_ts_snap = g.cloud_timestamp_us;
+                if (n_pts >= 0 && n_pts <= 2048) {
+                    for (int i = 0; i < n_pts; ++i) {
+                        g.sensor_pts[i].x = g.cloud.points[i].x;
+                        g.sensor_pts[i].y = g.cloud.points[i].y;
+                        g.sensor_pts[i].z = g.cloud.points[i].z;
+                        g.sensor_pts[i].intensity = g.cloud.points[i].intensity;
+                    }
                 }
                 pthread_mutex_unlock(&g.sensor_mutex);
+                /* ⑪：无新点云不拿旧云重算复读；count 超契约是坏帧不静默截断。 */
+                if (cloud_seq_snap == g.last_cloud_seq ||
+                    !perception_input_fresh(cloud_arrival_snap, now_us,
+                                            PERCEPTION_INPUT_MAX_AGE_US)) {
+                    if (++g.stale_drop_count % 50 == 1) {
+                        LOG_WARN("bev_detection",
+                                 "sensor: no fresh lidar_points (drops=%u) — not publishing",
+                                 g.stale_drop_count);
+                    }
+                    continue;
+                }
+                g.last_cloud_seq = cloud_seq_snap;
+                if (n_pts < 0 || n_pts > 2048) {
+                    if (++g.producer_fail_count % 50 == 1) {
+                        LOG_WARN("bev_detection",
+                                 "sensor: cloud count=%d over contract — bad frame, not publishing",
+                                 n_pts);
+                    }
+                    continue;
+                }
+                input_ts_us = perception_timestamp_or_arrival(
+                    cloud_ts_snap, cloud_arrival_snap);
 
                 BevSensorInput sin{};
                 sin.points = g.sensor_pts;
@@ -494,13 +548,15 @@ protected:
                 pthread_mutex_lock(&g.model_mutex);
                 int has_cnn = g.cnn_model.loaded;
                 int has_onnx = g.onnx.loaded && (g.onnx.n_out >= 1);
+                int producer_ok = 1;
+                int passthrough = 0;
                 if (has_cnn) {
                     if (bev_cnn_forward(&g.cnn_model, g.feat, g.out_buf) == 0) {
                         g.n_dets = bev_cnn_decode(&g.cnn_model, g.out_buf, &g.precfg,
                                                   g.ego_heading, g.ego_y,
                                                   g.dets, BEV_POST_MAX_DET);
                     } else {
-                        g.n_dets = 0;
+                        producer_ok = 0;  /* 前向失败：停发，不发空帧假清 */
                     }
                 } else if (has_onnx) {
                     float* in_bufs[BEV_ONNX_MAX_IN]  = { g.feat };
@@ -516,28 +572,50 @@ protected:
                     if (n_out >= 1) {
                         decode_heatmap(&g.onnx, out_seq);
                     } else if (!g.use_sensor_input) {
-                        decode_passthrough();  /* 前向失败 → 安全回退真值基线 */
+                        decode_passthrough();  /* 非 sensor 前向失败 → 直通基线（打标） */
+                        passthrough = 1;
                     } else {
-                        g.n_dets = 0;
+                        producer_ok = 0;  /* sensor 前向失败：停发 */
                     }
                 } else if (!g.use_sensor_input) {
-                    decode_passthrough();
+                    decode_passthrough();  /* 无模型直通基线（打标，非检测结果） */
+                    passthrough = 1;
                 } else {
-                    g.n_dets = 0;
+                    producer_ok = 0;  /* sensor 无模型：停发，不发空帧/不直通 */
                 }
                 pthread_mutex_unlock(&g.model_mutex);
+
+                if (perception_decide_exit(1, 1, producer_ok) != PERCEPTION_PUBLISH) {
+                    if (++g.producer_fail_count % 50 == 1) {
+                        LOG_WARN("bev_detection",
+                                 "producer failed/no model (sensor=%d fails=%u) — not publishing",
+                                 g.use_sensor_input, g.producer_fail_count);
+                    }
+                    continue;
+                }
+                if (passthrough && ++g.passthrough_count % 100 == 1) {
+                    LOG_WARN("bev_detection",
+                             "passthrough baseline (truth direct, ids tagged 0x%08x, count=%u)",
+                             PERCEPTION_ID_NS_BEV_PASSTHROUGH, g.passthrough_count);
+                }
 
                 /* ── 3) 后处理：解码目标 → ObstacleList（复用 g.out_list 省栈）── */
                 memset(&g.out_list, 0, sizeof(g.out_list));
                 bev_post_to_obstacle_list(&g.out_list, g.dets, g.n_dets, g.frame_id,
                                           g.lane_count, g.lane_width, g.road_oneway);
-                g.out_list.timestamp_us = clock_now_realtime_us();
+                /* ⑪ 时基统一 clock_now_us + 输入采样时刻；直通 id 打标。 */
+                g.out_list.timestamp_us = input_ts_us;
+                if (passthrough) {
+                    for (uint32_t i = 0; i < g.out_list.count; i++)
+                        g.out_list.obstacles[i].id |= PERCEPTION_ID_NS_BEV_PASSTHROUGH;
+                }
 
                 /* 影子发布（独立 topic，不覆盖 perception/obstacles） */
                 static thread_local uint8_t tx_buf[sizeof(ObstacleList)];
                 size_t len = sizeof(tx_buf);
                 ObstacleList_serialize(&g.out_list, tx_buf, &len);
                 transport_publish(transport_, "bev/obstacles", tx_buf, (uint32_t)len);
+                g.last_publish_us = clock_now_us();
             }
 
 #if 0  /* 调试用：每 25 帧打一条链路摘要 */
@@ -596,6 +674,15 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.has_lidar_frame = 0;
     g.has_camera_frame = 0;
     g.cloud_seq = 0;
+    g.last_cloud_seq = 0;
+    g.cloud_arrival_us = 0;
+    g.cloud_timestamp_us = 0;
+    g.last_ego_us = 0;
+    g.last_publish_us = 0;
+    g.stale_drop_count = 0;
+    g.producer_fail_count = 0;
+    g.passthrough_count = 0;
+    g.started_us = clock_now_us();
     g.use_sensor_input = 0;
     g.n_obs = 0;
     g.lane_count = 2;
@@ -749,7 +836,12 @@ static void bev_detection_cleanup(void) {
     statem_cleanup(&g.sm);
 }
 
-static int bev_detection_health(void) { return 0; }
+static int bev_detection_health(void) {
+    if (!g.enable_shadow) return 0;
+    /* ⑪ health 改真：最近成功发帧距今；sensor 无模型/断流停发即 -1。 */
+    return perception_health_from_last_publish(g.last_publish_us,
+                                               g.started_us, clock_now_us());
+}
 
 /* ── 导出入口 ────────────────────────────────────────────────── */
 

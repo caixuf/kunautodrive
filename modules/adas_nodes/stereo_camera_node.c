@@ -101,6 +101,7 @@
 #include "discovery.h"
 #include "logger.h"
 #include "clock_service.h"
+#include "perception_contract.h"  /* ⑪ 出口失败语义契约 */
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -137,6 +138,8 @@ static struct {
 
     /* dry-run 提示只打一次，避免刷屏 */
     int    dry_run_warned;
+    uint64_t last_publish_us;  /* ⑪ health 改真 */
+    uint64_t started_us;
 
     /* 托管模式：嵌入 TaskBase，由 node_start_managed 派生线程跑 stereo_execute。
      * 取代原先自管的 pthread thread / running / should_stop 三件套。 */
@@ -323,6 +326,7 @@ static int stereo_execute(TaskBase* task) {
                                                release_loaned_frame, NULL);
             if (rc == 0) {
                 g.stereo_published++;
+                g.last_publish_us = clock_now_us();
             } else {
                 free(buf);
                 g.frames_failed++;
@@ -379,6 +383,7 @@ static int stereo_camera_init(MessageBus* bus, Transport* transport,
     g.fov_deg      = 65.0;    /* OAK-D 水平 FOV */
     g.jpeg_quality = 70;
     g.dry_run      = 0;
+    g.started_us   = clock_now_us();
     g.device_id[0] = '\0';    /* 默认空字符串，多 OAK-D 时用 device_id 指定序列号 */
 
     if (params_json) {
@@ -483,8 +488,13 @@ static int stereo_camera_health(void) {
      * 双目相机低频（10-30Hz 级），失败阈值比 IMU(1000) 小很多（10），
      * 低频相机连续失败更值得告警。 */
     if (!g.enabled) return 0;
+    /* ⑪ health 改真：dry_run 是模拟深度，降级可见 -1（StereoFrame 无
+     * source 字段，生产者 health 是当前唯一机器可读信号，见契约头）；
+     * 真实链路按最近成功发布距今判定。 */
+    if (g.dry_run) return -1;
     if (g.frames_failed > g.frames_captured && g.frames_failed > 10) return -1;
-    return 0;
+    return perception_health_from_last_publish(g.last_publish_us,
+                                               g.started_us, clock_now_us());
 }
 
 static NodePlugin s_plugin = {

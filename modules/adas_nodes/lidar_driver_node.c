@@ -58,6 +58,7 @@
 #include "discovery.h"
 #include "logger.h"
 #include "clock_service.h"
+#include "perception_contract.h"  /* ⑪ 出口失败语义契约 */
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -105,6 +106,9 @@ static struct {
     uint64_t clusters_total;       /* 累计聚类数 */
     uint64_t obstacles_published;  /* 累计发布的障碍物数 */
     time_t   last_frame_time;      /* 最近一次成功读帧的时间（health 用） */
+    uint64_t last_publish_us;      /* ⑪ 最近成功发帧（health 改真） */
+    uint64_t started_us;
+    uint32_t bad_point_count;      /* 非有限点丢弃计数 */
 
     /* 托管模式：嵌入 TaskBase，由 node_start_managed 派生线程跑 lidar_execute。
      * 取代原先自管的 pthread thread / running / should_stop 三件套。 */
@@ -224,6 +228,11 @@ static int read_lidar_frame(Point3D* points, int max_points, int frame_budget_ms
         float x = 0.0f, y = 0.0f, z = 0.0f, intensity = 0.0f;
         int matched = sscanf(line, "%f,%f,%f,%f", &x, &y, &z, &intensity);
         if (matched < 3) continue;  /* 不可解析的行，跳过 */
+        /* ⑪ NaN/Inf 点不得直通 DBSCAN（nan 行比较全假会绕过量程/地面过滤） */
+        if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(intensity)) {
+            g.bad_point_count++;
+            continue;
+        }
 
         /* 距离过滤 */
         float d2 = x * x + y * y;
@@ -277,7 +286,7 @@ static int lidar_execute(TaskBase* task) {
         /* c. ClusterBounds → ObstacleList（最多 8 个） */
         ObstacleList obs_list;
         memset(&obs_list, 0, sizeof(obs_list));
-        obs_list.frame_id     = g.frame_id++;
+        obs_list.frame_id     = g.frame_id;
         obs_list.timestamp_us = clock_now_us();
 
         int cnt = 0;
@@ -285,7 +294,9 @@ static int lidar_execute(TaskBase* task) {
             const ClusterBounds* cb = dbscan_get_cluster(&g.dbscan, i);
             if (!cb) continue;
             Obstacle* o = &obs_list.obstacles[cnt];
-            o->id         = (uint32_t)i;          /* 簇索引作为 id */
+            /* ⑪ dry_run 假障碍物 id 打标，下游可识别非真实检测 */
+            o->id = (uint32_t)(g.frame_id * 100u + (uint32_t)i) |
+                    (g.dry_run ? PERCEPTION_ID_NS_LIDAR_DRY_RUN : 0u);
             o->x          = cb->cx;
             o->y          = cb->cy;
             o->vx         = 0.0f;                  /* 单帧无速度 */
@@ -308,6 +319,8 @@ static int lidar_execute(TaskBase* task) {
         if (ObstacleList_serialize(&obs_list, buf, &len) == 0 && len > 0) {
             transport_publish(g.transport, g.output_topic,
                               buf, (uint32_t)len);
+            g.last_publish_us = clock_now_us();
+            g.frame_id++;
         }
 
         /* 周期性日志（每 50 帧一次，避免刷屏） */
@@ -360,6 +373,7 @@ static int lidar_init(MessageBus* bus, Transport* transport,
     g.max_points       = 2000;
     g.max_range_m      = 60.0f;
     g.dry_run          = 0;
+    g.started_us       = clock_now_us();
     snprintf(g.output_topic, sizeof(g.output_topic), "perception/obstacles");
 
     /* cJSON 参数解析（替代手写 parse_*，CLAUDE.md 规范唯一合法入口） */
@@ -505,10 +519,11 @@ static void lidar_cleanup(void) {
 
 static int lidar_health(void) {
     if (!g.enabled) return 0;
-    /* 健康判定：若至今未读到任何帧且已超过 60 秒，视为异常 */
-    time_t now = time(NULL);
-    if (g.frames_read == 0 && (now - g.last_frame_time) > 60) return -1;
-    return 0;
+    /* ⑪ health 改真：dry_run 发的是假障碍物，降级可见直接 -1；
+     * 真实链路按最近成功发帧距今判定，断开后不再永远健康。 */
+    if (g.dry_run) return -1;
+    return perception_health_from_last_publish(g.last_publish_us,
+                                               g.started_us, clock_now_us());
 }
 
 static NodePlugin s_plugin = {

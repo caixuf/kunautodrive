@@ -31,6 +31,7 @@
 #include "imu_protocol.h"
 #include "dbscan_cluster.h"
 #include "perception_points.h"
+#include "perception_contract.h"
 #include "pwm_map.h"
 #include "sensor_model_weather.h"
 #include "slam_math.h"
@@ -724,6 +725,98 @@ static void test_perception_points_max_out(void) {
     Point3D pts[2];
     ASSERT_EQ(perception_points_from_cloud(&c, pts, 2, 60.0, 1.0), 2,
               "must not write past max_out");
+    PASS();
+}
+
+
+/* ⑪ 第一刀：出口失败语义契约（perception_contract.h + perception_points 统计） */
+static void test_perception_contract_exit_decision(void) {
+    TEST("perception_contract: 空帧=确证无障碍，失败/坏帧/断流=停发");
+    /* 故障注入四项的决策面：停点云/停 vehicle/state（陈旧）、超限坏帧、
+     * 删 BEV 模型（producer 失败）都必须停发；只有全好才发（含确证空帧）。 */
+    ASSERT_EQ(perception_decide_exit(1, 1, 1), PERCEPTION_PUBLISH,
+              "fresh+valid+producer ok publishes (incl. confirmed empty)");
+    ASSERT_EQ(perception_decide_exit(0, 1, 1), PERCEPTION_DROP_STALE_INPUT,
+              "stalled input must not republish old frame");
+    ASSERT_EQ(perception_decide_exit(1, 0, 1), PERCEPTION_DROP_BAD_FRAME,
+              "bad frame must not become empty frame");
+    ASSERT_EQ(perception_decide_exit(1, 1, 0), PERCEPTION_DROP_PRODUCER_FAIL,
+              "no model / forward fail must not publish empty/passthrough");
+    PASS();
+}
+
+static void test_perception_contract_freshness_health(void) {
+    TEST("perception_contract: 新鲜度门与 health 改真");
+    ASSERT_EQ(perception_input_fresh(0, 1000000, PERCEPTION_INPUT_MAX_AGE_US), 0,
+              "never arrived is stale");
+    ASSERT_EQ(perception_input_fresh(1000000, 1400000, PERCEPTION_INPUT_MAX_AGE_US), 1,
+              "400ms old is fresh");
+    ASSERT_EQ(perception_input_fresh(1000000, 1600000, PERCEPTION_INPUT_MAX_AGE_US), 0,
+              "600ms old is stale");
+    ASSERT_EQ(perception_input_fresh(2000000, 1000000, PERCEPTION_INPUT_MAX_AGE_US), 0,
+              "clock going backwards (sim reset) is stale, fail-closed");
+    /* health: 启动宽限内 0，超宽限未发 -1，发过后超 1s -1 */
+    ASSERT_EQ(perception_health_from_last_publish(0, 1000000, 2000000), 0,
+              "startup grace");
+    ASSERT_EQ(perception_health_from_last_publish(0, 1000000, 4000000), -1,
+              "never published past grace is unhealthy");
+    ASSERT_EQ(perception_health_from_last_publish(3000000, 1000000, 3500000), 0,
+              "recent publish healthy");
+    ASSERT_EQ(perception_health_from_last_publish(3000000, 1000000, 4500000), -1,
+              "publish stalled >1s unhealthy (not forever-healthy after first frame)");
+    ASSERT_EQ(perception_timestamp_or_arrival(123, 456), 123,
+              "input timestamp wins");
+    ASSERT_EQ(perception_timestamp_or_arrival(0, 456), 456,
+              "missing input timestamp falls back to arrival");
+    PASS();
+}
+
+static void test_perception_cloud_stats_bad_frame(void) {
+    TEST("perception_points_ex: 坏帧统计区分确证空场景");
+    LidarPointCloud c;
+    Point3D pts[8];
+    PerceptionCloudStats st;
+    /* 超限帧 = 契约违反 */
+    cloud_fill(&c, 2, 5.0f, 0.0f, 0.0f);
+    c.count = PERCEPTION_MAX_CLOUD_POINTS + 1u;
+    ASSERT_EQ(perception_points_from_cloud_ex(&c, pts, 8, 60.0, 1.0, &st), 0,
+              "over-capacity yields 0");
+    ASSERT_EQ(st.contract_violation, 1, "over-capacity is contract violation");
+    /* 全 NaN（含 intensity NaN）= 坏帧信号 */
+    cloud_fill(&c, 3, 5.0f, 0.0f, 0.0f);
+    c.points[0].x = NAN;
+    c.points[1].intensity = NAN;
+    c.points[2].y = INFINITY;
+    ASSERT_EQ(perception_points_from_cloud_ex(&c, pts, 8, 60.0, 1.0, &st), 0,
+              "all-nonfinite yields 0");
+    ASSERT_EQ(st.dropped_nonfinite, 3, "intensity NaN also dropped+counted");
+    ASSERT_EQ(st.dropped_range, 0, "no range drops here");
+    /* 全量程外 = 量程内确证无点（允许空帧），与坏帧可区分 */
+    cloud_fill(&c, 2, 100.0f, 0.0f, 0.0f);
+    ASSERT_EQ(perception_points_from_cloud_ex(&c, pts, 8, 60.0, 1.0, &st), 0,
+              "all out-of-range yields 0");
+    ASSERT_EQ(st.dropped_range, 2, "range drops counted");
+    ASSERT_EQ(st.contract_violation, 0, "out-of-range is not contract violation");
+    PASS();
+}
+
+static void test_perception_clusters_timestamp_backfill(void) {
+    TEST("clusters_to_obstacles: timestamp_us 回填（sensor 恒 0 修复）");
+    ObstacleList out;
+    PerceptionFramePose pose = {7, 0.0, 0.0, 4, 3.5, 0, 0.0, 1.8, 987654321ull};
+    ClusterBounds cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.cx = 10.0f; cb.cy = 0.0f; cb.width = 0.4f; cb.length = 2.0f;
+    cb.point_count = 12; cb.confidence = 0.8f; cb.cls = CLS_VEHICLE;
+    ASSERT_EQ(perception_clusters_to_obstacles(&cb, 1, &pose, &out), 1,
+              "one obstacle");
+    ASSERT_EQ(out.timestamp_us, 987654321ull,
+              "output timestamp must be input sample time, not 0");
+    /* 确证空帧（无聚类）同样打戳 */
+    ASSERT_EQ(perception_clusters_to_obstacles(NULL, 0, &pose, &out), 0,
+              "empty confirmed frame");
+    ASSERT_EQ(out.count, 0, "empty count");
+    ASSERT_EQ(out.timestamp_us, 987654321ull, "empty frame still timestamped");
     PASS();
 }
 
@@ -2708,6 +2801,10 @@ int main(void) {
     test_perception_points_range_filter();
     test_perception_points_capacity_contract();
     test_perception_points_max_out();
+    test_perception_contract_exit_decision();
+    test_perception_contract_freshness_health();
+    test_perception_cloud_stats_bad_frame();
+    test_perception_clusters_timestamp_backfill();
     test_perception_clusters_null_and_noise();
     test_perception_clusters_type_and_geometry();
     test_perception_lane_id_oneway_side_offset();
