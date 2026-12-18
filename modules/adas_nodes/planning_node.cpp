@@ -26,6 +26,7 @@
 #include "planning_speed_smooth.h"
 #include "planning_tl_stop.h"
 #include "road_speed_policy.h"
+#include "trajectory_validity.h"
 
 #include "coroutine_task.h"
 #undef LOG_TRACE
@@ -3750,19 +3751,26 @@ publish_trajectory:
 
             /* §8.5 可行性检查 */
             traj.valid = 1;  /* 默认有效 */
-            if (n_wp > 1) {
+            /* 有限性门在发布边界无条件执行（trajectory_validity.h）：
+             * 全部 float 字段任一非有限整条判 invalid，空轨迹同样
+             * invalid，control 走 park 兜底。旧门只挂 Frenet 路径
+             * （n_wp>1）且只查 5 个字段，掉头/泊车 n_wp=0 整门跳过，
+             * 含 NaN 的轨迹照样 valid=1。下面的 kappa/a_lat/v 范围
+             * 检查与机动相关（掉头/泊车倒车 v 为负），仍只在 Frenet
+             * 作用域。 */
+            {
+                int first_bad_pt = -1;
+                const int finite_n = n_pts < 64 ? n_pts : 64;
+                if (!flowengine::trajectory_points_finite(
+                        traj.points, finite_n, &first_bad_pt)) {
+                    traj.valid = 0;
+                    LOG_WARN("planning",
+                             "#%d non-finite/empty trajectory (n_pts=%d first_bad=%d n_wp=%d) — marking invalid",
+                             g.plan_count, n_pts, first_bad_pt, n_wp);
+                }
+            }
+            if (traj.valid && n_wp > 1) {
                 for (int i = 0; i < n_pts && i < 64; i++) {
-                    /* 有限性门：NaN 的大小比较全为 false，旧检查会把
-                     * NaN 轨迹标 valid=1 下发（假成功）。任一点非有限
-                     * 整条轨迹判 invalid，control 走 park 兜底。 */
-                    if (!std::isfinite((double)traj.points[i].x) ||
-                        !std::isfinite((double)traj.points[i].y) ||
-                        !std::isfinite((double)traj.points[i].v) ||
-                        !std::isfinite((double)traj.points[i].kappa) ||
-                        !std::isfinite((double)traj.points[i].heading)) {
-                        traj.valid = 0;
-                        break;
-                    }
                     /* kappa 超限检查 */
                     if (fabs((double)traj.points[i].kappa) > 0.25) {  /* ~14deg steer equivalent */
                         traj.valid = 0;
@@ -3785,7 +3793,7 @@ publish_trajectory:
             /* #4: 全零退化轨迹检测 — 所有点 x==0 && y==0 时视为未初始化 */
             if (traj.valid && n_pts > 1) {
                 int all_zero = 1;
-                for (int i = 0; i < n_pts; i++) {
+                for (int i = 0; i < n_pts && i < 64; i++) {
                     if (fabs((double)traj.points[i].x) > 0.001 ||
                         fabs((double)traj.points[i].y) > 0.001) {
                         all_zero = 0;
@@ -3854,12 +3862,13 @@ publish_trajectory:
             if (!traj.valid) {
                 LOG_WARN("planning", "#%d trajectory FAILED feasibility check — publishing invalid",
                          g.plan_count);
-                /* 定位哪条约束挂了：κ 超限 / a_lat 超限 / v 非法，打印首违点 */
+                /* 定位哪条约束挂了：非有限 / κ 超限 / a_lat 超限 / v 非法，打印首违点 */
                 for (int i = 0; i < n_pts && i < 64; i++) {
                     double k = fabs((double)traj.points[i].kappa);
                     double v = (double)traj.points[i].v;
                     double al = v * v * k;
-                    if (!std::isfinite(k) || !std::isfinite(v) ||
+                    if (!flowengine::trajectory_points_finite(
+                            &traj.points[i], 1) ||
                         k > 0.25 || al > 5.0 || v < -0.5 || v > flowengine::kVehicleMaxMps * 1.1) {
                         LOG_WARN("planning",
                                  "  feasibility first-violation: pt[%d] s=%.1f kappa=%.3f v=%.1f a_lat=%.2f (lim κ0.25 a5.0)",

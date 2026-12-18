@@ -13,16 +13,27 @@ namespace flowengine {
  * （出弯）至少 3s，才允许启发式归位。显式变道（route/lane_drop/
  * 转弯并线）不走本门。
  *
- * ahead_kappa 来自 polyline_max_kappa（已知系统性低估约 2 倍，
- * 登记待第二刀修分母）；0.01 的门在低估口径下约对应真实
- * kappa<0.02（R>50m），仍能挡住 R~20m 路口弯。NaN 曲率按
- * 不通过处理（fail-closed），不用比较全 false 蒙混过关。
+ * ahead_kappa 必须是严格口径（polyline_max_kappa_strict）：参考线
+ * 点数不足/含非有限点/无可评估段时返回 NaN，本门 fail-closed。
+ * 旧口径 polyline_max_kappa 把这些形态洗成 0.0（直道），策略层
+ * 的 NaN fail-closed 被生产者抵消。kappa 是曲率幅值，负值是
+ * 非法输入，同样按曲率不通过处理。
+ * 已知系统性低估约 2 倍（登记待第二刀修分母）；0.01 的门在低估
+ * 口径下约对应真实 kappa<0.02（R>50m），仍能挡住 R~20m 路口弯。
+ *
+ * inputs_fresh 是新鲜度契约：调用方只有在 road/ref_path 帧新鲜时
+ * 才置 true（turn-ahead 与 kappa 都源自 ref_path）。默认 false
+ * fail-closed——ref 断流时旧参考线冻结、kappa 恒为旧直道值，
+ * 旧口径门全开。陈旧时其余字段不可信，kStaleInput 优先于其它
+ * 阻断原因上报，方便归因计数区分「门挡住」与「没数据」。
  */
 struct MergeBackInput {
+    bool inputs_fresh{false};
     bool left_turn_ahead{false};
     bool right_turn_ahead{false};
     double ahead_kappa{0.0};
-    /* 距 turn-ahead 由 true 变 false 的秒数；从未转弯时给大值。 */
+    /* 距 turn-ahead 由 true 变 false 的秒数（sim 时钟域）；从未
+     * 转弯时给大值。调用方须锚时钟计算，不得按 tick 计数冒充秒。 */
     double sec_since_turn_end{1e9};
 };
 
@@ -31,14 +42,17 @@ enum class MergeBackBlock {
     kTurnAhead,
     kCurvature,
     kTurnEndCooldown,
+    kStaleInput,
 };
 
 inline constexpr double kMergeBackMaxKappa = 0.01;
 inline constexpr double kMergeBackTurnEndCooldownS = 3.0;
 
 inline MergeBackBlock merge_back_block(const MergeBackInput& in) {
+    if (!in.inputs_fresh) return MergeBackBlock::kStaleInput;
     if (in.left_turn_ahead || in.right_turn_ahead) return MergeBackBlock::kTurnAhead;
-    if (!(in.ahead_kappa < kMergeBackMaxKappa)) return MergeBackBlock::kCurvature;
+    if (!(in.ahead_kappa >= 0.0 && in.ahead_kappa < kMergeBackMaxKappa))
+        return MergeBackBlock::kCurvature;
     if (!(in.sec_since_turn_end >= kMergeBackTurnEndCooldownS))
         return MergeBackBlock::kTurnEndCooldown;
     return MergeBackBlock::kAllowed;

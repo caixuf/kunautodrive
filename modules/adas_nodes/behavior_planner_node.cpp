@@ -204,9 +204,18 @@ struct BehaviorContext {
                                         * 换路段/换车道模型才允许索引重基线，
                                         * 同路段内绝不因参考线投影跳变而跨多道 */
     int    lane_model_lane_count{-1};
-    int    upcoming_own_lanes{-1};      /* 前方缩减后的本向车道数（-1=无缩减） */
+    int    upcoming_own_lanes{-1};      /* 前方缩减后的本向车道数（-1=前视窗内确认无缩减，
+                                         * 0=缩减后无幸存车道；仅 topology 已知时可信） */
     double dist_to_lane_drop_m{-1.0};   /* 距前方车道缩减起点的距离 (m) */
     volatile int has_road_geometry{0};
+    /* 门输入新鲜度（monotonic 墙钟到达戳，不用 sim 时钟：flowsim
+     * 停发时 sim 时钟冻结，age 永不增长，判死失效——与 ⑪ 感知
+     * 心跳同一口径）。geometry 由 flowsim 每 30 cycle（0.5s 名义）
+     * 重发，ref_path 每 cycle 发；超龄后启发式外移/归位
+     * fail-closed，显式变道（route/转弯/lane_drop 并线）不受影响。 */
+    uint64_t geometry_last_wall_us{0};
+    bool geometry_has_topology{false};  /* 最近 geometry 帧 upcoming/dist 字段齐全 */
+    uint64_t ref_last_wall_us{0};
 
     /* 导航路线目标车道（navigation/path route_step lane_change）。
      * 由 behavior 拥有变道意图，planning 只跟随 Behavior 指令。 */
@@ -270,12 +279,17 @@ struct BehaviorContext {
     double cfg_cruise_speed{15.0};  /* 巡航速度基准（无道路限速时的回退；有限速时被该路限速盖过） */
     double posted_speed_mps{0.0};   /* flowsim 当前道路限速，0 = 还没收到 */
     int    speed_camera{0};         /* 当前道路有测速摄像头 */
-    double ahead_kappa{0.0};        /* 前方约 40m 最大曲率 */
-    /* 归位拓扑门状态：turn-ahead 上一帧值与出弯冷却剩余秒数。
-     * turn-ahead 在 fillet 内就释放（车头转过约 70°），释放后 3s
-     * 内禁启发式归位（merge_back_policy.h）。 */
+    double ahead_kappa{0.0};        /* 前方约 40m 最大曲率（宽容口径，速度帽用） */
+    double ahead_kappa_strict{0.0}; /* 同上严格口径（归位门用）：参考线不可信时 NaN */
+    /* 归位拓扑门状态：turn-ahead 上一帧值与出弯时刻（sim 时钟域，
+     * 与车辆运动同域；旧实现按 tick 递减 0.05 冒充秒，execute
+     * 周期漂移/sim 变速时 3s 不是 3s）。turn-ahead 在 fillet 内
+     * 就释放（车头转过约 70°），释放后 3s 内禁启发式归位
+     * （merge_back_policy.h）。turn-ahead 抖动再置位会重新起算
+     * 冷却，保守方向。 */
     bool prev_turn_ahead{false};
-    double turn_end_cooldown_s{0.0};
+    bool has_turn_end{false};
+    uint64_t turn_end_sim_us{0};
     /* 最近一次非空决策 reason（供 behavior/state 观测，区分归位
      * 变道与接缝 committed 翻转）；last_reason_seq 为其帧号。 */
     char last_reason[128]{};
@@ -285,6 +299,15 @@ struct BehaviorContext {
     bool dbg_right_turn_ahead{false};
     int dbg_merge_back_block{0};
     bool dbg_accel_drop_zone{false};
+    bool dbg_topology_known{false};
+    bool dbg_ref_fresh{false};
+    double dbg_turn_end_cooldown_s{0.0};
+    /* 门归因计数（累计帧数，behavior/state 发布 + 周期日志）：
+     * 区分「哪道门挡了多少帧」，场景转绿不能靠推断归因。 */
+    uint64_t cnt_merge_back_block[5]{};   /* 按 MergeBackBlock 枚举下标 */
+    uint64_t cnt_accel_drop_zone{0};
+    uint64_t cnt_topology_unknown{0};
+    uint64_t cnt_adj_outward_blocked{0};
     uint32_t follow_obs_id{0};
 
     /* 超车参数 */
@@ -711,10 +734,17 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     item = cJSON_GetObjectItemCaseSensitive(root, "speed_camera");
     if (cJSON_IsBool(item)) g.speed_camera = cJSON_IsTrue(item) ? 1 : 0;
     else if (cJSON_IsNumber(item)) g.speed_camera = item->valuedouble != 0.0 ? 1 : 0;
-    item = cJSON_GetObjectItem(root, "upcoming_own_lanes");
-    g.upcoming_own_lanes = (item && cJSON_IsNumber(item)) ? item->valueint : -1;
-    item = cJSON_GetObjectItem(root, "dist_to_lane_drop_m");
-    g.dist_to_lane_drop_m = (item && cJSON_IsNumber(item)) ? item->valuedouble : -1.0;
+    /* 拓扑字段缺失 != 确认无缩减：字段不齐时 geometry_has_topology
+     * 置 false，门按未知处理（fail-closed），不把缺失洗成 -1。 */
+    cJSON* j_upcoming = cJSON_GetObjectItem(root, "upcoming_own_lanes");
+    cJSON* j_drop_dist = cJSON_GetObjectItem(root, "dist_to_lane_drop_m");
+    g.geometry_has_topology =
+        cJSON_IsNumber(j_upcoming) && cJSON_IsNumber(j_drop_dist);
+    if (g.geometry_has_topology) {
+        g.upcoming_own_lanes = j_upcoming->valueint;
+        g.dist_to_lane_drop_m = j_drop_dist->valuedouble;
+    }
+    g.geometry_last_wall_us = clock_now_monotonic_wall_us();
     g.has_road_geometry = 1;
     cJSON_Delete(root);
 }
@@ -797,6 +827,8 @@ static void on_ref_path(const Message* msg, void* user_data) {
             g.ref_s[i] = accum_s;
         }
         g.ref_count = out_n;
+        /* points 数组在场才刷新新鲜度戳；字段缺失的帧不给旧参考线续命 */
+        g.ref_last_wall_us = clock_now_monotonic_wall_us();
         if (n > 0) {
             cJSON* last = cJSON_GetArrayItem(pts, n - 1);
             if (last) {
@@ -986,6 +1018,10 @@ protected:
             /* 参数热重载（三处之三）：漏了这步，注册了也改不动，只能重启。 */
             g.cfg_cruise_speed          = param_get_float("behavior.cruise_speed");
             g.ahead_kappa = flowengine::polyline_max_kappa(g.ref_x, g.ref_y, g.ref_count, 40.0);
+            /* 归位门用严格口径：参考线不可信时 NaN，门 fail-closed；
+             * 速度帽继续用宽容口径，不因 kappa 未知压停 */
+            g.ahead_kappa_strict = flowengine::polyline_max_kappa_strict(
+                g.ref_x, g.ref_y, g.ref_count, 40.0);
             if (g.posted_speed_mps > 0.5) {
                 /* 巡航跟当前这条路，不再用管线里的一个 target_speed 跑完全程。 */
                 g.cfg_cruise_speed = flowengine::command_cap_mps(
@@ -1045,7 +1081,7 @@ protected:
             g.state_timer += 0.05;
             if (g.cooldown > 0.0) g.cooldown -= 0.05;
             if (g.uturn_cooldown > 0.0) g.uturn_cooldown -= 0.05;
-            if (g.turn_end_cooldown_s > 0.0) g.turn_end_cooldown_s -= 0.05;
+            /* 出弯冷却锚 sim 时钟（turn_end_sim_us），不在此 tick 递减 */
             if (g.prev_lane_count > 0 && g.prev_lane_count <= 2 && g.prev_road_oneway != 0 &&
                 lc >= 4 && !road_oneway) {
                 /* 刚从单向出库/匝道汇入双向多车道主路：短暂稳定 1.0s 通过虚线汇入口，同时不耽误后续左转提前并线 */
@@ -1472,6 +1508,25 @@ protected:
                 }
             }
 
+            /* 门输入新鲜度（monotonic 墙钟）：geometry 名义 0.5s 重发、
+             * ref_path 名义 60Hz，阈值取 4 倍/60 倍周期容忍负载拉伸；
+             * 超龄即未知，启发式外移/归位 fail-closed。显式 lane_drop
+             * 并线仍用最后已知拓扑（生产者死亡时并线比不并安全），
+             * 不在此列。 */
+            const uint64_t now_wall_us = clock_now_monotonic_wall_us();
+            const bool geometry_fresh =
+                g.geometry_last_wall_us != 0 &&
+                g.geometry_last_wall_us <= now_wall_us &&
+                now_wall_us - g.geometry_last_wall_us <= 2000000ULL;
+            const bool topology_known = geometry_fresh &&
+                g.geometry_has_topology && g.upcoming_own_lanes >= -1;
+            const bool ref_fresh =
+                g.ref_last_wall_us != 0 &&
+                g.ref_last_wall_us <= now_wall_us &&
+                now_wall_us - g.ref_last_wall_us <= 1000000ULL;
+            g.dbg_topology_known = topology_known;
+            g.dbg_ref_fresh = ref_fresh;
+
             const int max_legal_after_drop = (g.upcoming_own_lanes > 0)
                 ? std::min(legal_last, legal_first + g.upcoming_own_lanes - 1)
                 : legal_last;
@@ -1515,32 +1570,66 @@ protected:
             accel_in.inner_lead_mps = left_lead_v;
             accel_in.carriageway_stop_ahead = carriageway_ahead_stop_light();
             accel_in.cooldown_active = g.cooldown > 0.0;
-            /* 缩减拓扑喂给 accel 策略：250m 禁区内禁 holding 外移 */
+            /* 缩减拓扑喂给 accel 策略：250m 禁区内禁 holding 外移；
+             * 拓扑未知（geometry 缺失/超龄）同样禁外移 */
+            accel_in.topology_known = topology_known;
             accel_in.upcoming_own_lanes = g.upcoming_own_lanes;
             accel_in.dist_to_lane_drop_m = g.dist_to_lane_drop_m;
             const flowengine::AccelLaneDecision accel =
                 flowengine::decide_accel_lane(accel_in);
-            /* 出弯边沿：turn-ahead true->false 起 3s 禁归位。检测在
-             * fillet 内提前释放，冷却覆盖剩余转弯+出弯稳定期。 */
+            /* 出弯边沿：turn-ahead true->false 起 3s（sim 时钟域）禁
+             * 归位。检测在 fillet 内提前释放，冷却覆盖剩余转弯+出弯
+             * 稳定期。 */
             {
                 const bool turn_ahead_now = left_turn_ahead || right_turn_ahead;
-                if (g.prev_turn_ahead && !turn_ahead_now)
-                    g.turn_end_cooldown_s =
-                        flowengine::kMergeBackTurnEndCooldownS;
+                if (g.prev_turn_ahead && !turn_ahead_now) {
+                    g.has_turn_end = true;
+                    g.turn_end_sim_us = clock_now_us();
+                }
                 g.prev_turn_ahead = turn_ahead_now;
             }
+            const double sec_since_turn_end = !g.has_turn_end
+                ? 1e9
+                : (clock_now_us() >= g.turn_end_sim_us
+                       ? (double)(clock_now_us() - g.turn_end_sim_us) / 1e6
+                       : 0.0);
             flowengine::MergeBackInput merge_back_in;
+            merge_back_in.inputs_fresh = ref_fresh;
             merge_back_in.left_turn_ahead = left_turn_ahead;
             merge_back_in.right_turn_ahead = right_turn_ahead;
-            merge_back_in.ahead_kappa = g.ahead_kappa;
-            merge_back_in.sec_since_turn_end =
-                flowengine::kMergeBackTurnEndCooldownS - g.turn_end_cooldown_s;
+            merge_back_in.ahead_kappa = g.ahead_kappa_strict;
+            merge_back_in.sec_since_turn_end = sec_since_turn_end;
             const flowengine::MergeBackBlock merge_back_block =
                 flowengine::merge_back_block(merge_back_in);
             g.dbg_left_turn_ahead = left_turn_ahead;
             g.dbg_right_turn_ahead = right_turn_ahead;
             g.dbg_merge_back_block = (int)merge_back_block;
             g.dbg_accel_drop_zone = accel.drop_zone;
+            g.dbg_turn_end_cooldown_s =
+                sec_since_turn_end >= flowengine::kMergeBackTurnEndCooldownS
+                    ? 0.0
+                    : flowengine::kMergeBackTurnEndCooldownS -
+                          sec_since_turn_end;
+            /* 门归因计数：每帧记账，场景验收看分布不靠推断 */
+            if ((int)merge_back_block >= 0 && (int)merge_back_block < 5)
+                g.cnt_merge_back_block[(int)merge_back_block]++;
+            if (accel.active && accel.drop_zone) g.cnt_accel_drop_zone++;
+            if (accel.active && accel.topology_unknown)
+                g.cnt_topology_unknown++;
+            if (g.seq > 0 && g.seq % 200 == 0) {
+                LOG_INFO("behavior",
+                         "[GATE] merge_back allowed=%llu turn=%llu kappa=%llu "
+                         "cooldown=%llu stale=%llu accel_drop_zone=%llu "
+                         "topology_unknown=%llu adj_outward_blocked=%llu",
+                         (unsigned long long)g.cnt_merge_back_block[0],
+                         (unsigned long long)g.cnt_merge_back_block[1],
+                         (unsigned long long)g.cnt_merge_back_block[2],
+                         (unsigned long long)g.cnt_merge_back_block[3],
+                         (unsigned long long)g.cnt_merge_back_block[4],
+                         (unsigned long long)g.cnt_accel_drop_zone,
+                         (unsigned long long)g.cnt_topology_unknown,
+                         (unsigned long long)g.cnt_adj_outward_blocked);
+            }
             const bool right_turn_merge_needed =
                 current_legal && right_turn_ahead && !route_holding &&
                 !route_needs_left && (current_idx < legal_last);
@@ -1554,6 +1643,37 @@ protected:
             } else if (right_ok) {
                 adj_idx = current_idx + 1;
                 adj_speed = right_lead_v;
+            }
+            /* 超车外移与 accel holding 同一拓扑禁区：旧口径 right_ok
+             * 防线只在 dist<=120m 生效，120-300m 窗口 adj 超车仍可
+             * 驶入已知将消失的车道；拓扑未知时同样禁启发式外移。
+             * 只钳 adj 竞选，不动 right_ok——显式右转并线/路线靠右
+             * 不受此门影响（路线例外与 lane_drop 防线一致）。 */
+            {
+                const int own_lanes_now = legal_last - legal_first + 1;
+                const int max_surviving_adj =
+                    (topology_known && g.upcoming_own_lanes >= 0)
+                        ? std::min(legal_last,
+                                   legal_first + g.upcoming_own_lanes - 1)
+                        : legal_last;
+                const bool drop_in_lookahead = topology_known &&
+                    g.upcoming_own_lanes >= 0 &&
+                    g.upcoming_own_lanes < own_lanes_now &&
+                    !(g.dist_to_lane_drop_m > 300.0);
+                const bool adj_outward_forbidden = current_legal &&
+                    !route_holding && !route_needs_right &&
+                    (!topology_known ||
+                     (drop_in_lookahead &&
+                      (current_idx + 1) > max_surviving_adj));
+                if (adj_idx == current_idx + 1 && adj_outward_forbidden) {
+                    g.cnt_adj_outward_blocked++;
+                    if (left_ok) {
+                        adj_idx = current_idx - 1;
+                        adj_speed = left_lead_v;
+                    } else {
+                        adj_idx = -1;
+                    }
+                }
             }
             /* 邻道不比本车道强就没必要变道：两侧都停着车时切过去只是
              * 换一条队尾，反而用一次饱和转向换 0 收益。要求目标道前车
@@ -2314,12 +2434,50 @@ protected:
                     cJSON_AddBoolToObject(root, "right_turn_ahead",
                                           g.dbg_right_turn_ahead);
                     cJSON_AddNumberToObject(root, "ahead_kappa", g.ahead_kappa);
+                    /* 严格 kappa 非有限时发 -1（JSON 无 NaN），
+                     * merge_back_block=2/4 区分曲率与陈旧 */
+                    cJSON_AddNumberToObject(
+                        root, "ahead_kappa_strict",
+                        std::isfinite(g.ahead_kappa_strict)
+                            ? g.ahead_kappa_strict : -1.0);
                     cJSON_AddNumberToObject(root, "turn_end_cooldown_s",
-                                            g.turn_end_cooldown_s);
+                                            g.dbg_turn_end_cooldown_s);
                     cJSON_AddNumberToObject(root, "merge_back_block",
                                             g.dbg_merge_back_block);
                     cJSON_AddBoolToObject(root, "accel_drop_zone",
                                           g.dbg_accel_drop_zone);
+                    /* 门字段 schema 版本：消费方按版本解析，
+                     * 不靠 last_reason 字符串匹配判读 */
+                    cJSON_AddNumberToObject(root, "gate_schema", 1);
+                    cJSON_AddBoolToObject(root, "topology_known",
+                                          g.dbg_topology_known);
+                    cJSON_AddBoolToObject(root, "ref_fresh",
+                                          g.dbg_ref_fresh);
+                    /* 门归因累计计数（帧） */
+                    cJSON_AddNumberToObject(
+                        root, "gate_merge_back_allowed",
+                        (double)g.cnt_merge_back_block[0]);
+                    cJSON_AddNumberToObject(
+                        root, "gate_merge_back_turn",
+                        (double)g.cnt_merge_back_block[1]);
+                    cJSON_AddNumberToObject(
+                        root, "gate_merge_back_kappa",
+                        (double)g.cnt_merge_back_block[2]);
+                    cJSON_AddNumberToObject(
+                        root, "gate_merge_back_cooldown",
+                        (double)g.cnt_merge_back_block[3]);
+                    cJSON_AddNumberToObject(
+                        root, "gate_merge_back_stale",
+                        (double)g.cnt_merge_back_block[4]);
+                    cJSON_AddNumberToObject(
+                        root, "gate_accel_drop_zone",
+                        (double)g.cnt_accel_drop_zone);
+                    cJSON_AddNumberToObject(
+                        root, "gate_topology_unknown",
+                        (double)g.cnt_topology_unknown);
+                    cJSON_AddNumberToObject(
+                        root, "gate_adj_outward_blocked",
+                        (double)g.cnt_adj_outward_blocked);
                     cJSON_AddNumberToObject(root, "route_lane_goal_road", g.route_lane_goal_road);
                     /* 横向目标/本车道中心用「参考线路面中心 + 车道偏移」算：
                      * 旧实现把 road_c 固定成 0，在 y≠0 的匝道/车库（如
@@ -2472,14 +2630,27 @@ static int behavior_init(MessageBus* bus, Transport* transport,
     g.route_lane_goal_road = -1;
     g.upcoming_own_lanes = -1;
     g.dist_to_lane_drop_m = -1.0;
+    g.geometry_last_wall_us = 0;
+    g.geometry_has_topology = false;
+    g.ref_last_wall_us = 0;
+    g.ahead_kappa = 0.0;
+    g.ahead_kappa_strict = 0.0;
     g.prev_turn_ahead = false;
-    g.turn_end_cooldown_s = 0.0;
+    g.has_turn_end = false;
+    g.turn_end_sim_us = 0;
     g.last_reason[0] = '\0';
     g.last_reason_seq = 0;
     g.dbg_left_turn_ahead = false;
     g.dbg_right_turn_ahead = false;
     g.dbg_merge_back_block = 0;
     g.dbg_accel_drop_zone = false;
+    g.dbg_topology_known = false;
+    g.dbg_ref_fresh = false;
+    g.dbg_turn_end_cooldown_s = 0.0;
+    for (int i = 0; i < 5; i++) g.cnt_merge_back_block[i] = 0;
+    g.cnt_accel_drop_zone = 0;
+    g.cnt_topology_unknown = 0;
+    g.cnt_adj_outward_blocked = 0;
 
     /* 初始化框架状态机 */
     statem_init(&g.sm, BEH_TRANSITIONS, BEH_ST_CRUISE, "behavior");

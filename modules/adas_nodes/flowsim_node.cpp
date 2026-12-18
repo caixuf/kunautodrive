@@ -51,6 +51,7 @@
 #include "flowsim/lane_frenet.h"          /* C-2: 共享车道中心横向偏移公式 */
 #include "flowsim/lane_match_helpers.h"
 #include "planning_coordinates.h"         /* 共享单双向判定与本向车道统计 */
+#include "accel_lane_policy.h"            /* 缩减禁区半径：upcoming 前视须覆盖 */
 #include "flowsim/sim_rng.h"              /* 方向五：自持 RNG（须在 Context 前） */
 
 #if defined(KUN_HAS_LANELET2) && KUN_HAS_LANELET2
@@ -92,9 +93,14 @@ namespace {
  * （2026-08-03 事故链）。改为 2000ms（120 帧 @60Hz），给传输层恢复窗口。 */
 #define CONTROL_STALE_TIMEOUT_US  2000000ULL
 
-/* road/geometry 周期性重发：150 cycle = 2.5s @ 60Hz。
- * 另：路段/车道数变化时会立即补发，避免 planning/behavior 在新 road 上继续用旧 lane_count。 */
-#define ROAD_GEOMETRY_REPUBLISH_CYCLES 150
+/* road/geometry 周期性重发：30 cycle = 0.5s @ 60Hz。
+ * 另：路段/车道数/upcoming 变化时会立即补发，避免 planning/behavior
+ * 在新 road 上继续用旧 lane_count。周期从 150 缩到 30 是 behavior
+ * 门新鲜度契约的前提（⑬ R2）：dist_to_lane_drop_m 连续变化但旧
+ * 周期下可陈旧 2.5s（15m/s 时 37m，250m 禁区实际缩到约 213m），
+ * 且 behavior 的 2s 超龄判死在 2.5s 重发周期下会正常误触发。
+ * 改此周期须同步 behavior_planner_node.cpp 的 geometry 新鲜度阈值。 */
+#define ROAD_GEOMETRY_REPUBLISH_CYCLES 30
 
 /* topic type IDs（与 sim_world_node.c 一致） */
 #define VEHICLE_STATE_TYPE_ID       0x1C0E5A7Eu
@@ -1425,6 +1431,11 @@ static RoadGeometrySnapshot infer_road_geometry_snapshot(void) {
                 const int cur_own = planning_coord::own_direction_lane_count(
                     snap.lane_count, snap.oneway != 0);
                 constexpr double kLookaheadM = 300.0;
+                /* 前视必须覆盖 accel 250m 缩减禁区，任一侧改值
+                 * 另一侧编译期报错，不靠注释维系（⑬ R2） */
+                static_assert(kLookaheadM >=
+                                  flowengine::kAccelLaneDropForbiddenM,
+                              "upcoming lookahead must cover accel drop zone");
                 for (int j = cur_idx + 1; j < g.route.count(); ++j) {
                     const flowsim::RouteSeg& seg = g.route.seg(j);
                     const double dist = seg.s_start - ego_rs;

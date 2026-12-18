@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace flowengine {
 
@@ -69,14 +70,40 @@ inline double command_cap_mps(double posted, bool overtaking, bool speed_camera,
     return cap;
 }
 
-/** 前方 horizon_m 内折线的最大 |kappa|。点不够或是直道时返回 0。 */
-inline double polyline_max_kappa(const double* xs, const double* ys, int n,
-                                 double horizon_m) {
+/**
+ * 前方 horizon_m 内折线的最大 |kappa|，两种口径共用一份实现：
+ *
+ * - polyline_max_kappa（宽容，速度上限用）：点不够/含非有限点时
+ *   按已有有限段的最大值（无则 0）返回。速度帽在参考线缺失时
+ *   回退到限速口径，不因 kappa 未知把车压停。
+ * - polyline_max_kappa_strict（严格，拓扑门用）：输入不可信时
+ *   返回 NaN，让调用方 fail-closed。不可信 = 空指针、点数 <3、
+ *   horizon 非有限/<=0、horizon 内任一点非有限、或 horizon 内
+ *   没有一段可评估（段长 >=0.5m 的三点组）。旧实现只有宽容
+ *   口径，归位门拿它当曲率证据：NaN 参考线被洗成 kappa=0
+ *   （直道）放行归位，策略层的 NaN fail-closed 形同虚设。
+ *
+ * 已知分母取两段和、kappa 系统性低估约 2 倍（登记待修，修时
+ * 须复核 merge_back_policy.h 的 0.01 门值）。
+ */
+inline double polyline_max_kappa_impl(const double* xs, const double* ys,
+                                      int n, double horizon_m, bool strict) {
     constexpr double kPi = 3.14159265358979323846;
-    if (!xs || !ys || n < 3 || horizon_m <= 0.0) return 0.0;
+    const double invalid = strict
+        ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+    if (!xs || !ys || n < 3 || !std::isfinite(horizon_m) || horizon_m <= 0.0)
+        return invalid;
     double acc = 0.0;
     double max_k = 0.0;
+    bool evaluated = false;
     for (int i = 1; i + 1 < n; ++i) {
+        if (!std::isfinite(xs[i - 1]) || !std::isfinite(ys[i - 1]) ||
+            !std::isfinite(xs[i]) || !std::isfinite(ys[i]) ||
+            !std::isfinite(xs[i + 1]) || !std::isfinite(ys[i + 1])) {
+            /* 非有限段无法证明在 horizon 之外，严格口径直接判不可信 */
+            if (strict) return invalid;
+            continue;
+        }
         const double ds0 = std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
         const double ds1 = std::hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i]);
         acc += ds0;
@@ -88,10 +115,22 @@ inline double polyline_max_kappa(const double* xs, const double* ys, int n,
         while (dh < -kPi) dh += 2.0 * kPi;
         const double ds = ds0 + ds1;
         if (ds < 0.5) continue;
+        evaluated = true;
         const double k = std::fabs(dh) / ds;
         if (k > max_k) max_k = k;
     }
+    if (strict && !evaluated) return invalid;
     return max_k;
+}
+
+inline double polyline_max_kappa(const double* xs, const double* ys, int n,
+                                 double horizon_m) {
+    return polyline_max_kappa_impl(xs, ys, n, horizon_m, false);
+}
+
+inline double polyline_max_kappa_strict(const double* xs, const double* ys,
+                                        int n, double horizon_m) {
+    return polyline_max_kappa_impl(xs, ys, n, horizon_m, true);
 }
 
 }  // namespace flowengine

@@ -1,5 +1,7 @@
 #include "accel_lane_policy.h"
 #include "merge_back_policy.h"
+#include "road_speed_policy.h"
+#include "trajectory_validity.h"
 
 #include <limits>
 
@@ -24,6 +26,10 @@ static flowengine::AccelLaneInput base_out() {
     in.cruise_mps = 100.0 / 3.6;
     in.speed_mps = in.cruise_mps * 0.5;
     in.inner_lane_empty = true;
+    /* 默认拓扑已知且确认无缩减；未知形态在专项用例里显式构造 */
+    in.topology_known = true;
+    in.upcoming_own_lanes = -1;
+    in.dist_to_lane_drop_m = -1.0;
     return in;
 }
 
@@ -136,11 +142,39 @@ static void test_lane_drop_forbidden_zone() {
     d = flowengine::decide_accel_lane(in);
     CHECK(!d.drop_zone && d.target_lane == 6, "no drop when upcoming >= own lanes");
 
-    /* 无缩减信息保持旧行为 */
+    /* 拓扑已知且确认无缩减（upcoming=-1）：正常外移 */
     in.upcoming_own_lanes = -1;
     in.dist_to_lane_drop_m = -1.0;
     d = flowengine::decide_accel_lane(in);
-    CHECK(!d.drop_zone && d.target_lane == 6, "unknown topology keeps legacy step");
+    CHECK(!d.drop_zone && !d.topology_unknown && d.target_lane == 6,
+          "confirmed no drop keeps outward step");
+
+    /* 拓扑未知（geometry 缺失/超龄）：holding 禁外移 fail-closed。
+     * 旧口径与确认无缩减同编码 -1 并放行，正是评审实锤的变体。 */
+    in.topology_known = false;
+    d = flowengine::decide_accel_lane(in);
+    CHECK(d.holding && d.topology_unknown && d.target_lane == 5,
+          "unknown topology blocks outward step");
+    /* 未知时即使 upcoming 残留旧缩减值也不置 drop_zone，靠
+     * topology_unknown 单独钳制，归因不混 */
+    in.upcoming_own_lanes = 2;
+    in.dist_to_lane_drop_m = 100.0;
+    d = flowengine::decide_accel_lane(in);
+    CHECK(!d.drop_zone && d.topology_unknown && d.target_lane == 5,
+          "stale topology values do not pose as drop zone");
+    in.topology_known = true;
+
+    /* upcoming=0：缩减后无幸存车道，任何外移都超出幸存集 */
+    in.current_idx = 5;
+    in.upcoming_own_lanes = 0;
+    in.dist_to_lane_drop_m = 280.0;
+    d = flowengine::decide_accel_lane(in);
+    CHECK(!d.drop_zone && d.target_lane == 5,
+          "upcoming=0 blocks outward step beyond surviving set");
+    in.dist_to_lane_drop_m = 100.0;
+    d = flowengine::decide_accel_lane(in);
+    CHECK(d.drop_zone && d.target_lane == 5,
+          "upcoming=0 inside 250m is drop zone");
 
     /* 距离 NaN 但已知缩减：fail-closed 按禁区 */
     in.upcoming_own_lanes = 2;
@@ -157,9 +191,32 @@ static void test_lane_drop_forbidden_zone() {
           "inward merge still allowed inside drop zone");
 }
 
+static void test_nonfinite_inputs() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    flowengine::AccelLaneInput in = base_out();
+    in.current_idx = 5;
+    /* NaN 速度旧口径落入 merge_inward 发起向内变道 */
+    in.speed_mps = nan;
+    auto d = flowengine::decide_accel_lane(in);
+    CHECK(!d.active && !d.holding && !d.merge_inward,
+          "NaN speed makes no decision");
+    in = base_out();
+    in.current_idx = 5;
+    in.cruise_mps = nan;
+    d = flowengine::decide_accel_lane(in);
+    CHECK(!d.active && !d.merge_inward, "NaN cruise makes no decision");
+    in.cruise_mps = std::numeric_limits<double>::infinity();
+    d = flowengine::decide_accel_lane(in);
+    CHECK(!d.active, "infinite cruise makes no decision");
+}
+
 static void test_merge_back_gate() {
     using flowengine::MergeBackBlock;
     flowengine::MergeBackInput in;
+    /* 默认 inputs_fresh=false fail-closed：没数据不许归位 */
+    CHECK(flowengine::merge_back_block(in) == MergeBackBlock::kStaleInput,
+          "stale inputs block merge back by default");
+    in.inputs_fresh = true;
     CHECK(flowengine::merge_back_allowed(in), "straight road allows merge back");
 
     in.right_turn_ahead = true;
@@ -180,7 +237,18 @@ static void test_merge_back_gate() {
     in.ahead_kappa = std::numeric_limits<double>::quiet_NaN();
     CHECK(flowengine::merge_back_block(in) == MergeBackBlock::kCurvature,
           "NaN kappa fails closed");
+    /* kappa 是幅值，负值是非法输入不是直道 */
+    in.ahead_kappa = -0.005;
+    CHECK(flowengine::merge_back_block(in) == MergeBackBlock::kCurvature,
+          "negative kappa fails closed");
     in.ahead_kappa = 0.005;
+    /* 陈旧优先于其它原因上报，归因区分没数据与门挡住 */
+    in.right_turn_ahead = true;
+    in.inputs_fresh = false;
+    CHECK(flowengine::merge_back_block(in) == MergeBackBlock::kStaleInput,
+          "stale input reported before turn ahead");
+    in.right_turn_ahead = false;
+    in.inputs_fresh = true;
 
     in.sec_since_turn_end = 2.9;
     CHECK(flowengine::merge_back_block(in) == MergeBackBlock::kTurnEndCooldown,
@@ -193,12 +261,94 @@ static void test_merge_back_gate() {
           "NaN turn-end age fails closed");
 }
 
+static void test_polyline_kappa_strict() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    /* 直道：严格口径给出真 0，不是不可信 */
+    const double sx[] = {0.0, 10.0, 20.0, 30.0};
+    const double sy[] = {0.0, 0.0, 0.0, 0.0};
+    CHECK(flowengine::polyline_max_kappa_strict(sx, sy, 4, 40.0) == 0.0,
+          "straight polyline strict kappa is true zero");
+    /* NaN 参考线：宽容口径洗成 0（速度帽旧行为），严格口径 NaN。
+     * 评审实锤形态：NaN 参考线 -> kappa=0 -> 归位放行。 */
+    const double nx[] = {0.0, 10.0, nan, 30.0};
+    CHECK(flowengine::polyline_max_kappa(nx, sy, 4, 40.0) == 0.0,
+          "lenient kappa keeps legacy zero on NaN polyline");
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(nx, sy, 4, 40.0)),
+          "strict kappa is NaN on NaN polyline");
+    /* 点数不足 / 无可评估段 / horizon 非法：严格口径一律 NaN */
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(sx, sy, 2, 40.0)),
+          "strict kappa NaN with too few points");
+    const double cx[] = {0.0, 0.1, 0.2};
+    const double cy[] = {0.0, 0.0, 0.0};
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(cx, cy, 3, 40.0)),
+          "strict kappa NaN with no evaluable segment");
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(sx, sy, 4, nan)),
+          "strict kappa NaN with NaN horizon");
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(nullptr, sy, 4, 40.0)),
+          "strict kappa NaN with null points");
+    /* 弯道：两口径一致且为正 */
+    const double bx[] = {0.0, 10.0, 20.0};
+    const double by[] = {0.0, 0.0, 10.0};
+    const double ks = flowengine::polyline_max_kappa_strict(bx, by, 3, 40.0);
+    CHECK(ks > 0.01 && ks == flowengine::polyline_max_kappa(bx, by, 3, 40.0),
+          "curved polyline strict and lenient kappa agree");
+}
+
+struct TestTrajPoint {
+    float x, y, s, l, heading, kappa, v, a, jerk, z, grade;
+};
+
+static void test_trajectory_finite() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    TestTrajPoint pts[3] = {
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {10, 1, 10, 0.5f, 0.1f, 0.01f, 5, 0.5f, 0.1f, 0, 0},
+        {20, 2, 20, 0.5f, 0.1f, 0.01f, 5, 0, 0, 0, 0},
+    };
+    int first_bad = -2;
+    CHECK(flowengine::trajectory_points_finite(pts, 3, &first_bad) &&
+              first_bad == -1,
+          "finite trajectory passes");
+    /* 单点轨迹（规划失败兜底形态）同样过门 */
+    CHECK(flowengine::trajectory_points_finite(pts, 1),
+          "single finite point passes");
+    /* 空轨迹不许 valid */
+    CHECK(!flowengine::trajectory_points_finite(pts, 0, &first_bad) &&
+              first_bad == -1,
+          "empty trajectory is invalid");
+    CHECK(!flowengine::trajectory_points_finite<TestTrajPoint>(nullptr, 3),
+          "null trajectory is invalid");
+    /* 每个字段逐一注入 NaN/Inf 都必须被拒——旧门只查 5 个字段，
+     * s/a/jerk/z/grade/l 非有限照样 valid=1 */
+    float* fields[] = {&pts[1].x, &pts[1].y, &pts[1].s, &pts[1].l,
+                       &pts[1].heading, &pts[1].kappa, &pts[1].v, &pts[1].a,
+                       &pts[1].jerk, &pts[1].z, &pts[1].grade};
+    for (float* f : fields) {
+        const float saved = *f;
+        *f = nan;
+        first_bad = -2;
+        CHECK(!flowengine::trajectory_points_finite(pts, 3, &first_bad) &&
+                  first_bad == 1,
+              "NaN in any trajectory field is rejected");
+        *f = inf;
+        CHECK(!flowengine::trajectory_points_finite(pts, 3),
+              "Inf in any trajectory field is rejected");
+        *f = saved;
+    }
+    CHECK(flowengine::trajectory_points_finite(pts, 3),
+          "restored trajectory passes again");
+}
+
 int main() {
     test_hold_and_step();
     test_release();
     test_inactive();
     test_lane_drop_forbidden_zone();
+    test_nonfinite_inputs();
     test_merge_back_gate();
+    test_polyline_kappa_strict();
+    test_trajectory_finite();
     if (g_fails) {
         std::fprintf(stderr, "FAIL accel lane (%d)\n", g_fails);
         return 1;
