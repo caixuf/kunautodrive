@@ -3124,6 +3124,9 @@ function updateTopicStats() {
   ]);
   if (!tbody) return;
   var seen = {};
+  var orderKey = ts.map(function(t) { return (t.source || '') + '|' + (t.topic || t.name || '?'); }).join(',');
+  var needReorder = container.dataset.order !== orderKey;
+  container.dataset.order = orderKey;
   ts.forEach(function(t, idx) {
     var key = (t.source || '') + '|' + (t.topic || t.name || '?') + '|' + idx;
     seen[key] = true;
@@ -3145,8 +3148,8 @@ function updateTopicStats() {
       }
       tbody.appendChild(tr);
       cache = _tsRowCache[key] = { tr: tr, cells: cells };
-    } else if (cache.tr.parentNode === tbody) {
-      tbody.appendChild(cache.tr); // 按风险排序重排
+    } else if (needReorder && cache.tr.parentNode === tbody) {
+      tbody.appendChild(cache.tr); // 顺序变化才重排，避免每秒整表重绘闪烁
     }
     var c = cache.cells;
     var risk = topicRisk(t);
@@ -3265,8 +3268,6 @@ function updateProcessTopics() {
       cells[4].appendChild(bar); cells[4].appendChild(freqText);
       tbody.appendChild(tr);
       cache = _ptRowCache[key] = { tr: tr, cells: cells, roleSpan: roleSpan, barFill: barFill, freqText: freqText };
-    } else if (cache.tr.parentNode === tbody) {
-      tbody.appendChild(cache.tr);
     }
     cache.tr.className = groupIdx % 2 ? 'group-alt' : '';
     cache._firstInGroup = (e.node !== _prevMatrixNode); _prevMatrixNode = e.node;
