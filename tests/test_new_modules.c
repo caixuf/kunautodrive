@@ -1031,12 +1031,18 @@ static void test_bus_topic_table_full_rejects(void) {
     g_zc_calls = 0; g_loaned_release_calls = 0;
     int v = 1, failures = 0;
     char topic[64];
+    /* 128 个全显式 QoS：显式条目不回收，表满无候选才是拒绝形态
+     * （空闲非显式条目回收形态见 test_bus_topic_recycle_idle）。 */
+    TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 0,
+                   .policy = QOS_DROP_OLDEST, .deadline_ms = 0,
+                   .lifespan_ms = 0, .transport = TRANSPORT_INTRA };
     for (int i = 0; i < 128; i++) {
         snprintf(topic, sizeof topic, "t/full%03d", i);
+        if (message_bus_set_topic_qos(bus, topic, &q) != 0) failures++;
         if (message_bus_publish(bus, topic, "t", &v, sizeof(v)) != 0)
             failures++;
     }
-    ASSERT_EQ(failures, 0, "first 128 topics publish ok");
+    ASSERT_EQ(failures, 0, "first 128 explicit topics publish ok");
     /* 第 129 个新 topic：四条发布路径全拒绝、零投递 */
     ASSERT_EQ(message_bus_publish(bus, "t/full129", "t", &v, sizeof(v)),
               ERR_OVERFLOW, "129th topic publish rejected");
@@ -1069,6 +1075,89 @@ static void test_bus_topic_table_full_rejects(void) {
     /* 已有 topic 不受影响（拒绝后系统仍可用） */
     ASSERT_EQ(message_bus_publish(bus, "t/full000", "t", &v, sizeof(v)),
               0, "existing topic still publishes");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+
+/* R7 负例：topic 条目回收——128 是同时在册上限而非生命周期累计。
+ * 空闲非显式条目 LRU 回收、显式 QoS 不回收、忙条目（pending>0）
+ * 不回收且无候选时如实 ERR_OVERFLOW、回收后统计清零。 */
+static void test_bus_topic_recycle_idle(void) {
+    TEST("bus topic entry recycle: idle LRU, explicit/busy protected");
+    MessageBus* bus = message_bus_create("test_topic_recycle");
+    int v = 1, failures = 0;
+    char topic[64];
+    for (int i = 0; i < 128; i++) {
+        snprintf(topic, sizeof topic, "t/rec%03d", i);
+        if (message_bus_publish(bus, topic, "t", &v, sizeof(v)) != 0)
+            failures++;
+    }
+    ASSERT_EQ(failures, 0, "first 128 topics publish ok");
+    for (int i = 0; i < 200 && message_bus_topic_pending(bus, "t/rec000") != 0; i++)
+        usleep(1000);
+    usleep(20000);  /* 全部排空，条目空闲可回收 */
+    /* 第 129 个：回收最久未发布的 t/rec000 后成功，不再累计拒绝 */
+    ASSERT_EQ(message_bus_publish(bus, "t/rec128", "t", &v, sizeof(v)), 0,
+              "129th topic recycles idle entry");
+    TopicStats st;
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/rec000", &st),
+              ERR_NOT_FOUND, "evicted topic stats gone");
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/rec128", &st), 0,
+              "new topic stats present");
+    ASSERT_EQ((int)st.publish_count, 1, "new topic publish_count=1");
+    /* 被回收 topic 重新发布：再回收下一个 LRU，统计从零计 */
+    ASSERT_EQ(message_bus_publish(bus, "t/rec000", "t", &v, sizeof(v)), 0,
+              "evicted topic republishes");
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/rec000", &st), 0,
+              "recreated topic stats present");
+    ASSERT_EQ((int)st.publish_count, 1, "recreated stats reset");
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/rec001", &st),
+              ERR_NOT_FOUND, "next LRU evicted");
+    /* 显式 QoS 条目不回收：churn 200 个新 topic 后仍在册且配置不变 */
+    TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 7,
+                   .policy = QOS_DROP_LATEST, .deadline_ms = 0,
+                   .lifespan_ms = 0, .transport = TRANSPORT_INTRA };
+    ASSERT_EQ(message_bus_set_topic_qos(bus, "t/rec002", &q), 0, "set qos");
+    failures = 0;
+    for (int i = 0; i < 200; i++) {
+        snprintf(topic, sizeof topic, "t/churn%03d", i);
+        if (message_bus_publish(bus, topic, "t", &v, sizeof(v)) != 0)
+            failures++;
+        if (i % 32 == 31) usleep(5000);  /* 给分发排空留窗口 */
+    }
+    ASSERT_EQ(failures, 0, "200 churn topics all publish via recycle");
+    const TopicQos* got = message_bus_get_topic_qos(bus, "t/rec002");
+    ASSERT(got != NULL, "explicit qos topic survives churn");
+    ASSERT_EQ((int)got->depth, 7, "explicit qos depth preserved");
+    char topics[128][64];
+    ASSERT_EQ(message_bus_list_topics(bus, topics, 128), 128,
+              "table stays at 128 entries");
+    message_bus_destroy(bus);
+
+    /* 忙条目不回收：127 显式 + 1 阻塞分发中（pending=1），无候选
+     * 拒绝；排空后同一新 topic 回收该条目成功（拒绝后仍可用）。 */
+    bus = message_bus_create("test_topic_recycle_busy");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/busy", block_cb, &c);
+    failures = 0;
+    for (int i = 0; i < 127; i++) {
+        snprintf(topic, sizeof topic, "t/exp%03d", i);
+        if (message_bus_set_topic_qos(bus, topic, &q) != 0) failures++;
+    }
+    ASSERT_EQ(failures, 0, "127 explicit topics");
+    ASSERT_EQ(message_bus_publish(bus, "t/busy", "t", &v, sizeof(v)), 0,
+              "busy topic publish");
+    block_wait_entered(&c, 1);  /* 回调阻塞中，pending=1 */
+    ASSERT_EQ(message_bus_publish(bus, "t/newone", "t", &v, sizeof(v)),
+              ERR_OVERFLOW, "no evictable entry while busy");
+    block_release(&c);
+    for (int i = 0; i < 200 && message_bus_topic_pending(bus, "t/busy") != 0; i++)
+        usleep(1000);
+    ASSERT_EQ(message_bus_publish(bus, "t/newone", "t", &v, sizeof(v)), 0,
+              "after drain recycle succeeds");
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/busy", &st),
+              ERR_NOT_FOUND, "drained busy topic evicted");
     message_bus_destroy(bus);
     PASS();
 }
@@ -2132,6 +2221,7 @@ int main(void) {
     test_bus_loan_abort_recycles();
     test_bus_loan_expired_commit_consumes();
     test_bus_topic_table_full_rejects();
+    test_bus_topic_recycle_idle();
     test_bus_qos_timing_concurrent_flip();
     test_bus_loan_hash_full_registry();
     test_bus_cb_oom_injection_accounting();

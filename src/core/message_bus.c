@@ -304,7 +304,15 @@ struct MessageBus {
     /* ── Per-topic tracking (QoS) ──────────────────────── */
     #define BUS_MAX_TOPIC_ENTRIES 128
     struct {
-        char       topic[MSG_BUS_MAX_TOPIC_LEN];
+        /* 名字原子化（8 字节块，同订阅表）：条目可回收复用后，无锁
+         * 读者（publish 热路径查找）与回收写者并发读写 plain char[]
+         * 是数据竞争 UB；原子块 + gen seqlock + pin 共同保证读者
+         * 要么看到完整旧名/新名并校验通过，要么重试。 */
+        atomic_uint_fast64_t topic_chunks[MSG_BUS_MAX_TOPIC_LEN / 8];
+        atomic_uint gen;  /**< seqlock 代际：奇数=回收重置中，偶数=稳定 */
+        atomic_int  pin;  /**< 发布路径解析后至入队前持有；回收须 pin==0 */
+        bool        qos_explicit; /**< set_topic_qos 显式配置过：不回收
+                                   *   （topic_mutex 下读写） */
         TopicQos   qos;
         TopicStats stats;              /**< 对外可见统计（读时合并无锁字段） */
         LatencyRing lat_ring;          /**< 兼容字段：读时合并各线程环后写入（勿在热路径直写） */
@@ -333,10 +341,13 @@ struct MessageBus {
                                                  *   结构（topic_mutex 下读写）解耦 */
     } topic_entries[BUS_MAX_TOPIC_ENTRIES];
     atomic_int topic_count;
+    atomic_ullong topic_evict_total;  /**< 累计回收次数，WARN 节流计数 */
     pthread_mutex_t topic_mutex;
 
     /* ── 发布热路径 topic 查找缓存（直接映射）──
-     * topic_entries 只追加、条目不删除，故缓存的 index 永久有效。
+     * 条目可回收复用，缓存 index 可能指向已换名的条目，故命中必须
+     * 原子读名 + gen/pin 校验（topic_entry_try_pin），校验失败退回
+     * 全表扫描/加锁路径，缓存只影响速度不影响正确性。
      * 槽位存 {hash, idx}：先写 idx 再 release 写 hash；读者 acquire 读 hash、
      * relaxed 读 idx，最后必须 strcmp 校验（槽位可能被并发写者换掉/哈希碰撞），
      * 校验失败退回全表扫描，正确性不依赖缓存命中。 */
@@ -634,9 +645,38 @@ static uint32_t topic_hash(const char* s) {
 
 /* topic_entries 里的名字按 MSG_BUS_MAX_TOPIC_LEN 截断存储；所有查找都必须
  * 用同一截断视图比较，否则超长 topic 在 stats/QoS 路径上会查不到条目
- * （旧实现先截断再比较，语义就是前缀相等）。 */
+ * （旧实现先截断再比较，语义就是前缀相等）。名字原子块存取与订阅表
+ * 同型：回收写者与无锁读者并发时，撕裂读只会得到混合名，随后被
+ * gen/pin 校验或 strcmp 不匹配丢弃重试，不构成数据竞争 UB。 */
+static void topic_name_store(typeof(((MessageBus*)0)->topic_entries[0])* e,
+                             const char* topic) {
+    char buf[MSG_BUS_MAX_TOPIC_LEN] = {0};
+    size_t n = strlen(topic);
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    memcpy(buf, topic, n);
+    for (int i = 0; i < MSG_BUS_MAX_TOPIC_LEN / 8; i++) {
+        uint64_t w;
+        memcpy(&w, buf + i * 8, 8);
+        atomic_store_explicit(&e->topic_chunks[i], w, memory_order_relaxed);
+    }
+}
+static void topic_name_load(const typeof(((MessageBus*)0)->topic_entries[0])* e,
+                            char out[MSG_BUS_MAX_TOPIC_LEN]) {
+    for (int i = 0; i < MSG_BUS_MAX_TOPIC_LEN / 8; i++) {
+        uint64_t w = atomic_load_explicit(
+            (atomic_uint_fast64_t*)&e->topic_chunks[i], memory_order_relaxed);
+        memcpy(out + i * 8, &w, 8);
+    }
+    out[MSG_BUS_MAX_TOPIC_LEN - 1] = '\0';
+}
 static inline bool topic_entry_matches(const char* stored, const char* topic) {
     return strncmp(stored, topic, MSG_BUS_MAX_TOPIC_LEN - 1) == 0;
+}
+static bool topic_name_matches(const typeof(((MessageBus*)0)->topic_entries[0])* e,
+                               const char* topic) {
+    char buf[MSG_BUS_MAX_TOPIC_LEN];
+    topic_name_load(e, buf);
+    return strncmp(buf, topic, MSG_BUS_MAX_TOPIC_LEN - 1) == 0;
 }
 
 /* 有界字符串拷贝：语义同 snprintf(dst, cap, "%s", src)（截断 + NUL 结尾），
@@ -673,7 +713,7 @@ static void update_subscriber_count(MessageBus* bus, const char* topic) {
     }
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++)
-        if (topic_entry_matches(bus->topic_entries[i].topic, topic))
+        if (topic_name_matches(&bus->topic_entries[i], topic))
             bus->topic_entries[i].stats.subscriber_count = (uint32_t)c;
     pthread_mutex_unlock(&bus->topic_mutex);
 }
@@ -727,14 +767,122 @@ static const char* bus_resolve_remap(MessageBus* bus, const char* topic,
     return topic;
 }
 
-/* 查找或创建 topic 条目，返回索引；表满返回 -1，发布路径据此
+/* 条目重置/回收（调用方持 topic_mutex）：gen 置奇数封住无锁读者，
+ * 重置全部计数/QoS/名字后 gen 置偶数发布。pin/gen 本身不重置：
+ * 回收前已确认 pin==0，但竞态中刚 pin 的读者靠 gen 变化察觉并
+ * unpin，计数配平不依赖重置。qos 非 NULL 时按显式 QoS 配置并标记
+ * qos_explicit（此后不回收）；NULL 为发布路径默认 QoS。 */
+static void topic_entry_reset_locked(MessageBus* bus, int ti,
+                                     const char* topic,
+                                     const TopicQos* qos, uint32_t qf) {
+    typeof(bus->topic_entries[0])* e = &bus->topic_entries[ti];
+    atomic_fetch_add_explicit(&e->gen, 1, memory_order_acq_rel);
+    topic_name_store(e, topic);
+    memset(&e->stats, 0, sizeof(e->stats));
+    memset(&e->lat_ring, 0, sizeof(e->lat_ring));
+    memset(e->lat_ring_t, 0, sizeof(e->lat_ring_t));
+    memset(&e->qos, 0, sizeof(e->qos));
+    if (qos) e->qos = *qos;
+    else e->qos.policy = QOS_DROP_OLDEST;
+    e->qos_explicit = qos != NULL;
+    e->active = true;
+    e->stats.subscriber_count =
+        (uint32_t)count_active_subscribers(bus, topic);
+    atomic_store(&e->prev_publish_us, 0);
+    atomic_store(&e->pending_count, 0);
+    atomic_store(&e->dispatching_count, 0);
+    atomic_store(&e->deliver_count, 0);
+    atomic_store(&e->total_latency_us, 0);
+    atomic_store(&e->min_latency_us, 0);
+    atomic_store(&e->max_latency_us, 0);
+    atomic_store(&e->deadline_violations, 0);
+    atomic_store(&e->pub_count, 0);
+    atomic_store(&e->last_publish_us, 0);
+    atomic_store(&e->freq_mhz, 0);
+    atomic_store(&e->drop_count, 0);
+    atomic_store(&e->qos_packed,
+                 qos ? (((uint64_t)qf << 32) |
+                        (qos->depth > 0 ? qos->depth : MSG_BUS_QUEUE_SIZE))
+                     : (uint64_t)MSG_BUS_QUEUE_SIZE);
+    atomic_store(&e->qos_timing_packed,
+                 qos ? (((uint64_t)qos->deadline_ms << 32) |
+                        qos->lifespan_ms)
+                     : 0);
+    if (qos && qos->lifespan_ms > 0)
+        atomic_store(&bus->has_lifespan_topics, true);
+    atomic_fetch_add_explicit(&e->gen, 1, memory_order_acq_rel);
+}
+
+/* 回收候选（调用方持 topic_mutex）：显式 QoS 条目不回收（配置不可
+ * 静默丢失）；pending/dispatching 非零说明有排队/分发中消息按
+ * topic_idx 引用本条目，pin 非零说明有发布者已解析未入队，均不可
+ * 回收。候选间优先无订阅者、再最久未发布（LRU），统计随回收清零
+ * 并在头文件明说。无候选返回 -1，调用方如实 ERR_OVERFLOW。 */
+static int topic_evict_candidate_locked(MessageBus* bus) {
+    int best = -1;
+    int tc = atomic_load(&bus->topic_count);
+    for (int i = 0; i < tc; i++) {
+        typeof(bus->topic_entries[0])* e = &bus->topic_entries[i];
+        if (e->qos_explicit) continue;
+        if (atomic_load(&e->pending_count) != 0) continue;
+        if (atomic_load(&e->dispatching_count) != 0) continue;
+        if (atomic_load(&e->pin) != 0) continue;
+        if (best < 0) { best = i; continue; }
+        typeof(bus->topic_entries[0])* b = &bus->topic_entries[best];
+        bool e_idle = e->stats.subscriber_count == 0;
+        bool b_idle = b->stats.subscriber_count == 0;
+        if (e_idle != b_idle) { if (e_idle) best = i; continue; }
+        uint64_t e_last = atomic_load(&e->last_publish_us);
+        uint64_t b_last = atomic_load(&b->last_publish_us);
+        if (e_last < b_last) best = i;
+    }
+    return best;
+}
+
+/* 无锁解析条目并 pin：gen 偶数且名字匹配后 pin++，再校验 gen/名字
+ * 未变。回收写者在 gen 奇数期重置，竞态读者要么在 pin 前看到奇数
+ * 放弃，要么 pin 后看到 gen 变化 unpin 重试——绝不拿着已换名条目
+ * 的索引去过 QoS 门。成功返回 true，调用方用完必须 bus_topic_unpin。 */
+static bool topic_entry_try_pin(MessageBus* bus, int ti, const char* topic) {
+    typeof(bus->topic_entries[0])* e = &bus->topic_entries[ti];
+    unsigned g1 = atomic_load_explicit(&e->gen, memory_order_acquire);
+    if (g1 & 1u) return false;
+    if (!topic_name_matches(e, topic)) return false;
+    atomic_fetch_add(&e->pin, 1);
+    unsigned g2 = atomic_load_explicit(&e->gen, memory_order_acquire);
+    if (g1 != g2 || !topic_name_matches(e, topic)) {
+        atomic_fetch_sub(&e->pin, 1);
+        return false;
+    }
+    return true;
+}
+static void bus_topic_unpin(MessageBus* bus, int ti) {
+    if (ti >= 0) atomic_fetch_sub(&bus->topic_entries[ti].pin, 1);
+}
+
+/* 查找或创建 topic 条目，返回已 pin 的索引（调用方入队/失败后必须
+ * bus_topic_unpin）；表满且无可回收条目返回 -1，发布路径据此
  * ERR_OVERFLOW 拒绝入队（旧实现无 QoS/统计照常发布报成功，depth
  * 契约对表外 topic 形同虚设；首次发生时打 ERROR 显形）。
- * topic_entries 只追加、不删除：条目一经创建名字不变，注册线程写满
- * 字段后才 release 递增 topic_count，读侧 acquire 读 count 后可无锁
- * 遍历。热路径先查直接映射缓存，命中必须 strcmp 校验，缓存只影响
- * 速度不影响正确性。publish/loaned/loan_commit 三路径共用本函数，
- * 旧实现三份手抄已漂移（loan_commit 根本不建条目、pending 不计数）。 */
+ * 条目表上限 128 是同时在册 topic 数，不再是生命周期累计数：表满
+ * 时回收最久未发布的空闲非显式 QoS 条目（名字原子化 + gen/pin
+ * 校验，见上），被回收 topic 的统计清零、QoS 回默认，头文件明说。
+ * 热路径先查直接映射缓存，命中必须 try_pin 校验，缓存只影响速度
+ * 不影响正确性。publish/loaned/loan_commit 三路径共用本函数。 */
+/* 回收 WARN 节流：churn 场景每回收一条打一行会刷爆日志，只打
+ * 第 1 次与每满 1000 次（带累计数），其余静默计数。 */
+static void topic_log_eviction(MessageBus* bus, const char* evicted,
+                               const char* for_topic) {
+    unsigned long long n =
+        atomic_fetch_add(&bus->topic_evict_total, 1) + 1;
+    atomic_store(&bus->topic_table_full_warned, false);
+    if (n == 1 || n % 1000 == 0)
+        LOG_WARN("message_bus",
+                 "topic table full (%d): evicted idle topic '%s' "
+                 "for '%s' (stats reset, total evictions %llu)",
+                 BUS_MAX_TOPIC_ENTRIES, evicted, for_topic, n);
+}
+
 static int bus_topic_entry(MessageBus* bus, const char* resolved_topic) {
     int ti = -1;
     int tc = atomic_load_explicit(&bus->topic_count, memory_order_acquire);
@@ -745,28 +893,23 @@ static int bus_topic_entry(MessageBus* bus, const char* resolved_topic) {
     const int cache_i = atomic_load_explicit(&bus->topic_cache_idx[slot],
                                              memory_order_relaxed);
     if (cache_h == h && cache_i >= 0 && cache_i < tc &&
-        topic_entry_matches(bus->topic_entries[cache_i].topic, resolved_topic)) {
-        ti = cache_i;
+        topic_entry_try_pin(bus, cache_i, resolved_topic)) {
+        return cache_i;
     }
-    if (ti < 0) {
-        for (int i = 0; i < tc && i < BUS_MAX_TOPIC_ENTRIES; i++) {
-            if (topic_entry_matches(bus->topic_entries[i].topic, resolved_topic)) {
-                ti = i;
-                break;
-            }
-        }
-        if (ti >= 0) {
-            atomic_store_explicit(&bus->topic_cache_idx[slot], ti,
-                                  memory_order_relaxed);
-            atomic_store_explicit(&bus->topic_cache_hash[slot], h,
-                                  memory_order_release);
-        }
+    for (int i = 0; i < tc && i < BUS_MAX_TOPIC_ENTRIES; i++) {
+        if (topic_entry_try_pin(bus, i, resolved_topic)) { ti = i; break; }
     }
-    if (ti >= 0) return ti;
+    if (ti >= 0) {
+        atomic_store_explicit(&bus->topic_cache_idx[slot], ti,
+                              memory_order_relaxed);
+        atomic_store_explicit(&bus->topic_cache_hash[slot], h,
+                              memory_order_release);
+        return ti;
+    }
 
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++) {
-        if (topic_entry_matches(bus->topic_entries[i].topic, resolved_topic)) {
+        if (topic_entry_try_pin(bus, i, resolved_topic)) {
             ti = i;
             break;
         }
@@ -775,22 +918,28 @@ static int bus_topic_entry(MessageBus* bus, const char* resolved_topic) {
         tc = atomic_load(&bus->topic_count);
         if (tc < BUS_MAX_TOPIC_ENTRIES) {
             ti = tc;
-            memset(&bus->topic_entries[ti], 0, sizeof(bus->topic_entries[ti]));
-            copy_cstr(bus->topic_entries[ti].topic, MSG_BUS_MAX_TOPIC_LEN,
-                      resolved_topic);
-            bus->topic_entries[ti].active = true;
-            bus->topic_entries[ti].qos.policy = QOS_DROP_OLDEST;
-            bus->topic_entries[ti].stats.subscriber_count =
-                (uint32_t)count_active_subscribers(bus, resolved_topic);
-            atomic_store(&bus->topic_entries[ti].qos_packed,
-                         (uint64_t)MSG_BUS_QUEUE_SIZE);
-            atomic_store_explicit(&bus->topic_count, tc + 1, memory_order_release);
+            topic_entry_reset_locked(bus, ti, resolved_topic, NULL, 0);
+            atomic_store_explicit(&bus->topic_count, tc + 1,
+                                  memory_order_release);
+            atomic_fetch_add(&bus->topic_entries[ti].pin, 1);
+        } else if ((ti = topic_evict_candidate_locked(bus)) >= 0) {
+            char evicted[MSG_BUS_MAX_TOPIC_LEN];
+            topic_name_load(&bus->topic_entries[ti], evicted);
+            topic_entry_reset_locked(bus, ti, resolved_topic, NULL, 0);
+            atomic_fetch_add(&bus->topic_entries[ti].pin, 1);
+            topic_log_eviction(bus, evicted, resolved_topic);
         } else if (!atomic_exchange(&bus->topic_table_full_warned, true)) {
             LOG_ERROR("message_bus",
-                      "topic table full (%d entries): topic '%s' publish "
-                      "rejected (ERR_OVERFLOW)",
+                      "topic table full (%d entries, none evictable): "
+                      "topic '%s' publish rejected (ERR_OVERFLOW)",
                       BUS_MAX_TOPIC_ENTRIES, resolved_topic);
         }
+    }
+    if (ti >= 0) {
+        atomic_store_explicit(&bus->topic_cache_idx[slot], ti,
+                              memory_order_relaxed);
+        atomic_store_explicit(&bus->topic_cache_hash[slot], h,
+                              memory_order_release);
     }
     pthread_mutex_unlock(&bus->topic_mutex);
     return ti;
@@ -1640,6 +1789,7 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
      * arena 失败不占用名额、不白驱逐旧消息。 */
     Message* msg = msg_alloc(bus);
     if (!msg) {
+        bus_topic_unpin(bus, ti);
         bus_api_leave(bus);
         return ERR_NOMEM;
     }
@@ -1674,6 +1824,7 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
         if (!bus->arena ||
             shm_arena_alloc(bus->arena, size, 8u, &ref, &arena_ptr) != 0) {
             msg_pool_push(&bus->pool, msg);
+            bus_topic_unpin(bus, ti);
             bus_api_leave(bus);
             return ERR_OVERFLOW;
         }
@@ -1686,11 +1837,13 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
     int gate = bus_qos_gate(bus, ti, resolved_topic);
     if (gate != 0) {
         msg_pool_push(&bus->pool, msg);
+        bus_topic_unpin(bus, ti);
         bus_api_leave(bus);
         return gate;   /* QoS 丢弃如实报错，不冒充发布成功 */
     }
     int ret = bus_enqueue(bus, msg, ti, resolved_topic, msg_ts);
     if (ret != 0) msg_pool_push(&bus->pool, msg);
+    bus_topic_unpin(bus, ti);  /* 入队后 pending 保护条目不被回收 */
     bus_api_leave(bus);
     return ret;
 }
@@ -1723,6 +1876,7 @@ int message_bus_publish_loaned(MessageBus* bus, const char* topic,
 
     Message* msg = msg_alloc(bus);
     if (!msg) {
+        bus_topic_unpin(bus, ti);
         bus_api_leave(bus);
         return ERR_NOMEM;
     }
@@ -1755,6 +1909,7 @@ int message_bus_publish_loaned(MessageBus* bus, const char* topic,
         msg->_loaned_release = NULL;
         msg->_loaned_release_ctx = NULL;
         msg_pool_push(&bus->pool, msg);
+        bus_topic_unpin(bus, ti);
         bus_api_leave(bus);
         return gate;
     }
@@ -1765,6 +1920,7 @@ int message_bus_publish_loaned(MessageBus* bus, const char* topic,
         msg->_loaned_release_ctx = NULL;
         msg_pool_push(&bus->pool, msg);
     }
+    bus_topic_unpin(bus, ti);
     bus_api_leave(bus);
     return ret;
 }
@@ -2124,9 +2280,13 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
 
     /* topic 表满在通知 zc 回调之前拒绝：copy 路径注定 ERR_OVERFLOW
      * 时先投 zc 再报错是部分投递冒充整单失败。 */
-    if (bus_topic_entry(bus, resolved_topic) < 0) {
-        bus_api_leave(bus);
-        return ERR_OVERFLOW;
+    {
+        int ti = bus_topic_entry(bus, resolved_topic);
+        if (ti < 0) {
+            bus_api_leave(bus);
+            return ERR_OVERFLOW;
+        }
+        bus_topic_unpin(bus, ti);  /* copy 路径会重新解析并 pin */
     }
 
     uint32_t msg_id = atomic_fetch_add(&bus->msg_id_counter, 1);
@@ -2228,7 +2388,8 @@ int message_bus_set_topic_qos(MessageBus* bus, const char* topic,
 
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++) {
-        if (topic_entry_matches(bus->topic_entries[i].topic, topic)) {
+        if (topic_name_matches(&bus->topic_entries[i], topic)) {
+            bus->topic_entries[i].qos_explicit = true;
             bus->topic_entries[i].qos = *qos;
             atomic_store(&bus->topic_entries[i].qos_packed,
                          ((uint64_t)qf << 32) |
@@ -2245,28 +2406,22 @@ int message_bus_set_topic_qos(MessageBus* bus, const char* topic,
         }
     }
     int tc = atomic_load(&bus->topic_count);
+    int idx = -1;
     if (tc < BUS_MAX_TOPIC_ENTRIES) {
-        int idx = tc;
-        memset(&bus->topic_entries[idx], 0, sizeof(bus->topic_entries[idx]));
-        copy_cstr(bus->topic_entries[idx].topic, MSG_BUS_MAX_TOPIC_LEN, topic);
-        bus->topic_entries[idx].active = true;
-        bus->topic_entries[idx].qos = *qos;
-        atomic_store(&bus->topic_entries[idx].qos_packed,
-                     ((uint64_t)qf << 32) |
-                     (qos->depth > 0 ? qos->depth : MSG_BUS_QUEUE_SIZE));
-        atomic_store(&bus->topic_entries[idx].qos_timing_packed,
-                     ((uint64_t)qos->deadline_ms << 32) |
-                     qos->lifespan_ms);
-        if (qos->lifespan_ms > 0)
-            atomic_store(&bus->has_lifespan_topics, true);
+        idx = tc;
+        topic_entry_reset_locked(bus, idx, topic, qos, qf);
         atomic_store_explicit(&bus->topic_count, tc + 1, memory_order_release);
-        pthread_mutex_unlock(&bus->topic_mutex);
-        bus_api_leave(bus);
-        return 0;
+    } else if ((idx = topic_evict_candidate_locked(bus)) >= 0) {
+        /* 表满回收空闲非显式条目给显式 QoS 预建，与发布路径同口径；
+         * 显式条目本身此后不回收，配置不静默丢失。 */
+        char evicted[MSG_BUS_MAX_TOPIC_LEN];
+        topic_name_load(&bus->topic_entries[idx], evicted);
+        topic_entry_reset_locked(bus, idx, topic, qos, qf);
+        topic_log_eviction(bus, evicted, topic);
     }
     pthread_mutex_unlock(&bus->topic_mutex);
     bus_api_leave(bus);
-    return ERR_OVERFLOW;
+    return idx >= 0 ? 0 : ERR_OVERFLOW;
 }
 
 const TopicQos* message_bus_get_topic_qos(MessageBus* bus, const char* topic) {
@@ -2275,7 +2430,7 @@ const TopicQos* message_bus_get_topic_qos(MessageBus* bus, const char* topic) {
     const TopicQos* q = NULL;
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++) {
-        if (topic_entry_matches(bus->topic_entries[i].topic, topic)) {
+        if (topic_name_matches(&bus->topic_entries[i], topic)) {
             q = &bus->topic_entries[i].qos;
             break;
         }
@@ -2283,7 +2438,9 @@ const TopicQos* message_bus_get_topic_qos(MessageBus* bus, const char* topic) {
     pthread_mutex_unlock(&bus->topic_mutex);
     bus_api_leave(bus);
     /* 返回内部指针（存量 API）：仅在 bus 存活且无人并发 set_topic_qos
-     * 时可读，调用方不得写入。登记为后续刀改拷贝出参。 */
+     * 时可读，调用方不得写入。非显式 QoS 条目表满时可被回收复用，
+     * 指针随即指向新 topic 的 QoS——需要长期持有先 set_topic_qos
+     * 标记显式（显式条目不回收）。登记为后续刀改拷贝出参。 */
     return q;
 }
 
@@ -2292,7 +2449,7 @@ static void merge_topic_stats(MessageBus* bus, int i, TopicStats* out) {
     typeof(bus->topic_entries[0])* e = &bus->topic_entries[i];
     *out = e->stats;
     out->qos = e->qos;
-    copy_cstr(out->topic, MSG_BUS_MAX_TOPIC_LEN, e->topic);
+    topic_name_load(e, out->topic);
     out->publish_count       = atomic_load(&e->pub_count);
     out->deliver_count       = atomic_load(&e->deliver_count);
     out->drop_count          = atomic_load(&e->drop_count);
@@ -2324,7 +2481,7 @@ int message_bus_get_topic_stats(MessageBus* bus, const char* topic,
     int ret = ERR_NOT_FOUND;
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++) {
-        if (topic_entry_matches(bus->topic_entries[i].topic, topic)) {
+        if (topic_name_matches(&bus->topic_entries[i], topic)) {
             merge_topic_stats(bus, i, stats);
             ret = 0;
             break;
@@ -2341,7 +2498,7 @@ int message_bus_topic_pending(MessageBus* bus, const char* topic) {
     int pending = -1;
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++) {
-        if (topic_entry_matches(bus->topic_entries[i].topic, topic)) {
+        if (topic_name_matches(&bus->topic_entries[i], topic)) {
             pending = (int)atomic_load(&bus->topic_entries[i].pending_count);
             break;
         }
@@ -2357,7 +2514,7 @@ int message_bus_topic_is_full(MessageBus* bus, const char* topic) {
     int full = -1;
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++) {
-        if (topic_entry_matches(bus->topic_entries[i].topic, topic)) {
+        if (topic_name_matches(&bus->topic_entries[i], topic)) {
             uint32_t depth = (uint32_t)atomic_load(
                 &bus->topic_entries[i].qos_packed);
             full = atomic_load(&bus->topic_entries[i].pending_count) >= depth
@@ -2412,7 +2569,7 @@ int message_bus_list_topics(MessageBus* bus, char topics[][64], int max) {
     int tc = atomic_load(&bus->topic_count);
     int n = (tc < max) ? tc : max;
     for (int i = 0; i < n; i++)
-        copy_cstr(topics[i], 64, bus->topic_entries[i].topic);
+        topic_name_load(&bus->topic_entries[i], topics[i]);
     pthread_mutex_unlock(&bus->topic_mutex);
     bus_api_leave(bus);
     return n;
@@ -2759,6 +2916,7 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
     }
     Message* msg = msg_alloc(bus);
     if (!msg) {
+        bus_topic_unpin(bus, ti);
         bus_loan_settle(bus, loan_slot, false);
         bus_api_leave(bus);
         return ERR_NOMEM;
@@ -2787,12 +2945,14 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
     int gate = bus_qos_gate(bus, ti, resolved_topic);
     if (gate != 0) {
         msg_pool_push(&bus->pool, msg);
+        bus_topic_unpin(bus, ti);
         bus_loan_settle(bus, loan_slot, false);
         bus_api_leave(bus);
         return gate;
     }
     int ret = bus_enqueue(bus, msg, ti, resolved_topic, msg_ts);
     if (ret != 0) msg_pool_push(&bus->pool, msg);
+    bus_topic_unpin(bus, ti);
     bus_loan_settle(bus, loan_slot, ret == 0);
     bus_api_leave(bus);
     return ret;

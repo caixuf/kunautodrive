@@ -206,10 +206,12 @@ void message_bus_destroy(MessageBus* bus);
  * @param size   数据字节数（<= MSG_ARENA_MAX_PAYLOAD_SIZE；超过内联容量
  *               走 ShmArena，arena 不可用时 ERR_OVERFLOW）
  * @return 0 已入队；ERR_OVERFLOW 队列满、QoS 丢弃（DROP_LATEST/
- *         BLOCK 超时）或 topic 条目表满——条目表上限 128 是 bus
- *         生命周期内**累计**不同 topic 数（含 set_topic_qos 预建），
- *         条目不回收（名字不变是无锁读不变式，回收须先原子化
- *         名字存储）；表满后新 topic 在 publish/publish_typed/
+ *         BLOCK 超时）或 topic 条目表满且无可回收条目——条目表
+ *         上限 128 是**同时在册** topic 数：表满时回收最久未发布
+ *         的空闲条目（无排队/分发中消息、非 set_topic_qos 显式
+ *         配置）给新 topic，被回收 topic 的统计清零、QoS 回默认，
+ *         此后 get_topic_stats 对其返回 ERR_NOT_FOUND；128 个条目
+ *         全为显式 QoS 或全忙时新 topic 在 publish/publish_typed/
  *         publish_loaned/publish_zero_copy/loan_commit 五条路径
  *         一律 ERR_OVERFLOW 拒绝（loaned 不替 release、zero_copy
  *         不先投回调、loan_commit 退回可改投已有 topic），不再
@@ -488,12 +490,15 @@ typedef struct {
  * 枚举值非法或 depth 超全部分片总容量返回 ERR_INVALID_PARAM，
  * 不静默降级为默认策略。
  * @return 0 成功，ERR_INVALID_PARAM 参数非法，ERR_OVERFLOW topic 表满
+ *         且无可回收空闲条目（显式 QoS 条目本身不被回收）
  */
 int message_bus_set_topic_qos(MessageBus* bus, const char* topic,
                               const TopicQos* qos);
 
 /** 获取 topic 的 QoS 配置。返回内部指针：仅 bus 存活且无人并发
- *  set_topic_qos 时可读，调用方不得写入；不存在返回 NULL。 */
+ *  set_topic_qos 时可读，调用方不得写入；不存在返回 NULL。非显式
+ *  QoS 条目表满时可被回收复用，指针随即指向新 topic——长期持有
+ *  前先 set_topic_qos 标记显式（显式条目不回收）。 */
 const TopicQos* message_bus_get_topic_qos(MessageBus* bus, const char* topic);
 
 /**
