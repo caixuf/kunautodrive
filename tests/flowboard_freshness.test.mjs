@@ -581,4 +581,191 @@ var TS0 = WALL0 / 1000;
   eq('二次重启递增 live', tm3c.observe(frame({ timestamp: TS0 + 8, t_us: 500000 }), 8000, WALL0 + 8000).state, 'live');
 }
 
+
+/* ── R4-N1. 下探-回收净慢爬：非额度下探不许下移段锚点 ── */
+{
+  // 大下探：每 500ms 下探 100ms 仿真量、回收到高水位+1µs，
+  // 净增 2µs/秒。旧实现段增量含下探幅度虚增速率全程 live；
+  // 修复后回收增量只剩 1µs，冻结超阈值 stale 且不再回 live。
+  var tdip = createFreshnessTracker();
+  tdip.observe(frame({ timestamp: TS0, t_us: 10000000 }), 0, WALL0);
+  eq('下探-回收前 live', tdip.observe(frame({ timestamp: TS0 + 1, t_us: 11000000 }), 1000, WALL0 + 1000).state, 'live');
+  var dipPeak = 11000000, dipStates = [];
+  for (var di = 1; di <= 24; di++) {
+    var dnow = 1000 + di * 500;
+    var dtus = di % 2 === 1 ? dipPeak - 100000 : dipPeak + di / 2;
+    if (di % 2 === 0) dipPeak = dtus;
+    dipStates.push(tdip.observe(frame({ timestamp: TS0 + dnow / 1000, t_us: dtus }), dnow, WALL0 + dnow).state);
+  }
+  ok('大下探-回收冻结超阈值后全 stale', dipStates.slice(7).every(function (x) { return x === 'stale'; }));
+
+  // 小下探：每 250ms 下探 3ms 仿真量、回收到高水位+1µs，
+  // 旧实现段速率 3001µs/250ms 恰过下限；修复后同样 stale。
+  var tdip3 = createFreshnessTracker();
+  tdip3.observe(frame({ timestamp: TS0, t_us: 10000000 }), 0, WALL0);
+  tdip3.observe(frame({ timestamp: TS0 + 1, t_us: 11000000 }), 1000, WALL0 + 1000);
+  var dip3Peak = 11000000, dip3States = [];
+  for (var dj = 1; dj <= 32; dj++) {
+    var dnow3 = 1000 + dj * 250;
+    var dtus3 = dj % 2 === 1 ? dip3Peak - 3000 : dip3Peak + 1;
+    if (dj % 2 === 0) dip3Peak = dtus3;
+    dip3States.push(tdip3.observe(frame({ timestamp: TS0 + dnow3 / 1000, t_us: dtus3 }), dnow3, WALL0 + dnow3).state);
+  }
+  ok('小下探-回收冻结超阈值后全 stale', dip3States.slice(15).every(function (x) { return x === 'stale'; }));
+
+  // 从未 live 过的下探-回收：永不报绿，最终 stale
+  var tdip0 = createFreshnessTracker();
+  var dip0Peak = 11000000, dip0States = [];
+  dip0States.push(tdip0.observe(frame({ timestamp: TS0, t_us: dip0Peak }), 0, WALL0).state);
+  for (var dk = 1; dk <= 16; dk++) {
+    var dnow0 = dk * 500;
+    var dtus0 = dk % 2 === 1 ? dip0Peak - 100000 : dip0Peak + 1;
+    if (dk % 2 === 0) dip0Peak = dtus0;
+    dip0States.push(tdip0.observe(frame({ timestamp: TS0 + dnow0 / 1000, t_us: dtus0 }), dnow0, WALL0 + dnow0).state);
+  }
+  ok('下探-回收从未 live', dip0States.indexOf('live') < 0);
+  eq('下探-回收最终 stale', dip0States[dip0States.length - 1], 'stale');
+
+  // timestamp 同构：每 500ms 下探 0.4s、回收到高水位+1ms，
+  // t_us 真推进陪跑。首次下探走额度（新基线），之后额度外
+  // 下探不下移锚点，净慢爬冻结超阈值 stale。
+  var ttsdip = createFreshnessTracker();
+  ttsdip.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  eq('ts 下探-回收前 live', ttsdip.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000).state, 'live');
+  var tsPeak = TS0 + 1, tsDipStates = [];
+  for (var dm = 1; dm <= 24; dm++) {
+    var dnowm = 1000 + dm * 500;
+    var dts = dm % 2 === 1 ? tsPeak - 0.4 : tsPeak + 0.001;
+    if (dm % 2 === 0) tsPeak = dts;
+    tsDipStates.push(ttsdip.observe(frame({ timestamp: dts, t_us: 2000000 + dnowm * 1000 }), dnowm, WALL0 + dnowm).state);
+  }
+  ok('ts 下探-回收冻结超阈值后全 stale', tsDipStates.slice(9).every(function (x) { return x === 'stale'; }));
+
+  // 段失败 burst 变体：闲置 1s 触发换段、250ms 内 burst 2500µs
+  // （段速率恰达下限），净 2501µs/1.25s。净速率不变量拦截，
+  // 冻结超阈值 stale，掐阈值重新获取也被净增量门槛拦截。
+  var tburst2 = createFreshnessTracker();
+  tburst2.observe(frame({ timestamp: TS0, t_us: 10000000 }), 0, WALL0);
+  tburst2.observe(frame({ timestamp: TS0 + 1, t_us: 11000000 }), 1000, WALL0 + 1000);
+  var bPeak = 11000000, bNow = 1000, bStates = [];
+  for (var bc = 0; bc < 10; bc++) {
+    bNow += 1000; bPeak += 1;
+    bStates.push(tburst2.observe(frame({ timestamp: TS0 + bNow / 1000, t_us: bPeak }), bNow, WALL0 + bNow).state);
+    bNow += 250; bPeak += 2500;
+    bStates.push(tburst2.observe(frame({ timestamp: TS0 + bNow / 1000, t_us: bPeak }), bNow, WALL0 + bNow).state);
+  }
+  ok('闲置-burst 净慢爬冻结超阈值后全 stale', bStates.slice(7).every(function (x) { return x === 'stale'; }));
+
+  // 合法小幅时钟修正不误伤：下探后真推进越过高水位自愈 live
+  var tcorr = createFreshnessTracker();
+  tcorr.observe(frame({ timestamp: TS0, t_us: 10000000 }), 0, WALL0);
+  tcorr.observe(frame({ timestamp: TS0 + 1, t_us: 11000000 }), 1000, WALL0 + 1000);
+  tcorr.observe(frame({ timestamp: TS0 + 1.5, t_us: 10900000 }), 1500, WALL0 + 1500);
+  tcorr.observe(frame({ timestamp: TS0 + 2, t_us: 10950000 }), 2000, WALL0 + 2000);
+  eq('下探后真推进越过高水位 live', tcorr.observe(frame({ timestamp: TS0 + 2.5, t_us: 11050000 }), 2500, WALL0 + 2500).state, 'live');
+
+  // 慢放持续推进不误伤：0.02× 连续验证净速率达标，全程 live
+  var tslomo3 = createFreshnessTracker();
+  tslomo3.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  var slomoStates = [];
+  for (var si = 1; si <= 4; si++) {
+    slomoStates.push(tslomo3.observe(
+      frame({ timestamp: TS0 + si, t_us: 1000000 + si * 20000 }),
+      si * 1000, WALL0 + si * 1000).state);
+  }
+  ok('0.02× 慢放持续 live', slomoStates.every(function (x) { return x === 'live'; }));
+}
+
+/* ── R4-N2. 回退额度增量门槛：微增攒时长不攒额度 ── */
+{
+  // 回退 → 每 1.4s 微增 1µs（攒够时长与最近递增）→ 再回退：
+  // 增量差四个数量级，额度不恢复，不许洗回 unknown，循环同理
+  var tmicro = createFreshnessTracker();
+  tmicro.observe(frame({ timestamp: TS0, t_us: 9000000 }), 0, WALL0);
+  tmicro.observe(frame({ timestamp: TS0 + 1, t_us: 10000000 }), 1000, WALL0 + 1000);
+  eq('首次回退 unknown', tmicro.observe(frame({ timestamp: TS0 + 2, t_us: 1000 }), 2000, WALL0 + 2000).state, 'unknown');
+  var mv = 1000;
+  [3400, 4800, 6200].forEach(function (now) {
+    mv++;
+    tmicro.observe(frame({ timestamp: TS0 + now / 1000, t_us: mv }), now, WALL0 + now);
+  });
+  eq('微增攒额度再回退 stale 不洗 unknown', tmicro.observe(frame({ timestamp: TS0 + 6.3, t_us: 100 }), 6300, WALL0 + 6300).state, 'stale');
+  mv = 100;
+  [7700, 9100, 10500].forEach(function (now) {
+    mv++;
+    tmicro.observe(frame({ timestamp: TS0 + now / 1000, t_us: mv }), now, WALL0 + now);
+  });
+  eq('微增循环再回退仍 stale', tmicro.observe(frame({ timestamp: TS0 + 10.6, t_us: 10 }), 10600, WALL0 + 10600).state, 'stale');
+
+  // timestamp 同构：回退后每 1.4s 微增 1ms，再回退不洗 unknown
+  var ttsmicro = createFreshnessTracker();
+  ttsmicro.observe(frame({ timestamp: TS0 + 100, t_us: 1000000 }), 0, WALL0);
+  ttsmicro.observe(frame({ timestamp: TS0 + 101, t_us: 2000000 }), 1000, WALL0 + 1000);
+  eq('ts 首次回退 unknown', ttsmicro.observe(frame({ timestamp: TS0 + 99, t_us: 3000000 }), 2000, WALL0 + 2000).state, 'unknown');
+  [3400, 4800, 6200].forEach(function (now, idx) {
+    ttsmicro.observe(frame({ timestamp: TS0 + 99.001 + idx * 0.001, t_us: 1000000 + now * 1000 }), now, WALL0 + now);
+  });
+  eq('ts 微增攒额度再回退 stale 不洗 unknown', ttsmicro.observe(frame({ timestamp: TS0 + 98, t_us: 8000000 }), 6300, WALL0 + 6300).state, 'stale');
+
+  // 合法慢放重启不误伤：回退后 0.02× 推进超阈值，增量达标，
+  // 二次重启额度照常恢复
+  var tslrestart = createFreshnessTracker();
+  tslrestart.observe(frame({ timestamp: TS0, t_us: 9000000 }), 0, WALL0);
+  tslrestart.observe(frame({ timestamp: TS0 + 1, t_us: 10000000 }), 1000, WALL0 + 1000);
+  tslrestart.observe(frame({ timestamp: TS0 + 2, t_us: 1000 }), 2000, WALL0 + 2000);
+  for (var ri = 1; ri <= 4; ri++) {
+    tslrestart.observe(frame({ timestamp: TS0 + 2 + ri, t_us: 1000 + ri * 20000 }),
+      2000 + ri * 1000, WALL0 + 2000 + ri * 1000);
+  }
+  eq('慢放推进后二次重启 unknown（额度恢复）', tslrestart.observe(frame({ timestamp: TS0 + 6.1, t_us: 1000 }), 6100, WALL0 + 6100).state, 'unknown');
+  eq('二次重启递增 live', tslrestart.observe(frame({ timestamp: TS0 + 7.1, t_us: 21000 }), 7100, WALL0 + 7100).state, 'live');
+}
+
+/* ── R4-N4. 墓碑放宽：推进中消失不闪烁，冻结后消失仍阻挡 ── */
+{
+  // 合法移除 t_us（消失时正在推进）：ts 单独推进全程 live，
+  // 不再 unknown 2s + stale 闪烁
+  var trem = createFreshnessTracker();
+  trem.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  eq('移除前 live', trem.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000).state, 'live');
+  var remStates = [];
+  for (var rs = 2; rs <= 8; rs++) {
+    remStates.push(trem.observe(frame({ timestamp: TS0 + rs }), rs * 1000, WALL0 + rs * 1000).state);
+  }
+  ok('合法移除 t_us 后 ts 单独全程 live 无闪烁', remStates.every(function (x) { return x === 'live'; }));
+
+  // 对称：合法移除 timestamp，t_us 单独推进全程 live
+  var trem2 = createFreshnessTracker();
+  trem2.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  trem2.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000);
+  var rem2States = [];
+  for (var rs2 = 2; rs2 <= 8; rs2++) {
+    rem2States.push(trem2.observe(frame({ t_us: 1000000 + rs2 * 1000000 }), rs2 * 1000, WALL0 + rs2 * 1000).state);
+  }
+  ok('合法移除 timestamp 后 t_us 单独全程 live 无闪烁', rem2States.every(function (x) { return x === 'live'; }));
+
+  // 低频在场：t_us 每 3s 在场且带推进证据，缺席帧 ts 推进陪跑，
+  // 全程 live 不周期 unknown 闪烁
+  var tlow = createFreshnessTracker();
+  tlow.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  tlow.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000);
+  var lowStates = [];
+  for (var lnow = 1500; lnow <= 10000; lnow += 500) {
+    var lo = { timestamp: TS0 + lnow / 1000 };
+    if (lnow % 3000 === 1000) lo.t_us = 1000000 + lnow * 1000;
+    lowStates.push(tlow.observe(frame(lo), lnow, WALL0 + lnow).state);
+  }
+  ok('低频在场 t_us 全程 live 无 unknown 闪烁', lowStates.every(function (x) { return x === 'live'; }));
+
+  // 放宽不洗证据：推进中消失、长缺席后同值重现，冻结续算 stale；
+  // 真推进后自愈 live（冻结后消失仍阻挡见 R3-M2 用例）
+  var treapp = createFreshnessTracker();
+  treapp.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  treapp.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000);
+  eq('推进中消失缺席期 live', treapp.observe(frame({ timestamp: TS0 + 1.5 }), 1500, WALL0 + 1500).state, 'live');
+  eq('长缺席期仍 live', treapp.observe(frame({ timestamp: TS0 + 5 }), 5000, WALL0 + 5000).state, 'live');
+  eq('长缺席同值重现续算冻结 stale', treapp.observe(frame({ timestamp: TS0 + 6, t_us: 2000000 }), 6000, WALL0 + 6000).state, 'stale');
+  eq('重现后真推进 live', treapp.observe(frame({ timestamp: TS0 + 7, t_us: 3000000 }), 7000, WALL0 + 7000).state, 'live');
+}
+
 done();

@@ -218,6 +218,16 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 #scene3d-msg.freshness-banner.tone-warn{background:rgba(77,42,10,.88);border:1px solid#d29922;color:#ffd166}
 #scene3d-msg.freshness-banner.tone-crit{background:rgba(90,22,22,.9);border:1px solid#f85149;color:#ffdcd7}
 #scene3d-msg.freshness-banner.tone-unknown{background:rgba(33,38,45,.9);border:1px solid#484f58;color:#c9d1d9}
+/* 小窗横幅避让图层芯片（R4/X2）：≤1100px 时场景变窄，居中横幅
+ * 与右上 #vis-layer-bar（预测流光/感知点云/规划走廊…）同排重叠，
+ * 文字被盖一半。横幅下移到图层条下方一行（top:52px，图层条
+ * top:10px+高约34px），并缩字/限宽；左侧接管/车道诊断按钮在
+ * x<120px，居中横幅不与之重叠。断点与小窗收 FPS 的 1100px 一致。 */
+@media (max-width:1100px){
+  /* transform 须 !important：scene3d-msg 内联 translate(-50%,-50%)
+   * 会把横幅再上移半高，top:52px 实测仍与图层条重叠 6px。 */
+  #scene3d-msg.freshness-banner{top:52px!important;transform:translateX(-50%)!important;font-size:11px;padding:5px 12px;max-width:calc(100% - 24px);box-sizing:border-box}
+}
 @keyframes alertPulse{0%,100%{opacity:1}50%{opacity:0.5}}
 .card{background:linear-gradient(180deg,#111820,#0d1117);border:1px solid#1a1f2b;border-radius:12px;overflow:hidden;transition:border-color .2s, box-shadow .2s, transform .2s;flex-shrink:0}
 .card:hover{border-color:#252d3a}

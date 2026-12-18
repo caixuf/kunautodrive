@@ -42,7 +42,10 @@
 //     活链路最多多等一段（≤1s）即可自愈，不被冻结期稀释速率永久误杀。
 //     墙钟年龄仍超阈值时（时钟偏斜或残留追赶），跳变式大步前进
 //     （速率 >2.5）不算自愈证据，须再有一段约真实速率的持续推进；
-//     跳到当前时刻（墙钟年龄新鲜）则直接算新数据。
+//     跳到当前时刻（墙钟年龄新鲜）则直接算新数据。非额度回退（下探）
+//     不许下移段锚点、段失败换段时锚点也不许低于高水位：段增量只按
+//     越过高水位的新领地计，「下探→回收到高水位+ε」虚增的段速率
+//     不算推进（R4，下探-回收净慢爬同慢爬口径）。
 //   · scene.t_us 是仿真时钟（微秒），同样按段校验速率：一段观察窗
 //     （≥250ms）内 Δt_us/Δnow ≥ 0.01 倍实时（≥10000µs/秒）且越过
 //     历史高水位才算推进。下限取 0.01 的依据：仿真慢放（0.1×/0.02×）
@@ -57,15 +60,29 @@
 //     「持续单调」按字面执行：冻结（值不变）超过 1.5s 即清
 //     monotonicSince（短暂重复帧/整秒量化不打断），静默无帧同样在
 //     额度判定时按最近递增时刻失效，回退→微增→冻结→再回退攒不
-//     到额度。
+//     到额度。额度恢复还须增量达标（R4）：持续单调窗内净增量
+//     ≥ 速率下限×窗长（t_us ≥10000µs/秒、timestamp ≥0.5 秒/秒），
+//     每 1.4s 微增 1µs 攒时长不攒额度，回退洗 unknown 的路堵死；
+//     真重启后以达标速率推进超阈值，额度照常恢复。
+//   · 推进验证的净速率不变量（R4）：两次验证之间净增量/间隔须
+//     ≥ 速率下限（间隔超阈值时按阈值计，重新获取须带来一整窗
+//     的净增量），否则不算新推进。段失败换段重测只帮首次获取
+//     与真恢复推进重新获取，不许在
+//     持续 live 期间靠「闲置攒段→短时 burst」把净速率摊到下限
+//     以下还续命——成簇/慢放/整秒量化净速率本就达标，不误伤。
 //   · 在场信号须各自有推进证据才报 live：timestamp 推进而 t_us 自始
 //     冻结时只报 unknown（校验中），冻结超阈值转 stale，不留假绿窗。
 //   · 信号中途消失（载荷不再带该字段）保留墓碑（上次值/高水位/
 //     冻结起始/回退额度），不许借消失清掉冻结计时：缺席宽限
 //     （= 冻结阈值 3.5s）内，曾在场且未推进、或已冻结超过 1.5s
-//     的信号仍计入判读——这类信号消失不许让另一信号单独报 live
-//     （刚推进过的信号短暂缺席按字段抖动处理，不打断 live，但
-//     墓碑照样保留续算）；缺席超过宽限才停止阻挡（按数据源改版处理，另一信号可独立报 live），但
+//     的信号仍计入判读——这类信号消失不许让另一信号单独报 live。
+//     消失时正在推进的信号（最近推进距缺席起始 ≤1.5s）则不阻挡、
+//     也不计冻结（R4）：合法移除字段/低频在场（在场帧带推进证据、
+//     缺席帧由另一信号推进陪跑）不再闪 unknown/stale。取舍明示：
+//     「推进中突然被移除」与合法移除不可区分，另一信号可单独
+//     live；但墓碑照样保留，同值重现续算冻结直接 stale，冻结后
+//     才消失的信号仍阻挡（presence toggling 口径不变）。缺席超过
+//     宽限才停止阻挡（按数据源改版处理，另一信号可独立报 live），但
 //     墓碑仍保留：信号以同值重现时续算冻结时长（缺席期一并计入），
 //     presence toggling（在场冻结→缺席→同值重现）无论周期长短
 //     都攒不出假绿；以推进后的值重现则按段速率校验（缺席期仿真
@@ -122,7 +139,9 @@ function _signal() {
     anchorAt: null,
     lastRollbackAt: null,
     monotonicSince: null, // 本轮持续单调推进的起始时刻（回退额度恢复依据）
+    monotonicStartValue: null, // 持续单调窗起始值（锚点单位，额度增量门槛依据）
     lastIncreaseAt: null, // 最近一次值递增的本地时刻（冻结清 monotonicSince 依据）
+    lastAdvanceValue: null, // 最近一次验证推进时的值（锚点单位，净速率不变量依据）
     absentSince: null,  // 信号消失起始时刻（墓碑缺席宽限依据，null=在场/从未出现）
   };
 }
@@ -178,14 +197,23 @@ export function createFreshnessTracker(opts) {
     return sig.absentSince !== null && nowMs - sig.absentSince > thresholdMs;
   }
 
+  // 消失时是否正在推进：最近一次验证推进距缺席起始 ≤1.5s（与持续
+  // 单调口径同值）。这类消失按合法移除/低频在场处理（文件头 R4
+  // 取舍）；冻结超过 1.5s 后才消失的是 toggling 洗白，照常阻挡。
+  function _absentWasAdvancing(sig) {
+    return sig.absentSince !== null && sig.everAdvanced &&
+      sig.lastAdvanceAt !== null &&
+      sig.absentSince - sig.lastAdvanceAt <= MONOTONIC_FREEZE_GRACE_MS;
+  }
+
   // 缺席墓碑是否阻挡另一信号单独报 live：曾在场、缺席未超宽限，
-  // 且从未推进或已冻结超过宽限（1.5s，与持续单调口径同值）。
-  // 刚推进过的信号短暂缺席是字段抖动，不打断 live。
+  // 且消失时未在推进（从未推进，或消失前已冻结超过 1.5s）。
+  // 推进中消失（字段抖动/合法移除/低频在场）不打断 live，
+  // 墓碑保留供同值重现续算冻结。
   function _absentBlocksLive(sig, nowMs) {
     if (sig.value === null || _absentBeyondGrace(sig, nowMs)) return false;
-    if (!sig.everAdvanced) return true;
-    return sig.lastAdvanceAt !== null &&
-      nowMs - sig.lastAdvanceAt > MONOTONIC_FREEZE_GRACE_MS;
+    if (_absentWasAdvancing(sig)) return false;
+    return true;
   }
 
   // 冻结打断持续单调：值不变的帧到达时，若距最近递增已超过宽限，
@@ -194,7 +222,31 @@ export function createFreshnessTracker(opts) {
     if (sig.lastIncreaseAt !== null &&
         nowMs - sig.lastIncreaseAt > MONOTONIC_FREEZE_GRACE_MS) {
       sig.monotonicSince = null;
+      sig.monotonicStartValue = null;
     }
+  }
+
+  // 递增帧记持续单调窗：窗起始值与起始时刻同记，额度恢复时按
+  // 窗内净增量是否达到速率下限×窗长判定（微增攒时长无效）。
+  function _noteIncrease(sig, nowMs, anchorValue) {
+    if (sig.monotonicSince === null) {
+      sig.monotonicSince = nowMs;
+      sig.monotonicStartValue = anchorValue;
+    }
+    sig.lastIncreaseAt = nowMs;
+  }
+
+  // 净速率不变量：距上次验证推进未超冻结阈值时，本次验证须带来
+  // ≥ 速率下限×间隔的净增量；超阈值后重新获取须带来 ≥ 速率下限
+  // ×阈值的净增量（不许掐着阈值刚过用一小口 burst 重新获取，
+  // 帧间没观察到 stale 就续命）。首次获取（从未验证）只过段
+  // 校验，段速率本身达标；之后每次验证都受本不变量约束。
+  // 真恢复推进（实时/慢放/成簇跳变）净增量远超此门槛，最多
+  // 多等一小段攒够净增量。
+  function _netRateOk(sig, nowMs, anchorValue, rateFloorPerSec) {
+    if (sig.lastAdvanceAt === null || sig.lastAdvanceValue === null) return true;
+    var gapMs = Math.min(nowMs - sig.lastAdvanceAt, thresholdMs);
+    return anchorValue - sig.lastAdvanceValue >= rateFloorPerSec * (gapMs / 1000);
   }
 
   // 回退额度：首次回退允许；之后须先持续单调推进超过阈值才恢复。
@@ -202,21 +254,28 @@ export function createFreshnessTracker(opts) {
   // →等额度→再回退），持续单调要求则让 toggling 永远攒不够额度。
   // 静默无帧时冻结帧清不到 monotonicSince，故判定时再按最近递增
   // 时刻复核：距最近递增超过冻结宽限，持续单调已中断，额度不恢复。
-  function _rollbackAllowed(sig, nowMs) {
+  function _rollbackAllowed(sig, nowMs, currentValue, rateFloorPerSec) {
     if (sig.lastRollbackAt === null) return true;
-    if (sig.monotonicSince === null) return false;
+    if (sig.monotonicSince === null || sig.monotonicStartValue === null) return false;
     if (sig.lastIncreaseAt === null ||
         nowMs - sig.lastIncreaseAt > MONOTONIC_FREEZE_GRACE_MS) return false;
-    return nowMs - sig.monotonicSince > thresholdMs;
+    var windowMs = nowMs - sig.monotonicSince;
+    if (windowMs <= thresholdMs) return false;
+    // 增量门槛：窗内净增量须达到速率下限×窗长。每 1.4s 微增 1µs
+    // 能攒够时长与「最近递增」，但增量差四个数量级，额度不恢复。
+    return currentValue - sig.monotonicStartValue >=
+      rateFloorPerSec * (windowMs / 1000);
   }
 
   // 允许的重启回退：新基线，须重新观察推进才报绿。
-  function _applyRollback(sig, nowMs) {
+  function _applyRollback(sig, nowMs, anchorValue) {
     sig.lastRollbackAt = nowMs;
     sig.monotonicSince = nowMs;
+    sig.monotonicStartValue = anchorValue;
     sig.lastIncreaseAt = nowMs;
     sig.firstSeenAt = nowMs;
     sig.lastAdvanceAt = null;
+    sig.lastAdvanceValue = null;
     sig.everAdvanced = false;
   }
 
@@ -237,19 +296,22 @@ export function createFreshnessTracker(opts) {
     ts.value = value; ts.valueSec = vSec;
     if (vSec < prevSec) {
       // 时钟回退：额度内按数据源切换/重启处理（新基线重新校验）；
-      // 额度外只换速率段锚点，高水位保留，toggling 回旧值不算推进。
-      if (_rollbackAllowed(ts, nowMs)) {
-        _applyRollback(ts, nowMs);
+      // 额度外下探不许下移段锚点（R4：否则回收到高水位+ε 的段
+      // 增量含下探幅度，净慢爬虚增段速率），高水位保留，
+      // toggling 回旧值不算推进。锚点与锚点时刻都不动，回收
+      // 增量只按越过锚点/高水位的新领地计。
+      if (_rollbackAllowed(ts, nowMs, prevSec, TS_RATE_MIN)) {
+        _applyRollback(ts, nowMs, vSec);
         ts.peak = vSec;
+        ts.anchorValue = vSec; ts.anchorAt = nowMs;
       } else {
         ts.monotonicSince = null;
+        ts.monotonicStartValue = null;
       }
-      ts.anchorValue = vSec; ts.anchorAt = nowMs;
       return false;
     }
     if (vSec === prevSec) { _noteFrozenFrame(ts, nowMs); return false; } // 冻结帧，段锚点不动
-    if (ts.monotonicSince === null) ts.monotonicSince = nowMs;
-    ts.lastIncreaseAt = nowMs;
+    _noteIncrease(ts, nowMs, vSec);
     var elapsedMs = nowMs - ts.anchorAt;
     var deltaSec = vSec - ts.anchorValue;
     var rate = elapsedMs > 0 ? deltaSec / (elapsedMs / 1000) : 0;
@@ -257,18 +319,22 @@ export function createFreshnessTracker(opts) {
       ? wallNowMs / 1000 - vSec : null;
     var validated = elapsedMs >= TS_SEGMENT_MIN_MS && deltaSec > 0 &&
       rate >= TS_RATE_MIN && vSec > ts.peak &&
+      _netRateOk(ts, nowMs, vSec, TS_RATE_MIN) &&
       // 墙钟仍过期时跳变追赶不算自愈，须约真实速率持续推进（文件头）。
       !(wallAgeSec !== null && wallAgeSec * 1000 > thresholdMs && rate > TS_SKEW_RATE_MAX);
     if (vSec > ts.peak) ts.peak = vSec;
     if (validated) {
       ts.everAdvanced = true; ts.lastAdvanceAt = nowMs;
+      ts.lastAdvanceValue = vSec;
       ts.anchorValue = vSec; ts.anchorAt = nowMs;
       return true;
     }
     if (elapsedMs >= TS_SEGMENT_FAIL_MS) {
       // 本段速率不达标（抖动/慢爬/跳变追赶）：换段重测，活链路恢复
-      // 推进后下一段即可自愈，假推进则每段都过不了。
-      ts.anchorValue = vSec; ts.anchorAt = nowMs;
+      // 推进后下一段即可自愈，假推进则每段都过不了。锚点不许低于
+      // 高水位（R4：下探后小增触发换段也不许把锚点埋到高水位下，
+      // 否则随后回收的段增量仍含下探幅度）。
+      ts.anchorValue = Math.max(vSec, ts.peak); ts.anchorAt = nowMs;
     }
     return false;
   }
@@ -291,34 +357,43 @@ export function createFreshnessTracker(opts) {
     tus.value = value;
     if (value === prev) { _noteFrozenFrame(tus, nowMs); return false; }
     if (value < prev) {
-      if (value < tus.peak / 2 && _rollbackAllowed(tus, nowMs)) {
-        _applyRollback(tus, nowMs);
+      if (value < tus.peak / 2 &&
+          _rollbackAllowed(tus, nowMs, prev, TUS_RATE_MIN_US_PER_SEC)) {
+        _applyRollback(tus, nowMs, value);
         tus.peak = value;
+        tus.anchorValue = value; tus.anchorAt = nowMs;
       } else {
+        // 非额度下探不许下移段锚点（R4）：锚点/锚点时刻都不动，
+        // 回收到高水位+ε 的段增量只剩 ε，下探-回收净慢爬过不了
+        // 速率下限；合法小幅时钟修正后真推进越过高水位仍可自愈。
         tus.monotonicSince = null;
+        tus.monotonicStartValue = null;
       }
-      tus.anchorValue = value; tus.anchorAt = nowMs;
       return false;
     }
-    // value > prev：递增。持续单调计时与段速率校验分开记——慢爬
-    // 也算单调（不影响回退额度口径），但不算推进证据。
-    if (tus.monotonicSince === null) tus.monotonicSince = nowMs;
-    tus.lastIncreaseAt = nowMs;
+    // value > prev：递增。持续单调窗与段速率校验分开记——慢爬
+    // 也算单调窗时长，但额度恢复另有增量门槛（见 _rollbackAllowed），
+    // 慢爬本身更不算推进证据。
+    _noteIncrease(tus, nowMs, value);
     var elapsedMs = nowMs - tus.anchorAt;
     var deltaUs = value - tus.anchorValue;
     var rateUsPerSec = elapsedMs > 0 ? deltaUs / (elapsedMs / 1000) : 0;
     var validated = elapsedMs >= TUS_SEGMENT_MIN_MS && deltaUs > 0 &&
-      rateUsPerSec >= TUS_RATE_MIN_US_PER_SEC && value > tus.peak;
+      rateUsPerSec >= TUS_RATE_MIN_US_PER_SEC && value > tus.peak &&
+      _netRateOk(tus, nowMs, value, TUS_RATE_MIN_US_PER_SEC);
     if (value > tus.peak) tus.peak = value;
     if (validated) {
       tus.everAdvanced = true; tus.lastAdvanceAt = nowMs;
+      tus.lastAdvanceValue = value;
       tus.anchorValue = value; tus.anchorAt = nowMs;
       return true;
     }
     if (elapsedMs >= TUS_SEGMENT_FAIL_MS) {
       // 本段速率不达标（慢爬/冻结后小步恢复）：换段重测，真推进
-      // 下一段即可自愈，慢爬则每段都过不了。
-      tus.anchorValue = value; tus.anchorAt = nowMs;
+      // 下一段即可自愈，慢爬则每段都过不了。锚点不许低于高水位
+      // （R4：下探后小增触发换段也不许埋锚点，回收增量只计
+      // 越过高水位的新领地）。
+      tus.anchorValue = Math.max(value, tus.peak); tus.anchorAt = nowMs;
     }
     // 其余情形（慢爬 / 回到旧高水位）都不算推进，冻结计时继续走，
     // 超阈值判 stale。
@@ -332,6 +407,10 @@ export function createFreshnessTracker(opts) {
   function _frozenMs(sig, nowMs) {
     if (sig.value === null) return null;
     if (_absentBeyondGrace(sig, nowMs)) return null;
+    // 推进中消失的信号缺席期不计冻结（合法移除/低频在场，R4）；
+    // 同值重现时 absentSince 已清，冻结按 lastAdvanceAt 续算，
+    // 缺席期一并计入——放宽只免缺席帧闪烁，不洗重现证据。
+    if (_absentWasAdvancing(sig)) return null;
     var since = sig.lastAdvanceAt !== null ? sig.lastAdvanceAt : sig.firstSeenAt;
     return Math.max(0, nowMs - since);
   }
