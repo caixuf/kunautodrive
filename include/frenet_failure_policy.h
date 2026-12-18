@@ -34,7 +34,12 @@ namespace flowengine {
  * 输入不可信（NaN/Inf/负值）一律按 0 处理：起始速度未知时
  * 封顶 0（停车），command 未知时不给速度。elapsed 为 sim
  * 时钟域失败持续秒数；sim 冻结时 elapsed 不增长，封顶停在
- * 起始速度（不加速），与车辆运动同域。
+ * 起始速度（不加速），与车辆运动同域。时钟回退（bag loop
+ * 重播/seek/sim 重置未重新 init，R5）：elapsed 取本降级段
+ * 历史最大值锁存，封顶只降不升，绝不因时间倒流回锚速；
+ * 回退同时清恢复计数（回退前的成功帧不跨 epoch 计数），
+ * 回退次数进 debug 显形。恢复完成或 clear 后锁存清零，
+ * 下一降级段重新打锚。
  */
 inline constexpr double kFrenetFallbackDecelMps2 = 2.5;
 
@@ -69,8 +74,12 @@ inline constexpr double kFrenetRecoveryMinSpanS = 1.0;
  * on_failure 返回本帧封顶；on_success 在仍降级（观察期）
  * 时返回当前封顶（调用方继续压 command_speed），完成恢复
  * 或本就不降级时返回 -1（不压）。切非 Frenet 模式（泊车/
- * 掉头）由调用方 clear()：替代规划器在工作，不让降级标志
- * 跨模式残留恒 -1；回 Frenet 再失败重新打锚。
+ * 掉头）由调用方 on_non_frenet()（R5）：模式须持续
+ * kFrenetRecoverySuccessFrames 帧或车辆已停稳才 clear，
+ * 一帧模式抖动不清锚（旧口径一帧清锚，模式判定抖动可
+ * 借切换绕过迟滞、回 Frenet 按当前速度重锚回速）；替代
+ * 规划器持续在工作时不让降级标志跨模式残留恒 -1，回
+ * Frenet 再失败重新打锚。clear() 保留给 init/硬重置。
  */
 struct FrenetFailureTracker {
     uint32_t consecutive_failures{0};
@@ -81,6 +90,11 @@ struct FrenetFailureTracker {
     uint64_t recovery_start_us{0};
     bool degraded{false};
     double cap_mps{-1.0}; /* -1=本帧未降级/未封顶 */
+    uint64_t max_elapsed_us{0};   /* 本降级段 elapsed 历史最大值（回退锁存） */
+    uint64_t last_now_us{0};      /* 上一帧时刻（回退检测） */
+    bool has_last_now{false};
+    uint64_t clock_rollbacks{0};  /* 累计回退次数（debug 显形，不清零） */
+    uint32_t non_frenet_frames{0}; /* 连续非 Frenet 模式帧数 */
 
     double on_failure(uint64_t now_us, double ego_v_mps,
                       double command_speed_mps) {
@@ -89,7 +103,11 @@ struct FrenetFailureTracker {
             anchor_us = now_us;
             anchor_speed_mps = ego_v_mps;
             consecutive_failures = 0;
+            max_elapsed_us = 0;
+            has_last_now = false;
         }
+        non_frenet_frames = 0;
+        observe_clock(now_us);
         recovery_successes = 0;
         consecutive_failures++;
         total_failures++;
@@ -108,6 +126,12 @@ struct FrenetFailureTracker {
             cap_mps = -1.0;
             return -1.0;
         }
+        non_frenet_frames = 0;
+        if (observe_clock(now_us)) {
+            /* 时钟回退：回退前成功帧不跨 epoch 计数，恢复
+             * 跨度从本帧重新起算（封顶仍按锁存 elapsed）。 */
+            recovery_successes = 0;
+        }
         if (recovery_successes == 0) recovery_start_us = now_us;
         recovery_successes++;
         const double span_s = now_us >= recovery_start_us
@@ -117,6 +141,8 @@ struct FrenetFailureTracker {
             degraded = false;
             consecutive_failures = 0;
             recovery_successes = 0;
+            max_elapsed_us = 0;
+            has_last_now = false;
             cap_mps = -1.0;
             if (just_recovered) *just_recovered = true;
             return -1.0;
@@ -126,16 +152,52 @@ struct FrenetFailureTracker {
         return cap_mps;
     }
 
+    /* 非 Frenet 模式帧（泊车/掉头替代规划器）：持续达标或
+     * 停稳才清降级，返回本帧是否已清。未降级时恒 true。 */
+    bool on_non_frenet(uint64_t now_us, double ego_v_mps) {
+        if (!degraded) return true;
+        observe_clock(now_us);
+        non_frenet_frames++;
+        const bool stopped = std::isfinite(ego_v_mps) &&
+                             ego_v_mps <= 0.5 && ego_v_mps >= -0.5;
+        if (stopped ||
+            non_frenet_frames >= kFrenetRecoverySuccessFrames) {
+            clear();
+            return true;
+        }
+        return false;
+    }
+
     void clear() {
         degraded = false;
         consecutive_failures = 0;
         recovery_successes = 0;
+        max_elapsed_us = 0;
+        has_last_now = false;
+        non_frenet_frames = 0;
         cap_mps = -1.0;
     }
 
-    double elapsed_s(uint64_t now_us) const {
-        return now_us >= anchor_us
-            ? (double)(now_us - anchor_us) / 1e6 : 0.0;
+    /* 本降级段已锁存的 elapsed（秒）：on_failure/on_success/
+     * on_non_frenet 已 observe 过本帧时刻后调用即为本帧值，
+     * 时钟回退后不回落。 */
+    double elapsed_s(uint64_t /*now_us*/) const {
+        return (double)max_elapsed_us / 1e6;
+    }
+
+private:
+    /* 记录本帧时刻并锁存 elapsed 最大值；返回是否检测到
+     * 时钟回退（now < 上一帧）。 */
+    bool observe_clock(uint64_t now_us) {
+        const bool rollback = has_last_now && now_us < last_now_us;
+        if (rollback) clock_rollbacks++;
+        last_now_us = now_us;
+        has_last_now = true;
+        if (degraded && now_us >= anchor_us) {
+            const uint64_t raw = now_us - anchor_us;
+            if (raw > max_elapsed_us) max_elapsed_us = raw;
+        }
+        return rollback;
     }
 };
 
@@ -144,11 +206,14 @@ struct FrenetFailureTracker {
  *
  * 旧口径降级帧 spd_out 是 v0->cap 线性斜坡铺满 50m，ST 图
  * 失败时原样发布：每帧重生成使实际减速度约 -v²/50，cap=0
- * 时低速段近乎不减速、停车距离无界（蠕行）。本剖面给时间
- * 域下限：超出封顶的速度差按 kFrenetFallbackDecelMps2 在
- * 空间上衰减到 cap，cap=0 时即 sqrt(v0²-2as) 停车剖面，
- * 每帧重生成仍持续以约 2.5m/s² 减速到停；cap>=v0 时不
- * 额外压速（封顶未绑定不强迫减速）。输入不可信按 0。
+ * 时低速段近乎不减速、停车距离无界（蠕行）。本剖面是恒
+ * 减速度空间剖面 v(s)=sqrt(max(cap², v0²-2as))：隐含时间
+ * 减速度 v·dv/ds 恒为 -kFrenetFallbackDecelMps2（到达 cap
+ * 后为 0），cap=0 时即停车剖面，每帧重生成仍持续以约
+ * 2.5m/s² 减速到停。R4 公式 cap+sqrt((v0-cap)²-2as) 只在
+ * cap=0 时成立，cap 接近 v0 时隐含减速度失控（v0=10、
+ * cap=9 时 s=0 处约 -25m/s²），R5 换恒减速度口径。cap>=v0
+ * 时不额外压速（封顶未绑定不强迫减速）。输入不可信按 0。
  */
 inline double frenet_fallback_profile_speed(double cap_mps, double ego_v_mps,
                                             double s_ahead_m) {
@@ -159,10 +224,10 @@ inline double frenet_fallback_profile_speed(double cap_mps, double ego_v_mps,
     const double s = std::isfinite(s_ahead_m) && s_ahead_m > 0.0
                          ? s_ahead_m : 0.0;
     if (v0 <= cap) return cap;
-    const double excess = v0 - cap;
-    const double rest = excess * excess -
+    const double rest = v0 * v0 -
                         2.0 * kFrenetFallbackDecelMps2 * s;
-    return cap + (rest > 0.0 ? std::sqrt(rest) : 0.0);
+    const double floor_sq = cap * cap;
+    return std::sqrt(rest > floor_sq ? rest : floor_sq);
 }
 
 /* Frenet 输出点有限性：bridge 只在 x_path NaN 处截断，s/d/speed

@@ -1611,10 +1611,16 @@ protected:
             g.dbg_topology_known = topo.trusted;
             g.dbg_ref_fresh = ref_fresh;
 
-            const int max_legal_after_drop = (g.upcoming_own_lanes > 0)
+            /* 显式 lane_drop 并线用最后已知拓扑（值域已在解析层
+             * 验过、损坏帧不覆盖旧值；geometry 超龄仍用旧值是
+             * 明说取舍：生产者死亡时并线比不并安全）。upcoming=0
+             * 表示无幸存车道（R5）：max_legal=legal_first-1，
+             * 当前车道必在消失集、120m 内触发并线且禁右移，
+             * 旧口径 >0 条件把该形态排除、显式并线不触发。 */
+            const int max_legal_after_drop = (g.upcoming_own_lanes >= 0)
                 ? std::min(legal_last, legal_first + g.upcoming_own_lanes - 1)
                 : legal_last;
-            const bool lane_drop_ahead = (g.upcoming_own_lanes > 0) &&
+            const bool lane_drop_ahead = (g.upcoming_own_lanes >= 0) &&
                 (g.dist_to_lane_drop_m >= 0.0) &&
                 (g.dist_to_lane_drop_m <= 120.0);
 

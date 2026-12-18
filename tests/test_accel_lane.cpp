@@ -547,6 +547,14 @@ static void test_json_int_policy() {
     CHECK(json_u32_or(1e308, 0) == 0u, "overflow obs id falls back");
     CHECK(json_u32_or(-1.0, 0) == 0u, "negative obs id falls back");
     CHECK(json_u32_or(1.5, 0) == 0u, "fractional obs id falls back");
+    CHECK(flowengine::json_u64_or(42.0, 0) == 42u,
+          "valid lanelet id parses");
+    CHECK(flowengine::json_u64_or(1e308, 0) == 0u,
+          "overflow lanelet id falls back");
+    CHECK(flowengine::json_u64_or(-1.0, 0) == 0u,
+          "negative lanelet id falls back");
+    CHECK(flowengine::json_u64_or(1.5, 0) == 0u,
+          "fractional lanelet id falls back");
 }
 
 static void test_frenet_tracker_hysteresis() {
@@ -622,6 +630,75 @@ static void test_frenet_tracker_hysteresis() {
     CHECK(frenet_fallback_profile_speed(
               std::numeric_limits<double>::quiet_NaN(), 10.0, 0.0) == 10.0,
           "NaN cap treated as stop profile");
+    /* 剖面恒减速度（R5，架构 H1）：cap 接近 v0 时隐含时间
+     * 减速度 v*dv/ds 不得超过 2.5。旧公式 v0=10/cap=9 在
+     * s=0 处约 -25m/s2、0.2m 内压到 cap。 */
+    {
+        const double v0 = 10.0, cap9 = 9.0;
+        CHECK(frenet_fallback_profile_speed(cap9, v0, 0.0) == 10.0,
+              "profile near cap starts at ego speed");
+        /* 到达 cap 的距离 (v0^2-cap^2)/(2a)=3.8m */
+        CHECK(frenet_fallback_profile_speed(cap9, v0, 3.8) <= 9.001 &&
+                  frenet_fallback_profile_speed(cap9, v0, 3.8) >= 9.0,
+              "profile near cap reaches cap at constant-decel distance");
+        CHECK(frenet_fallback_profile_speed(cap9, v0, 0.2) > 9.9,
+              "profile near cap does not slam to cap within 0.2m");
+        bool decel_bounded = true;
+        for (double s = 0.0; s < 3.8; s += 0.05) {
+            const double va = frenet_fallback_profile_speed(cap9, v0, s);
+            const double vb =
+                frenet_fallback_profile_speed(cap9, v0, s + 0.05);
+            const double a_impl = (vb * vb - va * va) / (2.0 * 0.05);
+            if (a_impl < -2.501 || a_impl > 0.001) decel_bounded = false;
+        }
+        CHECK(decel_bounded,
+              "profile implied decel bounded by 2.5 near cap");
+    }
+    /* 时钟回退（R5，两席 G1）：封顶只降不升，恢复计数清零 */
+    {
+        FrenetFailureTracker rb;
+        rb.on_failure(10000000ULL, 15.0, 15.0); /* anchor t=10s */
+        cap = rb.on_failure(15000000ULL, 15.0, 15.0);
+        CHECK(cap == 2.5, "cap decays with elapsed before rollback");
+        cap = rb.on_failure(0ULL, 15.0, 15.0); /* 回退到 0 */
+        CHECK(cap == 2.5 && rb.clock_rollbacks == 1,
+              "clock rollback does not restore anchor speed cap");
+        cap = rb.on_failure(1000000ULL, 15.0, 15.0);
+        CHECK(cap == 2.5, "cap stays latched after rollback epoch");
+        /* 回退清恢复计数：先攒 10 帧成功，再回退一帧成功 */
+        for (int i = 1; i <= 10; ++i)
+            rb.on_success(1000000ULL + (uint64_t)i * 50000ULL, 15.0);
+        CHECK(rb.recovery_successes == 10,
+              "recovery successes counted before rollback");
+        cap = rb.on_success(0ULL, 15.0);
+        CHECK(rb.recovery_successes == 1 && cap == 2.5 && rb.degraded,
+              "rollback resets recovery count, cap stays latched");
+        /* 新 epoch 持续成功仍可恢复（跨度按新 epoch 起算） */
+        bool rec = false;
+        for (int i = 1; i <= 30 && !rec; ++i)
+            cap = rb.on_success((uint64_t)i * 50000ULL, 15.0, &rec);
+        CHECK(rec && !rb.degraded,
+              "sustained success in new epoch recovers");
+    }
+    /* 模式抖动不清锚（R5）：一帧非 Frenet 不清，持续/停稳才清 */
+    {
+        FrenetFailureTracker mf;
+        mf.on_failure(0, 15.0, 15.0);
+        CHECK(!mf.on_non_frenet(50000ULL, 15.0) && mf.degraded,
+              "single non-frenet frame does not clear anchor");
+        cap = mf.on_failure(100000ULL, 15.0, 15.0);
+        CHECK(cap == 14.75, "anchor survives mode flicker");
+        bool cleared = false;
+        for (int i = 1; i <= 30 && !cleared; ++i)
+            cleared = mf.on_non_frenet(100000ULL + (uint64_t)i * 50000ULL,
+                                       15.0);
+        CHECK(cleared && !mf.degraded,
+              "sustained non-frenet mode clears degraded");
+        FrenetFailureTracker ms;
+        ms.on_failure(0, 15.0, 15.0);
+        CHECK(ms.on_non_frenet(50000ULL, 0.0) && !ms.degraded,
+              "stopped in non-frenet mode clears immediately");
+    }
 }
 
 int main() {
