@@ -36,6 +36,7 @@ extern "C" {
 #define LOC_COV_TRACE_MAX            100.0
 #define LOC_DISAGREE_DWELL_S           1.0
 #define LOC_RECOVERY_DWELL_S           LOC_DISAGREE_DWELL_S  /* 恢复迟滞与升级去抖同源，改一处两边对称 */
+#define LOC_DISAGREE_CLEAR_HEALTHY_S   0.2  /* 健康持续此久才清不一致计时：单帧健康闪烁不清（95% 占空比 critical + 50ms 健康闪烁不许永不升级） */
 
 /* ── 原因码（稳定字符串，与 Python 侧 REASON_* 同名）── */
 #define LOC_REASON_OK                "ok"
@@ -125,6 +126,18 @@ bool localization_should_escalate(double disagree_s);
  * fail-open——融合环过载降到 <2Hz、critical 每 600ms 观测一次时
  * 不一致计时每次归零、永远攒不满 dwell，越卡越不降级。间隔本身
  * 不证明 critical 已消失，故不一致计时跨间隔保留。
+ *
+ * 语义明说（R5）：不一致计时是"首尾 critical 跨度"，不是"持续
+ * critical 的连续证明"——两次瞬时 critical 中间隔着未观测期，
+ * 跨度满 dwell 即升级（fail-safe 方向）。健康闪烁同理：单帧非
+ * critical 不清不一致计时，健康须持续 LOC_DISAGREE_CLEAR_HEALTHY_S
+ * 才清；critical 边缘抖动（900ms critical + 50ms 健康循环）照常
+ * 升级。恢复仍须健康持续 LOC_RECOVERY_DWELL_S 且有观测密度
+ * （稀疏健康观测不累计）。
+ *
+ * now_us 契约：monotonic 墙钟微秒，须单调不倒退。倒退被守卫
+ * 兜住（两计时跨度从倒退点重起、本次不动作），不许无符号下溢
+ * 把健康时长算成巨大值瞬间恢复——误接仿真时钟的下限防护。
  */
 typedef struct {
     uint64_t disagree_since_us;  /* 0 = 未在不一致计时 */

@@ -200,13 +200,46 @@ static void test_dwell_sparse_assessment(void) {
     CHECK(action == LOC_DWELL_RECOVER,
           "dense healthy observation recovers after dwell");
 
-    /* critical 中途转健康清不一致计时：再 critical 重新计时。 */
+    /* 健康持续够久清不一致计时：再 critical 重新计时。 */
     memset(&dwell, 0, sizeof(dwell));
     loc_degrade_dwell_assess(&dwell, true, false, t0);
-    loc_degrade_dwell_assess(&dwell, false, false, t0 + 900000);
-    CHECK(loc_degrade_dwell_assess(&dwell, true, false, t0 + 1000000) ==
+    for (uint64_t t = t0 + 100000; t <= t0 + 300000; t += 100000)
+        loc_degrade_dwell_assess(&dwell, false, false, t);
+    CHECK(loc_degrade_dwell_assess(&dwell, true, false, t0 + 400000) ==
               LOC_DWELL_NONE,
-          "healthy interlude resets the disagree dwell");
+          "sustained healthy interlude resets the disagree dwell");
+
+    /* 健康闪烁不清计时（可靠性席探针）：900ms critical + 50ms 健康
+     * 循环、每 50ms 评估，95% 占空比 critical 必须照常升级，
+     * 单帧健康不许把不一致计时清零永不升级。 */
+    memset(&dwell, 0, sizeof(dwell));
+    LocDwellAction flicker = LOC_DWELL_NONE;
+    for (uint64_t t = t0; t <= t0 + 2000000; t += 50000) {
+        bool critical = ((t - t0) % 950000) < 900000;
+        flicker = loc_degrade_dwell_assess(&dwell, critical, false, t);
+        if (flicker == LOC_DWELL_ESCALATE) break;
+    }
+    CHECK(flicker == LOC_DWELL_ESCALATE,
+          "healthy flicker does not starve escalation at 95% critical");
+
+    /* 时间倒退守卫：倒退不许无符号下溢瞬间恢复/升级，两计时
+     * 跨度从倒退点重起。 */
+    memset(&dwell, 0, sizeof(dwell));
+    loc_degrade_dwell_assess(&dwell, false, false, t0 + 500000);
+    CHECK(loc_degrade_dwell_assess(&dwell, false, false, t0) ==
+              LOC_DWELL_NONE,
+          "clock rollback does not instantly recover");
+    CHECK(loc_degrade_dwell_assess(&dwell, false, false, t0 + 500000) ==
+              LOC_DWELL_NONE,
+          "healthy dwell restarts from the rollback point");
+    memset(&dwell, 0, sizeof(dwell));
+    loc_degrade_dwell_assess(&dwell, true, false, t0 + 500000);
+    CHECK(loc_degrade_dwell_assess(&dwell, true, false, t0) ==
+              LOC_DWELL_NONE,
+          "clock rollback does not instantly escalate");
+    CHECK(loc_degrade_dwell_assess(&dwell, true, false, t0 + 500000) ==
+              LOC_DWELL_NONE,
+          "disagree dwell restarts from the rollback point");
 }
 
 int main(void) {

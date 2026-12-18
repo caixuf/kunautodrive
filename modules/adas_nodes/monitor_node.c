@@ -3019,10 +3019,20 @@ static int monitor_init(MessageBus* bus, Transport* transport,
         int64_t period_ms = (int64_t)(1000.0 / g.frequency_hz + 0.5);
         int64_t gate_ms =
             degrade_supervisor_declare_tick_period_ms(period_ms);
-        LOG_INFO("monitor",
-                 "degrade supervisor tick period declared: %lldms "
-                 "(sparse gate %lldms)",
-                 (long long)period_ms, (long long)gate_ms);
+        if (gate_ms < 0) {
+            /* 单所有者冲突：已有声明（双 monitor/重复 init 未 cleanup）
+             * 保留原值，本声明被拒——出声，不假装声明成功。 */
+            LOG_WARN("monitor",
+                     "degrade supervisor tick period %lldms REJECTED: "
+                     "%lldms already declared, keeping existing",
+                     (long long)period_ms,
+                     (long long)degrade_supervisor_declared_tick_period_ms());
+        } else {
+            LOG_INFO("monitor",
+                     "degrade supervisor tick period declared: %lldms "
+                     "(sparse gate %lldms)",
+                     (long long)period_ms, (long long)gate_ms);
+        }
     }
 
     /* 创建 state_file 目录 */
@@ -3195,6 +3205,9 @@ static void monitor_cleanup(void) {
      * 返回 0），随后释放 TaskBase 资源。sysmon / IPC 通道 / remote_stats_mutex
      * 与 taskbase 无关，保持原有清理流程不变。 */
     task_stop(&g.taskbase);
+    /* 释放 tick 周期声明（单所有者槽）：cleanup 后重新 init 才能
+     * 重新声明；stop 不清——stop 后直接 start 时声明仍须生效。 */
+    degrade_supervisor_declare_tick_period_ms(0);
     task_base_destroy(&g.taskbase);
     pem_log_close(&g.pem_log);
     if (g.pem_runtime_open) {

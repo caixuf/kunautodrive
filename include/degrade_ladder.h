@@ -50,11 +50,20 @@
  *     只能走触发方 recover_reason）。L3 不走 supervisor 自动恢复，必须
  *     停稳门禁或触发方显式恢复。自动恢复的"持续健康"必须有观测密度
  *     支撑：tick 间隔超过稀疏门时健康窗重新计时，稀疏 tick 只比首尾
- *     时间戳不算持续观测。稀疏门相对声明周期判定——monitor 必须用
+ *     时间戳不算持续观测；健康窗内还须至少
+ *     DEGRADE_RECOVERY_MIN_OBSERVATIONS 次健康 tick 观测——0.2Hz 这类
+ *     周期长于恢复窗的配置下，首尾两个 tick 跨度再长也只是两次观测，
+ *     不许靠端点时间戳自动恢复（观测数攒够才恢复，fail-safe 延迟）。
+ *     稀疏门相对声明周期判定——monitor 必须用
  *     degrade_supervisor_declare_tick_period_ms() 声明自己的 tick 周期，
  *     有效门 = max(DEGRADE_TICK_MAX_GAP_MS, 2×声明周期)；未声明时门
  *     为 DEGRADE_TICK_MAX_GAP_MS（500ms），1Hz tick 的 embedded 模式
  *     若不声明，每 tick 都重置健康窗、自动恢复永不触发（R3 活性回归）。
+ *     声明是单所有者：已有声明时异值重声明被拒绝（返回 -1、原声明
+ *     保留），同值重声明幂等，声明者 cleanup 时清除释放。
+ *     "全员新鲜"只覆盖已注册进 supervisor 表的节点：从未上报过的
+ *     期望节点不在表里、不可见（期望节点注册表是登记的后续刀），
+ *     合并/验收口径不得把"已注册者新鲜"读成"全队都在"。
  *   - 没有无条件 clear API：旧 degrade_clear() 会清零心跳表让死节点
  *     永不超时、且任意调用方能清掉任意来源的降级，已删除。
  *   - 恢复分权是接口级强制、不是调用方自觉：心跳类 reason 禁止走
@@ -118,6 +127,7 @@ extern "C" {
 #define DEGRADE_RAW_CMD_TIMEOUT_MS   DEGRADE_HB_LOST_MS /**< safety raw_cmd 超时与失联阈值同源（2s） */
 #define DEGRADE_TICK_MAX_GAP_MS      DEGRADE_HB_TIMEOUT_MS /**< 稀疏门下限：tick 间隔超有效门健康窗重置（有效门见 declare_tick_period） */
 #define DEGRADE_TICK_PERIOD_MAX_MS   DEGRADE_RECOVERY_HEALTHY_MS /**< 声明周期上限：周期长于恢复窗时"持续观测"无从谈起，声明再大也按此封顶（门=2×上限仍覆盖 0.2Hz） */
+#define DEGRADE_RECOVERY_MIN_OBSERVATIONS 4 /**< 自动恢复健康窗内最少健康 tick 观测次数：1Hz tick 满 3s 窗有 4-5 次观测；0.2Hz 首尾两 tick 跨 5s 也只有 2 次，不算持续观测 */
 
 /* ══════════════════════════════════════════════════════════ */
 /*  降级状态（全局共享）                                          */
@@ -269,12 +279,23 @@ void degrade_supervisor_tick(int64_t now_ms);
  * 才重置自动恢复健康窗——正常周期内的 tick 不算稀疏（embedded 1Hz
  * tick 间隔 1000ms > 500ms 下限，不声明则健康窗每 tick 重置、自动
  * 恢复永死）；停摆远超声明周期（如 1Hz 声明下停摆 10s）仍重置，
- * 稀疏冒充持续健康的防护不因声明而失效。period_ms <= 0 清除声明，
- * 有效门回到下限。
+ * 稀疏冒充持续健康的防护不因声明而失效。
  *
- * @return 生效后的有效稀疏门（ms），供调用方日志对账。
+ * 所有权（R5）：声明是单所有者槽。无声明时声明成功；同值重声明
+ * 幂等；已有声明时异值重声明被拒绝——任意调用方不许悄悄放宽
+ * 稀疏门，须先由声明者清除（period_ms <= 0，声明者 cleanup 时
+ * 调用）再重新声明。清除后有效门回到下限。当前声明值可经
+ * degrade_supervisor_declared_tick_period_ms() 与 summary 导出对账，
+ * 不必翻日志。信任边界同恢复分权：同进程接口、无身份认证，防的是
+ * 配置漂移/双 monitor 互相覆盖，不防同进程恶意代码。
+ *
+ * @return 生效后的有效稀疏门（ms），供调用方日志对账；
+ *         异值重声明冲突返回 -1（原声明保留）。
  */
 int64_t degrade_supervisor_declare_tick_period_ms(int64_t period_ms);
+
+/** 当前声明的 tick 周期（ms），0 = 未声明。 */
+int64_t degrade_supervisor_declared_tick_period_ms(void);
 
 /**
  * 获取 supervisor 监控摘要（调试输出）。

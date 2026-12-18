@@ -90,6 +90,16 @@ static int64_t g_reason_since_ms[DEGRADE_REASON_MAX + 1];
  * 会让下一次降级被"已健康 >3s"立即清掉（审计 D5）。 */
 static int64_t g_healthy_since_ms;
 static bool    g_healthy_tracking;
+static int     g_healthy_observations;   /* 健康窗内健康 tick 观测次数 */
+static int64_t g_healthy_last_obs_ms;    /* 上次计数的观测时刻（同 now 重复 tick 不重复计数） */
+
+/* 已持 g_degrade_mutex（或初始化期）。健康窗重置的唯一落点：
+ * 追踪标志、观测计数一起清，防残留观测数让新窗提前攒够。 */
+static void healthy_window_reset_locked(void) {
+    g_healthy_tracking = false;
+    g_healthy_observations = 0;
+    g_healthy_last_obs_ms = 0;
+}
 static int64_t g_last_tick_ms;
 static bool    g_last_tick_seen;
 
@@ -125,8 +135,8 @@ static int64_t g_timebase_ref_ms;
 static bool    g_timebase_seen;
 static int64_t g_timebase_rejects;
 
-/* monitor 声明的 tick 周期（0=未声明）。稀疏门相对声明周期判定，
- * 见 degrade_supervisor_declare_tick_period_ms()。 */
+/* monitor 声明的 tick 周期（0=未声明，单所有者槽）。稀疏门相对
+ * 声明周期判定，见 degrade_supervisor_declare_tick_period_ms()。 */
 static int64_t g_tick_period_ms;
 
 /* 临界区内不打日志（R4）：拒绝/表满只计数并登记待发日志，公开 API
@@ -349,7 +359,7 @@ static void degrade_set_level_at_locked(int level, int reason, int64_t now_ms) {
 
     g_reason_level[reason] = level;
     g_reason_since_ms[reason] = now_ms;
-    g_healthy_tracking = false;
+    healthy_window_reset_locked();
     recompute_projection();
 }
 
@@ -386,7 +396,7 @@ bool degrade_recover_reason(int reason, int64_t now_ms) {
     }
     g_reason_level[reason] = DEGRADE_L0;
     g_reason_since_ms[reason] = 0;
-    g_healthy_tracking = false;
+    healthy_window_reset_locked();
     recompute_projection();
     pthread_mutex_unlock(&g_degrade_mutex);
     flush_degrade_logs();
@@ -450,7 +460,7 @@ bool degrade_recover_stalled(int64_t now_ms) {
         g_reason_level[r] = DEGRADE_L0;
         g_reason_since_ms[r] = 0;
     }
-    g_healthy_tracking = false;
+    healthy_window_reset_locked();
     recompute_projection();
     pthread_mutex_unlock(&g_degrade_mutex);
     flush_degrade_logs();
@@ -624,7 +634,7 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
      * 健康窗每 tick 重置、自动恢复永死。 */
     if (g_last_tick_seen &&
         now_ms - g_last_tick_ms > tick_max_gap_locked()) {
-        g_healthy_tracking = false;
+        healthy_window_reset_locked();
     }
     g_last_tick_ms = now_ms;
     g_last_tick_seen = true;
@@ -671,21 +681,34 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
         if (!g_healthy_tracking) {
             g_healthy_tracking = true;
             g_healthy_since_ms = now_ms;
-        } else if (now_ms - g_healthy_since_ms > DEGRADE_RECOVERY_HEALTHY_MS) {
-            for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
-                if (g_reason_level[r] >= DEGRADE_L1 &&
-                    g_reason_level[r] <= DEGRADE_L2 &&
-                    degrade_reason_is_heartbeat_class(r)) {
-                    g_reason_level[r] = DEGRADE_L0;
-                    g_reason_since_ms[r] = 0;
-                }
+            g_healthy_observations = 1;
+            g_healthy_last_obs_ms = now_ms;
+        } else {
+            /* 观测计数：同 now 重复 tick 不是新观测，不许靠重复调用
+             * 攒够观测数。0.2Hz 配置下首尾两 tick 跨 5s 也只有 2 次
+             * 观测——时长够、密度不够，不恢复（R5 架构席 G2）。 */
+            if (now_ms != g_healthy_last_obs_ms) {
+                g_healthy_observations++;
+                g_healthy_last_obs_ms = now_ms;
             }
-            g_healthy_tracking = false;
-            recompute_projection();
-            return;
+            if (now_ms - g_healthy_since_ms > DEGRADE_RECOVERY_HEALTHY_MS &&
+                g_healthy_observations >=
+                    DEGRADE_RECOVERY_MIN_OBSERVATIONS) {
+                for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
+                    if (g_reason_level[r] >= DEGRADE_L1 &&
+                        g_reason_level[r] <= DEGRADE_L2 &&
+                        degrade_reason_is_heartbeat_class(r)) {
+                        g_reason_level[r] = DEGRADE_L0;
+                        g_reason_since_ms[r] = 0;
+                    }
+                }
+                healthy_window_reset_locked();
+                recompute_projection();
+                return;
+            }
         }
     } else {
-        g_healthy_tracking = false;
+        healthy_window_reset_locked();
     }
 
     /* 递进策略（按来源记账，set_level_at 自带同源只升不降） */
@@ -745,10 +768,29 @@ void degrade_supervisor_tick(int64_t now_ms) {
 
 int64_t degrade_supervisor_declare_tick_period_ms(int64_t period_ms) {
     pthread_mutex_lock(&g_degrade_mutex);
+    if (period_ms > 0 && g_tick_period_ms != 0 &&
+        g_tick_period_ms != period_ms) {
+        /* 单所有者：已有声明时异值重声明拒绝，原声明保留——任意
+         * 调用方不许悄悄放宽稀疏门。先清除再声明是唯一改道。 */
+        int64_t existing = g_tick_period_ms;
+        pthread_mutex_unlock(&g_degrade_mutex);
+        LOG_WARN("degrade",
+                 "tick period redeclare %lldms rejected: %lldms already "
+                 "declared (single owner; clear before redeclaring)",
+                 (long long)period_ms, (long long)existing);
+        return -1;
+    }
     g_tick_period_ms = period_ms > 0 ? period_ms : 0;
     int64_t gate = tick_max_gap_locked();
     pthread_mutex_unlock(&g_degrade_mutex);
     return gate;
+}
+
+int64_t degrade_supervisor_declared_tick_period_ms(void) {
+    pthread_mutex_lock(&g_degrade_mutex);
+    int64_t period = g_tick_period_ms;
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return period;
 }
 
 int degrade_supervisor_summary(char* buf, int buf_size) {
@@ -761,8 +803,11 @@ int degrade_supervisor_summary(char* buf, int buf_size) {
 
     pthread_mutex_lock(&g_degrade_mutex);
     int pos = snprintf(buf, buf_size,
-        "degrade: level=%d reason=%s nodes=%d",
-        level, degrade_reason_name(reason), g_supervisor.node_count);
+        "degrade: level=%d reason=%s nodes=%d tick_period=%lldms "
+        "sparse_gate=%lldms healthy_obs=%d",
+        level, degrade_reason_name(reason), g_supervisor.node_count,
+        (long long)g_tick_period_ms,
+        (long long)tick_max_gap_locked(), g_healthy_observations);
 
     for (int i = 0; i < g_supervisor.node_count && pos < buf_size - 30; i++) {
         pos += snprintf(buf + pos, buf_size - pos,

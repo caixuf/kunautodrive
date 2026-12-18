@@ -604,13 +604,27 @@ static void test_stalled_recovery_refuses_stale_table(void) {
 }
 
 static void test_sparse_gate_relative_to_declared_period(void) {
-    /* 声明周期 → 有效门：1Hz 声明门 2000ms；超大声明封顶
-     * 2×DEGRADE_TICK_PERIOD_MAX_MS；清除声明回到 500ms 下限。 */
+    /* 声明周期 → 有效门：1Hz 声明门 2000ms；单所有者——异值重声明
+     * 拒绝且原声明保留，同值幂等；清除后超大声明封顶。 */
     CHECK(degrade_supervisor_declare_tick_period_ms(1000) == 2000,
           "1Hz declared period gives a 2000ms sparse gate");
+    CHECK(degrade_supervisor_declare_tick_period_ms(5000) == -1,
+          "conflicting redeclare is rejected (single owner)");
+    CHECK(degrade_supervisor_declared_tick_period_ms() == 1000,
+          "rejected redeclare keeps the original declaration");
+    CHECK(degrade_supervisor_declare_tick_period_ms(1000) == 2000,
+          "same-value redeclare is idempotent");
+    CHECK(degrade_supervisor_declare_tick_period_ms(0) ==
+              DEGRADE_TICK_MAX_GAP_MS,
+          "owner clears the declaration");
+    CHECK(degrade_supervisor_declared_tick_period_ms() == 0,
+          "cleared declaration reads back as undeclared");
     CHECK(degrade_supervisor_declare_tick_period_ms(100000) ==
               2 * DEGRADE_TICK_PERIOD_MAX_MS,
           "absurd declared period is capped");
+    CHECK(degrade_supervisor_declare_tick_period_ms(0) ==
+              DEGRADE_TICK_MAX_GAP_MS,
+          "clear capped declaration before the recovery scenario");
     CHECK(degrade_supervisor_declare_tick_period_ms(1000) == 2000,
           "re-declare 1Hz period for the recovery scenario");
 
@@ -648,6 +662,35 @@ static void test_sparse_gate_relative_to_declared_period(void) {
     CHECK(degrade_supervisor_declare_tick_period_ms(0) ==
               DEGRADE_TICK_MAX_GAP_MS,
           "clearing the declaration restores the default sparse gate");
+}
+
+/* R5 回归：0.2Hz 观测密度。周期 5s 长于恢复窗 3s，首尾两 tick
+ * 跨度 5s 只是 2 次观测，不许靠端点时间戳自动恢复；观测攒够
+ * DEGRADE_RECOVERY_MIN_OBSERVATIONS 次才恢复。同 now 重复 tick
+ * 不是新观测，不许靠重复调用攒数。时间轴接 92000 之后。 */
+static void test_low_frequency_observation_density(void) {
+    CHECK(degrade_supervisor_declare_tick_period_ms(5000) == 6000,
+          "0.2Hz declared period gives a capped 6000ms sparse gate");
+    refresh_all_heartbeats(100000, NULL);
+    degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 100000);
+    degrade_supervisor_tick(100000);            /* 观测 1 */
+    refresh_all_heartbeats(105000, NULL);
+    degrade_supervisor_tick(105000);            /* 观测 2，跨度 5s > 3s 窗 */
+    for (int i = 0; i < 5; i++)
+        degrade_supervisor_tick(105000);        /* 同 now 重复 tick 不计数 */
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "0.2Hz endpoints alone (2 observations) do not auto-recover");
+    refresh_all_heartbeats(110000, NULL);
+    degrade_supervisor_tick(110000);            /* 观测 3 */
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "3 observations still below the density floor");
+    refresh_all_heartbeats(115000, NULL);
+    degrade_supervisor_tick(115000);            /* 观测 4，密度达标 */
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "0.2Hz recovers once enough healthy observations accumulate");
+    CHECK(degrade_supervisor_declare_tick_period_ms(0) ==
+              DEGRADE_TICK_MAX_GAP_MS,
+          "clear 0.2Hz declaration");
 }
 
 static void test_timebase_ratchet_capped_by_wall_clock(void) {
@@ -770,6 +813,7 @@ int main(int argc, char** argv) {
     test_snapshot_multi_writer_consistent();
     test_stalled_recovery_refuses_stale_table();
     test_sparse_gate_relative_to_declared_period();
+    test_low_frequency_observation_density();
     test_timebase_ratchet_capped_by_wall_clock();  /* 参考进真实墙钟 */
     test_absurd_heartbeat_clamp_does_not_wedge();
 
