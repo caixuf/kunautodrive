@@ -22,6 +22,11 @@ SAMPLE_SCHEMA_V3 = "flowengine.e2e_sample.v3"
 # 对 None 同样按全未知归一哨兵（不直用烘焙 features_v3）。
 # schema_version 必须恰为 1：未来版本同位异义、缺版本带掩码、
 # inf/nan/未知位掩码一律 None（未知），不抛异常崩数据集构建。
+# 损坏样本不捏造（R12）：烘焙 features 存在但不可解析/非有限，
+# 或原始字段（ego/obstacles/control）全缺席时 features_from_sample
+# 显式抛 ValueError，由调用方计数跳过，不用全默认值冒充观测。
+# partial 掩码下未置位字段取值序：scene_context 在场值 > 烘焙
+# features_v3 场景维 > 未知哨兵，不丢弃已烘焙的观测值。
 SCENE_CONTEXT_SCHEMA_V1 = 1
 DF_TL = 1            # tl_state/tl_distance
 DF_LANE_WIDTH = 2
@@ -357,18 +362,61 @@ def features_from_state(state: dict, feature_names: list[str]) -> tuple[list[flo
     raise ValueError(f"unsupported feature schema: {feature_names!r}")
 
 
+_SCENE_KEYS = ("tl_state", "tl_distance", "curvature",
+               "speed_limit", "lane_count", "lane_width",
+               "ego_lane_offset")
+
+
+def _validated_baked(sample: dict, key: str, dim: int) -> list[float] | None:
+    """烘焙特征向量：缺席返回 None；在场但形态/数值损坏显式
+    抛错（不回退默认值捏造样本）。"""
+    if key not in sample:
+        return None
+    feats = sample[key]
+    if not isinstance(feats, list) or len(feats) != dim:
+        raise ValueError(f"sample {key} malformed")
+    vals = []
+    for v in feats:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(v):
+            raise ValueError(f"sample {key} not finite numbers")
+        vals.append(float(v))
+    return vals
+
+
+def _require_raw_fields(sample: dict) -> None:
+    """无烘焙特征时须有原始观测字段；全缺席（只有 label 等）
+    抛错，不用 ego={}/obstacles=[] 全默认值捏造样本。"""
+    ego = sample.get("ego")
+    if isinstance(ego, dict) and any(
+            k in ego for k in ("v", "speed", "y", "heading",
+                               "yaw_rate", "x")):
+        return
+    obstacles = sample.get("obstacles")
+    if isinstance(obstacles, list) and obstacles:
+        return
+    control = sample.get("control")
+    if isinstance(control, dict) and control:
+        return
+    raise ValueError("sample has no baked features and no raw "
+                     "ego/obstacles/control fields")
+
+
 def features_from_sample(sample: dict, feature_names: list[str] | None = None) -> list[float]:
     names = feature_names or sample_feature_names(sample)
     if names == FEATURE_NAMES_V1:
-        features = sample.get("features")
-        if not isinstance(features, list) or len(features) != len(FEATURE_NAMES_V1):
+        vals = _validated_baked(sample, "features",
+                                len(FEATURE_NAMES_V1))
+        if vals is None:
             raise ValueError("sample does not contain v1 features")
-        return [float(value) for value in features]
+        return vals
 
     if names == FEATURE_NAMES_V2:
-        features_v2 = sample.get("features_v2")
-        if isinstance(features_v2, list) and len(features_v2) == len(FEATURE_NAMES_V2):
-            return [float(value) for value in features_v2]
+        vals = _validated_baked(sample, "features_v2",
+                                len(FEATURE_NAMES_V2))
+        if vals is not None:
+            return vals
+        _require_raw_fields(sample)
         return build_v2_features(
             ego=sample.get("ego", {}),
             obstacles=sample.get("obstacles", []),
@@ -377,49 +425,41 @@ def features_from_sample(sample: dict, feature_names: list[str] | None = None) -
         )
 
     if names == FEATURE_NAMES_V3:
-        features_v3 = sample.get("features_v3")
-        # 只有掩码确证为 0（全观测）才直用烘焙 features_v3；
-        # 置位/未知（None：旧样本、畸形掩码、版本不符）一律走
-        # build_v3_features 归一哨兵，未知不冒充全观测。
+        # 烘焙 features_v3 在场先全验（损坏显式抛错，不回退
+        # 默认值捏造）；只有掩码确证为 0（全观测）才直用。
+        # 置位/未知（None：旧样本、畸形掩码、版本不符）场景
+        # 维按 mask 归一哨兵，未知不冒充全观测。
+        baked = _validated_baked(sample, "features_v3",
+                                 len(FEATURE_NAMES_V3))
         mask = defaulted_mask_of(sample)
-        if (isinstance(features_v3, list)
-                and len(features_v3) == len(FEATURE_NAMES_V3)
-                and mask == 0):
-            vals = [float(value) for value in features_v3]
-            if not all(math.isfinite(v) for v in vals):
-                raise ValueError("sample features_v3 not finite")
-            return vals
+        if baked is not None and mask == 0:
+            return baked
         ctx = sample.get("scene_context", {})
-        if (isinstance(features_v3, list)
-                and len(features_v3) == len(FEATURE_NAMES_V3)):
-            # 基础 16 维与场景无关、烘焙值可信；场景 7 维按
-            # mask/未知归一（样本缺 ego/obstacles 时不丢基础维）
-            try:
-                base = [float(v) for v in features_v3[:16]]
-            except (TypeError, ValueError):
-                base = None
-            if base is not None and all(
-                    math.isfinite(v) for v in base):
-                eff = mask if mask is not None else DF_ALL
-                scene = []
-                vals = {k: _float(ctx.get(k, d)) if isinstance(
-                    ctx, dict) else d
-                    for k, d in _SCENE_UNKNOWN.items()}
-                for bit, fields in _DF_FIELDS.items():
-                    if eff & bit:
-                        for f in fields:
-                            vals[f] = _SCENE_UNKNOWN[f]
-                scene = [vals["tl_state"], vals["tl_distance"],
-                         vals["curvature"], vals["speed_limit"],
-                         vals["lane_count"], vals["lane_width"],
-                         vals["ego_lane_offset"]]
-                sent = [_SCENE_UNKNOWN[k] for k in (
-                    "tl_state", "tl_distance", "curvature",
-                    "speed_limit", "lane_count", "lane_width",
-                    "ego_lane_offset")]
-                scene = [v if math.isfinite(v) else sent[i]
-                         for i, v in enumerate(scene)]
-                return base + scene
+        if baked is not None:
+            # 基础 16 维与场景无关、烘焙值可信；场景 7 维未
+            # 置位字段取值序 ctx 在场值 > 烘焙场景维 > 哨兵
+            # （partial 掩码 + ctx 缺字段时不丢烘焙观测值），
+            # 置位/未知一律哨兵。
+            eff = mask if mask is not None else DF_ALL
+            defaulted = {f for bit, fields in _DF_FIELDS.items()
+                         if eff & bit for f in fields}
+            scene = []
+            for i, key in enumerate(_SCENE_KEYS):
+                # 未知（mask None）全哨兵含 ego_lane_offset；
+                # 已知掩码下它无对应位，按 ctx/烘焙观测值用
+                if mask is None or key in defaulted:
+                    scene.append(_SCENE_UNKNOWN[key])
+                elif isinstance(ctx, dict) and key in ctx:
+                    v = ctx[key]
+                    if isinstance(v, bool) or not isinstance(
+                            v, (int, float)) or not math.isfinite(v):
+                        raise ValueError(
+                            f"scene_context {key} not finite number")
+                    scene.append(float(v))
+                else:
+                    scene.append(baked[16 + i])
+            return baked[:16] + scene
+        _require_raw_fields(sample)
         if mask is None:
             # 旧样本 ctx 无契约键时 build 层会按现场构造信任，
             # 样本层须显式标全未知再进 build。

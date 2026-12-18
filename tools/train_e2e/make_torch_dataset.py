@@ -48,6 +48,12 @@ def main() -> int:
     n_defaulted = 0
     n_unknown_ctx = 0
     n_dropped_defaulted = 0
+    # 损坏行不静默消失：跳过计数+原因进 metadata 并打印，
+    # 数据丢失可见（R12）
+    skipped: dict[str, int] = {}
+
+    def skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
     with in_path.open("r", encoding="utf-8") as src, \
          (out_dir / "samples.jsonl").open("w", encoding="utf-8") as dst:
         for line in src:
@@ -57,12 +63,15 @@ def main() -> int:
             try:
                 obj = json.loads(line)
             except ValueError:
+                skip("invalid_json")
                 continue
             if not isinstance(obj, dict):
+                skip("not_object")
                 continue
             y = obj.get("label")
             if isinstance(y, bool) or not isinstance(y, (int, float)) \
                     or not math.isfinite(y):
+                skip("bad_label")
                 continue
             if args.features == "v3":
                 # 不直用烘焙 features_v3：defaulted 置位/未知样本
@@ -71,31 +80,36 @@ def main() -> int:
                 try:
                     x = features_from_sample(obj, FEATURE_NAMES_V3)
                 except (TypeError, ValueError):
+                    skip("bad_features")
                     continue
             else:
                 x = obj.get("features_v2") or obj.get("features")
-                if not isinstance(x, list) or len(x) != n_feat:
+                if not isinstance(x, list) or len(x) != n_feat or any(
+                        isinstance(v, bool)
+                        or not isinstance(v, (int, float)) for v in x):
+                    skip("bad_features")
                     continue
-                try:
-                    x = [float(v) for v in x]
-                except (TypeError, ValueError):
-                    continue
+                x = [float(v) for v in x]
             if len(x) != n_feat or not all(
                     math.isfinite(v) for v in x):
+                skip("non_finite_features")
                 continue
             mask = defaulted_mask_of(obj)
-            if mask is None:
-                n_unknown_ctx += 1
-            elif mask:
-                n_defaulted += 1
+            if mask:
                 if args.drop_defaulted:
+                    # 被丢弃的不计入保留样本的 defaulted 计数
                     n_dropped_defaulted += 1
                     continue
+                n_defaulted += 1
+            elif mask is None:
+                n_unknown_ctx += 1
             dst.write(json.dumps({"features": x, "label": float(y)}) + "\n")
             n += 1
 
+    n_skipped = sum(skipped.values())
     if n < 10:
-        print(f"error: 有效样本仅 {n} 条", file=sys.stderr)
+        print(f"error: 有效样本仅 {n} 条 "
+              f"(skipped={n_skipped} {skipped})", file=sys.stderr)
         return 1
 
     metadata = {
@@ -106,6 +120,8 @@ def main() -> int:
         "scene_context_defaulted_count": n_defaulted,
         "scene_context_unknown_count": n_unknown_ctx,
         "scene_context_dropped_defaulted": n_dropped_defaulted,
+        "skipped_count": n_skipped,
+        "skipped_reasons": skipped,
         "source": str(in_path),
     }
     (out_dir / "metadata.json").write_text(
@@ -114,7 +130,8 @@ def main() -> int:
     )
     print(f"dataset: {n} samples → {out_dir} "
           f"(defaulted_ctx={n_defaulted} unknown_ctx={n_unknown_ctx} "
-          f"dropped_defaulted={n_dropped_defaulted})")
+          f"dropped_defaulted={n_dropped_defaulted} "
+          f"skipped={n_skipped} {skipped})")
     return 0
 
 

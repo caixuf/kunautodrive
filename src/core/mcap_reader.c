@@ -466,6 +466,8 @@ static int account_message(McapReader* r, uint16_t ch_id, uint64_t log_ns) {
  * 内，不再账面条数与分配差一倍。超帽显式 -1 点名，不静默吃
  * 内存。兼容天花板明说：msg 预算是单 chunk 上限，单 chunk
  * 消息数超 16MiB/sizeof(MsgIndexExpect)（约 69 万）显式拒绝。
+ * 预算为稳态分配口径：realloc 增长瞬间旧+新块并存，RSS
+ * 瞬时可达约 1.5 倍预算，仍有界（R12 明说）。
  * SummaryOffset 扫描同理有工作量预算（R11）：group_opcode
  * 每种至多一条（规范口径，重复即拒——N 条 SO 全指向同一组
  * 的二次方扫描在第二条就断），且本趟累计扫描组内记录数有
@@ -516,6 +518,15 @@ typedef struct {
     SummaryGroup so_groups[6]; /* 每 group_opcode 至多一条 */
     int so_n;
     uint64_t so_scan_records; /* 本趟 SO 组扫描累计记录数 */
+    /* Footer 区间真实边界（R12）：本趟实测 DataEnd 记录结束
+     * 偏移、DataEnd 后首条 summary 记录与首条 SummaryOffset
+     * 记录偏移、summary 记录实际结束偏移。footer 声明的
+     * summary_start/summary_offset_start 须与实测对账，不只
+     * 验组落在声明区间内——声明本身说谎进 data 区同样拒绝。 */
+    uint64_t data_end_end;
+    uint64_t first_summary_pos;
+    uint64_t first_so_pos;
+    uint64_t summary_end;
 } IndexState;
 
 static IndexState* index_state(McapReader* r) {
@@ -540,6 +551,32 @@ static void index_reset(McapReader* r) {
     s->chunk_index_records = 0;
     s->so_n = 0;
     s->so_scan_records = 0;
+    s->data_end_end = 0;
+    s->first_summary_pos = 0;
+    s->first_so_pos = 0;
+    s->summary_end = 0;
+}
+
+/* 登记一条顶层记录的真实分区边界（strict 预验与流式交付
+ * 共用）。seen_data_end_before 为本记录之前是否已过 DataEnd。
+ * chunk 内层记录不走这里（属 data 区）。 */
+static void note_record_boundary(McapReader* r, uint8_t op,
+                                 uint64_t rec_pos, uint64_t rec_end,
+                                 int seen_data_end_before) {
+    if (r->framing != MCAP_FRAMING_STD) return;
+    IndexState* s = index_state(r);
+    if (!s) return;
+    if (op == MCAP_OP_DATA_END) {
+        if (!s->data_end_end) s->data_end_end = rec_end;
+        return;
+    }
+    if (!seen_data_end_before || op == MCAP_OP_FOOTER) return;
+    if (op == MCAP_OP_SUMMARY_OFFSET) {
+        if (!s->first_so_pos) s->first_so_pos = rec_pos;
+    } else {
+        if (!s->first_summary_pos) s->first_summary_pos = rec_pos;
+        if (rec_end > s->summary_end) s->summary_end = rec_end;
+    }
 }
 
 static void index_free(McapReader* r) {
@@ -929,7 +966,12 @@ static int reconcile_summary_offsets(McapReader* r,
                                 "summary offset section");
         if (g->start < summary_start ||
             g->start > summary_offset_start ||
-            g->length > summary_offset_start - g->start)
+            g->length > summary_offset_start - g->start ||
+            /* 空组 start 恰等于 summary_offset_start 是指向 SO
+             * 区而非 summary 区（summary 非空时拒绝；summary
+             * 本身为空、两起点重合时才合法） */
+            (g->length == 0 && g->start == summary_offset_start &&
+             summary_start < summary_offset_start))
             return set_error(r, "summary offset group outside "
                                 "summary section (group_opcode %u)",
                              g->group_op);
@@ -941,6 +983,65 @@ static int reconcile_summary_offsets(McapReader* r,
                 return set_error(r, "summary offset groups overlap");
         }
     }
+    return 0;
+}
+
+/* Footer 声明区间与真实边界对账（R12）：summary_start /
+ * summary_offset_start 不只须自洽，还须与本趟实测的 DataEnd
+ * 结束偏移、首条 summary 记录、首条 SummaryOffset 记录精确
+ * 对齐。summary_start 谎报进 data 区（组随之指向 data 区
+ * 记录、双 CRC 按谎报范围重算）在此拒绝，按索引寻址的外部
+ * 消费方不会把 data 区当 summary 区解析。无 summary 记录时
+ * 非零 summary_start 只许等于 SO 区起点（或 Footer 起点）；
+ * 无 SO 记录时非零 summary_offset_start 只许等于 Footer
+ * 起点。summary 记录出现在 SO 之后（summary_end 越过首条
+ * SO）亦拒绝。 */
+static int reconcile_footer_offsets(McapReader* r,
+                                    uint64_t summary_start,
+                                    uint64_t summary_offset_start,
+                                    uint64_t footer_pos) {
+    IndexState* s = index_state(r);
+    if (!s || s->data_end_end == 0)
+        return set_error(r, "footer before DataEnd boundary known");
+    if (summary_start != 0 && summary_start < s->data_end_end)
+        return set_error(r, "footer summary_start %llu inside "
+                            "data section (DataEnd ends %llu)",
+                         (unsigned long long)summary_start,
+                         (unsigned long long)s->data_end_end);
+    if (summary_offset_start != 0 &&
+        summary_offset_start < s->data_end_end)
+        return set_error(r, "footer summary_offset_start %llu "
+                            "inside data section (DataEnd ends %llu)",
+                         (unsigned long long)summary_offset_start,
+                         (unsigned long long)s->data_end_end);
+    if (s->first_summary_pos != 0) {
+        if (summary_start != s->first_summary_pos)
+            return set_error(r, "footer summary_start %llu != "
+                                "first summary record %llu",
+                             (unsigned long long)summary_start,
+                             (unsigned long long)s->first_summary_pos);
+    } else if (summary_start != 0 &&
+               summary_start != (s->first_so_pos ? s->first_so_pos
+                                                 : footer_pos)) {
+        return set_error(r, "footer summary_start %llu but no "
+                            "summary records present",
+                         (unsigned long long)summary_start);
+    }
+    if (s->first_so_pos != 0) {
+        if (summary_offset_start != s->first_so_pos)
+            return set_error(r, "footer summary_offset_start %llu "
+                                "!= first summary offset record %llu",
+                             (unsigned long long)summary_offset_start,
+                             (unsigned long long)s->first_so_pos);
+    } else if (summary_offset_start != 0 &&
+               summary_offset_start != footer_pos) {
+        return set_error(r, "footer summary_offset_start %llu but "
+                            "no summary offset records present",
+                         (unsigned long long)summary_offset_start);
+    }
+    if (s->first_so_pos != 0 && s->summary_end > s->first_so_pos)
+        return set_error(r, "summary records after summary offset "
+                            "section start");
     return 0;
 }
 
@@ -1409,6 +1510,10 @@ static int mcap_preverify(McapReader* r) {
             IndexState* s = index_state(r);
             if (s) s->msg_index_open = 0;
         }
+        note_record_boundary(r, op, (uint64_t)rec_pos,
+                             (uint64_t)rec_pos +
+                                 record_header_size(r) + len64,
+                             saw_data_end);
 
         if (op == MCAP_OP_FOOTER) {
             if (!saw_data_end || len64 != 20) return -1;
@@ -1436,6 +1541,10 @@ static int mcap_preverify(McapReader* r) {
                                 summary_crc, tail_pos) != 0)
                 return -1;
             r->summary_crc_verified = 1;
+            if (reconcile_footer_offsets(r, summary_start,
+                                         summary_offset_start,
+                                         (uint64_t)rec_pos) != 0)
+                return -1;
             if (reconcile_summary_offsets(r, summary_start,
                                           summary_offset_start,
                                           (uint64_t)rec_pos) != 0)
@@ -1604,6 +1713,10 @@ static int mcap_reader_next_impl(McapReader* r, McapMessage* msg) {
             IndexState* s = index_state(r);
             if (s) s->msg_index_open = 0;
         }
+        note_record_boundary(r, op, (uint64_t)rec_pos,
+                             (uint64_t)rec_pos +
+                                 record_header_size(r) + len64,
+                             r->seen_data_end);
 
         if (op == MCAP_OP_FOOTER) {
             if (len64 != 20) return -1;
@@ -1650,6 +1763,11 @@ static int mcap_reader_next_impl(McapReader* r, McapMessage* msg) {
                     return -1;
                 r->summary_crc_verified = 1;
             }
+            if (r->framing == MCAP_FRAMING_STD &&
+                reconcile_footer_offsets(r, summary_start,
+                                         summary_offset_start,
+                                         (uint64_t)rec_pos) != 0)
+                return -1;
             if (r->framing == MCAP_FRAMING_STD &&
                 reconcile_summary_offsets(r, summary_start,
                                           summary_offset_start,

@@ -2104,6 +2104,10 @@ static void r7_record(R7Buf* b, uint8_t op, const R7Buf* payload) {
  * / 9 MetadataIndex 真目标 / 10 MetadataIndex name 说谎
  * / 11 SummaryOffset 重复 group_opcode（二次方扫描形态）
  * / 12 SummaryOffset 空组 start 指向 data 区
+ * / 13 footer summary_start 谎报进 data 区（组本身真实）
+ * / 14 footer summary_offset_start 谎报到 summary 区起点
+ * / 15 空组 start 恰等于 summary_offset_start（指向 SO 区）
+ * / 16 footer summary_start 跳过首批 summary 记录
  * （双 CRC 均按 crafted 内容重算，索引对账须独立挡住）。 */
 static int r7_build_chunk_file(const char* path, const char* compression,
                                uint32_t crc_xor, uint32_t stats_chunks,
@@ -2269,22 +2273,34 @@ static int r7_build_chunk_file(const char* path, const char* compression,
      * index_mode=4: group_op 说谎。 */
     uint8_t group_op = index_mode == 4 ? 8 : 11;
     r7_put(&soff, &group_op, 1);
-    r7_u64(&soff, index_mode == 12 ? 8 : stats_offset);
+    r7_u64(&soff, index_mode == 12 ? 8
+                  : index_mode == 14 ? summary_start
+                  : index_mode == 15 ? summary_offset_start
+                                     : stats_offset);
     uint64_t group_len = summary_offset_start - stats_offset;
     if (index_mode == 5) group_len = 5;        /* 截断宣称 */
     if (index_mode == 6) group_len += 9 + 17;  /* 吞进 SummaryOffset 记录 */
-    if (index_mode == 12) group_len = 0;       /* 空组指 data 区 */
+    if (index_mode == 12 || index_mode == 14 || index_mode == 15)
+        group_len = 0;                         /* 空组形态 */
     r7_u64(&soff, group_len);
     r7_record(&f, 14, &soff);
     if (index_mode == 11) r7_record(&f, 14, &soff);  /* 重复 SO */
     size_t footer_pos = f.len;
+    /* R12: footer 声明区间说谎形态（summary_crc 按谎报范围
+     * 重算真，边界对账须独立挡住） */
+    size_t decl_summary_start = summary_start;
+    size_t decl_summary_offset_start = summary_offset_start;
+    if (index_mode == 13) decl_summary_start = chunk_offset;
+    if (index_mode == 14) decl_summary_offset_start = summary_start;
+    if (index_mode == 16) decl_summary_start = stats_offset;
     R7Buf footer = {{0}, 0};
-    r7_u64(&footer, summary_start);
-    r7_u64(&footer, summary_offset_start);
+    r7_u64(&footer, decl_summary_start);
+    r7_u64(&footer, decl_summary_offset_start);
     r7_u32(&footer, 0);  /* summary_crc 占位，下面回填 */
     r7_record(&f, 2, &footer);
     uint32_t summary_crc = test_crc32(
-        f.buf + summary_start, footer_pos + 9 + 16 - summary_start);
+        f.buf + decl_summary_start,
+        footer_pos + 9 + 16 - decl_summary_start);
     memcpy(f.buf + footer_pos + 9 + 16, &summary_crc, 4);
     r7_put(&f, "\x89MCAP0\r\n", 8);
     return store_file_bytes(path, f.buf, (long)f.len);
@@ -2490,8 +2506,10 @@ static void test_r7_mcap_chunk_boundary(void) {
      * R10: 组长过短/过长、Metadata/AttachmentIndex 假目标与
      * name 说谎同口径（旧形态只验区间+首字节时照常过 strict）；
      * R11: 重复 SummaryOffset（N 条同组重扫二次方形态在第二条
-     * 断）与空组 start 指 data 区（Footer 区间对账）同口径 */
-    for (int im = 2; im <= 12; im++) {
+     * 断）与空组 start 指 data 区（Footer 区间对账）同口径；
+     * R12: footer summary_start/summary_offset_start 谎报与
+     * 空组 start 恰指 SO 区（声明区间对真实边界对账）同口径 */
+    for (int im = 2; im <= 16; im++) {
         if (im == 9) continue;
         ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0, im) == 0,
                "build index lie %d", im);
@@ -2581,10 +2599,9 @@ static void test_r10_empty_loop_and_index_budget(void) {
     r7_u32(&stats, (uint32_t)n_chunks);
     r7_u64(&stats, 0); r7_u64(&stats, 0); r7_u32(&stats, 0);
     r7_record(&tail, 11, &stats);
-    size_t footer_rel = tail.len;
     R7Buf footer = {{0}, 0};
     r7_u64(&footer, summary_start);
-    r7_u64(&footer, summary_start + footer_rel - (9 + stats.len));
+    r7_u64(&footer, 0);  /* 无 SummaryOffset 记录，声明须为 0 */
     r7_u32(&footer, 0);
     r7_record(&tail, 2, &footer);
     r7_put(&tail, "\x89MCAP0\r\n", 8);

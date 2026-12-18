@@ -184,6 +184,11 @@ McapReader* mcap_reader_open(const char* path);
  * group_opcode 至多一条（重复即拒）、组扫描累计记录数
  * 有硬帽、组区间须落在 footer 声明的 summary 区内且不
  * 重叠，crafted 多 SO 文件不能把校验放大成二次方 CPU。
+ * footer 声明的 summary_start/summary_offset_start 须与
+ * 实测真实边界对齐（DataEnd 结束偏移、首条 summary 记录、
+ * 首条 SummaryOffset 记录），声明说谎进 data 区或跳过首批
+ * summary 记录同样拒绝（流式同口径，Footer 处 -1）。索引
+ * 预算为稳态分配口径，realloc 瞬间 RSS 可达约 1.5 倍。
  * 任一不符返回 NULL 且不交付任何消息——CRC 清零降级、payload
  * 翻字节、summary 说谎都在交付前挡住；源文件 open 后被改写
  * 也不影响交付（快照绑定）。私有/旧形态一律拒绝。代价：多
