@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 DURATION="${1:-4}"
-WORK="$ROOT/build/pem_smoke_$$"
+WORK="$BUILD_DIR/pem_smoke_$$"
 PIPELINE="$WORK/pipeline.json"
 LOG="$WORK/launcher.log"
 KEEP_LOG=0
@@ -39,7 +39,7 @@ if [ ! -x "$BUILD_DIR/bin/flow_launcher" ] ||
 fi
 
 echo "INFO: writing production PEM pipeline under $WORK"
-ROOT="$ROOT" PIPELINE="$PIPELINE" PEM_BASE="$WORK/pem" python3 - <<'PY'
+ROOT="$ROOT" BUILD_DIR="$BUILD_DIR" PIPELINE="$PIPELINE" PEM_BASE="$WORK/pem" python3 - <<'PY'
 import json
 import os
 
@@ -47,6 +47,12 @@ root = os.environ["ROOT"]
 with open(os.path.join(root, "config", "pipeline.json"), encoding="utf-8") as f:
     pipeline = json.load(f)
 for process in pipeline["processes"]:
+    # pipeline.json 的插件路径写死 build/lib，按实际 BUILD_DIR 重写，
+    # 构建目录不叫 build 时才找得到 .so（与 launcher_smoke.sh 同口径）。
+    lp = process.get("library_path")
+    if isinstance(lp, str) and lp.startswith("build/lib/"):
+        process["library_path"] = os.path.join(
+            os.environ["BUILD_DIR"], "lib", lp[len("build/lib/"):])
     if process["name"] == "monitor":
         process["params"] = json.dumps({
             "mode": "production", "frequency_hz": 2,
@@ -59,7 +65,8 @@ for process in pipeline["processes"]:
         process["publish"] = [{"topic": "pem/degrade_event", "type": "text"}]
 pipeline["processes"].append({
     "name": "pem_collector",
-    "library_path": "build/lib/libpem_collector_node.so",
+    "library_path": os.path.join(os.environ["BUILD_DIR"], "lib",
+                                 "libpem_collector_node.so"),
     "auto_start": True,
     "subscribe": ["sensor/gps", "fusion/localization", "pem/degrade_event"],
     "params": json.dumps({

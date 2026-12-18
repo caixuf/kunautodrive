@@ -53,21 +53,46 @@ if(WIN32)
 endif()
 
 # ── 头文件目录 ────────────────────────────────────────────────
-# flowcoro 路径优先级：1. 同级目录本地仓库 2. third_party 3. FetchContent下载
-set(_FLOWCORO_INCLUDE_CANDIDATES
-    "${FLOW_ROOT}/../flowcoro/include"
-    "${FLOW_ROOT}/../flowcoro-main/include"
-    "${FLOW_ROOT}/third_party/flowcoro/include"
-    "${FLOWENGINE_BUILD}/_deps/flowcoro-src/include"
-)
-set(FLOWCORO_INCLUDE_DIR "")
-foreach(_cand IN LISTS _FLOWCORO_INCLUDE_CANDIDATES)
-    if(EXISTS "${_cand}/flowcoro/rt_executor.h")
-        set(FLOWCORO_INCLUDE_DIR "${_cand}")
-        message(STATUS "flowcoro include: ${_cand}")
-        break()
+# flowcoro 路径优先级：0. 显式 -DFLOWCORO_INCLUDE_DIR 1. 同级目录本地仓库
+# 2. third_party 3. 主构建目录的 FetchContent 缓存（FLOWENGINE_BUILD 指向处，
+# 与主构建目录叫什么名字无关）。找不到必须在 configure 期报错，绝不静默空
+# include 把问题推迟到编译期才爆头文件缺失。
+set(FLOWCORO_INCLUDE_DIR "" CACHE PATH
+    "Explicit flowcoro include dir (must contain flowcoro/rt_executor.h); empty = auto-detect")
+if(FLOWCORO_INCLUDE_DIR)
+    get_filename_component(FLOWCORO_INCLUDE_DIR "${FLOWCORO_INCLUDE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    if(NOT EXISTS "${FLOWCORO_INCLUDE_DIR}/flowcoro/rt_executor.h")
+        message(FATAL_ERROR
+            "FLOWCORO_INCLUDE_DIR='${FLOWCORO_INCLUDE_DIR}' does not contain "
+            "flowcoro/rt_executor.h. Point it at a flowcoro checkout's include/ "
+            "directory, or leave it empty to auto-detect.")
     endif()
-endforeach()
+    message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} (explicit)")
+else()
+    set(_FLOWCORO_INCLUDE_CANDIDATES
+        "${FLOW_ROOT}/../flowcoro/include"
+        "${FLOW_ROOT}/../flowcoro-main/include"
+        "${FLOW_ROOT}/third_party/flowcoro/include"
+        "${FLOWENGINE_BUILD}/_deps/flowcoro-src/include"
+    )
+    foreach(_cand IN LISTS _FLOWCORO_INCLUDE_CANDIDATES)
+        if(EXISTS "${_cand}/flowcoro/rt_executor.h")
+            set(FLOWCORO_INCLUDE_DIR "${_cand}")
+            message(STATUS "flowcoro include: ${_cand}")
+            break()
+        endif()
+    endforeach()
+    if(NOT FLOWCORO_INCLUDE_DIR)
+        string(REPLACE ";" "\n  " _FLOWCORO_TRIED "${_FLOWCORO_INCLUDE_CANDIDATES}")
+        message(FATAL_ERROR
+            "flowcoro headers not found. Tried:\n  ${_FLOWCORO_TRIED}\n"
+            "Build the main project first and pass -DFLOWENGINE_BUILD=<main build dir> "
+            "(flowcoro is fetched into <main build dir>/_deps/flowcoro-src), clone "
+            "flowcoro next to this repo, or set "
+            "-DFLOWCORO_INCLUDE_DIR=<flowcoro checkout>/include.")
+    endif()
+endif()
 
 include_directories(
     ${FLOW_ROOT}/include

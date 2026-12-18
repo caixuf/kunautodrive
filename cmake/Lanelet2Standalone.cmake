@@ -9,15 +9,38 @@ option(FLOWENGINE_FETCH_LANELET2
 
 # cmake/Lanelet2Standalone.cmake — Lanelet2 without ROS/mrt (D2-03 Prefer A)
 # Builds lanelet2_core + lanelet2_io + lanelet2_projection from source tree.
-# Candidates: third_party/lanelet2 (if fully checked out) → build/_deps/lanelet2-src.
+# Candidates: explicit KUN_LANELET2_SOURCE_DIR → third_party/lanelet2 (if fully
+# checked out) → this build dir's _deps/lanelet2-src → the main build dir's
+# _deps/lanelet2-src (FLOWENGINE_BUILD, plugin subproject only). Never anchor
+# on a hard-coded <source>/build: a differently named build dir must neither
+# silently parasite on, nor miss, another build's fetched sources.
+# Lanelet2 stays optional: unset + not found = real-ID path disabled (below);
+# only an explicitly wrong KUN_LANELET2_SOURCE_DIR is a configure error.
 # matching needs traffic_rules — not linked in this thin knife (see PR out-of-scope).
 
+set(KUN_LANELET2_SOURCE_DIR "" CACHE PATH
+    "Explicit Lanelet2 source tree (must contain lanelet2_core/include/lanelet2_core/LaneletMap.h); empty = auto-detect")
+
 function(kun_find_lanelet2_src out_var)
+  if(KUN_LANELET2_SOURCE_DIR)
+    get_filename_component(_ll2_explicit "${KUN_LANELET2_SOURCE_DIR}"
+      ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    if(NOT EXISTS "${_ll2_explicit}/lanelet2_core/include/lanelet2_core/LaneletMap.h")
+      message(FATAL_ERROR
+        "KUN_LANELET2_SOURCE_DIR='${KUN_LANELET2_SOURCE_DIR}' does not contain "
+        "lanelet2_core/include/lanelet2_core/LaneletMap.h. Point it at a Lanelet2 "
+        "checkout, or leave it empty to auto-detect.")
+    endif()
+    set(${out_var} "${_ll2_explicit}" PARENT_SCOPE)
+    return()
+  endif()
   set(_cands
     "${FLOW_ROOT}/third_party/lanelet2"
     "${CMAKE_BINARY_DIR}/_deps/lanelet2-src"
-    "${FLOW_ROOT}/build/_deps/lanelet2-src"
   )
+  if(DEFINED FLOWENGINE_BUILD)
+    list(APPEND _cands "${FLOWENGINE_BUILD}/_deps/lanelet2-src")
+  endif()
   foreach(_c IN LISTS _cands)
     if(EXISTS "${_c}/lanelet2_core/include/lanelet2_core/LaneletMap.h")
       set(${out_var} "${_c}" PARENT_SCOPE)
@@ -60,7 +83,8 @@ function(kun_add_lanelet2)
     message(STATUS
       "Lanelet2 source not found — flowsim real-ID path disabled at link time.\n"
       "  想启用：cmake -DFLOWENGINE_FETCH_LANELET2=ON ...（联网拉 master，需 libpugixml-dev + libgeographiclib-dev）\n"
-      "  或把源码放到 third_party/lanelet2（须含 lanelet2_core/include/lanelet2_core/LaneletMap.h）")
+      "  或把源码放到 third_party/lanelet2（须含 lanelet2_core/include/lanelet2_core/LaneletMap.h）\n"
+      "  或显式指定 -DKUN_LANELET2_SOURCE_DIR=<Lanelet2 检出目录>")
     set(KUN_HAS_LANELET2 OFF PARENT_SCOPE)
     return()
   endif()

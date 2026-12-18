@@ -94,7 +94,13 @@ static void test_scenario_and_route(const std::string& root) {
     CHECK(flowengine::beside_accel_join(gap, dh, along),
           "east on-ramp join is a beside-lane join");
 
+    // 生成物落到真实构建目录：写死 <root>/build 会让非 build 命名的构建
+    // 目录（或干净 worktree）因目录不存在而写文件失败。
+#ifdef FLOW_BINARY_DIR
+    const std::string xodr = std::string(FLOW_BINARY_DIR) + "/park_to_park_join.xodr";
+#else
     const std::string xodr = root + "/build/park_to_park_join.xodr";
+#endif
     const std::string cmd = "python3 " + root + "/tools/json_to_xodr.py " + scenario +
                             " -o " + xodr;
     CHECK(std::system(cmd.c_str()) == 0, "json_to_xodr writes the scenario");

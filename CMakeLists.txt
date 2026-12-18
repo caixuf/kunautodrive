@@ -222,9 +222,11 @@ endif()
 # =============================================================================
 # flowcoro — C++20 高性能协程库 (https://github.com/caixuf/flowcoro)
 # 查找顺序：
+#   0. -DKUN_FLOWCORO_SOURCE_DIR=<flowcoro 检出目录>（显式指定，写错直接报错）
 #   1. ../flowcoro  (与FlowEngine同级目录的本地仓库，无网络依赖)
-#   2. third_party/flowcoro (vendored)
-#   3. FetchContent 从 GitHub 拉取（需要网络）
+#   2. ${CMAKE_BINARY_DIR}/_deps/flowcoro-src（本构建目录的 FetchContent 缓存）
+#   3. third_party/flowcoro (vendored)
+#   4. FetchContent 从 GitHub 拉取（需要网络）
 # =============================================================================
 # 关闭 flowcoro 自身的测试/示例/文档，只编译核心库
 set(FLOWCORO_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
@@ -237,12 +239,28 @@ if(WIN32)
     set(FLOWENGINE_COMPAT_WIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include/compat_win" CACHE PATH "" FORCE)
 endif()
 
-# 候选路径：同级目录 > build cache > third_party > FetchContent
-set(_FLOWCORO_CANDIDATES
-    "${CMAKE_CURRENT_SOURCE_DIR}/../flowcoro"
-    "${CMAKE_CURRENT_SOURCE_DIR}/build/_deps/flowcoro-src"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flowcoro"
-)
+set(KUN_FLOWCORO_SOURCE_DIR "" CACHE PATH
+    "Explicit flowcoro source tree (must contain include/flowcoro/rt_executor.h); empty = auto-detect")
+if(KUN_FLOWCORO_SOURCE_DIR)
+    get_filename_component(KUN_FLOWCORO_SOURCE_DIR "${KUN_FLOWCORO_SOURCE_DIR}"
+        ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(NOT EXISTS "${KUN_FLOWCORO_SOURCE_DIR}/include/flowcoro/rt_executor.h")
+        message(FATAL_ERROR
+            "KUN_FLOWCORO_SOURCE_DIR='${KUN_FLOWCORO_SOURCE_DIR}' does not contain "
+            "include/flowcoro/rt_executor.h. Point it at a flowcoro checkout, or leave "
+            "it empty to auto-detect (../flowcoro, third_party/flowcoro, or FetchContent).")
+    endif()
+    set(_FLOWCORO_CANDIDATES "${KUN_FLOWCORO_SOURCE_DIR}")
+else()
+    # 候选路径：同级目录 > 本构建目录的 FetchContent 缓存 > third_party > FetchContent。
+    # 缓存路径必须锚定 CMAKE_BINARY_DIR：写死源码树下 build/_deps 会让非 build 命名的
+    # 构建目录寄生旧构建的依赖，且插件子项目在新构建目录里找不到 flowcoro 头文件。
+    set(_FLOWCORO_CANDIDATES
+        "${CMAKE_CURRENT_SOURCE_DIR}/../flowcoro"
+        "${CMAKE_BINARY_DIR}/_deps/flowcoro-src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flowcoro"
+    )
+endif()
 set(_FLOWCORO_FOUND_LOCAL FALSE)
 foreach(_cand IN LISTS _FLOWCORO_CANDIDATES)
     if(EXISTS "${_cand}/include/flowcoro/rt_executor.h")
@@ -263,6 +281,15 @@ if(NOT _FLOWCORO_FOUND_LOCAL)
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(flowcoro)
+endif()
+
+if(NOT EXISTS "${flowcoro_SOURCE_DIR}/include/flowcoro/rt_executor.h")
+    message(FATAL_ERROR
+        "flowcoro headers not found under '${flowcoro_SOURCE_DIR}' (expected "
+        "include/flowcoro/rt_executor.h). Clone flowcoro next to this repo "
+        "(../flowcoro), vendor it at third_party/flowcoro, set "
+        "-DKUN_FLOWCORO_SOURCE_DIR=<flowcoro checkout>, or allow FetchContent "
+        "network access.")
 endif()
 
 # flowcoro >= 9a7d9ea 已修复 Windows 下的 0ms 字面量问题，无需再打补丁
@@ -1358,7 +1385,8 @@ if(ESMINI_RMLIB_TEST)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/esmini/EnvironmentSimulator/Libraries/esminiRMLib
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(test_viaduct_join PRIVATE
-        FLOW_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+        FLOW_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        FLOW_BINARY_DIR="${CMAKE_BINARY_DIR}")
     target_link_libraries(test_viaduct_join m ${ESMINI_RMLIB_TEST} ${CJSON_LIBRARIES})
     add_test(NAME viaduct_join_tests COMMAND test_viaduct_join)
     set_tests_properties(viaduct_join_tests PROPERTIES TIMEOUT 60)

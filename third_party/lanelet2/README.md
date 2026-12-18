@@ -18,7 +18,7 @@
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFLOWENGINE_FETCH_LANELET2=ON
 cmake --build build -j"$(nproc)"
 FLOWENGINE_FETCH_LANELET2=ON bash build.sh release   # 或让 build.sh 把开关转发给插件子项目
-# 源码落到 build/_deps/lanelet2-src（候选链第二级），插件 configure 会直接命中、不重复拉
+# 源码落到 <构建目录>/_deps/lanelet2-src，插件 configure 经 FLOWENGINE_BUILD 直接命中、不重复拉
 
 # 路 2：手动放源码（离线/要锁版本时）
 git clone --depth 1 https://github.com/fzi-forschungszentrum-informatik/Lanelet2.git \
