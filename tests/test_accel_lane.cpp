@@ -761,6 +761,65 @@ static void test_frenet_tracker_hysteresis() {
                   std::isfinite(seg.jerk_mps3) &&
                   seg.dt_s <= flowengine::kFrenetFallbackDtMaxS,
               "recompute huge inputs bounded");
+        /* 零长段速度跳变显形（R7 可靠性）：ds=0 内 10->0
+         * 是最陡段，旧口径报 a=0/jerk=0 假平静；现按
+         * 方向取钳界，v 不变才 a=0。 */
+        FrenetFallbackRecompute zero_dec;
+        seg = zero_dec.next(0.0, 10.0, 0.0);
+        CHECK(seg.a_mps2 == -flowengine::kFrenetFallbackDecelMaxMps2 &&
+                  seg.dt_s == 0.1 && seg.jerk_mps3 == 0.0,
+              "recompute zero-ds decel jump at decel bound");
+        FrenetFallbackRecompute zero_acc;
+        seg = zero_acc.next(0.0, 0.0, 10.0);
+        CHECK(seg.a_mps2 == flowengine::kFrenetFallbackAccelMaxMps2,
+              "recompute zero-ds accel jump at accel bound");
+        FrenetFallbackRecompute neg_ds;
+        seg = neg_ds.next(-5.0, 10.0, 0.0);
+        CHECK(seg.a_mps2 == -flowengine::kFrenetFallbackDecelMaxMps2,
+              "recompute negative-ds decel jump at decel bound");
+        FrenetFallbackRecompute tiny_ds;
+        seg = tiny_ds.next(1e-7, 10.0, 0.0);
+        CHECK(seg.a_mps2 == -flowengine::kFrenetFallbackDecelMaxMps2,
+              "recompute tiny-ds decel jump at decel bound");
+        FrenetFallbackRecompute nan_ds;
+        seg = nan_ds.next(std::numeric_limits<double>::quiet_NaN(),
+                          10.0, 0.0);
+        CHECK(seg.a_mps2 == -flowengine::kFrenetFallbackDecelMaxMps2 &&
+                  std::isfinite(seg.jerk_mps3),
+              "recompute nan-ds decel jump at decel bound");
+        FrenetFallbackRecompute zero_flat;
+        seg = zero_flat.next(0.0, 5.0, 5.0);
+        CHECK(seg.a_mps2 == 0.0 && seg.jerk_mps3 == 0.0,
+              "recompute zero-ds unchanged speed stays zero");
+        /* 零长跳变作后续段：jerk 按名义 dt 重算显形且有界 */
+        FrenetFallbackRecompute mid_jump;
+        seg = mid_jump.next(5.0, 10.0, 9.0);
+        seg = mid_jump.next(0.0, 9.0, 0.0);
+        CHECK(seg.a_mps2 == -flowengine::kFrenetFallbackDecelMaxMps2 &&
+                  std::fabs(seg.jerk_mps3 + 21.0) < 1e-9,
+              "recompute mid zero-ds jump jerk visible bounded");
+        /* 首段 a/jerk 自洽（R7 可靠性）：首段陡降 a 钳 -4、
+         * jerk 字段 0，首点回填 first_a 后发布序列隐含
+         * jerk (a1-a0)/dt=0 不超 ±25；旧 a0=0 隐含 -38。 */
+        FrenetFallbackRecompute first_steep;
+        seg = first_steep.next(1.0, 10.0, 9.0);
+        CHECK(seg.a_mps2 == -flowengine::kFrenetFallbackDecelMaxMps2 &&
+                  seg.jerk_mps3 == 0.0 &&
+                  first_steep.first_a_mps2 == seg.a_mps2 &&
+                  std::fabs((seg.a_mps2 -
+                             first_steep.first_a_mps2) /
+                            seg.dt_s) <=
+                      flowengine::kFrenetFallbackJerkMaxMps3,
+              "recompute first segment a backfill jerk consistent");
+        const double a0 = first_steep.first_a_mps2;
+        const double a1 = seg.a_mps2;
+        const double dt1 = seg.dt_s;
+        seg = first_steep.next(5.0, 9.0, 8.0);
+        CHECK(std::fabs((a1 - a0) / dt1) <=
+                      flowengine::kFrenetFallbackJerkMaxMps3 &&
+                  std::fabs(seg.jerk_mps3) <=
+                      flowengine::kFrenetFallbackJerkMaxMps3,
+              "recompute published a sequence implied jerk bounded");
     }
 }
 

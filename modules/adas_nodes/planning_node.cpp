@@ -3812,6 +3812,14 @@ protected:
                             points[i].jerk = (float)seg.jerk_mps3;
                             points[i].t_rel_us = seg.t_rel_us;
                         }
+                        /* 首点 a 回填首段 a（R7）：首段 jerk=0
+                         * 须与发布 a 序列自洽，旧口径 a0=0 使
+                         * 隐含 jerk (a1-0)/dt 可超 ±25 宣称界；
+                         * 与 smooth a_out[0]=a_out[1] 同口径。
+                         * 单点轨迹无首段，a0=0 不变。 */
+                        if (n_pts >= 2)
+                            points[0].a =
+                                (float)recompute.first_a_mps2;
                     }
                 }
 #endif /* HAVE_FRENET */

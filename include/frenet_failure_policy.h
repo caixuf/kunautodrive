@@ -247,11 +247,16 @@ inline double frenet_fallback_profile_speed(double cap_mps, double ego_v_mps,
  *   有界、单调），点距异常小段 dt 取下限防 jerk 爆炸；
  * - jerk 钳 ±kFrenetFallbackJerkMax（降级减速度 2.5 在
  *   名义 0.1s 点周期内建立即 25，取此为界）；首段无前段
- *   a，jerk=0（与 smooth a_out[0]=a_out[1] 同口径，不再
- *   人造 prev_a=0 起步尖峰）；
+ *   a，jerk=0，且首点 a 须由调用方回填首段 a
+ *   （first_a_mps2，与 smooth a_out[0]=a_out[1] 真同口径；
+ *   R6 首点 a 写死 0 而首段 jerk=0，发布序列隐含 jerk
+ *   (a1-0)/dt 可达 -38 超宣称界，R7 收口）；
  * - t_rel_us 饱和到 uint32 上限，强转前钳制、永不回绕。
- * 输入非有限/负速度按 0，ds 非正/非有限按零长段（a=0、
- * dt 名义 0.1s），输出恒有限、t_rel 单调不减。
+ * 输入非有限/负速度按 0；ds 非正/非有限/极小按零长段
+ * （dt 名义 0.1s），但零距离内速度跳变是最陡段而非
+ * 平静段（R7）：v 跳变时 a 按方向取钳界（降速
+ * -kFrenetFallbackDecelMax、升速 +kFrenetFallbackAccelMax），
+ * v 不变才 a=0。输出恒有限、t_rel 单调不减。
  */
 inline constexpr double kFrenetFallbackAccelMaxMps2 = 3.0;
 inline constexpr double kFrenetFallbackDecelMaxMps2 = 4.0;
@@ -270,6 +275,9 @@ struct FrenetFallbackRecompute {
     double t_acc_s{0.0};
     double prev_a_mps2{0.0};
     bool has_prev{false};
+    /* 首段 a：调用方回填 points[0].a 用（首点 jerk=0 与
+     * 发布 a 序列隐含 jerk 同口径，见上）。无段时 0。 */
+    double first_a_mps2{0.0};
 
     FrenetFallbackSegment next(double ds_m, double v_prev_mps,
                                double v_cur_mps) {
@@ -295,6 +303,12 @@ struct FrenetFallbackRecompute {
                 dt = kFrenetFallbackDtMaxS;
             if (dt < kFrenetFallbackDtMinS) dt = kFrenetFallbackDtMinS;
             seg.dt_s = dt;
+        } else if (v_cur < v_prev) {
+            /* 零长/负/非有限 ds 内降速跳变：最陡段显形，
+             * 不报 a=0 的假平静（R7）。dt 名义 0.1s。 */
+            seg.a_mps2 = -kFrenetFallbackDecelMaxMps2;
+        } else if (v_cur > v_prev) {
+            seg.a_mps2 = kFrenetFallbackAccelMaxMps2;
         }
         if (has_prev) {
             double jerk = (seg.a_mps2 - prev_a_mps2) / seg.dt_s;
@@ -308,6 +322,7 @@ struct FrenetFallbackRecompute {
                 jerk = -kFrenetFallbackJerkMaxMps3;
             seg.jerk_mps3 = jerk;
         }
+        if (!has_prev) first_a_mps2 = seg.a_mps2;
         prev_a_mps2 = seg.a_mps2;
         has_prev = true;
         t_acc_s += seg.dt_s;
