@@ -2,7 +2,7 @@
 // FlowBoard — Entry Point ES Module
 // ═══════════════════════════════════════════════════════════════
 // Imports from sub-modules
-import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode, resetCamera, resetMapView, closeNPCDetail, setPerfTier, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
+import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode as setVisCameraMode, resetCamera, resetMapView, closeNPCDetail, setPerfTier, getPerfTier, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
 import { initCharts, updateCharts, onChartTopicChange, onChartRangeChange, setTopoData as setTopoDataChart } from './charts.js';
 import { safeCall, reportDiag, clearDiag, _auditSceneMaterials } from './utils.js';
 import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/core/DeadReckon.js';
@@ -14,6 +14,16 @@ import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
 import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
+import {
+  CAMERA_LABELS, normalizeCameraMode, sceneViewForCamera, cameraForSceneView,
+  normalizePerfTier, perfTierStatusText, normalizeEnvironment,
+  VIS_LAYERS, VIS_LAYER_LABELS, normalizeVisLayer, normalizePerceptionMode,
+  PERCEPTION_MODE_LABELS, minimapLabelText, normalizeIncidentTrace,
+  incidentEventPct, filterIncidentEvents, incidentAxisLabel,
+  incidentEventTimeLabel,
+  evaluateLaneDiag, evaluateGameHud, gameEntryGate, shouldReleaseGameOn,
+  resolveShortcut, freshnessPrefix,
+} from './observe.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
 try {
@@ -34,6 +44,154 @@ function escapeHtml(v) {
   return String(v == null ? '' : v)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/* ═══════════════════════════════════════════════════════════════
+ * F1 观察页四组件 UI 同步层（判读在 observe.js，这里只同步 DOM）
+ * 相机/视图/图层/感知源/画质的「当前态」只从这一处写按钮状态：
+ * 先让真实渲染层切换，再按读回/校验结果标 active + aria-pressed，
+ * 不许按钮先亮、画面没切（假切换）。
+ * ═══════════════════════════════════════════════════════════════ */
+var _cameraMode = 'chase';
+var _last3dCamera = 'chase';
+var _prePreviewCamera = null;
+var _preGameCamera = null;
+
+function _setSceneStatus(text, tone) {
+  var el = document.getElementById('scene-view-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'scene-view-status' + (tone ? ' tone-' + tone : '');
+  el.title = text || '';
+}
+
+function _syncCameraButtons() {
+  var view = sceneViewForCamera(_cameraMode);
+  document.querySelectorAll('#scene-view-btns [data-view]').forEach(function (b) {
+    var on = b.dataset.view === view;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('#cam-mode-btns [data-cam]').forEach(function (b) {
+    var on = b.dataset.cam === _cameraMode;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+/** 相机切换单入口：按钮/键盘/预览/接管全走这里，视图分段随之同步。 */
+function applyCameraMode(mode, opts) {
+  opts = opts || {};
+  var m = normalizeCameraMode(mode);
+  if (!m) {
+    if (!opts.silent) toast('未知相机模式：' + mode);
+    _syncCameraButtons();
+    return false;
+  }
+  _cameraMode = m;
+  if (m !== 'bev') _last3dCamera = m;
+  setVisCameraMode(m);
+  _syncCameraButtons();
+  if (!opts.silent) {
+    _setSceneStatus('相机：' + CAMERA_LABELS[m] +
+      (m === 'bev' ? '（正交鸟瞰，车头朝上）' : ''), 'ok');
+  }
+  return true;
+}
+
+function switchSceneView(view) {
+  var cam = cameraForSceneView(view, _last3dCamera);
+  if (!cam) { toast('未知场景视图：' + view); _syncCameraButtons(); return; }
+  applyCameraMode(cam);
+}
+
+/** 图层按钮按渲染层读回值同步，不按点击假设。 */
+function _syncLayerButtons() {
+  VIS_LAYERS.forEach(function (layer) {
+    var btn = document.getElementById('layer-btn-' + layer);
+    if (!btn) return;
+    var on = true;
+    if (window.visApp && typeof window.visApp.getLayerVisibility === 'function') {
+      on = window.visApp.getLayerVisibility(layer) !== false;
+    }
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.title = VIS_LAYER_LABELS[layer] + '图层：' + (on ? '开' : '关') + '（点击切换）';
+  });
+  var mode = 'diff';
+  if (window.visApp && typeof window.visApp.getPerceptionMode === 'function') {
+    mode = normalizePerceptionMode(window.visApp.getPerceptionMode()) || 'diff';
+  }
+  ['gt', 'perception', 'diff'].forEach(function (m) {
+    var b = document.getElementById('perc-mode-' + m);
+    if (!b) return;
+    b.classList.toggle('active', m === mode);
+    b.setAttribute('aria-pressed', m === mode ? 'true' : 'false');
+  });
+}
+
+function toggleVisLayer(layer, btn) {
+  var key = normalizeVisLayer(layer);
+  if (!key) { toast('未知图层：' + layer); return; }
+  if (!window.visApp || typeof window.visApp.setLayerVisibility !== 'function') {
+    toast('3D 图层层未就绪，' + VIS_LAYER_LABELS[key] + '未切换');
+    _syncLayerButtons();
+    return;
+  }
+  var current = window.visApp.getLayerVisibility(key) !== false;
+  window.visApp.setLayerVisibility(key, !current);
+  var actual = window.visApp.getLayerVisibility(key) !== false;
+  _syncLayerButtons();
+  if (actual === current) {
+    toast(VIS_LAYER_LABELS[key] + '图层切换未生效');
+    _setSceneStatus(VIS_LAYER_LABELS[key] + '图层切换未生效', 'warn');
+  } else {
+    _setSceneStatus(VIS_LAYER_LABELS[key] + '图层：' + (actual ? '开' : '关'), 'ok');
+  }
+}
+
+function setPerceptionModeUI(mode) {
+  var m = normalizePerceptionMode(mode);
+  if (!m) { toast('未知感知源：' + mode); _syncLayerButtons(); return; }
+  if (!window.visApp || typeof window.visApp.setPerceptionMode !== 'function') {
+    toast('3D 感知层未就绪，感知源未切换');
+    _syncLayerButtons();
+    return;
+  }
+  window.visApp.setPerceptionMode(m);
+  var actual = normalizePerceptionMode(window.visApp.getPerceptionMode());
+  _syncLayerButtons();
+  _setSceneStatus('感知源：' + PERCEPTION_MODE_LABELS[actual || m],
+    actual === m ? 'ok' : 'warn');
+}
+
+/** 画质档 UI 同步：手动选档与 PHM 自动降档/软件渲染启动都走这里，
+ *  下拉框永远显示真实档位；自动降档不覆盖用户保存的偏好。 */
+function _syncPerfTierUI(tier, source) {
+  var t = normalizePerfTier(tier);
+  if (!t) return;
+  var sel = document.getElementById('perf-tier-select');
+  if (sel) sel.value = t;
+  _setSceneStatus(perfTierStatusText(t, source),
+    (source === 'phm' || source === 'software') ? 'warn' : 'ok');
+}
+
+window.addEventListener('flowboard:perf-tier', function (e) {
+  var d = (e && e.detail) || {};
+  _syncPerfTierUI(d.tier, d.source);
+});
+
+/** init3DScene 后把工具栏/图层/小地图/车道诊断与真实渲染态对齐。 */
+function syncObserveControls() {
+  applyCameraMode(_cameraMode, { silent: true });
+  _syncLayerButtons();
+  _syncPerfTierUI(getPerfTier(), 'manual');
+  if (typeof laneDiagOn !== 'undefined' && laneDiagOn) setLaneDiagVisible(true);
+  var label = document.getElementById('minimap-label');
+  if (label) {
+    label.textContent = minimapLabelText(
+      _freshnessResult && _freshnessResult.state);
+  }
 }
 
 const MAP_ROUTES = {
@@ -223,7 +381,8 @@ async function previewSelectedRoute() {
     var topoData = toTopo(result.map, result.routes ? result.routes.routes : [], routeId);
     _previewActive = true;
     update3D(topoData);
-    setCameraMode('orbit');
+    _prePreviewCamera = _cameraMode;
+    applyCameraMode('orbit');
     resetMapView();
     var banner = document.getElementById('scene3d-preview-banner');
     var title = document.getElementById('scene3d-preview-title');
@@ -247,10 +406,12 @@ async function previewSelectedRoute() {
 }
 
 function exitMapPreview() {
+  if (!_previewActive) return;
   _previewActive = false;
   var banner = document.getElementById('scene3d-preview-banner');
   if (banner) banner.style.display = 'none';
-  setCameraMode('chase');
+  applyCameraMode(_prePreviewCamera || 'chase');
+  _prePreviewCamera = null;
   resetCamera();
   toast('已退出地图预览，返回实时态势');
 }
@@ -338,9 +499,6 @@ document.addEventListener('click', function (event) {
   if (!modal || modal.style.display === 'none') return;
   if (event.target === modal) closeMapPreview();
 });
-document.addEventListener('keydown', function (event) {
-  if (event.key === 'Escape') closeMapPreview();
-});
 document.addEventListener('DOMContentLoaded', function () {
   initMapPreviewDrag();
   initMapPreviewResize();
@@ -359,63 +517,35 @@ function gameWrapAngle(rad) {
 function updateGameHud() {
   if (!gameMode) return;
   var scene = (topoData.metrics || {}).scene || {};
-  var ego = scene.ego || {};
-  var speed = Number(ego.speed || 0);
-  var heading = Number(ego.heading || 0);
-  var vx = Number(ego.vx || 0);
-  var vy = Number(ego.vy || 0);
-  var moving = Math.hypot(vx, vy) > 0.3;
-  var motion = moving ? Math.atan2(vy, vx) : heading;
-  var slip = Math.abs(gameAngleDeg(gameWrapAngle(motion - heading)));
-  var road = scene.road_network || {};
-  var edge = Array.isArray(road.edges) ? road.edges[0] : null;
-  var laneWidth = Number((edge && edge.lane_width) || 3.5);
-  var laneOffset = Number(ego.lateral_offset);
-  var laneIndex = Number.isFinite(laneOffset)
-    ? Math.round((Math.abs(laneOffset) - laneWidth * 0.5) / laneWidth)
-    : 0;
-  var nearestLaneCenter = Math.sign(laneOffset || 1) *
-    (Math.max(0, laneIndex) + 0.5) * laneWidth;
-  var laneCenterOffset = Number.isFinite(laneOffset)
-    ? laneOffset - nearestLaneCenter
-    : 0;
-  var laneDeparture = Number.isFinite(laneOffset) &&
-    Math.abs(laneCenterOffset) > laneWidth * 0.5 - 0.25 && speed > 1;
-  setText('game-speed', speed.toFixed(1) + ' m/s');
+  var trajectory = Array.isArray(scene.trajectory_path) ? scene.trajectory_path : [];
+  var activeTrajectory = [];
+  try {
+    activeTrajectory = selectCurrentMotionSegment(trajectory, scene.ego || {}) || [];
+  } catch (_) { activeTrajectory = []; }
+  var hud = evaluateGameHud({
+    scene: scene,
+    activeTrajCount: activeTrajectory.length,
+    freshness: _freshnessResult && _freshnessResult.state,
+  });
+  setText('game-speed', hud.speedText);
   setText('game-gear', gameGear);
   setText('game-steer', gameAngleDeg(gameControl.steer).toFixed(1) + '°');
-  setText('game-heading', gameAngleDeg(heading).toFixed(1) + '°');
-  setText('game-motion', gameAngleDeg(motion).toFixed(1) + '°');
-  setText('game-slip', slip.toFixed(1) + '°');
-  var trajectory = Array.isArray(scene.trajectory_path) ? scene.trajectory_path : [];
-  var activeTrajectory = selectCurrentMotionSegment(trajectory, ego);
-  var forwardPoints = 0;
-  var reversePoints = 0;
-  var stoppedPoints = 0;
-  var maxTrajectoryGap = 0;
-  for (var i = 0; i < trajectory.length; i++) {
-    var pointSpeed = Number(trajectory[i][2] || 0);
-    if (pointSpeed > 0.05) forwardPoints++;
-    else if (pointSpeed < -0.05) reversePoints++;
-    else stoppedPoints++;
-    if (i > 0) {
-      var dx = Number(trajectory[i][0]) - Number(trajectory[i - 1][0]);
-      var dy = Number(trajectory[i][1]) - Number(trajectory[i - 1][1]);
-      maxTrajectoryGap = Math.max(maxTrajectoryGap, Math.hypot(dx, dy));
-    }
-  }
-  setText('game-traj-points', trajectory.length + ' / ' + activeTrajectory.length);
-  setText('game-traj-gears', forwardPoints + ' / ' + reversePoints + ' / ' + stoppedPoints);
-  setText('game-traj-gap', maxTrajectoryGap.toFixed(1) + ' m');
+  setText('game-heading', hud.headingText);
+  setText('game-motion', hud.motionText);
+  setText('game-slip', hud.slipText);
+  setText('game-traj-points', hud.trajPointsText);
+  setText('game-traj-gears', hud.trajGearsText);
+  setText('game-traj-gap', hud.trajGapText);
   var alert = document.getElementById('game-alert');
   if (alert) {
-    var mismatch = moving && slip > 8;
-    if (laneDeparture) {
-      alert.textContent = '⚠ 车道偏离预警';
-    } else {
-      alert.textContent = mismatch ? '⚠ 车身/移动方向不一致' : '✓ 辅助驾驶仅告警';
-    }
-    alert.classList.toggle('warn', mismatch || laneDeparture);
+    alert.textContent = hud.alert;
+    alert.classList.toggle('warn', hud.alertTone === 'warn');
+  }
+  var state = document.getElementById('game-state');
+  if (state) {
+    state.textContent = hud.hasEgo
+      ? '玩家全权控制 · ADAS 仅告警'
+      : '已接管 · 无自车遥测';
   }
 }
 
@@ -557,18 +687,45 @@ async function rescueGameVehicle() {
     if (alert) alert.classList.remove('warn');
   } catch (e) {
     reportDiag('game-rescue', e);
+    var alertEl = document.getElementById('game-alert');
+    if (alertEl) {
+      alertEl.textContent = '⚠ 回到车道失败，车辆未救援';
+      alertEl.classList.add('warn');
+    }
+    toast('回到车道失败：救援接口不可达');
   }
+}
+
+function _syncGameToggleUI() {
+  var button = document.getElementById('game-toggle');
+  var hud = document.getElementById('game-hud');
+  if (button) {
+    button.classList.toggle('active', gameMode);
+    button.setAttribute('aria-pressed', gameMode ? 'true' : 'false');
+    button.disabled = !!gameTogglePending;
+    button.textContent = gameTogglePending
+      ? (gameMode ? '退出接管中…' : '接管中…')
+      : (gameMode ? '⏹ 退出接管' : '🎮 接管车辆');
+  }
+  if (hud) hud.classList.toggle('active', gameMode);
 }
 
 async function toggleGameMode() {
   if (gameTogglePending) return;
-  gameTogglePending = true;
   var next = !gameMode;
-  if (next && !sceneReady()) {
-    reportDiag('game', new Error('3D 场景尚未就绪'));
-    gameTogglePending = false;
-    return;
+  if (next) {
+    var gate = gameEntryGate({
+      sceneReady: sceneReady(),
+      freshness: _freshnessResult && _freshnessResult.state,
+    });
+    if (!gate.ok) {
+      toast(gate.reason);
+      _setSceneStatus(gate.reason, 'warn');
+      return;
+    }
   }
+  gameTogglePending = true;
+  _syncGameToggleUI();
   if (!next && gameSendTimer) {
     clearInterval(gameSendTimer);
     gameSendTimer = null;
@@ -585,28 +742,74 @@ async function toggleGameMode() {
     reportDiag('game', e);
     if (!next) startGameControlLoop();
     gameTogglePending = false;
+    _syncGameToggleUI();
+    toast(next ? '接管失败：控制接口不可达，未进入接管'
+               : '退出接管失败：仍在接管中，请重试');
     return;
   }
   gameMode = next;
   gameKeys = {};
-  var button = document.getElementById('game-toggle');
-  var hud = document.getElementById('game-hud');
-  if (button) {
-    button.classList.toggle('active', gameMode);
-    button.textContent = gameMode ? '⏹ 退出接管' : '🎮 接管车辆';
-  }
-  if (hud) hud.classList.toggle('active', gameMode);
+  gameTogglePending = false;
+  _syncGameToggleUI();
   if (gameMode) {
-    setCameraMode('driver');
+    _preGameCamera = _cameraMode;
+    applyCameraMode('driver');
     startGameControlLoop();
+    updateGameHud();
+    toast('已接管车辆：WASD/方向键驾驶，失焦或切页自动释放');
+    // 焦点移交场景：空格急刹不许再触发刚点的按钮
+    var sceneEl = document.getElementById('scene3d');
+    if (sceneEl && sceneEl.focus) sceneEl.focus({ preventScroll: true });
   } else {
     var visStore = (window.__vis && window.__vis.store) ||
                    (window.__vis && window.__vis.director && window.__vis.director.getStore && window.__vis.director.getStore());
     if (visStore) {
       delete visStore.userLightOverride;
     }
+    applyCameraMode(_preGameCamera || 'chase');
+    _preGameCamera = null;
+    toast('已退出接管，控制权交回 ADAS');
   }
-  gameTogglePending = false;
+}
+
+/**
+ * 失焦/切页自动释放接管（不只是清按键）：停发送循环、通知后端
+ * enabled=false、UI 回到未接管。pagehide 时用 sendBeacon 兜底。
+ */
+function releaseGameMode(reason) {
+  if (!gameMode) return;
+  gameMode = false;
+  gameKeys = {};
+  gameControl = { throttle: 0, brake: 0, steer: 0 };
+  gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
+  updateGameLightButtons();
+  if (gameSendTimer) { clearInterval(gameSendTimer); gameSendTimer = null; }
+  gameRequestQueued = false;
+  var visStore = (window.__vis && window.__vis.store) ||
+                 (window.__vis && window.__vis.director && window.__vis.director.getStore && window.__vis.director.getStore());
+  if (visStore) delete visStore.userLightOverride;
+  _syncGameToggleUI();
+  applyCameraMode(_preGameCamera || 'chase', { silent: true });
+  _preGameCamera = null;
+  if (reason !== 'pagehide') {
+    // 释放包落地前禁止重入，避免 disable 后到把新接管杀掉
+    gameTogglePending = true;
+    _syncGameToggleUI();
+  }
+  if (reason === 'pagehide' && navigator.sendBeacon) {
+    navigator.sendBeacon(
+      serverUrl + '/api/game/control',
+      new Blob([JSON.stringify({ enabled: false })], { type: 'application/json' }));
+  } else {
+    waitForGameControlIdle()
+      .then(function () { return postGameControl(false); })
+      .catch(function (e) { reportDiag('game-release', e); })
+      .finally(function () {
+        gameTogglePending = false;
+        _syncGameToggleUI();
+      });
+    toast('窗口失焦/切页，已自动释放接管');
+  }
 }
 function setStyle(id, prop, val) {
   var el = document.getElementById(id);
@@ -840,9 +1043,14 @@ function _renderFreshness(result, opts) {
   // 状态切换时同步重渲染 HUD/HMI 文案面（「全部正常/前方畅通」类
   // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
   // updateAll 不跑，只靠 tick 改 pill 会留下文案残影。
+  var minimapLabel = document.getElementById('minimap-label');
+  if (minimapLabel) minimapLabel.textContent = minimapLabelText(result.state);
   if (prevState !== result.state) {
     updateDriveHud(true);
     updateHmi(true);
+    if (laneDiagOn) updateLaneDiagHud(true);
+    if (gameMode) updateGameHud();
+    if (_lastIncidentTrace) renderIncidentTimeline(_lastIncidentTrace, false);
     _refreshTopoStatusDots();
     // G-M1：详情面板开着时随新鲜度切换重渲染（live 打开后转 stale/
     // 断连，面板不许仍绿「运行中」）；节点已消失则 closeDetail 回收让位。
@@ -1826,13 +2034,9 @@ async function doConnect() {
       return;
     }
     gameMode = false;
-    var gameButton = document.getElementById('game-toggle');
-    var gameHud = document.getElementById('game-hud');
-    if (gameButton) {
-      gameButton.classList.remove('active');
-      gameButton.textContent = '🎮 接管车辆';
-    }
-    if (gameHud) gameHud.classList.remove('active');
+    _syncGameToggleUI();
+    applyCameraMode(_preGameCamera || 'chase', { silent: true });
+    _preGameCamera = null;
   }
   if (nextServerUrl !== serverUrl) {
     // 换数据源：旧推进基线作废，避免拿上一台的 timestamp 对照判读。
@@ -1911,9 +2115,15 @@ var _CAR_HALF_W = 0.9;           // 半车宽（m）：判断"车轮压线"用
 
 function setLaneDiag(on, opts) {
   laneDiagOn = !!on;
-  setLaneDiagVisible(laneDiagOn);
+  var layerOk = setLaneDiagVisible(laneDiagOn);
   var btn = document.getElementById('lane-diag-toggle');
-  if (btn) btn.classList.toggle('active', laneDiagOn);
+  if (btn) {
+    btn.classList.toggle('active', laneDiagOn);
+    btn.setAttribute('aria-pressed', laneDiagOn ? 'true' : 'false');
+  }
+  if (laneDiagOn && !layerOk && (!opts || !opts.silent)) {
+    toast('3D 车道诊断层未就绪，先显示判读 HUD');
+  }
   var hud = document.getElementById('lane-diag-hud');
   if (hud) hud.classList.toggle('active', laneDiagOn);
   if (laneDiagOn) updateLaneDiagHud(true);
@@ -1942,57 +2152,26 @@ function updateLaneDiagHud(force) {
   _lastLaneDiagHudMs = now;
 
   var m = (topoData && topoData.metrics) || {};
-  var pd = m.planning_debug || null;
-  var lm = m.lane_match || null;
-  var pl = m.perceived_lanes || null;
-
-  /* ① 规划参考线：target_lane_offset 是目标车道中心；ego_d 是自车在规划
-   * 参考系里的横向位置，两者之差就是"规划还差多少没把车拉回中心"。 */
-  var tgt = pd ? Number(pd.target_lane_offset) : NaN;
-  var egoD = pd ? Number(pd.ego_d) : NaN;
-  var laneW = (pd && Number(pd.lane_width)) || 3.5;
-  _ldSet('ld-ref', Number.isFinite(tgt) ? (tgt >= 0 ? '+' : '') + tgt.toFixed(2) + ' m' : '--');
-  _ldSet('ld-lat', (Number.isFinite(tgt) && Number.isFinite(egoD))
-    ? _ldNum(egoD - tgt) + ' m' : '--');
-
-  /* ② 车道格网来源：map.json 车道级数据，还是按 lane_width 的启发式兜底。
-   * 这一行决定了"画出来的标线能不能当基准"。 */
-  var rn = (m.scene && m.scene.road_network) || {};
-  var hasLaneData = !!(rn.lane_data && Object.keys(rn.lane_data).length);
-  var nLanes = (pd && Number(pd.n_lanes)) || (rn.edges && rn.edges[0] && Number(rn.edges[0].lanes)) || 0;
-  _ldSet('ld-lattice', (hasLaneData ? 'map.json' : '启发式') + ' · ' + (nLanes || '?') + ' 车道');
-
-  /* ③ 权威车道定位：esmini world_to_frenet 解算的 road/lane/offset（不是感知） */
-  var lmOk = !!(lm && lm.ok !== false && Number.isFinite(Number(lm.x)));
-  _ldSet('ld-match', lmOk ? ('road ' + _ldNum(lm.road_id, 0)) : '无解');
-  _ldSet('ld-match2', lmOk ? ('lane ' + _ldNum(lm.lane_id, 0) + ' / ' + _ldNum(lm.offset) + ' m') : '--');
-
-  /* ④ 感知车道线：沙箱合成边界（synthetic），不是真实相机检测 */
-  var nB = (pl && Array.isArray(pl.boundaries)) ? pl.boundaries.length : 0;
-  _ldSet('ld-det', nB > 0 ? (nB + ' 条 · synthetic') : '无数据');
-
-  /* 结论行：只陈述可观测的不一致，不做因果猜测 */
+  var diag = evaluateLaneDiag({
+    planningDebug: m.planning_debug || null,
+    laneMatch: m.lane_match || null,
+    perceivedLanes: m.perceived_lanes || null,
+    roadNetwork: (m.scene && m.scene.road_network) || {},
+    freshness: _freshnessResult && _freshnessResult.state,
+    carHalfWidthM: _CAR_HALF_W,
+  });
+  _ldSet('ld-ref', diag.rows.ref);
+  _ldSet('ld-lat', diag.rows.lat);
+  _ldSet('ld-lattice', diag.rows.lattice);
+  _ldSet('ld-match', diag.rows.match);
+  _ldSet('ld-match2', diag.rows.match2);
+  _ldSet('ld-det', diag.rows.det);
   var vEl = document.getElementById('ld-verdict');
-  if (!vEl) return;
-  var text = '等待数据…';
-  var cls = '';
-  var offAbs = lmOk ? Math.abs(Number(lm.offset)) : NaN;
-  var residual = (Number.isFinite(tgt) && Number.isFinite(egoD)) ? Math.abs(egoD - tgt) : NaN;
-  if (!pd && !lm && nB === 0) {
-    text = '等待数据…';
-  } else if (Number.isFinite(offAbs) && offAbs > (laneW / 2) - _CAR_HALF_W) {
-    text = '自车压车道线（定位 offset ' + _ldNum(lm.offset) + ' m）';
-    cls = 'bad';
-  } else if (Number.isFinite(residual) && residual > 0.5) {
-    text = '规划横向未收敛（差 ' + _ldNum(egoD - tgt) + ' m）';
-    cls = 'warn';
-  } else if (nB === 0) {
-    text = '车道居中正常 · 感知支路无数据';
-  } else {
-    text = '居中正常';
+  if (vEl) {
+    vEl.textContent = diag.verdict;
+    vEl.className = 'ld-verdict' +
+      (diag.tone === 'bad' ? ' bad' : (diag.tone === 'warn' ? ' warn' : ''));
   }
-  vEl.textContent = text;
-  vEl.className = 'ld-verdict' + (cls ? ' ' + cls : '');
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -2235,15 +2414,26 @@ function updateDriveHud(force) {
   /* L3 法规与关键事件指示（Roadmap P3）*/
   var incEl = document.getElementById('dh-incident');
   if (incEl) {
-    var traceEvents = _lastIncidentTrace && _lastIncidentTrace.events;
-    var traceHit = _lastIncidentTrace && _lastIncidentTrace.summary && _lastIncidentTrace.summary.has_incident;
-    var hasEv = (st.l3Events && st.l3Events.length > 0) || traceHit || (traceEvents && traceEvents.length > 0);
+    var incModel = _incidentModel;
+    var hasEv = (st.l3Events && st.l3Events.length > 0) ||
+      !!(incModel && incModel.hasContent);
     if (hasEv) {
       incEl.style.display = '';
-      var activeEv = (st.l3Events && st.l3Events[0]) || (_lastIncidentTrace && _lastIncidentTrace.events && _lastIncidentTrace.events[0]);
-      var incLabel = activeEv ? (activeEv.label || activeEv.type) : '关键事件';
-      var incTone = activeEv ? (activeEv.tone || 'warn') : 'warn';
-      _dhChip('dh-incident', incLabel, incTone);
+      var incLabel, incTone;
+      if (st.l3Events && st.l3Events.length > 0) {
+        incLabel = st.l3Events[0].label || st.l3Events[0].type || '关键事件';
+        incTone = st.l3Events[0].tone || 'warn';
+      } else if (incModel.events.length > 0) {
+        incLabel = incModel.events[0].icon + ' ' + incModel.events[0].label +
+          (incModel.eventCount > 1 ? ' ×' + incModel.eventCount : '');
+        incTone = incModel.status === 'fail' ? 'bad' : incModel.events[0].tone;
+      } else {
+        incLabel = '关键事件';
+        incTone = incModel.status === 'fail' ? 'bad' : 'warn';
+      }
+      _dhChip('dh-incident',
+        freshnessPrefix(_freshnessResult && _freshnessResult.state) + incLabel,
+        incTone);
     } else {
       incEl.style.display = 'none';
     }
@@ -2342,21 +2532,37 @@ function updateDriveHud(force) {
 // 事故与 EDR 事件时间轴（Roadmap P3）
 // ═══════════════════════════════════════════════════════════════
 var _lastIncidentTrace = null;
+var _incidentModel = null;
 var _incidentTraceFetching = false;
 var _lastIncidentTraceFetchMs = 0;
 var _INCIDENT_POLL_MS = 3000;
 var _incidentDismissedSig = '';
-
-function _incidentTraceSignature(traceData) {
-  var events = (traceData && traceData.events) || [];
-  var inc = traceData && traceData.incident;
-  return String((inc && inc.type) || '') + ':' + events.length;
-}
+var _incidentFilter = 'all';
+var _incidentSelectedKey = '';
 
 function dismissIncidentTimeline() {
   var timeline = document.getElementById('incident-timeline');
   if (timeline) timeline.style.display = 'none';
-  if (_lastIncidentTrace) _incidentDismissedSig = _incidentTraceSignature(_lastIncidentTrace);
+  if (_incidentModel) _incidentDismissedSig = _incidentModel.signature;
+}
+
+function setIncidentFilter(filter) {
+  _incidentFilter = filter;
+  if (_lastIncidentTrace) renderIncidentTimeline(_lastIncidentTrace, true);
+}
+
+function _selectIncidentEvent(ev, statusText) {
+  _incidentSelectedKey = ev.type + '@' + (ev.tSec === null ? '?' : ev.tSec);
+  if (statusText) {
+    statusText.textContent = '[' + ev.label + ' @ ' +
+      incidentEventTimeLabel(_incidentModel, ev) + '] ' +
+      (ev.reason || ev.state || ev.type);
+    statusText.title = statusText.textContent;
+  }
+  document.querySelectorAll('#incident-markers .incident-marker, ' +
+    '#incident-events-list .incident-event-btn').forEach(function (el) {
+    el.classList.toggle('selected', el.dataset.evKey === _incidentSelectedKey);
+  });
 }
 
 async function fetchIncidentTrace(force) {
@@ -2366,26 +2572,31 @@ async function fetchIncidentTrace(force) {
   _lastIncidentTraceFetchMs = now;
   _incidentTraceFetching = true;
   var btn = document.getElementById('incident-trace-btn');
-  var statusText = document.getElementById('incident-status-text');
   if (force) {
     _incidentDismissedSig = '';
     if (btn) { btn.disabled = true; btn.textContent = '⟳ 追溯中…'; }
   }
   try {
     var res = await fetch(serverUrl + '/api/incident/trace');
-    if (res.ok) {
-      var data = await res.json();
-      if (data && data.ok) {
-        _lastIncidentTrace = data;
-        renderIncidentTimeline(data, !!force);
-      } else if (force && statusText) {
-        statusText.textContent = '暂无可用诊断轨迹数据';
-      }
-    } else if (force && statusText) {
-      statusText.textContent = '诊断接口返回 HTTP ' + res.status;
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    var data = await res.json();
+    if (!data || !data.ok) throw new Error('诊断接口无可用轨迹');
+    _lastIncidentTrace = data;
+    _incidentModel = normalizeIncidentTrace(data);
+    renderIncidentTimeline(data, !!force);
+    if (force && !_incidentModel.hasContent) {
+      toast('诊断追溯：未发现事故或 L3 事件');
     }
-  } catch (_) {
-    if (force && statusText) statusText.textContent = '诊断追溯请求失败（服务未就绪）';
+  } catch (e) {
+    if (force) {
+      toast('诊断追溯请求失败（服务未就绪）');
+    } else if (_incidentModel && _incidentModel.hasContent) {
+      var statusText = document.getElementById('incident-status-text');
+      if (statusText && !statusText.dataset.fetchWarn) {
+        statusText.dataset.fetchWarn = '1';
+        statusText.textContent = '追溯接口暂不可达 · 显示上次结果';
+      }
+    }
   } finally {
     _incidentTraceFetching = false;
     if (btn) { btn.disabled = false; btn.textContent = '⟳ 诊断追溯'; }
@@ -2395,83 +2606,144 @@ async function fetchIncidentTrace(force) {
 function renderIncidentTimeline(traceData, forceOpen) {
   var timeline = document.getElementById('incident-timeline');
   if (!timeline) return;
-  var events = (traceData && traceData.events) || [];
-  var incident = traceData && traceData.incident;
-  if (!events.length && !incident) {
+  var model = normalizeIncidentTrace(traceData);
+  _incidentModel = model;
+  // 空态收敛：无事故无事件时整条隐藏，不占屏、不留空黑
+  if (!model.hasContent) {
     timeline.style.display = 'none';
     timeline.classList.remove('has-incident');
     return;
   }
-  var sig = _incidentTraceSignature(traceData);
-  if (!forceOpen && _incidentDismissedSig && _incidentDismissedSig === sig) {
+  if (!forceOpen && _incidentDismissedSig &&
+      _incidentDismissedSig === model.signature) {
     return;
   }
   timeline.style.display = '';
-  var hasFail = !!(traceData && traceData.summary && traceData.summary.status === 'fail');
-  timeline.classList.toggle('has-incident', !!(incident || hasFail || events.length));
+  timeline.classList.toggle('has-incident',
+    model.hasIncident || model.status === 'fail');
+  var freshState = _freshnessResult && _freshnessResult.state;
+  var prefix = freshnessPrefix(freshState);
 
   var chip = document.getElementById('incident-chip');
   if (chip) {
-    var incType = (incident && incident.type) || (events[0] && events[0].type) || '正常';
-    var text = incType === 'collision' ? '碰撞事故'
-      : (incType === 'road_departure' ? '出路沿'
-      : (incType.includes('tor') ? 'L3 TOR 接管'
-      : (incType.includes('mrm') ? 'MRM 减速' : incType)));
-    chip.textContent = text;
-    chip.className = 'dh-chip tone-' + (hasFail ? 'bad' : 'warn');
+    var head = model.events[0];
+    chip.textContent = prefix + (head
+      ? head.icon + ' ' + head.label + (model.eventCount > 1
+          ? ' · 共 ' + model.eventCount + ' 事件' : '')
+      : '事故摘要');
+    chip.className = 'dh-chip tone-' + (model.status === 'fail' ? 'bad' : 'warn');
   }
 
   var statusText = document.getElementById('incident-status-text');
-  if (statusText && traceData.verdicts && traceData.verdicts.length) {
-    var primary = traceData.verdicts.find(function(v) { return v.includes('❌'); }) || traceData.verdicts[0];
-    statusText.textContent = primary;
-    statusText.title = traceData.verdicts.join('\n');
+  if (statusText) {
+    delete statusText.dataset.fetchWarn;
+    statusText.textContent = prefix + (model.primaryVerdict ||
+      '存在 L3 法规事件，见事件列表');
+    statusText.title = model.verdicts.join('\n');
+  }
+
+  // 筛选：只列真实出现的类别，计数与事件对账
+  var filtersEl = document.getElementById('incident-filters');
+  if (filtersEl) {
+    filtersEl.textContent = '';
+    var cats = ['all'];
+    model.events.forEach(function (ev) {
+      if (cats.indexOf(ev.category) < 0) cats.push(ev.category);
+    });
+    if (cats.indexOf(_incidentFilter) < 0) _incidentFilter = 'all';
+    var catLabels = { all: '全部', collision: '碰撞', departure: '出路沿',
+      tor: 'TOR', mrm: 'MRM', other: '其他' };
+    cats.forEach(function (cat) {
+      var n = filterIncidentEvents(model.events, cat).length;
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'incident-filter-btn' + (cat === _incidentFilter ? ' active' : '');
+      b.setAttribute('aria-pressed', cat === _incidentFilter ? 'true' : 'false');
+      b.textContent = catLabels[cat] + ' ' + n;
+      b.addEventListener('click', function () { setIncidentFilter(cat); });
+      filtersEl.appendChild(b);
+    });
+  }
+
+  var visible = filterIncidentEvents(model.events, _incidentFilter);
+
+  var axisEl = document.getElementById('incident-axis');
+  if (axisEl) {
+    axisEl.textContent = '';
+    var left = document.createElement('span');
+    var mid = document.createElement('span');
+    var right = document.createElement('span');
+    if (model.timeBase === 'absolute') {
+      left.textContent = '+' + (model.tMin - model.firstEventSec).toFixed(1) + 's';
+      mid.textContent = '仿真时钟 · 相对首事件';
+      right.textContent = '+' + (model.tMax - model.firstEventSec).toFixed(1) + 's';
+    } else {
+      left.textContent = incidentAxisLabel(model.tMin);
+      mid.textContent = '仿真时间';
+      right.textContent = incidentAxisLabel(model.tMax);
+    }
+    axisEl.appendChild(left);
+    axisEl.appendChild(mid);
+    axisEl.appendChild(right);
   }
 
   var markersContainer = document.getElementById('incident-markers');
   if (markersContainer) {
-    markersContainer.innerHTML = '';
-    var samples = (traceData && traceData.timing_samples) || [];
-    var tMin = samples.length ? samples[0].t : 0;
-    var tMax = samples.length ? samples[samples.length - 1].t : Math.max(10, ((incident && incident.at_s) || 10));
-    var span = Math.max(1.0, tMax - tMin);
-
-    events.forEach(function(ev) {
-      var evT = typeof ev.t_s === 'number' ? ev.t_s : (typeof ev.t === 'number' ? ev.t : 0);
-      var pct = Math.max(0, Math.min(100, ((evT - tMin) / span) * 100));
-      var m = document.createElement('div');
-      var cls = 'incident-marker ';
-      var icon = '⚠️';
-      if (ev.type === 'l3_tor' || (ev.type && ev.type.includes('tor'))) { cls += 'ev-tor'; icon = '⚡'; }
-      else if (ev.type === 'l3_mrm' || (ev.type && ev.type.includes('mrm'))) { cls += 'ev-mrm'; icon = '🛑'; }
-      else if (ev.type === 'l3_collision' || (ev.type && ev.type.includes('collision'))) { cls += 'ev-collision'; icon = '💥'; }
-      else if (ev.type === 'road_departure') { cls += 'ev-departure'; icon = '🚨'; }
-      else { cls += 'ev-tor'; }
-      m.className = cls;
+    markersContainer.textContent = '';
+    visible.forEach(function (ev) {
+      var pct = incidentEventPct(model, ev);
+      if (pct === null) return; // 无时间不画假标记，列表里仍可见
+      var m = document.createElement('button');
+      m.type = 'button';
+      m.className = 'incident-marker ev-' + ev.category;
       m.style.left = pct.toFixed(1) + '%';
-      m.textContent = icon;
-      m.title = (ev.type || '事件') + ' @ ' + evT.toFixed(1) + 's' + (ev.state ? ' (' + ev.state + ')' : '');
-      m.onclick = function(e) {
+      m.textContent = ev.icon;
+      m.dataset.evKey = ev.type + '@' + ev.tSec;
+      m.title = ev.label + ' @ ' + incidentEventTimeLabel(model, ev) +
+        (ev.state ? ' (' + ev.state + ')' : '');
+      m.setAttribute('aria-label', m.title);
+      m.addEventListener('click', function (e) {
         e.stopPropagation();
-        if (statusText) statusText.textContent = '[' + (ev.type || '') + ' @ ' + evT.toFixed(1) + 's] ' + (ev.reason || ev.state || '');
-      };
+        _selectIncidentEvent(ev, statusText);
+      });
       markersContainer.appendChild(m);
     });
   }
 
   var listContainer = document.getElementById('incident-events-list');
   if (listContainer) {
-    listContainer.innerHTML = '';
-    events.slice(0, 4).forEach(function(ev) {
-      var tag = document.createElement('span');
-      var rawT = Number(ev.t_s);
-      var evSec = Number.isFinite(rawT) ? rawT : (Number.isFinite(Number(ev.t)) ? Number(ev.t) : 0);
-      tag.className = 'dh-chip tone-' + (ev.type === 'l3_collision' || ev.type === 'l3_mrm' ? 'bad' : 'warn');
-      tag.textContent = (ev.type === 'l3_tor' ? '⚡ ' + (ev.state || 'TOR')
-        : (ev.type === 'l3_mrm' ? '🛑 MRM'
-        : (ev.type === 'l3_collision' ? '💥 碰撞'
-        : (ev.type === 'road_departure' ? '🚨 出路沿' : ev.type)))) + ' (' + evSec.toFixed(1) + 's)';
+    listContainer.textContent = '';
+    visible.slice(0, 8).forEach(function (ev) {
+      var tag = document.createElement('button');
+      tag.type = 'button';
+      tag.className = 'dh-chip incident-event-btn tone-' + ev.tone;
+      tag.dataset.evKey = ev.type + '@' + (ev.tSec === null ? '?' : ev.tSec);
+      tag.textContent = ev.icon + ' ' + ev.label +
+        (ev.state ? ' ' + ev.state : '') +
+        ' (' + incidentEventTimeLabel(model, ev) + ')';
+      tag.addEventListener('click', function () {
+        _selectIncidentEvent(ev, statusText);
+      });
       listContainer.appendChild(tag);
+    });
+    if (visible.length > 8) {
+      var more = document.createElement('span');
+      more.className = 'dh-chip tone-idle';
+      more.textContent = '+' + (visible.length - 8) + ' 更多（用筛选收窄）';
+      listContainer.appendChild(more);
+    }
+    if (!visible.length) {
+      var none = document.createElement('span');
+      none.className = 'dh-chip tone-idle';
+      none.textContent = '该筛选下无事件';
+      listContainer.appendChild(none);
+    }
+  }
+  // 恢复选中高亮（轮询重渲染不丢定位）
+  if (_incidentSelectedKey) {
+    document.querySelectorAll('#incident-markers .incident-marker, ' +
+      '#incident-events-list .incident-event-btn').forEach(function (el) {
+      el.classList.toggle('selected', el.dataset.evKey === _incidentSelectedKey);
     });
   }
 }
@@ -2521,13 +2793,17 @@ function updateAll() {
     var sceneEnv = (topoData.metrics || {}).scene || {};
     var lightingSelect = document.getElementById('env-lighting');
     var weatherSelect = document.getElementById('env-weather');
-    if (lightingSelect) {
-      if (userEnv.lighting) lightingSelect.value = userEnv.lighting;
-      else if (sceneEnv.lighting) lightingSelect.value = sceneEnv.lighting;
+    if (lightingSelect && document.activeElement !== lightingSelect) {
+      var wantLighting = userEnv.lighting || sceneEnv.lighting;
+      if (wantLighting && normalizeEnvironment(wantLighting, 'clear')) {
+        lightingSelect.value = wantLighting;
+      }
     }
-    if (weatherSelect) {
-      if (userEnv.weather) weatherSelect.value = userEnv.weather;
-      else if (sceneEnv.weather) weatherSelect.value = sceneEnv.weather;
+    if (weatherSelect && document.activeElement !== weatherSelect) {
+      var wantWeather = userEnv.weather || sceneEnv.weather;
+      if (wantWeather && normalizeEnvironment('day', wantWeather)) {
+        weatherSelect.value = wantWeather;
+      }
     }
   }
 
@@ -3508,32 +3784,47 @@ async function startTraining() {
 }
 
 async function setEnvironment() {
-  var lighting = document.getElementById('env-lighting').value;
-  var weather = document.getElementById('env-weather').value;
-  var visibility = {clear:1200, cloudy:1000, overcast:600, rain:220, storm:100, snow:150, fog:50, sandstorm:80}[weather] || 1000;
-  userEnv.lighting = lighting;
-  userEnv.weather = weather;
-  userEnv.visibility_m = visibility;
+  var lightingEl = document.getElementById('env-lighting');
+  var weatherEl = document.getElementById('env-weather');
+  var env = normalizeEnvironment(
+    lightingEl && lightingEl.value, weatherEl && weatherEl.value);
+  if (!env) {
+    toast('时段/天气选择无效，未生效');
+    if (lightingEl && userEnv.lighting) lightingEl.value = userEnv.lighting;
+    if (weatherEl && userEnv.weather) weatherEl.value = userEnv.weather;
+    return;
+  }
+  userEnv.lighting = env.lighting;
+  userEnv.weather = env.weather;
+  userEnv.visibility_m = env.visibilityM;
   try {
-    localStorage.setItem('flowboard_user_lighting', lighting);
-    localStorage.setItem('flowboard_user_weather', weather);
-    localStorage.setItem('flowboard_user_visibility', String(visibility));
+    localStorage.setItem('flowboard_user_lighting', env.lighting);
+    localStorage.setItem('flowboard_user_weather', env.weather);
+    localStorage.setItem('flowboard_user_visibility', String(env.visibilityM));
   } catch (_) {}
 
   // 立即在前端 3D 渲染生效并永久保持（优先于后端数据）
-  if (typeof setUserEnvironment === 'function') {
-    setUserEnvironment({ lighting: lighting, weather: weather, visibilityM: visibility });
-  }
+  setUserEnvironment({
+    lighting: env.lighting, weather: env.weather, visibilityM: env.visibilityM,
+  });
+  _setSceneStatus('环境：' + env.label + '（本地已生效，同步后端中…）', 'ok');
 
   try {
     var r = await fetch(serverUrl + '/api/environment', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({lighting:lighting, weather:weather, visibility_m:visibility})
+      body: JSON.stringify({
+        lighting: env.lighting, weather: env.weather,
+        visibility_m: env.visibilityM,
+      })
     });
     if (!r.ok) throw new Error('HTTP ' + r.status);
+    _setSceneStatus('环境：' + env.label + '（已同步后端）', 'ok');
   } catch (e) {
+    // 本地渲染已生效但后端没同步：必须显式说清，不许静默假成功
     console.error('[environment] update failed', e);
+    _setSceneStatus('环境：' + env.label + '（本地已生效，后端同步失败）', 'warn');
+    toast('环境本地已生效，后端同步失败');
   }
 }
 
@@ -3722,7 +4013,7 @@ function toggleCard(hdr) {
   }, 50);
 }
 
-/* 折叠/展开 HMI 专区卡片（快捷键 T）。折叠态由 saveState 持久化。 */
+/* 折叠/展开 HMI 专区卡片（快捷键 Shift+T；T 是红绿灯层，见 observe.js 路由表）。 */
 function toggleHmiCard() {
   var card = document.getElementById('hmi-card');
   if (!card) return;
@@ -3735,31 +4026,6 @@ function resetView() {
   // 重建不回弹到旧 transform（旧实现另起 d3.zoom 只动 DOM 不动状态）。
   _topoResetView();
 }
-
-// ═══════════════════════════════════════════════════════════════
-// Keyboard shortcuts
-// ═══════════════════════════════════════════════════════════════
-
-document.addEventListener('keydown', function(e) {
-  // G-M2：修饰键组合（Ctrl/Cmd+R/F 等浏览器快捷键）与输入区一律放行
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  var tag = e.target && e.target.tagName;
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' ||
-      (e.target && e.target.isContentEditable)) return;
-  // R 复位拓扑；gameMode 下 R 是挡位切换（下方 game 处理器），不双触发
-  if ((e.key === 'r' || e.key === 'R') && !gameMode) { e.preventDefault(); resetView(); }
-  // F 只切 3D 独占整页（下方处理器），不再动拓扑 zoom（几何错误且双触发）；
-  // 拓扑复位走 R / 双击空白 / 复位按钮。
-  if (e.key === 't' || e.key === 'T') { e.preventDefault(); toggleHmiCard(); }
-  if (e.key === 'Escape') {
-    // Esc 先解除钉住边，再与 X/空白同一条 closeDetail 路径
-    if (_topoPinnedEdge) { e.preventDefault(); _clearTopoPinnedEdge(); return; }
-    var panel = document.getElementById('detail-panel');
-    if (!_topoSelectedName && !(panel && panel.classList.contains('open'))) return;
-    e.preventDefault();
-    closeDetail();
-  }
-});
 
 function initAll() {
   var urlInput = document.getElementById('url');
@@ -3787,6 +4053,9 @@ function initAll() {
 
   // 2. Initialize 3D scene (Three.js)
   init3DScene();
+  // 工具栏/图层/画质/小地图与真实渲染态对齐（软件渲染自动低档等）
+  syncObserveControls();
+  _syncGameToggleUI();
 
   // 3. Initialize charts
   initCharts();
@@ -3815,11 +4084,11 @@ function initAll() {
     // Restore persistent user environment (weather/lighting)
     if (userEnv.lighting) {
       var elL = document.getElementById('env-lighting');
-      if (elL) elL.value = userEnv.lighting;
+      if (elL && normalizeEnvironment(userEnv.lighting, 'clear')) elL.value = userEnv.lighting;
     }
     if (userEnv.weather) {
       var elW = document.getElementById('env-weather');
-      if (elW) elW.value = userEnv.weather;
+      if (elW && normalizeEnvironment('day', userEnv.weather)) elW.value = userEnv.weather;
     }
     if (userEnv.lighting || userEnv.weather) {
       setUserEnvironment({
@@ -3831,11 +4100,11 @@ function initAll() {
 
     // Restore persistent user performance / quality tier
     try {
-      var savedTier = localStorage.getItem('flowboard_perf_tier');
-      if (savedTier && ['high', 'medium', 'low', 'ultra'].includes(savedTier)) {
+      var savedTier = normalizePerfTier(
+        localStorage.getItem('flowboard_perf_tier'));
+      if (savedTier) {
         setPerfTier(savedTier);
-        var elTier = document.getElementById('perf-tier-select');
-        if (elTier) elTier.value = savedTier;
+        _syncPerfTierUI(getPerfTier(), 'manual');
       }
     } catch (_e) {}
 
@@ -3905,124 +4174,107 @@ function initAll() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Keyboard shortcuts
+// Keyboard shortcuts — 单分发（路由表在 observe.js resolveShortcut）
+// 一个按键最多一个动作：T=红绿灯 / Shift+T=HMI 折叠，L 接管中=近光、
+// 非接管=标签，R 接管中=挡位、非接管=拓扑复位，Esc 按
+// 钉住边 > 详情 > 独占整页 > 地图预览 优先级只关一层。
 // ═══════════════════════════════════════════════════════════════
 
-const _CAMERA_SHORTCUTS = {
-  '1': 'chase', '2': 'top', '3': 'driver', '4': 'front', '5': 'map', '6': 'orbit',
-};
-const _TOGGLE_OBSERVE = new Set(['g', 't', 'l']);
-
-document.addEventListener('keydown', function(ev) {
-  // G-M2：修饰键组合与输入区（含 contentEditable）一律放行，
-  // Ctrl/Cmd+F/R 不被吞成 3D 全屏/复位。
-  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  const tag = ev.target && ev.target.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ||
-      (ev.target && ev.target.isContentEditable)) return;
-
-  const key = ev.key.toLowerCase();
-
-  if (key === 'l' || (gameMode && (key === 'q' || key === 'e' || key === 'h'))) {
-    toggleGameLight(key === 'l' ? 'low'
-      : (key === 'q' ? 'left' : (key === 'e' ? 'right' : 'hazard')));
-    ev.preventDefault();
+function _toggleVisGroup(kind) {
+  if (kind === 'road') {
+    var rg = window.__vis && window.__vis.roadGroup;
+    if (!rg) { toast('道路层未就绪'); return; }
+    rg.visible = !rg.visible;
+    _setSceneStatus('道路层：' + (rg.visible ? '开' : '关'), 'ok');
     return;
   }
+  var layerName = kind === 'traffic' ? 'infra' : 'agent';
+  var label = kind === 'traffic' ? '红绿灯层' : '标签层';
+  var layer = window.__vis && window.__vis.director &&
+    window.__vis.director.getLayer(layerName);
+  if (!layer) { toast(label + '未就绪'); return; }
+  layer.visible = !layer.visible;
+  _setSceneStatus(label + '：' + (layer.visible ? '开' : '关'), 'ok');
+}
 
-  // 1-6 切换视角
-  if (key in _CAMERA_SHORTCUTS) {
-    ev.preventDefault();
-    const mode = _CAMERA_SHORTCUTS[key];
-    setCameraMode(mode);
-    // 同步按钮 active 状态
-    const btn = document.querySelector(`[data-cam="${mode}"]`);
-    if (btn) {
-      document.querySelectorAll('#cam-mode-btns .toggle-btn').forEach(function(b) { b.classList.remove('active'); });
-      btn.classList.add('active');
+document.addEventListener('keydown', function (ev) {
+  var action = resolveShortcut({
+    key: ev.key,
+    shiftKey: ev.shiftKey, ctrlKey: ev.ctrlKey,
+    metaKey: ev.metaKey, altKey: ev.altKey,
+    targetTag: ev.target && ev.target.tagName,
+    isContentEditable: !!(ev.target && ev.target.isContentEditable),
+    gameMode: gameMode,
+  });
+  if (!action) return;
+
+  if (action === 'escape') {
+    if (_topoPinnedEdge) { ev.preventDefault(); _clearTopoPinnedEdge(); return; }
+    var panel = document.getElementById('detail-panel');
+    if (_topoSelectedName || (panel && panel.classList.contains('open'))) {
+      ev.preventDefault(); closeDetail(); return;
+    }
+    if (document.body.classList.contains('scene3d-fullpage')) {
+      ev.preventDefault(); toggleSceneFullpage(false); return;
+    }
+    var modal = document.getElementById('map-preview-modal');
+    if (_previewActive ||
+        (modal && modal.style.display && modal.style.display !== 'none')) {
+      ev.preventDefault(); closeMapPreview();
     }
     return;
   }
-
-  // g — 切换地面显示
-  if (key === 'g') {
+  if (action === 'game-gear') {
     ev.preventDefault();
-    const rg = window.__vis && window.__vis.roadGroup;
-    if (rg) { rg.visible = !rg.visible; }
-    return;
-  }
-
-  // t — 切换交通灯显示
-  if (key === 't') {
-    ev.preventDefault();
-    // 交通灯 group 在 infra 层，toggle 其可见性
-    if (window.__vis && window.__vis.director) {
-      const infraLayer = window.__vis.director.getLayer('infra');
-      if (infraLayer) {
-        infraLayer.visible = !infraLayer.visible;
-      }
+    if (!ev.repeat) {
+      gameGear = (gameGear === 'D') ? 'R' : 'D';
+      setText('game-gear', gameGear);
+      updateGameControl();
     }
     return;
   }
-
-  // l — 切换标签显示
-  if (key === 'l') {
+  if (action === 'game-drive') {
     ev.preventDefault();
-    if (window.__vis && window.__vis.director) {
-      const agentLayer = window.__vis.director.getLayer('agent');
-      if (agentLayer) {
-        agentLayer.visible = !agentLayer.visible;
-      }
-    }
+    var gkey = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
+    gameKeys[gkey] = true;
+    updateGameControl();
     return;
   }
-
-  // k — 车道诊断叠加层（规划参考线 / 车道格网 / 权威定位 / 感知车道线）
-  if (key === 'k') {
+  if (action.indexOf('game-light-') === 0) {
     ev.preventDefault();
-    toggleLaneDiag();
+    if (!ev.repeat) toggleGameLight(action.slice('game-light-'.length));
     return;
   }
-
-  // i — 驾驶态势 HUD（速度 / 决策 / 控制模式 / 前车 TTC / ODD）
-  if (key === 'i') {
+  if (action.indexOf('camera:') === 0) {
     ev.preventDefault();
-    toggleDriveHud();
+    applyCameraMode(action.slice('camera:'.length));
     return;
   }
-
-  // p — 切换性能悬浮窗
-  if (key === 'p') {
-    ev.preventDefault();
-    togglePerfOverlay();
-    return;
-  }
-
-  // m — 切换小地图
-  if (key === 'm') {
-    ev.preventDefault();
-    toggleMinimap();
-    return;
-  }
-
-  // f — 3D 独占整页切换（Shift+F 触发浏览器全屏）
-  if (key === 'f') {
-    ev.preventDefault();
-    if (ev.shiftKey) {
-      const el = document.getElementById('scene3d-card') || document.getElementById('scene3d');
+  ev.preventDefault();
+  switch (action) {
+    case 'topo-reset': resetView(); break;
+    case 'toggle-hmi': toggleHmiCard(); break;
+    case 'toggle-traffic': _toggleVisGroup('traffic'); break;
+    case 'toggle-labels': _toggleVisGroup('labels'); break;
+    case 'toggle-road': _toggleVisGroup('road'); break;
+    case 'toggle-lane-diag': toggleLaneDiag(); break;
+    case 'toggle-drive-hud': toggleDriveHud(); break;
+    case 'toggle-perf':
+      _setSceneStatus('性能浮层：' + (togglePerfOverlay() ? '开' : '关'), 'ok');
+      break;
+    case 'toggle-minimap':
+      _setSceneStatus('小地图：' + (toggleMinimap() ? '开' : '关'), 'ok');
+      break;
+    case 'toggle-fullpage': toggleSceneFullpage(); break;
+    case 'browser-fullscreen': {
+      var el = document.getElementById('scene3d-card') ||
+        document.getElementById('scene3d');
       if (el) {
         if (document.fullscreenElement) document.exitFullscreen();
-        else el.requestFullscreen();
+        else if (el.requestFullscreen) el.requestFullscreen();
       }
-    } else {
-      toggleSceneFullpage();
+      break;
     }
-    return;
-  }
-  if (ev.key === 'Escape' && document.body.classList.contains('scene3d-fullpage')) {
-    ev.preventDefault();
-    toggleSceneFullpage(false);
-    return;
   }
 });
 
@@ -4030,7 +4282,11 @@ function toggleSceneFullpage(force) {
   var next = typeof force === 'boolean' ? force : !document.body.classList.contains('scene3d-fullpage');
   document.body.classList.toggle('scene3d-fullpage', next);
   var btn = document.getElementById('scene3d-fullpage-btn');
-  if (btn) btn.classList.toggle('active', next);
+  if (btn) {
+    btn.classList.toggle('active', next);
+    btn.setAttribute('aria-pressed', next ? 'true' : 'false');
+  }
+  _setSceneStatus(next ? '3D 独占整页（Esc 退出）' : '已退出独占整页', 'ok');
   setTimeout(resize3D, 30);
 }
 
@@ -4054,28 +4310,8 @@ window.flowboard = {
   toggleSceneFullpage: toggleSceneFullpage,
   toggleLaneDiag: toggleLaneDiag,
   toggleDriveHud: toggleDriveHud,
-  toggleVisLayer: function(layer, btn) {
-    if (typeof window !== 'undefined' && window.visApp && typeof window.visApp.setLayerVisibility === 'function') {
-      var current = typeof window.visApp.getLayerVisibility === 'function'
-        ? window.visApp.getLayerVisibility(layer)
-        : true;
-      var nextState = !current;
-      window.visApp.setLayerVisibility(layer, nextState);
-      if (btn) {
-        if (nextState) btn.classList.add('active');
-        else btn.classList.remove('active');
-      }
-    }
-  },
-  setPerceptionMode: function(mode) {
-    ['gt', 'perception', 'diff'].forEach(function (m) {
-      var b = document.getElementById('perc-mode-' + m);
-      if (b) b.classList.toggle('active', m === mode);
-    });
-    if (window.visApp && typeof window.visApp.setPerceptionMode === 'function') {
-      window.visApp.setPerceptionMode(mode);
-    }
-  },
+  toggleVisLayer: toggleVisLayer,
+  setPerceptionMode: setPerceptionModeUI,
   refreshIncidentTrace: function() { fetchIncidentTrace(true); },
   dismissIncidentTimeline: dismissIncidentTimeline,
   clearFrames: clearFrames,
@@ -4092,30 +4328,32 @@ window.flowboard = {
   setPerfMode: setPerfMode,
   selectPerfProc: selectPerfProc,
   selectPerfThread: selectPerfThread,
-  // scene view switch (3D / BEV)
-  switchSceneView: function (mode) {
-    document.querySelectorAll('#scene-view-btns .toggle-btn').forEach(function (b) {
-      b.classList.toggle('active', b.dataset.view === mode);
-    });
-    if (mode === '2d' || mode === 'bev') {
-      setCameraMode('bev');
-    } else {
-      setCameraMode('chase');
-    }
-  },
-  // C.1: 3D camera controls
-  setCameraMode: setCameraMode,
+  // scene view switch (3D / BEV) 与相机单入口
+  switchSceneView: switchSceneView,
+  setCameraMode: function (mode) { applyCameraMode(mode); },
   resetCamera: resetCamera,
-  resetMapView: resetMapView,
+  resetMapView: function () {
+    resetMapView();
+    _setSceneStatus('相机已回到自车', 'ok');
+  },
   setPerfTier: setPerfTier,
-  onPerfTierChange: function(tier) {
-    setPerfTier(tier);
+  onPerfTierChange: function (tier) {
+    var t = normalizePerfTier(tier);
+    if (!t) {
+      toast('未知画质档：' + tier);
+      _syncPerfTierUI(getPerfTier(), 'manual');
+      return;
+    }
+    setPerfTier(t);
     try {
-      localStorage.setItem('flowboard_perf_tier', tier);
+      localStorage.setItem('flowboard_perf_tier', t);
     } catch (_e) {}
+    _syncPerfTierUI(getPerfTier(), 'manual');
   },
   // minimap
-  toggleMinimap: toggleMinimap,
+  toggleMinimap: function () {
+    _setSceneStatus('小地图：' + (toggleMinimap() ? '开' : '关'), 'ok');
+  },
   toggleGameMode: toggleGameMode,
   rescueGameVehicle: rescueGameVehicle,
   toggleGameLight: toggleGameLight,
@@ -4156,6 +4394,13 @@ window.flowboard = {
   _dr: _dr,
   _topoData: function () { return topoData; },
   _freshness: function () { return _freshnessResult; },
+  _observe: function () {
+    return {
+      cameraMode: _cameraMode, gameMode: gameMode,
+      laneDiagOn: laneDiagOn, incidentFilter: _incidentFilter,
+      incidentModel: _incidentModel,
+    };
+  },
   _auditMaterials: function () { return _auditSceneMaterials(scene3d); }
 };
 
@@ -4167,56 +4412,26 @@ window.flowboard = {
 // Boot
 // ═══════════════════════════════════════════════════════════════
 
-window.addEventListener('keydown', function(e) {
-  if (!gameMode) return;
-  // G-M2：Ctrl/Cmd+R 等浏览器快捷键与输入区不触发挡位/驾驶键
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  var gtag = e.target && e.target.tagName;
-  if (gtag === 'INPUT' || gtag === 'TEXTAREA' || gtag === 'SELECT' ||
-      (e.target && e.target.isContentEditable)) return;
-  var key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-  if (key === 'r') {
-    // R 键切换挡位 D↔R（倒车）。rescue 用按钮触发。
-    gameGear = (gameGear === 'D') ? 'R' : 'D';
-    updateGameControl();
-    e.preventDefault();
-    return;
-  }
-  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','w','a','s','d',' '].indexOf(key) >= 0) {
-    gameKeys[key] = true;
-    updateGameControl();
-    e.preventDefault();
-  }
-});
-window.addEventListener('keyup', function(e) {
+window.addEventListener('keyup', function (e) {
   if (!gameMode) return;
   var key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+       'w', 'a', 's', 'd', ' '].indexOf(key) < 0) return;
+  // 空格/方向键 keyup 不许激活聚焦按钮或滚动页面（急刹键的另一半）
+  e.preventDefault();
   gameKeys[key] = false;
   updateGameControl();
 });
-document.addEventListener('visibilitychange', function() {
-  if (gameMode && document.hidden) {
-    gameKeys = {};
-    gameControl = { throttle: 0, brake: 0, steer: 0 };
-    gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
-    updateGameLightButtons();
-    queueGameControl();
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden && shouldReleaseGameOn('visibilityhidden')) {
+    releaseGameMode('visibilityhidden');
   }
 });
-window.addEventListener('blur', function() {
-  if (gameMode) {
-    gameKeys = {};
-    gameControl = { throttle: 0, brake: 0, steer: 0 };
-    gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
-    updateGameLightButtons();
-    queueGameControl();
-  }
+window.addEventListener('blur', function () {
+  if (shouldReleaseGameOn('blur')) releaseGameMode('blur');
 });
-window.addEventListener('beforeunload', function() {
-  if (gameMode) navigator.sendBeacon(
-    serverUrl + '/api/game/control',
-    new Blob([JSON.stringify({enabled:false})], {type:'application/json'})
-  );
+window.addEventListener('pagehide', function () {
+  if (shouldReleaseGameOn('pagehide')) releaseGameMode('pagehide');
 });
 
 document.addEventListener('DOMContentLoaded', initAll);

@@ -19,6 +19,8 @@ import {
   worldToEgoCanvas,
 } from './math/MapProjection.js';
 import { selectCurrentMotionSegment, clipTrajectoryFromAnchor } from './math/Trajectory.js';
+import { minimapEgoState, minimapEntities } from '../observe.js';
+import { forwardENU } from './math/Coord.js';
 
 const W = 220;   // canvas 物理像素宽（px）
 const H = 160;   // canvas 物理像素高（px）
@@ -31,12 +33,16 @@ export function createMinimapHUD(container) {
 
   const label = document.createElement('span');
   label.id = 'minimap-label';
-  label.textContent = '地图';
+  label.textContent = '小地图 ±120m';
+  label.title = '小地图：车头朝上，显示范围 ±120m，N 为正北';
   pip.appendChild(label);
 
   const btn = document.createElement('button');
+  btn.type = 'button';
   btn.id = 'minimap-toggle';
   btn.title = '隐藏小地图（M 键切换）';
+  btn.setAttribute('aria-expanded', 'true');
+  btn.setAttribute('aria-label', '隐藏小地图');
   btn.textContent = '×';
   btn.addEventListener('click', () => toggle());
   pip.appendChild(btn);
@@ -64,16 +70,32 @@ export function createMinimapHUD(container) {
   function draw(store) {
     if (!_visible || !store) return;
 
-    const ego = store.ego;
-    const cx = ego ? ego.x : 0;
-    const cy = ego ? ego.y : 0;
-    const h = (ego && ego.heading) || 0;
+    const egoState = minimapEgoState(store);
+    const ego = egoState.hasEgo ? store.ego : null;
+    const cx = egoState.hasEgo ? egoState.x : 0;
+    const cy = egoState.hasEgo ? egoState.y : 0;
+    const h = egoState.hasHeading ? egoState.heading : 0;
 
     ctx.clearRect(0, 0, W, H);
 
     // 背景
     ctx.fillStyle = 'rgba(8, 12, 20, 0.82)';
     ctx.fillRect(0, 0, W, H);
+
+    if (!egoState.hasEgo) {
+      // 无自车遥测：空态明说，不许把车钉在原点冒充真实位置
+      ctx.fillStyle = '#8b949e';
+      ctx.font = '600 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('无自车数据', W / 2, H / 2 - 4);
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.fillStyle = '#6e7681';
+      ctx.fillText('等待实时位置…', W / 2, H / 2 + 14);
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+      return;
+    }
 
     // 车头朝上（与主场景第三人称一致）：绕 ego 中心旋转 -h。
     // 旧实现固定北向上 → 车向东开时主场景车头朝上、小地图箭头朝右，
@@ -99,15 +121,14 @@ export function createMinimapHUD(container) {
     strokePolyline(ctx, activePath,
       (x, y) => toCanvas(x, y, cx, cy, h), '#58a6ff', 1.5, [4, 3]);
 
-    // ── NPC 实体（车头朝上坐标系：相对 ego 中心）──
-    const entities = store.entities || [];
-    for (const e of entities) {
-      if (!e || e.type === 'pedestrian') continue;
+    // ── NPC 实体（车头朝上坐标系：相对 ego 中心；行人紫点单独区分）──
+    for (const e of minimapEntities(store)) {
       const [px, py] = toCanvas(e.x, e.y, cx, cy, h);
       if (Math.abs(px) > W / 2 + 8 || Math.abs(py) > H / 2 + 8) continue;
-      ctx.fillStyle = e.type === 'vehicle' ? '#f7a825' : '#a0b4c8';
+      ctx.fillStyle = e.type === 'pedestrian' ? '#bc8cff'
+        : (e.type === 'vehicle' ? '#f7a825' : '#a0b4c8');
       ctx.beginPath();
-      ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+      ctx.arc(px, py, e.type === 'pedestrian' ? 2.5 : 3.5, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -139,14 +160,50 @@ export function createMinimapHUD(container) {
     // 恢复未旋转坐标系
     ctx.restore();
 
+    // 北向标：车头朝上时正北方向随航向转，标清朝向口径
+    if (egoState.northAngleRad !== null) {
+      const nx = W - 18, ny = 30;
+      const northVec = forwardENU(egoState.northAngleRad);
+      const dx = northVec[0] * 8;
+      const dy = northVec[1] * 8;
+      ctx.strokeStyle = '#79b8ff';
+      ctx.fillStyle = '#79b8ff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(nx - dx, ny - dy);
+      ctx.lineTo(nx + dx, ny + dy);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(nx + dx, ny + dy, 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = '700 9px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('N', nx, ny + 18);
+    }
+
     // 边框（不随车旋转）
     ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.lineWidth = 1;
     ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
   }
 
-  function show() { _visible = true; pip.style.display = ''; }
-  function hide() { _visible = false; pip.style.display = 'none'; }
+  // 收起后留一个「地图」重开钮（旧实现整块 display:none，只能靠 M 键猜）
+  function show() {
+    _visible = true;
+    pip.classList.remove('collapsed');
+    btn.textContent = '×';
+    btn.title = '隐藏小地图（M 键切换）';
+    btn.setAttribute('aria-expanded', 'true');
+    btn.setAttribute('aria-label', '隐藏小地图');
+  }
+  function hide() {
+    _visible = false;
+    pip.classList.add('collapsed');
+    btn.textContent = '地图';
+    btn.title = '显示小地图（M 键切换）';
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('aria-label', '显示小地图');
+  }
   function toggle() { _visible ? hide() : show(); }
   function setRange(r) { _range = r; }
   function isVisible() { return _visible; }

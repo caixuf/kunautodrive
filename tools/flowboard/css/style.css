@@ -308,7 +308,7 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 #game-toggle.active{background:linear-gradient(135deg,#b42318,#f85149);border-color:#ff7b72}
 #game-rescue{display:none;position:absolute;left:145px;top:14px;z-index:30;background:#161b22dd;border-color:#d29922;color:#f0c674;font-weight:700;box-shadow:0 4px 18px #0008}
 #game-toggle.active + #game-rescue{display:block}
-#game-hud{display:none;position:absolute;left:14px;bottom:14px;z-index:29;width:270px;padding:13px 15px;border-radius:12px;background:#08111de8;border:1px solid #58a6ff88;box-shadow:0 8px 28px #000b;backdrop-filter:blur(8px);pointer-events:none}
+#game-hud{display:none;position:absolute;left:14px;bottom:14px;z-index:29;width:270px;max-height:calc(100% - 104px);overflow-y:auto;padding:13px 15px;border-radius:12px;background:#08111de8;border:1px solid #58a6ff88;box-shadow:0 8px 28px #000b;backdrop-filter:blur(8px);pointer-events:none}
 #game-hud.active{display:block}
 /* 车道诊断叠加层（LaneDiagView 的开关 + 判读面板）。
    按钮放左侧第二行（避开 top:14px 的「接管车辆」），面板放右下（避开左下
@@ -334,11 +334,26 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
  * 结果 HUD 可见时两者重叠（实测 721×29px 压住 HUD 顶部）。那条死规则已删。
  * 现改为读取 JS 实测的 HUD 高度变量 --dh-h（HUD 关闭时由 _syncHudHeightVar
  * 置 0），时间轴永远贴在 HUD 正上方。 */
-#incident-timeline{position:absolute;left:50%;bottom:calc(var(--dh-h,0px) + 22px);transform:translateX(-50%);z-index:28;width:min(90%,760px);padding:8px 14px;border-radius:12px;background:linear-gradient(180deg,#0d1524f2,#080d17f7);border:1px solid #30363d;box-shadow:0 8px 30px rgba(0,0,0,0.65);backdrop-filter:blur(10px);pointer-events:auto;font:11px/1.45 system-ui,sans-serif;color:#c9d1d9;transition:all .25s ease}
+#incident-timeline{position:absolute;left:50%;bottom:calc(var(--dh-h,0px) + 22px);transform:translateX(-50%);z-index:31;max-height:46%;overflow-y:auto;width:min(90%,760px);padding:8px 14px;border-radius:12px;background:linear-gradient(180deg,#0d1524f2,#080d17f7);border:1px solid #30363d;box-shadow:0 8px 30px rgba(0,0,0,0.65);backdrop-filter:blur(10px);pointer-events:auto;font:11px/1.45 system-ui,sans-serif;color:#c9d1d9;transition:all .25s ease}
 #incident-timeline.has-incident{border-color:#f85149;box-shadow:0 8px 30px rgba(0,0,0,0.65),0 0 16px rgba(248,81,73,0.3)}
-#incident-track{position:relative;height:18px;background:#161b22;border-radius:6px;border:1px solid #21262d;margin:5px 0;cursor:pointer;overflow:hidden}
+.incident-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.incident-title{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.incident-title>span:first-child{font-weight:700;font-size:11px;color:#58a6ff;white-space:nowrap}
+#incident-chip{font-size:10px;padding:1px 6px}
+#incident-status-text{font-size:10px;color:#8b949e;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.incident-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.incident-actions button{border:1px solid #30363d;background:#21262d;color:#c9d1d9;padding:2px 8px;border-radius:4px;cursor:pointer;font-size:10px}
+.incident-actions button:disabled{opacity:.55;cursor:wait}
+#incident-filters{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 4px}
+.incident-filter-btn{border:1px solid #30363d;background:rgba(33,38,45,.6);color:#8b949e;padding:1px 8px;border-radius:999px;cursor:pointer;font:600 10px/1.5 system-ui,sans-serif}
+.incident-filter-btn.active{background:rgba(31,111,235,.35);border-color:#58a6ff;color:#58a6ff}
+#incident-axis{display:flex;justify-content:space-between;font:9px 'JetBrains Mono',monospace;color:#6e7681;margin:1px 2px 4px}
+#incident-events-list{display:flex;flex-wrap:wrap;gap:4px}
+.incident-event-btn{cursor:pointer;border:1px solid transparent;font:inherit}
+.incident-event-btn.selected,.incident-marker.selected{outline:2px solid #f0f6fc;outline-offset:1px}
+#incident-track{position:relative;height:18px;background:#161b22;border-radius:6px;border:1px solid #21262d;margin:5px 0 2px;overflow:visible}
 #incident-progress{position:absolute;left:0;top:0;bottom:0;width:0%;background:rgba(88,166,255,0.22);border-radius:5px 0 0 5px}
-.incident-marker{position:absolute;top:1px;bottom:1px;transform:translateX(-50%);width:14px;height:14px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;cursor:pointer;z-index:2;box-shadow:0 1px 4px rgba(0,0,0,0.5);transition:transform .15s}
+.incident-marker{position:absolute;top:1px;transform:translateX(-50%);width:16px;height:16px;padding:0;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;cursor:pointer;z-index:2;box-shadow:0 1px 4px rgba(0,0,0,0.5);transition:transform .15s}
 .incident-marker:hover{transform:translateX(-50%) scale(1.3);z-index:5}
 .incident-marker.ev-tor{background:#d29922;color:#000;border:1px solid #f0c674}
 .incident-marker.ev-mrm{background:#da3633;color:#fff;border:1px solid #f85149}
@@ -389,8 +404,12 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 #drive-hud .dh-pedals b,#drive-hud .dh-lead-grid b{color:#f0f6fc;font:700 11px 'JetBrains Mono',ui-monospace,monospace;font-variant-numeric:tabular-nums}
 
 /* ── SR 世界模型图层开关栏 ── */
-#vis-layer-bar{position:absolute;top:10px;right:10px;z-index:25;display:flex;align-items:center;gap:5px;padding:4px 6px;border-radius:18px;background:rgba(13,17,23,.75);border:1px solid rgba(48,54,61,.8);backdrop-filter:blur(10px);box-shadow:0 4px 16px #0006}
-.vis-layer-btn{border:1px solid #30363d;background:rgba(33,38,45,.6);color:#8b949e;padding:3px 9px;border-radius:12px;cursor:pointer;font:600 11px/1.4 system-ui,-apple-system,sans-serif;transition:all .2s ease;user-select:none}
+#vis-layer-bar{position:absolute;top:10px;right:10px;z-index:25;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:5px;max-width:min(680px,calc(100% - 170px));padding:4px 6px;border-radius:14px;background:rgba(13,17,23,.78);border:1px solid rgba(48,54,61,.8);backdrop-filter:blur(10px);box-shadow:0 4px 16px #0006}
+.vis-layer-label{font-size:10px;color:#6e7681;font-weight:700;letter-spacing:.06em;padding:0 2px}
+.vis-layer-btn{border:1px solid #30363d;background:rgba(33,38,45,.6);color:#6e7681;padding:3px 9px;border-radius:12px;cursor:pointer;font:600 11px/1.4 system-ui,-apple-system,sans-serif;transition:all .2s ease;user-select:none;opacity:.72}
+.vis-layer-btn::before{content:'○ ';font-size:9px}
+.vis-layer-btn.active{opacity:1}
+.vis-layer-btn.active::before{content:'● ';color:#58a6ff}
 .vis-layer-btn:hover{color:#f0f6fc;border-color:#58a6ff}
 .vis-layer-btn.active{background:rgba(31,111,235,.35);border-color:#58a6ff;color:#58a6ff;box-shadow:0 0 8px rgba(88,166,255,.35)}
 .vis-layer-sep{width:1px;height:16px;background:rgba(110,118,129,.45);margin:0 2px}
@@ -426,9 +445,12 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 .game-lights button.active{background:#1f6feb;color:#fff;border-color:#58a6ff;box-shadow:0 0 8px #1f6feb88}
 .game-keys{display:grid;grid-template-columns:1fr 1fr;gap:3px 8px;margin-top:9px;padding-top:8px;border-top:1px solid #30363d;color:#8b949e;font-size:9px}
 /* ── 小地图 HUD ── */
-#minimap-pip{position:absolute;top:10px;right:10px;width:220px;height:160px;z-index:20;border-radius:8px;overflow:hidden;border:1px solid rgba(255,255,255,0.10);box-shadow:0 4px 16px rgba(0,0,0,0.55);pointer-events:none}
+#minimap-pip{position:absolute;top:54px;right:10px;width:220px;height:160px;z-index:20;border-radius:8px;overflow:hidden;border:1px solid rgba(255,255,255,0.10);box-shadow:0 4px 16px rgba(0,0,0,0.55);pointer-events:none}
+#minimap-pip.collapsed{width:auto;height:auto;border-radius:999px;background:rgba(13,17,23,.78);pointer-events:auto}
+#minimap-pip.collapsed #minimap-canvas,#minimap-pip.collapsed #minimap-label{display:none}
+#minimap-pip.collapsed #minimap-toggle{position:static;padding:4px 12px;font-size:11px;color:#c9d1d9;border:none;background:transparent}
 #scene3d #minimap-canvas{display:block;width:220px;height:160px;transition:none}
-#minimap-label{position:absolute;top:5px;left:8px;font-size:9px;font-weight:700;letter-spacing:.08em;color:rgba(255,255,255,0.35);pointer-events:none;font-family:'JetBrains Mono',monospace}
+#minimap-label{position:absolute;top:5px;left:8px;right:34px;font-size:9px;font-weight:700;letter-spacing:.04em;color:rgba(255,255,255,0.55);pointer-events:none;font-family:'JetBrains Mono',monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 3px #000}
 #minimap-toggle{position:absolute;top:6px;right:6px;padding:2px 7px;font-size:9px;background:rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.12);border-radius:4px;color:rgba(255,255,255,0.45);cursor:pointer;z-index:21;pointer-events:auto}
 #minimap-toggle:hover{background:rgba(255,255,255,0.08)}
 .stat-row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid#0d1117;font-size:13px}
@@ -532,6 +554,29 @@ input:focus,select:focus{border-color:#58a6ff}
 .toggle-btn:hover{background:#161b22;color:#c9d1d9}
 .toggle-btn.active{background:#1f6feb22;border-color:#1f6feb;color:#58a6ff;font-weight:600}
 #cam-mode-btns .toggle-btn,#scene-view-btns .toggle-btn{flex:0 0 auto}
+.scene-toolbar{flex-wrap:wrap;gap:6px 10px}
+.scene-toolbar h2{flex-shrink:0}
+.scene-tool-group{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.scene-tool-group:first-of-type{margin-left:auto}
+.scene-tool-label{font-size:10px;color:#6e7681;font-weight:700;letter-spacing:.06em}
+.scene-toolbar .toggle-btn{padding:4px 10px;font-size:11px}
+.scene-select{background:#0d1117;color:#c9d1d9;border:1px solid #252d3a;padding:3px 6px;border-radius:6px;font-size:11px;max-width:190px}
+.scene-view-status{flex:1 1 180px;min-width:140px;font-size:10px;color:#6e7681;min-height:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scene-toolbar .toggle{margin-left:auto}
+.scene-view-status.tone-ok{color:#3fb950}
+.scene-view-status.tone-warn{color:#d29922}
+body[data-freshness="stale"] .scene-view-status.tone-ok{color:#d8b26a}
+body[data-freshness="disconnected"] .scene-view-status.tone-ok{color:#c98a8a}
+body[data-freshness="unknown"] .scene-view-status.tone-ok{color:#9aa4ae}
+body[data-freshness="demo"] .scene-view-status.tone-ok{color:#bc8cff}
+.scene-toolbar button:focus-visible,.scene-toolbar select:focus-visible,
+#vis-layer-bar button:focus-visible,#game-toggle:focus-visible,
+#game-rescue:focus-visible,#lane-diag-toggle:focus-visible,
+.game-lights button:focus-visible,#incident-timeline button:focus-visible,
+#minimap-toggle:focus-visible,#scene3d-exit-fullpage:focus-visible{
+  outline:2px solid #58a6ff;outline-offset:2px}
+#scene3d:focus{outline:none}
+#game-toggle:disabled{opacity:.65;cursor:wait}
 .thread-row{display:flex;align-items:center;padding:6px 10px;border-bottom:1px solid#161b22;gap:6px;font-size:11px}
 .thread-row:hover{background:#111820}
 .thread-row .th-name{flex:1;color:#c9d1d9;font-weight:500;overflow:hidden;text-overflow:ellipsis}
@@ -608,6 +653,17 @@ input:focus,select:focus{border-color:#58a6ff}
   #scene3d-card{min-height:380px}
   #scene3d{min-height:320px}
 }
+@media (max-width:1100px){
+  #vis-layer-bar{max-width:calc(100% - 150px)}
+  #minimap-pip{width:176px;height:128px;top:92px}
+  #scene3d #minimap-canvas{width:176px;height:128px}
+  .scene-select{max-width:150px}
+  #lane-diag-hud{width:min(306px,calc(100% - 28px))}
+  #game-hud{width:min(270px,calc(100% - 28px))}
+  #incident-timeline{width:calc(100% - 28px)}
+  .incident-head{flex-wrap:wrap}
+  #incident-status-text{flex-basis:100%;order:3}
+}
 @media (max-width:500px){
   #sidebar{padding:10px;gap:8px}
   .mini-stat .val{font-size:14px}
@@ -633,3 +689,11 @@ body.scene3d-fullpage #scene3d-card{position:fixed;inset:0;z-index:900;border:no
 body.scene3d-fullpage #scene3d-card .card-body{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:center;gap:6px}
+body.scene3d-fullpage #game-toggle{top:56px}
+body.scene3d-fullpage #game-rescue{top:56px}
+body.scene3d-fullpage #lane-diag-toggle{top:94px}
+body.scene3d-fullpage #lane-diag-hud{top:132px}
+body.scene3d-fullpage #vis-layer-bar{top:126px}
+body.scene3d-fullpage #minimap-pip{top:170px}
+body.scene3d-fullpage #scene3d-msg.freshness-banner{top:126px!important}
+body.scene3d-fullpage #scene3d-card > .card-header{max-width:min(1180px,calc(100vw - 340px))}

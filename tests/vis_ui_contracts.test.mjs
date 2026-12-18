@@ -42,7 +42,13 @@ ok('JS: app.js 导出 dismissIncidentTimeline 且按签名防轮询重弹',
 ok('JS: app.js refreshIncidentTrace 提供按钮加载反馈与错误提示',
   appJs.includes('追溯中…') && appJs.includes('诊断追溯请求失败'));
 
-ok('JS: app.js 事件时间渲染使用 Number.isFinite 防护 NaNs',
-  appJs.includes('Number.isFinite(rawT)') && appJs.includes("evSec.toFixed(1) + 's)'"));
+// F1-C6：事件时间 NaN 防护收敛到 observe.js strictNum 归一化，
+// 无时间事件 tSec=null 且渲染层显式判 null，不许出现 "(NaNs)"。
+const observeJs = readFileSync(
+  resolve(ROOT, 'tools/flowboard/js/observe.js'), 'utf-8');
+ok('JS: 事件时间经 observe strictNum 防护 NaNs',
+  observeJs.includes('export function strictNum') &&
+  (appJs.includes('ev.tSec !== null') || appJs.includes('ev.tSec === null') ) &&
+  !appJs.includes('NaNs'));
 
 done();

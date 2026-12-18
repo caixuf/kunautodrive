@@ -83,6 +83,17 @@ let _minimap = null;
  * 自动降级由独立 watchdog（PerfMonitor，setInterval 不依赖 rAF）驱动。 */
 let _perfTier = 'medium';
 let _perfMonitor = null;
+
+/** 档位变化通知 UI：自动降档/软件渲染启动不许让下拉框继续显示旧档。 */
+function _emitPerfTier(source) {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('flowboard:perf-tier', {
+      detail: { tier: _perfTier, source: source || 'manual' },
+    }));
+  }
+}
+
+export function getPerfTier() { return _perfTier; }
 let _lastReportTs = 0;   // 上报节流：每 5s 最多上报一次可视化健康
 
 /** 暴露 scene 对象（app.js 直接 import scene3d）*/
@@ -183,6 +194,7 @@ export function init3DScene(canvas) {
       console.warn('[vis] software renderer detected — starting at low tier (no post-processing)');
     }
     _perfTier = 'low';
+    _emitPerfTier('software');
   }
   // 应用性能档位（medium：关 GTAO、阴影 2048、DPR≤1.5）
   _applyPerfTier(_perfTier);
@@ -622,9 +634,13 @@ export function setLaneDiagVisible(on) {
 
 /** 切换视角 */
 export function setCameraMode(mode) {
+  if (!['chase', 'top', 'orbit', 'driver', 'front', 'map', 'bev'].includes(mode)) {
+    return null;
+  }
   if (_cameraRig) _cameraRig.setMode(mode);
   _syncPostProc();   // BEV 切走 GTAO，其余视角按档位恢复
   _applySceneStyle(mode);  // BEV 升级 SR 科技风，其余视角恢复写实风
+  return mode;
 }
 
 /** 应用场景风格：BEV（升级后的 SR 视角）用科技风，其余视角保持写实风。
@@ -675,16 +691,18 @@ function _syncPerfTier() {
 
 /** 设置性能档位 */
 export function setPerfTier(tier) {
-  if (!tier || !['low', 'medium', 'high', 'ultra'].includes(tier)) return;
+  if (!tier || !['low', 'medium', 'high', 'ultra'].includes(tier)) return null;
   _perfTier = tier;
+  _emitPerfTier('manual');
   if (_perfMonitor) _perfMonitor.pause();   // 手动设档后暂停自动降级，避免被覆盖
   _applyPerfTier(tier);
   _syncPerfTier();
 
   /* 手动设档后重置分辨率，避免曾降到 ultra 的低分辨率残留 */
-  if (!_renderer) return;
+  if (!_renderer) return _perfTier;
   if (tier === 'ultra') setResolutionScale(_renderer, 0.5);
   else setResolutionScale(_renderer, 1);
+  return _perfTier;
 }
 
 /* 应用性能档位到渲染器/灯光/后处理。
@@ -731,6 +749,7 @@ function _onPhmDowngrade(fps) {
   _perfTier = next;
   _applyPerfTier(next);
   _syncPerfTier();
+  _emitPerfTier('phm');
   console.warn(`[vis] PHM: FPS ${fps.toFixed(0)} < 30 for 3s — downgraded to '${next}'`);
 }
 
@@ -782,9 +801,13 @@ export function toggleMinimap() {
 
 /** M5: 设置 SR 世界模型图层可见性 */
 export function setLayerVisibility(key, val) {
+  if (!['predictions', 'perception', 'corridor', 'buildings'].includes(key)) {
+    return null;
+  }
   if (_director) {
     _director.setLayerVisibility(key, val);
   }
+  return getLayerVisibility(key);
 }
 
 /** M5: 获取 SR 世界模型图层可见性 */
@@ -798,10 +821,12 @@ export function getLayerVisibility(key) {
 
 /** 感知覆盖层数据源：gt / perception / diff（只影响覆盖层，不改世界真值） */
 export function setPerceptionMode(mode) {
-  if (!_director) return;
+  if (!['gt', 'perception', 'diff'].includes(mode)) return null;
+  if (!_director) return null;
   const store = _director.getStore();
-  if (!store) return;
-  store.perceptionMode = ['gt', 'perception', 'diff'].includes(mode) ? mode : 'diff';
+  if (!store) return null;
+  store.perceptionMode = mode;
+  return store.perceptionMode;
 }
 
 export function getPerceptionMode() {
