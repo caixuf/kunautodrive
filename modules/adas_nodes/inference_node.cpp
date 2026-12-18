@@ -380,14 +380,20 @@ static void on_model_ota_active(const Message* msg, void* user_data) {
                         sizeof(new_nonce) - 1);
             }
             pthread_mutex_lock(&g.model_mutex);
-            /* 单槽忙碌拒绝（⑯ R3）：上一条 reload 尚未被 execute 消费
-             * 时新信号不得覆盖 pending——旧实现第一条永不回 ack。
-             * 同 id+sha+nonce 重发视为同一条，幂等放行。 */
+            /* 单槽忙碌拒绝（⑯ R3/R4）：上一条 reload 尚未被 execute
+             * 消费时新信号不得覆盖 pending。判定、pending 写入与
+             * reload_flag 置位同一临界区——旧实现 flag 锁外置位，
+             * 并发回调可双双判不忙、后者覆盖前者、第一条永不回
+             * ack（⑯ R4 G2）。同 id+sha+nonce 重发幂等放行。 */
             int busy = g.reload_flag && g.pending_reload_id[0] &&
                 !(strcmp(new_id, g.pending_reload_id) == 0 &&
                   strcmp(new_sha, g.pending_reload_sha256) == 0 &&
                   strcmp(new_nonce, g.pending_reload_nonce) == 0);
-            if (!busy) {
+            char busy_pending_id[64] = {0};
+            if (busy) {
+                strncpy(busy_pending_id, g.pending_reload_id,
+                        sizeof(busy_pending_id) - 1);
+            } else {
                 strncpy(g.pending_reload_id, new_id,
                         sizeof(g.pending_reload_id) - 1);
                 g.pending_reload_id[sizeof(g.pending_reload_id) - 1] = '\0';
@@ -397,17 +403,17 @@ static void on_model_ota_active(const Message* msg, void* user_data) {
                 strncpy(g.pending_reload_nonce, new_nonce,
                         sizeof(g.pending_reload_nonce) - 1);
                 g.pending_reload_nonce[sizeof(g.pending_reload_nonce) - 1] = '\0';
+                g.reload_flag = 1;  /* 锁内置位，与 BUSY 判定原子 */
             }
             int reload_count_snap = g.reload_count;
             pthread_mutex_unlock(&g.model_mutex);
             if (busy) {
+                /* 日志用锁内快照，不解锁后读 pending（⑯ R4）。 */
                 LOG_WARN("inference",
                          "OTA reload '%s' rejected BUSY: '%s' pending",
-                         new_id, g.pending_reload_id);
+                         new_id, busy_pending_id);
                 publish_reload_ack(g.transport, new_id, new_sha, new_nonce,
                                    false, "busy", reload_count_snap);
-            } else {
-                g.reload_flag = 1;
             }
         }
         cJSON_Delete(root);

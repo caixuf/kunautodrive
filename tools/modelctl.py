@@ -386,6 +386,18 @@ def cmd_promote(args: argparse.Namespace) -> int:
         print(f"error: promote copy failed: {e}; runtime pair unchanged",
               file=sys.stderr)
         return 1
+    if data_src is not None and not has_data and data_dest.exists():
+        # 源无 .onnx.data 而 runtime 旁有旧权重：新主文件若引用外置
+        # 数据名会混搭旧权重静默加载（⑯ R4 G5）。主文件提交点后清掉
+        # 无配对旧 .data；清理失败明说不假成功。
+        try:
+            data_dest.unlink()
+            print(f"removed stale unpaired {data_dest}")
+        except OSError as e:
+            print(f"error: promoted {runtime_model} but failed to remove "
+                  f"stale unpaired {data_dest}: {e}; manual check required",
+                  file=sys.stderr)
+            return 1
     if data_backup is not None:
         data_backup.unlink(missing_ok=True)
     if has_data:
@@ -848,7 +860,8 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
     pending* 继续等；failed/reload_failed/reload_unconfirmed 立即失败
     ——后两者语义为「已提交未确认」：registry/runtime 已是新模型、
     inference 未证换模型，rc=1 不是「没变更」（⑯ R3 定案）。
-    pending 期间被 BUSY 拒绝的命令按 last_rejected_token 立即 rc=1。
+    pending 期间被 BUSY 拒绝的命令按 rejected[] 环形表（回退
+    last_rejected_token 单槽）立即 rc=1。
     节点报错/超时返回 1，不假成功。"""
     deadline = time.time() + timeout_s
     last_seen = None
@@ -859,9 +872,23 @@ def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
             status = None
         if isinstance(status, dict):
             last_seen = status
+            # BUSY 拒绝查环形表 rejected[]（⑯ R4）：单槽
+            # last_rejected_* 会被第二条拒绝覆盖，第一条错过立即
+            # 拒绝。旧节点无 rejected[] 时回退单槽字段。
+            busy_result = None
             if str(status.get("last_rejected_token", "")) == str(seq):
+                busy_result = status.get("last_rejected_result") or "busy"
+            else:
+                rejected = status.get("rejected")
+                if isinstance(rejected, list):
+                    for entry in rejected:
+                        if isinstance(entry, dict) and \
+                                str(entry.get("token", "")) == str(seq):
+                            busy_result = entry.get("result") or "busy"
+                            break
+            if busy_result is not None:
                 print(f"error: OTA command rejected BUSY: "
-                      f"{status.get('last_rejected_result')!r} "
+                      f"{busy_result!r} "
                       f"(another activation awaiting inference ack; "
                       f"retry after it confirms)", file=sys.stderr)
                 return 1

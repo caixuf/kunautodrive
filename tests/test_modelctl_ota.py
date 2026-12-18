@@ -11,6 +11,8 @@
   - R2: 同 id 失败 status（failed+last_error / 旧 activated 残留）ack rc=1
   - R2: pending→activated 两段 ack、seq token 唯一
   - R2: closed_loop 缺哈希/哈希不符、onnx.data 缺哈希/不符 gate 拒绝
+  - R4: BUSY 拒绝环形表 rejected[] 第一条不被第二条覆盖
+  - R4: promote 源无 .data 时清 runtime 旁无配对旧 .data
 """
 import hashlib
 import json
@@ -316,9 +318,6 @@ class TestGateHashBindingR2(unittest.TestCase):
             self.assertEqual(modelctl.promote_gate(art), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestOtaAckR3(unittest.TestCase):
     def _wait(self, status_dict, seq, expect, sha=None):
@@ -419,3 +418,140 @@ class TestOtaAckR3(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertEqual(runtime.read_bytes(), b"onnx-old")
             self.assertEqual(data_dest.read_bytes(), b"weights-old")
+
+
+class TestOtaAckR4(unittest.TestCase):
+    def _wait(self, status_dict, seq, expect, timeout=1.0):
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp) / "status.json"
+            status.write_text(json.dumps(status_dict), encoding="utf-8")
+            with mock.patch.object(modelctl, "OTA_STATUS_FILE", status):
+                return modelctl._ota_wait_ack(seq, timeout, expect)
+
+    def test_ack_busy_ring_first_rejection_survives_second(self):
+        """R4 G1: 两条 BUSY 先后到达，单槽 last_rejected_* 已被第二条
+        覆盖，第一条仍须按 rejected[] 环形表立即 rc=1，不等超时。"""
+        import time as _time
+        start = _time.time()
+        rc = self._wait({
+            "last_cmd_token": "tok-first",
+            "last_result": "pending_reload:v1", "last_error": "",
+            "last_rejected_token": "tok-third",
+            "last_rejected_result": "busy:pending_reload:v1",
+            "rejected": [
+                {"token": "tok-second",
+                 "result": "busy:pending_reload:v1"},
+                {"token": "tok-third",
+                 "result": "busy:pending_reload:v1"},
+            ],
+        }, "tok-second", "activated:v2", timeout=5.0)
+        self.assertEqual(rc, 1)
+        self.assertLess(_time.time() - start, 2.0)
+
+    def test_ack_busy_ring_malformed_entries_ignored(self):
+        """R4: rejected[] 畸形（非 list/非 dict）不崩、不误拒，
+        pending 形态继续等到超时 rc=1。"""
+        for rejected in ("junk", [42, {"no_token": 1}, None]):
+            rc = self._wait({
+                "last_cmd_token": "tok-first",
+                "last_result": "pending_reload:v1", "last_error": "",
+                "rejected": rejected,
+            }, "tok-second", "activated:v2", timeout=0.3)
+            self.assertEqual(rc, 1, rejected)
+
+    def _onnx_no_data_artifact(self, work):
+        import time as _time
+        art = work / "models" / "onnx_v002"
+        art.mkdir(parents=True)
+        (art / "model.onnx").write_bytes(b"onnx-self-contained")
+        (art / "manifest.json").write_text(json.dumps({
+            "backend": "onnx", "model_path": "model.onnx",
+        }), encoding="utf-8")
+        sha = hashlib.sha256(b"onnx-self-contained").hexdigest()
+        (art / "shadow_eval.json").write_text(json.dumps({
+            "schema": "flowengine.shadow_eval.v1",
+            "created_unix_ms": int(_time.time() * 1000),
+            "evaluator_result": "PASS", "shadow_speed_mae": 0.1,
+            "shadow_n": 100, "shadow_steer_mae": 0.01,
+            "model_sha256": sha,
+        }), encoding="utf-8")
+        (art / "closed_loop_eval.json").write_text(json.dumps({
+            "created_unix_ms": int(_time.time() * 1000),
+            "evaluator_result": "PASS", "model_sha256": sha,
+            "scenarios": {n: {"result": "PASS"}
+                          for n in modelctl.PROMOTE_CLOSED_LOOP_SCENARIOS},
+        }), encoding="utf-8")
+        return art
+
+    def test_promote_stale_unpaired_data_removed(self):
+        """R4 G5: 源无 .onnx.data、runtime 旁有旧权重 → promote 成功
+        后旧 .data 必须清掉，不与新主文件混搭。"""
+        import argparse
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            art = self._onnx_no_data_artifact(work)
+            runtime = work / "runtime" / "model.onnx"
+            runtime.parent.mkdir(parents=True)
+            runtime.write_bytes(b"onnx-old")
+            data_dest = runtime.with_suffix(".onnx.data")
+            data_dest.write_bytes(b"weights-stale")
+            args = argparse.Namespace(
+                artifact=str(art), runtime_model=str(runtime),
+                force=False, json=False)
+            rc = modelctl.cmd_promote(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(runtime.read_bytes(), b"onnx-self-contained")
+            self.assertFalse(data_dest.exists())
+
+    def test_promote_main_failure_keeps_stale_data(self):
+        """R4 G5 负例：主文件拷贝失败时旧配对（含旧 .data）保持原样，
+        清理只发生在提交点之后。"""
+        import argparse
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            art = self._onnx_no_data_artifact(work)
+            runtime = work / "runtime" / "model.onnx"
+            runtime.parent.mkdir(parents=True)
+            runtime.write_bytes(b"onnx-old")
+            data_dest = runtime.with_suffix(".onnx.data")
+            data_dest.write_bytes(b"weights-stale")
+            real_copy = modelctl.atomic_copy_verified
+
+            def flaky_copy(src, dst, sha):
+                if Path(dst) == runtime:
+                    raise OSError("simulated main copy failure")
+                return real_copy(src, dst, sha)
+            args = argparse.Namespace(
+                artifact=str(art), runtime_model=str(runtime),
+                force=False, json=False)
+            with mock.patch.object(modelctl, "atomic_copy_verified",
+                                   flaky_copy):
+                rc = modelctl.cmd_promote(args)
+            self.assertEqual(rc, 1)
+            self.assertEqual(runtime.read_bytes(), b"onnx-old")
+            self.assertEqual(data_dest.read_bytes(), b"weights-stale")
+
+    def test_promote_tiny_does_not_touch_onnx_data(self):
+        """R4 G5 边界：tiny_mlp promote 不得删 runtime 旁的
+        model.onnx.data（非本配对文件）。"""
+        import argparse
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            text = "tiny-model\n"
+            sha = hashlib.sha256(text.encode()).hexdigest()
+            art = _write_artifact(work, text, sha)
+            runtime = work / "runtime" / "model.txt"
+            runtime.parent.mkdir(parents=True)
+            runtime.write_text("old\n", encoding="utf-8")
+            data_dest = runtime.with_suffix(".onnx.data")
+            data_dest.write_bytes(b"weights-other-pair")
+            args = argparse.Namespace(
+                artifact=str(art), runtime_model=str(runtime),
+                force=False, json=False)
+            rc = modelctl.cmd_promote(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(data_dest.read_bytes(), b"weights-other-pair")
+
+
+if __name__ == "__main__":
+    unittest.main()
