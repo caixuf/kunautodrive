@@ -1162,6 +1162,66 @@ static void test_bus_topic_recycle_idle(void) {
     PASS();
 }
 
+
+/* R8 负例：zero_copy pin 跨回调持有——zc 回调内把全表填成显式 QoS
+ * 条目也挤不掉在途 topic，copy 路径照常入队投递（旧实现预检后
+ * unpin，回调可回收本条目并占满，copy 失败但 zc 已投递）。回调内
+ * 第 128 个显式预建应显式 ERR_OVERFLOW（最后一槽被 pin 占住）。 */
+typedef struct { MessageBus* bus; int ok; int overflow; int other; } ZcFillCtx;
+static void zc_fill_explicit_cb(const char* topic, const char* sender,
+                                uint32_t msg_id, uint64_t ts,
+                                const void* data, uint32_t size, void* ud) {
+    (void)topic; (void)sender; (void)msg_id; (void)ts; (void)data; (void)size;
+    ZcFillCtx* x = (ZcFillCtx*)ud;
+    TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 0,
+                   .policy = QOS_DROP_OLDEST, .deadline_ms = 0,
+                   .lifespan_ms = 0, .transport = TRANSPORT_INTRA };
+    char name[64];
+    for (int i = 0; i < 128; i++) {
+        snprintf(name, sizeof name, "t/zcexp%03d", i);
+        int rc = message_bus_set_topic_qos(x->bus, name, &q);
+        if (rc == 0) x->ok++;
+        else if (rc == ERR_OVERFLOW) x->overflow++;
+        else x->other++;
+    }
+}
+static void test_bus_zero_copy_pin_across_callback(void) {
+    TEST("bus zero_copy pin held across callback vs explicit fill");
+    MessageBus* bus = message_bus_create("test_zc_pin");
+    BlockCtx c = BLOCK_CTX_INIT;
+    ZcFillCtx x = { bus, 0, 0, 0 };
+    message_bus_subscribe(bus, "t/zcpin", capture_cb, &c);
+    message_bus_subscribe_zero_copy(bus, "t/zcpin", zc_fill_explicit_cb, &x);
+    int v = 1, failures = 0;
+    char topic[64];
+    if (message_bus_publish(bus, "t/zcpin", "t", &v, sizeof(v)) != 0)
+        failures++;
+    for (int i = 0; i < 127; i++) {
+        snprintf(topic, sizeof topic, "t/zcother%03d", i);
+        if (message_bus_publish(bus, topic, "t", &v, sizeof(v)) != 0)
+            failures++;
+    }
+    ASSERT_EQ(failures, 0, "128 topics publish ok");
+    for (int i = 0; i < 200 && message_bus_topic_pending(bus, "t/zcpin") != 0; i++)
+        usleep(1000);
+    usleep(20000);  /* 全部排空：条目空闲、无 pin 时可被回调回收 */
+    pthread_mutex_lock(&c.m); int before = c.count; pthread_mutex_unlock(&c.m);
+    ASSERT_EQ(before, 1, "plain got initial publish");
+    ASSERT_EQ(message_bus_publish_zero_copy(bus, "t/zcpin", "t", &v, sizeof(v)),
+              1, "zero_copy returns notified count, copy enqueued");
+    ASSERT_EQ(x.ok, 127, "callback explicit fill: 127 evict idle entries");
+    ASSERT_EQ(x.overflow, 1, "128th explicit fill rejected, pinned slot held");
+    ASSERT_EQ(x.other, 0, "no other errors in callback fill");
+    block_wait_entered(&c, 2);  /* copy 路径投递到 plain 订阅者 */
+    TopicStats st;
+    ASSERT_EQ(message_bus_get_topic_stats(bus, "t/zcpin", &st), 0,
+              "pinned topic entry survives callback fill");
+    ASSERT_EQ((int)st.publish_count, 2, "publish_count initial+copy");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+
 typedef struct { MessageBus* bus; volatile int stop; } QosFlipCtx;
 static void* qos_flip_thread(void* arg) {
     QosFlipCtx* x = (QosFlipCtx*)arg;
@@ -2222,6 +2282,7 @@ int main(void) {
     test_bus_loan_expired_commit_consumes();
     test_bus_topic_table_full_rejects();
     test_bus_topic_recycle_idle();
+    test_bus_zero_copy_pin_across_callback();
     test_bus_qos_timing_concurrent_flip();
     test_bus_loan_hash_full_registry();
     test_bus_cb_oom_injection_accounting();

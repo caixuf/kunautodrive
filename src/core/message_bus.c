@@ -875,7 +875,8 @@ static void topic_log_eviction(MessageBus* bus, const char* evicted,
                                const char* for_topic) {
     unsigned long long n =
         atomic_fetch_add(&bus->topic_evict_total, 1) + 1;
-    atomic_store(&bus->topic_table_full_warned, false);
+    /* 不重置 topic_table_full_warned：回收/无候选交替 churn 时重置会让
+     * 表满 ERROR 反复重打（WARN 已节流，ERROR 同样只打首次）。 */
     if (n == 1 || n % 1000 == 0)
         LOG_WARN("message_bus",
                  "topic table full (%d): evicted idle topic '%s' "
@@ -1377,10 +1378,11 @@ retry_snapshot:
      * 自己的环（lat_ring_t[tid]），读时再合并——避免 N 个分发线程争抢 topic_mutex。 */
     if (entry) {
         typeof(bus->topic_entries[0])* e = entry;
-        /* Message left the queue — free one slot of in-flight budget */
-        atomic_fetch_sub(&e->pending_count, 1);
-        atomic_fetch_sub(&e->dispatching_count, 1);
-
+        /* 记账必须在 pending/dispatching 递减之前完成：回收候选判定只看
+         * 这两个计数与 pin，递减后再记账，条目可被回收重置（memset
+         * lat_ring/stats），旧 topic 的投递/延迟/deadline 记账落进新
+         * topic，lat_ring_push 与 memset 还是 plain 数据竞争。递减是
+         * 本条目最后一次触碰（lifespan 丢弃路径同口径）。 */
         if (delivered > 0) {
             atomic_fetch_add(&e->deliver_count, (uint64_t)delivered);
             /* 延迟用墙钟单调时间，避免仿真模式下逻辑时钟按固定步长推进失真。 */
@@ -1405,6 +1407,9 @@ retry_snapshot:
             if (deadline_ms > 0 && lat > (uint64_t)deadline_ms * 1000ULL)
                 atomic_fetch_add(&e->deadline_violations, 1);
         }
+        /* Message left the queue — free one slot of in-flight budget */
+        atomic_fetch_sub(&e->pending_count, 1);
+        atomic_fetch_sub(&e->dispatching_count, 1);
     }
 
     /* Handle reply if this is a REPLY message */
@@ -1748,10 +1753,12 @@ int message_bus_publish(MessageBus* bus, const char* topic, const char* sender,
 }
 
 /* already_resolved=true 时 topic 已过 remap（zero_copy 路径），不再二次解析。 */
+/* pinned_ti >= 0：调用方已 pin 该条目并持有到本函数返回（zero_copy
+ * 跨回调持有），本函数不重新解析、不 unpin；-1 时自行解析并 unpin。 */
 static int publish_typed_impl(MessageBus* bus, const char* topic,
                               const char* sender, const char* type_name,
                               const void* data, uint32_t size,
-                              bool already_resolved) {
+                              bool already_resolved, int pinned_ti) {
     if (!bus || !bus_valid_publish_topic(topic) || !bus_valid_sender(sender))
         return ERR_INVALID_PARAM;
     if (size > MSG_ARENA_MAX_PAYLOAD_SIZE) return ERR_OVERFLOW;
@@ -1779,7 +1786,8 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
     char remapped_topic[MSG_BUS_MAX_TOPIC_LEN];
     const char* resolved_topic = already_resolved
         ? topic : bus_resolve_remap(bus, topic, remapped_topic);
-    int ti = bus_topic_entry(bus, resolved_topic);
+    int ti = pinned_ti >= 0 ? pinned_ti
+                            : bus_topic_entry(bus, resolved_topic);
     if (ti < 0) {   /* topic 表满：拒绝入队，不无 QoS 照常发布 */
         bus_api_leave(bus);
         return ERR_OVERFLOW;
@@ -1789,7 +1797,7 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
      * arena 失败不占用名额、不白驱逐旧消息。 */
     Message* msg = msg_alloc(bus);
     if (!msg) {
-        bus_topic_unpin(bus, ti);
+        if (pinned_ti < 0) bus_topic_unpin(bus, ti);
         bus_api_leave(bus);
         return ERR_NOMEM;
     }
@@ -1824,7 +1832,7 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
         if (!bus->arena ||
             shm_arena_alloc(bus->arena, size, 8u, &ref, &arena_ptr) != 0) {
             msg_pool_push(&bus->pool, msg);
-            bus_topic_unpin(bus, ti);
+            if (pinned_ti < 0) bus_topic_unpin(bus, ti);
             bus_api_leave(bus);
             return ERR_OVERFLOW;
         }
@@ -1837,13 +1845,13 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
     int gate = bus_qos_gate(bus, ti, resolved_topic);
     if (gate != 0) {
         msg_pool_push(&bus->pool, msg);
-        bus_topic_unpin(bus, ti);
+        if (pinned_ti < 0) bus_topic_unpin(bus, ti);
         bus_api_leave(bus);
         return gate;   /* QoS 丢弃如实报错，不冒充发布成功 */
     }
     int ret = bus_enqueue(bus, msg, ti, resolved_topic, msg_ts);
     if (ret != 0) msg_pool_push(&bus->pool, msg);
-    bus_topic_unpin(bus, ti);  /* 入队后 pending 保护条目不被回收 */
+    if (pinned_ti < 0) bus_topic_unpin(bus, ti);  /* 入队后 pending 保护条目不被回收 */
     bus_api_leave(bus);
     return ret;
 }
@@ -1852,7 +1860,7 @@ int message_bus_publish_typed(MessageBus* bus, const char* topic,
                               const char* sender, const char* type_name,
                               const void* data, uint32_t size) {
     return publish_typed_impl(bus, topic, sender, type_name, data, size,
-                              false);
+                              false, -1);
 }
 
 int message_bus_publish_loaned(MessageBus* bus, const char* topic,
@@ -2279,14 +2287,15 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
         bus_resolve_remap(bus, topic, remapped_topic);
 
     /* topic 表满在通知 zc 回调之前拒绝：copy 路径注定 ERR_OVERFLOW
-     * 时先投 zc 再报错是部分投递冒充整单失败。 */
-    {
-        int ti = bus_topic_entry(bus, resolved_topic);
-        if (ti < 0) {
-            bus_api_leave(bus);
-            return ERR_OVERFLOW;
-        }
-        bus_topic_unpin(bus, ti);  /* copy 路径会重新解析并 pin */
+     * 时先投 zc 再报错是部分投递冒充整单失败。pin 必须跨 zc 回调
+     * 持有到 copy 入队完成：预检后 unpin，回调内（或并发线程）可把
+     * 本条目回收并占满全表，copy 重新解析失败——zc 已投递、整单
+     * 报负，头文件「不部分投递」被打破。持 pin 时回调填显式条目
+     * 会在最后一槽得到显式 ERR_OVERFLOW（显形），挤不掉在途 topic。 */
+    int ti = bus_topic_entry(bus, resolved_topic);
+    if (ti < 0) {
+        bus_api_leave(bus);
+        return ERR_OVERFLOW;
     }
 
     uint32_t msg_id = atomic_fetch_add(&bus->msg_id_counter, 1);
@@ -2330,7 +2339,8 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
     /* copy 路径失败（队列满/QoS 丢弃）如实报错：旧实现吞掉 publish
      * 返回值、只报 zc 通知数，普通订阅者没收到也报成功。 */
     int copy_ret = publish_typed_impl(bus, resolved_topic, sender, NULL,
-                                      data, data_size, true);
+                                      data, data_size, true, ti);
+    bus_topic_unpin(bus, ti);
     bus_api_leave(bus);
     /* 返回实际通知数：OOM 跳过的回调不算通知（旧实现返回快照数，
      * 跳过也报已通知）。 */
