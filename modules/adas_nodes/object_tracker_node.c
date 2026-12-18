@@ -24,6 +24,7 @@
 #include <cjson/cJSON.h>
 
 #include <math.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -58,6 +59,7 @@ static struct {
 
     KalmanTracker  kt;
     float          rate_hz;
+    _Atomic int    health_degraded; /* 本周期诊断计数增长 */
     uint32_t       frame_id;
 
     /* ── Incoming detection buffer (body-frame raw, written by callback, read by thread) ── */
@@ -245,12 +247,21 @@ static int tracker_execute(TaskBase* task) {
         const int has_ego = g.has_ego;
 
         /* ── Step a: Predict ── */
+        const int rej_before = g.kt.rejected_frames;
+        const int upd_before = g.kt.update_rejected;
         ktracker_predict(&g.kt);
 
         /* ── Step b+c: Associate & update (only if we have ego + detections) ── */
         if (has_data && has_ego) {
             ktracker_associate_and_update(&g.kt, dets, n_dets);
         }
+        /* 诊断计数零消费者修复：整帧拒绝/update 失败增长
+         * 即 health 降级（旧 tracker_health 恒 0，dt 配错
+         * 每帧拒绝仍报绿） */
+        atomic_store(&g.health_degraded,
+                     (g.kt.rejected_frames != rej_before ||
+                      g.kt.update_rejected != upd_before)
+                         ? 1 : 0);
 
         /* ── 日志：每10帧打一次track状态 ── */
         if (g.frame_id % 10 == 0) {
@@ -406,15 +417,29 @@ static int tracker_init(MessageBus* bus, Transport* transport,
 
     g.rate_hz = TRACKER_DEFAULT_HZ;
 
-    /* ── Parse parameters ── */
-    if (params_json) {
+    /* ── Parse parameters ──
+     * rate_hz 量程门：旧实现 0/负数照单全收，execute 里
+     * 1000000.0/rate_hz inf→long 强转 UB / 负周期 usleep
+     * 转无符号巨额睡眠且 should_stop 不响应；dt=1/rate
+     * 须落 kalman (0,1] 域，故 rate ∈ [1,1000]。 */
+    if (params_json && params_json[0]) {
         cJSON* p = cJSON_Parse(params_json);
-        if (p) {
-            cJSON* j;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz")) && cJSON_IsNumber(j))
-                g.rate_hz = (float)j->valuedouble;
+        if (!p || !cJSON_IsObject(p)) {
+            LOG_WARN("tracker", "params_json not a JSON object");
             cJSON_Delete(p);
+            return -1;
         }
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz");
+        if (j) {
+            if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble) ||
+                j->valuedouble < 1.0 || j->valuedouble > 1000.0) {
+                LOG_WARN("tracker", "rate_hz out of range [1,1000]");
+                cJSON_Delete(p);
+                return -1;
+            }
+            g.rate_hz = (float)j->valuedouble;
+        }
+        cJSON_Delete(p);
     }
 
     /* ── Initialize Kalman tracker ── */
@@ -481,7 +506,8 @@ static void tracker_cleanup(void) {
 }
 
 static int tracker_health(void) {
-    return 0;
+    if (!(g.kt.dt > 0.0)) return -1;
+    return atomic_load(&g.health_degraded) ? -1 : 0;
 }
 
 static NodePlugin s_plugin = {

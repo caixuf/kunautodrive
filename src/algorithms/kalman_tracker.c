@@ -34,7 +34,17 @@
 #define KT_Z_MAX       1000.0f /* 高程 m */
 #define KT_HEADING_MAX 1.0e4f  /* 航向 rad 量级帽（同 EKF 口径） */
 #define KT_DT_MAX      1.0     /* s */
-#define KT_NOISE_MAX   1.0e12  /* q/r 方差上界 */
+#define KT_NOISE_MAX   1.0e6   /* q/r 方差上界（跟踪域：位置方差
+                                * 1e6 m² 已是 1km σ；旧 1e12 使
+                                * Mahalanobis 门被天文协方差稀释） */
+#define KT_P_DIAG_MAX  1.0e9   /* P 对角帽（同 EKF trace 口径） */
+
+/* 诊断计数饱和：坏数据洪水下 int 溢出即 UB */
+static void kt_sat_add(int* counter, int delta) {
+    if (delta <= 0) return;
+    if (*counter > INT_MAX - delta) *counter = INT_MAX;
+    else *counter += delta;
+}
 
 static int kt_params_valid(const KalmanTracker* kt) {
     return isfinite(kt->dt) && kt->dt > 0.0 && kt->dt <= KT_DT_MAX &&
@@ -80,10 +90,26 @@ static int kt_track_healthy(const KTrack* t) {
         if (!isfinite(t->x[i])) return 0;
     for (int i = 0; i < 16; i++)
         if (!isfinite(t->P[i])) return 0;
+    /* 发布字段全覆盖：width/length/cls/confidence/z/height/heading
+     * 毒化同样清除（旧只查 x/P，NaN 宽度/航向照常发布） */
     return fabs(t->x[0]) <= KT_POS_MAX && fabs(t->x[1]) <= KT_POS_MAX &&
            fabs(t->x[2]) <= KT_VEL_MAX && fabs(t->x[3]) <= KT_VEL_MAX &&
-           t->P[0] >= 0.0 && t->P[5] >= 0.0 &&
-           t->P[10] >= 0.0 && t->P[15] >= 0.0;
+           t->P[0] >= 0.0 && t->P[0] <= KT_P_DIAG_MAX &&
+           t->P[5] >= 0.0 && t->P[5] <= KT_P_DIAG_MAX &&
+           t->P[10] >= 0.0 && t->P[10] <= KT_P_DIAG_MAX &&
+           t->P[15] >= 0.0 && t->P[15] <= KT_P_DIAG_MAX &&
+           isfinite(t->width) && t->width >= 0.0f &&
+           t->width <= KT_SIZE_MAX &&
+           isfinite(t->length) && t->length >= 0.0f &&
+           t->length <= KT_SIZE_MAX &&
+           t->cls >= 0 && t->cls <= 64 &&
+           isfinite(t->confidence) && t->confidence >= 0.0f &&
+           t->confidence <= 1.0f &&
+           isfinite(t->z) && fabsf(t->z) <= KT_Z_MAX &&
+           isfinite(t->height) && t->height >= 0.0f &&
+           t->height <= KT_SIZE_MAX &&
+           isfinite(t->heading) && fabsf(t->heading) <= KT_HEADING_MAX &&
+           t->hits >= 0 && t->misses >= 0 && t->age >= 0;
 }
 
 /* 清除毒化轨迹并计数；n_tracks 本身被写坏时钳回合法域 */
@@ -94,7 +120,7 @@ static void kt_purge_poisoned(KalmanTracker* kt) {
     int write = 0;
     for (int i = 0; i < kt->n_tracks; i++) {
         if (!kt_track_healthy(&kt->tracks[i])) {
-            kt->dropped_tracks++;
+            kt_sat_add(&kt->dropped_tracks, 1);
             continue;
         }
         if (i != write) kt->tracks[write] = kt->tracks[i];
@@ -165,7 +191,7 @@ static int kf_predict(KTrack* t, double dt,
     if (!kt_track_healthy(&probe)) return 0;
     memcpy(t->x, x_new, sizeof(x_new));
     memcpy(t->P, Pnew, sizeof(Pnew));
-    t->age++;
+    if (t->age < INT_MAX) t->age++;
     return 1;
 }
 
@@ -336,14 +362,14 @@ void ktracker_init(KalmanTracker* kt, double dt) {
 
 void ktracker_predict(KalmanTracker* kt) {
     if (!kt) return;
-    if (!kt_params_valid(kt)) { kt->rejected_frames++; return; }
+    if (!kt_params_valid(kt)) { kt_sat_add(&kt->rejected_frames, 1); return; }
     kt_purge_poisoned(kt);
     int write = 0;
     for (int i = 0; i < kt->n_tracks; i++) {
         /* COASTING 同样 predict：丢失轨迹位置须继续外推，
          * 否则重捕获门按冻结位置算、age 不增冒充静止目标 */
         if (!kf_predict(&kt->tracks[i], kt->dt, kt->q_pos, kt->q_vel)) {
-            kt->dropped_tracks++;
+            kt_sat_add(&kt->dropped_tracks, 1);
             continue;
         }
         if (i != write) kt->tracks[write] = kt->tracks[i];
@@ -356,12 +382,12 @@ void ktracker_associate_and_update(KalmanTracker* kt,
                                    const KTrackDetection* dets, int n_dets) {
     if (!kt) return;
     if (!kt_params_valid(kt) || n_dets < 0 || (n_dets > 0 && !dets)) {
-        kt->rejected_frames++;
+        kt_sat_add(&kt->rejected_frames, 1);
         return;
     }
     kt_purge_poisoned(kt);
     if (n_dets > HUNGARIAN_MAX) {
-        kt->rejected_dets += n_dets - HUNGARIAN_MAX;
+        kt_sat_add(&kt->rejected_dets, n_dets - HUNGARIAN_MAX);
         n_dets = HUNGARIAN_MAX;
     }
 
@@ -372,7 +398,7 @@ void ktracker_associate_and_update(KalmanTracker* kt,
         if (kt_det_valid(&dets[d])) {
             valid[n_valid++] = dets[d];
         } else {
-            kt->rejected_dets++;
+            kt_sat_add(&kt->rejected_dets, 1);
         }
     }
     if (n_dets > 0 && n_valid == 0) {
@@ -390,7 +416,7 @@ void ktracker_associate_and_update(KalmanTracker* kt,
     if (n_trk == 0) {
         for (int d = 0; d < n_dets; d++) {
             if (kt->n_tracks >= KTRACKER_MAX_TRACKS) {
-                kt->dropped_tracks += n_dets - d;
+                kt_sat_add(&kt->dropped_tracks, n_dets - d);
                 break;
             }
             kt_init_track(kt, &dets[d]);
@@ -401,7 +427,7 @@ void ktracker_associate_and_update(KalmanTracker* kt,
     /* 如果无检测，所有轨迹都记为 miss */
     if (n_dets == 0) {
         for (int t = 0; t < n_trk; t++) {
-            kt->tracks[t].misses++;
+            if (kt->tracks[t].misses < INT_MAX) kt->tracks[t].misses++;
             kt->tracks[t].hits_streak = 0;
             if (kt->tracks[t].misses > 0 &&
                 kt->tracks[t].state == TRACK_CONFIRMED)
@@ -444,8 +470,8 @@ void ktracker_associate_and_update(KalmanTracker* kt,
             if (!kf_update(&kt->tracks[t], dets[d].x, dets[d].y, kt->r_pos)) {
                 /* 更新失败不计 hit 不确认，按 miss 处理；
                  * 检测已消费不另建重复轨迹 */
-                kt->update_rejected++;
-                kt->tracks[t].misses++;
+                kt_sat_add(&kt->update_rejected, 1);
+                if (kt->tracks[t].misses < INT_MAX) kt->tracks[t].misses++;
                 kt->tracks[t].hits_streak = 0;
                 if (kt->tracks[t].state == TRACK_CONFIRMED)
                     kt->tracks[t].state = TRACK_COASTING;
@@ -460,13 +486,13 @@ void ktracker_associate_and_update(KalmanTracker* kt,
             kt->tracks[t].confidence = 0.8f * kt->tracks[t].confidence
                                        + 0.2f * dets[d].confidence;
             kt->tracks[t].misses = 0;
-            kt->tracks[t].hits++;
-            kt->tracks[t].hits_streak++;
+            if (kt->tracks[t].hits < INT_MAX) kt->tracks[t].hits++;
+            if (kt->tracks[t].hits_streak < INT_MAX) kt->tracks[t].hits_streak++;
             if (kt->tracks[t].hits_streak >= kt->tent_hits_to_confirm)
                 kt->tracks[t].state = TRACK_CONFIRMED;
         } else {
             /* 未匹配: miss */
-            kt->tracks[t].misses++;
+            if (kt->tracks[t].misses < INT_MAX) kt->tracks[t].misses++;
             kt->tracks[t].hits_streak = 0;
             if (kt->tracks[t].state == TRACK_CONFIRMED && kt->tracks[t].misses > 0) {
                 kt->tracks[t].state = TRACK_COASTING;
@@ -481,7 +507,7 @@ void ktracker_associate_and_update(KalmanTracker* kt,
     for (int d = 0; d < n_dets; d++) {
         if (det_matched[d]) continue;
         if (kt->n_tracks >= KTRACKER_MAX_TRACKS) {
-            kt->dropped_tracks++;
+            kt_sat_add(&kt->dropped_tracks, 1);
             continue;
         }
         kt_init_track(kt, &dets[d]);

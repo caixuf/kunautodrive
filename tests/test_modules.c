@@ -1388,6 +1388,59 @@ static void test_nmea_gga_reuses_rmc_date(void) {
     PASS();
 }
 
+
+static void test_nmea_strict_fail_closed(void) {
+    TEST("nmea strict: checksum/range/quad/date/transactional");
+    NmeaParser p;
+    GpsData g;
+    nmea_parser_init(&p);
+    ASSERT(nmea_parse_line(&p,
+        "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,",
+        &g) == NMEA_ERR_CHECKSUM, "missing checksum rejected");
+    ASSERT(nmea_parse_line(&p,
+        "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47XX",
+        &g) == NMEA_ERR_CHECKSUM, "trailing garbage rejected");
+    ASSERT(nmea_parse_line(&p,
+        "$GPRMC,123519,A,9107.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6E",
+        &g) != NMEA_OK, "lat>90 rejected");
+    ASSERT(nmea_parse_line(&p,
+        "$GPRMC,123519,A,4807.038,X,01131.000,E,022.4,084.4,230394,003.1,W*7C",
+        &g) != NMEA_OK, "bad quadrant rejected");
+    ASSERT(nmea_parse_line(&p,
+        "$GPRMC,123519,A,4807.038,N,01131.000,E,-5.0,084.4,230394,003.1,W*46",
+        &g) != NMEA_OK, "negative speed rejected");
+    ASSERT(nmea_parse_line(&p,
+        "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,999.0,230394,003.1,W*6B",
+        &g) != NMEA_OK, "course>360 rejected");
+    ASSERT(nmea_parse_line(&p,
+        "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,310294,003.1,W*68",
+        &g) != NMEA_OK, "Feb 31 rejected");
+    ASSERT_EQ(nmea_utc_to_epoch_us("123519.5x", "230394"), 0ULL,
+              "garbage fraction rejected");
+    ASSERT(nmea_utc_to_epoch_us("123519", "290200") != 0,
+           "leap day 2000 accepted");
+    ASSERT(nmea_parse_line(&p,
+        "$GPRMC,123519,Q,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*7A",
+        &g) != NMEA_OK, "bad status rejected");
+    ASSERT(!p.has_position, "no partial commit from bad frames");
+    nmea_parser_init(&p);
+    ASSERT(nmea_parse_line(&p,
+        "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47",
+        &g) == NMEA_OK, "baseline GGA ok");
+    double lat0 = p.last.latitude;
+    ASSERT(nmea_parse_line(&p,
+        "$GPGGA,123519,4807.038,N,01131.000,E,1,08,garbage,545.4,M,46.9,M,,*15",
+        &g) != NMEA_OK, "garbage hdop rejected");
+    ASSERT(p.last.latitude == lat0, "state unpolluted after bad frame");
+    char long_line[256];
+    memset(long_line, 'A', sizeof(long_line) - 1);
+    long_line[sizeof(long_line) - 1] = '\0';
+    memcpy(long_line, "$GPGGA,123519,4807.038,N,", 26);
+    ASSERT(nmea_parse_line(&p, long_line, &g) != NMEA_OK,
+           "overlong line rejected");
+    PASS();
+}
+
 int main(void) {
     printf("\n╔══════════════════════════════════════════╗\n");
     printf("║  FlowEngine Unit Tests                    ║\n");
@@ -1481,6 +1534,7 @@ int main(void) {
     test_nmea_utc_rejects_garbage();
     test_nmea_rmc_sets_gnss_timestamp();
     test_nmea_gga_reuses_rmc_date();
+    test_nmea_strict_fail_closed();
 
     /* ── Summary ────────────────────────────── */
     printf("\n═══════════════════════════════════\n");

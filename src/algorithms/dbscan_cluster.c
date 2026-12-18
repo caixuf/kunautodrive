@@ -361,16 +361,17 @@ static int point_usable(const Point3D* p) {
            fabsf(p->z) <= DBSCAN_COORD_MAX;
 }
 
-/* qsort 比较器上下文：dbscan_run 非线程安全契约（同一实例
- * 单线程调用，labels/clusters 皆实例内工作区），文件级指针
- * 仅在 qsort 期间有效、随即清 NULL。qsort_r 在 MSVC 不存在，
- * 不为此分叉平台实现。 */
-static const int* g_sort_counts = NULL;
+/* 候选打包 {count, idx} 排序：比较器零上下文。旧文件级
+ * g_sort_counts 使不同实例并发（lidar+stereo 同 pipeline
+ * dlopen 多线程）互相覆盖/清 NULL，堆越界/UAF（两席 ASan
+ * 实锤）；同一实例仍单线程契约（labels/clusters 实例内
+ * 工作区），不同实例并发安全。 */
+typedef struct { int count; int idx; } CandEntry;
 static int cand_cmp(const void* a, const void* b) {
-    int ca = *(const int*)a, cb = *(const int*)b;
-    if (g_sort_counts[ca] != g_sort_counts[cb])
-        return (g_sort_counts[ca] < g_sort_counts[cb]) ? 1 : -1;
-    return (ca < cb) ? -1 : (ca > cb) ? 1 : 0;
+    const CandEntry* ca = (const CandEntry*)a;
+    const CandEntry* cb = (const CandEntry*)b;
+    if (ca->count != cb->count) return (ca->count < cb->count) ? 1 : -1;
+    return (ca->idx < cb->idx) ? -1 : (ca->idx > cb->idx) ? 1 : 0;
 }
 
 int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
@@ -540,21 +541,23 @@ int dbscan_run(DbscanCluster* db, Point3D* points, int n_points) {
      * while 回填每轮全扫找最大时，20000 个小簇单帧二次方
      * 扫描 0.4s+（两席亲跑实锤），最坏 32768 小簇秒级停顿
      * 且消费方时间预算在 dbscan_run 返回后才判定、挡不住。 */
-    int* cand = (int*)malloc((size_t)cluster_id * sizeof(int));
+    CandEntry* cand = (CandEntry*)malloc((size_t)cluster_id * sizeof(CandEntry));
     if (!cand) {
         free(counts); free(offsets); free(indices);
         return -1;
     }
     int n_cand = 0;
     for (int c = 0; c < cluster_id; c++)
-        if (counts[c] >= db->min_pts) cand[n_cand++] = c;
+        if (counts[c] >= db->min_pts) {
+            cand[n_cand].count = counts[c];
+            cand[n_cand].idx = c;
+            n_cand++;
+        }
     /* 点数降序、同点数簇号升序（确定性序，不依赖 qsort 稳定性） */
-    g_sort_counts = counts;
-    qsort(cand, (size_t)n_cand, sizeof(int), cand_cmp);
-    g_sort_counts = NULL;
+    qsort(cand, (size_t)n_cand, sizeof(CandEntry), cand_cmp);
     int valid = 0;
     for (int i = 0; i < n_cand && valid < DBSCAN_MAX_CLUSTERS; i++) {
-        int best = cand[i];
+        int best = cand[i].idx;
         ClusterBounds cb;
         fit_bounding_box(&cb, points, indices + offsets[best], counts[best]);
         if (cb.width < 0.2f && cb.length < 0.2f) {

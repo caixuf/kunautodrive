@@ -19,6 +19,7 @@
 #include "ekf_fusion.h"
 #define _USE_MATH_DEFINES
 #include <math.h>
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -86,7 +87,12 @@ static double ekf_wrap_angle(double a) {
 static void ekf_check_diverged(EkfFusion* ekf) {
     if (!ekf_state_finite(ekf)) { ekf->diverged = 1; return; }
     double trace = 0;
-    for (int i = 0; i < 5; i++) trace += ekf->P[i*5 + i];
+    for (int i = 0; i < 5; i++) {
+        /* 负对角：trace 为负大值不触发 >1e9，滤波器已不可用
+         * 而 diverged 不显形（两席探针 P[0]=P[6]=-1e6） */
+        if (ekf->P[i*5 + i] < 0.0) { ekf->diverged = 1; return; }
+        trace += ekf->P[i*5 + i];
+    }
     if (!isfinite(trace) || trace > 1e9 ||
         fabs(ekf->x[0]) > EKF_POS_MAX || fabs(ekf->x[1]) > EKF_POS_MAX ||
         fabs(ekf->x[2]) > EKF_VEL_MAX ||
@@ -308,7 +314,7 @@ static void ekf_update_generic(EkfFusion* ekf,
          * 状态估计，导致 EKF 永远无法收敛（见 §7.2.3 的 bug 复盘）。 */
         if (ekf->updates_since_reset >= 100 && md2 > threshold) {
             ekf->chi2_fail_count++;
-            ekf->gated_since_reset++;
+            if (ekf->gated_since_reset < INT_MAX) ekf->gated_since_reset++;
             /* gated_count 与 update_count 分开计：被拒的观测不是一次成功更新。
              * 混在一起会让"所有观测都被拒"在统计上完全不可见 —— 这正是上面
              * 那个维度 bug 能潜伏下来的原因。fusion_node 应把它发布出去。 */
@@ -379,7 +385,7 @@ static void ekf_update_generic(EkfFusion* ekf,
     ekf_check_diverged(ekf);
 
     ekf->update_count++;
-    ekf->updates_since_reset++;
+    if (ekf->updates_since_reset < INT_MAX) ekf->updates_since_reset++;
 }
 
 /* ══════════════════════════════════════════════════════════ */

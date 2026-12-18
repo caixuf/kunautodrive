@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 
 static int g_passed = 0, g_failed = 0;
 #define TEST(name) printf("[TEST] %s\n", name)
@@ -248,6 +249,39 @@ static void test_many_small_clusters_not_quadratic(void) {
     PASS();
 }
 
+
+typedef struct { int want; int trunc_want; int rounds; int bad; } ConcArg;
+static void* conc_worker(void* arg_) {
+    ConcArg* arg = (ConcArg*)arg_;
+    static _Thread_local DbscanCluster db;
+    static _Thread_local Point3D pts[8192];
+    for (int r = 0; r < arg->rounds; r++) {
+        int n = 0;
+        int ncl = (arg->want == 96) ? 800 : 2;
+        for (int c = 0; c < ncl; c++)
+            n = make_blob(pts, n, (float)c * 10.0f, 0.0f, 6);
+        dbscan_init(&db, 1.0f, 4);
+        dbscan_set_ground_mode(&db, GROUND_REMOVE_NONE);
+        int nc = dbscan_run(&db, pts, n);
+        if (nc != arg->want || db.clusters_truncated != arg->trunc_want)
+            arg->bad++;
+    }
+    return NULL;
+}
+static void test_dual_instance_concurrent(void) {
+    TEST("dual instance concurrent dbscan (no global sort ctx)");
+    ConcArg a = {96, 800 - 96, 30, 0};
+    ConcArg b = {2, 0, 30, 0};
+    pthread_t ta, tb;
+    ASSERT(pthread_create(&ta, NULL, conc_worker, &a) == 0, "create A");
+    ASSERT(pthread_create(&tb, NULL, conc_worker, &b) == 0, "create B");
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    ASSERT(a.bad == 0 && b.bad == 0,
+           "concurrent results exact, bad a=%d b=%d", a.bad, b.bad);
+    PASS();
+}
+
 int main(void) {
     printf("=== dbscan_cluster tests ===\n");
     test_invalid_and_stale();
@@ -257,6 +291,7 @@ int main(void) {
     test_wide_range_and_dense();
     test_refill_and_ground_range();
     test_many_small_clusters_not_quadratic();
+    test_dual_instance_concurrent();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

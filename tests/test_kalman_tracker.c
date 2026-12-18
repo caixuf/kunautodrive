@@ -204,12 +204,47 @@ static void test_long_run_psd(void) {
     PASS();
 }
 
+
+static void test_metadata_poison_and_noise_cap(void) {
+    TEST("metadata poison purged; extreme q/r rejected");
+    static KalmanTracker kt;
+    ktracker_init(&kt, 0.05);
+    for (int i = 0; i < 4; i++) {
+        KTrackDetection d = make_det(10.0f, 0.0f);
+        ktracker_predict(&kt);
+        ktracker_associate_and_update(&kt, &d, 1);
+    }
+    ASSERT(ktracker_confirmed_count(&kt) == 1, "confirmed baseline");
+    kt.tracks[0].width = NAN;
+    kt.tracks[0].heading = 1e30f;
+    kt.tracks[0].confidence = NAN;
+    kt.tracks[0].cls = 9999;
+    ASSERT(ktracker_confirmed_count(&kt) == 0,
+           "poisoned metadata not confirmed-counted");
+    ktracker_predict(&kt);
+    ASSERT(kt.n_tracks == 0 && kt.dropped_tracks >= 1,
+           "poisoned metadata purged and counted");
+    ktracker_init(&kt, 0.05);
+    kt.q_pos = 1e12; kt.q_vel = 1e12; kt.r_pos = 1e12;
+    KTrackDetection d = make_det(10.0f, 0.0f);
+    ktracker_predict(&kt);
+    ktracker_associate_and_update(&kt, &d, 1);
+    ASSERT(kt.n_tracks == 0 && kt.rejected_frames >= 1,
+           "extreme q/r frame rejected, no track");
+    kt.q_pos = 0.5; kt.q_vel = 1.0; kt.r_pos = 0.25;
+    ktracker_predict(&kt);
+    ktracker_associate_and_update(&kt, &d, 1);
+    ASSERT(kt.n_tracks == 1, "usable after rejection");
+    PASS();
+}
+
 int main(void) {
     printf("=== kalman_tracker tests ===\n");
     test_invalid_dt_params_dets();
     test_coasting_predict_and_miss();
     test_update_failure_and_poison();
     test_long_run_psd();
+    test_metadata_poison_and_noise_cap();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
