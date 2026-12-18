@@ -483,6 +483,76 @@ int main(void) {
         remove(rec7);
     }
 
+    /* R9 batch-window truncation (arch H1 probe): 40 non-critical
+     * records inside the 50-record batch window. The writer-owned
+     * stdio buffer must keep pending records off disk (only the
+     * first record flushed), so flushed accounting is exact and an
+     * external truncate below it is detected with loss latched.
+     * Truncate exactly to the flushed size loses nothing (pending
+     * records are still in the buffer) and must stay clean. */
+    {
+        char base8[160];
+        snprintf(base8, sizeof(base8), "%s_batchwin", base);
+        CHECK(pem_log_open(&log, base8, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        for (int i = 0; i < 40; i++)
+            CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0,
+                                17000 + (uint64_t)i, 17000 + (uint64_t)i,
+                                "batch", values, false) == 0);
+        char batch_path[sizeof(log.current_path)];
+        snprintf(batch_path, sizeof(batch_path), "%s", log.current_path);
+        CHECK(stat(batch_path, &st) == 0 &&
+              st.st_size == (off_t)PEM_RECORD_SIZE);  /* no auto-flush */
+        CHECK(log.flushed_bytes == PEM_RECORD_SIZE);
+        CHECK(truncate(batch_path, 0) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 17041, 17041,
+                            "after_batch_truncate", values, false) == 0);
+        CHECK(log.truncated_recoveries == 1);
+        char rec8[sizeof(log.current_path)];
+        snprintf(rec8, sizeof(rec8), "%s", log.current_path);
+        CHECK(pem_log_close(&log) != 0);  /* flushed record lost */
+        remove(batch_path);
+        remove(rec8);
+
+        /* Truncate to exactly flushed_bytes: no flushed byte lost,
+         * pending buffer writes land contiguously, close clean. */
+        CHECK(pem_log_open(&log, base8, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        for (int i = 0; i < 40; i++)
+            CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0,
+                                17100 + (uint64_t)i, 17100 + (uint64_t)i,
+                                "batch", values, false) == 0);
+        snprintf(batch_path, sizeof(batch_path), "%s", log.current_path);
+        CHECK(truncate(batch_path, (off_t)PEM_RECORD_SIZE) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 17141, 17141,
+                            "batch_tail", values, false) == 0);
+        CHECK(log.truncated_recoveries == 0);
+        CHECK(pem_log_close(&log) == 0);
+        CHECK(stat(batch_path, &st) == 0 &&
+              st.st_size == (off_t)(41 * PEM_RECORD_SIZE));
+        remove(batch_path);
+
+        /* External append inside the batch window likewise. */
+        CHECK(pem_log_open(&log, base8, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        for (int i = 0; i < 40; i++)
+            CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0,
+                                17200 + (uint64_t)i, 17200 + (uint64_t)i,
+                                "batch", values, false) == 0);
+        snprintf(batch_path, sizeof(batch_path), "%s", log.current_path);
+        FILE* bf = fopen(batch_path, "ab");
+        CHECK(bf);
+        CHECK(fwrite("garbage!", 1, 8, bf) == 8);
+        fclose(bf);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 17241, 17241,
+                            "after_batch_append", values, false) == 0);
+        CHECK(log.truncated_recoveries == 1);
+        snprintf(rec8, sizeof(rec8), "%s", log.current_path);
+        CHECK(pem_log_close(&log) != 0);
+        remove(batch_path);
+        remove(rec8);
+    }
+
     puts("PEM log protocol PASS");
     return 0;
 }

@@ -43,6 +43,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <stdatomic.h>
 
 #define LEARNER_FEAT_DIM     16   /* 最大特征维度 (v2) */
 #define LEARNER_BUF_DEFAULT  512  /* 样本环形缓冲默认大小 */
@@ -97,9 +98,6 @@ static struct {
     long stale_rejected;
     long align_rejected;
     long duplicate_skipped;
-    long save_failures;
-    long save_durability_failures;  /* rename 已提交但目录 fsync 未证耐久（R7 分账） */
-    int last_save_failed;  /* 最近一次保存结果，成功即清（health 口径） */
     uint64_t init_wall_us;  /* health 宽限锚：必填源长期未到/恒 stale 判不健康 */
     uint32_t rng_state;
 
@@ -136,6 +134,20 @@ static struct {
 static pthread_mutex_t g_input_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_accepting_inputs;  /* init 成功后置 1，cleanup 先清 */
 static int g_learner_initialized;  /* 防未 cleanup 重 init 泄漏/双订阅 */
+/* 生命周期锁（⑯ R9）：串行化 init/cleanup 全程。R8 cleanup 先清
+ * initialized 再解锁退订/释放，并发 init 可在释放中途 memset g
+ * 重建，与 cleanup 的 free/destroy/save 竞态；并发第二次 cleanup
+ * 也会见 0 立即返回、调用方可能在释放未完时 dlclose。现 init/
+ * cleanup/start/stop 全程持 lifecycle 锁，initialized 在 teardown
+ * 全部完成后才清。锁序 lifecycle -> input -> buf；execute/health/
+ * 回调不取 lifecycle，不会与 join 死锁。 */
+static pthread_mutex_t g_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* save 结果字段 atomic（⑯ R9）：execute 周期保存写、cleanup final
+ * save 写、health/status 读，此前只锁了读侧（input 锁）写侧无锁，
+ * TSan 必报。放 g 外避免 memset 原子对象；init 时清零。 */
+static _Atomic long g_save_failures;
+static _Atomic long g_save_durability_failures;
+static _Atomic int g_last_save_failed;
 
 /* ── 订阅回调 ────────────────────────────────────────────────── */
 
@@ -566,18 +578,18 @@ static int learner_execute(TaskBase* task) {
             pthread_mutex_lock(&g.model_mutex);
             int ret = learner_save_atomic_locked();
             pthread_mutex_unlock(&g.model_mutex);
-            g.last_save_failed = ret == -1;
+            atomic_store(&g_last_save_failed, ret == -1);
             if (ret == 0)
                 LOG_INFO("learner", "step=%d loss=%.4f → saved %s",
                          g.train_step, g.running_loss, g.save_path);
             else if (ret == -2) {
                 /* rename 已提交、目录 fsync 未证耐久：模型已换，
                  * 与未保存分账（⑯ R7），不锁存 health 假失败。 */
-                g.save_durability_failures++;
+                atomic_fetch_add(&g_save_durability_failures, 1);
                 LOG_WARN("learner", "step=%d saved but dir fsync unproven: %s",
                          g.train_step, g.save_path);
             } else {
-                g.save_failures++;
+                atomic_fetch_add(&g_save_failures, 1);
                 LOG_WARN("learner", "step=%d save failed: %s",
                          g.train_step, g.save_path);
             }
@@ -606,9 +618,9 @@ static int learner_execute(TaskBase* task) {
             cJSON_AddNumberToObject(s_root, "duplicate_skipped",
                                     (double)g.duplicate_skipped);
             cJSON_AddNumberToObject(s_root, "save_failures",
-                                    (double)g.save_failures);
+                                    (double)atomic_load(&g_save_failures));
             cJSON_AddNumberToObject(s_root, "save_durability_failures",
-                                    (double)g.save_durability_failures);
+                                    (double)atomic_load(&g_save_durability_failures));
             /* 在学 vs 恒 stale 可区分（⑯ R7 H1）：必填源新鲜度
              * 与样本缓冲同报，health 同口径。 */
             {
@@ -678,11 +690,12 @@ static const char* s_outputs[] = {
 
 static NodePlugin s_plugin;
 
-/* 调用方（learner_init wrapper）持 input 锁且已确认未初始化：
- * memset 清上一世全部锁存（⑯ R8 跨 init 残留：has 标志与 rx_us、
- * 计数/宽限锚同批清零），旧订阅回调在锁外等待后见
- * accepting=0 丢弃，不会把上一世帧写进新一世。 */
-static int learner_init_locked(MessageBus* bus, Transport* transport,
+/* 调用方（learner_init wrapper）持 lifecycle+input 锁且已确认未
+ * 初始化：memset 清上一世全部锁存（⑯ R8 跨 init 残留：has 标志
+ * 与 rx_us、计数/宽限锚同批清零），旧订阅回调在锁外等待后见
+ * accepting=0 丢弃，不会把上一世帧写进新一世。本函数只做配置/
+ * 分配/模型加载，订阅在 input 锁外进行（⑯ R9，见 wrapper）。 */
+static int learner_init_setup_locked(MessageBus* bus, Transport* transport,
                                DiscoveryManager* discovery,
                                Scheduler* scheduler,
                                const char* params_json) {
@@ -826,17 +839,42 @@ static int learner_init_locked(MessageBus* bus, Transport* transport,
                  g.model_path);
     }
 
-    transport_subscribe(transport, "fusion/localization", on_fusion, NULL);
-    transport_subscribe(transport, "planning/trajectory", on_planning, NULL);
-    transport_subscribe(transport, "perception/obstacles", on_obstacles, NULL);
-    transport_subscribe(transport, "control/cmd",          on_control_cmd, NULL);
-    transport_advertise(transport, "learner/status", 0x4C524E53u);
-
-    discovery_advertise(discovery, "learner/status", 0x4C524E53u,
-                        CAP_PUBLISHER, g.cfg_train_hz);
-
     statem_init(&g.sm, NULL, SM_STATE_INITIALIZED, "learner");
     statem_send_event(&g.sm, SM_EVENT_START, NULL);
+    return 0;
+}
+
+/* 订阅 + TaskBase 初始化（⑯ R9）：调用方持 lifecycle 锁、不持
+ * input 锁。R8 全程持 input 锁订阅，到达回调阻塞在锁上，init
+ * 释放后以落账时刻写 rx_us，慢 init 时旧帧被当新鲜帧采纳；
+ * 且四路 subscribe/advertise 返回值全忽略，订阅全失败 init 仍
+ * 成功。现 accepting 仍为 0 时订阅，期间到达的帧被回调丢弃
+ * （不冒充新鲜），任一 subscribe/advertise 失败回滚退订+释放
+ * 并使 init 失败。discovery_advertise 是拓扑声明面非数据面
+ * （共享 DiscoveryManager 满额是常态，⑭ 实测），失败只 WARN。 */
+static int learner_subscribe_and_task_init(Transport* transport,
+                                           DiscoveryManager* discovery) {
+    int sub_failures = 0;
+    sub_failures += transport_subscribe(transport, "fusion/localization", on_fusion, NULL) != 0;
+    sub_failures += transport_subscribe(transport, "planning/trajectory", on_planning, NULL) != 0;
+    sub_failures += transport_subscribe(transport, "perception/obstacles", on_obstacles, NULL) != 0;
+    sub_failures += transport_subscribe(transport, "control/cmd",          on_control_cmd, NULL) != 0;
+    sub_failures += transport_advertise(transport, "learner/status", 0x4C524E53u) != 0;
+    if (sub_failures != 0) {
+        LOG_ERROR("learner", "subscribe/advertise failed (%d of 5)", sub_failures);
+        transport_unsubscribe(transport, "fusion/localization", on_fusion);
+        transport_unsubscribe(transport, "planning/trajectory", on_planning);
+        transport_unsubscribe(transport, "perception/obstacles", on_obstacles);
+        transport_unsubscribe(transport, "control/cmd", on_control_cmd);
+        free(g.sample_buf);
+        g.sample_buf = NULL;
+        pthread_mutex_destroy(&g.buf_mutex);
+        pthread_mutex_destroy(&g.model_mutex);
+        return -1;
+    }
+    if (discovery_advertise(discovery, "learner/status", 0x4C524E53u,
+                            CAP_PUBLISHER, g.cfg_train_hz) != 0)
+        LOG_WARN("learner", "discovery_advertise learner/status failed (topology only)");
 
     /* 托管模式：初始化嵌入的 TaskBase 并挂上 vtable。s_plugin.taskbase 在
      * 静态初始化里已指向 &g.taskbase，故此处只需填好其内容。max_frequency_hz
@@ -873,55 +911,80 @@ static int learner_init_locked(MessageBus* bus, Transport* transport,
 static int learner_init(MessageBus* bus, Transport* transport,
                         DiscoveryManager* discovery, Scheduler* scheduler,
                         const char* params_json) {
+    /* lifecycle 锁串行全程（⑯ R9）：cleanup 释放中途的并发 init
+     * 在此等待，不再 memset 正在释放的 g。 */
+    pthread_mutex_lock(&g_lifecycle_mutex);
     pthread_mutex_lock(&g_input_mutex);
     if (g_learner_initialized) {
         /* 未 cleanup 重 init 会泄漏 sample_buf、重初始化在用
          * mutex、重复订阅（⑯ R8）。显式拒绝，不静默叠加。 */
         pthread_mutex_unlock(&g_input_mutex);
+        pthread_mutex_unlock(&g_lifecycle_mutex);
         LOG_ERROR("learner", "init without cleanup rejected");
         return -1;
     }
     g_accepting_inputs = 0;
-    int rc = learner_init_locked(bus, transport, discovery, scheduler,
-                                 params_json);
+    atomic_store(&g_save_failures, 0);
+    atomic_store(&g_save_durability_failures, 0);
+    atomic_store(&g_last_save_failed, 0);
+    int rc = learner_init_setup_locked(bus, transport, discovery, scheduler,
+                                       params_json);
+    pthread_mutex_unlock(&g_input_mutex);
+    if (rc == 0)
+        rc = learner_subscribe_and_task_init(transport, discovery);
     if (rc == 0) {
+        pthread_mutex_lock(&g_input_mutex);
         g_learner_initialized = 1;
         g_accepting_inputs = 1;
+        /* 宽限锚从开始收帧算，不从配置解析算（⑯ R9）。 */
+        g.init_wall_us = clock_now_monotonic_wall_us();
+        pthread_mutex_unlock(&g_input_mutex);
     }
-    pthread_mutex_unlock(&g_input_mutex);
+    pthread_mutex_unlock(&g_lifecycle_mutex);
     return rc;
 }
 
 static int learner_start(void) {
     /* 托管模式：node_start_managed 注册 taskbase 到调度器并派生工作线程跑
-     * learner_execute()。节点不再 pthread_create 自建线程。 */
+     * learner_execute()。节点不再 pthread_create 自建线程。
+     * lifecycle 锁与 init/cleanup 串行（⑯ R9）。 */
+    pthread_mutex_lock(&g_lifecycle_mutex);
     int rc = node_start_managed(&s_plugin, g.scheduler);
     if (rc != 0) {
         LOG_WARN("learner", "node_start_managed failed: %d", rc);
+        pthread_mutex_unlock(&g_lifecycle_mutex);
         return rc;
     }
     LOG_INFO("learner", "started (managed) [state=%s]",
              statem_state_name(&g.sm, g.sm.current));
     node_announce_self(g.transport, &s_plugin);
+    pthread_mutex_unlock(&g_lifecycle_mutex);
     return 0;
 }
 
 static void learner_stop(void) {
     /* task_stop 置 should_stop=true 并 join 工作线程（learner_execute 随即退出）。
-     * launcher 保证 stop() 在 cleanup() 前调用，故此处阻塞 join 是安全的。 */
+     * launcher 保证 stop() 在 cleanup() 前调用，故此处阻塞 join 是安全的。
+     * lifecycle 锁与 cleanup 串行（⑯ R9）：execute 不取该锁，join 不死锁。 */
+    pthread_mutex_lock(&g_lifecycle_mutex);
     task_stop(&g.taskbase);
+    pthread_mutex_unlock(&g_lifecycle_mutex);
 }
 
 static void learner_cleanup(void) {
+    /* lifecycle 锁串行全程（⑯ R9）：并发 init/第二次 cleanup 在此
+     * 等待 teardown 全部完成，不再见 initialized=0 提前返回或
+     * memset 释放中的 g。initialized 最后才清。 */
+    pthread_mutex_lock(&g_lifecycle_mutex);
     pthread_mutex_lock(&g_input_mutex);
     if (!g_learner_initialized) {
         pthread_mutex_unlock(&g_input_mutex);
+        pthread_mutex_unlock(&g_lifecycle_mutex);
         return;  /* init 失败/重复 cleanup：无资源可释放 */
     }
     /* 先停收再退订（⑯ R8）：在途回调取锁后见 accepting=0 丢弃，
      * 不会写进即将释放的状态；退订后不再有新回调。 */
     g_accepting_inputs = 0;
-    g_learner_initialized = 0;
     Transport* transport = g.transport;
     pthread_mutex_unlock(&g_input_mutex);
     if (transport) {
@@ -944,12 +1007,12 @@ static void learner_cleanup(void) {
         else if (ret == -2) {
             /* 与周期保存同分账（⑯ R8：旧 final save -2 只打日志
              * 不进 save_durability_failures）。 */
-            g.save_durability_failures++;
+            atomic_fetch_add(&g_save_durability_failures, 1);
             LOG_WARN("learner", "final save committed, dir fsync unproven: %s (step=%d)",
                      g.save_path, g.train_step);
         } else {
-            g.save_failures++;
-            g.last_save_failed = 1;
+            atomic_fetch_add(&g_save_failures, 1);
+            atomic_store(&g_last_save_failed, 1);
             LOG_ERROR("learner", "final save failed: %s (step=%d)",
                       g.save_path, g.train_step);
         }
@@ -958,7 +1021,11 @@ static void learner_cleanup(void) {
     g.sample_buf = NULL;
     pthread_mutex_destroy(&g.buf_mutex);
     pthread_mutex_destroy(&g.model_mutex);
+    pthread_mutex_lock(&g_input_mutex);
+    g_learner_initialized = 0;  /* teardown 全部完成才清（⑯ R9） */
+    pthread_mutex_unlock(&g_input_mutex);
     LOG_INFO("learner", "cleanup done");
+    pthread_mutex_unlock(&g_lifecycle_mutex);
 }
 
 static int learner_health(void) {
@@ -967,9 +1034,9 @@ static int learner_health(void) {
      * （10s）后仍未到或已恒 stale 同样不健康（⑯ R7 H1：
      * fusion 未接线时样本恒 stale 而 health 报 0 的形态）。 */
     pthread_mutex_lock(&g_input_mutex);
-    int initialized = g_learner_initialized;
+    int initialized = g_learner_initialized && g_accepting_inputs;
     int loaded = g.model.loaded;
-    int save_failed = g.last_save_failed;
+    int save_failed = atomic_load(&g_last_save_failed);
     uint64_t init_wall_us = g.init_wall_us;
     uint64_t fusion_rx_us = g.fusion_rx_us;
     uint64_t planning_rx_us = g.planning_rx_us;

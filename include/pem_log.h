@@ -89,6 +89,17 @@ typedef struct {
      * recovered into a fresh segment, loss latched stream_failed.
      * Struct layout grew — out-of-tree users must recompile. */
     uint64_t truncated_recoveries;
+    /* Exact flushed byte count for the current segment (⑯ R9):
+     * segment_state compares on-disk size against this, not a
+     * pending-derived range. The writer owns a stdio buffer larger
+     * than the batch window, so pending records truly have not
+     * reached the fd yet and flushed_bytes is the whole on-disk
+     * truth. Struct layout grew — out-of-tree users must recompile.
+     * Integrity boundary is size+inode, not content: a same-size
+     * in-place content replacement is not detected here; the dump
+     * side CRC catches the corrupted records. */
+    uint64_t flushed_bytes;
+    char* io_buffer;  /* owned stdio buffer, freed with the segment */
     bool stream_failed;
     PemLogMutex mutex;
     bool mutex_initialized;

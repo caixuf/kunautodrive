@@ -24,6 +24,43 @@
 
 #define PEM_BATCH_RECORDS 50u
 #define PEM_FLUSH_INTERVAL_US 1000000ULL
+/* Writer-owned stdio buffer (⑯ R9 H1): must exceed the whole batch
+ * window (50 records x 168B = 8400B) so stdio never auto-flushes
+ * behind the accounting. The R8 segment_state lower bound assumed
+ * pending records were still in the stdio buffer, but the default
+ * ~4KB buffer auto-flushed first: 40 non-critical records had
+ * 4264B on disk while pending claimed 39 unflushed, so an external
+ * truncate to 168B passed the size window and write/close both
+ * reported clean over a zero hole. With this buffer, bytes reach
+ * the fd only at explicit fflush points and flushed_bytes is exact. */
+#define PEM_IO_BUFFER_SIZE 16384u
+/* Total flock wait budget across segment name attempts (⑯ R9):
+ * per-name 100ms x 1000 attempts let a hostile/faulty peer stall
+ * open for ~100s. Fail closed, but bounded and documented. */
+#define PEM_FLOCK_BUDGET_MS 2000ULL
+
+static uint64_t pem_monotonic_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+#endif
+}
+
+/* fclose + release the owned stdio buffer (setvbuf buffer must
+ * outlive the stream and be freed only after fclose). */
+static int pem_close_file(PemLog* log) {
+    int rc = 0;
+    if (log->file) {
+        if (fclose(log->file) != 0) rc = -1;
+        log->file = NULL;
+    }
+    free(log->io_buffer);
+    log->io_buffer = NULL;
+    return rc;
+}
 
 static void put_u16_le(uint8_t* dst, uint16_t value) {
     dst[0] = (uint8_t)value;
@@ -235,12 +272,17 @@ static void prune_segments(PemLog* log, bool enforce_retention) {
             if (now - st.st_mtime >= PEM_EMPTY_SEGMENT_STALE_SEC) {
                 int rc = unlink_segment_if_unlocked(matches.gl_pathv[i],
                                                     true, now);
-                if (rc > 0)
+                if (rc == 1)
                     log->pruned_empty_segments++;
                 else if (rc == 0)
                     log->prune_skipped_locked++;  /* live peer's eager segment */
-                /* rc 2/3: vanished/changed — not locked, not counted */
-                else
+                else if (rc == 2 || rc == 3) {
+                    /* vanished/changed (⑯ R9): peer deleted or
+                     * refreshed it first — not deleted by us, not
+                     * locked, not a failure. rc>0 used to count
+                     * these as pruned_empty_segments, contradicting
+                     * the R8 split-accounting comment. */
+                } else
                     log->prune_failures++;
             }
             continue;
@@ -336,6 +378,7 @@ static int open_segment(PemLog* log, uint64_t now_us, bool eager_initial) {
     char stamp[32];
     strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_now);
     int fd = -1;
+    uint64_t flock_deadline_ms = pem_monotonic_ms() + PEM_FLOCK_BUDGET_MS;
     for (uint32_t attempt = 0; attempt < 1000; attempt++) {
         snprintf(log->current_path, sizeof(log->current_path), "%s_%s_%03u.pem",
                  log->base_path, stamp, log->sequence++);
@@ -365,12 +408,16 @@ static int open_segment(PemLog* log, uint64_t now_us, bool eager_initial) {
         for (int spin = 0; spin < 100; spin++) {
             if (flock(fd, LOCK_EX | LOCK_NB) == 0) { locked = true; break; }
             if (errno != EWOULDBLOCK) break;
-            struct timespec pause_ts = {0, 1000000};  /* 1ms, <=100ms */
+            if (pem_monotonic_ms() >= flock_deadline_ms) break;
+            struct timespec pause_ts = {0, 1000000};  /* 1ms, <=100ms/name */
             nanosleep(&pause_ts, NULL);
         }
         if (!locked) {
             close(fd);
             fd = -1;
+            /* Total budget across names (⑯ R9): a peer grabbing
+             * every fresh name must not stall open ~100s. */
+            if (pem_monotonic_ms() >= flock_deadline_ms) return -1;
             continue;  /* try the next sequence name, never unlink */
         }
 #endif
@@ -390,8 +437,28 @@ static int open_segment(PemLog* log, uint64_t now_us, bool eager_initial) {
 #endif
         return -1;
     }
+    /* Owned buffer larger than the batch window (⑯ R9 H1, see
+     * PEM_IO_BUFFER_SIZE). setvbuf failure is fatal: falling back
+     * to the default buffer would silently break flushed_bytes. */
+    log->io_buffer = (char*)malloc(PEM_IO_BUFFER_SIZE);
+    if (!log->io_buffer ||
+        setvbuf(log->file, log->io_buffer, _IOFBF, PEM_IO_BUFFER_SIZE) != 0) {
+#if !defined(_WIN32)
+        struct stat fst, pst;
+        bool ours = fstat(PEM_FILENO(log->file), &fst) == 0 &&
+                    stat(log->current_path, &pst) == 0 &&
+                    fst.st_ino == pst.st_ino && fst.st_dev == pst.st_dev;
+        pem_close_file(log);
+        if (ours) unlink(log->current_path);
+#else
+        pem_close_file(log);
+#endif
+        return -1;
+    }
     log->opened_us = now_us;
     log->bytes_written = 0;
+    log->flushed_bytes = 0;
+    log->pending_records = 0;
     log->last_flush_us = now_us;
 #if !defined(_WIN32)
     /* fsync the directory after O_EXCL creation so a critical record's file
@@ -403,8 +470,7 @@ static int open_segment(PemLog* log, uint64_t now_us, bool eager_initial) {
         bool ours = fstat(PEM_FILENO(log->file), &fst) == 0 &&
                     stat(log->current_path, &pst) == 0 &&
                     fst.st_ino == pst.st_ino && fst.st_dev == pst.st_dev;
-        fclose(log->file);
-        log->file = NULL;
+        pem_close_file(log);
         if (ours) unlink(log->current_path);
         return -1;
     }
@@ -418,10 +484,7 @@ static int fail_stream(PemLog* log) {
      * file left for pem_log_close to fail on, but close must still
      * report that records were lost. */
     log->stream_failed = true;
-    if (log->file) {
-        if (fclose(log->file) != 0) log->stream_failed = true;
-        log->file = NULL;
-    }
+    if (pem_close_file(log) != 0) log->stream_failed = true;
     log->pending_records = 0;
     return -1;
 }
@@ -440,10 +503,13 @@ enum {
  * truncated (same inode, e.g. operator truncate(path,0)): the
  * stdio offset stays put, the next fwrite leaves a zero hole, and
  * write/close both reported clean over a corrupt file (⑯ R8,
- * reviewer probe). On-disk size must lie in
- * [bytes_written - pending, bytes_written]: pending records may
- * still sit in the stdio buffer, nothing beyond bytes_written can
- * be ours. */
+ * reviewer probe). On-disk size must equal flushed_bytes exactly
+ * (⑯ R9): the writer-owned stdio buffer exceeds the batch window,
+ * so pending records provably have not reached the fd and nothing
+ * beyond flushed_bytes can be ours. The R8 pending-derived range
+ * was unsound because the default stdio buffer auto-flushed inside
+ * the batch window. Same-size in-place content replacement is
+ * outside this size+inode boundary; dump-side CRC catches it. */
 static int segment_state(PemLog* log) {
     struct stat fst, pst;
     if (fstat(PEM_FILENO(log->file), &fst) != 0)
@@ -452,11 +518,7 @@ static int segment_state(PemLog* log) {
         return PEM_SEGMENT_PATH_LOST;
     if (fst.st_ino != pst.st_ino || fst.st_dev != pst.st_dev)
         return PEM_SEGMENT_PATH_LOST;
-    uint64_t pending = (uint64_t)log->pending_records * PEM_RECORD_SIZE;
-    uint64_t flushed = log->bytes_written > pending
-                           ? log->bytes_written - pending : 0;
-    if (fst.st_size < 0 || (uint64_t)fst.st_size < flushed ||
-        (uint64_t)fst.st_size > log->bytes_written)
+    if (fst.st_size < 0 || (uint64_t)fst.st_size != log->flushed_bytes)
         return PEM_SEGMENT_TRUNCATED;
     return PEM_SEGMENT_INTACT;
 }
@@ -472,8 +534,7 @@ static int rotate_if_needed(PemLog* log, uint64_t now_us) {
          * close reports -1 instead of clean. An empty eager
          * segment loses nothing and recovers silently-but-counted. */
         bool lost = log->bytes_written > 0;
-        fclose(log->file);
-        log->file = NULL;
+        pem_close_file(log);
         log->pending_records = 0;
         if (lost) log->stream_failed = true;
         if (seg_state == PEM_SEGMENT_TRUNCATED)
@@ -511,11 +572,9 @@ static int rotate_if_needed(PemLog* log, uint64_t now_us) {
     if (!by_time && !by_size) return 0;
     if (fflush(log->file) != 0 || PEM_FSYNC(PEM_FILENO(log->file)) != 0)
         return fail_stream(log);
-    if (fclose(log->file) != 0) {
-        log->file = NULL;
+    log->flushed_bytes = log->bytes_written;
+    if (pem_close_file(log) != 0)
         return fail_stream(log);
-    }
-    log->file = NULL;
     log->pending_records = 0;
     if (open_segment(log, now_us, false) != 0) {
         log->stream_failed = true;
@@ -601,6 +660,7 @@ int pem_log_write(PemLog* log, uint16_t type, uint16_t flags,
         (monotonic_us >= log->last_flush_us &&
          monotonic_us - log->last_flush_us >= PEM_FLUSH_INTERVAL_US)) {
         if (fflush(log->file) != 0) goto failed;
+        log->flushed_bytes = log->bytes_written;
         log->pending_records = 0;
         log->last_flush_us = monotonic_us;
         /* First record in a segment is fsynced before retention
@@ -640,9 +700,9 @@ int pem_log_close(PemLog* log) {
         /* Errors are reported, not swallowed (⑯ R5): a failed final
          * flush/fsync/close means tail records may not be durable. */
         if (fflush(log->file) != 0) rc = -1;
+        else log->flushed_bytes = log->bytes_written;
         if (PEM_FSYNC(PEM_FILENO(log->file)) != 0) rc = -1;
-        if (fclose(log->file) != 0) rc = -1;
-        log->file = NULL;
+        if (pem_close_file(log) != 0) rc = -1;
     }
     if (log->stream_failed || log->prune_failures > 0) rc = -1;
     pem_mutex_unlock(log);
