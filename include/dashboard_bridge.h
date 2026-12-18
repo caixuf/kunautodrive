@@ -68,10 +68,13 @@ extern "C" {
  * (including via idx=0, R10). A duplicate idx with identical
  * content is idempotent; with different content it discards
  * the whole snapshot rather than splicing (R10). A short
- * non-final chunk inside the partial being assembled poisons
- * that seq; for a never-seen far-future seq it is only dropped
- * and never raises the barrier over legitimate snapshots
- * (R12). Chunks stamped with a retired epoch are dropped,
+ * non-final chunk inside the partial being assembled (same
+ * seq and count) poisons that seq; for a never-seen
+ * far-future seq it is only dropped and never raises the
+ * barrier over legitimate snapshots (R12), and a same-seq
+ * different-count short chunk is crosstalk -- dropped,
+ * partial kept (R13). Chunks stamped with a retired epoch
+ * are dropped,
  * never re-adopted over a newer generation (R12).
  */
 typedef struct {

@@ -25,9 +25,12 @@
  *     computed from full chunks, so accepting a short one
  *     would splice residual bytes of a previous snapshot
  *     into the delivered JSON (R11). Inside the partial
- *     being assembled it poisons that seq; for a never-seen
- *     far-future seq it is only dropped, never raising the
- *     barrier over legitimate snapshots (R12). Chunks
+ *     being assembled (same seq and count) it poisons that
+ *     seq; for a never-seen far-future seq it is only
+ *     dropped, never raising the barrier over legitimate
+ *     snapshots (R12), and a same-seq different-count short
+ *     chunk is crosstalk -- dropped, partial kept (R13).
+ *     Chunks
  *     stamped with a retired epoch are dropped, never
  *     re-adopted over a newer generation (R12).
  *   - Seq is monotonic per epoch (R11): chunks at or below the
@@ -376,17 +379,26 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
      * assumes full chunks. Poison the seq so the snapshot
      * can never complete from later chunks either. */
     if (idx < (uint16_t)(count - 1) && payload_len != chunk_data_size) {
-        /* Poison only the live partial's seq (R12): a short
-         * chunk for a never-seen far-future seq must not
-         * raise the barrier to that seq -- one malformed
-         * chunk would otherwise kill every legitimate
-         * snapshot for the rest of the epoch. An unseen
-         * seq's short chunk is simply dropped (and does not
-         * advance the high-water mark); if a well-formed
-         * full set for that seq later arrives it may still
-         * complete. A short chunk inside the partial being
-         * assembled poisons that seq against resurrection. */
-        if (seq == st->current_seq) {
+        /* Poison only the live partial's own seq+count
+         * (R12/R13): a short chunk for a never-seen
+         * far-future seq must not raise the barrier to
+         * that seq -- one malformed chunk would otherwise
+         * kill every legitimate snapshot for the rest of
+         * the epoch. An unseen seq's short chunk is simply
+         * dropped (and does not advance the high-water
+         * mark); if a well-formed full set for that seq
+         * later arrives it may still complete. A short
+         * chunk inside the partial being assembled poisons
+         * that seq against resurrection -- but only when
+         * its count matches the partial's expected count.
+         * Same seq with a different count is crosstalk
+         * (R9/R10): it does not belong to this partial, so
+         * drop the chunk and keep the partial, exactly as
+         * the count check below does for well-formed
+         * chunks. Shape runs before that check, so the
+         * count binding has to live here too. */
+        if (seq == st->current_seq &&
+            (int)count == st->chunks_expected) {
             bridge_reset_partial(st);
             bridge_raise_barrier(st, seq);
         }

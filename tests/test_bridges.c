@@ -975,6 +975,24 @@ static void test_dashboard_bridge_chunk_shape_seq(void) {
     ASSERT(wait_sink_received(&s, 4, 5000),
            "snapshot after poisoned partial not delivered");
 
+    /* R13: a short chunk with the live partial's seq but a
+     * different count is crosstalk, not part of the partial:
+     * drop it and keep the partial (R9/R10 count rule), do
+     * not poison the seq. The original tail still completes
+     * the original snapshot. */
+    ASSERT(publish_raw_chunk(pub, 1007, 0, 2, "KEEPHEAD") == 0,
+           "pub 1007/0");
+    ASSERT(publish_raw_chunk_short(pub, 1007, 1, 3, "x") == 0,
+           "pub 1007 short count-mismatch");
+    ASSERT(publish_raw_chunk(pub, 1007, 1, 2, "KEEPTAIL") == 0,
+           "pub 1007/1");
+    ASSERT(wait_sink_received(&s, 5, 5000),
+           "count-mismatched short chunk poisoned live partial");
+    pthread_mutex_lock(&s.m);
+    int keep_ok = s.last && strncmp(s.last, "KEEPHEAD", 8) == 0;
+    pthread_mutex_unlock(&s.m);
+    ASSERT(keep_ok, "partial head replaced by crosstalk chunk");
+
     ipc_channel_stop(sub);
     free(s.last);
     dashboard_bridge_subscriber_close(sub);
