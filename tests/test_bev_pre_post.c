@@ -445,12 +445,15 @@ static void test_sensor_cloud_stats_r4(void) {
     CHECK(valid == 97);
     CHECK(nonfinite == 3);
     /* 光栅化直调防御（R6 与 stats 同口径）：超域 intensity/z
-     * 整点不消费，occupancy 不冒充 valid */
+     * 整点不消费，occupancy 不冒充 valid。R7：sensor 光栅化
+     * 写死 6 通道，cfg 须 channels==6（原测试拿默认 3 通道
+     * cfg 调 6 通道写，正是 H1 同族形态）。 */
     {
+        BevPreConfig cfg6 = cfg; cfg6.channels = 6;
         BevSensorPoint hot = {10.0f, 0.0f, 0.0f, 3e38f};
         BevSensorInput sin = {&hot, 1, 0.85f, 1.0f, 0.0f};
         static float feat[6 * 128 * 128];
-        size_t nf = bev_pre_rasterize_sensors(&cfg, &sin, feat);
+        size_t nf = bev_pre_rasterize_sensors(&cfg6, &sin, feat);
         CHECK(nf > 0);
         float mx = 0.0f;
         for (size_t i = 0; i < nf; i++)
@@ -458,7 +461,7 @@ static void test_sensor_cloud_stats_r4(void) {
         CHECK(mx == 0.0f);
         BevSensorPoint high = {10.0f, 0.0f, 1e6f, 0.5f};
         sin.points = &high;
-        nf = bev_pre_rasterize_sensors(&cfg, &sin, feat);
+        nf = bev_pre_rasterize_sensors(&cfg6, &sin, feat);
         mx = 0.0f;
         for (size_t i = 0; i < nf; i++)
             if (feat[i] > mx) mx = feat[i];
@@ -486,6 +489,43 @@ static void test_sensor_cloud_stats_r4(void) {
         CHECK(valid == 0 && nonfinite == 100);
         bad = cfg; bad.channels = INT_MAX;
         CHECK(bev_pre_rasterize(&bad, 0, 0, 0.0, NULL, 0, feat) == 0);
+    }
+    /* R7 channels 下界分型：rasterize 写 ch0-2 要求 >=3，
+     * rasterize_sensors 写死 6 通道要求 ==6；channels=1/2 时
+     * 按 C*H*W 分配的缓冲不得被写穿（ASan 实锤形态）。 */
+    {
+        BevPreConfig small;
+        bev_pre_config_default(&small);
+        small.w = 4; small.h = 4;
+        small.range_x = 10.0; small.range_y_half = 10.0;
+        BevPreObs obs = {1.0, 0.0, 0.0, 0.0, BEV_OBJ_VEHICLE};
+        float feat3[3 * 4 * 4];
+        small.channels = 1;
+        CHECK(bev_pre_rasterize(&small, 0, 0, 0.0, &obs, 1, feat3) == 0);
+        small.channels = 2;
+        CHECK(bev_pre_rasterize(&small, 0, 0, 0.0, &obs, 1, feat3) == 0);
+        small.channels = 3;
+        CHECK(bev_pre_rasterize(&small, 0, 0, 0.0, &obs, 1, feat3) ==
+              (size_t)(3 * 4 * 4));
+        BevSensorPoint one = {1.0f, 0.0f, 0.0f, 0.5f};
+        BevSensorInput sin = {&one, 1, 0.85f, 1.0f, 0.0f};
+        float feat6[6 * 4 * 4];
+        small.channels = 1;
+        CHECK(bev_pre_rasterize_sensors(&small, &sin, feat6) == 0);
+        small.channels = 4;
+        CHECK(bev_pre_rasterize_sensors(&small, &sin, feat6) == 0);
+        small.channels = 7;
+        CHECK(bev_pre_rasterize_sensors(&small, &sin, feat6) == 0);
+        small.channels = 6;
+        CHECK(bev_pre_rasterize_sensors(&small, &sin, feat6) ==
+              (size_t)(6 * 4 * 4));
+        /* R7 stats 空指针：声明有点无缓冲全记 nonfinite，
+         * 不冒充确证空帧；n=0 空云仍确证空。 */
+        uint32_t v = 9, nf = 9, og = 9;
+        bev_pre_sensor_cloud_stats(&small, NULL, 6, &v, &nf, &og);
+        CHECK(v == 0 && nf == 6 && og == 0);
+        bev_pre_sensor_cloud_stats(&small, NULL, 0, &v, &nf, &og);
+        CHECK(v == 0 && nf == 0 && og == 0);
     }
     printf("PASS test_sensor_cloud_stats_r4\n");
 }

@@ -912,7 +912,7 @@ static void test_perception_contract_r4(void) {
     char dbg[384];
     int dn = perception_format_debug_json(dbg, sizeof(dbg), "perception",
                                           50, 123456789ull, 0, 1,
-                                          7, 3, 5, 4, 2, 1);
+                                          7, 3, 5, 4, 2, 1, 9);
     ASSERT(dn > 0, "debug json formatted");
     ASSERT(strstr(dbg, "\"node\":\"perception\"") != NULL, "node field");
     ASSERT(strstr(dbg, "\"dropped_nonfinite_total\":7") != NULL,
@@ -926,9 +926,11 @@ static void test_perception_contract_r4(void) {
                 "publishing flag exported, stopped visible (R5)");
     ASSERT(strstr(dbg, "\"degraded_publishing\":1") != NULL,
                 "degraded publishing separate from primary (R6)");
+    ASSERT(strstr(dbg, "\"aux_stale_count\":9") != NULL,
+                "aux stale exported (R7)");
     ASSERT_EQ(perception_format_debug_json(dbg, 16, "perception",
                                            50, 123456789ull, 0, 0,
-                                           7, 3, 5, 4, 2, 1),
+                                           7, 3, 5, 4, 2, 1, 0),
               -1, "tiny buffer rejected, not truncated");
     /* R5 debug 周期判定：首发/到间隔/倒退必发，间隔内不发——
      * 主循环驱动故停发期同样到期，不绑成功发帧。 */
@@ -995,6 +997,47 @@ static void test_perception_contract_r6(void) {
     ASSERT_EQ(out.dropped_nonfinite, 12345u, "dropped roundtrip");
     ASSERT_EQ(out.count, 1u, "count intact");
     ASSERT(out.obstacles[0].x == 10.0f, "obstacle intact");
+    /* R7 盖章一致性反查：消费侧不只信 degraded 位 */
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        0, 0, 0), 0, "clean real frame");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_UNKNOWN,
+                                        0, 0, 0), 0,
+              "legacy unstamped not degraded by itself");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_GROUND_TRUTH,
+                                        0, 0, 0), 1,
+              "fake source without FAKE bit degraded (empty frame)");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_RADAR,
+                                        0, 0, 0), 1,
+              "radar without MODALITY bit degraded");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        0, 5, 0), 1,
+              "dropped>0 without PARTIAL bit degraded");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        PERCEPTION_DEGRADED_PARTIAL_DROP,
+                                        0, 0), 1,
+              "PARTIAL bit without dropped count inconsistent");
+    ASSERT_EQ(perception_input_degraded(200, 0, 0, 0), 1,
+              "source out of enum domain degraded");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        0xF0, 0, 0), 1,
+              "unknown degraded bits degraded");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_BEV_MODEL,
+                                        PERCEPTION_DEGRADED_FAKE_SOURCE,
+                                        0, 0), 1,
+              "BEV model GT-input fake bit degraded (R7)");
+    ASSERT_EQ(perception_stamp_inconsistent(
+                  PERCEPTION_SOURCE_BEV_MODEL,
+                  PERCEPTION_DEGRADED_FAKE_SOURCE, 0), 0,
+              "fake bit with real source is consistent");
+    ASSERT_EQ(perception_stamp_inconsistent(
+                  PERCEPTION_SOURCE_LIDAR_DRIVER,
+                  PERCEPTION_DEGRADED_FAKE_SOURCE, 0), 0,
+              "lidar dry_run fake bit consistent");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_LIDAR_DRIVER),
+              0, "helper cannot tell dry_run, bit is authority");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        0, 0, 2), 1,
+              "tagged ids degraded even if stamp clean");
     PASS();
 }
 

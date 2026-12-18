@@ -60,7 +60,9 @@ typedef struct BevPreConfig {
     double range_x;        /* 前向覆盖距离 m（网格从 -range_x 到 +range_x 前向） */
     double range_y_half;   /* 单侧横向覆盖 m（y ∈ [-range_y_half, +range_y_half]） */
     double v_scale;        /* 速度归一化参考值 */
-    int    channels;       /* 输出通道数（>=3，越界自动取 3/4/…编码） */
+    int    channels;       /* 输出通道数：rasterize 要求 >=3（写 ch0-2，
+                              ch3 可选），rasterize_sensors 要求 ==6（R7
+                              下界守卫，不满足入口返回 0 不写穿缓冲） */
 } BevPreConfig;
 
 /** 世界系障碍物输入（与 perception_node 读 vehicle/state 字段一致）。 */
@@ -119,7 +121,8 @@ typedef struct BevSensorInput {
  * @param cfg    栅格参数（H=88, W=88, range_x=60.0, range_y_half=20.0）
  * @param input  传感器输入
  * @param feat   输出浮点张量，大小至少 6 * H * W
- * @return 实际写入的 float 个数（6 * H * W）；非法输入返回 0
+ * @return 实际写入的 float 个数（6 * H * W）；cfg 非法（含
+ *         channels!=6，R7）/feat 为空返回 0
  */
 size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
                                  const BevSensorInput* input,

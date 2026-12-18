@@ -325,7 +325,8 @@ static void publish_debug_if_due(Transport* transport) {
                                PERCEPTION_HEALTH_MAX_AGE_US),
         0,
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
-        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
+        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
+        0 /* stereo 无辅助缓存输入，aux 恒 0 */);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);

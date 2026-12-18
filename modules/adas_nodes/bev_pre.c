@@ -38,10 +38,15 @@ static int cell_index(double v) {
     return (int)floor(v);
 }
 
-/* cfg 合法性单源（R6）：维度/量程/通道数全部有界，极端 cfg
- * （w=h=INT_MAX、range=1e308）判非法，而不是靠矩形前置侥幸
- * 无 UB；total=w*h*channels 在此界内不溢出 size_t。
- * project_cell / 两个光栅化入口 / stats 共用。 */
+/* cfg 合法性单源（R6，R7 补 channels 下界分型）：维度/量程/
+ * 通道数全部有界，极端 cfg（w=h=INT_MAX、range=1e308）判
+ * 非法，而不是靠矩形前置侥幸无 UB；total=w*h*channels 在此
+ * 界内不溢出 size_t。project_cell / stats 共用本守卫；
+ * 两个光栅化入口另有通道下界：rasterize 无条件写 ch0/ch1/
+ * ch2 要求 channels>=3，rasterize_sensors 写死 6 通道要求
+ * channels==6（R7：channels=1 时按契约 C*H*W 分配的缓冲被
+ * ch1 写穿，ASan 实锤；守卫只验上界放行的 cfg 仍溢出，
+ * 宣称与实现差一格）。 */
 static int bev_pre_cfg_valid(const BevPreConfig* cfg) {
     if (!cfg) return 0;
     if (cfg->w <= 0 || cfg->w > BEV_PRE_MAX_DIM) return 0;
@@ -89,7 +94,11 @@ void bev_pre_sensor_cloud_stats(const BevPreConfig* cfg,
                                 uint32_t* nonfinite_out,
                                 uint32_t* out_of_grid_out) {
     uint32_t valid = 0, nonfinite = 0, out_of_grid = 0;
-    if (!bev_pre_cfg_valid(cfg)) {
+    if (!points && n_points > 0) {
+        /* R7：声明有点却无缓冲是生产者错误，全记 nonfinite 走
+         * 坏帧停发，不许 valid=0/nonfinite=0 冒充确证空帧。 */
+        nonfinite = (uint32_t)n_points;
+    } else if (!bev_pre_cfg_valid(cfg)) {
         /* cfg 非法是生产者配置错误：全记 nonfinite 走坏帧停发，
          * 不许 valid=0/nonfinite=0 冒充确证空帧（R6）。 */
         if (points && n_points > 0) nonfinite = (uint32_t)n_points;
@@ -124,7 +133,9 @@ size_t bev_pre_rasterize(const BevPreConfig* cfg,
                          double ego_x, double ego_y, double ego_heading,
                          const BevPreObs* obs, int n_obs,
                          float* feat) {
-    if (!bev_pre_cfg_valid(cfg) || !feat) return 0;
+    /* R7 channels 下界：无条件写 ch0/ch1/ch2，channels<3 时
+     * 调用方按 C*H*W 分配的缓冲会被写穿，判非法返回 0。 */
+    if (!bev_pre_cfg_valid(cfg) || cfg->channels < 3 || !feat) return 0;
     if (n_obs < 0) n_obs = 0;
     if (obs == NULL) n_obs = 0;
 
@@ -176,7 +187,10 @@ size_t bev_pre_rasterize(const BevPreConfig* cfg,
 size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
                                  const BevSensorInput* input,
                                  float* feat) {
-    if (!bev_pre_cfg_valid(cfg) || !feat) return 0;
+    /* R7 channels 必须恰为 6：本入口写死 6 通道 total，
+     * cfg.channels<6 时调用方按 C*H*W 分配即被写穿，>6 时
+     * 模型输入形状与实际写入对不上，均判非法返回 0。 */
+    if (!bev_pre_cfg_valid(cfg) || cfg->channels != 6 || !feat) return 0;
     const int W = cfg->w, H = cfg->h;
     const size_t total = 6 * (size_t)H * (size_t)W;
     memset(feat, 0, total * sizeof(float));

@@ -123,6 +123,24 @@
  *      读 source/degraded 进 input_degraded 与 JSON；⑫ 融合/
  *      跟踪按 source/degraded 降权或拒绝、fusion 出口再盖章，
  *      登记同批合并对账，未落地前不宣称端到端隔离。
+ *      消费侧不得只信 degraded 位（R7）：source/dropped 与位
+ *      不一致（假源 source 无 FAKE 位、dropped>0 无 PARTIAL 位、
+ *      source 超枚举域、未知 degraded 位）本身就是降级证据，
+ *      判定单源 perception_input_degraded()。FAKE 位是假源
+ *      权威：BEV_MODEL 真值输入帧 / lidar_driver dry_run 的
+ *      source 与真实帧同值，靠 FAKE 位区分，perception_
+ *      source_is_fake() 只判 source 自带假源（GT/直通），
+ *      判不了这两类，消费方不得只调它判假。
+ *   9. 辅助输入新鲜度（R7）：主输入之外的缓存输入（sensor/
+ *      lidar 位姿与强度、sensor/camera 能见度、road/geometry
+ *      车道参数）同样不得永不过期。动态辅助输入龄期上限
+ *      PERCEPTION_INPUT_MAX_AGE_US，静态 road/geometry 上限
+ *      PERCEPTION_STATIC_INPUT_MAX_AGE_US（flowsim 按 sim
+ *      cycle 重发，墙钟间隔可远超名义 2.5s，见常量注释）；
+ *      内容无效（关键字段非有限）不刷新；陈旧/从未到达时
+ *      回退到无辅助输入的既有默认（真值 ego / 默认标量 /
+ *      默认车道参数），并计数 aux_stale_count 进 debug 面，
+ *      不拿旧辅助值冒充当前量测。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
@@ -137,8 +155,13 @@ extern "C" {
 
 /* 主输入最大龄期：与 ⑫ perception_fusion max_age=500ms 对齐。 */
 #define PERCEPTION_INPUT_MAX_AGE_US        500000ull
-/* 静态输入（road/geometry，flowsim 2.5s 重发）最大龄期。 */
-#define PERCEPTION_STATIC_INPUT_MAX_AGE_US 5000000ull
+/* 静态输入（road/geometry）最大龄期。flowsim 按 sim cycle
+ * 重发（150 cycle，名义 2.5s 墙钟），sim 推进慢于墙钟时
+ * 墙钟间隔随之拉长，故静态窗取 15s 留慢 sim 余量，发布方
+ * 真死仍 15s 内显形。（R7 首版 5s 窗管线误触发陈旧，根因
+ * 是回调在推理期间刷新到达戳、主循环 now 抓在推理前致
+ * arrival>now，已在 aux 判定修；非重发间隔实测。） */
+#define PERCEPTION_STATIC_INPUT_MAX_AGE_US 15000000ull
 /* health：最近成功发帧超过此龄期判 -1。 */
 #define PERCEPTION_HEALTH_MAX_AGE_US       1000000ull
 /* health 启动宽限：从未发帧时，启动后此窗口内不判 -1。 */
@@ -178,14 +201,20 @@ static inline int perception_point_domain_ok(float z, float intensity) {
 #define PERCEPTION_SOURCE_BEV_PASSTHROUGH 5u  /* BEV 真值直通（假） */
 #define PERCEPTION_SOURCE_STEREO          6u  /* 双目深度聚类 */
 #define PERCEPTION_SOURCE_LIDAR_DRIVER    7u  /* 真车 LiDAR 驱动聚类 */
+#define PERCEPTION_SOURCE_MAX             PERCEPTION_SOURCE_LIDAR_DRIVER
 
 /* ObstacleList.degraded 位掩码（R6 §8，msg 字段 uint8）。 */
 #define PERCEPTION_DEGRADED_PARTIAL_DROP      0x01u /* 本帧丢坏点 */
 #define PERCEPTION_DEGRADED_FAKE_SOURCE       0x02u /* dry_run/真值/直通 */
 #define PERCEPTION_DEGRADED_MODALITY          0x04u /* 降级模态帧 */
 #define PERCEPTION_DEGRADED_TS_UNVERIFIED     0x08u /* 采样时刻缺失/被钳 */
+#define PERCEPTION_DEGRADED_KNOWN_MASK        0x0Fu
 
-/** source 是否假数据源（与 id 打标、FAKE_SOURCE 位必须一致）。 */
+/** source 自身是否即假数据源（GT/直通，与 id 打标、FAKE 位
+ *  必须一致）。注意覆盖不全（R7）：lidar_driver dry_run 与
+ *  BEV_MODEL 真值输入帧的 source 与真实帧同值，假只在
+ *  FAKE_SOURCE 位里，本函数判不了——判假以 degraded 位为
+ *  权威，消费侧统一走 perception_input_degraded()。 */
 static inline int perception_source_is_fake(uint32_t source) {
     return source == PERCEPTION_SOURCE_GROUND_TRUTH ||
            source == PERCEPTION_SOURCE_BEV_PASSTHROUGH;
@@ -295,6 +324,48 @@ static inline uint32_t perception_degraded_bits(uint32_t dropped_nonfinite,
     return bits;
 }
 
+/* R7 盖章一致性（消费侧反查）：生产者 bug/伪造帧的盖章
+ * 自相矛盾时，degraded 位本身不可信，不一致即降级证据。
+ *  - source 超枚举域 / degraded 含未知位：未知语义不得当完好；
+ *  - dropped>0 无 PARTIAL 位、或 PARTIAL 位在但 dropped=0：
+ *    丢点账与位对不上（lidar_driver 点级未统计时 dropped=0
+ *    且不置 PARTIAL，一致，不误伤）；
+ *  - source 自带假源（GT/直通）无 FAKE 位；
+ *  - source=RADAR 无 MODALITY 位（雷达单独帧必降级模态）。
+ * 反向不查：FAKE 位在而 source 为真实值是合法形态
+ * （BEV_MODEL 真值输入 / lidar dry_run，见 §8）。 */
+static inline int perception_stamp_inconsistent(uint32_t source,
+                                                uint32_t degraded,
+                                                uint32_t dropped_nonfinite) {
+    if (source > PERCEPTION_SOURCE_MAX) return 1;
+    if (degraded & ~PERCEPTION_DEGRADED_KNOWN_MASK) return 1;
+    if ((dropped_nonfinite > 0) !=
+        ((degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0)) return 1;
+    if (perception_source_is_fake(source) &&
+        !(degraded & PERCEPTION_DEGRADED_FAKE_SOURCE)) return 1;
+    if (source == PERCEPTION_SOURCE_RADAR &&
+        !(degraded & PERCEPTION_DEGRADED_MODALITY)) return 1;
+    return 0;
+}
+
+/* R7 消费侧整帧降级判定单源：degraded 位、dropped 账、
+ * source 自带假源/雷达、盖章不一致、id 打标计数任一成立
+ * 即降级。source=UNKNOWN(0) legacy 未盖章且其余皆净时不
+ * 单独判降级（不误伤未接入生产者，但不等于可信，§8）。 */
+static inline int perception_input_degraded(uint32_t source,
+                                            uint32_t degraded,
+                                            uint32_t dropped_nonfinite,
+                                            uint32_t tagged_count) {
+    if (tagged_count > 0) return 1;
+    if (degraded != 0) return 1;
+    if (dropped_nonfinite > 0) return 1;
+    if (perception_source_is_fake(source)) return 1;
+    if (source == PERCEPTION_SOURCE_RADAR) return 1;
+    if (perception_stamp_inconsistent(source, degraded,
+                                      dropped_nonfinite)) return 1;
+    return 0;
+}
+
 /* R4 WARN 节流：按事件计数，首发必报、其后每 50 次事件报一次。
  * 旧写法 frame_id % 50 == 0 与丢失事件无关，偶发单帧丢失大概率
  * 无声、首次丢失不保证可见。event_count 为自增后的事件序号（≥1）。 */
@@ -323,19 +394,21 @@ static inline int perception_format_debug_json(
         uint64_t timestamp_us, int publishing, int degraded_publishing,
         uint32_t dropped_nonfinite_total, uint32_t dropped_events,
         uint32_t ts_clamp_count, uint32_t ts_missing_count,
-        uint32_t bad_frame_count, uint32_t stale_drop_count) {
+        uint32_t bad_frame_count, uint32_t stale_drop_count,
+        uint32_t aux_stale_count) {
     if (!buf || cap == 0 || !node) return -1;
     int n = snprintf(buf, cap,
         "{\"node\":\"%s\",\"frame_id\":%u,\"timestamp_us\":%llu,"
         "\"publishing\":%d,\"degraded_publishing\":%d,"
         "\"dropped_nonfinite_total\":%u,\"dropped_events\":%u,"
         "\"ts_clamp_count\":%u,\"ts_missing_count\":%u,"
-        "\"bad_frame_count\":%u,\"stale_drop_count\":%u}",
+        "\"bad_frame_count\":%u,\"stale_drop_count\":%u,"
+        "\"aux_stale_count\":%u}",
         node, frame_id, (unsigned long long)timestamp_us,
         publishing ? 1 : 0, degraded_publishing ? 1 : 0,
         dropped_nonfinite_total, dropped_events,
         ts_clamp_count, ts_missing_count, bad_frame_count,
-        stale_drop_count);
+        stale_drop_count, aux_stale_count);
     if (n < 0 || (size_t)n >= cap) return -1;
     return n;
 }

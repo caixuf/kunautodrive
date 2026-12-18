@@ -650,7 +650,8 @@ static void publish_debug_if_due(Transport* transport) {
                                PERCEPTION_HEALTH_MAX_AGE_US),
         0,
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
-        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
+        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
+        0 /* traversability 无辅助缓存输入，aux 恒 0 */);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -712,11 +713,12 @@ static int traversability_execute(TaskBase* task) {
         int corridor_verified = use_stereo ? 1 : 0;
         /* ⑪ R2 打标消费链：统计假数据/雷达降级输入，显式输出降级标记；
          * obstacle 路径走廊本就不 verified，打标输入再叠加 input_degraded。
-         * R6 整帧盖章消费：source/degraded/dropped_nonfinite 随帧
-         * 读入，degraded!=0 即 input_degraded（空帧丢点降级也
-         * 可见，不再靠打标 id 猜）；source=0 legacy 未盖章只
-         * 显形数值不单独判降级（fusion 等未接入生产者不误伤
-         * 存量管线，但不得当可信背书，契约 §8）。 */
+         * R6 整帧盖章消费 + R7 一致性反查：不只信 degraded 位，
+         * source/dropped 与位不一致（假源 source 无 FAKE 位、
+         * dropped>0 无 PARTIAL 位、source 超枚举域等）本身即
+         * 降级，判定单源 perception_input_degraded；source=0
+         * legacy 未盖章且其余皆净只显形不单独判降级（fusion
+         * 等未接入生产者不误伤存量管线，但不得当可信背书）。 */
         int input_tagged_count = 0;
         if (use_obs) {
             for (uint32_t i = 0; i < obs_list.count; i++)
@@ -724,8 +726,9 @@ static int traversability_execute(TaskBase* task) {
                     perception_id_is_radar(obs_list.obstacles[i].id))
                     input_tagged_count++;
         }
-        int input_degraded = input_tagged_count > 0 ||
-                             (use_obs && obs_list.degraded != 0);
+        int input_degraded = use_obs && perception_input_degraded(
+            obs_list.source, obs_list.degraded,
+            obs_list.dropped_nonfinite, (uint32_t)input_tagged_count);
         int ts_kind = PERCEPTION_TS_OK;
         uint64_t input_ts_us = use_stereo
             ? perception_resolve_input_timestamp_ex(frame.timestamp_us, stereo_arrival_us,

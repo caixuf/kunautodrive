@@ -118,6 +118,8 @@ struct PerceptionContext {
     double lane_width{3.5};
     int    road_oneway{0};   /* 1=单向路（车道组整体偏 -N·w/2），来自 road/geometry */
     volatile int has_road_geometry{0};
+    uint64_t road_geometry_wall_us{0}; /* R7 monotonic 到达（静态辅助新鲜度） */
+    uint32_t aux_stale_count{0};       /* R7 辅助输入陈旧回退默认的周期数 */
 
     /* DBSCAN */
     DbscanCluster dbscan{};
@@ -150,6 +152,7 @@ struct PerceptionContext {
     double lid_x{0}, lid_y{0}, lid_z{0};
     double lidar_height_m{1.8};
     volatile int has_lidar{0};
+    uint64_t lidar_wall_us{0}; /* R7 monotonic 到达（辅助新鲜度） */
 
     /* ── 方向一：雷达冗余接入（默认关闭；enable_radar_fusion=1 才生效）──
      * 雷达目标并入 perception/obstacles：LiDAR 正常时按距离去重（同一目标不
@@ -192,6 +195,27 @@ struct PerceptionContext {
 };
 
 PerceptionContext g;
+
+/* R7 辅助输入新鲜度（契约 §9）：曾到达但超龄 = 陈旧，计数+
+ * 节流 WARN 并回退无辅助默认；从未到达不计数。 */
+static int aux_input_fresh(int has, uint64_t arrival_wall_us,
+                           uint64_t now_wall_us, uint64_t max_age_us,
+                           const char* name) {
+    if (!has) return 0;
+    /* now 是主循环迭代初抓的，回调可能在推理期间刚刷新到达戳
+     * （arrival>now，R7 管线实测 age 下溢误判陈旧）：同钟域下
+     * 到达戳不早于 now 即刚到达，判新鲜。 */
+    if (arrival_wall_us >= now_wall_us) return 1;
+    if (perception_input_fresh(arrival_wall_us, now_wall_us, max_age_us))
+        return 1;
+    if (perception_warn_due(++g.aux_stale_count))
+        LOG_WARN("perception",
+                 "aux input %s stale (age=%llums aux_stale=%u) — falling back to default",
+                 name,
+                 (unsigned long long)((now_wall_us - arrival_wall_us) / 1000ull),
+                 g.aux_stale_count);
+    return 0;
+}
 
 /* ── vehicle/state 订阅 ──────────────────────────────────────── */
 
@@ -406,10 +430,13 @@ static void on_sensor_lidar(const Message* msg, void* user_data) {
      * (要求 T::TYPE_ID 形式)，故按 fusion_node.cpp 的写法显式调用底层实现。 */
     const LidarFrame* f = (const LidarFrame*)_msg_cast_impl(msg, LIDARFRAME_TYPE_ID, sizeof(LidarFrame), "LidarFrame");
     if (!f) return;
+    /* R7 内容有效性：位姿非有限不置 has、不刷新辅助新鲜度。 */
+    if (!isfinite(f->x) || !isfinite(f->y) || !isfinite(f->z)) return;
     g.lid_x = (double)f->x;
     g.lid_y = (double)f->y;
     g.lid_z = (double)f->z;
-    g.has_lidar = 1;
+    g.lidar_wall_us = clock_now_monotonic_wall_us();
+    g.has_lidar = 1;  /* 先写戳后置 has，防主循环读到 wall=0 */
 }
 
 /* ── sensor/lidar_points 订阅（真点云，sensor 模式障碍物唯一来源） ────
@@ -569,7 +596,8 @@ static void publish_debug_if_due(Transport* transport) {
         perception_input_fresh(g.last_degraded_publish_wall_us, now_wall_us,
                                PERCEPTION_HEALTH_MAX_AGE_US),
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
-        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
+        g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
+        g.aux_stale_count);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -616,6 +644,7 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     cJSON* j;
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "oneway")))
         g.road_oneway = cJSON_IsTrue(j) ? 1 : (cJSON_IsNumber(j) ? j->valueint : 0);
+    g.road_geometry_wall_us = clock_now_monotonic_wall_us();
     g.has_road_geometry = 1;
     cJSON_Delete(root);
 }
@@ -679,8 +708,14 @@ protected:
                  * 这里不再构造"地面环 + 障碍物表面点"的假点云跑 DBSCAN：旧实现那趟
                  * 聚类的结果本来就被这个分支丢弃，只是白烧 CPU，还制造了"感知在算
                  * 点云"的假象。sensor 模式才是真的吃点云（见下面的 else）。 */
-                int lc = g.has_road_geometry ? g.lane_count : 2;
-                double lw = g.has_road_geometry ? g.lane_width : 3.5;
+                /* R7 road/geometry 静态辅助新鲜度：陈旧回退
+                 * 默认车道参数并计数，不拿旧几何算 lane_id。 */
+                const int road_fresh = aux_input_fresh(
+                    g.has_road_geometry, g.road_geometry_wall_us,
+                    clock_now_monotonic_wall_us(),
+                    PERCEPTION_STATIC_INPUT_MAX_AGE_US, "road/geometry");
+                int lc = road_fresh ? g.lane_count : 2;
+                double lw = road_fresh ? g.lane_width : 3.5;
                 for (int i = 0; i < g.n_obs && obs_list.count < 128; i++) {
                     Obstacle* ob = &obs_list.obstacles[obs_list.count++];
                     /* 优先用 flowsim 实体 id（跨帧稳定）；缺失时退回帧内唯一 id。
@@ -713,15 +748,22 @@ protected:
                     /* lane_id：从世界系 y 计算（含单向路 side_offset，与 planning/behavior 同源） */
                     const int idx = lane_idx_from_y(
                         g.obs_y[i], lc, lw, 0.0,
-                        lane_group_side_offset(lc, lw, g.road_oneway));
+                        lane_group_side_offset(lc, lw,
+                                               road_fresh ? g.road_oneway : 0));
                     ob->lane_id = (int8_t)idx;
                 }
             } else {
                 /* ── sensor：sensor/lidar_points 真点云 → DBSCAN ──
                  * ego 位姿取 sensor/lidar 的定位估计（带噪），没有则退回真值。
                  * 点云本身是传感器系的，不含位姿信息。 */
-                const double ego_ref_x = g.has_lidar ? g.lid_x : g.ego_x;
-                const double ego_ref_y = g.has_lidar ? g.lid_y : g.ego_y;
+                /* R7 sensor/lidar 位姿辅助新鲜度：陈旧定位估计
+                 * 不得冒充当前位姿，回退真值 ego 并计数。 */
+                const int lidar_fresh = aux_input_fresh(
+                    g.has_lidar, g.lidar_wall_us,
+                    clock_now_monotonic_wall_us(),
+                    PERCEPTION_INPUT_MAX_AGE_US, "sensor/lidar");
+                const double ego_ref_x = lidar_fresh ? g.lid_x : g.ego_x;
+                const double ego_ref_y = lidar_fresh ? g.lid_y : g.ego_y;
 
                 /* 取本帧点云快照（回调在线程总线线程写，这里加锁只做拷贝） */
                 uint32_t seq;
@@ -879,10 +921,14 @@ protected:
                 pose.frame_id    = g.frame_id;
                 pose.ego_y       = ego_ref_y;
                 pose.ego_heading = g.ego_heading;
-                pose.lane_count  = g.has_road_geometry ? g.lane_count : 2;
-                pose.lane_width  = g.has_road_geometry ? g.lane_width : 3.5;
-                pose.road_oneway = g.has_road_geometry ? g.road_oneway : 0;
-                pose.ego_z       = g.has_lidar ? g.lid_z : g.ego_z;
+                const int road_fresh = aux_input_fresh(
+                    g.has_road_geometry, g.road_geometry_wall_us,
+                    clock_now_monotonic_wall_us(),
+                    PERCEPTION_STATIC_INPUT_MAX_AGE_US, "road/geometry");
+                pose.lane_count  = road_fresh ? g.lane_count : 2;
+                pose.lane_width  = road_fresh ? g.lane_width : 3.5;
+                pose.road_oneway = road_fresh ? g.road_oneway : 0;
+                pose.ego_z       = lidar_fresh ? g.lid_z : g.ego_z;
                 pose.lidar_mount_height_m = g.lidar_height_m;
                 pose.timestamp_us = cloud_ts_us;  /* R3 已校验采样时刻 */
                 /* 速度由 object_tracker 节点通过 KF 跟踪提供
@@ -982,6 +1028,10 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.radar_bad = 0;
     g.radar_merged_total = 0;
     g.has_lidar    = 0;
+    g.lidar_wall_us = 0;
+    g.has_road_geometry = 0;
+    g.road_geometry_wall_us = 0;
+    g.aux_stale_count = 0;
     g.lid_x = g.lid_y = g.lid_z = 0.0;
     g.lidar_height_m = 1.8;
     g.cloud_seq = 0;
