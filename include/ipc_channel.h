@@ -118,8 +118,11 @@ extern "C" {
  *   但不静默：按 monotonic 墙钟每约 5s 打 WARN 点名 channel
  *   名（排空另带 in_flight 数），在途操作/回调挂死时可定位
  *   （R5/R6；非 glibc POSIX 无 timed join，该平台 join 阶段
- *   静默）。WARN 写 stderr，stderr 管道满时可反压等待线程
- *   （fail-safe 方向，已登记）。
+ *   无周期 WARN，但 join 结果仍校验）。join 等待失败且线程
+ *   状态未知时双平台同口径：打 WARN 并继续等待，绝不在未知
+ *   线程上继续 close/unmap（R7 Windows / R8 POSIX；ESRCH/
+ *   EINVAL 证明无可 join 线程时才放行）。WARN 写 stderr，
+ *   stderr 管道满时可反压等待线程（fail-safe 方向，已登记）。
  * - start 已在 RUNNING 时幂等返回 0；stop 正在进行时 start
  *   返回 ERR_IO（busy），调用方稍后重试，不静默双启接收线程。
  *   stop 等在途回调返回，回调挂死则 stop 挂死（回调契约）。

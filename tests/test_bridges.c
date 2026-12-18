@@ -1712,6 +1712,77 @@ static void test_ipc_stop_join_warn_single_stopper(void) {
 }
 
 
+/* R8: double stopper WARN must fire once per interval, not
+ * spam. The R7 250ms tolerance recomputed the next mark from
+ * elapsed, so inside the tolerance window the 1ms-polling
+ * bystander re-triggered every poll (~229 lines in the review
+ * probe). Callback sleeps 7s, two stoppers: exactly one
+ * bystander WARN and one join WARN. */
+static int count_occurrences(const char* hay, const char* needle) {
+    int n = 0;
+    size_t len = strlen(needle);
+    const char* p = hay;
+    while ((p = strstr(p, needle)) != NULL) { n++; p += len; }
+    return n;
+}
+typedef struct { _Atomic int entered; } R8SlowCb;
+static void r8_slow_cb(const Message* msg, void* ud) {
+    (void)msg;
+    R8SlowCb* c = (R8SlowCb*)ud;
+    atomic_store_explicit(&c->entered, 1, memory_order_release);
+    for (int i = 0; i < 70; i++) usleep(100000);  /* 7s */
+}
+static void test_ipc_stop_warn_no_spam_double_stopper(void) {
+    TEST("ipc lifecycle: double stopper WARN once (R8)");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "warnspam");
+    stale_test_unlink(channel);
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(pub != NULL && sub != NULL, "open failed");
+    R8SlowCb c; atomic_init(&c.entered, 0);
+    ipc_channel_subscribe(sub, r8_slow_cb, &c);
+    ASSERT(ipc_channel_start(sub) == 0, "start failed");
+    int v = 1;
+    ASSERT(ipc_channel_publish(pub, "t/warnspam", "pub", &v,
+                               sizeof(v)) == 0, "publish failed");
+    for (int i = 0; i < 50 &&
+         !atomic_load_explicit(&c.entered, memory_order_acquire); i++)
+        usleep(100000);
+    ASSERT(atomic_load_explicit(&c.entered, memory_order_acquire),
+           "callback never entered");
+    int pipefd[2];
+    ASSERT(pipe(pipefd) == 0, "pipe failed");
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    dup2(pipefd[1], STDERR_FILENO);
+    pthread_t t1, t2;
+    pthread_create(&t1, NULL, r4_stop_fn, sub);
+    pthread_create(&t2, NULL, r4_stop_fn, sub);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    close(pipefd[1]);
+    static char buf[65536];
+    ssize_t total = 0, n;
+    while ((n = read(pipefd[0], buf + total,
+                     sizeof(buf) - 1 - (size_t)total)) > 0)
+        total += n;
+    close(pipefd[0]);
+    buf[total > 0 ? total : 0] = '\0';
+    ipc_channel_close(sub);
+    ipc_channel_close(pub);
+    stale_test_unlink(channel);
+    int bystander = count_occurrences(buf, "concurrent stopper");
+    int join = count_occurrences(buf, "joining recv thread");
+    ASSERT(bystander == 1, "bystander WARN x%d, want exactly 1",
+           bystander);
+    ASSERT(join == 1, "join WARN x%d, want exactly 1", join);
+    PASS();
+}
+
 /* R7: start racing close must never leave a running recv
  * thread behind close's stop+drain (double-axis gate: start
  * re-checks closing under the state lock). Either start wins
@@ -1939,6 +2010,7 @@ int main(void) {
     test_ipc_lifecycle_close_concurrent();
     test_ipc_start_stop_state_machine();
     test_ipc_stop_join_warn_single_stopper();
+    test_ipc_stop_warn_no_spam_double_stopper();
     test_ipc_start_close_race();
     test_shm_arena_create_serialized_replace();
     test_transport_fallback_retry_recovers();

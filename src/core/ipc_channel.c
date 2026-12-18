@@ -171,9 +171,17 @@ static bool ipc_wait_warn_due(IpcWaitWarn* w, uint64_t* elapsed_sec) {
     if (now + 250000ULL < w->next_warn_us) return false;
     uint64_t elapsed = now - w->start_us;
     *elapsed_sec = (elapsed + 500000ULL) / 1000000ULL;
-    w->next_warn_us = w->start_us +
-        (elapsed / IPC_WAIT_WARN_INTERVAL_US + 1) *
-            IPC_WAIT_WARN_INTERVAL_US;
+    /* Advance from the scheduled mark, not from elapsed (R8):
+     * recomputing start+(elapsed/5s+1)*5s inside the 250ms
+     * tolerance window (elapsed 4.8s) yields the same 5s mark
+     * again, so 1ms-polling bystander/drain waits re-triggered
+     * every poll for ~250ms (229 WARN lines in review probe).
+     * Stepping the schedule forward past the tolerance window
+     * fires exactly once per interval and skips missed marks
+     * if the caller was late. */
+    do {
+        w->next_warn_us += IPC_WAIT_WARN_INTERVAL_US;
+    } while (w->next_warn_us <= now + 250000ULL);
     return true;
 }
 
@@ -907,6 +915,39 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
     return ch;
 }
 
+/* Join the recv thread: timed wait + WARN cadence, unbounded
+ * (abandoning it would race unmap/free). WAIT_FAILED keeps
+ * waiting -- thread state unknown is never force-unmapped.
+ * Caller does not hold the state lock; closes the handle. */
+static void win_join_recv_thread(IpcChannel* ch, HANDLE thread) {
+    IpcWaitWarn join_warn;
+    ipc_wait_warn_init(&join_warn);
+    for (;;) {
+        DWORD wr = WaitForSingleObject(thread, 5000);
+        if (wr == WAIT_OBJECT_0) return;
+        if (wr == WAIT_TIMEOUT) {
+            uint64_t waited_sec = 0;
+            if (ipc_wait_warn_due(&join_warn, &waited_sec))
+                fprintf(stderr, "[ipc_channel] stop waiting "
+                                "%llus joining recv thread "
+                                "(channel '%s'); recv "
+                                "callback may be hung\n",
+                        (unsigned long long)waited_sec,
+                        ch->channel_name);
+            continue;
+        }
+        fprintf(stderr, "[ipc_channel] stop join wait "
+                        "failed (result %lu, error %lu, "
+                        "channel '%s'); recv thread state "
+                        "unknown, still waiting, not "
+                        "force-unmapping\n",
+                (unsigned long)wr,
+                (unsigned long)GetLastError(),
+                ch->channel_name);
+        Sleep(5000);
+    }
+}
+
 /* Internal stop: caller does not hold state_lock. Joins the recv
  * thread outside the lock; concurrent stoppers wait for the
  * STOPPING -> STOPPED transition instead of double-joining. */
@@ -930,59 +971,41 @@ static void win_stop_internal(IpcChannel* ch) {
                         (unsigned long long)waited_sec, ch->channel_name);
             continue;
         }
-        ipc_recv_state_transition(&ch->recv_state,
-                                  IPC_RECV_STOPPING,
-                                  ch->channel_name);
+        if (!ipc_recv_state_transition(&ch->recv_state,
+                                       IPC_RECV_STOPPING,
+                                       ch->channel_name)) {
+            /* Refused (R8): do not join a thread this stopper
+             * does not own the STOPPING claim on; loop and
+             * re-read the state under the lock. */
+            win_state_unlock(ch);
+            Sleep(1);
+            continue;
+        }
         InterlockedExchange(&ch->recv_running, 0);
         HANDLE thread = ch->recv_thread;
         if (ch->event_handle) SetEvent(ch->event_handle);
         win_state_unlock(ch);
         if (thread) {
-            /* Main stopper join (R6): timed wait + WARN, same
-             * cadence as the bystander waits. A hung callback
-             * blocks here, not in the drain loop, so this is
-             * the wait that must not be silent. Still unbounded:
-             * abandoning the thread would race unmap/free. */
-            IpcWaitWarn join_warn;
-            ipc_wait_warn_init(&join_warn);
-            for (;;) {
-                DWORD wr = WaitForSingleObject(thread, 5000);
-                if (wr == WAIT_OBJECT_0) break;
-                if (wr == WAIT_TIMEOUT) {
-                    uint64_t waited_sec = 0;
-                    if (ipc_wait_warn_due(&join_warn, &waited_sec))
-                        fprintf(stderr, "[ipc_channel] stop waiting "
-                                        "%llus joining recv thread "
-                                        "(channel '%s'); recv "
-                                        "callback may be hung\n",
-                                (unsigned long long)waited_sec,
-                                ch->channel_name);
-                    continue;
-                }
-                /* WAIT_FAILED / unexpected: the thread may
-                 * still be running, so proceeding to
-                 * close/unmap would race it. WARN with the
-                 * error and keep waiting (sleep-paced, same
-                 * cadence) -- never silently abandon (R7). */
-                fprintf(stderr, "[ipc_channel] stop join wait "
-                                "failed (result %lu, error %lu, "
-                                "channel '%s'); recv thread state "
-                                "unknown, still waiting, not "
-                                "force-unmapping\n",
-                        (unsigned long)wr,
-                        (unsigned long)GetLastError(),
-                        ch->channel_name);
-                Sleep(5000);
-            }
+            win_join_recv_thread(ch, thread);
             CloseHandle(thread);
         }
-        win_state_lock(ch);
-        ch->recv_thread = NULL;
-        ch->recv_thread_id = 0;
-        ipc_recv_state_transition(&ch->recv_state,
-                                  IPC_RECV_STOPPED,
-                                  ch->channel_name);
-        win_state_unlock(ch);
+        /* Publish STOPPED only via the table (R8): if the
+         * transition is refused the axis is not where this
+         * stopper left it -- do not fake STOPPED (a later
+         * start could double-run); keep retrying under the
+         * lock with the WARN cadence instead. Unreachable in
+         * the current call graph (state checked+transitioned
+         * under the same lock), fail-safe if it ever fires. */
+        for (;;) {
+            win_state_lock(ch);
+            ch->recv_thread = NULL;
+            ch->recv_thread_id = 0;
+            bool done = ipc_recv_state_transition(
+                &ch->recv_state, IPC_RECV_STOPPED, ch->channel_name);
+            win_state_unlock(ch);
+            if (done) break;
+            Sleep(5000);  /* table WARNs each retry: 5s cadence */
+        }
         return;
     }
 }
@@ -1164,9 +1187,23 @@ int ipc_channel_start(IpcChannel* ch) {
         } else {
             ch->recv_thread = (HANDLE)h;
             ch->recv_thread_id = (DWORD)tid;
-            ipc_recv_state_transition(&ch->recv_state,
-                                      IPC_RECV_RUNNING,
-                                      ch->channel_name);
+            if (!ipc_recv_state_transition(&ch->recv_state,
+                                           IPC_RECV_RUNNING,
+                                           ch->channel_name)) {
+                /* Refused (R8): never report start success with
+                 * the axis not RUNNING (stop would no-op and
+                 * close could unmap under a live thread). Shut
+                 * the just-created thread down and fail. */
+                InterlockedExchange(&ch->recv_running, 0);
+                if (ch->event_handle) SetEvent(ch->event_handle);
+                win_state_unlock(ch);
+                win_join_recv_thread(ch, (HANDLE)h);
+                CloseHandle((HANDLE)h);
+                win_state_lock(ch);
+                ch->recv_thread = NULL;
+                ch->recv_thread_id = 0;
+                rc = ERR_IO;
+            }
         }
     }
     win_state_unlock(ch);
@@ -1956,6 +1993,86 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
 
 /* ── Close ────────────────────────────────────────────── */
 
+/* Join the recv thread: timed join + WARN cadence on glibc,
+ * unbounded (abandoning it would race unmap/free).
+ * Caller does not hold state_mutex. */
+static void ipc_join_recv_thread(IpcChannel* ch,
+                                 pthread_t thread) {
+    /* Main stopper join (R6): timed join + WARN, same
+     * cadence as the bystander waits. A hung callback
+     * blocks here, not in the close drain loop, so this
+     * is the wait that must not be silent. Still
+     * unbounded: abandoning the thread would race
+     * unmap/free. Non-glibc POSIX has no timed join, so
+     * no periodic WARN there, but the join result is
+     * still checked (R8, below). */
+#if defined(__GLIBC__)
+    {
+        IpcWaitWarn join_warn;
+        ipc_wait_warn_init(&join_warn);
+        for (;;) {
+            struct timespec deadline;
+            /* pthread_timedjoin_np abstime is CLOCK_REALTIME
+             * (R7 fix: R6 passed a MONOTONIC deadline, i.e.
+             * an abstime in the past -- every slice returned
+             * ETIMEDOUT immediately and the join busy-spun
+             * until the thread exited; the due-gated WARN
+             * masked it). */
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_sec += 5;
+            int rc = pthread_timedjoin_np(thread, NULL, &deadline);
+            if (rc == 0) break;
+            if (rc != ETIMEDOUT) {
+                /* Join-failure parity with Windows (R8):
+                 * ESRCH/EINVAL prove there is no joinable
+                 * thread left (already joined/detached), so
+                 * proceeding cannot race a live thread.
+                 * Anything else (EDEADLK etc.) leaves the
+                 * thread state unknown: WARN and keep
+                 * waiting like WAIT_FAILED, never proceed
+                 * to STOPPED/unmap on an unknown thread. */
+                if (rc == ESRCH || rc == EINVAL) break;
+                int jrc = pthread_join(thread, NULL);
+                if (jrc == 0 || jrc == ESRCH || jrc == EINVAL)
+                    break;
+                fprintf(stderr, "[ipc_channel] stop join "
+                                "failed (timedjoin rc %d, "
+                                "join rc %d, channel '%s'); "
+                                "recv thread state unknown, "
+                                "still waiting, not "
+                                "force-unmapping\n",
+                        rc, jrc, ch->channel_name);
+                usleep(5000000);  /* WARN each retry: 5s cadence */
+                continue;
+            }
+            uint64_t waited_sec = 0;
+            if (ipc_wait_warn_due(&join_warn, &waited_sec))
+                fprintf(stderr, "[ipc_channel] stop waiting %llus "
+                                "joining recv thread (channel "
+                                "'%s'); recv callback may be "
+                                "hung\n",
+                        (unsigned long long)waited_sec,
+                        ch->channel_name);
+        }
+}
+#else
+/* No timed join: still check the result (R8 parity).
+ * ESRCH/EINVAL prove no joinable thread remains; anything
+ * else is unknown state -- WARN and retry, never proceed
+ * to STOPPED/unmap on an unknown thread. */
+for (;;) {
+    int jrc = pthread_join(thread, NULL);
+    if (jrc == 0 || jrc == ESRCH || jrc == EINVAL) break;
+    fprintf(stderr, "[ipc_channel] stop join failed "
+                    "(join rc %d, channel '%s'); recv "
+                    "thread state unknown, still waiting, "
+                    "not force-unmapping\n",
+            jrc, ch->channel_name);
+    usleep(5000000);
+}
+#endif
+}
+
 /* Internal stop: joins recv thread outside state_mutex;
  * concurrent stoppers wait for STOPPING -> STOPPED. */
 static void ipc_stop_internal(IpcChannel* ch) {
@@ -1978,63 +2095,32 @@ static void ipc_stop_internal(IpcChannel* ch) {
                         (unsigned long long)waited_sec, ch->channel_name);
             continue;
         }
-        ipc_recv_state_transition(&ch->recv_state,
-                                  IPC_RECV_STOPPING,
-                                  ch->channel_name);
+        if (!ipc_recv_state_transition(&ch->recv_state,
+                                       IPC_RECV_STOPPING,
+                                       ch->channel_name)) {
+            /* Refused (R8): do not join a thread this stopper
+             * does not own the STOPPING claim on; loop and
+             * re-read the state under the lock. */
+            ipc_state_unlock(ch);
+            usleep(1000);
+            continue;
+        }
         atomic_store_explicit(&ch->recv_running, 0, memory_order_release);
         pthread_t thread = ch->recv_thread;
         ipc_state_unlock(ch);
-        /* Main stopper join (R6): timed join + WARN, same
-         * cadence as the bystander waits. A hung callback
-         * blocks here, not in the close drain loop, so this
-         * is the wait that must not be silent. Still
-         * unbounded: abandoning the thread would race
-         * unmap/free. Non-glibc POSIX has no timed join;
-         * there the join stays silent (header contract). */
-#if defined(__GLIBC__)
-        {
-            IpcWaitWarn join_warn;
-            ipc_wait_warn_init(&join_warn);
-            for (;;) {
-                struct timespec deadline;
-                /* pthread_timedjoin_np abstime is CLOCK_REALTIME
-                 * (R7 fix: R6 passed a MONOTONIC deadline, i.e.
-                 * an abstime in the past -- every slice returned
-                 * ETIMEDOUT immediately and the join busy-spun
-                 * until the thread exited; the due-gated WARN
-                 * masked it). */
-                clock_gettime(CLOCK_REALTIME, &deadline);
-                deadline.tv_sec += 5;
-                int rc = pthread_timedjoin_np(thread, NULL, &deadline);
-                if (rc == 0) break;
-                if (rc != ETIMEDOUT) {
-                    int jrc = pthread_join(thread, NULL);
-                    if (jrc != 0)
-                        fprintf(stderr, "[ipc_channel] stop join "
-                                        "failed (timedjoin rc %d, "
-                                        "join rc %d, channel '%s'); "
-                                        "recv thread state unknown\n",
-                                rc, jrc, ch->channel_name);
-                    break;
-                }
-                uint64_t waited_sec = 0;
-                if (ipc_wait_warn_due(&join_warn, &waited_sec))
-                    fprintf(stderr, "[ipc_channel] stop waiting %llus "
-                                    "joining recv thread (channel "
-                                    "'%s'); recv callback may be "
-                                    "hung\n",
-                            (unsigned long long)waited_sec,
-                            ch->channel_name);
-            }
+        ipc_join_recv_thread(ch, thread);
+        /* Publish STOPPED only via the table (R8): on refuse
+         * do not fake STOPPED; retry under the lock with the
+         * WARN cadence (unreachable in current call graph,
+         * fail-safe if it ever fires). */
+        for (;;) {
+            ipc_state_lock(ch);
+            bool done = ipc_recv_state_transition(
+                &ch->recv_state, IPC_RECV_STOPPED, ch->channel_name);
+            ipc_state_unlock(ch);
+            if (done) break;
+            usleep(5000000);  /* table WARNs each retry: 5s cadence */
         }
-#else
-        pthread_join(thread, NULL);
-#endif
-        ipc_state_lock(ch);
-        ipc_recv_state_transition(&ch->recv_state,
-                                  IPC_RECV_STOPPED,
-                                  ch->channel_name);
-        ipc_state_unlock(ch);
         return;
     }
 }
@@ -2536,9 +2622,21 @@ int ipc_channel_start(IpcChannel* ch) {
             rc = ERR_IO;
         } else {
             ch->recv_thread_id = ch->recv_thread;
-            ipc_recv_state_transition(&ch->recv_state,
-                                      IPC_RECV_RUNNING,
-                                      ch->channel_name);
+            if (!ipc_recv_state_transition(&ch->recv_state,
+                                           IPC_RECV_RUNNING,
+                                           ch->channel_name)) {
+                /* Refused (R8): never report start success with
+                 * the axis not RUNNING (stop would no-op and
+                 * close could unmap under a live thread). Shut
+                 * the just-created thread down and fail. */
+                atomic_store_explicit(&ch->recv_running, 0,
+                                      memory_order_release);
+                pthread_t created = ch->recv_thread;
+                ipc_state_unlock(ch);
+                ipc_join_recv_thread(ch, created);
+                ipc_state_lock(ch);
+                rc = ERR_IO;
+            }
         }
     }
     ipc_state_unlock(ch);
