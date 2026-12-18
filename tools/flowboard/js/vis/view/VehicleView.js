@@ -18,7 +18,11 @@ import {
   deriveLightState, isEmergencyBrake, isReverseLight,
 } from './VehicleLights.js';
 import { getStdMaterial } from '../core/AssetFactory.js';
-import { initModelCache, getModel, _setVehicleLights, _relinkWheelUserData } from '../../models.js';
+import { initModelCache, getModel, getModelState, _setVehicleLights, _relinkWheelUserData } from '../../models.js';
+import { _buildSedan, _buildObstacle } from '../../utils.js';
+import {
+  clampSteer, clampBodyAttitude, resolveFreshness, vehiclePresentation,
+} from './VehicleState.js';
 import { worldToThree, headingToRotationY, forwardENU } from '../math/Coord.js';
 import { roadHeightAt, roadPitchAt } from '../math/RoadHeight.js';
 
@@ -32,6 +36,7 @@ const LIGHT_BRAKE_ON = new THREE.Color(0xff0000);
 const LIGHT_TURN_ON = new THREE.Color(0xff8800);
 const LIGHT_HEAD_ON = new THREE.Color(0xffffcc);
 const LIGHT_FOG_ON = new THREE.Color(0xffea66);
+const LIGHT_CLEARANCE_ON = new THREE.Color(0xffeedd);
 
 // 车辆接地偏移：车辆模型原点=路面(y=0，轮子下缘≈0)，而渲染路面画在
 // RoadView.Y_ROAD=0.10（车道线/边线防 z-fight 的微抬升）。车辆 y 取所在位置
@@ -53,6 +58,11 @@ const GEO_RECT = new THREE.PlaneGeometry(0.18, 0.10);
 const GEO_BRAKE = new THREE.PlaneGeometry(0.10, 0.06);  // 刹车灯：窄条不占视觉
 const GEO_TURN  = new THREE.PlaneGeometry(0.22, 0.12);  // 转向灯：更大更醒目
 const GEO_HEAD  = new THREE.PlaneGeometry(0.26, 0.14);  // 近光灯：宽大明显
+// 共享几何标记：所有车辆灯片复用，单车 dispose 不许误杀（V-C3 边界）。
+[GEO_RECT, GEO_BRAKE, GEO_TURN, GEO_HEAD].forEach((g) => {
+  g.userData = g.userData || {};
+  g.userData.sharedResource = true;
+});
 
 function _makeRectMesh(geo, color, x, y, z) {
   const mat = new THREE.MeshBasicMaterial({
@@ -219,13 +229,20 @@ function createVehicleLights(vehicleGroup, options = {}) {
 
   return {
     group,
-    update(v, nowMs, env) {
+    update(v, nowMs, env, presentation) {
+      // stale/disconnected/unknown：冻结闪烁、灯光降为静态低亮度最后已知，
+      // 不许转向灯继续闪出“活着”的假象（F0-C3 五态口径）。
+      const blink = !presentation || presentation.blink !== false;
+      const dim = !!(presentation && presentation.dimLights);
+      const dimK = dim ? 0.4 : 1;
       const s = deriveLightState(v.lights || 0, v.brake || 0, env);
       const isEmerg = isEmergencyBrake(v.brake);
       const blinkFreq = isEmerg ? 4.0 : 1.5;
-      const blinkOn = nowMs === undefined
-        ? true
-        : (((nowMs / 1000) * blinkFreq) % 1) < 0.5;
+      const blinkOn = !blink
+        ? true  // 冻结态：转向灯静态呈现最后已知（配合 dim 降亮度）
+        : (nowMs === undefined
+          ? true
+          : (((nowMs / 1000) * blinkFreq) % 1) < 0.5);
 
       // 刹车与示廓尾灯：刹车亮红(opacity 1.0)，示廓/大灯开启时常亮(opacity 0.45 示位红)
       const isTail = s.clearance || s.head || s.fog;
@@ -233,11 +250,11 @@ function createVehicleLights(vehicleGroup, options = {}) {
       brakeR.visible = showBrakeOverlay && (s.brake || isTail);
       brakeL.material.color.copy(LIGHT_BRAKE_ON);
       brakeR.material.color.copy(LIGHT_BRAKE_ON);
-      brakeL.material.opacity = s.brake ? 1.0 : 0.45;
-      brakeR.material.opacity = s.brake ? 1.0 : 0.45;
+      brakeL.material.opacity = (s.brake ? 1.0 : 0.45) * dimK;
+      brakeR.material.opacity = (s.brake ? 1.0 : 0.45) * dimK;
 
       // 转向灯 / 急刹高频双闪
-      const emergencyFlash = isEmerg && blinkOn;
+      const emergencyFlash = blink && isEmerg && blinkOn;
       const turnL = showTurnOverlay && (emergencyFlash || (s.turnL && blinkOn));
       const turnR = showTurnOverlay && (emergencyFlash || (s.turnR && blinkOn));
       turnFL.visible = turnRL.visible = turnL;
@@ -246,6 +263,8 @@ function createVehicleLights(vehicleGroup, options = {}) {
       turnFR.material.color.copy(LIGHT_TURN_ON);
       turnRL.material.color.copy(LIGHT_TURN_ON);
       turnRR.material.color.copy(LIGHT_TURN_ON);
+      turnFL.material.opacity = turnFR.material.opacity = 0.95 * dimK;
+      turnRL.material.opacity = turnRR.material.opacity = 0.95 * dimK;
 
       // 倒车白灯
       const reversing = isReverseLight(v.speed, v.gear, v.lights);
@@ -254,18 +273,18 @@ function createVehicleLights(vehicleGroup, options = {}) {
       if (reversing) {
         reverseL.material.color.copy(LIGHT_HEAD_ON);
         reverseR.material.color.copy(LIGHT_HEAD_ON);
-        reverseL.material.opacity = 0.95;
-        reverseR.material.opacity = 0.95;
+        reverseL.material.opacity = 0.95 * dimK;
+        reverseR.material.opacity = 0.95 * dimK;
       }
 
       // 前大灯：近光高亮璀璨白光(0xfffaee, opacity 0.95)，示廓开启时微光(0.40)
       const isHeadOn = s.head || s.clearance;
       headL.visible = showHeadOverlay && isHeadOn;
       headR.visible = showHeadOverlay && isHeadOn;
-      headL.material.color.copy(s.head ? LIGHT_HEAD_ON : new THREE.Color(0xffeedd));
-      headR.material.color.copy(s.head ? LIGHT_HEAD_ON : new THREE.Color(0xffeedd));
-      headL.material.opacity = s.head ? 0.95 : 0.40;
-      headR.material.opacity = s.head ? 0.95 : 0.40;
+      headL.material.color.copy(s.head ? LIGHT_HEAD_ON : LIGHT_CLEARANCE_ON);
+      headR.material.color.copy(s.head ? LIGHT_HEAD_ON : LIGHT_CLEARANCE_ON);
+      headL.material.opacity = (s.head ? 0.95 : 0.40) * dimK;
+      headR.material.opacity = (s.head ? 0.95 : 0.40) * dimK;
     }
   };
 }
@@ -288,6 +307,7 @@ const BODY_KEYWORDS = ['body', 'car', 'paint', 'chassis', 'body_', 'Body', 'Chas
 
 let _pmrem = null;
 let _envMap = null;
+let _envMapOwned = false;  // 借用 scene.environment 时不许 dispose（V-C3 边界）
 
 /** 确保 envMap 已生成，返回共享的 envMap texture */
 function _ensureEnvMap(renderer, scene) {
@@ -297,6 +317,7 @@ function _ensureEnvMap(renderer, scene) {
   // it instead of creating a second PMREM target on the first vehicle tick.
   if (scene.environment) {
     _envMap = scene.environment;
+    _envMapOwned = false;
     return _envMap;
   }
   try {
@@ -304,6 +325,7 @@ function _ensureEnvMap(renderer, scene) {
     // 从场景渲染环境贴图（天空 + 光照）
     _envMap = _pmrem.fromScene(scene, 0.04).texture;
     _envMap.colorSpace = THREE.SRGBColorSpace;
+    _envMapOwned = true;
   } catch (e) {
     console.warn('[VehicleView] PMREMGenerator failed, envMap unavailable:', e.message);
   }
@@ -509,6 +531,7 @@ function _makeNewEnergyPlateTexture(plateText) {
  *  车牌尺寸取 ChePai 实测值而非国标 0.48×0.14，以恰好落进原厂预留框。 */
 function _applyNewEnergyPlate(scene, plateText) {
   const tex = _makeNewEnergyPlateTexture(plateText);
+  tex.userData = { ownedResource: true };  // 每车独占，dispose 时释放
   const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.35, metalness: 0.1 });
 
   // 前牌：垂直，正面朝 +X。比 ChePai(2.627) 前出 1mm 避免 z-fight，仍收在唇边(2.630)内。
@@ -538,7 +561,8 @@ const STEERING_WHEEL_RATIO = 7;
 
 /** 将后端前轮转角映射到前轴和方向盘的显示轴。 */
 export function _steeringVisualState(steer) {
-  const numericSteer = Number.isFinite(steer) ? steer : 0;
+  // 钳到物理满舵范围：脏 steer（如 99 rad）不许把前轮/方向盘拧成陀螺。
+  const numericSteer = clampSteer(steer);
   const filteredSteer = Math.abs(numericSteer) < STEERING_DEADZONE ? 0 : numericSteer;
   return {
     frontAxleYaw: filteredSteer,
@@ -672,6 +696,82 @@ export function createVehicleView(scene, renderer, modelCache) {
   let lastUpdateMs = null;
   scene.add(vehicleGroup);
 
+  /* ── V-C3 状态徽标（D9 + 新鲜度五态）────────────────────────────
+   * 模型加载中/失败/降级、数据 stale/断连/校验中/demo 时在 3D 区
+   * 左下角显式标注；live+ready 时隐藏。文案口径单处在 VehicleState。 */
+  let _badgeEl = null;
+  let _badgeText = '';
+  let _presentation = vehiclePresentation({
+    modelStatus: 'idle', freshness: 'unknown', usingFallback: true,
+  });
+  function _ensureBadge() {
+    if (_badgeEl) return _badgeEl;
+    if (typeof document === 'undefined' || !document.createElement ||
+        !document.body || !document.body.appendChild) return null;
+    const el = document.createElement('div');
+    if (!el || !el.style || typeof el.style !== 'object') return null;
+    el.id = 'vehicle-state-badge';
+    el.setAttribute && el.setAttribute('role', 'status');
+    Object.assign(el.style, {
+      position: 'fixed', left: '12px', bottom: '64px', zIndex: '30',
+      maxWidth: 'min(420px, calc(100vw - 24px))',
+      padding: '7px 10px', borderRadius: '8px',
+      background: 'rgba(13,17,23,0.88)', color: '#e6edf3',
+      border: '1px solid rgba(255,255,255,0.22)',
+      font: '12px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif',
+      pointerEvents: 'none', display: 'none',
+      boxShadow: '0 4px 16px rgba(0,0,0,0.35)',
+    });
+    document.body.appendChild(el);
+    _badgeEl = el;
+    return el;
+  }
+  const _TONE_BORDER = {
+    ok: 'rgba(63,185,80,0.7)', warn: 'rgba(210,153,34,0.85)',
+    crit: 'rgba(248,81,73,0.9)', muted: 'rgba(139,148,158,0.7)',
+    demo: 'rgba(188,140,255,0.85)',
+  };
+  function _renderBadge(presentation) {
+    const el = _ensureBadge();
+    if (!el) return;
+    if (!presentation.showBadge) {
+      if (_badgeText !== '') { el.style.display = 'none'; _badgeText = ''; }
+      return;
+    }
+    const text = presentation.label + '｜' + presentation.detail;
+    if (text === _badgeText) return;  // 每帧调用只在变化时写 DOM
+    _badgeText = text;
+    el.textContent = text;
+    el.title = presentation.detail;
+    el.style.display = 'block';
+    el.style.borderColor = _TONE_BORDER[presentation.tone] || _TONE_BORDER.muted;
+  }
+  function _currentFreshness(store) {
+    let bodyState = null;
+    let offlineDemo = false;
+    if (typeof document !== 'undefined' && document.body &&
+        document.body.getAttribute) {
+      bodyState = document.body.getAttribute('data-freshness');
+    }
+    if (typeof location !== 'undefined' && location.pathname) {
+      offlineDemo = /showcase|su7_render_test/.test(location.pathname);
+    }
+    return resolveFreshness({
+      storeState: store && store.freshness, bodyState, offlineDemo,
+    });
+  }
+  function _refreshPresentation(store) {
+    const ego = vehicleMap.get('ego');
+    _presentation = vehiclePresentation({
+      modelStatus: getModelState('su7').status,
+      freshness: _currentFreshness(store),
+      usingFallback: !!(ego && ego.group && ego.group.userData &&
+        ego.group.userData.isFallback),
+    });
+    _renderBadge(_presentation);
+    return _presentation;
+  }
+
   // ── 辅助工具 ──
 
   /** 获取车辆的可视 group（兼容 glTF 包裹层） */
@@ -685,83 +785,50 @@ export function createVehicleView(scene, renderer, modelCache) {
     return entry.group;
   }
 
-  /** 创建程序化 fallback（MeshPhysicalMaterial 车漆 + X-forward 朝向） */
+  /** 创建程序化 fallback（V-C3 / D9）：
+   * 旧实现是蓝方块+两片玻璃，加载中/失败时静默退化成方块还装正常。
+   * 现复用 utils 的详细程序化车模（曲面车身/轮拱/轮毂辐条/灯组/接触
+   * 阴影，共享几何），且状态徽标明确标注“加载中/失败·程序化降级”。
+   * addSpots=false：fallback 不挂 SpotLight，避免多车光源爆 shader；
+   * ego 的真实大灯光源由 update() 的 headlightSpot 统一提供。 */
   function _createFallbackVehicle(type, id) {
-    const group = new THREE.Group();
-    const sprungGroup = new THREE.Group();
-    sprungGroup.name = 'sprungGroup';
-
-    // 车型 → 车身颜色映射（与 gen_models.py 材质一致）
     const COLOR_MAP = {
       su7: 0x1a5288,    // 海湾蓝
       sedan: 0x2a6fc4,   // 深蓝
+      car: 0x2a6fc4,
       truck: 0x4a4a4a,   // 深灰
       suv: 0x2d6b3a,     // 深绿
-      car: 0x2a6fc4,
+      pedestrian: 0xcc8844,
     };
-    const bodyColor = COLOR_MAP[type] || 0xcccccc;
-
-    const bodyMat = new THREE.MeshPhysicalMaterial({
-      color: bodyColor,
-      metalness: PAINT_METALNESS,
-      roughness: PAINT_ROUGHNESS,
-      clearcoat: PAINT_CLEARCOAT,
-      clearcoatRoughness: PAINT_CLEARCOAT_ROUGHNESS,
-      envMap: _envMap || null,
-      envMapIntensity: ENVMAP_INTENSITY,
-      depthWrite: true,
-    });
-
-    // 车身：长轴沿 X（forward），宽沿 Z（与 glTF 模型一致）
-    const bodyGeo = new THREE.BoxGeometry(4.5, 0.6, 1.8);
-    const body = new THREE.Mesh(bodyGeo, bodyMat);
-    body.castShadow = true;
-    body.receiveShadow = true;
-    body.position.y = 0.65;
-    sprungGroup.add(body);
-
-    // 挡风玻璃（半透明）
-    const glassGeo = new THREE.BoxGeometry(0.1, 0.35, 1.6);
-    const glassMat = new THREE.MeshPhysicalMaterial({
-      color: 0x88ccff,
-      roughness: 0.1,
-      metalness: 0.1,
-      opacity: 0.4,
-      transparent: true,
-      depthWrite: false,
-    });
-    const glass = new THREE.Mesh(glassGeo, glassMat);
-    glass.position.set(0.8, 0.95, 0);
-    sprungGroup.add(glass);
-
-    // 后窗
-    const rearGlass = new THREE.Mesh(glassGeo.clone(), glassMat);
-    rearGlass.position.set(-0.8, 0.95, 0);
-    sprungGroup.add(rearGlass);
-
-    // 轮毂（4个圆柱，轴沿 Z 与 glTF 一致）保持挂在 group 根部（簧下质量，贴地）
-    const wheelGeo = new THREE.CylinderGeometry(0.3, 0.3, 0.2, 16);
-    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.6, metalness: 0.2 });
-    const wheelPositions = [
-      [1.3, 0.3, -0.8], [1.3, 0.3, 0.8],
-      [-1.3, 0.3, -0.8], [-1.3, 0.3, 0.8],
-    ];
-    wheelPositions.forEach(([x, y, z]) => {
-      const w = new THREE.Mesh(wheelGeo, wheelMat);
-      w.position.set(x, y, z);
-      w.rotation.x = Math.PI / 2; // 圆柱轴从 Y → Z（横向，与 glTF cylinder axis=Z 一致）
-      w.castShadow = true;
-      group.add(w);
-    });
-
-    // 注入方向盘（fallback 车辆同样需要可见的转向反馈，行人跳过）
-    if (type !== 'pedestrian') {
-      sprungGroup.add(_createSteeringWheel());
+    const color = COLOR_MAP[type] || 0xcccccc;
+    let group;
+    if (type === 'pedestrian' || type === 'truck') {
+      group = _buildObstacle(type, color);
+    } else {
+      group = _buildSedan(color, color, false);
     }
-
-    group.add(sprungGroup);
-    group.userData.sprungGroup = sprungGroup;
     group.name = 'fallback_' + type + '_' + id;
+    group.userData.isFallback = true;
+    group.userData.fallbackType = type;
+
+    if (type !== 'pedestrian') {
+      // sprungGroup：非车轴子部件（车身/内饰/灯）随俯仰侧倾，
+      // 前后轴与接触阴影留在根部贴地——与 glTF 路径同一口径。
+      const sprungGroup = new THREE.Group();
+      sprungGroup.name = 'sprungGroup';
+      const keepAtRoot = new Set([
+        group.userData.frontAxle, group.userData.rearAxle,
+      ].filter(Boolean));
+      const move = [];
+      group.children.forEach((child) => {
+        const isShadow = child.isMesh && child.renderOrder === -1 &&
+          child.geometry && child.geometry.type === 'PlaneGeometry';
+        if (!keepAtRoot.has(child) && !isShadow) move.push(child);
+      });
+      move.forEach((child) => { group.remove(child); sprungGroup.add(child); });
+      group.add(sprungGroup);
+      group.userData.sprungGroup = sprungGroup;
+    }
     return group;
   }
 
@@ -852,63 +919,70 @@ export function createVehicleView(scene, renderer, modelCache) {
     // 变道时前轮只转 2-3.5° 肉眼不可见 → "前轮不会动"。
     // 死区滤波：|steer| < 0.005 时视为 0，避免直路巡航时方向盘和车轮微动。
     const steering = _steeringVisualState(entry && entry.steerAngle);
-    /* 前轴转向：让每个前轮绕**自身**垂直轴(kingpin)原地转向，而不是 yaw 整个
-     * axle_front。整体旋转 axle_front 会让左右前轮一起绕轴心平移——掉头满舵
-     * (0.58 rad) 下各轮 ~0.47m 脱离轮拱，看起来"车轮漂移"（wheel_FL/FR 是
-     * axle_front 的子节点，几何居中于自身原点，rotation.y 正好绕轮心转向）。
-     * 真实前轮绕各自 kingpin 转向、轮心不动，故只设前轮 rotation.y。 */
+
+    /* 节点缓存（性能）：旧实现每车每帧 traverse 三次找前轮/方向盘/
+     * 滚动轮。节点集只随 group 更换而变，缓存后每帧只写 rotation。 */
+    if (!entry._animNodes || entry._animNodesFor !== vis) {
+      const frontWheels = [];
+      const rollWheels = [];
+      const legacySteering = [];
+      let steeringWheelPivot = null;
+      const fa0 = vis.userData && vis.userData.frontAxle;
+      if (fa0) {
+        fa0.traverse((child) => {
+          if (child.isMesh && !_isSteeringWheelNode(child.name) &&
+              /wheel|tire|tyre/i.test(child.name || '')) {
+            frontWheels.push(child);
+          }
+        });
+      }
+      vis.traverse((child) => {
+        if (!steeringWheelPivot && child.name === 'steering_wheel_pivot') {
+          steeringWheelPivot = child;
+        }
+        const name = (child.name || '').toLowerCase();
+        if (name.includes('steering') || name.includes('steer') ||
+            name.includes('handle')) {
+          legacySteering.push(child);
+        }
+        if (child.isMesh && !_isSteeringWheelNode(child.name) &&
+            (name.includes('wheel') || name.includes('tire') ||
+             name.includes('tyre'))) {
+          rollWheels.push(child);
+        }
+      });
+      entry._animNodes = { frontWheels, rollWheels, legacySteering, steeringWheelPivot };
+      entry._animNodesFor = vis;
+    }
+    const nodes = entry._animNodes;
+
+    /* 前轴转向：每个前轮绕自身垂直轴(kingpin)原地转向，轮心不动，
+     * 不整体 yaw axle_front（满舵时车轮会脱离轮拱“漂移”）。 */
     const fa = vis.userData && vis.userData.frontAxle;
     if (fa) {
       fa.rotation.y = 0;
-      fa.traverse((child) => {
-        if (!child.isMesh || _isSteeringWheelNode(child.name)) return;
-        if (/wheel|tire|tyre/i.test(child.name || '')) {
-          child.rotation.y = steering.frontAxleYaw;
-        }
+      nodes.frontWheels.forEach((child) => {
+        child.rotation.y = steering.frontAxleYaw;
       });
     }
 
-    let steeringWheelPivot = null;
-    vis.traverse((child) => {
-      if (!steeringWheelPivot && child.name === 'steering_wheel_pivot') {
-        steeringWheelPivot = child;
-      }
-    });
-    if (steeringWheelPivot) {
-      // A real local pivot is used instead of rotating the torus mesh itself;
-      // the shaft, hub and spokes therefore share one physical steering axis.
-      steeringWheelPivot.rotation.x = steering.steeringWheelRoll;
+    if (nodes.steeringWheelPivot) {
+      // 真实 pivot：柱/毂/辐条共享同一物理转向轴。
+      nodes.steeringWheelPivot.rotation.x = steering.steeringWheelRoll;
+    } else {
+      // 兼容外部 glTF 的旧 steering_wheel 节点。
+      nodes.legacySteering.forEach((child) => {
+        child.rotation.z = steering.steeringWheelRoll;
+      });
     }
 
-    vis.traverse((child) => {
-      const name = (child.name || '').toLowerCase();
-
-      // 兼容外部 glTF 的旧 steering_wheel 节点；本项目注入的 SU7 组件
-      // 已经由 steering_wheel_pivot 处理，避免 torus 被二次旋转。
-      if (!steeringWheelPivot &&
-          (name.includes('steering') || name.includes('steer') || name.includes('handle')) &&
-          steering.frontAxleYaw !== undefined) {
-        child.rotation.z = steering.steeringWheelRoll;
-        // 命中方向盘后不再处理车轮逻辑（避免方向盘被误判为 wheel）
-        return;
-      }
-
-      if (!child.isMesh) return;
-
-      // 车轮滚动：用里程累计（沿车头方向位移）而非 speed×dt，彻底与渲染帧率 /
-      // 速度信号抖动解耦。车速不变时每帧位移恒定 → 车轮匀速转动，无忽快忽慢。
-      // 转向（rotation.y / kingpin）与滚动（rotation.x|z）是独立自由度，
-      // 故 glTF 前轮即便在打方向时也照常滚动，不再"锁死停转"。
-      if (!_isSteeringWheelNode(child.name) &&
-          (name.includes('wheel') || name.includes('tire') || name.includes('tyre'))) {
-        const radius = 0.35;
-        const TAU = Math.PI * 2;
-        const wheelAngle = (wheelOdo / radius) % TAU;
-        if (child.userData && child.userData.rollAxis === 'z') {
-          child.rotation.z = wheelAngle;
-        } else {
-          child.rotation.x = wheelAngle;
-        }
+    // 车轮滚动：里程累计与帧率解耦；转向与滚动是独立自由度。
+    const wheelAngle = (wheelOdo / 0.35) % (Math.PI * 2);
+    nodes.rollWheels.forEach((child) => {
+      if (child.userData && child.userData.rollAxis === 'z') {
+        child.rotation.z = wheelAngle;
+      } else {
+        child.rotation.x = wheelAngle;
       }
     });
   }
@@ -931,10 +1005,21 @@ export function createVehicleView(scene, renderer, modelCache) {
     // (169k triangles/materials) on every animation frame.
     const gltf = entry.modelData ? null : getModel(type);
     if (gltf && !entry.modelData) {
-      // 清除旧 fallback group（避免双重模型叠加）
+      // 清除旧 fallback group 并释放其独占资源（旧实现只 remove 不
+      // dispose，每辆车加载完成都漏一份 fallback 材质/几何）。
       if (entry.group) {
         vehicleGroup.remove(entry.group);
+        _disposeGroup(entry.group);
         entry.group = null;
+        entry.lights = null;
+        entry._animNodes = null;
+        entry._animNodesFor = null;
+        entry.headlightSpotL = entry.headlightSpotR = null;
+        entry.headlightFlareL = entry.headlightFlareR = null;
+        entry.brakePointLight = null;
+        entry.headlightCarpet = entry.brakeCarpet = null;
+        entry.headlightBeams = null;
+        entry.headlightBeamMat = null;
       }
       entry.modelData = gltf;
       entry.group = _createGltfVehicle(gltf, id, type);
@@ -955,11 +1040,17 @@ export function createVehicleView(scene, renderer, modelCache) {
       }
     }
 
-    // 如果没有 group（glTF 加载失败或未就绪），创建 fallback
+    // 如果没有 group（glTF 加载中/失败/未就绪），创建详细程序化
+    // fallback；状态徽标同步标注加载中/失败，不静默退化（D9）。
     if (!entry.group) {
       entry.group = _createFallbackVehicle(type, id);
       vehicleGroup.add(entry.group);
-      entry.lights = createVehicleLights(entry.group);
+      entry._animNodes = null;
+      entry._animNodesFor = null;
+      const fud = entry.group.userData || {};
+      const hasSemantic = fud.brakeLights && fud.turnSignals && fud.headlights;
+      entry.lights = (type === 'pedestrian' || hasSemantic)
+        ? null : createVehicleLights(entry.group);
       if (entry.lights && entry.lights.group) {
         entry.group.add(entry.lights.group);
       }
@@ -987,10 +1078,10 @@ export function createVehicleView(scene, renderer, modelCache) {
       const sprung = entry.sprungGroup || entry.group.userData?.sprungGroup;
       if (sprung) {
         entry.sprungGroup = sprung;
-        const pitch = Number(vehicleData.pitch) || 0;
-        const roll = Number(vehicleData.roll) || 0;
-        sprung.rotation.z = -pitch;
-        sprung.rotation.x = roll;
+        // 姿态钳制：脏 pitch/roll（NaN/Inf/超物理范围）不翻车。
+        const att = clampBodyAttitude(vehicleData.pitch, vehicleData.roll);
+        sprung.rotation.z = -att.pitch;
+        sprung.rotation.x = att.roll;
       }
     }
 
@@ -1004,22 +1095,52 @@ export function createVehicleView(scene, renderer, modelCache) {
    * 若需单独驱动动画，直接调 update(store, now) 即可。 */
 
 
+  /** 释放一个车辆 group 的独占资源（V-C3 dispose 边界）：
+   *  - 共享几何/材质/纹理（userData.sharedResource：glTF 原型几何、
+   *    _buildSedan 共享几何、灯片几何、接触阴影纹理等）绝不 dispose，
+   *    否则删一辆车会误杀缓存原型与其他车辆（旧实现正是如此）；
+   *  - 材质逐车克隆，可释放；材质贴图默认与原型共享，只释放标记
+   *    ownedResource 的（如每车新能源牌纹理）；
+   *  - Set 去重：同一资源被多 mesh 引用只 dispose 一次。 */
+  function _disposeGroup(group) {
+    if (!group || !group.traverse) return;
+    const geos = new Set();
+    const mats = new Set();
+    const texs = new Set();
+    group.traverse((child) => {
+      if (child.geometry && !(child.geometry.userData &&
+          child.geometry.userData.sharedResource)) {
+        geos.add(child.geometry);
+      }
+      const materials = Array.isArray(child.material)
+        ? child.material : (child.material ? [child.material] : []);
+      materials.forEach((m) => {
+        if (!m || (m.userData && m.userData.sharedResource)) return;
+        mats.add(m);
+        ['map', 'emissiveMap', 'aoMap', 'normalMap', 'roughnessMap',
+         'metalnessMap', 'alphaMap', 'bumpMap', 'lightMap'].forEach((k) => {
+          const tex = m[k];
+          if (tex && tex.userData && tex.userData.ownedResource) texs.add(tex);
+        });
+      });
+      if (child.material && child.material.map &&
+          child.material.map.userData &&
+          child.material.map.userData.ownedResource) {
+        texs.add(child.material.map);
+      }
+    });
+    texs.forEach((t) => t.dispose && t.dispose());
+    mats.forEach((m) => m.dispose && m.dispose());
+    geos.forEach((g) => g.dispose && g.dispose());
+  }
+
   /** 移除车辆 */
   function removeVehicle(id) {
     const entry = vehicleMap.get(id);
     if (!entry) return;
     if (entry.group) {
       vehicleGroup.remove(entry.group);
-      entry.group.traverse((child) => {
-        if (child.geometry) child.geometry.dispose();
-        if (child.material) {
-          if (Array.isArray(child.material)) {
-            child.material.forEach(m => m.dispose());
-          } else {
-            child.material.dispose();
-          }
-        }
-      });
+      _disposeGroup(entry.group);
     }
     vehicleMap.delete(id);
   }
@@ -1033,14 +1154,51 @@ export function createVehicleView(scene, renderer, modelCache) {
       _pmrem.dispose();
       _pmrem = null;
     }
-    if (_envMap) {
+    if (_envMap && _envMapOwned) {
       _envMap.dispose();
-      _envMap = null;
     }
+    _envMap = null;
+    _envMapOwned = false;
+    if (_badgeEl && _badgeEl.remove) _badgeEl.remove();
+    _badgeEl = null;
+    _badgeText = '';
   }
 
   function getVehicleGroup() { return vehicleGroup; }
   function getVehicleMap() { return vehicleMap; }
+
+  /** 语义灯材质整体降亮度（stale 等冻结态）：_setVehicleLights 每帧
+   * 先写绝对强度，这里再乘系数，幂等不累积。 */
+  function _dimSemanticLights(vis) {
+    const ud = vis.userData || {};
+    const meshes = [];
+    if (Array.isArray(ud.brakeLights)) meshes.push(...ud.brakeLights);
+    if (Array.isArray(ud.headlights)) meshes.push(...ud.headlights);
+    if (ud.turnSignals) meshes.push(...Object.values(ud.turnSignals));
+    if (ud.su7RawLights) {
+      ['front', 'rear'].forEach((k) => {
+        const side = ud.su7RawLights[k];
+        if (Array.isArray(side)) meshes.push(...side);
+        else if (side && typeof side === 'object') {
+          Object.values(side).forEach((v) => {
+            if (Array.isArray(v)) meshes.push(...v); else if (v) meshes.push(v);
+          });
+        }
+      });
+    }
+    const seen = new Set();
+    meshes.forEach((mesh) => {
+      const mats = Array.isArray(mesh && mesh.material)
+        ? mesh.material : (mesh && mesh.material ? [mesh.material] : []);
+      mats.forEach((m) => {
+        if (!m || seen.has(m)) return;
+        seen.add(m);
+        if (typeof m.emissiveIntensity === 'number') {
+          m.emissiveIntensity *= 0.4;
+        }
+      });
+    });
+  }
 
   /** Layer 树每帧调用：从 store 同步 ego + entities → 创建/更新/删除车辆 + 动画 */
   function update(store, now) {
@@ -1077,7 +1235,12 @@ export function createVehicleView(scene, renderer, modelCache) {
       }
     }
 
-    // 4. 每帧动画：前轴转向 + 车轮旋转 + 灯光
+    // 4. 呈现口径（模型状态 + 新鲜度五态）+ 状态徽标
+    const presentation = _refreshPresentation(store);
+
+    // 5. 每帧动画：前轴转向 + 车轮旋转 + 灯光。
+    // stale/disconnected/unknown 时 animate=false：车轮/转向/闪烁冻结
+    // 在最后已知状态，灯光静态降亮度——不假活（F0-C3 五态）。
     const animateVehicle = (id, type) => {
       const entry = vehicleMap.get(id);
       if (!entry) return;
@@ -1085,21 +1248,25 @@ export function createVehicleView(scene, renderer, modelCache) {
                : entities.find(e => e && e.id === id);
       if (!v) return;
 
-      // glTF 动画（行人跳过方向盘/车轮/灯光）
+      // glTF 动画（行人跳过方向盘/车轮/灯光）；冻结态整段跳过，
+      // 保持最后已知转向/轮角，不编造动画。
       if (entry.modelData) {
-        _updateGltfVehicle(entry, v, dt, type);
+        if (presentation.animate) _updateGltfVehicle(entry, v, dt, type);
         // 行人灯光不处理
         if (type === 'pedestrian') return;
-      } else {
+      } else if (presentation.animate) {
         // 程序化 fallback（_buildSedan）前轮 kingpin 转向 + 全轮滚动。
         const vis = _getVisGroup(entry);
         if (vis && vis.userData && vis.userData.wheels) {
           const steering = _steeringVisualState(entry && entry.steerAngle);
           const yaw = steering.frontAxleYaw;
           // 前轮转向：绕各自 kingpin（轮心垂直轴，pivot 在轮心）→ 原地转不漂移。
-          vis.userData.wheels.forEach((w) => {
+          vis.userData.wheels.forEach((w, wi) => {
             if (w.userData && w.userData.kingpin) {
               w.userData.kingpin.rotation.y = yaw;
+            } else if (wi < 2) {
+              // 无 kingpin 的 fallback（truck）：前轮组绕自身轮心 yaw。
+              w.rotation.y = yaw;
             }
           });
           // 车轮滚动：同样用里程累计（与 glTF 路径共享 _advanceWheelOdometry，
@@ -1128,7 +1295,7 @@ export function createVehicleView(scene, renderer, modelCache) {
       const inGarage = Number.isFinite(v.z) && v.z < -1.2;
       const lightEnv = inGarage ? { ...(store.env || {}), inGarage: true } : store.env;
       const ls = deriveLightState(effectiveLights, v.brake || 0, lightEnv);
-      if (isEmergencyBrake(v.brake)) {
+      if (presentation.blink && isEmergencyBrake(v.brake)) {
         const hazardBlink = (((now || 0) / 1000 * 4.0) % 1) < 0.5;
         ls.turnL = hazardBlink;
         ls.turnR = hazardBlink;
@@ -1137,7 +1304,8 @@ export function createVehicleView(scene, renderer, modelCache) {
       // 模型和 fallback 都复用同一套可见灯光反馈；有语义 emissive 节点
       // 的模型同时保留其材质亮度控制。
       if (entry.lights) {
-        entry.lights.update({ ...v, lights: effectiveLights }, now, store.env);
+        entry.lights.update({ ...v, lights: effectiveLights }, now,
+          lightEnv, presentation);
       }
 
       // glTF 模型 emissive 灯光（含 ads_indicator 小蓝灯与后雾灯）
@@ -1149,7 +1317,11 @@ export function createVehicleView(scene, renderer, modelCache) {
            vis.userData.turnSignals ||
            vis.userData.headlights ||
            vis.userData.adsIndicators)) {
-        _setVehicleLights(vis, ls, now !== undefined ? now / 1000 : undefined);
+        // 冻结态传 undefined 相位：转向灯静态最后已知，不再闪烁假活；
+        // 随后整体降亮度与 overlay 灯片同一口径。
+        _setVehicleLights(vis, ls,
+          presentation.blink && now !== undefined ? now / 1000 : undefined);
+        if (presentation.dimLights) _dimSemanticLights(vis);
       }
 
       // 真实环境物理光照系统：大灯铺路切线光斑、双前灯物理投影光源、车尾刹车红光与立体空间光锥
@@ -1293,21 +1465,23 @@ export function createVehicleView(scene, renderer, modelCache) {
           }
         }
 
-        // 环境感知与昼夜判定
+        // 环境感知与昼夜判定；冻结态（stale 等）光毯/光锥/聚光全关，
+        // 不许用灯光特效把最后已知画面演成实时。
+        const rigK = presentation.dimLights ? 0 : 1;
         const isNight = !!(store.env && (store.env.isNight || store.env.lighting === 'night'));
         const isDim = isNight || inGarage || !!(store.env && (store.env.lighting === 'dusk' || store.env.lighting === 'dawn')) || !!ls.fog;
 
         // 1. 物理 SpotLight 光源：白天关闭，仅在夜间/黄昏/浓雾且大灯开启时柔和照亮前方道路
-        const spotIntensity = ls.head
+        const spotIntensity = rigK * (ls.head
           ? (ls.fog ? 320.0 : (isNight ? 220.0 : (isDim ? 120.0 : 0.0)))
-          : 0.0;
+          : 0.0);
         if (entry.headlightSpotL) entry.headlightSpotL.intensity = spotIntensity;
         if (entry.headlightSpotR) entry.headlightSpotR.intensity = spotIntensity;
 
         // 2. 透镜光晕（Flare Sprite）：白天仅柔和晶莹点缀(0.20)，夜间自然发光(0.50)
-        const flareOp = ls.head
+        const flareOp = rigK * (ls.head
           ? (isDim ? 0.50 : 0.20)
-          : (ls.clearance ? (isDim ? 0.18 : 0.08) : 0.0);
+          : (ls.clearance ? (isDim ? 0.18 : 0.08) : 0.0));
         if (entry.headlightFlareL && entry.headlightFlareL.material) {
           entry.headlightFlareL.material.opacity = flareOp;
           entry.headlightFlareL.visible = flareOp > 0.001;
@@ -1319,19 +1493,19 @@ export function createVehicleView(scene, renderer, modelCache) {
 
         // 3. 车尾刹车地面物理点光源
         if (entry.brakePointLight) {
-          entry.brakePointLight.intensity = ls.brake ? 35.0 : (isDim && ls.head ? 4.0 : 0.0);
+          entry.brakePointLight.intensity = rigK * (ls.brake ? 35.0 : (isDim && ls.head ? 4.0 : 0.0));
         }
 
         // 4. 铺路光毯：大白天完全隐藏，仅夜间/雾天显现自然沥青路面漫反射切线光斑
         if (entry.headlightCarpet && entry.headlightCarpet.material) {
-          const carpetOp = ls.head
+          const carpetOp = rigK * (ls.head
             ? (ls.fog ? 0.45 : (isNight ? 0.38 : (isDim ? 0.20 : 0.0)))
-            : 0.0;
+            : 0.0);
           entry.headlightCarpet.material.opacity = carpetOp;
           entry.headlightCarpet.visible = carpetOp > 0.001;
         }
         if (entry.brakeCarpet && entry.brakeCarpet.material) {
-          const brakeCarpetOp = ls.brake ? (isDim ? 0.35 : 0.20) : (isDim && ls.head ? 0.08 : 0.0);
+          const brakeCarpetOp = rigK * (ls.brake ? (isDim ? 0.35 : 0.20) : (isDim && ls.head ? 0.08 : 0.0));
           entry.brakeCarpet.material.opacity = brakeCarpetOp;
           entry.brakeCarpet.visible = brakeCarpetOp > 0.001;
         }
@@ -1339,6 +1513,7 @@ export function createVehicleView(scene, renderer, modelCache) {
         // 5. 3D 立体空间光锥：白天完全隐藏，仅在浓雾/夜间显现淡淡的丁达尔穿透光
         if (entry.headlightBeamMat) {
           let beamOpacity = 0.0;
+          if (!rigK) beamOpacity = 0.0;
           if (ls.head) {
             if (ls.fog) {
               beamOpacity = 0.32;
@@ -1348,9 +1523,9 @@ export function createVehicleView(scene, renderer, modelCache) {
               beamOpacity = 0.08;
             }
           }
-          entry.headlightBeamMat.opacity = beamOpacity;
+          entry.headlightBeamMat.opacity = rigK * beamOpacity;
           if (entry.headlightBeams) {
-            entry.headlightBeams.visible = beamOpacity > 0.001;
+            entry.headlightBeams.visible = rigK * beamOpacity > 0.001;
           }
         }
       }
@@ -1362,5 +1537,9 @@ export function createVehicleView(scene, renderer, modelCache) {
     }
   }
 
-  return { update, updateVehicle, removeVehicle, dispose, getVehicleGroup, getVehicleMap };
+  return {
+    update, updateVehicle, removeVehicle, dispose,
+    getVehicleGroup, getVehicleMap,
+    getPresentation: () => ({ ..._presentation }),
+  };
 }

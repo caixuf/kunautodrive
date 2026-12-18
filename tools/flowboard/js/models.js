@@ -31,6 +31,47 @@ const _cache = {};
 /** Loading state */
 let _ready = false;
 
+/* ── V-C3 模型状态注册表（D9：加载中/失败/降级必须显式呈现）──────
+ * status: idle（未开始）/ loading / ready / degraded（主资产失败、
+ * 备用资产成功）/ failed（全部资产失败或 loader 不可用）。
+ * VehicleView 订阅本注册表渲染徽标；禁止再靠 console.warn 静默退化。 */
+const _modelState = {};
+const _modelStateListeners = new Set();
+function _setModelState(name, status, detail) {
+  const prev = _modelState[name];
+  _modelState[name] = { status, detail: detail || '', attempts: (prev ? prev.attempts : 0) };
+  _modelStateListeners.forEach(function(fn) {
+    try { fn(name, _modelState[name]); } catch (e) { /* 监听者异常不阻断加载 */ }
+  });
+}
+function _modelNameForType(type) {
+  switch (type || 'car') {
+    case 'car': return 'sedan';
+    case 'su7': return 'su7';
+    case 'truck': return 'truck';
+    case 'suv': return 'suv';
+    case 'pedestrian': return 'pedestrian';
+    default: return 'sedan';
+  }
+}
+/** 某车型当前模型状态（副本，防外部篡改注册表）。 */
+export function getModelState(type) {
+  const st = _modelState[_modelNameForType(type)];
+  return st ? { status: st.status, detail: st.detail, attempts: st.attempts }
+            : { status: 'idle', detail: '', attempts: 0 };
+}
+/** 全部车型状态快照（副本）。 */
+export function getModelStates() {
+  const out = {};
+  Object.keys(_modelState).forEach(function(k) { out[k] = getModelState(k); });
+  return out;
+}
+/** 订阅状态变化，返回退订函数。 */
+export function subscribeModelState(fn) {
+  _modelStateListeners.add(fn);
+  return function() { _modelStateListeners.delete(fn); };
+}
+
 const MODEL_NAMES = ['sedan', 'su7', 'truck', 'suv', 'pedestrian'];
 const MODEL_VERSION = '20260811su7';
 
@@ -810,13 +851,13 @@ function _buildVehicleFromGltf(name, gltf) {
  */
 export function initModelCache() {
   if (_ready) return Promise.resolve();
-  if (window._gltfLoaderUnavailable) {
-    _ready = true;
-    return Promise.resolve();
-  }
-  if (!THREE || !THREE.GLTFLoader) {
+  if (window._gltfLoaderUnavailable || !THREE || !THREE.GLTFLoader) {
     window._gltfLoaderUnavailable = true;
     _ready = true;
+    MODEL_NAMES.forEach(function(name) {
+      _cache[name] = null;
+      _setModelState(name, 'failed', 'glTF loader 不可用');
+    });
     return Promise.resolve();
   }
 
@@ -829,8 +870,10 @@ export function initModelCache() {
     }
     var pending = MODEL_NAMES.length;
 
-    function onModelLoaded(name, gltf) {
+    function onModelLoaded(name, gltf, candidateIndex) {
       _cache[name] = _buildVehicleFromGltf(name, gltf);
+      _setModelState(name, candidateIndex > 0 ? 'degraded' : 'ready',
+        candidateIndex > 0 ? '主资产失败，已用备用资产' : '');
       pending--;
       if (pending <= 0) { _ready = true; resolve(); }
     }
@@ -838,6 +881,7 @@ export function initModelCache() {
     function onModelError(name, err) {
       console.warn('[models] ' + name + ' load failed: ' + (err.message || err) + ' — using programmatic fallback');
       _cache[name] = null;
+      _setModelState(name, 'failed', String((err && err.message) || err || 'load failed'));
       pending--;
       if (pending <= 0) { _ready = true; resolve(); }
     }
@@ -845,13 +889,16 @@ export function initModelCache() {
     function loadCandidate(name, index) {
       var sources = MODEL_SOURCES[name];
       var url = sources[index];
+      if (_modelState[name]) _modelState[name].attempts = index + 1;
       loader.load(
         url,
-        function(g) { onModelLoaded(name, g); },
+        function(g) { onModelLoaded(name, g, index); },
         undefined,
         function(e) {
           if (index + 1 < sources.length) {
             console.warn('[models] ' + name + ' primary asset failed; trying fallback model');
+            _setModelState(name, 'loading', '主资产失败，尝试备用资产');
+            if (_modelState[name]) _modelState[name].attempts = index + 1;
             loadCandidate(name, index + 1);
           } else {
             onModelError(name, e);
@@ -863,6 +910,7 @@ export function initModelCache() {
     for (var i = 0; i < MODEL_NAMES.length; i++) {
       var name = MODEL_NAMES[i];
       _cache[name] = null;
+      _setModelState(name, 'loading', '');
       loadCandidate(name, 0);
     }
   });
@@ -877,16 +925,7 @@ export function initModelCache() {
  * @returns {THREE.Group|null}
  */
 export function getModel(type) {
-  var name = type || 'car';
-  // Map type names to model names
-  switch (name) {
-    case 'car':    name = 'sedan'; break;
-    case 'su7':    name = 'su7'; break;
-    case 'truck':  name = 'truck'; break;
-    case 'suv':    name = 'suv'; break;
-    case 'pedestrian': name = 'pedestrian'; break;
-    default:       name = 'sedan';
-  }
+  var name = _modelNameForType(type);
   var model = _cache[name];
   if (model) {
     var clone = model.clone();
@@ -894,6 +933,12 @@ export function getModel(type) {
     // set so light animation and per-instance paint upgrades cannot mutate the
     // cached prototype or dispose resources used by another vehicle.
     clone.traverse(function(c) {
+      // clone 与缓存原型共享几何：标记共享，VehicleView dispose 时
+      // 不许误杀原型/其他车辆的几何（材质已逐车克隆，可独立 dispose）。
+      if (c.isMesh && c.geometry) {
+        c.geometry.userData = c.geometry.userData || {};
+        c.geometry.userData.sharedResource = true;
+      }
       if (!c.isMesh || !c.material) return;
       if (Array.isArray(c.material)) {
         c.material = c.material.map(function(material) {

@@ -77,6 +77,8 @@ function _getContactShadowTex() {
   ctx.fillStyle = grd;
   ctx.fillRect(0, 0, 128, 128);
   _contactShadowTex = new THREE.CanvasTexture(c);
+  // 全局共享纹理：单车 dispose 不许误杀（V-C3 dispose 边界）。
+  _contactShadowTex.userData = { sharedResource: true };
   return _contactShadowTex;
 }
 
@@ -108,7 +110,10 @@ const _carGeom = {};
 /* 共享车轴横梁材质（避免每辆车重复创建 MeshStandardMaterial） */
 let _axleBeamMat = null;
 function _getAxleBeamMat(T) {
-  if (!_axleBeamMat) _axleBeamMat = new T.MeshStandardMaterial({ color: 0x333333, metalness: 0.8, roughness: 0.3 });
+  if (!_axleBeamMat) {
+    _axleBeamMat = new T.MeshStandardMaterial({ color: 0x333333, metalness: 0.8, roughness: 0.3 });
+    _axleBeamMat.userData = { sharedResource: true };
+  }
   return _axleBeamMat;
 }
 
@@ -211,6 +216,12 @@ export function initCarMesh() {
   // 腰线 / 肩线（车身侧特征线，subtle 高亮条）
   _carGeom.waistLine = new T.BoxGeometry(3.80, 0.01, 0.005);
   _carGeom.shoulderLine = new T.BoxGeometry(1.80, 0.008, 0.005);
+  // 共享几何标记：每辆 _buildSedan 复用同一批几何，单车 dispose
+  // 只许释放本车独占资源（V-C3 dispose 边界，见 VehicleView）。
+  Object.keys(_carGeom).forEach(function(k) {
+    _carGeom[k].userData = _carGeom[k].userData || {};
+    _carGeom[k].userData.sharedResource = true;
+  });
 }
 
 /**
@@ -308,7 +319,8 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   ];
   for (var ai = 0; ai < 4; ai++) {
     var arch = new T.Mesh(archGeo, archMat);
-    arch.rotation.y = Math.PI / 2;  // 圆环从 X-Y 平面转到 Y-Z 平面，法线朝 X
+    // 轮拱在车身侧面 X-Y 平面（法线朝 ±Z）：旧 rotation.y=π/2 把半圆环
+    // 转到 Y-Z 平面，从车尾看像两片黑翼突出车身（V-C3 目视修复）。
     arch.position.set(archPositions[ai][0], 0.34, archPositions[ai][1]);
     g.add(arch);
   }
