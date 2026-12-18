@@ -390,13 +390,18 @@ elif [ -n "$BUILD_LOCK" ] && command -v flock >/dev/null 2>&1; then
   flock 9
 fi
 if [ "$SKIP_BUILD" != "1" ]; then
-  if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
+  # 依赖契约 strict 转发（与 build.sh 同口径）：KUN_STRICT_DEPS 环境变量
+  # 同时传主构建与插件，CI 里 demo.sh 不再靠 CMakeCache 残留 strict；
+  # 本地未设环境变量时不传，sibling 联调口径不变。
+  STRICT_ARG=""
+  [ -n "${KUN_STRICT_DEPS:-}" ] && STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
+  if [ ! -f "$BUILD_DIR/CMakeCache.txt" ] || [ -n "$STRICT_ARG" ]; then
     echo "  First build, this may take a moment..."
     # 仅 Linux 强制 gcc（项目在 Ubuntu/CI 上以 gcc 为准）；macOS 无 gcc，用系统
     # 默认 Apple clang（C++20 协程 -std=c++20 原生支持，无需 -fcoroutines）。
     CC_ARG=""
     [ "$(uname -s)" = "Linux" ] && CC_ARG="-DCMAKE_C_COMPILER=gcc"
-    cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release $CC_ARG > /dev/null 2>&1
+    cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release $CC_ARG $STRICT_ARG > /dev/null 2>&1
   fi
 
   # 确定构建目标：flow_launcher、flow_node_host、flowmond 为核心目标；
@@ -426,7 +431,7 @@ if [ -f /usr/local/include/onnxruntime/onnxruntime_cxx_api.h ] || \
     echo "    ONNX Runtime detected — enabling HAVE_ONNXRUNTIME"
 fi
 ADAS_CFG_LOG=$(cmake -B "$BUILD_DIR/modules/adas_nodes" -S "$ROOT/modules/adas_nodes" \
-  -DFLOWENGINE_BUILD="$BUILD_DIR" $ONNX_FLAG 2>&1)
+  -DFLOWENGINE_BUILD="$BUILD_DIR" $ONNX_FLAG $STRICT_ARG 2>&1)
 ADAS_CFG_STATUS=$?
 if [ $ADAS_CFG_STATUS -ne 0 ]; then
   echo "$ADAS_CFG_LOG"

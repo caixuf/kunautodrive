@@ -175,12 +175,12 @@ function(kun_add_lanelet2)
         if(KUN_DEP_ALLOW_UNVERIFIED)
           message(WARNING
             "Lanelet2 consistency UNVERIFIED: main-build record "
-            "${_ll2_main_record} is not a valid schema=1 record with an "
+            "${_ll2_main_record} is not a valid schema=2 record with an "
             "enabled key, and KUN_ALLOW_UNVERIFIED_DEPS=ON.")
         else()
           message(FATAL_ERROR
             "Lanelet2 main-build record ${_ll2_main_record} is not a "
-            "valid schema=1 record with an enabled key (missing/invalid: ${_ll2_rec_MISSING}), so enabled/source "
+            "valid schema=2 record with an enabled key (missing/invalid: ${_ll2_rec_MISSING}), so enabled/source "
             "consistency cannot be verified. Re-run the main project "
             "configure to rewrite it, or pass "
             "-DKUN_ALLOW_UNVERIFIED_DEPS=ON for local plugin-only "
@@ -295,7 +295,8 @@ function(kun_add_lanelet2)
     kun_dep_read_record("${_ll2_main_record}" _ll2_rec2)
     if(_ll2_rec2_VALID)
       kun_dep_verify_against_record("Lanelet2" "${_ll2_main_record}"
-        "${_LL2_REAL}" "${_LL2_REV}" "${_LL2_DIRTY}" "${_LL2_CONTENT}")
+        "${_LL2_REAL}" "${_LL2_REV}" "${_LL2_DIRTY}" "${_LL2_CONTENT}"
+        "${KUN_LANELET2_PINNED_REV}")
     endif()
   endif()
   kun_dep_check_pin("Lanelet2" "${_LL2_REAL}" "${_LL2_REV}" "${_LL2_DIRTY}"

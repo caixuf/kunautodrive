@@ -38,10 +38,14 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
     FATAL 报 skew。
 17. strict+dirty：记录与实际一致但树 dirty，strict → FATAL。
 18. opt-out 遇 skew：记录可用且来源偏斜时 opt-out 不放行，仍 FATAL。
-20. 静态门禁：全部 workflow/build.sh/deploy.sh 不许出现未校验放行口
-    （新旧名都禁）；每个 workflow 里每条 cmake configure 命令块
-    （续行合并后判定）必须带 -DKUN_STRICT_DEPS=ON 且不许后置 =OFF
-    覆盖；build.sh 转发 strict，deploy.sh 发布路径默认 strict。
+20. 静态门禁：全部 workflow/build.sh/scripts/*.sh 不许出现未校验
+    放行口（新旧名都禁）；workflow 每条 cmake configure（续行合并、
+    行尾注释剥离、多命令拆分后逐条判定，含无空格 -S./-Bbuild 与
+    --preset 形态）必须带 -DKUN_STRICT_DEPS=ON 且不许假值覆盖
+    （=OFF/=0/=FALSE 等）；脚本每条 configure 必须带 strict 转发
+    （$STRICT_ARG/$strict_arg/cmake_args 追加），build.sh 主+插件两处
+    转发点都在，deploy.sh 发布路径默认 strict。扫描器本身用合成
+    绕过形态自测（行尾注释冒充、=0 覆盖、多命令第二条裸奔）。
 21. ignored 新增 .inl：R4 清单扩展名漏网形态（亲跑 rc=0），补清单后拦。
 22. ignored 新增 builders/gen.h：R4 排除正则 ^build[^/]*/ 过宽把源码
     目录整棵排除（亲跑 rc=0），收窄到 build//build-*/build_*/ 后拦。
@@ -50,6 +54,17 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
 25. 重复键记录：last-wins 不许，FATAL。
 26. enabled=2 记录：值域外不许把 mismatch 两分支都绕过，FATAL。
 27. opt-out 遇 content 变更：放行口只盖无记录，已证内容变更仍 FATAL。
+28. ignored 新增 build-foo/gen.h：R5 排除 build-*/ 整棵跳过源码目录
+    （亲跑 content 不变），R6 按 CMakeCache 判构建目录后拦。
+29. ignored 新增 .tpp/.inc/无扩展名头文件：R5 扩展名白名单漏网
+    （亲跑 content 不变），R6 全文件哈希后拦。
+30. 记录未知键：不许静默吞，FATAL。
+31. 记录垃圾行：kv 混排尾随垃圾，FATAL。
+32. 记录 origin 枚举外：FATAL。
+33. schema=1 旧记录：content 口径已变（清单→全文件），不许按新口径
+    硬比，FATAL 明示重配主构建。
+34. 正例：真实构建目录（含 CMakeCache.txt）内文件变化不触发
+    content 变更（对账通过、pinned 过期 WARNING 可见）。
 
 正例：
 10. writer 侧：主 configure 用的 kun_dep_write_record 写出的记录内容
@@ -112,11 +127,11 @@ def write_record(path: Path, source: str, rev: str = "unknown",
                  dirty: str = "unknown", pinned: str = "0" * 40,
                  enabled: str | None = None,
                  content: str = "0" * 64) -> None:
-    """手写 schema=1 记录（content 默认占位，仅用于对账在 content 之前
+    """手写 schema=2 记录（content 默认占位，仅用于对账在 content 之前
     就失败的用例；需要 content 真匹配的用例走 write_record_via_cmake）。"""
-    lines = ["schema=1", f"source={source}", f"rev={rev}",
+    lines = ["schema=2", f"source={source}", f"rev={rev}",
              f"dirty={dirty}", f"content={content}",
-             f"pinned={pinned}", "origin=gate", "strict=0"]
+             f"pinned={pinned}", "origin=auto-detect", "strict=0"]
     if enabled is not None:
         lines.append(f"enabled={enabled}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,7 +153,7 @@ def write_record_via_cmake(case: Path, root: Path, record: Path,
         f"include({root}/cmake/KunDepContract.cmake)\n"
         f'kun_dep_git_state("{source}" _rev _dirty _content)\n'
         f'kun_dep_write_record("{record}" "{source}" "${{_rev}}" '
-        f'"${{_dirty}}" "${{_content}}" "{"0" * 40}" "gate"{enabled_arg})\n')
+        f'"${{_dirty}}" "${{_content}}" "{"0" * 40}" "auto-detect"{enabled_arg})\n')
     proc = subprocess.run(
         [CMAKE, "-S", str(mini), "-B", str(mini) + "-build"],
         capture_output=True, text=True, timeout=120)
@@ -336,14 +351,14 @@ def main() -> int:
             f"include({root}/cmake/KunDepContract.cmake)\n"
             f"kun_dep_write_record(\"{record}\" \"/some/flowcoro\" "
             "\"abc123\" \"1\" \"cafe0123\" \"def456\" "
-            "\"gate-origin\" \"1\")\n")
+            "\"auto-detect\" \"1\")\n")
         proc = subprocess.run(
             [CMAKE, "-S", str(mini), "-B", str(case / "mini-build")],
             capture_output=True, text=True, timeout=120)
         content = record.read_text() if record.exists() else ""
-        expected = ["schema=1", "source=/some/flowcoro", "rev=abc123",
+        expected = ["schema=2", "source=/some/flowcoro", "rev=abc123",
                     "dirty=1", "content=cafe0123", "pinned=def456",
-                    "origin=gate-origin", "strict=0", "enabled=1"]
+                    "origin=auto-detect", "strict=0", "enabled=1"]
         ok = proc.returncode == 0 and all(e in content for e in expected)
         print(f"{'PASS' if ok else 'FAIL'} writer-record-content: "
               f"rc={proc.returncode}"
@@ -492,61 +507,139 @@ def main() -> int:
             "UNVERIFIED", "deprecated", "KUN_ALLOW_UNVERIFIED_DEPS"],
             absent=["consistency cannot be verified"]))
 
-        # 20. 静态门禁：全部 workflow + build.sh/deploy.sh 禁未校验
-        # 放行口（新旧名）；每条 cmake configure 命令块（反斜杠续行
-        # 合并、注释行剔除后判定）必须带 strict=ON 且无后置 =OFF
-        # 覆盖 —— R4 只扫 ci.yml 三种行首形态，windows-ipc.yml 的
-        # configure 就在门禁眼皮底下漏了 strict。
+        # 20. 静态门禁（见文件头判据 20）。扫描器先自测合成绕过形态，
+        # 再扫真实文件：workflow 要求 strict=ON 字面量，脚本要求每条
+        # configure 带 strict 转发 token。
+        def strip_comment(cmd: str) -> str:
+            in_s = in_d = False
+            for i, ch in enumerate(cmd):
+                if ch == "'" and not in_d:
+                    in_s = not in_s
+                elif ch == '"' and not in_s:
+                    in_d = not in_d
+                elif ch == "#" and not in_s and not in_d and \
+                        (i == 0 or cmd[i - 1] in " \t"):
+                    return cmd[:i]
+            return cmd
+
+        def split_commands(cmd: str) -> list[str]:
+            parts, buf, in_s, in_d, i = [], "", False, False, 0
+            while i < len(cmd):
+                ch = cmd[i]
+                if ch == "'" and not in_d:
+                    in_s = not in_s
+                elif ch == '"' and not in_s:
+                    in_d = not in_d
+                if not in_s and not in_d:
+                    two = cmd[i:i + 2]
+                    if two in ("&&", "||"):
+                        parts.append(buf); buf = ""; i += 2; continue
+                    if ch in ";|":
+                        parts.append(buf); buf = ""; i += 1; continue
+                buf += ch; i += 1
+            parts.append(buf)
+            return parts
+
+        def configure_segments(text: str) -> list[str]:
+            logical, buf = [], ""
+            for ln in text.splitlines():
+                s_ = ln.strip()
+                if s_.endswith("\\") and not s_.startswith("#"):
+                    buf += s_[:-1] + " "
+                    continue
+                logical.append(buf + s_)
+                buf = ""
+            if buf:
+                logical.append(buf)
+            segs = []
+            for cmd in logical:
+                for seg in split_commands(strip_comment(cmd)):
+                    seg = seg.strip()
+                    if not seg or seg.startswith(("echo ", "printf ")):
+                        continue
+                    m = re.search(r"\bcmake\b(.*)$", seg)
+                    if not m:
+                        continue
+                    args = m.group(1).strip()
+                    if re.match(r"(--build|--install|--version|--help|-E\b"
+                                r"|--open|-v\b)", args):
+                        continue
+                    if re.search(r"(^|\s)(-S|-B)(\s|=|\S)", args) \
+                            or "--preset" in args \
+                            or "cmake_args" in args \
+                            or re.match(r"(\.\.|\.|\$|/|\w)", args):
+                        segs.append(seg)
+            return segs
+
+        strict_on = re.compile(r"-DKUN_STRICT_DEPS=[\"']?ON\b")
+        strict_false = re.compile(
+            r"-DKUN_STRICT_DEPS=[\"']?(OFF|0|FALSE|NO|N|IGNORE|NOTFOUND)\b",
+            re.IGNORECASE)
+        forward_tok = re.compile(
+            r"\$\{?STRICT_ARG\b|\$\{?strict_arg\b"
+            r"|-DKUN_STRICT_DEPS=\$\{?KUN_STRICT_DEPS"
+            r"|-DKUN_STRICT_DEPS=[\"']?ON\b|cmake_args")
+
+        def scan_strict(text: str, label: str, workflow: bool) -> list[str]:
+            probs = []
+            if "KUN_ALLOW_UNVERIFIED" in text:
+                probs.append(f"{label} contains unverified opt-out")
+            for seg in configure_segments(text):
+                if strict_false.search(seg):
+                    probs.append(f"{label} configure strict false-value: "
+                                 f"{seg[:90]}")
+                if workflow:
+                    if not strict_on.search(seg):
+                        probs.append(f"{label} configure without strict: "
+                                     f"{seg[:90]}")
+                elif not forward_tok.search(seg):
+                    probs.append(f"{label} configure without strict "
+                                 f"forwarding: {seg[:90]}")
+            return probs
+
         problems = []
+        # 扫描器自测：R5 双席点名的假过形态必须被抓、正常形态不误报。
+        synth_bad = [
+            "cmake -S . -B build  # -DKUN_STRICT_DEPS=ON",
+            "cmake -S . -B build -DKUN_STRICT_DEPS=ON -DKUN_STRICT_DEPS=0",
+            "cmake -S. -Bbuild",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON && cmake -S . -B c",
+            "cmake --preset release",
+            'echo "-DKUN_STRICT_DEPS=ON" && cmake -S . -B build',
+        ]
+        for bad in synth_bad:
+            if not scan_strict(bad, "synth", workflow=True):
+                problems.append(f"scanner missed bypass form: {bad}")
+        synth_good = [
+            "cmake -S . -B build -DKUN_STRICT_DEPS=ON",
+            "cmake --build build -j4",
+            'echo "cmake -S . -B build"',
+        ]
+        for good in synth_good:
+            if scan_strict(good, "synth", workflow=True):
+                problems.append(f"scanner false-positive: {good}")
         wf_dir = ROOT / ".github/workflows"
         scan_files = sorted(wf_dir.glob("*.yml")) + \
             sorted(wf_dir.glob("*.yaml"))
         if not scan_files:
             problems.append("no workflow files found")
         for wf in scan_files:
-            text = wf.read_text()
-            if "KUN_ALLOW_UNVERIFIED" in text:
-                problems.append(f"{wf.name} contains unverified opt-out")
-            # 合并续行成逻辑行，剔除纯注释行（注释含 strict 不算数）。
-            logical = []
-            buf = ""
-            for ln in text.splitlines():
-                s = ln.strip()
-                if s.startswith("#"):
-                    continue
-                if s.endswith("\\"):
-                    buf += s[:-1] + " "
-                    continue
-                logical.append(buf + s)
-                buf = ""
-            if buf:
-                logical.append(buf)
-            for cmd in logical:
-                if not re.search(r"\bcmake\b", cmd):
-                    continue
-                if re.search(r"cmake\s+--(build|install|version)", cmd) \
-                        or re.search(r"cmake\s+-E\b", cmd):
-                    continue
-                if not (re.search(r"\s-S\s", cmd)
-                        or re.search(r"cmake\s+-B\s", cmd)):
-                    continue
-                if "-DKUN_STRICT_DEPS=ON" not in cmd:
-                    problems.append(
-                        f"{wf.name} configure without strict: {cmd[:90]}")
-                if "-DKUN_STRICT_DEPS=OFF" in cmd:
-                    problems.append(
-                        f"{wf.name} configure strict overridden OFF: "
-                        f"{cmd[:90]}")
-        for label, rel in (("build.sh", "build.sh"),
-                           ("deploy.sh", "scripts/deploy.sh")):
-            text = (ROOT / rel).read_text()
-            if "KUN_ALLOW_UNVERIFIED" in text:
-                problems.append(f"{label} contains unverified opt-out")
-            if "KUN_STRICT_DEPS" not in text:
-                problems.append(f"{label} does not forward KUN_STRICT_DEPS")
+            problems += scan_strict(wf.read_text(), wf.name, workflow=True)
+        script_files = [ROOT / "build.sh"] + sorted(
+            (ROOT / "scripts").glob("*.sh"))
+        for sf in script_files:
+            problems += scan_strict(sf.read_text(), sf.name, workflow=False)
+        build_text = (ROOT / "build.sh").read_text()
+        if not re.search(r"strict_arg=.*KUN_STRICT_DEPS", build_text) \
+                or not re.search(r"cmake_args\+=\(.*KUN_STRICT_DEPS",
+                                 build_text):
+            problems.append("build.sh strict forwarding points missing "
+                            "(main strict_arg + plugin cmake_args)")
         deploy_text = (ROOT / "scripts/deploy.sh").read_text()
         if "KUN_STRICT_DEPS:-ON" not in deploy_text:
             problems.append("deploy.sh strict is not default-ON")
+        if "tail -n 50" not in deploy_text:
+            problems.append("deploy.sh failure diagnostics missing")
         ok = not problems
         print(f"{'PASS' if ok else 'FAIL'} static-ci-strict-no-optout"
               + ("" if ok else f": {problems}"))
@@ -606,17 +699,17 @@ def main() -> int:
         results.append(check_fail("assume-unchanged-hidden-edit", rc, out, [
             "content changed since the main build"]))
 
-        # 24. schema=2 记录不许按 v1 硬解
+        # 24. schema=3 记录不许按 v2 硬解
         case, root = fresh_case(base, "c24")
         sibling = case / "flowcoro"
         make_fake_flowcoro(sibling)
         rec = case / "main-build/kun_flowcoro_source.txt"
         write_record(rec, str(sibling))
-        rec.write_text(rec.read_text().replace("schema=1", "schema=2", 1))
+        rec.write_text(rec.read_text().replace("schema=2", "schema=3", 1))
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
-        results.append(check_fail("record-schema2-rejected", rc, out, [
-            "not a valid schema=1 record", "SCHEMA=1"]))
+        results.append(check_fail("record-schema3-rejected", rc, out, [
+            "not a valid schema=2 record", "SCHEMA=2"]))
 
         # 25. 重复键记录（last-wins 不许）
         case, root = fresh_case(base, "c25")
@@ -629,7 +722,7 @@ def main() -> int:
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
         results.append(check_fail("record-duplicate-key-rejected", rc, out, [
-            "not a valid schema=1 record", "duplicate:SOURCE"]))
+            "not a valid schema=2 record", "duplicate:SOURCE"]))
 
         # 26. enabled=2 记录（值域外绕过 mismatch 两分支）
         case, root = fresh_case(base, "c26")
@@ -642,7 +735,7 @@ def main() -> int:
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
         results.append(check_fail("record-enabled2-rejected", rc, out, [
-            "not a valid schema=1 record", "ENABLED"]))
+            "not a valid schema=2 record", "ENABLED"]))
 
         # 27. opt-out 遇 content 变更仍 FATAL
         case, root = fresh_case(base, "c27")
@@ -658,6 +751,127 @@ def main() -> int:
         results.append(check_fail("opt-out-content-change-still-fatal",
                                   rc, out, [
             "content changed since the main build", "does not bypass"]))
+
+        # 28. ignored 新增 build-foo/gen.h（R5 排除 build-*/ 漏网形态）
+        case, root = fresh_case(base, "c28")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling, git_init=True)
+        (sibling / ".gitignore").write_text("build-foo/\n")
+        subprocess.run([GIT, "-C", str(sibling), "add", ".gitignore"],
+                       check=True)
+        subprocess.run([GIT, "-C", str(sibling), "-c", "user.name=gate",
+                        "-c", "user.email=gate@example.invalid",
+                        "commit", "-qm", "ignore build-foo"], check=True)
+        write_record_via_cmake(
+            case, root, case / "main-build/kun_flowcoro_source.txt", sibling)
+        (sibling / "build-foo").mkdir()
+        (sibling / "build-foo/gen.h").write_text("#define KUN_ABI_BREAK 1\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("ignored-build-foo-header-added", rc, out, [
+            "content changed since the main build"]))
+
+        # 29. ignored 新增 .tpp/.inc/无扩展名头文件（R5 白名单漏网形态）
+        case, root = fresh_case(base, "c29")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling, git_init=True)
+        (sibling / ".gitignore").write_text(
+            "*.tpp\n*.inc\ninclude/flowcoro/detail\n")
+        subprocess.run([GIT, "-C", str(sibling), "add", ".gitignore"],
+                       check=True)
+        subprocess.run([GIT, "-C", str(sibling), "-c", "user.name=gate",
+                        "-c", "user.email=gate@example.invalid",
+                        "commit", "-qm", "ignore tpp"], check=True)
+        write_record_via_cmake(
+            case, root, case / "main-build/kun_flowcoro_source.txt", sibling)
+        (sibling / "include/flowcoro/detail.tpp").write_text(
+            "#define KUN_ABI_BREAK 1\n")
+        (sibling / "include/flowcoro/detail.inc").write_text(
+            "#define KUN_ABI_BREAK 2\n")
+        (sibling / "include/flowcoro/detail").write_text(
+            "#pragma once\n#define KUN_ABI_BREAK 3\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("ignored-nonwhitelist-files-added", rc,
+                                  out, [
+            "content changed since the main build"]))
+
+        # 30. 记录未知键不许静默吞
+        case, root = fresh_case(base, "c30")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling)
+        rec = case / "main-build/kun_flowcoro_source.txt"
+        write_record(rec, str(sibling))
+        with rec.open("a") as fh:
+            fh.write("future_field=1\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("record-unknown-key-rejected", rc, out, [
+            "not a valid schema=2 record", "unknown:FUTURE_FIELD"]))
+
+        # 31. 记录尾随垃圾行
+        case, root = fresh_case(base, "c31")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling)
+        rec = case / "main-build/kun_flowcoro_source.txt"
+        write_record(rec, str(sibling))
+        with rec.open("a") as fh:
+            fh.write("trailing garbage\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("record-garbage-line-rejected", rc, out, [
+            "not a valid schema=2 record", "garbage-line"]))
+
+        # 32. 记录 origin 枚举外
+        case, root = fresh_case(base, "c32")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling)
+        rec = case / "main-build/kun_flowcoro_source.txt"
+        write_record(rec, str(sibling))
+        rec.write_text(rec.read_text().replace(
+            "origin=auto-detect", "origin=somewhere", 1))
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("record-origin-enum-rejected", rc, out, [
+            "not a valid schema=2 record", "ORIGIN"]))
+
+        # 33. schema=1 旧记录（content 口径已变）不许硬比
+        case, root = fresh_case(base, "c33")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling)
+        rec = case / "main-build/kun_flowcoro_source.txt"
+        write_record(rec, str(sibling))
+        rec.write_text(rec.read_text().replace("schema=2", "schema=1", 1))
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_fail("record-schema1-rejected", rc, out, [
+            "not a valid schema=2 record", "SCHEMA=2"]))
+
+        # 34. 正例：真实构建目录（含 CMakeCache.txt）内文件变化不触发
+        # content 变更；记录 pinned 过期 WARNING 可见（writer 占位 pin）。
+        case, root = fresh_case(base, "c34")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling, git_init=True)
+        (sibling / ".gitignore").write_text("build-verify/\n")
+        subprocess.run([GIT, "-C", str(sibling), "add", ".gitignore"],
+                       check=True)
+        subprocess.run([GIT, "-C", str(sibling), "-c", "user.name=gate",
+                        "-c", "user.email=gate@example.invalid",
+                        "commit", "-qm", "ignore build dir"], check=True)
+        write_record_via_cmake(
+            case, root, case / "main-build/kun_flowcoro_source.txt", sibling)
+        write_record(case / "main-build/kun_lanelet2_source.txt",
+                     "", enabled="0", content="none")
+        (sibling / "build-verify").mkdir()
+        (sibling / "build-verify/CMakeCache.txt").write_text("# cache\n")
+        (sibling / "build-verify/gen.h").write_text(
+            "#define GENERATED 1\n")
+        rc, out = run_configure(
+            root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+        results.append(check_contains(
+            "real-build-dir-excluded", rc, out, [
+                "source verified", "record was written under"],
+            absent=["content changed since the main build"]))
 
     print(f"build-deps negative gate: {sum(results)}/{len(results)} passed")
     return 0 if all(results) else 1

@@ -1,10 +1,10 @@
-# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2/R3/R4）
+# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2–R6）
 #
 # 主工程与插件子项目（modules/adas_nodes）是两次独立 configure，依赖来源
 # 必须在两次之间可对账，否则「主编 A 版 flowcoro、插件编 B 版」这类 ABI
 # 偏斜只能靠人肉看日志。契约三件套：
 #   1. 记录文件：主 configure 把实际选用的依赖来源落盘到
-#      <主构建目录>/kun_<dep>_source.txt（schema=1 的 key=value：
+#      <主构建目录>/kun_<dep>_source.txt（schema=2 的 key=value：
 #      source/rev/dirty/content/pinned/origin/strict，Lanelet2 另有
 #      enabled），原子写（临时文件 + rename），读侧校验 schema 与必需键。
 #      记录绑内容不只绑路径：content 是工作树内容哈希（见
@@ -14,7 +14,10 @@
 #      「未用锁定版」；KUN_STRICT_DEPS=ON（CI/发布）时升 FATAL。CI 的
 #      主/插件 configure 一律传 strict（ci.yml），build.sh 经环境变量
 #      KUN_STRICT_DEPS 转发；windows-ipc.yml 同样传 strict，
-#      scripts/deploy.sh 发布路径默认 strict（env 可显式覆盖）。
+#      scripts/deploy.sh 发布路径默认 strict（env 可显式覆盖），
+#      demo/ci_sanitizers/longevity/perf/launcher_smoke 等脚本经
+#      KUN_STRICT_DEPS 环境变量转发（本地默认不 strict，CI 里设了
+#      环境变量即两边同口径，不靠 CMakeCache 残留）。
 #   3. 记录缺失 fail-closed：插件找不到主构建记录（老主构建未重新
 #      configure，或 FLOWENGINE_BUILD 指错目录）→ FATAL，不许 WARNING
 #      放行装作校验过。确需跳过（如只编插件做本地联调）显式传
@@ -132,23 +135,28 @@ endfunction()
 # content = 工作树内容哈希，绑定「实际编译输入」而不只是 rev/dirty 布尔：
 #   - git diff HEAD 全文（已跟踪文件相对 HEAD 的改动）；
 #   - 未跟踪文件清单 + 逐文件 SHA256；
-#   - 编译输入清单哈希：树内全部 *.h/*.hpp/*.hh/*.hxx/*.inl/*.tcc/
-#     *.ipp/*.c/*.cpp/*.cc/*.cxx/*.cu/*.cuh/*.def/*.cmake/*.cmake.in
-#     与 CMakeLists.txt 的相对路径 + 逐文件 SHA256（直读文件字节，不经
-#     git）。这一层盖住 git 看不见的改动：ignored 的新增头文件、
-#     assume-unchanged/skip-worktree 隐藏的头文件改动、非 git 树的内容
-#     变化，两次 configure 之间发生都会让 content 对不上。
-# 防到什么程度明说：两次 configure 之间的编译输入变化全盖；但主
+#   - 全文件清单哈希：树内全部文件（不限扩展名）的相对路径 + 逐文件
+#     SHA256，直读文件字节不经 git。这一层盖住 git 看不见的改动：
+#     ignored 的新增文件、assume-unchanged/skip-worktree 隐藏的改动、
+#     非 git 树的内容变化，两次 configure 之间发生都会让 content
+#     对不上。R5 前是编译输入扩展名白名单，.tpp/.inc/无扩展名头文件/
+#     build-foo/ 下源码逐项漏网（双席亲跑实锤），枚举口径是打地鼠，
+#     R6 改全文件：正确性边界不再依赖扩展名清单，升 pin 不用同步清单。
+#     代价是 configure 期多哈希一遍依赖树（含测试数据等非编译文件），
+#     依赖树量级下可接受；非编译文件变化也会让 content 变、要求重配
+#     主构建——宁可误拦一次重配，不漏放 ABI 漂移。
+# 防到什么程度明说：两次 configure 之间的文件变化全盖；但主
 # configure 之前就已用 assume-unchanged 改好、且 rev==pinned 的树，
 # dirty 已被隐藏标志查出（strict 拦、非 strict 记录 dirty=1 明示），
 # content 本身没有「pinned 树的期望哈希」可比（换行符/检出差异使跨机
-# 期望值不可靠），不宣称能验「内容等于 pinned 原版」。非编译输入的
-# 已跟踪文件被 skip-worktree 隐藏改动不在 content 面内（不影响编译）。
-# 顶层真实构建目录 build/、build-*/、build_*/ 与 .git/ 不入清单
-# （构建产物不是源码输入，同级检出里跑过构建不该让每次 reconfigure
-# 都报内容变更）；builders/、buildsystem/ 这类源码目录照常入清单 ——
-# R4 的 ^build[^/]*/ 过宽，整棵源码目录被排除是亲跑实锤的漏网形态。
-# 清单口径与升 pin 时同步核对：上游新增其它编译输入扩展名须补这里。
+# 期望值不可靠），不宣称能验「内容等于 pinned 原版」。
+# 排除面只有两类：.git（目录或 gitdir 文件）与真实构建目录——含
+# CMakeCache.txt 的子目录整棵排除（构建产物不是源码输入，同级检出里
+# 跑过构建不该让每次 reconfigure 都报内容变更）。按 cache 判定不按
+# 名字形态：build-foo/ 是源码目录就入清单（R5 亲跑漏网形态），
+# 叫什么名字但含 CMakeCache.txt 就是构建目录。根目录自身的
+# CMakeCache.txt（in-source 构建）不触发整树排除，只排除该文件本身
+# 与 CMakeFiles/，其余文件照常入清单。
 function(kun_dep_git_state dir out_rev out_dirty out_content)
   set(_rev "unknown")
   set(_dirty "unknown")
@@ -204,17 +212,33 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
       endif()
     endif()
   endif()
-  # 编译输入清单：直读字节，git 的 ignore/隐藏标志都绕不过去。
-  file(GLOB_RECURSE _inputs LIST_DIRECTORIES false RELATIVE "${dir}"
-    "${dir}/*.h" "${dir}/*.hpp" "${dir}/*.hh" "${dir}/*.hxx"
-    "${dir}/*.inl" "${dir}/*.tcc" "${dir}/*.ipp" "${dir}/*.c"
-    "${dir}/*.cpp" "${dir}/*.cc" "${dir}/*.cxx" "${dir}/*.cu"
-    "${dir}/*.cuh" "${dir}/*.def" "${dir}/*.cmake" "${dir}/*.cmake.in"
-    "${dir}/CMakeLists.txt")
+  # 全文件清单：直读字节，git 的 ignore/隐藏标志都绕不过去，
+  # 扩展名也不再是正确性边界（.tpp/.inc/无扩展名一并盖住）。
+  file(GLOB_RECURSE _all_files LIST_DIRECTORIES false RELATIVE "${dir}"
+    "${dir}/*")
+  # 真实构建目录 = 含 CMakeCache.txt 的子目录（根目录除外，见上）。
+  set(_build_dirs "")
+  foreach(_rel IN LISTS _all_files)
+    if(_rel MATCHES "^(.+)/CMakeCache\\.txt$")
+      list(APPEND _build_dirs "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
   set(_kept "")
-  foreach(_rel IN LISTS _inputs)
-    if(_rel MATCHES "^\\.git/" OR _rel MATCHES "^build/"
-       OR _rel MATCHES "^build-[^/]*/" OR _rel MATCHES "^build_[^/]*/")
+  foreach(_rel IN LISTS _all_files)
+    if(_rel STREQUAL ".git" OR _rel MATCHES "^\\.git/"
+       OR _rel STREQUAL "CMakeCache.txt"
+       OR _rel MATCHES "^CMakeFiles/")
+      continue()
+    endif()
+    set(_in_build_dir FALSE)
+    foreach(_bd IN LISTS _build_dirs)
+      string(FIND "${_rel}" "${_bd}/" _pos)
+      if(_pos EQUAL 0)
+        set(_in_build_dir TRUE)
+        break()
+      endif()
+    endforeach()
+    if(_in_build_dir)
       continue()
     endif()
     list(APPEND _kept "${_rel}")
@@ -222,8 +246,12 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
   list(SORT _kept)
   list(REMOVE_DUPLICATES _kept)
   foreach(_rel IN LISTS _kept)
-    file(SHA256 "${dir}/${_rel}" _h)
-    string(APPEND _manifest "input:${_rel}:${_h}\n")
+    if(EXISTS "${dir}/${_rel}" AND NOT IS_DIRECTORY "${dir}/${_rel}")
+      file(SHA256 "${dir}/${_rel}" _h)
+    else()
+      set(_h "missing")
+    endif()
+    string(APPEND _manifest "file:${_rel}:${_h}\n")
   endforeach()
   string(SHA256 _content "rev=${_rev}\n${_manifest}")
   set(${out_rev} "${_rev}" PARENT_SCOPE)
@@ -243,7 +271,7 @@ function(kun_dep_write_record path source rev dirty content pinned origin)
     set(_strict "0")
   endif()
   set(_record_content
-    "schema=1\nsource=${source}\nrev=${rev}\ndirty=${dirty}\ncontent=${content}\npinned=${pinned}\norigin=${origin}\nstrict=${_strict}\n")
+    "schema=2\nsource=${source}\nrev=${rev}\ndirty=${dirty}\ncontent=${content}\npinned=${pinned}\norigin=${origin}\nstrict=${_strict}\n")
   if(ARGC GREATER 7)
     string(APPEND _record_content "enabled=${ARGV7}\n")
   endif()
@@ -258,14 +286,16 @@ endfunction()
 # kun_dep_read_record(<path> <prefix>)
 # 解析 key=value 记录到 <prefix>_SCHEMA/_SOURCE/_REV/_DIRTY/_CONTENT/
 # _PINNED/_ORIGIN/_STRICT/_ENABLED（缺键为空串）。_VALID=1 仅当
-# schema=1、必需键齐全且值合法：重复键、必需键空值、enabled∉{0,1}、
+# schema=2、必需键齐全且值合法：重复键、未知键、非 key=value 垃圾行、
+# 必需键空值、origin 不在已知枚举、enabled∉{0,1}、
 # dirty∉{0,1,unknown}、strict∉{0,1}、rev 非 40 位 hex/unknown、
 # pinned 非 40 位 hex、content 非 64 位 hex（enabled=0 的禁用记录
 # content=none、source 可空，其余 source 必须非空）一律 _VALID=0，
 # _MISSING 列缺失/非法项。只查键存在不查值会让 enabled=2 这类记录
 # 把 mismatch 检查两分支都绕过去（R4 可靠性席实锤形态）。
-# R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；R3 记录（无
-# schema/content）同样 _VALID=0 —— 调用方按「记录不可用」处理，
+# R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；schema<2 的旧记录
+# （R3 无 schema/content、R5 content 是扩展名清单哈希与 R6 全文件
+# 哈希不可比）同样 _VALID=0 —— 调用方按「记录不可用」处理，
 # 不许把旧记录当校验通过，重跑主 configure 即升级。
 function(kun_dep_read_record path prefix)
   foreach(_k SCHEMA SOURCE REV DIRTY CONTENT PINNED ORIGIN STRICT ENABLED)
@@ -279,16 +309,31 @@ function(kun_dep_read_record path prefix)
   set(_saw_kv FALSE)
   set(_seen "")
   set(_bad "")
+  set(_known_keys SCHEMA SOURCE REV DIRTY CONTENT PINNED ORIGIN STRICT
+      ENABLED)
   foreach(_line IN LISTS _lines)
-    if(_line MATCHES "^([a-z]+)=(.*)$")
+    if(_line STREQUAL "")
+      continue()
+    endif()
+    if(_line MATCHES "^([a-z_]+)=(.*)$")
       set(_saw_kv TRUE)
       string(TOUPPER "${CMAKE_MATCH_1}" _key)
+      if(NOT _key IN_LIST _known_keys)
+        # 未知键不许静默吞：未来 schema 加字段时旧代码必须显形失败，
+        # 不能把没看懂的记录当校验通过（R5 双席 M4/G2）。
+        list(APPEND _bad "unknown:${_key}")
+        continue()
+      endif()
       if(_key IN_LIST _seen)
         list(APPEND _bad "duplicate:${_key}")
       endif()
       list(APPEND _seen "${_key}")
       set(_v_${_key} "${CMAKE_MATCH_2}")
       set(${prefix}_${_key} "${CMAKE_MATCH_2}" PARENT_SCOPE)
+    else()
+      # 非 key=value 行（尾随垃圾、大写键 SCHEMA=2 等）：与 kv 混排
+      # 时记非法；整文件无 kv 时走下面的 legacy 判定。
+      list(APPEND _bad "garbage-line")
     endif()
   endforeach()
   if(NOT _saw_kv)
@@ -302,8 +347,13 @@ function(kun_dep_read_record path prefix)
     endif()
   endforeach()
   # 值校验（键在场才查，缺键已在上面记账）。
-  if("SCHEMA" IN_LIST _seen AND NOT _v_SCHEMA STREQUAL "1")
-    list(APPEND _missing "SCHEMA=1(got '${_v_SCHEMA}')")
+  if("SCHEMA" IN_LIST _seen AND NOT _v_SCHEMA STREQUAL "2")
+    list(APPEND _missing "SCHEMA=2(got '${_v_SCHEMA}')")
+  endif()
+  if("ORIGIN" IN_LIST _seen AND _v_ORIGIN
+     AND NOT _v_ORIGIN MATCHES
+       "^(explicit KUN_FLOWCORO_SOURCE_DIR|explicit FLOWCORO_INCLUDE_DIR|auto-detect|FetchContent pinned rev|disabled|resolved)$")
+    list(APPEND _missing "ORIGIN known-enum(got '${_v_ORIGIN}')")
   endif()
   foreach(_req REV DIRTY CONTENT PINNED ORIGIN STRICT)
     if(_req IN_LIST _seen AND _v_${_req} STREQUAL "")
@@ -395,7 +445,10 @@ function(kun_dep_check_pin name source rev dirty pinned managed_deps_dir)
 endfunction()
 
 # kun_dep_verify_against_record(<name> <record_path> <source> <rev>
-#                               <dirty> <content>)
+#                               <dirty> <content> [expected_pinned])
+# expected_pinned 给定时与记录 pinned 对账：pin 升版后旧记录（主构建
+# 在旧 pin 下 configure）WARNING 明示须重配主构建，不许插件无从知道
+# 主构建的 pin 口径已经过期。
 # 插件侧对账：记录缺失/旧格式/schema 不符/必需键缺失 → FATAL
 # （KUN_ALLOW_UNVERIFIED_DEPS=ON 时 WARNING 明示未校验并放行）；
 # source 不一致 → FATAL 报 skew；同路径 rev/dirty/content 与记录不一致
@@ -429,7 +482,7 @@ function(kun_dep_verify_against_record name record_path source rev dirty content
       set(_why "is in the legacy path-only format (no rev/dirty/content binding)")
     else()
       string(REPLACE ";" ", " _missing_str "${_rec_MISSING}")
-      set(_why "is not a valid schema=1 record (missing/invalid: ${_missing_str})")
+      set(_why "is not a valid schema=2 record (missing/invalid: ${_missing_str})")
     endif()
     if(KUN_DEP_ALLOW_UNVERIFIED)
       message(WARNING
@@ -455,6 +508,13 @@ function(kun_dep_verify_against_record name record_path source rev dirty content
       "configure at the main build's source, or reconfigure the main build "
       "with the ${name} you want both sides to use. "
       "(KUN_ALLOW_UNVERIFIED_DEPS does not bypass a proven skew.)")
+  endif()
+  if(ARGC GREATER 6 AND ARGV6 AND NOT _rec_PINNED STREQUAL ARGV6)
+    message(WARNING
+      "${name} main-build record was written under pinned=${_rec_PINNED} "
+      "but the current contract pin is ${ARGV6} (record ${record_path}). "
+      "The main build was configured before the pin changed — re-configure "
+      "the main project so its record carries the current pin.")
   endif()
   # strict 未传播警告放在 unknown 早返回之前：rev 不可知时更不能把
   # 「主 strict、插件没 strict」这条一起吞掉。

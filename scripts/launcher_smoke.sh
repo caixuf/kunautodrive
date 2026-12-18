@@ -26,8 +26,10 @@ fi
 # ── 2. 确保节点插件已构建（独立 cmake 子项目） ────────────────
 if [ ! -f "$BUILD_DIR/lib/libflowsim_node.so" ]; then
     echo "INFO: node plugins missing — building modules/adas_nodes ..."
+    STRICT_ARG=""
+    [ -n "${KUN_STRICT_DEPS:-}" ] && STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
     cmake -B "$BUILD_DIR/modules/adas_nodes" -S "$ROOT/modules/adas_nodes" \
-          -DFLOWENGINE_BUILD="$BUILD_DIR" >/dev/null 2>&1 \
+          -DFLOWENGINE_BUILD="$BUILD_DIR" $STRICT_ARG >/dev/null 2>&1 \
         && cmake --build "$BUILD_DIR/modules/adas_nodes" -j"$(nproc)" >/dev/null 2>&1
     if [ ! -f "$BUILD_DIR/lib/libflowsim_node.so" ]; then
         echo "FAIL: could not build node plugins"

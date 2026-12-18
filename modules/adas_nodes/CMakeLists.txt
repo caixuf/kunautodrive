@@ -168,7 +168,7 @@ kun_dep_git_state("${_FLOWCORO_SELECTED_REAL}" _FLOWCORO_REV _FLOWCORO_DIRTY _FL
 kun_dep_verify_against_record("flowcoro"
     "${FLOWENGINE_BUILD}/kun_flowcoro_source.txt"
     "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}" "${_FLOWCORO_DIRTY}"
-    "${_FLOWCORO_CONTENT}")
+    "${_FLOWCORO_CONTENT}" "${KUN_FLOWCORO_PINNED_REV}")
 kun_dep_check_pin("flowcoro" "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}"
     "${_FLOWCORO_DIRTY}" "${KUN_FLOWCORO_PINNED_REV}" "${FLOWENGINE_BUILD}/_deps")
 message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} [${_FLOWCORO_ORIGIN}] rev=${_FLOWCORO_REV} dirty=${_FLOWCORO_DIRTY} pinned=${KUN_FLOWCORO_PINNED_REV}")
