@@ -227,6 +227,7 @@ static void refresh_all_heartbeats(int64_t now_ms, const char* except_name) {
     DegradeNodeHealth nodes[DEGRADE_MAX_NODES];
     const int n = degrade_supervisor_node_health(nodes, DEGRADE_MAX_NODES, now_ms);
     for (int i = 0; i < n; i++) {
+        if (!nodes[i].seen) continue;  /* 期望缺席条目不许被 helper 刷活 */
         if (except_name && strcmp(nodes[i].name, except_name) == 0) continue;
         degrade_supervisor_record_heartbeat(nodes[i].name, now_ms);
     }
@@ -633,16 +634,18 @@ static void test_sparse_gate_relative_to_declared_period(void) {
     refresh_all_heartbeats(74000, NULL);
     degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 74000);
     degrade_supervisor_tick(74000);
-    for (int64_t t = 75000; t <= 77000; t += 1000) {
+    for (int64_t t = 75000; t <= 76000; t += 1000) {
         refresh_all_heartbeats(t, NULL);
         degrade_supervisor_tick(t);
     }
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
           "1Hz ticks inside the healthy window do not recover early");
-    refresh_all_heartbeats(78000, NULL);
-    degrade_supervisor_tick(78000);
+    /* R6：跨度达到名义窗即恢复（>=），1Hz 四次观测
+     * 74000/75000/76000/77000 满 3s 窗恢复，有效窗=名义窗。 */
+    refresh_all_heartbeats(77000, NULL);
+    degrade_supervisor_tick(77000);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
-          "1Hz tick auto-recovers after a sustained healthy window");
+          "1Hz tick auto-recovers at exactly the nominal healthy window");
 
     /* 声明不废稀疏防护：1Hz 声明下停摆 10s 仍重置健康窗。 */
     degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 78000);
@@ -691,6 +694,140 @@ static void test_low_frequency_observation_density(void) {
     CHECK(degrade_supervisor_declare_tick_period_ms(0) ==
               DEGRADE_TICK_MAX_GAP_MS,
           "clear 0.2Hz declaration");
+}
+
+
+/* R6 回归：观测分布 / 声明身份 / 期望节点注册表。
+ * 两席 8.9/8.9 一般级：计数观测可簇集、声明清除无身份、
+ * 期望节点缺席不可见。时间轴接 115000 之后、真实墙钟用例之前。 */
+static void test_observation_distribution_and_declaration_identity(void) {
+    /* 簇集攒数不算分布：窗首 4 tick 簇在 3ms 内只计数 1 次，
+     * 窗尾单个端点补不满，分布观测攒够才恢复。 */
+    CHECK(degrade_supervisor_declare_tick_period_ms(5000) == 6000,
+          "cluster test declares 0.2Hz period for a wide sparse gate");
+    refresh_all_heartbeats(120000, NULL);
+    degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 120000);
+    degrade_supervisor_tick(120000);
+    degrade_supervisor_tick(120001);
+    degrade_supervisor_tick(120002);
+    degrade_supervisor_tick(120003);
+    refresh_all_heartbeats(123500, NULL);
+    degrade_supervisor_tick(123500);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "clustered observations plus one endpoint do not recover");
+    refresh_all_heartbeats(124000, NULL);
+    degrade_supervisor_tick(124000);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "3 distributed observations still below the density floor");
+    refresh_all_heartbeats(124500, NULL);
+    degrade_supervisor_tick(124500);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "distributed observations recover once density is met");
+    CHECK(degrade_supervisor_declare_tick_period_ms(0) ==
+              DEGRADE_TICK_MAX_GAP_MS,
+          "clear cluster-test declaration");
+
+    /* 声明身份：token 所有者清不掉被无身份清除、被拒者无 token。 */
+    int64_t gate = 0;
+    uint64_t token_a =
+        degrade_supervisor_claim_tick_period_ms(1000, &gate);
+    CHECK(token_a != 0 && gate == 2000, "owner claim succeeds");
+    CHECK(degrade_supervisor_declare_tick_period_ms(0) == -1,
+          "identity-less clear cannot release a token-owned declaration");
+    CHECK(degrade_supervisor_declared_tick_period_ms() == 1000,
+          "token-owned declaration survives identity-less clear");
+    CHECK(!degrade_supervisor_release_tick_period_ms(999999),
+          "unknown token cannot release the declaration");
+    CHECK(degrade_supervisor_claim_tick_period_ms(5000, NULL) == 0,
+          "conflicting claim is rejected without a token");
+    uint64_t token_b =
+        degrade_supervisor_claim_tick_period_ms(1000, NULL);
+    CHECK(token_b != 0 && token_b != token_a,
+          "same-value second claim gets its own token");
+    CHECK(degrade_supervisor_release_tick_period_ms(token_a),
+          "owner releases its own share");
+    CHECK(degrade_supervisor_declared_tick_period_ms() == 1000,
+          "declaration survives while another owner holds it");
+    CHECK(degrade_supervisor_release_tick_period_ms(token_b),
+          "last owner release succeeds");
+    CHECK(degrade_supervisor_declared_tick_period_ms() == 0,
+          "declaration cleared after last owner releases");
+    CHECK(!degrade_supervisor_release_tick_period_ms(token_b),
+          "double release is refused");
+
+    /* 旧式声明与 token claim 互操作：旧式清只清自己那份。 */
+    CHECK(degrade_supervisor_declare_tick_period_ms(1000) == 2000,
+          "legacy declare still works");
+    uint64_t token_c =
+        degrade_supervisor_claim_tick_period_ms(1000, NULL);
+    CHECK(token_c != 0, "token claim joins legacy declaration");
+    CHECK(degrade_supervisor_declare_tick_period_ms(0) == 2000,
+          "legacy clear releases only the legacy share");
+    CHECK(degrade_supervisor_declared_tick_period_ms() == 1000,
+          "token share keeps the declaration alive");
+    CHECK(degrade_supervisor_release_tick_period_ms(token_c),
+          "token release after legacy clear succeeds");
+    CHECK(degrade_supervisor_declared_tick_period_ms() == 0,
+          "declaration fully cleared");
+}
+
+static void test_expected_node_registry(void) {
+    /* 期望缺席可见判死：ghost 从未上报，宽限内不降级，宽限后
+     * 同阈值超时确认 L1；重登记不续宽限。 */
+    CHECK(!degrade_supervisor_expect_node("", 130000),
+          "empty expected name rejected");
+    CHECK(!degrade_supervisor_expect_node(
+              "this_name_is_far_too_long_for_the_table", 130000),
+          "overlong expected name rejected");
+    refresh_all_heartbeats(130000, NULL);
+    CHECK(degrade_supervisor_expect_node("ghost_node", 130000),
+          "expected node registers");
+    CHECK(degrade_supervisor_expect_node("ghost_node", 134000),
+          "re-expect is idempotent");
+    refresh_all_heartbeats(134000, NULL);
+    degrade_supervisor_tick(134000);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "expected absence inside startup grace does not degrade");
+    refresh_all_heartbeats(135700, NULL);
+    degrade_supervisor_tick(135700);  /* 宽限后缺席 700ms 进确认窗 */
+    refresh_all_heartbeats(135900, NULL);
+    degrade_supervisor_tick(135900);  /* 确认满 150ms */
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "never-started expected node degrades after grace+confirm");
+    CHECK(degrade_global_state()->degrade_reason ==
+              DEGRADE_REASON_NODE_TO,
+          "expected absence reports node_timeout");
+    /* 停稳门禁：期望缺席不新鲜，collision 也不许靠停稳清。 */
+    degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_COLLISION, 135900);
+    refresh_all_heartbeats(135900, NULL);
+    CHECK(!degrade_recover_stalled(135900),
+          "stalled recovery refuses while an expected node is absent");
+    CHECK(degrade_recover_reason(DEGRADE_REASON_COLLISION, 135900),
+          "collision owner recovery still works");
+    /* ghost 上报后健康窗自动恢复心跳类 L1。 */
+    degrade_supervisor_record_heartbeat("ghost_node", 136000);
+    tick_healthy_dense(136000, 139500);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "expected node arrival plus healthy window recovers");
+
+    /* 期望缺席失联 L2 + 撤销登记后可恢复。 */
+    CHECK(degrade_supervisor_expect_node("ghost2_node", 140000),
+          "second expected node registers");
+    refresh_all_heartbeats(147100, NULL);
+    degrade_supervisor_tick(147100);  /* 宽限后缺席 2100ms > 失联阈值 */
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L2,
+          "long-absent expected node is lost (L2)");
+    CHECK(!degrade_recover_stalled(147100),
+          "stalled recovery refuses while expected node is lost");
+    CHECK(degrade_supervisor_unexpect_node("ghost2_node"),
+          "unexpect removes the absent entry");
+    CHECK(!degrade_supervisor_unexpect_node("ghost2_node"),
+          "double unexpect is refused");
+    tick_healthy_dense(147100, 150500);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "healthy window recovers after unexpect");
+    CHECK(degrade_supervisor_unexpect_node("ghost_node"),
+          "unexpect of a seen node keeps its heartbeat record");
 }
 
 static void test_timebase_ratchet_capped_by_wall_clock(void) {
@@ -814,6 +951,8 @@ int main(int argc, char** argv) {
     test_stalled_recovery_refuses_stale_table();
     test_sparse_gate_relative_to_declared_period();
     test_low_frequency_observation_density();
+    test_observation_distribution_and_declaration_identity();
+    test_expected_node_registry();
     test_timebase_ratchet_capped_by_wall_clock();  /* 参考进真实墙钟 */
     test_absurd_heartbeat_clamp_does_not_wedge();
 

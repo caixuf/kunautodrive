@@ -135,8 +135,11 @@ LocDwellAction loc_degrade_dwell_assess(LocDegradeDwell* dwell,
     if (dwell->last_assess_us != 0 && now_us < dwell->last_assess_us) {
         if (dwell->disagree_since_us != 0)
             dwell->disagree_since_us = now_us;
-        if (dwell->healthy_since_us != 0)
+        if (dwell->healthy_since_us != 0) {
             dwell->healthy_since_us = now_us;
+            dwell->healthy_observations = 1;
+            dwell->healthy_last_obs_us = now_us;
+        }
         dwell->last_assess_us = now_us;
         return LOC_DWELL_NONE;
     }
@@ -148,10 +151,12 @@ LocDwellAction loc_degrade_dwell_assess(LocDegradeDwell* dwell,
         now_us - dwell->last_assess_us >
             (uint64_t)(LOC_SOURCE_STALE_MS * 1000.0)) {
         dwell->healthy_since_us = 0;
+        dwell->healthy_observations = 0;
     }
     dwell->last_assess_us = now_us;
     if (critical && !indoor_slam_healthy) {
         dwell->healthy_since_us = 0;
+        dwell->healthy_observations = 0;
         if (dwell->disagree_since_us == 0)
             dwell->disagree_since_us = now_us;
         const double disagree_s =
@@ -160,15 +165,28 @@ LocDwellAction loc_degrade_dwell_assess(LocDegradeDwell* dwell,
                    ? LOC_DWELL_ESCALATE
                    : LOC_DWELL_NONE;
     }
-    if (dwell->healthy_since_us == 0)
+    if (dwell->healthy_since_us == 0) {
         dwell->healthy_since_us = now_us;
+        dwell->healthy_observations = 1;
+        dwell->healthy_last_obs_us = now_us;
+    } else if (now_us - dwell->healthy_last_obs_us >=
+               LOC_HEALTHY_MIN_OBS_INTERVAL_US) {
+        /* 计数观测须分布：簇集/同刻重复评估不计数（R6）。 */
+        dwell->healthy_observations++;
+        dwell->healthy_last_obs_us = now_us;
+    }
     const double healthy_s =
         (double)(now_us - dwell->healthy_since_us) / 1e6;
+    const bool healthy_dense =
+        dwell->healthy_observations >= LOC_HEALTHY_MIN_OBSERVATIONS;
     /* 健康闪烁不清不一致计时：单帧非 critical 就清零会让 95% 占空
      * 比 critical（900ms critical + 50ms 健康循环）永不升级，与
-     * "越卡越不降级"同族。健康持续够久才证明 critical 真消失。 */
-    if (healthy_s >= LOC_DISAGREE_CLEAR_HEALTHY_S)
+     * "越卡越不降级"同族。端点两健康观测同理不清（R6 可靠性席
+     * G1：中间未观测期可全是 critical）——持续时长与观测密度
+     * 双达标才证明 critical 真消失。 */
+    if (healthy_s >= LOC_DISAGREE_CLEAR_HEALTHY_S && healthy_dense)
         dwell->disagree_since_us = 0;
-    return healthy_s >= LOC_RECOVERY_DWELL_S ? LOC_DWELL_RECOVER
-                                             : LOC_DWELL_NONE;
+    return (healthy_s >= LOC_RECOVERY_DWELL_S && healthy_dense)
+               ? LOC_DWELL_RECOVER
+               : LOC_DWELL_NONE;
 }

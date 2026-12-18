@@ -72,6 +72,8 @@ typedef struct {
     int64_t last_heartbeat_ms;  /* 上次心跳 (monotonic 墙钟 ms) */
     int64_t timeout_since_ms;
     bool    seen;               /* 是否收到过心跳（与 last==0 区分：t=0 也是合法心跳） */
+    bool    expected;           /* 期望节点注册表（R6）：应上报而未上报也可见 */
+    int64_t expected_since_ms;  /* 期望登记时刻（启动宽限自此计） */
 } DegradeNodeEntry;
 
 static struct {
@@ -136,8 +138,14 @@ static bool    g_timebase_seen;
 static int64_t g_timebase_rejects;
 
 /* monitor 声明的 tick 周期（0=未声明，单所有者槽）。稀疏门相对
- * 声明周期判定，见 degrade_supervisor_declare_tick_period_ms()。 */
-static int64_t g_tick_period_ms;
+ * 声明周期判定，见 degrade_supervisor_declare_tick_period_ms()。
+ * R6 身份锁：token claim 引用计数 + 旧式无身份声明标志分开记账，
+ * 声明值在任一份额存续期间保留；非所有者无 token 清不掉。 */
+static int64_t  g_tick_period_ms;
+static int      g_tick_period_token_claims;
+static bool     g_tick_period_legacy_claim;
+static uint64_t g_tick_period_tokens[8];
+static uint64_t g_tick_period_next_token = 1;
 
 /* 临界区内不打日志（R4）：拒绝/表满只计数并登记待发日志，公开 API
  * 解锁后 flush——日志阻塞（文件 IO）不得拖住 control 的 snapshot。
@@ -193,6 +201,31 @@ static void timebase_reject(const char* what, int64_t now_ms) {
         g_timebase_log.ref_ms = g_timebase_ref_ms;
         g_timebase_log.rejects = g_timebase_rejects;
     }
+}
+
+/* 已持 g_degrade_mutex。本进程是否收到过任一心跳——期望缺席判死
+ * 的作用域证明：supervisor 表是同进程状态，multi 进程模式下
+ * monitor 进程表恒空（心跳在各节点自己进程里），无此证明时把
+ * 期望节点全判缺席是把跨进程不可见误判成全队死亡。 */
+static bool any_heartbeat_seen_locked(void) {
+    for (int i = 0; i < g_supervisor.node_count; i++)
+        if (g_supervisor.nodes[i].seen) return true;
+    return false;
+}
+
+/* 已持 g_degrade_mutex。条目有效年龄：已上报 = 心跳年龄（负年龄
+ * 如实保留）；期望未上报 = 宽限后缺席时长（宽限内 <=0 不判死，
+ * 作用域未证明时返回 false 不计数）。 */
+static bool entry_effective_age_locked(const DegradeNodeEntry* e,
+                                       int64_t now_ms, int64_t* age_out) {
+    if (e->seen) {
+        *age_out = now_ms - e->last_heartbeat_ms;
+        return true;
+    }
+    if (!e->expected || !any_heartbeat_seen_locked()) return false;
+    *age_out = now_ms - (e->expected_since_ms +
+                         DEGRADE_EXPECTED_STARTUP_GRACE_MS);
+    return true;
 }
 
 /* 已持 g_degrade_mutex。有效稀疏门：声明周期的两倍与下限取大，
@@ -403,9 +436,9 @@ bool degrade_recover_reason(int reason, int64_t now_ms) {
     return true;
 }
 
-/* 全部已注册节点心跳是否新鲜（年龄 <= 超时阈值）。从未心跳的条目
- * 不存在（条目在首个心跳时创建），seen=false 只可能是内部不一致，
- * 按不新鲜处理。 */
+/* 全部已注册/期望节点心跳是否新鲜（年龄 <= 超时阈值）。期望未
+ * 上报条目一律不新鲜（含启动宽限内：宽限只免判死升级，不证明
+ * 在场，停稳门禁不许靠宽限清降级）。 */
 static bool all_heartbeats_fresh(int64_t now_ms) {
     /* 空表按不新鲜：没人上报不等于全员健康（与 health 空表假绿同族）。 */
     if (g_supervisor.node_count <= 0) return false;
@@ -645,9 +678,10 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
     int lost_count = 0;
     for (int i = 0; i < g_supervisor.node_count; i++) {
         DegradeNodeEntry* e = &g_supervisor.nodes[i];
-        if (!e->seen) continue;
-
-        int64_t age = now_ms - e->last_heartbeat_ms;
+        int64_t age;
+        /* 期望未上报条目同阈值判死（宽限后、作用域已证明时）；
+         * 非期望未上报条目不存在，作用域未证明时不计数。 */
+        if (!entry_effective_age_locked(e, now_ms, &age)) continue;
 
         /* 年龄为负（未来心跳）按不新鲜：进入超时确认窗，不 clamp 装健康。
          * 合法毫秒级采样偏差会在确认窗（150ms）内被下一 tick 纠正。 */
@@ -684,14 +718,17 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
             g_healthy_observations = 1;
             g_healthy_last_obs_ms = now_ms;
         } else {
-            /* 观测计数：同 now 重复 tick 不是新观测，不许靠重复调用
-             * 攒够观测数。0.2Hz 配置下首尾两 tick 跨 5s 也只有 2 次
-             * 观测——时长够、密度不够，不恢复（R5 架构席 G2）。 */
-            if (now_ms != g_healthy_last_obs_ms) {
+            /* 计数观测须分布（R6）：与上次计数观测间隔至少
+             * DEGRADE_RECOVERY_MIN_OBS_INTERVAL_MS 才计数——同 now
+             * 重复 tick、窗首毫秒簇集都不是新观测，窗尾单个端点
+             * 补不满分布。0.2Hz 首尾两 tick 只有 2 次计数观测，
+             * 时长够、密度不够，不恢复。 */
+            if (now_ms - g_healthy_last_obs_ms >=
+                DEGRADE_RECOVERY_MIN_OBS_INTERVAL_MS) {
                 g_healthy_observations++;
                 g_healthy_last_obs_ms = now_ms;
             }
-            if (now_ms - g_healthy_since_ms > DEGRADE_RECOVERY_HEALTHY_MS &&
+            if (now_ms - g_healthy_since_ms >= DEGRADE_RECOVERY_HEALTHY_MS &&
                 g_healthy_observations >=
                     DEGRADE_RECOVERY_MIN_OBSERVATIONS) {
                 for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
@@ -717,7 +754,9 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
         int reason = DEGRADE_REASON_HEARTBEAT;
         for (int i = 0; i < g_supervisor.node_count; i++) {
             const DegradeNodeEntry* e = &g_supervisor.nodes[i];
-            if (e->seen && now_ms - e->last_heartbeat_ms > DEGRADE_HB_LOST_MS) {
+            int64_t age;
+            if (entry_effective_age_locked(e, now_ms, &age) &&
+                age > DEGRADE_HB_LOST_MS) {
                 reason = reason_for_node(e->name);
                 break;
             }
@@ -727,7 +766,9 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
         int reason = DEGRADE_REASON_NODE_TO;
         for (int i = 0; i < g_supervisor.node_count; i++) {
             const DegradeNodeEntry* e = &g_supervisor.nodes[i];
-            if (e->seen && now_ms - e->last_heartbeat_ms > DEGRADE_HB_LOST_MS) {
+            int64_t age;
+            if (entry_effective_age_locked(e, now_ms, &age) &&
+                age > DEGRADE_HB_LOST_MS) {
                 reason = reason_for_node(e->name);
                 break;
             }
@@ -771,19 +812,136 @@ int64_t degrade_supervisor_declare_tick_period_ms(int64_t period_ms) {
     if (period_ms > 0 && g_tick_period_ms != 0 &&
         g_tick_period_ms != period_ms) {
         /* 单所有者：已有声明时异值重声明拒绝，原声明保留——任意
-         * 调用方不许悄悄放宽稀疏门。先清除再声明是唯一改道。 */
+         * 调用方不许悄悄放宽稀疏门。 */
         int64_t existing = g_tick_period_ms;
         pthread_mutex_unlock(&g_degrade_mutex);
         LOG_WARN("degrade",
                  "tick period redeclare %lldms rejected: %lldms already "
-                 "declared (single owner; clear before redeclaring)",
+                 "declared (single owner; owner must release first)",
                  (long long)period_ms, (long long)existing);
         return -1;
     }
-    g_tick_period_ms = period_ms > 0 ? period_ms : 0;
+    if (period_ms <= 0 && g_tick_period_token_claims > 0 &&
+        !g_tick_period_legacy_claim) {
+        /* 身份锁（R6）：无身份清除清不掉 token 所有者的声明——
+         * 被拒的双 monitor cleanup 正是此形态。 */
+        int64_t existing = g_tick_period_ms;
+        pthread_mutex_unlock(&g_degrade_mutex);
+        LOG_WARN("degrade",
+                 "tick period clear rejected: %lldms held by token "
+                 "owner(s), identity-less clear cannot release it",
+                 (long long)existing);
+        return -1;
+    }
+    if (period_ms > 0) {
+        g_tick_period_ms = period_ms;
+        g_tick_period_legacy_claim = true;
+    } else {
+        g_tick_period_legacy_claim = false;
+        if (g_tick_period_token_claims == 0) g_tick_period_ms = 0;
+    }
     int64_t gate = tick_max_gap_locked();
     pthread_mutex_unlock(&g_degrade_mutex);
     return gate;
+}
+
+uint64_t degrade_supervisor_claim_tick_period_ms(int64_t period_ms,
+                                                 int64_t* gate_out) {
+    if (period_ms <= 0) return 0;
+    pthread_mutex_lock(&g_degrade_mutex);
+    if ((g_tick_period_ms != 0 && g_tick_period_ms != period_ms) ||
+        g_tick_period_token_claims >=
+            (int)(sizeof(g_tick_period_tokens) /
+                  sizeof(g_tick_period_tokens[0]))) {
+        int64_t existing = g_tick_period_ms;
+        pthread_mutex_unlock(&g_degrade_mutex);
+        LOG_WARN("degrade",
+                 "tick period claim %lldms rejected: %lldms already "
+                 "declared (single owner)",
+                 (long long)period_ms, (long long)existing);
+        return 0;
+    }
+    uint64_t token = g_tick_period_next_token++;
+    if (token == 0) token = g_tick_period_next_token++;
+    g_tick_period_tokens[g_tick_period_token_claims++] = token;
+    g_tick_period_ms = period_ms;
+    if (gate_out) *gate_out = tick_max_gap_locked();
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return token;
+}
+
+bool degrade_supervisor_release_tick_period_ms(uint64_t owner_token) {
+    if (owner_token == 0) return false;
+    pthread_mutex_lock(&g_degrade_mutex);
+    for (int i = 0; i < g_tick_period_token_claims; i++) {
+        if (g_tick_period_tokens[i] != owner_token) continue;
+        g_tick_period_tokens[i] =
+            g_tick_period_tokens[--g_tick_period_token_claims];
+        if (g_tick_period_token_claims == 0 &&
+            !g_tick_period_legacy_claim)
+            g_tick_period_ms = 0;
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return true;
+    }
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return false;
+}
+
+bool degrade_supervisor_expect_node(const char* node_name, int64_t now_ms) {
+    if (!node_name || node_name[0] == '\0' ||
+        strlen(node_name) >= DEGRADE_NODE_NAME_LEN) {
+        LOG_WARN("degrade", "expect_node rejected: invalid node name");
+        return false;
+    }
+    pthread_mutex_lock(&g_degrade_mutex);
+    for (int i = 0; i < g_supervisor.node_count; i++) {
+        DegradeNodeEntry* e = &g_supervisor.nodes[i];
+        if (strcmp(e->name, node_name) != 0) continue;
+        if (!e->expected) {
+            e->expected = true;
+            e->expected_since_ms = now_ms;
+        }
+        /* 重复登记幂等且不重置登记时刻：不许靠重登记续宽限。 */
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return true;
+    }
+    if (g_supervisor.node_count >= DEGRADE_MAX_NODES) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        LOG_ERROR("degrade",
+                  "expect_node '%s' rejected: supervisor table full (%d) "
+                  "— this expected node will NOT be watched",
+                  node_name, DEGRADE_MAX_NODES);
+        return false;
+    }
+    DegradeNodeEntry* e = &g_supervisor.nodes[g_supervisor.node_count++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->name, sizeof(e->name), "%s", node_name);
+    e->expected = true;
+    e->expected_since_ms = now_ms;
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return true;
+}
+
+bool degrade_supervisor_unexpect_node(const char* node_name) {
+    if (!node_name) return false;
+    pthread_mutex_lock(&g_degrade_mutex);
+    for (int i = 0; i < g_supervisor.node_count; i++) {
+        DegradeNodeEntry* e = &g_supervisor.nodes[i];
+        if (strcmp(e->name, node_name) != 0 || !e->expected) continue;
+        if (e->seen) {
+            e->expected = false;
+        } else {
+            /* 未上报条目整行移除，释放槽位。 */
+            memmove(&g_supervisor.nodes[i], &g_supervisor.nodes[i + 1],
+                    (size_t)(g_supervisor.node_count - i - 1) *
+                        sizeof(DegradeNodeEntry));
+            g_supervisor.node_count--;
+        }
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return true;
+    }
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return false;
 }
 
 int64_t degrade_supervisor_declared_tick_period_ms(void) {
@@ -802,10 +960,16 @@ int degrade_supervisor_summary(char* buf, int buf_size) {
     int reason = (int)snap.degrade_reason;
 
     pthread_mutex_lock(&g_degrade_mutex);
+    int expected_missing = 0;
+    for (int i = 0; i < g_supervisor.node_count; i++)
+        if (g_supervisor.nodes[i].expected &&
+            !g_supervisor.nodes[i].seen)
+            expected_missing++;
     int pos = snprintf(buf, buf_size,
-        "degrade: level=%d reason=%s nodes=%d tick_period=%lldms "
-        "sparse_gate=%lldms healthy_obs=%d",
+        "degrade: level=%d reason=%s nodes=%d expected_missing=%d "
+        "tick_period=%lldms sparse_gate=%lldms healthy_obs=%d",
         level, degrade_reason_name(reason), g_supervisor.node_count,
+        expected_missing,
         (long long)g_tick_period_ms,
         (long long)tick_max_gap_locked(), g_healthy_observations);
 
@@ -861,8 +1025,11 @@ int degrade_supervisor_node_health(DegradeNodeHealth* out, int max, int64_t now_
         memset(h, 0, sizeof(*h));
         snprintf(h->name, sizeof(h->name), "%s", e->name);
         h->last_heartbeat_ms = e->seen ? e->last_heartbeat_ms : 0;
+        h->expected = e->expected;
+        h->seen = e->seen;
         if (!e->seen) {
-            h->age_ms = -1;
+            /* 期望缺席：年龄 = 登记以来时长（宽限含在内，如实上报）。 */
+            h->age_ms = now_ms - e->expected_since_ms;
         } else {
             /* 负年龄如实上报（未来心跳），不 clamp 成 0 掩盖时基问题。 */
             h->age_ms = now_ms - e->last_heartbeat_ms;
@@ -870,7 +1037,9 @@ int degrade_supervisor_node_health(DegradeNodeHealth* out, int max, int64_t now_
         /* 与 degrade_supervisor_tick 的确认条件保持一致（同一组阈值宏）。 */
         h->timed_out = (e->timeout_since_ms != 0 &&
                         now_ms - e->timeout_since_ms >= DEGRADE_HB_CONFIRM_MS);
-        h->lost = (h->age_ms > DEGRADE_HB_LOST_MS);
+        int64_t eff_age;
+        h->lost = entry_effective_age_locked(e, now_ms, &eff_age) &&
+                  eff_age > DEGRADE_HB_LOST_MS;
     }
     pthread_mutex_unlock(&g_degrade_mutex);
     return n;

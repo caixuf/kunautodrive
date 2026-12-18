@@ -222,6 +222,33 @@ static void test_dwell_sparse_assessment(void) {
     CHECK(flicker == LOC_DWELL_ESCALATE,
           "healthy flicker does not starve escalation at 95% critical");
 
+    /* R6 端点密度：健康端点两观测不清不一致计时（中间未观测期
+     * 可全是 critical），三端点不恢复，簇集不计数。 */
+    memset(&dwell, 0, sizeof(dwell));
+    loc_degrade_dwell_assess(&dwell, true, false, t0);
+    loc_degrade_dwell_assess(&dwell, false, false, t0 + 100000);
+    loc_degrade_dwell_assess(&dwell, false, false, t0 + 300000);
+    CHECK(loc_degrade_dwell_assess(&dwell, true, false, t0 + 1000000) ==
+              LOC_DWELL_ESCALATE,
+          "two healthy endpoints do not clear the disagree dwell");
+    memset(&dwell, 0, sizeof(dwell));
+    loc_degrade_dwell_assess(&dwell, false, false, t0);
+    loc_degrade_dwell_assess(&dwell, false, false, t0 + 500000);
+    CHECK(loc_degrade_dwell_assess(&dwell, false, false, t0 + 1000000) ==
+              LOC_DWELL_NONE,
+          "three healthy endpoints do not recover");
+    CHECK(loc_degrade_dwell_assess(&dwell, false, false, t0 + 1500000) ==
+              LOC_DWELL_RECOVER,
+          "fourth distributed healthy observation recovers");
+    memset(&dwell, 0, sizeof(dwell));
+    loc_degrade_dwell_assess(&dwell, false, false, t0);
+    loc_degrade_dwell_assess(&dwell, false, false, t0 + 1000);
+    loc_degrade_dwell_assess(&dwell, false, false, t0 + 2000);
+    loc_degrade_dwell_assess(&dwell, false, false, t0 + 3000);
+    CHECK(loc_degrade_dwell_assess(&dwell, false, false, t0 + 1000000) ==
+              LOC_DWELL_NONE,
+          "clustered healthy observations do not count as distribution");
+
     /* 时间倒退守卫：倒退不许无符号下溢瞬间恢复/升级，两计时
      * 跨度从倒退点重起。 */
     memset(&dwell, 0, sizeof(dwell));

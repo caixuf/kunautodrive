@@ -1565,6 +1565,8 @@ static void export_dashboard_json(void) {
             cJSON_AddNumberToObject(jo, "age_ms", (double)nodes[i].age_ms);
             cJSON_AddBoolToObject(jo, "timed_out", nodes[i].timed_out);
             cJSON_AddBoolToObject(jo, "lost", nodes[i].lost);
+            cJSON_AddBoolToObject(jo, "expected", nodes[i].expected);
+            cJSON_AddBoolToObject(jo, "seen", nodes[i].seen);
             cJSON_AddItemToArray(jnodes, jo);
         }
         cJSON_AddNumberToObject(dg, "timed_out_count", timed_out_count);
@@ -2901,6 +2903,13 @@ static const char* s_outputs[] = { "pem/degrade_event", NULL };
 
 static NodePlugin s_plugin;
 
+/* R6 身份锁 + 期望注册表：本 monitor 实例 claim 的 token 与登记的
+ * 期望节点名，cleanup 时只释放/撤销自己那一份——被拒的双 monitor
+ * 无 token、无登记，清不掉在跑一方的声明与期望表。 */
+static uint64_t s_tick_period_token;
+static char s_expected_nodes[DEGRADE_MAX_NODES][DEGRADE_NODE_NAME_LEN];
+static int s_expected_node_count;
+
 static int monitor_init(MessageBus* bus, Transport* transport,
                         DiscoveryManager* discovery, Scheduler* scheduler,
                         const char* params_json) {
@@ -2967,6 +2976,30 @@ static int monitor_init(MessageBus* bus, Transport* transport,
                 g.frequency_hz = item->valuedouble;
                 g.frequency_configured = true;
             }
+            if ((item = cJSON_GetObjectItem(root,
+                                            "expected_heartbeat_nodes")) &&
+                cJSON_IsArray(item)) {
+                /* 期望节点清单由 pipeline 配置给出（各 pipeline 在场
+                 * 节点不同，不写死代码）。只收字符串、超表/非法项
+                 * 出声不静默吞。登记动作在参数定稿后统一做。 */
+                int n_items = cJSON_GetArraySize(item);
+                for (int i = 0; i < n_items; i++) {
+                    cJSON* entry = cJSON_GetArrayItem(item, i);
+                    if (!cJSON_IsString(entry) ||
+                        entry->valuestring[0] == '\0' ||
+                        strlen(entry->valuestring) >=
+                            DEGRADE_NODE_NAME_LEN ||
+                        s_expected_node_count >= DEGRADE_MAX_NODES) {
+                        LOG_WARN("monitor",
+                                 "expected_heartbeat_nodes[%d] invalid "
+                                 "or table full — NOT watched", i);
+                        continue;
+                    }
+                    snprintf(s_expected_nodes[s_expected_node_count++],
+                             DEGRADE_NODE_NAME_LEN, "%s",
+                             entry->valuestring);
+                }
+            }
             if ((item = cJSON_GetObjectItem(root, "rotate_sec")) &&
                 cJSON_IsNumber(item) && item->valuedouble >= 1.0) {
                 g.pem_rotate_sec = (uint64_t)item->valuedouble;
@@ -3017,11 +3050,13 @@ static int monitor_init(MessageBus* bus, Transport* transport,
      * 自动恢复健康窗每 tick 重置、心跳类 L1/L2 永不自动恢复。 */
     {
         int64_t period_ms = (int64_t)(1000.0 / g.frequency_hz + 0.5);
-        int64_t gate_ms =
-            degrade_supervisor_declare_tick_period_ms(period_ms);
-        if (gate_ms < 0) {
+        int64_t gate_ms = 0;
+        s_tick_period_token = degrade_supervisor_claim_tick_period_ms(
+            period_ms, &gate_ms);
+        if (s_tick_period_token == 0) {
             /* 单所有者冲突：已有声明（双 monitor/重复 init 未 cleanup）
-             * 保留原值，本声明被拒——出声，不假装声明成功。 */
+             * 保留原值，本声明被拒且无 token——cleanup 时也不会
+             * 清掉在跑一方的声明（R6 身份锁）。出声，不假装成功。 */
             LOG_WARN("monitor",
                      "degrade supervisor tick period %lldms REJECTED: "
                      "%lldms already declared, keeping existing",
@@ -3029,10 +3064,35 @@ static int monitor_init(MessageBus* bus, Transport* transport,
                      (long long)degrade_supervisor_declared_tick_period_ms());
         } else {
             LOG_INFO("monitor",
-                     "degrade supervisor tick period declared: %lldms "
+                     "degrade supervisor tick period claimed: %lldms "
                      "(sparse gate %lldms)",
                      (long long)period_ms, (long long)gate_ms);
         }
+    }
+    /* 期望节点注册表（R6 第二块）：从未启动/启动即崩的节点从此
+     * 可见判死，不再假健康。未配置清单必须出声——盲区不能静默。 */
+    if (s_expected_node_count == 0) {
+        LOG_WARN("monitor",
+                 "no expected_heartbeat_nodes configured: nodes that "
+                 "never start are invisible to the degrade supervisor");
+    } else {
+        const int64_t now_ms =
+            (int64_t)(clock_now_monotonic_wall_us() / 1000ULL);
+        int registered = 0;
+        for (int i = 0; i < s_expected_node_count; i++) {
+            if (degrade_supervisor_expect_node(s_expected_nodes[i],
+                                               now_ms))
+                registered++;
+            else
+                LOG_WARN("monitor",
+                         "expected node '%s' registration FAILED — "
+                         "not watched", s_expected_nodes[i]);
+        }
+        LOG_INFO("monitor",
+                 "expected heartbeat nodes registered: %d/%d "
+                 "(startup grace %dms)",
+                 registered, s_expected_node_count,
+                 DEGRADE_EXPECTED_STARTUP_GRACE_MS);
     }
 
     /* 创建 state_file 目录 */
@@ -3205,9 +3265,16 @@ static void monitor_cleanup(void) {
      * 返回 0），随后释放 TaskBase 资源。sysmon / IPC 通道 / remote_stats_mutex
      * 与 taskbase 无关，保持原有清理流程不变。 */
     task_stop(&g.taskbase);
-    /* 释放 tick 周期声明（单所有者槽）：cleanup 后重新 init 才能
-     * 重新声明；stop 不清——stop 后直接 start 时声明仍须生效。 */
-    degrade_supervisor_declare_tick_period_ms(0);
+    /* 凭 token 释放自己的 tick 周期声明、撤销自己登记的期望节点：
+     * 被拒的双 monitor 无 token/无登记，cleanup 动不了在跑一方。
+     * stop 不清——stop 后直接 start 时声明与期望表仍须生效。 */
+    if (s_tick_period_token != 0) {
+        degrade_supervisor_release_tick_period_ms(s_tick_period_token);
+        s_tick_period_token = 0;
+    }
+    for (int i = 0; i < s_expected_node_count; i++)
+        degrade_supervisor_unexpect_node(s_expected_nodes[i]);
+    s_expected_node_count = 0;
     task_base_destroy(&g.taskbase);
     pem_log_close(&g.pem_log);
     if (g.pem_runtime_open) {

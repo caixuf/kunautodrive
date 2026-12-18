@@ -54,16 +54,35 @@
  *     DEGRADE_RECOVERY_MIN_OBSERVATIONS 次健康 tick 观测——0.2Hz 这类
  *     周期长于恢复窗的配置下，首尾两个 tick 跨度再长也只是两次观测，
  *     不许靠端点时间戳自动恢复（观测数攒够才恢复，fail-safe 延迟）。
+ *     计数观测还须分布：相邻计数观测间隔至少
+ *     DEGRADE_RECOVERY_MIN_OBS_INTERVAL_MS，窗首簇集攒数 + 窗尾单个
+ *     端点不算持续观测（R6：密度是分布不是个数）。健康跨度达到
+ *     DEGRADE_RECOVERY_HEALTHY_MS 即满足时长（>=，1Hz tick 在
+ *     0/1000/2000/3000ms 四次观测满窗恢复，有效窗就是名义窗）。
  *     稀疏门相对声明周期判定——monitor 必须用
  *     degrade_supervisor_declare_tick_period_ms() 声明自己的 tick 周期，
  *     有效门 = max(DEGRADE_TICK_MAX_GAP_MS, 2×声明周期)；未声明时门
  *     为 DEGRADE_TICK_MAX_GAP_MS（500ms），1Hz tick 的 embedded 模式
  *     若不声明，每 tick 都重置健康窗、自动恢复永不触发（R3 活性回归）。
  *     声明是单所有者：已有声明时异值重声明被拒绝（返回 -1、原声明
- *     保留），同值重声明幂等，声明者 cleanup 时清除释放。
- *     "全员新鲜"只覆盖已注册进 supervisor 表的节点：从未上报过的
- *     期望节点不在表里、不可见（期望节点注册表是登记的后续刀），
- *     合并/验收口径不得把"已注册者新鲜"读成"全队都在"。
+ *     保留），同值重声明幂等。所有权是身份不是值（R6）：
+ *     degrade_supervisor_claim_tick_period_ms() 返回 owner token，
+ *     只有持 token 者 release 才释放自己那一份（同值多 claim 引用
+ *     计数）；被拒的双 monitor cleanup 无 token、清不掉在跑一方的
+ *     声明。旧 declare(<=0) 无身份清除只清旧式声明，存在 token
+ *     claim 时拒绝（返回 -1）。
+ *     "全员新鲜"覆盖已注册节点 + 期望节点注册表（R6 第二块）：
+ *     degrade_supervisor_expect_node() 登记的节点从未上报心跳也
+ *     可见——启动宽限 DEGRADE_EXPECTED_STARTUP_GRACE_MS 后按同一
+ *     超时/失联阈值判死，停稳门禁同样按不新鲜拒绝。期望清单由
+ *     pipeline 配置（monitor 参数 expected_heartbeat_nodes）给出，
+ *     不写死在代码里（各 pipeline 在场节点不同）。作用域明说：
+ *     supervisor 表是同进程状态，期望缺席只在本进程已收到过任一
+ *     心跳（证明心跳生产者与 supervisor 同进程）后才计数判死——
+ *     multi 进程模式下 monitor 进程表恒空，不许把跨进程不可见
+ *     误判成全队缺席（多进程可见性仍是登记项）；全队从未上报
+ *     任一心跳的极端形态因此仍不可见，不冒充已闭环。未配置期望
+ *     清单时从未启动的节点仍不可见，monitor init 须出声。
  *   - 没有无条件 clear API：旧 degrade_clear() 会清零心跳表让死节点
  *     永不超时、且任意调用方能清掉任意来源的降级，已删除。
  *   - 恢复分权是接口级强制、不是调用方自觉：心跳类 reason 禁止走
@@ -127,7 +146,9 @@ extern "C" {
 #define DEGRADE_RAW_CMD_TIMEOUT_MS   DEGRADE_HB_LOST_MS /**< safety raw_cmd 超时与失联阈值同源（2s） */
 #define DEGRADE_TICK_MAX_GAP_MS      DEGRADE_HB_TIMEOUT_MS /**< 稀疏门下限：tick 间隔超有效门健康窗重置（有效门见 declare_tick_period） */
 #define DEGRADE_TICK_PERIOD_MAX_MS   DEGRADE_RECOVERY_HEALTHY_MS /**< 声明周期上限：周期长于恢复窗时"持续观测"无从谈起，声明再大也按此封顶（门=2×上限仍覆盖 0.2Hz） */
-#define DEGRADE_RECOVERY_MIN_OBSERVATIONS 4 /**< 自动恢复健康窗内最少健康 tick 观测次数：1Hz tick 满 3s 窗有 4-5 次观测；0.2Hz 首尾两 tick 跨 5s 也只有 2 次，不算持续观测 */
+#define DEGRADE_RECOVERY_MIN_OBSERVATIONS 4 /**< 自动恢复健康窗内最少计数健康 tick 观测次数：1Hz tick 在 0/1000/2000/3000ms 四次观测满窗；0.2Hz 首尾两 tick 跨 5s 也只有 2 次，不算持续观测 */
+#define DEGRADE_RECOVERY_MIN_OBS_INTERVAL_MS (DEGRADE_RECOVERY_HEALTHY_MS / (DEGRADE_RECOVERY_MIN_OBSERVATIONS - 1) / 2) /**< 相邻计数观测最小间隔（500ms）：窗首簇集攒数不算分布，250ms 稠密 tick 每隔一次计数、1Hz/0.2Hz 每次都计数 */
+#define DEGRADE_EXPECTED_STARTUP_GRACE_MS 5000 /**< 期望节点启动宽限：登记后此窗内未上报不判死（节点启动先后），宽限后按 DEGRADE_HB_TIMEOUT_MS/LOST_MS 同阈值判超时/失联 */
 
 /* ══════════════════════════════════════════════════════════ */
 /*  降级状态（全局共享）                                          */
@@ -281,18 +302,53 @@ void degrade_supervisor_tick(int64_t now_ms);
  * 恢复永死）；停摆远超声明周期（如 1Hz 声明下停摆 10s）仍重置，
  * 稀疏冒充持续健康的防护不因声明而失效。
  *
- * 所有权（R5）：声明是单所有者槽。无声明时声明成功；同值重声明
- * 幂等；已有声明时异值重声明被拒绝——任意调用方不许悄悄放宽
- * 稀疏门，须先由声明者清除（period_ms <= 0，声明者 cleanup 时
- * 调用）再重新声明。清除后有效门回到下限。当前声明值可经
+ * 所有权（R5 值锁、R6 身份锁）：声明是单所有者槽。无声明时声明
+ * 成功；同值重声明幂等；已有声明时异值重声明被拒绝——任意调用方
+ * 不许悄悄放宽稀疏门。生产调用方（monitor）必须走带身份的
+ * degrade_supervisor_claim_tick_period_ms() 并在 cleanup 时凭
+ * token release；本旧式接口无身份，period_ms <= 0 只清旧式声明，
+ * 存在 token claim 时拒绝清除（返回 -1、声明保留）——被拒的双
+ * monitor 不许在 cleanup 时清掉在跑一方的声明。当前声明值可经
  * degrade_supervisor_declared_tick_period_ms() 与 summary 导出对账，
  * 不必翻日志。信任边界同恢复分权：同进程接口、无身份认证，防的是
- * 配置漂移/双 monitor 互相覆盖，不防同进程恶意代码。
+ * 配置漂移/双 monitor 互相覆盖，不防同进程恶意代码（token 可被
+ * 同进程代码猜测/窃取，不防恶意，只防无身份误清）。
  *
  * @return 生效后的有效稀疏门（ms），供调用方日志对账；
- *         异值重声明冲突返回 -1（原声明保留）。
+ *         异值重声明冲突或无身份清除被拒返回 -1（原声明保留）。
  */
 int64_t degrade_supervisor_declare_tick_period_ms(int64_t period_ms);
+
+/**
+ * 带身份声明 tick 周期（monitor init 用）：成功返回非零 owner
+ * token（每次 claim 独立 token，同值多 claim 引用计数，全部
+ * release 后声明才清除）；已有异值声明或 period_ms <= 0 返回 0。
+ * @param gate_out 可为 NULL；成功时写入生效稀疏门（ms）。
+ */
+uint64_t degrade_supervisor_claim_tick_period_ms(int64_t period_ms,
+                                                 int64_t* gate_out);
+
+/**
+ * 凭 token 释放自己那一份声明。未知/已释放 token 返回 false 且
+ * 不动现有声明——非所有者清不掉别人的声明。
+ */
+bool degrade_supervisor_release_tick_period_ms(uint64_t owner_token);
+
+/**
+ * 登记期望节点（R6 第二块）：该节点应在本进程上报心跳。登记后
+ * 从未上报也进入 supervisor 表（seen=false、expected=true），
+ * 启动宽限后按超时/失联阈值判死（作用域见文件头：本进程收到过
+ * 任一心跳才计数）。同名重复登记幂等且不重置登记时刻（不许靠
+ * 重登记续宽限）；已上报节点登记为期望立即生效（后续死亡照常
+ * 判）。名字为空/超长、表满返回 false 并出声，不静默漏管。
+ */
+bool degrade_supervisor_expect_node(const char* node_name, int64_t now_ms);
+
+/**
+ * 撤销期望登记（monitor cleanup 用）：未上报条目整行移除，已上报
+ * 条目保留心跳记录只去期望标记。原本未登记为期望返回 false。
+ */
+bool degrade_supervisor_unexpect_node(const char* node_name);
 
 /** 当前声明的 tick 周期（ms），0 = 未声明。 */
 int64_t degrade_supervisor_declared_tick_period_ms(void);
@@ -316,10 +372,12 @@ const char* degrade_reason_name(int reason);
  */
 typedef struct {
     char    name[DEGRADE_NODE_NAME_LEN];
-    int64_t last_heartbeat_ms;   /**< 上次心跳 (ms)，0 = 未注册 */
-    int64_t age_ms;              /**< now - last_heartbeat_ms，未注册为 -1 */
-    bool    timed_out;           /**< 已确认超时（>500ms 且再持续 150ms）*/
-    bool    lost;                /**< 失联（age > 2000ms）*/
+    int64_t last_heartbeat_ms;   /**< 上次心跳 (ms)，0 = 从未上报 */
+    int64_t age_ms;              /**< 已上报：now - last_heartbeat_ms；期望未上报：now - 登记时刻 */
+    bool    timed_out;           /**< 已确认超时（>500ms 且再持续 150ms；期望未上报自宽限后计）*/
+    bool    lost;                /**< 失联（有效年龄 > 2000ms）*/
+    bool    expected;            /**< 已登记为期望节点（R6）*/
+    bool    seen;                /**< 是否收到过心跳（false = 期望缺席）*/
 } DegradeNodeHealth;
 
 /**

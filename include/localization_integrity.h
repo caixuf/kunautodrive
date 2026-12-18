@@ -37,6 +37,8 @@ extern "C" {
 #define LOC_DISAGREE_DWELL_S           1.0
 #define LOC_RECOVERY_DWELL_S           LOC_DISAGREE_DWELL_S  /* 恢复迟滞与升级去抖同源，改一处两边对称 */
 #define LOC_DISAGREE_CLEAR_HEALTHY_S   0.2  /* 健康持续此久才清不一致计时：单帧健康闪烁不清（95% 占空比 critical + 50ms 健康闪烁不许永不升级） */
+#define LOC_HEALTHY_MIN_OBSERVATIONS   4    /* 健康侧计数观测下限（清计时与恢复共用）：端点两观测跨度再长也不算持续健康（R6，与 degrade 健康窗同口径） */
+#define LOC_HEALTHY_MIN_OBS_INTERVAL_US 33333 /* 相邻计数健康观测最小间隔 = CLEAR/(MIN-1)/2：50ms 稠密评估每次计数，毫秒簇集不计数 */
 
 /* ── 原因码（稳定字符串，与 Python 侧 REASON_* 同名）── */
 #define LOC_REASON_OK                "ok"
@@ -132,8 +134,12 @@ bool localization_should_escalate(double disagree_s);
  * 跨度满 dwell 即升级（fail-safe 方向）。健康闪烁同理：单帧非
  * critical 不清不一致计时，健康须持续 LOC_DISAGREE_CLEAR_HEALTHY_S
  * 才清；critical 边缘抖动（900ms critical + 50ms 健康循环）照常
- * 升级。恢复仍须健康持续 LOC_RECOVERY_DWELL_S 且有观测密度
- * （稀疏健康观测不累计）。
+ * 升级。健康侧密度与 degrade 健康窗同口径（R6）：清不一致计时
+ * 与恢复都须 LOC_HEALTHY_MIN_OBSERVATIONS 次计数健康观测且
+ * 相邻计数间隔至少 LOC_HEALTHY_MIN_OBS_INTERVAL_US——健康端点
+ * 两观测（中间未观测期可全是 critical）不清计时，0/500/1000ms
+ * 三端点不恢复，窗首簇集攒数不算分布。恢复仍须健康持续
+ * LOC_RECOVERY_DWELL_S（稀疏健康观测不累计）。
  *
  * now_us 契约：monotonic 墙钟微秒，须单调不倒退。倒退被守卫
  * 兜住（两计时跨度从倒退点重起、本次不动作），不许无符号下溢
@@ -143,7 +149,9 @@ typedef struct {
     uint64_t disagree_since_us;  /* 0 = 未在不一致计时 */
     uint64_t healthy_since_us;   /* 0 = 未在健康计时 */
     uint64_t last_assess_us;     /* 0 = 从未评估 */
-} LocDegradeDwell;
+    int      healthy_observations;   /* 本健康段计数观测数（R6 密度） */
+    uint64_t healthy_last_obs_us;    /* 上次计数健康观测时刻 */
+} LocDegradeDwell;  /* 须零初始化（fusion 静态实例与测试 memset 均满足） */
 
 typedef enum {
     LOC_DWELL_NONE = 0,
