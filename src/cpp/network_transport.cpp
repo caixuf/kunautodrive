@@ -57,12 +57,15 @@ void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats) {
 #include <unordered_set>
 #include <cstdlib>
 #include <ctime>
+#include <chrono>
 #include <vector>
 #include <unordered_map>
 #include <deque>
 #include <utility>
 #include <condition_variable>
 #include <mutex>
+#include <memory>
+#include <algorithm>
 #include <atomic>
 #include <thread>
 #include <cstring>
@@ -220,13 +223,32 @@ static bool decode_frame(const uint8_t* data, size_t len, InboundPub* out) {
     return true;
 }
 
-static void configure_tcp_socket(int fd) {
+/* 返回 false 表示未能置非阻塞：调用方必须关闭该 fd，
+ * 否则后续 recv/send/connect 退化为阻塞面（R4 查返回值）。 */
+static bool configure_tcp_socket(int fd) {
     int flag = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
     int bufsz = kSockBufBytes;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
-    fcntl(fd, F_SETFL, O_NONBLOCK);
+    /* TCP keepalive：静默死亡的对端（断电/拔线）由内核
+     * 探活判死，recv 报错后回收；出站空闲不误杀靠的是
+     * 不做应用层空闲回收，keepalive 只判真死亡。 */
+    int keepalive = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive,
+               sizeof(keepalive));
+#ifdef TCP_KEEPIDLE
+    int keepidle = 30, keepintvl = 10, keepcnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle,
+               sizeof(keepidle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl,
+               sizeof(keepintvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt,
+               sizeof(keepcnt));
+#endif
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -272,6 +294,15 @@ struct NetworkTransport {
 
     int                     listen_fd;
     std::atomic<bool>       running;
+    /* 生命周期状态机（R4）：create=CREATED，start=RUNNING，
+     * stop=STOPPED（可再 start），destroy=DESTROYING。
+     * 自动建连/手动 connect/桥接出站只在 RUNNING 放行；
+     * lifecycle_gen 每次 start/stop/destroy 递增，在途
+     * connect 据此中止，不在 stop 后复活连接。 */
+    enum class Lifecycle { kCreated, kRunning, kStopped, kDestroying };
+    std::atomic<Lifecycle>  lifecycle{Lifecycle::kCreated};
+    std::atomic<uint64_t>   lifecycle_gen{0};
+    std::mutex              lifecycle_mutex;  /* 串行 start/stop/destroy */
 
     std::vector<PeerConn*>  peers;
     std::mutex              peers_mutex;
@@ -291,24 +322,65 @@ struct NetworkTransport {
     std::unordered_map<std::string, InboundAllowRefs> inbound_topics;
     std::mutex              bridge_mutex;
 
-    /* discovery 自动建连队列（R3）：发现回调只入队，worker
-     * 线程执行 connect——回调不持 cb_mutex 建连，黑洞地址
-     * 的 2s 超时不堵注销/后续拓扑回调。 */
-    std::deque<std::pair<std::string, uint16_t>> connect_queue;
+    /* discovery 自动建连队列 + 电平对账（R3 入队、R4 对账）：
+     * 发现回调只登记期望目标并入队，worker 池执行 connect
+     * ——回调不持 cb_mutex 建连。期望目标保留在 auto_targets
+     * 直到建连成功/节点离开拓扑/stop：队列满丢弃或 connect
+     * 失败都按退避重试，周期拓扑扫描补齐错过的 joined。
+     * 多 worker 并行建连，黑洞目标不串行饿死合法目标。 */
+    struct AutoConnectTarget {
+        std::string host;
+        uint16_t    port = 0;
+        uint64_t    next_attempt_ms = 0;
+        uint32_t    failures = 0;
+        bool        queued = false;
+        bool        inflight = false;
+    };
+    std::deque<std::string> connect_queue;  /* auto_targets 的 key */
+    std::unordered_map<std::string, AutoConnectTarget> auto_targets;
     std::mutex              connect_queue_mutex;
     std::condition_variable connect_queue_cv;
-    bool                    connect_worker_stop = false;
-    std::thread             connect_thread;
+    bool                    connect_worker_stop = false;  /* 持 queue 锁 */
+    uint64_t                next_reconcile_ms = 0;        /* 持 queue 锁 */
+    std::vector<std::thread> connect_threads;
 
-    /* connect claim：检查与建连之间占位，并发同目标只建一条 */
-    std::unordered_set<std::string> connect_claims;  /* 持 peers_mutex */
+    /* connect claim（R4 共享结果）：首个建连者占位执行，
+     * 并发同目标等待同一 claim 并同报成败——旧实现见
+     * claim 即返回 0，首个失败时第二调用方假报成功。 */
+    struct ConnectClaim {
+        bool done = false;
+        int  result = -1;
+    };
+    std::unordered_map<std::string, std::shared_ptr<ConnectClaim>>
+        connect_claims;  /* 持 peers_mutex */
+    std::condition_variable connect_claim_cv;  /* 配 peers_mutex */
     uint64_t                peer_idle_timeout_ms = NET_PEER_IDLE_TIMEOUT_MS;
 
     /* Background threads */
     std::thread             accept_thread;
     std::thread             recv_thread;
 
-    NetTransportStats       stats;
+    /* stats 全 atomic（R4）：多锁域递增 + get_stats 裸拷贝
+     * 是数据竞态；计数各自原子，get_stats 逐字段 load。
+     * 快照非事务一致（字段间可差一个周期），计数本身不丢。 */
+    struct AtomicStats {
+        std::atomic<uint64_t> bytes_sent{0};
+        std::atomic<uint64_t> bytes_received{0};
+        std::atomic<uint64_t> msgs_sent{0};
+        std::atomic<uint64_t> msgs_received{0};
+        std::atomic<uint64_t> connects{0};
+        std::atomic<uint64_t> disconnects{0};
+        std::atomic<uint64_t> send_errors{0};
+        std::atomic<uint64_t> msgs_rejected_topic{0};
+        std::atomic<uint64_t> msgs_rejected_frame{0};
+        std::atomic<uint64_t> connections_rejected{0};
+        std::atomic<uint64_t> peers_timed_out{0};
+        std::atomic<uint64_t> connects_deduped{0};
+        std::atomic<uint64_t> connects_queue_dropped{0};
+        std::atomic<uint64_t> connects_failed{0};
+        std::atomic<uint64_t> connects_dropped_not_running{0};
+    };
+    AtomicStats             stats;
 
     /* Bridge subscriptions */
     std::vector<BridgeSub*> subs;
@@ -332,6 +404,10 @@ static void bridge_outbound_cb(const Message* msg, void* user_data) {
     if (frame.empty()) return;
 
     std::lock_guard<std::mutex> lock(t->peers_mutex);
+    /* 生命周期门（R4）：非 RUNNING 不出站。stop 关 peer 与
+     * 此门双保险，stop 返回后 publish 不再外发。 */
+    if (t->lifecycle.load() != NetworkTransport::Lifecycle::kRunning)
+        return;
     for (auto* peer : t->peers) {
         if (!peer->active || peer->fd < 0) continue;
 
@@ -492,19 +568,19 @@ static void recv_thread_fn(NetworkTransport* t) {
             if (partial_timeout == 0) partial_timeout = 1;
             for (auto* peer : t->peers) {
                 if (!peer->active || peer->fd < 0) continue;
-                /* 空闲/半帧超时回收（R2）：慢速半帧占满连接
-                 * 上限时合法对端被永久拒绝，须主动回收。
-                 * 只回收入站 peer：出站 peer 对端可能只收不发
-                 * （纯接收节点），空闲不等于死亡，判死归重连刀。 */
-                if (peer->outbound) {
-                    drain_peer(t, peer, buf, sizeof(buf), inbound);
-                    continue;
-                }
+                /* 空闲/半帧超时回收（R2+R4）：慢速半帧占满
+                 * 连接上限时合法对端被永久拒绝，须主动回收。
+                 * 空闲只回收**入站** peer：出站对端可能只收
+                 * 不发（纯接收节点），空闲不等于死亡；但半帧
+                 * 停滞对出站同样回收——旧实现出站整段豁免，
+                 * 半帧停滞的出站 peer 永久占槽且 dedup 还对
+                 * 它报成功。静默死亡判死仍归重连刀。 */
                 bool has_partial = !peer->rx_buffer.empty();
                 if (has_partial && peer->partial_since_ms == 0)
                     peer->partial_since_ms = now_ms;
                 if (!has_partial) peer->partial_since_ms = 0;
-                bool idle_dead = peer->last_recv_ms != 0 &&
+                bool idle_dead = !peer->outbound &&
+                    peer->last_recv_ms != 0 &&
                     now_ms - peer->last_recv_ms > t->peer_idle_timeout_ms;
                 bool partial_dead = has_partial &&
                     now_ms - peer->partial_since_ms > partial_timeout;
@@ -619,7 +695,11 @@ static void accept_thread_fn(NetworkTransport* t) {
                 continue;
             }
             /* TCP_NODELAY + larger sockbuf + non-blocking */
-            configure_tcp_socket(client_fd);
+            if (!configure_tcp_socket(client_fd)) {
+                t->stats.connections_rejected++;
+                close(client_fd);
+                continue;
+            }
             auto* peer = new PeerConn();
             peer->host   = peer_host;
             peer->port   = peer_port;
@@ -654,66 +734,113 @@ static bool addr_class_blocked(uint32_t ip_host) {
 }
 
 
-/* 自动建连入队（R3）：发现回调上下文只做校验+入队，
- * connect 的阻塞面（非阻塞+2s 超时）移到 worker 线程，
- * 不再持 discovery cb_mutex 建连。队列有界、重复目标去重。 */
+/* 自动建连：期望目标登记 + 有界队列 + worker 池 + 电平对账
+ * （R3 入队异步，R4 绑生命周期与重试）。
+ * - 非 RUNNING 入队直接丢弃并计数：create 后 start 前的
+ *   joined 靠 start 扫拓扑补，stop 后 joined 不建连。
+ * - 队列满只丢本次入队，期望目标保留在 auto_targets，
+ *   退避到期或周期对账时重新入队，不永久丢失。
+ * - connect 失败按 NET_RECONNECT_BASE_MS 起指数退避、
+ *   NET_RECONNECT_MAX_MS 封顶重试；成功清除期望目标，
+ *   之后 peer 断开由周期对账重新发现。
+ * - 周期对账扫描 discovery 拓扑（电平触发），同时剪除
+ *   已离开拓扑的期望目标，防伪造目标无界堆积。 */
+static int connect_impl(NetworkTransport* t, const char* host,
+                        uint16_t port, uint64_t timeout_ms);
+
 static constexpr size_t kConnectQueueMax = 128;
+static constexpr size_t kAutoTargetsMax = 128;
+static constexpr int    kConnectWorkers = 8;
+static constexpr uint64_t kReconcileIntervalMs = 1000;
+
+static std::string connect_key(const char* host, uint16_t port) {
+    return std::string(host) + ":" + std::to_string(port);
+}
+
+static uint64_t reconnect_backoff_ms(uint32_t failures) {
+    uint64_t delay = NET_RECONNECT_BASE_MS;
+    for (uint32_t i = 1; i < failures && delay < NET_RECONNECT_MAX_MS; i++)
+        delay = std::min<uint64_t>(delay * 2, NET_RECONNECT_MAX_MS);
+    return delay;
+}
+
+/* 调用方持 connect_queue_mutex。尝试把期望目标入队；
+ * 已排队/在途/退避未到期不重复入队。返回是否新入队。 */
+static bool queue_auto_target_locked(NetworkTransport* t,
+                                     const std::string& key,
+                                     bool count_drop) {
+    auto it = t->auto_targets.find(key);
+    if (it == t->auto_targets.end()) return false;
+    auto& target = it->second;
+    if (target.queued || target.inflight) return false;
+    if (target.next_attempt_ms > monotonic_ms()) return false;
+    if (t->connect_queue.size() >= kConnectQueueMax) {
+        if (count_drop) {
+            t->stats.connects_queue_dropped++;
+            printf("[net_transport] auto-connect queue full, "
+                   "deferring %s (kept for reconcile retry)\n",
+                   key.c_str());
+        }
+        /* 目标保留，稍后对账重试；不刷满队列丢弃计数。 */
+        target.next_attempt_ms = monotonic_ms() + kReconcileIntervalMs;
+        return false;
+    }
+    target.queued = true;
+    t->connect_queue.push_back(key);
+    return true;
+}
 
 static void enqueue_connect(NetworkTransport* t, const char* host,
                             uint16_t port) {
+    bool queued = false;
     {
         std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
-        if (t->connect_worker_stop) return;
-        for (const auto& q : t->connect_queue) {
-            if (q.first == host && q.second == port) {
-                t->stats.connects_deduped++;
-                return;
-            }
-        }
-        if (t->connect_queue.size() >= kConnectQueueMax) {
-            t->stats.connects_queue_dropped++;
-            printf("[net_transport] auto-connect queue full, "
-                   "dropping %s:%u\n", host, port);
+        if (t->connect_worker_stop ||
+            t->lifecycle.load() != NetworkTransport::Lifecycle::kRunning) {
+            t->stats.connects_dropped_not_running++;
             return;
         }
-        t->connect_queue.emplace_back(host, port);
-    }
-    t->connect_queue_cv.notify_one();
-}
-
-static void connect_worker_fn(NetworkTransport* t) {
-    for (;;) {
-        std::pair<std::string, uint16_t> target;
-        {
-            std::unique_lock<std::mutex> lock(t->connect_queue_mutex);
-            t->connect_queue_cv.wait(lock, [t] {
-                return t->connect_worker_stop ||
-                       !t->connect_queue.empty();
-            });
-            if (t->connect_worker_stop) return;
-            target = t->connect_queue.front();
-            t->connect_queue.pop_front();
+        std::string key = connect_key(host, port);
+        auto it = t->auto_targets.find(key);
+        if (it == t->auto_targets.end()) {
+            if (t->auto_targets.size() >= kAutoTargetsMax) {
+                t->stats.connects_queue_dropped++;
+                printf("[net_transport] auto-connect targets full, "
+                       "dropping %s (reconcile will retry)\n",
+                       key.c_str());
+                return;
+            }
+            auto& target = t->auto_targets[key];
+            target.host = host;
+            target.port = port;
+            target.next_attempt_ms = 0;
+        } else if (it->second.queued || it->second.inflight) {
+            t->stats.connects_deduped++;
+            return;
         }
-        net_transport_connect(t, target.first.c_str(), target.second);
+        queued = queue_auto_target_locked(t, key, true);
     }
+    if (queued) t->connect_queue_cv.notify_one();
 }
 
-static void maybe_connect_discovered(NetworkTransport* t,
-                                     const NodeInfo* node) {
-    if (!node->alive || node->ipv4_address == 0) return;
+/* 节点是否应由本端主动建连；是则填 host/port。
+ * joined 回调与周期对账共用同一口径，不维护两套选举。 */
+static bool discovered_target(NetworkTransport* t, const NodeInfo* node,
+                              std::string* host_out, uint16_t* port_out) {
+    if (!node->alive || node->ipv4_address == 0) return false;
     if (t->discovery &&
         discovery_my_name(t->discovery) &&
         strcmp(discovery_my_name(t->discovery), node->name) == 0 &&
         discovery_my_pid(t->discovery) == node->pid)
-        return;  /* 不连自己 */
+        return false;  /* 不连自己 */
 
     /* HELLO 驱动 connect 前校验（discovery 无认证，见其信任契约）：
      * - unicast_port=0 表示对端未启用 TCP，不再默认猜 7700 去连；
      * - loopback/link-local/组播/保留/广播地址不连，防伪造
      *   HELLO 驱动 SSRF 式连接（单播内网地址仍可被伪造指向，
      *   这是无认证发现的已知边界，靠入站白名单兜底）。 */
-    if (node->unicast_port == 0) return;
-    if (addr_class_blocked(ntohl(node->ipv4_address))) return;
+    if (node->unicast_port == 0) return false;
+    if (addr_class_blocked(ntohl(node->ipv4_address))) return false;
 
     /* 双向建连选举（R2）：(name,pid,port) 较小一方发起，
      * 较大一方等对方连入，避免双连接双投递。双方同代码
@@ -728,17 +855,180 @@ static void maybe_connect_discovered(NetworkTransport* t,
         }
         if (cmp == 0 && t->port != node->unicast_port)
             cmp = t->port < node->unicast_port ? -1 : 1;
-        if (cmp > 0) return;  /* 对方发起，本端等连入 */
+        if (cmp > 0) return false;  /* 对方发起，本端等连入 */
     }
 
     struct in_addr a;
     a.s_addr = node->ipv4_address;
     char host[INET_ADDRSTRLEN];
-    if (!inet_ntop(AF_INET, &a, host, sizeof(host))) return;
+    if (!inet_ntop(AF_INET, &a, host, sizeof(host))) return false;
+    *host_out = host;
+    *port_out = node->unicast_port;
+    return true;
+}
 
+static bool has_active_outbound(NetworkTransport* t, const std::string& host,
+                                uint16_t port) {
+    std::lock_guard<std::mutex> lock(t->peers_mutex);
+    for (auto* peer : t->peers) {
+        if (peer->active && peer->outbound &&
+            peer->host == host && peer->port == port)
+            return true;
+    }
+    return false;
+}
+
+/* 电平对账：拓扑里存活且应由本端发起、但尚无出站连接的
+ * 节点，全部登记为期望目标并在到期时入队；已离开拓扑的
+ * 期望目标剪除。joined 丢失、队列满丢弃、connect 失败、
+ * peer 后来断开，都靠这条路径恢复，不依赖边沿事件。 */
+static void reconcile_auto_connect(NetworkTransport* t) {
+    if (!t->discovery ||
+        t->lifecycle.load() != NetworkTransport::Lifecycle::kRunning)
+        return;
+    TopologyGraph* g = new TopologyGraph();
+    if (discovery_copy_topology(t->discovery, g) != 0) {
+        delete g;
+        return;
+    }
+    std::unordered_map<std::string, std::pair<std::string, uint16_t>> desired;
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        std::string host;
+        uint16_t port = 0;
+        if (discovered_target(t, &g->nodes[i], &host, &port))
+            desired[connect_key(host.c_str(), port)] = {host, port};
+    }
+    delete g;
+
+    /* 已连接目标不占期望表；先在 peers 锁下查（不与 queue
+     * 锁嵌套，避免锁序环），竞态由 connect claim 兜底。 */
+    for (auto it = desired.begin(); it != desired.end();) {
+        if (has_active_outbound(t, it->second.first, it->second.second))
+            it = desired.erase(it);
+        else
+            ++it;
+    }
+
+    bool queued_any = false;
+    {
+        std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
+        if (t->connect_worker_stop ||
+            t->lifecycle.load() != NetworkTransport::Lifecycle::kRunning)
+            return;
+        /* 剪除离开拓扑的期望目标（在途的等其完成自理）。 */
+        for (auto it = t->auto_targets.begin();
+             it != t->auto_targets.end();) {
+            if (!it->second.inflight && !desired.count(it->first)) {
+                if (it->second.queued) {
+                    auto& q = t->connect_queue;
+                    q.erase(std::remove(q.begin(), q.end(), it->first),
+                            q.end());
+                }
+                it = t->auto_targets.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto& kv : desired) {
+            auto it = t->auto_targets.find(kv.first);
+            if (it == t->auto_targets.end()) {
+                if (t->auto_targets.size() >= kAutoTargetsMax) {
+                    t->stats.connects_queue_dropped++;
+                    continue;
+                }
+                auto& target = t->auto_targets[kv.first];
+                target.host = kv.second.first;
+                target.port = kv.second.second;
+                target.next_attempt_ms = 0;
+            }
+            queued_any |= queue_auto_target_locked(t, kv.first, false);
+        }
+    }
+    if (queued_any) t->connect_queue_cv.notify_all();
+}
+
+static void connect_worker_fn(NetworkTransport* t) {
+    for (;;) {
+        std::string key;
+        std::string host;
+        uint16_t port = 0;
+        bool do_reconcile = false;
+        {
+            std::unique_lock<std::mutex> lock(t->connect_queue_mutex);
+            for (;;) {
+                if (t->connect_worker_stop) return;
+                bool running =
+                    t->lifecycle.load() ==
+                    NetworkTransport::Lifecycle::kRunning;
+                if (running) {
+                    uint64_t now = monotonic_ms();
+                    /* 到期重试目标重新入队（退避到期）。 */
+                    for (auto& kv : t->auto_targets) {
+                        if (!kv.second.queued && !kv.second.inflight &&
+                            kv.second.next_attempt_ms <= now)
+                            queue_auto_target_locked(t, kv.first, false);
+                    }
+                    if (!t->connect_queue.empty()) {
+                        key = t->connect_queue.front();
+                        t->connect_queue.pop_front();
+                        auto it = t->auto_targets.find(key);
+                        if (it != t->auto_targets.end()) {
+                            it->second.queued = false;
+                            it->second.inflight = true;
+                            host = it->second.host;
+                            port = it->second.port;
+                        }
+                        break;
+                    }
+                    if (t->discovery && now >= t->next_reconcile_ms) {
+                        /* 只让一个 worker 认领本轮对账。 */
+                        t->next_reconcile_ms = now + kReconcileIntervalMs;
+                        do_reconcile = true;
+                        break;
+                    }
+                }
+                /* 定时醒来处理退避到期/对账周期；start/stop/
+                 * destroy/enqueue 另有 notify 立即唤醒。 */
+                t->connect_queue_cv.wait_for(
+                    lock, std::chrono::milliseconds(200));
+            }
+        }
+        if (do_reconcile) {
+            reconcile_auto_connect(t);
+            continue;
+        }
+        if (host.empty()) continue;  /* 目标已被剪除 */
+        /* 自动建连短超时：黑洞洪水不长期占 worker，
+         * 失败靠退避重试；手动 connect 仍 2s。 */
+        int rc = connect_impl(t, host.c_str(), port, 500);
+        {
+            std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
+            auto it = t->auto_targets.find(key);
+            if (it != t->auto_targets.end()) {
+                it->second.inflight = false;
+                if (rc == 0) {
+                    /* 已连上：清除期望；日后断开由对账重发现。 */
+                    t->auto_targets.erase(it);
+                } else if (t->lifecycle.load() ==
+                           NetworkTransport::Lifecycle::kRunning) {
+                    it->second.failures++;
+                    it->second.next_attempt_ms =
+                        monotonic_ms() +
+                        reconnect_backoff_ms(it->second.failures);
+                }
+            }
+        }
+    }
+}
+
+static void maybe_connect_discovered(NetworkTransport* t,
+                                     const NodeInfo* node) {
+    std::string host;
+    uint16_t port = 0;
+    if (!discovered_target(t, node, &host, &port)) return;
     printf("[net_transport] discovered %s \u2192 auto-connect %s:%u\n",
-           node->name, host, node->unicast_port);
-    enqueue_connect(t, host, node->unicast_port);
+           node->name, host.c_str(), port);
+    enqueue_connect(t, host.c_str(), port);
 }
 
 static void discovery_cb(const TopologyGraph* graph, const NodeInfo* node,
@@ -752,6 +1042,215 @@ static void discovery_cb(const TopologyGraph* graph, const NodeInfo* node,
 /* ══════════════════════════════════════════════════════════ */
 /* 公开 API                                                    */
 /* ══════════════════════════════════════════════════════════ */
+
+
+static int connect_impl(NetworkTransport* t, const char* host,
+                        uint16_t port, uint64_t timeout_ms) {
+    if (!t || !host || port == 0) return -1;
+
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    /* inet_pton 严格校验：旧 inet_addr 把非法地址变 255.255.255.255。
+     * host 只接受 IPv4 字面量，不解析 hostname（头文件同口径）。 */
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        t->stats.connects_failed++;
+        return -1;
+    }
+    addr.sin_port = htons(port);
+
+    /* 生命周期门（R4）：未 start / 已 stop 不建连。 */
+    if (t->lifecycle.load() != NetworkTransport::Lifecycle::kRunning) {
+        t->stats.connects_failed++;
+        return -1;
+    }
+    uint64_t gen = t->lifecycle_gen.load();
+
+    std::string claim_key = connect_key(host, port);
+    std::shared_ptr<NetworkTransport::ConnectClaim> claim;
+    {
+        std::unique_lock<std::mutex> lock(t->peers_mutex);
+        /* 已有活跃出站连接：连接真实存在，报成功。入站
+         * peer（对方连入的临时端口）不算已连接目标。 */
+        for (auto* peer : t->peers) {
+            if (peer->active && peer->outbound &&
+                peer->host == host && peer->port == port) {
+                t->stats.connects_deduped++;
+                return 0;
+            }
+        }
+        auto it = t->connect_claims.find(claim_key);
+        if (it != t->connect_claims.end()) {
+            /* claim 共享结果（R4）：等待首个建连完成并
+             * 同报成败。旧实现见 claim 即返回 0，首个
+             * 随后失败时第二调用方假报成功且永不重试。 */
+            claim = it->second;
+            t->stats.connects_deduped++;
+            t->connect_claim_cv.wait(lock, [&claim] { return claim->done; });
+            if (claim->result != 0) t->stats.connects_failed++;
+            return claim->result;
+        }
+        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
+            t->stats.connections_rejected++;
+            t->stats.connects_failed++;
+            return -1;
+        }
+        claim = std::make_shared<NetworkTransport::ConnectClaim>();
+        t->connect_claims[claim_key] = claim;
+    }
+    /* 所有失败路径统一收尾 claim：等待者同报失败。 */
+    auto finish_claim = [&](int result) {
+        {
+            std::lock_guard<std::mutex> lock(t->peers_mutex);
+            auto it = t->connect_claims.find(claim_key);
+            if (it != t->connect_claims.end() && it->second == claim)
+                t->connect_claims.erase(it);
+            claim->result = result;
+            claim->done = true;
+        }
+        t->connect_claim_cv.notify_all();
+        return result;
+    };
+    auto fail = [&]() {
+        t->stats.connects_failed++;
+        return finish_claim(-1);
+    };
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return fail();
+
+    /* 非阻塞 connect + 2s 超时：伪造 HELLO 指向黑洞地址
+     * 不得把建连线程挂到 OS 超时。fcntl 失败即失败，
+     * 不退化为阻塞 connect（R4）。poll 分片检查
+     * lifecycle：stop/destroy 在途即中止，不复活连接。 */
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return fail();
+    }
+    int rc = connect(fd, (struct sockaddr*)&addr, sizeof(addr));
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        return fail();
+    }
+    if (rc < 0) {
+        uint64_t deadline = monotonic_ms() + timeout_ms;
+        bool connected = false;
+        while (monotonic_ms() < deadline) {
+            if (t->lifecycle.load() !=
+                    NetworkTransport::Lifecycle::kRunning ||
+                t->lifecycle_gen.load() != gen)
+                break;
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            int slice = (int)std::min<uint64_t>(
+                50, deadline - monotonic_ms());
+            int pr = poll(&pfd, 1, slice);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr < 0) break;
+            if (pr == 0) continue;
+            int err = 0;
+            socklen_t err_len = sizeof(err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) == 0 &&
+                err == 0)
+                connected = true;
+            break;
+        }
+        if (!connected) {
+            close(fd);
+            return fail();
+        }
+    }
+
+    if (!configure_tcp_socket(fd)) {
+        close(fd);
+        return fail();
+    }
+
+    auto* peer = new PeerConn();
+    peer->host   = host;
+    peer->port   = port;
+    peer->fd     = fd;
+    peer->active = true;
+    /* 出站标记：recv 线程只回收**入站** peer 的空闲；
+     * 半帧停滞双向回收（R4）。last_recv 初始化使口径
+     * 从建连时刻起算。 */
+    peer->outbound = true;
+    peer->last_recv_ms = monotonic_ms();
+    peer->rx_buffer.reserve(kRxChunk);
+
+    {
+        std::lock_guard<std::mutex> lock(t->peers_mutex);
+        /* 发布前复查生命周期：stop 已发生则不入表，
+         * 等待者同报失败，stop 后无连接复活。 */
+        if (t->lifecycle.load() !=
+                NetworkTransport::Lifecycle::kRunning ||
+            t->lifecycle_gen.load() != gen) {
+            close(fd);
+            delete peer;
+            t->stats.connects_failed++;
+            auto it = t->connect_claims.find(claim_key);
+            if (it != t->connect_claims.end() && it->second == claim)
+                t->connect_claims.erase(it);
+            claim->result = -1;
+            claim->done = true;
+            t->connect_claim_cv.notify_all();
+            return -1;
+        }
+        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
+            t->stats.connections_rejected++;
+            close(fd);
+            delete peer;
+            t->stats.connects_failed++;
+            auto it = t->connect_claims.find(claim_key);
+            if (it != t->connect_claims.end() && it->second == claim)
+                t->connect_claims.erase(it);
+            claim->result = -1;
+            claim->done = true;
+            t->connect_claim_cv.notify_all();
+            return -1;
+        }
+        /* peer 入表与 claim 完成同一临界区：等待者拿到
+         * 0 时连接确实已在表内。 */
+        t->peers.push_back(peer);
+        t->stats.connects++;
+        auto it = t->connect_claims.find(claim_key);
+        if (it != t->connect_claims.end() && it->second == claim)
+            t->connect_claims.erase(it);
+        claim->result = 0;
+        claim->done = true;
+    }
+    t->connect_claim_cv.notify_all();
+    return 0;
+}
+
+
+/* 停止核心（调用方持 lifecycle_mutex）：先切状态使新
+ * connect/入队/出站全部被门拒绝，再清队列、停监听与
+ * 收发线程、等在途 connect 中止收尾（其 poll 分片检查
+ * lifecycle，等待者同报失败）、最后关闭全部 peer。
+ * 返回后保证不再建连/发送。 */
+static void stop_transport_locked(
+        NetworkTransport* t,
+        NetworkTransport::Lifecycle final_state) {
+    t->lifecycle.store(final_state);
+    t->lifecycle_gen.fetch_add(1);
+    t->running = false;
+    {
+        std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
+        t->connect_queue.clear();
+        t->auto_targets.clear();
+    }
+    t->connect_queue_cv.notify_all();
+    if (t->listen_fd >= 0) { close(t->listen_fd); t->listen_fd = -1; }
+    if (t->accept_thread.joinable()) t->accept_thread.join();
+    if (t->recv_thread.joinable())   t->recv_thread.join();
+    {
+        std::unique_lock<std::mutex> lock(t->peers_mutex);
+        t->connect_claim_cv.wait(lock, [t] {
+            return t->connect_claims.empty();
+        });
+        for (auto* peer : t->peers) close_peer(t, peer);
+    }
+}
 
 extern "C" {
 
@@ -805,8 +1304,10 @@ NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
         }
     }
 
-    /* 自动建连 worker 先于回调登记启动：回调入队必有人消费 */
-    t->connect_thread = std::thread(connect_worker_fn, t);
+    /* 自动建连 worker 池先于回调登记启动：回调入队必有人
+     * 消费；非 RUNNING 态 worker 只等待不建连（R4）。 */
+    for (int i = 0; i < kConnectWorkers; i++)
+        t->connect_threads.emplace_back(connect_worker_fn, t);
 
     if (dm) {
         discovery_set_unicast_port(dm, t->port);
@@ -822,17 +1323,22 @@ void net_transport_destroy(NetworkTransport* t) {
      * 契约：transport 须先于 discovery 销毁。 */
     if (t->discovery)
         discovery_set_change_callback(t->discovery, nullptr, nullptr);
-    /* 停自动建连 worker：注销回调后无新入队；worker 若正在
-     * connect 最多等其 2s 超时，join 后 peers 才统一清理，
-     * 不与 connect 的 peers 写入竞态。 */
     {
-        std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
-        t->connect_worker_stop = true;
-        t->connect_queue.clear();
+        std::lock_guard<std::mutex> lifecycle_lock(t->lifecycle_mutex);
+        /* 切 DESTROYING 并收尾连接面：在途 connect 中止、
+         * 全部 peer 关闭，之后 worker 池退出。 */
+        stop_transport_locked(
+            t, NetworkTransport::Lifecycle::kDestroying);
+        {
+            std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
+            t->connect_worker_stop = true;
+            t->connect_queue.clear();
+            t->auto_targets.clear();
+        }
+        t->connect_queue_cv.notify_all();
+        for (auto& th : t->connect_threads)
+            if (th.joinable()) th.join();
     }
-    t->connect_queue_cv.notify_one();
-    if (t->connect_thread.joinable()) t->connect_thread.join();
-    if (t->running) net_transport_stop(t);
     for (auto* sub : t->subs) {
         message_bus_unsubscribe_ex(t->bus, sub->topic.c_str(),
                                    bridge_outbound_cb, sub);
@@ -846,60 +1352,71 @@ void net_transport_destroy(NetworkTransport* t) {
 }
 
 int net_transport_start(NetworkTransport* t) {
-    if (!t || t->running) return -1;
+    if (!t) return -1;
+    std::lock_guard<std::mutex> lifecycle_lock(t->lifecycle_mutex);
+    if (t->lifecycle.load() == NetworkTransport::Lifecycle::kRunning ||
+        t->lifecycle.load() == NetworkTransport::Lifecycle::kDestroying)
+        return -1;
 
-    t->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (t->listen_fd < 0) return -1;
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) return -1;
 
     int reuse = 1;
-    setsockopt(t->listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    fcntl(t->listen_fd, F_SETFL, O_NONBLOCK);
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    int flags = fcntl(listen_fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(listen_fd);
+        return -1;
+    }
 
     struct sockaddr_in addr = {};
     addr.sin_family      = AF_INET;
     if (inet_pton(AF_INET, t->bind_addr.c_str(), &addr.sin_addr) != 1) {
-        close(t->listen_fd);
-        t->listen_fd = -1;
+        close(listen_fd);
         return -1;
     }
     addr.sin_port        = htons(t->port);
 
-    if (bind(t->listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        close(t->listen_fd);
-        t->listen_fd = -1;
+    if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        close(listen_fd);
         return -1;
     }
-    if (listen(t->listen_fd, 32) < 0) {
-        close(t->listen_fd);
-        t->listen_fd = -1;
+    if (listen(listen_fd, 32) < 0) {
+        close(listen_fd);
         return -1;
     }
 
+    t->listen_fd = listen_fd;
+    t->lifecycle.store(NetworkTransport::Lifecycle::kRunning);
+    t->lifecycle_gen.fetch_add(1);
     t->running = true;
+    {
+        std::lock_guard<std::mutex> lock(t->connect_queue_mutex);
+        t->next_reconcile_ms = 0;
+    }
+    t->connect_queue_cv.notify_all();
     t->accept_thread = std::thread(accept_thread_fn, t);
     t->recv_thread   = std::thread(recv_thread_fn, t);
 
     printf("[net_transport] listening on %s:%u\n", t->bind_addr.c_str(), t->port);
 
-    /* 启动时扫一遍已有拓扑：本端是选举发起方而对端早已
-     * 在线（joined 已错过）时也能建连（R2）。 */
-    if (t->discovery) {
-        TopologyGraph* g = new TopologyGraph();
-        if (discovery_copy_topology(t->discovery, g) == 0) {
-            for (uint32_t i = 0; i < g->node_count; i++)
-                maybe_connect_discovered(t, &g->nodes[i]);
-        }
-        delete g;
-    }
+    /* 启动时电平对账扫已有拓扑：本端是选举发起方而对端
+     * 早已在线（joined 已错过或 start 前被丢弃）时补连；
+     * 之后 worker 周期对账持续兜底（R4）。 */
+    reconcile_auto_connect(t);
     return 0;
 }
 
 void net_transport_stop(NetworkTransport* t) {
-    if (!t || !t->running) return;
-    t->running = false;
-    if (t->listen_fd >= 0) { close(t->listen_fd); t->listen_fd = -1; }
-    if (t->accept_thread.joinable()) t->accept_thread.join();
-    if (t->recv_thread.joinable())   t->recv_thread.join();
+    if (!t) return;
+    std::lock_guard<std::mutex> lifecycle_lock(t->lifecycle_mutex);
+    auto state = t->lifecycle.load();
+    if (state == NetworkTransport::Lifecycle::kStopped ||
+        state == NetworkTransport::Lifecycle::kDestroying)
+        return;
+    /* CREATED 态 stop 同样切 STOPPED：之后 joined/手动
+     * connect/出站全被门拒绝，直到再次 start。 */
+    stop_transport_locked(t, NetworkTransport::Lifecycle::kStopped);
     printf("[net_transport] stopped\n");
 }
 
@@ -952,10 +1469,20 @@ enum class InboundAllowOwner { kExplicit, kSubscription };
 static int allow_inbound_owner(NetworkTransport* t, const char* topic,
                                InboundAllowOwner owner) {
     if (!t || !topic || !topic[0]) return -1;
-    if (net_topic_is_sensitive(topic))
+    if (net_topic_is_sensitive(topic)) {
+        /* 所有者边界自守（R4）：订阅意图不得开启敏感
+         * topic，net 层直接拒绝，不靠调用方把关；敏感
+         * 开启只有显式 API / 环境变量两条路。 */
+        if (owner == InboundAllowOwner::kSubscription) {
+            printf("[net_transport] WARNING: subscription allow "
+                   "rejected for sensitive topic '%s' (explicit "
+                   "allow required)\n", topic);
+            return -1;
+        }
         printf("[net_transport] WARNING: explicitly allowing "
                "unauthenticated remote inbound sensitive topic '%s'\n",
                topic);
+    }
     std::lock_guard<std::mutex> lock(t->bridge_mutex);
     auto& refs = t->inbound_topics[topic];
     if (owner == InboundAllowOwner::kExplicit) refs.explicit_refs++;
@@ -995,108 +1522,15 @@ int net_transport_disallow_inbound_subscription(NetworkTransport* t, const char*
 }
 
 int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) {
-    if (!t || !host || port == 0) return -1;
-
-    struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    /* inet_pton 严格校验：旧 inet_addr 把非法地址变 255.255.255.255 */
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) return -1;
-    addr.sin_port = htons(port);
-
-    std::string claim_key = std::string(host) + ":" + std::to_string(port);
-    {
-        std::lock_guard<std::mutex> lock(t->peers_mutex);
-        /* 去重 + claim（R3 落 POSIX）：已有活跃出站连接或另一
-         * 线程正在建连同目标，视为已连接；claim 占位消除
-         * 检查与建连之间的竞态窗口。入站 peer（对方连入的
-         * 临时端口）不算已连接目标。 */
-        for (auto* peer : t->peers) {
-            if (peer->active && peer->outbound &&
-                peer->host == host && peer->port == port) {
-                t->stats.connects_deduped++;
-                return 0;
-            }
-        }
-        if (t->connect_claims.count(claim_key)) {
-            t->stats.connects_deduped++;
-            return 0;
-        }
-        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
-            t->stats.connections_rejected++;
-            return -1;
-        }
-        t->connect_claims.insert(claim_key);
-    }
-    auto release_claim = [&]() {
-        std::lock_guard<std::mutex> lock(t->peers_mutex);
-        t->connect_claims.erase(claim_key);
-    };
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { release_claim(); return -1; }
-
-    /* 非阻塞 connect + 2s 超时（R3 落 POSIX）：伪造 HELLO
-     * 指向黑洞地址不得把建连线程挂到 OS 超时。 */
-    fcntl(fd, F_SETFL, O_NONBLOCK);
-    int rc = connect(fd, (struct sockaddr*)&addr, sizeof(addr));
-    if (rc < 0 && errno != EINPROGRESS) {
-        close(fd);
-        release_claim();
-        return -1;
-    }
-    if (rc < 0) {
-        struct pollfd pfd = { fd, POLLOUT, 0 };
-        int pr;
-        do { pr = poll(&pfd, 1, NET_CONNECT_TIMEOUT_MS); }
-        while (pr < 0 && errno == EINTR);
-        int err = 0;
-        socklen_t err_len = sizeof(err);
-        if (pr <= 0 ||
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) < 0 ||
-            err != 0) {
-            close(fd);
-            release_claim();
-            return -1;
-        }
-    }
-
-    configure_tcp_socket(fd);
-
-    auto* peer = new PeerConn();
-    peer->host   = host;
-    peer->port   = port;
-    peer->fd     = fd;
-    peer->active = true;
-    /* 出站标记（R3 落 POSIX）：recv 线程只回收**入站** peer
-     * 的空闲/半帧；出站对端只收不发不算死亡。last_recv
-     * 初始化使半帧/空闲口径从建连时刻起算。 */
-    peer->outbound = true;
-    peer->last_recv_ms = monotonic_ms();
-    peer->rx_buffer.reserve(kRxChunk);
-
-    {
-        std::lock_guard<std::mutex> lock(t->peers_mutex);
-        t->connect_claims.erase(claim_key);
-        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
-            t->stats.connections_rejected++;
-            close(fd);
-            delete peer;
-            return -1;
-        }
-        t->peers.push_back(peer);
-        t->stats.connects++;
-    }
-    return 0;
+    return connect_impl(t, host, port, NET_CONNECT_TIMEOUT_MS);
 }
 
 int net_transport_disconnect(NetworkTransport* t, const char* host, uint16_t port) {
-    if (!t) return -1;
+    if (!t || !host) return -1;
     std::lock_guard<std::mutex> lock(t->peers_mutex);
     for (auto* p : t->peers) {
-        if (p->host == host && p->port == port) {
-            p->active = false;
-            if (p->fd >= 0) { close(p->fd); p->fd = -1; }
-            t->stats.disconnects++;
+        if (p->active && p->host == host && p->port == port) {
+            close_peer(t, p);  /* disconnects 只在 active 跌落时记一次 */
             return 0;
         }
     }
@@ -1112,7 +1546,27 @@ int net_transport_connection_count(NetworkTransport* t) {
 }
 
 void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats) {
-    if (t && stats) *stats = t->stats;
+    if (!stats) return;
+    if (!t) {
+        std::memset(stats, 0, sizeof(*stats));
+        return;
+    }
+    stats->bytes_sent = t->stats.bytes_sent.load();
+    stats->bytes_received = t->stats.bytes_received.load();
+    stats->msgs_sent = t->stats.msgs_sent.load();
+    stats->msgs_received = t->stats.msgs_received.load();
+    stats->connects = t->stats.connects.load();
+    stats->disconnects = t->stats.disconnects.load();
+    stats->send_errors = t->stats.send_errors.load();
+    stats->msgs_rejected_topic = t->stats.msgs_rejected_topic.load();
+    stats->msgs_rejected_frame = t->stats.msgs_rejected_frame.load();
+    stats->connections_rejected = t->stats.connections_rejected.load();
+    stats->peers_timed_out = t->stats.peers_timed_out.load();
+    stats->connects_deduped = t->stats.connects_deduped.load();
+    stats->connects_queue_dropped = t->stats.connects_queue_dropped.load();
+    stats->connects_failed = t->stats.connects_failed.load();
+    stats->connects_dropped_not_running =
+        t->stats.connects_dropped_not_running.load();
 }
 
 } /* extern "C" */

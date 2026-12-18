@@ -21,10 +21,13 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <thread>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 
 static std::atomic<int> g_received{0};
 static std::atomic<int> g_bad{0};
@@ -538,7 +541,14 @@ int main(void) {
           "forged GOODBYE (wrong source IP) kicked peer");
     CHECK(discovery_rejected_packets(dm) >= rejected0 + 2,
           "forged GOODBYE not counted");
-    /* 真 GOODBYE（name+pid+源 IP 全对）生效 */
+    /* 伪造 GOODBYE 错 unicast_port 同样踢不掉（R4 补绑端口） */
+    BeaconOpts bye_port; bye_port.type = 2; bye_port.port = 9998;
+    auto bye_port_pkt = build_beacon(bye_port);
+    discovery_handle_packet(dm, bye_port_pkt.data(),
+                            bye_port_pkt.size(), &from);
+    CHECK(peer_alive(dm, "peer1"),
+          "forged GOODBYE (wrong port) kicked peer");
+    /* 真 GOODBYE（name+pid+源 IP+端口全对）生效 */
     discovery_handle_packet(dm, pkt.data(), pkt.size(), &from);
     CHECK(!peer_alive(dm, "peer1"), "genuine GOODBYE ignored");
     CHECK(g_left.load() == 1, "left callback not fired");
@@ -1019,6 +1029,283 @@ int main(void) {
         net_transport_stop(j);
         net_transport_destroy(j);
         message_bus_destroy(bus_j);
+    }
+
+    /* ── R4: claim 共享结果 + 生命周期 + subscription 敏感门 ── */
+    {
+        MessageBus* bus_k = message_bus_create("net_test_k");
+        MessageBus* bus_l = message_bus_create("net_test_l");
+        NetworkTransport* k =
+            net_transport_create("127.0.0.1", 17810, bus_k, nullptr);
+        NetworkTransport* l =
+            net_transport_create("127.0.0.1", 17811, bus_l, nullptr);
+        CHECK(k != nullptr && l != nullptr, "create k/l");
+        CHECK(net_transport_bridge_topic(k, "net/r4") == 0, "bridge r4");
+        CHECK(net_transport_allow_inbound_topic(l, "net/r4") == 0,
+              "allow r4");
+        std::atomic<int> r4_rx{0};
+        std::atomic<int> r4_control_rx{0};
+        message_bus_subscribe(bus_l, "net/r4", count_cb, &r4_rx);
+        message_bus_subscribe(bus_l, "control/cmd", count_cb,
+                              &r4_control_rx);
+        CHECK(net_transport_start(l) == 0, "start l");
+        /* 未 start：手动 connect 拒绝，不假报成功 */
+        CHECK(net_transport_connect(k, "127.0.0.1", 17811) != 0,
+              "connect before start pretended success");
+        CHECK(net_transport_start(k) == 0, "start k");
+        CHECK(net_transport_connect(k, "127.0.0.1", 17811) == 0,
+              "connect k->l failed");
+        CHECK(message_bus_publish(bus_k, "net/r4", "net_test",
+                                  "one", 3) == 0, "publish r4 one");
+        CHECK(wait_until(r4_rx, 1, 2000), "r4 frame not delivered");
+
+        /* 并发同目标黑洞：两调用方都必须报失败（旧 claim
+         * 见占位即返回 0，第二调用方假报成功）。 */
+        NetTransportStats kst0{};
+        net_transport_get_stats(k, &kst0);
+        std::atomic<int> bh_rc1{-99}, bh_rc2{-99};
+        auto bh_t0 = std::chrono::steady_clock::now();
+        std::thread th1([&] {
+            bh_rc1 = net_transport_connect(k, "10.255.255.1", 17899);
+        });
+        std::thread th2([&] {
+            bh_rc2 = net_transport_connect(k, "10.255.255.1", 17899);
+        });
+        th1.join();
+        th2.join();
+        auto bh_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - bh_t0).count();
+        CHECK(bh_rc1.load() != 0 && bh_rc2.load() != 0,
+              "concurrent blackhole connect false success");
+        CHECK(bh_ms < 3500, "concurrent blackhole connect unbounded");
+        CHECK(net_transport_connection_count(k) == 1,
+              "blackhole connect created phantom connection");
+        NetTransportStats kst{};
+        net_transport_get_stats(k, &kst);
+        CHECK(kst.connects_failed >= kst0.connects_failed + 2,
+              "connect failures not counted for both callers");
+
+        /* subscription 敏感门下沉：直调 API 拒绝敏感登记，
+         * 非敏感订阅登记仍可用，显式 allow 仍可开启。 */
+        CHECK(net_transport_allow_inbound_subscription(
+                  l, "control/cmd") != 0,
+              "subscription allow opened sensitive topic");
+        CHECK(net_transport_allow_inbound_subscription(
+                  l, "vehicle/cmd/set") != 0,
+              "subscription allow opened cmd-segment topic");
+        CHECK(net_transport_allow_inbound_subscription(
+                  l, "net/subonly") == 0,
+              "subscription allow rejected non-sensitive topic");
+        CHECK(net_transport_disallow_inbound_subscription(
+                  l, "net/subonly") == 0,
+              "subscription disallow failed");
+        int raw = raw_connect(17811);
+        CHECK(raw >= 0, "raw connect l failed");
+        CHECK(send_all(raw, build_frame("control/cmd", "evil",
+                                        [](Message&) {})),
+              "raw control send failed");
+        usleep(300000);
+        CHECK(r4_control_rx.load() == 0,
+              "sensitive frame delivered via subscription path");
+        CHECK(net_transport_allow_inbound_topic(l, "control/cmd") == 0,
+              "explicit sensitive allow failed");
+        CHECK(send_all(raw, build_frame("control/cmd", "ok",
+                                        [](Message&) {})),
+              "raw control send 2 failed");
+        CHECK(wait_until(r4_control_rx, 1, 2000),
+              "explicitly allowed sensitive frame not delivered");
+        CHECK(net_transport_disallow_inbound_topic(l, "control/cmd") == 0,
+              "explicit sensitive disallow failed");
+        close(raw);
+
+        /* stop 语义：关 peer、拒手动 connect、桥接不出站 */
+        net_transport_stop(k);
+        CHECK(net_transport_connection_count(k) == 0,
+              "stop kept peers connected");
+        CHECK(net_transport_connect(k, "127.0.0.1", 17811) != 0,
+              "connect after stop pretended success");
+        int rx_before = r4_rx.load();
+        message_bus_publish(bus_k, "net/r4", "net_test", "stop", 4);
+        usleep(300000);
+        CHECK(r4_rx.load() == rx_before,
+              "bridge sent after stop");
+        /* stop 后可 restart 并重新建连出站 */
+        CHECK(net_transport_start(k) == 0, "restart k failed");
+        CHECK(net_transport_connect(k, "127.0.0.1", 17811) == 0,
+              "connect after restart failed");
+        message_bus_publish(bus_k, "net/r4", "net_test", "two", 3);
+        CHECK(wait_until(r4_rx, rx_before + 1, 2000),
+              "frame after restart not delivered");
+        net_transport_stop(k);
+        net_transport_stop(l);
+        net_transport_destroy(k);
+        net_transport_destroy(l);
+        message_bus_destroy(bus_k);
+        message_bus_destroy(bus_l);
+    }
+
+    /* ── R4: 自动建连绑生命周期 + 电平对账重试恢复 ────────── */
+    {
+        /* 自动建连目标不得是 loopback（地址类别门），取本机
+         * 首个非 loopback IPv4 作为对端地址，raw 服务端绑
+         * 0.0.0.0 同端口。无此类地址时跳过成功恢复段。 */
+        std::string local_ip;
+        struct ifaddrs* ifs = nullptr;
+        if (getifaddrs(&ifs) == 0) {
+            for (auto* ifa = ifs; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr ||
+                    ifa->ifa_addr->sa_family != AF_INET ||
+                    (ifa->ifa_flags & IFF_LOOPBACK))
+                    continue;
+                char buf[INET_ADDRSTRLEN] = {};
+                auto* sin = (struct sockaddr_in*)ifa->ifa_addr;
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf,
+                              sizeof(buf))) {
+                    local_ip = buf;
+                    break;
+                }
+            }
+            freeifaddrs(ifs);
+        }
+        if (!local_ip.empty()) {
+            MessageBus* bus_m = message_bus_create("net_test_m");
+            DiscoveryManager* dm_m =
+                discovery_create("aaa_r4", CAP_SUBSCRIBER);
+            NetworkTransport* m =
+                net_transport_create("127.0.0.1", 17812, bus_m, dm_m);
+            CHECK(m != nullptr, "create m");
+            BeaconOpts peer; peer.name = "zzz_r4peer"; peer.pid = 4301;
+            peer.port = 17813;
+            auto ppkt = build_beacon(peer);
+            struct sockaddr_in from_peer{};
+            from_peer.sin_family = AF_INET;
+            from_peer.sin_port = htons(5501);
+            inet_pton(AF_INET, local_ip.c_str(), &from_peer.sin_addr);
+            /* create 后 start 前 joined：不建连，丢弃计数 */
+            discovery_handle_packet(dm_m, ppkt.data(), ppkt.size(),
+                                    &from_peer);
+            usleep(300000);
+            CHECK(net_transport_connection_count(m) == 0,
+                  "auto-connect before start");
+            NetTransportStats mst{};
+            net_transport_get_stats(m, &mst);
+            CHECK(mst.connects_dropped_not_running >= 1,
+                  "pre-start auto-connect drop not counted");
+            CHECK(mst.connects_failed == 0,
+                  "connect attempted before start");
+            /* start 后电平对账扫拓扑补连：对端尚无服务，
+             * connect 失败计数（证明不是只靠 joined 边沿） */
+            CHECK(net_transport_start(m) == 0, "start m");
+            CHECK(wait_stats(m, &NetTransportStats::connects_failed,
+                             1, 3000),
+                  "reconcile did not attempt connect after start");
+            CHECK(net_transport_connection_count(m) == 0,
+                  "phantom connection to dead peer");
+            /* 对端服务起来后，退避重试自动连上（无新 joined） */
+            int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(listen_fd >= 0, "r4 raw listen socket failed");
+            int reuse = 1;
+            setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                       sizeof(reuse));
+            struct sockaddr_in saddr{};
+            saddr.sin_family = AF_INET;
+            saddr.sin_port = htons(17813);
+            saddr.sin_addr.s_addr = INADDR_ANY;
+            CHECK(bind(listen_fd, (struct sockaddr*)&saddr,
+                       sizeof(saddr)) == 0 &&
+                  listen(listen_fd, 4) == 0, "r4 raw listen failed");
+            bool reconnected = false;
+            for (int i = 0; i < 600; i++) {
+                if (net_transport_connection_count(m) == 1) {
+                    reconnected = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(reconnected,
+                  "level reconcile retry never reconnected");
+            int srv = accept(listen_fd, nullptr, nullptr);
+            CHECK(srv >= 0, "r4 raw accept failed");
+            /* stop 后新 joined 不建连、不出站 */
+            net_transport_stop(m);
+            CHECK(net_transport_connection_count(m) == 0,
+                  "stop kept auto-connected peer");
+            close(srv);
+            NetTransportStats mst2{};
+            net_transport_get_stats(m, &mst2);
+            BeaconOpts peer2; peer2.name = "zzz_r4peer2";
+            peer2.pid = 4302; peer2.port = 17813;
+            auto p2pkt = build_beacon(peer2);
+            discovery_handle_packet(dm_m, p2pkt.data(), p2pkt.size(),
+                                    &from_peer);
+            usleep(600000);
+            CHECK(net_transport_connection_count(m) == 0,
+                  "auto-connect after stop");
+            NetTransportStats mst3{};
+            net_transport_get_stats(m, &mst3);
+            CHECK(mst3.connects_dropped_not_running >
+                      mst2.connects_dropped_not_running,
+                  "post-stop auto-connect drop not counted");
+            /* restart 靠拓扑对账重连（无新 joined 边沿） */
+            CHECK(net_transport_start(m) == 0, "restart m");
+            bool again = false;
+            for (int i = 0; i < 400; i++) {
+                if (net_transport_connection_count(m) == 1) {
+                    again = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(again, "restart reconcile did not reconnect");
+            net_transport_stop(m);
+            net_transport_destroy(m);
+            close(listen_fd);
+            discovery_destroy(dm_m);
+            message_bus_destroy(bus_m);
+        } else {
+            std::printf("[test] no non-loopback IPv4, "
+                        "reconcile-recovery segment skipped\n");
+        }
+    }
+
+    /* ── R4: 出站 peer 半帧停滞回收（空闲仍不误杀） ───────── */
+    {
+        setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        MessageBus* bus_n = message_bus_create("net_test_n");
+        NetworkTransport* n =
+            net_transport_create("127.0.0.1", 17814, bus_n, nullptr);
+        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        CHECK(n != nullptr && net_transport_start(n) == 0, "start n");
+        int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(listen_fd >= 0, "n raw listen socket failed");
+        int reuse = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                   sizeof(reuse));
+        struct sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_port = htons(17815);
+        inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr);
+        CHECK(bind(listen_fd, (struct sockaddr*)&saddr,
+                   sizeof(saddr)) == 0 &&
+              listen(listen_fd, 4) == 0, "n raw listen failed");
+        CHECK(net_transport_connect(n, "127.0.0.1", 17815) == 0,
+              "n outbound connect failed");
+        int srv = accept(listen_fd, nullptr, nullptr);
+        CHECK(srv >= 0, "n raw accept failed");
+        /* 只发 2 字节帧长后停滞：半帧超时（600/6=100ms）回收 */
+        const char partial[2] = {0, 0};
+        CHECK(send(srv, partial, sizeof(partial), MSG_NOSIGNAL) == 2,
+              "partial send failed");
+        CHECK(wait_stats(n, &NetTransportStats::peers_timed_out,
+                         1, 3000),
+              "outbound partial frame never reclaimed");
+        CHECK(net_transport_connection_count(n) == 0,
+              "outbound partial peer still counted connected");
+        close(srv);
+        close(listen_fd);
+        net_transport_stop(n);
+        net_transport_destroy(n);
+        message_bus_destroy(bus_n);
     }
 
     std::printf("network transport boundary tests: PASS\n");

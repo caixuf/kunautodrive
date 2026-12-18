@@ -56,13 +56,23 @@
  *      不是跨机授权），只能经显式 allow API 或环境变量开启，
  *      且启动日志明示该未认证注入面已打开。
  * 拒绝一律计数（NetTransportStats.msgs_rejected_*），不静默。
- * 连接面：上限 32、入站 per-peer 空闲/半帧超时回收（默认空闲
- * 60s、半帧 10s，FLOW_NET_PEER_IDLE_TIMEOUT_MS 可调；出站 peer
- * 对端只收不发不算死亡，不被空闲回收）、connect 非阻塞带
- * 2s 超时且并发同目标 claim 去重；discovery 自动建连由
- * (name,pid,port) 较小一方发起、经内部队列异步执行（发现回调
- * 不持锁建连，黑洞地址不堵回调/注销），避免双向双连接
- * （手动双向 connect 仍是两条连接，已知限制）。
+ * 连接面：上限 32、per-peer 半帧超时回收（默认半帧 10s；
+ * 入站另有空闲超时默认 60s，FLOW_NET_PEER_IDLE_TIMEOUT_MS
+ * 可调；出站 peer 对端只收不发不算死亡，不被空闲回收，
+ * 但半帧停滞同样回收）、connect 非阻塞带 2s 超时；并发
+ * 同目标 claim 去重时等待者与首个建连同报成败，绝不假报
+ * 成功（R4）。discovery 自动建连由 (name,pid,port) 较小
+ * 一方发起、经内部队列异步执行（发现回调不持锁建连，
+ * 黑洞地址不堵回调/注销），避免双向双连接（手动双向
+ * connect 仍是两条连接，已知限制）；joined 边沿之外另有
+ * 电平对账：运行期周期扫描拓扑，队列满丢弃/connect 失败
+ * 的存活目标按指数退避（NET_RECONNECT_BASE_MS 起、
+ * NET_RECONNECT_MAX_MS 封顶）重试，不因一次丢失永久不连。
+ * 生命周期（R4）：create 后为未启动态，discovery joined
+ * 不建连、手动 connect 拒绝、桥接不出站；start 后才建连/
+ * 出站（启动时扫拓扑补连）；stop 清自动建连队列、拒绝
+ * 新 connect、关闭全部 peer 并停止出站，stop 返回后不再
+ * 建连/发送；stop 后可再次 start，靠拓扑对账重连。
  * 信任模型边界：白名单只限制「能注入哪些 topic」，不证明对端
  * 身份；同局域网攻击者仍可连上监听端口注入白名单内 topic、
  * 洪水占满连接上限。bind 默认收紧为 127.0.0.1，跨机部署必须
@@ -118,10 +128,17 @@ NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
 /** 销毁传输层，断开所有连接 */
 void net_transport_destroy(NetworkTransport* t);
 
-/** 启动传输层（创建监听 socket + 连接线程 + 接收线程） */
+/**
+ * 启动传输层：监听入站、启动接收/accept 线程、扫拓扑补连。
+ * 已在运行返回 -1；stop 后可再次 start（靠拓扑对账重连）。
+ */
 int net_transport_start(NetworkTransport* t);
 
-/** 停止传输层 */
+/**
+ * 停止传输层：清自动建连队列与重试状态、拒绝新 connect、
+ * 关闭全部 peer、停止桥接出站。返回后不再建连/发送；
+ * 在途 connect 被中止并向全部等待者报失败。
+ */
 void net_transport_stop(NetworkTransport* t);
 
 /* ══════════════════════════════════════════════════════════ */
@@ -157,7 +174,9 @@ int net_transport_disallow_inbound_topic(NetworkTransport* t, const char* topic)
 /**
  * 订阅意图的入站登记（transport_subscribe 专用，R3 分账）：
  * 与显式/环境变量引用分开计数，退订时以同名 disallow 回收
- * 本所有者的一份引用。敏感 topic 不得经此登记（调用方把关）。
+ * 本所有者的一份引用。敏感 topic 经此登记由 net 层直接
+ * 拒绝返回 -1（R4 所有者边界自守，不靠调用方把关）：
+ * 敏感开启只有显式 allow API / 环境变量两条路。
  */
 int net_transport_allow_inbound_subscription(NetworkTransport* t, const char* topic);
 int net_transport_disallow_inbound_subscription(NetworkTransport* t, const char* topic);
@@ -183,9 +202,11 @@ static inline bool net_topic_is_sensitive(const char* topic) {
 
 /**
  * 手动连接到指定远端节点（discovery 集成时会自动调用）。
- * @param host  远端 IP 或 hostname
+ * 仅 RUNNING 态可建连：未 start / 已 stop 返回 -1。
+ * 并发同目标只建一条连接，等待者与首个建连同报成败。
+ * @param host  远端 IPv4 字面量（不解析 hostname）
  * @param port  远端端口
- * @return 0 成功, -1 失败
+ * @return 0 成功（连接真实存在）, -1 失败
  */
 int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port);
 
@@ -213,7 +234,9 @@ typedef struct {
     uint64_t connections_rejected;  /**< 超 NET_MAX_CONNECTIONS 被拒连接 */
     uint64_t peers_timed_out;       /**< 空闲/半帧超时被回收的 peer */
     uint64_t connects_deduped;      /**< 并发/重复 connect 被 claim/队列去重 */
-    uint64_t connects_queue_dropped; /**< 自动建连队列满被丢弃（R3） */
+    uint64_t connects_queue_dropped; /**< 自动建连队列满被丢弃（R3；目标保留待对账重试） */
+    uint64_t connects_failed;        /**< connect 失败（含超时/拒绝/非运行态） */
+    uint64_t connects_dropped_not_running; /**< 非运行态自动建连被丢弃（R4） */
 } NetTransportStats;
 
 void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats);

@@ -353,8 +353,8 @@ static int topology_update(DiscoveryManager* dm, const NodeInfo* node,
         /* 身份绑定（R2 IP + R3 端口）：存活节点 IP/unicast_port
          * 不得被同 name+pid 的 beacon 覆盖——旧实现整表覆盖，
          * 伪造 HELLO 即可把已有节点改指向攻击者（同 IP 异
-         * 端口同样能改连接目标/给死节点续命），GOODBYE 三
-         * 绑定反而保护劫持者。合法重启 pid 必变；换 IP/端口
+         * 端口同样能改连接目标/给死节点续命），GOODBYE 绑定
+         * 反而保护劫持者。合法重启 pid 必变；换 IP/端口
          * 等节点超时/死亡后复活路径接受（最迟
          * DISC_NODE_TIMEOUT_MS）。topics/caps 存活期更新
          * 仍放行（节点运行期 advertise 新 topic 是常态）。 */
@@ -520,9 +520,10 @@ void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
             break;
         }
         case DISC_MSG_GOODBYE: {
-            /* 踢人必须 name+pid+源 IP 三者与拓扑记录一致：
-             * 旧实现只比 name，一包伪造 GOODBYE 踢任意节点。
-             * CRC 不是认证，同 IP 同 pid 的冒充仍在信任边界外
+            /* 踢人必须 name+pid+源 IP+unicast_port 四者与
+             * 拓扑记录一致（R4 补绑端口）：旧实现只比 name，
+             * 一包伪造 GOODBYE 踢任意节点。CRC 不是认证，
+             * 同 IP 同 pid 同端口的冒充仍在信任边界外
              * （见 discovery.h），但随手伪造已被挡住。 */
             NodeInfo left;
             bool matched = false;
@@ -531,7 +532,8 @@ void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
                 NodeInfo* n = &dm->topology.nodes[i];
                 if (strcmp(n->name, node.name) == 0 &&
                     n->pid == node.pid &&
-                    n->ipv4_address == node.ipv4_address) {
+                    n->ipv4_address == node.ipv4_address &&
+                    n->unicast_port == node.unicast_port) {
                     if (n->alive) {
                         n->alive = false;
                         left = *n;

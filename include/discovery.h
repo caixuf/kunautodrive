@@ -17,7 +17,7 @@
  * CRC32 只防随机损坏、不是认证：同组播域内任何人都能伪造
  * beacon。本层靠严格校验 + 绑定收窄伪造面：精确长度、版本/
  * 类型/caps 校验、name/topic 强制 NUL 结尾、源 IP 以 recvaddr
- * 为准、GOODBYE 必须 name+pid+源 IP 三者与拓扑记录一致才
+ * 为准、GOODBYE 必须 name+pid+源 IP+unicast_port 四者与拓扑记录一致才
  * 踢人、存活节点身份绑定（同 name+pid 异源 IP 的 HELLO/
  * HEARTBEAT 拒绝并计数，不覆盖已有记录的 IP/端口；节点
  * 死亡/超时后才接受新 IP 复活，合法换 IP 最迟等超时窗口）、

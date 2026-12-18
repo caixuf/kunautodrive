@@ -48,7 +48,6 @@ typedef struct {
     bool             remote_bridged;
     int              subscriber_count;    /* 本 topic 订阅登记数 */
     bool             inbound_allow_held;  /* 订阅登记的入站 allow 在册 */
-    int              explicit_inbound_refs; /* 显式授权登记数 */
 } TopicRoute;
 
 /* ── Transport 内部结构 ──────────────────────────────────── */
@@ -621,25 +620,12 @@ int transport_allow_remote_inbound(Transport* t, const char* topic) {
                   "(policy/discovery), not pretending success", topic);
         return ERR_IO;
     }
-    /* 先在路由表预留显式引用再登记 net 层（R3）：路由表满
-     * 时显式失败，不留 net 层已登记却无人记账的泄漏引用。 */
-    pthread_mutex_lock(&t->mutex);
-    TopicRoute* r = find_or_create_route(t, topic);
-    if (!r) {
-        pthread_mutex_unlock(&t->mutex);
-        LOG_ERROR("transport",
-                  "allow remote inbound '%s': route table full", topic);
-        return ERR_TABLE_FULL;
-    }
-    r->explicit_inbound_refs++;
-    pthread_mutex_unlock(&t->mutex);
-
-    if (net_transport_allow_inbound_topic(t->net_transport, topic) != 0) {
-        pthread_mutex_lock(&t->mutex);
-        if (r->explicit_inbound_refs > 0) r->explicit_inbound_refs--;
-        pthread_mutex_unlock(&t->mutex);
+    /* 单一权威（R4）：显式引用只记在 net 层一份账，
+     * transport 不再镜像计数——双账时直调 net API 与
+     * transport API 交错 allow/disallow 会漂移卡死。
+     * 入站放行不依赖路由表，不再为记账预留 route。 */
+    if (net_transport_allow_inbound_topic(t->net_transport, topic) != 0)
         return ERR_IO;
-    }
     LOG_WARN("transport",
              "explicitly allowing unauthenticated remote inbound "
              "topic '%s'", topic);
@@ -649,33 +635,14 @@ int transport_allow_remote_inbound(Transport* t, const char* topic) {
 int transport_disallow_remote_inbound(Transport* t, const char* topic) {
     if (!t || !topic) return ERR_INVALID_PARAM;
     if (!t->net_transport) return ERR_IO;
-    /* 只抵扣显式引用（R3 分账）：无显式引用直接拒绝，
-     * 不扣订阅意图/env 的那一份。先预扣再撤销 net 层，
-     * net 层失败回滚预扣。 */
-    pthread_mutex_lock(&t->mutex);
-    TopicRoute* r = NULL;
-    for (int i = 0; i < t->route_count; i++) {
-        if (strcmp(t->routes[i].topic, topic) == 0) {
-            r = &t->routes[i];
-            break;
-        }
-    }
-    if (!r || r->explicit_inbound_refs <= 0) {
-        pthread_mutex_unlock(&t->mutex);
+    /* 只抵扣 net 层显式引用：无显式引用返回 NOT_FOUND，
+     * 不扣订阅意图/env 的那一份（net 层分账保证）。 */
+    if (net_transport_disallow_inbound_topic(t->net_transport, topic) != 0) {
         LOG_WARN("transport",
                  "disallow remote inbound '%s': no explicit "
                  "reference to revoke (subscription/env refs "
                  "are not touched)", topic);
         return ERR_NOT_FOUND;
-    }
-    r->explicit_inbound_refs--;
-    pthread_mutex_unlock(&t->mutex);
-
-    if (net_transport_disallow_inbound_topic(t->net_transport, topic) != 0) {
-        pthread_mutex_lock(&t->mutex);
-        r->explicit_inbound_refs++;
-        pthread_mutex_unlock(&t->mutex);
-        return ERR_IO;
     }
     return 0;
 }
