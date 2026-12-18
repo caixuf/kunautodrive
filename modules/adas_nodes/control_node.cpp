@@ -273,36 +273,49 @@ static void on_fusion(const Message* msg, void* user_data) {
     /* cJSON parsing (fusion/localization now publishes cJSON) */
     {
         cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-        if (root) {
-            /* vehicle/state 近期到达时不覆盖（同 behavior/planning 的修复） */
-            uint64_t now = clock_now_us();
-            bool vstate_recent = (g.last_vstate_us != 0 && now - g.last_vstate_us < 200000ULL);
-            if (!vstate_recent) {
-                cJSON* j;
-                j = cJSON_GetObjectItemCaseSensitive(root, "v");
-                if (cJSON_IsNumber(j)) {
-                    double fv = j->valuedouble;
-                    /* 速度异常值过滤：EKF 偶尔输出速度尖峰（>50 m/s），
-                     * 直接使用会触发 ROAD_GUARD 刹车。丢弃明显异常值，
-                     * 保持上一帧速度（control 20Hz，丢失一帧速度无影响）。 */
-                    if (fv >= -10.0 && fv <= 50.0)
-                        g.current_speed = fv;
-                }
-                j = cJSON_GetObjectItemCaseSensitive(root, "x");
-                if (cJSON_IsNumber(j)) g.ego_x = j->valuedouble;
-                j = cJSON_GetObjectItemCaseSensitive(root, "y");
-                if (cJSON_IsNumber(j)) g.ego_y = j->valuedouble;
-                j = cJSON_GetObjectItemCaseSensitive(root, "z");
-                if (cJSON_IsNumber(j)) g.ego_z = j->valuedouble;
-                j = cJSON_GetObjectItemCaseSensitive(root, "grade");
-                if (cJSON_IsNumber(j)) g.road_grade = j->valuedouble;
-                j = cJSON_GetObjectItemCaseSensitive(root, "heading");
-                if (cJSON_IsNumber(j)) g.ego_heading = j->valuedouble;
-                j = cJSON_GetObjectItemCaseSensitive(root, "yaw_rate");
-                if (cJSON_IsNumber(j)) g.ego_yaw_rate = j->valuedouble;
-            }
-            cJSON_Delete(root);
+        if (!root) return;
+        /* 内容有效性门（⑭ R4，与 safety on_fusion 同口径单源）：
+         * x/y/v/heading 必填、有限且在物理量程内（fusion 三个发布点
+         * 均带全四字段），缺字段/越界整帧拒绝且不刷新 has_fusion/
+         * last_fusion——旧实现任意可解析 JSON 都刷新鲜度、x/y/heading
+         * 只查 IsNumber，1e308 位姿照常入 ego 状态。z 在场时同查。 */
+        cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+        cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+        cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "v");
+        cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "heading");
+        cJSON* jz = cJSON_GetObjectItemCaseSensitive(root, "z");
+        bool ok = cJSON_IsNumber(jx) && cJSON_IsNumber(jy) &&
+                  cJSON_IsNumber(jv) && cJSON_IsNumber(jh) &&
+                  (!jz || cJSON_IsNumber(jz)) &&
+                  safety_fusion_state_in_range(
+                      jx->valuedouble, jy->valuedouble, jv->valuedouble,
+                      jh->valuedouble, jz != nullptr,
+                      jz ? jz->valuedouble : 0.0);
+        if (!ok) { cJSON_Delete(root); return; }
+        /* vehicle/state 近期到达时不覆盖（同 behavior/planning 的修复） */
+        uint64_t now = clock_now_us();
+        bool vstate_recent = (g.last_vstate_us != 0 && now - g.last_vstate_us < 200000ULL);
+        if (!vstate_recent) {
+            /* 速度尖峰过滤保留：EKF 偶尔输出 >50 m/s 尖峰，直接使用
+             * 会触发 ROAD_GUARD 刹车；量程门内但超此窗只丢速度一帧，
+             * 位姿照常更新（control 20Hz，丢失一帧速度无影响）。 */
+            if (jv->valuedouble >= -10.0 && jv->valuedouble <= 50.0)
+                g.current_speed = jv->valuedouble;
+            g.ego_x = jx->valuedouble;
+            g.ego_y = jy->valuedouble;
+            if (jz) g.ego_z = jz->valuedouble;
+            cJSON* j;
+            j = cJSON_GetObjectItemCaseSensitive(root, "grade");
+            if (cJSON_IsNumber(j) && isfinite(j->valuedouble) &&
+                j->valuedouble >= -1.0 && j->valuedouble <= 1.0)
+                g.road_grade = j->valuedouble;
+            g.ego_heading = jh->valuedouble;
+            j = cJSON_GetObjectItemCaseSensitive(root, "yaw_rate");
+            if (cJSON_IsNumber(j) && isfinite(j->valuedouble) &&
+                j->valuedouble >= -10.0 && j->valuedouble <= 10.0)
+                g.ego_yaw_rate = j->valuedouble;
         }
+        cJSON_Delete(root);
         g.has_fusion = 1;
         g.last_fusion_us = clock_now_us();
     }
@@ -1556,8 +1569,9 @@ static void on_mrm_request(const Message* msg, void* user_data) {
     cJSON* stop = cJSON_GetObjectItemCaseSensitive(root, "automation_stop");
     cJSON* tk = cJSON_GetObjectItemCaseSensitive(root, "takeover");
     cJSON* st = cJSON_GetObjectItemCaseSensitive(root, "state");
-    /* tor 形态门（⑭ R3，与 safety 同口径）：空 {}/垃圾/类型错误不是
-     * tor 流量，整帧忽略，不动 mrm_active/锁存。 */
+    /* tor 形态门（⑭ R3，R4 收紧，与 safety 同口径）：空 {}/垃圾/类型
+     * 错误不是 tor 流量，state/takeover 单独在场也不算，整帧忽略，
+     * 不动 mrm_active/锁存。 */
     if (!safety_mrm_message_is_tor_shaped(
             cJSON_IsBool(a), cJSON_IsBool(stop), cJSON_IsBool(tk),
             cJSON_IsString(st) && safety_mrm_state_is_known(st->valuestring))) {

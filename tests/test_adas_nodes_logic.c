@@ -768,8 +768,14 @@ static void test_safety_r3_tor_shape_grace_conf(void) {
               "legacy active-only tor is shaped");
     ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1,0,0), 1,
               "automation_stop bool is shaped");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,0,1), 1,
-              "known state string is shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,0,1), 0,
+              "R4: state-only (publish_tor shape) must not feed heartbeat");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,1,0), 0,
+              "R4: takeover-only must not feed heartbeat");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,1,1), 0,
+              "R4: takeover+state without stop/active bool not shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,1,1,1), 1,
+              "real publish_mrm four-field shape accepted");
     ASSERT_EQ(safety_mrm_state_is_known("ACTIVE"), 1, "ACTIVE known");
     ASSERT_EQ(safety_mrm_state_is_known("OFF"), 1, "OFF known");
     ASSERT_EQ(safety_mrm_state_is_known("DRIVER_TAKEOVER"), 1, "TAKEOVER known");
@@ -835,6 +841,67 @@ static void test_safety_r3_tor_shape_grace_conf(void) {
     ASSERT_EQ(safety_log_rate_limit_due(500ULL, 1000000ULL,
                                         SAFETY_LOG_RATE_LIMIT_US), 1,
               "clock rollback due");
+    PASS();
+}
+
+/* ⑭ R4 负例：两席 R3 一般级绕过/静默面必须被拒。 */
+static void test_safety_r4_shape_grace_brake_range(void) {
+    TEST("safety R4: 形态门 bool + 宽限周期制动 + fusion 量程");
+    /* 形态门：真实 publish_mrm/旧版合格，publish_tor 误路由形态拒绝 */
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,1,1,1), 1,
+              "publish_mrm four fields shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,0,0,0), 1,
+              "legacy active-only shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1,0,0), 1,
+              "automation_stop-only shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,0,1), 0,
+              "state-only (publish_tor) must not refresh heartbeat");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,1,1), 0,
+              "takeover+state without bool stop/active rejected");
+
+    /* 宽限周期制动：陈旧阈值后首发、100ms 节拍、首帧/到期/运动中停 */
+    const unsigned long long t0 = 20000000ULL;
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 50000ULL, t0, 0, 0, 0.0, 0), 0,
+              "within rule-stale window no grace brake yet");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 100001ULL, t0, 0, 0, 0.0, 0), 1,
+              "first grace brake after stale threshold");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 150000ULL, t0, 0, 0, 0.0,
+                                              t0 + 100001ULL), 0,
+              "grace brake rate-limited to 100ms");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 200001ULL, t0, 0, 0, 0.0,
+                                              t0 + 100001ULL), 1,
+              "grace brake repeats every 100ms");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 3000000ULL, t0, 1, 0, 0.0, 0), 0,
+              "after first frame no grace brake");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + SAFETY_STARTUP_GRACE_US,
+                                              t0, 0, 0, 0.0, 0), 0,
+              "grace expiry hands over to watchdog, no grace brake");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 3000000ULL, t0, 0, 1, 5.0, 0), 0,
+              "proven moving: watchdog path, not grace brake");
+
+    /* fusion 量程：合法位姿/UTM/多圈航向过，1e308 与越界拒 */
+    ASSERT_EQ(safety_fusion_state_in_range(100.0, -50.0, 10.0, 1.57, 1, 5.0), 1,
+              "normal fusion state in range");
+    ASSERT_EQ(safety_fusion_state_in_range(500000.0, 9300000.0, 0.0, 0.0, 0, 0.0), 1,
+              "UTM-scale coordinates in range");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 5.0, 100.0, 0, 0.0), 1,
+              "unwrapped multi-turn heading in range");
+    ASSERT_EQ(safety_fusion_state_in_range(1e308, 0.0, 0.0, 0.0, 0, 0.0), 0,
+              "x=1e308 rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, -1e308, 0.0, 0.0, 0, 0.0), 0,
+              "y=-1e308 rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 0.0, 1e308, 0, 0.0), 0,
+              "heading=1e308 rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 101.0, 0.0, 0, 0.0), 0,
+              "v above range rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, -51.0, 0.0, 0, 0.0), 0,
+              "v below range rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 0.0, 0.0, 1, 1e308), 0,
+              "z=1e308 rejected when present");
+    ASSERT_EQ(safety_fusion_state_in_range(NAN, 0.0, 0.0, 0.0, 0, 0.0), 0,
+              "NaN x rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, INFINITY, 0.0, 0, 0.0), 0,
+              "Inf v rejected");
     PASS();
 }
 
@@ -2971,6 +3038,7 @@ int main(void) {
     test_timeout_watchdog_latch_r2();
     test_automation_stop_latch_r2();
     test_safety_r3_tor_shape_grace_conf();
+    test_safety_r4_shape_grace_brake_range();
     test_pwm_nonfinite_fail_closed();
 
     printf("\n═══ Trajectory Swept Collision Check (W3) ═══\n");

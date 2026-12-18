@@ -92,7 +92,11 @@ static inline int safety_param_in_range(double value, double lo_exclusive,
 /** 日志限频间隔（us）：恢复被门挡住等持续状态不得每控制周期刷屏。 */
 #define SAFETY_LOG_RATE_LIMIT_US 5000000ULL
 
-/** 启动宽限是否生效：首帧未到 + 宽限窗内 + 未证明运动中。 */
+/** 启动宽限是否生效：首帧未到 + 宽限窗内 + 未证明运动中。
+ *  口径（⑭ R4 明说）：宽限随每次 run() 重启重武装，不只是首次启动；
+ *  重启时若 fusion 已死、车辆实际运动但状态不新鲜，L3 最多被抑制
+ *  5s——但宽限窗内有周期制动 hold（见下），出口不静默、车辆被刹住，
+ *  不是放行窗口。新鲜状态证明运动中则根本不享宽限。 */
 static inline int safety_startup_grace_active(unsigned long long now_us,
                                               unsigned long long run_start_us,
                                               int ever_received_rule,
@@ -103,6 +107,27 @@ static inline int safety_startup_grace_active(unsigned long long now_us,
     /* 新鲜状态证明运动中：不是启动歧义，超时立即判，不享宽限 */
     if (state_fresh && isfinite(speed) && fabs(speed) > 0.5) return 0;
     return 1;
+}
+
+/** 宽限窗周期制动间隔（us），与 MRM 停驶周期强制同节拍。 */
+#define SAFETY_STARTUP_GRACE_BRAKE_INTERVAL_US 100000ULL
+/** 宽限窗内是否到期下发制动 hold（⑭ R4）：宽限只抑制 L3 升级，
+ *  不得连出口一起静默——control 从启动就缺席且无 model 帧时，旧实现
+ *  最长 5s 无任何指令（旧口径 2s），执行器保持上一帧/默认状态不可知。
+ *  首帧 rule 陈旧阈值（100ms）后开始、每 100ms 一帧全刹 hold，直到
+ *  首帧到达或宽限到期（到期走看门狗 L3+紧急刹）。接管/MRM 停驶的
+ *  周期强制由调用方另行处理，本判定只管宽限本身。 */
+static inline int safety_startup_grace_brake_due(unsigned long long now_us,
+                                                 unsigned long long run_start_us,
+                                                 int ever_received_rule,
+                                                 int state_fresh, double speed,
+                                                 unsigned long long last_brake_us) {
+    if (!safety_startup_grace_active(now_us, run_start_us, ever_received_rule,
+                                     state_fresh, speed))
+        return 0;
+    if (now_us - run_start_us <= SAFETY_RULE_STALE_US) return 0;
+    if (last_brake_us == 0 || now_us < last_brake_us) return 1;
+    return (now_us - last_brake_us) >= SAFETY_STARTUP_GRACE_BRAKE_INTERVAL_US;
 }
 
 /** 限频日志是否到期：last_log_us==0（从未打）或间隔已满；时钟回拨到期。 */
@@ -116,6 +141,39 @@ static inline int safety_log_rate_limit_due(unsigned long long now_us,
 /** 机动分类口径单源：control 分类器与 safety 证据共用，禁止两处手抄漂移。 */
 #define SAFETY_MANEUVER_KAPPA_ABS 0.12
 #define SAFETY_MANEUVER_REVERSE_V (-0.05)
+
+/* ── fusion 状态量程契约（⑭ R4）──────────────────────────────────
+ * 内容新鲜度不只查有限：x/y/heading=1e308 有限但不可信，照常刷新
+ * 新鲜度会让保护面（TTC/gap/停稳证明）建立在垃圾位姿上，与 ⑪⑫
+ * 「有限+量程」同口径。界是物理 sanity 界、不是地图范围：x/y 容
+ * UTM 量级（东距 ~5e5、北距至 ~9.3e6，界取半个地球周长量级
+ * 2e7m，平方不溢出）；z 容地表海拔全域；heading 是 EKF 未 wrap 的
+ * 累积航向（多圈累积合法），界取 1e6 rad（1rad/s 持续转 11 天才
+ * 够，cos/sin 精度无碍）；v 与 R3 已落地的 [-50,100] 一致。
+ * safety 与 control 两个 on_fusion 共用同一份，禁止手抄分叉。 */
+#define SAFETY_FUSION_POS_ABS_MAX_M       20000000.0
+#define SAFETY_FUSION_Z_MIN_M             (-1000.0)
+#define SAFETY_FUSION_Z_MAX_M             10000.0
+#define SAFETY_FUSION_SPEED_MIN_MPS       (-50.0)
+#define SAFETY_FUSION_SPEED_MAX_MPS       100.0
+#define SAFETY_FUSION_HEADING_ABS_MAX_RAD 1000000.0
+/** fusion 状态四字段有限且在物理量程内（z 可选，在场时同查）。 */
+static inline int safety_fusion_state_in_range(double x, double y,
+                                               double v, double heading,
+                                               int has_z, double z) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(v) || !isfinite(heading))
+        return 0;
+    if (fabs(x) > SAFETY_FUSION_POS_ABS_MAX_M ||
+        fabs(y) > SAFETY_FUSION_POS_ABS_MAX_M)
+        return 0;
+    if (v < SAFETY_FUSION_SPEED_MIN_MPS || v > SAFETY_FUSION_SPEED_MAX_MPS)
+        return 0;
+    if (fabs(heading) > SAFETY_FUSION_HEADING_ABS_MAX_RAD) return 0;
+    if (has_z && (!isfinite(z) || z < SAFETY_FUSION_Z_MIN_M ||
+                  z > SAFETY_FUSION_Z_MAX_M))
+        return 0;
+    return 1;
+}
 
 /** 到达新鲜度：stamp 为 0（从未到达）或时钟回拨 → 不新鲜。 */
 static inline int safety_arrival_is_fresh(unsigned long long now_wall_us,
@@ -190,12 +248,18 @@ static inline int safety_automation_stop_next(int current,
     }
     return current;
 }
-/** tor 消息形态校验（⑭ R3）：只有携带可识别 tor 字段的消息才算 tor
- *  心跳、才许刷新 mrm_wall_us。空 {}、垃圾字段、字段类型错误
- *  （active="yes"、automation_stop=1）都不是 tor 流量——旧实现任何可
- *  解析 JSON 都刷心跳，tor 死后空消息以 >1Hz 到达即可把陈旧升级
- *  喂活永不触发，与空消息清锁存同族。state 须是 tor 状态机已知值，
- *  未知字符串不算。旧版 tor 只发 active（bool）仍算形态合格。 */
+/** tor 消息形态校验（⑭ R3，R4 收紧）：只有携带 tor 停驶 bool 的
+ *  消息才算 tor 心跳、才许刷新 mrm_wall_us。空 {}、垃圾字段、字段
+ *  类型错误（active="yes"、automation_stop=1）都不是 tor 流量——旧
+ *  实现任何可解析 JSON 都刷心跳，tor 死后空消息以 >1Hz 到达即可把
+ *  陈旧升级喂活永不触发，与空消息清锁存同族。
+ *  R4：state/takeover 单独在场不再算形态合格。真实 publish_mrm 恒发
+ *  active+automation_stop+takeover+state 四字段、旧版恒发 active，
+ *  state-only/takeover-only 在生产者契约里不存在；而 tor 的
+ *  publish_tor 载荷恰是 state+countdown 形态，一旦误路由到
+ *  safety/mrm_request，R3 口径下心跳被永久喂活、陈旧升级永不触发，
+ *  正是本门要封的同族。state 只作锁存转移的辅助校验（OFF/ACTIVE
+ *  判定），不单独背书心跳。 */
 static inline int safety_mrm_state_is_known(const char* state) {
     if (!state) return 0;
     return strcmp(state, "OFF") == 0 || strcmp(state, "ACTIVE") == 0 ||
@@ -207,7 +271,9 @@ static inline int safety_mrm_message_is_tor_shaped(int has_active_bool,
                                                    int has_stop_bool,
                                                    int has_takeover_bool,
                                                    int state_known) {
-    return has_active_bool || has_stop_bool || has_takeover_bool || state_known;
+    (void)has_takeover_bool;
+    (void)state_known;
+    return has_active_bool || has_stop_bool;
 }
 
 /** mrm 心跳陈旧（tor 曾发布后死亡）：当前为 0 时升级为 2（MRM 下限）；
