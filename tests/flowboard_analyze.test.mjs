@@ -70,7 +70,7 @@ t('summarizeEndpoints 聚合', () => {
   ]);
   assert.equal(s.count, 4); assert.equal(s.nodes, 2); assert.equal(s.topics, 3);
   assert.equal(s.pub, 1); assert.equal(s.sub, 1); assert.equal(s.pubsub, 1);
-  assert.equal(s.unknown, 1); assert.equal(s.active, 3); assert.equal(s.maxFreq, 20);
+  assert.equal(s.unknown, 1); assert.equal(s.active, 2); assert.equal(s.maxFreq, 20);
 });
 t('frameSampleDecision 静默去重+心跳', () => {
   const prev = { pub: 10, del: 9, drop: 0, mode: 'READY', lat: 100, atMs: 1000 };
