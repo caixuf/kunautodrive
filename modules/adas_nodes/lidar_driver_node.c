@@ -317,7 +317,7 @@ static int lidar_execute(TaskBase* task) {
          * 未统计而非确证零丢，登记后续刀。 */
         obs_list.source = (uint8_t)PERCEPTION_SOURCE_LIDAR_DRIVER;
         obs_list.degraded = (uint8_t)perception_degraded_bits(
-            0, g.dry_run, 0, PERCEPTION_TS_OK);
+            0, g.dry_run, 0, PERCEPTION_TS_OK, 0);
         obs_list.dropped_nonfinite = 0;
         g.obstacles_published += (uint64_t)cnt;
 

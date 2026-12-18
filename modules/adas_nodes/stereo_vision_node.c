@@ -457,7 +457,7 @@ static int stereo_execute(TaskBase* task) {
         /* R6 整帧盖章：source=stereo，degraded 按本帧丢点/ts。 */
         obs_list.source = (uint8_t)PERCEPTION_SOURCE_STEREO;
         obs_list.degraded = (uint8_t)perception_degraded_bits(
-            nonfinite, 0, 0, frame_ts_kind);
+            nonfinite, 0, 0, frame_ts_kind, 0);
         obs_list.dropped_nonfinite = nonfinite;
         g.obstacles_published += (uint64_t)cnt;
 

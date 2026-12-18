@@ -186,7 +186,6 @@ static void test_pre_sensors(void) {
     BevSensorInput sin;
     sin.points = pts;
     sin.n_points = 5;
-    sin.lidar_intensity = 0.85f;
     sin.camera_visibility = 0.9f;
     sin.ego_speed = 15.0f;
 
@@ -289,7 +288,6 @@ static void test_cnn_native_inference(void) {
     BevSensorInput sin;
     sin.points = pts;
     sin.n_points = pt_idx;
-    sin.lidar_intensity = 0.85f;
     sin.camera_visibility = 1.0f;
     sin.ego_speed = 10.0f;
 
@@ -451,7 +449,7 @@ static void test_sensor_cloud_stats_r4(void) {
     {
         BevPreConfig cfg6 = cfg; cfg6.channels = 6;
         BevSensorPoint hot = {10.0f, 0.0f, 0.0f, 3e38f};
-        BevSensorInput sin = {&hot, 1, 0.85f, 1.0f, 0.0f};
+        BevSensorInput sin = {&hot, 1, 1.0f, 0.0f};
         static float feat[6 * 128 * 128];
         size_t nf = bev_pre_rasterize_sensors(&cfg6, &sin, feat);
         CHECK(nf > 0);
@@ -481,7 +479,7 @@ static void test_sensor_cloud_stats_r4(void) {
         CHECK(valid == 0 && nonfinite == 100);
         static float feat[64];
         BevSensorPoint one = {10.0f, 0.0f, 0.0f, 0.5f};
-        BevSensorInput sin = {&one, 1, 0.85f, 1.0f, 0.0f};
+        BevSensorInput sin = {&one, 1, 1.0f, 0.0f};
         CHECK(bev_pre_rasterize_sensors(&bad, &sin, feat) == 0);
         CHECK(bev_pre_rasterize(&bad, 0, 0, 0.0, NULL, 0, feat) == 0);
         bad = cfg; bad.range_x = 1e308;
@@ -508,7 +506,7 @@ static void test_sensor_cloud_stats_r4(void) {
         CHECK(bev_pre_rasterize(&small, 0, 0, 0.0, &obs, 1, feat3) ==
               (size_t)(3 * 4 * 4));
         BevSensorPoint one = {1.0f, 0.0f, 0.0f, 0.5f};
-        BevSensorInput sin = {&one, 1, 0.85f, 1.0f, 0.0f};
+        BevSensorInput sin = {&one, 1, 1.0f, 0.0f};
         float feat6[6 * 4 * 4];
         small.channels = 1;
         CHECK(bev_pre_rasterize_sensors(&small, &sin, feat6) == 0);
@@ -526,6 +524,29 @@ static void test_sensor_cloud_stats_r4(void) {
         CHECK(v == 0 && nf == 6 && og == 0);
         bev_pre_sensor_cloud_stats(&small, NULL, 0, &v, &nf, &og);
         CHECK(v == 0 && nf == 0 && og == 0);
+        /* R8 camera_visibility 直调毒化：有限大值钳 [0,1]，
+         * 特征最大值不得超 1（两席探针 1e30→feat 9.86e29）；
+         * NaN/负值归 0 不毒化。 */
+        small.channels = 6;
+        sin.camera_visibility = 1e30f;
+        sin.ego_speed = 1e30f;
+        CHECK(bev_pre_rasterize_sensors(&small, &sin, feat6) ==
+              (size_t)(6 * 4 * 4));
+        float mx = 0.0f;
+        for (size_t i = 0; i < (size_t)(6 * 4 * 4); i++)
+            if (feat6[i] > mx) mx = feat6[i];
+        CHECK(mx <= 1.0f);
+        CHECK(mx > 0.0f);
+        sin.camera_visibility = NAN;
+        sin.ego_speed = NAN;
+        CHECK(bev_pre_rasterize_sensors(&small, &sin, feat6) ==
+              (size_t)(6 * 4 * 4));
+        mx = 0.0f;
+        for (size_t i = 0; i < (size_t)(6 * 4 * 4); i++) {
+            CHECK(isfinite(feat6[i]));
+            if (feat6[i] > mx) mx = feat6[i];
+        }
+        CHECK(mx <= 1.0f);
     }
     printf("PASS test_sensor_cloud_stats_r4\n");
 }

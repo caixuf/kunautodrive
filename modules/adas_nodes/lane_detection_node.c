@@ -134,35 +134,53 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
-    /* ⑪ R2 内容有效性：lane_width/lane_count 缺失或越界不置 has_、不刷新 */
-    {
-        cJSON* jw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
-        cJSON* jc = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
-        if (!cJSON_IsNumber(jw) || !isfinite(jw->valuedouble) ||
-            jw->valuedouble < 0.5 || jw->valuedouble > 10.0 ||
-            !cJSON_IsNumber(jc) || !isfinite(jc->valuedouble) ||
-            jc->valuedouble < 1.0 || jc->valuedouble > 16.0) {
-            if (++g.bad_frame_count % 50 == 1)
-                LOG_WARN("lane_detection",
-                         "road/geometry content invalid (bad=%u) — not refreshing",
-                         g.bad_frame_count);
-            cJSON_Delete(root);
-            return;
-        }
+    /* ⑪ R2+R8 内容有效性：lane_count 须整数/lane_width 在域
+     * （单源 perception_road_geometry_ok，与 perception/bev
+     * 同口径）；curve_* 在场须有限在域、缺失回默认 0——
+     * 部分帧不得保留旧曲线参数被新帧整表续命（两席 G4
+     * 同族）。任一无效整帧不置 has_、不刷新。 */
+    cJSON* jw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
+    cJSON* jc = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
+    cJSON* js = cJSON_GetObjectItemCaseSensitive(root, "curve_start_x");
+    cJSON* jl = cJSON_GetObjectItemCaseSensitive(root, "curve_length_m");
+    cJSON* jo = cJSON_GetObjectItemCaseSensitive(root, "curve_offset_m");
+    int curve_ok = 1;
+    double curve_start_x = 0.0, curve_length_m = 0.0, curve_offset_m = 0.0;
+    if (js) {
+        if (cJSON_IsNumber(js) && isfinite(js->valuedouble) &&
+            fabs(js->valuedouble) <= 1000000.0)
+            curve_start_x = js->valuedouble;
+        else curve_ok = 0;
     }
-    cJSON* j;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_start_x")) && cJSON_IsNumber(j))
-        g.curve_start_x = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_length_m")) && cJSON_IsNumber(j))
-        g.curve_length_m = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_offset_m")) && cJSON_IsNumber(j))
-        g.curve_offset_m = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "lane_width")) && cJSON_IsNumber(j))
-        g.lane_width = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "lane_count")) && cJSON_IsNumber(j))
-        g.lane_count = (int)j->valuedouble;
-    g.has_road_geometry = 1;
+    if (jl) {
+        if (cJSON_IsNumber(jl) && isfinite(jl->valuedouble) &&
+            jl->valuedouble >= 0.0 && jl->valuedouble <= 1000000.0)
+            curve_length_m = jl->valuedouble;
+        else curve_ok = 0;
+    }
+    if (jo) {
+        if (cJSON_IsNumber(jo) && isfinite(jo->valuedouble) &&
+            fabs(jo->valuedouble) <= 10000.0)
+            curve_offset_m = jo->valuedouble;
+        else curve_ok = 0;
+    }
+    if (!cJSON_IsNumber(jw) || !cJSON_IsNumber(jc) || !curve_ok ||
+        !perception_road_geometry_ok(jc->valuedouble, jw->valuedouble)) {
+        if (++g.bad_frame_count % 50 == 1)
+            LOG_WARN("lane_detection",
+                     "road/geometry content invalid (bad=%u) — not refreshing",
+                     g.bad_frame_count);
+        cJSON_Delete(root);
+        return;
+    }
+    g.curve_start_x = curve_start_x;
+    g.curve_length_m = curve_length_m;
+    g.curve_offset_m = curve_offset_m;
+    g.lane_width = jw->valuedouble;
+    g.lane_count = (int)jc->valuedouble;
+    /* 先写戳后置 has，防主循环读到 wall=0（R7 同族竞态） */
     g.last_road_geometry_wall_us = clock_now_monotonic_wall_us();
+    g.has_road_geometry = 1;
     cJSON_Delete(root);
 }
 
@@ -232,9 +250,11 @@ static int lane_detection_execute(TaskBase* task) {
         usleep((unsigned long)period_us);
         if (task->should_stop) break;
 
-        /* ⑪ 新鲜度门：road/geometry 是静态输入（2.5s 重发，容忍 5s），
-         * ego 是动态输入（500ms）。任一陈旧停发，不拿旧几何+旧 ego
-         * 配新时间戳复读。 */
+        /* ⑪ 新鲜度门：road/geometry 在本节点是静态**主输入**
+         * （2.5s 重发，容忍 PERCEPTION_STATIC_INPUT_MAX_AGE_US
+         * =5s；与 perception/bev 的辅助窗 15s 是两个窗，R8
+         * 拆分），ego 是动态输入（500ms）。任一陈旧停发，
+         * 不拿旧几何+旧 ego 配新时间戳复读。 */
         {
             uint64_t now_wall_us = clock_now_monotonic_wall_us();
             if (!perception_input_fresh(g.last_road_geometry_wall_us, now_wall_us,

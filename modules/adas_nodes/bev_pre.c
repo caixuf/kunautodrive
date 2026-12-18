@@ -229,18 +229,27 @@ size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
         float val1 = 0.5f * (inten + norm_z);
         if (val1 > feat[i1]) feat[i1] = val1;
 
-        /* ch2: 相机前向锥能见度响应（x > 0 且 |y| <= 1.732 * x） */
+        /* ch2: 相机前向锥能见度响应（x > 0 且 |y| <= 1.732 * x）。
+         * R8 直调防御：camera_visibility 域 [0,1]，有限大值
+         * （1e30）曾整图毒化特征面（两席探针实锤），非有限/
+         * 超域钳制与节点回调值域门同口径纵深防御。 */
         size_t i2 = idx(cfg, 2, iy, ix);
         if (p->x > 0.0f && fabsf(p->y) <= p->x * 1.7320508f) {
             float dist = sqrtf(p->x * p->x + p->y * p->y);
-            float cam_vis = input->camera_visibility * (1.0f - dist / 70.0f);
+            float vis = input->camera_visibility;
+            if (!isfinite(vis) || vis < 0.0f) vis = 0.0f;
+            if (vis > 1.0f) vis = 1.0f;
+            float cam_vis = vis * (1.0f - dist / 70.0f);
             if (cam_vis < 0.0f) cam_vis = 0.0f;
+            if (cam_vis > 1.0f) cam_vis = 1.0f;
             if (cam_vis > feat[i2]) feat[i2] = cam_vis;
         }
 
         /* ch3: 纵向运动/速度先验 */
         size_t i3 = idx(cfg, 3, iy, ix);
-        float v_norm = fabsf(input->ego_speed) / (float)(cfg->v_scale > 0 ? cfg->v_scale : 30.0);
+        float v_norm = isfinite(input->ego_speed)
+            ? fabsf(input->ego_speed) / (float)(cfg->v_scale > 0 ? cfg->v_scale : 30.0)
+            : 0.0f;
         if (v_norm > 1.0f) v_norm = 1.0f;
         if (v_norm > feat[i3]) feat[i3] = v_norm;
 

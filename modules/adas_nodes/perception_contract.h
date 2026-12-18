@@ -115,7 +115,12 @@
  *        FAKE_SOURCE=dry_run/真值/直通、DEGRADED_MODALITY=
  *        主模态失效的降级模态帧（雷达单独出帧）、
  *        TS_UNVERIFIED=本帧采样时刻缺失/未来被钳（陈旧门
- *        部分失效）。完好真实帧 degraded 必须为 0。
+ *        部分失效）、AUX_STALE=本帧辅助输入曾到达但已陈旧
+ *        （或 sensor 位姿从未到达）而回退默认/真值 ego
+ *        （R8，见 §9）。完好真实帧 degraded 必须为 0。
+ *        AUX_STALE 是 R8 新增位：R8 前的消费方按未知位判
+ *        盖章不一致→降级，方向 fail-closed，不会把回退帧
+ *        当完好帧。
  *      - dropped_nonfinite（uint32）：本帧丢弃的坏点数（非累计），
  *        与 debug 累计账对账。
  *      盖章走 perception_degraded_bits() 纯函数组装位掩码，
@@ -131,16 +136,32 @@
  *      source 与真实帧同值，靠 FAKE 位区分，perception_
  *      source_is_fake() 只判 source 自带假源（GT/直通），
  *      判不了这两类，消费方不得只调它判假。
- *   9. 辅助输入新鲜度（R7）：主输入之外的缓存输入（sensor/
- *      lidar 位姿与强度、sensor/camera 能见度、road/geometry
- *      车道参数）同样不得永不过期。动态辅助输入龄期上限
- *      PERCEPTION_INPUT_MAX_AGE_US，静态 road/geometry 上限
- *      PERCEPTION_STATIC_INPUT_MAX_AGE_US（flowsim 按 sim
- *      cycle 重发，墙钟间隔可远超名义 2.5s，见常量注释）；
- *      内容无效（关键字段非有限）不刷新；陈旧/从未到达时
- *      回退到无辅助输入的既有默认（真值 ego / 默认标量 /
- *      默认车道参数），并计数 aux_stale_count 进 debug 面，
- *      不拿旧辅助值冒充当前量测。
+ *   9. 辅助输入新鲜度（R7，R8 收盖章/值域/计数口径）：主输入
+ *      之外的缓存输入（sensor/lidar 位姿、sensor/camera
+ *      能见度、road/geometry 车道参数）同样不得永不过期。
+ *      动态辅助输入龄期上限 PERCEPTION_INPUT_MAX_AGE_US，
+ *      静态辅助 road/geometry 上限
+ *      PERCEPTION_AUX_STATIC_MAX_AGE_US（flowsim 按 sim
+ *      cycle 重发，墙钟间隔可远超名义 2.5s，见常量注释；
+ *      与 lane_detection 把 road/geometry 当**主输入**的
+ *      PERCEPTION_STATIC_INPUT_MAX_AGE_US 是两个窗，R8
+ *      拆分——R7 共用常量把主输入停发门静默放宽 5s→15s）。
+ *      内容无效不刷新：关键字段非有限**或超值域**（位姿
+ *      perception_aux_pose_ok、camera intensity
+ *      perception_camera_intensity_ok、road/geometry
+ *      perception_road_geometry_ok 且 oneway 缺失回默认 0
+ *      不保留旧值、lane_count 须整数）均不置 has、不刷戳。
+ *      判定单源 perception_aux_state()（NEVER/FRESH/STALE，
+ *      两节点不许手抄复制）：曾到达但陈旧而回退默认的帧
+ *      必须置 AUX_STALE 位随帧下发（R8——只进 debug 计数
+ *      时消费方按帧无从区分回退帧与完好帧）；sensor 位姿
+ *      从未到达回退真值 ego 同样置位（真值参与的帧不得
+ *      以完好真实帧下发），但不进 aux_stale_count（该计数
+ *      只数曾到达陈旧）。aux_stale_count 按**确将发布的
+ *      帧**计数、一帧多路陈旧只计一次（R8，旧口径按评估
+ *      次数计，停发周期也计数、跨节点不可比）。从未到达
+ *      的标量/车道辅助回退默认是合法编排形态（无 camera
+ *      节点等），不置位不计数。不拿旧辅助值冒充当前量测。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
@@ -155,13 +176,19 @@ extern "C" {
 
 /* 主输入最大龄期：与 ⑫ perception_fusion max_age=500ms 对齐。 */
 #define PERCEPTION_INPUT_MAX_AGE_US        500000ull
-/* 静态输入（road/geometry）最大龄期。flowsim 按 sim cycle
- * 重发（150 cycle，名义 2.5s 墙钟），sim 推进慢于墙钟时
- * 墙钟间隔随之拉长，故静态窗取 15s 留慢 sim 余量，发布方
- * 真死仍 15s 内显形。（R7 首版 5s 窗管线误触发陈旧，根因
- * 是回调在推理期间刷新到达戳、主循环 now 抓在推理前致
- * arrival>now，已在 aux 判定修；非重发间隔实测。） */
-#define PERCEPTION_STATIC_INPUT_MAX_AGE_US 15000000ull
+/* 静态**主输入**（lane_detection 的 road/geometry）最大龄期：
+ * flowsim 按 sim cycle 重发（150 cycle，名义 2.5s 墙钟），
+ * 容忍 5s，超龄停发。R7 曾与辅助窗共用常量被放宽到 15s，
+ * R8 拆分恢复 5s——主输入停发门与辅助回退窗不是一个语义。 */
+#define PERCEPTION_STATIC_INPUT_MAX_AGE_US 5000000ull
+/* 静态**辅助**输入（perception/bev 的 road/geometry 车道参数）
+ * 最大龄期：sim 推进慢于墙钟时重发墙钟间隔随之拉长，辅助
+ * 回退默认的代价远小于停发，故取 15s 留慢 sim 余量，发布方
+ * 真死仍 15s 内以 AUX_STALE 位+计数显形。（R7 首版 5s 窗
+ * 管线误触发陈旧，根因是回调在推理期间刷新到达戳、主循环
+ * now 抓在推理前致 arrival>now，已在 aux 判定修；非重发
+ * 间隔实测。） */
+#define PERCEPTION_AUX_STATIC_MAX_AGE_US   15000000ull
 /* health：最近成功发帧超过此龄期判 -1。 */
 #define PERCEPTION_HEALTH_MAX_AGE_US       1000000ull
 /* health 启动宽限：从未发帧时，启动后此窗口内不判 -1。 */
@@ -208,7 +235,8 @@ static inline int perception_point_domain_ok(float z, float intensity) {
 #define PERCEPTION_DEGRADED_FAKE_SOURCE       0x02u /* dry_run/真值/直通 */
 #define PERCEPTION_DEGRADED_MODALITY          0x04u /* 降级模态帧 */
 #define PERCEPTION_DEGRADED_TS_UNVERIFIED     0x08u /* 采样时刻缺失/被钳 */
-#define PERCEPTION_DEGRADED_KNOWN_MASK        0x0Fu
+#define PERCEPTION_DEGRADED_AUX_STALE         0x10u /* 辅助输入陈旧回退默认/真值（R8） */
+#define PERCEPTION_DEGRADED_KNOWN_MASK        0x1Fu
 
 /** source 自身是否即假数据源（GT/直通，与 id 打标、FAKE 位
  *  必须一致）。注意覆盖不全（R7）：lidar_driver dry_run 与
@@ -308,19 +336,22 @@ static inline uint64_t perception_resolve_input_timestamp(
 }
 
 /* R6 整帧 degraded 位组装单源（§8）：各出口只报事实（本帧丢点数/
- * 是否假源/是否降级模态/本帧 ts_kind），位掩码在此组装，不许
+ * 是否假源/是否降级模态/本帧 ts_kind/本帧辅助是否陈旧回退），
+ * 位掩码在此组装，不许
  * 手写位运算分叉。ts_kind != PERCEPTION_TS_OK 即采样时刻未经
  * 校验（缺失回退到达/未来钳制），陈旧门部分失效必须显形。 */
 static inline uint32_t perception_degraded_bits(uint32_t dropped_nonfinite,
                                                 int fake_source,
                                                 int degraded_modality,
-                                                int ts_kind) {
+                                                int ts_kind,
+                                                int aux_stale) {
     uint32_t bits = 0;
     if (dropped_nonfinite > 0) bits |= PERCEPTION_DEGRADED_PARTIAL_DROP;
     if (fake_source)           bits |= PERCEPTION_DEGRADED_FAKE_SOURCE;
     if (degraded_modality)     bits |= PERCEPTION_DEGRADED_MODALITY;
     if (ts_kind != PERCEPTION_TS_OK)
         bits |= PERCEPTION_DEGRADED_TS_UNVERIFIED;
+    if (aux_stale)             bits |= PERCEPTION_DEGRADED_AUX_STALE;
     return bits;
 }
 
@@ -364,6 +395,66 @@ static inline int perception_input_degraded(uint32_t source,
     if (perception_stamp_inconsistent(source, degraded,
                                       dropped_nonfinite)) return 1;
     return 0;
+}
+
+/* R8 辅助输入状态判定单源（契约 §9）：NEVER=从未到达（标量/
+ * 车道辅助回退默认是合法编排形态；sensor 位姿回退真值 ego
+ * 则必须置 AUX_STALE 位，见 §9）、FRESH=可用、STALE=曾到达
+ * 但超龄（回退默认+置 AUX_STALE 位+按发布帧计数）。
+ * arrival>=now 判新鲜：now 是主循环迭代初抓的，回调可能在
+ * 推理期间刚刷新到达戳（R7 管线实测 arrival>now 致 age
+ * 下溢误判陈旧）；与 perception_input_fresh 对未来戳判陈旧
+ * 的口径分叉源于 now 抓取时点不同——主输入门每周期现抓
+ * now，未来戳只可能是时钟域错误；aux 判定用迭代初的 now，
+ * 到达戳晚于它只可能是本周期内刚到达。两口径适用面不同，
+ * 不许互相套用。has=1 但 arrival=0（回调先置 has 后写戳的
+ * 竞态残留）判 STALE fail-closed，age 按 now 计。 */
+#define PERCEPTION_AUX_NEVER 0
+#define PERCEPTION_AUX_FRESH 1
+#define PERCEPTION_AUX_STALE 2
+static inline int perception_aux_state(int has, uint64_t arrival_wall_us,
+                                       uint64_t now_wall_us,
+                                       uint64_t max_age_us) {
+    if (!has) return PERCEPTION_AUX_NEVER;
+    if (arrival_wall_us >= now_wall_us && arrival_wall_us != 0)
+        return PERCEPTION_AUX_FRESH;
+    if (perception_input_fresh(arrival_wall_us, now_wall_us, max_age_us))
+        return PERCEPTION_AUX_FRESH;
+    return PERCEPTION_AUX_STALE;
+}
+
+/* R8 辅助输入值域（契约 §9）：内容无效不刷新新鲜度——有限
+ * 不等于可信，camera_visibility=1e30 类有限大值曾直入 BEV
+ * 特征面毒化模型输入（两席探针实锤）。
+ * - 位姿（sensor/lidar LidarFrame x/y/z，世界系米）：|x|,|y|
+ *   ≤1e6（与场景坐标量程帽同级）、|z|≤1e3；
+ * - camera intensity（sensor/camera LidarFrame.intensity）：
+ *   生产者口径 0.5*visibility_factor，域 [0,0.5]，消费侧
+ *   camera_visibility=intensity/0.5 ∈[0,1]。超域不刷戳，
+ *   光栅化直调另钳 [0,1] 纵深防御（bev_pre.c）；
+ * - road/geometry：lane_count 须整数 1..16（2.9 静默截断
+ *   2 与声明分叉）、lane_width 有限 [0.5,10]。oneway 由
+ *   节点解析：缺失回默认 0（不保留旧值被新帧续命），在场
+ *   须 bool 或数值 0/1，否则整帧无效不刷新。 */
+#define PERCEPTION_AUX_POSE_MAX_ABS_XY_M 1000000.0
+#define PERCEPTION_AUX_POSE_MAX_ABS_Z_M  1000.0
+#define PERCEPTION_CAMERA_INTENSITY_MAX  0.5f
+static inline int perception_aux_pose_ok(double x, double y, double z) {
+    return isfinite(x) && isfinite(y) && isfinite(z) &&
+           fabs(x) <= PERCEPTION_AUX_POSE_MAX_ABS_XY_M &&
+           fabs(y) <= PERCEPTION_AUX_POSE_MAX_ABS_XY_M &&
+           fabs(z) <= PERCEPTION_AUX_POSE_MAX_ABS_Z_M;
+}
+static inline int perception_camera_intensity_ok(float intensity) {
+    return isfinite(intensity) && intensity >= 0.0f &&
+           intensity <= PERCEPTION_CAMERA_INTENSITY_MAX;
+}
+static inline int perception_road_geometry_ok(double lane_count,
+                                              double lane_width) {
+    return isfinite(lane_count) && isfinite(lane_width) &&
+           lane_count >= 1.0 && lane_count <= 16.0 &&
+           lane_count == floor(lane_count) &&
+           lane_width >= 0.5 && lane_width <= 10.0;
 }
 
 /* R4 WARN 节流：按事件计数，首发必报、其后每 50 次事件报一次。

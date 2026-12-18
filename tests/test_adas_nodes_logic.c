@@ -949,13 +949,13 @@ static void test_perception_contract_r4(void) {
 static void test_perception_contract_r6(void) {
     TEST("perception_contract R6: source/degraded盖章/z域/往返");
     /* degraded 位组装：完好帧 0，各事实独立置位 */
-    ASSERT_EQ(perception_degraded_bits(0, 0, 0, PERCEPTION_TS_OK), 0,
+    ASSERT_EQ(perception_degraded_bits(0, 0, 0, PERCEPTION_TS_OK, 0), 0,
               "clean frame degraded=0");
-    ASSERT_EQ(perception_degraded_bits(3, 0, 0, PERCEPTION_TS_OK),
+    ASSERT_EQ(perception_degraded_bits(3, 0, 0, PERCEPTION_TS_OK, 0),
               PERCEPTION_DEGRADED_PARTIAL_DROP, "dropped sets partial bit");
-    ASSERT_EQ(perception_degraded_bits(0, 1, 0, PERCEPTION_TS_OK),
+    ASSERT_EQ(perception_degraded_bits(0, 1, 0, PERCEPTION_TS_OK, 0),
               PERCEPTION_DEGRADED_FAKE_SOURCE, "fake sets fake bit");
-    ASSERT_EQ(perception_degraded_bits(0, 0, 1, PERCEPTION_TS_MISSING),
+    ASSERT_EQ(perception_degraded_bits(0, 0, 1, PERCEPTION_TS_MISSING, 0),
               PERCEPTION_DEGRADED_MODALITY |
                   PERCEPTION_DEGRADED_TS_UNVERIFIED,
               "radar-only + missing ts sets both bits");
@@ -1038,6 +1038,67 @@ static void test_perception_contract_r6(void) {
     ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
                                         0, 0, 2), 1,
               "tagged ids degraded even if stamp clean");
+    /* R8 AUX_STALE 位：组装/消费判定/一致性（新位在已知掩码内，
+     * R8 前消费方按未知位判降级，fail-closed 方向） */
+    ASSERT_EQ(perception_degraded_bits(0, 0, 0, PERCEPTION_TS_OK, 1),
+              PERCEPTION_DEGRADED_AUX_STALE, "aux stale sets aux bit");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        PERCEPTION_DEGRADED_AUX_STALE,
+                                        0, 0), 1,
+              "aux-stale fallback frame degraded, not clean");
+    ASSERT_EQ(perception_stamp_inconsistent(
+                  PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                  PERCEPTION_DEGRADED_AUX_STALE, 0), 0,
+              "aux bit with real source is consistent");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_BEV_MODEL,
+                                        PERCEPTION_DEGRADED_AUX_STALE,
+                                        0, 0), 1,
+              "bev aux fallback degraded");
+    /* R8 aux 状态单源：never/fresh/stale/推理期刚刷新/has 无戳 */
+    ASSERT_EQ(perception_aux_state(0, 0, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_NEVER, "never arrived");
+    ASSERT_EQ(perception_aux_state(1, 900000, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_FRESH, "within window fresh");
+    ASSERT_EQ(perception_aux_state(1, 100000, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_STALE, "beyond window stale");
+    ASSERT_EQ(perception_aux_state(1, 1100000, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_FRESH,
+              "arrival after iteration-now is just-arrived (R7 race)");
+    ASSERT_EQ(perception_aux_state(1, 0, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_STALE, "has without timestamp stale");
+    /* R8 静态窗拆分：主输入 5s、辅助 15s，不再共用放宽 */
+    ASSERT_EQ(PERCEPTION_STATIC_INPUT_MAX_AGE_US, 5000000ull,
+              "static main-input window 5s");
+    ASSERT_EQ(PERCEPTION_AUX_STATIC_MAX_AGE_US, 15000000ull,
+              "static aux window 15s");
+    /* R8 辅助值域：位姿/camera intensity/road geometry */
+    ASSERT_EQ(perception_aux_pose_ok(100.0, -50.0, 1.8), 1,
+              "pose in domain");
+    ASSERT_EQ(perception_aux_pose_ok(1e30, 0.0, 0.0), 0,
+              "pose x=1e30 out (finite poison)");
+    ASSERT_EQ(perception_aux_pose_ok(0.0, 0.0, 1e30), 0,
+              "pose z=1e30 out");
+    ASSERT_EQ(perception_camera_intensity_ok(0.5f), 1,
+              "camera intensity upper bound inclusive");
+    ASSERT_EQ(perception_camera_intensity_ok(0.51f), 0,
+              "camera intensity above producer domain out");
+    ASSERT_EQ(perception_camera_intensity_ok(1e30f), 0,
+              "camera intensity 1e30 out");
+    ASSERT_EQ(perception_camera_intensity_ok(-0.1f), 0,
+              "camera intensity negative out");
+    ASSERT_EQ(perception_road_geometry_ok(4.0, 3.5), 1,
+              "road geometry in domain");
+    ASSERT_EQ(perception_road_geometry_ok(2.9, 3.5), 0,
+              "fractional lane_count out, no silent truncation");
+    ASSERT_EQ(perception_road_geometry_ok(0.0, 3.5), 0,
+              "lane_count 0 out");
+    ASSERT_EQ(perception_road_geometry_ok(4.0, 0.1), 0,
+              "lane_width below domain out");
     PASS();
 }
 

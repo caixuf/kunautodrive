@@ -119,7 +119,7 @@ struct PerceptionContext {
     int    road_oneway{0};   /* 1=单向路（车道组整体偏 -N·w/2），来自 road/geometry */
     volatile int has_road_geometry{0};
     uint64_t road_geometry_wall_us{0}; /* R7 monotonic 到达（静态辅助新鲜度） */
-    uint32_t aux_stale_count{0};       /* R7 辅助输入陈旧回退默认的周期数 */
+    uint32_t aux_stale_count{0};       /* R8 辅助曾到达陈旧、回退默认的已发布帧数（一帧多路只计一次） */
 
     /* DBSCAN */
     DbscanCluster dbscan{};
@@ -196,25 +196,43 @@ struct PerceptionContext {
 
 PerceptionContext g;
 
-/* R7 辅助输入新鲜度（契约 §9）：曾到达但超龄 = 陈旧，计数+
- * 节流 WARN 并回退无辅助默认；从未到达不计数。 */
-static int aux_input_fresh(int has, uint64_t arrival_wall_us,
-                           uint64_t now_wall_us, uint64_t max_age_us,
-                           const char* name) {
-    if (!has) return 0;
-    /* now 是主循环迭代初抓的，回调可能在推理期间刚刷新到达戳
-     * （arrival>now，R7 管线实测 age 下溢误判陈旧）：同钟域下
-     * 到达戳不早于 now 即刚到达，判新鲜。 */
-    if (arrival_wall_us >= now_wall_us) return 1;
-    if (perception_input_fresh(arrival_wall_us, now_wall_us, max_age_us))
-        return 1;
+/* R8 辅助输入新鲜度（契约 §9）：判定单源 perception_aux_state，
+ * 本节点只做帧级标记——曾到达陈旧回退默认的帧置 AUX_STALE 位
+ * 随帧下发，计数/WARN 延到确将发布时按帧去重（停发周期不
+ * 计数、一帧多路陈旧只计一次）。stamp_when_never=1 用于
+ * sensor 位姿：从未到达回退真值 ego，真值参与的帧必须置位
+ * （不进 aux_stale_count，该计数只数曾到达陈旧）。 */
+struct AuxFrameMark {
+    int stamp{0};          /* 本帧 degraded 置 AUX_STALE */
+    int countable{0};      /* 本帧有曾到达陈旧的辅助（发布时计数） */
+    const char* name{""};  /* 首个陈旧辅助名（WARN 用） */
+    uint64_t age_ms{0};    /* 首个陈旧辅助龄期（WARN 用） */
+};
+static int aux_eval(int has, uint64_t arrival_wall_us,
+                    uint64_t now_wall_us, uint64_t max_age_us,
+                    const char* name, AuxFrameMark* mark,
+                    int stamp_when_never) {
+    const int state = perception_aux_state(has, arrival_wall_us,
+                                           now_wall_us, max_age_us);
+    if (state == PERCEPTION_AUX_FRESH) return 1;
+    if (mark && (state == PERCEPTION_AUX_STALE || stamp_when_never))
+        mark->stamp = 1;
+    if (mark && state == PERCEPTION_AUX_STALE && !mark->countable) {
+        mark->countable = 1;
+        mark->name = name;
+        mark->age_ms = arrival_wall_us
+            ? (now_wall_us - arrival_wall_us) / 1000ull : 0;
+    }
+    return 0;
+}
+static void aux_count_if_published(const AuxFrameMark* mark) {
+    if (!mark->countable) return;
     if (perception_warn_due(++g.aux_stale_count))
         LOG_WARN("perception",
-                 "aux input %s stale (age=%llums aux_stale=%u) — falling back to default",
-                 name,
-                 (unsigned long long)((now_wall_us - arrival_wall_us) / 1000ull),
+                 "aux input %s stale (age=%llums aux_stale=%u) — "
+                 "published frame stamped AUX_STALE, fell back to default",
+                 mark->name, (unsigned long long)mark->age_ms,
                  g.aux_stale_count);
-    return 0;
 }
 
 /* ── vehicle/state 订阅 ──────────────────────────────────────── */
@@ -430,8 +448,9 @@ static void on_sensor_lidar(const Message* msg, void* user_data) {
      * (要求 T::TYPE_ID 形式)，故按 fusion_node.cpp 的写法显式调用底层实现。 */
     const LidarFrame* f = (const LidarFrame*)_msg_cast_impl(msg, LIDARFRAME_TYPE_ID, sizeof(LidarFrame), "LidarFrame");
     if (!f) return;
-    /* R7 内容有效性：位姿非有限不置 has、不刷新辅助新鲜度。 */
-    if (!isfinite(f->x) || !isfinite(f->y) || !isfinite(f->z)) return;
+    /* R7+R8 内容有效性：位姿非有限或超值域（x=1e30 类有限
+     * 大值）不置 has、不刷新辅助新鲜度（契约 §9）。 */
+    if (!perception_aux_pose_ok(f->x, f->y, f->z)) return;
     g.lid_x = (double)f->x;
     g.lid_y = (double)f->y;
     g.lid_z = (double)f->z;
@@ -544,7 +563,7 @@ static bool take_new_radar(ObstacleList* out) {
     /* R6 整帧盖章：雷达帧 source=RADAR + 降级模态位（单独出帧
      * 时随帧下发；并入主帧时 source 不覆盖主模态，见 run()）。 */
     out->source = (uint8_t)PERCEPTION_SOURCE_RADAR;
-    out->degraded = (uint8_t)perception_degraded_bits(0, 0, 1, ts_kind);
+    out->degraded = (uint8_t)perception_degraded_bits(0, 0, 1, ts_kind, 0);
     out->dropped_nonfinite = 0;
     return true;
 }
@@ -628,22 +647,31 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
-    /* ⑪ R2 内容有效性：lane_count/lane_width 缺失或越界不置 has_，
-     * 空 JSON 不得冒充道路几何已到达。 */
+    /* ⑪ R2+R8 内容有效性：lane_count 须整数/lane_width 在域
+     * （单源 perception_road_geometry_ok，2.9 不再静默截断）、
+     * oneway 在场须 bool 或数值 0/1，否则整帧无效不置 has_、
+     * 不刷新；oneway 缺失回默认 0，不保留旧值被新帧续命
+     * （部分帧整表刷新是两席 G4）。空 JSON 不得冒充已到达。 */
     cJSON* jc = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
     cJSON* jw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
-    if (!cJSON_IsNumber(jc) || !isfinite(jc->valuedouble) ||
-        jc->valuedouble < 1.0 || jc->valuedouble > 16.0 ||
-        !cJSON_IsNumber(jw) || !isfinite(jw->valuedouble) ||
-        jw->valuedouble < 0.5 || jw->valuedouble > 10.0) {
+    cJSON* jo = cJSON_GetObjectItemCaseSensitive(root, "oneway");
+    int oneway = 0, oneway_ok = 1;
+    if (jo) {
+        if (cJSON_IsTrue(jo)) oneway = 1;
+        else if (cJSON_IsFalse(jo)) oneway = 0;
+        else if (cJSON_IsNumber(jo) &&
+                 (jo->valuedouble == 0.0 || jo->valuedouble == 1.0))
+            oneway = (int)jo->valuedouble;
+        else oneway_ok = 0;
+    }
+    if (!cJSON_IsNumber(jc) || !cJSON_IsNumber(jw) || !oneway_ok ||
+        !perception_road_geometry_ok(jc->valuedouble, jw->valuedouble)) {
         cJSON_Delete(root);
         return;
     }
     g.lane_count = (int)jc->valuedouble;
     g.lane_width = jw->valuedouble;
-    cJSON* j;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "oneway")))
-        g.road_oneway = cJSON_IsTrue(j) ? 1 : (cJSON_IsNumber(j) ? j->valueint : 0);
+    g.road_oneway = oneway;
     g.road_geometry_wall_us = clock_now_monotonic_wall_us();
     g.has_road_geometry = 1;
     cJSON_Delete(root);
@@ -682,6 +710,7 @@ protected:
              * clusters_to_obstacles 会 memset 清章，故必须后盖）。 */
             uint32_t frame_dropped_nonfinite = 0;
             int frame_ts_kind = PERCEPTION_TS_OK;
+            AuxFrameMark frame_aux;  /* R8 本帧辅助陈旧标记（盖章+计数） */
             /* 打时间戳：Obstacle 是车体系坐标，消费方（monitor/evaluator）要把它
              * 映射回世界系时必须配**同一时刻**的 ego 位姿，否则一个感知周期的滞后
              * 在 20m/s 下就是米级偏移（旧代码留 0 = "无时间信息"）。 */
@@ -708,12 +737,14 @@ protected:
                  * 这里不再构造"地面环 + 障碍物表面点"的假点云跑 DBSCAN：旧实现那趟
                  * 聚类的结果本来就被这个分支丢弃，只是白烧 CPU，还制造了"感知在算
                  * 点云"的假象。sensor 模式才是真的吃点云（见下面的 else）。 */
-                /* R7 road/geometry 静态辅助新鲜度：陈旧回退
-                 * 默认车道参数并计数，不拿旧几何算 lane_id。 */
-                const int road_fresh = aux_input_fresh(
+                /* R7+R8 road/geometry 静态辅助新鲜度：陈旧回退
+                 * 默认车道参数、本帧置 AUX_STALE 位，不拿旧
+                 * 几何算 lane_id。 */
+                const int road_fresh = aux_eval(
                     g.has_road_geometry, g.road_geometry_wall_us,
                     clock_now_monotonic_wall_us(),
-                    PERCEPTION_STATIC_INPUT_MAX_AGE_US, "road/geometry");
+                    PERCEPTION_AUX_STATIC_MAX_AGE_US, "road/geometry",
+                    &frame_aux, 0);
                 int lc = road_fresh ? g.lane_count : 2;
                 double lw = road_fresh ? g.lane_width : 3.5;
                 for (int i = 0; i < g.n_obs && obs_list.count < 128; i++) {
@@ -756,12 +787,15 @@ protected:
                 /* ── sensor：sensor/lidar_points 真点云 → DBSCAN ──
                  * ego 位姿取 sensor/lidar 的定位估计（带噪），没有则退回真值。
                  * 点云本身是传感器系的，不含位姿信息。 */
-                /* R7 sensor/lidar 位姿辅助新鲜度：陈旧定位估计
-                 * 不得冒充当前位姿，回退真值 ego 并计数。 */
-                const int lidar_fresh = aux_input_fresh(
+                /* R7+R8 sensor/lidar 位姿辅助新鲜度：陈旧定位
+                 * 估计不得冒充当前位姿，回退真值 ego；陈旧或
+                 * 从未到达都置 AUX_STALE 位（真值参与的帧不
+                 * 得以完好真实帧下发），计数只数曾到达陈旧。 */
+                const int lidar_fresh = aux_eval(
                     g.has_lidar, g.lidar_wall_us,
                     clock_now_monotonic_wall_us(),
-                    PERCEPTION_INPUT_MAX_AGE_US, "sensor/lidar");
+                    PERCEPTION_INPUT_MAX_AGE_US, "sensor/lidar",
+                    &frame_aux, 1);
                 const double ego_ref_x = lidar_fresh ? g.lid_x : g.ego_x;
                 const double ego_ref_y = lidar_fresh ? g.lid_y : g.ego_y;
 
@@ -921,10 +955,11 @@ protected:
                 pose.frame_id    = g.frame_id;
                 pose.ego_y       = ego_ref_y;
                 pose.ego_heading = g.ego_heading;
-                const int road_fresh = aux_input_fresh(
+                const int road_fresh = aux_eval(
                     g.has_road_geometry, g.road_geometry_wall_us,
                     clock_now_monotonic_wall_us(),
-                    PERCEPTION_STATIC_INPUT_MAX_AGE_US, "road/geometry");
+                    PERCEPTION_AUX_STATIC_MAX_AGE_US, "road/geometry",
+                    &frame_aux, 0);
                 pose.lane_count  = road_fresh ? g.lane_count : 2;
                 pose.lane_width  = road_fresh ? g.lane_width : 3.5;
                 pose.road_oneway = road_fresh ? g.road_oneway : 0;
@@ -941,12 +976,13 @@ protected:
             if (g.mode == 0) {
                 obs_list.source = (uint8_t)PERCEPTION_SOURCE_GROUND_TRUTH;
                 obs_list.degraded = (uint8_t)perception_degraded_bits(
-                    0, 1, 0, PERCEPTION_TS_OK);
+                    0, 1, 0, PERCEPTION_TS_OK, frame_aux.stamp);
                 obs_list.dropped_nonfinite = 0;
             } else {
                 obs_list.source = (uint8_t)PERCEPTION_SOURCE_LIDAR_DBSCAN;
                 obs_list.degraded = (uint8_t)perception_degraded_bits(
-                    frame_dropped_nonfinite, 0, 0, frame_ts_kind);
+                    frame_dropped_nonfinite, 0, 0, frame_ts_kind,
+                    frame_aux.stamp);
                 obs_list.dropped_nonfinite = frame_dropped_nonfinite;
             }
 
@@ -976,6 +1012,7 @@ protected:
 
             /* D2-07 Prefer A: whole-publish hint from latest lane_match.valid.
              * 方向一：雷达目标也走同一入口，保持"整帧统一 hint"语义。 */
+            aux_count_if_published(&frame_aux);  /* R8 按发布帧计数 */
             publish_obstacles(&obs_list);
 
             g.frame_id++;
@@ -1031,6 +1068,9 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.lidar_wall_us = 0;
     g.has_road_geometry = 0;
     g.road_geometry_wall_us = 0;
+    g.lane_count = 2;
+    g.lane_width = 3.5;
+    g.road_oneway = 0;
     g.aux_stale_count = 0;
     g.lid_x = g.lid_y = g.lid_z = 0.0;
     g.lidar_height_m = 1.8;

@@ -94,9 +94,9 @@ struct BevDetectionContext {
     uint64_t        cloud_arrival_us{0};   /* sim 域到达（sensor_mutex 保护） */
     uint64_t        cloud_arrival_wall_us{0}; /* monotonic 到达（新鲜度） */
     uint64_t        cloud_timestamp_us{0}; /* sensor_mutex 保护 */
-    LidarFrame      lidar_frame{};
-    int             has_lidar_frame{0};
-    uint64_t        lidar_frame_wall_us{0};  /* R7 monotonic 到达（辅助新鲜度） */
+    /* R8: sensor/lidar 标量缓存已删——lidar_intensity 光栅化
+     * 从不读取（死字段），为它加的新鲜度门守的是不存在的
+     * 消费面，订阅/字段/门整链移除，特征图逐字节不变。 */
     LidarFrame      camera_frame{};
     int             has_camera_frame{0};
     uint64_t        camera_frame_wall_us{0}; /* R7 monotonic 到达（辅助新鲜度） */
@@ -114,7 +114,7 @@ struct BevDetectionContext {
     uint64_t last_degraded_publish_wall_us{0}; /* R7 最近降级帧（直通/真值输入模型） */
     uint64_t started_wall_us{0};
     int      last_publish_fake{0}; /* 最近一帧假源（直通或真值输入，health -1） */
-    uint32_t aux_stale_count{0};   /* R7 辅助输入曾到达但已陈旧、回退默认的帧数 */
+    uint32_t aux_stale_count{0};   /* R8 辅助曾到达陈旧、回退默认的已发布帧数（一帧多路只计一次） */
     uint32_t bad_frame_count{0};
     uint32_t ts_clamp_count{0};
     uint32_t ts_missing_count{0};   /* ts=0 缺失单账（R4） */
@@ -165,26 +165,42 @@ struct BevDetectionContext {
 
 BevDetectionContext g;
 
-/* R7 辅助输入新鲜度（契约 §9）：曾到达但超龄 = 陈旧，计数+
- * 节流 WARN 并回退无辅助默认；从未到达不计数（默认是合法
- * 形态，如编排里没有 sensor/camera 节点）。 */
-static int aux_input_fresh(int has, uint64_t arrival_wall_us,
-                           uint64_t now_wall_us, uint64_t max_age_us,
-                           const char* name) {
-    if (!has) return 0;
-    /* now 是主循环迭代初抓的，回调可能在推理期间刚刷新到达戳
-     * （arrival>now，R7 管线实测 age 下溢误判陈旧）：同钟域下
-     * 到达戳不早于 now 即刚到达，判新鲜。 */
-    if (arrival_wall_us >= now_wall_us) return 1;
-    if (perception_input_fresh(arrival_wall_us, now_wall_us, max_age_us))
-        return 1;
+/* R8 辅助输入新鲜度（契约 §9）：判定单源 perception_aux_state，
+ * 本节点只做帧级标记——曾到达陈旧回退默认的帧置 AUX_STALE 位
+ * 随帧下发，计数/WARN 延到确将发布时按帧去重（停发周期不
+ * 计数、一帧多路陈旧只计一次）。从未到达回退默认是合法编排
+ * 形态（无 sensor/camera 节点等），不置位不计数。 */
+struct AuxFrameMark {
+    int stamp{0};
+    int countable{0};
+    const char* name{""};
+    uint64_t age_ms{0};
+};
+static int aux_eval(int has, uint64_t arrival_wall_us,
+                    uint64_t now_wall_us, uint64_t max_age_us,
+                    const char* name, AuxFrameMark* mark) {
+    const int state = perception_aux_state(has, arrival_wall_us,
+                                           now_wall_us, max_age_us);
+    if (state == PERCEPTION_AUX_FRESH) return 1;
+    if (mark && state == PERCEPTION_AUX_STALE) {
+        mark->stamp = 1;
+        if (!mark->countable) {
+            mark->countable = 1;
+            mark->name = name;
+            mark->age_ms = arrival_wall_us
+                ? (now_wall_us - arrival_wall_us) / 1000ull : 0;
+        }
+    }
+    return 0;
+}
+static void aux_count_if_published(const AuxFrameMark* mark) {
+    if (!mark->countable) return;
     if (perception_warn_due(++g.aux_stale_count))
         LOG_WARN("bev_detection",
-                 "aux input %s stale (age=%llums aux_stale=%u) — falling back to default",
-                 name,
-                 (unsigned long long)((now_wall_us - arrival_wall_us) / 1000ull),
+                 "aux input %s stale (age=%llums aux_stale=%u) — "
+                 "published frame stamped AUX_STALE, fell back to default",
+                 mark->name, (unsigned long long)mark->age_ms,
                  g.aux_stale_count);
-    return 0;
 }
 
 /* ── 订阅回调 ────────────────────────────────────────────────── */
@@ -318,20 +334,30 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
-    /* ⑪ R2 内容有效性：lane_count/lane_width 缺失或越界不置 has_ */
+    /* ⑪ R2+R8 内容有效性：lane_count 须整数/lane_width 在域
+     * （单源 perception_road_geometry_ok）、oneway 在场须
+     * bool 或数值 0/1，否则整帧无效不置 has_、不刷新；
+     * oneway 缺失回默认 0，不保留旧值被新帧续命。 */
     cJSON* jc = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
     cJSON* jw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
-    if (!cJSON_IsNumber(jc) || !isfinite(jc->valuedouble) ||
-        jc->valuedouble < 1.0 || jc->valuedouble > 16.0 ||
-        !cJSON_IsNumber(jw) || !isfinite(jw->valuedouble) ||
-        jw->valuedouble < 0.5 || jw->valuedouble > 10.0) {
+    cJSON* jo = cJSON_GetObjectItemCaseSensitive(root, "oneway");
+    int oneway = 0, oneway_ok = 1;
+    if (jo) {
+        if (cJSON_IsTrue(jo)) oneway = 1;
+        else if (cJSON_IsFalse(jo)) oneway = 0;
+        else if (cJSON_IsNumber(jo) &&
+                 (jo->valuedouble == 0.0 || jo->valuedouble == 1.0))
+            oneway = (int)jo->valuedouble;
+        else oneway_ok = 0;
+    }
+    if (!cJSON_IsNumber(jc) || !cJSON_IsNumber(jw) || !oneway_ok ||
+        !perception_road_geometry_ok(jc->valuedouble, jw->valuedouble)) {
         cJSON_Delete(root);
         return;
     }
     g.lane_count = (int)jc->valuedouble;
     g.lane_width = jw->valuedouble;
-    cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "oneway");
-    if (j) g.road_oneway = cJSON_IsTrue(j) ? 1 : (cJSON_IsNumber(j) ? j->valueint : 0);
+    g.road_oneway = oneway;
     g.road_geometry_wall_us = clock_now_monotonic_wall_us();
     g.has_road_geometry = 1;  /* 先写戳后置 has，防主循环读到 wall=0 */
     cJSON_Delete(root);
@@ -346,21 +372,6 @@ static void on_model_ota_active(const Message* msg, void* user_data) {
         if (cJSON_IsBool(j) && cJSON_IsTrue(j))
             g.reload_flag = 1;
         cJSON_Delete(root);
-    }
-}
-
-static void on_sensor_lidar(const Message* msg, void* user_data) {
-    (void)user_data;
-    if (!msg || msg->data_size == 0) return;
-    const uint8_t* data = (const uint8_t*)message_bus_message_data(msg);
-    if (!data) return;
-    LidarFrame tmp;
-    /* R7 内容有效性：intensity 非有限不刷新辅助新鲜度。 */
-    if (LidarFrame_deserialize(&tmp, data, msg->data_size) == 0 &&
-        isfinite(tmp.intensity)) {
-        g.lidar_frame = tmp;
-        g.lidar_frame_wall_us = clock_now_monotonic_wall_us();
-        g.has_lidar_frame = 1;
     }
 }
 
@@ -385,8 +396,12 @@ static void on_sensor_camera(const Message* msg, void* user_data) {
     const uint8_t* data = (const uint8_t*)message_bus_message_data(msg);
     if (!data) return;
     LidarFrame tmp;
+    /* R8 内容有效性：camera intensity 须在生产者域 [0,0.5]
+     * （单源 perception_camera_intensity_ok），有限大值不
+     * 刷新——旧口径只验有限，visibility=intensity/0.5 可
+     * 毒化 BEV 特征面（两席探针实锤）。 */
     if (LidarFrame_deserialize(&tmp, data, msg->data_size) == 0 &&
-        isfinite(tmp.intensity)) {
+        perception_camera_intensity_ok(tmp.intensity)) {
         g.camera_frame = tmp;
         g.camera_frame_wall_us = clock_now_monotonic_wall_us();
         g.has_camera_frame = 1;
@@ -597,6 +612,7 @@ protected:
             /* R6 整帧盖章事实（sensor 分支填充，盖章在后处理）。 */
             uint32_t frame_dropped_nonfinite = 0;
             int frame_ts_kind = PERCEPTION_TS_OK;
+            AuxFrameMark frame_aux;  /* R8 本帧辅助陈旧标记（盖章+计数） */
 
             /* ── 1) 前处理：传感器/真值 → NCHW 特征图 ── */
             if (g.use_sensor_input) {
@@ -696,17 +712,15 @@ protected:
                 BevSensorInput sin{};
                 sin.points = g.sensor_pts;
                 sin.n_points = n_pts;
-                /* R7 辅助新鲜度：lidar/camera 标量曾到达但陈旧
-                 * 不得冒充当前量测，回退默认并计数（契约 §9）。 */
-                sin.lidar_intensity =
-                    aux_input_fresh(g.has_lidar_frame, g.lidar_frame_wall_us,
-                                    now_wall_us, PERCEPTION_INPUT_MAX_AGE_US,
-                                    "sensor/lidar")
-                        ? g.lidar_frame.intensity : 0.85f;
+                /* R7+R8 辅助新鲜度：camera 标量曾到达但陈旧
+                 * 不得冒充当前量测，回退默认且本帧置 AUX_STALE
+                 * 位（契约 §9）；从未到达回退 1.0 是合法编排
+                 * 形态不置位。intensity 已在回调过值域，
+                 * visibility ∈[0,1]。 */
                 sin.camera_visibility =
-                    aux_input_fresh(g.has_camera_frame, g.camera_frame_wall_us,
-                                    now_wall_us, PERCEPTION_INPUT_MAX_AGE_US,
-                                    "sensor/camera")
+                    aux_eval(g.has_camera_frame, g.camera_frame_wall_us,
+                             now_wall_us, PERCEPTION_INPUT_MAX_AGE_US,
+                             "sensor/camera", &frame_aux)
                         ? (g.camera_frame.intensity / 0.5f) : 1.0f;
                 sin.ego_speed = (float)g.ego_speed;
 
@@ -779,12 +793,13 @@ protected:
 
                 /* ── 3) 后处理：解码目标 → ObstacleList（复用 g.out_list 省栈）── */
                 memset(&g.out_list, 0, sizeof(g.out_list));
-                /* R7 road/geometry 静态辅助新鲜度：陈旧回退默认
-                 * 车道参数并计数，不拿旧几何算 lane_id。 */
-                const int road_fresh = aux_input_fresh(
+                /* R7+R8 road/geometry 静态辅助新鲜度：陈旧回退
+                 * 默认车道参数、本帧置 AUX_STALE 位，不拿旧
+                 * 几何算 lane_id。 */
+                const int road_fresh = aux_eval(
                     g.has_road_geometry, g.road_geometry_wall_us,
-                    now_wall_us, PERCEPTION_STATIC_INPUT_MAX_AGE_US,
-                    "road/geometry");
+                    now_wall_us, PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                    "road/geometry", &frame_aux);
                 bev_post_to_obstacle_list(&g.out_list, g.dets, g.n_dets, g.frame_id,
                                           road_fresh ? g.lane_count : 2,
                                           road_fresh ? g.lane_width : 3.5,
@@ -803,7 +818,8 @@ protected:
                     ? PERCEPTION_SOURCE_BEV_PASSTHROUGH
                     : PERCEPTION_SOURCE_BEV_MODEL);
                 g.out_list.degraded = (uint8_t)perception_degraded_bits(
-                    frame_dropped_nonfinite, fake_input, 0, frame_ts_kind);
+                    frame_dropped_nonfinite, fake_input, 0, frame_ts_kind,
+                    frame_aux.stamp);
                 g.out_list.dropped_nonfinite = frame_dropped_nonfinite;
                 if (fake_input) {
                     const uint32_t ns = passthrough
@@ -817,6 +833,7 @@ protected:
                 static thread_local uint8_t tx_buf[sizeof(ObstacleList)];
                 size_t len = sizeof(tx_buf);
                 ObstacleList_serialize(&g.out_list, tx_buf, &len);
+                aux_count_if_published(&frame_aux);  /* R8 按发布帧计数 */
                 transport_publish(transport_, "bev/obstacles", tx_buf, (uint32_t)len);
                 /* R7 双戳：假源帧只记降级戳，不冒充主模态
                  * publishing/health（同 perception 雷达口径）。 */
@@ -859,7 +876,6 @@ static const char* s_inputs[]  = {
     "vehicle/state",
     "road/geometry",
     "model_ota/active",       /* OTA 热重载信号 */
-    "sensor/lidar",
     "sensor/lidar_points",
     "sensor/camera",
     nullptr
@@ -881,8 +897,6 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.reload_flag = 0;
     g.ego_x = g.ego_y = g.ego_heading = g.ego_speed = 0.0;
     g.has_ego = 0;
-    g.has_lidar_frame = 0;
-    g.lidar_frame_wall_us = 0;
     g.has_camera_frame = 0;
     g.camera_frame_wall_us = 0;
     g.cloud_seq = 0;
@@ -910,6 +924,7 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.n_obs = 0;
     g.lane_count = 2;
     g.lane_width = 3.5;
+    g.road_oneway = 0;
     g.has_road_geometry = 0;
     g.road_geometry_wall_us = 0;
     g.frame_id = 0;
@@ -996,7 +1011,6 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     transport_subscribe(transport, "vehicle/state", on_vehicle_state, nullptr);
     transport_subscribe(transport, "road/geometry", on_road_geometry, nullptr);
     transport_subscribe(transport, "model_ota/active", on_model_ota_active, nullptr);
-    transport_subscribe(transport, "sensor/lidar", on_sensor_lidar, nullptr);
     transport_subscribe(transport, "sensor/lidar_points", on_lidar_points, nullptr);
     transport_subscribe(transport, "sensor/camera", on_sensor_camera, nullptr);
 
@@ -1005,7 +1019,6 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     transport_advertise(transport, "perception/debug", 0u);  /* R4 JSON 计数 */
 
     discovery_advertise(discovery, "vehicle/state", 0xF0ED1110u, CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, "sensor/lidar", LIDARFRAME_TYPE_ID, CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, "sensor/lidar_points", LIDARPOINTCLOUD_TYPE_ID, CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, "sensor/camera", LIDARFRAME_TYPE_ID, CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, "bev/obstacles", 0x4BE1DEa3u,

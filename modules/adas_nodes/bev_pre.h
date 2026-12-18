@@ -104,8 +104,9 @@ typedef struct BevSensorPoint {
 typedef struct BevSensorInput {
     const BevSensorPoint* points;
     int                   n_points;
-    float                 lidar_intensity;     /* 来自 sensor/lidar LidarFrame */
-    float                 camera_visibility;   /* 来自 sensor/camera LidarFrame */
+    /* R8: lidar_intensity 字段已删——光栅化从不读取（死字段，
+     * 两席探针 0/999 特征图逐字节相同），不留无消费面的输入。 */
+    float                 camera_visibility;   /* 来自 sensor/camera，域 [0,1]（R8 直调钳制） */
     float                 ego_speed;           /* 自车速度 m/s */
 } BevSensorInput;
 
