@@ -35,6 +35,14 @@
  *     日期冻结、跨午夜回退近一天且 has_gnss_time 恒真。现
  *     日期与其它字段同享 3 条句序过期，组装候选小于已发布
  *     最大值（回退）即失效并弃缓存日期，等 RMC 刷新恢复。
+ *
+ * 失败语义续（2026-12-18 ⑮下一轮，两席 8.9/8.8 一般项）：
+ *   - ts_high_water 无纪元恢复：一帧校验和合法的未来日期
+ *     RMC 把高水位毒化到未来，正确帧此后全失效、除重 init
+ *     无恢复；且小回退（乱序 1s）弃缓存日期打死后续 GGA。
+ *     现纪元门分级：小回退只失效当帧保留日期；大幅回退/
+ *     前跳单帧不发布不抬高水位，连续 3 条单调一致 RMC
+ *     确认新纪元后重锚并计数显形。
  */
 
 #include "nmea_parser.h"
@@ -270,6 +278,64 @@ static void nmea_expire_stale(NmeaParser* p) {
     nmea_sync_validity(p);
 }
 
+/* 时间戳纪元门阈值：小回退容忍乱序/抖动；大幅前跳/回退
+ * 视为纪元候选，须连续一致 RMC 确认才重锚。候选只要求
+ * 严格单调（不限步长，稀疏 RMC 也能确认）；任一可发布
+ * 帧都会清候选，故攒满确认数必须是连续的候选纪元帧。 */
+#define NMEA_TS_SMALL_ROLLBACK_US  5000000ULL    /* 5s */
+#define NMEA_TS_FORWARD_JUMP_US    300000000ULL  /* 300s */
+#define NMEA_TS_EPOCH_CONFIRM      3u
+
+/* 纪元门：返回可发布时间戳（0=本帧失效）。
+ * is_rmc 时 *cache_date 指示调用方是否缓存本帧日期：
+ * 回退候选缓存（GGA 组装同纪元、失效但不弃日期），前跳
+ * 候选不缓存（毒化日期不得经 GGA 组装绕过纪元门）。
+ * GGA 大幅偏差直接失效并弃可疑缓存日期（候选纪元内的
+ * GGA 除外）；GGA 不参与纪元确认。发布即清候选：当前
+ * 纪元仍在产出可发布帧时，候选纪元被证伪。 */
+static uint64_t nmea_ts_gate(NmeaParser* p, uint64_t ts, bool is_rmc,
+                             bool* cache_date) {
+    *cache_date = false;
+    if (ts == 0) return 0;
+    uint64_t high = p->ts_high_water;
+    if (high == 0 ||
+        (ts >= high && ts - high <= NMEA_TS_FORWARD_JUMP_US)) {
+        p->ts_candidate_count = 0;
+        *cache_date = true;
+        return ts;
+    }
+    if (ts < high && high - ts <= NMEA_TS_SMALL_ROLLBACK_US) {
+        /* 乱序小回退：只失效当帧，保留缓存日期等下一帧前进 */
+        p->ts_candidate_count = 0;
+        *cache_date = true;
+        return 0;
+    }
+    /* 大幅回退或前跳 */
+    if (p->ts_rollbacks < UINT32_MAX) p->ts_rollbacks++;
+    if (!is_rmc) {
+        bool in_candidate_epoch =
+            p->ts_candidate_count > 0 && ts < high &&
+            ts + NMEA_TS_SMALL_ROLLBACK_US >= p->ts_candidate;
+        if (!in_candidate_epoch) p->last_date[0] = '\0';
+        return 0;
+    }
+    if (p->ts_candidate_count > 0 && ts > p->ts_candidate) {
+        p->ts_candidate_count++;
+    } else if (p->ts_candidate_count == 0 || ts != p->ts_candidate) {
+        p->ts_candidate_count = 1;  /* 新候选或与候选不一致重启 */
+    }
+    /* ts == ts_candidate（同秒重复帧）不推进确认计数 */
+    p->ts_candidate = ts;
+    if (p->ts_candidate_count >= NMEA_TS_EPOCH_CONFIRM) {
+        p->ts_candidate_count = 0;
+        if (p->ts_reanchors < UINT32_MAX) p->ts_reanchors++;
+        *cache_date = true;
+        return ts;  /* 重锚：调用方把高水位改到新纪元 */
+    }
+    *cache_date = ts < high;
+    return 0;
+}
+
 /* NO_FIX：清除全部 validity 与坐标（旧 has_position/last 保留，
  * 靠消费方不发布 NO_FIX 兜底，状态机本身不自洽）。 */
 static int nmea_no_fix(NmeaParser* p) {
@@ -458,13 +524,10 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
             (p->ok_seq + 1) - p->date_seq <= NMEA_FIELD_MAX_AGE) {
             ts = nmea_utc_to_epoch_us(fields[1], p->last_date);
             if (ts == 0) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
-            if (ts < p->ts_high_water) {
-                /* 跨午夜/日期陈旧：旧日期拼出的时间戳回退，
-                 * 失效并弃缓存日期，等 RMC 刷新新日期恢复，
-                 * 不发布回退近一天的时间戳冒充当前时刻 */
-                p->last_date[0] = '\0';
-                ts = 0;
-            }
+            /* 纪元门：跨午夜大幅回退失效并弃旧日期；乱序小
+             * 回退只失效当帧保留日期，下一帧前进即恢复 */
+            bool cache_date;
+            ts = nmea_ts_gate(p, ts, false, &cache_date);
         }
         /* 日期过期（RMC 停发超 3 条）：ts 保持 0 失效，
          * 不拿冻结日期续命 timestamp validity */
@@ -554,11 +617,19 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
             if (fields[13][0] == 'V') mode_no_fix = true;
         }
         if (fields[2][0] == 'V' || mode_no_fix) {
-            /* 合法 NO_FIX 的日期可缓存供后续 GGA 组时间戳 */
+            /* 合法 NO_FIX 的日期可缓存供后续 GGA 组时间戳，
+             * 但大幅偏离高水位的日期不缓存：NO_FIX 不参与
+             * 纪元确认，毒化日期不得经 GGA 组装绕过纪元门 */
             if (has_date) {
-                memcpy(p->last_date, fields[9], 6);
-                p->last_date[6] = '\0';
-                p->date_seq = p->ok_seq + 1;  /* no_fix 将推进 ok_seq */
+                uint64_t nts = nmea_utc_to_epoch_us(fields[1], fields[9]);
+                uint64_t high = p->ts_high_water;
+                if (high == 0 ||
+                    (nts + NMEA_TS_SMALL_ROLLBACK_US >= high &&
+                     nts <= high + NMEA_TS_FORWARD_JUMP_US)) {
+                    memcpy(p->last_date, fields[9], 6);
+                    p->last_date[6] = '\0';
+                    p->date_seq = p->ok_seq + 1;  /* no_fix 将推进 */
+                }
             }
             return nmea_no_fix(p);
         }
@@ -566,16 +637,17 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
             p->sentences_bad++;
             return NMEA_ERR_FORMAT;
         }
-        if (has_date) {
-            memcpy(p->last_date, fields[9], 6);
-            p->last_date[6] = '\0';
-            p->date_seq = p->ok_seq + 1;  /* 本帧 ok_seq 推进后对齐 */
-        }
         uint64_t ts = 0;
         if (has_time) {
             ts = nmea_utc_to_epoch_us(fields[1], fields[9]);
             if (ts == 0) { p->sentences_bad++; return NMEA_ERR_FORMAT; }
-            if (ts < p->ts_high_water) ts = 0;  /* 回退失效，不发布 */
+            bool cache_date;
+            ts = nmea_ts_gate(p, ts, true, &cache_date);
+            if (cache_date) {
+                memcpy(p->last_date, fields[9], 6);
+                p->last_date[6] = '\0';
+                p->date_seq = p->ok_seq + 1;  /* 本帧 ok_seq 推进后对齐 */
+            }
         }
         p->ok_seq++;
         p->last.latitude = lat;

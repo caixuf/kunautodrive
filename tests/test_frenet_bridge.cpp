@@ -156,6 +156,12 @@ static void test_plan_input_validation(void) {
     double s[50], d[50], spd[50];
     ASSERT(frenet_plan(fh, NAN, 0, 5, 8, s, d, spd, 50) == 0, "NaN ego_s");
     ASSERT(frenet_plan(fh, 0, NAN, 5, 8, s, d, spd, 50) == 0, "NaN ego_d");
+    /* ego_d 超采样走廊（±6m）：投影错误不得规划出收敛轨迹
+     * 冒充成功（旧上限 1000m，d=999 照常出轨迹） */
+    ASSERT(frenet_plan(fh, 0, 999, 5, 8, s, d, spd, 50) == 0,
+           "ego_d=999 outside corridor rejected");
+    ASSERT(frenet_plan(fh, 0, -7, 5, 8, s, d, spd, 50) == 0,
+           "ego_d=-7 outside corridor rejected");
     ASSERT(frenet_plan(fh, 0, 0, NAN, 8, s, d, spd, 50) == 0, "NaN ego_speed");
     ASSERT(frenet_plan(fh, 0, 0, 5, NAN, s, d, spd, 50) == 0, "NaN target");
     ASSERT(frenet_plan(fh, 0, 0, -1, 8, s, d, spd, 50) == 0, "negative speed");

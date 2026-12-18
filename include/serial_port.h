@@ -83,8 +83,11 @@ int serial_read_line(SerialPort* sp, char* buf, size_t bufsize, int timeout_ms);
 /**
  * 读取裸字节（不按行）。先排空 read_line 预读缓冲。
  * 与 read_line 混用不推荐（缓冲里可能是半行）；但状态机
- * 闭环：超长行丢弃（discarding）期间 serial_read 消费掉
- * 行尾 '\n' 即解除丢弃，后续 read_line 不误丢下一整行。
+ * 闭环：serial_read 消费的字节以 '\n' 结尾时下一行完整，
+ * 后续 read_line 正常交付；不以 '\n' 结尾时当前行行头已
+ * 被 raw 消费，后续 read_line 把该残行整行丢弃到行尾
+ * 重同步，绝不把残行当整行交付（分段读走超长行行尾
+ * 同样适用）。
  * @param timeout_ms  总超时（毫秒），<=0 表示阻塞直到读到
  *                    字节（与 read_line 同口径，不是非阻塞）
  * @return >0 实际读取字节数；0 超时；<0 错误

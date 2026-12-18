@@ -23,6 +23,14 @@
  *     single-snapshot velocity extrapolation (not time-
  *     parameterised occupancy), axis-aligned bbox (no heading),
  *     hardcoded hyperparameters, upstream planner internals.
+ *   - Follow-up (two-seat 8.9/8.8 general items): ego_d was
+ *     accepted up to 1000m and a trajectory converging from
+ *     d=999 was reported as success (projection error ~1km
+ *     planned as if valid); ego_d is now bound to the sampled
+ *     road corridor. Output points are validated (d within
+ *     corridor, speed within max_speed, s non-decreasing)
+ *     BEFORE any out_* write, so a rejected plan never leaves
+ *     a partial trajectory in the caller's buffers.
  */
 
 #include "frenet_bridge.h"
@@ -192,7 +200,13 @@ int frenet_plan(FrenetHandle* fh,
     if (!fh || !fh->path_set || !fh->obstacles_valid || max_pts < 1 ||
         !out_s || !out_d || !out_speed)
         return 0;
-    if (!finite_in(ego_s, -1e6, 1e6) || !finite_in(ego_d, -1e3, 1e3) ||
+    /* ego_d bound to the sampled corridor [-width_r, width_l]:
+     * beyond it the projection is wrong (or the vehicle is off
+     * the modelled road) and any "trajectory" converging from
+     * there is fiction — fail closed for the caller's fallback */
+    if (!finite_in(ego_s, -1e6, 1e6) ||
+        !finite_in(ego_d, -fh->hp.max_road_width_r,
+                   fh->hp.max_road_width_l) ||
         !finite_in(ego_speed, 0.0, 100.0) ||
         !finite_in(target_speed, 0.0, 100.0))
         return 0;
@@ -264,18 +278,28 @@ int frenet_plan(FrenetHandle* fh,
 
     if (!rv.success) return 0;
 
-    /* Extract trajectory points, validating every field: the old
-     * code NaN-checked only x_path and passed s/d/speed through */
+    /* Validate every point BEFORE writing any output: the old
+     * code NaN-checked only x_path, passed s/d/speed through,
+     * and wrote points as it validated, so a mid-trajectory
+     * rejection left a partial trajectory in the caller's
+     * buffers. d must stay in the sampled corridor (small
+     * tolerance for quintic overshoot from a boundary ego_d),
+     * speed within max_speed, s non-decreasing. */
     int count = 0;
     for (int i = 0; i < MAX_PATH_LENGTH && count < max_pts; i++) {
         if (isnan(rv.x_path[i])) break;
-        if (!std::isfinite(rv.s[i]) || !std::isfinite(rv.d[i]) ||
-            !finite_in(rv.speeds[i], 0.0, 100.0))
+        if (!std::isfinite(rv.s[i]) ||
+            !finite_in(rv.d[i], -fh->hp.max_road_width_r - 0.5,
+                       fh->hp.max_road_width_l + 0.5) ||
+            !finite_in(rv.speeds[i], 0.0, fh->hp.max_speed + 0.1) ||
+            (i > 0 && rv.s[i] < rv.s[i - 1] - 1e-9))
             return 0;
+        count++;
+    }
+    for (int i = 0; i < count; i++) {
         out_s[i]     = rv.s[i];
         out_d[i]     = rv.d[i];
         out_speed[i] = rv.speeds[i];
-        count++;
     }
 
     return count;

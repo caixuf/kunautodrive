@@ -33,7 +33,13 @@
  *     语句内 RMC 刷新的日期；RMC 停发后日期过期、或 GGA 时分秒
  *     跨午夜使组装时间戳回退时，timestamp 失效为 0（不拿旧日期
  *     拼出回退近一天的时间戳），等下一条 RMC 刷新日期恢复。
- *     时间戳单调不回退：候选值小于已发布最大值即失效。
+ *   - 时间戳纪元门：小回退（<=5s，乱序/抖动）只失效当帧、
+ *     保留缓存日期，下一帧前进即恢复；大幅回退或大幅前跳
+ *     （>300s）不立即发布、不抬高水位——单帧未来日期不得
+ *     毒化后续正确帧。连续 3 条单调一致的 RMC 证明新纪元
+ *     （接收机时钟重置/回放 seek/首帧日期错误）后重锚高
+ *     水位并发布，ts_reanchors 计数显形；GGA 不参与纪元
+ *     确认。大幅偏差被拒帧计 ts_rollbacks。
  *   - 数值字段只认十进制数字串（无空白/加号/十六进制/科学计数）；
  *     RMC mode='N' 或 nav status='V' 按 NO_FIX；闰秒 ss=60 拒绝
  *     （该秒帧丢弃，下一帧恢复）。
@@ -88,6 +94,11 @@ typedef struct {
     uint32_t timestamp_seq;   /**< timestamp 最近刷新时的 ok_seq */
     uint32_t date_seq;        /**< last_date 最近刷新时的 ok_seq */
     uint64_t ts_high_water;   /**< 已发布 timestamp 最大值（防回退） */
+    /* 纪元门状态（尾部追加，仓外调用方须重编） */
+    uint64_t ts_candidate;    /**< 待确认新纪元的最近 RMC 时间戳 */
+    uint32_t ts_candidate_count; /**< 连续一致候选 RMC 条数 */
+    uint32_t ts_reanchors;    /**< 纪元重锚次数（诊断显形） */
+    uint32_t ts_rollbacks;    /**< 大幅回退/前跳被拒帧数（诊断） */
 } NmeaParser;
 
 /* ── API ─────────────────────────────────────────────────────── */

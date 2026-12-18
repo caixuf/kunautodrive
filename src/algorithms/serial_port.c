@@ -32,6 +32,16 @@
  *   - serial_read timeout_ms<=0 阻塞与 read_line 同口径
  *     写进头文件（旧只写「0 超时」，传 0 期望非阻塞会挂）；
  *     非 Linux 桩未知波特率/空路径同返 EINVAL（旧 ENOSYS）。
+ *
+ * 失败语义续（2026-12-18 ⑮下一轮，可靠性席 8.8 一般项）：
+ *   - discarding 混用只闭环了「serial_read 恰好读走行尾」
+ *     形态：分段读走行尾时 raw 已把下一行行头交出，后续
+ *     read_line 把残行当整行交付（截断行冒充完整行，正是
+ *     第一刀封的形态）。现行边界状态机统一：serial_read
+ *     消费的字节只要不以 '\n' 结尾，当前行行头即已被 raw
+ *     消费，后续 read_line 丢弃该残行到行尾重同步；以
+ *     '\n' 结尾则下一行完整。被 raw 截走行头的行整行丢弃，
+ *     不交付残行。
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -62,7 +72,8 @@ struct SerialPort {
     size_t  pending_cap;
     size_t  rpos;
     size_t  rlen;
-    /* 超长行丢弃中：消费到 '\n' 为止（跨调用保持） */
+    /* 行重同步中：当前行不可交付（超长行，或行头已被
+     * serial_read 消费），丢弃到 '\n' 为止（跨调用保持） */
     int     discarding;
 };
 
@@ -153,10 +164,15 @@ static int fill_pending(SerialPort* sp, int64_t deadline_ms) {
     return 1;
 }
 
-/* serial_read 消费字节后闭环 discarding：消费掉超长行行尾
- * '\n' 即解除丢弃，后续 read_line 不误丢下一整行。 */
+/* serial_read 消费字节后更新行边界状态：消费以 '\n' 结尾
+ * 则下一行行头完整、解除重同步；否则当前行行头已被 raw
+ * 消费（无论此前是否 discarding），后续 read_line 必须把
+ * 该残行丢弃到行尾，不得把残行当整行交付。旧实现只在
+ * discarding 且 chunk 含 '\n' 时解除，分段读走行尾
+ * （如 "tai" + "l\nS"）后下一行残行 "ECOND\n" 被当整行。 */
 static void note_consumed(SerialPort* sp, const void* buf, size_t n) {
-    if (sp->discarding && memchr(buf, '\n', n)) sp->discarding = 0;
+    if (n == 0) return;
+    sp->discarding = ((const char*)buf)[n - 1] != '\n';
 }
 #endif /* __linux__ */
 

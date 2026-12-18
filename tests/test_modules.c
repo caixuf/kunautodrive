@@ -1616,6 +1616,77 @@ static void test_nmea_timestamp_date_freshness(void) {
     PASS();
 }
 
+static void test_nmea_timestamp_epoch_gate(void) {
+    TEST("nmea timestamp epoch gate: future poison + reanchor + jitter");
+    char line[192];
+    NmeaParser p;
+    GpsData g;
+
+    /* 单帧未来日期（+1 年）不得毒化：不发布、不抬高水位，
+     * 后续正确帧立即恢复（旧实现正确帧全失效无恢复口） */
+    nmea_parser_init(&p);
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,,"),
+        &g) == NMEA_OK && p.has_gnss_time, "baseline RMC");
+    uint64_t ts0 = g.timestamp_us;
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123520,A,4807.038,N,01131.000,E,022.4,084.4,230395,,"),
+        &g) == NMEA_OK && !p.has_gnss_time && g.timestamp_us == 0,
+        "single future-date frame not published");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123521,A,4807.038,N,01131.000,E,022.4,084.4,230394,,"),
+        &g) == NMEA_OK && p.has_gnss_time &&
+        g.timestamp_us == ts0 + 2000000ULL,
+        "correct frame recovers immediately after poison");
+    ASSERT(p.ts_reanchors == 0 && p.ts_rollbacks == 1,
+           "poison counted, no reanchor (reanchors=%u rollbacks=%u)",
+           p.ts_reanchors, p.ts_rollbacks);
+
+    /* 首帧即未来日期（高水位被毒化）后，连续 3 条一致
+     * 正确 RMC 重锚新纪元并发布（拒绝后仍可用） */
+    nmea_parser_init(&p);
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230330,,"),
+        &g) == NMEA_OK && p.has_gnss_time, "first frame future date");
+    const char* times[3] = {"123520", "123521", "123522"};
+    for (int i = 0; i < 3; i++) {
+        char body[128];
+        snprintf(body, sizeof(body),
+                 "GPRMC,%s,A,4807.038,N,01131.000,E,022.4,084.4,230394,,",
+                 times[i]);
+        ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line), body),
+               &g) == NMEA_OK, "correct RMC %d ok", i);
+        if (i < 2)
+            ASSERT(!p.has_gnss_time && g.timestamp_us == 0,
+                   "candidate %d not yet confirmed", i);
+    }
+    ASSERT(p.has_gnss_time && g.timestamp_us != 0 &&
+           p.ts_reanchors == 1,
+           "third consistent RMC reanchors epoch (reanchors=%u)",
+           p.ts_reanchors);
+    /* 重锚后 GGA 用新纪元日期正常组装 */
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,123523,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"),
+        &g) == NMEA_OK && p.has_gnss_time,
+        "GGA assembles in reanchored epoch");
+
+    /* 乱序小回退（1s）只失效当帧、保留日期：下一帧前进恢复
+     * （旧实现弃缓存日期，后续 GGA 全失效等 RMC） */
+    nmea_parser_init(&p);
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPRMC,120010,A,4807.038,N,01131.000,E,022.4,084.4,230394,,"),
+        &g) == NMEA_OK && p.has_gnss_time, "jitter baseline");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,120009,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"),
+        &g) == NMEA_OK && !p.has_gnss_time && g.timestamp_us == 0,
+        "1s out-of-order GGA invalidated");
+    ASSERT(nmea_parse_line(&p, nmea_mk(line, sizeof(line),
+        "GPGGA,120011,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"),
+        &g) == NMEA_OK && p.has_gnss_time && g.timestamp_us != 0,
+        "next GGA recovers, date retained");
+    PASS();
+}
+
 int main(void) {
     printf("\n╔══════════════════════════════════════════╗\n");
     printf("║  FlowEngine Unit Tests                    ║\n");
@@ -1712,6 +1783,7 @@ int main(void) {
     test_nmea_strict_fail_closed();
     test_nmea_freshness_and_strict_fields();
     test_nmea_timestamp_date_freshness();
+    test_nmea_timestamp_epoch_gate();
 
     /* ── Summary ────────────────────────────── */
     printf("\n═══════════════════════════════════\n");

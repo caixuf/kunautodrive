@@ -25,9 +25,12 @@
  *     be positive; the bbox is axis-aligned in the world frame
  *     (length along x, width along y — heading is not modelled,
  *     callers must inflate w/l to cover rotated footprints).
- *   - frenet_plan validates ego/target inputs and every output
- *     point (finite s/d, finite non-negative speed); any
- *     violation returns 0 so the caller falls back.
+ *   - frenet_plan validates ego/target inputs (ego_d must lie
+ *     within the sampled road corridor, currently ±6m) and
+ *     every output point (d in corridor, speed within
+ *     max_speed, s non-decreasing) before writing any output;
+ *     any violation returns 0 so the caller falls back, with
+ *     out_* untouched.
  *   - A handle is NOT thread-safe: one planning thread per
  *     handle (old code also shared static obstacle arrays
  *     across handles; those are gone).

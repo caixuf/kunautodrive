@@ -207,6 +207,54 @@ static void test_large_line_and_mixed_read(void) {
     close(master);
     PASS();
 }
+
+static void test_segmented_mixed_read_resync(void) {
+    TEST("segmented serial_read past line tail: residual discarded");
+    int master; SerialPort* sp;
+    ASSERT(open_pty_pair(&master, &sp) == 0, "pty open");
+    char small[16];
+    /* 超长行进 discarding 后分段 raw 读走行尾并截走下一行
+     * 行头（"tai" + "l\nS"）：旧实现 read_line 把残行
+     * "ECOND\n" 当整行交付；现残行整行丢弃、重同步到
+     * 再下一行完整交付 */
+    const char* partial = "0123456789012345678901234567890123456789";
+    ASSERT(write(master, partial, strlen(partial)) ==
+           (ssize_t)strlen(partial), "write partial long");
+    errno = 0;
+    int n = serial_read_line(sp, small, sizeof(small), 1000);
+    ASSERT(n == -2 && errno == EMSGSIZE, "overlong -2, n=%d", n);
+    const char* wire = "tail\nSECOND\nTHIRD\n";
+    ASSERT(write(master, wire, strlen(wire)) == (ssize_t)strlen(wire),
+           "write tail+lines");
+    char raw[8] = {0};
+    n = serial_read(sp, raw, 3, 1000);
+    ASSERT(n == 3 && memcmp(raw, "tai", 3) == 0,
+           "raw segment 1, n=%d raw=%s", n, raw);
+    memset(raw, 0, sizeof(raw));
+    n = serial_read(sp, raw, 3, 1000);
+    ASSERT(n == 3 && memcmp(raw, "l\nS", 3) == 0,
+           "raw segment 2 eats next line head, n=%d raw=%s", n, raw);
+    n = serial_read_line(sp, small, sizeof(small), 1000);
+    ASSERT(n == 6 && strcmp(small, "THIRD\n") == 0,
+           "residual ECOND discarded, THIRD whole, n=%d buf=%s",
+           n, small);
+
+    /* 无 discarding 前置：raw 截走行头同样丢弃残行 */
+    const char* wire2 = "HELLO\nWORLD\n";
+    ASSERT(write(master, wire2, strlen(wire2)) == (ssize_t)strlen(wire2),
+           "write wire2");
+    memset(raw, 0, sizeof(raw));
+    n = serial_read(sp, raw, 3, 1000);
+    ASSERT(n == 3 && memcmp(raw, "HEL", 3) == 0,
+           "raw eats HEL, n=%d raw=%s", n, raw);
+    n = serial_read_line(sp, small, sizeof(small), 1000);
+    ASSERT(n == 6 && strcmp(small, "WORLD\n") == 0,
+           "residual LO discarded, WORLD whole, n=%d buf=%s",
+           n, small);
+    serial_close(sp);
+    close(master);
+    PASS();
+}
 #endif /* __linux__ */
 
 int main(void) {
@@ -218,6 +266,7 @@ int main(void) {
     test_trickle_deadline();
     test_open_and_write_contract();
     test_large_line_and_mixed_read();
+    test_segmented_mixed_read_resync();
 #else
     printf("  SKIP (non-Linux stub)\n");
 #endif
