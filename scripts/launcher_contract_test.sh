@@ -31,8 +31,9 @@ cat > "$TMP/fake_plugin.c" <<'EOF'
 #include "node_plugin.h"
 #include <signal.h>
 #include <stddef.h>
+#include <unistd.h>
 /* FAKE_MODE: 0=good 1=init fail 2=start fail 3=bad abi 4=no cleanup hook
- *            5=wedge (ignore SIGTERM) */
+ *            5=wedge (ignore SIGTERM) 6=stop wedge (ignore SIGTERM + stop hangs) */
 #ifndef FAKE_MODE
 #define FAKE_MODE 0
 #endif
@@ -42,10 +43,12 @@ static int fake_init(MessageBus* b, Transport* t, DiscoveryManager* d,
     return FAKE_MODE == 1 ? 3 : 0;
 }
 static int fake_start(void) {
-    if (FAKE_MODE == 5) signal(SIGTERM, SIG_IGN);
+    if (FAKE_MODE == 5 || FAKE_MODE == 6) signal(SIGTERM, SIG_IGN);
     return FAKE_MODE == 2 ? 7 : 0;
 }
-static void fake_stop(void) {}
+static void fake_stop(void) {
+    if (FAKE_MODE == 6) { for (;;) pause(); }
+}
 static void fake_cleanup(void) {}
 static NodePlugin s_plugin = {
     .api_version = FAKE_MODE == 3 ? 99u : NODE_PLUGIN_API_VERSION,
@@ -55,13 +58,14 @@ static NodePlugin s_plugin = {
 };
 NODE_PLUGIN_EXPORT NodePlugin* node_get_plugin(void) { return &s_plugin; }
 EOF
-for m in 0 1 2 3 4 5; do
+for m in 0 1 2 3 4 5 6; do
     cc -shared -fPIC -DFAKE_MODE=$m -I"$ROOT/include" \
        "$TMP/fake_plugin.c" -o "$TMP/fake$m.so" || {
         echo "FAIL: cannot build fake plugin mode $m"; exit 1; }
 done
 GOOD="$TMP/fake0.so"; INITFAIL="$TMP/fake1.so"; STARTFAIL="$TMP/fake2.so"
 BADABI="$TMP/fake3.so"; NOHOOK="$TMP/fake4.so"; WEDGE="$TMP/fake5.so"
+WEDGE_STOP="$TMP/fake6.so"
 MISSING="$TMP/does_not_exist.so"
 
 # mkconfig <file> <node-json>...  每节点: name|library|extra-json-fragment
@@ -178,12 +182,75 @@ mkconfig "$TMP/c_cascade.json" "ghost|$MISSING|{\"optional\":true}" \
     "beta|$GOOD|{\"depends\":[\"ghost\"]}"
 run_case dlopen_depends_cascade nonzero "required node 'beta' failed: dependency 'ghost'" \
     "$LAUNCHER" "$TMP/c_cascade.json" --duration 1
-run_case multi_depends_cascade nonzero "required node 'beta' failed: dependency 'ghost' died" \
+run_case multi_depends_cascade nonzero "required node 'beta' failed: dependency 'ghost'" \
     "$LAUNCHER" "$TMP/c_cascade.json" --multi --duration 5
 
 mkconfig "$TMP/c_sched.json" "alpha|$GOOD|{\"scheduling\":{\"priority\":\"high\"}}"
 run_case scheduling_declared nonzero "declares scheduling" \
     "$LAUNCHER" "$TMP/c_sched.json" --duration 1
+
+# ── R2: start 阶段级联（可选依赖 start 失败，必需依赖者不得启动）──
+mkconfig "$TMP/c_cascade_start.json" "dep|$STARTFAIL|{\"optional\":true}" \
+    "main|$GOOD|{\"depends\":[\"dep\"]}"
+run_case dlopen_cascade_start_fail nonzero \
+    "required node 'main' failed: dependency 'dep' failed to start" \
+    "$LAUNCHER" "$TMP/c_cascade_start.json" --duration 1
+if grep -q "started main" "$TMP/out_dlopen_cascade_start_fail.log"; then
+    FAIL=$((FAIL+1)); echo "FAIL dlopen_cascade_start_main_started"
+else
+    PASS=$((PASS+1)); echo "PASS dlopen_cascade_start_main_not_started"
+fi
+run_case multi_cascade_start_fail nonzero \
+    "required node 'main' failed: dependency 'dep'" \
+    "$LAUNCHER" "$TMP/c_cascade_start.json" --multi --duration 5
+
+# ── R2: 零节点运行不得报 running 退 0 ──
+mkconfig "$TMP/c_zero_opt.json" "only|$STARTFAIL|{\"optional\":true}"
+run_case dlopen_zero_running nonzero "0 node(s) running" \
+    "$LAUNCHER" "$TMP/c_zero_opt.json" --duration 1
+mkconfig "$TMP/c_zero_opt_multi.json" "only|$MISSING|{\"optional\":true}"
+run_case multi_zero_running nonzero "0 node process(es) running" \
+    "$LAUNCHER" "$TMP/c_zero_opt_multi.json" --multi --duration 2
+
+# ── R2: 类型错误不静默吞 ──
+mkconfig "$TMP/c_type_autostart.json" "alpha|$GOOD|{\"auto_start\":\"false\"}"
+run_case type_auto_start_string nonzero "field 'auto_start' must be a boolean" \
+    "$LAUNCHER" "$TMP/c_type_autostart.json" --duration 1
+mkconfig "$TMP/c_type_sched.json" "alpha|$GOOD|{\"scheduling\":\"high\"}"
+run_case type_scheduling_string nonzero "declares scheduling" \
+    "$LAUNCHER" "$TMP/c_type_sched.json" --duration 1
+mkconfig "$TMP/c_priority0.json" "alpha|$GOOD|{\"priority\":0}"
+run_case priority_zero_declared nonzero "declares priority" \
+    "$LAUNCHER" "$TMP/c_priority0.json" --duration 1
+
+# parked 节点声明 scheduling 不拖死整批
+mkconfig "$TMP/c_parked_sched.json" "alpha|$GOOD|" \
+    "parked|$GOOD|{\"auto_start\":false,\"scheduling\":{\"priority\":\"high\"}}"
+run_case parked_scheduling_ok zero "all nodes running" \
+    "$LAUNCHER" "$TMP/c_parked_sched.json" --duration 1
+
+# ── R2: topic/depends 超限真拒绝（声明真值，非截断后计数）──
+python3 - "$TMP/c_topic_overflow.json" "$GOOD" <<'PYEOF'
+import json, sys
+pub = [{"topic": f"t{i}", "type": "x"} for i in range(17)]
+json.dump({"processes": [{"name": "alpha", "library_path": sys.argv[2],
+                          "auto_start": True, "publish": pub,
+                          "subscribe": []}]}, open(sys.argv[1], "w"))
+PYEOF
+run_case topic_overflow nonzero "topic count exceeds limit 16" \
+    "$LAUNCHER" "$TMP/c_topic_overflow.json" --duration 1
+python3 - "$TMP/c_deps_overflow.json" "$GOOD" <<'PYEOF'
+import json, sys
+procs = [{"name": f"n{i}", "library_path": sys.argv[2],
+          "auto_start": True, "publish": [], "subscribe": []}
+         for i in range(9)]
+procs.append({"name": "main", "library_path": sys.argv[2],
+              "auto_start": True, "publish": [], "subscribe": [],
+              "depends": [f"n{i}" for i in range(9)]})
+json.dump({"processes": procs}, open(sys.argv[1], "w"))
+PYEOF
+run_case depends_overflow nonzero "depends count 9 exceeds limit 8" \
+    "$LAUNCHER" "$TMP/c_deps_overflow.json" --duration 1
 
 # ── flow_node_host 直跑 ──
 run_case host_good zero "running" "$NODE_HOST" "$TMP/c_good.json" alpha 1
@@ -246,6 +313,50 @@ if [ $rc -ne 0 ] && grep -q "ignored SIGTERM.*SIGKILL" "$TMP/out_multi_wedge.log
 else
     FAIL=$((FAIL+1)); echo "FAIL multi_wedge_sigkill (rc=$rc)"
     tail -5 "$TMP/out_$name.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R2: multi 子进程 stop 楔死 + duration 到期，launcher 须主动关停升级
+mkconfig "$TMP/c_wedge_stop.json" "wedged|$WEDGE_STOP|"
+logdir="$TMP/logs_multi_wedge_stop"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FLOW_LAUNCHER_DURATION_GRACE_SEC=1 \
+    timeout -k 5s 20 "$LAUNCHER" "$TMP/c_wedge_stop.json" --multi --duration 2 \
+    > "$TMP/out_multi_wedge_stop.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && [ $rc -ne 124 ] && \
+   grep -q "forcing shutdown" "$TMP/out_multi_wedge_stop.log" && \
+   grep -q "ignored SIGTERM.*SIGKILL" "$TMP/out_multi_wedge_stop.log"; then
+    PASS=$((PASS+1)); echo "PASS multi_wedge_stop_duration (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_wedge_stop_duration (rc=$rc)"
+    tail -5 "$TMP/out_multi_wedge_stop.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R2: SIGINT 打断 multi 部分启动，不得报 all started 退 0
+python3 - "$TMP/c_many.json" "$GOOD" <<'PYEOF'
+import json, sys
+procs = [{"name": f"n{i}", "library_path": sys.argv[2],
+          "auto_start": True, "publish": [], "subscribe": []}
+         for i in range(10)]
+json.dump({"processes": procs}, open(sys.argv[1], "w"))
+PYEOF
+logdir="$TMP/logs_multi_sigint"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" "$LAUNCHER" "$TMP/c_many.json" --multi --duration 30 \
+    > "$TMP/out_multi_sigint.log" 2>&1 &
+launcher_pid=$!
+sleep 1
+kill -INT $launcher_pid
+( sleep 15; kill -9 $launcher_pid 2>/dev/null ) &
+watchdog=$!
+wait $launcher_pid; rc=$?
+kill $watchdog 2>/dev/null
+if [ $rc -ne 0 ] && grep -q "interrupted during startup" \
+        "$TMP/out_multi_sigint.log" && \
+   ! grep -q "all nodes started" "$TMP/out_multi_sigint.log"; then
+    PASS=$((PASS+1)); echo "PASS multi_sigint_partial_start (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_sigint_partial_start (rc=$rc)"
+    tail -5 "$TMP/out_multi_sigint.log" 2>/dev/null | sed 's/^/    /'
 fi
 
 echo "launcher contract: $PASS passed, $FAIL failed"

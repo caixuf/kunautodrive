@@ -85,7 +85,8 @@ static void* load_plugin_lib(const char* library, const char* node_name) {
     /* 与 flow_launcher run_dlopen_mode 保持一致的 dlopen flags */
     int dlflags = RTLD_LAZY | RTLD_GLOBAL;
     void* h = dlopen(library, dlflags);
-    if (!h) {
+    const char* strict_lib = getenv("FLOW_LAUNCHER_STRICT_LIBRARY");
+    if (!h && !(strict_lib && strcmp(strict_lib, "1") == 0)) {
         char alt[512];
         const char* base = strrchr(library, '/');
         base = base ? base + 1 : library;
@@ -154,20 +155,27 @@ int main(int argc, char** argv) {
     }
     ProcessConfig* pc = &cfg->processes[idx];
 
+    if (pc->parse_error[0]) {
+        LOG_ERROR("node_host", "node '%s': config %s — refusing to start",
+                  node_name, pc->parse_error);
+        config_free(cfg);
+        log_shutdown();
+        return 1;
+    }
     if (!pc->library_path[0]) {
         LOG_ERROR("node_host", "node '%s' has no library_path", node_name);
         config_free(cfg);
         log_shutdown();
         return 1;
     }
-    if (pc->has_scheduling || pc->has_resources || pc->priority != 0) {
+    if (pc->has_scheduling || pc->has_resources || pc->has_priority) {
         LOG_ERROR("node_host",
                   "node '%s' declares %s%s%s but the host does not "
                   "implement it — refusing to start instead of silently "
                   "ignoring it", node_name,
                   pc->has_scheduling ? "scheduling " : "",
                   pc->has_resources ? "resources " : "",
-                  pc->priority != 0 ? "priority" : "");
+                  pc->has_priority ? "priority" : "");
         config_free(cfg);
         log_shutdown();
         return 1;
@@ -242,6 +250,11 @@ int main(int argc, char** argv) {
                  "loading as legacy, behavior may be undefined",
                  pc->library_path, NODE_PLUGIN_API_VERSION);
 
+    if (plugin->name && strcmp(plugin->name, node_name) != 0)
+        LOG_WARN("node_host",
+                 "node '%s': plugin reports name '%s' (%s) — possible "
+                 "wrong/stale library loaded for this node",
+                 node_name, plugin->name, pc->library_path);
     int init_rc = plugin->init(bus, transport, discovery, scheduler,
                      pc->params[0] ? pc->params : NULL);
     if (init_rc != 0) {

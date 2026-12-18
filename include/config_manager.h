@@ -60,8 +60,18 @@ typedef struct {
     bool optional;           // 可选节点（缺省 false=必需；显式 true 时启动失败只降级不致命）
     SchedulingConfig scheduling; /**< 调度参数 */
     ResourceLimits    resources;  /**< 资源限制 */
-    bool has_scheduling;     // 配置里显式声明了 scheduling 对象（宿主未实现时须明确报错）
-    bool has_resources;      // 配置里显式声明了 resources 对象（同上）
+    bool has_scheduling;     // 配置里显式声明了 scheduling（宿主未实现时须明确报错；非对象类型也算声明）
+    bool has_resources;      // 配置里显式声明了 resources（同上）
+    bool has_priority;       // 配置里显式声明了顶层 priority（哪怕为 0；同上）
+    /* 声明计数（截断前真值）：publish/subscribe/depends 数组超上限时
+     * 解析只存前 N 个，但 declared 保留配置真值，宿主据此拒绝启动，
+     * 不许静默截断（⑥ R2：此前计数被截到上限，超限检查是死代码）。 */
+    int publish_declared_count;
+    int subscribe_declared_count;
+    int depends_declared_count;
+    /* 首个字段类型错误（点名字段）：非空时宿主必须拒绝启动，
+     * 不许把写错类型的字段静默忽略后按缺省跑（⑥ R2）。 */
+    char parse_error[192];
 
     /* Publish/Subscribe with remap */
     TopicDecl publish[PROC_MAX_TOPICS];

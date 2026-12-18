@@ -5,6 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* 记录首个字段类型错误，宿主据此拒绝启动（⑥ R2 类型错误不静默吞）。 */
+static void set_parse_error(ProcessConfig* pc, const char* field,
+                            const char* expected) {
+    if (!pc->parse_error[0])
+        snprintf(pc->parse_error, sizeof(pc->parse_error),
+                 "field '%s' must be %s", field, expected);
+}
+
 static char* read_file(const char* path) {
     FILE* f = fopen(path, "r");
     if (!f) return NULL;
@@ -107,17 +115,25 @@ LauncherConfig* config_load(const char* config_file) {
             cJSON* jname = cJSON_GetObjectItemCaseSensitive(item, "name");
             if (cJSON_IsString(jname) && jname->valuestring)
                 strncpy(pc->name, jname->valuestring, sizeof(pc->name) - 1);
+            else if (jname) set_parse_error(pc, "name", "a string");
 
             cJSON* jlib = cJSON_GetObjectItemCaseSensitive(item, "library_path");
             if (cJSON_IsString(jlib) && jlib->valuestring)
                 strncpy(pc->library_path, jlib->valuestring, sizeof(pc->library_path) - 1);
+            else if (jlib) set_parse_error(pc, "library_path", "a string");
 
             cJSON* jcfg = cJSON_GetObjectItemCaseSensitive(item, "config_data");
             if (cJSON_IsString(jcfg) && jcfg->valuestring)
                 strncpy(pc->config_data, jcfg->valuestring, sizeof(pc->config_data) - 1);
+            else if (jcfg) set_parse_error(pc, "config_data", "a string");
 
+            /* priority 显式声明即记录（含 0）：宿主未实现时据 has_priority
+             * 拒绝，不再靠非 0 猜声明（priority:0 此前被静默吞）。 */
             cJSON* jpri = cJSON_GetObjectItemCaseSensitive(item, "priority");
-            if (cJSON_IsNumber(jpri)) pc->priority = (int)jpri->valuedouble;
+            if (jpri) {
+                pc->has_priority = true;
+                if (cJSON_IsNumber(jpri)) pc->priority = (int)jpri->valuedouble;
+            }
 
             /* auto_start 缺省 true：只有显式 false 才不启动。旧实现缺省
              * false 且宿主根本不读该字段，等于「写不写都启动」；宿主开始
@@ -126,24 +142,37 @@ LauncherConfig* config_load(const char* config_file) {
             pc->auto_start = true;
             cJSON* jauto = cJSON_GetObjectItemCaseSensitive(item, "auto_start");
             if (cJSON_IsBool(jauto)) pc->auto_start = cJSON_IsTrue(jauto);
+            else if (jauto) set_parse_error(pc, "auto_start", "a boolean");
 
             /* optional 缺省 false = 必需节点，启动失败致命；显式 true
              * 才允许失败降级。 */
             cJSON* jopt = cJSON_GetObjectItemCaseSensitive(item, "optional");
             if (cJSON_IsBool(jopt)) pc->optional = cJSON_IsTrue(jopt);
+            else if (jopt) set_parse_error(pc, "optional", "a boolean");
 
             /* ── publish ── */
             cJSON* jpub = cJSON_GetObjectItemCaseSensitive(item, "publish");
+            if (jpub && !cJSON_IsArray(jpub))
+                set_parse_error(pc, "publish", "an array");
             if (cJSON_IsArray(jpub)) {
                 int n = cJSON_GetArraySize(jpub);
+                pc->publish_declared_count = n;
                 for (int k = 0; k < n && k < PROC_MAX_TOPICS; k++) {
                     cJSON* jt = cJSON_GetArrayItem(jpub, k);
                     if (!jt) continue;
+                    if (!cJSON_IsObject(jt)) {
+                        set_parse_error(pc, "publish[]", "an object");
+                        continue;
+                    }
                     cJSON* jtn = cJSON_GetObjectItemCaseSensitive(jt, "topic");
                     cJSON* jtp = cJSON_GetObjectItemCaseSensitive(jt, "type");
                     cJSON* jqos = cJSON_GetObjectItemCaseSensitive(jt, "qos");
-                    if (jtn) snprintf(pc->publish[k].topic, 64, "%s", jtn->valuestring);
-                    if (jtp) snprintf(pc->publish[k].type,  64, "%s", jtp->valuestring);
+                    if (cJSON_IsString(jtn) && jtn->valuestring)
+                        snprintf(pc->publish[k].topic, 64, "%s", jtn->valuestring);
+                    else if (jtn) set_parse_error(pc, "publish[].topic", "a string");
+                    if (cJSON_IsString(jtp) && jtp->valuestring)
+                        snprintf(pc->publish[k].type,  64, "%s", jtp->valuestring);
+                    else if (jtp) set_parse_error(pc, "publish[].type", "a string");
                     if (jqos) {
                         cJSON* jd = cJSON_GetObjectItemCaseSensitive(jqos, "depth");
                         cJSON* jp = cJSON_GetObjectItemCaseSensitive(jqos, "policy");
@@ -152,8 +181,10 @@ LauncherConfig* config_load(const char* config_file) {
                         cJSON* jls = cJSON_GetObjectItemCaseSensitive(jqos, "lifespan_ms");
 
                         pc->publish[k].qos_depth = jd ? (int)jd->valuedouble : 0;
-                        if (jp) snprintf(pc->publish[k].qos_policy, 16, "%s", jp->valuestring);
-                        if (jr) snprintf(pc->publish[k].qos_reliability, 16, "%s", jr->valuestring);
+                        if (cJSON_IsString(jp) && jp->valuestring)
+                            snprintf(pc->publish[k].qos_policy, 16, "%s", jp->valuestring);
+                        if (cJSON_IsString(jr) && jr->valuestring)
+                            snprintf(pc->publish[k].qos_reliability, 16, "%s", jr->valuestring);
                         if (jdl) pc->publish[k].qos_deadline_ms = (int)jdl->valuedouble;
                         if (jls) pc->publish[k].qos_lifespan_ms = (int)jls->valuedouble;
                     }
@@ -163,8 +194,11 @@ LauncherConfig* config_load(const char* config_file) {
 
             /* ── subscribe ── */
             cJSON* jsub = cJSON_GetObjectItemCaseSensitive(item, "subscribe");
+            if (jsub && !cJSON_IsArray(jsub))
+                set_parse_error(pc, "subscribe", "an array");
             if (cJSON_IsArray(jsub)) {
                 int n = cJSON_GetArraySize(jsub);
+                pc->subscribe_declared_count = n;
                 for (int k = 0; k < n && k < PROC_MAX_TOPICS; k++) {
                     cJSON* jt = cJSON_GetArrayItem(jsub, k);
                     if (!jt) continue;
@@ -174,8 +208,14 @@ LauncherConfig* config_load(const char* config_file) {
                     } else if (cJSON_IsObject(jt)) {
                         cJSON* jtn = cJSON_GetObjectItemCaseSensitive(jt, "topic");
                         cJSON* jrm = cJSON_GetObjectItemCaseSensitive(jt, "remap");
-                        if (jtn) snprintf(pc->subscribe[k].topic, 64, "%s", jtn->valuestring);
-                        if (jrm) snprintf(pc->subscribe[k].remap, 64, "%s", jrm->valuestring);
+                        if (cJSON_IsString(jtn) && jtn->valuestring)
+                            snprintf(pc->subscribe[k].topic, 64, "%s", jtn->valuestring);
+                        else if (jtn) set_parse_error(pc, "subscribe[].topic", "a string");
+                        if (cJSON_IsString(jrm) && jrm->valuestring)
+                            snprintf(pc->subscribe[k].remap, 64, "%s", jrm->valuestring);
+                        else if (jrm) set_parse_error(pc, "subscribe[].remap", "a string");
+                    } else {
+                        set_parse_error(pc, "subscribe[]", "a string or object");
                     }
                     pc->subscribe_count++;
                 }
@@ -183,18 +223,24 @@ LauncherConfig* config_load(const char* config_file) {
 
             /* ── depends ── */
             cJSON* jdep = cJSON_GetObjectItemCaseSensitive(item, "depends");
+            if (jdep && !cJSON_IsArray(jdep))
+                set_parse_error(pc, "depends", "an array of strings");
             if (cJSON_IsArray(jdep)) {
                 int n = cJSON_GetArraySize(jdep);
+                pc->depends_declared_count = n;
                 for (int k = 0; k < n && k < PROC_MAX_DEPS; k++) {
                     cJSON* jd = cJSON_GetArrayItem(jdep, k);
-                    if (cJSON_IsString(jd))
-                        snprintf(pc->depends[k], 64, "%s", jd->valuestring);
+                    if (cJSON_IsString(jd) && jd->valuestring)
+                        snprintf(pc->depends[pc->depends_count], 64, "%s", jd->valuestring);
+                    else
+                        set_parse_error(pc, "depends[]", "a string");
                     pc->depends_count++;
                 }
             }
 
             /* ── resources ── */
             cJSON* jres = cJSON_GetObjectItemCaseSensitive(item, "resources");
+            if (jres) pc->has_resources = true;  /* 非对象也算声明，宿主拒绝 */
             if (cJSON_IsObject(jres)) {
                 pc->has_resources = true;
                 cJSON* jmm = cJSON_GetObjectItemCaseSensitive(jres, "max_memory_mb");
@@ -219,10 +265,13 @@ LauncherConfig* config_load(const char* config_file) {
                 }
             } else if (cJSON_IsString(jprm) && jprm->valuestring) {
                 snprintf(pc->params, sizeof(pc->params), "%s", jprm->valuestring);
+            } else if (jprm) {
+                set_parse_error(pc, "params", "an object or JSON string");
             }
 
             /* ── scheduling (per-process) ───────────────── */
             cJSON* jsched = cJSON_GetObjectItemCaseSensitive(item, "scheduling");
+            if (jsched) pc->has_scheduling = true;  /* 非对象也算声明，宿主拒绝 */
             if (cJSON_IsObject(jsched)) {
                 pc->has_scheduling = true;
                 /* priority: "low"|"normal"|"high"|"critical" or number */
@@ -306,7 +355,8 @@ int config_save(const LauncherConfig* config, const char* config_file) {
         cJSON_AddStringToObject(item, "name", pc->name);
         cJSON_AddStringToObject(item, "library_path", pc->library_path);
         cJSON_AddStringToObject(item, "config_data", pc->config_data);
-        cJSON_AddNumberToObject(item, "priority", pc->priority);
+        if (pc->has_priority)
+            cJSON_AddNumberToObject(item, "priority", pc->priority);
         cJSON_AddBoolToObject(item, "auto_start", pc->auto_start);
         if (pc->optional)
             cJSON_AddBoolToObject(item, "optional", true);
@@ -327,8 +377,9 @@ int config_save(const LauncherConfig* config, const char* config_file) {
         cJSON_AddItemToObject(item, "scheduling", js);
         }
 
-        /* resources */
-        if (pc->resources.max_memory_mb > 0 || pc->resources.max_cpu_percent > 0) {
+        /* resources：只在显式声明过时写回（与 scheduling 同口径，
+         * 否则往返后宿主未实现字段报错会被自己保存的配置触发） */
+        if (pc->has_resources) {
             cJSON* jr = cJSON_CreateObject();
             if (pc->resources.max_memory_mb > 0)
                 cJSON_AddNumberToObject(jr, "max_memory_mb", pc->resources.max_memory_mb);
