@@ -1,10 +1,10 @@
-# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2–R7）
+# cmake/KunDepContract.cmake — 构建依赖契约（⑰ 模块 R2–R8）
 #
 # 主工程与插件子项目（modules/adas_nodes）是两次独立 configure，依赖来源
 # 必须在两次之间可对账，否则「主编 A 版 flowcoro、插件编 B 版」这类 ABI
 # 偏斜只能靠人肉看日志。契约三件套：
 #   1. 记录文件：主 configure 把实际选用的依赖来源落盘到
-#      <主构建目录>/kun_<dep>_source.txt（schema=3 的 key=value：
+#      <主构建目录>/kun_<dep>_source.txt（schema=4 的 key=value：
 #      source/rev/dirty/content/pinned/origin/strict，Lanelet2 另有
 #      enabled），原子写（临时文件 + rename），读侧校验 schema 与必需键。
 #      记录绑内容不只绑路径：content 是工作树内容哈希（见
@@ -20,6 +20,15 @@
 #      workflow 顶层 env 设 KUN_STRICT_DEPS=ON，demo/evaluator 等
 #      间接链脚本在 CI 里拿到环境变量即两边同口径，不靠
 #      CMakeCache 残留（gate 静态断言 env 在场且无 OFF 覆盖）。
+#      R8 根治 scanner 打地鼠：静态扫描再全也枚举不完 shell/CMake 的
+#      语义等价形态（-U 通配清 cache、引号包裹的 -D 覆盖、toolchain
+#      FORCE 覆盖、env 行尾注释 OFF——R7 双席亲跑四形态全假过），
+#      所以 configure 期做 env/cache 对账：环境变量 KUN_STRICT_DEPS
+#      在场时必须与 cache 里的实际值同真同假，否则 FATAL。CI 顶层
+#      env=ON、脚本经 env 转发、deploy 默认 export ON，全部 sanctioned
+#      路径 env 都在场；任何形态把 cache 里的 strict 清掉/覆盖掉，
+#      都在 configure 当场被对账拦下，不依赖扫描器认不认那个形态。
+#      env 未设（本地默认）不做断言，口径不变。
 #   3. 记录缺失 fail-closed：插件找不到主构建记录（老主构建未重新
 #      configure，或 FLOWENGINE_BUILD 指错目录）→ FATAL，不许 WARNING
 #      放行装作校验过。确需跳过（如只编插件做本地联调）显式传
@@ -59,6 +68,41 @@ option(KUN_STRICT_DEPS
   "Require every pinned dependency to match its pinned rev with a clean tree (CI/release)" OFF)
 option(KUN_ALLOW_UNVERIFIED_DEPS
   "Allow plugin configure without main-build dependency records (skips source/rev/content consistency checks, loudly)" OFF)
+
+# env/cache 对账（R8，见文件头）：env 在场即意图，cache 是实际。
+# -U 通配、-C、toolchain FORCE、引号 -D 覆盖等形态无论 scanner
+# 认不认，最终都表现为 cache 值与 env 意图不一致，在这里 FATAL。
+if(DEFINED ENV{KUN_STRICT_DEPS} AND NOT "$ENV{KUN_STRICT_DEPS}" STREQUAL "")
+  string(STRIP "$ENV{KUN_STRICT_DEPS}" _kun_strict_env)
+  string(TOUPPER "${_kun_strict_env}" _kun_strict_env)
+  if(_kun_strict_env MATCHES "^(ON|TRUE|YES|Y|1)$")
+    if(NOT KUN_STRICT_DEPS)
+      message(FATAL_ERROR
+        "KUN_STRICT_DEPS environment intent is ON but the CMake cache "
+        "value is OFF ('${KUN_STRICT_DEPS}'). Something cleared or "
+        "overrode strict during configure (-U glob, -C cache script, "
+        "toolchain FORCE, or a quoted -D override are the known forms). "
+        "Refusing to configure unstrict under a strict environment: "
+        "remove the override, or unset KUN_STRICT_DEPS for local "
+        "development.")
+    endif()
+  elseif(_kun_strict_env MATCHES "^(OFF|FALSE|NO|N|0|IGNORE|NOTFOUND)$"
+         OR _kun_strict_env MATCHES "-NOTFOUND$")
+    if(KUN_STRICT_DEPS)
+      message(FATAL_ERROR
+        "KUN_STRICT_DEPS environment intent is OFF but the CMake cache "
+        "value is ON (stale cache from a previous strict configure). "
+        "Pass -DKUN_STRICT_DEPS=OFF explicitly or delete CMakeCache.txt "
+        "so intent and cache agree; refusing to guess which one wins.")
+    endif()
+  else()
+    message(FATAL_ERROR
+      "KUN_STRICT_DEPS environment value '${_kun_strict_env}' is not a "
+      "recognised boolean (ON/OFF). Fix the environment instead of "
+      "letting it silently mean non-strict.")
+  endif()
+  unset(_kun_strict_env)
+endif()
 
 # 旧名兼容：R3 的 KUN_ALLOW_UNVERIFIED_FLOWCORO 改名为
 # KUN_ALLOW_UNVERIFIED_DEPS（放行口实际覆盖 flowcoro+Lanelet2 全部依赖
@@ -168,27 +212,60 @@ endfunction()
 # 特殊文件（FIFO/socket/设备）不读字节——file(SHA256) 读 FIFO 会
 # 无限挂死 configure（R6 亲跑实锤）——只记类型标记入清单并
 # WARNING 列名，增删特殊文件仍让 content 变化、可见不挂死。
-# kun_dep_file_digest(<path> <out>): 普通文件 SHA256；特殊文件
-# （FIFO/socket/设备）只记 "special" 标记 + WARNING，绝不读字节
-# （读 FIFO 无写端时无限阻塞，configure 挂死且无诊断）。UNIX 用
-# test -f 判普通文件（跟随符号链接）；Windows 无 FIFO 语义，
-# 存在且非目录即按普通文件哈希。
-function(kun_dep_file_digest path out_var)
+# kun_dep_is_regular_file(<path> <out>): UNIX 用 test -f（跟随符号
+# 链接，链接到 FIFO 同样判非普通）；Windows 无 FIFO 语义，存在且
+# 非目录即普通。凡是要读字节的路径（哈希、读 CMakeCache 核实）
+# 都必须先过这一关——FIFO 冒充 CMakeCache.txt 时 file(STRINGS)
+# 同样无限挂死（R7 可靠性席亲跑 timeout 124），不只是哈希路径。
+function(kun_dep_is_regular_file path out_var)
   if(NOT EXISTS "${path}" OR IS_DIRECTORY "${path}")
-    set(${out_var} "missing" PARENT_SCOPE)
+    set(${out_var} FALSE PARENT_SCOPE)
     return()
   endif()
   if(CMAKE_HOST_UNIX)
     execute_process(COMMAND test -f "${path}"
       RESULT_VARIABLE _rc OUTPUT_QUIET ERROR_QUIET)
     if(NOT _rc EQUAL 0)
-      message(WARNING
-        "kun_dep_git_state: special file (FIFO/socket/device) in "
-        "dependency tree, recording type marker instead of hashing "
-        "bytes: ${path}")
-      set(${out_var} "special" PARENT_SCOPE)
+      set(${out_var} FALSE PARENT_SCOPE)
       return()
     endif()
+  endif()
+  set(${out_var} TRUE PARENT_SCOPE)
+endfunction()
+
+# kun_dep_file_digest(<path> <out>): 普通文件 SHA256；特殊文件
+# （FIFO/socket/设备）只记带类型的 "special:<type>" 标记 + WARNING，
+# 绝不读字节（读 FIFO 无写端时无限阻塞，configure 挂死且无诊断；
+# 类型入标记，同路径 FIFO 换 socket 也让 content 变化，R7 双席 G1）。
+# TOCTOU 窗口明说：test -f 与 file(SHA256) 之间文件被换成 FIFO
+# 仍会挂死——威胁模型是意外漂移不是同用户主动竞态，此窗口不设防，
+# 与记录不防伪造同口径。
+function(kun_dep_file_digest path out_var)
+  if(NOT EXISTS "${path}" OR IS_DIRECTORY "${path}")
+    set(${out_var} "missing" PARENT_SCOPE)
+    return()
+  endif()
+  kun_dep_is_regular_file("${path}" _regular)
+  if(NOT _regular)
+    set(_type "other")
+    if(CMAKE_HOST_UNIX)
+      foreach(_pair "p:fifo" "S:socket" "b:block" "c:char")
+        string(REPLACE ":" ";" _kv "${_pair}")
+        list(GET _kv 0 _flag)
+        list(GET _kv 1 _name)
+        execute_process(COMMAND test -${_flag} "${path}"
+          RESULT_VARIABLE _rc OUTPUT_QUIET ERROR_QUIET)
+        if(_rc EQUAL 0)
+          set(_type "${_name}")
+          break()
+        endif()
+      endforeach()
+    endif()
+    message(WARNING
+      "kun_dep_git_state: special file (${_type}) in dependency tree, "
+      "recording type marker instead of hashing bytes: ${path}")
+    set(${out_var} "special:${_type}" PARENT_SCOPE)
+    return()
   endif()
   file(SHA256 "${path}" _h)
   set(${out_var} "${_h}" PARENT_SCOPE)
@@ -260,6 +337,13 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
       if(NOT IS_DIRECTORY "${dir}/${_cand}/CMakeFiles")
         continue()
       endif()
+      # FIFO/socket 冒充 CMakeCache.txt：读它核实会无限挂死
+      # （R7 实锤）。非普通文件不核实、不排除，照常入清单记
+      # special 标记；symlink 指向 FIFO 同口径（test -f 跟随）。
+      kun_dep_is_regular_file("${dir}/${_rel}" _cache_regular)
+      if(NOT _cache_regular)
+        continue()
+      endif()
       file(STRINGS "${dir}/${_rel}" _cache_lines
         REGEX "^CMAKE_CACHEFILE_DIR:[^=]*=")
       set(_cache_dir "")
@@ -289,9 +373,16 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
   set(_kept "")
   foreach(_rel IN LISTS _all_files)
     if(_rel MATCHES "(^|/)\\.git(/|$)"
-       OR _rel STREQUAL "CMakeCache.txt"
        OR _rel MATCHES "^CMakeFiles/")
       continue()
+    endif()
+    if(_rel STREQUAL "CMakeCache.txt")
+      # 根 cache（in-source 构建）普通文件才排除；特殊文件形态
+      # 不静默吞，留清单记 special 标记可见。
+      kun_dep_is_regular_file("${dir}/${_rel}" _root_cache_regular)
+      if(_root_cache_regular)
+        continue()
+      endif()
     endif()
     set(_in_build_dir FALSE)
     foreach(_bd IN LISTS _build_dirs)
@@ -351,7 +442,7 @@ function(kun_dep_write_record path source rev dirty content pinned origin)
     set(_strict "0")
   endif()
   set(_record_content
-    "schema=3\nsource=${source}\nrev=${rev}\ndirty=${dirty}\ncontent=${content}\npinned=${pinned}\norigin=${origin}\nstrict=${_strict}\n")
+    "schema=4\nsource=${source}\nrev=${rev}\ndirty=${dirty}\ncontent=${content}\npinned=${pinned}\norigin=${origin}\nstrict=${_strict}\n")
   if(ARGC GREATER 7)
     string(APPEND _record_content "enabled=${ARGV7}\n")
   endif()
@@ -366,16 +457,16 @@ endfunction()
 # kun_dep_read_record(<path> <prefix>)
 # 解析 key=value 记录到 <prefix>_SCHEMA/_SOURCE/_REV/_DIRTY/_CONTENT/
 # _PINNED/_ORIGIN/_STRICT/_ENABLED（缺键为空串）。_VALID=1 仅当
-# schema=3、必需键齐全且值合法：重复键、未知键、非 key=value 垃圾行、
+# schema=4、必需键齐全且值合法：重复键、未知键、非 key=value 垃圾行、
 # 必需键空值、origin 不在已知枚举、enabled∉{0,1}、
 # dirty∉{0,1,unknown}、strict∉{0,1}、rev 非 40 位 hex/unknown、
 # pinned 非 40 位 hex、content 非 64 位 hex（enabled=0 的禁用记录
 # content=none、source 可空，其余 source 必须非空）一律 _VALID=0，
 # _MISSING 列缺失/非法项。只查键存在不查值会让 enabled=2 这类记录
 # 把 mismatch 检查两分支都绕过去（R4 可靠性席实锤形态）。
-# R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；schema<3 的旧记录
-# （R3 无 schema/content、R5 清单哈希、R6 全文件哈希但排除面/
-# 外链/特殊文件口径不同）同样 _VALID=0 —— 调用方按「记录不可用」处理，
+# R2 旧格式（单行纯路径）_LEGACY=1、_VALID=0；schema<4 的旧记录
+# （R3 无 schema/content、R5 清单哈希、R6 全文件哈希、R7 特殊文件
+# 标记不带类型且 FIFO cache 未设防，口径不同）同样 _VALID=0 —— 调用方按「记录不可用」处理，
 # 不许把旧记录当校验通过，重跑主 configure 即升级。
 function(kun_dep_read_record path prefix)
   foreach(_k SCHEMA SOURCE REV DIRTY CONTENT PINNED ORIGIN STRICT ENABLED)
@@ -427,8 +518,8 @@ function(kun_dep_read_record path prefix)
     endif()
   endforeach()
   # 值校验（键在场才查，缺键已在上面记账）。
-  if("SCHEMA" IN_LIST _seen AND NOT _v_SCHEMA STREQUAL "3")
-    list(APPEND _missing "SCHEMA=3(got '${_v_SCHEMA}')")
+  if("SCHEMA" IN_LIST _seen AND NOT _v_SCHEMA STREQUAL "4")
+    list(APPEND _missing "SCHEMA=4(got '${_v_SCHEMA}')")
   endif()
   if("ORIGIN" IN_LIST _seen AND _v_ORIGIN
      AND NOT _v_ORIGIN MATCHES
@@ -562,7 +653,7 @@ function(kun_dep_verify_against_record name record_path source rev dirty content
       set(_why "is in the legacy path-only format (no rev/dirty/content binding)")
     else()
       string(REPLACE ";" ", " _missing_str "${_rec_MISSING}")
-      set(_why "is not a valid schema=3 record (missing/invalid: ${_missing_str})")
+      set(_why "is not a valid schema=4 record (missing/invalid: ${_missing_str})")
     endif()
     if(KUN_DEP_ALLOW_UNVERIFIED)
       message(WARNING

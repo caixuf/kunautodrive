@@ -64,7 +64,10 @@ run_logged() {
 echo "[1/4] Building..."
 # 发布路径依赖契约：默认 strict（pin+clean），与 CI 同口径；确需本地
 # 联调 sibling 检出时显式 KUN_STRICT_DEPS=OFF 覆盖，不许静默未校验发布。
-STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS:-ON}"
+# export 成环境变量：KunDepContract 的 env/cache 对账靠它在场，任何
+# 形态把 cache 里的 strict 覆盖掉都会在 configure 当场 FATAL。
+export KUN_STRICT_DEPS="${KUN_STRICT_DEPS:-ON}"
+STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
 run_logged cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCMAKE_INSTALL_PREFIX="$PREFIX" "$STRICT_ARG"
 run_logged cmake --build "$BUILD_DIR" -j$(nproc)
 run_logged cmake -S "$ROOT/modules/adas_nodes" -B "$NODES_BUILD_DIR" \

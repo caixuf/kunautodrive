@@ -42,20 +42,25 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
     放行口（新旧名都禁）；workflow 每条 cmake configure（续行合并、
     行尾注释剥离、多命令拆分后逐条判定，含无空格 -S./-Bbuild 与
     --preset 形态）必须带 -DKUN_STRICT_DEPS=ON（容忍 -D 空格与
-    :TYPE 类型拼写）且不许任何非 ON 赋值覆盖（=OFF/=0/:BOOL=OFF/
-    =ON-foo 等）、不许 -U 清 strict、不许 -C cache 脚本覆盖；
+    :TYPE 类型拼写、引号归一）且不许任何非 ON 赋值覆盖
+    （=OFF/=0/:BOOL=OFF/=ON-foo/引号包裹 -D 等）、不许 -U 清
+    strict（含 -UKUN_* 通配）、不许 -C cache 脚本覆盖、不许
+    非 allowlist toolchain / CMAKE_PROJECT_INCLUDE FORCE 覆盖；
     全部 workflow 顶层 env 设 KUN_STRICT_DEPS=ON 且无 OFF 覆盖
-    （demo/evaluator 间接链靠 env 转发不靠 cache 残留）；脚本每条
+    （flow mapping/行尾注释/表达式/$GITHUB_ENV 全形态，demo/
+    evaluator 间接链靠 env 转发不靠 cache 残留）；脚本每条
     configure 必须带 strict 转发 token 且赋值来源在场
-    （STRICT_ARG=/strict_arg= 含 KUN_STRICT_DEPS，裸 cmake_args
-    不算转发），build.sh 主+插件两处转发点都在，deploy.sh 发布
-    路径默认 strict 且失败传播原始退出码。扫描器本身用合成绕过
-    形态自测（行尾注释、=0/:BOOL=OFF 覆盖、-U、-C、ON-foo）。
+    （STRICT_ARG=/strict_arg= 含 KUN_STRICT_DEPS 且赋值后不许
+    无条件清空改写，${cmake_args[@]} 须有含 KUN_STRICT_DEPS 的
+    append），build.sh 主+插件两处转发点都在，deploy.sh 发布
+    路径默认 strict 并 export env 且失败传播原始退出码。扫描器
+    本身用合成绕过形态自测（行尾注释、=0/:BOOL=OFF/引号覆盖、
+    -U 通配、-C、toolchain、ON-foo、env 三形态）。
 21. ignored 新增 .inl：R4 清单扩展名漏网形态（亲跑 rc=0），补清单后拦。
 22. ignored 新增 builders/gen.h：R4 排除正则 ^build[^/]*/ 过宽把源码
     目录整棵排除（亲跑 rc=0），收窄到 build//build-*/build_*/ 后拦。
 23. assume-unchanged 隐藏改头文件：porcelain 装瞎，隐藏标志+清单拦。
-24. schema=4 记录：未来格式不许按 v3 硬解，FATAL 明示不可用。
+24. schema=5 记录：未来格式不许按 v4 硬解，FATAL 明示不可用。
 25. 重复键记录：last-wins 不许，FATAL。
 26. enabled=2 记录：值域外不许把 mismatch 两分支都绕过，FATAL。
 27. opt-out 遇 content 变更：放行口只盖无记录，已证内容变更仍 FATAL。
@@ -66,7 +71,7 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
 30. 记录未知键：不许静默吞，FATAL。
 31. 记录垃圾行：kv 混排尾随垃圾，FATAL。
 32. 记录 origin 枚举外：FATAL。
-33. schema=2 旧记录：content 口径已变（R7 排除面/外链/特殊文件），
+33. schema=3 旧记录：content 口径已变（R8 特殊文件带类型标记），
     不许按新口径硬比，FATAL 明示重配主构建。
 34. 正例：核实的真实构建目录（cache CMAKE_CACHEFILE_DIR 一致 +
     CMakeFiles 在场）内文件变化不触发 content 变更，排除
@@ -77,6 +82,12 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
     变化 FATAL（R6 不跟随链接静默）。
 37. FIFO 特殊文件：树内命名管道不挂死 configure，记 special
     标记 + WARNING，对账通过。
+38. FIFO 冒充 CMakeCache.txt：include/CMakeFiles 在场 + cache 为
+    FIFO，核实路径不许读它挂死（R7 timeout 124 形态），
+    include/ 不解绑、改头文件仍拦。
+39. env/cache 对账：env KUN_STRICT_DEPS=ON 时没传 -D、或
+    toolchain FORCE 覆盖 cache，configure 当场 FATAL；env ON +
+    -D ON 通过。scanner 枚举形态之外的根治层。
 
 正例：
 10. writer 侧：主 configure 用的 kun_dep_write_record 写出的记录内容
@@ -92,6 +103,8 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
 
 from __future__ import annotations
 
+import fnmatch
+import os
 import re
 import shutil
 import subprocess
@@ -139,15 +152,27 @@ def write_record(path: Path, source: str, rev: str = "unknown",
                  dirty: str = "unknown", pinned: str = "0" * 40,
                  enabled: str | None = None,
                  content: str = "0" * 64) -> None:
-    """手写 schema=3 记录（content 默认占位，仅用于对账在 content 之前
+    """手写 schema=4 记录（content 默认占位，仅用于对账在 content 之前
     就失败的用例；需要 content 真匹配的用例走 write_record_via_cmake）。"""
-    lines = ["schema=3", f"source={source}", f"rev={rev}",
+    lines = ["schema=4", f"source={source}", f"rev={rev}",
              f"dirty={dirty}", f"content={content}",
              f"pinned={pinned}", "origin=auto-detect", "strict=0"]
     if enabled is not None:
         lines.append(f"enabled={enabled}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n")
+
+
+def clean_env(extra: dict | None = None) -> dict:
+    """gate 子进程环境隔离：CI 顶层 env KUN_STRICT_DEPS=ON 会被
+    configure 子进程继承，KunDepContract 的 env/cache 对账（R8）
+    会让没传 -D strict 的负例 configure 先死在对账上、针都对不上。
+    默认 scrub 掉，只有 c39 显式注入。"""
+    env = dict(os.environ)
+    env.pop("KUN_STRICT_DEPS", None)
+    if extra:
+        env.update(extra)
+    return env
 
 
 def write_record_via_cmake(case: Path, root: Path, record: Path,
@@ -168,7 +193,7 @@ def write_record_via_cmake(case: Path, root: Path, record: Path,
         f'"${{_dirty}}" "${{_content}}" "{"0" * 40}" "auto-detect"{enabled_arg})\n')
     proc = subprocess.run(
         [CMAKE, "-S", str(mini), "-B", str(mini) + "-build"],
-        capture_output=True, text=True, timeout=120)
+        capture_output=True, text=True, timeout=120, env=clean_env())
     if proc.returncode != 0:
         raise RuntimeError(f"record writer mini failed: {proc.stdout}"
                            f"{proc.stderr}")
@@ -188,10 +213,12 @@ def make_fake_lanelet2(path: Path) -> None:
         f.write_text("// fake lanelet2\n")
 
 
-def run_configure(root: Path, build_dir: Path, *extra: str) -> tuple[int, str]:
+def run_configure(root: Path, build_dir: Path, *extra: str,
+                  env_extra: dict | None = None) -> tuple[int, str]:
     cmd = [CMAKE, "-S", str(root / "modules/adas_nodes"),
            "-B", str(build_dir), *extra]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
+                          env=clean_env(env_extra))
     return proc.returncode, proc.stdout + proc.stderr
 
 
@@ -204,10 +231,14 @@ def check_fail(name: str, rc: int, out: str, needles: list[str]) -> bool:
 
 
 def check_contains(name: str, rc: int, out: str, needles: list[str],
-                   absent: list[str] | None = None) -> bool:
+                   absent: list[str] | None = None,
+                   rc_must_be: int | None = None) -> bool:
     # CMake 按 80 列折行，needle 可能被换行切断——空白归一后比对。
+    # rc_must_be 钉失败阶段：正例对账通过后假根后续必然 rc=1，
+    # 不钉 rc 将来对账后新增失败面会被 needle 吞掉（R7 架构 G3）。
     flat = re.sub(r"\s+", " ", out)
-    ok = all(re.sub(r"\s+", " ", n) in flat for n in needles) and not any(
+    ok = (rc_must_be is None or rc == rc_must_be) and all(
+        re.sub(r"\s+", " ", n) in flat for n in needles) and not any(
         re.sub(r"\s+", " ", a) in flat for a in (absent or []))
     print(f"{'PASS' if ok else 'FAIL'} {name}: rc={rc}"
           + ("" if ok else f" needles={needles} absent={absent}\n"
@@ -368,9 +399,9 @@ def main() -> int:
             "\"auto-detect\" \"1\")\n")
         proc = subprocess.run(
             [CMAKE, "-S", str(mini), "-B", str(case / "mini-build")],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, timeout=120, env=clean_env())
         content = record.read_text() if record.exists() else ""
-        expected = ["schema=3", "source=/some/flowcoro", "rev=abc123",
+        expected = ["schema=4", "source=/some/flowcoro", "rev=abc123",
                     "dirty=1", "content=cafe0123", "pinned=def456",
                     "origin=auto-detect", "strict=0", "enabled=1"]
         ok = proc.returncode == 0 and all(e in content for e in expected)
@@ -519,7 +550,7 @@ def main() -> int:
             "-DKUN_ALLOW_UNVERIFIED_FLOWCORO=ON")
         results.append(check_contains("opt-out-legacy-name-compat", rc, out, [
             "UNVERIFIED", "deprecated", "KUN_ALLOW_UNVERIFIED_DEPS"],
-            absent=["consistency cannot be verified"]))
+            absent=["consistency cannot be verified"], rc_must_be=1))
 
         # 20. 静态门禁（见文件头判据 20）。扫描器先自测合成绕过形态，
         # 再扫真实文件：workflow 要求 strict=ON 字面量，脚本要求每条
@@ -587,11 +618,24 @@ def main() -> int:
 
         # strict 赋值全形态：-D 可带空格、可带 :TYPE，值须恰好 ON
         # （ON-foo/=2/空值都不是 ON）；转发形态值是 $KUN_STRICT_DEPS
-        # 变量展开，只在脚本面合法。
+        # 变量展开，只在脚本面合法。R8 语义等价形态（双席亲跑假过）：
+        # 引号包裹的 -D（-D"KUN_STRICT_DEPS=OFF"）先做引号归一再
+        # 匹配；-U 参数是 globbing_expr，通配能匹配变量名即报；
+        # toolchain/project-include 可 FORCE 覆盖，只放行已知
+        # mingw toolchain 字面路径，其余一律报。静态扫描终究是
+        # 纵深，根治靠 KunDepContract 的 env/cache 对账（c39）。
         strict_assign = re.compile(
-            r"-D\s*KUN_STRICT_DEPS(?::[A-Za-z]+)?=([^\s\"']*)")
-        strict_unset = re.compile(r"(?:^|\s)-U\s*KUN_STRICT_DEPS\b")
+            r"-D\s*KUN_STRICT_DEPS(?::[A-Za-z]+)?=([^\s]*)")
+        unset_arg = re.compile(r"(?:^|\s)-U\s*([^\s]+)")
         cache_script = re.compile(r"(?:^|\s)-C\s*\S")
+        toolchain_arg = re.compile(
+            r"(?:-D\s*CMAKE_TOOLCHAIN_FILE(?::[A-Za-z]+)?=|--toolchain[=\s])"
+            r"([^\s]+)")
+        project_include = re.compile(
+            r"-D\s*CMAKE_PROJECT_(?:TOP_LEVEL_)?INCLUDES?(?:_BEFORE)?"
+            r"(?::[A-Za-z]+)?=")
+        allowed_toolchains = {"cmake/mingw-w64-x86_64.cmake",
+                              "./cmake/mingw-w64-x86_64.cmake"}
         forward_tok = re.compile(
             r"\$\{?STRICT_ARG\b|\$\{?strict_arg\b"
             r"|\$\{cmake_args\[@\]\}|\$\{?cmake_args\b.*KUN_STRICT_DEPS")
@@ -601,13 +645,36 @@ def main() -> int:
             if "KUN_ALLOW_UNVERIFIED" in text:
                 probs.append(f"{label} contains unverified opt-out")
             for seg in configure_segments(text):
-                if strict_unset.search(seg):
-                    probs.append(f"{label} configure unsets strict (-U): "
-                                 f"{seg[:90]}")
-                if cache_script.search(seg):
+                # 引号归一：shell 引号不改变参数语义，扫描器也不许
+                # 被引号挡住（-D"KUN_STRICT_DEPS=OFF" 与裸写同效）。
+                norm = seg.replace('"', "").replace("'", "")
+                for pat in unset_arg.findall(norm):
+                    if fnmatch.fnmatchcase("KUN_STRICT_DEPS", pat):
+                        probs.append(
+                            f"{label} configure unsets strict "
+                            f"(-U {pat}): {seg[:90]}")
+                if cache_script.search(norm):
                     probs.append(f"{label} configure uses -C cache script "
                                  f"(can FORCE-override strict): {seg[:90]}")
-                assigns = strict_assign.findall(seg)
+                for tc in toolchain_arg.findall(norm):
+                    if tc not in allowed_toolchains:
+                        probs.append(
+                            f"{label} configure uses non-allowlisted "
+                            f"toolchain '{tc}' (can FORCE-override "
+                            f"strict): {seg[:90]}")
+                if project_include.search(norm):
+                    probs.append(
+                        f"{label} configure uses CMAKE_PROJECT_INCLUDE "
+                        f"(can FORCE-override strict): {seg[:90]}")
+                if workflow:
+                    m_env = re.search(
+                        r"(?:^|\s)(?:export\s+)?KUN_STRICT_DEPS=([^\s]+)",
+                        norm)
+                    if m_env and m_env.group(1).upper() != "ON":
+                        probs.append(
+                            f"{label} configure shell-overrides strict "
+                            f"env to '{m_env.group(1)}': {seg[:90]}")
+                assigns = strict_assign.findall(norm)
                 for val in assigns:
                     if val == "ON":
                         continue
@@ -619,10 +686,49 @@ def main() -> int:
                     if "ON" not in assigns:
                         probs.append(f"{label} configure without strict: "
                                      f"{seg[:90]}")
-                elif not forward_tok.search(seg) and not assigns:
+                elif not forward_tok.search(norm) and not assigns:
                     probs.append(f"{label} configure without strict "
                                  f"forwarding: {seg[:90]}")
             return probs
+
+        def env_override_problems(text: str, label: str) -> list[str]:
+            """workflow env 层覆盖全形态：flow mapping、行尾注释、
+            表达式、$GITHUB_ENV 写入——值不是字面 ON 一律报，
+            不靠行尾锚正则（R7 双席亲跑三形态全假过）。"""
+            probs = []
+            body = "\n".join(
+                ln for ln in text.splitlines()
+                if not ln.strip().startswith("#"))
+            for m in re.finditer(r"KUN_STRICT_DEPS\s*:\s*([^\n#,}]+)",
+                                 body):
+                val = m.group(1).strip().strip("\"'").strip()
+                if val != "ON":
+                    probs.append(f"{label} env overrides strict to "
+                                 f"'{val}' (only literal ON allowed)")
+            for m in re.finditer(
+                    r"(?<![-\w])KUN_STRICT_DEPS=([A-Za-z0-9_-]+)", body):
+                if m.group(1).upper() != "ON":
+                    probs.append(f"{label} shell-assigns strict env to "
+                                 f"'{m.group(1)}' (only ON allowed)")
+            return probs
+
+        def has_top_level_env_on(text: str) -> bool:
+            lines = text.splitlines()
+            for i, ln in enumerate(lines):
+                if not ln.startswith("env:"):
+                    continue
+                rest = ln[4:].strip()
+                if "KUN_STRICT_DEPS" in rest:
+                    return bool(re.search(
+                        r"KUN_STRICT_DEPS\s*:\s*[\"']?ON[\"']?\s*[,}]?\s*$",
+                        rest))
+                for sub in lines[i + 1:]:
+                    if sub.strip() and not sub[0] in " \t":
+                        break
+                    if re.match(r"\s+KUN_STRICT_DEPS\s*:\s*"
+                                r"[\"']?ON[\"']?\s*(#.*)?$", sub):
+                        return True
+            return False
 
         problems = []
         # 扫描器自测：R5 双席点名的假过形态必须被抓、正常形态不误报。
@@ -642,6 +748,22 @@ def main() -> int:
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON -DKUN_STRICT_DEPS:BOOL=OFF",
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON -D KUN_STRICT_DEPS=OFF",
             "cmake -S . -B build -DKUN_STRICT_DEPS=",
+            # R7 双席亲跑假过形态：-U 通配、引号包裹 -D、toolchain /
+            # project-include FORCE 覆盖、shell env 前缀覆盖。
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -UKUN_*",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U 'KUN_STRICT_*'",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U*",
+            'cmake -S . -B b -DKUN_STRICT_DEPS=ON -D"KUN_STRICT_DEPS=OFF"',
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -D 'KUN_STRICT_DEPS=OFF'",
+            'cmake -S . -B b "-DKUN_STRICT_DEPS=ON" "-DKUN_STRICT_DEPS=OFF"',
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-DCMAKE_TOOLCHAIN_FILE=evil.cmake",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON --toolchain=evil.cmake",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-DCMAKE_PROJECT_INCLUDE=evil.cmake",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=evil.cmake",
+            "KUN_STRICT_DEPS=OFF cmake -S . -B b -DKUN_STRICT_DEPS=ON",
         ]
         for bad in synth_bad:
             if not scan_strict(bad, "synth", workflow=True):
@@ -652,10 +774,32 @@ def main() -> int:
             "cmake -S . -B build -D KUN_STRICT_DEPS=ON",
             "cmake --build build -j4",
             'echo "cmake -S . -B build"',
+            # R8 合法形态不误报：-U 无关变量、引号 ON、已知 toolchain。
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -UOTHER_VAR",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U 'OTHER_*'",
+            'cmake -S . -B b "-DKUN_STRICT_DEPS=ON"',
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake",
         ]
         for good in synth_good:
             if scan_strict(good, "synth", workflow=True):
                 problems.append(f"scanner false-positive: {good}")
+        # env 层自测：flow/注释/表达式/GITHUB_ENV 覆盖必须被抓，
+        # 顶层 env ON 的 block/flow 两形态都认。
+        for bad_env in [
+                'env: {KUN_STRICT_DEPS: OFF}\n',
+                'env:\n  KUN_STRICT_DEPS: "OFF" # override\n',
+                'env:\n  KUN_STRICT_DEPS: ${{ vars.X }}\n',
+                'run: echo "KUN_STRICT_DEPS=OFF" >> "$GITHUB_ENV"\n',
+                '    env:\n      KUN_STRICT_DEPS: "0"\n']:
+            if not env_override_problems(bad_env, "synth"):
+                problems.append(f"env scanner missed: {bad_env!r}")
+        for good_env in [
+                'env:\n  KUN_STRICT_DEPS: "ON"\n',
+                'env: {KUN_STRICT_DEPS: "ON"}\n']:
+            if env_override_problems(good_env, "synth") \
+                    or not has_top_level_env_on(good_env):
+                problems.append(f"env scanner false-positive: {good_env!r}")
         wf_dir = ROOT / ".github/workflows"
         scan_files = sorted(wf_dir.glob("*.yml")) + \
             sorted(wf_dir.glob("*.yaml"))
@@ -676,6 +820,14 @@ def main() -> int:
         deploy_text = (ROOT / "scripts/deploy.sh").read_text()
         if "KUN_STRICT_DEPS:-ON" not in deploy_text:
             problems.append("deploy.sh strict is not default-ON")
+        if "export KUN_STRICT_DEPS" not in deploy_text:
+            problems.append("deploy.sh does not export KUN_STRICT_DEPS "
+                            "(env/cache reconciliation needs it present)")
+        # allowlist toolchain 本身不许藏 strict 覆盖。
+        tc_text = (ROOT / "cmake/mingw-w64-x86_64.cmake").read_text()
+        if "KUN_STRICT_DEPS" in tc_text:
+            problems.append("allowlisted mingw toolchain mentions "
+                            "KUN_STRICT_DEPS")
         if "tail -n 50" not in deploy_text:
             problems.append("deploy.sh failure diagnostics missing")
         if 'exit "$rc"' not in deploy_text:
@@ -686,15 +838,10 @@ def main() -> int:
         # env 层 OFF 覆盖同样拦。
         for wf in scan_files:
             wf_text = wf.read_text()
-            if not re.search(r"(?m)^env:\s*\n(?:[ \t]+.*\n)*?"
-                             r"[ \t]+KUN_STRICT_DEPS:\s*[\"']?ON[\"']?\s*$",
-                             wf_text):
+            if not has_top_level_env_on(wf_text):
                 problems.append(f"{wf.name} missing top-level env "
                                 "KUN_STRICT_DEPS=ON")
-            if re.search(r"KUN_STRICT_DEPS:\s*[\"']?"
-                         r"(OFF|0|false|no)[\"']?\s*$", wf_text,
-                         re.MULTILINE | re.IGNORECASE):
-                problems.append(f"{wf.name} env overrides strict OFF")
+            problems += env_override_problems(wf_text, wf.name)
         # 脚本转发赋值来源：token 在 configure 行但赋值行被删，
         # 转发已死 gate 却绿（R6 架构 H2）——用 token 的脚本必须
         # 有含 KUN_STRICT_DEPS 的赋值。
@@ -706,6 +853,33 @@ def main() -> int:
                                       sf_text):
                     problems.append(f"{sf.name} uses ${tok} without a "
                                     "KUN_STRICT_DEPS assignment")
+                # 赋值后无条件清空/改写（R7 可靠性 G3）：转发已死
+                # 但 token 还在，gate 不许绿。条件赋值（含 && 且
+                # 带 KUN_STRICT_DEPS）合法，初始空赋值在含 KUN 的
+                # 赋值之前合法。
+                lines = sf_text.splitlines()
+                kun_assign = [i for i, ln in enumerate(lines)
+                              if re.search(tok + r"=[^\n]*KUN_STRICT_DEPS",
+                                           ln)]
+                if kun_assign:
+                    for i, ln in enumerate(lines):
+                        if i <= min(kun_assign):
+                            continue
+                        if re.match(r"\s*(?:local\s+)?" + tok + r"=", ln) \
+                                and "KUN_STRICT_DEPS" not in ln:
+                            problems.append(
+                                f"{sf.name} reassigns ${tok} without "
+                                f"KUN_STRICT_DEPS after forwarding "
+                                f"assignment: {ln.strip()[:70]}")
+            # cmake_args 来源对账（R7 架构 G2）：用 ${cmake_args[@]}
+            # 的脚本必须有含 KUN_STRICT_DEPS 的 append/赋值。
+            if "${cmake_args[@]}" in sf_text and not (
+                    re.search(r"cmake_args\+=\([^\n]*KUN_STRICT_DEPS",
+                              sf_text)
+                    or re.search(r"cmake_args=\([^)]*KUN_STRICT_DEPS",
+                                 sf_text, re.DOTALL)):
+                problems.append(f"{sf.name} uses ${{cmake_args[@]}} "
+                                "without a KUN_STRICT_DEPS append")
         ok = not problems
         print(f"{'PASS' if ok else 'FAIL'} static-ci-strict-no-optout"
               + ("" if ok else f": {problems}"))
@@ -765,17 +939,17 @@ def main() -> int:
         results.append(check_fail("assume-unchanged-hidden-edit", rc, out, [
             "content changed since the main build"]))
 
-        # 24. schema=4 记录不许按 v3 硬解
+        # 24. schema=5 记录不许按 v4 硬解
         case, root = fresh_case(base, "c24")
         sibling = case / "flowcoro"
         make_fake_flowcoro(sibling)
         rec = case / "main-build/kun_flowcoro_source.txt"
         write_record(rec, str(sibling))
-        rec.write_text(rec.read_text().replace("schema=3", "schema=4", 1))
+        rec.write_text(rec.read_text().replace("schema=4", "schema=5", 1))
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
-        results.append(check_fail("record-schema4-rejected", rc, out, [
-            "not a valid schema=3 record", "SCHEMA=3"]))
+        results.append(check_fail("record-schema5-rejected", rc, out, [
+            "not a valid schema=4 record", "SCHEMA=4"]))
 
         # 25. 重复键记录（last-wins 不许）
         case, root = fresh_case(base, "c25")
@@ -788,7 +962,7 @@ def main() -> int:
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
         results.append(check_fail("record-duplicate-key-rejected", rc, out, [
-            "not a valid schema=3 record", "duplicate:SOURCE"]))
+            "not a valid schema=4 record", "duplicate:SOURCE"]))
 
         # 26. enabled=2 记录（值域外绕过 mismatch 两分支）
         case, root = fresh_case(base, "c26")
@@ -801,7 +975,7 @@ def main() -> int:
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
         results.append(check_fail("record-enabled2-rejected", rc, out, [
-            "not a valid schema=3 record", "ENABLED"]))
+            "not a valid schema=4 record", "ENABLED"]))
 
         # 27. opt-out 遇 content 变更仍 FATAL
         case, root = fresh_case(base, "c27")
@@ -873,7 +1047,7 @@ def main() -> int:
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
         results.append(check_fail("record-unknown-key-rejected", rc, out, [
-            "not a valid schema=3 record", "unknown:FUTURE_FIELD"]))
+            "not a valid schema=4 record", "unknown:FUTURE_FIELD"]))
 
         # 31. 记录尾随垃圾行
         case, root = fresh_case(base, "c31")
@@ -886,7 +1060,7 @@ def main() -> int:
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
         results.append(check_fail("record-garbage-line-rejected", rc, out, [
-            "not a valid schema=3 record", "garbage-line"]))
+            "not a valid schema=4 record", "garbage-line"]))
 
         # 32. 记录 origin 枚举外
         case, root = fresh_case(base, "c32")
@@ -899,19 +1073,19 @@ def main() -> int:
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
         results.append(check_fail("record-origin-enum-rejected", rc, out, [
-            "not a valid schema=3 record", "ORIGIN"]))
+            "not a valid schema=4 record", "ORIGIN"]))
 
-        # 33. schema=2 旧记录（content 口径已变）不许硬比
+        # 33. schema=3 旧记录（content 口径已变）不许硬比
         case, root = fresh_case(base, "c33")
         sibling = case / "flowcoro"
         make_fake_flowcoro(sibling)
         rec = case / "main-build/kun_flowcoro_source.txt"
         write_record(rec, str(sibling))
-        rec.write_text(rec.read_text().replace("schema=3", "schema=2", 1))
+        rec.write_text(rec.read_text().replace("schema=4", "schema=3", 1))
         rc, out = run_configure(
             root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
-        results.append(check_fail("record-schema2-rejected", rc, out, [
-            "not a valid schema=3 record", "SCHEMA=3"]))
+        results.append(check_fail("record-schema3-rejected", rc, out, [
+            "not a valid schema=4 record", "SCHEMA=4"]))
 
         # 34. 正例：核实的真实构建目录内文件变化不触发 content
         # 变更，排除 WARNING 列名可见；pinned 过期 WARNING 可见。
@@ -940,7 +1114,8 @@ def main() -> int:
             "real-build-dir-excluded", rc, out, [
                 "verified vs main build", "current contract pin",
                 "excluding verified"],
-            absent=["content changed since the main build"]))
+            absent=["content changed since the main build"],
+            rc_must_be=1))
 
         # 35. stray CMakeCache 不解绑 include/（R6 双席实锤形态）
         case, root = fresh_case(base, "c35")
@@ -994,10 +1169,72 @@ def main() -> int:
                 root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
             results.append(check_contains(
                 "fifo-special-file-no-hang", rc, out, ["special file"],
-                absent=["content changed since the main build"]))
+                absent=["content changed since the main build"],
+            rc_must_be=1))
         else:
             print("PASS fifo-special-file-no-hang: skipped (no mkfifo)")
             results.append(True)
+
+        # 38. FIFO 冒充 CMakeCache.txt 不挂死、不解绑（R7 可靠性
+        # 席亲跑 timeout 124 形态）：include/CMakeFiles 在场 +
+        # include/CMakeCache.txt 为 FIFO，核实路径不许读它，
+        # include/ 照常入清单，改头文件 content 必须拦。
+        case, root = fresh_case(base, "c38")
+        sibling = case / "flowcoro"
+        make_fake_flowcoro(sibling, git_init=True)
+        if hasattr(os, "mkfifo"):
+            (sibling / "include/CMakeFiles").mkdir()
+            os.mkfifo(sibling / "include/CMakeCache.txt")
+            write_record_via_cmake(
+                case, root, case / "main-build/kun_flowcoro_source.txt",
+                sibling)
+            (sibling / "include/flowcoro/rt_executor.h").write_text(
+                "#pragma once\n// changed under fifo cache\n")
+            rc, out = run_configure(
+                root, case / "b", f"-DFLOWENGINE_BUILD={case}/main-build")
+            results.append(check_fail("fifo-cache-no-hang-no-unbind",
+                                      rc, out, [
+                "content changed since the main build", "special file"]))
+        else:
+            print("PASS fifo-cache-no-hang-no-unbind: skipped (no mkfifo)")
+            results.append(True)
+
+        # 39. env/cache 对账（R8 根治）：env 意图 ON 时 cache 被
+        # 任何形态清掉/覆盖（没传 -D、toolchain FORCE）configure
+        # 当场 FATAL；env ON + -D ON 正常通过。不依赖 scanner
+        # 认不认那个形态。
+        case, root = fresh_case(base, "c39")
+        mini = case / "mini"
+        mini.mkdir()
+        (mini / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.16)\n"
+            "project(kun_env_gate NONE)\n"
+            f"include({root}/cmake/KunDepContract.cmake)\n")
+        (case / "evil.cmake").write_text(
+            'set(KUN_STRICT_DEPS OFF CACHE BOOL "" FORCE)\n')
+
+        def mini_configure(name: str, *extra: str) -> tuple[int, str]:
+            proc = subprocess.run(
+                [CMAKE, "-S", str(mini), "-B", str(case / name), *extra],
+                capture_output=True, text=True, timeout=120,
+                env=clean_env({"KUN_STRICT_DEPS": "ON"}))
+            return proc.returncode, proc.stdout + proc.stderr
+
+        rc_a, out_a = mini_configure("b-env-only")
+        rc_b, out_b = mini_configure("b-env-on", "-DKUN_STRICT_DEPS=ON")
+        rc_c, out_c = mini_configure(
+            "b-toolchain", "-DKUN_STRICT_DEPS=ON",
+            f"-DCMAKE_TOOLCHAIN_FILE={case}/evil.cmake")
+        ok = rc_a != 0 and "environment intent is ON" in out_a \
+            and rc_b == 0 \
+            and rc_c != 0 and "environment intent is ON" in out_c
+        print(f"{'PASS' if ok else 'FAIL'} env-cache-reconciliation: "
+              f"rc=({rc_a},{rc_b},{rc_c})"
+              + ("" if ok else "\n--- env-only tail ---\n"
+                 + "\n".join(out_a.splitlines()[-15:])
+                 + "\n--- toolchain tail ---\n"
+                 + "\n".join(out_c.splitlines()[-15:])))
+        results.append(ok)
 
     print(f"build-deps negative gate: {sum(results)}/{len(results)} passed")
     return 0 if all(results) else 1

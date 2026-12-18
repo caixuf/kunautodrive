@@ -175,12 +175,12 @@ function(kun_add_lanelet2)
         if(KUN_DEP_ALLOW_UNVERIFIED)
           message(WARNING
             "Lanelet2 consistency UNVERIFIED: main-build record "
-            "${_ll2_main_record} is not a valid schema=3 record with an "
+            "${_ll2_main_record} is not a valid schema=4 record with an "
             "enabled key, and KUN_ALLOW_UNVERIFIED_DEPS=ON.")
         else()
           message(FATAL_ERROR
             "Lanelet2 main-build record ${_ll2_main_record} is not a "
-            "valid schema=3 record with an enabled key (missing/invalid: ${_ll2_rec_MISSING}), so enabled/source "
+            "valid schema=4 record with an enabled key (missing/invalid: ${_ll2_rec_MISSING}), so enabled/source "
             "consistency cannot be verified. Re-run the main project "
             "configure to rewrite it, or pass "
             "-DKUN_ALLOW_UNVERIFIED_DEPS=ON for local plugin-only "
