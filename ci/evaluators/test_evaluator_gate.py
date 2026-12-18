@@ -1343,6 +1343,92 @@ def run_all_checks() -> int:
     check("sparse history cannot inflate cadence tolerance",
           any("no publishing baseline" in x for x in _f40), str(_f40)[:300])
 
+    print("\n[41] ⑩ R10 负例：宽限触发点下降/cadence 两端绑窗")
+    # 下降样本恰落触发点：7s pub=70、8s pub=0、9s 已重涨 90 后
+    # 停滞——与 9s 重置同为触发后新一代发布，旧宽限扫描只认
+    # 触发后下降整段逃逸（架构席亲跑）
+    _f41 = _score34(
+        _scn_fault,
+        _fault_custom([(i, i * 10) for i in range(8)] +
+                      [(8, 0), (9, 90), (10, 90), (12, 90),
+                       (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("decline exactly at trigger then regrowth FAILs",
+          any("kept publishing" in x for x in _f41), str(_f41)[:300])
+    # 下降样本在触发前紧邻（7.9s pub=0）后触发后重涨，同判
+    _f41 = _score34(
+        _scn_fault,
+        _fault_custom([(i, i * 10) for i in range(8)] +
+                      [(7.9, 0), (9, 90), (10, 90), (12, 90),
+                       (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("decline just before trigger then regrowth FAILs",
+          any("kept publishing" in x for x in _f41), str(_f41)[:300])
+    # 下降后触发点等值样本（7.9s/8s pub=0）再重涨，仍是换代
+    _f41 = _score34(
+        _scn_fault,
+        _fault_custom([(i, i * 10) for i in range(8)] +
+                      [(7.9, 0), (8, 0), (9, 90), (10, 90),
+                       (12, 90), (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("decline then equal sample at trigger then regrowth FAILs",
+          any("kept publishing" in x for x in _f41), str(_f41)[:300])
+    # 对照：下降样本已重涨到 90 且触发后峰值恰为 90——重涨
+    # 发生在触发前，不误杀，dropped>0 发生成立
+    _f41 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (7, 100), (8, 90), (9, 90),
+                       (10, 90), (12, 90), (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("decline already regrown pre-trigger then stall proves fault",
+          not any("fault occurrence" in x for x in _f41),
+          str(_f41)[:300])
+    # 对照：下降后触发前已有增长（新一代基线）+ 普通宽限排空
+    # 后停滞，不按换代重涨误杀
+    _f41 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0), (7, 40),
+                       (8, 80), (9, 90), (10, 90), (12, 90),
+                       (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("pre-trigger regrowth plus grace drain proves fault",
+          not any("fault occurrence" in x for x in _f41),
+          str(_f41)[:300])
+    # cadence 双峰：间隔只绑终点时两个 1s 间隔把中位拉到 1.0，
+    # 增长止于 6.75s、触发前沉默 1.25s 仍判基线成立（可靠性
+    # 席探针 F）；两端绑窗后中位 0.25，沉默超 flat_max
+    _f41 = _score34(
+        _scn_fault,
+        _fault_custom([(3.6, 0), (4.6, 10), (5.6, 20), (6.6, 30),
+                       (6.75, 80), (7, 80), (9, 80), (10, 80),
+                       (12, 80), (15, 80), (19, 80)]),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("bimodal cadence cannot inflate tolerance past silence",
+          any("no publishing baseline" in x for x in _f41),
+          str(_f41)[:300])
+    # cadence 跨窗长间隔：20->27.9 的 7.9s 间隔终点在窗内全长
+    # 计入把 flat_max 拉到 15.8s（架构席亲跑）；两端绑窗后
+    # 只剩 0.1s 间隔，沉默 2s 不构成基线
+    _f41 = _score34(
+        _scn40late,
+        _fault_custom([(20, 0), (27.9, 100), (28, 110), (31, 110),
+                       (32, 110), (35, 110), (39, 110)]),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("cross-window interval cannot inflate cadence tolerance",
+          any("no publishing baseline" in x for x in _f41),
+          str(_f41)[:300])
+    # 对照：双峰采样但增长临近触发（止于 7.75s）后停滞，
+    # 基线照常成立不误杀
+    _f41 = _score34(
+        _scn_fault,
+        _fault_custom([(3.6, 0), (4.6, 10), (5.6, 20), (6.6, 30),
+                       (6.75, 80), (7.5, 85), (7.75, 90), (9, 90),
+                       (10, 90), (12, 90), (15, 90), (19, 90)]),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("bimodal cadence with recent growth proves fault",
+          not any("fault occurrence" in x for x in _f41),
+          str(_f41)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

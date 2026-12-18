@@ -3851,17 +3851,22 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         # 结束的间隔——稀疏历史样本拉高全程中位间隔
                         # 同样回溯放宽 flat/覆盖容忍（可靠性席亲跑：
                         # 历史 2s 间隔 + 触发前密集采样，沉默 1.25s
-                        # 仍判基线成立）。窗内无间隔才退回全程。
+                        # 仍判基线成立）。
+                        # ⑩ R10: 间隔两端都须落在基线窗内——只绑
+                        # 终点时跨窗长间隔全长计入：双峰形态
+                        # (3.6,4.6,5.6,6.6,6.75,7.0 触发 8s) 两个
+                        # 1s 间隔终点在窗内把中位拉到 1.0，触发前
+                        # 已沉默 1.25s 仍判基线成立；跨窗 7.9s
+                        # 间隔同理把 flat_max 拉到 15.8s（两席亲
+                        # 跑）。起点下界与增长区间两端绑窗同口径
+                        # （>= 触发-2.5）。不再退回全程间隔：无窗
+                        # 内间隔即无两端在窗内的增长区间，基线本
+                        # 就不成立，退回只会把稀疏历史请回来。
                         _diffs = sorted(
                             _pre[_j][0] - _pre[_j - 1][0]
                             for _j in range(1, len(_pre))
                             if _pre[_j][0] > _pre[_j - 1][0]
-                            and _pre[_j][0] > _after - 2.5)
-                        if not _diffs:
-                            _diffs = sorted(
-                                _pre[_j][0] - _pre[_j - 1][0]
-                                for _j in range(1, len(_pre))
-                                if _pre[_j][0] > _pre[_j - 1][0])
+                            and _pre[_j - 1][0] >= _after - 2.5)
                         _med = (_diffs[len(_diffs) // 2]
                                 if _diffs else 1.0)
                         _end_win = min(2.5, max(1.5, 2.0 * _med))
@@ -3940,6 +3945,19 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         # 段扫描起点在尾窗起点同样吞掉——宽限容忍
                         # 普通增长在途排空，不容忍换代重涨，触发
                         # 后下降样本到尾窗起点的峰值计入段增长。
+                        # ⑩ R10: 下降样本恰落触发点或触发前紧邻
+                        # （整秒触发 + 1Hz 采样下是常态形态）同样
+                        # 是换代——旧口径宽限扫描只认触发后下降，
+                        # 7s pub=70、8s pub=0、9s pub=90 后停滞
+                        # 与 9s 重置同为触发后新一代发布 90 条，
+                        # 却整段逃逸（架构席亲跑）。判据改按触发
+                        # 后增长：触发前最后一次变化若是下降（其
+                        # 后到触发点无增长，含等值样本），新一代
+                        # 在触发点的值 v 为基数，宽限窗峰值超过
+                        # v 的部分即触发后换代重涨；峰值恰为 v
+                        # （下降已重涨部分发生在触发前）不误杀，
+                        # 下降后触发前已有增长的普通宽限排空
+                        # 不受影响。
                         _seg_best = (0.0, 0.0, 0.0)
                         if _win_ok:
                             _a_idx = max(
@@ -3959,6 +3977,27 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                     if _grace_peak > _seg_best[0]:
                                         _seg_best = (_grace_peak, 0.0,
                                                      _grace_peak)
+                            _pre_idx = max(
+                                (_j for _j, (_t, _p) in
+                                 enumerate(_pubs) if _t <= _after),
+                                default=-1)
+                            if 1 <= _pre_idx < _a_idx:
+                                _decl = max(
+                                    (_j for _j in range(1, _pre_idx + 1)
+                                     if _pubs[_j][1]
+                                     < _pubs[_j - 1][1]),
+                                    default=-1)
+                                if _decl >= 1 and all(
+                                        _pubs[_j][1] == _pubs[_decl][1]
+                                        for _j in range(_decl,
+                                                        _pre_idx + 1)):
+                                    _v = _pubs[_decl][1]
+                                    _peak = max(
+                                        _p for _t, _p in
+                                        _pubs[_pre_idx + 1:_a_idx + 1])
+                                    if _peak - _v > _seg_best[0]:
+                                        _seg_best = (_peak - _v, _v,
+                                                     _peak)
                             for _j in range(_a_idx + 1, _b_idx + 1):
                                 if _pubs[_j][1] < _pubs[_j - 1][1]:
                                     _seg_start = 0.0
