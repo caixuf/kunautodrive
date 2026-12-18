@@ -27,6 +27,7 @@ import {
 import { LANE_DIAG } from '../theme/tokens.js';
 import {
   presentationOf, finiteOr, finiteOrNull, desaturateRgb, hexToRgb01,
+  boundedSample, boundedIndices,
 } from './PerceptionState.js';
 
 const LINE_LIFT = 0.19;   // 高于路面(0.10m)与全部标线(<=0.17m)，避免诊断线被道路遮挡
@@ -34,6 +35,11 @@ const MAX_LINES  = 16;    // 单类最多画多少条（防止异常数据把场
 const MAX_POINTS_PER_LINE = 512; // 单线点数上限（超量等距抽样）
 const DASH_SIZE  = 1.4;
 const DASH_GAP   = 1.0;
+const MAX_SCAN_KEYS = 32;        // lane_data 键扫描上限
+const MAX_SCAN_LANES = 64;       // 单键 lanes 扫描上限
+const MAX_SCAN_BOUNDARIES = 64;  // 感知边界扫描上限（画出仍 <= MAX_LINES）
+const MAX_SCAN_REF_POINTS = 1024; // 规划参考线点扫描上限
+const CHECKSUM_POINTS = 64;      // 签名校验和每条线采样点上限
 
 export function createLaneDiagView(scene) {
   const group = new THREE.Group();
@@ -42,6 +48,7 @@ export function createLaneDiagView(scene) {
 
   let visible = false;      // 默认关闭：诊断叠加层不参与常规观感，由 app.js 打开
   let signature = '';
+  let _missingFrameTick = 0; // frame_id 缺失时逐帧变签名，强制重建
   const pool = [];
   group.visible = false;
 
@@ -89,21 +96,30 @@ export function createLaneDiagView(scene) {
   /** ENU 折线 [[x,y],...] → THREE 世界点 [[x, lift, z],...]（唯一坐标入口） */
   function _enuToThree(nodes) {
     const out = [];
-    if (!Array.isArray(nodes)) return out;
-    const stride = Math.max(1, Math.ceil(nodes.length / MAX_POINTS_PER_LINE));
-    for (let i = 0; i < nodes.length; i += stride) {
-      if (stride > 1 && i + stride >= nodes.length && i !== nodes.length - 1) {
-        i = nodes.length - 1; // 抽样保留末点
-      }
-      const p = nodes[i];
+    // 入口有界抽样；坐标只认 number 有限数，null/''/true/数字串
+    // 一律丢弃，绝不强转落原点画出假车道线。
+    for (const p of boundedSample(nodes, MAX_POINTS_PER_LINE)) {
       if (!Array.isArray(p) || p.length < 2) continue;
-      const x = Number(p[0]);
-      const y = Number(p[1]);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const x = finiteOrNull(p[0]);
+      const y = finiteOrNull(p[1]);
+      if (x === null || y === null) continue;
       const t = worldToThree(x, y, 0);
       out.push([t[0], LINE_LIFT, t[2]]);
     }
     return out;
+  }
+
+  /** 折线内容校验和：有界采样量化混入，内容变签名必变。 */
+  function _lineChecksum(nodes) {
+    if (!Array.isArray(nodes)) return 'na';
+    let h = nodes.length;
+    for (const p of boundedSample(nodes, CHECKSUM_POINTS)) {
+      const x = Array.isArray(p) ? finiteOrNull(p[0]) : null;
+      const y = Array.isArray(p) ? finiteOrNull(p[1]) : null;
+      h = (h * 31 + (x === null ? 7919 : Math.round(x * 10))) | 0;
+      h = (h * 31 + (y === null ? 104729 : Math.round(y * 10))) | 0;
+    }
+    return h;
   }
 
   /** 把 THREE 折线沿法向平移 offset（m） */
@@ -125,10 +141,9 @@ export function createLaneDiagView(scene) {
     let made = 0;
     const laneData = roadNetwork && roadNetwork.lane_data;
     if (laneData) {
-      const keys = Object.keys(laneData);
+      const keys = boundedSample(Object.keys(laneData), MAX_SCAN_KEYS);
       for (let ki = 0; ki < keys.length && made < MAX_LINES; ki++) {
-        const lanes = laneData[keys[ki]];
-        if (!Array.isArray(lanes)) continue;
+        const lanes = boundedSample(laneData[keys[ki]], MAX_SCAN_LANES);
         for (let li = 0; li < lanes.length && made < MAX_LINES; li++) {
           const lane = lanes[li];
           if (_addLine(_enuToThree(lane && lane.centerline),
@@ -168,8 +183,8 @@ export function createLaneDiagView(scene) {
         && Array.isArray(planningDebug.ref_x)
         && Array.isArray(planningDebug.ref_y)) {
       const n = Math.min(planningDebug.ref_x.length, planningDebug.ref_y.length);
-      const nodes = [];
-      for (let i = 0; i < n; i++) nodes.push([planningDebug.ref_x[i], planningDebug.ref_y[i]]);
+      const nodes = boundedIndices(n, MAX_SCAN_REF_POINTS)
+        .map((i) => [planningDebug.ref_x[i], planningDebug.ref_y[i]]);
       _addLine(_enuToThree(nodes), LANE_DIAG.plannerRef, false, 0.95, pres);
     }
 
@@ -201,8 +216,8 @@ export function createLaneDiagView(scene) {
     }
 
     /* ④ 感知车道线：沙箱合成的边界折线（pts 已是世界 ENU） */
-    const boundaries = perceived && Array.isArray(perceived.boundaries)
-      ? perceived.boundaries : [];
+    const boundaries = boundedSample(
+      perceived && perceived.boundaries, MAX_SCAN_BOUNDARIES);
     for (let i = 0; i < boundaries.length && i < MAX_LINES; i++) {
       const b = boundaries[i];
       if (!b || !Array.isArray(b.pts)) continue;
@@ -210,38 +225,67 @@ export function createLaneDiagView(scene) {
     }
   }
 
-  /** 数据签名：变了才重建（诊断数据 ~2Hz，签名天然限流，不必每帧重建几何） */
+  /** 数据签名：变了才重建（诊断数据 ~2Hz，签名天然限流，不必每帧重建几何）。
+   * 签名必须覆盖全部几何输入：新鲜度、参考线内容、heading（刻度
+   * 方向）、lane_width/n_lanes（刻度长/格网）、laneMatch、感知边界
+   * 内容校验和、lane_data/道路中心线内容校验和。任一输入变了
+   * 签名不变 = 诊断线停在旧几何误导判读，比多重建一次更伤。
+   * perceivedLanes 存在但 frame_id 缺失时不信任缓存，逐帧强制重建。 */
   function _signature(store, pres) {
     const pd = store.planningDebug || {};
     const lm = store.laneMatch || {};
-    const pl = store.perceivedLanes || {};
-    // 采样校验和：首/中/末参考点 + 长度，防「首点不变、后段已变」
-    // 时签名不变导致诊断线停在旧几何（漏检比多重建一次更伤判读）。
+    const pl = store.perceivedLanes || null;
+    const rn = store.roadNetwork || {};
     const rx = Array.isArray(pd.ref_x) ? pd.ref_x : [];
     const ry = Array.isArray(pd.ref_y) ? pd.ref_y : [];
-    const sample = (arr, i) => {
-      const v = finiteOrNull(arr[i]);
-      return v === null ? 'na' : v.toFixed(1);
-    };
-    const mid = Math.floor(rx.length / 2);
-    const bounds = Array.isArray(pl.boundaries) ? pl.boundaries : [];
-    const boundPts = bounds.reduce(
-      (n, b) => n + (b && Array.isArray(b.pts) ? b.pts.length : 0), 0);
+    const refNodes = boundedIndices(
+      Math.min(rx.length, ry.length), CHECKSUM_POINTS)
+      .map((i) => [rx[i], ry[i]]);
+    const bounds = boundedSample(pl && pl.boundaries, MAX_SCAN_BOUNDARIES);
+    const boundSig = bounds.map(
+      (b) => _lineChecksum(b && b.pts)).join(',');
+    const laneData = rn.lane_data;
+    let laneDataSig = 'na';
+    if (laneData && typeof laneData === 'object') {
+      const parts = [];
+      for (const key of boundedSample(Object.keys(laneData), MAX_SCAN_KEYS)) {
+        for (const lane of boundedSample(laneData[key], MAX_SCAN_LANES)) {
+          parts.push(_lineChecksum(lane && lane.centerline));
+        }
+      }
+      laneDataSig = parts.join(',');
+    }
+    const edges = Array.isArray(rn.edges) ? rn.edges : [];
+    const edge0 = edges[0] || {};
+    const heading = finiteOrNull(store.ego && store.ego.heading);
+    const frameId = pl ? pl.frame_id : null;
+    const frameMissing = !!pl
+      && (frameId === null || frameId === undefined || frameId === '');
     return [
       pres.state,
-      rx.length, sample(rx, 0), sample(ry, 0),
-      sample(rx, mid), sample(ry, mid),
-      sample(rx, rx.length - 1), sample(ry, ry.length - 1),
+      rx.length, ry.length, _lineChecksum(refNodes),
       finiteOr(pd.target_lane_offset, 'na'), finiteOr(pd.ego_d, 'na'),
+      finiteOr(pd.lane_width, 'na'), finiteOr(pd.n_lanes, 'na'),
+      heading === null ? 'na' : heading.toFixed(3),
       lm.lane_id, finiteOr(lm.offset, 'na'),
       finiteOr(lm.x, 'na'), finiteOr(lm.y, 'na'),
-      pl.frame_id, bounds.length, boundPts,
+      frameMissing ? `noframe:${++_missingFrameTick}` : frameId,
+      bounds.length, boundSig,
+      laneDataSig,
+      _lineChecksum(edge0.nodes),
+      finiteOr(edge0.lanes, 'na'), finiteOr(edge0.lane_width, 'na'),
       store.roadHash,
     ].join('|');
   }
 
   function update(store) {
-    if (!visible || !store) return;
+    if (!visible) return;
+    if (!store) {
+      // 空 store 清残留诊断线，不留上一帧几何假活。
+      _releaseFrom(0);
+      signature = '';
+      return;
+    }
     const pres = presentationOf(store);
     const sig = _signature(store, pres);
     if (sig === signature) return;

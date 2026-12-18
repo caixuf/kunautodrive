@@ -19,6 +19,7 @@ import { ok, eq, done } from './test-utils.mjs';
 console.log('=== 感知 3D 线框门禁 ===\n');
 
 const store = {
+  freshness: 'live', // R2: 无判读默认 unknown 去饱和，分类色断言须显式 live
   ego: { x: 0, y: 0, z: 0, heading: 0, length: 4.6 },
   entities: [
     { id: 1, type: 'car', x: 12, y: 0, z: 0, heading: 0, length: 4.6, width: 2.0, height: 1.5, speed: 8 },

@@ -24,6 +24,9 @@ import { VEHICLE_GROUND_Y } from './VehicleView.js';
 import {
   presentationOf, finiteOr, finiteOrNull, dimensionOr,
   emphasisOf, desaturateRgb, hexToRgb01,
+  boundedSample, rankPredictionBranches,
+  MAX_SCAN_ENTITIES, MAX_SCAN_PERCEIVED, MAX_SCAN_FACILITIES,
+  MAX_SCAN_PREDICTIONS, MAX_SCAN_POINTS,
 } from './PerceptionState.js';
 
 // ── 角标框几何常量（每实体 8 个三轴 L 角标：4 顶角 + 4 底角） ──
@@ -61,7 +64,7 @@ const LIDAR_POINT_SIZE = 0.14;
 
 // ── 多模态预测贴地光带常量 ──
 const PRED_LIFT_M = 0.175;         // 高于全部道路标线(<=0.17m)，杜绝掠射角深度遮挡
-const MIN_SECONDARY_PROB = 0.12;   // 过滤后端 5% 均匀底噪模态，仅在真实变道/切入/让行倾向时分叉显示次模态
+// 次模态概率门限在 PerceptionState.rankPredictionBranches 单处判读
 const PRIMARY_WIDTH_START = 0.28;
 const PRIMARY_WIDTH_END = 0.16;
 const SECONDARY_WIDTH_START = 0.18;
@@ -186,7 +189,8 @@ function _perceptionClassColor(ent) {
 export const PERCEPTION_MODES = ['diff', 'gt', 'perception'];
 
 function _gatherPerceptionTargets(ego, store) {
-  const egoZ = Number.isFinite(Number(ego.z)) ? Number(ego.z) : 0;
+  // ego 已由 update 清洗（x/y 为真数）；这里只消费清洗值。
+  const egoZ = finiteOrNull(ego.z) ?? 0;
   const hasRoadNet = Boolean(store?.roadNetwork?.edges?.length);
   // 数据源三态：gt=仅真值 / perception=仅感知输出 / diff=合并去重（默认）。
   // 只影响感知覆盖层，不改 base world（VehicleView 仍画真值孪生）。
@@ -196,43 +200,61 @@ function _gatherPerceptionTargets(ego, store) {
   const out = [];
   const pushDedup = (item, dedupDistM) => {
     if (!_isPerceivableObstacle(item)) return;
-    const x = Number(item.x);
-    const y = Number(item.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    const iz = (item.z != null && Number.isFinite(Number(item.z))) ? Number(item.z) : egoZ;
+    // 坐标只认 number 有限数：null/''/true/数字串丢弃，不落原点。
+    const x = finiteOrNull(item.x);
+    const y = finiteOrNull(item.y);
+    if (x === null || y === null) return;
+    const iz = finiteOrNull(item.z) ?? egoZ;
     if (Math.abs(iz - egoZ) > 3.5) return;
-    const dist = distanceENU(ego.x || 0, ego.y || 0, x, y);
+    const dist = distanceENU(ego.x, ego.y, x, y);
     if (dist > 95) return;
     if (dedupDistM > 0) {
       for (let i = 0; i < out.length; i++) {
         const o = out[i];
-        const oz = (o.z != null && Number.isFinite(Number(o.z))) ? Number(o.z) : egoZ;
-        if (Math.hypot((o.x || 0) - x, (o.y || 0) - y) < dedupDistM && Math.abs(oz - iz) < 2.2) {
+        if (Math.hypot(o.x - x, o.y - y) < dedupDistM
+            && Math.abs(o.z - iz) < 2.2) {
           if (o.type === 'unknown') {
             if (!o.kind && (item.kind || item.type)) o.kind = item.kind || item.type;
-            if (!(Number(o.height) > 0) && Number(item.height) > 0) o.height = Number(item.height);
+            const ih = finiteOrNull(item.height);
+            if (!(finiteOrNull(o.height) > 0) && ih !== null && ih > 0) o.height = ih;
           }
           return;
         }
       }
     }
-    out.push({ ...item, _dist: dist });
+    // 入列即清洗：下游（框/线/点云）只读这里的数值字段，
+    // 不回头读原始 item 的腐蚀值。
+    out.push({
+      ...item, x, y, z: iz,
+      heading: finiteOrNull(item.heading) ?? 0,
+      _dist: dist,
+    });
   };
 
+  // 入口有界抽样再去重/排序：无界 entities/perceived 不许把
+  // 去重 O(n·m) 带进每帧。真实量级几十，上限留足余量。
   if (includeGt) {
-    for (const e of (store.entities || [])) pushDedup(e, 0);
+    for (const e of boundedSample(store.entities, MAX_SCAN_ENTITIES)) {
+      pushDedup(e, 0);
+    }
   }
   if (includePerception) {
-    for (const p of (store.perceived || [])) {
+    for (const p of boundedSample(store.perceived, MAX_SCAN_PERCEIVED)) {
       if (!p) continue;
-      const sp = Math.hypot(Number(p.vx) || 0, Number(p.vy) || 0);
-      const pz = (p.z != null && Number.isFinite(Number(p.z)))
-        ? Number(p.z)
-        : (hasRoadNet ? roadHeightAt(store, p.x || 0, p.y || 0, egoZ) : egoZ);
+      const px = finiteOrNull(p.x);
+      const py = finiteOrNull(p.y);
+      if (px === null || py === null) continue;
+      const vx = finiteOrNull(p.vx);
+      const vy = finiteOrNull(p.vy);
+      const sp = (vx !== null && vy !== null) ? Math.hypot(vx, vy) : 0;
+      const pz = finiteOrNull(p.z)
+        ?? (hasRoadNet ? roadHeightAt(store, px, py, egoZ) : egoZ);
       pushDedup({
         ...p,
-        z: pz,
-        heading: p.heading ?? (sp > 0.25 ? headingBetweenPoints(0, 0, p.vx || 0, p.vy || 0) : (ego.heading || 0)),
+        x: px, y: py, z: pz,
+        heading: finiteOrNull(p.heading)
+          ?? (sp > 0.25 ? headingBetweenPoints(0, 0, vx, vy)
+            : (finiteOrNull(ego.heading) ?? 0)),
       }, 0.85);
     }
   }
@@ -240,10 +262,9 @@ function _gatherPerceptionTargets(ego, store) {
   // 设施量可能上千：有界扫描且动态目标已满时不再收静态物，
   // 避免去重 O(n·m) 在每帧吃掉帧预算（近处动态目标优先已入列）。
   if (mode !== 'perception' && out.length < MAX_ENTITIES) {
-    const facs = store.facilities || [];
-    const scan = Math.min(facs.length, 1024);
-    for (let i = 0; i < scan && out.length < MAX_ENTITIES * 2; i++) {
-      pushDedup(facs[i], 0.85);
+    for (const fac of boundedSample(store.facilities, MAX_SCAN_FACILITIES)) {
+      if (out.length >= MAX_ENTITIES * 2) break;
+      pushDedup(fac, 0.85);
     }
   }
   out.sort((a, b) => a._dist - b._dist);
@@ -415,23 +436,29 @@ export function createPerceptionView(scene) {
   }
 
   function _findMatchedEntity(pred, store) {
-    const entities = store.entities || [];
+    // 有界扫描：每条预测都扫全量 entities 是 O(预测×实体)。
+    const entities = boundedSample(store.entities, MAX_SCAN_ENTITIES);
     const objId = pred.object_id ?? pred.id;
     if (objId !== undefined && objId !== null) {
       for (let i = 0; i < entities.length; i++) {
         const cand = entities[i];
-        if (_isPerceivableObstacle(cand) && cand.id === objId) return cand;
+        if (_isPerceivableObstacle(cand) && cand.id === objId
+            && finiteOrNull(cand.x) !== null
+            && finiteOrNull(cand.y) !== null) return cand;
       }
     }
-    const pwx = Number(pred.wx);
-    const pwy = Number(pred.wy);
-    if (Number.isFinite(pwx) && Number.isFinite(pwy)) {
+    const pwx = finiteOrNull(pred.wx);
+    const pwy = finiteOrNull(pred.wy);
+    if (pwx !== null && pwy !== null) {
       let best = null;
       let bestDist = 6.0;
       for (let i = 0; i < entities.length; i++) {
         const cand = entities[i];
         if (!_isPerceivableObstacle(cand)) continue;
-        const d = distanceENU(pwx, pwy, cand.x || 0, cand.y || 0);
+        const cx = finiteOrNull(cand.x);
+        const cy = finiteOrNull(cand.y);
+        if (cx === null || cy === null) continue;
+        const d = distanceENU(pwx, pwy, cx, cy);
         if (d <= bestDist) {
           bestDist = d;
           best = cand;
@@ -442,66 +469,74 @@ export function createPerceptionView(scene) {
     return null;
   }
 
+  /** 分支点清洗：有界抽样 + 只认 number 坐标，返回纯数值点数组。 */
+  function _cleanBranchPoints(raw) {
+    const out = [];
+    for (const pt of boundedSample(raw, MAX_SCAN_POINTS)) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const px = finiteOrNull(pt[0]);
+      const py = finiteOrNull(pt[1]);
+      if (px === null || py === null) continue;
+      const pz = pt.length >= 3 ? finiteOrNull(pt[2]) : null;
+      out.push(pz === null ? [px, py] : [px, py, pz]);
+    }
+    return out;
+  }
+
   function _extractBranchWorldPoints(pred, br, ent, store) {
     if (Array.isArray(br.points) && br.points.length >= 2) {
-      return { pts: br.points, hasElevation: true };
+      return { pts: _cleanBranchPoints(br.points), hasElevation: true };
     }
     if (Array.isArray(br.world_waypoints) && br.world_waypoints.length >= 2) {
-      const wps = br.world_waypoints;
+      const wps = _cleanBranchPoints(br.world_waypoints);
+      if (wps.length < 2) return { pts: null, hasElevation: false };
       const firstWp0 = wps[0];
-      if (!Array.isArray(firstWp0) || firstWp0.length < 2) return { pts: null, hasElevation: false };
 
-      const pwx = Number(pred.wx);
-      const pwy = Number(pred.wy);
+      const pwx = finiteOrNull(pred.wx);
+      const pwy = finiteOrNull(pred.wy);
       // 防御后端局部 Frenet 参考线截断夹紧幻影：若首预测点距目标真实坐标超过 16m，说明目标超出局部 Frenet 域被截断到自车附近，予以剔除
-      if (Number.isFinite(pwx) && Number.isFinite(pwy)) {
-        const jumpDist = distanceENU(pwx, pwy, Number(firstWp0[0]) || 0, Number(firstWp0[1]) || 0);
+      if (pwx !== null && pwy !== null) {
+        const jumpDist = distanceENU(pwx, pwy, firstWp0[0], firstWp0[1]);
         if (jumpDist > 16.0) return { pts: null, hasElevation: false };
       }
 
       const out = [];
       let startIdx = 0;
-      if (ent && Number.isFinite(ent.x) && Number.isFinite(ent.y)) {
+      const entX = ent ? finiteOrNull(ent.x) : null;
+      const entY = ent ? finiteOrNull(ent.y) : null;
+      if (entX !== null && entY !== null) {
         const [efx, efy] = forwardENU(finiteOr(ent.heading, 0));
         const frontOff = dimensionOr(ent.length, 4.6, 30) * 0.35;
-        const ax = ent.x + efx * frontOff;
-        const ay = ent.y + efy * frontOff;
+        const ax = entX + efx * frontOff;
+        const ay = entY + efy * frontOff;
         while (startIdx < wps.length - 1) {
-          const wx0 = Number(wps[startIdx]?.[0]);
-          const wy0 = Number(wps[startIdx]?.[1]);
-          if (!Number.isFinite(wx0) || !Number.isFinite(wy0)) { startIdx++; continue; }
+          const wx0 = wps[startIdx][0];
+          const wy0 = wps[startIdx][1];
           if ((wx0 - ax) * efx + (wy0 - ay) * efy >= 0.35) break;
           startIdx++;
         }
         const firstWp = wps[startIdx];
-        if (firstWp && distanceENU(ax, ay, Number(firstWp[0]) || 0, Number(firstWp[1]) || 0) <= 12.0) {
+        if (firstWp && distanceENU(ax, ay, firstWp[0], firstWp[1]) <= 12.0) {
           out.push([ax, ay]);
         }
-      } else if (Number.isFinite(pwx) && Number.isFinite(pwy)) {
-        if (distanceENU(pwx, pwy, Number(firstWp0[0]) || 0, Number(firstWp0[1]) || 0) <= 12.0) {
+      } else if (pwx !== null && pwy !== null) {
+        if (distanceENU(pwx, pwy, firstWp0[0], firstWp0[1]) <= 12.0) {
           out.push([pwx, pwy]);
         }
       }
 
-      for (let k = startIdx; k < wps.length; k++) {
-        const wp = wps[k];
-        if (Array.isArray(wp) && wp.length >= 2) {
-          out.push([Number(wp[0]), Number(wp[1])]);
-        }
-      }
+      for (let k = startIdx; k < wps.length; k++) out.push(wps[k]);
       return { pts: out, hasElevation: false };
     }
-    if (Array.isArray(br.waypoints) && br.waypoints.length >= 2 && store.ego) {
-      const ego = store.ego;
-      const [fx, fy] = forwardENU(finiteOr(ego.heading, 0));
+    const egoX = store.ego ? finiteOrNull(store.ego.x) : null;
+    const egoY = store.ego ? finiteOrNull(store.ego.y) : null;
+    if (Array.isArray(br.waypoints) && br.waypoints.length >= 2
+        && egoX !== null && egoY !== null) {
+      const [fx, fy] = forwardENU(finiteOr(store.ego.heading, 0));
       const out = [];
-      for (let k = 0; k < br.waypoints.length; k++) {
-        const wp = br.waypoints[k];
-        if (!Array.isArray(wp) || wp.length < 2) continue;
-        const bx = Number(wp[0]);
-        const by = Number(wp[1]);
-        if (!Number.isFinite(bx) || !Number.isFinite(by)) continue;
-        out.push([ego.x + fx * bx - fy * by, ego.y + fy * bx + fx * by]);
+      for (const wp of _cleanBranchPoints(br.waypoints)) {
+        out.push([egoX + fx * wp[0] - fy * wp[1],
+                  egoY + fy * wp[0] + fx * wp[1]]);
       }
       return { pts: out, hasElevation: false };
     }
@@ -510,16 +545,15 @@ export function createPerceptionView(scene) {
 
   function _sampleBranchPoints(rawPts, store, hasElevation = false, seedGroundZ = undefined) {
     const raw3d = [];
-    let prevGroundZ = Number.isFinite(Number(seedGroundZ)) ? Number(seedGroundZ) : undefined;
-    for (let i = 0; i < rawPts.length; i++) {
-      const pt = rawPts[i];
-      if (!pt) continue;
-      const px = Number(pt[0]);
-      const py = Number(pt[1]);
-      if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
-      const baseZ = (hasElevation && pt.length >= 3 && Number.isFinite(Number(pt[2])))
-        ? Number(pt[2])
-        : roadHeightAt(store, px, py, prevGroundZ);
+    let prevGroundZ = finiteOrNull(seedGroundZ) ?? undefined;
+    // 入口有界抽样再样条；坐标只认清洗值。
+    for (const pt of boundedSample(rawPts, MAX_SCAN_POINTS)) {
+      if (!Array.isArray(pt)) continue;
+      const px = finiteOrNull(pt[0]);
+      const py = finiteOrNull(pt[1]);
+      if (px === null || py === null) continue;
+      const pz = (hasElevation && pt.length >= 3) ? finiteOrNull(pt[2]) : null;
+      const baseZ = pz !== null ? pz : roadHeightAt(store, px, py, prevGroundZ);
       prevGroundZ = baseZ;
       const [tx, ty, tz] = worldToThree(px, py, baseZ + PRED_LIFT_M);
       raw3d.push(new THREE.Vector3(tx, ty, tz));
@@ -559,18 +593,23 @@ export function createPerceptionView(scene) {
     const wScale = store.isBev ? BEV_PRED_WIDTH_SCALE : 1.0;
     let vCursor = 0;
     let iCursor = 0;
+    const egoX = store.ego ? finiteOrNull(store.ego.x) : null;
+    const egoY = store.ego ? finiteOrNull(store.ego.y) : null;
 
-    // 限量：最多画离自车最近的 24 个目标的预测（无坐标的排后面），
-    // 多目标场景不让丝带糊成一团；顶点缓冲上限仍是硬兜底。
-    let preds = store.predictions;
-    if (preds.length > 24 && store.ego) {
-      const ex = finiteOr(store.ego.x, 0);
-      const ey = finiteOr(store.ego.y, 0);
+    // 入口有界抽样再按距排序限量 24：无界 predictions 不许先
+    // 全量排序再截断。无坐标的排后面，多目标不让丝带糊成一团；
+    // 顶点缓冲上限仍是硬兜底。
+    let preds = boundedSample(store.predictions, MAX_SCAN_PREDICTIONS);
+    if (preds.length > 24 && egoX !== null && egoY !== null) {
       preds = preds.slice().sort((a, b) => {
-        const da = (a && finiteOrNull(a.wx) !== null && finiteOrNull(a.wy) !== null)
-          ? Math.hypot(a.wx - ex, a.wy - ey) : Infinity;
-        const db = (b && finiteOrNull(b.wx) !== null && finiteOrNull(b.wy) !== null)
-          ? Math.hypot(b.wx - ex, b.wy - ey) : Infinity;
+        const awx = a ? finiteOrNull(a.wx) : null;
+        const awy = a ? finiteOrNull(a.wy) : null;
+        const bwx = b ? finiteOrNull(b.wx) : null;
+        const bwy = b ? finiteOrNull(b.wy) : null;
+        const da = (awx !== null && awy !== null)
+          ? Math.hypot(awx - egoX, awy - egoY) : Infinity;
+        const db = (bwx !== null && bwy !== null)
+          ? Math.hypot(bwx - egoX, bwy - egoY) : Infinity;
         return da - db;
       }).slice(0, 24);
     } else if (preds.length > 24) {
@@ -579,23 +618,18 @@ export function createPerceptionView(scene) {
 
     for (let p = 0; p < preds.length; p++) {
       const pred = preds[p];
-      if (!pred) continue;
+      if (!pred || typeof pred !== 'object') continue;
       const branches = Array.isArray(pred.branches)
         ? pred.branches
         : (Array.isArray(pred.trajectories) ? pred.trajectories : null);
       if (!branches || branches.length === 0) continue;
 
-      let maxProb = 0;
-      for (let b = 0; b < branches.length; b++) {
-        const pr = finiteOrNull(branches[b]?.probability ?? branches[b]?.prob);
-        if (pr !== null && pr >= 0 && pr <= 1 && pr > maxProb) maxProb = pr;
-      }
-
       const matchedEnt = _findMatchedEntity(pred, store);
-      if (!matchedEnt && store.ego && Number.isFinite(Number(pred.wx)) && Number.isFinite(Number(pred.wy))) {
-        if (distanceENU(Number(pred.wx), Number(pred.wy), store.ego.x || 0, store.ego.y || 0) < 3.5) {
-          continue;
-        }
+      const predWx = finiteOrNull(pred.wx);
+      const predWy = finiteOrNull(pred.wy);
+      if (!matchedEnt && egoX !== null && egoY !== null
+          && predWx !== null && predWy !== null) {
+        if (distanceENU(predWx, predWy, egoX, egoY) < 3.5) continue;
       }
       let isOpposing = false;
       if (matchedEnt && store.ego) {
@@ -604,33 +638,21 @@ export function createPerceptionView(scene) {
         isOpposing = (efx * tfx + efy * tfy) < -0.35;
       }
 
-      // 每目标最多 3 条模态（按概率降序），其余是底噪不画。
-      const orderedBranches = branches.length > 3
-        ? branches.slice().sort((a, b) =>
-            (finiteOr(b && (b.probability ?? b.prob), -1)
-             - finiteOr(a && (a.probability ?? a.prob), -1))).slice(0, 3)
-        : branches;
-      for (let b = 0; b < orderedBranches.length; b++) {
-        const br = orderedBranches[b];
-        if (!br) continue;
-
+      // 主/次模态单处判读：非法概率不抢主模态、不绕次模态过滤；
+      // 全非法时中性显示（prob=null，alpha 中性档）。
+      for (const ranked of rankPredictionBranches(branches)) {
+        const br = ranked.branch;
         const mode = br.mode || br.intent || 'lane_keep';
-        // 概率缺失/越界不编造 0.5：probVal=null，alpha 走中性档，
-        // 次模态过滤只对真实概率生效；主模态判定退到第一条。
-        const rawProb = finiteOrNull(br.probability ?? br.prob);
-        const probVal = (rawProb !== null && rawProb >= 0 && rawProb <= 1) ? rawProb : null;
-        const isPrimary = probVal !== null
-          ? probVal >= maxProb - 1e-3
-          : b === 0;
-        if (!isPrimary && probVal !== null && probVal < MIN_SECONDARY_PROB) continue;
+        const probVal = ranked.prob;
+        const isPrimary = ranked.isPrimary;
         if (!isPrimary && isOpposing && String(mode).startsWith('cut_in')) continue;
 
         const { pts: rawPts, hasElevation } = _extractBranchWorldPoints(pred, br, matchedEnt, store);
         if (!rawPts || rawPts.length < 2) continue;
 
-        const seedGroundZ = (matchedEnt && matchedEnt.z != null && Number.isFinite(Number(matchedEnt.z)))
-          ? Number(matchedEnt.z)
-          : ((store.ego && Number.isFinite(Number(store.ego.z))) ? Number(store.ego.z) : undefined);
+        const seedGroundZ = (matchedEnt ? finiteOrNull(matchedEnt.z) : null)
+          ?? (store.ego ? finiteOrNull(store.ego.z) : null)
+          ?? undefined;
         const pts = _sampleBranchPoints(rawPts, store, hasElevation, seedGroundZ);
         const n = pts.length;
         if (n < 2) continue;
@@ -643,7 +665,7 @@ export function createPerceptionView(scene) {
         const wStart = (isPrimary ? PRIMARY_WIDTH_START : SECONDARY_WIDTH_START) * wScale;
         const wEnd = (isPrimary ? PRIMARY_WIDTH_END : SECONDARY_WIDTH_END) * wScale;
         const probTerm = probVal === null ? 0.14 : 0.28 * Math.max(0.1, probVal);
-        const alphaStart = (isPrimary ? (0.66 + probTerm) : (0.38 + probTerm)) * pres.opacity;
+        const alphaStart = Math.min(0.96, (isPrimary ? (0.72 + probTerm) : (0.40 + probTerm))) * pres.opacity;
         const alphaEnd = (isPrimary ? 0.08 : 0.03) * pres.opacity;
 
         const baseVert = vCursor;
@@ -720,7 +742,15 @@ export function createPerceptionView(scene) {
 
   function _updatePointCloud(ego, entities, store, pres) {
     let pIdx = 0;
-    const egoZ = ego.z || 0;
+    const egoZ = finiteOrNull(ego.z) ?? 0;
+    // 真实点云与合成轮廓点可区分：真实点更大更亮（高度梯度色），
+    // 合成点更小更淡（轮廓线束色）；来源写入 userData 供探针核对，
+    // 不许把合成点冒充传感器回波。
+    const hasRealCloud = Array.isArray(store.pointCloud)
+      && store.pointCloud.length > 0;
+    pointMesh.userData.pointCloudSource = hasRealCloud ? 'real' : 'synthetic';
+    pointMat.size = hasRealCloud ? 0.15 : 0.10;
+    pointMat.opacity = (hasRealCloud ? 0.95 : 0.62) * pres.opacity;
 
     const pushThreePt = (tx, ty, tz, r, g, b) => {
       if (pIdx >= MAX_RADAR_POINTS) return;
@@ -736,13 +766,11 @@ export function createPerceptionView(scene) {
       pIdx++;
     };
 
-    if (Array.isArray(store.pointCloud) && store.pointCloud.length > 0) {
-      // 超量时等距抽样覆盖全场（旧实现截断前 4096 点，远场整片消失）；
-      // NaN/缺失点跳过，不落到原点编造回波。
-      const stride = Math.max(1, Math.ceil(store.pointCloud.length / MAX_RADAR_POINTS));
-      for (let i = 0; i < store.pointCloud.length; i += stride) {
+    if (hasRealCloud) {
+      // 入口有界等距抽样覆盖全场（旧实现截断前 4096 点，远场整片
+      // 消失）；腐蚀点跳过，不落到原点编造回波。
+      for (const pt of boundedSample(store.pointCloud, MAX_RADAR_POINTS)) {
         if (pIdx >= MAX_RADAR_POINTS) break;
-        const pt = store.pointCloud[i];
         if (!pt) continue;
         const wx = finiteOrNull(pt.x ?? pt[0]);
         const wy = finiteOrNull(pt.y ?? pt[1]);
@@ -781,12 +809,13 @@ export function createPerceptionView(scene) {
       for (let i = 0; i < maxScanEntities; i++) {
         const ent = entities[i];
         if (!_isPerceivableObstacle(ent)) continue;
-        const dist = distanceENU(ego.x, ego.y, ent.x || 0, ent.y || 0);
+        const dist = distanceENU(ego.x, ego.y, ent.x, ent.y);
         if (dist > 55 || dist < 0.3) continue;
 
         const { halfL, halfW, vehH } = _entityDims(ent);
-        const entGroundZ = finiteOrNull(ent.z) !== null ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, egoZ);
-        const [cx, cy, cz] = worldToThree(ent.x || 0, ent.y || 0, entGroundZ + VEHICLE_GROUND_Y);
+        const entGroundZ = finiteOrNull(ent.z)
+          ?? roadHeightAt(store, ent.x, ent.y, egoZ);
+        const [cx, cy, cz] = worldToThree(ent.x, ent.y, entGroundZ + VEHICLE_GROUND_Y);
 
         const [efx, efy] = forwardENU(finiteOr(ent.heading, 0));
         const [fwdX, , fwdZ] = worldToThree(efx, efy, 0);
@@ -797,7 +826,7 @@ export function createPerceptionView(scene) {
         const faceLong = (toEgoX * fwdX + toEgoZ * fwdZ) >= 0 ? 1 : -1;
         const faceLat = (toEgoX * normX + toEgoZ * normZ) >= 0 ? 1 : -1;
 
-        const fade = Math.max(0.42, 1.0 - dist / 90);
+        const fade = Math.max(0.30, 1.0 - dist / 90) * 0.78; // 合成点整体退一档，与真实回波区分
         const etype = ent.kind || ent.type || 'car';
         const isSlenderStatic = etype === 'pole' || etype === 'tree' || etype === 'bollard' ||
           etype === 'wheel_stop' || (Math.max(halfL, halfW) <= 0.65 && vehH >= 2.0);
@@ -864,15 +893,19 @@ export function createPerceptionView(scene) {
 
   function update(store, _now) {
     const pres = presentationOf(store);
-    // stale/disconnected/unknown：脉冲相位冻结，不继续假动画。
+    // stale/disconnected/unknown/bogus/空 store：脉冲相位冻结，
+    // 不继续假动画。
     if (pres.animate) _frame++;
-    const ego = store.ego;
+    if (!store) { clear(); return; }
+    const egoRaw = store.ego;
+    const egoX = egoRaw ? finiteOrNull(egoRaw.x) : null;
+    const egoY = egoRaw ? finiteOrNull(egoRaw.y) : null;
     const showPerc = !store.layerVisibility || store.layerVisibility.perception !== false;
 
-    // 1. 同步多模态预测贴地光带
-    _syncPredictions(store, pres);
-
-    if (!ego || finiteOrNull(ego.x) === null || finiteOrNull(ego.y) === null || !showPerc) {
+    if (egoX === null || egoY === null || !showPerc) {
+      // ego 缺失/无效：预测丝带一并清掉，不留上一帧残影假活。
+      _clearPredictions();
+      predGroup.visible = false;
       boxMesh.visible = false;
       wireMesh.visible = false;
       rayMesh.visible = false;
@@ -880,8 +913,20 @@ export function createPerceptionView(scene) {
       sweepEdgeMesh.visible = false;
       pointMesh.visible = false;
       pointGeo.setDrawRange(0, 0);
+      pointMesh.userData.pointCloudSource = 'none';
       return;
     }
+    // 下游只消费清洗后的 ego（坐标/朝向/尺寸均为真数或缺失）。
+    const ego = {
+      ...egoRaw, x: egoX, y: egoY,
+      z: finiteOrNull(egoRaw.z) ?? undefined,
+      heading: finiteOrNull(egoRaw.heading) ?? 0,
+      length: dimensionOr(egoRaw.length, 4.6, 30),
+    };
+    const cleanStore = { ...store, ego };
+
+    // 1. 同步多模态预测贴地光带
+    _syncPredictions(cleanStore, pres);
 
     boxMesh.visible = true;
     wireMesh.visible = true;
@@ -892,46 +937,51 @@ export function createPerceptionView(scene) {
 
     const isNight = !!(store.env && (store.env.isNight || store.env.lighting === 'night'));
     // 全层一致降级：框/线框/关联线/视场/点云同乘新鲜度透明度比。
+    // live 档线框/角标立起来可辨，stale 仍按 pres 退场。
     sweepMat.opacity = (isNight ? 0.14 : 0.22) * pres.opacity;
-    boxMat.opacity = 0.86 * pres.opacity;
-    wireMat.opacity = 0.78 * pres.opacity;
+    boxMat.opacity = 0.92 * pres.opacity;
+    wireMat.opacity = 0.85 * pres.opacity;
     rayMat.opacity = 0.22 * pres.opacity;
     sweepEdgeMat.opacity = 0.22 * pres.opacity;
-    pointMat.opacity = 0.90 * pres.opacity;
+    // pointMat 透明度/点径在 _updatePointCloud 按真实/合成来源定。
 
-    const entities = _gatherPerceptionTargets(ego, store);
+    const entities = _gatherPerceptionTargets(ego, cleanStore);
     const count = Math.min(entities.length, MAX_ENTITIES);
+    // 计数口径供探针/证据核对：gathered=去重后感知目标（gt+
+    // perceived+设施，<=95m、限 128），brackets=60m 内角标数。
+    boxMesh.userData.gatheredCount = count;
 
     // 2. 角标框只给 60m 内目标（entities 按距离排序，取前缀）：
     // 远处只留完整线框一层，分级而不是全叠。线框颜色按
     // 距离/置信度/动静态分级（emphasisOf）+ 新鲜度去饱和。
     let bracketCount = 0;
     while (bracketCount < count && (entities[bracketCount]._dist ?? 0) <= 60) bracketCount++;
-    _updateBrackets(ego, entities, bracketCount, store, boxPositions);
+    boxMesh.userData.bracketCount = bracketCount;
+    _updateBrackets(ego, entities, bracketCount, cleanStore, boxPositions);
     boxGeo.attributes.position.needsUpdate = true;
     boxGeo.setDrawRange(0, bracketCount * VERTICES_PER_BOX);
 
-    _updateWireframes(ego, entities, count, store, wirePositions, wireColors, pres);
+    _updateWireframes(ego, entities, count, cleanStore, wirePositions, wireColors, pres);
     wireGeo.attributes.position.needsUpdate = true;
     wireGeo.attributes.color.needsUpdate = true;
     wireGeo.setDrawRange(0, count * VERTS_PER_WIRE);
 
     // 3. 关联线只给最近 24 个目标，防多目标蜘蛛网糊团。
     const rayCount = Math.min(count, 24);
-    _updateRays(ego, entities, rayCount, store, rayPositions, rayColors, pres);
+    _updateRays(ego, entities, rayCount, cleanStore, rayPositions, rayColors, pres);
     rayGeo.attributes.position.needsUpdate = true;
     rayGeo.attributes.color.needsUpdate = true;
     rayGeo.setDrawRange(0, rayCount * 2);
 
     // 4. 更新前保险杠传感器视场包络与脉冲弧（stale 时相位已冻结）
-    _updateSweep(ego, store, _frame, sweepPositions, sweepColors, sweepEdgePositions, sweepEdgeColors, pres);
+    _updateSweep(ego, cleanStore, _frame, sweepPositions, sweepColors, sweepEdgePositions, sweepEdgeColors, pres);
     sweepGeo.attributes.position.needsUpdate = true;
     sweepGeo.attributes.color.needsUpdate = true;
     sweepEdgeGeo.attributes.position.needsUpdate = true;
     sweepEdgeGeo.attributes.color.needsUpdate = true;
 
     // 5. 更新精细 LiDAR 点云
-    _updatePointCloud(ego, entities, store, pres);
+    _updatePointCloud(ego, entities, cleanStore, pres);
   }
 
   function clear() {
@@ -989,7 +1039,7 @@ function _updateBrackets(ego, entities, count, store, positions) {
       continue;
     }
 
-    const dist = distanceENU(ego.x, ego.y, ent.x || 0, ent.y || 0);
+    const dist = distanceENU(ego.x, ego.y, ent.x, ent.y);
     if (dist > 95 || dist < 0.3) {
       for (let j = 0; j < FLOATS_PER_BOX; j++) positions[bi + j] = 0;
       continue;
@@ -1003,8 +1053,9 @@ function _updateBrackets(ego, entities, count, store, positions) {
     const cl = Math.max(0.06, Math.min(CORNER_LEN, minDim * 0.24));
     const clV = Math.max(0.04, Math.min(cl, vehH * 0.45));
 
-    const entZ = finiteOrNull(ent.z) !== null ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, ego.z);
-    const [cx, cyRaw, cz] = worldToThree(ent.x || 0, ent.y || 0, entZ + VEHICLE_GROUND_Y);
+    const entZ = finiteOrNull(ent.z)
+      ?? roadHeightAt(store, ent.x, ent.y, finiteOrNull(ego.z) ?? undefined);
+    const [cx, cyRaw, cz] = worldToThree(ent.x, ent.y, entZ + VEHICLE_GROUND_Y);
     const bottomY = cyRaw + 0.04;
     const roofY = cyRaw + vehH + 0.04;
 
@@ -1066,15 +1117,16 @@ function _updateWireframes(ego, entities, count, store, positions, colors, pres)
       for (let j = 0; j < FLOATS_PER_WIRE; j++) { positions[bi + j] = 0; colors[bi + j] = 0; }
       continue;
     }
-    const dist = distanceENU(ego.x, ego.y, ent.x || 0, ent.y || 0);
+    const dist = distanceENU(ego.x, ego.y, ent.x, ent.y);
     if (dist > 95 || dist < 0.3) {
       for (let j = 0; j < FLOATS_PER_WIRE; j++) { positions[bi + j] = 0; colors[bi + j] = 0; }
       continue;
     }
 
     const { halfL, halfW, vehH } = _entityDims(ent);
-    const entZ = finiteOrNull(ent.z) !== null ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, ego.z);
-    const [cx, cyRaw, cz] = worldToThree(ent.x || 0, ent.y || 0, entZ + VEHICLE_GROUND_Y);
+    const entZ = finiteOrNull(ent.z)
+      ?? roadHeightAt(store, ent.x, ent.y, finiteOrNull(ego.z) ?? undefined);
+    const [cx, cyRaw, cz] = worldToThree(ent.x, ent.y, entZ + VEHICLE_GROUND_Y);
     const bottomY = cyRaw + 0.05;
     const roofY = cyRaw + vehH + 0.05;
 
@@ -1110,11 +1162,12 @@ function _updateWireframes(ego, entities, count, store, positions, colors, pres)
 }
 
 function _updateRays(ego, entities, count, store, positions, colors, pres) {
-  const egoGroundZ = (ego.z != null) ? ego.z : roadHeightAt(store, ego.x, ego.y, ego.z);
+  const egoGroundZ = finiteOrNull(ego.z)
+    ?? roadHeightAt(store, ego.x, ego.y, undefined);
   const [ex, ey, ez] = worldToThree(ego.x, ego.y, egoGroundZ + VEHICLE_GROUND_Y + RAY_ABOVE_ROAD_M);
   const [efx, efy] = forwardENU(finiteOr(ego.heading, 0));
   const [egoFwdX, , egoFwdZ] = worldToThree(efx, efy, 0);
-  const egoHalfL = (ego.length || 4.6) * 0.5;
+  const egoHalfL = dimensionOr(ego.length, 4.6, 30) * 0.5;
   const [fovR, fovG, fovB] = desaturateRgb(_hexToRgb01(SCENE.percFov), pres.saturation);
   const [brkR, brkG, brkB] = desaturateRgb(_hexToRgb01(SCENE.percBracket), pres.saturation);
 
@@ -1126,9 +1179,10 @@ function _updateRays(ego, entities, count, store, positions, colors, pres) {
       continue;
     }
 
-    const dist = distanceENU(ego.x, ego.y, ent.x || 0, ent.y || 0);
-    const entGroundZ = finiteOrNull(ent.z) !== null ? ent.z : roadHeightAt(store, ent.x || 0, ent.y || 0, egoGroundZ);
-    const [tx, ty, tz] = worldToThree(ent.x || 0, ent.y || 0, entGroundZ + VEHICLE_GROUND_Y + RAY_ABOVE_ROAD_M);
+    const dist = distanceENU(ego.x, ego.y, ent.x, ent.y);
+    const entGroundZ = finiteOrNull(ent.z)
+      ?? roadHeightAt(store, ent.x, ent.y, egoGroundZ);
+    const [tx, ty, tz] = worldToThree(ent.x, ent.y, entGroundZ + VEHICLE_GROUND_Y + RAY_ABOVE_ROAD_M);
 
     const dirX = (tx - ex) / (dist || 1);
     const dirZ = (tz - ez) / (dist || 1);
@@ -1167,11 +1221,12 @@ function _updateSweep(ego, store, frame, positions, colors, edgePositions, edgeC
   const sweepStart = heading - halfFov;
   const sweepEnd = heading + halfFov;
 
-  const egoHalfL = (ego.length || 4.6) * 0.5;
+  const egoHalfL = dimensionOr(ego.length, 4.6, 30) * 0.5;
   const [efx, efy] = forwardENU(heading);
   const bumperEnuX = ego.x + efx * egoHalfL;
   const bumperEnuY = ego.y + efy * egoHalfL;
-  const egoGroundZ = (ego.z != null) ? ego.z : roadHeightAt(store, bumperEnuX, bumperEnuY);
+  const egoGroundZ = finiteOrNull(ego.z)
+    ?? roadHeightAt(store, bumperEnuX, bumperEnuY);
   const sweepSurfaceZ = egoGroundZ + VEHICLE_GROUND_Y + SWEEP_ABOVE_ROAD_M;
   const [bx, by, bz] = worldToThree(bumperEnuX, bumperEnuY, sweepSurfaceZ);
 

@@ -18,6 +18,7 @@ import { roadHeightAt } from '../math/RoadHeight.js';
 import { VEHICLE_GROUND_Y } from './VehicleView.js';
 import {
   presentationOf, finiteOrNull, desaturateRgb,
+  boundedSample, MAX_SCAN_TRAJECTORY,
 } from './PerceptionState.js';
 
 const TRAJ_GROUND_OFFSET = 0.08;  // 光带相对车辆贴地高度(0.10m)抬高至 0.18m，稳居路面与全部标线(<=0.17m)之上
@@ -180,13 +181,10 @@ export function createTrajectoryView(scene) {
      * NaN/缺失坐标点跳过（不落原点）；速度缺失记 null（不编造 0，
      * 否则会被误读成制动/静止染色）；超量点等距抽样有界。 */
     const raw3d = [];
-    const stride = Math.max(1, Math.ceil(trajPath.length / 256));
-    for (let i = 0; i < trajPath.length; i += stride) {
-      // 抽样不丢末点（轨迹终点是规划意图的一部分）
-      if (stride > 1 && i + stride >= trajPath.length && i !== trajPath.length - 1) {
-        i = trajPath.length - 1;
-      }
-      const p = trajPath[i];
+    // 入口有界抽样（保留末点）再样条：无界轨迹不许拖垮样条构建。
+    const scanned = boundedSample(trajPath, 256);
+    for (let i = 0; i < scanned.length; i++) {
+      const p = scanned[i];
       if (!Array.isArray(p)) continue;
       const px = finiteOrNull(p[0]);
       const py = finiteOrNull(p[1]);
@@ -194,8 +192,10 @@ export function createTrajectoryView(scene) {
       const wpGroundZ = roadHeightAt(store, px, py, prevGroundZ);
       prevGroundZ = wpGroundZ;
       const [tx, ty, tz] = worldToThree(px, py, wpGroundZ + zOffset);
-      const v = finiteOrNull(p[2]);
-      if (i > 0) {
+      const vRaw = finiteOrNull(p[2]);
+      const v = vRaw === null ? null
+        : Math.max(-30, Math.min(80, vRaw)); // 速度域钳制
+      if (raw3d.length > 0) {
         const prev = raw3d[raw3d.length - 1];
         const dx = tx - prev.x, dz = tz - prev.z;
         if (Math.sqrt(dx * dx + dz * dz) > 25) break;
@@ -359,14 +359,23 @@ export function createTrajectoryView(scene) {
 
   function update(store) {
     const pres = presentationOf(store);
-    if (store && store.layerVisibility && store.layerVisibility.corridor === false) {
+    if (!store) { clear(); group.visible = false; return; }
+    if (store.layerVisibility && store.layerVisibility.corridor === false) {
       group.visible = false;
       return;
     }
     group.visible = true;
 
     const trajPath = store.trajectoryPath;
-    const ego = store.ego;
+    const egoRaw = store.ego;
+    const egoX = egoRaw ? finiteOrNull(egoRaw.x) : null;
+    const egoY = egoRaw ? finiteOrNull(egoRaw.y) : null;
+    // 只把清洗后的 ego 交给下游（math/Trajectory 假设坐标为真数）。
+    const ego = (egoX !== null && egoY !== null)
+      ? { ...egoRaw, x: egoX, y: egoY, z: finiteOrNull(egoRaw.z) ?? undefined,
+          heading: finiteOrNull(egoRaw.heading) ?? 0,
+          vx: finiteOrNull(egoRaw.vx) ?? 0, vy: finiteOrNull(egoRaw.vy) ?? 0 }
+      : null;
     const now = performance.now() / 1000;
 
     /* 低档仅跳过 2.2m 宽幅外层辉光（减少软件 WebGL 像素填充压力），保留主体光带 + 内亮核心 + 流动脉冲；
@@ -374,7 +383,7 @@ export function createTrajectoryView(scene) {
     const skipOuter = store.perfTier === 'low' || store.perfTier === 'ultra' || !pres.animate;
     const skipCoreAndFlow = store.perfTier === 'ultra';
 
-    if (!ego || finiteOrNull(ego.x) === null || finiteOrNull(ego.y) === null || !Array.isArray(trajPath) || trajPath.length < 2) {
+    if (!ego || !Array.isArray(trajPath) || trajPath.length < 2) {
       clear();
       _lastFrameT = now;
       return;
@@ -396,8 +405,16 @@ export function createTrajectoryView(scene) {
     /* 1. 构建当前挡位的前向裁剪平滑曲线点（严禁落后点穿过车身伸出车尾）。
      * 先过滤 null/NaN 点：math/Trajectory 假设点结构完好，异常点
      * 在视图入口拦截，不让一帧坏数据打崩整个渲染循环。 */
-    const cleanPath = trajPath.filter((pt) => Array.isArray(pt)
-      && finiteOrNull(pt[0]) !== null && finiteOrNull(pt[1]) !== null);
+    // 入口先有界抽样再过滤清洗，重建为纯数值点数组：null/''/true/
+    // 数字串坐标丢弃不落原点，下游只见清洗值。
+    const cleanPath = [];
+    for (const pt of boundedSample(trajPath, MAX_SCAN_TRAJECTORY)) {
+      if (!Array.isArray(pt)) continue;
+      const px = finiteOrNull(pt[0]);
+      const py = finiteOrNull(pt[1]);
+      if (px === null || py === null) continue;
+      cleanPath.push([px, py, finiteOrNull(pt[2])]);
+    }
     if (cleanPath.length < 2) { clear(); return; }
     const activeSeg = selectCurrentMotionSegment(cleanPath, ego);
     const activePath = clipTrajectoryFromAnchor(activeSeg, ego);

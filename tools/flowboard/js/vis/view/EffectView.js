@@ -25,7 +25,8 @@ import { roadHeightAt, roadPitchAt } from '../math/RoadHeight.js';
 import { SCENE } from '../theme/tokens.js';
 import {
   presentationOf, finiteOr, finiteOrNull, dimensionOr,
-  desaturateRgb, hexToRgb01,
+  desaturateRgb, hexToRgb01, boundedSample, hazardLightOn,
+  MAX_SCAN_ENTITIES,
 } from './PerceptionState.js';
 
 const BRAKE_THRESHOLD = 0.5;
@@ -36,7 +37,6 @@ const BRAKE_REAR_OFFSET_M = 2.35;  // 制动光晕相对自车中心后移距离
 const BRAKE_LIFT_M = 0.16;         // 制动地面光晕离地高度 (m)
 const HAZARD_HEIGHT_M = 1.62;
 const FLASH_INTERVAL_MS = 500;
-const LIGHT_HAZARD_MASK = 4;       // bit 2: LIGHT_HAZARD
 const WAKE_REAR_OFFSET_M = 2.15;
 const WAKE_TRACK_HALF_M = 0.78;
 const WAKE_LIFT_M = 0.16;          // 雨天双后轮水雾贴片离地高度 (m)
@@ -205,7 +205,9 @@ export function createEffectView(scene) {
 
   /** 紧急制动车尾贴地柔和红光晕（最后已知制动态，stale 时降级保留） */
   function _updateBrakeGlow(ego, store, pres) {
-    const brake = finiteOrNull(ego.brake);
+    const brakeRaw = finiteOrNull(ego.brake);
+    const brake = brakeRaw === null ? null
+      : Math.max(0, Math.min(2, brakeRaw)); // 制动域钳制，腐蚀大值不撑爆光晕
     if (brake === null || brake <= BRAKE_THRESHOLD) {
       brakeGlow.visible = false;
       return;
@@ -215,8 +217,9 @@ export function createEffectView(scene) {
     const [fx, fy] = forwardENU(heading);
     const rearEnuX = ego.x - fx * BRAKE_REAR_OFFSET_M;
     const rearEnuY = ego.y - fy * BRAKE_REAR_OFFSET_M;
-    const groundZ = finiteOrNull(ego.z) !== null ? ego.z
-      : roadHeightAt(store, rearEnuX, rearEnuY, ego.z);
+    const egoZ = finiteOrNull(ego.z);
+    const groundZ = egoZ !== null ? egoZ
+      : roadHeightAt(store, rearEnuX, rearEnuY, egoZ ?? undefined);
     const slopePitch = roadPitchAt(store, rearEnuX, rearEnuY, heading, groundZ);
     const [bx, by, bz] = worldToThree(rearEnuX, rearEnuY, groundZ + BRAKE_LIFT_M);
     brakeGlow.position.set(bx, by, bz);
@@ -230,8 +233,8 @@ export function createEffectView(scene) {
 
   /** 紧急双闪光效；非 live 冻结闪烁相位（稳态弱光，不假活） */
   function _updateHazardFlash(ego, store, now, pres) {
-    const lights = finiteOrNull(ego.lights);
-    const isHazard = lights !== null && !!((lights | 0) & LIGHT_HAZARD_MASK);
+    // 位掩码域校验：只认 [0,255] 整数，4.5/-4/260/'4' 不点亮双闪。
+    const isHazard = hazardLightOn(ego.lights);
     if (!isHazard) {
       hazardFlash.visible = false;
       return;
@@ -240,8 +243,9 @@ export function createEffectView(scene) {
     const flashOn = pres.animate
       ? Math.floor(finiteOr(now, 0) / FLASH_INTERVAL_MS) % 2 === 0
       : false;
-    const groundZ = finiteOrNull(ego.z) !== null ? ego.z
-      : roadHeightAt(store, ego.x, ego.y, ego.z);
+    const egoZ = finiteOrNull(ego.z);
+    const groundZ = egoZ !== null ? egoZ
+      : roadHeightAt(store, ego.x, ego.y, egoZ ?? undefined);
     const [tx, ty, tz] = worldToThree(ego.x, ego.y, groundZ + HAZARD_HEIGHT_M);
     hazardFlash.position.set(tx, ty, tz);
     const hs = flashOn ? 1.0 : 0.55;
@@ -263,25 +267,31 @@ export function createEffectView(scene) {
     const smoothPulse = pres.animate ? tri * tri * (3.0 - 2.0 * tri) : 0.35;
 
     const cands = [];
-    const entities = Array.isArray(store.entities) ? store.entities : [];
+    // 入口有界抽样再排序；坐标/速度只用清洗值，null/''/true/
+    // 数字串实体丢弃不落原点触发假切入警示。
+    const entities = boundedSample(store.entities, MAX_SCAN_ENTITIES);
     for (let i = 0; i < entities.length; i++) {
       const ent = entities[i];
       if (!ent || ent.type === 'ego' || ent.type === 'tl' || ent.parked) continue;
-      if (finiteOrNull(ent.x) === null || finiteOrNull(ent.y) === null) continue;
+      const entX = finiteOrNull(ent.x);
+      const entY = finiteOrNull(ent.y);
+      if (entX === null || entY === null) continue;
       const speed = finiteOrNull(ent.speed);
-      if (speed === null || speed < 0.5) continue;
-      const dist = distanceENU(ego.x, ego.y, ent.x, ent.y);
+      if (speed === null || speed < 0.5 || speed > 80) continue;
+      const dist = distanceENU(ego.x, ego.y, entX, entY);
       if (!Number.isFinite(dist) || dist > CUTIN_MAX_DIST_M) continue;
       const entHeading = finiteOr(ent.heading, 0);
       const [nfx, nfy] = forwardENU(entHeading);
-      const hasVelVec = finiteOrNull(ent.vx) !== null && finiteOrNull(ent.vy) !== null
-        && (Math.abs(ent.vx) > 1e-3 || Math.abs(ent.vy) > 1e-3);
-      const vx = hasVelVec ? ent.vx : nfx * speed;
-      const vy = hasVelVec ? ent.vy : nfy * speed;
+      const rawVx = finiteOrNull(ent.vx);
+      const rawVy = finiteOrNull(ent.vy);
+      const hasVelVec = rawVx !== null && rawVy !== null
+        && (Math.abs(rawVx) > 1e-3 || Math.abs(rawVy) > 1e-3);
+      const vx = hasVelVec ? rawVx : nfx * speed;
+      const vy = hasVelVec ? rawVy : nfy * speed;
       const [tvx, , tvz] = worldToThree(vx, vy, 0);
       const lateralVel = tvx * egoNormX + tvz * egoNormZ;
       if (!Number.isFinite(lateralVel) || Math.abs(lateralVel) < CUTIN_LATERAL_SPEED) continue;
-      cands.push({ ent, dist, entHeading, nfx, nfy, lateralVel,
+      cands.push({ ent, entX, entY, dist, entHeading, nfx, nfy, lateralVel,
         urgency: dist - Math.abs(lateralVel) * 4 });
     }
     cands.sort((a, b) => a.urgency - b.urgency);
@@ -290,7 +300,7 @@ export function createEffectView(scene) {
       const slot = cutinPool[i];
       const cand = cands[i];
       if (!cand) { slot.mesh.visible = false; slot.id = null; continue; }
-      const { ent, entHeading, nfx, nfy, lateralVel } = cand;
+      const { ent, entX, entY, entHeading, nfx, nfy, lateralVel } = cand;
       slot.id = ent.id ?? null;
       slot.mesh.visible = true;
       const [fwdX, , fwdZ] = worldToThree(nfx, nfy, 0);
@@ -299,10 +309,12 @@ export function createEffectView(scene) {
       const cutDirX = cutSignEgo * egoNormX;
       const cutDirZ = cutSignEgo * egoNormZ;
       const sideSign = (cutDirX * normX + cutDirZ * normZ) >= 0 ? 1 : -1;
-      const entGroundZ = finiteOrNull(ent.z) !== null ? ent.z
-        : roadHeightAt(store, ent.x, ent.y, ego.z);
-      const slopePitch = roadPitchAt(store, ent.x, ent.y, entHeading, entGroundZ);
-      const [cx, cy, cz] = worldToThree(ent.x, ent.y, entGroundZ + CUTIN_LIFT_M);
+      const entZ = finiteOrNull(ent.z);
+      const egoZ = finiteOrNull(ego.z);
+      const entGroundZ = entZ !== null ? entZ
+        : roadHeightAt(store, entX, entY, egoZ ?? undefined);
+      const slopePitch = roadPitchAt(store, entX, entY, entHeading, entGroundZ);
+      const [cx, cy, cz] = worldToThree(entX, entY, entGroundZ + CUTIN_LIFT_M);
       const halfW = dimensionOr(ent.width, 2.0, 10) * 0.5;
       const [px, , pz] = offsetAlongNormal(cx, cz, normX, normZ, sideSign * (halfW + 0.14));
       slot.mesh.position.set(px, cy, pz);
@@ -317,7 +329,7 @@ export function createEffectView(scene) {
   function _updateWeatherWake(ego, store, pres) {
     const weather = store.env && store.env.weather;
     const isRain = (weather === 'rain' || weather === 'storm');
-    const speed = Math.abs(finiteOr(ego.speed, 0));
+    const speed = Math.min(80, Math.abs(finiteOr(ego.speed, 0)));
 
     // 水雾是运动特效：非 live 直接隐藏，不给静止的最后已知画面加动感。
     if (!isRain || speed <= 2.0 || !pres.animate) {
@@ -330,7 +342,9 @@ export function createEffectView(scene) {
     const [fx, fy] = forwardENU(heading);
     const rearEnuX = ego.x - fx * WAKE_REAR_OFFSET_M;
     const rearEnuY = ego.y - fy * WAKE_REAR_OFFSET_M;
-    const groundZ = finiteOrNull(ego.z) !== null ? ego.z : roadHeightAt(store, rearEnuX, rearEnuY, ego.z);
+    const egoZ = finiteOrNull(ego.z);
+    const groundZ = egoZ !== null ? egoZ
+      : roadHeightAt(store, rearEnuX, rearEnuY, egoZ ?? undefined);
     const [rx, ry, rz] = worldToThree(rearEnuX, rearEnuY, groundZ + WAKE_LIFT_M);
 
     const [fwdX, , fwdZ] = worldToThree(fx, fy, 0);
