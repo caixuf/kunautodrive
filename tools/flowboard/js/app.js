@@ -13,6 +13,7 @@ import { computeDrivingStatus } from './vis/hud/DrivingStatus.js';
 import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
+import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature } from './topology.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
 try {
@@ -834,6 +835,7 @@ function _renderFreshness(result, opts) {
   if (prevState !== result.state) {
     updateDriveHud(true);
     updateHmi(true);
+    _refreshTopoStatusDots();
   }
   return result;
 }
@@ -963,518 +965,364 @@ function switchWorkspace(mode) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// D3 Topology Graph
+// D3 Topology Graph — F1-C1 确定性分层 chip 布局
+// 旧力导向大球在宽扁容器里必然糊团/裁半，已删除。布局/聚合/状态色
+// 纯逻辑在 topology.js（可 node 测试），这里只做渲染与交互。
 // ═══════════════════════════════════════════════════════════════
-var topoLinks = [], nodePositions = {};
-var _topoSim = null;
-var _topoZoom = null;          // 当前 d3.zoom 行为（resize 后重新 fit 用）
-var _topoZoomG = null;         // 被 zoom 变换的那个 <g>
-var _topoUserZoomed = false;    // 用户手动缩放/平移过就不再自动 fit
-var _topoAutoFit = false;       // 程序化 set transform 时的屏蔽标志
-var _topoResizeObs = null;      // 监听 #topo 容器尺寸变化
-var _topoFitTimer = null;       // 力导向收敛后精修 fit 的定时器
-var _topoBoundsForce = null;    // 椭圆边界力（容器 resize 后重设半径）
+var topoLinks = [];
+var _topoZoom = null;            // 当前 d3.zoom 行为
+var _topoUserZoomed = false;     // 用户手动缩放/平移过（重建时保留变换）
+var _topoTransform = null;       // 最近一次 zoom transform（重建保留）
+var _topoResizeObs = null;
+var _topoResizeTimer = null;
+var _topoLastSize = null;        // {w,h} 上次渲染尺寸，resize 防抖比对
+var _topoLastData = null;        // 最近一次 updateTopo 入参（resize 重布局）
+var _topoSelectedName = null;    // 选中节点名（重建保留）
+var _topoHoverName = null;       // hover/聚焦节点名（高亮优先于选中）
+var _topoDragOffsets = {};       // name -> {dx,dy} 用户拖拽微调（重置清零）
+var _TOPO_LEGEND_H = 20;         // 底部图例条预留高，节点区不被遮挡
 
-/* 让拓扑图不越出容器的椭圆软边界力（只拉回，不外推）。
- * 背景：charge/link/collide 各向同性，19 个节点自然团成 ~400×450 的圆形，
- * 而 #topo 容器是宽扁矩形。越界的节点按比例拉回后，图会被压成更贴合的
- * 椭圆（实测自然高度 448 → 373），后续 _fitTopoToContainer 的缩放比也更大。
- * 目标椭圆由容器尺寸与节点半径/标签余量算出，容器 resize 时重设。 */
-function _forceEllipseBounds(cx, cy, rx, ry, strength) {
-  var nodes = [];
-  function force(alpha) {
-    var k = strength * alpha;
-    for (var i = 0; i < nodes.length; i++) {
-      var d = nodes[i];
-      if (d.fx != null) continue;           // 用户拖住的节点不动
-      var dx = d.x - cx, dy = d.y - cy;
-      var nx = dx / rx, ny = dy / ry;
-      var r = Math.sqrt(nx * nx + ny * ny);
-      if (r > 1) {
-        var f = (r - 1) / r * k;
-        d.x -= dx * f;
-        d.y -= dy * f;
-      }
-    }
-  }
-  force.initialize = function(_) { nodes = _; };
-  force.radius = function(_rx, _ry) { rx = _rx; ry = _ry; return force; };
-  force.center = function(_cx, _cy) { cx = _cx; cy = _cy; return force; };
-  return force;
-}
-
-/* 图形四周留白：横向给节点半径 + 标签半宽，纵向给光晕与下方 30px 处的名字标签 */
-var _TOPO_PAD_X = 52, _TOPO_PAD_TOP = 34, _TOPO_PAD_BOTTOM = 46;
-function _topoBoundsRadii(cw, ch) {
-  return {
-    rx: Math.max(90, (cw - _TOPO_PAD_X * 2) / 2),
-    ry: Math.max(60, (ch - _TOPO_PAD_TOP - _TOPO_PAD_BOTTOM) / 2)
-  };
-}
-
-/* 把拓扑图 fit 进容器：以节点实际包围盒为准，等比缩放并居中。
- * 这是兜底（力导向未收敛 / 用户拖拽后仍越界时把图摆正），正常情况下
- * 椭圆边界力已让图恰好落在容器内，这里算出的 k 会接近 1。 */
-function _fitTopoToContainer(animate) {
-  if (!_topoZoom || !_topoZoomG) return;
-  var el = document.getElementById('topo');
-  if (!el) return;
-  var cw = el.clientWidth, ch = el.clientHeight;
-  if (cw <= 0 || ch <= 0) return;
-  var nodes = _topoSim ? _topoSim.nodes() : [];
-  if (!nodes.length) return;
-
-  var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  nodes.forEach(function(n) {
-    if (!isFinite(n.x) || !isFinite(n.y)) return;
-    minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
-    minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
+/* 新鲜度状态切换时只刷新状态点颜色（不全图重建）：
+ * stale/断连/demo/unknown 时状态点绝不绿，与 _alivePresentation 同口径。 */
+function _refreshTopoStatusDots() {
+  var st = _freshnessResult && _freshnessResult.state;
+  document.querySelectorAll('#topo .topo-status-dot').forEach(function(dot) {
+    dot.setAttribute('fill', statusColor(dot.getAttribute('data-alive') !== '0', st));
   });
-  if (!isFinite(minX) || !isFinite(maxX)) return;
-  var bw = Math.max(1, (maxX - minX) + _TOPO_PAD_X * 2);
-  var bh = Math.max(1, (maxY - minY) + _TOPO_PAD_TOP + _TOPO_PAD_BOTTOM);
-  var k = Math.min(cw / bw, ch / bh);
-  // 不放大：k>1 时图本来就能完整显示，放大反而糊
-  k = Math.min(k, 1);
-  var tx = cw / 2 - k * (minX + maxX) / 2;
-  var ty = ch / 2 - k * (minY + maxY) / 2;
-  var t = d3.zoomIdentity.translate(tx, ty).scale(k);
-
-  _topoAutoFit = true;
-  var svg = d3.select('#topo svg');
-  /* 字号补偿：fit 的缩放 k 会把 SVG 里的文字一起缩小（k=0.53 时 9px 标签
-   * 只剩 4.8px 不可读）。这里把 SVG 内的字号按 1/k 放大，使**渲染后**的
-   * 字高恒定 —— 节点名 9px、链路名 8px，与 k 无关。
-   * 标签 dy 保持 30（节点坐标系），它会随 k 缩放，正好让下边距预算
-   * （_TOPO_PAD_BOTTOM）在 k≥0.56 时够用。 */
-  if (k > 0.01) {
-    svg.selectAll('.topo-node-label').attr('font-size', (9 / k).toFixed(2) + 'px');
-    svg.selectAll('.link-label').attr('font-size', (8 / k).toFixed(2) + 'px');
-  }
-  if (animate) {
-    // d3 过渡被新过渡取代时触发 interrupt 而不是 end，只挂 end 会让
-    // _topoAutoFit 永久卡在 true（用户后续缩放都不再被识别）——两个都挂。
-    var _clear = function() { _topoAutoFit = false; };
-    svg.transition().duration(300).call(_topoZoom.transform, t)
-      .on('end', _clear).on('interrupt', _clear);
-  } else {
-    svg.call(_topoZoom.transform, t);
-    _topoAutoFit = false;
-  }
-  _topoUserZoomed = false;
 }
 
-/* 容器尺寸变化 → 重新 fit。ResizeObserver 比 window.resize 准：
- * 切工作区（观察/分析/运维/性能）时 #topo 会被 display:none→block，
- * 宽度从 0 变回实际值，window.resize 根本不会触发。 */
 function _initTopoResizeObserver() {
-  if (typeof ResizeObserver === 'undefined') return;
   var el = document.getElementById('topo');
-  if (!el) return;
+  if (!el || typeof ResizeObserver === 'undefined') return;
   if (_topoResizeObs) { _topoResizeObs.disconnect(); _topoResizeObs = null; }
-  var _t = null;
   _topoResizeObs = new ResizeObserver(function() {
-    clearTimeout(_t);
-    _t = setTimeout(function() {
-      if (_topoUserZoomed) return;  // 尊重用户手动视图
-      // 容器形状变了 → 椭圆边界跟着改（只改目标，不 restart）
-      if (_topoSim && _topoBoundsForce && _topoBoundsForce.radius) {
-        var cw = el.clientWidth, ch = el.clientHeight;
-        if (cw > 0 && ch > 0) {
-          var r = _topoBoundsRadii(cw, ch);
-          _topoBoundsForce.radius(r.rx, r.ry);
-          _topoBoundsForce.center(cw / 2, ch / 2);
-        }
-      }
-      /* 这里刻意**不** restart 仿真：restart 会让节点在 fit 之后继续漂移，
-       * 实测 resize 后 1.6s 内出现 6~29px 越界（旧坐标 + 新变换不匹配）。
-       * 节点位置本来就还在，直接按新容器 fit 即可，结果立即可见且稳定。 */
-      _fitTopoToContainer(true);
+    clearTimeout(_topoResizeTimer);
+    _topoResizeTimer = setTimeout(function() {
+      var w = el.clientWidth, h = el.clientHeight;
+      if (!w || !h || !_topoLastData) return;
+      if (_topoLastSize && Math.abs(w - _topoLastSize.w) < 3 && Math.abs(h - _topoLastSize.h) < 3) return;
+      // 容器尺寸变了：按新尺寸确定性重布局（保留选中与用户 zoom）
+      updateTopo(_topoLastData);
     }, 120);
   });
   _topoResizeObs.observe(el);
 }
 
 function initTopo() {
-  // D3 topology is fully rebuilt on each data change by updateTopo().
-  // initTopo just ensures the container is ready.
   var el = document.getElementById('topo');
   if (!el) return;
-  // The SVG is created inside updateTopo() when data arrives.
-  // Show the placeholder message until then.
   var msg = document.getElementById('msg');
   if (msg) msg.style.display = 'block';
-  // 容器尺寸变化（切工作区 / 拖窗口 / 分屏）时重新把图摆正
   _initTopoResizeObserver();
 }
 
+function _topoResetView() {
+  _topoDragOffsets = {};
+  _topoUserZoomed = false;
+  _topoTransform = null;
+  if (_topoLastData) updateTopo(_topoLastData);
+}
+
 function updateTopo(data) {
-  if (_topoSim) { _topoSim.stop(); _topoSim = null; }
-
-  var prevPos = nodePositions;
-  nodePositions = {};
-
-  /* 初始坐标必须跟着容器尺寸走。
-   * 旧实现硬编码 100..700 / 80..300 的绝对随机种子，而容器宽度随视口从
-   * 686px 到 2222px 变化——在 1920/2560 宽下种子只占容器左侧 1/3，
-   * 力导向虽然会把图拉开，但 `.forceX(cx).strength(0.03)` 太弱拉不回中心，
-   * 实测 1920 宽时图中心比容器中心偏左 312px、2560 宽偏左 632px。
-   * 现改为按容器宽高的比例撒种，初次布局天然居中。 */
-  var _seedW = Math.max(320, (document.getElementById('topo') || {}).clientWidth || 800);
-  var _seedH = Math.max(200, (document.getElementById('topo') || {}).clientHeight || 400);
-  var ns = (data.nodes||[]).map(function(n, i) {
-    var nm = n.name || ('_'+i);
-    var prev = prevPos[nm];
-    var x = prev ? prev.x : _seedW * (0.28 + Math.random()*0.44);
-    var y = prev ? prev.y : _seedH * (0.22 + Math.random()*0.56);
-    nodePositions[nm] = {x:x, y:y};
-    return {
-      name: n.name, id: i, x: x, y: y, alive: n.alive, caps: n.caps,
-      pid: n.pid, description: n.description, plugin: n.plugin,
-      topics: n.topics || []
-    };
-  });
-
   var el = document.getElementById('topo');
+  if (!el) return;
   var msg = document.getElementById('msg');
-  if (!ns.length) { if (msg) { msg.textContent = '等待拓扑数据…'; msg.style.display = 'block'; } return; }
-  if (msg) msg.style.display = 'none';
+  var nodes = (data && data.nodes) || [];
+  _topoLastData = data;
 
+  if (!nodes.length) {
+    // 空数据占位保留；清掉旧图，避免残影冒充当前拓扑
+    el.querySelectorAll('svg,.topo-legend,.topo-tooltip').forEach(function(n) { n.remove(); });
+    if (msg) { msg.textContent = '等待拓扑数据…'; msg.style.display = 'block'; }
+    _topoSelectedName = null; selectedNode = null;
+    return;
+  }
   if (typeof d3 === 'undefined') {
     el.innerHTML = '<div style="padding:20px;color:#f85149">D3.js 未加载</div>';
     return;
   }
+  if (msg) msg.style.display = 'none';
 
-  selectedNode = null;
+  var cw = el.clientWidth || 800;
+  var ch = el.clientHeight || 220;
+  _topoLastSize = { w: cw, h: ch };
+  var layoutH = Math.max(60, ch - _TOPO_LEGEND_H);
 
-  // Build links from shared topics
-  var links = [], topicToPub = {}, topicToSub = {};
-  ns.forEach(function(n, i) {
-    (n.topics||[]).forEach(function(t) {
-      var topic = t.topic || t.name;
-      if (!topic) return;
-      var role = endpointRoleFromCaps(t);
-      if (role === 'pub' || role === 'pubsub') (topicToPub[topic]||(topicToPub[topic]=[])).push(i);
-      if (role === 'sub' || role === 'pubsub') (topicToSub[topic]||(topicToSub[topic]=[])).push(i);
-    });
+  var links = aggregateLinks(nodes);
+  topoLinks = links;
+  var layout = layoutTopology(nodes, links, cw, layoutH);
+  var byName = {};
+  nodes.forEach(function(n) { byName[n.name] = n; });
+  var itemByName = {};
+  layout.items.forEach(function(it) { itemByName[it.name] = it; });
+  // 选中节点已消失则清选中；仍在则重建保留高亮
+  if (_topoSelectedName && !byName[_topoSelectedName]) _topoSelectedName = null;
+  selectedNode = _topoSelectedName ? byName[_topoSelectedName] : null;
+  _topoHoverName = null;
+
+  // metrics.topics 真实频率索引（边 tooltip 用，有才显示、无不编造）
+  var topicFreq = {};
+  (((data.metrics || {}).topics) || []).forEach(function(t) {
+    if (t && t.topic && typeof t.freq === 'number') topicFreq[t.topic] = t.freq;
   });
-  Object.keys(topicToPub).forEach(function(topic) {
-    (topicToPub[topic]||[]).forEach(function(p) {
-      (topicToSub[topic]||[]).forEach(function(s) {
-        if (p !== s) links.push({source:p, target:s, topic:topic});
-      });
-    });
-  });
-  // Fallback if no links: infer from topic sharing
-  if (!links.length) {
-    for (var i=0; i<ns.length; i++) {
-      for (var j=i+1; j<ns.length; j++) {
-        var shared = (ns[i].topics||[]).filter(function(ti) {
-          return (ns[j].topics||[]).some(function(tj) {
-            return (tj.topic||tj.name) === (ti.topic||ti.name);
-          });
-        });
-        shared.forEach(function(t) {
-          links.push({source:i, target:j, topic:t.topic||t.name});
-        });
-      }
-    }
+
+  function posOf(it) {
+    var o = _topoDragOffsets[it.name] || { dx: 0, dy: 0 };
+    return { x: it.x + o.dx, y: it.y + o.dy, w: it.w, h: it.h,
+             cx: it.cx + o.dx, cy: it.cy + o.dy };
   }
 
-  // Anchor orphan nodes
-  var nodeDeg = new Array(ns.length).fill(0);
-  links.forEach(function(l) {
-    var s = l.source.id != null ? l.source.id : l.source;
-    var t = l.target.id != null ? l.target.id : l.target;
-    nodeDeg[s]++; nodeDeg[t]++;
-  });
-  var hub = 0, hd = 0;
-  nodeDeg.forEach(function(d, i) { if (d > hd) { hd = d; hub = i; } });
-  ns.forEach(function(n, i) {
-    if (nodeDeg[i] === 0 && ns.length > 1) links.push({source:i, target:hub, topic:'__orphan__', _total:1, _idx:0, _orphan:true});
-  });
-
-  topoLinks = links;
-
-  // Rebuild SVG
-  el.innerHTML = '';
-  // 用容器实际尺寸作为 force 中心——硬编码 (400,200) 只覆盖半宽，右侧空白
-  var cw = el.clientWidth  || 800;
-  var ch = el.clientHeight || 420;
-  var cx = cw / 2, cy = ch / 2;
-  var svg = d3.select('#topo').append('svg').attr('width','100%').attr('height','100%');
-  var g = svg.append('g');
+  // ── 重建 DOM（textContent 构建，不拼后端字符串进 innerHTML）──
+  el.querySelectorAll('svg,.topo-legend,.topo-tooltip').forEach(function(n) { n.remove(); });
+  var svg = d3.select(el).append('svg')
+    .attr('width', '100%').attr('height', '100%')
+    .attr('role', 'group').attr('aria-label', '节点拓扑图');
   var defs = svg.append('defs');
+  [['topo-arrow', '#5b7fa6'], ['topo-arrow-hl', '#79b8ff']].forEach(function(pair) {
+    defs.append('marker').attr('id', pair[0])
+      .attr('viewBox', '0 0 10 10').attr('refX', 9).attr('refY', 5)
+      .attr('markerWidth', 5).attr('markerHeight', 5).attr('orient', 'auto-start-reverse')
+      .append('path').attr('d', 'M0,0 L10,5 L0,10 z').attr('fill', pair[1]);
+  });
+  var g = svg.append('g');
 
-  // 背景径向光晕（SVG 内叠加，增强层次）
-  var bgGrad = defs.append('radialGradient').attr('id','topo-bg').attr('cx','50%').attr('cy','35%').attr('r','75%');
-  bgGrad.append('stop').attr('offset','0%').attr('stop-color','#1f6feb').attr('stop-opacity',0.12);
-  bgGrad.append('stop').attr('offset','100%').attr('stop-color','#1f6feb').attr('stop-opacity',0);
-  // 背景 rect 必须 pointer-events:none——它铺满全图且排在 <g>(节点/链路)之后，
-  // 若默认接收指针事件会盖住下方节点，导致点击/拖拽/缩放全部失效。
-  svg.append('rect').attr('width','100%').attr('height','100%').attr('fill','url(#topo-bg)')
-    .attr('pointer-events','none');
-
-  // 网格底纹（与 #topo::before CSS 叠加，SVG 层负责缩放跟随）
-  defs.append('pattern').attr('id','topo-grid').attr('width',36).attr('height',36)
-    .attr('patternUnits','userSpaceOnUse')
-    .append('path').attr('d','M 36 0 L 0 0 0 36').attr('fill','none')
-    .attr('stroke','rgba(88,166,255,0.05)').attr('stroke-width',1);
-  svg.append('rect').attr('width','100%').attr('height','100%').attr('fill','url(#topo-grid)')
-    .attr('pointer-events','none');
-
-  // Arrow markers
-  var ARROW_COLORS = ['#58a6ff','#3fb950','#d29922','#bc8cff','#f85149','#8b949e'];
-  ARROW_COLORS.forEach(function(color, i) {
-    defs.append('marker')
-      .attr('id','arrow-'+i)
-      .attr('viewBox','0 0 14 14')
-      .attr('refX',28).attr('refY',7)
-      .attr('markerWidth',7).attr('markerHeight',7)
-      .attr('orient','auto')
-      .append('path').attr('d','M 0 0 L 14 7 L 0 14 L 3 7 Z')
-      .attr('fill',color).attr('opacity',0.85);
+  // 列分隔线 + 层标题（阶段名 + 节点数）
+  var headG = g.append('g').attr('class', 'topo-headers');
+  layout.columns.forEach(function(col, i) {
+    if (i > 0) {
+      headG.append('line').attr('class', 'topo-col-sep')
+        .attr('x1', col.x - 5).attr('x2', col.x - 5)
+        .attr('y1', 4).attr('y2', layoutH - 4);
+    }
+    var t = headG.append('text').attr('class', 'topo-stage-label')
+      .attr('x', col.x + col.w / 2).attr('y', 14).attr('text-anchor', 'middle')
+      .attr('fill', col.color);
+    t.append('tspan').text(col.label);
+    t.append('tspan').attr('class', 'topo-stage-count').text(' ·' + col.count);
   });
 
-  // 节点填充/光晕径向渐变（按 caps 色，玻璃球质感）
-  var COLOR_KEYS = [1,2,4,8,0];
-  COLOR_KEYS.forEach(function(k) {
-    var c = COLORS[k];
-    var ng = defs.append('radialGradient').attr('id','node-grad-'+k)
-      .attr('cx','35%').attr('cy','30%').attr('r','85%');
-    ng.append('stop').attr('offset','0%').attr('stop-color','#ffffff').attr('stop-opacity',0.9);
-    ng.append('stop').attr('offset','38%').attr('stop-color',c);
-    ng.append('stop').attr('offset','100%').attr('stop-color',c).attr('stop-opacity',0.7);
-    var hg = defs.append('radialGradient').attr('id','node-halo-'+k)
-      .attr('cx','50%').attr('cy','50%').attr('r','50%');
-    hg.append('stop').attr('offset','0%').attr('stop-color',c).attr('stop-opacity',0.5);
-    hg.append('stop').attr('offset','100%').attr('stop-color',c).attr('stop-opacity',0);
-  });
-  var dg = defs.append('radialGradient').attr('id','node-grad-dead').attr('cx','35%').attr('cy','30%').attr('r','85%');
-  dg.append('stop').attr('offset','0%').attr('stop-color','#8b949e').attr('stop-opacity',0.55);
-  dg.append('stop').attr('offset','100%').attr('stop-color','#484f58');
-  var dh = defs.append('radialGradient').attr('id','node-halo-dead').attr('cx','50%').attr('cy','50%').attr('r','50%');
-  dh.append('stop').attr('offset','0%').attr('stop-color','#484f58').attr('stop-opacity',0.4);
-  dh.append('stop').attr('offset','100%').attr('stop-color','#484f58').attr('stop-opacity',0);
+  // 聚合边：默认细线低透明、无标签；宽透明命中层供 hover
+  var edgeG = g.append('g').attr('class', 'topo-edges');
+  var edgeSel = edgeG.selectAll('path.topo-edge').data(links).join('path')
+    .attr('class', 'topo-edge')
+    .attr('stroke-width', function(d) { return Math.min(2.5, 1 + (d.count - 1) * 0.4); })
+    .attr('marker-end', 'url(#topo-arrow)');
+  var edgeHitSel = edgeG.selectAll('path.topo-edge-hit').data(links).join('path')
+    .attr('class', 'topo-edge-hit');
 
-  function colorKeyOf(d) { return (d.caps||0)&8 ? 8 : (d.caps||0)&4 ? 4 : (d.caps||0)&2 ? 2 : 1; }
-  // 节点半径按度（hub 更大）
-  var nodeR = ns.map(function(n, i) {
-    var deg = nodeDeg[i] || 0;
-    return Math.max(13, Math.min(27, 15 + deg * 1.3));
-  });
+  function drawEdges() {
+    var pathOf = function(d) {
+      return edgePath(posOf(itemByName[d.source]), posOf(itemByName[d.target])).d;
+    };
+    edgeSel.attr('d', pathOf);
+    edgeHitSel.attr('d', pathOf);
+  }
+  drawEdges();
 
-  // Multi-link arc parameters
-  var pairKey = function(a,b) { return Math.min(a,b)+'--'+Math.max(a,b); };
-  var pairCount = {}, pairIdx = {};
-  links.forEach(function(l) {
-    var k = pairKey(l.source.id!=null ? l.source.id : l.source, l.target.id!=null ? l.target.id : l.target);
-    pairCount[k] = (pairCount[k]||0) + 1;
-  });
-  links.forEach(function(l) {
-    var k = pairKey(l.source.id!=null ? l.source.id : l.source, l.target.id!=null ? l.target.id : l.target);
-    l._total = pairCount[k];
-    l._idx = pairIdx[k] || 0;
-    pairIdx[k] = l._idx + 1;
-  });
-
-  svg.call(_topoZoom = d3.zoom().scaleExtent([0.15,4]).on('zoom', function(e) {
-    // 用户手动平移/缩放后不再自动 fit，避免抢操作（程序化 set 时用 _topoAutoFit 屏蔽）
-    if (!_topoAutoFit) _topoUserZoomed = true;
-    g.attr('transform', e.transform);
-  }));
-  _topoZoomG = g;
-
-  // Links
-  // 关键链路（cmd/plan/traj）叠加发光的"电光"底层 + 流动虚线层，突出数据流动
-  var linkG = g.append('g').selectAll('path').data(links).join('path')
+  // 节点 chip
+  var freshState = _freshnessResult && _freshnessResult.state;
+  var chipG = g.append('g').attr('class', 'topo-chips');
+  var chipSel = chipG.selectAll('g.topo-chip').data(layout.items).join('g')
     .attr('class', function(d) {
-      return d._orphan ? 'link' :
-        ('link' + (/(cmd|plan|traj)/.test(d.topic) ? ' link-heat link-flow' : ''));
+      var n = byName[d.name];
+      return 'topo-chip' + (n.alive === false ? ' is-offline' : '') +
+        (d.name === _topoSelectedName ? ' is-selected' : '');
     })
-    .attr('stroke', function(d,i) { return d._orphan ? 'transparent' : ARROW_COLORS[i%ARROW_COLORS.length]; })
-    .attr('stroke-width', function(d) { return d._orphan ? 0 : (/(cmd|plan|traj)/.test(d.topic) ? 2.6 : 1.5); })
-    .attr('fill','none')
-    .attr('stroke-dasharray', function(d) { return d._orphan ? null : (/(cmd|plan|traj)/.test(d.topic) ? '8,6' : null); })
-    .attr('marker-end', function(d,i) { return d._orphan ? null : 'url(#arrow-'+(i%ARROW_COLORS.length)+')'; });
+    .attr('data-name', function(d) { return d.name; })
+    .attr('tabindex', 0).attr('role', 'button')
+    .attr('aria-label', function(d) { return d.fullName; })
+    .attr('transform', function(d) {
+      var p = posOf(d); return 'translate(' + p.x + ',' + p.y + ')';
+    });
+  chipSel.append('rect').attr('class', 'topo-chip-bg')
+    .attr('width', function(d) { return d.w; }).attr('height', function(d) { return d.h; })
+    .attr('rx', 7).attr('ry', 7);
+  chipSel.append('rect').attr('class', 'topo-chip-bar')
+    .attr('x', 0).attr('y', 4).attr('width', 3)
+    .attr('height', function(d) { return Math.max(6, d.h - 8); }).attr('rx', 1.5)
+    .attr('fill', function(d) { return d.color; });
+  chipSel.append('circle').attr('class', 'topo-status-dot')
+    .attr('cx', 13).attr('cy', function(d) { return d.h / 2; }).attr('r', 3.5)
+    .attr('data-alive', function(d) { return byName[d.name].alive === false ? '0' : '1'; })
+    .attr('fill', function(d) { return statusColor(byName[d.name].alive, freshState); });
+  chipSel.append('text').attr('class', 'topo-chip-name')
+    .attr('x', 22).attr('y', function(d) { return d.h / 2; })
+    .attr('dy', '0.35em').attr('font-size', layout.fontSize + 'px')
+    .text(function(d) { return d.label; });
+  chipSel.filter(function(d) { return d.showCount; })
+    .append('text').attr('class', 'topo-chip-count')
+    .attr('x', function(d) { return d.w - 8; })
+    .attr('y', function(d) { return d.h / 2; }).attr('dy', '0.35em')
+    .attr('text-anchor', 'end')
+    .text(function(d) { return d.topicCount; });
 
-  var linkL = g.append('g').selectAll('text').data(links).join('text')
-    .attr('class','link-label')
-    .attr('font-size','8px').attr('fill','#8b949e').attr('text-anchor','middle')
-    .text(function(d) { return d._orphan ? '' : d.topic.split('/').pop(); });
+  // ── tooltip（textContent 构建）──
+  var tooltip = document.createElement('div');
+  tooltip.className = 'topo-tooltip';
+  tooltip.style.display = 'none';
+  el.appendChild(tooltip);
+  function showTooltip(lines, clientX, clientY) {
+    tooltip.textContent = '';
+    lines.forEach(function(line, i) {
+      var div = document.createElement('div');
+      div.className = i === 0 ? 'topo-tt-title' : 'topo-tt-line';
+      div.textContent = line;
+      tooltip.appendChild(div);
+    });
+    tooltip.style.display = 'block';
+    var r = el.getBoundingClientRect();
+    var x = clientX - r.left + 14, y = clientY - r.top + 12;
+    x = Math.min(x, Math.max(4, cw - tooltip.offsetWidth - 6));
+    y = Math.min(y, Math.max(4, ch - tooltip.offsetHeight - 6));
+    tooltip.style.left = Math.max(4, x) + 'px';
+    tooltip.style.top = Math.max(4, y) + 'px';
+  }
+  function hideTooltip() { tooltip.style.display = 'none'; }
 
-  // 流动粒子：沿 cmd/plan/traj 关键链路穿梭的亮点，让"数据流动"可见
-  var particleLinks = links.filter(function(d){ return !d._orphan && /(cmd|plan|traj)/.test(d.topic); });
-  var particleG = g.append('g').selectAll('circle').data(particleLinks).join('circle')
-    .attr('class','node-sheen')
-    .attr('pointer-events','none')
-    .attr('r', 2.6)
-    .attr('fill', function(d,i){ return ARROW_COLORS[i%ARROW_COLORS.length]; })
-    .attr('opacity', 0.95);
-
-  // Nodes
-  var nodeG = g.append('g').selectAll('g').data(ns).join('g')
-    .call(d3.drag()
-      .on('start', function(e,d) {
-        if (!e.sourceEvent.ctrlKey) { _topoSim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; }
-      })
-      .on('drag', function(e,d) { d.fx = e.x; d.fy = e.y; })
-      .on('end', function(e,d) { if (!e.sourceEvent.ctrlKey) { d.fx = null; d.fy = null; } })
-    );
-
-  // 节点三层结构：外层光晕(halo) + 中间脉冲(pulse) + 内层玻璃球核心(core)
-  // 复用上方按 caps 色生成的径向渐变，真正把 CSS 里的炫酷类接上
-  nodeG.append('circle')
-    .attr('class', 'node-halo')
-    .attr('pointer-events','none')
-    .attr('r', function(d,i) { return nodeR[i] * 1.9; })
-    .attr('fill', function(d) {
-      return d.alive === false ? 'url(#node-halo-dead)' : 'url(#node-halo-'+colorKeyOf(d)+')';
-    })
-    .attr('opacity', function(d) { return d.alive === false ? 0 : 0.45; });
-
-  nodeG.append('circle')
-    .attr('class', 'node-pulse')
-    .attr('pointer-events','none')
-    .attr('r', function(d,i) { return nodeR[i] * 1.35; })
-    .attr('fill', function(d) {
-      return d.alive === false ? 'url(#node-halo-dead)' : 'url(#node-halo-'+colorKeyOf(d)+')';
-    })
-    .attr('opacity', function(d) { return d.alive === false ? 0.1 : 0.5; });
-
-  nodeG.append('circle')
-    .attr('class', 'node-core')
-    .attr('r', function(d,i) { return nodeR[i]; })
-    .attr('fill', function(d) {
-      return d.alive === false ? 'url(#node-grad-dead)' : 'url(#node-grad-'+colorKeyOf(d)+')';
-    })
-    .attr('stroke','#21262d').attr('stroke-width',2)
-    .style('cursor','pointer')
-    .on('click', function(e,d) {
-      e.stopPropagation();
-      if (selectedNode === d) {
-        selectedNode = null;
-        nodeG.selectAll('.node-core').classed('node-selected', false);
-      } else {
-        selectedNode = d;
-        nodeG.selectAll('.node-core').classed('node-selected', false);
-        d3.select(this).classed('node-selected', true);
-        showNodeDetail(d.name);
-      }
-      applyHighlight(nodeG, linkG, linkL);
-    })
-    .append('title')
-    .text(function(d) { return d.name+' (PID '+(d.pid||'—')+')\n'+(d.description||'')+'\n'+(d.plugin||''); });
-
-  nodeG.append('text')
-    .attr('class','topo-node-label')   // _fitTopoToContainer 按 1/k 补偿字号用
-    .text(function(d) { return d.name; })
-    .attr('text-anchor','middle').attr('dy',30)
-    .attr('fill','#c9d1d9').attr('font-size','9px');
-
-  svg.on('click', function() {
-    selectedNode = null;
-    nodeG.selectAll('circle').classed('node-selected', false);
-    applyHighlight(nodeG, linkG, linkL);
-    closeDetail();
-  });
-
-  function applyHighlight(ng, lg, ll) {
-    if (!selectedNode) {
-      ng.selectAll('.node-core').attr('opacity',1);
-      lg.attr('opacity',1);
-      ll.attr('opacity',1);
+  // ── 高亮：hover/聚焦优先，其次选中；其余变淡 ──
+  function applyHighlight() {
+    var focus = _topoHoverName || _topoSelectedName;
+    if (!focus) {
+      chipSel.classed('is-dim', false);
+      edgeSel.classed('is-dim', false).classed('is-hl', false)
+        .attr('marker-end', 'url(#topo-arrow)');
       return;
     }
-    var selId = selectedNode.id, connIds = new Set(), connEdges = new Set();
-    links.forEach(function(l,i) {
-      var s = l.source.id != null ? l.source.id : l.source;
-      var t = l.target.id != null ? l.target.id : l.target;
-      if (s === selId) { connIds.add(t); connEdges.add(i); }
-      if (t === selId) { connIds.add(s); connEdges.add(i); }
+    var neighbors = {};
+    neighbors[focus] = true;
+    links.forEach(function(l) {
+      if (l.source === focus) neighbors[l.target] = true;
+      if (l.target === focus) neighbors[l.source] = true;
     });
-    ng.selectAll('.node-core').attr('opacity', function(d) { return connIds.has(d.id)||d===selectedNode ? 1 : 0.25; });
-    lg.attr('opacity', function(d,i) { return connEdges.has(i) ? 1 : 0.12; });
-    ll.attr('opacity', function(d,i) { return connEdges.has(i) ? 1 : 0.12; });
+    chipSel.classed('is-dim', function(d) { return !neighbors[d.name]; });
+    edgeSel.each(function(d) {
+      var hl = d.source === focus || d.target === focus;
+      d3.select(this).classed('is-hl', hl).classed('is-dim', !hl)
+        .attr('marker-end', hl ? 'url(#topo-arrow-hl)' : 'url(#topo-arrow)');
+    });
+  }
+  applyHighlight();
+
+  function selectNode(name) {
+    if (_topoSelectedName === name) {
+      _topoSelectedName = null; selectedNode = null;
+      chipSel.classed('is-selected', false);
+    } else {
+      _topoSelectedName = name; selectedNode = byName[name];
+      chipSel.classed('is-selected', function(d) { return d.name === name; });
+      showNodeDetail(name);
+    }
+    applyHighlight();
   }
 
-  // Force simulation
-  var _r0 = _topoBoundsRadii(cw, ch);
-  _topoBoundsForce = _forceEllipseBounds(cx, cy, _r0.rx, _r0.ry, 0.6);
-  _topoSim = d3.forceSimulation(ns)
-    .force('link', d3.forceLink(links).distance(160))
-    .force('charge', d3.forceManyBody().strength(-200))
-    .force('center', d3.forceCenter(cx, cy).strength(0.15))
-    .force('x', d3.forceX(cx).strength(0.03))
-    .force('y', d3.forceY(cy).strength(0.03))
-    .force('collision', d3.forceCollide(50))
-    // 椭圆边界必须最后加：d3 按注册顺序施加力，边界力放在排斥力之后才能压住外扩
-    .force('bounds', _topoBoundsForce)
-    .on('tick', function() {
-      linkG.attr('d', function(d) {
-        var sx = d.source.x, sy = d.source.y, tx = d.target.x, ty = d.target.y;
-        var dx = tx - sx, dy = ty - sy, dist = Math.sqrt(dx*dx+dy*dy) || 1;
-        var px = -dy/dist, py = dx/dist;
-        var total = d._total || 1, idx = d._idx || 0;
-        var arcOff = (idx - (total-1)/2) * 28;
-        var cx = (sx+tx)/2 + px*arcOff, cy = (sy+ty)/2 + py*arcOff;
-        return 'M'+sx+','+sy+' Q'+cx+','+cy+' '+tx+','+ty;
+  // ── chip 交互：hover tooltip+高亮、点击选中、键盘、拖拽微调 ──
+  var dragMoved = false;
+  chipSel
+    .on('mouseenter', function(e, d) {
+      _topoHoverName = d.name; applyHighlight();
+      var n = byName[d.name];
+      var pub = 0, sub = 0;
+      (n.topics || []).forEach(function(t) {
+        var r = endpointRoleFromCaps(t);
+        if (r === 'pub' || r === 'pubsub') pub++;
+        if (r === 'sub' || r === 'pubsub') sub++;
       });
-      linkL.attr('x', function(d) {
-        var sx = d.source.x, sy = d.source.y, tx = d.target.x, ty = d.target.y;
-        var dx = tx - sx, dy = ty - sy, dist = Math.sqrt(dx*dx+dy*dy) || 1;
-        var px = -dy/dist;
-        var total = d._total || 1, idx = d._idx || 0;
-        var arcOff = (idx - (total-1)/2) * 28;
-        var cx = (sx+tx)/2 + px*arcOff;
-        return 0.25*sx + 0.5*cx + 0.25*tx;
-      }).attr('y', function(d) {
-        var sx = d.source.x, sy = d.source.y, tx = d.target.x, ty = d.target.y;
-        var dy = ty - sy, dist = Math.sqrt((tx-sx)*(tx-sx)+dy*dy) || 1;
-        var py = dy/dist;
-        var total = d._total || 1, idx = d._idx || 0;
-        var arcOff = (idx - (total-1)/2) * 28;
-        var cy = (sy+ty)/2 + py*arcOff;
-        return 0.25*sy + 0.5*cy + 0.25*ty - 4;
-      });
-      nodeG.attr('transform', function(d) { return 'translate('+d.x+','+d.y+')'; });
-
-      // 流动粒子沿二次贝塞尔(与链路同公式)匀速穿梭
-      var pt = (Date.now() % 1600) / 1600;
-      particleG.attr('cx', function(d) {
-        var sx=d.source.x, sy=d.source.y, tx=d.target.x, ty=d.target.y;
-        var dx=tx-sx, dy=ty-sy, dist=Math.sqrt(dx*dx+dy*dy)||1;
-        var px=-dy/dist, py=dx/dist;
-        var total=d._total||1, idx=d._idx||0, arcOff=(idx-(total-1)/2)*28;
-        var ccx=(sx+tx)/2+px*arcOff, ccy=(sy+ty)/2+py*arcOff;
-        var u=1-pt;
-        return u*u*sx + 2*u*pt*ccx + pt*pt*tx;
-      }).attr('cy', function(d) {
-        var sx=d.source.x, sy=d.source.y, tx=d.target.x, ty=d.target.y;
-        var dx=tx-sx, dy=ty-sy, dist=Math.sqrt(dx*dx+dy*dy)||1;
-        var px=-dy/dist, py=dx/dist;
-        var total=d._total||1, idx=d._idx||0, arcOff=(idx-(total-1)/2)*28;
-        var ccx=(sx+tx)/2+px*arcOff, ccy=(sy+ty)/2+py*arcOff;
-        var u=1-pt;
-        return u*u*sy + 2*u*pt*ccy + pt*pt*ty;
-      });
+      var ap = _alivePresentation(n);
+      var lines = [d.fullName + '（' + stageMeta(d.stage).label + '）'];
+      if (n.description) lines.push(n.description);
+      lines.push(ap.label + ' · PID ' + (n.pid || '—') +
+        (n.version ? ' · v' + n.version : ''));
+      lines.push('发布 ' + pub + ' · 订阅 ' + sub + ' · 话题 ' + (n.topics || []).length +
+        ' · 链路 ' + d.degree);
+      showTooltip(lines, e.clientX, e.clientY);
     })
-    /* 仿真收敛（alpha 衰减到 alphaMin）后再 fit 一次：700ms 那次只是首帧
-     * 摆正，节点在随后的冷却过程中还会移动（实测收敛后顶部又溢出 19px）。 */
-    .on('end', function() {
-      if (_topoUserZoomed) return;
-      _fitTopoToContainer(true);
-    });
+    .on('mousemove', function(e, d) {
+      // 跟随鼠标但不重建内容
+      var r = el.getBoundingClientRect();
+      var x = Math.min(e.clientX - r.left + 14, Math.max(4, cw - tooltip.offsetWidth - 6));
+      var y = Math.min(e.clientY - r.top + 12, Math.max(4, ch - tooltip.offsetHeight - 6));
+      tooltip.style.left = Math.max(4, x) + 'px';
+      tooltip.style.top = Math.max(4, y) + 'px';
+    })
+    .on('mouseleave', function() { _topoHoverName = null; applyHighlight(); hideTooltip(); })
+    .on('focus', function(e, d) { _topoHoverName = d.name; applyHighlight(); })
+    .on('blur', function() { _topoHoverName = null; applyHighlight(); })
+    .on('keydown', function(e, d) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNode(d.name); }
+    })
+    .on('click', function(e, d) {
+      e.stopPropagation();
+      if (dragMoved) { dragMoved = false; return; }
+      selectNode(d.name);
+    })
+    .call(d3.drag()
+      .on('start', function() { dragMoved = false; })
+      .on('drag', function(e, d) {
+        var o = _topoDragOffsets[d.name] || { dx: 0, dy: 0 };
+        o.dx += e.dx; o.dy += e.dy;
+        if (Math.abs(o.dx) + Math.abs(o.dy) > 3) dragMoved = true;
+        _topoDragOffsets[d.name] = o;
+        var p = posOf(d);
+        d3.select(this).attr('transform', 'translate(' + p.x + ',' + p.y + ')');
+        drawEdges();
+      })
+      .on('end', function() { /* 拖后不自动重排，偏移保留至重置 */ })
+    );
 
-  _topoSim.alpha(1).restart();
-  /* 旧的收尾是 `svg.transition().call(d3.zoom().transform, d3.zoomIdentity)`
-   * ——identity 只是把图复位到「未变换」，而节点坐标本来就在容器坐标系里
-   * 按旧容器的尺寸算出来的，复位不会让图居中。现改为力导向稳定后按
-   * 节点真实包围盒 fit 一次（含垂直方向，同时修掉上下各裁 14px）。 */
-  _topoUserZoomed = false;
-  _fitTopoToContainer(false);                                  // 立刻摆正（首帧就不歪）
-  clearTimeout(_topoFitTimer);
-  _topoFitTimer = setTimeout(function() { _fitTopoToContainer(true); }, 700);  // 力导向收敛后再精修
+  // 边 hover：话题列表 + 真实 freq（有才显示）
+  edgeHitSel
+    .on('mouseenter', function(e, d) {
+      edgeSel.filter(function(x) { return x === d; }).classed('is-hl', true)
+        .attr('marker-end', 'url(#topo-arrow-hl)');
+      var lines = [d.source + ' → ' + d.target + '（' + d.count + ' 话题）'];
+      d.topics.slice(0, 8).forEach(function(t) {
+        lines.push(t + (topicFreq[t] != null ? ' · ' + topicFreq[t] + ' Hz' : ''));
+      });
+      if (d.topics.length > 8) lines.push('…共 ' + d.topics.length + ' 个话题');
+      showTooltip(lines, e.clientX, e.clientY);
+    })
+    .on('mouseleave', function() { applyHighlight(); hideTooltip(); });
+
+  svg.on('click', function() {
+    if (_topoSelectedName) {
+      _topoSelectedName = null; selectedNode = null;
+      chipSel.classed('is-selected', false);
+      applyHighlight();
+      closeDetail();
+    }
+  });
+
+  // ── zoom/pan：保留 d3.zoom；chip 上拖拽不触发 pan，滚轮仍可缩放 ──
+  _topoZoom = d3.zoom().scaleExtent([0.4, 2.5])
+    .filter(function(e) {
+      if (e.type === 'wheel') return true;
+      return !(e.target.closest && e.target.closest('.topo-chip'));
+    })
+    .on('zoom', function(e) {
+      _topoTransform = e.transform;
+      if (e.sourceEvent) _topoUserZoomed = true;
+      g.attr('transform', e.transform);
+    });
+  svg.call(_topoZoom);
+  svg.on('dblclick.zoom', null);
+  svg.on('dblclick', function(e) { e.preventDefault(); _topoResetView(); });
+  if (_topoUserZoomed && _topoTransform) {
+    svg.call(_topoZoom.transform, _topoTransform);
+  }
+
+  // ── 图例条（底部预留区，不遮挡节点）+ 重置按钮 ──
+  var legend = document.createElement('div');
+  legend.className = 'topo-legend';
+  var legendText = document.createElement('span');
+  legendText.textContent = '状态点 绿=实时运行 琥珀=陈旧 红=离线/断连 紫=演示 · 右侧数字=话题数 · 悬停看链路 · 拖拽微调 · 双击复位';
+  var resetBtn = document.createElement('button');
+  resetBtn.type = 'button';
+  resetBtn.className = 'topo-reset-btn';
+  resetBtn.textContent = '⟲ 复位布局';
+  resetBtn.addEventListener('click', function(e) { e.stopPropagation(); _topoResetView(); });
+  legend.appendChild(legendText);
+  legend.appendChild(resetBtn);
+  el.appendChild(legend);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2468,7 +2316,8 @@ function updateAll() {
 
   if (doDomUpdate) {
     safeCall('topology', function() {
-      var nn = (topoData.nodes||[]).map(function(n){ return n.name; }).sort().join(',');
+      // 签名含 alive + 话题角色：小更新不全图重建，alive 变化能刷新
+      var nn = topoSignature(topoData.nodes || []);
       if (nn !== lastNodeNames) { lastNodeNames = nn; updateTopo(topoData); }
     });
   }
@@ -3526,13 +3375,14 @@ document.addEventListener('keydown', function(e) {
     if (svg) {
       var el2 = document.getElementById('topo');
       var tw = el2 ? el2.clientWidth : 800, th = el2 ? el2.clientHeight : 420;
-      d3.select('#topo svg').transition().duration(500).call(d3.zoom().transform, d3.zoomIdentity.translate(tw/2, th/2).scale(0.8));
+      if (_topoZoom) d3.select('#topo svg').transition().duration(500).call(_topoZoom.transform, d3.zoomIdentity.translate(tw/2, th/2).scale(0.8));
     }
   }
   if (e.key === 't' || e.key === 'T') { e.preventDefault(); toggleHmiCard(); }
   if (e.key === 'Escape') {
     e.preventDefault();
     selectedNode = null;
+    _topoSelectedName = null;
     closeDetail();
     updateTopo(topoData);
   }

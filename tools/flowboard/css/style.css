@@ -243,16 +243,12 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 .card.collapsed .card-header .toggle{transform:rotate(-90deg)}
 .card.alert{border-color:#f85149;box-shadow:0 0 8px #f8514933}
 .card-body{padding:14px 18px;display:block}
-/* 拓扑图容器高度：19 个节点、节点球最大半径 27px（最小间距 54px）时，
- * 力导向自然高度约 340px，再留 ~80px 给球与下方名字标签。
- * 取 clamp(132px,20vh,400px) —— 拓扑是"网络总览"的次要视图，纵向空间优先
- * 让给 3D 场景（主视图）：1366×768 下 3D 可视高度 287px→327px，
- * 1440×900 下 407px→425px。缩放带来的标签变小由 _fitTopoToContainer 的
- * 字号补偿抵消（渲染后恒 9px）。
- * 2026-10-23 再下调下限：200px→132px（26vh→20vh）。矮视口（实测 1990×688）
- * 下 26vh 仍把 3D 压到 ~212px，拓扑反而比主视图高；20vh 让主次关系在矮屏
- * 也成立。拓扑被压扁由力导向自身的软边界兜住（不裁切、标签恒 9px）。 */
-#topo{width:100%;height:clamp(132px,20vh,400px);position:relative;overflow:hidden;
+/* 拓扑图容器高度（F1-C1 分层 chip 布局）：5 行 chip + 层标题 + 图例条
+ * 需要约 176px 起。clamp(176px,22vh,400px)：1920×1080 时 238px，
+ * 900×700 时下限 176px（≤900px 媒体查询给 196px）。取舍：比旧
+ * clamp(132px,20vh) 在 1080p 多占 22px 纵向，3D 场景相应少 22px，
+ * 换拓扑标签可读、不裁半——旧高度下 21 节点只能糊团。 */
+#topo{width:100%;height:clamp(176px,22vh,400px);position:relative;overflow:hidden;
   background:
     radial-gradient(ellipse at 50% 30%, rgba(88,166,255,.10), transparent 55%),
     radial-gradient(ellipse at 82% 82%, rgba(188,140,255,.09), transparent 50%),
@@ -441,22 +437,37 @@ input{width:100%;padding:8px 12px;font:12px 'JetBrains Mono',monospace;border-ra
 input:focus,select:focus{border-color:#58a6ff}
 .kbd{display:inline-block;background:#161b22;border:1px solid#30363d;border-radius:4px;padding:2px 6px;font:10px 'JetBrains Mono',monospace;color:#8b949e}
 #msg{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#30363d;font-size:14px;pointer-events:none}
-.link{stroke-width:1.5;fill:none;transition:opacity .3s}
-.link-flow{stroke-dasharray:10 8;animation:flowDash .8s linear infinite;filter:drop-shadow(0 0 3px currentColor)}
-.link-heat{animation:heatPulse 1.6s ease-in-out infinite}
-@keyframes flowDash{to{stroke-dashoffset:-36}}
-@keyframes heatPulse{0%,100%{opacity:.75}50%{opacity:1}}
-.link-label{transition:opacity .3s}
-.node-halo,.node-sheen,.node-pulse{pointer-events:none}
-.node-core{transition:filter .15s, transform .15s}
-.node-core:hover{filter:brightness(1.4);transform:translateY(-1px)}
-.node-pulse{animation:nodePulse 2.4s ease-in-out infinite}
-@keyframes nodePulse{0%,55%,100%{opacity:.1}35%{opacity:.7}}
-.node-halo{animation:haloPulse 3s ease-in-out infinite}
-@keyframes haloPulse{0%,100%{opacity:.35}50%{opacity:.6}}
-.node-selected .node-halo{opacity:1}
-.node-selected .node-core{filter:brightness(1.4);stroke:#58a6ff!important;stroke-width:3!important;transform:translateY(-1px)}
-.node-selected .node-pulse{opacity:.9;animation:none}
+/* F1-C1 拓扑 chip/边/层标题/tooltip/图例 */
+.topo-stage-label{font-size:11px;font-weight:600;letter-spacing:.4px}
+.topo-stage-count{fill:#6e7681;font-weight:400}
+.topo-col-sep{stroke:rgba(88,166,255,.08);stroke-dasharray:3 5}
+.topo-edge{fill:none;stroke:#5b7fa6;opacity:.26;transition:opacity .18s}
+.topo-edge.is-hl{stroke:#79b8ff;opacity:.95}
+.topo-edge.is-dim{opacity:.05}
+.topo-edge-hit{fill:none;stroke:transparent;stroke-width:10;pointer-events:stroke;cursor:pointer}
+.topo-chip{cursor:pointer;outline:none;transition:opacity .18s}
+.topo-chip.is-dim{opacity:.32}
+.topo-chip-bg{fill:#131a24;stroke:#2b3648;stroke-width:1;transition:stroke .15s,fill .15s}
+.topo-chip:hover .topo-chip-bg,.topo-chip:focus .topo-chip-bg{fill:#1a2434;stroke:#58a6ff}
+.topo-chip.is-selected .topo-chip-bg{fill:#16283f;stroke:#58a6ff;stroke-width:1.6}
+.topo-chip.is-offline{opacity:.55}
+.topo-chip.is-offline.is-dim{opacity:.25}
+.topo-chip-name{fill:#e6edf3;font-weight:500;letter-spacing:.1px}
+.topo-chip.is-offline .topo-chip-name{fill:#8b949e}
+.topo-chip-count{fill:#6e7681;font-size:10px;font-family:'JetBrains Mono',ui-monospace,monospace}
+.topo-tooltip{position:absolute;z-index:6;max-width:340px;padding:8px 10px;border-radius:8px;
+  background:rgba(13,17,23,.94);border:1px solid #30363d;box-shadow:0 8px 24px rgba(0,0,0,.5);
+  color:#c9d1d9;font-size:11px;line-height:1.55;pointer-events:none;word-break:break-all}
+.topo-tt-title{font-weight:700;color:#f0f6fc;font-size:12px}
+.topo-tt-line{color:#9fb0c3}
+.topo-legend{position:absolute;left:0;right:0;bottom:0;height:20px;z-index:5;display:flex;
+  align-items:center;justify-content:space-between;gap:8px;padding:0 10px;
+  color:#6e7681;font-size:10px;white-space:nowrap;overflow:hidden;pointer-events:none;
+  background:linear-gradient(180deg,transparent,rgba(9,12,16,.72) 40%)}
+.topo-legend span{overflow:hidden;text-overflow:ellipsis}
+.topo-reset-btn{pointer-events:auto;flex-shrink:0;background:#161b22;color:#9fb0c3;
+  border:1px solid #30363d;border-radius:5px;padding:1px 8px;font-size:10px;cursor:pointer}
+.topo-reset-btn:hover{color:#f0f6fc;border-color:#58a6ff}
 .frame-line{display:flex;gap:10px;padding:4px 12px;border-bottom:1px solid#0d1117;white-space:nowrap;font-size:11px;align-items:center}
 .frame-line:hover{background:#111820}
 .role{display:inline-block;min-width:44px;text-align:center;border-radius:12px;padding:2px 8px;font-size:10px;font-weight:700;letter-spacing:.3px}
@@ -564,7 +575,7 @@ input:focus,select:focus{border-color:#58a6ff}
   .ops-grid{grid-template-columns:1fr}
   #charts{flex-direction:column;flex-wrap:nowrap}
   .chart-box{flex:1 1 auto;min-width:0;height:180px}
-  #topo{height:300px}
+  #topo{height:196px}
   #detail-panel{width:100vw;right:-100vw}
   /* Keep scene canvases within the visible viewport so the car is never cropped.
      窄屏（手机/竖屏平板）下 #main 变矮，桌面那条 flex 填充链拿不到高度，
