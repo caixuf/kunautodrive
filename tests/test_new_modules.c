@@ -25,6 +25,8 @@
 #include <math.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 /* ── 测试宏 ─────────────────────────────────────────────── */
 
@@ -1167,6 +1169,174 @@ static void test_param_bridge_contract(void) {
     PASS();
 }
 
+
+static int write_temp_config(const char* path, const char* json);
+
+/* ── ⑤ R2：hot 生命周期 / 分帧 / 字段名严格化 ── */
+
+static void test_param_r2_hot_lifecycle(void) {
+    TEST("param R2: hot accounts lifecycle + callback slot");
+    ASSERT_EQ(param_register_float("r2.life", 1.0, 0.0, 10.0, "c"), 0, "reg");
+    ASSERT_EQ(param_set_callback("r2.life", contract_cb, NULL), 0, "cb");
+    ASSERT(param_is_hot_reload("r2.life"), "callback account => hot");
+    /* 单槽：不同回调抢占拒绝，不静默覆盖；同一回调幂等 */
+    ASSERT_EQ(param_set_callback("r2.life", contract_cb, (void*)1), ERR_BUSY,
+              "different callback must be BUSY");
+    ASSERT_EQ(param_set_callback("r2.life", contract_cb, NULL), 0,
+              "same callback idempotent");
+    /* 注销回调：无轮询账时 hot 落下（原 applied=hot 假报） */
+    ASSERT_EQ(param_set_callback("r2.life", NULL, NULL), 0, "unregister cb");
+    ASSERT(!param_is_hot_reload("r2.life"),
+           "hot must drop after callback unregister");
+    /* 轮询账独立：enable/disable */
+    ASSERT_EQ(param_enable_hot_reload("r2.life"), 0, "enable polling");
+    ASSERT(param_is_hot_reload("r2.life"), "polling account => hot");
+    ASSERT_EQ(param_set_callback("r2.life", contract_cb, NULL), 0, "cb again");
+    ASSERT_EQ(param_disable_hot_reload("r2.life"), 0, "disable polling");
+    ASSERT(param_is_hot_reload("r2.life"),
+           "callback account alone keeps hot");
+    ASSERT_EQ(param_set_callback("r2.life", NULL, NULL), 0, "unregister2");
+    ASSERT(!param_is_hot_reload("r2.life"), "both accounts clear => cold");
+    /* 非法 name（空格污染行协议）拒绝 */
+    ASSERT(param_register_int("r2.bad name", 1, 0, 2, "c") != 0,
+           "name with space must be rejected");
+    /* try_get_string 缓冲不足报错不截断 */
+    ASSERT_EQ(param_register_string("r2.label", "hello", "c"), 0, "reg str");
+    char tiny[3];
+    ASSERT_EQ(param_try_get_string("r2.label", tiny, sizeof(tiny)),
+              ERR_OVERFLOW, "small buffer must be OVERFLOW");
+    /* export_json 转义：引号/反斜杠不得产出非法 JSON */
+    ASSERT_EQ(param_set_string("r2.label", "a\"b\\c"), 0, "set quote str");
+    char* js = param_export_json();
+    ASSERT(js != NULL, "export json null");
+    ASSERT(strstr(js, "a\\\"b\\\\c") != NULL,
+           "export must escape quote/backslash: %s", js);
+    free(js);
+    PASS();
+}
+
+static void test_param_r2_bridge_framing(void) {
+    TEST("param R2: bridge framing split-packet + strict tokens");
+    char sock[108];
+    snprintf(sock, sizeof(sock), "/tmp/flow_param_r2_%ld.sock", (long)getpid());
+    unlink(sock);
+    setenv(PARAM_BRIDGE_SOCK_ENV, sock, 1);
+    ASSERT_EQ(param_register_int("r2.framed", 1, 0, 1000, "c"), 0, "reg int");
+    ASSERT_EQ(param_enable_hot_reload("r2.framed"), 0, "hot");
+    ParamBridgeServer* srv = param_bridge_server_start(sock);
+    ASSERT(srv != NULL, "server start");
+
+    /* 分包：先发半截、延迟、再发剩余——必须应用完整值 100 不是 1 */
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT(fd >= 0, "raw socket");
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+    ASSERT(connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0, "connect");
+    ASSERT(write(fd, "SET r2.framed 1", 15) == 15, "write part1");
+    usleep(300 * 1000);
+    ASSERT(write(fd, "00\n", 3) == 3, "write part2");
+    char resp[256] = {0};
+    ssize_t n = read(fd, resp, sizeof(resp) - 1);
+    close(fd);
+    ASSERT(n > 0 && strstr(resp, "OK 100 applied=hot") != NULL,
+           "split packet must apply 100, got '%s'", resp);
+    ASSERT(param_get_int("r2.framed") == 100, "value must be 100");
+
+    char out[512];
+    /* GET 多余 token / 超长 name（截断命中前缀）/ 截断请求拒绝 */
+    ASSERT(param_bridge_client_request("GET r2.framed extra", out, sizeof(out)) != ERR_OK,
+           "GET extra token must fail");
+    char longreq[160];
+    snprintf(longreq, sizeof(longreq), "GET r2.framed%s",
+             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    ASSERT(param_bridge_client_request(longreq, out, sizeof(out)) != ERR_OK,
+           "overlong name must fail, not truncate to prefix");
+    ASSERT(param_bridge_client_request("SET r2.framed 5 6", out, sizeof(out)) != ERR_OK,
+           "SET extra token must fail");
+    ASSERT(param_get_int("r2.framed") == 100, "rejected sets must not change value");
+    /* 注销轮询后回执降级 */
+    ASSERT_EQ(param_disable_hot_reload("r2.framed"), 0, "disable hot");
+    ASSERT_EQ(param_bridge_client_request("SET r2.framed 7", out, sizeof(out)),
+              ERR_OK, "cold set");
+    ASSERT(strstr(out, "applied=restart-required") != NULL,
+           "after disable must report restart-required, got '%s'", out);
+    param_bridge_server_stop(srv);
+    unsetenv(PARAM_BRIDGE_SOCK_ENV);
+    PASS();
+}
+
+static void test_config_r2_strict(void) {
+    TEST("config R2: unknown fields/dup keys/trailing garbage");
+    char path[108];
+    snprintf(path, sizeof(path), "/tmp/flow_cfg_r2_%ld.json", (long)getpid());
+    const char* one = "\"processes\":[{\"name\":\"a\",\"library_path\":\"liba.so\"}]";
+    char buf[1024];
+    /* 顶层字段名拼写：不得静默默认模式+0 进程 */
+    snprintf(buf, sizeof(buf), "{\"schedular\":{\"mode\":\"classic\"},%s}", one);
+    write_temp_config(path, buf);
+    ASSERT(config_load(path) == NULL, "top unknown field must fail");
+    snprintf(buf, sizeof(buf), "{\"proceses\":[{\"name\":\"a\",\"library_path\":\"x\"}]}");
+    write_temp_config(path, buf);
+    ASSERT(config_load(path) == NULL, "proceses typo must fail");
+    /* process 层未知字段 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\",\"auto_strt\":true}]}");
+    ASSERT(config_load(path) == NULL, "process unknown field must fail");
+    /* 重复键 / 尾随垃圾 / processes 缺失或为空 */
+    snprintf(buf, sizeof(buf),
+             "{\"profile\":\"hw\",\"profile\":\"bogus\",%s}", one);
+    write_temp_config(path, buf);
+    ASSERT(config_load(path) == NULL, "duplicate key must fail");
+    snprintf(buf, sizeof(buf), "{%s} GARBAGE", one);
+    write_temp_config(path, buf);
+    ASSERT(config_load(path) == NULL, "trailing garbage must fail");
+    write_temp_config(path, "{\"profile\":\"hw\"}");
+    ASSERT(config_load(path) == NULL, "missing processes must fail");
+    write_temp_config(path, "{\"processes\":[]}");
+    ASSERT(config_load(path) == NULL, "empty processes must fail");
+    /* subscribe qos 真解析：policy 拼写失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"subscribe\":[{\"topic\":\"t\",\"qos\":{\"policy\":\"drop_oldst\"}}]}]}");
+    ASSERT(config_load(path) == NULL, "subscribe qos typo must fail");
+    /* params 字符串垃圾 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":\"{not json\"}]}");
+    ASSERT(config_load(path) == NULL, "params garbage string must fail");
+    /* allow_hung_subs + subscribe type/qos save 往返保留 */
+    write_temp_config(path,
+        "{\"allow_hung_subs\":[\"sensor/pose\"],"
+        "\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"subscribe\":[{\"topic\":\"t\",\"type\":\"T\","
+        "\"qos\":{\"depth\":3,\"policy\":\"block\"}}]}]}");
+    LauncherConfig* cfg = config_load(path);
+    ASSERT(cfg != NULL, "valid r2 config must load");
+    ASSERT(cfg->allow_hung_subs_count == 1, "allow_hung parsed");
+    ASSERT(cfg->processes[0].auto_start, "auto_start defaults true");
+    char path2[120];
+    snprintf(path2, sizeof(path2), "%s.out", path);
+    ASSERT_EQ(config_save(cfg, path2), 0, "save");
+    LauncherConfig* cfg2 = config_load(path2);
+    ASSERT(cfg2 != NULL, "reload saved");
+    ASSERT(cfg2->allow_hung_subs_count == 1 &&
+           strcmp(cfg2->allow_hung_subs[0], "sensor/pose") == 0,
+           "allow_hung_subs lost in roundtrip");
+    ASSERT(strcmp(cfg2->processes[0].subscribe[0].type, "T") == 0 &&
+           cfg2->processes[0].subscribe[0].qos_depth == 3,
+           "subscribe type/qos lost in roundtrip");
+    /* 非法 mode 保存拒绝，不静默写 classic */
+    cfg->scheduler.mode = 7;
+    ASSERT(config_save(cfg, path2) != 0, "invalid mode save must fail");
+    config_free(cfg);
+    config_free(cfg2);
+    unlink(path);
+    unlink(path2);
+    PASS();
+}
+
 static int write_temp_config(const char* path, const char* json) {
     FILE* f = fopen(path, "w");
     if (!f) return -1;
@@ -1180,7 +1350,7 @@ static void test_config_strict(void) {
     char path[108];
     snprintf(path, sizeof(path), "/tmp/flow_cfg_test_%ld.json", (long)getpid());
 
-    /* 合法配置（含 _comment 与未知字段 WARN 不失败） */
+    /* 合法配置（含 _comment 白名单；未知字段 R2 起失败，见下方负例） */
     ASSERT_EQ(write_temp_config(path,
         "{\"_comment\":\"x\",\"profile\":\"hw\","
         "\"scheduler\":{\"mode\":\"classic\",\"worker_threads\":2,\"tick_us\":500},"
@@ -1332,7 +1502,10 @@ int main(void) {
     test_param_contract_conflicts();
     test_param_contract_try_get_and_set();
     test_param_bridge_contract();
+    test_param_r2_hot_lifecycle();
+    test_param_r2_bridge_framing();
     test_config_strict();
+    test_config_r2_strict();
 
     /* ── Summary ────────────────────────────── */
     printf("\n╔════════════════════════════════╗\n");

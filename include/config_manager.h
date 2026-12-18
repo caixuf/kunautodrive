@@ -99,6 +99,10 @@ typedef struct {
     SchedulerGlobalConfig scheduler; /**< 全局调度器配置 */
     ProcessConfig* processes; // 进程配置数组
     int process_count;       // 进程数量
+    /* allow_hung_subs: topic 契约 gate 的豁免清单（ci/gates 消费），
+     * load/save 往返保留，不再 save 即丢。 */
+    char allow_hung_subs[32][64];
+    int  allow_hung_subs_count;
 } LauncherConfig;
 
 /**

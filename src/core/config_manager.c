@@ -5,32 +5,76 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
 
-/* ── 配置严格化契约（2026-12-18 ⑤ 第一刀）──────────────────
+/* ── 配置严格化契约（2026-12-18 ⑤ 第一刀，R2 补字段名面）──────
  * 已知字段类型错误 / 枚举非法（如 scheduler.mode 拼写错误）/ 数值越界 /
  * 必填缺失 / 字符串超长：config_load 失败返回 NULL，stderr 点名字段路径，
  * 不静默取默认、不静默切模式、不截断冒充成功。
- * 未知字段：stderr WARN 点名后继续（存量配置有 _comment/_governance 等
- * 注释与治理字段，一刀切失败会误伤；_comment* 不警告）。
- * 缺省值只在字段缺席时使用，字段在场但写错必须暴露。 */
+ * 未知字段（R2）：顶层/process/scheduler/scheduling/resources/topic/qos
+ * 各层一律失败点名——字段名拼写（schedular/proceses）不得静默回默认
+ * 模式/0 进程。白名单仅 _comment* 与 _governance（注释/治理字段）。
+ * 重复 JSON 键、尾随垃圾、processes 缺失/为空同样失败。
+ * 缺省值只在字段缺席时使用，字段在场但写错必须暴露。
+ * 注意与 ⑥ 分支合并时：其新增字段（optional/has_* 等）须同步进
+ * 下方 known 名单，否则严格化会误拒。 */
 
 static void cfg_err(const char* path, const char* msg) {
     fprintf(stderr, "[config] %s: %s\n", path, msg);
 }
 
-static void warn_unknown_fields(const cJSON* obj, const char* const* known,
+/* 未知字段失败（白名单 _comment* /_governance）。返回 0/-1。 */
+static int check_unknown_fields(const cJSON* obj, const char* const* known,
                                 int n_known, const char* path) {
     const cJSON* child;
     cJSON_ArrayForEach(child, obj) {
         if (!child->string) continue;
         if (strncmp(child->string, "_comment", 8) == 0) continue;
+        if (strcmp(child->string, "_governance") == 0) continue;
         int found = 0;
         for (int i = 0; i < n_known; i++)
             if (strcmp(child->string, known[i]) == 0) { found = 1; break; }
-        if (!found)
-            fprintf(stderr, "[config] WARN unknown field '%s.%s' ignored\n",
-                    path, child->string);
+        if (!found) {
+            char p[192];
+            snprintf(p, sizeof(p), "%s.%s", path, child->string);
+            cfg_err(p, "unknown field (typo? refusing to silently ignore)");
+            return -1;
+        }
     }
+    return 0;
+}
+
+/* 重复 JSON 键递归检查：cJSON 保留重复键、GetObjectItem 只取第一个，
+ * 第二个同名键写错会被静默忽略——整份配置拒绝。 */
+static int check_duplicate_keys(const cJSON* node, const char* path) {
+    if (cJSON_IsObject(node)) {
+        const cJSON* a;
+        cJSON_ArrayForEach(a, node) {
+            if (!a->string) continue;
+            for (const cJSON* b = a->next; b; b = b->next) {
+                if (b->string && strcmp(a->string, b->string) == 0) {
+                    char p[192];
+                    snprintf(p, sizeof(p), "%s.%s", path, a->string);
+                    cfg_err(p, "duplicate JSON key");
+                    return -1;
+                }
+            }
+            char p[192];
+            snprintf(p, sizeof(p), "%s.%s", path, a->string);
+            if (check_duplicate_keys(a, p) < 0) return -1;
+        }
+    } else if (cJSON_IsArray(node)) {
+        int idx = 0;
+        const cJSON* item;
+        cJSON_ArrayForEach(item, node) {
+            char p[192];
+            snprintf(p, sizeof(p), "%s[%d]", path, idx++);
+            if (check_duplicate_keys(item, p) < 0) return -1;
+        }
+    }
+    return 0;
 }
 
 /* 返回 1=在场且已写入，0=缺席，-1=写错（已点名报错）。 */
@@ -65,18 +109,20 @@ static int get_int(const cJSON* obj, const char* key, const char* path,
     char p[160];
     snprintf(p, sizeof(p), "%s.%s", path, key);
     if (!j) return 0;
+    /* 先查范围再转换：1e30 直接 (long) 转换是 UB。 */
     if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble) ||
-        j->valuedouble != (double)(long)j->valuedouble) {
+        j->valuedouble != trunc(j->valuedouble)) {
         cfg_err(p, "expected integer");
         return -1;
     }
-    long v = (long)j->valuedouble;
-    if (v < min || v > max) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "value %ld out of range [%ld, %ld]", v, min, max);
+    if (j->valuedouble < (double)min || j->valuedouble > (double)max) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "value %.17g out of range [%ld, %ld]",
+                 j->valuedouble, min, max);
         cfg_err(p, msg);
         return -1;
     }
+    long v = (long)j->valuedouble;
     *dest = (int)v;
     return 1;
 }
@@ -125,10 +171,25 @@ LauncherConfig* config_load(const char* config_file) {
         return NULL;
     }
 
-    cJSON* root = cJSON_Parse(content);
+    const char* parse_end = NULL;
+    cJSON* root = cJSON_ParseWithOpts(content, &parse_end, 0);
+    if (root && parse_end) {
+        while (*parse_end == ' ' || *parse_end == '\t' ||
+               *parse_end == '\n' || *parse_end == '\r') parse_end++;
+        if (*parse_end != '\0') {
+            fprintf(stderr, "[config] '%s': trailing garbage after JSON: '%.32s'\n",
+                    config_file, parse_end);
+            cJSON_Delete(root);
+            root = NULL;
+        }
+    }
     free(content);
     if (!root) {
         fprintf(stderr, "[config] '%s': invalid JSON\n", config_file);
+        return NULL;
+    }
+    if (check_duplicate_keys(root, "config") < 0) {
+        cJSON_Delete(root);
         return NULL;
     }
     if (!cJSON_IsObject(root)) {
@@ -150,8 +211,13 @@ LauncherConfig* config_load(const char* config_file) {
         "log_file", "log_level", "monitor_interval", "enable_monitor",
         "profile", "scheduler", "processes", "allow_hung_subs",
     };
-    warn_unknown_fields(root, top_known,
-                        (int)(sizeof(top_known) / sizeof(top_known[0])), "config");
+    if (check_unknown_fields(root, top_known,
+                             (int)(sizeof(top_known) / sizeof(top_known[0])),
+                             "config") < 0) {
+        cJSON_Delete(root);
+        config_free(cfg);
+        return NULL;
+    }
 
 #define CFG_FAIL() do { cJSON_Delete(root); config_free(cfg); return NULL; } while (0)
 
@@ -172,10 +238,19 @@ LauncherConfig* config_load(const char* config_file) {
             }
             const cJSON* t;
             cJSON_ArrayForEach(t, jah) {
-                if (!cJSON_IsString(t) || !t->valuestring || !t->valuestring[0]) {
-                    cfg_err("config.allow_hung_subs", "entries must be non-empty strings");
+                if (!cJSON_IsString(t) || !t->valuestring || !t->valuestring[0] ||
+                    strlen(t->valuestring) >= sizeof(cfg->allow_hung_subs[0])) {
+                    cfg_err("config.allow_hung_subs",
+                            "entries must be non-empty strings within length limit");
                     CFG_FAIL();
                 }
+                if (cfg->allow_hung_subs_count >=
+                    (int)(sizeof(cfg->allow_hung_subs) / sizeof(cfg->allow_hung_subs[0]))) {
+                    cfg_err("config.allow_hung_subs", "too many entries");
+                    CFG_FAIL();
+                }
+                snprintf(cfg->allow_hung_subs[cfg->allow_hung_subs_count++],
+                         sizeof(cfg->allow_hung_subs[0]), "%s", t->valuestring);
             }
         }
     }
@@ -199,7 +274,8 @@ LauncherConfig* config_load(const char* config_file) {
             CFG_FAIL();
         }
         static const char* const sch_known[] = {"mode", "worker_threads", "tick_us"};
-        warn_unknown_fields(jsch, sch_known, 3, "config.scheduler");
+        if (check_unknown_fields(jsch, sch_known, 3, "config.scheduler") < 0)
+            CFG_FAIL();
         char mode[32] = {0};
         int has_mode = get_string(jsch, "mode", "config.scheduler",
                                   mode, sizeof(mode), 0);
@@ -223,6 +299,15 @@ LauncherConfig* config_load(const char* config_file) {
 
     /* ── processes ────────────────────────────────────── */
     const cJSON* jprocs = cJSON_GetObjectItemCaseSensitive(root, "processes");
+    if (!jprocs) {
+        cfg_err("config.processes",
+                "required field missing (typo in field name?)");
+        CFG_FAIL();
+    }
+    if (cJSON_IsArray(jprocs) && cJSON_GetArraySize(jprocs) == 0) {
+        cfg_err("config.processes", "must not be empty (0-process pipeline)");
+        CFG_FAIL();
+    }
     if (jprocs) {
         if (!cJSON_IsArray(jprocs)) {
             cfg_err("config.processes", "expected array");
@@ -248,9 +333,11 @@ LauncherConfig* config_load(const char* config_file) {
                 cfg_err(path, "expected object");
                 CFG_FAIL();
             }
-            warn_unknown_fields(item, proc_known,
-                                (int)(sizeof(proc_known) / sizeof(proc_known[0])), path);
+            if (check_unknown_fields(item, proc_known,
+                                     (int)(sizeof(proc_known) / sizeof(proc_known[0])),
+                                     path) < 0) CFG_FAIL();
             ProcessConfig* pc = &cfg->processes[cfg->process_count];
+            pc->auto_start = true;   /* 缺省启动；显式 false 才 parked */
             pc->scheduling.cpuset_start = 0;
             pc->scheduling.cpuset_end = -1;
 
@@ -315,7 +402,7 @@ LauncherConfig* config_load(const char* config_file) {
                 if (!cJSON_IsObject(jres)) { cfg_err(rp, "expected object"); CFG_FAIL(); }
                 static const char* const res_known[] = {
                     "max_memory_mb", "max_cpu_percent"};
-                warn_unknown_fields(jres, res_known, 2, rp);
+                if (check_unknown_fields(jres, res_known, 2, rp) < 0) CFG_FAIL();
                 if (get_int(jres, "max_memory_mb", rp, 0, 1048576,
                             &pc->resources.max_memory_mb) < 0) CFG_FAIL();
                 if (get_int(jres, "max_cpu_percent", rp, 0, 10000,
@@ -343,6 +430,20 @@ LauncherConfig* config_load(const char* config_file) {
                         cfg_err(pp, "params too long (would be truncated)");
                         CFG_FAIL();
                     }
+                    /* 字符串形态必须是合法 JSON 对象，不把垃圾留给节点
+                     * init 时静默退回硬编码默认值。 */
+                    const char* pend = NULL;
+                    cJSON* pj = cJSON_ParseWithOpts(jprm->valuestring, &pend, 0);
+                    int pok = pj && cJSON_IsObject(pj);
+                    if (pok && pend) {
+                        while (*pend==' '||*pend=='\t'||*pend=='\n'||*pend=='\r') pend++;
+                        pok = *pend == '\0';
+                    }
+                    if (pj) cJSON_Delete(pj);
+                    if (!pok) {
+                        cfg_err(pp, "params string must be a valid JSON object");
+                        CFG_FAIL();
+                    }
                     snprintf(pc->params, sizeof(pc->params), "%s", jprm->valuestring);
                 } else {
                     cfg_err(pp, "expected object or JSON string");
@@ -361,6 +462,48 @@ LauncherConfig* config_load(const char* config_file) {
 #undef CFG_FAIL
 }
 
+/* publish/subscribe 共用 qos 解析：订阅侧 qos 此前在 known 名单里
+ * 却从不解析，写错全吞（R2 修）。 */
+static int parse_qos(TopicDecl* td, const cJSON* jt, const char* tp) {
+    const cJSON* jqos = cJSON_GetObjectItemCaseSensitive(jt, "qos");
+    if (!jqos) return 0;
+    char qp[160];
+    snprintf(qp, sizeof(qp), "%s.qos", tp);
+    if (!cJSON_IsObject(jqos)) { cfg_err(qp, "expected object"); return -1; }
+    static const char* const qos_known[] = {
+        "depth", "policy", "reliability", "deadline_ms", "lifespan_ms"};
+    if (check_unknown_fields(jqos, qos_known, 5, qp) < 0) return -1;
+    if (get_int(jqos, "depth", qp, 0, 1000000, &td->qos_depth) < 0) return -1;
+    if (get_string(jqos, "policy", qp, td->qos_policy,
+                   sizeof(td->qos_policy), 0) < 0) return -1;
+    if (td->qos_policy[0] &&
+        strcmp(td->qos_policy, "drop_oldest") != 0 &&
+        strcmp(td->qos_policy, "drop_latest") != 0 &&
+        strcmp(td->qos_policy, "block") != 0) {
+        char msg[96], fp[192];
+        snprintf(msg, sizeof(msg), "unknown policy '%s'", td->qos_policy);
+        snprintf(fp, sizeof(fp), "%s.policy", qp);
+        cfg_err(fp, msg);
+        return -1;
+    }
+    if (get_string(jqos, "reliability", qp, td->qos_reliability,
+                   sizeof(td->qos_reliability), 0) < 0) return -1;
+    if (td->qos_reliability[0] &&
+        strcmp(td->qos_reliability, "best_effort") != 0 &&
+        strcmp(td->qos_reliability, "reliable") != 0) {
+        char msg[96], fp[192];
+        snprintf(msg, sizeof(msg), "unknown reliability '%s'", td->qos_reliability);
+        snprintf(fp, sizeof(fp), "%s.reliability", qp);
+        cfg_err(fp, msg);
+        return -1;
+    }
+    if (get_int(jqos, "deadline_ms", qp, 0, 3600000, &td->qos_deadline_ms) < 0)
+        return -1;
+    if (get_int(jqos, "lifespan_ms", qp, 0, 3600000, &td->qos_lifespan_ms) < 0)
+        return -1;
+    return 0;
+}
+
 static int parse_topics(ProcessConfig* pc, const cJSON* item, const char* path) {
     /* publish */
     const cJSON* jpub = cJSON_GetObjectItemCaseSensitive(item, "publish");
@@ -374,56 +517,18 @@ static int parse_topics(ProcessConfig* pc, const cJSON* item, const char* path) 
             return -1;
         }
         static const char* const pub_known[] = {"topic", "type", "qos"};
-        static const char* const qos_known[] = {
-            "depth", "policy", "reliability", "deadline_ms", "lifespan_ms"};
         for (int k = 0; k < n; k++) {
             const cJSON* jt = cJSON_GetArrayItem(jpub, k);
             char tp[128];
             snprintf(tp, sizeof(tp), "%s[%d]", pp, k);
             if (!cJSON_IsObject(jt)) { cfg_err(tp, "expected object"); return -1; }
-            warn_unknown_fields(jt, pub_known, 3, tp);
+            if (check_unknown_fields(jt, pub_known, 3, tp) < 0) return -1;
             TopicDecl* td = &pc->publish[pc->publish_count];
             if (get_string(jt, "topic", tp, td->topic, sizeof(td->topic), 1) < 0)
                 return -1;
             if (get_string(jt, "type", tp, td->type, sizeof(td->type), 0) < 0)
                 return -1;
-            const cJSON* jqos = cJSON_GetObjectItemCaseSensitive(jt, "qos");
-            if (jqos) {
-                char qp[160];
-                snprintf(qp, sizeof(qp), "%s.qos", tp);
-                if (!cJSON_IsObject(jqos)) { cfg_err(qp, "expected object"); return -1; }
-                warn_unknown_fields(jqos, qos_known, 5, qp);
-                if (get_int(jqos, "depth", qp, 0, 1000000, &td->qos_depth) < 0)
-                    return -1;
-                if (get_string(jqos, "policy", qp, td->qos_policy,
-                               sizeof(td->qos_policy), 0) < 0) return -1;
-                if (td->qos_policy[0] &&
-                    strcmp(td->qos_policy, "drop_oldest") != 0 &&
-                    strcmp(td->qos_policy, "drop_latest") != 0 &&
-                    strcmp(td->qos_policy, "block") != 0) {
-                    char msg[96];
-                    snprintf(msg, sizeof(msg), "unknown policy '%s'", td->qos_policy);
-                    char fp[192]; snprintf(fp, sizeof(fp), "%s.policy", qp);
-                    cfg_err(fp, msg);
-                    return -1;
-                }
-                if (get_string(jqos, "reliability", qp, td->qos_reliability,
-                               sizeof(td->qos_reliability), 0) < 0) return -1;
-                if (td->qos_reliability[0] &&
-                    strcmp(td->qos_reliability, "best_effort") != 0 &&
-                    strcmp(td->qos_reliability, "reliable") != 0) {
-                    char msg[96];
-                    snprintf(msg, sizeof(msg),
-                             "unknown reliability '%s'", td->qos_reliability);
-                    char fp[192]; snprintf(fp, sizeof(fp), "%s.reliability", qp);
-                    cfg_err(fp, msg);
-                    return -1;
-                }
-                if (get_int(jqos, "deadline_ms", qp, 0, 3600000,
-                            &td->qos_deadline_ms) < 0) return -1;
-                if (get_int(jqos, "lifespan_ms", qp, 0, 3600000,
-                            &td->qos_lifespan_ms) < 0) return -1;
-            }
+            if (parse_qos(td, jt, tp) < 0) return -1;
             pc->publish_count++;
         }
     }
@@ -453,13 +558,14 @@ static int parse_topics(ProcessConfig* pc, const cJSON* item, const char* path) 
                 }
                 snprintf(td->topic, sizeof(td->topic), "%s", jt->valuestring);
             } else if (cJSON_IsObject(jt)) {
-                warn_unknown_fields(jt, sub_known, 4, tp);
+                if (check_unknown_fields(jt, sub_known, 4, tp) < 0) return -1;
                 if (get_string(jt, "topic", tp, td->topic,
                                sizeof(td->topic), 1) < 0) return -1;
                 if (get_string(jt, "type", tp, td->type,
                                sizeof(td->type), 0) < 0) return -1;
                 if (get_string(jt, "remap", tp, td->remap,
                                sizeof(td->remap), 0) < 0) return -1;
+                if (parse_qos(td, jt, tp) < 0) return -1;
             } else {
                 cfg_err(tp, "expected topic string or object");
                 return -1;
@@ -478,7 +584,7 @@ static int parse_scheduling(ProcessConfig* pc, const cJSON* item, const char* pa
     if (!cJSON_IsObject(jsched)) { cfg_err(sp, "expected object"); return -1; }
     static const char* const sched_known[] = {
         "priority", "max_frequency_hz", "cpu_affinity", "cpuset"};
-    warn_unknown_fields(jsched, sched_known, 4, sp);
+    if (check_unknown_fields(jsched, sched_known, 4, sp) < 0) return -1;
 
     const cJSON* jp = cJSON_GetObjectItemCaseSensitive(jsched, "priority");
     if (jp) {
@@ -525,7 +631,8 @@ static int parse_scheduling(ProcessConfig* pc, const cJSON* item, const char* pa
             int n = cJSON_GetArraySize(jaff);
             for (int k = 0; k < n; k++) {
                 const cJSON* ji = cJSON_GetArrayItem(jaff, k);
-                if (!cJSON_IsNumber(ji) || ji->valuedouble != (double)(long)ji->valuedouble ||
+                if (!cJSON_IsNumber(ji) || !isfinite(ji->valuedouble) ||
+                    ji->valuedouble != trunc(ji->valuedouble) ||
                     ji->valuedouble < 0 || ji->valuedouble > 63) {
                     cfg_err(pp, "core index must be integer 0..63");
                     return -1;
@@ -533,7 +640,11 @@ static int parse_scheduling(ProcessConfig* pc, const cJSON* item, const char* pa
                 pc->scheduling.cpu_affinity_mask |= (1ULL << (int)ji->valuedouble);
             }
         } else if (cJSON_IsNumber(jaff) && isfinite(jaff->valuedouble) &&
-                   jaff->valuedouble >= 0) {
+                   jaff->valuedouble >= 0 &&
+                   jaff->valuedouble == trunc(jaff->valuedouble) &&
+                   jaff->valuedouble <= 9007199254740991.0) {
+            /* bitmask 须整数且 ≤2^53-1（double 精确整数上限），
+             * 更大的掩码用数组形态写，不静默丢精度。 */
             pc->scheduling.cpu_affinity_mask = (uint64_t)jaff->valuedouble;
         } else {
             cfg_err(pp, "expected array of core indices or bitmask number");
@@ -601,6 +712,18 @@ void config_free(LauncherConfig* config) {
 
 int config_save(const LauncherConfig* config, const char* config_file) {
     if (!config || !config_file) return ERR_INVALID_PARAM;
+    /* 非法枚举值拒绝保存，不静默写成 classic/low/default 冒充往返等价。 */
+    if (config->scheduler.mode != 0 && config->scheduler.mode != 1)
+        return ERR_INVALID_PARAM;
+    if (config->profile[0] &&
+        strcmp(config->profile, "default") != 0 &&
+        strcmp(config->profile, "experimental") != 0 &&
+        strcmp(config->profile, "hw") != 0)
+        return ERR_INVALID_PARAM;
+    for (int i = 0; i < config->process_count; i++) {
+        int pr = config->processes[i].scheduling.priority;
+        if (pr < 0 || pr > 3) return ERR_INVALID_PARAM;
+    }
 
     cJSON* root = cJSON_CreateObject();
     if (!root) return ERR_INVALID_PARAM;
@@ -611,6 +734,12 @@ int config_save(const LauncherConfig* config, const char* config_file) {
     cJSON_AddBoolToObject(root, "enable_monitor", config->enable_monitor);
     cJSON_AddStringToObject(root, "profile",
                             config->profile[0] ? config->profile : "default");
+    if (config->allow_hung_subs_count > 0) {
+        cJSON* jah = cJSON_CreateArray();
+        for (int i = 0; i < config->allow_hung_subs_count; i++)
+            cJSON_AddItemToArray(jah, cJSON_CreateString(config->allow_hung_subs[i]));
+        cJSON_AddItemToObject(root, "allow_hung_subs", jah);
+    }
 
     /* scheduler global */
     cJSON* jsch = cJSON_CreateObject();
@@ -683,14 +812,32 @@ int config_save(const LauncherConfig* config, const char* config_file) {
         if (pc->subscribe_count > 0) {
             cJSON* jsb = cJSON_CreateArray();
             for (int k = 0; k < pc->subscribe_count; k++) {
-                if (pc->subscribe[k].remap[0]) {
+                const TopicDecl* td = &pc->subscribe[k];
+                int has_qos = td->qos_depth > 0 || td->qos_policy[0] ||
+                              td->qos_deadline_ms > 0 || td->qos_lifespan_ms > 0 ||
+                              td->qos_reliability[0];
+                if (td->remap[0] || td->type[0] || has_qos) {
                     cJSON* jt = cJSON_CreateObject();
-                    cJSON_AddStringToObject(jt, "topic", pc->subscribe[k].topic);
-                    cJSON_AddStringToObject(jt, "remap", pc->subscribe[k].remap);
+                    cJSON_AddStringToObject(jt, "topic", td->topic);
+                    if (td->type[0]) cJSON_AddStringToObject(jt, "type", td->type);
+                    if (td->remap[0]) cJSON_AddStringToObject(jt, "remap", td->remap);
+                    if (has_qos) {
+                        cJSON* jq = cJSON_CreateObject();
+                        if (td->qos_depth > 0)
+                            cJSON_AddNumberToObject(jq, "depth", td->qos_depth);
+                        if (td->qos_policy[0])
+                            cJSON_AddStringToObject(jq, "policy", td->qos_policy);
+                        if (td->qos_reliability[0])
+                            cJSON_AddStringToObject(jq, "reliability", td->qos_reliability);
+                        if (td->qos_deadline_ms > 0)
+                            cJSON_AddNumberToObject(jq, "deadline_ms", td->qos_deadline_ms);
+                        if (td->qos_lifespan_ms > 0)
+                            cJSON_AddNumberToObject(jq, "lifespan_ms", td->qos_lifespan_ms);
+                        cJSON_AddItemToObject(jt, "qos", jq);
+                    }
                     cJSON_AddItemToArray(jsb, jt);
                 } else {
-                    cJSON_AddItemToArray(jsb,
-                        cJSON_CreateString(pc->subscribe[k].topic));
+                    cJSON_AddItemToArray(jsb, cJSON_CreateString(td->topic));
                 }
             }
             cJSON_AddItemToObject(item, "subscribe", jsb);
@@ -722,22 +869,43 @@ int config_save(const LauncherConfig* config, const char* config_file) {
     cJSON_Delete(root);
     if (!str) return ERR_INVALID_PARAM;
 
-    /* 原子覆写：先写同目录临时文件并查全部写返回值，再 rename，
-     * 写一半崩溃不毁原配置；失败明确返回 ERR_IO，不恒报成功。 */
+    /* 原子覆写：mkstemp 同目录随机临时文件（不跟随预置 symlink、
+     * 0600 出生），写全+fsync 后 rename，再 fsync 目录；任一步失败
+     * ERR_IO 并清临时文件，不恒报成功。 */
     char tmp_path[512];
-    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", config_file) >=
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmpXXXXXX", config_file) >=
         (int)sizeof(tmp_path)) {
         free(str);
         return ERR_INVALID_PARAM;
     }
-    FILE* f = fopen(tmp_path, "w");
+#if defined(_WIN32)
+    FILE* f = fopen(tmp_path, "wx");
     if (!f) { free(str); return ERR_IO; }
     int ok = fputs(str, f) >= 0 && fflush(f) == 0;
     if (fclose(f) != 0) ok = 0;
+#else
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) { free(str); return ERR_IO; }
+    FILE* f = fdopen(fd, "w");
+    if (!f) { close(fd); remove(tmp_path); free(str); return ERR_IO; }
+    int ok = fputs(str, f) >= 0 && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (fclose(f) != 0) ok = 0;
+#endif
     free(str);
     if (!ok || rename(tmp_path, config_file) != 0) {
         remove(tmp_path);
         return ERR_IO;
     }
+#if !defined(_WIN32)
+    /* fsync 父目录，rename 本身落盘 */
+    char dir_path[512];
+    snprintf(dir_path, sizeof(dir_path), "%s", config_file);
+    char* slash = strrchr(dir_path, '/');
+    const char* dir = ".";
+    if (slash == dir_path) dir = "/";
+    else if (slash) { *slash = '\0'; dir = dir_path; }
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }
+#endif
     return 0;
 }

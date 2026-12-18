@@ -566,6 +566,12 @@ static int run_dlopen_mode(int duration, int stagger_ms,
     /* 参数服务：必须在所有 init() 之后启动 —— 节点的 param_register_* 经符号
      * interposition 写进本进程这份 registry，此刻才齐全。启动失败不致命，
      * 只是失去远程调参能力，pipeline 照跑。 */
+    /* 注册失败汇总：节点 init 普遍忽略 param_register_* 返回值，
+     * registry 已逐条 stderr+计数，此处再汇总告警不让问题沉底。 */
+    if (param_registration_error_count() > 0)
+        LOG_WARN("launcher", "%d param registration(s) failed during node init "
+                 "(see [param] lines above) — affected params may be missing/clamped",
+                 param_registration_error_count());
     ParamBridgeServer* param_srv = param_bridge_server_start(NULL);
     if (param_srv)
         LOG_INFO("launcher", "param bridge listening (%d params) — "

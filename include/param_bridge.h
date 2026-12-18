@@ -34,8 +34,11 @@
  * 生效契约（与 param_registry.h 单源）：hot 参数（已声明回调或逐帧轮询）
  * SET 后真生效，回 applied=hot；非 hot 参数值记录进 registry 但不保证
  * 被消费，回 applied=restart-required，须写回 pipeline params 重启保证。
- * 安全：socket 文件 0600 + SO_PEERCRED 同 uid 校验；启动时不无条件
- * unlink——普通文件拒绝删、活服务端拒绝劫持，只清陈旧 socket。
+ * 分帧：请求一行以换行结尾，服务端读满一行才处理（分包不应用半截
+ * 值）；超长/截断/多余 token 显式拒绝，读写均有超时。
+ * 安全：socket 文件 0600（umask 绑定无权限窗口）+ SO_PEERCRED 同 uid
+ * 校验；启动时不无条件 unlink——普通文件拒绝删、活服务端拒绝劫持，
+ * 只清陈旧 socket（unlink 前复核身份）。
  * Windows 走 loopback TCP，无 peer 认证（已知残余，见报告）。
  *
  * 用法（服务端，flow_launcher）：

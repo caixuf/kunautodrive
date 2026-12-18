@@ -1596,42 +1596,42 @@ static int control_init(MessageBus* bus, Transport* transport,
      * 注意：此时 g.* 已被 JSON 覆盖（若 JSON 提供了对应字段），故注册的代码默认值
      * 就是 JSON 值；若 registry 中已存在同名参数（bootstrap 预加载），register
      * 不会覆盖其 current_value，仅刷新 min/max/desc。 */
-    param_register_float("control.pid_kp", g.cfg_kp, 0.0, 5000.0, "PID proportional gain");
-    param_register_float("control.pid_ki", g.cfg_ki, 0.0, 1000.0, "PID integral gain");
-    param_register_float("control.pid_kd", g.cfg_kd, 0.0, 2000.0, "PID derivative gain");
-    param_register_float("control.cruise_speed", g.cfg_cruise_speed, 1.0, 50.0, "Target cruise speed m/s");
-    param_register_float("control.lat_kp", g.lat_kp, 0.0, 2.0, "Lateral P gain");
-    param_register_float("control.lat_kd_heading", g.lat_kd_heading, 0.0, 5.0, "Heading damping gain");
-    param_register_float("control.yaw_damping", g.yaw_damping, 0.0, 2.0, "Yaw rate damping gain (suppress limit-cycle oscillation)");
-    param_register_float("control.lat_lookahead_gain", g.lat_lookahead_gain, 0.1, 3.0, "Lookahead time gain (s): lookahead=max(5m, speed*gain), Apollo-style target trajectory");
-    param_register_float("control.k_v_lat", g.k_v_lat, 0.0, 2.0, "LQR-style lateral velocity damping gain (anti-overshoot, replaces yaw_damping patch)");
-    param_register_float("control.k_vy", g.k_vy, 0.0, 2.0, "v_y_des position gain: v_y_des = k_vy*lat_error - k_vy_damp*v_lat");
-    param_register_float("control.k_vy_damp", g.k_vy_damp, 0.0, 2.0, "v_y_des velocity damping gain (D term of lateral PD)");
+    param_register_float_hot("control.pid_kp", g.cfg_kp, 0.0, 5000.0, "PID proportional gain");
+    param_register_float_hot("control.pid_ki", g.cfg_ki, 0.0, 1000.0, "PID integral gain");
+    param_register_float_hot("control.pid_kd", g.cfg_kd, 0.0, 2000.0, "PID derivative gain");
+    param_register_float_hot("control.cruise_speed", g.cfg_cruise_speed, 1.0, 50.0, "Target cruise speed m/s");
+    param_register_float_hot("control.lat_kp", g.lat_kp, 0.0, 2.0, "Lateral P gain");
+    param_register_float_hot("control.lat_kd_heading", g.lat_kd_heading, 0.0, 5.0, "Heading damping gain");
+    param_register_float_hot("control.yaw_damping", g.yaw_damping, 0.0, 2.0, "Yaw rate damping gain (suppress limit-cycle oscillation)");
+    param_register_float_hot("control.lat_lookahead_gain", g.lat_lookahead_gain, 0.1, 3.0, "Lookahead time gain (s): lookahead=max(5m, speed*gain), Apollo-style target trajectory");
+    param_register_float_hot("control.k_v_lat", g.k_v_lat, 0.0, 2.0, "LQR-style lateral velocity damping gain (anti-overshoot, replaces yaw_damping patch)");
+    param_register_float_hot("control.k_vy", g.k_vy, 0.0, 2.0, "v_y_des position gain: v_y_des = k_vy*lat_error - k_vy_damp*v_lat");
+    param_register_float_hot("control.k_vy_damp", g.k_vy_damp, 0.0, 2.0, "v_y_des velocity damping gain (D term of lateral PD)");
     /* ManeuverTracker 通用机动跟随器调参（默认值 = Python 原型字面量） */
-    param_register_float("control.mv_heading_gate_rad",  g.mv_params.heading_gate_rad,  0.0, 3.14, "Maneuver D/R boundary heading gate (rad)");
-    param_register_float("control.mv_diverge_guard_rad", g.mv_params.diverge_guard_rad, 0.0, 3.14, "Maneuver exec/car heading diverge guard (rad)");
-    param_register_float("control.mv_lookahead_m",       g.mv_params.lookahead_m,        0.5, 8.0,  "Maneuver lateral lookahead arc (m)");
-    param_register_float("control.mv_speed_scan_m",      g.mv_params.speed_scan_m,       1.0, 20.0, "Maneuver target-speed min|v| scan window (m)");
-    param_register_float("control.mv_speed_floor_mps",   g.mv_params.speed_floor_mps,    0.5, 5.0,  "Maneuver target-speed floor (m/s)");
-    param_register_float("control.mv_gear_v_threshold",  g.mv_params.gear_v_threshold,   0.1, 1.0,  "Maneuver gear-intent |v| threshold");
-    param_register_float("control.mv_gear_pending_speed",g.mv_params.gear_pending_speed, 0.1, 3.0,  "Maneuver gear-change brake speed threshold");
-    param_register_float("control.mv_lat_gain_dh",       g.mv_params.lat_gain_dh,        0.0, 3.0,  "Maneuver heading-error feedback gain");
-    param_register_float("control.mv_lat_gain_elat",     g.mv_params.lat_gain_elat,      0.0, 2.0,  "Maneuver body-frame lateral-error gain");
-    param_register_float("control.mv_max_steer",         g.mv_params.max_steer,          0.1, 0.8,  "Maneuver max steer (rad)");
+    param_register_float_hot("control.mv_heading_gate_rad",  g.mv_params.heading_gate_rad,  0.0, 3.14, "Maneuver D/R boundary heading gate (rad)");
+    param_register_float_hot("control.mv_diverge_guard_rad", g.mv_params.diverge_guard_rad, 0.0, 3.14, "Maneuver exec/car heading diverge guard (rad)");
+    param_register_float_hot("control.mv_lookahead_m",       g.mv_params.lookahead_m,        0.5, 8.0,  "Maneuver lateral lookahead arc (m)");
+    param_register_float_hot("control.mv_speed_scan_m",      g.mv_params.speed_scan_m,       1.0, 20.0, "Maneuver target-speed min|v| scan window (m)");
+    param_register_float_hot("control.mv_speed_floor_mps",   g.mv_params.speed_floor_mps,    0.5, 5.0,  "Maneuver target-speed floor (m/s)");
+    param_register_float_hot("control.mv_gear_v_threshold",  g.mv_params.gear_v_threshold,   0.1, 1.0,  "Maneuver gear-intent |v| threshold");
+    param_register_float_hot("control.mv_gear_pending_speed",g.mv_params.gear_pending_speed, 0.1, 3.0,  "Maneuver gear-change brake speed threshold");
+    param_register_float_hot("control.mv_lat_gain_dh",       g.mv_params.lat_gain_dh,        0.0, 3.0,  "Maneuver heading-error feedback gain");
+    param_register_float_hot("control.mv_lat_gain_elat",     g.mv_params.lat_gain_elat,      0.0, 2.0,  "Maneuver body-frame lateral-error gain");
+    param_register_float_hot("control.mv_max_steer",         g.mv_params.max_steer,          0.1, 0.8,  "Maneuver max steer (rad)");
 
     /* LTV MPC 横向控制器调参（默认启用；全部支持 flowctl param set 热重载）。
      * 用字面默认值注册（不用 g.ltv_mpc_cfg.*）：registry 在此刻 g.ltv_mpc_cfg
      * 仍为 0 初始化（init 的 default_config 在更后面才调用），若用 g.* 会注册
      * 成 0 导致默认失效。run() 每帧按 registry 值重新装配 MPC 配置。 */
-    param_register_float("control.mpc_dt",          0.025,  0.005, 0.1,   "LTV MPC 离散步长 (s)，应≈控制周期 40Hz=0.025");
-    param_register_float("control.mpc_horizon",     60.0,   5.0,   (double)LTV_MPC_MAX_HORIZON, "LTV MPC 预测步数");
-    param_register_float("control.mpc_max_dsteer",  0.5,    0.05,  3.0,   "LTV MPC 最大转向速率 (rad/s)");
-    param_register_float("control.mpc_q_delta",     1.0,    0.0,   20.0,  "LTV MPC 转角状态权重 (抑制大转角)");
-    param_register_float("control.mpc_qf_y",        20.0,   0.0,   100.0, "LTV MPC 终端横向误差权重");
-    param_register_float("control.mpc_qf_psi",      160.0,  0.0,   400.0, "LTV MPC 终端航向误差权重");
-    param_register_float("control.ltv_q_y",         10.0,   0.0,   100.0, "LTV MPC 横向误差权重");
-    param_register_float("control.ltv_q_psi",       80.0,   0.0,   400.0, "LTV MPC 航向误差权重");
-    param_register_float("control.ltv_r_ddelta",    1.0,    0.0,   20.0,  "LTV MPC 转向速率权重 (平顺性)");
+    param_register_float_hot("control.mpc_dt",          0.025,  0.005, 0.1,   "LTV MPC 离散步长 (s)，应≈控制周期 40Hz=0.025");
+    param_register_float_hot("control.mpc_horizon",     60.0,   5.0,   (double)LTV_MPC_MAX_HORIZON, "LTV MPC 预测步数");
+    param_register_float_hot("control.mpc_max_dsteer",  0.5,    0.05,  3.0,   "LTV MPC 最大转向速率 (rad/s)");
+    param_register_float_hot("control.mpc_q_delta",     1.0,    0.0,   20.0,  "LTV MPC 转角状态权重 (抑制大转角)");
+    param_register_float_hot("control.mpc_qf_y",        20.0,   0.0,   100.0, "LTV MPC 终端横向误差权重");
+    param_register_float_hot("control.mpc_qf_psi",      160.0,  0.0,   400.0, "LTV MPC 终端航向误差权重");
+    param_register_float_hot("control.ltv_q_y",         10.0,   0.0,   100.0, "LTV MPC 横向误差权重");
+    param_register_float_hot("control.ltv_q_psi",       80.0,   0.0,   400.0, "LTV MPC 航向误差权重");
+    param_register_float_hot("control.ltv_r_ddelta",    1.0,    0.0,   20.0,  "LTV MPC 转向速率权重 (平顺性)");
 
     /* 运行时从 param_registry 读取 (支持 flowctl param set 热重载)。
      * 全新初始化时此值等于上方注册的默认值（即 JSON 值或代码默认值）；
