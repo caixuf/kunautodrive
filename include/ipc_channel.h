@@ -113,10 +113,13 @@ extern "C" {
  *   （仍持有引用时）。回调内不得 close/stop 本通道（stop 要
  *   join 接收线程并等回调返回，自调用会自死锁，内部检测到
  *   后拒绝执行并打日志，句柄保持原状态）。
- * - close 排空在途操作、并发 stopper 等待均无界（强拆即
- *   use-after-unmap，不做超时强拆），但不静默：每 5s 打
- *   WARN 点名 in_flight 数与 channel 名，在途操作/回调挂死
- *   时可定位（R5）。
+ * - close 排空在途操作、并发 stopper 等待、主 stopper join
+ *   接收线程均无界（强拆即 use-after-unmap，不做超时强拆），
+ *   但不静默：按 monotonic 墙钟每约 5s 打 WARN 点名 channel
+ *   名（排空另带 in_flight 数），在途操作/回调挂死时可定位
+ *   （R5/R6；非 glibc POSIX 无 timed join，该平台 join 阶段
+ *   静默）。WARN 写 stderr，stderr 管道满时可反压等待线程
+ *   （fail-safe 方向，已登记）。
  * - start 已在 RUNNING 时幂等返回 0；stop 正在进行时 start
  *   返回 ERR_IO（busy），调用方稍后重试，不静默双启接收线程。
  *   stop 等在途回调返回，回调挂死则 stop 挂死（回调契约）。

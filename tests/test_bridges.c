@@ -1351,6 +1351,46 @@ static void test_ipc_name_depth_limits(void) {
            "backslash arena name accepted (create)");
     ASSERT(shm_arena_open_epoch("bad\\arena", 1) == NULL,
            "backslash arena name accepted (open)");
+    /* R6: arena create/open share one name gate. Before R6
+     * open only rejected backslash, so slash/control/overlong
+     * names create refused could still be probed via open. */
+    ASSERT(shm_arena_create_epoch("bad/arena", 1, 4096, 1) == NULL,
+           "slash arena name accepted (create)");
+    ASSERT(shm_arena_open_epoch("bad/arena", 1) == NULL,
+           "slash arena name accepted (open)");
+    ASSERT(shm_arena_open_epoch("/bad/arena", 1) == NULL,
+           "inner-slash arena name accepted (open)");
+    ASSERT(shm_arena_create_epoch("bad\x01arena", 1, 4096, 1) == NULL,
+           "control-char arena name accepted (create)");
+    ASSERT(shm_arena_open_epoch("bad\x01arena", 1) == NULL,
+           "control-char arena name accepted (open)");
+    ASSERT(shm_arena_open_epoch("/", 1) == NULL,
+           "bare-slash arena name accepted (open)");
+    {
+        char arena_long[160];
+        memset(arena_long, 'a', 127);
+        arena_long[127] = '\0';  /* normalized 128: truncates */
+        ASSERT(shm_arena_create_epoch(arena_long, 1, 4096, 1) == NULL,
+               "overlong arena name accepted (create)");
+        ASSERT(shm_arena_open_epoch(arena_long, 1) == NULL,
+               "overlong arena name accepted (open)");
+        /* Boundary: 126 chars (normalized 127) creates and
+         * opens, with and without the leading slash. */
+        memset(arena_long, 'a', 126);
+        arena_long[126] = '\0';
+        char suffix[32];
+        snprintf(suffix, sizeof(suffix), "_r6_%ld", (long)getpid());
+        memcpy(arena_long + 126 - strlen(suffix), suffix,
+               strlen(suffix));
+        ShmArena* aw = shm_arena_create_epoch(arena_long, 1, 4096, 7);
+        ASSERT(aw != NULL, "boundary arena name refused (create)");
+        char arena_slash[160];
+        snprintf(arena_slash, sizeof(arena_slash), "/%s", arena_long);
+        ShmArena* ar = shm_arena_open_epoch(arena_slash, 7);
+        if (ar) shm_arena_destroy(ar, false);
+        shm_arena_destroy(aw, true);
+        ASSERT(ar != NULL, "leading-slash arena open refused");
+    }
     ASSERT(ipc_channel_open("", IPC_ROLE_PUBLISHER, 8) == NULL,
            "empty name accepted");
     /* Boundary values must work: 96-char name, max depth. */
@@ -1612,6 +1652,65 @@ static void test_ipc_start_stop_state_machine(void) {
     PASS();
 }
 
+
+/* R6: the main stopper's join must WARN, not just bystanders.
+ * One stopper, callback sleeps 6s: stop blocks in join, and
+ * stderr must carry the ~5s WARN naming the channel. Before
+ * R6 this exact shape was silent (reviewer probe). */
+typedef struct { _Atomic int entered; } R6SlowCb;
+static void r6_slow_cb(const Message* msg, void* ud) {
+    (void)msg;
+    R6SlowCb* c = (R6SlowCb*)ud;
+    atomic_store_explicit(&c->entered, 1, memory_order_release);
+    for (int i = 0; i < 60; i++) usleep(100000);  /* 6s */
+}
+static void test_ipc_stop_join_warn_single_stopper(void) {
+    TEST("ipc lifecycle: single stopper join WARN (R6)");
+    char channel[96];
+    stale_test_channel_name(channel, sizeof(channel), "joinwarn");
+    stale_test_unlink(channel);
+    IpcChannel* pub = ipc_channel_open(channel, IPC_ROLE_PUBLISHER, 8);
+    IpcChannel* sub = ipc_channel_open(channel, IPC_ROLE_SUBSCRIBER, 8);
+    ASSERT(pub != NULL && sub != NULL, "open failed");
+    R6SlowCb c; atomic_init(&c.entered, 0);
+    ipc_channel_subscribe(sub, r6_slow_cb, &c);
+    ASSERT(ipc_channel_start(sub) == 0, "start failed");
+    int v = 1;
+    ASSERT(ipc_channel_publish(pub, "t/joinwarn", "pub", &v,
+                               sizeof(v)) == 0, "publish failed");
+    for (int i = 0; i < 50 &&
+         !atomic_load_explicit(&c.entered, memory_order_acquire); i++)
+        usleep(100000);
+    ASSERT(atomic_load_explicit(&c.entered, memory_order_acquire),
+           "callback never entered");
+    int pipefd[2];
+    ASSERT(pipe(pipefd) == 0, "pipe failed");
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    dup2(pipefd[1], STDERR_FILENO);
+    uint64_t t0 = r4_now_ms();
+    ipc_channel_stop(sub);  /* single stopper: blocks in join */
+    uint64_t elapsed_ms = r4_now_ms() - t0;
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    close(pipefd[1]);
+    char buf[1024] = {0};
+    ssize_t n = read(pipefd[0], buf, sizeof(buf) - 1);
+    close(pipefd[0]);
+    if (n > 0) buf[n] = '\0';
+    ipc_channel_close(sub);
+    ipc_channel_close(pub);
+    stale_test_unlink(channel);
+    ASSERT(elapsed_ms >= 5000, "stop returned in %llums, join skipped",
+           (unsigned long long)elapsed_ms);
+    ASSERT(strstr(buf, "joining recv thread") != NULL,
+           "no join WARN on stderr: '%s'", buf);
+    ASSERT(strstr(buf, channel) != NULL,
+           "join WARN does not name channel: '%s'", buf);
+    PASS();
+}
+
 typedef struct {
     char name[96];
     uint64_t epoch;
@@ -1794,6 +1893,7 @@ int main(void) {
     test_ipc_publisher_lock_bounded();
     test_ipc_lifecycle_close_concurrent();
     test_ipc_start_stop_state_machine();
+    test_ipc_stop_join_warn_single_stopper();
     test_shm_arena_create_serialized_replace();
     test_transport_fallback_retry_recovers();
 #endif

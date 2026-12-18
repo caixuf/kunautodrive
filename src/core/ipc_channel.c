@@ -141,6 +141,38 @@ static bool ipc_name_depth_valid(const char* channel_name,
     return true;
 }
 
+
+/* Unbounded-wait diagnostics (R5/R6): close drain, concurrent
+ * stopper wait and the main stopper's recv-thread join are all
+ * unbounded by contract (force-teardown is use-after-unmap),
+ * but none of them may be silent. Warn cadence is measured on
+ * the monotonic wall clock, not by counting 1ms poll loops
+ * (R6: loop counting drifts under load and the "5s" wording
+ * was only approximate). Elapsed in the message is the real
+ * waited time. Note: the WARN goes to stderr; a full stderr
+ * pipe can back-pressure the waiting thread (fail-safe
+ * direction, registered, not silently bounded). */
+#define IPC_WAIT_WARN_INTERVAL_US 5000000ULL
+typedef struct {
+    uint64_t start_us;
+    uint64_t next_warn_us;
+} IpcWaitWarn;
+static void ipc_wait_warn_init(IpcWaitWarn* w) {
+    w->start_us = clock_now_monotonic_wall_us();
+    w->next_warn_us = w->start_us + IPC_WAIT_WARN_INTERVAL_US;
+}
+/* True (with real elapsed seconds) once per warn interval. */
+static bool ipc_wait_warn_due(IpcWaitWarn* w, uint64_t* elapsed_sec) {
+    uint64_t now = clock_now_monotonic_wall_us();
+    if (now < w->next_warn_us) return false;
+    uint64_t elapsed = now - w->start_us;
+    *elapsed_sec = elapsed / 1000000ULL;
+    w->next_warn_us = w->start_us +
+        (elapsed / IPC_WAIT_WARN_INTERVAL_US + 1) *
+            IPC_WAIT_WARN_INTERVAL_US;
+    return true;
+}
+
 /* 槽内消息的结构完整性（防外来/撕裂写入被当正常消息解析）。 */
 static bool ipc_message_shape_valid(const Message* msg) {
     if (msg->data_size > MSG_ARENA_MAX_PAYLOAD_SIZE) return false;
@@ -837,7 +869,8 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
  * thread outside the lock; concurrent stoppers wait for the
  * STOPPING -> STOPPED transition instead of double-joining. */
 static void win_stop_internal(IpcChannel* ch) {
-    int stop_wait_ms = 0;  /* R5: unbounded wait, but not silent */
+    IpcWaitWarn stop_warn;  /* unbounded wait, but not silent */
+    ipc_wait_warn_init(&stop_warn);
     for (;;) {
         win_state_lock(ch);
         if (ch->recv_state == 0) {  /* stopped */
@@ -847,11 +880,12 @@ static void win_stop_internal(IpcChannel* ch) {
         if (ch->recv_state == 2) {  /* another thread is stopping */
             win_state_unlock(ch);
             Sleep(1);
-            if (++stop_wait_ms % 5000 == 0)
-                fprintf(stderr, "[ipc_channel] stop waiting %ds for "
+            uint64_t waited_sec = 0;
+            if (ipc_wait_warn_due(&stop_warn, &waited_sec))
+                fprintf(stderr, "[ipc_channel] stop waiting %llus for "
                                 "concurrent stopper (channel '%s'); "
                                 "recv callback may be hung\n",
-                        stop_wait_ms / 1000, ch->channel_name);
+                        (unsigned long long)waited_sec, ch->channel_name);
             continue;
         }
         ch->recv_state = 2;
@@ -860,7 +894,23 @@ static void win_stop_internal(IpcChannel* ch) {
         if (ch->event_handle) SetEvent(ch->event_handle);
         win_state_unlock(ch);
         if (thread) {
-            WaitForSingleObject(thread, INFINITE);
+            /* Main stopper join (R6): timed wait + WARN, same
+             * cadence as the bystander waits. A hung callback
+             * blocks here, not in the drain loop, so this is
+             * the wait that must not be silent. Still unbounded:
+             * abandoning the thread would race unmap/free. */
+            IpcWaitWarn join_warn;
+            ipc_wait_warn_init(&join_warn);
+            while (WaitForSingleObject(thread, 5000) == WAIT_TIMEOUT) {
+                uint64_t waited_sec = 0;
+                if (ipc_wait_warn_due(&join_warn, &waited_sec))
+                    fprintf(stderr, "[ipc_channel] stop waiting %llus "
+                                    "joining recv thread (channel "
+                                    "'%s'); recv callback may be "
+                                    "hung\n",
+                            (unsigned long long)waited_sec,
+                            ch->channel_name);
+            }
             CloseHandle(thread);
         }
         win_state_lock(ch);
@@ -918,14 +968,16 @@ void ipc_channel_close(IpcChannel* ch) {
      * health/recv/subscribe may be mid-flight): they either
      * complete against the still-mapped segment or have already
      * failed on the closing flag. */
-    int drain_wait_ms = 0;  /* R5: unbounded wait, but not silent */
+    IpcWaitWarn drain_warn;  /* unbounded wait, but not silent */
+    ipc_wait_warn_init(&drain_warn);
     while (atomic_load_explicit(&ch->in_flight, memory_order_acquire) > 0) {
         Sleep(1);
-        if (++drain_wait_ms % 5000 == 0)
-            fprintf(stderr, "[ipc_channel] close draining %ds: %d "
+        uint64_t waited_sec = 0;
+        if (ipc_wait_warn_due(&drain_warn, &waited_sec))
+            fprintf(stderr, "[ipc_channel] close draining %llus: %d "
                             "in-flight op(s) still running (channel "
                             "'%s'); waiting, not force-unmapping\n",
-                    drain_wait_ms / 1000,
+                    (unsigned long long)waited_sec,
                     atomic_load_explicit(&ch->in_flight,
                                          memory_order_acquire),
                     ch->channel_name);
@@ -1836,7 +1888,8 @@ IpcChannel* ipc_channel_open(const char* channel_name, IpcRole role,
 /* Internal stop: joins recv thread outside state_mutex;
  * concurrent stoppers wait for STOPPING -> STOPPED. */
 static void ipc_stop_internal(IpcChannel* ch) {
-    int stop_wait_ms = 0;  /* R5: unbounded wait, but not silent */
+    IpcWaitWarn stop_warn;  /* unbounded wait, but not silent */
+    ipc_wait_warn_init(&stop_warn);
     for (;;) {
         ipc_state_lock(ch);
         if (ch->recv_state == 0) {
@@ -1846,18 +1899,52 @@ static void ipc_stop_internal(IpcChannel* ch) {
         if (ch->recv_state == 2) {
             ipc_state_unlock(ch);
             usleep(1000);
-            if (++stop_wait_ms % 5000 == 0)
-                fprintf(stderr, "[ipc_channel] stop waiting %ds for "
+            uint64_t waited_sec = 0;
+            if (ipc_wait_warn_due(&stop_warn, &waited_sec))
+                fprintf(stderr, "[ipc_channel] stop waiting %llus for "
                                 "concurrent stopper (channel '%s'); "
                                 "recv callback may be hung\n",
-                        stop_wait_ms / 1000, ch->channel_name);
+                        (unsigned long long)waited_sec, ch->channel_name);
             continue;
         }
         ch->recv_state = 2;
         atomic_store_explicit(&ch->recv_running, 0, memory_order_release);
         pthread_t thread = ch->recv_thread;
         ipc_state_unlock(ch);
+        /* Main stopper join (R6): timed join + WARN, same
+         * cadence as the bystander waits. A hung callback
+         * blocks here, not in the close drain loop, so this
+         * is the wait that must not be silent. Still
+         * unbounded: abandoning the thread would race
+         * unmap/free. Non-glibc POSIX has no timed join;
+         * there the join stays silent (header contract). */
+#if defined(__GLIBC__)
+        {
+            IpcWaitWarn join_warn;
+            ipc_wait_warn_init(&join_warn);
+            for (;;) {
+                struct timespec deadline;
+                clock_gettime(CLOCK_MONOTONIC, &deadline);
+                deadline.tv_sec += 5;
+                int rc = pthread_timedjoin_np(thread, NULL, &deadline);
+                if (rc == 0) break;
+                if (rc != ETIMEDOUT) {
+                    pthread_join(thread, NULL);
+                    break;
+                }
+                uint64_t waited_sec = 0;
+                if (ipc_wait_warn_due(&join_warn, &waited_sec))
+                    fprintf(stderr, "[ipc_channel] stop waiting %llus "
+                                    "joining recv thread (channel "
+                                    "'%s'); recv callback may be "
+                                    "hung\n",
+                            (unsigned long long)waited_sec,
+                            ch->channel_name);
+            }
+        }
+#else
         pthread_join(thread, NULL);
+#endif
         ipc_state_lock(ch);
         ch->recv_state = 0;
         ipc_state_unlock(ch);
@@ -1911,14 +1998,16 @@ void ipc_channel_close(IpcChannel* ch) {
      * payload outside state_mutex is counted here, so arena
      * destroy/unmap below can never race it. Ops that arrive
      * after the closing transition fail explicitly. */
-    int drain_wait_ms = 0;  /* R5: unbounded wait, but not silent */
+    IpcWaitWarn drain_warn;  /* unbounded wait, but not silent */
+    ipc_wait_warn_init(&drain_warn);
     while (atomic_load_explicit(&ch->in_flight, memory_order_acquire) > 0) {
         usleep(1000);
-        if (++drain_wait_ms % 5000 == 0)
-            fprintf(stderr, "[ipc_channel] close draining %ds: %d "
+        uint64_t waited_sec = 0;
+        if (ipc_wait_warn_due(&drain_warn, &waited_sec))
+            fprintf(stderr, "[ipc_channel] close draining %llus: %d "
                             "in-flight op(s) still running (channel "
                             "'%s'); waiting, not force-unmapping\n",
-                    drain_wait_ms / 1000,
+                    (unsigned long long)waited_sec,
                     atomic_load_explicit(&ch->in_flight,
                                          memory_order_acquire),
                     ch->channel_name);

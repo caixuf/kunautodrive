@@ -97,6 +97,29 @@ static int arena_create_lock(const char* shm_name) {
 }
 #endif
 
+#if !defined(_WIN32)
+/* One name contract for create and open (R6): optional single
+ * leading '/', no other '/', no backslash (Windows named-object
+ * separator), no control characters, and the normalized name
+ * must fit SHM_ARENA_NAME_MAX without truncation. Before R6
+ * open only rejected backslash, so a name create refused could
+ * still be probed through open (POSIX shm_open mostly failed
+ * it anyway; the contract, not the OS, is the gate). */
+static bool arena_name_valid(const char* name) {
+    if (!name || !name[0]) return false;
+    const char* p = name[0] == '/' ? name + 1 : name;
+    if (!p[0]) return false;  /* "/" alone names nothing */
+    for (const char* q = p; *q; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f)
+            return false;
+    }
+    if (strlen(name) + (name[0] == '/' ? 0 : 1) >= SHM_ARENA_NAME_MAX)
+        return false;
+    return true;
+}
+#endif
+
 static size_t align_up_sz(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
 }
@@ -110,11 +133,7 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     (void)epoch;
     return NULL;
 #else
-    /* Backslash rejected like ipc_channel names (R5): Windows
-     * named-object namespace separator, one contract both sides. */
-    if (!name || !name[0] || strchr(name + (name[0] == '/' ? 1 : 0), '/') ||
-        strchr(name, '\\'))
-        return NULL;
+    if (!arena_name_valid(name)) return NULL;
     if (data_capacity == 0) data_capacity = SHM_ARENA_DEFAULT_CAPACITY;
     if (data_capacity > SHM_ARENA_MAX_CAPACITY) return NULL;
     data_capacity = align_up_sz(data_capacity, 4096u);
@@ -124,11 +143,6 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
     a->fd = -1;
     a->is_writer = true;
     normalize_shm_name(name, a->shm_name, sizeof(a->shm_name));
-    /* Reject names that would truncate into another arena's. */
-    if (strlen(name) + (name[0] == '/' ? 0 : 1) >= sizeof(a->shm_name)) {
-        free(a);
-        return NULL;
-    }
 
     int lock_fd = arena_create_lock(a->shm_name);
     if (lock_fd < 0) {
@@ -225,16 +239,12 @@ ShmArena* shm_arena_open_epoch(const char* name, uint64_t epoch) {
     (void)name;
     return NULL;
 #else
-    if (!name || !name[0] || strchr(name, '\\')) return NULL;
+    if (!arena_name_valid(name)) return NULL;
     ShmArena* a = (ShmArena*)calloc(1, sizeof(ShmArena));
     if (!a) return NULL;
     a->fd = -1;
     a->is_writer = false;
     normalize_shm_name(name, a->shm_name, sizeof(a->shm_name));
-    if (strlen(name) + (name[0] == '/' ? 0 : 1) >= sizeof(a->shm_name)) {
-        free(a);
-        return NULL;
-    }
 
     a->fd = shm_open(a->shm_name, O_RDONLY, 0);
     if (a->fd < 0) {

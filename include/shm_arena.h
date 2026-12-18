@@ -45,7 +45,10 @@ typedef struct ShmArena ShmArena;
  * creator wins and earlier writers keep their (now unnamed)
  * mapping. Names that would truncate, or capacities above the
  * internal cap, are rejected explicitly (NULL), never silently
- * aliased to another arena. */
+ * aliased to another arena.
+ * Name contract (create and open share one gate, R6): optional
+ * single leading '/', no other '/', no backslash, no control
+ * characters, normalized length < SHM_ARENA_NAME_MAX. */
 ShmArena* shm_arena_create(const char* name, uint32_t arena_id, size_t data_capacity);
 
 /**
@@ -61,7 +64,9 @@ ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
 /** Create an auto-named POSIX SHM arena unique to this process/instance. */
 ShmArena* shm_arena_create_auto(uint32_t arena_id, size_t data_capacity);
 
-/** Open an existing named POSIX SHM arena (reader, read-only mapping). */
+/** Open an existing named POSIX SHM arena (reader, read-only
+ * mapping). Same name contract as create (see above): names
+ * create would refuse are refused here too, not probed. */
 ShmArena* shm_arena_open(const char* name);
 
 /** Open an arena only if its header epoch matches (reader). */
