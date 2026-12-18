@@ -12,6 +12,7 @@ import { toTopo } from './mapPreview.js';
 import { computeDrivingStatus } from './vis/hud/DrivingStatus.js';
 import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
+import { createFreshnessTracker, formatDataAge, freshnessReasonText } from './freshness.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
 try {
@@ -671,7 +672,10 @@ var _lastDataTime = 0;          // 上次收到数据的时间戳（performance.
 var _dataStaleTimer = null;     // 数据超时检测定时器
 var _reconnectDelay = 2000;     // 当前重连间隔（指数退避）
 var _maxReconnectDelay = 30000; // 最大重连间隔 30s
-var _staleThreshold = 3500;     // >3.5s 无数据认为 stale
+var _staleThreshold = 3500;     // >3.5s 无推进认为 stale（新鲜度阈值，见 freshness.js）
+var _freshness = createFreshnessTracker({ thresholdMs: _staleThreshold });
+var _freshnessResult = null;    // 最近一次新鲜度判读（UI 只消费它渲染）
+var _lastFreshnessRenderKey = ''; // 节点列表随新鲜度重渲染的去重键
 
 // Load saved state
 try {
@@ -743,31 +747,117 @@ function _set3DStaleMessage(show, text) {
     (text || '已有几秒未收到服务器数据。') + '</div>';
 }
 
-function _markDataFresh() {
-  _lastDataTime = performance.now();
-  _set3DStaleMessage(false);
-}
-
-function _checkDataStale() {
-  var age = performance.now() - _lastDataTime;
-  if (_lastDataTime > 0 && age > _staleThreshold) {
-    setConnStatus('warn', '● 超时 ' + Math.round(age / 1000) + '秒');
-    _set3DStaleMessage(true, '已 ' + Math.round(age / 1000) + ' 秒未收到数据');
-  }
-}
-
-function applyLiveStatus(d) {
-  _markDataFresh();
+/* ── 新鲜度渲染（F0-C3/D1）──
+ * 判读全部在 freshness.js 纯状态机里，单处实现；这里只把 state 翻译成
+ * pill / 详情行 / 拓扑徽标与降级类，HUD 诊断芯片与节点 alive 呈现读
+ * 同一份 _freshnessResult，保证各处口径一致：陈旧时不许任何一处报绿。 */
+function _renderFreshness(result, opts) {
+  opts = opts || {};
+  _freshnessResult = result;
+  if (result.shouldResetTimeout) _lastDataTime = performance.now();
+  document.body.setAttribute('data-freshness', result.state);
   var wm = document.getElementById('demo-watermark');
-  if (!d || typeof d !== 'object') { setConnStatus('live','● 已连接'); if (wm) wm.style.display='none'; return; }
-  if (d.source === 'demo') { setConnStatus('live','● 演示模式'); if (wm) wm.style.display=''; return; }
-  if (wm) wm.style.display='none';
-  if (d.stale === true) {
-    var age = (typeof d.age_sec === 'number') ? (' '+Math.round(d.age_sec)+'秒') : '';
-    setConnStatus('warn','● 缓存'+age);
-  } else {
-    setConnStatus('live','● 已连接');
+  var detail = document.getElementById('freshness-detail');
+  var badge = document.getElementById('topo-freshness-badge');
+  var topo = document.getElementById('topo');
+  var pill = document.getElementById('conn-dot');
+  var ageText = formatDataAge(result.dataAgeSec);
+  var reasonText = freshnessReasonText(result.reason);
+  var detailText = '';
+  var badgeText = '';
+  var degraded = false;
+  if (result.state === 'live') {
+    setConnStatus('live', '● 已连接');
+    detailText = '实时数据 · ' + reasonText;
+    _set3DStaleMessage(false);
+  } else if (result.state === 'stale') {
+    setConnStatus('warn', '● 数据陈旧' + (ageText ? ' ' + ageText : ''));
+    detailText = '数据年龄 ' + (ageText || '未知') + ' · ' + reasonText + ' · 节点状态为最后已知值';
+    badgeText = '数据陈旧' + (ageText ? ' ' + ageText : '');
+    degraded = true;
+  } else if (result.state === 'disconnected') {
+    setConnStatus('warn', opts.pillText || '● 重连中...');
+    detailText = '连接断开' + (ageText ? ' · 数据年龄 ' + ageText : '') + ' · 节点状态为最后已知值';
+    badgeText = '连接断开';
+    degraded = true;
+  } else if (result.state === 'demo') {
+    setConnStatus('live', '● 演示模式');
+    detailText = '演示数据，非实时链路';
+  } else { // unknown：证据不足不报绿
+    setConnStatus('warn', '● 校验数据中');
+    detailText = reasonText;
+    badgeText = '新鲜度校验中';
   }
+  if (wm) wm.style.display = result.state === 'demo' ? '' : 'none';
+  if (detail) {
+    detail.textContent = detailText;
+    detail.className = 'freshness-detail freshness-' + result.state;
+  }
+  if (badge) {
+    badge.textContent = badgeText;
+    badge.style.display = badgeText ? '' : 'none';
+    badge.className = 'freshness-badge freshness-' + result.state;
+  }
+  if (topo) topo.classList.toggle('is-stale', degraded);
+  if (pill) pill.title = detailText;
+  // HUD 诊断芯片与节点列表在无新帧时不会被 updateAll 刷新（如仿真停了、
+  // SSE 静默），必须随新鲜度判读同步，否则 pill 报陈旧、芯片/节点还报喜。
+  if (result.state === 'stale') {
+    _dhChip('dh-diag', '数据陈旧' + (ageText ? ' ' + ageText : ''),
+      (typeof result.dataAgeSec === 'number' && result.dataAgeSec > 30) ? 'crit' : 'warn');
+  } else if (result.state === 'unknown') {
+    _dhChip('dh-diag', '数据校验中', 'warn');
+  } else if (result.state === 'disconnected') {
+    _dhChip('dh-diag', '连接断开', 'crit');
+  }
+  var renderKey = result.state + ':' + Math.round(result.dataAgeSec || 0);
+  if (renderKey !== _lastFreshnessRenderKey) {
+    _lastFreshnessRenderKey = renderKey;
+    _renderNodeStatus();
+  }
+  return result;
+}
+
+/* 本地时钟判读：链路静默（无新帧）时靠 tick 判陈旧并刷新年龄显示。
+ * 用户主动暂停时数据本就冻结，不判陈旧（恢复后由推进证据重新判读）。 */
+function _checkDataStale() {
+  if (paused) return;
+  var prev = _freshnessResult;
+  var result = _freshness.tick(performance.now(), !!eventSource);
+  if (result && result !== prev) _renderFreshness(result);
+}
+
+/* 每帧载荷的新鲜度入口：不再无条件信任后端 stale 自报，也不再收到
+ * 一包就重置超时——重置只发生在判读为 live 且信号真正推进时。 */
+function applyLiveStatus(d) {
+  return _renderFreshness(_freshness.observe(d, performance.now(), Date.now()));
+}
+
+/* 节点状态列表：updateMetrics 与新鲜度状态变化时共用一处渲染。 */
+function _renderNodeStatus() {
+  var el = document.getElementById('node-status');
+  if (!el) return;
+  var ns = topoData.nodes || [];
+  el.innerHTML = ns.map(function(n) {
+    var ap = _alivePresentation(n);
+    var apText = n.alive === false ? (ap.icon + ' 离线')
+      : (ap.label === '运行中' ? (ap.icon + ' PID ' + (n.pid||'—'))
+        : (ap.icon + ' 陈旧 · PID ' + (n.pid||'—')));
+    return '<div class="stat-row"><span>'+(n.name||'?')+'</span>'+
+      '<span style="color:'+ap.color+';cursor:pointer" onclick="showNodeDetail(\''+(n.name||'')+'\')">'+
+      apText+'</span></div>';
+  }).join('') || '<span style="color:#484f58">暂无节点</span>';
+}
+
+/* 节点 alive 的统一呈现：新鲜度陈旧/断连时，alive 只是最后已知值，
+ * 不许继续绿「运行中」报喜。节点列表与详情面板共用这一处。 */
+function _alivePresentation(n) {
+  if (n.alive === false) return { color: '#f85149', icon: '💀', label: '离线' };
+  var st = _freshnessResult && _freshnessResult.state;
+  if (st === 'stale' || st === 'disconnected') {
+    return { color: '#d29922', icon: '◐', label: '陈旧（最后已知运行）' };
+  }
+  return { color: '#3fb950', icon: '🟢', label: '运行中' };
 }
 
 function topicFilter() {
@@ -1467,9 +1557,7 @@ function doSimulate() {
     ]
   };
   updateAll();
-  setConnStatus('live','● 演示模式');
-  var wm = document.getElementById('demo-watermark');
-  if (wm) wm.style.display = '';
+  applyLiveStatus(topoData);
   document.getElementById('vehicle-card').style.display = '';
 }
 
@@ -1523,8 +1611,8 @@ function startSSE() {
     }
     if (_pendingUpdate) _sseBurstDrops += 1;
     _latestSseRaw = e.data;
-    // 收到消息即刷新数据时间戳并重置退避
-    _markDataFresh();
+    // 收到消息只证明链路通（重置重连退避），不证明数据新鲜：
+    // 新鲜度由 rAF 里 applyLiveStatus 按推进证据判读，冻结帧不重置超时。
     _reconnectDelay = 2000;
     connectRetries = 0;
     if (!_pendingUpdate) {
@@ -1549,7 +1637,8 @@ function startSSE() {
   };
 
   eventSource.onerror = function() {
-    setConnStatus('warn','● 重连中...');
+    if (_freshness.getState() === 'demo') setConnStatus('warn','● 重连中...');
+    else _renderFreshness(_freshness.markDisconnected(performance.now()), { pillText: '● 重连中...' });
     if (eventSource) { eventSource.close(); eventSource = null; }
     if (sseRenewTimer) { clearTimeout(sseRenewTimer); sseRenewTimer = null; }
     if (_dataStaleTimer) { clearInterval(_dataStaleTimer); _dataStaleTimer = null; }
@@ -1558,8 +1647,12 @@ function startSSE() {
   };
 
   eventSource.onopen = function() {
-    setConnStatus('live','● 已连接');
-    _markDataFresh();
+    // 链路打开 ≠ 数据新鲜：不报绿、不重置超时，等推进证据判 live。
+    // 已有 live/stale 判读时不闪烁覆盖（如 270s 无感续订）。
+    var st = _freshness.getState();
+    if (!_freshnessResult || st === 'disconnected' || st === 'unknown') {
+      setConnStatus('warn','● 连接中 · 校验数据');
+    }
     _reconnectDelay = 2000;
     connectRetries = 0;
   };
@@ -1617,6 +1710,11 @@ async function doConnect() {
     }
     if (gameHud) gameHud.classList.remove('active');
   }
+  if (nextServerUrl !== serverUrl) {
+    // 换数据源：旧推进基线作废，避免拿上一台的 timestamp 对照判读。
+    _freshness.reset();
+    _freshnessResult = null;
+  }
   serverUrl = nextServerUrl;
   document.getElementById('url').value = serverUrl;
   saveState();
@@ -1666,6 +1764,12 @@ async function doConnect() {
 function doPause() {
   paused = !paused;
   document.getElementById('pause-btn').textContent = paused ? '▶ 继续' : '⏯ 暂停';
+  if (!paused && _freshness.getState() !== 'demo') {
+    // 恢复时暂停时长不算数据陈旧：清基线重新观察推进，先报校验中。
+    _freshness.reset();
+    _freshnessResult = null;
+    setConnStatus('warn', '● 连接中 · 校验数据');
+  }
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1827,6 +1931,23 @@ function _dhChip(id, text, tone) {
 function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
   var label = 'DIAG ' + rafMs.toFixed(0) + 'ms';
   var tone = 'ok';
+  // 新鲜度优先：陈旧时芯片必须与 pill 一致报陈旧，不许只报 SSE 延迟
+  // 甚至报 ok（D1 现场正是绿 pill + 橙延迟芯片自相矛盾）。
+  var fr = _freshnessResult;
+  if (fr && fr.state === 'stale') {
+    var ageText = formatDataAge(fr.dataAgeSec);
+    label = '数据陈旧' + (ageText ? ' ' + ageText : '');
+    tone = (typeof fr.dataAgeSec === 'number' && fr.dataAgeSec > 30) ? 'crit' : 'warn';
+    _dhChip('dh-diag', label, tone);
+    var staleEl = document.getElementById('dh-diag');
+    if (staleEl) staleEl.title = '数据新鲜度：' + freshnessReasonText(fr.reason)
+      + ' | simGap=' + simGapMs.toFixed(1) + 'ms · sseGap=' + sseGapMs.toFixed(1) + 'ms';
+    return;
+  }
+  if (fr && fr.state === 'unknown') {
+    _dhChip('dh-diag', '数据校验中', 'warn');
+    return;
+  }
   if (simGapMs > 200) {
     label = '后端卡顿 ' + Math.round(simGapMs) + 'ms';
     tone = 'crit';
@@ -2663,13 +2784,7 @@ function updateMetrics() {
     document.getElementById('sysmon-card').style.display = 'none';
   }
 
-  // Nodes
-  var ns = topoData.nodes || [];
-  document.getElementById('node-status').innerHTML = ns.map(function(n) {
-    return '<div class="stat-row"><span>'+(n.name||'?')+'</span>'+
-      '<span style="color:'+(n.alive===false?'#f85149':'#3fb950')+';cursor:pointer" onclick="showNodeDetail(\''+(n.name||'')+'\')">'+
-      (n.alive===false?'💀 离线':'🟢 PID '+(n.pid||'—'))+'</span></div>';
-  }).join('') || '<span style="color:#484f58">暂无节点</span>';
+  _renderNodeStatus();
 
   // 性能分析面板
   updatePerf();
@@ -2899,7 +3014,8 @@ function showNodeDetail(name) {
   if (!n) return;
   document.getElementById('det-name').textContent = n.name;
   var html = '<div class="stat-row"><span class="label">PID</span><span class="value">'+(n.pid||'—')+'</span></div>';
-  html += '<div class="stat-row"><span class="label">状态</span><span class="value" style="color:'+(n.alive===false?'#f85149':'#3fb950')+'">'+(n.alive===false?'离线':'运行中')+'</span></div>';
+  var apDetail = _alivePresentation(n);
+  html += '<div class="stat-row"><span class="label">状态</span><span class="value" style="color:'+apDetail.color+'">'+apDetail.label+'</span></div>';
   if (n.description) html += '<div class="stat-row"><span class="label">描述</span><span class="value">'+n.description+'</span></div>';
   if (n.plugin) html += '<div class="stat-row"><span class="label">插件</span><span class="value mono" style="font-size:10px">'+n.plugin+'</span></div>';
   html += '<div style="margin-top:8px;font-weight:600;color:#8b949e;font-size:10px">话题列表</div>';
@@ -3463,7 +3579,9 @@ function initAll() {
   // 显式标 source='demo' 让 applyLiveStatus 一致显示水印；若 topoData 来源
   // 已是 live（服务器返回但随后断流，eventSource 为 null），保留原 source 不覆盖。
   setInterval(function() {
-    if (!eventSource && !paused) {
+    // 只在真演示态跑模拟波动：连接中/断连重连时不许把空数据或最后已知
+    // 的真数据改标 demo、更不许随机抖动指标冒充活数据（F0-C3）。
+    if (!eventSource && !paused && _freshness.getState() === 'demo') {
       if (topoData && typeof topoData === 'object') {
         if (topoData.source !== 'live') topoData.source = 'demo';
       }
@@ -3740,6 +3858,7 @@ window.flowboard = {
   // debug exports (read-only refs for console inspection)
   _dr: _dr,
   _topoData: function () { return topoData; },
+  _freshness: function () { return _freshnessResult; },
   _auditMaterials: function () { return _auditSceneMaterials(scene3d); }
 };
 
