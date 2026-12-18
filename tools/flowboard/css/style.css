@@ -728,3 +728,93 @@ body[data-freshness="demo"] .ops-node-chip{color:#bc8cff}
 .ws-operate .ops-panel{display:flex;flex-direction:column}
 .perf-chart{height:260px}.perf-chart-lg{height:340px}.perf-scroll{max-height:390px}
 @media (max-width:900px){.ws-operate .ops-body{min-height:0}.perf-chart{height:190px}.perf-chart-lg{height:230px}}
+
+/* ── R2 评审修复（F3/F4，作用域收敛，追加于文件尾）── */
+/* 五态徽标齐全：live 绿（旧版缺失借 stale 琥珀） */
+.freshness-badge.freshness-live{background:linear-gradient(135deg,#0d3320,#14532d);color:#3fb950;border-color:#238636}
+.freshness-badge.freshness-stale{background:linear-gradient(135deg,#33220d,#4d351a);color:#f0c674;border-color:#5c401a}
+/* 卡片圆点随五态（运维/性能卡，live 绿不再紫） */
+body[data-freshness="live"] .ws-operate .card-header h2 .dot,
+body[data-freshness="live"] .ws-perf .card-header h2 .dot{background:#3fb950!important}
+/* 瓷砖状态按 tone 上色；空闲中性灰 */
+.ops-tile-status.tone-ok{color:#3fb950}.ops-tile-status.tone-warn{color:#d8b26a}
+.ops-tile-status.tone-crit{color:#ff7b72}.ops-tile-status.tone-idle{color:#9aa4ae}
+.ws-operate .tone-idle,.ws-perf .tone-idle,.modal .tone-idle{color:#9aa4ae!important}
+.modal-state.tone-ok{color:#3fb950}.modal-state.tone-warn{color:#d8b26a}.modal-state.tone-crit{color:#ff7b72}
+/* 下排面板高度随内容，不拉高空黑 */
+.ws-operate .ops-body{min-height:0}
+.ws-operate .ops-cols{flex:none;align-items:start}
+.ops-legend{font-size:11px;color:#6e7b8c;margin-bottom:6px}
+.ops-updated{font-size:11px;color:#6e7b8c;font-weight:400}
+.ops-recent .ops-row .v{white-space:normal;overflow-wrap:anywhere;text-align:right}
+.ops-group-row{display:flex;flex-wrap:wrap;gap:5px;padding:4px 0;font-size:11px;color:#8b949e}
+.ops-group-row b{color:#aeb9c6}
+/* stale 时离线 chip 保留红（覆盖上方 stale 琥珀） */
+body[data-freshness="stale"] .ops-node-chip.is-off,
+body[data-freshness="unknown"] .ops-node-chip.is-off,
+body[data-freshness="demo"] .ops-node-chip.is-off{color:#ff9d97;border-color:#7a2a2a}
+.ops-node-chip.is-unknown{color:#9aa4ae;border-style:dashed}
+/* 性能 stale/断连/unknown/demo：列表/Top5/详情/摘要无残留绿蓝 */
+body[data-freshness="stale"] .ws-perf .perf-row .pct,
+body[data-freshness="stale"] .ws-perf .perf-row .pid,
+body[data-freshness="stale"] .ws-perf .perf-chip b,
+body[data-freshness="stale"] .ws-perf .perf-top-row .v{color:#d8b26a!important}
+body[data-freshness="disconnected"] .ws-perf .perf-row .pct,
+body[data-freshness="disconnected"] .ws-perf .perf-row .pid,
+body[data-freshness="disconnected"] .ws-perf .perf-chip b,
+body[data-freshness="disconnected"] .ws-perf .perf-top-row .v{color:#ff9d97!important}
+body[data-freshness="unknown"] .ws-perf .perf-row .pct,
+body[data-freshness="unknown"] .ws-perf .perf-row .pid,
+body[data-freshness="unknown"] .ws-perf .perf-chip b,
+body[data-freshness="unknown"] .ws-perf .perf-top-row .v{color:#9aa4ae!important}
+body[data-freshness="demo"] .ws-perf .perf-row .pct,
+body[data-freshness="demo"] .ws-perf .perf-row .pid,
+body[data-freshness="demo"] .ws-perf .perf-chip b,
+body[data-freshness="demo"] .ws-perf .perf-top-row .v{color:#bc8cff!important}
+body[data-freshness="stale"] .ws-perf .perf-top-fill{background:#8a6d2f}
+body[data-freshness="disconnected"] .ws-perf .perf-top-fill{background:#8b3a36}
+body[data-freshness="unknown"] .ws-perf .perf-top-fill{background:#4b5563}
+body[data-freshness="demo"] .ws-perf .perf-top-fill{background:#6e40c9}
+body[data-freshness="stale"] .ws-perf .perf-detail .ops-stat-val{color:#d8b26a}
+body[data-freshness="disconnected"] .ws-perf .perf-detail .ops-stat-val{color:#ff9d97}
+body[data-freshness="unknown"] .ws-perf .perf-detail .ops-stat-val{color:#9aa4ae}
+body[data-freshness="demo"] .ws-perf .perf-detail .ops-stat-val{color:#bc8cff}
+.perf-row.active{outline:1px solid #58a6ff;outline-offset:-1px}
+.perf-row .tag.tag-same{color:#8fb4ff;border-color:#2a4a7a}
+body[data-freshness="stale"] .ws-perf .perf-row .tag{color:#d8b26a;border-color:#5c4a1a}
+/* 模态框：说明拆分、错误详情、滚动暗示、日志空态收缩、placeholder 降对比 */
+.modal-intro-list{margin:0 0 0 18px;font-size:12px;color:#9ca7ba;line-height:1.7}
+.modal-note{font-size:12px;color:#9ca7ba}
+.modal-note summary{cursor:pointer;color:#d8b26a}
+.err-detail{font-size:12px;color:#ffb4ae;background:#2a1010;border:1px solid #7a2a2a;border-radius:8px;padding:8px 12px}
+.err-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;font:11px/1.6 'JetBrains Mono',monospace;color:#f0a0a0}
+.err-detail[hidden]{display:none}
+.scroll-hint{display:none;position:sticky;bottom:0;text-align:center;font-size:11px;color:#8fb4ff;background:linear-gradient(180deg,transparent,#0b0f16 40%);padding:14px 0 4px;pointer-events:none}
+.log-box.is-empty{min-height:40px;max-height:64px}
+.modal input::placeholder{color:#4b5563;opacity:.8;font-style:italic}
+.check-label{white-space:nowrap;flex:0 0 auto}
+.ops-action-group{min-width:0;margin:0}
+.ops-action-group .form-grid{margin-bottom:10px}
+.form-grid-1{grid-template-columns:1fr}
+.modal button[disabled]{opacity:.45;cursor:not-allowed}
+@media (max-width:900px){
+  .scroll-hint{display:block}
+  /* 900 小窗：入口瓷砖提前到状态条之前、压缩状态条，首屏见入口按钮 */
+  .ws-operate .ops-grid{order:-1;gap:8px}
+  .ws-operate .ops-tile{padding:10px 12px}
+  .ws-operate .ops-tile p{display:none}
+  .ws-operate .ops-tile h3{margin-bottom:4px}
+  .ops-tile-status{min-height:0;margin-bottom:6px}
+  .ops-status-strip{gap:6px}
+  .ops-stat{padding:6px 8px}
+  .ops-stat-val{font-size:13px}
+  .ops-stat-lbl{font-size:10px}
+  .modal-header{flex-wrap:wrap}
+  .modal-state{white-space:normal}
+}
+@media (max-width:900px){
+  /* 三入口同排，900 首屏三按钮全可见 */
+  .ws-operate .ops-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .ws-operate .ops-tile button{font-size:11px;padding:6px 8px;width:100%}
+  .ws-operate .ops-tile h3{font-size:12px}
+}

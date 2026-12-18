@@ -253,24 +253,24 @@
           <h3><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> 训练控制台</h3>
           <p>用已有样本或演示采集训练新模型，查看模型列表与训练日志。</p>
           <div class="ops-tile-status" id="ops-tile-training">状态未知（尚未查询）</div>
-          <button class="primary" onclick="flowboard.openTrainingModal()">打开训练控制台</button>
+          <button class="primary" onclick="flowboard.openTrainingModal()">打开训练控制台（弹窗）</button>
         </div>
         <div class="ops-tile">
           <h3><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> Bag 回灌与评估</h3>
           <p>重放录制的 Bag 数据、查看 Bag 信息、对已有模型跑影子评估。</p>
           <div class="ops-tile-status" id="ops-tile-bag">状态未知（尚未查询）</div>
-          <button class="primary" onclick="flowboard.openOpsModal()">打开运维控制台</button>
+          <button class="primary" onclick="flowboard.openOpsModal()">打开运维控制台 · Bag/评估（弹窗）</button>
         </div>
         <div class="ops-tile">
           <h3><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg> 学习闭环</h3>
           <p>采集 → 训练 → 评估一键流水线，可选完成后自动上线新模型。</p>
           <div class="ops-tile-status" id="ops-tile-learning">状态未知（尚未查询）</div>
-          <button class="primary" onclick="flowboard.openOpsModal('learning')">打开学习闭环</button>
+          <button class="primary" onclick="flowboard.openOpsModal('learning')">打开运维控制台 · 学习闭环组（同一弹窗定位）</button>
         </div>
       </div>
       <div class="ops-cols">
         <div class="ops-panel">
-          <div class="ops-panel-title">任务状态（只读查询）<button class="sm" onclick="flowboard.refreshOpsOverview()" title="刷新训练与运维任务状态">刷新</button></div>
+          <div class="ops-panel-title">任务状态（只读查询）<span class="ops-updated" id="ops-job-updated">尚未查询</span><button class="sm" onclick="flowboard.refreshOpsOverview()" title="刷新训练与运维任务状态">刷新</button></div>
           <div id="ops-job-rows"><div class="ops-empty">尚未查询任务状态。</div></div>
         </div>
         <div class="ops-panel">
@@ -278,10 +278,11 @@
           <div id="ops-node-summary"><div class="ops-empty">等待拓扑数据…</div></div>
         </div>
         <div class="ops-panel">
-          <div class="ops-panel-title">话题概况（按频率）</div>
+          <div class="ops-panel-title">话题概况（按频率）</div><div class="ops-legend">Hz = 每秒消息数；丢包率 = 丢弃 ÷（发布 + 丢弃）</div>
           <div id="ops-topic-summary"><div class="ops-empty">等待话题数据…</div></div>
         </div>
       </div>
+      <div class="ops-panel ops-recent"><div class="ops-panel-title">最近输出（只读）</div><div id="ops-recent-output"><div class="ops-empty">尚无任务输出。</div></div></div>
       <div class="ops-hint">建议流程：先在「观察」确认场景与新鲜度，再到「运维」执行操作（危险操作均有确认门），最后到「分析」看指标回归、「性能分析」看资源占用。侧栏卡片是快速状态入口，本页是任务全貌与操作入口。</div>
     </div>
   </div>
@@ -341,25 +342,28 @@
 
 <div id="training-modal" class="modal-overlay">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="training-modal-title" data-status-endpoint="/api/training/status">
-    <div class="modal-header"><h3 id="training-modal-title">训练控制台</h3><span class="modal-state" id="train-modal-state">状态未知</span><button onclick="flowboard.closeTrainingModal()" class="sm modal-close" aria-label="关闭训练控制台"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+    <div class="modal-header"><h3 id="training-modal-title">训练控制台</h3><span class="modal-state tone-idle" id="train-modal-state">训练：状态未知</span><button onclick="flowboard.closeTrainingModal()" class="sm modal-close" aria-label="关闭训练控制台"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <div class="modal-body">
-      <p class="modal-intro">用已有样本或演示采集训练新模型。开始训练前有确认门；训练接口无停止端点，启动后只能等其结束或在后端处理。关闭：右上角按钮 / Esc / 点击遮罩。</p>
+      <ul class="modal-intro-list"><li>用已有样本或演示采集训练新模型，开始前有确认门。</li><li>状态与日志为只读查询，不会启动任务。</li></ul>
+      <details class="modal-note"><summary>注意：训练无停止按钮</summary><p>训练接口无停止端点，启动后只能等其结束或在后端处理。关闭弹窗：右上角按钮 / Esc / 点击遮罩。</p></details>
       <div class="form-grid">
         <div class="form-field"><label for="train-backend">推理后端</label><select id="train-backend" onchange="flowboard.syncTrainingForm()"><option value="torch">PyTorch</option><option value="tiny">TinyNN (内置)</option></select><span class="field-hint">PyTorch 经 sidecar 运行；TinyNN 可直接推送到 C 运行时。</span></div>
-        <div class="form-field"><label for="train-name">模型名称 *</label><input id="train-name" placeholder="e2e_torch_v002" autocomplete="off" aria-describedby="train-name-hint"><span class="field-hint" id="train-name-hint">默认按后端+时间自动生成；只能含字母/数字/._-。</span></div>
+        <div class="form-field"><label for="train-name">模型名称 *</label><input id="train-name" placeholder="示例：e2e_torch_v002" autocomplete="off" aria-describedby="train-name-hint"><span class="field-hint" id="train-name-hint">默认按后端+时间自动生成；只能含字母/数字/._-。</span></div>
         <div class="form-field"><label for="train-init">初始化模型</label><select id="train-init"><option value="">无 (从头训练)</option></select><span class="field-hint">仅 PyTorch 可用；TinyNN 固定从头训练。</span></div>
-        <div class="form-field"><label for="train-run-demo">演示运行秒数</label><input id="train-run-demo" type="number" min="1" max="3600" step="1" inputmode="numeric" placeholder="留空 = 使用已有样本"><span class="field-hint">填 1–3600 则先跑仿真采集样本；留空用已有样本。</span></div>
-        <div class="form-field"><label for="train-epochs">训练轮数</label><input id="train-epochs" type="number" min="1" max="10000" step="1" inputmode="numeric" placeholder="留空 = 后端默认值"><span class="field-hint">1–10000；留空用后端默认值。</span></div>
-        <div class="form-field"><label for="train-hidden">隐藏层大小</label><input id="train-hidden" type="number" min="8" max="8192" step="1" inputmode="numeric" placeholder="留空 = 后端默认值"><span class="field-hint">8–8192；留空用后端默认值。</span></div>
+        <div class="form-field"><label for="train-run-demo">演示运行秒数</label><input id="train-run-demo" type="number" min="1" max="3600" step="1" inputmode="numeric" placeholder="示例：60（留空 = 使用已有样本）"><span class="field-hint">填 1–3600 则先跑仿真采集样本；留空用已有样本。</span></div>
+        <div class="form-field"><label for="train-epochs">训练轮数</label><input id="train-epochs" type="number" min="1" max="10000" step="1" inputmode="numeric" placeholder="示例：10（留空 = 后端默认值）"><span class="field-hint">1–10000；留空用后端默认值。</span></div>
+        <div class="form-field"><label for="train-hidden">隐藏层大小</label><input id="train-hidden" type="number" min="8" max="8192" step="1" inputmode="numeric" placeholder="示例：256（留空 = 后端默认值）"><span class="field-hint">8–8192；留空用后端默认值。</span></div>
       </div>
       <div class="form-error" id="train-form-error" role="alert" hidden></div>
+      <details class="err-detail" id="train-err-detail" hidden><summary>状态查询失败详情（原始报错）</summary><pre id="train-err-detail-text"></pre></details>
       <div class="modal-actions">
         <button onclick="flowboard.startTraining()" class="primary" id="train-start-btn">开始训练</button>
         <button onclick="flowboard.refreshTrainingStatus()">刷新状态</button>
         <span class="muted" id="train-hint">状态与日志只读拉取，不会启动任何任务。</span>
       </div>
       <div><div class="log-title">模型列表（上线前有确认门）</div><div id="train-models" class="model-list"><span class="muted">加载中…</span></div></div>
-      <div><div class="log-title">训练日志 <button class="sm log-copy" onclick="flowboard.copyLog('train-log')">复制</button></div><div id="train-log" class="log-box" tabindex="0" aria-label="训练日志">暂无训练任务。</div></div>
+      <div><div class="log-title">训练日志 <button class="sm log-copy" onclick="flowboard.copyLog('train-log')">复制</button></div><div id="train-log" class="log-box is-empty" tabindex="0" aria-label="训练日志">暂无训练任务。</div></div>
+      <div class="scroll-hint" aria-hidden="true">↓ 向下滚动查看模型与日志</div>
     </div>
     <div class="confirm-gate" id="train-confirm" role="alertdialog" aria-modal="true" aria-labelledby="train-confirm-title" hidden>
       <div class="confirm-box">
@@ -376,47 +380,53 @@
 
 <div id="ops-modal" class="modal-overlay">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ops-modal-title">
-    <div class="modal-header"><h3 id="ops-modal-title">运维控制台</h3><span class="modal-state" id="ops-modal-state">状态未知</span><button onclick="flowboard.closeOpsModal()" class="sm modal-close" aria-label="关闭运维控制台"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+    <div class="modal-header"><h3 id="ops-modal-title">运维控制台</h3><span class="modal-state tone-idle" id="ops-modal-state">Bag 回灌：状态未知 · 学习闭环：状态未知</span><button onclick="flowboard.closeOpsModal()" class="sm modal-close" aria-label="关闭运维控制台"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <div class="modal-body">
-      <p class="modal-intro">Bag 回灌、影子评估与学习闭环。回灌/评估/闭环/停止均有确认门；Bag 信息为只读查询。关闭：右上角按钮 / Esc / 点击遮罩。</p>
-      <div class="form-grid">
-        <div class="form-field"><label for="ops-bag-path">Bag 文件路径 *</label><input id="ops-bag-path" placeholder="/tmp/demo.bag" autocomplete="off"><span class="field-hint">回灌与 Bag 信息共用；后端机器上的路径。</span></div>
-        <div class="form-field"><label for="ops-eval-model">评估模型名 *</label><input id="ops-eval-model" placeholder="loop_20260801_120000" autocomplete="off"><span class="field-hint">仅跑评估时必填；只能含字母/数字/._-。</span></div>
-        <div class="form-field"><label for="ops-eval-duration">评估时长(秒) *</label><input id="ops-eval-duration" type="number" min="1" max="3600" step="1" inputmode="numeric" value="45"><span class="field-hint">默认 45；范围 1–3600。</span></div>
-        <div class="form-field"><label for="ops-loop-backend">全流程后端</label><select id="ops-loop-backend"><option value="tiny">TinyNN</option><option value="temporal">Temporal</option></select><span class="field-hint">学习闭环训练后端。</span></div>
-        <div class="form-field"><label for="ops-loop-collect">全流程采集时长(秒) *</label><input id="ops-loop-collect" type="number" min="1" max="3600" step="1" inputmode="numeric" value="60"><span class="field-hint">默认 60；范围 1–3600。</span></div>
-        <div class="form-field"><label for="ops-loop-name">全流程模型名(可选)</label><input id="ops-loop-name" placeholder="留空 = 自动生成" autocomplete="off"><span class="field-hint">只能含字母/数字/._-。</span></div>
-      </div>
+      <ul class="modal-intro-list"><li>Bag 回灌、影子评估与学习闭环，执行/停止前均有确认门。</li><li>查询 Bag 信息会向后端发起查询，是否只读尚未验证。</li></ul>
       <div class="form-error" id="ops-form-error" role="alert" hidden></div>
+      <details class="err-detail" id="ops-err-detail" hidden><summary>状态查询失败详情（原始报错）</summary><pre id="ops-err-detail-text"></pre></details>
       <fieldset class="ops-action-group" id="ops-bag-group">
         <legend>Bag 回灌</legend>
+        <div class="form-grid form-grid-1">
+          <div class="form-field"><label for="ops-bag-path">Bag 文件路径 *</label><input id="ops-bag-path" placeholder="示例：/tmp/demo.bag" autocomplete="off"><span class="field-hint">回灌与查询 Bag 信息共用；后端机器上的路径。</span></div>
+        </div>
         <div class="modal-actions">
           <button onclick="flowboard.startBagReplay()" class="primary" id="ops-bag-start-btn"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 回灌 Bag</button>
-          <button onclick="flowboard.stopBagReplay()"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg> 停止回灌</button>
-          <button onclick="flowboard.runBagInfo()">Bag 信息（只读）</button>
-          <span class="modal-state" id="ops-bag-modal-state">空闲</span>
+          <button onclick="flowboard.stopBagReplay()" id="ops-bag-stop-btn"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg> 停止回灌</button>
+          <button onclick="flowboard.runBagInfo()" id="ops-bag-info-btn">查询 Bag 信息</button>
+          <span class="modal-state tone-idle" id="ops-bag-modal-state">Bag 回灌：状态未知</span>
         </div>
       </fieldset>
       <fieldset class="ops-action-group" id="ops-eval-group">
         <legend>影子评估</legend>
+        <div class="form-grid">
+          <div class="form-field"><label for="ops-eval-model">评估模型名 *</label><input id="ops-eval-model" placeholder="示例：loop_20260801_120000" autocomplete="off"><span class="field-hint">仅跑评估时必填；只能含字母/数字/._-。</span></div>
+          <div class="form-field"><label for="ops-eval-duration">评估时长(秒) *</label><input id="ops-eval-duration" type="number" min="1" max="3600" step="1" inputmode="numeric" value="45"><span class="field-hint">默认 45；范围 1–3600。</span></div>
+        </div>
         <div class="modal-actions">
-          <label class="check-label"><input type="checkbox" id="ops-eval-promote">eval-only 后自动上线</label>
-          <button onclick="flowboard.startLearningEval()" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 仅跑评估</button>
+          <label class="check-label"><input type="checkbox" id="ops-eval-promote">评估后自动上线</label>
+          <button onclick="flowboard.startLearningEval()" class="primary" id="ops-eval-start-btn"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 仅跑评估</button>
         </div>
       </fieldset>
       <fieldset class="ops-action-group" id="ops-learning-group">
         <legend>学习闭环</legend>
+        <div class="form-grid">
+          <div class="form-field"><label for="ops-loop-backend">学习闭环后端</label><select id="ops-loop-backend"><option value="tiny">TinyNN</option><option value="temporal">Temporal</option></select><span class="field-hint">学习闭环的训练后端。</span></div>
+          <div class="form-field"><label for="ops-loop-collect">采集时长(秒) *</label><input id="ops-loop-collect" type="number" min="1" max="3600" step="1" inputmode="numeric" value="60"><span class="field-hint">默认 60；范围 1–3600。</span></div>
+          <div class="form-field"><label for="ops-loop-name">学习闭环模型名(可选)</label><input id="ops-loop-name" placeholder="示例：loop_v2（留空 = 自动生成）" autocomplete="off"><span class="field-hint">只能含字母/数字/._-。</span></div>
+        </div>
         <div class="modal-actions">
-          <label class="check-label"><input type="checkbox" id="ops-loop-promote">全流程后自动上线</label>
+          <label class="check-label"><input type="checkbox" id="ops-loop-promote">学习闭环后自动上线</label>
           <button onclick="flowboard.startLearningFull()" class="primary" id="ops-loop-start-btn"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 跑完整学习闭环</button>
-          <button onclick="flowboard.stopLearningLoop()"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg> 停止学习任务</button>
+          <button onclick="flowboard.stopLearningLoop()" id="ops-loop-stop-btn"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg> 停止学习任务</button>
           <button onclick="flowboard.refreshOpsStatus()"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg> 刷新状态</button>
-          <span class="modal-state" id="ops-learning-modal-state">空闲</span>
+          <span class="modal-state tone-idle" id="ops-learning-modal-state">学习闭环：状态未知</span>
         </div>
       </fieldset>
-      <div><div class="log-title">Bag 日志 <button class="sm log-copy" onclick="flowboard.copyLog('ops-bag-log')">复制</button></div><div id="ops-bag-log" class="log-box" tabindex="0" aria-label="Bag 日志">暂无 bag 回灌任务。</div></div>
-      <div><div class="log-title">学习闭环日志 <button class="sm log-copy" onclick="flowboard.copyLog('ops-learning-log')">复制</button></div><div id="ops-learning-log" class="log-box" tabindex="0" aria-label="学习闭环日志">暂无学习闭环任务。</div></div>
+      <div><div class="log-title">Bag 日志 <button class="sm log-copy" onclick="flowboard.copyLog('ops-bag-log')">复制</button></div><div id="ops-bag-log" class="log-box is-empty" tabindex="0" aria-label="Bag 日志">暂无 bag 回灌任务。</div></div>
+      <div><div class="log-title">学习闭环日志 <button class="sm log-copy" onclick="flowboard.copyLog('ops-learning-log')">复制</button></div><div id="ops-learning-log" class="log-box is-empty" tabindex="0" aria-label="学习闭环日志">暂无学习闭环任务。</div></div>
       <div><div class="log-title">操作输出 <button class="sm log-copy" onclick="flowboard.copyLog('ops-output')">复制</button></div><div id="ops-output" class="log-box log-output" tabindex="0" aria-label="操作输出">就绪。尚未执行任何操作。</div></div>
+      <div class="scroll-hint" aria-hidden="true">↓ 向下滚动查看日志</div>
     </div>
     <div class="confirm-gate" id="ops-confirm" role="alertdialog" aria-modal="true" aria-labelledby="ops-confirm-title" hidden>
       <div class="confirm-box">

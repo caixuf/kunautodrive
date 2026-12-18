@@ -119,10 +119,18 @@ export function validateTrainingForm(v) {
   var name = String(v.name || '').trim();
   if (!name) errors['train-name'] = '模型名称不能为空';
   else if (!NAME_RE.test(name)) errors['train-name'] = '模型名称只能含字母/数字/._-，且以字母或数字开头（≤64 字符）';
+  var initFrom = String(v.init_from || '').trim();
+  if (backend === 'torch' && initFrom && !NAME_RE.test(initFrom)) {
+    errors['train-init'] = '初始化模型名只能含字母/数字/._-（≤64 字符）';
+  }
+  if (backend === 'torch' && initFrom && Array.isArray(v.known_models) &&
+      v.known_models.length && v.known_models.indexOf(initFrom) < 0) {
+    errors['train-init'] = '初始化模型不在当前模型列表中，请刷新状态后重选';
+  }
   var values = {
     backend: backend,
     name: name,
-    init_from: backend === 'torch' ? String(v.init_from || '') : '',
+    init_from: backend === 'torch' ? String(v.init_from || '').trim() : '',
     run_demo_seconds: _optInt(v.run_demo_seconds, 1, 3600, '演示运行秒数', errors, 'train-run-demo'),
     epochs: _optInt(v.epochs, 1, 10000, '训练轮数', errors, 'train-epochs'),
     hidden: _optInt(v.hidden, 8, 8192, '隐藏层大小', errors, 'train-hidden'),
@@ -137,7 +145,7 @@ export function validateOpsForm(action, v) {
   if (action === 'bag_replay_start' || action === 'bag_info') {
     var path = String(v.path || '').trim();
     if (!path) errors['ops-bag-path'] = 'Bag 文件路径不能为空';
-    else if (/[\r\n]/.test(path)) errors['ops-bag-path'] = 'Bag 文件路径不能含换行';
+    else if (/[\u0000-\u001f\u007f]/.test(path)) errors['ops-bag-path'] = 'Bag 文件路径不能含控制字符';
     values.path = path;
   } else if (action === 'learning_eval_start') {
     var model = String(v.model || '').trim();
@@ -154,8 +162,17 @@ export function validateOpsForm(action, v) {
     if (name && !NAME_RE.test(name)) errors['ops-loop-name'] = '全流程模型名只能含字母/数字/._-（≤64 字符）';
     values.name = name;
     values.promote = !!v.promote;
+  } else if (action === 'bag_replay_stop' || action === 'learning_stop') {
+    // 停止类无表单字段，合法
+  } else {
+    errors['_action'] = '未知操作：' + String(action || '（空）') + '，已拒绝';
   }
   return { ok: Object.keys(errors).length === 0, errors: errors, values: values };
+}
+
+export function validateModelName(name) {
+  var n = String(name || '').trim();
+  return !!n && NAME_RE.test(n);
 }
 
 /* ── 确认门文案 ──
@@ -165,6 +182,15 @@ export function validateOpsForm(action, v) {
 export function confirmSpec(action, v) {
   v = v || {};
   switch (action) {
+    case 'bag_info':
+      return {
+        title: '确认查询 Bag 信息？',
+        confirmText: '确认查询',
+        lines: [
+          'Bag 文件：' + (v.path || '—'),
+          '副作用：向后端发起查询；该接口是否只读尚未验证，不保证无副作用。',
+        ],
+      };
     case 'training_start':
       return {
         title: '确认开始训练？',
@@ -175,7 +201,7 @@ export function confirmSpec(action, v) {
           '初始化模型：' + (v.init_from || '无（从头训练）'),
           '演示运行：' + (v.run_demo_seconds ? v.run_demo_seconds + ' 秒（先跑仿真采集样本）' : '留空 = 使用已有样本'),
           '训练轮数：' + (v.epochs || '后端默认值') + ' · 隐藏层：' + (v.hidden || '后端默认值'),
-          '副作用：将占用 CPU/GPU 资源运行训练进程并写入模型产物；同名模型可能被覆盖。训练接口无停止端点，启动后只能等其结束或在后端处理。',
+          '副作用：将占用 CPU/GPU 资源运行训练进程并写入模型产物；同名模型可能被覆盖。训练接口无停止端点，启动后只能等其结束或在后端处理。' + (v.status_unknown ? '警告：当前训练状态未知，无法确认是否已有任务在跑。' : ''),
         ],
       };
     case 'training_promote':
@@ -253,4 +279,134 @@ export function nextFocusIndex(count, current, shift) {
   if (!count || count < 1) return -1;
   if (current < 0 || current >= count) return shift ? count - 1 : 0;
   return shift ? (current - 1 + count) % count : (current + 1) % count;
+}
+
+/* ── R2：接口响应解码与形状校验（防假成功）──
+ * HTTP 非 2xx、非 JSON、null、空对象、{ok:false} 一律是查询失败，
+ * 绝不映射成「空闲」。返回 {ok:true,data} 或 {ok:false,human,detail}：
+ * human 给用户看人话，detail 是原始报错（可展开查看）。 */
+export function humanizeApiError(raw) {
+  var m = String(raw == null ? '' : raw);
+  if (/非 JSON|usage:|unrecognized arguments|modelctl/i.test(m)) {
+    return '后端接口返回了无法识别的内容（疑似后端命令参数不兼容）';
+  }
+  if (/HTTP 5\d\d/.test(m)) return '后端服务出错（' + (m.match(/HTTP 5\d\d/) || [''])[0] + '）';
+  if (/HTTP 4\d\d/.test(m)) return '请求被后端拒绝（' + (m.match(/HTTP 4\d\d/) || [''])[0] + '）';
+  if (/abort|timeout|超时/i.test(m)) return '查询超时，后端未在时限内响应';
+  if (/failed to fetch|network|load failed|接口离线/i.test(m)) return '连不上后端服务（接口离线或网络中断）';
+  if (/形状|空对象|null|缺少/.test(m)) return '后端返回数据不完整，无法确认任务状态';
+  return m ? '查询失败：' + m.slice(0, 80) : '查询失败';
+}
+
+export function decodeJsonResponse(status, httpOk, text) {
+  var body = String(text == null ? '' : text);
+  var data = null;
+  try { data = JSON.parse(body); } catch (e) {
+    var first = body.split('\n')[0].slice(0, 160);
+    var detail = '接口返回非 JSON（HTTP ' + status + '）：' + (first || '空响应');
+    return { ok: false, human: humanizeApiError(detail), detail: detail };
+  }
+  if (!httpOk) {
+    var em = (data && (data.error || data.message)) || '';
+    var d2 = 'HTTP ' + status + (em ? '：' + em : '');
+    return { ok: false, human: humanizeApiError(d2), detail: d2 };
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    var d3 = '接口返回形状异常（' + (data === null ? 'null' : typeof data) + '），缺少任务状态字段';
+    return { ok: false, human: humanizeApiError(d3), detail: d3 };
+  }
+  if (data.ok === false) {
+    var d4 = String(data.error || data.message || '后端返回 ok:false');
+    return { ok: false, human: humanizeApiError(d4), detail: d4 };
+  }
+  if (Object.keys(data).length === 0) {
+    var d5 = '接口返回空对象，缺少任务状态字段';
+    return { ok: false, human: humanizeApiError(d5), detail: d5 };
+  }
+  return { ok: true, data: data };
+}
+
+/* 训练/运维状态形状：必须带可识别的任务字段，否则查询失败。 */
+export function assertTrainingStatus(d) {
+  if (!d || typeof d !== 'object') return { ok: false, human: humanizeApiError('缺少训练状态'), detail: 'training/status 形状异常' };
+  var hasJob = d.job && typeof d.job === 'object';
+  var hasModels = Array.isArray(d.models);
+  if (!hasJob && !hasModels) {
+    return { ok: false, human: humanizeApiError('缺少 job/models 字段'), detail: 'training/status 缺少 job/models：' + JSON.stringify(d).slice(0, 160) };
+  }
+  return { ok: true, job: hasJob ? d.job : {}, models: hasModels ? d.models : null };
+}
+export function assertOpsStatus(d) {
+  if (!d || typeof d !== 'object' || !d.jobs || typeof d.jobs !== 'object') {
+    return { ok: false, human: humanizeApiError('缺少 jobs 字段'), detail: 'ops/status 缺少 jobs：' + JSON.stringify(d || null).slice(0, 160) };
+  }
+  if (!('bag_replay' in d.jobs) && !('learning_loop' in d.jobs)) {
+    return { ok: false, human: humanizeApiError('缺少 bag_replay/learning_loop 字段'), detail: 'ops/status jobs 无已知任务字段' };
+  }
+  return { ok: true, jobs: d.jobs };
+}
+
+/* ── R2：执行防重入守卫 ── 同一 key 在途时重复调用直接拒绝，
+ * 失败/成功后释放。DOM 层据此禁用按钮组。 */
+export function createInFlightGuard() {
+  var busy = {};
+  return {
+    tryAcquire: function (key) { if (busy[key]) return false; busy[key] = true; return true; },
+    release: function (key) { delete busy[key]; },
+    isBusy: function (key) { return !!busy[key]; },
+  };
+}
+
+/* ── R2：轮询退避 ── 连续失败指数退避封顶，超上限停自动刷新。 */
+export var POLL_MAX_FAILURES = 8;
+export function pollDelayMs(failures, baseMs) {
+  var base = baseMs || 2000;
+  if (!failures) return base;
+  return Math.min(base * Math.pow(2, Math.min(failures, 5)), 30000);
+}
+export function shouldStopPolling(failures) { return failures >= POLL_MAX_FAILURES; }
+
+/* ── R2：性能列表排序/签名/同名聚合 ── */
+export function sortPerfByCpu(items) {
+  return (items || []).slice().sort(function (a, b) {
+    return ((b.cpu_pct || 0) - (a.cpu_pct || 0)) ||
+      (((a.pid || a.tid) || 0) - ((b.pid || b.tid) || 0));
+  });
+}
+export function perfListSignature(kind, items) {
+  return kind + ':' + (items || []).map(function (it) {
+    return [kind === 'proc' ? it.pid : it.tid, it.name || '', it._suspect ? 1 : 0,
+      it._dupCount || 1, it.state || ''].join('/');
+  }).join(',');
+}
+export function sameNameCounts(items) {
+  var counts = {};
+  (items || []).forEach(function (it) { var n = it.name || '?'; counts[n] = (counts[n] || 0) + 1; });
+  return counts;
+}
+
+/* 负载阈值按核数：load1/核数 <0.7 正常、<1.2 偏高、否则过载。 */
+export function loadTone(load1, cpuCount) {
+  var cores = cpuCount > 0 ? cpuCount : 1;
+  var r = (load1 || 0) / cores;
+  return r >= 1.2 ? 'crit' : (r >= 0.7 ? 'warn' : 'ok');
+}
+export function dropRatePct(drop, published) {
+  var d = drop || 0, p = published || 0;
+  if (!d && !p) return null;
+  return d / Math.max(1, d + p) * 100;
+}
+/* 内存统一单位：≥1024MB 显示 GB。 */
+export function fmtMemMB(mb) {
+  var v = mb || 0;
+  return v >= 1024 ? (v / 1024).toFixed(2) + 'GB' : Math.round(v) + 'MB';
+}
+export function memChartScale(maxMB) {
+  return maxMB >= 1024 ? { unit: 'GB', divisor: 1024 } : { unit: 'MB', divisor: 1 };
+}
+/* 图表轴上限留余量：非固定轴至少高出峰值 15%。 */
+export function axisMaxWithHeadroom(maxV, fixedMax) {
+  if (fixedMax && maxV <= fixedMax) return fixedMax;
+  if (fixedMax) return Math.ceil(maxV / 50) * 50;
+  return Math.max(1, Math.ceil(maxV * 1.15));
 }

@@ -9,8 +9,13 @@
 import {
   escapeHtml, freshnessBadge, perfShouldSample, dedupePerfItems,
   pickDefaultPerf, findThreadOwner, validateTrainingForm, validateOpsForm,
-  confirmSpec, jobStatus, nextFocusIndex,
+  validateModelName, confirmSpec, jobStatus, nextFocusIndex,
+  decodeJsonResponse, assertTrainingStatus, assertOpsStatus, humanizeApiError,
+  createInFlightGuard, pollDelayMs, shouldStopPolling, sortPerfByCpu,
+  perfListSignature, sameNameCounts, loadTone, dropRatePct, fmtMemMB,
+  memChartScale, axisMaxWithHeadroom,
 } from '../tools/flowboard/js/opsPerf.js';
+import { readFileSync } from 'node:fs';
 import { ok, eq, done } from './test-utils.mjs';
 
 console.log('=== F3/F4 运维与性能纯逻辑门禁 ===\n');
@@ -102,7 +107,7 @@ ok('闭环模型名非法拒绝', !validateOpsForm('learning_full_start', { back
 
 // 确认门：每个危险操作都有文案含参数与副作用，未知操作 null
 ['training_start', 'training_promote', 'bag_replay_start', 'bag_replay_stop',
- 'learning_eval_start', 'learning_full_start', 'learning_stop'].forEach(function (a) {
+ 'learning_eval_start', 'learning_full_start', 'learning_stop', 'bag_info'].forEach(function (a) {
   var spec = confirmSpec(a, { name: 'm1', path: '/tmp/x.bag', model: 'm1', duration: 45, collect: 60, backend: 'tiny' });
   ok('确认门 ' + a, !!spec && spec.lines.length >= 1 && spec.confirmText.length > 0);
   ok('确认门 ' + a + ' 写副作用', spec.lines.join(' ').includes('副作用'));
@@ -128,5 +133,67 @@ eq('Shift+Tab 首个回绕', nextFocusIndex(3, 0, true), 2);
 eq('焦点不在列表 Tab 去首个', nextFocusIndex(3, -1, false), 0);
 eq('焦点不在列表 Shift+Tab 去末个', nextFocusIndex(3, -1, true), 2);
 eq('空列表 -1', nextFocusIndex(0, -1, false), -1);
+
+// ── R2 假成功负例：HTTP500+ok:false / null / 空对象 / 非JSON 不得空闲 ──
+ok('HTTP500+{ok:false} 查询失败', !decodeJsonResponse(500, false, '{"ok":false,"error":"boom"}').ok);
+ok('HTTP200+{ok:false} 查询失败', !decodeJsonResponse(200, true, '{"ok":false,"error":"boom"}').ok);
+ok('null 查询失败', !decodeJsonResponse(200, true, 'null').ok);
+ok('空对象查询失败', !decodeJsonResponse(200, true, '{}').ok);
+ok('非JSON查询失败', !decodeJsonResponse(200, true, 'usage: modelctl.py --json').ok);
+ok('数组查询失败', !decodeJsonResponse(200, true, '[]').ok);
+ok('合法 ops 形状通过', decodeJsonResponse(200, true, '{"ok":true,"jobs":{}}').ok);
+ok('训练空形状拒绝', !assertTrainingStatus({}).ok);
+ok('训练 null 拒绝', !assertTrainingStatus(null).ok);
+ok('训练 job 形状通过', assertTrainingStatus({ job: { running: false }, models: [] }).ok);
+eq('训练 models 缺失保留语义 null', assertTrainingStatus({ job: {} }).models, null);
+ok('运维缺 jobs 拒绝', !assertOpsStatus({ ok: true }).ok);
+ok('运维 jobs 无已知任务拒绝', !assertOpsStatus({ jobs: { other: {} } }).ok);
+ok('运维合法形状通过', assertOpsStatus({ jobs: { bag_replay: { running: false } } }).ok);
+ok('原始报错改人话', humanizeApiError('usage: modelctl.py error: unrecognized arguments: --json').includes('无法识别'));
+ok('HTTP500 人话', humanizeApiError('HTTP 500').includes('后端服务出错'));
+
+// R2 校验补强
+ok('未知 ops action 报错', !validateOpsForm('rm_rf', {}).ok);
+ok('停止类 action 合法', validateOpsForm('bag_replay_stop', {}).ok);
+ok('Bag 路径控制字符拒绝', !validateOpsForm('bag_info', { path: '/tmp/a\u0001b' }).ok);
+ok('init_from 非法名拒绝', !validateTrainingForm({ backend: 'torch', name: 'm', init_from: 'a;b' }).ok);
+ok('init_from 不在模型列表拒绝', !validateTrainingForm({ backend: 'torch', name: 'm', init_from: 'ghost', known_models: ['m0'] }).ok);
+ok('init_from 在模型列表通过', validateTrainingForm({ backend: 'torch', name: 'm', init_from: 'm0', known_models: ['m0'] }).ok);
+ok('上线模型名校验', validateModelName('m1') && !validateModelName('a b') && !validateModelName(''));
+
+// R2 防重入 / 轮询退避
+var guard = createInFlightGuard();
+ok('防重入首次获取', guard.tryAcquire('ops'));
+ok('防重入重复拒绝', !guard.tryAcquire('ops'));
+guard.release('ops');
+ok('防重入释放后可再获取', guard.tryAcquire('ops'));
+eq('轮询无失败基础间隔', pollDelayMs(0, 2000), 2000);
+ok('轮询失败退避递增', pollDelayMs(2, 2000) > pollDelayMs(1, 2000));
+ok('轮询退避封顶', pollDelayMs(99, 2000) <= 30000);
+ok('轮询连续失败上限停', shouldStopPolling(8) && !shouldStopPolling(7));
+
+// R2 性能排序/签名/同名/阈值/单位
+eq('列表按 CPU 降序', sortPerfByCpu([{pid:1,cpu_pct:5},{pid:2,cpu_pct:50}])[0].pid, 2);
+ok('签名纳入 name', perfListSignature('proc', [{pid:1,name:'a'}]) !== perfListSignature('proc', [{pid:1,name:'b'}]));
+ok('签名纳入 suspect', perfListSignature('proc', [{pid:1,name:'a',_suspect:true}]) !== perfListSignature('proc', [{pid:1,name:'a'}]));
+ok('签名纳入 dupCount', perfListSignature('proc', [{pid:1,name:'a',_dupCount:2}]) !== perfListSignature('proc', [{pid:1,name:'a',_dupCount:1}]));
+eq('同名计数', sameNameCounts([{name:'flowmond'},{name:'flowmond'},{name:'x'}]).flowmond, 2);
+eq('负载按核数过载', loadTone(24, 10), 'crit');
+eq('负载按核数正常', loadTone(3, 10), 'ok');
+ok('丢包率计算', Math.abs(dropRatePct(1, 99) - 1) < 1e-9);
+eq('无数据丢包率 null', dropRatePct(0, 0), null);
+eq('内存 GB 统一', fmtMemMB(2048), '2.00GB');
+eq('内存图 GB 缩放', memChartScale(2048).unit, 'GB');
+ok('轴留余量', axisMaxWithHeadroom(100, null) >= 115);
+eq('固定轴不缩', axisMaxWithHeadroom(50, 100), 100);
+
+// R2 五态样式齐全（读 CSS 断言，防 live 借色回归）
+var css = readFileSync(new URL('../tools/flowboard/css/style.css', import.meta.url), 'utf8');
+['live', 'stale', 'disconnected', 'unknown', 'demo'].forEach(function(st) {
+  ok('徽标样式 freshness-' + st, css.includes('.freshness-badge.freshness-' + st));
+});
+ok('live 徽标绿', /\.freshness-badge\.freshness-live\{[^}]*#3fb950/.test(css));
+ok('live 卡片圆点绿', css.includes('body[data-freshness="live"] .ws-operate'));
+ok('stale 离线 chip 保留红', css.includes('.ops-node-chip.is-off'));
 
 done();
