@@ -20,7 +20,10 @@
  * Schema/Channel/Message，内层 MessageIndex/嵌套 chunk 拒绝）；
  * lz4 等不支持的压缩/Attachment/未知 op 显式 -1 并点名原因
  * （last_error），且 -1 锁存为终态（重试恒 -1，seek_start 清），
- * 不跳过损坏段冒充播完；Statistics 的
+ * 不跳过损坏段冒充播完；干净 EOF（0）同为终态锁存（重试恒 0，
+ * 不事后改判损坏）；索引记录内容与实际 chunk 对账
+ * （MessageIndex 逐条、ChunkIndex 全字段），说谎索引显式 -1，
+ * strict 在交付前拒绝；Statistics 的
  * chunk_count 与本趟实际 chunk 数在 Footer 对账。唯一正常 EOF
  * 是 Footer + 尾 magic + 真文件尾
  * （尾随垃圾报错）且 Statistics 对账相符。MessageIndex/
@@ -445,6 +448,311 @@ static int account_message(McapReader* r, uint16_t ch_id, uint64_t log_ns) {
     return idx;
 }
 
+/* ── 索引对账状态（R9）────────────────────────────────────────
+ * 索引面不再只跳过：实际 chunk（offset/长度/时间窗/compression/
+ * 尺寸）与 chunk 内每条消息（channel/log_time/在未压缩 records
+ * 内的偏移）逐趟登记，MessageIndex/ChunkIndex 出现时逐字段
+ * 对账。说谎索引（offset 指向别处、条目垃圾、尺寸对不上）在
+ * 流式模式显式 -1、strict 预验在交付前拒绝，不让按索引寻址的
+ * 外部消费方被误导。seek_start/预验起止清零本趟登记。 */
+typedef struct {
+    uint64_t start_ns, end_ns;
+    uint64_t offset;          /* chunk 记录在文件中的起始偏移 */
+    uint64_t length;          /* chunk 记录总长（9 字节头+payload） */
+    uint64_t compressed_size;
+    uint64_t uncompressed_size;
+    char     compression[32];
+    int      index_seen;      /* 已有 ChunkIndex 对账通过 */
+    /* 本 chunk 的 MessageIndex 记录实测位置（ChunkIndex map 对账） */
+    uint16_t mi_channel[MCAP_READER_MAX_CHANNELS];
+    uint64_t mi_offset[MCAP_READER_MAX_CHANNELS];
+    int      mi_n;
+    uint64_t mi_total_len;    /* MI 记录总长之和（头+payload） */
+} ChunkInfo;
+
+typedef struct {
+    uint16_t channel_id;
+    uint64_t log_ns;
+    uint64_t offset;          /* 消息记录在未压缩 records 内的偏移 */
+} MsgIndexExpect;
+
+typedef struct {
+    ChunkInfo* chunks;
+    size_t chunk_n, chunk_cap;
+    MsgIndexExpect* msgs;     /* 最近一个 chunk 的消息登记 */
+    size_t msg_n, msg_cap;
+    uint64_t cur_base;        /* 当前 chunk_buf 中 records 起点偏移 */
+    int msg_index_open;       /* chunk 刚耗尽，MessageIndex 可跟随 */
+    uint64_t chunk_index_records; /* 本趟已对账 ChunkIndex 条数 */
+} IndexState;
+
+static IndexState* index_state(McapReader* r) {
+    if (!r->index_state)
+        r->index_state = calloc(1, sizeof(IndexState));
+    return (IndexState*)r->index_state;
+}
+
+static void index_reset(McapReader* r) {
+    IndexState* s = (IndexState*)r->index_state;
+    if (!s) return;
+    s->chunk_n = 0;
+    s->msg_n = 0;
+    s->cur_base = 0;
+    s->msg_index_open = 0;
+    s->chunk_index_records = 0;
+}
+
+static void index_free(McapReader* r) {
+    IndexState* s = (IndexState*)r->index_state;
+    if (!s) return;
+    free(s->chunks);
+    free(s->msgs);
+    free(s);
+    r->index_state = NULL;
+}
+
+static int index_append_chunk(McapReader* r, const ChunkInfo* info) {
+    IndexState* s = index_state(r);
+    if (!s) return set_error(r, "chunk index state allocation failed");
+    if (s->chunk_n == s->chunk_cap) {
+        size_t cap = s->chunk_cap ? s->chunk_cap * 2 : 16;
+        ChunkInfo* grown = realloc(s->chunks, cap * sizeof(*grown));
+        if (!grown)
+            return set_error(r, "chunk index state allocation failed");
+        s->chunks = grown;
+        s->chunk_cap = cap;
+    }
+    s->chunks[s->chunk_n++] = *info;
+    s->msg_n = 0;             /* 新 chunk 的消息登记从零起 */
+    s->msg_index_open = 0;
+    return 0;
+}
+
+static int index_append_msg(McapReader* r, uint16_t channel_id,
+                            uint64_t log_ns, uint64_t offset) {
+    IndexState* s = index_state(r);
+    if (!s) return set_error(r, "chunk index state allocation failed");
+    if (s->msg_n == s->msg_cap) {
+        size_t cap = s->msg_cap ? s->msg_cap * 2 : 64;
+        MsgIndexExpect* grown = realloc(s->msgs, cap * sizeof(*grown));
+        if (!grown)
+            return set_error(r, "chunk index state allocation failed");
+        s->msgs = grown;
+        s->msg_cap = cap;
+    }
+    s->msgs[s->msg_n].channel_id = channel_id;
+    s->msgs[s->msg_n].log_ns = log_ns;
+    s->msgs[s->msg_n].offset = offset;
+    s->msg_n++;
+    return 0;
+}
+
+/* MessageIndex（channel_id u16 + records 数组 u32 字节长 +
+ * (log_time u64, offset u64)*）：只许紧随 chunk 出现，条目须与
+ * 该 chunk 内该 channel 的实际消息逐条相等（顺序/偏移单调由
+ * 精确对账蕴含）。rec_pos 为本记录文件偏移（ChunkIndex 对账）。 */
+static int validate_message_index(McapReader* r, const uint8_t* data,
+                                  uint32_t len, uint64_t rec_pos) {
+    IndexState* s = index_state(r);
+    if (!s || !s->msg_index_open || s->chunk_n == 0)
+        return set_error(r, "message index record not after a chunk");
+    if (len < 6) return set_error(r, "message index record truncated");
+    uint16_t channel_id = r16(data);
+    uint32_t rec_bytes = r32(data + 2);
+    if (rec_bytes % 16 != 0 || 6ull + rec_bytes != len)
+        return set_error(r, "message index records length invalid");
+    if (find_channel(r, channel_id) < 0)
+        return set_error(r, "message index on unknown channel %u",
+                         channel_id);
+    ChunkInfo* chunk = &s->chunks[s->chunk_n - 1];
+    for (int i = 0; i < chunk->mi_n; i++)
+        if (chunk->mi_channel[i] == channel_id)
+            return set_error(r, "duplicate message index for channel %u",
+                             channel_id);
+    uint32_t n = rec_bytes / 16;
+    size_t expect_n = 0;
+    for (size_t i = 0; i < s->msg_n; i++)
+        if (s->msgs[i].channel_id == channel_id) expect_n++;
+    if (expect_n != n)
+        return set_error(r, "message index count mismatch for channel "
+                            "%u (index %u, actual %zu)",
+                         channel_id, n, expect_n);
+    size_t k = 0;
+    for (size_t i = 0; i < s->msg_n; i++) {
+        if (s->msgs[i].channel_id != channel_id) continue;
+        uint64_t log_ns = r64(data + 6 + k * 16);
+        uint64_t offset = r64(data + 6 + k * 16 + 8);
+        if (log_ns != s->msgs[i].log_ns || offset != s->msgs[i].offset)
+            return set_error(r, "message index entry mismatch for "
+                                "channel %u", channel_id);
+        k++;
+    }
+    if (chunk->mi_n >= MCAP_READER_MAX_CHANNELS)
+        return set_error(r, "too many message index records");
+    chunk->mi_channel[chunk->mi_n] = channel_id;
+    chunk->mi_offset[chunk->mi_n] = rec_pos;
+    chunk->mi_n++;
+    chunk->mi_total_len += 9ull + len;
+    return 0;
+}
+
+/* ChunkIndex（start/end/chunk_start_offset/chunk_length u64*4 +
+ * message_index_offsets map<u16,u64> + message_index_length u64 +
+ * compression string + compressed/uncompressed_size u64，精确
+ * 消费）：逐字段与实际 chunk 对账，map 须与实测 MessageIndex
+ * 记录位置集合相等。 */
+static int validate_chunk_index(McapReader* r, const uint8_t* data,
+                                uint32_t len) {
+    IndexState* s = index_state(r);
+    if (!s) return set_error(r, "chunk index state allocation failed");
+    if (len < 36) return set_error(r, "chunk index record truncated");
+    uint64_t start_ns = r64(data);
+    uint64_t end_ns = r64(data + 8);
+    uint64_t chunk_offset = r64(data + 16);
+    uint64_t chunk_length = r64(data + 24);
+    uint32_t map_bytes = r32(data + 32);
+    if (map_bytes % 10 != 0 || 36ull + map_bytes + 8 > len)
+        return set_error(r, "chunk index offsets map invalid");
+    uint32_t map_n = map_bytes / 10;
+    if (map_n > MCAP_READER_MAX_CHANNELS)
+        return set_error(r, "chunk index offsets map too large");
+    uint32_t off = 36 + map_bytes;
+    uint64_t mi_length = r64(data + off); off += 8;
+    const uint8_t* comp; uint32_t comp_len;
+    if (read_str(data, len, &off, 0, &comp, &comp_len) != 0)
+        return set_error(r, "chunk index compression invalid");
+    if (off + 16 != len)
+        return set_error(r, "chunk index record length invalid");
+    uint64_t compressed_size = r64(data + off);
+    uint64_t uncompressed_size = r64(data + off + 8);
+    ChunkInfo* chunk = NULL;
+    for (size_t i = 0; i < s->chunk_n; i++)
+        if (s->chunks[i].offset == chunk_offset) chunk = &s->chunks[i];
+    if (!chunk)
+        return set_error(r, "chunk index references unknown chunk "
+                            "offset %llu",
+                         (unsigned long long)chunk_offset);
+    if (chunk->index_seen)
+        return set_error(r, "duplicate chunk index for chunk at %llu",
+                         (unsigned long long)chunk_offset);
+    if (start_ns != chunk->start_ns || end_ns != chunk->end_ns ||
+        chunk_length != chunk->length ||
+        compressed_size != chunk->compressed_size ||
+        uncompressed_size != chunk->uncompressed_size ||
+        comp_len != strlen(chunk->compression) ||
+        memcmp(comp, chunk->compression, comp_len) != 0)
+        return set_error(r, "chunk index fields mismatch actual chunk "
+                            "at %llu",
+                         (unsigned long long)chunk_offset);
+    if (mi_length != chunk->mi_total_len || (int)map_n != chunk->mi_n)
+        return set_error(r, "chunk index message index summary "
+                            "mismatch for chunk at %llu",
+                         (unsigned long long)chunk_offset);
+    for (uint32_t i = 0; i < map_n; i++) {
+        uint16_t channel_id = r16(data + 36 + i * 10);
+        uint64_t mi_offset = r64(data + 36 + i * 10 + 2);
+        int found = 0;
+        for (int j = 0; j < chunk->mi_n; j++)
+            if (chunk->mi_channel[j] == channel_id &&
+                chunk->mi_offset[j] == mi_offset)
+                found = 1;
+        if (!found)
+            return set_error(r, "chunk index message index offset "
+                                "mismatch for channel %u", channel_id);
+        for (uint32_t j = 0; j < i; j++)
+            if (r16(data + 36 + j * 10) == channel_id)
+                return set_error(r, "chunk index offsets map duplicate "
+                                    "channel %u", channel_id);
+    }
+    chunk->index_seen = 1;
+    s->chunk_index_records++;
+    return 0;
+}
+
+/* SummaryOffset（group_opcode u8 + group_start/length u64，17B）：
+ * 区间须在文件内且首字节确为该 opcode。Metadata/Attachment
+ * Index（offset/length u64 + name string）：精确消费且区间在
+ * 文件内。索引面说谎不静默跳过。 */
+static int validate_summary_index_record(McapReader* r, uint8_t op,
+                                         const uint8_t* data,
+                                         uint32_t len) {
+    if (op == MCAP_OP_SUMMARY_OFFSET) {
+        if (len != 17)
+            return set_error(r, "summary offset record length invalid");
+        uint8_t group_op = data[0];
+        uint64_t start = r64(data + 1);
+        uint64_t length = r64(data + 9);
+        if (length == 0)
+            return start <= r->file_size ? 0
+                : set_error(r, "summary offset empty group out of bounds");
+        if (start >= r->file_size || length > r->file_size - start)
+            return set_error(r, "summary offset group out of bounds");
+        int64_t saved = record_ftell64(r->fp);
+        uint8_t first = 0;
+        int ok = saved >= 0 &&
+                 record_fseek64(r->fp, (int64_t)start, SEEK_SET) == 0 &&
+                 fread(&first, 1, 1, r->fp) == 1 && first == group_op &&
+                 record_fseek64(r->fp, saved, SEEK_SET) == 0;
+        return ok ? 0
+                  : set_error(r, "summary offset group opcode mismatch");
+    }
+    /* MetadataIndex / AttachmentIndex */
+    if (len < 16)
+        return set_error(r, "summary index record truncated");
+    uint64_t offset = r64(data);
+    uint64_t length = r64(data + 8);
+    uint32_t off = 16;
+    const uint8_t* name; uint32_t name_len;
+    if (read_str(data, len, &off, 0, &name, &name_len) != 0 ||
+        off != len)
+        return set_error(r, "summary index record length invalid");
+    if (offset >= r->file_size || length > r->file_size - offset)
+        return set_error(r, "summary index target out of bounds");
+    return 0;
+}
+
+/* Footer 处索引覆盖对账：出现过 ChunkIndex 就须每个 chunk 一条。 */
+static int reconcile_chunk_indexes(McapReader* r) {
+    IndexState* s = (IndexState*)r->index_state;
+    if (!s || s->chunk_index_records == 0) return 0;
+    if (s->chunk_index_records != s->chunk_n)
+        return set_error(r, "chunk index coverage mismatch "
+                            "(%llu indexes, %zu chunks)",
+                         (unsigned long long)s->chunk_index_records,
+                         s->chunk_n);
+    return 0;
+}
+
+/* 读入一条索引面记录 payload 并校验（标准分帧）。文件位置在
+ * payload 起点。0 成功 -1 拒绝（last_error 点名）。 */
+static int handle_index_record(McapReader* r, uint8_t op, uint64_t len64,
+                               uint64_t rec_pos) {
+    if (len64 > MCAP_READER_MAX_CHUNK_LEN)
+        return set_error(r, "index record length out of bounds");
+    uint8_t* buf = (uint8_t*)malloc(len64 ? (size_t)len64 : 1);
+    if (!buf) return set_error(r, "index record allocation failed");
+    if (read_exact(r->fp, buf, (size_t)len64) != 1) {
+        free(buf);
+        return set_error(r, "index record truncated");
+    }
+    int rc;
+    if (op == MCAP_OP_MESSAGE_INDEX)
+        rc = validate_message_index(r, buf, (uint32_t)len64, rec_pos);
+    else if (op == MCAP_OP_CHUNK_INDEX)
+        rc = validate_chunk_index(r, buf, (uint32_t)len64);
+    else
+        rc = validate_summary_index_record(r, op, buf, (uint32_t)len64);
+    free(buf);
+    return rc;
+}
+
+static int is_index_op(uint8_t op) {
+    return op == MCAP_OP_MESSAGE_INDEX || op == MCAP_OP_CHUNK_INDEX ||
+           op == MCAP_OP_SUMMARY_OFFSET ||
+           op == MCAP_OP_METADATA_INDEX ||
+           op == MCAP_OP_ATTACHMENT_IDX;
+}
+
 static void chunk_clear(McapReader* r) {
     free(r->chunk_buf);
     r->chunk_buf = NULL;
@@ -455,10 +763,11 @@ static void chunk_clear(McapReader* r) {
 }
 
 /* 读入一条 Chunk 记录（文件位置在记录 payload 起点，len64 为
- * payload 长）。无压缩 chunk 验头后把内层记录装入 chunk_buf
- * 待逐条交付；压缩 chunk 点名 compression 显式 -1（解压未
- * 实现，不静默丢）。0 成功 -1 拒绝（last_error 点名）。 */
-static int load_chunk(McapReader* r, uint64_t len64) {
+ * payload 长，rec_pos 为记录头文件偏移，供 ChunkIndex 对账）。
+ * 无压缩/zstd chunk 验头后把内层记录装入 chunk_buf 待逐条
+ * 交付；lz4 等不支持的压缩点名 compression 显式 -1（不静默
+ * 丢）。0 成功 -1 拒绝（last_error 点名）。 */
+static int load_chunk(McapReader* r, uint64_t len64, uint64_t rec_pos) {
     if (r->framing != MCAP_FRAMING_STD)
         return set_error(r, "chunk record in private/legacy MCAP "
                             "framing is not supported");
@@ -571,6 +880,23 @@ static int load_chunk(McapReader* r, uint64_t len64) {
     r->chunk_start_ns = start_ns;
     r->chunk_end_ns = end_ns;
     r->chunks_seen++;
+    /* 登记实际 chunk 供 MessageIndex/ChunkIndex 对账 */
+    ChunkInfo info;
+    memset(&info, 0, sizeof(info));
+    info.start_ns = start_ns;
+    info.end_ns = end_ns;
+    info.offset = rec_pos;
+    info.length = 9 + len64;
+    info.compressed_size = records_len;
+    info.uncompressed_size = uncomp_size;
+    snprintf(info.compression, sizeof(info.compression), "%s",
+             compression);
+    if (index_append_chunk(r, &info) != 0) {
+        chunk_clear(r);
+        return -1;
+    }
+    IndexState* s = index_state(r);
+    if (s) s->cur_base = inner_pos;
     return 0;
 }
 
@@ -649,6 +975,12 @@ static int chunk_next(McapReader* r, McapMessage* msg) {
             return set_error(r, "chunk message on unknown channel %u",
                              ch_id);
         }
+        IndexState* s = index_state(r);
+        if (index_append_msg(r, ch_id, log_ns,
+                             pos - (s ? s->cur_base : 0)) != 0) {
+            chunk_clear(r);
+            return -1;
+        }
         if (msg) {
             msg->channel_id = ch_id;
             msg->sequence = r32(payload + 2);
@@ -666,6 +998,8 @@ static int chunk_next(McapReader* r, McapMessage* msg) {
         return 1;
     }
     chunk_clear(r);
+    IndexState* s = index_state(r);
+    if (s) s->msg_index_open = 1;  /* 其后可跟 MessageIndex 记录 */
     return 0;
 }
 
@@ -762,6 +1096,8 @@ static McapReader* mcap_reader_open_fp(FILE* fp) {
                              op == MCAP_OP_METADATA_INDEX);
         if (op == MCAP_OP_FOOTER || op == MCAP_OP_MESSAGE ||
             op == MCAP_OP_CHUNK || op == MCAP_OP_ATTACHMENT ||
+            (framing == MCAP_FRAMING_STD &&
+             op == MCAP_OP_MESSAGE_INDEX) ||
             is_data_end || is_summary_op ||
             (!op_is_skippable(r, op) && op != MCAP_OP_HEADER &&
              op != MCAP_OP_SCHEMA && op != MCAP_OP_CHANNEL)) {
@@ -831,6 +1167,7 @@ static int mcap_preverify(McapReader* r) {
     memset(r->delivered_by_channel, 0, sizeof(r->delivered_by_channel));
     r->chunks_seen = 0;
     chunk_clear(r);
+    index_reset(r);
     if (record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET) != 0) return -1;
     for (;;) {
         if (r->chunk_buf) {
@@ -847,6 +1184,10 @@ static int mcap_preverify(McapReader* r) {
             r->file_size)
             return -1;
         uint32_t len = len64 > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)len64;
+        if (op != MCAP_OP_MESSAGE_INDEX) {
+            IndexState* s = index_state(r);
+            if (s) s->msg_index_open = 0;
+        }
 
         if (op == MCAP_OP_FOOTER) {
             if (!saw_data_end || len64 != 20) return -1;
@@ -874,6 +1215,7 @@ static int mcap_preverify(McapReader* r) {
                                 summary_crc, tail_pos) != 0)
                 return -1;
             r->summary_crc_verified = 1;
+            if (reconcile_chunk_indexes(r) != 0) return -1;
             if (reconcile_statistics(r, r->delivered_total,
                                      r->delivered_by_channel,
                                      r->delivered_min_log_ns,
@@ -951,6 +1293,16 @@ static int mcap_preverify(McapReader* r) {
             continue;
         }
         if (op == MCAP_OP_HEADER) return -1;  /* Header 只许首条 */
+        if (is_index_op(op)) {
+            /* 索引面内容对账（MessageIndex 只许紧随 chunk；
+             * ChunkIndex/SummaryOffset 等只许 DataEnd 后） */
+            if (op != MCAP_OP_MESSAGE_INDEX && !saw_data_end)
+                return -1;
+            if (handle_index_record(r, op, len64,
+                                    (uint64_t)rec_pos) != 0)
+                return -1;
+            continue;
+        }
         if (op_is_skippable(r, op)) {
             /* summary 面索引记录（SummaryOffset/ChunkIndex/
              * MetadataIndex/AttachmentIndex）只许在 DataEnd 后；
@@ -965,7 +1317,7 @@ static int mcap_preverify(McapReader* r) {
             continue;
         }
         if (op == MCAP_OP_CHUNK) {
-            if (load_chunk(r, len64) != 0) return -1;
+            if (load_chunk(r, len64, (uint64_t)rec_pos) != 0) return -1;
             continue;
         }
         return set_error(r, "unsupported op %u in strict pre-verify", op);
@@ -974,6 +1326,10 @@ static int mcap_preverify(McapReader* r) {
     r->statistics_records = 0;
     r->chunks_seen = 0;
     chunk_clear(r);
+    index_reset(r);  /* 交付趟重新登记对账 */
+    r->failed = 0;
+    r->eof = 0;
+    r->last_error[0] = '\0';
     for (int i = 0; i < r->channel_count; i++)
         r->channels[i].message_count = 0;  /* 预验计数不冒充已交付 */
     r->delivered_total = 0;
@@ -1019,6 +1375,10 @@ static int mcap_reader_next_impl(McapReader* r, McapMessage* msg) {
             r->file_size)
             return -1;           /* 记录长度越过文件尾 = 截断/损坏 */
         uint32_t len = len64 > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)len64;
+        if (op != MCAP_OP_MESSAGE_INDEX) {
+            IndexState* s = index_state(r);
+            if (s) s->msg_index_open = 0;
+        }
 
         if (op == MCAP_OP_FOOTER) {
             if (len64 != 20) return -1;
@@ -1065,6 +1425,9 @@ static int mcap_reader_next_impl(McapReader* r, McapMessage* msg) {
                     return -1;
                 r->summary_crc_verified = 1;
             }
+            if (r->framing == MCAP_FRAMING_STD &&
+                reconcile_chunk_indexes(r) != 0)
+                return -1;
             /* Statistics 与实际交付对账：summary 说谎不冒充播完 */
             if (reconcile_statistics(r, r->delivered_total,
                                      r->delivered_by_channel,
@@ -1078,7 +1441,17 @@ static int mcap_reader_next_impl(McapReader* r, McapMessage* msg) {
             return 0;            /* 唯一正常 EOF */
         }
         if (op == MCAP_OP_CHUNK) {
-            if (load_chunk(r, len64) != 0) return -1;
+            if (load_chunk(r, len64, (uint64_t)rec_pos) != 0) return -1;
+            continue;
+        }
+        if (r->framing == MCAP_FRAMING_STD && is_index_op(op)) {
+            /* 索引面内容对账（与 strict 同口径）：MessageIndex
+             * 只许紧随 chunk，其余索引只许 DataEnd 后 */
+            if (op != MCAP_OP_MESSAGE_INDEX && !r->seen_data_end)
+                return -1;
+            if (handle_index_record(r, op, len64,
+                                    (uint64_t)rec_pos) != 0)
+                return -1;
             continue;
         }
         if (op == MCAP_OP_ATTACHMENT)
@@ -1211,6 +1584,7 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
      * 段（压缩 chunk/内层垃圾等）走到干净 EOF 冒充播完。
      * seek_start 清锁存后可重播。 */
     if (r->failed) return -1;
+    if (r->eof) return 0;  /* EOF 终态：重试恒 0，不改判损坏 */
     int rc = mcap_reader_next_impl(r, msg);
     if (rc < 0) {
         r->failed = 1;
@@ -1218,8 +1592,18 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
             set_error(r, "mcap read error (corrupt/truncated file)");
     } else if (rc == 1) {
         r->last_error[0] = '\0';  /* 成功交付后旧错误串不残留 */
+    } else {
+        r->eof = 1;
     }
     return rc;
+}
+
+int mcap_reader_zstd_supported(void) {
+#if defined(FLOWENGINE_USE_ZSTD)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 int mcap_reader_seek_start(McapReader* r) {
@@ -1231,7 +1615,9 @@ int mcap_reader_seek_start(McapReader* r) {
     r->statistics_records = 0;
     r->chunks_seen = 0;
     chunk_clear(r);
+    index_reset(r);
     r->failed = 0;
+    r->eof = 0;
     r->last_error[0] = '\0';
     r->delivered_total = 0;
     r->delivered_min_log_ns = 0;
@@ -1256,6 +1642,7 @@ const McapChannelInfo* mcap_reader_get_channel(const McapReader* r, int idx) {
 void mcap_reader_close(McapReader* r) {
     if (!r) return;
     chunk_clear(r);
+    index_free(r);
     if (r->fp) fclose(r->fp);
     free(r);
 }

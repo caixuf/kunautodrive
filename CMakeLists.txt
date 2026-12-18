@@ -522,8 +522,13 @@ endif()
 
 # ── libzstd: MCAP zstd chunk 解压（官方 writer 默认压缩形态）──
 # 可选：找不到则 zstd chunk 显式点名拒绝，不静默丢数据。
+# FLOWENGINE_REQUIRE_ZSTD=ON 时缺失升为 configure 失败（CI 形态
+# 建议开启，避免能力随构建机漂移、测试条件分支把缺席测成绿；
+# 合并时与 ⑰ 依赖契约记录来源/版本对齐）。
+option(FLOWENGINE_REQUIRE_ZSTD
+    "Fail configure if libzstd is missing (MCAP zstd chunk support)" OFF)
 if(PkgConfig_FOUND)
-    pkg_check_modules(ZSTD QUIET libzstd)
+    pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
 endif()
 if(NOT ZSTD_FOUND)
     find_path(ZSTD_INCLUDE_DIRS zstd.h)
@@ -534,6 +539,8 @@ if(NOT ZSTD_FOUND)
 endif()
 if(ZSTD_FOUND)
     message(STATUS "libzstd found: enabling MCAP zstd chunk decompression")
+elseif(FLOWENGINE_REQUIRE_ZSTD)
+    message(FATAL_ERROR "FLOWENGINE_REQUIRE_ZSTD=ON but libzstd not found (install libzstd-dev)")
 else()
     message(STATUS "libzstd not found — MCAP zstd chunks will be rejected by name (install libzstd-dev)")
 endif()
@@ -589,9 +596,17 @@ if(ZLIB_FOUND)
     target_link_libraries(flowengine_core ZLIB::ZLIB)
 endif()
 if(ZSTD_FOUND)
-    target_compile_definitions(flowengine_core PUBLIC FLOWENGINE_USE_ZSTD)
-    target_include_directories(flowengine_core PUBLIC ${ZSTD_INCLUDE_DIRS})
-    target_link_libraries(flowengine_core ${ZSTD_LIBRARIES})
+    # PRIVATE：公开头文件不用此宏，不泄漏给所有 core 消费方；
+    # 能力查询走 mcap_reader_zstd_supported()。
+    # pkg-config 路径用 IMPORTED_TARGET（带 library dirs，
+    # 非标准前缀不丢路径），find_library 回退用绝对路径。
+    target_compile_definitions(flowengine_core PRIVATE FLOWENGINE_USE_ZSTD)
+    target_include_directories(flowengine_core PRIVATE ${ZSTD_INCLUDE_DIRS})
+    if(TARGET PkgConfig::ZSTD)
+        target_link_libraries(flowengine_core PkgConfig::ZSTD)
+    else()
+        target_link_libraries(flowengine_core ${ZSTD_LIBRARIES})
+    endif()
 endif()
 
 # 创建插件动态库
@@ -1166,6 +1181,17 @@ add_executable(test_bag_replay tests/test_bag_replay.c)
 target_link_libraries(test_bag_replay flowengine_core scheduler_cpp)
 target_compile_definitions(test_bag_replay PRIVATE
     FLOWCTL_TEST_BIN="${CMAKE_BINARY_DIR}/bin/flowctl")
+if(ZSTD_FOUND)
+    # 测试需真压缩造 zstd chunk：宏/include/link 只给本目标
+    # （core 侧已收 PRIVATE，不再靠 PUBLIC 传播）
+    target_compile_definitions(test_bag_replay PRIVATE FLOWENGINE_USE_ZSTD)
+    target_include_directories(test_bag_replay PRIVATE ${ZSTD_INCLUDE_DIRS})
+    if(TARGET PkgConfig::ZSTD)
+        target_link_libraries(test_bag_replay PkgConfig::ZSTD)
+    else()
+        target_link_libraries(test_bag_replay ${ZSTD_LIBRARIES})
+    endif()
+endif()
 
 add_test(NAME bag_replay_tests COMMAND test_bag_replay)
 set_tests_properties(bag_replay_tests PROPERTIES TIMEOUT 60)

@@ -2096,10 +2096,14 @@ static void r7_record(R7Buf* b, uint8_t op, const R7Buf* payload) {
  * compression="zstd" 且构建有 libzstd 时内层真压缩（无则假字节
  * 走点名拒绝）；inner_mode: 0 正常 / 1 嵌套 chunk / 2 未知内层
  * op / 3 时间窗说谎 / 4 内层 MessageIndex 垃圾 / 5 内层尾随
- * 垃圾 / 6 时间窗 0/0 / 7 uncompressed_crc=0。 */
+ * 垃圾 / 6 时间窗 0/0 / 7 uncompressed_crc=0。
+ * index_mode: 0 正常 / 1 MessageIndex 条目垃圾 / 2 ChunkIndex
+ * offset 说谎 / 3 ChunkIndex 尺寸说谎 / 4 SummaryOffset 说谎
+ * （双 CRC 均按 crafted 内容重算，索引对账须独立挡住）。 */
 static int r7_build_chunk_file(const char* path, const char* compression,
                                uint32_t crc_xor, uint32_t stats_chunks,
-                               int inner_mode, uint64_t uncomp_delta) {
+                               int inner_mode, uint64_t uncomp_delta,
+                               int index_mode) {
     R7Buf schema = {{0}, 0}, channel = {{0}, 0}, inner = {{0}, 0};
     r7_u16(&schema, 1); r7_str(&schema, "T");
     r7_str(&schema, "jsonschema");
@@ -2172,11 +2176,24 @@ static int r7_build_chunk_file(const char* path, const char* compression,
     R7Buf header = {{0}, 0};
     r7_str(&header, "x-json"); r7_str(&header, "r7-test");
     r7_record(&f, 1, &header);
+    size_t chunk_offset = f.len;
     r7_record(&f, 6, &chunk);
+    size_t midx_offset = f.len;
+    /* MessageIndex 条目偏移 = 消息记录在未压缩 records 内的真实
+     * 偏移（schema/channel 记录之后），R9 索引对账逐条验。
+     * index_mode=1: 条目全 0xFF 垃圾（说谎索引）。 */
+    size_t msg0_off = (9 + schema.len) + (9 + channel.len);
+    size_t msg1_off = msg0_off + 9 + 22 + strlen("CHUNKMSG0");
     R7Buf midx = {{0}, 0};
     r7_u16(&midx, 1); r7_u32(&midx, 32);
-    r7_u64(&midx, 1000000000ULL); r7_u64(&midx, 0);
-    r7_u64(&midx, 1001000000ULL); r7_u64(&midx, 64);
+    if (index_mode == 1) {
+        uint8_t ff[32];
+        memset(ff, 0xFF, sizeof(ff));
+        r7_put(&midx, ff, sizeof(ff));
+    } else {
+        r7_u64(&midx, 1000000000ULL); r7_u64(&midx, msg0_off);
+        r7_u64(&midx, 1001000000ULL); r7_u64(&midx, msg1_off);
+    }
     r7_record(&f, 7, &midx);
     uint32_t data_crc = test_crc32(f.buf, f.len);
     R7Buf data_end = {{0}, 0};
@@ -2185,12 +2202,25 @@ static int r7_build_chunk_file(const char* path, const char* compression,
     size_t summary_start = f.len;
     r7_record(&f, 3, &schema);
     r7_record(&f, 4, &channel);
+    /* ChunkIndex 规范布局：start/end/offset/length +
+     * message_index_offsets map + message_index_length +
+     * compression + compressed/uncompressed_size。
+     * index_mode=2: chunk_start_offset 说谎；3: uncompressed
+     * 尺寸说谎。 */
     R7Buf cidx = {{0}, 0};
-    r7_u64(&cidx, 1000000000ULL); r7_u64(&cidx, 1001000000ULL);
-    r7_u64(&cidx, 0); r7_u64(&cidx, chunk.len + 9);
+    r7_u64(&cidx, inner_mode == 6 ? 0 : 1000000000ULL);
+    r7_u64(&cidx, inner_mode == 6 ? 0 : 1001000000ULL);
+    r7_u64(&cidx, index_mode == 2 ? 999999ULL : chunk_offset);
+    r7_u64(&cidx, chunk.len + 9);
+    r7_u32(&cidx, 10);
+    r7_u16(&cidx, 1); r7_u64(&cidx, midx_offset);
+    r7_u64(&cidx, 9 + midx.len);
     r7_str(&cidx, compression);
-    r7_u64(&cidx, inner.len); r7_u32(&cidx, 0); r7_u32(&cidx, 0);
+    r7_u64(&cidx, records.len);
+    r7_u64(&cidx, inner.len + uncomp_delta +
+                  (index_mode == 3 ? 12345ULL : 0));
     r7_record(&f, 8, &cidx);
+    size_t stats_offset = f.len;
     R7Buf stats = {{0}, 0};
     r7_u64(&stats, 2);            /* message_count */
     r7_u16(&stats, 1);            /* schema_count */
@@ -2205,10 +2235,12 @@ static int r7_build_chunk_file(const char* path, const char* compression,
     r7_record(&f, 11, &stats);
     size_t summary_offset_start = f.len;
     R7Buf soff = {{0}, 0};
-    uint8_t group_op = 11;
+    /* SummaryOffset 指向 Statistics 组真实区间（首字节 op=11）；
+     * index_mode=4: group_op 说谎。 */
+    uint8_t group_op = index_mode == 4 ? 8 : 11;
     r7_put(&soff, &group_op, 1);
-    r7_u64(&soff, summary_start);
-    r7_u64(&soff, summary_offset_start - summary_start);
+    r7_u64(&soff, stats_offset);
+    r7_u64(&soff, summary_offset_start - stats_offset);
     r7_record(&f, 14, &soff);
     size_t footer_pos = f.len;
     R7Buf footer = {{0}, 0};
@@ -2231,7 +2263,7 @@ static void test_r7_mcap_chunk_boundary(void) {
     int rc, seen;
 
     /* 无压缩 chunk：流式+strict 均交付 2 条，seek_start 重播一致 */
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0) == 0, "build");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0, 0) == 0, "build");
     McapReader* reader = mcap_reader_open(path);
     ASSERT(reader != NULL, "chunk file must open");
     seen = 0;
@@ -2262,7 +2294,7 @@ static void test_r7_mcap_chunk_boundary(void) {
 
     /* zstd chunk：构建有 libzstd 时真解压交付（流式+strict），
      * 无则流式 -1 点名 zstd、strict 交付前拒绝 */
-    ASSERT(r7_build_chunk_file(path, "zstd", 0, 1, 0, 0) == 0, "build zstd");
+    ASSERT(r7_build_chunk_file(path, "zstd", 0, 1, 0, 0, 0) == 0, "build zstd");
 #if defined(FLOWENGINE_USE_ZSTD)
     reader = mcap_reader_open(path);
     ASSERT(reader != NULL, "zstd chunk file opens");
@@ -2284,7 +2316,7 @@ static void test_r7_mcap_chunk_boundary(void) {
     ASSERT(rc == 0 && seen == 2, "zstd strict seen=%d rc=%d", seen, rc);
     mcap_reader_close(reader);
     /* zstd 解压尺寸说谎（uncompressed_size+1）：拒绝零交付 */
-    ASSERT(r7_build_chunk_file(path, "zstd", 0, 1, 0, 1) == 0, "build zstd size");
+    ASSERT(r7_build_chunk_file(path, "zstd", 0, 1, 0, 1, 0) == 0, "build zstd size");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == -1 && seen == 0, "zstd size lie seen=%d rc=%d", seen, rc);
 #else
@@ -2300,7 +2332,7 @@ static void test_r7_mcap_chunk_boundary(void) {
     if (reader) mcap_reader_close(reader);
 #endif
     /* lz4 chunk：解压未实现，点名拒绝（不冒充播完） */
-    ASSERT(r7_build_chunk_file(path, "lz4", 0, 1, 0, 0) == 0, "build lz4");
+    ASSERT(r7_build_chunk_file(path, "lz4", 0, 1, 0, 0, 0) == 0, "build lz4");
     reader = mcap_reader_open(path);
     ASSERT(reader != NULL, "lz4 chunk file opens");
     rc = mcap_reader_next(reader, &msg);
@@ -2320,7 +2352,7 @@ static void test_r7_mcap_chunk_boundary(void) {
     mcap_reader_close(reader);
 
     /* chunk CRC 翻转（外层双 CRC 仍真）：交付前拒绝，零交付 */
-    ASSERT(r7_build_chunk_file(path, "", 1, 1, 0, 0) == 0, "build crc");
+    ASSERT(r7_build_chunk_file(path, "", 1, 1, 0, 0, 0) == 0, "build crc");
     reader = mcap_reader_open(path);
     ASSERT(reader != NULL, "crc chunk opens");
     rc = mcap_reader_next(reader, &msg);
@@ -2333,7 +2365,7 @@ static void test_r7_mcap_chunk_boundary(void) {
     if (reader) mcap_reader_close(reader);
 
     /* Statistics chunk_count 说谎：流式播完 Footer -1，strict 拒绝 */
-    ASSERT(r7_build_chunk_file(path, "", 0, 2, 0, 0) == 0, "build stats");
+    ASSERT(r7_build_chunk_file(path, "", 0, 2, 0, 0, 0) == 0, "build stats");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == -1 && seen == 2,
            "chunk_count lie streaming seen=%d rc=%d", seen, rc);
@@ -2342,28 +2374,28 @@ static void test_r7_mcap_chunk_boundary(void) {
     if (reader) mcap_reader_close(reader);
 
     /* 嵌套 chunk / 未知内层 op / 时间窗说谎 / uncompressed_size 说谎 */
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 1, 0) == 0, "build nested");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 1, 0, 0) == 0, "build nested");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == -1 && seen == 0, "nested seen=%d rc=%d", seen, rc);
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 2, 0) == 0, "build unk");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 2, 0, 0) == 0, "build unk");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == -1 && seen == 0, "unknown inner seen=%d rc=%d", seen, rc);
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 3, 0) == 0, "build window");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 3, 0, 0) == 0, "build window");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == -1, "time window lie rc=%d seen=%d", rc, seen);
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 1) == 0, "build size");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 1, 0) == 0, "build size");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == -1 && seen == 0, "uncomp size lie seen=%d rc=%d", seen, rc);
 
     /* R8: 内层 MessageIndex 垃圾拒绝（规范在 chunk 外） */
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 4, 0) == 0, "build inner mi");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 4, 0, 0) == 0, "build inner mi");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == -1, "inner message index rc=%d seen=%d", rc, seen);
     reader = mcap_reader_open_strict(path);
     ASSERT(reader == NULL, "strict must reject inner message index");
     if (reader) mcap_reader_close(reader);
     /* R8: 内层尾随垃圾 -1 后重试锁存，不走干净 EOF */
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 5, 0) == 0, "build trailing");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 5, 0, 0) == 0, "build trailing");
     reader = mcap_reader_open(path);
     ASSERT(reader != NULL, "trailing chunk opens");
     seen = 0;
@@ -2373,17 +2405,63 @@ static void test_r7_mcap_chunk_boundary(void) {
     ASSERT(rc == -1, "trailing retry must stay -1 rc=%d", rc);
     mcap_reader_close(reader);
     /* R8: 时间窗 0/0 配非零 log_time 是说谎，拒绝 */
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 6, 0) == 0, "build window00");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 6, 0, 0) == 0, "build window00");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == -1 && seen == 0, "window 0/0 seen=%d rc=%d", seen, rc);
     /* R8: uncompressed_crc=0 按规范未提供，照常交付（外层双
      * CRC 仍真，strict 亦接受） */
-    ASSERT(r7_build_chunk_file(path, "", 0, 1, 7, 0) == 0, "build crc0");
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 7, 0, 0) == 0, "build crc0");
     rc = streaming_rc(path, &seen);
     ASSERT(rc == 0 && seen == 2, "crc0 streaming seen=%d rc=%d", seen, rc);
     reader = mcap_reader_open_strict(path);
     ASSERT(reader != NULL, "strict accepts chunk crc=0 (outer CRCs)");
     if (reader) mcap_reader_close(reader);
+
+    /* R9: EOF 终态锁存——干净播完后重试恒 0，不改判损坏；
+     * seek_start 清锁存可重播 */
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0, 0) == 0, "build eof");
+    reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "eof file opens");
+    seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(rc == 0 && seen == 2, "eof seen=%d rc=%d", seen, rc);
+    rc = mcap_reader_next(reader, &msg);
+    ASSERT(rc == 0, "eof retry must stay 0 rc=%d err=%s", rc,
+           mcap_reader_last_error(reader));
+    rc = mcap_reader_next(reader, &msg);
+    ASSERT(rc == 0, "eof retry2 must stay 0 rc=%d", rc);
+    ASSERT(mcap_reader_seek_start(reader) == 0, "seek clears eof");
+    seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(rc == 0 && seen == 2, "eof replay seen=%d rc=%d", seen, rc);
+    mcap_reader_close(reader);
+
+    /* R9: zstd 能力查询与宏一致（CI 断言面，不靠条件分支测绿） */
+#if defined(FLOWENGINE_USE_ZSTD)
+    ASSERT(mcap_reader_zstd_supported() == 1, "zstd capability on");
+#else
+    ASSERT(mcap_reader_zstd_supported() == 0, "zstd capability off");
+#endif
+
+    /* R9: 说谎索引（双 CRC 重算真）strict 交付前拒绝、流式 -1。
+     * MessageIndex 垃圾在 chunk 后：流式已交付 2 条后 -1。 */
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0, 1) == 0, "build mi lie");
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == -1 && seen == 2, "mi lie streaming seen=%d rc=%d", seen, rc);
+    reader = mcap_reader_open_strict(path);
+    ASSERT(reader == NULL, "strict must reject lying message index");
+    if (reader) mcap_reader_close(reader);
+    /* ChunkIndex offset/尺寸说谎、SummaryOffset 说谎同口径 */
+    for (int im = 2; im <= 4; im++) {
+        ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0, im) == 0,
+               "build index lie %d", im);
+        rc = streaming_rc(path, &seen);
+        ASSERT(rc == -1, "index lie %d streaming rc=%d seen=%d",
+               im, rc, seen);
+        reader = mcap_reader_open_strict(path);
+        ASSERT(reader == NULL, "strict must reject index lie %d", im);
+        if (reader) mcap_reader_close(reader);
+    }
     PASS();
 }
 

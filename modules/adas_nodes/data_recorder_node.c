@@ -27,7 +27,11 @@
  *     红绿灯元素级校验：每元素须对象、x 有限、state 在已知集合，
  *     元素畸形整帧拒绝，不洗成确证绿灯。几何逐字段记时间戳：
  *     部分字段帧只续命在场字段，未在场字段各自过期回默认值。
- *     params 未知键/类型错/重复键 init 失败，不静默套默认值。
+ *     params 未知键/类型错/重复键/JSON 尾随垃圾 init 失败，
+ *     filter 只认 bool 或整数 0/1，频率/年龄下界与生产周期
+ *     对账，不静默套默认值。subscribe/advertise 失败 init
+ *     非零，不报健康却零采样。scene_context 带
+ *     defaulted_fields 显形哪些几何/tl 字段是默认值而非观测值。
  *     道路几何生产者 flowsim 每 2.5s 重发（150 cycle @60Hz），其
  *     新鲜度预算单独 geometry_max_age_ms（默认 3000ms）与生产周期
  *     对账，不套必填源的 500ms。全特征+标签+派生量（ego_lane_offset）
@@ -72,6 +76,7 @@ static struct {
     FILE* out;
     char  out_path[256];
     int   write_error;       /* 写失败锁存 errno（非 0 后不再写，health -1） */
+    int   subscribed_count;  /* init 已订阅数（失败回滚退订用） */
     pthread_mutex_t lock;    /* 锁存状态：回调写 / execute 快照读 */
     int   lock_ready;
 
@@ -229,6 +234,10 @@ static void on_traffic_lights(const Message* msg, void* user_data) {
     cJSON* lights = root && cJSON_IsObject(root)
         ? cJSON_GetObjectItemCaseSensitive(root, "lights") : NULL;
     int legal = cJSON_IsArray(lights);
+    /* 共享 parser 只缓存前 TL_CACHE_MAX 盏：超限时验全集吃子集，
+     * 第 17 盏起（含最近红灯）被静默丢弃可洗成绿灯。超限整帧
+     * 拒绝不刷新（与元素级校验同口径），不截断消费。 */
+    if (legal && cJSON_GetArraySize(lights) > TL_CACHE_MAX) legal = 0;
     /* 元素级校验：共享 parser 对畸形元素默认 x=0/state=绿，
      * {"lights":[{}]} 会洗成确证绿灯样本。任一元素不是对象、
      * x 缺失/非有限、state 缺失/不在已知集合，或可选字段
@@ -486,18 +495,29 @@ static int recorder_execute(TaskBase* task) {
         int control_eff = has_control && now_us - control_rx <= max_age_us;
         uint64_t geometry_max_age_us =
             (uint64_t)(g.cfg_geometry_max_age_ms * 1000.0);
+        /* 合成场景显形：逐字段过期产出的是从未被观测过的组合，
+         * defaulted_fields 位掩码标记哪些字段是默认值而非观测值，
+         * 训练侧可据此过滤/降权，不把合成值当观测值。
+         * bit0 tl, bit1 lane_width, bit2 lane_count,
+         * bit3 speed_limit, bit4 curvature。 */
+        int defaulted_fields = 0;
         if (!has_tl || now_us - tl_rx > max_age_us) {
             tl_state = -1.0; tl_distance = -1.0;
+            defaulted_fields |= 1;
         }
         /* 几何逐字段过期：各自超龄各自回默认值 */
-        if (!has_geo_width || now_us - geo_width_rx > geometry_max_age_us)
-            lane_width = 3.5;
-        if (!has_geo_count || now_us - geo_count_rx > geometry_max_age_us)
-            lane_count = 2.0;
-        if (!has_geo_speed || now_us - geo_speed_rx > geometry_max_age_us)
-            road_speed_limit = 30.0;
-        if (!has_geo_curve || now_us - geo_curve_rx > geometry_max_age_us)
-            road_curvature = 0.0;
+        if (!has_geo_width || now_us - geo_width_rx > geometry_max_age_us) {
+            lane_width = 3.5; defaulted_fields |= 2;
+        }
+        if (!has_geo_count || now_us - geo_count_rx > geometry_max_age_us) {
+            lane_count = 2.0; defaulted_fields |= 4;
+        }
+        if (!has_geo_speed || now_us - geo_speed_rx > geometry_max_age_us) {
+            road_speed_limit = 30.0; defaulted_fields |= 8;
+        }
+        if (!has_geo_curve || now_us - geo_curve_rx > geometry_max_age_us) {
+            road_curvature = 0.0; defaulted_fields |= 16;
+        }
 
         const Obstacle* front0 = NULL;
         const Obstacle* front1 = NULL;
@@ -614,6 +634,8 @@ static int recorder_execute(TaskBase* task) {
         cJSON_AddNumberToObject(scene_ctx, "lane_count", lane_count);
         cJSON_AddNumberToObject(scene_ctx, "lane_width", lane_width);
         cJSON_AddNumberToObject(scene_ctx, "ego_lane_offset", ego_lane_offset);
+        cJSON_AddNumberToObject(scene_ctx, "defaulted_fields",
+                                (double)defaulted_fields);
         cJSON_AddItemToObject(root, "scene_context", scene_ctx);
 
         cJSON_AddNumberToObject(root, "label", planning_target_speed);
@@ -752,7 +774,9 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     g.ego_lane_offset = 0.0;
 
     if (params_json && params_json[0]) {
-        cJSON* p = cJSON_Parse(params_json);
+        /* 严格 JSON：尾随垃圾/第二个对象不静默吞（与 ⑤ 同口径） */
+        const char* params_end = NULL;
+        cJSON* p = cJSON_ParseWithOpts(params_json, &params_end, 1);
         if (!p || !cJSON_IsObject(p)) {
             LOG_ERROR("recorder", "params_json must be a JSON object, "
                       "refusing defaults");
@@ -792,10 +816,14 @@ static int recorder_init(MessageBus* bus, Transport* transport,
                        strcmp(key, "filter_stalled") == 0) {
                 bit = strcmp(key, "filter_reverse") == 0 ? 4
                     : strcmp(key, "filter_inconsistent") == 0 ? 5 : 6;
-                type_ok = cJSON_IsNumber(j) || cJSON_IsBool(j);
+                /* 只认 bool 或整数 0/1：0.5 经 valueint 截断成 0
+                 * 会静默关掉过滤，2/-1/1e308 同理不照单全收 */
+                type_ok = cJSON_IsBool(j) ||
+                          (cJSON_IsNumber(j) &&
+                           (j->valuedouble == 0.0 || j->valuedouble == 1.0));
                 if (type_ok) {
                     int v = cJSON_IsBool(j) ? (cJSON_IsTrue(j) ? 1 : 0)
-                                            : (j->valueint != 0);
+                                            : (int)j->valuedouble;
                     if (bit == 4) g.filter_reverse = v;
                     else if (bit == 5) g.filter_inconsistent = v;
                     else g.filter_stalled = v;
@@ -820,12 +848,15 @@ static int recorder_init(MessageBus* bus, Transport* transport,
         cJSON_Delete(p);
         if (params_bad) return -1;
     }
-    if (!isfinite(g.cfg_frequency_hz) || g.cfg_frequency_hz <= 0.0 ||
+    /* 下界与生产周期对账：frequency 过小 sleep_us 强转溢出/
+     * 节点事实死亡却 health=0；age 过小换算成 0us 必填源永远
+     * 超龄零采样。frequency [0.1,1000]Hz、age [1,60000]ms。 */
+    if (!isfinite(g.cfg_frequency_hz) || g.cfg_frequency_hz < 0.1 ||
         g.cfg_frequency_hz > 1000.0 ||
         !isfinite(g.cfg_max_input_age_ms) ||
-        g.cfg_max_input_age_ms <= 0.0 || g.cfg_max_input_age_ms > 60000.0 ||
+        g.cfg_max_input_age_ms < 1.0 || g.cfg_max_input_age_ms > 60000.0 ||
         !isfinite(g.cfg_geometry_max_age_ms) ||
-        g.cfg_geometry_max_age_ms <= 0.0 ||
+        g.cfg_geometry_max_age_ms < 1.0 ||
         g.cfg_geometry_max_age_ms > 60000.0) {
         LOG_ERROR("recorder", "invalid config frequency_hz=%.3f "
                   "max_input_age_ms=%.3f geometry_max_age_ms=%.3f",
@@ -848,21 +879,56 @@ static int recorder_init(MessageBus* bus, Transport* transport,
         return -1;
     }
 
-    transport_subscribe(transport, "fusion/localization", on_fusion, NULL);
-    transport_subscribe(transport, "planning/trajectory", on_planning, NULL);
-    transport_subscribe(transport, "perception/obstacles", on_obstacles, NULL);
-    transport_subscribe(transport, "control/cmd", on_control, NULL);
-    transport_subscribe(transport, "road/traffic_lights", on_traffic_lights, NULL);
-    transport_subscribe(transport, "road/geometry", on_road_geometry, NULL);
-
-    discovery_advertise(discovery, "fusion/localization", 0xF0ED10C0u,
-                        CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, "planning/trajectory", 0x3A7B1C2Du,
-                        CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, "perception/obstacles", 0x0B5A010Eu,
-                        CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, "control/cmd", 0x2D95C6D2u,
-                        CAP_SUBSCRIBER, 0);
+    /* subscribe/advertise 返回值全查：任一失败 init 非零，
+     * 不出现节点永远零采样却 health=0 的假健康（transport/
+     * discovery 为 NULL、route 表满同形态）。 */
+    {
+        struct { const char* topic; void (*cb)(const Message*, void*); }
+        subs[] = {
+            {"fusion/localization", on_fusion},
+            {"planning/trajectory", on_planning},
+            {"perception/obstacles", on_obstacles},
+            {"control/cmd", on_control},
+            {"road/traffic_lights", on_traffic_lights},
+            {"road/geometry", on_road_geometry},
+        };
+        size_t subscribed = 0;
+        for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+            if (transport_subscribe(transport, subs[i].topic,
+                                    subs[i].cb, NULL) != 0) {
+                LOG_ERROR("recorder", "subscribe %s failed", subs[i].topic);
+                /* 回滚已订阅：init 失败后 launcher 会 dlclose 本
+                 * .so，残留回调指向已卸载代码 = 下一帧 segfault
+                 * （R9 真链路实锤） */
+                for (size_t k = 0; k < subscribed; k++)
+                    transport_unsubscribe(transport, subs[k].topic,
+                                          subs[k].cb);
+                fclose(g.out); g.out = NULL;
+                pthread_mutex_destroy(&g.lock);
+                g.lock_ready = 0;
+                return -1;
+            }
+            subscribed++;
+        }
+        g.subscribed_count = (int)subscribed;
+        struct { const char* topic; uint32_t type_id; } ads[] = {
+            {"fusion/localization", 0xF0ED10C0u},
+            {"planning/trajectory", 0x3A7B1C2Du},
+            {"perception/obstacles", 0x0B5A010Eu},
+            {"control/cmd", 0x2D95C6Du},
+        };
+        /* advertise 只是拓扑公告（共享 discovery 表满时真 pipeline
+         * 里会失败），不是数据路径：失败显式 WARN 不杀节点；
+         * subscribe 才是数据路径，失败 init 非零（上）。 */
+        for (size_t i = 0; i < sizeof(ads) / sizeof(ads[0]); i++) {
+            if (discovery_advertise(discovery, ads[i].topic,
+                                    ads[i].type_id,
+                                    CAP_SUBSCRIBER, 0) != 0)
+                LOG_WARN("recorder", "advertise %s failed "
+                         "(topology announce only, recording continues)",
+                         ads[i].topic);
+        }
+    }
 
     statem_init(&g.sm, NULL, SM_STATE_INITIALIZED, "recorder");
     statem_send_event(&g.sm, SM_EVENT_START, NULL);
@@ -881,6 +947,17 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     cfg.enable_stats     = true;
     if (task_base_init(&g.taskbase, &recorder_vtable, &cfg) != 0) {
         LOG_WARN("data_recorder", "task_base_init failed");
+        /* 同 subscribe 失败：退订回滚，防 dlclose 后回调悬空 */
+        {
+            const char* topics[] = {"fusion/localization",
+                "planning/trajectory", "perception/obstacles",
+                "control/cmd", "road/traffic_lights", "road/geometry"};
+            void (*cbs[])(const Message*, void*) = {on_fusion,
+                on_planning, on_obstacles, on_control,
+                on_traffic_lights, on_road_geometry};
+            for (int i = 0; i < g.subscribed_count && i < 6; i++)
+                transport_unsubscribe(transport, topics[i], cbs[i]);
+        }
         fclose(g.out); g.out = NULL;
         pthread_mutex_destroy(&g.lock);
         g.lock_ready = 0;

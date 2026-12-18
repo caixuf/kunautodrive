@@ -44,13 +44,21 @@
  * Statistics 的 message_count 与逐 channel 计数在 Footer 处与实际
  * 交付数对账（两种模式），summary 说谎显式 -1，不冒充播完。
  *
- * 用法:
+ * 用法（-1 是错误终态，不能当真值循环）:
  *   McapReader* r = mcap_reader_open("demo.mcap");
  *   McapMessage msg;
- *   while (mcap_reader_next(r, &msg)) {
+ *   int rc;
+ *   while ((rc = mcap_reader_next(r, &msg)) == 1) {
  *       // 通过 transport 发布 msg.topic, msg.data, msg.data_len
  *   }
+ *   if (rc < 0) { // mcap_reader_last_error(r) 点名原因 }
  *   mcap_reader_close(r);
+ *
+ * 双格式权威（R9 定案）：生产录制权威是 bag（flow_launcher/
+ * flowrec 只写 bag，strict 回放以 bag 为准）；MCAP 是外部互操作
+ * 读入面（官方工具产的 chunk/zstd 文件经本 reader 验后回放），
+ * mcap_writer 目前无生产调用方、不双写。事故复盘引用录制时以
+ * bag 的 integrity/flags 为准，MCAP 文件按本头 strict 口径验。
  */
 
 #ifndef MCAP_READER_H
@@ -134,6 +142,12 @@ typedef struct {
     uint64_t chunk_end_ns;
     char     last_error[160];    /**< 最近一次 -1 的点名原因（无则空串） */
     int      failed;             /**< 错误锁存：-1 后 next 恒 -1 直至 seek_start */
+    int      eof;                /**< EOF 锁存：0 后 next 恒 0 直至 seek_start
+                                      （loop 模式不置位，自动重播） */
+    void*    index_state;        /**< 内部索引对账状态（chunk/message index
+                                      与实际 chunk 对账，勿触碰） */
+    /* ABI: 本结构体字段随版本增补（R8 failed、R9 eof/index_state），
+     * 仓外预编译消费方每轮须按新头文件重编，不得混用旧布局。 */
 
     /* 回放控制 */
     uint64_t base_time_ns;       /**< 第一条消息的时间戳 */
@@ -155,7 +169,10 @@ McapReader* mcap_reader_open(const char* path);
  * 要求标准 u64 分帧、DataEnd data_section_crc 与 Footer
  * summary_crc 均非零且相符、结构分区合法（压缩 chunk/未知 op/
  * 未知 channel/重复或 data 区 Statistics/DataEnd 后新 schema 或
- * channel 等一律拒绝）、Statistics（若有）与实际消息数对账。
+ * channel 等一律拒绝）、Statistics（若有）与实际消息数对账、
+ * 索引记录内容与实际 chunk 对账（MessageIndex 逐条
+ * log_time/offset、ChunkIndex 的 offset/length/compression/
+ * 尺寸/message_index_offsets，说谎索引交付前拒绝）。
  * 任一不符返回 NULL 且不交付任何消息——CRC 清零降级、payload
  * 翻字节、summary 说谎都在交付前挡住；源文件 open 后被改写
  * 也不影响交付（快照绑定）。私有/旧形态一律拒绝。代价：多
@@ -175,13 +192,24 @@ McapReader* mcap_reader_open_strict(const char* path);
  * （mcap_reader_last_error），不静默跳过冒充播完。-1 是终态
  * 锁存：其后 next 恒返回 -1（last_error 保留首因），重试不会
  * 跳过损坏段走到干净 EOF；mcap_reader_seek_start 清锁存重播。
- * 成功交付一条后 last_error 清空。唯一正常 EOF 是 Footer+尾 magic+真文件尾，
+ * 成功交付一条后 last_error 清空。0 亦是终态锁存：干净 EOF 后
+ * 再调恒返回 0（不改判损坏），seek_start 清锁存重播；loop
+ * 模式下 EOF 自动 seek 重播、不置 eof。唯一正常 EOF 是 Footer+尾 magic+真文件尾，
  * 且 Statistics（若有，含 chunk_count）与实际交付对账相符。
  * DataEnd 之前出现的新 Channel 记录（中途注册，标准允许）动态
  * 登记，channel 列表随回放增长；DataEnd 之后的新 channel 拒绝。
  * data_len == MCAP_READER_MAX_MSG_LEN 时 data 不保证 NUL 结尾。
  */
 int mcap_reader_next(McapReader* r, McapMessage* msg);
+
+/**
+ * 本构建是否带 zstd chunk 解压（构建期 libzstd 探测结果）。
+ * 1=支持，0=不支持（zstd chunk 显式点名拒绝）。能力随构建环境
+ * 漂移，消费方/CI 应显式断言本函数而非靠测试条件分支把能力
+ * 缺席测成绿；CMake -DFLOWENGINE_REQUIRE_ZSTD=ON 可把缺失升为
+ * configure 失败（CI 形态建议开启，合并时与 ⑰ 依赖契约对齐）。
+ */
+int mcap_reader_zstd_supported(void);
 
 /**
  * 最近一次失败的点名原因（如压缩 chunk 的 compression 名）。
