@@ -370,14 +370,99 @@ static bool bus_valid_sender(const char* sender) {
  * destroy 完成 teardown——否则等自己排空必死锁。 */
 #define BUS_STATE_OPEN     0
 #define BUS_STATE_STOPPING 1
-#define BUS_TLS_STACK_MAX  16
-static _Thread_local MessageBus* tls_api_stack[BUS_TLS_STACK_MAX];
-static _Thread_local int         tls_api_depth;
+/* TLS API 栈动态扩容：固定 16 层时第 17 层嵌套不入栈，destroy 查不到
+ * 本线程持有引用、不延期而等自己排空自死锁，leave 还会误删外层条目
+ * （两席 R1 实锤）。扩容失败时 enter 显式失败，不静默丢跟踪。 */
+static _Thread_local MessageBus** tls_api_stack;
+static _Thread_local int          tls_api_depth;
+static _Thread_local int          tls_api_cap;
+
+/* 回调帧栈：记录本线程正在执行的回调属于哪个槽位。反注册等待的豁免
+ * 只认「自己正在跑的那个槽位」——旧实现以「本线程在任一回调/API 栈内」
+ * 整体豁免，零拷贝回调里反注册另一条线程上阻塞的 plain 订阅会立即
+ * 返回，调用方释放 user_data 即 UAF（可靠性席亲跑实锤）。等待条件改
+ * in_flight > 本线程该槽位帧数：自己的回调不等、别人的必须等。 */
+#define BUS_CB_PLAIN 0
+#define BUS_CB_ZC    1
+#define BUS_CB_SVC   2
+typedef struct { MessageBus* bus; int kind; const void* entry; } BusCbFrame;
+static _Thread_local BusCbFrame* tls_cb_stack;
+static _Thread_local int         tls_cb_depth;
+static _Thread_local int         tls_cb_cap;
+
+/* TLS 动态栈须在线程退出时释放，否则每线程泄漏一份（ASAN/LSan 实锤）。
+ * pthread_key 析构覆盖工作线程，atexit 覆盖主线程返回路径。 */
+static void bus_tls_free_current(void) {
+    free(tls_api_stack);
+    free(tls_cb_stack);
+    tls_api_stack = NULL; tls_api_depth = 0; tls_api_cap = 0;
+    tls_cb_stack = NULL;  tls_cb_depth = 0;  tls_cb_cap = 0;
+}
+static pthread_key_t  tls_cleanup_key;
+static pthread_once_t tls_cleanup_once = PTHREAD_ONCE_INIT;
+static void bus_tls_cleanup_init(void) {
+    pthread_key_create(&tls_cleanup_key,
+                       (void (*)(void*))bus_tls_free_current);
+    atexit(bus_tls_free_current);
+}
+static void bus_tls_ensure_cleanup(void) {
+    pthread_once(&tls_cleanup_once, bus_tls_cleanup_init);
+    if (!pthread_getspecific(tls_cleanup_key))
+        pthread_setspecific(tls_cleanup_key, (void*)1);
+}
+
+static void bus_cb_push(MessageBus* bus, int kind, const void* entry) {
+    bus_tls_ensure_cleanup();
+    if (tls_cb_depth == tls_cb_cap) {
+        int ncap = tls_cb_cap ? tls_cb_cap * 2 : 16;
+        BusCbFrame* ns = (BusCbFrame*)realloc(tls_cb_stack,
+                                              (size_t)ncap * sizeof(*ns));
+        if (!ns) {
+            LOG_ERROR("message_bus", "callback frame stack OOM: "
+                      "self-unsubscribe tracking degraded");
+            return;
+        }
+        tls_cb_stack = ns;
+        tls_cb_cap = ncap;
+    }
+    tls_cb_stack[tls_cb_depth++] = (BusCbFrame){ bus, kind, entry };
+}
+
+static void bus_cb_pop(MessageBus* bus, int kind, const void* entry) {
+    for (int i = tls_cb_depth - 1; i >= 0; i--) {
+        if (tls_cb_stack[i].bus == bus && tls_cb_stack[i].kind == kind &&
+            tls_cb_stack[i].entry == entry) {
+            memmove(&tls_cb_stack[i], &tls_cb_stack[i + 1],
+                    (size_t)(tls_cb_depth - i - 1) * sizeof(BusCbFrame));
+            tls_cb_depth--;
+            return;
+        }
+    }
+}
+
+static int bus_cb_self_count(MessageBus* bus, int kind, const void* entry) {
+    int n = 0;
+    for (int i = 0; i < tls_cb_depth; i++)
+        if (tls_cb_stack[i].bus == bus && tls_cb_stack[i].kind == kind &&
+            tls_cb_stack[i].entry == entry)
+            n++;
+    return n;
+}
 
 static bool bus_tls_holds(MessageBus* bus) {
     for (int i = 0; i < tls_api_depth; i++)
         if (tls_api_stack[i] == bus) return true;
     return false;
+}
+
+static void bus_api_ref_drop(MessageBus* bus) {
+    if (atomic_fetch_sub(&bus->api_refs, 1) == 1) {
+        /* 广播必须持 drain_mutex：destroy 在锁内查 api_refs 后 cond_wait，
+         * 无锁广播会落在检查与等待之间被丢失，destroy 永久挂起。 */
+        pthread_mutex_lock(&bus->drain_mutex);
+        pthread_cond_broadcast(&bus->drain_cv);
+        pthread_mutex_unlock(&bus->drain_mutex);
+    }
 }
 
 static void bus_api_leave(MessageBus* bus) {
@@ -389,13 +474,7 @@ static void bus_api_leave(MessageBus* bus) {
             break;
         }
     }
-    if (atomic_fetch_sub(&bus->api_refs, 1) == 1) {
-        /* 广播必须持 drain_mutex：destroy 在锁内查 api_refs 后 cond_wait，
-         * 无锁广播会落在检查与等待之间被丢失，destroy 永久挂起。 */
-        pthread_mutex_lock(&bus->drain_mutex);
-        pthread_cond_broadcast(&bus->drain_cv);
-        pthread_mutex_unlock(&bus->drain_mutex);
-    }
+    bus_api_ref_drop(bus);
 }
 
 static bool bus_api_enter(MessageBus* bus) {
@@ -407,11 +486,24 @@ static bool bus_api_enter(MessageBus* bus) {
      * 本次调用检查状态并退出。 */
     atomic_fetch_add(&bus->api_refs, 1);
     if (!nested && atomic_load(&bus->state) != BUS_STATE_OPEN) {
-        bus_api_leave(bus);
+        bus_api_ref_drop(bus);   /* 未入栈：不能走 leave 误删外层条目 */
         return false;
     }
-    if (tls_api_depth < BUS_TLS_STACK_MAX)
-        tls_api_stack[tls_api_depth++] = bus;
+    bus_tls_ensure_cleanup();
+    if (tls_api_depth == tls_api_cap) {
+        int ncap = tls_api_cap ? tls_api_cap * 2 : 16;
+        MessageBus** ns = (MessageBus**)realloc(tls_api_stack,
+                                               (size_t)ncap * sizeof(*ns));
+        if (!ns) {
+            LOG_ERROR("message_bus", "TLS API stack OOM at depth %d",
+                      tls_api_depth);
+            bus_api_ref_drop(bus);
+            return false;
+        }
+        tls_api_stack = ns;
+        tls_api_cap = ncap;
+    }
+    tls_api_stack[tls_api_depth++] = bus;
     return true;
 }
 
@@ -700,62 +792,32 @@ static bool rb_evict_oldest_topic_all(RingBuffer* shards, MsgPool* pool, int n,
 }
 
 /* ── QoS 发布门（publish/loaned/loan_commit 共用）─────────
- * 返回 0=可入队（*need_evict 表示入队前须驱逐一条最旧消息）；
- * 返回 ERR_OVERFLOW=本条按 QoS 被丢弃——调用方必须把错误报给发布者，
- * 绝不 return 0 冒充发布成功（旧实现 DROP_LATEST/BLOCK 超时丢弃后
- * 返回 0，RELIABLE 语义被静默违反，发布方无从知晓）。 */
-static int bus_qos_gate(MessageBus* bus, int ti, const char* topic,
-                        bool* need_evict) {
-    *need_evict = false;
-    if (ti < 0) return 0;
+ * 预留语义：过门即以 CAS 在 pending_count 上占一个 depth 名额，入队
+ * 不再重复计数，失败路径回滚。旧实现 gate 只读 pending<depth 放行、
+ * enqueue 才预增，检查与预留之间隔着 alloc+memcpy，并发发布者全部
+ * 通过检查后一起入队，depth 被冲穿（两席亲跑：depth=1 接受 9 条）。
+ * 调用方须先把消息备好（alloc/拷贝/arena）再过门：DROP_OLDEST 驱逐
+ * 发生在门内，备消息失败不会白白驱逐旧消息；过门后入队失败由
+ * bus_enqueue 回滚预留。返回 ERR_OVERFLOW=本条按 QoS 被丢弃，调用方
+ * 必须把错误报给发布者，绝不 return 0 冒充发布成功。 */
+static void bus_qos_drop_count(MessageBus* bus, int ti, const char* topic,
+                               const char* what, uint32_t depth) {
     typeof(bus->topic_entries[0])* e = &bus->topic_entries[ti];
-    uint32_t depth = atomic_load(&e->depth_eff);
-    uint32_t qf    = atomic_load(&e->qos_flags);
-    if (atomic_load(&e->pending_count) < depth) return 0;
-
-    QosPolicy effective = (qf & QOS_FLAG_RELIABLE)    ? QOS_BLOCK
-                        : (qf & QOS_FLAG_DROP_LATEST) ? QOS_DROP_LATEST
-                        : (qf & QOS_FLAG_BLOCK)       ? QOS_BLOCK
-                                                      : QOS_DROP_OLDEST;
-    if (effective == QOS_DROP_OLDEST) {
-        *need_evict = true;
-        return 0;
-    }
-    if (effective == QOS_BLOCK) {
-        /* 有界忙等 pending 降到 depth 以下：RELIABLE 等 5s，其余 1s。
-         * 超时丢弃并报错，避免消费者消失时发布者死锁或假成功。 */
-        int max_waits = (qf & QOS_FLAG_RELIABLE) ? 5000 : 1000;
-        int waits = 0;
-        while (atomic_load(&e->pending_count) >= depth && waits < max_waits) {
-            flow_pal_sleep_us(1000);
-            waits++;
-        }
-        if (atomic_load(&e->pending_count) < depth) return 0;
-        uint64_t dc = atomic_fetch_add(&e->drop_count, 1) + 1;
-        atomic_fetch_add(&bus->stat_dropped, 1);
-        if (dc % 100 == 1)
-            LOG_WARN("message_bus",
-                     "topic '%s' QOS_BLOCK timeout after %d ms, drop_count=%lu",
-                     topic, max_waits, (unsigned long)dc);
-        return ERR_OVERFLOW;
-    }
-    /* QOS_DROP_LATEST */
     uint64_t dc = atomic_fetch_add(&e->drop_count, 1) + 1;
     atomic_fetch_add(&bus->stat_dropped, 1);
     if (dc % 100 == 1)
         LOG_WARN("message_bus",
-                 "topic '%s' QOS_DROP_LATEST depth=%u full, drop_count=%lu",
-                 topic, depth, (unsigned long)dc);
-    return ERR_OVERFLOW;
+                 "topic '%s' %s depth=%u full, drop_count=%lu",
+                 topic, what, depth, (unsigned long)dc);
 }
 
 /* DROP_OLDEST 驱逐一条并对账 pending/drop 计数。被驱逐消息的 pending
- * 在其入队前已预增（见 bus_enqueue），此处递减与之配平。 */
-static void bus_evict_oldest(MessageBus* bus, int ti, const char* topic) {
-    if (ti < 0) return;
+ * 是其过门时预留的名额，此处递减与之配平。返回是否真驱逐到。 */
+static bool bus_evict_oldest(MessageBus* bus, int ti, const char* topic) {
+    if (ti < 0) return false;
     if (!rb_evict_oldest_topic_all(bus->shards, &bus->pool,
                                    MSG_BUS_DISPATCH_THREADS, topic))
-        return;
+        return false;
     typeof(bus->topic_entries[0])* e = &bus->topic_entries[ti];
     atomic_fetch_sub(&e->pending_count, 1);
     uint64_t dc = atomic_fetch_add(&e->drop_count, 1) + 1;
@@ -764,18 +826,67 @@ static void bus_evict_oldest(MessageBus* bus, int ti, const char* topic) {
         LOG_WARN("message_bus",
                  "topic '%s' QOS_DROP_OLDEST evicted oldest, drop_count=%lu",
                  topic, (unsigned long)dc);
+    return true;
 }
 
-/* 入队并对账。pending 必须在 rb_push 之前预增：旧实现 push 后才增，
- * 分发线程可抢先 pop+分发+递减，pending 下溢成 UINT32_MAX，topic
- * 从此被误判永久满仓（DROP_LATEST 全丢/BLOCK 全超时）。push 失败
- * 回滚预增。成功后更新发布统计。msg 所有权：成功归队列，失败仍归
- * 调用方处置（归还池/保留 loaned 所有权）。 */
+static int bus_qos_gate(MessageBus* bus, int ti, const char* topic) {
+    if (ti < 0) return 0;
+    typeof(bus->topic_entries[0])* e = &bus->topic_entries[ti];
+    int block_waits = 0;    /* BLOCK 已等待毫秒数 */
+    int evict_retries = 0;  /* DROP_OLDEST 无可驱逐时的短重试 */
+    for (;;) {
+        uint32_t depth = atomic_load(&e->depth_eff);
+        uint32_t qf    = atomic_load(&e->qos_flags);
+        uint32_t pending = atomic_load(&e->pending_count);
+        if (pending < depth) {
+            /* CAS 预留：并发发布者只有一个能抢到最后一个名额。 */
+            if (atomic_compare_exchange_weak(&e->pending_count, &pending,
+                                             pending + 1))
+                return 0;
+            continue;
+        }
+        QosPolicy effective = (qf & QOS_FLAG_RELIABLE)    ? QOS_BLOCK
+                            : (qf & QOS_FLAG_DROP_LATEST) ? QOS_DROP_LATEST
+                            : (qf & QOS_FLAG_BLOCK)       ? QOS_BLOCK
+                                                          : QOS_DROP_OLDEST;
+        if (effective == QOS_DROP_LATEST) {
+            bus_qos_drop_count(bus, ti, topic, "QOS_DROP_LATEST", depth);
+            return ERR_OVERFLOW;
+        }
+        if (effective == QOS_BLOCK) {
+            /* 有界等待名额释放后重新 CAS 抢占：RELIABLE 等 5s，其余 1s。
+             * 超时丢弃并报错，避免消费者消失时发布者死锁或假成功。 */
+            int max_waits = (qf & QOS_FLAG_RELIABLE) ? 5000 : 1000;
+            if (block_waits >= max_waits) {
+                bus_qos_drop_count(bus, ti, topic, "QOS_BLOCK timeout",
+                                   depth);
+                return ERR_OVERFLOW;
+            }
+            flow_pal_sleep_us(1000);
+            block_waits++;
+            continue;
+        }
+        /* QOS_DROP_OLDEST：驱逐一条最旧排队消息腾名额后重试预留。
+         * 无可驱逐（pending 全是分发中回调或刚预留未入队者）时短重试
+         * 等预留者入队；仍无则超额预留一条——分发中消息不在队列里、
+         * 无从驱逐，旧语义同样入队，超额量以并发发布者数为界且随
+         * 分发完成回落，不静默丢弃。 */
+        if (bus_evict_oldest(bus, ti, topic)) continue;
+        if (++evict_retries > 25) {
+            atomic_fetch_add(&e->pending_count, 1);
+            return 0;
+        }
+        flow_pal_sleep_us(200);
+    }
+}
+
+/* 入队并对账。pending 名额已由 bus_qos_gate 预留，此处不再预增；
+ * push 失败回滚预留。成功后更新发布统计。msg 所有权：成功归队列，
+ * 失败仍归调用方处置（归还池/保留 loaned 所有权）。 */
 static int bus_enqueue(MessageBus* bus, Message* msg, int ti,
                        const char* topic, uint64_t msg_ts) {
     typeof(bus->topic_entries[0])* e =
         ti >= 0 ? &bus->topic_entries[ti] : NULL;
-    if (e) atomic_fetch_add(&e->pending_count, 1);
     int ret = rb_push(shard_for(bus->shards, msg->msg_id), msg);
     if (ret != 0) {
         if (e) {
@@ -950,7 +1061,9 @@ retry_snapshot:
     }
 
     for (int i = 0; i < snap_count; i++) {
+        bus_cb_push(bus, BUS_CB_PLAIN, snap[i].src);
         snap[i].cb(msg, snap[i].ud);
+        bus_cb_pop(bus, BUS_CB_PLAIN, snap[i].src);
         atomic_fetch_add(&bus->stat_delivered, 1);
         delivered++;
     }
@@ -1085,7 +1198,12 @@ static void* dispatch_thread_fn(void* arg) {
                 reply.type      = MSG_TYPE_REPLY;
                 reply.topic_idx = -1;
                 reply.timestamp_us = clock_now_monotonic_wall_us();
+                bus_cb_push(bus, BUS_CB_SVC, found);
                 handler(msg, &reply, handler_ud);
+                bus_cb_pop(bus, BUS_CB_SVC, found);
+                /* handler 可把 sender 填满 64 字节无 NUL：请求方按 C
+                 * 字符串读会越界，强制终止（身份字段回正同族）。 */
+                reply.sender[MSG_BUS_MAX_SENDER_LEN - 1] = '\0';
                 /* handler 只能填 payload：身份字段强制回正，data_size
                  * 超出内联容量或 payload_kind 非 INLINE 视为 handler
                  * 产出非法——报错而非把越界长度交给请求方读出 data[]。 */
@@ -1267,8 +1385,17 @@ void message_bus_destroy(MessageBus* bus) {
     /* 等在途 API 排空（分发线程仍在运行：在途 publish 能正常入队投递、
      * unsubscribe 能等到回调返回、QoS BLOCK 能等 pending 排空）。 */
     pthread_mutex_lock(&bus->drain_mutex);
-    while (atomic_load(&bus->api_refs) > 0)
-        pthread_cond_wait(&bus->drain_cv, &bus->drain_mutex);
+    while (atomic_load(&bus->api_refs) > 0) {
+        struct timespec ts;
+        flow_pal_clock_gettime_realtime(&ts);
+        ts.tv_sec += 5;
+        if (pthread_cond_timedwait(&bus->drain_cv, &bus->drain_mutex,
+                                   &ts) != 0 &&
+            atomic_load(&bus->api_refs) > 0)
+            LOG_WARN("message_bus",
+                     "destroy '%s' waiting for %d in-flight API call(s)",
+                     bus->name, atomic_load(&bus->api_refs));
+    }
     pthread_mutex_unlock(&bus->drain_mutex);
 
     atomic_store(&bus->running, false);
@@ -1324,13 +1451,8 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
         ? topic : bus_resolve_remap(bus, topic, remapped_topic);
     int ti = bus_topic_entry(bus, resolved_topic);
 
-    bool need_evict = false;
-    int gate = bus_qos_gate(bus, ti, resolved_topic, &need_evict);
-    if (gate != 0) {
-        bus_api_leave(bus);
-        return gate;   /* QoS 丢弃如实报错，不冒充发布成功 */
-    }
-
+    /* 先备消息再过 QoS 门：门内 CAS 预留 pending 名额并驱逐，alloc/
+     * arena 失败不占用名额、不白驱逐旧消息。 */
     Message* msg = msg_alloc(bus);
     if (!msg) {
         bus_api_leave(bus);
@@ -1376,8 +1498,12 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
         msg->_shm_ptr = (const uint8_t*)arena_ptr;
     }
 
-    /* 消息备好后才驱逐：alloc/arena 失败时不白白丢掉队列里的旧消息。 */
-    if (need_evict) bus_evict_oldest(bus, ti, resolved_topic);
+    int gate = bus_qos_gate(bus, ti, resolved_topic);
+    if (gate != 0) {
+        msg_pool_push(&bus->pool, msg);
+        bus_api_leave(bus);
+        return gate;   /* QoS 丢弃如实报错，不冒充发布成功 */
+    }
     int ret = bus_enqueue(bus, msg, ti, resolved_topic, msg_ts);
     if (ret != 0) msg_pool_push(&bus->pool, msg);
     bus_api_leave(bus);
@@ -1406,16 +1532,6 @@ int message_bus_publish_loaned(MessageBus* bus, const char* topic,
         bus_resolve_remap(bus, topic, remapped_topic);
     int ti = bus_topic_entry(bus, resolved_topic);
 
-    bool need_evict = false;
-    int gate = bus_qos_gate(bus, ti, resolved_topic, &need_evict);
-    if (gate != 0) {
-        /* QoS 丢弃：所有权仍归调用方（不调用 release_fn），与头文件
-         * 「失败时仍由调用者负责释放」契约一致。旧实现替调用方 release
-         * 后返回 0，调用方以为已入队、缓冲却已被释放。 */
-        bus_api_leave(bus);
-        return gate;
-    }
-
     Message* msg = msg_alloc(bus);
     if (!msg) {
         bus_api_leave(bus);
@@ -1441,7 +1557,18 @@ int message_bus_publish_loaned(MessageBus* bus, const char* topic,
     msg->_loaned_release = release_fn;
     msg->_loaned_release_ctx = release_user_data;
 
-    if (need_evict) bus_evict_oldest(bus, ti, resolved_topic);
+    int gate = bus_qos_gate(bus, ti, resolved_topic);
+    if (gate != 0) {
+        /* QoS 丢弃：所有权仍归调用方（不调用 release_fn），与头文件
+         * 「失败时仍由调用者负责释放」契约一致。旧实现替调用方 release
+         * 后返回 0，调用方以为已入队、缓冲却已被释放。 */
+        msg->_loaned_data = NULL;
+        msg->_loaned_release = NULL;
+        msg->_loaned_release_ctx = NULL;
+        msg_pool_push(&bus->pool, msg);
+        bus_api_leave(bus);
+        return gate;
+    }
     int ret = bus_enqueue(bus, msg, ti, resolved_topic, msg_ts);
     if (ret != 0) {
         msg->_loaned_data = NULL;
@@ -1462,10 +1589,14 @@ int message_bus_subscribe(MessageBus* bus, const char* topic,
     pthread_mutex_lock(&bus->sub_mutex);
     subs_write_begin(bus);
 
-    /* First try to reuse an inactive (previously unsubscribed) slot */
+    /* 复用已注销槽位，但仅当其在途回调已排空（in_flight==0）：旧订阅
+     * 的 unsubscribe 等待与新订阅共用同一计数时，新回调会把旧等待
+     * 无限延期（持续流量下旧 unsubscribe 永不返回）。排空前宁可追加
+     * 新槽位，表满则如实 ERR_OVERFLOW。 */
     SubEntry* e = NULL;
     for (int i = 0; i < bus->sub_count; i++) {
-        if (!bus->subs[i].active) {
+        if (!bus->subs[i].active &&
+            atomic_load(&bus->subs[i].in_flight) == 0) {
             e = &bus->subs[i];
             break;
         }
@@ -1488,10 +1619,8 @@ int message_bus_subscribe(MessageBus* bus, const char* topic,
     copy_cstr(e->topic, MSG_BUS_MAX_TOPIC_LEN, topic);
     e->callback  = callback;
     e->user_data = user_data;
-    /* in_flight 绝不重置：它统计的是引用本槽位的在途分发快照数，旧订阅
-     * 的快照回滚/回调收尾还会对它增减。重置会让计数变负，新订阅的
-     * unsubscribe 等待被绕过，user_data 在回调期间被释放。槽位一生
-     * 只增减配平，复用时继承残值才是正确语义。 */
+    /* in_flight 绝不重置：复用门已保证其为 0，但 seqlock 快照回滚等
+     * 瞬态增减仍与本槽位配平，重置会让计数变负绕过等待。 */
     e->active    = true;
     update_subscriber_count(bus, topic);
     subs_write_end(bus);
@@ -1503,15 +1632,14 @@ int message_bus_subscribe(MessageBus* bus, const char* topic,
 /* unsubscribe 与 unsubscribe_ex 同语义：摘除订阅后等待在途回调全部
  * 返回才放行，调用方此后可安全释放 user_data。旧 plain 版不等，
  * 返回后回调仍在用 user_data——同族 UAF 只修了 _ex 一半。
- * 例外：从分发回调或本 bus 的 API 栈（如零拷贝回调）内反注册时不等，
- * 等待对象可能包含自己所在的调用链，必死锁；此时 user_data 须由
- * 调用方保证活到当前回调返回。 */
+ * 豁免只认自己：等待 in_flight 降到本线程正在执行的该槽位回调数，
+ * 自注销不等自己（user_data 须活到当前回调返回），但在其它回调里
+ * 反注册本订阅必须等在途回调全部返回——旧整体豁免可绕过等待保证。 */
 static int unsubscribe_impl(MessageBus* bus, const char* topic,
                             MessageCallback callback, void* user_data,
                             bool match_user_data) {
     if (!bus || !bus_valid_topic(topic) || !callback)
         return ERR_INVALID_PARAM;
-    bool self_context = bus_on_dispatch_thread(bus) || bus_tls_holds(bus);
     if (!bus_api_enter(bus)) return ERR_BUSY;
 
     int found_idx = -1;
@@ -1530,9 +1658,10 @@ static int unsubscribe_impl(MessageBus* bus, const char* topic,
     if (found_idx >= 0) update_subscriber_count(bus, topic);
     subs_write_end(bus);
 
-    if (found_idx >= 0 && !self_context) {
+    if (found_idx >= 0) {
         SubEntry* s = &bus->subs[found_idx];
-        while (atomic_load(&s->in_flight) > 0)
+        int self = bus_cb_self_count(bus, BUS_CB_PLAIN, s);
+        while (atomic_load(&s->in_flight) > self)
             pthread_cond_wait(&bus->sub_cv, &bus->sub_mutex);
     }
     pthread_mutex_unlock(&bus->sub_mutex);
@@ -1562,6 +1691,13 @@ int message_bus_request(MessageBus* bus, const char* topic, const char* sender,
     if (!data && size > 0) return ERR_INVALID_PARAM;
     if (!bus_api_enter(bus)) return ERR_BUSY;
 
+    /* request 与 publish 同口径过 remap：旧实现 remap 只覆盖 publish，
+     * add_remap(svc/a->svc/b) 后 publish 正常路由、request 却立即
+     * ERR_NOT_FOUND，口径分叉未明说（可靠性席实锤）。 */
+    char remapped_topic[MSG_BUS_MAX_TOPIC_LEN];
+    const char* resolved_topic =
+        bus_resolve_remap(bus, topic, remapped_topic);
+
     uint32_t req_id = atomic_fetch_add(&bus->msg_id_counter, 1);
 
     ReplySlot* slot = NULL;
@@ -1590,7 +1726,7 @@ int message_bus_request(MessageBus* bus, const char* topic, const char* sender,
         bus_api_leave(bus);
         return ERR_NOMEM;
     }
-    copy_cstr(req->topic, MSG_BUS_MAX_TOPIC_LEN, topic);
+    copy_cstr(req->topic, MSG_BUS_MAX_TOPIC_LEN, resolved_topic);
     /* sender/topic_idx 必须显式初始化：旧实现 malloc 不清零，sender 为
      * NULL 时 handler 读到的是堆垃圾身份。 */
     if (sender) copy_cstr(req->sender, MSG_BUS_MAX_SENDER_LEN, sender);
@@ -1667,11 +1803,13 @@ int message_bus_register_service(MessageBus* bus, const char* topic,
             return ERR_BUSY;   /* 重复注册如实报错，不覆盖旧 handler */
         }
     }
-    /* 复用已注销槽位：旧实现只追加，register/unregister 循环 64 次后
-     * 表永久满、零活跃服务也注册不了。in_flight 不重置（同订阅槽位）。 */
+    /* 复用已注销且在途 handler 已排空的槽位（同订阅槽位代际隔离）。 */
     SvcEntry* e = NULL;
     for (int i = 0; i < bus->svc_count; i++) {
-        if (!bus->svcs[i].active) { e = &bus->svcs[i]; break; }
+        if (!bus->svcs[i].active &&
+            atomic_load(&bus->svcs[i].in_flight) == 0) {
+            e = &bus->svcs[i]; break;
+        }
     }
     if (!e) {
         if (bus->svc_count >= MSG_BUS_MAX_TOPICS) {
@@ -1692,7 +1830,6 @@ int message_bus_register_service(MessageBus* bus, const char* topic,
 
 int message_bus_unregister_service(MessageBus* bus, const char* topic) {
     if (!bus || !bus_valid_publish_topic(topic)) return ERR_INVALID_PARAM;
-    bool self_context = bus_on_dispatch_thread(bus) || bus_tls_holds(bus);
     if (!bus_api_enter(bus)) return ERR_BUSY;
     pthread_mutex_lock(&bus->svc_mutex);
     SvcEntry* found = NULL;
@@ -1703,10 +1840,10 @@ int message_bus_unregister_service(MessageBus* bus, const char* topic) {
             break;
         }
     }
-    /* 等在途 handler 返回后才放行，调用方此后可安全释放 user_data。
-     * handler 内自注销（分发线程）不等，否则等自己死锁。 */
-    if (found && !self_context) {
-        while (atomic_load(&found->in_flight) > 0)
+    /* 等在途 handler 返回后才放行（只豁免本线程正在跑的该 handler）。 */
+    if (found) {
+        int self = bus_cb_self_count(bus, BUS_CB_SVC, found);
+        while (atomic_load(&found->in_flight) > self)
             pthread_cond_wait(&bus->svc_cv, &bus->svc_mutex);
     }
     pthread_mutex_unlock(&bus->svc_mutex);
@@ -1723,11 +1860,13 @@ int message_bus_subscribe_zero_copy(MessageBus* bus, const char* topic,
         return ERR_INVALID_PARAM;
     if (!bus_api_enter(bus)) return ERR_BUSY;
     pthread_mutex_lock(&bus->zc_mutex);
-    /* 复用已注销槽位（旧实现只追加，循环订阅 256 次后永久满）。
-     * in_flight 不重置，理由同订阅槽位。 */
+    /* 复用已注销且在途回调已排空的槽位（同订阅槽位代际隔离）。 */
     ZcSubEntry* e = NULL;
     for (int i = 0; i < bus->zc_sub_count; i++) {
-        if (!bus->zc_subs[i].active) { e = &bus->zc_subs[i]; break; }
+        if (!bus->zc_subs[i].active &&
+            atomic_load(&bus->zc_subs[i].in_flight) == 0) {
+            e = &bus->zc_subs[i]; break;
+        }
     }
     if (!e) {
         if (bus->zc_sub_count >= MSG_BUS_MAX_SUBSCRIBERS) {
@@ -1750,9 +1889,6 @@ int message_bus_unsubscribe_zero_copy(MessageBus* bus, const char* topic,
                                        ZeroCopyCallback callback) {
     if (!bus || !bus_valid_topic(topic) || !callback)
         return ERR_INVALID_PARAM;
-    /* 零拷贝回调跑在发布者线程：从回调内反注册时本线程持有 API 栈，
-     * 等待 in_flight 会等到自己，须豁免（user_data 活到回调返回）。 */
-    bool self_context = bus_tls_holds(bus);
     if (!bus_api_enter(bus)) return ERR_BUSY;
     pthread_mutex_lock(&bus->zc_mutex);
     ZcSubEntry* found = NULL;
@@ -1765,10 +1901,11 @@ int message_bus_unsubscribe_zero_copy(MessageBus* bus, const char* topic,
             break;
         }
     }
-    /* 等在途回调返回才放行：旧实现摘除即返回，快照已取的回调随后仍
-     * 以已释放的 user_data 被调用。 */
-    if (found && !self_context) {
-        while (atomic_load(&found->in_flight) > 0)
+    /* 等在途回调返回才放行（只豁免本线程正在跑的该回调）：旧实现
+     * 摘除即返回，快照已取的回调随后仍以已释放的 user_data 被调用。 */
+    if (found) {
+        int self = bus_cb_self_count(bus, BUS_CB_ZC, found);
+        while (atomic_load(&found->in_flight) > self)
             pthread_cond_wait(&bus->zc_cv, &bus->zc_mutex);
     }
     pthread_mutex_unlock(&bus->zc_mutex);
@@ -1810,8 +1947,10 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
     pthread_mutex_unlock(&bus->zc_mutex);
 
     for (int i = 0; i < snap_count; i++) {
+        bus_cb_push(bus, BUS_CB_ZC, snap[i].src);
         snap[i].cb(resolved_topic, sender ? sender : "", msg_id, ts,
                    data, data_size, snap[i].ud);
+        bus_cb_pop(bus, BUS_CB_ZC, snap[i].src);
         atomic_fetch_add(&bus->stat_zc_delivered, 1);
     }
     for (int i = 0; i < snap_count; i++)
@@ -2199,9 +2338,14 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
         msg_schema_hash = te->schema_hash;
         msg_schema_ver = te->schema_version;
     }
-    /* ref 必须指向本 bus 的 arena 且仍有效：旧实现只查 actual_size，
-     * 任意 ptr+伪造 ref 都能入队，消费者按 _shm_ptr 读任意内存。 */
-    if (!bus->arena || !shm_arena_is_valid(bus->arena, ref)) {
+    /* ref 必须指向本 bus 的 arena 且仍有效，ptr 必须与 ref 解析出的
+     * arena 地址一致：只验 ref 不验 ptr 时，拿真 ref 配任意 ptr 仍可
+     * 投递伪造内容，ptr 指向无效内存时 copy_message 还会 memcpy 崩
+     * （两席亲跑实锤）。_shm_ptr 一律用 resolve 结果，不信任调用方。 */
+    const void* resolved_ptr =
+        bus->arena ? shm_arena_resolve(bus->arena, ref) : NULL;
+    if (!resolved_ptr || resolved_ptr != ptr ||
+        !shm_arena_is_valid(bus->arena, ref)) {
         bus_api_leave(bus);
         return ERR_INVALID_PARAM;
     }
@@ -2212,13 +2356,6 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
     /* 与 publish 同口径建 topic 条目、过 QoS 门、pending 记账：旧实现
      * topic_idx=-1 绕过全部 QoS/统计/lifespan，depth 形同虚设。 */
     int ti = bus_topic_entry(bus, resolved_topic);
-    bool need_evict = false;
-    int gate = bus_qos_gate(bus, ti, resolved_topic, &need_evict);
-    if (gate != 0) {
-        bus_api_leave(bus);
-        return gate;
-    }
-
     Message* msg = msg_alloc(bus);
     if (!msg) {
         bus_api_leave(bus);
@@ -2240,12 +2377,17 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
     msg->payload_kind   = MSG_PAYLOAD_SHM_REF;
     msg->shm_ref = *ref;
     msg->shm_ref.size = actual_size;
-    msg->_shm_ptr = (const uint8_t*)ptr;
+    msg->_shm_ptr = (const uint8_t*)resolved_ptr;
     msg->_loaned_data = NULL;
     msg->_loaned_release = NULL;
     msg->_loaned_release_ctx = NULL;
 
-    if (need_evict) bus_evict_oldest(bus, ti, resolved_topic);
+    int gate = bus_qos_gate(bus, ti, resolved_topic);
+    if (gate != 0) {
+        msg_pool_push(&bus->pool, msg);
+        bus_api_leave(bus);
+        return gate;
+    }
     int ret = bus_enqueue(bus, msg, ti, resolved_topic, msg_ts);
     if (ret != 0) msg_pool_push(&bus->pool, msg);
     bus_api_leave(bus);

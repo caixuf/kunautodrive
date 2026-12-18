@@ -231,7 +231,9 @@ ShmArena* message_bus_arena(MessageBus* bus);
 int message_bus_loan_begin(MessageBus* bus, uint32_t size,
                            ShmPayloadRef* out_ref, void** out_ptr);
 
-/** Commit a buffer loaned via message_bus_loan_begin() onto the bus. */
+/** Commit a buffer loaned via message_bus_loan_begin() onto the bus.
+ * ptr 必须与 loan_begin 返回的指针一致（与 ref 解析地址核对），
+ * 拿真 ref 配任意 ptr 返回 ERR_INVALID_PARAM，内容不投递。 */
 int message_bus_loan_commit(MessageBus* bus, const char* topic,
                             const char* sender, const char* type_name,
                             const ShmPayloadRef* ref, const void* ptr,
@@ -248,9 +250,10 @@ int message_bus_subscribe(MessageBus* bus, const char* topic,
                           MessageCallback callback, void* user_data);
 
 /**
- * 取消订阅。返回前等待在途回调全部完成，此后可安全释放 user_data；
- * 从分发/零拷贝回调内反注册时不等（防自死锁），user_data 须活到
- * 当前回调返回。
+ * 取消订阅。返回前等待在途回调全部完成，此后可安全释放 user_data。
+ * 唯一例外是自注销：本线程正在执行的该订阅回调不等待（防自死锁），
+ * user_data 须活到当前回调返回；从其它回调反注册本订阅照常等待
+ * 全部在途回调，不因调用方身处回调栈而豁免。
  * @param callback 与订阅时相同的回调指针
  * @return 0 成功，ERR_NOT_FOUND 未找到
  */
@@ -268,7 +271,8 @@ int message_bus_unsubscribe_ex(MessageBus* bus, const char* topic,
 
 /**
  * 发起同步请求并等待回复
- * @param topic      服务主题（与 register_service 对应）
+ * @param topic      服务主题（与 register_service 对应；与 publish
+ *                   同口径过 remap 路由）
  * @param sender     调用方名称
  * @param data       请求数据
  * @param size       数据大小
@@ -291,8 +295,8 @@ int message_bus_register_service(MessageBus* bus, const char* topic,
                                   ServiceHandler handler, void* user_data);
 
 /**
- * 注销服务。返回前等待在途 handler 完成（handler 内自注销除外），
- * 此后可安全释放 user_data。
+ * 注销服务。返回前等待在途 handler 完成（仅豁免本线程正在执行的
+ * 该 handler 自注销），此后可安全释放 user_data。
  * @return 0 成功，ERR_NOT_FOUND 未找到
  */
 int message_bus_unregister_service(MessageBus* bus, const char* topic);
@@ -337,8 +341,8 @@ int message_bus_subscribe_zero_copy(MessageBus*      bus,
                                      void*            user_data);
 
 /**
- * 取消零拷贝订阅。返回前等待在途回调完成（回调内反注册除外），
- * 此后可安全释放 user_data。
+ * 取消零拷贝订阅。返回前等待在途回调完成（仅豁免本线程正在执行
+ * 的该回调自注销），此后可安全释放 user_data。
  * @return 0 成功，ERR_NOT_FOUND 未找到
  */
 int message_bus_unsubscribe_zero_copy(MessageBus*      bus,

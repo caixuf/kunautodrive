@@ -782,6 +782,247 @@ static void test_bus_loan_commit_accounting(void) {
     PASS();
 }
 
+
+/* ── R2 负例：并发真实模式（两席亲跑形态）────────────────── */
+
+typedef struct {
+    MessageBus* bus;
+    pthread_barrier_t* barrier;
+    int rc;
+} BurstArg;
+
+static void* burst_publish_thread(void* arg) {
+    BurstArg* a = (BurstArg*)arg;
+    static char payload[4000];
+    pthread_barrier_wait(a->barrier);
+    a->rc = message_bus_publish(a->bus, "t/burstq", "t", payload,
+                                sizeof(payload));
+    return NULL;
+}
+
+static void test_bus_qos_concurrent_reservation(void) {
+    TEST("bus QoS depth holds under 32 concurrent publishers");
+    MessageBus* bus = message_bus_create("test_qos_conc");
+    TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 4,
+                   .policy = QOS_DROP_LATEST, .transport = TRANSPORT_INTRA };
+    ASSERT_EQ(message_bus_set_topic_qos(bus, "t/burstq", &q), 0, "set qos");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/burstq", block_cb, &c);
+    int v = 1;
+    ASSERT_EQ(message_bus_publish(bus, "t/burstq", "t", &v, sizeof(v)), 0,
+              "first publish");
+    block_wait_entered(&c, 1);   /* 回调阻塞，pending=1，depth=4 */
+    enum { N = 32 };
+    pthread_barrier_t barrier;
+    pthread_barrier_init(&barrier, NULL, N);
+    BurstArg args[N];
+    pthread_t ths[N];
+    for (int i = 0; i < N; i++) {
+        args[i] = (BurstArg){ bus, &barrier, -99 };
+        pthread_create(&ths[i], NULL, burst_publish_thread, &args[i]);
+    }
+    int successes = 0;
+    for (int i = 0; i < N; i++) {
+        pthread_join(ths[i], NULL);
+        if (args[i].rc == 0) successes++;
+        else ASSERT_EQ(args[i].rc, ERR_OVERFLOW, "burst rc %d", i);
+    }
+    pthread_barrier_destroy(&barrier);
+    ASSERT(successes <= 3,
+           "depth=4 pending=1: at most 3 more may succeed, got %d",
+           successes);
+    ASSERT(message_bus_topic_pending(bus, "t/burstq") <= 4,
+           "pending must not exceed depth");
+    block_release(&c);
+    for (int i = 0; i < 100 &&
+         message_bus_topic_pending(bus, "t/burstq") != 0; i++)
+        usleep(10000);
+    ASSERT_EQ(message_bus_topic_pending(bus, "t/burstq"), 0,
+              "pending drains after release");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_bus_loan_commit_forged_ptr(void) {
+    TEST("bus loan_commit forged ptr rejected, real ptr delivered");
+    MessageBus* bus = message_bus_create("test_loan_forged");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/loanf", capture_cb, &c);
+    ShmPayloadRef ref;
+    void* ptr = NULL;
+    ASSERT_EQ(message_bus_loan_begin(bus, 8192, &ref, &ptr), 0, "loan begin");
+    memset(ptr, 'A', 8192);
+    static char forged[8192];
+    memset(forged, 'S', sizeof(forged));
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanf", "t", NULL, &ref,
+                                      forged, 8192),
+              ERR_INVALID_PARAM, "true ref + forged ptr must reject");
+    usleep(50000);
+    pthread_mutex_lock(&c.m);
+    int count = c.count;
+    pthread_mutex_unlock(&c.m);
+    ASSERT_EQ(count, 0, "forged payload must not be delivered");
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanf", "t", NULL, &ref, ptr,
+                                      8192),
+              0, "real ptr commit");
+    block_wait_entered(&c, 1);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+typedef struct {
+    MessageBus* bus;
+    volatile int unsub_done;
+    int unsub_rc;
+} CrossUnsubCtx;
+
+static void zc_unsub_plain_cb(const char* topic, const char* sender,
+                              uint32_t id, uint64_t ts, const void* data,
+                              uint32_t size, void* ud) {
+    (void)topic; (void)sender; (void)id; (void)ts; (void)data; (void)size;
+    CrossUnsubCtx* x = (CrossUnsubCtx*)ud;
+    /* 在零拷贝回调里反注册另一条线程上阻塞的 plain 订阅：必须等待，
+     * 不得因调用方身处回调栈而豁免。 */
+    x->unsub_rc = message_bus_unsubscribe(x->bus, "t/plainblock", block_cb);
+    x->unsub_done = 1;
+}
+
+typedef struct {
+    MessageBus* bus;
+    int rc;
+    volatile int done;
+} CrossPubArg;
+
+static void* cross_zc_publish_thread(void* arg) {
+    CrossPubArg* a = (CrossPubArg*)arg;
+    int v = 1;
+    a->rc = message_bus_publish_zero_copy(a->bus, "t/trigger", "t",
+                                          &v, sizeof(v));
+    a->done = 1;
+    return NULL;
+}
+
+static void test_bus_cross_callback_unsubscribe_waits(void) {
+    TEST("bus cross-callback unsubscribe waits for plain callback");
+    MessageBus* bus = message_bus_create("test_cross_unsub");
+    BlockCtx plain = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/plainblock", block_cb, &plain);
+    CrossUnsubCtx x = { bus, 0, -99 };
+    message_bus_subscribe_zero_copy(bus, "t/trigger", zc_unsub_plain_cb, &x);
+    int v = 1;
+    message_bus_publish(bus, "t/plainblock", "t", &v, sizeof(v));
+    block_wait_entered(&plain, 1);
+    CrossPubArg pub = { bus, -99, 0 };
+    pthread_t th;
+    pthread_create(&th, NULL, cross_zc_publish_thread, &pub);
+    usleep(150000);
+    ASSERT(!x.unsub_done,
+           "unsubscribe from zc callback returned while plain in flight");
+    block_release(&plain);
+    pthread_join(th, NULL);
+    ASSERT(x.unsub_done, "unsubscribe completes after plain returns");
+    ASSERT_EQ(x.unsub_rc, 0, "cross unsubscribe rc");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_bus_slot_generation_isolation(void) {
+    TEST("bus old unsubscribe not blocked by new slot generation");
+    MessageBus* bus = message_bus_create("test_slot_gen");
+    BlockCtx a = BLOCK_CTX_INIT, b = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/gen", block_cb, &a);
+    int v = 1;
+    message_bus_publish(bus, "t/gen", "t", &v, sizeof(v));
+    block_wait_entered(&a, 1);
+    UnsubArg unsub = { bus, "t/gen", block_cb, &a, -99, 0 };
+    pthread_t th;
+    pthread_create(&th, NULL, unsub_thread, &unsub);
+    usleep(50000);
+    /* A 槽位在途未排空：新订阅不得复用同一槽位共用 in_flight */
+    message_bus_subscribe(bus, "t/gen", block_cb, &b);
+    message_bus_publish(bus, "t/gen", "t", &v, sizeof(v));
+    block_wait_entered(&b, 1);
+    block_release(&a);
+    for (int i = 0; i < 200 && !unsub.done; i++) usleep(10000);
+    ASSERT(unsub.done,
+           "old unsubscribe blocked by new generation callback");
+    pthread_join(th, NULL);
+    ASSERT_EQ(unsub.rc, 0, "old unsubscribe rc");
+    block_release(&b);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+#define TLS_CHAIN_N 20
+typedef struct {
+    MessageBus** buses;
+    int idx;
+    volatile int* deepest_done;
+} TlsChainCtx;
+
+static void tls_chain_cb(const char* topic, const char* sender, uint32_t id,
+                         uint64_t ts, const void* data, uint32_t size,
+                         void* ud) {
+    (void)topic; (void)sender; (void)id; (void)ts; (void)data; (void)size;
+    TlsChainCtx* c = (TlsChainCtx*)ud;
+    if (c->idx + 1 < TLS_CHAIN_N) {
+        int v = 1;
+        message_bus_publish_zero_copy(c->buses[c->idx + 1], "t/chain", "t",
+                                      &v, sizeof(v));
+    } else {
+        /* 第 20 层嵌套里 destroy 本 bus：TLS 栈须仍跟踪到它并延期，
+         * 固定 16 层栈会在此自死锁等自己排空。 */
+        message_bus_destroy(c->buses[c->idx]);
+        *c->deepest_done = 1;
+    }
+}
+
+static void test_bus_tls_deep_nesting_destroy(void) {
+    TEST("bus destroy deferred at 20-deep cross-bus nesting");
+    MessageBus* buses[TLS_CHAIN_N];
+    TlsChainCtx ctxs[TLS_CHAIN_N];
+    volatile int deepest_done = 0;
+    for (int i = 0; i < TLS_CHAIN_N; i++) {
+        buses[i] = message_bus_create("test_tls_chain");
+        ASSERT(buses[i] != NULL, "chain bus %d", i);
+        ctxs[i] = (TlsChainCtx){ buses, i, &deepest_done };
+        message_bus_subscribe_zero_copy(buses[i], "t/chain", tls_chain_cb,
+                                        &ctxs[i]);
+    }
+    int v = 1;
+    message_bus_publish_zero_copy(buses[0], "t/chain", "t", &v, sizeof(v));
+    ASSERT(deepest_done, "deepest destroy must defer, not deadlock");
+    for (int i = TLS_CHAIN_N - 1; i >= 0; i--)
+        message_bus_destroy(buses[i]);
+    PASS();
+}
+
+static void svc_fill_sender(const Message* req, Message* reply, void* ud) {
+    (void)req; (void)ud;
+    memset(reply->sender, 'x', MSG_BUS_MAX_SENDER_LEN);  /* 无 NUL */
+    reply->data_size = 0;
+}
+
+static void test_bus_request_remap_and_reply_sender(void) {
+    TEST("bus request follows remap, reply sender NUL-terminated");
+    MessageBus* bus = message_bus_create("test_req_remap");
+    ASSERT_EQ(message_bus_register_service(bus, "svc/b", svc_fill_sender,
+                                           NULL),
+              0, "register svc/b");
+    ASSERT_EQ(message_bus_add_remap(bus, "svc/a", "svc/b"), 0, "add remap");
+    Message reply;
+    int v = 1;
+    ASSERT_EQ(message_bus_request(bus, "svc/a", "t", &v, sizeof(v),
+                                  &reply, 2000),
+              0, "request via remap must reach svc/b");
+    ASSERT(reply.sender[MSG_BUS_MAX_SENDER_LEN - 1] == '\0',
+           "reply sender must be NUL-terminated");
+    ASSERT_EQ((int)strlen(reply.sender), MSG_BUS_MAX_SENDER_LEN - 1,
+              "reply sender length");
+    message_bus_destroy(bus);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* Task Manager Tests                                         */
 /* ══════════════════════════════════════════════════════════ */
@@ -1469,6 +1710,12 @@ int main(void) {
     test_bus_slot_reuse_cycles();
     test_bus_pending_accounting();
     test_bus_loan_commit_accounting();
+    test_bus_qos_concurrent_reservation();
+    test_bus_loan_commit_forged_ptr();
+    test_bus_cross_callback_unsubscribe_waits();
+    test_bus_slot_generation_isolation();
+    test_bus_tls_deep_nesting_destroy();
+    test_bus_request_remap_and_reply_sender();
 
     /* ── Task Manager ───────────────────────── */
     printf("\n═══ Task Manager ═══\n");
