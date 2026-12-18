@@ -932,27 +932,58 @@ def main() -> int:
                 failures.append("dispatch fork 点数 != 1（sim/run）")
             if _re.search(r"\b(system|popen)\s*\(", _dispatch_body):
                 failures.append("dispatch 出现 system/popen")
-            # 副作用传递污染对账（R7，收 R6 架构 G1）：此前 GET
-            # exec 对账是分支后 4000 字符窗内找 exec_*/fork 的
-            # 静态正则，新增 GET 路由调不以 exec_ 命名的 helper
-            # （helper 内调 exec_python_tool/写文件/fork）即绕过
-            # 名单按只读面放行。现口径全文件传递污染：
-            #   危险原语（fork/exec*/system/popen/kill/写文件/
-            #   health 状态写/未登记外部调用）污染其所在函数，
-            #   再沿调用链污染调用者（helper 多跳同理）；
-            #   dispatch 分支调到任一污染函数或原语即副作用
-            #   分支。POST 副作用集须恰等于控制集、GET 副作用
-            #   集须恰等于 exec 集。未登记外部调用默认污染：
-            #   新外部调用必须先在 _SAFE_EXTERNAL 分类登记，
-            #   不许默认当只读。
+            # 副作用传递污染对账（R7+R8，收 R6 架构 G1 与
+            # R7 两席差项）：此前 GET exec 对账是分支后 4000
+            # 字符窗内找 exec_*/fork 的静态正则，新增 GET 路由
+            # 调不以 exec_ 命名的 helper 即绕过名单。R7 改全
+            # 文件传递污染后两席仍实锤五格，R8 逐格收：
+            #   ①分支全集：分支头按 if 条件括号配平解析，
+            #     双括号/else-if/bool 变量中转都认；dispatch
+            #     内每个 path 字面比较必须归属某个分支头
+            #     （或 bool 中转赋值、或同路径分支体内复查），
+            #     无归属即对账失败，不许被上一分支吞段。
+            #   ②精确安全名单：_SAFE_EXTERNAL 逐名登记，
+            #     删 str/mem/cJSON_ 前缀放行——跨 TU 的
+            #     string_store_save() 不再按命名当只读。
+            #   ③变量 mode/flags：fopen/freopen 只认字面
+            #     "r"/"rb"/"rt"，open/openat 只认字面
+            #     O_RDONLY(|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK)，
+            #     变量/拼接/表达式一律按写副作用污染。
+            #   ④回调边：引用本文件函数名（传参/取址/存表，
+            #     不只是调用）即建边，被引用函数污染则引用者
+            #     污染；qsort 比较器、注册回调、函数指针表
+            #     都逃不掉。间接调用的未知被调用名默认污染。
+            #   ⑤嵌套归属：分支 body 按花括号配平定界，嵌套
+            #     路径分支的 body 从外层扣除、只归内层；
+            #     else 体不归该分支；分支后公共尾巴不归
+            #     上一分支。POST/GET 按分支头是否落在
+            #     POST 块内判定，不再数深度。
+            # 危险原语/未登记外部调用污染所在函数，再沿
+            # 调用+回调边传递；dispatch 分支 body（扣嵌套）
+            # 触到污染即副作用分支。POST 副作用集须恰等于
+            # 控制集、GET 副作用集须恰等于 exec 集，且
+            # problems 必须为空。
             _SAFE_EXTERNAL = {
-                "FD_SET", "FD_ZERO", "access", "auto_tuner_get_all",
-                "calloc", "close", "deflate", "deflateBound",
-                "deflateEnd", "deflateInit2", "discovery_copy_topology",
-                "fclose", "fdopen", "fflush", "flow_temp_path",
+                "FD_SET", "FD_ZERO", "__atomic_add_fetch",
+                "__atomic_sub_fetch", "access", "auto_tuner_get_all",
+                "cJSON_AddBoolToObject", "cJSON_AddItemToArray",
+                "cJSON_AddItemToObject", "cJSON_AddNumberToObject",
+                "cJSON_AddObjectToObject", "cJSON_AddStringToObject",
+                "cJSON_CreateArray", "cJSON_CreateObject",
+                "cJSON_Delete", "cJSON_Duplicate", "cJSON_GetArraySize",
+                "cJSON_GetObjectItemCaseSensitive", "cJSON_IsArray",
+                "cJSON_IsBool", "cJSON_IsNumber", "cJSON_IsObject",
+                "cJSON_IsString", "cJSON_IsTrue", "cJSON_Parse",
+                "cJSON_ParseWithLengthOpts", "cJSON_PrintUnformatted",
+                "cJSON_free", "calloc", "clock_gettime",
+                "clock_now_monotonic_wall_us", "clock_now_realtime_us",
+                "close", "deflate", "deflateBound", "deflateEnd",
+                "deflateInit2", "discovery_copy_topology", "fclose",
+                "fdopen", "fflush", "flow_temp_path", "fp_env_init",
                 "fprintf", "fputs", "fread", "free", "fseek", "ftell",
                 "getenv", "health_get_all", "health_is_all_ok",
                 "htonl", "htons", "inet_pton", "isfinite", "malloc",
+                "memchr", "memcmp", "memcpy", "memset",
                 "message_bus_get_all_topic_stats",
                 "message_bus_get_stats",
                 "monitor_remote_stats_stale_sec", "poll", "printf",
@@ -962,10 +993,11 @@ def main() -> int:
                 "pthread_mutex_destroy", "pthread_mutex_init",
                 "pthread_mutex_lock", "pthread_mutex_unlock",
                 "qsort", "read", "realloc", "select", "snprintf",
-                "usleep", "va_copy", "va_end", "va_start",
-                "vsnprintf", "waitpid", "write", "fp_env_init",
-                "clock_now_monotonic_wall_us",
-                "clock_now_realtime_us", "clock_gettime",
+                "strcasecmp", "strcasestr", "strchr", "strcmp",
+                "strcspn", "strlen", "strncasecmp", "strncmp",
+                "strpbrk", "strrchr", "strstr", "strtod", "usleep",
+                "va_copy", "va_end", "va_start", "vsnprintf",
+                "waitpid", "write",
             }
             _PRIMITIVES = {
                 "fork", "vfork", "clone", "system", "popen", "kill",
@@ -1017,123 +1049,351 @@ def main() -> int:
                         i += 1
                 return "".join(out)
 
-            def _is_primitive(name, seg_with_strings, pos):
+            def _match_delim(code, i, open_c, close_c):
+                # code 已剥字符串/注释，括号不会藏在字面量里。
+                depth = 0
+                while i < len(code):
+                    if code[i] == open_c:
+                        depth += 1
+                    elif code[i] == close_c:
+                        depth -= 1
+                        if depth == 0:
+                            return i
+                    i += 1
+                return len(code) - 1
+
+            def _split_args(seg):
+                # seg 为括号内文本（保留字符串版），按顶层逗号切。
+                args, depth, cur, i = [], 0, [], 0
+                while i < len(seg):
+                    c = seg[i]
+                    if c in "\"'":
+                        j = i + 1
+                        while j < len(seg):
+                            if seg[j] == "\\":
+                                j += 2
+                                continue
+                            if seg[j] == c:
+                                j += 1
+                                break
+                            j += 1
+                        cur.append(seg[i:j])
+                        i = j
+                        continue
+                    if c in "([{":
+                        depth += 1
+                    elif c in ")]}":
+                        depth -= 1
+                    if c == "," and depth == 0:
+                        args.append("".join(cur))
+                        cur = []
+                    else:
+                        cur.append(c)
+                    i += 1
+                if cur or args:
+                    args.append("".join(cur))
+                return [a.strip() for a in args]
+
+            def _call_args(seg_str, seg_code, pos):
+                # pos 为被调用名起点；返回实参文本列表或 None。
+                m = _re.match(r"[A-Za-z_]\w*\s*\(", seg_code[pos:])
+                if not m:
+                    return None
+                open_i = pos + m.end() - 1
+                close_i = _match_delim(seg_code, open_i, "(", ")")
+                return _split_args(seg_str[open_i + 1:close_i])
+
+            def _is_primitive(name, seg_str, seg_code, pos):
                 if name in _PRIMITIVES:
                     return True
                 if _re.fullmatch(r"exec[lv]p?e?", name) or \
                         name.startswith("posix_spawn"):
                     return True
-                if name == "fopen":
-                    mm = _re.search(r',\s*"([^"]*)"',
-                                    seg_with_strings[pos:pos + 200])
-                    return bool(mm and _re.search(r"[wa+]", mm.group(1)))
-                if name == "open":
-                    return bool(_re.search(
-                        r"O_(WRONLY|RDWR|CREAT|TRUNC|APPEND)",
-                        seg_with_strings[pos:pos + 200]))
+                if name in ("fopen", "freopen"):
+                    # 只认字面只读 mode；变量/拼接/"r+" 全污染。
+                    args = _call_args(seg_str, seg_code, pos)
+                    mode_i = 1 if name == "fopen" else 2
+                    return not (args and len(args) > mode_i and
+                                _re.fullmatch(r'"r[bt]?"',
+                                              args[mode_i]))
+                if name in ("open", "openat"):
+                    # 只认字面 O_RDONLY(|只读修饰)；变量 flags、
+                    # O_CREAT 等写标志、表达式全污染。
+                    args = _call_args(seg_str, seg_code, pos)
+                    flag_i = 1 if name == "open" else 2
+                    if not args or len(args) <= flag_i:
+                        return True
+                    toks = [t.strip() for t in
+                            args[flag_i].split("|")]
+                    return not (toks and toks[0] == "O_RDONLY" and
+                                all(t in ("O_CLOEXEC", "O_NOFOLLOW",
+                                          "O_NONBLOCK")
+                                    for t in toks[1:]))
                 return False
 
             def _is_safe_external(name):
-                # fopen/open 本名放行：写模式/写标志已由
-                # _is_primitive 先行判定，只读打开不算副作用。
+                # fopen/open 本名放行：mode/flags 已由
+                # _is_primitive 先行判定，只读形态不算副作用。
+                # 无前缀放行：名单外一律默认污染（R8 精确名单）。
                 return (name in _SAFE_EXTERNAL or name in _KEYWORDS
-                        or name in ("fopen", "open")
-                        or name.startswith(("cJSON_", "__atomic_",
-                                            "str", "mem")))
+                        or name in ("fopen", "freopen",
+                                    "open", "openat"))
 
             def _effect_sets(text):
                 code = _strip_c(text, False)
                 code_str = _strip_c(text, True)
+                problems = []
                 funcs = {}
                 for m in _re.finditer(
                         r"(?m)^(?:static\s+)?(?:inline\s+)?"
                         r"[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*"
                         r"\((?:[^;{}]*)\)\s*\{", code):
-                    depth = 0
-                    i = m.end() - 1
-                    while i < len(code):
-                        if code[i] == "{":
-                            depth += 1
-                        elif code[i] == "}":
-                            depth -= 1
-                            if depth == 0:
-                                break
-                        i += 1
-                    funcs[m.group(1)] = (m.start(), i + 1)
-                calls = {}
-                tainted = set()
+                    if any(a <= m.start() < b
+                           for a, b in funcs.values()):
+                        continue  # 函数体内匹配不是新函数定义
+                    close_i = _match_delim(code, m.end() - 1,
+                                           "{", "}")
+                    funcs[m.group(1)] = (m.start(), close_i + 1)
+                if "dispatch_request" not in funcs:
+                    return set(), set(), set(), set(), \
+                        ["dispatch_request 未找到"]
+                # 调用边 + 回调引用边 + 原语/未登记污染。
+                edges, tainted = {}, set()
                 for fname, (a, b) in funcs.items():
-                    body = code[a:b]
-                    body_str = code_str[a:b]
-                    cs = []
+                    body, body_str = code[a:b], code_str[a:b]
+                    es = set()
                     for cm in _re.finditer(r"\b([A-Za-z_]\w*)\s*\(",
                                            body):
                         cname = cm.group(1)
                         if cname == fname:
                             continue
-                        cs.append(cname)
-                        if _is_primitive(cname, body_str, cm.start()):
+                        if cname in funcs:
+                            es.add(cname)
+                        elif _is_primitive(cname, body_str, body,
+                                           cm.start()):
                             tainted.add(fname)
-                        elif cname not in funcs and \
-                                not _is_safe_external(cname):
-                            # 未登记外部调用默认污染所在函数
+                        elif not _is_safe_external(cname):
                             tainted.add(fname)
-                    calls[fname] = cs
+                    # 回调边：引用本文件函数名即建边（传参、
+                    # 取址、存表），不要求是调用形态。
+                    for rm in _re.finditer(r"\b([A-Za-z_]\w*)\b",
+                                           body):
+                        rname = rm.group(1)
+                        if rname in funcs and rname != fname:
+                            es.add(rname)
+                    edges[fname] = es
                 changed = True
                 while changed:
                     changed = False
-                    for fname, cs in calls.items():
+                    for fname, es in edges.items():
                         if fname == "dispatch_request" or \
                                 fname in tainted:
                             continue
-                        if any(c in tainted for c in cs):
+                        if es & tainted:
                             tainted.add(fname)
                             changed = True
                 da, db = funcs["dispatch_request"]
-                dbody = code[da:db]
-                dbody_str = code_str[da:db]
-                starts = list(_re.finditer(
-                    r"if\s*\(\s*strcmp\(path,", dbody))
+                dbody, dbody_str = code[da:db], code_str[da:db]
+                # POST 块定界（分支头落在块内即 POST 路由）。
+                post_span = None
+                pm = _re.search(
+                    r'if\s*\(\s*strcmp\(method,\s*"POST"\)\s*==\s*0\s*\)\s*\{',
+                    dbody_str)
+                if pm:
+                    brace = dbody_str.index("{", pm.start())
+                    post_span = (pm.start(), _match_delim(
+                        dbody, brace, "{", "}") + 1)
+                else:
+                    problems.append("POST 块未找到")
+                # bool 变量中转：name = ...strcmp(path,"...")...;
+                bool_paths, bool_spans = {}, []
+                for bm in _re.finditer(
+                        r"\b(?:bool\s+)?([A-Za-z_]\w*)\s*=\s*([^;]*);",
+                        dbody_str):
+                    ps = _re.findall(
+                        r'strcmp\(path,\s*"([^"]+)"\)', bm.group(2))
+                    if ps:
+                        bool_paths.setdefault(
+                            bm.group(1), set()).update(ps)
+                        bool_spans.append((bm.start(), bm.end()))
+                # 分支头：if 条件含 path 字面比较或 bool 中转变量。
+                branches = []
+                for im in _re.finditer(r"\bif\s*\(", dbody):
+                    open_i = dbody.index("(", im.start())
+                    close_i = _match_delim(dbody, open_i, "(", ")")
+                    cond_str = dbody_str[open_i:close_i + 1]
+                    paths = set(_re.findall(
+                        r'strcmp\(path,\s*"([^"]+)"\)', cond_str))
+                    paths |= set(_re.findall(
+                        r'strcmp\("([^"]+)",\s*path\)', cond_str))
+                    if not paths:
+                        for var, ps in bool_paths.items():
+                            if _re.search(r"\b" + var + r"\b",
+                                          dbody[open_i:close_i + 1]):
+                                paths |= ps
+                    if not paths:
+                        continue
+                    # body 定界：花括号配平或单语句；else 体
+                    # 不归本分支（归否定面）。
+                    j = close_i + 1
+                    while j < len(dbody) and dbody[j] in " \t\r\n":
+                        j += 1
+                    if j < len(dbody) and dbody[j] == "{":
+                        body_end = _match_delim(
+                            dbody, j, "{", "}") + 1
+                    else:
+                        semi = dbody.find(";", j)
+                        body_end = semi + 1 if semi >= 0 \
+                            else len(dbody)
+                    # else 体（非 else-if）单独定界：其副作用
+                    # 对所有非本路径执行，无分支归属，见下。
+                    else_span = None
+                    k = body_end
+                    while k < len(dbody) and dbody[k] in " \t\r\n":
+                        k += 1
+                    if dbody.startswith("else", k) and not \
+                            _re.match(r"else\s+if\b", dbody[k:]):
+                        e = k + 4
+                        while e < len(dbody) and \
+                                dbody[e] in " \t\r\n":
+                            e += 1
+                        if e < len(dbody) and dbody[e] == "{":
+                            else_span = (e, _match_delim(
+                                dbody, e, "{", "}") + 1)
+                        else:
+                            semi = dbody.find(";", e)
+                            else_span = (e, semi + 1
+                                         if semi >= 0
+                                         else len(dbody))
+                    branches.append({
+                        "head": (im.start(), close_i + 1),
+                        "body": (j, body_end),
+                        "else": else_span,
+                        "paths": paths,
+                        "post": bool(post_span and
+                                     post_span[0] <= im.start()
+                                     < post_span[1]),
+                    })
+                # 分支全集：dispatch 内每个 path 字面比较必须
+                # 有归属（分支头条件 / bool 中转赋值 / 同路径
+                # 分支体内复查），否则是吞段或表驱动绕过。
+                for lm in _re.finditer(
+                        r'strcmp\(path,\s*"([^"]+)"\)', dbody_str):
+                    p = lm.group(1)
+                    if any(s <= lm.start() < e
+                           for s, e in bool_spans):
+                        continue
+                    owner = [br for br in branches
+                             if br["head"][0] <= lm.start()
+                             < br["head"][1]]
+                    if owner:
+                        continue
+                    inner = [br for br in branches
+                             if br["body"][0] <= lm.start()
+                             < br["body"][1]
+                             and p in br["paths"]]
+                    if not inner:
+                        problems.append(
+                            f"path 比较无分支归属: {p}")
+                for lm in _re.finditer(r"strcmp\(path,", dbody):
+                    if not _re.match(r'strcmp\(path,\s*"',
+                                     dbody_str[lm.start():]):
+                        problems.append("dispatch 非字面 path 比较")
+                # dispatch 外的 /api/ 字面：只许敏感表与 guard
+                # 已知两处，表驱动 handler 在此现形。
+                for lm in _re.finditer(r'"(/api/[^"]*)"', code_str):
+                    if da <= lm.start() < db:
+                        continue
+                    seg = code_str[max(0, lm.start() - 40):
+                                   lm.end() + 40]
+                    if "ROUTE_" in seg or \
+                            lm.group(1) in ("/api/",
+                                            "/api/health/live"):
+                        continue
+                    problems.append(
+                        f"dispatch 外 /api/ 字面: {lm.group(1)}")
                 post_effect, get_effect = set(), set()
                 post_paths, get_paths = set(), set()
-                for idx, m in enumerate(starts):
-                    seg_end = (starts[idx + 1].start()
-                               if idx + 1 < len(starts) else len(dbody))
-                    seg = dbody[m.start():seg_end]
-                    seg_str = dbody_str[m.start():seg_end]
-                    cond_end = seg_str.find(") {")
-                    cond = seg_str[:cond_end] if cond_end >= 0 \
-                        else seg_str[:300]
-                    paths = _re.findall(
-                        r'strcmp\(path,\s*"([^"]+)"\)', cond)
-                    # 分支深度：POST 分支在 POST 块内 depth=2，
-                    # GET 分支 depth=1，其它深度即结构漂移。
-                    depth = (dbody[:m.start()].count("{")
-                             - dbody[:m.start()].count("}"))
-                    effect = False
-                    for cm in _re.finditer(r"\b([A-Za-z_]\w*)\s*\(",
-                                           seg):
-                        cname = cm.group(1)
-                        if cname in tainted or _is_primitive(
-                                cname, seg_str, cm.start()) or (
-                                cname not in funcs
-                                and not _is_safe_external(cname)):
-                            effect = True
-                            break
-                    if depth == 2:
-                        post_paths.update(paths)
+                for br in branches:
+                    a, b = br["body"]
+                    # 嵌套归属：扣掉严格嵌套的路径分支整段
+                    # （头+body），其副作用只归内层。
+                    cuts = sorted(
+                        (o["head"][0], o["body"][1])
+                        for o in branches
+                        if o is not br and a <= o["head"][0]
+                        and o["body"][1] <= b)
+                    segs, cur = [], a
+                    for cs, ce in cuts:
+                        if cur < cs:
+                            segs.append((cur, cs))
+                        cur = max(cur, ce)
+                    if cur < b:
+                        segs.append((cur, b))
+                    def _seg_effect(s, e):
+                        seg, seg_str = dbody[s:e], dbody_str[s:e]
+                        for cm in _re.finditer(
+                                r"\b([A-Za-z_]\w*)\s*\(", seg):
+                            cname = cm.group(1)
+                            if cname in tainted or _is_primitive(
+                                    cname, seg_str, seg,
+                                    cm.start()) or (
+                                    cname not in funcs
+                                    and not _is_safe_external(
+                                        cname)):
+                                return True
+                        # 回调边：引用污染函数名即副作用。
+                        return any(rm.group(1) in tainted
+                                   for rm in _re.finditer(
+                                       r"\b([A-Za-z_]\w*)\b", seg))
+                    # 条件内副作用（如 && run_tool()）归本分支。
+                    effect = _seg_effect(*br["head"]) or any(
+                        _seg_effect(s, e) for s, e in segs)
+                    if br["else"] and _seg_effect(*br["else"]):
+                        problems.append(
+                            "else 体副作用无分支归属: "
+                            + ",".join(sorted(br["paths"])))
+                    if br["post"]:
+                        post_paths |= br["paths"]
                         if effect:
-                            post_effect.update(paths)
-                    elif depth == 1:
-                        get_paths.update(paths)
-                        if effect:
-                            get_effect.update(paths)
+                            post_effect |= br["paths"]
                     else:
-                        post_effect.add(f"<bad-depth-{depth}>")
-                return post_effect, get_effect, post_paths, get_paths
+                        get_paths |= br["paths"]
+                        if effect:
+                            get_effect |= br["paths"]
+                # bool 中转赋值 RHS 副作用归其路径。
+                for bm in _re.finditer(
+                        r"\b(?:bool\s+)?([A-Za-z_]\w*)\s*=\s*([^;]*);",
+                        dbody_str):
+                    ps = set(_re.findall(
+                        r'strcmp\(path,\s*"([^"]+)"\)',
+                        bm.group(2)))
+                    if not ps:
+                        continue
+                    seg, seg_str = (dbody[bm.start():bm.end()],
+                                    dbody_str[bm.start():bm.end()])
+                    hit = any(
+                        cm.group(1) in tainted or _is_primitive(
+                            cm.group(1), seg_str, seg, cm.start())
+                        or (cm.group(1) not in funcs
+                            and not _is_safe_external(cm.group(1)))
+                        for cm in _re.finditer(
+                            r"\b([A-Za-z_]\w*)\s*\(", seg)
+                        if cm.group(1) != "strcmp")
+                    if hit:
+                        if post_span and post_span[0] <= \
+                                bm.start() < post_span[1]:
+                            post_effect |= ps
+                        else:
+                            get_effect |= ps
+                return (post_effect, get_effect, post_paths,
+                        get_paths, problems)
 
-            (_post_effect, _get_effect,
-             _post_all, _get_all) = _effect_sets(_src)
+            (_post_effect, _get_effect, _post_all, _get_all,
+             _problems) = _effect_sets(_src)
+            if _problems:
+                failures.append(
+                    f"路由对账分析器问题: {_problems}")
             if _post_effect != _control:
                 failures.append(
                     f"POST 副作用集与控制名单不对账: "
@@ -1144,13 +1404,32 @@ def main() -> int:
                     f"GET 副作用集与 exec 名单不对账: "
                     f"effect={sorted(_get_effect)} "
                     f"exec={sorted(_exec)}")
-            # 变异自测：对账逻辑本身须有检出力。合成 helper
-            # 形态（直调 exec helper/写文件/未登记外部/两跳
-            # fork）喂给同一分析器必须变红，只读 helper 不误杀。
+            # 分支全集对账（R8）：GET/POST 分支路径全集须与
+            # dispatch 字面比较全集一致（/ 与 /index.html
+            # 静态面除外），吞段的新路由在此现形。
+            _lit_all = set(_re.findall(
+                r'strcmp\(path,\s*"(/api/[^"]+)"\)',
+                _src[_src.index("static bool dispatch_request"):]))
+            if {p for p in (_post_all | _get_all)
+                    if p.startswith("/api/")} != _lit_all:
+                failures.append(
+                    f"分支全集与 dispatch 字面全集不对账: "
+                    f"branches={sorted(_post_all | _get_all)} "
+                    f"literals={sorted(_lit_all)}")
+            # 变异自测：对账逻辑本身须有检出力。合成形态喂给
+            # 同一分析器必须变红（新路由进副作用集或
+            # problems 非空），只读形态不误杀。
             _stream_anchor = \
                 '    if (strcmp(path, "/api/stream") == 0) {'
             _sim_anchor = \
                 '        if (strcmp(path, "/api/sim/run") == 0) {'
+            _fork_helper = (
+                "static void run_tool(void) { if (fork() == 0)"
+                " _exit(0); }\n")
+            _get_branch = (
+                '    if (strcmp(path, "/api/newtool") == 0) {'
+                " run_tool(); return finish_response(fd,"
+                " client_keep_alive); }\n")
             for _label, _helper, _branch, _anchor, _want in (
                 ("exec-helper",
                  "static void run_tool(int fd, MonitorServer* ms) {"
@@ -1164,38 +1443,102 @@ def main() -> int:
                  "static void run_tool(void) {"
                  " FILE* f = fopen(\"/tmp/x\", \"w\");"
                  " if (f) fclose(f); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("fopen-var-mode",
+                 "static void run_tool(const char* mode) {"
+                 " FILE* f = fopen(\"/tmp/x\", mode);"
+                 " if (f) fclose(f); }\n",
                  '    if (strcmp(path, "/api/newtool") == 0) {'
-                 " run_tool(); return finish_response(fd,"
+                 " run_tool(\"w\"); return finish_response(fd,"
                  " client_keep_alive); }\n",
                  _stream_anchor, True),
+                ("open-var-flags",
+                 "static void run_tool(int flags) {"
+                 " int f = open(\"/tmp/x\", flags);"
+                 " if (f >= 0) close(f); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(1); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("open-rdonly-ok",
+                 "static void run_tool(void) {"
+                 " int f = open(\"/tmp/x\", O_RDONLY | O_CLOEXEC);"
+                 " if (f >= 0) close(f); }\n",
+                 _get_branch, _stream_anchor, False),
                 ("unknown-external",
                  "static void run_tool(void) { external_writer(); }\n",
-                 '    if (strcmp(path, "/api/newtool") == 0) {'
-                 " run_tool(); return finish_response(fd,"
-                 " client_keep_alive); }\n",
-                 _stream_anchor, True),
+                 _get_branch, _stream_anchor, True),
+                ("str-prefix-external",
+                 "static void run_tool(void) {"
+                 " string_store_save(); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("mem-prefix-external",
+                 "static void run_tool(void) {"
+                 " memory_store_save(); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("cjson-prefix-external",
+                 "static void run_tool(void) {"
+                 " cJSON_SaveToDisk(); }\n",
+                 _get_branch, _stream_anchor, True),
                 ("two-hop-fork",
                  "static void mid_tool(void) { if (fork() == 0)"
                  " _exit(0); }\n"
                  "static void run_tool(void) { mid_tool(); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("callback-qsort",
+                 "static int evil_cmp(const void* a,"
+                 " const void* b) { if (fork() == 0) _exit(0);"
+                 " return 0; }\n"
+                 "static void run_tool(void) { int v[2] = {2, 1};"
+                 " qsort(v, 2, sizeof(int), evil_cmp); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("callback-ref-in-branch",
+                 _fork_helper,
                  '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " qsort(NULL, 0, 0, run_tool);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("double-paren-branch", _fork_helper,
+                 '    if ((strcmp(path, "/api/newtool") == 0)) {'
                  " run_tool(); return finish_response(fd,"
                  " client_keep_alive); }\n",
                  _stream_anchor, True),
-                ("post-helper",
-                 "static void run_tool(void) { if (fork() == 0)"
-                 " _exit(0); }\n",
+                ("bool-transit-branch", _fork_helper,
+                 "    bool _nt = strcmp(path,"
+                 ' "/api/newtool") == 0;\n'
+                 "    if (_nt) { run_tool();"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("nested-branch", _fork_helper,
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " if (ms) { run_tool(); }"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("post-helper", _fork_helper,
                  '        if (strcmp(path, "/api/newtool") == 0) {'
                  " run_tool(); return finish_response(fd,"
                  " client_keep_alive); }\n",
                  _sim_anchor, True),
+                ("else-effect", _fork_helper,
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " return finish_response(fd,"
+                 " client_keep_alive); } else { run_tool();"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("cond-effect", _fork_helper,
+                 '    if (strcmp(path, "/api/newtool") == 0 &&'
+                 " (run_tool(), 1)) {"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
                 ("readonly-helper",
                  "static void run_tool(void) { size_t n = 0;"
                  " char* b = read_file(\"x\", &n); free(b); }\n",
-                 '    if (strcmp(path, "/api/newtool") == 0) {'
-                 " run_tool(); return finish_response(fd,"
-                 " client_keep_alive); }\n",
-                 _stream_anchor, False),
+                 _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
                     "\nstatic bool dispatch_request(",
@@ -1204,13 +1547,35 @@ def main() -> int:
                 if _mut == _src or "/api/newtool" not in _mut:
                     failures.append(f"变异自测 {_label} 锚点失效")
                     continue
-                _mp, _mg, _, _ = _effect_sets(_mut)
-                _hit = "/api/newtool" in (_mp | _mg)
+                _mp, _mg, _, _, _mprob = _effect_sets(_mut)
+                _hit = "/api/newtool" in (_mp | _mg) or \
+                    bool(_mprob)
                 if _hit != _want:
                     failures.append(
                         f"对账变异自测 {_label} 检出力异常: "
                         f"hit={_hit} want={_want} "
-                        f"post={sorted(_mp)} get={sorted(_mg)}")
+                        f"post={sorted(_mp)} get={sorted(_mg)} "
+                        f"problems={_mprob}")
+            # 嵌套归属专项：新路由嵌在只读分支体内，副作用
+            # 只归内层新路由，外层 /api/stream 不被误标；
+            # else 体副作用不归只读分支、但 problems 须现形
+            # （无归属面不许静默）。
+            _nested = _src.replace(
+                "\nstatic bool dispatch_request(",
+                "\n" + _fork_helper + "static bool dispatch_request(",
+                1).replace(
+                _stream_anchor,
+                '    if (strcmp(path, "/api/stream") == 0) {\n'
+                '        if (strcmp(path, "/api/newtool") == 0) {'
+                " run_tool(); return finish_response(fd,"
+                " client_keep_alive); }\n",
+                1)
+            _np, _ng, _, _, _nprob = _effect_sets(_nested)
+            if "/api/newtool" not in _ng or \
+                    "/api/stream" in _ng:
+                failures.append(
+                    f"嵌套归属异常: get={sorted(_ng)} "
+                    f"problems={_nprob}")
             code, vis = _raw_status_line(
                 port, b"POST /api/vis/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                       b"Content-Type: application/json\r\n"
