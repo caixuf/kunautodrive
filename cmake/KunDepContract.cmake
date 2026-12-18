@@ -35,8 +35,15 @@
 #      擦掉 env 意图再 FORCE 覆盖 cache，对账看 env 已空便跳过（R8
 #      可靠性席亲跑 preset 形态 rc=0 strict=OFF）。故非 allowlist
 #      toolchain / project-include 在此直接 FATAL，确需自定义 toolchain
-#      显式 -DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON（可 grep 的选择，且其
-#      内容不许动 KUN_STRICT_DEPS 仍靠 gate 扫 presets/scripts 纵深）。
+#      显式 -DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON（其内容不许动
+#      KUN_STRICT_DEPS 仍靠 gate 扫 presets/scripts 纵深）。
+#      威胁模型明说（R11 架构 G1）：守卫是事后检测——toolchain 在
+#      project() 期先于本契约执行，恶意 toolchain 可擦 env、FORCE
+#      strict OFF 再把 opt-in FORCE 写进 cache 自证清白，契约层
+#      看到 opt-in 只 WARNING 放行，自设 opt-in 不可 grep。本守卫
+#      防的是意外漂移与 committed 形态（preset/workflow/scripts
+#      里藏 opt-in/toolchain 靠 gate 静态扫描封，gate 是 committed
+#      面权威），不防已执行的恶意 toolchain 本身。
 #      R10 身份绑定：allowlist 不再只验路径后缀（仓外同名
 #      .../cmake/mingw-w64-x86_64.cmake 曾照样放行擦 env，双席亲跑
 #      实锤），REALPATH 后必须与本契约同目录的仓内 mingw toolchain
@@ -165,6 +172,13 @@ if(NOT KUN_ALLOW_CUSTOM_TOOLCHAIN)
     get_filename_component(_kun_tc_real "${_kun_tc_abs}" REALPATH)
     string(REPLACE "\\" "/" _kun_tc_real "${_kun_tc_real}")
     string(REPLACE "\\" "/" _kun_tc_allow_cmp "${_kun_tc_allow}")
+    if(WIN32 OR CMAKE_HOST_WIN32)
+      # Windows 文件系统大小写不敏感：路径大小写不同（或 8.3
+      # 短名展开后）仍是同一仓内文件，大小写敏感比较会误拒真
+      # 文件、逼用户走 opt-in 反关守卫（R11 架构 G3）。
+      string(TOLOWER "${_kun_tc_real}" _kun_tc_real)
+      string(TOLOWER "${_kun_tc_allow_cmp}" _kun_tc_allow_cmp)
+    endif()
     set(_kun_tc_ok FALSE)
     if(_kun_tc_real STREQUAL _kun_tc_allow_cmp)
       set(_kun_tc_ok TRUE)
@@ -178,11 +192,14 @@ if(NOT KUN_ALLOW_CUSTOM_TOOLCHAIN)
         "the in-tree cmake/mingw-w64-x86_64.cmake itself is "
         "allowlisted (real-path identity, not a same-named file "
         "elsewhere). Use it, or pass "
-        "-DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON as an explicit, greppable "
-        "choice for a custom toolchain that does not touch "
-        "KUN_STRICT_DEPS.")
+        "-DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON as an explicit "
+        "command-line choice for a custom toolchain that does not "
+        "touch KUN_STRICT_DEPS.")
     endif()
     unset(_kun_tc_allow)
+    unset(_kun_tc_allow_cmp)
+    unset(_kun_tc_abs)
+    unset(_kun_tc_real)
     unset(_kun_tc_ok)
     unset(_kun_tc_abs)
     unset(_kun_tc_real)
