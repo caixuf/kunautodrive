@@ -1042,6 +1042,19 @@ def main() -> int:
             # cast 元素 ((void**)ps)[0]=ms 同口径；
             # ㉟声明登记终止符不消费，无初始化声明后
             # 下一声明不漏登记（奇偶漏登记洗白封死）。
+            # R15（R14 两席 8.9/8.9）再收三处文法子集：
+            # 36.交换下标完整文法——整数字面量全集
+            # （hex/后缀/字符字面量）与括号/cast/算术/
+            # &elem 容器表达式和正常下标位同口径，装入/
+            # 使用/目标分类/返回中转四面同修；37.cast
+            # 文法——后置 const/volatile、enum cast、
+            # 非 *_t typedef 型名查登记表、恒等尾巴字面
+            # 量后缀、双重取负、指针差恒等、解引用 cast
+            # 经 char*/整数 cast 中转同口径；38.声明登记
+            # 文法——指针后限定符与 register/extern 存储
+            # 类进登记，装入/初始化器/dispatch 三面同
+            # 口径。三类词法形态抽共享片段单源，不再
+            # 各正则自带一份不完整 C 文法子集。
             # 危险原语/未登记外部调用污染所在函数，再沿
             # 调用+回调边传递；dispatch 分支 body（扣嵌套）
             # 触到污染即副作用分支。POST 副作用集须恰等于
@@ -1286,6 +1299,12 @@ def main() -> int:
                     _seg = _m.group(0)
                     if keep_strings and _seg[0] in "\"'":
                         out.append(_seg)
+                    elif _seg[0] == "'":
+                        # 字符字面量是整数字面量（R15）：
+                        # 剥成同长 0+空格，'\0'[ps] 交换
+                        # 下标与 + '\0' 恒等尾巴按数值
+                        # 判定，不被空白吞掉形态。
+                        out.append("0" + " " * (len(_seg) - 1))
                     else:
                         out.append(_blank(_seg))
                     last = _m.end()
@@ -1428,54 +1447,225 @@ def main() -> int:
                         leaves.append(_el)
                 return leaves
 
-            # cast 前缀单源（R14）：指针 cast 与整数 cast
-            # 同口径剥离——(void*)ms 与 (uintptr_t)ms/
-            # (unsigned long)ms/(int)fd 身份经整数域一绕
-            # 不洗白。整数型只认已知整数型名/*_t typedef，
-            # (ms) 这类括号表达式不误认 cast。
-            _CAST_RE = _re.compile(
+            # 共享词法片段单源（R15）：整数字面量全集
+            # （hex/binary/八进制/十进制/后缀，字符字面
+            # 量已在 _strip_c 剥成 0）、限定符、cast
+            # 文法只定义一处，身份链/交换下标/恒等尾巴/
+            # 解引用存入/目标分类共用，不再各维护一份
+            # 不完整的 C 文法子集换拼写即逃逸。
+            _INT_LIT = (r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|"
+                        r"\d+)(?:[uUlL]+)?")
+            _ZERO_LIT = r"(?:0[xX]0+|0[bB]0+|0+)(?:[uUlL]+)?"
+            _ONE_LIT = (r"(?:0[xX]0*1|0[bB]0*1|0*1)"
+                        r"(?:[uUlL]+)?")
+            _QUAL = r"(?:const|volatile|restrict)"
+            # typedef 型名登记表（R15）：_effect_sets 按
+            # 全文 typedef 声明填充，(addr)ms 这类非 *_t
+            # typedef 整数 cast 查登记表剥离，不只认
+            # *_t 后缀；未登记括号表达式 (ms) 不误认。
+            _typedef_names = set()
+            # cast 前缀单源（R14+R15）：指针 cast 与整数
+            # cast 同口径剥离——(void*)ms 与
+            # (uintptr_t)ms/(unsigned long)ms/(int)fd
+            # 身份经整数域一绕不洗白；后置 const/
+            # volatile、enum/struct/union 裸 cast、
+            # unsigned long const 这类修饰词收尾型名
+            # 同认，限定符位置不换拼写逃逸。
+            _CAST_PAT = (
                 r"\(\s*(?:(?:struct|union|enum)\s+\w+\s+|"
-                r"const\s+|volatile\s+|unsigned\s+|"
-                r"signed\s+|long\s+|short\s+)*"
-                r"(?:[A-Za-z_][\w\s]*\*+|"
-                r"(?:unsigned\s+|signed\s+|long\s+|"
-                r"short\s+)*(?:char|short|int|long|float|"
-                r"double|bool|_Bool|void|size_t|ssize_t|"
+                r"(?:" + _QUAL + r"|unsigned|signed|long|"
+                r"short)\s+)*"
+                r"(?:[A-Za-z_][\w\s]*\*+\s*(?:" + _QUAL +
+                r")?|"
+                r"(?:(?:unsigned|signed|long|short)\s+)*"
+                r"(?:char|short|int|long|float|double|"
+                r"bool|_Bool|void|size_t|ssize_t|"
                 r"ptrdiff_t|intptr_t|uintptr_t|"
                 r"u?int(?:8|16|32|64)_t|u?intmax_t|off_t|"
-                r"[A-Za-z_]\w*_t))\s*\)\s*")
+                r"[A-Za-z_]\w*_t)|"
+                r"(?:unsigned|signed|long|short)"
+                r"(?:\s+(?:unsigned|signed|long|short))*|"
+                r"(?:struct|union|enum)\s+\w+)"
+                r"(?:\s+" + _QUAL + r")*\s*\)\s*")
+            _CAST_RE = _re.compile(_CAST_PAT)
+            def _typedef_cast_pat():
+                # 登记 typedef 型名的 cast 形态（R15）：
+                # (addr)ms/(myptr)ps 与内置型名 cast 同
+                # 口径；无登记时返回永不匹配片段。
+                if not _typedef_names:
+                    return r"(?!x)x"
+                _names = "|".join(
+                    _re.escape(_n) for _n in sorted(
+                        _typedef_names, key=len,
+                        reverse=True))
+                return (r"\(\s*(?:" + _QUAL + r"\s+)*"
+                        r"(?:" + _names + r")"
+                        r"(?:\s+" + _QUAL + r")*\s*\)\s*")
 
-            def _identity_chain(expr):
-                # 身份链解析（R12+R14）：剥 cast（指针/整数
-                # 同口径）/外层括号/一元 ~+ 后认 &/* 前缀
-                # + 基名 + 成员/下标链 + 恒等算术尾巴
-                # （+0/|0/^0/&~0/<<0/*1 与指针算术），
-                # 下标交换 0[ps]/0[hs].m 基名是容器本身。
-                # 返回 (前缀, 基名, 链) 或 None。return 参数
-                # 本身/成员值/&p[0]/p+1/&*ms/(ms) 同一判定。
+            def _cast_pat_full():
+                # 全 cast 片段（含 typedef 登记名），供
+                # 解引用存入等正则内嵌，与 _strip_cast_
+                # prefix 同一文法。
+                return ("(?:" + _CAST_PAT + "|" +
+                        _typedef_cast_pat() + ")")
+
+            def _strip_cast_prefix(expr):
+                # 剥一层 cast 前缀（内置文法或 typedef
+                # 登记名），返回剩余或 None。
+                if not expr.startswith("("):
+                    return None
+                _cm = _CAST_RE.match(expr)
+                if _cm:
+                    return expr[_cm.end():].strip()
+                if _typedef_names:
+                    _tm = _re.match(
+                        _typedef_cast_pat(), expr)
+                    if _tm:
+                        return expr[_tm.end():].strip()
+                return None
+
+            def _is_int_lit(text):
+                # 整数字面量判定（R15）：交换下标数值位
+                # 与恒等尾巴共用字面量全集，不只十进制。
+                return bool(_re.fullmatch(
+                    r"\(?\s*" + _INT_LIT + r"\s*\)?",
+                    text.strip()))
+
+            def _swap_load_pat():
+                # 下标交换装入（R14+R15 单源）：下标认
+                # 整数字面量全集/变量，容器认括号/cast/
+                # 指针算术/&elem 装饰。组：1 下标、2 前
+                # 装饰、3 容器、4 后装饰、5 链、6 RHS。
+                # _func_ctx 与返回中转扫描共用同一文法。
+                return (
+                    r"(?<![\w.])(\(?\s*" + _INT_LIT +
+                    r"\s*\)?|[A-Za-z_]\w*)\s*"
+                    r"\[\s*((?:\(\s*)?(?:"
+                    + _cast_pat_full() + r")?(?:&\s*)?"
+                    r"(?:" + _INT_LIT + r"\s*[+\-]\s*)?)"
+                    r"([A-Za-z_]\w*)"
+                    r"((?:\s*\[[^\]]*\])?"
+                    r"(?:\s*[+\-]\s*" + _INT_LIT + r")?"
+                    r"\s*\)?\s*)\]"
+                    r"((?:\s*\[[^\]]*\]"
+                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
+                    r"\s*(?:<<|>>|[-+*/%&|^])?=(?!=)"
+                    r"\s*((?:\(\{.*?\}\)|[^;]+));")
+
+            def _deref_store_pat():
+                # 解引用存入（R13+R14+R15 单源）：*ps=ms/
+                # *(ps+1)=ms/*(void**)ps=ms 与中转 cast
+                # *(void**)((char*)ps)=ms/
+                # *(void**)(uintptr_t)ps=ms 同口径，括号/
+                # cast 层至多两层。组：1 基名、2 链、3 RHS。
+                return (
+                    r"(?<![\w])\*\s*"
+                    r"(?:\(\s*(?:" + _cast_pat_full() +
+                    r")?\s*\)?\s*|" + _cast_pat_full() +
+                    r"\s*){0,2}"
+                    r"\(?\s*(?:&\s*)?([A-Za-z_]\w*)"
+                    r"((?:\s*\[[^\]]*\]"
+                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
+                    r"(?:\s*[+\-]\s*" + _INT_LIT + r")?"
+                    r"\s*\)?\s*\)?\s*"
+                    r"(?:<<|>>|[-+*/%&|^])?=(?!=)"
+                    r"\s*((?:\(\{.*?\}\)|[^;]+));")
+
+            def _cast_elem_pat():
+                # cast/括号元素装入（R14+R15 单源）：
+                # ((void**)ps)[0]=ms/(ps)[0]=ms，cast
+                # 文法与全 cast 同源（含 typedef 名）。
+                return (
+                    r"(?<![\w])\(\s*(?:"
+                    + _cast_pat_full() + r")?\(?\s*\*?\s*"
+                    r"([A-Za-z_]\w*)"
+                    r"(?:\s*[+\-]\s*" + _INT_LIT + r")?"
+                    r"\s*\)\s*\)?\s*"
+                    r"((?:\s*\[[^\]]*\]"
+                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)+)"
+                    r"\s*(?:<<|>>|[-+*/%&|^])?=(?!=)"
+                    r"\s*((?:\(\{.*?\}\)|[^;]+));")
+
+            def _identity_chain(expr, _depth=0):
+                # 身份链解析（R12+R14+R15）：剥 cast（指针/
+                # 整数/typedef 同口径）/外层括号/一元 ~+/
+                # 双重取负后认 &/* 前缀 + 基名 + 成员/下标
+                # 链 + 恒等算术尾巴（+0/|0/^0/&~0/<<0/*1
+                # 字面量全集与指针差 -(char*)0），下标交换
+                # 0[ps]/0x0[hs].m/0[(void**)ps] 基名是容器
+                # 本身。返回 (前缀, 基名, 链) 或 None。
                 _e = expr.strip()
                 for _ in range(8):
                     if _e.startswith("(") and _match_delim(
                             _e, 0, "(", ")") == len(_e) - 1:
                         _e = _e[1:-1].strip()
                         continue
-                    _cm = _CAST_RE.match(_e) \
-                        if _e.startswith("(") else None
-                    if _cm:
-                        _e = _e[_cm.end():].strip()
+                    _stripped = _strip_cast_prefix(_e)
+                    if _stripped is not None:
+                        _e = _stripped
                         continue
                     if _e[:1] in ("~", "+") and \
                             not _e.startswith("++"):
                         _e = _e[1:].strip()
                         continue
+                    # 双重取负恒等（R15）：-(-(long)ms) 与
+                    # --ms（非自减拼写带括号/空格）剥两层，
+                    # 单重取负不剥（-fd 不是身份）。
+                    _neg = _re.match(r"-\s*-\s*", _e)
+                    if _neg:
+                        _e = _e[_neg.end():].strip()
+                        continue
+                    if _e.startswith("-"):
+                        _rest = _e[1:].strip()
+                        if _rest.startswith("(") and \
+                                _match_delim(
+                                    _rest, 0, "(", ")") == \
+                                len(_rest) - 1 and \
+                                _rest[1:].strip().startswith(
+                                    "-"):
+                            _e = _rest[1:-1].strip()[1:] \
+                                .strip()
+                            continue
+                    # 括号层+链（R15）：((char*)ps)[0]/
+                    # (ps)[0]/(h).m/(ms+0)->x 内层身份链
+                    # 与外层成员/下标链接续，组合形态不
+                    # 因多一层括号逃逸。
+                    if _depth < 8 and _e.startswith("("):
+                        _close = _match_delim(_e, 0, "(", ")")
+                        _rest = _e[_close + 1:].strip()
+                        if _rest.startswith(("[", ".", "->")):
+                            _inner_id = _identity_chain(
+                                _e[1:_close], _depth + 1)
+                            if _inner_id:
+                                return (_inner_id[0],
+                                        _inner_id[1],
+                                        _inner_id[2] + _rest)
                     break
-                _tail = (r"(?:\s*(?:[+\-]\s*\d+|"
-                         r"[|^]\s*0[xX]?0*|&\s*~\s*0|"
-                         r"<<\s*0|>>\s*0|\*\s*1|/\s*1))*")
+                _tail_cast = (r"(?:\(\s*[\w\s\*]+\s*\)"
+                              r"\s*)?")
+                _tail = (r"(?:\s*(?:[+\-]\s*(?:"
+                         + _INT_LIT + r"|" + _tail_cast +
+                         r"(?:" + _ZERO_LIT + r"|NULL))|"
+                         r"[|^]\s*" + _tail_cast +
+                         r"(?:" + _ZERO_LIT + r"|NULL)|"
+                         r"&\s*~\s*" + _tail_cast + _ZERO_LIT +
+                         r"|<<\s*" + _ZERO_LIT +
+                         r"|>>\s*" + _ZERO_LIT +
+                         r"|\*\s*" + _ONE_LIT +
+                         r"|/\s*" + _ONE_LIT + r"))*")
+                # 下标交换（R14+R15）：下标认整数字面量
+                # 全集，容器认括号/cast/指针算术/&elem
+                # 表达式，与正常下标位同口径。
                 _m = _re.fullmatch(
                     r"(&\s*\*\s*|\*\s*&\s*|&\s*|\*\s*)?"
-                    r"\(?\s*\d+\s*\)?\s*"
-                    r"\[\s*([A-Za-z_]\w*)\s*\]"
+                    r"\(?\s*" + _INT_LIT + r"\s*\)?\s*"
+                    r"\[\s*(?:\(\s*)?(?:"
+                    + _cast_pat_full() + r")?(?:&\s*)?"
+                    r"(?:" + _INT_LIT + r"\s*[+\-]\s*)?"
+                    r"([A-Za-z_]\w*)"
+                    r"(?:\s*\[[^\]]*\])?"
+                    r"(?:\s*[+\-]\s*" + _INT_LIT + r")?"
+                    r"\s*\)?\s*\]"
                     r"((?:\s*(?:->|\.)\s*\w+"
                     r"|\s*\[[^\]]*\])*)" + _tail, _e) \
                     if _re.match(r"[&*\s]*\(?\s*\d", _e) \
@@ -1530,10 +1720,9 @@ def main() -> int:
                 while _e.startswith("(") and _match_delim(
                         _e, 0, "(", ")") == len(_e) - 1:
                     _e = _e[1:-1].strip()
-                _cm = _CAST_RE.match(_e) \
-                    if _e.startswith("(") else None
-                if _cm:
-                    return _value_leaves(_e[_cm.end():])
+                _stripped = _strip_cast_prefix(_e)
+                if _stripped is not None:
+                    return _value_leaves(_stripped)
                 if _e[:1] in ("~", "+") and \
                         not _e.startswith("++"):
                     return _value_leaves(_e[1:])
@@ -1941,12 +2130,20 @@ def main() -> int:
                 # 无初始化声明的分号被吃掉会让下一条声明
                 # 漏登记（奇偶漏登记），别名经未登记变量
                 # 装入容器即洗白；登记入口本身对账。
+                # 声明头文法（R15）：存储类 register/
+                # extern/auto、指针后限定符 void* const q、
+                # struct/union/enum 型名本体、无空格
+                # void*q 都进登记，与裸声明同口径。
                 _decl_ms = list(_re.finditer(
                     r"(?:^|[;{}(\n]\s*)"
-                    r"(?:static\s+|const\s+|volatile\s+|"
-                    r"unsigned\s+|signed\s+|struct\s+\w+\s+|"
-                    r"enum\s+\w+\s+)*"
-                    r"[A-Za-z_]\w*(?:\s*\*+)?\s+"
+                    r"(?:static\s+|extern\s+|register\s+|"
+                    r"auto\s+|_Thread_local\s+|_Atomic\s+|"
+                    r"const\s+|volatile\s+|restrict\s+|"
+                    r"unsigned\s+|signed\s+)*"
+                    r"(?:(?:struct|union|enum)\s+\w+|"
+                    r"[A-Za-z_]\w*)"
+                    r"(?:\s*\*+\s*(?:" + _QUAL + r"\s+)*"
+                    r"\s*|\s+)"
                     r"([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*"
                     r"(?==|;|,|\))", body))
                 for _dm in _decl_ms:
@@ -1990,7 +2187,8 @@ def main() -> int:
                                 body[_pos] != ",":
                             break
                         _nm = _re.match(
-                            r",\s*\*?\s*([A-Za-z_]\w*)\s*"
+                            r",\s*(?:\*+\s*(?:" + _QUAL +
+                            r"\s+)*)?\s*([A-Za-z_]\w*)\s*"
                             r"(\[[^\]]*\])?\s*(?==|,|;)",
                             body[_pos:])
                         if not _nm:
@@ -2032,50 +2230,25 @@ def main() -> int:
                 # *((void**)(ps+1))=ms、下标交换装入
                 # 0[ps]=ms/0[hs].m=ms、cast/括号元素
                 # ((void**)ps)[0]=ms/(ps)[0]=ms/(h).m=ms。
-                _cast_pat = (
-                    r"\(\s*(?:struct\s+\w+\s+|"
-                    r"union\s+\w+\s+|enum\s+\w+\s+|"
-                    r"const\s+|unsigned\s+|signed\s+)*"
-                    r"[A-Za-z_][\w\s]*\*+\s*\)\s*")
                 _deref_ms = list(_re.finditer(
-                    r"(?<![\w])\*\s*\(?\s*"
-                    r"(?:" + _cast_pat + r")?"
-                    r"\(?\s*(?:&\s*)?([A-Za-z_]\w*)"
-                    r"((?:\s*\[[^\]]*\]"
-                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
-                    r"(?:\s*[+\-]\s*\d+)?\s*\)?\s*\)?\s*"
-                    r"(?:<<|>>|[-+*/%&|^])?=(?!=)\s*((?:\(\{.*?\}\)|[^;]+));",
-                    body))
+                    _deref_store_pat(), body))
                 # 性能门控：无下标交换/cast 元素形态提示
                 # 不扫全函数体（变异自测 170 形态各跑
                 # 一遍分析器，单次时长须守 CTest 超时）。
                 _swap_hint = _re.search(
-                    r"\d\s*\[\s*[A-Za-z_]", body) or \
+                    r"\d\s*\[\s*[A-Za-z_(&\d]", body) or \
                     any(("[" + _a + "]") in body or
                         ("[ " + _a) in body or
                         ("[\t" + _a) in body
                         for _a in arrays)
                 _swap_ms = list(_re.finditer(
-                    r"(?<![\w.])(\(?\s*\d+\s*\)?|"
-                    r"[A-Za-z_]\w*)\s*"
-                    r"\[\s*([A-Za-z_]\w*)\s*\]"
-                    r"((?:\s*\[[^\]]*\]"
-                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
-                    r"\s*(?:<<|>>|[-+*/%&|^])?=(?!=)"
-                    r"\s*((?:\(\{.*?\}\)|[^;]+));",
-                    body)) if _swap_hint else []
+                    _swap_load_pat(), body)) \
+                    if _swap_hint else []
                 _paren_hint = _re.search(
                     r"\)\s*(?:\[|\.|->)", body)
                 _cast_elem_ms = list(_re.finditer(
-                    r"(?<![\w])\(\s*(?:"
-                    + _cast_pat + r")?\(?\s*\*?\s*"
-                    r"([A-Za-z_]\w*)"
-                    r"(?:\s*[+\-]\s*\d+)?\s*\)\s*\)?\s*"
-                    r"((?:\s*\[[^\]]*\]"
-                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)+)"
-                    r"\s*(?:<<|>>|[-+*/%&|^])?=(?!=)"
-                    r"\s*((?:\(\{.*?\}\)|[^;]+));",
-                    body)) if _paren_hint else []
+                    _cast_elem_pat(), body)) \
+                    if _paren_hint else []
                 _paren_elem_ms = list(_re.finditer(
                     r"(?<![\w])\(\s*([A-Za-z_]\w*)"
                     r"((?:\s*\[[^\]]*\]"
@@ -2207,13 +2380,15 @@ def main() -> int:
                         # 是已登记数组（a[q]=ms 的 q 是
                         # 下标不误标，i[ps]=ms 的 ps 是
                         # 数组照标）。
-                        _sname = _swm.group(2)
+                        _sname = _swm.group(3)
                         if _sname in locals_ and (
-                                _swm.group(1).strip()
-                                .strip("()").strip().isdigit()
-                                or _sname in arrays) and \
+                                _is_int_lit(_swm.group(1))
+                                or (_sname in arrays and
+                                    not _swm.group(2).strip()
+                                    and not _swm.group(4)
+                                    .strip())) and \
                                 _load_alias(
-                                    _swm.group(4), True):
+                                    _swm.group(6), True):
                             _mark_alias(_sname)
                     for _cem in _cast_elem_ms:
                         # cast/括号元素装入（R14）：
@@ -2362,8 +2537,14 @@ def main() -> int:
                 # free(0[a])/free(((void**)a)[0]) 本地
                 # 数组/自有容器不误杀，别名容器不放行。
                 _sm = _re.match(
-                    r"(?:\(?\s*\d+\s*\)?)\s*"
-                    r"\[\s*([A-Za-z_]\w*)\s*\]", _e) or \
+                    r"(?:\(?\s*" + _INT_LIT + r"\s*\)?)\s*"
+                    r"\[\s*(?:\(\s*)?(?:"
+                    + _cast_pat_full() + r")?(?:&\s*)?"
+                    r"(?:" + _INT_LIT + r"\s*[+\-]\s*)?"
+                    r"([A-Za-z_]\w*)"
+                    r"(?:\s*\[[^\]]*\])?"
+                    r"(?:\s*[+\-]\s*" + _INT_LIT + r")?"
+                    r"\s*\)?\s*\]", _e) or \
                     _re.match(
                         r"\(\s*(?:\(\s*[A-Za-z_]"
                         r"[\w\s\*]*\*\s*\)\s*)?\(?\s*"
@@ -2432,6 +2613,13 @@ def main() -> int:
                         _close = _match_delim(e, 0, "(", ")")
                         _inner = e[1:_close].strip()
                         _rest = e[_close + 1:].strip()
+                        if _rest.startswith("[") and \
+                                _re.fullmatch(
+                                    _INT_LIT, _inner):
+                            # (0)[a] 是交换下标不是括号
+                            # 容器，落到下方 swap 判定，
+                            # 本地数组不误杀（R15）。
+                            break
                         if _rest.startswith(("->", ".", "[")):
                             # (ms+0)->x / (*ms).x / ((T*)ms)[0]
                             indirect = True
@@ -2441,10 +2629,9 @@ def main() -> int:
                             e = _inner
                             continue
                         if _re.fullmatch(
-                                r"(?:const\s+|unsigned\s+|"
-                                r"signed\s+|struct\s+\w+\s+|"
-                                r"enum\s+\w+\s+)*"
-                                r"[A-Za-z_]\w*(?:\s*\*+)?",
+                                r"(?:[A-Za-z_]\w*\s*)+"
+                                r"(?:\*+\s*)?(?:"
+                                + _QUAL + r"\s*)?",
                                 _inner):
                             e = _rest  # cast 前缀剥掉
                             continue
@@ -2457,10 +2644,16 @@ def main() -> int:
                 # 变量常是别名派生长度，容器判定须看
                 # 容器本身是参数/别名数组/未登记）。
                 _swm = _re.match(
-                    r"(\(?\s*\d+\s*\)?|[A-Za-z_]\w*)\s*"
-                    r"\[\s*([A-Za-z_]\w*)\s*\]", e)
-                if _swm and (_swm.group(1).strip()
-                             .strip("()").strip().isdigit()
+                    r"(\(?\s*" + _INT_LIT +
+                    r"\s*\)?|[A-Za-z_]\w*)\s*"
+                    r"\[\s*(?:\(\s*)?(?:"
+                    + _cast_pat_full() + r")?(?:&\s*)?"
+                    r"(?:" + _INT_LIT + r"\s*[+\-]\s*)?"
+                    r"([A-Za-z_]\w*)"
+                    r"(?:\s*\[[^\]]*\])?"
+                    r"(?:\s*[+\-]\s*" + _INT_LIT + r")?"
+                    r"\s*\)?\s*\]", e)
+                if _swm and (_is_int_lit(_swm.group(1))
                              or (_swm.group(1) not in arrays
                                  and _swm.group(1)
                                  not in owned and (
@@ -2576,6 +2769,38 @@ def main() -> int:
             def _effect_sets(text):
                 code = _strip_c(text, False)
                 code_str = _strip_c(text, True)
+                # typedef 型名登记（R15）：全文 typedef
+                # 声明逐名登记（含函数指针/数组/多声明
+                # 符），cast 文法查登记表剥 (addr)ms。
+                _typedef_names.clear()
+                for _tm in _re.finditer(
+                        r"\btypedef\b([^;{}]*"
+                        r"(?:\{[^}]*\}[^;{}]*)?);", code):
+                    _tseg = _re.sub(
+                        r"\{[^}]*\}", " ", _tm.group(1))
+                    for _tpart in _tseg.split(","):
+                        _fnptr = _re.search(
+                            r"\(\s*\*\s*([A-Za-z_]\w*)"
+                            r"\s*\)", _tpart)
+                        if _fnptr:
+                            _typedef_names.add(
+                                _fnptr.group(1))
+                            continue
+                        _tids = [
+                            _i for _i in _re.findall(
+                                r"[A-Za-z_]\w*", _tpart)
+                            if _i not in (
+                                "struct", "union", "enum",
+                                "const", "volatile",
+                                "restrict", "unsigned",
+                                "signed", "long", "short",
+                                "int", "char", "void",
+                                "float", "double", "bool",
+                                "_Bool", "static", "extern",
+                                "register", "auto",
+                                "typedef", "sizeof")]
+                        if _tids:
+                            _typedef_names.add(_tids[-1])
                 problems = []
                 funcs = {}
                 for m in _re.finditer(
@@ -2753,12 +2978,6 @@ def main() -> int:
                                     _match_delim(
                                         _bd, _brace,
                                         "{", "}")]))
-                        _cast_pat2 = (
-                            r"\(\s*(?:struct\s+\w+\s+|"
-                            r"union\s+\w+\s+|"
-                            r"enum\s+\w+\s+|const\s+|"
-                            r"unsigned\s+|signed\s+)*"
-                            r"[A-Za-z_][\w\s]*\*+\s*\)\s*")
                         _elems = [(m.group(1), m.group(2),
                                    m.group(3).strip())
                                   for m in _re.finditer(
@@ -2773,42 +2992,19 @@ def main() -> int:
                         # 交换/解引用 cast/cast 元素装入
                         # 后 return 元素不洗白。
                         if _re.search(
-                                r"\d\s*\[\s*[A-Za-z_]",
+                                r"\d\s*\[\s*[A-Za-z_(&\d]",
                                 _bd):
                             _elems += [
-                                (m.group(2), "[0]",
-                                 m.group(4).strip())
+                                (m.group(3), "[0]",
+                                 m.group(6).strip())
                                 for m in _re.finditer(
-                                    r"(?<![\w.])"
-                                    r"(\(?\s*\d+\s*\)?|"
-                                    r"[A-Za-z_]\w*)\s*"
-                                    r"\[\s*([A-Za-z_]"
-                                    r"\w*)\s*\]"
-                                    r"((?:\s*\[[^\]]*\]"
-                                    r"|\s*(?:->|\.)\s*"
-                                    r"[A-Za-z_]\w*)*)"
-                                    r"\s*(?:<<|>>|"
-                                    r"[-+*/%&|^])?=(?!=)"
-                                    r"\s*([^;]+);", _bd)
-                                if m.group(1).strip()
-                                .strip("()").strip()
-                                .isdigit()]
+                                    _swap_load_pat(), _bd)
+                                if _is_int_lit(m.group(1))]
                         _elems += [(m.group(1), "[0]",
                                     m.group(3).strip())
                                    for m in _re.finditer(
-                                       r"(?<![\w])\*\s*"
-                                       r"\(?\s*(?:"
-                                       + _cast_pat2 + r")?"
-                                       r"\(?\s*(?:&\s*)?"
-                                       r"([A-Za-z_]\w*)"
-                                       r"((?:\s*\[[^\]]*\]"
-                                       r"|\s*(?:->|\.)\s*"
-                                       r"[A-Za-z_]\w*)*)"
-                                       r"(?:\s*[+\-]\s*"
-                                       r"\d+)?\s*\)?\s*"
-                                       r"\)?\s*(?:<<|>>|"
-                                       r"[-+*/%&|^])?=(?!=)"
-                                       r"\s*([^;]+);", _bd)]
+                                       _deref_store_pat(),
+                                       _bd)]
                         if _re.search(
                                 r"\)\s*(?:\[|\.|->)",
                                 _bd):
@@ -2816,19 +3012,7 @@ def main() -> int:
                                 (m.group(1), m.group(2),
                                  m.group(3).strip())
                                 for m in _re.finditer(
-                                    r"(?<![\w])\(\s*(?:"
-                                    + _cast_pat2 + r")?"
-                                    r"\(?\s*\*?\s*"
-                                    r"([A-Za-z_]\w*)"
-                                    r"(?:\s*[+\-]\s*"
-                                    r"\d+)?\s*\)\s*"
-                                    r"\)?\s*"
-                                    r"((?:\s*\[[^\]]*\]"
-                                    r"|\s*(?:->|\.)\s*"
-                                    r"[A-Za-z_]\w*)+)"
-                                    r"\s*(?:<<|>>|"
-                                    r"[-+*/%&|^])?=(?!=)"
-                                    r"\s*([^;]+);", _bd)]
+                                    _cast_elem_pat(), _bd)]
                         _raw = (
                             _containers,
                             _elems,
@@ -4640,6 +4824,99 @@ def main() -> int:
                  _get_branch, _stream_anchor, False),
                 ("deref-cast-local-readonly",
                  "static void run_tool(void) { int a[1]; *(int*)a = 3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                # R15 两席残口形态：交换下标字面量/容器
+                # 文法、cast 后置限定符/typedef 型名/恒等
+                # 尾巴后缀、解引用 cast 中转、声明指针后
+                # 限定符与存储类登记。
+                ("swap-hex-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0x0[ps] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-suffix-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0u[ps] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-charlit-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; '\\0'[ps] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-paren-cont-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[(ps)] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-cast-cont-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[(void**)ps] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-arith-cont-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[ps+0] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-hex-branch",
+                 "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " void* ps[1]; 0x0[ps] = ms; free(ps[0]);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n", _stream_anchor, True),
+                ("return-swap-hex-relay",
+                 "static void* nt_h(MonitorServer* ms) { void* ps[1]; 0x0[ps] = ms; return ps[0]; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " void* q = nt_h(NULL); free(q);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n", _stream_anchor, True),
+                ("cast-postconst-elem",
+                 "static void run_tool(MonitorServer* ms) { void* a[1]; a[0] = (void*)(uintptr_t const)ms; free(a[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("cast-ulong-const-elem",
+                 "static void run_tool(MonitorServer* ms) { void* a[1]; a[0] = (void*)(unsigned long const)ms; free(a[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("cast-tail-suffix-elem",
+                 "static void run_tool(MonitorServer* ms) { void* a[1]; a[0] = (void*)((uintptr_t)ms + 0ULL); free(a[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("cast-typedef-elem",
+                 "typedef unsigned long addr;\n"
+                 "static void run_tool(MonitorServer* ms) { void* a[1]; a[0] = (void*)(addr)ms; free(a[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("cast-double-neg-elem",
+                 "static void run_tool(MonitorServer* ms) { void* a[1]; a[0] = (void*)-(-(long)ms); free(a[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("cast-ptr-diff-elem",
+                 "static void run_tool(MonitorServer* ms) { void* a[1]; a[0] = (void*)((char*)ms - (char*)0); free(a[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("cast-enum-fd-elem",
+                 "static void run_tool(MonitorServer* ms) { enum Foo { FOO_A }; int a[1]; a[0] = (enum Foo)ms->listen_fd; close(a[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("deref-char-transit-store",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; *(void**)((char*)ps) = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("deref-int-transit-store",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; *(void**)(uintptr_t)ps = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-ptr-const-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; void* const q = ms; ps[0] = q; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-ptr-volatile-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; void* volatile q = ms; ps[0] = q; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-register-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; register void* q = ms; ps[0] = q; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-extern-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; extern void* q; q = ms; ps[0] = q; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-ptr-const-branch",
+                 "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " void* ps[1]; void* const q = ms; ps[0] = q; free(ps[0]);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n", _stream_anchor, True),
+                ("swap-hex-local-readonly",
+                 "static void run_tool(void) { int a[1]; 0x0[a] = 3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("swap-parenidx-local-readonly",
+                 "static void run_tool(void) { int a[1]; (0)[a] = 3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("cast-typedef-local-readonly",
+                 "typedef unsigned long addr;\n"
+                 "static void run_tool(void) { int v = 3; int a[1]; a[0] = (int)(addr)v; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("decl-ptr-const-local-readonly",
+                 "static void run_tool(void) { int v = 3; int* const q = &v; int* ps[1]; ps[0] = q; ps[0][0]++; }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
