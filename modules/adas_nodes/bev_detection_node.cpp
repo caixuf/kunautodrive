@@ -721,7 +721,11 @@ public:
 
     void set_params(Transport* transport, double frequency_hz) {
         transport_ = transport;
-        period_us_ = (long)(1e6 / (frequency_hz > 0.0 ? frequency_hz : 10.0));
+        /* R12 频率下界纵深：<1Hz period 超 health 窗且
+         * 极小值强转溢出，域外回默认 10Hz（params 入口
+         * 已拒绝，此处防直调）。 */
+        period_us_ = (long)(1e6 / (perception_frequency_ok(frequency_hz)
+                                       ? frequency_hz : 10.0));
     }
 
 protected:
@@ -1019,10 +1023,19 @@ protected:
                     PERCEPTION_AUX_STATIC_MAX_AGE_US, "road/geometry",
                     0, g.expect_road_geometry, g.started_wall_us,
                     PERCEPTION_AUX_STATIC_EXPECT_GRACE_US);
-                bev_post_to_obstacle_list(&g.out_list, g.dets, g.n_dets, g.frame_id,
-                                          road_fresh ? road.lane_count : 2,
-                                          road_fresh ? road.lane_width : 3.5,
-                                          road_fresh ? road.oneway : 0);
+                /* R12 det 值域门在 bev_post 内：拒绝即
+                 * producer_fail 停发，不发空帧假清（旧口径
+                 * 返回值被忽略、超域 det 直发）。 */
+                if (bev_post_to_obstacle_list(
+                        &g.out_list, g.dets, g.n_dets, g.frame_id,
+                        road_fresh ? road.lane_count : 2,
+                        road_fresh ? road.lane_width : 3.5,
+                        road_fresh ? road.oneway : 0) < 0) {
+                    if (++g.producer_fail_count % 50 == 1)
+                        LOG_WARN("bev_detection",
+                                 "det domain rejected — not publishing");
+                    continue;
+                }
                 /* ⑪ 时基统一 clock_now_us + 输入采样时刻；假源 id 打标。 */
                 g.out_list.timestamp_us = input_ts_us;
                 /* R6 整帧盖章 + R7 真值洗白封死：非 sensor 路径
@@ -1176,8 +1189,9 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
                                  &p))
             return -1;
         if (p) {
-            int ok = parse_number_param(p, "frequency_hz", 0.0,
-                                        200.0, 1, 0,
+            int ok = parse_number_param(p, "frequency_hz",
+                                        PERCEPTION_FREQ_MIN_HZ,
+                                        PERCEPTION_FREQ_MAX_HZ, 0, 0,
                                         &g.cfg_frequency_hz) &&
                      parse_bool_param(p, "use_sensor_input",
                                       &g.use_sensor_input) &&

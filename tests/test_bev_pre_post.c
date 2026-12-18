@@ -610,6 +610,83 @@ static void test_forward_capacity_finiteness_r11(void) {
     printf("PASS test_forward_capacity_finiteness_r11\n");
 }
 
+/* ⑪ R12 负例：decode 值域/range 量级/bev_post 出口门。
+ * 有限极大毛值不钳成貌似合理假目标，整帧 -1。 */
+static void test_decode_domain_r12(void) {
+    const char* path = "/tmp/kun11_test_model_r12.bin";
+    BevPreConfig cfg;
+    bev_pre_config_default(&cfg);
+    cfg.channels = 6; cfg.h = 4; cfg.w = 4;
+    CHECK(write_test_model(path, 1, 6, 10, 8, 0.01f, 0, 0) == 0);
+    BevCnnModel model;
+    memset(&model, 0, sizeof(model));
+    CHECK(bev_cnn_load(&model, path) == 0);
+    float out[10 * 4 * 4] = {0};
+    BevPostDet dets[BEV_POST_MAX_DET];
+    out[(0 * 4 + 1) * 4 + 1] = 0.9f;   /* 峰值 */
+    out[(6 * 4 + 1) * 4 + 1] = 2.0f;   /* w */
+    out[(7 * 4 + 1) * 4 + 1] = 4.6f;   /* l */
+    out[(8 * 4 + 1) * 4 + 1] = 80.0f;  /* vx 域界 */
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == 1);
+    CHECK(dets[0].vx == 80.0f);
+    out[(8 * 4 + 1) * 4 + 1] = 1.0e30f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    out[(8 * 4 + 1) * 4 + 1] = 0.0f;
+    out[(9 * 4 + 1) * 4 + 1] = -80.1f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    out[(9 * 4 + 1) * 4 + 1] = 0.0f;
+    out[(0 * 4 + 1) * 4 + 1] = 1.0e30f;  /* 置信度毛值 */
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    out[(0 * 4 + 1) * 4 + 1] = 0.9f;
+    out[(4 * 4 + 1) * 4 + 1] = 100.0f;   /* dx 毛值 */
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    out[(4 * 4 + 1) * 4 + 1] = 0.0f;
+    out[(6 * 4 + 1) * 4 + 1] = 1.0e30f;  /* w 毛值 */
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    out[(6 * 4 + 1) * 4 + 1] = 2.0f;
+    /* range 量级：极大/极小拒绝，域界 1000 通过（确证空/峰） */
+    BevPreConfig bad = cfg; bad.range_x = 1.0e308;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &bad, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    bad = cfg; bad.range_y_half = 1.0e-9;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &bad, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    bad = cfg; bad.range_x = 1000.0; bad.range_y_half = 0.5;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &bad, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == 1);
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 1.0e30,
+                         dets, BEV_POST_MAX_DET) == -1);
+    bev_cnn_free(&model);
+    remove(path);
+
+    /* bev_post 出口门：超域 det 整帧 -1 且 count 清零，
+     * 域内 det 恢复可用；负计数/lane 几何损坏拒绝。 */
+    ObstacleList ol;
+    BevPostDet good = { 10.0f, 0.0f, 5.0f, 0.0f, 2.0f, 4.6f,
+                        0, 0.9f, 0.0f, 0.0f, 1.5f, 0.0f };
+    memset(&ol, 0, sizeof(ol));
+    CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, 3.5, 0) == 1);
+    BevPostDet poison = good; poison.vx = 1.0e30f;
+    CHECK(bev_post_to_obstacle_list(&ol, &poison, 1, 7, 2, 3.5, 0) == -1);
+    CHECK(ol.count == 0);
+    poison = good; poison.x = NAN;
+    CHECK(bev_post_to_obstacle_list(&ol, &poison, 1, 7, 2, 3.5, 0) == -1);
+    poison = good; poison.confidence = 2.0f;
+    CHECK(bev_post_to_obstacle_list(&ol, &poison, 1, 7, 2, 3.5, 0) == -1);
+    poison = good; poison.width = -1.0f;
+    CHECK(bev_post_to_obstacle_list(&ol, &poison, 1, 7, 2, 3.5, 0) == -1);
+    CHECK(bev_post_to_obstacle_list(&ol, &good, -1, 7, 2, 3.5, 0) == -1);
+    CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, NAN, 0) == -1);
+    CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, 3.5, 0) == 1);
+    printf("PASS test_decode_domain_r12\n");
+}
+
 /* ⑪ R4 负例：51 量程外有限点 + 49 NaN。R3 口径 valid=51 判发布，
  * 光栅化后空 bev 刷 health；R4 valid 只算网格内 → valid=0 坏帧。 */
 static void test_sensor_cloud_stats_r4(void) {
@@ -807,6 +884,7 @@ int main(void) {
     test_cnn_native_inference();
     test_model_contract_r10();
     test_forward_capacity_finiteness_r11();
+    test_decode_domain_r12();
     test_post_mapping();
     test_post_lane_oneway();
     test_post_truncate();

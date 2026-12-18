@@ -1263,6 +1263,35 @@ static void test_perception_contract_r6(void) {
             ASSERT_EQ(perception_param_number_ok(
                           0.0, 0.0, 10.0, 0, 0), 1,
                           "inclusive lo zero ok");
+            /* R12 frequency 下界/range 量级/det 值域单源 */
+            ASSERT_EQ(perception_frequency_ok(1.0), 1,
+                      "freq lower bound inclusive");
+            ASSERT_EQ(perception_frequency_ok(0.5), 0,
+                      "freq below health window rejected");
+            ASSERT_EQ(perception_frequency_ok(1e-12), 0,
+                      "freq tiny rejected no period overflow");
+            ASSERT_EQ(perception_frequency_ok(200.0), 1,
+                      "freq upper bound inclusive");
+            ASSERT_EQ(perception_frequency_ok(200.1), 0,
+                      "freq above max rejected");
+            ASSERT_EQ(perception_bev_range_ok(60.0, 20.0), 1,
+                      "bev range default ok");
+            ASSERT_EQ(perception_bev_range_ok(1e308, 20.0), 0,
+                      "bev range huge rejected");
+            ASSERT_EQ(perception_bev_range_ok(60.0, 1e-9), 0,
+                      "bev range tiny rejected");
+            ASSERT_EQ(perception_det_domain_ok(
+                          10.0f, 0.0f, 80.0f, -80.0f, 2.0f, 4.6f,
+                          1.0f, 0.0f, 0.0f, 1.5f, 0.0f), 1,
+                      "det domain bounds inclusive");
+            ASSERT_EQ(perception_det_domain_ok(
+                          10.0f, 0.0f, 1e30f, 0.0f, 2.0f, 4.6f,
+                          0.9f, 0.0f, 0.0f, 1.5f, 0.0f), 0,
+                      "det huge velocity rejected");
+            ASSERT_EQ(perception_det_domain_ok(
+                          NAN, 0.0f, 0.0f, 0.0f, 2.0f, 4.6f,
+                          0.9f, 0.0f, 0.0f, 1.5f, 0.0f), 0,
+                      "det NaN rejected");
         }
     }
     /* R8 静态窗拆分：主输入 5s、辅助 15s，不再共用放宽 */

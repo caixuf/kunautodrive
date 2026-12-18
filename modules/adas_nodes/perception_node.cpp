@@ -1296,10 +1296,14 @@ static int perception_init(MessageBus* bus, Transport* transport,
             const int has_rate =
                 cJSON_GetObjectItemCaseSensitive(p, "lidar_rate_hz") != NULL;
             double freq = 0.0, rate = 0.0;
-            ok = ok && parse_number_param(p, "frequency_hz", 0.0,
-                                          200.0, 1, 1, &freq);
-            ok = ok && parse_number_param(p, "lidar_rate_hz", 0.0,
-                                          200.0, 1, 1, &rate);
+            ok = ok && parse_number_param(p, "frequency_hz",
+                                          PERCEPTION_FREQ_MIN_HZ,
+                                          PERCEPTION_FREQ_MAX_HZ,
+                                          0, 1, &freq);
+            ok = ok && parse_number_param(p, "lidar_rate_hz",
+                                          PERCEPTION_FREQ_MIN_HZ,
+                                          PERCEPTION_FREQ_MAX_HZ,
+                                          0, 1, &rate);
             if (ok && has_freq && has_rate && freq != rate) {
                 LOG_ERROR("perception",
                           "frequency_hz (%g) != lidar_rate_hz (%g)",
@@ -1308,18 +1312,20 @@ static int perception_init(MessageBus* bus, Transport* transport,
             }
             if (ok && (has_freq || has_rate))
                 g.lidar_rate_hz = (int)(has_rate ? rate : freq);
-            ok = ok && parse_number_param(p, "dbscan_eps", 0.0,
-                                          20.0, 1, 0, &g.dbscan_eps);
+            ok = ok && parse_number_param(p, "dbscan_eps", 0.01,
+                                          20.0, 0, 0, &g.dbscan_eps);
             v = g.dbscan_min_pts;
             if (ok && parse_number_param(p, "dbscan_min_pts", 0.0,
                                          128.0, 1, 1, &v))
                 g.dbscan_min_pts = (int)v;
             else ok = 0;
-            ok = ok && parse_number_param(p, "lidar_fov_deg", 0.0,
-                                          360.0, 1, 0,
+            ok = ok && parse_number_param(p, "lidar_fov_deg", 1.0,
+                                          360.0, 0, 0,
                                           &g.lidar_fov_deg);
+            /* R12 range 量级下界：max_range 极小正数把全部
+             * 量测判量程外发确证空帧，与写错同形。 */
             ok = ok && parse_number_param(p, "lidar_max_range_m",
-                                          0.0, 1000.0, 1, 0,
+                                          1.0, 1000.0, 0, 0,
                                           &g.lidar_max_range_m);
             ok = ok && parse_number_param(p, "obs_noise_std_m",
                                           0.0, 10.0, 0, 0,
@@ -1357,7 +1363,7 @@ static int perception_init(MessageBus* bus, Transport* transport,
             ok = ok && parse_bool_param(p, "enable_radar_fusion",
                                         &g.enable_radar_fusion);
             ok = ok && parse_number_param(p, "radar_max_range_m",
-                                          0.0, 2000.0, 1, 0,
+                                          1.0, 2000.0, 0, 0,
                                           &g.radar_max_range_m);
             double dedupe = g.radar_dedupe_radius_m;
             ok = ok && parse_number_param(p, "radar_dedupe_radius_m",

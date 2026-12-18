@@ -20,6 +20,7 @@
  *    出 shape（std::vector<int64_t> 独立持有，不引用临时量）。
  */
 #include "bev_onnx_backend.h"
+#include "perception_contract.h"  /* R12 输入/输出有限性单源 */
 
 #include <string.h>
 #include <stdio.h>
@@ -210,6 +211,12 @@ extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
             /* R11 输入容量门：喂入元素数超调用方缓冲容量
              * 在 CreateTensor 读缓冲前拒绝。 */
             if ((uint64_t)elems > (uint64_t)in_caps[i]) return 0;
+            /* R12 输入有限性：与原生 CNN 同口径，特征面
+             * NaN/Inf 在 CreateTensor 前整帧拒绝，不靠
+             * 模型传播语义（sigmoid 饱和未必传播）。 */
+            if (!perception_floats_finite(inputs[i],
+                                          (size_t)elems))
+                return 0;
             in_tensors.emplace_back(Ort::Value::CreateTensor<float>(
                 mem, const_cast<float*>(inputs[i]), (size_t)elems,
                 sptr, rank));
@@ -260,6 +267,10 @@ extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
              * 由逐维对账保证，动态批以实际为准。 */
             if (!data || elems != (size_t)actual_elems ||
                 elems > out_caps[i]) return 0;
+            /* R12 输出有限性纵深：拷贝前整段扫，热图
+             * decode 门之外通用后端不回非有限缓冲。 */
+            if (!perception_floats_finite(data, elems))
+                return 0;
             out_data[i] = data;
             out_elems[i] = elems;
         }

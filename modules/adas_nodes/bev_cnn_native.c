@@ -433,9 +433,14 @@ int bev_cnn_decode(const BevCnnModel* model,
      * （旧口径失败与空场景同形，节点无从停发）。 */
     if (!out_feat || !precfg || !dets || max_dets <= 0) return -1;
     if (!bev_cnn_shape_ok(model, precfg, 0, NULL)) return -1;
-    if (!isfinite(ego_heading) || !isfinite(ego_y)) return -1;
-    if (!isfinite(precfg->range_x) || !isfinite(precfg->range_y_half) ||
-        precfg->range_x <= 0.0 || precfg->range_y_half <= 0.0)
+    /* R12 range 量级 + ego 值域：range 极大坐标强转 Inf、
+     * 极小全目标塌缩原点、ego_y 极大 world_y Inf，均整帧
+     * 拒绝不发貌似确证的假帧。 */
+    if (!isfinite(ego_heading) || fabs(ego_heading) > 1.0e6 ||
+        !isfinite(ego_y) || fabs(ego_y) > 1000000.0)
+        return -1;
+    if (!perception_bev_range_ok(precfg->range_x,
+                                 precfg->range_y_half))
         return -1;
     const size_t need = (size_t)BEV_CNN_DECODE_CHANNELS *
                         (size_t)precfg->h * (size_t)precfg->w;
@@ -486,10 +491,14 @@ int bev_cnn_decode(const BevCnnModel* model,
                 }
             }
             if (!is_max) continue;
+            /* R12 置信度毛值域：线性头小超 1 钳制（R11），
+             * 毛值极大是模型损坏，不钳成置信度 1 假目标。 */
+            if (best_v > 10.0f) return -1;
 
             /* Sub-pixel offset (ch4: dx, ch5: dy) */
             float dx = out_feat[(4 * H + r) * W + c];
             float dy = out_feat[(5 * H + r) * W + c];
+            if (fabsf(dx) > 2.0f || fabsf(dy) > 2.0f) return -1;
             if (dx < -0.5f) dx = -0.5f; else if (dx > 0.5f) dx = 0.5f;
             if (dy < -0.5f) dy = -0.5f; else if (dy > 0.5f) dy = 0.5f;
 
@@ -499,12 +508,21 @@ int bev_cnn_decode(const BevCnnModel* model,
             /* Dimensions (ch6: width, ch7: length) */
             float w = out_feat[(6 * H + r) * W + c];
             float l = out_feat[(7 * H + r) * W + c];
+            if (w < -20.0f || w > 20.0f ||
+                l < -30.0f || l > 30.0f) return -1;
             if (w < 0.2f) w = 0.2f; else if (w > 8.0f) w = 8.0f;
             if (l < 0.2f) l = 0.2f; else if (l > 15.0f) l = 15.0f;
 
             /* Ego-frame velocity (ch8: vx, ch9: vy) */
             float vx = out_feat[(8 * H + r) * W + c];
             float vy = out_feat[(9 * H + r) * W + c];
+            /* R12 速度值域：有限极大速度不钳成 80m/s 假
+             * 目标，整帧 -1 停发（与非有限同处置）。 */
+            if (fabsf(vx) > PERCEPTION_DECODE_VEL_MAX_MPS ||
+                fabsf(vy) > PERCEPTION_DECODE_VEL_MAX_MPS)
+                return -1;
+            if (fabs(ego_y + xb * sh + yb * ch) > 1000000.0)
+                return -1;
 
             BevPostDet* d = &dets[n_dets++];
             d->x = (float)xb;

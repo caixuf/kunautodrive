@@ -9,6 +9,7 @@
  *   故 out = int_type + 1（等价于感知里的 BEV_OBJ_* 语义互换表）。
  */
 #include "bev_post.h"
+#include "perception_contract.h"  /* R12 det 值域单源 */
 #include "road_geometry.h"
 
 #include <stddef.h>
@@ -23,13 +24,28 @@ int bev_post_to_obstacle_list(void* list,
                               int n_lanes, double lane_width,
                               int road_oneway) {
     if (!list || !dets) return -1;
-    if (n_dets < 0) n_dets = 0;
-    if (n_dets > BEV_POST_MAX_DET) n_dets = BEV_POST_MAX_DET;
-
     ObstacleList* ol = (ObstacleList*)list;
+    /* R12 值域门：负计数/车道几何损坏/det 任一字段超域
+     * 整帧拒绝（count 清零、返回 -1），调用方 producer_fail
+     * 停发——旧口径 NaN/1e30 det 直入 ObstacleList，且
+     * lane_width=NaN 静默走 lane_idx 垃圾值。 */
+    if (n_dets < 0 ||
+        !perception_road_geometry_ok((double)n_lanes, lane_width)) {
+        ol->count = 0;
+        return -1;
+    }
+    if (n_dets > BEV_POST_MAX_DET) n_dets = BEV_POST_MAX_DET;
+    for (int i = 0; i < n_dets; ++i) {
+        const BevPostDet* d = &dets[i];
+        if (!perception_det_domain_ok(
+                d->x, d->y, d->vx, d->vy, d->width, d->length,
+                d->confidence, d->world_y, d->z, d->height,
+                d->heading)) {
+            ol->count = 0;
+            return -1;
+        }
+    }
     ol->frame_id = frame_id;
-    if (n_lanes <= 0) n_lanes = 2;
-    if (lane_width <= 0.0) lane_width = 3.5;
 
     int cnt = 0;
     for (int i = 0; i < n_dets; ++i) {

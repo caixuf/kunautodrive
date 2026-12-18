@@ -212,6 +212,23 @@
  *        与模型形状对账（中间缓冲 buf_elems 同账），容量
  *        不足/入出别名在读缓冲前拒绝——形状对账只验模型
  *        与 precfg，验不了调用方实际分配。
+ *      - decode 值域（R12）：有限不等于可信——选中峰的
+ *        回归头速度 |vx|,|vy|≤80m/s、置信度毛值≤10、
+ *        亚像素偏移≤2 格、宽/长毛值有界，超域整帧 -1
+ *        停发，不钳成貌似合理的假目标（vx=1e30 钳 80
+ *        与 Inf 置信度钳 1 同族）；域内小超界仍按旧
+ *        口径钳制（dx/dy ±0.5、w/l、置信度 [0,1]）。
+ *        bev_post 出口同门（perception_det_domain_ok
+ *        单源）：直通/热图挂靠的 det 任一字段超域整帧
+ *        拒绝，调用方 producer_fail，不发空帧假清。
+ *        precfg range 量级 [0.5,1000]m（上界与
+ *        BEV_PRE_MAX_RANGE_M 同级）：range=1e308 时
+ *        decode 坐标 float 强转 Inf、range=1e-9 时全
+ *        目标塌缩原点，均非确证场景，入口拒绝。
+ *      - ONNX 输入有限性（R12）：forward 入口逐路扫
+ *        输入有限（与原生 CNN 同口径，不靠模型传播
+ *        NaN 语义兜底——sigmoid 饱和路径未必传播），
+ *        输出拷贝前同扫；任一非有限整帧返回 0。
  *      - ONNX 批维：desc 动态批维只认 -1；forward 实际
  *        输出形状逐维与 desc 对账（静态维精确、动态维
  *        正值），元素数不得超调用方容量——同元素数异
@@ -226,7 +243,14 @@
  *      键枚举/长度/后缀严格）。仓内 pipeline 已传的键
  *      必须真接线（perception 的 frequency_hz/
  *      dbscan_min_pts/lm_max_age_us 曾被静默忽略），
- *      接不上的键不许进已知键表冒充支持。
+ *      接不上的键不许进已知键表冒充支持。频率下界
+ *      （R12）：frequency_hz/lidar_rate_hz ∈[1,200]Hz
+ *      ——health 窗 1s，<1Hz 周期必超窗、节点在帧间
+ *      恒判 -1，且 bev double 频率 1e-12 时 period
+ *      强转溢出/近乎永睡，init 失败点名不静默接受。
+ *      量程类键同理有量级下界（lidar/radar max_range
+ *      ≥1m、dbscan_eps≥0.01m、fov≥1°），极小正数
+ *      把全部量测判量程外发确证空帧与写错同形。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
@@ -559,6 +583,51 @@ static inline int perception_floats_finite(const float* v, size_t n) {
     for (size_t i = 0; i < n; ++i)
         if (!isfinite(v[i])) return 0;
     return 1;
+}
+
+/* R12 频率/range 量级 + decode 值域（契约 §10/§11）。 */
+#define PERCEPTION_FREQ_MIN_HZ        1.0
+#define PERCEPTION_FREQ_MAX_HZ        200.0
+#define PERCEPTION_BEV_RANGE_MIN_M    0.5
+#define PERCEPTION_BEV_RANGE_MAX_M    1000.0
+#define PERCEPTION_DECODE_VEL_MAX_MPS 80.0f
+#define PERCEPTION_DET_XY_MAX_M       1000.0f
+#define PERCEPTION_DET_WIDTH_MAX_M    10.0f
+#define PERCEPTION_DET_LENGTH_MAX_M   25.0f
+#define PERCEPTION_DET_HEIGHT_MAX_M   6.0f
+static inline int perception_frequency_ok(double hz) {
+    return isfinite(hz) && hz >= PERCEPTION_FREQ_MIN_HZ &&
+           hz <= PERCEPTION_FREQ_MAX_HZ;
+}
+static inline int perception_bev_range_ok(double range_x,
+                                          double range_y_half) {
+    return isfinite(range_x) && isfinite(range_y_half) &&
+           range_x >= PERCEPTION_BEV_RANGE_MIN_M &&
+           range_x <= PERCEPTION_BEV_RANGE_MAX_M &&
+           range_y_half >= PERCEPTION_BEV_RANGE_MIN_M &&
+           range_y_half <= PERCEPTION_BEV_RANGE_MAX_M;
+}
+/* det 出口值域单源：bev_post 映射前整帧校验。height=0
+ * 允许（bev_post 按类型补默认高），其余尺寸须正。 */
+static inline int perception_det_domain_ok(
+        float x, float y, float vx, float vy, float width,
+        float length, float confidence, float world_y,
+        float z, float height, float heading) {
+    return isfinite(x) && isfinite(y) && isfinite(vx) &&
+           isfinite(vy) && isfinite(width) && isfinite(length) &&
+           isfinite(confidence) && isfinite(world_y) &&
+           isfinite(z) && isfinite(height) && isfinite(heading) &&
+           fabsf(x) <= PERCEPTION_DET_XY_MAX_M &&
+           fabsf(y) <= PERCEPTION_DET_XY_MAX_M &&
+           fabsf(vx) <= PERCEPTION_DECODE_VEL_MAX_MPS &&
+           fabsf(vy) <= PERCEPTION_DECODE_VEL_MAX_MPS &&
+           width > 0.0f && width <= PERCEPTION_DET_WIDTH_MAX_M &&
+           length > 0.0f && length <= PERCEPTION_DET_LENGTH_MAX_M &&
+           confidence >= 0.0f && confidence <= 1.0f &&
+           fabsf(world_y) <= 1000000.0f /* aux 位姿量程帽同级 */ &&
+           z >= PERCEPTION_Z_MIN_M && z <= PERCEPTION_Z_MAX_M &&
+           height >= 0.0f && height <= PERCEPTION_DET_HEIGHT_MAX_M &&
+           fabsf(heading) <= 3.14159265f;
 }
 
 /* R11 params 入口判定（契约 §11）：已知键表成员判定。
