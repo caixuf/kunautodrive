@@ -1761,6 +1761,67 @@ def run_all_checks() -> int:
           not any("fault occurrence" in x for x in _f45),
           str(_f45)[:300])
 
+    print("\n[46] ⑩ R15 负例：负时间身份/pub 上界强转前")
+    # 负时间身份把尾窗增长样本搬到触发前整条消失（两席
+    # 亲跑 t_demo=-11/-0.5、timestamp=-11 旧口径判发生
+    # 成立）：t_demo 已历秒数与 timestamp 定义域都 >=0，
+    # 负值与负 pub 同属损坏数据，整条规则 INCONCLUSIVE。
+    # 不设负容忍窗——容忍内的 -0.5 落点同样藏证据。
+    for _label46, _mut46 in [
+            ("t_demo -11", lambda h: h.update(t_demo=-11.0)),
+            ("t_demo -0.5", lambda h: h.update(t_demo=-0.5)),
+            # t_demo 负不许拿合法 timestamp 顶替身份
+            ("t_demo -11 with valid timestamp",
+             lambda h: h.update(t_demo=-11.0, timestamp=11.0)),
+            ("timestamp -11", lambda h: h.update(timestamp=-11.0)),
+            ("timestamp -0.5", lambda h: h.update(timestamp=-0.5))]:
+        _f46 = _score34(_scn_fault, _hidden45(_mut46),
+                        _log_with(_marker.format(src="scenario",
+                                                 drop=0, df=0)))
+        check(f"hidden tail growth with {_label46} is INCONCLUSIVE",
+              any("INCONCLUSIVE [fault occurrence]" in x for x in _f46),
+              str(_f46)[:300])
+    # 对照：t_demo=0 是合法已历时刻（重复 t=0 停滞样本
+    # 不误杀，发生照常成立）
+    # _fault_custom 的 t=0 样本 timestamp=0；显式盖 t_demo=0
+    _samples46 = _fault_custom(_base45)
+    _zero46 = _fault_custom([(0, 0)])[0]
+    _zero46["t_demo"] = 0.0
+    _f46 = _score34(_scn_fault, _samples46 + [_zero46],
+                    _log_with(_marker.format(src="scenario",
+                                             drop=0, df=0)))
+    check("t_demo zero is a valid elapsed identity (control)",
+          not any("fault occurrence" in x for x in _f46),
+          str(_f46)[:300])
+    # pub 上界查强转前原值：int 型 2^53+1 经 float 强转
+    # 舍入成 2^53，旧口径强转后查 >2^53 查不到判发生
+    # 成立（架构席亲跑）；恰 2^53 对照不误杀，float 型
+    # 2^53+2 同口径 INCONCLUSIVE
+    _cap46 = 2 ** 53
+    _f46 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (7, _cap46 - 10), (8, _cap46),
+                       (9, _cap46), (12, _cap46), (19, _cap46)]),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("pub exactly 2^53 proves fault (control)",
+          not any("fault occurrence" in x for x in _f46),
+          str(_f46)[:300])
+    for _label46, _pairs46 in [
+            ("int pub 2^53+1",
+             [(0, 0), (7, _cap46 - 9), (8, _cap46 + 1),
+              (9, _cap46 + 1), (12, _cap46 + 1),
+              (19, _cap46 + 1)]),
+            ("float pub 2^53+2",
+             [(0, 0), (7, float(_cap46 - 10)),
+              (8, float(_cap46 + 2)), (9, float(_cap46 + 2)),
+              (12, float(_cap46 + 2)), (19, float(_cap46 + 2))])]:
+        _f46 = _score34(_scn_fault, _fault_custom(_pairs46),
+                        _log_with(_marker.format(src="scenario",
+                                                 drop=0, df=0)))
+        check(f"{_label46} is corrupt evidence, inconclusive",
+              any("INCONCLUSIVE [fault occurrence]" in x
+                  for x in _f46), str(_f46)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

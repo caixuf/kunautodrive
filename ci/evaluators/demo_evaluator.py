@@ -1744,15 +1744,26 @@ def _sample_time_identity(sample: dict) -> float | None:
     缺席/None 才认 timestamp，同样必须有限数值；两者皆无
     时间身份同样损坏。None = 缺席语义（既有代码以
     `get("t_demo") is not None` 判在场），不误杀。
+
+    ⑩ R15: 符号维同属定义域——t_demo 是 demo 启动后已历
+    秒数、timestamp 是 unix/单调微秒或已历秒数，两者都
+    >= 0。负时间身份把尾窗增长样本搬到触发前整条消失
+    （t_demo=-11/-0.5、timestamp=-11，两席亲跑），与
+    inf 搬到 t=0 同一删证据通道。不设负容忍窗：容忍内
+    的负落点同样能藏任意 pub 证据（-0.5 探针已实锤），
+    容忍窗本身就是未登记的证据删除通道；时钟原点小负
+    偏的样本整条规则 INCONCLUSIVE 显形，不静默定位。
     """
     if not isinstance(sample, dict):
         return None
     if sample.get("t_demo") is not None:
-        return _finite_number(sample.get("t_demo"))
+        demo_time = _finite_number(sample.get("t_demo"))
+        return demo_time if demo_time is not None and \
+            demo_time >= 0 else None
     raw = _finite_number(sample.get("timestamp"))
-    if raw is None:
+    if raw is None or raw < 0:
         return None
-    return raw / 1_000_000.0 if abs(raw) > 100_000_000_000.0 else raw
+    return raw / 1_000_000.0 if raw > 100_000_000_000.0 else raw
 
 
 def _timestamp_delta_seconds(value: float, origin: float) -> float:
@@ -3870,11 +3881,22 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                     # 非负整数且在精确整数域内；
                                     # 样本时间身份损坏（t_demo/
                                     # timestamp 非有限/非数值/
-                                    # bool/皆缺席）同口径，不回
-                                    # 退搬移样本删证据。
+                                    # bool/皆缺席/负值，R15 符号
+                                    # 维）同口径，不回退搬移样本
+                                    # 删证据。
                                     _raw_pub = _tp.get("pub", 0)
+                                    # ⑩ R15: 上界查强转前原值——
+                                    # int 型 2^53+1 经 float 强转
+                                    # 舍入成 2^53，强转后再查
+                                    # >2^53 永远查不到，精确整数
+                                    # 域边界差一格（架构席亲跑）。
+                                    _pub_over = \
+                                        isinstance(_raw_pub, int) and \
+                                        not isinstance(_raw_pub, bool) \
+                                        and _raw_pub > 2 ** 53
                                     _pub_val = _finite_number(_raw_pub)
-                                    if _pub_val is None or \
+                                    if _pub_over or \
+                                            _pub_val is None or \
                                             _pub_val < 0 or \
                                             _pub_val > 2 ** 53 or \
                                             not _pub_val.is_integer() or \
@@ -3892,7 +3914,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 "beyond exact-integer domain) or "
                                 "corrupt sample time identity "
                                 "(t_demo/timestamp non-finite/"
-                                "non-numeric/bool/absent) — "
+                                "non-numeric/bool/absent/negative) — "
                                 "occurrence evidence is corrupt and "
                                 "cannot prove the declared fault")
                             continue
