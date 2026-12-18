@@ -19,6 +19,7 @@ import { initModels } from './view/VehicleView.js';
 import { createStatsView } from './view/StatsView.js';
 import { createMinimapHUD } from './MinimapHUD.js';
 import { STYLE } from './theme/roadStyle.js';
+import { UI, FONT } from './theme/tokens.js';
 import { initWorkerBridge, processTopologyAsync, isWorkerSupported } from './core/WorkerBridge.js';
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
@@ -264,11 +265,19 @@ function _showInitError(msg) {
   if (el) {
     el.setAttribute('data-init-error', '1');
     el.style.display = '';
-    el.style.color = '#f85149';
-    el.innerHTML = '<div style="font-size:32px;margin-bottom:10px">⚠</div>' +
-      '<div style="color:#f85149;font-size:14px;font-weight:600;margin-bottom:6px">3D 初始化失败</div>' +
-      '<div style="color:#8b949e;font-size:11px;font-family:monospace;line-height:1.5;max-width:340px;word-break:break-all">' +
-      msg + '</div>';
+    el.style.color = UI.danger;
+    // msg 可能含异常文本：textContent 构建，不拼 innerHTML（D10）
+    el.textContent = '';
+    const icon = document.createElement('div');
+    icon.style.cssText = 'font-size:32px;margin-bottom:10px';
+    icon.textContent = '⚠';
+    const title = document.createElement('div');
+    title.style.cssText = `color:${UI.danger};font-size:14px;font-weight:600;margin-bottom:6px`;
+    title.textContent = '3D 初始化失败';
+    const detail = document.createElement('div');
+    detail.style.cssText = `color:${UI.textDim};font-size:${FONT.xs};font-family:${FONT.familyMono};line-height:1.5;max-width:340px;word-break:break-all`;
+    detail.textContent = String(msg == null ? '' : msg);
+    el.append(icon, title, detail);
   }
 }
 

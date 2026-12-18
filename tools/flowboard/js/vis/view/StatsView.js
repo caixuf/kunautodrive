@@ -2,7 +2,8 @@
  * StatsView.js — 性能监控面板（FPS / drawcall / triangle / 纹理缓存）
  *
  * 挂在 DOM 层（非 3D 场景），每帧读取 renderer.info 统计渲染指标。
- * 默认显示在右上角，可通过 CSS 调整位置。
+ * D3 收敛：默认收起（不常驻右上角遮挡拓扑/详情），顶栏 FPS 钮或
+ * P 键显式打开；展厅/地图预览页同样默认收起。
  *
  * 使用方式：
  *   const stats = createStatsView();
@@ -21,6 +22,7 @@
  */
 
 import { getTextureCacheSize } from '../utils/CanvasTextureFactory.js';
+import { UI, FONT } from '../theme/tokens.js';
 
 const UPDATE_INTERVAL = 500;  // 每 500ms 更新一次显示（避免每帧 DOM 操作）
 
@@ -32,27 +34,28 @@ export function createStatsView() {
     top: 8px;
     right: 8px;
     z-index: 9999;
-    background: rgba(0, 0, 0, 0.75);
-    color: #0f0;
-    font-family: 'JetBrains Mono', 'Consolas', monospace;
-    font-size: 11px;
+    display: none;
+    background: color-mix(in srgb, ${UI.black} 75%, transparent);
+    color: ${UI.success};
+    font-family: ${FONT.familyMono};
+    font-size: ${FONT.xs};
     line-height: 1.4;
     padding: 8px 10px;
     border-radius: 4px;
-    border: 1px solid rgba(0, 255, 0, 0.3);
+    border: 1px solid color-mix(in srgb, ${UI.success} 30%, transparent);
     pointer-events: none;
     user-select: none;
     min-width: 120px;
   `;
 
   const rows = {
-    fps:   _createRow(container, 'FPS', '#0f0'),
-    ms:    _createRow(container, 'ms', '#0f0'),
-    draw:  _createRow(container, 'Draw', '#8af'),
-    tri:   _createRow(container, 'Tri', '#8af'),
-    geo:   _createRow(container, 'Geo', '#fa0'),
-    tex:   _createRow(container, 'Tex', '#fa0'),
-    cache: _createRow(container, 'Cache', '#f0f'),
+    fps:   _createRow(container, 'FPS', UI.success),
+    ms:    _createRow(container, 'ms', UI.success),
+    draw:  _createRow(container, 'Draw', UI.accentSoft),
+    tri:   _createRow(container, 'Tri', UI.accentSoft),
+    geo:   _createRow(container, 'Geo', UI.warnText),
+    tex:   _createRow(container, 'Tex', UI.warnText),
+    cache: _createRow(container, 'Cache', UI.violet),
   };
 
   let lastTime = performance.now();
@@ -65,7 +68,7 @@ export function createStatsView() {
     row.style.cssText = 'display:flex;justify-content:space-between;';
     const labelEl = document.createElement('span');
     labelEl.textContent = label;
-    labelEl.style.color = '#888';
+    labelEl.style.color = UI.textDim;
     const valueEl = document.createElement('span');
     valueEl.style.color = color;
     valueEl.textContent = '-';
@@ -99,7 +102,7 @@ export function createStatsView() {
     lastUpdate = now;
 
     // FPS 颜色：绿 >=50，黄 >=30，红 <30
-    const fpsColor = fps >= 50 ? '#0f0' : fps >= 30 ? '#ff0' : '#f00';
+    const fpsColor = fps >= 50 ? UI.success : fps >= 30 ? UI.yellow : UI.danger;
     rows.fps.style.color = fpsColor;
     rows.fps.textContent = fps;
     rows.ms.textContent = ms;

@@ -1,7 +1,12 @@
-/** tokens.js — FlowBoard 设计 token 单一事实源（P3 设计系统）
+/** tokens.js — FlowBoard 设计 token 单一事实源（F0-C2，D11 清除）
  *
- * 与坐标约定的 Coord.js 同构：所有颜色/字阶/间距/圆角/阴影只能从这里出，
- * view 里写裸 0x 十六进制字面量 = 违规（tests/vis_grep_enforce.mjs 有牙）。
+ * 本文件是唯一真相源：UI 颜色/五态色/阶段色/字阶/字体/间距/圆角/阴影/
+ * 布局尺寸只在这里定义。CSS 侧的 css/tokens.generated.css 由
+ * generate-tokens-css.mjs 从本文件生成（禁止手改、禁止靠注释同步），
+ * tests/flowboard_shell.test.mjs 逐字比对生成物并扫描壳层文件裸色值，
+ * 漂移即红。JS 侧（app/topology/charts/StatsView）直接 import 本文件。
+ * 3D view 里写裸 0x 十六进制字面量 = 违规（tests/vis_grep_enforce.mjs 有牙）；
+ * 3D 场景语义色在 SCENE/LANE_DIAG，同样只从这里出。
  *
  * 3D 场景配色分层（2026-08-15 定标）：路面/匝道/路肩/人行道/路缘石
  * 五级明度拉开（16%→20%→33%→51%→66%），旧值全挤在 16~60% 暗灰区
@@ -120,38 +125,212 @@ export const LANE_DIAG = {
   detected:   0xff9f1c,   // 橙：感知车道线（synthetic）
 };
 
-/* ── 仪表盘 UI 调色板（CSS 字符串，与 css/style.css :root 变量一一对应）── */
+/* ── 仪表盘 UI 调色板（壳层全部颜色；CSS 变量由本表生成）──
+ * 命名按语义不按色值：近重复的暗蓝/灰已收敛到同一 token，
+ * 改主题只改这里一处，生成 CSS 与 JS 消费方同步生效。 */
 export const UI = {
-  bg: '#0d1117',          // 页面底
-  bgRaised: '#11161d',    // 卡片/弹层面板
-  bgInset: '#0a0d14',     // 画布/输入框凹陷区
-  border: '#30363d',      // 常规边框
-  borderSoft: '#252d3a',  // 弱边框
-  text: '#c9d1d9',        // 正文
-  textBright: '#f0f6fc',  // 标题/强调
-  textDim: '#8b949e',     // 次要
-  textFaint: '#484f58',   // 占位/禁用
-  accent: '#58a6ff',      // 主色（科技蓝）
+  bg: '#0d1117',            // 页面/卡片底
+  bgDeep: '#090c10',        // 最深底（画布/日志/图表）
+  bgRaised: '#11161d',      // 卡片/弹层面板
+  bgInset: '#0a0d14',       // 凹陷区
+  bgSidebar: '#0b0f16',     // 侧栏/模态底
+  surface: '#161b22',       // 控件底
+  surfaceHover: '#1c2330',  // 控件 hover
+  surfaceChip: '#21262d',   // chip/未知态底
+  surfaceCardTop: '#111820',// 卡片渐变顶
+  surfaceNav: '#101826',    // 导航/提示块底
+  surfaceTopoChip: '#131a24',
+  surfaceTopoChipHover: '#1a2434',
+  surfaceTopoChipSelected: '#16283f',
+  border: '#30363d',
+  borderSoft: '#252d3a',
+  borderFaint: '#1a1f2b',
+  borderNav: '#2b3343',
+  borderOps: '#2a3550',
+  text: '#c9d1d9',
+  textBright: '#f0f6fc',
+  textStrong: '#e6edf3',
+  textDim: '#8b949e',
+  textFaint: '#484f58',
+  textMuted: '#6e7681',
+  textSoft: '#9fb0c3',
+  white: '#ffffff',
+  black: '#000000',
+  accent: '#58a6ff',        // 主色（科技蓝）
+  accentStrong: '#1f6feb',
+  accentHover: '#388bfd',
+  accentSoft: '#79c0ff',
+  accentText: '#8fb4ff',
+  accentEdge: '#5b7fa6',    // 拓扑边
+  accentEdgeHl: '#79b8ff',  // 拓扑边高亮
   success: '#3fb950',
+  successStrong: '#2ea043',
+  successDeep: '#238636',
+  successSoft: '#7ee787',
   warn: '#d29922',
+  warnSoft: '#f0c674',
+  warnText: '#ffa94d',
+  orange: '#ff9f1c',
+  orangeDeep: '#e36209',
   danger: '#f85149',
+  dangerSoft: '#ff7b72',
+  dangerStrong: '#da3633',
+  dangerDeep: '#b42318',
+  dangerText: '#ffdcd7',
   violet: '#bc8cff',
+  violetStrong: '#8b5cf6',
+  violetDeep: '#6e40c9',
+  violetSoft: '#9b7bff',
+  cyan: '#39c5cf',
+  cyanBright: '#00e5ff',
+  cyanText: '#8be9fd',
+  cyanDeep: '#0b7285',
+  teal: '#2fbf9b',
+  tealBright: '#00e5b0',
+  pink: '#f778ba',
+  yellow: '#ffd166',
+  auroraViolet: '#7d2cff',
+  auroraCyan: '#00d4ff',
+  scenePlaceholder: '#5588aa',
+  /* 语义 tone 底（chip/横幅/HMI 共用） */
+  toneOkBg: '#0d3320',
+  toneInfoBg: '#0c2d6b',
+  toneWarnBg: '#4d2a0a',
+  toneBadBg: '#5a1616',
+  toneCritBg: '#7a1a1a',
+  toneDemoBg: '#2a1a4d',
+  toneDemoBg2: '#3a2566',
+  toneStaleBg: '#332a16',
+  toneDisconnectedBg: '#2d2126',
+  /* 新鲜度降级文字/边框（F0-C3 五态呈现，色值保持不变只收敛出处） */
+  staleText: '#d8b26a',
+  staleBorder: '#8a6d2f',
+  staleValue: '#d8c9a3',
+  disconnectedText: '#c98a8a',
+  disconnectedBorder: '#7a3a3a',
+  disconnectedValue: '#b8a3a3',
+  unknownText: '#9aa4ae',
+  demoValue: '#d8c9f5',
+  /* pill 渐变端点（五态） */
+  pillLiveBg2: '#1a4d30',
+  pillLiveBorder: '#1a5c38',
+  pillDeadBg: '#330d0d',
+  pillDeadBg2: '#4d1a1a',
+  pillDeadBorder: '#5c1a1a',
+  pillWarnBg: '#33220d',
+  pillWarnBg2: '#4d351a',
+  pillWarnBorder: '#5c401a',
+  pillCritBg2: '#5c1010',
+  diagBg: '#3a1414',
+  diagText: '#f0a0a0',
+  roleSubBg: '#0d2140',
+  roleSubBorder: '#1a3a6e',
+  rolePubsubBg: '#1f1440',
+  rolePubsubBorder: '#3a1a6e',
+  opsTileBg: '#0f1726',
+  opsTileBg2: '#0c1320',
+  opsHintText: '#9ca7ba',
+  hudBg: '#08111d',
+  hudBg2: '#060b14',
+  incidentBg: '#0d1524',
+  incidentBg2: '#080d17',
+  navBg2: '#0b1220',
+  topoOverflowBorder: '#3a4356',
+  topoChipBorder: '#2b3648',
+  resizeHandle: '#3d444d',
+  bannerLiveBg: '#0d2818',
+  routeOrange: '#f0883e',
 };
 
-/* ── 字阶（数据面板必须 tabular-nums，数字不跳动）── */
+/* ── 新鲜度五态色（F0-C3 口径：live 绿 / stale 琥珀 / disconnected 红 /
+ * unknown 灰 / demo 紫；offline 与 disconnected 同红）── */
+export const STATE = {
+  live: UI.success,
+  stale: UI.warn,
+  disconnected: UI.danger,
+  unknown: UI.textDim,
+  demo: UI.violet,
+  offline: UI.danger,
+};
+
+/* ── 拓扑七层阶段色（F1-C1 布局的列色，未分组灰）── */
+export const STAGE = {
+  sim: UI.accent,
+  perception: UI.cyan,
+  fusion: UI.teal,
+  prediction: UI.violet,
+  decision: UI.warn,
+  control: UI.pink,
+  platform: UI.textDim,
+  unknown: UI.textMuted,
+};
+
+/* ── 字阶与字体栈（数据面板必须 tabular-nums，数字不跳动）── */
 export const FONT = {
   xs: '11px', sm: '12px', md: '13px', lg: '16px', xl: '20px',
+  family: "-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei','Helvetica Neue',Helvetica,Arial,sans-serif",
+  familyMono: "'JetBrains Mono',ui-monospace,monospace",
   numeric: 'font-variant-numeric: tabular-nums',
 };
 
 /* ── 间距（4 的倍数）── */
-export const SPACE = { s1: '4px', s2: '8px', s3: '12px', s4: '16px', s5: '20px' };
+export const SPACE = { s1: '4px', s2: '8px', s3: '12px', s4: '16px', s5: '20px', s6: '24px' };
 
 /* ── 圆角 ── */
-export const RADIUS = { sm: '6px', md: '10px' };
+export const RADIUS = { sm: '6px', md: '10px', lg: '12px', pill: '999px' };
 
 /* ── 阴影分级 ── */
 export const SHADOW = {
   card: '0 2px 8px rgba(0,0,0,.4)',
   popover: '0 18px 48px rgba(0,0,0,.55)',
 };
+
+/* ── 壳层布局尺寸（F0-C1/F0-C2：侧栏展开/窄栏/抽屉与主区留白）── */
+export const LAYOUT = {
+  sidebarWidth: '288px',
+  sidebarRailWidth: '64px',
+  sidebarDrawerWidth: 'min(320px,88vw)',
+  mainPadding: '18px 20px',
+  mainPaddingSmall: '12px',
+  navHeight: '52px',
+};
+
+/* ── 响应式断点（px 数值；CSS 媒体查询不能读 var()，由契约测试
+ * 校验 style.css/hmi.css 里的媒体查询数值与本表一致，防漂移）── */
+export const BREAKPOINTS = {
+  drawer: 1100,   // ≤1100 侧栏抽屉化（900×700 小窗主区全宽，D7）
+  compact: 900,   // ≤900 行/图表纵排、拓扑定高
+  hudCompact: 860,
+  hmiSingle: 640,
+  phone: 500,
+  shortViewport: 860,
+};
+
+/* ── CSS 变量生成（唯一生成路径，generate-tokens-css.mjs 落盘）── */
+function _kebab(key) {
+  return key.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+}
+export function cssVariables() {
+  const lines = [
+    '/* GENERATED from js/vis/theme/tokens.js — DO NOT EDIT.',
+    ' * Regenerate: node tools/flowboard/js/vis/theme/generate-tokens-css.mjs */',
+    ':root{',
+  ];
+  const emit = (prefix, obj, skip) => {
+    for (const [k, v] of Object.entries(obj)) {
+      if (skip && skip.includes(k)) continue;
+      lines.push(`  --${prefix}${_kebab(k)}:${v};`);
+    }
+  };
+  emit('', UI);
+  emit('state-', STATE);
+  emit('stage-', STAGE);
+  emit('font-', FONT, ['numeric']);
+  for (const [k, v] of Object.entries(SPACE)) lines.push(`  --space-${k.slice(1)}:${v};`);
+  emit('radius-', RADIUS);
+  emit('shadow-', SHADOW);
+  emit('', LAYOUT);
+  for (const [k, v] of Object.entries(BREAKPOINTS)) lines.push(`  --bp-${_kebab(k)}:${v}px;`);
+  lines.push('}');
+  return lines.join('\n') + '\n';
+}

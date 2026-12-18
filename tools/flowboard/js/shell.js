@@ -1,0 +1,71 @@
+/** shell.js — F0-C1 侧栏 + F0-C2 全局壳的纯逻辑（无 DOM 依赖，可 node 单测）
+ *
+ * 侧栏三态：
+ *  - expanded：宽屏展开（LAYOUT.sidebarWidth），完整导航/路线/过滤/状态；
+ *  - rail：宽屏用户折叠后的窄栏，只留品牌标记，主区让出宽度；
+ *  - drawer：≤BREAKPOINTS.drawer（含 900×700 小窗）离屏抽屉，
+ *    默认关闭、主区全宽（D7：不再顶部堆叠挤压主内容），
+ *    由顶栏菜单钮打开、遮罩/Esc 关闭。
+ * 状态指示只消费 F0-C3 新鲜度五态，不在这里编造徽标。 */
+
+import { BREAKPOINTS } from './vis/theme/tokens.js';
+
+export const WORKSPACES = [
+  { id: 'observe', label: '观察' },
+  { id: 'analyze', label: '分析' },
+  { id: 'operate', label: '运维' },
+  { id: 'perf', label: '性能分析' },
+];
+
+export function isWorkspace(id) {
+  return WORKSPACES.some((w) => w.id === id);
+}
+
+/** 视口宽 + 用户折叠偏好 → 侧栏模式。抽屉断点优先于折叠偏好：
+ * 小窗永远抽屉化，回到宽屏才恢复 expanded/rail 偏好。 */
+export function sidebarModeForWidth(width, collapsedPref) {
+  if (!Number.isFinite(width) || width <= BREAKPOINTS.drawer) return 'drawer';
+  return collapsedPref ? 'rail' : 'expanded';
+}
+
+/** 侧栏开关状态机：state={collapsed, drawerOpen}，action='toggle'|'close-drawer'。
+ * 抽屉态 toggle 只翻 drawerOpen 不动宽屏偏好；宽屏 toggle 只翻 collapsed。 */
+export function nextSidebarState(state, action, width) {
+  const s = { collapsed: !!(state && state.collapsed), drawerOpen: !!(state && state.drawerOpen) };
+  const mode = sidebarModeForWidth(width, s.collapsed);
+  if (action === 'close-drawer') {
+    s.drawerOpen = false;
+  } else if (action === 'toggle') {
+    if (mode === 'drawer') s.drawerOpen = !s.drawerOpen;
+    else s.collapsed = !s.collapsed;
+  }
+  return { ...s, mode: sidebarModeForWidth(width, s.collapsed) };
+}
+
+/** 工作区 tab 键盘导航（roving tabindex 配套）：左右/Home/End，
+ * 返回目标 workspace id；非导航键或当前 id 非法返回 null。 */
+export function workspaceKeyTarget(currentId, key) {
+  const idx = WORKSPACES.findIndex((w) => w.id === currentId);
+  if (idx < 0) return null;
+  if (key === 'ArrowRight') return WORKSPACES[(idx + 1) % WORKSPACES.length].id;
+  if (key === 'ArrowLeft') return WORKSPACES[(idx - 1 + WORKSPACES.length) % WORKSPACES.length].id;
+  if (key === 'Home') return WORKSPACES[0].id;
+  if (key === 'End') return WORKSPACES[WORKSPACES.length - 1].id;
+  return null;
+}
+
+/** 新鲜度五态 → pill 样式后缀（与 app.js setConnStatus 同口径单处定义）。
+ * 未知输入按 unknown 处理：证据不足不报绿。 */
+export function freshnessPillClass(state) {
+  switch (state) {
+    case 'live': return 'live';
+    case 'stale': return 'warn';
+    case 'disconnected': return 'disconnected';
+    case 'demo': return 'demo';
+    default: return 'unknown';
+  }
+}
+
+/** StatsView FPS 浮层（D3）：默认收起，不常驻遮挡；
+ * 用户用顶栏 FPS 钮或 P 键显式打开后才显示（各工作区一致）。 */
+export const STATS_DEFAULT_VISIBLE = false;
