@@ -177,8 +177,13 @@ McapReader* mcap_reader_open(const char* path);
  * name，说谎索引交付前拒绝）。索引缺席不等于说谎：无
  * ChunkIndex/MessageIndex 的文件照常接受，覆盖对账只在出现
  * 过 ChunkIndex 时成立（出现即须每 chunk 一条）。索引登记
- * 内存有硬帽（chunk/msg 登记各 16MiB 预算，超帽显式拒绝），
- * crafted 多小 chunk 文件不能把输入放大成无界 RSS。
+ * 内存有硬帽（chunk 数组+MI 位置合计、msg 数组各 16MiB，
+ * 按实际分配容量计，超帽显式拒绝；单 chunk 消息数超约
+ * 69 万即触 msg 帽，为明说兼容天花板），crafted 多小
+ * chunk 文件不能把输入放大成无界 RSS。SummaryOffset 每
+ * group_opcode 至多一条（重复即拒）、组扫描累计记录数
+ * 有硬帽、组区间须落在 footer 声明的 summary 区内且不
+ * 重叠，crafted 多 SO 文件不能把校验放大成二次方 CPU。
  * 任一不符返回 NULL 且不交付任何消息——CRC 清零降级、payload
  * 翻字节、summary 说谎都在交付前挡住；源文件 open 后被改写
  * 也不影响交付（快照绑定）。私有/旧形态一律拒绝。代价：多

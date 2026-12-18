@@ -458,14 +458,21 @@ static int account_message(McapReader* r, uint16_t ch_id, uint64_t log_ns) {
  * 对账。说谎索引（offset 指向别处、条目垃圾、尺寸对不上）在
  * 流式模式显式 -1、strict 预验在交付前拒绝，不让按索引寻址的
  * 外部消费方被误导。seek_start/预验起止清零本趟登记。 */
-/* 索引登记内存硬帽（R10）：ChunkInfo 紧凑化（MI 位置按需堆
- * 分配、compression 只存枚举——能登记的 chunk 只有 ""/zstd，
- * 其余在 load_chunk 已点名拒绝），且 chunk/msg 登记各有字节
- * 预算，超帽显式 -1 点名，不静默吃内存。空 chunk 记录约 49B，
- * 预算内登记与输入同量级；crafted 200k 空 chunk（9.8MB）旧
- * 形态 RSS 147MB，新形态在帽内拒绝。 */
+/* 索引登记内存硬帽（R10，R11 账面=实际分配）：ChunkInfo
+ * 紧凑化（MI 位置按需堆分配、compression 只存枚举——能登记的
+ * chunk 只有 ""/zstd，其余在 load_chunk 已点名拒绝），chunk
+ * 数组+MI 数组合计、msg 数组各有 16MiB 预算，预算按实际分配
+ * 容量（cap*sizeof，含翻倍预留与 MI 数组）计、增长钳到预算
+ * 内，不再账面条数与分配差一倍。超帽显式 -1 点名，不静默吃
+ * 内存。兼容天花板明说：msg 预算是单 chunk 上限，单 chunk
+ * 消息数超 16MiB/sizeof(MsgIndexExpect)（约 69 万）显式拒绝。
+ * SummaryOffset 扫描同理有工作量预算（R11）：group_opcode
+ * 每种至多一条（规范口径，重复即拒——N 条 SO 全指向同一组
+ * 的二次方扫描在第二条就断），且本趟累计扫描组内记录数有
+ * 硬帽，嵌套后缀/多组叠加也凑不出无界 CPU。 */
 #define MCAP_INDEX_CHUNK_BUDGET (16u * 1024u * 1024u)
 #define MCAP_INDEX_MSG_BUDGET   (16u * 1024u * 1024u)
+#define MCAP_SUMMARY_SCAN_BUDGET_RECORDS 2000000u
 
 typedef struct {
     uint16_t channel_id;
@@ -492,13 +499,23 @@ typedef struct {
 } MsgIndexExpect;
 
 typedef struct {
+    uint8_t group_op;
+    uint64_t start, length;   /* 组区间（length=0 为空组） */
+    uint64_t rec_pos;         /* SummaryOffset 记录自身偏移 */
+} SummaryGroup;
+
+typedef struct {
     ChunkInfo* chunks;
     size_t chunk_n, chunk_cap;
+    size_t mi_alloc_bytes;    /* 全部 chunk 的 MI 数组分配字节 */
     MsgIndexExpect* msgs;     /* 最近一个 chunk 的消息登记 */
     size_t msg_n, msg_cap;
     uint64_t cur_base;        /* 当前 chunk_buf 中 records 起点偏移 */
     int msg_index_open;       /* chunk 刚耗尽，MessageIndex 可跟随 */
     uint64_t chunk_index_records; /* 本趟已对账 ChunkIndex 条数 */
+    SummaryGroup so_groups[6]; /* 每 group_opcode 至多一条 */
+    int so_n;
+    uint64_t so_scan_records; /* 本趟 SO 组扫描累计记录数 */
 } IndexState;
 
 static IndexState* index_state(McapReader* r) {
@@ -516,10 +533,13 @@ static void index_reset(McapReader* r) {
         s->chunks[i].mi_n = s->chunks[i].mi_cap = 0;
     }
     s->chunk_n = 0;
+    s->mi_alloc_bytes = 0;
     s->msg_n = 0;
     s->cur_base = 0;
     s->msg_index_open = 0;
     s->chunk_index_records = 0;
+    s->so_n = 0;
+    s->so_scan_records = 0;
 }
 
 static void index_free(McapReader* r) {
@@ -535,13 +555,18 @@ static void index_free(McapReader* r) {
 static int index_append_chunk(McapReader* r, const ChunkInfo* info) {
     IndexState* s = index_state(r);
     if (!s) return set_error(r, "chunk index state allocation failed");
-    if ((s->chunk_n + 1) * sizeof(ChunkInfo) > MCAP_INDEX_CHUNK_BUDGET)
-        return set_error(r, "chunk index registration budget exceeded "
-                            "(%zu chunks); refusing unbounded index "
-                            "memory for crafted many-small-chunk file",
-                         s->chunk_n);
     if (s->chunk_n == s->chunk_cap) {
+        /* 增长钳到预算内：chunk 数组 cap + MI 数组实际分配
+         * 合计不超预算（账面=分配，不差翻倍预留那一倍） */
+        size_t afford = (MCAP_INDEX_CHUNK_BUDGET -
+                         s->mi_alloc_bytes) / sizeof(ChunkInfo);
         size_t cap = s->chunk_cap ? s->chunk_cap * 2 : 16;
+        if (cap > afford) cap = afford;
+        if (cap <= s->chunk_n)
+            return set_error(r, "chunk index registration budget "
+                                "exceeded (%zu chunks); refusing "
+                                "unbounded index memory for crafted "
+                                "many-small-chunk file", s->chunk_n);
         ChunkInfo* grown = realloc(s->chunks, cap * sizeof(*grown));
         if (!grown)
             return set_error(r, "chunk index state allocation failed");
@@ -558,12 +583,15 @@ static int index_append_msg(McapReader* r, uint16_t channel_id,
                             uint64_t log_ns, uint64_t offset) {
     IndexState* s = index_state(r);
     if (!s) return set_error(r, "chunk index state allocation failed");
-    if ((s->msg_n + 1) * sizeof(MsgIndexExpect) > MCAP_INDEX_MSG_BUDGET)
-        return set_error(r, "message index registration budget "
-                            "exceeded (%zu messages in one chunk)",
-                         s->msg_n);
     if (s->msg_n == s->msg_cap) {
+        size_t afford = MCAP_INDEX_MSG_BUDGET /
+                        sizeof(MsgIndexExpect);
         size_t cap = s->msg_cap ? s->msg_cap * 2 : 64;
+        if (cap > afford) cap = afford;
+        if (cap <= s->msg_n)
+            return set_error(r, "message index registration budget "
+                                "exceeded (%zu messages in one "
+                                "chunk)", s->msg_n);
         MsgIndexExpect* grown = realloc(s->msgs, cap * sizeof(*grown));
         if (!grown)
             return set_error(r, "chunk index state allocation failed");
@@ -621,11 +649,17 @@ static int validate_message_index(McapReader* r, const uint8_t* data,
         return set_error(r, "too many message index records");
     if (chunk->mi_n == chunk->mi_cap) {
         int cap = chunk->mi_cap ? chunk->mi_cap * 2 : 4;
+        size_t delta = (size_t)(cap - chunk->mi_cap) * sizeof(MiPos);
+        if (s->chunk_cap * sizeof(ChunkInfo) + s->mi_alloc_bytes +
+                delta > MCAP_INDEX_CHUNK_BUDGET)
+            return set_error(r, "chunk index registration budget "
+                                "exceeded (message index positions)");
         MiPos* grown = realloc(chunk->mi, (size_t)cap * sizeof(*grown));
         if (!grown)
             return set_error(r, "chunk index state allocation failed");
         chunk->mi = grown;
         chunk->mi_cap = cap;
+        s->mi_alloc_bytes += delta;
     }
     chunk->mi[chunk->mi_n].channel_id = channel_id;
     chunk->mi[chunk->mi_n].offset = rec_pos;
@@ -724,7 +758,7 @@ static int validate_chunk_index(McapReader* r, const uint8_t* data,
  * Header 的假目标旧形态照常交付。索引面说谎不静默跳过。 */
 static int validate_summary_index_record(McapReader* r, uint8_t op,
                                          const uint8_t* data,
-                                         uint32_t len) {
+                                         uint32_t len, uint64_t rec_pos) {
     int64_t saved = record_ftell64(r->fp);
     if (saved < 0) return set_error(r, "summary index seek failed");
     int rc = -1;
@@ -741,19 +775,40 @@ static int validate_summary_index_record(McapReader* r, uint8_t op,
             group_op != MCAP_OP_METADATA_INDEX)
             return set_error(r, "summary offset group opcode %u is "
                                 "not a summary opcode", group_op);
-        if (length == 0)
-            return start <= r->file_size ? 0
-                : set_error(r, "summary offset empty group out of bounds");
+        IndexState* s = index_state(r);
+        if (!s) return set_error(r, "chunk index state allocation failed");
+        /* 每 group_opcode 至多一条 SummaryOffset（规范：每组
+         * 一条）：重复即拒。N 条 SO 全指向同一大组逐条重扫的
+         * 二次方 CPU 放大在第二条就断，不靠缓存（后缀嵌套组
+         * 同 opcode 同样被重复口径挡住）。 */
+        for (int i = 0; i < s->so_n; i++)
+            if (s->so_groups[i].group_op == group_op)
+                return set_error(r, "duplicate summary offset for "
+                                    "group opcode %u", group_op);
+        if (s->so_n >= 6)
+            return set_error(r, "too many summary offset records");
+        if (length == 0) {
+            /* 空组先登记，Footer 处与 summary 区间对账（空组
+             * start 须落在 summary 区间内，不指向 data 区） */
+            if (start > r->file_size)
+                return set_error(r, "summary offset empty group "
+                                    "out of bounds");
+            s->so_groups[s->so_n++] = (SummaryGroup){
+                group_op, start, length, rec_pos};
+            return 0;
+        }
         if (start >= r->file_size || length > r->file_size - start)
             return set_error(r, "summary offset group out of bounds");
-        /* 逐条走组内记录头：每条 opcode 须等于 group_op、记录
-         * 总长不越组尾、组长被精确消费（不多不少） */
+        /* 逐条走组内记录头（顺序读、不逐条绝对 seek）：每条
+         * opcode 须等于 group_op、记录总长不越组尾、组长被
+         * 精确消费；累计扫描记录数有硬帽，超帽点名 budget。 */
         uint64_t pos = start, group_end = start + length;
         rc = 0;
-        while (pos < group_end) {
+        if (record_fseek64(r->fp, (int64_t)pos, SEEK_SET) != 0)
+            rc = set_error(r, "summary offset group seek failed");
+        while (rc == 0 && pos < group_end) {
             uint8_t hdr[9];
             if (group_end - pos < 9 ||
-                record_fseek64(r->fp, (int64_t)pos, SEEK_SET) != 0 ||
                 fread(hdr, 1, 9, r->fp) != 9 || hdr[0] != group_op ||
                 r64(hdr + 1) > group_end - pos - 9) {
                 rc = set_error(r, "summary offset group length "
@@ -764,10 +819,27 @@ static int validate_summary_index_record(McapReader* r, uint8_t op,
                                (unsigned long long)length);
                 break;
             }
-            pos += 9 + r64(hdr + 1);
+            if (++s->so_scan_records >
+                MCAP_SUMMARY_SCAN_BUDGET_RECORDS) {
+                rc = set_error(r, "summary offset scan budget "
+                                  "exceeded (%llu records); "
+                                  "refusing unbounded index scan",
+                               (unsigned long long)
+                                   s->so_scan_records);
+                break;
+            }
+            uint64_t payload = r64(hdr + 1);
+            pos += 9 + payload;
+            if (payload > 0 && pos < group_end &&
+                record_fseek64(r->fp, (int64_t)payload,
+                               SEEK_CUR) != 0)
+                rc = set_error(r, "summary offset group seek failed");
         }
         if (rc == 0 && pos != group_end)
             rc = set_error(r, "summary offset group length mismatch");
+        if (rc == 0)
+            s->so_groups[s->so_n++] = (SummaryGroup){
+                group_op, start, length, rec_pos};
     } else {
         /* MetadataIndex / AttachmentIndex */
         if (len < 16)
@@ -833,6 +905,45 @@ static int reconcile_chunk_indexes(McapReader* r) {
     return 0;
 }
 
+/* Footer 处 SummaryOffset 对账：SO 出现即须 footer 的
+ * summary/summary_offset 区间自洽——SO 记录落在 summary_offset
+ * 区、每组（含空组）落在 summary 区内、组间不重叠。组指向
+ * data 区/与 SO 区交叠/空组 start 乱指都在此拒绝（组长精确
+ * 消费在 validate 时已验，这里验区间归属）。组不要求覆盖
+ * 整个 summary（索引缺席≠说谎）。 */
+static int reconcile_summary_offsets(McapReader* r,
+                                     uint64_t summary_start,
+                                     uint64_t summary_offset_start,
+                                     uint64_t footer_pos) {
+    IndexState* s = (IndexState*)r->index_state;
+    if (!s || s->so_n == 0) return 0;
+    if (summary_start == 0 || summary_offset_start == 0 ||
+        summary_offset_start < summary_start)
+        return set_error(r, "summary offset records present but "
+                            "footer summary offsets absent/invalid");
+    for (int i = 0; i < s->so_n; i++) {
+        SummaryGroup* g = &s->so_groups[i];
+        if (g->rec_pos < summary_offset_start ||
+            g->rec_pos >= footer_pos)
+            return set_error(r, "summary offset record outside "
+                                "summary offset section");
+        if (g->start < summary_start ||
+            g->start > summary_offset_start ||
+            g->length > summary_offset_start - g->start)
+            return set_error(r, "summary offset group outside "
+                                "summary section (group_opcode %u)",
+                             g->group_op);
+        for (int j = 0; j < i; j++) {
+            SummaryGroup* o = &s->so_groups[j];
+            if (g->length && o->length &&
+                g->start < o->start + o->length &&
+                o->start < g->start + g->length)
+                return set_error(r, "summary offset groups overlap");
+        }
+    }
+    return 0;
+}
+
 /* 读入一条索引面记录 payload 并校验（标准分帧）。文件位置在
  * payload 起点。0 成功 -1 拒绝（last_error 点名）。 */
 static int handle_index_record(McapReader* r, uint8_t op, uint64_t len64,
@@ -851,7 +962,8 @@ static int handle_index_record(McapReader* r, uint8_t op, uint64_t len64,
     else if (op == MCAP_OP_CHUNK_INDEX)
         rc = validate_chunk_index(r, buf, (uint32_t)len64);
     else
-        rc = validate_summary_index_record(r, op, buf, (uint32_t)len64);
+        rc = validate_summary_index_record(r, op, buf,
+                                           (uint32_t)len64, rec_pos);
     free(buf);
     return rc;
 }
@@ -1324,6 +1436,10 @@ static int mcap_preverify(McapReader* r) {
                                 summary_crc, tail_pos) != 0)
                 return -1;
             r->summary_crc_verified = 1;
+            if (reconcile_summary_offsets(r, summary_start,
+                                          summary_offset_start,
+                                          (uint64_t)rec_pos) != 0)
+                return -1;
             if (reconcile_chunk_indexes(r) != 0) return -1;
             if (reconcile_statistics(r, r->delivered_total,
                                      r->delivered_by_channel,
@@ -1534,6 +1650,11 @@ static int mcap_reader_next_impl(McapReader* r, McapMessage* msg) {
                     return -1;
                 r->summary_crc_verified = 1;
             }
+            if (r->framing == MCAP_FRAMING_STD &&
+                reconcile_summary_offsets(r, summary_start,
+                                          summary_offset_start,
+                                          (uint64_t)rec_pos) != 0)
+                return -1;
             if (r->framing == MCAP_FRAMING_STD &&
                 reconcile_chunk_indexes(r) != 0)
                 return -1;

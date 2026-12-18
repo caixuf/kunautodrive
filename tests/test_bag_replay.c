@@ -2102,6 +2102,8 @@ static void r7_record(R7Buf* b, uint8_t op, const R7Buf* payload) {
  * / 5 SummaryOffset 组长过短(5) / 6 组长过长吞下一组
  * / 7 MetadataIndex 假目标(Header) / 8 AttachmentIndex 假目标
  * / 9 MetadataIndex 真目标 / 10 MetadataIndex name 说谎
+ * / 11 SummaryOffset 重复 group_opcode（二次方扫描形态）
+ * / 12 SummaryOffset 空组 start 指向 data 区
  * （双 CRC 均按 crafted 内容重算，索引对账须独立挡住）。 */
 static int r7_build_chunk_file(const char* path, const char* compression,
                                uint32_t crc_xor, uint32_t stats_chunks,
@@ -2267,12 +2269,14 @@ static int r7_build_chunk_file(const char* path, const char* compression,
      * index_mode=4: group_op 说谎。 */
     uint8_t group_op = index_mode == 4 ? 8 : 11;
     r7_put(&soff, &group_op, 1);
-    r7_u64(&soff, stats_offset);
+    r7_u64(&soff, index_mode == 12 ? 8 : stats_offset);
     uint64_t group_len = summary_offset_start - stats_offset;
     if (index_mode == 5) group_len = 5;        /* 截断宣称 */
     if (index_mode == 6) group_len += 9 + 17;  /* 吞进 SummaryOffset 记录 */
+    if (index_mode == 12) group_len = 0;       /* 空组指 data 区 */
     r7_u64(&soff, group_len);
     r7_record(&f, 14, &soff);
+    if (index_mode == 11) r7_record(&f, 14, &soff);  /* 重复 SO */
     size_t footer_pos = f.len;
     R7Buf footer = {{0}, 0};
     r7_u64(&footer, summary_start);
@@ -2484,8 +2488,10 @@ static void test_r7_mcap_chunk_boundary(void) {
     if (reader) mcap_reader_close(reader);
     /* ChunkIndex offset/尺寸说谎、SummaryOffset 说谎同口径；
      * R10: 组长过短/过长、Metadata/AttachmentIndex 假目标与
-     * name 说谎同口径（旧形态只验区间+首字节时照常过 strict） */
-    for (int im = 2; im <= 10; im++) {
+     * name 说谎同口径（旧形态只验区间+首字节时照常过 strict）；
+     * R11: 重复 SummaryOffset（N 条同组重扫二次方形态在第二条
+     * 断）与空组 start 指 data 区（Footer 区间对账）同口径 */
+    for (int im = 2; im <= 12; im++) {
         if (im == 9) continue;
         ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0, im) == 0,
                "build index lie %d", im);

@@ -18,7 +18,10 @@ SAMPLE_SCHEMA_V3 = "flowengine.e2e_sample.v3"
 # build_v3_features 把置位字段归一到未知哨兵（与缺键默认同值），
 # 数据集构建（make_torch_dataset）统计并可按位过滤。
 # 缺 defaulted_fields 的旧样本 = 未知（无法证明观测/默认），
-# 不冒充全观测：defaulted_mask_of 返回 None，计数单列。
+# 不冒充全观测：defaulted_mask_of 返回 None，计数单列；特征层
+# 对 None 同样按全未知归一哨兵（不直用烘焙 features_v3）。
+# schema_version 必须恰为 1：未来版本同位异义、缺版本带掩码、
+# inf/nan/未知位掩码一律 None（未知），不抛异常崩数据集构建。
 SCENE_CONTEXT_SCHEMA_V1 = 1
 DF_TL = 1            # tl_state/tl_distance
 DF_LANE_WIDTH = 2
@@ -50,10 +53,16 @@ def defaulted_mask_of(sample: object) -> int | None:
     ctx = sample.get("scene_context")
     if not isinstance(ctx, dict) or "defaulted_fields" not in ctx:
         return None
+    ver = ctx.get("schema_version")
+    if isinstance(ver, bool) or not isinstance(ver, (int, float)) \
+            or not math.isfinite(ver) \
+            or ver != SCENE_CONTEXT_SCHEMA_V1:
+        return None
     v = ctx["defaulted_fields"]
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    if v != int(v) or v < 0 or int(v) & ~DF_ALL:
+    if not math.isfinite(v) or v != int(v) or v < 0 \
+            or int(v) & ~DF_ALL:
         return None
     return int(v)
 
@@ -234,7 +243,15 @@ def build_v3_features(
     # ── 场景上下文（7 维，索引 16-22）──
     # defaulted_fields 置位 = 未知：归一到哨兵，不信任样本里
     # 烘焙的默认值数值（recorder 默认若漂移也不污染训练）
-    mask = defaulted_mask_of({"scene_context": ctx}) or 0
+    # ctx 自称带契约（schema_version/defaulted_fields 任一在场）
+    # 却验不过 = 未知，全字段哨兵；两者皆无 = 调用方现场构造的
+    # 已知上下文（synth/live state），按观测值用。
+    if "schema_version" in ctx or "defaulted_fields" in ctx:
+        mask = defaulted_mask_of({"scene_context": ctx})
+        if mask is None:
+            mask = DF_ALL
+    else:
+        mask = 0
     vals = {k: _float(ctx.get(k, d)) for k, d in _SCENE_UNKNOWN.items()}
     for bit, fields in _DF_FIELDS.items():
         if mask & bit:
@@ -361,18 +378,60 @@ def features_from_sample(sample: dict, feature_names: list[str] | None = None) -
 
     if names == FEATURE_NAMES_V3:
         features_v3 = sample.get("features_v3")
-        # 有 defaulted 置位时不直用烘焙 features_v3（内含默认值），
-        # 走 build_v3_features 归一未知哨兵
+        # 只有掩码确证为 0（全观测）才直用烘焙 features_v3；
+        # 置位/未知（None：旧样本、畸形掩码、版本不符）一律走
+        # build_v3_features 归一哨兵，未知不冒充全观测。
+        mask = defaulted_mask_of(sample)
         if (isinstance(features_v3, list)
                 and len(features_v3) == len(FEATURE_NAMES_V3)
-                and not defaulted_mask_of(sample)):
-            return [float(value) for value in features_v3]
+                and mask == 0):
+            vals = [float(value) for value in features_v3]
+            if not all(math.isfinite(v) for v in vals):
+                raise ValueError("sample features_v3 not finite")
+            return vals
+        ctx = sample.get("scene_context", {})
+        if (isinstance(features_v3, list)
+                and len(features_v3) == len(FEATURE_NAMES_V3)):
+            # 基础 16 维与场景无关、烘焙值可信；场景 7 维按
+            # mask/未知归一（样本缺 ego/obstacles 时不丢基础维）
+            try:
+                base = [float(v) for v in features_v3[:16]]
+            except (TypeError, ValueError):
+                base = None
+            if base is not None and all(
+                    math.isfinite(v) for v in base):
+                eff = mask if mask is not None else DF_ALL
+                scene = []
+                vals = {k: _float(ctx.get(k, d)) if isinstance(
+                    ctx, dict) else d
+                    for k, d in _SCENE_UNKNOWN.items()}
+                for bit, fields in _DF_FIELDS.items():
+                    if eff & bit:
+                        for f in fields:
+                            vals[f] = _SCENE_UNKNOWN[f]
+                scene = [vals["tl_state"], vals["tl_distance"],
+                         vals["curvature"], vals["speed_limit"],
+                         vals["lane_count"], vals["lane_width"],
+                         vals["ego_lane_offset"]]
+                sent = [_SCENE_UNKNOWN[k] for k in (
+                    "tl_state", "tl_distance", "curvature",
+                    "speed_limit", "lane_count", "lane_width",
+                    "ego_lane_offset")]
+                scene = [v if math.isfinite(v) else sent[i]
+                         for i, v in enumerate(scene)]
+                return base + scene
+        if mask is None:
+            # 旧样本 ctx 无契约键时 build 层会按现场构造信任，
+            # 样本层须显式标全未知再进 build。
+            ctx = dict(ctx) if isinstance(ctx, dict) else {}
+            ctx["schema_version"] = SCENE_CONTEXT_SCHEMA_V1
+            ctx["defaulted_fields"] = DF_ALL
         return build_v3_features(
             ego=sample.get("ego", {}),
             obstacles=sample.get("obstacles", []),
             control=sample.get("control", {}),
             lidar_stats=sample.get("lidar_stats", {}),
-            scene_context=sample.get("scene_context", {}),
+            scene_context=ctx,
             fallback_features=sample.get("features"),
         )
 

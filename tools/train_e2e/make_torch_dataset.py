@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from feature_schema import (  # noqa: E402
     FEATURE_NAMES_V3, LABEL_NAMES, defaulted_mask_of,
+    features_from_sample,
 )
 
 
@@ -38,7 +40,9 @@ def main() -> int:
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    feature_names = FEATURE_NAMES_V3 if args.features == "v3" else None
+    from feature_schema import FEATURE_NAMES_V2
+    feature_names = (FEATURE_NAMES_V3 if args.features == "v3"
+                     else FEATURE_NAMES_V2)
     n_feat = len(feature_names)
     n = 0
     n_defaulted = 0
@@ -50,13 +54,34 @@ def main() -> int:
             line = line.strip()
             if not line:
                 continue
-            obj = json.loads(line)
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            y = obj.get("label")
+            if isinstance(y, bool) or not isinstance(y, (int, float)) \
+                    or not math.isfinite(y):
+                continue
             if args.features == "v3":
-                x = obj.get("features_v3")
+                # 不直用烘焙 features_v3：defaulted 置位/未知样本
+                # 经 features_from_sample 归一未知哨兵，默认值不
+                # 当观测学（--drop-defaulted 仍可整条丢弃）。
+                try:
+                    x = features_from_sample(obj, FEATURE_NAMES_V3)
+                except (TypeError, ValueError):
+                    continue
             else:
                 x = obj.get("features_v2") or obj.get("features")
-            y = obj.get("label")
-            if not isinstance(x, list) or len(x) != n_feat or y is None:
+                if not isinstance(x, list) or len(x) != n_feat:
+                    continue
+                try:
+                    x = [float(v) for v in x]
+                except (TypeError, ValueError):
+                    continue
+            if len(x) != n_feat or not all(
+                    math.isfinite(v) for v in x):
                 continue
             mask = defaulted_mask_of(obj)
             if mask is None:
