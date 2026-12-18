@@ -39,6 +39,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <string.h>
 #include <math.h>
 #include <ctype.h>
 
@@ -418,6 +423,62 @@ static inline int tiny_mlp_save(const TinyMLP* m, const char* path) {
     if (ferror(f)) { fclose(f); return -1; }
     if (fclose(f) != 0) return -1;
     return 0;
+}
+
+/**
+ * 原子保存（⑯ R6 learner save_path 面）：同目录 mkstemp 临时文件
+ * → tiny_mlp_save → fsync → rename → fsync 目录。直写 save_path
+ * 跟随符号链接且原地截断，崩溃留半个模型；rename 替换符号链接
+ * 本身不跟随目标，读者永远看到完整旧版或完整新版。
+ * Windows 无 mkstemp/fsync 目录语义，退化为直写并明说（节点
+ * 插件 Windows 包尚未包含 learner，与 PEM retention 同口径）。
+ */
+static inline int tiny_mlp_save_atomic(const TinyMLP* m, const char* path) {
+    if (!m || !path || !path[0] || !m->loaded) return -1;
+    if (!tiny_mlp_weights_finite(m)) return -1;
+#if defined(_WIN32)
+    return tiny_mlp_save(m, path);
+#else
+    char dir[512];
+    const char* slash = strrchr(path, '/');
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+    } else if (slash == path) {
+        snprintf(dir, sizeof(dir), "/");
+    } else {
+        size_t len = (size_t)(slash - path);
+        if (len >= sizeof(dir)) return -1;
+        memcpy(dir, path, len);
+        dir[len] = '\0';
+    }
+    char tmp_path[576];
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s/.tiny_mlp_XXXXXX", dir) >=
+        (int)sizeof(tmp_path))
+        return -1;
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return -1;
+    close(fd);
+    if (tiny_mlp_save(m, tmp_path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    fd = open(tmp_path, O_RDONLY);
+    if (fd < 0 || fsync(fd) != 0) {
+        if (fd >= 0) close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    close(fd);
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    int dfd = open(dir, O_RDONLY);
+    if (dfd < 0) return -1;
+    int rc = fsync(dfd);
+    close(dfd);
+    return rc == 0 ? 0 : -1;
+#endif
 }
 
 /* ── SGD 权重更新 ───────────────────────────────────────────── */

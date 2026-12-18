@@ -42,7 +42,10 @@ static void copy_record(PemRuntimeRecord* record, uint16_t type, uint16_t flags,
                         bool critical, bool is_event, uint64_t sequence) {
     memset(record, 0, sizeof(*record));
     record->type = type;
-    record->flags = flags;
+    /* flags bit0 单源归一（⑯ R6）：与 pem_log_write 同口径，只认
+     * critical 参数，队列里的记录标记与落盘/fsync 不分叉。 */
+    record->flags = (uint16_t)((flags & ~PEM_FLAG_CRITICAL) |
+                               (critical ? PEM_FLAG_CRITICAL : 0u));
     record->monotonic_us = monotonic_us;
     record->realtime_us = realtime_us;
     record->sequence = sequence;

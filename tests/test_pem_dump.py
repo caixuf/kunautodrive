@@ -59,6 +59,45 @@ class TestPemDumpSalvage(unittest.TestCase):
         self.assertEqual(len(result.stdout.splitlines()), 2)
         self.assertIn("sequence gap", result.stderr)
 
+    def test_salvage_sequence_gap_is_partial_rc2(self):
+        # R6 口径: gap proves loss; strict warns rc0, salvage rc2.
+        result = self._run(record(0) + record(3), "--salvage")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(len(result.stdout.splitlines()), 2)
+        self.assertIn("sequence gap", result.stderr)
+
+    def test_empty_file_is_clean_both_modes(self):
+        # Eager segment with no records yet is not corruption.
+        self.assertEqual(self._run(b"").returncode, 0)
+        self.assertEqual(self._run(b"", "--salvage").returncode, 0)
+
+    def test_missing_file_not_salvageable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope.pem"
+            for extra in ([], ["--salvage"]):
+                result = subprocess.run(
+                    [sys.executable, str(PEM_DUMP), *extra, str(missing)],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+
+    def test_salvage_continues_next_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.pem"
+            good = Path(tmp) / "good.pem"
+            bad.write_bytes(record(0) + record(1, corrupt=True))
+            good.write_bytes(record(0) + record(1))
+            result = subprocess.run(
+                [sys.executable, str(PEM_DUMP), "--salvage", "--jsonl",
+                 str(bad), str(good)],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(len(result.stdout.splitlines()), 3)
+
+    def test_sequence_wraparound_no_gap(self):
+        result = self._run(record(0xFFFFFFFF) + record(0), "--salvage")
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("sequence gap", result.stderr)
+
     def test_clean_file_salvage_rc0(self):
         result = self._run(record(0) + record(1), "--salvage")
         self.assertEqual(result.returncode, 0)

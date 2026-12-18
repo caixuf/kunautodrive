@@ -266,6 +266,35 @@ int main(void) {
               "neg12b: regular file as .ota_store rejected");
     }
 
+    /* 13 learner 原子保存（⑯ R6）：save_path 预置符号链接指向
+     * victim，保存不得跟随链接写穿 victim；链接被完整模型文件
+     * 替换且可加载。坏目录保存明确失败。 */
+    {
+        snprintf(path, sizeof(path), "%s/models/good.txt", g_dir);
+        if (tiny_mlp_load(m, path) != 0) { printf("setup load failed\n"); return 2; }
+        char victim[PATH_MAX], shadow[PATH_MAX];
+        snprintf(victim, sizeof(victim), "%s/victim.txt", g_dir);
+        write_file("victim.txt", "do not overwrite\n");
+        snprintf(shadow, sizeof(shadow), "%s/shadow.txt", g_dir);
+        if (symlink(victim, shadow) != 0) { perror("symlink"); return 2; }
+        CHECK(tiny_mlp_save_atomic(m, shadow) == 0,
+              "positive: atomic save over symlinked shadow path");
+        CHECK(read_file("victim.txt", buf, sizeof(buf)) > 0 &&
+              strcmp(buf, "do not overwrite\n") == 0,
+              "neg13: symlink target not written through");
+        struct stat sst;
+        CHECK(lstat(shadow, &sst) == 0 && S_ISREG(sst.st_mode),
+              "positive: shadow path is now a regular file");
+        TinyMLP* m2 = calloc(1, sizeof(TinyMLP));
+        CHECK(m2 && tiny_mlp_load(m2, shadow) == 0 && m2->loaded,
+              "positive: atomically saved model loads whole");
+        free(m2);
+        char bad_shadow[PATH_MAX];
+        snprintf(bad_shadow, sizeof(bad_shadow), "%s/no_dir/shadow.txt", g_dir);
+        CHECK(tiny_mlp_save_atomic(m, bad_shadow) != 0,
+              "neg13b: atomic save to bad dir fails loudly");
+    }
+
     free(m);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

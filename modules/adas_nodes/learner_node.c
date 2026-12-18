@@ -29,6 +29,7 @@
 #include "adas_msgs_gen.h"
 #include "logger.h"
 #include "tiny_mlp.h"
+#include "learner_contract.h"
 
 #include "clock_service.h"
 #include <cjson/cJSON.h>
@@ -39,6 +40,9 @@
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
 
 #define LEARNER_FEAT_DIM     16   /* 最大特征维度 (v2) */
 #define LEARNER_BUF_DEFAULT  512  /* 样本环形缓冲默认大小 */
@@ -82,6 +86,20 @@ static struct {
     volatile int has_planning;
     volatile int has_obstacles;
     volatile int has_control;
+    /* 到达时刻（墙钟 monotonic，⑯ R6）：has_* 只证明到过，新鲜度
+     * 由 learner_contract 判；断流后陈旧锁存不再续命训练。 */
+    uint64_t fusion_rx_us;
+    uint64_t planning_rx_us;
+    uint64_t obstacles_rx_us;
+    uint64_t control_rx_us;
+    uint64_t last_sample_fusion_us;
+    uint64_t last_sample_planning_us;
+    long stale_rejected;
+    long align_rejected;
+    long duplicate_skipped;
+    long save_failures;
+    int last_save_failed;  /* 最近一次保存结果，成功即清（health 口径） */
+    uint32_t rng_state;
 
     /* 样本环形缓冲 */
     LearnerSample*  sample_buf;
@@ -106,6 +124,23 @@ static struct {
 } g;
 
 /* ── 订阅回调 ────────────────────────────────────────────────── */
+
+/* 有界拷贝再解析（⑯ R6）：消息 data 不保证 NUL 结尾，旧实现直接
+ * cJSON_Parse 裸指针越界读。超限/空消息拒绝不置 has_*。 */
+#define LEARNER_JSON_MAX 65536u
+static cJSON* learner_parse_json_bounded(const Message* msg) {
+    if (!msg || msg->data_size == 0 || msg->data_size > LEARNER_JSON_MAX)
+        return NULL;
+    const uint8_t* data = (const uint8_t*)message_bus_message_data(msg);
+    if (!data) return NULL;
+    char* copy = (char*)malloc((size_t)msg->data_size + 1);
+    if (!copy) return NULL;
+    memcpy(copy, data, msg->data_size);
+    copy[msg->data_size] = '\0';
+    cJSON* root = cJSON_Parse(copy);
+    free(copy);
+    return root;
+}
 
 static void on_fusion(const Message* msg, void* user_data) {
     (void)user_data;
@@ -135,9 +170,13 @@ static void on_planning(const Message* msg, void* user_data) {
      * 改为 Trajectory_deserialize，与 inference_node / data_recorder_node 一致。 */
     Trajectory traj;
     memset(&traj, 0, sizeof(traj));
+    /* valid 位 + point_count 界 + 标签量程全查（⑯ R6）：旧实现
+     * invalid 轨迹照样当 teacher 标签训练。 */
     if (Trajectory_deserialize(&traj, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0
-        && traj.point_count > 0 && isfinite(traj.points[0].v)) {
+        && traj.valid && traj.point_count > 0 && traj.point_count <= 64
+        && learner_label_valid((double)traj.points[0].v)) {
         g.planning_target_speed = (double)traj.points[0].v;
+        g.planning_rx_us = clock_now_monotonic_wall_us();
         g.has_planning = 1;
     }
 }
@@ -147,9 +186,15 @@ static void on_obstacles(const Message* msg, void* user_data) {
     if (!msg) return;
     ObstacleList list;
     if (ObstacleList_deserialize(&list, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0) {
+        if (list.count > 128) return;  /* 超容量声明是坏帧 */
         int n = list.count > 2 ? 2 : list.count;
         int fi = 0;
         for (int i = 0; i < n && fi < 2; i++) {
+            if (!learner_obstacle_valid(list.obstacles[i].x,
+                                        list.obstacles[i].y,
+                                        list.obstacles[i].vx,
+                                        list.obstacles[i].confidence))
+                continue;  /* 坏障碍不进特征（⑯ R6 量程门） */
             double type_f = 0.0;
             if (list.obstacles[i].type == 3)      type_f = 1.0;
             else if (list.obstacles[i].type == 4)  type_f = 2.0;
@@ -176,6 +221,7 @@ static void on_obstacles(const Message* msg, void* user_data) {
             g.front1_x = 0; g.front1_y = 0; g.front1_vx = 0;
             g.front1_type = 0; g.front1_confidence = 0;
         }
+        g.obstacles_rx_us = clock_now_monotonic_wall_us();
         g.has_obstacles = 1;
         return;
     }
@@ -186,26 +232,55 @@ static void on_control_cmd(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
     ControlCmd cmd;
-    if (ControlCmd_deserialize(&cmd, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0) {
+    if (ControlCmd_deserialize(&cmd, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0
+        && learner_control_valid(cmd.brake)) {
         g.ctrl_brake = cmd.brake;
         g.ctrl_emergency_stop = cmd.emergency_stop ? 1 : 0;
+        g.control_rx_us = clock_now_monotonic_wall_us();
         g.has_control = 1;
         return;
     }
-    cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
+    cJSON* root = learner_parse_json_bounded(msg);
     if (!root) return;  /* 解析失败不置 has_control */
+    /* JSON 形态须真带合法 brake 或 mode 才算到场（⑯ R6）：旧实现
+     * 任意 JSON 都置 has_control 并刷新锁存。 */
     cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "brake");
-    if (cJSON_IsNumber(j) && isfinite(j->valuedouble)) g.ctrl_brake = j->valuedouble;
+    int any = 0;
+    if (cJSON_IsNumber(j) && learner_control_valid(j->valuedouble)) {
+        g.ctrl_brake = j->valuedouble;
+        any = 1;
+    }
     j = cJSON_GetObjectItemCaseSensitive(root, "mode");
-    if (cJSON_IsString(j) && j->valuestring)
+    if (cJSON_IsString(j) && j->valuestring) {
         g.ctrl_emergency_stop = (strstr(j->valuestring, "AEB") || strstr(j->valuestring, "BRAKE")) ? 1 : 0;
+        any = 1;
+    }
     cJSON_Delete(root);
-    g.has_control = 1;
+    if (any) {
+        g.control_rx_us = clock_now_monotonic_wall_us();
+        g.has_control = 1;
+    }
 }
 
 /* ── 特征构建 ─────────────────────────────────────────────────── */
 
-static void build_features_v2(float feat[LEARNER_FEAT_DIM]) {
+static void build_features_v2(float feat[LEARNER_FEAT_DIM], uint64_t now_us) {
+    /* 可选源陈旧即清零（⑯ R6）：obstacles/control 断流后旧特征
+     * 不再锁存续命；清零是显式缺席语义，与无障碍帧同形。 */
+    int obstacles_fresh = g.has_obstacles &&
+        learner_fresh(now_us, g.obstacles_rx_us, LEARNER_MAX_INPUT_AGE_US);
+    int control_fresh = g.has_control &&
+        learner_fresh(now_us, g.control_rx_us, LEARNER_MAX_INPUT_AGE_US);
+    if (!obstacles_fresh) {
+        g.front0_x = g.front0_y = g.front0_vx = 0;
+        g.front0_type = g.front0_confidence = 0;
+        g.front1_x = g.front1_y = g.front1_vx = 0;
+        g.front1_type = g.front1_confidence = 0;
+    }
+    if (!control_fresh) {
+        g.ctrl_brake = 0;
+        g.ctrl_emergency_stop = 0;
+    }
     feat[0]  = (float)g.ego_v;
     feat[1]  = (float)g.ego_y;
     feat[2]  = (float)g.ego_heading;
@@ -228,10 +303,32 @@ static void build_features_v2(float feat[LEARNER_FEAT_DIM]) {
 
 static void push_sample(void) {
     if (!g.has_fusion || !g.has_planning) return;
+    uint64_t now_us = clock_now_monotonic_wall_us();
+    /* 新鲜度 + 对齐门（⑯ R6 learner 第一刀）：has_* 锁存永不失效
+     * 是旧病根——断流后同一帧陈旧特征 20 Hz 复制进缓冲训练。
+     * 必填源任一超龄整样本拒绝计数；两源到达偏差过大说明特征
+     * 与标签不是同一时刻，同样拒绝。 */
+    if (!learner_fresh(now_us, g.fusion_rx_us, LEARNER_MAX_INPUT_AGE_US) ||
+        !learner_fresh(now_us, g.planning_rx_us, LEARNER_MAX_INPUT_AGE_US)) {
+        g.stale_rejected++;
+        return;
+    }
+    if (!learner_aligned(g.fusion_rx_us, g.planning_rx_us,
+                         LEARNER_MAX_ALIGN_SKEW_US)) {
+        g.align_rejected++;
+        return;
+    }
+    /* 去重：两必填源都没新帧就不复制样本（20 Hz 采样对低频源
+     * 原先把同一帧灌满环形缓冲，mini-batch 全是同一帧）。 */
+    if (g.fusion_rx_us == g.last_sample_fusion_us &&
+        g.planning_rx_us == g.last_sample_planning_us) {
+        g.duplicate_skipped++;
+        return;
+    }
 
     LearnerSample s;
     memset(&s, 0, sizeof(s));
-    build_features_v2(s.features);
+    build_features_v2(s.features, now_us);
     s.label = (float)g.planning_target_speed;
 
     /* 毒样本门：任一特征/标签非有限整样本拒绝并计数。一条 NaN 标签经
@@ -240,25 +337,14 @@ static void push_sample(void) {
     for (int i = 0; i < LEARNER_FEAT_DIM; i++)
         if (!isfinite(s.features[i])) { g.rejected_samples++; return; }
 
-    /* 计算 instant_reward（与 data_recorder_node 一致） */
-    {
-        double speed = g.ego_v;
-        double cte = g.ego_y;
-        double steer = g.ctrl_brake;  /* 近似用 brake 当 steer indicator */
-        double r = 0.5f;
-        if (speed >= 8.0 && speed <= 15.0) r += 0.2f;
-        else if (speed < 2.0)              r -= 0.3f;
-        double acte = fabs(cte);
-        if      (acte < 0.3f) r += 0.2f;
-        else if (acte < 0.8f) r += 0.1f;
-        else if (acte > 2.0f) r -= 0.3f;
-        if (fabs(steer) < 0.05f) r += 0.1f;
-        else if (fabs(steer) > 0.15f) r -= 0.1f;
-        if (r < 0.0f) r = 0.0f;
-        if (r > 1.0f) r = 1.0f;
-        s.reward = (float)r;
-    }
+    /* 样本权重中性 1.0（⑯ R6 reward 冒充收口）：旧实现拿 ego_y
+     * 绝对坐标冒充横向误差、brake 冒充 steer 算 instant_reward
+     * 给样本加权——没有可信 reward 信号接线前不许伪造权重，
+     * 均匀权重是诚实口径。真 reward 源接线后在此恢复。 */
+    s.reward = 1.0f;
 
+    g.last_sample_fusion_us = g.fusion_rx_us;
+    g.last_sample_planning_us = g.planning_rx_us;
     pthread_mutex_lock(&g.buf_mutex);
     g.sample_buf[g.buf_head] = s;
     g.buf_head = (g.buf_head + 1) % g.buf_size;
@@ -285,33 +371,29 @@ static float do_train_step(void) {
         pthread_mutex_unlock(&g.model_mutex);
         return -1.0f;
     }
-    /* label 数组只有 1 元素：out_dim>1 时 SGD 按 out_dim 读栈越界。 */
-    if (g.model.out_dim != 1) {
+    /* label 数组只有 1 元素：out_dim>1 时 SGD 按 out_dim 读栈越界。
+     * in_dim 只认 4/16（⑯ R6）：中间维度旧实现截断特征前缀，
+     * 语义不对齐还照常训练。 */
+    if (!learner_dims_supported(g.model.in_dim, g.model.out_dim)) {
         if (g.in_dim_unsupported_warned < 2) {
-            LOG_WARN("learner", "model.out_dim=%d != 1，车端微调跳过（label 单维）",
-                     g.model.out_dim);
+            LOG_WARN("learner", "model dims in=%d out=%d 不支持（只认 in=4/16,out=1），车端微调跳过",
+                     g.model.in_dim, g.model.out_dim);
             g.in_dim_unsupported_warned = 2;
         }
         pthread_mutex_unlock(&g.model_mutex);
         return -1.0f;
     }
 
-    /* 确定实际输入维度 */
     int in_dim = g.model.in_dim;
-    if (in_dim > LEARNER_FEAT_DIM || in_dim < 1) {
-        if (g.in_dim_unsupported_warned < 1) {
-            LOG_WARN("learner", "model.in_dim=%d > LEARNER_FEAT_DIM=%d，车端微调本轮跳过（需 v2/v1 模型；shipped v3 in=115 不在本节点能力内）",
-                     in_dim, LEARNER_FEAT_DIM);
-            g.in_dim_unsupported_warned = 1;
-        }
-        pthread_mutex_unlock(&g.model_mutex);
-        return -1.0f;
-    }
 
     int trained = 0;
     for (int b = 0; b < batch; b++) {
         /* 从环形缓冲随机采样一条 */
-        unsigned int ridx = (unsigned int)(rand() % available);
+        /* xorshift32：rand() 未播种每进程同序列，采样可预测。 */
+        g.rng_state ^= g.rng_state << 13;
+        g.rng_state ^= g.rng_state >> 17;
+        g.rng_state ^= g.rng_state << 5;
+        unsigned int ridx = g.rng_state % (unsigned int)available;
         int actual = (buf_head - available + (int)ridx + buf_size * 2) % buf_size;
 
         pthread_mutex_lock(&g.buf_mutex);
@@ -342,6 +424,40 @@ static float do_train_step(void) {
 
     if (trained == 0) return -1.0f;
     return total_loss / (float)trained;
+}
+
+/* ── 影子模型原子保存（⑯ R6 save_path 面） ─────────────────────── */
+
+/* 保存走 tiny_mlp_save_atomic（同目录临时文件+fsync+rename，
+ * 不跟随 save_path 符号链接）。调用方持 model_mutex。 */
+static int learner_save_atomic_locked(void) {
+    return tiny_mlp_save_atomic(&g.model, g.save_path);
+}
+
+/* init 期探 save 目录可写（⑯ R6 eager 口径与 PEM 同族）：目录
+ * 缺失/不可写在 init 就失败，不等训练 50 步后 save 才暴露。 */
+static int learner_probe_save_dir(void) {
+    char dir[256];
+    const char* slash = strrchr(g.save_path, '/');
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+    } else if (slash == g.save_path) {
+        snprintf(dir, sizeof(dir), "/");
+    } else {
+        size_t len = (size_t)(slash - g.save_path);
+        if (len >= sizeof(dir)) return -1;
+        memcpy(dir, g.save_path, len);
+        dir[len] = '\0';
+    }
+    char tmp_path[320];
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s/.learner_probe_XXXXXX",
+                 dir) >= (int)sizeof(tmp_path))
+        return -1;
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return -1;
+    close(fd);
+    unlink(tmp_path);
+    return 0;
 }
 
 /* ── 主训练循环（托管模式 execute） ─────────────────────────────── */
@@ -390,14 +506,17 @@ static int learner_execute(TaskBase* task) {
         if (trained && g.cfg_save_interval > 0 &&
             g.train_step % g.cfg_save_interval == 0) {
             pthread_mutex_lock(&g.model_mutex);
-            int ret = tiny_mlp_save(&g.model, g.save_path);
+            int ret = learner_save_atomic_locked();
             pthread_mutex_unlock(&g.model_mutex);
+            g.last_save_failed = ret != 0;
             if (ret == 0)
                 LOG_INFO("learner", "step=%d loss=%.4f → saved %s",
                          g.train_step, g.running_loss, g.save_path);
-            else
+            else {
+                g.save_failures++;
                 LOG_WARN("learner", "step=%d save failed: %s",
                          g.train_step, g.save_path);
+            }
         }
 
         /* 5. 发布 learner/status */
@@ -416,10 +535,19 @@ static int learner_execute(TaskBase* task) {
             cJSON_AddNumberToObject(s_root, "model_loaded", g.model.loaded ? 1 : 0);
             cJSON_AddNumberToObject(s_root, "rejected_samples",
                                     (double)g.rejected_samples);
+            cJSON_AddNumberToObject(s_root, "stale_rejected",
+                                    (double)g.stale_rejected);
+            cJSON_AddNumberToObject(s_root, "align_rejected",
+                                    (double)g.align_rejected);
+            cJSON_AddNumberToObject(s_root, "duplicate_skipped",
+                                    (double)g.duplicate_skipped);
+            cJSON_AddNumberToObject(s_root, "save_failures",
+                                    (double)g.save_failures);
             cJSON_AddStringToObject(s_root, "save_path", g.save_path);
             char* s = cJSON_PrintUnformatted(s_root);
-            transport_publish(g.transport, "learner/status",
-                              (const uint8_t*)s, (uint32_t)strlen(s) + 1);
+            if (s && g.transport)
+                transport_publish(g.transport, "learner/status",
+                                  (const uint8_t*)s, (uint32_t)strlen(s) + 1);
             free(s);
             cJSON_Delete(s_root);
         }
@@ -484,44 +612,91 @@ static int learner_init(MessageBus* bus, Transport* transport,
     strncpy(g.model_path, "tools/train/model.txt",        sizeof(g.model_path) - 1);
     strncpy(g.save_path,  "/tmp/flow_learner_model.txt",  sizeof(g.save_path)  - 1);
 
-    /* 解析 params_json */
-    if (params_json) {
+    /* 解析 params_json（⑯ R6 严格化）：解析失败/未知键/类型错/
+     * 量程外/路径超长一律 init 失败点名，不再静默回退默认或钳制
+     * ——拼写错误曾让 lr/train_hz 静默用默认值训练。 */
+    if (!transport || !discovery || !scheduler) {
+        LOG_ERROR("learner", "init with null transport/discovery/scheduler");
+        return -1;
+    }
+    if (params_json && params_json[0]) {
         cJSON* p = cJSON_Parse(params_json);
-        if (p) {
-            cJSON* j;
-            j = cJSON_GetObjectItemCaseSensitive(p, "train_hz");
-            if (cJSON_IsNumber(j)) g.cfg_train_hz = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(p, "lr");
-            if (cJSON_IsNumber(j)) g.cfg_lr = (float)j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(p, "batch_size");
-            if (cJSON_IsNumber(j)) g.cfg_batch_size = j->valueint;
-            j = cJSON_GetObjectItemCaseSensitive(p, "buffer_size");
-            if (cJSON_IsNumber(j)) {
-                g.buf_size = j->valueint;
-                if (g.buf_size < 16)   g.buf_size = 16;
-                if (g.buf_size > 4096) g.buf_size = 4096;
-            }
-            j = cJSON_GetObjectItemCaseSensitive(p, "full_finetune");
-            if (cJSON_IsNumber(j)) g.cfg_full_finetune = j->valueint;
-            j = cJSON_GetObjectItemCaseSensitive(p, "save_interval");
-            if (cJSON_IsNumber(j)) g.cfg_save_interval = j->valueint;
-            j = cJSON_GetObjectItemCaseSensitive(p, "model_path");
-            if (cJSON_IsString(j) && j->valuestring) {
-                strncpy(g.model_path, j->valuestring, sizeof(g.model_path) - 1);
-                g.model_path[sizeof(g.model_path) - 1] = '\0';
-            }
-            j = cJSON_GetObjectItemCaseSensitive(p, "save_path");
-            if (cJSON_IsString(j) && j->valuestring) {
-                strncpy(g.save_path, j->valuestring, sizeof(g.save_path) - 1);
-                g.save_path[sizeof(g.save_path) - 1] = '\0';
-            }
+        if (!p || !cJSON_IsObject(p)) {
+            LOG_ERROR("learner", "params_json is not a JSON object");
             cJSON_Delete(p);
+            return -1;
+        }
+        static const char* known[] = {
+            "train_hz", "lr", "batch_size", "buffer_size",
+            "full_finetune", "save_interval", "model_path", "save_path",
+        };
+        int bad = 0;
+        for (cJSON* item = p->child; item && !bad; item = item->next) {
+            int found = 0;
+            for (size_t k = 0; k < sizeof(known) / sizeof(known[0]); k++)
+                if (item->string && strcmp(item->string, known[k]) == 0)
+                    found = 1;
+            if (!found) {
+                LOG_ERROR("learner", "unknown params key: %s",
+                          item->string ? item->string : "(null)");
+                bad = 1;
+            }
+        }
+        cJSON* j;
+        j = cJSON_GetObjectItemCaseSensitive(p, "train_hz");
+        if (j && !(cJSON_IsNumber(j) &&
+                   learner_in_range(j->valuedouble, 0.01, 10.0))) bad = 1;
+        else if (j) g.cfg_train_hz = j->valuedouble;
+        j = cJSON_GetObjectItemCaseSensitive(p, "lr");
+        if (j && !(cJSON_IsNumber(j) &&
+                   learner_in_range(j->valuedouble, 1e-6, 0.1))) bad = 1;
+        else if (j) g.cfg_lr = (float)j->valuedouble;
+        j = cJSON_GetObjectItemCaseSensitive(p, "batch_size");
+        if (j && !(cJSON_IsNumber(j) && j->valuedouble == (double)(int)j->valuedouble &&
+                   learner_in_range(j->valuedouble, 1, 4096))) bad = 1;
+        else if (j) g.cfg_batch_size = j->valueint;
+        j = cJSON_GetObjectItemCaseSensitive(p, "buffer_size");
+        if (j && !(cJSON_IsNumber(j) && j->valuedouble == (double)(int)j->valuedouble &&
+                   learner_in_range(j->valuedouble, 16, 4096))) bad = 1;
+        else if (j) g.buf_size = j->valueint;
+        j = cJSON_GetObjectItemCaseSensitive(p, "full_finetune");
+        if (j && cJSON_IsBool(j)) g.cfg_full_finetune = cJSON_IsTrue(j) ? 1 : 0;
+        else if (j && cJSON_IsNumber(j) &&
+                 (j->valuedouble == 0.0 || j->valuedouble == 1.0))
+            g.cfg_full_finetune = (int)j->valuedouble;
+        else if (j) bad = 1;
+        j = cJSON_GetObjectItemCaseSensitive(p, "save_interval");
+        if (j && !(cJSON_IsNumber(j) && j->valuedouble == (double)(int)j->valuedouble &&
+                   learner_in_range(j->valuedouble, 0, 100000))) bad = 1;
+        else if (j) g.cfg_save_interval = j->valueint;
+        j = cJSON_GetObjectItemCaseSensitive(p, "model_path");
+        if (j && !(cJSON_IsString(j) && j->valuestring && j->valuestring[0] &&
+                   strlen(j->valuestring) < sizeof(g.model_path))) bad = 1;
+        else if (j) snprintf(g.model_path, sizeof(g.model_path), "%s",
+                             j->valuestring);
+        j = cJSON_GetObjectItemCaseSensitive(p, "save_path");
+        if (j && !(cJSON_IsString(j) && j->valuestring && j->valuestring[0] &&
+                   strlen(j->valuestring) < sizeof(g.save_path))) bad = 1;
+        else if (j) snprintf(g.save_path, sizeof(g.save_path), "%s",
+                             j->valuestring);
+        cJSON_Delete(p);
+        if (bad) {
+            LOG_ERROR("learner", "invalid learner params (see above)");
+            return -1;
         }
     }
-
-    /* 限制 batch 不超过 buffer */
-    if (g.cfg_batch_size > g.buf_size) g.cfg_batch_size = g.buf_size;
-    if (g.cfg_batch_size < 1)          g.cfg_batch_size = 1;
+    if (g.cfg_batch_size > g.buf_size) {
+        LOG_ERROR("learner", "batch_size %d > buffer_size %d",
+                  g.cfg_batch_size, g.buf_size);
+        return -1;
+    }
+    if (learner_probe_save_dir() != 0) {
+        LOG_ERROR("learner", "save_path directory not writable: %s",
+                  g.save_path);
+        return -1;
+    }
+    g.rng_state = (uint32_t)(clock_now_monotonic_wall_us() ^
+                             ((uint64_t)getpid() << 16)) | 1u;
 
     /* 分配样本缓冲 */
     g.sample_buf = (LearnerSample*)calloc((size_t)g.buf_size, sizeof(LearnerSample));
@@ -602,9 +777,13 @@ static void learner_cleanup(void) {
     /* 退出前最后保存一次 */
     if (g.model.loaded && g.train_step > 0) {
         pthread_mutex_lock(&g.model_mutex);
-        if (tiny_mlp_save(&g.model, g.save_path) == 0)
-            LOG_INFO("learner", "final save → %s (step=%d)", g.save_path, g.train_step);
+        int ret = learner_save_atomic_locked();
         pthread_mutex_unlock(&g.model_mutex);
+        if (ret == 0)
+            LOG_INFO("learner", "final save → %s (step=%d)", g.save_path, g.train_step);
+        else
+            LOG_ERROR("learner", "final save failed: %s (step=%d)",
+                      g.save_path, g.train_step);
     }
     free(g.sample_buf);
     g.sample_buf = NULL;
@@ -614,7 +793,11 @@ static void learner_cleanup(void) {
 }
 
 static int learner_health(void) {
-    return g.model.loaded ? 0 : 1;
+    /* 与其它节点同口径 0/-1（旧返回 1）；模型未加载或保存
+     * 失败锁存都报不健康，不假装在学。 */
+    if (!g.model.loaded) return -1;
+    if (g.last_save_failed) return -1;
+    return 0;
 }
 
 static NodePlugin s_plugin = {

@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <glob.h>
+#include <fcntl.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -213,6 +215,118 @@ int main(void) {
      * above (name at 40, flags two bytes before reserved/name). */
     CHECK((record[PEM_RECORD_FLAGS_OFFSET] & 1u) == 1u);
     remove(crit_path);
+
+    /* R6 eager prune: reopening with a full retention budget must
+     * not delete a data segment for the eager empty one; retention
+     * bites at first record. Stale empties are cleaned, fresh
+     * empties (a peer's eager segment) are left alone. */
+    {
+        char base2[160];
+        snprintf(base2, sizeof(base2), "%s_eager", base);
+        CHECK(pem_log_open(&log, base2, 300, 1, 2, 1024 * 1024) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 10000, 10000,
+                            "d1", values, false) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 10001, 10001,
+                            "d2", values, false) == 0);
+        CHECK(pem_log_close(&log) == 0);
+        char pattern2[sizeof(base2) + 8];
+        snprintf(pattern2, sizeof(pattern2), "%s_*.pem", base2);
+        memset(&matches, 0, sizeof(matches));
+        CHECK(glob(pattern2, 0, NULL, &matches) == 0);
+        CHECK(matches.gl_pathc == 2);
+        globfree(&matches);
+        /* Stale + fresh empty segments next to the data. */
+        char stale_empty[sizeof(base2) + 32], fresh_empty[sizeof(base2) + 32];
+        snprintf(stale_empty, sizeof(stale_empty),
+                 "%s_20000101_000000_000.pem", base2);
+        snprintf(fresh_empty, sizeof(fresh_empty),
+                 "%s_20990101_000000_000.pem", base2);
+        FILE* ef = fopen(stale_empty, "w"); CHECK(ef); fclose(ef);
+        ef = fopen(fresh_empty, "w"); CHECK(ef); fclose(ef);
+        struct timespec old_ts[2] = {{946684800, 0}, {946684800, 0}};
+        CHECK(utimensat(AT_FDCWD, stale_empty, old_ts, 0) == 0);
+        CHECK(pem_log_open(&log, base2, 300, 100 * 1024 * 1024, 2,
+                           1024 * 1024) == 0);
+        /* Eager open: both data segments survive, stale empty gone,
+         * fresh empty untouched. */
+        CHECK(log.pruned_empty_segments == 1);
+        CHECK(stat(stale_empty, &st) != 0);
+        CHECK(stat(fresh_empty, &st) == 0);
+        memset(&matches, 0, sizeof(matches));
+        CHECK(glob(pattern2, 0, NULL, &matches) == 0);
+        size_t nonempty = 0;
+        for (size_t i = 0; i < matches.gl_pathc; i++) {
+            CHECK(stat(matches.gl_pathv[i], &st) == 0);
+            if (st.st_size > 0) nonempty++;
+        }
+        CHECK(nonempty == 2);
+        globfree(&matches);
+        /* First record: segment counts now, oldest data pruned. */
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 10002, 10002,
+                            "d3", values, false) == 0);
+        CHECK(log.pruned_segments >= 1);
+        CHECK(pem_log_close(&log) == 0);
+        memset(&matches, 0, sizeof(matches));
+        CHECK(glob(pattern2, 0, NULL, &matches) == 0);
+        nonempty = 0;
+        for (size_t i = 0; i < matches.gl_pathc; i++) {
+            CHECK(stat(matches.gl_pathv[i], &st) == 0);
+            if (st.st_size > 0) nonempty++;
+            remove(matches.gl_pathv[i]);
+        }
+        CHECK(nonempty == 2);
+        globfree(&matches);
+    }
+
+    /* R6 critical 归一: flags bit0 from caller is overridden by the
+     * critical argument; other bits pass through. */
+    CHECK(pem_log_open(&log, base, 300, 100 * 1024 * 1024, 8,
+                       1024ULL * 1024 * 1024) == 0);
+    CHECK(pem_log_write(&log, PEM_RECORD_EVENT, PEM_FLAG_CRITICAL,
+                        11000, 11000, "not_critical", values, false) == 0);
+    CHECK(pem_log_write(&log, PEM_RECORD_EVENT, 0x8000,
+                        11001, 11001, "critical_hi", values, true) == 0);
+    {
+        char norm_path[sizeof(log.current_path)];
+        snprintf(norm_path, sizeof(norm_path), "%s", log.current_path);
+        CHECK(pem_log_close(&log) == 0);
+        file = fopen(norm_path, "rb");
+        CHECK(file);
+        CHECK(fread(record, sizeof(record), 1, file) == 1);
+        CHECK((record[PEM_RECORD_FLAGS_OFFSET] & 1u) == 0u);
+        CHECK(fread(record, sizeof(record), 1, file) == 1);
+        CHECK(record[PEM_RECORD_FLAGS_OFFSET] == 1u);
+        CHECK(record[PEM_RECORD_FLAGS_OFFSET + 1] == 0x80u);
+        fclose(file);
+        remove(norm_path);
+    }
+
+    /* R6 close 传播: a mid-run stream failure latches; close must
+     * report -1 even though no file remains to close. */
+    {
+        char dir[160], base3[192];
+        snprintf(dir, sizeof(dir), "%s_close_dir", base);
+        CHECK(mkdir(dir, 0755) == 0);
+        snprintf(base3, sizeof(base3), "%s/pem", dir);
+        CHECK(pem_log_open(&log, base3, 300, 1, 8, 1024 * 1024) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 12000, 12000,
+                            "before", values, false) == 0);
+        CHECK(chmod(dir, 0555) == 0);
+        /* Rotation cannot create the next segment in a read-only dir. */
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 12001, 12001,
+                            "during", values, false) != 0);
+        CHECK(chmod(dir, 0755) == 0);
+        CHECK(pem_log_close(&log) != 0);
+        char pattern3[sizeof(base3) + 8];
+        snprintf(pattern3, sizeof(pattern3), "%s_*.pem", base3);
+        memset(&matches, 0, sizeof(matches));
+        if (glob(pattern3, 0, NULL, &matches) == 0) {
+            for (size_t i = 0; i < matches.gl_pathc; i++)
+                remove(matches.gl_pathv[i]);
+            globfree(&matches);
+        }
+        rmdir(dir);
+    }
 
     puts("PEM log protocol PASS");
     return 0;

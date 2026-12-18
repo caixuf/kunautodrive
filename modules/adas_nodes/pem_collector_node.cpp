@@ -603,7 +603,10 @@ static int pem_collector_init(MessageBus* bus, Transport* transport,
     config.priority = TASK_PRIORITY_LOW;
     g.task_wrapper = pem_collector_create(&config, bus);
     if (!g.task_wrapper) {
-        pem_log_close(&g.log);
+        if (pem_log_close(&g.log) != 0)
+            LOG_ERROR("pem_collector",
+                      "PEM log close failed on init error path; "
+                      "tail records may not be durable");
         pem_runtime_destroy(&g.runtime);
         g.opened = false;
         return -1;
@@ -647,8 +650,12 @@ static void pem_collector_cleanup() {
             LOG_INFO("pem_collector", "final PEM drain wrote %d records", drained);
         if (pem_log_close(&g.log) != 0)
             LOG_ERROR("pem_collector",
-                      "PEM log close failed at cleanup; tail records "
-                      "may not be durable");
+                      "PEM log close failed at cleanup (stream/prune "
+                      "failure latched or tail not durable): "
+                      "pruned=%llu empty_pruned=%llu prune_failures=%llu",
+                      (unsigned long long)g.log.pruned_segments,
+                      (unsigned long long)g.log.pruned_empty_segments,
+                      (unsigned long long)g.log.prune_failures);
         g.opened = false;
     }
     pem_runtime_destroy(&g.runtime);

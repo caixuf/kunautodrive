@@ -114,34 +114,85 @@ static int compare_segments(const void* lhs, const void* rhs) {
     return strcmp(a->path, b->path);
 }
 
-static void prune_segments(PemLog* log) {
-    if (log->max_segments == 0 && log->max_total_bytes == 0) return;
+/* Empty segments younger than this may be another process's eager
+ * segment that has not taken its first record yet; deleting one
+ * would send that writer's records into an unlinked inode. Only
+ * stale empties (restart-loop residue) are cleaned up. */
+#define PEM_EMPTY_SEGMENT_STALE_SEC 60
+
+static void prune_segments(PemLog* log, bool enforce_retention) {
+    if (log->max_segments == 0 && log->max_total_bytes == 0 && enforce_retention) return;
     char pattern[sizeof(log->base_path) + 8];
     if (snprintf(pattern, sizeof(pattern), "%s_*.pem", log->base_path) >=
-        (int)sizeof(pattern)) return;
+        (int)sizeof(pattern)) {
+        log->prune_failures++;
+        return;
+    }
 
     glob_t matches;
     memset(&matches, 0, sizeof(matches));
-    if (glob(pattern, 0, NULL, &matches) != 0) {
+    int glob_rc = glob(pattern, 0, NULL, &matches);
+    if (glob_rc != 0) {
+        /* GLOB_NOMATCH cannot happen (current segment exists); any
+         * failure means retention state is unknown, not clean. */
+        log->prune_failures++;
         globfree(&matches);
         return;
     }
     PemSegment* segments = calloc(matches.gl_pathc, sizeof(*segments));
     if (!segments) {
+        log->prune_failures++;
         globfree(&matches);
         return;
     }
 
+    const time_t now = time(NULL);
     size_t count = 0;
     uint64_t total = 0;
     for (size_t i = 0; i < matches.gl_pathc; i++) {
         struct stat st;
-        if (stat(matches.gl_pathv[i], &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (stat(matches.gl_pathv[i], &st) != 0 || !S_ISREG(st.st_mode)) {
+            /* A segment we cannot stat may be data we cannot account
+             * for; count it as a prune failure instead of silently
+             * pretending retention covers it. Symlinks are skipped
+             * by the S_ISREG check on the target; a dangling link
+             * lands here too and is reported, not followed. */
+            log->prune_failures++;
+            continue;
+        }
+        bool is_current = strcmp(matches.gl_pathv[i], log->current_path) == 0;
+        if (st.st_size == 0 && !is_current) {
+            /* Empty segments carry no evidence and never count
+             * toward retention (⑯ R6 eager prune). Clean up stale
+             * ones; fresh ones may be a peer's eager segment. */
+            if (now - st.st_mtime >= PEM_EMPTY_SEGMENT_STALE_SEC) {
+                if (unlink(matches.gl_pathv[i]) == 0)
+                    log->pruned_empty_segments++;
+                else
+                    log->prune_failures++;
+            }
+            continue;
+        }
+        if (is_current && log->bytes_written == 0) {
+            /* Our own eager segment before its first record: it
+             * must not evict a data segment. Retention starts
+             * counting it once it carries data (first write
+             * re-runs prune). */
+            continue;
+        }
         segments[count].path = matches.gl_pathv[i];
         segments[count].size = (uint64_t)st.st_size;
         segments[count].mtime = st.st_mtime;
         total += segments[count].size;
         count++;
+    }
+    if (!enforce_retention) {
+        /* Eager open: stale-empty cleanup above only. Deleting data
+         * segments here would let a restart loop eat history before
+         * any new record lands (⑯ R6 eager prune). */
+        free(segments);
+        globfree(&matches);
+        return;
     }
     qsort(segments, count, sizeof(*segments), compare_segments);
     /* Reserve one segment's configured budget before writing the new segment.
@@ -154,10 +205,17 @@ static void prune_segments(PemLog* log) {
         bool too_large = log->max_total_bytes > 0 && total > quota_before_write;
         if (!too_many && !too_large) break;
         if (strcmp(segments[i].path, log->current_path) == 0) continue;
-        if (unlink(segments[i].path) == 0) {
-            total -= segments[i].size;
-            count--;
+        if (unlink(segments[i].path) != 0) {
+            /* Oldest-first order is the retention contract: if the
+             * oldest cannot be removed, stop instead of deleting
+             * newer evidence to make the numbers fit, and latch
+             * the failure for close/health to report. */
+            log->prune_failures++;
+            break;
         }
+        log->pruned_segments++;
+        total -= segments[i].size;
+        count--;
     }
     free(segments);
     globfree(&matches);
@@ -165,12 +223,13 @@ static void prune_segments(PemLog* log) {
 #else
 /* Windows package builds do not include node plugins yet. Keep the API
  * explicit here rather than silently pretending retention is configured. */
-static void prune_segments(PemLog* log) {
+static void prune_segments(PemLog* log, bool enforce_retention) {
     (void)log;
+    (void)enforce_retention;
 }
 #endif
 
-static int open_segment(PemLog* log, uint64_t now_us) {
+static int open_segment(PemLog* log, uint64_t now_us, bool eager_initial) {
     time_t now = time(NULL);
     struct tm tm_now;
 #if defined(_WIN32)
@@ -220,13 +279,17 @@ static int open_segment(PemLog* log, uint64_t now_us) {
         return -1;
     }
 #endif
-    prune_segments(log);
+    prune_segments(log, !eager_initial);
     return 0;
 }
 
 static int fail_stream(PemLog* log) {
+    /* Latch the loss (⑯ R6 close 传播): after this there may be no
+     * file left for pem_log_close to fail on, but close must still
+     * report that records were lost. */
+    log->stream_failed = true;
     if (log->file) {
-        fclose(log->file);
+        if (fclose(log->file) != 0) log->stream_failed = true;
         log->file = NULL;
     }
     log->pending_records = 0;
@@ -234,7 +297,13 @@ static int fail_stream(PemLog* log) {
 }
 
 static int rotate_if_needed(PemLog* log, uint64_t now_us) {
-    if (!log->file) return open_segment(log, now_us);
+    if (!log->file) {
+        if (open_segment(log, now_us, false) != 0) {
+            log->stream_failed = true;
+            return -1;
+        }
+        return 0;
+    }
     /* Eager segment from pem_log_open has opened_us==0: adopt the first
      * writer's monotonic clock instead of rotating immediately (caller
      * clocks may be sim time, unrelated to wall/monotonic host time). */
@@ -248,10 +317,17 @@ static int rotate_if_needed(PemLog* log, uint64_t now_us) {
     if (!by_time && !by_size) return 0;
     if (fflush(log->file) != 0 || PEM_FSYNC(PEM_FILENO(log->file)) != 0)
         return fail_stream(log);
-    fclose(log->file);
+    if (fclose(log->file) != 0) {
+        log->file = NULL;
+        return fail_stream(log);
+    }
     log->file = NULL;
     log->pending_records = 0;
-    return open_segment(log, now_us);
+    if (open_segment(log, now_us, false) != 0) {
+        log->stream_failed = true;
+        return -1;
+    }
+    return 0;
 }
 
 int pem_log_open(PemLog* log, const char* path, uint64_t rotate_sec,
@@ -277,7 +353,7 @@ int pem_log_open(PemLog* log, const char* path, uint64_t rotate_sec,
      * missing fails open/init/health now, not at first drain after
      * init already reported success. opened_us stays 0 until first
      * write adopts the caller clock (see rotate_if_needed). */
-    if (open_segment(log, 0) != 0) {
+    if (open_segment(log, 0, true) != 0) {
         pem_mutex_destroy(log);
         return -1;
     }
@@ -305,9 +381,13 @@ int pem_log_write(PemLog* log, uint16_t type, uint16_t flags,
     put_u64_le(record + PEM_RECORD_REALTIME_OFFSET, realtime_us);
     put_u32_le(record + PEM_RECORD_SEQUENCE_OFFSET, log->record_sequence++);
     /* critical 落盘到 flags bit0（⑯ R5）：pem_dump 以 flags&1 读
-     * critical，旧 writer 只 fsync 不落标记，事故分析读数误导。 */
+     * critical，旧 writer 只 fsync 不落标记，事故分析读数误导。
+     * bit0 单源归一（⑯ R6）：清掉调用方 flags 里的 bit0，只认
+     * critical 参数——否则 flags=1/critical=false 的记录读回
+     * critical 却没 fsync，标记与耐久口径分叉。 */
     put_u16_le(record + PEM_RECORD_FLAGS_OFFSET,
-               (uint16_t)(flags | (critical ? 1u : 0u)));
+               (uint16_t)((flags & ~PEM_FLAG_CRITICAL) |
+                          (critical ? PEM_FLAG_CRITICAL : 0u)));
     size_t name_len = strnlen(name, PEM_RECORD_NAME_SIZE - 1);
     memcpy(record + PEM_RECORD_NAME_OFFSET, name, name_len);
     for (size_t i = 0; i < PEM_RECORD_VALUE_COUNT; i++) {
@@ -317,16 +397,27 @@ int pem_log_write(PemLog* log, uint16_t type, uint16_t flags,
     }
     put_u32_le(record + PEM_RECORD_CRC_OFFSET, crc32_bytes(record, sizeof(record)));
 
+    bool first_record_in_segment = log->bytes_written == 0;
     if (fwrite(record, sizeof(record), 1, log->file) != 1)
         goto failed;
     log->bytes_written += sizeof(record);
     log->pending_records++;
-    if (critical || log->pending_records >= PEM_BATCH_RECORDS ||
+    if (critical || first_record_in_segment ||
+        log->pending_records >= PEM_BATCH_RECORDS ||
         monotonic_us - log->last_flush_us >= PEM_FLUSH_INTERVAL_US) {
         if (fflush(log->file) != 0) goto failed;
         log->pending_records = 0;
         log->last_flush_us = monotonic_us;
-        if (critical && PEM_FSYNC(PEM_FILENO(log->file)) != 0) goto failed;
+        /* First record in a segment is fsynced before retention
+         * may delete the oldest segment for it: never trade durable
+         * evidence for a record still only in the stdio buffer. */
+        if ((critical || first_record_in_segment) &&
+            PEM_FSYNC(PEM_FILENO(log->file)) != 0) goto failed;
+    }
+    if (first_record_in_segment) {
+        /* The eager/rotated segment now carries durable data and
+         * starts counting toward retention (⑯ R6 eager prune). */
+        prune_segments(log, true);
     }
     rc = 0;
     goto done;
@@ -350,6 +441,7 @@ int pem_log_close(PemLog* log) {
         if (fclose(log->file) != 0) rc = -1;
         log->file = NULL;
     }
+    if (log->stream_failed || log->prune_failures > 0) rc = -1;
     pem_mutex_unlock(log);
     pem_mutex_destroy(log);
     return rc;
