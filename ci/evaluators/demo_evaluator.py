@@ -853,15 +853,32 @@ def _node_params(pipeline: dict, node_name: str) -> dict:
     return {}
 
 
+def pipeline_node_presence(node_name: str) -> bool | None:
+    """pipeline 是否包含某节点：True/False/None(读不到)。
+
+    ⑩ R2: 缺文件 / 坏 JSON / 结构非法返回 None，与"成功解析且确认
+    没有该节点"(False) 严格区分。旧 pipeline_has_node 把两者都折成
+    False，marker 门前置条件随之 fail-open——FLOW_PIPELINE 指向
+    不存在文件即可整门卸掉。需要 fail-closed 的调用方用本函数。
+    """
+    pipeline = load_json(runtime_pipeline_path())
+    if not isinstance(pipeline, dict):
+        return None
+    nodes = _pipeline_nodes(pipeline)
+    if not isinstance(nodes, list) or not nodes:
+        return None
+    return any(isinstance(node, dict) and node.get("name") == node_name
+               for node in nodes)
+
+
 def pipeline_has_node(node_name: str) -> bool:
     """运行中的 pipeline 是否包含某节点（判据"适不适用"的显式声明）。
 
     与 `pipeline_perception_spec()` 同源：读 `FLOW_PIPELINE` 指向的配置。
     缺文件 / 坏 JSON → False（调用方据此判"该判据不适用"，而不是默认通过）。
+    ⚠ fail-open 语义：安全/完整性门禁用 pipeline_node_presence 三态版。
     """
-    pipeline = load_json(runtime_pipeline_path()) or {}
-    return any(isinstance(node, dict) and node.get("name") == node_name
-               for node in _pipeline_nodes(pipeline))
+    return pipeline_node_presence(node_name) is True
 
 
 def pipeline_perception_spec() -> tuple[bool, float, float]:
@@ -2841,6 +2858,30 @@ def scenario_actor_layer_counts(scenario: dict | None) -> dict[str, int]:
     return counts
 
 
+def scenario_declared_actor_ids(scenario: dict | None) -> dict[str, list[int]]:
+    """场景声明 actor 按层的业务 id 清单（身份对账用）。
+
+    存量 51 场景 actor 全部带 id 且文件内不重复（2026-12-18 实测）。
+    无 id 的 actor 不进清单——该层退回计数对账（见 score 世界完整性）。
+    """
+    out: dict[str, list[int]] = {"vehicle": [], "vru": [], "static": []}
+    if not isinstance(scenario, dict):
+        return out
+    for actor in scenario.get("actors", []) or []:
+        if not isinstance(actor, dict):
+            continue
+        atype = str(actor.get("type", "")).lower()
+        if not atype:
+            continue
+        aid = actor.get("id")
+        if isinstance(aid, bool) or not isinstance(aid, (int, float)):
+            continue
+        layer = TRUTH_LAYER_FOR_TYPE.get(atype, "static")
+        if layer in out:
+            out[layer].append(int(aid))
+    return out
+
+
 def _sim_timestamps(samples: list[dict]) -> list[float]:
     """从样本提取**仿真钟**（`metrics.scene.t_us` → 秒）；不可用则返回空列表。
 
@@ -2880,7 +2921,7 @@ def _sample_clock_seconds(samples: list[dict]) -> tuple[list[float], bool]:
     return [_sample_time_seconds(s) for s in samples], False
 
 
-def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None, scenario_name: str | None = None, expected_edges: list[tuple[str, str, str]] | None = None, has_noa_route: bool = False, road: dict | None = None, traffic_lights: list | None = None, scenario: dict | None = None, expected_duration_s: float | None = None) -> tuple[list[str], list[str], dict]:
+def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None, scenario_name: str | None = None, expected_edges: list[tuple[str, str, str]] | None = None, has_noa_route: bool = False, road: dict | None = None, traffic_lights: list | None = None, scenario: dict | None = None, expected_duration_s: float | None = None, scenario_declared: bool | None = None) -> tuple[list[str], list[str], dict]:
     failures: list[str] = []
     warnings: list[str] = []
     criteria = criteria or {}
@@ -3316,22 +3357,70 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         failures.append(f"collision detected: topic_pub={collision_pub}, log_count={collision_log_count}"
                         f", entities=[{entity_ids_str}]")
 
-    # P2-7: flowsim invariant 失败升级为 FAIL。
-    # flowsim_node.cpp 在 cleanup 时打印 [INV] summary total=N marker。
-    # 兼容旧格式 [INVARIANT_FAILED] total=N。
-    invariant_match = re.search(r"\[INV\]\s*summary\s*total=(\d+)", log_text)
+    # P2-7 + ⑩: flowsim invariant marker 门（fail-closed + 场景绑定）。
+    # flowsim cleanup 打印 [INV] summary total=N scenario=<name> actors=<n>
+    # roads=<n>。取**末**匹配（同日志多趟/残留时以最后一趟为准）。
+    # 声明了场景（scenario_declared，缺省由 scenario dict 推导；合成样本
+    # 显式传 False 豁免）时：
+    #   - scenario dict 读不到（坏 JSON）→ INCONCLUSIVE，不再双门不武装；
+    #   - pipeline 读不到 → INCONCLUSIVE（旧版整门卸掉，亲跑实锤）；
+    #   - pipeline 确认无 flowsim → FAIL（声明世界没跑）；
+    #   - marker 缺失/无绑定字段/name 或 actors 与声明不符 → FAIL；
+    #   - 声明了路网（road_network.edges 或 map_file）而 roads=0 → FAIL
+    #     （0-actor 场景靠这条证明路网真加载，不是空世界 cleanup）。
+    _declared = scenario_declared if scenario_declared is not None else isinstance(scenario, dict)
+    _inv_matches = list(re.finditer(
+        r"\[INV\]\s*summary\s*total=(\d+)"
+        r"(?:\s+scenario=(\S+)\s+actors=(\d+)\s+roads=(\d+))?",
+        log_text))
+    invariant_match = _inv_matches[-1] if _inv_matches else None
     if not invariant_match:
-        invariant_match = re.search(r"\[INVARIANT_FAILED\]\s*total=(\d+)", log_text)
-    if not invariant_match and isinstance(scenario, dict) and pipeline_has_node("flowsim"):
-        # ⑩ 第一刀：声明了场景且 pipeline 有 flowsim，invariant summary
-        # marker 却缺失 = flowsim 没跑完/init 拒绝/cleanup 没走到/日志丢了。
-        # 旧行为无 else 放行，空/降级世界照样可能 PASS。无法判定 ≠ 通过。
-        # 前置 scenario 声明：合成样本单测（scenario=None）不适用此门。
+        _legacy = list(re.finditer(r"\[INVARIANT_FAILED\]\s*total=(\d+)", log_text))
+        invariant_match = _legacy[-1] if _legacy else None
+    if _declared and not isinstance(scenario, dict):
         failures.append(
-            "INCONCLUSIVE [flowsim_invariant_marker]: [INV] summary marker missing "
-            "from launcher log — flowsim may not have run, init may have been "
-            "refused, or the log was lost; world integrity is unverified"
-        )
+            "INCONCLUSIVE [flowsim_invariant_marker]: scenario declared but "
+            "scenario JSON unreadable — declared world cannot be verified")
+    elif _declared:
+        _presence = pipeline_node_presence("flowsim")
+        if _presence is None:
+            failures.append(
+                "INCONCLUSIVE [flowsim_invariant_marker]: pipeline config "
+                "unreadable — cannot confirm flowsim ran the declared scenario")
+        elif _presence is False:
+            failures.append(
+                "world integrity: scenario declared but pipeline has no flowsim "
+                "node — declared world never ran")
+        elif not invariant_match:
+            failures.append(
+                "INCONCLUSIVE [flowsim_invariant_marker]: [INV] summary marker "
+                "missing from launcher log — flowsim may not have run, init may "
+                "have been refused, start may have failed, or the log was lost; "
+                "world integrity is unverified")
+        elif invariant_match.re.groups < 4 or invariant_match.group(2) is None:
+            failures.append(
+                "INCONCLUSIVE [flowsim_invariant_marker]: [INV] summary marker "
+                "carries no scenario binding (scenario=/actors=/roads=) — "
+                "cannot prove the declared scenario is the world that ran")
+        else:
+            _exp_name = scenario.get("name") if isinstance(scenario.get("name"), str) else scenario_name
+            _exp_actors = len(scenario.get("actors") or [])
+            if _exp_name and invariant_match.group(2) != _exp_name:
+                failures.append(
+                    f"world integrity: flowsim ran scenario "
+                    f"'{invariant_match.group(2)}' but '{_exp_name}' was declared "
+                    f"— wrong world")
+            if int(invariant_match.group(3)) != _exp_actors:
+                failures.append(
+                    f"world integrity: flowsim loaded {invariant_match.group(3)} "
+                    f"declared actor(s), scenario declares {_exp_actors}")
+            _rn = scenario.get("road_network")
+            _declares_road = bool(
+                (isinstance(_rn, dict) and _rn.get("edges")) or scenario.get("map_file"))
+            if _declares_road and int(invariant_match.group(4)) == 0:
+                failures.append(
+                    "world integrity: scenario declares a road network but "
+                    "flowsim marker reports roads=0 — empty world")
     if invariant_match and int(invariant_match.group(1)) > 0:
         failures.append(
             f"flowsim invariant failed: total={invariant_match.group(1)} "
@@ -4346,33 +4435,80 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     f"{declared_actor_vehicles} declared actors) — the spawn count "
                     f"is not corroborated by scene/frame truth"
                 )
-    # ── ⑩ 世界完整性：声明 actor 必须真的进世界（entities 对账）──
-    # 场景声明的 actors[] 按层与 scene/frame 真值实体的全程峰值对账：
-    # 某层峰值 < 声明数 = 有 actor 没 spawn 进世界（加载降级/空世界假绿）。
-    # 取峰值不用末帧：NPC 会 recycle/消失，末帧偏低不代表没进过世界。
-    # traffic_density 补给只会让峰值更高，不影响下限判定。
+    # ── ⑩ 世界完整性：声明 actor 必须真的进世界（entities 身份对账）──
+    # R2: 计数对账可被同 id 重复条目凑数、traffic_density 补给顶替
+    # 从未 spawn 的声明 actor（两席亲跑/结构实锤）。现在：
+    #   - 峰值按 (layer, id) 去重计数，重复条目不凑数；
+    #   - 声明 actor 按 scenario_id 身份对账：每个声明 id 必须在
+    #     scene/frame 真值中出现（补给车 scenario_id 在声明 id 之后
+    #     分配、动态交通为负，顶替不了）；长跑（≥10 样本）要求出现
+    #     ≥2 个样本，单帧瞬时凑数不算进世界；
+    #   - 声明 id 重复 = 声明本身歧义，FAIL；
+    #   - 实体全程不带 scenario_id（旧二进制/构造样本）且有声明 id
+    #     → INCONCLUSIVE，不退回计数冒充身份；
+    #   - 无 id 声明的层退回去重计数对账。
     observed_entity_max_by_layer: dict[str, int] = {"vehicle": 0, "vru": 0, "static": 0}
+    _sid_frames: dict[str, dict[int, int]] = {"vehicle": {}, "vru": {}, "static": {}}
+    _any_scenario_id = False
     for m in series:
-        layer_counts: dict[str, int] = {"vehicle": 0, "vru": 0, "static": 0}
+        _seen: dict[str, set] = {"vehicle": set(), "vru": set(), "static": set()}
+        _anon: dict[str, int] = {"vehicle": 0, "vru": 0, "static": 0}
+        _frame_sids: dict[str, set] = {"vehicle": set(), "vru": set(), "static": set()}
         for e in m.get("entities") or []:
             if not isinstance(e, dict):
                 continue
             layer = TRUTH_LAYER_FOR_TYPE.get(str(e.get("type", "")).lower())
-            if layer in layer_counts:
-                layer_counts[layer] += 1
-        for layer, n in layer_counts.items():
+            if layer not in _seen:
+                continue
+            eid = e.get("id")
+            if isinstance(eid, bool) or not isinstance(eid, (int, float)):
+                _anon[layer] += 1
+            else:
+                _seen[layer].add(int(eid))
+            sid = e.get("scenario_id")
+            if isinstance(sid, (int, float)) and not isinstance(sid, bool):
+                _any_scenario_id = True
+                _frame_sids[layer].add(int(sid))
+        for layer in _seen:
+            n = len(_seen[layer]) + _anon[layer]
             if n > observed_entity_max_by_layer[layer]:
                 observed_entity_max_by_layer[layer] = n
+            for sid in _frame_sids[layer]:
+                _sid_frames[layer][sid] = _sid_frames[layer].get(sid, 0) + 1
     if isinstance(scenario, dict):
+        _declared_ids = scenario_declared_actor_ids(scenario)
+        _min_frames = 2 if len(series) >= 10 else 1
         for layer in ("vehicle", "vru", "static"):
             declared_n = scenario_layer_counts.get(layer, 0)
             observed_n = observed_entity_max_by_layer[layer]
+            ids = _declared_ids.get(layer, [])
+            if len(ids) != len(set(ids)):
+                failures.append(
+                    f"world integrity: scenario declares duplicate {layer} "
+                    f"actor id(s) {sorted(ids)} — identity is ambiguous")
+                continue
+            if ids and not _any_scenario_id:
+                failures.append(
+                    f"INCONCLUSIVE [world integrity]: scene/frame entities "
+                    f"carry no scenario_id — cannot verify declared {layer} "
+                    f"actor identity {sorted(ids)}")
+                continue
+            if ids:
+                missing = [i for i in ids
+                           if _sid_frames[layer].get(i, 0) < _min_frames]
+                if missing:
+                    failures.append(
+                        f"world integrity: declared {layer} actor id(s) "
+                        f"{sorted(missing)} never entered the world "
+                        f"(seen in <{_min_frames} sample(s); traffic_density "
+                        f"supply cannot substitute for declared actors)")
+                continue
             if declared_n > 0 and observed_n < declared_n:
                 failures.append(
                     f"world integrity: scenario declares {declared_n} {layer} actor(s) "
-                    f"but scene/frame truth never held more than {observed_n} {layer} "
-                    f"entit{'y' if observed_n == 1 else 'ies'} — declared actors did "
-                    f"not all enter the world (degraded/empty world?)"
+                    f"but scene/frame truth never held more than {observed_n} distinct "
+                    f"{layer} entit{'y' if observed_n == 1 else 'ies'} — declared "
+                    f"actors did not all enter the world (degraded/empty world?)"
                 )
 
     # ── 方向三：NPC 变道/加塞完成可观测 ──
@@ -5047,7 +5183,10 @@ def main() -> int:
                                          scenario_name, has_noa_route=has_noa_route,
                                          road=road, traffic_lights=traffic_lights,
                                          scenario=_scn_dict,
-                                         expected_duration_s=duration if not args.no_run else None)
+                                         expected_duration_s=duration if not args.no_run else None,
+                                         # ⑩ R2: 声明了场景文件就武装完整性门，
+                                         # 哪怕场景 JSON 坏到 dict 读不到。
+                                         scenario_declared=bool(_scn_file))
 
     # 证据选择：优先取最近一条**故障**证据（evidence_type="safety_fault"，
     # --require-safety-evidence 的契约对象），否则回退到最近的周期状态快照

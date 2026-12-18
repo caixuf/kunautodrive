@@ -735,16 +735,20 @@ def run_all_checks() -> int:
     import tempfile as _tf
     _prev_pipe = _os.environ.get("FLOW_PIPELINE")
     _os.environ["FLOW_PIPELINE"] = str(ROOT / "config" / "pipeline.json")
-    _scn32 = {"actors": [{"type": "car"}, {"type": "car"}, {"type": "pedestrian"}]}
+    _scn32 = {"name": "world-ok",
+              "road_network": {"edges": [{"id": 0}]},
+              "actors": [{"id": 0, "type": "car"}, {"id": 1, "type": "car"},
+                         {"id": 2, "type": "pedestrian"}]}
     _samples32 = [_mk(10 + i * 3, -1.75, 12.0, 0.0, i * 0.25) for i in range(20)]
     for _s in _samples32:
         _s["metrics"]["scene"]["entities"] = [
-            {"id": 1, "type": "car", "x": 40.0, "y": -1.75},
-            {"id": 2, "type": "car", "x": 60.0, "y": -1.75},
-            {"id": 3, "type": "pedestrian", "x": 30.0, "y": 3.0},
+            {"id": 1, "scenario_id": 0, "type": "car", "x": 40.0, "y": -1.75},
+            {"id": 2, "scenario_id": 1, "type": "car", "x": 60.0, "y": -1.75},
+            {"id": 3, "scenario_id": 2, "type": "pedestrian", "x": 30.0, "y": 3.0},
         ]
     with _tf.NamedTemporaryFile("w", suffix=".log", delete=False) as _lf:
-        _lf.write("[INV] summary total=0 (spatial+motion+temporal)\n")
+        _lf.write("[INV] summary total=0 scenario=world-ok actors=3 roads=2 "
+                  "(spatial+motion+temporal)\n")
         _log_ok = Path(_lf.name)
     _f32, _, _s32 = de.score(_samples32, _log_ok, criteria=dict(_ZERO_CRIT),
                              scenario_name="world-ok", expected_edges=[],
@@ -763,7 +767,7 @@ def run_all_checks() -> int:
     _samples32c = [_mk(10 + i * 3, -1.75, 12.0, 0.0, i * 0.25) for i in range(20)]
     for _s in _samples32c:
         _s["metrics"]["scene"]["entities"] = [
-            {"id": 1, "type": "car", "x": 40.0, "y": -1.75},
+            {"id": 1, "scenario_id": 0, "type": "car", "x": 40.0, "y": -1.75},
         ]
     _f32c, _, _ = de.score(_samples32c, _log_ok, criteria=dict(_ZERO_CRIT),
                            scenario_name="world-short", expected_edges=[],
@@ -775,6 +779,80 @@ def run_all_checks() -> int:
                            expected_edges=[], road=None, scenario=None)
     check("synthetic samples without declared scenario are exempt from marker gate",
           not any("flowsim_invariant_marker" in x for x in _f32d), str(_f32d)[:240])
+    print("\n[33] ⑩ R2 绕过负例：pipeline 卸门/重复 id 凑数/补给顶替/marker 绑定")
+    def _log_with(text):
+        with _tf.NamedTemporaryFile("w", suffix=".log", delete=False) as _lf2:
+            _lf2.write(text)
+            return Path(_lf2.name)
+    # pipeline 读不到 → INCONCLUSIVE（旧版整门卸掉）
+    _os.environ["FLOW_PIPELINE"] = str(ROOT / "does-not-exist-pipeline.json")
+    _f33, _, _ = de.score(_samples32, _log_ok, criteria=dict(_ZERO_CRIT),
+                          scenario_name="world-ok", expected_edges=[],
+                          road=None, scenario=_scn32)
+    check("unreadable pipeline is INCONCLUSIVE, not gate-off",
+          any("pipeline config unreadable" in x for x in _f33), str(_f33)[:240])
+    # pipeline 确认无 flowsim → FAIL
+    _noflow = _log_with('{"processes": [{"name": "planning"}]}')
+    _os.environ["FLOW_PIPELINE"] = str(_noflow)
+    _f33, _, _ = de.score(_samples32, _log_ok, criteria=dict(_ZERO_CRIT),
+                          scenario_name="world-ok", expected_edges=[],
+                          road=None, scenario=_scn32)
+    check("declared scenario without flowsim FAILs",
+          any("no flowsim" in x for x in _f33), str(_f33)[:240])
+    _os.environ["FLOW_PIPELINE"] = str(ROOT / "config" / "pipeline.json")
+    # marker 绑错场景 / roads=0 / 无绑定
+    _f33, _, _ = de.score(_samples32, _log_with(
+        "[INV] summary total=0 scenario=other actors=3 roads=2\n"),
+        criteria=dict(_ZERO_CRIT), scenario_name="world-ok",
+        expected_edges=[], road=None, scenario=_scn32)
+    check("marker bound to wrong scenario FAILs",
+          any("wrong world" in x for x in _f33), str(_f33)[:240])
+    _f33, _, _ = de.score(_samples32, _log_with(
+        "[INV] summary total=0 scenario=world-ok actors=3 roads=0\n"),
+        criteria=dict(_ZERO_CRIT), scenario_name="world-ok",
+        expected_edges=[], road=None, scenario=_scn32)
+    check("marker roads=0 with declared road network FAILs",
+          any("roads=0" in x for x in _f33), str(_f33)[:240])
+    _f33, _, _ = de.score(_samples32, _log_with(
+        "[INV] summary total=0 (spatial+motion+temporal)\n"),
+        criteria=dict(_ZERO_CRIT), scenario_name="world-ok",
+        expected_edges=[], road=None, scenario=_scn32)
+    check("unbound marker is INCONCLUSIVE",
+          any("no scenario binding" in x for x in _f33), str(_f33)[:240])
+    # 坏 JSON 场景：声明了但 dict 读不到 → INCONCLUSIVE
+    _f33, _, _ = de.score(_samples32, _log_ok, criteria=dict(_ZERO_CRIT),
+                          scenario_name="world-bad", expected_edges=[],
+                          road=None, scenario=None, scenario_declared=True)
+    check("declared-but-unreadable scenario is INCONCLUSIVE",
+          any("scenario JSON unreadable" in x for x in _f33), str(_f33)[:240])
+    # 同 id 重复条目凑数：声明 vehicle id [0,1]，真值只有 id=1 的两条
+    _dup = [_mk(10 + i * 3, -1.75, 12.0, 0.0, i * 0.25) for i in range(20)]
+    for _s in _dup:
+        _s["metrics"]["scene"]["entities"] = [
+            {"id": 1, "scenario_id": 0, "type": "car", "x": 40.0, "y": -1.75},
+            {"id": 1, "scenario_id": 0, "type": "car", "x": 41.0, "y": -1.75},
+            {"id": 3, "scenario_id": 2, "type": "pedestrian", "x": 30.0, "y": 3.0},
+        ]
+    _f33, _, _s33 = de.score(_dup, _log_ok, criteria=dict(_ZERO_CRIT),
+                             scenario_name="world-ok", expected_edges=[],
+                             road=None, scenario=_scn32)
+    check("duplicate entity entries cannot pad the count",
+          _s33.get("observed_entity_max_by_layer", {}).get("vehicle") == 1
+          and any("actor id(s) [1]" in x for x in _f33), str(_f33)[:300])
+    # traffic_density 补给顶替：真值只有补给 scenario_id 5/6
+    _td = [_mk(10 + i * 3, -1.75, 12.0, 0.0, i * 0.25) for i in range(20)]
+    for _s in _td:
+        _s["metrics"]["scene"]["entities"] = [
+            {"id": 7, "scenario_id": 5, "type": "car", "x": 40.0, "y": -1.75},
+            {"id": 8, "scenario_id": 6, "type": "car", "x": 60.0, "y": -1.75},
+            {"id": 3, "scenario_id": 2, "type": "pedestrian", "x": 30.0, "y": 3.0},
+        ]
+    _f33, _, _ = de.score(_td, _log_ok, criteria=dict(_ZERO_CRIT),
+                          scenario_name="world-ok", expected_edges=[],
+                          road=None, scenario=_scn32)
+    check("traffic_density supply cannot substitute declared actors",
+          any("actor id(s) [0, 1]" in x for x in _f33), str(_f33)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

@@ -376,6 +376,10 @@ cJSON* build_npc_vehicle_json(const Entity& e) {
     cJSON* j = cJSON_CreateObject();
     cJSON_AddStringToObject(j, "type", entity_type_str(e.type));
     cJSON_AddNumberToObject(j, "id", (double)e.id);
+    /* ⑩ R2: 场景业务 id——evaluator 按声明 actor id 对账身份，
+     * traffic_density 补给 id 在声明 id 之后分配、动态交通为负，
+     * 补给车顶替不了从未 spawn 的声明 actor。 */
+    cJSON_AddNumberToObject(j, "scenario_id", (double)e.scenario_id);
     cJSON_AddNumberToObject(j, "x", e.x);
     cJSON_AddNumberToObject(j, "y", e.y);
     cJSON_AddNumberToObject(j, "z", e.z);
@@ -415,6 +419,10 @@ cJSON* build_pedestrian_json(const Entity& e) {
     cJSON* j = cJSON_CreateObject();
     cJSON_AddStringToObject(j, "type", "pedestrian");
     cJSON_AddNumberToObject(j, "id", (double)e.id);
+    /* ⑩ R2: 场景业务 id——evaluator 按声明 actor id 对账身份，
+     * traffic_density 补给 id 在声明 id 之后分配、动态交通为负，
+     * 补给车顶替不了从未 spawn 的声明 actor。 */
+    cJSON_AddNumberToObject(j, "scenario_id", (double)e.scenario_id);
     cJSON_AddNumberToObject(j, "x", e.x);
     cJSON_AddNumberToObject(j, "y", e.y);
     cJSON_AddNumberToObject(j, "z", e.z);
@@ -478,6 +486,7 @@ cJSON* build_unknown_static_json(const Entity& e) {
     cJSON* j = cJSON_CreateObject();
     cJSON_AddStringToObject(j, "type", "unknown_static");
     cJSON_AddNumberToObject(j, "id", (double)e.id);
+    cJSON_AddNumberToObject(j, "scenario_id", (double)e.scenario_id);  /* ⑩ R2 身份对账 */
     cJSON_AddNumberToObject(j, "x", e.x);
     cJSON_AddNumberToObject(j, "y", e.y);
     cJSON_AddNumberToObject(j, "z", e.z);
