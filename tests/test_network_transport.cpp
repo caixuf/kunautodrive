@@ -2029,7 +2029,7 @@ int main(void) {
          * NET_MAX_UNAUTH_CONNECTIONS 槽；宽限内无可淘
          * 汰者时后来者被拒（子上限硬顶，R11），洪水老
          * 化出宽限后合法同钥客户端靠淘汰宽限外最新者
-         * 连入（退避重试必胜，被拒连接不刷新表龄）；
+         * 连入（静止洪水形态；动态 churn 边界见 R12 段）；
          * 未认证 peer 不计入 connection_count。 */
         {
             NetTransportStats w_before{};
@@ -2311,6 +2311,97 @@ int main(void) {
             for (int fd : churn) close(fd);
             close(late_legit);
             usleep(500000);  /* EOF/超时计数落账 */
+        }
+
+        /* R12 动态 churn 边界：洪水不是静止的，churn
+         * 每 200ms 尝试新连接（准入率约 5/s，低于
+         * 子上限/宽限=16/s 阈值），合法客户端每 250ms
+         * 重试。旧「重试必胜」证明只覆盖静止洪水；本段
+         * 验有界 churn 下老化槽持续出现、合法重试在
+         * churn 仍活跃时连入。持续 churn 准入率达到
+         * 16/s 可维持全表宽限内，仍可饿死（头文件明说，
+         * 不在本段宣称根除）。 */
+        {
+            for (int i = 0; i < 200 &&
+                        net_transport_connection_count(w) != 1; i++)
+                usleep(10000);
+            CHECK(net_transport_connection_count(w) == 1,
+                  "r12 churn baseline not settled");
+            usleep(300000);
+            int flood5[NET_MAX_UNAUTH_CONNECTIONS];
+            for (int i = 0; i < NET_MAX_UNAUTH_CONNECTIONS; i++) {
+                flood5[i] = raw_connect(17871);
+                CHECK(flood5[i] >= 0, "r12 flood connect failed");
+                char buf[36];
+                CHECK(recv(flood5[i], buf, sizeof(buf), 0) == 36,
+                      "r12 flood challenge missing");
+            }
+            MessageBus* bus_z3 = message_bus_create("net_test_z3");
+            NetworkTransport* z3 = net_transport_create(
+                "127.0.0.1", 17876, bus_z3, nullptr);
+            CHECK(z3 != nullptr, "create z3");
+            CHECK(net_transport_set_auth_psk(z3, kPsk) == 0,
+                  "set psk z3 failed");
+            CHECK(net_transport_start(z3) == 0, "start z3");
+            std::atomic<bool> churn_stop{false};
+            std::atomic<int> churn_attempts{0};
+            std::atomic<int> churn_admitted{0};
+            std::thread churn([&]() {
+                std::vector<int> held;
+                while (!churn_stop.load()) {
+                    churn_attempts++;
+                    int fd = raw_connect(17871);
+                    if (fd >= 0) {
+                        struct timeval tv{0, 300000};
+                        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                                   &tv, sizeof(tv));
+                        char buf[36];
+                        if (recv(fd, buf, sizeof(buf), 0) == 36) {
+                            churn_admitted++;
+                            held.push_back(fd);
+                        } else {
+                            close(fd);
+                        }
+                    }
+                    usleep(200000);
+                }
+                for (int fd : held) close(fd);
+            });
+            auto churn_t0 = std::chrono::steady_clock::now();
+            int legit_attempts = 0;
+            bool legit_ok = false;
+            while (std::chrono::duration_cast<
+                       std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() -
+                       churn_t0).count() < 5000) {
+                legit_attempts++;
+                if (net_transport_connect(
+                        z3, "127.0.0.1", 17871) == 0) {
+                    legit_ok = true;
+                    break;
+                }
+                usleep(250000);
+            }
+            auto churn_elapsed = std::chrono::duration_cast<
+                std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - churn_t0).count();
+            churn_stop.store(true);
+            churn.join();
+            CHECK(legit_ok,
+                  "legit retry starved by bounded churn");
+            CHECK(legit_attempts >= 2,
+                  "r12 legit did not need retry");
+            CHECK(churn_attempts.load() >= 5,
+                  "r12 churn was not actually dynamic");
+            CHECK(churn_elapsed >= 700,
+                  "r12 legit admitted before flood aged");
+            CHECK(net_transport_connection_count(w) == 2,
+                  "r12 legit inbound not counted");
+            for (int fd : flood5) close(fd);
+            net_transport_stop(z3);
+            net_transport_destroy(z3);
+            message_bus_destroy(bus_z3);
+            usleep(500000);
         }
 
         /* R8 入站握手超时分账：读挑战后不回话，deadline
@@ -2612,9 +2703,12 @@ int main(void) {
         message_bus_destroy(bus_p);
     }
     {
-        /* 在途建连 claim 上限：40 个不同目标并发手动
-         * connect 沉默服务器（握手占 claim 约 2s），
-         * 超 NET_MAX_CONNECTIONS 的被拒计数，fd 有界。 */
+        /* R11 在途建连上限 + R12 分账预留/精确断言：
+         * 手动 owner 至多占 24 个 claim（给 8 个自动
+         * worker 留额度），超额 16 个立即本地准入拒绝；
+         * 占满手动额度时自动建连仍靠预留额度连入，
+         * 不被手动洪水占满。旧负例只断言 rejected>=1，
+         * 证明不了上限数值、拒绝是否立即、自动是否饿死。 */
         const char* kPsk = "r7-test-psk-0123456789abcdef";
         int listeners[40];
         for (int i = 0; i < 40; i++) {
@@ -2633,39 +2727,328 @@ int main(void) {
                   listen(listeners[i], 4) == 0,
                   "claim-cap listen failed");
         }
+        std::string local_ip;
+        struct ifaddrs* ifs = nullptr;
+        if (getifaddrs(&ifs) == 0) {
+            for (auto* ifa = ifs; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr ||
+                    ifa->ifa_addr->sa_family != AF_INET ||
+                    (ifa->ifa_flags & IFF_LOOPBACK))
+                    continue;
+                char buf[INET_ADDRSTRLEN] = {};
+                auto* sin = (struct sockaddr_in*)ifa->ifa_addr;
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf,
+                              sizeof(buf))) {
+                    local_ip = buf;
+                    break;
+                }
+            }
+            freeifaddrs(ifs);
+        }
         MessageBus* bus_c = message_bus_create("net_test_r11c");
+        DiscoveryManager* dm_c =
+            discovery_create("aaa_r12claim", CAP_SUBSCRIBER);
         NetworkTransport* ct = net_transport_create(
-            "127.0.0.1", 17885, bus_c, nullptr);
+            "127.0.0.1", 17885, bus_c, dm_c);
         CHECK(ct != nullptr, "create claim-cap");
         CHECK(net_transport_set_auth_psk(ct, kPsk) == 0,
               "set psk claim-cap failed");
         CHECK(net_transport_start(ct) == 0, "start claim-cap");
-        std::atomic<int> failures{0};
-        std::vector<std::thread> threads;
-        auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 40; i++) {
-            threads.emplace_back([&, i]() {
-                if (net_transport_connect(
-                        ct, "127.0.0.1",
-                        (uint16_t)(19100 + i)) != 0)
-                    failures++;
+        NetTransportStats c_before{};
+        net_transport_get_stats(ct, &c_before);
+
+        constexpr int kManualClaimCap =
+            NET_MAX_CONNECTIONS - 8;  /* 8 = 自动 worker 数 */
+        std::atomic<int> manual_done{0};
+        std::atomic<int> manual_failures{0};
+        std::atomic<long long> manual_min_ms{1000000};
+        std::vector<std::thread> manual_threads;
+        auto manual_t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kManualClaimCap; i++) {
+            manual_threads.emplace_back([&, i]() {
+                auto t0 = std::chrono::steady_clock::now();
+                int rc = net_transport_connect(
+                    ct, "127.0.0.1", (uint16_t)(19100 + i));
+                auto ms = std::chrono::duration_cast<
+                    std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                long long prev = manual_min_ms.load();
+                while (ms < prev &&
+                       !manual_min_ms.compare_exchange_weak(
+                           prev, ms)) {}
+                if (rc != 0) manual_failures++;
+                manual_done++;
             });
         }
-        for (auto& th : threads) th.join();
+        /* 等 24 条手动 TCP 全到监听队列：claim 在 socket
+         * connect 前已占位，此时手动额度确定占满，不靠
+         * sleep 猜线程调度。 */
+        for (int i = 0; i < kManualClaimCap; i++) {
+            struct pollfd pfd = { listeners[i], POLLIN, 0 };
+            CHECK(poll(&pfd, 1, 3000) > 0 &&
+                      (pfd.revents & POLLIN),
+                  "manual claim connection not established");
+        }
+        CHECK(manual_done.load() == 0,
+              "silent manual claims finished early");
+
+        std::atomic<int> excess_failures{0};
+        std::atomic<long long> excess_max_ms{0};
+        std::vector<std::thread> excess_threads;
+        for (int i = kManualClaimCap; i < 40; i++) {
+            excess_threads.emplace_back([&, i]() {
+                auto t0 = std::chrono::steady_clock::now();
+                int rc = net_transport_connect(
+                    ct, "127.0.0.1", (uint16_t)(19100 + i));
+                auto ms = std::chrono::duration_cast<
+                    std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                long long prev = excess_max_ms.load();
+                while (ms > prev &&
+                       !excess_max_ms.compare_exchange_weak(
+                           prev, ms)) {}
+                if (rc != 0) excess_failures++;
+            });
+        }
+        for (auto& th : excess_threads) th.join();
+        CHECK(excess_failures.load() == 40 - kManualClaimCap,
+              "excess manual claims not all rejected");
+        CHECK(excess_max_ms.load() < 1000,
+              "excess manual claims not rejected immediately");
+        CHECK(manual_done.load() == 0,
+              "manual claims released before excess check");
+        NetTransportStats c_mid{};
+        net_transport_get_stats(ct, &c_mid);
+        CHECK(c_mid.connections_rejected ==
+                  c_before.connections_rejected +
+                      (40 - kManualClaimCap),
+              "claim-cap rejected count not exact");
+        CHECK(c_mid.connects_failed ==
+                  c_before.connects_failed +
+                      (40 - kManualClaimCap),
+              "manual local-admission failure count not exact");
+
+        /* 自动预留：手动额度占满时，discovery 自动建连
+         * 仍须连入合法同钥对端，且不新增拒绝/失败计数。 */
+        MessageBus* bus_srv = nullptr;
+        NetworkTransport* srv = nullptr;
+        if (!local_ip.empty()) {
+            bus_srv = message_bus_create("net_test_r12srv");
+            srv = net_transport_create(
+                local_ip.c_str(), 17887, bus_srv, nullptr);
+            CHECK(srv != nullptr, "create claim reserve server");
+            CHECK(net_transport_set_auth_psk(srv, kPsk) == 0,
+                  "set psk claim reserve server failed");
+            CHECK(net_transport_start(srv) == 0,
+                  "start claim reserve server");
+            BeaconOpts peer;
+            peer.name = "zzz_r12peer";
+            peer.pid = 4312;
+            peer.port = 17887;
+            auto ppkt = build_beacon(peer);
+            struct sockaddr_in from_peer{};
+            from_peer.sin_family = AF_INET;
+            from_peer.sin_port = htons(5505);
+            inet_pton(AF_INET, local_ip.c_str(),
+                      &from_peer.sin_addr);
+            discovery_handle_packet(dm_c, ppkt.data(),
+                                    ppkt.size(), &from_peer);
+            bool auto_connected = false;
+            for (int i = 0; i < 100; i++) {
+                if (net_transport_connection_count(ct) == 1) {
+                    auto_connected = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(auto_connected,
+                  "auto-connect starved by manual claims");
+            CHECK(manual_done.load() == 0,
+                  "auto-connect only succeeded after manual release");
+            NetTransportStats c_auto{};
+            net_transport_get_stats(ct, &c_auto);
+            CHECK(c_auto.connections_rejected ==
+                      c_mid.connections_rejected,
+                  "auto reserve connect was rejected");
+            CHECK(c_auto.connects_failed ==
+                      c_mid.connects_failed,
+                  "auto reserve connect polluted failure count");
+        } else {
+            std::printf("[test] no non-loopback IPv4, "
+                        "claim reserve segment skipped\n");
+        }
+
+        for (auto& th : manual_threads) th.join();
         auto elapsed = std::chrono::duration_cast<
             std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        CHECK(failures.load() == 40,
-              "claim-cap silent connects not all failed");
-        NetTransportStats cst{};
-        net_transport_get_stats(ct, &cst);
-        CHECK(cst.connections_rejected >= 1,
-              "in-flight claim cap never rejected");
+            std::chrono::steady_clock::now() - manual_t0).count();
+        CHECK(manual_failures.load() == kManualClaimCap,
+              "admitted manual silent connects not all failed");
+        CHECK(manual_min_ms.load() >= 1500,
+              "admitted manual claims did not wait handshake");
         CHECK(elapsed < 4000, "claim-cap segment too slow");
+        NetTransportStats c_after{};
+        net_transport_get_stats(ct, &c_after);
+        CHECK(c_after.connections_rejected ==
+                  c_before.connections_rejected +
+                      (40 - kManualClaimCap),
+              "final claim-cap rejected count not exact");
+        CHECK(c_after.connects_failed ==
+                  c_before.connects_failed + 40,
+              "final claim-cap failure count not exact");
+        if (srv) {
+            CHECK(net_transport_connection_count(ct) == 1,
+                  "auto reserve connection lost");
+            net_transport_stop(srv);
+            net_transport_destroy(srv);
+            message_bus_destroy(bus_srv);
+        }
         for (int fd : listeners) close(fd);
         net_transport_stop(ct);
         net_transport_destroy(ct);
+        discovery_destroy(dm_c);
         message_bus_destroy(bus_c);
+    }
+
+    /* R12 本地准入不污染自动退避：连接表被 32 条手动
+     * 连接占满时，自动目标每次尝试都是本地准入拒绝，
+     * 不得增 failures 进指数退避、不得计 connects_failed；
+     * 释放一个槽后自动建连须在短间隔重试内连入（旧
+     * 口径 failures 累积后退避可达秒级以上）。 */
+    {
+        std::string local_ip;
+        struct ifaddrs* ifs = nullptr;
+        if (getifaddrs(&ifs) == 0) {
+            for (auto* ifa = ifs; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr ||
+                    ifa->ifa_addr->sa_family != AF_INET ||
+                    (ifa->ifa_flags & IFF_LOOPBACK))
+                    continue;
+                char buf[INET_ADDRSTRLEN] = {};
+                auto* sin = (struct sockaddr_in*)ifa->ifa_addr;
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf,
+                              sizeof(buf))) {
+                    local_ip = buf;
+                    break;
+                }
+            }
+            freeifaddrs(ifs);
+        }
+        if (!local_ip.empty()) {
+            int listeners[NET_MAX_CONNECTIONS];
+            for (int i = 0; i < NET_MAX_CONNECTIONS; i++) {
+                listeners[i] = socket(AF_INET, SOCK_STREAM, 0);
+                CHECK(listeners[i] >= 0,
+                      "local-admission listen socket");
+                int reuse = 1;
+                setsockopt(listeners[i], SOL_SOCKET,
+                           SO_REUSEADDR, &reuse, sizeof(reuse));
+                struct sockaddr_in saddr{};
+                saddr.sin_family = AF_INET;
+                saddr.sin_port =
+                    htons((uint16_t)(19200 + i));
+                inet_pton(AF_INET, "127.0.0.1",
+                          &saddr.sin_addr);
+                CHECK(bind(listeners[i],
+                           (struct sockaddr*)&saddr,
+                           sizeof(saddr)) == 0 &&
+                      listen(listeners[i], 4) == 0,
+                      "local-admission listen failed");
+            }
+            MessageBus* bus_a = message_bus_create(
+                "net_test_r12local");
+            DiscoveryManager* dm_a = discovery_create(
+                "aaa_r12local", CAP_SUBSCRIBER);
+            NetworkTransport* a = net_transport_create(
+                "127.0.0.1", 17889, bus_a, dm_a);
+            CHECK(a != nullptr, "create local-admission");
+            CHECK(net_transport_start(a) == 0,
+                  "start local-admission");
+            for (int i = 0; i < NET_MAX_CONNECTIONS; i++) {
+                CHECK(net_transport_connect(
+                          a, "127.0.0.1",
+                          (uint16_t)(19200 + i)) == 0,
+                      "fill peer table manual connect failed");
+            }
+            CHECK(net_transport_connection_count(a) ==
+                      NET_MAX_CONNECTIONS,
+                  "peer table not full for local-admission");
+
+            MessageBus* bus_srv = message_bus_create(
+                "net_test_r12localsrv");
+            NetworkTransport* srv = net_transport_create(
+                local_ip.c_str(), 17888, bus_srv, nullptr);
+            CHECK(srv != nullptr,
+                  "create local-admission server");
+            CHECK(net_transport_start(srv) == 0,
+                  "start local-admission server");
+            NetTransportStats a_before{};
+            net_transport_get_stats(a, &a_before);
+            BeaconOpts peer;
+            peer.name = "zzz_r12localpeer";
+            peer.pid = 4313;
+            peer.port = 17888;
+            auto ppkt = build_beacon(peer);
+            struct sockaddr_in from_peer{};
+            from_peer.sin_family = AF_INET;
+            from_peer.sin_port = htons(5505);
+            inet_pton(AF_INET, local_ip.c_str(),
+                      &from_peer.sin_addr);
+            discovery_handle_packet(dm_a, ppkt.data(),
+                                    ppkt.size(), &from_peer);
+            usleep(900000);
+            NetTransportStats a_blocked{};
+            net_transport_get_stats(a, &a_blocked);
+            CHECK(a_blocked.connections_rejected >=
+                      a_before.connections_rejected + 2,
+                  "auto local-admission retries not happening");
+            CHECK(a_blocked.connects_failed ==
+                      a_before.connects_failed,
+                  "auto local-admission polluted connects_failed");
+            CHECK(net_transport_connection_count(a) ==
+                      NET_MAX_CONNECTIONS,
+                  "auto connected despite full peer table");
+
+            auto free_t0 = std::chrono::steady_clock::now();
+            CHECK(net_transport_disconnect(
+                      a, "127.0.0.1", 19200) == 0,
+                  "free one peer slot failed");
+            bool auto_connected = false;
+            while (std::chrono::duration_cast<
+                       std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() -
+                       free_t0).count() < 3000) {
+                if (net_transport_connection_count(a) ==
+                        NET_MAX_CONNECTIONS) {
+                    auto_connected = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            auto free_elapsed = std::chrono::duration_cast<
+                std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - free_t0).count();
+            CHECK(auto_connected,
+                  "auto did not connect after slot freed");
+            CHECK(free_elapsed < 700,
+                  "auto local-admission backoff polluted");
+            NetTransportStats a_after{};
+            net_transport_get_stats(a, &a_after);
+            CHECK(a_after.connects_failed ==
+                      a_before.connects_failed,
+                  "auto local-admission failure count changed");
+            net_transport_stop(srv);
+            net_transport_destroy(srv);
+            message_bus_destroy(bus_srv);
+            for (int fd : listeners) close(fd);
+            net_transport_stop(a);
+            net_transport_destroy(a);
+            discovery_destroy(dm_a);
+            message_bus_destroy(bus_a);
+        } else {
+            std::printf("[test] no non-loopback IPv4, "
+                        "local-admission segment skipped\n");
+        }
     }
 
     std::printf("network transport boundary tests: PASS\n");

@@ -136,18 +136,28 @@
  * 汰它（R10 两席亲跑实锤），R11 加淘汰宽限：入表
  * 后 NET_AUTH_EVICT_GRACE_MS（握手预算一半）内不可
  * 淘汰，候选取宽限外最新者；无可淘汰者（全表宽限
- * 内）时新连接拒绝、子上限硬顶，靠退避重试——被拒
- * 连接不入表不刷新表龄，表内 peer 必然老化出宽限，
- * 重试必在宽限量级内连入（自动建连退避 500ms 起）。
- * 代价明说：宽限内新连接可能被拒（旧口径淘汰最新
- * 必接纳），手动 connect 须重试；超宽限仍未完成握
- * 手的慢合法者与静默洪水不可区分，仍可被淘汰，靠
- * 重试胜出，不宣称根除。出站预检放行不预留槽：总
- * 表满含未认证时并发手动 connect 各自先握手、发布
- * 时逐个淘汰/拒绝；在途建连 claim 上限
- * NET_MAX_CONNECTIONS 个不同目标，fd 放大有界（自
- * 动目标另有 128 期望上限、worker 池 8 并发）。淘汰计
- * connections_rejected。
+ * 内）时新连接拒绝、子上限硬顶，靠退避重试。重试
+ * 保证的边界（R12 收窄，旧「必胜」只对静止洪水成
+ * 立）：被拒连接不入表、不刷新表龄；若洪水在任一
+ * 宽限窗内的新准入少于子上限（持续 churn 准入率
+ * < NET_MAX_UNAUTH_CONNECTIONS/宽限，默认 <16/s），
+ * 表内必然出现宽限外可淘汰者或空槽，合法重试在宽
+ * 限量级内连入，且其握手须在宽限内完成才免疫淘汰。
+ * 持续 churn 准入率达到/超过该阈值时，攻击者可让
+ * 全表长期停在宽限内并抢占每个老化槽，合法重试仍
+ * 可被饿死；超宽限慢握手同样可被淘汰。无 per-source
+ * 公平性/身份区分时不宣称根除。代价明说：宽限内新
+ * 连接可能被拒（旧口径淘汰最新必接纳），手动 connect
+ * 须重试。出站预检放行不预留连接槽：总表满含未认
+ * 证时并发 connect 各自先握手、发布时逐个淘汰/拒
+ * 绝；但在途 claim 分账预留（R12）：不同目标 claim
+ * 总上限 NET_MAX_CONNECTIONS，手动 owner 至多占
+ * NET_MAX_CONNECTIONS-8 个，给 8 个自动 worker 留额
+ * 度，手动洪水不能占满自动建连。claim 上限、本地
+ * 连接表满/无可淘汰者属于本地准入拒绝：计
+ * connections_rejected，不污染自动目标 failures 指数
+ * 退避（短间隔重试）；手动调用仍据实返回 -1。淘汰
+ * 同计 connections_rejected。
  * connection_count 只数已认
  * 证（可投递/可出站）连接，未认证 peer 不冒充已连接。
  * 未配 PSK 时信任模型不变：白名单只限制「能注入哪些
@@ -190,12 +200,13 @@ extern "C" {
 #define NET_AUTH_PSK_MAX_LEN        128
 #define NET_AUTH_TIMEOUT_MS         2000
 #define NET_MAX_UNAUTH_CONNECTIONS  16
-/* 未认证淘汰宽限（R11）：入表后 NET_AUTH_EVICT_GRACE_MS
- * 内不可被淘汰，候选取宽限外最新者；无可淘汰者时新
- * 连接拒绝（子上限硬顶）靠退避重试——被拒连接不入表
- * 不刷新表龄，表内 peer 必然老化出宽限，重试必胜。
- * 宽限取握手预算一半：合法握手在宽限内完成即免疫
- * churn 淘汰，超宽限仍未完成者与静默洪水不可区分。 */
+/* 未认证淘汰宽限（R11/R12）：accept 后
+ * NET_AUTH_EVICT_GRACE_MS 内不可被淘汰，候选取宽限外
+ * 最新者；无可淘汰者时新连接拒绝（子上限硬顶）靠退
+ * 避重试。重试保证仅在洪水准入率低于子上限/宽限
+ * （默认 <16/s）且合法握手宽限内完成时成立；持续高
+ * 速 churn 可维持全表宽限内并饿死重试，不宣称根除。
+ * 宽限取握手预算一半。 */
 #define NET_AUTH_EVICT_GRACE_MS     1000
 /* 单 peer 单周期 drain 预算：合法帧洪水不得无界持 peers_mutex。 */
 #define NET_DRAIN_MAX_FRAMES_PER_CYCLE 64
@@ -361,11 +372,11 @@ typedef struct {
     uint64_t send_errors;
     uint64_t msgs_rejected_topic;   /**< 入站 topic 不在白名单/敏感未授权 */
     uint64_t msgs_rejected_frame;   /**< 入站帧头/长度非法（连接随之关闭） */
-    uint64_t connections_rejected;  /**< 超 NET_MAX_CONNECTIONS 被拒连接 */
+    uint64_t connections_rejected;  /**< 本地准入拒绝/淘汰：连接表或 claim 上限、无可淘汰未认证者（R12） */
     uint64_t peers_timed_out;       /**< 空闲/半帧超时被回收的 peer */
     uint64_t connects_deduped;      /**< 并发/重复 connect 被 claim/队列去重 */
     uint64_t connects_queue_dropped; /**< 自动建连队列满被丢弃（R3；目标保留待对账重试） */
-    uint64_t connects_failed;        /**< connect 失败（含超时/拒绝/非运行态） */
+    uint64_t connects_failed;        /**< connect 失败（含超时/对端拒绝/非运行态/手动本地准入拒绝；自动本地准入拒绝不计、不进退避，R12） */
     uint64_t connects_dropped_not_running; /**< 非运行态自动建连被丢弃（R4） */
     uint64_t connects_departed_closed; /**< 离开拓扑的自动出站/关联入站 peer 被对账回收（R5/R6） */
     uint64_t connects_flap_backoffs;   /**< 短命断开/短命 departed 按失败记账退避次数（R5/R7） */

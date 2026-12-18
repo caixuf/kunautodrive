@@ -329,6 +329,10 @@ struct PeerConn {
      * connect_impl 内同步完成握手后才入表，恒 true。 */
     bool                   authenticated = true;
     uint8_t                auth_server_nonce[32] = {};
+    /* R12：宽限起点显式记账，不再由 deadline 反推
+     * （deadline 语义/预算变化时反推会静默漂移）。
+     * 入站 peer 入表时置位；出站恒 0。 */
+    uint64_t               accept_ms = 0;
     uint64_t               auth_deadline_ms = 0;
     std::string            auth_tx;
 };
@@ -494,6 +498,10 @@ struct NetworkTransport {
          * 唤醒前关闭这条 auto peer，手动成功却无连接。
          * 持 peers_mutex 读写。 */
         bool manual_pin = false;
+        /* R12 claim 分账：owner 是手动还是自动。手动
+         * owner 有独立上限，给自动 worker 预留额度，
+         * 手动并发洪水不能占满自动建连。持 peers_mutex。 */
+        bool owner_auto = false;
     };
     std::unordered_map<std::string, std::shared_ptr<ConnectClaim>>
         connect_claims;  /* 持 peers_mutex */
@@ -933,30 +941,31 @@ static int count_unauth_locked(NetworkTransport* t) {
  * （两席亲跑实锤）；改淘汰最新者后洪水后来者踢自己
  * 人，先到的合法握手不被后到洪水挤掉。R11 宽限修
  * 正另一半形态：合法者后到时一度是最新者，下一条
- * churn 连接确定性淘汰它（R10 两席亲跑实锤，退避重
- * 试在 churn 间隔短于握手延迟时也赢不了）——入表后
- * NET_AUTH_EVICT_GRACE_MS 内不可淘汰，候选取宽限外
- * 最新者；无可淘汰者时返回 false，调用方拒绝新连接
- * （子上限硬顶，被拒者不入表不刷新表龄，表内 peer
- * 必然老化出宽限，退避重试必胜）。残余明说：超宽限
- * 仍未完成握手的慢合法者与静默洪水在应答到达前不
- * 可区分，仍可被淘汰，靠重试胜出，不宣称根除。
+ * churn 连接确定性淘汰它（R10 两席亲跑实锤）——accept
+ * 后 NET_AUTH_EVICT_GRACE_MS 内不可淘汰，候选取宽限
+ * 外最新者；无可淘汰者时返回 false，调用方拒绝新连
+ * 接（子上限硬顶）。重试保证边界（R12 收窄）：被拒
+ * 者不入表不刷新表龄；洪水任一宽限窗新准入少于子
+ * 上限（持续 churn <16/s）时表内必然出现可淘汰者/
+ * 空槽，合法重试连入且握手宽限内完成即免疫。持续
+ * churn 准入率达到阈值可维持全表宽限内并抢占老化
+ * 槽，仍可饿死重试；超宽限慢合法者与静默洪水不可
+ * 区分，仍可被淘汰。不宣称根除。
  * close_peer 在上方已定义。 */
 static bool evict_newest_unauth_locked(NetworkTransport* t) {
     uint64_t now_ms = monotonic_ms();
     PeerConn* newest = nullptr;
     for (auto* peer : t->peers) {
         if (!is_unauth_inbound(peer)) continue;
-        /* deadline = accept 时刻 + 握手预算；宽限内
-         * （accept 后 NET_AUTH_EVICT_GRACE_MS）不可淘汰。 */
-        uint64_t accept_ms =
-            peer->auth_deadline_ms - NET_AUTH_TIMEOUT_MS;
-        if (now_ms - accept_ms < NET_AUTH_EVICT_GRACE_MS)
+        /* 宽限起点只认显式 accept_ms（R12），不由
+         * deadline 反推。accept_ms=0 是不变量破坏，
+         * fail-safe 按宽限内处理不误淘汰。 */
+        if (peer->accept_ms == 0 ||
+            now_ms - peer->accept_ms < NET_AUTH_EVICT_GRACE_MS)
             continue;
-        /* 宽限外最大 deadline 者最新；同毫秒 tie 取表
+        /* 宽限外最大 accept_ms 者最新；同毫秒 tie 取表
          * 内靠后者（push_back 顺序）。 */
-        if (!newest ||
-            peer->auth_deadline_ms >= newest->auth_deadline_ms)
+        if (!newest || peer->accept_ms >= newest->accept_ms)
             newest = peer;
     }
     if (!newest) return false;
@@ -1013,10 +1022,10 @@ static void accept_thread_fn(NetworkTransport* t) {
              * 径：未认证达子上限、或总表满且存在未认证
              * peer 时，先淘汰宽限外最新未认证给新连接让
              * 位，再查总上限。无可淘汰者（未认证全在宽
-             * 限内）时拒绝新连接、子上限硬顶：被拒者不
-             * 入表不刷新表龄，表内 peer 必然老化出宽限，
-             * 退避重试必在宽限量级内连入；已入表的合法
-             * 握手宽限内免疫 churn 淘汰。淘汰与拒绝均计
+             * 限内）时拒绝新连接、子上限硬顶。重试保证
+             * 仅限洪水准入率低于子上限/宽限且合法握手
+             * 宽限内完成（R12，见 helper/头文件）；持续
+             * 高速 churn 仍可饿死。淘汰与拒绝均计
              * connections_rejected。 */
             int active = reap_and_count_active(t);
             std::string accept_psk = auth_psk_snapshot(t);
@@ -1053,7 +1062,8 @@ static void accept_thread_fn(NetworkTransport* t) {
             peer->active = true;
             peer->outbound = false;
             peer->discovery_associated = associated;
-            peer->last_recv_ms = monotonic_ms();
+            peer->accept_ms = monotonic_ms();
+            peer->last_recv_ms = peer->accept_ms;
             /* R7：配了 PSK 即发挑战并置未认证，握手完成前
              * 不投递/不出站（drain/bridge 双门）。随机源
              * 失败 fail-closed 关连接，不发可预测 nonce。 */
@@ -1067,7 +1077,7 @@ static void accept_thread_fn(NetworkTransport* t) {
                 }
                 peer->authenticated = false;
                 peer->auth_deadline_ms =
-                    monotonic_ms() + NET_AUTH_TIMEOUT_MS;
+                    peer->accept_ms + NET_AUTH_TIMEOUT_MS;
                 peer->auth_tx.append("KNA1", 4);
                 peer->auth_tx.append(
                     (const char*)peer->auth_server_nonce,
@@ -1125,6 +1135,11 @@ static int connect_impl(NetworkTransport* t, const char* host,
 static constexpr size_t kConnectQueueMax = 128;
 static constexpr size_t kAutoTargetsMax = 128;
 static constexpr int    kConnectWorkers = 8;
+/* connect_impl 内部结果：本地准入拒绝（claim/连接表
+ * 上限、无可淘汰者）与对端/网络失败分账（R12）。
+ * 自动 worker 见此不增 failures 指数退避、短间隔重
+ * 试；公开 API 映射为 -1。 */
+static constexpr int    kConnectLocalAdmission = -2;
 static constexpr uint64_t kReconcileIntervalMs = 1000;
 /* 连接存活满此窗才清 failures 退避记忆（R5）。 */
 static constexpr uint64_t kAutoHealthyMs = 10000;
@@ -1607,6 +1622,17 @@ static void connect_worker_fn(NetworkTransport* t) {
                      * 短命断开由对账按失败记账。 */
                     it->second.connected = true;
                     it->second.connected_since_ms = monotonic_ms();
+                } else if (rc == kConnectLocalAdmission &&
+                           t->lifecycle.load() ==
+                               NetworkTransport::Lifecycle::kRunning) {
+                    /* 本地准入拒绝不是目标失败（R12）：
+                     * claim/连接表容量是本机瞬时状态，
+                     * 不增 failures、不进指数退避，200ms
+                     * 后重试；旧口径手动 claim 占满或表满
+                     * 一次即可把自动目标退避污染到 30s。 */
+                    it->second.connected = false;
+                    it->second.next_attempt_ms =
+                        monotonic_ms() + 200;
                 } else if (t->lifecycle.load() ==
                            NetworkTransport::Lifecycle::kRunning) {
                     it->second.connected = false;
@@ -1797,9 +1823,13 @@ static int connect_impl(NetworkTransport* t, const char* host,
             if (!auto_managed) claim->manual_pin = true;
             t->stats.connects_deduped++;
             t->connect_claim_cv.wait(lock, [&claim] { return claim->done; });
-            if (claim->result != 0) {
+            if (claim->result != 0 &&
+                !(auto_managed &&
+                  claim->result == kConnectLocalAdmission)) {
+                /* 自动等待者遇本地准入拒绝不计目标失败
+                 * （R12）；手动等待者仍计 connects_failed。 */
                 t->stats.connects_failed++;
-            } else if (!auto_managed) {
+            } else if (claim->result == 0 && !auto_managed) {
                 /* 双保险：owner 已落 pin，这里对仍活跃的
                  * peer 再确认一次（同锁，无竞态）。 */
                 for (auto* peer : t->peers) {
@@ -1810,17 +1840,30 @@ static int connect_impl(NetworkTransport* t, const char* host,
             }
             return claim->result;
         }
-        /* R11 在途建连上限：不同目标 claim 至多
-         * NET_MAX_CONNECTIONS 个，每 claim owner 持一
-         * fd，fd 放大有界（R10 架构席 G2：预检放行不
-         * 预留槽，并发手动 connect 原由调用方并发度
-         * 决定 fd 数）。同目标等待者不新增 claim 不受
-         * 限；自动 worker 池 8 并发远低于上限。 */
-        if (t->connect_claims.size() >=
-                (size_t)NET_MAX_CONNECTIONS) {
-            t->stats.connections_rejected++;
-            t->stats.connects_failed++;
-            return -1;
+        /* R11 在途建连上限 + R12 分账预留：不同目标
+         * claim 总数至多 NET_MAX_CONNECTIONS，每 owner
+         * 持一 fd，fd 放大有界。手动 owner 至多占
+         * NET_MAX_CONNECTIONS-kConnectWorkers 个，给
+         * 自动 worker 池留额度——旧口径 32 个手动 claim
+         * 可占满、自动建连被拒且 failures 退避被污染。
+         * 同目标等待者不新增 claim 不受限。本地准入拒
+         * 绝计 connections_rejected；自动不计
+         * connects_failed、不进指数退避（worker 分账）。 */
+        {
+            size_t manual_claims = 0;
+            for (const auto& kv : t->connect_claims)
+                if (!kv.second->owner_auto) manual_claims++;
+            bool claim_full =
+                t->connect_claims.size() >=
+                    (size_t)NET_MAX_CONNECTIONS ||
+                (!auto_managed &&
+                 manual_claims >= (size_t)(NET_MAX_CONNECTIONS -
+                                           kConnectWorkers));
+            if (claim_full) {
+                t->stats.connections_rejected++;
+                if (!auto_managed) t->stats.connects_failed++;
+                return kConnectLocalAdmission;
+            }
         }
         /* R9：总表满但含未认证入站时不预先拒绝出站建
          * 连——未认证洪水不该饿死本端主动连接，发布时
@@ -1831,13 +1874,16 @@ static int connect_impl(NetworkTransport* t, const char* host,
             if (active >= NET_MAX_CONNECTIONS) {
                 int unauth = count_unauth_locked(t);
                 if (active - unauth >= NET_MAX_CONNECTIONS) {
+                    /* 本地表真占满：本地准入拒绝分账，
+                     * 自动不污染 failures 退避（R12）。 */
                     t->stats.connections_rejected++;
-                    t->stats.connects_failed++;
-                    return -1;
+                    if (!auto_managed) t->stats.connects_failed++;
+                    return kConnectLocalAdmission;
                 }
             }
         }
         claim = std::make_shared<NetworkTransport::ConnectClaim>();
+        claim->owner_auto = auto_managed;
         t->connect_claims[claim_key] = claim;
     }
     /* 所有失败路径统一收尾 claim：等待者同报失败。 */
@@ -2048,8 +2094,9 @@ static int connect_impl(NetworkTransport* t, const char* host,
         /* R9 发布让位 + R11 宽限：总表满且存在未认证
          * 入站时先淘汰宽限外最新未认证（本连接已完成
          * 握手证明对端，未认证洪水不该把它挤掉）；无
-         * 可淘汰者（全在宽限内）或已认证真占满则拒绝，
-         * 自动建连退避重试、手动须重试。淘汰计
+         * 可淘汰者（全在宽限内）或已认证真占满则拒绝：
+         * 本地准入拒绝分账（R12），自动短间隔重试且
+         * 不增 failures，手动须重试。淘汰计
          * connections_rejected。 */
         if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS)
             evict_newest_unauth_locked(t);
@@ -2057,14 +2104,14 @@ static int connect_impl(NetworkTransport* t, const char* host,
             t->stats.connections_rejected++;
             close(fd);
             delete peer;
-            t->stats.connects_failed++;
+            if (!auto_managed) t->stats.connects_failed++;
             auto it = t->connect_claims.find(claim_key);
             if (it != t->connect_claims.end() && it->second == claim)
                 t->connect_claims.erase(it);
-            claim->result = -1;
+            claim->result = kConnectLocalAdmission;
             claim->done = true;
             t->connect_claim_cv.notify_all();  /* 持锁 notify（R6） */
-            return -1;
+            return kConnectLocalAdmission;
         }
         /* peer 入表与 claim 完成同一临界区：等待者拿到
          * 0 时连接确实已在表内。手动等待者的 pin 意图
@@ -2433,7 +2480,9 @@ int net_transport_set_auth_psk(NetworkTransport* t, const char* psk) {
 }
 
 int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) {
-    return connect_impl(t, host, port, NET_CONNECT_TIMEOUT_MS, false);
+    int rc = connect_impl(t, host, port,
+                          NET_CONNECT_TIMEOUT_MS, false);
+    return rc == 0 ? 0 : -1;  /* 内部本地准入码不外泄 */
 }
 
 int net_transport_disconnect(NetworkTransport* t, const char* host, uint16_t port) {
