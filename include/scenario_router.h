@@ -11,6 +11,7 @@ extern "C" {
 #define ROUTER_MAX_LANES   8192    /* 完整 city_grid：5200 lane */
 #define ROUTER_MAX_EDGES   32768   /* 完整 city_grid：~2 万有向边 */
 #define ROUTER_MAX_PATH    256
+#define ROUTER_MAX_LANE_IDX 10000  /* lane_idx 域上界（含对向 +100 偏移）；域外拒绝防 abs 差溢出 UB */
 
 /* lane id 域契约（2026-12-18 ⑮第二块收口）：id 必须是
  * [0, ROUTER_MAX_LANES) 内唯一整数。A* 的 g_score/parent/closed
@@ -74,7 +75,8 @@ void router_graph_free(RouterGraph* g);
 
 /**
  * 添加车道段。id 须在 [0, ROUTER_MAX_LANES) 且未被占用，
- * 坐标/speed_limit 须有限、speed_limit >= 0。
+ * 坐标/speed_limit 须有限、speed_limit >= 0、
+ * lane_idx 须在 [0, ROUTER_MAX_LANE_IDX]。
  * @return 0=成功，-1=参数非法/重复 id/图满/未初始化（不写入）
  */
 int router_add_lane(RouterGraph* g, int id, double start_x, double end_x,
@@ -150,9 +152,11 @@ int router_lane_at(const RouterGraph* g, int road_id, int lane_idx, double x);
  * @param out_lane_count      输出已注册 lane 数（可 NULL；失败时为
  *                            失败前已注册数，图为部分构建状态，
  *                            调用方应 router_graph_free 后弃用）
- * @return 0=成功（可能 0 lane）；-1=JSON 解析失败/penalty 非法/
- *         lane 字符串 id 重复/数值字段溢出/图满或 OOM 导致
- *         部分构建（旧实现图满/OOM 也返回 0 冒充完整图）
+ * @return 0=成功（可能 0 lane；无 id lane/非 object edge/指向
+ *         图外的 successor 按 route 过滤口径跳过并计数 WARN）；
+ *         -1=JSON 解析失败/penalty 非法/lane 字符串 id 重复/
+ *         数值字段溢出/图满/OOM/端点合成 lane 超上限导致
+ *         部分构建（旧实现图满/OOM/合成截断也返回 0 冒充完整图）
  */
 int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                                double lane_change_penalty, int* out_lane_count);

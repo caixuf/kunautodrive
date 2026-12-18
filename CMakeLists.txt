@@ -1085,6 +1085,11 @@ target_link_libraries(test_scenario_router flowengine_core)
 target_link_libraries(test_scenario_router m)
 add_test(NAME scenario_router_tests COMMAND test_scenario_router)
 set_tests_properties(scenario_router_tests PROPERTIES TIMEOUT 10)
+# DBSCAN 第一刀负例（陈旧簇/坏点/截断/边界回收）
+add_executable(test_dbscan_cluster tests/test_dbscan_cluster.c)
+target_link_libraries(test_dbscan_cluster flowengine_core m)
+add_test(NAME dbscan_cluster_tests COMMAND test_dbscan_cluster)
+set_tests_properties(dbscan_cluster_tests PROPERTIES TIMEOUT 10)
 # D3-2: traffic_density scenario 契约单测
 add_executable(test_traffic_density_scenario tests/test_traffic_density_scenario.c)
 target_link_libraries(test_traffic_density_scenario flowengine_core)

@@ -12,6 +12,9 @@
 #include "scenario_router.h"
 #include <math.h>
 #include <stdio.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
 #include <string.h>
 
 static int g_passed = 0;
@@ -369,6 +372,65 @@ static void test_map_json_seq_and_dup(void) {
     PASS();
 }
 
+/* ⑮收口负例：端点合成截断 / lane_idx 极端 / 巨大代价哨兵 */
+static void test_synth_truncation_and_extremes(void) {
+    TEST("synth truncation / lane_idx domain / huge cost");
+    /* 1500 条无 lanes[] 边 × 2 合成 lane = 3000 > 2048 上限：
+     * 旧实现静默截断 rc=0 残图，现显式 -1 */
+    size_t cap = 1500 * 96 + 64;
+    char* json = (char*)malloc(cap);
+    ASSERT(json != NULL, "malloc json");
+    int off = snprintf(json, cap, "{\"edges\":[");
+    for (int i = 0; i < 1500; i++) {
+        off += snprintf(json + off, cap - (size_t)off,
+                        "%s{\"id\":%d,\"lanes\":2,\"nodes\":[[%d,0],[%d,0]]}",
+                        i ? "," : "", i, i * 100, i * 100 + 50);
+    }
+    snprintf(json + off, cap - (size_t)off, "]}");
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = -1;
+    ASSERT(router_build_from_map_json(&g, json, 8.0, &lane_count) == -1,
+           "synth truncation must fail, not rc=0 partial graph");
+    router_graph_free(&g);
+    free(json);
+
+    /* lane_idx 极端值：旧实现 abs(INT_MIN-1) 有符号溢出 UB */
+    router_graph_init(&g);
+    ASSERT(router_add_lane_xy(&g, 0, 0, 100, 0, 0, INT_MIN, 0, 20.0) == -1,
+           "lane_idx INT_MIN must reject");
+    ASSERT(router_add_lane_xy(&g, 0, 0, 100, 0, 0, INT_MAX, 0, 20.0) == -1,
+           "lane_idx INT_MAX must reject");
+    ASSERT(router_add_lane_xy(&g, 0, 0, 100, 0, 0, -1, 0, 20.0) == -1,
+           "negative lane_idx must reject");
+    ASSERT(g.lane_count == 0, "rejected extreme lanes must not register");
+    /* 巨大有限代价：哨兵 1e15 旧实现假报无路 */
+    for (int i = 0; i < 3; i++)
+        router_add_lane_xy(&g, i, i * 100.0, (i + 1) * 100.0, 0, 0, 0, 0, 20.0);
+    router_add_edge(&g, 0, 1, 0);
+    router_add_edge(&g, 1, 2, 0);
+    g.edges[0].cost = 6e14;
+    g.edges[1].cost = 6e14;
+    RouterPath p;
+    ASSERT(router_astar(&g, 0, 2, &p) == 0 && p.count == 3,
+           "huge finite cost path must be reachable");
+    ASSERT(fabs(p.total_cost - 1.2e15) < 1.0, "total 1.2e15, got %.1f",
+           p.total_cost);
+    router_graph_free(&g);
+
+    /* JSON index=INT_MIN 经建图同样显式失败不 UB */
+    static const char* EXTREME_IDX_JSON =
+        "{\"edges\":[{\"id\":0,\"lanes\":[{\"id\":\"a.lane.1\",\"direction\":1,"
+        "\"index\":-2147483648,\"centerline\":[[0,0],[100,0]],"
+        "\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    ASSERT(router_build_from_map_json(&g, EXTREME_IDX_JSON, 8.0,
+                                      &lane_count) == -1,
+           "JSON index INT_MIN must fail closed");
+    router_graph_free(&g);
+    PASS();
+}
+
 int main(void) {
     printf("=== scenario_router A* tests ===\n");
     test_straight_chain();
@@ -383,6 +445,7 @@ int main(void) {
     test_decrease_key_optimal();
     test_path_too_long();
     test_map_json_seq_and_dup();
+    test_synth_truncation_and_extremes();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
