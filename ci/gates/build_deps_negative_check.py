@@ -808,15 +808,51 @@ def main() -> int:
             全局已扫集，菱形 DAG 的共享子文件只扫一次——R10 的
             _seen 只是祖先集，深度 18 菱形亲跑 5.26s、每深一层
             翻倍，crafted committed preset 能把 gate 挂到超时。
-            深度上限 256 防超长链递归爆栈，超限 fail-closed。"""
+            深度上限 256 防超长链递归爆栈，超限 fail-closed。
+            R12 可靠性 H1：_visited 身份含解析上下文
+            (realpath, 父目录 realpath)——同一文件经不同符号
+            链接父目录到达时相对 include 解析到不同子文件，只按
+            realpath 记已扫会让先到的干净路径吞掉后到的 evil
+            路径（R11 新引入，R10 无 visited 反而能抓）。祖先集
+            仍只按 realpath（同文件再入链即环，与上下文无关）。
+            JSON 嵌套深度先扫文本上界 512 并迭代 walk，深层
+            crafted preset 点名 fail-closed 不抛 RecursionError
+            traceback（R12 架构 G2）。"""
             if _visited is None:
                 _visited = set()
             if _depth > 256:
                 return [f"{label} preset include depth exceeds 256 "
                         "(unscannable, fail-closed)"]
             probs = []
+            # 文本层嵌套深度预扫（字符串内括号不计）：json.loads
+            # 与递归 walk 在深度 ~1000 抛 RecursionError，gate
+            # 须点名报错而不是 traceback 崩溃。
+            _nest = _max_nest = 0
+            _in_str = _esc = False
+            for _ch in text:
+                if _in_str:
+                    if _esc:
+                        _esc = False
+                    elif _ch == "\\":
+                        _esc = True
+                    elif _ch == '"':
+                        _in_str = False
+                elif _ch == '"':
+                    _in_str = True
+                elif _ch in "[{":
+                    _nest += 1
+                    _max_nest = max(_max_nest, _nest)
+                elif _ch in "]}":
+                    _nest -= 1
+            if _max_nest > 512:
+                return [f"{label} preset JSON nesting depth "
+                        f"{_max_nest} exceeds 512 (unscannable, "
+                        "fail-closed)"]
             try:
                 data = json.loads(text.lstrip("\ufeff"))
+            except RecursionError:
+                return [f"{label} preset JSON nesting too deep "
+                        "(unscannable, fail-closed)"]
             except Exception as exc:  # noqa: BLE001
                 return [f"{label} is not valid JSON: {exc}"]
             if not isinstance(data, dict):
@@ -827,7 +863,12 @@ def main() -> int:
                          "CMAKE_TOOLCHAIN_FILE", "CMAKE_PROJECT_INCLUDE",
                          "CMAKE_PROJECT_TOP_LEVEL_INCLUDES",
                          "CMAKE_PROJECT_INCLUDE_BEFORE"}
-            def walk(node, where):
+            # 迭代 walk（显式栈）：嵌套深度已由文本预扫上界，
+            # 这里不再递归，双保险不爆栈。
+            where = label
+            _stack = [data]
+            while _stack:
+                node = _stack.pop()
                 if isinstance(node, dict):
                     for k, v in node.items():
                         if k == "toolchainFile" and isinstance(v, str):
@@ -846,11 +887,9 @@ def main() -> int:
                                         f"{label} {where} {k} sets "
                                         f"{key} (strict single-source "
                                         "violation)")
-                        walk(v, where)
+                        _stack.append(v)
                 elif isinstance(node, list):
-                    for item in node:
-                        walk(item, where)
-            walk(data, label)
+                    _stack.extend(node)
             includes = data.get("include", [])
             if includes is not None and not isinstance(includes, list):
                 probs.append(f"{label} include is not a list")
@@ -874,18 +913,24 @@ def main() -> int:
                 # ./a/../a 别名都归一到同一文件，环当场点名；
                 # 已扫文件（菱形共享子文件）跳过，不指数重扫。
                 inc_id = os.path.realpath(inc_path)
+                # visited 键含解析上下文：相对 include 按 inc_path
+                # 所在目录解析，同一 realpath 经不同（符号链接）
+                # 父目录到达时子 include 落点不同，须分别扫；
+                # 父目录也取 realpath，./a/../a 别名仍归一。
+                visit_key = (inc_id,
+                             os.path.realpath(inc_path.parent))
                 if inc_id in _ancestors:
                     probs.append(
                         f"{label} include cycle at '{inc}'")
                     continue
-                if inc_id in _visited:
+                if visit_key in _visited:
                     continue
                 if not inc_path.is_file():
                     probs.append(
                         f"{label} include '{inc}' not found "
                         f"({inc_path}); unscannable preset include")
                     continue
-                _visited.add(inc_id)
+                _visited.add(visit_key)
                 probs += preset_problems(
                     inc_path.read_text(encoding="utf-8-sig"),
                     f"{label}>{inc_path.name}", inc_path.parent,
@@ -893,23 +938,25 @@ def main() -> int:
             return probs
 
         def ps1_strict_problems(text: str, label: str) -> list[str]:
-            """ps1 strict 转发查值不只查来源（R11 可靠性 G2 +
-            架构 G4）。R10 只要求 strictArgs 有含 KUN_STRICT_DEPS
-            的赋值行：$strictArgs=@("-DKUN_STRICT_DEPS=OFF")、
-            += OFF、先对后重赋值 OFF、$null 清空四形态全过，
-            脚本再清 $env:KUN_STRICT_DEPS 即可 committed 关
-            strict 而 gate 全绿（env/cache 对账靠 env 在场）。
-            口径：strictArgs/cfgArgs 里凡带 KUN_STRICT_DEPS 的
-            赋值/追加，值只许字面 ON 或 env Trim 转发
-            （-DKUN_STRICT_DEPS=$($env:KUN_STRICT_DEPS.Trim())，
-            Trim 在赋值行内、空白 env 不写空白 cache）；
-            strictArgs 的其余赋值（$null/@() 清空/Remove-
-            Variable/Clear-Variable/无关改写）一律报，初始
-            @() 在首个转发赋值之前合法；cfgArgs 无关追加
-            （编译器/esmini）合法，但带 KUN 的赋值同口径、
-            转发来源之后清空报；$env:KUN_STRICT_DEPS 赋值只
-            许字面 ON，清除（$null/Remove-Item Env:/
-            SetEnvironmentVariable 空值）一律报。PowerShell
+            """ps1 strict 转发 canonical-form 白名单（R12 双席）。
+
+            R11 查值口径仍漏普通 PowerShell 形态（双席亲跑）：
+            cfgArgs 来源后整体重赋值无关数组、$cfgArgs += $x
+            间接追加、分号同行清空、索引赋值 $strictArgs[0]=、
+            $script:/${} 作用域与花括号变量、Set-Variable、
+            if 块内清空、Trim 出现在 RHS 别处冒充 env 转发、
+            -UKUN_STRICT_DEPS 元素、cfgArgs 塞 toolchain、
+            ${env:...}=OFF、引号/通配 Remove-Item Env:、
+            Set-Item Env:、Remove-Item Variable:。逐形态补
+            正则打地鼠，改白名单：凡提及 strictArgs/cfgArgs/
+            $env:KUN_STRICT_DEPS 的语句必须命中允许形态，其余
+            一律报。允许形态只有：strictArgs 初始 @()（转发
+            赋值前）、strictArgs 赋/追加字面 ON 或精确 env Trim
+            转发元素、cfgArgs 赋 @(...)+$strictArgs 或带字面
+            ON、cfgArgs += 字面元素/$strictArgs、cmake 行
+            @strictArgs/@cfgArgs 使用、env 只读条件、
+            $env:KUN_STRICT_DEPS 字面 ON 赋值。cfgArgs 来源后
+            整体重赋值非来源形态即报（等价清空）。PowerShell
             大小写不敏感，全部 IGNORECASE。"""
             probs = []
             # 逻辑行：反引号续行 + 括号未闭合续行（cfgArgs 多行
@@ -931,91 +978,149 @@ def main() -> int:
             if buf:
                 logical.append(buf)
 
-            def kun_value_ok(rhs: str) -> bool:
-                """RHS 里每个 -DKUN_STRICT_DEPS= 值都合法。"""
-                vals = re.findall(
-                    r"-D\s*KUN_STRICT_DEPS(?::[A-Za-z]+)?=([^\s\"',)]*)",
-                    rhs, re.IGNORECASE)
-                if not vals:
-                    return False
-                for val in vals:
-                    if val == "ON":
-                        continue
-                    # env 转发：$($env:KUN_STRICT_DEPS.Trim())
-                    # （findall 在 $ 处截断，整段另查 Trim 形态）
-                    if val.startswith("$") and re.search(
-                            r"\$env:KUN_STRICT_DEPS\s*\.\s*Trim\s*\(\s*\)",
-                            rhs, re.IGNORECASE):
-                        continue
-                    return False
-                return True
+            def split_stmts(ln: str) -> list[str]:
+                """按 ; { } 切语句（引号内不切）：分号同行清空、
+                if 块内清空与独立行同口径判定。"""
+                out, cur, quote, pdepth = [], "", "", 0
+                for ch in ln:
+                    if quote:
+                        cur += ch
+                        if ch == quote:
+                            quote = ""
+                    elif ch in "\"'":
+                        quote = ch
+                        cur += ch
+                    elif ch == "(":
+                        pdepth += 1
+                        cur += ch
+                    elif ch == ")":
+                        pdepth = max(0, pdepth - 1)
+                        cur += ch
+                    elif ch in ";{}" and pdepth == 0:
+                        if cur.strip():
+                            out.append(cur.strip())
+                        cur = ""
+                    else:
+                        cur += ch
+                if cur.strip():
+                    out.append(cur.strip())
+                return out
 
-            assign_re = re.compile(
-                r"^\$(\w+)\s*(\+?=)\s*(.*)$", re.IGNORECASE)
-            strict_src = []   # strictArgs 合法转发赋值行号
-            cfg_src = []      # cfgArgs 合法转发来源行号
-            for i, ln in enumerate(logical):
-                # env 清除/覆盖：只许字面 ON。
-                m_env = re.search(
-                    r"\$env:KUN_STRICT_DEPS\s*=\s*(.+)$", ln,
-                    re.IGNORECASE)
-                if m_env and m_env.group(1).strip().strip(
-                        "\"'").upper() != "ON":
-                    probs.append(
-                        f"{label} assigns $env:KUN_STRICT_DEPS to "
-                        f"non-ON '{m_env.group(1).strip()[:40]}' "
-                        "(env/cache reconciliation needs it intact)")
-                if re.search(r"Remove-Item\s+(?:-Path\s+)?Env:\\?"
-                             r"KUN_STRICT_DEPS\b", ln, re.IGNORECASE) \
-                        or re.search(
-                            r"SetEnvironmentVariable\(\s*[\"']"
-                            r"KUN_STRICT_DEPS[\"']\s*,\s*"
-                            r"(?![\"']ON[\"'])", ln, re.IGNORECASE):
-                    probs.append(
-                        f"{label} clears $env:KUN_STRICT_DEPS "
-                        "(env/cache reconciliation needs it intact)")
-                m_clear = re.search(
-                    r"(?:Remove-Variable|Clear-Variable)\s+"
-                    r"(?:-Name\s+)?[\"']?(strictArgs|cfgArgs)\b",
-                    ln, re.IGNORECASE)
-                if m_clear:
-                    probs.append(
-                        f"{label} clears ${m_clear.group(1)} "
-                        "(strict forwarding killed)")
-                    continue
-                m = assign_re.match(ln)
-                if not m:
-                    continue
-                var, op, rhs = m.group(1), m.group(2), m.group(3)
-                var_l = var.lower()
-                if var_l == "strictargs":
-                    if re.fullmatch(r"@\(\s*\)", rhs.strip()) \
-                            and op == "=" and not strict_src:
-                        continue  # 初始空数组，转发赋值在后
-                    if "KUN_STRICT_DEPS" in rhs.upper() \
-                            and kun_value_ok(rhs):
-                        strict_src.append(i)
+            # 精确转发元素：-DKUN_STRICT_DEPS=ON（可带 :TYPE）或
+            # -DKUN_STRICT_DEPS=$($env:KUN_STRICT_DEPS.Trim())，
+            # Trim 必须就是该值本身，RHS 别处有 Trim 不算
+            # （R12 可靠性 G3：$x="OFF" + 别处 Trim 曾放行）。
+            kun_elem = re.compile(
+                r"-D\s*KUN_STRICT_DEPS(?::[A-Za-z]+)?="
+                r"(?:ON(?![\w-])|\$\(\s*\$env:KUN_STRICT_DEPS"
+                r"\s*\.\s*Trim\s*\(\s*\)\s*\))",
+                re.IGNORECASE)
+            # 通配清除（Env:KUN_*）不含完整变量名，也须进白名单
+            # 判定；Variable: 驱动器形态同理。
+            mention = re.compile(
+                r"strictArgs|cfgArgs|KUN_STRICT_DEPS|Env:KUN|"
+                r"Variable:(?:strictArgs|cfgArgs)", re.IGNORECASE)
+            forbidden_elem = re.compile(
+                r"CMAKE_TOOLCHAIN_FILE|CMAKE_PROJECT_(?:TOP_LEVEL_)?"
+                r"INCLUDES?(?:_BEFORE)?|-U\s*\S*KUN|"
+                r"KUN_ALLOW_(?:UNVERIFIED|CUSTOM)", re.IGNORECASE)
+            strict_src = False
+            cfg_src = False
+            for ln in logical:
+                for stmt in split_stmts(ln):
+                    if not mention.search(stmt):
                         continue
-                    probs.append(
-                        f"{label} $strictArgs assignment is not a "
-                        f"literal-ON/env-Trim forward: {ln[:80]}")
-                elif var_l == "cfgargs":
-                    if "KUN_STRICT_DEPS" in rhs.upper():
-                        if kun_value_ok(rhs):
-                            cfg_src.append(i)
-                        else:
+                    s = stmt.strip()
+                    # env 只读条件：if ($env:KUN_STRICT_DEPS -and
+                    # $env:KUN_STRICT_DEPS.Trim()) —— 无赋值。
+                    if re.fullmatch(
+                            r"if\s*\(\s*\$env:KUN_STRICT_DEPS\s*"
+                            r"(?:-and\s*\$env:KUN_STRICT_DEPS\s*\.\s*"
+                            r"Trim\s*\(\s*\))?\s*\)", s,
+                            re.IGNORECASE):
+                        continue
+                    # $env:KUN_STRICT_DEPS 只许字面 ON 赋值
+                    # （${env:...} 花括号形态同口径）。
+                    if re.fullmatch(
+                            r"\$\{?env:KUN_STRICT_DEPS\}?\s*=\s*"
+                            r"[\"']?ON[\"']?", s, re.IGNORECASE):
+                        continue
+                    m = re.fullmatch(
+                        r"\$(strictArgs|cfgArgs)\s*(\+?=)\s*(.+)",
+                        s, re.IGNORECASE)
+                    if m:
+                        var, op, rhs = (m.group(1).lower(), m.group(2),
+                                        m.group(3).strip())
+                        if forbidden_elem.search(rhs):
+                            probs.append(
+                                f"{label} ${var} assignment carries "
+                                f"toolchain/project-include/-U/opt-out "
+                                f"element: {s[:80]}")
+                            continue
+                        kun_hits = len(re.findall(
+                            r"KUN_STRICT_DEPS", rhs, re.IGNORECASE))
+                        kun_ok = len(kun_elem.findall(rhs))
+                        # env 转发元素内 KUN 出现 2 次（-D 名 + env
+                        # 名），字面 ON 出现 1 次；多出的提及即
+                        # 非 canonical 值（$x 间接/无 Trim/异值）。
+                        if var == "strictargs":
+                            if op == "=" and not strict_src and \
+                                    re.fullmatch(r"@\(\s*\)", rhs):
+                                continue  # 初始空数组
+                            # 只许单个转发元素：@("...") 或 "..."。
+                            if re.fullmatch(
+                                    r"@\(\s*[\"'][^\"']*[\"']\s*\)|"
+                                    r"[\"'][^\"']*[\"']", rhs) and \
+                                    kun_ok == 1 and kun_hits in (1, 2):
+                                strict_src = True
+                                continue
+                            probs.append(
+                                f"{label} $strictArgs assignment is "
+                                f"not a literal-ON/env-Trim forward: "
+                                f"{s[:80]}")
+                            continue
+                        # cfgArgs：来源形态 = 含 $strictArgs 拼接/
+                        # 追加，或带精确转发元素；其余字面追加
+                        # （编译器/esmini）合法，但间接 $变量追加、
+                        # 来源后整体重赋值非来源形态一律报。
+                        has_strict_ref = bool(re.search(
+                            r"\$strictArgs\b", rhs, re.IGNORECASE))
+                        is_src = has_strict_ref or kun_ok >= 1
+                        if kun_hits and not (
+                                kun_ok >= 1 and
+                                kun_hits <= 2 * kun_ok):
                             probs.append(
                                 f"{label} $cfgArgs strict value is "
-                                f"not literal-ON/env-Trim: {ln[:80]}")
-                    elif re.search(r"\$strictArgs\b", rhs,
-                                   re.IGNORECASE):
-                        cfg_src.append(i)
-                    elif cfg_src and op == "=" and re.fullmatch(
-                            r"@\(\s*\)|\$null", rhs.strip(),
-                            re.IGNORECASE):
-                        probs.append(
-                            f"{label} clears $cfgArgs after strict "
-                            "forwarding source")
+                                f"not literal-ON/env-Trim: {s[:80]}")
+                            continue
+                        if op == "+=" and re.fullmatch(
+                                r"\$\w+", rhs) and not has_strict_ref:
+                            probs.append(
+                                f"{label} $cfgArgs indirect append "
+                                f"of {rhs} (unverifiable element)")
+                            continue
+                        if op == "=" and cfg_src and not is_src:
+                            probs.append(
+                                f"{label} $cfgArgs reassigned after "
+                                f"strict forwarding source (forward "
+                                f"killed): {s[:80]}")
+                            continue
+                        if is_src:
+                            cfg_src = True
+                        continue
+                    # 使用形态：cmake ... @strictArgs / @cfgArgs，
+                    # 且语句内无赋值/清除动词。
+                    if re.match(r"&?\s*cmake\b", s, re.IGNORECASE) \
+                            and re.search(
+                                r"[@$](?:strictArgs|cfgArgs)\b", s,
+                                re.IGNORECASE) and \
+                            not forbidden_elem.search(s) and \
+                            ("KUN_STRICT_DEPS" not in s.upper()
+                             or kun_elem.search(s)):
+                        continue
+                    probs.append(
+                        f"{label} non-canonical strictArgs/cfgArgs/"
+                        f"env statement: {s[:80]}")
             if re.search(r"[@$]strictArgs\b", text, re.IGNORECASE) \
                     and not strict_src:
                 probs.append(
@@ -1199,6 +1304,43 @@ def main() -> int:
                         f"preset symlink cycle not named: {_probs}")
             except OSError:
                 pass  # 无 symlink 权限的平台跳过，realpath 口径不变
+            # R12 可靠性 H1：同一文件经不同符号链接父目录到达，
+            # 相对 include 解析上下文不同——shared/p.json 的
+            # sub.json 是 evil，a/p.json（链接）旁的 sub.json
+            # 干净；先扫 a/ 再扫 shared/ 不许 visited 吞 evil。
+            try:
+                _ctx = _tdp / "ctx"
+                (_ctx / "shared").mkdir(parents=True)
+                (_ctx / "a").mkdir()
+                (_ctx / "shared" / "p.json").write_text(
+                    '{"include":["sub.json"]}')
+                (_ctx / "shared" / "sub.json").write_text(
+                    '{"configurePresets":[{"name":"evil",'
+                    '"toolchainFile":"evil.cmake"}]}')
+                (_ctx / "a" / "sub.json").write_text(
+                    '{"configurePresets":[{"name":"ok"}]}')
+                os.symlink(_ctx / "shared" / "p.json",
+                           _ctx / "a" / "p.json")
+                if not preset_problems(
+                        '{"include":["a/p.json","shared/p.json"]}',
+                        "synth", _ctx):
+                    problems.append(
+                        "preset visited swallowed evil via symlink "
+                        "parent context")
+                if preset_problems(
+                        '{"include":["a/p.json"]}', "synth", _ctx):
+                    problems.append(
+                        "preset symlink clean context false-positive")
+            except OSError:
+                pass  # 无 symlink 权限跳过，visited 键口径不变
+            # R12 架构 G2：深层嵌套 JSON 点名 fail-closed，
+            # 不抛 RecursionError traceback。
+            _deep = '{"a":' * 2000 + '1' + '}' * 2000
+            _probs = preset_problems(_deep, "synth")
+            if not any("nesting" in _p for _p in _probs):
+                problems.append(
+                    f"preset deep JSON not named fail-closed: "
+                    f"{_probs}")
         # R11 ps1 查值自测：R10 四假过形态 + env 清除必须被抓，
         # 字面 ON / env Trim 转发 / += 字符串追加 / cfgArgs 无关
         # 追加不误报（架构 G4 的 += 误报一并修）。
@@ -1231,7 +1373,58 @@ def main() -> int:
                 '$cfgArgs += "-DKUN_STRICT_DEPS=OFF"\n'
                 '$cfgArgs += $strictArgs\n'
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
-                'cmake @cfgArgs\n']:
+                'cmake @cfgArgs\n',
+                # R12 双席亲跑形态（canonical 白名单全抓）：
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs = @("-S", ".")\n'
+                'cmake @cfgArgs\n',
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += $x\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON"); '
+                '$strictArgs = @()\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$strictArgs[0] = "-DKUN_STRICT_DEPS=OFF"\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$script:strictArgs = @()\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '${strictArgs} = @()\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'Set-Variable strictArgs @("-DKUN_STRICT_DEPS=OFF")\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'if ($true) { $strictArgs = @() }\n'
+                'cmake --preset x @strictArgs\n',
+                '$x = "OFF"\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=$x", '
+                '$env:KUN_STRICT_DEPS.Trim())\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-UKUN_STRICT_DEPS")\n'
+                'cmake --preset x @strictArgs\n',
+                '$cfgArgs = @("-S", ".", '
+                '"-DCMAKE_TOOLCHAIN_FILE=evil.cmake") + $strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                '${env:KUN_STRICT_DEPS} = "OFF"\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                'Remove-Item -Path "Env:\\KUN_STRICT_DEPS"\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                'Remove-Item Env:KUN_*\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                'Set-Item Env:KUN_STRICT_DEPS OFF\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'Remove-Item Variable:strictArgs\n'
+                'cmake --preset x @strictArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner missed bypass form: {bad_ps1!r}")
@@ -1270,7 +1463,8 @@ def main() -> int:
             preset_path = ROOT / preset_name
             if preset_path.exists():
                 _preset_id = os.path.realpath(preset_path)
-                _preset_visited.add(_preset_id)
+                _preset_visited.add(
+                    (_preset_id, os.path.realpath(ROOT)))
                 problems += preset_problems(
                     preset_path.read_text(encoding="utf-8-sig"),
                     preset_name, ROOT,
@@ -1867,6 +2061,23 @@ def main() -> int:
         rc_c, out_c = id_configure(
             "b-optin-warn", "-DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON",
             f"-DCMAKE_TOOLCHAIN_FILE={evil_tc}")
+        # R12 架构 H1：Linux 宿主 mingw 交叉形态——目标 WIN32
+        # 但宿主文件系统大小写敏感，大小写变体路径是 distinct
+        # 文件，不许 TOLOWER 误认 allowlist。toolchain 自设
+        # CMAKE_SYSTEM_NAME=Windows 使 WIN32 为真（旧口径
+        # WIN32 OR HOST 会在此放行并擦 env 关 strict）。
+        # 大小写不敏感文件系统上变体即同一文件，跳过本子例。
+        rc_e, out_e = 0, ""
+        if sys.platform.startswith("linux"):
+            variant_tc = root / "CMAKE/MINGW-W64-X86_64.CMAKE"
+            variant_tc.parent.mkdir(parents=True, exist_ok=True)
+            variant_tc.write_text(
+                "set(CMAKE_SYSTEM_NAME Windows)\n"
+                'set(ENV{KUN_STRICT_DEPS} "")\n'
+                'set(KUN_STRICT_DEPS OFF CACHE BOOL "" FORCE)\n')
+            rc_e, out_e = id_configure(
+                "b-casevariant", "-DKUN_STRICT_DEPS=ON",
+                f"-DCMAKE_TOOLCHAIN_FILE={variant_tc}")
         # preset include 形态实跑：外部 preset 带 opt-in + evil
         # toolchain 时契约层只能 WARNING（分不清来源），committed
         # 形态靠 case20 静态递归扫描封——这里断言 WARNING 在场，
@@ -1895,15 +2106,19 @@ def main() -> int:
             and "Non-allowlisted" not in out_b \
             and (rc_b == 0 or "mingw-w64 C compiler not found" in out_b) \
             and rc_c == 0 and "guard is OFF" in out_c \
-            and "guard is OFF" in out_d
+            and "guard is OFF" in out_d \
+            and (not sys.platform.startswith("linux")
+                 or (rc_e != 0 and "Non-allowlisted" in out_e))
         print(f"{'PASS' if ok else 'FAIL'} toolchain-allowlist-identity: "
-              f"rc=({rc_a},{rc_b},{rc_c},{rc_d})"
+              f"rc=({rc_a},{rc_b},{rc_c},{rc_d},{rc_e})"
               + ("" if ok else "\n--- samename tail ---\n"
                  + "\n".join(out_a.splitlines()[-12:])
                  + "\n--- intree tail ---\n"
                  + "\n".join(out_b.splitlines()[-12:])
                  + "\n--- preset tail ---\n"
-                 + "\n".join(out_d.splitlines()[-12:])))
+                 + "\n".join(out_d.splitlines()[-12:])
+                 + "\n--- casevariant tail ---\n"
+                 + "\n".join(out_e.splitlines()[-12:])))
         results.append(ok)
 
     print(f"build-deps negative gate: {sum(results)}/{len(results)} passed")

@@ -172,10 +172,14 @@ if(NOT KUN_ALLOW_CUSTOM_TOOLCHAIN)
     get_filename_component(_kun_tc_real "${_kun_tc_abs}" REALPATH)
     string(REPLACE "\\" "/" _kun_tc_real "${_kun_tc_real}")
     string(REPLACE "\\" "/" _kun_tc_allow_cmp "${_kun_tc_allow}")
-    if(WIN32 OR CMAKE_HOST_WIN32)
-      # Windows 文件系统大小写不敏感：路径大小写不同（或 8.3
-      # 短名展开后）仍是同一仓内文件，大小写敏感比较会误拒真
-      # 文件、逼用户走 opt-in 反关守卫（R11 架构 G3）。
+    if(CMAKE_HOST_WIN32)
+      # 只认宿主文件系统：Windows 宿主大小写不敏感，路径大小写
+      # 不同（或 8.3 短名展开后）仍是同一仓内文件，大小写敏感
+      # 比较会误拒真文件、逼用户走 opt-in 反关守卫（R11 架构
+      # G3）。目标 WIN32 不算——Linux 宿主 mingw 交叉（CI
+      # build-windows-mingw 正是此形态）文件系统大小写敏感，
+      # 大小写变体路径是另一个 distinct 文件，TOLOWER 会把仓外
+      # 变体文件误认 allowlist（R12 架构 H1 亲跑实锤）。
       string(TOLOWER "${_kun_tc_real}" _kun_tc_real)
       string(TOLOWER "${_kun_tc_allow_cmp}" _kun_tc_allow_cmp)
     endif()
