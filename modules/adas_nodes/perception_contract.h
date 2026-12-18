@@ -189,23 +189,52 @@
  *      bool 或整数 0/1（expect_camera 另认 -1=自动），
  *      字符串/0.5/-1（road）等形态 init 失败点名——声明
  *      合法缺席写错形态与没声明不得同形。判定单源
- *      perception_expect_parse()。键名拼错仍不可见（无
- *      已知键表，登记后续）。
- *  10. 模型契约（R10 第一刀）：带病模型不得上岗发
- *      degraded=0 空帧。原生 CNN load 期验 version/形状
- *      与 precfg 对账/层链/kernel/stride/activation/权重
- *      有限/尾随字节（bev_cnn_model_contract_ok），ONNX
- *      in/out desc 与 precfg 对账（bev_onnx_bev_contract_ok，
- *      单入单出 [1,C,H,W]->[1,1,H,W]）；不合规 load 失败
- *      走既有 producer_fail/直通打标路径，OTA 热重载不合规
- *      保留旧模型。NaN 权重→热图 NaN→确证空帧的假清
- *      形态在 load 期封死，不靠 decode 阈值兜底。
+ *      perception_expect_parse()。键名拼错由 §11 已知键表
+ *      在 params 入口拒绝（R11，R10 登记后续已收）。
+ *  10. 模型契约（R10 第一刀，R11 补运行期三门）：带病模型
+ *      不得上岗发 degraded=0 空帧。原生 CNN load 期验
+ *      version/形状与 precfg 对账/层链/kernel/stride/
+ *      activation/权重有限/尾随字节
+ *      （bev_cnn_model_contract_ok），ONNX in/out desc 与
+ *      precfg 对账（bev_onnx_bev_contract_ok，单入单出
+ *      [1,C,H,W]->[1,1,H,W]，动态只许批维且只认 -1）；
+ *      不合规 load 失败走既有 producer_fail/直通打标路径，
+ *      OTA 热重载不合规保留旧模型。NaN 权重→热图 NaN→
+ *      确证空帧的假清形态在 load 期封死，不靠 decode
+ *      阈值兜底。运行期（R11）：
+ *      - 输出有限性门：权重有限不等于输出有限（有限大
+ *        权重×特征溢出 Inf、Inf-Inf=NaN，decode 阈值全假
+ *        仍是确证空帧假清）。forward 出口全扫描输出
+ *        （perception_floats_finite 单源），任一非有限整帧
+ *        producer_fail 停发/直通打标，不发空帧；decode
+ *        纵深同门且返回 -1 与确证空（0）可区分。
+ *      - forward 缓冲容量：入/出缓冲元素数随调用传入并
+ *        与模型形状对账（中间缓冲 buf_elems 同账），容量
+ *        不足/入出别名在读缓冲前拒绝——形状对账只验模型
+ *        与 precfg，验不了调用方实际分配。
+ *      - ONNX 批维：desc 动态批维只认 -1；forward 实际
+ *        输出形状逐维与 desc 对账（静态维精确、动态维
+ *        正值），元素数不得超调用方容量——同元素数异
+ *        形状（[2,1,H,W/2] 冒充 [1,1,H,W]）不得按热图读。
+ *  11. params JSON 入口（R11）：params_json 非空时必须是
+ *      合法 JSON 对象（尾随垃圾/数组/标量拒绝）、键不得
+ *      重复、键名必须在节点已知键表内（拼错/写错节点
+ *      init 失败点名，不静默回默认——mode 写错回
+ *      ground_truth、use_sensor_input 写错回直通都是
+ *      假源洗白面）、已知键类型与量程严格（bool 键只认
+ *      bool/0/1，数值键有限且在域、整数键须整数，字符串
+ *      键枚举/长度/后缀严格）。仓内 pipeline 已传的键
+ *      必须真接线（perception 的 frequency_hz/
+ *      dbscan_min_pts/lm_max_age_us 曾被静默忽略），
+ *      接不上的键不许进已知键表冒充支持。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #include <math.h>
 
 #ifdef __cplusplus
@@ -519,6 +548,45 @@ static inline int perception_expect_parse(int kind, double value,
         return 0;
     }
     return 0;
+}
+
+/* R11 模型输出有限性门（契约 §10）：整段输出全有限才算
+ * 成功前向。空段/空指针不算有限（确证空场景是零目标，
+ * 不是零元素输出）。原生 CNN forward、ONNX 热图消费、
+ * decode 纵深共用单源，不许各出口手抄扫描分叉。 */
+static inline int perception_floats_finite(const float* v, size_t n) {
+    if (!v || n == 0) return 0;
+    for (size_t i = 0; i < n; ++i)
+        if (!isfinite(v[i])) return 0;
+    return 1;
+}
+
+/* R11 params 入口判定（契约 §11）：已知键表成员判定。
+ * 节点 init 遍历 params 对象逐键过此门，拼错/写错节点
+ * 的键 init 失败点名，不再静默回默认。 */
+static inline int perception_param_key_known(
+        const char* key, const char* const* known, size_t n_known) {
+    if (!key || !known) return 0;
+    for (size_t i = 0; i < n_known; ++i)
+        if (known[i] && strcmp(key, known[i]) == 0) return 1;
+    return 0;
+}
+
+/* R11 params 数值键量程判定：有限且在 [lo,hi]（lo 开区间
+ * 由调用方传 lo_exclusive），integer=1 时另须整数值。
+ * cJSON 数值 1e999 解析为 Inf、0.5 写进整数键等形态
+ * 在此拒绝，不靠各键手抄 isfinite/取整分叉。 */
+static inline int perception_param_number_ok(double value,
+                                             double lo, double hi,
+                                             int lo_exclusive,
+                                             int integer) {
+    if (!isfinite(value)) return 0;
+    if (lo_exclusive ? !(value > lo) : !(value >= lo)) return 0;
+    if (!(value <= hi)) return 0;
+    if (integer && (value > 9007199254740992.0 ||
+                    value < -9007199254740992.0 ||
+                    value != (double)(int64_t)value)) return 0;
+    return 1;
 }
 
 /* R9 帧级 aux 标记单源（契约 §9）：判定+盖章+计数标记

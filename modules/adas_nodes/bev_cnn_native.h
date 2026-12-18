@@ -85,12 +85,19 @@ int bev_cnn_model_contract_ok(const BevCnnModel* model,
 void bev_cnn_free(BevCnnModel* model);
 
 /**
- * 前向推理：输入 [in_c, in_h, in_w] → 输出 [out_c, in_h, in_w]
- * （调用方缓冲须与模型形状对账，见 bev_cnn_model_contract_ok；
- * forward 内做廉价形状复核，不合规返回 -1 不读缓冲）。
+ * 前向推理：输入 [in_c, in_h, in_w] → 输出 [out_c, in_h, in_w]。
+ * R11 缓冲容量随调用传入：in_elems/out_elems 须分别 ≥
+ * in_c*in_h*in_w / out_c*out_h*out_w，中间缓冲 buf_elems
+ * 须 ≥ 最大中间层 out_channels*in_h*in_w，入/出/中间
+ * 缓冲不得别名重叠——容量不足在读缓冲前返回 -1。
+ * 输出有限性门：整段输出任一非有限（有限大权重溢出
+ * Inf / Inf-Inf=NaN）返回 -1，调用方按 producer_fail
+ * 停发，不许 decode 阈值全假发确证空帧。
  * @return 0 成功，-1 失败
  */
-int bev_cnn_forward(const BevCnnModel* model, const float* in_feat, float* out_feat);
+int bev_cnn_forward(const BevCnnModel* model,
+                    const float* in_feat, size_t in_elems,
+                    float* out_feat, size_t out_elems);
 
 /**
  * 多头解码：[10, 88, 88] 特征图 → BevPostDet 目标列表
@@ -100,10 +107,14 @@ int bev_cnn_forward(const BevCnnModel* model, const float* in_feat, float* out_f
  *   - 尺寸 (w, l) 与速度 (vx, vy) 头部直接读取
  *   - 100% 独立，绝不读取 vehicle/state 真值
  *
- * @return 解码出的目标数
+ * R11：out_elems 须 ≥ 10*h*w；整段输出非有限或形状/
+ * 容量不合规返回 -1（与确证空场景 0 可区分，调用方
+ * 按 producer_fail 停发）；峰值回归头非有限的目标不
+ * 产出（纵深，整段门已先行）。
+ * @return 解码出的目标数，-1 失败
  */
 int bev_cnn_decode(const BevCnnModel* model,
-                   const float* out_feat,
+                   const float* out_feat, size_t out_elems,
                    const BevPreConfig* precfg,
                    double ego_heading,
                    double ego_y,

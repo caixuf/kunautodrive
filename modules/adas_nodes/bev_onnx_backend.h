@@ -74,10 +74,14 @@ int bev_onnx_backend_load(BevOnnxBackend* b, const char* path);
  * ⑪ R10 BEV 节点模型契约（纯函数，load/OTA 后与单测共用）：
  * 本节点只喂 1 路 NCHW 特征、只解码首个输出热图，故契约
  * 为单入单出：in_desc = [1|-1, channels, h, w]、out_desc =
- * [1|-1, 1, h, w]（动态只许批维，elems 与 precfg 精确
+ * [1|-1, 1, h, w]（动态只许批维且只认 -1，R11：-2 等
+ * 其它负值是损坏 desc 不是动态批；elems 与 precfg 精确
  * 对账），元素类型 float32。不对账的模型上岗即 decode
  * 按 precfg h/w 越界读热图、或多输出互相覆盖同一缓冲，
  * 必须在 load 期拒绝走直通打标/producer_fail 路径。
+ * 批维动态时 forward 实际输出形状逐维对账 + 调用方
+ * 容量门兜底（见 bev_onnx_backend_forward），节点喂
+ * batch=1、容量=单批热图，实际批 >1 整帧拒绝。
  * @param reason 非空时写首个不合规原因（静态字符串）
  * @return 1 合规，0 不合规
  */
@@ -98,11 +102,11 @@ static inline int bev_onnx_bev_contract_ok(const BevOnnxBackend* b,
         BEV_ONNX_REJECT("non-float32 tensor");
     if (in->rank != 4 || out->rank != 4)
         BEV_ONNX_REJECT("expected rank-4 NCHW tensors");
-    if (!((in->shape[0] == 1 || in->shape[0] < 0) &&
+    if (!((in->shape[0] == 1 || in->shape[0] == -1) &&
           in->shape[1] == channels && in->shape[2] == h &&
           in->shape[3] == w))
         BEV_ONNX_REJECT("input shape != [1,channels,h,w] precfg");
-    if (!((out->shape[0] == 1 || out->shape[0] < 0) &&
+    if (!((out->shape[0] == 1 || out->shape[0] == -1) &&
           out->shape[1] == 1 && out->shape[2] == h &&
           out->shape[3] == w))
         BEV_ONNX_REJECT("output shape != [1,1,h,w] heatmap");
@@ -120,19 +124,29 @@ static inline int bev_onnx_bev_contract_ok(const BevOnnxBackend* b,
  *
  * @param b          已加载后端
  * @param inputs    inputs_seq[i] = 第 i 个输入张量的主机数据（float32，按 shape 展平）
+ * @param in_caps   inputs[i] 容量（元素数，R11 必填）：实际
+ *                  喂入元素数不得超容量，读缓冲前拒绝
  * @param in_shapes inputs_seq 对应 shape（可为 NULL=用图原始静态形状）；
  *                  传入形状的 rank 必须与 in_desc[i].rank 一致
  * @param in_ranks  inputs_seq 对应 rank 数组
- * @param out_seq   输出主机缓冲数组，out_seq[i] 必须足够容纳 out_desc[i].elems 个 float
+ * @param out_seq   输出主机缓冲数组
+ * @param out_caps  out_seq[i] 容量（元素数，R11 必填）：
+ *                  实际输出元素数超容量整帧拒绝不截断
  * @return 成功返回已填充输出路数 n_out；未加载/不支持类型/形状不匹配等返回 0。
  *         R10：实际输出元素数与 out_desc.elems 不符返回 0，
  *         不再静默截断拷贝（截断热图被 decode 当完整图读）。
+ *         R11：实际输出形状逐维与 out_desc 对账（静态维
+ *         精确相等、动态维须正值），同元素数异形状拒绝；
+ *         动态批维实际批由容量门约束（节点容量=单批，
+ *         实际批 >1 拒绝），容量足够时多批可正常返回。
  */
 int bev_onnx_backend_forward(const BevOnnxBackend* b,
                              const float* const* inputs,
+                             const size_t* in_caps,
                              const int64_t* const* in_shapes,
                              const int* in_ranks,
-                             float* const* out_seq);
+                             float* const* out_seq,
+                             const size_t* out_caps);
 
 /** 释放底层 session/env，loaded 置 0（幂等，可重复调用）。 */
 void bev_onnx_backend_free(BevOnnxBackend* b);

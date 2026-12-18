@@ -297,14 +297,14 @@ static void test_cnn_native_inference(void) {
     bev_pre_rasterize_sensors(&cfg, &sin, feat);
 
     /* 预热 1 次以消除 OpenMP 线程池初始化与页面故障耗时 */
-    bev_cnn_forward(&model, feat, out_feat);
+    bev_cnn_forward(&model, feat, 6 * 88 * 88, out_feat, 10 * 88 * 88);
 
     struct timespec ts_start, ts_end;
     clock_gettime(CLOCK_MONOTONIC, &ts_start);
 
     const int n_runs = 5;
     for (int run = 0; run < n_runs; ++run) {
-        rc = bev_cnn_forward(&model, feat, out_feat);
+        rc = bev_cnn_forward(&model, feat, 6 * 88 * 88, out_feat, 10 * 88 * 88);
         CHECK(rc == 0);
     }
 
@@ -340,7 +340,7 @@ static void test_cnn_native_inference(void) {
 #endif
 
     BevPostDet dets[BEV_POST_MAX_DET];
-    int n_dets = bev_cnn_decode(&model, out_feat, &cfg, 0.0, 0.0, dets, BEV_POST_MAX_DET);
+    int n_dets = bev_cnn_decode(&model, out_feat, 10 * 88 * 88, &cfg, 0.0, 0.0, dets, BEV_POST_MAX_DET);
     printf("INFO decoded detections: %d targets\n", n_dets);
     CHECK(n_dets >= 2);
 
@@ -500,6 +500,114 @@ static void test_model_contract_r10(void) {
     b.out_desc[0].elems = 10 * 4 * 4;
     CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 0);
     printf("PASS test_model_contract_r10\n");
+}
+
+
+/* ⑪ R11 负例：forward 缓冲容量/别名/中间缓冲、输出有限性门、
+ * decode -1 与确证空区分、ONNX 批维只认 -1。 */
+static void test_forward_capacity_finiteness_r11(void) {
+    const char* path = "/tmp/kun11_test_model_r11.bin";
+    BevPreConfig cfg;
+    bev_pre_config_default(&cfg);
+    cfg.channels = 6; cfg.h = 4; cfg.w = 4;
+    CHECK(write_test_model(path, 1, 6, 10, 8, 0.01f, 0, 0) == 0);
+    BevCnnModel model;
+    memset(&model, 0, sizeof(model));
+    CHECK(bev_cnn_load(&model, path) == 0);
+    float feat[6 * 4 * 4] = {0};
+    float out[10 * 4 * 4] = {0};
+    for (size_t i = 0; i < sizeof(feat) / sizeof(feat[0]); ++i)
+        feat[i] = 0.5f;
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4,
+                          out, 10 * 4 * 4) == 0);
+    /* 容量不足在读缓冲前拒绝 */
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4 - 1,
+                          out, 10 * 4 * 4) == -1);
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4,
+                          out, 10 * 4 * 4 - 1) == -1);
+    /* 入/出别名拒绝（边读边写自毁输入） */
+    float alias[10 * 4 * 4] = {0};
+    CHECK(bev_cnn_forward(&model, alias, 10 * 4 * 4,
+                          alias, 10 * 4 * 4) == -1);
+    /* 中间缓冲缩水（手工拼/损坏 model）拒绝，恢复后可用 */
+    const size_t saved_buf = model.buf_elems;
+    model.buf_elems = 8 * 4 * 4 - 1;
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4,
+                          out, 10 * 4 * 4) == -1);
+    model.buf_elems = saved_buf;
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4,
+                          out, 10 * 4 * 4) == 0);
+    /* 输入 NaN/Inf 整段拒绝 */
+    feat[0] = NAN;
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4,
+                          out, 10 * 4 * 4) == -1);
+    feat[0] = INFINITY;
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4,
+                          out, 10 * 4 * 4) == -1);
+    feat[0] = 0.5f;
+    /* 有限大权重溢出：权重全有限过 load，输出 Inf/NaN
+     * 被有限性门拒绝，不发确证空帧。 */
+    for (size_t i = 0; i < (size_t)(8 * 6 * 9); ++i)
+        model.layers[0].weights[i] = 3.0e38f;
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4,
+                          out, 10 * 4 * 4) == -1);
+    bev_cnn_free(&model);
+    memset(&model, 0, sizeof(model));
+    CHECK(bev_cnn_load(&model, path) == 0);
+    CHECK(bev_cnn_forward(&model, feat, 6 * 4 * 4,
+                          out, 10 * 4 * 4) == 0);
+
+    /* decode：确证空 0 与失败 -1 可区分 */
+    BevPostDet dets[BEV_POST_MAX_DET];
+    memset(out, 0, sizeof(out));
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == 0);
+    out[0] = NAN;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    out[0] = INFINITY;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    out[0] = 0.0f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4 - 1, &cfg, 0.0,
+                         0.0, dets, BEV_POST_MAX_DET) == -1);
+    /* 峰值置信度 >1 钳 [0,1]；回归头 NaN 整帧 -1 */
+    out[(0 * 4 + 1) * 4 + 1] = 2.0f;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == 1);
+    CHECK(dets[0].confidence == 1.0f);
+    out[(8 * 4 + 1) * 4 + 1] = NAN;
+    CHECK(bev_cnn_decode(&model, out, 10 * 4 * 4, &cfg, 0.0, 0.0,
+                         dets, BEV_POST_MAX_DET) == -1);
+    bev_cnn_free(&model);
+    remove(path);
+
+    /* ONNX 批维：只认 1/-1，-2/2 损坏 desc 拒绝 */
+    BevOnnxBackend b;
+    memset(&b, 0, sizeof(b));
+    b.loaded = 1; b.n_in = 1; b.n_out = 1;
+    b.in_desc[0].rank = 4;
+    b.in_desc[0].shape[0] = -1; b.in_desc[0].shape[1] = 6;
+    b.in_desc[0].shape[2] = 4;  b.in_desc[0].shape[3] = 4;
+    b.in_desc[0].elems = 6 * 4 * 4;
+    b.in_desc[0].elem_type = BEV_ONNX_ELEM_FLOAT;
+    b.out_desc[0].rank = 4;
+    b.out_desc[0].shape[0] = -1; b.out_desc[0].shape[1] = 1;
+    b.out_desc[0].shape[2] = 4;  b.out_desc[0].shape[3] = 4;
+    b.out_desc[0].elems = 4 * 4;
+    b.out_desc[0].elem_type = BEV_ONNX_ELEM_FLOAT;
+    const char* reason = NULL;
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 1);
+    b.in_desc[0].shape[0] = -2;
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 0);
+    b.in_desc[0].shape[0] = 2;
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 0);
+    b.in_desc[0].shape[0] = 1;
+    b.out_desc[0].shape[0] = -2;
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 0);
+    b.out_desc[0].shape[0] = 0;
+    CHECK(bev_onnx_bev_contract_ok(&b, 6, 4, 4, &reason) == 0);
+    printf("PASS test_forward_capacity_finiteness_r11\n");
 }
 
 /* ⑪ R4 负例：51 量程外有限点 + 49 NaN。R3 口径 valid=51 判发布，
@@ -698,6 +806,7 @@ int main(void) {
     test_pre_sensors();
     test_cnn_native_inference();
     test_model_contract_r10();
+    test_forward_capacity_finiteness_r11();
     test_post_mapping();
     test_post_lane_oneway();
     test_post_truncate();

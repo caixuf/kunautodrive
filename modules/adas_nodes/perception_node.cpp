@@ -192,6 +192,8 @@ struct PerceptionContext {
      * Same hint stamped on every Obstacle in a publish (not per-obs).
      * on_lane_match on transport thread → lm_mtx; publish path snapshots. */
     int             lm_valid{0};  /* 0/1 from latest lane_match.valid */
+    uint64_t        lm_wall_us{0}; /* R11 lm 到达 monotonic（过期判定） */
+    uint64_t        lm_max_age_us{1000000}; /* R11 params 真接线，默认 1s 同 fusion */
     pthread_mutex_t lm_mtx = PTHREAD_MUTEX_INITIALIZER;
 
     /* TaskBase 包装器（由 EXPORT_COROUTINE_TASK 宏创建） */
@@ -277,6 +279,69 @@ static int parse_expect_param(cJSON* p, const char* key,
     return perception_expect_parse(
         PERCEPTION_EXPECT_OTHER, 0.0, allow_auto, out);
 }
+
+/* R11 params JSON 入口（契约 §11）：非空 params 必须是
+ * 合法 JSON 对象（尾随垃圾拒绝）、键不重复、键名在已知
+ * 键表内。旧口径解析失败/非对象/拼错键一律静默回默认
+ * ——mode 写错回 ground_truth 是假源洗白面，仓内
+ * pipeline 已传的 frequency_hz/dbscan_min_pts/
+ * lm_max_age_us 还被静默忽略。判定单源在契约头，此处
+ * 只做 cJSON 映射（同 parse_expect_param 分工）。 */
+static int parse_params_object(const char* params_json,
+                               const char* const* known,
+                               size_t n_known, cJSON** out) {
+    *out = NULL;
+    if (!params_json || params_json[0] == '\0') return 1;
+    const char* end = NULL;
+    cJSON* p = cJSON_ParseWithOpts(params_json, &end, 1);
+    if (!p || !cJSON_IsObject(p)) {
+        LOG_ERROR("perception",
+                  "params_json must be a JSON object: %.64s",
+                  params_json);
+        cJSON_Delete(p);
+        return 0;
+    }
+    for (cJSON* c = p->child; c; c = c->next) {
+        if (!c->string ||
+            !perception_param_key_known(c->string, known, n_known)) {
+            LOG_ERROR("perception", "unknown params key: %s",
+                      c->string ? c->string : "(null)");
+            cJSON_Delete(p);
+            return 0;
+        }
+        for (cJSON* d = c->next; d; d = d->next) {
+            if (d->string && strcmp(c->string, d->string) == 0) {
+                LOG_ERROR("perception",
+                          "duplicate params key: %s", c->string);
+                cJSON_Delete(p);
+                return 0;
+            }
+        }
+    }
+    *out = p;
+    return 1;
+}
+/* R11 数值键：缺席保留默认，在场须 number 且量程内。 */
+static int parse_number_param(cJSON* p, const char* key,
+                              double lo, double hi, int lo_exclusive,
+                              int integer, double* out) {
+    cJSON* j = cJSON_GetObjectItemCaseSensitive(p, key);
+    if (!j) return 1;
+    if (!cJSON_IsNumber(j) ||
+        !perception_param_number_ok(j->valuedouble, lo, hi,
+                                    lo_exclusive, integer)) {
+        LOG_ERROR("perception", "params %s out of range/type", key);
+        return 0;
+    }
+    *out = j->valuedouble;
+    return 1;
+}
+/* R11 bool 键：只认 bool 或整数 0/1（同 expect 口径）。 */
+static int parse_bool_param(cJSON* p, const char* key, int* out) {
+    if (parse_expect_param(p, key, 0, out)) return 1;
+    LOG_ERROR("perception", "params %s must be bool or 0/1", key);
+    return 0;
+}
 /* R9 计数时点：发布成功后才计（序列化/发布失败不计数）。 */
 static void aux_count_published(const PerceptionAuxFrameMark* mark) {
     if (mark->countable &&
@@ -336,6 +401,9 @@ static void on_lane_match(const Message* msg, void* user_data) {
     }
     pthread_mutex_lock(&g.lm_mtx);
     g.lm_valid = valid;
+    /* R11 到达戳：hint 过期判定（lm_max_age_us），旧口径
+     * lm_valid 永不过期，lane_match 死亡后 hint 永久 1。 */
+    g.lm_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.lm_mtx);
 }
 
@@ -651,7 +719,14 @@ static bool take_new_radar(ObstacleList* out) {
 static bool publish_obstacles(ObstacleList* obs_list, bool refresh_health = true) {
     int lm_valid_snap = 0;
     pthread_mutex_lock(&g.lm_mtx);
-    lm_valid_snap = g.lm_valid;
+    /* R11 hint 新鲜度：超 lm_max_age_us 的 lm_valid 不再
+     * 盖章（perception_aux_state 单源，未来戳超帽同判
+     * 陈旧）；lm_max_age_us=0 表示收到即过期（显式关闭）。 */
+    lm_valid_snap = g.lm_valid &&
+        perception_aux_state(1, g.lm_wall_us,
+                             clock_now_monotonic_wall_us(),
+                             g.lm_max_age_us) ==
+            PERCEPTION_AUX_FRESH;
     pthread_mutex_unlock(&g.lm_mtx);
     obs_lane_match_hint_apply(obs_list,
         obs_lane_match_hint_from_valid(lm_valid_snap));
@@ -1186,56 +1261,114 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.discovery    = discovery;
     g.scheduler    = scheduler;
 
-    /* 解析参数 */
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
+    /* R11 params 入口（契约 §11）：已知键表 + 类型/量程
+     * 严格，解析失败/拼错键/写错形态 init 失败点名，
+     * 不静默回默认。仓内 pipeline 已传的 frequency_hz/
+     * dbscan_min_pts/lm_max_age_us 本轮真接线（旧口径
+     * 静默忽略，配置与实际行为分叉）。 */
+    g.lm_valid = 0;
+    g.lm_wall_us = 0;
+    g.lm_max_age_us = 1000000;
+    {
+        static const char* const kKnown[] = {
+            "frequency_hz", "dbscan_eps", "dbscan_min_pts",
+            "lidar_rate_hz", "lidar_fov_deg", "lidar_max_range_m",
+            "obs_noise_std_m", "lidar_height_m",
+            "enable_simple_occlusion", "mode",
+            "expect_road_geometry", "enable_radar_fusion",
+            "radar_max_range_m", "radar_dedupe_radius_m",
+            "lm_max_age_us",
+        };
+        cJSON* p = NULL;
+        if (!parse_params_object(params_json, kKnown,
+                                 sizeof(kKnown) / sizeof(kKnown[0]),
+                                 &p))
+            return -1;
         if (p) {
-            cJSON* j;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "dbscan_eps")) && cJSON_IsNumber(j))
-                g.dbscan_eps = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "lidar_rate_hz")) && cJSON_IsNumber(j))
-                g.lidar_rate_hz = (int)j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "lidar_fov_deg")) && cJSON_IsNumber(j))
-                g.lidar_fov_deg = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "lidar_max_range_m")) && cJSON_IsNumber(j))
-                g.lidar_max_range_m = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "obs_noise_std_m")) && cJSON_IsNumber(j))
-                g.obs_noise_std_m = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "lidar_height_m")) && cJSON_IsNumber(j))
-                g.lidar_height_m = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "enable_simple_occlusion")) && cJSON_IsNumber(j))
-                g.enable_simple_occlusion = (int)j->valuedouble;
-            /* NOA Phase 2.1: mode = "sensor" | "ground_truth" (默认) */
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "mode")) && cJSON_IsString(j) &&
-                j->valuestring && strcmp(j->valuestring, "sensor") == 0) {
-                g.mode = 1;
+            double v = 0.0;
+            int ok = 1;
+            /* frequency_hz 与 lidar_rate_hz 同为发布周期：
+             * 只给其一以它为准，两者都给须一致（仓内
+             * pipeline 给 frequency_hz=10，旧口径忽略后
+             * 实际 20Hz 与配置分叉）。 */
+            const int has_freq =
+                cJSON_GetObjectItemCaseSensitive(p, "frequency_hz") != NULL;
+            const int has_rate =
+                cJSON_GetObjectItemCaseSensitive(p, "lidar_rate_hz") != NULL;
+            double freq = 0.0, rate = 0.0;
+            ok = ok && parse_number_param(p, "frequency_hz", 0.0,
+                                          200.0, 1, 1, &freq);
+            ok = ok && parse_number_param(p, "lidar_rate_hz", 0.0,
+                                          200.0, 1, 1, &rate);
+            if (ok && has_freq && has_rate && freq != rate) {
+                LOG_ERROR("perception",
+                          "frequency_hz (%g) != lidar_rate_hz (%g)",
+                          freq, rate);
+                ok = 0;
             }
-            /* 方向一：雷达冗余并入（默认关闭）。
-             *   enable_radar_fusion   0/1
-             *   radar_max_range_m     置信度曲线用（量程门在 sensor_model 侧）
-             *   radar_dedupe_radius_m 与已有目标的重合判定半径（m）。
-             *     默认 2.5m < 车道中心距 3.5m（不会把相邻车道两车合并）；但雷达
-             *     方位噪声 1° 在 200m 处横向约 3.5m，远距重复目标可能超出该半径 ——
-             *     调大前先确认不会跨车道合并，或只在 LiDAR 失效场景开启本开关。 */
-            /* R9 期望声明：合法无 road/geometry 生产者的编排
-             * 显式 expect_road_geometry=0，否则超宽限 NEVER
-             * 置 AUX_STALE + aux_never_count（契约 §9）。 */
-            /* R10 严格解析：字符串 "0"/0.5 等写错形态 init
-             * 失败点名，不静默回默认期望（合法缺席意图丢失）。 */
-            if (!parse_expect_param(p, "expect_road_geometry", 0,
-                                    &g.expect_road_geometry)) {
+            if (ok && (has_freq || has_rate))
+                g.lidar_rate_hz = (int)(has_rate ? rate : freq);
+            ok = ok && parse_number_param(p, "dbscan_eps", 0.0,
+                                          20.0, 1, 0, &g.dbscan_eps);
+            v = g.dbscan_min_pts;
+            if (ok && parse_number_param(p, "dbscan_min_pts", 0.0,
+                                         128.0, 1, 1, &v))
+                g.dbscan_min_pts = (int)v;
+            else ok = 0;
+            ok = ok && parse_number_param(p, "lidar_fov_deg", 0.0,
+                                          360.0, 1, 0,
+                                          &g.lidar_fov_deg);
+            ok = ok && parse_number_param(p, "lidar_max_range_m",
+                                          0.0, 1000.0, 1, 0,
+                                          &g.lidar_max_range_m);
+            ok = ok && parse_number_param(p, "obs_noise_std_m",
+                                          0.0, 10.0, 0, 0,
+                                          &g.obs_noise_std_m);
+            ok = ok && parse_number_param(p, "lidar_height_m",
+                                          0.0, 10.0, 0, 0,
+                                          &g.lidar_height_m);
+            ok = ok && parse_bool_param(p, "enable_simple_occlusion",
+                                        &g.enable_simple_occlusion);
+            /* mode 枚举严格：写错回 ground_truth 是假源
+             * 洗白面（sensor 意图丢失发真值帧）。 */
+            cJSON* jm = cJSON_GetObjectItemCaseSensitive(p, "mode");
+            if (ok && jm) {
+                if (cJSON_IsString(jm) && jm->valuestring &&
+                    strcmp(jm->valuestring, "sensor") == 0)
+                    g.mode = 1;
+                else if (cJSON_IsString(jm) && jm->valuestring &&
+                         strcmp(jm->valuestring,
+                                "ground_truth") == 0)
+                    g.mode = 0;
+                else {
+                    LOG_ERROR("perception",
+                              "mode must be \"sensor\" or "
+                              "\"ground_truth\"");
+                    ok = 0;
+                }
+            }
+            if (ok && !parse_expect_param(p, "expect_road_geometry",
+                                          0,
+                                          &g.expect_road_geometry)) {
                 LOG_ERROR("perception",
                           "expect_road_geometry must be bool or 0/1");
-                cJSON_Delete(p);
-                return -1;
+                ok = 0;
             }
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "enable_radar_fusion")) && cJSON_IsNumber(j))
-                g.enable_radar_fusion = (j->valueint != 0);
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "radar_max_range_m")) && cJSON_IsNumber(j))
-                g.radar_max_range_m = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "radar_dedupe_radius_m")) && cJSON_IsNumber(j))
-                g.radar_dedupe_radius_m = (float)j->valuedouble;
+            ok = ok && parse_bool_param(p, "enable_radar_fusion",
+                                        &g.enable_radar_fusion);
+            ok = ok && parse_number_param(p, "radar_max_range_m",
+                                          0.0, 2000.0, 1, 0,
+                                          &g.radar_max_range_m);
+            double dedupe = g.radar_dedupe_radius_m;
+            ok = ok && parse_number_param(p, "radar_dedupe_radius_m",
+                                          0.0, 50.0, 0, 0, &dedupe);
+            if (ok) g.radar_dedupe_radius_m = (float)dedupe;
+            double lm_age = (double)g.lm_max_age_us;
+            ok = ok && parse_number_param(p, "lm_max_age_us", 0.0,
+                                          60000000.0, 0, 1, &lm_age);
+            if (ok) g.lm_max_age_us = (uint64_t)lm_age;
             cJSON_Delete(p);
+            if (!ok) return -1;
         }
     }
 

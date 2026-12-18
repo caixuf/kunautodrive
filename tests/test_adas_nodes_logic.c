@@ -1215,6 +1215,55 @@ static void test_perception_contract_r6(void) {
                           PERCEPTION_EXPECT_OTHER, 0.0, 1, &v),
                       0, "string/other expect rejected");
         }
+        /* R11 输出有限性门 + params 入口判定单源 */
+        {
+            float good[3] = {0.0f, 1.0f, -2.5f};
+            float bad_nan[3] = {0.0f, NAN, 1.0f};
+            float bad_inf[2] = {INFINITY, 0.0f};
+            ASSERT_EQ(perception_floats_finite(good, 3), 1,
+                      "finite output ok");
+            ASSERT_EQ(perception_floats_finite(bad_nan, 3), 0,
+                      "NaN output rejected");
+            ASSERT_EQ(perception_floats_finite(bad_inf, 2), 0,
+                      "Inf output rejected");
+            ASSERT_EQ(perception_floats_finite(good, 0), 0,
+                      "empty output not finite-confirmed");
+            ASSERT_EQ(perception_floats_finite(NULL, 3), 0,
+                      "null output rejected");
+            static const char* const known[] = {
+                "mode", "frequency_hz", "lm_max_age_us",
+            };
+            ASSERT_EQ(perception_param_key_known(
+                          "mode", known, 3), 1, "known key");
+            ASSERT_EQ(perception_param_key_known(
+                          "mod", known, 3), 0, "typo key rejected");
+            ASSERT_EQ(perception_param_key_known(
+                          "Mode", known, 3), 0,
+                          "case-variant key rejected");
+            ASSERT_EQ(perception_param_key_known(NULL, known, 3),
+                      0, "null key rejected");
+            ASSERT_EQ(perception_param_number_ok(
+                          10.0, 0.0, 200.0, 1, 1), 1,
+                      "freq in range integer");
+            ASSERT_EQ(perception_param_number_ok(
+                          0.0, 0.0, 200.0, 1, 1), 0,
+                      "freq zero rejected (exclusive lo)");
+            ASSERT_EQ(perception_param_number_ok(
+                          10.5, 0.0, 200.0, 1, 1), 0,
+                      "integer key fractional rejected");
+            ASSERT_EQ(perception_param_number_ok(
+                          INFINITY, 0.0, 200.0, 1, 0), 0,
+                          "1e999 Inf rejected");
+            ASSERT_EQ(perception_param_number_ok(
+                          NAN, 0.0, 200.0, 1, 0), 0,
+                          "NaN rejected");
+            ASSERT_EQ(perception_param_number_ok(
+                          1e30, 0.0, 200.0, 1, 1), 0,
+                          "huge integer key rejected no UB");
+            ASSERT_EQ(perception_param_number_ok(
+                          0.0, 0.0, 10.0, 0, 0), 1,
+                          "inclusive lo zero ok");
+        }
     }
     /* R8 静态窗拆分：主输入 5s、辅助 15s，不再共用放宽 */
     ASSERT_EQ(PERCEPTION_STATIC_INPUT_MAX_AGE_US, 5000000ull,

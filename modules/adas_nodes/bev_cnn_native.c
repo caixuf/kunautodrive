@@ -2,6 +2,7 @@
  * bev_cnn_native.c — 纯 C CenterPoint-Lite BEV 卷积检测与解码核实现
  */
 #include "bev_cnn_native.h"
+#include "perception_contract.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -342,7 +343,19 @@ static void conv_forward_layer(const BevCnnLayer* l, uint32_t H, uint32_t W,
     }
 }
 
-int bev_cnn_forward(const BevCnnModel* model, const float* in_feat, float* out_feat) {
+/* R11 缓冲别名判定：[a,a+na) 与 [b,b+nb) 元素区间重叠。
+ * 入/出/中间缓冲别名时卷积边读边写自毁输入，拒绝。 */
+static int bev_cnn_ranges_overlap(const float* a, size_t na,
+                                  const float* b, size_t nb) {
+    const uintptr_t a0 = (uintptr_t)a, b0 = (uintptr_t)b;
+    const uintptr_t a1 = a0 + na * sizeof(float);
+    const uintptr_t b1 = b0 + nb * sizeof(float);
+    return a0 < b1 && b0 < a1;
+}
+
+int bev_cnn_forward(const BevCnnModel* model,
+                    const float* in_feat, size_t in_elems,
+                    float* out_feat, size_t out_elems) {
     if (!model || !model->loaded || !in_feat || !out_feat) return -1;
     /* R10 廉价形状复核：手工拼/损坏的 model 不许按层参数
      * 越界读 in_feat/权重（权重有限性 load 期已扫，不重扫）。 */
@@ -351,6 +364,37 @@ int bev_cnn_forward(const BevCnnModel* model, const float* in_feat, float* out_f
 
     const uint32_t H = model->in_h;
     const uint32_t W = model->in_w;
+    const size_t hw = (size_t)H * W;
+    /* R11 容量对账：调用方实际分配与模型形状逐项对账，
+     * 中间缓冲须容纳最大中间层（末层直写 out 不占中间）。 */
+    if (in_elems < (size_t)model->in_c * hw) return -1;
+    if (out_elems < (size_t)model->out_c * hw) return -1;
+    size_t need_buf = 0;
+    for (uint32_t i = 0; i + 1 < model->n_layers; ++i) {
+        const size_t n = (size_t)model->layers[i].out_channels * hw;
+        if (n > need_buf) need_buf = n;
+    }
+    if (model->buf_elems < need_buf) return -1;
+    if (bev_cnn_ranges_overlap(in_feat, (size_t)model->in_c * hw,
+                               out_feat, (size_t)model->out_c * hw))
+        return -1;
+    if (need_buf > 0 &&
+        (bev_cnn_ranges_overlap(in_feat, (size_t)model->in_c * hw,
+                                model->buf_a, need_buf) ||
+         bev_cnn_ranges_overlap(in_feat, (size_t)model->in_c * hw,
+                                model->buf_b, need_buf) ||
+         bev_cnn_ranges_overlap(out_feat, (size_t)model->out_c * hw,
+                                model->buf_a, need_buf) ||
+         bev_cnn_ranges_overlap(out_feat, (size_t)model->out_c * hw,
+                                model->buf_b, need_buf) ||
+         bev_cnn_ranges_overlap(model->buf_a, need_buf,
+                                model->buf_b, need_buf)))
+        return -1;
+    /* 输入有限性：特征面 NaN/Inf 直入模型，输出门虽能兜
+     * 住（0*NaN=NaN），但 sigmoid 饱和等路径未必传播，
+     * 入口整段拒绝不靠传播语义。 */
+    if (!perception_floats_finite(in_feat, (size_t)model->in_c * hw))
+        return -1;
 
     const float* cur_in = in_feat;
     float* cur_out = model->buf_a;
@@ -368,22 +412,35 @@ int bev_cnn_forward(const BevCnnModel* model, const float* in_feat, float* out_f
         conv_forward_layer(l, H, W, cur_in, cur_out);
         cur_in = cur_out;
     }
+    /* R11 输出有限性门：有限权重×有限特征仍可溢出 Inf、
+     * Inf-Inf=NaN，decode 阈值全假=确证空帧假清。整段
+     * 非有限即前向失败，节点停发/直通打标。 */
+    if (!perception_floats_finite(out_feat, (size_t)model->out_c * hw))
+        return -1;
     return 0;
 }
 
 int bev_cnn_decode(const BevCnnModel* model,
-                   const float* out_feat,
+                   const float* out_feat, size_t out_elems,
                    const BevPreConfig* precfg,
                    double ego_heading,
                    double ego_y,
                    BevPostDet* dets,
                    int max_dets) {
     /* R10 decode 按 precfg h/w 读 10 通道热图，模型输出
-     * 形状不对账即越界读；不合规返回 0 且节点侧契约门
-     * 已先行拒绝（此处纵深，不冒充确证空场景的唯一防线）。 */
-    if (!out_feat || !precfg || !dets || max_dets <= 0) return 0;
-    if (!bev_cnn_shape_ok(model, precfg, 0, NULL)) return 0;
-    if (!isfinite(ego_heading) || !isfinite(ego_y)) return 0;
+     * 形状不对账即越界读；R11 容量随调用传入、整段输出
+     * 有限性门，失败返回 -1 与确证空场景 0 可区分
+     * （旧口径失败与空场景同形，节点无从停发）。 */
+    if (!out_feat || !precfg || !dets || max_dets <= 0) return -1;
+    if (!bev_cnn_shape_ok(model, precfg, 0, NULL)) return -1;
+    if (!isfinite(ego_heading) || !isfinite(ego_y)) return -1;
+    if (!isfinite(precfg->range_x) || !isfinite(precfg->range_y_half) ||
+        precfg->range_x <= 0.0 || precfg->range_y_half <= 0.0)
+        return -1;
+    const size_t need = (size_t)BEV_CNN_DECODE_CHANNELS *
+                        (size_t)precfg->h * (size_t)precfg->w;
+    if (out_elems < need) return -1;
+    if (!perception_floats_finite(out_feat, need)) return -1;
     const int H = precfg->h;
     const int W = precfg->w;
     const double res_x = (2.0 * precfg->range_x) / W;
@@ -457,7 +514,9 @@ int bev_cnn_decode(const BevCnnModel* model,
             d->width = w;
             d->length = l;
             d->type = best_cls;
-            d->confidence = best_v;
+            /* R11 置信度钳 [0,1]：末层线性头输出可 >1，
+             * 下游按概率消费不许超域（整段有限门已过）。 */
+            d->confidence = best_v > 1.0f ? 1.0f : best_v;
             d->world_y = (float)(ego_y + xb * sh + yb * ch);
             d->z = 0.0f;
             d->height = (best_cls == 1) ? 1.7f : 1.5f;

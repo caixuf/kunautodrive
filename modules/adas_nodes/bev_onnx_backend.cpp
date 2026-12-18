@@ -146,10 +146,17 @@ extern "C" int bev_onnx_backend_load(BevOnnxBackend* b, const char* path) {
 
 extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
                                         const float* const* inputs,
+                                        const size_t* in_caps,
                                         const int64_t* const* in_shapes,
                                         const int* in_ranks,
-                                        float* const* out_seq) {
-    if (!b || !b->loaded || !b->session || !inputs || !out_seq) return 0;
+                                        float* const* out_seq,
+                                        const size_t* out_caps) {
+    if (!b || !b->loaded || !b->session || !inputs || !out_seq ||
+        !in_caps || !out_caps) return 0;
+    /* R11 desc 合法性：手工拼/损坏 backend 的路数不许越
+     * 数组读 desc（load 期已验，forward 纵深）。 */
+    if (b->n_in <= 0 || b->n_in > BEV_ONNX_MAX_IN ||
+        b->n_out <= 0 || b->n_out > BEV_ONNX_MAX_OUT) return 0;
     BevOrtHolder* h = static_cast<BevOrtHolder*>(b->session);
 
     try {
@@ -171,6 +178,8 @@ extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
              * 时越界读 out_names）。 */
             int      rank = in_ranks ? in_ranks[i] : (int)d.rank;
             if (rank != (int)d.rank) return 0;
+            if (rank <= 0 || rank > BEV_ONNX_MAX_RANK) return 0;
+            if (d.elem_type != BEV_ONNX_ELEM_FLOAT) return 0;
             int64_t  elems = 1;
             std::unique_ptr<int64_t[]> shape;
             const int64_t* sptr = d.shape;
@@ -180,6 +189,9 @@ extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
                 for (int r = 0; r < rank; ++r) {
                     shape[r] = in_shapes[i][r];
                     if (shape[r] <= 0) return 0;
+                    /* R11 动态维只认 -1：-2 等损坏 desc 不许
+                     * 当任意正值放行。 */
+                    if (d.shape[r] == 0 || d.shape[r] < -1) return 0;
                     if (d.shape[r] > 0 && shape[r] != d.shape[r])
                         return 0;
                     if (elems > (int64_t)64 * 1024 * 1024 / shape[r])
@@ -190,9 +202,14 @@ extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
             } else {
                 for (int r = 0; r < rank; ++r) {
                     if (d.shape[r] <= 0) return 0; /* 动态维须调用方给 shape */
+                    if (elems > (int64_t)64 * 1024 * 1024 / d.shape[r])
+                        return 0;
                     elems *= d.shape[r];
                 }
             }
+            /* R11 输入容量门：喂入元素数超调用方缓冲容量
+             * 在 CreateTensor 读缓冲前拒绝。 */
+            if ((uint64_t)elems > (uint64_t)in_caps[i]) return 0;
             in_tensors.emplace_back(Ort::Value::CreateTensor<float>(
                 mem, const_cast<float*>(inputs[i]), (size_t)elems,
                 sptr, rank));
@@ -208,16 +225,47 @@ extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
             (size_t)b->n_in, out_names.data(), (size_t)b->n_out);
 
         if (outs.size() != (size_t)b->n_out) return 0;
+        /* R11 两遍：全部输出验完才拷贝，任一路失败不留
+         * 半成品缓冲给调用方误读。 */
+        const float* out_data[BEV_ONNX_MAX_OUT] = {};
+        size_t out_elems[BEV_ONNX_MAX_OUT] = {};
         for (int i = 0; i < b->n_out; ++i) {
             if (!outs[i].IsTensor()) return 0;
-            const float* data   = outs[i].GetTensorData<float>();
-            size_t       elems  = outs[i].GetTensorTypeAndShapeInfo().GetElementCount();
-            size_t       cap    = (size_t)b->out_desc[i].elems;
-            /* R10 实际输出与 desc 不符整帧拒绝，不静默截断：
-             * 截断/补零的热图被 decode 当完整图读是假清面。 */
-            if (!data || elems != cap) return 0;
-            memcpy(out_seq[i], data, elems * sizeof(float));
+            const BevOnnxTensorDesc& d = b->out_desc[i];
+            if (d.rank <= 0 || d.rank > BEV_ONNX_MAX_RANK ||
+                d.elem_type != BEV_ONNX_ELEM_FLOAT) return 0;
+            auto info = outs[i].GetTensorTypeAndShapeInfo();
+            std::vector<int64_t> actual = info.GetShape();
+            /* R11 实际输出形状逐维对账：rank 一致、静态维
+             * 精确相等、动态维（-1）须正值。同元素数异
+             * 形状（[2,1,H,W/2] 冒充 [1,1,H,W]）旧口径
+             * 只比元素数会按热图错位读。 */
+            if ((int)actual.size() != (int)d.rank) return 0;
+            int64_t actual_elems = 1;
+            for (int r = 0; r < d.rank; ++r) {
+                if (actual[r] <= 0) return 0;
+                if (d.shape[r] == 0 || d.shape[r] < -1) return 0;
+                if (d.shape[r] > 0 && actual[r] != d.shape[r])
+                    return 0;
+                if (actual_elems >
+                    (int64_t)64 * 1024 * 1024 / actual[r])
+                    return 0;
+                actual_elems *= actual[r];
+            }
+            const float* data = outs[i].GetTensorData<float>();
+            size_t elems = info.GetElementCount();
+            /* R11 容量门：实际元素数超调用方容量整帧拒绝
+             * 不截断（动态批实际批 >1 时节点单批容量在此
+             * 拒绝）；desc 静态时 actual_elems==d.elems 已
+             * 由逐维对账保证，动态批以实际为准。 */
+            if (!data || elems != (size_t)actual_elems ||
+                elems > out_caps[i]) return 0;
+            out_data[i] = data;
+            out_elems[i] = elems;
         }
+        for (int i = 0; i < b->n_out; ++i)
+            memcpy(out_seq[i], out_data[i],
+                   out_elems[i] * sizeof(float));
         return b->n_out;
     } catch (const Ort::Exception& e) {
         fprintf(stderr, "[bev-onnx] forward failed: %s\n", e.what());
@@ -245,10 +293,13 @@ extern "C" int bev_onnx_backend_load(BevOnnxBackend* b, const char* path) {
 
 extern "C" int bev_onnx_backend_forward(const BevOnnxBackend* b,
                                         const float* const* inputs,
+                                        const size_t* in_caps,
                                         const int64_t* const* in_shapes,
                                         const int* in_ranks,
-                                        float* const* out_seq) {
-    (void)b; (void)inputs; (void)in_shapes; (void)in_ranks; (void)out_seq;
+                                        float* const* out_seq,
+                                        const size_t* out_caps) {
+    (void)b; (void)inputs; (void)in_caps; (void)in_shapes;
+    (void)in_ranks; (void)out_seq; (void)out_caps;
     return 0;
 }
 

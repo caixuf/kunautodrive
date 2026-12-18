@@ -245,6 +245,74 @@ static int parse_expect_param(cJSON* p, const char* key,
     return perception_expect_parse(
         PERCEPTION_EXPECT_OTHER, 0.0, allow_auto, out);
 }
+/* R11 params JSON 入口（契约 §11）：非空 params 必须是
+ * 合法 JSON 对象（尾随垃圾拒绝）、键不重复、键名在已知
+ * 键表内。旧口径解析失败/非对象/拼错键一律静默回默认
+ * ——use_sensor_input 写错回真值直通是假源洗白面。
+ * 返回 1 且 *out 为对象（缺席/空串 *out=NULL 保留默认），
+ * 返回 0 由 init 失败点名。判定单源在契约头，此处只做
+ * cJSON 映射（同 parse_expect_param 分工）。 */
+static int parse_params_object(const char* params_json,
+                               const char* const* known,
+                               size_t n_known, cJSON** out) {
+    *out = NULL;
+    if (!params_json || params_json[0] == '\0') return 1;
+    const char* end = NULL;
+    cJSON* p = cJSON_ParseWithOpts(params_json, &end, 1);
+    if (!p || !cJSON_IsObject(p)) {
+        LOG_ERROR("bev_detection",
+                  "params_json must be a JSON object: %.64s",
+                  params_json);
+        cJSON_Delete(p);
+        return 0;
+    }
+    for (cJSON* c = p->child; c; c = c->next) {
+        if (!c->string ||
+            !perception_param_key_known(c->string, known, n_known)) {
+            LOG_ERROR("bev_detection", "unknown params key: %s",
+                      c->string ? c->string : "(null)");
+            cJSON_Delete(p);
+            return 0;
+        }
+        for (cJSON* d = c->next; d; d = d->next) {
+            if (d->string && strcmp(c->string, d->string) == 0) {
+                LOG_ERROR("bev_detection",
+                          "duplicate params key: %s", c->string);
+                cJSON_Delete(p);
+                return 0;
+            }
+        }
+    }
+    *out = p;
+    return 1;
+}
+/* R11 数值键：缺席保留默认，在场须 number 且量程内。 */
+static int parse_number_param(cJSON* p, const char* key,
+                              double lo, double hi, int lo_exclusive,
+                              int integer, double* out) {
+    cJSON* j = cJSON_GetObjectItemCaseSensitive(p, key);
+    if (!j) return 1;
+    if (!cJSON_IsNumber(j) ||
+        !perception_param_number_ok(j->valuedouble, lo, hi,
+                                    lo_exclusive, integer)) {
+        LOG_ERROR("bev_detection", "params %s out of range/type", key);
+        return 0;
+    }
+    *out = j->valuedouble;
+    return 1;
+}
+/* R11 bool 键：只认 bool 或整数 0/1（同 expect 口径）。 */
+static int parse_bool_param(cJSON* p, const char* key, int* out) {
+    if (parse_expect_param(p, key, 0, out)) return 1;
+    LOG_ERROR("bev_detection", "params %s must be bool or 0/1", key);
+    return 0;
+}
+/* R11 model_path 后缀严格判定：strstr(".bin") 会把
+ * "x.bin.txt"/"x.onnx.bin" 误派发到错误加载器。 */
+static int path_has_suffix(const char* path, const char* suffix) {
+    const size_t n = strlen(path), m = strlen(suffix);
+    return n > m && strcmp(path + n - m, suffix) == 0;
+}
 /* R9 计数时点：发布成功后才计（序列化/发布失败不计数）。 */
 static void aux_count_published(const PerceptionAuxFrameMark* mark) {
     if (mark->countable &&
@@ -538,18 +606,27 @@ static void decode_passthrough(void) {
     g.n_dets = n;
 }
 
-/* 模型输出热图峰值解码。out_seq[0] 视为 [1,1,H,W] 占据热图（H/W 与 precfg 对齐）。 */
-static void decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
+/* 模型输出热图峰值解码。out_seq[0] 视为 [1,1,H,W] 占据热图（H/W 与 precfg 对齐）。
+ * R11 返回 1 成功（含确证空）、0 失败（形状/有限性门），
+ * 调用方按 producer_fail 处置，不发空帧假清。 */
+static int decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
     /* R10 纵深：热图形状与 precfg 不对账不解码（节点 load/
      * OTA 已过契约门，此处防手工拼 backend 直调越界读）。 */
     if (!out_seq || !out_seq[0] ||
         !bev_onnx_bev_contract_ok(b, g.precfg.channels, g.precfg.h,
                                   g.precfg.w, NULL)) {
         g.n_dets = 0;
-        return;
+        return 0;
     }
     const int H = g.precfg.h, W = g.precfg.w;
     const float* hm = out_seq[0];   /* 展平 NCHW，取 [0,0,:,:] → 索引 (r*W+c) */
+    /* R11 输出有限性门：热图任一 NaN/Inf 整帧失败。旧口径
+     * NaN 峰值不穿透但全 NaN 热图发确证空帧（假清），
+     * Inf 峰值钳成置信度 1.0 假目标。 */
+    if (!perception_floats_finite(hm, (size_t)H * (size_t)W)) {
+        g.n_dets = 0;
+        return 0;
+    }
     const double ch = cos(g.ego_heading), sh = sin(g.ego_heading);
     const double res_x = (2.0 * g.precfg.range_x) / W;
     const double res_y = (2.0 * g.precfg.range_y_half) / H;
@@ -605,6 +682,7 @@ static void decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
         }
     }
     g.n_dets = n;
+    return 1;
 }
 
 /* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
@@ -659,7 +737,7 @@ protected:
             if (g.reload_flag) {
                 g.reload_flag = 0;
                 pthread_mutex_lock(&g.model_mutex);
-                if (strstr(g.model_path, ".bin")) {
+                if (path_has_suffix(g.model_path, ".bin")) {
                     BevCnnModel nb{};
                     const char* reason = NULL;
                     /* R10 模型契约：新模型先过契约（形状与
@@ -681,7 +759,7 @@ protected:
                                  g.model_path);
                         bev_cnn_free(&nb);
                     }
-                } else if (strstr(g.model_path, ".onnx")) {
+                } else if (path_has_suffix(g.model_path, ".onnx")) {
                     BevOnnxBackend nb{};
                     const char* reason = NULL;
                     if (bev_onnx_backend_load(&nb, g.model_path) == 0 &&
@@ -858,27 +936,48 @@ protected:
                 int producer_ok = 1;
                 int passthrough = 0;
                 if (has_cnn) {
-                    if (bev_cnn_forward(&g.cnn_model, g.feat, g.out_buf) == 0) {
-                        g.n_dets = bev_cnn_decode(&g.cnn_model, g.out_buf, &g.precfg,
-                                                  g.ego_heading, g.ego_y,
-                                                  g.dets, BEV_POST_MAX_DET);
+                    /* R11 容量随调用传入 + 输出有限性门在
+                     * forward/decode 内：任一失败 producer_ok=0
+                     * 停发，不发空帧假清。 */
+                    const size_t out_elems =
+                        (size_t)10 * (size_t)g.precfg.h *
+                        (size_t)g.precfg.w;
+                    if (bev_cnn_forward(&g.cnn_model, g.feat,
+                                        g.feat_elems, g.out_buf,
+                                        out_elems) == 0) {
+                        g.n_dets = bev_cnn_decode(
+                            &g.cnn_model, g.out_buf, out_elems,
+                            &g.precfg, g.ego_heading, g.ego_y,
+                            g.dets, BEV_POST_MAX_DET);
+                        if (g.n_dets < 0) {
+                            g.n_dets = 0;
+                            producer_ok = 0;
+                        }
                     } else {
                         producer_ok = 0;  /* 前向失败：停发，不发空帧假清 */
                     }
                 } else if (has_onnx) {
                     float* in_bufs[BEV_ONNX_MAX_IN]  = { g.feat };
+                    const size_t in_caps[BEV_ONNX_MAX_IN] =
+                        { g.feat_elems };
                     const int64_t in_shape[4] = { 1, g.precfg.channels, g.precfg.h, g.precfg.w };
                     const int64_t* in_shp[BEV_ONNX_MAX_IN] = { in_shape };
                     int in_rk[BEV_ONNX_MAX_IN] = { 4 };
 
                     /* R10 契约单输出：只给 out_seq[0]=out_buf
                      * （原 8 路全别名同一缓冲，多输出互相
-                     * 覆盖、decode 读到的不是首个热图）。 */
+                     * 覆盖、decode 读到的不是首个热图）。
+                     * R11 容量=单批热图：动态批实际批 >1
+                     * 在 forward 容量门整帧拒绝。 */
                     float* out_seq[BEV_ONNX_MAX_OUT] = { g.out_buf };
+                    const size_t out_caps[BEV_ONNX_MAX_OUT] =
+                        { (size_t)g.precfg.h * (size_t)g.precfg.w };
 
-                    int n_out = bev_onnx_backend_forward(&g.onnx, in_bufs, in_shp, in_rk, out_seq);
-                    if (n_out >= 1) {
-                        decode_heatmap(&g.onnx, out_seq);
+                    int n_out = bev_onnx_backend_forward(
+                        &g.onnx, in_bufs, in_caps, in_shp, in_rk,
+                        out_seq, out_caps);
+                    if (n_out >= 1 && decode_heatmap(&g.onnx, out_seq)) {
+                        /* 热图有限性门在 decode_heatmap 内 */
                     } else if (!g.use_sensor_input) {
                         decode_passthrough();  /* 非 sensor 前向失败 → 直通基线（打标） */
                         passthrough = 1;
@@ -1063,43 +1162,58 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.cfg_frequency_hz = 10.0;
     strncpy(g.model_path, "", sizeof(g.model_path) - 1);
 
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
+    /* R11 params 入口（契约 §11）：已知键表 + 类型/量程
+     * 严格，解析失败/拼错键/写错形态 init 失败点名，
+     * 不静默回默认（use_sensor_input 写错回直通假源）。 */
+    {
+        static const char* const kKnown[] = {
+            "frequency_hz", "model_path", "use_sensor_input",
+            "expect_road_geometry", "expect_camera", "enable",
+        };
+        cJSON* p = NULL;
+        if (!parse_params_object(params_json, kKnown,
+                                 sizeof(kKnown) / sizeof(kKnown[0]),
+                                 &p))
+            return -1;
         if (p) {
-            cJSON* j;
-            j = cJSON_GetObjectItemCaseSensitive(p, "frequency_hz");
-            if (cJSON_IsNumber(j)) g.cfg_frequency_hz = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(p, "model_path");
-            if (cJSON_IsString(j) && j->valuestring) {
-                strncpy(g.model_path, j->valuestring, sizeof(g.model_path) - 1);
-                g.model_path[sizeof(g.model_path) - 1] = '\0';
-            }
-            j = cJSON_GetObjectItemCaseSensitive(p, "use_sensor_input");
-            if (cJSON_IsBool(j)) g.use_sensor_input = cJSON_IsTrue(j) ? 1 : 0;
-            else if (cJSON_IsNumber(j)) g.use_sensor_input = (j->valuedouble != 0.0) ? 1 : 0;
-            /* R9 期望声明（契约 §9）：合法缺席显式 0，
-             * 否则超宽限 NEVER 置 AUX_STALE+计数。 */
-            /* R10 严格解析：expect_camera 另认 -1=自动（原
-             * 数值解析把 -1 变 1、0.5 变 1、字符串静默回
-             * 默认）；写错形态 init 失败点名。 */
-            if (!parse_expect_param(p, "expect_road_geometry", 0,
-                                    &g.expect_road_geometry)) {
+            int ok = parse_number_param(p, "frequency_hz", 0.0,
+                                        200.0, 1, 0,
+                                        &g.cfg_frequency_hz) &&
+                     parse_bool_param(p, "use_sensor_input",
+                                      &g.use_sensor_input) &&
+                     parse_bool_param(p, "enable", &g.enable_shadow);
+            /* R9/R10 期望声明严格解析（expect_camera 另认
+             * -1=自动），写错形态 init 失败点名。 */
+            if (ok && !parse_expect_param(p, "expect_road_geometry",
+                                          0, &g.expect_road_geometry)) {
                 LOG_ERROR("bev_detection",
                           "expect_road_geometry must be bool or 0/1");
-                cJSON_Delete(p);
-                return -1;
+                ok = 0;
             }
-            if (!parse_expect_param(p, "expect_camera", 1,
-                                    &g.expect_camera)) {
+            if (ok && !parse_expect_param(p, "expect_camera", 1,
+                                          &g.expect_camera)) {
                 LOG_ERROR("bev_detection",
                           "expect_camera must be bool, 0/1 or -1 (auto)");
-                cJSON_Delete(p);
-                return -1;
+                ok = 0;
             }
-            j = cJSON_GetObjectItemCaseSensitive(p, "enable");
-            if (cJSON_IsBool(j)) g.enable_shadow = cJSON_IsTrue(j) ? 1 : 0;
-            else if (cJSON_IsNumber(j)) g.enable_shadow = (j->valuedouble != 0.0) ? 1 : 0;
+            cJSON* j = cJSON_GetObjectItemCaseSensitive(p, "model_path");
+            if (ok && j) {
+                if (!cJSON_IsString(j) || !j->valuestring ||
+                    strlen(j->valuestring) >= sizeof(g.model_path) ||
+                    (j->valuestring[0] != '\0' &&
+                     !path_has_suffix(j->valuestring, ".bin") &&
+                     !path_has_suffix(j->valuestring, ".onnx"))) {
+                    LOG_ERROR("bev_detection",
+                              "model_path must be a .bin/.onnx path "
+                              "shorter than %zu chars",
+                              sizeof(g.model_path));
+                    ok = 0;
+                } else {
+                    strcpy(g.model_path, j->valuestring);
+                }
+            }
             cJSON_Delete(p);
+            if (!ok) return -1;
         }
     }
 
@@ -1108,18 +1222,36 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.precfg.h = 88;
     g.precfg.w = 88;
     if (g.use_sensor_input) g.precfg.channels = 6;
-    /* 允许通过环境变量覆盖栅格尺寸（与大 BEV 模型对齐） */
-    const char* env_w = getenv("BEV_GRID_W");
-    const char* env_h = getenv("BEV_GRID_H");
-    if (env_w && atoi(env_w) > 0) g.precfg.w  = atoi(env_w);
-    if (env_h && atoi(env_h) > 0) g.precfg.h  = atoi(env_h);
+    /* 允许通过环境变量覆盖栅格尺寸（与大 BEV 模型对齐）。
+     * R11 严格解析：整串整数 1..BEV_PRE_MAX_DIM，旧 atoi
+     * 把 "88x"/"99999999" 静默接受（后者 feat 分配溢出/
+     * 巨分配），写错 init 失败点名。 */
+    {
+        const char* envs[2] = { getenv("BEV_GRID_W"),
+                                getenv("BEV_GRID_H") };
+        int* dims[2] = { &g.precfg.w, &g.precfg.h };
+        const char* names[2] = { "BEV_GRID_W", "BEV_GRID_H" };
+        for (int i = 0; i < 2; ++i) {
+            if (!envs[i]) continue;
+            char* endp = NULL;
+            long v = strtol(envs[i], &endp, 10);
+            if (!endp || *endp != '\0' || v < 1 ||
+                v > BEV_PRE_MAX_DIM) {
+                LOG_ERROR("bev_detection", "%s must be integer "
+                          "1..%d: %s", names[i], BEV_PRE_MAX_DIM,
+                          envs[i]);
+                return -1;
+            }
+            *dims[i] = (int)v;
+        }
+    }
     g.feat_elems = (size_t)g.precfg.channels * g.precfg.h * g.precfg.w;
     g.feat = (float*)calloc(g.feat_elems, sizeof(float));
     if (!g.feat) {
         LOG_ERROR("bev_detection", "feat alloc failed (%zu floats)", g.feat_elems);
         return -1;
     }
-    g.out_buf = (float*)calloc(10 * g.precfg.h * g.precfg.w, sizeof(float));
+    g.out_buf = (float*)calloc((size_t)10 * (size_t)g.precfg.h * (size_t)g.precfg.w, sizeof(float));
     if (!g.out_buf) {
         LOG_ERROR("bev_detection", "out_buf alloc failed");
         return -1;
@@ -1130,7 +1262,7 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
 
     /* 加载模型：.bin 走纯 C 原生核；.onnx 走 ORT；否则回退直通 */
     if (g.model_path[0]) {
-        if (strstr(g.model_path, ".bin")) {
+        if (path_has_suffix(g.model_path, ".bin")) {
             const char* reason = NULL;
             /* R10 模型契约第一刀：load 成功还要与 precfg
              * 对账（in_c/h/w、out 10 通道热图）才上岗；
@@ -1151,7 +1283,7 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
                          g.precfg.channels, g.precfg.h, g.precfg.w);
                 bev_cnn_free(&g.cnn_model);
             }
-        } else if (strstr(g.model_path, ".onnx")) {
+        } else if (path_has_suffix(g.model_path, ".onnx")) {
             const char* reason = NULL;
             if (bev_onnx_backend_load(&g.onnx, g.model_path) == 0 &&
                 bev_onnx_bev_contract_ok(&g.onnx, g.precfg.channels,
