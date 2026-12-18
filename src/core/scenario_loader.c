@@ -9,6 +9,7 @@
 #include "logger.h"
 #include <cjson/cJSON.h>
 
+#include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -21,8 +22,12 @@
 
 /* ── 内部：读取整个文件到字符串 ───────────────────────────── */
 
-static char* read_file(const char* path) {
-    FILE* f = fopen(path, "r");
+/* 长度感知读文件：调用方必须拿到真实字节数。旧实现只回 C 字符串，
+ * 文件内嵌 NUL 之后的内容对解析器不可见——"{合法}\0GARBAGE" 能绕过
+ * 尾随垃圾检查（R3 可靠性席亲跑实锤）。短读（文件被截断）同样失败。 */
+static char* read_file(const char* path, size_t* len_out) {
+    if (len_out) *len_out = 0;
+    FILE* f = fopen(path, "rb");
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
@@ -31,8 +36,10 @@ static char* read_file(const char* path) {
     char* buf = (char*)malloc((size_t)len + 1);
     if (!buf) { fclose(f); return NULL; }
     size_t n = fread(buf, 1, (size_t)len, f);
-    buf[n] = '\0';
     fclose(f);
+    if (n != (size_t)len) { free(buf); return NULL; }
+    buf[n] = '\0';
+    if (len_out) *len_out = n;
     return buf;
 }
 
@@ -110,9 +117,16 @@ static bool json_dup_keys(cJSON* node, int depth, int max_depth,
     return false;
 }
 
-static cJSON* parse_json_strict(const char* content, const char* what,
-                                const char* path, int dup_depth,
-                                LoadDiag* diag) {
+static cJSON* parse_json_strict(const char* content, size_t content_len,
+                                const char* what, const char* path,
+                                int dup_depth, LoadDiag* diag) {
+    /* JSON 文本内不许出现裸 NUL（字符串内也必须转义）：出现即截断/拼接
+     * 损坏，且会让 C 字符串解析看不见其后内容。 */
+    if (memchr(content, '\0', content_len) != NULL) {
+        diag_fail(diag, "%s '%s' contains a NUL byte (truncated/spliced file?)",
+                  what, path);
+        return NULL;
+    }
     const char* end = NULL;
     cJSON* doc = cJSON_ParseWithOpts(content, &end, 0);
     if (!doc) {
@@ -120,9 +134,11 @@ static cJSON* parse_json_strict(const char* content, const char* what,
         return NULL;
     }
     if (end) {
-        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+        const char* limit = content + content_len;
+        while (end < limit &&
+               (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n'))
             end++;
-        if (*end != '\0') {
+        if (end < limit) {
             diag_fail(diag, "%s '%s' has trailing garbage after JSON document",
                       what, path);
             cJSON_Delete(doc);
@@ -176,9 +192,11 @@ static cJSON* load_json_candidates(const char* scenario_path, const char* rel,
     snprintf(cand[1], sizeof(cand[1]), "%s/../%s", base, rel);
     snprintf(cand[2], sizeof(cand[2]), "%s", rel);
     for (int i = 0; i < 3; i++) {
-        char* content = read_file(cand[i]);
+        size_t content_len = 0;
+        char* content = read_file(cand[i], &content_len);
         if (!content) continue;
-        cJSON* doc = parse_json_strict(content, what, cand[i], dup_depth, diag);
+        cJSON* doc = parse_json_strict(content, content_len, what, cand[i],
+                                       dup_depth, diag);
         free(content);
         if (!doc) return NULL;
         snprintf(chosen, chosen_cap, "%s", cand[i]);
@@ -260,9 +278,94 @@ static int find_road_index(cJSON* roads, const char* road_id) {
     return -1;
 }
 
-/* 内嵌 road_network 校验：对象 + 非空 edges + 每条 edge 是带 id 的对象
- * 且 id 不重复（与 map roads 同级口径）。旧实现见 road_network 键就整段
- * 跳过校验，{} / null / 畸形 edges 都能冒充有图。 */
+/* edge id 归一化：数值 1 与字符串 "1" 是同一个 id（旧实现 n:/s: 前缀
+ * 把它们当两个，语义重复不判）。数值 id 必须是安全整数——1e300 直接
+ * (long long) 强转是 UB，先查范围。字符串 id 超长拒绝，不截断碰撞。 */
+static bool canonical_edge_id(cJSON* eid, char* out, size_t cap) {
+    if (cJSON_IsNumber(eid) && isfinite(eid->valuedouble)) {
+        double v = eid->valuedouble;
+        if (v != floor(v) || fabs(v) > 9007199254740991.0) return false;
+        snprintf(out, cap, "%lld", (long long)v);
+        return true;
+    }
+    if (cJSON_IsString(eid) && eid->valuestring && eid->valuestring[0]) {
+        const char* str = eid->valuestring;
+        if (strlen(str) >= cap) return false;
+        char* endp = NULL;
+        long long v = strtoll(str, &endp, 10);
+        if (endp && *endp == '\0' && endp != str)
+            snprintf(out, cap, "%lld", v);
+        else
+            snprintf(out, cap, "%s", str);
+        return true;
+    }
+    return false;
+}
+
+/* edge 几何：nodes/centerline 折线（>=2 点、每点 >=2 有限数）或
+ * length_m>0 或 curvature_profile（arc>0）三选一，且 lanes 必备
+ * （数值 >=1 或非空数组，map 转换形态）。只有 id 的空 edge 旧实现
+ * 干净加载冒充有图，下游只能 fallback（R3 两席亲跑实锤）。
+ * 存量 88 edge：86 带 nodes、1 带 length_m、1 带 curvature_profile。 */
+static bool edge_geometry_ok(cJSON* edge) {
+    cJSON* lanes = cJSON_GetObjectItemCaseSensitive(edge, "lanes");
+    bool lanes_ok = (cJSON_IsNumber(lanes) && isfinite(lanes->valuedouble) &&
+                     lanes->valuedouble >= 1.0) ||
+                    (cJSON_IsArray(lanes) && cJSON_GetArraySize(lanes) > 0);
+    if (!lanes_ok) return false;
+    const char* pos_fields[] = {"lane_width", "speed_limit", "length_m"};
+    for (size_t i = 0; i < 3; i++) {
+        cJSON* v = cJSON_GetObjectItemCaseSensitive(edge, pos_fields[i]);
+        if (v && !(cJSON_IsNumber(v) && isfinite(v->valuedouble) &&
+                   v->valuedouble > 0.0))
+            return false;
+    }
+    const char* line_fields[] = {"nodes", "centerline"};
+    for (size_t i = 0; i < 2; i++) {
+        cJSON* pts = cJSON_GetObjectItemCaseSensitive(edge, line_fields[i]);
+        if (!pts) continue;
+        if (!cJSON_IsArray(pts) || cJSON_GetArraySize(pts) < 2) return false;
+        cJSON* pt = NULL;
+        cJSON_ArrayForEach(pt, pts) {
+            if (!cJSON_IsArray(pt) || cJSON_GetArraySize(pt) < 2) return false;
+            for (int k = 0; k < cJSON_GetArraySize(pt); k++) {
+                cJSON* coord = cJSON_GetArrayItem(pt, k);
+                if (!cJSON_IsNumber(coord) || !isfinite(coord->valuedouble))
+                    return false;
+            }
+        }
+        return true;
+    }
+    cJSON* len = cJSON_GetObjectItemCaseSensitive(edge, "length_m");
+    if (cJSON_IsNumber(len) && isfinite(len->valuedouble) &&
+        len->valuedouble > 0.0)
+        return true;
+    cJSON* curv = cJSON_GetObjectItemCaseSensitive(edge, "curvature_profile");
+    if (cJSON_IsArray(curv) && cJSON_GetArraySize(curv) > 0) {
+        cJSON* seg = NULL;
+        cJSON_ArrayForEach(seg, curv) {
+            cJSON* arc = cJSON_IsObject(seg)
+                ? cJSON_GetObjectItemCaseSensitive(seg, "arc") : NULL;
+            if (!cJSON_IsNumber(arc) || !isfinite(arc->valuedouble) ||
+                arc->valuedouble <= 0.0)
+                return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool id_in_set(char (*ids)[80], int n, const char* id) {
+    for (int i = 0; i < n; i++)
+        if (strcmp(ids[i], id) == 0) return true;
+    return false;
+}
+
+/* 内嵌 road_network 校验：对象 + 非空 edges + 每条 edge 带合法 id、
+ * 几何与 lanes，id 归一化后不重复；route_chain / npc_route_chains
+ * 引用必须落在 edge id 集内（与 map chain 引用缺失严格失败同口径）。
+ * 旧实现见 road_network 键就整段跳过校验，{} / null / 畸形 edges
+ * 都能冒充有图。 */
 static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
     if (!cJSON_IsObject(jrn))
         return diag_fail(diag, "road_network declared but not an object");
@@ -281,31 +384,70 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
     char (*ids)[80] = (char (*)[80])malloc((size_t)n * sizeof(*ids));
     if (!ids) return diag_fail(diag, "out of memory validating road_network");
     int rc = 0;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n && rc == 0; i++) {
         cJSON* edge = cJSON_GetArrayItem(edges, i);
         cJSON* eid = cJSON_IsObject(edge)
             ? cJSON_GetObjectItemCaseSensitive(edge, "id") : NULL;
-        if (cJSON_IsNumber(eid) && isfinite(eid->valuedouble)) {
-            if (eid->valuedouble == (double)(long long)eid->valuedouble)
-                snprintf(ids[i], sizeof(ids[i]), "n:%lld",
-                         (long long)eid->valuedouble);
-            else
-                snprintf(ids[i], sizeof(ids[i]), "n:%.17g", eid->valuedouble);
-        } else if (cJSON_IsString(eid) && eid->valuestring && eid->valuestring[0]) {
-            snprintf(ids[i], sizeof(ids[i]), "s:%s", eid->valuestring);
-        } else {
-            rc = diag_fail(diag, "road_network.edges[%d] is not an object "
-                           "with a numeric/string id", i);
-            break;
+        if (!canonical_edge_id(eid, ids[i], sizeof(ids[i])))
+            rc = diag_fail(diag, "road_network.edges[%d] has no valid "
+                           "integer/string id", i);
+        else if (!edge_geometry_ok(edge))
+            rc = diag_fail(diag, "road_network.edges[%d] (id %s) has no "
+                           "geometry (nodes/centerline/length_m/"
+                           "curvature_profile) or no valid lanes", i, ids[i]);
+    }
+    for (int i = 0; i < n && rc == 0; i++)
+        for (int j = i + 1; j < n; j++)
+            if (strcmp(ids[i], ids[j]) == 0) {
+                rc = diag_fail(diag, "road_network has duplicate edge id '%s'",
+                               ids[i]);
+                break;
+            }
+    cJSON* chain = cJSON_GetObjectItemCaseSensitive(jrn, "route_chain");
+    if (rc == 0 && chain) {
+        cJSON* ref = NULL;
+        cJSON_ArrayForEach(ref, chain) {
+            char canon[80];
+            if (!canonical_edge_id(ref, canon, sizeof(canon)) ||
+                !id_in_set(ids, n, canon)) {
+                rc = diag_fail(diag, "road_network.route_chain references "
+                               "unknown edge id");
+                break;
+            }
         }
     }
-    if (rc == 0) {
-        qsort(ids, (size_t)n, sizeof(*ids),
-              (int (*)(const void*, const void*))strcmp);
-        for (int i = 1; i < n; i++) {
-            if (strcmp(ids[i - 1], ids[i]) == 0) {
-                rc = diag_fail(diag, "road_network has duplicate edge id '%s'",
-                               ids[i] + 2);
+    cJSON* npc_chains = cJSON_GetObjectItemCaseSensitive(jrn,
+                                                         "npc_route_chains");
+    if (rc == 0 && npc_chains) {
+        cJSON* one = NULL;
+        cJSON_ArrayForEach(one, npc_chains) {
+            if (!cJSON_IsArray(one)) {
+                rc = diag_fail(diag, "road_network.npc_route_chains entry "
+                               "is not an array");
+                break;
+            }
+            cJSON* ref = NULL;
+            cJSON_ArrayForEach(ref, one) {
+                char canon[80];
+                if (!canonical_edge_id(ref, canon, sizeof(canon)) ||
+                    !id_in_set(ids, n, canon)) {
+                    rc = diag_fail(diag, "road_network.npc_route_chains "
+                                   "references unknown edge id");
+                    break;
+                }
+            }
+            if (rc != 0) break;
+        }
+    }
+    const char* obj_aux[] = {"cross_roads", "junctions"};
+    for (size_t i = 0; i < 2 && rc == 0; i++) {
+        cJSON* a = cJSON_GetObjectItemCaseSensitive(jrn, obj_aux[i]);
+        if (!a) continue;
+        cJSON* item = NULL;
+        cJSON_ArrayForEach(item, a) {
+            if (!cJSON_IsObject(item)) {
+                rc = diag_fail(diag, "road_network.%s entry is not an object",
+                               obj_aux[i]);
                 break;
             }
         }
@@ -336,6 +478,9 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         return validate_embedded_network(jrn, diag);
     }
 
+    if (jmap && jid)
+        return diag_fail(diag, "map_file and map_id declared together "
+                         "(conflicting map sources)");
     if (!jmap && !jid) {
         if (jroute_file || jroute_id || jnpc_routes)
             return diag_fail(diag, "route/npc_routes declared without map_file/map_id");
@@ -361,10 +506,12 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         scenario_dir_of(scenario_path, base, sizeof(base));
         snprintf(map_path, sizeof(map_path), "%s/../maps/%s/map.json",
                  base, jid->valuestring);
-        char* content = read_file(map_path);
+        size_t content_len = 0;
+        char* content = read_file(map_path, &content_len);
         if (!content)
             return diag_fail(diag, "map reference '%s' could not be opened", map_path);
-        map = parse_json_strict(content, "map reference", map_path, 0, diag);
+        map = parse_json_strict(content, content_len, "map reference",
+                                map_path, 0, diag);
         free(content);
         if (!map) return -1;
     }
@@ -634,9 +781,15 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                 if (diag) diag->dropped += cnt;
                 continue;
             }
-            if (cnt > 0)
+            if (cnt > 0) {
+                /* 上限内注入的 landmarks 灯同样无 road 绑定（弧长坐标），
+                 * 注入可以，但必须 degraded 点名，不冒充绑定灯。 */
+                if (strcmp(static_fields[i].field, "traffic_lights") == 0)
+                    diag_warn(diag, "landmarks.traffic_lights %d injected "
+                              "unbound (no road binding)", cnt);
                 cJSON_AddItemToObject(scenario, static_fields[i].field,
                                       cJSON_Duplicate(extra, 1));
+            }
         }
         LOG_INFO("scenario", "resolved map '%s' (%d road(s))", map_path, index);
         rc = 0;
@@ -760,15 +913,24 @@ static void add_parking_box_fields(cJSON* obj, double x, double y, double z,
     cJSON_AddNumberToObject(obj, "length", length);
 }
 
-/* ── 顶层字段名 / 类型校验 ────────────────────────────────────────
+/* ── 字段名 / 类型校验（顶层 + 嵌套）──────────────────────────────
  * 字段名拼写（map_fil）旧实现落进「未声明地图」合法路径静默无图，
- * 与 ⑤ 同族。口径：已知字段查类型（错类型 = 严格失败）；未知字段
- * WARN + degraded 可见；与关键字段近似（编辑距离 <=2）的未知字段
- * 按拼写错误严格失败。下划线前缀（_comment 等）放行。
- * 已知表 = loader 实际读取 + 存量 52 场景实测键 + suite 键。 */
+ * 与 ⑤⑨ 同族。口径：已知字段查类型（错类型 = 严格失败）；未知字段
+ * WARN + degraded 可见；与已知字段近似（大小写不敏感编辑距离 <=2，
+ * MAP_FILE 类全大写同样算拼写）的未知字段按拼写错误严格失败。
+ * 下划线注释键（_comment 等）放行，但先剥下划线做近似检查——
+ * _map_file 不许借注释前缀绕过（R3 两席亲跑实锤）。
+ * 嵌套层同口径：ego / pass_criteria / traffic_density / actors[] /
+ * route[] / traffic_lights[] / road_network / edges[]，判定面字段
+ * （pass_criteria 阈值）拼写不再静默默认。
+ * 已知表 = loader/评估器实际读取 + 存量 52 场景实测键 + suite 键；
+ * 新增读键必须同步登记，否则存量全量加载会出现 unknown degraded
+ * （验收 52 场景 degraded 计数钉住漂移）。 */
 typedef enum { FK_ARRAY, FK_OBJECT, FK_STRING, FK_NUMBER, FK_BOOL,
-               FK_BOOL_OR_NUMBER } FieldKind;
-static const struct { const char* name; FieldKind kind; } KNOWN_FIELDS[] = {
+               FK_BOOL_OR_NUMBER, FK_NUMBER_OR_NULL } FieldKind;
+typedef struct { const char* name; FieldKind kind; } FieldSpec;
+#define FIELD_TABLE(name) static const FieldSpec name[] =
+FIELD_TABLE(KNOWN_FIELDS) {
     {"actors", FK_ARRAY}, {"route", FK_ARRAY}, {"traffic_lights", FK_ARRAY},
     {"etc_gates", FK_ARRAY}, {"stop_lines", FK_ARRAY},
     {"construction_zones", FK_ARRAY}, {"friction_zones", FK_ARRAY},
@@ -793,12 +955,73 @@ static const struct { const char* name; FieldKind kind; } KNOWN_FIELDS[] = {
     {"commute_return", FK_BOOL},
     {"enable_uturn", FK_BOOL_OR_NUMBER},
 };
-static const char* CRITICAL_FIELDS[] = {
-    "map_file", "map_id", "route_file", "route_id", "npc_routes",
-    "road_network", "actors", "ego", "duration_s", "traffic_lights",
-    "route", "pass_criteria", "traffic_density",
+FIELD_TABLE(EGO_FIELDS) {
+    {"x", FK_NUMBER}, {"y", FK_NUMBER}, {"z", FK_NUMBER},
+    {"heading", FK_NUMBER}, {"init_speed", FK_NUMBER},
+    {"target_speed", FK_NUMBER}, {"wheelbase", FK_NUMBER},
+    {"length", FK_NUMBER}, {"width", FK_NUMBER}, {"max_steer", FK_NUMBER},
+};
+FIELD_TABLE(PASS_CRITERIA_FIELDS) {
+    {"no_collision", FK_BOOL}, {"no_red_light_violation", FK_BOOL},
+    {"expect_npc_lane_change", FK_BOOL}, {"left_turn_completed", FK_BOOL},
+    {"max_duration_s", FK_NUMBER}, {"min_avg_speed_mps", FK_NUMBER},
+    {"min_distance_m", FK_NUMBER}, {"stop_line_hold_s", FK_NUMBER},
+    {"stop_line_tol_m", FK_NUMBER}, {"stop_line_speed_mps", FK_NUMBER},
+    {"required_lane_changes", FK_NUMBER},
+    {"lateral_grid_tolerance_m", FK_NUMBER_OR_NULL},
+    {"min_active_duration_s", FK_NUMBER},
+    {"jerk_max_fail_mps3", FK_NUMBER}, {"jerk_max_warn_mps3", FK_NUMBER},
+    {"jerk_p95_fail_mps3", FK_NUMBER}, {"ttc_min_fail_s", FK_NUMBER},
+    {"ttc_min_warn_s", FK_NUMBER}, {"max_pos_err_m", FK_NUMBER},
+    {"max_heading_err_deg", FK_NUMBER},
+    {"parking_goal_expect", FK_OBJECT}, {"l3_expect", FK_OBJECT},
+    {"roundabout_yield", FK_OBJECT},
+};
+FIELD_TABLE(TRAFFIC_DENSITY_FIELDS) {
+    {"cars_per_km", FK_NUMBER}, {"spawn_jitter_m", FK_NUMBER},
+    {"lane_spread", FK_BOOL}, {"max_npcs", FK_NUMBER},
+    {"random_seed_offset", FK_NUMBER}, {"pedestrian_ratio", FK_NUMBER},
+    {"npc_speed_mps", FK_NUMBER}, {"time_windows", FK_ARRAY},
+    {"zones", FK_ARRAY},
+};
+FIELD_TABLE(ACTOR_FIELDS) {
+    {"id", FK_NUMBER}, {"type", FK_STRING}, {"x", FK_NUMBER},
+    {"y", FK_NUMBER}, {"z", FK_NUMBER}, {"heading", FK_NUMBER},
+    {"vx", FK_NUMBER}, {"vy", FK_NUMBER}, {"len", FK_NUMBER},
+    {"wid", FK_NUMBER}, {"height", FK_NUMBER}, {"hgt", FK_NUMBER},
+    {"segment_id", FK_NUMBER}, {"s", FK_NUMBER}, {"l", FK_NUMBER},
+    {"parked", FK_BOOL}, {"parked_fixed", FK_BOOL},
+};
+FIELD_TABLE(ROUTE_FIELDS) {
+    {"trigger_x", FK_NUMBER}, {"trigger_y", FK_NUMBER},
+    {"target_lane", FK_NUMBER}, {"target_speed", FK_NUMBER},
+    {"branch_id", FK_NUMBER}, {"type", FK_STRING}, {"label", FK_STRING},
+};
+FIELD_TABLE(TRAFFIC_LIGHT_FIELDS) {
+    {"id", FK_NUMBER}, {"x", FK_NUMBER}, {"y_lane", FK_NUMBER},
+    {"heading", FK_NUMBER}, {"red_s", FK_NUMBER}, {"yellow_s", FK_NUMBER},
+    {"green_s", FK_NUMBER}, {"phase_offset_s", FK_NUMBER},
+    {"has_left_arrow", FK_BOOL}, {"left_green_s", FK_NUMBER},
+    {"left_yellow_s", FK_NUMBER}, {"left_red_s", FK_NUMBER},
+    {"left_phase_offset_s", FK_NUMBER},
+};
+FIELD_TABLE(ROAD_NETWORK_FIELDS) {
+    {"edges", FK_ARRAY}, {"route_chain", FK_ARRAY},
+    {"cross_roads", FK_ARRAY}, {"junctions", FK_ARRAY},
+    {"npc_route_chains", FK_ARRAY}, {"buildings", FK_ARRAY},
+};
+FIELD_TABLE(EDGE_FIELDS) {
+    {"id", FK_BOOL_OR_NUMBER}, {"type", FK_STRING}, {"name", FK_STRING},
+    {"length_m", FK_NUMBER}, {"lanes", FK_BOOL_OR_NUMBER},
+    {"lane_count", FK_NUMBER}, {"lane_width", FK_NUMBER},
+    {"speed_limit", FK_NUMBER}, {"nodes", FK_ARRAY},
+    {"centerline", FK_ARRAY}, {"oneway", FK_BOOL},
+    {"elevation_profile", FK_ARRAY}, {"accel_length_m", FK_NUMBER},
+    {"bridge", FK_BOOL}, {"curvature_profile", FK_ARRAY},
 };
 
+/* 大小写不敏感编辑距离（上限 2 提前退出）：MAP_FILE 与 map_file
+ * 距离 0，按拼写错误失败，不再只 degraded。 */
 static int edit_distance_le2(const char* a, const char* b) {
     size_t la = strlen(a), lb = strlen(b);
     if (la > 48 || lb > 48) return 99;
@@ -808,7 +1031,8 @@ static int edit_distance_le2(const char* a, const char* b) {
         cur[0] = (int)i;
         int row_min = cur[0];
         for (size_t j = 1; j <= lb; j++) {
-            int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            int cost = (tolower((unsigned char)a[i - 1]) ==
+                        tolower((unsigned char)b[j - 1])) ? 0 : 1;
             int v = prev[j] + 1;
             if (cur[j - 1] + 1 < v) v = cur[j - 1] + 1;
             if (prev[j - 1] + cost < v) v = prev[j - 1] + cost;
@@ -828,7 +1052,12 @@ static bool field_kind_ok(FieldKind kind, const cJSON* v) {
         case FK_STRING: return cJSON_IsString(v);
         case FK_NUMBER: return cJSON_IsNumber(v) && isfinite(v->valuedouble);
         case FK_BOOL:   return cJSON_IsBool(v);
-        case FK_BOOL_OR_NUMBER: return cJSON_IsBool(v) || cJSON_IsNumber(v);
+        case FK_BOOL_OR_NUMBER:
+            return cJSON_IsBool(v) ||
+                   (cJSON_IsNumber(v) && isfinite(v->valuedouble));
+        case FK_NUMBER_OR_NULL:
+            return cJSON_IsNull(v) ||
+                   (cJSON_IsNumber(v) && isfinite(v->valuedouble));
     }
     return false;
 }
@@ -840,49 +1069,143 @@ static const char* field_kind_name(FieldKind kind) {
         case FK_NUMBER: return "number";
         case FK_BOOL: return "bool";
         case FK_BOOL_OR_NUMBER: return "bool/number";
+        case FK_NUMBER_OR_NULL: return "number/null";
     }
     return "?";
 }
 
-/* @return 0=通过（未知良性字段记 warn）；-1=拼写近似/类型错误。 */
-static int check_top_level_fields(cJSON* root, LoadDiag* diag) {
+#define FIELD_COUNT(t) (sizeof(t) / sizeof((t)[0]))
+
+/* 通用字段校验：path 为点名路径（""=顶层，"ego"、"actors[3]" 等）。
+ * @return 0=通过（未知良性字段记 warn）；-1=拼写近似/类型错误。 */
+static int check_fields(cJSON* obj, const char* path,
+                        const FieldSpec* specs, size_t n_specs,
+                        bool strict_types, LoadDiag* diag) {
     int rc = 0;
     cJSON* item = NULL;
-    cJSON_ArrayForEach(item, root) {
+    cJSON_ArrayForEach(item, obj) {
         const char* key = item->string;
-        if (!key || key[0] == '_') continue;
-        const void* known = NULL;
-        FieldKind kind = FK_ARRAY;
-        for (size_t i = 0; i < sizeof(KNOWN_FIELDS) / sizeof(KNOWN_FIELDS[0]); i++) {
-            if (strcmp(key, KNOWN_FIELDS[i].name) == 0) {
-                known = &KNOWN_FIELDS[i];
-                kind = KNOWN_FIELDS[i].kind;
-                break;
+        if (!key) continue;
+        char full[160];
+        snprintf(full, sizeof(full), "%s%s%s", path, path[0] ? "." : "", key);
+        if (key[0] == '_') {
+            /* 注释键放行前先剥下划线查近似：_map_file 是拼写绕过，
+             * 不是注释。_comment / _min_avg_speed_note 等不近似，放行。 */
+            const char* stripped = key;
+            while (*stripped == '_') stripped++;
+            const char* near = NULL;
+            for (size_t i = 0; i < n_specs; i++) {
+                if (edit_distance_le2(stripped, specs[i].name) <= 2) {
+                    near = specs[i].name;
+                    break;
+                }
             }
-        }
-        if (known) {
-            if (!field_kind_ok(kind, item)) {
-                diag_fail(diag, "field '%s' must be a JSON %s", key,
-                          field_kind_name(kind));
+            if (near) {
+                diag_fail(diag, "field '%s' looks like a misspelling of "
+                          "'%s%s%s'", full, path, path[0] ? "." : "", near);
                 rc = -1;
             }
             continue;
         }
+        const FieldSpec* known = NULL;
+        for (size_t i = 0; i < n_specs; i++) {
+            if (strcmp(key, specs[i].name) == 0) { known = &specs[i]; break; }
+        }
+        if (known) {
+            /* edge.id / edge.lanes 形态多变（数值/字符串/数组），
+             * 精确形态由 validate_embedded_network 把关，这里不查类型。 */
+            bool skip_type = (specs == EDGE_FIELDS &&
+                              (strcmp(key, "id") == 0 ||
+                               strcmp(key, "lanes") == 0));
+            if (!skip_type && !field_kind_ok(known->kind, item)) {
+                if (strict_types) {
+                    diag_fail(diag, "field '%s' must be a JSON %s", full,
+                              field_kind_name(known->kind));
+                    rc = -1;
+                } else {
+                    /* traffic_density 既有契约：类型错静默 fallback 默认，
+                     * 不阻塞加载（traffic_density_scenario_tests 钉住）。
+                     * 改为 degraded 可见，但仍不阻塞；拼写近似仍失败。 */
+                    diag_warn(diag, "field '%s' must be a JSON %s, "
+                              "ignored (fallback default)", full,
+                              field_kind_name(known->kind));
+                }
+            }
+            continue;
+        }
         const char* near = NULL;
-        for (size_t i = 0; i < sizeof(CRITICAL_FIELDS) / sizeof(CRITICAL_FIELDS[0]); i++) {
-            if (edit_distance_le2(key, CRITICAL_FIELDS[i]) <= 2) {
-                near = CRITICAL_FIELDS[i];
+        for (size_t i = 0; i < n_specs; i++) {
+            if (edit_distance_le2(key, specs[i].name) <= 2) {
+                near = specs[i].name;
                 break;
             }
         }
         if (near) {
             diag_fail(diag, "unknown field '%s' looks like a misspelling of "
-                      "'%s'", key, near);
+                      "'%s%s%s'", full, path, path[0] ? "." : "", near);
             rc = -1;
         } else {
-            diag_warn(diag, "unknown top-level field '%s' ignored", key);
+            diag_warn(diag, "unknown field '%s' ignored", full);
         }
     }
+    return rc;
+}
+
+static int check_array_items(cJSON* root, const char* field,
+                             const FieldSpec* specs, size_t n_specs,
+                             LoadDiag* diag) {
+    cJSON* arr = cJSON_GetObjectItemCaseSensitive(root, field);
+    if (!cJSON_IsArray(arr)) return 0;
+    int rc = 0;
+    int idx = 0;
+    cJSON* item = NULL;
+    cJSON_ArrayForEach(item, arr) {
+        if (cJSON_IsObject(item)) {
+            char path[64];
+            snprintf(path, sizeof(path), "%s[%d]", field, idx);
+            if (check_fields(item, path, specs, n_specs, true, diag) != 0) rc = -1;
+        }
+        idx++;
+    }
+    return rc;
+}
+
+/* @return 0=通过；-1=拼写近似/类型错误（顶层或嵌套）。 */
+static int check_top_level_fields(cJSON* root, LoadDiag* diag) {
+    int rc = check_fields(root, "", KNOWN_FIELDS, FIELD_COUNT(KNOWN_FIELDS),
+                          true, diag);
+    const struct { const char* field; const FieldSpec* specs; size_t n;
+                   bool strict_types; }
+    nested[] = {
+        {"ego", EGO_FIELDS, FIELD_COUNT(EGO_FIELDS), true},
+        {"pass_criteria", PASS_CRITERIA_FIELDS,
+         FIELD_COUNT(PASS_CRITERIA_FIELDS), true},
+        {"traffic_density", TRAFFIC_DENSITY_FIELDS,
+         FIELD_COUNT(TRAFFIC_DENSITY_FIELDS), false},
+        {"road_network", ROAD_NETWORK_FIELDS,
+         FIELD_COUNT(ROAD_NETWORK_FIELDS), true},
+    };
+    for (size_t i = 0; i < FIELD_COUNT(nested); i++) {
+        cJSON* obj = cJSON_GetObjectItemCaseSensitive(root, nested[i].field);
+        if (cJSON_IsObject(obj) &&
+            check_fields(obj, nested[i].field, nested[i].specs, nested[i].n,
+                         nested[i].strict_types, diag) != 0)
+            rc = -1;
+    }
+    if (check_array_items(root, "actors", ACTOR_FIELDS,
+                          FIELD_COUNT(ACTOR_FIELDS), diag) != 0)
+        rc = -1;
+    if (check_array_items(root, "route", ROUTE_FIELDS,
+                          FIELD_COUNT(ROUTE_FIELDS), diag) != 0)
+        rc = -1;
+    if (check_array_items(root, "traffic_lights", TRAFFIC_LIGHT_FIELDS,
+                          FIELD_COUNT(TRAFFIC_LIGHT_FIELDS), diag) != 0)
+        rc = -1;
+    cJSON* jrn = cJSON_GetObjectItemCaseSensitive(root, "road_network");
+    if (cJSON_IsObject(jrn) &&
+        check_array_items(jrn, "edges", EDGE_FIELDS,
+                          FIELD_COUNT(EDGE_FIELDS), diag) != 0)
+        rc = -1;
     return rc;
 }
 
@@ -894,14 +1217,16 @@ static bool scenario_load_lenient(void) {
 ScenarioConfig* scenario_load(const char* path) {
     if (!path) return NULL;
 
-    char* content = read_file(path);
+    size_t content_len = 0;
+    char* content = read_file(path, &content_len);
     if (!content) {
         LOG_ERROR("scenario", "cannot open '%s'", path);
         return NULL;
     }
 
     LoadDiag parse_diag = {{0}, {0}, 0};
-    cJSON* root = parse_json_strict(content, "scenario", path, 64, &parse_diag);
+    cJSON* root = parse_json_strict(content, content_len, "scenario", path,
+                                    64, &parse_diag);
     free(content);
     if (!root) return NULL;
     if (!cJSON_IsObject(root)) {

@@ -1306,7 +1306,7 @@ static void test_scenario_load_embedded_network_bypass(void) {
     unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
     const char* path = _write_fixture("rn_conflict",
         "{\"name\":\"x\",\"duration_s\":10,\"map_file\":\"nope.json\","
-        "\"road_network\":{\"edges\":[{\"id\":0}]},\"actors\":[]}");
+        "\"road_network\":{\"edges\":[{\"id\":0,\"lanes\":2,\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}");
     TEST("embedded road_network + declared map -> load fails");
     ASSERT(scenario_load(path) == NULL,
            "conflicting road sources must fail, not ignore declaration");
@@ -1333,7 +1333,7 @@ static void test_scenario_load_embedded_network_bypass(void) {
 
     path = _write_fixture("rn_dup_edge",
         "{\"name\":\"x\",\"duration_s\":10,"
-        "\"road_network\":{\"edges\":[{\"id\":0},{\"id\":0}]},\"actors\":[]}");
+        "\"road_network\":{\"edges\":[{\"id\":0,\"lanes\":2,\"nodes\":[[0,0],[100,0]]},{\"id\":0,\"lanes\":2,\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}");
     TEST("embedded duplicate edge id -> load fails");
     ASSERT(scenario_load(path) == NULL, "duplicate edge id must fail");
     remove(path);
@@ -1341,7 +1341,7 @@ static void test_scenario_load_embedded_network_bypass(void) {
     path = _write_fixture("rn_ok",
         "{\"name\":\"x\",\"duration_s\":10,"
         "\"road_network\":{\"edges\":[{\"id\":0,\"type\":\"urban\",\"lanes\":2,"
-        "\"lane_width\":3.5}]},\"actors\":[]}");
+        "\"lane_width\":3.5,\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}");
     TEST("valid embedded road_network loads clean");
     ScenarioConfig* sc = scenario_load(path);
     ASSERT(sc != NULL, "valid embedded network should load");
@@ -1470,6 +1470,133 @@ static void test_scenario_load_candidate_and_landmarks(void) {
            "dropped landmarks counted (got %d)", sc->load_truncated_items);
     ASSERT(strstr(sc->load_degraded_reason, "landmarks") != NULL,
            "reason must name landmarks: %s", sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(path);
+    remove(map_abs);
+    PASS();
+}
+
+
+/* ── ⑨ R3 负例（2026-12-18 两席 8.7/8.6 必须改）──────────────────
+ * NUL 尾随绕过严格 JSON、_map_file 下划线后门、空 edge 冒充有图、
+ * 大小写拼写、嵌套字段拼写、双 map 声明、landmarks 上限内未绑定。 */
+static void test_scenario_load_r3_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* nul_path = "/tmp/flowengine_test_nul_tail.json";
+    FILE* fp = fopen(nul_path, "wb");
+    const char* body = "{\"name\":\"x\",\"duration_s\":10,\"actors\":[]}";
+    fwrite(body, 1, strlen(body), fp);
+    fputc('\0', fp);
+    fputs("GARBAGE_TAIL", fp);
+    fclose(fp);
+    TEST("NUL byte + trailing garbage -> load fails");
+    ASSERT(scenario_load(nul_path) == NULL,
+           "NUL-spliced file must fail strict JSON");
+    remove(nul_path);
+
+    const char* path = _write_fixture("underscore_map",
+        "{\"name\":\"x\",\"duration_s\":10,\"_map_file\":\"nope.json\","
+        "\"actors\":[]}");
+    TEST("_map_file underscore bypass -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "underscore-prefixed critical field must fail, not silent no-map");
+    remove(path);
+
+    path = _write_fixture("upper_map",
+        "{\"name\":\"x\",\"duration_s\":10,\"MAP_FILE\":\"nope.json\","
+        "\"actors\":[]}");
+    TEST("MAP_FILE case-variant spelling -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "case-variant critical field must fail, not just degrade");
+    remove(path);
+
+    path = _write_fixture("id_only_edge",
+        "{\"name\":\"x\",\"duration_s\":10,"
+        "\"road_network\":{\"edges\":[{\"id\":1}]},\"actors\":[]}");
+    TEST("id-only edge (no geometry) -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "edge without geometry/lanes must not pass as a road network");
+    remove(path);
+
+    path = _write_fixture("mixed_id_dup",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":1,\"lanes\":2,\"nodes\":[[0,0],[100,0]]},"
+        "{\"id\":\"1\",\"lanes\":2,\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}");
+    TEST("numeric id 1 and string id \"1\" duplicate -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "normalized duplicate edge id must fail");
+    remove(path);
+
+    path = _write_fixture("huge_id",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":1e300,\"lanes\":2,\"nodes\":[[0,0],[100,0]]}]},\"actors\":[]}");
+    TEST("huge numeric edge id -> load fails (no UB cast)");
+    ASSERT(scenario_load(path) == NULL, "out-of-range edge id must fail");
+    remove(path);
+
+    path = _write_fixture("bad_route_chain",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[0,0],[100,0]]}],"
+        "\"route_chain\":[0,99]},\"actors\":[]}");
+    TEST("route_chain references unknown edge -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "dangling route_chain reference must fail");
+    remove(path);
+
+    path = _write_fixture("ego_typo",
+        "{\"name\":\"x\",\"duration_s\":10,"
+        "\"ego\":{\"x\":0,\"init_speeed\":5},\"actors\":[]}");
+    TEST("nested ego field typo -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "ego.init_speeed must fail, not silent default speed");
+    remove(path);
+
+    path = _write_fixture("pass_typo",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"pass_criteria\":{\"min_avg_speed_mp\":5}}");
+    TEST("nested pass_criteria typo -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "pass_criteria threshold typo must fail, not silent default");
+    remove(path);
+
+    path = _write_fixture("actor_typo",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":["
+        "{\"id\":1,\"type\":\"car\",\"x\":10,\"y\":0,\"vxx\":3}]}");
+    TEST("nested actors[] field typo -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "actors[].vxx must fail, not silent zero velocity");
+    remove(path);
+
+    path = _write_fixture("dual_map",
+        "{\"name\":\"x\",\"duration_s\":10,\"map_file\":\"a.json\","
+        "\"map_id\":\"somemap\",\"actors\":[]}");
+    TEST("map_file + map_id together -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "dual map declaration must fail, not silent winner");
+    remove(path);
+
+    const char* map_path = _write_fixture("kun9_lm_small_map",
+        "{\"roads\":[{\"id\":\"r0\",\"lanes\":[{\"id\":\"r0.lane.1\","
+        "\"direction\":1,\"index\":1,\"width\":3.5,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}],"
+        "\"landmarks\":{\"traffic_lights\":["
+        "{\"id\":0,\"x\":10,\"y_lane\":-1.75,\"red_s\":10,\"yellow_s\":3,"
+        "\"green_s\":10}]}}");
+    char map_abs[256];
+    snprintf(map_abs, sizeof(map_abs), "%s", map_path);
+    char scen[1024];
+    snprintf(scen, sizeof(scen),
+             "{\"name\":\"lm2\",\"duration_s\":10,\"map_file\":\"%s\","
+             "\"ego\":{\"x\":0,\"y\":-1.75},\"actors\":[]}", map_abs);
+    path = _write_fixture("lm_small_scen", scen);
+    TEST("landmarks within cap injected but DEGRADED unbound");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc != NULL, "small landmarks scenario should load");
+    ASSERT_EQ(sc->traffic_light_count, 1, "within-cap light injected");
+    ASSERT(sc->load_degraded, "unbound landmarks must mark degraded");
+    ASSERT(strstr(sc->load_degraded_reason, "unbound") != NULL,
+           "reason must name unbound landmarks: %s",
+           sc->load_degraded_reason);
     scenario_free(sc);
     remove(path);
     remove(map_abs);
@@ -1758,6 +1885,7 @@ int main(void) {
     test_scenario_load_strict_json();
     test_scenario_load_malformed_entries_counted();
     test_scenario_load_candidate_and_landmarks();
+    test_scenario_load_r3_hardening();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */
     printf("\n═══ NMEA 0183 Parser ═══\n");
