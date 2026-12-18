@@ -158,7 +158,14 @@ typedef struct Scheduler Scheduler;
 /** Create a new scheduler. @param config  Configuration (NULL = defaults). */
 Scheduler* scheduler_create(const SchedulerConfig* config);
 
-/** Destroy scheduler (must be stopped first). */
+/** Destroy scheduler: stops it, joins workers, waits for the
+ * monitor thread and in-flight choreo waiters to actually exit,
+ * then releases drive ownership and frees.  OBSERVE tasks may
+ * still run their own thread (detached; DISPATCH claim stays
+ * blocked until it ends) but must not call scheduler APIs after
+ * destroy.  Exactly once; concurrent double destroy is refused
+ * loudly.  Destroy from a worker/monitor thread cannot join
+ * itself: it leaks loudly and a later external destroy retries. */
 void scheduler_destroy(Scheduler* scheduler);
 
 /**
@@ -238,8 +245,11 @@ int scheduler_register_task_ex(Scheduler* sched, TaskBase* task,
                                const char* name, SchedulerDriveMode mode);
 
 /** Unregister a task: clears pending triggers, wakes waiters,
- *  releases drive ownership. In-flight execute completes first
- *  (lease); the entry is never dispatched again. */
+ *  releases drive ownership; the entry is never dispatched again.
+ *  DISPATCH task with execute in flight: ERR_BUSY, zero side
+ *  effects (stop the task / wait, then retry).  OBSERVE task
+ *  running its own thread: detach succeeds, but the task cannot
+ *  be claimed DISPATCH until that thread ends and is reaped. */
 int scheduler_unregister_task(Scheduler* sched, int task_id);
 
 /**
@@ -282,10 +292,14 @@ int scheduler_record_execution(Scheduler* sched, int task_id,
 void scheduler_get_task_stats(Scheduler* sched, int task_id,
                               SchedulerTaskStats* stats);
 
-/** Get the latency tracker for a registered task. */
+/** Get the latency tracker for a registered task.  Borrowed
+ *  pointer: valid only until unregister/destroy, and reads must
+ *  not race dispatch/record (no internal synchronization). */
 LatencyTracker* scheduler_get_latency(Scheduler* sched, int task_id);
 
-/** Get the rate controller for a registered task. */
+/** Get the rate controller for a registered task.  Borrowed
+ *  pointer: valid only until unregister/destroy; rate_control_*
+ *  acquire/ready are atomic, other fields must not race. */
 RateControl* scheduler_get_rate_control(Scheduler* sched, int task_id);
 
 /** Get the number of currently registered (active) tasks. */

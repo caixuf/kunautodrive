@@ -69,10 +69,13 @@ typedef struct TaskBase          TaskBase;
  * 嵌入的 TaskBase 尺寸更小，宿主解引用新字段即越界，故 launcher
  * 拒绝 api_version==2（须按新头文件重编）；api_version==0 的
  * 旧插件仍可加载自管线程，但其 taskbase 永不被宿主解引用，
- * node_start_managed 对非 v3 一律显式拒绝。TaskBase 本身另有
+ * node_start_managed 对非当前版一律显式拒绝。TaskBase 本身另有
  * magic/abi_version/struct_size 握手（TASK_BASE_ABI_VERSION）。
+ * v4 (current, 2026-12-18 ② R3): TaskBase 尾部追加 destroy/
+ * initialize claim 字段，布局与 v3 不兼容，launcher 拒绝
+ * api_version==3（须按新头文件重编）；其余口径同 v3。
  */
-#define NODE_PLUGIN_API_VERSION 3u
+#define NODE_PLUGIN_API_VERSION 4u
 
 /* ── 节点插件描述符 ──────────────────────────────────────────── */
 

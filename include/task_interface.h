@@ -56,9 +56,24 @@ extern "C" {
  *   task_start 同步跑 initialize，失败显式返回错误（不报假成功）；
  *   无 execute 的 vtable task_start 直接拒绝。
  * - lifecycle_mutex 持锁范围契约：只串行化状态转移/启停 claim/
- *   lease 记账；SM 镜像回调与 initialize 在其下运行，禁止在
- *   initialize/SM 回调里重入 task_start/stop/restart/转移 API；
- *   execute/cleanup/join/等租约一律在锁外。
+ *   lease 记账；SM 镜像回调在其下运行，禁止在 SM 回调里重入
+ *   task_start/stop/restart/转移 API；execute/cleanup/join/等租约
+ *   一律在锁外。
+ *
+ * ── R3 收口（2026-12-18，两席 8.7/8.5 必须改）──────────────
+ * - execute 记账统一：自有线程 execute+cleanup 与调度器 dispatch
+ *   共用同一 in-flight lease 记账。DISPATCH 任务 execute 中
+ *   unregister 显式 ERR_BUSY 且无副作用（entry/所有权不变）；
+ *   OBSERVE 任务运行中 unregister 只摘 choreo/统计（detach），
+ *   但转 DISPATCH claim 在自有线程 execute/cleanup 结束、线程
+ *   回收前一律 ERR_BUSY，同一任务永不两个 execute 并发。
+ * - destroy 单 claim：并发双 destroy 一胜一 ERR_BUSY；destroy
+ *   与 dispatch/start 竞态时要么先 claim 挡住新驱动，要么
+ *   ERR_BUSY 且不注销/不释放所有权（无半成品副作用）。
+ * - initialize 移出 lifecycle_mutex（慢 initialize 不再堵住
+ *   stop/状态查询），但 initialize 线程重入生命周期 API 显式
+ *   ERR_BUSY（不再自死锁）；initialize 期间 execute lease 已
+ *   记账，unregister/destroy/转驱动同样被挡。
  */
 typedef enum {
     TASK_STATE_UNKNOWN = 0,
@@ -70,7 +85,7 @@ typedef enum {
 } TaskState;
 
 /** TaskBase 布局 ABI 版本：字段增删/语义变更必须递增。 */
-#define TASK_BASE_ABI_VERSION 2u
+#define TASK_BASE_ABI_VERSION 3u
 /** task_base_init 写入的魔数；无魔数 = 未初始化，fail-closed。 */
 #define TASK_BASE_MAGIC 0x5441534Bu /* "TASK" */
 
@@ -172,6 +187,11 @@ typedef struct TaskBase {
     bool dispatch_thread_valid;
     bool initialize_done;            /**< 本生命周期 initialize 已成功 */
     pthread_cond_t lifecycle_cv;     /**< lease 释放/join 完成广播 */
+
+    /* ── R3 收口（尾部追加，布局变更已递增 ABI 版本）──────── */
+    bool destroying;                 /**< destroy 单 claim（mutex 保护） */
+    bool initializing;               /**< initialize/cleanup 回调在途守卫 */
+    pthread_t initializing_thread;   /**< 回调线程（重入检测） */
 } TaskBase;
 
 /**
@@ -257,21 +277,28 @@ typedef struct TaskInterface {
 int task_base_init(TaskBase* task, const TaskInterface* vtable, const TaskConfig* config);
 
 /**
- * 任务基类析构函数。仍 RUNNING/STOPPING、持 dispatch lease、
- * 自有线程未 join 时显式 ERR_BUSY 且不销毁任何同步原语；
- * 仍注册在调度器时先自动注销（防 entry 悬空）再销毁。
- * 成功后 magic 清除，重复 destroy 显式 ERR_INVALID_PARAM。
- * @return 0 成功；ERR_BUSY 任务仍活着；ERR_INVALID_PARAM 未初始化
+ * 任务基类析构函数。仍 RUNNING/STOPPING、execute/initialize
+ * 在途、自有线程未 join 时显式 ERR_BUSY 且不销毁任何同步
+ * 原语、不注销、不释放所有权（无副作用，可停稳后重试）；
+ * 仍注册在调度器时先自动注销（防 entry 悬空）再销毁，注销
+ * 被拒（execute 在途）同样 ERR_BUSY 原样返回。并发双 destroy
+ * 单 claim：一胜一 ERR_BUSY。成功后 magic 清除，重复 destroy
+ * 显式 ERR_INVALID_PARAM。destroy 不得与其它 API 并发调用
+ * （并发双 destroy 除外，由单 claim 裁决）。
+ * @return 0 成功；ERR_BUSY 任务仍活着/并发 destroy；
+ *         ERR_INVALID_PARAM 未初始化
  */
 int task_base_destroy(TaskBase* task);
 
 /**
- * 启动任务 - 同步 initialize（每生命周期一次）后创建线程执行。
+ * 启动任务 - 同步 initialize（每生命周期一次，lifecycle 锁外
+ * 运行、重入生命周期 API 显式 ERR_BUSY）后创建线程执行。
  * 仅 INITIALIZED 可启动（原子 claim 到 RUNNING 后再建线程，
  * 并发双 start 不会建两个线程）。无 execute 直接拒绝；
  * initialize 失败落 ERROR 并显式返回错误，不建线程、不调 cleanup。
  * 驱动所有权为 SCHEDULER_DISPATCH 的任务拒绝自有线程启动。
- * @return 0 成功；ERR_BUSY 已 RUNNING/STOPPING/调度器驱动；
+ * @return 0 成功；ERR_BUSY 已 RUNNING/STOPPING/调度器驱动/
+ *         initialize 重入/destroy 在途；
  *         ERR_ILLEGAL_TRANSITION 终态/UNKNOWN（终态须 task_restart）；
  *         ERR_INVALID_PARAM 未初始化/无 execute
  */
@@ -284,8 +311,11 @@ int task_start(TaskBase* task);
  * 或 ERROR（execute 出错，含 STOPPING 期间，不被停机掩盖）；
  * STOPPED/ERROR 幂等返回 0 并回收未 join 线程。并发 stop 等
  * 首个 stop 完成同返 0；从 execute 线程内自停显式 ERR_BUSY
- * （不可 join/等自己），调用方须在外部线程 stop。
- * @return 0 成功；ERR_BUSY 自停；ERR_ILLEGAL_TRANSITION UNKNOWN
+ * （不可 join/等自己），调用方须在外部线程 stop。UNKNOWN 状态
+ * （已 init 但状态被破坏）返回 ERR_ILLEGAL_TRANSITION；未 init
+ * （magic 不符）返回 ERR_INVALID_PARAM。
+ * @return 0 成功；ERR_BUSY 自停/initialize 重入；
+ *         ERR_ILLEGAL_TRANSITION UNKNOWN 状态
  */
 int task_stop(TaskBase* task);
 

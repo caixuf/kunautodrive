@@ -46,6 +46,10 @@ static const TaskInterface slow_low_vtable = {
 
 static void init_task(TaskBase* task, const TaskInterface* vtable,
                       TaskPriority priority, const char* name) {
+    /* Fresh object: clear stack-slot residue from a previous
+     * test's dead TaskBase at this address (live magic would
+     * otherwise refuse init; exposed under TSAN stack layout). */
+    memset(task, 0, sizeof(*task));
     TaskConfig config;
     memset(&config, 0, sizeof(config));
     config.priority = priority;
@@ -407,15 +411,23 @@ static int gate_entered;
 static int gate_release;
 static atomic_int gate_ret;
 
+static atomic_int conc_cur;
+static atomic_int conc_max;
 static int run_gated(TaskBase* task) {
     (void)task;
     atomic_fetch_add(&lifecycle_runs, 1);
+    int cur = atomic_fetch_add(&conc_cur, 1) + 1;
+    int prev_max = atomic_load(&conc_max);
+    while (cur > prev_max &&
+           !atomic_compare_exchange_weak(&conc_max, &prev_max, cur)) {
+    }
     pthread_mutex_lock(&gate_mutex);
     gate_entered = 1;
     pthread_cond_broadcast(&gate_cv);
     while (!gate_release)
         pthread_cond_wait(&gate_cv, &gate_mutex);
     pthread_mutex_unlock(&gate_mutex);
+    atomic_fetch_sub(&conc_cur, 1);
     return atomic_load(&gate_ret);
 }
 static const TaskInterface gated_vtable = { .execute = run_gated };
@@ -425,6 +437,8 @@ static void gate_reset(int ret) {
     gate_entered = 0;
     gate_release = 0;
     pthread_mutex_unlock(&gate_mutex);
+    atomic_store(&conc_cur, 0);
+    atomic_store(&conc_max, 0);
     atomic_store(&gate_ret, ret);
     atomic_store(&lifecycle_runs, 0);
 }
@@ -618,9 +632,9 @@ static void test_dual_driver_ownership(void) {
     memset(&plugin, 0, sizeof(plugin));
     plugin.name = "managed";
     plugin.taskbase = &managed_task;
-    plugin.api_version = 2;
+    plugin.api_version = NODE_PLUGIN_API_VERSION - 1;
     CHECK(node_start_managed(&plugin, managed_sched) == ERR_INVALID_PARAM,
-          "old-ABI (v2) plugin refused managed mode");
+          "old-ABI plugin refused managed mode");
     plugin.api_version = NODE_PLUGIN_API_VERSION;
     CHECK(node_start_managed(&plugin, managed_sched) == 0,
           "current-ABI managed start");
@@ -1068,6 +1082,295 @@ static void test_quota_latch_and_gate_order(void) {
     CHECK(task_base_destroy(&low) == 0, "destroy gateorder task");
 }
 
+
+/* ── ② R3：unregister/destroy/initialize 寿命收口 ─────────── */
+
+/* H1: DISPATCH execute 中 unregister ERR_BUSY 无副作用；
+ * OBSERVE 运行中 detach 后转 DISPATCH 被 lease 记账挡住。 */
+static void test_unregister_inflight(void) {
+    Scheduler* scheduler = make_scheduler();
+    Scheduler* other = make_scheduler();
+    CHECK(scheduler != NULL && other != NULL, "create unregister schedulers");
+    if (!scheduler || !other) return;
+    TaskBase task;
+    init_task(&task, &gated_vtable, TASK_PRIORITY_NORMAL, "unreg-disp");
+    int id = scheduler_register_task(scheduler, &task, "unreg-disp");
+    CHECK(id >= 0, "register unregister-dispatch");
+    gate_reset(0);
+    RunLoopArgs rl = { .scheduler = scheduler, .result = -1 };
+    pthread_t rl_thread;
+    pthread_create(&rl_thread, NULL, run_loop, &rl);
+    gate_wait_entered();  /* DISPATCH execute in flight */
+    CHECK(scheduler_unregister_task(scheduler, id) == ERR_BUSY,
+          "unregister during DISPATCH execute refused ERR_BUSY");
+    CHECK(task_get_drive_owner(&task) == TASK_DRIVE_SCHEDULER_DISPATCH,
+          "ownership retained after refused unregister");
+    CHECK(scheduler_task_count(scheduler) == 1,
+          "entry still active after refused unregister");
+    CHECK(scheduler_register_task(other, &task, "unreg-other") == ERR_BUSY,
+          "second scheduler still refused during execute");
+    CHECK(task_base_destroy(&task) == ERR_BUSY,
+          "destroy during DISPATCH execute refused");
+    CHECK(task_get_drive_owner(&task) == TASK_DRIVE_SCHEDULER_DISPATCH,
+          "ownership retained after refused destroy");
+    gate_open();
+    scheduler_stop(scheduler);
+    pthread_join(rl_thread, NULL);
+    CHECK(task_stop(&task) == 0, "stop unregister-dispatch task");
+    CHECK(scheduler_unregister_task(scheduler, id) == 0,
+          "unregister after stop succeeds");
+    scheduler_destroy(scheduler);
+    scheduler_destroy(other);
+    CHECK(task_base_destroy(&task) == 0, "destroy unregister-dispatch");
+
+    /* OBSERVE: detach while own thread executes, DISPATCH claim
+     * blocked until thread ends+reaped; never two executes. */
+    Scheduler* obs_sched = make_scheduler();
+    Scheduler* disp_sched = make_scheduler();
+    TaskBase otask;
+    init_task(&otask, &gated_vtable, TASK_PRIORITY_NORMAL, "unreg-obs");
+    int oid = scheduler_register_task_ex(obs_sched, &otask, "unreg-obs",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    CHECK(oid >= 0, "register unregister-observe");
+    gate_reset(0);
+    CHECK(scheduler_start(obs_sched) == 0, "start observe scheduler");
+    CHECK(task_start(&otask) == 0, "start observe own thread");
+    gate_wait_entered();  /* own-thread execute in flight */
+    CHECK(scheduler_unregister_task(obs_sched, oid) == 0,
+          "OBSERVE unregister while running detaches");
+    CHECK(task_get_drive_owner(&otask) == TASK_DRIVE_NONE,
+          "observe ownership released on detach");
+    CHECK(scheduler_register_task(disp_sched, &otask, "unreg-obs-disp") ==
+              ERR_BUSY,
+          "DISPATCH claim refused while own execute in flight");
+    CHECK(atomic_load(&conc_max) == 1, "never two concurrent executes");
+    gate_open();
+    CHECK(task_stop(&otask) == 0, "stop observe task (reaps thread)");
+    int did = scheduler_register_task(disp_sched, &otask, "unreg-obs-disp");
+    CHECK(did >= 0, "DISPATCH claim after own thread reaped");
+    CHECK(task_lifecycle_reset(&otask) == 0, "reset for dispatch");
+    gate_reset(0);
+    gate_open();
+    CHECK(run_loop_for(disp_sched, 50000) == 0, "dispatch after handover");
+    CHECK(atomic_load(&lifecycle_runs) >= 1, "handover dispatch executes");
+    CHECK(atomic_load(&conc_max) == 1, "handover still single execute");
+    scheduler_stop(obs_sched);
+    scheduler_destroy(obs_sched);
+    scheduler_destroy(disp_sched);
+    task_stop(&otask);
+    CHECK(task_base_destroy(&otask) == 0, "destroy unregister-observe");
+}
+
+/* destroy 单 claim：并发双 destroy 一胜一拒；运行中 destroy
+ * 无副作用。 */
+typedef struct { TaskBase* task; int result; } DestroyArgs;
+static void* destroy_thread(void* arg) {
+    DestroyArgs* a = (DestroyArgs*)arg;
+    pthread_barrier_wait(&test_barrier);
+    a->result = task_base_destroy(a->task);
+    return NULL;
+}
+
+static void test_destroy_single_claim(void) {
+    TaskBase task;
+    init_task(&task, &blocking_vtable, TASK_PRIORITY_NORMAL, "dbl-destroy");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    CHECK(task_start(&task) == 0, "start double-destroy task");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+    CHECK(task_base_destroy(&task) == ERR_BUSY,
+          "destroy running task refused");
+    CHECK(task_get_state(&task) == TASK_STATE_RUNNING,
+          "refused destroy leaves state untouched");
+    CHECK(task_stop(&task) == 0, "stop double-destroy task");
+
+    DestroyArgs d1 = { &task, -99 }, d2 = { &task, -99 };
+    pthread_t t1, t2;
+    pthread_barrier_init(&test_barrier, NULL, 2);
+    pthread_create(&t1, NULL, destroy_thread, &d1);
+    pthread_create(&t2, NULL, destroy_thread, &d2);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    pthread_barrier_destroy(&test_barrier);
+    int wins = (d1.result == 0) + (d2.result == 0);
+    int refused = (d1.result == ERR_BUSY || d1.result == ERR_INVALID_PARAM) +
+                  (d2.result == ERR_BUSY || d2.result == ERR_INVALID_PARAM);
+    CHECK(wins == 1 && refused == 1,
+          "concurrent double destroy: exactly one wins");
+}
+
+/* initialize 重入显式 ERR_BUSY（不自死锁）；慢 initialize 不堵
+ * stop，stop 竞态下 start 不建线程。 */
+static atomic_int reentry_results[4];
+static int init_reenter(TaskBase* task) {
+    atomic_store(&reentry_results[0], task_stop(task));
+    atomic_store(&reentry_results[1], task_start(task));
+    atomic_store(&reentry_results[2],
+                 task_transition_state(task, TASK_STATE_STOPPED));
+    atomic_store(&reentry_results[3], task_base_destroy(task));
+    return 0;
+}
+static const TaskInterface reentry_vtable = {
+    .initialize = init_reenter, .execute = run_init_task,
+    .cleanup = cleanup_fn
+};
+
+static atomic_int slow_init_entered;
+static atomic_int slow_init_release;
+static int init_slow(TaskBase* task) {
+    (void)task;
+    atomic_store(&slow_init_entered, 1);
+    while (!atomic_load(&slow_init_release)) usleep(1000);
+    return 0;
+}
+static const TaskInterface slow_init_vtable = {
+    .initialize = init_slow, .execute = run_init_task,
+    .cleanup = cleanup_fn
+};
+typedef struct { TaskBase* task; int result; atomic_int done; } StartTaskArgs;
+static void* start_task_thread(void* arg) {
+    StartTaskArgs* a = (StartTaskArgs*)arg;
+    a->result = task_start(a->task);
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+static void test_initialize_reentry_and_slow(void) {
+    TaskBase task;
+    init_task(&task, &reentry_vtable, TASK_PRIORITY_NORMAL, "reentry");
+    atomic_store(&lifecycle_runs, 0);
+    atomic_store(&cleanup_calls, 0);
+    CHECK(task_start(&task) == 0, "start reentry task");
+    for (int i = 0; i < 4; i++)
+        CHECK(atomic_load(&reentry_results[i]) == ERR_BUSY,
+              "initialize reentry refused ERR_BUSY, no self-deadlock");
+    for (int i = 0; i < 200 && atomic_load(&lifecycle_runs) == 0; i++)
+        usleep(1000);
+    CHECK(task_stop(&task) == 0, "stop reentry task");
+    CHECK(task_base_destroy(&task) == 0, "destroy reentry task");
+
+    TaskBase slow;
+    init_task(&slow, &slow_init_vtable, TASK_PRIORITY_NORMAL, "slowinit");
+    atomic_store(&slow_init_entered, 0);
+    atomic_store(&slow_init_release, 0);
+    atomic_store(&lifecycle_runs, 0);
+    atomic_store(&cleanup_calls, 0);
+    StartTaskArgs sa = { .task = &slow, .result = -99, .done = 0 };
+    pthread_t st;
+    pthread_create(&st, NULL, start_task_thread, &sa);
+    for (int i = 0; i < 500 && !atomic_load(&slow_init_entered); i++)
+        usleep(1000);
+    CHECK(atomic_load(&slow_init_entered) == 1, "slow initialize entered");
+    CHECK(task_get_state(&slow) == TASK_STATE_RUNNING,
+          "state query not blocked by slow initialize");
+    StopArgs stop_a = { .task = &slow, .result = -1, .done = 0 };
+    pthread_t stop_t;
+    pthread_create(&stop_t, NULL, stop_thread, &stop_a);
+    for (int i = 0; i < 500 && task_get_state(&slow) != TASK_STATE_STOPPING; i++)
+        usleep(1000);
+    CHECK(task_get_state(&slow) == TASK_STATE_STOPPING,
+          "stop transitions while initialize still blocked");
+    atomic_store(&slow_init_release, 1);
+    pthread_join(st, NULL);
+    pthread_join(stop_t, NULL);
+    CHECK(sa.result == ERR_BUSY,
+          "start racing stop during initialize creates no thread");
+    CHECK(stop_a.result == 0, "stop during initialize completes");
+    CHECK(task_get_state(&slow) == TASK_STATE_STOPPED,
+          "slow-init task lands STOPPED");
+    CHECK(atomic_load(&lifecycle_runs) == 0,
+          "execute never ran when stop raced initialize");
+    CHECK(atomic_load(&cleanup_calls) == 1,
+          "cleanup exactly once after raced initialize");
+    CHECK(task_base_destroy(&slow) == 0, "destroy slow-init task");
+}
+
+/* scheduler_destroy drains in-flight choreo waiters; OBSERVE
+ * task keeps running detached, DISPATCH claim stays blocked. */
+typedef struct { Scheduler* scheduler; atomic_int done; } DestroySchedArgs;
+static void* destroy_sched_thread(void* arg) {
+    DestroySchedArgs* a = (DestroySchedArgs*)arg;
+    scheduler_destroy(a->scheduler);
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+static void test_scheduler_destroy_drains_waiter(void) {
+    Scheduler* scheduler = make_scheduler();
+    Scheduler* other = make_scheduler();
+    CHECK(scheduler != NULL && other != NULL, "create drain schedulers");
+    if (!scheduler || !other) return;
+    TaskBase task;
+    init_task(&task, &blocking_vtable, TASK_PRIORITY_NORMAL, "drain-obs");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int id = scheduler_register_task_ex(scheduler, &task, "drain-obs",
+                                        SCHEDULER_DRIVE_OBSERVE);
+    CHECK(id >= 0, "register drain observe");
+    CHECK(scheduler_start(scheduler) == 0, "start drain scheduler");
+    CHECK(task_start(&task) == 0, "start drain task");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+
+    WaitArgs w = { scheduler, id, 0, -99 };
+    pthread_t wt;
+    pthread_create(&wt, NULL, wait_thread, &w);
+    usleep(50000);  /* waiter blocked inside choreo_wait */
+    DestroySchedArgs da = { .scheduler = scheduler, .done = 0 };
+    pthread_t dt;
+    pthread_create(&dt, NULL, destroy_sched_thread, &da);
+    pthread_join(dt, NULL);
+    pthread_join(wt, NULL);
+    CHECK(atomic_load(&da.done) == 1, "scheduler_destroy completes");
+    CHECK(w.result == -2, "destroy wakes in-flight waiter with -2");
+    CHECK(task_get_state(&task) == TASK_STATE_RUNNING,
+          "OBSERVE task survives scheduler destroy detached");
+    CHECK(scheduler_register_task(other, &task, "drain-disp") == ERR_BUSY,
+          "DISPATCH claim blocked while detached thread runs");
+    CHECK(task_stop(&task) == 0, "stop drained task");
+    scheduler_destroy(other);
+    CHECK(task_base_destroy(&task) == 0, "destroy drained task");
+}
+
+/* choreo OBSERVE rate: trigger with no waiter burns no slot. */
+static void test_choreo_rate_consume_at_wait(void) {
+    Scheduler* scheduler = make_scheduler();
+    MessageBus* bus = message_bus_create("choreo-rate-wait-test");
+    CHECK(scheduler != NULL && bus != NULL, "create rate-wait");
+    if (!scheduler || !bus) return;
+    TaskBase task;
+    init_task(&task, &blocking_vtable, TASK_PRIORITY_NORMAL, "rate-wait");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int id = scheduler_register_task_ex(scheduler, &task, "rate-wait",
+                                        SCHEDULER_DRIVE_OBSERVE);
+    CHECK(id >= 0, "register rate-wait");
+    scheduler_set_choreo_bus(scheduler, bus);
+    CHECK(scheduler_choreo_trigger_on(scheduler, id, "r3/rate") == 0,
+          "trigger r3/rate");
+    CHECK(scheduler_set_params(scheduler, id, TASK_PRIORITY_NORMAL, 0, 5.0) == 0,
+          "set rate-wait 5Hz");
+    CHECK(task_start(&task) == 0, "start rate-wait task");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+    CHECK(scheduler_start(scheduler) == 0, "start rate-wait scheduler");
+    int payload = 1;
+    message_bus_publish(bus, "r3/rate", "test", &payload, sizeof(payload));
+    usleep(250000);  /* pending sits; slot must not be burned yet */
+    CHECK(scheduler_choreo_wait(scheduler, id, 500000) == 0,
+          "pending trigger consumed after delay");
+    message_bus_publish(bus, "r3/rate", "test", &payload, sizeof(payload));
+    usleep(10000);
+    CHECK(scheduler_choreo_wait(scheduler, id, 60000) == -1,
+          "immediate retrigger rate-denied (slot taken at wait)");
+    scheduler_stop(scheduler);
+    scheduler_destroy(scheduler);
+    message_bus_destroy(bus);
+    CHECK(task_stop(&task) == 0, "stop rate-wait task");
+    CHECK(task_base_destroy(&task) == 0, "destroy rate-wait task");
+}
+
 int main(void) {
     test_classic_priority_and_shedding();
     test_choreo_accounting_and_shedding();
@@ -1086,6 +1389,11 @@ int main(void) {
     test_abi_and_destroy_guards();
     test_manager_notify_actual();
     test_quota_latch_and_gate_order();
+    test_unregister_inflight();
+    test_destroy_single_claim();
+    test_initialize_reentry_and_slow();
+    test_scheduler_destroy_drains_waiter();
+    test_choreo_rate_consume_at_wait();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);

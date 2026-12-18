@@ -15,6 +15,14 @@
  *   - 注册 claim 驱动所有权，重复注册/双驱动显式拒绝；
  *   - 门控消费顺序：peek 不消费，lease claim 后才 rate/shed/quota
  *     消费，拒绝不烧配额。
+ * R3 收口（两席 8.7/8.5）：
+ *   - DISPATCH execute 中 unregister 显式 ERR_BUSY 无副作用；
+ *     OBSERVE 运行中注销只 detach，转 DISPATCH 被 task 侧
+ *     execute lease 记账挡住，永不双 execute；
+ *   - destroy 等 choreo waiter 全部退出、monitor 线程真退出
+ *     后才释放 entry/同步原语，不在活线程脚下 free；
+ *   - choreo OBSERVE rate 改 waiter 消费时记账，无 waiter 的
+ *     trigger 不烧 rate 槽。
  *
  * 锁序：lifecycle_mutex > scheduler mutex > task lifecycle_mutex
  * > task mutex；trigger_mutex 在 scheduler mutex 之下或单独持有
@@ -163,6 +171,7 @@ typedef struct {
     int             trigger_topic_count;
     bool            choreo_triggered;
     uint64_t        wake_epoch;
+    int             waiter_count;        /**< under sched mutex; destroy drains */
     pthread_cond_t  trigger_cv;
     pthread_mutex_t trigger_mutex;
     ChoreoStats     choreo_stats;
@@ -181,7 +190,9 @@ struct Scheduler {
     int              entry_count;
     pthread_mutex_t  mutex;
     atomic_bool      running;
-    bool             started_once;        /**< under lifecycle_mutex */
+    bool             destroying;          /**< under lifecycle_mutex; single claim */
+    int              total_waiters;       /**< under mutex; choreo_wait in flight */
+    pthread_cond_t   destroy_cv;          /**< under mutex; waiter drain */
     SchedulerLifecycle lifecycle_state;   /**< under lifecycle_mutex */
     pthread_mutex_t  lifecycle_mutex;
     pthread_cond_t   lifecycle_cv;
@@ -351,6 +362,7 @@ Scheduler* scheduler_create(const SchedulerConfig* config) {
     pthread_cond_init(&s->worker_cv, NULL);
     pthread_mutex_init(&s->monitor_mutex, NULL);
     pthread_cond_init(&s->monitor_cv, NULL);
+    pthread_cond_init(&s->destroy_cv, NULL);
     atomic_init(&s->running, false);
     atomic_init(&s->monitor_epoch, 0);
     s->lifecycle_state = SCHED_LC_STOPPED;
@@ -359,6 +371,17 @@ Scheduler* scheduler_create(const SchedulerConfig* config) {
 
 void scheduler_destroy(Scheduler* sched) {
     if (!sched) return;
+    /* R3: single destroy claim; a concurrent second destroy is a
+     * caller bug, refused loudly instead of double-freeing. */
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    if (sched->destroying) {
+        pthread_mutex_unlock(&sched->lifecycle_mutex);
+        fprintf(stderr, "[scheduler] concurrent double destroy refused\n");
+        return;
+    }
+    sched->destroying = true;
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
+
     scheduler_stop(sched);
 
     pthread_mutex_lock(&sched->lifecycle_mutex);
@@ -366,18 +389,43 @@ void scheduler_destroy(Scheduler* sched) {
     pthread_mutex_unlock(&sched->lifecycle_mutex);
     if (!stopped) {
         /* Destroy from a worker/monitor thread cannot join itself;
-         * leak loudly instead of freeing under live threads. */
+         * leak loudly instead of freeing under live threads.
+         * Claim released so a later external destroy can retry. */
         fprintf(stderr, "[scheduler] destroy while shutdown incomplete "
                 "(called from own thread?), refusing to free\n");
+        pthread_mutex_lock(&sched->lifecycle_mutex);
+        sched->destroying = false;
+        pthread_mutex_unlock(&sched->lifecycle_mutex);
         return;
     }
     scheduler_join_workers(sched);
 
-    /* Release drive ownership + wake waiters before freeing entries,
-     * so tasks can restart/register elsewhere after destroy. */
+    /* DISPATCH execute must be quiescent before ownership release
+     * (workers joined above, so this is a belt-and-braces check);
+     * OBSERVE tasks may still run their own thread: releasing
+     * ownership is a detach, and the task-side execute lease
+     * blocks any DISPATCH claim until that thread ends. */
+    pthread_mutex_lock(&sched->mutex);
+    for (int i = 0; i < sched->entry_count; i++) {
+        SchedTaskEntry* e = &sched->entries[i];
+        if (atomic_load(&e->active) &&
+            e->drive_mode == SCHEDULER_DRIVE_DISPATCH &&
+            (atomic_load(&e->executing) ||
+             (e->task && task_execute_busy(e->task)))) {
+            pthread_mutex_unlock(&sched->mutex);
+            fprintf(stderr, "[scheduler] destroy refused: DISPATCH "
+                    "task '%s' execute still in flight\n", e->name);
+            pthread_mutex_lock(&sched->lifecycle_mutex);
+            sched->destroying = false;
+            pthread_mutex_unlock(&sched->lifecycle_mutex);
+            return;
+        }
+    }
+    /* Release drive ownership + wake waiters before freeing
+     * entries, so tasks can restart/register elsewhere after
+     * destroy (OBSERVE own threads keep running detached). */
     TaskBase* tasks[SCHED_MAX_TASKS];
     int task_count = 0;
-    pthread_mutex_lock(&sched->mutex);
     for (int i = 0; i < sched->entry_count; i++) {
         SchedTaskEntry* e = &sched->entries[i];
         if (atomic_load(&e->active)) {
@@ -387,9 +435,17 @@ void scheduler_destroy(Scheduler* sched) {
         }
     }
     int entry_count = sched->entry_count;
+    /* R3: drain in-flight choreo waiters before destroying the
+     * trigger cond/mutex they are blocked on / waking through. */
+    while (sched->total_waiters > 0)
+        pthread_cond_wait(&sched->destroy_cv, &sched->mutex);
     pthread_mutex_unlock(&sched->mutex);
-    for (int i = 0; i < task_count; i++)
-        task_drive_release(tasks[i], sched);
+    for (int i = 0; i < task_count; i++) {
+        int rc = task_drive_release(tasks[i], sched);
+        if (rc != 0)
+            fprintf(stderr, "[scheduler] destroy: drive release "
+                    "refused rc=%d (ownership retained)\n", rc);
+    }
     for (int i = 0; i < entry_count; i++) {
         pthread_cond_destroy(&sched->entries[i].trigger_cv);
         pthread_mutex_destroy(&sched->entries[i].trigger_mutex);
@@ -402,6 +458,7 @@ void scheduler_destroy(Scheduler* sched) {
     pthread_cond_destroy(&sched->worker_cv);
     pthread_mutex_destroy(&sched->monitor_mutex);
     pthread_cond_destroy(&sched->monitor_cv);
+    pthread_cond_destroy(&sched->destroy_cv);
     free(sched);
 }
 
@@ -463,7 +520,14 @@ static void* scheduler_monitor_fn(void* arg) {
         }
         pthread_mutex_unlock(&sched->mutex);
     }
-    /* Monitor-thread self-stop leaves finalization to here. */
+    /* R3: monitor_active is cleared only here, by the monitor
+     * thread itself on exit, so finalize/destroy can never free
+     * the scheduler under a still-returning monitor (self-stop
+     * included).  After this point sched is not dereferenced. */
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    sched->monitor_active = false;
+    pthread_cond_broadcast(&sched->lifecycle_cv);
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
     scheduler_finalize_stop(sched);
     return NULL;
 }
@@ -488,7 +552,6 @@ int scheduler_start(Scheduler* sched) {
     sched->lifecycle_state = SCHED_LC_STARTING;
     sched->lifecycle_owner = pthread_self();
     sched->lifecycle_owner_valid = true;
-    sched->started_once = true;
     sched->stop_workers_joined = false;
     atomic_store(&sched->running, true);
     unsigned epoch = atomic_fetch_add(&sched->monitor_epoch, 1) + 1;
@@ -574,11 +637,14 @@ void scheduler_stop(Scheduler* sched) {
     }
     pthread_mutex_unlock(&sched->mutex);
 
-    if (monitor_active && !pthread_equal(pthread_self(), monitor_thread))
+    if (monitor_active && !pthread_equal(pthread_self(), monitor_thread)) {
         pthread_join(monitor_thread, NULL);
-    pthread_mutex_lock(&sched->lifecycle_mutex);
-    sched->monitor_active = false;
-    pthread_mutex_unlock(&sched->lifecycle_mutex);
+        /* Join guarantees exit; monitor_active was cleared by the
+         * monitor thread itself before returning. */
+    }
+    /* Self-stop from the monitor thread: monitor_active stays
+     * true until the monitor loop exits and clears it, so
+     * finalize (and any destroy) waits for real thread exit. */
 
     bool workers_joined = scheduler_join_workers(sched);
     pthread_mutex_lock(&sched->lifecycle_mutex);
@@ -936,11 +1002,38 @@ int scheduler_unregister_task(Scheduler* sched, int task_id) {
         return ERR_NOT_FOUND;
     }
     SchedTaskEntry* e = &sched->entries[task_id];
+    /* R3: DISPATCH execute in flight -> ERR_BUSY with zero side
+     * effects (entry stays active, ownership retained, caller
+     * stops the task / waits and retries).  The executing flag
+     * is set under this same mutex before lease claim, so no
+     * dispatch can start between this check and the active flip.
+     * OBSERVE unregister while the own thread runs is a detach:
+     * ownership release is safe because the task-side execute
+     * lease blocks any later DISPATCH claim until it ends. */
+    if (e->drive_mode == SCHEDULER_DRIVE_DISPATCH &&
+        (atomic_load(&e->executing) ||
+         (e->task && task_execute_busy(e->task)))) {
+        pthread_mutex_unlock(&sched->mutex);
+        fprintf(stderr, "[scheduler] unregister '%s' refused: "
+                "DISPATCH execute in flight (ERR_BUSY)\n", e->name);
+        return ERR_BUSY;
+    }
     atomic_store(&e->active, false);
     entry_wake_all(e, true);  /* clear pending, wake all waiters */
     TaskBase* task = e->task;
     pthread_mutex_unlock(&sched->mutex);
-    task_drive_release(task, sched);
+    int rc = task_drive_release(task, sched);
+    if (rc != 0) {
+        /* Should be unreachable given the precheck; roll the entry
+         * back to active so ownership/entry stay consistent and
+         * the caller can retry (pending trigger already cleared
+         * and counted via the wake epoch bump). */
+        pthread_mutex_lock(&sched->mutex);
+        atomic_store(&e->active, true);
+        entry_wake_all(e, true);
+        pthread_mutex_unlock(&sched->mutex);
+        return rc;
+    }
     return 0;
 }
 
@@ -1097,8 +1190,9 @@ static void choreo_trigger_callback(const Message* msg, void* user_data) {
             continue;
         }
         /* Rate peek before shed so a shed trigger burns no rate
-         * slot; OBSERVE wake consumes the slot (wake = execution
-         * start), DISPATCH leaves consumption to the worker. */
+         * slot.  R3: OBSERVE consumption moved to choreo_wait
+         * (a trigger with no waiter must not burn the slot);
+         * DISPATCH consumption stays with the worker. */
         if (!rate_control_ready(&e->rate_control)) {
             pthread_mutex_lock(&e->trigger_mutex);
             e->choreo_stats.triggers_missed++;
@@ -1111,14 +1205,6 @@ static void choreo_trigger_callback(const Message* msg, void* user_data) {
             pthread_mutex_unlock(&e->trigger_mutex);
             continue;
         }
-        if (e->drive_mode == SCHEDULER_DRIVE_OBSERVE &&
-            !rate_control_acquire(&e->rate_control)) {
-            pthread_mutex_lock(&e->trigger_mutex);
-            e->choreo_stats.triggers_missed++;
-            pthread_mutex_unlock(&e->trigger_mutex);
-            continue;
-        }
-
         pthread_mutex_lock(&e->trigger_mutex);
         if (e->choreo_triggered) {
             e->choreo_stats.triggers_missed++;  /* coalesced */
@@ -1238,9 +1324,16 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
     if (!sched) return -2;
     pthread_mutex_lock(&sched->mutex);
     SchedTaskEntry* e = entry_active_locked(sched, task_id);
+    if (e && e->drive_mode == SCHEDULER_DRIVE_OBSERVE) {
+        /* R3: register as an in-flight waiter under sched mutex so
+         * scheduler_destroy drains us before freeing the entry. */
+        e->waiter_count++;
+        sched->total_waiters++;
+    } else {
+        e = NULL;
+    }
     pthread_mutex_unlock(&sched->mutex);
     if (!e) return -2;
-    if (e->drive_mode != SCHEDULER_DRIVE_OBSERVE) return -2;
 
     struct timespec deadline;
     bool has_deadline = timeout_us > 0;
@@ -1251,6 +1344,7 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
         deadline.tv_nsec  = (long)(ns % 1000000000ULL);
     }
 
+    int result;
     pthread_mutex_lock(&e->trigger_mutex);
     uint64_t epoch0 = e->wake_epoch;
     for (;;) {
@@ -1261,18 +1355,26 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
         if (!atomic_load(&sched->running) || !atomic_load(&e->active) ||
             e->wake_epoch != epoch0) {
             e->choreo_triggered = false;
-            pthread_mutex_unlock(&e->trigger_mutex);
-            return -2;
+            result = -2;
+            break;
         }
         if (!entry_wakeable_peek(e)) {
             e->choreo_triggered = false;
-            pthread_mutex_unlock(&e->trigger_mutex);
-            return -2;
+            result = -2;
+            break;
         }
         if (e->choreo_triggered) {
             e->choreo_triggered = false;
-            pthread_mutex_unlock(&e->trigger_mutex);
-            return 0;
+            /* R3: rate slot consumed here, by the consuming
+             * waiter, not at trigger time.  A denial (slot taken
+             * since the trigger) counts missed and returns -1. */
+            if (rate_control_acquire(&e->rate_control)) {
+                result = 0;
+            } else {
+                e->choreo_stats.triggers_missed++;
+                result = -1;
+            }
+            break;
         }
         int rc;
         if (has_deadline) {
@@ -1284,17 +1386,30 @@ int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
                     atomic_load(&e->active) && e->wake_epoch == epoch0 &&
                     entry_wakeable_peek(e)) {
                     e->choreo_triggered = false;
-                    pthread_mutex_unlock(&e->trigger_mutex);
-                    return 0;
+                    if (rate_control_acquire(&e->rate_control)) {
+                        result = 0;
+                    } else {
+                        e->choreo_stats.triggers_missed++;
+                        result = -1;
+                    }
+                } else {
+                    e->choreo_stats.wait_timeouts++;
+                    result = -1;
                 }
-                e->choreo_stats.wait_timeouts++;
-                pthread_mutex_unlock(&e->trigger_mutex);
-                return -1;
+                break;
             }
         } else {
             pthread_cond_wait(&e->trigger_cv, &e->trigger_mutex);
         }
     }
+    pthread_mutex_unlock(&e->trigger_mutex);
+
+    pthread_mutex_lock(&sched->mutex);
+    e->waiter_count--;
+    sched->total_waiters--;
+    pthread_cond_broadcast(&sched->destroy_cv);
+    pthread_mutex_unlock(&sched->mutex);
+    return result;
 }
 
 void scheduler_get_choreo_stats(Scheduler* sched, int task_id, ChoreoStats* stats) {

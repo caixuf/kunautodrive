@@ -35,13 +35,27 @@ void task_note_execution_result(TaskBase* task, int ret);
  * 驱动所有权 claim（调度器注册时调用）。
  * owner 须为 SCHEDULER_DISPATCH 或 SCHEDULER_OBSERVE；
  * 任务已有任何驱动方（含另一调度器）时 ERR_BUSY 拒绝。
- * 成功后 drive_owner_ref/entry_id 记录注册方，供注销/destroy 回收。
+ * R3：DISPATCH claim 额外要求 execute/initialize 不在途且无
+ * 未回收自有线程（OBSERVE 运行中注销后转 DISPATCH 在自有
+ * 线程结束前一律 ERR_BUSY，永不双 execute 并发）；destroy
+ * 在途同样 ERR_BUSY。成功后 drive_owner_ref/entry_id 记录
+ * 注册方，供注销/destroy 回收。
  */
 int task_drive_claim(TaskBase* task, TaskDriveOwner owner,
                      void* scheduler_ref, int entry_id);
 
-/** 释放调度器驱动所有权（注销/调度器销毁时）；ref 不匹配不释放。 */
-void task_drive_release(TaskBase* task, void* scheduler_ref);
+/**
+ * 释放调度器驱动所有权（注销/调度器销毁时）；ref 不匹配不释放。
+ * R3：DISPATCH 任务 execute/initialize 在途时显式 ERR_BUSY 且
+ * 所有权不变（调用方须先停稳/等 lease 释放再注销）；OBSERVE
+ * 运行中释放只摘 choreo/统计，自有线程 execute 记账仍挡住
+ * 后续 DISPATCH claim。
+ * @return 0 已释放（或本无匹配所有权）；ERR_BUSY execute 在途
+ */
+int task_drive_release(TaskBase* task, void* scheduler_ref);
+
+/** execute/initialize 是否在途（统一 lease 记账，注销前预检）。 */
+bool task_execute_busy(TaskBase* task);
 
 /**
  * Dispatch lease claim：调度器 worker 派发 execute 前必须持有。
@@ -57,7 +71,8 @@ int task_dispatch_claim(TaskBase* task, void* scheduler_ref);
 
 /**
  * 确保本生命周期 initialize 已成功（持 lease 时调用）。
- * 首次调用跑 vtable->initialize；失败落 ERROR、计数、不调
+ * 首次调用在 lifecycle 锁外跑 vtable->initialize（重入生命
+ * 周期 API 显式 ERR_BUSY）；失败落 ERROR、计数、不调
  * cleanup，返回错误，调用方不得再 execute。
  */
 int task_ensure_initialized(TaskBase* task);
