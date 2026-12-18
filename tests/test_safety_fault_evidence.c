@@ -901,6 +901,49 @@ static void test_expected_grace_periodic_tick_and_ownership(void) {
           "healthy window recovers after mixed shares released");
 }
 
+static void test_auto_recovery_presence_and_registration_past(void) {
+    /* R8 硬伤：自动恢复健康窗须在场证明。心跳类 L1 在账、期望
+     * 节点宽限内从未上报时，旧版 timeout/lost 同为零，健康窗
+     * 照样累计满 3s 自动清 L1——宽限窗口成假健康通道。 */
+    refresh_all_heartbeats(171000, NULL);
+    uint64_t tok =
+        degrade_supervisor_claim_expected_node("ghost_recover", 171000);
+    CHECK(tok != 0, "expected node claims for presence test");
+    degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_NODE_TO, 171000);
+    for (int64_t t = 171250; t <= 174500; t += 250) {
+        refresh_all_heartbeats(t, NULL);
+        degrade_supervisor_tick(t);
+        CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+              "absent expected node inside grace blocks auto-recovery");
+    }
+    /* ghost 上报后在场证明成立，健康窗满后照常自动恢复。 */
+    degrade_supervisor_record_heartbeat("ghost_recover", 174500);
+    tick_healthy_dense(174500, 178000);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "auto-recovery resumes once expected node reports");
+    CHECK(degrade_supervisor_release_expected_node("ghost_recover", tok),
+          "presence-test token releases");
+
+    /* R8 一般级：登记时刻过去向。参考已推进到 178000 后以
+     * 100000 登记，旧版接受且宽限预过期、首 tick 直接 L2。 */
+    CHECK(degrade_supervisor_claim_expected_node("ghost_recover", 100000) == 0,
+          "claim with past registration time is rejected");
+    CHECK(!degrade_supervisor_expect_node("ghost_recover", 100000),
+          "legacy expect with past registration time is rejected");
+    /* 容忍窗边界：参考-容忍窗恰好接受，拒绝后合法登记仍可用。 */
+    uint64_t tok_edge = degrade_supervisor_claim_expected_node(
+        "ghost_recover", 178000 - DEGRADE_TIMEBASE_SKEW_MS);
+    CHECK(tok_edge != 0,
+          "registration at skew boundary is accepted");
+    CHECK(degrade_supervisor_release_expected_node("ghost_recover", tok_edge),
+          "boundary token releases");
+    uint64_t tok_now =
+        degrade_supervisor_claim_expected_node("ghost_recover", 178000);
+    CHECK(tok_now != 0, "sane registration after rejection still works");
+    CHECK(degrade_supervisor_release_expected_node("ghost_recover", tok_now),
+          "sane token releases");
+}
+
 static void test_timebase_ratchet_capped_by_wall_clock(void) {
     const int64_t base =
         (int64_t)(clock_now_monotonic_wall_us() / 1000);
@@ -1025,6 +1068,7 @@ int main(int argc, char** argv) {
     test_observation_distribution_and_declaration_identity();
     test_expected_node_registry();
     test_expected_grace_periodic_tick_and_ownership();
+    test_auto_recovery_presence_and_registration_past();
     test_timebase_ratchet_capped_by_wall_clock();  /* 参考进真实墙钟 */
     test_absurd_heartbeat_clamp_does_not_wedge();
 

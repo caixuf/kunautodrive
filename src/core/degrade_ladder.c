@@ -732,7 +732,16 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
             degrade_reason_is_heartbeat_class(r))
             recoverable = true;
     }
-    if (timeout_count == 0 && lost_count == 0 && recoverable) {
+    /* 在场证明（R8，架构席硬伤）：timeout/lost 为零不等于全员健康
+     * ——期望节点宽限内从未上报、作用域未证明、甚至全队零心跳时
+     * 两计数同为零，旧版健康窗照样累计并自动清心跳类 L1，与停稳
+     * 门禁"宽限只免判死、不证明在场"自相矛盾。健康观测须与停稳
+     * 同一语义：至少一名已上报、期望无未上报条目、已上报心跳
+     * 全部新鲜（all_heartbeats_fresh 空表/未上报/陈旧/未来心跳
+     * 一律 false）。不满足即重置健康窗，不累计。 */
+    bool presence_proven = all_heartbeats_fresh(now_ms);
+    if (timeout_count == 0 && lost_count == 0 && recoverable &&
+        presence_proven) {
         if (!g_healthy_tracking) {
             g_healthy_tracking = true;
             g_healthy_since_ms = now_ms;
@@ -971,9 +980,34 @@ static bool expected_name_valid(const char* node_name, int64_t now_ms) {
     return true;
 }
 
+/* 已持锁。登记时刻过去向校验（R8）：守卫参考已建立时，登记时刻
+ * 落后参考超过容忍窗说明调用方接错时基/传了陈旧 now——宽限会被
+ * 预过期，期望节点首 tick 直接判 L2，与未来向延长宽限是同一病根
+ * 的另一半。参考未建立时合成时间轴照常接受（无从判定过去）。 */
+static bool expected_time_past_locked(int64_t now_ms) {
+    return g_timebase_seen &&
+           now_ms < g_timebase_ref_ms - DEGRADE_TIMEBASE_SKEW_MS;
+}
+
+static void log_expected_time_past(const char* node_name, int64_t now_ms,
+                                   int64_t ref_ms) {
+    LOG_WARN("degrade",
+             "expect_node '%s' rejected: registration time %lldms is "
+             "in the past vs timebase ref %lldms (skew tol %dms) — "
+             "grace would be pre-expired",
+             node_name, (long long)now_ms, (long long)ref_ms,
+             DEGRADE_TIMEBASE_SKEW_MS);
+}
+
 bool degrade_supervisor_expect_node(const char* node_name, int64_t now_ms) {
     if (!expected_name_valid(node_name, now_ms)) return false;
     pthread_mutex_lock(&g_degrade_mutex);
+    if (expected_time_past_locked(now_ms)) {
+        int64_t ref_ms = g_timebase_ref_ms;
+        pthread_mutex_unlock(&g_degrade_mutex);
+        log_expected_time_past(node_name, now_ms, ref_ms);
+        return false;
+    }
     DegradeNodeEntry* e = ensure_expected_entry_locked(node_name, now_ms);
     if (e) e->expected_legacy = true;  /* 旧式份额，重复登记幂等 */
     pthread_mutex_unlock(&g_degrade_mutex);
@@ -984,6 +1018,12 @@ uint64_t degrade_supervisor_claim_expected_node(const char* node_name,
                                                 int64_t now_ms) {
     if (!expected_name_valid(node_name, now_ms)) return 0;
     pthread_mutex_lock(&g_degrade_mutex);
+    if (expected_time_past_locked(now_ms)) {
+        int64_t ref_ms = g_timebase_ref_ms;
+        pthread_mutex_unlock(&g_degrade_mutex);
+        log_expected_time_past(node_name, now_ms, ref_ms);
+        return 0;
+    }
     int slot = -1;
     for (int i = 0; i < DEGRADE_EXPECTED_MAX_CLAIMS; i++)
         if (g_expected_claims[i].token == 0) { slot = i; break; }

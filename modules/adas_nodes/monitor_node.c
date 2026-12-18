@@ -2911,9 +2911,32 @@ static char s_expected_nodes[DEGRADE_MAX_NODES][DEGRADE_NODE_NAME_LEN];
 static uint64_t s_expected_tokens[DEGRADE_MAX_NODES];
 static int s_expected_node_count;
 
+/* 释放本 monitor 自己 claim 的 tick 周期声明与期望登记份额并清零
+ * 静态槽（R8）。cleanup 与 init 共用：重复 init 未 cleanup 时旧
+ * token 若被新 claim 直接覆写，旧份额永久泄漏（期望表摘不掉、
+ * 周期声明占槽），count 追加还会让清单越滚越长。init 先释放
+ * 既有份额再重新登记，静态槽与所有权宣称对齐。 */
+static void monitor_release_degrade_claims(void) {
+    if (s_tick_period_token != 0) {
+        degrade_supervisor_release_tick_period_ms(s_tick_period_token);
+        s_tick_period_token = 0;
+    }
+    for (int i = 0; i < s_expected_node_count; i++) {
+        if (s_expected_tokens[i] != 0) {
+            degrade_supervisor_release_expected_node(
+                s_expected_nodes[i], s_expected_tokens[i]);
+            s_expected_tokens[i] = 0;
+        }
+    }
+    s_expected_node_count = 0;
+}
+
 static int monitor_init(MessageBus* bus, Transport* transport,
                         DiscoveryManager* discovery, Scheduler* scheduler,
                         const char* params_json) {
+    /* 重复 init（未 cleanup）先释放上一轮自己的 degrade claim
+     * 份额并清零清单槽，防 token 覆写泄漏、清单追加（R8）。 */
+    monitor_release_degrade_claims();
     memset(&g, 0, sizeof(g));
     g.route_lane  = -1;  /* N 车道语义：-1=无导航目标，0=最左车道（有效） */
     g.bus         = bus;
@@ -3271,18 +3294,7 @@ static void monitor_cleanup(void) {
     /* 凭 token 释放自己的 tick 周期声明、撤销自己登记的期望节点：
      * 被拒的双 monitor 无 token/无登记，cleanup 动不了在跑一方。
      * stop 不清——stop 后直接 start 时声明与期望表仍须生效。 */
-    if (s_tick_period_token != 0) {
-        degrade_supervisor_release_tick_period_ms(s_tick_period_token);
-        s_tick_period_token = 0;
-    }
-    for (int i = 0; i < s_expected_node_count; i++) {
-        if (s_expected_tokens[i] != 0) {
-            degrade_supervisor_release_expected_node(
-                s_expected_nodes[i], s_expected_tokens[i]);
-            s_expected_tokens[i] = 0;
-        }
-    }
-    s_expected_node_count = 0;
+    monitor_release_degrade_claims();
     task_base_destroy(&g.taskbase);
     pem_log_close(&g.pem_log);
     if (g.pem_runtime_open) {
