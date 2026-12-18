@@ -36,5 +36,17 @@ ok('preview includes extentFocus auto-framing for maps without route',
   previewJs.includes('function extentFocus') && previewJs.includes('extentFocus(edges)'));
 ok('preview exports extentFocus',
   previewJs.includes('extentFocus }'));
+ok('preview HUD has title/meta/legend info layer',
+  previewHtml.includes('id="hud-title"') && previewHtml.includes('id="hud-meta"')
+  && previewHtml.includes('id="legend"'));
+ok('preview pan mode has a button, not only keyboard',
+  previewHtml.includes('id="pan-toggle"') && previewJs.includes('panBtn'));
+ok('preview stats overlay hidden by default with toggle (D3)',
+  previewHtml.includes('id="stats-toggle"')
+  && previewJs.includes("getElementById('stats-view')"));
+ok('preview loading/error card has retry path',
+  previewHtml.includes('id="msg-retry"') && previewJs.includes('msgRetry'));
+ok('preview canvas touch-action none for drag smoothness',
+  previewHtml.includes('touch-action: none'));
 
 done();

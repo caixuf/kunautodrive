@@ -2,86 +2,154 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
+<link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>FlowEngine · 综合 3D 场景展示</title>
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
-    background: #0d1117; color: #c9d1d9;
-    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #0d1117; color: #e6edf3;
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
     display: flex;
+  }
+  button, select, input { font: inherit; }
+  button:focus-visible, select:focus-visible, input:focus-visible {
+    outline: 2px solid #58a6ff; outline-offset: 1px;
   }
   /* ── 左侧场景列表（可收起抽屉，默认收起让 3D 独占整页）── */
   #sidebar {
     position: fixed; top: 0; left: 0; bottom: 0; z-index: 20;
-    width: 260px; height: 100vh;
-    background: #161b22ee; backdrop-filter: blur(10px);
-    border-right: 1px solid #21262d;
+    width: min(300px, 88vw); height: 100dvh;
+    background: rgba(13, 17, 23, .96); backdrop-filter: blur(10px);
+    border-right: 1px solid #30363d;
     display: flex; flex-direction: column;
     transition: transform .22s ease;
     box-shadow: 4px 0 24px rgba(0,0,0,.45);
   }
-  body.sidebar-collapsed #sidebar { transform: translateX(-100%); }
+  body.sidebar-collapsed #sidebar { transform: translateX(-105%); }
   #sidebar h1 {
-    font-size: 15px; margin: 0; padding: 14px 16px;
+    font-size: 15px; margin: 0; padding: 14px 16px 10px;
     color: #58a6ff; border-bottom: 1px solid #21262d;
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
   }
-  #sidebar h1 small { display: block; color: #8b949e; font-size: 11px; font-weight: 400; margin-top: 2px; }
+  #sidebar h1 small { display: block; color: #9aa7b4; font-size: 11px; font-weight: 400; margin-top: 2px; }
   #sidebar-close-btn {
-    border: 1px solid #30363d; background: #21262d; color: #c9d1d9;
-    border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer;
+    border: 1px solid #30363d; background: #21262d; color: #e6edf3;
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer; flex: none;
   }
   #sidebar-close-btn:hover { background: #30363d; color: #fff; }
+  #scene-search {
+    margin: 10px 12px 4px; padding: 7px 10px; border-radius: 7px;
+    border: 1px solid #30363d; background: #0d1117; color: #e6edf3; width: calc(100% - 24px);
+  }
+  #scene-search::placeholder { color: #7d8590; }
+  #scene-count { padding: 2px 14px 6px; color: #9aa7b4; font-size: 11.5px; }
+  #scene-list { flex: 1; overflow-y: auto; padding: 4px 8px 10px; }
+  .scene-item {
+    display: flex; align-items: center; gap: 10px; width: 100%;
+    padding: 8px 10px; margin: 0 0 3px; border: 1px solid transparent;
+    border-radius: 7px; background: transparent; color: #e6edf3;
+    text-align: left; cursor: pointer;
+  }
+  .scene-item:hover { background: #1f2630; }
+  .scene-item.active { background: rgba(31,111,235,.22); border-color: #1f6feb; color: #fff; }
+  .scene-idx { color: #7d8590; font-variant-numeric: tabular-nums; font-size: 11px; flex: none; }
+  .scene-item.active .scene-idx { color: #58a6ff; }
+  .scene-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scene-badge {
+    flex: none; font-size: 10.5px; color: #9aa7b4; border: 1px solid #30363d;
+    border-radius: 999px; padding: 0 6px; line-height: 1.7;
+  }
+  .scene-badge.map { color: #79c0ff; border-color: #1f6feb66; }
+  .disabled-scene .scene-name { color: #9aa7b4; }
+  #scene-empty { padding: 14px; color: #9aa7b4; display: none; }
+  /* ── 主区（100vw × 100vh 独占整页）── */
+  #main { flex: 1; width: 100vw; height: 100dvh; position: relative; }
+  #scene3d-canvas { display: block; width: 100%; height: 100%; touch-action: none; }
   #sidebar-toggle-btn {
     position: absolute; top: 12px; left: 14px; z-index: 15;
-    padding: 6px 12px; border: 1px solid #30363d; border-radius: 8px;
-    background: #161b22cc; backdrop-filter: blur(8px);
-    color: #c9d1d9; font: inherit; font-weight: 600; cursor: pointer;
+    padding: 7px 12px; border: 1px solid #30363d; border-radius: 8px;
+    background: rgba(13,17,23,.88); backdrop-filter: blur(8px);
+    color: #e6edf3; font-weight: 600; cursor: pointer;
     box-shadow: 0 2px 10px rgba(0,0,0,.35);
   }
   #sidebar-toggle-btn:hover { background: #21262d; color: #fff; border-color: #58a6ff; }
   body:not(.sidebar-collapsed) #sidebar-toggle-btn { display: none; }
-  #scene-list { flex: 1; overflow-y: auto; padding: 8px; }
-  .scene-item {
-    display: flex; align-items: center; gap: 10px; width: 100%;
-    padding: 9px 10px; margin: 0 0 4px; border: 1px solid transparent;
-    border-radius: 6px; background: transparent; color: #c9d1d9;
-    font: inherit; text-align: left; cursor: pointer;
-  }
-  .scene-item:hover { background: #1f2630; }
-  .scene-item.active { background: #1f6feb33; border-color: #1f6feb; color: #fff; }
-  .scene-idx { color: #6e7681; font-variant-numeric: tabular-nums; font-size: 11px; }
-  .scene-item.active .scene-idx { color: #58a6ff; }
-  .scene-name { flex: 1; }
-  .disabled-scene .scene-name { color: #8b949e; }
-  /* ── 主区（100vw × 100vh 独占整页）── */
-  #main { flex: 1; width: 100vw; height: 100vh; position: relative; }
-  #scene3d-canvas { display: block; width: 100%; height: 100%; }
+  /* 场景说明卡：实底卡片，不再把文字直接压在天空上（D9 对比度） */
   #topbar {
-    position: absolute; top: 0; left: 112px; right: 0; z-index: 5;
-    padding: 10px 16px; background: linear-gradient(#0d1117aa, #0d111700);
-    pointer-events: none;
+    position: absolute; top: 12px; left: 128px; z-index: 5;
+    max-width: min(560px, calc(100vw - 152px));
+    padding: 10px 14px 9px; border-radius: 10px;
+    background: rgba(13, 17, 23, .88); border: 1px solid rgba(110,118,129,.45);
+    backdrop-filter: blur(10px); box-shadow: 0 4px 18px rgba(0,0,0,.35);
   }
-  #scene-title { font-size: 18px; font-weight: 600; color: #fff; }
-  #scene-desc { color: #c9d1d9; margin-top: 2px; max-width: 60ch; }
-  #scene-meta { color: #8b949e; margin-top: 4px; font-size: 12px; }
+  #scene-title-row { display: flex; align-items: baseline; gap: 10px; }
+  #scene-title { font-size: 17px; font-weight: 650; color: #fff; overflow-wrap: anywhere; }
+  #scene-pos { color: #9aa7b4; font-size: 11.5px; font-variant-numeric: tabular-nums; flex: none; }
+  #scene-desc {
+    color: #dbe4ee; margin-top: 3px; font-size: 12.5px;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  #scene-desc.expanded { -webkit-line-clamp: unset; max-height: 32vh; overflow-y: auto; }
+  #desc-toggle {
+    display: none; margin-top: 2px; padding: 0; border: 0; background: none;
+    color: #58a6ff; cursor: pointer; font-size: 12px;
+  }
+  #scene-meta { color: #9aa7b4; margin-top: 5px; font-size: 11.5px; }
+  /* 底部控制条：相机 / 时段 / 天气 / 性能，分组带标签 */
   #controls {
     position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
-    z-index: 5; display: flex; gap: 6px;
-    background: #161b22cc; padding: 6px; border-radius: 8px; border: 1px solid #21262d;
+    z-index: 5; display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+    justify-content: center; max-width: calc(100vw - 20px);
+    background: rgba(13,17,23,.88); padding: 7px 10px; border-radius: 10px;
+    border: 1px solid rgba(110,118,129,.45); backdrop-filter: blur(10px);
   }
-  .cam-btn {
-    padding: 6px 12px; border: 1px solid #30363d; border-radius: 6px;
-    background: #21262d; color: #c9d1d9; font: inherit; cursor: pointer;
+  .ctl-group { display: flex; gap: 5px; align-items: center; }
+  .ctl-label { color: #9aa7b4; font-size: 11.5px; margin-right: 1px; }
+  .cam-btn, .ctl-btn {
+    padding: 6px 11px; border: 1px solid #30363d; border-radius: 7px;
+    background: #21262d; color: #e6edf3; cursor: pointer;
   }
-  .cam-btn:hover { background: #2d333b; }
-  .cam-btn.active { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  .cam-btn:hover, .ctl-btn:hover { background: #2d333b; }
+  .cam-btn.active, .ctl-btn[aria-pressed="true"] { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  .ctl-select {
+    padding: 6px 7px; border: 1px solid #30363d; border-radius: 7px;
+    background: #21262d; color: #e6edf3; cursor: pointer; max-width: 128px;
+  }
+  #env-reset { display: none; color: #79c0ff; }
+  /* 状态卡（加载 / 失败 / 降级）：居中或底部芯片，永远说人话不无声退化 */
   #showcase-msg {
     position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-    z-index: 6; background: #161b22ee; color: #c9d1d9;
-    padding: 12px 18px; border-radius: 8px; border: 1px solid #30363d; max-width: 70ch;
+    z-index: 6; display: none; align-items: center; gap: 10px;
+    background: rgba(13,17,23,.94); color: #e6edf3;
+    padding: 13px 18px; border-radius: 10px; border: 1px solid #30363d;
+    max-width: min(70ch, calc(100vw - 32px)); box-shadow: 0 8px 28px rgba(0,0,0,.45);
+  }
+  #showcase-msg.error { border-color: #f8514966; }
+  .spinner {
+    width: 16px; height: 16px; flex: none; border-radius: 50%;
+    border: 2px solid #30363d; border-top-color: #58a6ff;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+  #msg-retry { display: none; }
+  #model-chip {
+    position: absolute; right: 14px; bottom: 14px; z-index: 6; display: none;
+    align-items: center; gap: 8px; max-width: min(420px, calc(100vw - 28px));
+    background: rgba(13,17,23,.92); color: #f0c674; font-size: 12px;
+    padding: 8px 11px; border-radius: 9px; border: 1px solid #d2992266;
+  }
+  #model-chip .ctl-btn { padding: 3px 9px; font-size: 12px; white-space: nowrap; flex: none; }
+  /* 小窗（900×700 及以下）：说明卡收窄、描述 2 行、控制条换行不溢出 */
+  @media (max-width: 1100px) {
+    #topbar { left: 14px; top: 56px; max-width: min(480px, calc(100vw - 28px)); }
+    #scene-title { font-size: 15px; }
+    #scene-desc { -webkit-line-clamp: 2; font-size: 12px; }
+    #controls { gap: 8px; bottom: 10px; padding: 6px 8px; }
+    .cam-btn, .ctl-btn { padding: 5px 9px; }
+    #model-chip { bottom: auto; top: 12px; }
   }
 </style>
 <script type="importmap">
@@ -94,34 +162,63 @@
 </script>
 </head>
 <body class="sidebar-collapsed">
-  <aside id="sidebar">
-    <h1><span>综合 3D 场景展示<small>FlowEngine scenario gallery</small></span><button id="sidebar-close-btn" type="button" title="收起列表">✕</button></h1>
+  <aside id="sidebar" aria-label="场景列表">
+    <h1><span>综合 3D 场景展示<small>FlowEngine scenario gallery · 离线静态预览</small></span><button id="sidebar-close-btn" type="button" title="收起列表 (Esc)">✕</button></h1>
+    <input id="scene-search" type="search" placeholder="搜索场景名…" aria-label="搜索场景">
+    <div id="scene-count" role="status"></div>
     <div id="scene-list"></div>
+    <div id="scene-empty">没有匹配的场景，换个关键词试试。</div>
   </aside>
   <div id="main">
     <button id="sidebar-toggle-btn" type="button" title="展开场景列表 (L)">☰ 场景列表</button>
     <canvas id="scene3d-canvas"></canvas>
     <div id="topbar">
-      <div id="scene-title">加载中…</div>
+      <div id="scene-title-row"><span id="scene-title">加载中…</span><span id="scene-pos"></span></div>
       <div id="scene-desc"></div>
+      <button id="desc-toggle" type="button" aria-expanded="false">展开说明</button>
       <div id="scene-meta"></div>
     </div>
-    <div id="controls">
-      <button class="cam-btn active" data-cam="chase">追尾</button>
-      <button class="cam-btn" data-cam="orbit">环绕</button>
-      <button class="cam-btn" data-cam="top">俯视</button>
-      <button class="cam-btn" data-cam="driver">驾驶</button>
-      <button class="cam-btn" data-cam="front">前视</button>
+    <div id="controls" aria-label="展示控制">
+      <div class="ctl-group" role="group" aria-label="相机视角">
+        <button class="cam-btn active" data-cam="chase">追尾</button>
+        <button class="cam-btn" data-cam="orbit">环绕</button>
+        <button class="cam-btn" data-cam="top">俯视</button>
+        <button class="cam-btn" data-cam="driver">驾驶</button>
+        <button class="cam-btn" data-cam="front">前视</button>
+      </div>
+      <div class="ctl-group">
+        <label class="ctl-label" for="env-lighting">时段</label>
+        <select id="env-lighting" class="ctl-select" title="光照时段（手动改过后切场景保持，点恢复回场景默认）"></select>
+        <label class="ctl-label" for="env-weather">天气</label>
+        <select id="env-weather" class="ctl-select" title="天气（手动改过后切场景保持，点恢复回场景默认）"></select>
+        <button id="env-reset" class="ctl-btn" type="button" title="恢复当前场景自带的时段/天气">恢复场景默认</button>
+      </div>
+      <div class="ctl-group">
+        <button id="stats-toggle" class="ctl-btn" type="button" aria-pressed="false" title="FPS / drawcall 性能浮层（默认隐藏）">性能</button>
+      </div>
     </div>
-    <div id="showcase-msg"></div>
+    <div id="showcase-msg" role="status" aria-live="polite">
+      <span class="spinner" id="msg-spinner" aria-hidden="true"></span>
+      <span id="msg-text"></span>
+      <button id="msg-retry" class="ctl-btn" type="button">重试</button>
+    </div>
+    <div id="model-chip" role="status">
+      <span id="model-chip-text"></span>
+      <button id="model-chip-reload" class="ctl-btn" type="button">重新加载</button>
+      <button id="model-chip-dismiss" class="ctl-btn" type="button">知道了</button>
+    </div>
   </div>
   <script type="module" src="/tools/flowboard/js/bootstrap.js"></script>
-  <script type="module" src="/tools/flowboard/js/showcase/main.js?v=20261111"></script>
+  <script type="module" src="/tools/flowboard/js/showcase/main.js?v=20261219f5"></script>
   <script>
     (function () {
       const toggle = (force) => {
         const next = typeof force === 'boolean' ? force : !document.body.classList.contains('sidebar-collapsed');
         document.body.classList.toggle('sidebar-collapsed', next);
+        if (!next) {
+          const s = document.getElementById('scene-search');
+          if (s) s.focus();
+        }
       };
       document.getElementById('sidebar-toggle-btn').addEventListener('click', () => toggle(false));
       document.getElementById('sidebar-close-btn').addEventListener('click', () => toggle(true));
@@ -129,7 +226,11 @@
         if (e.target.closest('.scene-item')) toggle(true);
       });
       document.addEventListener('keydown', (e) => {
-        if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+        const tag = e.target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+          if (e.key === 'Escape') { e.target.blur(); toggle(true); }
+          return;
+        }
         if (e.key === 'l' || e.key === 'L') toggle();
         if (e.key === 'Escape') toggle(true);
       });

@@ -812,8 +812,8 @@ HTML inline `onclick` 全部改走 `window.flowboard.X()`，集中式重命名�
 ### 数据链路
 
 ```
-scenarios/*.json  ──build_showcase.py──►  tools/flowboard/showcase/scenes.json
-                                                   │ (浏览器 fetch)
+scenarios/*.json  ──build_showcase.py──►  showcase/index.json + scenes/<stem>.json 分片
+                                                   │ (浏览器先拉清单，点选才拉分片；地图 maps/<id>.json 去重一份)
                                                    ▼
                           js/showcase/sceneAdapter.scenarioToTopoData(raw)
                                                    │
@@ -831,8 +831,8 @@ scenarios/*.json  ──build_showcase.py──►  tools/flowboard/showcase/sce
 | `tools/flowboard/showcase.html` | 展示页（场景列表 + 3D 画布 + 相机切换） |
 | `tools/flowboard/js/showcase/sceneAdapter.js` | **转换唯一事实源**：场景 JSON → scene 帧（纯函数） |
 | `tools/flowboard/js/showcase/main.js` | 展示控制器：拉清单、建列表、点选渲染 |
-| `tools/build_showcase.py` | 由 scenarios + suite 生成 `showcase/scenes.json` |
-| `tests/vis_showcase_scenes.test.mjs` | 门禁：每个场景都能无异常 update+tick，且 scenes.json 未过期 |
+| `tools/build_showcase.py` | 由 scenarios + suite 生成 `showcase/index.json` + 场景/地图分片（首屏只拉清单+当前场景） |
+| `tests/vis_showcase_scenes.test.mjs` | 门禁：每个场景都能无异常 update+tick，且 index/分片未过期 |
 
 ### 静态快照约定
 
@@ -854,4 +854,4 @@ python3 tools/build_showcase.py         # 场景改动后重新生成清单
 `tests/vis_showcase_scenes.test.mjs` 已并入 `npm run vis:check:smoke` /
 `vis:check:all`：逐个把磁盘上的 `scenarios/*.json` 经 `sceneAdapter` 喂进
 `SceneDirector` 做 update + 连续 tick，任一帧抛错即 FAIL；并校验
-`showcase/scenes.json` 内嵌 raw 与磁盘一致（防 `build_showcase.py` 忘跑）。
+`showcase/scenes/<stem>.json` 分片内嵌 raw 与磁盘一致（防 `build_showcase.py` 忘跑）。

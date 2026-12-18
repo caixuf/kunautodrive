@@ -1,58 +1,149 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>SU7 Render Test</title>
-<style>body{margin:0;background:#0a0a0f;overflow:hidden}canvas{display:block}</style>
-</head><body>
-<div id="err" style="color:red;font-family:monospace;padding:10px"></div>
-<canvas id="c"></canvas>
-<script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
-<script type="module">
-import { initCarMesh, _buildSedan } from '/tools/flowboard/js/utils.js';
-try {
-  initCarMesh();
-  const T = window.THREE;
-  const renderer = new T.WebGLRenderer({canvas:document.getElementById('c'), antialias:true});
-  renderer.setSize(window.innerWidth, window.innerHeight);
-  renderer.setPixelRatio(2);
-  renderer.shadowMap.enabled = true;
-  renderer.toneMapping = T.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 2.0;
-  const scene = new T.Scene();
-  scene.background = new T.Color(0x0a0a0f);
-  const cam = new T.PerspectiveCamera(40, innerWidth/innerHeight, 0.1, 100);
-  scene.add(new T.AmbientLight(0x4488ff, 1.0));
-  const dl = new T.DirectionalLight(0xffffff, 2.5);
-  dl.position.set(8, 12, 6);
-  dl.castShadow = true;
-  dl.shadow.mapSize.set(2048, 2048);
-  scene.add(dl);
-  scene.add(new T.HemisphereLight(0x3366aa, 0x112244, 0.6));
-  const ground = new T.Mesh(new T.PlaneGeometry(60, 60), new T.MeshStandardMaterial({color:0x0a0a0f, roughness:0.6, metalness:0.3}));
-  ground.rotation.x = -Math.PI/2;
-  ground.receiveShadow = true;
-  scene.add(ground);
-  const car = _buildSedan(0x1a3a5c, 0x142e4a, true);
-  scene.add(car);
-
-  // 多视角渲染
-  const views = {
-    front_three_quarter: {pos: [7, 3.5, 9], look: [0, 0.6, 0]},
-    rear_three_quarter:  {pos: [-7, 3.5, -9], look: [0, 0.6, 0]},
-    side:                {pos: [0, 2, 13], look: [0, 0.6, 0]},
-    rear:                {pos: [-10, 2.5, 0.1], look: [0, 0.7, 0]},
-    top_front:           {pos: [4, 11, 6], look: [0, 0, 0]}
-  };
-  window.__renderView = function(name) {
-    const v = views[name] || views.front_three_quarter;
-    cam.position.set(...v.pos);
-    cam.lookAt(...v.look);
-    renderer.render(scene, cam);
-  };
-  // 默认渲染前侧 3/4
-  window.__renderView(location.hash.replace('#','') || 'front_three_quarter');
-  console.log('RENDER_OK children=', car.children.length);
-} catch(e) {
-  document.getElementById('err').textContent = e.stack || e.message;
-  console.error(e);
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SU7 程序化车模渲染测试</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0d1117; }
+  body { font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC", sans-serif; color: #e6edf3; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #bar {
+    position: fixed; top: 12px; left: 12px; z-index: 3;
+    max-width: min(640px, calc(100vw - 24px));
+    padding: 10px 12px; border-radius: 10px;
+    background: rgba(13,17,23,.88); border: 1px solid rgba(110,118,129,.45);
+    backdrop-filter: blur(10px);
+  }
+  #bar h1 { font-size: 14px; margin: 0; color: #fff; }
+  #bar p { margin: 3px 0 8px; color: #9aa7b4; font-size: 11.5px; }
+  #views { display: flex; gap: 6px; flex-wrap: wrap; }
+  #views button {
+    border: 1px solid #30363d; background: #21262d; color: #e6edf3;
+    padding: 5px 11px; border-radius: 7px; cursor: pointer; font: inherit;
+  }
+  #views button:hover { background: #2d333b; }
+  #views button.active { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  #views button:focus-visible { outline: 2px solid #58a6ff; outline-offset: 1px; }
+  #err {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 4;
+    display: none; max-width: min(80ch, calc(100vw - 32px));
+    background: rgba(13,17,23,.95); color: #ffa198; border: 1px solid rgba(248,81,73,.5);
+    border-radius: 10px; padding: 13px 18px; font-family: ui-monospace, Consolas, monospace;
+    font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/tools/flowboard/vendor/three/three.module.js",
+    "three/addons/": "/tools/flowboard/vendor/three/jsm/"
+  }
 }
 </script>
-</body></html>
+</head>
+<body>
+<div id="bar">
+  <h1>SU7 程序化车模渲染测试</h1>
+  <p>utils.js <code>_buildSedan</code> 程序化 fallback 车模（非 glTF 授权资产）· 本地 vendor Three.js，离线可用 · 切换视角核对车身/车轮/灯光</p>
+  <div id="views" role="group" aria-label="视角"></div>
+</div>
+<div id="err" role="alert"></div>
+<canvas id="c"></canvas>
+<script type="module">
+  // 旧版从 unpkg CDN 拉 three.min.js（r160 已无 UMD，且离线必挂），
+  // utils.js 内部又 import 'three' 裸说明符 → 页面直接 pageerror 白屏。
+  // 现与展厅/地图预览同口径：importmap 指向本地 vendor + bootstrap 挂 window.THREE。
+  import '/tools/flowboard/js/bootstrap.js';
+  import { initCarMesh, _buildSedan } from '/tools/flowboard/js/utils.js';
+
+  const VIEWS = {
+    front_three_quarter: { label: '前侧 3/4', pos: [7, 3.5, 9], look: [0, 0.6, 0] },
+    rear_three_quarter:  { label: '后侧 3/4', pos: [-7, 3.5, -9], look: [0, 0.6, 0] },
+    side:                { label: '侧面', pos: [0, 2, 13], look: [0, 0.6, 0] },
+    rear:                { label: '正后', pos: [-10, 2.5, 0.1], look: [0, 0.7, 0] },
+    top_front:           { label: '俯视前', pos: [4, 11, 6], look: [0, 0, 0] },
+  };
+
+  try {
+    initCarMesh();
+    const T = window.THREE;
+    const canvas = document.getElementById('c');
+    const renderer = new T.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.toneMapping = T.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 2.0;
+    const scene = new T.Scene();
+    scene.background = new T.Color(0x0d1117);
+    const cam = new T.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
+    scene.add(new T.AmbientLight(0x4488ff, 1.0));
+    const dl = new T.DirectionalLight(0xffffff, 2.5);
+    dl.position.set(8, 12, 6);
+    dl.castShadow = true;
+    dl.shadow.mapSize.set(2048, 2048);
+    scene.add(dl);
+    scene.add(new T.HemisphereLight(0x3366aa, 0x112244, 0.6));
+    const ground = new T.Mesh(
+      new T.PlaneGeometry(60, 60),
+      new T.MeshStandardMaterial({ color: 0x141b26, roughness: 0.6, metalness: 0.3 }));
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+    const car = _buildSedan(0x1a3a5c, 0x142e4a, true);
+    scene.add(car);
+
+    let current = 'front_three_quarter';
+    const render = () => {
+      const v = VIEWS[current] || VIEWS.front_three_quarter;
+      cam.position.set(...v.pos);
+      cam.lookAt(...v.look);
+      renderer.render(scene, cam);
+    };
+    const resize = () => {
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      cam.aspect = window.innerWidth / window.innerHeight;
+      cam.updateProjectionMatrix();
+      render();
+    };
+    window.addEventListener('resize', resize);
+
+    const viewsEl = document.getElementById('views');
+    for (const [name, v] of Object.entries(VIEWS)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = v.label;
+      btn.dataset.view = name;
+      btn.addEventListener('click', () => {
+        current = name;
+        location.hash = name;
+        viewsEl.querySelectorAll('button').forEach((b) =>
+          b.classList.toggle('active', b.dataset.view === name));
+        render();
+      });
+      viewsEl.appendChild(btn);
+    }
+    // 兼容旧深链 #<view> 与自动化脚本的 __renderView(name)。
+    window.__renderView = function (name) {
+      if (VIEWS[name]) current = name;
+      viewsEl.querySelectorAll('button').forEach((b) =>
+        b.classList.toggle('active', b.dataset.view === current));
+      render();
+    };
+    const fromHash = location.hash.replace('#', '');
+    if (VIEWS[fromHash]) current = fromHash;
+    viewsEl.querySelectorAll('button').forEach((b) =>
+      b.classList.toggle('active', b.dataset.view === current));
+    resize();
+    console.log('RENDER_OK children=', car.children.length);
+  } catch (e) {
+    const err = document.getElementById('err');
+    err.style.display = 'block';
+    err.textContent = '渲染失败：' + (e.stack || e.message);
+    console.error(e);
+  }
+</script>
+</body>
+</html>

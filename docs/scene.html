@@ -24,31 +24,6 @@
   --road-radius-lg: 14px;
 }
     </style>
-    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.1/dist/index.global.js"></script>
-    <script src="https://unpkg.com/lucide@1.8.0/dist/umd/lucide.min.js"></script>
-    <style type="text/tailwindcss">
-  @theme inline {
-    --color-background: var(--road-background);
-    --color-foreground: var(--road-foreground);
-    --color-card: var(--road-card);
-    --color-card-foreground: var(--road-card-foreground);
-    --color-popover: var(--road-popover);
-    --color-popover-foreground: var(--road-popover-foreground);
-    --color-primary: var(--road-primary);
-    --color-primary-foreground: var(--road-primary-foreground);
-    --color-muted: var(--road-muted);
-    --color-muted-foreground: var(--road-muted-foreground);
-    --color-border: var(--road-border);
-    --color-input: var(--road-input);
-    --color-ring: var(--road-ring);
-    --radius-sm: var(--road-radius-sm);
-    --radius-md: var(--road-radius-md);
-    --radius-lg: var(--road-radius-lg);
-  }
-  @layer base {
-    body { background: var(--road-background); color: var(--road-foreground); }
-  }
-    </style>
     <style id="semantic-token-fallback">
       .bg-background { background-color: var(--road-background); }
       .text-background { color: var(--road-background); }
@@ -68,13 +43,71 @@
       .bg-input { background-color: var(--road-input); }
       .bg-ring { background-color: var(--road-ring); }
     </style>
+    <style id="local-utilities">
+      /* F7-C1：原页面靠 Tailwind/Lucide CDN 渲染工具类，离线必挂。
+         这里只实现 markup 实际用到的类，颜色走上方 --road-* token。 */
+      body { background: var(--road-background); color: var(--road-foreground);
+             font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC", sans-serif; }
+      .fixed { position: fixed; } .absolute { position: absolute; } .relative { position: relative; }
+      .top-4 { top: 1rem; } .bottom-4 { bottom: 1rem; } .left-4 { left: 1rem; } .right-4 { right: 1rem; }
+      .left-1\/2 { left: 50%; } .-translate-x-1\/2 { transform: translateX(-50%); }
+      .top-0\.5 { top: .125rem; } .left-0\.5 { left: .125rem; }
+      .z-10 { z-index: 10; } .w-64 { width: 16rem; } .w-10 { width: 2.5rem; }
+      .w-4 { width: 1rem; } .h-4 { height: 1rem; } .h-5 { height: 1.25rem; } .w-full { width: 100%; }
+      .flex { display: flex; } .flex-1 { flex: 1; } .items-center { align-items: center; }
+      .justify-between { justify-content: space-between; }
+      .gap-2 { gap: .5rem; } .gap-2\.5 { gap: .625rem; }
+      .px-3 { padding-left: .75rem; padding-right: .75rem; }
+      .px-4 { padding-left: 1rem; padding-right: 1rem; }
+      .px-5 { padding-left: 1.25rem; padding-right: 1.25rem; }
+      .py-1\.5 { padding-top: .375rem; padding-bottom: .375rem; }
+      .py-2 { padding-top: .5rem; padding-bottom: .5rem; }
+      .py-2\.5 { padding-top: .625rem; padding-bottom: .625rem; }
+      .py-3 { padding-top: .75rem; padding-bottom: .75rem; }
+      .p-4 { padding: 1rem; } .pt-2 { padding-top: .5rem; }
+      .mb-1\.5 { margin-bottom: .375rem; } .mt-1 { margin-top: .25rem; }
+      .space-y-4 > * + * { margin-top: 1rem; }
+      .block { display: block; } .hidden { display: none; }
+      @media (min-width: 640px) { .sm\:inline { display: inline; } }
+      .text-sm { font-size: .875rem; } .text-xs { font-size: .75rem; }
+      .text-\[10px\] { font-size: 10px; }
+      .font-medium { font-weight: 500; } .font-semibold { font-weight: 600; }
+      .font-sans { font-family: inherit; } .antialiased { -webkit-font-smoothing: antialiased; }
+      .uppercase { text-transform: uppercase; } .tracking-wider { letter-spacing: .05em; }
+      .rounded-md { border-radius: var(--road-radius-sm); }
+      .rounded-lg { border-radius: var(--road-radius-md); }
+      .rounded-xl { border-radius: var(--road-radius-lg); }
+      .rounded-full { border-radius: 999px; }
+      .border { border: 1px solid var(--road-border); }
+      .border-b { border-bottom: 1px solid var(--road-border); }
+      .border-t { border-top: 1px solid var(--road-border); }
+      .overflow-hidden { overflow: hidden; }
+      .backdrop-blur-md { backdrop-filter: blur(12px); }
+      .shadow-lg { box-shadow: 0 10px 15px rgba(0,0,0,.35); }
+      .shadow-xl { box-shadow: 0 20px 25px rgba(0,0,0,.4); }
+      .bg-card\/80 { background-color: rgba(30,41,59,.82); }
+      .bg-card\/90 { background-color: rgba(30,41,59,.92); }
+      .hover\:bg-muted\/80:hover { background-color: rgba(51,65,85,.8); }
+      .hover\:bg-primary\/20:hover { background-color: rgba(59,130,246,.2); }
+      .hover\:text-primary:hover { color: var(--road-primary); }
+      .transition-colors { transition: background-color .15s, color .15s; }
+      .transition-transform { transition: transform .15s; }
+      button { font: inherit; cursor: pointer; }
+      button:focus-visible, input:focus-visible { outline: 2px solid var(--road-primary); outline-offset: 1px; }
+      /* 小窗：控制面板收窄贴边，标题条不与面板打架 */
+      @media (max-width: 1100px) {
+        .w-64 { width: 13rem; }
+        .top-4 { top: .625rem; } .right-4 { right: .625rem; }
+        .left-4 { left: .625rem; } .bottom-4 { bottom: .625rem; }
+      }
+    </style>
 </head>
 <body class="font-sans antialiased">
     <div id="canvas-container"></div>
 
     <div class="fixed top-4 left-1/2 -translate-x-1/2 z-10 px-5 py-2.5 bg-card/80 backdrop-blur-md border border-border rounded-full shadow-lg">
       <div class="flex items-center gap-2.5">
-        <i data-lucide="route" class="w-4 h-4 text-primary"></i>
+        <span aria-hidden="true" class="text-primary">◈</span>
         <span class="text-sm font-medium text-card-foreground">3D 高架与国道场景</span>
         <span class="text-xs text-muted-foreground hidden sm:inline">· 鼠标拖拽旋转 · 滚轮缩放</span>
       </div>
@@ -82,7 +115,7 @@
 
     <div class="fixed top-4 right-4 z-10 w-64 bg-card/90 backdrop-blur-md border border-border rounded-xl shadow-xl overflow-hidden">
       <div class="px-4 py-3 border-b border-border flex items-center gap-2">
-        <i data-lucide="settings-2" class="w-4 h-4 text-primary"></i>
+        <span aria-hidden="true" class="text-primary">⚙</span>
         <span class="text-sm font-semibold text-card-foreground">场景控制</span>
       </div>
       <div class="p-4 space-y-4">
@@ -120,13 +153,13 @@
     <div class="fixed bottom-4 left-4 z-10 flex gap-2">
       <div class="px-3 py-2 bg-card/80 backdrop-blur-md border border-border rounded-lg">
         <div class="text-[10px] text-muted-foreground uppercase tracking-wider">FPS</div>
-        <div id="fps-counter" class="text-sm font-semibold text-card-foreground">60</div>
+        <div id="fps-counter" class="text-sm font-semibold text-card-foreground">—</div>
       </div>
     </div>
 
     <div class="fixed bottom-4 right-4 z-10">
       <button id="reset-view" class="flex items-center gap-2 px-4 py-2 bg-card/90 backdrop-blur-md border border-border rounded-lg hover:bg-muted/80 transition-colors text-sm text-card-foreground">
-        <i data-lucide="refresh-cw" class="w-4 h-4"></i>
+        <span aria-hidden="true">⟳</span>
         重置视角
       </button>
     </div>
@@ -152,8 +185,8 @@
     <script type="importmap">
     {
       "imports": {
-        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        "three": "../tools/flowboard/vendor/three/three.module.js",
+        "three/addons/": "../tools/flowboard/vendor/three/jsm/"
       }
     }
     </script>
@@ -243,7 +276,6 @@
       window.addEventListener('resize', onWindowResize);
       setupUI();
 
-      if (typeof lucide !== 'undefined') lucide.createIcons();
     }
 
     function setupLighting() {

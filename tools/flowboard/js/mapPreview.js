@@ -1,5 +1,5 @@
 import './bootstrap.js';
-import { init3DScene, resize3D, update3D, setCameraMode, resetMapView, setOrbitLeftAction } from './vis/main.js';
+import { init3DScene, resize3D, update3D, setCameraMode, resetMapView, setOrbitLeftAction, togglePerfOverlay } from './vis/main.js';
 import { headingBetweenPoints, worldToThree } from './vis/math/Coord.js';
 import { selectRoadsForPreview, selectBuildingsForPreview, isInternalRoad } from './vis/model/MapData.js';
 
@@ -45,20 +45,32 @@ function buildRoutePath(map, route) {
 /* orbit 模式左键动作切换：按 P / Space 在 旋转 ↔ 平移 间切换，
  * 避免右键平移与浏览器上下文菜单冲突。 */
 let _orbitLeftMode = 'rotate';
-function initOrbitModeSwitch(hint) {
+function _applyOrbitMode(hint, panBtn) {
+  setOrbitLeftAction(_orbitLeftMode);
+  if (hint) {
+    hint.textContent = _orbitLeftMode === 'pan'
+      ? '左键平移 · 滚轮缩放（按 P/Space 切回旋转）'
+      : '左键旋转 · 滚轮缩放（按 P/Space 切换平移）';
+  }
+  if (panBtn) panBtn.setAttribute('aria-pressed', String(_orbitLeftMode === 'pan'));
+}
+function initOrbitModeSwitch(hint, panBtn) {
+  const toggle = () => {
+    _orbitLeftMode = _orbitLeftMode === 'pan' ? 'rotate' : 'pan';
+    _applyOrbitMode(hint, panBtn);
+  };
   window.addEventListener('keydown', function (event) {
+    const tag = event.target && event.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (event.key === 'p' || event.key === 'P' || event.key === ' ') {
+      // Space 在按钮聚焦时是激活按钮，别和模式切换打架。
+      if (event.key === ' ' && tag === 'BUTTON') return;
       event.preventDefault();
-      _orbitLeftMode = _orbitLeftMode === 'pan' ? 'rotate' : 'pan';
-      setOrbitLeftAction(_orbitLeftMode);
-      if (hint) {
-        hint.textContent = _orbitLeftMode === 'pan'
-          ? '左键平移 · 滚轮缩放（按 P/Space 切回旋转）'
-          : '左键旋转 · 滚轮缩放（按 P/Space 切换平移）';
-      }
+      toggle();
     }
   });
-  setOrbitLeftAction('rotate');
+  if (panBtn) panBtn.addEventListener('click', toggle);
+  _applyOrbitMode(hint, panBtn);
 }
 
 /* 城市核心取景：有真实 OSM 建筑时，相机聚焦到建筑密集区（= 城市核心），
@@ -349,11 +361,28 @@ async function boot() {
   const mapId = params.get('map') || 'city_ring';
   const routeId = params.get('route') || 'main';
   const msg = document.getElementById('msg');
+  const msgText = document.getElementById('msg-text');
+  const msgSpinner = document.getElementById('msg-spinner');
+  const msgRetry = document.getElementById('msg-retry');
+  const title = document.getElementById('hud-title');
+  const meta = document.getElementById('hud-meta');
   const resetBtn = document.getElementById('reset-view');
+  const panBtn = document.getElementById('pan-toggle');
+  const statsBtn = document.getElementById('stats-toggle');
   const hint = document.getElementById('hint');
+  const setMsg = (text, isError) => {
+    if (!msg) return;
+    if (msgText) msgText.textContent = text;
+    msg.classList.toggle('error', !!isError);
+    if (msgSpinner) msgSpinner.style.display = isError ? 'none' : 'block';
+    if (msgRetry) msgRetry.style.display = isError ? 'inline-block' : 'none';
+    msg.style.display = text ? 'flex' : 'none';
+  };
+  if (msgRetry) msgRetry.addEventListener('click', () => location.reload());
   if (resetBtn) {
     resetBtn.addEventListener('click', () => resetMapView());
   }
+  if (title) title.textContent = 'OSM 地图预览 · ' + mapId;
   try {
     const canvas = document.getElementById('scene3d-canvas');
     if (!canvas || typeof canvas.getContext !== 'function') {
@@ -362,20 +391,40 @@ async function boot() {
     if (!init3DScene(canvas)) {
       throw new Error('WebGL renderer initialization failed');
     }
+    // StatsView 浮层收敛（D3/V-C8 登记）：本页默认隐藏，按钮显式开关。
+    // 接线放在拉地图之前：地图加载失败时平移/性能按钮也不能是死的。
+    const stats = document.getElementById('stats-view');
+    if (stats) stats.style.display = 'none';
+    if (statsBtn) {
+      statsBtn.addEventListener('click', () => {
+        statsBtn.setAttribute('aria-pressed', String(togglePerfOverlay()));
+      });
+    }
+    initOrbitModeSwitch(hint, panBtn);
+    setMsg('加载地图 ' + mapId + '（经 /api/map/preview）…', false);
     const response = await fetch('/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
     });
-    const result = await response.json();
-    if (!response.ok || !result.ok) throw new Error(result.error || '地图加载失败');
+    let result = null;
+    try { result = await response.json(); } catch (_) { /* 非 JSON 响应走下面统一报错 */ }
+    if (!response.ok || !result || !result.ok) {
+      throw new Error((result && result.error) || ('地图加载失败（HTTP ' + response.status + '，请确认 flowmond 已启动）'));
+    }
     const availableRoutes = result.routes && Array.isArray(result.routes.routes) ? result.routes.routes : [];
     const route = availableRoutes.find((item) => item.id === routeId) ||
                   (availableRoutes.length ? availableRoutes[0] : null);
     const activeRouteId = route ? route.id : routeId;
-    if (hint) {
-      hint.textContent = (route ? route.name + ' · ' : '') + '左键旋转 · 滚轮缩放 · 按 P/Space 切换平移';
+    if (meta) {
+      const roadCount = Array.isArray(result.map.roads) ? result.map.roads.length : 0;
+      const buildingCount = Array.isArray(result.map.buildings) ? result.map.buildings.length : 0;
+      const chain = route && Array.isArray(route.road_chain) ? route.road_chain.length : 0;
+      meta.textContent = (route ? route.name : '无选定路线')
+        + (chain ? ` · 路线 ${chain} 段` : '')
+        + ` · 道路 ${roadCount} 条 · 建筑 ${buildingCount} 栋`
+        + (route && route.id !== routeId ? ` · 请求路线 ${routeId} 不存在，已回退首条` : '');
     }
     const topo = toTopo(result.map, availableRoutes, activeRouteId);
     if (params.get('topology') === '1') {
@@ -426,10 +475,10 @@ async function boot() {
     setCameraMode(cameraMode);
     resetMapView();
     resize3D();
-    initOrbitModeSwitch(hint);
-    if (msg) msg.remove();
+    setMsg('', false);
   } catch (error) {
-    if (msg) msg.textContent = `预览失败：${error.message}`;
+    setMsg(`预览失败：${error.message}`, true);
+    if (meta) meta.textContent = '地图数据未加载，3D 区为空。修复后点重试。';
     console.error('[map-preview]', error);
   }
 }

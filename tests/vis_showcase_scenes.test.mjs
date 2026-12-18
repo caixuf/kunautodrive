@@ -6,7 +6,7 @@
  * 任何一帧抛错即 FAIL。等价于 C 侧 demo_evaluator 的运行时回归，但只针对
  * 3D 渲染层，秒级完成。
  *
- * 另校验 tools/flowboard/showcase/scenes.json 未过期（raw 与磁盘一致），
+ * 另校验 tools/flowboard/showcase/index.json + 分片未过期（raw 与磁盘一致），
  * 防止 build_showcase.py 忘跑导致展示页看到旧场景。
  *
  * 跑法：
@@ -23,7 +23,8 @@ import { ok, done } from './test-utils.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, '..');
 const SCEN_DIR = path.join(REPO, 'scenarios');
-const SCENES_JSON = path.join(REPO, 'tools/flowboard/showcase/scenes.json');
+const SHOWCASE_DIR = path.join(REPO, 'tools/flowboard/showcase');
+const INDEX_JSON = path.join(SHOWCASE_DIR, 'index.json');
 
 console.log('=== vis/ 综合展示场景渲染门禁 ===\n');
 
@@ -92,26 +93,36 @@ function listScenarioFiles() {
     s.road_network.edges.every((e) => typeof e.length === 'number' && e.length > 0));
 }
 
-// ── 3. showcase/scenes.json 未过期 ──
+// ── 3. showcase index + 分片未过期（F5-C2 分片口径）──
 {
-  console.log('\n--- 3. scenes.json 未过期 ---');
-  if (!fs.existsSync(SCENES_JSON)) {
-    ok('scenes.json 存在（跑 python3 tools/build_showcase.py 生成）', false);
+  console.log('\n--- 3. showcase index/分片未过期 ---');
+  if (!fs.existsSync(INDEX_JSON)) {
+    ok('index.json 存在（跑 python3 tools/build_showcase.py 生成）', false);
   } else {
-    const manifest = JSON.parse(fs.readFileSync(SCENES_JSON, 'utf-8'));
+    const manifest = JSON.parse(fs.readFileSync(INDEX_JSON, 'utf-8'));
     const list = Array.isArray(manifest.scenarios) ? manifest.scenarios : [];
-    ok('scenes.json 场景数 == 磁盘场景数', list.length === listScenarioFiles().length);
+    ok('index 场景数 == 磁盘场景数', list.length === listScenarioFiles().length);
+    ok('旧口径 scenes.json 已退役', !fs.existsSync(path.join(SHOWCASE_DIR, 'scenes.json')));
     let stale = 0;
+    const staleNames = [];
     for (const entry of list) {
       const name = path.basename(entry.file || '');
-      const p = path.join(SCEN_DIR, name);
-      if (!fs.existsSync(p)) { stale++; continue; }
-      const disk = JSON.parse(fs.readFileSync(p, 'utf-8'));
-      if (JSON.stringify(disk) !== JSON.stringify(entry.raw)) stale++;
+      const diskPath = path.join(SCEN_DIR, name);
+      const shardPath = path.join(SHOWCASE_DIR, entry.shard || '');
+      if (!fs.existsSync(diskPath) || !fs.existsSync(shardPath)) {
+        stale++; staleNames.push(name + '(缺失)'); continue;
+      }
+      const disk = JSON.parse(fs.readFileSync(diskPath, 'utf-8'));
+      const shard = JSON.parse(fs.readFileSync(shardPath, 'utf-8'));
+      if (JSON.stringify(disk) !== JSON.stringify(shard.raw)) {
+        stale++; staleNames.push(name);
+      }
+      if (entry.map_ref && !fs.existsSync(path.join(SHOWCASE_DIR, entry.map_ref))) {
+        stale++; staleNames.push(name + '(地图分片缺失)');
+      }
     }
-    ok('scenes.json 内嵌 raw 与磁盘一致（过期请重跑 build_showcase.py）', stale === 0);
-    if (stale > 0) console.log(`        ${stale} 个场景过期`);
+    ok('分片内嵌 raw 与磁盘一致（过期请重跑 build_showcase.py）', stale === 0);
+    if (stale > 0) console.log(`        ${stale} 个场景过期: ${staleNames.join(', ')}`);
   }
 }
-
 done();

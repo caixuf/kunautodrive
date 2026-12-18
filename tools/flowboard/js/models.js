@@ -869,6 +869,22 @@ export function initModelCache() {
 }
 
 /**
+ * 只读模型缓存状态（F5-C1 降级提示用）：页面据此区分「模型加载中」
+ * 与「模型加载失败、当前简模占位」，不再让蓝方块无声退化。
+ * @returns {{ready: boolean, loaded: string[], failed: string[]}}
+ */
+export function modelCacheStatus() {
+  var loaded = [];
+  var failed = [];
+  for (var i = 0; i < MODEL_NAMES.length; i++) {
+    var name = MODEL_NAMES[i];
+    if (_cache[name]) loaded.push(name);
+    else if (_ready) failed.push(name);
+  }
+  return { ready: _ready, loaded: loaded, failed: failed };
+}
+
+/**
  * Get a cached model group by type name.
  * Returns a THREE.Group (clone before adding to scene).
  * If glTF model is unavailable, returns null (caller uses programmatic fallback).
