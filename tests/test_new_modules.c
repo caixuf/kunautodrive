@@ -950,6 +950,166 @@ static void test_bus_drop_oldest_hard_cap(void) {
     PASS();
 }
 
+
+/* R4 负例：loan 销账 / topic 表满 / QoS timing 原子（两席亲跑形态） */
+
+static void test_bus_loan_abort_recycles(void) {
+    TEST("bus loan_abort recycles slots past 4096 abandons");
+    MessageBus* bus = message_bus_create("test_loan_abort");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/loanabort", capture_cb, &c);
+    /* 旧实现放弃不销账：4096 次 begin 不 commit 后永久 OVERFLOW。 */
+    int failures = 0;
+    for (int i = 0; i < 5000; i++) {
+        ShmPayloadRef ref; void* ptr = NULL;
+        if (message_bus_loan_begin(bus, 8192, &ref, &ptr) != 0) failures++;
+        else if (message_bus_loan_abort(bus, &ref) != 0) failures++;
+    }
+    ASSERT_EQ(failures, 0, "5000 begin+abort cycles must all succeed");
+    ShmPayloadRef ref; void* ptr = NULL;
+    ASSERT_EQ(message_bus_loan_begin(bus, 8192, &ref, &ptr), 0,
+              "begin still works after abandons");
+    memset(ptr, 'C', 8192);
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanabort", "t", NULL,
+                                      &ref, ptr, 8192),
+              0, "commit after abandons delivered");
+    block_wait_entered(&c, 1);
+    ASSERT_EQ(message_bus_loan_abort(bus, &ref), ERR_NOT_FOUND,
+              "abort after commit already settled");
+    ASSERT_EQ(message_bus_loan_begin(bus, 8192, &ref, &ptr), 0, "begin2");
+    ASSERT_EQ(message_bus_loan_abort(bus, &ref), 0, "abort once");
+    ASSERT_EQ(message_bus_loan_abort(bus, &ref), ERR_NOT_FOUND,
+              "double abort not found");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_bus_loan_expired_commit_consumes(void) {
+    TEST("bus expired loan commit consumes slot, not retryable");
+    MessageBus* bus = message_bus_create("test_loan_expired");
+    ShmPayloadRef ref; void* ptr = NULL;
+    ASSERT_EQ(message_bus_loan_begin(bus, 8192, &ref, &ptr), 0, "loan A");
+    memset(ptr, 'D', 8192);
+    /* 绕满 16MB arena 使 A 过期（2200*8192 > 16MB）。 */
+    int failures = 0;
+    for (int i = 0; i < 2200; i++) {
+        ShmPayloadRef r2; void* p2 = NULL;
+        if (message_bus_loan_begin(bus, 8192, &r2, &p2) != 0) failures++;
+        else if (message_bus_loan_abort(bus, &r2) != 0) failures++;
+    }
+    ASSERT_EQ(failures, 0, "wrap-around begin+abort cycles");
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanexp", "t", NULL,
+                                      &ref, ptr, 8192),
+              ERR_INVALID_PARAM, "expired loan commit rejected");
+    /* 终态失败已销账：再 abort 应 NOT_FOUND（旧实现退回待 commit，
+     * abort 会成功且槽位此前一直被占）。 */
+    ASSERT_EQ(message_bus_loan_abort(bus, &ref), ERR_NOT_FOUND,
+              "expired commit already consumed slot");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static int g_loaned_release_calls;
+static void counting_release(void* data, void* ud) {
+    (void)data; (void)ud; g_loaned_release_calls++;
+}
+static int g_zc_calls;
+static void counting_zc_cb(const char* topic, const char* sender,
+                           uint32_t id, uint64_t ts, const void* data,
+                           uint32_t size, void* ud) {
+    (void)topic; (void)sender; (void)id; (void)ts; (void)data;
+    (void)size; (void)ud; g_zc_calls++;
+}
+
+static void test_bus_topic_table_full_rejects(void) {
+    TEST("bus topic table full rejects new topic publish paths");
+    MessageBus* bus = message_bus_create("test_topic_full");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/full129", capture_cb, &c);
+    message_bus_subscribe_zero_copy(bus, "t/full129", counting_zc_cb, NULL);
+    g_zc_calls = 0; g_loaned_release_calls = 0;
+    int v = 1, failures = 0;
+    char topic[64];
+    for (int i = 0; i < 128; i++) {
+        snprintf(topic, sizeof topic, "t/full%03d", i);
+        if (message_bus_publish(bus, topic, "t", &v, sizeof(v)) != 0)
+            failures++;
+    }
+    ASSERT_EQ(failures, 0, "first 128 topics publish ok");
+    /* 第 129 个新 topic：四条发布路径全拒绝、零投递 */
+    ASSERT_EQ(message_bus_publish(bus, "t/full129", "t", &v, sizeof(v)),
+              ERR_OVERFLOW, "129th topic publish rejected");
+    static char loaned_buf[64];
+    ASSERT_EQ(message_bus_publish_loaned(bus, "t/full129", "t",
+                                         loaned_buf, sizeof(loaned_buf),
+                                         counting_release, NULL),
+              ERR_OVERFLOW, "129th topic loaned rejected");
+    ASSERT_EQ(g_loaned_release_calls, 0,
+              "loaned ownership stays with caller on reject");
+    ASSERT_EQ(message_bus_publish_zero_copy(bus, "t/full129", "t",
+                                            &v, sizeof(v)),
+              ERR_OVERFLOW, "129th topic zero_copy rejected");
+    ASSERT_EQ(g_zc_calls, 0, "zc callbacks not fired on table-full reject");
+    ShmPayloadRef ref; void* ptr = NULL;
+    ASSERT_EQ(message_bus_loan_begin(bus, 8192, &ref, &ptr), 0, "loan");
+    memset(ptr, 'G', 8192);
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/full129", "t", NULL,
+                                      &ref, ptr, 8192),
+              ERR_OVERFLOW, "129th topic loan_commit rejected");
+    /* 拒绝后改投已有 topic 仍可成功（loan 未被终态销账） */
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/full000", "t", NULL,
+                                      &ref, ptr, 8192),
+              0, "loan retry to existing topic ok");
+    usleep(50000);
+    pthread_mutex_lock(&c.m);
+    int count = c.count;
+    pthread_mutex_unlock(&c.m);
+    ASSERT_EQ(count, 0, "rejected topic delivered nothing");
+    /* 已有 topic 不受影响（拒绝后系统仍可用） */
+    ASSERT_EQ(message_bus_publish(bus, "t/full000", "t", &v, sizeof(v)),
+              0, "existing topic still publishes");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+typedef struct { MessageBus* bus; volatile int stop; } QosFlipCtx;
+static void* qos_flip_thread(void* arg) {
+    QosFlipCtx* x = (QosFlipCtx*)arg;
+    for (int i = 0; !x->stop && i < 20000; i++) {
+        TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 0,
+                       .policy = QOS_DROP_OLDEST,
+                       .deadline_ms = (i & 1) ? 60000u : 0u,
+                       .lifespan_ms = (i & 1) ? 0u : 60000u,
+                       .transport = TRANSPORT_INTRA };
+        message_bus_set_topic_qos(x->bus, "t/qosflip", &q);
+    }
+    return NULL;
+}
+
+static void test_bus_qos_timing_concurrent_flip(void) {
+    TEST("bus set_topic_qos lifespan/deadline flip vs dispatch");
+    MessageBus* bus = message_bus_create("test_qos_flip");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/qosflip", capture_cb, &c);
+    TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 0,
+                   .policy = QOS_DROP_OLDEST, .deadline_ms = 60000,
+                   .lifespan_ms = 60000, .transport = TRANSPORT_INTRA };
+    ASSERT_EQ(message_bus_set_topic_qos(bus, "t/qosflip", &q), 0, "qos");
+    QosFlipCtx x = { bus, 0 };
+    pthread_t th;
+    pthread_create(&th, NULL, qos_flip_thread, &x);
+    int v = 1, failures = 0;
+    for (int i = 0; i < 200; i++)
+        if (message_bus_publish(bus, "t/qosflip", "t", &v, sizeof(v)) != 0)
+            failures++;
+    x.stop = 1;
+    pthread_join(th, NULL);
+    ASSERT_EQ(failures, 0, "publishes during qos flip");
+    block_wait_entered(&c, 1);
+    message_bus_destroy(bus);
+    PASS();
+}
+
 typedef struct {
     MessageBus* bus;
     volatile int unsub_done;
@@ -1794,6 +1954,10 @@ int main(void) {
     test_bus_loan_commit_forged_ptr();
     test_bus_loan_commit_forged_size();
     test_bus_drop_oldest_hard_cap();
+    test_bus_loan_abort_recycles();
+    test_bus_loan_expired_commit_consumes();
+    test_bus_topic_table_full_rejects();
+    test_bus_qos_timing_concurrent_flip();
     test_bus_cross_callback_unsubscribe_waits();
     test_bus_slot_generation_isolation();
     test_bus_tls_deep_nesting_destroy();

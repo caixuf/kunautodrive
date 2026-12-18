@@ -819,8 +819,14 @@ static void test_bus_qos_drop_oldest(void) {
     message_bus_subscribe(bus, "t/do", bus_counter_cb, &c);
 
     const int N = 40;
-    for (int i = 0; i < N; i++)
-        message_bus_publish(bus, "t/do", "tester", &i, sizeof(i)); /* burst 0..39 */
+    int last_accepted = -1;
+    for (int i = 0; i < N; i++) {
+        /* R3 硬帽：名额全在回调中时 DROP_OLDEST 如实 ERR_OVERFLOW，
+         * 不再超额入队。burst 下末条可能被合法拒绝，断言对象是
+         * 「最新一条被接受的消息必须存活」，不是无条件 N-1。 */
+        if (message_bus_publish(bus, "t/do", "tester", &i, sizeof(i)) == 0)
+            last_accepted = i;
+    }
     usleep(400000); /* drain */
 
     TopicStats st;
@@ -828,7 +834,7 @@ static void test_bus_qos_drop_oldest(void) {
     ASSERT(st.drop_count > 0, "expected evictions (got %d)", (int)st.drop_count);
     message_bus_destroy(bus);
     /* dispatch thread joined → safe to read counter without lock */
-    ASSERT_EQ(c.max_val, N - 1, "newest message must survive (saw max %d)", c.max_val);
+    ASSERT_EQ(c.max_val, last_accepted, "newest accepted must survive (saw max %d)", c.max_val);
     PASS();
 }
 

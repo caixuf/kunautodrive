@@ -34,7 +34,10 @@
 #define BUS_TOPIC_CACHE_SLOTS 64
 
 /* ── QoS 决策位（打包进 topic_entries[].qos_packed 高 32 位，热路径免锁读） ──
- * 仅发布端做 depth 判断需要这几个位；lifespan 在 dispatch 侧读 qos 结构。
+ * 仅发布端做 depth 判断需要这几个位。lifespan/deadline 同理打包进
+ * qos_timing_packed 单原子供分发侧免锁读：旧实现分发侧无锁读 plain
+ * qos.lifespan_ms/deadline_ms、set_topic_qos 持 topic_mutex 写整个
+ * qos 结构，是与 seqlock plain 字段同族的数据竞争 UB。
  * 默认（无任何位）= QOS_DROP_OLDEST + best_effort。 */
 #define QOS_FLAG_RELIABLE    (1u << 0)   /**< reliability == QOS_RELIABLE → 等效 QOS_BLOCK */
 #define QOS_FLAG_DROP_LATEST (1u << 1)   /**< policy == QOS_DROP_LATEST */
@@ -325,6 +328,9 @@ struct MessageBus {
         atomic_uint_fast64_t qos_packed;        /**< depth(低32)+QOS_FLAG_*(高32) 单原子：
                                                  *   分开两原子时并发 set_topic_qos 可读到
                                                  *   新 depth+旧 policy 混合配置 */
+        atomic_uint_fast64_t qos_timing_packed; /**< lifespan_ms(低32)+deadline_ms(高32)
+                                                 *   单原子：分发侧免锁读，与 plain qos
+                                                 *   结构（topic_mutex 下读写）解耦 */
     } topic_entries[BUS_MAX_TOPIC_ENTRIES];
     atomic_int topic_count;
     pthread_mutex_t topic_mutex;
@@ -373,9 +379,11 @@ struct MessageBus {
      * 权威。state: 0=空槽 1=已发出待 commit 2=commit 进行中。 */
     struct {
         ShmPayloadRef ref;
-        int state;
+        int state;      /**< 0=空槽 1=待 commit 2=commit 中 3=begin 预留中 */
+        int next_free;  /**< state==0 时的空闲链表后继，-1=链尾 */
     }* loans;
     int loans_cap;
+    int loans_free_head; /**< 空闲槽链表头，-1=无空闲（begin 免 O(n) 扫描） */
     pthread_mutex_t loan_mutex;
 };
 
@@ -694,8 +702,9 @@ static const char* bus_resolve_remap(MessageBus* bus, const char* topic,
     return topic;
 }
 
-/* 查找或创建 topic 条目，返回索引；表满返回 -1（消息仍可入队分发，
- * 只是无 QoS/统计——首次发生时打 ERROR 显形，不静默降级冒充全功能）。
+/* 查找或创建 topic 条目，返回索引；表满返回 -1，发布路径据此
+ * ERR_OVERFLOW 拒绝入队（旧实现无 QoS/统计照常发布报成功，depth
+ * 契约对表外 topic 形同虚设；首次发生时打 ERROR 显形）。
  * topic_entries 只追加、不删除：条目一经创建名字不变，注册线程写满
  * 字段后才 release 递增 topic_count，读侧 acquire 读 count 后可无锁
  * 遍历。热路径先查直接映射缓存，命中必须 strcmp 校验，缓存只影响
@@ -753,8 +762,8 @@ static int bus_topic_entry(MessageBus* bus, const char* resolved_topic) {
             atomic_store_explicit(&bus->topic_count, tc + 1, memory_order_release);
         } else if (!atomic_exchange(&bus->topic_table_full_warned, true)) {
             LOG_ERROR("message_bus",
-                      "topic table full (%d entries): topic '%s' publishes "
-                      "without QoS/stats accounting",
+                      "topic table full (%d entries): topic '%s' publish "
+                      "rejected (ERR_OVERFLOW)",
                       BUS_MAX_TOPIC_ENTRIES, resolved_topic);
         }
     }
@@ -908,7 +917,9 @@ static bool bus_evict_oldest(MessageBus* bus, int ti, const char* topic,
 }
 
 static int bus_qos_gate(MessageBus* bus, int ti, const char* topic) {
-    if (ti < 0) return 0;
+    /* ti<0 只剩 topic 表满一种来源（发布路径已先行拒绝，此为纵深）：
+     * 无条目即无 depth 契约，绝不放行冒充受 QoS 保护。 */
+    if (ti < 0) return ERR_OVERFLOW;
     typeof(bus->topic_entries[0])* e = &bus->topic_entries[ti];
     int block_waits = 0;    /* BLOCK 已等待毫秒数 */
     int evict_retries = 0;  /* DROP_OLDEST 无可驱逐时的短重试 */
@@ -1050,8 +1061,9 @@ static void dispatch_message(MessageBus* bus, Message* msg, int tid) {
     /* ── Lifespan check: drop expired messages before dispatching ──
      * 仅当任一 topic 启用 lifespan 时才进入（has_lifespan 原子标志）。绝大多数
      * 运行无 lifespan（默认 0），此路径被跳过，热路径不加 topic_mutex。
-     * 命中时用 msg->topic_idx 免锁定位条目；lifespan 是低频显式开关，qos 的
-     * 并发改写属可接受的良性竞争。 */
+     * 命中时用 msg->topic_idx 免锁定位条目；lifespan/deadline 读
+     * qos_timing_packed 单原子，不碰 plain qos 结构（与 set_topic_qos
+     * 持锁写整个结构并发读是数据竞争 UB，无良性竞争一说）。 */
     typeof(bus->topic_entries[0])* entry =
         (msg->type == MSG_TYPE_PUBLISH && msg->topic_idx >= 0 &&
          msg->topic_idx < atomic_load(&bus->topic_count))
@@ -1059,12 +1071,13 @@ static void dispatch_message(MessageBus* bus, Message* msg, int tid) {
     if (entry) atomic_fetch_add(&entry->dispatching_count, 1);
     if (atomic_load(&bus->has_lifespan_topics) && entry) {
         typeof(bus->topic_entries[0])* e = entry;
-        TopicQos* q = &e->qos;
-        if (q->lifespan_ms > 0) {
+        uint32_t lifespan_ms =
+            (uint32_t)atomic_load(&e->qos_timing_packed);
+        if (lifespan_ms > 0) {
             /* lifespan 衡量消息在队列里"真实"滞留时长，须用墙钟时间：
              * 仿真模式下 clock_now_us() 是按固定步长推进的逻辑时间。 */
             uint64_t age_ms = (clock_now_monotonic_wall_us() - msg->timestamp_us) / 1000ULL;
-            if (age_ms > (uint64_t)q->lifespan_ms) {
+            if (age_ms > (uint64_t)lifespan_ms) {
                 /* 良性竞争：drop_count 为低频监控计数，lifespan 过期罕见。
                  * 计入原子 drop_count 而非 stats.drop_count——get_topic_stats 经
                  * merge_topic_stats 读的是原子字段，二者必须一致才可见。 */
@@ -1072,7 +1085,7 @@ static void dispatch_message(MessageBus* bus, Message* msg, int tid) {
                 atomic_fetch_add(&bus->stat_dropped, 1);
                 if (dc % 100 == 1) {
                     LOG_WARN("message_bus", "topic '%s' lifespan expired (%lu ms > %d ms), drop_count=%lu",
-                             msg->topic, (unsigned long)age_ms, q->lifespan_ms,
+                             msg->topic, (unsigned long)age_ms, lifespan_ms,
                              (unsigned long)dc);
                 }
                 atomic_fetch_sub(&e->pending_count, 1);
@@ -1161,7 +1174,10 @@ retry_snapshot:
 
     for (int i = 0; i < snap_count; i++) {
         if (!bus_cb_push(bus, BUS_CB_PLAIN, snap[i].src)) {
+            /* OOM 跳过记账与 QoS 丢弃同口径：全局+topic 两账都记，
+             * 只记全局时 topic drop_count 与实际丢弃对不上。 */
             atomic_fetch_add(&bus->stat_dropped, 1);
+            if (entry) atomic_fetch_add(&entry->drop_count, 1);
             continue;
         }
         snap[i].cb(msg, snap[i].ud);
@@ -1210,8 +1226,9 @@ retry_snapshot:
             lat_ring_push(&e->lat_ring_t[tid], lat);
 
             /* Deadline violation: end-to-end dispatch latency exceeded deadline_ms */
-            TopicQos* q = &e->qos;
-            if (q->deadline_ms > 0 && lat > (uint64_t)q->deadline_ms * 1000ULL)
+            uint32_t deadline_ms =
+                (uint32_t)(atomic_load(&e->qos_timing_packed) >> 32);
+            if (deadline_ms > 0 && lat > (uint64_t)deadline_ms * 1000ULL)
                 atomic_fetch_add(&e->deadline_violations, 1);
         }
     }
@@ -1403,6 +1420,7 @@ MessageBus* message_bus_create(const char* bus_name) {
     atomic_init(&bus->subs_seq, 0);
     atomic_init(&bus->sub_count, 0);
     pthread_mutex_init(&bus->loan_mutex, NULL);
+    bus->loans_free_head = -1;
     pthread_mutex_init(&bus->zc_mutex, NULL);
     pthread_cond_init(&bus->zc_cv, NULL);
     pthread_mutex_init(&bus->svc_mutex, NULL);
@@ -1561,6 +1579,10 @@ static int publish_typed_impl(MessageBus* bus, const char* topic,
     const char* resolved_topic = already_resolved
         ? topic : bus_resolve_remap(bus, topic, remapped_topic);
     int ti = bus_topic_entry(bus, resolved_topic);
+    if (ti < 0) {   /* topic 表满：拒绝入队，不无 QoS 照常发布 */
+        bus_api_leave(bus);
+        return ERR_OVERFLOW;
+    }
 
     /* 先备消息再过 QoS 门：门内 CAS 预留 pending 名额并驱逐，alloc/
      * arena 失败不占用名额、不白驱逐旧消息。 */
@@ -1642,6 +1664,10 @@ int message_bus_publish_loaned(MessageBus* bus, const char* topic,
     const char* resolved_topic =
         bus_resolve_remap(bus, topic, remapped_topic);
     int ti = bus_topic_entry(bus, resolved_topic);
+    if (ti < 0) {   /* topic 表满拒绝；所有权仍归调用方，不 release */
+        bus_api_leave(bus);
+        return ERR_OVERFLOW;
+    }
 
     Message* msg = msg_alloc(bus);
     if (!msg) {
@@ -2038,15 +2064,22 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
     if (!data && data_size > 0) return ERR_INVALID_PARAM;
     if (!bus_api_enter(bus)) return ERR_BUSY;
 
-    uint32_t msg_id = atomic_fetch_add(&bus->msg_id_counter, 1);
-    uint64_t ts     = clock_now_monotonic_wall_us();
-    atomic_fetch_add(&bus->stat_zc_published, 1);
-
     /* remap 只解析一次：zc 匹配与 copy 入队用同一路由 topic（旧实现
      * zc 按原名匹配、copy 按 remap 后名字入队，同一消息两条路由）。 */
     char remapped_topic[MSG_BUS_MAX_TOPIC_LEN];
     const char* resolved_topic =
         bus_resolve_remap(bus, topic, remapped_topic);
+
+    /* topic 表满在通知 zc 回调之前拒绝：copy 路径注定 ERR_OVERFLOW
+     * 时先投 zc 再报错是部分投递冒充整单失败。 */
+    if (bus_topic_entry(bus, resolved_topic) < 0) {
+        bus_api_leave(bus);
+        return ERR_OVERFLOW;
+    }
+
+    uint32_t msg_id = atomic_fetch_add(&bus->msg_id_counter, 1);
+    uint64_t ts     = clock_now_monotonic_wall_us();
+    atomic_fetch_add(&bus->stat_zc_published, 1);
 
     typedef struct { ZeroCopyCallback cb; void* ud; ZcSubEntry* src; } ZcSnap;
     ZcSnap snap[MSG_BUS_MAX_SUBSCRIBERS];
@@ -2063,7 +2096,10 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
     pthread_mutex_unlock(&bus->zc_mutex);
 
     for (int i = 0; i < snap_count; i++) {
-        if (!bus_cb_push(bus, BUS_CB_ZC, snap[i].src)) continue;
+        if (!bus_cb_push(bus, BUS_CB_ZC, snap[i].src)) {
+            atomic_fetch_add(&bus->stat_dropped, 1);  /* OOM 跳过显形 */
+            continue;
+        }
         snap[i].cb(resolved_topic, sender ? sender : "", msg_id, ts,
                    data, data_size, snap[i].ud);
         bus_cb_pop(bus, BUS_CB_ZC, snap[i].src);
@@ -2142,6 +2178,9 @@ int message_bus_set_topic_qos(MessageBus* bus, const char* topic,
                          ((uint64_t)qf << 32) |
                          (qos->depth > 0 ? qos->depth
                                          : MSG_BUS_QUEUE_SIZE));
+            atomic_store(&bus->topic_entries[i].qos_timing_packed,
+                         ((uint64_t)qos->deadline_ms << 32) |
+                         qos->lifespan_ms);
             if (qos->lifespan_ms > 0)
                 atomic_store(&bus->has_lifespan_topics, true);
             pthread_mutex_unlock(&bus->topic_mutex);
@@ -2159,6 +2198,9 @@ int message_bus_set_topic_qos(MessageBus* bus, const char* topic,
         atomic_store(&bus->topic_entries[idx].qos_packed,
                      ((uint64_t)qf << 32) |
                      (qos->depth > 0 ? qos->depth : MSG_BUS_QUEUE_SIZE));
+        atomic_store(&bus->topic_entries[idx].qos_timing_packed,
+                     ((uint64_t)qos->deadline_ms << 32) |
+                     qos->lifespan_ms);
         if (qos->lifespan_ms > 0)
             atomic_store(&bus->has_lifespan_topics, true);
         atomic_store_explicit(&bus->topic_count, tc + 1, memory_order_release);
@@ -2429,12 +2471,14 @@ int message_bus_loan_begin(MessageBus* bus, uint32_t size,
         size > MSG_ARENA_MAX_PAYLOAD_SIZE)
         return ERR_INVALID_PARAM;
     if (!bus_api_enter(bus)) return ERR_BUSY;
-    int ret = 0;
+    /* 先在锁内从空闲链表预留槽位（state=3），arena alloc 移出
+     * loan_mutex：旧实现持锁线性扫至多 4096 槽+锁内 alloc，多
+     * 生产者并发 loan 全 bus 串行。预留失败（表满）显式报错。 */
     pthread_mutex_lock(&bus->loan_mutex);
-    int slot = -1;
-    for (int i = 0; i < bus->loans_cap; i++)
-        if (bus->loans[i].state == 0) { slot = i; break; }
-    if (slot < 0 && bus->loans_cap < BUS_MAX_OUTSTANDING_LOANS) {
+    int slot = bus->loans_free_head;
+    if (slot >= 0) {
+        bus->loans_free_head = bus->loans[slot].next_free;
+    } else if (bus->loans_cap < BUS_MAX_OUTSTANDING_LOANS) {
         int ncap = bus->loans_cap ? bus->loans_cap * 2 : 64;
         if (ncap > BUS_MAX_OUTSTANDING_LOANS)
             ncap = BUS_MAX_OUTSTANDING_LOANS;
@@ -2442,44 +2486,61 @@ int message_bus_loan_begin(MessageBus* bus, uint32_t size,
                            (size_t)ncap * sizeof(*bus->loans));
         if (nl) {
             bus->loans = nl;
-            for (int i = bus->loans_cap; i < ncap; i++)
+            for (int i = ncap - 1; i > bus->loans_cap; i--) {
                 bus->loans[i].state = 0;
+                bus->loans[i].next_free = bus->loans_free_head;
+                bus->loans_free_head = i;
+            }
             slot = bus->loans_cap;
             bus->loans_cap = ncap;
         }
     }
+    if (slot >= 0) bus->loans[slot].state = 3;
+    pthread_mutex_unlock(&bus->loan_mutex);
     if (slot < 0) {
         LOG_ERROR("message_bus",
                   "loan registry full (%d outstanding): loan_begin "
-                  "rejected", bus->loans_cap);
-        ret = ERR_OVERFLOW;
-    } else if (!bus->arena ||
-               shm_arena_alloc(bus->arena, size, 8u, out_ref,
-                               out_ptr) != 0) {
-        ret = ERR_OVERFLOW;
-    } else {
-        bus->loans[slot].ref = *out_ref;
-        bus->loans[slot].state = 1;
+                  "rejected (commit or abort outstanding loans)",
+                  bus->loans_cap);
+        bus_api_leave(bus);
+        return ERR_OVERFLOW;
     }
+    if (!bus->arena ||
+        shm_arena_alloc(bus->arena, size, 8u, out_ref, out_ptr) != 0) {
+        pthread_mutex_lock(&bus->loan_mutex);
+        bus->loans[slot].state = 0;
+        bus->loans[slot].next_free = bus->loans_free_head;
+        bus->loans_free_head = slot;
+        pthread_mutex_unlock(&bus->loan_mutex);
+        bus_api_leave(bus);
+        return ERR_OVERFLOW;
+    }
+    pthread_mutex_lock(&bus->loan_mutex);
+    bus->loans[slot].ref = *out_ref;
+    bus->loans[slot].state = 1;
     pthread_mutex_unlock(&bus->loan_mutex);
     bus_api_leave(bus);
-    return ret;
+    return 0;
+}
+
+static bool bus_loan_ref_matches(const ShmPayloadRef* r,
+                                 const ShmPayloadRef* ref) {
+    return r->arena_id == ref->arena_id &&
+           r->generation == ref->generation &&
+           r->offset == ref->offset && r->size == ref->size &&
+           r->flags == ref->flags && r->seq_end == ref->seq_end;
 }
 
 /* claim 一条已登记 loan：ref 须与登记逐字段一致。成功 claim 后
  * state=2 防并发重复 commit 同一 loan；commit 失败由
- * loan_release_claim 退回待 commit 可重试，成功由 loan_consume
- * 销账。返回槽位号，-1=未登记/不一致/已在 commit 中。 */
+ * bus_loan_settle 退回待 commit 可重试（终态失败直接销账），
+ * 成功销账。返回槽位号，-1=未登记/不一致/已在 commit 中。 */
 static int bus_loan_claim(MessageBus* bus, const ShmPayloadRef* ref) {
     int slot = -1;
     pthread_mutex_lock(&bus->loan_mutex);
     for (int i = 0; i < bus->loans_cap; i++) {
         if (bus->loans[i].state != 1) continue;
-        const ShmPayloadRef* r = &bus->loans[i].ref;
-        if (r->arena_id == ref->arena_id &&
-            r->generation == ref->generation &&
-            r->offset == ref->offset && r->size == ref->size &&
-            r->flags == ref->flags && r->seq_end == ref->seq_end) {
+        if (bus_loan_ref_matches(&bus->loans[i].ref, ref)) {
             bus->loans[i].state = 2;
             slot = i;
             break;
@@ -2488,12 +2549,48 @@ static int bus_loan_claim(MessageBus* bus, const ShmPayloadRef* ref) {
     pthread_mutex_unlock(&bus->loan_mutex);
     return slot;
 }
+/* consumed=true 销账回空闲链表；false 退回待 commit 可重试。 */
 static void bus_loan_settle(MessageBus* bus, int slot, bool consumed) {
     if (slot < 0) return;
     pthread_mutex_lock(&bus->loan_mutex);
-    if (slot < bus->loans_cap && bus->loans[slot].state == 2)
-        bus->loans[slot].state = consumed ? 0 : 1;
+    if (slot < bus->loans_cap && bus->loans[slot].state == 2) {
+        if (consumed) {
+            bus->loans[slot].state = 0;
+            bus->loans[slot].next_free = bus->loans_free_head;
+            bus->loans_free_head = slot;
+        } else {
+            bus->loans[slot].state = 1;
+        }
+    }
     pthread_mutex_unlock(&bus->loan_mutex);
+}
+
+int message_bus_loan_abort(MessageBus* bus, const ShmPayloadRef* ref) {
+    if (!bus || !ref) return ERR_INVALID_PARAM;
+    if (!bus_api_enter(bus)) return ERR_BUSY;
+    /* 放弃也是合法终态：登记了就必须有销账出口。旧实现只有 commit
+     * 成功销账，transport abort/fault 丢弃/commit 失败放弃三条真实
+     * 路径全不销账，累计 4096 次后 loan 通道永久 ERR_OVERFLOW
+     * （两席亲跑实锤），除 destroy 外无恢复。 */
+    int ret = ERR_NOT_FOUND;
+    pthread_mutex_lock(&bus->loan_mutex);
+    for (int i = 0; i < bus->loans_cap; i++) {
+        if (bus->loans[i].state != 1 && bus->loans[i].state != 2)
+            continue;
+        if (!bus_loan_ref_matches(&bus->loans[i].ref, ref)) continue;
+        if (bus->loans[i].state == 2) {
+            ret = ERR_BUSY;   /* commit 进行中，不与 claim 抢账 */
+        } else {
+            bus->loans[i].state = 0;
+            bus->loans[i].next_free = bus->loans_free_head;
+            bus->loans_free_head = i;
+            ret = 0;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&bus->loan_mutex);
+    bus_api_leave(bus);
+    return ret;
 }
 
 int message_bus_loan_commit(MessageBus* bus, const char* topic,
@@ -2535,9 +2632,14 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
      * （两席亲跑实锤）。_shm_ptr 一律用 resolve 结果，不信任调用方。 */
     const void* resolved_ptr =
         bus->arena ? shm_arena_resolve(bus->arena, ref) : NULL;
-    if (!resolved_ptr || resolved_ptr != ptr ||
-        !shm_arena_is_valid(bus->arena, ref)) {
-        bus_loan_settle(bus, loan_slot, false);
+    if (!resolved_ptr || resolved_ptr != ptr) {
+        /* 分清终态与可重试：arena 已环绕过期（is_valid 恒假）时
+         * 重试永远不可能成功，退回待 commit 只会永久占槽——直接
+         * 销账。ref 仍有效只是 ptr 不一致（伪造 ptr）则退回，
+         * 真 ptr 重试仍可成功。 */
+        bool terminal = !bus->arena ||
+                        !shm_arena_is_valid(bus->arena, ref);
+        bus_loan_settle(bus, loan_slot, terminal);
         bus_api_leave(bus);
         return ERR_INVALID_PARAM;
     }
@@ -2548,6 +2650,11 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
     /* 与 publish 同口径建 topic 条目、过 QoS 门、pending 记账：旧实现
      * topic_idx=-1 绕过全部 QoS/统计/lifespan，depth 形同虚设。 */
     int ti = bus_topic_entry(bus, resolved_topic);
+    if (ti < 0) {   /* topic 表满拒绝；loan 退回可改投已有 topic/abort */
+        bus_loan_settle(bus, loan_slot, false);
+        bus_api_leave(bus);
+        return ERR_OVERFLOW;
+    }
     Message* msg = msg_alloc(bus);
     if (!msg) {
         bus_loan_settle(bus, loan_slot, false);

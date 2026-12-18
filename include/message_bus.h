@@ -195,8 +195,10 @@ void message_bus_destroy(MessageBus* bus);
  * @param data   数据指针（size>0 时不得为 NULL）
  * @param size   数据字节数（<= MSG_ARENA_MAX_PAYLOAD_SIZE；超过内联容量
  *               走 ShmArena，arena 不可用时 ERR_OVERFLOW）
- * @return 0 已入队；ERR_OVERFLOW 队列满或 QoS 丢弃（DROP_LATEST/
- *         BLOCK 超时）——丢弃如实报错，绝不冒充发布成功；
+ * @return 0 已入队；ERR_OVERFLOW 队列满、QoS 丢弃（DROP_LATEST/
+ *         BLOCK 超时）或 topic 条目表满（128 个不同 topic 后新 topic
+ *         拒绝入队，不再无 QoS/统计照常发布）——丢弃如实报错，
+ *         绝不冒充发布成功；
  *         ERR_INVALID_PARAM 参数非法；ERR_BUSY 总线正在销毁
  */
 int message_bus_publish(MessageBus* bus, const char* topic, const char* sender,
@@ -229,7 +231,9 @@ ShmArena* message_bus_arena(MessageBus* bus);
 
 /** Loan a writable buffer from the bus's ShmArena (for >4KB zero-copy publish).
  * 发出的 ref 在 bus 内登记；待 commit 的 loan 上限 4096，满时
- * ERR_OVERFLOW。loan 须 commit 一次（成功即销账，失败可重试）。 */
+ * ERR_OVERFLOW。loan 必须有终态：commit 成功销账，或放弃时调
+ * message_bus_loan_abort() 销账——只丢弃 ref 不销账会永久占用
+ * 注册表槽位，累计 4096 次后 loan_begin 永久 ERR_OVERFLOW。 */
 int message_bus_loan_begin(MessageBus* bus, uint32_t size,
                            ShmPayloadRef* out_ref, void** out_ptr);
 
@@ -242,6 +246,15 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
                             const char* sender, const char* type_name,
                             const ShmPayloadRef* ref, const void* ptr,
                             uint32_t actual_size);
+
+/** 放弃一条未 commit 的 loan 并销账，槽位立即复用。
+ * ref 须与 loan_begin 登记逐字段一致。commit 失败后决定不再重试、
+ * 填充失败、故障注入丢弃等放弃路径都必须调本函数。
+ * @return 0 已销账；ERR_NOT_FOUND 未登记/已销账；ERR_BUSY 该 loan
+ *         正在 commit 中（等 commit 返回后再决定）或总线正在销毁
+ *         （destroy 排空后槽位随 bus 一并释放）；ERR_INVALID_PARAM
+ *         参数非法 */
+int message_bus_loan_abort(MessageBus* bus, const ShmPayloadRef* ref);
 
 /**
  * 订阅主题
