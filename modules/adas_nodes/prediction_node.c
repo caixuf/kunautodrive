@@ -99,9 +99,49 @@ static struct {
 } g;
 
 /* ── Callbacks ────────────────────────────────────────────────── */
+/* 条目内容有效：x/y/vx/vy 必填数值且有限（缺字段默认 0 会在自车位置
+ * 造一个静止假目标）。 */
+static int pred_object_fields_valid(cJSON* obj) {
+    static const char* keys[4] = {"x", "y", "vx", "vy"};
+    if (!cJSON_IsObject(obj)) return 0;
+    for (int i = 0; i < 4; i++) {
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(obj, keys[i]);
+        if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble)) return 0;
+    }
+    return 1;
+}
+
 static void on_tracked_objects(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg || msg->data_size == 0) return;
+
+    /* 内容有效性新鲜度（⑫ R2）：任意非空消息不再 latch+刷龄期。
+     * 须是含 objects 数组的 JSON；objects 非空但无一有效条目（且非
+     * 上游 degraded 诚实帧）= 坏帧，不刷活。空 objects = 确证无目标，
+     * 照常刷新。 */
+    cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
+    cJSON* j_objects = root
+        ? cJSON_GetObjectItemCaseSensitive(root, "objects") : NULL;
+    if (!cJSON_IsArray(j_objects)) {
+        g.invalid_input_count++;
+        if (root) cJSON_Delete(root);
+        return;
+    }
+    const int n_obj = cJSON_GetArraySize(j_objects);
+    if (n_obj > 0) {
+        cJSON* j_deg = cJSON_GetObjectItemCaseSensitive(root, "degraded");
+        const int upstream_degraded = cJSON_IsBool(j_deg) && cJSON_IsTrue(j_deg);
+        int n_valid = 0;
+        for (int i = 0; i < n_obj; i++)
+            if (pred_object_fields_valid(cJSON_GetArrayItem(j_objects, i)))
+                n_valid++;
+        if (n_valid == 0 && !upstream_degraded) {
+            g.invalid_input_count++;
+            cJSON_Delete(root);
+            return;
+        }
+    }
+    cJSON_Delete(root);
 
     char* copy = strdup((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!copy) return;
@@ -119,24 +159,25 @@ static void on_localization(const Message* msg, void* user_data) {
     if (!msg || msg->data_size == 0) return;
 
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
+    if (!root) { g.invalid_input_count++; return; }
 
-    cJSON* j;
-    double x = 0, y = 0, v = 0, heading = 0;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))
-        x = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "y")) && cJSON_IsNumber(j))
-        y = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "v")) && cJSON_IsNumber(j))
-        v = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "heading")) && cJSON_IsNumber(j))
-        heading = j->valuedouble;
-    cJSON_Delete(root);
-
-    if (!isfinite(x) || !isfinite(y) || !isfinite(v) || !isfinite(heading)) {
+    /* x/y/v/heading 必填且有限才刷新 ego 龄期：旧实现缺字段默认 0，
+     * {} 即可把 ego 刷成 (0,0) 且新鲜（⑫ R2）。 */
+    cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+    cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+    cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "v");
+    cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "heading");
+    if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy) ||
+        !cJSON_IsNumber(jv) || !cJSON_IsNumber(jh) ||
+        !isfinite(jx->valuedouble) || !isfinite(jy->valuedouble) ||
+        !isfinite(jv->valuedouble) || !isfinite(jh->valuedouble)) {
         g.invalid_input_count++;
+        cJSON_Delete(root);
         return;
     }
+    const double x = jx->valuedouble, y = jy->valuedouble;
+    const double v = jv->valuedouble, heading = jh->valuedouble;
+    cJSON_Delete(root);
     pthread_mutex_lock(&g.mutex);
     g.last_ego_wall_us = clock_now_monotonic_wall_us();
     g.ego_x       = x;
@@ -448,6 +489,7 @@ static int prediction_execute(TaskBase* task) {
         const int n_objects = upstream_degraded ? 0 : cJSON_GetArraySize(j_objects);
         KeyObject key_objs[128];
         int n_key = 0;
+        int partial_invalid = 0;
 
         const double ch = cos(ego_h_snap);
         const double sh = sin(ego_h_snap);
@@ -475,17 +517,17 @@ static int prediction_execute(TaskBase* task) {
             j = cJSON_GetObjectItemCaseSensitive(obj, "id");
             ko.object_id = (j && cJSON_IsNumber(j)) ? (int)j->valuedouble : (i + 1);
 
-            j = cJSON_GetObjectItemCaseSensitive(obj, "x");
-            ko.bx = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.0;
-
-            j = cJSON_GetObjectItemCaseSensitive(obj, "y");
-            ko.by = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.0;
-
-            j = cJSON_GetObjectItemCaseSensitive(obj, "vx");
-            ko.bvx = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.0;
-
-            j = cJSON_GetObjectItemCaseSensitive(obj, "vy");
-            ko.bvy = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.0;
+            /* x/y/vx/vy 必填有限，缺字段不再默认 0 造假目标；
+             * 部分条目坏 → 本帧 degraded（⑫ R2） */
+            if (!pred_object_fields_valid(obj)) {
+                g.invalid_input_count++;
+                partial_invalid = 1;
+                continue;
+            }
+            ko.bx  = cJSON_GetObjectItemCaseSensitive(obj, "x")->valuedouble;
+            ko.by  = cJSON_GetObjectItemCaseSensitive(obj, "y")->valuedouble;
+            ko.bvx = cJSON_GetObjectItemCaseSensitive(obj, "vx")->valuedouble;
+            ko.bvy = cJSON_GetObjectItemCaseSensitive(obj, "vy")->valuedouble;
 
             j = cJSON_GetObjectItemCaseSensitive(obj, "track_age");
             ko.track_age = (j && cJSON_IsNumber(j)) ? j->valuedouble : 1.0;
@@ -536,7 +578,8 @@ static int prediction_execute(TaskBase* task) {
 
         cJSON_AddNumberToObject(out_root, "frame_id",     (double)g.frame_id);
         cJSON_AddNumberToObject(out_root, "timestamp_us", (double)clock_now_us());
-        cJSON_AddBoolToObject(out_root, "degraded", upstream_degraded);
+        cJSON_AddBoolToObject(out_root, "degraded",
+            upstream_degraded || partial_invalid);
         cJSON_AddNumberToObject(out_root, "input_age_ms", input_age_ms);
         cJSON_AddNumberToObject(out_root, "ego_age_ms", ego_age_ms);
         cJSON_AddNumberToObject(out_root, "invalid_input_count",

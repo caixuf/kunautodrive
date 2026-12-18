@@ -159,10 +159,14 @@ def assess_integrity(gps_age_ms, lidar_age_ms, speed_check, heading_check,
         if heading_check is not None and not heading_check["ok"]:
             reasons.append(REASON_HEADING_MISMATCH)
 
+    # 负 cov/负占比 = 滤波器/记账已坏，不是"很健康"（与 C 侧同口径；
+    # gated_ratio 输入为调用方滑动窗占比，窗记账在 C 侧 loc_gated_window_ratio）
     if gated_ratio is not None and (not math.isfinite(gated_ratio)
+                                    or gated_ratio < 0.0
                                     or gated_ratio > p["gated_ratio_max"]):
         reasons.append(REASON_FILTER_GATED)
     if cov_trace is not None and (not math.isfinite(cov_trace)
+                                  or cov_trace < 0.0
                                   or cov_trace > p["cov_trace_max"]):
         reasons.append(REASON_COVARIANCE_GROWN)
 
@@ -278,6 +282,10 @@ def run_all():
                                    float("nan"), float("nan"))
     if ok:
         failures.append("NaN gated/cov must be critical, not healthy")
+    ok, reasons = assess_integrity(20.0, 20.0, {"ok": True}, {"ok": True},
+                                   -0.1, -5.0)
+    if ok:
+        failures.append("negative gated/cov must be critical, not healthy")
 
     ok, reasons = scenario_all_sources_lost()
     if ok or REASON_ALL_SOURCES_LOST not in reasons:

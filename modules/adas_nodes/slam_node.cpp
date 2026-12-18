@@ -651,7 +651,9 @@ static void slam_cleanup(void) {
 
 static int slam_health(void) {
     if (!g.enabled) return 0;
-    if (g.dry_run) return 0;
+    /* dry_run 是合成轨迹（converged=false 已如实），健康不许报 0
+     * 冒充真实定位可用（⑫ R2 一般项）。 */
+    if (g.dry_run) return -1;
     const uint64_t now = clock_now_monotonic_wall_us();
     if (g.init_wall_us && now - g.init_wall_us < 5000000ULL &&
         g.imu_samples_received == 0 && g.lidar_frames_received == 0) return 0;

@@ -82,6 +82,9 @@ static struct {
     uint64_t last_ego_wall_us;   /* vehicle/state 到达墙钟 */
     uint64_t init_wall_us;
     uint32_t invalid_input_count;
+    /* 最近一帧 obstacles 有条目被丢弃（部分无效/超容量截断/全无效）：
+     * 输出 degraded 直到下一帧干净帧，不冒充确证无障碍。 */
+    volatile int obs_partial_invalid;
 
     pthread_mutex_t mutex;
 
@@ -99,19 +102,27 @@ static void on_ego_state(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
-    cJSON* j;
-    double nx = g.ego_x, ny = g.ego_y, nz = g.ego_z, nh = g.ego_heading, nv = g.ego_v;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))   nx = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "y")) && cJSON_IsNumber(j))   ny = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "z")) && cJSON_IsNumber(j))   nz = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "hdg")) && cJSON_IsNumber(j)) nh = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "spd")) && cJSON_IsNumber(j)) nv = j->valuedouble;
-    if (!isfinite(nx) || !isfinite(ny) || !isfinite(nh)) {
+    if (!root) { g.invalid_input_count++; return; }
+    /* 内容有效性新鲜度（⑫ R2）：x/y/hdg/spd 必填且有限才刷新 ego 龄期。
+     * 旧实现缺字段沿用旧值照样刷新——{} 10Hz 即可让陈旧 ego 永生。
+     * z 可选（存量生产者都发），出现则必须有限。 */
+    cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+    cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+    cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "hdg");
+    cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "spd");
+    cJSON* jz = cJSON_GetObjectItemCaseSensitive(root, "z");
+    if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy) ||
+        !cJSON_IsNumber(jh) || !cJSON_IsNumber(jv) ||
+        !isfinite(jx->valuedouble) || !isfinite(jy->valuedouble) ||
+        !isfinite(jh->valuedouble) || !isfinite(jv->valuedouble) ||
+        (jz && (!cJSON_IsNumber(jz) || !isfinite(jz->valuedouble)))) {
         g.invalid_input_count++;
         cJSON_Delete(root);
         return;
     }
+    const double nx = jx->valuedouble, ny = jy->valuedouble;
+    const double nz = jz ? jz->valuedouble : g.ego_z;
+    const double nh = jh->valuedouble, nv = jv->valuedouble;
     g.ego_x = nx; g.ego_y = ny; g.ego_z = nz; g.ego_heading = nh; g.ego_v = nv;
     g.last_ego_wall_us = clock_now_monotonic_wall_us();
     if (!g.has_ego) {
@@ -133,6 +144,8 @@ static void on_obstacles(const Message* msg, void* user_data) {
     int deser_rc = ObstacleList_deserialize(&obs_list, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size);
     if (deser_rc != 0) {
         LOG_WARN("tracker", "ObstacleList deserialize failed rc=%d size=%u", deser_rc, msg->data_size);
+        g.invalid_input_count++;
+        g.obs_partial_invalid = 1;
         return;
     }
 
@@ -161,6 +174,14 @@ static void on_obstacles(const Message* msg, void* user_data) {
         g.obs_cls[k]       = (int)o->type;
         g.obs_confidence[k]= (double)o->confidence;
         g.obs_lane_id[k]   = (int)o->lane_id;
+    }
+    /* 全坏帧（count>0 但 kept==0）不是确证无障碍：不刷新输入龄期、
+     * 不置 has_new_data，龄期自然超限走 input_stale 空 associate；
+     * 部分坏帧刷新但 degraded 标记到下一干净帧（⑫ R2）。 */
+    g.obs_partial_invalid = (kept < (int)obs_list.count);
+    if ((int)obs_list.count > 0 && kept == 0) {
+        pthread_mutex_unlock(&g.mutex);
+        return;
     }
     g.obs_count = kept;
     g.last_obs_wall_us = clock_now_monotonic_wall_us();
@@ -233,6 +254,7 @@ static int tracker_execute(TaskBase* task) {
         pthread_mutex_lock(&g.mutex);
         const int   has_data = g.has_new_data;
         const int   n_dets   = g.obs_count;
+        const int   obs_partial_invalid = g.obs_partial_invalid;
         /* Snapshot ego pose at the same moment as detections */
         const double ego_x_snap  = g.ego_x;
         const double ego_y_snap  = g.ego_y;
@@ -328,7 +350,8 @@ static int tracker_execute(TaskBase* task) {
 
         cJSON_AddNumberToObject(root, "frame_id",     (double)g.frame_id);
         cJSON_AddNumberToObject(root, "timestamp_us", (double)clock_now_us());
-        cJSON_AddBoolToObject(root, "degraded", input_stale || ego_stale);
+        cJSON_AddBoolToObject(root, "degraded",
+            input_stale || ego_stale || obs_partial_invalid);
         cJSON_AddNumberToObject(root, "input_age_ms", input_age_ms);
         cJSON_AddNumberToObject(root, "ego_age_ms", ego_age_ms);
         cJSON_AddNumberToObject(root, "invalid_input_count",

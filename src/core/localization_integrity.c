@@ -111,14 +111,20 @@ void localization_assess(LocalizationIntegrity* out) {
         }
     }
 
-    /* NaN 比较恒假会把坏滤波器判成健康，必须显式查有限性 */
+    /* NaN 比较恒假会把坏滤波器判成健康，必须显式查有限性。
+     * 负 cov / 负 gated_ratio 同理：协方差为负 = 滤波器已坏（数值发散/
+     * 内存踩踏），不是「协方差很小」；占比为负是记账已坏。两者都
+     * critical，不许以「小于上限」放行（⑫ R2 可靠性席 G1 亲跑实锤
+     * cov_trace=-5 曾判 trustworthy）。 */
     if (out->has_gated_ratio &&
-        (!isfinite(out->gated_ratio) || out->gated_ratio > LOC_GATED_RATIO_MAX)) {
+        (!isfinite(out->gated_ratio) || out->gated_ratio < 0.0 ||
+         out->gated_ratio > LOC_GATED_RATIO_MAX)) {
         LOC_ADD_REASON(LOC_REASON_FILTER_GATED);
         out->critical = true;
     }
     if (out->has_cov_trace &&
-        (!isfinite(out->cov_trace) || out->cov_trace > LOC_COV_TRACE_MAX)) {
+        (!isfinite(out->cov_trace) || out->cov_trace < 0.0 ||
+         out->cov_trace > LOC_COV_TRACE_MAX)) {
         LOC_ADD_REASON(LOC_REASON_COVARIANCE_GROWN);
         out->critical = true;
     }
@@ -132,6 +138,69 @@ void localization_assess(LocalizationIntegrity* out) {
         out->reasons[0] = LOC_REASON_OK;
         out->reason_count = 1;
     }
+}
+
+bool loc_gated_window_ratio(LocGatedWindow* w, uint64_t now_us,
+                            uint64_t update_count, uint64_t gated_count,
+                            double* out_ratio) {
+    if (!w || !out_ratio) return false;
+    const uint64_t total_now = update_count + gated_count;
+
+    if (!w->init) {
+        memset(w, 0, sizeof(*w));
+        w->init = true;
+        w->bucket_start_us = now_us;
+        w->last_total = total_now;
+        w->last_gated = gated_count;
+        return false;  /* 只建基线，窗内尚无观测 */
+    }
+
+    /* 计数回退（EKF 重建/换实例）：旧窗作废，重新建基线 */
+    if (total_now < w->last_total || gated_count < w->last_gated) {
+        memset(w->total, 0, sizeof(w->total));
+        memset(w->gated, 0, sizeof(w->gated));
+        w->idx = 0;
+        w->bucket_start_us = now_us;
+        w->last_total = total_now;
+        w->last_gated = gated_count;
+        return false;
+    }
+
+    /* 推进桶：过期桶清零。now 回退（单调钟不应发生）则不推进。 */
+    if (now_us > w->bucket_start_us) {
+        const uint64_t adv = (now_us - w->bucket_start_us) /
+                             LOC_GATED_WINDOW_BUCKET_US;
+        if (adv >= LOC_GATED_WINDOW_BUCKETS) {
+            memset(w->total, 0, sizeof(w->total));
+            memset(w->gated, 0, sizeof(w->gated));
+            w->idx = 0;
+            w->bucket_start_us = now_us;
+        } else if (adv > 0) {
+            for (uint64_t i = 0; i < adv; i++) {
+                w->idx = (w->idx + 1) % LOC_GATED_WINDOW_BUCKETS;
+                w->total[w->idx] = 0;
+                w->gated[w->idx] = 0;
+            }
+            w->bucket_start_us += adv * LOC_GATED_WINDOW_BUCKET_US;
+        }
+    }
+
+    uint64_t d_total = total_now - w->last_total;
+    uint64_t d_gated = gated_count - w->last_gated;
+    if (d_gated > d_total) d_gated = d_total;  /* 记账不一致时钳制 */
+    w->total[w->idx] += d_total;
+    w->gated[w->idx] += d_gated;
+    w->last_total = total_now;
+    w->last_gated = gated_count;
+
+    uint64_t sum_total = 0, sum_gated = 0;
+    for (int i = 0; i < LOC_GATED_WINDOW_BUCKETS; i++) {
+        sum_total += w->total[i];
+        sum_gated += w->gated[i];
+    }
+    if (sum_total < LOC_GATED_WINDOW_MIN_OBS) return false;
+    *out_ratio = (double)sum_gated / (double)sum_total;
+    return true;
 }
 
 bool localization_should_escalate(double disagree_s) {

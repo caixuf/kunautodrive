@@ -203,6 +203,58 @@ static void test_escalation_debounce(void) {
           "long disagreement must escalate");
 }
 
+static void test_negative_filter_health_is_critical(void) {
+    /* 负 cov = 滤波器已坏，不是协方差小（R2 可靠性席探针实锤） */
+    LocalizationIntegrity li = fresh();
+    li.has_cov_trace = true; li.cov_trace = -5.0;
+    localization_assess(&li);
+    CHECK(li.critical, "negative cov trace must be critical");
+    CHECK(has_reason(&li, LOC_REASON_COVARIANCE_GROWN),
+          "negative cov reports covariance_grown");
+    li = fresh();
+    li.has_gated_ratio = true; li.gated_ratio = -0.1;
+    localization_assess(&li);
+    CHECK(li.critical, "negative gated ratio must be critical");
+    CHECK(has_reason(&li, LOC_REASON_FILTER_GATED),
+          "negative gated reports filter_gated");
+    /* cov=0 合法（完美确信不现实但不是坏账），不误伤 */
+    li = fresh();
+    li.has_cov_trace = true; li.cov_trace = 0.0;
+    li.has_gated_ratio = true; li.gated_ratio = 0.0;
+    localization_assess(&li);
+    CHECK(!li.critical, "zero cov/gated must not be critical");
+}
+
+static void test_gated_window_not_diluted_by_history(void) {
+    LocGatedWindow w;
+    memset(&w, 0, sizeof(w));
+    double ratio = -1.0;
+    const uint64_t t0 = 100000000ULL;
+    /* 历史 10000 次正常更新建基线 */
+    CHECK(!loc_gated_window_ratio(&w, t0, 10000, 0, &ratio),
+          "first call only baselines");
+    /* 近期 30 次全 gated：全生命周期占比 30/10030≈0.3% 会被稀释，
+     * 滑动窗必须报 1.0 */
+    CHECK(loc_gated_window_ratio(&w, t0 + 100000, 10000, 30, &ratio),
+          "window with >=MIN_OBS must judge");
+    CHECK(ratio > 0.99, "recent all-gated must not be diluted by history");
+    /* 窗过期后旧 gated 不再算：同计数 11s 后无法判定（窗内无观测） */
+    CHECK(!loc_gated_window_ratio(&w, t0 + 11000000ULL, 10000, 30, &ratio),
+          "expired window must abstain, not keep old ratio");
+    /* 窗内观测不足 MIN：无法判定 != 通过 */
+    memset(&w, 0, sizeof(w));
+    loc_gated_window_ratio(&w, t0, 0, 0, &ratio);
+    CHECK(!loc_gated_window_ratio(&w, t0 + 100000, 0, 10, &ratio),
+          "below MIN_OBS must abstain");
+    /* 正常混合：100 次更新 10 次 gated → 0.1 */
+    CHECK(loc_gated_window_ratio(&w, t0 + 200000, 100, 10, &ratio),
+          "mixed window must judge");
+    CHECK(fabs(ratio - 10.0 / 110.0) < 1e-9, "window ratio arithmetic");
+    /* 计数回退（EKF 重建）：作废重建基线 */
+    CHECK(!loc_gated_window_ratio(&w, t0 + 300000, 0, 0, &ratio),
+          "count regression must reset window");
+}
+
 int main(void) {
     test_healthy();
     test_single_source_loss_is_redundancy_not_failure();
@@ -217,6 +269,8 @@ int main(void) {
     test_covariance_growth_is_critical();
     test_abstain_is_not_pass();
     test_escalation_debounce();
+    test_negative_filter_health_is_critical();
+    test_gated_window_not_diluted_by_history();
     if (g_fail == 0) printf("localization_integrity: all checks passed\n");
     return g_fail;
 }

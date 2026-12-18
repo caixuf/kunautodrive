@@ -37,6 +37,18 @@ extern "C" {
 #define LOC_MIN_SPEED_FOR_CHECK_MPS    3.0
 #define LOC_GATED_RATIO_MAX            0.50
 #define LOC_COV_TRACE_MAX            100.0
+/* SLAM pose 可作位置源的 cov_xx+cov_yy 上限。与 LOC_COV_TRACE_MAX 数值
+ * 相同但量不同（pose 二维协方差和 vs EKF 五维 trace），分开命名防漂移：
+ * 改一个不许顺手改另一个，调用方不许再写魔法数 100.0。 */
+#define LOC_POSE_COV_TRACE_MAX       100.0
+/* gated_ratio 滑动窗：只看最近 LOC_GATED_WINDOW_US 内的观测。
+ * 全生命周期累计会被历史正常观测稀释——跑久了近期全 gated 也算不出
+ * critical（⑫ R2 架构席 G2）。窗内观测数 < MIN 时无法判定
+ * （has_gated_ratio=false），无法判定 != 通过。 */
+#define LOC_GATED_WINDOW_US          10000000ULL  /* 10s */
+#define LOC_GATED_WINDOW_BUCKET_US   500000ULL    /* 0.5s x 20 桶 */
+#define LOC_GATED_WINDOW_BUCKETS     20
+#define LOC_GATED_WINDOW_MIN_OBS     20
 #define LOC_DISAGREE_DWELL_S           1.0
 
 /* ── 原因码（稳定字符串，与 Python 侧 REASON_* 同名）── */
@@ -57,7 +69,12 @@ typedef struct {
     double gps_age_ms;
     double lidar_age_ms;
     /* 输入：SLAM pose 是否可作位置源（调用方判定：新鲜+converged+有限+
-     * cov 达标）。默认 false（memset 安全），不填 = 无 pose 冗余。 */
+     * cov 达标，阈值 LOC_POSE_COV_TRACE_MAX）。默认 false（memset 安全），
+     * 不填 = 无 pose 冗余。
+     * 信任边界（明说）：converged/cov 是 pose 生产者自报字段，无身份绑定；
+     * 任何能写 sensor/pose 的同机进程发 converged=true+小 cov 即可顶替
+     * 位置源。本判定只保证「自报字段自洽且新鲜」，不保证生产者身份——
+     * 身份绑定归跨机/总线认证面（④），不在本模块宣称内。 */
     bool   pose_usable;
     /* 输入：本拍收到非有限/非法量测（NaN 位置等）→ critical */
     bool   input_invalid;
@@ -112,6 +129,27 @@ bool localization_check_heading(double lidar_x, double lidar_y,
  * 生命周期为静态，调用方无需释放）。
  */
 void localization_assess(LocalizationIntegrity* out);
+
+/*
+ * gated 滑动窗记账（调用方持有状态，本函数纯计算无全局状态）。
+ * 输入 EKF 累计 update_count/gated_count，本函数按增量入桶，
+ * 输出窗内 gated 占比。首次调用只建基线（增量 0）。
+ * @return true = 窗内观测数 >= LOC_GATED_WINDOW_MIN_OBS，*out_ratio 有效；
+ *         false = 无法判定（调用方应置 has_gated_ratio=false）。
+ */
+typedef struct {
+    uint64_t bucket_start_us;
+    uint64_t total[LOC_GATED_WINDOW_BUCKETS];
+    uint64_t gated[LOC_GATED_WINDOW_BUCKETS];
+    int      idx;
+    uint64_t last_total;
+    uint64_t last_gated;
+    bool     init;
+} LocGatedWindow;
+
+bool loc_gated_window_ratio(LocGatedWindow* w, uint64_t now_us,
+                            uint64_t update_count, uint64_t gated_count,
+                            double* out_ratio);
 
 /*
  * 去抖：连续不一致累计 >= LOC_DISAGREE_DWELL_S 才升级为降级。
