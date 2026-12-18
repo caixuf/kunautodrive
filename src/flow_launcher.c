@@ -56,11 +56,25 @@
 
 #define MAX_NODES 32
 #define MAX_TOPICS_PER_NODE 16
+#define MAX_DEPS_PER_NODE 8
 typedef struct {
     char name[64];
     char library[256];
     char params_json[1024];
     int  stagger_after_ms;
+    /* 启动契约（2026-12-18 ⑥ 第一刀）：
+     *   optional=false（缺省）= 必需节点，任一启动失败 launcher 非零退出
+     *     并点名，不许部分节点没起来还报 all running 退 0；
+     *   optional=true 须配置显式声明，失败只降级并在摘要中点名；
+     *   auto_start=false 显式声明才不启动（缺省 true）；
+     *   depends 决定启动顺序（拓扑排序），未知依赖/环在启动前报错。 */
+    bool optional;
+    bool auto_start;
+    char depends[MAX_DEPS_PER_NODE][64];
+    int  depends_count;
+    bool has_scheduling;   /* 宿主未实现：声明即启动前明确报错 */
+    bool has_resources;    /* 同上 */
+    int  priority;         /* 顶层 priority（deprecated）：非 0 即声明 */
     /* 输入/输出 topics（从 pipeline.json 解析）*/
     char inputs[MAX_TOPICS_PER_NODE][64];
     char outputs[MAX_TOPICS_PER_NODE][64];
@@ -69,8 +83,11 @@ typedef struct {
     /* dlopen 模式 */
     void*       lib_handle;
     NodePlugin* plugin;
+    bool        started;       /* start() 已成功 */
+    bool        failed;        /* 本轮启动/运行失败（已点名） */
     /* 多进程模式 */
     pid_t       pid;
+    bool        reaped;        /* 子进程已被 waitpid 回收，禁止再 kill */
     bool        replay_disabled;
 } NodeDesc;
 
@@ -105,10 +122,102 @@ typedef struct {
 
 /* ── 加载配置 (统一使用 config_manager) ──────────────────────── */
 
+static int find_node_index(const char* name) {
+    for (int i = 0; i < g_node_count; i++)
+        if (strcmp(g_nodes[i].name, name) == 0) return i;
+    return -1;
+}
+
+/**
+ * 启动契约校验 + depends 拓扑排序（启动任何节点之前执行）。
+ *
+ * 此前 depends/auto_start/scheduling/resources/priority 被 parse_pipeline
+ * 全部丢弃：写了不生效且无提示。现在口径钉死：
+ *   - depends：实现。按拓扑序启动（同层保持配置书写顺序）；依赖不存在、
+ *     自依赖、成环、依赖 auto_start=false 的节点 → 启动前报错点名。
+ *   - auto_start=false：实现。不启动该节点并在日志明示。
+ *   - scheduling / resources / 顶层 priority：宿主未实现（dlopen 模式
+ *     节点自管线程，宿主无从施加亲和/配额）。声明即报错点名，拒绝
+ *     启动，禁止静默吞掉让操作者以为已生效。
+ * @return 0 合格；-1 契约违反（已 LOG_ERROR 点名）
+ */
+static int validate_and_order_nodes(void) {
+    for (int i = 0; i < g_node_count; i++) {
+        NodeDesc* nd = &g_nodes[i];
+        if (nd->has_scheduling || nd->has_resources || nd->priority != 0) {
+            LOG_ERROR("launcher",
+                      "node '%s' declares %s%s%s but the host does not "
+                      "implement it — refusing to start instead of silently "
+                      "ignoring it; remove the field or implement it in the host",
+                      nd->name,
+                      nd->has_scheduling ? "scheduling " : "",
+                      nd->has_resources ? "resources " : "",
+                      nd->priority != 0 ? "priority" : "");
+            return -1;
+        }
+        for (int d = 0; d < nd->depends_count; d++) {
+            if (strcmp(nd->depends[d], nd->name) == 0) {
+                LOG_ERROR("launcher", "node '%s' depends on itself", nd->name);
+                return -1;
+            }
+            int dep = find_node_index(nd->depends[d]);
+            if (dep < 0) {
+                LOG_ERROR("launcher",
+                          "node '%s' depends on unknown node '%s'",
+                          nd->name, nd->depends[d]);
+                return -1;
+            }
+            if (nd->auto_start && !g_nodes[dep].auto_start) {
+                LOG_ERROR("launcher",
+                          "node '%s' depends on '%s' but '%s' has "
+                          "auto_start=false and will not run",
+                          nd->name, nd->depends[d], nd->depends[d]);
+                return -1;
+            }
+        }
+    }
+
+    /* Kahn 拓扑排序：每轮按配置顺序挑入度为 0 的节点，保证同层顺序
+     * 与书写顺序一致，depends 只把被依赖者提前。 */
+    int order[MAX_NODES];
+    int indeg[MAX_NODES];
+    bool placed[MAX_NODES] = {false};
+    for (int i = 0; i < g_node_count; i++) indeg[i] = g_nodes[i].depends_count;
+    int placed_count = 0;
+    while (placed_count < g_node_count) {
+        int pick = -1;
+        for (int i = 0; i < g_node_count; i++) {
+            if (!placed[i] && indeg[i] == 0) { pick = i; break; }
+        }
+        if (pick < 0) {
+            char names[512] = "";
+            for (int i = 0; i < g_node_count; i++) {
+                if (placed[i]) continue;
+                if (names[0]) strncat(names, ", ", sizeof(names) - strlen(names) - 1);
+                strncat(names, g_nodes[i].name, sizeof(names) - strlen(names) - 1);
+            }
+            LOG_ERROR("launcher", "depends cycle among node(s): %s", names);
+            return -1;
+        }
+        placed[pick] = true;
+        order[placed_count++] = pick;
+        for (int i = 0; i < g_node_count; i++) {
+            if (placed[i]) continue;
+            for (int d = 0; d < g_nodes[i].depends_count; d++)
+                if (strcmp(g_nodes[i].depends[d], g_nodes[pick].name) == 0)
+                    indeg[i]--;
+        }
+    }
+    NodeDesc sorted[MAX_NODES];
+    for (int i = 0; i < g_node_count; i++) sorted[i] = g_nodes[order[i]];
+    memcpy(g_nodes, sorted, sizeof(NodeDesc) * (size_t)g_node_count);
+    return 0;
+}
+
 static int parse_pipeline(const char* path, int* stagger_ms_out) {
     LauncherConfig* cfg = config_load(path);
     if (!cfg) {
-        LOG_WARN("launcher", "failed to load config: %s", path);
+        LOG_ERROR("launcher", "failed to load config: %s", path);
         return -1;
     }
 
@@ -116,12 +225,28 @@ static int parse_pipeline(const char* path, int* stagger_ms_out) {
 
     g_node_count = 0;
     for (int i = 0; i < cfg->process_count; i++) {
-        if (g_node_count >= MAX_NODES) {
-            LOG_WARN("launcher", "node limit reached (%d); skipping %d remaining process(es)",
-                     MAX_NODES, cfg->process_count - i);
-            break;
-        }
         ProcessConfig* pc = &cfg->processes[i];
+        if (!pc->name[0]) {
+            LOG_ERROR("launcher",
+                      "process #%d in %s has no name — refusing to start",
+                      i + 1, path);
+            config_free(cfg);
+            return -1;
+        }
+        if (g_node_count >= MAX_NODES) {
+            LOG_ERROR("launcher",
+                      "node limit (%d) exceeded by node '%s' (%d processes) — "
+                      "refusing to silently drop the rest",
+                      MAX_NODES, pc->name, cfg->process_count);
+            config_free(cfg);
+            return -1;
+        }
+        if (find_node_index(pc->name) >= 0) {
+            LOG_ERROR("launcher", "duplicate node name '%s' in %s — "
+                      "refusing to start", pc->name, path);
+            config_free(cfg);
+            return -1;
+        }
         NodeDesc* nd = &g_nodes[g_node_count];
         memset(nd, 0, sizeof(*nd));
         nd->stagger_after_ms = *stagger_ms_out;
@@ -129,30 +254,47 @@ static int parse_pipeline(const char* path, int* stagger_ms_out) {
 
         snprintf(nd->name, sizeof(nd->name), "%s", pc->name);
         snprintf(nd->library, sizeof(nd->library), "%s", pc->library_path);
+        nd->optional = pc->optional;
+        nd->auto_start = pc->auto_start;
+        nd->has_scheduling = pc->has_scheduling;
+        nd->has_resources = pc->has_resources;
+        nd->priority = pc->priority;
+        if (pc->depends_count > MAX_DEPS_PER_NODE) {
+            LOG_ERROR("launcher", "node '%s': depends count %d exceeds "
+                      "limit %d — refusing to truncate",
+                      nd->name, pc->depends_count, MAX_DEPS_PER_NODE);
+            config_free(cfg);
+            return -1;
+        }
+        for (int d = 0; d < pc->depends_count; d++)
+            snprintf(nd->depends[nd->depends_count++], 64, "%s", pc->depends[d]);
 
         /* Map publish → outputs, subscribe → inputs (from node's perspective) */
-        for (int k = 0; k < pc->subscribe_count; k++) {
-            if (nd->input_count >= MAX_TOPICS_PER_NODE) {
-                LOG_WARN("launcher", "node '%s': input topic limit (%d) reached; skipping remaining",
-                         nd->name, MAX_TOPICS_PER_NODE);
-                break;
-            }
+        if (pc->subscribe_count > MAX_TOPICS_PER_NODE ||
+            pc->publish_count > MAX_TOPICS_PER_NODE) {
+            LOG_ERROR("launcher",
+                      "node '%s': topic count exceeds limit %d "
+                      "(subscribe=%d publish=%d) — refusing to truncate",
+                      nd->name, MAX_TOPICS_PER_NODE,
+                      pc->subscribe_count, pc->publish_count);
+            config_free(cfg);
+            return -1;
+        }
+        for (int k = 0; k < pc->subscribe_count; k++)
             snprintf(nd->inputs[nd->input_count++], 64, "%s", pc->subscribe[k].topic);
-        }
-        for (int k = 0; k < pc->publish_count; k++) {
-            if (nd->output_count >= MAX_TOPICS_PER_NODE) {
-                LOG_WARN("launcher", "node '%s': output topic limit (%d) reached; skipping remaining",
-                         nd->name, MAX_TOPICS_PER_NODE);
-                break;
-            }
+        for (int k = 0; k < pc->publish_count; k++)
             snprintf(nd->outputs[nd->output_count++], 64, "%s", pc->publish[k].topic);
-        }
 
         /* Copy params */
         if (pc->params[0])
             snprintf(nd->params_json, sizeof(nd->params_json), "%s", pc->params);
 
-        if (nd->name[0]) g_node_count++;
+        g_node_count++;
+    }
+
+    if (validate_and_order_nodes() != 0) {
+        config_free(cfg);
+        return -1;
     }
 
     LOG_INFO("launcher", "config loaded: %d nodes (from %d processes)",
@@ -425,6 +567,31 @@ static int seconds_to_us(double seconds, uint64_t* out_us) {
 
 /* ── dlopen 单进程模式 ─────────────────────────────────────── */
 
+/* 节点失败记账：必需失败与可选失败分开计数并点名。调用方在启动阶段
+ * 结束后统一裁决，禁止「缺一个安全节点、其余起来照样 all running」。 */
+typedef struct {
+    int required_failed;
+    int optional_failed;
+    char required_names[512];
+    char optional_names[512];
+} StartLedger;
+
+static void ledger_fail(StartLedger* led, const NodeDesc* nd, const char* why) {
+    char* names = nd->optional ? led->optional_names : led->required_names;
+    size_t cap = nd->optional ? sizeof(led->optional_names)
+                               : sizeof(led->required_names);
+    if (names[0]) strncat(names, ", ", cap - strlen(names) - 1);
+    strncat(names, nd->name, cap - strlen(names) - 1);
+    if (nd->optional) {
+        led->optional_failed++;
+        LOG_WARN("launcher", "optional node '%s' failed: %s — continuing degraded",
+                 nd->name, why);
+    } else {
+        led->required_failed++;
+        LOG_ERROR("launcher", "required node '%s' failed: %s", nd->name, why);
+    }
+}
+
 static int run_dlopen_mode(int duration, int stagger_ms,
                            MessageBus* bus, Transport* transport,
                            DiscoveryManager* discovery, Scheduler* scheduler,
@@ -432,11 +599,13 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 
     LOG_INFO("launcher", "mode: dlopen (single-process)");
 
-    /* attempted = 真正去 dlopen 的节点。全部失败时若继续睡满 duration，
-     * 调用方（nightly stress / scenario_regression）会把“一个插件都没
-     * 起来”记成成功运行。2026-10-03..16 nightly：coverage 构建的
-     * libflowengine_core.a 带 gcov，插件 .so 未链 -lgcov，dlopen 全部
-     * undefined symbol: __gcov_merge_add，launcher 仍退出 0。 */
+    /* 启动成败契约（⑥ 第一刀）：必需节点（缺省全部）任一
+     * dlopen/校验/init/start 失败，launcher 非零退出并点名，且不启动
+     * 残缺 pipeline。可选节点须配置显式 "optional": true，失败只降级
+     * 并在摘要点名。此前只在「全部失败」时才非零退出，缺一个安全
+     * 节点照样打 all nodes running 退 0；全部节点无 library 时甚至
+     * 睡满 duration 退 0。 */
+    StartLedger led = {0};
     int attempted = 0;
     int loaded = 0;
 
@@ -448,8 +617,14 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                      i + 1, g_node_count, nd->name);
             continue;
         }
+        if (!nd->auto_start) {
+            LOG_INFO("launcher", "[%d/%d] skipped %-16s  (auto_start=false)",
+                     i + 1, g_node_count, nd->name);
+            continue;
+        }
         if (!nd->library[0]) {
-            LOG_WARN("launcher", "node %s: no library path, skipping", nd->name);
+            nd->failed = true;
+            ledger_fail(&led, nd, "no library_path configured");
             continue;
         }
 
@@ -460,7 +635,9 @@ static int run_dlopen_mode(int duration, int stagger_ms,
         int dlflags = RTLD_LAZY | RTLD_GLOBAL;
         nd->lib_handle = dlopen(nd->library, dlflags);
         if (!nd->lib_handle) {
-            /* 回退1: build/lib/<libname> */
+            /* 回退1: build/lib/<libname>。回退命中必须明示实际加载的
+             * 路径：此前静默换库，可能加载到另一构建的陈旧 .so 而
+             * 日志看不出来。 */
             char alt[512];
             const char* basename = strrchr(nd->library, '/');
 #if defined(_WIN32)
@@ -470,6 +647,11 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             basename = basename ? basename + 1 : nd->library;
             snprintf(alt, sizeof(alt), "build/lib/%s", basename);
             nd->lib_handle = dlopen(alt, dlflags);
+            if (nd->lib_handle)
+                LOG_WARN("launcher",
+                         "node '%s': configured library '%s' failed to load; "
+                         "loaded FALLBACK '%s' instead — verify this is the "
+                         "intended build", nd->name, nd->library, alt);
         }
 #if defined(_WIN32)
         if (!nd->lib_handle) {
@@ -490,47 +672,62 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             char alt[512];
             snprintf(alt, sizeof(alt), "build-win/lib/%s", dll_name);
             nd->lib_handle = dlopen(alt, dlflags);
+            if (nd->lib_handle)
+                LOG_WARN("launcher",
+                         "node '%s': configured library '%s' failed to load; "
+                         "loaded FALLBACK '%s' instead",
+                         nd->name, nd->library, alt);
         }
 #endif
         if (!nd->lib_handle) {
-            LOG_WARN("launcher", "dlopen %s failed: %s (skipping)", nd->library, dlerror());
+            char why[640];
+            const char* dlerr = dlerror();  /* dlerror() 调用即清除，只能取一次 */
+            snprintf(why, sizeof(why), "dlopen %s failed: %s",
+                     nd->library, dlerr ? dlerr : "(unknown)");
+            nd->failed = true;
+            ledger_fail(&led, nd, why);
             continue;
         }
 
         NodeGetPluginFn get_fn = (NodeGetPluginFn)dlsym(nd->lib_handle, NODE_PLUGIN_SYMBOL);
         if (!get_fn) {
-            LOG_WARN("launcher", "%s: symbol '%s' not found", nd->library, NODE_PLUGIN_SYMBOL);
+            char why[384];
+            snprintf(why, sizeof(why), "%s: symbol '%s' not found",
+                     nd->library, NODE_PLUGIN_SYMBOL);
+            nd->failed = true;
+            ledger_fail(&led, nd, why);
             dlclose(nd->lib_handle); nd->lib_handle = NULL;
             continue;
         }
 
         nd->plugin = get_fn();
-        if (!nd->plugin) {
-            LOG_WARN("launcher", "%s: node_get_plugin() returned NULL", nd->library);
-            dlclose(nd->lib_handle); nd->lib_handle = NULL;
-            continue;
-        }
-
-        /* ── ABI 版本校验 ──────────────────────────────────────
-         * 防止加载与当前 NodePlugin 契约不兼容的旧/新插件而导致
-         * 难以排查的运行时崩溃。 */
-        if (nd->plugin->api_version == 0) {
-            LOG_WARN("launcher",
-                     "%s: plugin declares no ABI version (expected %u) — "
-                     "loading as legacy, behavior may be undefined",
-                     nd->library, NODE_PLUGIN_API_VERSION);
-        } else if (nd->plugin->api_version != NODE_PLUGIN_API_VERSION) {
-            LOG_WARN("launcher",
-                     "%s: incompatible plugin ABI version %u (expected %u) — skipping",
-                     nd->library, nd->plugin->api_version, NODE_PLUGIN_API_VERSION);
+        /* ABI + 生命周期钩子校验与 node_host 共用 node_plugin_validate，
+         * 消双口径（此前 node_host 不查 ABI、两边都不查函数指针）。 */
+        char verr[256];
+        int vrc = node_plugin_validate(nd->plugin, verr, sizeof(verr));
+        if (vrc < 0) {
+            char why[640];
+            snprintf(why, sizeof(why), "%s: %s", nd->library, verr);
+            nd->failed = true;
+            ledger_fail(&led, nd, why);
             nd->plugin = NULL;
             dlclose(nd->lib_handle); nd->lib_handle = NULL;
             continue;
         }
+        if (vrc == 1) {
+            LOG_WARN("launcher",
+                     "%s: plugin declares no ABI version (expected %u) — "
+                     "loading as legacy, behavior may be undefined",
+                     nd->library, NODE_PLUGIN_API_VERSION);
+        }
 
-        if (nd->plugin->init(bus, transport, discovery, scheduler,
-                             nd->params_json[0] ? nd->params_json : NULL) != 0) {
-            LOG_WARN("launcher", "node %s init() failed", nd->name);
+        int init_rc = nd->plugin->init(bus, transport, discovery, scheduler,
+                             nd->params_json[0] ? nd->params_json : NULL);
+        if (init_rc != 0) {
+            char why[128];
+            snprintf(why, sizeof(why), "init() returned %d", init_rc);
+            nd->failed = true;
+            ledger_fail(&led, nd, why);
             nd->plugin = NULL;
             dlclose(nd->lib_handle); nd->lib_handle = NULL;
             continue;
@@ -538,30 +735,104 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 
         LOG_INFO("launcher", "[%d/%d] loaded  %-16s  v%s — %s",
                  i + 1, g_node_count, nd->name,
-                 nd->plugin->version, nd->plugin->description);
+                 nd->plugin->version ? nd->plugin->version : "?",
+                 nd->plugin->description ? nd->plugin->description : "");
         loaded++;
         usleep((unsigned)stagger_ms * 1000);
     }
 
-    if (attempted > 0 && loaded == 0) {
+    /* depends 级联：依赖的节点没起来（哪怕它声明 optional），依赖者
+     * 的运行前提就不成立。必需依赖者记失败；可选依赖者降级。 */
+    for (int i = 0; i < g_node_count; i++) {
+        NodeDesc* nd = &g_nodes[i];
+        if (nd->failed || !nd->plugin) continue;
+        for (int d = 0; d < nd->depends_count; d++) {
+            int dep = find_node_index(nd->depends[d]);
+            if (dep >= 0 && g_nodes[dep].failed) {
+                char why[160];
+                snprintf(why, sizeof(why), "dependency '%s' failed to start",
+                         nd->depends[d]);
+                nd->failed = true;
+                ledger_fail(&led, nd, why);
+                if (nd->optional) {
+                    nd->plugin->cleanup();
+                    nd->plugin = NULL;
+                }
+                break;
+            }
+        }
+    }
+
+    /* 必需节点有失败：不启动残缺 pipeline。已 init 的节点走 cleanup
+     * 回收（未 start，不调 stop），非零退出并点名全部失败者。 */
+    if (led.required_failed > 0) {
         LOG_ERROR("launcher",
-                  "no plugin loaded (%d configured, all dlopen/init failed) — not idling",
-                  attempted);
+                  "startup contract violated: %d required node(s) failed "
+                  "[%s] — not starting a partial pipeline",
+                  led.required_failed, led.required_names);
+        for (int i = g_node_count - 1; i >= 0; i--) {
+            if (g_nodes[i].plugin) {
+                g_nodes[i].plugin->cleanup();
+                g_nodes[i].plugin = NULL;
+            }
+        }
+        return ERR_NOT_FOUND;
+    }
+    if (loaded == 0 && !(replay && replay->enabled)) {
+        LOG_ERROR("launcher",
+                  "no node loaded (%d configured, %d attempted) — "
+                  "refusing to idle as if running",
+                  g_node_count, attempted);
         return ERR_NOT_FOUND;
     }
 
     /* 启动所有已初始化的节点（留微小间隔避免多节点广播同一 topic 时
-     * 在微秒级内连续 publish 导致频率估算出现尖峰，如 node_info 的 52kHz） */
+     * 在微秒级内连续 publish 导致频率估算出现尖峰，如 node_info 的 52kHz）。
+     * start() 返回值此前被丢弃：启动失败的节点照样报 started。 */
     for (int i = 0; i < g_node_count; i++) {
-        if (g_nodes[i].replay_disabled) continue;
-        if (g_nodes[i].plugin) {
-            g_nodes[i].plugin->start();
-            LOG_INFO("launcher", "  started %s", g_nodes[i].name);
-            usleep(5000);  /* 5ms stagger — 总计 <50ms，用户无感 */
+        NodeDesc* nd = &g_nodes[i];
+        if (!nd->plugin || nd->failed) continue;
+        int start_rc = nd->plugin->start();
+        if (start_rc != 0) {
+            char why[128];
+            snprintf(why, sizeof(why), "start() returned %d", start_rc);
+            nd->failed = true;
+            ledger_fail(&led, nd, why);
+            if (nd->optional) {
+                nd->plugin->stop();
+                nd->plugin->cleanup();
+                nd->plugin = NULL;
+            }
+            continue;
         }
+        nd->started = true;
+        LOG_INFO("launcher", "  started %s", nd->name);
+        usleep(5000);  /* 5ms stagger — 总计 <50ms，用户无感 */
+    }
+    if (led.required_failed > 0) {
+        LOG_ERROR("launcher",
+                  "startup contract violated: %d required node(s) failed "
+                  "to start [%s] — shutting down",
+                  led.required_failed, led.required_names);
+        for (int i = g_node_count - 1; i >= 0; i--)
+            if (g_nodes[i].plugin && g_nodes[i].started) g_nodes[i].plugin->stop();
+        sleep(1);
+        for (int i = g_node_count - 1; i >= 0; i--) {
+            if (g_nodes[i].plugin) {
+                g_nodes[i].plugin->cleanup();
+                g_nodes[i].plugin = NULL;
+            }
+        }
+        return ERR_INTERNAL;
     }
 
-    LOG_INFO("launcher", "all nodes running (%ds) — dashboard: http://localhost:8800", duration);
+    if (led.optional_failed > 0)
+        LOG_WARN("launcher",
+                 "DEGRADED: %d optional node(s) failed [%s]; "
+                 "%d node(s) running (%ds)",
+                 led.optional_failed, led.optional_names, loaded, duration);
+    else
+        LOG_INFO("launcher", "all nodes running (%ds) — dashboard: http://localhost:8800", duration);
 
     /* 参数服务：必须在所有 init() 之后启动 —— 节点的 param_register_* 经符号
      * interposition 写进本进程这份 registry，此刻才齐全。启动失败不致命，
@@ -573,9 +844,10 @@ static int run_dlopen_mode(int duration, int stagger_ms,
     else
         LOG_WARN("launcher", "param bridge failed to start — remote tuning unavailable");
 
+    int run_rc = 0;
     if (replay && replay->enabled) {
         int replay_rc = run_replay(replay, false, bus, transport, duration);
-        if (replay_rc != ERR_OK) g_running = 0;
+        if (replay_rc != ERR_OK) { g_running = 0; run_rc = replay_rc; }
     } else {
         /* 等待运行时间或信号: duration ≤ 0 表示持续运行直到 Ctrl+C */
         if (duration > 0) {
@@ -591,12 +863,10 @@ static int run_dlopen_mode(int duration, int stagger_ms,
     /* 先停参数服务：之后 registry 里的值不会再被外部改动，节点可以安心退出。 */
     param_bridge_server_stop(param_srv);
     for (int i = g_node_count - 1; i >= 0; i--) {
-        if (g_nodes[i].replay_disabled) continue;
-        if (g_nodes[i].plugin) { g_nodes[i].plugin->stop(); }
+        if (g_nodes[i].plugin && g_nodes[i].started) { g_nodes[i].plugin->stop(); }
     }
     sleep(1);  /* 给线程时间退出 */
     for (int i = g_node_count - 1; i >= 0; i--) {
-        if (g_nodes[i].replay_disabled) continue;
         if (g_nodes[i].plugin) {
             g_nodes[i].plugin->cleanup();
             LOG_INFO("launcher", "  stopped %s", g_nodes[i].name);
@@ -606,7 +876,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
          * 节点注册的订阅回调；若提前 dlclose 卸载了 .so 代码段，
          * dispatch 线程就会跳转到已解除映射的内存 → SIGSEGV。 */
     }
-    return 0;
+    return run_rc;
 }
 
 /* ── fork+exec 多进程模式 ─────────────────────────────────── */
@@ -648,6 +918,142 @@ static pid_t launch_node_process(const NodeDesc* nd, const char* self_exe,
 #endif
 }
 
+#if !defined(_WIN32)
+/**
+ * 关停全部存活子进程：SIGTERM → 限时等待 → SIGKILL 升级。
+ * 超时被强杀的节点记入 ledger（必需节点强杀使 launcher 非零退出）。
+ * 只对未回收的 pid 发信号，杜绝 pid 复用误杀。
+ * @return 被 SIGKILL 强杀的节点数
+ */
+static int shutdown_children(StartLedger* led) {
+    int alive = 0;
+    for (int i = 0; i < g_node_count; i++) {
+        NodeDesc* nd = &g_nodes[i];
+        if (nd->pid > 0 && !nd->reaped) {
+            kill(nd->pid, SIGTERM);
+            alive++;
+        }
+    }
+    if (alive == 0) return 0;
+
+    int timeout_sec = 5;
+    const char* env = getenv("FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC");
+    if (env && env[0]) {
+        int v = atoi(env);
+        if (v > 0) timeout_sec = v;
+    }
+    uint64_t deadline = clock_now_monotonic_wall_us() +
+                        (uint64_t)timeout_sec * 1000000ULL;
+    while (alive > 0 && clock_now_monotonic_wall_us() < deadline) {
+        int status;
+        pid_t done = waitpid(-1, &status, WNOHANG);
+        if (done > 0) {
+            for (int i = 0; i < g_node_count; i++) {
+                if (g_nodes[i].pid == done && !g_nodes[i].reaped) {
+                    g_nodes[i].reaped = true;
+                    alive--;
+                }
+            }
+            continue;
+        }
+        if (done < 0 && errno == ECHILD) break;
+        usleep(50000);
+    }
+
+    int killed = 0;
+    for (int i = 0; i < g_node_count; i++) {
+        NodeDesc* nd = &g_nodes[i];
+        if (nd->pid > 0 && !nd->reaped) {
+            char why[160];
+            snprintf(why, sizeof(why),
+                     "ignored SIGTERM for %ds during shutdown — SIGKILL",
+                     timeout_sec);
+            nd->failed = true;
+            ledger_fail(led, nd, why);
+            kill(nd->pid, SIGKILL);
+            killed++;
+        }
+    }
+    /* SIGKILL 后阻塞回收，保证不留僵尸；此时子进程必死，不会永久挂。 */
+    for (int i = 0; i < g_node_count; i++) {
+        NodeDesc* nd = &g_nodes[i];
+        if (nd->pid > 0 && !nd->reaped) {
+            int status;
+            while (waitpid(nd->pid, &status, 0) < 0 && errno == EINTR) {}
+            nd->reaped = true;
+        }
+    }
+    return killed;
+}
+#endif
+
+#if !defined(_WIN32)
+/**
+ * 非阻塞回收已退出子进程并按契约记账。
+ * 异常退出 = 非零码 / 信号 / 提前退出（duration 未到或无限运行中退出）。
+ * 可选节点死亡若有必需节点依赖它，级联记必需失败。
+ * @return 本轮回收数；*required_died 置 true 表示有必需节点异常退出
+ *         （或级联），调用方应关停 pipeline。
+ */
+static int reap_exited_children(StartLedger* led, uint64_t start_us,
+                                int duration, bool* required_died) {
+    int reaped = 0;
+    int status;
+    pid_t done;
+    while ((done = waitpid(-1, &status, WNOHANG)) > 0) {
+        NodeDesc* nd = NULL;
+        for (int i = 0; i < g_node_count; i++)
+            if (g_nodes[i].pid == done && !g_nodes[i].reaped) nd = &g_nodes[i];
+        if (!nd) continue;
+        nd->reaped = true;
+        reaped++;
+        double elapsed = (double)(clock_now_monotonic_wall_us() - start_us) / 1e6;
+        char why[256] = "";
+        if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+            snprintf(why, sizeof(why), "exited with code %d after %.1fs",
+                     WEXITSTATUS(status), elapsed);
+        else if (WIFSIGNALED(status))
+            snprintf(why, sizeof(why), "killed by signal %d after %.1fs",
+                     WTERMSIG(status), elapsed);
+        else if (WIFEXITED(status) &&
+                 (duration <= 0 || elapsed < (double)duration - 1.0))
+            snprintf(why, sizeof(why),
+                     "exited cleanly but early after %.1fs (duration=%ds)",
+                     elapsed, duration);
+        if (!why[0]) {
+            LOG_INFO("launcher", "node '%s' exited cleanly (%.1fs)",
+                     nd->name, elapsed);
+            continue;
+        }
+        nd->failed = true;
+        ledger_fail(led, nd, why);
+        if (!nd->optional) {
+            *required_died = true;
+            continue;
+        }
+        /* depends 级联：必需节点依赖的可选节点死了，运行前提不成立 */
+        for (int i = 0; i < g_node_count; i++) {
+            NodeDesc* dep = &g_nodes[i];
+            if (dep->optional || dep->failed || !dep->auto_start ||
+                dep->replay_disabled)
+                continue;
+            for (int d = 0; d < dep->depends_count; d++) {
+                if (strcmp(dep->depends[d], nd->name) == 0) {
+                    char cwhy[192];
+                    snprintf(cwhy, sizeof(cwhy),
+                             "dependency '%s' died", nd->name);
+                    dep->failed = true;
+                    ledger_fail(led, dep, cwhy);
+                    *required_died = true;
+                    break;
+                }
+            }
+        }
+    }
+    return reaped;
+}
+#endif
+
 static int run_multi_process_mode(int duration, int stagger_ms,
                                   const char* self_exe, const char* config_path,
                                   ReplayConfig* replay,
@@ -655,10 +1061,15 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                                   Transport* replay_transport) {
 #if defined(_WIN32)
     (void)duration; (void)stagger_ms; (void)self_exe; (void)config_path;
+    (void)replay; (void)replay_bus; (void)replay_transport;
     LOG_WARN("launcher", "--multi is not supported on native Windows; use single-process mode");
     return 1;
 #else
     LOG_INFO("launcher", "mode: multi-process (fork+exec flow_node_host)");
+    StartLedger led = {0};
+    int started = 0;
+    uint64_t start_us = clock_now_monotonic_wall_us();
+
     for (int i = 0; i < g_node_count && g_running; i++) {
         NodeDesc* nd = &g_nodes[i];
         if (nd->replay_disabled) {
@@ -666,29 +1077,95 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                      i + 1, g_node_count, nd->name);
             continue;
         }
+        if (!nd->auto_start) {
+            LOG_INFO("launcher", "[%d/%d] skipped %-16s  (auto_start=false)",
+                     i + 1, g_node_count, nd->name);
+            continue;
+        }
+        if (!nd->library[0]) {
+            nd->failed = true;
+            ledger_fail(&led, nd, "no library_path configured");
+            continue;
+        }
         nd->pid = launch_node_process(nd, self_exe, config_path, duration);
-        if (nd->pid > 0)
+        if (nd->pid > 0) {
+            started++;
             LOG_INFO("launcher", "[%d/%d] started %-16s  pid=%d", i+1, g_node_count, nd->name, (int)nd->pid);
+        } else {
+            nd->failed = true;
+            ledger_fail(&led, nd, "fork/exec of flow_node_host failed");
+        }
         usleep((unsigned)stagger_ms * 1000);
     }
-    LOG_INFO("launcher", "all nodes started (%ds) — dashboard: http://localhost:8800", duration);
+
+    /* 摘要前先扫一遍已死子进程：init 失败的 host 在 stagger 期间就
+     * 退出了，不许先打 all nodes started 再发现。 */
+    bool required_died = false;
+    reap_exited_children(&led, start_us, duration, &required_died);
+    if (led.required_failed > 0) {
+        LOG_ERROR("launcher",
+                  "startup contract violated: %d required node(s) failed "
+                  "to launch [%s] — shutting down the rest",
+                  led.required_failed, led.required_names);
+        shutdown_children(&led);
+        return ERR_INTERNAL;
+    }
+    if (started == 0 && !(replay && replay->enabled)) {
+        LOG_ERROR("launcher",
+                  "no node process started (%d configured) — "
+                  "refusing to idle as if running", g_node_count);
+        return ERR_NOT_FOUND;
+    }
+    if (led.optional_failed > 0)
+        LOG_WARN("launcher", "DEGRADED: %d optional node(s) failed [%s]; "
+                 "%d node process(es) running (%ds)",
+                 led.optional_failed, led.optional_names, started, duration);
+    else
+        LOG_INFO("launcher", "all nodes started (%ds) — dashboard: http://localhost:8800", duration);
+
+    int run_rc = 0;
     if (replay && replay->enabled && replay_bus && replay_transport && g_running) {
         usleep(300000);  /* let subscriber hosts finish transport_subscribe() */
         int replay_rc = run_replay(replay, true, replay_bus, replay_transport, duration);
-        if (replay_rc != ERR_OK) LOG_WARN("launcher", "multi-process replay exited with %s", err_str(replay_rc));
+        if (replay_rc != ERR_OK) {
+            LOG_WARN("launcher", "multi-process replay exited with %s", err_str(replay_rc));
+            run_rc = replay_rc;
+        }
         g_running = 0;
     }
+
+    /* 监护循环：回收子进程并解码 status。此前 waitpid 回收后 status
+     * 直接丢弃，子进程全崩/全 fork 失败仍 return 0。必需子进程异常
+     * 退出（非零码/信号/提前退出）→ 关停其余节点并非零退出点名；
+     * 可选子进程异常退出 → 降级继续。duration 到期后子进程以 0
+     * 退出是正常收尾。 */
     while (g_running) {
-        int status;
-        pid_t done = waitpid(-1, &status, WNOHANG);
-        if (done < 0 && errno == ECHILD) break;
-        usleep(200000);
+        int alive = 0;
+        for (int i = 0; i < g_node_count; i++)
+            if (g_nodes[i].pid > 0 && !g_nodes[i].reaped) alive++;
+        if (alive == 0) break;
+
+        bool died = false;
+        int n = reap_exited_children(&led, start_us, duration, &died);
+        if (died) {
+            LOG_ERROR("launcher",
+                      "required node died [%s] — shutting down pipeline",
+                      led.required_names);
+            run_rc = ERR_INTERNAL;
+            break;
+        }
+        if (n == 0) usleep(100000);
     }
-    for (int i = 0; i < g_node_count; i++)
-        if (g_nodes[i].pid > 0) kill(g_nodes[i].pid, SIGTERM);
-    for (int i = 0; i < g_node_count; i++)
-        if (g_nodes[i].pid > 0) { waitpid(g_nodes[i].pid, NULL, 0); g_nodes[i].pid = -1; }
-    return 0;
+
+    int killed = shutdown_children(&led);
+    if (killed > 0 && led.required_failed > 0 && run_rc == 0)
+        run_rc = ERR_TIMEOUT;
+    if (led.required_failed > 0 && run_rc == 0)
+        run_rc = ERR_INTERNAL;
+    if (led.optional_failed > 0 && run_rc == 0)
+        LOG_WARN("launcher", "DEGRADED shutdown: optional node(s) failed [%s]",
+                 led.optional_names);
+    return run_rc;
 #endif
 }
 
@@ -808,7 +1285,7 @@ int main(int argc, char** argv) {
 
     int stagger_ms = 300;
     if (parse_pipeline(config_path, &stagger_ms) <= 0) {
-        LOG_WARN("launcher", "no nodes found in %s", config_path);
+        LOG_ERROR("launcher", "no usable nodes in %s (see errors above)", config_path);
         log_shutdown(); return 1;
     }
     if (replay.enabled) {
@@ -880,7 +1357,9 @@ int main(int argc, char** argv) {
             bag_reader_close(replay_reader);
         }
 
-        run_multi_process_mode(duration, stagger_ms, argv[0], config_path,
+        /* 退出码必须传播：此前 multi 模式返回值被丢弃，子进程全崩
+         * launcher 仍退 0（启动成败契约，⑥ 第一刀）。 */
+        nodes_rc = run_multi_process_mode(duration, stagger_ms, argv[0], config_path,
                                &replay, replay_bus, replay_transport);
         if (replay_transport) {
             transport_stop(replay_transport);

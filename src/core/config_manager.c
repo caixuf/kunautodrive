@@ -119,8 +119,18 @@ LauncherConfig* config_load(const char* config_file) {
             cJSON* jpri = cJSON_GetObjectItemCaseSensitive(item, "priority");
             if (cJSON_IsNumber(jpri)) pc->priority = (int)jpri->valuedouble;
 
+            /* auto_start 缺省 true：只有显式 false 才不启动。旧实现缺省
+             * false 且宿主根本不读该字段，等于「写不写都启动」；宿主开始
+             * 执行该字段后必须先把缺省语义钉死，否则没写 auto_start 的
+             * 存量配置会整批不启动。 */
+            pc->auto_start = true;
             cJSON* jauto = cJSON_GetObjectItemCaseSensitive(item, "auto_start");
             if (cJSON_IsBool(jauto)) pc->auto_start = cJSON_IsTrue(jauto);
+
+            /* optional 缺省 false = 必需节点，启动失败致命；显式 true
+             * 才允许失败降级。 */
+            cJSON* jopt = cJSON_GetObjectItemCaseSensitive(item, "optional");
+            if (cJSON_IsBool(jopt)) pc->optional = cJSON_IsTrue(jopt);
 
             /* ── publish ── */
             cJSON* jpub = cJSON_GetObjectItemCaseSensitive(item, "publish");
@@ -186,6 +196,7 @@ LauncherConfig* config_load(const char* config_file) {
             /* ── resources ── */
             cJSON* jres = cJSON_GetObjectItemCaseSensitive(item, "resources");
             if (cJSON_IsObject(jres)) {
+                pc->has_resources = true;
                 cJSON* jmm = cJSON_GetObjectItemCaseSensitive(jres, "max_memory_mb");
                 cJSON* jcp = cJSON_GetObjectItemCaseSensitive(jres, "max_cpu_percent");
                 if (jmm) pc->resources.max_memory_mb = (int)jmm->valuedouble;
@@ -213,6 +224,7 @@ LauncherConfig* config_load(const char* config_file) {
             /* ── scheduling (per-process) ───────────────── */
             cJSON* jsched = cJSON_GetObjectItemCaseSensitive(item, "scheduling");
             if (cJSON_IsObject(jsched)) {
+                pc->has_scheduling = true;
                 /* priority: "low"|"normal"|"high"|"critical" or number */
                 cJSON* jp = cJSON_GetObjectItemCaseSensitive(jsched, "priority");
                 if (cJSON_IsString(jp)) {
@@ -296,8 +308,13 @@ int config_save(const LauncherConfig* config, const char* config_file) {
         cJSON_AddStringToObject(item, "config_data", pc->config_data);
         cJSON_AddNumberToObject(item, "priority", pc->priority);
         cJSON_AddBoolToObject(item, "auto_start", pc->auto_start);
+        if (pc->optional)
+            cJSON_AddBoolToObject(item, "optional", true);
 
-        /* scheduling */
+        /* scheduling：只在显式声明过时才写回。旧实现无条件写 scheduling
+         * 对象，往返后「声明过」与「没声明」不可区分，宿主的未实现字段
+         * 报错会被自己保存的配置触发。 */
+        if (pc->has_scheduling) {
         cJSON* js = cJSON_CreateObject();
         const char* pname = (pc->scheduling.priority == 3) ? "critical" :
                             (pc->scheduling.priority == 2) ? "high" :
@@ -308,6 +325,7 @@ int config_save(const LauncherConfig* config, const char* config_file) {
         if (pc->scheduling.cpu_affinity_mask != 0)
             cJSON_AddNumberToObject(js, "cpu_affinity", (double)pc->scheduling.cpu_affinity_mask);
         cJSON_AddItemToObject(item, "scheduling", js);
+        }
 
         /* resources */
         if (pc->resources.max_memory_mb > 0 || pc->resources.max_cpu_percent > 0) {

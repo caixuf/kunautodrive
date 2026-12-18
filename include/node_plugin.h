@@ -35,6 +35,7 @@
  *   - 节点插件如需使用这些类型的 API，应在自己的 .c/.cpp 中显式 include。
  */
 
+#include <stddef.h>
 #include <stdint.h>
 #include "task_interface.h"  /* TaskConfig/TaskBase needed by all managed nodes */
 #include "transport.h"       /* transport_publish/subscribe/advertise — every node needs these */
@@ -173,6 +174,27 @@ typedef NodePlugin* (*NodeGetPluginFn)(void);
  * @return 0 成功, 非 0 失败（taskbase 未设置 / 注册失败 / 线程创建失败）
  */
 int node_start_managed(NodePlugin* plugin, Scheduler* sched);
+
+/* ── 插件契约校验（dlopen / node_host 两模式共用一份口径） ────── */
+
+/**
+ * 校验 node_get_plugin() 返回的描述符是否可被宿主安全调用。
+ *
+ * 两启动模式此前各写一份校验且口径不一致（dlopen 查 api_version、
+ * node_host 不查；两边都不查函数指针就直接调用）。统一收口到此：
+ *   - plugin 为 NULL                          → 拒绝
+ *   - api_version 非 0 且 != NODE_PLUGIN_API_VERSION → 拒绝
+ *   - init/start/stop/cleanup 任一为 NULL     → 拒绝（宿主必调用）
+ *   - api_version == 0（旧插件未声明）        → 放行但返回 1，调用方
+ *     必须打 WARN 明示 legacy，不得静默当正常插件
+ * name/version/description 为 NULL 不拒绝，调用方打印须空安全。
+ *
+ * @param plugin  待校验描述符
+ * @param err     拒绝原因输出缓冲（可为 NULL）
+ * @param err_size err 缓冲大小
+ * @return 0 = 合格；1 = legacy 放行（须告警）；-1 = 拒绝（err 有原因）
+ */
+int node_plugin_validate(const NodePlugin* plugin, char* err, size_t err_size);
 
 /* ── 节点自描述广播 ──────────────────────────────────────────── */
 

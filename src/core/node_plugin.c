@@ -18,6 +18,34 @@
 #include <string.h>
 #include <unistd.h>
 
+int node_plugin_validate(const NodePlugin* plugin, char* err, size_t err_size) {
+    if (err && err_size > 0) err[0] = '\0';
+    if (!plugin) {
+        if (err) snprintf(err, err_size, "node_get_plugin() returned NULL");
+        return -1;
+    }
+    if (plugin->api_version != 0 &&
+        plugin->api_version != NODE_PLUGIN_API_VERSION) {
+        if (err) snprintf(err, err_size,
+                          "incompatible plugin ABI version %u (expected %u)",
+                          plugin->api_version, NODE_PLUGIN_API_VERSION);
+        return -1;
+    }
+    /* 宿主生命周期必调用的四个钩子缺一不可：此前两模式都不查就直接
+     * 调用，缺钩子的插件在启动/关停路径上直接段错误，且退出码与
+     * 「节点正常崩溃」不可区分。health 是可选钩子，不在此列。 */
+    if (!plugin->init || !plugin->start || !plugin->stop || !plugin->cleanup) {
+        if (err) snprintf(err, err_size,
+                          "plugin missing lifecycle hook(s):%s%s%s%s",
+                          plugin->init    ? "" : " init",
+                          plugin->start   ? "" : " start",
+                          plugin->stop    ? "" : " stop",
+                          plugin->cleanup ? "" : " cleanup");
+        return -1;
+    }
+    return plugin->api_version == 0 ? 1 : 0;
+}
+
 void node_announce_self(Transport* transport, const NodePlugin* plugin) {
     if (!transport || !plugin || !plugin->name) return;
     char json[1024];

@@ -79,8 +79,9 @@ static void apply_qos(MessageBus* bus, const ProcessConfig* pc) {
     }
 }
 
-/* 加载节点 .so, 支持绝对/相对路径与 build/lib/<name> 回退。 */
-static void* load_plugin_lib(const char* library) {
+/* 加载节点 .so, 支持绝对/相对路径与 build/lib/<name> 回退。
+ * 回退命中必须明示实际路径，禁止静默换库（与 launcher 同口径）。 */
+static void* load_plugin_lib(const char* library, const char* node_name) {
     /* 与 flow_launcher run_dlopen_mode 保持一致的 dlopen flags */
     int dlflags = RTLD_LAZY | RTLD_GLOBAL;
     void* h = dlopen(library, dlflags);
@@ -90,6 +91,11 @@ static void* load_plugin_lib(const char* library) {
         base = base ? base + 1 : library;
         snprintf(alt, sizeof(alt), "build/lib/%s", base);
         h = dlopen(alt, dlflags);
+        if (h)
+            LOG_WARN("node_host",
+                     "node '%s': configured library '%s' failed to load; "
+                     "loaded FALLBACK '%s' instead — verify this is the "
+                     "intended build", node_name, library, alt);
     }
     return h;
 }
@@ -149,11 +155,27 @@ int main(int argc, char** argv) {
     ProcessConfig* pc = &cfg->processes[idx];
 
     if (!pc->library_path[0]) {
-        LOG_WARN("node_host", "node '%s' has no library_path", node_name);
+        LOG_ERROR("node_host", "node '%s' has no library_path", node_name);
         config_free(cfg);
         log_shutdown();
         return 1;
     }
+    if (pc->has_scheduling || pc->has_resources || pc->priority != 0) {
+        LOG_ERROR("node_host",
+                  "node '%s' declares %s%s%s but the host does not "
+                  "implement it — refusing to start instead of silently "
+                  "ignoring it", node_name,
+                  pc->has_scheduling ? "scheduling " : "",
+                  pc->has_resources ? "resources " : "",
+                  pc->priority != 0 ? "priority" : "");
+        config_free(cfg);
+        log_shutdown();
+        return 1;
+    }
+    if (!pc->auto_start)
+        LOG_WARN("node_host",
+                 "node '%s' has auto_start=false but was launched "
+                 "explicitly — running anyway", node_name);
 
     LOG_INFO("node_host", "starting node '%s' (%s) as standalone process pid=%d",
              node_name, pc->library_path, (int)getpid());
@@ -178,38 +200,72 @@ int main(int argc, char** argv) {
     scheduler_set_choreo_bus(scheduler, bus);
     scheduler_start(scheduler);
 
-    /* ── 加载并启动节点插件 ──────────────────────────────────── */
-    void* lib = load_plugin_lib(pc->library_path);
+    /* ── 加载并启动节点插件 ────────────────────────────────────
+     * 启动成败契约（⑥ 第一刀）：dlopen/符号/校验/init/start 任一失败，
+     * 本进程非零退出。此前 goto teardown 后 return 0，子进程失败在
+     * 退出码上完全不可见，父进程想判也判不了。 */
+    int exit_code = 0;
+    void* lib = load_plugin_lib(pc->library_path, node_name);
     if (!lib) {
-        LOG_WARN("node_host", "dlopen %s failed: %s", pc->library_path, dlerror());
+        const char* dlerr = dlerror();  /* dlerror() 调用即清除，只能取一次 */
+        LOG_ERROR("node_host", "node '%s': dlopen %s failed: %s",
+                  node_name, pc->library_path,
+                  dlerr ? dlerr : "(unknown)");
+        exit_code = 1;
         goto teardown;
     }
 
     NodeGetPluginFn get_fn = (NodeGetPluginFn)dlsym(lib, NODE_PLUGIN_SYMBOL);
     if (!get_fn) {
-        LOG_WARN("node_host", "%s: symbol '%s' not found", pc->library_path, NODE_PLUGIN_SYMBOL);
+        LOG_ERROR("node_host", "node '%s': %s: symbol '%s' not found",
+                  node_name, pc->library_path, NODE_PLUGIN_SYMBOL);
         dlclose(lib);
+        exit_code = 1;
         goto teardown;
     }
 
     NodePlugin* plugin = get_fn();
-    if (!plugin) {
-        LOG_WARN("node_host", "%s: node_get_plugin() returned NULL", pc->library_path);
+    /* ABI + 生命周期钩子校验与 launcher dlopen 模式共用一份口径
+     * （此前本模式不查 api_version、两边都不查函数指针）。 */
+    char verr[256];
+    int vrc = node_plugin_validate(plugin, verr, sizeof(verr));
+    if (vrc < 0) {
+        LOG_ERROR("node_host", "node '%s': %s: %s",
+                  node_name, pc->library_path, verr);
         dlclose(lib);
+        exit_code = 1;
+        goto teardown;
+    }
+    if (vrc == 1)
+        LOG_WARN("node_host",
+                 "%s: plugin declares no ABI version (expected %u) — "
+                 "loading as legacy, behavior may be undefined",
+                 pc->library_path, NODE_PLUGIN_API_VERSION);
+
+    int init_rc = plugin->init(bus, transport, discovery, scheduler,
+                     pc->params[0] ? pc->params : NULL);
+    if (init_rc != 0) {
+        LOG_ERROR("node_host", "node '%s' init() returned %d",
+                  node_name, init_rc);
+        dlclose(lib);
+        exit_code = 1;
         goto teardown;
     }
 
-    if (plugin->init(bus, transport, discovery, scheduler,
-                     pc->params[0] ? pc->params : NULL) != 0) {
-        LOG_WARN("node_host", "node '%s' init() failed", node_name);
+    int start_rc = plugin->start();
+    if (start_rc != 0) {
+        LOG_ERROR("node_host", "node '%s' start() returned %d",
+                  node_name, start_rc);
+        plugin->stop();
+        plugin->cleanup();
         dlclose(lib);
+        exit_code = 1;
         goto teardown;
     }
-
-    plugin->start();
     LOG_INFO("node_host", "node '%s' running (%s) — v%s: %s",
              node_name, duration > 0 ? "timed" : "until-signal",
-             plugin->version, plugin->description);
+             plugin->version ? plugin->version : "?",
+             plugin->description ? plugin->description : "");
 
     /* ── stats bridge publisher: 定期上报本进程 bus stats ──────────
      * 多进程模式下每个节点进程有独立 MessageBus，monitor_node 无法直接
@@ -257,5 +313,5 @@ teardown:
     config_free(cfg);
     clock_detach_shm();
     log_shutdown();
-    return 0;
+    return exit_code;
 }

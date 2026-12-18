@@ -56,9 +56,12 @@ typedef struct {
     char library_path[256];  // 动态库路径
     char config_data[1024];  // 配置数据
     int priority;            // 优先级 (deprecated, use scheduling.priority)
-    bool auto_start;         // 是否自动启动
+    bool auto_start;         // 是否自动启动（缺省 true，显式 false 才不启动）
+    bool optional;           // 可选节点（缺省 false=必需；显式 true 时启动失败只降级不致命）
     SchedulingConfig scheduling; /**< 调度参数 */
     ResourceLimits    resources;  /**< 资源限制 */
+    bool has_scheduling;     // 配置里显式声明了 scheduling 对象（宿主未实现时须明确报错）
+    bool has_resources;      // 配置里显式声明了 resources 对象（同上）
 
     /* Publish/Subscribe with remap */
     TopicDecl publish[PROC_MAX_TOPICS];
