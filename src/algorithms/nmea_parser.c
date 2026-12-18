@@ -43,6 +43,15 @@
  *     现纪元门分级：小回退只失效当帧保留日期；大幅回退/
  *     前跳单帧不发布不抬高水位，连续 3 条单调一致 RMC
  *     确认新纪元后重锚并计数显形。
+ *
+ * 失败语义续（2026-12-18 ⑮下一轮，两席 8.9/8.9 一般项）：
+ *   - 纪元候选只验严格单调：+301s/+10 年/+20 年三帧互不
+ *     一致也能攒满确认重锚，且候选不被 NO_FIX/坏帧隔断、
+ *     无句序过期。现候选步长帽 300s（超步长重启计数）、
+ *     3 条已接受语句内须刷新、NO_FIX/坏帧/无时间 RMC 清
+ *     候选；候选待确认期间 GGA 不发布旧纪元组装时间戳
+ *     （真纪元切换时旧日期 GGA 每帧清候选、永不重锚），
+ *     候选纪元内 GGA 不计 ts_rollbacks。
  */
 
 #include "nmea_parser.h"
@@ -279,55 +288,96 @@ static void nmea_expire_stale(NmeaParser* p) {
 }
 
 /* 时间戳纪元门阈值：小回退容忍乱序/抖动；大幅前跳/回退
- * 视为纪元候选，须连续一致 RMC 确认才重锚。候选只要求
- * 严格单调（不限步长，稀疏 RMC 也能确认）；任一可发布
- * 帧都会清候选，故攒满确认数必须是连续的候选纪元帧。 */
+ * 视为纪元候选，须连续一致 RMC 确认才重锚。一致 = 相邻
+ * 候选步长 <=300s（旧只验严格单调，+301s/+10 年/+20 年
+ * 三帧互不一致也能重锚）且候选在 3 条已接受语句内刷新
+ * （句序过期重启，与字段新鲜度同口径）；NO_FIX/坏帧/无
+ * 时间 RMC 清候选（见 nmea_parse_line 包装层），不支持的
+ * 句型交织不参与也不清除。<=300s 前跳单帧照常发布抬高
+ * 水位，属暂停恢复容忍取舍，正确帧经重锚恢复。 */
 #define NMEA_TS_SMALL_ROLLBACK_US  5000000ULL    /* 5s */
 #define NMEA_TS_FORWARD_JUMP_US    300000000ULL  /* 300s */
+#define NMEA_TS_CANDIDATE_MAX_STEP_US NMEA_TS_FORWARD_JUMP_US
 #define NMEA_TS_EPOCH_CONFIRM      3u
+
+static void nmea_ts_candidate_clear(NmeaParser* p) {
+    p->ts_candidate_count = 0;
+}
 
 /* 纪元门：返回可发布时间戳（0=本帧失效）。
  * is_rmc 时 *cache_date 指示调用方是否缓存本帧日期：
  * 回退候选缓存（GGA 组装同纪元、失效但不弃日期），前跳
  * 候选不缓存（毒化日期不得经 GGA 组装绕过纪元门）。
- * GGA 大幅偏差直接失效并弃可疑缓存日期（候选纪元内的
- * GGA 除外）；GGA 不参与纪元确认。发布即清候选：当前
- * 纪元仍在产出可发布帧时，候选纪元被证伪。 */
+ * GGA 不参与纪元确认：候选待确认且未句序过期时 GGA 时间
+ * 戳一律失效且不清除候选——候选纪元内 GGA 是预期交织
+ * （不计 ts_rollbacks），旧纪元 GGA 若照常发布并清候选，
+ * 真纪元切换（RMC 日期变、GGA 仍拼旧日期）将永不重锚
+ * 且持续发布旧日期时间戳。无候选时 GGA 大幅偏差失效并
+ * 弃可疑缓存日期。RMC 可发布帧清候选：当前纪元仍在产
+ * 出可发布帧时，候选纪元被证伪。 */
 static uint64_t nmea_ts_gate(NmeaParser* p, uint64_t ts, bool is_rmc,
                              bool* cache_date) {
     *cache_date = false;
     if (ts == 0) return 0;
     uint64_t high = p->ts_high_water;
+    uint32_t cur_seq = p->ok_seq + 1;  /* 本帧接受后的 ok_seq */
+    bool candidate_pending = p->ts_candidate_count > 0;
+    if (candidate_pending &&
+        cur_seq - p->ts_candidate_seq > NMEA_FIELD_MAX_AGE) {
+        /* 句序过期：候选不再连续，RMC 候选从本帧重启
+         * 计数（下方 count==0 路径）；GGA 日期缓存同窗
+         * 过期，组装不出时间戳也不会续命 */
+        nmea_ts_candidate_clear(p);
+        candidate_pending = false;
+    }
+    if (!is_rmc && candidate_pending) {
+        bool in_candidate_epoch =
+            ts + NMEA_TS_SMALL_ROLLBACK_US >= p->ts_candidate &&
+            ts <= p->ts_candidate + NMEA_TS_CANDIDATE_MAX_STEP_US;
+        if (in_candidate_epoch) return 0;  /* 预期交织，不计数 */
+        bool large_deviation =
+            (ts > high && ts - high > NMEA_TS_FORWARD_JUMP_US) ||
+            (ts < high && high - ts > NMEA_TS_SMALL_ROLLBACK_US);
+        if (large_deviation) {
+            /* 与两纪元都不一致：计数、弃日期、清候选 */
+            if (p->ts_rollbacks < UINT32_MAX) p->ts_rollbacks++;
+            p->last_date[0] = '\0';
+            nmea_ts_candidate_clear(p);
+        }
+        /* 旧纪元可发布形态：失效但保留候选等 RMC 裁决 */
+        return 0;
+    }
     if (high == 0 ||
         (ts >= high && ts - high <= NMEA_TS_FORWARD_JUMP_US)) {
-        p->ts_candidate_count = 0;
+        nmea_ts_candidate_clear(p);
         *cache_date = true;
         return ts;
     }
     if (ts < high && high - ts <= NMEA_TS_SMALL_ROLLBACK_US) {
         /* 乱序小回退：只失效当帧，保留缓存日期等下一帧前进 */
-        p->ts_candidate_count = 0;
+        nmea_ts_candidate_clear(p);
         *cache_date = true;
         return 0;
     }
     /* 大幅回退或前跳 */
     if (p->ts_rollbacks < UINT32_MAX) p->ts_rollbacks++;
     if (!is_rmc) {
-        bool in_candidate_epoch =
-            p->ts_candidate_count > 0 && ts < high &&
-            ts + NMEA_TS_SMALL_ROLLBACK_US >= p->ts_candidate;
-        if (!in_candidate_epoch) p->last_date[0] = '\0';
+        p->last_date[0] = '\0';
         return 0;
     }
-    if (p->ts_candidate_count > 0 && ts > p->ts_candidate) {
+    if (candidate_pending && ts > p->ts_candidate &&
+        ts - p->ts_candidate <= NMEA_TS_CANDIDATE_MAX_STEP_US) {
         p->ts_candidate_count++;
-    } else if (p->ts_candidate_count == 0 || ts != p->ts_candidate) {
-        p->ts_candidate_count = 1;  /* 新候选或与候选不一致重启 */
+    } else if (candidate_pending && ts == p->ts_candidate) {
+        /* 同秒重复帧不推进确认计数，但刷新句序年龄 */
+    } else {
+        /* 新候选、步长超帽或与候选不一致：重启计数为 1 */
+        p->ts_candidate_count = 1;
     }
-    /* ts == ts_candidate（同秒重复帧）不推进确认计数 */
     p->ts_candidate = ts;
+    p->ts_candidate_seq = cur_seq;
     if (p->ts_candidate_count >= NMEA_TS_EPOCH_CONFIRM) {
-        p->ts_candidate_count = 0;
+        nmea_ts_candidate_clear(p);
         if (p->ts_reanchors < UINT32_MAX) p->ts_reanchors++;
         *cache_date = true;
         return ts;  /* 重锚：调用方把高水位改到新纪元 */
@@ -367,7 +417,8 @@ static bool coord_pair_opt(const char* coord, const char* quad, bool is_lat,
     return nmea_coord_to_deg(coord, quad, is_lat, out);
 }
 
-int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
+static int nmea_parse_line_inner(NmeaParser* p, const char* line,
+                                 GpsData* out) {
     if (!p || !line) return NMEA_ERR_ARG;
 
     /* 整行拷贝：超长显式拒绝（旧截断前缀冒充完整句）；
@@ -649,6 +700,7 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
                 p->date_seq = p->ok_seq + 1;  /* 本帧 ok_seq 推进后对齐 */
             }
         }
+        if (!has_time) nmea_ts_candidate_clear(p);
         p->ok_seq++;
         p->last.latitude = lat;
         p->last.longitude = lon;
@@ -681,4 +733,20 @@ int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
     p->sentences_ok++;
     if (out) *out = p->last;
     return NMEA_OK;
+}
+
+int nmea_parse_line(NmeaParser* p, const char* line, GpsData* out) {
+    if (!p) return NMEA_ERR_ARG;
+    if (!line) {
+        nmea_ts_candidate_clear(p);
+        return NMEA_ERR_ARG;
+    }
+    int rc = nmea_parse_line_inner(p, line, out);
+    /* NO_FIX/坏帧隔断纪元候选连续性：候选确认必须是连续的
+     * 一致 RMC，中间夹无定位或损坏帧后重新攒满 3 条。
+     * 不支持句型（GSA/GSV 等交织）不清除。 */
+    if (rc == NMEA_ERR_FORMAT || rc == NMEA_ERR_CHECKSUM ||
+        rc == NMEA_ERR_NO_FIX)
+        nmea_ts_candidate_clear(p);
+    return rc;
 }
