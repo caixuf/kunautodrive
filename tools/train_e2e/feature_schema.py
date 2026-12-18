@@ -22,9 +22,11 @@ SAMPLE_SCHEMA_V3 = "flowengine.e2e_sample.v3"
 # 对 None 同样按全未知归一哨兵（不直用烘焙 features_v3）。
 # schema_version 必须恰为 1：未来版本同位异义、缺版本带掩码、
 # inf/nan/未知位掩码一律 None（未知），不抛异常崩数据集构建。
-# 损坏样本不捏造（R12）：烘焙 features 存在但不可解析/非有限，
-# 或原始字段（ego/obstacles/control）全缺席时 features_from_sample
-# 显式抛 ValueError，由调用方计数跳过，不用全默认值冒充观测。
+# 损坏样本不捏造（R12/R13）：烘焙 features 存在但不可解析/非有限，
+# 或原始字段（ego/obstacles/control）全缺席、在场但为垃圾
+# （数值键非有限数、障碍物条目非对象或无 x/y、容器无已知键、
+# ego 只有不进特征的 x）时 features_from_sample 显式抛
+# ValueError，由调用方计数跳过，不用全默认值冒充观测。
 # partial 掩码下未置位字段取值序：scene_context 在场值 > 烘焙
 # features_v3 场景维 > 未知哨兵，不丢弃已烘焙的观测值。
 SCENE_CONTEXT_SCHEMA_V1 = 1
@@ -384,22 +386,110 @@ def _validated_baked(sample: dict, key: str, dim: int) -> list[float] | None:
     return vals
 
 
+def _finite_number(value: object) -> bool:
+    return not isinstance(value, bool) \
+        and isinstance(value, (int, float)) \
+        and math.isfinite(value)
+
+
+# 原始观测字段表：已知数值键在场必须有限数；容器非空却一个
+# 已知键都没有 = 垃圾形态，不静默忽略洗默认值（R13）。
+_EGO_NUMERIC_KEYS = ("v", "speed", "y", "heading", "yaw_rate", "x",
+                     "lane_offset", "lane_center_y")
+# 真正进特征向量的 ego 字段（x 只定位不进特征，单独在场不算
+# 观测证据，ego={"x": 5} 不得捏造全默认样本）
+_EGO_FEATURE_KEYS = ("v", "speed", "y", "heading", "yaw_rate")
+_OBSTACLE_NUMERIC_KEYS = ("id", "x", "y", "vx", "vy", "confidence",
+                          "length", "width")
+_CONTROL_NUMERIC_KEYS = ("throttle", "brake", "steering", "steer")
+_CONTROL_FEATURE_KEYS = ("brake", "emergency_stop")
+
+
 def _require_raw_fields(sample: dict) -> None:
-    """无烘焙特征时须有原始观测字段；全缺席（只有 label 等）
-    抛错，不用 ego={}/obstacles=[] 全默认值捏造样本。"""
-    ego = sample.get("ego")
-    if isinstance(ego, dict) and any(
-            k in ego for k in ("v", "speed", "y", "heading",
-                               "yaw_rate", "x")):
-        return
-    obstacles = sample.get("obstacles")
-    if isinstance(obstacles, list) and obstacles:
-        return
-    control = sample.get("control")
-    if isinstance(control, dict) and control:
-        return
-    raise ValueError("sample has no baked features and no raw "
-                     "ego/obstacles/control fields")
+    """无烘焙特征时原始观测字段须形态合法且有特征承载证据。
+
+    全缺席（只有 label）、在场但为垃圾（ego.v="z"、
+    obstacles=["junk"]、control={"x": "z"}、obstacles 条目无
+    x/y、ego 只有不进特征的 x）一律抛错，由调用方计数跳过，
+    不经 _float 洗成全默认值捏造样本（R12/R13）。空容器
+    （ego={} 等）只在其它字段提供证据时容忍，占位语义与
+    障碍物空槽一致。scene_context 已知键与 fallback
+    features 在场同样须有限数，不洗成 0。
+    """
+    evidence = False
+
+    if "ego" in sample:
+        ego = sample["ego"]
+        if not isinstance(ego, dict):
+            raise ValueError("sample ego is not an object")
+        if ego and not any(k in ego for k in _EGO_NUMERIC_KEYS):
+            raise ValueError("sample ego has no known fields")
+        for k in _EGO_NUMERIC_KEYS:
+            if k in ego and not _finite_number(ego[k]):
+                raise ValueError(f"sample ego.{k} not finite number")
+        if any(k in ego for k in _EGO_FEATURE_KEYS):
+            evidence = True
+
+    if "obstacles" in sample:
+        obstacles = sample["obstacles"]
+        if not isinstance(obstacles, list):
+            raise ValueError("sample obstacles is not a list")
+        for obs in obstacles:
+            if not isinstance(obs, dict):
+                raise ValueError("sample obstacle is not an object")
+            for k in _OBSTACLE_NUMERIC_KEYS:
+                if k in obs and not _finite_number(obs[k]):
+                    raise ValueError(
+                        f"sample obstacle.{k} not finite number")
+            if "type" in obs and not _finite_number(obs["type"]) \
+                    and not (isinstance(obs["type"], str)
+                             and obs["type"]):
+                raise ValueError("sample obstacle.type malformed")
+            if not (_finite_number(obs.get("x"))
+                    and _finite_number(obs.get("y"))):
+                raise ValueError(
+                    "sample obstacle lacks finite x/y")
+        if obstacles:
+            evidence = True
+
+    if "control" in sample:
+        control = sample["control"]
+        if not isinstance(control, dict):
+            raise ValueError("sample control is not an object")
+        known = _CONTROL_NUMERIC_KEYS + _CONTROL_FEATURE_KEYS
+        if control and not any(k in control for k in known):
+            raise ValueError("sample control has no known fields")
+        for k in _CONTROL_NUMERIC_KEYS:
+            if k in control and not _finite_number(control[k]):
+                raise ValueError(
+                    f"sample control.{k} not finite number")
+        if "emergency_stop" in control:
+            es = control["emergency_stop"]
+            if not isinstance(es, bool) and es not in (0, 1):
+                raise ValueError(
+                    "sample control.emergency_stop malformed")
+        if any(k in control for k in _CONTROL_FEATURE_KEYS):
+            evidence = True
+
+    ctx = sample.get("scene_context")
+    if ctx is not None:
+        if not isinstance(ctx, dict):
+            raise ValueError("sample scene_context is not an object")
+        for k in _SCENE_KEYS:
+            if k in ctx and not _finite_number(ctx[k]):
+                raise ValueError(
+                    f"sample scene_context.{k} not finite number")
+
+    if "features" in sample:
+        # raw 路径 fallback：垃圾 fallback 不经 _float 洗成 0
+        feats = sample["features"]
+        if not isinstance(feats, list) or not all(
+                _finite_number(v) for v in feats):
+            raise ValueError("sample features fallback malformed")
+
+    if not evidence:
+        raise ValueError("sample has no baked features and no raw "
+                         "ego/obstacles/control fields")
 
 
 def features_from_sample(sample: dict, feature_names: list[str] | None = None) -> list[float]:
