@@ -230,6 +230,73 @@ static void test_map_json_turn_route(void) {
     PASS();
 }
 
+/* ⑨：Pass1 跳过无 id lane 后，Pass2 必须按 id 对齐 successors，
+ * 不能按 seq 顺序错位连到别的 lane；建图不完整返回 -2。 */
+static const char* NO_ID_LANE_JSON =
+    "{\"edges\":["
+    " {\"id\":0,\"lanes\":["
+    "   {\"id\":\"a.lane.1\",\"direction\":1,\"index\":1,"
+    "    \"centerline\":[[0,0],[100,0]],\"successors\":[\"c.lane.1\"]},"
+    "   {\"direction\":1,\"index\":2,"
+    "    \"centerline\":[[0,3.5],[100,3.5]],\"successors\":[\"d.lane.1\"]},"
+    "   {\"id\":\"c.lane.1\",\"direction\":1,\"index\":3,"
+    "    \"centerline\":[[100,0],[200,0]],\"successors\":[\"d.lane.1\"]}"
+    " ]},"
+    " {\"id\":1,\"lanes\":["
+    "   {\"id\":\"d.lane.1\",\"direction\":1,\"index\":1,"
+    "    \"centerline\":[[200,0],[300,0]],\"successors\":[]}"
+    " ]}"
+    "]}";
+
+static void test_map_json_no_id_lane_alignment(void) {
+    TEST("map json: no-id lane skipped, successors align by id, rc=-2");
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    int rc = router_build_from_map_json(&g, NO_ID_LANE_JSON, 8.0, &lane_count);
+    ASSERT(rc == -2, "incomplete graph must return -2 (got %d)", rc);
+    ASSERT(lane_count == 3, "3 id lanes expected (got %d)", lane_count);
+    int a = router_lane_id_in_road(&g, 0, 1, 1);
+    int c = router_lane_id_in_road(&g, 0, 1, 3);
+    int d = router_lane_id_in_road(&g, 1, 1, 1);
+    ASSERT(a >= 0 && c >= 0 && d >= 0, "lane lookup failed");
+    int has_ac = 0, has_cd = 0, has_ad = 0;
+    for (int i = 0; i < g.edge_count; i++) {
+        if (g.edges[i].type != 0) continue;
+        if (g.edges[i].from_id == a && g.edges[i].to_id == c) has_ac = 1;
+        if (g.edges[i].from_id == c && g.edges[i].to_id == d) has_cd = 1;
+        if (g.edges[i].from_id == a && g.edges[i].to_id == d) has_ad = 1;
+    }
+    ASSERT(has_ac, "a->c successor must exist (id alignment)");
+    ASSERT(has_cd, "c->d successor must exist (id alignment)");
+    ASSERT(!has_ad, "a->d must NOT exist (seq misalignment regression)");
+    RouterPath p;
+    ASSERT(router_astar(&g, a, d, &p) == 0 && p.count == 3,
+           "A* a->c->d path expected (count=%d)", p.count);
+    router_graph_free(&g);
+    PASS();
+}
+
+static const char* DUP_LANE_JSON =
+    "{\"edges\":[{\"id\":0,\"lanes\":["
+    " {\"id\":\"x.lane.1\",\"direction\":1,\"index\":1,"
+    "  \"centerline\":[[0,0],[100,0]],\"successors\":[]},"
+    " {\"id\":\"x.lane.1\",\"direction\":1,\"index\":2,"
+    "  \"centerline\":[[0,3.5],[100,3.5]],\"successors\":[]}"
+    "]}]}";
+
+static void test_map_json_duplicate_lane_id(void) {
+    TEST("map json: duplicate lane id -> rc=-2, second copy rejected");
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    int rc = router_build_from_map_json(&g, DUP_LANE_JSON, 8.0, &lane_count);
+    ASSERT(rc == -2, "duplicate lane id must return -2 (got %d)", rc);
+    ASSERT(lane_count == 1, "only first copy kept (got %d)", lane_count);
+    router_graph_free(&g);
+    PASS();
+}
+
 int main(void) {
     printf("=== scenario_router A* tests ===\n");
     test_straight_chain();
@@ -240,6 +307,8 @@ int main(void) {
     test_map_json_build_and_astar();
     test_map_json_no_cross_direction_neighbors();
     test_map_json_turn_route();
+    test_map_json_no_id_lane_alignment();
+    test_map_json_duplicate_lane_id();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

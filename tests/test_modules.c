@@ -1187,6 +1187,117 @@ static void test_scenario_free_null(void) {
     PASS();
 }
 
+/* ── ⑨ 加载失败显式化负例（2026-12-18）──────────────────────
+ * 声明的 map/route 解析失败默认 scenario_load 返回 NULL；
+ * FLOW_SCENARIO_LOAD_LENIENT=1 时降级加载且 degraded 可见。 */
+static void test_scenario_load_declared_map_missing(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* path = _write_fixture("map_missing",
+        "{\"name\":\"map_missing\",\"duration_s\":10,"
+        "\"map_file\":\"/tmp/kun9_no_such_map_xyz/map.json\","
+        "\"ego\":{\"x\":0,\"y\":-1.75},\"actors\":[]}");
+    TEST("declared map_file missing -> load fails (strict)");
+    ASSERT(scenario_load(path) == NULL,
+           "missing declared map must fail, not load without roads");
+
+    TEST("declared map_file missing -> lenient loads DEGRADED visibly");
+    setenv("FLOW_SCENARIO_LOAD_LENIENT", "1", 1);
+    ScenarioConfig* sc = scenario_load(path);
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    ASSERT(sc != NULL, "lenient mode should load degraded");
+    ASSERT(sc->load_degraded, "load_degraded must be set");
+    ASSERT(sc->load_degraded_reason[0] != '\0',
+           "degraded reason must name the failure");
+    ASSERT(sc->road_network_json == NULL,
+           "degraded load must not fabricate a road network");
+    scenario_free(sc);
+    remove(path);
+    PASS();
+}
+
+static void test_scenario_load_map_id_traversal(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* path = _write_fixture("map_id_trav",
+        "{\"name\":\"trav\",\"duration_s\":10,"
+        "\"map_id\":\"../../etc\","
+        "\"ego\":{\"x\":0,\"y\":-1.75},\"actors\":[]}");
+    TEST("map_id path traversal -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "map_id with ../ must be rejected");
+    remove(path);
+    PASS();
+}
+
+static void test_scenario_load_route_chain_missing_road(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* map_path = _write_fixture("kun9_map",
+        "{\"roads\":[{\"id\":\"r0\",\"lanes\":[{\"id\":\"r0.lane.1\","
+        "\"direction\":1,\"index\":1,\"width\":3.5,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}]}");
+    char map_abs[256];
+    snprintf(map_abs, sizeof(map_abs), "%s", map_path);
+    const char* routes_path = _write_fixture("kun9_routes",
+        "{\"routes\":[{\"id\":\"main\",\"road_chain\":[\"r0\",\"r_missing\"]}]}");
+    char routes_abs[256];
+    snprintf(routes_abs, sizeof(routes_abs), "%s", routes_path);
+    char scen[1024];
+    snprintf(scen, sizeof(scen),
+             "{\"name\":\"route_missing\",\"duration_s\":10,"
+             "\"map_file\":\"%s\",\"route_file\":\"%s\",\"route_id\":\"main\","
+             "\"ego\":{\"x\":0,\"y\":-1.75},\"actors\":[]}",
+             map_abs, routes_abs);
+    const char* path = _write_fixture("route_missing", scen);
+    TEST("route chain references missing road -> load fails (no full fallback)");
+    ASSERT(scenario_load(path) == NULL,
+           "broken route chain must fail, not fall back to full road network");
+    remove(path);
+    remove(map_abs);
+    remove(routes_abs);
+    PASS();
+}
+
+static void test_scenario_load_malformed(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* path = _write_fixture("root_array", "[1,2,3]");
+    TEST("scenario root not an object -> load fails");
+    ASSERT(scenario_load(path) == NULL, "array root must fail");
+    remove(path);
+
+    path = _write_fixture("neg_duration",
+        "{\"name\":\"neg\",\"duration_s\":-5,\"actors\":[]}");
+    TEST("negative duration_s -> load fails");
+    ASSERT(scenario_load(path) == NULL, "negative duration must fail");
+    remove(path);
+    PASS();
+}
+
+static void test_scenario_load_truncation_visible(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    /* 17 个红绿灯 > SCENARIO_MAX_TRAFFIC_LIGHTS=16 */
+    char json[4096];
+    int off = snprintf(json, sizeof(json),
+                       "{\"name\":\"trunc\",\"duration_s\":10,\"actors\":[],"
+                       "\"traffic_lights\":[");
+    for (int i = 0; i < 17; i++)
+        off += snprintf(json + off, sizeof(json) - (size_t)off,
+                        "%s{\"id\":%d,\"x\":%d,\"red_s\":10,\"yellow_s\":3,"
+                        "\"green_s\":10}", i ? "," : "", i, i * 100);
+    snprintf(json + off, sizeof(json) - (size_t)off, "]}");
+    const char* path = _write_fixture("trunc", json);
+    TEST("array over cap -> truncated counted + degraded visible");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc != NULL, "truncation alone should not fail the load");
+    ASSERT_EQ(sc->traffic_light_count, SCENARIO_MAX_TRAFFIC_LIGHTS,
+              "traffic lights capped");
+    ASSERT(sc->load_truncated_items >= 1,
+           "truncated items must be counted (got %d)",
+           sc->load_truncated_items);
+    ASSERT(sc->load_degraded, "truncation must mark load_degraded");
+    scenario_free(sc);
+    remove(path);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* NMEA 0183 Parser Tests (real GPS sensor format)             */
 /* ══════════════════════════════════════════════════════════ */
@@ -1459,6 +1570,11 @@ int main(void) {
     test_scenario_load_with_route();
     test_scenario_to_json();
     test_scenario_free_null();
+    test_scenario_load_declared_map_missing();
+    test_scenario_load_map_id_traversal();
+    test_scenario_load_route_chain_missing_road();
+    test_scenario_load_malformed();
+    test_scenario_load_truncation_visible();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */
     printf("\n═══ NMEA 0183 Parser ═══\n");

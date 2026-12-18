@@ -10,6 +10,7 @@
 #include <cjson/cJSON.h>
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,335 +36,473 @@ static char* read_file(const char* path) {
     return buf;
 }
 
-static void resolve_map_reference(cJSON* scenario, const char* scenario_path) {
-    if (!scenario || cJSON_GetObjectItemCaseSensitive(scenario, "road_network"))
-        return;
+/* ── 加载诊断（⑨ 加载失败显式化）────────────────────────────
+ * 声明了 map/route 引用却解析失败 = 加载失败，不再 WARN 后照常成功。
+ * 严格/宽容由 scenario_load 决定（FLOW_SCENARIO_LOAD_LENIENT），
+ * 这里只负责点名原因并返回 -1。 */
+typedef struct {
+    char reason[160];
+} LoadDiag;
+
+static int diag_fail(LoadDiag* diag, const char* fmt, ...) {
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (diag && diag->reason[0] == '\0')
+        snprintf(diag->reason, sizeof(diag->reason), "%s", buf);
+    LOG_ERROR("scenario", "load failed: %s", buf);
+    return -1;
+}
+
+/* map_id 白名单：单段目录名，禁止路径穿越（../、绝对路径、分隔符）。 */
+static bool map_id_valid(const char* id) {
+    if (!id || !id[0]) return false;
+    size_t n = strlen(id);
+    if (n >= 64) return false;
+    if (strcmp(id, ".") == 0 || strcmp(id, "..") == 0) return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = id[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static void scenario_dir_of(const char* scenario_path, char* base, size_t cap) {
+    const char* slash = strrchr(scenario_path, '/');
+    if (slash) {
+        size_t dir_len = (size_t)(slash - scenario_path);
+        snprintf(base, cap, "%.*s", (int)dir_len, scenario_path);
+    } else {
+        snprintf(base, cap, ".");
+    }
+}
+
+/* 按「scenario 目录 → 上一级 → cwd」候选加载 JSON。
+ * 第一个能打开的文件即胜出并打日志点名；胜出文件 JSON 非法 = 失败，
+ * 不许悄悄改用下一个候选（陈旧副本遮蔽/坏文件被掩盖）。 */
+static cJSON* load_json_candidates(const char* scenario_path, const char* rel,
+                                   const char* what, char* chosen, size_t chosen_cap,
+                                   LoadDiag* diag) {
+    char base[1024] = {0};
+    scenario_dir_of(scenario_path, base, sizeof(base));
+    char cand[3][1024];
+    snprintf(cand[0], sizeof(cand[0]), "%s/%s", base, rel);
+    snprintf(cand[1], sizeof(cand[1]), "%s/../%s", base, rel);
+    snprintf(cand[2], sizeof(cand[2]), "%s", rel);
+    for (int i = 0; i < 3; i++) {
+        char* content = read_file(cand[i]);
+        if (!content) continue;
+        cJSON* doc = cJSON_Parse(content);
+        free(content);
+        if (!doc) {
+            diag_fail(diag, "%s '%s' contains invalid JSON", what, cand[i]);
+            return NULL;
+        }
+        snprintf(chosen, chosen_cap, "%s", cand[i]);
+        LOG_INFO("scenario", "%s resolved: '%s' (candidate %d/3)", what, cand[i], i + 1);
+        return doc;
+    }
+    diag_fail(diag, "%s '%s' could not be opened (tried scenario dir / parent / cwd)",
+              what, rel);
+    return NULL;
+}
+
+static int cmp_str_ptr(const void* a, const void* b) {
+    return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+
+/* roads 结构校验：非空数组、条目全为带字符串 id 的对象、id 不重复。
+ * 非对象条目旧实现静默跳过且 index 递增错位 id，重复 id 时 chain
+ * 查找取第一个——都属拓扑悄悄变样，严格模式直接失败。 */
+static int validate_roads(cJSON* roads, const char* map_path, LoadDiag* diag) {
+    if (!cJSON_IsArray(roads) || cJSON_GetArraySize(roads) == 0)
+        return diag_fail(diag, "map '%s' has no roads array", map_path);
+    int n = cJSON_GetArraySize(roads);
+    const char** ids = (const char**)malloc((size_t)n * sizeof(char*));
+    if (!ids) return diag_fail(diag, "out of memory validating map '%s'", map_path);
+    int rc = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON* road = cJSON_GetArrayItem(roads, i);
+        cJSON* rid = cJSON_IsObject(road)
+            ? cJSON_GetObjectItemCaseSensitive(road, "id") : NULL;
+        if (!cJSON_IsString(rid) || !rid->valuestring || !rid->valuestring[0]) {
+            rc = diag_fail(diag, "map '%s' roads[%d] is not an object with a string id",
+                           map_path, i);
+            break;
+        }
+        ids[i] = rid->valuestring;
+    }
+    if (rc == 0) {
+        qsort(ids, (size_t)n, sizeof(char*), cmp_str_ptr);
+        for (int i = 1; i < n; i++) {
+            if (strcmp(ids[i - 1], ids[i]) == 0) {
+                rc = diag_fail(diag, "map '%s' has duplicate road id '%s'",
+                               map_path, ids[i]);
+                break;
+            }
+        }
+    }
+    free(ids);
+    return rc;
+}
+
+static cJSON* find_route_by_id(cJSON* routes_arr, const char* route_id) {
+    cJSON* r = NULL;
+    cJSON_ArrayForEach(r, routes_arr) {
+        cJSON* rid = cJSON_IsObject(r)
+            ? cJSON_GetObjectItemCaseSensitive(r, "id") : NULL;
+        if (cJSON_IsString(rid) && rid->valuestring &&
+            strcmp(rid->valuestring, route_id) == 0)
+            return r;
+    }
+    return NULL;
+}
+
+/* 在 roads 中按字符串 id 查 road，返回全量索引（-1=缺失）。 */
+static int find_road_index(cJSON* roads, const char* road_id) {
+    int idx = 0;
+    cJSON* road = NULL;
+    cJSON_ArrayForEach(road, roads) {
+        cJSON* rid = cJSON_IsObject(road)
+            ? cJSON_GetObjectItemCaseSensitive(road, "id") : NULL;
+        if (cJSON_IsString(rid) && rid->valuestring &&
+            strcmp(rid->valuestring, road_id) == 0)
+            return idx;
+        idx++;
+    }
+    return -1;
+}
+
+/* 解析场景声明的 map/route 引用并注入 road_network。
+ * @return 0=成功（含未声明 map 的旧格式场景）；-1=声明了却解析失败。 */
+static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
+                                 LoadDiag* diag) {
+    if (!scenario) return diag_fail(diag, "internal: NULL scenario document");
+    if (cJSON_GetObjectItemCaseSensitive(scenario, "road_network"))
+        return 0;  /* 内嵌 road_network 为准（存量无 map+内嵌并存） */
+
+    cJSON* jmap = cJSON_GetObjectItemCaseSensitive(scenario, "map_file");
+    cJSON* jid = cJSON_GetObjectItemCaseSensitive(scenario, "map_id");
+    cJSON* jroute_file = cJSON_GetObjectItemCaseSensitive(scenario, "route_file");
+    cJSON* jroute_id = cJSON_GetObjectItemCaseSensitive(scenario, "route_id");
+    cJSON* jnpc_routes = cJSON_GetObjectItemCaseSensitive(scenario, "npc_routes");
+
+    if (!jmap && !jid) {
+        if (jroute_file || jroute_id || jnpc_routes)
+            return diag_fail(diag, "route/npc_routes declared without map_file/map_id");
+        return 0;  /* 未声明地图：旧格式直道场景，合法 */
+    }
 
     /* ── 找 map.json 文件 ─────────────────────────────────── */
     char map_path[1024] = {0};
     cJSON* map = NULL;
-
-    cJSON* jmap = cJSON_GetObjectItemCaseSensitive(scenario, "map_file");
-    if (cJSON_IsString(jmap) && jmap->valuestring) {
-        /* 与 json_to_xodr.load_scenario 同款候选路径：scenario 目录下 → 上一级 →
-         * cwd。map_file 既可能是相对项目根的 "maps/<id>/map.json"，也可能是相对
-         * scenario 目录的 "../maps/<id>/map.json"（如 scenarios/city_*_map.json）。
-         * 旧实现只拼 scenarios/../<map_file>，对 "../maps/..." 会叠成 ../../ 打不开
-         * （road_network 从未注入，A* 无图可建），此 bug 连带影响 lane_count/type。 */
-        const char* slash = strrchr(scenario_path, '/');
-        char base[1024] = {0};
-        if (slash) {
-            size_t dir_len = (size_t)(slash - scenario_path);
-            snprintf(base, sizeof(base), "%.*s", (int)dir_len, scenario_path);
-        } else {
-            snprintf(base, sizeof(base), ".");
-        }
-        char cand[3][1024];
-        snprintf(cand[0], sizeof(cand[0]), "%s/%s", base, jmap->valuestring);
-        snprintf(cand[1], sizeof(cand[1]), "%s/../%s", base, jmap->valuestring);
-        snprintf(cand[2], sizeof(cand[2]), "%s", jmap->valuestring);
-        for (int i = 0; i < 3; i++) {
-            char* c = read_file(cand[i]);
-            if (c) {
-                map = cJSON_Parse(c);
-                free(c);
-                if (map) { snprintf(map_path, sizeof(map_path), "%s", cand[i]); break; }
-                cJSON_Delete(map);
-                map = NULL;
-            }
-        }
-        if (!map) {
-            LOG_WARN("scenario", "map reference '%s' could not be opened "
-                     "(tried scenario dir / parent / cwd)", jmap->valuestring);
-            return;
-        }
+    if (jmap) {
+        if (!cJSON_IsString(jmap) || !jmap->valuestring || !jmap->valuestring[0])
+            return diag_fail(diag, "map_file declared but not a non-empty string");
+        map = load_json_candidates(scenario_path, jmap->valuestring, "map reference",
+                                   map_path, sizeof(map_path), diag);
+        if (!map) return -1;
     } else {
-        cJSON* jid = cJSON_GetObjectItemCaseSensitive(scenario, "map_id");
-        if (!cJSON_IsString(jid) || !jid->valuestring) return;
-        const char* slash = strrchr(scenario_path, '/');
-        if (slash) {
-            size_t dir_len = (size_t)(slash - scenario_path);
-            snprintf(map_path, sizeof(map_path), "%.*s/../maps/%s/map.json",
-                     (int)dir_len, scenario_path, jid->valuestring);
-        } else {
-            snprintf(map_path, sizeof(map_path), "maps/%s/map.json", jid->valuestring);
-        }
+        if (!cJSON_IsString(jid) || !map_id_valid(jid->valuestring))
+            return diag_fail(diag, "map_id '%s' is not a valid map directory name "
+                             "(allowed: [A-Za-z0-9_-], no path traversal)",
+                             cJSON_IsString(jid) && jid->valuestring
+                                 ? jid->valuestring : "(non-string)");
+        char base[1024] = {0};
+        scenario_dir_of(scenario_path, base, sizeof(base));
+        snprintf(map_path, sizeof(map_path), "%s/../maps/%s/map.json",
+                 base, jid->valuestring);
         char* content = read_file(map_path);
-        if (!content) {
-            LOG_WARN("scenario", "map reference '%s' could not be opened", map_path);
-            return;
-        }
+        if (!content)
+            return diag_fail(diag, "map reference '%s' could not be opened", map_path);
         map = cJSON_Parse(content);
         free(content);
-        if (!map) {
-            LOG_WARN("scenario", "map reference '%s' contains invalid JSON", map_path);
-            return;
-        }
+        if (!map)
+            return diag_fail(diag, "map reference '%s' contains invalid JSON", map_path);
     }
 
     cJSON* roads = cJSON_GetObjectItemCaseSensitive(map, "roads");
-    if (!cJSON_IsArray(roads) || cJSON_GetArraySize(roads) == 0) {
-        LOG_WARN("scenario", "map '%s' has no roads array", map_path);
+    if (validate_roads(roads, map_path, diag) != 0) {
         cJSON_Delete(map);
-        return;
+        return -1;
     }
 
     /* npc_routes 需要从**全量** roads 里查链；过滤会把 map.roads 整个替换掉
      * （原数组被 cJSON_DeleteItemFromObjectCaseSensitive 释放），故先深拷贝一份。 */
     cJSON* full_roads = cJSON_Duplicate(roads, 1);
+    cJSON* routes_doc = NULL;
+    int rc = -1;
 
     /* route_file/route_id：按 json_to_xodr 同款语义把 roads 过滤到 road_chain 顺序。
      * 保证注入的 road_network 与 json_to_xodr 生成的 xodr 是同一套 road 集合、
      * 同一套数字 id（legacy_id 或过滤后索引）——A* 输出才能直接映射回 esmini。
-     * 过滤失败（缺 route / chain 引用缺失 road）时回退全量 roads，不阻断场景加载。 */
-    cJSON* jroute_file = cJSON_GetObjectItemCaseSensitive(scenario, "route_file");
-    cJSON* jroute_id  = cJSON_GetObjectItemCaseSensitive(scenario, "route_id");
-    /* 主链过滤是否成功：失败时 map.roads 仍是全量、且没有 legacy_id 字段，
-     * npc_routes 的"已存在"判断会恒 false → 每段路被重复追加。 */
+     * 过滤失败（缺 route / chain 引用缺失 road）= 加载失败，
+     * 不许回退全量 roads 冒充成功（拓扑与 road id 语义全变）。 */
     bool roads_filtered = false;
-    if (cJSON_IsString(jroute_file) && jroute_file->valuestring &&
-        cJSON_IsString(jroute_id) && jroute_id->valuestring) {
-        char routes_path[1024] = {0};
-        const char* slash = strrchr(scenario_path, '/');
-        char rbase[1024] = {0};
-        if (slash) {
-            size_t dir_len = (size_t)(slash - scenario_path);
-            snprintf(rbase, sizeof(rbase), "%.*s", (int)dir_len, scenario_path);
-        } else {
-            snprintf(rbase, sizeof(rbase), ".");
+    if (jroute_file || jroute_id) {
+        if (!cJSON_IsString(jroute_file) || !jroute_file->valuestring ||
+            !jroute_file->valuestring[0] ||
+            !cJSON_IsString(jroute_id) || !jroute_id->valuestring ||
+            !jroute_id->valuestring[0]) {
+            diag_fail(diag, "route_file and route_id must both be non-empty strings");
+            goto done;
         }
-        char rcand[3][1024];
-        snprintf(rcand[0], sizeof(rcand[0]), "%s/%s", rbase, jroute_file->valuestring);
-        snprintf(rcand[1], sizeof(rcand[1]), "%s/../%s", rbase, jroute_file->valuestring);
-        snprintf(rcand[2], sizeof(rcand[2]), "%s", jroute_file->valuestring);
-        char* routes_content = NULL;
-        for (int i = 0; i < 3; i++) {
-            routes_content = read_file(rcand[i]);
-            if (routes_content) {
-                snprintf(routes_path, sizeof(routes_path), "%s", rcand[i]);
+        char routes_path[1024] = {0};
+        routes_doc = load_json_candidates(scenario_path, jroute_file->valuestring,
+                                          "route file", routes_path,
+                                          sizeof(routes_path), diag);
+        if (!routes_doc) goto done;
+        cJSON* routes_arr = cJSON_GetObjectItemCaseSensitive(routes_doc, "routes");
+        if (!cJSON_IsArray(routes_arr)) {
+            diag_fail(diag, "route file '%s' has no routes array", routes_path);
+            goto done;
+        }
+        cJSON* selected = find_route_by_id(routes_arr, jroute_id->valuestring);
+        if (!selected) {
+            diag_fail(diag, "route '%s' not found in '%s'",
+                      jroute_id->valuestring, routes_path);
+            goto done;
+        }
+        cJSON* chain = cJSON_GetObjectItemCaseSensitive(selected, "road_chain");
+        if (!cJSON_IsArray(chain) || cJSON_GetArraySize(chain) == 0) {
+            diag_fail(diag, "route '%s' has no road_chain", jroute_id->valuestring);
+            goto done;
+        }
+        cJSON* filtered = cJSON_CreateArray();
+        int cn = cJSON_GetArraySize(chain);
+        bool chain_ok = true;
+        for (int ci = 0; ci < cn; ci++) {
+            cJSON* jr = cJSON_GetArrayItem(chain, ci);
+            if (!cJSON_IsString(jr) || !jr->valuestring) {
+                diag_fail(diag, "route '%s' road_chain[%d] is not a string",
+                          jroute_id->valuestring, ci);
+                chain_ok = false;
                 break;
             }
+            int found_full_idx = find_road_index(roads, jr->valuestring);
+            if (found_full_idx < 0) {
+                diag_fail(diag, "route '%s' chain references missing road '%s'",
+                          jroute_id->valuestring, jr->valuestring);
+                chain_ok = false;
+                break;
+            }
+            /* 注入 legacy_id = map.json 全量索引（P0，2026-08）：
+             * json_to_xodr 全量导出时 xodr road id = 全量索引（map.json 原序），
+             * C 侧过滤后 road_network 必须沿用同一套 id —— 否则 A* 输出的
+             * road_chain（过滤序 0..n-1）映射到 xodr 会错配到别的道路
+             * （OSM main 链 9 段在 map.json 里散落分布，过滤序 ≠ 全量序）。 */
+            cJSON* dup = cJSON_Duplicate(cJSON_GetArrayItem(roads, found_full_idx), 1);
+            cJSON_DeleteItemFromObjectCaseSensitive(dup, "legacy_id");
+            cJSON_AddNumberToObject(dup, "legacy_id", found_full_idx);
+            cJSON_AddItemToArray(filtered, dup);
         }
-        if (routes_content) {
-            cJSON* routes_doc = cJSON_Parse(routes_content);
-            free(routes_content);
-            cJSON* selected = NULL;
-            cJSON* routes_arr = routes_doc
-                ? cJSON_GetObjectItemCaseSensitive(routes_doc, "routes") : NULL;
-            if (cJSON_IsArray(routes_arr)) {
-                cJSON* r = NULL;
-                cJSON_ArrayForEach(r, routes_arr) {
-                    cJSON* rid = r ? cJSON_GetObjectItemCaseSensitive(r, "id") : NULL;
-                    if (cJSON_IsString(rid) && rid->valuestring &&
-                        strcmp(rid->valuestring, jroute_id->valuestring) == 0) {
-                        selected = r;
+        if (!chain_ok) {
+            cJSON_Delete(filtered);
+            goto done;
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(map, "roads");
+        cJSON_AddItemToObject(map, "roads", filtered);
+        roads = cJSON_GetObjectItemCaseSensitive(map, "roads");
+        roads_filtered = true;
+        LOG_INFO("scenario", "map '%s' roads filtered to route '%s' (%d road(s))",
+                 map_path, jroute_id->valuestring, cJSON_GetArraySize(roads));
+    }
+
+    /* ── 方向三：NPC 多 OD 路线（npc_routes）──
+     * 把每条 NPC route 的 road_chain 也并入 road_network（按 legacy_id
+     * 去重），并记录 legacy id 链，供 flowsim 建独立 Route。
+     * 声明了却查不到 route/road = 加载失败，不许静默少一条链。 */
+    if (jnpc_routes && !(cJSON_IsArray(jnpc_routes) &&
+                         cJSON_GetArraySize(jnpc_routes) == 0)) {
+        if (!cJSON_IsArray(jnpc_routes)) {
+            diag_fail(diag, "npc_routes declared but not an array");
+            goto done;
+        }
+        if (cJSON_GetArraySize(jnpc_routes) > SCENARIO_MAX_NPC_ROUTES) {
+            diag_fail(diag, "npc_routes has %d entries > SCENARIO_MAX_NPC_ROUTES=%d",
+                      cJSON_GetArraySize(jnpc_routes), SCENARIO_MAX_NPC_ROUTES);
+            goto done;
+        }
+        cJSON* routes_arr = routes_doc
+            ? cJSON_GetObjectItemCaseSensitive(routes_doc, "routes") : NULL;
+        if (!cJSON_IsArray(routes_arr)) {
+            diag_fail(diag, "npc_routes declared without a resolvable route_file");
+            goto done;
+        }
+        cJSON* chains_out = cJSON_CreateArray();
+        bool npc_ok = true;
+        cJSON* rn = NULL;
+        cJSON_ArrayForEach(rn, jnpc_routes) {
+            if (!cJSON_IsString(rn) || !rn->valuestring) {
+                diag_fail(diag, "npc_routes entry is not a string");
+                npc_ok = false;
+                break;
+            }
+            cJSON* sel = find_route_by_id(routes_arr, rn->valuestring);
+            cJSON* nchain = sel
+                ? cJSON_GetObjectItemCaseSensitive(sel, "road_chain") : NULL;
+            if (!cJSON_IsArray(nchain) || cJSON_GetArraySize(nchain) == 0) {
+                diag_fail(diag, "npc_route '%s' not found or has no road_chain",
+                          rn->valuestring);
+                npc_ok = false;
+                break;
+            }
+            cJSON* legacy_chain = cJSON_CreateArray();
+            cJSON* jr = NULL;
+            cJSON_ArrayForEach(jr, nchain) {
+                if (!cJSON_IsString(jr) || !jr->valuestring) {
+                    diag_fail(diag, "npc_route '%s' road_chain entry is not a string",
+                              rn->valuestring);
+                    npc_ok = false;
+                    break;
+                }
+                int found_idx = find_road_index(full_roads, jr->valuestring);
+                if (found_idx < 0) {
+                    diag_fail(diag, "npc_route '%s' chain references missing road '%s'",
+                              rn->valuestring, jr->valuestring);
+                    npc_ok = false;
+                    break;
+                }
+                cJSON_AddItemToArray(legacy_chain, cJSON_CreateNumber(found_idx));
+                /* 已并入（ego 链与 npc 链共道）→ 不重复加。 */
+                int present = 0;
+                cJSON* fr = NULL;
+                cJSON_ArrayForEach(fr, roads) {
+                    cJSON* lid = fr ? cJSON_GetObjectItemCaseSensitive(
+                        fr, "legacy_id") : NULL;
+                    if (cJSON_IsNumber(lid) && (int)lid->valuedouble == found_idx) {
+                        present = 1;
                         break;
                     }
                 }
-            }
-            cJSON* chain = selected
-                ? cJSON_GetObjectItemCaseSensitive(selected, "road_chain") : NULL;
-            if (cJSON_IsArray(chain)) {
-                cJSON* filtered = cJSON_CreateArray();
-                int missing = 0;
-                int cn = cJSON_GetArraySize(chain);
-                for (int ci = 0; ci < cn && !missing; ci++) {
-                    cJSON* jr = cJSON_GetArrayItem(chain, ci);
-                    if (!cJSON_IsString(jr) || !jr->valuestring) { missing = 1; break; }
-                    cJSON* found = NULL;
-                    int found_full_idx = -1;
-                    int full_idx = 0;
-                    cJSON* road = NULL;
-                    cJSON_ArrayForEach(road, roads) {
-                        cJSON* rid2 = road ? cJSON_GetObjectItemCaseSensitive(road, "id") : NULL;
-                        if (cJSON_IsString(rid2) && rid2->valuestring &&
-                            strcmp(rid2->valuestring, jr->valuestring) == 0) {
-                            found = road;
-                            found_full_idx = full_idx;
-                            break;
-                        }
-                        full_idx++;
-                    }
-                    if (!found) { missing = 1; break; }
-                    /* 注入 legacy_id = map.json 全量索引（P0，2026-08）：
-                     * json_to_xodr 全量导出时 xodr road id = 全量索引（map.json 原序），
-                     * C 侧过滤后 road_network 必须沿用同一套 id —— 否则 A* 输出的
-                     * road_chain（过滤序 0..n-1）映射到 xodr 会错配到别的道路
-                     * （OSM main 链 9 段在 map.json 里散落分布，过滤序 ≠ 全量序）。 */
-                    cJSON* dup = cJSON_Duplicate(found, 1);
+                if (roads_filtered && !present) {
+                    cJSON* dup = cJSON_Duplicate(
+                        cJSON_GetArrayItem(full_roads, found_idx), 1);
                     cJSON_DeleteItemFromObjectCaseSensitive(dup, "legacy_id");
-                    cJSON_AddNumberToObject(dup, "legacy_id", found_full_idx);
-                    cJSON_AddItemToArray(filtered, dup);
-                }
-                if (!missing && cJSON_GetArraySize(filtered) > 0) {
-                    cJSON_DeleteItemFromObjectCaseSensitive(map, "roads");
-                    cJSON_AddItemToObject(map, "roads", filtered);
-                    roads = cJSON_GetObjectItemCaseSensitive(map, "roads");
-                    roads_filtered = true;
-                    LOG_INFO("scenario", "map '%s' roads filtered to route '%s' (%d road(s))",
-                             map_path, jroute_id->valuestring, cJSON_GetArraySize(roads));
-                } else {
-                    cJSON_Delete(filtered);
-                    if (missing)
-                        LOG_WARN("scenario", "route '%s' chain references missing road — "
-                                 "keep full roads", jroute_id->valuestring);
+                    cJSON_AddNumberToObject(dup, "legacy_id", found_idx);
+                    cJSON_AddItemToArray(roads, dup);
                 }
             }
-            /* ── 方向三：NPC 多 OD 路线（npc_routes）──
-                 * 把每条 NPC route 的 road_chain 也并入 road_network（按
-                 * legacy_id 去重），并记录 legacy id 链，供 flowsim 建
-                 * 独立 Route。ego 仍走 route_id 指定的主链。 */
-                cJSON* jnpc_routes =
-                    cJSON_GetObjectItemCaseSensitive(scenario, "npc_routes");
-                if (cJSON_IsArray(jnpc_routes) && cJSON_IsArray(routes_arr)) {
-                    cJSON* chains_out = cJSON_CreateArray();
-                    cJSON* rn = NULL;
-                    cJSON_ArrayForEach(rn, jnpc_routes) {
-                        if (!cJSON_IsString(rn) || !rn->valuestring) continue;
-                        cJSON* sel = NULL;
-                        cJSON* cand = NULL;
-                        cJSON_ArrayForEach(cand, routes_arr) {
-                            cJSON* cid = cJSON_GetObjectItemCaseSensitive(cand, "id");
-                            if (cJSON_IsString(cid) && cid->valuestring &&
-                                strcmp(cid->valuestring, rn->valuestring) == 0) {
-                                sel = cand; break;
-                            }
-                        }
-                        cJSON* nchain = sel
-                            ? cJSON_GetObjectItemCaseSensitive(sel, "road_chain") : NULL;
-                        if (!cJSON_IsArray(nchain)) continue;
-                        cJSON* legacy_chain = cJSON_CreateArray();
-                        cJSON* jr = NULL;
-                        cJSON_ArrayForEach(jr, nchain) {
-                            if (!cJSON_IsString(jr) || !jr->valuestring) continue;
-                            int full_idx = 0, found_idx = -1;
-                            cJSON* road2 = NULL;
-                            cJSON_ArrayForEach(road2, full_roads) {
-                                cJSON* rid3 = road2
-                                    ? cJSON_GetObjectItemCaseSensitive(road2, "id") : NULL;
-                                if (cJSON_IsString(rid3) && rid3->valuestring &&
-                                    strcmp(rid3->valuestring, jr->valuestring) == 0) {
-                                    found_idx = full_idx; break;
-                                }
-                                full_idx++;
-                            }
-                            if (found_idx < 0) continue;
-                            cJSON_AddItemToArray(legacy_chain,
-                                                 cJSON_CreateNumber(found_idx));
-                            /* 已并入（ego 链与 npc 链共道）→ 不重复加。 */
-                            int present = 0;
-                            cJSON* fr = NULL;
-                            cJSON_ArrayForEach(fr, roads) {
-                                cJSON* lid = fr ? cJSON_GetObjectItemCaseSensitive(
-                                    fr, "legacy_id") : NULL;
-                                if (cJSON_IsNumber(lid) &&
-                                    (int)lid->valuedouble == found_idx) {
-                                    present = 1; break;
-                                }
-                            }
-                            if (roads_filtered && !present) {
-                                cJSON* dup = cJSON_Duplicate(
-                                    cJSON_GetArrayItem(full_roads, found_idx), 1);
-                                cJSON_DeleteItemFromObjectCaseSensitive(dup, "legacy_id");
-                                cJSON_AddNumberToObject(dup, "legacy_id", found_idx);
-                                cJSON_AddItemToArray(roads, dup);
-                            }
-                        }
-                        if (cJSON_GetArraySize(legacy_chain) > 0)
-                            cJSON_AddItemToArray(chains_out, legacy_chain);
-                        else
-                            cJSON_Delete(legacy_chain);
-                    }
-                    if (cJSON_GetArraySize(chains_out) > 0) {
-                        cJSON_AddItemToObject(map, "npc_route_chains", chains_out);
-                        LOG_INFO("scenario",
-                                 "npc_routes: %d chain(s) merged into road network",
-                                 cJSON_GetArraySize(chains_out));
-                    } else {
-                        cJSON_Delete(chains_out);
-                    }
-                }
-            if (routes_doc) cJSON_Delete(routes_doc);
+            if (!npc_ok) {
+                cJSON_Delete(legacy_chain);
+                break;
+            }
+            cJSON_AddItemToArray(chains_out, legacy_chain);
+        }
+        if (!npc_ok) {
+            cJSON_Delete(chains_out);
+            goto done;
+        }
+        if (cJSON_GetArraySize(chains_out) > 0) {
+            cJSON_AddItemToObject(map, "npc_route_chains", chains_out);
+            LOG_INFO("scenario", "npc_routes: %d chain(s) merged into road network",
+                     cJSON_GetArraySize(chains_out));
         } else {
-            LOG_WARN("scenario", "route file '%s' could not be opened — keep full roads",
-                     routes_path);
+            cJSON_Delete(chains_out);
         }
     }
 
-    cJSON* edges = cJSON_CreateArray();
-    int index = 0;
-    cJSON* road = NULL;
-    cJSON_ArrayForEach(road, roads) {
-        if (!cJSON_IsObject(road)) continue;
-        cJSON* edge = cJSON_Duplicate(road, 1);
-        cJSON* centerline = cJSON_GetObjectItemCaseSensitive(edge, "centerline");
-        if (centerline && !cJSON_GetObjectItemCaseSensitive(edge, "nodes")) {
-            cJSON_AddItemToObject(edge, "nodes", cJSON_Duplicate(centerline, 1));
-        }
-        cJSON* lanes = cJSON_GetObjectItemCaseSensitive(edge, "lanes");
-        if (cJSON_IsArray(lanes)) {
-            int lane_count = cJSON_GetArraySize(lanes);
-            cJSON* lane0 = cJSON_GetArrayItem(lanes, 0);
-            cJSON* width = cJSON_IsObject(lane0)
-                ? cJSON_GetObjectItemCaseSensitive(lane0, "width") : NULL;
-            double lane_width = cJSON_IsNumber(width) ? width->valuedouble : 0.0;
-            /* 保留 lanes[]（含 id/direction/successors）供运行时 A* 建图；
-             * 另加 lane_count 数字字段供 edges[0].lanes 计数消费方使用。
-             * json_to_xodr.py 会自行重读 map.json，不受此注入形状影响。 */
-            cJSON_AddNumberToObject(edge, "lane_count", lane_count);
-            if (lane_width > 0.0) {
-                cJSON_DeleteItemFromObjectCaseSensitive(edge, "lane_width");
-                cJSON_AddNumberToObject(edge, "lane_width", lane_width);
+    {
+        cJSON* edges = cJSON_CreateArray();
+        int index = 0;
+        cJSON* road = NULL;
+        cJSON_ArrayForEach(road, roads) {
+            /* validate_roads 已保证条目全为对象，不再静默跳过错位 id。 */
+            cJSON* edge = cJSON_Duplicate(road, 1);
+            cJSON* centerline = cJSON_GetObjectItemCaseSensitive(edge, "centerline");
+            if (centerline && !cJSON_GetObjectItemCaseSensitive(edge, "nodes")) {
+                cJSON_AddItemToObject(edge, "nodes", cJSON_Duplicate(centerline, 1));
             }
+            cJSON* lanes = cJSON_GetObjectItemCaseSensitive(edge, "lanes");
+            if (cJSON_IsArray(lanes)) {
+                int lane_count = cJSON_GetArraySize(lanes);
+                cJSON* lane0 = cJSON_GetArrayItem(lanes, 0);
+                cJSON* width = cJSON_IsObject(lane0)
+                    ? cJSON_GetObjectItemCaseSensitive(lane0, "width") : NULL;
+                double lane_width = cJSON_IsNumber(width) ? width->valuedouble : 0.0;
+                /* 保留 lanes[]（含 id/direction/successors）供运行时 A* 建图；
+                 * 另加 lane_count 数字字段供 edges[0].lanes 计数消费方使用。
+                 * json_to_xodr.py 会自行重读 map.json，不受此注入形状影响。 */
+                cJSON_AddNumberToObject(edge, "lane_count", lane_count);
+                if (lane_width > 0.0) {
+                    cJSON_DeleteItemFromObjectCaseSensitive(edge, "lane_width");
+                    cJSON_AddNumberToObject(edge, "lane_width", lane_width);
+                }
+            }
+            cJSON_DeleteItemFromObjectCaseSensitive(edge, "id");
+            cJSON* legacy_id = cJSON_GetObjectItemCaseSensitive(edge, "legacy_id");
+            int id = cJSON_IsNumber(legacy_id) ? (int)legacy_id->valuedouble : index;
+            cJSON_DeleteItemFromObjectCaseSensitive(edge, "legacy_id");
+            cJSON_AddNumberToObject(edge, "id", id);
+            cJSON_AddItemToArray(edges, edge);
+            index++;
         }
-        cJSON_DeleteItemFromObjectCaseSensitive(edge, "id");
-        cJSON* legacy_id = cJSON_GetObjectItemCaseSensitive(edge, "legacy_id");
-        int id = cJSON_IsNumber(legacy_id) ? (int)legacy_id->valuedouble : index;
-        cJSON_DeleteItemFromObjectCaseSensitive(edge, "legacy_id");
-        cJSON_AddNumberToObject(edge, "id", id);
-        cJSON_AddItemToArray(edges, edge);
-        index++;
-    }
-    cJSON* network = cJSON_CreateObject();
-    cJSON_AddItemToObject(network, "edges", edges);
-    cJSON* extra = cJSON_GetObjectItemCaseSensitive(map, "cross_roads");
-    if (extra) cJSON_AddItemToObject(network, "cross_roads", cJSON_Duplicate(extra, 1));
-    extra = cJSON_GetObjectItemCaseSensitive(map, "junctions");
-    if (extra) cJSON_AddItemToObject(network, "junctions", cJSON_Duplicate(extra, 1));
-    /* 方向三：NPC 多 OD 链（legacy road id 数组），flowsim 据此建 Route。 */
-    extra = cJSON_GetObjectItemCaseSensitive(map, "npc_route_chains");
-    if (extra) cJSON_AddItemToObject(network, "npc_route_chains",
-                                     cJSON_Duplicate(extra, 1));
-    /* 建筑：单源真相（footprint+height+x+y+rotation）。随 road_network_json 一起
-     * 保留，flowsim 初始化阶段直接解析为静态碰撞/遮挡体，与路由共用同一 JSON 通道。 */
-    extra = cJSON_GetObjectItemCaseSensitive(map, "buildings");
-    if (extra) cJSON_AddItemToObject(network, "buildings", cJSON_Duplicate(extra, 1));
-    cJSON_AddItemToObject(scenario, "road_network", network);
+        cJSON* network = cJSON_CreateObject();
+        cJSON_AddItemToObject(network, "edges", edges);
+        cJSON* extra = cJSON_GetObjectItemCaseSensitive(map, "cross_roads");
+        if (extra) cJSON_AddItemToObject(network, "cross_roads", cJSON_Duplicate(extra, 1));
+        extra = cJSON_GetObjectItemCaseSensitive(map, "junctions");
+        if (extra) cJSON_AddItemToObject(network, "junctions", cJSON_Duplicate(extra, 1));
+        /* 方向三：NPC 多 OD 链（legacy road id 数组），flowsim 据此建 Route。 */
+        extra = cJSON_GetObjectItemCaseSensitive(map, "npc_route_chains");
+        if (extra) cJSON_AddItemToObject(network, "npc_route_chains",
+                                         cJSON_Duplicate(extra, 1));
+        /* 建筑：单源真相（footprint+height+x+y+rotation）。随 road_network_json 一起
+         * 保留，flowsim 初始化阶段直接解析为静态碰撞/遮挡体，与路由共用同一 JSON 通道。 */
+        extra = cJSON_GetObjectItemCaseSensitive(map, "buildings");
+        if (extra) cJSON_AddItemToObject(network, "buildings", cJSON_Duplicate(extra, 1));
+        cJSON_AddItemToObject(scenario, "road_network", network);
 
-    const char* static_fields[] = {"traffic_lights", "stop_lines", "construction_zones"};
-    cJSON* landmarks = cJSON_GetObjectItemCaseSensitive(map, "landmarks");
-    for (size_t i = 0; i < sizeof(static_fields) / sizeof(static_fields[0]); i++) {
-        if (cJSON_GetObjectItemCaseSensitive(scenario, static_fields[i])) continue;
-        extra = landmarks ? cJSON_GetObjectItemCaseSensitive(landmarks, static_fields[i]) : NULL;
-        if (extra) cJSON_AddItemToObject(scenario, static_fields[i], cJSON_Duplicate(extra, 1));
+        const char* static_fields[] = {"traffic_lights", "stop_lines", "construction_zones"};
+        cJSON* landmarks = cJSON_GetObjectItemCaseSensitive(map, "landmarks");
+        for (size_t i = 0; i < sizeof(static_fields) / sizeof(static_fields[0]); i++) {
+            if (cJSON_GetObjectItemCaseSensitive(scenario, static_fields[i])) continue;
+            extra = landmarks ? cJSON_GetObjectItemCaseSensitive(landmarks, static_fields[i]) : NULL;
+            if (extra) cJSON_AddItemToObject(scenario, static_fields[i], cJSON_Duplicate(extra, 1));
+        }
+        LOG_INFO("scenario", "resolved map '%s' (%d road(s))", map_path, index);
+        rc = 0;
     }
-    LOG_INFO("scenario", "resolved map '%s' (%d road(s))", map_path, index);
+
+done:
+    if (routes_doc) cJSON_Delete(routes_doc);
     if (full_roads) cJSON_Delete(full_roads);
     cJSON_Delete(map);
+    return rc;
 }
 
 /* ── 公共 API ─────────────────────────────────────────────── */
 
+/* 数组超上限统一截断：告警点名 + 计数进 load_truncated_items，
+ * 并置 load_degraded。旧实现只有 actors 出声，其余数组（红绿灯/
+ * 停止线/route 步骤等）静默截断，场景语义悄悄变了没人知道。 */
+static int cap_array(ScenarioConfig* sc, const char* field, int n, int cap) {
+    if (n <= cap) return n;
+    LOG_WARN("scenario", "%s truncated: %d in JSON > cap %d (%d item(s) DROPPED)",
+             field, n, cap, n - cap);
+    sc->load_truncated_items += n - cap;
+    sc->load_degraded = true;
+    if (sc->load_degraded_reason[0] == '\0')
+        snprintf(sc->load_degraded_reason, sizeof(sc->load_degraded_reason),
+                 "%s truncated (%d > %d)", field, n, cap);
+    return cap;
+}
+
 /* D3-3：解析 traffic_density 的时段 / 区域窗数组。
  * 元素 {start, end, multiplier}；单条非法（缺字段/end<start/负倍率）跳过，
  * 不让一个坏窗口阻塞整个场景加载（与 traffic_density 其余字段同策略）。 */
-static int parse_density_windows(const cJSON* arr,
+static int parse_density_windows(ScenarioConfig* sc, const char* field,
+                                 const cJSON* arr,
                                  TrafficDensityWindow* out, int cap) {
     if (!cJSON_IsArray(arr) || !out || cap <= 0) return 0;
     int n = 0;
     const cJSON* item = NULL;
+    int valid_total = 0;
     cJSON_ArrayForEach(item, arr) {
-        if (n >= cap) break;
         if (!cJSON_IsObject(item)) continue;
         const cJSON* j_start = cJSON_GetObjectItemCaseSensitive(item, "start");
         const cJSON* j_end   = cJSON_GetObjectItemCaseSensitive(item, "end");
@@ -375,8 +514,11 @@ static int parse_density_windows(const cJSON* arr,
         /* 合法性判据与运行时 scale 共用（include/traffic_density_window.h），
          * 不再各写一套"负倍率怎么办"。 */
         if (!traffic_density_window_valid(&w)) continue;
-        out[n++] = w;
+        valid_total++;
+        if (n < cap) out[n++] = w;
     }
+    /* 超上限的合法窗同样是截断，统一告警计数。 */
+    if (sc && valid_total > cap) (void)cap_array(sc, field, valid_total, cap);
     return n;
 }
 
@@ -425,12 +567,17 @@ static void add_parking_box_fields(cJSON* obj, double x, double y, double z,
     cJSON_AddNumberToObject(obj, "length", length);
 }
 
+static bool scenario_load_lenient(void) {
+    const char* v = getenv("FLOW_SCENARIO_LOAD_LENIENT");
+    return v && strcmp(v, "1") == 0;
+}
+
 ScenarioConfig* scenario_load(const char* path) {
     if (!path) return NULL;
 
     char* content = read_file(path);
     if (!content) {
-        LOG_WARN("scenario", "cannot open '%s'", path);
+        LOG_ERROR("scenario", "cannot open '%s'", path);
         return NULL;
     }
 
@@ -441,11 +588,42 @@ ScenarioConfig* scenario_load(const char* path) {
                   cJSON_GetErrorPtr() ? cJSON_GetErrorPtr() : "unknown");
         return NULL;
     }
-    resolve_map_reference(root, path);
+    if (!cJSON_IsObject(root)) {
+        LOG_ERROR("scenario", "load failed: '%s' root is not a JSON object", path);
+        cJSON_Delete(root);
+        return NULL;
+    }
+    /* duration_s 声明了就必须是有限非负数，畸形值不许静默变默认。 */
+    cJSON* jdur_chk = cJSON_GetObjectItemCaseSensitive(root, "duration_s");
+    if (jdur_chk && (!cJSON_IsNumber(jdur_chk) ||
+                     !isfinite(jdur_chk->valuedouble) ||
+                     jdur_chk->valuedouble < 0.0)) {
+        LOG_ERROR("scenario", "load failed: '%s' duration_s is not a finite "
+                  "non-negative number", path);
+        cJSON_Delete(root);
+        return NULL;
+    }
+
+    LoadDiag diag = {{0}};
+    int resolve_rc = resolve_map_reference(root, path, &diag);
+    if (resolve_rc != 0 && !scenario_load_lenient()) {
+        /* 严格默认：声明的 map/route 解析失败 = 加载失败。
+         * 存量扫描（2026-12-18）：suite 启用 35 场景 + 全部 51 场景
+         * 文件在严格口径下 100% 通过，故默认严格不误伤存量。 */
+        cJSON_Delete(root);
+        return NULL;
+    }
 
     ScenarioConfig* sc = (ScenarioConfig*)calloc(1, sizeof(ScenarioConfig));
     if (!sc) { cJSON_Delete(root); return NULL; }
     sc->enable_uturn = 1;  /* 默认保留既有路端掉头行为 */
+    if (resolve_rc != 0) {
+        sc->load_degraded = true;
+        snprintf(sc->load_degraded_reason, sizeof(sc->load_degraded_reason),
+                 "%s", diag.reason[0] ? diag.reason : "map/route resolution failed");
+        LOG_WARN("scenario", "DEGRADED load of '%s' (FLOW_SCENARIO_LOAD_LENIENT=1): %s",
+                 path, sc->load_degraded_reason);
+    }
 
     /* 保留解析后的 road_network JSON（含 lanes[].successors），供 flowsim
      * 初始化阶段 router_build_from_map_json 建全局车道图。scenario_free 释放。 */
@@ -513,6 +691,12 @@ ScenarioConfig* scenario_load(const char* path) {
             LOG_WARN("scenario", "actors truncated: %d in JSON > SCENARIO_MAX_ACTORS=%d "
                      "(%d actor(s) DROPPED — raise SCENARIO_MAX_ACTORS if they matter)",
                      n, SCENARIO_MAX_ACTORS, n - SCENARIO_MAX_ACTORS);
+            sc->load_truncated_items += n - SCENARIO_MAX_ACTORS;
+            sc->load_degraded = true;
+            if (sc->load_degraded_reason[0] == '\0')
+                snprintf(sc->load_degraded_reason,
+                         sizeof(sc->load_degraded_reason),
+                         "actors truncated (%d > %d)", n, SCENARIO_MAX_ACTORS);
             n = SCENARIO_MAX_ACTORS;
         }
         sc->actor_count = n;
@@ -613,6 +797,8 @@ ScenarioConfig* scenario_load(const char* path) {
     {
         cJSON* jnr = cJSON_GetObjectItemCaseSensitive(root, "npc_routes");
         if (cJSON_IsArray(jnr)) {
+            (void)cap_array(sc, "npc_routes", cJSON_GetArraySize(jnr),
+                            SCENARIO_MAX_NPC_ROUTES);
             cJSON* it = NULL;
             cJSON_ArrayForEach(it, jnr) {
                 if (sc->npc_route_count >= SCENARIO_MAX_NPC_ROUTES) break;
@@ -648,9 +834,11 @@ ScenarioConfig* scenario_load(const char* path) {
         }
         /* D3-3：时段 / 区域密度窗（可选；解析失败 = 用基线密度） */
         sc->traffic_density.time_window_count = parse_density_windows(
+            sc, "traffic_density.time_windows",
             cJSON_GetObjectItemCaseSensitive(jtd, "time_windows"),
             sc->traffic_density.time_windows, SCENARIO_MAX_DENSITY_WINDOWS);
         sc->traffic_density.zone_count = parse_density_windows(
+            sc, "traffic_density.zones",
             cJSON_GetObjectItemCaseSensitive(jtd, "zones"),
             sc->traffic_density.zones, SCENARIO_MAX_DENSITY_WINDOWS);
     }
@@ -662,7 +850,7 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jroute = cJSON_GetObjectItemCaseSensitive(root, "route");
     if (cJSON_IsArray(jroute)) {
         int n = cJSON_GetArraySize(jroute);
-        if (n > SCENARIO_MAX_ROUTE_STEPS) n = SCENARIO_MAX_ROUTE_STEPS;
+        n = cap_array(sc, "route", n, SCENARIO_MAX_ROUTE_STEPS);
         sc->route_count = n;
         for (int i = 0; i < n; i++) {
             cJSON* jr = cJSON_GetArrayItem(jroute, i);
@@ -784,7 +972,7 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jlights = cJSON_GetObjectItemCaseSensitive(root, "traffic_lights");
     if (cJSON_IsArray(jlights)) {
         int n = cJSON_GetArraySize(jlights);
-        if (n > SCENARIO_MAX_TRAFFIC_LIGHTS) n = SCENARIO_MAX_TRAFFIC_LIGHTS;
+        n = cap_array(sc, "traffic_lights", n, SCENARIO_MAX_TRAFFIC_LIGHTS);
         sc->traffic_light_count = n;
         for (int i = 0; i < n; i++) {
             cJSON* jl = cJSON_GetArrayItem(jlights, i);
@@ -840,7 +1028,7 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jetc = cJSON_GetObjectItemCaseSensitive(root, "etc_gates");
     if (cJSON_IsArray(jetc)) {
         int n = cJSON_GetArraySize(jetc);
-        if (n > SCENARIO_MAX_ETC_GATES) n = SCENARIO_MAX_ETC_GATES;
+        n = cap_array(sc, "etc_gates", n, SCENARIO_MAX_ETC_GATES);
         sc->etc_gate_count = n;
         for (int i = 0; i < n; i++) {
             cJSON* jg = cJSON_GetArrayItem(jetc, i);
@@ -875,7 +1063,7 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jsl = cJSON_GetObjectItemCaseSensitive(root, "stop_lines");
     if (cJSON_IsArray(jsl)) {
         int n = cJSON_GetArraySize(jsl);
-        if (n > SCENARIO_MAX_STOP_LINES) n = SCENARIO_MAX_STOP_LINES;
+        n = cap_array(sc, "stop_lines", n, SCENARIO_MAX_STOP_LINES);
         sc->stop_line_count = n;
         for (int i = 0; i < n; i++) {
             cJSON* js = cJSON_GetArrayItem(jsl, i);
@@ -897,7 +1085,7 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jcz = cJSON_GetObjectItemCaseSensitive(root, "construction_zones");
     if (cJSON_IsArray(jcz)) {
         int n = cJSON_GetArraySize(jcz);
-        if (n > SCENARIO_MAX_CONSTRUCTION_ZONES) n = SCENARIO_MAX_CONSTRUCTION_ZONES;
+        n = cap_array(sc, "construction_zones", n, SCENARIO_MAX_CONSTRUCTION_ZONES);
         sc->construction_zone_count = n;
         for (int i = 0; i < n; i++) {
             cJSON* jz = cJSON_GetArrayItem(jcz, i);
@@ -925,7 +1113,7 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jfz = cJSON_GetObjectItemCaseSensitive(root, "friction_zones");
     if (cJSON_IsArray(jfz)) {
         int n = cJSON_GetArraySize(jfz);
-        if (n > SCENARIO_MAX_FRICTION_ZONES) n = SCENARIO_MAX_FRICTION_ZONES;
+        n = cap_array(sc, "friction_zones", n, SCENARIO_MAX_FRICTION_ZONES);
         int valid_count = 0;
         for (int i = 0; i < n; i++) {
             cJSON* jz = cJSON_GetArrayItem(jfz, i);
@@ -1015,7 +1203,7 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jps = cJSON_GetObjectItemCaseSensitive(root, "parking_slots");
     if (cJSON_IsArray(jps)) {
         int n = cJSON_GetArraySize(jps);
-        if (n > SCENARIO_MAX_PARKING_SLOTS) n = SCENARIO_MAX_PARKING_SLOTS;
+        n = cap_array(sc, "parking_slots", n, SCENARIO_MAX_PARKING_SLOTS);
         sc->parking_slot_count = n;
         for (int i = 0; i < n; i++) {
             cJSON* js = cJSON_GetArrayItem(jps, i);
@@ -1075,7 +1263,7 @@ ScenarioConfig* scenario_load(const char* path) {
     cJSON* jscripts = cJSON_GetObjectItemCaseSensitive(root, "scenarios");
     if (cJSON_IsArray(jscripts)) {
         int ns = cJSON_GetArraySize(jscripts);
-        if (ns > SCENARIO_MAX_SCRIPTS) ns = SCENARIO_MAX_SCRIPTS;
+        ns = cap_array(sc, "scenarios", ns, SCENARIO_MAX_SCRIPTS);
         sc->script_count = ns;
         for (int i = 0; i < ns; i++) {
             cJSON* js = cJSON_GetArrayItem(jscripts, i);
@@ -1114,7 +1302,7 @@ ScenarioConfig* scenario_load(const char* path) {
             int nov = 0;
             if (cJSON_IsArray(jov)) {
                 nov = cJSON_GetArraySize(jov);
-                if (nov > SCENARIO_MAX_OVERRIDES) nov = SCENARIO_MAX_OVERRIDES;
+                nov = cap_array(sc, "actor_overrides", nov, SCENARIO_MAX_OVERRIDES);
                 for (int k = 0; k < nov; k++) {
                     cJSON* jovk = cJSON_GetArrayItem(jov, k);
                     if (!cJSON_IsObject(jovk)) continue;
@@ -1160,7 +1348,7 @@ ScenarioConfig* scenario_load(const char* path) {
         cJSON* jbeats = cJSON_GetObjectItemCaseSensitive(jchoreo, "beats");
         if (cJSON_IsArray(jbeats)) {
             int nb = cJSON_GetArraySize(jbeats);
-            if (nb > SCENARIO_MAX_CHOREO_BEATS) nb = SCENARIO_MAX_CHOREO_BEATS;
+            nb = cap_array(sc, "choreography.beats", nb, SCENARIO_MAX_CHOREO_BEATS);
             sc->choreography.beat_count = nb;
             for (int i = 0; i < nb; i++) {
                 cJSON* jb = cJSON_GetArrayItem(jbeats, i);
@@ -1195,11 +1383,15 @@ ScenarioConfig* scenario_load(const char* path) {
     }
 
     cJSON_Delete(root);
-    LOG_INFO("scenario", "loaded '%s' (%d actors, %d route steps, %d traffic_lights, %d etc_gates, %d stop_lines, %d construction_zones, lighting=%d, %d scripts, seed=%u)",
+    if (sc->load_degraded)
+        LOG_WARN("scenario", "loaded DEGRADED '%s': %s (truncated_items=%d)",
+                 sc->name, sc->load_degraded_reason, sc->load_truncated_items);
+    LOG_INFO("scenario", "loaded '%s' (%d actors, %d route steps, %d traffic_lights, %d etc_gates, %d stop_lines, %d construction_zones, lighting=%d, %d scripts, seed=%u, degraded=%d, truncated=%d)",
              sc->name, sc->actor_count, sc->route_count, sc->traffic_light_count,
              sc->etc_gate_count, sc->stop_line_count, sc->construction_zone_count,
              (int)sc->lighting, sc->script_count,
-             sc->random_seed);
+             sc->random_seed, sc->load_degraded ? 1 : 0,
+             sc->load_truncated_items);
     return sc;
 }
 
@@ -1449,6 +1641,14 @@ char* scenario_to_json(const ScenarioConfig* scenario) {
         }
         cJSON_AddItemToObject(root, "parking_slots", jps);
     }
+
+    /* 加载完整性随序列化可见，下游/评估器不靠猜。 */
+    cJSON_AddBoolToObject(root, "load_degraded", scenario->load_degraded);
+    cJSON_AddNumberToObject(root, "load_truncated_items",
+                            scenario->load_truncated_items);
+    if (scenario->load_degraded_reason[0])
+        cJSON_AddStringToObject(root, "load_degraded_reason",
+                                scenario->load_degraded_reason);
 
     char* out = cJSON_Print(root);
     cJSON_Delete(root);

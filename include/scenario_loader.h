@@ -502,10 +502,27 @@ typedef struct {
      * edges[].lanes[] 含 id/direction/successors，供 flowsim 初始化阶段
      * router_build_from_map_json 建全局车道图。scenario_free 释放。 */
     char*             road_network_json;
+    /* ── 加载完整性（⑨ 加载失败显式化，2026-12-18）──
+     * 场景声明的 map_file/map_id/route_file/route_id/npc_routes 解析失败
+     * 默认使 scenario_load 返回 NULL（严格模式），不许静默无图/全量路网
+     * 冒充成功。仅当环境变量 FLOW_SCENARIO_LOAD_LENIENT=1 时才降级加载，
+     * 此时 load_degraded=true 且 load_degraded_reason 点名失败原因，
+     * 下游/评估器必须显式处理，不得当完整场景用。
+     * 数组超上限截断不阻断加载，但统一计数：load_truncated_items 为被
+     * 丢弃条目总数，>0 时 load_degraded 同样为 true。 */
+    bool              load_degraded;
+    int               load_truncated_items;
+    char              load_degraded_reason[160];
 } ScenarioConfig;
 
 /**
  * 从 JSON 文件加载场景配置。
+ *
+ * 失败语义（严格默认）：文件打不开、JSON 非法、根节点非对象，或场景
+ * 声明的 map/route 引用解析失败（文件缺失/JSON 非法/roads 为空/route
+ * chain 引用缺失 road/map_id 路径穿越等）一律返回 NULL 并 LOG_ERROR
+ * 点名原因。FLOW_SCENARIO_LOAD_LENIENT=1 时 map/route 失败改为降级
+ * 加载，配置带 load_degraded 标志与原因（见 ScenarioConfig）。
  *
  * @param path  JSON 文件路径（绝对或相对路径）
  * @return 分配的场景配置指针，失败返回 NULL。
