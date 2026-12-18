@@ -1756,10 +1756,15 @@ def main() -> int:
                 # 语句表达式容器（R17）：0[({ps;})]/
                 # 0[({void**p=ps;p;})] 值是末语句，内部
                 # 赋值中转按根映射代入，不因内部分号
-                # 切段/声明中转逃逸。
-                if _e.startswith("({"):
-                    _close = _match_delim(_e, 0, "(", ")")
-                    if _close == len(_e) - 1:
+                # 切段/声明中转逃逸。判定进剥离迭代
+                # （R18）：cast/括号/&* 包裹的语句表达
+                # 式剥掉外层后重认，不只在入口认裸形态。
+                def _stmt_expr_roots(_x):
+                    if not _x.startswith("({"):
+                        return None
+                    _close = _match_delim(_x, 0, "(", ")")
+                    if _close == len(_x) - 1:
+                        _e = _x
                         _inner = _e[2:-2]
                         _parts, _d2, _cur = [], 0, []
                         for _ch in _inner:
@@ -1795,6 +1800,10 @@ def main() -> int:
                         for _r in _roots:
                             _out |= _env.get(_r, {_r})
                         return _out
+                    return None
+                _sr = _stmt_expr_roots(_e)
+                if _sr is not None:
+                    return _sr
                 # 快路径（R16 性能）：普通成员/已登记
                 # 数组下标根即基名，不走全文法解析。
                 _fm = _re.match(
@@ -1807,6 +1816,9 @@ def main() -> int:
                     return {_fm.group(1)}
                 for _ in range(24):
                     _e = _e.strip()
+                    _sr = _stmt_expr_roots(_e)
+                    if _sr is not None:
+                        return _sr
                     if _e.startswith("(") and _match_delim(
                             _e, 0, "(", ")") == len(_e) - 1:
                         _e = _e[1:-1].strip()
@@ -2409,20 +2421,35 @@ def main() -> int:
 
             def _strip_attributes(text):
                 # 剥 __attribute__((...))/__declspec(...)/
-                # _Alignas(...)/alignas(...)/_Atomic(...)
-                # （R11+R12）：声明名提取不被说明符尾巴带偏，
-                # alignas 全局/静态本地与 attribute 同口径。
+                # _Alignas(...)/alignas(...)/_Atomic(...)/
+                # C23 [[...]]（R11+R12+R18）：声明名提取
+                # 不被说明符尾巴带偏，alignas 全局/静态
+                # 本地与 attribute 同口径。
                 if "__attribute__" not in text and \
                         "__declspec" not in text and \
                         "__extension__" not in text and \
                         "alignas" not in text and \
                         "_Alignas" not in text and \
-                        "_Atomic" not in text:
+                        "_Atomic" not in text and \
+                        "[[" not in text:
                     return text
                 text = _re.sub(r"__extension__\b", " ",
                                text)
                 out, i = [], 0
                 while i < len(text):
+                    if text.startswith("[[", i):
+                        _d, _j = 0, i
+                        while _j < len(text):
+                            if text[_j] == "[":
+                                _d += 1
+                            elif text[_j] == "]":
+                                _d -= 1
+                                if _d == 0:
+                                    break
+                            _j += 1
+                        i = min(_j + 1, len(text))
+                        out.append(" ")
+                        continue
                     _m = _re.match(
                         r"(?:__(?:attribute__|declspec)"
                         r"|_Alignas|alignas|_Atomic)\s*\(",
@@ -2448,11 +2475,13 @@ def main() -> int:
                 return _result
 
             def _normalize_decl_uncached(text):
-                # declarator 归一（R17，保长保位）：
-                # declarator 尾 attribute、括号
+                # declarator 归一（R17+R18，保长保位）：
+                # declarator 尾 attribute（GNU 与 C23
+                # [[...]] 两拼写、声明头同）、括号
                 # declarator、__extension__ 前缀与裸
                 # 声明同口径登记/传播——void* q
                 # __attribute__((unused))=ms、
+                # void* q [[maybe_unused]]=ms、
                 # void* (q)=ms、__extension__ void* q
                 # 不因 declarator 文法子集逃逸。attr
                 # 整段换空格（括号成对去除，平衡不变），
@@ -2461,6 +2490,7 @@ def main() -> int:
                 if "__attribute__" not in text and \
                         "__declspec" not in text and \
                         "__extension__" not in text and \
+                        "[[" not in text and \
                         "(" not in text:
                     return text
                 # 只扫关键字出现处（R17 性能：逐字
@@ -2468,13 +2498,25 @@ def main() -> int:
                 _out, _pos = [], 0
                 for _m in _re.finditer(
                         r"__(?:attribute__|declspec)"
-                        r"\s*\(|__extension__\b", text):
+                        r"\s*\(|__extension__\b|\[\[",
+                        text):
                     if _m.start() < _pos:
                         continue
                     _out.append(text[_pos:_m.start()])
                     if _m.group(0).startswith(
                             "__extension__"):
                         _end = _m.end()
+                    elif _m.group(0) == "[[":
+                        _d, _end = 0, _m.start()
+                        while _end < len(text):
+                            if text[_end] == "[":
+                                _d += 1
+                            elif text[_end] == "]":
+                                _d -= 1
+                                if _d == 0:
+                                    _end += 1
+                                    break
+                            _end += 1
                     else:
                         _end = _match_delim(
                             text, _m.end() - 1,
@@ -2521,13 +2563,20 @@ def main() -> int:
             }
 
             def _sig_params(sig_params):
+                # 形参面走同一 declarator 归一（R18）：
+                # 形参尾/头 attribute（GNU 与 C23 两
+                # 拼写）先剥再取形参名，unused 不冒充
+                # 形参名、真形参不漏登记。
                 params = set()
                 for _p in _split_args(sig_params):
+                    _p = _normalize_decl(_p)
                     _ids = _re.findall(r"[A-Za-z_]\w*", _p)
                     _ids = [i for i in _ids if i not in (
                         "const", "unsigned", "signed", "struct",
                         "enum", "volatile", "void", "static",
-                        "restrict", "_Atomic")]
+                        "restrict", "_Atomic", "__attribute__",
+                        "__declspec", "__extension__",
+                        "alignas", "_Alignas")]
                     if len(_ids) >= 2:
                         params.add(_ids[-1])
                     elif _ids and "*" in _p:
@@ -3270,8 +3319,8 @@ def main() -> int:
                 for _tm in _re.finditer(
                         r"\btypedef\b([^;{}]*"
                         r"(?:\{[^}]*\}[^;{}]*)?);", code):
-                    _tseg = _re.sub(
-                        r"\{[^}]*\}", " ", _tm.group(1))
+                    _tseg = _normalize_decl(_re.sub(
+                        r"\{[^}]*\}", " ", _tm.group(1)))
                     for _tpart in _tseg.split(","):
                         _fnptr = _re.search(
                             r"\(\s*\*\s*([A-Za-z_]\w*)"
@@ -3299,9 +3348,16 @@ def main() -> int:
                 problems = []
                 funcs = {}
                 for m in _re.finditer(
-                        r"(?m)^(?:static\s+)?(?:inline\s+)?"
+                        r"(?m)^(?:(?:static|inline)\s+|"
+                        r"\[\[(?:[^\]]|\](?!\]))*\]\]\s*|"
+                        r"__(?:attribute__|declspec)\s*"
+                        r"\((?:[^()]|\([^()]*\))*\)\s*)*"
                         r"[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*"
-                        r"\((?:[^;{}]*)\)\s*\{", code):
+                        r"\((?:[^;{}]*)\)"
+                        r"(?:\s*(?:\[\[(?:[^\]]|\](?!\]))*\]\]|"
+                        r"__(?:attribute__|declspec)\s*"
+                        r"\((?:[^()]|\([^()]*\))*\)))*"
+                        r"\s*\{", code):
                     if any(a <= m.start() < b
                            for a, b in funcs.values()):
                         continue  # 函数体内匹配不是新函数定义
@@ -5536,6 +5592,72 @@ def main() -> int:
                  _get_branch, _stream_anchor, False),
                 ("member-local-readonly",
                  "static void run_tool(void) { struct H { int a[1]; }; struct H h; 0[h.a] = 3; h.a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                # R18 两席残口：形参归一/C23 属性/
+                # 语句表达式剥离重入。
+                ("param-attr-tail-elem",
+                 "static void run_tool(void* q __attribute__((unused))) { free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("param-attr-tail-fd",
+                 "static void run_tool(int f __attribute__((unused))) { close(f); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms->listen_fd);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("param-c23-tail-elem",
+                 "static void run_tool(void* q [[maybe_unused]]) { free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-c23-tail-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; void* q [[maybe_unused]] = ms; ps[0] = q; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-c23-head-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; [[maybe_unused]] void* q = ms; ps[0] = q; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-c23-tail-fd",
+                 "static void run_tool(MonitorServer* ms) { int q [[maybe_unused]] = ms->listen_fd; close(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-stmt-cast-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[(void**)({ps;})] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-stmt-paren-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[(({ps;}))] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-stmt-ampstar-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[&*({ps;})] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-stmt-nested-cast-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[({void**p=(void**)({ps;}); p;})] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-stmt-cast-branch",
+                 "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " void* ps[1]; 0[(void**)({ps;})] = ms;"
+                 " free(ps[0]); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("decl-c23-tail-branch",
+                 "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " void* ps[1]; void* q [[maybe_unused]]"
+                 " = ms; ps[0] = q; free(ps[0]);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("param-attr-local-readonly",
+                 "static void run_tool(int q __attribute__((unused))) { q++; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(3); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
+                ("decl-c23-local-readonly",
+                 "static void run_tool(void) { int v = 3; int q [[maybe_unused]] = v; q++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("stmt-cast-local-readonly",
+                 "static void run_tool(void) { int a[1]; 0[(int*)({a;})] = 3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("func-c23-head-readonly",
+                 "[[maybe_unused]] static int run_tool(void) { return 3; }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
