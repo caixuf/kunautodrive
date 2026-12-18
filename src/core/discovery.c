@@ -97,12 +97,27 @@ static int serialize_beacon(uint8_t* buf, size_t buf_size,
     memcpy(buf + off, &dm->my_pid, 4); off += 4;
     buf[off++] = dm->my_capabilities;
 
-    /* Topic count + topics */
-    uint16_t tcount = (uint16_t)dm->my_topic_count;
+    /* Topic count + topics: snapshot under topo_mutex (⑯ R12).
+     * my_topics/my_topic_count are mutated by advertise/unadvertise
+     * under topo_mutex; beacon/recv threads serialize concurrently,
+     * so an unlocked read races the append/memmove and can emit a
+     * torn topic. Snapshot first, serialize from the copy; no caller
+     * holds topo_mutex here, and stop_mutex is taken only after the
+     * snapshot lock is released (no lock nesting). */
+    TopicAdvert topics_snapshot[DISC_MAX_TOPICS_PER_NODE];
+    pthread_mutex_lock(&dm->topo_mutex);
+    uint32_t topic_count = dm->my_topic_count;
+    if (topic_count > DISC_MAX_TOPICS_PER_NODE)
+        topic_count = DISC_MAX_TOPICS_PER_NODE;
+    memcpy(topics_snapshot, dm->my_topics,
+           topic_count * sizeof(TopicAdvert));
+    pthread_mutex_unlock(&dm->topo_mutex);
+
+    uint16_t tcount = (uint16_t)topic_count;
     memcpy(buf + off, &tcount, 2); off += 2;
     for (uint16_t i = 0; i < tcount; i++) {
         if (off + sizeof(TopicAdvert) > buf_size) break;
-        memcpy(buf + off, &dm->my_topics[i], sizeof(TopicAdvert));
+        memcpy(buf + off, &topics_snapshot[i], sizeof(TopicAdvert));
         off += sizeof(TopicAdvert);
     }
 
@@ -560,9 +575,19 @@ void discovery_stop(DiscoveryManager* dm) {
 int discovery_advertise(DiscoveryManager* dm, const char* topic,
                         uint32_t type_id, uint8_t capabilities,
                         double freq_hz) {
-    if (!dm || !topic || dm->my_topic_count >= DISC_MAX_TOPICS_PER_NODE) return ERR_INVALID_PARAM;
+    if (!dm || !topic) return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&dm->topo_mutex);
+    /* Capacity check inside the lock, same critical section as the
+     * append (⑯ R12): the check used to run unlocked, so concurrent
+     * advertisers racing for the last slot could all pass it and
+     * write my_topics[DISC_MAX_TOPICS_PER_NODE] out of bounds,
+     * corrupting my_topic_count/topology (segfault reproduced).
+     * Exactly one racer wins the last slot; the rest get an error. */
+    if (dm->my_topic_count >= DISC_MAX_TOPICS_PER_NODE) {
+        pthread_mutex_unlock(&dm->topo_mutex);
+        return ERR_INVALID_PARAM;
+    }
     TopicAdvert* ta = &dm->my_topics[dm->my_topic_count++];
     memset(ta, 0, sizeof(*ta));
     snprintf(ta->topic, DISC_TOPIC_NAME_LEN, "%s", topic);

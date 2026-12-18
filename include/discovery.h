@@ -116,7 +116,9 @@ int discovery_set_unicast_port(DiscoveryManager* dm, uint16_t port);
 /** 停止发现服务 */
 void discovery_stop(DiscoveryManager* dm);
 
-/** 广播本节点提供的 topic */
+/** 广播本节点提供的 topic。线程安全（⑯ R12）：满额判定与追加
+ * 同在 topo_mutex 临界区内，并发抢最后一槽恰一个成功、其余
+ * 返回 ERR_INVALID_PARAM，总数恒 <= DISC_MAX_TOPICS_PER_NODE。 */
 int discovery_advertise(DiscoveryManager* dm, const char* topic,
                         uint32_t type_id, uint8_t capabilities,
                         double freq_hz);
