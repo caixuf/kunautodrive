@@ -264,9 +264,20 @@ int scheduler_run_loop(Scheduler* sched);
  * is refused before publishing (logged; the old bus stays
  * published with its subscriptions detached, and retrying
  * the switch or a same-bus set after the scheduler revives
- * completes it).  Concurrent set/trigger_on calls are
- * serialized; each topic gets exactly one subscription on the
- * current bus. */
+ * completes it).  Concurrent set/trigger_on/unregister calls
+ * are serialized at subscription state transitions, but a
+ * switch/prune detach waits for in-flight dispatch callbacks
+ * outside that serialization: a user callback on the old bus
+ * calling set_choreo_bus, scheduler_choreo_trigger_on or
+ * scheduler_unregister_task while another thread's switch or
+ * prune is detaching proceeds with its own transition (it is
+ * the dispatch being waited on; blocking it would deadlock).
+ * Transitions reconcile on detach return -- subscriptions
+ * made on the old bus during the window are detached before
+ * the switch publishes, and a switch superseded by a
+ * concurrent publish abandons its own publish (last publish
+ * wins).  Once concurrent calls settle, each desired topic
+ * has exactly one subscription on the published bus. */
 void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus);
 
 /** Stop the scheduler and join its monitor and worker threads.

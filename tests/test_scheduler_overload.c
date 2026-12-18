@@ -2241,6 +2241,286 @@ static void test_unregister_prunes_dead_topics(void) {
         CHECK(task_base_destroy(&tasks[i]) == 0, "destroy prune task");
 }
 
+/* ── ② R9：detach 等待移出 choreo_sub_mutex ─────────────── */
+
+/* Reviewer morphology (both seats): an external switch/prune
+ * detach waits for the in-flight dispatch, while the user
+ * callback in that dispatch calls a scheduler API that takes
+ * choreo_sub_mutex (unregister prune / trigger_on ensure /
+ * set_choreo_bus) -- with the detach wait inside the serial
+ * lock the two wait on each other forever.  The detach wait
+ * must run outside the lock and reconcile on return. */
+typedef enum {
+    R9_CB_UNREGISTER = 0,
+    R9_CB_TRIGGER_ON,
+    R9_CB_SET_BUS
+} R9CallbackAction;
+
+typedef struct {
+    Scheduler* scheduler;
+    MessageBus* target_bus;
+    int task_id;
+    const char* topic;
+    R9CallbackAction action;
+    atomic_int armed;
+    atomic_int entered;
+    atomic_int release;
+    atomic_int done;
+    atomic_int action_rc;
+} R9GatedArgs;
+
+static void r9_gated_callback(const Message* msg, void* user_data) {
+    (void)msg;
+    R9GatedArgs* args = (R9GatedArgs*)user_data;
+    if (!atomic_exchange(&args->armed, 0)) return;
+    atomic_store(&args->entered, 1);
+    while (!atomic_load(&args->release)) usleep(1000);
+    int rc = 0;
+    switch (args->action) {
+    case R9_CB_UNREGISTER:
+        rc = scheduler_unregister_task(args->scheduler, args->task_id);
+        break;
+    case R9_CB_TRIGGER_ON:
+        rc = scheduler_choreo_trigger_on(args->scheduler, args->task_id,
+                                         args->topic);
+        break;
+    case R9_CB_SET_BUS:
+        scheduler_set_choreo_bus(args->scheduler, args->target_bus);
+        break;
+    }
+    atomic_store(&args->action_rc, rc);
+    atomic_store(&args->done, 1);
+}
+
+typedef struct {
+    Scheduler* scheduler;
+    MessageBus* target_bus;  /* NULL + task_id >= 0: unregister */
+    int task_id;
+    atomic_int done;
+    atomic_int rc;
+} R9ExternalArgs;
+
+static void* r9_external_thread(void* arg) {
+    R9ExternalArgs* args = (R9ExternalArgs*)arg;
+    if (args->task_id >= 0)
+        atomic_store(&args->rc, scheduler_unregister_task(
+                                    args->scheduler, args->task_id));
+    else
+        scheduler_set_choreo_bus(args->scheduler, args->target_bus);
+    atomic_store(&args->done, 1);
+    return NULL;
+}
+
+/* Publish the gated topic, wait for the user callback to park,
+ * start the external switch/prune, give it time to reach the
+ * detach wait (it must not complete: the dispatch is parked),
+ * then release the callback.  Both calls must return. */
+static void r9_run_gated_race(MessageBus* bus, const char* topic,
+                              R9GatedArgs* cb, R9ExternalArgs* ext,
+                              const char* message) {
+    int payload = 1;
+    atomic_store(&cb->armed, 1);
+    message_bus_publish(bus, topic, "test", &payload, sizeof(payload));
+    for (int i = 0; i < 5000 && !atomic_load(&cb->entered); i++)
+        usleep(1000);
+    CHECK(atomic_load(&cb->entered), message);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, r9_external_thread, ext) == 0,
+          message);
+    usleep(300000);  /* external call reaches the detach wait */
+    CHECK(!atomic_load(&ext->done), message);
+    atomic_store(&cb->release, 1);
+    pthread_join(thread, NULL);
+    for (int i = 0; i < 5000 && !atomic_load(&cb->done); i++)
+        usleep(1000);
+    CHECK(atomic_load(&ext->done) && atomic_load(&cb->done), message);
+}
+
+typedef struct {
+    Scheduler* scheduler;
+    MessageBus* bus_a;
+    MessageBus* bus_b;
+    MessageBus* bus_c;
+    TaskBase tasks[2];
+    int ids[2];
+} R9Fixture;
+
+static bool r9_fixture_init(R9Fixture* f, const char* name) {
+    memset(f, 0, sizeof(*f));
+    f->scheduler = make_scheduler();
+    f->bus_a = message_bus_create("r9-a");
+    f->bus_b = message_bus_create("r9-b");
+    f->bus_c = message_bus_create("r9-c");
+    CHECK(f->scheduler != NULL && f->bus_a != NULL &&
+          f->bus_b != NULL && f->bus_c != NULL, name);
+    if (!f->scheduler || !f->bus_a || !f->bus_b || !f->bus_c)
+        return false;
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    for (int i = 0; i < 2; i++) {
+        char task_name[64];
+        snprintf(task_name, sizeof(task_name), "%s-%d", name, i);
+        init_task(&f->tasks[i], &blocking_vtable,
+                  TASK_PRIORITY_NORMAL, task_name);
+        f->ids[i] = scheduler_register_task_ex(
+            f->scheduler, &f->tasks[i], task_name,
+            SCHEDULER_DRIVE_OBSERVE);
+        CHECK(f->ids[i] >= 0, name);
+        CHECK(task_start(&f->tasks[i]) == 0, name);
+    }
+    CHECK(scheduler_start(f->scheduler) == 0, name);
+    return true;
+}
+
+static void r9_fixture_destroy(R9Fixture* f) {
+    scheduler_stop(f->scheduler);
+    scheduler_destroy(f->scheduler);
+    message_bus_destroy(f->bus_a);
+    message_bus_destroy(f->bus_b);
+    message_bus_destroy(f->bus_c);
+    for (int i = 0; i < 2; i++) {
+        task_stop(&f->tasks[i]);
+        CHECK(task_base_destroy(&f->tasks[i]) == 0, "destroy r9 task");
+    }
+}
+
+static void test_detach_wait_releases_sub_mutex(void) {
+    /* Form 1 (reliability seat): external switch A->B detach
+     * waits the dispatch; the gated user callback unregisters
+     * the second entry (prune).  Both return; settle on B with
+     * exactly one subscription for the survivor. */
+    {
+        R9Fixture f;
+        if (!r9_fixture_init(&f, "r9-switch-unreg")) return;
+        R9GatedArgs cb = { .scheduler = f.scheduler,
+                           .task_id = f.ids[1],
+                           .action = R9_CB_UNREGISTER };
+        CHECK(message_bus_subscribe(f.bus_a, "r9/topic",
+                                    r9_gated_callback, &cb) == 0,
+              "subscribe r9 gated callback form1");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[0],
+                                          "r9/topic") == 0,
+              "form1 trigger topic");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[1],
+                                          "r9/topic2") == 0,
+              "form1 trigger topic2");
+        scheduler_set_choreo_bus(f.scheduler, f.bus_a);
+        R9ExternalArgs ext = { .scheduler = f.scheduler,
+                               .target_bus = f.bus_b, .task_id = -1 };
+        r9_run_gated_race(f.bus_a, "r9/topic", &cb, &ext,
+                          "external switch + callback unregister "
+                          "both return");
+        CHECK(atomic_load(&cb.action_rc) == 0,
+              "callback unregister succeeds during switch detach");
+        check_one_trigger(f.scheduler, f.ids[0], f.bus_b, "r9/topic",
+                          "settle B exactly one after callback "
+                          "unregister race");
+        check_no_trigger(f.scheduler, f.ids[0], f.bus_a, "r9/topic",
+                         "bus A silent after callback unregister race");
+        r9_fixture_destroy(&f);
+    }
+
+    /* Form 2 (architecture seat): external unregister prune
+     * detach waits the dispatch; the gated callback unregisters
+     * the other entry.  Both return; both topics detached. */
+    {
+        R9Fixture f;
+        if (!r9_fixture_init(&f, "r9-prune-unreg")) return;
+        R9GatedArgs cb = { .scheduler = f.scheduler,
+                           .task_id = f.ids[1],
+                           .action = R9_CB_UNREGISTER };
+        CHECK(message_bus_subscribe(f.bus_a, "r9/topic",
+                                    r9_gated_callback, &cb) == 0,
+              "subscribe r9 gated callback form2");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[0],
+                                          "r9/topic") == 0,
+              "form2 trigger topic");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[1],
+                                          "r9/topic2") == 0,
+              "form2 trigger topic2");
+        scheduler_set_choreo_bus(f.scheduler, f.bus_a);
+        R9ExternalArgs ext = { .scheduler = f.scheduler,
+                               .task_id = f.ids[0] };
+        r9_run_gated_race(f.bus_a, "r9/topic", &cb, &ext,
+                          "external prune + callback unregister "
+                          "both return");
+        CHECK(atomic_load(&ext.rc) == 0 &&
+              atomic_load(&cb.action_rc) == 0,
+              "both unregisters succeed in prune race");
+        check_publish_delta(f.scheduler, f.ids[0], f.bus_a, "r9/topic",
+                            0, 0, "pruned topic detached after race");
+        check_publish_delta(f.scheduler, f.ids[1], f.bus_a, "r9/topic2",
+                            0, 0, "callback-pruned topic detached");
+        r9_fixture_destroy(&f);
+    }
+
+    /* Form 3: external switch A->B; the gated callback
+     * trigger_on a new topic (ensure lands on A during the
+     * detach window).  The switch must detach the window
+     * subscription before publishing and re-ensure it on B:
+     * settle exactly one per topic on B, A silent. */
+    {
+        R9Fixture f;
+        if (!r9_fixture_init(&f, "r9-switch-trigger")) return;
+        R9GatedArgs cb = { .scheduler = f.scheduler,
+                           .task_id = f.ids[0], .topic = "r9/topic2",
+                           .action = R9_CB_TRIGGER_ON };
+        CHECK(message_bus_subscribe(f.bus_a, "r9/topic",
+                                    r9_gated_callback, &cb) == 0,
+              "subscribe r9 gated callback form3");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[0],
+                                          "r9/topic") == 0,
+              "form3 trigger topic");
+        scheduler_set_choreo_bus(f.scheduler, f.bus_a);
+        R9ExternalArgs ext = { .scheduler = f.scheduler,
+                               .target_bus = f.bus_b, .task_id = -1 };
+        r9_run_gated_race(f.bus_a, "r9/topic", &cb, &ext,
+                          "external switch + callback trigger_on "
+                          "both return");
+        CHECK(atomic_load(&cb.action_rc) == 0,
+              "callback trigger_on succeeds during switch detach");
+        check_one_trigger(f.scheduler, f.ids[0], f.bus_b, "r9/topic",
+                          "settle B topic exactly one after "
+                          "trigger_on race");
+        check_one_trigger(f.scheduler, f.ids[0], f.bus_b, "r9/topic2",
+                          "window topic re-ensured on B exactly one");
+        check_no_trigger(f.scheduler, f.ids[0], f.bus_a, "r9/topic2",
+                         "window subscription detached from A");
+        r9_fixture_destroy(&f);
+    }
+
+    /* Form 4: external switch A->B; the gated callback switches
+     * to C.  Last publish wins (C), the external switch abandons
+     * its publish on reconcile; settle exactly one on C. */
+    {
+        R9Fixture f;
+        if (!r9_fixture_init(&f, "r9-switch-switch")) return;
+        R9GatedArgs cb = { .scheduler = f.scheduler,
+                           .target_bus = f.bus_c,
+                           .action = R9_CB_SET_BUS };
+        CHECK(message_bus_subscribe(f.bus_a, "r9/topic",
+                                    r9_gated_callback, &cb) == 0,
+              "subscribe r9 gated callback form4");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[0],
+                                          "r9/topic") == 0,
+              "form4 trigger topic");
+        scheduler_set_choreo_bus(f.scheduler, f.bus_a);
+        R9ExternalArgs ext = { .scheduler = f.scheduler,
+                               .target_bus = f.bus_b, .task_id = -1 };
+        r9_run_gated_race(f.bus_a, "r9/topic", &cb, &ext,
+                          "external switch + callback switch "
+                          "both return");
+        check_one_trigger(f.scheduler, f.ids[0], f.bus_c, "r9/topic",
+                          "settle C exactly one after switch race");
+        check_no_trigger(f.scheduler, f.ids[0], f.bus_b, "r9/topic",
+                         "superseded switch does not publish B");
+        check_no_trigger(f.scheduler, f.ids[0], f.bus_a, "r9/topic",
+                         "bus A silent after switch race");
+        r9_fixture_destroy(&f);
+    }
+}
+
+
 int main(void) {
     test_classic_priority_and_shedding();
     test_choreo_accounting_and_shedding();
@@ -2274,6 +2554,7 @@ int main(void) {
     test_set_choreo_bus_switch_isolates_schedulers();
     test_set_choreo_bus_switch_in_callback();
     test_unregister_prunes_dead_topics();
+    test_detach_wait_releases_sub_mutex();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);

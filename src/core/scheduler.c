@@ -49,7 +49,7 @@
  *     旧 bus 不再触发、往返切换与并发交替切换不累积重复订阅，
  *     同 bus/topic 的其他调度器订阅不受影响；退订在 scheduler
  *     mutex 外等在途回调（回调取该锁，持锁退订即死锁），
- *     全程 choreo_sub_mutex 串行。
+ *     全程 choreo_sub_mutex 串行（R9 改为等待移出串行锁）。
  * R8 收口（两席 8.9/8.9）：
  *   - 回调绑 bus 世代身份：每 topic 订阅一个世代上下文
  *     （sched+bus+generation）作 user_data，切换先 bump 世代，
@@ -62,6 +62,15 @@
  *     移出账面释放 64 cap，账面与 live desired 集同源，注销
  *     churn 不再让新 topic 永久订不上；仍被其他 active entry
  *     使用的 topic 不 detach。
+ * R9 收口（两席 8.9/8.9）：
+ *   - detach 等待移出 choreo_sub_mutex：退订等 in_flight 时
+ *     串行锁已释放，dispatch 回调内调 set/trigger_on/
+ *     unregister 不再与外部切换/prune 的 detach 等待成环
+ *     （串行锁跨越 in_flight 等待时，锁的等待者正是被等待
+ *     的 dispatch 本身）。账面先摘槽并失效世代再锁外 detach，
+ *     回来对账：窗口内新订阅下一轮 detach 后才发布、失败槽
+ *     恢复账面或进 orphan 账重试、被并发切换抢先发布则放弃
+ *     本次发布（最后发布者胜，settle 恰一份）。
  * R3 收口（两席 8.7/8.5）:
  *   - DISPATCH execute 中 unregister 显式 ERR_BUSY 无副作用；
  *     OBSERVE 运行中注销只 detach，转 DISPATCH 被 task 侧
@@ -74,8 +83,11 @@
  * 锁序：lifecycle_mutex > scheduler mutex > task lifecycle_mutex
  * > task mutex；trigger_mutex 在 scheduler mutex 之下或单独持有
  * （持 trigger 可读 task 状态，不得反向取 scheduler mutex）；
- * choreo_sub_mutex > scheduler mutex（订阅面串行，只在未持
- * scheduler/lifecycle 锁时取，ensure 内部短持 scheduler mutex）。
+ * choreo_sub_mutex > scheduler mutex（订阅面状态转移串行，
+ * 只在未持 scheduler/lifecycle 锁时取，ensure 内部短持
+ * scheduler mutex；R9 起 detach 的 in_flight 等待在
+ * choreo_sub_mutex 之外，等待期间其他订阅面调用可推进状态
+ * 转移，detach 回来对账）。
  */
 
 #include "scheduler.h"
@@ -257,6 +269,18 @@ typedef struct {
     ChoreoSubCtx* ctx;
 } ChoreoSubSlot;
 
+/* R9: a subscription whose detach refused (pathological bus)
+ * and which no longer belongs in the ledger (bus superseded
+ * while detaching, or the topic re-subscribed meanwhile).  The
+ * context is invalidated so it cannot fire; the slot stays on
+ * the orphan books and detach is retried at the next
+ * subscription-surface operation, so the ledger never claims
+ * it and it is never silently dropped. */
+typedef struct {
+    MessageBus*   bus;
+    ChoreoSubSlot slot;
+} ChoreoOrphanSlot;
+
 struct Scheduler {
     SchedulerConfig  config;
     SchedTaskEntry   entries[SCHED_MAX_TASKS];
@@ -294,9 +318,11 @@ struct Scheduler {
     MessageBus*      choreo_bus;          /**< under mutex; must outlive triggers */
     uint64_t         choreo_generation;   /**< under mutex; bumped on every bus switch */
     ChoreoSubCtx*    choreo_ctxs;         /**< under mutex; all contexts, freed at destroy */
-    pthread_mutex_t  choreo_sub_mutex;    /**< serializes set_choreo_bus/ensure whole operation */
+    pthread_mutex_t  choreo_sub_mutex;    /**< serializes subscription state transitions; detach waits outside it (R9) */
     ChoreoSubSlot    subscribed_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
     int              subscribed_topic_count; /**< under mutex */
+    ChoreoOrphanSlot orphan_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
+    int              orphan_count;        /**< under mutex; refused detaches awaiting retry */
 };
 
 static TaskPriority entry_priority(const SchedTaskEntry* entry) {
@@ -1386,7 +1412,9 @@ static int scheduler_unregister_task_impl(Scheduler* sched, int task_id) {
      * itself in flight -- pruning under it would deadlock.
      * This caller is api_inflight-counted for its whole call,
      * so a racing destroy's pre-free handshake waits for the
-     * prune to finish before freeing. */
+     * prune to finish before freeing.  The prune detach waits
+     * outside choreo_sub_mutex (R9), so a dispatch callback
+     * unregistering another entry during the wait proceeds. */
     pthread_mutex_lock(&sched->choreo_sub_mutex);
     prune_dead_topics_locked(sched);
     pthread_mutex_unlock(&sched->choreo_sub_mutex);
@@ -1616,14 +1644,19 @@ static void choreo_trigger_callback_impl(const Message* msg, void* user_data) {
 /* Detach one ledger slot's subscription from bus by
  * (topic, callback, context) identity -- another scheduler on
  * the same bus/topic has a different context and keeps its
- * subscription.  Caller must NOT hold sched->mutex:
- * unsubscribe_ex waits for in-flight dispatch callbacks of
- * this subscription, and the choreo callback takes that mutex
- * (the dispatch thread itself is exempt from the wait; its
- * snapshotted callback drops on the generation check).
- * Returns false only when unsubscribe keeps reporting success
- * without detaching (pathological bus): the caller keeps the
- * slot on the books and retries later. */
+ * subscription.  Caller must NOT hold sched->mutex or
+ * choreo_sub_mutex: unsubscribe_ex waits for in-flight
+ * dispatch callbacks of this subscription, and the choreo
+ * callback takes sched->mutex while a user callback earlier in
+ * the same dispatch may call set_choreo_bus / trigger_on /
+ * unregister, which take choreo_sub_mutex -- holding either
+ * lock across the wait deadlocks against the very dispatch
+ * being waited on (R9; the dispatch thread itself is exempt
+ * from the wait, its snapshotted callback drops on the
+ * generation check).  Returns false only when unsubscribe
+ * keeps reporting success without detaching (pathological
+ * bus): the caller keeps the slot on the books and retries
+ * later. */
 static bool detach_choreo_slot(MessageBus* bus, const ChoreoSubSlot* slot,
                                const char* what) {
     int removed = 0;
@@ -1658,22 +1691,131 @@ static bool detach_choreo_slot(MessageBus* bus, const ChoreoSubSlot* slot,
     return true;
 }
 
+/* Detach a batch of slots with choreo_sub_mutex released for
+ * the in-flight waits (R9).  Entry and exit hold
+ * choreo_sub_mutex; the slots must already be off the ledger
+ * with their contexts invalidated/stale, so subscription
+ * operations that proceed during the window see a consistent
+ * ledger and snapshotted callbacks drop.  Slots that refuse
+ * to detach are collected for the caller's reconcile. */
+static void detach_batch_outside_sub_lock(
+        Scheduler* sched, MessageBus* bus,
+        const ChoreoSubSlot* slots, int count, const char* what,
+        ChoreoSubSlot* failed, int* failed_count) {
+    *failed_count = 0;
+    if (count == 0 || !bus) return;
+    pthread_mutex_unlock(&sched->choreo_sub_mutex);
+    for (int i = 0; i < count; i++)
+        if (!detach_choreo_slot(bus, &slots[i], what))
+            failed[(*failed_count)++] = slots[i];
+    pthread_mutex_lock(&sched->choreo_sub_mutex);
+}
+
+/* Caller holds sched->mutex. */
+static bool ledger_has_topic_locked(Scheduler* sched, const char* topic) {
+    for (int i = 0; i < sched->subscribed_topic_count; i++)
+        if (strcmp(sched->subscribed_slots[i].topic, topic) == 0)
+            return true;
+    return false;
+}
+
+/* Caller holds sched->mutex.  Park a refused detach on the
+ * orphan books: context invalidated (cannot fire), detach
+ * retried at the next subscription operation. */
+static void orphan_add_locked(Scheduler* sched, MessageBus* bus,
+                              const ChoreoSubSlot* slot) {
+    slot->ctx->generation = 0;
+    if (!bus) {
+        fprintf(stderr, "[scheduler:choreo] orphan '%s' has no bus; "
+                        "dropping the books entry\n", slot->topic);
+        return;
+    }
+    for (int i = 0; i < sched->orphan_count; i++)
+        if (sched->orphan_slots[i].slot.ctx == slot->ctx)
+            return;  /* already on the orphan books */
+    if (sched->orphan_count >= SCHED_MAX_SUBSCRIBED_TOPICS) {
+        fprintf(stderr, "[scheduler:choreo] orphan books full; "
+                        "'%s' subscription leaked (context "
+                        "invalidated, cannot fire)\n", slot->topic);
+        return;
+    }
+    sched->orphan_slots[sched->orphan_count].bus = bus;
+    sched->orphan_slots[sched->orphan_count].slot = *slot;
+    sched->orphan_count++;
+}
+
+/* Reconcile slots whose detach refused.  Caller holds
+ * choreo_sub_mutex.  A slot still subscribed on the currently
+ * published bus whose topic is not otherwise on the ledger
+ * goes back on the books with its generation revalidated (it
+ * is live and must be accounted); anything else (bus
+ * superseded during the detach window, topic re-subscribed
+ * meanwhile, ledger full) goes to the orphan books. */
+static void restore_failed_detaches(Scheduler* sched, MessageBus* bus,
+                                    const ChoreoSubSlot* failed,
+                                    int failed_count) {
+    if (failed_count == 0) return;
+    pthread_mutex_lock(&sched->mutex);
+    for (int i = 0; i < failed_count; i++) {
+        ChoreoSubSlot slot = failed[i];
+        if (bus && bus == sched->choreo_bus &&
+            !ledger_has_topic_locked(sched, slot.topic) &&
+            sched->subscribed_topic_count <
+                SCHED_MAX_SUBSCRIBED_TOPICS) {
+            slot.ctx->generation = sched->choreo_generation;
+            slot.ctx->bus = bus;
+            sched->subscribed_slots[sched->subscribed_topic_count++] =
+                slot;
+        } else {
+            orphan_add_locked(sched, bus, &slot);
+        }
+    }
+    pthread_mutex_unlock(&sched->mutex);
+}
+
+/* Retry orphan detaches.  Entry and exit hold
+ * choreo_sub_mutex; the waits happen outside it (R9). */
+static void retry_orphan_detaches(Scheduler* sched) {
+    ChoreoOrphanSlot orphans[SCHED_MAX_SUBSCRIBED_TOPICS];
+    pthread_mutex_lock(&sched->mutex);
+    int count = sched->orphan_count;
+    memcpy(orphans, sched->orphan_slots,
+           sizeof(orphans[0]) * (size_t)count);
+    sched->orphan_count = 0;
+    pthread_mutex_unlock(&sched->mutex);
+    if (count == 0) return;
+    ChoreoOrphanSlot failed[SCHED_MAX_SUBSCRIBED_TOPICS];
+    int failed_count = 0;
+    pthread_mutex_unlock(&sched->choreo_sub_mutex);
+    for (int i = 0; i < count; i++)
+        if (!detach_choreo_slot(orphans[i].bus, &orphans[i].slot,
+                                "orphan retry"))
+            failed[failed_count++] = orphans[i];
+    pthread_mutex_lock(&sched->choreo_sub_mutex);
+    if (failed_count > 0) {
+        pthread_mutex_lock(&sched->mutex);
+        for (int i = 0; i < failed_count; i++)
+            orphan_add_locked(sched, failed[i].bus, &failed[i].slot);
+        pthread_mutex_unlock(&sched->mutex);
+    }
+}
+
 /* R8 prune: detach ledger topics no active entry uses any more
  * and free their cap slots.  Without this, unregister churn
  * accumulates dead subscriptions until the 64-topic cap is
  * full of dead topics and every live/new topic is refused on
  * the current bus (only a bus switch recovered).  A topic
  * another active entry still triggers on is never detached.
- * Caller holds choreo_sub_mutex for the whole operation (the
- * ledger snapshot, the lock-free unsubscribes, and any failure
- * restore are one serialized unit against ensure/switch);
- * sched->mutex is only held for the snapshot/restore, never
- * across unsubscribe (in-flight callback deadlock, above).
- * Dead contexts are invalidated before detaching so a
+ * Entry and exit hold choreo_sub_mutex; the dead slots are
+ * removed from the ledger and their contexts invalidated
+ * before the lock is dropped for the detach waits (R9), so a
  * snapshotted callback drops even if a new entry re-registers
- * the topic right after; a detach that refuses restores the
- * slot with its generation revalidated for retry. */
+ * the topic right after, and a dispatch callback calling
+ * unregister/trigger_on/set during the window proceeds instead
+ * of deadlocking against the wait.  A detach that refuses is
+ * reconciled by restore_failed_detaches. */
 static void prune_dead_topics_locked(Scheduler* sched) {
+    retry_orphan_detaches(sched);
     ChoreoSubSlot dead[SCHED_MAX_SUBSCRIBED_TOPICS];
     int dead_count = 0;
     pthread_mutex_lock(&sched->mutex);
@@ -1700,47 +1842,40 @@ static void prune_dead_topics_locked(Scheduler* sched) {
     if (dead_count == 0) return;
     if (!bus) {
         /* Ledger slots with no published bus should not exist
-         * (NULL detach empties the ledger); the contexts are
-         * already invalidated, say so and drop the slots. */
+         * (NULL detach empties the ledger); park them on the
+         * orphan books against their context bus rather than
+         * silently dropping a possibly-live subscription. */
         fprintf(stderr, "[scheduler:choreo] pruned %d dead topic(s) "
                         "with no bus published\n", dead_count);
+        pthread_mutex_lock(&sched->mutex);
+        for (int i = 0; i < dead_count; i++)
+            orphan_add_locked(sched, dead[i].ctx->bus, &dead[i]);
+        pthread_mutex_unlock(&sched->mutex);
         return;
     }
     ChoreoSubSlot failed[SCHED_MAX_SUBSCRIBED_TOPICS];
     int failed_count = 0;
-    for (int i = 0; i < dead_count; i++)
-        if (!detach_choreo_slot(bus, &dead[i], "prune"))
-            failed[failed_count++] = dead[i];
-    if (failed_count > 0) {
-        pthread_mutex_lock(&sched->mutex);
-        for (int i = 0; i < failed_count; i++) {
-            /* Still subscribed on the current bus: revalidate
-             * its generation and put it back on the books
-             * (space is guaranteed: prune removed it under
-             * choreo_sub_mutex, no ensure interleaved). */
-            failed[i].ctx->generation = sched->choreo_generation;
-            failed[i].ctx->bus = sched->choreo_bus;
-            sched->subscribed_slots[sched->subscribed_topic_count++] =
-                failed[i];
-        }
-        pthread_mutex_unlock(&sched->mutex);
-    }
+    detach_batch_outside_sub_lock(sched, bus, dead, dead_count,
+                                  "prune", failed, &failed_count);
+    restore_failed_detaches(sched, bus, failed, failed_count);
 }
 
 /* Ensure exactly one bus subscription per topic for this scheduler,
  * however many entries trigger on it (duplicate subscriptions would
  * multiply-count every trigger).
  *
- * Caller must hold choreo_sub_mutex for the whole operation:
- * the slot claim, the lock-free subscribe, and the rollback are
- * one serialized unit, so a concurrent ensure cannot observe a
- * claimed-but-not-yet-subscribed slot and report a success that
- * the first caller's rollback then erases, and a concurrent
- * set_choreo_bus cannot reset the slot table mid-subscribe. */
+ * Entry and exit hold choreo_sub_mutex.  The slot claim and
+ * the subscribe are one serialized unit, so a concurrent
+ * ensure cannot observe a claimed-but-not-yet-subscribed slot
+ * and report a success that the first caller's rollback then
+ * erases.  The one wait in here -- detaching a stale ledger
+ * slot -- drops choreo_sub_mutex (R9) and re-checks the
+ * ledger/bus on return, since a switch or another ensure may
+ * have settled the topic meanwhile. */
 static int ensure_topic_subscribed_locked(Scheduler* sched, const char* topic) {
     /* Caller is api_inflight-counted (set_choreo_bus/trigger_on);
-     * destroying check and slot claim under sched->mutex, whole
-     * operation under choreo_sub_mutex (lock order sub > sched). */
+     * destroying check and slot claim under sched->mutex
+     * (lock order sub > sched). */
     ChoreoSubCtx* ctx = (ChoreoSubCtx*)calloc(1, sizeof(ChoreoSubCtx));
     if (!ctx) return ERR_INTERNAL;
     for (;;) {
@@ -1786,7 +1921,12 @@ static int ensure_topic_subscribed_locked(Scheduler* sched, const char* topic) {
             fprintf(stderr, "[scheduler:choreo] stale ledger slot "
                             "for '%s', detaching and resubscribing\n",
                     topic);
-            detach_choreo_slot(bus, &stale, "stale ledger");
+            ChoreoSubSlot failed[1];
+            int failed_count = 0;
+            detach_batch_outside_sub_lock(sched, bus, &stale, 1,
+                                          "stale ledger",
+                                          failed, &failed_count);
+            restore_failed_detaches(sched, bus, failed, failed_count);
             continue;
         }
         if (sched->subscribed_topic_count >= SCHED_MAX_SUBSCRIBED_TOPICS) {
@@ -1827,7 +1967,11 @@ static int ensure_topic_subscribed_locked(Scheduler* sched, const char* topic) {
          * (outside the mutex): the subscription stays (callback
          * drops while destroying, and is correct again if the
          * attempt fails), but this call reports BUSY rather than a
-         * success landing in a destroying scheduler. */
+         * success landing in a destroying scheduler.  A bus
+         * switch may likewise have superseded this subscription
+         * while it was being made: it is on the ledger the
+         * switch snapshots (or already detached by it), and its
+         * generation/bus check drops it meanwhile. */
         pthread_mutex_lock(&sched->mutex);
         bool destroying = sched_destroying(sched);
         pthread_mutex_unlock(&sched->mutex);
@@ -1845,163 +1989,41 @@ static int ensure_topic_subscribed(Scheduler* sched, const char* topic) {
     return rc;
 }
 
-static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
-    if (!sched) return;
+/* Caller holds sched->mutex.  Collect the live desired topic
+ * set (active entries, deduplicated, cap-counted). */
+static void collect_desired_topics_locked(
+        Scheduler* sched,
+        char topics[SCHED_MAX_SUBSCRIBED_TOPICS][64],
+        int* topic_count, int* topic_overflow) {
+    *topic_count = 0;
+    *topic_overflow = 0;
+    for (int i = 0; i < sched->entry_count; i++) {
+        SchedTaskEntry* e = &sched->entries[i];
+        if (!atomic_load(&e->active)) continue;
+        for (int t = 0; t < e->trigger_topic_count; t++) {
+            bool seen = false;
+            for (int k = 0; k < *topic_count; k++)
+                if (strcmp(topics[k], e->trigger_topics[t]) == 0)
+                    seen = true;
+            if (seen) continue;
+            if (*topic_count < SCHED_MAX_SUBSCRIBED_TOPICS)
+                snprintf(topics[(*topic_count)++], 64, "%s",
+                         e->trigger_topics[t]);
+            else
+                (*topic_overflow)++;
+        }
+    }
+}
+
+/* Entry and exit hold choreo_sub_mutex. */
+static void ensure_desired_topics(Scheduler* sched) {
     char topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
     int topic_count = 0;
     int topic_overflow = 0;
-    ChoreoSubSlot old_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
-    int old_slot_count = 0;
-    ChoreoSubSlot failed_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
-    int failed_slot_count = 0;
-    /* Serialize the whole detach+publish+subscribe operation
-     * against concurrent set_choreo_bus/trigger_on ensures: the
-     * old-bus unsubscribes, bus publish, slot-table reset, and
-     * per-topic subscribes are one unit, never interleaved with
-     * another bus switch or a claim-in-flight ensure. */
-    pthread_mutex_lock(&sched->choreo_sub_mutex);
     pthread_mutex_lock(&sched->mutex);
-    if (sched_destroying(sched)) {
-        pthread_mutex_unlock(&sched->mutex);
-        pthread_mutex_unlock(&sched->choreo_sub_mutex);
-        fprintf(stderr, "[scheduler] set_choreo_bus refused: destroying\n");
-        return;
-    }
-    MessageBus* old_bus = sched->choreo_bus;
-    bool switching = old_bus != bus;
-    if (switching) {
-        /* Bump the generation before detaching (R8): every
-         * context subscribed under the old generation is stale
-         * from here on, including a callback already snapshotted
-         * by the dispatch that is switching us from inside a
-         * user callback -- unsubscribe cannot retract that one,
-         * the generation check drops it.  Slots that refuse to
-         * detach are revalidated to the new generation below
-         * (their subscription on the still-published old bus
-         * stays live and on the books). */
-        if (++sched->choreo_generation == 0)
-            sched->choreo_generation = 1;  /* 0 is the sentinel */
-        if (old_bus) {
-            /* The slot table is the ledger of topics actually
-             * subscribed on old_bus (ensure claims a slot only
-             * for a subscription it makes, and rolls the claim
-             * back on failure; choreo_sub_mutex excludes an
-             * in-flight claim here).  Snapshot it: these, not
-             * the entry topic list, are what must be detached --
-             * entry topics that never subscribed (overflow,
-             * refused ensure, unregistered entry) have nothing
-             * on the old bus, and subscribed topics whose entry
-             * went away still do. */
-            old_slot_count = sched->subscribed_topic_count;
-            memcpy(old_slots, sched->subscribed_slots,
-                   sizeof(old_slots[0]) * (size_t)old_slot_count);
-        }
-    }
-    pthread_mutex_unlock(&sched->mutex);
-
-    if (switching && old_bus) {
-        /* Detach from the old bus before publishing the new one
-         * (R7): resetting the slot table alone left the old
-         * subscriptions live -- the old bus kept triggering,
-         * A->B->A stacked a second subscription on A, set NULL
-         * detached nothing, and concurrent alternating switches
-         * accumulated one subscription per switch, so the ledger
-         * and the real subscriptions diverged.  Unsubscribe by
-         * (topic, callback, context) identity so another
-         * scheduler subscribed to the same topic on the same bus
-         * keeps its subscription; the bare callback-only
-         * unsubscribe would remove the first match, possibly
-         * theirs.
-         *
-         * Outside sched->mutex: unsubscribe_ex waits for
-         * in-flight dispatch callbacks of this subscription, and
-         * the choreo callback takes sched->mutex -- holding it
-         * here would deadlock against a callback in flight.
-         * choreo_sub_mutex stays held, so no ensure or switch
-         * can interleave; a trigger_on registering meanwhile
-         * blocks in ensure and is collected below or subscribes
-         * on the new bus itself.  The old bus must stay alive
-         * for the duration of this call (it is dereferenced
-         * here); while published it must outlive triggers, as
-         * before. */
-        for (int i = 0; i < old_slot_count; i++)
-            if (!detach_choreo_slot(old_bus, &old_slots[i], "switch"))
-                failed_slots[failed_slot_count++] = old_slots[i];
-    }
-
-    if (!switching && bus) {
-        /* Same-bus retry (R6) also prunes first (R8): dead
-         * topics freed here are what lets the overflow topics
-         * collected below subscribe within the cap. */
-        prune_dead_topics_locked(sched);
-    }
-
-    pthread_mutex_lock(&sched->mutex);
-    if (switching) {
-        /* Ledger now matches reality: every old slot is detached
-         * except any that refused, which stay on the books with
-         * their generation revalidated (still subscribed on the
-         * still-published old bus). */
-        sched->subscribed_topic_count = failed_slot_count;
-        for (int i = 0; i < failed_slot_count; i++) {
-            failed_slots[i].ctx->generation = sched->choreo_generation;
-            failed_slots[i].ctx->bus = old_bus;
-            sched->subscribed_slots[i] = failed_slots[i];
-        }
-        if (failed_slot_count > 0) {
-            pthread_mutex_unlock(&sched->mutex);
-            pthread_mutex_unlock(&sched->choreo_sub_mutex);
-            fprintf(stderr, "[scheduler] set_choreo_bus refused: "
-                            "old bus detach incomplete, retry\n");
-            return;
-        }
-        if (sched_destroying(sched)) {
-            /* Destroy claimed while detaching: refuse to publish
-             * into a destroying scheduler.  The old bus stays
-             * published with an empty ledger (generation already
-             * bumped, so snapshotted old callbacks drop), so if
-             * the attempt fails and the scheduler revives, a
-             * same-bus retry re-ensures every topic (R6); if
-             * destruction completes, the subscriptions are
-             * already detached.  Retrying the switch itself
-             * after a revive works the same way (empty ledger,
-             * nothing to detach). */
-            pthread_mutex_unlock(&sched->mutex);
-            pthread_mutex_unlock(&sched->choreo_sub_mutex);
-            fprintf(stderr, "[scheduler] set_choreo_bus refused: "
-                            "destroying (switch not published, "
-                            "retry after revive)\n");
-            return;
-        }
-        sched->choreo_bus = bus;
-    }
-    /* Same bus is a retry, not a no-op (R6): a previous call may
-     * have published this bus and then had every ensure refused
-     * (destroy attempt claiming mid-subscribe, bus subscriber
-     * table full), leaving registered topics unsubscribed.
-     * Re-ensure all of them; ensure is idempotent per topic, so
-     * already-subscribed topics cost one table lookup.  Without
-     * this, a revived scheduler's choreo surface stays silently
-     * dead and the void API gives the caller no signal.  A NULL
-     * bus is a detach: nothing to ensure until a bus is set. */
-    if (bus) {
-        for (int i = 0; i < sched->entry_count; i++) {
-            SchedTaskEntry* e = &sched->entries[i];
-            if (!atomic_load(&e->active)) continue;
-            for (int t = 0; t < e->trigger_topic_count; t++) {
-                bool seen = false;
-                for (int k = 0; k < topic_count; k++)
-                    if (strcmp(topics[k], e->trigger_topics[t]) == 0)
-                        seen = true;
-                if (seen) continue;
-                if (topic_count < SCHED_MAX_SUBSCRIBED_TOPICS)
-                    snprintf(topics[topic_count++], 64, "%s",
-                             e->trigger_topics[t]);
-                else
-                    topic_overflow++;
-            }
-        }
-    }
+    if (sched->choreo_bus)
+        collect_desired_topics_locked(sched, topics, &topic_count,
+                                      &topic_overflow);
     pthread_mutex_unlock(&sched->mutex);
     for (int i = 0; i < topic_count; i++) {
         if (ensure_topic_subscribed_locked(sched, topics[i]) != 0)
@@ -2012,7 +2034,198 @@ static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
         fprintf(stderr, "[scheduler:choreo] %d trigger topic(s) beyond "
                 "subscription cap %d not subscribed\n",
                 topic_overflow, SCHED_MAX_SUBSCRIBED_TOPICS);
-    pthread_mutex_unlock(&sched->choreo_sub_mutex);
+}
+
+static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
+    if (!sched) return;
+    /* Subscription state transitions are serialized by
+     * choreo_sub_mutex, but the detach in-flight waits happen
+     * outside it (R9): a dispatch callback calling
+     * set/trigger_on/unregister during another thread's switch
+     * or prune proceeds with its own transition instead of
+     * deadlocking against the wait, and each detach reconciles
+     * on return -- window subscriptions are detached in a
+     * further round before publishing, a switch superseded by
+     * a concurrent publish abandons its own publish (last
+     * publish wins), refused detaches go back on the books or
+     * to the orphan books.  Settle state is exactly one
+     * subscription per desired topic on the published bus. */
+    pthread_mutex_lock(&sched->choreo_sub_mutex);
+    pthread_mutex_lock(&sched->mutex);
+    if (sched_destroying(sched)) {
+        pthread_mutex_unlock(&sched->mutex);
+        pthread_mutex_unlock(&sched->choreo_sub_mutex);
+        fprintf(stderr, "[scheduler] set_choreo_bus refused: destroying\n");
+        return;
+    }
+    pthread_mutex_unlock(&sched->mutex);
+    retry_orphan_detaches(sched);
+
+    enum { MAX_DETACH_ROUNDS = 8 };
+    for (int round = 0;; round++) {
+        ChoreoSubSlot old_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
+        int old_slot_count = 0;
+        pthread_mutex_lock(&sched->mutex);
+        if (sched_destroying(sched)) {
+            pthread_mutex_unlock(&sched->mutex);
+            pthread_mutex_unlock(&sched->choreo_sub_mutex);
+            fprintf(stderr, "[scheduler] set_choreo_bus refused: "
+                            "destroying (switch not published, "
+                            "retry after revive)\n");
+            return;
+        }
+        MessageBus* old_bus = sched->choreo_bus;
+        if (old_bus == bus) {
+            /* Same bus is a retry, not a no-op (R6): a previous
+             * call may have published this bus and then had
+             * every ensure refused (destroy attempt claiming
+             * mid-subscribe, bus subscriber table full),
+             * leaving registered topics unsubscribed.  Prune
+             * dead topics first (R8) so overflow topics can
+             * subscribe within the cap, then re-ensure all
+             * desired topics; ensure is idempotent per topic.
+             * Also reached when a concurrent switch already
+             * published this target during our detach window:
+             * the desired end state holds, just re-ensure.  A
+             * NULL bus is a detach: nothing to ensure. */
+            pthread_mutex_unlock(&sched->mutex);
+            if (bus) {
+                prune_dead_topics_locked(sched);
+                ensure_desired_topics(sched);
+            }
+            pthread_mutex_unlock(&sched->choreo_sub_mutex);
+            return;
+        }
+        /* Switching.  Bump the generation before detaching
+         * (R8): every context subscribed under the old
+         * generation is stale from here on, including a
+         * callback already snapshotted by the dispatch that is
+         * switching us from inside a user callback --
+         * unsubscribe cannot retract that one, the generation
+         * check drops it.  Snapshot the ledger and clear it:
+         * the slot table is the ledger of topics actually
+         * subscribed on old_bus (ensure claims a slot only for
+         * a subscription it makes and rolls the claim back on
+         * failure), so these, not the entry topic list, are
+         * what must be detached -- entry topics that never
+         * subscribed (overflow, refused ensure, unregistered
+         * entry) have nothing on the old bus, and subscribed
+         * topics whose entry went away still do.  Clearing
+         * before the lock-free detach leaves a consistent
+         * ledger for operations in the window. */
+        if (++sched->choreo_generation == 0)
+            sched->choreo_generation = 1;  /* 0 is the sentinel */
+        old_slot_count = sched->subscribed_topic_count;
+        memcpy(old_slots, sched->subscribed_slots,
+               sizeof(old_slots[0]) * (size_t)old_slot_count);
+        sched->subscribed_topic_count = 0;
+        if (!old_bus && old_slot_count > 0) {
+            /* Ledger slots with no published bus should not
+             * exist; orphan them against their context bus
+             * instead of dropping them off the books. */
+            for (int i = 0; i < old_slot_count; i++)
+                orphan_add_locked(sched, old_slots[i].ctx->bus,
+                                  &old_slots[i]);
+            old_slot_count = 0;
+        }
+        pthread_mutex_unlock(&sched->mutex);
+
+        /* Detach from the old bus before publishing the new
+         * one (R7), by (topic, callback, context) identity so
+         * another scheduler subscribed to the same topic on
+         * the same bus keeps its subscription.  The waits run
+         * outside choreo_sub_mutex (R9) and outside
+         * sched->mutex; the old bus must stay alive for the
+         * duration of this call (it is dereferenced here), and
+         * while published it must outlive triggers, as before. */
+        ChoreoSubSlot failed_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
+        int failed_slot_count = 0;
+        if (old_bus)
+            detach_batch_outside_sub_lock(sched, old_bus, old_slots,
+                                          old_slot_count, "switch",
+                                          failed_slots,
+                                          &failed_slot_count);
+
+        pthread_mutex_lock(&sched->mutex);
+        if (sched->choreo_bus != old_bus) {
+            /* A concurrent switch published during our detach
+             * window (possibly from the dispatch callback we
+             * were waiting on): last publish wins, abandon
+             * ours.  Refused detaches are orphaned against the
+             * old bus; the ledger belongs to the new bus. */
+            pthread_mutex_unlock(&sched->mutex);
+            restore_failed_detaches(sched, old_bus, failed_slots,
+                                    failed_slot_count);
+            pthread_mutex_unlock(&sched->choreo_sub_mutex);
+            fprintf(stderr, "[scheduler] set_choreo_bus superseded "
+                            "by concurrent switch; not publishing\n");
+            return;
+        }
+        if (failed_slot_count > 0) {
+            /* Detach incomplete: refuse to publish, old bus
+             * stays published.  Refused slots go back on the
+             * books revalidated alongside any window
+             * subscriptions (restore handles duplicates/cap
+             * via the orphan books); retry the switch. */
+            pthread_mutex_unlock(&sched->mutex);
+            restore_failed_detaches(sched, old_bus, failed_slots,
+                                    failed_slot_count);
+            pthread_mutex_unlock(&sched->choreo_sub_mutex);
+            fprintf(stderr, "[scheduler] set_choreo_bus refused: "
+                            "old bus detach incomplete, retry\n");
+            return;
+        }
+        if (sched_destroying(sched)) {
+            /* Destroy claimed while detaching: refuse to publish
+             * into a destroying scheduler.  The old bus stays
+             * published (window subscriptions, if any, are live
+             * on it under the current generation), so if the
+             * attempt fails and the scheduler revives, a
+             * same-bus retry re-ensures every topic (R6); if
+             * destruction completes, the detached subscriptions
+             * are already gone.  Retrying the switch itself
+             * after a revive works the same way. */
+            pthread_mutex_unlock(&sched->mutex);
+            pthread_mutex_unlock(&sched->choreo_sub_mutex);
+            fprintf(stderr, "[scheduler] set_choreo_bus refused: "
+                            "destroying (switch not published, "
+                            "retry after revive)\n");
+            return;
+        }
+        if (sched->subscribed_topic_count > 0 &&
+            round < MAX_DETACH_ROUNDS) {
+            /* Subscriptions made on the old bus during the
+             * detach window (trigger_on / same-bus retry /
+             * prune restore from a dispatch callback or a
+             * concurrent caller): detach them in a further
+             * round before publishing, so no old-bus
+             * subscription leaks off the books.  Their topics
+             * are desired topics and are re-ensured on the new
+             * bus below. */
+            pthread_mutex_unlock(&sched->mutex);
+            continue;
+        }
+        if (sched->subscribed_topic_count > 0) {
+            /* Sustained churn filled every detach round: park
+             * the remaining old-bus slots on the orphan books
+             * (contexts invalidated, cannot fire, detach
+             * retried at the next subscription operation) and
+             * publish anyway rather than livelock the switch. */
+            fprintf(stderr, "[scheduler:choreo] switch detach "
+                            "rounds exhausted; orphaning %d "
+                            "window subscription(s)\n",
+                    sched->subscribed_topic_count);
+            for (int i = 0; i < sched->subscribed_topic_count; i++)
+                orphan_add_locked(sched, old_bus,
+                                  &sched->subscribed_slots[i]);
+            sched->subscribed_topic_count = 0;
+        }
+        sched->choreo_bus = bus;
+        pthread_mutex_unlock(&sched->mutex);
+        ensure_desired_topics(sched);
+        pthread_mutex_unlock(&sched->choreo_sub_mutex);
+        return;
+    }
 }
 
 static int scheduler_choreo_trigger_on_impl(Scheduler* sched, int task_id, const char* topic) {
