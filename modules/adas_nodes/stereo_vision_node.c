@@ -126,9 +126,11 @@ static struct {
     uint32_t frame_id;
     time_t   last_frame_time;
     /* ⑪ 出口契约 */
-    uint64_t last_frame_arrival_us;
-    uint64_t last_publish_us;
-    uint64_t started_us;
+    uint64_t last_frame_arrival_us;      /* sim 域到达（出口打戳） */
+    uint64_t last_frame_arrival_wall_us; /* monotonic 到达（新鲜度） */
+    uint64_t last_publish_wall_us;       /* monotonic（health） */
+    uint64_t started_wall_us;            /* monotonic init 时刻（health 宽限） */
+    uint32_t ts_clamp_count;
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
 
@@ -225,10 +227,14 @@ static void on_stereo(const Message* msg, void* user_data) {
         LOG_WARN("stereo_vision", "StereoFrame deserialize failed (size=%u)", msg->data_size);
         return;
     }
-    if (frame.depth_count == 0) {  /* 坏帧：生产者无深度数据，停发+计数，不发空帧 */
+    if (frame.depth_count == 0 ||
+        frame.depth_count > sizeof(frame.depth_data) / sizeof(frame.depth_data[0]) ||
+        !isfinite(frame.fov_deg) || frame.fov_deg < 1.0f || frame.fov_deg > 180.0f) {
+        /* 坏帧：无深度/超容量/fov 无效，停发+计数，不发空帧、不刷新新鲜度 */
         if (++g.bad_frame_count % 50 == 1)
-            LOG_WARN("stereo_vision", "empty StereoFrame depth_count=0 (bad=%u) — dropping",
-                     g.bad_frame_count);
+            LOG_WARN("stereo_vision",
+                     "bad StereoFrame depth_count=%u fov=%.1f (bad=%u) — dropping",
+                     frame.depth_count, (double)frame.fov_deg, g.bad_frame_count);
         return;
     }
 
@@ -237,8 +243,9 @@ static void on_stereo(const Message* msg, void* user_data) {
     g.has_frame = 1;
     g.frames_received++;
     g.last_frame_time = time(NULL);
-    g.started_us = clock_now_us();
+    /* ⑪ R2：started 只在 init 赋值，禁止回调重置 health 宽限 */
     g.last_frame_arrival_us = clock_now_us();
+    g.last_frame_arrival_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.lock);
 }
 
@@ -249,7 +256,11 @@ static void on_stereo(const Message* msg, void* user_data) {
  * @param max_n   缓冲容量
  * @return 点数
  */
-static int depth_to_points(const StereoFrame* frame, Point3D* points, int max_n) {
+/* sampled_out/nonfinite_out：部分坏帧判定统计（⑪ R2），可为 NULL */
+static int depth_to_points(const StereoFrame* frame, Point3D* points, int max_n,
+                           uint32_t* sampled_out, uint32_t* nonfinite_out) {
+    if (sampled_out) *sampled_out = 0;
+    if (nonfinite_out) *nonfinite_out = 0;
     if (!frame || !points || max_n <= 0) return 0;
     if (frame->depth_count == 0) return 0;
 
@@ -272,10 +283,14 @@ static int depth_to_points(const StereoFrame* frame, Point3D* points, int max_n)
             if (idx >= (int)frame->depth_count) break;
 
             float depth = frame->depth_data[idx];
-            /* 过滤无效深度（0 或 NaN 或超出范围） */
+            if (sampled_out) (*sampled_out)++;
+            /* 非有限深度单独计数（部分坏帧判定）；0/量程外是无回波 */
+            if (!isfinite(depth)) {
+                if (nonfinite_out) (*nonfinite_out)++;
+                continue;
+            }
             if (depth < (float)g.min_range) continue;
             if (depth > (float)g.max_range) continue;
-            if (depth != depth) continue;  /* NaN */
 
             /* 像素列 i 对应的水平角（中心 0，左 +，右 -） */
             double theta = ((double)(i + 0.5) / (double)dw - 0.5) * fov_rad;
@@ -312,11 +327,13 @@ static int stereo_execute(TaskBase* task) {
         }
         frame = g.last_frame;
         uint64_t frame_arrival_us = g.last_frame_arrival_us;
+        uint64_t frame_arrival_wall_us = g.last_frame_arrival_wall_us;
         g.has_frame = 0;  /* 消费掉，避免重复处理同一帧 */
         pthread_mutex_unlock(&g.lock);
 
         /* ⑪ 新鲜度门：排队过久的深度帧停发。 */
-        if (!perception_input_fresh(frame_arrival_us, clock_now_us(),
+        if (!perception_input_fresh(frame_arrival_wall_us,
+                                    clock_now_monotonic_wall_us(),
                                     PERCEPTION_INPUT_MAX_AGE_US)) {
             if (++g.stale_drop_count % 50 == 1)
                 LOG_WARN("stereo_vision", "stereo frame stale (drops=%u) — dropping",
@@ -326,7 +343,19 @@ static int stereo_execute(TaskBase* task) {
 
         /* 1. 深度反投影 → 点云。点太少（含 0）是处理成功后的确证空结果，
          * 按契约发空帧清跟踪，不再不发帧让下游持旧。 */
-        int n = depth_to_points(&frame, g.point_buf, g.point_buf_cap);
+        uint32_t sampled = 0, nonfinite = 0;
+        int n = depth_to_points(&frame, g.point_buf, g.point_buf_cap,
+                                &sampled, &nonfinite);
+        /* ⑪ R2 部分坏帧：全 NaN 深度不得发确证空帧假清 */
+        if (!perception_depth_frame_valid(frame.depth_count, (uint32_t)n,
+                                          sampled, nonfinite)) {
+            if (++g.bad_frame_count % 50 == 1)
+                LOG_WARN("stereo_vision",
+                         "bad depth frame sampled=%u nonfinite=%u valid=%d (bad=%u) "
+                         "— not publishing empty frame",
+                         sampled, nonfinite, n, g.bad_frame_count);
+            continue;
+        }
 
         /* 2. DBSCAN 聚类 */
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
@@ -337,8 +366,13 @@ static int stereo_execute(TaskBase* task) {
         memset(&obs_list, 0, sizeof(obs_list));
         obs_list.frame_id     = g.frame_id;
         /* ⑪ 透传输入采样时刻，不用处理时刻冒充。 */
-        obs_list.timestamp_us = perception_timestamp_or_arrival(
-            frame.timestamp_us, frame_arrival_us);
+        {
+            int clamped = 0;
+            obs_list.timestamp_us = perception_clamp_input_timestamp(
+                frame.timestamp_us, frame_arrival_us,
+                PERCEPTION_INPUT_MAX_AGE_US, &clamped);
+            if (clamped) g.ts_clamp_count++;
+        }
 
         int cnt = 0;
         for (int i = 0; i < n_clusters && cnt < 8; i++) {
@@ -375,7 +409,7 @@ static int stereo_execute(TaskBase* task) {
             if (ObstacleList_serialize(&obs_list, buf, &len) == 0 && len > 0) {
                 transport_publish(g.transport, g.output_topic,
                                   buf, (uint32_t)len);
-                g.last_publish_us = clock_now_us();
+                g.last_publish_wall_us = clock_now_monotonic_wall_us();
                 g.frame_id++;
             }
         }
@@ -413,6 +447,7 @@ static int stereo_vision_init(MessageBus* bus, Transport* transport,
     g.scheduler = scheduler;
 
     pthread_mutex_init(&g.lock, NULL);
+    g.started_wall_us = clock_now_monotonic_wall_us();  /* health 宽限起点（init） */
 
     /* 默认参数 */
     g.enabled         = 1;
@@ -561,8 +596,9 @@ static void stereo_vision_cleanup(void) {
 static int stereo_vision_health(void) {
     if (!g.enabled) return 0;
     /* ⑪ health 改真：最近成功发帧距今，首帧后断流同样 -1。 */
-    return perception_health_from_last_publish(g.last_publish_us,
-                                               g.started_us, clock_now_us());
+    return perception_health_from_last_publish(g.last_publish_wall_us,
+                                               g.started_wall_us,
+                                               clock_now_monotonic_wall_us());
 }
 
 static NodePlugin s_plugin = {

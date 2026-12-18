@@ -97,10 +97,14 @@ struct PerceptionContext {
     uint32_t frame_id{0};
 
     /* ⑪ 出口契约：输入到达时刻 / 最近成功发帧 / 失败计数（health 与新鲜度门） */
-    uint64_t last_vehicle_state_us{0};
-    uint64_t last_publish_us{0};
-    uint64_t started_us{0};
-    uint32_t bad_frame_count{0};    /* 坏帧停发计数（契约违反/全非有限） */
+    uint64_t last_vehicle_state_us{0};      /* sim 域到达（出口打戳） */
+    uint64_t last_vehicle_state_wall_us{0}; /* monotonic 到达（新鲜度门） */
+    uint64_t last_publish_wall_us{0};       /* monotonic 最近成功发帧（health） */
+    uint64_t started_wall_us{0};            /* monotonic init 时刻（health 宽限） */
+    uint32_t bad_frame_count{0};    /* 坏帧停发计数（契约违反/部分坏帧/内容无效） */
+    uint32_t ts_clamp_count{0};     /* 输入时间戳钳制计数 */
+    uint32_t radar_only_count{0};   /* 雷达单独出帧（降级）计数 */
+    uint32_t radar_stale_count{0};  /* 雷达帧到达陈旧丢弃计数 */
     uint32_t stale_drop_count{0};   /* 输入陈旧停发计数 */
     uint32_t invalid_slot_count{0}; /* vehicle/state 缺 ox/oy 的槽位计数 */
 
@@ -154,6 +158,8 @@ struct PerceptionContext {
     uint32_t radar_seq{0};
     uint32_t last_radar_seq{0};
     uint32_t radar_bad{0};
+    uint64_t radar_arrival_us{0};      /* sim 域到达（radar_mtx 保护） */
+    uint64_t radar_arrival_wall_us{0}; /* monotonic 到达（radar_mtx 保护） */
     uint32_t radar_merged_total{0};
 
     /* sensor/lidar_points 真点云缓冲。
@@ -164,7 +170,8 @@ struct PerceptionContext {
     uint32_t cloud_seq{0};        /* 每次收到新点云自增；run() 靠它判断本帧是否有新数据 */
     uint32_t last_cloud_seq{0};
     uint32_t cloud_bad{0};        /* 反序列化失败帧数（不逐帧刷日志） */
-    uint64_t cloud_arrival_us{0}; /* 最近点云到达时刻（cloud_mtx 保护） */
+    uint64_t cloud_arrival_us{0};      /* sim 域到达（cloud_mtx 保护，出口打戳） */
+    uint64_t cloud_arrival_wall_us{0}; /* monotonic 到达（cloud_mtx 保护，新鲜度） */
     uint32_t no_cloud_warn{0};    /* "sensor 模式但没有点云"告警节流 */
     /* DBSCAN 输入点缓冲（真点云，最多 PERCEPTION_MAX_CLOUD_POINTS 点） */
     Point3D  pts[PERCEPTION_MAX_CLOUD_POINTS]{};
@@ -221,6 +228,30 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
+    /* ⑪ R2 内容有效性门：关键字段缺失/非有限（如 {} 空 JSON）不更新
+     * ego、不刷新新鲜度——传输新鲜 != 内容有效，空帧刷活整条链封死。
+     * GT 模式另要求 n_obs 为有限数字（确证空场景是 n_obs=0，不是缺字段）。 */
+    {
+        cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+        cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+        cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "hdg");
+        cJSON* jn = cJSON_GetObjectItemCaseSensitive(root, "n_obs");
+        int ego_ok = cJSON_IsNumber(jx) && isfinite(jx->valuedouble) &&
+                     cJSON_IsNumber(jy) && isfinite(jy->valuedouble) &&
+                     cJSON_IsNumber(jh) && isfinite(jh->valuedouble);
+        int nobs_ok = (g.mode != 0) ||
+                      (cJSON_IsNumber(jn) && isfinite(jn->valuedouble) &&
+                       jn->valuedouble >= 0.0 && jn->valuedouble <= 128.0);
+        if (!ego_ok || !nobs_ok) {
+            if (++g.bad_frame_count % 50 == 1)
+                LOG_WARN("perception",
+                         "vehicle/state content invalid (ego_ok=%d nobs_ok=%d bad=%u) "
+                         "— not refreshing freshness",
+                         ego_ok, nobs_ok, g.bad_frame_count);
+            cJSON_Delete(root);
+            return;
+        }
+    }
     cJSON* j;
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))
         g.ego_x = j->valuedouble;
@@ -341,11 +372,21 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
             g.obs_height[k]=g.obs_height[i]; g.obs_heading[k]=g.obs_heading[i];
         }
         if (w < no) g.invalid_slot_count += (uint32_t)(no - w);
+        if (no > 0 && w == 0) {
+            /* 声明有障碍但槽位全无效：坏帧，不刷新新鲜度、不发空帧假清 */
+            if (++g.bad_frame_count % 50 == 1)
+                LOG_WARN("perception",
+                         "vehicle/state n_obs=%d but all slots invalid (bad=%u) "
+                         "— not refreshing freshness", no, g.bad_frame_count);
+            cJSON_Delete(root);
+            return;
+        }
         g.n_obs = w;
     } else {
         g.n_obs = 0;
     }
     g.last_vehicle_state_us = clock_now_us();
+    g.last_vehicle_state_wall_us = clock_now_monotonic_wall_us();
     cJSON_Delete(root);
 }
 
@@ -396,6 +437,7 @@ static void on_lidar_points(const Message* msg, void* user_data) {
     g.cloud = tmp;
     g.cloud_seq++;
     g.cloud_arrival_us = clock_now_us();
+    g.cloud_arrival_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.cloud_mtx);
 }
 
@@ -417,6 +459,8 @@ static void on_sensor_radar(const Message* msg, void* user_data) {
     pthread_mutex_lock(&g.radar_mtx);
     g.radar = tmp;
     g.radar_seq++;
+    g.radar_arrival_us = clock_now_us();
+    g.radar_arrival_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.radar_mtx);
 }
 
@@ -428,20 +472,37 @@ static bool take_new_radar(ObstacleList* out) {
     if (!g.enable_radar_fusion || !out) return false;
     uint32_t rseq;
     RadarFrame rf;
+    uint64_t arrival_us, arrival_wall_us;
     pthread_mutex_lock(&g.radar_mtx);
     rf = g.radar;
     rseq = g.radar_seq;
+    arrival_us = g.radar_arrival_us;
+    arrival_wall_us = g.radar_arrival_wall_us;
     pthread_mutex_unlock(&g.radar_mtx);
     if (rseq == g.last_radar_seq) return false;
     g.last_radar_seq = rseq;
+    /* ⑪ R2 雷达到达新鲜度门（monotonic）：排队旧帧不配旧/未来时间戳出帧 */
+    if (!perception_input_fresh(arrival_wall_us, clock_now_monotonic_wall_us(),
+                                PERCEPTION_INPUT_MAX_AGE_US)) {
+        if (++g.radar_stale_count % 50 == 1)
+            LOG_WARN("perception", "radar frame arrival stale (drops=%u) — dropping",
+                     g.radar_stale_count);
+        return false;
+    }
     radar_frame_to_obstacles(&rf, g.radar_max_range_m, out);
+    int clamped = 0;
+    out->timestamp_us = perception_clamp_input_timestamp(
+        rf.timestamp_us, arrival_us, PERCEPTION_INPUT_MAX_AGE_US, &clamped);
+    if (clamped) g.ts_clamp_count++;
     return true;
 }
 
 /* 发布一帧障碍物（统一入口）：whole-publish lane hint + 序列化 + publish。
  * 常规路径与"LiDAR 掉线、仅雷达"路径共用，避免两处各写一份 hint/序列化逻辑
  * （本仓库已多次因多发点漏字段/漏 hint 栽跟头）。 */
-static void publish_obstacles(ObstacleList* obs_list) {
+/* refresh_health=0 用于雷达单独出帧（降级）：不刷新 health/心跳，
+ * 主模态失效必须在 health 面可见（⑪ R2）。 */
+static void publish_obstacles(ObstacleList* obs_list, bool refresh_health = true) {
     int lm_valid_snap = 0;
     pthread_mutex_lock(&g.lm_mtx);
     lm_valid_snap = g.lm_valid;
@@ -453,9 +514,11 @@ static void publish_obstacles(ObstacleList* obs_list) {
     size_t obs_len = 0;
     if (ObstacleList_serialize(obs_list, obs_buf, &obs_len) == 0 && obs_len > 0) {
         transport_publish(g.transport, "perception/obstacles", obs_buf, (uint32_t)obs_len);
-        g.last_publish_us = clock_now_us();
-        degrade_supervisor_record_heartbeat(
-            "perception_node", (int64_t)(g.last_publish_us / 1000));
+        if (refresh_health) {
+            g.last_publish_wall_us = clock_now_monotonic_wall_us();
+            degrade_supervisor_record_heartbeat(
+                "perception_node", (int64_t)(g.last_publish_wall_us / 1000));
+        }
     }
 }
 
@@ -465,10 +528,15 @@ static bool try_publish_radar_only(void) {
     ObstacleList radar_only;
     if (!take_new_radar(&radar_only) || radar_only.count == 0) return false;
     radar_only.frame_id = g.frame_id;
-    if (radar_only.timestamp_us == 0) radar_only.timestamp_us = clock_now_us();
+    /* 降级标记：雷达 id 命名空间（radar_post 已打）+ 计数/WARN；
+     * 不刷新 health/心跳，LiDAR 失效不被掩盖。 */
+    if (++g.radar_only_count % 50 == 1)
+        LOG_WARN("perception",
+                 "radar-only degraded frame (lidar unavailable, count=%u) "
+                 "— health not refreshed", g.radar_only_count);
     g.last_obs_list = radar_only;
     g.has_last_obs = 1;
-    publish_obstacles(&radar_only);
+    publish_obstacles(&radar_only, false);
     g.frame_id++;
     return true;
 }
@@ -479,11 +547,20 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
+    /* ⑪ R2 内容有效性：lane_count/lane_width 缺失或越界不置 has_，
+     * 空 JSON 不得冒充道路几何已到达。 */
+    cJSON* jc = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
+    cJSON* jw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
+    if (!cJSON_IsNumber(jc) || !isfinite(jc->valuedouble) ||
+        jc->valuedouble < 1.0 || jc->valuedouble > 16.0 ||
+        !cJSON_IsNumber(jw) || !isfinite(jw->valuedouble) ||
+        jw->valuedouble < 0.5 || jw->valuedouble > 10.0) {
+        cJSON_Delete(root);
+        return;
+    }
+    g.lane_count = (int)jc->valuedouble;
+    g.lane_width = jw->valuedouble;
     cJSON* j;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "lane_count")) && cJSON_IsNumber(j))
-        g.lane_count = (int)j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "lane_width")) && cJSON_IsNumber(j))
-        g.lane_width = j->valuedouble;
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "oneway")))
         g.road_oneway = cJSON_IsTrue(j) ? 1 : (cJSON_IsNumber(j) ? j->valueint : 0);
     g.has_road_geometry = 1;
@@ -527,8 +604,8 @@ protected:
                 /* ⑪ 新鲜度门：vehicle/state 断流时停发，不拿旧真值配新
                  * 时间戳复读。出口时间戳 = 输入到达时刻。 */
                 if (perception_decide_exit(
-                        perception_input_fresh(g.last_vehicle_state_us,
-                                               clock_now_us(),
+                        perception_input_fresh(g.last_vehicle_state_wall_us,
+                                               clock_now_monotonic_wall_us(),
                                                PERCEPTION_INPUT_MAX_AGE_US),
                         1, 1) != PERCEPTION_PUBLISH) {
                     if (++g.stale_drop_count % 50 == 1) {
@@ -548,9 +625,13 @@ protected:
                 double lw = g.has_road_geometry ? g.lane_width : 3.5;
                 for (int i = 0; i < g.n_obs && obs_list.count < 128; i++) {
                     Obstacle* ob = &obs_list.obstacles[obs_list.count++];
-                    /* 优先用 flowsim 实体 id（跨帧稳定）；缺失时退回帧内唯一 id */
-                    ob->id = g.obs_id[i] ? g.obs_id[i]
-                                         : (uint32_t)(g.frame_id * 100 + (uint32_t)i);
+                    /* 优先用 flowsim 实体 id（跨帧稳定）；缺失时退回帧内唯一 id。
+                     * ⑪ R2：GT 出口打命名空间标记，与真实检测可区分
+                     * （低 24 位保留实体 id，跨帧稳定性不变）。 */
+                    ob->id = PERCEPTION_ID_NS_GROUND_TRUTH |
+                             ((g.obs_id[i] ? g.obs_id[i]
+                                           : (uint32_t)(g.frame_id * 100 + (uint32_t)i))
+                              & 0x00FFFFFFu);
                     /* 世界坐标 → 车体坐标（Obstacle 约定车体系） */
                     double dx = g.obs_x[i] - g.ego_x;
                     double dy = g.obs_y[i] - g.ego_y;
@@ -586,11 +667,12 @@ protected:
 
                 /* 取本帧点云快照（回调在线程总线线程写，这里加锁只做拷贝） */
                 uint32_t seq;
-                uint64_t cloud_arrival_us;
+                uint64_t cloud_arrival_us, cloud_arrival_wall_us;
                 pthread_mutex_lock(&g.cloud_mtx);
                 LidarPointCloud cloud = g.cloud;
                 seq = g.cloud_seq;
                 cloud_arrival_us = g.cloud_arrival_us;
+                cloud_arrival_wall_us = g.cloud_arrival_wall_us;
                 pthread_mutex_unlock(&g.cloud_mtx);
 
                 if (seq == g.last_cloud_seq) {
@@ -608,7 +690,8 @@ protected:
                 g.last_cloud_seq = seq;
 
                 /* ⑪ 新鲜度门：排队过久的点云不发（数据时刻已陈旧）。 */
-                if (!perception_input_fresh(cloud_arrival_us, clock_now_us(),
+                if (!perception_input_fresh(cloud_arrival_wall_us,
+                                            clock_now_monotonic_wall_us(),
                                             PERCEPTION_INPUT_MAX_AGE_US)) {
                     if (++g.stale_drop_count % 50 == 1) {
                         LOG_WARN("perception",
@@ -627,14 +710,12 @@ protected:
                         &cloud, g.pts, PERCEPTION_MAX_CLOUD_POINTS,
                         g.lidar_max_range_m, /* min_range_m = */ 0.5,
                         &cloud_stats);
-                /* ⑪ 坏帧门：契约违反（count 超限）或整帧点全非有限 = 坏帧，
-                 * 停发+计数，绝不发空帧假清。量程外全过滤则量程内确证无点，
-                 * 允许发确证空帧。count=0 的空云同理确证空帧。 */
-                const int frame_valid =
-                    !cloud_stats.contract_violation &&
-                    !(cloud.count > 0 && np == 0 &&
-                      cloud_stats.dropped_nonfinite > 0 &&
-                      cloud_stats.dropped_range == 0);
+                /* ⑪ 坏帧门（R2 部分坏帧）：契约违反、有效点为零但有非有限
+                 * 丢弃（障碍点全 NaN+其余量程外）、非有限过半 = 坏帧停发，
+                 * 绝不发空帧假清。全量程外（无非有限）/count=0 = 确证空帧。 */
+                const int frame_valid = perception_cloud_frame_valid(
+                    cloud.count, np, cloud_stats.dropped_nonfinite,
+                    cloud_stats.contract_violation);
                 if (perception_decide_exit(1, frame_valid, 1) != PERCEPTION_PUBLISH) {
                     if (++g.bad_frame_count % 50 == 1) {
                         LOG_WARN("perception",
@@ -672,11 +753,11 @@ protected:
 
 
                 /* ── DBSCAN 时间预算保护 ── */
-                uint64_t t_dbscan_start = clock_now_us();
+                uint64_t t_dbscan_start = clock_now_monotonic_wall_us();
 
                 int n_clusters = dbscan_run(&g.dbscan, g.pts, (int)np);
 
-                uint64_t t_dbscan_end = clock_now_us();
+                uint64_t t_dbscan_end = clock_now_monotonic_wall_us();
                 long dbscan_us = (long)(t_dbscan_end - t_dbscan_start);
                 long budget_warn_us = (long)(period_us_ * 8 / 10);
 
@@ -706,8 +787,13 @@ protected:
                 pose.road_oneway = g.has_road_geometry ? g.road_oneway : 0;
                 pose.ego_z       = g.has_lidar ? g.lid_z : g.ego_z;
                 pose.lidar_mount_height_m = g.lidar_height_m;
-                pose.timestamp_us = perception_timestamp_or_arrival(
-                    cloud.timestamp_us, cloud_arrival_us);
+                {
+                    int clamped = 0;
+                    pose.timestamp_us = perception_clamp_input_timestamp(
+                        cloud.timestamp_us, cloud_arrival_us,
+                        PERCEPTION_INPUT_MAX_AGE_US, &clamped);
+                    if (clamped) g.ts_clamp_count++;
+                }
                 /* 速度由 object_tracker 节点通过 KF 跟踪提供
                  * （ALGORITHM_REFACTOR_PLAN §4：移除 ground truth 速度匹配）。 */
                 perception_clusters_to_obstacles(clusters, n_clusters, &pose, &obs_list);
@@ -793,11 +879,11 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.no_cloud_warn = 0;
     g.cloud_arrival_us = 0;
     g.last_vehicle_state_us = 0;
-    g.last_publish_us = 0;
+    g.last_publish_wall_us = 0;
     g.bad_frame_count = 0;
     g.stale_drop_count = 0;
     g.invalid_slot_count = 0;
-    g.started_us = clock_now_us();
+    g.started_wall_us = clock_now_monotonic_wall_us();
     g.transport    = transport;
     g.discovery    = discovery;
     g.scheduler    = scheduler;
@@ -926,8 +1012,9 @@ static void perception_cleanup(void) {
 
 static int perception_health(void) {
     /* ⑪ health 改真：最近成功发帧距今，断流/坏帧持续停发即 -1。 */
-    return perception_health_from_last_publish(g.last_publish_us,
-                                               g.started_us, clock_now_us());
+    return perception_health_from_last_publish(g.last_publish_wall_us,
+                                               g.started_wall_us,
+                                               clock_now_monotonic_wall_us());
 }
 
 /* ── 导出入口 ────────────────────────────────────────────────── */

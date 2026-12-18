@@ -11,17 +11,39 @@
  *   1. 空帧 = 本帧确证无障碍物（输入新鲜、处理成功、结果为空）。
  *      失败 / 坏帧 / 断流 / 模型缺失 = 不发帧 + 计数 + 节流 WARN。
  *      绝不把失败伪装成空帧（假清），也不拿旧帧配新时间戳复读（假持旧）。
- *   2. timestamp_us = 输入帧采样时刻（cloud/frame 自带时间戳优先，
- *      缺失才用到达时刻），时基统一 clock_now_us()（仿真/单调），
- *      禁止 clock_now_realtime_us() 墙钟混入。
- *   3. 输入新鲜度门：主输入到达龄期超过 PERCEPTION_INPUT_MAX_AGE_US
- *      即停发。health = 最近成功发帧距今，超
+ *   2. 两个时间域，禁止混用（R2 两席 H3）：
+ *      - 出口 timestamp_us = 输入帧采样时刻，属 clock_now_us() 域
+ *        （SOFT_RT 时即单调墙钟，仿真模式为 sim_time）；自带时间戳
+ *        须经 perception_clamp_input_timestamp() 合理性钳制，未来/
+ *        远古值回退到达时刻并计数，禁止原样透传让下游算出负龄期。
+ *      - 新鲜度门与 health 的「距今」一律锚 monotonic 墙钟
+ *        clock_now_monotonic_wall_us()：sim 暂停/慢放时 age 照常增长，
+ *        断流照常判陈旧、health 照常 -1，不被仿真时钟冻结续命。
+ *      节点须为每个输入同时保存 sim 域到达时刻（出口打戳用）与
+ *      monotonic 到达时刻（新鲜度用），两域数值不可互减。
+ *   3. 输入新鲜度门：主输入 monotonic 到达龄期超过
+ *      PERCEPTION_INPUT_MAX_AGE_US 即停发。且新鲜度只认**内容有效**
+ *      的帧：关键字段缺失/非有限的 JSON（如 {}）不刷新新鲜度、
+ *      不置 has_*，按坏帧计数（R2 架构席 H1，传输新鲜 != 内容有效）。
+ *      health = 最近成功发帧（monotonic）距今，超
  *      PERCEPTION_HEALTH_MAX_AGE_US 返回 -1（启动宽限
- *      PERCEPTION_HEALTH_STARTUP_GRACE_US）；不再恒 0 / 「从未收帧」式假健康。
+ *      PERCEPTION_HEALTH_STARTUP_GRACE_US，从 init 时刻起算，禁止在
+ *      输入回调里重置）；不再恒 0 / 「从未收帧」式假健康。
  *   4. 假数据出口打标（ObstacleList 无 source 字段前的过渡）：
- *      dry_run / 真值直通的障碍物 id 带命名空间高位，下游可识别；
- *      生产者 health 在 dry_run 时返回 -1（降级可见）。
- *      契约加 source/valid 字段与 ⑫ 对账单独立项，不在本刀。
+ *      dry_run / 真值直通 / ground_truth 的障碍物 id 带命名空间高位
+ *      （perception_id_is_tagged_fake() 识别）；生产者 health 在
+ *      dry_run / BEV 直通时返回 -1（降级可见）。消费链现状（R2）：
+ *      traversability 统计打标输入并输出 input_degraded/
+ *      input_tagged_count 且走廊不标 verified；behavior/waypoint
+ *      走廊消费与 ⑫ 融合识别仍未落地——打标 != 端到端隔离，
+ *      合并本刀不宣称闭环。契约加 source/valid 字段与 ⑫ 对账单独立项。
+ *   5. 部分坏帧（R2 可靠性席 H1）：有效点为零但存在非有限输入
+ *      （障碍点全 NaN、其余量程外）= 坏帧停发，禁止发确证空帧假清；
+ *      非有限占比过半同判坏帧。判定走 perception_cloud_frame_valid /
+ *      perception_depth_frame_valid 纯函数，节点与单测共用。
+ *   6. 模态降级帧（雷达单独出帧）：id 带雷达命名空间、到达新鲜度门
+ *      同主输入、计数+节流 WARN，且**不刷新 health/心跳**——主模态
+ *      失效必须在 health 面可见，不许被降级帧掩盖（R2 两席共抓）。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
@@ -41,10 +63,31 @@ extern "C" {
 /* health 启动宽限：从未发帧时，启动后此窗口内不判 -1。 */
 #define PERCEPTION_HEALTH_STARTUP_GRACE_US 2000000ull
 
-/* 假数据 id 命名空间（高位；radar 冗余已占 0x80000000）。 */
+/* 输入自带时间戳与到达时刻（同 sim 域）的最大合理偏差：
+ * 超出（未来偏斜或远古回放）即回退到达时刻。 */
+#define PERCEPTION_TIMESTAMP_MAX_SKEW_US   500000ull
+
+/* 假数据 id 命名空间（高位字节；radar 冗余已占 0x80000000）。 */
+#define PERCEPTION_ID_NS_MASK              0xFF000000u
 #define PERCEPTION_ID_NS_LIDAR_DRY_RUN     0xD1000000u
 #define PERCEPTION_ID_NS_BEV_PASSTHROUGH   0xB1000000u
 #define PERCEPTION_ID_NS_STEREO_DRY_RUN    0xD2000000u
+#define PERCEPTION_ID_NS_GROUND_TRUTH      0x60000000u
+#define PERCEPTION_ID_NS_RADAR             0x80000000u
+
+/** id 是否带假数据命名空间（dry_run/直通/真值）。雷达是真实模态
+ *  降级，不算假数据，单独用 perception_id_is_radar() 识别。 */
+static inline int perception_id_is_tagged_fake(uint32_t id) {
+    uint32_t ns = id & PERCEPTION_ID_NS_MASK;
+    return ns == PERCEPTION_ID_NS_LIDAR_DRY_RUN ||
+           ns == PERCEPTION_ID_NS_BEV_PASSTHROUGH ||
+           ns == PERCEPTION_ID_NS_STEREO_DRY_RUN ||
+           ns == PERCEPTION_ID_NS_GROUND_TRUTH;
+}
+
+static inline int perception_id_is_radar(uint32_t id) {
+    return (id & PERCEPTION_ID_NS_MASK) == PERCEPTION_ID_NS_RADAR;
+}
 
 /** 输入是否新鲜：从未到达（0）或时钟倒退（sim 重置）一律判陈旧，fail-closed。 */
 static inline int perception_input_fresh(uint64_t last_arrival_us,
@@ -69,10 +112,73 @@ static inline int perception_health_from_last_publish(uint64_t last_publish_us,
     return (now_us - started_us) <= PERCEPTION_HEALTH_STARTUP_GRACE_US ? 0 : -1;
 }
 
-/** 出口时间戳：输入采样时刻优先，缺失（0）才用到达时刻。 */
+/** 出口时间戳：输入采样时刻优先，缺失（0）才用到达时刻。
+ *  注意：本函数不做合理性校验，节点出口须用下面的钳制版。 */
 static inline uint64_t perception_timestamp_or_arrival(uint64_t input_ts_us,
                                                        uint64_t arrival_us) {
     return input_ts_us != 0 ? input_ts_us : arrival_us;
+}
+
+/**
+ * 出口时间戳钳制（R2 可靠性席 G1 / 架构席 H3）：input_ts 与 arrival
+ * 必须同属 clock_now_us() 域。input 缺失（0）、未来偏斜超过
+ * PERCEPTION_TIMESTAMP_MAX_SKEW_US、或陈旧超过 max_age_us 时回退
+ * arrival 并置 *clamped=1（调用方计数）；界内原样透传。
+ * 防下游算出负龄期/天文龄期绕过陈旧判定。
+ */
+static inline uint64_t perception_clamp_input_timestamp(uint64_t input_ts_us,
+                                                        uint64_t arrival_us,
+                                                        uint64_t max_age_us,
+                                                        int* clamped) {
+    if (clamped) *clamped = 0;
+    if (input_ts_us == 0 || arrival_us == 0) {
+        if (clamped && input_ts_us != 0) *clamped = 1;
+        return arrival_us;
+    }
+    if (input_ts_us > arrival_us &&
+        input_ts_us - arrival_us > PERCEPTION_TIMESTAMP_MAX_SKEW_US) {
+        if (clamped) *clamped = 1;
+        return arrival_us;
+    }
+    if (arrival_us > input_ts_us && arrival_us - input_ts_us > max_age_us) {
+        if (clamped) *clamped = 1;
+        return arrival_us;
+    }
+    return input_ts_us;
+}
+
+/**
+ * 点云帧有效性（R2 可靠性席 H1 部分坏帧）：
+ *  - 契约违反（count 超容量）= 坏帧；
+ *  - count>0、有效点为零且存在非有限丢弃 = 坏帧（障碍点全 NaN、
+ *    其余量程外时旧判定发确证空帧假清，现封死）；
+ *  - 非有限占比过半 = 坏帧（数据面不可信）；
+ *  - count=0 空云 / 全量程外（无非有限）= 确证空场景，有效。
+ */
+static inline int perception_cloud_frame_valid(uint32_t count,
+                                               uint32_t valid_points,
+                                               uint32_t dropped_nonfinite,
+                                               int contract_violation) {
+    if (contract_violation) return 0;
+    if (count > 0 && valid_points == 0 && dropped_nonfinite > 0) return 0;
+    if (count > 0 && dropped_nonfinite * 2u > count) return 0;
+    return 1;
+}
+
+/**
+ * 深度帧有效性（stereo 同族）：depth_count>0、有效点为零且存在
+ * 非有限深度（全 NaN）= 坏帧；非有限占采样过半 = 坏帧；
+ * 全零/量程外（无回波）= 确证空结果，有效。
+ * sampled = 实际采样像素数（stride 后），非有限按采样计。
+ */
+static inline int perception_depth_frame_valid(uint32_t depth_count,
+                                               uint32_t valid_points,
+                                               uint32_t sampled,
+                                               uint32_t dropped_nonfinite) {
+    if (depth_count == 0) return 0;
+    if (valid_points == 0 && dropped_nonfinite > 0) return 0;
+    if (sampled > 0 && dropped_nonfinite * 2u > sampled) return 0;
+    return 1;
 }
 
 /** 出口决策：发帧还是丢弃（及丢弃原因，节点据此计数/WARN）。 */

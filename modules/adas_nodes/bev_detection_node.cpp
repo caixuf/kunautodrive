@@ -91,7 +91,8 @@ struct BevDetectionContext {
     BevSensorPoint  sensor_pts[2048]{};
     uint32_t        cloud_seq{0};
     uint32_t        last_cloud_seq{0};     /* 已消费点云序号（防旧云复读） */
-    uint64_t        cloud_arrival_us{0};   /* sensor_mutex 保护 */
+    uint64_t        cloud_arrival_us{0};   /* sim 域到达（sensor_mutex 保护） */
+    uint64_t        cloud_arrival_wall_us{0}; /* monotonic 到达（新鲜度） */
     uint64_t        cloud_timestamp_us{0}; /* sensor_mutex 保护 */
     LidarFrame      lidar_frame{};
     int             has_lidar_frame{0};
@@ -104,10 +105,14 @@ struct BevDetectionContext {
     /* ego（来自 vehicle/state：x/y/z/hdg/spd） */
     double  ego_x{0}, ego_y{0}, ego_z{0}, ego_heading{0}, ego_speed{0};
     volatile int has_ego{0};
-    uint64_t last_ego_us{0};
-    /* ⑪ 出口契约：最近成功发帧 / 启动时刻 / 停发计数 */
-    uint64_t last_publish_us{0};
-    uint64_t started_us{0};
+    uint64_t last_ego_us{0};       /* sim 域到达（出口打戳） */
+    uint64_t last_ego_wall_us{0};  /* monotonic 到达（新鲜度门） */
+    /* ⑪ 出口契约：最近成功发帧 / 启动时刻（monotonic，health）/ 停发计数 */
+    uint64_t last_publish_wall_us{0};
+    uint64_t started_wall_us{0};
+    int      last_publish_passthrough{0}; /* 最近一帧为真值直通（health -1） */
+    uint32_t bad_frame_count{0};
+    uint32_t ts_clamp_count{0};
     uint32_t stale_drop_count{0};
     uint32_t producer_fail_count{0};
     uint32_t passthrough_count{0};
@@ -158,6 +163,29 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
+    /* ⑪ R2 内容有效性门：x/y/hdg 缺失或非有限（如 {}）不置 has_ego、
+     * 不刷新新鲜度；非 sensor 路径另要求 n_obs 有限在域内。 */
+    {
+        cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+        cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+        cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "hdg");
+        cJSON* jn = cJSON_GetObjectItemCaseSensitive(root, "n_obs");
+        int ego_ok = cJSON_IsNumber(jx) && isfinite(jx->valuedouble) &&
+                     cJSON_IsNumber(jy) && isfinite(jy->valuedouble) &&
+                     cJSON_IsNumber(jh) && isfinite(jh->valuedouble);
+        int nobs_ok = g.use_sensor_input ||
+                      (cJSON_IsNumber(jn) && isfinite(jn->valuedouble) &&
+                       jn->valuedouble >= 0.0 && jn->valuedouble <= 128.0);
+        if (!ego_ok || !nobs_ok) {
+            if (++g.bad_frame_count % 50 == 1)
+                LOG_WARN("bev_detection",
+                         "vehicle/state content invalid (ego_ok=%d nobs_ok=%d bad=%u) "
+                         "— not refreshing freshness",
+                         ego_ok, nobs_ok, g.bad_frame_count);
+            cJSON_Delete(root);
+            return;
+        }
+    }
     cJSON* j;
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))
         g.ego_x = j->valuedouble;
@@ -176,6 +204,8 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     cJSON* n_obs_j = cJSON_GetObjectItemCaseSensitive(root, "n_obs");
     int no = cJSON_IsNumber(n_obs_j) ? (int)n_obs_j->valuedouble : 0;
     if (no > BEV_POST_MAX_DET) no = BEV_POST_MAX_DET;
+    if (no < 0) no = 0;
+    int w = 0;  /* 有效槽位压实：缺 ox/oy 的槽位不以 (0,0) 冒充障碍物 */
     for (int i = 0; i < no; i++) {
         char key[16];
         snprintf(key, sizeof(key), "ox%d", i);
@@ -198,49 +228,57 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
         cJSON* jz = cJSON_GetObjectItemCaseSensitive(root, key);
         snprintf(key, sizeof(key), "ohdg%d", i);
         cJSON* jhdg = cJSON_GetObjectItemCaseSensitive(root, key);
-        if (cJSON_IsNumber(jx) && cJSON_IsNumber(jy)) {
-            g.obs[i].x  = jx->valuedouble;
-            g.obs[i].y  = jy->valuedouble;
-            g.obs[i].vx = cJSON_IsNumber(jvx) ? jvx->valuedouble : 0.0;
-            g.obs[i].vy = cJSON_IsNumber(jvy) ? jvy->valuedouble : 0.0;
-            g.obs[i].type = BEV_OBJ_VEHICLE;  /* 仅当无 ot 字段时兼容默认按车 */
-            g.obs_len[i] = 4.6;
-            g.obs_wid[i] = 2.0;
-            g.obs_h[i]   = 1.5;
-            g.obs_z[i]   = cJSON_IsNumber(jz) ? jz->valuedouble : 0.0;
-            g.obs_heading[i] = cJSON_IsNumber(jhdg) ? jhdg->valuedouble : 0.0;
+        if (cJSON_IsNumber(jx) && cJSON_IsNumber(jy) &&
+            isfinite(jx->valuedouble) && isfinite(jy->valuedouble)) {
+            g.obs[w].x  = jx->valuedouble;
+            g.obs[w].y  = jy->valuedouble;
+            g.obs[w].vx = cJSON_IsNumber(jvx) ? jvx->valuedouble : 0.0;
+            g.obs[w].vy = cJSON_IsNumber(jvy) ? jvy->valuedouble : 0.0;
+            g.obs[w].type = BEV_OBJ_VEHICLE;  /* 仅当无 ot 字段时兼容默认按车 */
+            g.obs_len[w] = 4.6;
+            g.obs_wid[w] = 2.0;
+            g.obs_h[w]   = 1.5;
+            g.obs_z[w]   = cJSON_IsNumber(jz) ? jz->valuedouble : 0.0;
+            g.obs_heading[w] = cJSON_IsNumber(jhdg) ? jhdg->valuedouble : 0.0;
             if (cJSON_IsString(jt) && jt->valuestring) {
                 const char* t = jt->valuestring;
                 if (strcmp(t, "car") == 0 || strcmp(t, "vehicle") == 0 ||
                     strcmp(t, "suv") == 0 || strcmp(t, "truck") == 0 ||
                     strcmp(t, "bus") == 0 || strcmp(t, "van") == 0) {
-                    g.obs[i].type = BEV_OBJ_VEHICLE;
+                    g.obs[w].type = BEV_OBJ_VEHICLE;
                 } else if (strcmp(t, "pedestrian") == 0) {
-                    g.obs[i].type = BEV_OBJ_PEDESTRIAN;
-                    g.obs_len[i] = 0.6;
-                    g.obs_wid[i] = 0.6;
+                    g.obs[w].type = BEV_OBJ_PEDESTRIAN;
+                    g.obs_len[w] = 0.6;
+                    g.obs_wid[w] = 0.6;
                 } else if (strcmp(t, "cyclist") == 0 || strcmp(t, "bicycle") == 0) {
-                    g.obs[i].type = BEV_OBJ_CYCLIST;
-                    g.obs_len[i] = 1.8;
-                    g.obs_wid[i] = 0.8;
+                    g.obs[w].type = BEV_OBJ_CYCLIST;
+                    g.obs_len[w] = 1.8;
+                    g.obs_wid[w] = 0.8;
                 } else {
                     /* All unrecognized static / unknown obstacles map generically to static box, not vehicle */
-                    g.obs[i].type = BEV_OBJ_CONSTRUCTION;
-                    g.obs_len[i] = 0.8;
-                    g.obs_wid[i] = 0.8;
+                    g.obs[w].type = BEV_OBJ_CONSTRUCTION;
+                    g.obs_len[w] = 0.8;
+                    g.obs_wid[w] = 0.8;
                 }
             }
-            if (cJSON_IsNumber(jl) && jl->valuedouble >= 0.08) g.obs_len[i] = jl->valuedouble;
-            if (cJSON_IsNumber(jw) && jw->valuedouble >= 0.08) g.obs_wid[i] = jw->valuedouble;
-            if (cJSON_IsNumber(jh) && jh->valuedouble >= 0.08) g.obs_h[i]   = jh->valuedouble;
-        } else {
-            g.obs[i].x = g.obs[i].y = 0.0;
-            g.obs_len[i] = g.obs_wid[i] = g.obs_h[i] = 0.0;
+            if (cJSON_IsNumber(jl) && jl->valuedouble >= 0.08) g.obs_len[w] = jl->valuedouble;
+            if (cJSON_IsNumber(jw) && jw->valuedouble >= 0.08) g.obs_wid[w] = jw->valuedouble;
+            if (cJSON_IsNumber(jh) && jh->valuedouble >= 0.08) g.obs_h[w]   = jh->valuedouble;
+            w++;
         }
     }
-    g.n_obs = no;
+    if (no > 0 && w == 0 && !g.use_sensor_input) {
+        if (++g.bad_frame_count % 50 == 1)
+            LOG_WARN("bev_detection",
+                     "vehicle/state n_obs=%d but all slots invalid (bad=%u) "
+                     "— not refreshing freshness", no, g.bad_frame_count);
+        cJSON_Delete(root);
+        return;
+    }
+    g.n_obs = w;
     g.has_ego = 1;
     g.last_ego_us = clock_now_us();
+    g.last_ego_wall_us = clock_now_monotonic_wall_us();
     cJSON_Delete(root);
 }
 
@@ -249,11 +287,19 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
-    cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
-    if (cJSON_IsNumber(j)) g.lane_count = (int)j->valuedouble;
-    j = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
-    if (cJSON_IsNumber(j)) g.lane_width = j->valuedouble;
-    j = cJSON_GetObjectItemCaseSensitive(root, "oneway");
+    /* ⑪ R2 内容有效性：lane_count/lane_width 缺失或越界不置 has_ */
+    cJSON* jc = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
+    cJSON* jw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
+    if (!cJSON_IsNumber(jc) || !isfinite(jc->valuedouble) ||
+        jc->valuedouble < 1.0 || jc->valuedouble > 16.0 ||
+        !cJSON_IsNumber(jw) || !isfinite(jw->valuedouble) ||
+        jw->valuedouble < 0.5 || jw->valuedouble > 10.0) {
+        cJSON_Delete(root);
+        return;
+    }
+    g.lane_count = (int)jc->valuedouble;
+    g.lane_width = jw->valuedouble;
+    cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "oneway");
     if (j) g.road_oneway = cJSON_IsTrue(j) ? 1 : (cJSON_IsNumber(j) ? j->valueint : 0);
     g.has_road_geometry = 1;
     cJSON_Delete(root);
@@ -292,6 +338,7 @@ static void on_lidar_points(const Message* msg, void* user_data) {
     if (LidarPointCloud_deserialize(&g.cloud, data, msg->data_size) == 0) {
         g.cloud_seq++;
         g.cloud_arrival_us = clock_now_us();
+        g.cloud_arrival_wall_us = clock_now_monotonic_wall_us();
         g.cloud_timestamp_us = g.cloud.timestamp_us;
     }
     pthread_mutex_unlock(&g.sensor_mutex);
@@ -472,8 +519,8 @@ protected:
 
             /* ⑪ 新鲜度门：ego（vehicle/state）断流停发，不拿旧 ego/旧真值
              * 复读；sensor 模式另要求点云有新帧且到达新鲜（见下）。 */
-            const uint64_t now_us = clock_now_us();
-            if (!perception_input_fresh(g.last_ego_us, now_us,
+            const uint64_t now_wall_us = clock_now_monotonic_wall_us();
+            if (!perception_input_fresh(g.last_ego_wall_us, now_wall_us,
                                         PERCEPTION_INPUT_MAX_AGE_US)) {
                 if (++g.stale_drop_count % 50 == 1) {
                     LOG_WARN("bev_detection",
@@ -488,11 +535,12 @@ protected:
             if (g.use_sensor_input) {
                 int n_pts = 0;
                 uint32_t cloud_seq_snap;
-                uint64_t cloud_arrival_snap, cloud_ts_snap;
+                uint64_t cloud_arrival_snap, cloud_arrival_wall_snap, cloud_ts_snap;
                 pthread_mutex_lock(&g.sensor_mutex);
                 n_pts = (int)g.cloud.count;
                 cloud_seq_snap = g.cloud_seq;
                 cloud_arrival_snap = g.cloud_arrival_us;
+                cloud_arrival_wall_snap = g.cloud_arrival_wall_us;
                 cloud_ts_snap = g.cloud_timestamp_us;
                 if (n_pts >= 0 && n_pts <= 2048) {
                     for (int i = 0; i < n_pts; ++i) {
@@ -505,7 +553,7 @@ protected:
                 pthread_mutex_unlock(&g.sensor_mutex);
                 /* ⑪：无新点云不拿旧云重算复读；count 超契约是坏帧不静默截断。 */
                 if (cloud_seq_snap == g.last_cloud_seq ||
-                    !perception_input_fresh(cloud_arrival_snap, now_us,
+                    !perception_input_fresh(cloud_arrival_wall_snap, now_wall_us,
                                             PERCEPTION_INPUT_MAX_AGE_US)) {
                     if (++g.stale_drop_count % 50 == 1) {
                         LOG_WARN("bev_detection",
@@ -523,8 +571,13 @@ protected:
                     }
                     continue;
                 }
-                input_ts_us = perception_timestamp_or_arrival(
-                    cloud_ts_snap, cloud_arrival_snap);
+                {
+                    int clamped = 0;
+                    input_ts_us = perception_clamp_input_timestamp(
+                        cloud_ts_snap, cloud_arrival_snap,
+                        PERCEPTION_INPUT_MAX_AGE_US, &clamped);
+                    if (clamped) g.ts_clamp_count++;
+                }
 
                 BevSensorInput sin{};
                 sin.points = g.sensor_pts;
@@ -615,7 +668,8 @@ protected:
                 size_t len = sizeof(tx_buf);
                 ObstacleList_serialize(&g.out_list, tx_buf, &len);
                 transport_publish(transport_, "bev/obstacles", tx_buf, (uint32_t)len);
-                g.last_publish_us = clock_now_us();
+                g.last_publish_wall_us = clock_now_monotonic_wall_us();
+                g.last_publish_passthrough = passthrough;
             }
 
 #if 0  /* 调试用：每 25 帧打一条链路摘要 */
@@ -676,13 +730,18 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
     g.cloud_seq = 0;
     g.last_cloud_seq = 0;
     g.cloud_arrival_us = 0;
+    g.cloud_arrival_wall_us = 0;
     g.cloud_timestamp_us = 0;
     g.last_ego_us = 0;
-    g.last_publish_us = 0;
+    g.last_ego_wall_us = 0;
+    g.last_publish_wall_us = 0;
+    g.last_publish_passthrough = 0;
+    g.bad_frame_count = 0;
+    g.ts_clamp_count = 0;
     g.stale_drop_count = 0;
     g.producer_fail_count = 0;
     g.passthrough_count = 0;
-    g.started_us = clock_now_us();
+    g.started_wall_us = clock_now_monotonic_wall_us();
     g.use_sensor_input = 0;
     g.n_obs = 0;
     g.lane_count = 2;
@@ -838,9 +897,13 @@ static void bev_detection_cleanup(void) {
 
 static int bev_detection_health(void) {
     if (!g.enable_shadow) return 0;
-    /* ⑪ health 改真：最近成功发帧距今；sensor 无模型/断流停发即 -1。 */
-    return perception_health_from_last_publish(g.last_publish_us,
-                                               g.started_us, clock_now_us());
+    /* ⑪ R2：真值直通不是检测结果，health 降级 -1（同 dry_run 口径），
+     * 打标之外再给一条机器可读的消费信号；真模型帧恢复后自动回正。 */
+    if (g.last_publish_passthrough) return -1;
+    /* health 改真（monotonic）：最近成功发帧距今；断流停发即 -1。 */
+    return perception_health_from_last_publish(g.last_publish_wall_us,
+                                               g.started_wall_us,
+                                               clock_now_monotonic_wall_us());
 }
 
 /* ── 导出入口 ────────────────────────────────────────────────── */

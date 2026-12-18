@@ -800,6 +800,69 @@ static void test_perception_cloud_stats_bad_frame(void) {
     PASS();
 }
 
+/* ⑪ R2：部分坏帧 / 时间戳钳制 / 打标识别（两席必须改负例） */
+static void test_perception_contract_r2(void) {
+    TEST("perception_contract R2: 部分坏帧/时间戳钳制/打标识别");
+    /* 部分坏帧：障碍点全 NaN + 其余量程外（valid=0, nonfinite>0）= 坏帧，
+     * 旧判定在此发确证空帧假清。 */
+    ASSERT_EQ(perception_cloud_frame_valid(10, 0, 3, 0), 0,
+              "partial bad cloud (NaN + out-of-range) must not publish empty");
+    ASSERT_EQ(perception_cloud_frame_valid(10, 0, 0, 0), 1,
+              "all out-of-range is confirmed empty");
+    ASSERT_EQ(perception_cloud_frame_valid(0, 0, 0, 0), 1,
+              "empty cloud is confirmed empty");
+    ASSERT_EQ(perception_cloud_frame_valid(10, 2, 6, 0), 0,
+              "nonfinite majority is bad frame");
+    ASSERT_EQ(perception_cloud_frame_valid(10, 8, 2, 0), 1,
+              "minority nonfinite with valid points publishes");
+    ASSERT_EQ(perception_cloud_frame_valid(2049, 0, 0, 1), 0,
+              "contract violation is bad frame");
+    /* 深度同族：全 NaN 坏帧，全零无回波确证空 */
+    ASSERT_EQ(perception_depth_frame_valid(4800, 0, 1200, 1200), 0,
+              "all-NaN depth must not publish empty");
+    ASSERT_EQ(perception_depth_frame_valid(4800, 0, 1200, 0), 1,
+              "all no-return depth is confirmed empty");
+    ASSERT_EQ(perception_depth_frame_valid(0, 0, 0, 0), 0,
+              "depth_count=0 is bad frame");
+    /* 时间戳钳制：未来/远古回退到达，界内透传，缺失用到达 */
+    int clamped = -1;
+    ASSERT_EQ(perception_clamp_input_timestamp(999999999999ull, 1000000,
+                                               PERCEPTION_INPUT_MAX_AGE_US,
+                                               &clamped),
+              1000000ull, "future timestamp clamped to arrival");
+    ASSERT_EQ(clamped, 1, "future clamp flagged");
+    ASSERT_EQ(perception_clamp_input_timestamp(100000, 1000000,
+                                               PERCEPTION_INPUT_MAX_AGE_US,
+                                               &clamped),
+              1000000ull, "ancient timestamp clamped to arrival");
+    ASSERT_EQ(clamped, 1, "ancient clamp flagged");
+    ASSERT_EQ(perception_clamp_input_timestamp(900000, 1000000,
+                                               PERCEPTION_INPUT_MAX_AGE_US,
+                                               &clamped),
+              900000ull, "in-bound sample timestamp passes through");
+    ASSERT_EQ(clamped, 0, "in-bound not flagged");
+    ASSERT_EQ(perception_clamp_input_timestamp(0, 1000000,
+                                               PERCEPTION_INPUT_MAX_AGE_US,
+                                               &clamped),
+              1000000ull, "missing timestamp falls back to arrival");
+    /* 打标识别：假数据命名空间 vs 雷达降级 vs 真实小 id */
+    ASSERT_EQ(perception_id_is_tagged_fake(PERCEPTION_ID_NS_GROUND_TRUTH | 42u), 1,
+              "ground-truth tagged id recognized");
+    ASSERT_EQ(perception_id_is_tagged_fake(PERCEPTION_ID_NS_BEV_PASSTHROUGH | 7u), 1,
+              "bev passthrough tagged id recognized");
+    ASSERT_EQ(perception_id_is_tagged_fake(PERCEPTION_ID_NS_LIDAR_DRY_RUN | 1u), 1,
+              "lidar dry-run tagged id recognized");
+    ASSERT_EQ(perception_id_is_tagged_fake(42u), 0, "plain id not tagged");
+    ASSERT_EQ(perception_id_is_tagged_fake(0x80000005u), 0,
+              "radar id is degraded-real, not fake");
+    ASSERT_EQ(perception_id_is_radar(0x80000005u), 1, "radar id recognized");
+    /* health 宽限语义（started=init 时刻）：无帧宽限内 0、超宽限 -1；
+     * started=0（未接线）立即 -1 —— stereo/traversability R2 接线回归面。 */
+    ASSERT_EQ(perception_health_from_last_publish(0, 0, 1000000), -1,
+              "unwired started_us is unhealthy, not grace-forever");
+    PASS();
+}
+
 static void test_perception_clusters_timestamp_backfill(void) {
     TEST("clusters_to_obstacles: timestamp_us 回填（sensor 恒 0 修复）");
     ObstacleList out;
@@ -2804,6 +2867,7 @@ int main(void) {
     test_perception_contract_exit_decision();
     test_perception_contract_freshness_health();
     test_perception_cloud_stats_bad_frame();
+    test_perception_contract_r2();
     test_perception_clusters_timestamp_backfill();
     test_perception_clusters_null_and_noise();
     test_perception_clusters_type_and_geometry();

@@ -146,11 +146,15 @@ static struct {
     double ego_speed_mps;      /* vehicle/state JSON 的 spd（勿用二进制 EgoState 解 JSON） */
     volatile int has_ego;
     /* ⑪ 出口契约：各输入到达时刻 / 最近成功发帧 / 停发计数 */
-    uint64_t last_stereo_arrival_us;
+    uint64_t last_stereo_arrival_us;      /* sim 域到达（出口打戳） */
     uint64_t last_obs_arrival_us;
     uint64_t last_ego_arrival_us;
-    uint64_t last_publish_us;
-    uint64_t started_us;
+    uint64_t last_stereo_arrival_wall_us; /* monotonic 到达（新鲜度） */
+    uint64_t last_obs_arrival_wall_us;
+    uint64_t last_ego_arrival_wall_us;
+    uint64_t last_publish_wall_us;        /* monotonic（health） */
+    uint64_t started_wall_us;             /* monotonic init 时刻（health 宽限） */
+    uint32_t ts_clamp_count;
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
     pthread_mutex_t lock;
@@ -178,10 +182,13 @@ static void on_stereo(const Message* msg, void* user_data) {
         LOG_WARN("traversability", "StereoFrame deserialize failed (size=%u)", msg->data_size);
         return;
     }
-    if (frame.depth_count == 0) {  /* 坏帧停发+计数 */
+    if (frame.depth_count == 0 ||
+        frame.depth_count > sizeof(frame.depth_data) / sizeof(frame.depth_data[0]) ||
+        !isfinite(frame.fov_deg) || frame.fov_deg < 1.0f || frame.fov_deg > 180.0f) {
         if (++g.bad_frame_count % 50 == 1)
-            LOG_WARN("traversability", "empty StereoFrame (bad=%u) — dropping",
-                     g.bad_frame_count);
+            LOG_WARN("traversability",
+                     "bad StereoFrame depth_count=%u fov=%.1f (bad=%u) — dropping",
+                     frame.depth_count, (double)frame.fov_deg, g.bad_frame_count);
         return;
     }
 
@@ -190,8 +197,9 @@ static void on_stereo(const Message* msg, void* user_data) {
     g.has_frame = 1;
     g.frames_received++;
     g.last_frame_time = time(NULL);
-    g.started_us = clock_now_us();
+    /* ⑪ R2：started 只在 init 赋值，禁止回调重置 health 宽限 */
     g.last_stereo_arrival_us = clock_now_us();
+    g.last_stereo_arrival_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.lock);
 }
 
@@ -204,10 +212,17 @@ static void on_obstacles(const Message* msg, void* user_data) {
                                  msg->data_size) != 0) {
         return;
     }
+    if (list.count > sizeof(list.obstacles) / sizeof(list.obstacles[0])) {
+        if (++g.bad_frame_count % 50 == 1)
+            LOG_WARN("traversability", "ObstacleList count=%u over capacity (bad=%u)",
+                     list.count, g.bad_frame_count);
+        return;
+    }
     pthread_mutex_lock(&g.lock);
     g.last_obs = list;
     g.has_obs = 1;
     g.last_obs_arrival_us = clock_now_us();
+    g.last_obs_arrival_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.lock);
 }
 
@@ -238,6 +253,7 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     g.ego_speed_mps = speed;
     g.has_ego = 1;
     g.last_ego_arrival_us = clock_now_us();
+    g.last_ego_arrival_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.lock);
 }
 
@@ -245,7 +261,10 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
  * 与 stereo_vision_node.depth_to_points 不同：本函数保留 Z 高度信息，
  * 用于后续地面分割。
  */
-static int depth_to_points_3d(const StereoFrame* frame, Point3D* points, int max_n) {
+static int depth_to_points_3d(const StereoFrame* frame, Point3D* points, int max_n,
+                              uint32_t* sampled_out, uint32_t* nonfinite_out) {
+    if (sampled_out) *sampled_out = 0;
+    if (nonfinite_out) *nonfinite_out = 0;
     if (!frame || !points || max_n <= 0) return 0;
     if (frame->depth_count == 0) return 0;
 
@@ -272,9 +291,13 @@ static int depth_to_points_3d(const StereoFrame* frame, Point3D* points, int max
             if (idx >= (int)frame->depth_count) break;
 
             float depth = frame->depth_data[idx];
+            if (sampled_out) (*sampled_out)++;
+            if (!isfinite(depth)) {
+                if (nonfinite_out) (*nonfinite_out)++;
+                continue;
+            }
             if (depth < (float)g.min_range) continue;
             if (depth > (float)g.max_range) continue;
-            if (depth != depth) continue;  /* NaN */
 
             /* 像素 → 光线方向 (相机坐标系) */
             double theta = ((double)(i + 0.5) / (double)dw - 0.5) * h_fov_rad;  /* 水平角，左 + */
@@ -635,17 +658,20 @@ static int traversability_execute(TaskBase* task) {
         ObstacleList obs_list;
         int use_stereo = 0;
         int use_obs = 0;
-        uint64_t stereo_arrival_us = 0, obs_arrival_us = 0, ego_arrival_us = 0;
+        uint64_t stereo_arrival_us = 0, obs_arrival_us = 0;
+        uint64_t stereo_wall_us = 0, obs_wall_us = 0, ego_wall_us = 0;
         pthread_mutex_lock(&g.lock);
         if (g.has_frame) {
             frame = g.last_frame;
             stereo_arrival_us = g.last_stereo_arrival_us;
+            stereo_wall_us = g.last_stereo_arrival_wall_us;
             g.has_frame = 0;  /* 消费掉，避免重复处理 */
             use_stereo = 1;
         } else if (g.has_obs && g.has_ego) {
             obs_list = g.last_obs;
             obs_arrival_us = g.last_obs_arrival_us;
-            ego_arrival_us = g.last_ego_arrival_us;
+            obs_wall_us = g.last_obs_arrival_wall_us;
+            ego_wall_us = g.last_ego_arrival_wall_us;
             g.has_obs = 0;
             use_obs = 1;
         } else {
@@ -655,18 +681,32 @@ static int traversability_execute(TaskBase* task) {
         pthread_mutex_unlock(&g.lock);
 
         /* ⑪ 新鲜度门 + 出口时间戳透传输入采样时刻 + source 标记。 */
-        const uint64_t now_us = clock_now_us();
+        const uint64_t now_wall_us = clock_now_monotonic_wall_us();
         const char* source = use_stereo ? "stereo" : "obstacles";
         int corridor_verified = use_stereo ? 1 : 0;
+        /* ⑪ R2 打标消费链：统计假数据/雷达降级输入，显式输出降级标记；
+         * obstacle 路径走廊本就不 verified，打标输入再叠加 input_degraded。 */
+        int input_tagged_count = 0;
+        if (use_obs) {
+            for (uint32_t i = 0; i < obs_list.count; i++)
+                if (perception_id_is_tagged_fake(obs_list.obstacles[i].id) ||
+                    perception_id_is_radar(obs_list.obstacles[i].id))
+                    input_tagged_count++;
+        }
+        int input_degraded = input_tagged_count > 0;
+        int ts_clamped = 0;
         uint64_t input_ts_us = use_stereo
-            ? perception_timestamp_or_arrival(frame.timestamp_us, stereo_arrival_us)
-            : perception_timestamp_or_arrival(obs_list.timestamp_us, obs_arrival_us);
+            ? perception_clamp_input_timestamp(frame.timestamp_us, stereo_arrival_us,
+                                               PERCEPTION_INPUT_MAX_AGE_US, &ts_clamped)
+            : perception_clamp_input_timestamp(obs_list.timestamp_us, obs_arrival_us,
+                                               PERCEPTION_INPUT_MAX_AGE_US, &ts_clamped);
+        if (ts_clamped) g.ts_clamp_count++;
         int input_fresh = use_stereo
-            ? perception_input_fresh(stereo_arrival_us, now_us,
+            ? perception_input_fresh(stereo_wall_us, now_wall_us,
                                      PERCEPTION_INPUT_MAX_AGE_US)
-            : (perception_input_fresh(obs_arrival_us, now_us,
+            : (perception_input_fresh(obs_wall_us, now_wall_us,
                                       PERCEPTION_INPUT_MAX_AGE_US) &&
-               perception_input_fresh(ego_arrival_us, now_us,
+               perception_input_fresh(ego_wall_us, now_wall_us,
                                       PERCEPTION_INPUT_MAX_AGE_US));
         if (perception_decide_exit(input_fresh, 1, 1) != PERCEPTION_PUBLISH) {
             if (++g.stale_drop_count % 50 == 1)
@@ -679,7 +719,17 @@ static int traversability_execute(TaskBase* task) {
         int free_cnt = 0, occ_cnt = 0, unknown_cnt = 0;
         if (use_stereo) {
             /* 1. 3D 反投影 */
-            n = depth_to_points_3d(&frame, g.point_buf, g.point_buf_cap);
+            uint32_t sampled = 0, nonfinite = 0;
+            n = depth_to_points_3d(&frame, g.point_buf, g.point_buf_cap,
+                                   &sampled, &nonfinite);
+            if (!perception_depth_frame_valid(frame.depth_count, (uint32_t)n,
+                                              sampled, nonfinite)) {
+                if (++g.bad_frame_count % 50 == 1)
+                    LOG_WARN("traversability",
+                             "bad depth frame sampled=%u nonfinite=%u valid=%d (bad=%u)",
+                             sampled, nonfinite, n, g.bad_frame_count);
+                continue;
+            }
             if (n < 4) {  /* 点太少证明不了 FREE：停发+计数，不发假栅格 */
                 if (++g.bad_frame_count % 50 == 1)
                     LOG_WARN("traversability", "stereo points=%d too few (bad=%u) — not publishing",
@@ -734,6 +784,8 @@ static int traversability_execute(TaskBase* task) {
         cJSON_AddNumberToObject(t_root, "timestamp_us", (double)input_ts_us);
         cJSON_AddStringToObject(t_root, "source", source);
         cJSON_AddBoolToObject(t_root, "corridor_verified", corridor_verified);
+        cJSON_AddBoolToObject(t_root, "input_degraded", input_degraded);
+        cJSON_AddNumberToObject(t_root, "input_tagged_count", input_tagged_count);
         cJSON_AddNumberToObject(t_root, "grid_w", grid_w);
         cJSON_AddNumberToObject(t_root, "grid_h", grid_h);
         cJSON_AddNumberToObject(t_root, "cell_size_m", g.cell_size_m);
@@ -765,7 +817,7 @@ static int traversability_execute(TaskBase* task) {
         char* text = cJSON_PrintUnformatted(t_root);
         transport_publish(g.transport, g.output_topic,
                           (const uint8_t*)text, (uint32_t)strlen(text) + 1);
-        g.last_publish_us = clock_now_us();
+        g.last_publish_wall_us = clock_now_monotonic_wall_us();
         free(text);
         cJSON_Delete(t_root);
         g.grids_published++;
@@ -801,6 +853,7 @@ static int traversability_init(MessageBus* bus, Transport* transport,
                                 const char* params_json) {
     (void)bus;
     memset(&g, 0, sizeof(g));
+    g.started_wall_us = clock_now_monotonic_wall_us();  /* health 宽限起点（init） */
     srand((unsigned)time(NULL));   /* RANSAC 随机采样种子 */
     g.transport = transport;
     g.discovery = discovery;
@@ -973,8 +1026,9 @@ static void traversability_cleanup(void) {
 static int traversability_health(void) {
     if (!g.enabled) return 0;
     /* ⑪ health 改真：最近成功发帧距今（obstacles 回调不再冒充 stereo 健康）。 */
-    return perception_health_from_last_publish(g.last_publish_us,
-                                               g.started_us, clock_now_us());
+    return perception_health_from_last_publish(g.last_publish_wall_us,
+                                               g.started_wall_us,
+                                               clock_now_monotonic_wall_us());
 }
 
 static NodePlugin s_plugin = {

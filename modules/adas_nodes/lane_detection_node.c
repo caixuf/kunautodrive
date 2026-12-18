@@ -78,11 +78,13 @@ static struct {
     double ego_heading;
     volatile int has_ego_x;
     /* ⑪ 出口契约：输入到达 / 最近成功发帧 / 启动时刻 / 停发计数 */
-    uint64_t last_road_geometry_us;
-    uint64_t last_ego_us;
-    uint64_t last_publish_us;
-    uint64_t started_us;
+    uint64_t last_road_geometry_wall_us; /* monotonic 到达（新鲜度） */
+    uint64_t last_ego_us;                /* sim 域到达（出口打戳） */
+    uint64_t last_ego_wall_us;           /* monotonic 到达（新鲜度） */
+    uint64_t last_publish_wall_us;       /* monotonic（health） */
+    uint64_t started_wall_us;            /* monotonic init 时刻（health 宽限） */
     uint32_t stale_drop_count;
+    uint32_t bad_frame_count;
 } g;
 
 /* ── Smoothstep road center (matches road_geometry.h) ───── */
@@ -101,18 +103,28 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
-    cJSON* j;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j)) {
-        g.ego_x = j->valuedouble;
-        g.has_ego_x = 1;
+    /* ⑪ R2 内容有效性：本帧 x/y/heading|hdg 须齐全有限才更新+刷新；
+     * 旧实现 has_ego_x 一旦置位，任意 {} 都能刷活新鲜度。 */
+    cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+    cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+    cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "heading");
+    if (!cJSON_IsNumber(jh)) jh = cJSON_GetObjectItemCaseSensitive(root, "hdg");
+    if (!cJSON_IsNumber(jx) || !isfinite(jx->valuedouble) ||
+        !cJSON_IsNumber(jy) || !isfinite(jy->valuedouble) ||
+        !cJSON_IsNumber(jh) || !isfinite(jh->valuedouble)) {
+        if (++g.bad_frame_count % 50 == 1)
+            LOG_WARN("lane_detection",
+                     "vehicle/state content invalid (bad=%u) — not refreshing freshness",
+                     g.bad_frame_count);
+        cJSON_Delete(root);
+        return;
     }
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "y")) && cJSON_IsNumber(j))
-        g.ego_y = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "heading")) && cJSON_IsNumber(j))
-        g.ego_heading = j->valuedouble;
-    else if ((j = cJSON_GetObjectItemCaseSensitive(root, "hdg")) && cJSON_IsNumber(j))
-        g.ego_heading = j->valuedouble;
-    if (g.has_ego_x) g.last_ego_us = clock_now_us();
+    g.ego_x = jx->valuedouble;
+    g.ego_y = jy->valuedouble;
+    g.ego_heading = jh->valuedouble;
+    g.has_ego_x = 1;
+    g.last_ego_us = clock_now_us();
+    g.last_ego_wall_us = clock_now_monotonic_wall_us();
     cJSON_Delete(root);
 }
 
@@ -122,6 +134,22 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
+    /* ⑪ R2 内容有效性：lane_width/lane_count 缺失或越界不置 has_、不刷新 */
+    {
+        cJSON* jw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
+        cJSON* jc = cJSON_GetObjectItemCaseSensitive(root, "lane_count");
+        if (!cJSON_IsNumber(jw) || !isfinite(jw->valuedouble) ||
+            jw->valuedouble < 0.5 || jw->valuedouble > 10.0 ||
+            !cJSON_IsNumber(jc) || !isfinite(jc->valuedouble) ||
+            jc->valuedouble < 1.0 || jc->valuedouble > 16.0) {
+            if (++g.bad_frame_count % 50 == 1)
+                LOG_WARN("lane_detection",
+                         "road/geometry content invalid (bad=%u) — not refreshing",
+                         g.bad_frame_count);
+            cJSON_Delete(root);
+            return;
+        }
+    }
     cJSON* j;
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_start_x")) && cJSON_IsNumber(j))
         g.curve_start_x = j->valuedouble;
@@ -134,7 +162,7 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "lane_count")) && cJSON_IsNumber(j))
         g.lane_count = (int)j->valuedouble;
     g.has_road_geometry = 1;
-    g.last_road_geometry_us = clock_now_us();
+    g.last_road_geometry_wall_us = clock_now_monotonic_wall_us();
     cJSON_Delete(root);
 }
 
@@ -208,10 +236,10 @@ static int lane_detection_execute(TaskBase* task) {
          * ego 是动态输入（500ms）。任一陈旧停发，不拿旧几何+旧 ego
          * 配新时间戳复读。 */
         {
-            uint64_t now_us = clock_now_us();
-            if (!perception_input_fresh(g.last_road_geometry_us, now_us,
+            uint64_t now_wall_us = clock_now_monotonic_wall_us();
+            if (!perception_input_fresh(g.last_road_geometry_wall_us, now_wall_us,
                                         PERCEPTION_STATIC_INPUT_MAX_AGE_US) ||
-                !perception_input_fresh(g.last_ego_us, now_us,
+                !perception_input_fresh(g.last_ego_wall_us, now_wall_us,
                                         PERCEPTION_INPUT_MAX_AGE_US)) {
                 if (++g.stale_drop_count % 50 == 1)
                     LOG_WARN("lane_detection",
@@ -297,7 +325,7 @@ static int lane_detection_execute(TaskBase* task) {
         if (json_str) {
             transport_publish(g.transport, "perception/lanes",
                               (const uint8_t*)json_str, (uint32_t)strlen(json_str) + 1);
-            g.last_publish_us = clock_now_us();
+            g.last_publish_wall_us = clock_now_monotonic_wall_us();
             free(json_str);
         }
         cJSON_Delete(root);
@@ -333,7 +361,7 @@ static int lane_detection_init(MessageBus* bus, Transport* transport,
     g.discovery = discovery;
     g.scheduler = scheduler;
     g.frequency_hz = 10.0;
-    g.started_us = clock_now_us();
+    g.started_wall_us = clock_now_monotonic_wall_us();
 
     /* Defaults (will be overwritten by road/geometry incoming data) */
     g.lane_width = 3.5;
@@ -407,8 +435,9 @@ static void lane_detection_cleanup(void) {
 
 static int lane_detection_health(void) {
     /* ⑪ health 改真且约定统一 -1：最近成功发帧距今。 */
-    return perception_health_from_last_publish(g.last_publish_us,
-                                               g.started_us, clock_now_us());
+    return perception_health_from_last_publish(g.last_publish_wall_us,
+                                               g.started_wall_us,
+                                               clock_now_monotonic_wall_us());
 }
 
 static NodePlugin s_plugin = {

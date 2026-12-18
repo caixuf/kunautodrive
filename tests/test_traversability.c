@@ -148,7 +148,8 @@ int main(void) {
         StereoFrame out;
         CHECK(StereoFrame_deserialize(&out, buf, len) == 0, "T5 deserialize synthetic frame");
         Point3D pts[4000];
-        int n = depth_to_points_3d(&out, pts, 4000);
+        uint32_t sampled = 0, nonfinite = 0;
+        int n = depth_to_points_3d(&out, pts, 4000, &sampled, &nonfinite);
         CHECK(n > 0, "T5 depth_to_points_3d produces points");
         /* 存在近中线点，其 X≈depth=2.0（cos 因子≈1） */
         int near_mid = 0;
@@ -236,6 +237,29 @@ int main(void) {
               "T8 missing spd rejected (no garbage has_ego)");
         CHECK(tv_parse_vehicle_state_json("not json", &spd) != 0,
               "T8 non-JSON rejected");
+    }
+
+    /* ── T9: ⑪ R2 部分坏帧 — 全 NaN 深度统计与判定 ── */
+    {
+        StereoFrame f; memset(&f, 0, sizeof f);
+        for (int i = 0; i < 4800; i++) f.depth_data[i] = NAN;
+        f.depth_count = 4800;
+        f.fov_deg = 65.0f;
+        Point3D pts[4000];
+        uint32_t sampled = 0, nonfinite = 0;
+        int n = depth_to_points_3d(&f, pts, 4000, &sampled, &nonfinite);
+        CHECK(n == 0 && sampled > 0 && nonfinite == sampled,
+              "T9 all-NaN depth counted as nonfinite");
+        CHECK(perception_depth_frame_valid(f.depth_count, (uint32_t)n,
+                                           sampled, nonfinite) == 0,
+              "T9 all-NaN depth is bad frame (no empty-frame false clear)");
+        /* 全零无回波 = 确证空 */
+        memset(f.depth_data, 0, sizeof f.depth_data);
+        n = depth_to_points_3d(&f, pts, 4000, &sampled, &nonfinite);
+        CHECK(n == 0 && nonfinite == 0, "T9 all-zero depth has no nonfinite");
+        CHECK(perception_depth_frame_valid(f.depth_count, (uint32_t)n,
+                                           sampled, nonfinite) == 1,
+              "T9 all-zero depth is confirmed empty");
     }
 
     if (g_fail) { printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }

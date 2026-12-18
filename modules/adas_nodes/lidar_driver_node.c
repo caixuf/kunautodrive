@@ -106,8 +106,8 @@ static struct {
     uint64_t clusters_total;       /* 累计聚类数 */
     uint64_t obstacles_published;  /* 累计发布的障碍物数 */
     time_t   last_frame_time;      /* 最近一次成功读帧的时间（health 用） */
-    uint64_t last_publish_us;      /* ⑪ 最近成功发帧（health 改真） */
-    uint64_t started_us;
+    uint64_t last_publish_wall_us;      /* ⑪ 最近成功发帧（health 改真） */
+    uint64_t started_wall_us;
     uint32_t bad_point_count;      /* 非有限点丢弃计数 */
 
     /* 托管模式：嵌入 TaskBase，由 node_start_managed 派生线程跑 lidar_execute。
@@ -319,7 +319,7 @@ static int lidar_execute(TaskBase* task) {
         if (ObstacleList_serialize(&obs_list, buf, &len) == 0 && len > 0) {
             transport_publish(g.transport, g.output_topic,
                               buf, (uint32_t)len);
-            g.last_publish_us = clock_now_us();
+            g.last_publish_wall_us = clock_now_monotonic_wall_us();
             g.frame_id++;
         }
 
@@ -373,7 +373,7 @@ static int lidar_init(MessageBus* bus, Transport* transport,
     g.max_points       = 2000;
     g.max_range_m      = 60.0f;
     g.dry_run          = 0;
-    g.started_us       = clock_now_us();
+    g.started_wall_us  = clock_now_monotonic_wall_us();
     snprintf(g.output_topic, sizeof(g.output_topic), "perception/obstacles");
 
     /* cJSON 参数解析（替代手写 parse_*，CLAUDE.md 规范唯一合法入口） */
@@ -522,8 +522,9 @@ static int lidar_health(void) {
     /* ⑪ health 改真：dry_run 发的是假障碍物，降级可见直接 -1；
      * 真实链路按最近成功发帧距今判定，断开后不再永远健康。 */
     if (g.dry_run) return -1;
-    return perception_health_from_last_publish(g.last_publish_us,
-                                               g.started_us, clock_now_us());
+    return perception_health_from_last_publish(g.last_publish_wall_us,
+                                               g.started_wall_us,
+                                               clock_now_monotonic_wall_us());
 }
 
 static NodePlugin s_plugin = {

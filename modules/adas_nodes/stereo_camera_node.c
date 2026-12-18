@@ -138,8 +138,8 @@ static struct {
 
     /* dry-run 提示只打一次，避免刷屏 */
     int    dry_run_warned;
-    uint64_t last_publish_us;  /* ⑪ health 改真 */
-    uint64_t started_us;
+    uint64_t last_publish_wall_us;  /* ⑪ health 改真 */
+    uint64_t started_wall_us;
 
     /* 托管模式：嵌入 TaskBase，由 node_start_managed 派生线程跑 stereo_execute。
      * 取代原先自管的 pthread thread / running / should_stop 三件套。 */
@@ -326,7 +326,7 @@ static int stereo_execute(TaskBase* task) {
                                                release_loaned_frame, NULL);
             if (rc == 0) {
                 g.stereo_published++;
-                g.last_publish_us = clock_now_us();
+                g.last_publish_wall_us = clock_now_monotonic_wall_us();
             } else {
                 free(buf);
                 g.frames_failed++;
@@ -383,7 +383,7 @@ static int stereo_camera_init(MessageBus* bus, Transport* transport,
     g.fov_deg      = 65.0;    /* OAK-D 水平 FOV */
     g.jpeg_quality = 70;
     g.dry_run      = 0;
-    g.started_us   = clock_now_us();
+    g.started_wall_us = clock_now_monotonic_wall_us();
     g.device_id[0] = '\0';    /* 默认空字符串，多 OAK-D 时用 device_id 指定序列号 */
 
     if (params_json) {
@@ -493,8 +493,9 @@ static int stereo_camera_health(void) {
      * 真实链路按最近成功发布距今判定。 */
     if (g.dry_run) return -1;
     if (g.frames_failed > g.frames_captured && g.frames_failed > 10) return -1;
-    return perception_health_from_last_publish(g.last_publish_us,
-                                               g.started_us, clock_now_us());
+    return perception_health_from_last_publish(g.last_publish_wall_us,
+                                               g.started_wall_us,
+                                               clock_now_monotonic_wall_us());
 }
 
 static NodePlugin s_plugin = {
