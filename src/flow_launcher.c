@@ -38,6 +38,7 @@
 #include <fcntl.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
+#include <dirent.h>
 #endif
 
 #include "logger.h"
@@ -98,6 +99,7 @@ typedef struct {
     bool        ready;         /* host 已报告 init+start 成功 */
     uint64_t    term_sent_us;  /* 级联/关停 SIGTERM 时刻（升级 SIGKILL 用） */
     uint64_t    orphan_term_us;/* 组长已回收但进程组残留时 SIGTERM 时刻 */
+    uint64_t    leader_starttime;/* /proc/<pid>/stat starttime，身份绑定防 pgid/pid 复用误杀 */
     bool        replay_disabled;
 } NodeDesc;
 
@@ -644,17 +646,416 @@ static int env_seconds(const char* name, int def, int lo, int hi) {
     return (int)v;
 }
 
-#if !defined(_WIN32)
-/* 进程组是否还有成员。组长已被回收时组仍存在 ⇒ 孙进程残留；
- * 组存在期间 pgid 不会被新进程组复用，探活后整组信号是安全的。 */
-static bool node_group_exists(pid_t pid) {
-    if (pid <= 0) return false;
-    return kill(-pid, 0) == 0 || errno == EPERM;
+/* env 超时只在首次使用时解析并缓存：监护循环每 100ms 调 env_seconds
+ * 时非法值会以 10 条/秒刷 WARN（⑥ R3 两席 G5/G3）。运行期改 env
+ * 不再生效是刻意口径——超时契约在启动时定死，不中途漂移。 */
+static int shutdown_timeout_sec(void) {
+    static int cached = -1;
+    if (cached < 0)
+        cached = env_seconds("FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC", 5, 1, 60);
+    return cached;
+}
+static int duration_grace_sec(void) {
+    static int cached = -1;
+    if (cached < 0)
+        cached = env_seconds("FLOW_LAUNCHER_DURATION_GRACE_SEC", 5, 0, 60);
+    return cached;
+}
+static int start_settle_sec_cached(void) {
+    static int cached = -1;
+    if (cached < 0)
+        cached = env_seconds("FLOW_LAUNCHER_START_SETTLE_SEC", 10, 1, 120);
+    return cached;
 }
 
-/* 整组发信号（孙进程一并关停）；组不存在时退回单 pid。 */
-static void kill_node_group(pid_t pid, int sig) {
-    if (kill(-pid, sig) != 0 && errno == ESRCH) kill(pid, sig);
+#if !defined(_WIN32)
+/* ── 后代进程监督（⑥ R4）─────────────────────────────────────
+ * 进程组监督对 setsid() 脱组的孙进程结构性失效：组长干净退出后
+ * 孙进程 ppid=1 存活、launcher 退 0（R3 可靠性席亲跑实锤）。
+ * R4 三层收口（Linux）：
+ *   1. launcher 设 PR_SET_CHILD_SUBREAPER，孤儿后代改挂 launcher
+ *      而非 init，关停/归零时扫 ppid==launcher 的收养子进程；
+ *   2. 运行期周期扫 /proc 记录组长后代（pid+starttime 双绑），
+ *      组长死后对脱组后代逐个验身份发信号，不靠进程组；
+ *   3. 残留进程组信号前验身份：组内出现 pid==pgid 且 starttime
+ *      与原组长不符的活进程 = pgid 已被新组复用，禁止整组信号
+ *      （R3 架构席 H2）；全僵尸成员不算残留（可靠性席 G4）。
+ * 非 Linux POSIX 无 subreaper//proc，退回进程组监督并明说边界。 */
+
+#if defined(__linux__)
+typedef struct {
+    pid_t    pid;
+    pid_t    ppid;
+    pid_t    pgrp;
+    char     state;
+    uint64_t starttime;
+} ProcInfo;
+
+#define MAX_PROC_SNAPSHOT 8192
+static ProcInfo g_proc_snapshot[MAX_PROC_SNAPSHOT];
+static int      g_proc_count = 0;
+static uint64_t g_proc_snapshot_us = 0;
+
+/* 解析 /proc/<pid>/stat。comm 可含空格/括号，从最后一个 ')' 后
+ * 按字段序读 state/ppid/pgrp/.../starttime（字段 3..22）。 */
+static bool read_proc_info(pid_t pid, ProcInfo* out) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return false;
+    buf[n] = '\0';
+    char* rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ') return false;
+    char* p = rp + 2;
+    out->pid = pid;
+    out->state = *p;
+    /* state 后依次 ppid pgrp session tty tpgid flags minflt cminflt
+     * majflt cmajflt utime stime cutime cstime priority nice
+     * num_threads itrealvalue starttime —— 共 19 个数值字段。 */
+    long long vals[19];
+    for (int i = 0; i < 19; i++) {
+        char* end = NULL;
+        vals[i] = strtoll(p + 1, &end, 10);
+        if (end == p + 1) return false;
+        p = end;
+    }
+    out->ppid = (pid_t)vals[0];
+    out->pgrp = (pid_t)vals[1];
+    out->starttime = (uint64_t)vals[18];
+    return true;
+}
+
+static void refresh_proc_snapshot(bool force) {
+    uint64_t now = clock_now_monotonic_wall_us();
+    if (!force && g_proc_snapshot_us &&
+        now - g_proc_snapshot_us < 20000ULL)
+        return;
+    DIR* d = opendir("/proc");
+    if (!d) { g_proc_count = 0; g_proc_snapshot_us = now; return; }
+    int count = 0;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL && count < MAX_PROC_SNAPSHOT) {
+        char* end = NULL;
+        long pid = strtol(ent->d_name, &end, 10);
+        if (end == ent->d_name || *end != '\0' || pid <= 0) continue;
+        if (read_proc_info((pid_t)pid, &g_proc_snapshot[count]))
+            count++;
+    }
+    closedir(d);
+    g_proc_count = count;
+    g_proc_snapshot_us = now;
+}
+
+static const ProcInfo* find_proc(pid_t pid) {
+    for (int i = 0; i < g_proc_count; i++)
+        if (g_proc_snapshot[i].pid == pid) return &g_proc_snapshot[i];
+    return NULL;
+}
+#endif /* __linux__ */
+
+static bool is_node_leader_pid(pid_t pid) {
+    for (int i = 0; i < g_node_count; i++)
+        if (g_nodes[i].pid == pid) return true;
+    return false;
+}
+
+#if defined(__linux__)
+#define MAX_TRACKED_DESCENDANTS 256
+typedef struct {
+    pid_t    pid;
+    uint64_t starttime;
+    int      node_idx;      /* -1 = 收养孤儿，归属节点未知 */
+    uint64_t term_sent_us;
+    bool     kill_sent;
+    bool     active;
+} TrackedDescendant;
+static TrackedDescendant g_descendants[MAX_TRACKED_DESCENDANTS];
+static bool g_orphan_sigkill_unattributed = false;
+static uint64_t g_last_descendant_scan_us = 0;
+
+static void track_descendant(pid_t pid, uint64_t starttime, int node_idx) {
+    if (pid <= 0 || pid == getpid() || is_node_leader_pid(pid)) return;
+    TrackedDescendant* slot = NULL;
+    for (int i = 0; i < MAX_TRACKED_DESCENDANTS; i++) {
+        TrackedDescendant* td = &g_descendants[i];
+        if (td->active && td->pid == pid && td->starttime == starttime) {
+            if (td->node_idx < 0 && node_idx >= 0) td->node_idx = node_idx;
+            return;
+        }
+        if (!td->active && !slot) slot = td;
+    }
+    if (!slot) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LOG_WARN("launcher",
+                     "descendant tracking table full (%d) — further "
+                     "grandchildren rely on subreaper adoption scan only",
+                     MAX_TRACKED_DESCENDANTS);
+        }
+        return;
+    }
+    slot->pid = pid;
+    slot->starttime = starttime;
+    slot->node_idx = node_idx;
+    slot->term_sent_us = 0;
+    slot->kill_sent = false;
+    slot->active = true;
+}
+
+/* 后代是否仍活着且身份未变。pid 复用（starttime 不符）/已死/
+ * 僵尸都算不活；收养的僵尸顺手 waitpid 回收，不留僵尸占位。 */
+static bool tracked_descendant_alive(TrackedDescendant* td) {
+    if (!td->active) return false;
+    ProcInfo info;
+    if (!read_proc_info(td->pid, &info) ||
+        info.starttime != td->starttime) {
+        td->active = false;
+        return false;
+    }
+    if (info.state == 'Z') {
+        if (info.ppid == getpid()) {
+            int status;
+            (void)waitpid(td->pid, &status, WNOHANG);
+        }
+        td->active = false;
+        return false;
+    }
+    return true;
+}
+
+/* 周期扫 /proc：记录组长后代与收养孤儿。节流 200ms，force 时
+ * 立即扫（组长回收/关停裁决前）。归属判定沿 ppid 链上溯到
+ * 组长或已登记后代；ppid==launcher 的非组长即收养孤儿。 */
+static void record_descendants(bool force) {
+    uint64_t now = clock_now_monotonic_wall_us();
+    if (!force && g_last_descendant_scan_us &&
+        now - g_last_descendant_scan_us < 200000ULL)
+        return;
+    g_last_descendant_scan_us = now;
+    /* 先清已死登记，防长跑 transient fork 填满登记表。 */
+    for (int i = 0; i < MAX_TRACKED_DESCENDANTS; i++)
+        if (g_descendants[i].active)
+            (void)tracked_descendant_alive(&g_descendants[i]);
+    refresh_proc_snapshot(force);
+    for (int i = 0; i < g_proc_count; i++) {
+        const ProcInfo* pi = &g_proc_snapshot[i];
+        if (pi->pid == getpid() || pi->state == 'Z') continue;
+        if (is_node_leader_pid(pi->pid)) continue;
+        if (pi->ppid == getpid()) {
+            track_descendant(pi->pid, pi->starttime, -1);
+            continue;
+        }
+        pid_t cur = pi->ppid;
+        for (int depth = 0; depth < 32 && cur > 1; depth++) {
+            int leader_idx = -1;
+            for (int j = 0; j < g_node_count; j++) {
+                if (g_nodes[j].pid == cur && !g_nodes[j].reaped) {
+                    /* 组长 pid 被复用时 starttime 对不上，不认亲 */
+                    const ProcInfo* lp = find_proc(cur);
+                    if (!g_nodes[j].leader_starttime || !lp ||
+                        lp->starttime == g_nodes[j].leader_starttime)
+                        leader_idx = j;
+                    break;
+                }
+            }
+            if (leader_idx >= 0) {
+                track_descendant(pi->pid, pi->starttime, leader_idx);
+                break;
+            }
+            bool inherited = false;
+            for (int j = 0; j < MAX_TRACKED_DESCENDANTS; j++) {
+                TrackedDescendant* td = &g_descendants[j];
+                if (td->active && td->pid == cur && td->node_idx >= 0) {
+                    track_descendant(pi->pid, pi->starttime, td->node_idx);
+                    inherited = true;
+                    break;
+                }
+            }
+            if (inherited) break;
+            const ProcInfo* parent = find_proc(cur);
+            if (!parent) break;
+            cur = parent->ppid;
+        }
+    }
+}
+
+/* 回收收养僵尸（ppid==launcher 的非组长僵尸）。只 waitpid 具体
+ * pid，绝不 waitpid(-1) 偷组长 status。 */
+static void reap_adopted_zombies(void) {
+    refresh_proc_snapshot(false);  /* 20ms 缓存够用，不每轮全扫 */
+    for (int i = 0; i < g_proc_count; i++) {
+        const ProcInfo* pi = &g_proc_snapshot[i];
+        if (pi->ppid == getpid() && pi->state == 'Z' &&
+            !is_node_leader_pid(pi->pid)) {
+            int status;
+            (void)waitpid(pi->pid, &status, WNOHANG);
+        }
+    }
+    for (int i = 0; i < MAX_TRACKED_DESCENDANTS; i++)
+        if (g_descendants[i].active)
+            (void)tracked_descendant_alive(&g_descendants[i]);
+}
+
+/* 孤儿判定：归属组长已回收，或收养归属未知。组长还活着的后代
+ * 不在运行期信号（节点自有 helper），关停时全信号。 */
+static bool descendant_is_orphaned(const TrackedDescendant* td) {
+    if (td->node_idx < 0) return true;
+    return g_nodes[td->node_idx].reaped;
+}
+
+/* 对登记后代逐个验身份（pid+starttime）发信号。
+ * node_idx: >=0 只该节点，-1 只收养未知，-2 全部。
+ * only_orphaned: 只信号孤儿（运行期）；关停时传 false 全信号。
+ * 返回实际信号数。 */
+static int signal_tracked_descendants(int node_idx, int sig,
+                                      bool only_orphaned) {
+    int signalled = 0;
+    uint64_t now = clock_now_monotonic_wall_us();
+    for (int i = 0; i < MAX_TRACKED_DESCENDANTS; i++) {
+        TrackedDescendant* td = &g_descendants[i];
+        if (!td->active) continue;
+        if (node_idx != -2 && td->node_idx != node_idx) continue;
+        if (only_orphaned && !descendant_is_orphaned(td)) continue;
+        if (!tracked_descendant_alive(td)) continue;
+        if (kill(td->pid, sig) != 0 && errno == ESRCH) {
+            td->active = false;
+            continue;
+        }
+        signalled++;
+        if (sig == SIGTERM && !td->term_sent_us) {
+            td->term_sent_us = now;
+            LOG_WARN("launcher",
+                     "signalling %s descendant pid=%d (node '%s') — "
+                     "derived processes must not outlive their node",
+                     td->node_idx >= 0 ? "orphaned" : "adopted orphan",
+                     (int)td->pid,
+                     td->node_idx >= 0 ? g_nodes[td->node_idx].name
+                                       : "<adopted>");
+        }
+        if (sig == SIGKILL) {
+            td->kill_sent = true;
+            if (td->node_idx < 0) g_orphan_sigkill_unattributed = true;
+        }
+    }
+    return signalled;
+}
+
+static bool tracked_descendants_live(int node_idx, bool only_orphaned) {
+    for (int i = 0; i < MAX_TRACKED_DESCENDANTS; i++) {
+        TrackedDescendant* td = &g_descendants[i];
+        if (!td->active) continue;
+        if (node_idx != -2 && td->node_idx != node_idx) continue;
+        if (only_orphaned && !descendant_is_orphaned(td)) continue;
+        if (tracked_descendant_alive(td)) return true;
+    }
+    return false;
+}
+
+/* 孤儿后代 SIGTERM 超时升级 SIGKILL（逐个验身份）。归属节点的
+ * 记账到该节点（必需节点使 launcher 非零）；收养未知归属的
+ * 置 unattributed 标志，调用方同样非零收尾，不许退 0 藏孤儿。 */
+static void escalate_orphaned_descendants(StartLedger* led,
+                                          int shutdown_sec) {
+    uint64_t now = clock_now_monotonic_wall_us();
+    for (int i = 0; i < MAX_TRACKED_DESCENDANTS; i++) {
+        TrackedDescendant* td = &g_descendants[i];
+        if (!td->active || td->kill_sent || !td->term_sent_us) continue;
+        if (!descendant_is_orphaned(td)) continue;
+        if (now - td->term_sent_us <
+            (uint64_t)shutdown_sec * 1000000ULL)
+            continue;
+        if (!tracked_descendant_alive(td)) continue;
+        if (td->node_idx >= 0) {
+            NodeDesc* nd = &g_nodes[td->node_idx];
+            char why[192];
+            snprintf(why, sizeof(why),
+                     "descendant pid=%d remained %ds after leader "
+                     "exit (ignored SIGTERM) — SIGKILL",
+                     (int)td->pid, shutdown_sec);
+            nd->failed = true;
+            ledger_fail(led, nd, why);
+        } else {
+            LOG_ERROR("launcher",
+                      "adopted orphan pid=%d ignored SIGTERM for %ds "
+                      "— SIGKILL", (int)td->pid, shutdown_sec);
+            g_orphan_sigkill_unattributed = true;
+        }
+        kill(td->pid, SIGKILL);
+        td->kill_sent = true;
+    }
+}
+#else
+static void record_descendants(bool force) { (void)force; }
+static void reap_adopted_zombies(void) {}
+static int signal_tracked_descendants(int node_idx, int sig,
+                                      bool only_orphaned) {
+    (void)node_idx; (void)sig; (void)only_orphaned;
+    return 0;
+}
+static bool tracked_descendants_live(int node_idx, bool only_orphaned) {
+    (void)node_idx; (void)only_orphaned;
+    return false;
+}
+static void escalate_orphaned_descendants(StartLedger* led,
+                                          int shutdown_sec) {
+    (void)led; (void)shutdown_sec;
+}
+static bool g_orphan_sigkill_unattributed = false;
+#endif /* __linux__ */
+
+/* 残留进程组状态。GROUP_REUSED = pgid 已被新进程组复用（组内
+ * 活进程 pid==pgid 但 starttime 与原组长不符），整组信号会误杀
+ * 无辜新组，禁止（⑥ R3 架构席 H2）。全僵尸成员 = GROUP_GONE，
+ * 不吃关停超时、不记假失败（可靠性席 G4）。
+ * 残余理论窗口：复用组组长也在孤儿窗口内先死、只剩其成员时
+ * 身份判据看不见新组长；登记后代逐个 pid+starttime 验身份
+ * 不受此窗口影响，整组信号只是未登记成员的兜底。 */
+typedef enum { GROUP_GONE = 0, GROUP_LIVE, GROUP_REUSED } GroupState;
+
+static GroupState node_group_state(NodeDesc* nd, bool force_scan) {
+    if (nd->pid <= 0) return GROUP_GONE;
+#if defined(__linux__)
+    refresh_proc_snapshot(force_scan);
+    int live = 0;
+    for (int i = 0; i < g_proc_count; i++) {
+        const ProcInfo* pi = &g_proc_snapshot[i];
+        if (pi->pgrp != nd->pid || pi->state == 'Z') continue;
+        if (pi->pid == nd->pid && nd->leader_starttime &&
+            pi->starttime != nd->leader_starttime)
+            return GROUP_REUSED;
+        live++;
+    }
+    return live > 0 ? GROUP_LIVE : GROUP_GONE;
+#else
+    (void)force_scan;
+    return (kill(-nd->pid, 0) == 0 || errno == EPERM)
+               ? GROUP_LIVE : GROUP_GONE;
+#endif
+}
+
+static bool node_group_exists(NodeDesc* nd) {
+    return node_group_state(nd, false) == GROUP_LIVE;
+}
+
+/* 整组发信号（孙进程一并关停）。信号前验组身份：pgid 复用时
+ * 只在组长未回收且身份相符时退回单 pid，绝不整组误杀。 */
+static void kill_node_group(NodeDesc* nd, int sig) {
+    GroupState st = node_group_state(nd, sig == SIGKILL);
+    if (st == GROUP_LIVE) {
+        if (kill(-nd->pid, sig) == 0) return;
+        if (errno != ESRCH) return;
+    } else if (st == GROUP_REUSED) {
+        LOG_WARN("launcher",
+                 "node '%s' pgid=%d reused by a new process group — "
+                 "refusing group signal %d", nd->name, (int)nd->pid, sig);
+        return;
+    }
+    if (!nd->reaped) kill(nd->pid, sig);
 }
 #endif
 
@@ -1044,7 +1445,11 @@ static pid_t launch_node_process(NodeDesc* nd, const char* self_exe,
 #else
     /* readiness pipe：host 在 init+start 成功后写 1 字节。依赖者
      * spawn 前与摘要前有界 settle 等这个回执，堵「可选依赖慢失败
-     * （teardown 慢于 stagger）必需依赖者照常拉起」的快照竞态。 */
+     * （teardown 慢于 stagger）必需依赖者照常拉起」的快照竞态。
+     * 信任边界：fd 经 env 传给 host，插件代码在 host 内运行、
+     * init/start 期间可见该 fd，理论上可提前伪造回执或 fork
+     * 孙进程持有写端——插件是可信代码，settle 只证 host 报告
+     * ready，不证插件诚实/服务就绪（⑥ R3 可靠性席 G2 明说）。 */
     int ready_pipe[2];
     if (pipe(ready_pipe) != 0) {
         LOG_WARN("launcher", "pipe for %s readiness: %s", nd->name,
@@ -1053,6 +1458,7 @@ static pid_t launch_node_process(NodeDesc* nd, const char* self_exe,
     }
     /* 读端不进子进程（exec 后自动关），写端保留给本节点 host。 */
     fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
+    pid_t launcher_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         LOG_WARN("launcher", "fork %s: %s", nd->name, strerror(errno));
@@ -1069,10 +1475,14 @@ static pid_t launch_node_process(NodeDesc* nd, const char* self_exe,
          * 不留整队孤儿持有 SHM/端口。设置跨 exec 保留；孙进程
          * 不继承此保护（节点自派生进程须自清，登记残余）。 */
         prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (getppid() == 1) _exit(1);  /* 父进程已先死，竞态兜底 */
+        /* 父死竞态兜底：与 fork 前捕获的 launcher pid 比对。此前
+         * 只查 ppid==1，launcher 被 subreaper（systemd user session/
+         * docker --init/tmux）收养形态下父死后 ppid 是 subreaper
+         * 而非 1，PDEATHSIG 永不触发、host 成孤儿（⑥ R3 两席 G1）。 */
+        if (getppid() != launcher_pid) _exit(1);
 #endif
-        /* 独立进程组：关停时整组信号，节点派生的孙进程不留孤儿
-         * 继续持有 SHM/端口。 */
+        /* 独立进程组：关停时整组信号，未脱组孙进程一并关停；
+         * setsid 脱组者靠 subreaper 收养 + 后代登记回收（R4）。 */
         setpgid(0, 0);
         char dur_str[16];
         snprintf(dur_str, sizeof(dur_str), "%d", duration);
@@ -1098,6 +1508,19 @@ static pid_t launch_node_process(NodeDesc* nd, const char* self_exe,
         perror("execv"); _exit(1);
     }
     setpgid(pid, pid);  /* 与子进程 setpgid 竞态容忍：任一成功即可 */
+#if defined(__linux__)
+    /* 记录组长 starttime 绑身份：残留组信号/后代认亲时防 pid/
+     * pgid 复用误杀（⑥ R4）。读不到记 0，身份校验降级明说。 */
+    {
+        ProcInfo info;
+        nd->leader_starttime =
+            read_proc_info(pid, &info) ? info.starttime : 0;
+        if (!nd->leader_starttime)
+            LOG_WARN("launcher",
+                     "node '%s' leader starttime unreadable — "
+                     "pgid-reuse identity check degraded", nd->name);
+    }
+#endif
     close(ready_pipe[1]);
     nd->ready_fd = ready_pipe[0];
     nd->ready = false;
@@ -1107,23 +1530,24 @@ static pid_t launch_node_process(NodeDesc* nd, const char* self_exe,
 }
 
 #if !defined(_WIN32)
+static bool poll_node_ready(NodeDesc* nd);
 /**
- * 关停全部存活子进程及残留进程组：SIGTERM → 限时等待 → SIGKILL 升级。
- * 超时被强杀的节点记入 ledger（必需节点强杀使 launcher 非零退出）。
- * 组长已被回收但进程组仍有成员（孙进程忽略 SIGTERM/组长先退）时，
- * 以 kill(-pgid,0) 探活为据整组信号——此前只信号未回收组长，
- * 组长干净退出后孙进程成孤儿 ppid=1 继续存活（⑥ R3 可靠性席 H1
- * 亲跑实锤）。关停期回收的异常 status 也记账，不丢弃。
- * @return 被 SIGKILL 强杀的节点/进程组数
+ * 关停全部存活子进程、残留进程组与登记后代：SIGTERM → 限时等待
+ * → SIGKILL 升级。超时被强杀记入 ledger（必需节点强杀使 launcher
+ * 非零退出）。组长已回收但组内/脱组后代残留时逐个验身份信号——
+ * setsid 孙进程此前成孤儿 ppid=1 存活且 launcher 退 0（⑥ R3
+ * 可靠性席 H1 亲跑实锤，R4 subreaper+后代登记收口）。
+ * 关停期回收的异常 status 也记账，不丢弃。
+ * @return 被 SIGKILL 强杀的节点/进程组/后代数
  */
 static bool shutdown_work_remains(void) {
     for (int i = 0; i < g_node_count; i++) {
         NodeDesc* nd = &g_nodes[i];
         if (nd->pid <= 0) continue;
         if (!nd->reaped) return true;
-        if (node_group_exists(nd->pid)) return true;
+        if (node_group_exists(nd)) return true;
     }
-    return false;
+    return tracked_descendants_live(-2, false);
 }
 
 static void reap_one_shutdown(StartLedger* led, NodeDesc* nd) {
@@ -1132,6 +1556,7 @@ static void reap_one_shutdown(StartLedger* led, NodeDesc* nd) {
     pid_t done = waitpid(nd->pid, &status, WNOHANG);
     if (done != nd->pid && !(done < 0 && errno == ECHILD)) return;
     nd->reaped = true;
+    (void)poll_node_ready(nd);  /* 回执可能已在 pipe 里，先读再关 */
     if (done != nd->pid) return;
     /* 关停窗口内崩溃（非零码/信号）记账：此前 status 丢弃，
      * 必需节点关停期崩溃 launcher 可退 0。ledger 去重防重复。 */
@@ -1149,29 +1574,35 @@ static void reap_one_shutdown(StartLedger* led, NodeDesc* nd) {
 }
 
 static int shutdown_children(StartLedger* led) {
-    int timeout_sec = env_seconds("FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC",
-                                  5, 1, 60);
+    int timeout_sec = shutdown_timeout_sec();
+    record_descendants(true);
+    reap_adopted_zombies();
     bool any = false;
     for (int i = 0; i < g_node_count; i++) {
         NodeDesc* nd = &g_nodes[i];
         if (nd->pid <= 0) continue;
         if (!nd->reaped) {
-            kill_node_group(nd->pid, SIGTERM);
+            kill_node_group(nd, SIGTERM);
             if (!nd->term_sent_us)
                 nd->term_sent_us = clock_now_monotonic_wall_us();
             any = true;
-        } else if (node_group_exists(nd->pid)) {
+        } else if (node_group_exists(nd)) {
             LOG_WARN("launcher",
                      "node '%s' leader exited but its process group "
                      "(pgid=%d) still has members — signalling "
                      "grandchildren", nd->name, (int)nd->pid);
-            kill(-nd->pid, SIGTERM);
+            kill_node_group(nd, SIGTERM);
             if (!nd->orphan_term_us)
                 nd->orphan_term_us = clock_now_monotonic_wall_us();
             any = true;
         }
     }
-    if (!any) return 0;
+    /* 脱组/收养后代进程组信号够不着，逐个验身份 SIGTERM。 */
+    if (signal_tracked_descendants(-2, SIGTERM, false) > 0) any = true;
+    if (!any) {
+        reap_adopted_zombies();
+        return 0;
+    }
 
     uint64_t deadline = clock_now_monotonic_wall_us() +
                         (uint64_t)timeout_sec * 1000000ULL;
@@ -1179,6 +1610,10 @@ static int shutdown_children(StartLedger* led) {
            clock_now_monotonic_wall_us() < deadline) {
         for (int i = 0; i < g_node_count; i++)
             reap_one_shutdown(led, &g_nodes[i]);
+        reap_adopted_zombies();
+        record_descendants(false);
+        /* 关停中新成孤儿的后代（组长刚死）补 SIGTERM。 */
+        (void)signal_tracked_descendants(-2, SIGTERM, true);
         if (shutdown_work_remains()) usleep(50000);
     }
 
@@ -1193,9 +1628,10 @@ static int shutdown_children(StartLedger* led) {
                      timeout_sec);
             nd->failed = true;
             ledger_fail(led, nd, why);
-            kill_node_group(nd->pid, SIGKILL);
+            kill_node_group(nd, SIGKILL);
+            (void)signal_tracked_descendants(i, SIGKILL, false);
             killed++;
-        } else if (node_group_exists(nd->pid)) {
+        } else if (node_group_exists(nd)) {
             char why[192];
             snprintf(why, sizeof(why),
                      "process group remained %ds after leader exit "
@@ -1203,9 +1639,27 @@ static int shutdown_children(StartLedger* led) {
                      timeout_sec);
             nd->failed = true;
             ledger_fail(led, nd, why);
-            kill(-nd->pid, SIGKILL);
+            kill_node_group(nd, SIGKILL);
+            (void)signal_tracked_descendants(i, SIGKILL, false);
+            killed++;
+        } else if (tracked_descendants_live(i, false)) {
+            char why[192];
+            snprintf(why, sizeof(why),
+                     "descendants remained %ds after leader exit "
+                     "(setsid grandchildren ignored SIGTERM) — SIGKILL",
+                     timeout_sec);
+            nd->failed = true;
+            ledger_fail(led, nd, why);
+            (void)signal_tracked_descendants(i, SIGKILL, false);
             killed++;
         }
+    }
+    if (tracked_descendants_live(-1, false)) {
+        LOG_ERROR("launcher",
+                  "adopted orphan descendant(s) remained %ds during "
+                  "shutdown — SIGKILL", timeout_sec);
+        (void)signal_tracked_descendants(-1, SIGKILL, false);
+        killed++;
     }
     /* SIGKILL 后限时回收：D 状态子进程/孙进程仍可永久挂，不许
      * 阻塞 waitpid 把 launcher 一起拖死；超时点名放弃。 */
@@ -1214,17 +1668,26 @@ static int shutdown_children(StartLedger* led) {
            clock_now_monotonic_wall_us() < kill_deadline) {
         for (int i = 0; i < g_node_count; i++)
             reap_one_shutdown(led, &g_nodes[i]);
+        reap_adopted_zombies();
         if (shutdown_work_remains()) usleep(50000);
     }
+    record_descendants(true);  /* 收尾前最后一扫，防临终成孤儿 */
+    reap_adopted_zombies();
     for (int i = 0; i < g_node_count; i++) {
         NodeDesc* nd = &g_nodes[i];
-        if (nd->pid > 0 && (!nd->reaped || node_group_exists(nd->pid)))
+        if (nd->pid > 0 && (!nd->reaped || node_group_exists(nd) ||
+                            tracked_descendants_live(i, false)))
             LOG_ERROR("launcher",
                       "node '%s' (pid=%d) still present 5s after "
                       "SIGKILL (uninterruptible sleep?) — abandoning",
                       nd->name, (int)nd->pid);
         if (nd->ready_fd >= 0) { close(nd->ready_fd); nd->ready_fd = -1; }
     }
+    if (tracked_descendants_live(-1, false))
+        LOG_ERROR("launcher",
+                  "adopted orphan descendant(s) still present 5s "
+                  "after SIGKILL — abandoning");
+    reap_adopted_zombies();
     return killed;
 }
 
@@ -1253,7 +1716,8 @@ static void cascade_dependents(StartLedger* led, bool* required_died) {
                 LOG_WARN("launcher",
                          "stopping optional dependent '%s' "
                          "(dependency '%s' failed)", dep->name, bad);
-                kill_node_group(dep->pid, SIGTERM);
+                kill_node_group(dep, SIGTERM);
+                (void)signal_tracked_descendants(i, SIGTERM, false);
                 dep->term_sent_us = clock_now_monotonic_wall_us();
             }
         }
@@ -1270,6 +1734,7 @@ static void cascade_dependents(StartLedger* led, bool* required_died) {
  */
 static int reap_exited_children(StartLedger* led, uint64_t start_us,
                                 int duration, bool* required_died) {
+    record_descendants(false);
     int reaped = 0;
     for (int idx = 0; idx < g_node_count; idx++) {
         NodeDesc* nd = &g_nodes[idx];
@@ -1279,17 +1744,28 @@ static int reap_exited_children(StartLedger* led, uint64_t start_us,
         if (done != nd->pid) continue;
         nd->reaped = true;
         reaped++;
+        /* ready 回执可能已写进 pipe 后 host 才退出：关 fd 前先读，
+         * 否则 ready 计数低估、摘要与事实不符（⑥ R3 可靠性席 G3）。 */
+        (void)poll_node_ready(nd);
         if (nd->ready_fd >= 0) { close(nd->ready_fd); nd->ready_fd = -1; }
         /* 孙进程残留：组长已回收但组内还有成员，立即整组 SIGTERM，
-         * 不等关停阶段（否则可选节点孙进程整轮运行期持有 SHM/端口）。 */
-        if (node_group_exists(nd->pid)) {
+         * 不等关停阶段（否则可选节点孙进程整轮运行期持有 SHM/端口）。
+         * setsid 脱组者组信号够不着：后代登记 + subreaper 收养
+         * 逐个验身份 SIGTERM（R4）。 */
+        record_descendants(true);
+        reap_adopted_zombies();
+        if (node_group_exists(nd)) {
             LOG_WARN("launcher",
                      "node '%s' leader exited but process group "
                      "(pgid=%d) remains — SIGTERM to grandchildren",
                      nd->name, (int)nd->pid);
-            kill(-nd->pid, SIGTERM);
+            kill_node_group(nd, SIGTERM);
             nd->orphan_term_us = clock_now_monotonic_wall_us();
         }
+        if (signal_tracked_descendants(idx, SIGTERM, true) > 0 &&
+            !nd->orphan_term_us)
+            nd->orphan_term_us = clock_now_monotonic_wall_us();
+        (void)signal_tracked_descendants(-1, SIGTERM, true);
         double elapsed = (double)(clock_now_monotonic_wall_us() - start_us) / 1e6;
         char why[256] = "";
         if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
@@ -1352,10 +1828,6 @@ static bool settle_node_ready(StartLedger* led, uint64_t start_us,
     return poll_node_ready(nd);
 }
 
-static int start_settle_sec(void) {
-    return env_seconds("FLOW_LAUNCHER_START_SETTLE_SEC", 10, 1, 120);
-}
-
 /* settle 超时裁决：节点存活但未报告 ready = init/start 楔死或慢到
  * 超界，记失败并 SIGTERM 其进程组（监护/关停升级 SIGKILL）。 */
 static void fail_unready_node(StartLedger* led, NodeDesc* nd,
@@ -1368,7 +1840,9 @@ static void fail_unready_node(StartLedger* led, NodeDesc* nd,
     ledger_fail(led, nd, why);
     if (!nd->optional) *required_died = true;
     if (nd->pid > 0 && !nd->reaped) {
-        kill_node_group(nd->pid, SIGTERM);
+        kill_node_group(nd, SIGTERM);
+        (void)signal_tracked_descendants((int)(nd - g_nodes),
+                                         SIGTERM, false);
         nd->term_sent_us = clock_now_monotonic_wall_us();
     }
     cascade_dependents(led, required_died);
@@ -1387,6 +1861,22 @@ static int run_multi_process_mode(int duration, int stagger_ms,
     return 1;
 #else
     LOG_INFO("launcher", "mode: multi-process (fork+exec flow_node_host)");
+#if defined(__linux__)
+    /* subreaper：孤儿后代（setsid 脱组孙进程等）改挂 launcher 而非
+     * init，关停/归零时能扫到并回收。此前进程组监督对脱组者
+     * 结构性失效，组长干净退出后孙进程 ppid=1 存活、launcher
+     * 退 0（⑥ R3 可靠性席 H1 亲跑实锤）。设置失败不假装保证：
+     * 明说降级为进程组+后代登记监督。 */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0)
+        LOG_WARN("launcher",
+                 "PR_SET_CHILD_SUBREAPER failed (%s) — setsid "
+                 "grandchildren may escape adoption scan",
+                 strerror(errno));
+#endif
+    /* env 超时启动时解析一次并缓存（非法值只 WARN 一次）。 */
+    (void)shutdown_timeout_sec();
+    (void)duration_grace_sec();
+    (void)start_settle_sec_cached();
     StartLedger led = {0};
     int started = 0;
     int eligible = 0;
@@ -1423,7 +1913,7 @@ static int run_multi_process_mode(int duration, int stagger_ms,
             if (dep_idx < 0) continue;
             NodeDesc* dep = &g_nodes[dep_idx];
             if (dep->pid <= 0 || dep->reaped || dep->failed) continue;
-            int settle_sec = start_settle_sec();
+            int settle_sec = start_settle_sec_cached();
             uint64_t dl = clock_now_monotonic_wall_us() +
                           (uint64_t)settle_sec * 1000000ULL;
             if (!settle_node_ready(&led, start_us, duration, dep, dl,
@@ -1468,7 +1958,7 @@ static int run_multi_process_mode(int duration, int stagger_ms,
     bool required_died = false;
     reap_exited_children(&led, start_us, duration, &required_died);
     if (g_running && !required_died) {
-        int settle_sec = start_settle_sec();
+        int settle_sec = start_settle_sec_cached();
         uint64_t dl = clock_now_monotonic_wall_us() +
                       (uint64_t)settle_sec * 1000000ULL;
         for (int i = 0; i < g_node_count && g_running; i++) {
@@ -1525,8 +2015,9 @@ static int run_multi_process_mode(int duration, int stagger_ms,
             (double)(clock_now_monotonic_wall_us() - start_us) / 1e6;
         bool completed = duration > 0 &&
             elapsed >= (double)duration - (duration >= 10 ? 1.0 : 0.2);
-        shutdown_children(&led);  /* 收残留进程组/楔死可选节点 */
-        if (completed && led.required_failed == 0) {
+        shutdown_children(&led);  /* 收残留进程组/后代/楔死可选节点 */
+        if (completed && led.required_failed == 0 &&
+            !g_orphan_sigkill_unattributed) {
             LOG_INFO("launcher",
                      "all node process(es) completed during startup "
                      "settle (%.1fs)", elapsed);
@@ -1574,8 +2065,7 @@ static int run_multi_process_mode(int duration, int stagger_ms,
      * init 时间（FLOW_LAUNCHER_DURATION_GRACE_SEC 可调，缺省 5s）。 */
     uint64_t deadline_us = 0;
     if (duration > 0 && !(replay && replay->enabled)) {
-        int grace_sec = env_seconds("FLOW_LAUNCHER_DURATION_GRACE_SEC",
-                                    5, 0, 60);
+        int grace_sec = duration_grace_sec();
         /* host 的 duration 从各自 fork 后起算，最后一个节点晚
          * stagger*eligible 才退出，截止必须把这段算进去，否则健康
          * pipeline 也会被误报 forcing shutdown。 */
@@ -1596,11 +2086,16 @@ static int run_multi_process_mode(int duration, int stagger_ms,
             run_rc = ERR_INTERNAL;
             break;
         }
-        /* 升级：级联已 SIGTERM 的可选依赖者/残留进程组超时未退
-         * → SIGKILL，不让楔死可选节点整轮挂着。 */
+        /* 后代登记周期扫 + 孤儿后代 SIGTERM：setsid 脱组者靠
+         * subreaper 收养与登记逐个回收，不等关停（R4）。 */
+        record_descendants(false);
+        reap_adopted_zombies();
+        (void)signal_tracked_descendants(-2, SIGTERM, true);
+        /* 升级：级联已 SIGTERM 的可选依赖者/残留进程组/孤儿后代
+         * 超时未退 → SIGKILL，不让楔死者整轮挂着。 */
         uint64_t now_us = clock_now_monotonic_wall_us();
-        int shutdown_sec = env_seconds(
-            "FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC", 5, 1, 60);
+        int shutdown_sec = shutdown_timeout_sec();
+        escalate_orphaned_descendants(&led, shutdown_sec);
         for (int i = 0; i < g_node_count; i++) {
             NodeDesc* nd = &g_nodes[i];
             if (nd->pid <= 0) continue;
@@ -1610,13 +2105,13 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                 LOG_WARN("launcher",
                          "node '%s' ignored cascade SIGTERM for %ds "
                          "— SIGKILL", nd->name, shutdown_sec);
-                kill_node_group(nd->pid, SIGKILL);
+                kill_node_group(nd, SIGKILL);
                 nd->term_sent_us = now_us;
             }
             if (nd->reaped && nd->orphan_term_us &&
                 now_us - nd->orphan_term_us >=
                     (uint64_t)shutdown_sec * 1000000ULL &&
-                node_group_exists(nd->pid)) {
+                node_group_exists(nd)) {
                 char why[192];
                 snprintf(why, sizeof(why),
                          "process group remained %ds after leader "
@@ -1624,9 +2119,19 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                          "— SIGKILL", shutdown_sec);
                 nd->failed = true;
                 ledger_fail(&led, nd, why);
-                kill(-nd->pid, SIGKILL);
+                kill_node_group(nd, SIGKILL);
+                (void)signal_tracked_descendants(i, SIGKILL, true);
                 nd->orphan_term_us = now_us;
             }
+        }
+        if (led.required_failed > 0) {
+            /* 必需节点残留组/后代升级记账后立即关停全队，不等
+             * duration 到期才非零退出（⑥ R3 架构席 G3）。 */
+            LOG_ERROR("launcher",
+                      "required node orphan cleanup failed [%s] — "
+                      "shutting down pipeline", led.required_names);
+            run_rc = ERR_INTERNAL;
+            break;
         }
         int alive = 0;
         for (int i = 0; i < g_node_count; i++)
@@ -1667,6 +2172,8 @@ static int run_multi_process_mode(int duration, int stagger_ms,
     if (killed > 0 && led.required_failed > 0 && run_rc == 0)
         run_rc = ERR_TIMEOUT;
     if (led.required_failed > 0 && run_rc == 0)
+        run_rc = ERR_INTERNAL;
+    if (g_orphan_sigkill_unattributed && run_rc == 0)
         run_rc = ERR_INTERNAL;
     if (led.optional_failed > 0 && run_rc == 0)
         LOG_WARN("launcher", "DEGRADED shutdown: optional node(s) failed [%s]",

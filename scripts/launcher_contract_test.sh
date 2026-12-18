@@ -37,7 +37,11 @@ cat > "$TMP/fake_plugin.c" <<'EOF'
 /* FAKE_MODE: 0=good 1=init fail 2=start fail 3=bad abi 4=no cleanup hook
  *            5=wedge (ignore SIGTERM) 6=stop wedge (ignore SIGTERM + stop hangs)
  *            7=grandchild ignoring SIGTERM 8=slow start fail (2s)
- *            9=slow start ok (5s) 10=die by SIGALRM 2s after start */
+ *            9=slow start ok (5s) 10=die by SIGALRM 2s after start
+ *            11=setsid grandchild ignoring SIGTERM
+ *            12=setsid grandchild obeying SIGTERM
+ *            13=grandchild exits at once (zombie in group)
+ *            14=setsid grandchild ignoring SIGTERM + leader SIGALRM */
 #ifndef FAKE_MODE
 #define FAKE_MODE 0
 #endif
@@ -48,21 +52,28 @@ static int fake_init(MessageBus* b, Transport* t, DiscoveryManager* d,
 }
 static int fake_start(void) {
     if (FAKE_MODE == 5 || FAKE_MODE == 6) signal(SIGTERM, SIG_IGN);
-    if (FAKE_MODE == 7) {
+    if (FAKE_MODE == 7 || FAKE_MODE == 11 || FAKE_MODE == 12 ||
+        FAKE_MODE == 13 || FAKE_MODE == 14) {
         pid_t gc = fork();
         if (gc == 0) {
-            signal(SIGTERM, SIG_IGN);
+            if (FAKE_MODE == 11 || FAKE_MODE == 12 || FAKE_MODE == 14)
+                setsid();  /* 脱离进程组：组监督够不着（R4） */
+            if (FAKE_MODE == 7 || FAKE_MODE == 11 || FAKE_MODE == 14)
+                signal(SIGTERM, SIG_IGN);
+            if (FAKE_MODE == 12)
+                signal(SIGTERM, SIG_DFL);  /* host 的 handler 会被 fork 继承 */
             const char* pf = getenv("FAKE_GRANDCHILD_PIDFILE");
             if (pf) {
                 FILE* f = fopen(pf, "w");
                 if (f) { fprintf(f, "%d", (int)getpid()); fclose(f); }
             }
+            if (FAKE_MODE == 13) _exit(0);  /* 组内僵尸，父不 wait */
             for (;;) pause();
         }
     }
     if (FAKE_MODE == 8) { sleep(2); return 7; }
     if (FAKE_MODE == 9) sleep(5);
-    if (FAKE_MODE == 10) alarm(2);
+    if (FAKE_MODE == 10 || FAKE_MODE == 14) alarm(2);
     return FAKE_MODE == 2 ? 7 : 0;
 }
 static void fake_stop(void) {
@@ -77,7 +88,7 @@ static NodePlugin s_plugin = {
 };
 NODE_PLUGIN_EXPORT NodePlugin* node_get_plugin(void) { return &s_plugin; }
 EOF
-for m in 0 1 2 3 4 5 6 7 8 9 10; do
+for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
     cc -shared -fPIC -DFAKE_MODE=$m -I"$ROOT/include" \
        "$TMP/fake_plugin.c" -o "$TMP/fake$m.so" || {
         echo "FAIL: cannot build fake plugin mode $m"; exit 1; }
@@ -86,6 +97,8 @@ GOOD="$TMP/fake0.so"; INITFAIL="$TMP/fake1.so"; STARTFAIL="$TMP/fake2.so"
 BADABI="$TMP/fake3.so"; NOHOOK="$TMP/fake4.so"; WEDGE="$TMP/fake5.so"
 WEDGE_STOP="$TMP/fake6.so"; GRANDCHILD="$TMP/fake7.so"
 SLOWFAIL="$TMP/fake8.so"; SLOWOK="$TMP/fake9.so"; DYING="$TMP/fake10.so"
+SETSID_WEDGE="$TMP/fake11.so"; SETSID_OK="$TMP/fake12.so"
+ZOMBIE_GC="$TMP/fake13.so"; SETSID_DYING="$TMP/fake14.so"
 MISSING="$TMP/does_not_exist.so"
 
 # mkconfig <file> <node-json>...  每节点: name|library|extra-json-fragment
@@ -485,6 +498,161 @@ else
     tail -5 "$TMP/out_multi_ledger_dedup.log" 2>/dev/null | sed 's/^/    /'
 fi
 
+
+
+# ── R4: setsid 脱组孙进程（组长干净退出、孙进程忽略 SIGTERM）──
+# 此前进程组监督够不着：孙进程 ppid=1 存活、launcher 退 0。
+# R4 subreaper 收养 + 后代登记逐个回收，超时 SIGKILL 并记账非零。
+mkconfig "$TMP/c_setsid_wedge.json" "alpha|$SETSID_WEDGE|"
+logdir="$TMP/logs_multi_setsid_wedge"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/setsid_wedge.pid" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_setsid_wedge.json" --multi \
+    --duration 2 > "$TMP/out_multi_setsid_wedge.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/setsid_wedge.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -ne 0 ] && [ $gc_alive -eq 0 ] && \
+   grep -q "descendant" "$TMP/out_multi_setsid_wedge.log"; then
+    PASS=$((PASS+1)); echo "PASS multi_setsid_grandchild_reaped (rc=$rc gc=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_setsid_grandchild_reaped (rc=$rc gc=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_multi_setsid_wedge.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# R4: setsid 孙进程服从 SIGTERM → 回收干净、退 0（不误记失败）
+mkconfig "$TMP/c_setsid_ok.json" "alpha|$SETSID_OK|"
+logdir="$TMP/logs_multi_setsid_ok"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=2 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/setsid_ok.pid" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_setsid_ok.json" --multi \
+    --duration 2 > "$TMP/out_multi_setsid_ok.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/setsid_ok.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -eq 0 ] && [ $gc_alive -eq 0 ]; then
+    PASS=$((PASS+1)); echo "PASS multi_setsid_grandchild_term_ok (rc=$rc gc=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_setsid_grandchild_term_ok (rc=$rc gc=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_multi_setsid_ok.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# R4: 运行时孤儿升级——可选组长运行时死亡、setsid 孙进程忽略
+# SIGTERM，监护期超时 SIGKILL 记账降级，独立必需节点跑完退 0。
+mkconfig "$TMP/c_setsid_runtime.json" "dep|$SETSID_DYING|{\"optional\":true}" \
+    "alpha|$GOOD|"
+logdir="$TMP/logs_multi_setsid_runtime"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/setsid_runtime.pid" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_setsid_runtime.json" --multi \
+    --duration 6 > "$TMP/out_multi_setsid_runtime.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/setsid_runtime.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -eq 0 ] && [ $gc_alive -eq 0 ] && \
+   grep -q "optional node 'dep' failed" \
+       "$TMP/out_multi_setsid_runtime.log"; then
+    PASS=$((PASS+1)); echo "PASS multi_setsid_runtime_escalation (rc=$rc gc=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_setsid_runtime_escalation (rc=$rc gc=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_multi_setsid_runtime.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# R4: 组内只有僵尸孙进程不算残留——不吃关停超时、不误记失败
+mkconfig "$TMP/c_zombie_gc.json" "alpha|$ZOMBIE_GC|"
+logdir="$TMP/logs_multi_zombie_gc"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/zombie_gc.pid" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_zombie_gc.json" --multi \
+    --duration 2 > "$TMP/out_multi_zombie_gc.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/zombie_gc.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -eq 0 ] && [ $gc_alive -eq 0 ]; then
+    PASS=$((PASS+1)); echo "PASS multi_zombie_grandchild_not_residual (rc=$rc gc=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_zombie_grandchild_not_residual (rc=$rc gc=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_multi_zombie_gc.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# R4: 非法 env 超时只 WARN 一次（缓存解析，监护循环不刷屏）
+logdir="$TMP/logs_env_cache"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=abc \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --multi \
+    --duration 2 > "$TMP/out_env_cache.log" 2>&1
+rc=$?
+warn_count=$(grep -c "FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC='abc' invalid" \
+    "$TMP/out_env_cache.log" || true)
+if [ $rc -eq 0 ] && [ "$warn_count" = "1" ]; then
+    PASS=$((PASS+1)); echo "PASS env_timeout_warn_once (rc=$rc count=$warn_count)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL env_timeout_warn_once (rc=$rc count=$warn_count)"
+    tail -5 "$TMP/out_env_cache.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R4: launcher 被 SIGKILL，host 经 PDEATHSIG 收到 SIGTERM 退出
+logdir="$TMP/logs_pdeathsig"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" "$LAUNCHER" "$TMP/c_good.json" --multi \
+    --duration 30 > "$TMP/out_pdeathsig.log" 2>&1 &
+launcher_pid=$!
+child_pid=""
+for _ in $(seq 1 50); do
+    child_pid=$(grep -o "started alpha .*pid=[0-9]*" \
+        "$TMP/out_pdeathsig.log" 2>/dev/null \
+        | head -1 | grep -o "[0-9]*$")
+    [ -n "$child_pid" ] && break
+    sleep 0.2
+done
+sleep 1
+kill -9 $launcher_pid 2>/dev/null
+wait $launcher_pid 2>/dev/null
+child_alive=1
+for _ in $(seq 1 50); do
+    if [ -z "$child_pid" ] || ! kill -0 "$child_pid" 2>/dev/null; then
+        child_alive=0; break
+    fi
+    # 僵尸也算已退出（父已死、init/subreaper 未及时回收时 kill -0 仍成功）
+    if [ -r "/proc/$child_pid/stat" ] && \
+       grep -q ") Z " "/proc/$child_pid/stat"; then
+        child_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ -n "$child_pid" ] && [ $child_alive -eq 0 ]; then
+    PASS=$((PASS+1)); echo "PASS pdeathsig_host_exits (child=$child_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL pdeathsig_host_exits (child=$child_pid alive=$child_alive)"
+    [ -n "$child_pid" ] && kill -9 "$child_pid" 2>/dev/null
+    pkill -9 -f "flow_node_host $TMP/c_good.json" 2>/dev/null
+fi
 
 echo "launcher contract: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]
