@@ -606,10 +606,12 @@ static int prediction_execute(TaskBase* task) {
              * （诚实无 route）或从未到达走 geometry 是设计内形态 */
             latch_degraded = has_ref_ever_snap && !ref_frame_fresh;
         } else {
+            /* geometry 曾到达现停发即降级，不看 curve_length：
+             * 直道几何（curve_length<=1）停发后前方是否弯道已
+             * 不可知，切线回退冒充确证直道是假健康（⑫ R6）。 */
             latch_degraded =
                 (has_ref_ever_snap && !ref_frame_fresh) ||
-                (has_geom_snap && !s_snap.geom_fresh &&
-                 s_snap.curve_length_m > 1.0);
+                (has_geom_snap && !s_snap.geom_fresh);
         }
 
         /* 过期契约（钉死）：输入/ego 超龄或从未到达 → 发空 tracks +
@@ -1028,15 +1030,27 @@ static int prediction_init(MessageBus* bus, Transport* transport,
 
     if (params_json) {
         cJSON* p = cJSON_Parse(params_json);
-        if (p) {
-            cJSON* j;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz")) && cJSON_IsNumber(j))
-                g.rate_hz = (float)j->valuedouble;
+        if (!p || !cJSON_IsObject(p)) {
+            LOG_WARN("prediction", "params_json parse failed / not an object");
             cJSON_Delete(p);
+            return -1;
         }
+        cJSON* j;
+        if ((j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz"))) {
+            /* 类型不符静默走默认与拼错键同族（⑫ R6） */
+            if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble)) {
+                LOG_WARN("prediction", "rate_hz has wrong type/value");
+                cJSON_Delete(p);
+                return -1;
+            }
+            g.rate_hz = (float)j->valuedouble;
+        }
+        cJSON_Delete(p);
     }
 
-    if (!(g.rate_hz > 0.0f) || g.rate_hz > 200.0f) {
+    /* 下限 0.1Hz：rate 任意小正数时 period_us=1e6/rate 超 long
+     * 范围是 UB（⑫ R6，旧门只查 >0）。 */
+    if (!(g.rate_hz >= 0.1f) || g.rate_hz > 200.0f) {
         LOG_WARN("prediction", "invalid rate_hz %.3f", (double)g.rate_hz);
         return -1;
     }

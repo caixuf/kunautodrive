@@ -49,6 +49,7 @@
 
 #include <atomic>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>           /* D2-07: LaneMatchCache pthread_mutex 保护 */
 #include <stdint.h>
@@ -675,6 +676,64 @@ static const char* s_outputs[] = { "perception/obstacles", nullptr };
 
 extern NodePlugin s_plugin;  /* 前向声明：定义在文件末尾，供 init/start 引用 */
 
+
+/* 参数类型门（⑫ R6）：已知键出现必须类型正确，类型不符静默走默认
+ * 与拼错键同族（max_age_ms:"5000" 以为改了实际没改）。整数键须
+ * 整数值（10.5 截断、1e20 转 int 都是静默改义），topic 键须非空
+ * 且不超缓冲（snprintf 截断会把配置的身份换成另一个 topic），
+ * "*" 是订阅通配身份、不是具体 topic。重复键同样拒绝（取值只认
+ * 首个、后一个静默无效）。 */
+static int pf_params_type_ok(cJSON* root) {
+    enum { PF_STRING, PF_DOUBLE, PF_INT };
+    static const struct { const char* name; int kind; } spec[] = {
+        {"input_a_topic", PF_STRING}, {"input_b_topic", PF_STRING},
+        {"output_topic", PF_STRING},
+        {"merge_dist", PF_DOUBLE}, {"publish_hz", PF_INT},
+        {"max_age_ms", PF_INT}, {"enable", PF_INT},
+        {"track_assoc_dist", PF_DOUBLE}, {"track_max_missed", PF_INT},
+        {"track_ema_alpha", PF_DOUBLE}, {"tracking_enabled", PF_INT},
+        {"far_enabled", PF_INT}, {"far_persist_frames", PF_INT},
+        {"far_max_range", PF_DOUBLE}, {"far_conf_decay", PF_DOUBLE},
+        {"lm_max_age_ms", PF_INT},
+    };
+    for (cJSON* k = root->child; k; k = k->next) {
+        const int nspec = (int)(sizeof(spec) / sizeof(spec[0]));
+        int idx = -1;
+        for (int i = 0; i < nspec; i++)
+            if (k->string && strcmp(k->string, spec[i].name) == 0) idx = i;
+        if (idx < 0) {
+            LOG_ERROR("perception_fusion", "unknown param '%s'",
+                      k->string ? k->string : "?");
+            return 0;
+        }
+        for (cJSON* o = k->next; o; o = o->next)
+            if (o->string && strcmp(o->string, k->string) == 0) {
+                LOG_ERROR("perception_fusion", "duplicate param '%s'", k->string);
+                return 0;
+            }
+        int ok = 0;
+        if (spec[idx].kind == PF_STRING) {
+            ok = cJSON_IsString(k) && k->valuestring &&
+                 k->valuestring[0] != '\0' &&
+                 strlen(k->valuestring) < 64 &&
+                 strcmp(k->valuestring, "*") != 0;
+        } else if (spec[idx].kind == PF_DOUBLE) {
+            ok = cJSON_IsNumber(k) && isfinite(k->valuedouble);
+        } else {
+            ok = cJSON_IsNumber(k) && isfinite(k->valuedouble) &&
+                 k->valuedouble == trunc(k->valuedouble) &&
+                 k->valuedouble >= (double)INT_MIN &&
+                 k->valuedouble <= (double)INT_MAX;
+        }
+        if (!ok) {
+            LOG_ERROR("perception_fusion", "param '%s' has wrong type/value",
+                      k->string);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int fusion_init(MessageBus* bus, Transport* transport,
                        DiscoveryManager* discovery, Scheduler* scheduler,
                        const char* params_json) {
@@ -718,26 +777,15 @@ static int fusion_init(MessageBus* bus, Transport* transport,
             LOG_ERROR("perception_fusion", "params_json parse failed");
             return -1;
         }
+        if (!cJSON_IsObject(root) || !pf_params_type_ok(root)) {
+            /* 未知键/类型不符/重复键拒绝：静默走默认与 ⑤ 参数契约
+             * 同族（⑫ R5/R6）。 */
+            if (!cJSON_IsObject(root))
+                LOG_ERROR("perception_fusion", "params_json is not an object");
+            cJSON_Delete(root);
+            return -1;
+        }
         if (root) {
-            /* 未知键拒绝：拼错键静默走默认与 ⑤ 参数契约同族（⑫ R5） */
-            static const char* known[] = {
-                "input_a_topic", "input_b_topic", "output_topic",
-                "merge_dist", "publish_hz", "max_age_ms", "enable",
-                "track_assoc_dist", "track_max_missed", "track_ema_alpha",
-                "tracking_enabled", "far_enabled", "far_persist_frames",
-                "far_max_range", "far_conf_decay", "lm_max_age_ms",
-                nullptr };
-            for (cJSON* k = root->child; k; k = k->next) {
-                int ok = 0;
-                for (int i = 0; known[i]; i++)
-                    if (k->string && strcmp(k->string, known[i]) == 0) ok = 1;
-                if (!ok) {
-                    LOG_ERROR("perception_fusion", "unknown param '%s'",
-                              k->string ? k->string : "?");
-                    cJSON_Delete(root);
-                    return -1;
-                }
-            }
             cJSON* j;
             if ((j = cJSON_GetObjectItem(root, "input_a_topic")) && cJSON_IsString(j))
                 snprintf(g.input_a_topic, sizeof(g.input_a_topic), "%s", j->valuestring);
@@ -802,6 +850,24 @@ static int fusion_init(MessageBus* bus, Transport* transport,
                   g.track_assoc_dist, g.track_max_missed, g.track_ema_alpha,
                   g.far_persist_frames, g.far_max_range, g.far_conf_decay,
                   (unsigned long)(g.lm_max_age_us / 1000ULL));
+        return -1;
+    }
+
+    /* topic 身份互异（⑫ R6）：output 与任一输入同名 = 节点消费
+     * 自己输出，1 帧自激无限输出、陈旧清 track 与 health 永不
+     * 触发（假新鲜换入口复活，探针亲跑 1.5s 5009 帧）；input_a
+     * 与 input_b 同名是同一源冒充双源冗余；三者与 lane_match
+     * 输入同名同理。enable=0 也拒：配置身份错不因禁用变合法。 */
+    if (strcmp(g.output_topic, g.input_a_topic) == 0 ||
+        strcmp(g.output_topic, g.input_b_topic) == 0 ||
+        strcmp(g.input_a_topic, g.input_b_topic) == 0 ||
+        strcmp(g.output_topic, TOPIC_LOCALIZATION_LANE_MATCH) == 0 ||
+        strcmp(g.input_a_topic, TOPIC_LOCALIZATION_LANE_MATCH) == 0 ||
+        strcmp(g.input_b_topic, TOPIC_LOCALIZATION_LANE_MATCH) == 0) {
+        LOG_ERROR("perception_fusion",
+                  "topic identity collision (a=%s b=%s out=%s lane_match=%s)",
+                  g.input_a_topic, g.input_b_topic, g.output_topic,
+                  TOPIC_LOCALIZATION_LANE_MATCH);
         return -1;
     }
 

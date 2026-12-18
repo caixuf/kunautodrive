@@ -514,13 +514,35 @@ static int tracker_init(MessageBus* bus, Transport* transport,
     /* ── Parse parameters ── */
     if (params_json) {
         cJSON* p = cJSON_Parse(params_json);
-        if (p) {
-            cJSON* j;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz")) && cJSON_IsNumber(j))
-                g.rate_hz = (float)j->valuedouble;
+        if (!p || !cJSON_IsObject(p)) {
+            LOG_WARN("tracker", "params_json parse failed / not an object");
             cJSON_Delete(p);
+            return -1;
         }
+        cJSON* j;
+        if ((j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz"))) {
+            /* 类型不符静默走默认与拼错键同族（⑫ R6） */
+            if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble)) {
+                LOG_WARN("tracker", "rate_hz has wrong type/value");
+                cJSON_Delete(p);
+                return -1;
+            }
+            g.rate_hz = (float)j->valuedouble;
+        }
+        cJSON_Delete(p);
     }
+
+    /* rate_hz 量程门（⑫ R6）：旧实现无门，0/负数使 dt 与
+     * period_us=1e6/rate 为 inf/负、任意小正数超 long 范围 UB；
+     * 与 prediction 同口径 [0.1, 200]。 */
+    if (!(g.rate_hz >= 0.1f) || g.rate_hz > 200.0f) {
+        LOG_WARN("tracker", "invalid rate_hz %.3f", (double)g.rate_hz);
+        return -1;
+    }
+
+    /* mutex 须在订阅前初始化：回调一到就 lock（与 prediction R5
+     * 同口径，旧序靠静态零初始化侥幸）。 */
+    pthread_mutex_init(&g.mutex, NULL);
 
     /* ── Initialize Kalman tracker ── */
     ktracker_init(&g.kt, (double)(1.0 / g.rate_hz));
@@ -534,9 +556,6 @@ static int tracker_init(MessageBus* bus, Transport* transport,
     discovery_advertise(discovery, TRACKER_TOPIC_IN,  0x0B5A010Eu, CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, TRACKER_TOPIC_EGO, 0u, CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, TRACKER_TOPIC_OUT, 0xDA7A7A11u, CAP_PUBLISHER, g.rate_hz);
-
-    /* ── Mutex ── */
-    pthread_mutex_init(&g.mutex, NULL);
 
     /* 托管模式：初始化嵌入的 TaskBase 并挂上 vtable。s_plugin.taskbase 在
      * 静态初始化里已指向 &g.taskbase，故此处只需填好其内容。max_frequency_hz
