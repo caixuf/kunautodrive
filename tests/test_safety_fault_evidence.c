@@ -54,10 +54,11 @@ static void test_missed_heartbeat_degrades(void) {
           "transition timestamp must be the detection tick");
     CHECK(action.disable_lane_change && action.safety_margin >= 1.5,
           "L1 must expose a degraded safety envelope");
-    CHECK(degrade_recover_reason(DEGRADE_REASON_CONTROL_TO, 1652),
-          "owner recovery must clear its own reason");
-    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
-          "recovering the only active reason returns to L0");
+    /* 接口分权（R2）：心跳类禁止 recover_reason 一句话清掉。 */
+    CHECK(!degrade_recover_reason(DEGRADE_REASON_CONTROL_TO, 1652),
+          "heartbeat-class reason must refuse recover_reason (gate bypass)");
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "refused heartbeat recovery leaves L1 untouched");
 }
 
 /*
@@ -115,9 +116,11 @@ static void test_watchdog_capacity_and_reasons(void) {
          * 必须真实刷新每个节点。 */
         DegradeNodeHealth nodes[DEGRADE_MAX_NODES];
         const int n = degrade_supervisor_node_health(nodes, DEGRADE_MAX_NODES, 1652);
-        for (int i = 0; i < n; i++)
+        for (int i = 0; i < n; i++) {
+            if (strcmp(nodes[i].name, "sensor_model_node") == 0) continue;
             degrade_supervisor_record_heartbeat(nodes[i].name, 1652);
-        degrade_supervisor_record_heartbeat("sensor_model_node", 1000); /* 陈旧 */
+        }
+        /* sensor 心跳停在 1000（陈旧）；R2 心跳不回退，不许靠倒填时间造陈旧。 */
     }
     /* 时间轴必须单调：前序用例 tick 已到 1652，倒退 tick 会被时基守卫忽略。
      * sensor 心跳停在 1000，1652 时年龄 652 进入确认窗，1802 确认。 */
@@ -132,8 +135,17 @@ static void test_watchdog_capacity_and_reasons(void) {
     /* safety_control 掉线必须被判定为超时（它是最后一层保护）。 */
     CHECK(degrade_global_state()->degrade_level >= DEGRADE_L1,
           "safety_control silence must degrade — it is the last safety layer");
-    CHECK(degrade_recover_reason(DEGRADE_REASON_SENSOR_TO, 1802),
-          "sensor timeout reason must be recoverable by its owner path");
+    CHECK(!degrade_recover_reason(DEGRADE_REASON_SENSOR_TO, 1802),
+          "sensor timeout (heartbeat class) must refuse recover_reason");
+    /* 合法恢复：全员新鲜 + 停稳门禁清心跳类。 */
+    {
+        DegradeNodeHealth nodes[DEGRADE_MAX_NODES];
+        const int n = degrade_supervisor_node_health(nodes, DEGRADE_MAX_NODES, 1900);
+        for (int i = 0; i < n; i++)
+            degrade_supervisor_record_heartbeat(nodes[i].name, 1900);
+    }
+    CHECK(degrade_recover_stalled(1900),
+          "stalled gate with fresh heartbeats clears heartbeat-class L1");
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
           "capacity test must leave L0 behind");
 }
@@ -228,17 +240,17 @@ static void test_dead_node_still_times_out_after_recovery(void) {
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
           "dead control node must degrade to L1");
 
-    /* 恢复该 reason 后心跳表必须原样保留：control 仍死，下一次 tick
-     * 立即重新降级。旧 degrade_clear 清零心跳表后这里永远 L0。 */
-    CHECK(degrade_recover_reason(DEGRADE_REASON_CONTROL_TO, 10760),
-          "recover control timeout reason");
-    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
-          "recovery returns to L0 momentarily");
+    /* 心跳类不许 recover_reason 清，死节点更不许被停稳门禁清：
+     * 心跳表原样保留，control 仍死就一直降级。旧 degrade_clear
+     * 清零心跳表后这里永远 L0。 */
+    CHECK(!degrade_recover_reason(DEGRADE_REASON_CONTROL_TO, 10760),
+          "heartbeat-class recover_reason refused");
     refresh_all_heartbeats(10800, "control_node");
+    CHECK(!degrade_recover_stalled(10800),
+          "stalled gate refuses while control heartbeat is stale");
     degrade_supervisor_tick(10800);
     CHECK(degrade_global_state()->degrade_level >= DEGRADE_L1,
-          "dead node must time out again after recovery — heartbeat table "
-          "must not be cleared by recovery");
+          "dead node stays degraded — heartbeat table not cleared");
 
     /* 正常恢复路径：control 复活，全员健康持续 >3s 后自动恢复。 */
     refresh_all_heartbeats(10900, NULL);
@@ -321,25 +333,162 @@ static void test_l3_recovery_gate(void) {
 }
 
 static void test_healthy_since_not_residual(void) {
-    /* 旧 bug：healthy_since 是 tick 内 static，手动恢复后残留，
-     * 下一次降级因"已健康 >3s"被立即清掉。 */
+    /* 旧 bug：healthy_since 是 tick 内 static，恢复后残留，下一次降级
+     * 因"已健康 >3s"被立即清掉。 */
     refresh_all_heartbeats(34000, NULL);
     degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 34000);
     degrade_supervisor_tick(34000);
-    CHECK(degrade_recover_reason(DEGRADE_REASON_CONTROL_TO, 34100),
-          "recover first L1");
-    degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 34200);
-    refresh_all_heartbeats(34200, NULL);
-    degrade_supervisor_tick(34200);
-    refresh_all_heartbeats(36000, NULL);
-    degrade_supervisor_tick(36000);
-    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
-          "second degrade must not be instantly cleared by residual "
-          "healthy_since");
     refresh_all_heartbeats(37300, NULL);
     degrade_supervisor_tick(37300);
     CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "first degrade auto-recovers after 3s healthy window");
+    /* 立刻再降级：必须重新攒满 3s 健康窗，不许吃残留。 */
+    degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 37400);
+    refresh_all_heartbeats(37400, NULL);
+    degrade_supervisor_tick(37400);
+    refresh_all_heartbeats(39200, NULL);
+    degrade_supervisor_tick(39200);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "second degrade must not be instantly cleared by residual "
+          "healthy_since");
+    refresh_all_heartbeats(40500, NULL);
+    degrade_supervisor_tick(40500);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
           "second degrade auto-recovers after a fresh 3s healthy window");
+}
+
+/* ── R2 回归：时基守卫双向 / latch 复位 / 通用 reason / 快照 ──────
+ * 两席 8.4/8.4 硬伤：H1 HEARTBEAT L3 latch 一生一次；H2 时基守卫
+ * 只有 tick 有，recover_stalled(0) 探针可绕新鲜度门禁。时间轴接
+ * healthy_since 用例之后单调递增（>40500）。 */
+static void test_timebase_guard_bidirectional(void) {
+    refresh_all_heartbeats(41000, NULL);
+    degrade_set_level_at(DEGRADE_L3, DEGRADE_REASON_HEARTBEAT, 41000);
+    degrade_supervisor_tick(41000);
+    const int64_t rejects_before = degrade_timebase_reject_count();
+
+    /* 可靠性席探针原样：过去 now 停稳恢复必须被拒，等级不动。 */
+    CHECK(!degrade_recover_stalled(0),
+          "recover_stalled(0) past-now probe must be rejected");
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L3,
+          "past-now probe leaves L3 untouched");
+    /* 未来 now 超容忍窗同样拒绝。 */
+    CHECK(!degrade_recover_stalled(46000),
+          "recover_stalled future-now beyond skew window must be rejected");
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L3,
+          "future-now probe leaves L3 untouched");
+    CHECK(degrade_timebase_reject_count() >= rejects_before + 2,
+          "timebase rejections are counted (observable)");
+    /* 非心跳类 recover_reason 同样过守卫。 */
+    degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_COLLISION, 41000);
+    CHECK(!degrade_recover_reason(DEGRADE_REASON_COLLISION, 0),
+          "recover_reason past-now must be rejected");
+    CHECK(degrade_recover_reason(DEGRADE_REASON_COLLISION, 41000),
+          "recover_reason with sane now still works");
+
+    /* 合法停稳恢复仍通。 */
+    refresh_all_heartbeats(41100, NULL);
+    CHECK(degrade_recover_stalled(41100),
+          "sane stalled recovery clears heartbeat L3");
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "timebase guard test leaves L0");
+
+    /* 容忍窗内未来心跳：年龄为负按不新鲜，停稳门禁拒绝。 */
+    degrade_supervisor_record_heartbeat("control_node", 41800);
+    {
+        DegradeNodeHealth nodes[DEGRADE_MAX_NODES];
+        const int n = degrade_supervisor_node_health(nodes, DEGRADE_MAX_NODES, 41100);
+        int64_t control_age = 0;
+        for (int i = 0; i < n; i++)
+            if (strcmp(nodes[i].name, "control_node") == 0)
+                control_age = nodes[i].age_ms;
+        CHECK(control_age == -700,
+              "future heartbeat age is reported negative, not clamped to 0");
+    }
+    degrade_set_level_at(DEGRADE_L3, DEGRADE_REASON_HEARTBEAT, 41100);
+    refresh_all_heartbeats(41100, "control_node");
+    CHECK(!degrade_recover_stalled(41100),
+          "negative-age (future) heartbeat counts as not fresh");
+    /* 离谱未来心跳（误接 epoch 量级）钳制到参考+容忍窗并计数。 */
+    {
+        const int64_t before = degrade_timebase_reject_count();
+        degrade_supervisor_record_heartbeat("control_node", 1799999999999LL);
+        CHECK(degrade_timebase_reject_count() == before + 1,
+              "absurd future heartbeat is clamped and counted");
+        DegradeNodeHealth nodes[DEGRADE_MAX_NODES];
+        const int n = degrade_supervisor_node_health(nodes, DEGRADE_MAX_NODES, 41100);
+        int64_t control_age = 0;
+        for (int i = 0; i < n; i++)
+            if (strcmp(nodes[i].name, "control_node") == 0)
+                control_age = nodes[i].age_ms;
+        CHECK(control_age == -DEGRADE_TIMEBASE_SKEW_MS,
+              "absurd heartbeat stored at ref+skew window, not raw value");
+    }
+    refresh_all_heartbeats(42100, NULL);
+    CHECK(degrade_recover_stalled(42100),
+          "after clamp window passes and heartbeats refresh, recovery works");
+}
+
+static void test_generic_node_reason(void) {
+    /* safety_control 掉线报 node_timeout，不再错报 control_timeout。 */
+    refresh_all_heartbeats(43000, "safety_control_node");
+    degrade_supervisor_tick(43000);
+    refresh_all_heartbeats(43200, "safety_control_node");
+    degrade_supervisor_tick(43200);
+    CHECK(degrade_global_state()->degrade_level >= DEGRADE_L1,
+          "safety_control silence degrades");
+    CHECK(degrade_global_state()->degrade_reason == DEGRADE_REASON_NODE_TO,
+          "generic node timeout uses NODE_TO, not control_timeout");
+    CHECK(strcmp(degrade_reason_name(DEGRADE_REASON_NODE_TO),
+                 "node_timeout") == 0,
+          "node_timeout has a stable published name");
+    refresh_all_heartbeats(43300, NULL);
+    degrade_supervisor_tick(43300);
+    refresh_all_heartbeats(46400, NULL);
+    degrade_supervisor_tick(46400);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "generic node timeout auto-recovers on heartbeat health");
+}
+
+static void test_raw_cmd_watchdog_latch_reset(void) {
+    /* H1 回归：超时→L3→数据流恢复→再超时→再 L3（旧 latch 一生一次）。 */
+    SafetyRawCmdWatchdog wd;
+    safety_raw_cmd_watchdog_init(&wd, 1000000);
+    CHECK(!safety_raw_cmd_watchdog_check(&wd, 3000000, true, 2000000),
+          "watchdog must not fire at exactly timeout");
+    CHECK(safety_raw_cmd_watchdog_check(&wd, 3000001, true, 2000000),
+          "first moving timeout fires L3");
+    CHECK(!safety_raw_cmd_watchdog_check(&wd, 4000000, true, 2000000),
+          "same episode does not re-fire");
+    /* 数据流恢复复位。 */
+    safety_raw_cmd_watchdog_on_message(&wd, 4500000);
+    CHECK(!safety_raw_cmd_watchdog_check(&wd, 6500000, true, 2000000),
+          "resumed flow resets the timeout clock");
+    CHECK(safety_raw_cmd_watchdog_check(&wd, 6500001, true, 2000000),
+          "second timeout after resume fires L3 again (latch reset)");
+    /* 停稳恢复复位：恢复后再带速无 cmd 重新触发。 */
+    safety_raw_cmd_watchdog_on_recovered(&wd);
+    CHECK(safety_raw_cmd_watchdog_check(&wd, 6500002, true, 2000000),
+          "after stall recovery, still-moving timeout re-fires");
+    safety_raw_cmd_watchdog_on_recovered(&wd);
+    CHECK(!safety_raw_cmd_watchdog_check(&wd, 9000000, false, 2000000),
+          "stopped vehicle never fires raw-command timeout");
+}
+
+static void test_projection_snapshot(void) {
+    degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_COLLISION, 47000);
+    DegradeState snap;
+    degrade_snapshot(&snap);
+    CHECK(snap.degrade_level == DEGRADE_L2 &&
+          snap.degrade_reason == DEGRADE_REASON_COLLISION &&
+          (snap.projection_seq & 1) == 0,
+          "snapshot returns a consistent even-seq projection");
+    CHECK(degrade_recover_reason(DEGRADE_REASON_COLLISION, 47000),
+          "collision owner recovery");
+    degrade_snapshot(&snap);
+    CHECK(snap.degrade_level == DEGRADE_L0 &&
+          snap.degrade_reason == DEGRADE_REASON_NONE,
+          "snapshot reflects recovery consistently");
 }
 
 static void test_health_get_and_empty_all_ok(void) {
@@ -379,13 +528,20 @@ int main(int argc, char** argv) {
     char* evidence_json = test_raw_command_timeout_evidence();
     /* raw-command 用例留下的 L3/HEARTBEAT 由触发方显式恢复，
      * 后续恢复门禁用例从 L0 起步。 */
-    CHECK(degrade_recover_reason(DEGRADE_REASON_HEARTBEAT, 3500),
-          "raw-command L3 explicit recovery");
+    refresh_all_heartbeats(3500, NULL);
+    CHECK(!degrade_recover_reason(DEGRADE_REASON_HEARTBEAT, 3500),
+          "heartbeat L3 must refuse recover_reason");
+    CHECK(degrade_recover_stalled(3500),
+          "raw-command L3 stall-gate recovery with fresh heartbeats");
     test_dead_node_still_times_out_after_recovery();
     test_collision_not_cleared_by_heartbeat_health();
     test_localization_recovery_gate();
     test_l3_recovery_gate();
     test_healthy_since_not_residual();
+    test_timebase_guard_bidirectional();
+    test_generic_node_reason();
+    test_raw_cmd_watchdog_latch_reset();
+    test_projection_snapshot();
 
     if (evidence_json) {
         printf("SAFETY_EVIDENCE=%s\n", evidence_json);

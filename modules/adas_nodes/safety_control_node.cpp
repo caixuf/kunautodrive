@@ -521,7 +521,12 @@ protected:
                                     params_.fault_inject_after_us);
         safety_fault_injection_start(&fault_injection, last_msg_us);
         uint64_t injected_at_us = 0;
-        bool timeout_action_sent = false;
+        /* R2 H1：watchdog latch 状态机（可测）。旧 bool 只置不清，
+         * 停稳恢复/数据流恢复后第二次超时永不重发 L3，一生一次。
+         * 时基 monotonic 墙钟：仿真暂停不许冻结超时判定。 */
+        SafetyRawCmdWatchdog raw_cmd_watchdog;
+        safety_raw_cmd_watchdog_init(&raw_cmd_watchdog,
+                                     clock_now_monotonic_wall_us());
 
         /* 常驻订阅桥：替代 when_any_bus_for——该适配器（WhenAnyBusAwaitableT
          * 反复订阅/退订）多次循环后消息与超时 fire 双失效，safety 曾 3 次
@@ -567,11 +572,16 @@ protected:
                     }
                 } else {
                     last_msg_us = now_us;
+                    /* 数据流恢复 → latch 复位，下一次超时重新触发。 */
+                    safety_raw_cmd_watchdog_on_message(
+                        &raw_cmd_watchdog, clock_now_monotonic_wall_us());
                     health_heartbeat("safety_control");
 
                     bool has_fresh_model = (arbiter.last_model_cmd_us > 0 &&
                                             (now_us - arbiter.last_model_cmd_us) < 250000ULL);
-                    bool is_degraded = (degrade_global_state()->degrade_level > DEGRADE_L0);
+                    DegradeState degrade_snap;
+                    degrade_snapshot(&degrade_snap);
+                    bool is_degraded = (degrade_snap.degrade_level > DEGRADE_L0);
                     bool arbiter_intervened = false;
                     ControlCmd base_cmd = is_rule ? arbiter.last_rule_cmd : arbiter.last_model_cmd;
                     ControlCmd cmd = is_rule
@@ -626,9 +636,20 @@ protected:
             has_state = g.has_state;
             pthread_mutex_unlock(&g.state_mutex);
             bool moving = has_state && cur_speed > 0.5;
-            if (safety_raw_command_timeout_expired(now_us, last_msg_us, moving,
-                                                   2000000ULL) &&
-                !timeout_action_sent) {
+            /* 降级已被停稳门禁恢复 → latch 复位：再次带速无 cmd 必须
+             * 重新触发 L3，不能因为"发过一次"就永久沉默。 */
+            {
+                DegradeState snap;
+                degrade_snapshot(&snap);
+                if (raw_cmd_watchdog.timeout_action_sent &&
+                    snap.degrade_level < DEGRADE_L3) {
+                    safety_raw_cmd_watchdog_on_recovered(&raw_cmd_watchdog);
+                }
+            }
+            const uint64_t wall_now_us = clock_now_monotonic_wall_us();
+            if (safety_raw_cmd_watchdog_check(
+                    &raw_cmd_watchdog, wall_now_us, moving,
+                    (uint64_t)DEGRADE_RAW_CMD_TIMEOUT_MS * 1000ULL)) {
                 /* 行驶中数据超时 > 2s → L3，并由安全闸门主动下发制动，
                  * 不能只等待一个可能永远不会再来的 raw_cmd。 */
                 degrade_set_level_at(DEGRADE_L3, DEGRADE_REASON_HEARTBEAT,
@@ -642,10 +663,9 @@ protected:
                 publish_fault_evidence(fault_injection.activated,
                                        injected_at_us, now_us,
                                        now_us - last_msg_us);
-                timeout_action_sent = true;
                 LOG_ERROR("safety_control",
-                          "raw_cmd timeout %.0fms while moving: L3 emergency stop published",
-                          (double)(now_us - last_msg_us) / 1000.0);
+                          "raw_cmd timeout %.0fms (wall) while moving: L3 emergency stop published",
+                          (double)(wall_now_us - raw_cmd_watchdog.last_message_us) / 1000.0);
             }
             co_await sleep_us(5000);  /* 5ms 轮询节拍（消息驱动 → 固定周期） */
         }

@@ -58,6 +58,7 @@ static DegradeState g_degrade = {
     .l1_disable_lane_change = 0,
     .l1_speed_limit         = 0.0,
     .l1_safety_margin       = 1.0,
+    .projection_seq         = 0,
 };
 
 /* ══════════════════════════════════════════════════════════ */
@@ -88,10 +89,66 @@ static int64_t g_reason_since_ms[DEGRADE_REASON_MAX + 1];
 static int64_t g_healthy_since_ms;
 static bool    g_healthy_tracking;
 
-/* tick 时基守卫：见过最大的 now_ms。倒退的 tick 直接忽略，防时基误接
- * （仿真重置/时钟源混用）把全员年龄 clamp 成 0 判健康。 */
-static int64_t g_last_tick_ms;
-static bool    g_tick_seen;
+/* 共享时基守卫（R2）：tick / 恢复 / 心跳 / set_level_at 共用同一参考
+ * ——见过的最大可信 now_ms。旧版只有 tick 有守卫，恢复 API 裸奔：
+ * degrade_recover_stalled(0) 能绕过新鲜度门禁清掉心跳类 L3（可靠性席
+ * 探针实锤），未来心跳能把年龄 clamp 成 0 长期装新鲜。
+ * 规则（容忍窗 DEGRADE_TIMEBASE_SKEW_MS）：
+ *   - 恢复类 now 过去/未来超窗 → 拒绝 + 计数 + 限频日志；
+ *   - tick 过去 → 忽略；tick 未来跳变是真实流逝/暂停恢复 → 接受推进，
+ *     但与真实 monotonic 墙钟相差离谱（误接 realtime epoch 等）→ 拒绝；
+ *   - 心跳未来超窗 → 钳制到参考+容忍窗 + 计数；心跳不回退已存值；
+ *   - set_level_at 是升级方向（fail-safe），永不因时基拒绝，只钳制
+ *     证据时间戳且不让离谱未来值污染守卫参考。 */
+static int64_t g_timebase_ref_ms;
+static bool    g_timebase_seen;
+static int64_t g_timebase_rejects;
+
+static void timebase_reject(const char* what, int64_t now_ms) {
+    g_timebase_rejects++;
+    if (g_timebase_rejects <= 5 || (g_timebase_rejects % 100) == 0) {
+        LOG_ERROR("degrade", "timebase guard rejected %s now_ms=%lld "
+                  "(ref=%lld skew_tol=%dms rejects=%lld) — clock source "
+                  "miswired? refusing to judge freshness on a broken clock",
+                  what, (long long)now_ms, (long long)g_timebase_ref_ms,
+                  DEGRADE_TIMEBASE_SKEW_MS, (long long)g_timebase_rejects);
+    }
+}
+
+/* now 与真实 monotonic 墙钟相差离谱 = 时基误接（如误传 realtime epoch
+ * 毫秒、仿真时钟放大值）。合成时间（测试/回放的小时间轴）远小于真实
+ * 墙钟，不触发；真实调用方 now≈墙钟，不触发。 */
+static bool timebase_absurd_future(int64_t now_ms) {
+    int64_t real_ms = (int64_t)(clock_now_monotonic_wall_us() / 1000);
+    return now_ms > real_ms + DEGRADE_TIMEBASE_SKEW_MS &&
+           (!g_timebase_seen ||
+            now_ms > g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS);
+}
+
+static void timebase_observe(int64_t now_ms) {
+    if (!g_timebase_seen || now_ms > g_timebase_ref_ms) {
+        g_timebase_ref_ms = now_ms;
+        g_timebase_seen = true;
+    }
+}
+
+/* 恢复类 API 的守卫：通过返回有效 now（不小于参考，防过去 now 把年龄
+ * 算小掩盖死节点），拒绝返回 -1。 */
+static int64_t timebase_guard_recovery(const char* what, int64_t now_ms) {
+    if (timebase_absurd_future(now_ms)) {
+        timebase_reject(what, now_ms);
+        return -1;
+    }
+    if (g_timebase_seen) {
+        if (now_ms < g_timebase_ref_ms - DEGRADE_TIMEBASE_SKEW_MS ||
+            now_ms > g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS) {
+            timebase_reject(what, now_ms);
+            return -1;
+        }
+    }
+    timebase_observe(now_ms);
+    return now_ms > g_timebase_ref_ms ? now_ms : g_timebase_ref_ms;
+}
 
 /* ══════════════════════════════════════════════════════════ */
 /*  全局状态 API                                                  */
@@ -108,6 +165,7 @@ bool degrade_reason_is_heartbeat_class(int reason) {
         case DEGRADE_REASON_FUSION_TO:
         case DEGRADE_REASON_SENSOR_TO:
         case DEGRADE_REASON_HEARTBEAT:
+        case DEGRADE_REASON_NODE_TO:
             return true;
         default:
             return false;
@@ -140,6 +198,10 @@ static void recompute_projection(void) {
         }
     }
 
+    /* 投影序号奇偶门：读者（degrade_snapshot）据此重试，避免读到跨代
+     * 撕裂的 level/reason/参数组合。记账表并发写本身（D3）第二刀。 */
+    int64_t seq = (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.projection_seq);
+    FLOW_ATOMIC_STORE(&g_degrade.projection_seq, seq + 1);  /* 奇=写入中 */
     FLOW_ATOMIC_STORE(&g_degrade.degrade_level, best_level);
     FLOW_ATOMIC_STORE(&g_degrade.degrade_reason, best_reason);
     FLOW_ATOMIC_STORE(&g_degrade.degrade_timestamp_ms,
@@ -153,11 +215,48 @@ static void recompute_projection(void) {
                       best_level >= DEGRADE_L3 ? 3.0 :
                       best_level >= DEGRADE_L2 ? 2.0 :
                       best_level >= DEGRADE_L1 ? 1.5 : 1.0);
+    FLOW_ATOMIC_STORE(&g_degrade.projection_seq, seq + 2);  /* 偶=稳定 */
+}
+
+void degrade_snapshot(DegradeState* out) {
+    if (!out) return;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        int64_t before = (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.projection_seq);
+        if (before & 1) continue;  /* 写入中，重试 */
+        out->degrade_level = (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_level);
+        out->degrade_reason = (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_reason);
+        out->degrade_timestamp_ms =
+            (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.degrade_timestamp_ms);
+        out->l1_disable_lane_change =
+            (int32_t)FLOW_ATOMIC_LOAD(&g_degrade.l1_disable_lane_change);
+        out->l1_speed_limit = (double)FLOW_ATOMIC_LOAD(&g_degrade.l1_speed_limit);
+        out->l1_safety_margin =
+            (double)FLOW_ATOMIC_LOAD(&g_degrade.l1_safety_margin);
+        int64_t after = (int64_t)FLOW_ATOMIC_LOAD(&g_degrade.projection_seq);
+        out->projection_seq = after;
+        if (before == after) return;  /* 同一代，自洽 */
+    }
+    /* 重试耗尽（写者异常活跃）：返回最后一次读数，level 方向取大者
+     * 由调用方按 fail-safe 处理；不无限自旋堵住控制环。 */
+}
+
+int64_t degrade_timebase_reject_count(void) {
+    return g_timebase_rejects;
 }
 
 void degrade_set_level_at(int level, int reason, int64_t now_ms) {
     if (level <= DEGRADE_L0 || level > DEGRADE_L3) return;
     if (reason <= DEGRADE_REASON_NONE || reason > DEGRADE_REASON_MAX) return;
+
+    /* 升级是 fail-safe 方向，永不因时基拒绝；但离谱未来值不许污染
+     * 守卫参考/证据时间戳，钳制到参考（无参考则钳制到真实墙钟）。 */
+    if (timebase_absurd_future(now_ms)) {
+        timebase_reject("set_level_at(clamped)", now_ms);
+        now_ms = g_timebase_seen
+            ? g_timebase_ref_ms
+            : (int64_t)(clock_now_monotonic_wall_us() / 1000);
+    }
+    timebase_observe(now_ms);
 
     /* 同一来源只升不降；重复同级触发不刷新触发时刻（证据时间不漂移）。 */
     if (level <= g_reason_level[reason]) return;
@@ -173,9 +272,12 @@ void degrade_set_level(int level, int reason) {
 }
 
 bool degrade_recover_reason(int reason, int64_t now_ms) {
-    (void)now_ms;
     if (reason <= DEGRADE_REASON_NONE || reason > DEGRADE_REASON_MAX)
         return false;
+    /* 接口分权：心跳类恢复必须由心跳健康窗口/停稳新鲜度门禁证明，
+     * 不许触发方一句话清掉（谁都能清心跳类 = 新鲜度门禁形同虚设）。 */
+    if (degrade_reason_is_heartbeat_class(reason)) return false;
+    if (timebase_guard_recovery("recover_reason", now_ms) < 0) return false;
     if (g_reason_level[reason] <= DEGRADE_L0) return false;
     g_reason_level[reason] = DEGRADE_L0;
     g_reason_since_ms[reason] = 0;
@@ -188,16 +290,23 @@ bool degrade_recover_reason(int reason, int64_t now_ms) {
  * 不存在（条目在首个心跳时创建），seen=false 只可能是内部不一致，
  * 按不新鲜处理。 */
 static bool all_heartbeats_fresh(int64_t now_ms) {
+    /* 空表按不新鲜：没人上报不等于全员健康（与 health 空表假绿同族）。 */
+    if (g_supervisor.node_count <= 0) return false;
     for (int i = 0; i < g_supervisor.node_count; i++) {
         const DegradeNodeEntry* e = &g_supervisor.nodes[i];
         if (!e->seen) return false;
-        if (now_ms - e->last_heartbeat_ms > DEGRADE_HB_TIMEOUT_MS)
-            return false;
+        int64_t age = now_ms - e->last_heartbeat_ms;
+        /* 年龄为负（未来心跳）按不新鲜，不许 clamp 成 0 装健康。 */
+        if (age < 0 || age > DEGRADE_HB_TIMEOUT_MS) return false;
     }
     return true;
 }
 
 bool degrade_recover_stalled(int64_t now_ms) {
+    /* 时基守卫先行：过去 now（如探针 recover_stalled(0)）会把死节点
+     * 年龄算成负数绕过新鲜度门禁，未来 now 同理拒绝。 */
+    now_ms = timebase_guard_recovery("recover_stalled", now_ms);
+    if (now_ms < 0) return false;
     bool any_active = false;
     for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
         if (g_reason_level[r] <= DEGRADE_L0) continue;
@@ -229,11 +338,13 @@ bool degrade_recover_stalled(int64_t now_ms) {
 /* ══════════════════════════════════════════════════════════ */
 
 DegradeAction degrade_layer_action(void) {
-    int level  = (int)FLOW_ATOMIC_LOAD(&g_degrade.degrade_level);
-    int reason = (int)FLOW_ATOMIC_LOAD(&g_degrade.degrade_reason);
-    double speed_limit = (double)FLOW_ATOMIC_LOAD(&g_degrade.l1_speed_limit);
-    double safety_margin = (double)FLOW_ATOMIC_LOAD(&g_degrade.l1_safety_margin);
-    int disable_lc = (int)FLOW_ATOMIC_LOAD(&g_degrade.l1_disable_lane_change);
+    DegradeState snap;
+    degrade_snapshot(&snap);  /* 一组自洽投影，不读跨代撕裂组合 */
+    int level  = (int)snap.degrade_level;
+    int reason = (int)snap.degrade_reason;
+    double speed_limit = snap.l1_speed_limit;
+    double safety_margin = snap.l1_safety_margin;
+    int disable_lc = (int)snap.l1_disable_lane_change;
 
     DegradeAction act;
     memset(&act, 0, sizeof(act));
@@ -310,29 +421,58 @@ void degrade_supervisor_record_heartbeat(const char* node_name, int64_t now_ms) 
                  "%s", node_name);
     }
 
-    g_supervisor.nodes[idx].last_heartbeat_ms = now_ms;
+    /* 未来心跳分三档：
+     *   - 与真实墙钟相差离谱（误接 epoch 等）：钳制到参考+容忍窗，
+     *     不许原样存入让年龄长期为负装新鲜，也不许毒化守卫参考；
+     *   - 超参考+容忍窗但在真实墙钟内：真实时间流逝（tick 暂停/
+     *     稀疏采样），推进守卫参考——钳制它会把活节点误判失联；
+     *   - 容忍窗内未来：原样存入但不推进参考，年龄为负按不新鲜，
+     *     参考追上后自然转正。 */
+    if (timebase_absurd_future(now_ms)) {
+        timebase_reject("heartbeat(clamped)", now_ms);
+        now_ms = g_timebase_seen
+            ? g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS
+            : (int64_t)(clock_now_monotonic_wall_us() / 1000);
+    } else if (!g_timebase_seen ||
+               now_ms > g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS) {
+        timebase_observe(now_ms);
+    }
+    /* 心跳不回退：乱序/误接时钟的旧心跳不许覆盖已存的新心跳。 */
+    if (!g_supervisor.nodes[idx].seen ||
+        now_ms > g_supervisor.nodes[idx].last_heartbeat_ms) {
+        g_supervisor.nodes[idx].last_heartbeat_ms = now_ms;
+    }
     g_supervisor.nodes[idx].seen = true;
 }
 
 static int reason_for_node(const char* name) {
-    if (!name) return DEGRADE_REASON_CONTROL_TO;
+    if (!name) return DEGRADE_REASON_NODE_TO;
     /* 感知链路的超时归到 SENSOR_TO，规划/控制归各自原因码，其余归 CONTROL_TO。
      * 为什么要把感知链路单列：sensor_model / perception / object_tracker 掉线时
      * 报 "control_timeout" 会把人指向错误的层（control 明明在跑）。 */
     if (strcmp(name, "planning_node") == 0) return DEGRADE_REASON_PLANNING_TO;
+    if (strcmp(name, "control_node") == 0)  return DEGRADE_REASON_CONTROL_TO;
     if (strcmp(name, "fusion_node") == 0)   return DEGRADE_REASON_FUSION_TO;
     if (strcmp(name, "sensor_model_node") == 0 ||
         strcmp(name, "perception_node") == 0 ||
         strcmp(name, "object_tracker_node") == 0) return DEGRADE_REASON_SENSOR_TO;
-    return DEGRADE_REASON_CONTROL_TO;
+    /* safety_control/behavior_planner/其余节点：独立通用原因码，
+     * 不再错报 control_timeout 把人指向错误的层。 */
+    return DEGRADE_REASON_NODE_TO;
 }
 
 void degrade_supervisor_tick(int64_t now_ms) {
-    /* 时基守卫：now 倒退说明调用方接错了时钟源（仿真重置/混用），
-     * 忽略这一 tick，绝不把全员年龄 clamp 成 0 判健康。 */
-    if (g_tick_seen && now_ms < g_last_tick_ms) return;
-    g_tick_seen = true;
-    g_last_tick_ms = now_ms;
+    /* 共享时基守卫：now 倒退说明调用方接错了时钟源（仿真重置/混用），
+     * 忽略这一 tick，绝不把全员年龄 clamp 成 0 判健康；与真实墙钟
+     * 相差离谱的未来 now 同样拒绝，防一 tick 毒化守卫参考后全员
+     * 真实 tick 都被当倒退忽略。未来跳变在真实墙钟内是暂停后恢复，
+     * 接受并推进参考（拒绝会把守卫永久 wedge 住）。 */
+    if (timebase_absurd_future(now_ms)) {
+        timebase_reject("tick", now_ms);
+        return;
+    }
+    if (g_timebase_seen && now_ms < g_timebase_ref_ms) return;
+    timebase_observe(now_ms);
 
     /* 统计各节点超时状态 */
     int timeout_count = 0;
@@ -342,9 +482,10 @@ void degrade_supervisor_tick(int64_t now_ms) {
         if (!e->seen) continue;
 
         int64_t age = now_ms - e->last_heartbeat_ms;
-        if (age < 0) age = 0;
 
-        if (age > DEGRADE_HB_TIMEOUT_MS) {
+        /* 年龄为负（未来心跳）按不新鲜：进入超时确认窗，不 clamp 装健康。
+         * 合法毫秒级采样偏差会在确认窗（150ms）内被下一 tick 纠正。 */
+        if (age < 0 || age > DEGRADE_HB_TIMEOUT_MS) {
             if (e->timeout_since_ms == 0)
                 e->timeout_since_ms = now_ms;
         } else {
@@ -404,7 +545,7 @@ void degrade_supervisor_tick(int64_t now_ms) {
         }
         degrade_set_level_at(DEGRADE_L3, reason, now_ms);
     } else if (lost_count >= 1) {
-        int reason = DEGRADE_REASON_CONTROL_TO;
+        int reason = DEGRADE_REASON_NODE_TO;
         for (int i = 0; i < g_supervisor.node_count; i++) {
             const DegradeNodeEntry* e = &g_supervisor.nodes[i];
             if (e->seen && now_ms - e->last_heartbeat_ms > DEGRADE_HB_LOST_MS) {
@@ -415,7 +556,7 @@ void degrade_supervisor_tick(int64_t now_ms) {
         degrade_set_level_at(DEGRADE_L2, reason, now_ms);
     } else if (timeout_count >= 2) {
         /* 多节点超时确认 → L2，原因取第一个确认超时节点。 */
-        int reason = DEGRADE_REASON_CONTROL_TO;
+        int reason = DEGRADE_REASON_NODE_TO;
         for (int i = 0; i < g_supervisor.node_count; i++) {
             const DegradeNodeEntry* e = &g_supervisor.nodes[i];
             if (e->timeout_since_ms != 0 &&
@@ -426,7 +567,7 @@ void degrade_supervisor_tick(int64_t now_ms) {
         }
         degrade_set_level_at(DEGRADE_L2, reason, now_ms);
     } else if (timeout_count >= 1) {
-        int reason = DEGRADE_REASON_CONTROL_TO;
+        int reason = DEGRADE_REASON_NODE_TO;
         for (int i = 0; i < g_supervisor.node_count; i++) {
             const DegradeNodeEntry* e = &g_supervisor.nodes[i];
             if (e->timeout_since_ms != 0 &&
@@ -471,6 +612,7 @@ const char* degrade_reason_name(int reason) {
         case DEGRADE_REASON_LOCALIZATION: return "localization_lost";
         case DEGRADE_REASON_MANUAL:       return "manual";
         case DEGRADE_REASON_HEARTBEAT:    return "heartbeat_lost";
+        case DEGRADE_REASON_NODE_TO:      return "node_timeout";
         case DEGRADE_REASON_NONE:         return "none";
         default:                          return "unknown";
     }
@@ -494,8 +636,8 @@ int degrade_supervisor_node_health(DegradeNodeHealth* out, int max, int64_t now_
         if (!e->seen) {
             h->age_ms = -1;
         } else {
-            int64_t age = now_ms - e->last_heartbeat_ms;
-            h->age_ms = age < 0 ? 0 : age;
+            /* 负年龄如实上报（未来心跳），不 clamp 成 0 掩盖时基问题。 */
+            h->age_ms = now_ms - e->last_heartbeat_ms;
         }
         /* 与 degrade_supervisor_tick 的确认条件保持一致（同一组阈值宏）。 */
         h->timed_out = (e->timeout_since_ms != 0 &&

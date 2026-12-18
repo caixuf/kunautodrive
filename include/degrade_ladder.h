@@ -24,8 +24,14 @@
  *     "节点是否活着"正交，两者不互相替代。
  *   - 时基：所有 now_ms 必须是 monotonic 墙钟毫秒
  *     （clock_now_monotonic_wall_us()/1000），不得传仿真时钟——仿真暂停
- *     时判死必须继续走，FAST_TIME 下阈值语义不得被压缩。tick 收到倒退
- *     的 now_ms 直接忽略（防时基误接把全员判健康）。
+ *     时判死必须继续走，FAST_TIME 下阈值语义不得被压缩。tick / 恢复 /
+ *     心跳 / set_level_at 共用同一时基守卫（见 DEGRADE_TIMEBASE_SKEW_MS）：
+ *     过去的 now（倒退超过容忍窗）拒绝恢复、忽略 tick，绝不把全员年龄
+ *     clamp 成 0 判健康；未来的 now 超前容忍窗拒绝恢复并计数打日志
+ *     （tick 的未来跳变是真实时间流逝/暂停后恢复，接受并推进守卫，
+ *     但与真实 monotonic 墙钟相差离谱的未来值判时基误接拒绝）；
+ *     与真实墙钟相差离谱的未来心跳钳制到守卫参考 + 容忍窗，容忍窗
+ *     内未来心跳年龄为负按不新鲜处理。
  *   - 恢复分权：降级按来源（reason）独立记账，谁触发谁的恢复条件满足
  *     才清。心跳类 reason（*_TO / HEARTBEAT）可由 supervisor 在全员
  *     心跳健康持续 DEGRADE_RECOVERY_HEALTHY_MS 后自动恢复（仅 L1/L2）；
@@ -37,6 +43,12 @@
  *     自动恢复，必须停稳门禁或触发方显式恢复。
  *   - 没有无条件 clear API：旧 degrade_clear() 会清零心跳表让死节点
  *     永不超时、且任意调用方能清掉任意来源的降级，已删除。
+ *   - 恢复分权是接口级强制、不是调用方自觉：心跳类 reason 禁止走
+ *     degrade_recover_reason()（直接拒绝），只能 supervisor 心跳健康
+ *     自动恢复（L1/L2）或停稳门禁（新鲜度校验）清；非心跳类只能触发方
+ *     degrade_recover_reason() 或停稳门禁（仅 collision）。信任边界：
+ *     本 API 是同进程接口、无调用方身份认证，进程内任意代码都能调用；
+ *     分权防的是"清错对象/绕过新鲜度门禁"，不防同进程恶意代码。
  *
  *   // 消费者端（control_node / planning_node）：
  *   DegradeAction action = degrade_layer_action("control_node");
@@ -75,8 +87,9 @@ extern "C" {
 #define DEGRADE_REASON_COLLISION    6   /**< 碰撞风险 */
 #define DEGRADE_REASON_LOCALIZATION 7   /**< 定位发散 */
 #define DEGRADE_REASON_MANUAL       8   /**< 手动触发 */
-#define DEGRADE_REASON_HEARTBEAT    9   /**< safety_control 数据超时 >1s 视为全线失联 */
-#define DEGRADE_REASON_MAX          9   /**< 原因码上界（内部记账数组尺寸） */
+#define DEGRADE_REASON_HEARTBEAT    9   /**< safety_control 数据超时（DEGRADE_HB_LOST_MS）视为全线失联 */
+#define DEGRADE_REASON_NODE_TO     10   /**< 通用节点心跳超时（无专属原因码的节点，不再错报 control） */
+#define DEGRADE_REASON_MAX         10   /**< 原因码上界（内部记账数组尺寸） */
 
 /* ══════════════════════════════════════════════════════════ */
 /*  判死/恢复阈值（单一权威，只许在这里改数字）                     */
@@ -87,6 +100,8 @@ extern "C" {
 #define DEGRADE_HB_LOST_MS           2000  /**< 心跳年龄超此值判失联 */
 #define DEGRADE_RECOVERY_HEALTHY_MS  3000  /**< 全员心跳健康持续此久才自动恢复心跳类 L1/L2 */
 #define DEGRADE_STALL_RECOVERY_MS    3000  /**< 车辆停稳持续此久才允许停稳恢复（MRM 完成） */
+#define DEGRADE_TIMEBASE_SKEW_MS     1000  /**< 时基守卫容忍窗：now 与守卫参考相差超此值判时基误接 */
+#define DEGRADE_RAW_CMD_TIMEOUT_MS   DEGRADE_HB_LOST_MS /**< safety raw_cmd 超时与失联阈值同源（2s） */
 
 /* ══════════════════════════════════════════════════════════ */
 /*  降级状态（全局共享）                                          */
@@ -100,6 +115,7 @@ typedef struct {
     volatile int32_t l1_disable_lane_change; /**< 禁变道 */
     volatile double  l1_speed_limit;         /**< 速度限制 (m/s), 0=不限 */
     volatile double  l1_safety_margin;       /**< 安全余量倍率 */
+    volatile int64_t projection_seq;         /**< 投影序号：奇数=写入中，偶数=稳定（防撕裂读） */
 } DegradeState;
 
 /* ══════════════════════════════════════════════════════════ */
@@ -123,6 +139,16 @@ typedef struct {
 DegradeState* degrade_global_state(void);
 
 /**
+ * 一致性快照：按 projection_seq 重试读出一组自洽的投影字段，避免读者
+ * 看到 level/reason/参数跨代撕裂。直读 degrade_global_state() 字段
+ * 仍可能撕裂（旧调用方逐步迁移）；记账表本身的并发写（D3）不在此列。
+ */
+void degrade_snapshot(DegradeState* out);
+
+/** 时基守卫拒绝/钳制累计次数（可观测性：时基误接必须出声且可数）。 */
+int64_t degrade_timebase_reject_count(void);
+
+/**
  * 按来源记账升级：同一 reason 只升不降，不同 reason 独立记账，当前
  * 等级 = 所有活跃 reason 的最高等级。低等级的新 reason 不会把已有
  * 高等级覆写掉，高等级 reason 被恢复后等级回落到次高活跃 reason。
@@ -142,6 +168,9 @@ bool degrade_reason_is_heartbeat_class(int reason);
 /**
  * 触发方显式恢复：只清掉指定 reason 的记账，其它来源的降级不受影响。
  * 调用方必须已确认该 reason 的触发条件消失（如 fusion 定位恢复可信）。
+ * 心跳类 reason（*_TO / HEARTBEAT / NODE_TO）禁止走此 API——心跳恢复
+ * 必须由 supervisor 健康窗口或停稳新鲜度门禁证明，直接拒绝返回 false。
+ * now_ms 过时基守卫：过去/未来超容忍窗拒绝（计数+日志）。
  * @return 该 reason 原本活跃且已被清掉返回 true，否则 false。
  */
 bool degrade_recover_reason(int reason, int64_t now_ms);
@@ -155,7 +184,8 @@ bool degrade_recover_reason(int reason, int64_t now_ms);
  *     DEGRADE_HB_TIMEOUT_MS），有死节点则拒绝——停稳不清死节点；
  *   - collision 在停稳后可清（MRM 已完成；风险若仍在，safety_control
  *     会重新升级）。
- * 全部通过才清掉所有活跃 reason。
+ * 全部通过才清掉所有活跃 reason。心跳表为空按不新鲜处理（没人上报
+ * 不等于全员健康）。now_ms 过时基守卫：过去/未来超容忍窗拒绝。
  * @return 已恢复到 L0 返回 true，被门禁拒绝返回 false。
  */
 bool degrade_recover_stalled(int64_t now_ms);
@@ -201,7 +231,11 @@ void degrade_supervisor_record_heartbeat(const char* node_name,
  * 自动恢复：全员心跳健康持续 DEGRADE_RECOVERY_HEALTHY_MS 后，只清
  * 心跳类 L1/L2 记账；非心跳类与 L3 不在此清（见文件头恢复分权）。
  *
- * @param now_ms monotonic 墙钟毫秒；倒退的 now_ms 被忽略
+ * @param now_ms monotonic 墙钟毫秒；倒退的 now_ms 被忽略，与真实墙钟
+ *        相差离谱的未来 now_ms 判时基误接拒绝（计数+日志）。
+ *        契约：monitor 每周期只 tick 一次（PEM 分支与主循环分支互斥，
+ *        不是双 tick）；多调用方同 now 重复 tick 无副作用放大，但判死
+ *        权威只有一个 supervisor，不要在别处再建第二套 tick 循环。
  */
 void degrade_supervisor_tick(int64_t now_ms);
 

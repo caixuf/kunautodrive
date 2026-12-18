@@ -159,7 +159,7 @@ struct ControlContext {
     /* 死锁恢复状态 */
     double stuck_timer{0};          /* 近乎静止的累计时间 (秒) */
     double speed_zero_timer{0};     /* 全域速度死锁: 无论 y 位置, 速度持续为0的累计时间 (秒) */
-    double mrm_stall_us{0};         /* MRM 停稳累计时长 (us)，停稳 3s 自动恢复降级 */
+    uint64_t mrm_stall_since_wall_us{0}; /* MRM 停稳起始 monotonic 墙钟 (us)，0=未停稳；墙钟实测不按步长假定累计 */
 
     uint32_t cycle{0};
 
@@ -865,61 +865,50 @@ protected:
              * 导致碰撞后 safety_control 设 L2 → 车卡在 0 永不解锁
              * （2026-08-03 事故链：冷启动碰撞 → L2 → 永久 MRM）。 */
             {
-                DegradeState* ds = degrade_global_state();
+                DegradeState ds_snap;
+                degrade_snapshot(&ds_snap);  /* 自洽投影，不读撕裂组合 */
+                const DegradeState* ds = &ds_snap;
                 bool stalled = (fabs(g.current_speed) < 0.5);
-                if (ds->degrade_level >= DEGRADE_L3) {
-                    g.target_speed = 0.0;
-                    acc_target = 0.0;
-                    g.integral = 0;
-                    if (stalled) {
-                        g.mrm_stall_us += CONTROL_DT_S * 1e6;
-                        if (g.mrm_stall_us > DEGRADE_STALL_RECOVERY_MS * 1000.0) {
-                            /* 停稳门禁：localization/manual 不清、死节点挡恢复，
-                             * 被拒时保持降级（下周期重试），不无条件 clear。 */
-                            if (!degrade_recover_stalled(
-                                    (int64_t)(clock_now_monotonic_wall_us() / 1000))) {
-                                g.mrm_stall_us = 0;
-                                LOG_WARN("control",
-                                         "MRM stall recovery REFUSED by degrade gate (reason=%d) - staying degraded",
-                                         ds->degrade_reason);
-                            }
-                            g.mrm_stall_us = 0;
-                            g.integral = 0;
-                            LOG_WARN("control",
-                                     "MRM auto-recover(L3): stalled 3s at spd=%.1f — degrade cleared",
-                                     g.current_speed);
-                        }
+                if (ds->degrade_level >= DEGRADE_L2) {
+                    if (ds->degrade_level >= DEGRADE_L3) {
+                        g.target_speed = 0.0;
+                        acc_target = 0.0;
+                        g.integral = 0;
                     } else {
-                        g.mrm_stall_us = 0;
+                        double lim = ds->l1_speed_limit > 0.0 ? ds->l1_speed_limit : 3.0;
+                        if (acc_target > lim) acc_target = lim;   /* 爬行，不停车 */
                     }
-                } else if (ds->degrade_level >= DEGRADE_L2) {
-                    double lim = ds->l1_speed_limit > 0.0 ? ds->l1_speed_limit : 3.0;
-                    if (acc_target > lim) acc_target = lim;   /* 爬行，不停车 */
-                    /* L2 自动恢复：停稳 3s 后清降级。与 L3 同理——
-                     * 碰撞后 safety_control 设 L2，车已停但降级永不解锁。 */
-                    if (stalled) {
-                        g.mrm_stall_us += CONTROL_DT_S * 1e6;
-                        if (g.mrm_stall_us > DEGRADE_STALL_RECOVERY_MS * 1000.0) {
-                            /* 停稳门禁：localization/manual 不清、死节点挡恢复，
-                             * 被拒时保持降级（下周期重试），不无条件 clear。 */
-                            if (!degrade_recover_stalled(
-                                    (int64_t)(clock_now_monotonic_wall_us() / 1000))) {
-                                g.mrm_stall_us = 0;
+                    /* 停稳恢复：墙钟实测停稳时长（旧版按 CONTROL_DT_S
+                     * 假定步长累计，FAST_TIME/锁步下与真实停稳时长脱钩）。
+                     * 门禁被拒保持降级并重新计时重试；日志只在真恢复
+                     * 时打 cleared，被拒只打 REFUSED（旧版被拒也打
+                     * cleared 假日志）。 */
+                    const uint64_t wall_now_us = clock_now_monotonic_wall_us();
+                    if (!stalled) {
+                        g.mrm_stall_since_wall_us = 0;
+                    } else {
+                        if (g.mrm_stall_since_wall_us == 0)
+                            g.mrm_stall_since_wall_us = wall_now_us;
+                        if (wall_now_us - g.mrm_stall_since_wall_us >
+                            (uint64_t)DEGRADE_STALL_RECOVERY_MS * 1000ULL) {
+                            if (degrade_recover_stalled(
+                                    (int64_t)(wall_now_us / 1000))) {
+                                LOG_WARN("control",
+                                         "MRM auto-recover(L%d): stalled %.1fs (wall) at spd=%.1f — degrade cleared",
+                                         ds->degrade_level,
+                                         (double)(wall_now_us - g.mrm_stall_since_wall_us) / 1e6,
+                                         g.current_speed);
+                                g.integral = 0;
+                            } else {
                                 LOG_WARN("control",
                                          "MRM stall recovery REFUSED by degrade gate (reason=%d) - staying degraded",
                                          ds->degrade_reason);
                             }
-                            g.mrm_stall_us = 0;
-                            g.integral = 0;
-                            LOG_WARN("control",
-                                     "MRM auto-recover(L2): stalled 3s at spd=%.1f — degrade cleared",
-                                     g.current_speed);
+                            g.mrm_stall_since_wall_us = 0;
                         }
-                    } else {
-                        g.mrm_stall_us = 0;
                     }
                 } else {
-                    g.mrm_stall_us = 0;
+                    g.mrm_stall_since_wall_us = 0;
                 }
             }
 

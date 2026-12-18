@@ -2611,6 +2611,8 @@ static int monitor_execute(TaskBase* task) {
                 if (state_index >= 0)
                     g.pem_health_state[state_index].status = health[i].status;
             }
+            /* 判死权威 tick：本分支与主循环分支互斥（本分支 continue），
+             * 每周期恰好 tick 一次，不是双 tick。契约见 degrade_ladder.h。 */
             degrade_supervisor_tick((int64_t)(clock_now_monotonic_wall_us() / 1000));
             DegradeState* degrade = degrade_global_state();
             if (degrade->degrade_level != g.pem_last_degrade_level ||
@@ -2827,7 +2829,8 @@ static int monitor_execute(TaskBase* task) {
         /* 收集并导出仪表盘 JSON */
         export_dashboard_json();
 
-        /* §11.2: degrade supervisor tick — 检查各节点心跳超时，自动递进降级 */
+        /* §11.2: degrade supervisor tick — 检查各节点心跳超时，自动递进降级。
+         * 与 PEM 分支的 tick 互斥（那边 continue），每周期恰好一次。 */
         degrade_supervisor_tick((int64_t)(clock_now_monotonic_wall_us() / 1000));
 
         /* Publish stats via IPC bridge for flowmond */

@@ -33,3 +33,37 @@ bool safety_raw_command_timeout_expired(uint64_t now_us,
     return vehicle_moving && last_raw_command_us > 0 && now_us >= last_raw_command_us &&
            now_us - last_raw_command_us > timeout_us;
 }
+
+void safety_raw_cmd_watchdog_init(SafetyRawCmdWatchdog* watchdog,
+                                  uint64_t now_us) {
+    if (!watchdog) return;
+    watchdog->last_message_us = now_us;
+    watchdog->timeout_action_sent = false;
+}
+
+void safety_raw_cmd_watchdog_on_message(SafetyRawCmdWatchdog* watchdog,
+                                        uint64_t now_us) {
+    if (!watchdog) return;
+    watchdog->last_message_us = now_us;
+    /* Data flow resumed: the next timeout episode must fire again. */
+    watchdog->timeout_action_sent = false;
+}
+
+void safety_raw_cmd_watchdog_on_recovered(SafetyRawCmdWatchdog* watchdog) {
+    if (!watchdog) return;
+    /* Degrade gate recovered (e.g. stall recovery): re-arm so moving
+     * again without raw commands re-fires instead of staying silent. */
+    watchdog->timeout_action_sent = false;
+}
+
+bool safety_raw_cmd_watchdog_check(SafetyRawCmdWatchdog* watchdog,
+                                   uint64_t now_us,
+                                   bool vehicle_moving,
+                                   uint64_t timeout_us) {
+    if (!watchdog || watchdog->timeout_action_sent) return false;
+    if (!safety_raw_command_timeout_expired(now_us, watchdog->last_message_us,
+                                            vehicle_moving, timeout_us))
+        return false;
+    watchdog->timeout_action_sent = true;
+    return true;
+}

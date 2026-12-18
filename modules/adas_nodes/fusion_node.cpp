@@ -96,6 +96,7 @@ struct FusionContext {
     double   prev_lidar_z{0};
     double   fused_z{0}, fused_grade{0};
     double   disagree_s{0};
+    double   loc_healthy_s{0};  /* 定位连续可信累计（恢复迟滞，与升级去抖对称） */
     uint32_t loc_assess_count{0};
     /* 各源**到达**时刻（不是消息内时间戳）：用于判"该源是否还在送数据"，
      * 即陈旧检测。源停了就是停了，与它最后一次报的时间无关。 */
@@ -221,11 +222,13 @@ protected:
                     /* 去抖后升级：连续 critical 累计 >= 1s（20Hz 融合节拍）*/
                     if (loc.critical) {
                         g.disagree_s += 1.0 / 20.0;
+                        g.loc_healthy_s = 0.0;
                         if (localization_should_escalate(g.disagree_s)) {
                             degrade_set_level(DEGRADE_L2, DEGRADE_REASON_LOCALIZATION);
                         }
                     } else {
                         g.disagree_s = 0.0;
+                        g.loc_healthy_s += 1.0 / 20.0;
                     }
 
                     double x0, y0, v0, h0, yr0, d0[5];
@@ -587,15 +590,20 @@ protected:
                 loc.lidar_age_ms >= 0.0 && loc.lidar_age_ms <= 500.0;
             if (loc.critical && !indoor_slam_healthy) {
                 g.disagree_s += (lidar ? 1.0 : 0.0) / 20.0;   /* 融合节拍 20Hz */
+                g.loc_healthy_s = 0.0;
                 if (localization_should_escalate(g.disagree_s)) {
                     degrade_set_level(DEGRADE_L2, DEGRADE_REASON_LOCALIZATION);
                 }
             } else {
                 g.disagree_s = 0.0;
-                /* 恢复分权：fusion 只清自己触发的 localization 记账，
-                 * 不许一刀切清掉 collision/心跳类降级（旧 degrade_clear）。 */
-                degrade_recover_reason(DEGRADE_REASON_LOCALIZATION,
-                    (int64_t)(clock_now_monotonic_wall_us() / 1000));
+                /* 恢复迟滞：连续可信满 1s 才恢复，与升级去抖（连续
+                 * critical 1s）对称——单帧可信就清会在临界点抖动
+                 * 降级/恢复。恢复分权：只清自己触发的 localization。 */
+                g.loc_healthy_s += 1.0 / 20.0;
+                if (g.loc_healthy_s >= 1.0) {
+                    degrade_recover_reason(DEGRADE_REASON_LOCALIZATION,
+                        (int64_t)(clock_now_monotonic_wall_us() / 1000));
+                }
             }
 
             /* ── 发布融合结果 (cJSON + 世界坐标) ── */
