@@ -16,7 +16,7 @@
 #include "serializer.h"  /* A-F4: serializer_lookup_type + serializer_check_compat */
 #include "fault_inject.h" /* L3-P2: 故障注入单点收口（见 include/fault_inject.h） */
 #include "clock_service.h"
-#include <stdlib.h>
+#include <stdlib.h>  /* getenv */
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -165,9 +165,21 @@ Transport* transport_create(MessageBus* bus, DiscoveryManager* discovery,
                  (int)policy);
     }
 
-    /* 如果是 REMOTE 或 AUTO 模式，创建 TCP 传输层 */
+    /* 如果是 REMOTE 或 AUTO 模式，创建 TCP 传输层。
+     * bind 默认收紧 loopback（④ 入站契约）：跨机部署显式设置
+     * FLOW_NET_BIND_ADDR=<网卡IP|0.0.0.0>，不再默认全网卡暴露
+     * 无认证 TCP 入站面。 */
     if (policy == TRANSPORT_REMOTE || policy == TRANSPORT_AUTO) {
-        t->net_transport = net_transport_create("0.0.0.0", 0, bus, discovery);
+        const char* bind_addr = getenv("FLOW_NET_BIND_ADDR");
+        t->net_transport = net_transport_create(
+            (bind_addr && bind_addr[0]) ? bind_addr : "127.0.0.1",
+            0, bus, discovery);
+        if (!t->net_transport) {
+            LOG_ERROR("transport",
+                      "net_transport_create failed (bind=%s); "
+                      "transport_start will fail explicitly",
+                      bind_addr ? bind_addr : "127.0.0.1");
+        }
     }
 
     LOG_INFO("transport", "created (policy=%d, bus=%p, discovery=%p)",
@@ -199,12 +211,23 @@ void transport_destroy(Transport* t) {
 
 int transport_start(Transport* t) {
     if (!t || t->running) return ERR_INVALID_PARAM;
-    t->running = true;
 
-    /* 启动 TCP 传输层 */
-    if (t->net_transport) {
-        net_transport_start(t->net_transport);
+    /* 启动 TCP 传输层：失败显式返回，不再吞掉恒报成功。
+     * REMOTE/AUTO 策略下 net_transport 缺失（创建失败/平台
+     * 不支持）同样是启动失败，不是静默降级。 */
+    if (t->policy == TRANSPORT_REMOTE || t->policy == TRANSPORT_AUTO) {
+        if (!t->net_transport) {
+            LOG_ERROR("transport",
+                      "policy=%d requires TCP transport but it is unavailable",
+                      (int)t->policy);
+            return ERR_IO;
+        }
+        if (net_transport_start(t->net_transport) != 0) {
+            LOG_ERROR("transport", "net_transport_start failed");
+            return ERR_IO;
+        }
     }
+    t->running = true;
 
     /* 自动创建 IPC 通道（根据 discovery 拓扑） */
     if (t->discovery && (t->policy == TRANSPORT_AUTO || t->policy == TRANSPORT_IPC)) {
@@ -439,6 +462,17 @@ int transport_subscribe(Transport* t, const char* topic,
 
     /* Subscribe to local bus (always, as fallback) */
     message_bus_subscribe(t->bus, topic, callback, user_data);
+
+    /* 跨机入站白名单：本地显式订阅即入站意图，登记 allow，
+     * 否则远端帧会被入站门拒绝（④ 契约）。敏感 topic 经
+     * transport_subscribe 显式订阅同样视为显式配置放行。 */
+    if (t->net_transport &&
+        (t->policy == TRANSPORT_REMOTE || t->policy == TRANSPORT_AUTO)) {
+        if (net_transport_allow_inbound_topic(t->net_transport, topic) != 0)
+            LOG_WARN("transport",
+                     "allow inbound '%s' failed; remote frames will be rejected",
+                     topic);
+    }
 
     /* For IPC policy/routes, set up IPC subscriber.
      * Slow open done outside lock; result written back under lock. */

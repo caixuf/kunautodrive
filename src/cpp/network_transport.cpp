@@ -3,6 +3,7 @@
  */
 
 #include "network_transport.h"
+#include "serializer.h"
 
 #if defined(_WIN32)
 
@@ -21,10 +22,14 @@ NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
 }
 
 void net_transport_destroy(NetworkTransport* t) { delete t; }
-int net_transport_start(NetworkTransport* t) { return t ? 0 : -1; }
+/* Windows 无 TCP 实现：显式失败，不再假报成功（④ 第一刀）。
+ * 调用方据此知道跨机不可用，而不是以为已桥接却永不传数据。 */
+int net_transport_start(NetworkTransport* t) { (void)t; return -1; }
 void net_transport_stop(NetworkTransport* t) { (void)t; }
-int net_transport_bridge_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return 0; }
-int net_transport_unbridge_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return 0; }
+int net_transport_bridge_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return -1; }
+int net_transport_unbridge_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return -1; }
+int net_transport_allow_inbound_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return -1; }
+int net_transport_disallow_inbound_topic(NetworkTransport* t, const char* topic) { (void)t; (void)topic; return -1; }
 int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) { (void)t; (void)host; (void)port; return -1; }
 int net_transport_disconnect(NetworkTransport* t, const char* host, uint16_t port) { (void)t; (void)host; (void)port; return -1; }
 int net_transport_connection_count(NetworkTransport* t) { (void)t; return 0; }
@@ -80,6 +85,9 @@ struct InboundPub {
     char topic[MSG_BUS_MAX_TOPIC_LEN];
     char sender[MSG_BUS_MAX_SENDER_LEN];
     uint32_t data_size;
+    uint32_t type_id;        /* 帧头 schema 身份：校验后保留，不丢弃 */
+    uint32_t schema_hash;
+    uint8_t  schema_version;
     std::vector<uint8_t> data;
 };
 
@@ -93,38 +101,100 @@ static std::string serialize_frame(const Message* msg) {
     uint32_t plen = (uint32_t)(kWireHeaderSize + data_size);
     uint32_t net_len = htonl(plen);
 
+    /* 线上头归一化：topic_idx/shm_ref 是进程内描述符，payload_kind
+     * 描述本地存储方式（SHM_REF/LOANED），都不得原样上网——对端
+     * 无从解释，入站校验也会拒绝。线上恒为 INLINE 裸负载。 */
+    Message wire_head;
+    memcpy(&wire_head, msg, kWireHeaderSize);
+    wire_head.topic_idx = -1;
+    wire_head.payload_kind = MSG_PAYLOAD_INLINE;
+    memset(&wire_head.shm_ref, 0, sizeof(wire_head.shm_ref));
+    wire_head.data_size = data_size;
+
     std::string frame;
     frame.reserve(4u + plen);
     frame.append(reinterpret_cast<const char*>(&net_len), 4);
-    frame.append(reinterpret_cast<const char*>(msg), kWireHeaderSize);
+    frame.append(reinterpret_cast<const char*>(&wire_head), kWireHeaderSize);
     if (data_size > 0) {
         frame.append(reinterpret_cast<const char*>(payload), data_size);
     }
     return frame;
 }
 
+/* 定长字符串字段必须 NUL 结尾；topic 另要求非空且字符集合法
+ * （与本地 topic 命名一致），sender 允许空但须可打印。 */
+static bool wire_str_valid(const char* str, size_t cap, bool is_topic) {
+    size_t len = 0;
+    while (len < cap && str[len] != '\0') {
+        unsigned char c = (unsigned char)str[len];
+        if (is_topic) {
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '/' || c == '_' ||
+                      c == '-' || c == '.';
+            if (!ok) return false;
+        } else if (c < 0x20 || c == 0x7f) {
+            return false;
+        }
+        len++;
+    }
+    if (len == cap) return false;              /* 无 NUL 结尾 */
+    if (is_topic && len == 0) return false;
+    return true;
+}
+
+/* 帧头校验（fail-closed）：任何不合规返回 false，调用方计数并
+ * 关闭连接。type/schema/endian 不再丢弃——在此校验并保留身份。 */
 static bool decode_frame(const uint8_t* data, size_t len, InboundPub* out) {
     if (!data || !out || len < kWireHeaderSize) return false;
 
-    uint32_t data_size = 0;
-    memcpy(&data_size, data + offsetof(Message, data_size), sizeof(data_size));
-    if (data_size > MSG_BUS_MAX_DATA_SIZE) return false;
+    Message head;
+    memcpy(&head, data, kWireHeaderSize);
 
-    const bool legacy  = (len == sizeof(Message));
-    const bool compact = (len == kWireHeaderSize + (size_t)data_size);
+    if (head.data_size > MSG_BUS_MAX_DATA_SIZE) return false;
+    const bool legacy  = (len == sizeof(Message)) &&
+                         (kWireHeaderSize + (size_t)head.data_size <= len);
+    const bool compact = (len == kWireHeaderSize + (size_t)head.data_size);
     if (!legacy && !compact) return false;
-    /* data_size is bounded by the bus contract, not by sizeof(Message):
-     * the struct only carries a 4 KB inline buffer on POSIX and large payloads
-     * travel after the wire header. */
-    if (data_size > MSG_BUS_MAX_DATA_SIZE) return false;
 
-    memcpy(out->topic, data + offsetof(Message, topic), MSG_BUS_MAX_TOPIC_LEN);
-    memcpy(out->sender, data + offsetof(Message, sender), MSG_BUS_MAX_SENDER_LEN);
-    out->topic[MSG_BUS_MAX_TOPIC_LEN - 1] = '\0';
-    out->sender[MSG_BUS_MAX_SENDER_LEN - 1] = '\0';
-    out->data_size = data_size;
+    /* 只接受普通发布帧：REQUEST/REPLY 是进程内 RPC 语义，
+     * 跨机注入不得借此触发本地服务处理函数。 */
+    if (head.type != MSG_TYPE_PUBLISH) return false;
+    /* 线上负载恒为裸字节：SHM_REF/LOANED 描述符跨机无意义。 */
+    if (head.payload_kind != MSG_PAYLOAD_INLINE) return false;
+    /* wire 恒小端（serializer_endian_marker 恒报 LE）：只接受
+     * 未标记(0)或 LE 标记，BE/未知标记拒绝而非假装已转换。 */
+    if (head.endian_marker != 0 &&
+        head.endian_marker != ENDIAN_MARKER_LE) return false;
+
+    if (!wire_str_valid(head.topic, MSG_BUS_MAX_TOPIC_LEN, true))
+        return false;
+    if (!wire_str_valid(head.sender, MSG_BUS_MAX_SENDER_LEN, false))
+        return false;
+
+    /* schema 身份校验：raw 流量 type_id=0 且 hash/version 须为 0
+     * （不一致即伪造/错位头）；typed 流量必须本地已注册且
+     * schema 兼容，未注册/INCOMPATIBLE 一律拒绝，不再 fail-open。 */
+    if (head.type_id == 0) {
+        if (head.schema_hash != 0 || head.schema_version != 0)
+            return false;
+    } else {
+        const TypeRegistryEntry* entry =
+            serializer_lookup_type(head.type_id);
+        if (!entry) return false;
+        SchemaCompat compat = serializer_check_compat(
+            entry->type_name, head.schema_version, head.schema_hash);
+        if (compat == SCHEMA_INCOMPATIBLE || compat == SCHEMA_UNKNOWN)
+            return false;
+    }
+
+    memcpy(out->topic, head.topic, MSG_BUS_MAX_TOPIC_LEN);
+    memcpy(out->sender, head.sender, MSG_BUS_MAX_SENDER_LEN);
+    out->data_size = head.data_size;
+    out->type_id = head.type_id;
+    out->schema_hash = head.schema_hash;
+    out->schema_version = head.schema_version;
     const uint8_t* payload = data + kWireHeaderSize;
-    out->data.assign(payload, payload + data_size);
+    out->data.assign(payload, payload + head.data_size);
     return true;
 }
 
@@ -176,6 +246,7 @@ struct NetworkTransport {
     std::mutex              peers_mutex;
 
     std::vector<std::string> bridged_topics;
+    std::vector<std::string> inbound_topics;  /* 显式入站白名单 */
     std::mutex              bridge_mutex;
 
     /* Background threads */
@@ -250,33 +321,53 @@ static void close_peer(NetworkTransport* t, PeerConn* peer) {
     }
 }
 
+/* 敏感 topic：任一段为 control/cmd。跨机注入默认拒绝，
+ * 必须显式 allow_inbound_topic（见 network_transport.h 契约）。 */
+static bool topic_is_sensitive(const char* topic) {
+    const char* seg = topic;
+    while (true) {
+        const char* slash = strchr(seg, '/');
+        size_t seg_len = slash ? (size_t)(slash - seg) : strlen(seg);
+        if ((seg_len == 7 && strncmp(seg, "control", 7) == 0) ||
+            (seg_len == 3 && strncmp(seg, "cmd", 3) == 0))
+            return true;
+        if (!slash) return false;
+        seg = slash + 1;
+    }
+}
+
+/* 入站白名单判定：显式 allow 恒放行；桥接表仅放行非敏感。 */
+static bool inbound_topic_allowed(NetworkTransport* t, const char* topic) {
+    std::lock_guard<std::mutex> lock(t->bridge_mutex);
+    for (const auto& allowed : t->inbound_topics)
+        if (allowed == topic) return true;
+    if (topic_is_sensitive(topic)) return false;
+    for (const auto& bridged : t->bridged_topics)
+        if (bridged == topic) return true;
+    return false;
+}
+
+/* 单 peer 单周期有界 drain：帧数/字节预算耗尽即返回，余下数据
+ * 留在 socket/rx_buffer 下周期再处理。调用方持 peers_mutex，
+ * 预算保证合法帧洪水也不能无界持锁饿死出站/accept。 */
 static void drain_peer(NetworkTransport* t, PeerConn* peer,
                        uint8_t* buf, size_t buf_sz,
                        std::vector<InboundPub>& inbound) {
+    size_t frames = 0;
+    size_t bytes = 0;
     for (;;) {
-        ssize_t n = recv(peer->fd, buf, buf_sz, MSG_DONTWAIT);
-        if (n == 0) {
-            printf("[net_transport] peer %s:%u disconnected\n",
-                   peer->host.c_str(), peer->port);
-            close_peer(t, peer);
-            return;
-        }
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            close_peer(t, peer);
-            return;
-        }
-
-        peer->rx_buffer.insert(peer->rx_buffer.end(), buf, buf + n);
-
+        /* 先处理已缓冲的完整帧 */
         size_t consumed = 0;
         while (peer->rx_buffer.size() - consumed >= 4) {
+            if (frames >= NET_DRAIN_MAX_FRAMES_PER_CYCLE ||
+                bytes >= NET_DRAIN_MAX_BYTES_PER_CYCLE)
+                break;
             uint32_t net_len = 0;
             memcpy(&net_len, peer->rx_buffer.data() + consumed, 4);
             uint32_t payload = ntohl(net_len);
             if (payload < kWireHeaderSize ||
                 payload > kWireHeaderSize + MSG_BUS_MAX_DATA_SIZE) {
+                t->stats.msgs_rejected_frame++;
                 close_peer(t, peer);
                 return;
             }
@@ -286,6 +377,7 @@ static void drain_peer(NetworkTransport* t, PeerConn* peer,
             InboundPub msg;
             if (!decode_frame(peer->rx_buffer.data() + consumed + 4,
                               payload, &msg)) {
+                t->stats.msgs_rejected_frame++;
                 close_peer(t, peer);
                 return;
             }
@@ -293,11 +385,39 @@ static void drain_peer(NetworkTransport* t, PeerConn* peer,
             t->stats.msgs_received++;
             inbound.push_back(std::move(msg));
             consumed += frame_size;
+            frames++;
+            bytes += frame_size;
         }
         if (consumed > 0) {
             peer->rx_buffer.erase(peer->rx_buffer.begin(),
                                   peer->rx_buffer.begin() + (std::ptrdiff_t)consumed);
         }
+        if (frames >= NET_DRAIN_MAX_FRAMES_PER_CYCLE ||
+            bytes >= NET_DRAIN_MAX_BYTES_PER_CYCLE)
+            return;
+        /* 缓冲里还有完整帧未处理（预算外）时不该再 recv 囤积；
+         * 上面循环已处理到只剩半帧或预算耗尽，此处只剩半帧。 */
+        if (peer->rx_buffer.size() > NET_FRAME_MAX_SIZE + kRxChunk) {
+            /* 半帧囤积超上限：协议违规，断连防内存占用 */
+            t->stats.msgs_rejected_frame++;
+            close_peer(t, peer);
+            return;
+        }
+
+        ssize_t n = recv(peer->fd, buf, buf_sz, MSG_DONTWAIT);
+        if (n == 0) {
+            printf("[net_transport] peer %s:%u disconnected\n",
+                   peer->host.c_str(), peer->port);
+            close_peer(t, peer);
+            return;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            close_peer(t, peer);
+            return;
+        }
+        peer->rx_buffer.insert(peer->rx_buffer.end(), buf, buf + n);
     }
 }
 
@@ -325,6 +445,15 @@ static void recv_thread_fn(NetworkTransport* t) {
         }
 
         for (const auto& msg : inbound) {
+            /* 入站白名单门：未桥接/未显式允许的 topic、以及
+             * 未显式授权的敏感 topic，一律拒绝并计数，
+             * 不 publish 到本地总线（连接保留，合法 topic
+             * 不受牵连）。 */
+            if (!inbound_topic_allowed(t, msg.topic)) {
+                std::lock_guard<std::mutex> lock(t->peers_mutex);
+                t->stats.msgs_rejected_topic++;
+                continue;
+            }
             char sender[MSG_BUS_MAX_SENDER_LEN];
             snprintf(sender, sizeof(sender), "%s%s",
                      NET_FORWARD_PREFIX, msg.sender);
@@ -341,6 +470,24 @@ static void recv_thread_fn(NetworkTransport* t) {
 /* ══════════════════════════════════════════════════════════ */
 /* Accept 线程                                                 */
 /* ══════════════════════════════════════════════════════════ */
+
+/* 调用方持 peers_mutex。回收已断开 peer（旧实现只增不减，
+ * 断开的 PeerConn 永久占位），返回当前活跃连接数。 */
+static int reap_and_count_active(NetworkTransport* t) {
+    int active = 0;
+    for (auto it = t->peers.begin(); it != t->peers.end();) {
+        PeerConn* peer = *it;
+        if (!peer->active) {
+            if (peer->fd >= 0) close(peer->fd);
+            delete peer;
+            it = t->peers.erase(it);
+        } else {
+            active++;
+            ++it;
+        }
+    }
+    return active;
+}
 
 static void accept_thread_fn(NetworkTransport* t) {
     while (t->running) {
@@ -364,25 +511,31 @@ static void accept_thread_fn(NetworkTransport* t) {
             continue;
         }
 
-        /* TCP_NODELAY + larger sockbuf + non-blocking */
-        configure_tcp_socket(client_fd);
-
-        /* Create peer entry for this connection */
-        auto* peer = new PeerConn();
-        peer->host   = inet_ntoa(client_addr.sin_addr);
-        peer->port   = ntohs(client_addr.sin_port);
-        peer->fd     = client_fd;
-        peer->active = true;
-        peer->rx_buffer.reserve(kRxChunk);
-
+        std::string peer_host = inet_ntoa(client_addr.sin_addr);
+        uint16_t peer_port = ntohs(client_addr.sin_port);
         {
             std::lock_guard<std::mutex> lock(t->peers_mutex);
+            /* 连接上限：超限立即关闭并计数，不给洪水留无界 fd/
+             * 内存占用。NET_MAX_CONNECTIONS 此前是死常量。 */
+            if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
+                t->stats.connections_rejected++;
+                close(client_fd);
+                continue;
+            }
+            /* TCP_NODELAY + larger sockbuf + non-blocking */
+            configure_tcp_socket(client_fd);
+            auto* peer = new PeerConn();
+            peer->host   = peer_host;
+            peer->port   = peer_port;
+            peer->fd     = client_fd;
+            peer->active = true;
+            peer->rx_buffer.reserve(kRxChunk);
             t->peers.push_back(peer);
+            t->stats.connects++;
+            printf("[net_transport] accepted connection from %s:%u (active=%d)\n",
+                   peer_host.c_str(), peer_port,
+                   reap_and_count_active(t));
         }
-        t->stats.connects++;
-
-        printf("[net_transport] accepted connection from %s:%u (total=%zu)\n",
-               peer->host.c_str(), peer->port, t->peers.size());
     }
 }
 
@@ -396,15 +549,26 @@ static void discovery_cb(const TopologyGraph* graph, const NodeInfo* node,
     auto* t = (NetworkTransport*)user_data;
     if (!joined || !node->alive || node->ipv4_address == 0) return;
 
+    /* HELLO 驱动 connect 前校验（discovery 无认证，见其信任契约）：
+     * - unicast_port=0 表示对端未启用 TCP，不再默认猜 7700 去连；
+     * - 组播/保留/广播地址不连，防伪造 HELLO 驱动 SSRF 式连接
+     *   到任意内网地址类别（单播内网地址仍可被伪造指向，
+     *   这是无认证发现的已知边界，靠入站白名单兜底）。 */
+    if (node->unicast_port == 0) return;
+    uint32_t ip_host = ntohl(node->ipv4_address);
+    uint32_t first_octet = ip_host >> 24;
+    if (first_octet == 0 || first_octet >= 224 ||
+        ip_host == 0xFFFFFFFFu)
+        return;
+
     struct in_addr a;
     a.s_addr = node->ipv4_address;
     const char* host = inet_ntoa(a);
     if (strcmp(host, "127.0.0.1") == 0 || strcmp(host, "0.0.0.0") == 0) return;
 
-    uint16_t port = node->unicast_port ? node->unicast_port : NET_DEFAULT_PORT;
     printf("[net_transport] discovered %s → auto-connect %s:%u\n",
-           node->name, host, port);
-    net_transport_connect(t, host, port);
+           node->name, host, node->unicast_port);
+    net_transport_connect(t, host, node->unicast_port);
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -415,8 +579,14 @@ extern "C" {
 
 NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
                                        MessageBus* bus, DiscoveryManager* dm) {
+    if (!bus) return nullptr;
+    /* 默认 bind 收紧为 loopback：跨机暴露必须显式传地址。
+     * 非法地址在 create 期拒绝，不等 bind 时变成 INADDR_NONE。 */
+    const char* addr = bind_addr ? bind_addr : "127.0.0.1";
+    struct in_addr parsed;
+    if (inet_pton(AF_INET, addr, &parsed) != 1) return nullptr;
     auto* t = new NetworkTransport{}; /* value-init: POD/atomic 置零，非平凡成员默认构造 */
-    t->bind_addr  = bind_addr ? bind_addr : "0.0.0.0";
+    t->bind_addr  = addr;
     t->port       = port ? port : NET_DEFAULT_PORT;
     t->bus        = bus;
     t->discovery  = dm;
@@ -456,14 +626,23 @@ int net_transport_start(NetworkTransport* t) {
 
     struct sockaddr_in addr = {};
     addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = inet_addr(t->bind_addr.c_str());
+    if (inet_pton(AF_INET, t->bind_addr.c_str(), &addr.sin_addr) != 1) {
+        close(t->listen_fd);
+        t->listen_fd = -1;
+        return -1;
+    }
     addr.sin_port        = htons(t->port);
 
     if (bind(t->listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         close(t->listen_fd);
+        t->listen_fd = -1;
         return -1;
     }
-    listen(t->listen_fd, 32);
+    if (listen(t->listen_fd, 32) < 0) {
+        close(t->listen_fd);
+        t->listen_fd = -1;
+        return -1;
+    }
 
     t->running = true;
     t->accept_thread = std::thread(accept_thread_fn, t);
@@ -524,16 +703,52 @@ int net_transport_unbridge_topic(NetworkTransport* t, const char* topic) {
     return -1;
 }
 
-int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) {
-    if (!t || !host) return -1;
+int net_transport_allow_inbound_topic(NetworkTransport* t, const char* topic) {
+    if (!t || !topic || !topic[0]) return -1;
+    std::lock_guard<std::mutex> lock(t->bridge_mutex);
+    for (const auto& allowed : t->inbound_topics)
+        if (allowed == topic) return 0;
+    t->inbound_topics.emplace_back(topic);
+    return 0;
+}
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+int net_transport_disallow_inbound_topic(NetworkTransport* t, const char* topic) {
+    if (!t || !topic) return -1;
+    std::lock_guard<std::mutex> lock(t->bridge_mutex);
+    for (auto it = t->inbound_topics.begin(); it != t->inbound_topics.end(); ++it) {
+        if (*it == topic) {
+            t->inbound_topics.erase(it);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) {
+    if (!t || !host || port == 0) return -1;
 
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = inet_addr(host);
+    /* inet_pton 严格校验：旧 inet_addr 把非法地址变 255.255.255.255 */
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) return -1;
     addr.sin_port = htons(port);
+
+    {
+        std::lock_guard<std::mutex> lock(t->peers_mutex);
+        /* 去重：已有同 host:port 活跃连接视为已连接，
+         * 防 discovery 双向触发产生双连接双投递。 */
+        for (auto* peer : t->peers) {
+            if (peer->active && peer->host == host && peer->port == port)
+                return 0;
+        }
+        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
+            t->stats.connections_rejected++;
+            return -1;
+        }
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
 
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         close(fd);
@@ -551,9 +766,15 @@ int net_transport_connect(NetworkTransport* t, const char* host, uint16_t port) 
 
     {
         std::lock_guard<std::mutex> lock(t->peers_mutex);
+        if (reap_and_count_active(t) >= NET_MAX_CONNECTIONS) {
+            t->stats.connections_rejected++;
+            close(fd);
+            delete peer;
+            return -1;
+        }
         t->peers.push_back(peer);
+        t->stats.connects++;
     }
-    t->stats.connects++;
     return 0;
 }
 

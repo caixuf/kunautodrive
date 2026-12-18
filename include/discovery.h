@@ -13,6 +13,18 @@
  * 消息类型：HELLO(0)/HEARTBEAT(1)/GOODBYE(2)/QUERY(3)
  * 心跳间隔 2s，超时 10s 标记死亡
  *
+ * ── 信任契约（④ 第一刀，2026-12-18）──────────────────────
+ * CRC32 只防随机损坏、不是认证：同组播域内任何人都能伪造
+ * beacon。本层靠严格校验 + 绑定收窄伪造面：精确长度、版本/
+ * 类型/caps 校验、name/topic 强制 NUL 结尾、源 IP 以 recvaddr
+ * 为准、GOODBYE 必须 name+pid+源 IP 三者与拓扑记录一致才
+ * 踢人、HELLO 驱动自动 connect 前校验端口与地址类别。
+ * 边界明说：攻击者仍可伪造 HELLO 污染拓扑、冒充新节点触发
+ * 对其自报 ip:port 的连接尝试（端口 0 不连、组播/保留地址
+ * 不连）；真正的身份认证（签名/令牌）不在本刀，登记后续。
+ * 判死口径与 ① heartbeat / ③ 健康对账：本层只管拓扑存活
+ * （DISC_NODE_TIMEOUT_MS），不另设业务判死阈值。
+ *
  * 典型用法：
  *   DiscoveryManager* dm = discovery_create("perception_node", CAP_PUBLISHER);
  *   discovery_advertise(dm, "sensor/lidar", LIDARFRAME_TYPE_ID, CAP_PUBLISHER, 10.0);
@@ -43,7 +55,12 @@ extern "C" {
 #define DISC_DEFAULT_UNICAST_PORT 0
 #define DISC_HEARTBEAT_MS         2000
 #define DISC_NODE_TIMEOUT_MS      10000
-#define DISC_BEACON_MAX_SIZE      2048
+/* beacon 容量算术：头尾 87B + 32 topic × sizeof(TopicAdvert)=80B
+ * = 2647B > 旧值 2048，旧 serialize 静默截断 topic 却照写
+ * tcount，>24 topic 的节点静默不可发现。现按 32 topic 全量
+ * 定容 4096；旧版对端 recv 缓冲 2048 收到 >24 topic 的 beacon
+ * 会截断并被精确长度校验拒绝（fail-closed，不产生幽灵节点）。 */
+#define DISC_BEACON_MAX_SIZE      4096
 
 /* ── 能力标志 ─────────────────────────────────────────────── */
 
@@ -155,6 +172,9 @@ int discovery_wait_for_deps(DiscoveryManager* dm, const char** deps,
  * @return 创建的通道数, -1 = 失败
  */
 int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth);
+
+/** 累计被拒绝的畸形/伪造不合规 beacon 数（可观测，不静默） */
+uint64_t discovery_rejected_packets(const DiscoveryManager* dm);
 
 /**
  * 查找发布指定 topic 的节点。

@@ -202,6 +202,8 @@ static void test_network_transport_roundtrip(void) {
            "receiver subscribe failed");
     ASSERT(net_transport_bridge_topic(sender, "test/network") == 0,
            "sender bridge failed");
+    ASSERT(net_transport_allow_inbound_topic(receiver, "test/network") == 0,
+           "receiver inbound allow failed");
     ASSERT(net_transport_start(receiver) == 0, "receiver start failed");
     ASSERT(net_transport_start(sender) == 0, "sender start failed");
     ASSERT(net_transport_connect(sender, "127.0.0.1", 17771) == 0,
@@ -275,6 +277,7 @@ static void test_network_transport_compact_burst(void) {
 
         int connected = 0;
         if (net_transport_bridge_topic(sender, "test/burst") == 0 &&
+            net_transport_allow_inbound_topic(receiver, "test/burst") == 0 &&
             net_transport_start(receiver) == 0 &&
             net_transport_start(sender) == 0 &&
             net_transport_connect(sender, "127.0.0.1", recv_port) == 0) {

@@ -3,6 +3,7 @@
  */
 
 #include "discovery.h"
+#include "discovery_internal.h"
 #include "ipc_channel.h"
 #include "error_codes.h"
 #include "clock_service.h"
@@ -18,6 +19,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <errno.h>
+#include <math.h>
 
 /* ── 协议常量 ─────────────────────────────────────────────── */
 
@@ -75,6 +77,8 @@ struct DiscoveryManager {
     int       mcast_thread_live;
     atomic_int mcast_done;
 
+    atomic_uint_fast64_t rejected_packets;  /* 畸形/不合规 beacon 拒绝计数 */
+
     /* 回调 */
     TopologyChangeCallback change_cb;
     void*                  change_user_data;
@@ -84,11 +88,32 @@ struct DiscoveryManager {
 /* 序列化/反序列化 Beacon                                      */
 /* ══════════════════════════════════════════════════════════ */
 
+/* beacon 线上固定部分：magic4+ver1+type1+name64+pid4+caps1+tcount2
+ * = 77，尾部 ipv4(4)+port(2)+crc(4) = 10。 */
+#define DISC_BEACON_FIXED_SIZE 87u
+_Static_assert(DISC_BEACON_FIXED_SIZE +
+               DISC_MAX_TOPICS_PER_NODE * sizeof(TopicAdvert) <=
+               DISC_BEACON_MAX_SIZE,
+               "beacon buffer must hold DISC_MAX_TOPICS_PER_NODE topics");
+
 static int serialize_beacon(uint8_t* buf, size_t buf_size,
                             uint8_t msg_type, DiscoveryManager* dm) {
-    if (buf_size < 64) return ERR_INVALID_PARAM;
-    size_t off = 0;
+    /* 先在锁内快照 topics：advertise 持 topo_mutex 改 my_topics，
+     * 无锁读会撕裂。快照后组包不再持锁。 */
+    TopicAdvert topics[DISC_MAX_TOPICS_PER_NODE];
+    pthread_mutex_lock(&dm->topo_mutex);
+    uint32_t tcount32 = dm->my_topic_count;
+    if (tcount32 > DISC_MAX_TOPICS_PER_NODE)
+        tcount32 = DISC_MAX_TOPICS_PER_NODE;
+    memcpy(topics, dm->my_topics, tcount32 * sizeof(TopicAdvert));
+    pthread_mutex_unlock(&dm->topo_mutex);
 
+    /* 容量不够显式失败：旧实现写满截断 topic 却照写 tcount，
+     * 接收方按 tcount 校验必拒，节点静默不可发现。 */
+    size_t need = DISC_BEACON_FIXED_SIZE + tcount32 * sizeof(TopicAdvert);
+    if (buf_size < need) return ERR_OVERFLOW;
+
+    size_t off = 0;
     uint32_t magic = DISC_MAGIC;
     memcpy(buf + off, &magic, 4); off += 4;
     buf[off++] = DISC_VERSION;
@@ -97,12 +122,10 @@ static int serialize_beacon(uint8_t* buf, size_t buf_size,
     memcpy(buf + off, &dm->my_pid, 4); off += 4;
     buf[off++] = dm->my_capabilities;
 
-    /* Topic count + topics */
-    uint16_t tcount = (uint16_t)dm->my_topic_count;
+    uint16_t tcount = (uint16_t)tcount32;
     memcpy(buf + off, &tcount, 2); off += 2;
     for (uint16_t i = 0; i < tcount; i++) {
-        if (off + sizeof(TopicAdvert) > buf_size) break;
-        memcpy(buf + off, &dm->my_topics[i], sizeof(TopicAdvert));
+        memcpy(buf + off, &topics[i], sizeof(TopicAdvert));
         off += sizeof(TopicAdvert);
     }
 
@@ -121,9 +144,27 @@ static int serialize_beacon(uint8_t* buf, size_t buf_size,
     return (int)off;
 }
 
-static int deserialize_beacon(const uint8_t* buf, size_t len,
-                              uint8_t* msg_type, NodeInfo* node) {
-    if (len < 55) return ERR_INVALID_PARAM;
+/* 字符串字段必须在定长内 NUL 结尾、非空（可选）、可打印。
+ * 对端可控字节直接进 strcmp/printf/cJSON，不终止即越界读。 */
+static bool disc_str_valid(const char* str, size_t cap, bool allow_empty) {
+    size_t len = 0;
+    while (len < cap && str[len] != '\0') {
+        unsigned char c = (unsigned char)str[len];
+        if (c < 0x20 || c == 0x7f) return false;
+        len++;
+    }
+    if (len == cap) return false;          /* 无 NUL 结尾 */
+    if (len == 0 && !allow_empty) return false;
+    return true;
+}
+
+#define DISC_CAPS_KNOWN_MASK \
+    (CAP_PUBLISHER | CAP_SUBSCRIBER | CAP_SERVICE | CAP_FUSION)
+
+int discovery_deserialize_beacon(const uint8_t* buf, size_t len,
+                                 uint8_t* msg_type, NodeInfo* node) {
+    if (!buf || !msg_type || !node) return ERR_INVALID_PARAM;
+    if (len < DISC_BEACON_FIXED_SIZE) return ERR_INVALID_PARAM;
 
     uint32_t magic;
     memcpy(&magic, buf, 4);
@@ -131,29 +172,45 @@ static int deserialize_beacon(const uint8_t* buf, size_t len,
 
     size_t off = 4;
     uint8_t ver = buf[off++];
-    (void)ver;
+    if (ver != DISC_VERSION) return ERR_INVALID_PARAM;
     *msg_type = buf[off++];
+    if (*msg_type > DISC_MSG_QUERY) return ERR_INVALID_PARAM;
 
     memset(node, 0, sizeof(*node));
     memcpy(node->name, buf + off, DISC_NODE_NAME_LEN);
-    node->name[DISC_NODE_NAME_LEN - 1] = '\0';
     off += DISC_NODE_NAME_LEN;
+    if (!disc_str_valid(node->name, DISC_NODE_NAME_LEN, false))
+        return ERR_INVALID_PARAM;
 
     memcpy(&node->pid, buf + off, 4); off += 4;
+    if (node->pid == 0) return ERR_INVALID_PARAM;
     node->capabilities = buf[off++];
+    if (node->capabilities & ~DISC_CAPS_KNOWN_MASK)
+        return ERR_INVALID_PARAM;
 
-    if (off + 2 > len) return ERR_INVALID_PARAM;
     uint16_t tcount;
     memcpy(&tcount, buf + off, 2); off += 2;
-    if (tcount > DISC_MAX_TOPICS_PER_NODE) tcount = DISC_MAX_TOPICS_PER_NODE;
+    /* 超限直接拒绝，不钳制：钳制会让长度口径与发送方分叉。 */
+    if (tcount > DISC_MAX_TOPICS_PER_NODE) return ERR_INVALID_PARAM;
 
-    /* Validate topic data and CRC fit within packet before copying */
-    if (off + tcount * sizeof(TopicAdvert) + 4 > len) return ERR_INVALID_PARAM;
+    /* 精确长度：旧校验只预留 CRC 的 4 字节，尾部实际还要读
+     * ipv4(4)+port(2)+crc(4)=10，截断包越界读 6 字节。
+     * 现在要求整包长度与 tcount 严格自洽，尾随字节也拒绝。 */
+    size_t expected = DISC_BEACON_FIXED_SIZE +
+                      (size_t)tcount * sizeof(TopicAdvert);
+    if (len != expected) return ERR_INVALID_PARAM;
 
     node->topic_count = tcount;
     for (uint16_t i = 0; i < tcount; i++) {
         memcpy(&node->topics[i], buf + off, sizeof(TopicAdvert));
         off += sizeof(TopicAdvert);
+        TopicAdvert* ta = &node->topics[i];
+        if (!disc_str_valid(ta->topic, DISC_TOPIC_NAME_LEN, false))
+            return ERR_INVALID_PARAM;
+        if (ta->capabilities & ~DISC_CAPS_KNOWN_MASK)
+            return ERR_INVALID_PARAM;
+        if (!isfinite(ta->frequency_hz) || ta->frequency_hz < 0.0)
+            return ERR_INVALID_PARAM;
     }
 
     memcpy(&node->ipv4_address, buf + off, 4); off += 4;
@@ -161,12 +218,12 @@ static int deserialize_beacon(const uint8_t* buf, size_t len,
     memcpy(&wire_port, buf + off, 2); off += 2;
     node->unicast_port = ntohs(wire_port);
 
-    /* Verify CRC32 (covers everything after the 4-byte magic) */
+    /* Verify CRC32 (covers everything after the 4-byte magic).
+     * CRC 只防随机损坏，不是认证（见 discovery.h 信任契约）。 */
     uint32_t received_crc;
     memcpy(&received_crc, buf + off, 4);
     uint32_t computed_crc = crc32(buf + 4, off - 4);
     if (received_crc != computed_crc) {
-        /* Corrupt or truncated packet — silently discard to avoid ghost nodes */
         return ERR_INVALID_PARAM;
     }
 
@@ -178,8 +235,12 @@ static int deserialize_beacon(const uint8_t* buf, size_t len,
 /* 拓扑更新                                                   */
 /* ══════════════════════════════════════════════════════════ */
 
-static void topology_update(DiscoveryManager* dm, const NodeInfo* node,
-                            bool* is_new) {
+/* 返回 0 = 已入拓扑；-1 = 拓扑已满未入（调用方不得假报 joined）。
+ * is_new = 首次出现；revived = 已知节点由死转活。 */
+static int topology_update(DiscoveryManager* dm, const NodeInfo* node,
+                           bool* is_new, bool* revived) {
+    *is_new = false;
+    *revived = false;
     pthread_mutex_lock(&dm->topo_mutex);
 
     /* Find existing or create new */
@@ -196,12 +257,14 @@ static void topology_update(DiscoveryManager* dm, const NodeInfo* node,
         /* New node */
         if (dm->topology.node_count >= DISC_MAX_NODES) {
             pthread_mutex_unlock(&dm->topo_mutex);
-            return;
+            return -1;
         }
         idx = (int)dm->topology.node_count++;
         *is_new = true;
     }
 
+    if (idx >= 0 && !*is_new && !dm->topology.nodes[idx].alive)
+        *revived = true;
     dm->topology.nodes[idx] = *node;
     dm->topology.nodes[idx].last_heartbeat_us = clock_now_us() / 1000ULL;
 
@@ -223,6 +286,7 @@ static void topology_update(DiscoveryManager* dm, const NodeInfo* node,
     }
 
     pthread_mutex_unlock(&dm->topo_mutex);
+    return 0;
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -240,8 +304,10 @@ static void check_timeouts(DiscoveryManager* dm) {
             printf("[discovery:%s] node '%s' (pid=%u) timed out\n",
                    dm->my_name, n->name, n->pid);
             if (dm->change_cb) {
+                /* 传副本：解锁后拓扑内指针可被并发更新覆盖 */
+                NodeInfo dead = *n;
                 pthread_mutex_unlock(&dm->topo_mutex);
-                dm->change_cb(&dm->topology, n, false, dm->change_user_data);
+                dm->change_cb(&dm->topology, &dead, false, dm->change_user_data);
                 pthread_mutex_lock(&dm->topo_mutex);
             }
         }
@@ -301,78 +367,115 @@ static void* beacon_thread_fn(void* arg) {
     return NULL;
 }
 
+void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
+                             size_t len, const struct sockaddr_in* from) {
+    uint8_t msg_type;
+    NodeInfo node;
+    if (discovery_deserialize_beacon(buf, len, &msg_type, &node) != 0) {
+        atomic_fetch_add(&dm->rejected_packets, 1);
+        return;
+    }
+
+    /* Skip our own messages */
+    if (strcmp(node.name, dm->my_name) == 0 && node.pid == dm->my_pid) return;
+
+    /* Fill in source IP：以 recvaddr 为准，不信包内字段 */
+    node.ipv4_address = from->sin_addr.s_addr;
+
+    uint8_t reply[DISC_BEACON_MAX_SIZE];
+    switch (msg_type) {
+        case DISC_MSG_HELLO:
+        case DISC_MSG_HEARTBEAT: {
+            bool is_new = false, revived = false;
+            if (topology_update(dm, &node, &is_new, &revived) != 0) {
+                /* 拓扑已满：不入表、不触发 joined 回调、不假报发现 */
+                atomic_fetch_add(&dm->rejected_packets, 1);
+                return;
+            }
+            if (msg_type == DISC_MSG_HELLO) {
+                printf("[discovery:%s] discovered '%s' (pid=%u, caps=0x%02x, %u topics)\n",
+                       dm->my_name, node.name, node.pid,
+                       node.capabilities, node.topic_count);
+            }
+            /* 新节点/复活才触发 joined：HEARTBEAT 补触发使错过
+             * HELLO 的节点也能被上层感知（自动建连依赖此回调）。 */
+            if ((is_new || revived) && dm->change_cb)
+                dm->change_cb(&dm->topology, &node, true, dm->change_user_data);
+
+            if (msg_type == DISC_MSG_HELLO) {
+                /* 收到新节点 HELLO 时立即回发心跳信标，使双方瞬间完成双向拓扑发现 */
+                int rlen = serialize_beacon(reply, sizeof(reply),
+                                            DISC_MSG_HEARTBEAT, dm);
+                if (rlen > 0) {
+                    sendto(dm->sock_fd, reply, (size_t)rlen, 0,
+                           (const struct sockaddr*)&dm->mcast_addr,
+                           sizeof(dm->mcast_addr));
+                }
+            }
+            break;
+        }
+        case DISC_MSG_GOODBYE: {
+            /* 踢人必须 name+pid+源 IP 三者与拓扑记录一致：
+             * 旧实现只比 name，一包伪造 GOODBYE 踢任意节点。
+             * CRC 不是认证，同 IP 同 pid 的冒充仍在信任边界外
+             * （见 discovery.h），但随手伪造已被挡住。 */
+            NodeInfo left;
+            bool matched = false;
+            pthread_mutex_lock(&dm->topo_mutex);
+            for (uint32_t i = 0; i < dm->topology.node_count; i++) {
+                NodeInfo* n = &dm->topology.nodes[i];
+                if (strcmp(n->name, node.name) == 0 &&
+                    n->pid == node.pid &&
+                    n->ipv4_address == node.ipv4_address) {
+                    if (n->alive) {
+                        n->alive = false;
+                        left = *n;
+                        matched = true;
+                    }
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&dm->topo_mutex);
+            if (matched) {
+                printf("[discovery:%s] '%s' left gracefully\n",
+                       dm->my_name, left.name);
+                /* 回调在锁外：旧实现持 topo_mutex 调回调，
+                 * 回调里 copy_topology 即死锁。 */
+                if (dm->change_cb)
+                    dm->change_cb(&dm->topology, &left, false,
+                                  dm->change_user_data);
+            } else {
+                atomic_fetch_add(&dm->rejected_packets, 1);
+            }
+            break;
+        }
+        case DISC_MSG_QUERY: {
+            /* Respond with our HELLO to the unicast address */
+            int rlen = serialize_beacon(reply, sizeof(reply),
+                                        DISC_MSG_HELLO, dm);
+            if (rlen > 0) {
+                sendto(dm->sock_fd, reply, (size_t)rlen, 0,
+                       (const struct sockaddr*)from, sizeof(*from));
+            }
+            break;
+        }
+    }
+}
+
 static void* recv_thread_fn(void* arg) {
     DiscoveryManager* dm = (DiscoveryManager*)arg;
     uint8_t buf[DISC_BEACON_MAX_SIZE];
-    struct sockaddr_in from_addr;
-    socklen_t from_len = sizeof(from_addr);
 
     while (dm->running) {
+        struct sockaddr_in from_addr;
+        socklen_t from_len = sizeof(from_addr);
         ssize_t n = recvfrom(dm->sock_fd, buf, sizeof(buf), MSG_DONTWAIT,
                              (struct sockaddr*)&from_addr, &from_len);
         if (n <= 0) {
             usleep(100000); /* 100ms poll */
             continue;
         }
-
-        uint8_t msg_type;
-        NodeInfo node;
-        if (deserialize_beacon(buf, (size_t)n, &msg_type, &node) != 0) continue;
-
-        /* Skip our own messages */
-        if (strcmp(node.name, dm->my_name) == 0 && node.pid == dm->my_pid) continue;
-
-        /* Fill in source IP */
-        node.ipv4_address = from_addr.sin_addr.s_addr;
-
-        switch (msg_type) {
-            case DISC_MSG_HELLO: {
-                bool is_new = false;
-                topology_update(dm, &node, &is_new);
-                printf("[discovery:%s] discovered '%s' (pid=%u, caps=0x%02x, %u topics)\n",
-                       dm->my_name, node.name, node.pid,
-                       node.capabilities, node.topic_count);
-                if (dm->change_cb)
-                    dm->change_cb(&dm->topology, &node, true, dm->change_user_data);
-
-                /* 收到新节点 HELLO 时立即回发心跳信标，使双方瞬间完成双向拓扑发现 */
-                int rlen = serialize_beacon(buf, sizeof(buf), DISC_MSG_HEARTBEAT, dm);
-                if (rlen > 0) {
-                    sendto(dm->sock_fd, buf, (size_t)rlen, 0,
-                           (const struct sockaddr*)&dm->mcast_addr, sizeof(dm->mcast_addr));
-                }
-                break;
-            }
-            case DISC_MSG_HEARTBEAT: {
-                bool is_new = false;
-                topology_update(dm, &node, &is_new);
-                break;
-            }
-            case DISC_MSG_GOODBYE: {
-                pthread_mutex_lock(&dm->topo_mutex);
-                for (uint32_t i = 0; i < dm->topology.node_count; i++) {
-                    if (strcmp(dm->topology.nodes[i].name, node.name) == 0) {
-                        dm->topology.nodes[i].alive = false;
-                        printf("[discovery:%s] '%s' left gracefully\n",
-                               dm->my_name, node.name);
-                        if (dm->change_cb)
-                            dm->change_cb(&dm->topology, &node, false, dm->change_user_data);
-                        break;
-                    }
-                }
-                pthread_mutex_unlock(&dm->topo_mutex);
-                break;
-            }
-            case DISC_MSG_QUERY: {
-                /* Respond with our HELLO to the unicast address */
-                int rlen = serialize_beacon(buf, sizeof(buf), DISC_MSG_HELLO, dm);
-                if (rlen > 0) {
-                    sendto(dm->sock_fd, buf, (size_t)rlen, 0,
-                           (const struct sockaddr*)&from_addr, sizeof(from_addr));
-                }
-                break;
-            }
-        }
+        discovery_handle_packet(dm, buf, (size_t)n, &from_addr);
     }
     return NULL;
 }
@@ -472,6 +575,7 @@ DiscoveryManager* discovery_create(const char* node_name, uint8_t capabilities) 
     dm->mcast_addr.sin_addr.s_addr = inet_addr(DISC_MULTICAST_GROUP);
 
     atomic_init(&dm->mcast_done, 0);
+    atomic_init(&dm->rejected_packets, 0);
     if (pthread_create(&dm->mcast_thread, NULL, mcast_join_fn, dm) == 0) {
         dm->mcast_thread_live = 1;
         for (int i = 0; i < 30 && !atomic_load(&dm->mcast_done); i++)
@@ -796,6 +900,11 @@ int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth) {
 
     printf("[discovery:%s] auto-created %d IPC channels\n", dm->my_name, created);
     return created;
+}
+
+uint64_t discovery_rejected_packets(const DiscoveryManager* dm) {
+    if (!dm) return 0;
+    return atomic_load(&((DiscoveryManager*)dm)->rejected_packets);
 }
 
 int discovery_find_publishers(const TopologyGraph* g, const char* topic,

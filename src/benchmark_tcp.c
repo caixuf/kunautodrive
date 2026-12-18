@@ -209,7 +209,8 @@ static int pair_start(LoopbackPair* p, uint16_t base_port) {
             return -1;
         }
 
-        if (net_transport_bridge_topic(p->sender, BENCH_TOPIC) != 0) {
+        if (net_transport_bridge_topic(p->sender, BENCH_TOPIC) != 0 ||
+            net_transport_allow_inbound_topic(p->receiver, BENCH_TOPIC) != 0) {
             pair_destroy(p);
             return -1;
         }
