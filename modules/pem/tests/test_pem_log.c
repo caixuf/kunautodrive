@@ -426,6 +426,63 @@ int main(void) {
         rmdir(dir);
     }
 
+    /* R8 truncation: external truncate of the same inode must not
+     * write past a zero hole reporting clean (reviewer probe:
+     * write, truncate(path,0), write, close all rc=0 over a
+     * corrupt file). Recovery into a fresh segment, loss latched.
+     * Truncate-then-close and external append likewise. */
+    {
+        char base7[160];
+        snprintf(base7, sizeof(base7), "%s_truncated", base);
+        CHECK(pem_log_open(&log, base7, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 16000, 16000,
+                            "before_truncate", values, true) == 0);
+        char trunc_path[sizeof(log.current_path)];
+        snprintf(trunc_path, sizeof(trunc_path), "%s", log.current_path);
+        CHECK(truncate(trunc_path, 0) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 16001, 16001,
+                            "after_truncate", values, false) == 0);
+        CHECK(log.truncated_recoveries == 1);
+        CHECK(strcmp(trunc_path, log.current_path) != 0);
+        char rec7[sizeof(log.current_path)];
+        snprintf(rec7, sizeof(rec7), "%s", log.current_path);
+        CHECK(stat(rec7, &st) == 0 &&
+              st.st_size == (off_t)PEM_RECORD_SIZE);
+        CHECK(pem_log_close(&log) != 0);  /* truncated record lost */
+        remove(trunc_path);
+        remove(rec7);
+
+        /* Truncate after last write: close itself must not be clean. */
+        CHECK(pem_log_open(&log, base7, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 16002, 16002,
+                            "close_truncate", values, true) == 0);
+        snprintf(trunc_path, sizeof(trunc_path), "%s", log.current_path);
+        CHECK(truncate(trunc_path, 0) == 0);
+        CHECK(pem_log_close(&log) != 0);
+        remove(trunc_path);
+
+        /* External append (size beyond accounted bytes) is the
+         * same integrity break, not free extra evidence. */
+        CHECK(pem_log_open(&log, base7, 300, 100 * 1024 * 1024, 8,
+                           1024 * 1024) == 0);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 16003, 16003,
+                            "before_append", values, true) == 0);
+        snprintf(trunc_path, sizeof(trunc_path), "%s", log.current_path);
+        FILE* af = fopen(trunc_path, "ab");
+        CHECK(af);
+        CHECK(fwrite("garbage!", 1, 8, af) == 8);
+        fclose(af);
+        CHECK(pem_log_write(&log, PEM_RECORD_SYSTEM, 0, 16004, 16004,
+                            "after_append", values, false) == 0);
+        CHECK(log.truncated_recoveries == 1);
+        snprintf(rec7, sizeof(rec7), "%s", log.current_path);
+        CHECK(pem_log_close(&log) != 0);
+        remove(trunc_path);
+        remove(rec7);
+    }
+
     puts("PEM log protocol PASS");
     return 0;
 }

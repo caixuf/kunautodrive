@@ -125,6 +125,18 @@ static struct {
     float loss_alpha;     /* EMA 平滑系数 */
 } g;
 
+/* 输入锁（⑯ R8 learner 锁落地，评估结论：值得做且便宜）：
+ * 回调线程写锁存特征/到达戳/has_*，execute 线程 push_sample 读，
+ * health/status 线程读新鲜度——此前全无锁，撕裂读可把新特征配
+ * 旧时间戳（或反之）绕过新鲜度/对齐门。静态 mutex 永不销毁，
+ * cleanup 后回调/health 仍可安全取锁判 accepting。锁序：
+ * input -> buf（push_sample）；do_train_step 的 model -> buf 与
+ * input 不嵌套；status 两锁顺序取放不嵌套。回调只在锁内做
+ * 字段赋值，解析在锁外。 */
+static pthread_mutex_t g_input_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_accepting_inputs;  /* init 成功后置 1，cleanup 先清 */
+static int g_learner_initialized;  /* 防未 cleanup 重 init 泄漏/双订阅 */
+
 /* ── 订阅回调 ────────────────────────────────────────────────── */
 
 /* 有界拷贝再解析（⑯ R6）：消息 data 不保证 NUL 结尾，旧实现直接
@@ -163,12 +175,18 @@ static void on_fusion(const Message* msg, void* user_data) {
              learner_fusion_valid(jv->valuedouble, jy->valuedouble,
                                   jh->valuedouble, jr->valuedouble);
     if (ok) {
-        g.ego_v = jv->valuedouble;
-        g.ego_y = jy->valuedouble;
-        g.ego_heading = jh->valuedouble;
-        g.ego_yaw_rate = jr->valuedouble;
-        g.fusion_rx_us = clock_now_monotonic_wall_us();
-        g.has_fusion = 1;
+        double v = jv->valuedouble, y = jy->valuedouble;
+        double h = jh->valuedouble, r = jr->valuedouble;
+        pthread_mutex_lock(&g_input_mutex);
+        if (g_accepting_inputs) {
+            g.ego_v = v;
+            g.ego_y = y;
+            g.ego_heading = h;
+            g.ego_yaw_rate = r;
+            g.fusion_rx_us = clock_now_monotonic_wall_us();
+            g.has_fusion = 1;
+        }
+        pthread_mutex_unlock(&g_input_mutex);
     }
     cJSON_Delete(root);
 }
@@ -186,9 +204,13 @@ static void on_planning(const Message* msg, void* user_data) {
     if (Trajectory_deserialize(&traj, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0
         && traj.valid && traj.point_count > 0 && traj.point_count <= 64
         && learner_label_valid((double)traj.points[0].v)) {
-        g.planning_target_speed = (double)traj.points[0].v;
-        g.planning_rx_us = clock_now_monotonic_wall_us();
-        g.has_planning = 1;
+        pthread_mutex_lock(&g_input_mutex);
+        if (g_accepting_inputs) {
+            g.planning_target_speed = (double)traj.points[0].v;
+            g.planning_rx_us = clock_now_monotonic_wall_us();
+            g.has_planning = 1;
+        }
+        pthread_mutex_unlock(&g_input_mutex);
     }
 }
 
@@ -196,53 +218,47 @@ static void on_obstacles(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
     ObstacleList list;
-    if (ObstacleList_deserialize(&list, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0) {
-        if (list.count > 128) return;  /* 超容量声明是坏帧 */
-        int n = list.count > 2 ? 2 : list.count;
-        int fi = 0;
-        for (int i = 0; i < n && fi < 2; i++) {
-            if (!learner_obstacle_valid(list.obstacles[i].x,
-                                        list.obstacles[i].y,
-                                        list.obstacles[i].vx,
-                                        list.obstacles[i].confidence))
-                continue;  /* 坏障碍不进特征（⑯ R6 量程门） */
-            double type_f = 0.0;
-            if (list.obstacles[i].type == 3)      type_f = 1.0;
-            else if (list.obstacles[i].type == 4)  type_f = 2.0;
-            if (fi == 0) {
-                g.front0_x = list.obstacles[i].x;
-                g.front0_y = list.obstacles[i].y;
-                g.front0_vx = list.obstacles[i].vx;
-                g.front0_type = type_f;
-                g.front0_confidence = list.obstacles[i].confidence;
-            } else {
-                g.front1_x = list.obstacles[i].x;
-                g.front1_y = list.obstacles[i].y;
-                g.front1_vx = list.obstacles[i].vx;
-                g.front1_type = type_f;
-                g.front1_confidence = list.obstacles[i].confidence;
-            }
-            fi++;
-        }
-        if (n > 0 && fi == 0) {
-            /* 全坏帧不刷新到达时刻、不清旧特征（⑯ R7）：旧实现
-             * 前两条全坏仍续命 obstacles_rx_us 并清零，坏帧同时
-             * 续命+抹证据。旧特征由 build_features 陈旧清零。 */
-            return;
-        }
-        if (fi == 0) {
-            g.front0_x = 0; g.front0_y = 0; g.front0_vx = 0;
-            g.front0_type = 0; g.front0_confidence = 0;
-        }
-        if (fi <= 1) {
-            g.front1_x = 0; g.front1_y = 0; g.front1_vx = 0;
-            g.front1_type = 0; g.front1_confidence = 0;
-        }
-        g.obstacles_rx_us = clock_now_monotonic_wall_us();
-        g.has_obstacles = 1;
+    if (ObstacleList_deserialize(&list, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) != 0)
+        return;  /* 解析失败不置 has_obstacles */
+    if (list.count > 128) return;  /* 超容量声明是坏帧 */
+    /* 扫全表取前两条合法（⑯ R8）：旧实现只看前两条，前两条全坏
+     * 时第三条合法障碍被整帧遮蔽。暂存本地，锁内一次落账。 */
+    double front[2][5];
+    memset(front, 0, sizeof(front));
+    int fi = 0;
+    for (int i = 0; i < (int)list.count && fi < 2; i++)  /* count<=128 已验 */ {
+        if (!learner_obstacle_valid(list.obstacles[i].x,
+                                    list.obstacles[i].y,
+                                    list.obstacles[i].vx,
+                                    list.obstacles[i].confidence))
+            continue;  /* 坏障碍不进特征（⑯ R6 量程门） */
+        double type_f = 0.0;
+        if (list.obstacles[i].type == 3)      type_f = 1.0;
+        else if (list.obstacles[i].type == 4)  type_f = 2.0;
+        front[fi][0] = list.obstacles[i].x;
+        front[fi][1] = list.obstacles[i].y;
+        front[fi][2] = list.obstacles[i].vx;
+        front[fi][3] = type_f;
+        front[fi][4] = list.obstacles[i].confidence;
+        fi++;
+    }
+    if (list.count > 0 && fi == 0) {
+        /* 全坏帧不刷新到达时刻、不清旧特征（⑯ R7）：坏帧同时
+         * 续命+抹证据是旧病。旧特征由 build_features 陈旧清零。 */
         return;
     }
-    /* 解析失败不置 has_obstacles */
+    pthread_mutex_lock(&g_input_mutex);
+    if (g_accepting_inputs) {
+        g.front0_x = front[0][0]; g.front0_y = front[0][1];
+        g.front0_vx = front[0][2]; g.front0_type = front[0][3];
+        g.front0_confidence = front[0][4];
+        g.front1_x = front[1][0]; g.front1_y = front[1][1];
+        g.front1_vx = front[1][2]; g.front1_type = front[1][3];
+        g.front1_confidence = front[1][4];
+        g.obstacles_rx_us = clock_now_monotonic_wall_us();
+        g.has_obstacles = 1;
+    }
+    pthread_mutex_unlock(&g_input_mutex);
 }
 
 static void on_control_cmd(const Message* msg, void* user_data) {
@@ -251,10 +267,14 @@ static void on_control_cmd(const Message* msg, void* user_data) {
     ControlCmd cmd;
     if (ControlCmd_deserialize(&cmd, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size) == 0
         && learner_control_valid(cmd.brake)) {
-        g.ctrl_brake = cmd.brake;
-        g.ctrl_emergency_stop = cmd.emergency_stop ? 1 : 0;
-        g.control_rx_us = clock_now_monotonic_wall_us();
-        g.has_control = 1;
+        pthread_mutex_lock(&g_input_mutex);
+        if (g_accepting_inputs) {
+            g.ctrl_brake = cmd.brake;
+            g.ctrl_emergency_stop = cmd.emergency_stop ? 1 : 0;
+            g.control_rx_us = clock_now_monotonic_wall_us();
+            g.has_control = 1;
+        }
+        pthread_mutex_unlock(&g_input_mutex);
         return;
     }
     cJSON* root = learner_parse_json_bounded(msg);
@@ -264,17 +284,30 @@ static void on_control_cmd(const Message* msg, void* user_data) {
      * 并刷新锁存。mode 只在 brake 合法时作 emergency 辅助判定。 */
     cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "brake");
     int any = 0;
+    double brake = 0.0;
+    int emergency = 0;
     if (cJSON_IsNumber(j) && learner_control_valid(j->valuedouble)) {
-        g.ctrl_brake = j->valuedouble;
+        brake = j->valuedouble;
         any = 1;
+        /* emergency 逐帧判定（⑯ R8）：mode 缺席/非字符串即本帧
+         * 无 emergency 声明，清零。旧实现只在 mode 在场时更新，
+         * 一次 AEB 后生产者改发 brake-only 帧，锁存以新鲜状态
+         * 永久为 1 进训练（可靠性席亲核）。 */
         j = cJSON_GetObjectItemCaseSensitive(root, "mode");
         if (cJSON_IsString(j) && j->valuestring)
-            g.ctrl_emergency_stop = (strstr(j->valuestring, "AEB") || strstr(j->valuestring, "BRAKE")) ? 1 : 0;
+            emergency = (strstr(j->valuestring, "AEB") ||
+                         strstr(j->valuestring, "BRAKE")) ? 1 : 0;
     }
     cJSON_Delete(root);
     if (any) {
-        g.control_rx_us = clock_now_monotonic_wall_us();
-        g.has_control = 1;
+        pthread_mutex_lock(&g_input_mutex);
+        if (g_accepting_inputs) {
+            g.ctrl_brake = brake;
+            g.ctrl_emergency_stop = emergency;
+            g.control_rx_us = clock_now_monotonic_wall_us();
+            g.has_control = 1;
+        }
+        pthread_mutex_unlock(&g_input_mutex);
     }
 }
 
@@ -317,8 +350,10 @@ static void build_features_v2(float feat[LEARNER_FEAT_DIM], uint64_t now_us) {
 
 /* ── 样本缓冲管理 ──────────────────────────────────────────────── */
 
-static void push_sample(void) {
-    if (!g.has_fusion || !g.has_planning) return;
+/* 调用方不持锁；本函数全程持 input 锁读锁存快照（⑯ R8），
+ * buf_mutex 在其内嵌套（锁序 input -> buf）。 */
+static void push_sample_locked(void) {
+    if (!g_accepting_inputs || !g.has_fusion || !g.has_planning) return;
     uint64_t now_us = clock_now_monotonic_wall_us();
     /* 新鲜度 + 对齐门（⑯ R6 learner 第一刀）：has_* 锁存永不失效
      * 是旧病根——断流后同一帧陈旧特征 20 Hz 复制进缓冲训练。
@@ -367,6 +402,12 @@ static void push_sample(void) {
     g.buf_head = (g.buf_head + 1) % g.buf_size;
     if (g.buf_count < g.buf_size) g.buf_count++;
     pthread_mutex_unlock(&g.buf_mutex);
+}
+
+static void push_sample(void) {
+    pthread_mutex_lock(&g_input_mutex);
+    push_sample_locked();
+    pthread_mutex_unlock(&g_input_mutex);
 }
 
 /* ── Mini-batch SGD 训练步 ─────────────────────────────────────── */
@@ -572,12 +613,21 @@ static int learner_execute(TaskBase* task) {
              * 与样本缓冲同报，health 同口径。 */
             {
                 uint64_t now_us = clock_now_monotonic_wall_us();
+                pthread_mutex_lock(&g_input_mutex);
+                int fusion_fresh = learner_fresh(
+                    now_us, g.fusion_rx_us, LEARNER_MAX_INPUT_AGE_US);
+                int planning_fresh = learner_fresh(
+                    now_us, g.planning_rx_us, LEARNER_MAX_INPUT_AGE_US);
+                int emergency = g.ctrl_emergency_stop;
+                pthread_mutex_unlock(&g_input_mutex);
+                /* emergency 锁存显形（⑯ R8）：此前只进特征不可
+                 * 外部观测，AEB 锁存续命无从发现。 */
+                cJSON_AddNumberToObject(s_root, "ctrl_emergency_stop",
+                                        emergency ? 1 : 0);
                 cJSON_AddNumberToObject(s_root, "fusion_fresh",
-                    learner_fresh(now_us, g.fusion_rx_us,
-                                  LEARNER_MAX_INPUT_AGE_US) ? 1 : 0);
+                                        fusion_fresh ? 1 : 0);
                 cJSON_AddNumberToObject(s_root, "planning_fresh",
-                    learner_fresh(now_us, g.planning_rx_us,
-                                  LEARNER_MAX_INPUT_AGE_US) ? 1 : 0);
+                                        planning_fresh ? 1 : 0);
             }
             cJSON_AddStringToObject(s_root, "save_path", g.save_path);
             char* s = cJSON_PrintUnformatted(s_root);
@@ -628,9 +678,14 @@ static const char* s_outputs[] = {
 
 static NodePlugin s_plugin;
 
-static int learner_init(MessageBus* bus, Transport* transport,
-                        DiscoveryManager* discovery, Scheduler* scheduler,
-                        const char* params_json) {
+/* 调用方（learner_init wrapper）持 input 锁且已确认未初始化：
+ * memset 清上一世全部锁存（⑯ R8 跨 init 残留：has 标志与 rx_us、
+ * 计数/宽限锚同批清零），旧订阅回调在锁外等待后见
+ * accepting=0 丢弃，不会把上一世帧写进新一世。 */
+static int learner_init_locked(MessageBus* bus, Transport* transport,
+                               DiscoveryManager* discovery,
+                               Scheduler* scheduler,
+                               const char* params_json) {
     (void)bus;
     memset(&g, 0, sizeof(g));
     g.transport   = transport;
@@ -794,7 +849,16 @@ static int learner_init(MessageBus* bus, Transport* transport,
     cfg.max_frequency_hz = 1000000.0 / 50000.0;  /* 20 Hz 采样循环 */
     cfg.enable_stats     = true;
     if (task_base_init(&g.taskbase, &learner_vtable, &cfg) != 0) {
+        /* 订阅已注册：回滚退订+释放，不留悬空回调（⑯ R8）。 */
         LOG_WARN("learner", "task_base_init failed");
+        transport_unsubscribe(transport, "fusion/localization", on_fusion);
+        transport_unsubscribe(transport, "planning/trajectory", on_planning);
+        transport_unsubscribe(transport, "perception/obstacles", on_obstacles);
+        transport_unsubscribe(transport, "control/cmd", on_control_cmd);
+        free(g.sample_buf);
+        g.sample_buf = NULL;
+        pthread_mutex_destroy(&g.buf_mutex);
+        pthread_mutex_destroy(&g.model_mutex);
         return -1;
     }
 
@@ -804,6 +868,28 @@ static int learner_init(MessageBus* bus, Transport* transport,
              g.cfg_full_finetune ? "full-finetune" : "top-layer-only",
              g.save_path);
     return 0;
+}
+
+static int learner_init(MessageBus* bus, Transport* transport,
+                        DiscoveryManager* discovery, Scheduler* scheduler,
+                        const char* params_json) {
+    pthread_mutex_lock(&g_input_mutex);
+    if (g_learner_initialized) {
+        /* 未 cleanup 重 init 会泄漏 sample_buf、重初始化在用
+         * mutex、重复订阅（⑯ R8）。显式拒绝，不静默叠加。 */
+        pthread_mutex_unlock(&g_input_mutex);
+        LOG_ERROR("learner", "init without cleanup rejected");
+        return -1;
+    }
+    g_accepting_inputs = 0;
+    int rc = learner_init_locked(bus, transport, discovery, scheduler,
+                                 params_json);
+    if (rc == 0) {
+        g_learner_initialized = 1;
+        g_accepting_inputs = 1;
+    }
+    pthread_mutex_unlock(&g_input_mutex);
+    return rc;
 }
 
 static int learner_start(void) {
@@ -827,6 +913,23 @@ static void learner_stop(void) {
 }
 
 static void learner_cleanup(void) {
+    pthread_mutex_lock(&g_input_mutex);
+    if (!g_learner_initialized) {
+        pthread_mutex_unlock(&g_input_mutex);
+        return;  /* init 失败/重复 cleanup：无资源可释放 */
+    }
+    /* 先停收再退订（⑯ R8）：在途回调取锁后见 accepting=0 丢弃，
+     * 不会写进即将释放的状态；退订后不再有新回调。 */
+    g_accepting_inputs = 0;
+    g_learner_initialized = 0;
+    Transport* transport = g.transport;
+    pthread_mutex_unlock(&g_input_mutex);
+    if (transport) {
+        transport_unsubscribe(transport, "fusion/localization", on_fusion);
+        transport_unsubscribe(transport, "planning/trajectory", on_planning);
+        transport_unsubscribe(transport, "perception/obstacles", on_obstacles);
+        transport_unsubscribe(transport, "control/cmd", on_control_cmd);
+    }
     /* stop() 已 join 线程；此处再 task_stop 一次作幂等保险（STOPPED 态直接
      * 返回 0），随后释放 TaskBase 资源（互斥锁等）。 */
     task_stop(&g.taskbase);
@@ -838,12 +941,18 @@ static void learner_cleanup(void) {
         pthread_mutex_unlock(&g.model_mutex);
         if (ret == 0)
             LOG_INFO("learner", "final save → %s (step=%d)", g.save_path, g.train_step);
-        else if (ret == -2)
+        else if (ret == -2) {
+            /* 与周期保存同分账（⑯ R8：旧 final save -2 只打日志
+             * 不进 save_durability_failures）。 */
+            g.save_durability_failures++;
             LOG_WARN("learner", "final save committed, dir fsync unproven: %s (step=%d)",
                      g.save_path, g.train_step);
-        else
+        } else {
+            g.save_failures++;
+            g.last_save_failed = 1;
             LOG_ERROR("learner", "final save failed: %s (step=%d)",
                       g.save_path, g.train_step);
+        }
     }
     free(g.sample_buf);
     g.sample_buf = NULL;
@@ -857,14 +966,22 @@ static int learner_health(void) {
      * 失败锁存都报不健康，不假装在学。必填源在启动宽限
      * （10s）后仍未到或已恒 stale 同样不健康（⑯ R7 H1：
      * fusion 未接线时样本恒 stale 而 health 报 0 的形态）。 */
-    if (!g.model.loaded) return -1;
-    if (g.last_save_failed) return -1;
+    pthread_mutex_lock(&g_input_mutex);
+    int initialized = g_learner_initialized;
+    int loaded = g.model.loaded;
+    int save_failed = g.last_save_failed;
+    uint64_t init_wall_us = g.init_wall_us;
+    uint64_t fusion_rx_us = g.fusion_rx_us;
+    uint64_t planning_rx_us = g.planning_rx_us;
+    pthread_mutex_unlock(&g_input_mutex);
+    if (!initialized || !loaded) return -1;
+    if (save_failed) return -1;
     uint64_t now_us = clock_now_monotonic_wall_us();
-    if (g.init_wall_us != 0 && now_us >= g.init_wall_us &&
-        now_us - g.init_wall_us > 10000000ULL &&
-        (!learner_fresh(now_us, g.fusion_rx_us,
+    if (init_wall_us != 0 && now_us >= init_wall_us &&
+        now_us - init_wall_us > 10000000ULL &&
+        (!learner_fresh(now_us, fusion_rx_us,
                         LEARNER_MAX_INPUT_AGE_US) ||
-         !learner_fresh(now_us, g.planning_rx_us,
+         !learner_fresh(now_us, planning_rx_us,
                         LEARNER_MAX_INPUT_AGE_US)))
         return -1;
     return 0;

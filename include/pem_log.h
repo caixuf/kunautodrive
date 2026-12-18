@@ -84,6 +84,11 @@ typedef struct {
      * stream_failed instead. */
     uint64_t prune_skipped_locked;
     uint64_t unlinked_recoveries;
+    /* Times this writer found its segment externally truncated
+     * (same inode, size below the flushed byte count, ⑯ R8):
+     * recovered into a fresh segment, loss latched stream_failed.
+     * Struct layout grew — out-of-tree users must recompile. */
+    uint64_t truncated_recoveries;
     bool stream_failed;
     PemLogMutex mutex;
     bool mutex_initialized;
@@ -104,9 +109,10 @@ extern "C" {
  * cleaned up then. Segment ownership is an flock held by the writer
  * for the segment's whole life (⑯ R7): prune never unlinks a
  * segment a live peer owns, whatever its age, and a writer whose
- * segment was unlinked/replaced under it recovers into a fresh
- * segment (latching stream_failed if records were lost) instead of
- * writing into an unlinked inode and reporting success. Windows
+ * segment was unlinked/replaced/externally truncated under it
+ * recovers into a fresh segment (latching stream_failed if records
+ * were lost) instead of writing into an unlinked inode or past a
+ * truncation hole and reporting success (⑯ R8). Windows
  * has neither flock nor inode checks yet — same-base multi-writer
  * there is unprotected and must not be configured. */
 int pem_log_open(PemLog* log, const char* path, uint64_t rotate_sec,
