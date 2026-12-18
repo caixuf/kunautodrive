@@ -1005,6 +1005,22 @@ def main() -> int:
             #   语义判定，不再按名当只读；㉑括号成员间接
             #   调用 (ms->handler)()；㉒attribute 全局声明
             #   剥 __attribute__((...)) 后登记。
+            # R12（R11 两席 8.9/8.9）再收四格：㉓容器装入
+            #   形态全集——memcpy 容器本体、数组 designated
+            #   初始化器、数组结构体元素、复合字面量结构体
+            #   成员链，身份装入不分语法拼写；㉔返回 identity
+            #   派生指针——return 参数本身/成员值/下标取址/
+            #   指针算术/本地中转/三元分支，调用结果直写
+            #   成员/下标与赋值中转同口径，外部 getter 返回
+            #   别名（getenv/strchr/cJSON_GetObjectItem）同；
+            #   ㉕出参 getter 目标语义——discovery/health/
+            #   message_bus/flow_temp_path/auto_tuner 等写
+            #   出参的安全名单名字按出参位置判定，只许本地
+            #   自有目标或逐名登记函数，mutex/cond init/
+            #   destroy、fp_env_init、deflateBound、va_end、
+            #   cJSON_ParseWithLengthOpts 出参同口径；
+            #   ㉖alignas 声明剥离——_Alignas/alignas/_Atomic
+            #   与 attribute/declspec 同口径登记全局。
             # 危险原语/未登记外部调用污染所在函数，再沿
             # 调用+回调边传递；dispatch 分支 body（扣嵌套）
             # 触到污染即副作用分支。POST 副作用集须恰等于
@@ -1175,6 +1191,33 @@ def main() -> int:
                                        "exec_release"},
                 "__atomic_sub_fetch": {"exec_acquire",
                                        "exec_release"},
+                # R12：出参 getter 按出参位置判定（见
+                # _capability_local_ok），只许本地自有目标
+                # 或逐名登记的现存函数；dispatch 段内本地
+                # 缓冲调用不误杀，写 ms 成员即副作用。
+                "discovery_copy_topology": {
+                    "build_sse_json_dyn"},
+                "message_bus_get_stats": {
+                    "build_sse_json_dyn"},
+                "message_bus_get_all_topic_stats": {
+                    "build_sse_json_dyn"},
+                "health_get_all": set(),
+                "auto_tuner_get_all": set(),
+                "flow_temp_path": set(),
+                "pthread_mutex_init": {
+                    "monitor_server_create"},
+                "pthread_cond_init": {
+                    "monitor_server_create"},
+                "pthread_mutex_destroy": {
+                    "monitor_server_destroy"},
+                "pthread_cond_destroy": {
+                    "monitor_server_destroy"},
+                "cJSON_ParseWithLengthOpts": {
+                    "monitor_server_inject_dashboard_json"},
+                "fp_env_init": {"client_thread_fn",
+                                "server_thread_fn"},
+                "deflateBound": {"gzip_compress"},
+                "va_end": {"appendf_dyn"},
             }
             # 状态直写登记（R10）：成员/解引用/下标赋值不经
             # 调用也是副作用。现存函数里写参数成员/出参的
@@ -1335,6 +1378,85 @@ def main() -> int:
                 close_i = _match_delim(seg_code, open_i, "(", ")")
                 return _split_args(seg_str[open_i + 1:close_i])
 
+            def _initializer_leaves(inner):
+                # 初始化器叶子全集（R12）：designated
+                # （[0]=/.field=/field:）与嵌套花括号
+                # （数组结构体 {{ms}}）逐层剥到叶子表达式，
+                # 身份装入判定不分初始化语法拼写。
+                leaves = []
+                for _el in _split_args(inner):
+                    _el = _el.strip()
+                    for _ in range(4):
+                        _dm = _re.match(
+                            r"(?:\[[^\]]*\]|\.[A-Za-z_]\w*)"
+                            r"\s*=\s*|[A-Za-z_]\w*\s*:\s*",
+                            _el)
+                        if not _dm:
+                            break
+                        _el = _el[_dm.end():].strip()
+                    if _el.startswith("{") and \
+                            _match_delim(_el, 0, "{", "}") == \
+                            len(_el) - 1:
+                        leaves.extend(
+                            _initializer_leaves(_el[1:-1]))
+                    elif _el:
+                        leaves.append(_el)
+                return leaves
+
+            def _identity_chain(expr):
+                # 身份链解析（R12）：剥 cast/外层括号后认
+                # &/*& 前缀 + 基名 + 成员/下标链 + 指针算术，
+                # 返回 (前缀, 基名, 链) 或 None。return 参数
+                # 本身/成员值/&p[0]/p+1/&*ms/(ms) 同一判定。
+                _e = expr.strip()
+                for _ in range(6):
+                    if _e.startswith("(") and _match_delim(
+                            _e, 0, "(", ")") == len(_e) - 1:
+                        _e = _e[1:-1].strip()
+                        continue
+                    _cm = _re.match(
+                        r"\(\s*(?:struct\s+\w+\s+|"
+                        r"union\s+\w+\s+|enum\s+\w+\s+|"
+                        r"const\s+|unsigned\s+|signed\s+)*"
+                        r"[A-Za-z_][\w\s]*\*+\s*\)\s*",
+                        _e)
+                    if _cm:
+                        _e = _e[_cm.end():].strip()
+                        continue
+                    break
+                _m = _re.fullmatch(
+                    r"(&\s*\*\s*|\*\s*&\s*|&\s*)?"
+                    r"([A-Za-z_]\w*)"
+                    r"((?:\s*(?:->|\.)\s*\w+"
+                    r"|\s*\[[^\]]*\])*)"
+                    r"(?:\s*[+\-]\s*\d+)?", _e)
+                if not _m:
+                    return None
+                return ((_m.group(1) or "").replace(" ", ""),
+                        _m.group(2), _m.group(3) or "")
+
+            def _container_leaf_alias(leaf, is_array, params,
+                                      alias, globals_,
+                                      alias_returning):
+                # 容器叶子身份装入（R12）：数组元素装成员
+                # 身份、结构体裸参数/取址成员、返回别名
+                # 调用结果都算；本地结构体字段数据拷贝
+                # （d = {ms->y}）不算，不误杀。
+                _call = _re.search(r"\b([A-Za-z_]\w*)\s*\(",
+                                   leaf)
+                if _call and _call.group(1) in alias_returning:
+                    return True
+                _id = _identity_chain(leaf)
+                if not _id:
+                    return False
+                _pre, _root, _chain = _id
+                if is_array and "->" in _chain:
+                    return True
+                if _root not in (params | alias | globals_):
+                    return False
+                return is_array or not _chain or \
+                    _pre.startswith("&")
+
             def _is_primitive(name, seg_str, seg_code, pos):
                 if name in _PRIMITIVES:
                     return True
@@ -1413,18 +1535,40 @@ def main() -> int:
                 if name == "FD_SET":
                     return len(args) > 1 and \
                         _is_local_target(args[1], ctx)
+                # R12 出参位置：discovery/bus 系出参在
+                # arg1 起，health/auto/flow_temp 出参在
+                # arg0（默认分支），parse_opts 出参 arg2。
+                if name in ("discovery_copy_topology",
+                            "message_bus_get_all_topic_stats"):
+                    return len(args) > 1 and \
+                        _is_local_target(args[1], ctx)
+                if name == "message_bus_get_stats":
+                    return len(args) > 1 and all(
+                        a in ("NULL", "0") or
+                        _is_local_target(a, ctx)
+                        for a in args[1:4])
+                if name == "cJSON_ParseWithLengthOpts":
+                    return len(args) > 2 and (
+                        args[2] in ("NULL", "0") or
+                        _is_local_target(args[2], ctx))
                 return _is_local_target(args[0], ctx)
 
             def _strip_attributes(text):
-                # 剥 __attribute__((...))/__declspec(...)
-                # （R11）：声明名提取不被 attribute 尾巴带偏。
+                # 剥 __attribute__((...))/__declspec(...)/
+                # _Alignas(...)/alignas(...)/_Atomic(...)
+                # （R11+R12）：声明名提取不被说明符尾巴带偏，
+                # alignas 全局/静态本地与 attribute 同口径。
                 if "__attribute__" not in text and \
-                        "__declspec" not in text:
+                        "__declspec" not in text and \
+                        "alignas" not in text and \
+                        "_Alignas" not in text and \
+                        "_Atomic" not in text:
                     return text
                 out, i = [], 0
                 while i < len(text):
                     _m = _re.match(
-                        r"__(?:attribute__|declspec)\s*\(",
+                        r"(?:__(?:attribute__|declspec)"
+                        r"|_Alignas|alignas|_Atomic)\s*\(",
                         text[i:])
                     if _m:
                         _open = i + _m.end() - 1
@@ -1435,6 +1579,14 @@ def main() -> int:
                         i += 1
                 return "".join(out)
 
+            # 外部 getter 返回别名（R12）：返回值是入参/
+            # 环境/对象内部指针，赋值中转后写成员/下标
+            # 与返回成员指针同口径，不跨界洗白。
+            _ALIAS_RETURNING_EXTERNAL = {
+                "getenv", "memchr", "strchr", "strrchr",
+                "strstr", "strcasestr", "strpbrk",
+                "cJSON_GetObjectItemCaseSensitive",
+            }
             _OWNED_CALLS = {
                 "open", "fopen", "malloc", "calloc",
                 "cJSON_CreateArray", "cJSON_CreateObject",
@@ -1490,16 +1642,24 @@ def main() -> int:
                 alias, owned = set(), set(arrays)
                 # 匹配列表预计算（R11 性能）：86 变异形态各跑
                 # 一遍分析器，regex 扫描不随传播轮次重复。
-                _container_ms = list(_re.finditer(
-                    r"\b([A-Za-z_]\w*)\s*"
-                    r"(\[[^\]]*\])?\s*=\s*\{([^}]*)\}", body))
+                # 容器初始化器按花括号配平取内文（R12）：
+                # 嵌套 {{ms}}/designated {[0]=...} 不被
+                # 首个 } 截断，叶子判定见 _initializer_leaves。
+                _container_ms = []
+                for _cm0 in _re.finditer(
+                        r"\b([A-Za-z_]\w*)\s*"
+                        r"(\[[^\]]*\])?\s*=\s*\{", body):
+                    _brace = body.index("{", _cm0.start())
+                    _close = _match_delim(body, _brace,
+                                          "{", "}")
+                    _container_ms.append((
+                        _cm0.group(1), bool(_cm0.group(2)),
+                        body[_brace + 1:_close]))
                 _element_ms = list(_re.finditer(
-                    r"\b([A-Za-z_]\w*)\s*"
-                    r"(\[[^\]]*\]|->\s*[A-Za-z_]\w*"
-                    r"|\.[A-Za-z_]\w*)\s*=(?!=)\s*"
-                    r"(&?\s*[A-Za-z_]\w*"
-                    r"(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
-                    r"\s*;", body))
+                    r"\b([A-Za-z_]\w*)"
+                    r"((?:\s*\[[^\]]*\]"
+                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)+)"
+                    r"\s*=(?!=)\s*([^;]+);", body))
                 _memcpy_args = [
                     _call_args(body_str, body, _mm.start())
                     for _mm in _re.finditer(
@@ -1515,53 +1675,64 @@ def main() -> int:
                     # 本身即别名（close(fds[0])/a[0]->running
                     # 不再算本地自有）。数据拷贝（下标 RHS/
                     # 数值/字符串）不算身份装入。
-                    for _cm in _container_ms:
-                        _cname = _cm.group(1)
+                    for _cname, _is_arr, _inner in \
+                            _container_ms:
                         if _cname not in locals_:
                             continue
-                        for _el in _split_args(_cm.group(3)):
-                            # 数组元素装成员身份算别名；本地
-                            # 结构体字段数据拷贝不算（字段值
-                            # 拷贝 ubiquitous，身份装入只认
-                            # 裸参数/全局/别名元素）。
-                            if _re.fullmatch(
-                                    r"&?\s*[A-Za-z_]\w*"
-                                    r"(?:\s*(?:->|\.)\s*"
-                                    r"[A-Za-z_]\w*)*", _el) and (
-                                    ("->" in _el and _cm.group(2))
-                                    or set(_re.findall(
-                                        r"[A-Za-z_]\w*", _el)) & (
-                                        params | alias | globals_)
-                                    and "->" not in _el
-                                    and "." not in _el):
-                                alias.add(_cname)
-                                owned.discard(_cname)
+                        if any(_container_leaf_alias(
+                                _el, _is_arr or
+                                _cname in arrays, params,
+                                alias, globals_,
+                                alias_returning)
+                               for _el in
+                               _initializer_leaves(_inner)):
+                            alias.add(_cname)
+                            owned.discard(_cname)
                     for _em in _element_ms:
-                        _ename, _erhs = _em.group(1), _em.group(3)
-                        _subscript = _em.group(2).startswith("[")
-                        if _ename in locals_ and (
-                                ("->" in _erhs and _subscript)
-                                or (set(_re.findall(
-                                    r"[A-Za-z_]\w*", _erhs)) & (
-                                    params | alias | globals_)
-                                    and "->" not in _erhs
-                                    and "." not in _erhs)):
+                        # 元素赋值链全集（R12）：hs[0].m=ms、
+                        # a[0]=ms->ptr、h.p=ms 都算身份装入；
+                        # d.x=ms->y 字段数据拷贝不算。
+                        _ename = _em.group(1)
+                        _chain, _erhs = _em.group(2), \
+                            _em.group(3).strip()
+                        if _ename not in locals_:
+                            continue
+                        _call = _re.search(
+                            r"\b([A-Za-z_]\w*)\s*\(", _erhs)
+                        _id = _identity_chain(_erhs)
+                        if (_call and _call.group(1) in
+                                alias_returning) or (_id and (
+                                ("[" in _chain and
+                                 "->" in _id[2]) or
+                                (_id[1] in (params | alias |
+                                            globals_) and
+                                 (not _id[2] or
+                                  "[" in _chain or
+                                  _id[0].startswith("&"))))):
                             alias.add(_ename)
                             owned.discard(_ename)
-                    # memcpy(&标量, &成员/参数) 身份一跳（R11）：
-                    # 目标标量此后是别名，close(f) 不洗白。
-                    # 数组数据拷贝不算（char buf 填数据仍自有）。
+                    # memcpy 身份一跳（R11+R12）：&标量目标
+                    # 与容器本体目标（memcpy(ps,&ms)、
+                    # memcpy(&hs,&ms)）此后都是别名，
+                    # free(ps[0])/close(f) 不洗白。源须是
+                    # &身份形态，数据拷贝 memcpy(buf,path)
+                    # 不算（char buf 填数据仍自有）。
                     for _ma in _memcpy_args:
                         if not _ma or len(_ma) < 2:
                             continue
                         _dm = _re.fullmatch(
-                            r"&\s*([A-Za-z_]\w*)", _ma[0])
-                        if _dm and _dm.group(1) in locals_ and (
-                                "->" in _ma[1] or set(_re.findall(
-                                    r"[A-Za-z_]\w*", _ma[1])) & (
-                                    params | alias | globals_)):
-                            alias.add(_dm.group(1))
-                            owned.discard(_dm.group(1))
+                            r"(&\s*)?([A-Za-z_]\w*)", _ma[0])
+                        _sid = _identity_chain(_ma[1])
+                        if _dm and _dm.group(2) in locals_ and \
+                                (_dm.group(1) or
+                                 _dm.group(2) in arrays) and \
+                                _sid and \
+                                _sid[0].startswith("&") and (
+                                    "->" in _sid[2] or
+                                    _sid[1] in (params | alias |
+                                                globals_)):
+                            alias.add(_dm.group(2))
+                            owned.discard(_dm.group(2))
                     for _am in _assign_ms:
                         _name, _rhs = _am.group(1), _am.group(2)
                         if _name not in locals_:
@@ -1570,10 +1741,34 @@ def main() -> int:
                             r"\b([A-Za-z_]\w*)\s*\(", _rhs)
                         if _call and _call.group(1) in \
                                 alias_returning:
-                            # 返回成员指针（R11）：调用结果是
-                            # 参数派生别名，*p 写/free(p) 污染。
-                            alias.add(_name)
-                            owned.discard(_name)
+                            # 返回 identity 派生指针（R11+R12）：
+                            # 调用结果是参数派生别名，*p 写/
+                            # free(p) 污染。外部 getter 实参
+                            # 只引用本地自有（strchr(本地数组)/
+                            # cJSON_Get(本地 root)）结果是本地
+                            # 别名不误杀；getenv 无实参根，
+                            # 环境别名恒算。
+                            _ext_local = False
+                            if _call.group(1) in \
+                                    _ALIAS_RETURNING_EXTERNAL \
+                                    and _call.group(1) != \
+                                    "getenv":
+                                _a = _call_args(
+                                    body_str, body,
+                                    _am.start(2) +
+                                    _call.start()) or []
+                                _aids = set(_re.findall(
+                                    r"\b([A-Za-z_]\w*)\b",
+                                    " ".join(_a)))
+                                _ext_local = not (
+                                    "->" in " ".join(_a) or
+                                    _aids & (params | alias |
+                                             globals_))
+                            if _ext_local:
+                                owned.add(_name)
+                            else:
+                                alias.add(_name)
+                                owned.discard(_name)
                             continue
                         if _call and _call.group(1) in _OWNED_CALLS:
                             owned.add(_name)
@@ -1609,6 +1804,29 @@ def main() -> int:
             def _is_local_target(expr, ctx):
                 params, locals_, arrays, alias, owned = ctx
                 _e = expr.strip()
+                # 复合字面量容器（R12）：叶子装参数/成员
+                # 身份即非本地，叶子只装本地自有才算本地。
+                if "{" in _e:
+                    _b = _e.index("{")
+                    _inner = _e[_b + 1:_match_delim(
+                        _e, _b, "{", "}")]
+                    _leaves = [_identity_chain(_el)
+                               for _el in
+                               _initializer_leaves(_inner)]
+                    if any(_id and (_id[1] in
+                                    (params | alias) or
+                                    "->" in _id[2])
+                           for _id in _leaves):
+                        return False
+                    if any(_id and _id[1] in
+                           (locals_ | arrays | owned)
+                           for _id in _leaves):
+                        return True
+                # 自有调用结果作目标（snprintf(read_file())
+                # 类）算本地；未知/getter 调用结果不算。
+                _cm = _re.match(r"([A-Za-z_]\w*)\s*\(", _e)
+                if _cm:
+                    return _cm.group(1) in _OWNED_CALLS
                 _e = _re.sub(r"^\(\s*[A-Za-z_][\w\s\*]*\)\s*",
                              "", _e)
                 if _re.fullmatch(r"&[A-Za-z_]\w*", _e):
@@ -1635,6 +1853,25 @@ def main() -> int:
                 params, locals_, arrays, alias, owned = ctx
                 e = expr.strip()
                 e = _re.sub(r"^(?:return|else|do)\b\s*", "", e)
+                # 复合字面量结构体成员链（R12）：
+                # ((struct H){ms}).p->running 叶子装参数
+                # 身份即状态写，与复合字面量数组同口径；
+                # 叶子只装本地自有不误杀。
+                if "{" in e:
+                    _b = e.index("{")
+                    _inner = e[_b + 1:_match_delim(
+                        e, _b, "{", "}")]
+                    _leaves = [_identity_chain(_el)
+                               for _el in
+                               _initializer_leaves(_inner)]
+                    if any(_id and (_id[1] in
+                                    (params | alias) or
+                                    "->" in _id[2] or
+                                    _id[1] not in locals_)
+                           for _id in _leaves):
+                        return True
+                    if any(_id for _id in _leaves):
+                        return False
                 indirect = False
                 for _ in range(12):
                     e = e.strip()
@@ -1670,9 +1907,15 @@ def main() -> int:
                     return indirect
                 _base, _rest = _m.group(1), e[_m.end():].strip()
                 if _rest.startswith("("):
-                    # *helper(...) 解引用写：调用结果身份
-                    # 未知即状态写，自有调用（malloc 等）除外。
-                    return indirect and _base not in _OWNED_CALLS
+                    # 调用结果直写（R11+R12）：*helper()=、
+                    # helper()->x=、helper()[0]= 身份未知
+                    # 即状态写（返回 identity/成员/getter
+                    # 别名不跨界洗白），自有调用除外。
+                    _close = _match_delim(_rest, 0, "(", ")")
+                    _after = _rest[_close + 1:].strip()
+                    return (indirect or _after.startswith(
+                        ("->", ".", "["))) and \
+                        _base not in _OWNED_CALLS
                 if _rest.startswith(("->", ".", "[")):
                     indirect = True
                 if not indirect:
@@ -1686,9 +1929,11 @@ def main() -> int:
                 _depth, _i = 0, pos
                 while _i > 0:
                     _c = seg[_i - 1]
-                    if _c in ")]":
+                    if _c in ")]}":
                         _depth += 1
                     elif _c in "([{":
+                        # 复合字面量花括号整段进左值（R12）；
+                        # 语句块 { 在深度 0 处仍是边界。
                         if _depth == 0:
                             break
                         _depth -= 1
@@ -1715,7 +1960,7 @@ def main() -> int:
                     if _target_classify(
                             _lhs_before(seg, _m.start()), ctx):
                         return True
-                    _after = seg[_m.end():_m.end() + 120]
+                    _after = seg[_m.end():_m.end() + 160]
                     _am = _re.match(
                         r"\s*((?:\(\s*\*\s*[A-Za-z_]\w*\s*\)"
                         r"|\(\s*[A-Za-z_][\w\s\*]*\)\s*"
@@ -1723,6 +1968,23 @@ def main() -> int:
                         r"(?:\s*(?:->|\.)\s*[A-Za-z_]\w*"
                         r"|\s*\[[^\]]*\])*)", _after)
                     if _am and _target_classify(_am.group(1), ctx):
+                        return True
+                    # 前缀 ++ 调用/复合字面量链（R12）：
+                    # ++nt_h(ms)->counter、++((struct H)
+                    # {ms}).p->counter 按平衡扫描取目标。
+                    _tgt, _depth = [], 0
+                    for _ch in _after.strip():
+                        if _ch in "([{":
+                            _depth += 1
+                        elif _ch in ")]}":
+                            if _depth == 0:
+                                break
+                            _depth -= 1
+                        elif _depth == 0 and _ch in ";,":
+                            break
+                        _tgt.append(_ch)
+                    if _tgt and _target_classify(
+                            "".join(_tgt), ctx):
                         return True
                 return False
 
@@ -1874,55 +2136,230 @@ def main() -> int:
                             _global_inits[_gname] = _re.findall(
                                 r"\b([A-Za-z_]\w*)\b", _rhs)
                 _globals.discard("kSensitiveRoutes")
-                # 返回成员指针（R11）：helper 返回参数成员
-                # 地址/参数派生指针/全局地址，调用结果即
-                # 别名来源（_func_ctx 赋值传播消费）；返回
-                # 自有调用/本地/字面不算。传递闭包迭代。
-                _alias_returning = set()
-                _func_params = {}
+                # 返回 identity 派生指针（R11+R12）：helper
+                # 返回参数本身/成员值/&p[0]/p+1/&*ms/(ms)/
+                # 本地中转/三元分支/全局地址，调用结果即
+                # 别名来源（_func_ctx 赋值传播消费，直写链
+                # 由 _target_classify 调用结果判定兜底）；
+                # 返回自有调用/本地自有/算术长度不算
+                # （sse_flatten 返回长度不误伤）。本地中转
+                # 别名按赋值/容器/元素/memcpy 装入传播，
+                # 与 _func_ctx 同口径，传递闭包迭代。
+                _alias_returning = set(
+                    _ALIAS_RETURNING_EXTERNAL)
+                _ret_cache = {}
                 for _fn, (_a, _b) in funcs.items():
                     _bd = code[_a:_b]
-                    _func_params[_fn] = _sig_params(
-                        _bd[_bd.index("(") + 1:
+                    _ret_cache[_fn] = (
+                        _bd,
+                        _sig_params(_bd[
+                            _bd.index("(") + 1:
                             _match_delim(_bd, _bd.index("("),
-                                         "(", ")")])
-                for _ in range(4):
-                    for _fn, (_a, _b) in funcs.items():
-                        if _fn in _alias_returning:
-                            continue
-                        for _rm in _re.finditer(
-                                r"\breturn\s+([^;]+);",
-                                code[_a:_b]):
-                            _expr = _rm.group(1).strip()
+                                         "(", ")")]),
+                        [m.group(1).strip() for m in
+                         _re.finditer(r"\breturn\s+([^;]+);",
+                                      _bd)],
+                        None)
+                def _local_alias_scan(_fn):
+                    # 本地中转别名集（缓存原始匹配，传播
+                    # 随 _alias_returning 迭代重算集合逻辑）。
+                    _bd, _params, _rets, _raw = \
+                        _ret_cache[_fn]
+                    if _raw is None:
+                        _containers = []
+                        for _cm0 in _re.finditer(
+                                r"\b([A-Za-z_]\w*)\s*"
+                                r"(\[[^\]]*\])?\s*=\s*\{",
+                                _bd):
+                            _brace = _bd.index(
+                                "{", _cm0.start())
+                            _containers.append((
+                                _cm0.group(1),
+                                bool(_cm0.group(2)),
+                                _bd[_brace + 1:
+                                    _match_delim(
+                                        _bd, _brace,
+                                        "{", "}")]))
+                        _raw = (
+                            _containers,
+                            [(m.group(1), m.group(2),
+                              m.group(3).strip())
+                             for m in _re.finditer(
+                                 r"\b([A-Za-z_]\w*)"
+                                 r"((?:\s*\[[^\]]*\]"
+                                 r"|\s*(?:->|\.)\s*"
+                                 r"[A-Za-z_]\w*)+)"
+                                 r"\s*=(?!=)\s*([^;]+);",
+                                 _bd)],
+                            [(m.group(1), m.group(2).strip())
+                             for m in _re.finditer(
+                                 r"\b([A-Za-z_]\w*)\s*"
+                                 r"=(?!=)\s*([^;]+);", _bd)],
+                            [_call_args(_bd, _bd, m.start())
+                             for m in _re.finditer(
+                                 r"\b(?:memcpy|memmove)"
+                                 r"\s*\(", _bd)])
+                        _ret_cache[_fn] = (_bd, _params,
+                                           _rets, _raw)
+                    _alias = set()
+                    for _ in range(4):
+                        for _cname, _is_arr, _inner in \
+                                _raw[0]:
+                            if _cname in _params or \
+                                    _cname in _globals:
+                                continue
+                            if any(_container_leaf_alias(
+                                    _el, _is_arr, _params,
+                                    _alias, _globals,
+                                    _alias_returning)
+                                   for _el in
+                                   _initializer_leaves(
+                                       _inner)):
+                                _alias.add(_cname)
+                        for _ename, _chain, _erhs in _raw[1]:
+                            if _ename in _params or \
+                                    _ename in _globals:
+                                continue
                             _call = _re.search(
                                 r"\b([A-Za-z_]\w*)\s*\(",
-                                _expr)
-                            if _call and _call.group(1) in \
-                                    _alias_returning:
-                                _alias_returning.add(_fn)
-                                break
-                            if _call:
+                                _erhs)
+                            _id = _identity_chain(_erhs)
+                            if (_call and _call.group(1) in
+                                    _alias_returning) or \
+                                    (_id and (
+                                        ("[" in _chain and
+                                         "->" in _id[2]) or
+                                        (_id[1] in (
+                                            _params | _alias |
+                                            _globals) and
+                                         (not _id[2] or
+                                          "[" in _chain or
+                                          _id[0].startswith(
+                                              "&"))))):
+                                _alias.add(_ename)
+                        for _ma in _raw[3]:
+                            if not _ma or len(_ma) < 2:
                                 continue
-                            # 只认指针身份形态：&成员/成员链/
-                            # 裸参数/(T*)链/参数±字面量；算术/
-                            # 比较/整数 cast 返回值不是别名
-                            # （sse_flatten 返回长度不误伤）。
-                            if _re.fullmatch(
-                                    r"(?:\(\s*[A-Za-z_][\w\s]*"
-                                    r"\*+\s*\)\s*)?&?\s*"
-                                    r"[A-Za-z_]\w*"
-                                    r"(?:\s*(?:->|\.)\s*\w+"
-                                    r"|\s*\[[^\]]*\])*"
-                                    r"(?:\s*[+\-]\s*\d+)?",
-                                    _expr) and (
-                                    "->" in _expr or set(
+                            _dm = _re.fullmatch(
+                                r"(&\s*)?([A-Za-z_]\w*)",
+                                _ma[0])
+                            _sid = _identity_chain(_ma[1])
+                            if _dm and _sid and \
+                                    _sid[0].startswith("&") \
+                                    and ("->" in _sid[2] or
+                                         _sid[1] in (
+                                             _params | _alias |
+                                             _globals)):
+                                _alias.add(_dm.group(2))
+                        for _name, _rhs in _raw[2]:
+                            if _name in _params or \
+                                    _name in _globals:
+                                continue
+                            _call = _re.search(
+                                r"\b([A-Za-z_]\w*)\s*\(",
+                                _rhs)
+                            if _call and _call.group(1) in \
+                                    _OWNED_CALLS:
+                                continue
+                            if (_call and _call.group(1) in
+                                    _alias_returning and not (
+                                        _call.group(1) in
+                                        _ALIAS_RETURNING_EXTERNAL
+                                        and _call.group(1) !=
+                                        "getenv" and
+                                        "->" not in _rhs and not
+                                        set(_re.findall(
+                                            r"\b([A-Za-z_]"
+                                            r"\w*)\b", _rhs)) & (
+                                            _params | _alias |
+                                            _globals))) or \
+                                    "->" in _rhs or set(
                                         _re.findall(
-                                            r"[A-Za-z_]\w*",
-                                            _expr)) & (
-                                        _func_params[_fn]
-                                        | _globals)):
-                                _alias_returning.add(_fn)
+                                            r"\b([A-Za-z_]"
+                                            r"\w*)\b", _rhs)) & (
+                                        _params | _alias |
+                                        _globals):
+                                _alias.add(_name)
+                    return _alias
+                def _return_identity(_expr, _params,
+                                     _local_alias):
+                    # 三元/逗号分支任一 identity 即别名；
+                    # 调用只认 alias-returning/外部 getter；
+                    # 身份链根须参数/全局/本地中转别名，
+                    # 未知根成员链 fail-safe 同认。
+                    _e = _expr.strip()
+                    _depth, _q = 0, -1
+                    for _i, _ch in enumerate(_e):
+                        if _ch in "([{":
+                            _depth += 1
+                        elif _ch in ")]}":
+                            _depth -= 1
+                        elif _ch == "?" and _depth == 0:
+                            _q = _i
+                            break
+                    if _q >= 0:
+                        _rest = _e[_q + 1:]
+                        _depth, _colon = 0, -1
+                        for _i, _ch in enumerate(_rest):
+                            if _ch in "([{":
+                                _depth += 1
+                            elif _ch in ")]}":
+                                _depth -= 1
+                            elif _ch == ":" and _depth == 0:
+                                _colon = _i
                                 break
+                        if _colon >= 0:
+                            return _return_identity(
+                                _rest[:_colon], _params,
+                                _local_alias) or \
+                                _return_identity(
+                                    _rest[_colon + 1:],
+                                    _params, _local_alias)
+                    _parts = _split_args(_e)
+                    if len(_parts) > 1:
+                        return _return_identity(
+                            _parts[-1], _params, _local_alias)
+                    _call = _re.match(
+                        r"(?:\(\s*[A-Za-z_][\w\s]*\*+"
+                        r"\s*\)\s*)?([A-Za-z_]\w*)\s*\(",
+                        _e)
+                    if _call:
+                        return _call.group(1) in \
+                            _alias_returning
+                    _id = _identity_chain(_e)
+                    if not _id:
+                        return False
+                    return _id[1] in (_params | _globals |
+                                      _local_alias) or \
+                        "->" in _id[2]
+                for _ in range(4):
+                    _changed = False
+                    for _fn in funcs:
+                        if _fn in _alias_returning:
+                            continue
+                        _bd, _params, _rets, _ = \
+                            _ret_cache[_fn]
+                        if not _rets:
+                            continue
+                        _local_alias = None
+                        for _expr in _rets:
+                            # 本地中转扫描只在返回根不是
+                            # 参数/全局时才需要（性能）。
+                            _id0 = _identity_chain(_expr)
+                            if _id0 and _id0[1] not in (
+                                    _params | _globals) and \
+                                    "->" not in _id0[2]:
+                                if _local_alias is None:
+                                    _local_alias = \
+                                        _local_alias_scan(_fn)
+                            if _return_identity(
+                                    _expr, _params,
+                                    _local_alias or set()):
+                                _alias_returning.add(_fn)
+                                _changed = True
+                                break
+                    if not _changed:
+                        break
                 # 宏体（R11）：#define 宏体同口径扫副作用，
                 # 对象式宏把语句藏进宏体、引用点只剩裸名
                 # 不再逃逸。续行先拼合，注释已剥。
@@ -3046,6 +3483,203 @@ def main() -> int:
                  '    if (strcmp(path, "/api/newtool") == 0) {'
                  " char buf[8]; ((char*)buf)[0] = 1;"
                  ' snprintf(buf, sizeof(buf), "x");'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
+                # R12 两席残口形态：容器装入拼写全集、
+                # 返回 identity 派生、出参 getter、alignas。
+                ("memcpy-container-free",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " void* ps[1]; memcpy(ps, &ms, sizeof(ms));"
+                 " free(ps[0]); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("designated-array-close",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " int fds[1] = { [0] = ms->listen_fd };"
+                 " close(fds[0]); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("compound-struct-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " ((struct H){ms}).p->running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("compound-struct-desig-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " ((struct H){.p = ms}).p->running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("array-struct-init",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " struct { MonitorServer* m; } hs[1] ="
+                 " {{ms}}; hs[0].m->running = false; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("array-struct-assign",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " struct { MonitorServer* m; } hs[1];"
+                 " hs[0].m = ms; hs[0].m->running = false;"
+                 " }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-identity-member",
+                 "static MonitorServer* nt_h(MonitorServer* ms)"
+                 " { return ms; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " nt_h(ms)->running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-arith-member",
+                 "static MonitorServer* nt_h(MonitorServer* ms)"
+                 " { return ms + 0; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " nt_h(ms)->running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-deref-member",
+                 "static MonitorServer* nt_h(MonitorServer* ms)"
+                 " { return &*ms; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " nt_h(ms)->running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-local-member-assign",
+                 "static char* nt_h(MonitorServer* ms) {"
+                 " char* b = ms->buf; return b; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " char* q = nt_h(ms); q[0] = 1;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-buf-subscript",
+                 "static char* nt_h(MonitorServer* ms) {"
+                 " return ms->buf; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " nt_h(ms)[0] = 1;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-ternary-member",
+                 "static MonitorServer* nt_h(MonitorServer* ms)"
+                 " { return ms ? ms : NULL; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " nt_h(ms)->running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-prefix-inc",
+                 "static MonitorServer* nt_h(MonitorServer* ms)"
+                 " { return ms; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " ++nt_h(ms)->counter;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("getter-cjson-write-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " cJSON_GetObjectItemCaseSensitive"
+                 "(ms->root, \"x\")->valueint = 1;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("getenv-assign-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " char* q = getenv(\"X\"); q[0] = 1;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("out-discovery-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " discovery_copy_topology(ms->discovery,"
+                 " &ms->topo); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("out-health-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " health_get_all(ms->hsnaps, 8); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("out-bus-stats-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " message_bus_get_stats(ms->bus, &ms->pub,"
+                 " &ms->del, &ms->drop);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("out-flow-temp-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " flow_temp_path(ms->buf, 8, \"x\");"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("out-auto-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " auto_tuner_get_all(ms->buf, 8);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("mutex-init-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " pthread_mutex_init(&ms->cached_mutex,"
+                 " NULL); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("alignas-global",
+                 "static _Alignas(8) int g_a;\n"
+                 "static void run_tool(void) { g_a++; }\n",
+                 _get_branch, _stream_anchor, True),
+                ("alignas-global-cxx",
+                 "static alignas(8) int g_a;\n"
+                 "static void run_tool(void) { g_a++; }\n",
+                 _get_branch, _stream_anchor, True),
+                ("alignas-static-local",
+                 "static void run_tool(void) {"
+                 " static _Alignas(8) int n; n++; }\n",
+                 _get_branch, _stream_anchor, True),
+                ("out-local-flow-readonly", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " char buf[64];"
+                 " flow_temp_path(buf, sizeof(buf), \"x\");"
+                 " snprintf(buf, sizeof(buf), \"y\");"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
+                ("compound-local-readonly", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " struct H { int* p; }; int v = 0;"
+                 " ((struct H){&v}).p[0] = 1;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
+                ("strchr-local-helper-readonly",
+                 "static void run_tool(void) { char buf[8];"
+                 " char* q = strchr(buf, 'x');"
+                 " if (q) q[0] = 1; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("return-length-readonly",
+                 "static size_t nt_h(MonitorServer* ms) {"
+                 " return ms->len; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " size_t n = nt_h(ms); char buf[8];"
+                 " snprintf(buf, sizeof(buf), \"%zu\", n);"
                  " return finish_response(fd,"
                  " client_keep_alive); }\n",
                  _stream_anchor, False),
