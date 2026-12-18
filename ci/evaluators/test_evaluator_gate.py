@@ -2193,6 +2193,133 @@ def run_all_checks() -> int:
           any("kept publishing" in x for x in _f49),
           str(_f49)[:300])
 
+    print("\n[50] ⑩ R19 负例：首帧尾窗内扫描 / 锚绑轴身份")
+    # 首帧落在尾窗起点之后（永久 fault 触发 8s、尾窗
+    # 起点 10s、首帧 11s/15s）：旧口径 _win_ok 要求
+    # 尾窗起点前有样本，尾窗内增长整段不扫、dropped>0
+    # 判发生成立（可靠性席亲跑，有限 fault 同逃）。
+    # 尾窗段扫描独立判增长；平坦对照不误杀。
+    for _lag50, _pairs50 in [
+            (11, [(11, 110), (12, 130), (15, 170), (19, 190)]),
+            (15, [(15, 150), (16, 170), (19, 190)])]:
+        _f50 = _score34(
+            _scn_fault,
+            _fault_custom([(_epoch49 + _t, _p)
+                           for _t, _p in _pairs50]),
+            _log_with(_marker_anchor(5, _epoch49)))
+        check(f"first frame lag {_lag50}s inside tail window "
+              "growth FAILs despite dropped>0",
+              any("kept publishing" in x for x in _f50),
+              str(_f50)[:300])
+    _f50 = _score34(
+        _scn47,
+        _fault_custom([(11, 110), (12, 125), (13, 125),
+                       (15, 125)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("finite fault first frame inside tail growth FAILs",
+          any("kept publishing" in x for x in _f50),
+          str(_f50)[:300])
+    _f50 = _score34(
+        _scn_fault,
+        _fault_custom([(11, 110), (12, 130), (19, 190)]),
+        _log_with(_marker_anchor(5, _epoch49)))
+    check("elapsed axis first frame inside tail growth FAILs",
+          any("kept publishing" in x for x in _f50),
+          str(_f50)[:300])
+    # 对照：首帧尾窗内平坦 dropped>0 成立、dropped=0
+    # 无基线 INCONCLUSIVE；滞后 9s（尾窗起点前有样本）
+    # 增长照常 FAIL
+    _f50 = _score34(
+        _scn_fault,
+        _fault_custom([(_epoch49 + _t, _p) for _t, _p in
+                       [(11, 110), (12, 110), (19, 110)]]),
+        _log_with(_marker_anchor(5, _epoch49)))
+    check("first frame inside tail flat proves via dropped",
+          not any("fault occurrence" in x for x in _f50),
+          str(_f50)[:300])
+    _f50 = _score34(
+        _scn_fault,
+        _fault_custom([(_epoch49 + _t, _p) for _t, _p in
+                       [(11, 110), (12, 110), (19, 110)]]),
+        _log_with(_marker_anchor(0, _epoch49)))
+    check("first frame inside tail flat without dropped is "
+          "INCONCLUSIVE",
+          any("no publishing baseline" in x for x in _f50),
+          str(_f50)[:300])
+    _f50 = _score34(
+        _scn_fault,
+        _fault_custom([(_epoch49 + _t, _p) for _t, _p in
+                       [(9, 90), (11, 110), (12, 130),
+                        (19, 190)]]),
+        _log_with(_marker_anchor(5, _epoch49)))
+    check("first frame lag 9s tail growth FAILs (control)",
+          any("kept publishing" in x for x in _f50),
+          str(_f50)[:300])
+    # 尾窗内重置+重涨同样段扫描 FAIL
+    _f50 = _score34(
+        _scn_fault,
+        _fault_custom([(_epoch49 + _t, _p) for _t, _p in
+                       [(11, 110), (12, 0), (13, 90),
+                        (19, 90)]]),
+        _log_with(_marker_anchor(5, _epoch49)))
+    check("tail-window reset+regrowth FAILs despite dropped>0",
+          any("kept publishing" in x for x in _f50),
+          str(_f50)[:300])
+    # 锚绑轴身份：elapsed timestamp 轴（原点 0）+ 小
+    # mono 锚（uptime 1/5/15s）旧口径误匹配整体平移，
+    # 增长判发生成立、停滞反被误杀（架构席亲跑）。
+    # 非 offset 轴锚晚于首样本不选锚，保持绝对域。
+    for _mono50 in (1.0, 5.0, 15.0):
+        _f50 = _score34(
+            _scn47, _fault_custom(_grow48),
+            _log_with(_marker_anchor(5, _epoch49,
+                                     mono_s=_mono50)))
+        check(f"elapsed axis growth with small mono anchor "
+              f"{_mono50:.0f} FAILs",
+              any("kept publishing" in x for x in _f50),
+              str(_f50)[:300])
+    for _mono50 in (5.0, 15.0):
+        _f50 = _score34(
+            _scn47, _fault_custom(_base45),
+            _log_with(_marker_anchor(0, _epoch49,
+                                     mono_s=_mono50)))
+        check(f"elapsed axis stall with small mono anchor "
+              f"{_mono50:.0f} proves fault",
+              not any("fault occurrence" in x for x in _f50),
+              str(_f50)[:300])
+    # 对照：mono 小轴 epoch=5 首样本 8（锚在原点之前）
+    # 照常相对化判增长
+    _f50 = _score34(
+        _scn47,
+        _fault_custom([(5.0 + _t, _p) for _t, _p in
+                       [(3, 30), (7, 70), (8, 80), (10, 80),
+                        (11, 120), (12, 120), (19, 120)]]),
+        _log_with(_marker_anchor(5, _epoch49, mono_s=5.0)))
+    check("mono small axis epoch 5 first sample 8 growth FAILs",
+          any("kept publishing" in x for x in _f50),
+          str(_f50)[:300])
+    # t_demo 绝对域不参与锚匹配/集群平移：t_demo 停滞
+    # + mono=15 + 无声明时长旧口径集群平移判损坏
+    _td50 = _fault_custom(_base45)
+    for _s50 in _td50:
+        _s50["t_demo"] = _s50["timestamp"]
+    _f50 = _score34(
+        _scn47nodur, _td50,
+        _log_with(_marker_anchor(0, _epoch49, mono_s=15.0)))
+    check("t_demo stall with small mono anchor and no "
+          "declared duration proves fault",
+          not any("fault occurrence" in x for x in _f50),
+          str(_f50)[:300])
+    _td50 = _fault_custom(_grow48)
+    for _s50 in _td50:
+        _s50["t_demo"] = _s50["timestamp"]
+    _f50 = _score34(
+        _scn47nodur, _td50,
+        _log_with(_marker_anchor(5, _epoch49, mono_s=15.0)))
+    check("t_demo growth with small mono anchor FAILs",
+          any("kept publishing" in x for x in _f50),
+          str(_f50)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

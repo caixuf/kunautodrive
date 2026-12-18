@@ -1767,7 +1767,12 @@ def _sample_time_identity(sample: dict) -> float | None:
     fault_start_unix_s/mono_s），不取首样本原点——
     monitor 首帧滞后无界，首样本当原点会把证据窗口
     整体平移滞后量；offset 轴锚缺失/矛盾整条
-    INCONCLUSIVE。
+    INCONCLUSIVE。⑩ R19: 锚匹配绑轴的时钟身份——
+    只认 timestamp 来源轴，t_demo 绝对域不参与锚
+    匹配/集群平移；非 offset 轴锚晚于首样本与
+    elapsed 轴同量级歧义（小 mono 锚误匹配），
+    不选锚、保持 elapsed 绝对域。首帧落在尾窗内
+    时尾窗段扫描独立判增长，不靠尾窗起点前样本。
     """
     return _sample_time_identity_source(sample)[0]
 
@@ -3979,12 +3984,24 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                             scenario, criteria, expected_duration_s)
                     _domain_cap = (_run_domain
                                    + _FAULT_TIME_DOMAIN_MARGIN_S)
-                    _axis_ids = [
-                        _v for _v, _src in
+                    # ⑩ R19: 锚匹配绑轴的时钟身份——只认
+                    # timestamp 来源轴。t_demo 是已历秒数
+                    # 绝对域，不参与锚匹配/集群平移：旧
+                    # 口径 t_demo 轴 + 小 mono 锚（uptime
+                    # 15s）被选为轴锚、集群整体平移 -15，
+                    # t_demo 证据不平移却拿平移后的集群
+                    # 端判越界，真停滞整条 INCONCLUSIVE
+                    # （架构席亲跑）。
+                    _axis_pairs = [
+                        (_v, _src) for _v, _src in
                         (_sample_time_identity_source(_s)
                          for _s in samples) if _v is not None]
-                    _axis_origin = min(_axis_ids) if _axis_ids \
-                        else None
+                    _axis_ts_ids = [_v for _v, _src in _axis_pairs
+                                    if _src == "timestamp"]
+                    _axis_td_ids = [_v for _v, _src in _axis_pairs
+                                    if _src == "t_demo"]
+                    _axis_origin = min(_axis_ts_ids) \
+                        if _axis_ts_ids else None
                     _axis_offset = bool(
                         _axis_origin is not None
                         and _axis_origin > _domain_cap)
@@ -3994,8 +4011,20 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     # 提交点启动的预启动帧，定位仍按锚），且
                     # 轴内不得混入异尺度身份（相对值超出
                     # ±86400 量级是另一时钟尺度，如 unix 轴
-                    # 混入 elapsed/t_demo 身份）。offset 轴无
+                    # 混入 elapsed 身份）。offset 轴无
                     # 匹配锚即锚缺失/矛盾，整条 INCONCLUSIVE。
+                    # ⑩ R19: 「能把样本落进运行域」只是量级
+                    # 相容，不是同一时钟的证据——elapsed
+                    # timestamp 轴（原点 0）会被真实 marker
+                    # 的小 mono 锚（开机不久 uptime 1/5/15s）
+                    # 误匹配整体平移，尾窗增长落到触发前
+                    # 判发生成立、真停滞反被误杀（架构席
+                    # 亲跑，双向都错）。非 offset 轴上锚
+                    # 必须不晚于首样本（锚在轴原点之后与
+                    # elapsed 轴不可区分，不选锚、保持
+                    # elapsed 绝对域）；mono 小轴 epoch=5
+                    # 首样本 8、小偏移 epoch=0.5 首样本 3.5
+                    # 锚在原点之前，照常相对化。
                     _anchor_candidates = []
                     for _ag in (13, 14):
                         _raw_anchor = invariant_match.group(_ag)
@@ -4009,11 +4038,18 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 _anchor_val > 0:
                             _anchor_candidates.append(_anchor_val)
                     _axis_anchor = None
-                    if _axis_ids and _anchor_candidates:
+                    if _axis_ts_ids and _anchor_candidates:
                         _best_anchor = None
                         for _cand in _anchor_candidates:
+                            if not _axis_offset and \
+                                    _cand > _axis_origin:
+                                # R19: 非 offset 轴锚晚于首
+                                # 样本即与 elapsed 轴同量级
+                                # 歧义（小 mono 锚误匹配），
+                                # 不选锚平移证据。
+                                continue
                             _rels = [_v - _cand
-                                     for _v in _axis_ids]
+                                     for _v in _axis_ts_ids]
                             if any(_x < -86400.0 or
                                    _x > 86400.0 + _domain_cap
                                    for _x in _rels):
@@ -4034,11 +4070,18 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     _anchor_bad = bool(_axis_offset
                                        and _axis_anchor is None)
                     _axis_cluster_end = None
-                    if not _domain_declared and _axis_ids:
+                    if not _domain_declared and _axis_pairs:
+                        # R19: 集群只认 timestamp 轴（锚相对
+                        # 化同口径）；纯 t_demo 轴认绝对域
+                        # 集群、不被小 mono 锚平移。混合
+                        # 来源时 t_demo 证据仍与 timestamp
+                        # 集群端对账（远期 t_demo 搬移不
+                        # 因来源不同放行，R16 口径不变）。
+                        _cluster_ids = _axis_ts_ids or _axis_td_ids
                         _axis_rel = sorted(
                             _v - _axis_anchor
                             if _axis_anchor is not None else _v
-                            for _v in _axis_ids)
+                            for _v in _cluster_ids)
                         # 锚前预启动帧不定义主轴起点（R18）：
                         # 集群从锚前余量内的首样本起算，远期
                         # 脱节样本仍被 >30s 空洞断裂拦下。
@@ -4447,15 +4490,63 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 if _seg_g > _seg_best[0]:
                                     _seg_best = (_seg_g, _seg_start,
                                                  _pubs[_j][1])
-                        _growth = (_win_ok
-                                   and (_b_cand[-1][1] > _a_cand[-1][1]
-                                        or _seg_best[0] > 0))
+                        # ⑩ R19: 首帧落在尾窗内时段扫描照常
+                        # 判增长——_win_ok 要求尾窗起点前有
+                        # 样本（_a_cand 非空），首帧滞后超过
+                        # 尾窗起点（永久 fault 触发 8s、尾窗
+                        # 起点 10s、首帧 11s/15s，CI 冷启动
+                        # 可 >15s）时尾窗内 pub 持续增长整段
+                        # 不扫，dropped>0 判发生成立，正是
+                        # R5 双写者形态换了首帧位置（可靠性
+                        # 席亲跑，有限 fault 同逃）。尾窗内
+                        # 单调段增长不依赖 _win_ok 的覆盖/
+                        # 跨度要求：增长区间整段在宽限之后，
+                        # 即 fault 窗口内仍在发布。平坦形态
+                        # 不变（dropped>0 成立、dropped=0 无
+                        # 基线 INCONCLUSIVE，不误杀）。尾窗
+                        # 起点恰有样本时以其为段起点（增长
+                        # 区间自宽限末端起，同样无歧义）。
+                        _tail_pubs = [(t, pub) for t, pub in _pubs
+                                      if _tail_start < t
+                                      <= _tail_end + 1e-9]
+                        _tail_seg_best = (0.0, 0.0, 0.0)
+                        if _tail_pubs:
+                            _tail_seed = _tail_pubs[0][1]
+                            if _a_cand and _a_cand[-1][0] \
+                                    >= _tail_start - 1e-9:
+                                _tail_seed = _a_cand[-1][1]
+                                _tail_scan = _tail_pubs
+                            else:
+                                _tail_scan = _tail_pubs[1:]
+                            _tail_seg_start = _tail_seed
+                            _tail_prev = _tail_seed
+                            for _t, _p in _tail_scan:
+                                if _p < _tail_prev:
+                                    _tail_seg_start = 0.0
+                                _tail_g = _p - _tail_seg_start
+                                if _tail_g > _tail_seg_best[0]:
+                                    _tail_seg_best = (
+                                        _tail_g, _tail_seg_start, _p)
+                                _tail_prev = _p
+                            if _tail_seg_best[0] > _seg_best[0]:
+                                _seg_best = _tail_seg_best
+                        _tail_flat = bool(
+                            len(_tail_pubs) >= 2
+                            and _tail_seg_best[0] == 0)
+                        _growth = ((_win_ok
+                                    and (_b_cand[-1][1]
+                                         > _a_cand[-1][1]
+                                         or _seg_best[0] > 0))
+                                   or _tail_seg_best[0] > 0)
                         _stall = _win_ok and not _growth
                         if _growth:
+                            _growth_from = (_a_cand[-1][1]
+                                            if _a_cand
+                                            else _tail_pubs[0][1])
                             failures.append(
                                 "fault occurrence: topic "
                                 f"{_r['topic']} kept publishing in the "
-                                f"fault window (pub {_a_cand[-1][1]:.0f} "
+                                f"fault window (pub {_growth_from:.0f} "
                                 f"-> {_b_cand[-1][1]:.0f}, max in-window "
                                 f"segment {_seg_best[1]:.0f} -> "
                                 f"{_seg_best[2]:.0f}) — declared "
@@ -4467,7 +4558,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                             pass  # per-rule dropped>0，发生成立
                         elif _stall and _baseline:
                             pass  # 基线在动 + 尾窗停滞，发生成立
-                        elif _stall:
+                        elif _stall or (_tail_flat
+                                        and not _baseline):
                             failures.append(
                                 "INCONCLUSIVE [fault occurrence]: topic "
                                 f"{_r['topic']} was silent in the fault "
