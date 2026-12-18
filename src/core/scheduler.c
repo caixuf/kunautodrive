@@ -37,6 +37,12 @@
  *     门查过了不等于对象还活着的窗口关闭；
  *   - 四入口 destroying 判定移入门内锁域（run_loop claim/
  *     task_count/set_choreo_bus+ensure/get_choreo_stats 拷贝）。
+ * R6 收口（两席 9.0/8.9）：
+ *   - set_choreo_bus 半发布中间态可重试：bus 已发布但 ensure
+ *     全拒（destroy 尝试竞态 / bus 订阅表满）时，同 bus 重试
+ *     不再早返回吞掉未建订阅，而是 re-ensure 全部已登记
+ *     topic；订阅面串行锁封并发 ensure/set_bus 的 claim
+ *     在途假成功与换 bus 重置竞态。
  * R3 收口（两席 8.7/8.5）:
  *   - DISPATCH execute 中 unregister 显式 ERR_BUSY 无副作用；
  *     OBSERVE 运行中注销只 detach，转 DISPATCH 被 task 侧
@@ -48,7 +54,9 @@
  *
  * 锁序：lifecycle_mutex > scheduler mutex > task lifecycle_mutex
  * > task mutex；trigger_mutex 在 scheduler mutex 之下或单独持有
- * （持 trigger 可读 task 状态，不得反向取 scheduler mutex）。
+ * （持 trigger 可读 task 状态，不得反向取 scheduler mutex）；
+ * choreo_sub_mutex > scheduler mutex（订阅面串行，只在未持
+ * scheduler/lifecycle 锁时取，ensure 内部短持 scheduler mutex）。
  */
 
 #include "scheduler.h"
@@ -241,6 +249,7 @@ struct Scheduler {
     pthread_mutex_t  monitor_mutex;
     pthread_cond_t   monitor_cv;
     MessageBus*      choreo_bus;          /**< under mutex; must outlive triggers */
+    pthread_mutex_t  choreo_sub_mutex;    /**< serializes set_choreo_bus/ensure whole operation */
     char             subscribed_topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
     int              subscribed_topic_count; /**< under mutex */
 };
@@ -487,6 +496,7 @@ Scheduler* scheduler_create(const SchedulerConfig* config) {
     pthread_mutex_init(&s->monitor_mutex, NULL);
     pthread_cond_init(&s->monitor_cv, NULL);
     pthread_cond_init(&s->destroy_cv, NULL);
+    pthread_mutex_init(&s->choreo_sub_mutex, NULL);
     atomic_init(&s->running, false);
     atomic_init(&s->destroying, false);
     atomic_init(&s->destroy_sealed, false);
@@ -689,6 +699,7 @@ static bool scheduler_destroy_impl(Scheduler* sched) {
     pthread_mutex_destroy(&sched->monitor_mutex);
     pthread_cond_destroy(&sched->monitor_cv);
     pthread_cond_destroy(&sched->destroy_cv);
+    pthread_mutex_destroy(&sched->choreo_sub_mutex);
     free(sched);
     return true;
 }
@@ -1517,10 +1528,18 @@ static void choreo_trigger_callback_impl(const Message* msg, void* user_data) {
 
 /* Ensure exactly one bus subscription per topic for this scheduler,
  * however many entries trigger on it (duplicate subscriptions would
- * multiply-count every trigger). */
-static int ensure_topic_subscribed(Scheduler* sched, const char* topic) {
+ * multiply-count every trigger).
+ *
+ * Caller must hold choreo_sub_mutex for the whole operation:
+ * the slot claim, the lock-free subscribe, and the rollback are
+ * one serialized unit, so a concurrent ensure cannot observe a
+ * claimed-but-not-yet-subscribed slot and report a success that
+ * the first caller's rollback then erases, and a concurrent
+ * set_choreo_bus cannot reset the slot table mid-subscribe. */
+static int ensure_topic_subscribed_locked(Scheduler* sched, const char* topic) {
     /* Caller is api_inflight-counted (set_choreo_bus/trigger_on);
-     * destroying check and slot claim under sched->mutex. */
+     * destroying check and slot claim under sched->mutex, whole
+     * operation under choreo_sub_mutex (lock order sub > sched). */
     pthread_mutex_lock(&sched->mutex);
     if (sched_destroying(sched)) {
         pthread_mutex_unlock(&sched->mutex);
@@ -1573,39 +1592,67 @@ static int ensure_topic_subscribed(Scheduler* sched, const char* topic) {
     return destroying ? ERR_BUSY : 0;
 }
 
+static int ensure_topic_subscribed(Scheduler* sched, const char* topic) {
+    pthread_mutex_lock(&sched->choreo_sub_mutex);
+    int rc = ensure_topic_subscribed_locked(sched, topic);
+    pthread_mutex_unlock(&sched->choreo_sub_mutex);
+    return rc;
+}
+
 static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
     if (!sched) return;
     char topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
     int topic_count = 0;
+    int topic_overflow = 0;
+    /* Serialize the whole publish+subscribe operation against
+     * concurrent set_choreo_bus/trigger_on ensures: the bus
+     * publish, slot-table reset, and per-topic subscribes are
+     * one unit, never interleaved with another bus switch. */
+    pthread_mutex_lock(&sched->choreo_sub_mutex);
     pthread_mutex_lock(&sched->mutex);
     if (sched_destroying(sched)) {
         pthread_mutex_unlock(&sched->mutex);
+        pthread_mutex_unlock(&sched->choreo_sub_mutex);
         fprintf(stderr, "[scheduler] set_choreo_bus refused: destroying\n");
         return;
     }
-    if (sched->choreo_bus == bus) {
-        pthread_mutex_unlock(&sched->mutex);
-        return;
+    if (sched->choreo_bus != bus) {
+        sched->choreo_bus = bus;
+        sched->subscribed_topic_count = 0;
     }
-    sched->choreo_bus = bus;
-    sched->subscribed_topic_count = 0;
-    for (int i = 0; i < sched->entry_count && topic_count < SCHED_MAX_SUBSCRIBED_TOPICS; i++) {
+    /* Same bus is a retry, not a no-op (R6): a previous call may
+     * have published this bus and then had every ensure refused
+     * (destroy attempt claiming mid-subscribe, bus subscriber
+     * table full), leaving registered topics unsubscribed.
+     * Re-ensure all of them; ensure is idempotent per topic, so
+     * already-subscribed topics cost one table lookup.  Without
+     * this, a revived scheduler's choreo surface stays silently
+     * dead and the void API gives the caller no signal. */
+    for (int i = 0; i < sched->entry_count; i++) {
         SchedTaskEntry* e = &sched->entries[i];
         if (!atomic_load(&e->active)) continue;
         for (int t = 0; t < e->trigger_topic_count; t++) {
             bool seen = false;
             for (int k = 0; k < topic_count; k++)
                 if (strcmp(topics[k], e->trigger_topics[t]) == 0) seen = true;
-            if (!seen && topic_count < SCHED_MAX_SUBSCRIBED_TOPICS)
+            if (seen) continue;
+            if (topic_count < SCHED_MAX_SUBSCRIBED_TOPICS)
                 snprintf(topics[topic_count++], 64, "%s", e->trigger_topics[t]);
+            else
+                topic_overflow++;
         }
     }
     pthread_mutex_unlock(&sched->mutex);
     for (int i = 0; i < topic_count; i++) {
-        if (ensure_topic_subscribed(sched, topics[i]) != 0)
+        if (ensure_topic_subscribed_locked(sched, topics[i]) != 0)
             fprintf(stderr, "[scheduler:choreo] subscribe '%s' failed\n",
                     topics[i]);
     }
+    if (topic_overflow > 0)
+        fprintf(stderr, "[scheduler:choreo] %d trigger topic(s) beyond "
+                "subscription cap %d not subscribed\n",
+                topic_overflow, SCHED_MAX_SUBSCRIBED_TOPICS);
+    pthread_mutex_unlock(&sched->choreo_sub_mutex);
 }
 
 static int scheduler_choreo_trigger_on_impl(Scheduler* sched, int task_id, const char* topic) {

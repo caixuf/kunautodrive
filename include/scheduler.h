@@ -233,7 +233,18 @@ int scheduler_start(Scheduler* sched);
  */
 int scheduler_run_loop(Scheduler* sched);
 
-/** Set the message bus for choreo trigger routing. */
+/** Set the message bus for choreo trigger routing.
+ * Subscribes every topic already registered via
+ * scheduler_choreo_trigger_on().  This is a void API: a failed
+ * subscription (bus subscriber table full, or a destroy attempt
+ * claiming mid-subscribe) is logged, the bus stays published,
+ * and the topic stays unsubscribed -- it is NOT silently
+ * treated as done.  Calling again with the same bus re-ensures
+ * every registered topic, so after fixing the cause (freeing
+ * bus slots, or a failed destroy attempt releasing its claim
+ * and the scheduler reviving) a same-bus retry completes the
+ * subscriptions.  Concurrent set/trigger_on calls are
+ * serialized; each topic gets exactly one subscription. */
 void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus);
 
 /** Stop the scheduler and join its monitor and worker threads.

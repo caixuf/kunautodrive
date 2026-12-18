@@ -1729,6 +1729,92 @@ static void test_destroy_races_lifecycle_waiters(void) {
     }
 }
 
+/* ── ② R6：set_choreo_bus 半发布中间态可重试 ─────────────── */
+
+static void noop_bus_callback(const Message* msg, void* user_data) {
+    (void)msg;
+    (void)user_data;
+}
+
+/* Reviewer morphology: set_choreo_bus publishes the bus, then a
+ * destroy attempt claims and every ensure is refused; the attempt
+ * fails, the scheduler revives, and a same-bus retry was swallowed
+ * by the same-bus early return -- choreo permanently silently
+ * dead.  Deterministic injection of the same intermediate state
+ * (bus published, ensure refused, slot rolled back): fill the bus
+ * subscriber table so ensure fails with overflow, then free the
+ * slots and retry with the same bus.  The retry must subscribe. */
+static void test_set_choreo_bus_same_bus_retry(void) {
+    Scheduler* scheduler = make_scheduler();
+    MessageBus* bus = message_bus_create("set-bus-retry-test");
+    CHECK(scheduler != NULL && bus != NULL, "create set-bus-retry");
+    if (!scheduler || !bus) return;
+    TaskBase observe;
+    init_task(&observe, &blocking_vtable, TASK_PRIORITY_NORMAL,
+              "bus-retry-obs");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int oid = scheduler_register_task_ex(scheduler, &observe,
+                                         "bus-retry-obs",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    CHECK(oid >= 0, "register bus-retry observe");
+    /* Topic registered before any bus: subscribed when a bus is set. */
+    CHECK(scheduler_choreo_trigger_on(scheduler, oid, "r6/topic") == 0,
+          "trigger r6/topic before bus");
+    CHECK(task_start(&observe) == 0, "start bus-retry observe");
+    CHECK(scheduler_start(scheduler) == 0, "start bus-retry scheduler");
+
+    /* Fill every bus subscriber slot: ensure must fail. */
+    int filled = 0;
+    for (int i = 0; i < MSG_BUS_MAX_SUBSCRIBERS; i++) {
+        if (message_bus_subscribe(bus, "r6/filler",
+                                  noop_bus_callback, NULL) != 0)
+            break;
+        filled++;
+    }
+    CHECK(filled == MSG_BUS_MAX_SUBSCRIBERS,
+          "bus subscriber table filled for injection");
+    scheduler_set_choreo_bus(scheduler, bus);  /* ensure refused */
+    /* No publish before freeing slots: dispatch reading the
+     * subscriber table vs unsubscribe is message_bus (1b) race
+     * surface, not what this regression is about.  The filled
+     * table check above already proves ensure was refused. */
+    int payload = 1;
+
+    /* Fix the cause, retry with the SAME bus: must re-ensure. */
+    for (int i = 0; i < filled; i++)
+        CHECK(message_bus_unsubscribe(bus, "r6/filler",
+                                      noop_bus_callback) == 0,
+              "free filler subscriber slot");
+    scheduler_set_choreo_bus(scheduler, bus);  /* same-bus retry */
+    message_bus_publish(bus, "r6/topic", "test", &payload,
+                        sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, oid, 1000000) == 0,
+          "same-bus retry subscribes and trigger wakes waiter");
+
+    /* Idempotent: another same-bus call must not double-subscribe
+     * (a duplicate subscription would count the next trigger as
+     * fired+missed instead of fired only). */
+    scheduler_set_choreo_bus(scheduler, bus);
+    ChoreoStats before, after;
+    scheduler_get_choreo_stats(scheduler, oid, &before);
+    message_bus_publish(bus, "r6/topic", "test", &payload,
+                        sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, oid, 1000000) == 0,
+          "trigger after idempotent same-bus call wakes waiter");
+    scheduler_get_choreo_stats(scheduler, oid, &after);
+    CHECK(after.triggers_fired == before.triggers_fired + 1 &&
+          after.triggers_missed == before.triggers_missed,
+          "exactly one subscription after same-bus retries");
+
+    scheduler_stop(scheduler);
+    scheduler_destroy(scheduler);
+    message_bus_destroy(bus);
+    CHECK(task_stop(&observe) == 0, "stop bus-retry observe");
+    CHECK(task_base_destroy(&observe) == 0, "destroy bus-retry observe");
+}
+
+
 int main(void) {
     test_classic_priority_and_shedding();
     test_choreo_accounting_and_shedding();
@@ -1757,6 +1843,7 @@ int main(void) {
     test_destroy_from_worker_retry();
     test_failed_destroy_waiter_revives();
     test_destroy_races_lifecycle_waiters();
+    test_set_choreo_bus_same_bus_retry();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);
