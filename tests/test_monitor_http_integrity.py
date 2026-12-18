@@ -1055,6 +1055,15 @@ def main() -> int:
             # 类进登记，装入/初始化器/dispatch 三面同
             # 口径。三类词法形态抽共享片段单源，不再
             # 各正则自带一份不完整 C 文法子集。
+            # R16（R15 两席 8.9/8.9）再收表达式文法：
+            # 39.容器表达式——任意层括号/&* 抵消/三元
+            # 分支/逗号末操作数容器与正常下标位同口径，
+            # 容器根解析单源供装入/身份/本地目标/目标
+            # 分类共用；40.解引用 cast 中转括号/cast
+            # 层迭代剥离不设上界；41.声明限定符全集
+            # ——_Atomic 前/后置与 _Atomic(T)、typedef
+            # 型名后 const/volatile/restrict、多词内置
+            # 类型进登记，cast 限定符同源。
             # 危险原语/未登记外部调用污染所在函数，再沿
             # 调用+回调边传递；dispatch 分支 body（扣嵌套）
             # 触到污染即副作用分支。POST 副作用集须恰等于
@@ -1108,7 +1117,9 @@ def main() -> int:
                 "health_record_latency", "health_record_stall",
             }
             _KEYWORDS = {"if", "for", "while", "return", "sizeof",
-                         "defined", "else", "switch"}
+                         "defined", "else", "switch",
+                         "_Atomic", "_Alignas", "alignas",
+                         "__attribute__", "__declspec"}
             # 写面原语语义（R9）：名字在 _SAFE_EXTERNAL 里只
             # 表示已知，不表示只读。下列名字只许出现在逐名
             # 登记的现存函数内（响应 IO/stderr 日志/连接与
@@ -1458,7 +1469,13 @@ def main() -> int:
             _ZERO_LIT = r"(?:0[xX]0+|0[bB]0+|0+)(?:[uUlL]+)?"
             _ONE_LIT = (r"(?:0[xX]0*1|0[bB]0*1|0*1)"
                         r"(?:[uUlL]+)?")
-            _QUAL = r"(?:const|volatile|restrict)"
+            _QUAL = r"(?:const|volatile|restrict|_Atomic)"
+            # 声明说明符（R16）：alignas/_Alignas 带参
+            # 说明符与限定符同位进声明登记文法。
+            _DQUAL = (r"(?:const|volatile|restrict|_Atomic|"
+                      r"(?:_Alignas|alignas)\s*\([^()]*\))")
+            _ATTR = (r"__attribute__\s*\(\("
+                     r"(?:[^()]|\([^()]*\))*\)\)")
             # typedef 型名登记表（R15）：_effect_sets 按
             # 全文 typedef 声明填充，(addr)ms 这类非 *_t
             # typedef 整数 cast 查登记表剥离，不只认
@@ -1472,6 +1489,7 @@ def main() -> int:
             # unsigned long const 这类修饰词收尾型名
             # 同认，限定符位置不换拼写逃逸。
             _CAST_PAT = (
+                r"(?:\(\s*_Atomic\s*\([^()]*\)\s*\)\s*|"
                 r"\(\s*(?:(?:struct|union|enum)\s+\w+\s+|"
                 r"(?:" + _QUAL + r"|unsigned|signed|long|"
                 r"short)\s+)*"
@@ -1486,21 +1504,31 @@ def main() -> int:
                 r"(?:unsigned|signed|long|short)"
                 r"(?:\s+(?:unsigned|signed|long|short))*|"
                 r"(?:struct|union|enum)\s+\w+)"
-                r"(?:\s+" + _QUAL + r")*\s*\)\s*")
+                r"(?:\s+" + _QUAL + r")*\s*\)\s*)")
             _CAST_RE = _re.compile(_CAST_PAT)
+            _cast_pat_cache = {}
             def _typedef_cast_pat():
                 # 登记 typedef 型名的 cast 形态（R15）：
                 # (addr)ms/(myptr)ps 与内置型名 cast 同
-                # 口径；无登记时返回永不匹配片段。
+                # 口径；无登记时返回永不匹配片段。登记
+                # 表不变时缓存片段（R16 性能：变异表
+                # 逐形态全量跑分析器，守 CTest 超时）。
                 if not _typedef_names:
                     return r"(?!x)x"
-                _names = "|".join(
-                    _re.escape(_n) for _n in sorted(
-                        _typedef_names, key=len,
-                        reverse=True))
-                return (r"\(\s*(?:" + _QUAL + r"\s+)*"
-                        r"(?:" + _names + r")"
-                        r"(?:\s+" + _QUAL + r")*\s*\)\s*")
+                _key = tuple(sorted(_typedef_names))
+                _pat = _cast_pat_cache.get(_key)
+                if _pat is None:
+                    _names = "|".join(
+                        _re.escape(_n) for _n in sorted(
+                            _typedef_names, key=len,
+                            reverse=True))
+                    _pat = (r"\(\s*(?:" + _QUAL +
+                            r"\s+)*(?:" + _names + r")"
+                            r"(?:\s+" + _QUAL +
+                            r")*\s*\)\s*")
+                    _cast_pat_cache.clear()
+                    _cast_pat_cache[_key] = _pat
+                return _pat
 
             def _cast_pat_full():
                 # 全 cast 片段（含 typedef 登记名），供
@@ -1680,10 +1708,251 @@ def main() -> int:
                     r"([A-Za-z_]\w*)"
                     r"((?:\s*(?:->|\.)\s*\w+"
                     r"|\s*\[[^\]]*\])*)" + _tail, _e)
-                if not _m:
-                    return None
-                return ((_m.group(1) or "").replace(" ", ""),
-                        _m.group(2), _m.group(3) or "")
+                if _m:
+                    return ((_m.group(1) or "").replace(" ", ""),
+                            _m.group(2), _m.group(3) or "")
+                # 容器表达式身份（R16）：0[((ps))]/
+                # 0[&*ps]/(ps?ps:ps)[0] 正则文法子集
+                # 认不全的拼写按容器根解析单源判定，
+                # 与装入侧 _container_roots 同口径。
+                if "[" in _e or "?" in _e or "," in _e:
+                    _roots = _container_roots(_e)
+                    if _roots:
+                        _lead = _e.lstrip()
+                        _pfx = "&" if _lead.startswith("&") \
+                            and not _re.match(
+                                r"&\s*\*", _lead) else \
+                            "*" if _lead.startswith("*") \
+                            and not _re.match(
+                                r"\*\s*&", _lead) else ""
+                        return (_pfx, sorted(_roots)[0],
+                                "[0]" if "[" in _e else "")
+                return None
+
+            def _container_roots(expr, arrays=frozenset(),
+                                 _depth=0):
+                # 容器根解析单源（R16）：任意层括号/cast/
+                # &* 与 *& 抵消/三元分支/逗号末操作数/
+                # 赋值表达式/下标交换与正常下标/成员链/
+                # 指针算术迭代剥离到根名集，不设层数
+                # 上界（深度只防病理嵌套）。下标变量/
+                # 三元条件/成员名不是根，不误标。装入
+                # 扫描、身份链、本地目标、目标分类共用
+                # 同一文法，不再各维护一份子集。
+                if _depth > 16:
+                    return set()
+                _e = expr.strip()
+                if not _e:
+                    return set()
+                # 快路径（R16 性能）：普通成员/已登记
+                # 数组下标根即基名，不走全文法解析。
+                _fm = _re.match(
+                    r"([A-Za-z_]\w*)\s*(?:->|\.)", _e)
+                if _fm:
+                    return {_fm.group(1)}
+                _fm = _re.match(
+                    r"([A-Za-z_]\w*)\s*\[", _e)
+                if _fm and _fm.group(1) in arrays:
+                    return {_fm.group(1)}
+                for _ in range(24):
+                    _e = _e.strip()
+                    if _e.startswith("(") and _match_delim(
+                            _e, 0, "(", ")") == len(_e) - 1:
+                        _e = _e[1:-1].strip()
+                        continue
+                    _stripped = _strip_cast_prefix(_e)
+                    if _stripped is not None:
+                        _e = _stripped
+                        continue
+                    _cm = _re.match(
+                        r"&\s*\*\s*|\*\s*&\s*", _e)
+                    if _cm:
+                        _e = _e[_cm.end():].strip()
+                        continue
+                    if _e[:1] in ("*", "&"):
+                        _e = _e[1:].strip()
+                        continue
+                    break
+                # 赋值表达式容器：(ps = qs)[0] 值即
+                # 两侧同一指针，根取并集。
+                _depth2, _eq = 0, -1
+                for _i, _ch in enumerate(_e):
+                    if _ch in "([{":
+                        _depth2 += 1
+                    elif _ch in ")]}":
+                        _depth2 -= 1
+                    elif _ch == "=" and _depth2 == 0 and \
+                            _e[_i - 1:_i] not in (
+                                "=", "!", "<", ">") and \
+                            _e[_i + 1:_i + 2] != "=":
+                        _eq = _i
+                        break
+                if _eq > 0:
+                    _lhs = _e[:_eq].rstrip(
+                        "+-*/%&|^<> ")
+                    return _container_roots(
+                        _lhs, arrays, _depth + 1) | \
+                        _container_roots(
+                            _e[_eq + 1:], arrays, _depth + 1)
+                # 三元：分支是容器，条件不是（GNU ?:
+                # 条件即值除外）。
+                _depth2, _q = 0, -1
+                for _i, _ch in enumerate(_e):
+                    if _ch in "([{":
+                        _depth2 += 1
+                    elif _ch in ")]}":
+                        _depth2 -= 1
+                    elif _ch == "?" and _depth2 == 0:
+                        _q = _i
+                        break
+                if _q >= 0:
+                    _depth2, _nest, _colon = 0, 0, -1
+                    for _i in range(_q + 1, len(_e)):
+                        _ch = _e[_i]
+                        if _ch in "([{":
+                            _depth2 += 1
+                        elif _ch in ")]}":
+                            _depth2 -= 1
+                        elif _depth2 == 0 and _ch == "?":
+                            _nest += 1
+                        elif _depth2 == 0 and _ch == ":":
+                            if _nest == 0:
+                                _colon = _i
+                                break
+                            _nest -= 1
+                    if _colon >= 0:
+                        _mid = _e[_q + 1:_colon].strip()
+                        _roots = _container_roots(
+                            _e[:_q] if not _mid else _mid,
+                            arrays, _depth + 1)
+                        return _roots | _container_roots(
+                            _e[_colon + 1:], arrays,
+                            _depth + 1)
+                # 逗号：值是末操作数。
+                _depth2, _last = 0, -1
+                for _i, _ch in enumerate(_e):
+                    if _ch in "([{":
+                        _depth2 += 1
+                    elif _ch in ")]}":
+                        _depth2 -= 1
+                    elif _ch == "," and _depth2 == 0:
+                        _last = _i
+                if _last >= 0:
+                    return _container_roots(
+                        _e[_last + 1:], arrays, _depth + 1)
+                # 下标：整数字面量在前是交换位，容器在
+                # 括号内；变量下标 i[ps] 容器是已登记
+                # 数组时同认；其余正常下标容器在前、
+                # 下标表达式不是根。
+                _depth2, _br = 0, -1
+                for _i, _ch in enumerate(_e):
+                    if _ch == "[" and _depth2 == 0:
+                        _br = _i
+                        break
+                    if _ch in "([{":
+                        _depth2 += 1
+                    elif _ch in ")]}":
+                        _depth2 -= 1
+                if _br > 0:
+                    _prefix = _e[:_br].strip()
+                    _inner = _e[_br + 1:_match_delim(
+                        _e, _br, "[", "]")]
+                    if _re.fullmatch(
+                            r"\(?\s*[+-]?\s*" + _INT_LIT +
+                            r"\s*\)?", _prefix):
+                        return _container_roots(
+                            _inner, arrays, _depth + 1)
+                    if _re.fullmatch(
+                            r"[A-Za-z_]\w*", _prefix) and \
+                            _prefix not in arrays:
+                        _iroots = _container_roots(
+                            _inner, arrays, _depth + 1)
+                        if _iroots & set(arrays):
+                            return _iroots
+                    return _container_roots(
+                        _prefix, arrays, _depth + 1)
+                # 成员链：根在成员名前。
+                _depth2 = 0
+                for _i, _ch in enumerate(_e):
+                    if _ch in "([{":
+                        _depth2 += 1
+                    elif _ch in ")]}":
+                        _depth2 -= 1
+                    elif _depth2 == 0 and (
+                            _ch == "." or
+                            _e.startswith("->", _i)):
+                        return _container_roots(
+                            _e[:_i], arrays, _depth + 1)
+                # 指针算术：整数字面量一侧不是根。
+                _depth2, _last = 0, -1
+                for _i, _ch in enumerate(_e):
+                    if _ch in "([{":
+                        _depth2 += 1
+                    elif _ch in ")]}":
+                        _depth2 -= 1
+                    elif _depth2 == 0 and _ch in "+-" \
+                            and _i > 0 and not (
+                                _ch == "-" and
+                                _e[_i + 1:_i + 2] == ">"):
+                        _last = _i
+                if _last > 0:
+                    _left = _e[:_last].strip()
+                    _right = _e[_last + 1:].strip()
+                    if _re.fullmatch(
+                            r"\(?\s*" + _INT_LIT +
+                            r"\s*\)?", _right):
+                        return _container_roots(
+                            _left, arrays, _depth + 1)
+                    if _re.fullmatch(
+                            r"\(?\s*" + _INT_LIT +
+                            r"\s*\)?", _left):
+                        return _container_roots(
+                            _right, arrays, _depth + 1)
+                    return set()
+                if _re.fullmatch(r"[A-Za-z_]\w*", _e) \
+                        and _e not in ("NULL", "true",
+                                       "false"):
+                    return {_e}
+                return set()
+
+            def _generic_assignments(body):
+                # 通用间接装入扫描（R16）：左值以 ] 或 )
+                # 收尾的赋值（下标/括号/三元/逗号容器、
+                # 多层解引用 cast 存入）逐个按容器根
+                # 解析判定，正则装入模式认不全的拼写
+                # 不再逃逸；普通变量/成员赋值已有专
+                # 用扫描，不重复扫保性能。
+                _out = []
+                for _m in _re.finditer(
+                        r"(?<![=!<>+\-*/%&|^])"
+                        r"(<<|>>|[-+*/%&|^])?=(?!=)", body):
+                    _j = _m.start() - 1
+                    while _j >= 0 and body[_j] in " \t":
+                        _j -= 1
+                    if _j < 0 or body[_j] not in "])":
+                        continue
+                    # 提示门控（R16 性能）：普通下标
+                    # 装入已有专用扫描，通用扫描只收
+                    # 括号/三元/逗号/&* 容器拼写。
+                    _seg0 = max(body.rfind(";", 0,
+                                           _m.start()),
+                                body.rfind("{", 0,
+                                           _m.start()),
+                                body.rfind("}", 0,
+                                           _m.start()))
+                    _seg = body[_seg0 + 1:_m.start()]
+                    if not any(_c in _seg
+                               for _c in "(?&,*"):
+                        continue
+                    _lhs = _lhs_before(body, _m.start())
+                    if not _lhs.strip():
+                        continue
+                    _out.append((
+                        _lhs.strip(),
+                        _rhs_trim(
+                            body[_m.end():_m.end() + 800]),
+                        bool(_m.group(1))))
+                return _out
 
             def _value_leaves(expr):
                 # 值叶子全集（R13）：三元/GNU ?: /逗号/
@@ -2108,7 +2377,8 @@ def main() -> int:
                     _ids = _re.findall(r"[A-Za-z_]\w*", _p)
                     _ids = [i for i in _ids if i not in (
                         "const", "unsigned", "signed", "struct",
-                        "enum", "volatile", "void", "static")]
+                        "enum", "volatile", "void", "static",
+                        "restrict", "_Atomic")]
                     if len(_ids) >= 2:
                         params.add(_ids[-1])
                     elif _ids and "*" in _p:
@@ -2137,14 +2407,24 @@ def main() -> int:
                 _decl_ms = list(_re.finditer(
                     r"(?:^|[;{}(\n]\s*)"
                     r"(?:static\s+|extern\s+|register\s+|"
-                    r"auto\s+|_Thread_local\s+|_Atomic\s+|"
-                    r"const\s+|volatile\s+|restrict\s+|"
-                    r"unsigned\s+|signed\s+)*"
-                    r"(?:(?:struct|union|enum)\s+\w+|"
+                    r"auto\s+|_Thread_local\s+|inline\s+|"
+                    r"_Atomic\s+|" + _ATTR + r"\s*|"
+                    r"__declspec\s*\([^()]*\)\s*|"
+                    + _DQUAL + r"\s+)*"
+                    r"(?:_Atomic\s*\([^()]*\)|"
+                    r"(?:struct|union|enum)\s+\w+|"
+                    r"(?:(?:unsigned|signed|long|short|int|"
+                    r"char|void|float|double|bool|_Bool|"
+                    + _QUAL + r")\s+)*"
+                    r"(?:unsigned|signed|long|short|int|"
+                    r"char|void|float|double|bool|_Bool)|"
                     r"[A-Za-z_]\w*)"
-                    r"(?:\s*\*+\s*(?:" + _QUAL + r"\s+)*"
-                    r"\s*|\s+)"
+                    r"(?:(?:\s+(?:" + _DQUAL + r"\s+)*)?"
+                    r"\s*\*+\s*(?:" + _DQUAL + r"\s+)*\s*|"
+                    r"\s+(?:" + _DQUAL + r"\s+)*)"
+                    r"(?:" + _ATTR + r"\s*)?"
                     r"([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*"
+                    r"(?:" + _ATTR + r"\s*)?"
                     r"(?==|;|,|\))", body))
                 for _dm in _decl_ms:
                     locals_.add(_dm.group(1))
@@ -2187,7 +2467,8 @@ def main() -> int:
                                 body[_pos] != ",":
                             break
                         _nm = _re.match(
-                            r",\s*(?:\*+\s*(?:" + _QUAL +
+                            r",\s*(?:(?:" + _DQUAL +
+                            r"\s+)*\*+\s*(?:" + _DQUAL +
                             r"\s+)*)?\s*([A-Za-z_]\w*)\s*"
                             r"(\[[^\]]*\])?\s*(?==|,|;)",
                             body[_pos:])
@@ -2273,6 +2554,24 @@ def main() -> int:
                     r"\b([A-Za-z_]\w*)\s*=(?!=)"
                     r"\s*((?:\(\{.*?\}\)|[^;]+));",
                     body))
+                # 通用间接装入（R16）：容器表达式文法
+                # （任意层括号/&*/三元/逗号容器）与多
+                # 层解引用 cast 存入按容器根解析标记，
+                # 与正则装入模式同口径不设层数上界。
+                _generic_ms = []
+                for _glhs, _grhs, _gcomp in \
+                        _generic_assignments(body):
+                    _groots = _container_roots(
+                        _glhs, arrays) & locals_
+                    if _groots:
+                        _generic_ms.append((
+                            _groots,
+                            "[" in _glhs or
+                            _glhs.lstrip().startswith("*"),
+                            _grhs,
+                            set(_re.findall(
+                                r"[A-Za-z_]\w*", _grhs)),
+                            "->" in _grhs))
                 # 本地指针 points-to（R13）：pp=&q/p=ps/
                 # hp=&h 后经 pp/p/hp 装入身份，被指本地
                 # 容器/标量同进别名账，不一跳洗白。
@@ -2410,6 +2709,14 @@ def main() -> int:
                                     "[" in (_pem.group(2) +
                                             _pem.group(3))):
                             _mark_alias(_pename)
+                    for _groots, _gbr, _grhs, _gids, \
+                            _garrow in _generic_ms:
+                        if (_garrow or _gids & (
+                                params | alias | globals_ |
+                                alias_returning)) and \
+                                _load_alias(_grhs, _gbr):
+                            for _gname in _groots:
+                                _mark_alias(_gname)
                     for _cm1 in _compound_ms:
                         # 复合赋值装入（R13）：fds[0]+=fd、
                         # f|=fd 与直达赋值同口径。
@@ -2556,6 +2863,15 @@ def main() -> int:
                     return _sb not in params and \
                         _sb not in alias and \
                         _sb in (arrays | owned)
+                if "[" in _e or "?" in _e or "&*" in _e \
+                        or "*&" in _e:
+                    _roots = _container_roots(_e, arrays)
+                    if _roots:
+                        return all(
+                            _r not in params and
+                            _r not in alias and
+                            _r in (arrays | owned)
+                            for _r in _roots)
                 _e = _re.sub(r"^\(\s*[A-Za-z_][\w\s\*]*\)\s*",
                              "", _e)
                 if _re.fullmatch(r"&[A-Za-z_]\w*", _e):
@@ -2667,6 +2983,14 @@ def main() -> int:
                     _cb = _swm.group(2)
                     return _cb in params or _cb in alias or \
                         _cb not in locals_
+                if "[" in e or "?" in e or "," in e \
+                        or "&*" in e or "*&" in e:
+                    _roots = _container_roots(e, arrays)
+                    if _roots:
+                        return any(
+                            _r in params or _r in alias or
+                            _r not in locals_
+                            for _r in _roots)
                 _m = _re.match(r"([A-Za-z_]\w*)", e)
                 if not _m:
                     return indirect
@@ -2792,7 +3116,8 @@ def main() -> int:
                             if _i not in (
                                 "struct", "union", "enum",
                                 "const", "volatile",
-                                "restrict", "unsigned",
+                                "restrict", "_Atomic",
+                                "unsigned",
                                 "signed", "long", "short",
                                 "int", "char", "void",
                                 "float", "double", "bool",
@@ -3013,6 +3338,16 @@ def main() -> int:
                                  m.group(3).strip())
                                 for m in _re.finditer(
                                     _cast_elem_pat(), _bd)]
+                        _elems += [
+                            (_gname,
+                             "[0]" if "[" in _glhs or
+                             _glhs.lstrip().startswith("*")
+                             else "",
+                             _grhs)
+                            for _glhs, _grhs, _gcomp in
+                            _generic_assignments(_bd)
+                            for _gname in
+                            _container_roots(_glhs)]
                         _raw = (
                             _containers,
                             _elems,
@@ -4917,6 +5252,61 @@ def main() -> int:
                  _get_branch, _stream_anchor, False),
                 ("decl-ptr-const-local-readonly",
                  "static void run_tool(void) { int v = 3; int* const q = &v; int* ps[1]; ps[0] = q; ps[0][0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("swap-paren2-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[((ps))] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-addr-deref-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[&*ps] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-ternary-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[ps?ps:ps] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-comma-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[(0,ps)] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("normal-ternary-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; (ps?ps:ps)[0] = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-paren2-branch",
+                 "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " void* ps[1]; 0[((ps))] = ms; free(ps[0]);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n", _stream_anchor, True),
+                ("return-ternary-relay",
+                 "static void* nt_h(MonitorServer* ms) { void* ps[1]; (ps?ps:ps)[0] = ms; return ps[0]; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " void* q = nt_h(NULL); free(q);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n", _stream_anchor, True),
+                ("deref-transit-3layer",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; *(void**)((char*)((uintptr_t)ps)) = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("deref-paren-3layer",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; *(void**)(((char*)ps)) = ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("cast-atomic-elem",
+                 "static void run_tool(MonitorServer* ms) { void* a[1]; a[0] = (void*)(uintptr_t _Atomic)ms; free(a[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-typedef-const-elem",
+                 "typedef void* vp;\n"
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; vp const q = ms; ps[0] = q; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("decl-atomic-ptr-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; void* _Atomic q = ms; ps[0] = q; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("swap-paren2-local-readonly",
+                 "static void run_tool(void) { int a[1]; 0[((a))] = 3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("ternary-local-readonly",
+                 "static void run_tool(void) { int a[1]; (a?a:a)[0] = 3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("comma-local-readonly",
+                 "static void run_tool(void) { int a[1]; (0,a)[0] = 3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("decl-atomic-local-readonly",
+                 "static void run_tool(void) { int v = 3; int* _Atomic q = &v; *q = 4; }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
