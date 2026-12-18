@@ -2099,6 +2099,9 @@ static void r7_record(R7Buf* b, uint8_t op, const R7Buf* payload) {
  * 垃圾 / 6 时间窗 0/0 / 7 uncompressed_crc=0。
  * index_mode: 0 正常 / 1 MessageIndex 条目垃圾 / 2 ChunkIndex
  * offset 说谎 / 3 ChunkIndex 尺寸说谎 / 4 SummaryOffset 说谎
+ * / 5 SummaryOffset 组长过短(5) / 6 组长过长吞下一组
+ * / 7 MetadataIndex 假目标(Header) / 8 AttachmentIndex 假目标
+ * / 9 MetadataIndex 真目标 / 10 MetadataIndex name 说谎
  * （双 CRC 均按 crafted 内容重算，索引对账须独立挡住）。 */
 static int r7_build_chunk_file(const char* path, const char* compression,
                                uint32_t crc_xor, uint32_t stats_chunks,
@@ -2195,6 +2198,15 @@ static int r7_build_chunk_file(const char* path, const char* compression,
         r7_u64(&midx, 1001000000ULL); r7_u64(&midx, msg1_off);
     }
     r7_record(&f, 7, &midx);
+    size_t metadata_offset = f.len;
+    size_t metadata_len = 0;
+    if (index_mode == 9 || index_mode == 10) {
+        R7Buf meta = {{0}, 0};
+        r7_str(&meta, "run-info");
+        r7_u32(&meta, 0);  /* metadata map 空 */
+        metadata_len = 9 + meta.len;
+        r7_record(&f, 12, &meta);
+    }
     uint32_t data_crc = test_crc32(f.buf, f.len);
     R7Buf data_end = {{0}, 0};
     r7_u32(&data_end, data_crc);
@@ -2220,13 +2232,29 @@ static int r7_build_chunk_file(const char* path, const char* compression,
     r7_u64(&cidx, inner.len + uncomp_delta +
                   (index_mode == 3 ? 12345ULL : 0));
     r7_record(&f, 8, &cidx);
+    if (index_mode >= 7 && index_mode <= 10) {
+        R7Buf sidx = {{0}, 0};
+        if (index_mode == 9 || index_mode == 10) {
+            r7_u64(&sidx, metadata_offset);
+            r7_u64(&sidx, metadata_len);
+            r7_str(&sidx, index_mode == 10 ? "other-name" : "run-info");
+            r7_record(&f, 13, &sidx);
+        } else {
+            /* 假目标：指向 Header 记录（offset 8），长度/name 自洽
+             * 也不许过——目标 opcode 不是 Metadata/Attachment */
+            r7_u64(&sidx, 8);
+            r7_u64(&sidx, 9 + 4 + 6 + 4 + 7);
+            r7_str(&sidx, "run-info");
+            r7_record(&f, index_mode == 7 ? 13 : 10, &sidx);
+        }
+    }
     size_t stats_offset = f.len;
     R7Buf stats = {{0}, 0};
     r7_u64(&stats, 2);            /* message_count */
     r7_u16(&stats, 1);            /* schema_count */
     r7_u32(&stats, 1);            /* channel_count */
     r7_u32(&stats, 0);            /* attachment_count */
-    r7_u32(&stats, 0);            /* metadata_count */
+    r7_u32(&stats, (index_mode == 9 || index_mode == 10) ? 1 : 0);
     r7_u32(&stats, stats_chunks); /* chunk_count */
     r7_u64(&stats, 1000000000ULL);
     r7_u64(&stats, 1001000000ULL);
@@ -2240,7 +2268,10 @@ static int r7_build_chunk_file(const char* path, const char* compression,
     uint8_t group_op = index_mode == 4 ? 8 : 11;
     r7_put(&soff, &group_op, 1);
     r7_u64(&soff, stats_offset);
-    r7_u64(&soff, summary_offset_start - stats_offset);
+    uint64_t group_len = summary_offset_start - stats_offset;
+    if (index_mode == 5) group_len = 5;        /* 截断宣称 */
+    if (index_mode == 6) group_len += 9 + 17;  /* 吞进 SummaryOffset 记录 */
+    r7_u64(&soff, group_len);
     r7_record(&f, 14, &soff);
     size_t footer_pos = f.len;
     R7Buf footer = {{0}, 0};
@@ -2451,8 +2482,11 @@ static void test_r7_mcap_chunk_boundary(void) {
     reader = mcap_reader_open_strict(path);
     ASSERT(reader == NULL, "strict must reject lying message index");
     if (reader) mcap_reader_close(reader);
-    /* ChunkIndex offset/尺寸说谎、SummaryOffset 说谎同口径 */
-    for (int im = 2; im <= 4; im++) {
+    /* ChunkIndex offset/尺寸说谎、SummaryOffset 说谎同口径；
+     * R10: 组长过短/过长、Metadata/AttachmentIndex 假目标与
+     * name 说谎同口径（旧形态只验区间+首字节时照常过 strict） */
+    for (int im = 2; im <= 10; im++) {
+        if (im == 9) continue;
         ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0, im) == 0,
                "build index lie %d", im);
         rc = streaming_rc(path, &seen);
@@ -2462,6 +2496,106 @@ static void test_r7_mcap_chunk_boundary(void) {
         ASSERT(reader == NULL, "strict must reject index lie %d", im);
         if (reader) mcap_reader_close(reader);
     }
+    /* R10: MetadataIndex 真目标（opcode/总长/name 全对）照常接受 */
+    ASSERT(r7_build_chunk_file(path, "", 0, 1, 0, 0, 9) == 0,
+           "build metadata true");
+    rc = streaming_rc(path, &seen);
+    ASSERT(rc == 0 && seen == 2, "metadata true streaming rc=%d seen=%d",
+           rc, seen);
+    reader = mcap_reader_open_strict(path);
+    ASSERT(reader != NULL, "strict must accept true metadata index");
+    if (reader) mcap_reader_close(reader);
+    PASS();
+}
+
+/* R10: 空文件 loop 不忙循环 + 多小 chunk 索引登记预算帽 */
+static void test_r10_empty_loop_and_index_budget(void) {
+    TEST("r10 empty loop returns, chunk index budget caps RSS");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/r10.mcap";
+    McapMessage msg;
+    int rc, seen;
+
+    /* 合法 0 消息文件（writer 直接 close）+ loop：单次 next 须
+     * 返回 0（旧形态 Footer seek 后 continue 无限忙循环） */
+    McapWriter* writer = mcap_writer_open(path, "x-json");
+    ASSERT(writer != NULL, "empty writer open failed");
+    ASSERT(mcap_writer_close(&writer) == 0, "empty writer close failed");
+    McapReader* reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "empty file opens");
+    reader->loop = 1;
+    rc = mcap_reader_next(reader, &msg);
+    ASSERT(rc == 0, "empty loop next must return 0, rc=%d err=%s", rc,
+           mcap_reader_last_error(reader));
+    rc = mcap_reader_next(reader, &msg);
+    ASSERT(rc == 0, "empty loop retry must stay 0, rc=%d", rc);
+    mcap_reader_close(reader);
+    reader = mcap_reader_open_strict(path);
+    ASSERT(reader != NULL, "strict accepts empty file");
+    if (reader) {
+        reader->loop = 1;
+        ASSERT(mcap_reader_next(reader, &msg) == 0,
+               "strict empty loop returns 0");
+        mcap_reader_close(reader);
+    }
+
+    /* crafted 多空 chunk：300k 个 49B 空 chunk 记录（约 15MB），
+     * 索引登记预算 16MiB 须显式拒绝点名，不放大成无界 RSS
+     * （旧形态 200k/9.8MB 输入 RSS 147MB）。流式与 strict 同口径。 */
+    FILE* fp = fopen(path, "wb");
+    ASSERT(fp != NULL, "create many-chunk failed");
+    fwrite("\x89MCAP0\r\n", 1, 8, fp);
+    R7Buf header = {{0}, 0};
+    r7_str(&header, "x-json"); r7_str(&header, "r10-test");
+    R7Buf f = {{0}, 0};
+    r7_record(&f, 1, &header);
+    fwrite(f.buf, 1, f.len, fp);
+    /* 空 chunk payload: start/end/uncomp u64*3 + crc u32 +
+     * compression str("") + records_len u64 = 40B，记录 49B */
+    uint8_t chunk_rec[49];
+    memset(chunk_rec, 0, sizeof(chunk_rec));
+    chunk_rec[0] = 6;
+    uint64_t plen = 40;
+    memcpy(chunk_rec + 1, &plen, 8);
+    const int n_chunks = 300000;
+    for (int i = 0; i < n_chunks; i++)
+        ASSERT(fwrite(chunk_rec, 1, sizeof(chunk_rec), fp) ==
+               sizeof(chunk_rec), "write chunk %d", i);
+    /* DataEnd/Statistics/Footer：CRC 清零形态（流式等级 none），
+     * 预算拒绝发生在 chunk 登记期，先于 Footer 对账 */
+    R7Buf tail = {{0}, 0};
+    R7Buf data_end = {{0}, 0};
+    r7_u32(&data_end, 0);
+    r7_record(&tail, 15, &data_end);
+    size_t summary_start = 8 + f.len +
+        (size_t)n_chunks * sizeof(chunk_rec) + 13;
+    R7Buf stats = {{0}, 0};
+    r7_u64(&stats, 0); r7_u16(&stats, 0); r7_u32(&stats, 0);
+    r7_u32(&stats, 0); r7_u32(&stats, 0);
+    r7_u32(&stats, (uint32_t)n_chunks);
+    r7_u64(&stats, 0); r7_u64(&stats, 0); r7_u32(&stats, 0);
+    r7_record(&tail, 11, &stats);
+    size_t footer_rel = tail.len;
+    R7Buf footer = {{0}, 0};
+    r7_u64(&footer, summary_start);
+    r7_u64(&footer, summary_start + footer_rel - (9 + stats.len));
+    r7_u32(&footer, 0);
+    r7_record(&tail, 2, &footer);
+    r7_put(&tail, "\x89MCAP0\r\n", 8);
+    ASSERT(fwrite(tail.buf, 1, tail.len, fp) == tail.len &&
+           fclose(fp) == 0, "write tail failed");
+    reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "many-chunk file opens");
+    rc = mcap_reader_next(reader, &msg);
+    ASSERT(rc == -1 &&
+           strstr(mcap_reader_last_error(reader), "budget") != NULL,
+           "many-chunk must budget-reject rc=%d err=%s", rc,
+           mcap_reader_last_error(reader));
+    mcap_reader_close(reader);
+    reader = mcap_reader_open_strict(path);
+    ASSERT(reader == NULL, "strict must budget-reject many-chunk");
+    if (reader) mcap_reader_close(reader);
+    (void)seen;
     PASS();
 }
 
@@ -2500,6 +2634,7 @@ int main(void) {
     test_r5_strict_snapshot_and_defaults();
     test_r6_streaming_partition_and_snapshot64();
     test_r7_mcap_chunk_boundary();
+    test_r10_empty_loop_and_index_budget();
     cleanup_artifacts();
 
     if (g_failed != 0) {

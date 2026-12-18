@@ -11,6 +11,52 @@ DATASET_SCHEMA_V3 = "flowengine.e2e_dataset.v3"
 SAMPLE_SCHEMA_V2 = "flowengine.e2e_sample.v2"
 SAMPLE_SCHEMA_V3 = "flowengine.e2e_sample.v3"
 
+# ── scene_context 契约（R10 定案）────────────────────────────
+# data_recorder_node 写入 scene_context.schema_version=1 与
+# defaulted_fields 位掩码：置位字段是"源陈旧/缺失时填的默认值"，
+# 语义 = 未知，不是观测值。训练侧不得把默认值当真实场景学：
+# build_v3_features 把置位字段归一到未知哨兵（与缺键默认同值），
+# 数据集构建（make_torch_dataset）统计并可按位过滤。
+# 缺 defaulted_fields 的旧样本 = 未知（无法证明观测/默认），
+# 不冒充全观测：defaulted_mask_of 返回 None，计数单列。
+SCENE_CONTEXT_SCHEMA_V1 = 1
+DF_TL = 1            # tl_state/tl_distance
+DF_LANE_WIDTH = 2
+DF_LANE_COUNT = 4
+DF_SPEED_LIMIT = 8
+DF_CURVATURE = 16
+DF_ALL = DF_TL | DF_LANE_WIDTH | DF_LANE_COUNT | DF_SPEED_LIMIT | DF_CURVATURE
+
+# 未知哨兵：与 recorder 默认值、缺键默认三方同值，改一处须同步
+_SCENE_UNKNOWN = {
+    "tl_state": -1.0, "tl_distance": -1.0, "curvature": 0.0,
+    "speed_limit": 30.0, "lane_count": 2.0, "lane_width": 3.5,
+    "ego_lane_offset": 0.0,
+}
+_DF_FIELDS = {
+    DF_TL: ("tl_state", "tl_distance"),
+    DF_LANE_WIDTH: ("lane_width",),
+    DF_LANE_COUNT: ("lane_count",),
+    DF_SPEED_LIMIT: ("speed_limit",),
+    DF_CURVATURE: ("curvature",),
+}
+
+
+def defaulted_mask_of(sample: object) -> int | None:
+    """样本 scene_context 的 defaulted_fields；旧样本/畸形返回
+    None（未知），不返回 0 冒充全观测。"""
+    if not isinstance(sample, dict):
+        return None
+    ctx = sample.get("scene_context")
+    if not isinstance(ctx, dict) or "defaulted_fields" not in ctx:
+        return None
+    v = ctx["defaulted_fields"]
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if v != int(v) or v < 0 or int(v) & ~DF_ALL:
+        return None
+    return int(v)
+
 # ── 特征名定义 ────────────────────────────────────────────────
 
 FEATURE_NAMES_V1 = ["ego_v", "ego_y", "ego_heading", "ego_yaw_rate"]
@@ -185,14 +231,22 @@ def build_v3_features(
     # ── v2 基础（16 维，索引 0-15） ──
     features = build_v2_features(ego, obstacles, control, fallback_features)
 
-    # ── 场景上下文（7 维，索引 16-22） ──
-    features.append(_float(ctx.get("tl_state", -1.0)))
-    features.append(_float(ctx.get("tl_distance", -1.0)))
-    features.append(_float(ctx.get("curvature", 0.0)))
-    features.append(_float(ctx.get("speed_limit", 30.0)))
-    features.append(_float(ctx.get("lane_count", 2.0)))
-    features.append(_float(ctx.get("lane_width", 3.5)))
-    features.append(_float(ctx.get("ego_lane_offset", 0.0)))
+    # ── 场景上下文（7 维，索引 16-22）──
+    # defaulted_fields 置位 = 未知：归一到哨兵，不信任样本里
+    # 烘焙的默认值数值（recorder 默认若漂移也不污染训练）
+    mask = defaulted_mask_of({"scene_context": ctx}) or 0
+    vals = {k: _float(ctx.get(k, d)) for k, d in _SCENE_UNKNOWN.items()}
+    for bit, fields in _DF_FIELDS.items():
+        if mask & bit:
+            for f in fields:
+                vals[f] = _SCENE_UNKNOWN[f]
+    features.append(vals["tl_state"])
+    features.append(vals["tl_distance"])
+    features.append(vals["curvature"])
+    features.append(vals["speed_limit"])
+    features.append(vals["lane_count"])
+    features.append(vals["lane_width"])
+    features.append(vals["ego_lane_offset"])
 
     return features
 
@@ -307,7 +361,11 @@ def features_from_sample(sample: dict, feature_names: list[str] | None = None) -
 
     if names == FEATURE_NAMES_V3:
         features_v3 = sample.get("features_v3")
-        if isinstance(features_v3, list) and len(features_v3) == len(FEATURE_NAMES_V3):
+        # 有 defaulted 置位时不直用烘焙 features_v3（内含默认值），
+        # 走 build_v3_features 归一未知哨兵
+        if (isinstance(features_v3, list)
+                and len(features_v3) == len(FEATURE_NAMES_V3)
+                and not defaulted_mask_of(sample)):
             return [float(value) for value in features_v3]
         return build_v3_features(
             ego=sample.get("ego", {}),

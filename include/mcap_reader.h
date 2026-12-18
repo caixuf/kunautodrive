@@ -172,7 +172,13 @@ McapReader* mcap_reader_open(const char* path);
  * channel 等一律拒绝）、Statistics（若有）与实际消息数对账、
  * 索引记录内容与实际 chunk 对账（MessageIndex 逐条
  * log_time/offset、ChunkIndex 的 offset/length/compression/
- * 尺寸/message_index_offsets，说谎索引交付前拒绝）。
+ * 尺寸/message_index_offsets、SummaryOffset 组长被同 opcode
+ * 记录精确消费、Metadata/AttachmentIndex 目标 opcode/总长/
+ * name，说谎索引交付前拒绝）。索引缺席不等于说谎：无
+ * ChunkIndex/MessageIndex 的文件照常接受，覆盖对账只在出现
+ * 过 ChunkIndex 时成立（出现即须每 chunk 一条）。索引登记
+ * 内存有硬帽（chunk/msg 登记各 16MiB 预算，超帽显式拒绝），
+ * crafted 多小 chunk 文件不能把输入放大成无界 RSS。
  * 任一不符返回 NULL 且不交付任何消息——CRC 清零降级、payload
  * 翻字节、summary 说谎都在交付前挡住；源文件 open 后被改写
  * 也不影响交付（快照绑定）。私有/旧形态一律拒绝。代价：多
@@ -194,7 +200,8 @@ McapReader* mcap_reader_open_strict(const char* path);
  * 跳过损坏段走到干净 EOF；mcap_reader_seek_start 清锁存重播。
  * 成功交付一条后 last_error 清空。0 亦是终态锁存：干净 EOF 后
  * 再调恒返回 0（不改判损坏），seek_start 清锁存重播；loop
- * 模式下 EOF 自动 seek 重播、不置 eof。唯一正常 EOF 是 Footer+尾 magic+真文件尾，
+ * 模式下 EOF 自动 seek 重播、不置 eof（零消息文件例外：本趟
+ * 无交付进展时 loop 直接返回 0 并置 eof，不无限忙循环）。唯一正常 EOF 是 Footer+尾 magic+真文件尾，
  * 且 Statistics（若有，含 chunk_count）与实际交付对账相符。
  * DataEnd 之前出现的新 Channel 记录（中途注册，标准允许）动态
  * 登记，channel 列表随回放增长；DataEnd 之后的新 channel 拒绝。

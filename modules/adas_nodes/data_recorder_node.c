@@ -29,9 +29,13 @@
  *     部分字段帧只续命在场字段，未在场字段各自过期回默认值。
  *     params 未知键/类型错/重复键/JSON 尾随垃圾 init 失败，
  *     filter 只认 bool 或整数 0/1，频率/年龄下界与生产周期
- *     对账，不静默套默认值。subscribe/advertise 失败 init
- *     非零，不报健康却零采样。scene_context 带
- *     defaulted_fields 显形哪些几何/tl 字段是默认值而非观测值。
+ *     对账，不静默套默认值。subscribe 失败 init 非零（advertise
+ *     只是拓扑公告、失败 WARN 不杀节点），不报健康却零采样；
+ *     init 任一步失败不截断既有样本文件（开文件在全部可失败
+ *     步骤之后），params 内嵌 NUL 拒绝（cJSON 截断不静默接受）。
+ *     scene_context 带 defaulted_fields 显形哪些几何/tl 字段是
+ *     默认值而非观测值，训练侧 feature_schema 按位过滤/降权
+ *     （缺失该键的旧样本按未知处理，见该文件口径）。
  *     道路几何生产者 flowsim 每 2.5s 重发（150 cycle @60Hz），其
  *     新鲜度预算单独 geometry_max_age_ms（默认 3000ms）与生产周期
  *     对账，不套必填源的 500ms。全特征+标签+派生量（ego_lane_offset）
@@ -636,6 +640,9 @@ static int recorder_execute(TaskBase* task) {
         cJSON_AddNumberToObject(scene_ctx, "ego_lane_offset", ego_lane_offset);
         cJSON_AddNumberToObject(scene_ctx, "defaulted_fields",
                                 (double)defaulted_fields);
+        /* scene_context 契约版本（feature_schema SCENE_CONTEXT_
+         * SCHEMA_V1）：位定义/哨兵变更须升版，训练侧按版解读 */
+        cJSON_AddNumberToObject(scene_ctx, "schema_version", 1);
         cJSON_AddItemToObject(root, "scene_context", scene_ctx);
 
         cJSON_AddNumberToObject(root, "label", planning_target_speed);
@@ -740,6 +747,26 @@ static const TaskInterface recorder_vtable = {
 };
 
 static const char* s_inputs[]  = { "fusion/localization", "planning/trajectory", "perception/obstacles", "control/cmd", "road/traffic_lights", "road/geometry", NULL };
+
+/* 订阅表单一真相源（R10）：init 订阅、init 失败回滚、cleanup
+ * 退订共用同一份，增删订阅只改此处——两份复制漂移即回滚漏
+ * 退订、dlclose 后回调悬空（R9 同族）。 */
+static const struct { const char* topic;
+                      void (*cb)(const Message*, void*); }
+k_subs[] = {
+    {"fusion/localization", on_fusion},
+    {"planning/trajectory", on_planning},
+    {"perception/obstacles", on_obstacles},
+    {"control/cmd", on_control},
+    {"road/traffic_lights", on_traffic_lights},
+    {"road/geometry", on_road_geometry},
+};
+#define RECORDER_SUB_COUNT (sizeof(k_subs) / sizeof(k_subs[0]))
+
+static void recorder_unsubscribe_all(Transport* transport, int count) {
+    for (int i = 0; i < count && i < (int)RECORDER_SUB_COUNT; i++)
+        transport_unsubscribe(transport, k_subs[i].topic, k_subs[i].cb);
+}
 static const char* s_outputs[] = { NULL };
 
 static NodePlugin s_plugin;  /* forward decl */
@@ -750,6 +777,7 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     (void)bus;
 
     memset(&g, 0, sizeof(g));
+    g.subscribed_count = 0;  /* 重 init 不带上一世计数 */
     g.transport   = transport;
     g.discovery   = discovery;
     g.scheduler   = scheduler;
@@ -774,6 +802,19 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     g.ego_lane_offset = 0.0;
 
     if (params_json && params_json[0]) {
+        /* 内嵌 NUL 拒绝：cJSON 把 \u0000 解进 valuestring 后按
+         * C 字符串截断，output_path "...\u0000evil" 会静默变成
+         * 前缀路径并截断该文件。原始文本扫 \u0000 转义（大小写
+         * 不敏感），在场即 init 失败，不猜意图。 */
+        for (const char* q = params_json; *q; q++) {
+            if (q[0] == '\\' && (q[1] == 'u' || q[1] == 'U') &&
+                q[2] == '0' && q[3] == '0' && q[4] == '0' &&
+                q[5] == '0') {
+                LOG_ERROR("recorder", "params_json contains embedded "
+                          "NUL escape, refusing truncated strings");
+                return -1;
+            }
+        }
         /* 严格 JSON：尾随垃圾/第二个对象不静默吞（与 ⑤ 同口径） */
         const char* params_end = NULL;
         cJSON* p = cJSON_ParseWithOpts(params_json, &params_end, 1);
@@ -870,40 +911,22 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     }
     g.lock_ready = 1;
 
-    g.out = fopen(g.out_path, "w");
-    if (!g.out) {
-        LOG_ERROR("recorder", "cannot open output file %s: %s",
-                  g.out_path, strerror(errno));
-        pthread_mutex_destroy(&g.lock);
-        g.lock_ready = 0;
-        return -1;
-    }
-
-    /* subscribe/advertise 返回值全查：任一失败 init 非零，
-     * 不出现节点永远零采样却 health=0 的假健康（transport/
-     * discovery 为 NULL、route 表满同形态）。 */
+    /* subscribe 返回值全查：任一失败 init 非零，不出现节点永远
+     * 零采样却 health=0 的假健康（transport 为 NULL、route 表
+     * 满同形态）。开样本文件放在全部可失败步骤之后（R10）：
+     * init 失败不截断既有 old.jsonl——失败不应毁旧数据。回调
+     * 在开文件前到达只锁存输入（execute 未启动、不写文件）。 */
     {
-        struct { const char* topic; void (*cb)(const Message*, void*); }
-        subs[] = {
-            {"fusion/localization", on_fusion},
-            {"planning/trajectory", on_planning},
-            {"perception/obstacles", on_obstacles},
-            {"control/cmd", on_control},
-            {"road/traffic_lights", on_traffic_lights},
-            {"road/geometry", on_road_geometry},
-        };
         size_t subscribed = 0;
-        for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
-            if (transport_subscribe(transport, subs[i].topic,
-                                    subs[i].cb, NULL) != 0) {
-                LOG_ERROR("recorder", "subscribe %s failed", subs[i].topic);
+        for (size_t i = 0; i < RECORDER_SUB_COUNT; i++) {
+            if (transport_subscribe(transport, k_subs[i].topic,
+                                    k_subs[i].cb, NULL) != 0) {
+                LOG_ERROR("recorder", "subscribe %s failed",
+                          k_subs[i].topic);
                 /* 回滚已订阅：init 失败后 launcher 会 dlclose 本
                  * .so，残留回调指向已卸载代码 = 下一帧 segfault
                  * （R9 真链路实锤） */
-                for (size_t k = 0; k < subscribed; k++)
-                    transport_unsubscribe(transport, subs[k].topic,
-                                          subs[k].cb);
-                fclose(g.out); g.out = NULL;
+                recorder_unsubscribe_all(transport, (int)subscribed);
                 pthread_mutex_destroy(&g.lock);
                 g.lock_ready = 0;
                 return -1;
@@ -948,17 +971,21 @@ static int recorder_init(MessageBus* bus, Transport* transport,
     if (task_base_init(&g.taskbase, &recorder_vtable, &cfg) != 0) {
         LOG_WARN("data_recorder", "task_base_init failed");
         /* 同 subscribe 失败：退订回滚，防 dlclose 后回调悬空 */
-        {
-            const char* topics[] = {"fusion/localization",
-                "planning/trajectory", "perception/obstacles",
-                "control/cmd", "road/traffic_lights", "road/geometry"};
-            void (*cbs[])(const Message*, void*) = {on_fusion,
-                on_planning, on_obstacles, on_control,
-                on_traffic_lights, on_road_geometry};
-            for (int i = 0; i < g.subscribed_count && i < 6; i++)
-                transport_unsubscribe(transport, topics[i], cbs[i]);
-        }
-        fclose(g.out); g.out = NULL;
+        recorder_unsubscribe_all(transport, g.subscribed_count);
+        g.subscribed_count = 0;
+        pthread_mutex_destroy(&g.lock);
+        g.lock_ready = 0;
+        return -1;
+    }
+    /* 最后才开样本文件：至此 init 不再有可失败步骤，截断既有
+     * 文件只发生在节点确将启动时。开文件失败同样退订回滚。 */
+    g.out = fopen(g.out_path, "w");
+    if (!g.out) {
+        LOG_ERROR("recorder", "cannot open output file %s: %s",
+                  g.out_path, strerror(errno));
+        recorder_unsubscribe_all(transport, g.subscribed_count);
+        g.subscribed_count = 0;
+        task_base_destroy(&g.taskbase);
         pthread_mutex_destroy(&g.lock);
         g.lock_ready = 0;
         return -1;
@@ -990,6 +1017,10 @@ static void recorder_cleanup(void) {
      * 返回 0），随后释放 TaskBase 资源（互斥锁等）。 */
     task_stop(&g.taskbase);
     task_base_destroy(&g.taskbase);
+    /* 退订与 init 同表：cleanup 后 launcher 可能 dlclose，
+     * 残留回调同 init 失败形态悬空 */
+    recorder_unsubscribe_all(g.transport, g.subscribed_count);
+    g.subscribed_count = 0;
     if (g.out) {
         /* 耐久收尾全查：fflush+fsync+fclose 任一失败显式报错，
          * 不把可能未落盘的样本报成已存。 */
