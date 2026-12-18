@@ -1323,7 +1323,8 @@ static void test_scheduler_destroy_drains_waiter(void) {
     pthread_join(dt, NULL);
     pthread_join(wt, NULL);
     CHECK(atomic_load(&da.done) == 1, "scheduler_destroy completes");
-    CHECK(w.result == -2, "destroy wakes in-flight waiter with -2");
+    CHECK(w.result == -3,
+          "destroy wakes in-flight waiter with terminal -3");
     CHECK(task_get_state(&task) == TASK_STATE_RUNNING,
           "OBSERVE task survives scheduler destroy detached");
     CHECK(scheduler_register_task(other, &task, "drain-disp") == ERR_BUSY,
@@ -1371,6 +1372,173 @@ static void test_choreo_rate_consume_at_wait(void) {
     CHECK(task_base_destroy(&task) == 0, "destroy rate-wait task");
 }
 
+/* ── ② R4：destroying 覆盖全部入口 + 双 destroy 输家语义 ─── */
+
+/* destroy 在途（DISPATCH execute 阻塞、destroy 卡在 join）时
+ * start/register/run_loop/unregister/set_X/trigger_on 全
+ * ERR_BUSY、choreo_wait 终局 -3；并发第二 destroy 等待赢家，
+ * 不静默提前返回。 */
+static void test_destroying_covers_entries(void) {
+    Scheduler* scheduler = make_scheduler();
+    CHECK(scheduler != NULL, "create destroying-entries scheduler");
+    if (!scheduler) return;
+    TaskBase gated, observe, newcomer;
+    init_task(&gated, &gated_vtable, TASK_PRIORITY_NORMAL, "dstry-gated");
+    init_task(&observe, &blocking_vtable, TASK_PRIORITY_NORMAL, "dstry-obs");
+    init_task(&newcomer, &blocking_vtable, TASK_PRIORITY_NORMAL, "dstry-new");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int gid = scheduler_register_task(scheduler, &gated, "dstry-gated");
+    int oid = scheduler_register_task_ex(scheduler, &observe, "dstry-obs",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    CHECK(gid >= 0 && oid >= 0, "register destroying-entries tasks");
+    gate_reset(0);
+    RunLoopArgs rl = { .scheduler = scheduler, .result = -1 };
+    pthread_t rl_thread;
+    pthread_create(&rl_thread, NULL, run_loop, &rl);
+    gate_wait_entered();  /* DISPATCH execute in flight */
+
+    DestroySchedArgs d1 = { .scheduler = scheduler, .done = 0 };
+    pthread_t dt1;
+    pthread_create(&dt1, NULL, destroy_sched_thread, &d1);
+    /* Poll start until the destroy claim lands: before it, start
+     * is idempotent 0; after it, ERR_BUSY (never revival). */
+    int start_rc = 0;
+    for (int i = 0; i < 500 && start_rc != ERR_BUSY; i++) {
+        start_rc = scheduler_start(scheduler);
+        if (start_rc != ERR_BUSY) usleep(1000);
+    }
+    CHECK(start_rc == ERR_BUSY, "start during destroy refused ERR_BUSY");
+    CHECK(scheduler_register_task(scheduler, &newcomer, "dstry-new") ==
+              ERR_BUSY,
+          "register during destroy refused ERR_BUSY");
+    CHECK(task_get_drive_owner(&newcomer) == TASK_DRIVE_NONE,
+          "refused register claims no ownership");
+    CHECK(scheduler_run_loop(scheduler) == ERR_BUSY,
+          "run_loop during destroy refused ERR_BUSY");
+    CHECK(scheduler_unregister_task(scheduler, gid) == ERR_BUSY,
+          "unregister during destroy refused ERR_BUSY");
+    CHECK(scheduler_choreo_wait(scheduler, oid, 1000) == -3,
+          "choreo_wait during destroy returns terminal -3");
+    CHECK(scheduler_choreo_trigger_on(scheduler, oid, "r4/topic") ==
+              ERR_BUSY,
+          "trigger_on during destroy refused ERR_BUSY");
+    CHECK(scheduler_set_params(scheduler, gid, TASK_PRIORITY_NORMAL,
+                               0, 0.0) == ERR_BUSY,
+          "set_params during destroy refused ERR_BUSY");
+    CHECK(scheduler_task_count(scheduler) == 0,
+          "task_count during destroy is 0");
+
+    /* Second destroy must wait for the winner, not return early
+     * while the scheduler is still alive. */
+    DestroySchedArgs d2 = { .scheduler = scheduler, .done = 0 };
+    pthread_t dt2;
+    pthread_create(&dt2, NULL, destroy_sched_thread, &d2);
+    usleep(100000);
+    CHECK(atomic_load(&d1.done) == 0 && atomic_load(&d2.done) == 0,
+          "both destroys wait while execute gate is blocked");
+    gate_open();
+    pthread_join(dt1, NULL);
+    pthread_join(dt2, NULL);
+    pthread_join(rl_thread, NULL);
+    CHECK(atomic_load(&d1.done) == 1 && atomic_load(&d2.done) == 1,
+          "both destroys return after destruction completes");
+    CHECK(task_get_drive_owner(&gated) == TASK_DRIVE_NONE,
+          "gated ownership released by destroy");
+    CHECK(task_get_drive_owner(&observe) == TASK_DRIVE_NONE,
+          "observe ownership released by destroy");
+    task_stop(&gated);
+    CHECK(task_base_destroy(&gated) == 0, "destroy dstry-gated");
+    CHECK(task_base_destroy(&observe) == 0, "destroy dstry-obs");
+    CHECK(task_base_destroy(&newcomer) == 0, "destroy dstry-new");
+}
+
+/* Detached OBSERVE wait loop: -3 is the terminal signal; the
+ * loop exits and never retries the freed scheduler. */
+static Scheduler* g_obs_sched;
+static atomic_int g_obs_id;
+static atomic_int g_obs_terminal;
+static int run_observe_wait_loop(TaskBase* task) {
+    (void)task;
+    for (;;) {
+        int rc = scheduler_choreo_wait(g_obs_sched,
+                                       atomic_load(&g_obs_id), 5000000);
+        if (rc == -3) {
+            atomic_store(&g_obs_terminal, 1);
+            return 0;
+        }
+        /* -2 (stop) / -1 (timeout) / 0 (trigger): keep waiting. */
+    }
+}
+static const TaskInterface observe_wait_vtable = {
+    .execute = run_observe_wait_loop
+};
+
+static void test_observe_waiter_terminal_signal(void) {
+    Scheduler* scheduler = make_scheduler();
+    CHECK(scheduler != NULL, "create terminal-signal scheduler");
+    if (!scheduler) return;
+    TaskBase task;
+    init_task(&task, &observe_wait_vtable, TASK_PRIORITY_NORMAL, "term-obs");
+    int id = scheduler_register_task_ex(scheduler, &task, "term-obs",
+                                        SCHEDULER_DRIVE_OBSERVE);
+    CHECK(id >= 0, "register terminal observe");
+    g_obs_sched = scheduler;
+    atomic_store(&g_obs_id, id);
+    atomic_store(&g_obs_terminal, 0);
+    CHECK(scheduler_start(scheduler) == 0, "start terminal scheduler");
+    CHECK(task_start(&task) == 0, "start terminal observe task");
+    usleep(50000);  /* waiter blocked inside choreo_wait */
+    scheduler_destroy(scheduler);
+    for (int i = 0; i < 500 && !atomic_load(&g_obs_terminal); i++)
+        usleep(1000);
+    CHECK(atomic_load(&g_obs_terminal) == 1,
+          "detached waiter exits loop on terminal -3");
+    CHECK(task_get_drive_owner(&task) == TASK_DRIVE_NONE,
+          "ownership released before free (observable terminal)");
+    CHECK(task_stop(&task) == 0, "stop terminal task");
+    CHECK(task_base_destroy(&task) == 0, "destroy terminal task");
+}
+
+/* Destroy from a worker execute fails loudly (cannot join
+ * itself), claim is released, external destroy retry succeeds. */
+static Scheduler* g_self_sched;
+static atomic_int g_self_destroy_called;
+static int run_self_destroy(TaskBase* task) {
+    (void)task;
+    if (!atomic_exchange(&g_self_destroy_called, 1))
+        scheduler_destroy(g_self_sched);
+    return 0;
+}
+static const TaskInterface self_destroy_vtable = {
+    .execute = run_self_destroy
+};
+
+static void test_destroy_from_worker_retry(void) {
+    Scheduler* scheduler = make_scheduler();
+    CHECK(scheduler != NULL, "create self-destroy scheduler");
+    if (!scheduler) return;
+    TaskBase task;
+    init_task(&task, &self_destroy_vtable, TASK_PRIORITY_NORMAL, "self-dstry");
+    int id = scheduler_register_task(scheduler, &task, "self-dstry");
+    CHECK(id >= 0, "register self-destroy task");
+    g_self_sched = scheduler;
+    atomic_store(&g_self_destroy_called, 0);
+    RunLoopArgs rl = { .scheduler = scheduler, .result = -1 };
+    pthread_t rl_thread;
+    pthread_create(&rl_thread, NULL, run_loop, &rl);
+    for (int i = 0; i < 500 && !atomic_load(&g_self_destroy_called); i++)
+        usleep(1000);
+    CHECK(atomic_load(&g_self_destroy_called) == 1,
+          "worker attempted destroy from execute");
+    pthread_join(rl_thread, NULL);  /* stop initiated by attempt */
+    scheduler_destroy(scheduler);   /* external retry succeeds */
+    CHECK(task_get_drive_owner(&task) == TASK_DRIVE_NONE,
+          "ownership released by external destroy retry");
+    task_stop(&task);
+    CHECK(task_base_destroy(&task) == 0, "destroy self-dstry task");
+}
+
 int main(void) {
     test_classic_priority_and_shedding();
     test_choreo_accounting_and_shedding();
@@ -1394,6 +1562,9 @@ int main(void) {
     test_initialize_reentry_and_slow();
     test_scheduler_destroy_drains_waiter();
     test_choreo_rate_consume_at_wait();
+    test_destroying_covers_entries();
+    test_observe_waiter_terminal_signal();
+    test_destroy_from_worker_retry();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);

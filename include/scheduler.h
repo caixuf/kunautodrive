@@ -158,14 +158,25 @@ typedef struct Scheduler Scheduler;
 /** Create a new scheduler. @param config  Configuration (NULL = defaults). */
 Scheduler* scheduler_create(const SchedulerConfig* config);
 
-/** Destroy scheduler: stops it, joins workers, waits for the
- * monitor thread and in-flight choreo waiters to actually exit,
- * then releases drive ownership and frees.  OBSERVE tasks may
+/** Destroy scheduler: stops it, joins workers and the monitor
+ * thread, drains in-flight choreo waiters, then releases drive
+ * ownership and frees.  While destroy is in flight every other
+ * entry refuses explicitly: start/register/run_loop/unregister/
+ * set_X/trigger_on return ERR_BUSY (a destroying scheduler is
+ * never revived and no new registration lands in it), and
+ * choreo_wait returns the terminal code -3.  OBSERVE tasks may
  * still run their own thread (detached; DISPATCH claim stays
- * blocked until it ends) but must not call scheduler APIs after
- * destroy.  Exactly once; concurrent double destroy is refused
- * loudly.  Destroy from a worker/monitor thread cannot join
- * itself: it leaks loudly and a later external destroy retries. */
+ * blocked until it ends); their wait loop must exit on -3 and
+ * never call scheduler APIs again (drive ownership is released
+ * before free, observable via task_get_drive_owner()).
+ * Concurrent double destroy: losers wait for the winner and
+ * return only once the scheduler is destroyed; if the winner's
+ * attempt fails, a waiter takes over the retry (each caller
+ * attempts at most once).  Destroy from a worker/monitor thread
+ * cannot join itself: it leaks loudly and a later external
+ * destroy retries.  If drive release fails after sealing, the
+ * scheduler is terminal (all entries refuse) and only a destroy
+ * retry is allowed. */
 void scheduler_destroy(Scheduler* scheduler);
 
 /**
@@ -176,6 +187,7 @@ void scheduler_destroy(Scheduler* scheduler);
  * After scheduler_stop(), starting again resumes with the same
  * registered entries (stop does not unregister, but clears pending
  * choreo triggers so no stale wakeup survives a restart).
+ * While scheduler_destroy() is in flight: ERR_BUSY.
  */
 int scheduler_start(Scheduler* sched);
 
@@ -237,7 +249,9 @@ typedef enum {
     SCHEDULER_DRIVE_OBSERVE  = 1
 } SchedulerDriveMode;
 
-/** Register a DISPATCH task. Returns internal task ID or error <0. */
+/** Register a DISPATCH task. Returns internal task ID or error <0.
+ *  While scheduler_destroy() is in flight: ERR_BUSY, no entry
+ *  lands in a destroying scheduler. */
 int scheduler_register_task(Scheduler* sched, TaskBase* task, const char* name);
 
 /** Register with explicit drive mode. Returns task ID or error <0. */
@@ -335,7 +349,9 @@ int scheduler_choreo_trigger_on(Scheduler* sched, int task_id, const char* topic
  * @param sched    调度器
  * @param task_id  任务 ID
  * @param timeout_us 超时（微秒, 0=无限等待）
- * @return 0=触发, -1=超时, -2=停止/注销/状态不可等待
+ * @return 0=触发, -1=超时, -2=停止/注销/状态不可等待（重启后可重试）,
+ *         -3=调度器销毁中/已封存（终局信号：等待循环必须退出，
+ *         永不再调本调度器任何 API）
  */
 int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us);
 
