@@ -636,7 +636,8 @@ static void tv_b64_encode(const uint8_t* in, int len, char* out) {
 }
 
 /* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
- * 计数照样可见；publishing=最近成功发帧仍在 health 窗内。 */
+ * 计数照样可见；publishing=主模态发帧在 health 窗内，
+ * degraded_publishing 恒 0（无降级模态出口，R6）。 */
 static void publish_debug_if_due(Transport* transport) {
     if (!transport) return;
     uint64_t now_wall_us = clock_now_monotonic_wall_us();
@@ -647,6 +648,7 @@ static void publish_debug_if_due(Transport* transport) {
         dbg, sizeof(dbg), "traversability", g.frame_id, now_wall_us,
         perception_input_fresh(g.last_publish_wall_us, now_wall_us,
                                PERCEPTION_HEALTH_MAX_AGE_US),
+        0,
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
     if (dn > 0)
@@ -709,7 +711,12 @@ static int traversability_execute(TaskBase* task) {
         const char* source = use_stereo ? "stereo" : "obstacles";
         int corridor_verified = use_stereo ? 1 : 0;
         /* ⑪ R2 打标消费链：统计假数据/雷达降级输入，显式输出降级标记；
-         * obstacle 路径走廊本就不 verified，打标输入再叠加 input_degraded。 */
+         * obstacle 路径走廊本就不 verified，打标输入再叠加 input_degraded。
+         * R6 整帧盖章消费：source/degraded/dropped_nonfinite 随帧
+         * 读入，degraded!=0 即 input_degraded（空帧丢点降级也
+         * 可见，不再靠打标 id 猜）；source=0 legacy 未盖章只
+         * 显形数值不单独判降级（fusion 等未接入生产者不误伤
+         * 存量管线，但不得当可信背书，契约 §8）。 */
         int input_tagged_count = 0;
         if (use_obs) {
             for (uint32_t i = 0; i < obs_list.count; i++)
@@ -717,7 +724,8 @@ static int traversability_execute(TaskBase* task) {
                     perception_id_is_radar(obs_list.obstacles[i].id))
                     input_tagged_count++;
         }
-        int input_degraded = input_tagged_count > 0;
+        int input_degraded = input_tagged_count > 0 ||
+                             (use_obs && obs_list.degraded != 0);
         int ts_kind = PERCEPTION_TS_OK;
         uint64_t input_ts_us = use_stereo
             ? perception_resolve_input_timestamp_ex(frame.timestamp_us, stereo_arrival_us,
@@ -839,6 +847,14 @@ static int traversability_execute(TaskBase* task) {
         cJSON_AddBoolToObject(t_root, "corridor_verified", corridor_verified);
         cJSON_AddBoolToObject(t_root, "input_degraded", input_degraded);
         cJSON_AddNumberToObject(t_root, "input_tagged_count", input_tagged_count);
+        /* R6 整帧盖章显形（stereo 路径无 ObstacleList 输入记 0） */
+        cJSON_AddNumberToObject(t_root, "input_source",
+                                use_obs ? obs_list.source : 0);
+        cJSON_AddNumberToObject(t_root, "input_degraded_bits",
+                                use_obs ? obs_list.degraded : 0);
+        cJSON_AddNumberToObject(t_root, "input_dropped_nonfinite",
+                                use_obs ? (double)obs_list.dropped_nonfinite
+                                        : 0);
         cJSON_AddNumberToObject(t_root, "bad_obs_count", bad_obs_count);
         cJSON_AddNumberToObject(t_root, "dropped_nonfinite_total",
                                 (double)g.dropped_nonfinite_total);

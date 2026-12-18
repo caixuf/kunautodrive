@@ -3,7 +3,7 @@
  */
 
 #include "perception_points.h"
-#include "perception_contract.h"  /* intensity 消费域单源（R5） */
+#include "perception_contract.h"  /* intensity/z 消费域单源（R5/R6） */
 #include "cluster_class_map.h"
 #include "road_geometry.h"
 
@@ -42,12 +42,12 @@ uint32_t perception_points_from_cloud_ex(const LidarPointCloud* cloud,
     uint32_t n = 0;
     for (uint32_t i = 0; i < cloud->count && n < max_out; i++) {
         const LidarPoint* p = &cloud->points[i];
-        /* R5：intensity 超消费域 [0,1] 按非有限同账（与 BEV 同口径，
-         * perception_contract.h §5）；标度不匹配显形为 dropped 计数。 */
-        if (!isfinite(p->x) || !isfinite(p->y) || !isfinite(p->z) ||
-            !isfinite(p->intensity) ||
-            p->intensity < PERCEPTION_INTENSITY_MIN ||
-            p->intensity > PERCEPTION_INTENSITY_MAX) {
+        /* R5 intensity / R6 z 超消费域按非有限同账（与 BEV
+         * stats 同口径单源，perception_contract.h §5）；球面
+         * 量程内 z=70/-20 同样超域，标度不匹配显形为 dropped
+         * 计数，不许一处 valid 一处 dropped 分叉。 */
+        if (!isfinite(p->x) || !isfinite(p->y) ||
+            !perception_point_domain_ok(p->z, p->intensity)) {
             if (stats) stats->dropped_nonfinite++;
             continue;
         }

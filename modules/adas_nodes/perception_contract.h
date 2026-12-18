@@ -39,14 +39,16 @@
  *      PERCEPTION_HEALTH_MAX_AGE_US 返回 -1（启动宽限
  *      PERCEPTION_HEALTH_STARTUP_GRACE_US，从 init 时刻起算，禁止在
  *      输入回调里重置）；不再恒 0 / 「从未收帧」式假健康。
- *   4. 假数据出口打标（ObstacleList 无 source 字段前的过渡）：
- *      dry_run / 真值直通 / ground_truth 的障碍物 id 带命名空间高位
- *      （perception_id_is_tagged_fake() 识别）；生产者 health 在
- *      dry_run / BEV 直通时返回 -1（降级可见）。消费链现状（R2）：
+ *   4. 假数据出口打标：dry_run / 真值直通 / ground_truth 的障碍物
+ *      id 带命名空间高位（perception_id_is_tagged_fake() 识别），
+ *      且整帧 ObstacleList.source/degraded 同步盖章（R6 §8，两面
+ *      必须一致：source 为假源或 degraded 含 FAKE_SOURCE 时 id
+ *      打标不得缺席，反之亦然）；生产者 health 在 dry_run / BEV
+ *      直通时返回 -1（降级可见）。消费链现状（R6）：
  *      traversability 统计打标输入并输出 input_degraded/
- *      input_tagged_count 且走廊不标 verified；behavior/waypoint
- *      走廊消费与 ⑫ 融合识别仍未落地——打标 != 端到端隔离，
- *      合并本刀不宣称闭环。契约加 source/valid 字段与 ⑫ 对账单独立项。
+ *      input_tagged_count/input_source/input_degraded_bits 且走廊
+ *      不标 verified；behavior/waypoint 走廊消费与 ⑫ 融合识别
+ *      仍未落地——打标 != 端到端隔离，合并本刀不宣称闭环。
  *   5. 部分坏帧（R2 可靠性席 H1，R3 补 BEV 出口与丢失显形）：有效点
  *      为零但存在非有限输入（障碍点全 NaN、其余量程外）= 坏帧停发，
  *      禁止发确证空帧假清；非有限占比过半同判坏帧。判定走
@@ -57,15 +59,20 @@
  *      不可信，剩余点不足以确证场景；少数非有限 = 孤立坏回波，
  *      有效点仍是场景证据，整帧停发反而把可用感知打成断流。但被
  *      丢的点可能正是障碍物点，阈值内发布必须计数+节流 WARN
- *      （dropped_nonfinite_total），不许与完好帧无声同形；
- *      ObstacleList 加 degraded 字段前，计数/WARN 是唯一显形面，
- *      阈值须靠该计数在真实数据上校准后再收紧。
- *      valid 口径（R4，R5 补 intensity）：有限 **且在消费方实际量程内**
- *      （perception = 球面 [min,max] range；BEV = 光栅化网格矩形，见
- *      bev_pre_sensor_cloud_stats；intensity 消费域 [0,1] 归一化，
- *      仓内生产者均在此域，超域 = 量程/标度不匹配，按非有限同账
- *      dropped_nonfinite 丢弃计数，不得直入 BEV 特征面毒化模型输入；
- *      光栅化另钳 [0,1] 作直调防御）。量程外有限点既不算 valid 也不算
+ *      （dropped_nonfinite_total）并在整帧 degraded 位 +
+ *      dropped_nonfinite 字段显形（R6 §8），不许与完好帧无声
+ *      同形；阈值须靠该计数在真实数据上校准后再收紧。
+ *      valid 口径（R4，R5 补 intensity，R6 补 z 域+单源）：有限
+ *      **且在消费方实际量程内**（perception = 球面 [min,max] range；
+ *      BEV = 光栅化网格矩形，见 bev_pre_sensor_cloud_stats；
+ *      intensity 消费域 [0,1] 归一化、z 消费域
+ *      [PERCEPTION_Z_MIN_M, PERCEPTION_Z_MAX_M]（传感器系，安装高
+ *      1.8m 地面约 -1.8m，域界留坡度/俯仰与高架余量），仓内
+ *      生产者均在此域，超域 = 量程/标度不匹配，按非有限同账
+ *      dropped_nonfinite 丢弃计数，不得直入 BEV 特征面毒化模型
+ *      输入；判定单源 perception_point_domain_ok()，stats /
+ *      perception_points / 光栅化直调三处共用，不许手抄字面量
+ *      分叉）。量程外有限点既不算 valid 也不算
  *      非有限——51 个量程外有限点 + 49 个 NaN 必须判坏帧，不得靠
  *      量程外点凑 valid 发空帧刷 health。
  *   6. 模态降级帧（雷达单独出帧）：id 带雷达命名空间、到达新鲜度门
@@ -77,22 +84,52 @@
  *      四出口主循环每 PERCEPTION_DEBUG_INTERVAL_US 独立发
  *      perception/debug JSON（node 字段区分，格式
  *      perception_format_debug_json 单源，带 monotonic timestamp_us
- *      与 publishing 标志），**与成功发帧解耦**——坏帧/陈旧持续停发
- *      时计数恰恰最该可见，绑成功发布会冻结在旧值冒充新鲜零值；
- *      traversability 另进自身 JSON 全集。消费者以 timestamp_us
- *      判 debug 新鲜度、publishing=0 判停发，不得把旧 debug 当活证据。
+ *      与 publishing/degraded_publishing 标志），**与成功发帧
+ *      解耦**——坏帧/陈旧持续停发时计数恰恰最该可见，绑成功发布
+ *      会冻结在旧值冒充新鲜零值；traversability 另进自身 JSON
+ *      全集。publishing 语义（R6 收口）：主模态成功发帧仍在
+ *      health 窗内（雷达单独出帧 / BEV 直通帧不算，另记
+ *      degraded_publishing=降级帧仍在 health 窗内）——消费者以
+ *      timestamp_us 判 debug 新鲜度、publishing=0 判主模态停发，
+ *      degraded_publishing=1 只证明降级出口活着，不得当主模态
+ *      健康证据，也不得把旧 debug 当活证据。
  *      WARN 按事件计数节流（首发必报，perception_warn_due），不得按
  *      frame_id 取模——偶发单帧丢失会无声。dropped 计数时点统一为
  *      「帧已过新鲜度/采样校验、确将发布」之后（R5），文案
- *      publishing degraded frame 与计数语义一致。ObstacleList
- *      degraded 字段落地前（⑫+msg 门禁协同），debug 面是下游区分
- *      阈值内降级帧与完好帧的唯一机器可读来源。
+ *      publishing degraded frame 与计数语义一致。整帧降级另由
+ *      ObstacleList.degraded/dropped_nonfinite 随帧下发（R6 §8），
+ *      debug 面是停发期累计账，两面互补不互替。
+ *   8. ObstacleList 整帧来源/降级盖章（R6 第一刀，msg/perception.msg
+ *      尾部追加 source/degraded/dropped_nonfinite，wire 布局与
+ *      schema_hash 随之变化，旧 bag/旧二进制按 schema 门禁拒绝，
+ *      合并须与 ④ 传输、⑧ 记录、⑫ 融合同批对账）：
+ *      - source（uint8，PERCEPTION_SOURCE_*）：整帧主来源。
+ *        UNKNOWN=0 是 legacy/未盖章生产者（fusion/tracker 等
+ *        尚未接入），**不等于可信真实检测**，消费者不得把 0
+ *        当完好帧背书；⑪ 出口（perception/bev/stereo/
+ *        lidar_driver）必须盖章，雷达单独帧 source=RADAR、
+ *        雷达并入主帧时 source 仍为主模态（雷达目标靠 id
+ *        命名空间区分）。
+ *      - degraded（uint8 位掩码，PERCEPTION_DEGRADED_*）：
+ *        PARTIAL_DROP=本帧丢弃坏点（dropped_nonfinite>0 必置）、
+ *        FAKE_SOURCE=dry_run/真值/直通、DEGRADED_MODALITY=
+ *        主模态失效的降级模态帧（雷达单独出帧）、
+ *        TS_UNVERIFIED=本帧采样时刻缺失/未来被钳（陈旧门
+ *        部分失效）。完好真实帧 degraded 必须为 0。
+ *      - dropped_nonfinite（uint32）：本帧丢弃的坏点数（非累计），
+ *        与 debug 累计账对账。
+ *      盖章走 perception_degraded_bits() 纯函数组装位掩码，
+ *      不许各出口手写位运算分叉。消费第一刀：traversability
+ *      读 source/degraded 进 input_degraded 与 JSON；⑫ 融合/
+ *      跟踪按 source/degraded 降权或拒绝、fusion 出口再盖章，
+ *      登记同批合并对账，未落地前不宣称端到端隔离。
  *
  * 本头只放纯函数/常量，节点与单测共用同一份实现。
  */
 
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -108,9 +145,51 @@ extern "C" {
 #define PERCEPTION_HEALTH_STARTUP_GRACE_US 2000000ull
 /* R5 debug 周期独立发布间隔（主循环驱动，停发期照发）。 */
 #define PERCEPTION_DEBUG_INTERVAL_US       1000000ull
-/* intensity 消费域（归一化 [0,1]，仓内生产者同域；超域按坏点丢弃）。 */
+/* intensity 消费域（归一化 [0,1]，仓内生产者同域；超域按坏点丢弃）。
+ * R6 单源：bev_pre stats/光栅化、perception_points 一律引用本常量，
+ * 不许再手抄 0.0f/1.0f 字面量（改域只改一处分叉是登记过的病）。 */
 #define PERCEPTION_INTENSITY_MIN           0.0f
 #define PERCEPTION_INTENSITY_MAX           1.0f
+/* z 消费域（传感器系米，R6）：安装高 1.8m 地面约 -1.8m，下界 -10
+ * 留坡度/俯仰/路肩余量；上界 60 与 BEV 网格 range_x 同量级
+ * （高架/龙门架/建筑立面在域内），z=1e6/1e30 类毒值超域按坏点
+ * 丢弃，不再靠光栅化钳制冒充 valid。 */
+#define PERCEPTION_Z_MIN_M                 (-10.0f)
+#define PERCEPTION_Z_MAX_M                 60.0f
+
+/* 点级消费域判定单源（R6）：z/intensity 有限且在消费域内。
+ * stats（bev_pre_sensor_cloud_stats）、perception_points、
+ * 光栅化直调（bev_pre_rasterize_sensors）三处共用，valid 口径
+ * 与实际消费口径同源。x/y 量程各出口不同（球面/网格），不在此判。 */
+static inline int perception_point_domain_ok(float z, float intensity) {
+    return isfinite(z) && isfinite(intensity) &&
+           z >= PERCEPTION_Z_MIN_M && z <= PERCEPTION_Z_MAX_M &&
+           intensity >= PERCEPTION_INTENSITY_MIN &&
+           intensity <= PERCEPTION_INTENSITY_MAX;
+}
+
+/* ObstacleList.source 整帧主来源（R6 §8，msg 字段 uint8）。
+ * UNKNOWN=0：legacy/未盖章，不等于可信真实检测。 */
+#define PERCEPTION_SOURCE_UNKNOWN         0u
+#define PERCEPTION_SOURCE_LIDAR_DBSCAN    1u  /* perception sensor 点云聚类 */
+#define PERCEPTION_SOURCE_GROUND_TRUTH    2u  /* perception GT 直出（假） */
+#define PERCEPTION_SOURCE_RADAR           3u  /* 雷达单独出帧（降级模态） */
+#define PERCEPTION_SOURCE_BEV_MODEL       4u  /* BEV 模型检测 */
+#define PERCEPTION_SOURCE_BEV_PASSTHROUGH 5u  /* BEV 真值直通（假） */
+#define PERCEPTION_SOURCE_STEREO          6u  /* 双目深度聚类 */
+#define PERCEPTION_SOURCE_LIDAR_DRIVER    7u  /* 真车 LiDAR 驱动聚类 */
+
+/* ObstacleList.degraded 位掩码（R6 §8，msg 字段 uint8）。 */
+#define PERCEPTION_DEGRADED_PARTIAL_DROP      0x01u /* 本帧丢坏点 */
+#define PERCEPTION_DEGRADED_FAKE_SOURCE       0x02u /* dry_run/真值/直通 */
+#define PERCEPTION_DEGRADED_MODALITY          0x04u /* 降级模态帧 */
+#define PERCEPTION_DEGRADED_TS_UNVERIFIED     0x08u /* 采样时刻缺失/被钳 */
+
+/** source 是否假数据源（与 id 打标、FAKE_SOURCE 位必须一致）。 */
+static inline int perception_source_is_fake(uint32_t source) {
+    return source == PERCEPTION_SOURCE_GROUND_TRUTH ||
+           source == PERCEPTION_SOURCE_BEV_PASSTHROUGH;
+}
 
 /* 假数据 id 命名空间（高位字节；radar 冗余已占 0x80000000）。 */
 #define PERCEPTION_ID_NS_MASK              0xFF000000u
@@ -199,6 +278,23 @@ static inline uint64_t perception_resolve_input_timestamp(
     return ts;
 }
 
+/* R6 整帧 degraded 位组装单源（§8）：各出口只报事实（本帧丢点数/
+ * 是否假源/是否降级模态/本帧 ts_kind），位掩码在此组装，不许
+ * 手写位运算分叉。ts_kind != PERCEPTION_TS_OK 即采样时刻未经
+ * 校验（缺失回退到达/未来钳制），陈旧门部分失效必须显形。 */
+static inline uint32_t perception_degraded_bits(uint32_t dropped_nonfinite,
+                                                int fake_source,
+                                                int degraded_modality,
+                                                int ts_kind) {
+    uint32_t bits = 0;
+    if (dropped_nonfinite > 0) bits |= PERCEPTION_DEGRADED_PARTIAL_DROP;
+    if (fake_source)           bits |= PERCEPTION_DEGRADED_FAKE_SOURCE;
+    if (degraded_modality)     bits |= PERCEPTION_DEGRADED_MODALITY;
+    if (ts_kind != PERCEPTION_TS_OK)
+        bits |= PERCEPTION_DEGRADED_TS_UNVERIFIED;
+    return bits;
+}
+
 /* R4 WARN 节流：按事件计数，首发必报、其后每 50 次事件报一次。
  * 旧写法 frame_id % 50 == 0 与丢失事件无关，偶发单帧丢失大概率
  * 无声、首次丢失不保证可见。event_count 为自增后的事件序号（≥1）。 */
@@ -217,24 +313,26 @@ static inline int perception_debug_due(uint64_t last_debug_wall_us,
 }
 
 /* R4 perception/debug 统一格式（单源，四出口共用；R5 加
- * timestamp_us=monotonic 采样时刻、publishing=最近成功发帧是否
- * 仍在 health 窗内，消费者据此区分新鲜零值与节点已死旧零值）。
+ * timestamp_us=monotonic 采样时刻；R6 publishing 语义收口=
+ * 主模态成功发帧仍在 health 窗内，degraded_publishing=降级帧
+ * （雷达单独/BEV 直通）仍在 health 窗内，两者分开，消费者据此
+ * 区分主模态停发、降级出口活着与节点已死旧零值）。
  * 返回写入长度（不含 NUL），缓冲不足返回 -1 不截断发布。 */
 static inline int perception_format_debug_json(
         char* buf, size_t cap, const char* node, uint32_t frame_id,
-        uint64_t timestamp_us, int publishing,
+        uint64_t timestamp_us, int publishing, int degraded_publishing,
         uint32_t dropped_nonfinite_total, uint32_t dropped_events,
         uint32_t ts_clamp_count, uint32_t ts_missing_count,
         uint32_t bad_frame_count, uint32_t stale_drop_count) {
     if (!buf || cap == 0 || !node) return -1;
     int n = snprintf(buf, cap,
         "{\"node\":\"%s\",\"frame_id\":%u,\"timestamp_us\":%llu,"
-        "\"publishing\":%d,"
+        "\"publishing\":%d,\"degraded_publishing\":%d,"
         "\"dropped_nonfinite_total\":%u,\"dropped_events\":%u,"
         "\"ts_clamp_count\":%u,\"ts_missing_count\":%u,"
         "\"bad_frame_count\":%u,\"stale_drop_count\":%u}",
         node, frame_id, (unsigned long long)timestamp_us,
-        publishing ? 1 : 0,
+        publishing ? 1 : 0, degraded_publishing ? 1 : 0,
         dropped_nonfinite_total, dropped_events,
         ts_clamp_count, ts_missing_count, bad_frame_count,
         stale_drop_count);

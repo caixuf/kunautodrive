@@ -311,7 +311,8 @@ static int depth_to_points(const StereoFrame* frame, Point3D* points, int max_n,
 }
 
 /* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
- * 计数照样可见；publishing=最近成功发帧仍在 health 窗内。 */
+ * 计数照样可见；publishing=主模态发帧在 health 窗内，
+ * degraded_publishing 恒 0（双目无降级模态出口，R6）。 */
 static void publish_debug_if_due(Transport* transport) {
     if (!transport) return;
     uint64_t now_wall_us = clock_now_monotonic_wall_us();
@@ -322,6 +323,7 @@ static void publish_debug_if_due(Transport* transport) {
         dbg, sizeof(dbg), "stereo_vision", g.frame_id, now_wall_us,
         perception_input_fresh(g.last_publish_wall_us, now_wall_us,
                                PERCEPTION_HEALTH_MAX_AGE_US),
+        0,
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
     if (dn > 0)
@@ -390,6 +392,7 @@ static int stereo_execute(TaskBase* task) {
         memset(&obs_list, 0, sizeof(obs_list));
         obs_list.frame_id     = g.frame_id;
         /* ⑪ 透传输入采样时刻，不用处理时刻冒充。 */
+        int frame_ts_kind = PERCEPTION_TS_OK;
         {
             int ts_kind = PERCEPTION_TS_OK;
             obs_list.timestamp_us = perception_resolve_input_timestamp_ex(
@@ -403,6 +406,7 @@ static int stereo_execute(TaskBase* task) {
                              g.stale_drop_count);
                 continue;
             }
+            frame_ts_kind = ts_kind;
             if (ts_kind != PERCEPTION_TS_OK) {
                 g.ts_clamp_count++;
                 if (ts_kind == PERCEPTION_TS_MISSING &&
@@ -449,6 +453,11 @@ static int stereo_execute(TaskBase* task) {
             cnt++;
         }
         obs_list.count = (uint32_t)cnt;
+        /* R6 整帧盖章：source=stereo，degraded 按本帧丢点/ts。 */
+        obs_list.source = (uint8_t)PERCEPTION_SOURCE_STEREO;
+        obs_list.degraded = (uint8_t)perception_degraded_bits(
+            nonfinite, 0, 0, frame_ts_kind);
+        obs_list.dropped_nonfinite = nonfinite;
         g.obstacles_published += (uint64_t)cnt;
 
         /* 4. 序列化 + 发布。cnt==0 也发：确证空帧清跟踪（⑪ 契约）。 */

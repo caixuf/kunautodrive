@@ -311,6 +311,14 @@ static int lidar_execute(TaskBase* task) {
             cnt++;
         }
         obs_list.count = (uint32_t)cnt;
+        /* R6 整帧盖章：source=lidar_driver；dry_run 假数据置
+         * FAKE_SOURCE 位（与 id 打标、health -1 三面一致）。
+         * 点级坏点账本节点未统计，dropped_nonfinite=0 是
+         * 未统计而非确证零丢，登记后续刀。 */
+        obs_list.source = (uint8_t)PERCEPTION_SOURCE_LIDAR_DRIVER;
+        obs_list.degraded = (uint8_t)perception_degraded_bits(
+            0, g.dry_run, 0, PERCEPTION_TS_OK);
+        obs_list.dropped_nonfinite = 0;
         g.obstacles_published += (uint64_t)cnt;
 
         /* d. 序列化 + 发布到 output_topic（默认 perception/obstacles） */

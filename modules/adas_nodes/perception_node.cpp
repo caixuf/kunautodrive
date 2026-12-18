@@ -99,7 +99,8 @@ struct PerceptionContext {
     /* ⑪ 出口契约：输入到达时刻 / 最近成功发帧 / 失败计数（health 与新鲜度门） */
     uint64_t last_vehicle_state_us{0};      /* sim 域到达（出口打戳） */
     uint64_t last_vehicle_state_wall_us{0}; /* monotonic 到达（新鲜度门） */
-    uint64_t last_publish_wall_us{0};       /* monotonic 最近成功发帧（health） */
+    uint64_t last_publish_wall_us{0};       /* monotonic 最近主模态成功发帧（health） */
+    uint64_t last_degraded_publish_wall_us{0}; /* R6 monotonic 最近降级帧（雷达单独） */
     uint64_t started_wall_us{0};            /* monotonic init 时刻（health 宽限） */
     uint32_t bad_frame_count{0};    /* 坏帧停发计数（契约违反/部分坏帧/内容无效） */
     uint32_t ts_clamp_count{0};     /* 输入时间戳修正计数（缺失/未来钳制） */
@@ -513,6 +514,11 @@ static bool take_new_radar(ObstacleList* out) {
                      "radar timestamp missing (ts=0, count=%u) — staleness "
                      "gate blind, falling back to arrival", g.ts_missing_count);
     }
+    /* R6 整帧盖章：雷达帧 source=RADAR + 降级模态位（单独出帧
+     * 时随帧下发；并入主帧时 source 不覆盖主模态，见 run()）。 */
+    out->source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    out->degraded = (uint8_t)perception_degraded_bits(0, 0, 1, ts_kind);
+    out->dropped_nonfinite = 0;
     return true;
 }
 
@@ -538,12 +544,18 @@ static void publish_obstacles(ObstacleList* obs_list, bool refresh_health = true
             /* 心跳 monotonic 与 ③ 的 tick 域对齐，⑪③ 须同批合并（契约 §2） */
             degrade_supervisor_record_heartbeat(
                 "perception_node", (int64_t)(g.last_publish_wall_us / 1000));
+        } else {
+            /* R6：降级帧单独记戳，debug degraded_publishing
+             * 显形，不冒充主模态 publishing/health。 */
+            g.last_degraded_publish_wall_us = clock_now_monotonic_wall_us();
         }
     }
 }
 
 /* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
- * 计数照样可见；publishing=最近成功发帧仍在 health 窗内。 */
+ * 计数照样可见；R6 publishing=主模态发帧在 health 窗内，
+ * degraded_publishing=雷达单独降级帧在 health 窗内（分开显形，
+ * 雷达持续出帧时不再误报 publishing 语义含混）。 */
 static void publish_debug_if_due(Transport* transport) {
     if (!transport) return;
     uint64_t now_wall_us = clock_now_monotonic_wall_us();
@@ -553,6 +565,8 @@ static void publish_debug_if_due(Transport* transport) {
     int dn = perception_format_debug_json(
         dbg, sizeof(dbg), "perception", g.frame_id, now_wall_us,
         perception_input_fresh(g.last_publish_wall_us, now_wall_us,
+                               PERCEPTION_HEALTH_MAX_AGE_US),
+        perception_input_fresh(g.last_degraded_publish_wall_us, now_wall_us,
                                PERCEPTION_HEALTH_MAX_AGE_US),
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
@@ -635,6 +649,10 @@ protected:
             ObstacleList obs_list;
             memset(&obs_list, 0, sizeof(obs_list));
             obs_list.frame_id = g.frame_id;
+            /* R6 整帧盖章事实（sensor 分支填充，分支后统一盖章；
+             * clusters_to_obstacles 会 memset 清章，故必须后盖）。 */
+            uint32_t frame_dropped_nonfinite = 0;
+            int frame_ts_kind = PERCEPTION_TS_OK;
             /* 打时间戳：Obstacle 是车体系坐标，消费方（monitor/evaluator）要把它
              * 映射回世界系时必须配**同一时刻**的 ego 位姿，否则一个感知周期的滞后
              * 在 20m/s 下就是米级偏移（旧代码留 0 = "无时间信息"）。 */
@@ -795,6 +813,8 @@ protected:
                 }
                 /* 阈值内非有限丢失显形（R3 计数，R4 首发必报+debug 导出）：
                  * 不与完好帧无声同形。 */
+                frame_dropped_nonfinite = cloud_stats.dropped_nonfinite;
+                frame_ts_kind = ts_kind;
                 if (cloud_stats.dropped_nonfinite > 0) {
                     g.dropped_nonfinite_total += cloud_stats.dropped_nonfinite;
                     if (perception_warn_due(++g.dropped_events))
@@ -870,6 +890,20 @@ protected:
                 perception_clusters_to_obstacles(clusters, n_clusters, &pose, &obs_list);
             }
 
+            /* R6 整帧盖章（契约 §8）：GT=假源位+source 显形，
+             * sensor 按本帧丢点/ts 事实组装 degraded 位。 */
+            if (g.mode == 0) {
+                obs_list.source = (uint8_t)PERCEPTION_SOURCE_GROUND_TRUTH;
+                obs_list.degraded = (uint8_t)perception_degraded_bits(
+                    0, 1, 0, PERCEPTION_TS_OK);
+                obs_list.dropped_nonfinite = 0;
+            } else {
+                obs_list.source = (uint8_t)PERCEPTION_SOURCE_LIDAR_DBSCAN;
+                obs_list.degraded = (uint8_t)perception_degraded_bits(
+                    frame_dropped_nonfinite, 0, 0, frame_ts_kind);
+                obs_list.dropped_nonfinite = frame_dropped_nonfinite;
+            }
+
             /* 方向一：雷达冗余并入（enable_radar_fusion 默认 0 → 零行为变化）。
              * 按车体系距离去重：与已有 LiDAR/视觉目标重合的雷达点不再追加，
              * 保证"多一个模态"不会把一个物理目标变成两个障碍物。 */
@@ -878,6 +912,12 @@ protected:
                 const uint32_t added = radar_merge_into_obstacles(
                     &radar_obs, &obs_list, g.radar_dedupe_radius_m);
                 g.radar_merged_total += added;
+                /* R6：雷达并入不改主帧 source；雷达采样时刻未
+                 * 验证且确有目标并入时，TS 位并入整帧 degraded。 */
+                if (added > 0)
+                    obs_list.degraded = (uint8_t)(obs_list.degraded |
+                        (radar_obs.degraded &
+                         PERCEPTION_DEGRADED_TS_UNVERIFIED));
                 if (added > 0 && (g.frame_id % 100u) == 0) {
                     LOG_INFO("perception",
                              "radar redundancy: +%u target(s) (total=%u, list=%u)",
@@ -951,6 +991,7 @@ static int perception_init(MessageBus* bus, Transport* transport,
     g.cloud_arrival_us = 0;
     g.last_vehicle_state_us = 0;
     g.last_publish_wall_us = 0;
+    g.last_degraded_publish_wall_us = 0;
     g.bad_frame_count = 0;
     g.ts_clamp_count = 0;
     g.ts_missing_count = 0;

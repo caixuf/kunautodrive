@@ -12,6 +12,7 @@
 static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { \
     printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -391,16 +392,16 @@ static void test_sensor_cloud_stats_r4(void) {
     bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
     CHECK(valid == 1);
     CHECK(out == 50);
-    /* intensity NaN 也算 nonfinite；z 有限任意值网格内算 valid
-     * （光栅化对 z 钳制消费，口径与消费一致） */
+    /* intensity NaN 算 nonfinite；R6 z=1e6 超消费域同账
+     * （原口径 z 任意有限算 valid 靠钳制消费，已收口） */
     pts[0].z = 1e6f;
     pts[2].x = 10.0f; pts[2].intensity = NAN;
     bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
-    CHECK(valid == 1);
-    CHECK(nonfinite == 50);
+    CHECK(valid == 0);
+    CHECK(nonfinite == 51);
     /* 全量程外无 NaN = 确证空，有效 */
     for (int i = 0; i < 100; i++) {
-        pts[i].x = 500.0f; pts[i].intensity = 1.0f;
+        pts[i].x = 500.0f; pts[i].intensity = 1.0f; pts[i].z = 0.0f;
     }
     bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
     CHECK(valid == 0 && nonfinite == 0 && out == 100);
@@ -430,7 +431,21 @@ static void test_sensor_cloud_stats_r4(void) {
     bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
     CHECK(valid == 92);
     CHECK(nonfinite == 3);
-    /* 光栅化直调防御：超域 intensity 钳 [0,1]，特征不毒化 */
+    /* R6 z 域边界：60 在域、60.1/-10.1 超域、-10 在域 */
+    for (int i = 0; i < 100; i++) {
+        pts[i].x = 10.0f; pts[i].y = 0.0f;
+        pts[i].z = 0.0f;  pts[i].intensity = 1.0f;
+    }
+    pts[0].z = PERCEPTION_Z_MAX_M;
+    pts[1].z = PERCEPTION_Z_MAX_M + 0.1f;
+    pts[2].z = PERCEPTION_Z_MIN_M;
+    pts[3].z = PERCEPTION_Z_MIN_M - 0.1f;
+    pts[4].z = 1e30f;
+    bev_pre_sensor_cloud_stats(&cfg, pts, 100, &valid, &nonfinite, &out);
+    CHECK(valid == 97);
+    CHECK(nonfinite == 3);
+    /* 光栅化直调防御（R6 与 stats 同口径）：超域 intensity/z
+     * 整点不消费，occupancy 不冒充 valid */
     {
         BevSensorPoint hot = {10.0f, 0.0f, 0.0f, 3e38f};
         BevSensorInput sin = {&hot, 1, 0.85f, 1.0f, 0.0f};
@@ -440,13 +455,37 @@ static void test_sensor_cloud_stats_r4(void) {
         float mx = 0.0f;
         for (size_t i = 0; i < nf; i++)
             if (feat[i] > mx) mx = feat[i];
-        CHECK(mx <= 1.0f);
+        CHECK(mx == 0.0f);
+        BevSensorPoint high = {10.0f, 0.0f, 1e6f, 0.5f};
+        sin.points = &high;
+        nf = bev_pre_rasterize_sensors(&cfg, &sin, feat);
+        mx = 0.0f;
+        for (size_t i = 0; i < nf; i++)
+            if (feat[i] > mx) mx = feat[i];
+        CHECK(mx == 0.0f);
     }
-    /* cfg 非法（range 非正/非有限）全判网格外不崩 */
+    /* cfg 非法（range 非正/非有限）全记 nonfinite 坏帧不崩 */
     {
         BevPreConfig bad = cfg; bad.range_x = NAN;
         bev_pre_sensor_cloud_stats(&bad, pts, 100, &valid, &nonfinite, &out);
         CHECK(valid == 0);
+        CHECK(nonfinite == 100);
+    }
+    /* R6 cfg 量程：极端维度/range/channels 判非法不溢出 */
+    {
+        BevPreConfig bad = cfg; bad.w = INT_MAX; bad.h = INT_MAX;
+        bev_pre_sensor_cloud_stats(&bad, pts, 100, &valid, &nonfinite, &out);
+        CHECK(valid == 0 && nonfinite == 100);
+        static float feat[64];
+        BevSensorPoint one = {10.0f, 0.0f, 0.0f, 0.5f};
+        BevSensorInput sin = {&one, 1, 0.85f, 1.0f, 0.0f};
+        CHECK(bev_pre_rasterize_sensors(&bad, &sin, feat) == 0);
+        CHECK(bev_pre_rasterize(&bad, 0, 0, 0.0, NULL, 0, feat) == 0);
+        bad = cfg; bad.range_x = 1e308;
+        bev_pre_sensor_cloud_stats(&bad, pts, 100, &valid, &nonfinite, &out);
+        CHECK(valid == 0 && nonfinite == 100);
+        bad = cfg; bad.channels = INT_MAX;
+        CHECK(bev_pre_rasterize(&bad, 0, 0, 0.0, NULL, 0, feat) == 0);
     }
     printf("PASS test_sensor_cloud_stats_r4\n");
 }

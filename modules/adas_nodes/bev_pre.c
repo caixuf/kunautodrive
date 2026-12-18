@@ -9,6 +9,7 @@
  * 这与感知/渲染的「上北/前上」直觉一致，且与 Phase 3 后处理（BEV 车体系→世界）对齐。
  */
 #include "bev_pre.h"
+#include "perception_contract.h"  /* intensity/z 消费域单源（R6） */
 
 #include <stddef.h>
 #include <string.h>
@@ -37,19 +38,35 @@ static int cell_index(double v) {
     return (int)floor(v);
 }
 
+/* cfg 合法性单源（R6）：维度/量程/通道数全部有界，极端 cfg
+ * （w=h=INT_MAX、range=1e308）判非法，而不是靠矩形前置侥幸
+ * 无 UB；total=w*h*channels 在此界内不溢出 size_t。
+ * project_cell / 两个光栅化入口 / stats 共用。 */
+static int bev_pre_cfg_valid(const BevPreConfig* cfg) {
+    if (!cfg) return 0;
+    if (cfg->w <= 0 || cfg->w > BEV_PRE_MAX_DIM) return 0;
+    if (cfg->h <= 0 || cfg->h > BEV_PRE_MAX_DIM) return 0;
+    if (cfg->channels <= 0 || cfg->channels > BEV_PRE_MAX_CHANNELS)
+        return 0;
+    if (!isfinite(cfg->range_x) || cfg->range_x <= 0.0 ||
+        cfg->range_x > BEV_PRE_MAX_RANGE_M) return 0;
+    if (!isfinite(cfg->range_y_half) || cfg->range_y_half <= 0.0 ||
+        cfg->range_y_half > BEV_PRE_MAX_RANGE_M) return 0;
+    return 1;
+}
+
 /* 障碍物落到哪个格。返回 0 表示在图外。 */
 static int project_cell(const BevPreConfig* cfg,
                         double x_body, double y_body,
                         int* ix, int* iy) {
     /* ⑪ R4+R5：非有限与巨大有限坐标都不得进 cell_index 的
      * floor→int 强转（溢出 UB，x=1e30 实测 float-cast-overflow）。
-     * 先验 cfg 合法（w/h/range 正有限），再矩形范围前置判定：
+     * 先验 cfg 合法（bev_pre_cfg_valid，R6 补量程上限），再
+     * 矩形范围前置判定：
      * x∈[-range_x,range_x)、y∈(-range_y_half,range_y_half]，
      * 通过后格坐标商必在 [0,w)/[0,h)，强转无溢出。阈值内 NaN
      * 点仍会进光栅化，在此统一判图外。 */
-    if (!cfg || cfg->w <= 0 || cfg->h <= 0 ||
-        !isfinite(cfg->range_x) || cfg->range_x <= 0.0 ||
-        !isfinite(cfg->range_y_half) || cfg->range_y_half <= 0.0)
+    if (!bev_pre_cfg_valid(cfg))
         return 0;
     if (!isfinite(x_body) || !isfinite(y_body)) return 0;
     if (x_body < -cfg->range_x || x_body >= cfg->range_x ||
@@ -72,14 +89,19 @@ void bev_pre_sensor_cloud_stats(const BevPreConfig* cfg,
                                 uint32_t* nonfinite_out,
                                 uint32_t* out_of_grid_out) {
     uint32_t valid = 0, nonfinite = 0, out_of_grid = 0;
-    if (cfg && points && n_points > 0) {
+    if (!bev_pre_cfg_valid(cfg)) {
+        /* cfg 非法是生产者配置错误：全记 nonfinite 走坏帧停发，
+         * 不许 valid=0/nonfinite=0 冒充确证空帧（R6）。 */
+        if (points && n_points > 0) nonfinite = (uint32_t)n_points;
+    } else if (points && n_points > 0) {
         for (int i = 0; i < n_points; ++i) {
             const BevSensorPoint* p = &points[i];
-            /* R5：intensity 超消费域 [0,1] 按非有限同账丢弃——
-             * 标度不匹配（如 0-255）不得凑 valid 直入特征面。 */
+            /* R5 intensity / R6 z 超消费域按非有限同账丢弃——
+             * 标度不匹配（如 0-255）与 z=1e6 毒值不得凑 valid
+             * 直入特征面；判定单源 perception_point_domain_ok，
+             * 不再手抄字面量。 */
             if (!isfinite(p->x) || !isfinite(p->y) ||
-                !isfinite(p->z) || !isfinite(p->intensity) ||
-                p->intensity < 0.0f || p->intensity > 1.0f) {
+                !perception_point_domain_ok(p->z, p->intensity)) {
                 nonfinite++;
                 continue;
             }
@@ -102,7 +124,7 @@ size_t bev_pre_rasterize(const BevPreConfig* cfg,
                          double ego_x, double ego_y, double ego_heading,
                          const BevPreObs* obs, int n_obs,
                          float* feat) {
-    if (!cfg || !feat || cfg->w <= 0 || cfg->h <= 0 || cfg->channels < 1) return 0;
+    if (!bev_pre_cfg_valid(cfg) || !feat) return 0;
     if (n_obs < 0) n_obs = 0;
     if (obs == NULL) n_obs = 0;
 
@@ -154,7 +176,7 @@ size_t bev_pre_rasterize(const BevPreConfig* cfg,
 size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
                                  const BevSensorInput* input,
                                  float* feat) {
-    if (!cfg || !feat || cfg->w <= 0 || cfg->h <= 0) return 0;
+    if (!bev_pre_cfg_valid(cfg) || !feat) return 0;
     const int W = cfg->w, H = cfg->h;
     const size_t total = 6 * (size_t)H * (size_t)W;
     memset(feat, 0, total * sizeof(float));
@@ -168,6 +190,10 @@ size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
         const BevSensorPoint* p = &input->points[i];
         int ix, iy;
         if (!project_cell(cfg, (double)p->x, (double)p->y, &ix, &iy)) continue;
+        /* R6 直调防御与 stats 同口径：z/intensity 超消费域整点
+         * 不消费（原仅钳制，z=1e6/intensity=255 仍占 occupancy
+         * 冒充 valid 消费）；判定单源 perception_point_domain_ok。 */
+        if (!perception_point_domain_ok(p->z, p->intensity)) continue;
 
         /* ch0: 占据响应（每命中一采样点累加 0.25，饱和至 1.0） */
         size_t i0 = idx(cfg, 0, iy, ix);
@@ -175,16 +201,17 @@ size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
             feat[i0] = fminf(1.0f, feat[i0] + 0.25f);
         }
 
-        /* ch1: 强度与归一化高度响应（[-2.0, +2.0]m 线性映射至 [0, 1]）。
-         * R5 直调防御：intensity/z 非有限或超域在此钳 [0,1]，
-         * 绕过 stats 直调光栅化也不毒化特征（stats 侧另行拒超域）。 */
+        /* ch1: 强度与归一化高度响应（[-2.0, +2.0]m 线性映射至 [0, 1]，
+         * 特征编码域，与 intensity 消费域无关，字面量不混改）。
+         * R6：超域点上方已整点跳过；inten 钳消费域常量单源
+         * 作纵深防御，不再手抄 0.0f/1.0f。 */
         size_t i1 = idx(cfg, 1, iy, ix);
-        float norm_z = isfinite(p->z) ? (p->z + 2.0f) / 4.0f : 0.0f;
+        float norm_z = (p->z + 2.0f) / 4.0f;
         if (norm_z < 0.0f) norm_z = 0.0f;
         if (norm_z > 1.0f) norm_z = 1.0f;
-        float inten = isfinite(p->intensity) ? p->intensity : 0.0f;
-        if (inten < 0.0f) inten = 0.0f;
-        if (inten > 1.0f) inten = 1.0f;
+        float inten = p->intensity;
+        if (inten < PERCEPTION_INTENSITY_MIN) inten = PERCEPTION_INTENSITY_MIN;
+        if (inten > PERCEPTION_INTENSITY_MAX) inten = PERCEPTION_INTENSITY_MAX;
         float val1 = 0.5f * (inten + norm_z);
         if (val1 > feat[i1]) feat[i1] = val1;
 

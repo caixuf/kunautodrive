@@ -911,7 +911,7 @@ static void test_perception_contract_r4(void) {
     /* debug 导出：机器可读字段齐全，缓冲不足拒绝不截断 */
     char dbg[384];
     int dn = perception_format_debug_json(dbg, sizeof(dbg), "perception",
-                                          50, 123456789ull, 0,
+                                          50, 123456789ull, 0, 1,
                                           7, 3, 5, 4, 2, 1);
     ASSERT(dn > 0, "debug json formatted");
     ASSERT(strstr(dbg, "\"node\":\"perception\"") != NULL, "node field");
@@ -924,8 +924,10 @@ static void test_perception_contract_r4(void) {
                 "debug sample timestamp exported (R5)");
     ASSERT(strstr(dbg, "\"publishing\":0") != NULL,
                 "publishing flag exported, stopped visible (R5)");
+    ASSERT(strstr(dbg, "\"degraded_publishing\":1") != NULL,
+                "degraded publishing separate from primary (R6)");
     ASSERT_EQ(perception_format_debug_json(dbg, 16, "perception",
-                                           50, 123456789ull, 0,
+                                           50, 123456789ull, 0, 0,
                                            7, 3, 5, 4, 2, 1),
               -1, "tiny buffer rejected, not truncated");
     /* R5 debug 周期判定：首发/到间隔/倒退必发，间隔内不发——
@@ -938,6 +940,61 @@ static void test_perception_contract_r4(void) {
     /* BEV R4 形态在判定层：valid=0（量程外不算）+ nonfinite=49 坏帧 */
     ASSERT_EQ(perception_cloud_frame_valid(100, 0, 49, 0), 0,
               "out-of-range finite points must not fake valid");
+    PASS();
+}
+
+/* ⑪ R6：ObstacleList 整帧盖章纯函数 + 序列化往返 + z 域单源 */
+static void test_perception_contract_r6(void) {
+    TEST("perception_contract R6: source/degraded盖章/z域/往返");
+    /* degraded 位组装：完好帧 0，各事实独立置位 */
+    ASSERT_EQ(perception_degraded_bits(0, 0, 0, PERCEPTION_TS_OK), 0,
+              "clean frame degraded=0");
+    ASSERT_EQ(perception_degraded_bits(3, 0, 0, PERCEPTION_TS_OK),
+              PERCEPTION_DEGRADED_PARTIAL_DROP, "dropped sets partial bit");
+    ASSERT_EQ(perception_degraded_bits(0, 1, 0, PERCEPTION_TS_OK),
+              PERCEPTION_DEGRADED_FAKE_SOURCE, "fake sets fake bit");
+    ASSERT_EQ(perception_degraded_bits(0, 0, 1, PERCEPTION_TS_MISSING),
+              PERCEPTION_DEGRADED_MODALITY |
+                  PERCEPTION_DEGRADED_TS_UNVERIFIED,
+              "radar-only + missing ts sets both bits");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_GROUND_TRUTH), 1,
+              "GT source fake");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_BEV_PASSTHROUGH),
+              1, "passthrough source fake");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_LIDAR_DBSCAN), 0,
+              "lidar source real");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_UNKNOWN), 0,
+              "unknown not fake but not trusted either");
+    /* z/intensity 消费域单源边界 */
+    ASSERT_EQ(perception_point_domain_ok(-1.8f, 0.5f), 1, "ground in domain");
+    ASSERT_EQ(perception_point_domain_ok(PERCEPTION_Z_MAX_M, 1.0f), 1,
+              "z upper bound inclusive");
+    ASSERT_EQ(perception_point_domain_ok(1e6f, 0.5f), 0, "z=1e6 out");
+    ASSERT_EQ(perception_point_domain_ok(-20.0f, 0.5f), 0, "z=-20 out");
+    ASSERT_EQ(perception_point_domain_ok(0.0f, 255.0f), 0,
+              "intensity 255 scale out");
+    /* ObstacleList 新字段序列化往返（wire 尾部追加不串位） */
+    ObstacleList in, out;
+    memset(&in, 0, sizeof(in));
+    in.frame_id = 42; in.timestamp_us = 987654321ull; in.count = 1;
+    in.obstacles[0].id = 7; in.obstacles[0].x = 10.0f;
+    in.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    in.degraded = (uint8_t)(PERCEPTION_DEGRADED_MODALITY |
+                            PERCEPTION_DEGRADED_TS_UNVERIFIED);
+    in.dropped_nonfinite = 12345u;
+    uint8_t buf[sizeof(ObstacleList)];
+    size_t len = 0;
+    ASSERT_EQ(ObstacleList_serialize(&in, buf, &len), 0, "serialize ok");
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(ObstacleList_deserialize(&out, buf, len), 0, "deserialize ok");
+    ASSERT_EQ(out.source, PERCEPTION_SOURCE_RADAR, "source roundtrip");
+    ASSERT_EQ(out.degraded,
+              PERCEPTION_DEGRADED_MODALITY |
+                  PERCEPTION_DEGRADED_TS_UNVERIFIED,
+              "degraded roundtrip");
+    ASSERT_EQ(out.dropped_nonfinite, 12345u, "dropped roundtrip");
+    ASSERT_EQ(out.count, 1u, "count intact");
+    ASSERT(out.obstacles[0].x == 10.0f, "obstacle intact");
     PASS();
 }
 
@@ -2947,6 +3004,7 @@ int main(void) {
     test_perception_cloud_stats_bad_frame();
     test_perception_contract_r2();
     test_perception_contract_r4();
+    test_perception_contract_r6();
     test_perception_clusters_timestamp_backfill();
     test_perception_clusters_null_and_noise();
     test_perception_clusters_type_and_geometry();

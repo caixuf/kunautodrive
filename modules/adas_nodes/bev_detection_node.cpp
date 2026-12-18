@@ -471,17 +471,20 @@ static void decode_heatmap(const BevOnnxBackend* b, float** out_seq) {
 }
 
 /* ⑪ R5 debug 周期独立发布：主循环驱动、与成功发帧解耦，停发期
- * 计数照样可见；publishing=最近成功发帧仍在 health 窗内。 */
+ * 计数照样可见；R6 publishing=主模态（模型）发帧在 health 窗
+ * 内，degraded_publishing=直通降级帧在 health 窗内。 */
 static void publish_debug_if_due(Transport* transport) {
     if (!transport) return;
     uint64_t now_wall_us = clock_now_monotonic_wall_us();
     if (!perception_debug_due(g.last_debug_wall_us, now_wall_us)) return;
     g.last_debug_wall_us = now_wall_us;
     char dbg[384];
+    const int fresh = perception_input_fresh(
+        g.last_publish_wall_us, now_wall_us, PERCEPTION_HEALTH_MAX_AGE_US);
     int dn = perception_format_debug_json(
         dbg, sizeof(dbg), "bev_detection", g.frame_id, now_wall_us,
-        perception_input_fresh(g.last_publish_wall_us, now_wall_us,
-                               PERCEPTION_HEALTH_MAX_AGE_US),
+        fresh && !g.last_publish_passthrough,
+        fresh && g.last_publish_passthrough,
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count);
     if (dn > 0)
@@ -554,6 +557,9 @@ protected:
                 continue;
             }
             uint64_t input_ts_us = g.last_ego_us;  /* GT 路径出口时间戳 */
+            /* R6 整帧盖章事实（sensor 分支填充，盖章在后处理）。 */
+            uint32_t frame_dropped_nonfinite = 0;
+            int frame_ts_kind = PERCEPTION_TS_OK;
 
             /* ── 1) 前处理：传感器/真值 → NCHW 特征图 ── */
             if (g.use_sensor_input) {
@@ -615,6 +621,7 @@ protected:
                 }
                 {
                     int ts_kind = PERCEPTION_TS_OK;
+                    frame_dropped_nonfinite = dropped_nonfinite;
                     input_ts_us = perception_resolve_input_timestamp_ex(
                         cloud_ts_snap, cloud_arrival_snap,
                         PERCEPTION_INPUT_MAX_AGE_US, &ts_kind);
@@ -626,6 +633,7 @@ protected:
                                      g.stale_drop_count);
                         continue;
                     }
+                    frame_ts_kind = ts_kind;
                     if (ts_kind != PERCEPTION_TS_OK) {
                         g.ts_clamp_count++;
                         if (ts_kind == PERCEPTION_TS_MISSING &&
@@ -728,6 +736,14 @@ protected:
                                           g.lane_count, g.lane_width, g.road_oneway);
                 /* ⑪ 时基统一 clock_now_us + 输入采样时刻；直通 id 打标。 */
                 g.out_list.timestamp_us = input_ts_us;
+                /* R6 整帧盖章：直通=假源 source+位，模型帧按
+                 * 本帧丢点/ts 事实（GT 输入模型帧 dropped=0）。 */
+                g.out_list.source = (uint8_t)(passthrough
+                    ? PERCEPTION_SOURCE_BEV_PASSTHROUGH
+                    : PERCEPTION_SOURCE_BEV_MODEL);
+                g.out_list.degraded = (uint8_t)perception_degraded_bits(
+                    frame_dropped_nonfinite, passthrough, 0, frame_ts_kind);
+                g.out_list.dropped_nonfinite = frame_dropped_nonfinite;
                 if (passthrough) {
                     for (uint32_t i = 0; i < g.out_list.count; i++)
                         g.out_list.obstacles[i].id |= PERCEPTION_ID_NS_BEV_PASSTHROUGH;

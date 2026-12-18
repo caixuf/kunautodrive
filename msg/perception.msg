@@ -35,6 +35,16 @@ struct ObstacleList {
     uint64   timestamp_us   # CLOCK_MONOTONIC 时间戳（微秒）
     uint32   count          # 有效障碍物数量
     Obstacle obstacles[128] # 固定 128 个障碍物
+    # R6 整帧来源/降级盖章（perception_contract.h §8 单源定义）：
+    # source: 0=unknown/legacy未盖章(不等于可信) 1=lidar_dbscan
+    #   2=ground_truth(假) 3=radar单独帧 4=bev_model
+    #   5=bev_passthrough(假) 6=stereo 7=lidar_driver
+    # degraded 位掩码: 0x01本帧丢坏点 0x02假源 0x04降级模态帧
+    #   0x08采样时刻缺失/被钳未验证；完好真实帧为0
+    # dropped_nonfinite: 本帧丢弃坏点数（非累计）
+    uint8    source
+    uint8    degraded
+    uint32   dropped_nonfinite
 }
 
 struct EgoState {
