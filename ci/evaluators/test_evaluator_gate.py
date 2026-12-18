@@ -1591,6 +1591,94 @@ def run_all_checks() -> int:
     check("zero-duration jump after qualified interval raises no cap",
           any("kept publishing" in x for x in _f43), str(_f43)[:300])
 
+    print("\n[44] ⑩ R13 负例：区间时长/cadence 解耦/pub 域")
+    # 长区间整段给额度：5.6->7.9s 的 2.3s 区间 +80 两端都在
+    # 窗内、flat 仅 0.1s，旧口径全额豁免宽限爆发 80；增长
+    # 可能全在 5.6s 爆发完再沉默 2.2s，端点在窗内不证明
+    # 临近发布（架构席 E 亲跑）。合格的只有 7.9->8s 的 +2。
+    _f44 = _score34(
+        _scn_fault,
+        _fault_custom([(5.4, 100), (5.5, 0), (5.6, 0), (7.9, 80),
+                       (8, 82), (9, 162), (10, 162), (12, 162),
+                       (15, 162), (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("long growth interval cannot grant full grace cap",
+          any("kept publishing" in x for x in _f44), str(_f44)[:300])
+    # 同一时间线加密采样（补两个 flat 样本）结论不得翻转：
+    # 缺样本不能奖励全额额度（架构席 E2 对照）
+    _f44 = _score34(
+        _scn_fault,
+        _fault_custom([(5.4, 100), (5.5, 0), (5.6, 0), (6.6, 80),
+                       (7.5, 80), (7.9, 80), (8, 82), (9, 162),
+                       (10, 162), (12, 162), (15, 162), (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("denser sampling of same timeline also FAILs",
+          any("kept publishing" in x for x in _f44), str(_f44)[:300])
+    # 起点刚进窗的长区间同族：5.5->7.9s +80 时机不可知，
+    # 与窗外起点 5.4 只差 0.1s（可靠性席 E 亲跑）
+    _f44 = _score34(
+        _scn_fault,
+        _fault_custom([(5, 100), (5.5, 0), (7.9, 80), (8, 82),
+                       (9, 162), (10, 162), (12, 162), (15, 162),
+                       (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("window-edge long interval cannot grant grace cap",
+          any("kept publishing" in x for x in _f44), str(_f44)[:300])
+    # cadence 自我抬高：删掉 flat 样本使间隔集变 [0.1, 1.4]，
+    # 上中位把 flat_max 抬到 2.8、陈旧 +80 变合格；证据更
+    # 少结论不得更强（可靠性席 F 亲跑）
+    _f44 = _score34(
+        _scn_fault,
+        _fault_custom([(4.5, 100), (5, 0), (6.5, 0), (6.6, 80),
+                       (8, 82), (9, 162), (10, 162), (12, 162),
+                       (15, 162), (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("deleting flat sample cannot strengthen verdict",
+          any("kept publishing" in x for x in _f44), str(_f44)[:300])
+    # 对照同形态带 flat 样本：同样 FAIL，两形态结论一致
+    _f44 = _score34(
+        _scn_fault,
+        _fault_custom([(4.5, 100), (5, 0), (6.5, 0), (6.6, 80),
+                       (7.5, 80), (8, 82), (9, 162), (10, 162),
+                       (12, 162), (15, 162), (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("same timeline with flat sample also FAILs",
+          any("kept publishing" in x for x in _f44), str(_f44)[:300])
+    # 基线侧长区间：5.6->7.9s +80 后停滞、dropped=0，长
+    # 区间不算临近基线，停滞证明不了 fault 发生
+    _f44 = _score34(
+        _scn_fault,
+        _fault_custom([(5.6, 0), (7.9, 80), (8, 80), (9, 80),
+                       (10, 80), (12, 80), (15, 80), (19, 80)]),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("long interval alone is not a publishing baseline",
+          any("fault occurrence" in x for x in _f44), str(_f44)[:300])
+    # 对照真稀疏 cadence：0.8s 间隔连续增长确立写者，区间
+    # 时长与 cadence 同尺度，宽限增长在合格总量内不误杀
+    _f44 = _score34(
+        _scn_fault,
+        _fault_custom([(5, 100), (5.7, 0), (6.5, 40), (7.3, 80),
+                       (8, 82), (9, 162), (10, 162), (12, 162),
+                       (15, 162), (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("true sparse cadence established writer proves fault",
+          not any("fault occurrence" in x for x in _f44),
+          str(_f44)[:300])
+    # pub 域：下降到负值再回到 +2 旧口径记合格增长 82 抬
+    # 上限；累计计数负值是损坏数据，整条规则 INCONCLUSIVE
+    for _label44, _bad44 in [("negative", -80),
+                             ("inf", float("inf")),
+                             ("nan", float("nan"))]:
+        _f44 = _score34(
+            _scn_fault,
+            _fault_custom([(6, 100), (6.5, _bad44), (7.5, 0),
+                           (8, 2), (9, 82), (10, 82), (12, 82),
+                           (15, 82), (19, 82)]),
+            _log_with(_marker.format(src="scenario", drop=5, df=0)))
+        check(f"{_label44} pub is corrupt evidence, inconclusive",
+              any("INCONCLUSIVE [fault occurrence]" in x
+                  for x in _f44), str(_f44)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

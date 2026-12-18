@@ -3809,6 +3809,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         elif len(_rules) == 1:
                             _dropped_rule = int(invariant_match.group(8))
                         _pubs: list[tuple[float, float]] = []
+                        _pub_bad = False
                         for _s in samples:
                             _tm = _sample_time_seconds(_s)
                             _topics = (_s.get("metrics", {})
@@ -3817,9 +3818,38 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                             for _tp in _topics or []:
                                 if isinstance(_tp, dict) and \
                                         _tp.get("name") == _r["topic"]:
+                                    # ⑩ R13: pub 是累计计数，负值/
+                                    # 非有限/非数值是损坏数据——
+                                    # 旧口径下降到 -80 再回到 +2
+                                    # 记合格增长 82、pub=inf 同样
+                                    # 抬高豁免上限判发生成立（可
+                                    # 靠性席亲跑）。损坏证据整条
+                                    # 规则 INCONCLUSIVE，不给额度、
+                                    # 不靠 dropped 捷径假过；样本
+                                    # 时间非有限同口径。
+                                    _raw_pub = _tp.get("pub", 0)
+                                    if isinstance(_raw_pub, bool) or \
+                                            not isinstance(
+                                                _raw_pub, (int, float)) or \
+                                            not math.isfinite(
+                                                float(_raw_pub)) or \
+                                            float(_raw_pub) < 0 or \
+                                            not math.isfinite(_tm):
+                                        _pub_bad = True
+                                        continue
                                     _pubs.append(
-                                        (_tm, float(_tp.get("pub", 0) or 0)))
+                                        (_tm, float(_raw_pub)))
                         _pubs.sort()
+                        if _pub_bad:
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: topic "
+                                f"{_r['topic']} pub samples contain "
+                                "negative/non-finite/non-numeric "
+                                "cumulative counts (or non-finite "
+                                "sample times) — occurrence evidence "
+                                "is corrupt and cannot prove the "
+                                "declared fault")
+                            continue
                         # 尾窗端点：起点样本取 <= 尾窗起点之末样本
                         # （不早于触发前 0.26s，防触发前增长误判），
                         # 终点取 <= fault 末端之末样本（永久取末样本）。
@@ -3867,7 +3897,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                             for _j in range(1, len(_pre))
                             if _pre[_j][0] > _pre[_j - 1][0]
                             and _pre[_j - 1][0] >= _after - 2.5)
-                        _med = (_diffs[len(_diffs) // 2]
+                        # ⑩ R13: cadence 取下中位数——上中位数
+                        # 可被待判区间之后的单个采样空洞抬高：
+                        # 间隔集 [0.1, 1.4] 上中位 1.4 把
+                        # flat_max 抬到 2.8，陈旧 +80 区间变
+                        # 合格；多一个 flat 样本间隔集变
+                        # [0.1, 0.5, 0.9] 反而判 FAIL，证据更
+                        # 少结论更强、单调性破了（可靠性席
+                        # F/G 对照亲跑）。下中位使单个空洞抬
+                        # 不动容忍，真稀疏 cadence（多数间隔
+                        # 都大）仍自适应放宽。
+                        _med = (_diffs[(len(_diffs) - 1) // 2]
                                 if _diffs else 1.0)
                         _end_win = min(2.5, max(1.5, 2.0 * _med))
                         _flat_max = max(1.0, 2.0 * _med)
@@ -3901,6 +3941,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                             # 共用 flat_max 预算，不再叠加；真临近
                             # 增长的最近区间 flat 时长小，不误杀。
                             if _after - _t1 >= _flat_max:
+                                continue
+                            # ⑩ R13: 合格区间须绑时长——只绑两
+                            # 端位置时 2.3s 长区间整段 +80 全额
+                            # 给额度，增长可能全在区间开头爆发
+                            # 完再沉默，端点在窗内不等于临近
+                            # 发布；同一时间线加密采样就 FAIL、
+                            # 抽掉中间样本就 PASS（两席 E/E2
+                            # 亲跑）。时长上界取 flat_max 与
+                            # cadence 同源：真稀疏采样间隔大、
+                            # flat_max 随之放宽，不误杀。
+                            if _t1 - _t0 > _flat_max:
                                 continue
                             _qual.append(_p1 - _p0)
                         # 触发点样本覆盖：末个触发前样本距触发
@@ -4024,6 +4075,11 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                                 _t1 < _after - _end_win:
                                             continue
                                         if _after - _t1 >= _flat_max:
+                                            continue
+                                        # ⑩ R13: 与基线 _qual 同
+                                        # 口径绑时长（同一身份定
+                                        # 义两处共用，避免分叉）。
+                                        if _t1 - _t0 > _flat_max:
                                             continue
                                         _decl_qual.append(_p1 - _p0)
                                     _established = bool(
