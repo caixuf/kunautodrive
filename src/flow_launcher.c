@@ -665,6 +665,12 @@ static int run_multi_process_mode(int duration, int stagger_ms,
     return 1;
 #else
     LOG_INFO("launcher", "mode: multi-process (fork+exec flow_node_host)");
+    /* registry 是进程内的：multi 模式各节点子进程各一份，launcher
+     * 这份是空的，启动 bridge 只会回空表冒充可用——明确不启动并
+     * 点名，flowctl param 在 multi 下不可用（单进程模式才有）。 */
+    LOG_WARN("launcher", "param bridge unavailable in --multi mode "
+                         "(per-process registries; use single-process "
+                         "dlopen mode for flowctl param tuning)");
     for (int i = 0; i < g_node_count && g_running; i++) {
         NodeDesc* nd = &g_nodes[i];
         if (nd->replay_disabled) {

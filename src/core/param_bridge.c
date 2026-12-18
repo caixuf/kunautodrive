@@ -37,7 +37,15 @@ struct ParamBridgeServer {
 #endif
     pthread_t thread;
     volatile int running;
+    /* 并发连接（R3）：慢客户端（分包拖满 2s 分帧截止）不再队头阻塞
+     * 其他 flowctl。每连接一线程、上限封顶，stop 等在途连接收尾
+     * 才释放 server（防 detached 线程摸已 free 的结构体）。 */
+    pthread_mutex_t conn_mutex;
+    pthread_cond_t  conn_done;
+    int             active_conns;
 };
+
+#define PARAM_BRIDGE_MAX_CONNS 8
 
 #if defined(_WIN32)
 static int resolve_tcp_port(void) {
@@ -356,6 +364,40 @@ static int read_request_line(int cfd, char* buf, size_t cap) {
     return 0;   /* 超长 */
 }
 
+typedef struct {
+    ParamBridgeServer* server;
+    int                cfd;
+} ConnArg;
+
+static void serve_conn(ParamBridgeServer* s, int cfd) {
+    (void)s;
+    /* 写超时：不读响应的客户端挂不住连接线程（LIST 大响应同理）。 */
+    struct timeval snd_to = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
+    char req[PARAM_BRIDGE_MAX_LINE];
+    if (read_request_line(cfd, req, sizeof(req))) {
+        handle_request(cfd, req);
+    } else {
+        char resp[128];
+        int len = snprintf(resp, sizeof(resp),
+                           "ERR %d bad framing (want one newline-terminated line <= %d bytes)\n",
+                           ERR_INVALID_PARAM, PARAM_BRIDGE_MAX_LINE - 1);
+        write_all(cfd, resp, (size_t)len);
+    }
+    close(cfd);
+}
+
+static void* conn_thread(void* arg) {
+    ConnArg* ca = (ConnArg*)arg;
+    ParamBridgeServer* s = ca->server;
+    serve_conn(s, ca->cfd);
+    free(ca);
+    pthread_mutex_lock(&s->conn_mutex);
+    if (--s->active_conns == 0) pthread_cond_broadcast(&s->conn_done);
+    pthread_mutex_unlock(&s->conn_mutex);
+    return NULL;
+}
+
 static void* server_loop(void* arg) {
     ParamBridgeServer* s = (ParamBridgeServer*)arg;
 
@@ -372,21 +414,33 @@ static void* server_loop(void* arg) {
             close(cfd);
             continue;
         }
-
-        /* 写超时：不读响应的客户端挂不住服务线程（LIST 大响应同理）。 */
-        struct timeval snd_to = { .tv_sec = 2, .tv_usec = 0 };
-        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
-        char req[PARAM_BRIDGE_MAX_LINE];
-        if (read_request_line(cfd, req, sizeof(req))) {
-            handle_request(cfd, req);
-        } else {
-            char resp[128];
+        /* 并发上限：满了显式回 ERR_BUSY，不静默排队到超时。 */
+        pthread_mutex_lock(&s->conn_mutex);
+        int full = s->active_conns >= PARAM_BRIDGE_MAX_CONNS;
+        if (!full) s->active_conns++;
+        pthread_mutex_unlock(&s->conn_mutex);
+        if (full) {
+            char resp[96];
             int len = snprintf(resp, sizeof(resp),
-                               "ERR %d bad framing (want one newline-terminated line <= %d bytes)\n",
-                               ERR_INVALID_PARAM, PARAM_BRIDGE_MAX_LINE - 1);
+                               "ERR %d param bridge busy (too many connections)\n",
+                               ERR_BUSY);
             write_all(cfd, resp, (size_t)len);
+            close(cfd);
+            continue;
         }
-        close(cfd);
+        ConnArg* ca = (ConnArg*)malloc(sizeof(*ca));
+        pthread_t tid;
+        if (!ca || pthread_create(&tid, NULL, conn_thread,
+                                  (ca->server = s, ca->cfd = cfd, ca)) != 0) {
+            /* 线程起不来就地服务这一条，不丢请求不泄漏计数。 */
+            free(ca);
+            serve_conn(s, cfd);
+            pthread_mutex_lock(&s->conn_mutex);
+            if (--s->active_conns == 0) pthread_cond_broadcast(&s->conn_done);
+            pthread_mutex_unlock(&s->conn_mutex);
+            continue;
+        }
+        pthread_detach(tid);
     }
     return NULL;
 }
@@ -396,6 +450,8 @@ ParamBridgeServer* param_bridge_server_start(const char* sock_path) {
     (void)sock_path;
     ParamBridgeServer* s = (ParamBridgeServer*)calloc(1, sizeof(*s));
     if (!s) return NULL;
+    pthread_mutex_init(&s->conn_mutex, NULL);
+    pthread_cond_init(&s->conn_done, NULL);
     s->fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s->fd < 0) { free(s); return NULL; }
 
@@ -407,7 +463,7 @@ ParamBridgeServer* param_bridge_server_start(const char* sock_path) {
     addr.sin_port = htons((uint16_t)resolve_tcp_port());
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(s->fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ||
-        listen(s->fd, 4) < 0) {
+        listen(s->fd, 16) < 0) {
         close(s->fd); free(s); return NULL;
     }
 
@@ -425,6 +481,8 @@ ParamBridgeServer* param_bridge_server_start(const char* sock_path) {
 
     ParamBridgeServer* s = (ParamBridgeServer*)calloc(1, sizeof(*s));
     if (!s) return NULL;
+    pthread_mutex_init(&s->conn_mutex, NULL);
+    pthread_cond_init(&s->conn_done, NULL);
     snprintf(s->path, sizeof(s->path), "%s", path);
 
     /* 不无条件 unlink：路径上是普通文件不删（防误删/劫持）；是活着的
@@ -493,7 +551,7 @@ ParamBridgeServer* param_bridge_server_start(const char* sock_path) {
     mode_t old_umask = umask(0077);
     int bind_rc = bind(s->fd, (struct sockaddr*)&addr, sizeof(addr));
     umask(old_umask);
-    if (bind_rc < 0 || listen(s->fd, 4) < 0) {
+    if (bind_rc < 0 || listen(s->fd, 16) < 0) {
         close(s->fd); unlink(s->path); free(s); return NULL;
     }
     if (chmod(s->path, 0600) != 0) {
@@ -515,6 +573,13 @@ void param_bridge_server_stop(ParamBridgeServer* s) {
     if (!s) return;
     s->running = 0;
     pthread_join(s->thread, NULL);
+    /* 等在途连接线程收尾（各自有 2s 读写截止，上界可控）才释放。 */
+    pthread_mutex_lock(&s->conn_mutex);
+    while (s->active_conns > 0)
+        pthread_cond_wait(&s->conn_done, &s->conn_mutex);
+    pthread_mutex_unlock(&s->conn_mutex);
+    pthread_mutex_destroy(&s->conn_mutex);
+    pthread_cond_destroy(&s->conn_done);
     close(s->fd);
 #if !defined(_WIN32)
     /* 只删自己 bind 的那个 socket 文件（身份对不上说明已被别人接管） */

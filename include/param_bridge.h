@@ -32,8 +32,14 @@
  *   LIST 每行末列为生效类别 hot / restart-required。
  *
  * 生效契约（与 param_registry.h 单源）：hot 参数（已声明回调或逐帧轮询）
- * SET 后真生效，回 applied=hot；非 hot 参数值记录进 registry 但不保证
- * 被消费，回 applied=restart-required，须写回 pipeline params 重启保证。
+ * SET 后真生效，回 applied=hot（声明级语义：有消费方声明运行时消费，
+ * 不证明消费线程此刻存活/已读）；非 hot 参数值记录进 registry 但不
+ * 保证被消费，回 applied=restart-required，须写回 pipeline params
+ * 重启保证。
+ * 部署模式（R3 明说）：bridge 只在单进程 dlopen 模式可用——registry
+ * 是 launcher 进程内唯一实例。--multi 模式节点各在子进程、registry
+ * 互不通，launcher 不启动 bridge 并 WARN 点名，flowctl 连接失败即
+ * 此因，不要拿连接失败猜参数问题。
  * 分帧：请求一行以换行结尾，服务端读满一行才处理（分包不应用半截
  * 值）；超长/截断/多余 token 显式拒绝，读写均有超时。
  * 安全：socket 文件 0600（umask 绑定无权限窗口）+ SO_PEERCRED 同 uid

@@ -7,6 +7,10 @@
  */
 
 #include "param_registry.h"
+/* 本文件定义 checked 入口与旧无校验符号（显式拒绝），关掉头文件宏。 */
+#undef param_get_entry
+#undef param_get_entry_copy
+#undef param_list_all
 #include "error_codes.h"
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +19,9 @@
 #include <pthread.h>
 
 static ParamEntry    g_params[PARAM_MAX_ENTRIES];
+/* 轮询账引用计数（与 g_params 同下标；不进 ParamEntry 免再动 ABI）。
+ * hot_polling = refs>0 的派生投影，enable/disable 增减 refs。 */
+static int           g_polling_refs[PARAM_MAX_ENTRIES];
 static int           g_param_count = 0;
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* 回调派发锁：并发 SET 的写值+回调串行，保证回调顺序=写值顺序。
@@ -48,6 +55,7 @@ static ParamEntry* find_param(const char* name) {
 
 static ParamEntry* create_param(const char* name) {
     if (g_param_count >= PARAM_MAX_ENTRIES) return NULL;
+    g_polling_refs[g_param_count] = 0;
     ParamEntry* e = &g_params[g_param_count++];
     memset(e, 0, sizeof(*e));
     snprintf(e->name, PARAM_NAME_LEN, "%s", name);
@@ -116,7 +124,12 @@ int param_register_int(const char* name, int64_t def, int64_t min, int64_t max, 
     return def_rc ? reg_fail(name, def_rc, "default out of range, clamped") : def_rc;
 }
 
-int param_register_float(const char* name, double def, double min, double max, const char* desc) {
+/* claimable 出参：条目已建且元信息与本次一致（新建/幂等/钳制）时为 1，
+ * 冲突/类型不符/未建时为 0——register_float_hot 只在 claimable 时
+ * 置轮询账，冲突方未必真消费，不许假报 applied=hot（R3）。 */
+static int register_float_impl(const char* name, double def, double min,
+                               double max, const char* desc, int* claimable) {
+    if (claimable) *claimable = 0;
     if (!name_valid(name) || !desc_valid(desc) || !isfinite(def) ||
         !isfinite(min) || !isfinite(max) || min > max)
         return reg_fail(name, ERR_INVALID_PARAM, "invalid name/desc or non-finite/range");
@@ -132,12 +145,14 @@ int param_register_float(const char* name, double def, double min, double max, c
                  e->min_value.float_val != min || e->max_value.float_val != max)
             rc = ERR_INVALID_PARAM;
         else if (desc) snprintf(e->description, PARAM_DESC_LEN, "%s", desc);
+        if (rc == ERR_OK && claimable) *claimable = 1;
         pthread_mutex_unlock(&g_mutex);
         return rc == ERR_OK ? (def_rc ? reg_fail(name, def_rc, "default out of range, clamped") : def_rc)
                             : reg_fail(name, rc, "conflicts with existing registration");
     }
     e = create_param(name);
     if (!e) { pthread_mutex_unlock(&g_mutex); return reg_fail(name, ERR_OVERFLOW, "registry full"); }
+    if (claimable) *claimable = 1;
     e->type = PARAM_FLOAT;
     e->default_value.float_val = def;
     e->current_value.float_val = def;
@@ -146,6 +161,10 @@ int param_register_float(const char* name, double def, double min, double max, c
     if (desc) snprintf(e->description, PARAM_DESC_LEN, "%s", desc);
     pthread_mutex_unlock(&g_mutex);
     return def_rc ? reg_fail(name, def_rc, "default out of range, clamped") : def_rc;
+}
+
+int param_register_float(const char* name, double def, double min, double max, const char* desc) {
+    return register_float_impl(name, def, min, max, desc, NULL);
 }
 
 int param_register_bool(const char* name, bool def, const char* desc) {
@@ -199,20 +218,31 @@ int param_register_string(const char* name, const char* def, const char* desc) {
  * 「注销后仍 applied=hot」假报）。单槽：不同回调抢占 ERR_BUSY。 */
 int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data) {
     if (!name) return ERR_INVALID_PARAM;
+    /* 与派发串行（R3）：注销/更换先拿派发锁，等在途回调跑完才清账，
+     * 返回后无回调再引用旧 user_data。回调内自注销时本线程已持派发
+     * 锁（depth>0），跳过获取不自死锁——当前这次回调仍在执行，
+     * user_data 须活到本次回调返回（头契约明说）。锁序与 apply_set
+     * 一致：dispatch -> g_mutex。 */
+    int nested = g_dispatch_depth > 0;
+    if (!nested) pthread_mutex_lock(&g_dispatch_mutex);
     pthread_mutex_lock(&g_mutex);
     ParamEntry* e = find_param(name);
-    if (!e) { pthread_mutex_unlock(&g_mutex); return ERR_NOT_FOUND; }
-    if (cb && e->on_change && (e->on_change != cb || e->change_user_data != user_data)) {
-        pthread_mutex_unlock(&g_mutex);
+    int rc = ERR_OK;
+    if (!e) {
+        rc = ERR_NOT_FOUND;
+    } else if (cb && e->on_change &&
+               (e->on_change != cb || e->change_user_data != user_data)) {
         fprintf(stderr, "[param] callback slot for '%s' already occupied, refusing to overwrite\n", name);
-        return ERR_BUSY;
+        rc = ERR_BUSY;
+    } else {
+        e->on_change = cb;
+        e->change_user_data = cb ? user_data : NULL;
+        e->hot_callback = cb != NULL;
+        e->hot_reload = e->hot_polling || e->hot_callback;
     }
-    e->on_change = cb;
-    e->change_user_data = cb ? user_data : NULL;
-    e->hot_callback = cb != NULL;
-    e->hot_reload = e->hot_polling || e->hot_callback;
     pthread_mutex_unlock(&g_mutex);
-    return ERR_OK;
+    if (!nested) pthread_mutex_unlock(&g_dispatch_mutex);
+    return rc;
 }
 
 /* 真实节点 init：注册 + 声明逐帧轮询一步完成。注册失败已由
@@ -220,11 +250,11 @@ int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data
  * 钳制注册（ERR_INVALID_PARAM 但条目已建）也置位——值在被消费。 */
 int param_register_float_hot(const char* name, double def, double min, double max,
                              const char* desc) {
-    int rc = param_register_float(name, def, min, max, desc);
-    ParamEntry copy;
-    if (param_get_entry_copy(name, &copy) == ERR_OK &&
-        copy.type == PARAM_FLOAT)
-        param_enable_hot_reload(name);
+    int claimable = 0;
+    int rc = register_float_impl(name, def, min, max, desc, &claimable);
+    /* 只在新建/幂等/钳制时置轮询账（取一份引用计数声明）；注册冲突
+     * （改范围/类型）时不置——冲突方未必真消费，置了就是假 hot。 */
+    if (claimable) param_enable_hot_reload(name);
     return rc;
 }
 
@@ -381,7 +411,8 @@ static ParamValue value_bool(bool v)     { ParamValue x; memset(&x,0,sizeof(x));
 static int set_typed(const char* name, ParamType want, ParamValue val) {
     if (!name) return ERR_INVALID_PARAM;
     ParamEntry copy;
-    int rc = param_get_entry_copy(name, &copy);
+    int rc = param_get_entry_copy_checked(name, &copy, sizeof(ParamEntry),
+                                          PARAM_REGISTRY_ABI_VERSION);
     if (rc != ERR_OK) return rc;
     if (copy.type != want) return ERR_TYPE_MISMATCH;
     return param_apply_set(name, val, NULL);
@@ -409,22 +440,63 @@ int param_set_string(const char* name, const char* val) {
 
 /* ── Query ────────────────────────────────────────────────── */
 
+/* ── ABI 握手（R3）────────────────────────────────────────
+ * ParamEntry 按值拷贝/返回的入口全部带 sizeof+版本校验。旧布局
+ * 二进制引用的无校验符号（param_get_entry 等）保留导出但显式
+ * 拒绝：无法得知调用方缓冲的 entry 尺寸，按新 sizeof 拷贝就是
+ * 往旧缓冲溢写——宁可明确失败并点名要求重编。 */
+int param_registry_abi_check(int abi_version, size_t entry_size) {
+    if (abi_version != PARAM_REGISTRY_ABI_VERSION ||
+        entry_size != sizeof(ParamEntry)) {
+        fprintf(stderr,
+                "[param] ABI mismatch: caller version=%d entry_size=%zu, "
+                "registry version=%d entry_size=%zu — rebuild against "
+                "current param_registry.h\n",
+                abi_version, entry_size, PARAM_REGISTRY_ABI_VERSION,
+                sizeof(ParamEntry));
+        return ERR_SIZE_MISMATCH;
+    }
+    return ERR_OK;
+}
+
 /* 返回内部指针（兼容旧调用方）；并发读方用 param_get_entry_copy。 */
-const ParamEntry* param_get_entry(const char* name) {
+const ParamEntry* param_get_entry_checked(const char* name, size_t entry_size,
+                                          int abi_version) {
     if (!name) return NULL;
+    if (param_registry_abi_check(abi_version, entry_size) != ERR_OK)
+        return NULL;
     pthread_mutex_lock(&g_mutex);
     ParamEntry* e = find_param(name);
     pthread_mutex_unlock(&g_mutex);
     return e;
 }
 
-int param_get_entry_copy(const char* name, ParamEntry* out) {
+const ParamEntry* param_get_entry(const char* name) {
+    (void)name;
+    fprintf(stderr, "[param] param_get_entry called via legacy unchecked "
+                    "symbol (stale ParamEntry layout?) — refusing, rebuild "
+                    "against current param_registry.h\n");
+    return NULL;
+}
+
+int param_get_entry_copy_checked(const char* name, ParamEntry* out,
+                                 size_t entry_size, int abi_version) {
     if (!name || !out) return ERR_INVALID_PARAM;
+    if (param_registry_abi_check(abi_version, entry_size) != ERR_OK)
+        return ERR_SIZE_MISMATCH;
     pthread_mutex_lock(&g_mutex);
     ParamEntry* e = find_param(name);
     if (e) *out = *e;
     pthread_mutex_unlock(&g_mutex);
     return e ? ERR_OK : ERR_NOT_FOUND;
+}
+
+int param_get_entry_copy(const char* name, ParamEntry* out) {
+    (void)name; (void)out;
+    fprintf(stderr, "[param] param_get_entry_copy called via legacy "
+                    "unchecked symbol (stale ParamEntry layout?) — "
+                    "refusing, rebuild against current param_registry.h\n");
+    return ERR_SIZE_MISMATCH;
 }
 
 bool param_is_hot_reload(const char* name) {
@@ -436,13 +508,24 @@ bool param_is_hot_reload(const char* name) {
     return hot;
 }
 
-int param_list_all(ParamEntry* buf, int max) {
+int param_list_all_checked(ParamEntry* buf, int max, size_t entry_size,
+                           int abi_version) {
     if (!buf || max <= 0) return 0;
+    if (param_registry_abi_check(abi_version, entry_size) != ERR_OK)
+        return 0;
     pthread_mutex_lock(&g_mutex);
     int n = (g_param_count < max) ? g_param_count : max;
     memcpy(buf, g_params, (size_t)n * sizeof(ParamEntry));
     pthread_mutex_unlock(&g_mutex);
     return n;
+}
+
+int param_list_all(ParamEntry* buf, int max) {
+    (void)buf; (void)max;
+    fprintf(stderr, "[param] param_list_all called via legacy unchecked "
+                    "symbol (stale ParamEntry layout?) — refusing, "
+                    "rebuild against current param_registry.h\n");
+    return 0;
 }
 
 int param_count(void) {
@@ -452,13 +535,19 @@ int param_count(void) {
     return n;
 }
 
-/* 轮询账：声明逐帧轮询消费 / 撤销声明。撤销后若无回调账，
- * hot_reload 落下，bridge 回执降级 restart-required。 */
+/* 轮询账引用计数（R3）：每次 enable 是一份声明、配一次 disable；
+ * 多消费方共用一参时一份撤销不误降级。refs 归零且无回调账时
+ * hot_reload 落下，bridge 回执降级 restart-required。无声明时
+ * disable 报错——账目对不上必须暴露，不静默当成功。 */
 int param_enable_hot_reload(const char* name) {
     if (!name) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     ParamEntry* e = find_param(name);
-    if (e) { e->hot_polling = true; e->hot_reload = true; }
+    if (e) {
+        g_polling_refs[e - g_params]++;
+        e->hot_polling = true;
+        e->hot_reload = true;
+    }
     pthread_mutex_unlock(&g_mutex);
     return e ? ERR_OK : ERR_NOT_FOUND;
 }
@@ -467,12 +556,21 @@ int param_disable_hot_reload(const char* name) {
     if (!name) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     ParamEntry* e = find_param(name);
-    if (e) {
-        e->hot_polling = false;
-        e->hot_reload = e->hot_callback;
+    int rc = ERR_OK;
+    if (!e) {
+        rc = ERR_NOT_FOUND;
+    } else if (g_polling_refs[e - g_params] <= 0) {
+        fprintf(stderr, "[param] disable_hot_reload('%s') with no polling "
+                        "claim held — enable/disable unbalanced\n", name);
+        rc = ERR_INVALID_PARAM;
+    } else {
+        if (--g_polling_refs[e - g_params] == 0) {
+            e->hot_polling = false;
+            e->hot_reload = e->hot_callback;
+        }
     }
     pthread_mutex_unlock(&g_mutex);
-    return e ? ERR_OK : ERR_NOT_FOUND;
+    return rc;
 }
 
 /* ── JSON Export ──────────────────────────────────────────── */
@@ -533,7 +631,9 @@ char* param_export_json(void) {
     /* 先锁内快照再格式化，避免持锁做 realloc/拼接。 */
     ParamEntry* snap = (ParamEntry*)malloc(sizeof(ParamEntry) * PARAM_MAX_ENTRIES);
     if (!snap) return NULL;
-    int n = param_list_all(snap, PARAM_MAX_ENTRIES);
+    int n = param_list_all_checked(snap, PARAM_MAX_ENTRIES,
+                                   sizeof(ParamEntry),
+                                   PARAM_REGISTRY_ABI_VERSION);
 
     StrBuf sb = {0};
     sb_puts(&sb, "[");

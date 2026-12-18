@@ -25,9 +25,13 @@
  *     轮询账——param_enable_hot_reload() 声明逐帧 param_get_*() 轮询，
  *       param_disable_hot_reload() 撤销（消费方停轮询时必须调）。
  *     hot_reload = 回调账 || 轮询账，任一账撤销后回执随之降级，
- *     不许注销后仍回 applied=hot。SET 后回调在锁外被调用 / 下一帧
- *     轮询读到新值，bridge 回 "OK <value> applied=hot"；applied 判定
- *     与写值在同一临界区完成（param_apply_set），无 TOCTOU 窗口。
+ *     不许注销后仍回 applied=hot。轮询账是引用计数：每次 enable 是
+ *     一份声明、必须配一次 disable，多消费方共用一参时一份撤销不
+ *     误降级；无声明时 disable 报错不静默。SET 后回调在锁外被调用 /
+ *     下一帧轮询读到新值，bridge 回 "OK <value> applied=hot"；applied
+ *     判定与写值在同一临界区完成（param_apply_set），无 TOCTOU。
+ *     applied=hot 是声明级语义：证明有消费方声明运行时消费，不证明
+ *     消费线程此刻存活/已读到（无已读水位，见报告登记）。
  *   非 hot 参数：无人声明运行时消费（可能只在 init 读一次）。SET 的值
  *     记录进 registry（GET/LIST 可见、轮询的消费方也能读到），但不
  *     保证被消费；bridge 回 "OK <value> applied=restart-required"，
@@ -35,6 +39,10 @@
  * 回调契约：并发 SET 的回调按写值顺序串行派发（派发锁）；回调在
  *   registry 锁外执行，可再读/写参数（同线程嵌套 SET 立即派发），
  *   但不得阻塞等待其他线程 SET（会死等派发锁），应尽快返回。
+ *   注销/更换回调（param_set_callback）与派发同走派发锁：注销返回
+ *   后保证无在途回调引用旧 user_data，调用方此时才可释放它；唯一
+ *   例外是回调内自注销（不等待自己，返回后当前这次回调仍在执行，
+ *   user_data 须活到本次回调返回）。
  * 注册契约：同名同类型同 default/min/max 重复注册幂等（保留现值）；
  *   改类型或改 default/min/max 返回错误，不静默覆盖。min>max、NaN/Inf、
  *   超长/非法字符 name（只许 [A-Za-z0-9_.-]）、超长 desc/string 一律
@@ -45,6 +53,12 @@
  * 参数来源权威：pipeline params_json 是 init 期初始值来源（节点解析后
  *   以解析值作 default 注册）；注册完成后 registry 是运行时唯一权威，
  *   bridge SET 只改运行时值、不落盘，重启重新以 pipeline 为准。
+ * ABI 契约（R3）：ParamEntry 布局带版本号 PARAM_REGISTRY_ABI_VERSION。
+ *   凡按值拷贝/返回 ParamEntry 的入口（get_entry/get_entry_copy/
+ *   list_all）在头文件里是宏，展开为带 sizeof+版本校验的 checked
+ *   符号；旧布局插件引用的无校验符号保留但显式拒绝（返回
+ *   ERR_SIZE_MISMATCH/NULL/0 并 stderr 点名），不再按新 sizeof 往
+ *   旧缓冲溢写。仓外插件重编即自动走 checked 路径。
  * 查询契约：param_try_get_*() 区分 ERR_NOT_FOUND / ERR_TYPE_MISMATCH；
  *   param_try_get_string 缓冲不足返回 ERR_OVERFLOW 不截断；
  *   旧 param_get_*() 查无此参返回 0/false/NULL，与真值不可区分，
@@ -58,6 +72,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ParamEntry 布局版本：改字段/改 PARAM_DESC_LEN 必须递增。
+ * v1 = R2 之前（desc 128、无 hot 两账字段）；v2 = R2 起。 */
+#define PARAM_REGISTRY_ABI_VERSION 2
 
 #define PARAM_MAX_ENTRIES    128
 #define PARAM_NAME_LEN       64
@@ -116,7 +134,8 @@ int param_register_string(const char* name, const char* default_val, const char*
 /**
  * 注册 hot 回调（单槽）。cb=NULL 注销并清回调账（无轮询账时回执降级
  * 为 restart-required）。槽位已被不同回调占用返回 ERR_BUSY，不静默覆盖；
- * 同一回调+user_data 重复注册幂等。
+ * 同一回调+user_data 重复注册幂等。注销/更换与在途派发串行：返回后
+ * 无回调再引用旧 user_data（回调内自注销除外，见头契约）。
  */
 int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data);
 
@@ -159,17 +178,34 @@ int param_set_string(const char* name, const char* val);
 /* Query                                                       */
 /* ══════════════════════════════════════════════════════════ */
 
-const ParamEntry* param_get_entry(const char* name);
+/* ABI 握手：插件 init 时可显式核对；entry_size 传 sizeof(ParamEntry)。 */
+int param_registry_abi_check(int abi_version, size_t entry_size);
+const ParamEntry* param_get_entry_checked(const char* name, size_t entry_size,
+                                          int abi_version);
 /** 锁内拷贝一份 entry 快照（bridge 等并发读方用这个，不拿内部指针）。 */
-int param_get_entry_copy(const char* name, ParamEntry* out);
+int param_get_entry_copy_checked(const char* name, ParamEntry* out,
+                                 size_t entry_size, int abi_version);
 /** 是否已声明 hot 消费；查无此参返回 false。 */
 bool param_is_hot_reload(const char* name);
-int param_list_all(ParamEntry* buf, int max);
+int param_list_all_checked(ParamEntry* buf, int max, size_t entry_size,
+                           int abi_version);
 int param_count(void);
 
-/** 声明逐帧轮询消费（置轮询账）。 */
+/* 旧名宏：调用方按本头文件布局传 sizeof+版本，checked 入口校验后
+ * 才拷贝；旧布局二进制引用的无校验符号由实现显式拒绝（见头契约）。 */
+#define param_get_entry(name) \
+    param_get_entry_checked((name), sizeof(ParamEntry), PARAM_REGISTRY_ABI_VERSION)
+#define param_get_entry_copy(name, out) \
+    param_get_entry_copy_checked((name), (out), sizeof(ParamEntry), \
+                                 PARAM_REGISTRY_ABI_VERSION)
+#define param_list_all(buf, max) \
+    param_list_all_checked((buf), (max), sizeof(ParamEntry), \
+                           PARAM_REGISTRY_ABI_VERSION)
+
+/** 声明逐帧轮询消费（轮询账引用计数 +1，每次 enable 须配一次 disable）。 */
 int param_enable_hot_reload(const char* name);
-/** 撤销轮询声明（消费方停轮询/析构时调；无回调账时回执降级）。 */
+/** 撤销一份轮询声明（引用计数 -1，归零且无回调账时回执降级；
+ *  无声明可撤销返回 ERR_INVALID_PARAM，不静默）。 */
 int param_disable_hot_reload(const char* name);
 
 /* ══════════════════════════════════════════════════════════ */

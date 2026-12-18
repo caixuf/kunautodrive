@@ -1345,6 +1345,178 @@ static int write_temp_config(const char* path, const char* json) {
     return 0;
 }
 
+
+/* ── ⑤ R3：注销在途同步 / ABI 握手 / 引用计数 / params 键 / 并发连接 ── */
+
+static volatile int g_block_cb_entered = 0;
+static volatile int g_block_cb_release = 0;
+static volatile int g_block_cb_done = 0;
+static void blocking_cb(const char* name, ParamValue old_v, ParamValue new_v,
+                        void* user_data) {
+    (void)name; (void)old_v; (void)new_v; (void)user_data;
+    g_block_cb_entered = 1;
+    while (!g_block_cb_release) usleep(1000);
+    g_block_cb_done = 1;
+}
+static void* r3_set_thread(void* arg) {
+    (void)arg;
+    param_set_float("r3.block", 2.0);
+    return NULL;
+}
+static volatile int g_unreg_returned = 0;
+static void* r3_unreg_thread(void* arg) {
+    (void)arg;
+    param_set_callback("r3.block", NULL, NULL);
+    g_unreg_returned = 1;
+    return NULL;
+}
+
+static void test_param_r3_callback_unregister_waits(void) {
+    TEST("param R3: callback unregister waits for in-flight");
+    ASSERT_EQ(param_register_float("r3.block", 1.0, 0.0, 10.0, "c"), 0, "reg");
+    ASSERT_EQ(param_set_callback("r3.block", blocking_cb, NULL), 0, "cb");
+    g_block_cb_entered = g_block_cb_release = g_block_cb_done = 0;
+    g_unreg_returned = 0;
+    pthread_t setter, unreg;
+    pthread_create(&setter, NULL, r3_set_thread, NULL);
+    for (int i = 0; i < 2000 && !g_block_cb_entered; i++) usleep(1000);
+    ASSERT(g_block_cb_entered, "callback must be in-flight");
+    pthread_create(&unreg, NULL, r3_unreg_thread, NULL);
+    usleep(200 * 1000);
+    ASSERT(!g_unreg_returned,
+           "unregister must wait for in-flight callback (user_data lifetime)");
+    g_block_cb_release = 1;
+    pthread_join(setter, NULL);
+    pthread_join(unreg, NULL);
+    ASSERT(g_block_cb_done && g_unreg_returned, "both must finish after release");
+    ASSERT(!param_is_hot_reload("r3.block"), "cold after unregister");
+    PASS();
+}
+
+/* 旧布局二进制引用的无校验符号：必须显式拒绝，不往旧缓冲溢写。 */
+extern int param_list_all_legacy(ParamEntry* buf, int max)
+    __asm__("param_list_all");
+extern int param_get_entry_copy_legacy(const char* name, ParamEntry* out)
+    __asm__("param_get_entry_copy");
+extern const ParamEntry* param_get_entry_legacy(const char* name)
+    __asm__("param_get_entry");
+
+static void test_param_r3_abi_handshake(void) {
+    TEST("param R3: ParamEntry ABI handshake + legacy refuse");
+    ASSERT_EQ(param_registry_abi_check(PARAM_REGISTRY_ABI_VERSION,
+                                       sizeof(ParamEntry)), ERR_OK,
+              "current layout must pass");
+    ASSERT_EQ(param_registry_abi_check(1, sizeof(ParamEntry)),
+              ERR_SIZE_MISMATCH, "old version must be refused");
+    ASSERT_EQ(param_registry_abi_check(PARAM_REGISTRY_ABI_VERSION,
+                                       sizeof(ParamEntry) - 8),
+              ERR_SIZE_MISMATCH, "old entry size must be refused");
+    ParamEntry buf[4];
+    ASSERT_EQ(param_list_all_checked(buf, 4, sizeof(ParamEntry) - 8,
+                                     PARAM_REGISTRY_ABI_VERSION), 0,
+              "checked list with stale size must refuse");
+    ASSERT(param_list_all(buf, 4) > 0, "macro list must work");
+    ASSERT_EQ(param_list_all_legacy(buf, 4), 0,
+              "legacy unchecked list must refuse, not overflow old buffer");
+    ParamEntry one;
+    ASSERT_EQ(param_get_entry_copy_legacy("r3.block", &one),
+              ERR_SIZE_MISMATCH, "legacy unchecked copy must refuse");
+    ASSERT(param_get_entry_legacy("r3.block") == NULL,
+           "legacy unchecked get_entry must refuse");
+    ASSERT(param_get_entry("r3.block") != NULL, "macro get_entry must work");
+    PASS();
+}
+
+static void test_param_r3_hot_refcount(void) {
+    TEST("param R3: polling claim refcount + conflict not hot");
+    ASSERT_EQ(param_register_float("r3.ref", 1.0, 0.0, 10.0, "c"), 0, "reg");
+    ASSERT_EQ(param_enable_hot_reload("r3.ref"), 0, "claim1");
+    ASSERT_EQ(param_enable_hot_reload("r3.ref"), 0, "claim2");
+    ASSERT_EQ(param_disable_hot_reload("r3.ref"), 0, "release1");
+    ASSERT(param_is_hot_reload("r3.ref"),
+           "one claim left must stay hot (multi-consumer)");
+    ASSERT_EQ(param_disable_hot_reload("r3.ref"), 0, "release2");
+    ASSERT(!param_is_hot_reload("r3.ref"), "claims exhausted => cold");
+    ASSERT(param_disable_hot_reload("r3.ref") != 0,
+           "disable with no claim must error, not silently succeed");
+    /* 注册冲突不得置 hot：冲突方未必真消费 */
+    ASSERT_EQ(param_register_float("r3.conflict", 1.0, 0.0, 10.0, "c"), 0,
+              "reg conflict base");
+    ASSERT(param_register_float_hot("r3.conflict", 1.0, 0.0, 99.0, "c") != 0,
+           "conflicting hot register must error");
+    ASSERT(!param_is_hot_reload("r3.conflict"),
+           "conflict must not mark hot");
+    /* 钳制注册（条目已建、值被消费）仍置 hot */
+    ASSERT(param_register_float_hot("r3.clamped", 99.0, 0.0, 10.0, "c") != 0,
+           "clamped hot register returns error");
+    ASSERT(param_is_hot_reload("r3.clamped"), "clamped entry is consumed => hot");
+    ASSERT_EQ(param_disable_hot_reload("r3.clamped"), 0, "release clamped claim");
+    PASS();
+}
+
+static void test_config_r3_params_keys(void) {
+    TEST("config R3: params key typo/dup rejected, new key warns");
+    char path[108];
+    snprintf(path, sizeof(path), "/tmp/flow_cfg_r3_%ld.json", (long)getpid());
+    /* 对象形态 params 拼写：pid_kpp 距 pid_kp 编辑距离 1，须失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"pid_kpp\":1.0}}]}");
+    ASSERT(config_load(path) == NULL, "params typo pid_kpp must fail");
+    /* 字符串形态重复键 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":\"{\\\"pid_kp\\\":1,\\\"pid_kp\\\":999}\"}]}");
+    ASSERT(config_load(path) == NULL, "params string duplicate key must fail");
+    /* 字符串形态拼写 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":\"{\\\"cruise_sped\\\":2.0}\"}]}");
+    ASSERT(config_load(path) == NULL, "params string typo must fail");
+    /* 已知键 + 远离已知集的新键（WARN 放行，schema 在节点侧） */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"pid_kp\":1.0,\"brand_new_widget_gain\":3}}]}");
+    LauncherConfig* cfg = config_load(path);
+    ASSERT(cfg != NULL, "known + far unknown params key must load");
+    config_free(cfg);
+    /* _commentary 不再冒充注释白名单 */
+    write_temp_config(path,
+        "{\"_commentary\":\"x\",\"processes\":[{\"name\":\"a\","
+        "\"library_path\":\"x\"}]}");
+    ASSERT(config_load(path) == NULL, "_commentary must not pass whitelist");
+    unlink(path);
+    PASS();
+}
+
+static void test_param_r3_bridge_concurrent(void) {
+    TEST("param R3: slow bridge client does not block others");
+    char sock[108];
+    snprintf(sock, sizeof(sock), "/tmp/flow_param_r3_%ld.sock", (long)getpid());
+    unlink(sock);
+    setenv(PARAM_BRIDGE_SOCK_ENV, sock, 1);
+    ParamBridgeServer* srv = param_bridge_server_start(sock);
+    ASSERT(srv != NULL, "server start");
+    /* 慢客户端：连上只发半截，拖住分帧截止 */
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT(fd >= 0, "raw socket");
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+    ASSERT(connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0, "connect");
+    ASSERT(write(fd, "GET r3.ref", 10) == 10, "partial write");
+    usleep(100 * 1000);
+    /* 另一请求应立即得到服务，不等慢客户端 2s 截止 */
+    char out[256];
+    ASSERT_EQ(param_bridge_client_request("GET r3.ref", out, sizeof(out)),
+              ERR_OK, "concurrent GET must succeed despite slow client: %s", out);
+    close(fd);
+    param_bridge_server_stop(srv);
+    unsetenv(PARAM_BRIDGE_SOCK_ENV);
+    PASS();
+}
+
 static void test_config_strict(void) {
     TEST("config strict: typos/enums/types rejected with field name");
     char path[108];
@@ -1506,6 +1678,11 @@ int main(void) {
     test_param_r2_bridge_framing();
     test_config_strict();
     test_config_r2_strict();
+    test_param_r3_callback_unregister_waits();
+    test_param_r3_abi_handshake();
+    test_param_r3_hot_refcount();
+    test_config_r3_params_keys();
+    test_param_r3_bridge_concurrent();
 
     /* ── Summary ────────────────────────────── */
     printf("\n╔════════════════════════════════╗\n");

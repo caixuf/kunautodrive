@@ -15,7 +15,12 @@
  * 不静默取默认、不静默切模式、不截断冒充成功。
  * 未知字段（R2）：顶层/process/scheduler/scheduling/resources/topic/qos
  * 各层一律失败点名——字段名拼写（schedular/proceses）不得静默回默认
- * 模式/0 进程。白名单仅 _comment* 与 _governance（注释/治理字段）。
+ * 模式/0 进程。白名单仅 _comment/_comment_* 与 _governance。
+ * params 内层（R3）：键名拼写是调参最常写错处。节点 schema 不在
+ * config 层，故不做封闭白名单：与已知键（存量 pipeline 实测键集）
+ * 编辑距离 ≤2 的未知键按拼写错误失败点名并给建议（pid_kpp→pid_kp）；
+ * 距离更远的未知键 WARN 点名放行（新节点新键可扩展，不静默）。
+ * params 字符串形态的重复键同样递归拒绝（对象形态由根检查覆盖）。
  * 重复 JSON 键、尾随垃圾、processes 缺失/为空同样失败。
  * 缺省值只在字段缺席时使用，字段在场但写错必须暴露。
  * 注意与 ⑥ 分支合并时：其新增字段（optional/has_* 等）须同步进
@@ -31,7 +36,8 @@ static int check_unknown_fields(const cJSON* obj, const char* const* known,
     const cJSON* child;
     cJSON_ArrayForEach(child, obj) {
         if (!child->string) continue;
-        if (strncmp(child->string, "_comment", 8) == 0) continue;
+        if (strcmp(child->string, "_comment") == 0 ||
+            strncmp(child->string, "_comment_", 9) == 0) continue;
         if (strcmp(child->string, "_governance") == 0) continue;
         int found = 0;
         for (int i = 0; i < n_known; i++)
@@ -73,6 +79,118 @@ static int check_duplicate_keys(const cJSON* node, const char* path) {
             snprintf(p, sizeof(p), "%s[%d]", path, idx++);
             if (check_duplicate_keys(item, p) < 0) return -1;
         }
+    }
+    return 0;
+}
+
+/* params 已知键集：存量 config/pipeline*.json 实测键（R3 生成）。
+ * 新节点引入新键时：距离已知键 >2 的键 WARN 放行，不必先登记；
+ * 但若新键与已知键距离 ≤2 会被误判拼写——届时把新键补进本表。 */
+static const char* const kKnownParamsKeys[] = {
+    "ab_ratio", "algo", "allowed_weather", "backend",
+    "baseline_m", "batch_size", "baud_rate", "buffer_size",
+    "camera_height_m", "camera_tilt_deg", "cell_size_m", "control_mode",
+    "cruise_speed", "dbscan_eps", "dbscan_min_pts", "device_id",
+    "driving_speed_mps", "dry_run", "emit_hz", "enable",
+    "enable_radar", "enable_simple_occlusion", "esc_channel", "export_scene",
+    "fov_deg", "fps", "frequency_hz", "full_finetune",
+    "gpio_esc_pin", "gpio_steer_pin", "gravity", "ground_tol_m",
+    "ground_z_thresh", "heading_obs_min_disp", "height", "highway_speed_mps",
+    "i2c_addr", "i2c_bus", "init_speed", "initial_heading",
+    "initial_x", "initial_y", "input_a_topic", "input_b_topic",
+    "jpeg_quality", "k_v_lat", "k_vy", "k_vy_damp",
+    "lat_kd_heading", "lat_kp", "ldw_cooldown", "ldw_min_speed",
+    "ldw_threshold", "lidar_azimuth_rays", "lidar_channels", "lidar_fov_deg",
+    "lidar_height_m", "lidar_max_range_m", "lidar_mode", "lidar_noise_rel",
+    "lidar_rate_hz", "lidar_vfov_max_deg", "lidar_vfov_min_deg", "lm_max_age_us",
+    "loc_max_age_ms", "lookahead_m", "loop", "low_speed_steer",
+    "lr", "max_accel", "max_age_ms", "max_points",
+    "max_range", "max_range_m", "max_speed", "max_steer",
+    "max_step_m", "max_throttle", "merge_dist", "min_cluster_size",
+    "min_corridor_width_m", "min_range", "mode", "model_path",
+    "mpc_horizon", "mrm_decel_mps2", "mrm_settle_s", "obs_noise_std_m",
+    "obstacle_height_m", "obstacle_slow_dist", "obstacle_stop_dist", "odd_min_visibility_m",
+    "output_path", "output_topic", "pem_runtime", "physics_model",
+    "pid_kd", "pid_ki", "pid_kp", "plan_hz",
+    "poll_interval_ms", "publish_hz", "pwm_freq_hz", "radar_fov_deg",
+    "radar_max_range_m", "radar_rate_hz", "random_seed", "rate_hz",
+    "ref_path_length_m", "region", "registry_path", "retain_mb",
+    "retain_segments", "rotate_mb", "rotate_sec", "route_max_age_ms",
+    "runtime_model_path", "sample_hz", "save_interval", "save_path",
+    "scan_hz", "scenario_file", "serial_port", "startup_grace_s",
+    "state_file", "status_hz", "steer_channel", "steer_min_clamp",
+    "steering_scale", "stride", "target_speed", "throttle_scale",
+    "time_headway", "tor_countdown_s", "tor_odd_exit_dwell_s", "tor_odd_reenter_dwell_s",
+    "train_hz", "use_imu", "use_lidar", "use_sensor_input",
+    "v_fov_deg", "watchdog_timeout_s", "waypoints_file", "wheelbase",
+    "width", "x_range_m", "y_range_m", "yaw_damping",
+};
+
+/* 编辑距离（封顶 >2 即返回 3，拼写门只关心 ≤2）。 */
+static int edit_distance_le2(const char* a, const char* b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la > lb + 2 || lb > la + 2) return 3;
+    int prev[128], cur[128];
+    if (lb >= 128) return 3;
+    for (size_t j = 0; j <= lb; j++) prev[j] = (int)j;
+    for (size_t i = 1; i <= la; i++) {
+        cur[0] = (int)i;
+        int row_min = cur[0];
+        for (size_t j = 1; j <= lb; j++) {
+            int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            int v = prev[j] + 1;
+            if (cur[j - 1] + 1 < v) v = cur[j - 1] + 1;
+            if (prev[j - 1] + cost < v) v = prev[j - 1] + cost;
+            cur[j] = v;
+            if (v < row_min) row_min = v;
+        }
+        if (row_min > 2) return 3;
+        memcpy(prev, cur, (lb + 1) * sizeof(int));
+    }
+    return prev[lb] > 2 ? 3 : prev[lb];
+}
+
+/* params 顶层键检查：键名须为标识符形态；近似已知键的未知键按
+ * 拼写错误失败（节点按已知键取值，写错静默落默认值正是病根）；
+ * 远离已知键的未知键 WARN 点名放行（schema 在节点侧，可扩展）。 */
+static int check_params_keys(const cJSON* params_obj, const char* path) {
+    const cJSON* child;
+    cJSON_ArrayForEach(child, params_obj) {
+        if (!child->string) continue;
+        const char* k = child->string;
+        if (k[0] == '_') continue;   /* _comment 等注释键 */
+        int ident = (k[0] >= 'a' && k[0] <= 'z') ||
+                    (k[0] >= 'A' && k[0] <= 'Z');
+        for (const char* c = k; ident && *c; c++)
+            ident = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+                    (*c >= '0' && *c <= '9') || *c == '_';
+        char p[192];
+        snprintf(p, sizeof(p), "%s.%s", path, k);
+        if (!ident) {
+            cfg_err(p, "params key must be an identifier");
+            return -1;
+        }
+        const char* near_key = NULL;
+        int near_dist = 3;
+        for (size_t i = 0; i < sizeof(kKnownParamsKeys) / sizeof(kKnownParamsKeys[0]); i++) {
+            if (strcmp(k, kKnownParamsKeys[i]) == 0) { near_dist = 0; break; }
+            int d = edit_distance_le2(k, kKnownParamsKeys[i]);
+            if (d < near_dist) { near_dist = d; near_key = kKnownParamsKeys[i]; }
+        }
+        if (near_dist == 0) continue;
+        /* 短键距离天然小（k 距 lr 为 2），阈值随长度收紧防误伤：
+         * len<5 只拦距离 1，len>=5 拦距离 <=2。 */
+        int typo_thresh = strlen(k) >= 5 ? 2 : 1;
+        if (near_dist <= typo_thresh) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "unknown params key (typo of '%s'? node would silently "
+                     "use its default)", near_key);
+            cfg_err(p, msg);
+            return -1;
+        }
+        fprintf(stderr, "[config] WARN %s: unknown params key "
+                        "(not in known set; node schema decides)\n", p);
     }
     return 0;
 }
@@ -416,6 +534,7 @@ LauncherConfig* config_load(const char* config_file) {
                 char pp[96];
                 snprintf(pp, sizeof(pp), "%s.params", path);
                 if (cJSON_IsObject(jprm)) {
+                    if (check_params_keys(jprm, pp) < 0) CFG_FAIL();
                     char* ps = cJSON_PrintUnformatted(jprm);
                     if (!ps) { cfg_err(pp, "cannot serialize params object"); CFG_FAIL(); }
                     if (strlen(ps) >= sizeof(pc->params)) {
@@ -438,6 +557,13 @@ LauncherConfig* config_load(const char* config_file) {
                     if (pok && pend) {
                         while (*pend==' '||*pend=='\t'||*pend=='\n'||*pend=='\r') pend++;
                         pok = *pend == '\0';
+                    }
+                    /* 字符串形态同样查重复键与键名拼写（R3：此前
+                     * {"pid_kp":1,"pid_kp":999} 静默加载取第一个）。 */
+                    if (pok && (check_duplicate_keys(pj, pp) < 0 ||
+                                check_params_keys(pj, pp) < 0)) {
+                        cJSON_Delete(pj);
+                        CFG_FAIL();   /* 具体原因已由检查函数点名 */
                     }
                     if (pj) cJSON_Delete(pj);
                     if (!pok) {
