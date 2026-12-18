@@ -977,13 +977,29 @@ int main(int argc, char** argv) {
 
         nodes_rc = run_dlopen_mode(duration, stagger_ms, bus, transport, discovery, scheduler, &replay);
 
-        if (bag_writer) {
-            bag_writer_close(bag_writer);
-            LOG_INFO("launcher", "bag saved: %s", bag_path);
-        }
-
         LOG_INFO("launcher", "stopping scheduler...");
         scheduler_stop(scheduler);  scheduler_destroy(scheduler);
+
+        /* 先停调度（节点不再发布）再 close bag，避免在途回调与 close
+         * 竞态；close 返回值+三计数必须查，丢失不许报 saved。 */
+        if (bag_writer) {
+            BagWriterStats bag_stats;
+            int bag_rc = bag_writer_close_with_stats(bag_writer, &bag_stats);
+            if (bag_rc == 0) {
+                LOG_INFO("launcher", "bag saved: %s (%" PRIu64 " records)",
+                         bag_path, bag_stats.written);
+            } else {
+                LOG_ERROR("launcher",
+                          "bag INCOMPLETE: %s rc=%d enqueued=%" PRIu64
+                          " written=%" PRIu64 " dropped=%" PRIu64
+                          " index_overflow=%" PRIu64,
+                          bag_path, bag_rc, bag_stats.enqueued,
+                          bag_stats.written, bag_stats.dropped,
+                          bag_stats.index_overflow_records);
+                if (nodes_rc == 0) nodes_rc = bag_rc;
+            }
+            bag_writer = NULL;
+        }
         LOG_INFO("launcher", "stopping transport...");
         transport_stop(transport);  transport_destroy(transport);
         LOG_INFO("launcher", "stopping discovery...");

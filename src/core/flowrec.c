@@ -579,7 +579,7 @@ static bool indexed_topic_exists(const FlowrecCollector* collector, const char* 
 
 static uint64_t record_size(const Message* message) {
     size_t topic_len = strnlen(message->topic, MSG_BUS_MAX_TOPIC_LEN - 1);
-    /* v4 record: type_id+schema_hash+schema_ver+endian+ts+tlen+topic+dsize+data */
+    /* v5 record: type_id+schema_hash+schema_ver+endian+ts+tlen+topic+dsize+data */
     return 4ULL + 4ULL + 1ULL + 1ULL + 8ULL + 1ULL + (uint64_t)topic_len +
            4ULL + (uint64_t)message->data_size;
 }

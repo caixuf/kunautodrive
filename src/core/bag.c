@@ -1,14 +1,16 @@
 /**
- * bag.c — 消息录制与回放实现 (v4 格式，记录完整性契约)
+ * bag.c — 消息录制与回放实现 (v5 格式，记录完整性契约)
  *
- * 文件格式 v4：
+ * 文件格式 v5（LE-only）：
  *   [Header: magic(4B)|version(4B)|msg_count(8B)|duration_us(8B)|
- *            index_offset(8B)|reserved(32B)] — 64 bytes total
+ *            index_offset(8B)|flags(4B)|records_crc32(4B)|
+ *            header_crc32(4B)|reserved(20B)] — 64 bytes total
  *   [Records: type_id(4B)|schema_hash(4B)|schema_ver(1B)|endian(1B)|ts(8B)|topic_len(1B)|
  *             topic(N)|data_size(4B)|data(N)] × msg_count
  *   [Index: entry_count(8B)|entries[topic(64B)|count(8B)|first_off(8B)|last_off(8B)|
  *            type_id(4B)|schema_hash(4B)|schema_ver(1B)]|
- *            crc32(4B)] — IEEE CRC-32 覆盖 entry_count+entries 全部字节
+ *            crc32(4B)] — IEEE CRC-32 覆盖 entry_count+entries 全部字节；
+ *            records_crc32 覆盖记录区、header_crc32 覆盖 header（自身按 0）。
  *
  * 兼容：v3 旧 writer 索引条目漏写 schema_hash 且 CRC 写死 0（写读错位），
  * reader 按其实际布局（93B/条目）解析、索引 schema_hash 按 0，旧文件可读回；
@@ -39,7 +41,7 @@
 
 #define BAG_MAGIC        0x5F424C46u  /* "FLB_" in LE */
 
-#define BAG_VERSION      4  /* v4: index +schema_hash, real CRC32, integrity contract */
+#define BAG_VERSION      5  /* v5: records+header CRC, incomplete flags, salvage */
 #define BAG_HEADER_SIZE  64
 #define BAG_RESERVED_SIZE 32
 #define BAG_INDEX_ENTRY_TOPIC_LEN 64
@@ -72,6 +74,11 @@ static uint32_t bag_crc32_update(uint32_t crc, const uint8_t* data, size_t len) 
     return ~crc;
 }
 
+static bool bag_host_is_le(void) {
+    const uint32_t one = 1;
+    return *(const uint8_t*)&one == 1;
+}
+
 /* fwrite 全查：完整写出才算成功。 */
 static int bag_write_all(FILE* fp, const void* data, size_t len) {
     if (len == 0) return 0;
@@ -85,6 +92,7 @@ static int bag_write_all(FILE* fp, const void* data, size_t len) {
 #define BAG_RING_SIZE  (1024 * 1024)    /* 1 MB ring buffer */
 /* A record carries a Message payload plus v2 metadata and topic bytes. */
 #define BAG_MAX_RECORD (MSG_BUS_MAX_DATA_SIZE + 128)
+#define BAG_PENDING_CAP 65536  /* > ring 1MB / 最小记录 23B 的在途上限 */
 
 struct BagWriter {
     FILE*            fp;
@@ -94,6 +102,7 @@ struct BagWriter {
     bool             attached;
     bool             running;
     bool             stop_flush;
+    bool             closing;     /* close 进行中：write 拒绝并计 dropped */
     MessageBus*      bus;
 
     /* Ring buffer: callback writes here, flush thread drains */
@@ -109,12 +118,27 @@ struct BagWriter {
     uint64_t         bytes_written;   /* flush 完整 fwrite 的记录字节 */
     uint64_t         enqueued_bytes;  /* 入队记录字节累计（FIFO 判 written 用） */
     int              write_error;     /* 首个写错误码，0=无 */
-    uint64_t         index_overflow_records; /* topic 超索引上限未索引的记录 */
-    /* 每条入队记录的累计结束字节偏移 FIFO：bytes_written 越过即计 written */
-    uint64_t*        record_ends;
-    size_t           record_ends_cap;
-    size_t           record_ends_head;
-    size_t           record_ends_tail;
+    uint64_t         index_overflow_records; /* 已落盘但 topic 超上限未索引 */
+    uint64_t         index_conflicts;        /* 同 topic 类型变更，索引记首条 */
+    uint32_t         records_crc;            /* 已交 OS 记录区 CRC（增量） */
+    uint64_t         complete_bytes;         /* 完整记录字节（salvage 截断点） */
+    uint64_t         written_first_ts;
+    uint64_t         written_last_ts;
+    /* 在途记录环形 FIFO（有界）：ring 1MB / 最小记录 23B < 65536，
+     * 满则丢弃计数，内存不随录制时长增长。bytes_written 越过 end
+     * 即计 written 并推进 written_index（salvage 索引只含落盘前缀）。 */
+    struct BagPending {
+        uint64_t end;          /* 累计结束字节偏移 */
+        uint64_t offset;       /* 文件偏移 */
+        uint64_t ts;
+        int32_t  topic_idx;    /* enqueued index 下标，-1=溢出未索引 */
+        uint32_t type_id;
+        uint32_t schema_hash;
+        uint8_t  schema_version;
+    }*               pending;
+    size_t           pending_head;
+    size_t           pending_tail;
+    size_t           pending_len;
     uint64_t         first_ts;
     uint64_t         last_ts;
 
@@ -122,8 +146,10 @@ struct BagWriter {
     uint64_t         file_offset;
     uint64_t         enqueued_offset;
 
-    /* Index (built during write) */
+    /* Index (built during write)：index=enqueued 口径（topic 槽位分配），
+     * written_index=已落盘口径（close 写文件用，salvage 裁剪到前缀） */
     BagIndexEntry    index[BAG_MAX_INDEX_ENTRIES];
+    BagIndexEntry    written_index[BAG_MAX_INDEX_ENTRIES];
     int              index_count;
 
     /* Flush thread */
@@ -166,26 +192,62 @@ static void ring_advance_read(BagWriter* w, size_t n) {
 
 /* ── Flush thread: drains ring buffer → disk ────────────── */
 
-/* flush 一块 ring 字节：fwrite 全查，完整写出才推进 written 计数。
- * 已有写错误时直接丢弃剩余字节（drain 不阻塞 close），不冒充落盘。 */
+/* flush 一块 ring 字节：fwrite+fflush 全查，完整交 OS 才推进 written
+ * 计数与 records_crc。任一失败记 write_error 且不推进（保守口径：
+ * 已写出的半条记录在 close salvage 时截断掉）。已有写错误时直接
+ * 丢弃剩余字节（drain 不阻塞 close），不冒充落盘。 */
 static void bag_flush_chunk(BagWriter* w, const uint8_t* chunk, size_t n) {
-    if (n == 0) return;
-    pthread_mutex_lock(&w->mutex);
-    bool failed = w->write_error != 0;
-    pthread_mutex_unlock(&w->mutex);
-    if (failed) return;
-    size_t done = fwrite(chunk, 1, n, w->fp);
-    pthread_mutex_lock(&w->mutex);
-    if (done < n && w->write_error == 0) w->write_error = ERR_IO;
-    w->bytes_written += done;
-    while (w->record_ends_head < w->record_ends_tail &&
-           w->record_ends[w->record_ends_head] <= w->bytes_written) {
-        w->record_ends_head++;
-        w->written++;
+    /* 4KB 子块逐块 fwrite+fflush：写错误时已落盘前缀有信用，
+     * salvage 能保住完整记录，而不是整块失败 written=0。 */
+    size_t off = 0;
+    while (off < n) {
+        size_t sub = n - off > 4096 ? 4096 : n - off;
+        pthread_mutex_lock(&w->mutex);
+        bool failed = w->write_error != 0;
+        pthread_mutex_unlock(&w->mutex);
+        if (failed) return;
+        size_t done = fwrite(chunk + off, 1, sub, w->fp);
+        int flush_rc = (done == sub) ? fflush(w->fp) : -1;
+        pthread_mutex_lock(&w->mutex);
+        if (done < sub || flush_rc != 0) {
+            if (w->write_error == 0) w->write_error = ERR_IO;
+            pthread_mutex_unlock(&w->mutex);
+            return;
+        }
+        w->records_crc = bag_crc32_update(w->records_crc, chunk + off, sub);
+        w->bytes_written += sub;
+        while (w->pending_len > 0 &&
+               w->pending[w->pending_head].end <= w->bytes_written) {
+            struct BagPending* rec = &w->pending[w->pending_head];
+            w->complete_bytes = rec->end;
+            if (w->written == 0) w->written_first_ts = rec->ts;
+            w->written_last_ts = rec->ts;
+            if (rec->topic_idx >= 0) {
+                BagIndexEntry* e = &w->written_index[rec->topic_idx];
+                if (e->count == 0) {
+                    snprintf(e->topic, BAG_INDEX_ENTRY_TOPIC_LEN, "%s",
+                             w->index[rec->topic_idx].topic);
+                    e->first_offset = rec->offset;
+                    e->type_id = rec->type_id;
+                    e->schema_hash = rec->schema_hash;
+                    e->schema_version = rec->schema_version;
+                } else if (e->type_id != rec->type_id ||
+                           e->schema_hash != rec->schema_hash ||
+                           e->schema_version != rec->schema_version) {
+                    w->index_conflicts++;
+                }
+                e->last_offset = rec->offset;
+                e->count++;
+            } else {
+                w->index_overflow_records++;
+            }
+            w->pending_head = (w->pending_head + 1) % BAG_PENDING_CAP;
+            w->pending_len--;
+            w->written++;
+        }
+        pthread_mutex_unlock(&w->mutex);
+        off += sub;
     }
-    if (w->record_ends_head == w->record_ends_tail)
-        w->record_ends_head = w->record_ends_tail = 0;
-    pthread_mutex_unlock(&w->mutex);
 }
 
 static void* bag_flush_thread(void* arg) {
@@ -220,8 +282,8 @@ static void* bag_flush_thread(void* arg) {
 /* ── Public API ─────────────────────────────────────────── */
 
 BagWriter* bag_writer_open(const char* path) {
-    if (!path) return NULL;
-    FILE* fp = fopen(path, "wb");
+    if (!path || !bag_host_is_le()) return NULL;  /* v5 LE-only，明说拒绝 */
+    FILE* fp = fopen(path, "w+b");  /* close 时回读记录区重算 CRC */
     if (!fp) return NULL;
 
     BagWriter* w = (BagWriter*)calloc(1, sizeof(BagWriter));
@@ -229,7 +291,11 @@ BagWriter* bag_writer_open(const char* path) {
     w->fp       = fp;
     w->running  = true;
     w->ring     = (uint8_t*)malloc(BAG_RING_SIZE);
-    if (!w->ring) { fclose(fp); free(w); return NULL; }
+    w->pending  = (struct BagPending*)calloc(BAG_PENDING_CAP,
+                                             sizeof(struct BagPending));
+    if (!w->ring || !w->pending) {
+        fclose(fp); free(w->ring); free(w->pending); free(w); return NULL;
+    }
     w->io_buf = (char*)malloc(256 * 1024);
     pthread_mutex_init(&w->mutex, NULL);
     pthread_cond_init(&w->flush_cv, NULL);
@@ -239,10 +305,11 @@ BagWriter* bag_writer_open(const char* path) {
     /* Write placeholder header (overwritten in close) */
     uint8_t header[BAG_HEADER_SIZE];
     memset(header, 0, sizeof(header));
-    if (bag_write_all(fp, header, sizeof(header)) != 0) {
+    if (bag_write_all(fp, header, sizeof(header)) != 0 || fflush(fp) != 0) {
         fclose(fp);
         free(w->io_buf);
         free(w->ring);
+        free(w->pending);
         pthread_mutex_destroy(&w->mutex);
         pthread_cond_destroy(&w->flush_cv);
         free(w);
@@ -256,7 +323,7 @@ BagWriter* bag_writer_open(const char* path) {
         fclose(fp);
         free(w->io_buf);
         free(w->ring);
-        free(w->record_ends);
+        free(w->pending);
         pthread_mutex_destroy(&w->mutex);
         pthread_cond_destroy(&w->flush_cv);
         free(w);
@@ -281,16 +348,32 @@ int bag_writer_write(BagWriter* w, const Message* msg) {
     if (!w || !msg) return ERR_INVALID_PARAM;
 
     uint64_t ts    = msg->timestamp_us;
-    uint8_t  tlen  = (uint8_t)strnlen(msg->topic, MSG_BUS_MAX_TOPIC_LEN - 1);
+    /* topic 契约：非空、<64 且 NUL 结尾。长 topic 不截断进索引撞名，
+     * 无 NUL 不静默截断——显式拒绝并计 dropped（close 必非零）。 */
+    size_t topic_len = strnlen(msg->topic, MSG_BUS_MAX_TOPIC_LEN);
     uint32_t dsize = msg->data_size;
-    if (dsize > 0 && !message_bus_message_data(msg)) return ERR_INVALID_PARAM;
+    if (topic_len == 0 || topic_len >= MSG_BUS_MAX_TOPIC_LEN ||
+        dsize > MSG_BUS_MAX_DATA_SIZE ||
+        (dsize > 0 && !message_bus_message_data(msg))) {
+        pthread_mutex_lock(&w->mutex);
+        w->dropped++;
+        pthread_mutex_unlock(&w->mutex);
+        return dsize > MSG_BUS_MAX_DATA_SIZE ? ERR_OVERFLOW
+                                             : ERR_INVALID_PARAM;
+    }
+    uint8_t tlen = (uint8_t)topic_len;
 
     /* Build serialized record: [type_id:4B][schema_ver:1B][endian:1B]
      * [ts:8B][tlen:1B][topic:N][dsize:4B][data:N]
      * Same on-disk format as before — no extra framing in ring buffer. */
     uint32_t rec_size = 4 + 4 + 1 + 1 + 8 + 1 + (uint32_t)tlen + 4 + dsize;  /* +4 for schema_hash */
     pthread_mutex_lock(&w->mutex);
-    if (rec_size > BAG_MAX_RECORD) {
+    if (w->closing) {
+        w->dropped++;
+        pthread_mutex_unlock(&w->mutex);
+        return ERR_BUSY;  /* close 进行中：在途回调安全拒绝，丢失计数 */
+    }
+    if (rec_size > BAG_MAX_RECORD || w->pending_len >= BAG_PENDING_CAP) {
         w->dropped++;
         pthread_mutex_unlock(&w->mutex);
         return ERR_OVERFLOW;
@@ -315,24 +398,16 @@ int bag_writer_write(BagWriter* w, const Message* msg) {
         pthread_mutex_unlock(&w->mutex);
         return ERR_OVERFLOW;  /* drop — don't block the pipeline, but counted */
     }
+    if (w->closing) {
+        w->dropped++;
+        pthread_mutex_unlock(&w->mutex);
+        return ERR_BUSY;
+    }
     if (w->write_error != 0) {
         w->dropped++;
         int rc = w->write_error;
         pthread_mutex_unlock(&w->mutex);
         return rc;
-    }
-    /* 记录结束偏移 FIFO 扩容（written 判定用），失败显式丢弃不入队 */
-    if (w->record_ends_tail == w->record_ends_cap) {
-        size_t new_cap = w->record_ends_cap ? w->record_ends_cap * 2 : 1024;
-        uint64_t* grown = (uint64_t*)realloc(w->record_ends,
-                                             new_cap * sizeof(uint64_t));
-        if (!grown) {
-            w->dropped++;
-            pthread_mutex_unlock(&w->mutex);
-            return ERR_NOMEM;
-        }
-        w->record_ends = grown;
-        w->record_ends_cap = new_cap;
     }
 
     /* Pack record into the ring in chunks so a record crossing its physical
@@ -350,7 +425,7 @@ int bag_writer_write(BagWriter* w, const Message* msg) {
     /* Index offsets are based on the serialized stream, not asynchronous
      * flush progress, and are therefore exact even while the ring is queued. */
     BagIndexEntry* ie = find_or_create_index(w, msg->topic);
-    if (!ie) w->index_overflow_records++;
+    int32_t topic_idx = ie ? (int32_t)(ie - w->index) : -1;
     if (ie) {
         if (ie->count == 0) {
             ie->first_offset   = w->enqueued_offset;
@@ -361,9 +436,18 @@ int bag_writer_write(BagWriter* w, const Message* msg) {
         ie->last_offset = w->enqueued_offset;
         ie->count++;
     }
+    struct BagPending* pend = &w->pending[w->pending_tail];
+    pend->offset = w->enqueued_offset;
+    pend->ts = ts;
+    pend->topic_idx = topic_idx;
+    pend->type_id = msg->type_id;
+    pend->schema_hash = msg->schema_hash;
+    pend->schema_version = msg->schema_version;
     w->enqueued_offset += rec_size;
     w->enqueued_bytes += rec_size;
-    w->record_ends[w->record_ends_tail++] = w->enqueued_bytes;
+    pend->end = w->enqueued_bytes;
+    w->pending_tail = (w->pending_tail + 1) % BAG_PENDING_CAP;
+    w->pending_len++;
 
     if (w->enqueued == 0) w->first_ts = ts;
     w->last_ts = ts;
@@ -380,9 +464,19 @@ static void bag_record_callback(const Message* msg, void* user_data) {
 
 int bag_writer_attach(BagWriter* w, MessageBus* bus) {
     if (!w || !bus) return ERR_INVALID_PARAM;
+    pthread_mutex_lock(&w->mutex);
+    if (w->closing || w->attached) {
+        pthread_mutex_unlock(&w->mutex);
+        return ERR_BUSY;
+    }
+    pthread_mutex_unlock(&w->mutex);
+    int rc = message_bus_subscribe(bus, "*", bag_record_callback, w);
+    if (rc != ERR_OK) return rc;  /* 订阅失败不标 attached 冒充录制中 */
+    pthread_mutex_lock(&w->mutex);
     w->bus      = bus;
     w->attached = true;
-    return message_bus_subscribe(bus, "*", bag_record_callback, w);
+    pthread_mutex_unlock(&w->mutex);
+    return ERR_OK;
 }
 
 int bag_writer_stats(BagWriter* w, BagWriterStats* stats) {
@@ -391,7 +485,9 @@ int bag_writer_stats(BagWriter* w, BagWriterStats* stats) {
     stats->enqueued = w->enqueued;
     stats->written = w->written;
     stats->dropped = w->dropped;
-    stats->bytes_written = w->bytes_written;
+    stats->bytes_written = w->complete_bytes;
+    stats->index_overflow_records = w->index_overflow_records;
+    stats->index_conflicts = w->index_conflicts;
     stats->write_error = w->write_error;
     pthread_mutex_unlock(&w->mutex);
     return ERR_OK;
@@ -400,8 +496,15 @@ int bag_writer_stats(BagWriter* w, BagWriterStats* stats) {
 int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats) {
     if (!w) return ERR_INVALID_PARAM;
 
-    if (w->attached && w->bus)
-        message_bus_unsubscribe(w->bus, "*", bag_record_callback);
+    /* 先置 closing：在途回调/并发 write 安全拒绝并计 dropped，
+     * 不往已停 flush 的 ring 里塞无人落盘的记录。 */
+    pthread_mutex_lock(&w->mutex);
+    w->closing = true;
+    bool attached = w->attached;
+    MessageBus* bus = w->bus;
+    pthread_mutex_unlock(&w->mutex);
+    if (attached && bus)
+        message_bus_unsubscribe(bus, "*", bag_record_callback);
 
     /* Stop flush thread and drain remaining */
     pthread_mutex_lock(&w->mutex);
@@ -412,23 +515,53 @@ int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats) {
 
     int rc = w->write_error;
     if (w->written != w->enqueued && rc == ERR_OK) rc = ERR_IO;
+    if (w->dropped > 0 && rc == ERR_OK) rc = ERR_OVERFLOW;
+    if ((w->index_overflow_records > 0 || w->index_conflicts > 0) &&
+        rc == ERR_OK)
+        rc = ERR_OVERFLOW;
 
-    /* Write index (v4: +schema_hash, real CRC32) and header, all checked */
-    long index_pos = ftell(w->fp);
-    if (index_pos < 0 && rc == ERR_OK) rc = ERR_IO;
-    uint64_t index_offset = index_pos > 0 ? (uint64_t)index_pos : 0;
-    if (rc == ERR_OK &&
-        index_offset != BAG_HEADER_SIZE + w->bytes_written)
+    /* Salvage：截断到完整记录前缀（半条记录/未交 OS 的尾巴不留），
+     * 索引只写 written_index，已落盘部分可读、丢失靠 flags+rc 显形，
+     * 不再全有全无。records_crc 只覆盖完整前缀：flush 失败的 chunk
+     * 未推进 CRC，但成功 chunk 可能含下一条记录的前半——其字节在
+     * complete_bytes 之外，CRC 须按截断后长度重算，不能沿用增量值。 */
+    uint64_t index_offset = BAG_HEADER_SIZE + w->complete_bytes;
+    if (fflush(w->fp) != 0 && rc == ERR_OK) rc = ERR_IO;
+#if !defined(_WIN32)
+    if (ftruncate(fileno(w->fp), (off_t)index_offset) != 0 && rc == ERR_OK)
+        rc = ERR_IO;
+#else
+    if (_chsize(_fileno(w->fp), (long)index_offset) != 0 && rc == ERR_OK)
+        rc = ERR_IO;
+#endif
+    uint32_t records_crc = 0;
+    if (fseek(w->fp, BAG_HEADER_SIZE, SEEK_SET) != 0) {
+        if (rc == ERR_OK) rc = ERR_IO;
+    } else {
+        uint64_t left = w->complete_bytes;
+        uint8_t buf[65536];
+        while (left > 0) {
+            size_t want = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
+            size_t got = fread(buf, 1, want, w->fp);
+            if (got == 0) { if (rc == ERR_OK) rc = ERR_IO; break; }
+            records_crc = bag_crc32_update(records_crc, buf, got);
+            left -= got;
+        }
+    }
+    if (fseek(w->fp, (long)index_offset, SEEK_SET) != 0 && rc == ERR_OK)
         rc = ERR_IO;
 
-    uint64_t entry_count = (uint64_t)w->index_count;
+    uint64_t entry_count = 0;
+    for (int i = 0; i < w->index_count; i++)
+        if (w->written_index[i].count > 0) entry_count++;
     uint32_t crc = bag_crc32_update(0, (const uint8_t*)&entry_count,
                                     sizeof(entry_count));
     if (bag_write_all(w->fp, &entry_count, sizeof(entry_count)) != 0 &&
         rc == ERR_OK)
         rc = ERR_IO;
     for (int i = 0; i < w->index_count; i++) {
-        BagIndexEntry* e = &w->index[i];
+        BagIndexEntry* e = &w->written_index[i];
+        if (e->count == 0) continue;
         uint8_t entry[BAG_INDEX_ENTRY_SIZE_V4];
         memset(entry, 0, sizeof(entry));
         snprintf((char*)entry, BAG_INDEX_ENTRY_TOPIC_LEN, "%s", e->topic);
@@ -445,41 +578,53 @@ int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats) {
     if (bag_write_all(w->fp, &crc, sizeof(crc)) != 0 && rc == ERR_OK)
         rc = ERR_IO;
 
-    /* Rewrite header: msg_count 只计真落盘（written），不冒充入队数 */
+    /* Rewrite header v5: msg_count=written，flags 显形丢失，
+     * records/header 双 CRC。 */
+    uint32_t flags = 0;
+    if (rc != ERR_OK || w->dropped > 0 || w->written != w->enqueued)
+        flags |= BAG_FLAG_INCOMPLETE;
+    if (w->index_overflow_records > 0 || w->index_conflicts > 0)
+        flags |= BAG_FLAG_INDEX_PARTIAL;
     if (fseek(w->fp, 0, SEEK_SET) != 0 && rc == ERR_OK) rc = ERR_IO;
     uint8_t header[BAG_HEADER_SIZE];
     memset(header, 0, sizeof(header));
     uint32_t magic = BAG_MAGIC;
     uint32_t version = BAG_VERSION;
-    uint64_t dur = (w->last_ts > w->first_ts) ? (w->last_ts - w->first_ts) : 0;
+    uint64_t dur = (w->written_last_ts > w->written_first_ts)
+                       ? (w->written_last_ts - w->written_first_ts) : 0;
     memcpy(header, &magic, 4);
     memcpy(header + 4, &version, 4);
     memcpy(header + 8, &w->written, 8);
     memcpy(header + 16, &dur, 8);
     memcpy(header + 24, &index_offset, 8);
+    memcpy(header + 32, &flags, 4);
+    memcpy(header + 36, &records_crc, 4);
+    uint32_t header_crc = bag_crc32_update(0, header, sizeof(header));
+    memcpy(header + 40, &header_crc, 4);
     if (bag_write_all(w->fp, header, sizeof(header)) != 0 && rc == ERR_OK)
         rc = ERR_IO;
     if (fflush(w->fp) != 0 && rc == ERR_OK) rc = ERR_IO;
 #if !defined(_WIN32)
-    if (rc == ERR_OK && fsync(fileno(w->fp)) != 0) rc = ERR_IO;
+    if (fsync(fileno(w->fp)) != 0 && rc == ERR_OK) rc = ERR_IO;
 #else
-    if (rc == ERR_OK && _commit(_fileno(w->fp)) != 0) rc = ERR_IO;
+    if (_commit(_fileno(w->fp)) != 0 && rc == ERR_OK) rc = ERR_IO;
 #endif
     if (fclose(w->fp) != 0 && rc == ERR_OK) rc = ERR_IO;
     w->fp = NULL;
 
-    if (w->index_overflow_records > 0 && rc == ERR_OK) rc = ERR_OVERFLOW;
     if (stats) {
         stats->enqueued = w->enqueued;
         stats->written = w->written;
         stats->dropped = w->dropped;
-        stats->bytes_written = w->bytes_written;
+        stats->bytes_written = w->complete_bytes;
+        stats->index_overflow_records = w->index_overflow_records;
+        stats->index_conflicts = w->index_conflicts;
         stats->write_error = rc;
     }
 
     free(w->io_buf);
     free(w->ring);
-    free(w->record_ends);
+    free(w->pending);
     pthread_mutex_destroy(&w->mutex);
     pthread_cond_destroy(&w->flush_cv);
     free(w);
@@ -505,6 +650,7 @@ struct BagReader {
     uint64_t last_ts_us;         /* cached: last record timestamp */
     bool     time_bounds_valid;
     uint64_t index_offset;       /* v2: first byte of index section; 0 if absent */
+    uint32_t flags;              /* v5 BAG_FLAG_*；旧格式 0 */
     /* Index (v2 only) */
     BagIndexEntry index[BAG_MAX_INDEX_ENTRIES];
     int      index_count;
@@ -528,17 +674,21 @@ BagReader* bag_reader_open(const char* path) {
     rewind(fp);
 
     if (nread == 1 && first_word == BAG_MAGIC) {
-        /* ── v2/v3/v4 format ── */
+        /* ── v2/v3/v4/v5 format（LE-only）── */
+        if (!bag_host_is_le()) { fclose(fp); free(r); return NULL; }
         r->is_v2 = true;
-        uint32_t magic, version;
+        uint8_t header[BAG_HEADER_SIZE];
+        uint32_t magic = 0, version = 0;
         uint64_t index_offset = 0;
-        int header_ok = 1;
-
-        header_ok &= (fread(&magic,        sizeof(magic),        1, fp) == 1);
-        header_ok &= (fread(&version,      sizeof(version),      1, fp) == 1);
-        header_ok &= (fread(&r->msg_count, sizeof(r->msg_count), 1, fp) == 1);
-        header_ok &= (fread(&r->duration_us, sizeof(r->duration_us), 1, fp) == 1);
-        header_ok &= (fread(&index_offset, sizeof(index_offset),  1, fp) == 1);
+        int header_ok = fread(header, 1, sizeof(header), fp) == sizeof(header);
+        if (header_ok) {
+            memcpy(&magic, header, 4);
+            memcpy(&version, header + 4, 4);
+            memcpy(&r->msg_count, header + 8, 8);
+            memcpy(&r->duration_us, header + 16, 8);
+            memcpy(&index_offset, header + 24, 8);
+            header_ok = magic == BAG_MAGIC;
+        }
         r->bag_version = version;
         r->index_offset = index_offset;
 
@@ -556,6 +706,39 @@ BagReader* bag_reader_open(const char* path) {
             fclose(fp);
             free(r);
             return NULL;
+        }
+        if (version >= 5) {
+            uint32_t flags = 0, records_crc = 0, header_crc = 0;
+            memcpy(&flags, header + 32, 4);
+            memcpy(&records_crc, header + 36, 4);
+            memcpy(&header_crc, header + 40, 4);
+            uint8_t zeroed[BAG_HEADER_SIZE];
+            memcpy(zeroed, header, sizeof(zeroed));
+            memset(zeroed + 40, 0, 4);
+            bool reserved_zero = true;
+            for (int i = 44; i < BAG_HEADER_SIZE; i++)
+                if (header[i] != 0) reserved_zero = false;
+            if ((flags & ~(BAG_FLAG_INCOMPLETE | BAG_FLAG_INDEX_PARTIAL)) ||
+                !reserved_zero ||
+                bag_crc32_update(0, zeroed, sizeof(zeroed)) != header_crc) {
+                fclose(fp); free(r); return NULL;  /* header 伪造/损坏 */
+            }
+            r->flags = flags;
+            /* 记录区整段 CRC：payload 翻字节挡在 open */
+            if (fseek(fp, BAG_HEADER_SIZE, SEEK_SET) != 0) {
+                fclose(fp); free(r); return NULL;
+            }
+            uint32_t crc = 0;
+            uint64_t left = index_offset - BAG_HEADER_SIZE;
+            uint8_t buf[65536];
+            while (left > 0) {
+                size_t want = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
+                size_t got = fread(buf, 1, want, fp);
+                if (got == 0) { fclose(fp); free(r); return NULL; }
+                crc = bag_crc32_update(crc, buf, got);
+                left -= got;
+            }
+            if (crc != records_crc) { fclose(fp); free(r); return NULL; }
         }
         r->data_start = BAG_HEADER_SIZE;
 
@@ -596,26 +779,65 @@ BagReader* bag_reader_open(const char* path) {
                 e->schema_hash = 0;
                 e->schema_version = raw[92];
             }
-            if (e->count == 0 ||
+            if (e->count == 0 || e->topic[0] == '\0' ||
                 e->first_offset < BAG_HEADER_SIZE ||
                 e->last_offset < e->first_offset ||
-                e->last_offset >= index_offset) {
-                fclose(fp); free(r); return NULL;
+                e->last_offset >= index_offset ||
+                e->count > r->msg_count ||
+                indexed_total > r->msg_count - e->count) {
+                fclose(fp); free(r); return NULL;  /* 含计数回绕防护 */
+            }
+            for (int j = 0; j < r->index_count; j++) {
+                if (strcmp(r->index[j].topic, e->topic) == 0) {
+                    fclose(fp); free(r); return NULL;  /* 重复 topic 条目 */
+                }
             }
             indexed_total += e->count;
             r->index_count++;
         }
         uint32_t stored_crc = 0;
+        /* v4/v5 索引计数和须等于 msg_count；唯一例外 v5 INDEX_PARTIAL
+         * （须同时 INCOMPLETE 且 indexed_total < msg_count，差值有标记
+         * 解释）。msg_count 伪造大/小都挡在这里。 */
+        bool count_ok;
+        if (version >= 5 && (r->flags & BAG_FLAG_INDEX_PARTIAL))
+            count_ok = (r->flags & BAG_FLAG_INCOMPLETE) &&
+                       indexed_total < r->msg_count;
+        else if (version >= 4)
+            count_ok = indexed_total == r->msg_count;
+        else
+            count_ok = indexed_total <= r->msg_count;  /* v2/v3 无完整性保证 */
         if (fread(&stored_crc, sizeof(stored_crc), 1, fp) != 1 ||
-            indexed_total > r->msg_count ||
+            !count_ok ||
             (version >= 4 && stored_crc != crc)) {
             fclose(fp); free(r); return NULL;
         }
         fseek(fp, (long)r->data_start, SEEK_SET);
     } else {
-        /* ── Legacy format ── */
+        /* ── Legacy format：空文件/首记录不合规显式失败，
+         * magic 损坏的 v2+ 文件不换身份蒙混。无完整性保证。 ── */
         r->is_v2       = false;
         r->data_start  = 0;
+        if (fseek(fp, 0, SEEK_END) != 0 || ftell(fp) <= 0 ||
+            fseek(fp, 0, SEEK_SET) != 0) {
+            fclose(fp); free(r); return NULL;
+        }
+        /* 首记录合理性在 read_record 定义后无法前置调用，改在下方
+         * 用等价的字段范围检查（ts/tlen/dsize 与文件长对账）。 */
+        uint64_t ts = 0;
+        uint8_t tlen = 0;
+        uint32_t dsize = 0;
+        long fsize = 0;
+        fseek(fp, 0, SEEK_END); fsize = ftell(fp); fseek(fp, 0, SEEK_SET);
+        bool ok = fread(&ts, sizeof(ts), 1, fp) == 1 &&
+                  fread(&tlen, sizeof(tlen), 1, fp) == 1 &&
+                  tlen > 0 && tlen < MSG_BUS_MAX_TOPIC_LEN &&
+                  fseek(fp, tlen, SEEK_CUR) == 0 &&
+                  fread(&dsize, sizeof(dsize), 1, fp) == 1 &&
+                  dsize <= MSG_BUS_MAX_DATA_SIZE &&
+                  (uint64_t)ftell(fp) + dsize <= (uint64_t)fsize;
+        if (!ok) { fclose(fp); free(r); return NULL; }
+        fseek(fp, 0, SEEK_SET);
         /* msg_count and duration computed on first info() call */
     }
 
@@ -688,6 +910,7 @@ static int read_record_v3(FILE* fp, uint64_t* ts_out, Message* msg_out) {
     if (fread(&schema_hash, sizeof(schema_hash), 1, fp) != 1) return ERR_IO;  /* v3 +4B */
     if (fread(&schema_ver, sizeof(schema_ver), 1, fp) != 1) return ERR_IO;
     if (fread(&endian, sizeof(endian), 1, fp) != 1) return ERR_IO;
+    if (endian != 0 && endian != 0x12 && endian != 0x21) return ERR_IO;
 
     uint64_t ts;
     if (fread(&ts, sizeof(ts), 1, fp) != 1) return ERR_IO;
@@ -736,6 +959,7 @@ static int read_record_v2(FILE* fp, uint64_t* ts_out, Message* msg_out) {
     if (got < sizeof(type_id)) return ERR_IO;
     if (fread(&schema_ver, sizeof(schema_ver), 1, fp) != 1) return ERR_IO;
     if (fread(&endian, sizeof(endian), 1, fp) != 1) return ERR_IO;
+    if (endian != 0 && endian != 0x12 && endian != 0x21) return ERR_IO;
 
     uint64_t ts;
     if (fread(&ts, sizeof(ts), 1, fp) != 1) return ERR_IO;
@@ -817,7 +1041,7 @@ static int read_record_legacy(FILE* fp, uint64_t* ts_out, Message* msg_out) {
 }
 
 static int read_record(BagReader* r, uint64_t* ts_out, Message* msg_out) {
-    if (r && r->is_v2 && r->index_offset > r->data_start) {
+    if (r && r->is_v2 && r->index_offset >= r->data_start) {
         long pos = ftell(r->fp);
         if (pos >= 0 && (uint64_t)pos >= r->index_offset)
             return 0;
@@ -1075,15 +1299,15 @@ int bag_reader_play(BagReader* r, MessageBus* bus, float speed) {
 int bag_reader_info(BagReader* r, uint64_t* msg_count, uint64_t* duration_us) {
     if (!r || !r->fp) return ERR_INVALID_PARAM;
 
-    if (r->is_v2) {
-        /* Use header data */
+    if (r->is_v2 && r->bag_version >= 5) {
+        /* v5 header 已经 CRC 验证，可信 */
         if (msg_count)   *msg_count   = r->msg_count;
         if (duration_us) *duration_us = r->duration_us;
         return 0;
     }
 
-    /* Legacy: full scan */
-    fseek(r->fp, 0, SEEK_SET);
+    /* v2-v4/legacy: header 未验证，全扫描实数不冒充事实 */
+    fseek(r->fp, (long)r->data_start, SEEK_SET);
 
     uint64_t count    = 0;
     uint64_t first_ts = 0;
@@ -1102,6 +1326,7 @@ int bag_reader_info(BagReader* r, uint64_t* msg_count, uint64_t* duration_us) {
     }
 
     if (scan_rc < 0) return scan_rc;   /* 截断不冒充完整扫描 */
+    if (r->is_v2 && count != r->msg_count) return ERR_IO;
     if (msg_count)   *msg_count   = count;
     if (duration_us) *duration_us = (last_ts > first_ts) ? (last_ts - first_ts) : 0;
     r->msg_count = count;
@@ -1110,8 +1335,14 @@ int bag_reader_info(BagReader* r, uint64_t* msg_count, uint64_t* duration_us) {
     r->last_ts_us = first ? 0 : last_ts;
     r->time_bounds_valid = true;
 
-    fseek(r->fp, 0, SEEK_SET);  /* back to start */
+    fseek(r->fp, (long)r->data_start, SEEK_SET);
     return 0;
+}
+
+int bag_reader_flags(BagReader* r, uint32_t* flags) {
+    if (!r || !flags) return ERR_INVALID_PARAM;
+    *flags = r->flags;
+    return ERR_OK;
 }
 
 int bag_reader_get_topics(BagReader* r, char topics[][64], int max_count,

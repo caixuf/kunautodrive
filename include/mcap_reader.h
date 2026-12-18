@@ -59,6 +59,7 @@ typedef struct {
 
     McapChannelInfo channels[MCAP_READER_MAX_CHANNELS];
     uint16_t channel_count;
+    int      legacy_format;      /**< 1=旧私有 magic/u16 字符串格式（只读兼容） */
 
     /* 回放控制 */
     uint64_t base_time_ns;       /**< 第一条消息的时间戳 */
@@ -79,7 +80,10 @@ McapReader* mcap_reader_open(const char* path);
  * 读取下一条消息。
  * @param r     reader
  * @param msg   输出消息（调用者提供内存）
- * @return      1=成功, 0=文件结束, -1=错误
+ * @return      1=成功, 0=文件结束, -1=错误/不支持
+ * Chunk/Attachment/未知 op 显式 -1，不静默跳过冒充播完（chunk 解压
+ * 未实现，登记后续）；唯一正常 EOF 是 Footer+尾 magic+真文件尾。
+ * data_len == MCAP_READER_MAX_MSG_LEN 时 data 不保证 NUL 结尾。
  */
 int mcap_reader_next(McapReader* r, McapMessage* msg);
 

@@ -30,7 +30,7 @@ static inline uint64_t htonll(uint64_t x) {
 }
 #endif
 
-#define MCAP_MAGIC "\x89MCAP\r\n\x1a\n"
+#define MCAP_MAGIC "\x89MCAP0\r\n"  /* 标准 magic（旧私有格式 reader 只读兼容） */
 #define MCAP_MAGIC_LEN 8
 
 #define MCAP_OP_HEADER       1
@@ -39,9 +39,9 @@ static inline uint64_t htonll(uint64_t x) {
 #define MCAP_OP_CHANNEL      4
 #define MCAP_OP_MESSAGE      5
 #define MCAP_OP_CHUNK        6
-#define MCAP_OP_CHUNK_INDEX  7
-#define MCAP_OP_MESSAGE_INDEX 8
-#define MCAP_OP_DATA_END     9
+#define MCAP_OP_MESSAGE_INDEX 7
+#define MCAP_OP_CHUNK_INDEX   8
+#define MCAP_OP_DATA_END      15
 
 #define MCAP_MAX_CHANNELS 32
 #define MCAP_BUF_SIZE (4*1024*1024)
@@ -107,19 +107,17 @@ static int write_record2(FILE* fp, uint8_t op,
 /* ── 内部: 写 Header ─────────────────────────────────────── */
 
 static int write_header(McapWriter* w) {
-    /* profile 字符串 */
-    char pro[256];
-    snprintf(pro, sizeof(pro), "%s", w->profile);
-
+    /* 标准 Header: profile string + library string（u32 长度） */
     uint8_t data[512];
     size_t off = 0;
-    /* key: profile */
-    data[off++] = 7; /* string length */
-    memcpy(data+off, "profile", 7); off += 7;
     uint32_t plen = (uint32_t)strlen(w->profile);
-    w32(data+off, plen); off += 4;
-    memcpy(data+off, w->profile, plen); off += plen;
-
+    const char* library = "kunautodrive";
+    uint32_t llen = (uint32_t)strlen(library);
+    if (4 + plen + 4 + llen > sizeof(data)) return -1;
+    w32(data + off, plen); off += 4;
+    memcpy(data + off, w->profile, plen); off += plen;
+    w32(data + off, llen); off += 4;
+    memcpy(data + off, library, llen); off += llen;
     return write_record(w->fp, MCAP_OP_HEADER, data, (uint32_t)off);
 }
 
@@ -127,7 +125,7 @@ static int write_header(McapWriter* w) {
 
 static int write_footer(McapWriter* w) {
     uint8_t data[20];
-    w64(data,     w->last_write_offset); /* summary_start (0 = no summary) */
+    w64(data,     0);                     /* summary_start (0 = no summary) */
     w64(data+8,   0);                     /* summary_offset_start */
     w32(data+16,  0);                     /* summary_crc */
     return write_record(w->fp, MCAP_OP_FOOTER, data, 20);
@@ -137,19 +135,19 @@ static int write_footer(McapWriter* w) {
 
 static int write_schema(McapWriter* w, uint16_t id, const char* name,
                         const char* encoding, const char* schema_data) {
-    /* Schema 记录: id(2) + name_len+name + enc_len+enc + data_len+data */
-    uint16_t nlen = (uint16_t)strlen(name);
-    uint16_t elen = (uint16_t)strlen(encoding);
+    /* 标准 Schema: id(2) + name/encoding string(u32) + data bytes(u32) */
+    uint32_t nlen = (uint32_t)strlen(name);
+    uint32_t elen = (uint32_t)strlen(encoding);
     uint32_t dlen = (uint32_t)strlen(schema_data);
-    uint32_t total = 2 + 2 + nlen + 2 + elen + 4 + dlen;
+    uint32_t total = 2 + 4 + nlen + 4 + elen + 4 + dlen;
 
     uint8_t* buf = (uint8_t*)malloc(total);
     if (!buf) return -1;
     size_t off = 0;
     w16(buf+off, id); off += 2;
-    w16(buf+off, nlen); off += 2;
+    w32(buf+off, nlen); off += 4;
     memcpy(buf+off, name, nlen); off += nlen;
-    w16(buf+off, elen); off += 2;
+    w32(buf+off, elen); off += 4;
     memcpy(buf+off, encoding, elen); off += elen;
     w32(buf+off, dlen); off += 4;
     memcpy(buf+off, schema_data, dlen); off += dlen;
@@ -162,18 +160,19 @@ static int write_schema(McapWriter* w, uint16_t id, const char* name,
 /* ── 内部: 写 Channel 记录 ───────────────────────────────── */
 
 static int write_channel_record(McapWriter* w, McapChannel* ch) {
-    uint16_t tlen = (uint16_t)strlen(ch->topic);
+    /* 标准 Channel: id/schema_id(2+2) + topic/encoding string(u32)
+     * + metadata map(u32 条数) */
+    uint32_t tlen = (uint32_t)strlen(ch->topic);
     uint8_t buf[256];
     size_t off = 0;
+    if (2 + 2 + 4 + tlen + 4 + 4 + 4 > sizeof(buf)) return -1;
     w16(buf+off, ch->id); off += 2;
     w16(buf+off, ch->schema_id); off += 2;
-    w16(buf+off, tlen); off += 2;
+    w32(buf+off, tlen); off += 4;
     memcpy(buf+off, ch->topic, tlen); off += tlen;
-    w16(buf+off, 1); off += 2; /* message_encoding length = 1 */
-    buf[off++] = 'j';          /* 'j' = JSON encoding */
-    /* metadata: 0 entries */
-    w16(buf+off, 0); off += 2;
-
+    w32(buf+off, 4); off += 4;  /* message_encoding "json" */
+    memcpy(buf+off, "json", 4); off += 4;
+    w32(buf+off, 0); off += 4;  /* metadata: 0 entries */
     return write_record(w->fp, MCAP_OP_CHANNEL, buf, (uint32_t)off);
 }
 
@@ -182,6 +181,7 @@ static int write_channel_record(McapWriter* w, McapChannel* ch) {
 /* ══════════════════════════════════════════════════════════ */
 
 McapWriter* mcap_writer_open(const char* path, const char* profile) {
+    if (!path || (profile && strlen(profile) >= 32)) return NULL;
     McapWriter* w = (McapWriter*)calloc(1, sizeof(McapWriter));
     if (!w) return NULL;
 
@@ -208,7 +208,10 @@ uint16_t mcap_writer_register_channel(McapWriter* w, const char* topic,
                                       const char* schema_name,
                                       const char* schema_json) {
     if (!w || !topic || !schema_name || !schema_json ||
-        w->channel_count >= MCAP_MAX_CHANNELS) return 0;
+        w->channel_count >= MCAP_MAX_CHANNELS ||
+        strlen(topic) >= sizeof(w->channels[0].topic) ||
+        strlen(schema_name) >= sizeof(w->channels[0].schema_name))
+        return 0;  /* 超长不截断登记 */
 
     McapChannel* ch = &w->channels[w->channel_count];
     ch->id         = (uint16_t)(w->channel_count + 1);
@@ -232,7 +235,8 @@ uint16_t mcap_writer_register_channel(McapWriter* w, const char* topic,
 int mcap_writer_write_msg(McapWriter* w, uint16_t channel_id,
                           uint64_t log_time_ns, /* 0 表示用当前时间 */
                           const char* json_data, uint32_t json_len) {
-    if (!w || channel_id == 0 || channel_id > w->channel_count) return -1;
+    if (!w || channel_id == 0 || channel_id > w->channel_count ||
+        (json_len > 0 && !json_data)) return -1;
 
     if (log_time_ns == 0) {
         struct timespec ts;

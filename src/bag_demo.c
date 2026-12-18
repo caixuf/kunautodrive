@@ -220,7 +220,8 @@ static int do_record(const char* path) {
     if (!bus || !w) {
         fprintf(stderr, "初始化失败\n");
         if (bus) message_bus_destroy(bus);
-        if (w)   bag_writer_close(w);
+        if (w && bag_writer_close(w) != 0)
+            fprintf(stderr, "bag close 失败（录制不完整）\n");
         return 1;
     }
 
@@ -237,8 +238,17 @@ static int do_record(const char* path) {
     pthread_join(t1, NULL);
     pthread_join(t2, NULL);
 
-    bag_writer_close(w);
+    BagWriterStats stats;
+    int close_rc = bag_writer_close_with_stats(w, &stats);
     message_bus_destroy(bus);
+    if (close_rc != 0) {
+        fprintf(stderr,
+                "录制不完整: rc=%d enqueued=%llu written=%llu dropped=%llu\n",
+                close_rc, (unsigned long long)stats.enqueued,
+                (unsigned long long)stats.written,
+                (unsigned long long)stats.dropped);
+        return 1;
+    }
     printf("录制完成。\n");
     return 0;
 }

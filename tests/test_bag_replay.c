@@ -16,6 +16,8 @@
 #include <sys/wait.h>
 #endif
 #include <unistd.h>
+#include <signal.h>
+#include <sys/resource.h>
 
 #ifndef FLOWCTL_TEST_BIN
 #define FLOWCTL_TEST_BIN "flowctl"
@@ -70,6 +72,12 @@ static void cleanup_artifacts(void) {
     unlink(ARTIFACT_DIR "/corrupt.bag");
     unlink(ARTIFACT_DIR "/roundtrip.mcap");
     unlink(ARTIFACT_DIR "/truncated.mcap");
+    unlink(ARTIFACT_DIR "/empty.bag");
+    unlink(ARTIFACT_DIR "/dropped.bag");
+    unlink(ARTIFACT_DIR "/salvage.bag");
+    unlink(ARTIFACT_DIR "/chunk.mcap");
+    unlink(ARTIFACT_DIR "/legacy.mcap");
+    unlink(ARTIFACT_DIR "/big.mcap");
     rmdir(ARTIFACT_DIR);
 }
 
@@ -633,7 +641,7 @@ static int copy_prefix(const char* src, const char* dst, long bytes) {
 }
 
 static void test_index_roundtrip_and_counts(void) {
-    TEST("bag v4 index fields + enqueued/written/played agree");
+    TEST("bag v5 index fields + enqueued/written/played agree");
     ensure_artifact_dir();
     const char* path = ARTIFACT_DIR "/integrity.bag";
     BagWriter* writer = bag_writer_open(path);
@@ -651,7 +659,7 @@ static void test_index_roundtrip_and_counts(void) {
            (unsigned long long)stats.dropped);
 
     BagReader* reader = bag_reader_open(path);
-    ASSERT(reader != NULL, "reader open failed (v4 CRC/index validation)");
+    ASSERT(reader != NULL, "reader open failed (v5 CRC/index validation)");
     BagIndexInfo alpha, beta;
     ASSERT(bag_reader_get_index_entry(reader, "t/alpha", &alpha) == ERR_OK,
            "alpha index missing");
@@ -809,6 +817,360 @@ static void test_mcap_roundtrip_and_truncation(void) {
     PASS();
 }
 
+static int flip_byte_at(const char* path, long offset) {
+    FILE* fp = fopen(path, "r+b");
+    if (!fp) return -1;
+    if (fseek(fp, offset, SEEK_SET) != 0) { fclose(fp); return -1; }
+    int byte = fgetc(fp);
+    if (byte == EOF || fseek(fp, offset, SEEK_SET) != 0 ||
+        fputc(byte ^ 0xFF, fp) == EOF) { fclose(fp); return -1; }
+    return fclose(fp);
+}
+
+static void test_empty_bag_roundtrip(void) {
+    TEST("empty bag roundtrip plays 0 cleanly");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/empty.bag";
+    BagWriter* writer = bag_writer_open(path);
+    ASSERT(writer != NULL, "open failed");
+    BagWriterStats stats;
+    ASSERT(bag_writer_close_with_stats(writer, &stats) == ERR_OK &&
+           stats.enqueued == 0 && stats.written == 0 && stats.dropped == 0,
+           "empty close must succeed with zero counts");
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader != NULL, "empty bag must open");
+    uint64_t count = 99, dur = 99;
+    ASSERT(bag_reader_info(reader, &count, &dur) == ERR_OK &&
+           count == 0 && dur == 0, "empty info count=%llu",
+           (unsigned long long)count);
+    char topics[4][64];
+    ASSERT(bag_reader_get_topics(reader, topics, 4, NULL) == 0,
+           "empty topics must be 0");
+    BagReplayOptions options;
+    memset(&options, 0, sizeof(options));
+    options.publish_fn = noop_publish_cb;
+    uint64_t played = 99;
+    ASSERT(bag_reader_play_with_options(reader, &options, &played) == ERR_OK &&
+           played == 0, "empty play must be clean 0, played=%llu",
+           (unsigned long long)played);
+    bag_reader_close(reader);
+    PASS();
+}
+
+static void test_payload_and_header_forgery_rejected(void) {
+    TEST("payload flip / msg_count forge rejected at open");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/integrity.bag";
+    long size = file_size_of(src);
+    ASSERT(size > 100, "source bag missing");
+    const char* path = ARTIFACT_DIR "/corrupt.bag";
+
+    /* payload 翻一字节（记录区 CRC 必须挡住） */
+    ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
+    ASSERT(flip_byte_at(path, 64 + 30) == 0, "flip failed");
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader == NULL, "payload-corrupt bag must fail open");
+    if (reader) bag_reader_close(reader);
+
+    /* header msg_count 伪造（header CRC + 索引计数相等双挡） */
+    ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
+    ASSERT(flip_byte_at(path, 8) == 0, "flip failed");
+    reader = bag_reader_open(path);
+    ASSERT(reader == NULL, "msg_count-forged bag must fail open");
+    if (reader) bag_reader_close(reader);
+
+    /* 空文件不是 legacy */
+    FILE* fp = fopen(path, "wb");
+    ASSERT(fp != NULL && fclose(fp) == 0, "empty create failed");
+    reader = bag_reader_open(path);
+    ASSERT(reader == NULL, "empty file must fail open");
+    if (reader) bag_reader_close(reader);
+    PASS();
+}
+
+static void test_dropped_close_nonzero_salvage_readable(void) {
+    TEST("dropped>0 close nonzero, salvage prefix readable+flagged");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/dropped.bag";
+    BagWriter* writer = bag_writer_open(path);
+    ASSERT(writer != NULL, "open failed");
+    write_typed_record(writer, "t/keep", 1000000ULL, 7, 0x1111u, 0x2222u, 1);
+    /* 超大消息 + 超长 topic：计 dropped，close 必须非零 */
+    Message msg;
+    memset(&msg, 0, sizeof(msg));
+    snprintf(msg.topic, sizeof(msg.topic), "t/big");
+    msg.timestamp_us = 1100000ULL;
+    msg.data_size = MSG_BUS_MAX_DATA_SIZE + 1;
+    ASSERT(bag_writer_write(writer, &msg) != 0, "oversize must be rejected");
+    memset(msg.topic, 'x', sizeof(msg.topic));  /* 无 NUL 超长 */
+    msg.data_size = 0;
+    ASSERT(bag_writer_write(writer, &msg) != 0, "long topic must be rejected");
+    BagWriterStats stats;
+    int rc = bag_writer_close_with_stats(writer, &stats);
+    ASSERT(rc != ERR_OK, "close with dropped>0 must not report success");
+    ASSERT(stats.written == 1 && stats.dropped == 2,
+           "counts written=%llu dropped=%llu",
+           (unsigned long long)stats.written,
+           (unsigned long long)stats.dropped);
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader != NULL, "salvage prefix must be readable");
+    uint32_t flags = 0;
+    ASSERT(bag_reader_flags(reader, &flags) == ERR_OK &&
+           (flags & BAG_FLAG_INCOMPLETE),
+           "incomplete flag must be set, flags=0x%x", flags);
+    uint64_t count = 0;
+    ASSERT(bag_reader_info(reader, &count, NULL) == ERR_OK && count == 1,
+           "salvage count=%llu", (unsigned long long)count);
+    bag_reader_close(reader);
+    PASS();
+}
+
+#if !defined(_WIN32)
+static void test_write_error_salvage_prefix(void) {
+    TEST("write error salvage: landed prefix readable, loss flagged");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/salvage.bag";
+    struct rlimit old_lim;
+    ASSERT(getrlimit(RLIMIT_FSIZE, &old_lim) == 0, "getrlimit failed");
+    signal(SIGXFSZ, SIG_IGN);
+    struct rlimit lim = old_lim;
+    /* header 64 + 约 2 条 8KB 记录 + 索引空间；其余记录写爆上限 */
+    lim.rlim_cur = 64 + 2 * 8300 + 4096;
+    ASSERT(setrlimit(RLIMIT_FSIZE, &lim) == 0, "setrlimit failed");
+
+    BagWriter* writer = bag_writer_open(path);
+    ASSERT(writer != NULL, "open failed");
+    static uint8_t payload[8192];
+    memset(payload, 0xA5, sizeof(payload));
+    Message msg;
+    memset(&msg, 0, sizeof(msg));
+    snprintf(msg.topic, sizeof(msg.topic), "t/salvage");
+    snprintf(msg.sender, sizeof(msg.sender), "test_writer");
+    msg.type = MSG_TYPE_PUBLISH;
+    msg.data_size = sizeof(payload);
+    msg.payload_kind = MSG_PAYLOAD_LOANED;
+    msg._loaned_data = payload;
+    for (int i = 0; i < 50; i++) {
+        msg.timestamp_us = 1000000ULL + (uint64_t)i * 1000ULL;
+        (void)bag_writer_write(writer, &msg);
+    }
+    BagWriterStats stats;
+    int rc = bag_writer_close_with_stats(writer, &stats);
+    ASSERT(setrlimit(RLIMIT_FSIZE, &old_lim) == 0, "restore rlimit failed");
+    ASSERT(rc != ERR_OK, "close after write error must not report success");
+    ASSERT(stats.written >= 1 && stats.written < stats.enqueued,
+           "written=%llu enqueued=%llu",
+           (unsigned long long)stats.written,
+           (unsigned long long)stats.enqueued);
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader != NULL, "salvage file must open (index cropped to prefix)");
+    uint32_t flags = 0;
+    ASSERT(bag_reader_flags(reader, &flags) == ERR_OK &&
+           (flags & BAG_FLAG_INCOMPLETE), "salvage must be flagged");
+    uint64_t count = 0;
+    ASSERT(bag_reader_info(reader, &count, NULL) == ERR_OK &&
+           count == stats.written,
+           "salvage count=%llu written=%llu",
+           (unsigned long long)count, (unsigned long long)stats.written);
+    bag_reader_close(reader);
+    PASS();
+}
+#endif
+
+static int append_bytes(const char* path, const void* data, size_t len) {
+    FILE* fp = fopen(path, "ab");
+    if (!fp) return -1;
+    int ok = fwrite(data, 1, len, fp) == len;
+    return fclose(fp) == 0 && ok ? 0 : -1;
+}
+
+static void test_mcap_unsupported_and_trailing(void) {
+    TEST("mcap chunk/unknown/trailing explicit error, std magic");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/roundtrip.mcap";
+    long size = file_size_of(src);
+    ASSERT(size > 40, "source mcap missing");
+    /* writer 写标准 magic */
+    FILE* fp = fopen(src, "rb");
+    ASSERT(fp != NULL, "open mcap failed");
+    uint8_t magic[8];
+    ASSERT(fread(magic, 1, 8, fp) == 8 && fclose(fp) == 0, "read magic");
+    ASSERT(memcmp(magic, "\x89MCAP0\r\n", 8) == 0, "writer must use std magic");
+
+    const char* path = ARTIFACT_DIR "/chunk.mcap";
+    McapMessage msg;
+    int rc = 0;
+
+    /* chunk-only：标准 writer 常态形态，不许干净 EOF 零消息 */
+    fp = fopen(path, "wb");
+    ASSERT(fp != NULL, "create chunk mcap failed");
+    fwrite("\x89MCAP0\r\n", 1, 8, fp);
+    uint8_t chunk_hdr[5] = {6, 4, 0, 0, 0};
+    fwrite(chunk_hdr, 1, 5, fp);
+    fwrite("junk", 1, 4, fp);
+    uint8_t footer[25] = {2, 20, 0, 0, 0};
+    fwrite(footer, 1, 25, fp);
+    fwrite("\x89MCAP0\r\n", 1, 8, fp);
+    ASSERT(fclose(fp) == 0, "close chunk mcap failed");
+    McapReader* reader = mcap_reader_open(path);
+    if (reader) {
+        rc = mcap_reader_next(reader, &msg);
+        ASSERT(rc == -1, "chunk must error explicitly, rc=%d", rc);
+        mcap_reader_close(reader);
+    }
+
+    /* 未知 op 99：显式 -1，不静默丢帧 */
+    fp = fopen(path, "wb");
+    ASSERT(fp != NULL, "create unknown-op mcap failed");
+    fwrite("\x89MCAP0\r\n", 1, 8, fp);
+    uint8_t unk_hdr[5] = {99, 4, 0, 0, 0};
+    fwrite(unk_hdr, 1, 5, fp);
+    fwrite("junk", 1, 4, fp);
+    fwrite(footer, 1, 25, fp);
+    fwrite("\x89MCAP0\r\n", 1, 8, fp);
+    ASSERT(fclose(fp) == 0, "close unknown-op mcap failed");
+    reader = mcap_reader_open(path);
+    if (reader) {
+        rc = mcap_reader_next(reader, &msg);
+        ASSERT(rc == -1, "unknown op must error explicitly, rc=%d", rc);
+        mcap_reader_close(reader);
+    }
+
+    /* 尾随垃圾 */
+    ASSERT(copy_prefix(src, path, size) == 0, "copy failed");
+    ASSERT(append_bytes(path, "GARBAGE!", 8) == 0, "append failed");
+    reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "reader open failed");
+    int seen = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+    ASSERT(rc == -1, "trailing garbage must error (seen=%d rc=%d)", seen, rc);
+    mcap_reader_close(reader);
+    PASS();
+}
+
+static void test_mcap_legacy_and_big_message(void) {
+    TEST("mcap legacy private format readable + 64KB message");
+    ensure_artifact_dir();
+    /* 手工构造 legacy：旧 magic + u16 字符串 header/schema/channel */
+    const char* path = ARTIFACT_DIR "/legacy.mcap";
+    FILE* fp = fopen(path, "wb");
+    ASSERT(fp != NULL, "create legacy failed");
+    fwrite("\x89MCAP\r\n\x1a\n", 1, 8, fp);
+    /* header: [7]"profile" + u32 len + "x-json" */
+    uint8_t hdr[64]; size_t n = 0;
+    hdr[n++] = 1;
+    uint32_t hlen = 1 + 7 + 4 + 6;
+    memcpy(hdr + n, &hlen, 4); n += 4;
+    hdr[n++] = 7; memcpy(hdr + n, "profile", 7); n += 7;
+    uint32_t plen = 6; memcpy(hdr + n, &plen, 4); n += 4;
+    memcpy(hdr + n, "x-json", 6); n += 6;
+    fwrite(hdr, 1, n, fp);
+    /* schema id=1 name="T" enc="jsonschema" data="{}"（u16 串） */
+    uint8_t sch[64]; n = 0;
+    sch[n++] = 3;
+    uint32_t slen = 2 + 2 + 1 + 2 + 10 + 4 + 2;
+    memcpy(sch + n, &slen, 4); n += 4;
+    uint16_t v16 = 1; memcpy(sch + n, &v16, 2); n += 2;
+    v16 = 1; memcpy(sch + n, &v16, 2); n += 2; sch[n++] = 'T';
+    v16 = 10; memcpy(sch + n, &v16, 2); n += 2;
+    memcpy(sch + n, "jsonschema", 10); n += 10;
+    uint32_t dlen = 2; memcpy(sch + n, &dlen, 4); n += 4;
+    memcpy(sch + n, "{}", 2); n += 2;
+    fwrite(sch, 1, n, fp);
+    /* channel id=1 schema=1 topic="t/legacy" enc="j" meta=0（u16） */
+    uint8_t chn[64]; n = 0;
+    chn[n++] = 4;
+    uint32_t clen = 2 + 2 + 2 + 8 + 2 + 1 + 2;
+    memcpy(chn + n, &clen, 4); n += 4;
+    v16 = 1; memcpy(chn + n, &v16, 2); n += 2;
+    memcpy(chn + n, &v16, 2); n += 2;
+    v16 = 8; memcpy(chn + n, &v16, 2); n += 2;
+    memcpy(chn + n, "t/legacy", 8); n += 8;
+    v16 = 1; memcpy(chn + n, &v16, 2); n += 2; chn[n++] = 'j';
+    v16 = 0; memcpy(chn + n, &v16, 2); n += 2;
+    fwrite(chn, 1, n, fp);
+    /* message ch=1 seq=1 ts=1e9 data="{}" */
+    uint8_t mrec[64]; n = 0;
+    mrec[n++] = 5;
+    uint32_t mlen = 22 + 2;
+    memcpy(mrec + n, &mlen, 4); n += 4;
+    v16 = 1; memcpy(mrec + n, &v16, 2); n += 2;
+    uint32_t seq = 1; memcpy(mrec + n, &seq, 4); n += 4;
+    uint64_t ts = 1000000000ULL;
+    memcpy(mrec + n, &ts, 8); n += 8;
+    memcpy(mrec + n, &ts, 8); n += 8;
+    memcpy(mrec + n, "{}", 2); n += 2;
+    fwrite(mrec, 1, n, fp);
+    uint8_t footer[25] = {2, 20, 0, 0, 0};
+    fwrite(footer, 1, 25, fp);
+    fwrite("\x89MCAP\r\n\x1a\n", 1, 8, fp);
+    ASSERT(fclose(fp) == 0, "close legacy failed");
+    McapReader* reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "legacy mcap must open");
+    McapMessage msg;
+    ASSERT(mcap_reader_next(reader, &msg) == 1 &&
+           strcmp(msg.topic, "t/legacy") == 0 && msg.data_len == 2,
+           "legacy message mismatch");
+    ASSERT(mcap_reader_next(reader, &msg) == 0, "legacy clean EOF");
+    mcap_reader_close(reader);
+
+    /* 64KB 满长消息：data 不越界写 NUL */
+    const char* big = ARTIFACT_DIR "/big.mcap";
+    McapWriter* writer = mcap_writer_open(big, "x-json");
+    ASSERT(writer != NULL, "big open failed");
+    uint16_t ch = mcap_writer_register_channel(writer, "t/big", "T", "{}");
+    ASSERT(ch >= 1, "big channel failed");
+    static char json[MCAP_READER_MAX_MSG_LEN];
+    memset(json, 'a', sizeof(json));
+    ASSERT(mcap_writer_write_msg(writer, ch, 1000000000ULL, json,
+                                 sizeof(json)) == 0, "big write failed");
+    ASSERT(mcap_writer_close(&writer) == 0, "big close failed");
+    reader = mcap_reader_open(big);
+    ASSERT(reader != NULL, "big reader failed");
+    ASSERT(mcap_reader_next(reader, &msg) == 1 &&
+           msg.data_len == MCAP_READER_MAX_MSG_LEN &&
+           msg.data[0] == 'a' && msg.data[msg.data_len - 1] == 'a',
+           "64KB message mismatch len=%u", msg.data_len);
+    ASSERT(mcap_reader_next(reader, &msg) == 0, "big clean EOF");
+    mcap_reader_close(reader);
+    PASS();
+}
+
+
+static void test_index_overflow_partial_flagged(void) {
+    TEST("index overflow: close nonzero, partial flag, count exact");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/dropped.bag";
+    BagWriter* writer = bag_writer_open(path);
+    ASSERT(writer != NULL, "open failed");
+    for (int i = 0; i < 257; i++) {
+        char topic[32];
+        snprintf(topic, sizeof(topic), "t/%d", i);
+        write_typed_record(writer, topic, 1000000ULL + (uint64_t)i,
+                           i, 0x3333u, 0x4444u, 1);
+    }
+    BagWriterStats stats;
+    int rc = bag_writer_close_with_stats(writer, &stats);
+    ASSERT(rc != ERR_OK, "index overflow close must not report success");
+    ASSERT(stats.written == 257 && stats.index_overflow_records == 1,
+           "written=%llu overflow=%llu",
+           (unsigned long long)stats.written,
+           (unsigned long long)stats.index_overflow_records);
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader != NULL, "partial-index bag must open");
+    uint32_t flags = 0;
+    ASSERT(bag_reader_flags(reader, &flags) == ERR_OK &&
+           (flags & BAG_FLAG_INCOMPLETE) &&
+           (flags & BAG_FLAG_INDEX_PARTIAL),
+           "partial flags must be set, flags=0x%x", flags);
+    uint64_t count = 0;
+    ASSERT(bag_reader_info(reader, &count, NULL) == ERR_OK && count == 257,
+           "count=%llu", (unsigned long long)count);
+    bag_reader_close(reader);
+    PASS();
+}
+
+
 int main(void) {
     cleanup_artifacts();
     ensure_artifact_dir();
@@ -825,6 +1187,15 @@ int main(void) {
     test_write_failure_dev_full();
 #endif
     test_mcap_roundtrip_and_truncation();
+    test_empty_bag_roundtrip();
+    test_payload_and_header_forgery_rejected();
+    test_dropped_close_nonzero_salvage_readable();
+#if !defined(_WIN32)
+    test_write_error_salvage_prefix();
+#endif
+    test_mcap_unsupported_and_trailing();
+    test_mcap_legacy_and_big_message();
+    test_index_overflow_partial_flagged();
     cleanup_artifacts();
 
     if (g_failed != 0) {

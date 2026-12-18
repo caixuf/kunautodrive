@@ -4,7 +4,9 @@
 
 typedef struct McapWriter McapWriter;
 
-/** 创建 MCAP 文件并写 Header。profile: "x-json" 或 "ros2" 等 */
+/** 创建 MCAP 文件并写 Header（标准 magic \x89MCAP0\r\n、标准
+ *  Header/Schema/Channel 字符串编码、无 summary/chunk）。
+ *  profile: "x-json" 或 "ros2" 等 */
 McapWriter* mcap_writer_open(const char* path, const char* profile);
 
 /** 注册 channel，返回 channel_id（>=1）。

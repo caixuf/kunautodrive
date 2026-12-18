@@ -5,25 +5,41 @@
  * @file bag.h
  * @brief 消息录制与回放（Bag）
  *
- * 文件格式 v4（记录完整性契约，2026-12-18 ⑧ 第一刀）：
+ * 文件格式 v5（记录完整性契约，2026-12-18 ⑧ R2；小端 LE-only，
+ * 大端主机 writer/reader 显式拒绝，不静默写出不可读文件）：
  *   [Header: magic("FLB_") 4B | version 4B | msg_count 8B | duration_us 8B |
- *            index_offset 8B | reserved 32B] — 64B
+ *            index_offset 8B | flags 4B | records_crc32 4B |
+ *            header_crc32 4B | reserved 20B] — 64B
  *   [Records: type_id(4B)|schema_hash(4B)|schema_ver(1B)|endian(1B)|ts(8B)|
  *             topic_len(1B)|topic(N)|data_size(4B)|data(N)] × msg_count
  *   [Index: entry_count(8B) |
  *           entries[topic(64B)|count(8B)|first_off(8B)|last_off(8B)|
  *                   type_id(4B)|schema_hash(4B)|schema_ver(1B)] |
- *           crc32(4B)] — crc32 为 IEEE CRC-32，覆盖 entry_count+entries 全部字节
+ *           crc32(4B)]
+ *   records_crc32 = IEEE CRC-32 覆盖整个记录区 [64, index_offset)；
+ *   header_crc32 覆盖 header 全 64B（该字段本身按 0 计）；
+ *   索引 crc32 覆盖 entry_count+entries。任一不符 open 失败——payload
+ *   翻字节、msg_count 伪造都挡在 open，不下发损坏数据。
+ *   flags: BAG_FLAG_INCOMPLETE = 录制有丢失（dropped/写错误 salvage/
+ *          索引溢出），文件只含已落盘前缀且可读，但不是完整录制；
+ *          BAG_FLAG_INDEX_PARTIAL = 索引未覆盖全部记录（topic 超上限
+ *          或同 topic 类型变更），get_topics 清单不完整。
+ *          无 INDEX_PARTIAL 时索引计数和必须等于 msg_count。
  *
  * 兼容口径（reader 按 version 分发，写读一致）：
- *   v4 = 当前格式，索引含 schema_hash 且 CRC 真算真验，索引计数和须等于
- *        header msg_count，文件长度须与索引末尾精确吻合，否则 open 失败。
+ *   v5 = 当前格式（上）。
+ *   v4 = 索引含 schema_hash 且索引 CRC 真验，但记录区/header 无 CRC；
+ *        索引计数和须等于 msg_count。完整性只到索引层（明说）。
  *   v3 = 旧 writer 实际写出的布局（record 含 schema_hash，但索引条目漏写
  *        schema_hash、CRC 写死 0）；reader 按实际布局解析（索引 schema_hash
- *        按 0，record 内 schema_hash 不受影响），旧文件可读回。
- *   v2 = record 与索引均无 schema_hash，按 0 处理。
- *   legacy = 前 4 字节 ≠ "FLB_" 的最旧格式。
+ *        按 0，record 内 schema_hash 不受影响），旧文件可读回，无完整性保证。
+ *   v2 = record 与索引均无 schema_hash，按 0 处理，无完整性保证。
+ *   legacy = 前 4 字节 ≠ "FLB_" 的最旧格式；空文件/首记录不合规 open
+ *        失败，无完整性保证。magic 损坏的 v2+ 文件落入 legacy 时靠首记录
+ *        合理性校验拦截，不换身份蒙混。
  *   未知 version / 截断 / CRC 不符一律显式失败，不冒充正常 EOF。
+ *   bag_reader_info 对 v5 返回已验证 header；对 v2-v4/legacy 全扫描
+ *   实数，不把未验证 header 当事实报。
  *
  * 录制：
  *   BagWriter* w = bag_writer_open("out.bag");
@@ -55,7 +71,11 @@ typedef struct BagWriter BagWriter;
 BagWriter* bag_writer_open(const char* path);
 
 /**
- * 手动写入一条消息（用于自定义录制逻辑）
+ * 手动写入一条消息（用于自定义录制逻辑）。
+ * topic 须非空且 <64 字节（无 NUL 截断不静默接受）；data_size 超上限
+ * 计 dropped 并返回 ERR_OVERFLOW。close 进行中调用安全（返回 ERR_BUSY
+ * 并计 dropped）；close 返回后指针失效，调用方须先停生产者再 close，
+ * 不得 double-close / close 后 write。
  */
 int bag_writer_write(BagWriter* w, const Message* msg);
 
@@ -65,12 +85,18 @@ int bag_writer_write(BagWriter* w, const Message* msg);
  */
 int bag_writer_attach(BagWriter* w, MessageBus* bus);
 
-/** Writer 三计数：入队 / 真落盘（fwrite 完整写出）/ 丢弃，互不冒充。 */
+/** Writer 三计数：入队 / 已交 OS（fwrite+fflush 完整成功）/ 丢弃，互不冒充。
+ *  written 不是耐久保证：崩溃/断电仍可能丢，耐久只在 close 返回 0
+ *  （含 fsync 成功）后成立。占位 header 意味着崩溃未 close 的文件
+ *  reader 拒绝打开、无 salvage——有意取舍：不把半成品冒充录制，
+ *  事故复盘靠 close 的 salvage 前缀（写错误时仍写索引/header）。 */
 typedef struct {
     uint64_t enqueued;     /**< 成功入 ring 的记录数 */
     uint64_t written;      /**< 字节已完整 fwrite 到文件的记录数 */
     uint64_t dropped;      /**< ring 满 / 超大 / 写错误后被拒的记录数 */
-    uint64_t bytes_written;/**< flush 线程完整写出的记录字节数（不含 header/index） */
+    uint64_t bytes_written;/**< 已交 OS 的完整记录字节数（不含 header/index/半条记录） */
+    uint64_t index_overflow_records; /**< topic 超索引上限、未进索引的已落盘记录数 */
+    uint64_t index_conflicts; /**< 同 topic 类型/schema 变更、索引只记首条的记录数 */
     int      write_error;  /**< 首个写错误码（0=无，负数见 error_codes.h） */
 } BagWriterStats;
 
@@ -79,7 +105,10 @@ int bag_writer_stats(BagWriter* w, BagWriterStats* stats);
 
 /**
  * 停止录制并关闭文件。所有 fwrite/fflush/fsync/fclose 均查返回值。
- * @return 0 全部落盘；负数 = 写失败（文件不可信，勿当完整录制用）
+ * @return 0 全部落盘且 fsync 成功；负数 = 有丢失（dropped>0/写错误/
+ *         索引溢出/close 期写入）。负数时文件仍可能是可读的 salvage
+ *         前缀（flags 带 BAG_FLAG_INCOMPLETE），但勿当完整录制用；
+ *         调用方必须查返回值并报计数，不许无条件报 "saved"。
  */
 int bag_writer_close(BagWriter* w);
 
@@ -244,6 +273,13 @@ typedef struct {
 /** 按 topic 取索引条目。0 成功，负数 = 未找到/无索引。 */
 int bag_reader_get_index_entry(BagReader* r, const char* topic,
                                BagIndexInfo* entry);
+
+/** 文件 flags（v5 header；旧格式按 0）。 */
+#define BAG_FLAG_INCOMPLETE    0x1u  /**< 录制有丢失，只含已落盘前缀 */
+#define BAG_FLAG_INDEX_PARTIAL 0x2u  /**< 索引未覆盖全部记录，清单不完整 */
+
+/** 取文件 flags。0 成功，负数错误。回放/复盘前应查 INCOMPLETE。 */
+int bag_reader_flags(BagReader* r, uint32_t* flags);
 
 /**
  * 关闭 bag 文件
