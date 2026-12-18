@@ -16,7 +16,7 @@
 
 import {
   STAGES, stageOf, aggregateLinks, layoutTopology, truncateLabel,
-  statusColor, edgePath, topoSignature, endpointRole,
+  statusColor, edgePath, topoSignature, endpointRole, exportBannerLayout,
 } from '../tools/flowboard/js/topology.js';
 import { ok, eq, done } from './test-utils.mjs';
 
@@ -351,5 +351,70 @@ var tiny8 = layoutTopology(nodesOf(realNames.concat(['mystery_box'])), [], 320, 
 ok('极窄列层标题缩写', tiny8.columns.every(function (c) { return c.label.indexOf('·') < 0; }));
 var wide8 = layoutTopology(nodesOf(realNames.concat(['mystery_box'])), [], 1590, 216);
 ok('宽列层标题全名', wide8.columns.some(function (c) { return c.label === '融合·定位'; }));
+
+// ── 10. R3 返修：原型链节点名 / detect 词干 / 导出横幅窄图 ──
+// EXACT 普通对象时 stageOf('constructor') 命中原型链返回 Object
+// 构造函数，layout 静默吞节点（可见+隐藏≠总数）。null 原型后全进未分组。
+eq("stageOf('constructor') 进未分组（不命中原型链）", stageOf('constructor'), 'unknown');
+eq("stageOf('__proto__') 进未分组", stageOf('__proto__'), 'unknown');
+eq("stageOf('toString') 进未分组", stageOf('toString'), 'unknown');
+eq("stageOf('hasOwnProperty') 进未分组", stageOf('hasOwnProperty'), 'unknown');
+eq("stageOf('valueOf') 进未分组", stageOf('valueOf'), 'unknown');
+ok('stageOf 原型链名恒返回字符串', ['constructor', '__proto__', 'toString',
+  'hasOwnProperty'].every(function (n) { return typeof stageOf(n) === 'string'; }));
+// 含 constructor 名节点 layout 对账：可见+隐藏=总数，不静默吞
+var protoLay = layoutTopology(
+  nodesOf(['constructor', '__proto__', 'toString', 'hasOwnProperty', 'planning']),
+  [], 800, 200);
+eq('原型链名节点全有 chip', protoLay.items.length, 5);
+eq('原型链名节点可见+隐藏对账',
+  protoLay.items.filter(function (i) { return !i.isOverflow; }).length + protoLay.hiddenCount, 5);
+ok('constructor 节点在未分组列可见', protoLay.items.some(function (i) {
+  return i.name === 'constructor' && i.stage === 'unknown';
+}));
+eq('未分组列计数含 4 个原型链名',
+  protoLay.columns.filter(function (c) { return c.key === 'unknown'; })[0].count, 4);
+assertInside('原型链名 800×200', protoLay, 800, 200);
+// 溢出场景同样对账：constructor 或可见或在 +N hiddenNames，不消失
+var protoOverflow = layoutTopology(
+  nodesOf(['constructor'].concat(Array.from({ length: 30 },
+    function (_, i) { return 'mystery_' + i; }))), [], 874, 176);
+eq('溢出含 constructor 可见+隐藏对账',
+  protoOverflow.items.filter(function (i) { return !i.isOverflow; }).length +
+    protoOverflow.hiddenCount, 31);
+ok('constructor 可见或在溢出名单', protoOverflow.items.some(function (i) {
+  return i.name === 'constructor' ||
+    (i.isOverflow && i.hiddenNames.indexOf('constructor') >= 0);
+}));
+// detect 词干恢复：detect_node 进感知，detection/detector/真实/demo 不回归
+eq('detect_node 进感知（detect 词干）', stageOf('detect_node'), 'perception');
+eq('detection 进感知不回归', stageOf('detection'), 'perception');
+eq('detector 进感知不回归', stageOf('detector'), 'perception');
+eq('bev_detection 进感知不回归', stageOf('bev_detection'), 'perception');
+eq('lane_detection 进感知不回归', stageOf('lane_detection'), 'perception');
+// 导出横幅：宽图单行 13px，窄图 w=320 两行缩字号不裁切、状态行优先
+var bannerWide = exportBannerLayout('数据陈旧', '2分28秒', '2026-12-19 02:10:32', 21, 70, 1590);
+eq('横幅宽图单行', bannerWide.lines.length, 1);
+eq('横幅宽图字号 13', bannerWide.fontSize, 13);
+eq('横幅宽图高 30', bannerWide.height, 30);
+ok('横幅宽图含状态与年龄', bannerWide.lines[0].indexOf('数据陈旧') >= 0 &&
+   bannerWide.lines[0].indexOf('数据年龄 2分28秒') >= 0);
+var banner320 = exportBannerLayout('数据陈旧', '2分28秒', '2026-12-19 02:10:32', 21, 70, 320);
+eq('横幅 320 两行', banner320.lines.length, 2);
+ok('横幅 320 字号缩至 ≤12（实际 ' + banner320.fontSize + '）', banner320.fontSize <= 12);
+ok('横幅 320 高度容两行（实际 ' + banner320.height + '）', banner320.height > 30);
+ok('横幅 320 状态标签第一行优先', banner320.lines[0].indexOf('数据陈旧') >= 0 &&
+   banner320.lines[0].indexOf('数据年龄') >= 0);
+ok('横幅 320 第二行导出时间/计数', banner320.lines[1].indexOf('2026-12-19 02:10:32') >= 0 &&
+   banner320.lines[1].indexOf('节点 21') >= 0 && banner320.lines[1].indexOf('链路 70') >= 0);
+ok('横幅 320 两行模型宽不裁切', banner320.lines.every(function (line) {
+  return 12 + labelWidthUpper(line, banner320.fontSize) <= 320;
+}));
+var bannerLive320 = exportBannerLayout('实时', '', '2026-12-19 02:10:32', 21, 70, 320);
+ok('横幅 320 live 状态第一行无年龄', bannerLive320.lines[0].indexOf('实时') >= 0 &&
+   bannerLive320.lines[0].indexOf('数据年龄') < 0);
+ok('横幅 320 live 两行不裁切', bannerLive320.lines.every(function (line) {
+  return 12 + labelWidthUpper(line, bannerLive320.fontSize) <= 320;
+}));
 
 done();

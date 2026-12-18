@@ -13,7 +13,7 @@ import { computeDrivingStatus } from './vis/hud/DrivingStatus.js';
 import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
-import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT } from './topology.js';
+import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
 try {
@@ -3288,26 +3288,28 @@ function exportPNG() {
     n.classList.remove('is-dim'); n.classList.remove('is-hl');
     if (n.classList.contains('topo-edge')) n.setAttribute('marker-end', 'url(#topo-arrow)');
   });
-  var bannerH = 30;
-  var rootG = clone.querySelector(':scope > g');
-  if (rootG) rootG.setAttribute('transform', 'translate(0,' + bannerH + ')');
-  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-  clone.setAttribute('width', w); clone.setAttribute('height', h + bannerH);
-  clone.setAttribute('viewBox', '0 0 ' + w + ' ' + (h + bannerH));
   // E-M2：图内新鲜度标注条（状态 + 数据年龄 + 导出时间），截图流传
-  // 不冒充实时；文件名同步带状态/时间。
+  // 不冒充实时；文件名同步带状态/时间。窄图（w≈320）两行+缩字号
+  // 不裁切，状态标签恒在第一行（exportBannerLayout 纯函数单测）。
   var fr = _freshnessResult || {};
-  var stateLabel = { live: '实时', stale: '数据陈旧', disconnected: '连接断开',
-                     demo: '演示数据', unknown: '新鲜度校验中' }[fr.state] || '新鲜度未知';
+  // null 原型查表：fr.state 异常值（如 'constructor'）不命中原型链
+  var stateLabel = Object.assign(Object.create(null),
+    { live: '实时', stale: '数据陈旧', disconnected: '连接断开',
+      demo: '演示数据', unknown: '新鲜度校验中' })[fr.state] || '新鲜度未知';
   var ageText = formatDataAge(fr.dataAgeSec);
   var now = new Date();
   var pad2 = function(v) { return String(v).padStart(2, '0'); };
   var stamp = now.getFullYear() + '-' + pad2(now.getMonth() + 1) + '-' + pad2(now.getDate()) +
     ' ' + pad2(now.getHours()) + ':' + pad2(now.getMinutes()) + ':' + pad2(now.getSeconds());
-  var bannerText = '拓扑图 · ' + stateLabel +
-    (fr.state !== 'live' && ageText ? '（数据年龄 ' + ageText + '）' : '') +
-    ' · 导出 ' + stamp + ' · 节点 ' + ((topoData.nodes || []).length) +
-    ' · 链路 ' + topoLinks.length;
+  var banner = exportBannerLayout(stateLabel,
+    fr.state !== 'live' ? ageText : '', stamp,
+    (topoData.nodes || []).length, topoLinks.length, w);
+  var bannerH = banner.height;
+  var rootG = clone.querySelector(':scope > g');
+  if (rootG) rootG.setAttribute('transform', 'translate(0,' + bannerH + ')');
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('width', w); clone.setAttribute('height', h + bannerH);
+  clone.setAttribute('viewBox', '0 0 ' + w + ' ' + (h + bannerH));
   var bannerBg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
   bannerBg.setAttribute('x', 0); bannerBg.setAttribute('y', 0);
   bannerBg.setAttribute('width', w); bannerBg.setAttribute('height', bannerH);
@@ -3315,14 +3317,20 @@ function exportPNG() {
     : fr.state === 'demo' ? '#2a1a4d'
     : fr.state === 'disconnected' ? '#3a1414' : '#33220d');
   var bannerTx = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-  bannerTx.setAttribute('x', 12); bannerTx.setAttribute('y', bannerH / 2);
-  bannerTx.setAttribute('dy', '0.35em');
   bannerTx.setAttribute('fill', fr.state === 'live' ? '#3fb950'
     : fr.state === 'demo' ? '#bc8cff'
     : fr.state === 'disconnected' ? '#ff7b72' : '#f0c674');
-  bannerTx.setAttribute('font-size', '13px');
+  bannerTx.setAttribute('font-size', banner.fontSize + 'px');
   bannerTx.setAttribute('font-weight', '600');
-  bannerTx.textContent = bannerText;
+  banner.lines.forEach(function(line, i) {
+    var tspan = document.createElementNS('http://www.w3.org/2000/svg', 'tspan');
+    tspan.setAttribute('x', 12);
+    tspan.setAttribute('y', bannerH / 2 +
+      (i - (banner.lines.length - 1) / 2) * (banner.fontSize + 4));
+    tspan.setAttribute('dy', '0.35em');
+    tspan.textContent = line;
+    bannerTx.appendChild(tspan);
+  });
   clone.appendChild(bannerBg);
   clone.appendChild(bannerTx);
   // chip/边样式在 CSS 类里，序列化 svg 不带样式表会导出黑图：

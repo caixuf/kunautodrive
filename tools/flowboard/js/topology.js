@@ -43,16 +43,19 @@ export function stageOf(name) {
   // 不再全名扫一遍让靠后词抢层。短词只认整词（sim/bev/lane/route/
   // tor/odd/ota/vision/guard：visionary/guardian 不误判），长词干
   // 允许 token 前缀覆盖 controller/monitoring/planning 类派生名。
-  var EXACT = {
+  // null 原型：token 来自外部节点名，普通对象会让 'constructor' 命中
+  // 原型链返回 Object 构造函数，layout 按 STAGES key 过滤后静默吞节点
+  // （R3 工程席必须改）。同文件 groups/deg 已是 null 原型、聚合用 Map。
+  var EXACT = Object.assign(Object.create(null), {
     sim: 'sim', bev: 'perception', lane: 'perception', vision: 'perception',
     slam: 'fusion', gnss: 'fusion', route: 'decision', tor: 'control',
     guard: 'control', odd: 'platform', ota: 'platform',
-  };
+  });
   var STEMS = [
     ['flowsim', 'sim'], ['simulator', 'sim'], ['sensor', 'sim'],
     ['perception', 'perception'], ['traversab', 'perception'],
-    ['inference', 'perception'], ['detection', 'perception'],
-    ['detector', 'perception'], ['lidar', 'perception'],
+    ['inference', 'perception'], ['detect', 'perception'],
+    ['lidar', 'perception'],
     ['camera', 'perception'], ['radar', 'perception'],
     ['segmentation', 'perception'],
     ['fusion', 'fusion'], ['tracker', 'fusion'], ['tracking', 'fusion'],
@@ -198,11 +201,12 @@ function estCharWidth(ch) {
   if (ch === '.' || ch === ',' || ch === ':') return 3.6;
   if (ch === '-') return 4.6;
   // 符号宽补表（11.5px 基准保守估）：@/% 等宽符号不许压计数
-  var SYM = { '@': 10.6, '%': 10.2, '#': 7.8, '&': 8.6, '=': 7.8, '+': 7.8,
+  var SYM = Object.assign(Object.create(null),
+            { '@': 10.6, '%': 10.2, '#': 7.8, '&': 8.6, '=': 7.8, '+': 7.8,
               '*': 5.2, '/': 4.0, '\\': 4.0, '|': 3.4, '<': 7.8, '>': 7.8,
               '^': 6.4, '~': 7.2, '$': 7.0, '?': 6.4, '!': 3.6, ';': 3.6,
               "'": 3.6, '"': 4.4, '(': 4.6, ')': 4.6, '[': 4.2, ']': 4.2,
-              '{': 5.0, '}': 5.0, '_': 6.9 };
+              '{': 5.0, '}': 5.0, '_': 6.9 });
   if (SYM[ch] != null) return SYM[ch];
   if (ch >= '0' && ch <= '9') return 6.9;
   if (ch >= 'A' && ch <= 'Z') return 8.2;
@@ -238,6 +242,33 @@ export function truncateLabel(name, chipWidth, topicCount, fontSize) {
     w += cw;
   }
   return chars.slice(0, i).join('') + '…';
+}
+
+/* 导出 PNG 新鲜度标注条排版（纯函数可单测）：宽图单行 13px；窄图
+ * （w≈320 单行必裁切）拆两行并按估宽缩字号——第一行恒为状态标签
+ * （+数据年龄）优先完整，第二行导出时间/节点/链路数。估宽沿用
+ * estCharWidth 保守口径（空格/· 均高估），真实渲染只会更窄。 */
+function estTextWidth(text, fontSize) {
+  var scale = fontSize / 11.5, w = 0;
+  Array.from(String(text)).forEach(function (ch) { w += estCharWidth(ch) * scale; });
+  return w;
+}
+export function exportBannerLayout(stateLabel, ageText, stamp, nodeCount, linkCount, width) {
+  var W = Math.max(160, Number(width) || 800);
+  var avail = W - 24; // 左右各 12px 内边距
+  var line1 = '拓扑图 · ' + stateLabel +
+    (ageText ? '（数据年龄 ' + ageText + '）' : '');
+  var line2 = '导出 ' + stamp + ' · 节点 ' + nodeCount + ' · 链路 ' + linkCount;
+  var single = line1 + ' · ' + line2;
+  // 8% 安全系数：覆盖字体间字宽差异（·/空格/数字口径），宁可早拆行
+  if (estTextWidth(single, 13) * 1.08 <= avail) {
+    return { lines: [single], fontSize: 13, height: 30 };
+  }
+  var base = Math.max(estTextWidth(line1, 11.5), estTextWidth(line2, 11.5)) * 1.08;
+  var fontSize = Math.floor(Math.min(12, avail / (base / 11.5)) * 10) / 10;
+  fontSize = Math.max(8, fontSize);
+  return { lines: [line1, line2], fontSize: fontSize,
+           height: Math.ceil(fontSize * 2 + 18) };
 }
 
 /**
