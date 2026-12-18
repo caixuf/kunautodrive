@@ -41,7 +41,9 @@ cat > "$TMP/fake_plugin.c" <<'EOF'
  *            11=setsid grandchild ignoring SIGTERM
  *            12=setsid grandchild obeying SIGTERM
  *            13=grandchild exits at once (zombie in group)
- *            14=setsid grandchild ignoring SIGTERM + leader SIGALRM */
+ *            14=setsid grandchild ignoring SIGTERM + leader SIGALRM
+ *            15=300 setsid grandchildren ignoring SIGTERM (capacity)
+ *            16=setsid grandchild forks ignoring child on SIGTERM */
 #ifndef FAKE_MODE
 #define FAKE_MODE 0
 #endif
@@ -50,7 +52,52 @@ static int fake_init(MessageBus* b, Transport* t, DiscoveryManager* d,
     (void)b; (void)t; (void)d; (void)s; (void)p;
     return FAKE_MODE == 1 ? 3 : 0;
 }
+static void late_fork_handler(int sig) {
+    (void)sig;
+    pid_t b = fork();
+    if (b == 0) {
+        setsid();
+        signal(SIGTERM, SIG_IGN);
+        const char* pf = getenv("FAKE_LATE_PIDFILE");
+        if (pf) {
+            FILE* f = fopen(pf, "w");
+            if (f) { fprintf(f, "%d", (int)getpid()); fclose(f); }
+        }
+        for (;;) pause();
+    }
+    _exit(0);  /* A 死于关停 TERM，B 临终成孤儿（末扫闭环面） */
+}
 static int fake_start(void) {
+    if (FAKE_MODE == 15) {
+        const char* pf = getenv("FAKE_GRANDCHILD_PIDFILE");
+        for (int i = 0; i < 300; i++) {
+            pid_t gc = fork();
+            if (gc == 0) {
+                setsid();
+                signal(SIGTERM, SIG_IGN);
+                if (pf) {
+                    FILE* f = fopen(pf, "a");
+                    if (f) { fprintf(f, "%d\n", (int)getpid()); fclose(f); }
+                }
+                for (;;) pause();
+            }
+        }
+        return 0;
+    }
+    if (FAKE_MODE == 16) {
+        pid_t gc = fork();
+        if (gc == 0) {
+            setsid();
+            signal(SIGTERM, late_fork_handler);
+            const char* pf = getenv("FAKE_GRANDCHILD_PIDFILE");
+            if (pf) {
+                FILE* f = fopen(pf, "w");
+                if (f) { fprintf(f, "%d", (int)getpid()); fclose(f); }
+            }
+            for (;;) pause();
+        }
+        return 0;
+    }
     if (FAKE_MODE == 5 || FAKE_MODE == 6) signal(SIGTERM, SIG_IGN);
     if (FAKE_MODE == 7 || FAKE_MODE == 11 || FAKE_MODE == 12 ||
         FAKE_MODE == 13 || FAKE_MODE == 14) {
@@ -88,7 +135,7 @@ static NodePlugin s_plugin = {
 };
 NODE_PLUGIN_EXPORT NodePlugin* node_get_plugin(void) { return &s_plugin; }
 EOF
-for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     cc -shared -fPIC -DFAKE_MODE=$m -I"$ROOT/include" \
        "$TMP/fake_plugin.c" -o "$TMP/fake$m.so" || {
         echo "FAIL: cannot build fake plugin mode $m"; exit 1; }
@@ -99,6 +146,7 @@ WEDGE_STOP="$TMP/fake6.so"; GRANDCHILD="$TMP/fake7.so"
 SLOWFAIL="$TMP/fake8.so"; SLOWOK="$TMP/fake9.so"; DYING="$TMP/fake10.so"
 SETSID_WEDGE="$TMP/fake11.so"; SETSID_OK="$TMP/fake12.so"
 ZOMBIE_GC="$TMP/fake13.so"; SETSID_DYING="$TMP/fake14.so"
+MANY_SETSID="$TMP/fake15.so"; LATE_FORK="$TMP/fake16.so"
 MISSING="$TMP/does_not_exist.so"
 
 # mkconfig <file> <node-json>...  每节点: name|library|extra-json-fragment
@@ -652,6 +700,117 @@ else
     FAIL=$((FAIL+1)); echo "FAIL pdeathsig_host_exits (child=$child_pid alive=$child_alive)"
     [ -n "$child_pid" ] && kill -9 "$child_pid" 2>/dev/null
     pkill -9 -f "flow_node_host $TMP/c_good.json" 2>/dev/null
+fi
+
+
+# ── R5: 容量 fail-closed / 关停末扫闭环 / dlopen 边界 ──
+# R5: 300 个 setsid 孙进程忽略 SIGTERM（>旧登记表 256 上限）：
+# 动态登记表全信号，超时全 SIGKILL、launcher 非零、无一存活。
+# 此前 257+ 静默漏管，服从 SIGTERM 也收不到信号可退 0 留孤儿。
+mkconfig "$TMP/c_many_setsid.json" "alpha|$MANY_SETSID|"
+logdir="$TMP/logs_multi_many_setsid"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/many_setsid.pids" \
+    timeout -k 5s 60 "$LAUNCHER" "$TMP/c_many_setsid.json" --multi \
+    --duration 2 > "$TMP/out_multi_many_setsid.log" 2>&1
+rc=$?
+many_total=$(wc -l < "$TMP/many_setsid.pids" 2>/dev/null || echo 0)
+many_alive=0
+for _ in $(seq 1 25); do
+    many_alive=0
+    while read -r p; do
+        [ -n "$p" ] && kill -0 "$p" 2>/dev/null && \
+            ! grep -q ") Z " "/proc/$p/stat" 2>/dev/null && \
+            many_alive=$((many_alive+1))
+    done < "$TMP/many_setsid.pids" 2>/dev/null
+    [ "$many_alive" -eq 0 ] && break
+    sleep 0.2
+done
+if [ $rc -ne 0 ] && [ "$many_total" -ge 300 ] && [ "$many_alive" -eq 0 ]; then
+    PASS=$((PASS+1)); echo "PASS multi_many_setsid_capacity (rc=$rc total=$many_total alive=$many_alive)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_many_setsid_capacity (rc=$rc total=$many_total alive=$many_alive)"
+    tail -5 "$TMP/out_multi_many_setsid.log" 2>/dev/null | sed 's/^/    /'
+    while read -r p; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null; done \
+        < "$TMP/many_setsid.pids" 2>/dev/null
+fi
+
+# R5: 关停临终 fork——A 收 SIGTERM 时 fork 出忽略 SIGTERM 的 B
+# 后退出，B 在关停窗口成孤儿；末扫闭环须信号→超时 KILL→非零。
+mkconfig "$TMP/c_late_fork.json" "alpha|$LATE_FORK|"
+logdir="$TMP/logs_multi_late_fork"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/late_a.pid" \
+    FAKE_LATE_PIDFILE="$TMP/late_b.pid" \
+    timeout -k 5s 60 "$LAUNCHER" "$TMP/c_late_fork.json" --multi \
+    --duration 2 > "$TMP/out_multi_late_fork.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/late_b.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null || \
+       grep -q ") Z " "/proc/$gc_pid/stat" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -ne 0 ] && [ -n "$gc_pid" ] && [ $gc_alive -eq 0 ]; then
+    PASS=$((PASS+1)); echo "PASS multi_late_fork_sweep (rc=$rc b=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL multi_late_fork_sweep (rc=$rc b=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_multi_late_fork.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# R5: dlopen 模式 setsid 孙进程忽略 SIGTERM——此前退 0 留孤儿，
+# 现在 subreaper 收养 + stop/cleanup 后末扫 KILL 并非零。
+mkconfig "$TMP/c_dlopen_setsid_wedge.json" "alpha|$SETSID_WEDGE|"
+logdir="$TMP/logs_dlopen_setsid_wedge"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=1 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/dlopen_setsid_wedge.pid" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_dlopen_setsid_wedge.json" \
+    --duration 1 > "$TMP/out_dlopen_setsid_wedge.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/dlopen_setsid_wedge.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null || \
+       grep -q ") Z " "/proc/$gc_pid/stat" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -ne 0 ] && [ $gc_alive -eq 0 ]; then
+    PASS=$((PASS+1)); echo "PASS dlopen_setsid_grandchild_reaped (rc=$rc gc=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL dlopen_setsid_grandchild_reaped (rc=$rc gc=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_dlopen_setsid_wedge.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
+fi
+
+# R5: dlopen setsid 孙进程服从 SIGTERM → 回收干净退 0
+mkconfig "$TMP/c_dlopen_setsid_ok.json" "alpha|$SETSID_OK|"
+logdir="$TMP/logs_dlopen_setsid_ok"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_SHUTDOWN_TIMEOUT_SEC=2 \
+    FAKE_GRANDCHILD_PIDFILE="$TMP/dlopen_setsid_ok.pid" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_dlopen_setsid_ok.json" \
+    --duration 1 > "$TMP/out_dlopen_setsid_ok.log" 2>&1
+rc=$?
+gc_pid=$(cat "$TMP/dlopen_setsid_ok.pid" 2>/dev/null)
+gc_alive=1
+for _ in $(seq 1 25); do
+    if [ -z "$gc_pid" ] || ! kill -0 "$gc_pid" 2>/dev/null || \
+       grep -q ") Z " "/proc/$gc_pid/stat" 2>/dev/null; then
+        gc_alive=0; break
+    fi
+    sleep 0.2
+done
+if [ $rc -eq 0 ] && [ $gc_alive -eq 0 ]; then
+    PASS=$((PASS+1)); echo "PASS dlopen_setsid_grandchild_term_ok (rc=$rc gc=$gc_pid)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL dlopen_setsid_grandchild_term_ok (rc=$rc gc=$gc_pid alive=$gc_alive)"
+    tail -5 "$TMP/out_dlopen_setsid_ok.log" 2>/dev/null | sed 's/^/    /'
+    [ -n "$gc_pid" ] && kill -9 "$gc_pid" 2>/dev/null
 fi
 
 echo "launcher contract: $PASS passed, $FAIL failed"
