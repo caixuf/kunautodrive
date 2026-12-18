@@ -74,12 +74,24 @@ typedef struct {
     bool    seen;               /* 是否收到过心跳（与 last==0 区分：t=0 也是合法心跳） */
     bool    expected;           /* 期望节点注册表（R6）：应上报而未上报也可见 */
     int64_t expected_since_ms;  /* 期望登记时刻（启动宽限自此计） */
+    bool    expected_legacy;    /* 旧式无身份登记份额（R7 所有权） */
+    int     expected_token_refs;/* token claim 份额数（R7） */
 } DegradeNodeEntry;
 
 static struct {
     DegradeNodeEntry nodes[DEGRADE_MAX_NODES];
     int              node_count;
 } g_supervisor;
+
+/* 期望登记 token 注册表（R7）：token -> 节点名，release 凭此核对
+ * 所有权。双 monitor 各 claim 一份、引用计数，cleanup 只释放自己
+ * 那份，摘不掉在跑一方的期望表。 */
+#define DEGRADE_EXPECTED_MAX_CLAIMS 128
+static struct {
+    uint64_t token;
+    char     name[DEGRADE_NODE_NAME_LEN];
+} g_expected_claims[DEGRADE_EXPECTED_MAX_CLAIMS];
+static uint64_t g_expected_next_token = 1;
 
 /* 按来源记账：每个 reason 独立记录其当前等级与触发时刻。
  * 当前等级/原因/时间戳是这张表的投影（recompute 写入 g_degrade），
@@ -223,8 +235,13 @@ static bool entry_effective_age_locked(const DegradeNodeEntry* e,
         return true;
     }
     if (!e->expected || !any_heartbeat_seen_locked()) return false;
-    *age_out = now_ms - (e->expected_since_ms +
-                         DEGRADE_EXPECTED_STARTUP_GRACE_MS);
+    int64_t age = now_ms - (e->expected_since_ms +
+                            DEGRADE_EXPECTED_STARTUP_GRACE_MS);
+    /* 宽限内不计数（R7）：负年龄哨兵只属于未来心跳。旧版把宽限
+     * 内负年龄喂给 tick 的 age<0 超时分支，周期 tick 下慢启动节点
+     * 在宽限内即被判 node_timeout——宽限反成误降级触发器。 */
+    if (age <= 0) return false;
+    *age_out = age;
     return true;
 }
 
@@ -681,7 +698,11 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
         int64_t age;
         /* 期望未上报条目同阈值判死（宽限后、作用域已证明时）；
          * 非期望未上报条目不存在，作用域未证明时不计数。 */
-        if (!entry_effective_age_locked(e, now_ms, &age)) continue;
+        if (!entry_effective_age_locked(e, now_ms, &age)) {
+            /* 宽限内期望缺席不得预置/残留确认窗（R7）。 */
+            if (!e->seen && e->expected) e->timeout_since_ms = 0;
+            continue;
+        }
 
         /* 年龄为负（未来心跳）按不新鲜：进入超时确认窗，不 clamp 装健康。
          * 合法毫秒级采样偏差会在确认窗（150ms）内被下一 tick 纠正。 */
@@ -887,61 +908,156 @@ bool degrade_supervisor_release_tick_period_ms(uint64_t owner_token) {
     return false;
 }
 
-bool degrade_supervisor_expect_node(const char* node_name, int64_t now_ms) {
+/* 已持锁。找条目，不存在返回 NULL。 */
+static DegradeNodeEntry* find_entry_locked(const char* node_name) {
+    for (int i = 0; i < g_supervisor.node_count; i++)
+        if (strcmp(g_supervisor.nodes[i].name, node_name) == 0)
+            return &g_supervisor.nodes[i];
+    return NULL;
+}
+
+/* 已持锁。确保条目存在（满表返回 NULL 并出声）；首次转为期望时
+ * 记登记时刻，后续份额不重置（不许靠重登记续宽限）。 */
+static DegradeNodeEntry* ensure_expected_entry_locked(const char* node_name,
+                                                      int64_t now_ms) {
+    DegradeNodeEntry* e = find_entry_locked(node_name);
+    if (!e) {
+        if (g_supervisor.node_count >= DEGRADE_MAX_NODES) {
+            LOG_ERROR("degrade",
+                      "expect_node '%s' rejected: supervisor table full "
+                      "(%d) — this expected node will NOT be watched",
+                      node_name, DEGRADE_MAX_NODES);
+            return NULL;
+        }
+        e = &g_supervisor.nodes[g_supervisor.node_count++];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->name, sizeof(e->name), "%s", node_name);
+    }
+    if (!e->expected) {
+        e->expected = true;
+        e->expected_since_ms = now_ms;
+        if (!e->seen) e->timeout_since_ms = 0;
+    }
+    return e;
+}
+
+/* 已持锁。一份额撤销后若无份额：去期望标记；未上报整行移除。 */
+static void drop_expected_if_unowned_locked(DegradeNodeEntry* e) {
+    if (e->expected_legacy || e->expected_token_refs > 0) return;
+    e->expected = false;
+    e->expected_since_ms = 0;
+    if (!e->seen) {
+        int idx = (int)(e - g_supervisor.nodes);
+        memmove(&g_supervisor.nodes[idx], &g_supervisor.nodes[idx + 1],
+                (size_t)(g_supervisor.node_count - idx - 1) *
+                    sizeof(DegradeNodeEntry));
+        g_supervisor.node_count--;
+    }
+}
+
+static bool expected_name_valid(const char* node_name, int64_t now_ms) {
     if (!node_name || node_name[0] == '\0' ||
         strlen(node_name) >= DEGRADE_NODE_NAME_LEN) {
         LOG_WARN("degrade", "expect_node rejected: invalid node name");
         return false;
     }
+    if (now_ms < 0 || timebase_absurd_future(now_ms)) {
+        LOG_WARN("degrade",
+                 "expect_node '%s' rejected: registration time %lldms "
+                 "outside timebase (grace would be pre-expired/extended)",
+                 node_name, (long long)now_ms);
+        return false;
+    }
+    return true;
+}
+
+bool degrade_supervisor_expect_node(const char* node_name, int64_t now_ms) {
+    if (!expected_name_valid(node_name, now_ms)) return false;
     pthread_mutex_lock(&g_degrade_mutex);
-    for (int i = 0; i < g_supervisor.node_count; i++) {
-        DegradeNodeEntry* e = &g_supervisor.nodes[i];
-        if (strcmp(e->name, node_name) != 0) continue;
-        if (!e->expected) {
-            e->expected = true;
-            e->expected_since_ms = now_ms;
+    DegradeNodeEntry* e = ensure_expected_entry_locked(node_name, now_ms);
+    if (e) e->expected_legacy = true;  /* 旧式份额，重复登记幂等 */
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return e != NULL;
+}
+
+uint64_t degrade_supervisor_claim_expected_node(const char* node_name,
+                                                int64_t now_ms) {
+    if (!expected_name_valid(node_name, now_ms)) return 0;
+    pthread_mutex_lock(&g_degrade_mutex);
+    int slot = -1;
+    for (int i = 0; i < DEGRADE_EXPECTED_MAX_CLAIMS; i++)
+        if (g_expected_claims[i].token == 0) { slot = i; break; }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        LOG_ERROR("degrade",
+                  "claim_expected_node '%s' rejected: claim registry "
+                  "full (%d) — this expected node will NOT be watched",
+                  node_name, DEGRADE_EXPECTED_MAX_CLAIMS);
+        return 0;
+    }
+    DegradeNodeEntry* e = ensure_expected_entry_locked(node_name, now_ms);
+    if (!e) {
+        pthread_mutex_unlock(&g_degrade_mutex);
+        return 0;
+    }
+    uint64_t token = g_expected_next_token++;
+    if (g_expected_next_token == 0) g_expected_next_token = 1;
+    g_expected_claims[slot].token = token;
+    snprintf(g_expected_claims[slot].name,
+             sizeof(g_expected_claims[slot].name), "%s", node_name);
+    e->expected_token_refs++;
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return token;
+}
+
+bool degrade_supervisor_release_expected_node(const char* node_name,
+                                              uint64_t owner_token) {
+    if (!node_name || owner_token == 0) return false;
+    pthread_mutex_lock(&g_degrade_mutex);
+    for (int i = 0; i < DEGRADE_EXPECTED_MAX_CLAIMS; i++) {
+        if (g_expected_claims[i].token != owner_token) continue;
+        if (strcmp(g_expected_claims[i].name, node_name) != 0) {
+            pthread_mutex_unlock(&g_degrade_mutex);
+            LOG_WARN("degrade",
+                     "release_expected_node '%s' refused: token owns "
+                     "'%s', not this node",
+                     node_name, g_expected_claims[i].name);
+            return false;
         }
-        /* 重复登记幂等且不重置登记时刻：不许靠重登记续宽限。 */
+        g_expected_claims[i].token = 0;
+        g_expected_claims[i].name[0] = '\0';
+        DegradeNodeEntry* e = find_entry_locked(node_name);
+        if (e && e->expected_token_refs > 0) {
+            e->expected_token_refs--;
+            drop_expected_if_unowned_locked(e);
+        }
         pthread_mutex_unlock(&g_degrade_mutex);
         return true;
     }
-    if (g_supervisor.node_count >= DEGRADE_MAX_NODES) {
-        pthread_mutex_unlock(&g_degrade_mutex);
-        LOG_ERROR("degrade",
-                  "expect_node '%s' rejected: supervisor table full (%d) "
-                  "— this expected node will NOT be watched",
-                  node_name, DEGRADE_MAX_NODES);
-        return false;
-    }
-    DegradeNodeEntry* e = &g_supervisor.nodes[g_supervisor.node_count++];
-    memset(e, 0, sizeof(*e));
-    snprintf(e->name, sizeof(e->name), "%s", node_name);
-    e->expected = true;
-    e->expected_since_ms = now_ms;
     pthread_mutex_unlock(&g_degrade_mutex);
-    return true;
+    return false;  /* 未知/已释放 token 不动现有登记 */
 }
 
 bool degrade_supervisor_unexpect_node(const char* node_name) {
     if (!node_name) return false;
     pthread_mutex_lock(&g_degrade_mutex);
-    for (int i = 0; i < g_supervisor.node_count; i++) {
-        DegradeNodeEntry* e = &g_supervisor.nodes[i];
-        if (strcmp(e->name, node_name) != 0 || !e->expected) continue;
-        if (e->seen) {
-            e->expected = false;
-        } else {
-            /* 未上报条目整行移除，释放槽位。 */
-            memmove(&g_supervisor.nodes[i], &g_supervisor.nodes[i + 1],
-                    (size_t)(g_supervisor.node_count - i - 1) *
-                        sizeof(DegradeNodeEntry));
-            g_supervisor.node_count--;
-        }
+    DegradeNodeEntry* e = find_entry_locked(node_name);
+    if (!e || !e->expected_legacy) {
+        /* 无身份撤销只清旧式份额（R7）：token 所有者的登记摘不掉，
+         * 双 monitor cleanup 不许整表摘除在跑一方的期望表。 */
+        bool token_owned = e && e->expected_token_refs > 0;
         pthread_mutex_unlock(&g_degrade_mutex);
-        return true;
+        if (token_owned)
+            LOG_WARN("degrade",
+                     "unexpect_node '%s' refused: registration is "
+                     "token-owned; owner must release its share",
+                     node_name);
+        return false;
     }
+    e->expected_legacy = false;
+    drop_expected_if_unowned_locked(e);
     pthread_mutex_unlock(&g_degrade_mutex);
-    return false;
+    return true;
 }
 
 int64_t degrade_supervisor_declared_tick_period_ms(void) {
@@ -1036,7 +1152,10 @@ int degrade_supervisor_node_health(DegradeNodeHealth* out, int max, int64_t now_
         }
         /* 与 degrade_supervisor_tick 的确认条件保持一致（同一组阈值宏）。 */
         h->timed_out = (e->timeout_since_ms != 0 &&
-                        now_ms - e->timeout_since_ms >= DEGRADE_HB_CONFIRM_MS);
+                        now_ms - e->timeout_since_ms >= DEGRADE_HB_CONFIRM_MS &&
+                        (e->seen || !e->expected ||
+                         now_ms > e->expected_since_ms +
+                                      DEGRADE_EXPECTED_STARTUP_GRACE_MS));
         int64_t eff_age;
         h->lost = entry_effective_age_locked(e, now_ms, &eff_age) &&
                   eff_age > DEGRADE_HB_LOST_MS;

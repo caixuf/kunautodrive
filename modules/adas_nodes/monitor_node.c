@@ -2908,6 +2908,7 @@ static NodePlugin s_plugin;
  * 无 token、无登记，清不掉在跑一方的声明与期望表。 */
 static uint64_t s_tick_period_token;
 static char s_expected_nodes[DEGRADE_MAX_NODES][DEGRADE_NODE_NAME_LEN];
+static uint64_t s_expected_tokens[DEGRADE_MAX_NODES];
 static int s_expected_node_count;
 
 static int monitor_init(MessageBus* bus, Transport* transport,
@@ -3080,8 +3081,10 @@ static int monitor_init(MessageBus* bus, Transport* transport,
             (int64_t)(clock_now_monotonic_wall_us() / 1000ULL);
         int registered = 0;
         for (int i = 0; i < s_expected_node_count; i++) {
-            if (degrade_supervisor_expect_node(s_expected_nodes[i],
-                                               now_ms))
+            s_expected_tokens[i] =
+                degrade_supervisor_claim_expected_node(
+                    s_expected_nodes[i], now_ms);
+            if (s_expected_tokens[i] != 0)
                 registered++;
             else
                 LOG_WARN("monitor",
@@ -3272,8 +3275,13 @@ static void monitor_cleanup(void) {
         degrade_supervisor_release_tick_period_ms(s_tick_period_token);
         s_tick_period_token = 0;
     }
-    for (int i = 0; i < s_expected_node_count; i++)
-        degrade_supervisor_unexpect_node(s_expected_nodes[i]);
+    for (int i = 0; i < s_expected_node_count; i++) {
+        if (s_expected_tokens[i] != 0) {
+            degrade_supervisor_release_expected_node(
+                s_expected_nodes[i], s_expected_tokens[i]);
+            s_expected_tokens[i] = 0;
+        }
+    }
     s_expected_node_count = 0;
     task_base_destroy(&g.taskbase);
     pem_log_close(&g.pem_log);

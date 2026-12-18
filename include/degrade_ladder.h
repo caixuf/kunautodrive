@@ -345,8 +345,28 @@ bool degrade_supervisor_release_tick_period_ms(uint64_t owner_token);
 bool degrade_supervisor_expect_node(const char* node_name, int64_t now_ms);
 
 /**
- * 撤销期望登记（monitor cleanup 用）：未上报条目整行移除，已上报
- * 条目保留心跳记录只去期望标记。原本未登记为期望返回 false。
+ * 带身份登记期望节点（monitor init 用，R7 所有权）：成功返回非零
+ * owner token。同名多 claim 引用计数、登记时刻取首次（不续宽限）；
+ * 名字非法、登记时刻出时基、表/claim 注册表满返回 0 并出声。
+ * 启动宽限内周期 tick 不判死、不预置确认窗（R7：宽限真免判死，
+ * 停稳门禁在宽限内仍按不新鲜拒绝，口径不放宽）。
+ */
+uint64_t degrade_supervisor_claim_expected_node(const char* node_name,
+                                                int64_t now_ms);
+
+/**
+ * 凭 token 释放自己那一份期望登记。未知/已释放 token、token 与
+ * 节点名不符返回 false 且不动现有登记——非所有者摘不掉别人的
+ * 期望表（双 monitor cleanup 形态）。全部份额撤销后：未上报条目
+ * 整行移除，已上报保留心跳记录只去期望标记。
+ */
+bool degrade_supervisor_release_expected_node(const char* node_name,
+                                              uint64_t owner_token);
+
+/**
+ * 撤销旧式无身份期望登记份额：只清 expect_node 登记的那份，
+ * token 所有者的份额摘不掉（返回 false 并出声）。无旧式份额
+ * 返回 false。生产调用方（monitor）必须走 claim/release。
  */
 bool degrade_supervisor_unexpect_node(const char* node_name);
 

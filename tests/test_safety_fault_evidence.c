@@ -830,6 +830,77 @@ static void test_expected_node_registry(void) {
           "unexpect of a seen node keeps its heartbeat record");
 }
 
+static void test_expected_grace_periodic_tick_and_ownership(void) {
+    /* R7 硬伤一：宽限内周期 tick（真实 monitor 形态）不判死。
+     * 旧版负年龄进 age<0 超时分支，t=+250ms 即 L1。 */
+    refresh_all_heartbeats(151000, NULL);
+    uint64_t tok_a =
+        degrade_supervisor_claim_expected_node("ghost_own", 151000);
+    uint64_t tok_b =
+        degrade_supervisor_claim_expected_node("ghost_own", 151000);
+    CHECK(tok_a != 0 && tok_b != 0 && tok_a != tok_b,
+          "two owners claim the same expected node with own tokens");
+    for (int64_t t = 151250; t <= 156000; t += 250) {
+        refresh_all_heartbeats(t, NULL);
+        degrade_supervisor_tick(t);
+        CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+              "periodic tick inside startup grace never degrades");
+    }
+    /* 停稳门禁宽限内仍不新鲜（口径不放宽）：collision 不许停稳清。 */
+    degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_COLLISION, 156000);
+    refresh_all_heartbeats(156000, NULL);
+    CHECK(!degrade_recover_stalled(156000),
+          "stalled recovery still refuses inside grace (absent=not fresh)");
+    CHECK(degrade_recover_reason(DEGRADE_REASON_COLLISION, 156000),
+          "collision owner recovery still works inside grace");
+    /* 宽限后缺席超超时阈值+确认窗才 L1。 */
+    refresh_all_heartbeats(156700, NULL);
+    degrade_supervisor_tick(156700);
+    refresh_all_heartbeats(156900, NULL);
+    degrade_supervisor_tick(156900);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "absent expected node degrades after grace+timeout+confirm");
+    /* R7 硬伤二：无身份 unexpect 摘不掉 token 所有者的登记。 */
+    CHECK(!degrade_supervisor_unexpect_node("ghost_own"),
+          "legacy unexpect cannot remove token-owned registration");
+    CHECK(!degrade_supervisor_release_expected_node("other_node", tok_a),
+          "token cannot release a different node");
+    CHECK(degrade_supervisor_release_expected_node("ghost_own", tok_a),
+          "first owner releases its share");
+    refresh_all_heartbeats(157100, NULL);
+    degrade_supervisor_tick(157100);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "registration survives while second owner holds it");
+    CHECK(degrade_supervisor_release_expected_node("ghost_own", tok_b),
+          "last owner release succeeds");
+    CHECK(!degrade_supervisor_release_expected_node("ghost_own", tok_b),
+          "double release is refused");
+    tick_healthy_dense(157100, 160500);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "healthy window recovers after last owner releases");
+
+    /* 旧式份额与 token 份额互操作：旧式撤销只清自己那份。 */
+    refresh_all_heartbeats(161000, NULL);
+    CHECK(degrade_supervisor_expect_node("ghost_mix", 161000),
+          "legacy expect registers");
+    uint64_t tok_c =
+        degrade_supervisor_claim_expected_node("ghost_mix", 161000);
+    CHECK(tok_c != 0, "token claim joins legacy registration");
+    CHECK(degrade_supervisor_unexpect_node("ghost_mix"),
+          "legacy unexpect releases only the legacy share");
+    refresh_all_heartbeats(166700, NULL);
+    degrade_supervisor_tick(166700);
+    refresh_all_heartbeats(166900, NULL);
+    degrade_supervisor_tick(166900);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "token share keeps absent node watched after legacy unexpect");
+    CHECK(degrade_supervisor_release_expected_node("ghost_mix", tok_c),
+          "token release after legacy unexpect succeeds");
+    tick_healthy_dense(166900, 170300);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "healthy window recovers after mixed shares released");
+}
+
 static void test_timebase_ratchet_capped_by_wall_clock(void) {
     const int64_t base =
         (int64_t)(clock_now_monotonic_wall_us() / 1000);
@@ -953,6 +1024,7 @@ int main(int argc, char** argv) {
     test_low_frequency_observation_density();
     test_observation_distribution_and_declaration_identity();
     test_expected_node_registry();
+    test_expected_grace_periodic_tick_and_ownership();
     test_timebase_ratchet_capped_by_wall_clock();  /* 参考进真实墙钟 */
     test_absurd_heartbeat_clamp_does_not_wedge();
 
