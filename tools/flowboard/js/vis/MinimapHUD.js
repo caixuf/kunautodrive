@@ -20,9 +20,37 @@ import {
 } from './math/MapProjection.js';
 import { selectCurrentMotionSegment, clipTrajectoryFromAnchor } from './math/Trajectory.js';
 
+const DEFAULT_RANGE = 120;  // 显示范围（ENU 米，半宽）
+
+/**
+ * 小地图纯模型层（可单测）：从 store 归约出可绘制集合与空态原因。
+ * 口径：无 ego 不许拿原点冒充中心画一圈路；坐标非有限的实体直接
+ * 剔除（旧实现把 NaN 喂给 arc 静默消失）；无路网无实体时给诚实
+ * 空态文案，不编造道路。行人点保留（旧实现跳过 pedestrian，
+ * 小地图上行人恰是需要看见的弱势参与者，改用小点区分）。
+ */
+export function buildMinimapModel(store, range = DEFAULT_RANGE) {
+  const ego = store && store.ego && Number.isFinite(store.ego.x) && Number.isFinite(store.ego.y)
+    ? store.ego : null;
+  const edges = store && store.roadNetwork && Array.isArray(store.roadNetwork.edges)
+    ? store.roadNetwork.edges : [];
+  const entities = [];
+  if (ego && store && Array.isArray(store.entities)) {
+    for (const e of store.entities) {
+      if (!e || !Number.isFinite(e.x) || !Number.isFinite(e.y)) continue;
+      if (Math.abs(e.x - ego.x) > range * 1.2 || Math.abs(e.y - ego.y) > range * 1.2) continue;
+      entities.push({ x: e.x, y: e.y, type: e.type || 'obstacle' });
+    }
+  }
+  const hasRoads = edges.length > 0;
+  let emptyReason = null;
+  if (!ego) emptyReason = '等待自车数据';
+  else if (!hasRoads && entities.length === 0) emptyReason = '暂无路网数据';
+  return { ego, hasRoads, entities, emptyReason, range };
+}
+
 const W = 220;   // canvas 物理像素宽（px）
 const H = 160;   // canvas 物理像素高（px）
-const DEFAULT_RANGE = 120;  // 显示范围（ENU 米，半宽）
 
 export function createMinimapHUD(container) {
   // ── DOM ──
@@ -38,7 +66,8 @@ export function createMinimapHUD(container) {
   btn.id = 'minimap-toggle';
   btn.title = '隐藏小地图（M 键切换）';
   btn.textContent = '×';
-  btn.addEventListener('click', () => toggle());
+  const _onToggleClick = () => toggle();
+  btn.addEventListener('click', _onToggleClick);
   pip.appendChild(btn);
 
   const canvas = document.createElement('canvas');
@@ -62,18 +91,30 @@ export function createMinimapHUD(container) {
 
   // ── 主绘制函数（每帧调用）──
   function draw(store) {
-    if (!_visible || !store) return;
-
-    const ego = store.ego;
+    if (!_visible) return;
+    const model = buildMinimapModel(store, _range);
+    const ego = model.ego;
     const cx = ego ? ego.x : 0;
     const cy = ego ? ego.y : 0;
     const h = (ego && ego.heading) || 0;
+    label.textContent = model.emptyReason ? '地图 · 无数据' : `地图 · ±${_range}m`;
 
     ctx.clearRect(0, 0, W, H);
 
     // 背景
     ctx.fillStyle = 'rgba(8, 12, 20, 0.82)';
     ctx.fillRect(0, 0, W, H);
+
+    if (model.emptyReason) {
+      ctx.fillStyle = '#8b949e';
+      ctx.font = '12px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(model.emptyReason, W / 2, H / 2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+      return;
+    }
 
     // 车头朝上（与主场景第三人称一致）：绕 ego 中心旋转 -h。
     // 旧实现固定北向上 → 车向东开时主场景车头朝上、小地图箭头朝右，
@@ -100,14 +141,13 @@ export function createMinimapHUD(container) {
       (x, y) => toCanvas(x, y, cx, cy, h), '#58a6ff', 1.5, [4, 3]);
 
     // ── NPC 实体（车头朝上坐标系：相对 ego 中心）──
-    const entities = store.entities || [];
-    for (const e of entities) {
-      if (!e || e.type === 'pedestrian') continue;
+    for (const e of model.entities) {
       const [px, py] = toCanvas(e.x, e.y, cx, cy, h);
       if (Math.abs(px) > W / 2 + 8 || Math.abs(py) > H / 2 + 8) continue;
-      ctx.fillStyle = e.type === 'vehicle' ? '#f7a825' : '#a0b4c8';
+      const isPed = e.type === 'pedestrian';
+      ctx.fillStyle = e.type === 'vehicle' ? '#f7a825' : isPed ? '#ff7b72' : '#a0b4c8';
       ctx.beginPath();
-      ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+      ctx.arc(px, py, isPed ? 2.2 : 3.5, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -148,8 +188,15 @@ export function createMinimapHUD(container) {
   function show() { _visible = true; pip.style.display = ''; }
   function hide() { _visible = false; pip.style.display = 'none'; }
   function toggle() { _visible ? hide() : show(); }
-  function setRange(r) { _range = r; }
+  function setRange(r) {
+    if (Number.isFinite(r)) _range = Math.max(30, Math.min(2000, r));
+    return _range;
+  }
   function isVisible() { return _visible; }
+  function dispose() {
+    btn.removeEventListener('click', _onToggleClick);
+    if (pip.parentNode) pip.parentNode.removeChild(pip);
+  }
 
-  return { draw, show, hide, toggle, setRange, isVisible };
+  return { draw, show, hide, toggle, setRange, isVisible, dispose };
 }

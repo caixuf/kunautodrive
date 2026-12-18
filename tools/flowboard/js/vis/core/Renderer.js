@@ -11,6 +11,29 @@
 /* 当前 Bloom pass 引用（createComposer 时赋值，setBloomTech 切换 real/tech 参数） */
 let _bloomPass = null;
 
+/**
+ * 画质档位规格（单一真相源，纯函数可单测）。
+ * main.js 的 _applyPerfTier 只消费这张表，不再散落手写各档参数，
+ * 状态读数（getPerfState）也从同一张表出，杜绝「标签一档、实际另一档」。
+ *   high   — 后处理全开（GTAO+Bloom+SMAA），阴影 4096，DPR≤1.5
+ *   medium — 后处理开但关 GTAO（最贵一趟），阴影 2048，DPR≤1.5
+ *   low    — 直渲旁路后处理，关阴影，DPR 1
+ *   ultra  — 同 low，再压渲染分辨率 0.5x 由 CSS 放大，最后兜底
+ */
+export const PERF_TIER_SPECS = Object.freeze({
+  high:   Object.freeze({ tier: 'high',   postProcess: true,  gtao: true,  shadow: true,  shadowSize: 4096, dprCap: 1.5, resScale: 1 }),
+  medium: Object.freeze({ tier: 'medium', postProcess: true,  gtao: false, shadow: true,  shadowSize: 2048, dprCap: 1.5, resScale: 1 }),
+  low:    Object.freeze({ tier: 'low',    postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 1 }),
+  ultra:  Object.freeze({ tier: 'ultra',  postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 0.5 }),
+});
+
+/** 档位规格 + 按设备 DPR 算出的实际像素比。非法档位回退 medium 并标注。 */
+export function tierSpec(tier, devicePixelRatio) {
+  const spec = PERF_TIER_SPECS[tier] || PERF_TIER_SPECS.medium;
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  return { ...spec, requestedTier: tier, pixelRatio: Math.min(dpr, spec.dprCap) };
+}
+
 export function createRenderer(canvas) {
   const renderer = new THREE.WebGLRenderer({
     canvas, antialias: true, powerPreference: 'high-performance'
@@ -157,17 +180,77 @@ let _resScale = 1;
 
 /** 设置渲染分辨率缩放（0.2~1）。ultra 档最后兜底：先降分辨率再让 CSS 放大，
  * 即使弱 GPU 也能把 2fps 提到可用的 15-30fps。 */
-export function setResolutionScale(renderer, scale) {
+export function setResolutionScale(renderer, composer, scale) {
+  /* 兼容旧签名 setResolutionScale(renderer, scale) */
+  if (typeof composer === 'number') { scale = composer; composer = null; }
   _resScale = Math.max(0.2, Math.min(1, scale));
   if (renderer && renderer.domElement) {
     const canvas = renderer.domElement;
     const container = canvas.parentElement;
     if (container) {
       const rect = container.getBoundingClientRect();
-      resize(renderer, null, null, rect.width || window.innerWidth, rect.height || window.innerHeight);
-      // 分辨率变化后需通知 camera 更新（resize 已处理 aspect）
+      /* composer 必须同步 resize：旧实现传 null，从 ultra 恢复时
+       * composer 仍停在半分辨率 RT 上，画面糊且读数对不上。 */
+      resize(renderer, composer, null, rect.width || window.innerWidth, rect.height || window.innerHeight);
     }
   }
+  return _resScale;
+}
+
+export function getResolutionScale() { return _resScale; }
+
+/** composer 各 pass 的实际开关状态（状态读数/验收用，不猜标签）。 */
+export function getComposerPassState(composer) {
+  if (!composer || !composer.passes) return null;
+  return composer.passes.map((p) => ({
+    name: (p.constructor && p.constructor.name) || 'pass',
+    enabled: p.enabled !== false,
+  }));
+}
+
+/**
+ * 阴影开关切换后强制材质重编译。
+ * three 的 shadowMap.enabled 参与 shader 程序选择，运行时翻转若不置
+ * material.needsUpdate，已编译材质仍按旧程序渲染 —— 表现为切到 low
+ * 阴影还在、切回 medium 阴影不回来（标签与实际不一致）。
+ */
+export function refreshMaterialsForShadowToggle(scene) {
+  if (!scene || typeof scene.traverse !== 'function') return 0;
+  let n = 0;
+  scene.traverse((o) => {
+    const mats = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+    for (const m of mats) { m.needsUpdate = true; n++; }
+  });
+  return n;
+}
+
+/** 释放 composer 的 render target 与各 pass 资源。 */
+export function disposeComposer(composer) {
+  if (!composer) return;
+  if (composer.passes) {
+    for (const p of composer.passes) {
+      if (p && typeof p.dispose === 'function') { try { p.dispose(); } catch (_e) { /* 单 pass 释放失败不挡其余 */ } }
+    }
+  }
+  if (typeof composer.dispose === 'function') { try { composer.dispose(); } catch (_e) { /* 同上 */ } }
+  if (_bloomPass && composer.passes && composer.passes.includes(_bloomPass)) _bloomPass = null;
+}
+
+/**
+ * WebGL 上下文丢失/恢复处置：preventDefault 是恢复的前提（不阻止默认
+ * 行为浏览器不会再发 restored），回调让上层停渲染、显式提示、恢复后
+ * 重应用档位与尺寸，杜绝静默黑屏。返回解绑函数。
+ */
+export function attachContextLossHandlers(canvas, { onLost = null, onRestored = null } = {}) {
+  if (!canvas || typeof canvas.addEventListener !== 'function') return () => {};
+  const lost = (ev) => { ev.preventDefault(); if (onLost) onLost(ev); };
+  const restored = (ev) => { if (onRestored) onRestored(ev); };
+  canvas.addEventListener('webglcontextlost', lost);
+  canvas.addEventListener('webglcontextrestored', restored);
+  return () => {
+    canvas.removeEventListener('webglcontextlost', lost);
+    canvas.removeEventListener('webglcontextrestored', restored);
+  };
 }
 
 /** 获取渲染器性能统计（Draw Call 数、三角形数等）*/

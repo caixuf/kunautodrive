@@ -1,73 +1,87 @@
 /**
  * StatsView.js — 性能监控面板（FPS / drawcall / triangle / 纹理缓存）
  *
- * 挂在 DOM 层（非 3D 场景），每帧读取 renderer.info 统计渲染指标。
- * 默认显示在右上角，可通过 CSS 调整位置。
+ * D3 清零（2026-12-19）：默认不常驻。旧实现 init 时无条件挂到 body
+ * 右上角，所有页面（含展厅/地图预览）都顶着一块绿色调试浮层。
+ * 现在的口径：
+ *   - 默认隐藏；仅当 URL 带 ?stats=1，或用户此前显式打开过
+ *     （localStorage 'kun.statsView'='1'，三页共用同一开关状态）才显示；
+ *   - 开关入口：观察页工具栏「性能」按钮 / 展厅与地图预览控制条同名
+ *     按钮 / 观察页 P 键；按钮 aria-pressed 与面板状态同步；
+ *   - 隐藏时 update() 直接返回，零 DOM 写入，不白耗帧预算；
+ *   - 小窗（≤1100px）CSS 仍强制收起，避免遮挡 HUD（既有口径保留）。
  *
- * 使用方式：
- *   const stats = createStatsView();
- *   document.body.appendChild(stats.dom);
- *   // 每帧渲染循环中
- *   stats.update(renderer);
- *
- * 显示内容：
- *   FPS      — 帧率（绿色 >=50，黄色 >=30，红色 <30）
- *   ms       — 帧耗时
- *   Draw     — drawcall 数量
- *   Tri      — 三角形数量
- *   Geo      — geometry 内存占用
- *   Tex      — texture 内存占用（含 CanvasTextureFactory 缓存）
- *   Cache    — CanvasTextureFactory 缓存条目数
+ * 显示内容：FPS / ms / 档位（含 PHM 自动调档标注）/ Draw / Tri /
+ * Geo / Tex / Cache。Geo/Tex 是 three info.memory 的**计数**不是字节，
+ * 如实显示个数（泄漏排查看的正是单调增长）。
  */
 
 import { getTextureCacheSize } from '../utils/CanvasTextureFactory.js';
 
-const UPDATE_INTERVAL = 500;  // 每 500ms 更新一次显示（避免每帧 DOM 操作）
+const UPDATE_INTERVAL = 500;
+export const STATS_STORAGE_KEY = 'kun.statsView';
 
-export function createStatsView() {
+/**
+ * StatsView 初始可见性纯判定（可单测）：
+ * URL ?stats=1/0 优先于持久化选择；两者都无 → 默认隐藏。
+ */
+export function resolveStatsVisibility({ search = '', stored = null } = {}) {
+  try {
+    const q = new URLSearchParams(search || '');
+    if (q.has('stats')) return q.get('stats') === '1' || q.get('stats') === 'true';
+  } catch (_e) { /* search 非法时落到持久化/默认 */ }
+  if (stored === '1') return true;
+  if (stored === '0') return false;
+  return false;
+}
+
+export function createStatsView({ visible = false } = {}) {
   const container = document.createElement('div');
   container.id = 'stats-view';
+  container.setAttribute('role', 'status');
+  container.setAttribute('aria-label', '渲染性能面板');
   container.style.cssText = `
     position: fixed;
     top: 8px;
     right: 8px;
     z-index: 9999;
-    background: rgba(0, 0, 0, 0.75);
-    color: #0f0;
+    background: rgba(13, 17, 23, 0.82);
+    color: #c9d1d9;
     font-family: 'JetBrains Mono', 'Consolas', monospace;
     font-size: 11px;
     line-height: 1.4;
     padding: 8px 10px;
-    border-radius: 4px;
-    border: 1px solid rgba(0, 255, 0, 0.3);
+    border-radius: 6px;
+    border: 1px solid rgba(110, 118, 129, 0.4);
     pointer-events: none;
     user-select: none;
-    min-width: 120px;
+    min-width: 132px;
+    backdrop-filter: blur(8px);
   `;
 
   const rows = {
-    fps:   _createRow(container, 'FPS', '#0f0'),
-    ms:    _createRow(container, 'ms', '#0f0'),
-    draw:  _createRow(container, 'Draw', '#8af'),
-    tri:   _createRow(container, 'Tri', '#8af'),
-    geo:   _createRow(container, 'Geo', '#fa0'),
-    tex:   _createRow(container, 'Tex', '#fa0'),
-    cache: _createRow(container, 'Cache', '#f0f'),
+    fps:   _createRow(container, 'FPS'),
+    ms:    _createRow(container, 'ms'),
+    tier:  _createRow(container, '档位'),
+    draw:  _createRow(container, 'Draw'),
+    tri:   _createRow(container, 'Tri'),
+    geo:   _createRow(container, 'Geo'),
+    tex:   _createRow(container, 'Tex'),
+    cache: _createRow(container, 'Cache'),
   };
 
+  let _visible = false;
   let lastTime = performance.now();
   let frameCount = 0;
-  let fps = 0;
   let lastUpdate = 0;
 
-  function _createRow(parent, label, color) {
+  function _createRow(parent, label) {
     const row = document.createElement('div');
-    row.style.cssText = 'display:flex;justify-content:space-between;';
+    row.style.cssText = 'display:flex;justify-content:space-between;gap:12px;';
     const labelEl = document.createElement('span');
     labelEl.textContent = label;
-    labelEl.style.color = '#888';
+    labelEl.style.color = '#8b949e';
     const valueEl = document.createElement('span');
-    valueEl.style.color = color;
     valueEl.textContent = '-';
     row.appendChild(labelEl);
     row.appendChild(valueEl);
@@ -76,56 +90,67 @@ export function createStatsView() {
   }
 
   function _formatNumber(n) {
+    if (!Number.isFinite(n)) return '-';
     if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
     if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
-    return String(n);
+    return String(Math.round(n));
   }
 
+  function setVisible(on) {
+    _visible = !!on;
+    container.style.display = _visible ? '' : 'none';
+    container.setAttribute('aria-hidden', _visible ? 'false' : 'true');
+    /* 重新打开时重置采样窗，避免把隐藏期间的帧数算成假 FPS */
+    frameCount = 0;
+    lastTime = performance.now();
+    lastUpdate = 0;
+    return _visible;
+  }
+
+  function isVisible() { return _visible; }
+  function toggle() { return setVisible(!_visible); }
+
   /**
-   * 每帧调用（在 renderer.render 之后）
+   * 每帧调用（渲染之后）。隐藏时零开销返回。
    * @param {THREE.WebGLRenderer} renderer
+   * @param {object} [perfState] getPerfState() 读数（档位行）
    */
-  function update(renderer) {
+  function update(renderer, perfState) {
+    if (!_visible) return;
     frameCount++;
     const now = performance.now();
-
-    // 每 500ms 更新一次 DOM
     if (now - lastUpdate < UPDATE_INTERVAL) return;
 
-    fps = Math.round(frameCount * 1000 / (now - lastTime));
-    const ms = ((now - lastTime) / frameCount).toFixed(1);
+    const elapsed = now - lastTime;
+    const fps = elapsed > 0 ? Math.round(frameCount * 1000 / elapsed) : 0;
+    const ms = frameCount > 0 ? (elapsed / frameCount).toFixed(1) : '-';
     frameCount = 0;
     lastTime = now;
     lastUpdate = now;
 
-    // FPS 颜色：绿 >=50，黄 >=30，红 <30
-    const fpsColor = fps >= 50 ? '#0f0' : fps >= 30 ? '#ff0' : '#f00';
-    rows.fps.style.color = fpsColor;
-    rows.fps.textContent = fps;
-    rows.ms.textContent = ms;
+    rows.fps.style.color = fps >= 50 ? '#3fb950' : fps >= 30 ? '#d29922' : '#f85149';
+    rows.fps.textContent = String(fps);
+    rows.ms.textContent = String(ms);
+    if (perfState && perfState.tier) {
+      rows.tier.textContent = perfState.tier === perfState.ceiling
+        ? perfState.tier
+        : `${perfState.tier}（上限 ${perfState.ceiling}）`;
+    }
 
     if (renderer && renderer.info) {
       const info = renderer.info;
       rows.draw.textContent = _formatNumber(info.render.calls);
       rows.tri.textContent = _formatNumber(info.render.triangles);
-      /* 🔴 Geo / Tex 显示的是**个数**，不是字节。
-       * three 的 `info.memory.geometries` / `.textures` 是计数器（几何体数、纹理数），
-       * 旧实现写 `_formatBytes(n * 1000)` 把它们乘 1000 再按 KB/MB 格式化 ——
-       * 于是「215 个几何体」被显示成「Geo 215.0KB」，一个凭空捏造的内存读数。
-       * 这里改为如实显示计数：泄漏排查（纹理缓存/几何体只增不减）看的正是这两个
-       * 数字的单调增长，伪装成字节反而把判据盖掉了。 */
       rows.geo.textContent = _formatNumber(info.memory.geometries);
       rows.tex.textContent = _formatNumber(info.memory.textures);
     }
-
-    rows.cache.textContent = getTextureCacheSize();
+    rows.cache.textContent = String(getTextureCacheSize());
   }
 
   function dispose() {
-    if (container.parentNode) {
-      container.parentNode.removeChild(container);
-    }
+    if (container.parentNode) container.parentNode.removeChild(container);
   }
 
-  return { dom: container, update, dispose };
+  setVisible(visible);
+  return { dom: container, update, dispose, setVisible, isVisible, toggle };
 }

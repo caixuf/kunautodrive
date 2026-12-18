@@ -401,9 +401,41 @@ export function trafficLightInfo(scene) {
 }
 
 /**
- * 顶层归约：metrics → HUD 视图模型。缺字段一律降级为 null / '—'，不抛错。
+ * 新鲜度降级（纯函数）：非 live 时绿色语义（tone ok）一律降级并加
+ * 限定前缀，与 HmiModel 同口径（stale/disconnected→最后已知·+warn，
+ * unknown→最后已知·+idle，demo→演示·+info）。warn/bad 本就是告警
+ * 语义，不因陈旧而洗白或加重。app.js 现走 body[data-freshness] CSS
+ * + _dhFreshLabel 外层降级、不传 freshness，行为不变；新消费者传
+ * freshness 即在模型层拿到一致结果，stale 不报绿活。
  */
-export function computeDrivingStatus(metrics) {
+export function applyFreshnessToStatus(status, freshness) {
+  const fresh = freshness || 'live';
+  if (!status || fresh === 'live') return { ...status, freshness: fresh };
+  const prefix = fresh === 'demo' ? '演示·' : '最后已知·';
+  const tone = fresh === 'unknown' ? TONE.IDLE : fresh === 'demo' ? TONE.INFO : TONE.WARN;
+  const degrade = (item) => (item && item.tone === TONE.OK
+    ? { ...item, label: prefix + item.label, tone } : item);
+  return {
+    ...status,
+    freshness: fresh,
+    behavior: degrade(status.behavior),
+    control: degrade(status.control),
+    risk: degrade(status.risk),
+    odd: status.odd ? { ...degrade(status.odd),
+      items: (status.odd.items || []).map(degrade) } : status.odd,
+    tor: degrade(status.tor),
+    trafficLight: status.trafficLight && status.trafficLight.tone === TONE.OK
+      ? { ...status.trafficLight, label: prefix + status.trafficLight.label, tone }
+      : status.trafficLight,
+  };
+}
+
+/**
+ * 顶层归约：metrics → HUD 视图模型。缺字段一律降级为 null / '—'，不抛错。
+ * @param {object} [metrics]
+ * @param {string} [freshness] live/stale/disconnected/unknown/demo（可选）
+ */
+export function computeDrivingStatus(metrics, freshness) {
   const m = metrics || {};
   const scene = m.scene || {};
   const ego = scene.ego || null;
@@ -434,9 +466,10 @@ export function computeDrivingStatus(metrics) {
   const rollStr = (rollDeg >= 0 ? '+' : '') + rollDeg.toFixed(1) + '°';
   const attitudeText = `P ${pitchStr} · R ${rollStr}`;
 
-  const muScale = num(ego && ego.mu_scale, num(scene && scene.mu_scale, 1.0));
-  const muText = `μ=${muScale.toFixed(2)}`;
-  const isSlippery = muScale < 0.7;
+  /* μ 无数据不许编造 1.00（旧默认把「不知道」显示成「路面良好」） */
+  const muScale = num(ego && ego.mu_scale, num(scene && scene.mu_scale, null));
+  const muText = muScale === null ? 'μ=—' : `μ=${muScale.toFixed(2)}`;
+  const isSlippery = muScale !== null && muScale < 0.7;
 
   const activeScenario = (pd && pd.active_scenario) || 'LANE_FOLLOW';
   const activeStage = (pd && pd.active_stage) || 'CRUISE';
@@ -446,7 +479,7 @@ export function computeDrivingStatus(metrics) {
   const bevText = bevCount !== null ? `BEV: ${bevCount}` : '';
   const p2p = deriveP2PStatus(m);
 
-  return {
+  const status = {
     hasData: !!(ego || m.control_debug || m.behavior || m.tor || m.odd || m.l3_events || m.planning_debug),
     speed,
     speedKmh: speed === null ? null : speed * 3.6,
@@ -471,7 +504,8 @@ export function computeDrivingStatus(metrics) {
     driverMode,
     lane: laneCount > 0 && committed >= 0 ? { index: committed, count: laneCount } : null,
     lead,
-    risk: ttcRisk(lead),
+    /* 无 ego 时「前方畅通」是编造：没有自车就没有前方概念，降 idle 未知 */
+    risk: ego ? ttcRisk(lead) : { level: 'unknown', label: '前方未知', tone: TONE.IDLE },
     perceptionSource: perceived ? '感知' : '真值',
     trafficLight: trafficLightInfo(scene),
     odd: oddInfo(scene, m.odd),
@@ -479,4 +513,6 @@ export function computeDrivingStatus(metrics) {
     l3Events: l3EventsInfo(m.l3_events),
     p2p,
   };
+  return freshness ? applyFreshnessToStatus(status, freshness)
+                   : { ...status, freshness: 'live' };
 }
