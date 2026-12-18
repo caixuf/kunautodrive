@@ -91,7 +91,10 @@
  * 后对账关闭并计数，持续发帧不能无限期保留；未关联
  * 入站（手动/未知来源）不被 departed 回收。入站身份
  * 只绑源 IP（临时源端口无法对账），同 IP 另一存活
- * 节点在场时不关闭，无认证下不可区分。建连成功保留
+ * 节点在场时不关闭，无认证下不可区分；节点 left 时
+ * 补标记会把同 IP 的手动入站一并关联回收——手动 pin
+ * 只覆盖出站连接，入站无 pin 语义（R8 明说）。
+ * 建连成功保留
  * 退避记忆：连接存活满 10s 健康窗才清 failures，短命
  * 断开（连上即断）按失败记账指数退避，不形成约 1Hz
  * 重连风暴；退避记忆跨 departed 保留（R6），快速
@@ -102,14 +105,32 @@
  * 健康但长期空闲的连接被手动 connect 回收重建。自动
  * 对账不 churn 空闲连接，静默死亡由 keepalive 判死
  * （约 60s）后对账重连，此窗口为最终口径。
- * 认证能力边界（R7 第一刀）：PSK 双向挑战-应答只证明
- * 对端在建连时刻持有同一预共享密钥——防未认证注入与
- * 假服务器收数据，nonce 防重放；它不加密、不做逐帧
- * 完整性，握手后链路窃听/劫持不在保护内，discovery
- * 信标仍未认证（伪造 HELLO 仍可触发连接尝试，但拿不到
- * 数据面），同 PSK 的节点之间不区分身份。TLS/逐帧 AEAD、
- * discovery 签名登记后续。混部口径：双方必须同配同一
- * PSK；只配一侧时连接被拒绝/关闭，不降级明文。
+ * 认证能力边界（R7 第一刀 + R8 收窄）：PSK 双向挑战-
+ * 应答只证明对端在建连时刻持有同一预共享密钥——防不
+ * 知钥者在线冒充与未认证注入，nonce 防握手重放。它不
+ * 加密、不做逐帧完整性，握手后链路窃听/劫持不在保护
+ * 内；挑战-应答无信道绑定，中继不在保护内：discovery
+ * 未认证时伪造 HELLO 可诱导本端连向攻击者，攻击者把
+ * 三段握手原样中继给真服务器即可拿到数据面（注入帧
+ * 被投递、下行明文可读）——「伪造 HELLO 拿不到数据
+ * 面」不成立，闭环须靠 discovery 签名/TLS（登记后续，
+ * R8 评估见报告）。客户端先发证明，假服务器可收割
+ * (nonce,HMAC) 离线爆破弱 PSK，故 PSK 必须是高熵随机
+ * 串：长度门只防误配截断/占位（纯空白另行拒绝），
+ * 不保证熵。同 PSK 的节点之间不区分身份。混部口径：
+ * 双方必须同配同一 PSK；只配一侧时连接被拒绝/关闭，
+ * 不降级明文。env 在场（含空串——compose/systemd 变量
+ * 未注入的典型形态）即按已配置校验，非法时 create
+ * 直接失败，绝不静默退回明文（R8）。
+ * 未认证入站子上限（R8）：配了 PSK 时握手未完成的入
+ * 站至多占 NET_MAX_UNAUTH_CONNECTIONS 个连接槽；子上
+ * 限满时淘汰最旧未认证 peer 给新连接让位（合法对端
+ * 握手前同样未认证，直接拒绝新连接救不了它），静止
+ * 洪水淘汰自己、合法握手毫秒级完成，持续高速洪水下
+ * 仍可能淘汰合法握手、靠退避重试胜出——确定性饿死
+ * 降为竞态，不宣称根除。淘汰计 connections_rejected。
+ * connection_count 只数已认
+ * 证（可投递/可出站）连接，未认证 peer 不冒充已连接。
  * 未配 PSK 时信任模型不变：白名单只限制「能注入哪些
  * topic」，不证明对端身份；同局域网攻击者仍可连上监听
  * 端口注入白名单内 topic、洪水占满连接上限。bind 默认
@@ -138,11 +159,17 @@ extern "C" {
  * 半帧超时取其 1/6（默认 60s/10s）。 */
 #define NET_PEER_IDLE_TIMEOUT_MS    60000
 #define NET_CONNECT_TIMEOUT_MS      2000
-/* PSK 认证（R7）：长度下限防弱口令误配，上限防环境变量
- * 误塞大文件；握手超时与 connect 同口径 2s。 */
+/* PSK 认证（R7/R8）：长度下限防误配截断/占位（纯空白
+ * 另行拒绝；不保证熵，PSK 须为高熵随机串），上限防环
+ * 境变量误塞大文件。握手预算独立于 TCP connect 超时：
+ * 自动建连 TCP 只给 500ms，握手仍给足 NET_AUTH_TIMEOUT_MS，
+ * 慢链路不被误判认证失败；握手超时计 auth_timeouts，
+ * 与证明验不过的 auth_rejected 分账。未认证入站子上限
+ * 为总上限一半，满时淘汰最旧未认证 peer 让位。 */
 #define NET_AUTH_PSK_MIN_LEN        16
 #define NET_AUTH_PSK_MAX_LEN        128
 #define NET_AUTH_TIMEOUT_MS         2000
+#define NET_MAX_UNAUTH_CONNECTIONS  16
 /* 单 peer 单周期 drain 预算：合法帧洪水不得无界持 peers_mutex。 */
 #define NET_DRAIN_MAX_FRAMES_PER_CYCLE 64
 #define NET_DRAIN_MAX_BYTES_PER_CYCLE  (512u * 1024u)
@@ -196,11 +223,15 @@ void net_transport_stop(NetworkTransport* t);
  * 运行期调用返回 -1，不静默降级/换钥。psk 长度须在
  * [NET_AUTH_PSK_MIN_LEN, NET_AUTH_PSK_MAX_LEN]，NULL/空/
  * 超界返回 -1 且不清除已有配置（无清除 API，防误降级）。
- * 亦可经环境变量 FLOW_NET_AUTH_PSK 在 create 时配置，
- * env 值非法时 create 直接失败（fail-closed）。
- * 双方须同配同一 PSK；只配一侧连接被拒，不降级明文。
- * 边界：只证明持钥，不加密、不逐帧完整性、不区分同钥
- * 节点身份，discovery 仍未认证（见文件头能力边界）。
+ * 亦可经环境变量 FLOW_NET_AUTH_PSK 在 create 时配置：
+ * env 在场（含空串）即按已配置校验，空/纯空白/超界时
+ * create 直接失败（fail-closed），不静默退回明文。
+ * psk 须为高熵随机串（长度门不保证熵，弱口令可被假
+ * 服务器收割证明后离线爆破）。双方须同配同一 PSK；
+ * 只配一侧连接被拒，不降级明文。
+ * 边界：只证明持钥，不加密、不逐帧完整性、无信道绑定
+ * （中继不在保护内）、不区分同钥节点身份，discovery
+ * 仍未认证（见文件头能力边界）。
  */
 int net_transport_set_auth_psk(NetworkTransport* t, const char* psk);
 
@@ -286,7 +317,10 @@ int net_transport_disconnect(NetworkTransport* t, const char* host, uint16_t por
 /* 状态                                                        */
 /* ══════════════════════════════════════════════════════════ */
 
-/** 获取当前连接数 */
+/** 当前已认证连接数（可投递/可出站的数据面连接）。
+ * 配了 PSK 时握手未完成的入站 peer 不计入（R8），
+ * 健康/监控面不会把未认证连接报成已连接；未配 PSK
+ * 时口径同旧（活跃 peer 数）。 */
 int net_transport_connection_count(NetworkTransport* t);
 
 /** 获取传输统计 */
@@ -295,7 +329,7 @@ typedef struct {
     uint64_t bytes_received;
     uint64_t msgs_sent;
     uint64_t msgs_received;
-    uint64_t connects;
+    uint64_t connects;              /**< 已接受入站（含未认证）+ 已建立出站累计 */
     uint64_t disconnects;
     uint64_t send_errors;
     uint64_t msgs_rejected_topic;   /**< 入站 topic 不在白名单/敏感未授权 */
@@ -308,7 +342,8 @@ typedef struct {
     uint64_t connects_dropped_not_running; /**< 非运行态自动建连被丢弃（R4） */
     uint64_t connects_departed_closed; /**< 离开拓扑的自动出站/关联入站 peer 被对账回收（R5/R6） */
     uint64_t connects_flap_backoffs;   /**< 短命断开/短命 departed 按失败记账退避次数（R5/R7） */
-    uint64_t auth_rejected;            /**< PSK 握手失败/超时被拒连接数（R7） */
+    uint64_t auth_rejected;            /**< PSK 证明验不过/随机源失败被拒连接数（R7/R8，不含超时） */
+    uint64_t auth_timeouts;            /**< PSK 握手超 NET_AUTH_TIMEOUT_MS 被关/失败数（R8，与 auth_rejected 分账） */
 } NetTransportStats;
 
 void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats);

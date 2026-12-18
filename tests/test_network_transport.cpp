@@ -1940,7 +1940,18 @@ int main(void) {
         std::atomic<int> auth_received{0};
         MessageBus* bus_v = message_bus_create("net_test_v");
         MessageBus* bus_w = message_bus_create("net_test_w");
-        /* env 非法值 fail-closed：create 失败不退回明文 */
+        /* env 非法值 fail-closed：create 失败不退回明文。
+         * R8：空串（变量未注入的典型形态）与纯空白占位
+         * 同样拒绝——旧口径空串当未设置，明文帧直接投递
+         * 且无日志。拒绝后合法 env 仍可 create（下方 v）。 */
+        setenv("FLOW_NET_AUTH_PSK", "", 1);
+        CHECK(net_transport_create("127.0.0.1", 17870, bus_v,
+                                   nullptr) == nullptr,
+              "empty env psk silently downgraded to plaintext");
+        setenv("FLOW_NET_AUTH_PSK", "                ", 1);
+        CHECK(net_transport_create("127.0.0.1", 17870, bus_v,
+                                   nullptr) == nullptr,
+              "blank env psk accepted");
         setenv("FLOW_NET_AUTH_PSK", "short", 1);
         CHECK(net_transport_create("127.0.0.1", 17870, bus_v,
                                    nullptr) == nullptr,
@@ -1958,6 +1969,9 @@ int main(void) {
               "short psk accepted");
         CHECK(net_transport_set_auth_psk(w, nullptr) != 0,
               "null psk accepted");
+        CHECK(net_transport_set_auth_psk(
+                  w, "                ") != 0,
+              "blank psk accepted via API");
         CHECK(net_transport_set_auth_psk(w, kPsk) == 0,
               "set psk w failed");
         CHECK(net_transport_bridge_topic(v, "net/auth") == 0,
@@ -2000,6 +2014,83 @@ int main(void) {
                          1, 2000),
               "auth reject not counted");
 
+        /* R8 未认证洪水子上限 + 淘汰最旧：20 条未认证
+         * 连接至多同时占 NET_MAX_UNAUTH_CONNECTIONS 槽，
+         * 后来者淘汰最旧者（每条都拿到挑战、淘汰计数）；
+         * 洪水期间合法同钥客户端仍连得上（旧口径 32 槽
+         * 全占满时合法 connect 立即失败）；未认证 peer
+         * 不计入 connection_count。 */
+        {
+            NetTransportStats w_before{};
+            net_transport_get_stats(w, &w_before);
+            int flood_fds[20];
+            int challenges = 0;
+            for (int i = 0; i < 20; i++) {
+                flood_fds[i] = raw_connect(17871);
+                CHECK(flood_fds[i] >= 0, "flood connect failed");
+                char buf[36];
+                ssize_t n = recv(flood_fds[i], buf, sizeof(buf), 0);
+                if (n == 36 && std::memcmp(buf, "KNA1", 4) == 0)
+                    challenges++;
+            }
+            CHECK(challenges == 20,
+                  "unauth eviction did not admit newcomers");
+            CHECK(net_transport_connection_count(w) == 1,
+                  "unauth peers counted as connected");
+            MessageBus* bus_z = message_bus_create("net_test_z");
+            NetworkTransport* z = net_transport_create(
+                "127.0.0.1", 17874, bus_z, nullptr);
+            CHECK(z != nullptr, "create z");
+            CHECK(net_transport_set_auth_psk(z, kPsk) == 0,
+                  "set psk z failed");
+            CHECK(net_transport_start(z) == 0, "start z");
+            CHECK(net_transport_connect(z, "127.0.0.1", 17871) == 0,
+                  "legit client starved by unauth flood");
+            CHECK(net_transport_connection_count(w) == 2,
+                  "legit inbound not counted after auth");
+            NetTransportStats w_after{};
+            net_transport_get_stats(w, &w_after);
+            CHECK(w_after.connections_rejected >=
+                      w_before.connections_rejected + 5,
+                  "unauth evictions not counted as rejected");
+            for (int fd : flood_fds) close(fd);
+            net_transport_stop(z);
+            net_transport_destroy(z);
+            message_bus_destroy(bus_z);
+        }
+
+        /* R8 入站握手超时分账：读挑战后不回话，deadline
+         * 到期被关，计 auth_timeouts 不计 auth_rejected。 */
+        {
+            NetTransportStats w_before{};
+            net_transport_get_stats(w, &w_before);
+            int slow = raw_connect(17871);
+            CHECK(slow >= 0, "slow auth connect failed");
+            char buf[36];
+            CHECK(recv(slow, buf, sizeof(buf), 0) == 36,
+                  "slow auth challenge not received");
+            struct timeval tv{5, 0};
+            setsockopt(slow, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                       sizeof(tv));
+            auto t0 = std::chrono::steady_clock::now();
+            char c;
+            ssize_t n = recv(slow, &c, 1, 0);
+            auto elapsed = std::chrono::duration_cast<
+                std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            CHECK(n <= 0, "unauth conn not closed at deadline");
+            CHECK(elapsed >= 1500,
+                  "unauth conn closed before auth deadline");
+            close(slow);
+            CHECK(wait_stats(w, &NetTransportStats::auth_timeouts,
+                             w_before.auth_timeouts + 1, 2000),
+                  "inbound auth timeout not counted separately");
+            NetTransportStats w_after{};
+            net_transport_get_stats(w, &w_after);
+            CHECK(w_after.auth_rejected == w_before.auth_rejected,
+                  "auth timeout misaccounted as rejected");
+        }
+
         /* 错钥客户端：connect 据实失败 */
         MessageBus* bus_x = message_bus_create("net_test_x");
         NetworkTransport* x =
@@ -2036,6 +2127,188 @@ int main(void) {
         message_bus_destroy(bus_w);
         message_bus_destroy(bus_x);
         message_bus_destroy(bus_y);
+    }
+
+    /* ── R8: 握手预算独立于 connect 超时 + 超时分账 ─────── */
+    {
+        const char* kPsk = "r7-test-psk-0123456789abcdef";
+        /* 出站握手超时：假服务器 accept 后不发挑战，
+         * connect 在 NET_AUTH_TIMEOUT_MS 后据实失败，
+         * 计 auth_timeouts 不计 auth_rejected。 */
+        int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(listen_fd >= 0, "r8 listen socket failed");
+        int reuse = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                   sizeof(reuse));
+        struct sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_port = htons(17882);
+        inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr);
+        CHECK(bind(listen_fd, (struct sockaddr*)&saddr,
+                   sizeof(saddr)) == 0 &&
+              listen(listen_fd, 4) == 0, "r8 listen failed");
+        std::atomic<bool> srv_stop{false};
+        std::thread srv([&]() {
+            struct pollfd pfd = { listen_fd, POLLIN, 0 };
+            if (poll(&pfd, 1, 5000) <= 0) return;
+            int c = accept(listen_fd, nullptr, nullptr);
+            if (c < 0) return;
+            while (!srv_stop.load()) usleep(10000);
+            close(c);
+        });
+        MessageBus* bus_r8 = message_bus_create("net_test_r8");
+        NetworkTransport* r8 = net_transport_create(
+            "127.0.0.1", 17883, bus_r8, nullptr);
+        CHECK(r8 != nullptr, "create r8");
+        CHECK(net_transport_set_auth_psk(r8, kPsk) == 0,
+              "set psk r8 failed");
+        CHECK(net_transport_start(r8) == 0, "start r8");
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(net_transport_connect(r8, "127.0.0.1", 17882) != 0,
+              "silent-server auth connect false success");
+        auto elapsed = std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(elapsed >= 1800 && elapsed < 4000,
+              "outbound auth timeout off budget");
+        NetTransportStats r8st{};
+        net_transport_get_stats(r8, &r8st);
+        CHECK(r8st.auth_timeouts == 1 && r8st.auth_rejected == 0,
+              "outbound auth timeout misaccounted");
+        srv_stop.store(true);
+        srv.join();
+        close(listen_fd);
+        net_transport_stop(r8);
+        net_transport_destroy(r8);
+        message_bus_destroy(bus_r8);
+    }
+    {
+        /* 自动建连慢握手：服务器延迟 800ms 才发挑战
+         * （> 自动 TCP 预算 500ms、< 握手预算 2s），
+         * 自动建连仍须成功——旧口径 TCP+握手共用 500ms
+         * 必失败并误记 auth_rejected 进退避。 */
+        const char* kPsk = "r7-test-psk-0123456789abcdef";
+        std::string local_ip;
+        struct ifaddrs* ifs = nullptr;
+        if (getifaddrs(&ifs) == 0) {
+            for (auto* ifa = ifs; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr ||
+                    ifa->ifa_addr->sa_family != AF_INET ||
+                    (ifa->ifa_flags & IFF_LOOPBACK))
+                    continue;
+                char buf[INET_ADDRSTRLEN] = {};
+                auto* sin = (struct sockaddr_in*)ifa->ifa_addr;
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf,
+                              sizeof(buf))) {
+                    local_ip = buf;
+                    break;
+                }
+            }
+            freeifaddrs(ifs);
+        }
+        if (!local_ip.empty()) {
+            int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(listen_fd >= 0, "r8 auto listen socket failed");
+            int reuse = 1;
+            setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
+                       &reuse, sizeof(reuse));
+            struct sockaddr_in saddr{};
+            saddr.sin_family = AF_INET;
+            saddr.sin_port = htons(17880);
+            saddr.sin_addr.s_addr = INADDR_ANY;
+            CHECK(bind(listen_fd, (struct sockaddr*)&saddr,
+                       sizeof(saddr)) == 0 &&
+                  listen(listen_fd, 4) == 0,
+                  "r8 auto listen failed");
+            std::atomic<bool> srv_ok{false};
+            std::thread srv([&]() {
+                struct pollfd pfd = { listen_fd, POLLIN, 0 };
+                if (poll(&pfd, 1, 8000) <= 0) return;
+                int c = accept(listen_fd, nullptr, nullptr);
+                if (c < 0) return;
+                struct timeval tv{5, 0};
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                           sizeof(tv));
+                usleep(800000);  /* 慢挑战：超自动 TCP 预算 */
+                uint8_t server_nonce[32];
+                std::memset(server_nonce, 0x42,
+                            sizeof(server_nonce));
+                std::string challenge("KNA1", 4);
+                challenge.append((const char*)server_nonce, 32);
+                if (!send_all(c, challenge)) { close(c); return; }
+                uint8_t resp[68];
+                size_t got = 0;
+                while (got < sizeof(resp)) {
+                    ssize_t n = recv(c, resp + got,
+                                     sizeof(resp) - got, 0);
+                    if (n <= 0) { close(c); return; }
+                    got += (size_t)n;
+                }
+                if (std::memcmp(resp, "KNA2", 4) != 0) {
+                    close(c);
+                    return;
+                }
+                std::string msg("kun-net-auth-v1/server");
+                msg.append((const char*)resp + 4, 32);
+                msg.append((const char*)server_nonce, 32);
+                uint8_t proof[32];
+                kun_net_auth::hmac_sha256(
+                    (const uint8_t*)kPsk, std::strlen(kPsk),
+                    (const uint8_t*)msg.data(), msg.size(),
+                    proof);
+                std::string proof_msg("KNA3", 4);
+                proof_msg.append((const char*)proof, 32);
+                if (!send_all(c, proof_msg)) { close(c); return; }
+                srv_ok.store(true);
+                char sink[256];
+                while (recv(c, sink, sizeof(sink), 0) > 0) {}
+                close(c);
+            });
+            MessageBus* bus_a = message_bus_create("net_test_r8a");
+            DiscoveryManager* dm_a =
+                discovery_create("aaa_r8auto", CAP_SUBSCRIBER);
+            NetworkTransport* a = net_transport_create(
+                "127.0.0.1", 17881, bus_a, dm_a);
+            CHECK(a != nullptr, "create r8 auto");
+            CHECK(net_transport_set_auth_psk(a, kPsk) == 0,
+                  "set psk r8 auto failed");
+            CHECK(net_transport_start(a) == 0, "start r8 auto");
+            BeaconOpts peer; peer.name = "zzz_r8peer";
+            peer.pid = 4308; peer.port = 17880;
+            auto ppkt = build_beacon(peer);
+            struct sockaddr_in from_peer{};
+            from_peer.sin_family = AF_INET;
+            from_peer.sin_port = htons(5505);
+            inet_pton(AF_INET, local_ip.c_str(),
+                      &from_peer.sin_addr);
+            discovery_handle_packet(dm_a, ppkt.data(),
+                                    ppkt.size(), &from_peer);
+            bool connected = false;
+            for (int i = 0; i < 600; i++) {
+                if (net_transport_connection_count(a) == 1) {
+                    connected = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(connected,
+                  "auto-connect slow handshake failed (budget)");
+            CHECK(srv_ok.load(), "r8 auto server handshake bad");
+            NetTransportStats ast{};
+            net_transport_get_stats(a, &ast);
+            CHECK(ast.auth_rejected == 0 &&
+                      ast.auth_timeouts == 0,
+                  "slow-but-valid handshake misaccounted");
+            net_transport_stop(a);
+            net_transport_destroy(a);
+            srv.join();
+            close(listen_fd);
+            discovery_destroy(dm_a);
+            message_bus_destroy(bus_a);
+        } else {
+            std::printf("[test] no non-loopback IPv4, "
+                        "r8 auto slow-handshake segment skipped\n");
+        }
     }
 
     std::printf("network transport boundary tests: PASS\n");

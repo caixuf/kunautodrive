@@ -340,6 +340,24 @@ static bool auth_random(uint8_t* out, size_t len) {
     return true;
 }
 
+/* PSK 合法性单源（R8）：env 与 API 共用。长度在
+ * [MIN,MAX] 且非纯空白——空串（env 在场但未注入）与
+ * 16 个空格这类占位值一律拒绝，不静默退回明文。
+ * 长度门不保证熵：弱口令可被假服务器收割证明后离线
+ * 爆破，部署须用高熵随机串（头文件能力边界）。 */
+static bool auth_psk_valid(const char* psk) {
+    if (!psk) return false;
+    size_t len = strlen(psk);
+    if (len < NET_AUTH_PSK_MIN_LEN || len > NET_AUTH_PSK_MAX_LEN)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = psk[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            return true;
+    }
+    return false;  /* 纯空白占位 */
+}
+
 static void auth_proof(const std::string& psk, const char* domain,
                        const uint8_t peer_nonce[kAuthNonceLen],
                        const uint8_t own_nonce[kAuthNonceLen],
@@ -511,6 +529,7 @@ struct NetworkTransport {
         std::atomic<uint64_t> connects_departed_closed{0};
         std::atomic<uint64_t> connects_flap_backoffs{0};
         std::atomic<uint64_t> auth_rejected{0};
+        std::atomic<uint64_t> auth_timeouts{0};
     };
     AtomicStats             stats;
 
@@ -776,7 +795,9 @@ static void recv_thread_fn(NetworkTransport* t) {
                     now_ms > peer->auth_deadline_ms) {
                     printf("[net_transport] auth timeout peer %s:%u\n",
                            peer->host.c_str(), peer->port);
-                    t->stats.auth_rejected++;
+                    /* R8 分账：超时计 auth_timeouts，不与
+                     * 证明验不过的 auth_rejected 混记。 */
+                    t->stats.auth_timeouts++;
                     t->stats.peers_timed_out++;
                     close_peer(t, peer);
                     continue;
@@ -908,6 +929,35 @@ static void accept_thread_fn(NetworkTransport* t) {
                 close(client_fd);
                 continue;
             }
+            /* R8 未认证子上限 + 淘汰最旧：配了 PSK 时握
+             * 手未完成的入站至多占一半槽位；子上限满时不
+             * 直接拒绝新连接（合法对端握手前同样未认证，
+             * 直接拒绝等于洪水占满后合法者照样进不来），
+             * 而是淘汰最旧的未认证 peer 给新连接让位——
+             * 静止洪水淘汰自己、合法握手毫秒级完成；持续
+             * 高速洪水下合法握手仍可能被淘汰，靠自动建连
+             * 退避重试最终胜出，确定性饿死降为竞态。淘汰
+             * 计 connections_rejected。 */
+            std::string accept_psk = auth_psk_snapshot(t);
+            if (!accept_psk.empty()) {
+                int unauth = 0;
+                PeerConn* oldest = nullptr;
+                for (auto* peer : t->peers) {
+                    if (!peer->active || peer->outbound ||
+                        peer->authenticated)
+                        continue;
+                    unauth++;
+                    if (!oldest ||
+                        peer->auth_deadline_ms <
+                            oldest->auth_deadline_ms)
+                        oldest = peer;
+                }
+                if (unauth >= NET_MAX_UNAUTH_CONNECTIONS &&
+                    oldest) {
+                    t->stats.connections_rejected++;
+                    close_peer(t, oldest);
+                }
+            }
             /* TCP_NODELAY + larger sockbuf + non-blocking */
             if (!configure_tcp_socket(client_fd)) {
                 t->stats.connections_rejected++;
@@ -925,7 +975,7 @@ static void accept_thread_fn(NetworkTransport* t) {
             /* R7：配了 PSK 即发挑战并置未认证，握手完成前
              * 不投递/不出站（drain/bridge 双门）。随机源
              * 失败 fail-closed 关连接，不发可预测 nonce。 */
-            if (!auth_psk_snapshot(t).empty()) {
+            if (!accept_psk.empty()) {
                 if (!auth_random(peer->auth_server_nonce,
                                  kAuthNonceLen)) {
                     t->stats.auth_rejected++;
@@ -1758,11 +1808,19 @@ static int connect_impl(NetworkTransport* t, const char* host,
      * 应答后才入表报成功——对端未配 PSK（无挑战）、
      * PSK 不符（证明验不过）、超时/lifecycle 中止一律
      * 据实失败，不降级明文、不假报已连接。定长读写
-     * 只读所需字节，不吞握手后紧跟的帧字节。 */
+     * 只读所需字节，不吞握手后紧跟的帧字节。
+     * R8 预算独立：握手 deadline 自握手开始起给足
+     * NET_AUTH_TIMEOUT_MS，不与 TCP connect 超时共用
+     * ——自动建连 TCP 只给 500ms 时旧口径三段握手同挤
+     * 500ms，跨机 RTT 稍高即失败并误记 auth_rejected
+     * 进 flap 退避，手动能连自动永远连不上。握手超时
+     * 计 auth_timeouts 与证明验不过分账。 */
     {
         std::string psk = auth_psk_snapshot(t);
         if (!psk.empty()) {
-            uint64_t deadline = monotonic_ms() + timeout_ms;
+            uint64_t deadline =
+                monotonic_ms() + NET_AUTH_TIMEOUT_MS;
+            bool auth_timed_out = false;
             auto io_exact = [&](uint8_t* buf, size_t len,
                                 bool is_send) -> bool {
                 size_t done = 0;
@@ -1772,7 +1830,10 @@ static int connect_impl(NetworkTransport* t, const char* host,
                         t->lifecycle_gen.load() != gen)
                         return false;
                     uint64_t now = monotonic_ms();
-                    if (now >= deadline) return false;
+                    if (now >= deadline) {
+                        auth_timed_out = true;
+                        return false;
+                    }
                     struct pollfd pfd = {
                         fd, (short)(is_send ? POLLOUT : POLLIN), 0};
                     int slice = (int)std::min<uint64_t>(
@@ -1821,9 +1882,12 @@ static int connect_impl(NetworkTransport* t, const char* host,
                                             32);
             }
             if (!ok) {
-                printf("[net_transport] auth handshake failed "
-                       "%s:%u\n", host, port);
-                t->stats.auth_rejected++;
+                printf("[net_transport] auth handshake %s "
+                       "%s:%u\n",
+                       auth_timed_out ? "timeout" : "failed",
+                       host, port);
+                if (auth_timed_out) t->stats.auth_timeouts++;
+                else t->stats.auth_rejected++;
                 close(fd);
                 return fail();
             }
@@ -1948,19 +2012,19 @@ NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
     const char* addr = bind_addr ? bind_addr : "127.0.0.1";
     struct in_addr parsed;
     if (inet_pton(AF_INET, addr, &parsed) != 1) return nullptr;
-    /* R7 PSK 环境配置：设了就必须合法，非法直接 create
-     * 失败——不静默退回未认证口径（fail-closed）。 */
+    /* R7/R8 PSK 环境配置：env 在场（含空串——compose/
+     * systemd 变量未注入的典型形态）即按已配置校验，
+     * 空/纯空白/超界直接 create 失败，绝不静默退回未
+     * 认证口径（fail-closed）。旧口径空串当未设置，
+     * 明文帧可直接投递且无任何日志。 */
     const char* psk_env = getenv("FLOW_NET_AUTH_PSK");
-    if (psk_env && psk_env[0]) {
-        size_t len = strlen(psk_env);
-        if (len < NET_AUTH_PSK_MIN_LEN ||
-            len > NET_AUTH_PSK_MAX_LEN) {
-            printf("[net_transport] FLOW_NET_AUTH_PSK length %zu "
-                   "outside [%d,%d], refusing to start "
-                   "unauthenticated\n", len,
-                   NET_AUTH_PSK_MIN_LEN, NET_AUTH_PSK_MAX_LEN);
-            return nullptr;
-        }
+    if (psk_env && !auth_psk_valid(psk_env)) {
+        printf("[net_transport] FLOW_NET_AUTH_PSK present but "
+               "invalid (length %zu, need [%d,%d] non-blank), "
+               "refusing to start unauthenticated\n",
+               strlen(psk_env),
+               NET_AUTH_PSK_MIN_LEN, NET_AUTH_PSK_MAX_LEN);
+        return nullptr;
     }
     auto* t = new NetworkTransport{}; /* value-init: POD/atomic 置零，非平凡成员默认构造 */
     t->bind_addr  = addr;
@@ -1968,7 +2032,7 @@ NetworkTransport* net_transport_create(const char* bind_addr, uint16_t port,
     t->bus        = bus;
     t->discovery  = dm;
     t->listen_fd  = -1;
-    if (psk_env && psk_env[0]) {
+    if (psk_env) {
         t->auth_psk = psk_env;
         printf("[net_transport] PSK authentication enabled "
                "(FLOW_NET_AUTH_PSK)\n");
@@ -2228,9 +2292,7 @@ int net_transport_disallow_inbound_subscription(NetworkTransport* t, const char*
 }
 
 int net_transport_set_auth_psk(NetworkTransport* t, const char* psk) {
-    if (!t || !psk) return -1;
-    size_t len = strlen(psk);
-    if (len < NET_AUTH_PSK_MIN_LEN || len > NET_AUTH_PSK_MAX_LEN)
+    if (!t || !auth_psk_valid(psk))
         return -1;  /* 不清除已有配置，防误降级 */
     std::lock_guard<std::mutex> lifecycle_lock(t->lifecycle_mutex);
     auto state = t->lifecycle.load();
@@ -2263,7 +2325,11 @@ int net_transport_connection_count(NetworkTransport* t) {
     if (!t) return 0;
     int n = 0;
     std::lock_guard<std::mutex> lock(t->peers_mutex);
-    for (auto* p : t->peers) if (p->active) n++;
+    /* R8：只数已认证（数据面可用）连接，未完成 PSK
+     * 握手的入站 peer 不冒充已连接。未配 PSK 时
+     * authenticated 恒 true，口径同旧。 */
+    for (auto* p : t->peers)
+        if (p->active && p->authenticated) n++;
     return n;
 }
 
@@ -2294,6 +2360,7 @@ void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats) {
     stats->connects_flap_backoffs =
         t->stats.connects_flap_backoffs.load();
     stats->auth_rejected = t->stats.auth_rejected.load();
+    stats->auth_timeouts = t->stats.auth_timeouts.load();
 }
 
 } /* extern "C" */
