@@ -108,7 +108,11 @@ def main() -> int:
             # ⑩ R3: dump 完整性 trailer——写失败/被杀截断的文件只有
             # 公共前缀，旧口径照样能过。要求每份 dump 以
             # "# complete rows=N seed=S" 收尾且 N 与数据行数对账。
-            def _strip_trailer(raw: bytes, label: str) -> list[bytes]:
+            # ⑩ R4: trailer seed 必须与该趟声明 seed 对账——只验 rows
+            # 时，错 seed 的 dump（残留/串趟）也能冒充本趟证据。
+            _base_seed = int(base.get("random_seed", 42))
+            def _strip_trailer(raw: bytes, label: str,
+                               expect_seed: int) -> list[bytes]:
                 lines = raw.splitlines()
                 if not lines or not lines[-1].startswith(b"# complete rows="):
                     errors.append(
@@ -117,17 +121,22 @@ def main() -> int:
                     return lines
                 try:
                     rows = int(lines[-1].split(b"rows=")[1].split()[0])
+                    seed = int(lines[-1].split(b"seed=")[1].split()[0])
                 except (IndexError, ValueError):
                     errors.append(f"{label} dump trailer unparseable: {lines[-1]!r}")
                     return lines[:-1]
+                if seed != expect_seed:
+                    errors.append(
+                        f"{label} dump trailer seed={seed} != declared "
+                        f"seed {expect_seed} — wrong run's evidence")
                 if rows != len(lines) - 1:
                     errors.append(
                         f"{label} dump trailer rows={rows} != "
                         f"{len(lines) - 1} data lines")
                 return lines[:-1]
-            a_lines = _strip_trailer(a, "same-seed A")
-            b_lines = _strip_trailer(b, "same-seed B")
-            c_lines = _strip_trailer(c, "different-seed") if c else []
+            a_lines = _strip_trailer(a, "same-seed A", _base_seed)
+            b_lines = _strip_trailer(b, "same-seed B", _base_seed)
+            c_lines = _strip_trailer(c, "different-seed", _base_seed + 1) if c else []
             common = min(len(a_lines), len(b_lines))
             if common < 5:
                 errors.append(f"dump too short ({common} lines) — determinism check weak")

@@ -13,10 +13,45 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 /* NaN 标记：ScenarioActorOverride 的 target_offset/target_vx/vx/vy 未在 JSON 中
  * 出现时设为 NAN，flowsim_node.cpp 用 isnan() 判断是否覆盖该字段。 */
 #define OVERRIDE_UNDEF  NAN
+
+
+/* ⑩ R4: 场景声明数值量程门。cJSON 数字是 double，旧口径直接
+ * (int)valuedouble：id=1e30 是 float-cast-overflow UB、ego.init_speed=1e308
+ * 照常进物理。声明字段在场就必须有限且在物理量程内，否则拒绝加载——
+ * 与 params 量程（flowsim_node）同口径，不只收一侧。存量 52 场景实扫：
+ * actor id 0..204、ego speed 0..20、坐标 |x|<=4099，帽均留足余量。 */
+#define SCENARIO_ACTOR_ID_MAX 1000000
+static bool json_num_in_range(const cJSON* j, double lo, double hi, double* out) {
+    if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble) ||
+        j->valuedouble < lo || j->valuedouble > hi) return false;
+    if (out) *out = j->valuedouble;
+    return true;
+}
+static bool json_int_in_range(const cJSON* j, int lo, int hi, int* out) {
+    double v;
+    if (!json_num_in_range(j, (double)lo, (double)hi, &v) || floor(v) != v)
+        return false;
+    if (out) *out = (int)v;
+    return true;
+}
+/* 可选数值字段：缺席放行（用默认），在场则必须合量程。 */
+static bool json_opt_num(const cJSON* obj, const char* key,
+                         double lo, double hi, double* out) {
+    const cJSON* j = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!j) return true;
+    return json_num_in_range(j, lo, hi, out);
+}
+static bool json_opt_int(const cJSON* obj, const char* key,
+                         int lo, int hi, int* out) {
+    const cJSON* j = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!j) return true;
+    return json_int_in_range(j, lo, hi, out);
+}
 
 /* ── 内部：读取整个文件到字符串 ───────────────────────────── */
 
@@ -257,7 +292,7 @@ static void resolve_map_reference(cJSON* scenario, const char* scenario_path) {
                                 cJSON* lid = fr ? cJSON_GetObjectItemCaseSensitive(
                                     fr, "legacy_id") : NULL;
                                 if (cJSON_IsNumber(lid) &&
-                                    (int)lid->valuedouble == found_idx) {
+                                    json_int_in_range(lid, 0, INT_MAX, NULL) && (int)lid->valuedouble == found_idx) {
                                     present = 1; break;
                                 }
                             }
@@ -318,7 +353,8 @@ static void resolve_map_reference(cJSON* scenario, const char* scenario_path) {
         }
         cJSON_DeleteItemFromObjectCaseSensitive(edge, "id");
         cJSON* legacy_id = cJSON_GetObjectItemCaseSensitive(edge, "legacy_id");
-        int id = cJSON_IsNumber(legacy_id) ? (int)legacy_id->valuedouble : index;
+        int id = index;
+        json_int_in_range(legacy_id, 0, INT_MAX, &id); /* 坏 legacy_id 不强转 */
         cJSON_DeleteItemFromObjectCaseSensitive(edge, "legacy_id");
         cJSON_AddNumberToObject(edge, "id", id);
         cJSON_AddItemToArray(edges, edge);
@@ -502,38 +538,40 @@ ScenarioConfig* scenario_load(const char* path) {
         sc->random_seed_declared = true;
     }
 
-    /* duration_s */
-    cJSON* jdur = cJSON_GetObjectItemCaseSensitive(root, "duration_s");
-    sc->duration_s = cJSON_IsNumber(jdur) ? jdur->valuedouble : 0.0;
-
-    /* ego */
+    /* duration_s + ego：声明数值量程门（⑩ R4）。在场字段必须有限合量程，
+     * ego.init_speed=1e308 不再照常进物理、marker 正常。 */
+    if (!json_opt_num(root, "duration_s", 0.0, 86400.0, &sc->duration_s)) {
+        LOG_ERROR("scenario", "invalid duration_s in '%s' "
+                  "(must be a finite number in [0, 86400])", path);
+        scenario_free(sc); cJSON_Delete(root); return NULL;
+    }
     cJSON* jego = cJSON_GetObjectItemCaseSensitive(root, "ego");
+    if (jego && !cJSON_IsObject(jego)) {
+        LOG_ERROR("scenario", "ego in '%s' is not an object", path);
+        scenario_free(sc); cJSON_Delete(root); return NULL;
+    }
     if (cJSON_IsObject(jego)) {
-        cJSON* j;
-        j = cJSON_GetObjectItemCaseSensitive(jego, "x");
-        if (cJSON_IsNumber(j)) sc->ego.x = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jego, "y");
-        if (cJSON_IsNumber(j)) sc->ego.y = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jego, "z");
-        if (cJSON_IsNumber(j)) {
-            sc->ego.z = j->valuedouble;
-            sc->ego.has_z = true;
+        bool ego_ok =
+            json_opt_num(jego, "x", -1e6, 1e6, &sc->ego.x) &&
+            json_opt_num(jego, "y", -1e6, 1e6, &sc->ego.y) &&
+            json_opt_num(jego, "heading", -100.0, 100.0, &sc->ego.heading) &&
+            json_opt_num(jego, "init_speed", 0.0, 55.0, &sc->ego.init_speed) &&
+            json_opt_num(jego, "target_speed", 0.0, 55.0, &sc->ego.target_speed) &&
+            /* 车辆参数：0=未配置由下游用默认值 */
+            json_opt_num(jego, "wheelbase", 0.0, 10.0, &sc->ego.wheelbase) &&
+            json_opt_num(jego, "length", 0.0, 50.0, &sc->ego.length) &&
+            json_opt_num(jego, "width", 0.0, 50.0, &sc->ego.width) &&
+            json_opt_num(jego, "max_steer", 0.0, 2.0, &sc->ego.max_steer);
+        cJSON* jz = cJSON_GetObjectItemCaseSensitive(jego, "z");
+        if (ego_ok && jz) {
+            ego_ok = json_num_in_range(jz, -20000.0, 20000.0, &sc->ego.z);
+            if (ego_ok) sc->ego.has_z = true;
         }
-        j = cJSON_GetObjectItemCaseSensitive(jego, "heading");
-        if (cJSON_IsNumber(j)) sc->ego.heading = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jego, "init_speed");
-        if (cJSON_IsNumber(j)) sc->ego.init_speed = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jego, "target_speed");
-        if (cJSON_IsNumber(j)) sc->ego.target_speed = j->valuedouble;
-        /* 车辆参数（车参单一事实源）：0=未配置，由下游用默认值 */
-        j = cJSON_GetObjectItemCaseSensitive(jego, "wheelbase");
-        if (cJSON_IsNumber(j)) sc->ego.wheelbase = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jego, "length");
-        if (cJSON_IsNumber(j)) sc->ego.length = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jego, "width");
-        if (cJSON_IsNumber(j)) sc->ego.width = j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(jego, "max_steer");
-        if (cJSON_IsNumber(j)) sc->ego.max_steer = j->valuedouble;
+        if (!ego_ok) {
+            LOG_ERROR("scenario", "ego numeric field out of range in '%s' "
+                      "(speed [0,55], heading [-100,100], coords finite)", path);
+            scenario_free(sc); cJSON_Delete(root); return NULL;
+        }
     }
 
     /* actors */
@@ -554,49 +592,48 @@ ScenarioConfig* scenario_load(const char* path) {
         sc->actor_count = n;
         for (int i = 0; i < n; i++) {
             cJSON* ja = cJSON_GetArrayItem(jactors, i);
-            if (!cJSON_IsObject(ja)) continue;
             ScenarioActor* a = &sc->actors[i];
             a->segment_id = -1;  /* 默认旧格式：无 segment，用 x/y */
+            /* ⑩ R4: actor 身份/数值量程门。id 必填整数 [0,1000000]——
+             * 负 id 与 traffic_density 补给命名空间相撞、巨 id 强转 UB；
+             * 非对象条目不再计数冒充声明 actor。 */
+            bool actor_ok = cJSON_IsObject(ja) &&
+                json_int_in_range(cJSON_GetObjectItemCaseSensitive(ja, "id"),
+                                  0, SCENARIO_ACTOR_ID_MAX, &a->id) &&
+                json_opt_int(ja, "segment_id", -1, SCENARIO_ACTOR_ID_MAX,
+                             &a->segment_id) &&
+                json_opt_num(ja, "x", -1e6, 1e6, &a->x) &&
+                json_opt_num(ja, "y", -1e6, 1e6, &a->y) &&
+                json_opt_num(ja, "heading", -100.0, 100.0, &a->heading) &&
+                json_opt_num(ja, "vx", -55.0, 55.0, &a->vx) &&
+                json_opt_num(ja, "vy", -55.0, 55.0, &a->vy) &&
+                json_opt_num(ja, "len", 0.0, 50.0, &a->len) &&
+                json_opt_num(ja, "wid", 0.0, 50.0, &a->wid) &&
+                json_opt_num(ja, "s", -1e6, 1e6, &a->s) &&
+                json_opt_num(ja, "l", -100.0, 100.0, &a->l);
             cJSON* j;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "id");
-            if (cJSON_IsNumber(j)) a->id = (int)j->valuedouble;
+            j = cJSON_GetObjectItemCaseSensitive(ja, "z");
+            if (actor_ok && j) {
+                actor_ok = json_num_in_range(j, -20000.0, 20000.0, &a->z);
+                if (actor_ok) a->has_z = true;
+            }
+            if (actor_ok && cJSON_GetObjectItemCaseSensitive(ja, "heading"))
+                a->has_heading = true;
+            j = cJSON_GetObjectItemCaseSensitive(ja, "height");
+            if (!j) j = cJSON_GetObjectItemCaseSensitive(ja, "hgt");
+            if (actor_ok && j)
+                actor_ok = json_num_in_range(j, 0.0, 50.0, &a->height);
+            if (!actor_ok) {
+                LOG_ERROR("scenario", "actor[%d] invalid in '%s' (id must be "
+                          "an integer in [0,%d]; coords/speeds finite in range)",
+                          i, path, SCENARIO_ACTOR_ID_MAX);
+                scenario_free(sc); cJSON_Delete(root); return NULL;
+            }
             j = cJSON_GetObjectItemCaseSensitive(ja, "type");
             if (cJSON_IsString(j) && j->valuestring)
                 strncpy(a->type, j->valuestring, sizeof(a->type) - 1);
-            j = cJSON_GetObjectItemCaseSensitive(ja, "x");
-            if (cJSON_IsNumber(j)) a->x = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "y");
-            if (cJSON_IsNumber(j)) a->y = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "z");
-            if (cJSON_IsNumber(j)) {
-                a->z = j->valuedouble;
-                a->has_z = true;
-            }
-            j = cJSON_GetObjectItemCaseSensitive(ja, "heading");
-            if (cJSON_IsNumber(j)) {
-                a->heading = j->valuedouble;
-                a->has_heading = true;
-            }
             j = cJSON_GetObjectItemCaseSensitive(ja, "parked_fixed");
             if (cJSON_IsBool(j)) a->parked_fixed = cJSON_IsTrue(j);
-            j = cJSON_GetObjectItemCaseSensitive(ja, "vx");
-            if (cJSON_IsNumber(j)) a->vx = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "vy");
-            if (cJSON_IsNumber(j)) a->vy = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "len");
-            if (cJSON_IsNumber(j)) a->len = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "wid");
-            if (cJSON_IsNumber(j)) a->wid = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "height");
-            if (!j) j = cJSON_GetObjectItemCaseSensitive(ja, "hgt");
-            if (cJSON_IsNumber(j)) a->height = j->valuedouble;
-            /* road_network 新格式：s/l/segment_id → 流速仿真用 Frenet 坐标放置 NPC */
-            j = cJSON_GetObjectItemCaseSensitive(ja, "segment_id");
-            if (cJSON_IsNumber(j)) a->segment_id = (int)j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "s");
-            if (cJSON_IsNumber(j)) a->s = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(ja, "l");
-            if (cJSON_IsNumber(j)) a->l = j->valuedouble;
         }
     }
 
@@ -729,12 +766,13 @@ ScenarioConfig* scenario_load(const char* path) {
                 r->trigger_y = j->valuedouble;
                 r->has_trigger_y = true;
             }
-            j = cJSON_GetObjectItemCaseSensitive(jr, "target_lane");
-            if (cJSON_IsNumber(j)) r->target_lane = (int)j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(jr, "target_speed");
-            if (cJSON_IsNumber(j)) r->target_speed = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(jr, "branch_id");
-            if (cJSON_IsNumber(j)) r->branch_id = (int)j->valuedouble;
+            /* ⑩ R4: 整数强转前验量程，巨值不 UB。坏值保留默认并出声。 */
+            if (!json_opt_int(jr, "target_lane", -64, 64, &r->target_lane) ||
+                !json_opt_num(jr, "target_speed", -1.0, 55.0, &r->target_speed) ||
+                !json_opt_int(jr, "branch_id", -1, SCENARIO_ACTOR_ID_MAX,
+                              &r->branch_id))
+                LOG_WARN("scenario", "route[%d] numeric field out of range — "
+                         "keeping defaults", i);
             /* type 字符串 → 枚举 */
             j = cJSON_GetObjectItemCaseSensitive(jr, "type");
             if (cJSON_IsString(j) && j->valuestring) {
@@ -813,12 +851,13 @@ ScenarioConfig* scenario_load(const char* path) {
                  * 这里优先读 lane_count，其次数组长度，最后兼容旧数字格式。 */
                 cJSON* jlane_count = cJSON_GetObjectItemCaseSensitive(jedge0, "lane_count");
                 cJSON* jlanes = cJSON_GetObjectItemCaseSensitive(jedge0, "lanes");
-                if (cJSON_IsNumber(jlane_count))
-                    sc->road.lanes = (int)jlane_count->valuedouble;
-                else if (cJSON_IsArray(jlanes))
+                if (!json_opt_int(jedge0, "lane_count", 0, 64, &sc->road.lanes))
+                    LOG_WARN("scenario", "road lane_count out of range — ignored");
+                else if (!cJSON_IsNumber(jlane_count) && cJSON_IsArray(jlanes))
                     sc->road.lanes = cJSON_GetArraySize(jlanes);
-                else if (cJSON_IsNumber(jlanes))
-                    sc->road.lanes = (int)jlanes->valuedouble;
+                else if (!cJSON_IsNumber(jlane_count) &&
+                         !json_opt_int(jedge0, "lanes", 0, 64, &sc->road.lanes))
+                    LOG_WARN("scenario", "road lanes out of range — ignored");
                 cJSON* jlwid = cJSON_GetObjectItemCaseSensitive(jedge0, "lane_width");
                 if (cJSON_IsNumber(jlwid)) sc->road.lane_width = jlwid->valuedouble;
                 cJSON* joneway = cJSON_GetObjectItemCaseSensitive(jedge0, "oneway");
@@ -840,7 +879,7 @@ ScenarioConfig* scenario_load(const char* path) {
             ScenarioTrafficLight* tl = &sc->traffic_lights[i];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jl, "id");
-            tl->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
+            tl->id = i; json_opt_int(jl, "id", 0, SCENARIO_ACTOR_ID_MAX, &tl->id);
             j = cJSON_GetObjectItemCaseSensitive(jl, "x");
             if (cJSON_IsNumber(j)) tl->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jl, "y_lane");
@@ -896,7 +935,7 @@ ScenarioConfig* scenario_load(const char* path) {
             ScenarioETCGate* g = &sc->etc_gates[i];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jg, "id");
-            g->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
+            g->id = i; json_opt_int(jg, "id", 0, SCENARIO_ACTOR_ID_MAX, &g->id);
             j = cJSON_GetObjectItemCaseSensitive(jg, "x");
             if (cJSON_IsNumber(j)) g->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jg, "y");
@@ -931,7 +970,7 @@ ScenarioConfig* scenario_load(const char* path) {
             ScenarioStopLine* sl = &sc->stop_lines[i];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(js, "id");
-            sl->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
+            sl->id = i; json_opt_int(js, "id", 0, SCENARIO_ACTOR_ID_MAX, &sl->id);
             j = cJSON_GetObjectItemCaseSensitive(js, "x");
             if (cJSON_IsNumber(j)) sl->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(js, "y");
@@ -953,7 +992,7 @@ ScenarioConfig* scenario_load(const char* path) {
             ScenarioConstructionZone* cz = &sc->construction_zones[i];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jz, "id");
-            cz->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
+            cz->id = i; json_opt_int(jz, "id", 0, SCENARIO_ACTOR_ID_MAX, &cz->id);
             j = cJSON_GetObjectItemCaseSensitive(jz, "x");
             if (cJSON_IsNumber(j)) cz->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jz, "y");
@@ -1070,7 +1109,7 @@ ScenarioConfig* scenario_load(const char* path) {
             if (!cJSON_IsObject(js)) continue;
             ScenarioParkingSlot* slot = &sc->parking_slots[i];
             cJSON* jid = cJSON_GetObjectItemCaseSensitive(js, "id");
-            slot->id = cJSON_IsNumber(jid) ? (int)jid->valuedouble : i;
+            slot->id = i; json_opt_int(js, "id", 0, SCENARIO_ACTOR_ID_MAX, &slot->id);
             parse_parking_box(js,
                               &slot->x, &slot->y, &slot->z,
                               &slot->heading, &slot->width, &slot->length,
@@ -1174,7 +1213,12 @@ ScenarioConfig* scenario_load(const char* path) {
                     o->ai_state[0]   = '\0';
                     cJSON* j2;
                     j2 = cJSON_GetObjectItemCaseSensitive(jovk, "id");
-                    if (cJSON_IsNumber(j2)) o->actor_id = (int)j2->valuedouble;
+                    if (j2 && !json_int_in_range(j2, 0, SCENARIO_ACTOR_ID_MAX,
+                                                 &o->actor_id)) {
+                        LOG_ERROR("scenario", "actor_override id out of range "
+                                  "in '%s' — refusing", path);
+                        scenario_free(sc); cJSON_Delete(root); return NULL;
+                    }
                     j2 = cJSON_GetObjectItemCaseSensitive(jovk, "ai_state");
                     if (cJSON_IsString(j2) && j2->valuestring)
                         strncpy(o->ai_state, j2->valuestring, sizeof(o->ai_state) - 1);
@@ -1219,7 +1263,13 @@ ScenarioConfig* scenario_load(const char* path) {
                 if (cJSON_IsNumber(j2)) b->t = j2->valuedouble;
                 j2 = cJSON_GetObjectItemCaseSensitive(jb, "actor");
                 if (cJSON_IsNumber(j2)) {
-                    snprintf(b->actor, sizeof(b->actor), "%d", (int)j2->valuedouble);
+                    int choreo_actor = -1;
+                    if (json_int_in_range(j2, 0, SCENARIO_ACTOR_ID_MAX,
+                                          &choreo_actor))
+                        snprintf(b->actor, sizeof(b->actor), "%d", choreo_actor);
+                    else
+                        LOG_WARN("scenario", "choreography beat actor id out "
+                                 "of range — beat has no actor");
                 } else if (cJSON_IsString(j2) && j2->valuestring) {
                     strncpy(b->actor, j2->valuestring, sizeof(b->actor) - 1);
                 }

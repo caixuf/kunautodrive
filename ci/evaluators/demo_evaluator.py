@@ -2918,7 +2918,83 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
         if isinstance(aid, bool) or not isinstance(aid, int):
             issues.append(f"actor[{idx}] id {aid!r} is not an integer "
                           "— identity reconciliation cannot cover it")
+        elif aid < 0 or aid > 1000000:
+            # ⑩ R4: 负 id 与 traffic_density 补给命名空间相撞、巨 id
+            # 在 loader (int) 强转 UB；与 loader 量程门同口径。
+            issues.append(f"actor[{idx}] id {aid} out of range [0,1000000]")
+        for _k, _lo, _hi in (("vx", -55.0, 55.0), ("vy", -55.0, 55.0),
+                             ("x", -1e6, 1e6), ("y", -1e6, 1e6)):
+            _v = actor.get(_k)
+            if _v is not None and (isinstance(_v, bool) or
+                                   not isinstance(_v, (int, float)) or
+                                   not (_lo <= float(_v) <= _hi)):
+                issues.append(f"actor[{idx}] {_k} {_v!r} out of range "
+                              f"[{_lo},{_hi}]")
+    # ⑩ R4: ego/duration/fault 声明量程与窗口——声明本身不成立时
+    # 场景不可能按声明运行（loader 已拒绝同口径），INCONCLUSIVE。
+    _ego = scenario.get("ego")
+    if isinstance(_ego, dict):
+        for _k in ("init_speed", "target_speed"):
+            _v = _ego.get(_k)
+            if _v is not None and (isinstance(_v, bool) or
+                                   not isinstance(_v, (int, float)) or
+                                   not (0.0 <= float(_v) <= 55.0)):
+                issues.append(f"ego.{_k} {_v!r} out of range [0,55]")
+    _dur = scenario.get("duration_s")
+    if _dur is not None and (isinstance(_dur, bool) or
+                             not isinstance(_dur, (int, float)) or
+                             not (0.0 <= float(_dur) <= 86400.0)):
+        issues.append(f"duration_s {_dur!r} out of range [0,86400]")
+    _fault = scenario.get("fault_injection")
+    if _fault is not None:
+        if not isinstance(_fault, str) or not _fault.strip():
+            issues.append(f"fault_injection {_fault!r} is not a non-empty "
+                          "spec string")
+        else:
+            _rules, _ferr = parse_fault_spec(_fault)
+            if _ferr:
+                issues.append(f"fault_injection {_fault!r} invalid: {_ferr}")
+            else:
+                _run_s = float(_dur) if isinstance(_dur, (int, float)) \
+                    and float(_dur) > 0 else 0.0
+                if _run_s <= 0:
+                    _crit = scenario.get("pass_criteria")
+                    if isinstance(_crit, dict) and isinstance(
+                            _crit.get("max_duration_s"), (int, float)):
+                        _run_s = float(_crit["max_duration_s"])
+                for _r in _rules:
+                    if _run_s > 0 and _r["after_ms"] >= _run_s * 1000.0:
+                        issues.append(
+                            f"fault_injection on {_r['topic']} triggers at "
+                            f"{_r['after_ms']}ms, at/after scenario "
+                            f"duration {_run_s:.1f}s — declared fault "
+                            "would never occur")
     return issues
+
+
+def parse_fault_spec(spec: str) -> tuple[list[dict], str | None]:
+    """解析 fault_injection 规格（与 fault_inject.c 同语法）。
+
+    `topic:after_ms[:duration_ms]`，`;` 分隔多条。返回 (rules, error)。
+    """
+    rules: list[dict] = []
+    for seg in spec.split(";"):
+        seg = seg.strip()
+        if not seg:
+            return [], "empty rule segment"
+        parts = seg.split(":")
+        if len(parts) not in (2, 3) or not parts[0].strip():
+            return [], f"rule {seg!r} is not topic:after_ms[:duration_ms]"
+        try:
+            after = int(parts[1])
+            dur = int(parts[2]) if len(parts) == 3 else 0
+        except ValueError:
+            return [], f"rule {seg!r} has non-integer timing"
+        if after < 0 or dur < 0:
+            return [], f"rule {seg!r} has negative timing"
+        rules.append({"topic": parts[0].strip(), "after_ms": after,
+                      "duration_ms": dur})
+    return rules, None
 
 
 def _sim_timestamps(samples: list[dict]) -> list[float]:
@@ -3415,7 +3491,10 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                 f"not reconcilable — {_issue}")
     _inv_matches = list(re.finditer(
         r"\[INV\]\s*summary\s*total=(\d+)"
-        r"(?:\s+scenario=(\S+)\s+actors=(\d+)\s+roads=(\d+))?",
+        r"(?:\s+scenario=(\S+)\s+actors=(\d+)\s+roads=(\d+)"
+        r"(?:\s+fault_declared=(\d+)\s+fault_applied=(\d+)"
+        r"\s+fault_source=(\w+)\s+fault_dropped=(\d+)"
+        r"\s+dump_declared=(\d+)\s+dump_failed=(\d+)\s+dump_rows=(\d+))?)?",
         log_text))
     invariant_match = _inv_matches[-1] if _inv_matches else None
     if not invariant_match:
@@ -3466,6 +3545,75 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                 failures.append(
                     "world integrity: scenario declares a road network but "
                     "flowsim marker reports roads=0 — empty world")
+            # ⑩ R4: dump 写失败进场景判定（旧口径 /dev/full rc=0 正常
+            # marker，确定性证据丢了没人判）。
+            if invariant_match.group(10) is not None and \
+                    int(invariant_match.group(10)) == 1:
+                failures.append(
+                    "deterministic dump write failed during the run "
+                    "(marker dump_failed=1) — determinism evidence lost")
+            # ⑩ R4: 声明 fault 必须证明发生。marker 绑 source/段数/
+            # 本进程丢弃计数；跨进程（multi sensor 独立进程）发生证据
+            # 用样本 topic 累计 pub 在触发窗口内停滞——topic 拼错或
+            # multi 未生效时 pub 照常增长，判 FAIL 不再静默 PASS。
+            _fault_spec = scenario.get("fault_injection")
+            if isinstance(_fault_spec, str) and _fault_spec.strip():
+                _rules, _ferr = parse_fault_spec(_fault_spec)
+                if invariant_match.group(5) is None:
+                    failures.append(
+                        "INCONCLUSIVE [fault occurrence]: scenario declares "
+                        "fault_injection but [INV] marker carries no "
+                        "fault_declared/fault_source binding — occurrence "
+                        "unverified")
+                elif invariant_match.group(7) != "scenario":
+                    failures.append(
+                        "INCONCLUSIVE [fault occurrence]: declared fault "
+                        f"was not the applied one (fault_source="
+                        f"{invariant_match.group(7)}) — env override ran "
+                        "instead of the declared fault")
+                elif int(invariant_match.group(5)) != len(_rules) or \
+                        int(invariant_match.group(6)) != len(_rules):
+                    failures.append(
+                        "fault occurrence: marker fault_declared="
+                        f"{invariant_match.group(5)} fault_applied="
+                        f"{invariant_match.group(6)} but scenario declares "
+                        f"{len(_rules)} rule(s)")
+                elif int(invariant_match.group(8)) > 0 and len(_rules) == 1:
+                    pass  # 单规则且本进程确有发布被丢，发生成立；
+                    # 多规则时总数会掩盖单条未发生，逐 topic 对账
+                else:
+                    for _r in _rules:
+                        _t0 = _r["after_ms"] / 1000.0 + 2.0
+                        _t1 = ((_r["after_ms"] + _r["duration_ms"]) / 1000.0
+                               - 0.5 if _r["duration_ms"] > 0 else 1e9)
+                        _pubs: list[tuple[float, float]] = []
+                        for _s in samples:
+                            _tm = _sample_time_seconds(_s)
+                            _topics = (_s.get("metrics", {})
+                                       .get("topics", [])
+                                       if isinstance(_s, dict) else [])
+                            for _tp in _topics or []:
+                                if isinstance(_tp, dict) and \
+                                        _tp.get("name") == _r["topic"]:
+                                    _pubs.append(
+                                        (_tm, float(_tp.get("pub", 0) or 0)))
+                        _win = [(t, pub) for t, pub in _pubs
+                                if _t0 <= t <= _t1]
+                        if len(_win) < 2 or _win[-1][0] - _win[0][0] < 1.0:
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: no "
+                                f"sample evidence for topic {_r['topic']} "
+                                "in the fault window — occurrence "
+                                "unverified")
+                        elif _win[-1][1] > _win[0][1]:
+                            failures.append(
+                                "fault occurrence: topic "
+                                f"{_r['topic']} kept publishing in the "
+                                f"fault window (pub {_win[0][1]:.0f} -> "
+                                f"{_win[-1][1]:.0f}) — declared fault did "
+                                "not take effect (topic typo or "
+                                "multi-process rule never reached the "
+                                "publisher)")
     if invariant_match and int(invariant_match.group(1)) > 0:
         failures.append(
             f"flowsim invariant failed: total={invariant_match.group(1)} "

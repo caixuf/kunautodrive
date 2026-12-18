@@ -910,6 +910,73 @@ def run_all_checks() -> int:
     check("nodes-only road declaration with roads=0 FAILs",
           any("roads=0" in x for x in _f34), str(_f34)[:240])
 
+
+    print("\n[35] ⑩ R4 绕过负例：id/速度量程/fault 未发生/dump 写失败")
+    _os.environ["FLOW_PIPELINE"] = str(ROOT / "config" / "pipeline.json")
+    # 声明量程：巨 id / 负 id / ego 巨速度 / fault 远期触发
+    for _label, _scn35 in [
+            ("giant actor id", {"name": "decl", "actors": [
+                {"id": 10**30, "type": "car"}]}),
+            ("negative actor id", {"name": "decl", "actors": [
+                {"id": -1, "type": "car"}]}),
+            ("ego init_speed 1e308", {"name": "decl",
+                "ego": {"init_speed": 1e308},
+                "actors": [{"id": 0, "type": "car"}]}),
+            ("fault triggers after duration", {"name": "decl",
+                "duration_s": 10, "fault_injection": "sensor/lidar:60000",
+                "actors": [{"id": 0, "type": "car"}]})]:
+        _f35 = _score34(_scn35, _one_car, _log_with(
+            "[INV] summary total=0 scenario=decl actors=1 roads=2\n"))
+        check(f"declaration with {_label} is INCONCLUSIVE",
+              any("not reconcilable" in x for x in _f35), str(_f35)[:300])
+    # fault 发生对账：样本 t 0..19s，sensor/lidar pub 窗口内停滞/增长
+    def _fault_samples(pub_fn):
+        _out = [_mk(10 + i * 3, -1.75, 12.0, 0.0, float(i))
+                for i in range(20)]
+        for _i, _s in enumerate(_out):
+            _s["metrics"]["scene"]["entities"] = [
+                {"id": 1, "scenario_id": 0, "type": "car",
+                 "x": 40.0, "y": -1.75}]
+            _s["metrics"]["topics"] = [
+                {"name": "sensor/lidar", "pub": pub_fn(_i), "freq": 10.0}]
+        return _out
+    _scn_fault = {"name": "faulty", "road_network": {"edges": [{"id": 0}]},
+                  "duration_s": 20,
+                  "fault_injection": "sensor/lidar:8000",
+                  "actors": [{"id": 0, "type": "car"}]}
+    _marker = ("[INV] summary total=0 scenario=faulty actors=1 roads=2 "
+               "fault_declared=1 fault_applied=1 fault_source={src} "
+               "fault_dropped={drop} dump_declared=0 dump_failed={df} "
+               "dump_rows=0 (spatial+motion+temporal)\n")
+    # topic 拼错/multi 未生效：窗口内 pub 照常增长 → FAIL
+    _f35 = _score34(_scn_fault, _fault_samples(lambda i: i * 10),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("declared fault that never stopped the topic FAILs",
+          any("did not take effect" in x for x in _f35), str(_f35)[:300])
+    # 真停滞（8s 后 pub 不再增长）→ 发生成立，无 fault FAIL
+    _f35 = _score34(_scn_fault,
+                    _fault_samples(lambda i: min(i, 8) * 10),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("topic pub stall in fault window proves occurrence",
+          not any("fault occurrence" in x for x in _f35), str(_f35)[:300])
+    # env 覆盖 → INCONCLUSIVE（声明的失效没跑）
+    _f35 = _score34(_scn_fault,
+                    _fault_samples(lambda i: min(i, 8) * 10),
+                    _log_with(_marker.format(src="env", drop=5, df=0)))
+    check("env override of declared fault is INCONCLUSIVE",
+          any("env override" in x for x in _f35), str(_f35)[:300])
+    # marker 无 fault 绑定 → INCONCLUSIVE
+    _f35 = _score34(_scn_fault, _fault_samples(lambda i: min(i, 8) * 10),
+                    _log_with("[INV] summary total=0 scenario=faulty "
+                              "actors=1 roads=2\n"))
+    check("declared fault without marker binding is INCONCLUSIVE",
+          any("no fault_declared" in x for x in _f35), str(_f35)[:300])
+    # dump 写失败 → FAIL
+    _f35 = _score34(_scn_fault, _fault_samples(lambda i: min(i, 8) * 10),
+                    _log_with(_marker.format(src="scenario", drop=3, df=1)))
+    check("dump_failed=1 FAILs the scenario",
+          any("dump write failed" in x for x in _f35), str(_f35)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:
