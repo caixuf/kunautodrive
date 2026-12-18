@@ -2977,6 +2977,13 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
         if not isinstance(_td, dict):
             issues.append("traffic_density is not an object")
         else:
+            # ⑩ R7: lane_spread 与 loader 同口径只认 bool——null/"yes"
+            # 旧 evaluator 放行、loader 拒绝，声明预检与真实加载分叉。
+            if "lane_spread" in _td and \
+                    not isinstance(_td.get("lane_spread"), bool):
+                issues.append(
+                    f"traffic_density.lane_spread "
+                    f"{_td.get('lane_spread')!r} is not a bool")
             for _k, _lo, _hi, _int in (
                     ("cars_per_km", 0, 1000, True),
                     ("max_npcs", 0, 512, True),
@@ -3005,11 +3012,24 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
                 if not isinstance(_wins, list):
                     issues.append(f"traffic_density.{_wk} is not an array")
                     continue
+                # ⑩ R7: 容量与 loader SCENARIO_MAX_DENSITY_WINDOWS=8
+                # 同口径（9 条旧 evaluator 零 issue、loader 拒绝）；
+                # 窗内未知键定案拒绝（拼错 multiplier 的近亲键不再
+                # 静默忽略），loader 同步拒绝。
+                if len(_wins) > 8:
+                    issues.append(
+                        f"traffic_density.{_wk} has {len(_wins)} windows, "
+                        f"capacity is 8")
                 for _wi, _w in enumerate(_wins):
                     if not isinstance(_w, dict):
                         issues.append(
                             f"traffic_density.{_wk}[{_wi}] is not an object")
                         continue
+                    for _uk in _w:
+                        if _uk not in ("start", "end", "multiplier"):
+                            issues.append(
+                                f"traffic_density.{_wk}[{_wi}] unknown "
+                                f"key {_uk!r}")
                     _vals = {}
                     for _k, _hi in (("start", 1e6), ("end", 1e6),
                                     ("multiplier", 100.0)):
@@ -3756,17 +3776,6 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                     _pubs.append(
                                         (_tm, float(_tp.get("pub", 0) or 0)))
                         _pubs.sort()
-                        # 基线临近性（⑩ R6）：pub 增长区间须结束在
-                        # 触发前 2.5s 内。旧口径触发前 10s 内曾增长
-                        # 即算基线——topic 触发前 7s 已沉默、dropped=0
-                        # 仍判发生（两席亲跑），是沉默假过的时间变体：
-                        # 证明曾经活过 ≠ 证明死于 fault。
-                        _pre = [(t, pub) for t, pub in _pubs
-                                if t <= _after]
-                        _baseline = any(
-                            _pre[_j][1] > _pre[_j - 1][1]
-                            and _pre[_j][0] >= _after - 2.5
-                            for _j in range(1, len(_pre)))
                         # 尾窗端点：起点样本取 <= 尾窗起点之末样本
                         # （不早于触发前 0.26s，防触发前增长误判），
                         # 终点取 <= fault 末端之末样本（永久取末样本）。
@@ -3774,6 +3783,58 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                                 if _dur_s > 0 else 2.0)
                         _tail_end = (_after + _dur_s if _dur_s > 0
                                      else (_pubs[-1][0] if _pubs else 0.0))
+                        # 基线临近性（⑩ R6+R7）：证明死于 fault 须
+                        # 触发前紧邻仍在发布。R6 只绑增长区间终点
+                        # （触发前 2.5s 内），两席亲跑三残口：
+                        # (a) 沉默 2s 仍过（2.5s 固定窗与 cadence
+                        #     无关）；(b) 稀疏采样 t=0->7.9 的旧增长
+                        #     区间起点无界冒充临近；(c) pub 计数重置
+                        #     （发布者重启换代）后停滞证据跨计数域。
+                        # R7 判据：增长区间两端都在触发前 2.5s 窗内、
+                        # 终点在自适应窗 max(1.5s, 2×中位采样间隔)
+                        # （封顶 2.5s）内、增长后到末个触发前样本的
+                        # 平坦沉默 < max(1s, 2×中位间隔)；单区间微
+                        # 增长 +1 不算基线（须单区间 ≥2 或 ≥2 个
+                        # 增长区间，低频 topic 靠后者）；基线区间
+                        # 起点之前最后一次 pub 下降（重置）之后才
+                        # 计数，尾窗内重置使停滞证据失效（per-rule
+                        # dropped 证据不受影响，仍可独立成立）。
+                        _pre = [(t, pub) for t, pub in _pubs
+                                if t <= _after]
+                        _diffs = sorted(
+                            _pubs[_j][0] - _pubs[_j - 1][0]
+                            for _j in range(1, len(_pubs))
+                            if _pubs[_j][0] > _pubs[_j - 1][0])
+                        _med = (_diffs[len(_diffs) // 2]
+                                if _diffs else 1.0)
+                        _end_win = min(2.5, max(1.5, 2.0 * _med))
+                        _flat_max = max(1.0, 2.0 * _med)
+                        _last_reset = max(
+                            (_pubs[_j][0] for _j in range(1, len(_pubs))
+                             if _pubs[_j][1] < _pubs[_j - 1][1]
+                             and _pubs[_j][0] <= _tail_end + 1e-9),
+                            default=float("-inf"))
+                        _qual = []
+                        for _j in range(1, len(_pre)):
+                            _t0, _p0 = _pre[_j - 1]
+                            _t1, _p1 = _pre[_j]
+                            if _p1 <= _p0:
+                                continue
+                            if _t0 < _after - 2.5 or \
+                                    _t1 < _after - _end_win or \
+                                    _t0 < _last_reset:
+                                continue
+                            # 增长后平坦到触发：样本证明已沉默
+                            # >= _flat_max 的不算紧邻基线。末个
+                            # 触发前样本即 _pre[-1]（pub 若再增长
+                            # 会是更晚的合格区间，不在此误杀）。
+                            if _pre and _pre[-1][1] == _p1 and \
+                                    _pre[-1][0] - _t1 >= _flat_max:
+                                continue
+                            _qual.append(_p1 - _p0)
+                        _baseline = bool(
+                            any(_g >= 2 for _g in _qual)
+                            or len(_qual) >= 2)
                         _a_cand = [(t, pub) for t, pub in _pubs
                                    if _after - 0.26 <= t <= _tail_start]
                         _b_cand = [(t, pub) for t, pub in _pubs
@@ -3810,9 +3871,11 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 f"{_r['topic']} was silent in the fault "
                                 "window but showed no publishing baseline "
                                 "immediately before the trigger — a topic "
-                                "that never published, or had already "
-                                "gone silent before the trigger, cannot "
-                                "prove the declared fault occurred")
+                                "that never published, had already gone "
+                                "silent before the trigger, or whose pub "
+                                "counter reset (publisher restart) across "
+                                "the evidence window cannot prove the "
+                                "declared fault occurred from stall alone")
                         else:
                             failures.append(
                                 "INCONCLUSIVE [fault occurrence]: no "

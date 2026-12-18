@@ -1138,6 +1138,91 @@ def run_all_checks() -> int:
     check("legal density windows not flagged",
           not any("not reconcilable" in x for x in _f37), str(_f37)[:300])
 
+    print("\n[38] ⑩ R7 负例：基线双端/沉默2s/计数重置/微增长/声明口径")
+    # 沉默 2s：pub 增长到 6s 后平坦、触发 8s（R6 2.5s 窗放行）
+    _f38 = _score34(_scn_fault,
+                    _fault_samples(lambda i: min(i, 6) * 10),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("topic silent 2s before trigger cannot prove fault",
+          any("no publishing baseline" in x for x in _f38), str(_f38)[:300])
+    # 计数重置：增长到 7s 的 70、8s 起重置为 0（发布者重启换代）
+    _f38 = _score34(_scn_fault,
+                    _fault_samples(lambda i: i * 10 if i < 8 else 0),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("pub counter reset invalidates stall evidence",
+          any("no publishing baseline" in x for x in _f38), str(_f38)[:300])
+    # 重置但 per-rule dropped>0：dropped 证据独立成立，不误杀
+    _f38 = _score34(_scn_fault,
+                    _fault_samples(lambda i: i * 10 if i < 8 else 0),
+                    _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("dropped>0 still proves fault despite pub reset",
+          not any("fault occurrence" in x for x in _f38), str(_f38)[:300])
+    # 稀疏采样：t=0 pub=0、t=7.9 pub=80 后停滞，增长时机不可知
+    def _fault_custom(pairs):
+        _out = []
+        for _t, _pub in pairs:
+            _s = _mk(10 + _t * 3, -1.75, 12.0, 0.0, float(_t))
+            _s["metrics"]["scene"]["entities"] = [
+                {"id": 1, "scenario_id": 0, "type": "car",
+                 "x": 40.0, "y": -1.75}]
+            _s["metrics"]["topics"] = [
+                {"name": "sensor/lidar", "pub": _pub, "freq": 10.0}]
+            _out.append(_s)
+        return _out
+    _f38 = _score34(_scn_fault,
+                    _fault_custom([(0, 0), (7.9, 80), (9, 80),
+                                   (12, 80), (15, 80)]),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("sparse-sample old growth cannot prove fault",
+          any("no publishing baseline" in x for x in _f38), str(_f38)[:300])
+    # 微增长单区间 +1（6->7s）后停滞：不算基线
+    _f38 = _score34(_scn_fault,
+                    _fault_samples(lambda i: 0 if i < 7 else 1),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("single +1 micro-growth is not a baseline",
+          any("no publishing baseline" in x for x in _f38), str(_f38)[:300])
+    # 低频 topic 多区间 +1（5s 起每秒 +1 到 8s）后停滞：成立
+    _f38 = _score34(
+        _scn_fault,
+        _fault_samples(lambda i: max(0, min(i, 8) - 5)),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("low-rate topic with repeated +1 growth proves fault",
+          not any("fault occurrence" in x for x in _f38), str(_f38)[:300])
+    # 声明口径：9 窗超容量 / lane_spread 非 bool / 窗未知键
+    for _label, _scn38 in [
+            ("density 9 windows over capacity",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": {"time_windows": [
+                  {"start": wi * 10, "end": wi * 10 + 5,
+                   "multiplier": 1.0} for wi in range(9)]}}),
+            ("lane_spread null",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": {"lane_spread": None}}),
+            ("lane_spread string",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": {"lane_spread": "yes"}}),
+            ("density window unknown key",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": {"zones": [
+                  {"start": 0, "end": 100, "multiplier": 2.0,
+                   "multipiler": 3.0}]}})]:
+        _f38 = _score34(_scn38, _one_car, _log_with(
+            "[INV] summary total=0 scenario=decl actors=1 roads=2\n"))
+        check(f"declaration with {_label} is INCONCLUSIVE",
+              any("not reconcilable" in x for x in _f38), str(_f38)[:300])
+    # 合法 lane_spread + 8 窗不误报
+    _f38 = _score34(
+        {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+         "traffic_density": {"lane_spread": True,
+                             "time_windows": [
+                                 {"start": wi * 10, "end": wi * 10 + 5,
+                                  "multiplier": 1.0}
+                                 for wi in range(8)]}},
+        _one_car, _log_with(
+            "[INV] summary total=0 scenario=decl actors=1 roads=2\n"))
+    check("legal lane_spread and 8 windows not flagged",
+          not any("not reconcilable" in x for x in _f38), str(_f38)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

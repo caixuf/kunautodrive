@@ -219,6 +219,9 @@ static void test_traffic_density_parse_windows(void) {
         "{\"start\":70,\"end\":80}",
         "{\"start\":0,\"end\":30,\"multiplier\":1e308}",
         "{\"start\":-1e308,\"end\":1e308,\"multiplier\":2.0}",
+        /* ⑩ R7: 未知键/重复键与 evaluator 同口径拒绝 */
+        "{\"start\":0,\"end\":30,\"multiplier\":2.0,\"multipiler\":3.0}",
+        "{\"start\":0,\"start\":5,\"end\":30,\"multiplier\":2.0}",
     };
     for (size_t bi = 0; bi < sizeof(bad_windows) / sizeof(bad_windows[0]);
          bi++) {
@@ -231,6 +234,25 @@ static void test_traffic_density_parse_windows(void) {
         ScenarioConfig* bad = scenario_load(path);
         ASSERT(bad == NULL,
                "invalid density window %zu must refuse load", bi);
+        if (bad) scenario_free(bad);
+    }
+    /* ⑩ R7: 9 条窗超容量 8 拒绝（evaluator 同口径） */
+    {
+        char buf[1024];
+        int off = snprintf(buf, sizeof(buf),
+            "{\"name\":\"td_9win\",\"actors\":[],"
+            "\"traffic_density\":{\"cars_per_km\":12,\"time_windows\":[");
+        for (int wi = 0; wi < 9 && off > 0 &&
+             (size_t)off < sizeof(buf); wi++) {
+            off += snprintf(buf + off, sizeof(buf) - (size_t)off,
+                "%s{\"start\":%d,\"end\":%d,\"multiplier\":1.0}",
+                wi ? "," : "", wi * 10, wi * 10 + 5);
+        }
+        if (off > 0 && (size_t)off < sizeof(buf))
+            snprintf(buf + off, sizeof(buf) - (size_t)off, "]}}");
+        write_file(path, buf);
+        ScenarioConfig* bad = scenario_load(path);
+        ASSERT(bad == NULL, "9 density windows over capacity must refuse");
         if (bad) scenario_free(bad);
     }
     unlink(path);

@@ -405,6 +405,25 @@ static int parse_density_windows(const cJSON* arr,
     cJSON_ArrayForEach(item, arr) {
         if (n >= cap) return -1;
         if (!cJSON_IsObject(item)) return -1;
+        /* ⑩ R7: 窗内未知键/重复键拒绝（与 evaluator 同口径定案）。
+         * 未知键旧口径静默忽略——multiplier 拼成近亲键时缺字段
+         * 虽已拒绝，但多写一个 typo 键与正确键并存时声明≠实际；
+         * 重复键 cJSON 取首个、Python json 取末个，loader 与
+         * evaluator 会读到两个不同的窗。 */
+        {
+            int seen_start = 0, seen_end = 0, seen_mult = 0;
+            const cJSON* child = NULL;
+            cJSON_ArrayForEach(child, item) {
+                if (!child->string) return -1;
+                if (strcmp(child->string, "start") == 0) seen_start++;
+                else if (strcmp(child->string, "end") == 0) seen_end++;
+                else if (strcmp(child->string, "multiplier") == 0)
+                    seen_mult++;
+                else return -1;
+            }
+            if (seen_start != 1 || seen_end != 1 || seen_mult != 1)
+                return -1;
+        }
         const cJSON* j_start = cJSON_GetObjectItemCaseSensitive(item, "start");
         const cJSON* j_end   = cJSON_GetObjectItemCaseSensitive(item, "end");
         const cJSON* j_mult  = cJSON_GetObjectItemCaseSensitive(item, "multiplier");
