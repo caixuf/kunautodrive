@@ -68,8 +68,9 @@ extern "C" {
 #define LOC_REASON_SPEED_CHECK_ABSTAIN   "speed_check_abstain"
 #define LOC_REASON_HEADING_CHECK_ABSTAIN "heading_check_abstain"
 #define LOC_REASON_GATED_RATIO_ABSTAIN   "gated_ratio_abstain"
+#define LOC_REASON_COVARIANCE_ABSTAIN    "covariance_abstain"
 
-#define LOC_MAX_REASONS 10  /* 含 3 个弃权码，防截断丢 critical */
+#define LOC_MAX_REASONS 11  /* 含 4 个弃权码，防截断丢 critical */
 
 typedef struct {
     /* 输入：各源龄期（ms），<0 = 该源从未到达 */
@@ -98,7 +99,9 @@ typedef struct {
 
     /* 输入：滤波器健康度。has_gated_ratio=false = 窗内观测不足弃权，
      * assess 报 gated_ratio_abstain（非 critical）；发布面 gated_ratio
-     * 字段此时缺席，缺席 = 弃权，不得按 0 读。 */
+     * 字段此时缺席，缺席 = 弃权，不得按 0 读。has_cov_trace=false 同理
+     * 报 covariance_abstain。两弃权码只在至少一源可用时报（⑫ R4）：
+     * 全源丢失时 critical 已定案，弃权只是噪声，与交叉弃权同口径。 */
     bool   has_gated_ratio;
     double gated_ratio;      /* 被 χ² 拒绝的观测占比 [0,1] */
     bool   has_cov_trace;

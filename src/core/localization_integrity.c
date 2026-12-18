@@ -124,16 +124,23 @@ void localization_assess(LocalizationIntegrity* out) {
      * critical，不许以「小于上限」放行（⑫ R2 可靠性席 G1 亲跑实锤
      * cov_trace=-5 曾判 trustworthy）。 */
     if (!out->has_gated_ratio) {
-        /* 窗内观测不足：弃权显形，发布面字段缺席不得读成占比 0 */
-        LOC_ADD_REASON(LOC_REASON_GATED_RATIO_ABSTAIN);
+        /* 窗内观测不足：弃权显形，发布面字段缺席不得读成占比 0。
+         * 全源丢失时不报（⑫ R4）：critical 已定案，弃权是噪声，
+         * 与交叉弃权「单源不报」同口径。 */
+        if (gps_ok || position_ok)
+            LOC_ADD_REASON(LOC_REASON_GATED_RATIO_ABSTAIN);
     } else if (!isfinite(out->gated_ratio) || out->gated_ratio < 0.0 ||
                out->gated_ratio > LOC_GATED_RATIO_MAX) {
         LOC_ADD_REASON(LOC_REASON_FILTER_GATED);
         out->critical = true;
     }
-    if (out->has_cov_trace &&
-        (!isfinite(out->cov_trace) || out->cov_trace < 0.0 ||
-         out->cov_trace > LOC_COV_TRACE_MAX)) {
+    if (!out->has_cov_trace) {
+        /* cov 缺席 = 健康度证据缺席，弃权显形不冒充协方差小（⑫ R4，
+         * 与 gated 弃权对称；全源丢失时同理不报噪声） */
+        if (gps_ok || position_ok)
+            LOC_ADD_REASON(LOC_REASON_COVARIANCE_ABSTAIN);
+    } else if (!isfinite(out->cov_trace) || out->cov_trace < 0.0 ||
+               out->cov_trace > LOC_COV_TRACE_MAX) {
         LOC_ADD_REASON(LOC_REASON_COVARIANCE_GROWN);
         out->critical = true;
     }

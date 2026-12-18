@@ -215,6 +215,23 @@ static void test_abstain_surfaces_in_reasons(void) {
     localization_assess(&li);
     CHECK(!has_reason(&li, LOC_REASON_SPEED_CHECK_ABSTAIN),
           "single source must not report cross-check abstain");
+    /* cov 缺席弃权显形（⑫ R4，与 gated 对称） */
+    li = fresh();
+    li.has_gated_ratio = true; li.gated_ratio = 0.0;
+    li.has_speed_check = true; li.speed_ok = true;
+    li.has_heading_check = true; li.heading_ok = true;
+    localization_assess(&li);
+    CHECK(li.trustworthy && has_reason(&li, LOC_REASON_COVARIANCE_ABSTAIN) &&
+          !has_reason(&li, LOC_REASON_OK),
+          "cov abstain must surface, not ok");
+    /* 全源丢失不报弃权噪声（⑫ R4） */
+    li = fresh();
+    li.gps_age_ms = 5000.0; li.lidar_age_ms = 5000.0;
+    localization_assess(&li);
+    CHECK(li.critical && has_reason(&li, LOC_REASON_ALL_SOURCES_LOST) &&
+          !has_reason(&li, LOC_REASON_GATED_RATIO_ABSTAIN) &&
+          !has_reason(&li, LOC_REASON_COVARIANCE_ABSTAIN),
+          "all-lost must not report abstain noise");
 }
 
 static void test_escalation_debounce(void) {

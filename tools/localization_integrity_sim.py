@@ -65,6 +65,7 @@ REASON_INVALID_INPUT    = "invalid_input"
 REASON_SPEED_CHECK_ABSTAIN   = "speed_check_abstain"
 REASON_HEADING_CHECK_ABSTAIN = "heading_check_abstain"
 REASON_GATED_RATIO_ABSTAIN   = "gated_ratio_abstain"
+REASON_COVARIANCE_ABSTAIN    = "covariance_abstain"
 
 # 会导致"定位不可信"的原因（→ 应触发 DEGRADE_REASON_LOCALIZATION）
 CRITICAL_REASONS = (
@@ -173,13 +174,17 @@ def assess_integrity(gps_age_ms, lidar_age_ms, speed_check, heading_check,
     # 负 cov/负占比 = 滤波器/记账已坏，不是"很健康"（与 C 侧同口径；
     # gated_ratio 输入为调用方滑动窗占比，窗记账在 C 侧 loc_gated_window_ratio）
     if gated_ratio is None:
-        reasons.append(REASON_GATED_RATIO_ABSTAIN)
+        # 全源丢失时不报弃权噪声，与交叉弃权同口径（⑫ R4）
+        if gps_ok or position_ok:
+            reasons.append(REASON_GATED_RATIO_ABSTAIN)
     elif (not math.isfinite(gated_ratio) or gated_ratio < 0.0
           or gated_ratio > p["gated_ratio_max"]):
         reasons.append(REASON_FILTER_GATED)
-    if cov_trace is not None and (not math.isfinite(cov_trace)
-                                  or cov_trace < 0.0
-                                  or cov_trace > p["cov_trace_max"]):
+    if cov_trace is None:
+        if gps_ok or position_ok:
+            reasons.append(REASON_COVARIANCE_ABSTAIN)
+    elif (not math.isfinite(cov_trace) or cov_trace < 0.0
+          or cov_trace > p["cov_trace_max"]):
         reasons.append(REASON_COVARIANCE_GROWN)
 
     critical = [r for r in reasons if r in CRITICAL_REASONS]
@@ -302,6 +307,12 @@ def run_all():
     ok, reasons = scenario_all_sources_lost()
     if ok or REASON_ALL_SOURCES_LOST not in reasons:
         failures.append(f"both sources lost must be critical, got ok={ok} {reasons}")
+    if REASON_GATED_RATIO_ABSTAIN in reasons or REASON_COVARIANCE_ABSTAIN in reasons:
+        failures.append(f"all-lost must not report abstain noise, got {reasons}")
+    # cov 缺席 = 健康度证据缺席，弃权显形不冒充协方差小
+    ok, reasons = assess_integrity(20.0, 20.0, {"ok": True}, {"ok": True}, 0.0, None)
+    if not ok or REASON_COVARIANCE_ABSTAIN not in reasons or REASON_OK in reasons:
+        failures.append(f"cov abstain must surface, got {ok} {reasons}")
 
     ok, reasons = scenario_speed_mismatch()
     if ok or REASON_SPEED_MISMATCH not in reasons:

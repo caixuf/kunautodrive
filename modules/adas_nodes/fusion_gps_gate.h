@@ -3,6 +3,8 @@
 
 #include <math.h>
 
+#include "content_range_gate.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,7 +22,8 @@ static inline int fusion_gps_observation_plausible(
     int has_converged_state)
 {
     if (!isfinite(gps_speed_mps)) return 0;
-    if (gps_speed_mps < -5.0 || gps_speed_mps > 55.0) return 0;
+    if (gps_speed_mps < GATE_EGO_SPEED_MIN_MPS ||
+        gps_speed_mps > GATE_EGO_SPEED_MAX_MPS) return 0;
     if (has_converged_state && fabs(gps_speed_mps - fused_speed_mps) > 10.0) {
         return 0;
     }
@@ -31,7 +34,8 @@ static inline int fusion_gps_observation_plausible(
 static inline int fusion_gps_heading_plausible(double gps_heading_deg)
 {
     return isfinite(gps_heading_deg) &&
-           gps_heading_deg >= -720.0 && gps_heading_deg <= 720.0;
+           gps_heading_deg >= -GATE_GPS_HEADING_ABS_MAX_DEG &&
+           gps_heading_deg <= GATE_GPS_HEADING_ABS_MAX_DEG;
 }
 
 #ifdef __cplusplus

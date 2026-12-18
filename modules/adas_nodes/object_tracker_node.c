@@ -21,6 +21,7 @@
 #include "logger.h"
 #include "clock_service.h"
 #include "degrade_ladder.h"   /* L3-P2 看门狗 */
+#include "content_range_gate.h" /* 量程单源（⑫ R4） */
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -42,18 +43,16 @@
 /* 输入过期阈值：与定位完整性 LOC_SOURCE_STALE_MS 同口径。超龄后 misses
  * 照常累计、轨迹 coasting 到期删除，旧目标不得无限外推续命。 */
 #define TRACKER_INPUT_STALE_MS 500.0
-/* 内容量程门（⑫ R3）：只查有限挡不住 1e308 坐标/负车速刷活龄期。
- * 车速量程与 fusion GPS 门同口径 [-5,55]（倒车小负值合法）；世界坐标
- * 上限 1e6 m 远超场景尺度；航向容忍累积角但拒离谱值。 */
-#define TRACKER_EGO_POS_MAX_M    1.0e6
-#define TRACKER_EGO_SPEED_MIN    (-5.0)
-#define TRACKER_EGO_SPEED_MAX    55.0
-#define TRACKER_HEADING_ABS_MAX  100.0
-/* obstacle 车体系量程：感知距离/相对速度/尺寸的物理上限 */
-#define TRACKER_OBS_POS_MAX_M    1000.0
-#define TRACKER_OBS_VEL_MAX_MPS  100.0
-#define TRACKER_OBS_Z_MAX_M      100.0
-#define TRACKER_OBS_DIM_MAX_M    50.0
+/* 内容量程门（⑫ R3，R4 单源）：数值只在 content_range_gate.h 定义
+ * 一份，此处本地名别名引用，与 prediction/fusion GPS 门同源。 */
+#define TRACKER_EGO_POS_MAX_M    GATE_EGO_POS_MAX_M
+#define TRACKER_EGO_SPEED_MIN    GATE_EGO_SPEED_MIN_MPS
+#define TRACKER_EGO_SPEED_MAX    GATE_EGO_SPEED_MAX_MPS
+#define TRACKER_HEADING_ABS_MAX  GATE_HEADING_ABS_MAX_RAD
+#define TRACKER_OBS_POS_MAX_M    GATE_OBJ_POS_MAX_M
+#define TRACKER_OBS_VEL_MAX_MPS  GATE_OBJ_VEL_MAX_MPS
+#define TRACKER_OBS_Z_MAX_M      GATE_OBJ_Z_MAX_M
+#define TRACKER_OBS_DIM_MAX_M    GATE_OBJ_DIM_MAX_M
 
 /* ── Per-track static classification state ───────────────────── */
 typedef struct {
