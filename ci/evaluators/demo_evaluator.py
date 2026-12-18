@@ -3965,10 +3965,18 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                         # 在触发前 1s、下降后增长区间本身合格
                         # 基线（单区间 >=2 或 >=2 个区间，窗口/
                         # flat/覆盖同基线口径），且宽限增长不
-                        # 超过触发前已重涨量——低频确立后宽限
-                        # 爆发同样不豁免。未确立时宽限增长整段
-                        # 计，触发前微增长不抵扣；宽限零增长
-                        # （微增长后触发即停）不误杀。
+                        # 超过豁免上限——低频确立后宽限爆发同样
+                        # 不豁免。未确立时宽限增长整段计，触发
+                        # 前微增长不抵扣；宽限零增长（微增长后
+                        # 触发即停）不误杀。
+                        # ⑩ R12: 豁免上限只认合格区间增长之和，
+                        # 不认下降后总重涨量——旧口径不合格大
+                        # 增长（增长后沉默 >= flat_max、零时长
+                        # 跳变、区间起点在基线窗外）也能抬高
+                        # 上限，小合格区间确立写者后宽限爆发
+                        # 80 被整段豁免（两席亲跑）。确立证据
+                        # 与豁免额度同源：只有证明了临近发布
+                        # 的区间才给额度。
                         _seg_best = (0.0, 0.0, 0.0)
                         if _win_ok:
                             _a_idx = max(
@@ -3999,13 +4007,10 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                      < _pubs[_j - 1][1]),
                                     default=-1)
                                 if _decl >= 1:
-                                    _v = _pubs[_decl][1]
                                     _pre_value = _pubs[_pre_idx][1]
                                     _peak = max(
                                         _p for _t, _p in
                                         _pubs[_pre_idx + 1:_a_idx + 1])
-                                    _pre_growth = max(
-                                        0.0, _pre_value - _v)
                                     _grace_growth = max(
                                         0.0, _peak - _pre_value)
                                     _decl_qual = []
@@ -4030,8 +4035,12 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                                  for _g in _decl_qual)
                                              or len(_decl_qual) >= 2))
                                     if _established:
+                                        # 上限 = 合格区间增长之和
+                                        # （下降后无再下降，合格
+                                        # 区间互不重叠，和不超过
+                                        # 总重涨量）。
                                         _excess = (_grace_growth
-                                                   - _pre_growth)
+                                                   - sum(_decl_qual))
                                         if _excess > _seg_best[0]:
                                             _seg_best = (
                                                 _excess,

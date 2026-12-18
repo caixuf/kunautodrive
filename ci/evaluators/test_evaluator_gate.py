@@ -1515,6 +1515,82 @@ def run_all_checks() -> int:
     check("established writer grace growth past pre-growth FAILs",
           any("kept publishing" in x for x in _f42), str(_f42)[:300])
 
+    print("\n[43] ⑩ R12 负例：豁免上限只认合格区间增长")
+    # 不合格大增长抬上限：下降后 6.5->6.6s 涨 80，但增长后
+    # 沉默到触发 1.4s >= flat_max，该区间不合格；真正合格
+    # 的只有 7.5->8s 的 +2。旧口径上限取下降后总重涨量
+    # 82，宽限爆发 80 被整段豁免；上限绑合格区间后只豁免
+    # 2，超出部分判换代重涨 FAIL。
+    _f43 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0),
+                       (6.6, 80), (7.5, 80), (8, 82), (9, 162),
+                       (10, 162), (12, 162), (15, 162), (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("stale unqualified growth cannot raise grace cap",
+          any("kept publishing" in x for x in _f43), str(_f43)[:300])
+    # 对照：同形态宽限增长恰为合格区间量 2，普通排空成立
+    _f43 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0),
+                       (6.6, 80), (7.5, 80), (8, 82), (9, 84),
+                       (10, 84), (12, 84), (15, 84), (19, 84)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("grace growth up to qualified growth proves fault",
+          not any("fault occurrence" in x for x in _f43),
+          str(_f43)[:300])
+    # 零时长跳变抬上限：同时间戳 0->80 不是发布基线区间，
+    # 不能给宽限爆发 80 充当豁免额度
+    _f43 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0),
+                       (6.5, 80), (7.5, 80), (8, 82), (9, 162),
+                       (10, 162), (12, 162), (15, 162), (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("zero-duration jump cannot raise grace cap",
+          any("kept publishing" in x for x in _f43), str(_f43)[:300])
+    # 区间起点在基线窗外抬上限：5.4->7.9s 的 +80 增长时机
+    # 不可知（可能全在窗外），合格的只有 7.9->8s 的 +2
+    _f43 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (4, 100), (5, 0), (5.4, 0),
+                       (7.9, 80), (8, 82), (9, 162), (10, 162),
+                       (12, 162), (15, 162), (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("growth interval starting before window cannot raise cap",
+          any("kept publishing" in x for x in _f43), str(_f43)[:300])
+    # 上限是合格区间之和不是单区间最大值：两个合格 +1
+    # 区间确立低频写者，宽限增长 3 超出合格总量 2 判 FAIL
+    _f43 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0),
+                       (6.6, 80), (7.2, 81), (8, 82), (9, 85),
+                       (10, 85), (12, 85), (15, 85), (19, 85)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("grace cap is sum of qualified intervals, past it FAILs",
+          any("kept publishing" in x for x in _f43), str(_f43)[:300])
+    # 对照：宽限增长恰为两个合格区间总量 2，成立不误杀
+    _f43 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0),
+                       (6.6, 80), (7.2, 81), (8, 82), (9, 84),
+                       (10, 84), (12, 84), (15, 84), (19, 84)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("grace growth up to qualified interval sum proves fault",
+          not any("fault occurrence" in x for x in _f43),
+          str(_f43)[:300])
+    # 不合格跳变在合格区间之后：合格 +2 先确立，触发点同
+    # 时间戳再跳 +80，顺序换位同样不给豁免额度
+    _f43 = _score34(
+        _scn_fault,
+        _fault_custom([(0, 0), (5, 50), (6, 100), (6.5, 0),
+                       (7.4, 0), (7.9, 2), (8, 2), (8, 82),
+                       (9, 162), (10, 162), (12, 162), (15, 162),
+                       (19, 162)]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("zero-duration jump after qualified interval raises no cap",
+          any("kept publishing" in x for x in _f43), str(_f43)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:
