@@ -908,7 +908,16 @@ def main() -> int:
                             "to resolve against (unscannable)")
                         continue
                     inc_path = base_dir / inc_path
-                inc_path = Path(os.path.normpath(inc_path))
+                # 读取落点绑父目录真实位置（R13 可靠性 H2）：
+                # CMake 按文件系统解析 include 路径，词法
+                # normpath 在 linkdir/../evil.json 形态与 CMake
+                # 分叉（scanner 扫干净文件、CMake 加载
+                # real/evil.json）。父目录 realpath 后拼末级
+                # 文件名：父目录的符号链接与 .. 按文件系统
+                # 解析，末级符号链接文件保留逻辑父目录
+                # （R12 上下文语义同时成立）。
+                inc_path = Path(os.path.realpath(inc_path.parent)) \
+                    / inc_path.name
                 # 身份绑 realpath：符号链接环（loop -> .）与
                 # ./a/../a 别名都归一到同一文件，环当场点名；
                 # 已扫文件（菱形共享子文件）跳过，不指数重扫。
@@ -931,8 +940,23 @@ def main() -> int:
                         f"({inc_path}); unscannable preset include")
                     continue
                 _visited.add(visit_key)
+                try:
+                    _inc_text = inc_path.read_text(
+                        encoding="utf-8-sig")
+                except UnicodeDecodeError:
+                    # 非法 UTF-8 点名 fail-closed（R13 可靠性
+                    # G1），不抛 traceback——与深层 JSON 同口径。
+                    probs.append(
+                        f"{label} include '{inc}' is not valid "
+                        "UTF-8 (unscannable, fail-closed)")
+                    continue
+                except OSError as _exc:
+                    probs.append(
+                        f"{label} include '{inc}' unreadable "
+                        f"({_exc}); unscannable preset include")
+                    continue
                 probs += preset_problems(
-                    inc_path.read_text(encoding="utf-8-sig"),
+                    _inc_text,
                     f"{label}>{inc_path.name}", inc_path.parent,
                     _ancestors | {inc_id}, _visited, _depth + 1)
             return probs
@@ -1017,20 +1041,73 @@ def main() -> int:
                 re.IGNORECASE)
             # 通配清除（Env:KUN_*）不含完整变量名，也须进白名单
             # 判定；Variable: 驱动器形态同理。
+            # 构造名（R13 架构 G2）：'strict'+'Args'、
+            # 'KUN_STRICT_'+'DEPS' 拼接不含完整提及串，同样
+            # 进白名单判定（命中不了允许形态即报）。
             mention = re.compile(
                 r"strictArgs|cfgArgs|KUN_STRICT_DEPS|Env:KUN|"
-                r"Variable:(?:strictArgs|cfgArgs)", re.IGNORECASE)
+                r"Variable:(?:strictArgs|cfgArgs)|"
+                r"['\"]strict['\"]\s*\+|\+\s*['\"]Args['\"]|"
+                r"['\"]cfg['\"]\s*\+|"
+                r"KUN_STRICT_['\"]\s*\+|\+\s*['\"]DEPS['\"]",
+                re.IGNORECASE)
+            # --toolchain / -C 元素（R13 可靠性 H1）：cfgArgs 里
+            # "--toolchain=evil.cmake"、"--toolchain" 分开元素、
+            # "-C","evil.cmake" 此前只认 CMAKE_TOOLCHAIN_FILE
+            # 拼写全放行，toolchain/cache 脚本可在契约前擦 env
+            # + FORCE opt-in 自证。-C 须是独立元素或 -C<file>.cmake
+            # 连写，不误伤 -DCMAKE_C_COMPILER（-C 后是 MAKE）。
             forbidden_elem = re.compile(
                 r"CMAKE_TOOLCHAIN_FILE|CMAKE_PROJECT_(?:TOP_LEVEL_)?"
                 r"INCLUDES?(?:_BEFORE)?|-U\s*\S*KUN|"
-                r"KUN_ALLOW_(?:UNVERIFIED|CUSTOM)", re.IGNORECASE)
+                r"KUN_ALLOW_(?:UNVERIFIED|CUSTOM)|"
+                r"--toolchain\b|"
+                r"(?<![\w-])-C(?=[\s\"',)\]]|$)|"
+                r"(?<![\w-])-C[\w./\\-]+\.cmake\b",
+                re.IGNORECASE)
+            def strip_comment(stmt: str) -> str:
+                # 行尾注释（引号外 #）不进判定（R13 架构 G3：
+                # 注释提及 strictArgs 曾误报）；引号内 # 保留。
+                quote = ""
+                for i, ch in enumerate(stmt):
+                    if quote:
+                        if ch == quote:
+                            quote = ""
+                    elif ch in "\"'":
+                        quote = ch
+                    elif ch == "#" and (i == 0
+                                        or stmt[i - 1] in " \t"):
+                        return stmt[:i].rstrip()
+                return stmt
+
+            def kun_residue(text: str) -> bool:
+                # 逐元素判定（R13 双席 G1/H1）：剥掉全部合法
+                # 转发元素后仍残留 KUN_STRICT_DEPS 提及即非
+                # canonical——ON+OFF 混排、Trim+ON+OFF、
+                # 间接 $x、无 Trim env 全在此列。旧计数口径
+                # kun_hits<=2*kun_ok 允许每个 ON 附带一个 OFF，
+                # CMake 后 -D 胜出关 strict 而 gate 全绿。
+                return "KUN_STRICT_DEPS" in \
+                    kun_elem.sub("", text).upper()
+
             strict_src = False
             cfg_src = False
             for ln in logical:
                 for stmt in split_stmts(ln):
                     if not mention.search(stmt):
                         continue
-                    s = stmt.strip()
+                    s = strip_comment(stmt.strip())
+                    if not s or not mention.search(s):
+                        continue
+                    # 纯日志提及不误报（R13 可靠性 G2）：
+                    # Write-Host "strictArgs ready" 无赋值无
+                    # 子表达式，只是字符串。
+                    if re.fullmatch(
+                            r"Write-(?:Host|Output|Verbose|Debug|"
+                            r"Information)\s+(?:-Object\s+)?"
+                            r"[\"'][^\"'$]*[\"']", s,
+                            re.IGNORECASE):
+                        continue
                     # env 只读条件：if ($env:KUN_STRICT_DEPS -and
                     # $env:KUN_STRICT_DEPS.Trim()) —— 无赋值。
                     if re.fullmatch(
@@ -1057,12 +1134,8 @@ def main() -> int:
                                 f"toolchain/project-include/-U/opt-out "
                                 f"element: {s[:80]}")
                             continue
-                        kun_hits = len(re.findall(
-                            r"KUN_STRICT_DEPS", rhs, re.IGNORECASE))
                         kun_ok = len(kun_elem.findall(rhs))
-                        # env 转发元素内 KUN 出现 2 次（-D 名 + env
-                        # 名），字面 ON 出现 1 次；多出的提及即
-                        # 非 canonical 值（$x 间接/无 Trim/异值）。
+                        kun_bad = kun_residue(rhs)
                         if var == "strictargs":
                             if op == "=" and not strict_src and \
                                     re.fullmatch(r"@\(\s*\)", rhs):
@@ -1071,7 +1144,7 @@ def main() -> int:
                             if re.fullmatch(
                                     r"@\(\s*[\"'][^\"']*[\"']\s*\)|"
                                     r"[\"'][^\"']*[\"']", rhs) and \
-                                    kun_ok == 1 and kun_hits in (1, 2):
+                                    kun_ok == 1 and not kun_bad:
                                 strict_src = True
                                 continue
                             probs.append(
@@ -1086,9 +1159,7 @@ def main() -> int:
                         has_strict_ref = bool(re.search(
                             r"\$strictArgs\b", rhs, re.IGNORECASE))
                         is_src = has_strict_ref or kun_ok >= 1
-                        if kun_hits and not (
-                                kun_ok >= 1 and
-                                kun_hits <= 2 * kun_ok):
+                        if kun_bad:
                             probs.append(
                                 f"{label} $cfgArgs strict value is "
                                 f"not literal-ON/env-Trim: {s[:80]}")
@@ -1115,8 +1186,24 @@ def main() -> int:
                                 r"[@$](?:strictArgs|cfgArgs)\b", s,
                                 re.IGNORECASE) and \
                             not forbidden_elem.search(s) and \
-                            ("KUN_STRICT_DEPS" not in s.upper()
-                             or kun_elem.search(s)):
+                            not kun_residue(s):
+                        # 来源/使用顺序（R13 架构 G3）：使用行在
+                        # 转发赋值之前，运行时 strict 未转发，
+                        # 不许靠 env 对账兜底放行。
+                        if re.search(r"[@$]strictArgs\b", s,
+                                     re.IGNORECASE) \
+                                and not strict_src:
+                            probs.append(
+                                f"{label} cmake uses $strictArgs "
+                                "before its forwarding assignment: "
+                                f"{s[:80]}")
+                        elif re.search(r"@cfgArgs\b", s,
+                                       re.IGNORECASE) \
+                                and not cfg_src:
+                            probs.append(
+                                f"{label} cmake uses @cfgArgs "
+                                "before its strict forwarding "
+                                f"source: {s[:80]}")
                         continue
                     probs.append(
                         f"{label} non-canonical strictArgs/cfgArgs/"
@@ -1341,6 +1428,47 @@ def main() -> int:
                 problems.append(
                     f"preset deep JSON not named fail-closed: "
                     f"{_probs}")
+            # R13 可靠性 H2：linkdir/../evil.json 词法 normpath
+            # 落到干净文件、CMake 文件系统解析落到 real/evil
+            # ——读取落点须绑父目录 realpath。干净对照同形态
+            # 不误报（real/clean 干净、词法落点反而 evil）。
+            try:
+                _ld = _tdp / "linkctx"
+                (_ld / "real" / "sub").mkdir(parents=True)
+                (_ld / "real" / "evil.json").write_text(
+                    '{"configurePresets":[{"name":"evil",'
+                    '"toolchainFile":"evil.cmake"}]}')
+                (_ld / "evil.json").write_text(
+                    '{"configurePresets":[{"name":"ok"}]}')
+                (_ld / "real" / "clean.json").write_text(
+                    '{"configurePresets":[{"name":"ok"}]}')
+                (_ld / "clean.json").write_text(
+                    '{"configurePresets":[{"name":"evil",'
+                    '"toolchainFile":"evil.cmake"}]}')
+                os.symlink(_ld / "real" / "sub", _ld / "linkdir",
+                           target_is_directory=True)
+                if not preset_problems(
+                        '{"include":["linkdir/../evil.json"]}',
+                        "synth", _ld):
+                    problems.append(
+                        "preset linkdir/../evil scanned lexical "
+                        "clean file, missed filesystem evil")
+                if preset_problems(
+                        '{"include":["linkdir/../clean.json"]}',
+                        "synth", _ld):
+                    problems.append(
+                        "preset linkdir/../clean false-positive "
+                        "(lexical evil scanned instead)")
+            except OSError:
+                pass  # 无 symlink 权限跳过，父目录 realpath 口径不变
+            # R13 可靠性 G1：非法 UTF-8 的 included preset 点名
+            # fail-closed，不抛 UnicodeDecodeError traceback。
+            (_tdp / "bad-utf8.json").write_bytes(b'{"a":"\xff"}')
+            _probs = preset_problems(
+                '{"include":["bad-utf8.json"]}', "synth", _tdp)
+            if not any("UTF-8" in _p for _p in _probs):
+                problems.append(
+                    f"preset invalid UTF-8 not named: {_probs}")
         # R11 ps1 查值自测：R10 四假过形态 + env 清除必须被抓，
         # 字面 ON / env Trim 转发 / += 字符串追加 / cfgArgs 无关
         # 追加不误报（架构 G4 的 += 误报一并修）。
@@ -1424,6 +1552,46 @@ def main() -> int:
                 'cmake --preset x @strictArgs\n',
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 'Remove-Item Variable:strictArgs\n'
+                'cmake --preset x @strictArgs\n',
+                # R13 双席：ON+OFF 同语句混排（旧计数口径
+                # kun_hits<=2*kun_ok 放行，后 -D 胜出关 strict）。
+                '$cfgArgs = @("-S", ".", "-DKUN_STRICT_DEPS=ON", '
+                '"-DKUN_STRICT_DEPS=OFF")\n'
+                'cmake @cfgArgs\n',
+                '$cfgArgs = @("-DKUN_STRICT_DEPS='
+                '$($env:KUN_STRICT_DEPS.Trim())", '
+                '"-DKUN_STRICT_DEPS=OFF")\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake --preset x @strictArgs '
+                '-DKUN_STRICT_DEPS=OFF\n',
+                # R13 可靠性 H1：cfgArgs 塞 --toolchain/-C 元素
+                # （等号/分开元素两形态）。
+                '$cfgArgs = @("-S", ".", '
+                '"--toolchain=evil.cmake") + $strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                '$cfgArgs = @("-S", ".", "--toolchain", '
+                '"evil.cmake") + $strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                '$cfgArgs = @("-S", ".", "-C", "evil.cmake") '
+                '+ $strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                '$cfgArgs += "-Cevil.cmake"\n'
+                '$cfgArgs += $strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @cfgArgs\n',
+                # R13 架构 G3/G2：使用先于转发赋值、构造名拼接。
+                'cmake --preset x @strictArgs\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n',
+                "Set-Variable ('strict' + 'Args') "
+                '@("-DKUN_STRICT_DEPS=OFF")\n'
+                'cmake --preset x @strictArgs\n',
+                "[Environment]::SetEnvironmentVariable("
+                "'KUN_STRICT_' + 'DEPS', $null)\n"
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 'cmake --preset x @strictArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
@@ -1442,6 +1610,15 @@ def main() -> int:
                 '$strictArgs = @("-DKUN_STRICT_DEPS:BOOL=ON")\n'
                 '$cfgArgs = @("-S", ".") + $strictArgs\n'
                 '$cfgArgs += @("-DCMAKE_C_COMPILER=gcc")\n'
+                'cmake @cfgArgs\n',
+                # R13 可靠性 G2/架构 G3：纯日志提及与行尾注释
+                # 提及不误报。
+                'Write-Host "strictArgs ready"\n'
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON") '
+                '# strictArgs forward\n'
+                'cmake --preset x @strictArgs\n',
+                '$cfgArgs = @("-S", ".", '
+                '"-DKUN_STRICT_DEPS=ON")\n'
                 'cmake @cfgArgs\n']:
             if ps1_strict_problems(good_ps1, "synth.ps1"):
                 problems.append(
@@ -1465,8 +1642,16 @@ def main() -> int:
                 _preset_id = os.path.realpath(preset_path)
                 _preset_visited.add(
                     (_preset_id, os.path.realpath(ROOT)))
+                try:
+                    _preset_text = preset_path.read_text(
+                        encoding="utf-8-sig")
+                except UnicodeDecodeError:
+                    problems.append(
+                        f"{preset_name} is not valid UTF-8 "
+                        "(unscannable, fail-closed)")
+                    continue
                 problems += preset_problems(
-                    preset_path.read_text(encoding="utf-8-sig"),
+                    _preset_text,
                     preset_name, ROOT,
                     frozenset({_preset_id}), _preset_visited)
         for sf in script_files:
