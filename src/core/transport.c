@@ -73,7 +73,28 @@ struct Transport {
 
 /* ── 内部辅助 ────────────────────────────────────────────── */
 
+/* topic 身份域（⑭ R10）：与 message_bus 契约同口径，topic 必须
+ * 非空且至多 MSG_BUS_MAX_TOPIC_LEN-1 字节。空 topic 与 route 表
+ * 空槽标记（topic[0]=='\0'，R9 预留释放）不可区分，会被下一
+ * topic 复用覆盖登记；超长 topic 在 route/bus 里截断存储、却按
+ * 全名 strcmp 查找，同一 topic 重复订阅建多条 route 吃满表、
+ * publish/unsubscribe/route_type 永远匹配不上，且仅尾部不同的
+ * 两个 topic 在 bus 层碰撞误投。transport 全部公开入口在任何
+ * 副作用（route 预留、bus 订阅/发布、discovery 广播）之前统一
+ * 拒绝，不做截断别名。publish 侧 "*" 是订阅通配符、不是可发布
+ * topic，同口径拒绝（①b 契约）。 */
+static bool transport_topic_is_valid(const char* topic) {
+    if (!topic) return false;
+    size_t len = strnlen(topic, MSG_BUS_MAX_TOPIC_LEN);
+    return len > 0 && len < MSG_BUS_MAX_TOPIC_LEN;
+}
+
+static bool transport_publish_topic_is_valid(const char* topic) {
+    return transport_topic_is_valid(topic) && strcmp(topic, "*") != 0;
+}
+
 static TopicRoute* find_route(Transport* t, const char* topic) {
+    if (!transport_topic_is_valid(topic)) return NULL;
     for (int i = 0; i < t->route_count; i++) {
         if (t->routes[i].topic[0] != '\0' &&
             strcmp(t->routes[i].topic, topic) == 0)
@@ -83,6 +104,7 @@ static TopicRoute* find_route(Transport* t, const char* topic) {
 }
 
 static TopicRoute* find_or_create_route(Transport* t, const char* topic) {
+    if (!transport_topic_is_valid(topic)) return NULL;
     TopicRoute* r = find_route(t, topic);
     if (r) return r;
     /* 复用预留释放留下的空槽（⑭ R9），不让失败订阅永久吃容量。 */
@@ -260,7 +282,8 @@ void transport_stop(Transport* t) {
 }
 
 int transport_advertise(Transport* t, const char* topic, uint32_t type_id) {
-    if (!t || !topic) return ERR_INVALID_PARAM;
+    if (!t || !transport_publish_topic_is_valid(topic))
+        return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&t->mutex);
     TopicRoute* r = find_or_create_route(t, topic);
@@ -307,7 +330,8 @@ int transport_advertise(Transport* t, const char* topic, uint32_t type_id) {
 
 int transport_publish(Transport* t, const char* topic,
                       const void* data, uint32_t size) {
-    if (!t || !topic) return ERR_INVALID_PARAM;
+    if (!t || !transport_publish_topic_is_valid(topic))
+        return ERR_INVALID_PARAM;
 
     /* ── L3-P2 故障注入（单点收口）─────────────────────────────
      * 全仓每个节点的发布都经由本函数（含 publish_loaned 的转发路径），
@@ -343,7 +367,9 @@ int transport_publish_loaned(Transport* t, const char* topic,
                              void* data, uint32_t size,
                              void (*release_fn)(void*, void*),
                              void* release_user_data) {
-    if (!t || !topic || !data || size == 0 || !release_fn)
+    /* 身份域拒绝不释放借用缓冲：失败时所有权仍归调用方（头文件契约）。 */
+    if (!t || !transport_publish_topic_is_valid(topic) || !data ||
+        size == 0 || !release_fn)
         return ERR_INVALID_PARAM;
 
     /* L3-P2：注入判定必须**早于**此处的 ROUTE_LOCAL 快路径 —— 后者直接走
@@ -376,7 +402,8 @@ int transport_loan_begin(Transport* t, uint32_t size, TransportLoan* out_loan) {
 
 int transport_loan_commit(Transport* t, const char* topic, const char* type_name,
                           TransportLoan* loan, uint32_t actual_size) {
-    if (!t || !t->bus || !topic || !loan || !loan->valid ||
+    if (!t || !t->bus || !transport_publish_topic_is_valid(topic) ||
+        !loan || !loan->valid ||
         actual_size == 0 || actual_size > loan->capacity) {
         return ERR_INVALID_PARAM;
     }
@@ -459,7 +486,8 @@ static void ipc_to_bus_relay(const Message* msg, void* user_data) {
 
 int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data) {
-    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
+    if (!t || !transport_topic_is_valid(topic) || !callback)
+        return ERR_INVALID_PARAM;
 
     /* route 预留先于 bus 订阅（⑭ R9，收 R8 架构席 G1）：R8 改成
      * bus 成功后才写 route 单槽，失败订阅不再覆写既有登记；但
@@ -550,7 +578,8 @@ int transport_subscribe(Transport* t, const char* topic,
 
 int transport_unsubscribe_ex(Transport* t, const char* topic,
                              MessageCallback callback, void* user_data) {
-    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
+    if (!t || !transport_topic_is_valid(topic) || !callback)
+        return ERR_INVALID_PARAM;
 
     /* 精确三元组退订 + 等待在途回调完成（message_bus_unsubscribe_ex
      * 语义）：返回后保证没有线程还会进入该回调，dlclose 才安全。 */
@@ -583,7 +612,8 @@ int transport_unsubscribe_ex(Transport* t, const char* topic,
 
 int transport_unsubscribe(Transport* t, const char* topic,
                           MessageCallback callback) {
-    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
+    if (!t || !transport_topic_is_valid(topic) || !callback)
+        return ERR_INVALID_PARAM;
     /* user_data 取 route 登记值走精确退订；route 未登记本回调时
      * 退回旧的 callback-only 匹配（存量调用方兼容）。 */
     void* user_data = NULL;
@@ -604,7 +634,7 @@ int transport_unsubscribe(Transport* t, const char* topic,
 }
 
 RouteType transport_route_type(Transport* t, const char* topic) {
-    if (!t || !topic) return ROUTE_LOCAL;
+    if (!t || !transport_topic_is_valid(topic)) return ROUTE_LOCAL;
     pthread_mutex_lock(&t->mutex);
     for (int i = 0; i < t->route_count; i++) {
         if (strcmp(t->routes[i].topic, topic) == 0) {

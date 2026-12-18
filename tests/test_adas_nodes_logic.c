@@ -1170,6 +1170,151 @@ static void test_safety_r9_route_reservation(void) {
     PASS();
 }
 
+
+/* ⑭ R10：空/超长 topic 身份域。route 表以 topic[0]=='\0' 标记
+ * 预留释放的空槽，空 topic 条目与空槽不可区分、会被下一 topic
+ * 复用覆盖；超长 topic 截断存储却按全名 strcmp 查找，重复订阅
+ * 建多条 route 吃满表、publish/unsubscribe 永远匹配不上，且仅
+ * 尾部不同的两个 topic 在 bus 层碰撞。transport 全部公开入口
+ * 须在副作用前拒绝空/≥64 字节 topic（publish 侧 "*" 同拒），
+ * 63 字节边界照常可用，拒绝后系统仍可用、route 容量不被吃。 */
+static int g_r10_release_count = 0;
+static void r10_release_cb(void* data, void* user_data) {
+    (void)data; (void)user_data;
+    g_r10_release_count++;
+}
+static void test_safety_r10_topic_identity_domain(void) {
+    TEST("safety R10: empty/overlong topic identity domain");
+    MessageBus* bus = message_bus_create("r10_topic");
+    ASSERT(bus != NULL, "bus create");
+    Transport* tr = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(tr != NULL, "transport create");
+
+    char topic63[MSG_BUS_MAX_TOPIC_LEN];
+    memset(topic63, 'a', sizeof(topic63) - 1);
+    topic63[sizeof(topic63) - 1] = '\0';          /* 恰 63 字节：合法边界 */
+    char topic64[MSG_BUS_MAX_TOPIC_LEN + 1];
+    memset(topic64, 'b', sizeof(topic64) - 1);
+    topic64[sizeof(topic64) - 1] = '\0';          /* 恰 64 字节：超长 */
+    char long_a[80], long_b[80];
+    memset(long_a, 'c', 63);
+    memcpy(long_a + 63, "/a", 3);                 /* 与 long_b 仅尾部不同 */
+    memset(long_b, 'c', 63);
+    memcpy(long_b + 63, "/b", 3);
+
+    /* bus 直订空/超长 topic（本分支 bus 尚接受）：transport 的
+     * publish/unsubscribe 拒绝不得投递、也不得拆掉 bus 既有订阅。 */
+    int count_empty = 0, count_long = 0, count63 = 0;
+    ASSERT_EQ(message_bus_subscribe(bus, "", r8_count_cb, &count_empty), 0,
+              "direct bus empty-topic subscriber");
+    ASSERT_EQ(message_bus_subscribe(bus, long_a, r8_count_cb, &count_long), 0,
+              "direct bus overlong-topic subscriber");
+
+    const char payload[] = "x";
+    /* 订阅/广播拒绝零副作用：反复拒绝不吃 route 容量、不进 bus */
+    for (int i = 0; i < 200; i++) {
+        ASSERT(transport_subscribe(tr, "", r8_count_cb, &count_empty) != 0,
+               "empty topic subscribe rejected");
+        ASSERT(transport_subscribe(tr, topic64, r8_count_cb, &count_long) != 0,
+               "64-byte topic subscribe rejected");
+        ASSERT(transport_subscribe(tr, long_a, r8_count_cb, &count_long) != 0,
+               "overlong topic subscribe rejected");
+        ASSERT(transport_advertise(tr, "", 0) != 0,
+               "empty topic advertise rejected");
+        ASSERT(transport_advertise(tr, long_b, 0) != 0,
+               "overlong topic advertise rejected");
+        ASSERT(transport_advertise(tr, "*", 0) != 0,
+               "wildcard advertise rejected");
+    }
+    /* 发布拒绝零投递（含仅尾部不同的 long_b 不得碰撞 long_a） */
+    ASSERT(transport_publish(tr, "", payload, sizeof(payload)) != 0,
+           "empty topic publish rejected");
+    ASSERT(transport_publish(tr, topic64, payload, sizeof(payload)) != 0,
+           "64-byte topic publish rejected");
+    ASSERT(transport_publish(tr, long_a, payload, sizeof(payload)) != 0,
+           "overlong topic publish rejected");
+    ASSERT(transport_publish(tr, long_b, payload, sizeof(payload)) != 0,
+           "tail-differing overlong publish rejected, no collision");
+    ASSERT(transport_publish(tr, "*", payload, sizeof(payload)) != 0,
+           "wildcard publish rejected");
+    /* loaned 身份域拒绝不释放 buffer（所有权仍归调用方） */
+    char loan_buf[8] = "loan";
+    g_r10_release_count = 0;
+    ASSERT(transport_publish_loaned(tr, long_a, loan_buf, sizeof(loan_buf),
+                                    r10_release_cb, NULL) != 0,
+           "overlong publish_loaned rejected");
+    ASSERT_EQ(g_r10_release_count, 0,
+              "rejected loaned buffer not released by transport");
+    /* 退订拒绝不拆 bus 既有订阅；route_type 无效 topic 回 LOCAL */
+    ASSERT(transport_unsubscribe_ex(tr, "", r8_count_cb, &count_empty) != 0,
+           "empty topic unsubscribe_ex rejected");
+    ASSERT(transport_unsubscribe(tr, long_a, r8_count_cb) != 0,
+           "overlong topic unsubscribe rejected");
+    ASSERT_EQ(transport_route_type(tr, ""), ROUTE_LOCAL,
+              "empty topic route_type LOCAL");
+    ASSERT_EQ(transport_route_type(tr, long_a), ROUTE_LOCAL,
+              "overlong topic route_type LOCAL");
+    usleep(100000);
+    ASSERT_EQ(count_empty, 0, "no delivery to empty-topic subscriber");
+    ASSERT_EQ(count_long, 0, "no delivery to overlong-topic subscriber");
+    message_bus_publish(bus, "", "r10_test", payload, sizeof(payload));
+    message_bus_publish(bus, long_a, "r10_test", payload, sizeof(payload));
+    for (int i = 0; i < 100 && (count_empty == 0 || count_long == 0); i++)
+        usleep(10000);
+    ASSERT_EQ(count_empty, 1, "bus empty subscription intact after rejects");
+    ASSERT_EQ(count_long, 1, "bus overlong subscription intact after rejects");
+
+    /* 63 字节边界全链路可用：订阅/发布/loaned/loan_commit/退订 */
+    ASSERT_EQ(transport_subscribe(tr, topic63, r8_count_cb, &count63), 0,
+              "63-byte topic subscribe ok after rejects");
+    ASSERT_EQ(transport_advertise(tr, topic63, 0), 0,
+              "63-byte topic advertise ok");
+    ASSERT_EQ(transport_publish(tr, topic63, payload, sizeof(payload)), 0,
+              "63-byte topic publish ok");
+    for (int i = 0; i < 100 && count63 == 0; i++) usleep(10000);
+    ASSERT_EQ(count63, 1, "63-byte subscriber receives");
+    ASSERT_EQ(transport_publish_loaned(tr, topic63, loan_buf,
+                                       sizeof(loan_buf),
+                                       r10_release_cb, NULL), 0,
+              "63-byte publish_loaned ok");
+    for (int i = 0; i < 100 && count63 < 2; i++) usleep(10000);
+    ASSERT_EQ(count63, 2, "63-byte loaned delivery");
+    for (int i = 0; i < 100 && g_r10_release_count == 0; i++) usleep(10000);
+    ASSERT_EQ(g_r10_release_count, 1, "accepted loaned buffer released once");
+    TransportLoan loan;
+    ASSERT_EQ(transport_loan_begin(tr, 16, &loan), 0, "loan begin");
+    memcpy(loan.ptr, payload, sizeof(payload));
+    ASSERT(transport_loan_commit(tr, long_a, NULL, &loan,
+                                 sizeof(payload)) != 0,
+           "overlong loan_commit rejected");
+    ASSERT(loan.valid, "rejected loan_commit keeps loan valid");
+    ASSERT_EQ(transport_loan_commit(tr, topic63, NULL, &loan,
+                                    sizeof(payload)), 0,
+              "63-byte loan_commit ok after reject");
+    for (int i = 0; i < 100 && count63 < 3; i++) usleep(10000);
+    ASSERT_EQ(count63, 3, "63-byte loan_commit delivery");
+    ASSERT_EQ(transport_unsubscribe_ex(tr, topic63, r8_count_cb, &count63), 0,
+              "63-byte unsubscribe_ex ok");
+    ASSERT_EQ(transport_publish(tr, topic63, payload, sizeof(payload)), 0,
+              "publish after unsubscribe still ok");
+    usleep(50000);
+    ASSERT_EQ(count63, 3, "no delivery after unsubscribe");
+
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "", r8_count_cb, &count_empty),
+              0, "cleanup empty bus subscription");
+    /* bus 直订超长 topic 按截断身份存储（本分支 bus 旧口径），
+     * 清理须用截断名——这正是 transport 拒绝超长、不让安全面
+     * 身份落进截断域的原因。 */
+    char trunc63[MSG_BUS_MAX_TOPIC_LEN];
+    memset(trunc63, 'c', sizeof(trunc63) - 1);
+    trunc63[sizeof(trunc63) - 1] = '\0';
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, trunc63, r8_count_cb, &count_long),
+              0, "cleanup overlong bus subscription via truncated identity");
+    transport_destroy(tr);
+    message_bus_destroy(bus);
+    PASS();
+}
+
 /* ⑭ R6 负例：manual 改发 raw_cmd 经 safety 出口后的下游存活口径。
  * safety 缺席时 raw 无人消费，manual 不得报健康假装驾驶。 */
 static void test_safety_r6_manual_downstream(void) {
@@ -3352,6 +3497,7 @@ int main(void) {
     test_safety_r7_init_rollback_unsubscribe();
     test_safety_r8_failed_subscribe_route_bridge();
     test_safety_r9_route_reservation();
+    test_safety_r10_topic_identity_domain();
     test_safety_r6_manual_downstream();
     test_pwm_nonfinite_fail_closed();
 

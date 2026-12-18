@@ -79,6 +79,17 @@ void transport_stop(Transport* t);
 /* 发布/订阅 — 与 message_bus 接口完全一致                    */
 /* ══════════════════════════════════════════════════════════ */
 
+/* topic 身份域（⑭ R10，与 message_bus 同口径）：topic 必须非空
+ * 且至多 MSG_BUS_MAX_TOPIC_LEN-1 字节；空/超长 topic 在全部
+ * 公开入口（advertise/publish/publish_loaned/loan_commit/
+ * subscribe/unsubscribe/unsubscribe_ex）于任何副作用之前返回
+ * ERR_INVALID_PARAM，不做截断别名——仅尾部不同的两个超长
+ * topic 不得碰撞成同一身份，空 topic 不得与 route 空槽混同。
+ * publish 侧 "*" 是订阅通配符而非可发布 topic，同样拒绝；
+ * subscribe "*" 通配订阅不受影响。transport_route_type 对
+ * 无效 topic 返回 ROUTE_LOCAL。publish_loaned 身份域拒绝时
+ * 不调用 release_fn，buffer 所有权仍归调用方。 */
+
 /**
  * 广播本节点提供此 topic（供 discovery 使用）。
  * @param type_id  消息类型 ID（0=未知）
