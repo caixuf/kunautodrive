@@ -15,7 +15,9 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <poll.h>
+#include <math.h>
 #if defined(_WIN32)
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -28,6 +30,8 @@ struct ParamBridgeServer {
     int       fd;
 #if !defined(_WIN32)
     char      path[108];      /* sockaddr_un.sun_path 容量 */
+    dev_t     sock_dev;       /* bind 后 socket 文件身份，stop 时只删自己的 */
+    ino_t     sock_ino;
 #endif
     pthread_t thread;
     volatile int running;
@@ -58,8 +62,10 @@ static int apply_set(const ParamEntry* e, const char* val_str,
     switch (e->type) {
         case PARAM_INT: {
             char* end = NULL;
+            errno = 0;
             long long v = strtoll(val_str, &end, 10);
-            if (end == val_str || (end && *end)) return ERR_INVALID_PARAM;
+            if (errno == ERANGE || end == val_str || (end && *end))
+                return ERR_INVALID_PARAM;
             rc = param_set_int(e->name, (int64_t)v);
             if (rc == ERR_OK) snprintf(out, out_size, "%lld", v);
             return rc;
@@ -67,7 +73,8 @@ static int apply_set(const ParamEntry* e, const char* val_str,
         case PARAM_FLOAT: {
             char* end = NULL;
             double v = strtod(val_str, &end);
-            if (end == val_str || (end && *end)) return ERR_INVALID_PARAM;
+            if (end == val_str || (end && *end) || !isfinite(v))
+                return ERR_INVALID_PARAM;
             rc = param_set_float(e->name, v);
             if (rc == ERR_OK) snprintf(out, out_size, "%g", v);
             return rc;
@@ -144,8 +151,9 @@ static void handle_list(int cfd) {
             snprintf(lo, sizeof(lo), "-");
             snprintf(hi, sizeof(hi), "-");
         }
-        len = snprintf(line, sizeof(line), "%s %s %s %s %s\n",
-                       buf[i].name, type_name(buf[i].type), val, lo, hi);
+        len = snprintf(line, sizeof(line), "%s %s %s %s %s %s\n",
+                       buf[i].name, type_name(buf[i].type), val, lo, hi,
+                       buf[i].hot_reload ? "hot" : "restart-required");
         write_all(cfd, line, (size_t)len);
     }
 }
@@ -159,12 +167,12 @@ static void handle_request(int cfd, char* req) {
     int nf = sscanf(req, "%15s %63s %127[^\n]", verb, name, value);
 
     if (nf >= 2 && !strcmp(verb, "GET")) {
-        const ParamEntry* e = param_get_entry(name);
-        if (!e) {
+        ParamEntry entry;
+        if (param_get_entry_copy(name, &entry) != ERR_OK) {
             snprintf(resp, sizeof(resp), "ERR %d unknown param '%s'\n", ERR_NOT_FOUND, name);
         } else {
             char val[64];
-            format_value(e, val, sizeof(val));
+            format_value(&entry, val, sizeof(val));
             snprintf(resp, sizeof(resp), "OK %s\n", val);
         }
         write_all(cfd, resp, strlen(resp));
@@ -172,14 +180,19 @@ static void handle_request(int cfd, char* req) {
     }
 
     if (nf >= 3 && !strcmp(verb, "SET")) {
-        const ParamEntry* e = param_get_entry(name);
-        if (!e) {
+        ParamEntry entry;
+        const ParamEntry* e = &entry;
+        if (param_get_entry_copy(name, &entry) != ERR_OK) {
             snprintf(resp, sizeof(resp), "ERR %d unknown param '%s'\n", ERR_NOT_FOUND, name);
         } else {
             char applied[64] = {0};
             int rc = apply_set(e, value, applied, sizeof(applied));
             if (rc == ERR_OK) {
-                snprintf(resp, sizeof(resp), "OK %s\n", applied);
+                /* 生效契约分流：hot=回调已发/轮询下一帧生效；
+                 * 非 hot=值已记录但不保证被消费，须重启保证生效。
+                 * 不许裸 OK 让操作者以为已热生效。 */
+                snprintf(resp, sizeof(resp), "OK %s applied=%s\n", applied,
+                         param_is_hot_reload(name) ? "hot" : "restart-required");
             } else if (rc == ERR_INVALID_PARAM) {
                 /* 越界是最常见的失败，把区间回给用户，省得他去翻源码 */
                 char lo[64], hi[64];
@@ -225,6 +238,20 @@ static int wait_readable(int fd, int timeout_ms) {
 #endif
 }
 
+/* 本机属主校验：只接受同 uid 进程调参（SO_PEERCRED，Linux）。
+ * 无此机制的平台退化为 socket 文件 0600 权限防线。 */
+static int peer_allowed(int cfd) {
+#if defined(SO_PEERCRED) && !defined(_WIN32)
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return 0;
+    return cred.uid == getuid();
+#else
+    (void)cfd;
+    return 1;
+#endif
+}
+
 static void* server_loop(void* arg) {
     ParamBridgeServer* s = (ParamBridgeServer*)arg;
 
@@ -236,6 +263,11 @@ static void* server_loop(void* arg) {
 
         int cfd = accept(s->fd, NULL, NULL);
         if (cfd < 0) continue;
+        if (!peer_allowed(cfd)) {
+            fprintf(stderr, "[param_bridge] rejected peer with foreign uid\n");
+            close(cfd);
+            continue;
+        }
 
         /* 单条请求、短连接。加读超时防止客户端连上不发数据把服务线程挂住。 */
         if (wait_readable(cfd, 1000) > 0) {
@@ -285,11 +317,36 @@ ParamBridgeServer* param_bridge_server_start(const char* sock_path) {
     if (!s) return NULL;
     snprintf(s->path, sizeof(s->path), "%s", path);
 
+    /* 不无条件 unlink：路径上是普通文件不删（防误删/劫持）；是活着的
+     * 另一个服务端 socket 不摘（防 split-brain，第二个 launcher 明确
+     * 失败）；只有连不上的陈旧 socket 才清掉重绑。 */
+    struct stat st;
+    if (lstat(s->path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            fprintf(stderr, "[param_bridge] %s exists and is not a socket, refusing to unlink\n",
+                    s->path);
+            free(s);
+            return NULL;
+        }
+        int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un paddr;
+        memset(&paddr, 0, sizeof(paddr));
+        paddr.sun_family = AF_UNIX;
+        snprintf(paddr.sun_path, sizeof(paddr.sun_path), "%s", s->path);
+        int live = probe >= 0 &&
+                   connect(probe, (struct sockaddr*)&paddr, sizeof(paddr)) == 0;
+        if (probe >= 0) close(probe);
+        if (live) {
+            fprintf(stderr, "[param_bridge] %s already served by a live process, refusing to hijack\n",
+                    s->path);
+            free(s);
+            return NULL;
+        }
+        unlink(s->path);   /* 陈旧 socket（上次崩溃残留） */
+    }
+
     s->fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s->fd < 0) { free(s); return NULL; }
-
-    /* 清掉上次进程崩溃留下的 socket 文件，否则 bind 报 EADDRINUSE */
-    unlink(s->path);
 
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
@@ -300,6 +357,8 @@ ParamBridgeServer* param_bridge_server_start(const char* sock_path) {
         listen(s->fd, 4) < 0) {
         close(s->fd); free(s); return NULL;
     }
+    chmod(s->path, 0600);   /* 调参通道只给属主，配合 SO_PEERCRED */
+    if (lstat(s->path, &st) == 0) { s->sock_dev = st.st_dev; s->sock_ino = st.st_ino; }
 
     s->running = 1;
     if (pthread_create(&s->thread, NULL, server_loop, s) != 0) {
@@ -315,7 +374,11 @@ void param_bridge_server_stop(ParamBridgeServer* s) {
     pthread_join(s->thread, NULL);
     close(s->fd);
 #if !defined(_WIN32)
-    unlink(s->path);
+    /* 只删自己 bind 的那个 socket 文件（身份对不上说明已被别人接管） */
+    struct stat st;
+    if (lstat(s->path, &st) == 0 && S_ISSOCK(st.st_mode) &&
+        st.st_dev == s->sock_dev && st.st_ino == s->sock_ino)
+        unlink(s->path);
 #endif
     free(s);
 }

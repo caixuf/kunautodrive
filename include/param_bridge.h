@@ -26,8 +26,17 @@
  * 线协议（文本行，便于 nc/socat 手工调试）：
  *   请求:  "LIST\n"                        响应: "OK <n>\n<name> <type> <value> <min> <max>\n"×n
  *          "GET <name>\n"                  响应: "OK <value>\n"
- *          "SET <name> <value>\n"          响应: "OK <value>\n"
+ *          "SET <name> <value>\n"          响应: "OK <value> applied=hot\n"
+ *                                                或 "OK <value> applied=restart-required\n"
  *   失败:  "ERR <errno> <message>\n"
+ *   LIST 每行末列为生效类别 hot / restart-required。
+ *
+ * 生效契约（与 param_registry.h 单源）：hot 参数（已声明回调或逐帧轮询）
+ * SET 后真生效，回 applied=hot；非 hot 参数值记录进 registry 但不保证
+ * 被消费，回 applied=restart-required，须写回 pipeline params 重启保证。
+ * 安全：socket 文件 0600 + SO_PEERCRED 同 uid 校验；启动时不无条件
+ * unlink——普通文件拒绝删、活服务端拒绝劫持，只清陈旧 socket。
+ * Windows 走 loopback TCP，无 peer 认证（已知残余，见报告）。
  *
  * 用法（服务端，flow_launcher）：
  *   ParamBridgeServer* s = param_bridge_server_start(NULL);

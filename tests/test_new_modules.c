@@ -17,6 +17,8 @@
 #include "bag.h"
 #include "flow_registry.h"
 #include "param_registry.h"
+#include "param_bridge.h"
+#include "config_manager.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -995,6 +997,270 @@ static void test_radar_frame_roundtrip(void) {
 /* Main                                                        */
 /* ══════════════════════════════════════════════════════════ */
 
+
+/* ══════════════════════════════════════════════════════════ */
+/* ⑤ 参数生效契约（2026-12-18 第一刀）                          */
+/* ══════════════════════════════════════════════════════════ */
+
+static double g_cb_seen_value = 0.0;
+static int    g_cb_calls = 0;
+static void contract_cb(const char* name, ParamValue old_v, ParamValue new_v,
+                        void* user_data) {
+    (void)old_v; (void)user_data;
+    g_cb_calls++;
+    /* 回调在锁外：回调里读参数不得自死锁（旧实现持锁调回调） */
+    g_cb_seen_value = param_get_float(name);
+    ASSERT(g_cb_seen_value == new_v.float_val, "callback sees new value");
+}
+
+static void test_param_contract_hot_callback(void) {
+    TEST("param contract: hot callback fires outside lock");
+    ASSERT_EQ(param_register_float("contract.hot_gain", 1.0, 0.0, 10.0, "hot"), 0,
+              "register hot param failed");
+    ASSERT(!param_is_hot_reload("contract.hot_gain"),
+           "not hot before declaration");
+    ASSERT_EQ(param_set_callback("contract.hot_gain", contract_cb, NULL), 0,
+              "set_callback failed");
+    ASSERT(param_is_hot_reload("contract.hot_gain"),
+           "callback declaration must imply hot");
+    g_cb_calls = 0;
+    ASSERT_EQ(param_set_float("contract.hot_gain", 3.5), 0, "hot set failed");
+    ASSERT(g_cb_calls == 1, "callback must fire exactly once, got %d", g_cb_calls);
+    ASSERT(g_cb_seen_value == 3.5, "consumer saw %.2f want 3.5", g_cb_seen_value);
+    PASS();
+}
+
+static void test_param_contract_conflicts(void) {
+    TEST("param contract: registration conflicts rejected");
+    ASSERT_EQ(param_register_int("contract.conflict", 5, 0, 10, "c"), 0,
+              "first register failed");
+    ASSERT_EQ(param_set_int("contract.conflict", 7), 0, "set failed");
+    /* 同名同类型同元信息：幂等且保留现值 */
+    ASSERT_EQ(param_register_int("contract.conflict", 5, 0, 10, "c"), 0,
+              "identical re-register must be idempotent");
+    ASSERT(param_get_int("contract.conflict") == 7,
+           "idempotent re-register must keep current value");
+    /* 改类型 / 改范围 / 改 default：报错且不覆盖 */
+    ASSERT_EQ(param_register_float("contract.conflict", 5.0, 0.0, 10.0, "c"),
+              ERR_TYPE_MISMATCH, "type change must be rejected");
+    ASSERT(param_register_int("contract.conflict", 5, 0, 20, "c") != 0,
+           "range change must be rejected");
+    ASSERT(param_register_int("contract.conflict", 6, 0, 10, "c") != 0,
+           "default change must be rejected");
+    ASSERT(param_get_int("contract.conflict") == 7,
+           "rejected re-register must not change value");
+    /* 非法注册：min>max、NaN、超长名 */
+    ASSERT(param_register_int("contract.bad_range", 5, 10, 0, "c") != 0,
+           "min>max must be rejected");
+    ASSERT(param_register_float("contract.nan", NAN, 0.0, 1.0, "c") != 0,
+           "NaN default must be rejected");
+    char long_name[80];
+    memset(long_name, 'a', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    ASSERT(param_register_int(long_name, 1, 0, 2, "c") != 0,
+           "overlong name must be rejected, not truncated");
+    /* default 越界：钳制注册 + 返回错误（get 不读 0） */
+    ASSERT(param_register_float("contract.clamped", 99.0, 0.0, 10.0, "c") != 0,
+           "out-of-range default must return error");
+    ASSERT(param_get_float("contract.clamped") == 10.0,
+           "out-of-range default must be clamped, got %.2f",
+           param_get_float("contract.clamped"));
+    PASS();
+}
+
+static void test_param_contract_try_get_and_set(void) {
+    TEST("param contract: try_get distinguishes missing/type");
+    int64_t iv = -1;
+    double fv = -1.0;
+    ASSERT_EQ(param_try_get_int("contract.no_such", &iv), ERR_NOT_FOUND,
+              "missing param must be NOT_FOUND");
+    ASSERT_EQ(param_try_get_float("contract.conflict", &fv), ERR_TYPE_MISMATCH,
+              "wrong type must be TYPE_MISMATCH");
+    ASSERT_EQ(param_try_get_int("contract.conflict", &iv), ERR_OK,
+              "try_get existing failed");
+    ASSERT(iv == 7, "try_get value wrong: %lld", (long long)iv);
+    /* SET 区分缺失/类型不符；NaN/Inf/超长字符串拒绝 */
+    ASSERT_EQ(param_set_float("contract.conflict", 1.0), ERR_TYPE_MISMATCH,
+              "set wrong type must be TYPE_MISMATCH");
+    ASSERT_EQ(param_register_float("contract.finite", 1.0, 0.0, 10.0, "c"), 0,
+              "register finite failed");
+    ASSERT(param_set_float("contract.finite", NAN) != 0, "NaN set must fail");
+    ASSERT(param_set_float("contract.finite", INFINITY) != 0, "Inf set must fail");
+    ASSERT(param_get_float("contract.finite") == 1.0,
+           "rejected NaN/Inf set must not change value");
+    ASSERT_EQ(param_register_string("contract.label", "ok", "c"), 0,
+              "register string failed");
+    char long_str[80];
+    memset(long_str, 'b', sizeof(long_str) - 1);
+    long_str[sizeof(long_str) - 1] = '\0';
+    ASSERT(param_set_string("contract.label", long_str) != 0,
+           "overlong string set must fail, not truncate");
+    char buf[64] = {0};
+    ASSERT_EQ(param_try_get_string("contract.label", buf, sizeof(buf)), ERR_OK,
+              "try_get_string failed");
+    ASSERT(strcmp(buf, "ok") == 0, "string value changed by rejected set");
+    PASS();
+}
+
+static void test_param_bridge_contract(void) {
+    TEST("param bridge: SET applied=hot vs restart-required");
+    char sock[108];
+    snprintf(sock, sizeof(sock), "/tmp/flow_param_test_%ld.sock", (long)getpid());
+    unlink(sock);
+    setenv(PARAM_BRIDGE_SOCK_ENV, sock, 1);
+
+    ASSERT_EQ(param_register_float("contract.bridge_hot", 1.0, 0.0, 10.0, "c"), 0,
+              "register bridge_hot failed");
+    ASSERT_EQ(param_enable_hot_reload("contract.bridge_hot"), 0,
+              "enable hot failed");
+    ASSERT_EQ(param_register_float("contract.bridge_cold", 1.0, 0.0, 10.0, "c"), 0,
+              "register bridge_cold failed");
+
+    ParamBridgeServer* srv = param_bridge_server_start(sock);
+    ASSERT(srv != NULL, "bridge server start failed");
+    char resp[512];
+
+    ASSERT_EQ(param_bridge_client_request("SET contract.bridge_hot 4.5",
+                                          resp, sizeof(resp)), ERR_OK,
+              "hot SET failed: %s", resp);
+    ASSERT(strstr(resp, "applied=hot") != NULL,
+           "hot SET must report applied=hot, got '%s'", resp);
+    ASSERT(param_get_float("contract.bridge_hot") == 4.5,
+           "polling consumer must see new hot value");
+
+    ASSERT_EQ(param_bridge_client_request("SET contract.bridge_cold 4.5",
+                                          resp, sizeof(resp)), ERR_OK,
+              "cold SET failed: %s", resp);
+    ASSERT(strstr(resp, "applied=restart-required") != NULL,
+           "non-hot SET must not claim hot, got '%s'", resp);
+
+    ASSERT(param_bridge_client_request("SET contract.bridge_hot nan",
+                                       resp, sizeof(resp)) != ERR_OK,
+           "NaN SET over bridge must be rejected");
+    ASSERT(param_bridge_client_request("GET contract.no_such",
+                                       resp, sizeof(resp)) == ERR_NOT_FOUND,
+           "GET unknown must be NOT_FOUND");
+
+    /* 第二个服务端不得劫持活 socket */
+    ParamBridgeServer* srv2 = param_bridge_server_start(sock);
+    ASSERT(srv2 == NULL, "second server must refuse to hijack live socket");
+    ASSERT_EQ(param_bridge_client_request("GET contract.bridge_hot",
+                                          resp, sizeof(resp)), ERR_OK,
+              "first server must still serve after hijack attempt");
+
+    param_bridge_server_stop(srv);
+    unsetenv(PARAM_BRIDGE_SOCK_ENV);
+
+    /* 路径上是普通文件：拒绝 unlink、不删文件 */
+    char plain[108];
+    snprintf(plain, sizeof(plain), "/tmp/flow_param_plain_%ld", (long)getpid());
+    FILE* f = fopen(plain, "w");
+    ASSERT(f != NULL, "create plain file failed");
+    fputs("keep me", f);
+    fclose(f);
+    ParamBridgeServer* srv3 = param_bridge_server_start(plain);
+    ASSERT(srv3 == NULL, "server must refuse non-socket path");
+    f = fopen(plain, "r");
+    ASSERT(f != NULL, "plain file must not be deleted");
+    if (f) fclose(f);
+    unlink(plain);
+    PASS();
+}
+
+static int write_temp_config(const char* path, const char* json) {
+    FILE* f = fopen(path, "w");
+    if (!f) return -1;
+    fputs(json, f);
+    fclose(f);
+    return 0;
+}
+
+static void test_config_strict(void) {
+    TEST("config strict: typos/enums/types rejected with field name");
+    char path[108];
+    snprintf(path, sizeof(path), "/tmp/flow_cfg_test_%ld.json", (long)getpid());
+
+    /* 合法配置（含 _comment 与未知字段 WARN 不失败） */
+    ASSERT_EQ(write_temp_config(path,
+        "{\"_comment\":\"x\",\"profile\":\"hw\","
+        "\"scheduler\":{\"mode\":\"classic\",\"worker_threads\":2,\"tick_us\":500},"
+        "\"processes\":[{\"name\":\"a\",\"library_path\":\"liba.so\","
+        "\"auto_start\":true,\"params\":{\"k\":1},"
+        "\"publish\":[{\"topic\":\"t\",\"type\":\"T\","
+        "\"qos\":{\"depth\":4,\"policy\":\"drop_oldest\","
+        "\"reliability\":\"reliable\"}}],"
+        "\"subscribe\":[\"s\"],\"depends\":[]}]}"), 0, "write cfg failed");
+    LauncherConfig* cfg = config_load(path);
+    ASSERT(cfg != NULL, "valid config must load");
+    ASSERT(cfg->scheduler.mode == 0, "classic mode not applied");
+    ASSERT(strcmp(cfg->profile, "hw") == 0, "profile not applied");
+    ASSERT(cfg->process_count == 1, "process count wrong");
+    ASSERT(cfg->processes[0].publish_count == 1, "publish parse wrong");
+    /* save/load 往返保留 profile 与 mode */
+    char path2[120];
+    snprintf(path2, sizeof(path2), "%s.out", path);
+    ASSERT_EQ(config_save(cfg, path2), 0, "config_save failed");
+    LauncherConfig* cfg2 = config_load(path2);
+    ASSERT(cfg2 != NULL, "saved config must reload");
+    ASSERT(strcmp(cfg2->profile, "hw") == 0, "profile lost in save roundtrip");
+    ASSERT(cfg2->scheduler.mode == 0, "mode lost in save roundtrip");
+    config_free(cfg);
+    config_free(cfg2);
+    unlink(path2);
+
+    /* scheduler.mode 拼写错误：不得静默切 classic */
+    write_temp_config(path, "{\"scheduler\":{\"mode\":\"choreoo\"},\"processes\":[]}");
+    ASSERT(config_load(path) == NULL, "mode typo must fail load");
+    /* profile 非法 */
+    write_temp_config(path, "{\"profile\":\"hww\",\"processes\":[]}");
+    ASSERT(config_load(path) == NULL, "bad profile must fail load");
+    /* 已知字段类型错误 */
+    write_temp_config(path, "{\"log_level\":\"high\",\"processes\":[]}");
+    ASSERT(config_load(path) == NULL, "wrong type must fail load");
+    /* 数值越界 */
+    write_temp_config(path,
+        "{\"scheduler\":{\"mode\":\"choreo\",\"worker_threads\":-2},\"processes\":[]}");
+    ASSERT(config_load(path) == NULL, "negative worker_threads must fail");
+    /* processes 非数组 */
+    write_temp_config(path, "{\"processes\":{\"name\":\"a\"}}");
+    ASSERT(config_load(path) == NULL, "non-array processes must fail");
+    /* 进程缺 library_path / 空 name */
+    write_temp_config(path, "{\"processes\":[{\"name\":\"a\"}]}");
+    ASSERT(config_load(path) == NULL, "missing library_path must fail");
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"\",\"library_path\":\"liba.so\"}]}");
+    ASSERT(config_load(path) == NULL, "empty name must fail");
+    /* 重名进程：WARN 点名不失败（存量 windows 配置有重复条目，见报告） */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"liba.so\"},"
+        "{\"name\":\"a\",\"library_path\":\"libb.so\"}]}");
+    LauncherConfig* dup = config_load(path);
+    ASSERT(dup != NULL && dup->process_count == 2,
+           "duplicate name loads with WARN until stock config deduped");
+    config_free(dup);
+    /* scheduling.priority 拼写错误 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"liba.so\","
+        "\"scheduling\":{\"priority\":\"hihg\"}}]}");
+    ASSERT(config_load(path) == NULL, "priority typo must fail");
+    /* cpu_affinity 越界（旧实现移位 UB） */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"liba.so\","
+        "\"scheduling\":{\"cpu_affinity\":[0,64]}}]}");
+    ASSERT(config_load(path) == NULL, "cpu index 64 must fail");
+    /* params 类型错误 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"liba.so\","
+        "\"params\":42}]}");
+    ASSERT(config_load(path) == NULL, "numeric params must fail");
+    /* 畸形 JSON / 文件不存在 */
+    write_temp_config(path, "{not json");
+    ASSERT(config_load(path) == NULL, "malformed JSON must fail");
+    unlink(path);
+    ASSERT(config_load(path) == NULL, "missing file must fail");
+    PASS();
+}
+
 int main(void) {
     printf("\n\xE2\x95\x94\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x97\n");
     printf("\xE2\x95\x91  FlowEngine New Module Tests                    \xE2\x95\x91\n");
@@ -1062,6 +1328,11 @@ int main(void) {
     test_param_float_range();
     test_param_not_found();
     test_param_registry_bridge();
+    test_param_contract_hot_callback();
+    test_param_contract_conflicts();
+    test_param_contract_try_get_and_set();
+    test_param_bridge_contract();
+    test_config_strict();
 
     /* ── Summary ────────────────────────────── */
     printf("\n╔════════════════════════════════╗\n");
