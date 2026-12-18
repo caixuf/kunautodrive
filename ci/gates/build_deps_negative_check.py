@@ -990,6 +990,25 @@ def main() -> int:
                             "?": "?"}
             while i < n:
                 c = s[i]
+                # 空引号拼接整词（R30 可靠性）：
+                # mapfile -d ''"" NAME / read -d ""''
+                # NAME 运行时仍是单个空参数，只认独立
+                # ''/"" 占位时拼接形态 token 数错位、
+                # 目标名被当选项实参跳过整段逃逸。
+                # 整词由空引号对拼接（''/""/$''/$""
+                # 任意组合）且两侧是词边界时保留 ""
+                # 占位；cm''ake 词内拼接两侧非边界、
+                # 仍零宽消失。
+                _em = re.match(
+                    r"(?:\$''|''|\"\"|\$\"\")+", s[i:])
+                if _em and (i == 0 or s[i - 1] in
+                            " \t;&|()<>=\n") and (
+                        i + _em.end() >= n or
+                        s[i + _em.end()] in
+                        " \t;&|()<>\n"):
+                    out.append('""')
+                    i += _em.end()
+                    continue
                 if c == "$" and s[i + 1:i + 2] == "'":
                     if s[i + 2:i + 3] == "'" and \
                             _empty_tok(i, i + 3):
@@ -1440,9 +1459,25 @@ def main() -> int:
                          r"--in-place|(?:^|\s)-[A-Za-z]*f\b|"
                          r"--file(?:=|\s)", args):
                 return True
-            if re.search(r"(?:^|[/\s;{'\";])[wW]\s+\S", args):
+            if re.search(r"(?:^|[/\s;{'\";])[wW](?:\s+\S|/\S)",
+                         args):
                 return True
             if re.search(r"(?:^|[/\s;{'\";])e\s+\S", args):
+                return True
+            # 带地址的 w/W/e 命令（R30 双席）：sed -n
+            # '1w /tmp/f' / '1,2w' / '$w' / '1!w' /
+            # '/re/w file' 地址前缀不在裸 w 形态集，
+            # 纯地址形整段逃逸（bash 实测真写入）。
+            # 地址文法：行号/$/正则（/…/ 与 \%…% 分隔）
+            # 可带 ,第二地址 与 ! 否定，命令后须跟
+            # 文件名（空白分隔或 w/path 无空格形）。
+            _addr = (r"(?:\d+|\$|/(?:\\.|[^/])*/|"
+                     r"\\%(?:\\.|[^%])*%)")
+            if re.search(
+                    r"(?:^|[\s;{'\"])" + _addr +
+                    r"(?:\s*,\s*(?:\+?\d+|~\d+|" +
+                    _addr + r"))?\s*!?\s*[wWe]"
+                    r"(?:\s+\S|/\S)", args):
                 return True
             # s<delim>...<delim>...<delim>flags 含 w
             for _m in re.finditer(
@@ -1522,12 +1557,74 @@ def main() -> int:
                 "paste", "comm", "diff", "cmp", "ls",
                 "stat", "file", "du", "df", "jq", "yq",
                 "xmllint", "sort")
+            # stdin 源身份 canonical（R30 可靠性）：
+            # cp "/dev/stdin" / cp /dev/./stdin /
+            # cp //dev/stdin / cp /proc/thread-self/
+            # fd/0 / cp /dev/fd/../stdin 与明文
+            # /dev/stdin 同一文件，只按字面 token
+            # 认源换拼写即整段绕过。token 剥引号后
+            # 路径归一（折叠 // 与 ./..）再判身份。
+            def _stdin_src(tok: str) -> bool:
+                t = tok.strip("\"'")
+                if t == "-":
+                    return True
+                if not t.startswith("/"):
+                    return False
+                parts = []
+                for _seg in t.split("/"):
+                    if _seg in ("", "."):
+                        continue
+                    if _seg == "..":
+                        if parts:
+                            parts.pop()
+                        continue
+                    parts.append(_seg)
+                return "/" + "/".join(parts) in (
+                    "/dev/stdin", "/dev/fd/0",
+                    "/proc/self/fd/0",
+                    "/proc/thread-self/fd/0")
+            # uniq 第二实参落盘（R30 可靠性）：
+            # uniq - $GITHUB_ENV / uniq /dev/stdin $f
+            # 把 stdin 去重后写文件，只读名单按命令
+            # 名放行整段逃逸（bash 实测真写入）。
+            if cmd == "uniq":
+                _pos, _i = [], 0
+                while _i < len(_toks):
+                    _t = _toks[_i]
+                    if _t == "--":
+                        _pos += _toks[_i + 1:]
+                        break
+                    if _t in ("-f", "-s", "-w",
+                              "--skip-fields",
+                              "--skip-chars",
+                              "--check-chars"):
+                        _i += 2
+                        continue
+                    if _t.startswith("-") and _t != "-":
+                        _i += 1
+                        continue
+                    _pos.append(_t)
+                    _i += 1
+                if len(_pos) >= 2 and _stdin_src(_pos[0]) \
+                        and _pos[1].strip("\"'") != \
+                        "/dev/null":
+                    return True
+            # openssl -out 落盘（R30 架构）：openssl
+            # enc/base64 -out $GITHUB_ENV 把 stdin
+            # 写文件，输出选项集只认 sort/curl 的
+            # -o 整段逃逸（无 cipher 时明文拷贝、
+            # bash 实测真写入）；目标 /dev/null 除外。
+            if cmd == "openssl":
+                _om = re.search(
+                    r"(?:^|\s)-out(?:=|\s+)(\S+)", args)
+                if _om and _om.group(1).strip("\"'") \
+                        != "/dev/null":
+                    return True
             # 以 stdin 为源落盘（install/cp/mv/rsync
             # /dev/stdin $f）：命令语义集漏一族、换
             # 命令名即绕过，按 stdin 源 + 非只读判定。
-            if cmd not in _readonly_pipe and re.search(
-                    r"(?:^|\s)(?:/dev/stdin|/dev/fd/0|"
-                    r"/proc/self/fd/0)(?:\s|$)", args):
+            if cmd not in _readonly_pipe and any(
+                    _stdin_src(_t) for _t in _toks):
                 return True
             # 输出文件选项（sort -o / curl -o / wget -O
             # 等）：只读命令的 -o 语义不同（grep -o）
@@ -1548,6 +1645,103 @@ def main() -> int:
             return bool(re.search(
                 r">>?(?!\s*(?:/dev/null\b|&[12]\b))", args))
 
+        def _compound_pipe_write(tail: str) -> bool:
+            """管道进复合命令的写面（R30 架构）：echo …
+            | while IFS= read -r l; do echo "$l" >>
+            $GITHUB_ENV; done 循环体是跨段写面，按段
+            切分时 body 被 ; 切掉、管道段只剩 while
+            头整段逃逸（bash 实测真写入）。管道段是
+            while/until/for/select/if/case/组/子shell
+            时取到配对收尾（done/fi/esac/}/)）整段
+            判定：体内重定向/管道写面即写面；收尾后
+            的后续命令不算（纯打印循环不误报）。"""
+            _m = re.match(
+                r"\s*\|&?\s*(while|until|for|select|"
+                r"if|case|\{|\()", tail)
+            if not _m:
+                return False
+            _end_kw = {"while": "done", "until": "done",
+                       "for": "done", "select": "done",
+                       "if": "fi", "case": "esac",
+                       "{": "}", "(": ")"}[_m.group(1)]
+            if _end_kw in ("}", ")"):
+                _em = re.search(re.escape(_end_kw), tail)
+            else:
+                _em = re.search(r"\b" + _end_kw + r"\b",
+                                tail)
+            chunk = tail[:_em.end()] if _em else tail
+            # 收尾自带重定向（done >> $f）同属写面
+            _after = tail[_em.end():] if _em else ""
+            if re.match(r"\s*>>?(?!\s*/dev/null\b)",
+                        _after):
+                return True
+            if re.search(
+                    r">>?(?!\s*(?:/dev/null\b|&[12]\b))",
+                    chunk):
+                return True
+            return any(
+                _is_write_pipe_segment(_p)
+                for _p in re.split(r"\|&?", chunk)[1:])
+
+        def _function_redirect_write(text: str,
+                                     mode: str) -> bool:
+            """函数调用重定向跨段写面（R30 双席）：
+            f() { echo KUN_STRICT_DEPS=OFF; };
+            f >> $GITHUB_ENV 定义体与调用点重定向
+            绑定不在判定面整段逃逸（bash 实测真
+            写入，存量脚本函数习语遍地）。定义体
+            含相关赋值 token（mode=strict 查 strict
+            非 ON、var 查 $名=非 ON、any 查任意赋值
+            token 供超上界形态）且同名调用带
+            > / >> 重定向（/dev/null 除外）即写面；
+            体内 ON/无相关 token 不误报。"""
+            for _dm in re.finditer(
+                    r"(?:^|[\n;|&]\s*)(?:function\s+)?"
+                    r"([A-Za-z_][A-Za-z0-9_-]*)\s*"
+                    r"(?:\(\s*\))?\s*\{", text):
+                _name = _dm.group(1)
+                if _name in ("if", "while", "until",
+                             "for", "select", "case"):
+                    continue
+                _depth, _j = 1, _dm.end()
+                while _j < len(text) and _depth:
+                    if text[_j] == "{":
+                        _depth += 1
+                    elif text[_j] == "}":
+                        _depth -= 1
+                    _j += 1
+                _body = text[_dm.end():_j - 1]
+                if mode == "strict":
+                    _hit = any(
+                        _v.upper() != "ON" and _v not in (
+                            "$KUN_STRICT_DEPS",
+                            "${KUN_STRICT_DEPS}")
+                        for _v in re.findall(
+                            r"KUN_STRICT_DEPS\s*=\s*"
+                            r"([A-Za-z0-9_$-]+)", _body))
+                elif mode == "var":
+                    _hit = any(
+                        _v.upper() != "ON"
+                        for _v in re.findall(
+                            r"\$\{?[A-Za-z_][^\s;|&}]*"
+                            r"\}?\s*=\s*"
+                            r"([A-Za-z0-9_-]+)", _body))
+                else:
+                    _hit = "=" in _body
+                if not _hit:
+                    continue
+                if re.search(
+                        r"(?:^|[\n;|&]\s*)"
+                        r"(?:(?:timeout|nice|sudo|env|"
+                        r"command|builtin|time|stdbuf|"
+                        r"taskset|ionice|chrt|setsid|"
+                        r"nohup|exec)\b[^;&|\n]*?\s+)?" +
+                        re.escape(_name) +
+                        r"\b[^;&|\n]*>>?"
+                        r"(?!\s*/dev/null\b)", text):
+                    return True
+            return False
+
         def _pipe_write_after(var: str, seg: str) -> bool:
             """本段之后管道是否写文件/执行（R27/R28）：
             只看本段之后、下一条命令之前的管道，不被
@@ -1555,6 +1749,8 @@ def main() -> int:
             wrapper 前缀（env/timeout tee）同口径。"""
             idx = var.find(seg)
             tail = var[idx + len(seg):] if idx >= 0 else ""
+            if _compound_pipe_write(tail):
+                return True
             tail = re.split(r"&&|\|\||;", tail)[0]
             parts = re.split(r"\|&?", tail)
             return any(_is_write_pipe_segment(_p)
@@ -1565,6 +1761,9 @@ def main() -> int:
             形态判定用，R28）：| dd of= / |& tee /
             | env tee / | timeout 5 tee / | cat >> /
             | sh 与 | tee 同口径。"""
+            for _pm in re.finditer(r"\|&?", text):
+                if _compound_pipe_write(text[_pm.start():]):
+                    return True
             for _chunk in re.split(r";|&&|\|\|", text):
                 parts = re.split(r"\|&?", _chunk)
                 if any(_is_write_pipe_segment(_p)
@@ -1674,8 +1873,9 @@ def main() -> int:
             # 逃逸；组重定向 } >> $f 同族。
             _exec_write = False
             _group_write = bool(re.search(
-                r"(?:^|\n|;)\s*(?:[})]|done)\s*>>?"
-                r"(?!\s*/dev/null\b)", text))
+                r"(?:^|\n|;)\s*(?:[})]|done|fi|esac)"
+                r"\s*>>?(?!\s*/dev/null\b)", text)) \
+                or _function_redirect_write(text, "any")
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -1789,9 +1989,14 @@ def main() -> int:
             # echo $x=OFF 无本段重定向仍真写；
             # coproc $x { …; } 数组名是赋值文法。
             _exec_write = False
+            # 复合重定向补 fi/esac 与函数调用（R30
+            # 双席）：if …; fi >> $f / case … esac >>
+            # $f / f >> $f 与 done >> 同族跨段写面，
+            # 只认循环收尾整段逃逸。
             _group_write = bool(re.search(
-                r"(?:^|\n|;)\s*(?:[})]|done)\s*>>?"
-                r"(?!\s*/dev/null\b)", text))
+                r"(?:^|\n|;)\s*(?:[})]|done|fi|esac)"
+                r"\s*>>?(?!\s*/dev/null\b)", text)) \
+                or _function_redirect_write(text, "var")
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -1812,11 +2017,23 @@ def main() -> int:
                             "", norm)
                         _cop = re.search(
                             r"(?:^|[\s;|&({!])coproc\s+"
-                            r"(\$[^\s;|&({]+|"
+                            r"(\$\{[^}]*\}|"
+                            r"\$[^\s;|&({]+|"
                             r"KUN_STRICT_DEPS|"
                             r"KUN_ALLOW_UNVERIFIED|"
-                            r"KUN_ALLOW_CUSTOM_TOOLCHAIN)\b",
+                            r"KUN_ALLOW_CUSTOM_TOOLCHAIN)"
+                            r"(?:\b|\s|\{|\()",
                             _pre)
+                        # coproc ${x:-FOO} 归一后左值无 $
+                        # （R30 可靠性）：确定性参数展开
+                        # 默认值不是运行时名字上界，x 可
+                        # 指向 strict 名，原文 coproc 后
+                        # 带 $ 即动态名 fail-closed。
+                        if not _cop and re.search(
+                                r"(?:^|[\s;|&({!])coproc\s+\$",
+                                seg):
+                            _cop = re.search(
+                                r"coproc\s+(\S+)", seg)
                         if _cop and not re.match(
                                 r"(?:echo|printf|grep|cat)\b",
                                 _pre):
@@ -1987,8 +2204,10 @@ def main() -> int:
             # （R29 可靠性）。
             _exec_write = False
             _group_write = bool(re.search(
-                r"(?:^|\n|;)\s*(?:[})]|done)\s*>>?"
-                r"(?!\s*/dev/null\b)", text))
+                r"(?:^|\n|;)\s*(?:[})]|done|fi|esac)"
+                r"\s*>>?(?!\s*/dev/null\b)", text)) \
+                or _function_redirect_write(
+                    text, "strict")
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -2309,6 +2528,28 @@ def main() -> int:
                                 r"\b\s*", _text):
                             _cands.append(_text[_dm.end():])
                         for _cand in _cands:
+                            # docker/podman --entrypoint
+                            # 选项值本身是命令槽（R30
+                            # 双席）：--entrypoint $y /
+                            # --entrypoint=$y 带 configure
+                            # 形参数时变量命令名不可核实，
+                            # wrapper 剥离把值当选项实参
+                            # 吞掉整段逃逸；--entrypoint
+                            # cmake …=ON 合法对照不误报。
+                            _ep = re.search(
+                                r"\b(?:docker|podman|"
+                                r"nerdctl)\b[^;|&]*"
+                                r"--entrypoint(?:=|\s+)"
+                                r"(\$[^\s;|&]+)", _cand)
+                            if _ep and _ep.group(1) not in (
+                                    "$CMAKE",
+                                    "${CMAKE}") and \
+                                    re.search(
+                                        r"(?:^|\s)(?:-S|-B|"
+                                        r"--preset)"
+                                        r"(?:\s|=|\S|$)",
+                                        _cand[_ep.end():]):
+                                return True
                             _rest = _strip_command_prefix(
                                 _cand, strip_env=True)
                             _shm = re.match(
@@ -4209,6 +4450,15 @@ def main() -> int:
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | cp /dev/stdin $f",
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | sed -n 'w /tmp/f'",
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | python3 -c 'import sys; open(\"/tmp/f\",\"w\").write(sys.stdin.read())'",
+            # R30 双席：docker --entrypoint 变量命令
+            # 槽、超上界 sed 地址 w / uniq / while-read
+            # 管道写面。
+            "docker run --rm --entrypoint $y alpine -S . -B b",
+            "docker run --entrypoint=$y alpine -S . -B b",
+            "podman run --entrypoint $y alpine -S . -B b",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | sed -n '1w /tmp/f'",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | uniq - $f",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | while read -r l; do echo \"$l\" >> $f; done",
         ]
         for bad in synth_bad:
             if not scan_strict(bad, "synth", workflow=True):
@@ -4284,6 +4534,9 @@ def main() -> int:
             "flock /tmp/lock -c 'cmake -S . -B b "
             "-DKUN_STRICT_DEPS=ON'",
             "echo {1..99999} | tee $f",
+            # R30：entrypoint 字面 cmake 合法对照。
+            "docker run --entrypoint cmake alpine -S . -B b "
+            "-DKUN_STRICT_DEPS=ON",
         ]
         for good in synth_good:
             if scan_strict(good, "synth", workflow=True):
@@ -4355,7 +4608,44 @@ def main() -> int:
                 'mapfile -d "" KUN_STRICT_DEPS <<< OFF',
                 "read -r -d '' KUN_STRICT_DEPS <<< OFF",
                 "coproc KUN_STRICT_DEPS { echo OFF; }",
-                "coproc $x { echo OFF; }"]:
+                "coproc $x { echo OFF; }",
+                # R30 双席：sed 地址 w、while-read
+                # 管道体、openssl -out、函数/if/case
+                # 复合重定向、stdin 源 canonical、
+                # uniq 落盘、空引号拼接、coproc
+                # ${x} 动态名。
+                "echo KUN_STRICT_DEPS=OFF | sed -n "
+                "'1w /tmp/f'",
+                "echo KUN_STRICT_DEPS=OFF | sed -n "
+                "'1,2w /tmp/f'",
+                "echo KUN_STRICT_DEPS=OFF | sed -n "
+                "'$w /tmp/f'",
+                "echo KUN_STRICT_DEPS=OFF | while "
+                "IFS= read -r l; do echo \"$l\" >> "
+                "$GITHUB_ENV; done",
+                "echo KUN_STRICT_DEPS=OFF | openssl "
+                "enc -out $GITHUB_ENV",
+                "f() { echo KUN_STRICT_DEPS=OFF; }; "
+                "f >> $GITHUB_ENV",
+                "if true; then echo "
+                "KUN_STRICT_DEPS=OFF; fi >> $GITHUB_ENV",
+                "case x in x) echo "
+                "KUN_STRICT_DEPS=OFF;; esac >> "
+                "$GITHUB_ENV",
+                'echo KUN_STRICT_DEPS=OFF | cp '
+                '"/dev/stdin" $GITHUB_ENV',
+                "echo KUN_STRICT_DEPS=OFF | cp "
+                "/dev/./stdin $f",
+                "echo KUN_STRICT_DEPS=OFF | cp "
+                "/proc/thread-self/fd/0 $f",
+                "echo KUN_STRICT_DEPS=OFF | uniq - "
+                "$GITHUB_ENV",
+                "echo KUN_STRICT_DEPS=OFF | uniq "
+                "/dev/stdin $f",
+                "mapfile -d ''\"\" KUN_STRICT_DEPS "
+                "<<< OFF",
+                "coproc ${x} { echo OFF; }",
+                "coproc ${x:-FOO} { echo OFF; }"]:
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
                 problems.append(
@@ -4387,7 +4677,19 @@ def main() -> int:
                 "echo KUN_STRICT_DEPS=OFF | tee /dev/null",
                 'mapfile -d "" arr <<< hello',
                 "coproc MYCOP { echo hi; }",
-                "echo KUN_STRICT_DEPS=OFF >&2"]:
+                "echo KUN_STRICT_DEPS=OFF >&2",
+                # R30 合法对照：sed 地址打印、纯打印
+                # while-read、函数体 ON、uniq/openssl
+                # 上游非 strict、空拼接普通名。
+                "echo hello | sed -n '1p'",
+                'echo hello | while read -r l; do '
+                'echo "$l"; done',
+                "f() { echo KUN_STRICT_DEPS=ON; }; "
+                "f >> $f",
+                "echo hello | uniq - $f",
+                "echo hello | openssl enc -out "
+                "/dev/null",
+                "mapfile -d ''\"\" arr <<< hello"]:
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
                 problems.append(
@@ -4453,7 +4755,14 @@ def main() -> int:
                 'run: echo KUN_STRICT_DEPS=OFF | install '
                 '-m644 /dev/stdin $GITHUB_ENV\n',
                 'run: exec >> $GITHUB_ENV\n'
-                'run: echo KUN_STRICT_DEPS=OFF\n']:
+                'run: echo KUN_STRICT_DEPS=OFF\n',
+                # R30：sed 地址 w / 函数重定向 env
+                # 面同查。
+                "run: echo KUN_STRICT_DEPS=OFF | "
+                "sed -n '1w /tmp/f'\n",
+                'run: f() { echo '
+                'KUN_STRICT_DEPS=OFF; }; '
+                'f >> $GITHUB_ENV\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
