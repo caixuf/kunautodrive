@@ -976,9 +976,15 @@ static void win_stop_internal(IpcChannel* ch) {
                                        ch->channel_name)) {
             /* Refused (R8): do not join a thread this stopper
              * does not own the STOPPING claim on; loop and
-             * re-read the state under the lock. */
+             * re-read the state under the lock. The state
+             * was neither STOPPED nor STOPPING above, so a
+             * refusal means the axis is outside its three
+             * states -- retry on the 5s WARN cadence, not
+             * 1ms: the table WARNs on every refusal, and a
+             * 1ms loop would flood stderr ~1000 lines/s
+             * from inside the fail-safe itself (R9). */
             win_state_unlock(ch);
-            Sleep(1);
+            Sleep(5000);
             continue;
         }
         InterlockedExchange(&ch->recv_running, 0);
@@ -989,23 +995,34 @@ static void win_stop_internal(IpcChannel* ch) {
             win_join_recv_thread(ch, thread);
             CloseHandle(thread);
         }
-        /* Publish STOPPED only via the table (R8): if the
-         * transition is refused the axis is not where this
-         * stopper left it -- do not fake STOPPED (a later
-         * start could double-run); keep retrying under the
-         * lock with the WARN cadence instead. Unreachable in
-         * the current call graph (state checked+transitioned
-         * under the same lock), fail-safe if it ever fires. */
-        for (;;) {
-            win_state_lock(ch);
-            ch->recv_thread = NULL;
-            ch->recv_thread_id = 0;
-            bool done = ipc_recv_state_transition(
-                &ch->recv_state, IPC_RECV_STOPPED, ch->channel_name);
-            win_state_unlock(ch);
-            if (done) break;
-            Sleep(5000);  /* table WARNs each retry: 5s cadence */
+        /* Publish STOPPED only via the table (R8), but do
+         * not retry a refusal forever (R9): if the axis is
+         * no longer STOPPING, no other actor can move it
+         * back (start needs STOPPED, stop-claim needs
+         * RUNNING), so retrying can never succeed -- it
+         * would hang stop permanently, WARNing every 5s.
+         * Already STOPPED counts as done; any other state
+         * is named and the publish is abandoned instead
+         * (do not fake STOPPED either: a later start must
+         * not double-run on a forged axis). The thread is
+         * already joined either way, so close/unmap stays
+         * safe. Unreachable in the current call graph
+         * (claim is exclusive, check+transition under the
+         * same lock). */
+        win_state_lock(ch);
+        ch->recv_thread = NULL;
+        ch->recv_thread_id = 0;
+        if (ch->recv_state != IPC_RECV_STOPPED &&
+            !ipc_recv_state_transition(&ch->recv_state,
+                                       IPC_RECV_STOPPED,
+                                       ch->channel_name)) {
+            fprintf(stderr, "[ipc_channel] stop abandoning "
+                            "STOPPED publish: recv_state=%d "
+                            "(channel '%s'); recv thread "
+                            "already joined\n",
+                    ch->recv_state, ch->channel_name);
         }
+        win_state_unlock(ch);
         return;
     }
 }
@@ -1250,6 +1267,12 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms) {
     }
 }
 
+uint64_t ipc_channel_get_epoch(IpcChannel* ch) {
+    if (!ch) return 0;
+    return atomic_load_explicit(&ch->epoch_mirror,
+                                memory_order_acquire);
+}
+
 uint64_t ipc_channel_get_drop_count(IpcChannel* ch) {
     if (!ch || !win_enter_op(ch)) return 0;
     uint64_t v = atomic_load_explicit(&ch->drop_count, memory_order_relaxed);
@@ -1357,6 +1380,20 @@ bool ipc_channel_is_degraded(IpcChannel* ch) {
 #include <signal.h>
 
 #include <time.h>
+
+/* Portable sleep for the 5s WARN-cadence retries (R9):
+ * usleep() with an argument >= 1000000 is unspecified by
+ * POSIX -- on a platform where it returns EINVAL at once,
+ * the join/transition retry loops below would degrade to
+ * a WARN flood, the exact failure the cadence exists to
+ * prevent. nanosleep has no such bound. */
+static void ipc_sleep_ms(unsigned ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+}
 
 /* ── Shared memory header (lives inside the shm region) ─
  * mutex/cond are PTHREAD_PROCESS_SHARED so every process that mmaps this
@@ -2023,14 +2060,21 @@ static void ipc_join_recv_thread(IpcChannel* ch,
             int rc = pthread_timedjoin_np(thread, NULL, &deadline);
             if (rc == 0) break;
             if (rc != ETIMEDOUT) {
-                /* Join-failure parity with Windows (R8):
-                 * ESRCH/EINVAL prove there is no joinable
-                 * thread left (already joined/detached), so
-                 * proceeding cannot race a live thread.
-                 * Anything else (EDEADLK etc.) leaves the
+                /* Join-failure parity with Windows (R8),
+                 * claim narrowed (R9): ESRCH/EINVAL in
+                 * general do not prove no live thread (a
+                 * detached thread can be alive, EINVAL can
+                 * mean a bad abstime), but this code never
+                 * detaches the recv thread and builds the
+                 * deadline itself, so here they only mean
+                 * already joined. Anything else leaves the
                  * thread state unknown: WARN and keep
                  * waiting like WAIT_FAILED, never proceed
-                 * to STOPPED/unmap on an unknown thread. */
+                 * to STOPPED/unmap on an unknown thread.
+                 * EDEADLK (self-join) is unreachable --
+                 * stop/close refuse self-calls up front --
+                 * and lands in the same WARN-retry
+                 * fail-safe if it ever fires. */
                 if (rc == ESRCH || rc == EINVAL) break;
                 int jrc = pthread_join(thread, NULL);
                 if (jrc == 0 || jrc == ESRCH || jrc == EINVAL)
@@ -2042,7 +2086,7 @@ static void ipc_join_recv_thread(IpcChannel* ch,
                                 "still waiting, not "
                                 "force-unmapping\n",
                         rc, jrc, ch->channel_name);
-                usleep(5000000);  /* WARN each retry: 5s cadence */
+                ipc_sleep_ms(5000);  /* WARN each retry: 5s cadence */
                 continue;
             }
             uint64_t waited_sec = 0;
@@ -2057,9 +2101,10 @@ static void ipc_join_recv_thread(IpcChannel* ch,
 }
 #else
 /* No timed join: still check the result (R8 parity).
- * ESRCH/EINVAL prove no joinable thread remains; anything
- * else is unknown state -- WARN and retry, never proceed
- * to STOPPED/unmap on an unknown thread. */
+ * ESRCH/EINVAL here only mean already joined (this code
+ * never detaches the recv thread, R9); anything else is
+ * unknown state -- WARN and retry, never proceed to
+ * STOPPED/unmap on an unknown thread. */
 for (;;) {
     int jrc = pthread_join(thread, NULL);
     if (jrc == 0 || jrc == ESRCH || jrc == EINVAL) break;
@@ -2068,7 +2113,7 @@ for (;;) {
                     "thread state unknown, still waiting, "
                     "not force-unmapping\n",
             jrc, ch->channel_name);
-    usleep(5000000);
+    ipc_sleep_ms(5000);
 }
 #endif
 }
@@ -2100,27 +2145,47 @@ static void ipc_stop_internal(IpcChannel* ch) {
                                        ch->channel_name)) {
             /* Refused (R8): do not join a thread this stopper
              * does not own the STOPPING claim on; loop and
-             * re-read the state under the lock. */
+             * re-read the state under the lock. The state
+             * was neither STOPPED nor STOPPING above, so a
+             * refusal means the axis is outside its three
+             * states -- retry on the 5s WARN cadence, not
+             * 1ms: the table WARNs on every refusal, and a
+             * 1ms loop would flood stderr ~1000 lines/s
+             * from inside the fail-safe itself (R9). */
             ipc_state_unlock(ch);
-            usleep(1000);
+            ipc_sleep_ms(5000);
             continue;
         }
         atomic_store_explicit(&ch->recv_running, 0, memory_order_release);
         pthread_t thread = ch->recv_thread;
         ipc_state_unlock(ch);
         ipc_join_recv_thread(ch, thread);
-        /* Publish STOPPED only via the table (R8): on refuse
-         * do not fake STOPPED; retry under the lock with the
-         * WARN cadence (unreachable in current call graph,
-         * fail-safe if it ever fires). */
-        for (;;) {
-            ipc_state_lock(ch);
-            bool done = ipc_recv_state_transition(
-                &ch->recv_state, IPC_RECV_STOPPED, ch->channel_name);
-            ipc_state_unlock(ch);
-            if (done) break;
-            usleep(5000000);  /* table WARNs each retry: 5s cadence */
+        /* Publish STOPPED only via the table (R8), but do
+         * not retry a refusal forever (R9): if the axis is
+         * no longer STOPPING, no other actor can move it
+         * back (start needs STOPPED, stop-claim needs
+         * RUNNING), so retrying can never succeed -- it
+         * would hang stop permanently, WARNing every 5s.
+         * Already STOPPED counts as done; any other state
+         * is named and the publish is abandoned instead.
+         * The thread is already joined either way, so
+         * close/unmap stays safe; the axis being wrong is
+         * a programming error the WARNs make visible, and
+         * hanging forever would not fix it. Unreachable in
+         * the current call graph (claim is exclusive,
+         * check+transition under the same lock). */
+        ipc_state_lock(ch);
+        if (ch->recv_state != IPC_RECV_STOPPED &&
+            !ipc_recv_state_transition(&ch->recv_state,
+                                       IPC_RECV_STOPPED,
+                                       ch->channel_name)) {
+            fprintf(stderr, "[ipc_channel] stop abandoning "
+                            "STOPPED publish: recv_state=%d "
+                            "(channel '%s'); recv thread "
+                            "already joined\n",
+                    ch->recv_state, ch->channel_name);
         }
+        ipc_state_unlock(ch);
         return;
     }
 }
@@ -2635,6 +2700,13 @@ int ipc_channel_start(IpcChannel* ch) {
                 ipc_state_unlock(ch);
                 ipc_join_recv_thread(ch, created);
                 ipc_state_lock(ch);
+                /* Clear the joined thread's fields like the
+                 * Windows path (R9): a stale pthread_t/id
+                 * must not linger for the next start or a
+                 * self-call check to trip over. */
+                memset(&ch->recv_thread, 0, sizeof(ch->recv_thread));
+                memset(&ch->recv_thread_id, 0,
+                       sizeof(ch->recv_thread_id));
                 rc = ERR_IO;
             }
         }
@@ -2657,6 +2729,12 @@ void ipc_channel_stop(IpcChannel* ch) {
 }
 
 /* ── Drop-count / health telemetry ────────────────────── */
+
+uint64_t ipc_channel_get_epoch(IpcChannel* ch) {
+    if (!ch) return 0;
+    return atomic_load_explicit(&ch->epoch_mirror,
+                                memory_order_acquire);
+}
 
 uint64_t ipc_channel_get_drop_count(IpcChannel* ch) {
     if (!ch || !ipc_enter_op(ch)) return 0;

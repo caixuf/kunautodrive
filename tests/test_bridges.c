@@ -668,6 +668,140 @@ static void test_dashboard_bridge_multi_chunk(void) {
     PASS();
 }
 
+
+/* Hand-publish one raw DashboardChunk (bypasses the bridge's own
+ * seq counter) so a test can stage residual chunks from a dead
+ * publisher generation. */
+static int publish_raw_chunk(IpcChannel* pub, uint32_t seq, uint16_t idx,
+                             uint16_t count, const char* text) {
+    DashboardChunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.seq = seq;
+    chunk.idx = idx;
+    chunk.count = count;
+    size_t n = strlen(text);
+    if (n > DASHBOARD_CHUNK_DATA_SIZE) n = DASHBOARD_CHUNK_DATA_SIZE;
+    memcpy(chunk.data, text, n);
+    return ipc_channel_publish(pub, DASHBOARD_BRIDGE_TOPIC,
+                               "monitor_node", &chunk, sizeof(chunk));
+}
+
+static int sink_received(JsonSink* s) {
+    pthread_mutex_lock(&s->m);
+    int n = s->received;
+    pthread_mutex_unlock(&s->m);
+    return n;
+}
+
+static int wait_sink_received(JsonSink* s, int want, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited += 10) {
+        if (sink_received(s) >= want) return 1;
+        usleep(10000);
+    }
+    return sink_received(s) >= want;
+}
+
+/* R9: reassembly is bound to the channel epoch. A residual
+ * partial snapshot from a dead publisher generation must not
+ * splice with the next generation's chunks under the same seq
+ * (seq restarts at 1 per incarnation). Also: same seq+epoch
+ * with a different count is crosstalk and must be dropped. */
+static void test_dashboard_bridge_epoch_binding(void) {
+    TEST("dashboard_bridge reassembly bound to channel epoch");
+    IpcChannel* pub = dashboard_bridge_publisher_open();
+    ASSERT(pub != NULL, "publisher open failed");
+
+    JsonSink s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.m, NULL);
+    IpcChannel* sub = open_dashboard_subscriber_retry(&s);
+    ASSERT(sub != NULL, "subscriber open failed");
+    ipc_channel_start(sub);
+    usleep(50000);
+
+    IpcChannelHealth health;
+    ASSERT(ipc_channel_get_health(sub, &health) == 0, "health failed");
+    uint64_t old_epoch = health.epoch;
+    ASSERT(old_epoch != 0, "subscriber not bound to an epoch");
+    ASSERT(ipc_channel_get_epoch(sub) == old_epoch,
+           "get_epoch disagrees with health.epoch");
+
+    /* Stage a residual chunk: seq=777 count=2, only idx=0 ever
+     * arrives from this generation. A single-chunk marker after
+     * it proves (serial delivery) the residual was processed. */
+    ASSERT(publish_raw_chunk(pub, 777, 0, 2, "OLD-GEN-HEAD") == 0,
+           "raw idx0 publish failed");
+    ASSERT(publish_raw_chunk(pub, 0, 0, 1, "marker1") == 0,
+           "marker publish failed");
+    ASSERT(wait_sink_received(&s, 1, 5000), "marker not delivered");
+
+    /* Publisher incarnation ends; a new one takes the channel
+     * (new epoch) and the subscriber heals onto it. */
+    ipc_channel_close(pub);
+    pub = NULL;
+    for (int i = 0; i < 50 && !pub; i++) {
+        pub = dashboard_bridge_publisher_open();
+        if (!pub) usleep(100000);
+    }
+    ASSERT(pub != NULL, "second publisher open failed");
+    int healed = 0;
+    for (int i = 0; i < 80 && !healed; i++) {
+        if (ipc_channel_get_health(sub, &health) == 0 &&
+            health.epoch != 0 && health.epoch != old_epoch &&
+            health.reconnect_count >= 1)
+            healed = 1;
+        else
+            usleep(100000);
+    }
+    ASSERT(healed, "subscriber did not heal to new epoch");
+
+    /* New generation, same seq, only idx=1: with seq-only
+     * keying this would complete the old residual mask and
+     * splice OLD-GEN-HEAD + NEW-GEN-TAIL into a fake JSON. */
+    ASSERT(publish_raw_chunk(pub, 777, 1, 2, "NEW-GEN-TAIL") == 0,
+           "raw idx1 publish failed");
+    usleep(600000);
+    ASSERT(sink_received(&s) == 1,
+           "cross-generation splice delivered (received=%d)",
+           sink_received(&s));
+
+    /* The new generation's own idx=0 completes its snapshot. */
+    ASSERT(publish_raw_chunk(pub, 777, 0, 2, "NEW-GEN-HEAD") == 0,
+           "raw new idx0 publish failed");
+    ASSERT(wait_sink_received(&s, 2, 5000),
+           "new-generation snapshot not delivered");
+    pthread_mutex_lock(&s.m);
+    int head_ok = s.last &&
+        strncmp(s.last, "NEW-GEN-HEAD", 12) == 0;
+    int tail_ok = s.last &&
+        s.last_len == (size_t)DASHBOARD_CHUNK_DATA_SIZE + 12 &&
+        strncmp(s.last + DASHBOARD_CHUNK_DATA_SIZE,
+                "NEW-GEN-TAIL", 12) == 0;
+    pthread_mutex_unlock(&s.m);
+    ASSERT(head_ok, "snapshot head is not the new generation's");
+    ASSERT(tail_ok, "snapshot tail/len mismatch");
+
+    /* Same seq+epoch, different count: crosstalk, dropped. */
+    ASSERT(publish_raw_chunk(pub, 888, 0, 2, "COUNT-A") == 0,
+           "count idx0 publish failed");
+    ASSERT(publish_raw_chunk(pub, 888, 1, 3, "COUNT-B") == 0,
+           "count crosstalk publish failed");
+    usleep(400000);
+    ASSERT(sink_received(&s) == 2,
+           "count-crosstalk chunk spliced (received=%d)",
+           sink_received(&s));
+    ASSERT(publish_raw_chunk(pub, 888, 1, 2, "COUNT-TAIL") == 0,
+           "count idx1 publish failed");
+    ASSERT(wait_sink_received(&s, 3, 5000),
+           "matching-count snapshot not delivered");
+
+    ipc_channel_stop(sub);
+    free(s.last);
+    dashboard_bridge_subscriber_close(sub);
+    ipc_channel_close(pub);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* ipc_channel 陈旧段 / 新鲜度契约                              */
 /*                                                             */
@@ -1985,6 +2119,7 @@ int main(void) {
     printf("\n═══ dashboard_bridge ═══\n");
     test_dashboard_bridge_single_chunk();
     test_dashboard_bridge_multi_chunk();
+    test_dashboard_bridge_epoch_binding();
 
     printf("\n═══ ipc_channel stale/freshness ═══\n");
 #if !defined(_WIN32)

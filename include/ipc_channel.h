@@ -120,8 +120,13 @@ extern "C" {
  *   （R5/R6；非 glibc POSIX 无 timed join，该平台 join 阶段
  *   无周期 WARN，但 join 结果仍校验）。join 等待失败且线程
  *   状态未知时双平台同口径：打 WARN 并继续等待，绝不在未知
- *   线程上继续 close/unmap（R7 Windows / R8 POSIX；ESRCH/
- *   EINVAL 证明无可 join 线程时才放行）。WARN 写 stderr，
+ *   线程上继续 close/unmap（R7 Windows / R8 POSIX；本实现
+ *   从不 detach 接收线程，ESRCH/EINVAL 只剩已 join 一种
+ *   解释时才放行，R9 收窄宣称）。转移表拒绝的 fail-safe
+ *   重试走 5s WARN 节拍不刷屏；STOPPED 发布被拒且轴已不
+ *   在 STOPPING 时点名放弃重试（重试永不可能成功，线程已
+ *   join、close/unmap 仍安全），不永久挂死 stop（R9）。
+ *   WARN 写 stderr，
  *   stderr 管道满时可反压等待线程（fail-safe 方向，已登记）。
  * - start 已在 RUNNING 时幂等返回 0；stop 正在进行时 start
  *   返回 ERR_IO（busy），调用方稍后重试，不静默双启接收线程。
@@ -221,6 +226,15 @@ int ipc_channel_recv_once(IpcChannel* ch, uint32_t timeout_ms);
  * @return 累计丢包数（ch 为 NULL 时返回 0）
  */
 uint64_t ipc_channel_get_drop_count(IpcChannel* ch);
+
+/**
+ * 当前绑定的段代际 epoch（0=未绑定/ch 为 NULL），原子读、
+ * 不取锁、不读段。订阅端在回调里调用得到的是正在投递的
+ * 这一帧所属代际：投递串行、epoch 只在重连 swap 点切换，
+ * 旧代帧排空完才换代。分块重组等跨帧状态必须绑 epoch，
+ * 发布者重启后旧代残块不得与新代同 seq 块拼接（R9
+ * dashboard_bridge）。与 health.epoch 同源。 */
+uint64_t ipc_channel_get_epoch(IpcChannel* ch);
 
 /* ── 通道健康 / 降级可见性 ────────────────────────────── */
 

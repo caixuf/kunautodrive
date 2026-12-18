@@ -51,6 +51,13 @@ extern "C" {
  * Each IPC Message carries one DashboardChunk as its payload.
  * seq=idx=count=0 indicates a single-chunk message (no reassembly needed).
  * count>1 means the receiver must wait for all chunks of the same seq.
+ *
+ * Reassembly is bound to the IPC channel epoch (R9): seq restarts
+ * at 1 for every publisher incarnation, so a chunk arriving under
+ * a new epoch discards any partial reassembly from the previous
+ * generation instead of splicing residual chunks with new ones
+ * that happen to share the seq. Same seq+epoch with a different
+ * count is dropped as crosstalk.
  */
 typedef struct {
     uint32_t seq;                        /**< Monotonic snapshot sequence number */

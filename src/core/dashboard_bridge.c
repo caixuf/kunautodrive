@@ -22,6 +22,7 @@
 typedef struct {
     DashboardJsonCallback callback;
     void*                 user_data;
+    IpcChannel*           ch;  /* for epoch reads in the callback */
 
     /* Reassembly buffer (heap, grows as needed) */
     char*    buf;
@@ -42,6 +43,15 @@ typedef struct {
      * order — completion may be triggered by any chunk, not necessarily the
      * last one. */
     uint32_t current_seq;
+    /* Segment generation the partial reassembly belongs to
+     * (R9): the publisher's seq counter restarts at 1 on
+     * every incarnation, so seq alone cannot tell an old
+     * generation's residual chunks from the new one's --
+     * a residual mask {0,1} plus the new generation's
+     * idx=2 under the same seq would splice two snapshots
+     * into one fake JSON. Any chunk arriving under a
+     * different channel epoch resets the reassembly. */
+    uint64_t current_epoch;
     uint64_t received_mask;
     int      chunks_expected;
     size_t   last_chunk_len;
@@ -110,6 +120,23 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
     const DashboardChunk* chunk = (const DashboardChunk*)message_bus_message_data(msg);
     if (!chunk) return;
 
+    /* Epoch gate (R9), before everything including the
+     * single-chunk path: delivery is serial and the channel
+     * epoch only changes at the reconnect swap (old frames
+     * drain first), so the epoch read here is the
+     * generation this chunk was published under. A change
+     * discards any partial reassembly from the previous
+     * publisher incarnation. */
+    uint64_t epoch = ipc_channel_get_epoch(st->ch);
+    if (epoch != st->current_epoch) {
+        st->current_epoch   = epoch;
+        st->current_seq     = 0;
+        st->received_mask   = 0;
+        st->chunks_expected = 0;
+        st->last_chunk_len  = 0;
+        st->buf_len         = 0;
+    }
+
     uint32_t seq   = chunk->seq;
     uint16_t count = chunk->count;
     uint16_t idx   = chunk->idx;
@@ -147,9 +174,20 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
      * or size_t overflow. */
     if (count == 0 || count > 64 || idx >= count) return;
 
-    /* Multi-chunk: first chunk of a new sequence — allocate/reset buffer.
-     * Also reset if idx==0 of the same seq arrives again (publisher retry). */
-    if (idx == 0 || seq != st->current_seq) {
+    /* seq==0 is reserved for single-chunk; a multi-chunk
+     * chunk claiming it is malformed. */
+    if (seq == 0) return;
+
+    /* Multi-chunk: first chunk of a new sequence — allocate/reset
+     * buffer. Also reset if idx==0 of the same seq arrives again
+     * after already being received (publisher retrying the whole
+     * snapshot). But idx==0 arriving late, after higher chunks of
+     * the same seq (reorder, or idx==0 was the one delayed), must
+     * NOT reset: it is the missing piece, and clearing the mask
+     * would strand the snapshot forever (R9, caught by the epoch
+     * test staging idx=1 before idx=0). */
+    if (seq != st->current_seq ||
+        (idx == 0 && (st->received_mask & 1ULL))) {
         st->current_seq      = seq;
         st->received_mask    = 0;
         st->chunks_expected  = (int)count;
@@ -168,6 +206,14 @@ static void on_raw_chunk(const Message* msg, void* user_data) {
 
     /* Discard if sequence changed (e.g., dropped a chunk) */
     if (seq != st->current_seq) return;
+
+    /* Same seq+epoch but a different chunk count than the
+     * snapshot being assembled is crosstalk/malformed (R9):
+     * completion and total length are computed from count,
+     * so accepting it would splice against a different
+     * shape. Drop the chunk, keep the partial state. */
+    if (st->chunks_expected != 0 && (int)count != st->chunks_expected)
+        return;
 
     /* Record the last chunk's actual payload length so we can compute the
      * true total length on completion regardless of arrival order. */
@@ -232,6 +278,7 @@ IpcChannel* dashboard_bridge_subscriber_open(DashboardJsonCallback callback,
         return NULL;
     }
 
+    st->ch = ch;
     if (ipc_channel_subscribe(ch, on_raw_chunk, st) != 0) {
         ipc_channel_close(ch);
         free(st);
