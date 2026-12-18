@@ -1298,6 +1298,184 @@ static void test_scenario_load_truncation_visible(void) {
     PASS();
 }
 
+
+/* ── ⑨ R2 负例（2026-12-18 两席必须改）──────────────────────────
+ * 内嵌 road_network 绕过、字段名拼写、尾随垃圾/重复键、畸形条目
+ * 跳过计数、候选非首选 degraded、landmarks 超上限不注入。 */
+static void test_scenario_load_embedded_network_bypass(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* path = _write_fixture("rn_conflict",
+        "{\"name\":\"x\",\"duration_s\":10,\"map_file\":\"nope.json\","
+        "\"road_network\":{\"edges\":[{\"id\":0}]},\"actors\":[]}");
+    TEST("embedded road_network + declared map -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "conflicting road sources must fail, not ignore declaration");
+    remove(path);
+
+    path = _write_fixture("rn_empty",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{},\"actors\":[]}");
+    TEST("embedded road_network {} -> load fails");
+    ASSERT(scenario_load(path) == NULL, "empty embedded network must fail");
+    remove(path);
+
+    path = _write_fixture("rn_null",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":null,\"actors\":[]}");
+    TEST("embedded road_network null -> load fails");
+    ASSERT(scenario_load(path) == NULL, "null embedded network must fail");
+    remove(path);
+
+    path = _write_fixture("rn_bad_edges",
+        "{\"name\":\"x\",\"duration_s\":10,"
+        "\"road_network\":{\"edges\":\"notarray\"},\"actors\":[]}");
+    TEST("embedded edges not array -> load fails");
+    ASSERT(scenario_load(path) == NULL, "malformed edges must fail");
+    remove(path);
+
+    path = _write_fixture("rn_dup_edge",
+        "{\"name\":\"x\",\"duration_s\":10,"
+        "\"road_network\":{\"edges\":[{\"id\":0},{\"id\":0}]},\"actors\":[]}");
+    TEST("embedded duplicate edge id -> load fails");
+    ASSERT(scenario_load(path) == NULL, "duplicate edge id must fail");
+    remove(path);
+
+    path = _write_fixture("rn_ok",
+        "{\"name\":\"x\",\"duration_s\":10,"
+        "\"road_network\":{\"edges\":[{\"id\":0,\"type\":\"urban\",\"lanes\":2,"
+        "\"lane_width\":3.5}]},\"actors\":[]}");
+    TEST("valid embedded road_network loads clean");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc != NULL, "valid embedded network should load");
+    ASSERT(!sc->load_degraded, "valid embedded network must not degrade");
+    scenario_free(sc);
+    remove(path);
+    PASS();
+}
+
+static void test_scenario_load_field_spelling_and_types(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* path = _write_fixture("map_fil",
+        "{\"name\":\"x\",\"duration_s\":10,\"map_fil\":\"map.json\",\"actors\":[]}");
+    TEST("misspelled map_fil -> load fails (not silent no-map)");
+    ASSERT(scenario_load(path) == NULL,
+           "near-miss critical field must fail");
+    remove(path);
+
+    path = _write_fixture("unknown_field",
+        "{\"name\":\"x\",\"duration_s\":10,\"frobnicate\":3,\"actors\":[]}");
+    TEST("unknown benign field -> loads DEGRADED visibly");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc != NULL, "unknown benign field should not block load");
+    ASSERT(sc->load_degraded, "unknown field must mark degraded");
+    ASSERT(strstr(sc->load_degraded_reason, "frobnicate") != NULL,
+           "reason must name unknown field: %s", sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("actors_not_array",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":{}}");
+    TEST("actors wrong type -> load fails");
+    ASSERT(scenario_load(path) == NULL, "known field wrong type must fail");
+    remove(path);
+
+    path = _write_fixture("comment_ok",
+        "{\"name\":\"x\",\"duration_s\":10,\"_comment\":\"hi\",\"actors\":[]}");
+    TEST("_comment field allowed clean");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && !sc->load_degraded,
+           "_-prefixed field must not degrade");
+    scenario_free(sc);
+    remove(path);
+    PASS();
+}
+
+static void test_scenario_load_strict_json(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* path = _write_fixture("trailing",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[]} GARBAGE{}");
+    TEST("trailing garbage after JSON -> load fails");
+    ASSERT(scenario_load(path) == NULL, "trailing garbage must fail");
+    remove(path);
+
+    path = _write_fixture("dup_key",
+        "{\"name\":\"x\",\"duration_s\":10,\"map_file\":\"a.json\","
+        "\"map_file\":\"b.json\",\"actors\":[]}");
+    TEST("duplicate key -> load fails");
+    ASSERT(scenario_load(path) == NULL, "duplicate key must fail");
+    remove(path);
+    PASS();
+}
+
+static void test_scenario_load_malformed_entries_counted(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* path = _write_fixture("bad_actors",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[42,\"x\","
+        "{\"id\":7,\"type\":\"car\",\"x\":10,\"y\":-1.75}]}");
+    TEST("malformed actors skipped+counted, valid compacted");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc != NULL, "malformed entries should not block load");
+    ASSERT_EQ(sc->actor_count, 1, "only valid actor kept");
+    ASSERT_EQ(sc->actors[0].id, 7, "valid actor compacted to slot 0");
+    ASSERT(sc->load_truncated_items >= 2,
+           "skipped must be counted (got %d)", sc->load_truncated_items);
+    ASSERT(sc->load_degraded, "skipped must mark degraded");
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("bad_density",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"traffic_density\":{\"cars_per_km\":5,\"time_windows\":["
+        "{\"start\":0,\"end\":10,\"multiplier\":2},{\"start\":\"bad\"},42]}}");
+    TEST("malformed density windows skipped+counted");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL, "density fixture should load");
+    ASSERT_EQ(sc->traffic_density.time_window_count, 1,
+              "only valid window kept");
+    ASSERT(sc->load_truncated_items >= 2,
+           "skipped windows counted (got %d)", sc->load_truncated_items);
+    scenario_free(sc);
+    remove(path);
+    PASS();
+}
+
+static void test_scenario_load_candidate_and_landmarks(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    /* map 在 cwd 候选（第 3 候选）命中：scenario 在 /tmp/kun9_cand/ 下，
+     * map_file 相对名只在 cwd 存在。用绝对路径同样走第 3 候选。 */
+    char map_json[8192];
+    int off = snprintf(map_json, sizeof(map_json),
+                       "{\"roads\":[{\"id\":\"r0\",\"lanes\":[{\"id\":\"r0.lane.1\","
+                       "\"direction\":1,\"index\":1,\"width\":3.5,"
+                       "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}],"
+                       "\"landmarks\":{\"traffic_lights\":[");
+    for (int i = 0; i < 20; i++)
+        off += snprintf(map_json + off, sizeof(map_json) - (size_t)off,
+                        "%s{\"id\":%d,\"x\":%d,\"y_lane\":-1.75,\"red_s\":10,"
+                        "\"yellow_s\":3,\"green_s\":10}", i ? "," : "", i, i);
+    snprintf(map_json + off, sizeof(map_json) - (size_t)off, "]}}");
+    const char* map_path = _write_fixture("kun9_lm_map", map_json);
+    char map_abs[256];
+    snprintf(map_abs, sizeof(map_abs), "%s", map_path);
+    char scen[1024];
+    snprintf(scen, sizeof(scen),
+             "{\"name\":\"lm\",\"duration_s\":10,\"map_file\":\"%s\","
+             "\"ego\":{\"x\":0,\"y\":-1.75},\"actors\":[]}", map_abs);
+    const char* path = _write_fixture("lm_scen", scen);
+    TEST("landmarks over cap -> none injected, degraded counted");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc != NULL, "landmarks scenario should load degraded");
+    ASSERT_EQ(sc->traffic_light_count, 0,
+              "over-cap unbound landmarks must not inject arbitrary subset");
+    ASSERT(sc->load_degraded, "landmarks drop must mark degraded");
+    ASSERT(sc->load_truncated_items >= 20,
+           "dropped landmarks counted (got %d)", sc->load_truncated_items);
+    ASSERT(strstr(sc->load_degraded_reason, "landmarks") != NULL,
+           "reason must name landmarks: %s", sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(path);
+    remove(map_abs);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* NMEA 0183 Parser Tests (real GPS sensor format)             */
 /* ══════════════════════════════════════════════════════════ */
@@ -1575,6 +1753,11 @@ int main(void) {
     test_scenario_load_route_chain_missing_road();
     test_scenario_load_malformed();
     test_scenario_load_truncation_visible();
+    test_scenario_load_embedded_network_bypass();
+    test_scenario_load_field_spelling_and_types();
+    test_scenario_load_strict_json();
+    test_scenario_load_malformed_entries_counted();
+    test_scenario_load_candidate_and_landmarks();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */
     printf("\n═══ NMEA 0183 Parser ═══\n");

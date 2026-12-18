@@ -41,19 +41,101 @@ static char* read_file(const char* path) {
  * 严格/宽容由 scenario_load 决定（FLOW_SCENARIO_LOAD_LENIENT），
  * 这里只负责点名原因并返回 -1。 */
 typedef struct {
-    char reason[160];
+    char reason[256];  /* 严格失败原因（lenient 时进 load_degraded_reason） */
+    char warn[256];    /* 不阻断加载但必须可见的降级原因（候选非首选/未知字段等） */
+    int  dropped;      /* resolve 阶段丢弃条目数（如 landmarks 未注入） */
 } LoadDiag;
 
+static void diag_append(char* dst, size_t cap, const char* msg) {
+    size_t cur = strlen(dst);
+    if (cur > 0 && cur + 2 < cap) {
+        dst[cur++] = ';';
+        dst[cur++] = ' ';
+        dst[cur] = '\0';
+    }
+    if (cur + 1 < cap)
+        snprintf(dst + cur, cap - cur, "%s", msg);
+}
+
 static int diag_fail(LoadDiag* diag, const char* fmt, ...) {
-    char buf[160];
+    char buf[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (diag && diag->reason[0] == '\0')
-        snprintf(diag->reason, sizeof(diag->reason), "%s", buf);
+    if (diag) diag_append(diag->reason, sizeof(diag->reason), buf);
     LOG_ERROR("scenario", "load failed: %s", buf);
     return -1;
+}
+
+/* 降级可见但不阻断：候选路径非首选命中、未知字段、landmarks 未注入等。
+ * scenario_load 把 warn 并入 load_degraded_reason，评估面不得当完整场景。 */
+static void diag_warn(LoadDiag* diag, const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (diag) diag_append(diag->warn, sizeof(diag->warn), buf);
+    LOG_WARN("scenario", "degraded: %s", buf);
+}
+
+/* ── 严格 JSON 解析：尾随垃圾 / 重复键拒绝 ────────────────────────
+ * cJSON_Parse 对 "{...} GARBAGE" 照收、重复键取第一个——截断/拼接损坏
+ * 的文件会被当完整场景。scenario 本体全树查重复键；map/route 文件只查
+ * 顶层（roads 重复 id 已由 validate_roads 覆盖，大图全树 O(n^2) 不值）。 */
+static bool json_dup_keys(cJSON* node, int depth, int max_depth,
+                          char* dup, size_t dup_cap) {
+    if (!node || depth > max_depth) return false;
+    if (cJSON_IsObject(node)) {
+        cJSON* a = NULL;
+        cJSON_ArrayForEach(a, node) {
+            if (!a->string) continue;
+            cJSON* b = NULL;
+            bool seen_self = false;
+            cJSON_ArrayForEach(b, node) {
+                if (b == a) { seen_self = true; continue; }
+                if (seen_self && b->string && strcmp(a->string, b->string) == 0) {
+                    snprintf(dup, dup_cap, "%s", a->string);
+                    return true;
+                }
+            }
+        }
+    }
+    cJSON* child = NULL;
+    cJSON_ArrayForEach(child, node) {
+        if (json_dup_keys(child, depth + 1, max_depth, dup, dup_cap))
+            return true;
+    }
+    return false;
+}
+
+static cJSON* parse_json_strict(const char* content, const char* what,
+                                const char* path, int dup_depth,
+                                LoadDiag* diag) {
+    const char* end = NULL;
+    cJSON* doc = cJSON_ParseWithOpts(content, &end, 0);
+    if (!doc) {
+        diag_fail(diag, "%s '%s' contains invalid JSON", what, path);
+        return NULL;
+    }
+    if (end) {
+        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+            end++;
+        if (*end != '\0') {
+            diag_fail(diag, "%s '%s' has trailing garbage after JSON document",
+                      what, path);
+            cJSON_Delete(doc);
+            return NULL;
+        }
+    }
+    char dup[64] = {0};
+    if (json_dup_keys(doc, 0, dup_depth, dup, sizeof(dup))) {
+        diag_fail(diag, "%s '%s' has duplicate key '%s'", what, path, dup);
+        cJSON_Delete(doc);
+        return NULL;
+    }
+    return doc;
 }
 
 /* map_id 白名单：单段目录名，禁止路径穿越（../、绝对路径、分隔符）。 */
@@ -86,7 +168,7 @@ static void scenario_dir_of(const char* scenario_path, char* base, size_t cap) {
  * 不许悄悄改用下一个候选（陈旧副本遮蔽/坏文件被掩盖）。 */
 static cJSON* load_json_candidates(const char* scenario_path, const char* rel,
                                    const char* what, char* chosen, size_t chosen_cap,
-                                   LoadDiag* diag) {
+                                   int* chosen_idx, int dup_depth, LoadDiag* diag) {
     char base[1024] = {0};
     scenario_dir_of(scenario_path, base, sizeof(base));
     char cand[3][1024];
@@ -96,14 +178,15 @@ static cJSON* load_json_candidates(const char* scenario_path, const char* rel,
     for (int i = 0; i < 3; i++) {
         char* content = read_file(cand[i]);
         if (!content) continue;
-        cJSON* doc = cJSON_Parse(content);
+        cJSON* doc = parse_json_strict(content, what, cand[i], dup_depth, diag);
         free(content);
-        if (!doc) {
-            diag_fail(diag, "%s '%s' contains invalid JSON", what, cand[i]);
-            return NULL;
-        }
+        if (!doc) return NULL;
         snprintf(chosen, chosen_cap, "%s", cand[i]);
+        if (chosen_idx) *chosen_idx = i;
         LOG_INFO("scenario", "%s resolved: '%s' (candidate %d/3)", what, cand[i], i + 1);
+        if (i > 0)
+            diag_warn(diag, "%s '%s' via candidate %d/3, not scenario-dir copy",
+                      what, rel, i + 1);
         return doc;
     }
     diag_fail(diag, "%s '%s' could not be opened (tried scenario dir / parent / cwd)",
@@ -177,19 +260,81 @@ static int find_road_index(cJSON* roads, const char* road_id) {
     return -1;
 }
 
+/* 内嵌 road_network 校验：对象 + 非空 edges + 每条 edge 是带 id 的对象
+ * 且 id 不重复（与 map roads 同级口径）。旧实现见 road_network 键就整段
+ * 跳过校验，{} / null / 畸形 edges 都能冒充有图。 */
+static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
+    if (!cJSON_IsObject(jrn))
+        return diag_fail(diag, "road_network declared but not an object");
+    cJSON* edges = cJSON_GetObjectItemCaseSensitive(jrn, "edges");
+    if (!cJSON_IsArray(edges) || cJSON_GetArraySize(edges) == 0)
+        return diag_fail(diag, "road_network has no non-empty edges array");
+    const char* aux[] = {"cross_roads", "junctions", "route_chain",
+                         "npc_route_chains"};
+    for (size_t i = 0; i < sizeof(aux) / sizeof(aux[0]); i++) {
+        cJSON* a = cJSON_GetObjectItemCaseSensitive(jrn, aux[i]);
+        if (a && !cJSON_IsArray(a))
+            return diag_fail(diag, "road_network.%s declared but not an array",
+                             aux[i]);
+    }
+    int n = cJSON_GetArraySize(edges);
+    char (*ids)[80] = (char (*)[80])malloc((size_t)n * sizeof(*ids));
+    if (!ids) return diag_fail(diag, "out of memory validating road_network");
+    int rc = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON* edge = cJSON_GetArrayItem(edges, i);
+        cJSON* eid = cJSON_IsObject(edge)
+            ? cJSON_GetObjectItemCaseSensitive(edge, "id") : NULL;
+        if (cJSON_IsNumber(eid) && isfinite(eid->valuedouble)) {
+            if (eid->valuedouble == (double)(long long)eid->valuedouble)
+                snprintf(ids[i], sizeof(ids[i]), "n:%lld",
+                         (long long)eid->valuedouble);
+            else
+                snprintf(ids[i], sizeof(ids[i]), "n:%.17g", eid->valuedouble);
+        } else if (cJSON_IsString(eid) && eid->valuestring && eid->valuestring[0]) {
+            snprintf(ids[i], sizeof(ids[i]), "s:%s", eid->valuestring);
+        } else {
+            rc = diag_fail(diag, "road_network.edges[%d] is not an object "
+                           "with a numeric/string id", i);
+            break;
+        }
+    }
+    if (rc == 0) {
+        qsort(ids, (size_t)n, sizeof(*ids),
+              (int (*)(const void*, const void*))strcmp);
+        for (int i = 1; i < n; i++) {
+            if (strcmp(ids[i - 1], ids[i]) == 0) {
+                rc = diag_fail(diag, "road_network has duplicate edge id '%s'",
+                               ids[i] + 2);
+                break;
+            }
+        }
+    }
+    free(ids);
+    return rc;
+}
+
 /* 解析场景声明的 map/route 引用并注入 road_network。
  * @return 0=成功（含未声明 map 的旧格式场景）；-1=声明了却解析失败。 */
 static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                                  LoadDiag* diag) {
     if (!scenario) return diag_fail(diag, "internal: NULL scenario document");
-    if (cJSON_GetObjectItemCaseSensitive(scenario, "road_network"))
-        return 0;  /* 内嵌 road_network 为准（存量无 map+内嵌并存） */
 
     cJSON* jmap = cJSON_GetObjectItemCaseSensitive(scenario, "map_file");
     cJSON* jid = cJSON_GetObjectItemCaseSensitive(scenario, "map_id");
     cJSON* jroute_file = cJSON_GetObjectItemCaseSensitive(scenario, "route_file");
     cJSON* jroute_id = cJSON_GetObjectItemCaseSensitive(scenario, "route_id");
     cJSON* jnpc_routes = cJSON_GetObjectItemCaseSensitive(scenario, "npc_routes");
+    cJSON* jrn = cJSON_GetObjectItemCaseSensitive(scenario, "road_network");
+
+    if (jrn) {
+        /* 双源权威冲突：内嵌与声明并存时旧实现静默忽略声明（写错的
+         * map 路径也不报错）。存量 52 场景内嵌/声明互斥，冲突即失败。 */
+        if (jmap || jid || jroute_file || jroute_id || jnpc_routes)
+            return diag_fail(diag, "road_network embedded and map/route "
+                             "declared together (conflicting road sources)");
+        return validate_embedded_network(jrn, diag);
+    }
 
     if (!jmap && !jid) {
         if (jroute_file || jroute_id || jnpc_routes)
@@ -204,7 +349,7 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         if (!cJSON_IsString(jmap) || !jmap->valuestring || !jmap->valuestring[0])
             return diag_fail(diag, "map_file declared but not a non-empty string");
         map = load_json_candidates(scenario_path, jmap->valuestring, "map reference",
-                                   map_path, sizeof(map_path), diag);
+                                   map_path, sizeof(map_path), NULL, 0, diag);
         if (!map) return -1;
     } else {
         if (!cJSON_IsString(jid) || !map_id_valid(jid->valuestring))
@@ -219,10 +364,9 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         char* content = read_file(map_path);
         if (!content)
             return diag_fail(diag, "map reference '%s' could not be opened", map_path);
-        map = cJSON_Parse(content);
+        map = parse_json_strict(content, "map reference", map_path, 0, diag);
         free(content);
-        if (!map)
-            return diag_fail(diag, "map reference '%s' contains invalid JSON", map_path);
+        if (!map) return -1;
     }
 
     cJSON* roads = cJSON_GetObjectItemCaseSensitive(map, "roads");
@@ -254,7 +398,7 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         char routes_path[1024] = {0};
         routes_doc = load_json_candidates(scenario_path, jroute_file->valuestring,
                                           "route file", routes_path,
-                                          sizeof(routes_path), diag);
+                                          sizeof(routes_path), NULL, 2, diag);
         if (!routes_doc) goto done;
         cJSON* routes_arr = cJSON_GetObjectItemCaseSensitive(routes_doc, "routes");
         if (!cJSON_IsArray(routes_arr)) {
@@ -457,12 +601,42 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         if (extra) cJSON_AddItemToObject(network, "buildings", cJSON_Duplicate(extra, 1));
         cJSON_AddItemToObject(scenario, "road_network", network);
 
-        const char* static_fields[] = {"traffic_lights", "stop_lines", "construction_zones"};
+        /* landmarks 处置（2026-12-18 R2）：map landmarks 的 traffic_lights
+         * 由 osm2kmap 逐 SUMO link 拆出，x 是沿某条未记录道路的弧长、
+         * 无 road 绑定——loader 无法按 route 过滤，flowsim 按停止线
+         * 世界 x 放置本身就是错位。存量 3 图 185/880/34 盏远超
+         * SCENARIO_MAX_TRAFFIC_LIGHTS=16，旧实现注入任意前 16 盏错位灯
+         * 运行。扩容到 880 又会撞 flowsim 128 实体池静默丢弃+饿死 NPC。
+         * 处置：超上限整组不注入 + degraded 点名计数，不拿错位灯冒充；
+         * 上限内（小图/手写）照常注入。根治需 map 生成器给灯加 road
+         * 绑定后按 route 过滤，登记下一刀。 */
+        const struct { const char* field; int cap; } static_fields[] = {
+            {"traffic_lights", SCENARIO_MAX_TRAFFIC_LIGHTS},
+            {"stop_lines", SCENARIO_MAX_STOP_LINES},
+            {"construction_zones", SCENARIO_MAX_CONSTRUCTION_ZONES},
+        };
         cJSON* landmarks = cJSON_GetObjectItemCaseSensitive(map, "landmarks");
         for (size_t i = 0; i < sizeof(static_fields) / sizeof(static_fields[0]); i++) {
-            if (cJSON_GetObjectItemCaseSensitive(scenario, static_fields[i])) continue;
-            extra = landmarks ? cJSON_GetObjectItemCaseSensitive(landmarks, static_fields[i]) : NULL;
-            if (extra) cJSON_AddItemToObject(scenario, static_fields[i], cJSON_Duplicate(extra, 1));
+            if (cJSON_GetObjectItemCaseSensitive(scenario, static_fields[i].field))
+                continue;
+            extra = landmarks ? cJSON_GetObjectItemCaseSensitive(
+                        landmarks, static_fields[i].field) : NULL;
+            if (!extra) continue;
+            if (!cJSON_IsArray(extra)) {
+                diag_warn(diag, "map landmarks.%s is not an array, not injected",
+                          static_fields[i].field);
+                continue;
+            }
+            int cnt = cJSON_GetArraySize(extra);
+            if (cnt > static_fields[i].cap) {
+                diag_warn(diag, "landmarks.%s %d>cap %d unbound, none injected",
+                          static_fields[i].field, cnt, static_fields[i].cap);
+                if (diag) diag->dropped += cnt;
+                continue;
+            }
+            if (cnt > 0)
+                cJSON_AddItemToObject(scenario, static_fields[i].field,
+                                      cJSON_Duplicate(extra, 1));
         }
         LOG_INFO("scenario", "resolved map '%s' (%d road(s))", map_path, index);
         rc = 0;
@@ -480,16 +654,33 @@ done:
 /* 数组超上限统一截断：告警点名 + 计数进 load_truncated_items，
  * 并置 load_degraded。旧实现只有 actors 出声，其余数组（红绿灯/
  * 停止线/route 步骤等）静默截断，场景语义悄悄变了没人知道。 */
+/* degraded 原因追加（多重降级全记，不再只记第一条）。 */
+static void degrade_note(ScenarioConfig* sc, const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    sc->load_degraded = true;
+    diag_append(sc->load_degraded_reason, sizeof(sc->load_degraded_reason), buf);
+}
+
 static int cap_array(ScenarioConfig* sc, const char* field, int n, int cap) {
     if (n <= cap) return n;
     LOG_WARN("scenario", "%s truncated: %d in JSON > cap %d (%d item(s) DROPPED)",
              field, n, cap, n - cap);
     sc->load_truncated_items += n - cap;
-    sc->load_degraded = true;
-    if (sc->load_degraded_reason[0] == '\0')
-        snprintf(sc->load_degraded_reason, sizeof(sc->load_degraded_reason),
-                 "%s truncated (%d > %d)", field, n, cap);
+    degrade_note(sc, "%s truncated (%d > %d)", field, n, cap);
     return cap;
+}
+
+/* 畸形条目跳过计数：与截断同口径进 load_truncated_items + degraded，
+ * 不再留零值条目冒充（actors 非对象旧实现 count 照计、零值进场景）。 */
+static void note_skipped(ScenarioConfig* sc, const char* field, int skipped) {
+    if (skipped <= 0) return;
+    LOG_WARN("scenario", "%s: %d malformed item(s) SKIPPED", field, skipped);
+    sc->load_truncated_items += skipped;
+    degrade_note(sc, "%s skipped %d malformed item(s)", field, skipped);
 }
 
 /* D3-3：解析 traffic_density 的时段 / 区域窗数组。
@@ -502,23 +693,25 @@ static int parse_density_windows(ScenarioConfig* sc, const char* field,
     int n = 0;
     const cJSON* item = NULL;
     int valid_total = 0;
+    int skipped = 0;
     cJSON_ArrayForEach(item, arr) {
-        if (!cJSON_IsObject(item)) continue;
+        if (!cJSON_IsObject(item)) { skipped++; continue; }
         const cJSON* j_start = cJSON_GetObjectItemCaseSensitive(item, "start");
         const cJSON* j_end   = cJSON_GetObjectItemCaseSensitive(item, "end");
         const cJSON* j_mult  = cJSON_GetObjectItemCaseSensitive(item, "multiplier");
         if (!cJSON_IsNumber(j_start) || !cJSON_IsNumber(j_end) ||
-            !cJSON_IsNumber(j_mult)) continue;
+            !cJSON_IsNumber(j_mult)) { skipped++; continue; }
         TrafficDensityWindow w = {
             j_start->valuedouble, j_end->valuedouble, j_mult->valuedouble };
         /* 合法性判据与运行时 scale 共用（include/traffic_density_window.h），
          * 不再各写一套"负倍率怎么办"。 */
-        if (!traffic_density_window_valid(&w)) continue;
+        if (!traffic_density_window_valid(&w)) { skipped++; continue; }
         valid_total++;
         if (n < cap) out[n++] = w;
     }
-    /* 超上限的合法窗同样是截断，统一告警计数。 */
+    /* 超上限的合法窗同样是截断，统一告警计数；非法窗跳过同口径。 */
     if (sc && valid_total > cap) (void)cap_array(sc, field, valid_total, cap);
+    if (sc) note_skipped(sc, field, skipped);
     return n;
 }
 
@@ -567,6 +760,132 @@ static void add_parking_box_fields(cJSON* obj, double x, double y, double z,
     cJSON_AddNumberToObject(obj, "length", length);
 }
 
+/* ── 顶层字段名 / 类型校验 ────────────────────────────────────────
+ * 字段名拼写（map_fil）旧实现落进「未声明地图」合法路径静默无图，
+ * 与 ⑤ 同族。口径：已知字段查类型（错类型 = 严格失败）；未知字段
+ * WARN + degraded 可见；与关键字段近似（编辑距离 <=2）的未知字段
+ * 按拼写错误严格失败。下划线前缀（_comment 等）放行。
+ * 已知表 = loader 实际读取 + 存量 52 场景实测键 + suite 键。 */
+typedef enum { FK_ARRAY, FK_OBJECT, FK_STRING, FK_NUMBER, FK_BOOL,
+               FK_BOOL_OR_NUMBER } FieldKind;
+static const struct { const char* name; FieldKind kind; } KNOWN_FIELDS[] = {
+    {"actors", FK_ARRAY}, {"route", FK_ARRAY}, {"traffic_lights", FK_ARRAY},
+    {"etc_gates", FK_ARRAY}, {"stop_lines", FK_ARRAY},
+    {"construction_zones", FK_ARRAY}, {"friction_zones", FK_ARRAY},
+    {"parking_slots", FK_ARRAY}, {"scenarios", FK_ARRAY},
+    {"npc_routes", FK_ARRAY},
+    {"ego", FK_OBJECT}, {"pass_criteria", FK_OBJECT}, {"road", FK_OBJECT},
+    {"road_network", FK_OBJECT}, {"traffic_density", FK_OBJECT},
+    {"choreography", FK_OBJECT}, {"parking_goal", FK_OBJECT},
+    {"park_out", FK_OBJECT}, {"odd", FK_OBJECT}, {"odd_tags", FK_OBJECT},
+    {"driver", FK_OBJECT}, {"world_gen", FK_OBJECT},
+    {"baseline_tolerances", FK_OBJECT},
+    {"name", FK_STRING}, {"description", FK_STRING},
+    {"lighting", FK_STRING}, {"weather", FK_STRING},
+    {"fault_injection", FK_STRING}, {"map_file", FK_STRING},
+    {"map_id", FK_STRING}, {"route_file", FK_STRING},
+    {"route_id", FK_STRING},
+    {"random_seed", FK_NUMBER}, {"duration_s", FK_NUMBER},
+    {"visibility_m", FK_NUMBER}, {"poisson_rate", FK_NUMBER},
+    {"poisson_max_vehicles", FK_NUMBER},
+    {"default_duration_s", FK_NUMBER}, {"max_lane_offset_m", FK_NUMBER},
+    {"npc_lane_change", FK_BOOL}, {"enable_poisson_traffic", FK_BOOL},
+    {"commute_return", FK_BOOL},
+    {"enable_uturn", FK_BOOL_OR_NUMBER},
+};
+static const char* CRITICAL_FIELDS[] = {
+    "map_file", "map_id", "route_file", "route_id", "npc_routes",
+    "road_network", "actors", "ego", "duration_s", "traffic_lights",
+    "route", "pass_criteria", "traffic_density",
+};
+
+static int edit_distance_le2(const char* a, const char* b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la > 48 || lb > 48) return 99;
+    int prev[49], cur[49];
+    for (size_t j = 0; j <= lb; j++) prev[j] = (int)j;
+    for (size_t i = 1; i <= la; i++) {
+        cur[0] = (int)i;
+        int row_min = cur[0];
+        for (size_t j = 1; j <= lb; j++) {
+            int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            int v = prev[j] + 1;
+            if (cur[j - 1] + 1 < v) v = cur[j - 1] + 1;
+            if (prev[j - 1] + cost < v) v = prev[j - 1] + cost;
+            cur[j] = v;
+            if (v < row_min) row_min = v;
+        }
+        if (row_min > 2) return 99;
+        memcpy(prev, cur, (lb + 1) * sizeof(int));
+    }
+    return prev[lb];
+}
+
+static bool field_kind_ok(FieldKind kind, const cJSON* v) {
+    switch (kind) {
+        case FK_ARRAY:  return cJSON_IsArray(v);
+        case FK_OBJECT: return cJSON_IsObject(v);
+        case FK_STRING: return cJSON_IsString(v);
+        case FK_NUMBER: return cJSON_IsNumber(v) && isfinite(v->valuedouble);
+        case FK_BOOL:   return cJSON_IsBool(v);
+        case FK_BOOL_OR_NUMBER: return cJSON_IsBool(v) || cJSON_IsNumber(v);
+    }
+    return false;
+}
+static const char* field_kind_name(FieldKind kind) {
+    switch (kind) {
+        case FK_ARRAY: return "array";
+        case FK_OBJECT: return "object";
+        case FK_STRING: return "string";
+        case FK_NUMBER: return "number";
+        case FK_BOOL: return "bool";
+        case FK_BOOL_OR_NUMBER: return "bool/number";
+    }
+    return "?";
+}
+
+/* @return 0=通过（未知良性字段记 warn）；-1=拼写近似/类型错误。 */
+static int check_top_level_fields(cJSON* root, LoadDiag* diag) {
+    int rc = 0;
+    cJSON* item = NULL;
+    cJSON_ArrayForEach(item, root) {
+        const char* key = item->string;
+        if (!key || key[0] == '_') continue;
+        const void* known = NULL;
+        FieldKind kind = FK_ARRAY;
+        for (size_t i = 0; i < sizeof(KNOWN_FIELDS) / sizeof(KNOWN_FIELDS[0]); i++) {
+            if (strcmp(key, KNOWN_FIELDS[i].name) == 0) {
+                known = &KNOWN_FIELDS[i];
+                kind = KNOWN_FIELDS[i].kind;
+                break;
+            }
+        }
+        if (known) {
+            if (!field_kind_ok(kind, item)) {
+                diag_fail(diag, "field '%s' must be a JSON %s", key,
+                          field_kind_name(kind));
+                rc = -1;
+            }
+            continue;
+        }
+        const char* near = NULL;
+        for (size_t i = 0; i < sizeof(CRITICAL_FIELDS) / sizeof(CRITICAL_FIELDS[0]); i++) {
+            if (edit_distance_le2(key, CRITICAL_FIELDS[i]) <= 2) {
+                near = CRITICAL_FIELDS[i];
+                break;
+            }
+        }
+        if (near) {
+            diag_fail(diag, "unknown field '%s' looks like a misspelling of "
+                      "'%s'", key, near);
+            rc = -1;
+        } else {
+            diag_warn(diag, "unknown top-level field '%s' ignored", key);
+        }
+    }
+    return rc;
+}
+
 static bool scenario_load_lenient(void) {
     const char* v = getenv("FLOW_SCENARIO_LOAD_LENIENT");
     return v && strcmp(v, "1") == 0;
@@ -581,13 +900,10 @@ ScenarioConfig* scenario_load(const char* path) {
         return NULL;
     }
 
-    cJSON* root = cJSON_Parse(content);
+    LoadDiag parse_diag = {{0}, {0}, 0};
+    cJSON* root = parse_json_strict(content, "scenario", path, 64, &parse_diag);
     free(content);
-    if (!root) {
-        LOG_ERROR("scenario", "JSON parse error in '%s': %s", path,
-                  cJSON_GetErrorPtr() ? cJSON_GetErrorPtr() : "unknown");
-        return NULL;
-    }
+    if (!root) return NULL;
     if (!cJSON_IsObject(root)) {
         LOG_ERROR("scenario", "load failed: '%s' root is not a JSON object", path);
         cJSON_Delete(root);
@@ -604,9 +920,10 @@ ScenarioConfig* scenario_load(const char* path) {
         return NULL;
     }
 
-    LoadDiag diag = {{0}};
+    LoadDiag diag = {{0}, {0}, 0};
+    int fields_rc = check_top_level_fields(root, &diag);
     int resolve_rc = resolve_map_reference(root, path, &diag);
-    if (resolve_rc != 0 && !scenario_load_lenient()) {
+    if ((fields_rc != 0 || resolve_rc != 0) && !scenario_load_lenient()) {
         /* 严格默认：声明的 map/route 解析失败 = 加载失败。
          * 存量扫描（2026-12-18）：suite 启用 35 场景 + 全部 51 场景
          * 文件在严格口径下 100% 通过，故默认严格不误伤存量。 */
@@ -617,13 +934,14 @@ ScenarioConfig* scenario_load(const char* path) {
     ScenarioConfig* sc = (ScenarioConfig*)calloc(1, sizeof(ScenarioConfig));
     if (!sc) { cJSON_Delete(root); return NULL; }
     sc->enable_uturn = 1;  /* 默认保留既有路端掉头行为 */
-    if (resolve_rc != 0) {
-        sc->load_degraded = true;
-        snprintf(sc->load_degraded_reason, sizeof(sc->load_degraded_reason),
-                 "%s", diag.reason[0] ? diag.reason : "map/route resolution failed");
+    if (fields_rc != 0 || resolve_rc != 0) {
+        degrade_note(sc, "%s", diag.reason[0] ? diag.reason
+                                               : "map/route resolution failed");
         LOG_WARN("scenario", "DEGRADED load of '%s' (FLOW_SCENARIO_LOAD_LENIENT=1): %s",
                  path, sc->load_degraded_reason);
     }
+    if (diag.warn[0]) degrade_note(sc, "%s", diag.warn);
+    sc->load_truncated_items += diag.dropped;
 
     /* 保留解析后的 road_network JSON（含 lanes[].successors），供 flowsim
      * 初始化阶段 router_build_from_map_json 建全局车道图。scenario_free 释放。 */
@@ -692,18 +1010,15 @@ ScenarioConfig* scenario_load(const char* path) {
                      "(%d actor(s) DROPPED — raise SCENARIO_MAX_ACTORS if they matter)",
                      n, SCENARIO_MAX_ACTORS, n - SCENARIO_MAX_ACTORS);
             sc->load_truncated_items += n - SCENARIO_MAX_ACTORS;
-            sc->load_degraded = true;
-            if (sc->load_degraded_reason[0] == '\0')
-                snprintf(sc->load_degraded_reason,
-                         sizeof(sc->load_degraded_reason),
-                         "actors truncated (%d > %d)", n, SCENARIO_MAX_ACTORS);
+            degrade_note(sc, "actors truncated (%d > %d)", n,
+                         SCENARIO_MAX_ACTORS);
             n = SCENARIO_MAX_ACTORS;
         }
-        sc->actor_count = n;
+        int aw = 0, askipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* ja = cJSON_GetArrayItem(jactors, i);
-            if (!cJSON_IsObject(ja)) continue;
-            ScenarioActor* a = &sc->actors[i];
+            if (!cJSON_IsObject(ja)) { askipped++; continue; }
+            ScenarioActor* a = &sc->actors[aw++];
             a->segment_id = -1;  /* 默认旧格式：无 segment，用 x/y */
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(ja, "id");
@@ -746,6 +1061,8 @@ ScenarioConfig* scenario_load(const char* path) {
             j = cJSON_GetObjectItemCaseSensitive(ja, "l");
             if (cJSON_IsNumber(j)) a->l = j->valuedouble;
         }
+        sc->actor_count = aw;
+        note_skipped(sc, "actors", askipped);
     }
 
     /* pass_criteria */
@@ -800,12 +1117,17 @@ ScenarioConfig* scenario_load(const char* path) {
             (void)cap_array(sc, "npc_routes", cJSON_GetArraySize(jnr),
                             SCENARIO_MAX_NPC_ROUTES);
             cJSON* it = NULL;
+            int nrskipped = 0;
             cJSON_ArrayForEach(it, jnr) {
                 if (sc->npc_route_count >= SCENARIO_MAX_NPC_ROUTES) break;
-                if (!cJSON_IsString(it) || !it->valuestring) continue;
+                if (!cJSON_IsString(it) || !it->valuestring) {
+                    nrskipped++;
+                    continue;
+                }
                 snprintf(sc->npc_route_ids[sc->npc_route_count++], 32, "%s",
                          it->valuestring);
             }
+            note_skipped(sc, "npc_routes", nrskipped);
         }
     }
     sc->traffic_density.zone_count           = 0;
@@ -851,11 +1173,11 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jroute)) {
         int n = cJSON_GetArraySize(jroute);
         n = cap_array(sc, "route", n, SCENARIO_MAX_ROUTE_STEPS);
-        sc->route_count = n;
+        int rw = 0, rskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* jr = cJSON_GetArrayItem(jroute, i);
-            if (!cJSON_IsObject(jr)) continue;
-            ScenarioRouteStep* r = &sc->route[i];
+            if (!cJSON_IsObject(jr)) { rskipped++; continue; }
+            ScenarioRouteStep* r = &sc->route[rw++];
             /* 默认 lane_change（向后兼容：无 type 字段的旧场景仍走原变道逻辑） */
             r->type = ROUTE_LANE_CHANGE;
             /* 未写 target_speed = 不改速度；显式 0 才是停车（auto_parking 等
@@ -891,6 +1213,8 @@ ScenarioConfig* scenario_load(const char* path) {
             if (cJSON_IsString(j) && j->valuestring)
                 strncpy(r->label, j->valuestring, sizeof(r->label) - 1);
         }
+        sc->route_count = rw;
+        note_skipped(sc, "route", rskipped);
     }
 
     /* road（可选）：道路弯道几何。缺省字段/整个 "road" 对象缺失 = 全零 =
@@ -973,11 +1297,11 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jlights)) {
         int n = cJSON_GetArraySize(jlights);
         n = cap_array(sc, "traffic_lights", n, SCENARIO_MAX_TRAFFIC_LIGHTS);
-        sc->traffic_light_count = n;
+        int tlw = 0, tlwskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* jl = cJSON_GetArrayItem(jlights, i);
-            if (!cJSON_IsObject(jl)) continue;
-            ScenarioTrafficLight* tl = &sc->traffic_lights[i];
+            if (!cJSON_IsObject(jl)) { tlwskipped++; continue; }
+            ScenarioTrafficLight* tl = &sc->traffic_lights[tlw++];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jl, "id");
             tl->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
@@ -1021,6 +1345,8 @@ ScenarioConfig* scenario_load(const char* path) {
                 }
             }
         }
+        sc->traffic_light_count = tlw;
+        note_skipped(sc, "traffic_lights", tlwskipped);
     }
 
     /* etc_gates（可选，FlowSim v2 新增）：高速 ETC 抬杆门架。
@@ -1029,11 +1355,11 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jetc)) {
         int n = cJSON_GetArraySize(jetc);
         n = cap_array(sc, "etc_gates", n, SCENARIO_MAX_ETC_GATES);
-        sc->etc_gate_count = n;
+        int gw = 0, gwskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* jg = cJSON_GetArrayItem(jetc, i);
-            if (!cJSON_IsObject(jg)) continue;
-            ScenarioETCGate* g = &sc->etc_gates[i];
+            if (!cJSON_IsObject(jg)) { gwskipped++; continue; }
+            ScenarioETCGate* g = &sc->etc_gates[gw++];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jg, "id");
             g->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
@@ -1056,6 +1382,8 @@ ScenarioConfig* scenario_load(const char* path) {
             if (cJSON_IsNumber(j)) g->open_range_m = j->valuedouble;
             else g->open_range_m = 50.0;  /* ego 进入 50m 时抬杆 */
         }
+        sc->etc_gate_count = gw;
+        note_skipped(sc, "etc_gates", gwskipped);
     }
 
     /* stop_lines（可选，FlowSim v2 新增）：路口/ETC 停车位置标记。
@@ -1064,11 +1392,11 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jsl)) {
         int n = cJSON_GetArraySize(jsl);
         n = cap_array(sc, "stop_lines", n, SCENARIO_MAX_STOP_LINES);
-        sc->stop_line_count = n;
+        int slw = 0, slwskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* js = cJSON_GetArrayItem(jsl, i);
-            if (!cJSON_IsObject(js)) continue;
-            ScenarioStopLine* sl = &sc->stop_lines[i];
+            if (!cJSON_IsObject(js)) { slwskipped++; continue; }
+            ScenarioStopLine* sl = &sc->stop_lines[slw++];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(js, "id");
             sl->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
@@ -1078,6 +1406,8 @@ ScenarioConfig* scenario_load(const char* path) {
             if (cJSON_IsNumber(j)) sl->y = j->valuedouble;
             else sl->y = 0.0;
         }
+        sc->stop_line_count = slw;
+        note_skipped(sc, "stop_lines", slwskipped);
     }
 
     /* construction_zones（可选，FlowSim 新增）：前方施工封路段。
@@ -1086,11 +1416,11 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jcz)) {
         int n = cJSON_GetArraySize(jcz);
         n = cap_array(sc, "construction_zones", n, SCENARIO_MAX_CONSTRUCTION_ZONES);
-        sc->construction_zone_count = n;
+        int czw = 0, czwskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* jz = cJSON_GetArrayItem(jcz, i);
-            if (!cJSON_IsObject(jz)) continue;
-            ScenarioConstructionZone* cz = &sc->construction_zones[i];
+            if (!cJSON_IsObject(jz)) { czwskipped++; continue; }
+            ScenarioConstructionZone* cz = &sc->construction_zones[czw++];
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(jz, "id");
             cz->id = cJSON_IsNumber(j) ? (int)j->valuedouble : i;
@@ -1106,6 +1436,8 @@ ScenarioConfig* scenario_load(const char* path) {
             if (cJSON_IsNumber(j)) cz->width = j->valuedouble;
             else cz->width = 0.0;  /* 0 = flowsim 按当前路面宽度跨全路 */
         }
+        sc->construction_zone_count = czw;
+        note_skipped(sc, "construction_zones", czwskipped);
     }
 
     /* friction_zones（可选，Milestone M4）：局部湿滑摩擦区。
@@ -1115,9 +1447,10 @@ ScenarioConfig* scenario_load(const char* path) {
         int n = cJSON_GetArraySize(jfz);
         n = cap_array(sc, "friction_zones", n, SCENARIO_MAX_FRICTION_ZONES);
         int valid_count = 0;
+        int fzskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* jz = cJSON_GetArrayItem(jfz, i);
-            if (!cJSON_IsObject(jz)) continue;
+            if (!cJSON_IsObject(jz)) { fzskipped++; continue; }
             cJSON* j_xmin = cJSON_GetObjectItemCaseSensitive(jz, "x_min");
             cJSON* j_xmax = cJSON_GetObjectItemCaseSensitive(jz, "x_max");
             cJSON* j_ymin = cJSON_GetObjectItemCaseSensitive(jz, "y_min");
@@ -1127,6 +1460,7 @@ ScenarioConfig* scenario_load(const char* path) {
 
             if (!cJSON_IsNumber(j_xmin) || !cJSON_IsNumber(j_xmax) ||
                 !cJSON_IsNumber(j_ymin) || !cJSON_IsNumber(j_ymax)) {
+                fzskipped++;
                 continue;
             }
             double x_min = j_xmin->valuedouble;
@@ -1135,6 +1469,7 @@ ScenarioConfig* scenario_load(const char* path) {
             double y_max = j_ymax->valuedouble;
             if (isnan(x_min) || isnan(x_max) || isnan(y_min) || isnan(y_max) ||
                 x_min > x_max || y_min > y_max) {
+                fzskipped++;
                 continue;
             }
             double mu = (cJSON_IsNumber(j_mu) && j_mu->valuedouble > 0.0 && !isnan(j_mu->valuedouble))
@@ -1154,6 +1489,7 @@ ScenarioConfig* scenario_load(const char* path) {
             }
         }
         sc->friction_zone_count = valid_count;
+        note_skipped(sc, "friction_zones", fzskipped);
     }
 
     /* parking_goal（可选，Milestone M3 开放空间泊车） */
@@ -1204,11 +1540,11 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jps)) {
         int n = cJSON_GetArraySize(jps);
         n = cap_array(sc, "parking_slots", n, SCENARIO_MAX_PARKING_SLOTS);
-        sc->parking_slot_count = n;
+        int psw = 0, pswskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* js = cJSON_GetArrayItem(jps, i);
-            if (!cJSON_IsObject(js)) continue;
-            ScenarioParkingSlot* slot = &sc->parking_slots[i];
+            if (!cJSON_IsObject(js)) { pswskipped++; continue; }
+            ScenarioParkingSlot* slot = &sc->parking_slots[psw++];
             cJSON* jid = cJSON_GetObjectItemCaseSensitive(js, "id");
             slot->id = cJSON_IsNumber(jid) ? (int)jid->valuedouble : i;
             parse_parking_box(js,
@@ -1216,6 +1552,8 @@ ScenarioConfig* scenario_load(const char* path) {
                               &slot->heading, &slot->width, &slot->length,
                               2.8, 6.0);
         }
+        sc->parking_slot_count = psw;
+        note_skipped(sc, "parking_slots", pswskipped);
     }
 
     /* lighting（可选，Task 4）：场景全局光照模式。
@@ -1264,11 +1602,11 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jscripts)) {
         int ns = cJSON_GetArraySize(jscripts);
         ns = cap_array(sc, "scenarios", ns, SCENARIO_MAX_SCRIPTS);
-        sc->script_count = ns;
+        int sw = 0, sskipped = 0;
         for (int i = 0; i < ns; i++) {
             cJSON* js = cJSON_GetArrayItem(jscripts, i);
-            if (!cJSON_IsObject(js)) continue;
-            ScenarioScript* s = &sc->scripts[i];
+            if (!cJSON_IsObject(js)) { sskipped++; continue; }
+            ScenarioScript* s = &sc->scripts[sw++];
             s->fired = false;
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(js, "name");
@@ -1300,13 +1638,14 @@ ScenarioConfig* scenario_load(const char* path) {
             /* actor_overrides */
             cJSON* jov = cJSON_GetObjectItemCaseSensitive(js, "actor_overrides");
             int nov = 0;
+            int ovw = 0, ovskipped = 0;
             if (cJSON_IsArray(jov)) {
                 nov = cJSON_GetArraySize(jov);
                 nov = cap_array(sc, "actor_overrides", nov, SCENARIO_MAX_OVERRIDES);
                 for (int k = 0; k < nov; k++) {
                     cJSON* jovk = cJSON_GetArrayItem(jov, k);
-                    if (!cJSON_IsObject(jovk)) continue;
-                    ScenarioActorOverride* o = &s->overrides[k];
+                    if (!cJSON_IsObject(jovk)) { ovskipped++; continue; }
+                    ScenarioActorOverride* o = &s->overrides[ovw++];
                     o->target_offset = OVERRIDE_UNDEF;
                     o->target_vx     = OVERRIDE_UNDEF;
                     o->vx            = OVERRIDE_UNDEF;
@@ -1328,8 +1667,11 @@ ScenarioConfig* scenario_load(const char* path) {
                     if (cJSON_IsNumber(j2)) o->vy = j2->valuedouble;
                 }
             }
-            s->override_count = nov;
+            s->override_count = ovw;
+            note_skipped(sc, "actor_overrides", ovskipped);
         }
+        sc->script_count = sw;
+        note_skipped(sc, "scenarios", sskipped);
     }
 
     /* choreography（可选，FlowSim v2 新增）：编舞循环配置。
@@ -1349,11 +1691,11 @@ ScenarioConfig* scenario_load(const char* path) {
         if (cJSON_IsArray(jbeats)) {
             int nb = cJSON_GetArraySize(jbeats);
             nb = cap_array(sc, "choreography.beats", nb, SCENARIO_MAX_CHOREO_BEATS);
-            sc->choreography.beat_count = nb;
+            int bw = 0, bskipped = 0;
             for (int i = 0; i < nb; i++) {
                 cJSON* jb = cJSON_GetArrayItem(jbeats, i);
-                if (!cJSON_IsObject(jb)) continue;
-                ChoreoBeat* b = &sc->choreography.beats[i];
+                if (!cJSON_IsObject(jb)) { bskipped++; continue; }
+                ChoreoBeat* b = &sc->choreography.beats[bw++];
                 cJSON* j2;
                 j2 = cJSON_GetObjectItemCaseSensitive(jb, "t");
                 if (cJSON_IsNumber(j2)) b->t = j2->valuedouble;
@@ -1379,6 +1721,8 @@ ScenarioConfig* scenario_load(const char* path) {
                 if (cJSON_IsString(j2) && j2->valuestring)
                     strncpy(b->phase, j2->valuestring, sizeof(b->phase) - 1);
             }
+            sc->choreography.beat_count = bw;
+            note_skipped(sc, "choreography.beats", bskipped);
         }
     }
 

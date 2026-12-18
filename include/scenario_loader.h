@@ -508,11 +508,15 @@ typedef struct {
      * 冒充成功。仅当环境变量 FLOW_SCENARIO_LOAD_LENIENT=1 时才降级加载，
      * 此时 load_degraded=true 且 load_degraded_reason 点名失败原因，
      * 下游/评估器必须显式处理，不得当完整场景用。
-     * 数组超上限截断不阻断加载，但统一计数：load_truncated_items 为被
-     * 丢弃条目总数，>0 时 load_degraded 同样为 true。 */
+     * 数组超上限截断、畸形条目跳过、landmarks 超上限未注入、候选路径
+     * 非首选命中、未知顶层字段不阻断加载，但统一可见：load_truncated_items
+     * 为被丢弃条目总数，load_degraded=true 且 reason 追加点名每一项。
+     * 内嵌 road_network 与 map/route 声明并存、内嵌 edges 畸形/重复 id、
+     * 关键字段拼写近似、已知字段类型错误、JSON 尾随垃圾/重复键与
+     * map/route 解析失败同级：严格返回 NULL，lenient 降级加载。 */
     bool              load_degraded;
     int               load_truncated_items;
-    char              load_degraded_reason[160];
+    char              load_degraded_reason[256];
 } ScenarioConfig;
 
 /**
