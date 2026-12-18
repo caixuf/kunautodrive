@@ -2396,6 +2396,214 @@ static void test_registry_r7_list_total(void) {
     PASS();
 }
 
+
+/* ── ⑤ R8：list 竞态/探总数 / 类型三账 / 身份 canonical ── */
+
+static void* r8_register_params_thread(void* arg) {
+    (void)arg;
+    char pname[32];
+    for (int i = 0; i < 40; i++) {
+        snprintf(pname, sizeof(pname), "r8.conc%d", i);
+        param_register_float(pname, 1.0, 0.0, 10.0, "r8");
+        usleep(200);
+    }
+    return NULL;
+}
+
+static void test_registry_r8_list_probe_and_concurrent(void) {
+    TEST("registry R8: NULL/0 probe + concurrent list_params");
+    /* NULL/0 探总数与各 count 同账；非法入参负码，不冒充空表 */
+    ASSERT_EQ(flow_registry_list_tasks(NULL, 0),
+              flow_registry_task_count(), "list_tasks NULL/0 probe");
+    ASSERT_EQ(flow_registry_list_topics(NULL, 0),
+              flow_registry_topic_count(), "list_topics NULL/0 probe");
+    ASSERT_EQ(flow_registry_list_plugins(NULL, 0),
+              flow_registry_plugin_count(), "list_plugins NULL/0 probe");
+    ASSERT_EQ(flow_registry_list_schemas(NULL, 0),
+              flow_registry_schema_count(), "list_schemas NULL/0 probe");
+    ASSERT_EQ(flow_registry_list_types(NULL, 0),
+              flow_registry_type_count(), "list_types NULL/0 probe");
+    ASSERT_EQ(flow_registry_list_params(NULL, 0), param_count(),
+              "list_params NULL/0 probe");
+    ASSERT_EQ(param_list_all(NULL, 0), param_count(),
+              "param_list_all NULL/0 probe");
+    ASSERT(flow_registry_list_tasks(NULL, 1) < 0,
+           "list_tasks NULL/max>0 refused");
+    TaskMeta one_task[1];
+    ASSERT(flow_registry_list_tasks(one_task, -1) < 0,
+           "list_tasks negative max refused");
+    ASSERT(flow_registry_list_params(NULL, 1) < 0,
+           "list_params NULL/max>0 refused");
+    ASSERT(param_list_all(NULL, 1) < 0,
+           "param_list_all NULL/max>0 refused");
+    ASSERT_EQ(flow_registry_list_tasks(one_task, 0),
+              flow_registry_task_count(), "list_tasks buf/0 probe");
+
+    /* 并发注册增长 + list_params(max>当时总数)：R7 两次快照拼账
+     * 在此形态堆越界（两席 ASAN 实锤）；单次快照下返回值恒
+     * <=硬顶、写入条目恒有效。export summary 与数组同账。 */
+    pthread_t th;
+    ASSERT_EQ(pthread_create(&th, NULL, r8_register_params_thread, NULL),
+              0, "spawn registrar");
+    int bad = 0;
+    FlowParamMeta* buf =
+        (FlowParamMeta*)malloc(256 * sizeof(FlowParamMeta));
+    if (!buf) bad = 1;
+    for (int iter = 0; !bad && iter < 2000; iter++) {
+        int total = flow_registry_list_params(buf, 256);
+        if (total < 0 || total > PARAM_MAX_ENTRIES) { bad = 1; break; }
+        int written = total < 256 ? total : 256;
+        for (int i = 0; i < written; i++)
+            if (!buf[i].name[0]) { bad = 1; break; }
+        if (iter % 200 == 0) {
+            char* json = flow_registry_export_json();
+            if (!json) { bad = 1; break; }
+            cJSON* root = cJSON_Parse(json);
+            cJSON* summary = root ? cJSON_GetObjectItemCaseSensitive(
+                                        root, "summary") : NULL;
+            cJSON* params = root ? cJSON_GetObjectItemCaseSensitive(
+                                       root, "params") : NULL;
+            cJSON* sp = summary ? cJSON_GetObjectItemCaseSensitive(
+                                      summary, "params") : NULL;
+            if (!root || !cJSON_IsArray(params) || !cJSON_IsNumber(sp) ||
+                (int)sp->valuedouble != cJSON_GetArraySize(params))
+                bad = 1;
+            if (root) cJSON_Delete(root);
+            free(json);
+        }
+    }
+    free(buf);
+    pthread_join(th, NULL);
+    ASSERT(!bad, "concurrent register + list_params/export consistent");
+    ASSERT_EQ(flow_registry_list_params(NULL, 0), param_count(),
+              "probe still agrees after concurrent growth");
+    PASS();
+}
+
+static void test_registry_r8_type_accounts(void) {
+    TEST("registry R8: type cache three accounts agree");
+    int cached0 = flow_registry_list_types(NULL, 0);
+    int dropped0 = flow_registry_type_dropped_count();
+    ASSERT_EQ(flow_registry_type_count(), cached0,
+              "type_count == list_types total before fill");
+    /* 填满缓存再溢出 3 个不同类型；同一被丢弃类型重复通知
+     * 5 次不得重复计数（R7 探针：三账 135/128/135）。 */
+    int to_register = (cached0 < 128 ? 128 - cached0 : 0) + 3;
+    TypeRegistryEntry last;
+    memset(&last, 0, sizeof(last));
+    for (int i = 0; i < to_register; i++) {
+        TypeRegistryEntry e;
+        memset(&e, 0, sizeof(e));
+        snprintf(e.type_name, sizeof(e.type_name), "r8_type_%d", i);
+        e.type_id = 0x5a000000u + (uint32_t)i;
+        e.struct_size = 16;
+        flow_registry_on_type_registered(&e);
+        last = e;
+    }
+    for (int i = 0; i < 5; i++)
+        flow_registry_on_type_registered(&last);
+    ASSERT_EQ(flow_registry_list_types(NULL, 0), 128,
+              "cache capped at 128");
+    ASSERT_EQ(flow_registry_type_count(), 128,
+              "type_count == cached (list) count");
+    ASSERT_EQ(flow_registry_type_dropped_count(), dropped0 + 3,
+              "distinct dropped counted once each");
+    char* json = flow_registry_export_json();
+    ASSERT(json != NULL, "export json");
+    if (json) {
+        cJSON* root = cJSON_Parse(json);
+        cJSON* summary = root ? cJSON_GetObjectItemCaseSensitive(
+                                    root, "summary") : NULL;
+        cJSON* types = root ? cJSON_GetObjectItemCaseSensitive(
+                                  root, "types") : NULL;
+        cJSON* st = summary ? cJSON_GetObjectItemCaseSensitive(
+                                  summary, "types") : NULL;
+        cJSON* sd = summary ? cJSON_GetObjectItemCaseSensitive(
+                                  summary, "types_dropped") : NULL;
+        ASSERT(root && cJSON_IsArray(types) && cJSON_IsNumber(st) &&
+               cJSON_IsNumber(sd), "summary types fields present");
+        if (root && cJSON_IsArray(types) && cJSON_IsNumber(st) &&
+            cJSON_IsNumber(sd)) {
+            ASSERT_EQ((int)st->valuedouble, cJSON_GetArraySize(types),
+                      "summary.types == types array length");
+            ASSERT_EQ((int)sd->valuedouble,
+                      flow_registry_type_dropped_count(),
+                      "summary.types_dropped == dropped count");
+        }
+        if (root) cJSON_Delete(root);
+        free(json);
+    }
+    /* 空身份拒绝（R8）：空 name/空列表条目不登记 */
+    ASSERT_EQ(flow_registry_register_task("", "d", "liba.so",
+                                          NULL, NULL, NULL),
+              ERR_INVALID_PARAM, "empty task name refused");
+    ASSERT_EQ(flow_registry_register_plugin("", "liba.so", NULL, NULL),
+              ERR_INVALID_PARAM, "empty plugin name refused");
+    const char* empty_entry[] = {"", NULL};
+    ASSERT_EQ(flow_registry_register_task("r8_empty_input", "d",
+                                          "liba.so", empty_entry,
+                                          NULL, NULL),
+              ERR_INVALID_PARAM, "empty input entry refused");
+    ASSERT(flow_registry_get_task("r8_empty_input") == NULL,
+           "empty-entry task not half-registered");
+    PASS();
+}
+
+static void test_config_r8_identity_canonical(void) {
+    TEST("config R8: library identity spelling canonicalized");
+    char path[108];
+    snprintf(path, sizeof(path), "/tmp/flow_cfg_r8_%ld.json", (long)getpid());
+    /* 同一 behavior 库的拼写变体写 control 的 pid_kp 全须失败：
+     * 大小写/尾随数字/dash/点分隔/尾斜杠/双 _node/全大写 */
+    static const char* const bad_libs[] = {
+        "build/lib/libBehavior_Planner_node.so",
+        "build/lib/libbehavior_planner_node2.so",
+        "build/lib/libbehavior-planner_node.so",
+        "build/lib/libbehavior.planner_node.so",
+        "build/lib/libbehavior_planner_node.so/",
+        "build/lib/libbehavior_planner_node_node.so",
+        "build/lib/LIBBEHAVIOR_PLANNER_NODE.SO",
+        "build/lib/libbehavior_planner_node.so.1",
+    };
+    for (size_t i = 0; i < sizeof(bad_libs) / sizeof(bad_libs[0]); i++) {
+        char json[512];
+        snprintf(json, sizeof(json),
+                 "{\"processes\":[{\"name\":\"my_behavior\","
+                 "\"library_path\":\"%s\","
+                 "\"params\":{\"pid_kp\":1.0}}]}", bad_libs[i]);
+        write_temp_config(path, json);
+        LauncherConfig* cfg = config_load(path);
+        if (cfg) config_free(cfg);
+        ASSERT(cfg == NULL, "variant %s + pid_kp must fail", bad_libs[i]);
+    }
+    /* 变体拼写写自己的键放行（canonical 不是一律拒绝） */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"my_behavior\","
+        "\"library_path\":\"build/lib/libbehavior-planner_node.so\","
+        "\"params\":{\"target_speed\":3.0}}]}");
+    LauncherConfig* cfg = config_load(path);
+    ASSERT(cfg != NULL, "dash variant + own key loads");
+    config_free(cfg);
+    /* control 变体：control2 身份写 pid_kp 放行、cruise_speed 失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"my_ctrl\","
+        "\"library_path\":\"build/lib/libcontrol2_node.so\","
+        "\"params\":{\"cruise_speed\":1.0}}]}");
+    ASSERT(config_load(path) == NULL,
+           "control2 identity + cruise_speed must fail");
+    /* 未知身份（自定义库+改名实例）带单归属键：WARN 放行不静默
+     * （stderr 点名，合法新节点不误杀） */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"my_custom\","
+        "\"library_path\":\"build/lib/libcustom.so\","
+        "\"params\":{\"pid_kp\":1.0}}]}");
+    cfg = config_load(path);
+    ASSERT(cfg != NULL, "unknown identity + single-owner key loads (WARN)");
+    config_free(cfg);
+    unlink(path);
+    PASS();
+}
+
 int main(void) {
     printf("\n\xE2\x95\x94\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x97\n");
     printf("\xE2\x95\x91  FlowEngine New Module Tests                    \xE2\x95\x91\n");
@@ -2489,6 +2697,9 @@ int main(void) {
     test_registry_r7_reject_then_usable();
     test_config_r7_library_identity();
     test_registry_r7_list_total();
+    test_registry_r8_list_probe_and_concurrent();
+    test_registry_r8_type_accounts();
+    test_config_r8_identity_canonical();
 
     /* ── Summary ────────────────────────────── */
     printf("\n╔════════════════════════════════╗\n");

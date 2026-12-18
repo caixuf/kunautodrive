@@ -330,48 +330,120 @@ static const NodeParamsKeys kNodeParamsKeys[] = {
     { "waypoint_follower", kNodeKeys_waypoint_follower, 7 },
 };
 
-/* 节点身份推导（R7）：绑键身份绑消费 params 的 library 代码，
- * 不绑部署实例名——实例改名（my_behavior 跑 behavior 库）或冒名
- * （name=control 跑 behavior 库）此前整段绕过绑键。由
- * library_path 基名推导：去目录、去扩展名（.so/.dll/.dylib 及
- * .so.N 版本后缀）、去 lib 前缀、去 _node 后缀；存量别名
- * actuator_pwm→actuator。推导结果在绑键表内即为权威身份，
- * 实例名只作展示；推导不出表内节点（自定义库/占位路径）时回退
- * 实例名判定（库身份未知时名字是仅有线索，仍绑不错放）。
+/* 节点身份推导（R7，R8 canonical 化）：绑键身份绑消费 params 的
+ * library 代码，不绑部署实例名——实例改名（my_behavior 跑
+ * behavior 库）或冒名（name=control 跑 behavior 库）此前整段
+ * 绕过绑键。由 library_path 基名推导并 canonical 化同一库的
+ * 不同拼写（R7 两席探针形态）：尾斜杠、大小写、分隔符
+ * -/./空格→_、已知扩展名（.so/.dll/.dylib 及 .so.N 版本后缀，
+ * 可叠加）、lib 前缀、重复 _node 后缀、尾随实例数字
+ * （behavior_planner_node2/control2）、别名 actuator_pwm→
+ * actuator。推导结果在绑键表内即为权威身份，实例名只作展示；
+ * 推导不出表内节点（自定义库/占位路径）时回退实例名判定，
+ * 仍不在表内则身份未知——未知身份带单归属已知键时 check 侧
+ * WARN 点名（见 check_params_keys），不与合法新节点同等静默。
  * 残余：把 .so 文件本身改名/拷贝成另一节点文件名无法由路径
  * 识破（不读文件内容），登记。 */
+static int stem_in_node_table(const char* stem) {
+    for (size_t i = 0; i < sizeof(kNodeParamsKeys) /
+                            sizeof(kNodeParamsKeys[0]); i++)
+        if (strcmp(stem, kNodeParamsKeys[i].node) == 0) return 1;
+    return 0;
+}
+
+/* 有界拷贝（不用 snprintf %s，避免 -Wformat-truncation 噪声，
+ * 截断语义与旧实现同：超长基名截到缓冲内再判定）。 */
+static void copy_bounded(char* dst, size_t dst_size, const char* src,
+                         size_t src_len) {
+    if (dst_size == 0) return;
+    size_t n = src_len < dst_size - 1 ? src_len : dst_size - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 static void derive_node_identity(const char* instance_name,
                                  const char* library_path,
                                  char* out, size_t out_size) {
-    char base[128] = "";
+    char stem_buf[128] = "";
     if (library_path && library_path[0]) {
-        const char* slash = strrchr(library_path, '/');
-        const char* back = strrchr(library_path, '\\');
+        /* 尾斜杠/反斜杠先剥（..._node.so/ 与无尾斜杠同身份） */
+        size_t plen = strlen(library_path);
+        while (plen > 1 &&
+               (library_path[plen - 1] == '/' ||
+                library_path[plen - 1] == '\\'))
+            plen--;
         const char* name = library_path;
-        if (slash && slash + 1 > name) name = slash + 1;
-        if (back && back + 1 > name) name = back + 1;
-        snprintf(base, sizeof(base), "%s", name);
-        char* dot = strchr(base, '.');
-        if (dot) *dot = '\0';  /* .so/.dll/.so.1 一并截掉 */
-    }
-    const char* stem = base;
-    if (strncmp(stem, "lib", 3) == 0 && stem[3]) stem += 3;
-    char stem_buf[128];
-    snprintf(stem_buf, sizeof(stem_buf), "%s", stem);
-    size_t len = strlen(stem_buf);
-    if (len > 5 && strcmp(stem_buf + len - 5, "_node") == 0)
-        stem_buf[len - 5] = '\0';
-    if (strcmp(stem_buf, "actuator_pwm") == 0)
-        snprintf(stem_buf, sizeof(stem_buf), "actuator");
-    /* 表内身份才权威；否则回退实例名 */
-    for (size_t i = 0; i < sizeof(kNodeParamsKeys) /
-                            sizeof(kNodeParamsKeys[0]); i++) {
-        if (strcmp(stem_buf, kNodeParamsKeys[i].node) == 0) {
-            snprintf(out, out_size, "%s", stem_buf);
-            return;
+        for (size_t i = 0; i < plen; i++)
+            if (library_path[i] == '/' || library_path[i] == '\\')
+                name = library_path + i + 1;
+        size_t nlen = plen - (size_t)(name - library_path);
+        copy_bounded(stem_buf, sizeof(stem_buf), name, nlen);
+        /* 大小写与分隔符 canonical：LIB..._NODE.SO、behavior-
+         * planner、behavior.planner 与 behavior_planner 同身份。
+         * 点先保留给扩展名剥离，其余分隔符直接归一。 */
+        for (char* c = stem_buf; *c; c++) {
+            if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+            else if (*c == '-' || *c == ' ') *c = '_';
         }
+        /* 已知扩展名叠加剥离：.so.1 / .so.bak / .dll / .dylib。
+         * 未知点段（如 behavior.planner_node 的 .planner_node）
+         * 不是扩展名，留给下方点→下划线归一，不在首个点截断
+         * （旧实现截成 behavior，整段绕过绑键）。 */
+        for (;;) {
+            char* dot = strrchr(stem_buf, '.');
+            if (!dot || dot == stem_buf) break;
+            const char* ext = dot + 1;
+            int all_digit = *ext != '\0';
+            for (const char* c = ext; *c; c++)
+                if (*c < '0' || *c > '9') all_digit = 0;
+            if (all_digit || strcmp(ext, "so") == 0 ||
+                strcmp(ext, "dll") == 0 || strcmp(ext, "dylib") == 0 ||
+                strcmp(ext, "bak") == 0 || strcmp(ext, "old") == 0 ||
+                strcmp(ext, "orig") == 0)
+                *dot = '\0';
+            else
+                break;
+        }
+        for (char* c = stem_buf; *c; c++)
+            if (*c == '.') *c = '_';
     }
-    snprintf(out, out_size, "%s", instance_name ? instance_name : "");
+    const char* stem = stem_buf;
+    if (strncmp(stem, "lib", 3) == 0 && stem[3]) stem += 3;
+    if (stem != stem_buf)
+        memmove(stem_buf, stem, strlen(stem) + 1);
+    /* 重复 _node 后缀、尾随实例数字、别名：迭代剥到表内身份
+     * 或剥无可剥。behavior_planner_node_node / _node2 / control2
+     * 与本体同身份；每步先查表，命中即停，不误剥表内名。 */
+    for (;;) {
+        if (stem_in_node_table(stem_buf)) break;
+        if (strcmp(stem_buf, "actuator_pwm") == 0) {
+            copy_bounded(stem_buf, sizeof(stem_buf), "actuator", 8);
+            continue;
+        }
+        size_t len = strlen(stem_buf);
+        if (len > 5 && strcmp(stem_buf + len - 5, "_node") == 0) {
+            stem_buf[len - 5] = '\0';
+            continue;
+        }
+        if (len > 1 && stem_buf[len - 1] >= '0' &&
+            stem_buf[len - 1] <= '9') {
+            while (len > 1 && stem_buf[len - 1] >= '0' &&
+                   stem_buf[len - 1] <= '9')
+                stem_buf[--len] = '\0';
+            if (len > 2 && stem_buf[len - 2] == '_' &&
+                stem_buf[len - 1] == 'v')
+                stem_buf[len - 2] = '\0';
+            continue;
+        }
+        break;
+    }
+    /* 表内身份才权威；否则回退实例名 */
+    if (stem_in_node_table(stem_buf)) {
+        copy_bounded(out, out_size, stem_buf, strlen(stem_buf));
+        return;
+    }
+    const char* fallback = instance_name ? instance_name : "";
+    copy_bounded(out, out_size, fallback, strlen(fallback));
 }
 
 static const NodeParamsKeys* find_node_params_keys(const char* node) {
@@ -521,6 +593,35 @@ static int check_params_keys(const cJSON* params_obj, const char* path,
              * （下方 WARN 路径），节点新消费键不误杀。 */
             if (depth == 0 && node_name) {
                 const NodeParamsKeys* nk = find_node_params_keys(node_name);
+                if (!nk) {
+                    /* 身份未知（自定义库+改名实例，R8）：单归属
+                     * 已知键写进来绑键无从判定——不静默放行，
+                     * WARN 点名归属与未知身份（合法新节点真消费
+                     * 时可见、可补表；多归属通用键不警告）。 */
+                    const char* owner = NULL;
+                    int owner_count = 0;
+                    for (size_t i = 0; i < sizeof(kNodeParamsKeys) /
+                                            sizeof(kNodeParamsKeys[0]); i++) {
+                        if (!node_owns_params_key(&kNodeParamsKeys[i], k))
+                            continue;
+                        owner = kNodeParamsKeys[i].node;
+                        owner_count++;
+                    }
+                    if (owner_count == 1)
+                        fprintf(stderr, "[config] WARN %s: params key "
+                                        "'%s' belongs to node '%s' but "
+                                        "node identity '%s' is unknown "
+                                        "(library/instance not in binding "
+                                        "table) — binding not enforced\n",
+                                p, k, owner, node_name);
+                    else if (owner_count == 0)
+                        fprintf(stderr, "[config] WARN %s: params key "
+                                        "'%s' is a nested-only key but "
+                                        "node identity '%s' is unknown "
+                                        "(library/instance not in binding "
+                                        "table) — binding not enforced\n",
+                                p, k, node_name);
+                }
                 if (nk && !node_owns_params_key(nk, k)) {
                     char owners[160] = "";
                     for (size_t i = 0; i < sizeof(kNodeParamsKeys) /

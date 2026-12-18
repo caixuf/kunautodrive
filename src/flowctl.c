@@ -170,7 +170,7 @@ static int cmd_list_tasks(void) {
     /* Fallback: local registry */
     TaskMeta tasks[64];
     int total = flow_registry_list_tasks(tasks, 64);
-    int n = total < 64 ? total : 64;
+    int n = total < 0 ? 0 : (total < 64 ? total : 64);
     for (int i = 0; i < n; i++)
         printf("  %-20s %-30s in:%d out:%d\n", tasks[i].name, tasks[i].description, tasks[i].input_count, tasks[i].output_count);
     printf("\n  Total: %d tasks%s\n", total,
@@ -188,7 +188,7 @@ static int cmd_list_topics(void) {
     /* Primary: query FlowRegistry */
     TopicMeta topics[FLOWCTL_MAX_TOPICS];
     int total = flow_registry_list_topics(topics, FLOWCTL_MAX_TOPICS);
-    int n = total < FLOWCTL_MAX_TOPICS ? total : FLOWCTL_MAX_TOPICS;
+    int n = total < 0 ? 0 : (total < FLOWCTL_MAX_TOPICS ? total : FLOWCTL_MAX_TOPICS);
     if (n > 0) {
         for (int i = 0; i < n; i++) {
             printf("  %-30s 0x%08x  depth=%-3d %s%.0f Hz\n",
@@ -251,7 +251,7 @@ static int cmd_list_types(void) {
     printf("  %-30s %-12s %s\n", "────", "───────", "────");
     FlowTypeMeta types[64];
     int total = flow_registry_list_types(types, 64);
-    int n = total < 64 ? total : 64;
+    int n = total < 0 ? 0 : (total < 64 ? total : 64);
     if (n == 0) {
         printf("  (none registered — start flow_launcher first)\n");
         return 0;
@@ -261,6 +261,10 @@ static int cmd_list_types(void) {
                types[i].name, types[i].type_id, types[i].struct_size);
     printf("\n  Total: %d types (from registry)%s\n", total,
            total > n ? " (truncated in display)" : "");
+    int dropped = flow_registry_type_dropped_count();
+    if (dropped > 0)
+        printf("  (%d distinct types beyond cache capacity, "
+               "not listed)\n", dropped);
     return 0;
 }
 
@@ -272,7 +276,7 @@ static int cmd_list_params(void) {
     printf("  %-28s %-8s %-12s %s\n", "────", "────", "─────", "────");
     FlowParamMeta params[128];
     int total = flow_registry_list_params(params, 128);
-    int n = total < 128 ? total : 128;
+    int n = total < 0 ? 0 : (total < 128 ? total : 128);
     for (int i = 0; i < n; i++) {
         const char* type_str = params[i].type == (int)PARAM_INT   ? "int" :
                                params[i].type == (int)PARAM_FLOAT ? "float" :
@@ -732,7 +736,7 @@ int main(int argc, char** argv) {
         if (strcmp(arg1, "plugins") == 0) {
             PluginMeta plugins[32];
             int total = flow_registry_list_plugins(plugins, 32);
-            int n = total < 32 ? total : 32;
+            int n = total < 0 ? 0 : (total < 32 ? total : 32);
             if (n == 0) {
                 printf("Plugins: (none registered — start flow_launcher first)\n");
             } else {

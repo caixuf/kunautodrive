@@ -120,6 +120,9 @@ typedef struct {
 int flow_registry_register_schema(const char* topic, size_t struct_size,
                                   const char* type_name);
 const FlowSchemaEntry* flow_registry_get_schema(const char* topic);
+/* list_* 统一口径（R7/R8）：返回总数，只写入 min(max,总数) 条，
+ * 返回值>max 即截断（调用方不得按返回值越界遍历）；buf=NULL,max=0
+ * 探总数不写入；max<0 或 buf=NULL 且 max>0 返回 ERR_INVALID_PARAM。 */
 int flow_registry_list_schemas(FlowSchemaEntry* buf, int max);  /* 返回总数 */
 int flow_registry_schema_count(void);
 
@@ -166,7 +169,12 @@ typedef struct {
 } FlowTypeMeta;
 
 int flow_registry_list_types(FlowTypeMeta* buf, int max);  /* 返回缓存总数 */
-int flow_registry_type_count(void);  /**< 已注册类型数 */
+/** 缓存内可导出类型数，与 list_types 返回值、export summary.types
+ * 及 types 数组长度同账（R8）。 */
+int flow_registry_type_count(void);
+/** 缓存满被丢弃的不同类型数（重复通知去重），export 单列
+ * summary.types_dropped；serializer 权威总数见 serializer_type_count。 */
+int flow_registry_type_dropped_count(void);
 
 /** 注册中心条目总数 */
 int flow_registry_total_count(void);

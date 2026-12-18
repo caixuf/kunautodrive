@@ -669,15 +669,15 @@ bool param_is_hot_reload(const char* name) {
 
 int param_list_all_checked(ParamEntry* buf, int max, size_t entry_size,
                            int abi_version) {
-    if (!buf || max <= 0) return 0;
+    if (max < 0 || (!buf && max > 0)) return ERR_INVALID_PARAM;
     if (param_registry_abi_check(abi_version, entry_size) != ERR_OK)
-        return 0;
+        return 0;  /* 旧布局拒绝口径不变（stderr 由 abi_check 点名） */
     pthread_mutex_lock(&g_mutex);
     int total = g_param_count;
     int n = (total < max) ? total : max;
-    memcpy(buf, g_params, (size_t)n * sizeof(ParamEntry));
+    if (n > 0) memcpy(buf, g_params, (size_t)n * sizeof(ParamEntry));
     pthread_mutex_unlock(&g_mutex);
-    return total;  /* snprintf 口径：>max 即截断，不静默（R7） */
+    return total;  /* snprintf 口径：>max 截断，NULL/0 探总数（R7/R8） */
 }
 
 int param_list_all(ParamEntry* buf, int max) {

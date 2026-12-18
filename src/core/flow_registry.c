@@ -67,10 +67,32 @@ static int io_list_validate(const char** list) {
     int n = 0;
     while (list[n]) {
         if (n >= FLOW_REGISTRY_MAX_IO) return -1;
-        if (strlen(list[n]) >= FLOW_REGISTRY_NAME_LEN) return -1;
+        /* 空条目是无身份条目（R8）：注册成功却查无此名，
+         * 与空 name 同口径拒绝，不静默登记。 */
+        if (!list[n][0] || strlen(list[n]) >= FLOW_REGISTRY_NAME_LEN)
+            return -1;
         n++;
     }
     return 0;
+}
+
+/* list 入参口径（R8，snprintf 式）：max<0 或 buf=NULL 且 max>0
+ * 是调用错误，返回 ERR_INVALID_PARAM；buf=NULL,max=0（或
+ * buf 非空,max=0）是探总数，只返回总数不写入——旧实现一律
+ * 返回 0，与「表为空」不可区分，先查总数再分配的惯用法不成立。 */
+static int list_args_invalid(const void* buf, int max) {
+    return max < 0 || (!buf && max > 0);
+}
+
+/* 有界拷贝（展示字段截断是既有口径，如 param description
+ * 256→FlowParamMeta 128；不用 snprintf %s 免 format-truncation
+ * 警告噪声，截断点与旧实现一致）。 */
+static void copy_str_bounded(char* dst, size_t dst_size, const char* src) {
+    if (dst_size == 0) return;
+    size_t n = strlen(src);
+    if (n >= dst_size) n = dst_size - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
 }
 
 static void io_list_fill(char list[][FLOW_REGISTRY_NAME_LEN], int* count,
@@ -98,7 +120,7 @@ int flow_registry_register_task(const char* name, const char* description,
                                 const char** inputs,
                                 const char** outputs,
                                 const char** params) {
-    if (!name) return ERR_INVALID_PARAM;
+    if (!name || !name[0]) return ERR_INVALID_PARAM;
 
     /* 校验全在锁前（R7）：旧实现锁内超长 return 不解锁，拒绝一次
      * 注册表永久挂死；新注册列表此前不校验、静默截断到 8 项/63
@@ -174,13 +196,13 @@ const TaskMeta* flow_registry_get_task(const char* name) {
 }
 
 int flow_registry_list_tasks(TaskMeta* buf, int max) {
-    if (!buf || max <= 0) return 0;
+    if (list_args_invalid(buf, max)) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     int total = g_task_count;
     int n = (total < max) ? total : max;
-    memcpy(buf, g_tasks, (size_t)n * sizeof(TaskMeta));
+    if (n > 0) memcpy(buf, g_tasks, (size_t)n * sizeof(TaskMeta));
     pthread_mutex_unlock(&g_mutex);
-    return total;  /* snprintf 口径：返回值>max 即截断（R7，不静默） */
+    return total;  /* snprintf 口径：>max 截断，NULL/0 探总数（R7/R8） */
 }
 
 int flow_registry_task_count(void) {
@@ -210,7 +232,7 @@ int flow_registry_plugin_count(void) {
 
 int flow_registry_register_topic(const char* name, uint32_t type_id,
                                  const TopicQos* qos) {
-    if (!name) return ERR_INVALID_PARAM;
+    if (!name || !name[0]) return ERR_INVALID_PARAM;
 
     if (strlen(name) >= FLOW_REGISTRY_NAME_LEN)
         return ERR_INVALID_PARAM;
@@ -274,13 +296,13 @@ const TopicMeta* flow_registry_get_topic(const char* name) {
 }
 
 int flow_registry_list_topics(TopicMeta* buf, int max) {
-    if (!buf || max <= 0) return 0;
+    if (list_args_invalid(buf, max)) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     int total = g_topic_count;
     int n = (total < max) ? total : max;
-    memcpy(buf, g_topics, (size_t)n * sizeof(TopicMeta));
+    if (n > 0) memcpy(buf, g_topics, (size_t)n * sizeof(TopicMeta));
     pthread_mutex_unlock(&g_mutex);
-    return total;  /* snprintf 口径：返回值>max 即截断（R7，不静默） */
+    return total;  /* snprintf 口径：>max 截断，NULL/0 探总数（R7/R8） */
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -295,24 +317,51 @@ static struct {
     size_t   struct_size;
 } g_type_cache[FLOW_REGISTRY_MAX_TYPES];
 static int g_type_cache_count = 0;
-static int g_type_cache_dropped = 0;  /* 缓存满丢弃计数，不静默（R7） */
+/* 缓存满丢弃的不同类型（R8）：按 type_id（id=0 时按名）去重登记，
+ * 同一被丢弃类型重复通知不重复计数——旧实现每次通知 +1，
+ * type_count/list_types/export summary 三账对不上（R7 两席）。
+ * 登记表动态增长（不同类型数本身有界于 serializer 表）；
+ * realloc 失败时落入 unremembered 计数并出声，不静默。 */
+static struct {
+    char     type_name[64];
+    uint32_t type_id;
+}* g_type_dropped = NULL;
+static int g_type_dropped_count = 0;
+static int g_type_dropped_cap = 0;
+static int g_type_dropped_unremembered = 0;
+
+static int type_identity_match(uint32_t a_id, const char* a_name,
+                               uint32_t b_id, const char* b_name) {
+    if (a_id != 0 && b_id != 0) return a_id == b_id;
+    return strcmp(a_name, b_name) == 0;
+}
 
 int flow_registry_register_type(const TypeRegistryEntry* entry) {
     return serializer_register_type(entry);
 }
 
 void flow_registry_on_type_registered(const TypeRegistryEntry* entry) {
-    if (!entry) return;
-    if (strlen(entry->type_name) >= sizeof(g_type_cache[0].type_name))
+    if (!entry || !entry->type_name[0]) {
+        fprintf(stderr, "[flow_registry] WARN type registration "
+                        "notification without a name — not cached\n");
+        return;
+    }
+    char name[sizeof(g_type_cache[0].type_name)];
+    if (strlen(entry->type_name) >= sizeof(name))
         fprintf(stderr, "[flow_registry] WARN type name '%s' exceeds "
                         "cache name buffer — cached truncated\n",
                 entry->type_name);
+    snprintf(name, sizeof(name), "%s", entry->type_name);
     pthread_mutex_lock(&g_mutex);
-    /* Avoid duplicates */
+    /* Avoid duplicates (identity: type_id, name when id unspecified) */
     for (int i = 0; i < g_type_cache_count; i++) {
-        if (g_type_cache[i].type_id == entry->type_id) {
-            snprintf(g_type_cache[i].type_name, sizeof(g_type_cache[i].type_name),
-                     "%s", entry->type_name);
+        if (type_identity_match(g_type_cache[i].type_id,
+                                g_type_cache[i].type_name,
+                                entry->type_id, name)) {
+            snprintf(g_type_cache[i].type_name,
+                     sizeof(g_type_cache[i].type_name), "%s", name);
+            if (entry->type_id != 0)
+                g_type_cache[i].type_id = entry->type_id;
             g_type_cache[i].struct_size = entry->struct_size;
             pthread_mutex_unlock(&g_mutex);
             return;
@@ -320,43 +369,85 @@ void flow_registry_on_type_registered(const TypeRegistryEntry* entry) {
     }
     if (g_type_cache_count < FLOW_REGISTRY_MAX_TYPES) {
         int i = g_type_cache_count++;
-        snprintf(g_type_cache[i].type_name, sizeof(g_type_cache[i].type_name),
-                 "%s", entry->type_name);
+        snprintf(g_type_cache[i].type_name,
+                 sizeof(g_type_cache[i].type_name), "%s", name);
         g_type_cache[i].type_id      = entry->type_id;
         g_type_cache[i].struct_size  = entry->struct_size;
         pthread_mutex_unlock(&g_mutex);
         return;
     }
-    g_type_cache_dropped++;
+    /* 缓存满：不同类型只记一次（R8），重复通知不重复计数、不刷屏。 */
+    for (int i = 0; i < g_type_dropped_count; i++) {
+        if (type_identity_match(g_type_dropped[i].type_id,
+                                g_type_dropped[i].type_name,
+                                entry->type_id, name)) {
+            pthread_mutex_unlock(&g_mutex);
+            return;
+        }
+    }
+    if (g_type_dropped_count >= g_type_dropped_cap) {
+        int cap = g_type_dropped_cap ? g_type_dropped_cap * 2 : 16;
+        void* grown = realloc(g_type_dropped,
+                              (size_t)cap * sizeof(*g_type_dropped));
+        if (!grown) {
+            g_type_dropped_unremembered++;
+            int unremembered = g_type_dropped_unremembered;
+            pthread_mutex_unlock(&g_mutex);
+            fprintf(stderr, "[flow_registry] WARN type cache full (%d) "
+                            "and dropped-type registry out of memory — "
+                            "type '%s' not cached (unremembered=%d)\n",
+                    FLOW_REGISTRY_MAX_TYPES, name, unremembered);
+            return;
+        }
+        g_type_dropped = grown;
+        g_type_dropped_cap = cap;
+    }
+    int i = g_type_dropped_count++;
+    snprintf(g_type_dropped[i].type_name,
+             sizeof(g_type_dropped[i].type_name), "%s", name);
+    g_type_dropped[i].type_id = entry->type_id;
+    int dropped = g_type_dropped_count + g_type_dropped_unremembered;
     pthread_mutex_unlock(&g_mutex);
     fprintf(stderr, "[flow_registry] WARN type cache full (%d), "
-                    "type '%s' not cached for export\n",
-            FLOW_REGISTRY_MAX_TYPES, entry->type_name);
+                    "type '%s' not cached for export "
+                    "(distinct dropped=%d)\n",
+            FLOW_REGISTRY_MAX_TYPES, name, dropped);
 }
 
+/* 类型三账同口径（R8）：type_count == list_types 返回值 ==
+ * export summary.types == types 数组长度，均为缓存内可导出条数；
+ * 缓存外不同类型数单列 flow_registry_type_dropped_count /
+ * summary.types_dropped。旧口径 type_count 含 dropped、
+ * list 只报缓存、summary 又含 dropped，三处三个数。 */
 int flow_registry_type_count(void) {
     pthread_mutex_lock(&g_mutex);
-    int cached = g_type_cache_count + g_type_cache_dropped;
+    int n = g_type_cache_count;
     pthread_mutex_unlock(&g_mutex);
-    /* Prefer cached count if available, fall back to serializer */
-    return cached > 0 ? cached : serializer_type_count();
+    return n;
+}
+
+int flow_registry_type_dropped_count(void) {
+    pthread_mutex_lock(&g_mutex);
+    int n = g_type_dropped_count + g_type_dropped_unremembered;
+    pthread_mutex_unlock(&g_mutex);
+    return n;
 }
 
 int flow_registry_list_types(FlowTypeMeta* buf, int max) {
-    if (!buf || max <= 0) return 0;
+    if (list_args_invalid(buf, max)) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     int total = g_type_cache_count;
     int n = (total < max) ? total : max;
     for (int i = 0; i < n; i++) {
-        size_t n = strlen(g_type_cache[i].type_name);
-        if (n >= sizeof(buf[i].name)) n = sizeof(buf[i].name) - 1;
-        memcpy(buf[i].name, g_type_cache[i].type_name, n);
-        buf[i].name[n] = '\0';
+        size_t len = strlen(g_type_cache[i].type_name);
+        if (len >= sizeof(buf[i].name)) len = sizeof(buf[i].name) - 1;
+        memcpy(buf[i].name, g_type_cache[i].type_name, len);
+        buf[i].name[len] = '\0';
         buf[i].type_id     = g_type_cache[i].type_id;
         buf[i].struct_size = g_type_cache[i].struct_size;
     }
     pthread_mutex_unlock(&g_mutex);
-    return total;  /* >max 即截断（R7） */
+    return total;  /* >max 即截断，NULL/0 探总数（R7/R8） */
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -365,7 +456,8 @@ int flow_registry_list_types(FlowTypeMeta* buf, int max) {
 
 int flow_registry_register_schema(const char* topic, size_t struct_size,
                                   const char* type_name) {
-    if (!topic || !type_name || struct_size == 0) return ERR_INVALID_PARAM;
+    if (!topic || !topic[0] || !type_name || !type_name[0] ||
+        struct_size == 0) return ERR_INVALID_PARAM;
 
     if (strlen(topic) >= sizeof(g_schemas[0].topic) ||
         strlen(type_name) >= sizeof(g_schemas[0].type_name))
@@ -409,13 +501,13 @@ const FlowSchemaEntry* flow_registry_get_schema(const char* topic) {
 }
 
 int flow_registry_list_schemas(FlowSchemaEntry* buf, int max) {
-    if (!buf || max <= 0) return 0;
+    if (list_args_invalid(buf, max)) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     int total = g_schema_count;
     int n = (total < max) ? total : max;
-    memcpy(buf, g_schemas, (size_t)n * sizeof(FlowSchemaEntry));
+    if (n > 0) memcpy(buf, g_schemas, (size_t)n * sizeof(FlowSchemaEntry));
     pthread_mutex_unlock(&g_mutex);
-    return total;  /* snprintf 口径：返回值>max 即截断（R7，不静默） */
+    return total;  /* snprintf 口径：>max 截断，NULL/0 探总数（R7/R8） */
 }
 
 int flow_registry_schema_count(void) {
@@ -431,7 +523,7 @@ int flow_registry_schema_count(void) {
 
 int flow_registry_register_plugin(const char* name, const char* path,
                                   const char** tasks, const char** types) {
-    if (!name) return ERR_INVALID_PARAM;
+    if (!name || !name[0]) return ERR_INVALID_PARAM;
 
     if (strlen(name) >= FLOW_REGISTRY_NAME_LEN ||
         (path && strlen(path) >= FLOW_REGISTRY_PATH_LEN) ||
@@ -492,13 +584,13 @@ const PluginMeta* flow_registry_get_plugin(const char* name) {
 }
 
 int flow_registry_list_plugins(PluginMeta* buf, int max) {
-    if (!buf || max <= 0) return 0;
+    if (list_args_invalid(buf, max)) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     int total = g_plugin_count;
     int n = (total < max) ? total : max;
-    memcpy(buf, g_plugins, (size_t)n * sizeof(PluginMeta));
+    if (n > 0) memcpy(buf, g_plugins, (size_t)n * sizeof(PluginMeta));
     pthread_mutex_unlock(&g_mutex);
-    return total;  /* snprintf 口径：返回值>max 即截断（R7，不静默） */
+    return total;  /* snprintf 口径：>max 截断，NULL/0 探总数（R7/R8） */
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -563,22 +655,31 @@ int flow_registry_unregister_plugin(const char* name) {
 /* ── Param bridge (delegates to param_registry) ─────────── */
 
 int flow_registry_list_params(FlowParamMeta* buf, int max) {
-    if (!buf || max <= 0) return 0;
-    /* R7：旧实现内部 64 上限静默截断（param 上限 128，52 个 hot
-     * 参数再加节点参数很容易越过 64，export 的 summary 与 params
-     * 数组对不上账）。按实际总数堆分配，返回值=总数（>max 即截断，
-     * 调用方据此可知）。 */
-    int total = param_count();
-    if (total <= 0) return 0;
-    ParamEntry* pe = malloc((size_t)total * sizeof(ParamEntry));
-    if (!pe) return 0;
-    int got = param_list_all(pe, total);
+    if (list_args_invalid(buf, max)) return ERR_INVALID_PARAM;
+    if (max == 0) return param_count();  /* NULL/0 探总数（R8） */
+    /* 单次快照（R8）：旧实现先 param_count() 定分配、再
+     * param_list_all 取 got，并发注册使 got>分配数，循环上界
+     * min(got,max) 在 max>分配数时读堆外（两席 ASAN 实锤）。
+     * 参数上限 PARAM_MAX_ENTRIES 是硬顶，按硬顶定额分配后
+     * 一次 param_list_all 即完整快照：got<=硬顶恒成立，
+     * 写入 min(got,max) 条、返回 got（>max 即截断），
+     * 返回值与实际写入同属一次临界区，不拼两份账。 */
+    ParamEntry* pe = malloc((size_t)PARAM_MAX_ENTRIES * sizeof(ParamEntry));
+    if (!pe) {
+        fprintf(stderr, "[flow_registry] ERROR list_params: "
+                        "out of memory\n");
+        return ERR_NOMEM;
+    }
+    int got = param_list_all(pe, PARAM_MAX_ENTRIES);
+    if (got < 0) { free(pe); return got; }
+    if (got > PARAM_MAX_ENTRIES) got = PARAM_MAX_ENTRIES;
     int n = got < max ? got : max;
     for (int i = 0; i < n; i++) {
-        snprintf(buf[i].name, sizeof(buf[i].name), "%s", pe[i].name);
+        copy_str_bounded(buf[i].name, sizeof(buf[i].name), pe[i].name);
         buf[i].type = (int)pe[i].type;
         buf[i].hot_reload = pe[i].hot_reload;
-        snprintf(buf[i].description, sizeof(buf[i].description), "%s", pe[i].description);
+        copy_str_bounded(buf[i].description,
+                         sizeof(buf[i].description), pe[i].description);
         switch (pe[i].type) {
             case PARAM_INT:
                 snprintf(buf[i].value_str, sizeof(buf[i].value_str), "%ld",
@@ -590,8 +691,9 @@ int flow_registry_list_params(FlowParamMeta* buf, int max) {
                 snprintf(buf[i].value_str, sizeof(buf[i].value_str), "%s",
                          pe[i].current_value.bool_val ? "true" : "false"); break;
             case PARAM_STRING:
-                snprintf(buf[i].value_str, sizeof(buf[i].value_str), "%s",
-                         pe[i].current_value.str_val); break;
+                copy_str_bounded(buf[i].value_str,
+                                 sizeof(buf[i].value_str),
+                                 pe[i].current_value.str_val); break;
             default: buf[i].value_str[0] = '\0'; break;
         }
     }
@@ -680,14 +782,18 @@ char* flow_registry_export_json(void) {
     }
     cJSON_AddItemToObject(root, "schemas", schemas);
 
-    /* Params */
+    /* Params：summary.params 与 params 数组同属这一次快照
+     * （R8；旧实现 summary 另调 param_count()，并发注册时
+     * 两账可差）。按参数硬顶分配，list 单次快照写满。 */
     cJSON* params = cJSON_CreateArray();
+    int params_exported = 0;
     {
-        int ptotal = flow_registry_param_count();
-        FlowParamMeta* pm = ptotal > 0
-            ? malloc((size_t)ptotal * sizeof(FlowParamMeta)) : NULL;
-        int pn = pm ? flow_registry_list_params(pm, ptotal) : 0;
-        if (pn > ptotal) pn = ptotal;
+        FlowParamMeta* pm =
+            malloc((size_t)PARAM_MAX_ENTRIES * sizeof(FlowParamMeta));
+        int pn = pm ? flow_registry_list_params(pm, PARAM_MAX_ENTRIES) : 0;
+        if (pn < 0) pn = 0;
+        if (pn > PARAM_MAX_ENTRIES) pn = PARAM_MAX_ENTRIES;
+        params_exported = pn;
         for (int i = 0; i < pn; i++) {
             cJSON* param = cJSON_CreateObject();
             cJSON_AddStringToObject(param, "name", pm[i].name);
@@ -722,9 +828,12 @@ char* flow_registry_export_json(void) {
     cJSON_AddNumberToObject(summary, "topics", g_topic_count);
     cJSON_AddNumberToObject(summary, "plugins", g_plugin_count);
     cJSON_AddNumberToObject(summary, "schemas", g_schema_count);
-    cJSON_AddNumberToObject(summary, "params", flow_registry_param_count());
-    cJSON_AddNumberToObject(summary, "types",
-                                g_type_cache_count + g_type_cache_dropped);
+    cJSON_AddNumberToObject(summary, "params", params_exported);
+    /* types 与 types 数组同账（缓存条数），缓存外不同类型单列（R8） */
+    cJSON_AddNumberToObject(summary, "types", g_type_cache_count);
+    cJSON_AddNumberToObject(summary, "types_dropped",
+                            g_type_dropped_count +
+                            g_type_dropped_unremembered);
     cJSON_AddItemToObject(root, "summary", summary);
 
     char* out = cJSON_PrintUnformatted(root);
