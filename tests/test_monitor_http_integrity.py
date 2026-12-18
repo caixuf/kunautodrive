@@ -2324,6 +2324,27 @@ def main() -> int:
                         return rhs[:_i].strip()
                 return rhs.strip()
 
+            def _balanced_expr(text, start):
+                # 平衡表达式提取（R22）：从 start 扫到
+                # 顶层分号/闭合符，语句表达式内部分号
+                # 不截断——return ({malloc(1);x;}) 与
+                # 中转初始化 r=({malloc(1);x;}) 按
+                # [^;]+ 提取只剩 ({malloc(1)，值叶子
+                # 判定整段落空、return 面与标量面
+                # 口径不一致。提取入口与判定单源。
+                _depth = 0
+                for _i in range(start, len(text)):
+                    _ch = text[_i]
+                    if _ch in "([{":
+                        _depth += 1
+                    elif _ch in ")]}":
+                        if _depth == 0:
+                            return text[start:_i].strip()
+                        _depth -= 1
+                    elif _ch == ";" and _depth == 0:
+                        return text[start:_i].strip()
+                return text[start:].strip()
+
             def _comma_split(code):
                 # 顶层逗号语句切分（R14）：ps[0]=ms, qs[0]=ms;
                 # 与 int f=0, g=fd; 的后半截被前一匹配的
@@ -2702,21 +2723,62 @@ def main() -> int:
             }
 
             def _call_leaf_name(leaf, alias_returning):
-                # 值叶子调用名单源（R21）：普通调用与
+                # 值叶子调用名单源（R21+R22）：普通调用、
                 # declarator 归一剥掉单标识符实参括号
                 # 的形态（ident(ms)->ident ms、
-                # malloc(n)->malloc n、getenv(n) 同）
+                # malloc(n)->malloc n、getenv(n) 同）、
+                # 括号包裹被调用名（(ident)(ms) 归一
+                # 后 (ident) ms、((ident))(ms) 原文）
                 # 同口径识别——归一改变 token 形态后
                 # 按字面调用文法对账，known helper/
-                # getter/自有调用整段不进判定。
+                # getter/自有调用整段不进判定。取址/
+                # cast/下标/指针算术包裹的调用叶子
+                # （&((char*)ident(ms))[0]）剥包裹层
+                # 后认内层调用名，与裸调用同口径。
                 _lf = leaf.strip()
+                while _lf:
+                    if _lf[:1] in ("&", "*") and \
+                            not _lf.startswith("&&"):
+                        _lf = _lf[1:].strip()
+                        continue
+                    if _lf.startswith("(") and \
+                            _match_delim(_lf, 0, "(", ")") \
+                            == len(_lf) - 1:
+                        _lf = _lf[1:-1].strip()
+                        continue
+                    _sc = _strip_cast_prefix(_lf)
+                    if _sc is not None:
+                        _lf = _sc.strip()
+                        continue
+                    if _lf.endswith("]"):
+                        _d, _open = 0, -1
+                        for _i in range(len(_lf) - 1,
+                                        -1, -1):
+                            if _lf[_i] == "]":
+                                _d += 1
+                            elif _lf[_i] == "[":
+                                _d -= 1
+                                if _d == 0:
+                                    _open = _i
+                                    break
+                        if _open > 0:
+                            _lf = _lf[:_open].strip()
+                            continue
+                    _tm = _re.search(
+                        r"\s*[+\-]\s*\d+\s*$", _lf)
+                    if _tm and _tm.start() > 0:
+                        _lf = _lf[:_tm.start()].strip()
+                        continue
+                    break
                 _cm = _re.match(
-                    r"\(?\s*([A-Za-z_]\w*)\s*\)?\s*\(",
+                    r"(?:\(\s*)*([A-Za-z_]\w*)"
+                    r"(?:\s*\))*\s*\(",
                     _lf)
                 if _cm:
                     return _cm.group(1)
                 _nm = _re.fullmatch(
-                    r"([A-Za-z_]\w*)\s+([A-Za-z_]\w*)",
+                    r"(?:\(\s*)*([A-Za-z_]\w*)"
+                    r"(?:\s*\))*\s+([A-Za-z_]\w*)",
                     _lf)
                 if _nm and (_nm.group(1) in
                             alias_returning or
@@ -3190,6 +3252,11 @@ def main() -> int:
                              (alias_returning |
                               _OWNED_CALLS |
                               {"fdopen"})) or
+                            _call_leaf_name(
+                                _rhs_trim(_rhs),
+                                alias_returning) in
+                            (alias_returning |
+                             _OWNED_CALLS | {"fdopen"}) or
                             _re.fullmatch(
                                 r"\s*[A-Za-z_]\w*\s+"
                                 r"[A-Za-z_]\w*\s*", _rhs))
@@ -3816,9 +3883,10 @@ def main() -> int:
                             _bd.index("(") + 1:
                             _match_delim(_bd, _bd.index("("),
                                          "(", ")")]),
-                        [m.group(1).strip() for m in
-                         _re.finditer(r"\breturn\s+([^;]+);",
-                                      _bd)],
+                        [_balanced_expr(_bd, m.end())
+                         for m in _re.finditer(
+                             r"\breturn\s+", _bd)
+                         if _balanced_expr(_bd, m.end())],
                         None)
                 def _local_alias_scan(_fn):
                     # return 中转别名集 memoize（R21
@@ -3865,7 +3933,8 @@ def main() -> int:
                                         _bd, _brace,
                                         "{", "}")]))
                         _elems = [(m.group(1), m.group(2),
-                                   m.group(3).strip())
+                                   _balanced_expr(
+                                       _bd, m.start(3)))
                                   for m in _re.finditer(
                                       r"\b([A-Za-z_]\w*)"
                                       r"((?:\s*\[[^\]]*\]"
@@ -3882,12 +3951,14 @@ def main() -> int:
                                 r"\s*[A-Za-z_(&\d]", _bd):
                             _elems += [
                                 (m.group(3), "[0]",
-                                 m.group(6).strip())
+                                 _balanced_expr(
+                                     _bd, m.start(6)))
                                 for m in _re.finditer(
                                     _swap_load_pat(), _bd)
                                 if _is_int_lit(m.group(1))]
                         _elems += [(m.group(1), "[0]",
-                                    m.group(3).strip())
+                                    _balanced_expr(
+                                        _bd, m.start(3)))
                                    for m in _re.finditer(
                                        _deref_store_pat(),
                                        _bd)]
@@ -3896,7 +3967,8 @@ def main() -> int:
                                 _bd):
                             _elems += [
                                 (m.group(1), m.group(2),
-                                 m.group(3).strip())
+                                 _balanced_expr(
+                                     _bd, m.start(3)))
                                 for m in _re.finditer(
                                     _cast_elem_pat(), _bd)]
                         _elems += [
@@ -3912,7 +3984,9 @@ def main() -> int:
                         _raw = (
                             _containers,
                             _elems,
-                            [(m.group(1), m.group(2).strip())
+                            [(m.group(1),
+                              _balanced_expr(
+                                  _bd, m.start(2)))
                              for m in _re.finditer(
                                  r"\b([A-Za-z_]\w*)\s*"
                                  r"=(?!=)\s*([^;]+);", _bd)],
@@ -4000,6 +4074,11 @@ def main() -> int:
                                  _call.group(1) in
                                  (_alias_returning |
                                   _OWNED_CALLS)) or
+                                _call_leaf_name(
+                                    _rhs_trim(_rhs),
+                                    _alias_returning) in
+                                (_alias_returning |
+                                 _OWNED_CALLS) or
                                 _re.fullmatch(
                                     r"\s*[A-Za-z_]\w*\s+"
                                     r"[A-Za-z_]\w*\s*",
@@ -4071,55 +4150,28 @@ def main() -> int:
                     return _alias
                 def _return_identity(_expr, _params,
                                      _local_alias):
-                    # 三元/逗号分支任一 identity 即别名；
-                    # 调用只认 alias-returning/外部 getter；
-                    # 身份链根须参数/全局/本地中转别名，
-                    # 未知根成员链 fail-safe 同认。
-                    _e = _expr.strip()
-                    _depth, _q = 0, -1
-                    for _i, _ch in enumerate(_e):
-                        if _ch in "([{":
-                            _depth += 1
-                        elif _ch in ")]}":
-                            _depth -= 1
-                        elif _ch == "?" and _depth == 0:
-                            _q = _i
-                            break
-                    if _q >= 0:
-                        _rest = _e[_q + 1:]
-                        _depth, _colon = 0, -1
-                        for _i, _ch in enumerate(_rest):
-                            if _ch in "([{":
-                                _depth += 1
-                            elif _ch in ")]}":
-                                _depth -= 1
-                            elif _ch == ":" and _depth == 0:
-                                _colon = _i
-                                break
-                        if _colon >= 0:
-                            return _return_identity(
-                                _rest[:_colon], _params,
-                                _local_alias) or \
-                                _return_identity(
-                                    _rest[_colon + 1:],
-                                    _params, _local_alias)
-                    _parts = _split_args(_e)
-                    if len(_parts) > 1:
-                        return _return_identity(
-                            _parts[-1], _params, _local_alias)
-                    _call = _re.match(
-                        r"(?:\(\s*[A-Za-z_][\w\s]*\*+"
-                        r"\s*\)\s*)?([A-Za-z_]\w*)\s*\(",
-                        _e)
-                    if _call:
-                        return _call.group(1) in \
-                            _alias_returning
-                    _id = _identity_chain(_e)
-                    if not _id:
-                        return False
-                    return _id[1] in (_params | _globals |
-                                      _local_alias) or \
-                        "->" in _id[2]
+                    # return 面值叶子与标量/容器面单源
+                    # （R22）：过 _value_leaves 认三元/
+                    # GNU ?:（条件即值）/逗号末操作数/
+                    # 语句表达式中转代入，任一叶子是
+                    # known return-alias 调用或身份链
+                    # 根为参数/全局/本地中转别名即别名；
+                    # 未知根成员链 fail-safe 同认。旧
+                    # 实现自写三元切分漏 GNU 条件与
+                    # 语句表达式，换落点整段不进判定。
+                    for _leaf in _value_leaves(_expr):
+                        if _call_leaf_name(
+                                _leaf,
+                                _alias_returning) in \
+                                _alias_returning:
+                            return True
+                        _id = _identity_chain(_leaf)
+                        if _id and (_id[1] in (
+                                _params | _globals |
+                                _local_alias) or
+                                "->" in _id[2]):
+                            return True
+                    return False
                 while True:
                     _changed = False
                     for _fn in funcs:
@@ -4134,9 +4186,15 @@ def main() -> int:
                             # 本地中转扫描只在返回根不是
                             # 参数/全局时才需要（性能）。
                             _id0 = _identity_chain(_expr)
-                            if _id0 and _id0[1] not in (
-                                    _params | _globals) and \
-                                    "->" not in _id0[2]:
+                            if not (_id0 and (
+                                    _id0[1] in (
+                                        _params |
+                                        _globals) or
+                                    "->" in _id0[2])):
+                                # 直达参数/全局身份外都可能
+                                # 经本地中转（return r 与
+                                # return ({r;}) 同口径，
+                                # R22），扫描 memoize。
                                 if _local_alias is None:
                                     _local_alias = \
                                         _local_alias_scan(_fn)
@@ -6226,6 +6284,74 @@ def main() -> int:
                  _get_branch, _stream_anchor, False),
                 ("ext-getter-local-readonly",
                  "static void run_tool(void) { char buf[4]; char* q=strchr(buf, 'x'); q[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                # R22 两席残口：return 面值叶子单源/
+                # 括号被调用名全集。
+                ("return-gnu-tern",
+                 "static void* pick(void* x){ return x?:malloc(1); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-stmt-expr",
+                 "static void* pick(void* x){ return ({malloc(1);x;}); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-stmt-relay",
+                 "static void* pick(void* x){ return ({void*r=x;r;}); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-relay-stmt-init",
+                 "static void* pick(void* x){ void*r=({malloc(1);x;}); return r; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-stmt-outer-relay",
+                 "static void* pick(void* x){ void*r=x; return ({r;}); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-paren-ident",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void* pick(void* x){ return (ident)(x); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("paren-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("paren2-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=((ident))(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("paren3-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(((ident)))(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("paren-callee-container",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; ps[0]=(ident)(ms); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("paren-callee-tern",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=1?malloc(1):(ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("paren-getenv-owned",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(getenv)(\"X\"); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("addr-index-ident",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { char* q=malloc(8); q=&((char*)ident(ms))[0]; q[0]=1; }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-gnu-malloc-local-readonly",
+                 "static void* mk(void){ void* p=0; return p?:malloc(1); }\n"
+                 "static void run_tool(void) { void* q=mk(); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("return-stmt-malloc-local-readonly",
+                 "static void* mk(void){ return ({malloc(1);malloc(2);}); }\n"
+                 "static void run_tool(void) { void* q=mk(); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("paren-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("paren2-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=((malloc))(1); free(q); }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
