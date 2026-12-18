@@ -1035,15 +1035,31 @@ static int prediction_init(MessageBus* bus, Transport* transport,
             cJSON_Delete(p);
             return -1;
         }
-        cJSON* j;
-        if ((j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz"))) {
+        /* 参数契约覆盖全部入口（⑫ R7）：本节点只认 rate_hz 一键，
+         * 未知键/重复键与 PF 同口径拒绝点名——拼错 rate_hzz 静默
+         * 走默认、重复键后一个静默无效，与类型不符同族。pipeline
+         * 配置核过只传 rate_hz（config/pipeline*.json）。 */
+        int seen_rate_hz = 0;
+        for (cJSON* k = p->child; k; k = k->next) {
+            if (!k->string || strcmp(k->string, "rate_hz") != 0) {
+                LOG_WARN("prediction", "unknown param '%s'",
+                         k->string ? k->string : "?");
+                cJSON_Delete(p);
+                return -1;
+            }
+            if (seen_rate_hz) {
+                LOG_WARN("prediction", "duplicate param 'rate_hz'");
+                cJSON_Delete(p);
+                return -1;
+            }
+            seen_rate_hz = 1;
             /* 类型不符静默走默认与拼错键同族（⑫ R6） */
-            if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble)) {
+            if (!cJSON_IsNumber(k) || !isfinite(k->valuedouble)) {
                 LOG_WARN("prediction", "rate_hz has wrong type/value");
                 cJSON_Delete(p);
                 return -1;
             }
-            g.rate_hz = (float)j->valuedouble;
+            g.rate_hz = (float)k->valuedouble;
         }
         cJSON_Delete(p);
     }

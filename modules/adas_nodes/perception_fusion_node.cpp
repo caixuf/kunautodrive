@@ -682,17 +682,19 @@ extern NodePlugin s_plugin;  /* 前向声明：定义在文件末尾，供 init/
  * 整数值（10.5 截断、1e20 转 int 都是静默改义），topic 键须非空
  * 且不超缓冲（snprintf 截断会把配置的身份换成另一个 topic），
  * "*" 是订阅通配身份、不是具体 topic。重复键同样拒绝（取值只认
- * 首个、后一个静默无效）。 */
+ * 首个、后一个静默无效）。bool 键（enable/tracking_enabled/
+ * far_enabled）只许 0/1：类型对不等于域合法，2/-1 按真值静默
+ * 改义与量程门同族（⑫ R7）。 */
 static int pf_params_type_ok(cJSON* root) {
-    enum { PF_STRING, PF_DOUBLE, PF_INT };
+    enum { PF_STRING, PF_DOUBLE, PF_INT, PF_BOOL };
     static const struct { const char* name; int kind; } spec[] = {
         {"input_a_topic", PF_STRING}, {"input_b_topic", PF_STRING},
         {"output_topic", PF_STRING},
         {"merge_dist", PF_DOUBLE}, {"publish_hz", PF_INT},
-        {"max_age_ms", PF_INT}, {"enable", PF_INT},
+        {"max_age_ms", PF_INT}, {"enable", PF_BOOL},
         {"track_assoc_dist", PF_DOUBLE}, {"track_max_missed", PF_INT},
-        {"track_ema_alpha", PF_DOUBLE}, {"tracking_enabled", PF_INT},
-        {"far_enabled", PF_INT}, {"far_persist_frames", PF_INT},
+        {"track_ema_alpha", PF_DOUBLE}, {"tracking_enabled", PF_BOOL},
+        {"far_enabled", PF_BOOL}, {"far_persist_frames", PF_INT},
         {"far_max_range", PF_DOUBLE}, {"far_conf_decay", PF_DOUBLE},
         {"lm_max_age_ms", PF_INT},
     };
@@ -719,6 +721,9 @@ static int pf_params_type_ok(cJSON* root) {
                  strcmp(k->valuestring, "*") != 0;
         } else if (spec[idx].kind == PF_DOUBLE) {
             ok = cJSON_IsNumber(k) && isfinite(k->valuedouble);
+        } else if (spec[idx].kind == PF_BOOL) {
+            ok = cJSON_IsNumber(k) &&
+                 (k->valuedouble == 0.0 || k->valuedouble == 1.0);
         } else {
             ok = cJSON_IsNumber(k) && isfinite(k->valuedouble) &&
                  k->valuedouble == trunc(k->valuedouble) &&
