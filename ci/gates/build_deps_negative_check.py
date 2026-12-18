@@ -1016,7 +1016,15 @@ def main() -> int:
             字符串、双写转义同口径，智能成员作定界符
             开或闭一律非 canonical）；换行符全集 CR /
             LF / CRLF（行注释在 CR 处结束、here-string
-            开头行尾/结尾行首、反引号续行同口径）。"""
+            开头行尾/结尾行首、反引号续行同口径）。
+            R19 可靠性：归一占位符不许藏判定字符——
+            反引号/`u{} 转义的路径等标点按运行时值
+            归一回字面（-C`/evil.cmake 与明文
+            -C/evil.cmake 同结论），只有语法字符
+            $/引号/#/反引号/空白仍占位；-C 元素起始
+            任意后缀都算 cache 脚本（不要求 .cmake
+            后缀），-U glob 按 fnmatch 判定是否能清
+            KUN_STRICT_DEPS。"""
 
             probs = []
 
@@ -1079,12 +1087,27 @@ def main() -> int:
                 整段当注释放行），here-string 开头行尾/
                 结尾行首、反引号续行统一认三形态；
                 here-string 定界符同按引号类（智能成员
-                开/闭一律报并按类消费，不靠未闭合兜底）。"""
+                开/闭一律报并按类消费，不靠未闭合兜底）。
+                R19 可靠性：转义标点归一回运行时字面
+                ——R18 前反引号/`u{} 转义的非字母数字
+                一律换占位符，-C`/evil.cmake /
+                -C`u{2f}evil.cmake 的路径分隔符被占掉，
+                forbidden 的 -C 路径判定整段漏放（与
+                明文 -C/evil.cmake 运行时同值、判定
+                不同结论）。现只把语法字符（$ 引号 #
+                反引号）与空白/控制字符留占位（它们
+                恢复会改变语句/引号/注释/插值结构），
+                其余 ASCII 标点（斜杠/点/反斜杠/冒号/等号等）
+                恢复字面，判定对运行时值算。"""
                 out, i, n = [], 0, len(text)
                 in_single = in_double = False
                 single_smart = double_smart = False
                 _SQ = "'\u2018\u2019\u201a\u201b"
                 _DQ = '"\u201c\u201d\u201e'
+                # R19：转义后恢复字面的标点集（ASCII 标点
+                # 除语法字符 $ " ' # ` 外全集）；空白/控制
+                # 字符不在内，仍占位。
+                _ESC_LITERAL = "!%&()*+,-./:;<=>?@[\\]^_{|}~"
 
                 def _smart_delim() -> None:
                     probs.append(
@@ -1207,6 +1230,24 @@ def main() -> int:
                         # 占位符保留插值 token，下游元素/
                         # 提及判定照常看见它（整串插值元素
                         # 仍被 cfg_element_ok 拒）。
+                        _hs = content
+                        if quote == '"':
+                            # R19：双引号 here-string 内容先按
+                            # 运行时解码 `u{XXXX}（-C`u{2f}
+                            # evil.cmake 的分隔符不许被
+                            # 转义藏掉），语法字符仍占位。
+                            def _hs_dec(_m):
+                                try:
+                                    _d = chr(int(_m.group(1), 16))
+                                except (ValueError,
+                                        OverflowError):
+                                    return "\ue000"
+                                return _d if _d.isalnum() or \
+                                    _d in _ESC_LITERAL \
+                                    else "\ue000"
+                            _hs = re.sub(
+                                r"`u\{([0-9a-fA-F]+)\}",
+                                _hs_dec, _hs)
                         if re.search(
                                 r"strictArgs|cfgArgs|"
                                 r"KUN_STRICT_|"
@@ -1214,10 +1255,9 @@ def main() -> int:
                                 r"CMAKE_TOOLCHAIN_FILE|"
                                 r"CMAKE_PROJECT_|--toolchain|"
                                 r"Env:KUN|-U\s*\S*KUN|"
-                                r"(?<![\w-])-C(?:[\s\"',)\]]|"
-                                r"[\w./\\-]+\.cmake)",
-                                content.replace("`", ""),
-                                re.IGNORECASE) or (
+                                r"(?:^|[\s\"'(,+;{])-C",
+                                _hs.replace("`", ""),
+                                re.IGNORECASE | re.MULTILINE) or (
                                 quote == '"' and "$(" in content):
                             probs.append(
                                 f"{label} here-string carries "
@@ -1319,13 +1359,14 @@ def main() -> int:
                                 except (ValueError, OverflowError):
                                     dec = "\ue000"
                                 out.append(dec if dec.isalnum()
-                                           or dec in "_-"
+                                           or dec in _ESC_LITERAL
                                            else "\ue000")
                                 i = j + 1
                                 continue
                         if in_double and nxt in "ntr0abefv":
                             out.append("\ue000")
-                        elif nxt.isalnum() or nxt in "_-":
+                        elif nxt.isalnum() \
+                                or nxt in _ESC_LITERAL:
                             out.append(nxt)
                         else:
                             out.append("\ue000")
@@ -1415,16 +1456,45 @@ def main() -> int:
             # "--toolchain=evil.cmake"、"--toolchain" 分开元素、
             # "-C","evil.cmake" 此前只认 CMAKE_TOOLCHAIN_FILE
             # 拼写全放行，toolchain/cache 脚本可在契约前擦 env
-            # + FORCE opt-in 自证。-C 须是独立元素或 -C<file>.cmake
-            # 连写，不误伤 -DCMAKE_C_COMPILER（-C 后是 MAKE）。
+            # + FORCE opt-in 自证。R19 可靠性：-C 判定不再要求
+            # 路径字符集 + .cmake 后缀——cmake -C 连写任意
+            # 文件名（-Cevil / -C:evil.cmake 同样 preload），
+            # 且转义分隔符归一后与明文同形；元素起始（引号/
+            # 空白/括号/逗号/拼接符之后）的 -C 一律算 cache
+            # 元素。-DCMAKE_C_COMPILER 以 -D 起始、不含元素
+            # 起始的 -C，不误伤；-DFOO=-Cbar 值区 -C 前是 =
+            # 不是元素起始，同样不误伤。
             forbidden_elem = re.compile(
                 r"CMAKE_TOOLCHAIN_FILE|CMAKE_PROJECT_(?:TOP_LEVEL_)?"
                 r"INCLUDES?(?:_BEFORE)?|-U\s*\S*KUN|"
                 r"KUN_ALLOW_(?:UNVERIFIED|CUSTOM)|"
                 r"--toolchain\b|"
-                r"(?<![\w-])-C(?=[\s\"',)\]]|$)|"
-                r"(?<![\w-])-C[\w./\\-]+\.cmake\b",
+                r"(?:^|[\s\"'(,+;{])-C",
                 re.IGNORECASE)
+
+            def forbidden_search(s: str) -> bool:
+                """forbidden 判定全集（R19）：正则面之外，
+                -U glob 按 fnmatch 判定能否清掉
+                KUN_STRICT_DEPS（-U* / -U?UN_STRICT_DEPS /
+                -U[K]UN_STRICT_DEPS / 分开元素 "-U","*"
+                此前只认含 KUN 字面全放行；转义 glob
+                字符归一回字面后同口径）。-UOTHER_*
+                等清不到 strict 的 glob 不误报。"""
+                if forbidden_elem.search(s):
+                    return True
+                for _m in re.finditer(
+                        r"(?:^|[\s\"'(,+;{])-U\s*"
+                        r"([^\s\"',)]*)", s):
+                    _pat = _m.group(1)
+                    if not _pat:
+                        _m2 = re.match(
+                            r"[\s\"',)]*([^\s\"',)]+)",
+                            s[_m.end():])
+                        _pat = _m2.group(1) if _m2 else ""
+                    if _pat and fnmatch.fnmatchcase(
+                            "KUN_STRICT_DEPS", _pat.upper()):
+                        return True
+                return False
             def strip_comment(stmt: str) -> str:
                 # 行尾注释（引号外 #）不进判定（R13 架构 G3：
                 # 注释提及 strictArgs 曾误报）；引号内 # 保留。
@@ -1738,7 +1808,7 @@ def main() -> int:
                     if m:
                         var, op, rhs = (m.group(1).lower(), m.group(2),
                                         m.group(3).strip())
-                        if forbidden_elem.search(rhs):
+                        if forbidden_search(rhs):
                             probs.append(
                                 f"{label} ${var} assignment carries "
                                 f"toolchain/project-include/-U/opt-out "
@@ -1809,7 +1879,7 @@ def main() -> int:
                                 r"[@$](?:strictArgs|cfgArgs)\b",
                                 strip_literals(s),
                                 re.IGNORECASE) and \
-                            not forbidden_elem.search(s) and \
+                            not forbidden_search(s) and \
                             not kun_residue(s) and cmake_use_ok(s):
                         # 来源/使用顺序（R13 架构 G3）：使用行在
                         # 转发赋值之前，运行时 strict 未转发，
@@ -2471,6 +2541,50 @@ def main() -> int:
                 "$x = @'\nhello\n\u2019@\n"
                 '$cfgArgs = @("--tool`chain=evil.cmake") '
                 '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                # R19 可靠性：占位符藏 -C 路径分隔符
+                # （转义标点被占位，-C 路径判定整段漏放；
+                # 运行时与明文 -C/evil.cmake 同值）。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-C`/evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-C`u{2f}evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-C`./evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-C`u{5c}evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @strictArgs "-C`/evil.cmake"\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                '$cfgArgs += "-C`u{2f}evil.cmake"\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-C`u{2f}evil.cmake\n"@) '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                # R19 同族：-C 无 .cmake 后缀、-U glob
+                # 清 strict（fnmatch 判定）。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-Cevil") + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U*") + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U?UN_STRICT_DEPS") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U`u{2a}") + $strictArgs\n'
                 'cmake @cfgArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
@@ -2577,7 +2691,24 @@ def main() -> int:
                 'cmake --preset x @strictArgs\n',
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 '$y = @(1,# done\n2)\n'
-                'cmake --preset x @strictArgs\n']:
+                'cmake --preset x @strictArgs\n',
+                # R19：转义标点字面合法形态（字面美元、
+                # 值区路径分隔符、清不到 strict 的 -U
+                # glob、值区 -C 文本）不误报。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-DFOO=`u{24}bar", '
+                '"-DFOO=a`/b", '
+                '"--install-prefix=`u{2f}opt") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-UOTHER_*", "-DFOO=-Cbar") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U", "OTHER_VAR") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n']:
             if ps1_strict_problems(good_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner false-positive: {good_ps1!r} "
