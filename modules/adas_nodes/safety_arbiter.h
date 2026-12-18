@@ -12,6 +12,8 @@
  * 这样安全关键路径的数据结构不动，行为逐位一致。
  */
 
+#include <math.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -45,6 +47,112 @@ typedef struct {
 
 /** 命令全部数值字段有限（throttle/brake/steer）。NULL → 0。 */
 int safety_cmd_is_finite(const SafetyArbiterCmd* cmd);
+
+/* 物理范围契约（⑭ R2）：有限但越界（brake=-1、throttle=2、steer=1e30）
+ * 与非有限同罪整帧拒绝——下游 clamp 只是纵深，不是唯一防线。
+ * throttle 负值是倒车驱动，合法域 [-1,1]；brake [0,1]；steer ±1 rad
+ * （机动上限 0.62，留余量）。 */
+#define SAFETY_CMD_THROTTLE_MIN (-1.0)
+#define SAFETY_CMD_THROTTLE_MAX 1.0
+#define SAFETY_CMD_BRAKE_MIN 0.0
+#define SAFETY_CMD_BRAKE_MAX 1.0
+#define SAFETY_CMD_STEER_ABS_MAX 1.0
+/** 有限且在物理范围内。NULL → 0。 */
+int safety_cmd_is_valid(const SafetyArbiterCmd* cmd);
+
+/** 安全参数范围校验：有限且 lo_exclusive < v <= hi_inclusive。
+ *  配置里 max_throttle=1e999（Inf）/model_conf_min<=0 这类值不得静默
+ *  生效（前者使 clamp 上界失效，后者关掉置信度门），调用方拒绝并保留默认。 */
+static inline int safety_param_in_range(double value, double lo_exclusive,
+                                        double hi_inclusive) {
+    return isfinite(value) && value > lo_exclusive && value <= hi_inclusive;
+}
+
+/* ── 时基口径（⑭ R2 对账，与 ① monitor / ③ degrade 同向）──────────
+ * 到达新鲜度（rule 陈旧、机动证据、车辆状态、mrm 心跳）一律按
+ * CLOCK_MONOTONIC 墙钟到达时刻计，不用仿真逻辑时钟：sim 暂停/冻结时
+ * 逻辑时钟停走，陈旧永远不触发正是旧假成功形态。阈值本身不变。
+ * 例外：degrade supervisor 心跳表在本分支仍是逻辑时钟口径（③ 分支
+ * 已切 monotonic），合并时以 ③ 为准，⑭ 的停稳恢复门只读其 age。 */
+#define SAFETY_STATE_FRESH_US 500000ULL   /**< fusion 状态新鲜窗（墙钟） */
+#define SAFETY_MRM_FRESH_US 1000000ULL    /**< tor mrm_request 心跳新鲜窗（20Hz 发布） */
+#define SAFETY_MANEUVER_EVIDENCE_US 500000ULL
+/** 机动分类口径单源：control 分类器与 safety 证据共用，禁止两处手抄漂移。 */
+#define SAFETY_MANEUVER_KAPPA_ABS 0.12
+#define SAFETY_MANEUVER_REVERSE_V (-0.05)
+
+/** 到达新鲜度：stamp 为 0（从未到达）或时钟回拨 → 不新鲜。 */
+static inline int safety_arrival_is_fresh(unsigned long long now_wall_us,
+                                          unsigned long long stamp_wall_us,
+                                          unsigned long long window_us) {
+    if (stamp_wall_us == 0 || now_wall_us < stamp_wall_us) return 0;
+    return (now_wall_us - stamp_wall_us) <= window_us;
+}
+
+/* 机动证据原子对打包：bool 与时间戳两个 atomic 非原子对，读者可读到
+ * 旧 true + 新时间戳把豁免新鲜化。打包进单个 atomic<uint64_t>：
+ * (wall_us<<1)|maneuver，wall_us 为 monotonic 微秒（远小于 2^63）。 */
+static inline unsigned long long safety_evidence_pack(int maneuver,
+                                                      unsigned long long wall_us) {
+    return (wall_us << 1) | (maneuver ? 1ULL : 0ULL);
+}
+static inline int safety_evidence_maneuver(unsigned long long packed) {
+    return (int)(packed & 1ULL);
+}
+static inline unsigned long long safety_evidence_wall_us(unsigned long long packed) {
+    return packed >> 1;
+}
+
+/* ── raw_cmd 超时看门狗 latch（⑭ R2）──────────────────────────────
+ * 旧实现 timeout_action_sent 置位永不复位：合法恢复后第二次超时不再
+ * 升 L3/紧急刹（与 ③ 第一刀同族）。状态机：每超时事件只发一次；
+ * 合法 rule 帧到达（on_message）或降级已恢复（on_recovered）复位重武装。
+ * moving 判据 fail-closed：状态不新鲜/车速非有限 = 无法证明停稳，
+ * 按运动中处理（旧实现 has_state=false 或陈旧低速永不超时，双死 fail-open）。
+ * 状态新鲜且 |speed|<=0.5 才算停稳不判超时（防红灯停稳 MRM 拉锯）。 */
+typedef struct { int action_sent; } SafetyTimeoutWatchdog;
+void safety_timeout_watchdog_on_message(SafetyTimeoutWatchdog* wd);
+void safety_timeout_watchdog_on_recovered(SafetyTimeoutWatchdog* wd);
+/** 本拍是否应发超时动作（发过则 latch，复位前不再发）。 */
+int safety_timeout_watchdog_poll(SafetyTimeoutWatchdog* wd,
+                                 unsigned long long now_us,
+                                 unsigned long long last_msg_us,
+                                 int state_fresh, double speed,
+                                 unsigned long long timeout_us);
+
+/* ── TOR/MRM automation_stop 锁存转移（⑭ R2）───────────────────────
+ * 0=正常 1=接管释放 2=MRM 制动下限 3=OFF 全刹锁存。
+ * 锁存只能被显式信号解除：空消息 {}、缺字段、旧版 active=false 都不得
+ * 清掉 1/3（旧实现 tor 死后一份空消息即永久解除 OFF 锁存恢复自动驾驶）。
+ * automation_stop=false 且 state=ACTIVE 才回 0；旧版 active=false 只清 2。 */
+/* static inline：control 与 safety 两个 .so 共用同一份转移（同
+ * safety_degrade_speed_limit 的理由），不依赖链接关系。 */
+static inline int safety_automation_stop_next(int current,
+                                              int has_stop, int stop_true,
+                                              int takeover, int state_off,
+                                              int state_active,
+                                              int has_active, int active_true) {
+    if (has_stop) {
+        if (stop_true) {
+            if (takeover) return 1;
+            if (state_off) return 3;
+            return 2;
+        }
+        return state_active ? 0 : current;
+    }
+    if (has_active) {
+        if (active_true) return (current == 1 || current == 3) ? current : 2;
+        return (current == 2) ? 0 : current;
+    }
+    return current;
+}
+/** mrm 心跳陈旧（tor 曾发布后死亡）：当前为 0 时升级为 2（MRM 下限）；
+ *  已锁存 1/3 保持；从未收到（pipeline 无 tor）不升级。 */
+static inline int safety_automation_stop_effective(int current,
+                                                   int ever_received, int fresh) {
+    if (ever_received && !fresh && current == 0) return 2;
+    return current;
+}
 
 /** 紧急刹命令：throttle=0、brake=1、steer=0、双闪开。fail-closed 出口统一形态。 */
 SafetyArbiterCmd safety_emergency_stop_cmd(int gear);
@@ -86,8 +194,10 @@ static inline double safety_degrade_speed_limit(int degrade_level,
  *
  *   1) 无新鲜模型 或 系统降级 → 原样返回 rule_cmd（不算干预）
  *   2) 转向：|model.steer − rule.steer| > 0.12 → 用规则转向并标记干预；否则采纳模型
- *   3) 纵向：rule.brake > 0.10 → 取 max(rule.brake, model.brake)、throttle 归零、标记干预；
- *            否则 throttle = min(model.throttle, max(rule.throttle, 0.85))、brake 采纳模型
+ *   3) 纵向：brake 恒取 max(rule.brake, model.brake)（模型不得取消规则制动，
+ *            轻刹 0.04 也不行）；rule.brake > 0.10 → throttle 归零、标记干预；
+ *            0 < rule.brake <= 0.10 → throttle 不得超过 rule.throttle；
+ *            rule 未制动 → throttle = min(model.throttle, max(rule.throttle, 0.85))
  *   4) 灯光/档位：转向灯规则优先、双闪取或、档位透传规则
  *
  * @param rule_cmd         规则主干命令（NULL 或任一字段非有限 → 紧急刹、标记干预；
@@ -110,7 +220,8 @@ SafetyArbiterCmd safety_arbiter_apply(const SafetyArbiterCmd* rule_cmd,
  * 在 safety_arbiter_apply 的三条规则之前先判：
  *   model_conf < conf_min（或 NaN）→ 直接返回规则命令并标记干预。
  * 规则主干本身无置信度概念，传 1.0；模型用 inference 的 pred_conf。
- * conf_min <= 0 表示关闭置信度门（等价旧行为）。
+ * conf_min == 0 表示关闭置信度门（仅旧入口 safety_arbiter_apply 用）；
+ * conf_min 非有限或 >1 视为配置不可信，整帧回退规则（不得静默关门）。
  */
 SafetyArbiterCmd safety_arbiter_apply_ex(const SafetyArbiterCmd* rule_cmd,
                                          const SafetyArbiterCmd* model_cmd,

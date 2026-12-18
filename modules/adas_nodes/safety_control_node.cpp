@@ -111,17 +111,24 @@ struct SafetyContext {
     pthread_mutex_t state_mutex = PTHREAD_MUTEX_INITIALIZER;
     VehicleState latest_state;
     bool has_state{false};
+    /* fusion 到达墙钟戳：状态新鲜度按 monotonic 到达时刻判（见
+     * safety_arbiter.h 时基口径），陈旧状态不得证明停稳/低速。 */
+    std::atomic<uint64_t> state_wall_us{0};
     std::atomic<bool> mrm_active{false};  /* L3-P1：safety/mrm_request.active → 制动下限+双闪 */
     /* TOR/MRM 自动化停驶（safety/mrm_request.automation_stop）：
      * 0=自动化正常，1=驾驶员接管（自动化释放油门/转向），
      * 2=MRM 执行中（制动下限），3=MRM 完成 OFF 保持（全刹锁存，
      * 直到 TOR RESET 回 ACTIVE 才解除——OFF 态不许自动驾驶）。 */
     std::atomic<int> automation_stop{0};
+    /* tor mrm_request 到达墙钟戳：曾收到后心跳陈旧（tor 死亡）时
+     * automation_stop=0 升级为 MRM 下限；从未收到（无 tor 的 pipeline）
+     * 不升级。锁存 1/3 不因陈旧解除。 */
+    std::atomic<uint64_t> mrm_wall_us{0};
     /* 机动豁免的独立证据：planning/trajectory 分类（倒车点/大曲率，
      * 与 control 机动分类器同口径）+ 新鲜度。被审查指令自身声明的
      * steer/mode/gear 不再能自授豁免。 */
-    std::atomic<bool> traj_maneuver{false};
-    std::atomic<uint64_t> traj_maneuver_us{0};
+    /* 单 atomic 打包 (wall_us<<1)|maneuver，防旧 true+新时间戳撕裂读 */
+    std::atomic<uint64_t> traj_evidence_packed{0};
 };
 
 SafetyContext g;
@@ -153,6 +160,21 @@ std::string scan_mode(const char* text) {
  * throttle/brake/steer 任一字段、档位/转向灯越界 → 整帧拒绝（返回 false），
  * 调用方不得更新仲裁基线、不得刷新超时看门狗。旧实现解析失败产出默认
  * 零指令且刷新计时，畸形流量能喂狗；NaN 则被 clamp 洗成满左打。 */
+/* 物理范围整帧校验：有限性之外再查范围（brake=-1、throttle=2、
+ * confidence 越界等），与 safety_cmd_is_valid 同口径。 */
+bool cmd_fields_in_range(const ControlCmd& cmd) {
+    const SafetyArbiterCmd a = {cmd.throttle, cmd.brake, cmd.steer,
+                                cmd.turn_signal, cmd.hazard ? 1 : 0, cmd.gear};
+    return safety_cmd_is_valid(&a) &&
+           std::isfinite(cmd.speed) && cmd.speed >= -50.0 && cmd.speed <= 100.0 &&
+           std::isfinite(cmd.target) && cmd.target >= -50.0 && cmd.target <= 100.0 &&
+           std::isfinite(cmd.error) && cmd.error >= -100.0 && cmd.error <= 100.0 &&
+           std::isfinite(cmd.confidence) &&
+           cmd.confidence >= 0.0 && cmd.confidence <= 1.0 &&
+           cmd.turn_signal >= 0 && cmd.turn_signal <= 2 &&
+           cmd.gear >= -2 && cmd.gear <= 3;
+}
+
 bool parse_control_cmd(const Message& msg, ControlCmd* out) {
     ControlCmd cmd;
 
@@ -171,14 +193,7 @@ bool parse_control_cmd(const Message& msg, ControlCmd* out) {
             cmd.turn_signal = (int)raw.turn_signal;
             cmd.hazard      = raw.hazard;
             cmd.gear        = (int)raw.gear;
-            if (!std::isfinite(cmd.throttle) || !std::isfinite(cmd.brake) ||
-                !std::isfinite(cmd.steer) || !std::isfinite(cmd.speed) ||
-                !std::isfinite(cmd.target) || !std::isfinite(cmd.error) ||
-                !std::isfinite(cmd.confidence) ||
-                cmd.turn_signal < 0 || cmd.turn_signal > 2 ||
-                cmd.gear < -2 || cmd.gear > 3) {
-                return false;
-            }
+            if (!cmd_fields_in_range(cmd)) return false;
             *out = cmd;
             return true;
         }
@@ -200,19 +215,23 @@ bool parse_control_cmd(const Message& msg, ControlCmd* out) {
     if (scan_double(text.c_str(), "confidence=", &conf)) cmd.confidence = conf;
     cmd.mode = scan_mode(text.c_str());
     {
+        /* 强转前查有限+范围：gear=nan / turn_signal=1e30 的 double→int
+         * 强转是 UB（旧实现有限性检查在强转之后），整帧拒绝。 */
         double ts = 0, hz = 0, gv = 0;
-        if (scan_double(text.c_str(), "turn_signal=", &ts)) cmd.turn_signal = (int)ts;
-        if (scan_double(text.c_str(), "hazard=", &hz))     cmd.hazard = (hz != 0.0);
-        if (scan_double(text.c_str(), "gear=", &gv))       cmd.gear = (int)gv;
+        if (scan_double(text.c_str(), "turn_signal=", &ts)) {
+            if (!std::isfinite(ts) || ts < 0.0 || ts > 2.0) return false;
+            cmd.turn_signal = (int)ts;
+        }
+        if (scan_double(text.c_str(), "hazard=", &hz)) {
+            if (!std::isfinite(hz)) return false;
+            cmd.hazard = (hz != 0.0);
+        }
+        if (scan_double(text.c_str(), "gear=", &gv)) {
+            if (!std::isfinite(gv) || gv < -2.0 || gv > 3.0) return false;
+            cmd.gear = (int)gv;
+        }
     }
-    if (!std::isfinite(cmd.throttle) || !std::isfinite(cmd.brake) ||
-        !std::isfinite(cmd.steer) || !std::isfinite(cmd.speed) ||
-        !std::isfinite(cmd.target) || !std::isfinite(cmd.error) ||
-        !std::isfinite(cmd.confidence) ||
-        cmd.turn_signal < 0 || cmd.turn_signal > 2 ||
-        cmd.gear < -2 || cmd.gear > 3) {
-        return false;
-    }
+    if (!cmd_fields_in_range(cmd)) return false;
     *out = cmd;
     return true;
 }
@@ -221,10 +240,20 @@ void on_fusion(const Message* msg, void*) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
+    /* 状态有限性门：空 {} 不得置 has_state；v 缺失/非有限（1e999→Inf）
+     * 整帧拒绝且不刷新新鲜度——Inf 车速曾使 TTC/gap 比较恒假绕过防护，
+     * 陈旧低速曾长期满足机动 4m/s 门。x/y/z/heading 在场时同样须有限。 */
+    cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "v");
+    bool ok = cJSON_IsNumber(jv) && std::isfinite(jv->valuedouble);
+    const char* opt_keys[] = {"x", "y", "z", "heading"};
+    for (const char* k : opt_keys) {
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(root, k);
+        if (j && (!cJSON_IsNumber(j) || !std::isfinite(j->valuedouble))) ok = false;
+    }
+    if (!ok) { cJSON_Delete(root); return; }
     pthread_mutex_lock(&g.state_mutex);
     cJSON* j;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "v")) && cJSON_IsNumber(j))
-        g.latest_state.speed = j->valuedouble;
+    g.latest_state.speed = jv->valuedouble;
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))
         g.latest_state.x = j->valuedouble;
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "y")) && cJSON_IsNumber(j))
@@ -235,7 +264,24 @@ void on_fusion(const Message* msg, void*) {
         g.latest_state.heading = j->valuedouble;
     g.has_state = true;
     pthread_mutex_unlock(&g.state_mutex);
+    g.state_wall_us.store(clock_now_monotonic_wall_us());
     cJSON_Delete(root);
+}
+
+/* 状态是否新鲜（墙钟到达 <=500ms）。has_state 只表示"曾经收到过"。 */
+bool state_is_fresh() {
+    return g.has_state &&
+           safety_arrival_is_fresh(clock_now_monotonic_wall_us(),
+                                   g.state_wall_us.load(), SAFETY_STATE_FRESH_US);
+}
+
+/* automation_stop 生效值：含 tor 心跳陈旧升级（见 safety_arbiter.h）。 */
+int effective_automation_stop() {
+    const uint64_t stamp = g.mrm_wall_us.load();
+    const int fresh = safety_arrival_is_fresh(
+        clock_now_monotonic_wall_us(), stamp, SAFETY_MRM_FRESH_US);
+    return safety_automation_stop_effective(
+        g.automation_stop.load(), stamp != 0, fresh);
 }
 
 /* L3-P1：tor_manager 的最小风险停车请求（active=true → 制动下限 + 双闪）。
@@ -249,23 +295,18 @@ void on_mrm_request(const Message* msg, void*) {
     bool active = cJSON_IsBool(a) && cJSON_IsTrue(a);
     if (cJSON_IsBool(a)) g.mrm_active.store(active);
     cJSON* stop = cJSON_GetObjectItemCaseSensitive(root, "automation_stop");
-    if (cJSON_IsBool(stop)) {
-        if (!cJSON_IsTrue(stop)) {
-            g.automation_stop.store(0);
-        } else {
-            cJSON* tk = cJSON_GetObjectItemCaseSensitive(root, "takeover");
-            cJSON* st = cJSON_GetObjectItemCaseSensitive(root, "state");
-            if (cJSON_IsBool(tk) && cJSON_IsTrue(tk)) {
-                g.automation_stop.store(1);
-            } else if (cJSON_IsString(st) && std::strcmp(st->valuestring, "OFF") == 0) {
-                g.automation_stop.store(3);
-            } else {
-                g.automation_stop.store(2);
-            }
-        }
-    } else {
-        g.automation_stop.store(active ? 2 : 0);
-    }
+    cJSON* tk = cJSON_GetObjectItemCaseSensitive(root, "takeover");
+    cJSON* st = cJSON_GetObjectItemCaseSensitive(root, "state");
+    /* 锁存转移走纯逻辑：空消息/缺字段/旧版 active=false 不得清 1/3，
+     * 解除只认 automation_stop=false + state=ACTIVE。 */
+    g.automation_stop.store(safety_automation_stop_next(
+        g.automation_stop.load(),
+        cJSON_IsBool(stop), cJSON_IsBool(stop) && cJSON_IsTrue(stop),
+        cJSON_IsBool(tk) && cJSON_IsTrue(tk),
+        cJSON_IsString(st) && std::strcmp(st->valuestring, "OFF") == 0,
+        cJSON_IsString(st) && std::strcmp(st->valuestring, "ACTIVE") == 0,
+        cJSON_IsBool(a), active));
+    g.mrm_wall_us.store(clock_now_monotonic_wall_us());
     cJSON_Delete(root);
 }
 
@@ -279,7 +320,8 @@ void on_trajectory_evidence(const Message* msg, void*) {
     if (Trajectory_deserialize(&traj,
             (const uint8_t*)message_bus_message_data(msg), msg->data_size) != 0 ||
         !traj.valid || traj.point_count == 0 || traj.point_count > 64) {
-        g.traj_maneuver.store(false);
+        g.traj_evidence_packed.store(
+            safety_evidence_pack(0, clock_now_monotonic_wall_us()));
         return;
     }
     bool has_reverse = false;
@@ -288,14 +330,16 @@ void on_trajectory_evidence(const Message* msg, void*) {
         double k = std::fabs((double)traj.points[i].kappa);
         double v = (double)traj.points[i].v;
         if (!std::isfinite(k) || !std::isfinite(v)) {
-            g.traj_maneuver.store(false);
+            g.traj_evidence_packed.store(
+                safety_evidence_pack(0, clock_now_monotonic_wall_us()));
             return;
         }
         if (k > max_kappa) max_kappa = k;
-        if (v < -0.05) has_reverse = true;
+        if (v < SAFETY_MANEUVER_REVERSE_V) has_reverse = true;
     }
-    g.traj_maneuver.store(has_reverse || max_kappa > 0.12);
-    g.traj_maneuver_us.store(clock_now_us());
+    g.traj_evidence_packed.store(safety_evidence_pack(
+        (has_reverse || max_kappa > SAFETY_MANEUVER_KAPPA_ABS) ? 1 : 0,
+        clock_now_monotonic_wall_us()));
 }
 
 void on_perception_obstacles(const Message* msg, void*) {
@@ -597,14 +641,17 @@ public:
 protected:
     Task run() override {
         uint32_t cycle = 0;
-        uint64_t last_msg_us = clock_now_us();
+        /* 到达新鲜度/看门狗按 monotonic 墙钟（时基口径见 safety_arbiter.h）：
+         * sim 冻结时逻辑时钟停走不得让陈旧/超时永不触发。 */
+        uint64_t last_msg_us = clock_now_monotonic_wall_us();
         SafetyFaultInjection fault_injection;
         safety_fault_injection_init(&fault_injection,
                                     params_.fault_inject_raw_cmd_timeout,
                                     params_.fault_inject_after_us);
         safety_fault_injection_start(&fault_injection, last_msg_us);
         uint64_t injected_at_us = 0;
-        bool timeout_action_sent = false;
+        SafetyTimeoutWatchdog timeout_watchdog{0};
+        uint64_t last_enforce_wall_us = 0;
 
         /* 常驻订阅桥：替代 when_any_bus_for——该适配器（WhenAnyBusAwaitableT
          * 反复订阅/退订）多次循环后消息与超时 fire 双失效，safety 曾 3 次
@@ -619,12 +666,14 @@ protected:
              * 此前 supervisor 只覆盖 control/fusion/planning 三个节点 ——
              * safety_control 掉线时没有任何机制发现，而它正是最后一层保护。
              * 名字用 "safety_control_node" 与 reason_for_node 的映射对齐。 */
+            /* supervisor 心跳表在本分支是逻辑时钟口径（③ 已切 monotonic，
+             * 合并以 ③ 为准）；到达新鲜度判定不走这张表，走墙钟戳。 */
             degrade_supervisor_record_heartbeat("safety_control_node",
                                                 (int64_t)(clock_now_us() / 1000));
             std::string topic;
             Message msg;
             if (cmd_bridge.try_take_any(&topic, &msg)) {
-                uint64_t now_us = clock_now_us();
+                uint64_t now_us = clock_now_monotonic_wall_us();
                 bool is_rule = (topic == "control/raw_cmd");
                 ControlCmd parsed;
                 if (!parse_control_cmd(msg, &parsed)) {
@@ -637,7 +686,9 @@ protected:
                               is_rule ? "rule" : "model");
                     health_record_error("safety_control", "invalid control frame");
                     if (!is_rule) arbiter.last_model_cmd_us = 0;
-                    if (is_rule || safety_rule_is_stale(now_us, arbiter.last_rule_cmd_us)) {
+                    /* 接管态驾驶员在控：紧急刹不得覆盖驾驶员释放 */
+                    if (effective_automation_stop() != 1 &&
+                        (is_rule || safety_rule_is_stale(now_us, arbiter.last_rule_cmd_us))) {
                         ControlCmd emergency;
                         emergency.brake = 1.0;
                         emergency.hazard = true;
@@ -662,11 +713,13 @@ protected:
                     LOG_ERROR("safety_control",
                               "rule cmd stale >=100ms with model cmd present: emergency brake");
                     health_record_error("safety_control", "rule cmd stale");
-                    ControlCmd emergency;
-                    emergency.brake = 1.0;
-                    emergency.hazard = true;
-                    emergency.mode = "RULE_STALE+SAFE";
-                    publish_cmd(emergency, true);
+                    if (effective_automation_stop() != 1) {
+                        ControlCmd emergency;
+                        emergency.brake = 1.0;
+                        emergency.hazard = true;
+                        emergency.mode = "RULE_STALE+SAFE";
+                        publish_cmd(emergency, true);
+                    }
                     continue;
                 }
 
@@ -682,6 +735,7 @@ protected:
                     }
                 } else {
                     last_msg_us = now_us;
+                    safety_timeout_watchdog_on_message(&timeout_watchdog);
                     health_heartbeat("safety_control");
 
                     bool has_fresh_model = (arbiter.last_model_cmd_us > 0 &&
@@ -697,11 +751,11 @@ protected:
                         g.params.model_conf_min, &arbiter_intervened);
 
                     VehicleState state;
-                    bool has_state = false;
                     pthread_mutex_lock(&g.state_mutex);
                     state = g.latest_state;
-                    has_state = g.has_state;
                     pthread_mutex_unlock(&g.state_mutex);
+                    /* 陈旧状态按无状态处理：不得证明低速/停稳 */
+                    bool has_state = state_is_fresh();
                     bool safety_intervened = apply_safety(cmd, state, has_state);
                     bool final_intervened = arbiter_intervened || safety_intervened;
                     publish_cmd(cmd, final_intervened);
@@ -722,7 +776,7 @@ protected:
 
             /* 每个轮询节拍都检查数据超时。故障注入期间 raw_cmd 仍持续抵达
              * 但被故意丢弃，不能把检测藏在“队列为空”的分支里。 */
-            uint64_t now_us = clock_now_us();
+            uint64_t now_us = clock_now_monotonic_wall_us();
             /* 车已停稳（speed<=0.5）时 raw_cmd 停发属正常行为：
                  * 例如红灯前刹停后 control 不再高频发 cmd。此时心跳缺失
                  * 不应判 L3，否则与 degrade_ladder 的自动恢复形成 MRM 拉锯
@@ -735,15 +789,18 @@ protected:
                  *   车停→L3清除→起步加速→speed>0.5→raw_cmd 1s stale→L3
                  *   →刹车→停稳→3s 恢复→起步→... 无限循环车速恒为 0 */
             double cur_speed = 0.0;
-            bool has_state = false;
             pthread_mutex_lock(&g.state_mutex);
             cur_speed = g.latest_state.speed;
-            has_state = g.has_state;
             pthread_mutex_unlock(&g.state_mutex);
-            bool moving = has_state && cur_speed > 0.5;
-            if (safety_raw_command_timeout_expired(now_us, last_msg_us, moving,
-                                                   2000000ULL) &&
-                !timeout_action_sent) {
+            /* 降级已恢复（level<L3）→ 看门狗重武装，第二次超时照样触发 */
+            if (degrade_layer_action().degrade_level < DEGRADE_L3) {
+                safety_timeout_watchdog_on_recovered(&timeout_watchdog);
+            }
+            /* moving fail-closed：状态不新鲜无法证明停稳，按运动中判超时
+             * （control+fusion 双死旧实现永不超时）。新鲜停稳才豁免。 */
+            if (safety_timeout_watchdog_poll(&timeout_watchdog, now_us, last_msg_us,
+                                             state_is_fresh(), cur_speed,
+                                             2000000ULL)) {
                 /* 行驶中数据超时 > 2s → L3，并由安全闸门主动下发制动，
                  * 不能只等待一个可能永远不会再来的 raw_cmd。 */
                 degrade_set_level_at(DEGRADE_L3, DEGRADE_REASON_HEARTBEAT,
@@ -757,10 +814,29 @@ protected:
                 publish_fault_evidence(fault_injection.activated,
                                        injected_at_us, now_us,
                                        now_us - last_msg_us);
-                timeout_action_sent = true;
                 LOG_ERROR("safety_control",
-                          "raw_cmd timeout %.0fms while moving: L3 emergency stop published",
+                          "raw_cmd timeout %.0fms while moving/unknown: L3 emergency stop published",
                           (double)(now_us - last_msg_us) / 1000.0);
+            }
+            /* TOR/MRM 停驶的周期强制：apply_safety 只在 raw_cmd 到达时
+             * 执行，control 与 tor 双死时出口无新指令。停驶生效（2/3，
+             * 含 tor 心跳陈旧升级）且 raw_cmd 已陈旧 >100ms 时，每 100ms
+             * 墙钟主动下发制动下限/全刹，不等下一帧。接管态（1）不强制。 */
+            {
+                const int stop_eff = effective_automation_stop();
+                if ((stop_eff == 2 || stop_eff == 3) &&
+                    now_us >= last_msg_us && now_us - last_msg_us > 100000ULL &&
+                    now_us - last_enforce_wall_us >= 100000ULL) {
+                    last_enforce_wall_us = now_us;
+                    ControlCmd hold;
+                    hold.throttle = 0.0;
+                    hold.brake = (stop_eff == 3) ? 1.0 : 0.60;
+                    hold.steer = 0.0;
+                    hold.hazard = true;
+                    hold.mode = (stop_eff == 3) ? "MRM_OFF_HOLD+SAFE"
+                                                : "MRM_HOLD+SAFE";
+                    publish_cmd(hold, true);
+                }
             }
             co_await sleep_us(5000);  /* 5ms 轮询节拍（消息驱动 → 固定周期） */
         }
@@ -786,10 +862,17 @@ private:
             field = value;
         };
 
-        /* §11.2 降级触发 */
+        /* §11.2 降级触发：has_state 是 500ms 新鲜口径（保护面），但 L1
+         * 触发须更宽——tor 把任一 degrade>0 当 SYSTEM_FAULT 进 MRM，
+         * 负载下 fusion 到达抖动 >500ms 就升 L1 会把瞬时抖动放大成
+         * MRM/OFF 永久锁存（r157 场景实测）。融合从未到达或陈旧 >2s
+         * 才判丢失升 L1；500ms~2s 窗口内保护面按无状态 fail-closed，
+         * 但不升降级。 */
         {
-            if (!has_state) {
-                /* 传感器融合丢失 → L1 降级 */
+            const uint64_t stamp = g.state_wall_us.load();
+            if (!g.has_state ||
+                !safety_arrival_is_fresh(clock_now_monotonic_wall_us(), stamp,
+                                         2000000ULL)) {
                 degrade_set_level(DEGRADE_L1, DEGRADE_REASON_FUSION_TO);
             }
         }
@@ -801,12 +884,14 @@ private:
          * mode 含 "MANEUVER"），任何上游发 steer=0.31 即自授豁免绕过
          * gap/TTC/对向/行人全部巡航防护——自授条件全部删除。
          * 无证据时按巡航防护处理（fail-closed），伪机动帧会被 TTC 刹住。 */
-        const uint64_t evidence_us = g.traj_maneuver_us.load();
-        const uint64_t now_us = clock_now_us();
-        const bool maneuver = g.traj_maneuver.load() && evidence_us > 0 &&
-                              now_us >= evidence_us &&
-                              (now_us - evidence_us) <= 500000ULL &&
-                              has_state && std::fabs(state.speed) <= 4.0;
+        const uint64_t packed = g.traj_evidence_packed.load();
+        const bool maneuver = safety_evidence_maneuver(packed) &&
+                              safety_arrival_is_fresh(
+                                  clock_now_monotonic_wall_us(),
+                                  safety_evidence_wall_us(packed),
+                                  SAFETY_MANEUVER_EVIDENCE_US) &&
+                              has_state && std::isfinite(state.speed) &&
+                              std::fabs(state.speed) <= 4.0;
 
         /* 倒挡时油门为负（flowsim 负油门=倒车驱动），钳位下界随挡位放开 */
         const double thr_lo = (cmd.gear == GEAR_REVERSE) ? -params_.max_throttle : 0.0;
@@ -1006,7 +1091,7 @@ private:
         /* TOR/MRM 自动化停驶：接管后自动化释放（油门/转向归零、刹车放开
          * 给驾驶员）；MRM 中制动下限；MRM 完成 OFF 全刹锁存，直到 TOR
          * RESET 回 ACTIVE。旧实现接管/OFF 后 control 照常自动驾驶。 */
-        const int automation_stop = g.automation_stop.load();
+        const int automation_stop = effective_automation_stop();
         if (automation_stop == 1) {
             set_changed(cmd.throttle, 0.0);
             set_changed(cmd.brake, 0.0);
@@ -1025,7 +1110,12 @@ private:
          * safety_degrade_speed_limit 解析（L1 的 0 哨兵在此兜底，
          * 禁止"降级不限速"）。control 侧同口径钳 acc_target。 */
         const DegradeAction degrade_action = degrade_layer_action();
-        if (degrade_action.immediate_stop) {
+        /* 契约：驾驶员接管（1）赢降级制动下限——接管的意义就是自动化
+         * 释放，L3 全刹锁存会阻止驾驶员驶离；MRM（2）/OFF 锁存（3）
+         * 不是接管，降级下限照常叠加。 */
+        if (automation_stop == 1) {
+            /* 自动化已释放，不再叠加降级制动 */
+        } else if (degrade_action.immediate_stop) {
             set_changed(cmd.throttle, 0.0);
             set_changed(cmd.brake, 1.0);
             set_changed(cmd.steer, 0.0);
@@ -1172,6 +1262,11 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
     g.scheduler = scheduler;
     g.params = SafetyParams{};
     g.has_state = false;
+    g.state_wall_us.store(0);
+    g.mrm_wall_us.store(0);
+    g.automation_stop.store(0);
+    g.mrm_active.store(false);
+    g.traj_evidence_packed.store(0);
     health_init();
     health_register("safety_control",
                     (HealthCapability)(HEALTH_CAP_CONTROL | HEALTH_CAP_SAFETY_CRITICAL));
@@ -1179,17 +1274,26 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
     if (params_json) {
         cJSON* params = cJSON_Parse(params_json);
         if (params) {
-            cJSON* item;
-            if ((item = cJSON_GetObjectItemCaseSensitive(params, "model_conf_min")) &&
-                cJSON_IsNumber(item)) g.params.model_conf_min = item->valuedouble;
-            if ((item = cJSON_GetObjectItemCaseSensitive(params, "max_throttle")) &&
-                cJSON_IsNumber(item)) g.params.max_throttle = item->valuedouble;
-            if ((item = cJSON_GetObjectItemCaseSensitive(params, "max_steer")) &&
-                cJSON_IsNumber(item)) g.params.max_steer = item->valuedouble;
-            if ((item = cJSON_GetObjectItemCaseSensitive(params, "low_speed_steer")) &&
-                cJSON_IsNumber(item)) g.params.low_speed_steer = item->valuedouble;
-            if ((item = cJSON_GetObjectItemCaseSensitive(params, "time_headway")) &&
-                cJSON_IsNumber(item)) g.params.time_headway = item->valuedouble;
+            /* 安全参数范围校验：非法值（Inf/<=0/超物理域）拒绝并保留
+             * 默认，点名日志——不得静默关置信度门或使 clamp 上界失效。 */
+            auto param_checked = [&](const char* name, double* dst,
+                                     double lo_excl, double hi_incl) {
+                cJSON* item = cJSON_GetObjectItemCaseSensitive(params, name);
+                if (!item) return;
+                if (cJSON_IsNumber(item) &&
+                    safety_param_in_range(item->valuedouble, lo_excl, hi_incl)) {
+                    *dst = item->valuedouble;
+                } else {
+                    LOG_ERROR("safety_control",
+                              "invalid safety param %s rejected, keeping default %.3f",
+                              name, *dst);
+                }
+            };
+            param_checked("model_conf_min", &g.params.model_conf_min, 0.0, 1.0);
+            param_checked("max_throttle", &g.params.max_throttle, 0.0, 1.0);
+            param_checked("max_steer", &g.params.max_steer, 0.0, 1.0);
+            param_checked("low_speed_steer", &g.params.low_speed_steer, 0.0, 1.0);
+            param_checked("time_headway", &g.params.time_headway, 0.0, 10.0);
 
             /* 显式 opt-in 的闭环故障注入。默认 pipeline 不包含此对象，量产
              * 配置不会触发；测试配置设 raw_cmd_timeout 后，节点在 after_ms

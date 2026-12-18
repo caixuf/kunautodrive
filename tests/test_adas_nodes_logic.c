@@ -645,6 +645,119 @@ static void test_rule_stale_and_degrade_limit(void) {
     PASS();
 }
 
+/* ⑭ R2 负例：两席亲跑绕过路径必须被拒。 */
+static void test_arbiter_r2_range_and_light_brake(void) {
+    TEST("arbiter R2: 越界整帧拒绝 + 轻刹不被模型全油门覆盖 + brake 取 max");
+    SafetyArbiterCmd rule = make_cmd(0.0, 0.04, 0.0, 1);
+    SafetyArbiterCmd model = make_cmd(0.85, 0.0, 0.0, 1);
+    int intervened = 0;
+    SafetyArbiterCmd out = safety_arbiter_apply_ex(
+        &rule, &model, 1, 0, 0.95, SAFETY_ARBITER_MODEL_CONF_MIN, &intervened);
+    ASSERT_NEAR(out.brake, 0.04, 1e-6, "light rule brake must survive (brake=max)");
+    ASSERT_NEAR(out.throttle, 0.0, 1e-6, "model throttle must not cancel light braking");
+    /* 模型 brake 更大时取模型 brake */
+    rule = make_cmd(0.5, 0.0, 0.0, 1);
+    model = make_cmd(0.5, 0.6, 0.0, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.brake, 0.6, 1e-6, "brake=max(rule,model)");
+    /* 越界模型整帧回退：brake=-1 / throttle=2 / steer=2 */
+    model = make_cmd(0.8, -1.0, 0.0, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "negative brake model must fall back");
+    ASSERT_NEAR(out.brake, 0.0, 1e-6, "negative brake must not pass through");
+    model = make_cmd(2.0, 0.0, 0.0, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "throttle>1 model must fall back");
+    model = make_cmd(0.8, 0.0, 2.0, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.steer, 0.0, 1e-6, "steer out of range must fall back");
+    /* 越界 rule 无基线 → 紧急刹 */
+    SafetyArbiterCmd bad = make_cmd(0.0, -1.0, 0.0, 1);
+    out = safety_arbiter_apply(&bad, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.brake, 1.0, 1e-6, "out-of-range rule must emergency brake");
+    /* conf_min 非有限/>1 不得静默关门 */
+    model = make_cmd(0.8, 0.0, 0.0, 1);
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.95, NAN, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "NaN conf_min must fall back, not disable gate");
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.95, 2.0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "conf_min>1 must fall back");
+    /* 参数范围校验 */
+    ASSERT_EQ(safety_param_in_range(INFINITY, 0.0, 1.0), 0, "Inf param rejected");
+    ASSERT_EQ(safety_param_in_range(0.0, 0.0, 1.0), 0, "zero conf_min rejected at config");
+    ASSERT_EQ(safety_param_in_range(0.5, 0.0, 1.0), 1, "valid param accepted");
+    PASS();
+}
+
+static void test_timeout_watchdog_latch_r2(void) {
+    TEST("watchdog R2: latch 复位后第二次超时照样触发；双死 fail-closed；新鲜停稳豁免");
+    SafetyTimeoutWatchdog wd = {0};
+    /* 运动中超时触发一次，latch 内不重复 */
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd, 3000001ULL, 1000000ULL, 1, 5.0, 2000000ULL), 1,
+              "first timeout fires");
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd, 4000000ULL, 1000000ULL, 1, 5.0, 2000000ULL), 0,
+              "latched, no repeat");
+    /* 合法帧恢复复位 → 第二次超时再触发（旧 latch 一生一次） */
+    safety_timeout_watchdog_on_message(&wd);
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd, 8000001ULL, 5000000ULL, 1, 5.0, 2000000ULL), 1,
+              "second timeout after recovery fires again");
+    /* 降级恢复复位同理 */
+    safety_timeout_watchdog_on_recovered(&wd);
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd, 9000001ULL, 5000000ULL, 1, 5.0, 2000000ULL), 1,
+              "timeout after degrade recovery fires again");
+    /* 双死：状态不新鲜无法证明停稳 → 超时（旧 has_state=false 永不超时） */
+    SafetyTimeoutWatchdog wd2 = {0};
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd2, 3000001ULL, 1000000ULL, 0, 0.0, 2000000ULL), 1,
+              "unknown state must fail-closed timeout");
+    /* 陈旧低速同样不可信 */
+    SafetyTimeoutWatchdog wd3 = {0};
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd3, 3000001ULL, 1000000ULL, 0, 0.1, 2000000ULL), 1,
+              "stale low speed must not prove stalled");
+    /* 新鲜停稳豁免（红灯停发不判 L3） */
+    SafetyTimeoutWatchdog wd4 = {0};
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd4, 9000000ULL, 1000000ULL, 1, 0.1, 2000000ULL), 0,
+              "fresh stalled state exempt");
+    /* 未超时不触发 */
+    SafetyTimeoutWatchdog wd5 = {0};
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd5, 2000000ULL, 1000000ULL, 1, 5.0, 2000000ULL), 0,
+              "within timeout no fire");
+    PASS();
+}
+
+static void test_automation_stop_latch_r2(void) {
+    TEST("automation_stop R2: 空消息/缺字段不得清锁存；解除只认 false+ACTIVE；tor 陈旧升级");
+    /* OFF 锁存 3：空 {} 不解锁 */
+    ASSERT_EQ(safety_automation_stop_next(3, 0,0, 0,0,0, 0,0), 3, "empty msg keeps OFF latch");
+    /* 旧版 active=false 不解锁 */
+    ASSERT_EQ(safety_automation_stop_next(3, 0,0, 0,0,0, 1,0), 3, "legacy active=false keeps OFF");
+    ASSERT_EQ(safety_automation_stop_next(1, 0,0, 0,0,0, 1,0), 1, "legacy active=false keeps takeover");
+    /* automation_stop=false 缺 state 不解锁 */
+    ASSERT_EQ(safety_automation_stop_next(3, 1,0, 0,0,0, 1,0), 3, "false without ACTIVE keeps latch");
+    /* false + ACTIVE 解除 */
+    ASSERT_EQ(safety_automation_stop_next(3, 1,0, 0,0,1, 1,0), 0, "false+ACTIVE clears");
+    ASSERT_EQ(safety_automation_stop_next(1, 1,0, 0,0,1, 1,0), 0, "takeover reset clears");
+    /* 进入各态 */
+    ASSERT_EQ(safety_automation_stop_next(0, 1,1, 1,0,0, 1,0), 1, "takeover enters 1");
+    ASSERT_EQ(safety_automation_stop_next(0, 1,1, 0,1,0, 1,0), 3, "OFF enters 3");
+    ASSERT_EQ(safety_automation_stop_next(0, 1,1, 0,0,0, 1,1), 2, "MRM enters 2");
+    /* 旧版 active=true 进 MRM、false 清 MRM */
+    ASSERT_EQ(safety_automation_stop_next(0, 0,0, 0,0,0, 1,1), 2, "legacy active enters MRM");
+    ASSERT_EQ(safety_automation_stop_next(2, 0,0, 0,0,0, 1,0), 0, "legacy inactive clears MRM");
+    /* tor 心跳陈旧：0 升级 2，锁存保持，从未收到不升级 */
+    ASSERT_EQ(safety_automation_stop_effective(0, 1, 0), 2, "stale tor escalates to MRM floor");
+    ASSERT_EQ(safety_automation_stop_effective(3, 1, 0), 3, "stale tor keeps OFF latch");
+    ASSERT_EQ(safety_automation_stop_effective(1, 1, 0), 1, "stale tor keeps takeover");
+    ASSERT_EQ(safety_automation_stop_effective(0, 0, 0), 0, "no tor in pipeline: no escalation");
+    ASSERT_EQ(safety_automation_stop_effective(0, 1, 1), 0, "fresh tor normal");
+    /* 到达新鲜度 + 证据打包 */
+    ASSERT_EQ(safety_arrival_is_fresh(1000000ULL, 500000ULL, 500000ULL), 1, "age==window fresh");
+    ASSERT_EQ(safety_arrival_is_fresh(1000001ULL, 500000ULL, 500000ULL), 0, "age>window stale");
+    ASSERT_EQ(safety_arrival_is_fresh(1000000ULL, 0ULL, 500000ULL), 0, "never arrived stale");
+    unsigned long long packed = safety_evidence_pack(1, 123456789ULL);
+    ASSERT_EQ(safety_evidence_maneuver(packed), 1, "evidence pack maneuver");
+    ASSERT(safety_evidence_wall_us(packed) == 123456789ULL, "evidence pack timestamp");
+    PASS();
+}
+
 static void test_pwm_nonfinite_fail_closed(void) {
     TEST("pwm: NaN 输入 → 制动脉宽+转向回中，不得 UB 强转");
     int esc = 0, steer = 0;
@@ -2774,6 +2887,9 @@ int main(void) {
     test_arbiter_conf_gate();
     test_arbiter_nonfinite_fail_closed();
     test_rule_stale_and_degrade_limit();
+    test_arbiter_r2_range_and_light_brake();
+    test_timeout_watchdog_latch_r2();
+    test_automation_stop_latch_r2();
     test_pwm_nonfinite_fail_closed();
 
     printf("\n═══ Trajectory Swept Collision Check (W3) ═══\n");
