@@ -183,6 +183,58 @@ static inline int safety_arrival_is_fresh(unsigned long long now_wall_us,
     return (now_wall_us - stamp_wall_us) <= window_us;
 }
 
+/* ── ego 字段级新鲜度（⑭ R5）────────────────────────────────────
+ * has_fusion/last_fusion 只证明 fusion 通道活着，不证明 ego 字段
+ * 新鲜：速度尖峰窗丢弃、vehicle/state 抑制期、grade/yaw_rate
+ * 非法保留旧值时，整帧照常刷通道新鲜度，字段却可长期冻结在旧值
+ * 而读数"新鲜"（EKF 持续输出 80m/s 时 current_speed 冻结）。消费
+ * 面必须按字段采纳时刻记账：位姿与速度任一陈旧即 ego 状态不可信
+ * （fail-closed 清 has_fusion）；grade/yaw_rate 是可选辅助量，陈旧
+ * 归零（中性值）而不是继续用旧值做前馈/阻尼。 */
+#define SAFETY_EGO_FIELD_FRESH_US 1000000ULL  /**< 位姿/速度字段新鲜窗，与通道超时同口径 */
+#define SAFETY_GRADE_FRESH_US     2000000ULL  /**< road_grade 可选字段新鲜窗 */
+#define SAFETY_YAW_RATE_FRESH_US  500000ULL   /**< yaw_rate 可选字段新鲜窗（阻尼量，须紧） */
+/** 位姿与速度两字段都在新鲜窗内（任一从未采纳/陈旧/回拨 → 0）。 */
+static inline int safety_ego_fields_fresh(unsigned long long now_us,
+                                          unsigned long long pose_stamp_us,
+                                          unsigned long long speed_stamp_us) {
+    return safety_arrival_is_fresh(now_us, pose_stamp_us,
+                                   SAFETY_EGO_FIELD_FRESH_US) &&
+           safety_arrival_is_fresh(now_us, speed_stamp_us,
+                                   SAFETY_EGO_FIELD_FRESH_US);
+}
+/** 可选字段量程：不在场合法（保持旧值但不刷新其字段戳）；
+ *  在场必须有限且在 [lo,hi]，否则整帧不可信（调用方整帧拒绝，
+ *  不得"非法可选字段静默保留旧值 + 刷通道新鲜度"）。 */
+static inline int safety_optional_field_in_range(int present, double value,
+                                                 double lo, double hi) {
+    if (!present) return 1;
+    return isfinite(value) && value >= lo && value <= hi;
+}
+#define SAFETY_ROAD_GRADE_ABS_MAX 1.0    /**< grade=tan(坡角)，|grade|<=1 即 45° 内 */
+#define SAFETY_YAW_RATE_ABS_MAX   10.0   /**< rad/s，车辆偏航物理上限留余量 */
+#define SAFETY_WHEELBASE_MAX_M    10.0   /**< 轴距 sanity 上界（真车 2.7、RC 0.25-0.4） */
+/** wheelbase 广播值：有限且 (0, SAFETY_WHEELBASE_MAX_M]。
+ *  旧 vehicle/state 入口只查 >0，1e308 轴距照常入横向控制律。 */
+static inline int safety_wheelbase_in_range(double wheelbase) {
+    return safety_param_in_range(wheelbase, 0.0, SAFETY_WHEELBASE_MAX_M);
+}
+
+/* ── control/cmd 单写者冲突锁存（⑭ R5，manual 共存第一刀）──────
+ * 出口唯一权威只在自动驾驶管线内成立：manual_drive 直发
+ * control/cmd 是第二写者，与 safety_control 同管线共存时两路指令
+ * 在执行器侧交替覆盖、仲裁形同虚设。机制分两层：配置层
+ * topic_contract gate 禁止同一 pipeline 两个进程发布 control/cmd；
+ * 运行层 manual 订阅 safety 独有的 control/cmd/text 镜像，一旦
+ * 观测到 safety 在写 control/cmd 即锁存冲突、永久停发并报
+ * health 失败（fail-closed 让出出口，而不是与仲裁抢写）。
+ * 锁存单调：safety 停发后也不自动恢复 manual 写权，须重启
+ * pipeline 重新判定谁是写者，避免两写者振荡交接。 */
+static inline int safety_cmd_writer_conflict_next(int latched,
+                                                  int foreign_writer_seen) {
+    return (latched || foreign_writer_seen) ? 1 : 0;
+}
+
 /* 机动证据原子对打包：bool 与时间戳两个 atomic 非原子对，读者可读到
  * 旧 true + 新时间戳把豁免新鲜化。打包进单个 atomic<uint64_t>：
  * (wall_us<<1)|maneuver，wall_us 为 monotonic 微秒（远小于 2^63）。 */
@@ -260,19 +312,11 @@ static inline int safety_automation_stop_next(int current,
  *  safety/mrm_request，R3 口径下心跳被永久喂活、陈旧升级永不触发，
  *  正是本门要封的同族。state 只作锁存转移的辅助校验（OFF/ACTIVE
  *  判定），不单独背书心跳。 */
-static inline int safety_mrm_state_is_known(const char* state) {
-    if (!state) return 0;
-    return strcmp(state, "OFF") == 0 || strcmp(state, "ACTIVE") == 0 ||
-           strcmp(state, "TOR_REQUESTED") == 0 ||
-           strcmp(state, "DRIVER_TAKEOVER") == 0 ||
-           strcmp(state, "MRM") == 0;
-}
+/* 签名只留真正参与判定的两项（⑭ R5 删死参数）：旧签名带
+ * has_takeover_bool/state_known 进函数即丢弃，签名暗示二者参与
+ * 判定、调用方还每帧白算，与 R4「不单独背书」口径差一格。 */
 static inline int safety_mrm_message_is_tor_shaped(int has_active_bool,
-                                                   int has_stop_bool,
-                                                   int has_takeover_bool,
-                                                   int state_known) {
-    (void)has_takeover_bool;
-    (void)state_known;
+                                                   int has_stop_bool) {
     return has_active_bool || has_stop_bool;
 }
 

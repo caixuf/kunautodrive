@@ -309,8 +309,7 @@ void on_mrm_request(const Message* msg, void*) {
      * 不动锁存。旧实现任何可解析 JSON 都刷 mrm_wall_us，tor 死后空
      * 消息 >1Hz 即可喂活陈旧升级永不触发。 */
     if (!safety_mrm_message_is_tor_shaped(
-            cJSON_IsBool(a), cJSON_IsBool(stop), cJSON_IsBool(tk),
-            cJSON_IsString(st) && safety_mrm_state_is_known(st->valuestring))) {
+            cJSON_IsBool(a), cJSON_IsBool(stop))) {
         cJSON_Delete(root);
         return;
     }
@@ -1317,7 +1316,11 @@ private:
 EXPORT_COROUTINE_TASK(SafetyControlTask, safety_control)
 
 const char* s_inputs[] = {"control/raw_cmd", "inference/raw_cmd", TOPIC_FUSION_LOCALIZATION, TOPIC_PERCEPTION_OBSTACLES, TOPIC_SAFETY_MRM, TOPIC_PLANNING_TRAJECTORY, nullptr};
-const char* s_outputs[] = {"control/cmd", "safety/evidence", nullptr};
+/* control/cmd/text 是 safety 独有的文本镜像（⑭ R5 声明入册）：
+ * manual_drive 订阅它做 control/cmd 单写者运行时冲突检测——
+ * 观测到 safety 在写出口即锁存停发让出。旧实现发了不声明，
+ * topic 契约门禁看不见这条实际发布面。 */
+const char* s_outputs[] = {"control/cmd", "control/cmd/text", "safety/evidence", nullptr};
 extern NodePlugin s_plugin;
 
 int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discovery,

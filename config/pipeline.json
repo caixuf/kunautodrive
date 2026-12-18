@@ -374,6 +374,9 @@
           }
         },
         {
+          "topic": "control/cmd/text"
+        },
+        {
           "topic": "safety/evidence"
         }
       ],

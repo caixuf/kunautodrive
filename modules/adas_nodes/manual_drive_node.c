@@ -18,8 +18,15 @@
  *   - 每帧打印 [manual] 状态行
  *
  * 话题契约：
- *   无输入 topic
+ *   输入: control/cmd/text（safety 独有文本镜像，单写者冲突检测，⑭ R5）
  *   输出: control/cmd (ControlCmd 二进制)
+ *
+ * 单写者（⑭ R5）：manual 是 control/cmd 第二写者，与 safety_control
+ * 同管线共存时两路指令在执行器侧交替覆盖、出口仲裁形同虚设。配置层
+ * topic_contract gate 禁止同一 pipeline 两个进程发布 control/cmd；
+ * 运行层本节点订阅 safety 独有的 control/cmd/text，一旦观测到 safety
+ * 在写出口即锁存冲突、永久停发并 health 失败（让出出口，不抢写；
+ * safety 停发也不自动恢复，须重启 pipeline 重新判定写者）。
  *
  * 典型 pipeline_manual.json 配置:
  *   {
@@ -38,6 +45,7 @@
 #include "transport.h"
 #include "discovery.h"
 #include "logger.h"
+#include "safety_arbiter.h"  /* 单写者冲突锁存纯逻辑（与单测共用） */
 
 #include <termios.h>
 #include <unistd.h>
@@ -79,7 +87,24 @@ static struct {
 
     /* 当前 tick 按键状态（按住=1，松开=0） */
     int key_w, key_s, key_a, key_d;
+
+    /* control/cmd 单写者冲突锁存（⑭ R5）：观测到 safety 的
+     * control/cmd/text 即置 1 且单调不回退，manual_tick 停发。 */
+    volatile int writer_conflict;
 } g;
+
+/* safety 在写 control/cmd 的证据：其独有文本镜像 control/cmd/text
+ * 到达（manual 自己从不发该 topic）。锁存后停发让出出口。 */
+static void on_foreign_cmd_text(const Message* msg, void* user_data) {
+    (void)msg; (void)user_data;
+    if (!g.writer_conflict) {
+        g.writer_conflict = safety_cmd_writer_conflict_next(g.writer_conflict, 1);
+        LOG_ERROR("manual_drive",
+                  "control/cmd writer conflict: safety_control is publishing "
+                  "(control/cmd/text seen); manual_drive stops publishing "
+                  "control/cmd permanently (restart pipeline to re-arbitrate)");
+    }
+}
 
 /* 终端原状态保存（shutdown 时恢复） */
 static struct termios g_orig_termios;
@@ -189,6 +214,13 @@ static int manual_tick(void) {
     if (g.steering < -MANUAL_STEER_MAX) g.steering = -MANUAL_STEER_MAX;
     if (g.steering >  MANUAL_STEER_MAX) g.steering =  MANUAL_STEER_MAX;
 
+    /* 单写者冲突锁存（⑭ R5）：safety 在写出口时 manual 停发，
+     * 不与仲裁抢写；状态行保留让操作者看见为何无响应。 */
+    if (g.writer_conflict) {
+        fprintf(stderr, "[manual] writer conflict latched: not publishing\n");
+        return 0;
+    }
+
     /* 序列化 + 发布 ControlCmd */
     ControlCmd bin;
     memset(&bin, 0, sizeof(bin));
@@ -228,7 +260,7 @@ static const TaskInterface manual_vtable = {
 
 /* ── NodePlugin 生命周期 ──────────────────────────────────── */
 
-static const char* s_inputs[]  = { NULL };
+static const char* s_inputs[]  = { "control/cmd/text", NULL };
 static const char* s_outputs[] = { "control/cmd", NULL };
 static NodePlugin  s_plugin;
 
@@ -247,6 +279,12 @@ static int manual_init(MessageBus* bus, Transport* transport,
         LOG_WARN("manual_drive", "failed to set raw terminal; "
                  "keyboard input may not work in this environment");
     }
+
+    /* 单写者冲突检测（⑭ R5）：订阅 safety 独有文本镜像。manual
+     * 管线里无发布者时订阅悬空是预期形态（config allow_hung_subs
+     * 登记），safety 被误加进同一管线时第一帧镜像即锁存停发。 */
+    transport_subscribe(transport, "control/cmd/text",
+                        on_foreign_cmd_text, NULL);
 
     /* 注册为 control/cmd 发布者 */
     transport_advertise(transport, "control/cmd", CONTROLCMD_TYPE_ID);
@@ -300,7 +338,9 @@ static void manual_cleanup(void) {
 }
 
 static int manual_health(void) {
-    return 0;
+    /* 冲突锁存即不健康：出口已被 safety 接管，manual 名存实亡，
+     * 不得继续报健康掩盖双写者配置错误。 */
+    return g.writer_conflict ? -1 : 0;
 }
 
 static NodePlugin s_plugin = {

@@ -762,26 +762,20 @@ static void test_automation_stop_latch_r2(void) {
 static void test_safety_r3_tor_shape_grace_conf(void) {
     TEST("safety R3: tor 形态门 + OFF 锁存单调 + 启动宽限 + conf_min 负值 + 日志限频");
     /* tor 形态：空/垃圾/类型错误不算心跳，合法字段才算 */
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,0,0), 0,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
               "empty/garbage mrm must not refresh tor heartbeat");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,0,0,0), 1,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,0), 1,
               "legacy active-only tor is shaped");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1,0,0), 1,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1), 1,
               "automation_stop bool is shaped");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,0,1), 0,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
               "R4: state-only (publish_tor shape) must not feed heartbeat");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,1,0), 0,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
               "R4: takeover-only must not feed heartbeat");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,1,1), 0,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
               "R4: takeover+state without stop/active bool not shaped");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,1,1,1), 1,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,1), 1,
               "real publish_mrm four-field shape accepted");
-    ASSERT_EQ(safety_mrm_state_is_known("ACTIVE"), 1, "ACTIVE known");
-    ASSERT_EQ(safety_mrm_state_is_known("OFF"), 1, "OFF known");
-    ASSERT_EQ(safety_mrm_state_is_known("DRIVER_TAKEOVER"), 1, "TAKEOVER known");
-    ASSERT_EQ(safety_mrm_state_is_known("garbage"), 0, "unknown state not tor");
-    ASSERT_EQ(safety_mrm_state_is_known(NULL), 0, "NULL state not tor");
-    ASSERT_EQ(safety_mrm_state_is_known("active"), 0, "case-sensitive state");
 
     /* OFF 锁存单调：矛盾 takeover 不得把 3 降回 1 释放全刹 */
     ASSERT_EQ(safety_automation_stop_next(3, 1,1, 1,0,0, 1,0), 3,
@@ -848,15 +842,15 @@ static void test_safety_r3_tor_shape_grace_conf(void) {
 static void test_safety_r4_shape_grace_brake_range(void) {
     TEST("safety R4: 形态门 bool + 宽限周期制动 + fusion 量程");
     /* 形态门：真实 publish_mrm/旧版合格，publish_tor 误路由形态拒绝 */
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,1,1,1), 1,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,1), 1,
               "publish_mrm four fields shaped");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,0,0,0), 1,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,0), 1,
               "legacy active-only shaped");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1,0,0), 1,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1), 1,
               "automation_stop-only shaped");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,0,1), 0,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
               "state-only (publish_tor) must not refresh heartbeat");
-    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,1,1), 0,
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
               "takeover+state without bool stop/active rejected");
 
     /* 宽限周期制动：陈旧阈值后首发、100ms 节拍、首帧/到期/运动中停 */
@@ -902,6 +896,73 @@ static void test_safety_r4_shape_grace_brake_range(void) {
               "NaN x rejected");
     ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, INFINITY, 0.0, 0, 0.0), 0,
               "Inf v rejected");
+    PASS();
+}
+
+/* ⑭ R5 负例：两席 R4 一般级（vehicle/state 同族入口、字段新鲜度、
+ * 死参数）+ manual 第二写者共存第一刀。 */
+static void test_safety_r5_vstate_fields_writer(void) {
+    TEST("safety R5: vehicle/state 同口径 + 字段新鲜度 + 单写者锁存");
+    /* vehicle/state 入口复用 fusion 量程单源：空帧在节点层因必填
+     * 字段缺失被拒（x/y/spd/hdg 必填），此处锁量程/可选字段口径。 */
+    ASSERT_EQ(safety_fusion_state_in_range(10.0, 20.0, 8.0, 0.5, 1, 0.0), 1,
+              "legal vehicle/state truth frame in range");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 1e308, 0.0, 0, 0.0), 0,
+              "vehicle/state spd=1e308 rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(1e308, 0.0, 0.0, 0.0, 0, 0.0), 0,
+              "vehicle/state x=1e308 rejected");
+    ASSERT_EQ(safety_optional_field_in_range(0, 1e308, -1.0, 1.0), 1,
+              "absent optional field is legal");
+    ASSERT_EQ(safety_optional_field_in_range(1, 0.05, -SAFETY_ROAD_GRADE_ABS_MAX,
+                                             SAFETY_ROAD_GRADE_ABS_MAX), 1,
+              "legal road_grade in range");
+    ASSERT_EQ(safety_optional_field_in_range(1, 1e308, -1.0, 1.0), 0,
+              "road_grade=1e308 rejected when present");
+    ASSERT_EQ(safety_optional_field_in_range(1, NAN, -10.0, 10.0), 0,
+              "yaw_rate NaN rejected when present");
+    ASSERT_EQ(safety_optional_field_in_range(1, 11.0, -SAFETY_YAW_RATE_ABS_MAX,
+                                             SAFETY_YAW_RATE_ABS_MAX), 0,
+              "yaw_rate above physical range rejected");
+    ASSERT_EQ(safety_wheelbase_in_range(0.25), 1, "RC wheelbase in range");
+    ASSERT_EQ(safety_wheelbase_in_range(2.7), 1, "real car wheelbase in range");
+    ASSERT_EQ(safety_wheelbase_in_range(1e308), 0, "wheelbase=1e308 rejected");
+    ASSERT_EQ(safety_wheelbase_in_range(0.0), 0, "wheelbase=0 rejected");
+    ASSERT_EQ(safety_wheelbase_in_range(-2.7), 0, "negative wheelbase rejected");
+    ASSERT_EQ(safety_wheelbase_in_range(INFINITY), 0, "Inf wheelbase rejected");
+
+    /* 字段新鲜度：通道活着但速度字段冻结（尖峰持续丢弃）→ 不新鲜 */
+    const unsigned long long now = 100000000ULL;
+    ASSERT_EQ(safety_ego_fields_fresh(now, now - 100000ULL, now - 100000ULL), 1,
+              "both ego fields fresh");
+    ASSERT_EQ(safety_ego_fields_fresh(now, now - 100000ULL,
+                                      now - SAFETY_EGO_FIELD_FRESH_US - 1ULL), 0,
+              "frozen speed field (spike dropped) is stale despite live channel");
+    ASSERT_EQ(safety_ego_fields_fresh(now, now - SAFETY_EGO_FIELD_FRESH_US - 1ULL,
+                                      now - 100000ULL), 0,
+              "stale pose field rejected");
+    ASSERT_EQ(safety_ego_fields_fresh(now, 0, now - 100000ULL), 0,
+              "never-adopted pose is not fresh");
+    ASSERT_EQ(safety_ego_fields_fresh(now, now - 100000ULL, 0), 0,
+              "never-adopted speed is not fresh");
+    ASSERT_EQ(safety_arrival_is_fresh(now, now - 1000000ULL,
+                                      SAFETY_GRADE_FRESH_US), 1,
+              "grade within 2s fresh");
+    ASSERT_EQ(safety_arrival_is_fresh(now, now - 3000000ULL,
+                                      SAFETY_GRADE_FRESH_US), 0,
+              "grade older than 2s stale -> zeroed");
+    ASSERT_EQ(safety_arrival_is_fresh(now, now - 600000ULL,
+                                      SAFETY_YAW_RATE_FRESH_US), 0,
+              "yaw_rate older than 500ms stale -> zeroed");
+
+    /* 单写者冲突锁存：见 safety 镜像即锁存，单调不回退 */
+    ASSERT_EQ(safety_cmd_writer_conflict_next(0, 0), 0,
+              "no foreign writer, manual may publish");
+    ASSERT_EQ(safety_cmd_writer_conflict_next(0, 1), 1,
+              "safety cmd/text seen -> conflict latched");
+    ASSERT_EQ(safety_cmd_writer_conflict_next(1, 0), 1,
+              "conflict latch monotonic after safety stops");
+    ASSERT_EQ(safety_cmd_writer_conflict_next(1, 1), 1,
+              "conflict stays latched");
     PASS();
 }
 
@@ -3039,6 +3100,7 @@ int main(void) {
     test_automation_stop_latch_r2();
     test_safety_r3_tor_shape_grace_conf();
     test_safety_r4_shape_grace_brake_range();
+    test_safety_r5_vstate_fields_writer();
     test_pwm_nonfinite_fail_closed();
 
     printf("\n═══ Trajectory Swept Collision Check (W3) ═══\n");

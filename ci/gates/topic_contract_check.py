@@ -237,6 +237,41 @@ def check_config(path: Path, macros: dict[str, str],
     return errors
 
 
+# 单写者 topic（⑭ R5）：control/cmd 是执行器出口，同一 pipeline 内
+# 两个进程发布 = 两路指令交替覆盖、safety 出口仲裁形同虚设
+# （manual_drive 第二写者与 safety_control 共存形态）。发布面按
+# JSON publish ∪ 代码 s_outputs 并集计（JSON 漏写不掩盖代码实发），
+# 同一进程重复声明不算两个写者。运行层 manual 另有
+# control/cmd/text 观测锁存停发，覆盖绕过配置门的动态共存。
+EXCLUSIVE_WRITER_TOPICS = {"control/cmd"}
+
+
+def check_exclusive_writers(path: Path, macros: dict[str, str]) -> list[str]:
+    cfg = json.loads(path.read_text())
+    writers: dict[str, set[str]] = {}
+    for proc in cfg.get("processes") or []:
+        name = proc.get("name")
+        if not name:
+            continue
+        code_out: set[str] = set()
+        rel = NAME_TO_SRC.get(name)
+        if rel:
+            src = ROOT / rel
+            if src.exists():
+                try:
+                    code_out = set(parse_code_topics(src, macros)["outputs"])
+                except ValueError:
+                    code_out = set()
+        _, json_out = json_topics(proc)
+        for t in (json_out | code_out) & EXCLUSIVE_WRITER_TOPICS:
+            writers.setdefault(t, set()).add(name)
+    return [
+        f"{path.name}: topic '{t}' has multiple writers {sorted(ws)} "
+        f"— control/cmd 出口必须单写者（safety 仲裁或 manual 二选一）"
+        for t, ws in sorted(writers.items()) if len(ws) > 1
+    ]
+
+
 def check_publisher_existence(path: Path, macros: dict[str, str]) -> list[str]:
     """For each subscribed topic, verify some process publishes it.
 
@@ -317,6 +352,7 @@ def main() -> int:
             continue
         errors.extend(check_config(resolved, macros, idl_types))
         errors.extend(check_publisher_existence(resolved, macros))
+        errors.extend(check_exclusive_writers(resolved, macros))
 
     if errors:
         for e in errors:

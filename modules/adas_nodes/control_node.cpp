@@ -148,7 +148,13 @@ struct ControlContext {
 
     volatile int has_fusion{0};
     volatile int has_planning{0};
-    uint64_t last_fusion_us{0};    /* monotonic timestamp of last fusion message */
+    uint64_t last_fusion_us{0};    /* fusion 通道存活戳（合法帧到达时刻）；
+                                    * 只证明通道活着，不证明 ego 字段新鲜——
+                                    * 字段新鲜度看下面四个采纳戳（⑭ R5） */
+    uint64_t last_pose_us{0};      /* ego_x/y/heading 采纳时刻 */
+    uint64_t last_speed_us{0};     /* current_speed 采纳时刻 */
+    uint64_t last_grade_us{0};     /* road_grade 采纳时刻（可选字段） */
+    uint64_t last_yaw_rate_us{0};  /* ego_yaw_rate 采纳时刻（可选字段） */
     uint64_t last_vstate_us{0};    /* monotonic timestamp of last vehicle/state message */
     uint64_t last_planning_us{0};  /* monotonic timestamp of last planning message */
 
@@ -284,13 +290,26 @@ static void on_fusion(const Message* msg, void* user_data) {
         cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "v");
         cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "heading");
         cJSON* jz = cJSON_GetObjectItemCaseSensitive(root, "z");
+        cJSON* jgrade = cJSON_GetObjectItemCaseSensitive(root, "grade");
+        cJSON* jyaw = cJSON_GetObjectItemCaseSensitive(root, "yaw_rate");
+        /* 可选字段在场即同查（⑭ R5）：grade/yaw_rate 类型错或越界
+         * 整帧拒绝——旧实现静默保留旧值且照常刷通道新鲜度，字段
+         * 陈旧但读数"新鲜"。不在场合法（字段戳不刷新，陈旧归零）。 */
         bool ok = cJSON_IsNumber(jx) && cJSON_IsNumber(jy) &&
                   cJSON_IsNumber(jv) && cJSON_IsNumber(jh) &&
                   (!jz || cJSON_IsNumber(jz)) &&
+                  (!jgrade || cJSON_IsNumber(jgrade)) &&
+                  (!jyaw || cJSON_IsNumber(jyaw)) &&
                   safety_fusion_state_in_range(
                       jx->valuedouble, jy->valuedouble, jv->valuedouble,
                       jh->valuedouble, jz != nullptr,
-                      jz ? jz->valuedouble : 0.0);
+                      jz ? jz->valuedouble : 0.0) &&
+                  safety_optional_field_in_range(
+                      jgrade != nullptr, jgrade ? jgrade->valuedouble : 0.0,
+                      -SAFETY_ROAD_GRADE_ABS_MAX, SAFETY_ROAD_GRADE_ABS_MAX) &&
+                  safety_optional_field_in_range(
+                      jyaw != nullptr, jyaw ? jyaw->valuedouble : 0.0,
+                      -SAFETY_YAW_RATE_ABS_MAX, SAFETY_YAW_RATE_ABS_MAX);
         if (!ok) { cJSON_Delete(root); return; }
         /* vehicle/state 近期到达时不覆盖（同 behavior/planning 的修复） */
         uint64_t now = clock_now_us();
@@ -299,21 +318,26 @@ static void on_fusion(const Message* msg, void* user_data) {
             /* 速度尖峰过滤保留：EKF 偶尔输出 >50 m/s 尖峰，直接使用
              * 会触发 ROAD_GUARD 刹车；量程门内但超此窗只丢速度一帧，
              * 位姿照常更新（control 20Hz，丢失一帧速度无影响）。 */
-            if (jv->valuedouble >= -10.0 && jv->valuedouble <= 50.0)
+            /* 速度尖峰丢弃时不刷新速度字段戳：持续尖峰（EKF 恒
+             * 输出 80m/s）下 current_speed 冻结，字段戳陈旧后 tick
+             * 清 has_fusion fail-closed，不再无限期用冻结速度。 */
+            if (jv->valuedouble >= -10.0 && jv->valuedouble <= 50.0) {
                 g.current_speed = jv->valuedouble;
+                g.last_speed_us = now;
+            }
             g.ego_x = jx->valuedouble;
             g.ego_y = jy->valuedouble;
             if (jz) g.ego_z = jz->valuedouble;
-            cJSON* j;
-            j = cJSON_GetObjectItemCaseSensitive(root, "grade");
-            if (cJSON_IsNumber(j) && isfinite(j->valuedouble) &&
-                j->valuedouble >= -1.0 && j->valuedouble <= 1.0)
-                g.road_grade = j->valuedouble;
+            if (jgrade) {
+                g.road_grade = jgrade->valuedouble;
+                g.last_grade_us = now;
+            }
             g.ego_heading = jh->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(root, "yaw_rate");
-            if (cJSON_IsNumber(j) && isfinite(j->valuedouble) &&
-                j->valuedouble >= -10.0 && j->valuedouble <= 10.0)
-                g.ego_yaw_rate = j->valuedouble;
+            g.last_pose_us = now;
+            if (jyaw) {
+                g.ego_yaw_rate = jyaw->valuedouble;
+                g.last_yaw_rate_us = now;
+            }
         }
         cJSON_Delete(root);
         g.has_fusion = 1;
@@ -321,35 +345,59 @@ static void on_fusion(const Message* msg, void* user_data) {
     }
 }
 
-/* ── vehicle/state 订阅 — 用 flowsim 真值覆盖 ego 位置 ── */
+/* ── vehicle/state 订阅 — 用 flowsim 真值覆盖 ego 位置 ──
+ * 内容有效性门与 on_fusion 同口径单源（⑭ R5 收同族入口）：旧实现
+ * 任意可解析 JSON（含 {}）即置 has_fusion 并刷 last_vstate——空
+ * 消息 >5Hz 可长期压住真 fusion 位姿更新（vstate_recent 抑制），
+ * spd/x=1e308 只查 IsNumber 照常入 ego 状态，wheelbase 只查 >0。
+ * 现 x/y/spd/hdg 必填（flowsim 广播恒带全四字段，已亲核）、有限
+ * 且量程内，z/road_grade/wheelbase 在场同查，任一不合格整帧
+ * 拒绝且不刷任何新鲜度戳。 */
 static void on_vehicle_state(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;  /* data 是定长数组，永不为 NULL；空载由 data_size 判定 */
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
-    cJSON* j;
-    j = cJSON_GetObjectItemCaseSensitive(root, "x");
-    if (cJSON_IsNumber(j)) g.ego_x = j->valuedouble;
-    j = cJSON_GetObjectItemCaseSensitive(root, "y");
-    if (cJSON_IsNumber(j)) g.ego_y = j->valuedouble;
-    j = cJSON_GetObjectItemCaseSensitive(root, "z");
-    if (cJSON_IsNumber(j)) g.ego_z = j->valuedouble;
-    j = cJSON_GetObjectItemCaseSensitive(root, "spd");
-    if (cJSON_IsNumber(j)) g.current_speed = j->valuedouble;
-    j = cJSON_GetObjectItemCaseSensitive(root, "hdg");
-    if (cJSON_IsNumber(j)) g.ego_heading = j->valuedouble;
-    j = cJSON_GetObjectItemCaseSensitive(root, "road_grade");
-    if (cJSON_IsNumber(j)) g.road_grade = j->valuedouble;
+    cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+    cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+    cJSON* jz = cJSON_GetObjectItemCaseSensitive(root, "z");
+    cJSON* jspd = cJSON_GetObjectItemCaseSensitive(root, "spd");
+    cJSON* jhdg = cJSON_GetObjectItemCaseSensitive(root, "hdg");
+    cJSON* jgrade = cJSON_GetObjectItemCaseSensitive(root, "road_grade");
+    cJSON* jwb = cJSON_GetObjectItemCaseSensitive(root, "wheelbase");
+    bool ok = cJSON_IsNumber(jx) && cJSON_IsNumber(jy) &&
+              cJSON_IsNumber(jspd) && cJSON_IsNumber(jhdg) &&
+              (!jz || cJSON_IsNumber(jz)) &&
+              (!jgrade || cJSON_IsNumber(jgrade)) &&
+              (!jwb || cJSON_IsNumber(jwb)) &&
+              safety_fusion_state_in_range(
+                  jx->valuedouble, jy->valuedouble, jspd->valuedouble,
+                  jhdg->valuedouble, jz != nullptr,
+                  jz ? jz->valuedouble : 0.0) &&
+              safety_optional_field_in_range(
+                  jgrade != nullptr, jgrade ? jgrade->valuedouble : 0.0,
+                  -SAFETY_ROAD_GRADE_ABS_MAX, SAFETY_ROAD_GRADE_ABS_MAX) &&
+              (!jwb || safety_wheelbase_in_range(jwb->valuedouble));
+    if (!ok) { cJSON_Delete(root); return; }
+    const uint64_t now = clock_now_us();
+    g.ego_x = jx->valuedouble;
+    g.ego_y = jy->valuedouble;
+    if (jz) g.ego_z = jz->valuedouble;
+    g.current_speed = jspd->valuedouble;
+    g.ego_heading = jhdg->valuedouble;
+    g.last_pose_us = now;
+    g.last_speed_us = now;
+    if (jgrade) {
+        g.road_grade = jgrade->valuedouble;
+        g.last_grade_us = now;
+    }
     /* 车参同步：场景 ego 块（单一事实源）→ flowsim 广播 → 此处覆盖。
      * 广播优先于 pipeline params（params.wheelbase 仅在没有广播时生效，
      * 兼容旧 pipeline_car.json RC 小车配置；新配置应写场景 ego 块）。 */
-    j = cJSON_GetObjectItemCaseSensitive(root, "wheelbase");
-    if (cJSON_IsNumber(j) && j->valuedouble > 0.0) {
-        g.wheelbase = j->valuedouble;
-    }
-    g.last_vstate_us = clock_now_us();
+    if (jwb) g.wheelbase = jwb->valuedouble;
+    g.last_vstate_us = now;
     g.has_fusion = 1;
-    g.last_fusion_us = clock_now_us();
+    g.last_fusion_us = now;
     cJSON_Delete(root);
 }
 
@@ -492,6 +540,7 @@ static void on_trajectory(const Message* msg, void* user_data) {
         g.target_path_kappa = (double)traj.points[d_idx].kappa;
         if (g.last_vstate_us == 0 || (clock_now_us() - g.last_vstate_us) > 500000ULL) {
             g.road_grade = (double)traj.points[d_idx].grade;
+            g.last_grade_us = clock_now_us();
         }
     }
     g.target_road_center_y = g.target_path_y - g.lane_d * cos(g.target_path_heading);
@@ -668,6 +717,20 @@ protected:
             /* Reset stale data flags: if no message received for >1000ms, clear flag */
             uint64_t now_us = clock_now_us();
             if (g.has_fusion   && now_us - g.last_fusion_us   > 1000000ULL) g.has_fusion   = 0;
+            /* 字段级新鲜度（⑭ R5）：通道活着 ≠ ego 字段新鲜。位姿/
+             * 速度任一字段戳陈旧（速度尖峰持续丢弃、抑制期无真值
+             * 续命）即清 has_fusion 走 DATA_TIMEOUT 安全减速，不用
+             * 冻结字段继续闭环。可选辅助量陈旧归零（中性值），
+             * 不拿旧 grade/yaw_rate 做前馈/阻尼。 */
+            if (g.has_fusion &&
+                !safety_ego_fields_fresh(now_us, g.last_pose_us, g.last_speed_us))
+                g.has_fusion = 0;
+            if (!safety_arrival_is_fresh(now_us, g.last_grade_us,
+                                         SAFETY_GRADE_FRESH_US))
+                g.road_grade = 0.0;
+            if (!safety_arrival_is_fresh(now_us, g.last_yaw_rate_us,
+                                         SAFETY_YAW_RATE_FRESH_US))
+                g.ego_yaw_rate = 0.0;
             if (g.has_planning && now_us - g.last_planning_us > 1000000ULL) g.has_planning = 0;
 
             /* 数据陈旧时不跳过输出——发布安全减速指令，保持下游流水线畅通 */
@@ -1573,8 +1636,7 @@ static void on_mrm_request(const Message* msg, void* user_data) {
      * 错误不是 tor 流量，state/takeover 单独在场也不算，整帧忽略，
      * 不动 mrm_active/锁存。 */
     if (!safety_mrm_message_is_tor_shaped(
-            cJSON_IsBool(a), cJSON_IsBool(stop), cJSON_IsBool(tk),
-            cJSON_IsString(st) && safety_mrm_state_is_known(st->valuestring))) {
+            cJSON_IsBool(a), cJSON_IsBool(stop))) {
         cJSON_Delete(root);
         return;
     }
@@ -1629,6 +1691,11 @@ static int control_init(MessageBus* bus, Transport* transport,
     g.has_fusion = 0;
     g.has_planning = 0;
     g.last_fusion_us = 0;
+    g.last_pose_us = 0;
+    g.last_speed_us = 0;
+    g.last_grade_us = 0;
+    g.last_yaw_rate_us = 0;
+    g.last_vstate_us = 0;
     g.last_planning_us = 0;
 
     g.stuck_timer = 0.0;
