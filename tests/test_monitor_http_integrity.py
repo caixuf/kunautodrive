@@ -2723,18 +2723,23 @@ def main() -> int:
             }
 
             def _call_leaf_name(leaf, alias_returning):
-                # 值叶子调用名单源（R21+R22）：普通调用、
-                # declarator 归一剥掉单标识符实参括号
-                # 的形态（ident(ms)->ident ms、
+                # 值叶子调用名单源（R21+R22+R23）：普通
+                # 调用、declarator 归一剥掉单标识符实参
+                # 括号的形态（ident(ms)->ident ms、
                 # malloc(n)->malloc n、getenv(n) 同）、
                 # 括号包裹被调用名（(ident)(ms) 归一
-                # 后 (ident) ms、((ident))(ms) 原文）
-                # 同口径识别——归一改变 token 形态后
-                # 按字面调用文法对账，known helper/
-                # getter/自有调用整段不进判定。取址/
-                # cast/下标/指针算术包裹的调用叶子
+                # 后 (ident) ms、((ident))(ms) 原文）、
+                # 括号内取址/解引用被调用名
+                # （(&ident)(ms)/((&ident))(ms)/
+                # (*ident)(ms)，归一形态同）同口径
+                # 识别——归一改变 token 形态后按字面
+                # 调用文法对账，known helper/getter/
+                # 自有调用整段不进判定。取址/cast/下标/
+                # 指针算术包裹的调用叶子
                 # （&((char*)ident(ms))[0]）剥包裹层
-                # 后认内层调用名，与裸调用同口径。
+                # 后认内层调用名，与裸调用同口径；
+                # (&malloc)(1)/(*malloc)(1) 按名认
+                # 自有，不靠未知调用兜底误报。
                 _lf = leaf.strip()
                 while _lf:
                     if _lf[:1] in ("&", "*") and \
@@ -2771,13 +2776,13 @@ def main() -> int:
                         continue
                     break
                 _cm = _re.match(
-                    r"(?:\(\s*)*([A-Za-z_]\w*)"
+                    r"(?:\(\s*[&*]*\s*)*([A-Za-z_]\w*)"
                     r"(?:\s*\))*\s*\(",
                     _lf)
                 if _cm:
                     return _cm.group(1)
                 _nm = _re.fullmatch(
-                    r"(?:\(\s*)*([A-Za-z_]\w*)"
+                    r"(?:\(\s*[&*]*\s*)*([A-Za-z_]\w*)"
                     r"(?:\s*\))*\s+([A-Za-z_]\w*)",
                     _lf)
                 if _nm and (_nm.group(1) in
@@ -3678,8 +3683,23 @@ def main() -> int:
                 # 间接调用全形态（R10+R11）：被调用表达式非
                 # 普通标识符（下标/成员/解引用/括号成员链）
                 # 即副作用，(ms->handler)() 不逃逸。
+                # 解引用已知名字（R23）：(*malloc)(1)/
+                # (*getenv)("X") 被调用名可静态判定，
+                # 与 _call_leaf_name 按名判定同口径，
+                # 不靠未知兜底误报自有调用；未知解引用
+                # 名/非裸名解引用仍默认副作用。
+                for _dm in _re.finditer(
+                        r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)\s*\(",
+                        seg):
+                    if _dm.group(1) not in _OWNED_CALLS \
+                            and _dm.group(1) not in \
+                            _SAFE_EXTERNAL and \
+                            _dm.group(1) not in \
+                            _ALIAS_RETURNING_EXTERNAL:
+                        return True
                 return bool(_re.search(
-                    r"\(\s*\*[^)]*\)\s*\("
+                    r"\(\s*\*(?!\s*[A-Za-z_]\w*\s*\)\s*\()"
+                    r"[^)]*\)\s*\("
                     r"|\b[A-Za-z_]\w*(?:\s*(?:->|\.)\s*"
                     r"[A-Za-z_]\w*|\s*\[[^\]]*\])+\s*\("
                     r"|(?:->|\.)\s*[A-Za-z_]\w*"
@@ -3883,9 +3903,16 @@ def main() -> int:
                             _bd.index("(") + 1:
                             _match_delim(_bd, _bd.index("("),
                                          "(", ")")]),
+                        # return 提取入口认无空格拼写
+                        # （R23）：return(x)/return+x/
+                        # return&ms->topo/return({..})
+                        # 与带空格同口径，提取正则的
+                        # 空白门控曾让整段不进
+                        # return-alias 判定；void
+                        # return; 空表达式下方过滤。
                         [_balanced_expr(_bd, m.end())
                          for m in _re.finditer(
-                             r"\breturn\s+", _bd)
+                             r"\breturn(?![\w])\s*", _bd)
                          if _balanced_expr(_bd, m.end())],
                         None)
                 def _local_alias_scan(_fn):
@@ -6352,6 +6379,56 @@ def main() -> int:
                  _get_branch, _stream_anchor, False),
                 ("paren2-malloc-local-readonly",
                  "static void run_tool(void) { void* q=((malloc))(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("addr-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(&ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("addr-callee-container",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; ps[0]=(&ident)(ms); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("addr-callee-tern",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=1?malloc(1):(&ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("addr-getenv-owned",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(&getenv)(\"X\"); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("addr-callee-return",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void* pick(void* x){ return (&ident)(x); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("addr2-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=((&ident))(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-nospace",
+                 "static void* pick(void* x){ return(x); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-nospace-gnu",
+                 "static void* pick(void* x){ return(x?:malloc(1)); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-nospace-stmt",
+                 "static void* pick(void* x){ return({malloc(1);x;}); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-addr-member",
+                 "static void* pick(MonitorServer* ms){ return&ms->topo; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("addr-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(&malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("deref-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(*malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("return-nospace-malloc-local-readonly",
+                 "static void* mk(void){ return(malloc(1)); }\n"
+                 "static void run_tool(void) { void* q=mk(); free(q); }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
