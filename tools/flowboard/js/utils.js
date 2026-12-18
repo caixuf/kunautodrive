@@ -5,43 +5,30 @@
 // HTML onclick handlers and the monolithic <script> block continue to work.
 // ═════════════════════════════════════════════════════════════════════
 import * as THREE from 'three';
+import { reportDiagEvent, diagCenter, renderDiag } from './diag.js';
 
-// ── Diagnostic state ─────────────────────────────────────────────
-const _diag = { msgs: [], seen: {} };
+// ── Diagnostic state（F0-C4：统一走 diag.js 诊断中心）────────────
+// 旧实现把 where/msg 未转义拼进 innerHTML（后端错误串可注入），且
+// 无级别/时间/关闭追溯、超 8 条静默丢弃。现全部委托 diagCenter：
+// 合并计数、级别、历史留痕、恢复 resolve，渲染全 textContent。
 
 /**
- * reportDiag — append a diagnostic message to #diag-bar.
- * Deduplicates repeated messages and keeps at most 8 entries.
+ * reportDiag — 上报一条诊断（默认 error，进诊断条 + Toast）。
+ * opts 可覆盖 {level, key, detail, diag, toast, persistent, tone}。
  */
-export function reportDiag(where, err) {
+export function reportDiag(where, err, opts) {
   var msg = (err && err.message) ? err.message : String(err);
-  var key = where + ':' + msg;
-  if (_diag.seen[key]) {
-    _diag.seen[key].n++;
-  } else {
-    _diag.seen[key] = { n: 1, where: where, msg: msg };
-    _diag.msgs.push(key);
-  }
-  if (_diag.msgs.length > 8) _diag.msgs.shift();
-  try {
-    var bar = document.getElementById('diag-bar');
-    if (!bar) return;
-    bar.style.display = '';
-    bar.innerHTML = _diag.msgs.map(function (k) {
-      var e = _diag.seen[k];
-      return '⚠ <b>' + e.where + '</b>: ' + e.msg + (e.n > 1 ? ' ×' + e.n : '');
-    }).join('<br>');
-  } catch (_) { /* silent */ }
+  return reportDiagEvent(Object.assign(
+    { level: 'error', source: String(where || 'app'), message: msg }, opts || {}));
 }
 
 /**
- * clearDiag — clear all diagnostics and hide the bar.
+ * clearDiag — 兼容旧入口：全部已读（关闭活跃条目），历史保留可
+ * 追溯，不再一键抹掉发生过什么。
  */
 export function clearDiag() {
-  _diag.msgs = [];
-  _diag.seen = {};
-  var b = document.getElementById('diag-bar');
-  if (b) { b.style.display = 'none'; b.innerHTML = ''; }
+  diagCenter.dismissAll();
+  renderDiag();
 }
 
 /**

@@ -562,9 +562,7 @@ input:focus,select:focus{border-color:#58a6ff}
 .dropdown-menu button{display:block;width:100%;text-align:left;background:none;border:none;padding:8px 14px;font-size:12px;white-space:nowrap}
 .dropdown-menu button:hover{background:#1c2330}
 
-/* ── Toast ────────────────────────────────── */
-#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1c2128;border:1px solid#30363d;padding:10px 24px;border-radius:10px;font-size:13px;z-index:100;opacity:0;transition:opacity .3s;pointer-events:none}
-#toast.show{opacity:1}
+/* ── Toast ── F0-C4 起见文件末 diag 块（#toast-stack），旧单条规则已删 */
 
 /* ── 矮视口：压缩底部浮层，把纵向空间还给 3D 场景 ────────────────
  * 2026-10-23：1990×688 实测 3D 只剩 ~212px 高，而 #drive-hud(~86px) 与
@@ -633,3 +631,60 @@ body.scene3d-fullpage #scene3d-card{position:fixed;inset:0;z-index:900;border:no
 body.scene3d-fullpage #scene3d-card .card-body{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:center;gap:6px}
+
+/* ══ F0-C4 诊断条 / Toast / 详情注记（diag 前缀集中一处）══════════
+ * 色调与 F0-C3 五态一致：stale 琥珀、disconnected/crit 红、
+ * demo 紫、unknown 灰、live 绿只报真活（恢复通知）。 */
+.diag-bar{margin-top:4px;padding:8px;border-radius:var(--radius-md);background:var(--bg-inset);border:1px solid var(--border-soft);font-size:11px;line-height:1.45}
+.diag-bar.diag-worst-warn{border-color:#5c4510}
+.diag-bar.diag-worst-error,.diag-bar.diag-worst-crit{border-color:#5c1a1a}
+.diag-bar-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px}
+#diag-title{font-weight:700;color:var(--text-bright);font-size:11px;white-space:nowrap}
+.diag-bar-actions{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.diag-bar-actions button{font-size:10px;padding:2px 7px}
+#diag-history{max-height:220px;overflow-y:auto;margin-top:6px;border-top:1px dashed var(--border-soft);padding-top:6px}
+.diag-row{display:flex;gap:7px;align-items:flex-start;padding:6px 7px;border-radius:var(--radius-sm);background:rgba(255,255,255,.025);border-left:3px solid var(--text-faint);margin-bottom:5px}
+.diag-row-main{flex:1;min-width:0}
+.diag-row-head{display:flex;gap:6px;align-items:baseline}
+.diag-row-msg{color:var(--text-bright);word-break:break-word}
+.diag-row-meta{color:var(--text-dim);font-size:10px;word-break:break-word;margin-top:1px}
+.diag-chip{flex:0 0 auto;font-size:9px;font-weight:700;padding:1px 6px;border-radius:999px;border:1px solid var(--border);color:var(--text-dim)}
+.diag-count{flex:0 0 auto;font-size:10px;font-weight:700;color:var(--warn);font-variant-numeric:tabular-nums}
+.diag-close{flex:0 0 auto;background:none;border:none;color:var(--text-dim);font-size:15px;line-height:1;padding:2px 5px;cursor:pointer;border-radius:4px}
+.diag-close:hover{color:var(--text-bright);background:rgba(255,255,255,.08)}
+.diag-close:focus-visible,.diag-bar-actions button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.diag-more,.diag-empty{color:var(--text-dim);font-size:10px;padding:2px 4px}
+.diag-tone-stale,.diag-tone-warn{border-left-color:var(--warn)}
+.diag-tone-stale .diag-chip,.diag-tone-warn .diag-chip{color:#f0c674;border-color:#5c4510;background:#33220d}
+.diag-tone-disconnected,.diag-tone-error{border-left-color:var(--danger)}
+.diag-tone-disconnected .diag-chip,.diag-tone-error .diag-chip{color:#ff7b72;border-color:#5c1a1a;background:#3a1414}
+.diag-tone-crit{border-left-color:var(--danger);background:rgba(122,26,26,.22)}
+.diag-tone-crit .diag-chip{color:#fff;border-color:#a33;background:#7a1a1a}
+.diag-tone-demo{border-left-color:var(--violet)}
+.diag-tone-demo .diag-chip{color:var(--violet);border-color:#6e40c9;background:#2a1a4d}
+.diag-tone-unknown{border-left-color:#6e7681}
+.diag-tone-unknown .diag-chip{color:#9aa4ae;border-color:#3a424c;background:#21262d}
+.diag-tone-live{border-left-color:var(--success)}
+.diag-tone-live .diag-chip{color:#7ee787;border-color:#1d4d2a;background:#0d2818}
+.diag-tone-info{border-left-color:var(--accent)}
+.diag-tone-info .diag-chip{color:#79b8ff;border-color:#1f4d7a;background:#0d2137}
+.diag-toast-stack{position:fixed;right:16px;bottom:16px;z-index:10001;display:flex;flex-direction:column;gap:8px;width:min(360px,calc(100vw - 24px));pointer-events:none}
+body.detail-open .diag-toast-stack{right:376px}
+.diag-toast{pointer-events:auto;display:flex;gap:8px;align-items:flex-start;padding:10px 12px;border-radius:var(--radius-md);background:rgba(13,17,23,.96);border:1px solid var(--border);border-left:3px solid var(--text-faint);box-shadow:var(--shadow-popover);font-size:12px}
+.diag-toast-main{flex:1;min-width:0}
+.diag-toast-head{display:flex;gap:7px;align-items:baseline}
+.diag-toast-msg{color:var(--text-bright);word-break:break-word}
+.diag-toast-overflow{pointer-events:none;align-self:flex-end;font-size:10px;color:var(--text-dim);background:rgba(13,17,23,.9);padding:3px 9px;border-radius:999px;border:1px solid var(--border-soft)}
+.diag-det-note{padding:7px 10px;border-radius:var(--radius-sm);font-size:11px;font-weight:600;border:1px solid var(--border-soft);border-left:3px solid var(--text-faint);margin-bottom:8px;color:var(--text-bright)}
+.diag-det-note.diag-tone-stale{border-left-color:var(--warn);background:#33220d}
+.diag-det-note.diag-tone-disconnected{border-left-color:var(--danger);background:#3a1414}
+.diag-det-note.diag-tone-demo{border-left-color:var(--violet);background:#2a1a4d}
+.diag-det-note.diag-tone-unknown{border-left-color:#6e7681;background:#21262d}
+.diag-det-topic{color:var(--accent);font-size:11px;word-break:break-all}
+.diag-det-section{margin-top:10px;font-weight:600;color:var(--text-dim);font-size:10px;letter-spacing:.3px}
+#detail-panel:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+@media (max-width:900px){
+  .diag-toast-stack{right:12px;left:12px;width:auto;bottom:12px}
+  .diag-toast{padding:8px 10px;font-size:11px}
+  body.detail-open .diag-toast-stack{right:12px;bottom:calc(min(30vh,300px) + 12px)}
+}

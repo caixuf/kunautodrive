@@ -20,6 +20,7 @@ import { createStatsView } from './view/StatsView.js';
 import { createMinimapHUD } from './MinimapHUD.js';
 import { STYLE } from './theme/roadStyle.js';
 import { initWorkerBridge, processTopologyAsync, isWorkerSupported } from './core/WorkerBridge.js';
+import { reportDiagEvent, resolveDiag } from '../diag.js'; // F0-C4 诊断中心
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
 let _scene = null;
@@ -164,6 +165,8 @@ export function init3DScene(canvas) {
     _composer = createComposer(_renderer, _scene, _cameraRig.camera);
   } catch (err) {
     console.warn('[vis] Composer creation failed, fallback to direct render:', err.message);
+    reportDiagEvent({ level: 'warn', source: 'vis', key: 'vis-composer',
+      message: '后期合成不可用，已降级为直接渲染', detail: err.message, toast: false });
     _composer = null;
   }
 
@@ -265,10 +268,20 @@ function _showInitError(msg) {
     el.setAttribute('data-init-error', '1');
     el.style.display = '';
     el.style.color = '#f85149';
-    el.innerHTML = '<div style="font-size:32px;margin-bottom:10px">⚠</div>' +
-      '<div style="color:#f85149;font-size:14px;font-weight:600;margin-bottom:6px">3D 初始化失败</div>' +
-      '<div style="color:#8b949e;font-size:11px;font-family:monospace;line-height:1.5;max-width:340px;word-break:break-all">' +
-      msg + '</div>';
+    // F0-C4：msg 可含后端/浏览器错误串，textContent 构建防注入
+    el.textContent = '';
+    const icon = document.createElement('div');
+    icon.style.cssText = 'font-size:32px;margin-bottom:10px';
+    icon.textContent = '⚠';
+    const head = document.createElement('div');
+    head.style.cssText = 'color:#f85149;font-size:14px;font-weight:600;margin-bottom:6px';
+    head.textContent = '3D 初始化失败';
+    const body = document.createElement('div');
+    body.style.cssText = 'color:#8b949e;font-size:11px;font-family:monospace;line-height:1.5;max-width:340px;word-break:break-all';
+    body.textContent = String(msg == null ? '' : msg);
+    el.append(icon, head, body);
+    reportDiagEvent({ level: 'crit', source: 'vis-init', key: 'vis-init',
+      message: '3D 初始化失败', detail: String(msg == null ? '' : msg) });
   }
 }
 
@@ -371,6 +384,9 @@ function _startRenderLoop() {
     } catch (err) {
       console.error('[vis] render loop error:', err);
       _lastRenderErr = err;
+      // F0-C4：渲染错误显式化；同 key 合并计数，不逐帧刷屏
+      reportDiagEvent({ level: 'error', source: 'vis-render', key: 'vis-render',
+        message: '3D 渲染出错', detail: err && err.message });
     }
   }
   loop();
@@ -732,6 +748,9 @@ function _onPhmDowngrade(fps) {
   _applyPerfTier(next);
   _syncPerfTier();
   console.warn(`[vis] PHM: FPS ${fps.toFixed(0)} < 30 for 3s — downgraded to '${next}'`);
+  reportDiagEvent({ level: 'info', source: 'vis-phm', key: 'vis-phm-downgrade',
+    message: '帧率偏低，画质已自动降档至 ' + next,
+    detail: 'FPS ' + fps.toFixed(0), diag: false });
 }
 
 /** 上报可视化健康到后端（POST /api/vis/health），每 5s 节流一次 */
@@ -752,8 +771,21 @@ function _onPhmReport(stats) {
       headers: { 'Content-Type': 'application/json' },
       body,
       keepalive: true,   // 页面关闭时仍尽量送达
-    }).catch(() => { /* 后端不可达时静默，不影响渲染 */ });
-  } catch (e) { /* 忽略 */ }
+    }).then((r) => {
+      // F0-C4/D14：上报失败不再静默吞——进诊断条合并计数（不弹
+      // Toast 刷屏），恢复成功自动 resolve 留痕。
+      if (r && r.ok) resolveDiag('vis-health', '上报恢复');
+      else reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
+        message: '可视化健康上报失败', detail: 'HTTP ' + (r && r.status), toast: false });
+    }).catch((e) => {
+      reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
+        message: '可视化健康上报失败（后端不可达）',
+        detail: e && e.message, toast: false });
+    });
+  } catch (e) {
+    reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
+      message: '可视化健康上报失败', detail: e && e.message, toast: false });
+  }
 }
 
 /** 调试相机（占位，Phase 3 实现） */
@@ -761,9 +793,12 @@ export function setDebugCam(mode) {
   setCameraMode(mode);
 }
 
-/** 关闭 NPC 详情面板（占位，Phase 3 实现） */
+/** 关闭 NPC 详情：F0-C4 起 NPC 与节点共用 app.js 的统一 inspector，
+ * 这里只发关闭事件，不再维护第二套 NPC 浮层。 */
 export function closeNPCDetail() {
-  // Phase 3 VehicleView 实现 NPC 详情面板后补全
+  if (typeof document !== 'undefined') {
+    document.dispatchEvent(new CustomEvent('flowboard:close-npc-detail'));
+  }
 }
 
 /** 切换性能监控面板可见性 */

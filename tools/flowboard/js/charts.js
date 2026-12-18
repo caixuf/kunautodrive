@@ -5,7 +5,7 @@
 // window.topoData. Event handlers onChartTopicChange / onChartRangeChange
 // are now ES module exports; HTML calls them through window.flowboard.
 
-import { safeCall, reportDiag } from './utils.js';
+import { escapeHtml } from './diag.js'; // F0-C4：escape 单源（原 utils 导入未使用，已删）
 
 // Live topology data (Phase 4.9: no longer read from window.topoData).
 let _topoData = { nodes: [], metrics: {} };
@@ -205,7 +205,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     var idx = Math.round((mx - pad.l) / xs);
     if (idx < 0 || idx >= data.length) { document.getElementById(tooltipId).style.display = 'none'; return; }
     var d = data[idx], v = d.v != null ? d.v : d, tt = document.getElementById(tooltipId);
-    var html = '<b>' + title + '</b> ' + Math.round(v).toLocaleString() + ' ' + unit;
+    var html = '<b>' + escapeHtml(title) + '</b> ' + Math.round(v).toLocaleString() + ' ' + escapeHtml(unit);
     if (d.p99 != null) html += '<br><span style="color:#f85149">p99 ' + Math.round(d.p99) + ' µs</span>';
     html += '<br><span style="color:#484f58">' + (data.length - idx) + 's ago</span>';
     tt.innerHTML = html; tt.style.display = 'block';
