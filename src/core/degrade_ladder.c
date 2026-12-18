@@ -125,15 +125,75 @@ static int64_t g_timebase_ref_ms;
 static bool    g_timebase_seen;
 static int64_t g_timebase_rejects;
 
-static void timebase_reject(const char* what, int64_t now_ms) {
-    g_timebase_rejects++;
-    if (g_timebase_rejects <= 5 || (g_timebase_rejects % 100) == 0) {
+/* monitor 声明的 tick 周期（0=未声明）。稀疏门相对声明周期判定，
+ * 见 degrade_supervisor_declare_tick_period_ms()。 */
+static int64_t g_tick_period_ms;
+
+/* 临界区内不打日志（R4）：拒绝/表满只计数并登记待发日志，公开 API
+ * 解锁后 flush——日志阻塞（文件 IO）不得拖住 control 的 snapshot。
+ * 多次拒绝只发最后一条，计数仍精确。pending 由 g_degrade_mutex 保护，
+ * flush 锁内拷贝清零、锁外打印。 */
+static struct {
+    bool        pending;
+    const char* what;
+    int64_t     now_ms;
+    int64_t     ref_ms;
+    int64_t     rejects;
+} g_timebase_log;
+static struct {
+    bool pending;
+    char name[DEGRADE_NODE_NAME_LEN];
+} g_table_full_log;
+static int g_table_full_warned;
+
+static void flush_degrade_logs(void) {
+    pthread_mutex_lock(&g_degrade_mutex);
+    bool tb_pending = g_timebase_log.pending;
+    const char* what = g_timebase_log.what;
+    int64_t now_ms = g_timebase_log.now_ms;
+    int64_t ref_ms = g_timebase_log.ref_ms;
+    int64_t rejects = g_timebase_log.rejects;
+    g_timebase_log.pending = false;
+    bool full_pending = g_table_full_log.pending;
+    char full_name[DEGRADE_NODE_NAME_LEN];
+    snprintf(full_name, sizeof(full_name), "%s", g_table_full_log.name);
+    g_table_full_log.pending = false;
+    pthread_mutex_unlock(&g_degrade_mutex);
+    if (tb_pending) {
         LOG_ERROR("degrade", "timebase guard rejected %s now_ms=%lld "
                   "(ref=%lld skew_tol=%dms rejects=%lld) — clock source "
                   "miswired? refusing to judge freshness on a broken clock",
-                  what, (long long)now_ms, (long long)g_timebase_ref_ms,
-                  DEGRADE_TIMEBASE_SKEW_MS, (long long)g_timebase_rejects);
+                  what, (long long)now_ms, (long long)ref_ms,
+                  DEGRADE_TIMEBASE_SKEW_MS, (long long)rejects);
     }
+    if (full_pending) {
+        LOG_ERROR("degrade", "supervisor node table full (%d); heartbeat "
+                  "from '%s' DROPPED — this node is NOT being watched",
+                  DEGRADE_MAX_NODES, full_name);
+    }
+}
+
+/* 已持 g_degrade_mutex。 */
+static void timebase_reject(const char* what, int64_t now_ms) {
+    g_timebase_rejects++;
+    if (g_timebase_rejects <= 5 || (g_timebase_rejects % 100) == 0) {
+        g_timebase_log.pending = true;
+        g_timebase_log.what = what;
+        g_timebase_log.now_ms = now_ms;
+        g_timebase_log.ref_ms = g_timebase_ref_ms;
+        g_timebase_log.rejects = g_timebase_rejects;
+    }
+}
+
+/* 已持 g_degrade_mutex。有效稀疏门：声明周期的两倍与下限取大，
+ * 声明周期封顶 DEGRADE_TICK_PERIOD_MAX_MS。 */
+static int64_t tick_max_gap_locked(void) {
+    int64_t period = g_tick_period_ms;
+    if (period > DEGRADE_TICK_PERIOD_MAX_MS)
+        period = DEGRADE_TICK_PERIOD_MAX_MS;
+    int64_t gate = 2 * period;
+    return gate > DEGRADE_TICK_MAX_GAP_MS ? gate
+                                          : DEGRADE_TICK_MAX_GAP_MS;
 }
 
 static int64_t timebase_real_ms(void) {
@@ -181,7 +241,7 @@ static int64_t timebase_guard_recovery(const char* what, int64_t now_ms) {
 /*  全局状态 API                                                  */
 /* ══════════════════════════════════════════════════════════ */
 
-DegradeState* degrade_global_state(void) {
+const DegradeState* degrade_global_state(void) {
     return &g_degrade;
 }
 
@@ -297,6 +357,7 @@ void degrade_set_level_at(int level, int reason, int64_t now_ms) {
     pthread_mutex_lock(&g_degrade_mutex);
     degrade_set_level_at_locked(level, reason, now_ms);
     pthread_mutex_unlock(&g_degrade_mutex);
+    flush_degrade_logs();
 }
 
 void degrade_set_level(int level, int reason) {
@@ -315,10 +376,12 @@ bool degrade_recover_reason(int reason, int64_t now_ms) {
      * 不活跃 reason 也能把参考一步步棘轮推向未来。 */
     if (g_reason_level[reason] <= DEGRADE_L0) {
         pthread_mutex_unlock(&g_degrade_mutex);
+        flush_degrade_logs();
         return false;
     }
     if (timebase_guard_recovery("recover_reason", now_ms) < 0) {
         pthread_mutex_unlock(&g_degrade_mutex);
+        flush_degrade_logs();
         return false;
     }
     g_reason_level[reason] = DEGRADE_L0;
@@ -326,6 +389,7 @@ bool degrade_recover_reason(int reason, int64_t now_ms) {
     g_healthy_tracking = false;
     recompute_projection();
     pthread_mutex_unlock(&g_degrade_mutex);
+    flush_degrade_logs();
     return true;
 }
 
@@ -348,20 +412,20 @@ static bool all_heartbeats_fresh(int64_t now_ms) {
 bool degrade_recover_stalled(int64_t now_ms) {
     pthread_mutex_lock(&g_degrade_mutex);
     bool any_active = false;
-    bool has_collision = false;
-    bool has_heartbeat = false;
     for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
         if (g_reason_level[r] <= DEGRADE_L0) continue;
         any_active = true;
-        if (r == DEGRADE_REASON_COLLISION) { has_collision = true; continue; }
-        if (degrade_reason_is_heartbeat_class(r)) { has_heartbeat = true; continue; }
+        if (r == DEGRADE_REASON_COLLISION) continue;
+        if (degrade_reason_is_heartbeat_class(r)) continue;
         /* localization / manual / large_cte：停稳不证明条件消失。 */
         pthread_mutex_unlock(&g_degrade_mutex);
+        flush_degrade_logs();
         return false;
     }
     /* 无活跃降级不碰守卫（防不活跃调用棘轮推进参考）。 */
     if (!any_active) {
         pthread_mutex_unlock(&g_degrade_mutex);
+        flush_degrade_logs();
         return false;
     }
     /* 时基守卫：过去 now（如探针 recover_stalled(0)）会把死节点年龄
@@ -369,19 +433,17 @@ bool degrade_recover_stalled(int64_t now_ms) {
     now_ms = timebase_guard_recovery("recover_stalled", now_ms);
     if (now_ms < 0) {
         pthread_mutex_unlock(&g_degrade_mutex);
+        flush_degrade_logs();
         return false;
     }
-    /* 空表一律拒绝（含 collision-only）：supervisor 没收到过任何心跳
-     * 时系统处于盲区，停稳不证明风险消失；collision 此时只能由触发
-     * 方 degrade_recover_reason() 清。空表按不新鲜的口径至此闭环。 */
-    if (g_supervisor.node_count <= 0) {
+    /* 全员新鲜一律要求，与活跃 reason 类别无关（R4）：旧版只在心跳类
+     * 记账在场时查新鲜度，control 死后 tick 没跑过（无心跳类账）时
+     * collision 照样被停稳清掉——清不清取决于 tick 是否恰好跑过。
+     * 空表同样拒绝（all_heartbeats_fresh 空表为 false）：没收到过任何
+     * 心跳时系统处于盲区，collision 只能由触发方 recover_reason 清。 */
+    if (!all_heartbeats_fresh(now_ms)) {
         pthread_mutex_unlock(&g_degrade_mutex);
-        return false;
-    }
-    (void)has_collision;
-    /* 心跳类记账在场时，死节点挡住停稳恢复——停稳不清死节点。 */
-    if (has_heartbeat && !all_heartbeats_fresh(now_ms)) {
-        pthread_mutex_unlock(&g_degrade_mutex);
+        flush_degrade_logs();
         return false;
     }
     for (int r = 1; r <= DEGRADE_REASON_MAX; r++) {
@@ -391,6 +453,7 @@ bool degrade_recover_stalled(int64_t now_ms) {
     g_healthy_tracking = false;
     recompute_projection();
     pthread_mutex_unlock(&g_degrade_mutex);
+    flush_degrade_logs();
     return true;
 }
 
@@ -468,15 +531,16 @@ void degrade_supervisor_record_heartbeat(const char* node_name, int64_t now_ms) 
     if (idx < 0) {
         if (g_supervisor.node_count >= DEGRADE_MAX_NODES) {
             /* 表满必须**出声**：静默 return 会让该节点永远不被监控，而运维
-             * 侧看到的是"心跳都健康"这种假绿。只在前若干次打日志防刷屏。 */
-            static int warned = 0;
-            if (warned < 5) {
-                LOG_ERROR("degrade", "supervisor node table full (%d); heartbeat "
-                          "from '%s' DROPPED — this node is NOT being watched",
-                          DEGRADE_MAX_NODES, node_name);
-                warned++;
+             * 侧看到的是"心跳都健康"这种假绿。只在前若干次登记待发日志
+             * 防刷屏，解锁后 flush（临界区内不打日志）。 */
+            if (g_table_full_warned < 5) {
+                g_table_full_log.pending = true;
+                snprintf(g_table_full_log.name,
+                         sizeof(g_table_full_log.name), "%s", node_name);
+                g_table_full_warned++;
             }
             pthread_mutex_unlock(&g_degrade_mutex);
+            flush_degrade_logs();
             return;
         }
         idx = g_supervisor.node_count++;
@@ -486,20 +550,21 @@ void degrade_supervisor_record_heartbeat(const char* node_name, int64_t now_ms) 
 
     /* 未来心跳分三档：
      *   - 离谱未来（超真实墙钟+容忍窗，误接 epoch/仿真加速越界）：
-     *     钳制到参考+容忍窗（且不超墙钟+容忍窗），不许原样存入让
-     *     年龄长期为负装新鲜，也不许毒化守卫参考；
+     *     钳制到守卫参考（无参考则真实墙钟），不许原样存入让年龄
+     *     长期为负装新鲜，也不许毒化守卫参考；旧版钳参考+容忍窗，
+     *     存入的未来值让真实心跳随后 1s 内全被判过去忽略、活节点
+     *     被误判超时（R4 改钳参考本身）；
      *   - 超参考+容忍窗但在墙钟+容忍窗内：真实时间流逝（tick 暂停/
      *     稀疏采样），推进守卫参考（封顶墙钟）——钳制它会把活节点
      *     误判失联；
      *   - 容忍窗内未来：原样存入但不推进参考，年龄为负按不新鲜，
      *     参考追上后自然转正。 */
+    bool clamped = false;
     if (timebase_absurd_future(now_ms)) {
         timebase_reject("heartbeat(clamped)", now_ms);
-        int64_t cap = timebase_real_ms() + DEGRADE_TIMEBASE_SKEW_MS;
-        now_ms = g_timebase_seen
-            ? g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS
-            : timebase_real_ms();
-        if (now_ms > cap) now_ms = cap;
+        now_ms = g_timebase_seen ? g_timebase_ref_ms
+                                 : timebase_real_ms();
+        clamped = true;
     } else if (!g_timebase_seen ||
                now_ms > g_timebase_ref_ms + DEGRADE_TIMEBASE_SKEW_MS) {
         timebase_observe(now_ms);
@@ -509,11 +574,14 @@ void degrade_supervisor_record_heartbeat(const char* node_name, int64_t now_ms) 
     if (!g_supervisor.nodes[idx].seen ||
         now_ms > g_supervisor.nodes[idx].last_heartbeat_ms) {
         g_supervisor.nodes[idx].last_heartbeat_ms = now_ms;
-    } else if (now_ms < g_supervisor.nodes[idx].last_heartbeat_ms) {
+    } else if (now_ms < g_supervisor.nodes[idx].last_heartbeat_ms &&
+               !clamped) {
+        /* 已钳制的离谱心跳不重复计数：一次误接只报一次。 */
         timebase_reject("heartbeat(past,ignored)", now_ms);
     }
     g_supervisor.nodes[idx].seen = true;
     pthread_mutex_unlock(&g_degrade_mutex);
+    flush_degrade_logs();
 }
 
 static int reason_for_node(const char* name) {
@@ -550,10 +618,12 @@ static void degrade_supervisor_tick_locked(int64_t now_ms) {
     }
     /* 稀疏 tick 重置健康窗（可靠性席探针实锤）：健康观测一次后 monitor
      * 停摆 10s、末尾一帧新鲜心跳就自动恢复，"持续健康 3s"只验了首尾
-     * 时间戳差。间隔超过 DEGRADE_TICK_MAX_GAP_MS 说明中间无人观测，
-     * 本 tick 只能作为新健康窗的起点。 */
+     * 时间戳差。间隔超过有效稀疏门说明中间无人观测，本 tick 只能作为
+     * 新健康窗的起点。有效门相对声明周期（R4）：embedded 1Hz tick
+     * 间隔 1000ms 是正常周期不是稀疏，不声明周期则门为 500ms 下限、
+     * 健康窗每 tick 重置、自动恢复永死。 */
     if (g_last_tick_seen &&
-        now_ms - g_last_tick_ms > DEGRADE_TICK_MAX_GAP_MS) {
+        now_ms - g_last_tick_ms > tick_max_gap_locked()) {
         g_healthy_tracking = false;
     }
     g_last_tick_ms = now_ms;
@@ -670,6 +740,15 @@ void degrade_supervisor_tick(int64_t now_ms) {
     pthread_mutex_lock(&g_degrade_mutex);
     degrade_supervisor_tick_locked(now_ms);
     pthread_mutex_unlock(&g_degrade_mutex);
+    flush_degrade_logs();
+}
+
+int64_t degrade_supervisor_declare_tick_period_ms(int64_t period_ms) {
+    pthread_mutex_lock(&g_degrade_mutex);
+    g_tick_period_ms = period_ms > 0 ? period_ms : 0;
+    int64_t gate = tick_max_gap_locked();
+    pthread_mutex_unlock(&g_degrade_mutex);
+    return gate;
 }
 
 int degrade_supervisor_summary(char* buf, int buf_size) {

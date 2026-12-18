@@ -95,14 +95,11 @@ struct FusionContext {
     bool     has_prev_lidar_z{false};
     double   prev_lidar_z{0};
     double   fused_z{0}, fused_grade{0};
-    /* 定位去抖/恢复迟滞改墙钟实测（R3）：旧版按调用次数累计 1/20s，
-     * 融合环突发追赶时 <1s 墙钟即可攒满"连续 1s"，与 control 停稳
-     * 已改墙钟的口径不一致。since=0 表示未在计时；评估间隔超过
-     * LOC_SOURCE_STALE_MS 时两边都重新计时（持续性须有观测密度，
-     * 稀疏评估只比首尾时间戳不算持续，与 degrade 健康窗同口径）。 */
-    uint64_t loc_disagree_since_us{0};
-    uint64_t loc_healthy_since_us{0};
-    uint64_t loc_last_assess_us{0};
+    /* 定位去抖/恢复迟滞墙钟状态机（R3 建、R4 抽到
+     * localization_integrity 可测）：稀疏评估只重置健康侧、不重置
+     * 不一致侧——旧版两边都重置，融合环过载 <2Hz 时 critical 每
+     * 600ms 观测一次永远攒不满 dwell，越卡越不降级（fail-open）。 */
+    LocDegradeDwell loc_dwell{};
     uint32_t loc_assess_count{0};
     /* 各源**到达**时刻（不是消息内时间戳）：用于判"该源是否还在送数据"，
      * 即陈旧检测。源停了就是停了，与它最后一次报的时间无关。 */
@@ -124,37 +121,20 @@ struct FusionContext {
 
 FusionContext g;
 
-/* 定位降级升级/恢复统一裁决（主分支与全源丢失分支共用，R3）：
+/* 定位降级升级/恢复统一裁决（主分支与全源丢失分支共用，R3；
+ * 去抖状态机 R4 抽到 localization_integrity 并单测稀疏评估）：
  * critical 持续 LOC_DISAGREE_DWELL_S 升级；非 critical（含 indoor
  * 健康豁免）持续 LOC_RECOVERY_DWELL_S（与升级同源）才恢复，且只清
- * 自己触发的 localization。旧版全源丢失分支只累计健康时长、从不
- * 恢复，非 critical 时定位降级在该分支永不清；两分支现同口径。 */
+ * 自己触发的 localization。 */
 static void loc_degrade_assess(bool critical, bool indoor_slam_healthy) {
     const uint64_t now_us = clock_now_monotonic_wall_us();
-    if (g.loc_last_assess_us != 0 &&
-        now_us - g.loc_last_assess_us >
-            (uint64_t)(LOC_SOURCE_STALE_MS * 1000.0)) {
-        g.loc_disagree_since_us = 0;
-        g.loc_healthy_since_us = 0;
-    }
-    g.loc_last_assess_us = now_us;
-    if (critical && !indoor_slam_healthy) {
-        g.loc_healthy_since_us = 0;
-        if (g.loc_disagree_since_us == 0) g.loc_disagree_since_us = now_us;
-        const double disagree_s =
-            (double)(now_us - g.loc_disagree_since_us) / 1e6;
-        if (localization_should_escalate(disagree_s)) {
-            degrade_set_level(DEGRADE_L2, DEGRADE_REASON_LOCALIZATION);
-        }
-    } else {
-        g.loc_disagree_since_us = 0;
-        if (g.loc_healthy_since_us == 0) g.loc_healthy_since_us = now_us;
-        const double healthy_s =
-            (double)(now_us - g.loc_healthy_since_us) / 1e6;
-        if (healthy_s >= LOC_RECOVERY_DWELL_S) {
-            degrade_recover_reason(DEGRADE_REASON_LOCALIZATION,
-                (int64_t)(now_us / 1000));
-        }
+    const LocDwellAction action = loc_degrade_dwell_assess(
+        &g.loc_dwell, critical, indoor_slam_healthy, now_us);
+    if (action == LOC_DWELL_ESCALATE) {
+        degrade_set_level(DEGRADE_L2, DEGRADE_REASON_LOCALIZATION);
+    } else if (action == LOC_DWELL_RECOVER) {
+        degrade_recover_reason(DEGRADE_REASON_LOCALIZATION,
+                               (int64_t)(now_us / 1000));
     }
 }
 

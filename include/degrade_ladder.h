@@ -42,13 +42,19 @@
  *     collision / localization / large_cte / manual 永远不被心跳健康
  *     一刀切清掉，只能由触发方在条件消失后 degrade_recover_reason()，
  *     或车辆停稳满 DEGRADE_STALL_RECOVERY_MS 后 degrade_recover_stalled()
- *     （仅 collision 与心跳类可走停稳路径，且心跳类要求全员心跳新鲜；
+ *     （仅 collision 与心跳类可走停稳路径，且停稳恢复一律要求全员
+ *     心跳新鲜、与活跃 reason 类别无关——死节点在场时 collision 也不
+ *     清，清不清不取决于 tick 是否恰好跑过把死节点记成心跳类账；
  *     localization/manual/large_cte 停稳也不清；supervisor 心跳表为空
  *     时停稳恢复一律拒绝——没人上报的系统不许靠停稳清降级，collision
  *     只能走触发方 recover_reason）。L3 不走 supervisor 自动恢复，必须
  *     停稳门禁或触发方显式恢复。自动恢复的"持续健康"必须有观测密度
- *     支撑：tick 间隔超过 DEGRADE_TICK_MAX_GAP_MS 时健康窗重新计时，
- *     稀疏 tick 只比首尾时间戳不算持续观测。
+ *     支撑：tick 间隔超过稀疏门时健康窗重新计时，稀疏 tick 只比首尾
+ *     时间戳不算持续观测。稀疏门相对声明周期判定——monitor 必须用
+ *     degrade_supervisor_declare_tick_period_ms() 声明自己的 tick 周期，
+ *     有效门 = max(DEGRADE_TICK_MAX_GAP_MS, 2×声明周期)；未声明时门
+ *     为 DEGRADE_TICK_MAX_GAP_MS（500ms），1Hz tick 的 embedded 模式
+ *     若不声明，每 tick 都重置健康窗、自动恢复永不触发（R3 活性回归）。
  *   - 没有无条件 clear API：旧 degrade_clear() 会清零心跳表让死节点
  *     永不超时、且任意调用方能清掉任意来源的降级，已删除。
  *   - 恢复分权是接口级强制、不是调用方自觉：心跳类 reason 禁止走
@@ -110,7 +116,8 @@ extern "C" {
 #define DEGRADE_STALL_RECOVERY_MS    3000  /**< 车辆停稳持续此久才允许停稳恢复（MRM 完成） */
 #define DEGRADE_TIMEBASE_SKEW_MS     1000  /**< 时基守卫容忍窗：now 与守卫参考相差超此值判时基误接 */
 #define DEGRADE_RAW_CMD_TIMEOUT_MS   DEGRADE_HB_LOST_MS /**< safety raw_cmd 超时与失联阈值同源（2s） */
-#define DEGRADE_TICK_MAX_GAP_MS      DEGRADE_HB_TIMEOUT_MS /**< tick 间隔超此值健康窗重置：持续健康须有观测密度，稀疏 tick 不算 */
+#define DEGRADE_TICK_MAX_GAP_MS      DEGRADE_HB_TIMEOUT_MS /**< 稀疏门下限：tick 间隔超有效门健康窗重置（有效门见 declare_tick_period） */
+#define DEGRADE_TICK_PERIOD_MAX_MS   DEGRADE_RECOVERY_HEALTHY_MS /**< 声明周期上限：周期长于恢复窗时"持续观测"无从谈起，声明再大也按此封顶（门=2×上限仍覆盖 0.2Hz） */
 
 /* ══════════════════════════════════════════════════════════ */
 /*  降级状态（全局共享）                                          */
@@ -145,13 +152,15 @@ typedef struct {
 /*  全局状态 API                                                  */
 /* ══════════════════════════════════════════════════════════ */
 
-DegradeState* degrade_global_state(void);
+/** 直读投影（const：接口级禁止直写绕过记账）。字段仍可能跨代撕裂，
+ * 只许单线程测试/调试；生产读者必须走 degrade_snapshot()。 */
+const DegradeState* degrade_global_state(void);
 
 /**
  * 一致性快照：与所有写者（set/recover/tick/heartbeat）共用同一把内部
  * mutex，读出的一组投影字段必然同代自洽，多写者交错也不会撕裂。
- * 生产读者必须走 snapshot；直读 degrade_global_state() 字段仍可能
- * 撕裂，只许单线程测试/调试用。projection_seq 在锁内递增，仅作代际
+ * 生产读者必须走 snapshot；直读 degrade_global_state()（const）字段
+ * 仍可能撕裂，只许单线程测试/调试用。projection_seq 在锁内递增，仅作代际
  * 标记，不再承担一致性保证。
  */
 void degrade_snapshot(DegradeState* out);
@@ -191,8 +200,9 @@ bool degrade_recover_reason(int reason, int64_t now_ms);
  * DEGRADE_STALL_RECOVERY_MS 后调用。门禁规则：
  *   - 活跃 reason 含 localization / manual / large_cte → 拒绝（false），
  *     这些必须由触发方 degrade_recover_reason()，停稳不证明条件消失；
- *   - 心跳类 reason 要求全部已注册节点心跳新鲜（年龄 <=
- *     DEGRADE_HB_TIMEOUT_MS），有死节点则拒绝——停稳不清死节点；
+ *   - 一律要求全部已注册节点心跳新鲜（年龄 <= DEGRADE_HB_TIMEOUT_MS），
+ *     与活跃 reason 类别无关：有死节点则拒绝，collision 也不清——
+ *     清不清不取决于 tick 是否恰好跑过把死节点记成心跳类账；
  *   - collision 在停稳后可清（MRM 已完成；风险若仍在，safety_control
  *     会重新升级）。
  * 全部通过才清掉所有活跃 reason。心跳表为空按不新鲜处理（没人上报
@@ -250,6 +260,21 @@ void degrade_supervisor_record_heartbeat(const char* node_name,
  *        权威只有一个 supervisor，不要在别处再建第二套 tick 循环。
  */
 void degrade_supervisor_tick(int64_t now_ms);
+
+/**
+ * 声明 supervisor tick 周期（monitor 初始化时调用一次）。
+ *
+ * 稀疏门相对声明周期判定：有效门 = max(DEGRADE_TICK_MAX_GAP_MS,
+ * 2×min(period_ms, DEGRADE_TICK_PERIOD_MAX_MS))。tick 间隔超过有效门
+ * 才重置自动恢复健康窗——正常周期内的 tick 不算稀疏（embedded 1Hz
+ * tick 间隔 1000ms > 500ms 下限，不声明则健康窗每 tick 重置、自动
+ * 恢复永死）；停摆远超声明周期（如 1Hz 声明下停摆 10s）仍重置，
+ * 稀疏冒充持续健康的防护不因声明而失效。period_ms <= 0 清除声明，
+ * 有效门回到下限。
+ *
+ * @return 生效后的有效稀疏门（ms），供调用方日志对账。
+ */
+int64_t degrade_supervisor_declare_tick_period_ms(int64_t period_ms);
 
 /**
  * 获取 supervisor 监控摘要（调试输出）。

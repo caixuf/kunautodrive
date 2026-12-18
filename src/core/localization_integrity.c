@@ -122,3 +122,37 @@ void localization_assess(LocalizationIntegrity* out) {
 bool localization_should_escalate(double disagree_s) {
     return disagree_s >= LOC_DISAGREE_DWELL_S;
 }
+
+LocDwellAction loc_degrade_dwell_assess(LocDegradeDwell* dwell,
+                                        bool critical,
+                                        bool indoor_slam_healthy,
+                                        uint64_t now_us) {
+    if (!dwell) return LOC_DWELL_NONE;
+    /* 稀疏评估只重置健康侧：持续健康须有观测密度；不一致计时跨间隔
+     * 保留——间隔不证明 critical 消失，重置它会让 <2Hz 评估下定位
+     * 降级永不升级（fail-open，越卡越不降级）。 */
+    if (dwell->last_assess_us != 0 &&
+        now_us > dwell->last_assess_us &&
+        now_us - dwell->last_assess_us >
+            (uint64_t)(LOC_SOURCE_STALE_MS * 1000.0)) {
+        dwell->healthy_since_us = 0;
+    }
+    dwell->last_assess_us = now_us;
+    if (critical && !indoor_slam_healthy) {
+        dwell->healthy_since_us = 0;
+        if (dwell->disagree_since_us == 0)
+            dwell->disagree_since_us = now_us;
+        const double disagree_s =
+            (double)(now_us - dwell->disagree_since_us) / 1e6;
+        return localization_should_escalate(disagree_s)
+                   ? LOC_DWELL_ESCALATE
+                   : LOC_DWELL_NONE;
+    }
+    dwell->disagree_since_us = 0;
+    if (dwell->healthy_since_us == 0)
+        dwell->healthy_since_us = now_us;
+    const double healthy_s =
+        (double)(now_us - dwell->healthy_since_us) / 1e6;
+    return healthy_s >= LOC_RECOVERY_DWELL_S ? LOC_DWELL_RECOVER
+                                             : LOC_DWELL_NONE;
+}

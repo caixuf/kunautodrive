@@ -111,6 +111,38 @@ void localization_assess(LocalizationIntegrity* out);
  */
 bool localization_should_escalate(double disagree_s);
 
+/*
+ * 定位降级升级/恢复去抖状态机（fusion 主分支与全源丢失分支共用）。
+ *
+ * critical 持续 LOC_DISAGREE_DWELL_S → ESCALATE；非 critical（含
+ * indoor 健康豁免）持续 LOC_RECOVERY_DWELL_S → RECOVER。调用方按
+ * 返回动作 set_level / recover_reason，重复返回同动作无副作用放大
+ * （记账同源只升不降、恢复不活跃返回 false）。
+ *
+ * 稀疏评估的非对称口径（R4，评审硬伤）：评估间隔超过
+ * LOC_SOURCE_STALE_MS 时只重置健康计时、不重置不一致计时。健康侧
+ * 重置是 fail-safe（持续健康须有观测密度）；升级侧同重置是
+ * fail-open——融合环过载降到 <2Hz、critical 每 600ms 观测一次时
+ * 不一致计时每次归零、永远攒不满 dwell，越卡越不降级。间隔本身
+ * 不证明 critical 已消失，故不一致计时跨间隔保留。
+ */
+typedef struct {
+    uint64_t disagree_since_us;  /* 0 = 未在不一致计时 */
+    uint64_t healthy_since_us;   /* 0 = 未在健康计时 */
+    uint64_t last_assess_us;     /* 0 = 从未评估 */
+} LocDegradeDwell;
+
+typedef enum {
+    LOC_DWELL_NONE = 0,
+    LOC_DWELL_ESCALATE,
+    LOC_DWELL_RECOVER,
+} LocDwellAction;
+
+LocDwellAction loc_degrade_dwell_assess(LocDegradeDwell* dwell,
+                                        bool critical,
+                                        bool indoor_slam_healthy,
+                                        uint64_t now_us);
+
 #ifdef __cplusplus
 }
 #endif

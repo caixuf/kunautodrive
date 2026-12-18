@@ -3012,6 +3012,19 @@ static int monitor_init(MessageBus* bus, Transport* transport,
     }
     if (g.embedded_mode && !g.frequency_configured) g.frequency_hz = 1.0;
 
+    /* 向判死权威声明 tick 周期（R4）：稀疏门相对声明周期判定。
+     * embedded 默认 1Hz tick 间隔 1000ms > 500ms 门下限，不声明则
+     * 自动恢复健康窗每 tick 重置、心跳类 L1/L2 永不自动恢复。 */
+    {
+        int64_t period_ms = (int64_t)(1000.0 / g.frequency_hz + 0.5);
+        int64_t gate_ms =
+            degrade_supervisor_declare_tick_period_ms(period_ms);
+        LOG_INFO("monitor",
+                 "degrade supervisor tick period declared: %lldms "
+                 "(sparse gate %lldms)",
+                 (long long)period_ms, (long long)gate_ms);
+    }
+
     /* 创建 state_file 目录 */
     {
         char dir[512];

@@ -418,24 +418,26 @@ static void test_timebase_guard_bidirectional(void) {
     refresh_all_heartbeats(41100, "control_node");
     CHECK(!degrade_recover_stalled(41100),
           "negative-age (future) heartbeat counts as not fresh");
-    /* 离谱未来心跳（误接 epoch 量级）钳制到参考+容忍窗并计数。 */
+    /* 离谱未来心跳（误接 epoch 量级）钳制到守卫参考并计数（R4：
+     * 旧版钳参考+容忍窗，存入未来值 wedge 新鲜度 1s）。已存的
+     * 容忍窗内未来心跳 (41800) 不被覆盖，年龄保持 -700。 */
     {
         const int64_t before = degrade_timebase_reject_count();
         degrade_supervisor_record_heartbeat("control_node", 1799999999999LL);
         CHECK(degrade_timebase_reject_count() == before + 1,
-              "absurd future heartbeat is clamped and counted");
+              "absurd future heartbeat is clamped and counted once");
         DegradeNodeHealth nodes[DEGRADE_MAX_NODES];
         const int n = degrade_supervisor_node_health(nodes, DEGRADE_MAX_NODES, 41100);
         int64_t control_age = 0;
         for (int i = 0; i < n; i++)
             if (strcmp(nodes[i].name, "control_node") == 0)
                 control_age = nodes[i].age_ms;
-        CHECK(control_age == -DEGRADE_TIMEBASE_SKEW_MS,
-              "absurd heartbeat stored at ref+skew window, not raw value");
+        CHECK(control_age == -700,
+              "absurd heartbeat clamped to ref, stored heartbeat kept");
     }
     refresh_all_heartbeats(42100, NULL);
     CHECK(degrade_recover_stalled(42100),
-          "after clamp window passes and heartbeats refresh, recovery works");
+          "after heartbeats refresh, recovery works");
 }
 
 static void test_generic_node_reason(void) {
@@ -576,6 +578,78 @@ static void test_snapshot_multi_writer_consistent(void) {
           "concurrency test leaves L0");
 }
 
+/* ── R4 回归：停稳陈旧表 / 稀疏门相对周期 ────────────────────
+ * 两席 8.8/8.8 硬伤：停稳恢复只查空表不查陈旧表（tick 没跑过时
+ * 死节点在场 collision 照清）、稀疏门 500ms 与 embedded 1Hz tick
+ * 未对账（自动恢复永死）。时间轴接并发快照用例 (62000) 之后。 */
+static void test_stalled_recovery_refuses_stale_table(void) {
+    refresh_all_heartbeats(63000, NULL);
+    degrade_set_level_at(DEGRADE_L2, DEGRADE_REASON_COLLISION, 63000);
+
+    /* 可靠性席探针原样：control 心跳后死亡 10s、期间只有其它节点
+     * 心跳、tick 未跑（无心跳类记账），停稳恢复不许清 collision。 */
+    refresh_all_heartbeats(73000, "control_node");
+    CHECK(!degrade_recover_stalled(73000),
+          "stalled recovery must refuse while a dead node is in the "
+          "heartbeat table, even with no heartbeat-class accounting");
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L2,
+          "refused stalled recovery leaves collision L2 untouched");
+
+    /* 全员新鲜后停稳恢复正常通。 */
+    refresh_all_heartbeats(73100, NULL);
+    CHECK(degrade_recover_stalled(73100),
+          "stalled recovery works once every heartbeat is fresh");
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "stalled recovery returns to L0 with a fresh table");
+}
+
+static void test_sparse_gate_relative_to_declared_period(void) {
+    /* 声明周期 → 有效门：1Hz 声明门 2000ms；超大声明封顶
+     * 2×DEGRADE_TICK_PERIOD_MAX_MS；清除声明回到 500ms 下限。 */
+    CHECK(degrade_supervisor_declare_tick_period_ms(1000) == 2000,
+          "1Hz declared period gives a 2000ms sparse gate");
+    CHECK(degrade_supervisor_declare_tick_period_ms(100000) ==
+              2 * DEGRADE_TICK_PERIOD_MAX_MS,
+          "absurd declared period is capped");
+    CHECK(degrade_supervisor_declare_tick_period_ms(1000) == 2000,
+          "re-declare 1Hz period for the recovery scenario");
+
+    /* embedded 1Hz tick：间隔 1000ms 是正常周期不是稀疏，健康满
+     * 3s 窗后自动恢复（旧版门 500ms 下每 tick 重置、永不恢复）。 */
+    refresh_all_heartbeats(74000, NULL);
+    degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 74000);
+    degrade_supervisor_tick(74000);
+    for (int64_t t = 75000; t <= 77000; t += 1000) {
+        refresh_all_heartbeats(t, NULL);
+        degrade_supervisor_tick(t);
+    }
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "1Hz ticks inside the healthy window do not recover early");
+    refresh_all_heartbeats(78000, NULL);
+    degrade_supervisor_tick(78000);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "1Hz tick auto-recovers after a sustained healthy window");
+
+    /* 声明不废稀疏防护：1Hz 声明下停摆 10s 仍重置健康窗。 */
+    degrade_set_level_at(DEGRADE_L1, DEGRADE_REASON_CONTROL_TO, 78000);
+    degrade_supervisor_tick(78000);
+    refresh_all_heartbeats(88000, NULL);
+    degrade_supervisor_tick(88000);
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L1,
+          "10s stall still resets the healthy window under a 1Hz "
+          "declared period");
+    for (int64_t t = 89000; t <= 92000; t += 1000) {
+        refresh_all_heartbeats(t, NULL);
+        degrade_supervisor_tick(t);
+    }
+    CHECK(degrade_global_state()->degrade_level == DEGRADE_L0,
+          "1Hz ticks recover again after the stall reset");
+
+    CHECK(degrade_supervisor_declare_tick_period_ms(0) ==
+              DEGRADE_TICK_MAX_GAP_MS,
+          "clearing the declaration restores the default sparse gate");
+}
+
 static void test_timebase_ratchet_capped_by_wall_clock(void) {
     const int64_t base =
         (int64_t)(clock_now_monotonic_wall_us() / 1000);
@@ -616,6 +690,29 @@ static void test_timebase_ratchet_capped_by_wall_clock(void) {
         (int64_t)(clock_now_monotonic_wall_us() / 1000);
     CHECK(degrade_recover_reason(DEGRADE_REASON_COLLISION, now2),
           "sane recovery on the real wall clock still works");
+}
+
+/* R4：离谱未来心跳钳到守卫参考，不 wedge 新鲜度。旧版钳参考+
+ * 容忍窗，存入的未来值让真实心跳随后 1s 内全被判过去忽略、年龄
+ * 为负按不新鲜，活节点被误判超时。须在棘轮用例（真实墙钟）后跑。 */
+static void test_absurd_heartbeat_clamp_does_not_wedge(void) {
+    const int64_t now =
+        (int64_t)(clock_now_monotonic_wall_us() / 1000);
+    refresh_all_heartbeats(now, NULL);
+    degrade_supervisor_tick(now);
+    degrade_supervisor_record_heartbeat("control_node", now + 60000);
+    degrade_supervisor_record_heartbeat("control_node", now + 10);
+
+    DegradeNodeHealth nodes[DEGRADE_MAX_NODES];
+    const int n = degrade_supervisor_node_health(nodes, DEGRADE_MAX_NODES,
+                                                 now + 10);
+    int64_t control_age = -99999;
+    for (int i = 0; i < n; i++) {
+        if (strcmp(nodes[i].name, "control_node") == 0)
+            control_age = nodes[i].age_ms;
+    }
+    CHECK(control_age >= 0 && control_age < DEGRADE_HB_TIMEOUT_MS,
+          "real heartbeat after an absurd one is accepted, age sane");
 }
 
 static void test_health_get_and_empty_all_ok(void) {
@@ -671,7 +768,10 @@ int main(int argc, char** argv) {
     test_projection_snapshot();
     test_sparse_tick_resets_healthy_window();
     test_snapshot_multi_writer_consistent();
-    test_timebase_ratchet_capped_by_wall_clock();  /* 必须最后：参考进真实墙钟 */
+    test_stalled_recovery_refuses_stale_table();
+    test_sparse_gate_relative_to_declared_period();
+    test_timebase_ratchet_capped_by_wall_clock();  /* 参考进真实墙钟 */
+    test_absurd_heartbeat_clamp_does_not_wedge();
 
     if (evidence_json) {
         printf("SAFETY_EVIDENCE=%s\n", evidence_json);
