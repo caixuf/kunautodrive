@@ -132,8 +132,8 @@ if (-not $SkipBuild) {
     # strict 转发（R9）：env KUN_STRICT_DEPS 在场时主/插件 configure
     # 同口径传 -D，与 build.sh/scripts/*.sh 一致；本地未设不 strict。
     $strictArgs = @()
-    if ($env:KUN_STRICT_DEPS) {
-        $strictArgs = @("-DKUN_STRICT_DEPS=$env:KUN_STRICT_DEPS")
+    if ($env:KUN_STRICT_DEPS -and $env:KUN_STRICT_DEPS.Trim()) {
+        $strictArgs = @("-DKUN_STRICT_DEPS=$($env:KUN_STRICT_DEPS.Trim())")
     }
     Write-Host "[demo] configure preset=$Preset ..."
     if ($isMingw) {

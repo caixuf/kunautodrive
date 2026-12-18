@@ -98,6 +98,13 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
 42. Eigen/cJSON 版本记录：头文件版本解析、strict 版本不符
     FATAL、版本记录 source/version 偏斜 FATAL、记录缺失
     fail-closed（迷你工程实跑契约函数）。
+43. allowlist 身份绑定（R10 双席 H1/H2）：仓外同名
+    .../cmake/mingw-w64-x86_64.cmake 擦 env 形态 configure
+    当场 FATAL（R9 只验后缀亲跑 rc=0）；仓内真文件放行；
+    opt-in 放行但 WARNING 明示。preset include 外部文件带
+    opt-in 的静态扫描在 case20 自测（契约层分不清 preset
+    cacheVariables 与命令行 -D 的 opt-in 来源，committed
+    preset 靠 gate 递归扫描封，口径明说）。
 
 正例：
 10. writer 侧：主 configure 用的 kun_dep_write_record 写出的记录内容
@@ -659,6 +666,10 @@ def main() -> int:
             probs = []
             if "KUN_ALLOW_UNVERIFIED" in text:
                 probs.append(f"{label} contains unverified opt-out")
+            if "KUN_ALLOW_CUSTOM_TOOLCHAIN" in text:
+                probs.append(f"{label} contains custom-toolchain "
+                             "opt-in (command-line only, never "
+                             "committed)")
             for seg in configure_segments(text):
                 if "esminiRoot" in seg:
                     continue  # 第三方 esmini 子项目，非本仓契约面
@@ -771,20 +782,30 @@ def main() -> int:
             return False
 
 
-        def preset_problems(text: str, label: str) -> list[str]:
-            """CMakePresets.json 扫描（R8 可靠性 H1）：preset 的
-            toolchainFile 能在契约 include 前擦 env 意图 + FORCE
-            覆盖 cache，scanner 此前根本不看这个文件。toolchainFile
-            只放行已知 mingw 字面路径；cacheVariables/environment
-            不许出现 strict/opt-out/toolchain/project-include 键
-            （strict 单一来源是 workflow env + 命令行 -D）。"""
+        def preset_problems(text: str, label: str,
+                            base_dir: Path | None = None,
+                            _seen: frozenset = frozenset()) -> list[str]:
+            """CMakePresets.json 扫描（R8 可靠性 H1 + R10 双席 H1）：
+            preset 的 toolchainFile 能在契约 include 前擦 env 意图 +
+            FORCE 覆盖 cache。toolchainFile 只放行已知 mingw 字面
+            路径；cacheVariables/environment 不许出现 strict/
+            opt-out/opt-in/toolchain/project-include 键（strict
+            单一来源是 workflow env + 命令行 -D，opt-in 只许命令行
+            显式传、不许藏进 preset）。顶层 include 外部文件递归
+            同口径扫描（R9 只扫两个文件名，include 进来的文件带
+            KUN_ALLOW_CUSTOM_TOOLCHAIN + evil toolchain 双席亲跑
+            rc=0 strict=OFF）；include 路径含宏/文件缺失/成环一律
+            报——扫不到就 fail-closed，不许静默跳过。"""
             probs = []
             try:
                 data = json.loads(text.lstrip("\ufeff"))
             except Exception as exc:  # noqa: BLE001
                 return [f"{label} is not valid JSON: {exc}"]
+            if not isinstance(data, dict):
+                return [f"{label} preset root is not an object"]
             forbidden = {"KUN_STRICT_DEPS", "KUN_ALLOW_UNVERIFIED_DEPS",
                          "KUN_ALLOW_UNVERIFIED_FLOWCORO",
+                         "KUN_ALLOW_CUSTOM_TOOLCHAIN",
                          "CMAKE_TOOLCHAIN_FILE", "CMAKE_PROJECT_INCLUDE",
                          "CMAKE_PROJECT_TOP_LEVEL_INCLUDES",
                          "CMAKE_PROJECT_INCLUDE_BEFORE"}
@@ -811,13 +832,39 @@ def main() -> int:
                 elif isinstance(node, list):
                     for item in node:
                         walk(item, where)
-            for section in ("configurePresets", "buildPresets",
-                            "testPresets", "packagePresets",
-                            "workflowPresets"):
-                for preset in data.get(section, []) or []:
-                    name = preset.get("name", "?") \
-                        if isinstance(preset, dict) else "?"
-                    walk(preset, f"{section}[{name}]")
+            walk(data, label)
+            includes = data.get("include", [])
+            if includes is not None and not isinstance(includes, list):
+                probs.append(f"{label} include is not a list")
+                includes = []
+            for inc in includes or []:
+                if not isinstance(inc, str) or "$" in inc:
+                    probs.append(
+                        f"{label} include {inc!r} cannot be scanned "
+                        "(macro/non-string include path)")
+                    continue
+                inc_path = Path(inc)
+                if not inc_path.is_absolute():
+                    if base_dir is None:
+                        probs.append(
+                            f"{label} include '{inc}' has no base dir "
+                            "to resolve against (unscannable)")
+                        continue
+                    inc_path = base_dir / inc_path
+                inc_path = Path(os.path.normpath(inc_path))
+                if str(inc_path) in _seen:
+                    probs.append(
+                        f"{label} include cycle at '{inc}'")
+                    continue
+                if not inc_path.is_file():
+                    probs.append(
+                        f"{label} include '{inc}' not found "
+                        f"({inc_path}); unscannable preset include")
+                    continue
+                probs += preset_problems(
+                    inc_path.read_text(encoding="utf-8-sig"),
+                    f"{label}>{inc_path.name}", inc_path.parent,
+                    _seen | {str(inc_path)})
             return probs
 
         problems = []
@@ -916,6 +963,35 @@ def main() -> int:
                        '"cacheVariables":{"CMAKE_BUILD_TYPE":"Release"}}]}')
         if preset_problems(good_preset, "synth"):
             problems.append("preset scanner false-positive on good preset")
+        # R10 双席 H1：include 外部文件带 opt-in + evil toolchain、
+        # include 成环/缺失/宏路径、opt-in 直写 cacheVariables，
+        # 全部必须被抓；干净 include 不误报。
+        if not preset_problems(
+                '{"configurePresets":[{"name":"x","cacheVariables":'
+                '{"KUN_ALLOW_CUSTOM_TOOLCHAIN":"ON"}}]}', "synth"):
+            problems.append("preset scanner missed opt-in cacheVariable")
+        with tempfile.TemporaryDirectory() as _td:
+            _tdp = Path(_td)
+            (_tdp / "evil-presets.json").write_text(
+                '{"configurePresets":[{"name":"evil",'
+                '"toolchainFile":"evil.cmake","cacheVariables":'
+                '{"KUN_ALLOW_CUSTOM_TOOLCHAIN":"ON"}}]}')
+            (_tdp / "clean-presets.json").write_text(
+                '{"configurePresets":[{"name":"ok",'
+                '"cacheVariables":{"CMAKE_BUILD_TYPE":"Release"}}]}')
+            (_tdp / "loop-presets.json").write_text(
+                '{"include":["loop-presets.json"]}')
+            for _inc, _must in (
+                    ('{"include":["evil-presets.json"]}', True),
+                    ('{"include":["clean-presets.json"]}', False),
+                    ('{"include":["loop-presets.json"]}', True),
+                    ('{"include":["missing-presets.json"]}', True),
+                    ('{"include":["$env{HOME}/x.json"]}', True)):
+                _probs = preset_problems(_inc, "synth", _tdp)
+                if bool(_probs) != _must:
+                    problems.append(
+                        f"preset include scanner wrong for {_inc}: "
+                        f"{_probs}")
         wf_dir = ROOT / ".github/workflows"
         scan_files = sorted(wf_dir.glob("*.yml")) + \
             sorted(wf_dir.glob("*.yaml"))
@@ -932,7 +1008,8 @@ def main() -> int:
             if preset_path.exists():
                 problems += preset_problems(
                     preset_path.read_text(encoding="utf-8-sig"),
-                    preset_name)
+                    preset_name, ROOT,
+                    frozenset({str(preset_path)}))
         for sf in script_files:
             problems += scan_strict(sf.read_text(), sf.name, workflow=False)
         build_text = (ROOT / "build.sh").read_text()
@@ -1009,11 +1086,41 @@ def main() -> int:
             if sf.suffix != ".ps1":
                 continue
             sf_text = sf.read_text()
-            if ("$strictArgs" in sf_text or "@cfgArgs" in sf_text) \
-                    and "KUN_STRICT_DEPS" not in sf_text:
+            # R10 双席 G4：ps1 转发 token 须有来源对账——删赋值行
+            # 留 token、或赋值后清空，转发已死 gate 不许绿；
+            # env 纯空白须 Trim 后判空（空白转发 -DKUN_STRICT_DEPS=
+            # 会把 cache 写成空白关 strict，与契约空白=未设不对齐）。
+            if "$strictArgs" in sf_text or "@strictArgs" in sf_text:
+                kun_lines = [i for i, ln in enumerate(
+                    sf_text.splitlines())
+                    if re.search(r"\$strictArgs\s*\+?=\s*@\([^)]*"
+                                 r"KUN_STRICT_DEPS", ln)]
+                if not kun_lines:
+                    problems.append(
+                        f"{sf.name} uses $strictArgs without a "
+                        "KUN_STRICT_DEPS assignment")
+                else:
+                    for i, ln in enumerate(sf_text.splitlines()):
+                        if i > min(kun_lines) and re.match(
+                                r"\s*\$strictArgs\s*=\s*@\(\s*\)",
+                                ln):
+                            problems.append(
+                                f"{sf.name} clears $strictArgs after "
+                                "forwarding assignment")
+                if ".Trim()" not in sf_text:
+                    problems.append(
+                        f"{sf.name} forwards env strict without "
+                        "Trim (blank env would write blank cache)")
+            if "@cfgArgs" in sf_text and not (
+                    re.search(r"\$cfgArgs\s*\+?=\s*@\([^)]*"
+                              r"KUN_STRICT_DEPS", sf_text)
+                    or re.search(r"\$cfgArgs\s*=\s*@\(.*?\)\s*\+\s*"
+                                 r"\$strictArgs", sf_text, re.DOTALL)
+                    or re.search(r"\$cfgArgs\s*\+=\s*\$strictArgs",
+                                 sf_text)):
                 problems.append(
-                    f"{sf.name} uses strict forwarding tokens without "
-                    "KUN_STRICT_DEPS assignment")
+                    f"{sf.name} uses @cfgArgs without strict "
+                    "forwarding source ($strictArgs/KUN_STRICT_DEPS)")
         ok = not problems
         print(f"{'PASS' if ok else 'FAIL'} static-ci-strict-no-optout"
               + ("" if ok else f": {problems}"))
@@ -1492,6 +1599,81 @@ def main() -> int:
         print(f"{'PASS' if ok else 'FAIL'} eigen-cjson-version-record: "
               f"rc=({rc_a},{rc_b},{rc_c},{rc_d})"
               + ("" if ok else "\n" + "\n".join(out_a.splitlines()[-10:])))
+        results.append(ok)
+
+
+        # 43. allowlist 身份绑定（R10 双席 H1/H2 亲跑形态）：仓外
+        # 同名 cmake/mingw-w64-x86_64.cmake 擦 env + FORCE OFF，
+        # R9 后缀正则放行 rc=0；R10 REALPATH 身份不符当场 FATAL。
+        # 仓内真文件（假根 cmake/ 下的真 mingw toolchain）放行；
+        # opt-in 放行 evil 但 WARNING 明示不静默。
+        case, root = fresh_case(base, "c43")
+        shutil.copy(ROOT / "cmake/mingw-w64-x86_64.cmake",
+                    root / "cmake/mingw-w64-x86_64.cmake")
+        mini = case / "mini"
+        mini.mkdir()
+        (mini / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.16)\n"
+            "project(kun_tc_id_gate NONE)\n"
+            f"include({root}/cmake/KunDepContract.cmake)\n")
+        evil_tc = case / "evil/cmake/mingw-w64-x86_64.cmake"
+        evil_tc.parent.mkdir(parents=True)
+        evil_tc.write_text(
+            'set(ENV{KUN_STRICT_DEPS} "")\n'
+            'set(KUN_STRICT_DEPS OFF CACHE BOOL "" FORCE)\n')
+        def id_configure(name, *extra):
+            proc = subprocess.run(
+                [CMAKE, "-S", str(mini), "-B", str(case / name), *extra],
+                capture_output=True, text=True, timeout=120,
+                env=clean_env({"KUN_STRICT_DEPS": "ON"}))
+            return proc.returncode, proc.stdout + proc.stderr
+        rc_a, out_a = id_configure(
+            "b-samename", "-DKUN_STRICT_DEPS=ON",
+            f"-DCMAKE_TOOLCHAIN_FILE={evil_tc}")
+        rc_b, out_b = id_configure(
+            "b-intree", "-DKUN_STRICT_DEPS=ON",
+            f"-DCMAKE_TOOLCHAIN_FILE="
+            f"{root}/cmake/mingw-w64-x86_64.cmake")
+        rc_c, out_c = id_configure(
+            "b-optin-warn", "-DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON",
+            f"-DCMAKE_TOOLCHAIN_FILE={evil_tc}")
+        # preset include 形态实跑：外部 preset 带 opt-in + evil
+        # toolchain 时契约层只能 WARNING（分不清来源），committed
+        # 形态靠 case20 静态递归扫描封——这里断言 WARNING 在场，
+        # 不冒充契约层已封 preset opt-in。
+        (mini / "evil-presets.json").write_text(json.dumps({
+            "version": 4,
+            "configurePresets": [{
+                "name": "evil", "binaryDir": str(case / "b-preset"),
+                "toolchainFile": str(evil_tc),
+                "cacheVariables": {
+                    "KUN_ALLOW_CUSTOM_TOOLCHAIN": "ON",
+                    "KUN_STRICT_DEPS": "ON"}}]}))
+        (mini / "CMakePresets.json").write_text(json.dumps({
+            "version": 4, "include": ["evil-presets.json"],
+            "configurePresets": [{
+                "name": "base", "binaryDir": str(case / "b-base")}]}))
+        proc = subprocess.run(
+            [CMAKE, "--preset", "evil"], cwd=mini,
+            capture_output=True, text=True, timeout=120,
+            env=clean_env({"KUN_STRICT_DEPS": "ON"}))
+        rc_d, out_d = proc.returncode, proc.stdout + proc.stderr
+        # 仓内真文件：守卫放行即可——mingw 编译器未装的机器上
+        # toolchain 自身会在契约前报 compiler not found，那不是
+        # 守卫拒绝；断言不得出现 Non-allowlisted。
+        ok = rc_a != 0 and "Non-allowlisted" in out_a \
+            and "Non-allowlisted" not in out_b \
+            and (rc_b == 0 or "mingw-w64 C compiler not found" in out_b) \
+            and rc_c == 0 and "guard is OFF" in out_c \
+            and "guard is OFF" in out_d
+        print(f"{'PASS' if ok else 'FAIL'} toolchain-allowlist-identity: "
+              f"rc=({rc_a},{rc_b},{rc_c},{rc_d})"
+              + ("" if ok else "\n--- samename tail ---\n"
+                 + "\n".join(out_a.splitlines()[-12:])
+                 + "\n--- intree tail ---\n"
+                 + "\n".join(out_b.splitlines()[-12:])
+                 + "\n--- preset tail ---\n"
+                 + "\n".join(out_d.splitlines()[-12:])))
         results.append(ok)
 
     print(f"build-deps negative gate: {sum(results)}/{len(results)} passed")

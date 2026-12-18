@@ -37,6 +37,13 @@
 #      toolchain / project-include 在此直接 FATAL，确需自定义 toolchain
 #      显式 -DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON（可 grep 的选择，且其
 #      内容不许动 KUN_STRICT_DEPS 仍靠 gate 扫 presets/scripts 纵深）。
+#      R10 身份绑定：allowlist 不再只验路径后缀（仓外同名
+#      .../cmake/mingw-w64-x86_64.cmake 曾照样放行擦 env，双席亲跑
+#      实锤），REALPATH 后必须与本契约同目录的仓内 mingw toolchain
+#      真实路径相等才放行；opt-in 本身进 gate 禁止清单（preset
+#      include 外部文件、workflow、scripts 都不许出现），且 opt-in
+#      在场时每次 configure WARNING 明示（进 cache 后持续放行，
+#      与 unverified opt-out 同口径，不静默）。
 #      Eigen/cJSON（R9 第二块第一刀）：系统版此前任意版本静默优先、
 #      主/插件各选各的。现版本单源钉死（Eigen 3.4.0 / cJSON 1.7.17，
 #      与 FetchContent/下载口径一致），实际版本从头文件宏解析，
@@ -125,25 +132,61 @@ endif()
 
 # toolchain / project-include 守卫（R9，见文件头）：这两类文件在
 # project() 期、本契约 include 之前执行，能擦 env 意图 + FORCE 覆盖
-# cache，是 env/cache 对账的盲区。只放行仓内已知 mingw toolchain；
-# 其余一律 FATAL，自定义 toolchain 须显式 opt-in。
+# cache，是 env/cache 对账的盲区。只放行仓内已知 mingw toolchain
+# （R10：REALPATH 身份相等，不是路径后缀同名）；其余一律 FATAL，
+# 自定义 toolchain 须显式 opt-in 且每次 WARNING 明示。
 option(KUN_ALLOW_CUSTOM_TOOLCHAIN
   "Allow a non-allowlisted CMAKE_TOOLCHAIN_FILE / CMAKE_PROJECT_INCLUDE (can override KUN_STRICT_DEPS before the contract runs)" OFF)
+if(KUN_ALLOW_CUSTOM_TOOLCHAIN)
+  message(WARNING
+    "KUN_ALLOW_CUSTOM_TOOLCHAIN=ON: toolchain/project-include guard "
+    "is OFF for this build directory (the opt-in persists in "
+    "CMakeCache.txt; pass -DKUN_ALLOW_CUSTOM_TOOLCHAIN=OFF or delete "
+    "the cache to re-arm). A custom toolchain runs before the "
+    "dependency contract and can erase the KUN_STRICT_DEPS "
+    "environment intent; CI/presets/scripts must never set this "
+    "(gate-enforced).")
+endif()
 if(NOT KUN_ALLOW_CUSTOM_TOOLCHAIN)
   if(CMAKE_TOOLCHAIN_FILE)
-    string(REPLACE "\\" "/" _kun_tc "${CMAKE_TOOLCHAIN_FILE}")
-    if(NOT _kun_tc MATCHES "(^|/)cmake/mingw-w64-x86_64\\.cmake$")
+    # 身份绑定：候选是本契约同目录的仓内文件（主工程/插件/Lanelet2
+    # 三处 include 的都是 <repo>/cmake/KunDepContract.cmake，
+    # CMAKE_CURRENT_LIST_DIR 即仓内 cmake/）。给定路径按 CMake 自身
+    # 口径绝对化（相对路径相对顶层 source dir 解析，实测
+    # CMAKE_TOOLCHAIN_FILE 变量已被 CMake 绝对化、cache 里保留
+    # 原样）再 REALPATH（解符号链接与 ..），与候选真实路径相等
+    # 才算仓内文件；仓外同名后缀、拷贝、硬链接都不放行。只用
+    # source 口径不用 binary/cwd：多口径任一命中会让「实际加载的
+    # 是 A、按另一口径算成仓内 B」蒙混过关。
+    get_filename_component(_kun_tc_allow
+      "${CMAKE_CURRENT_LIST_DIR}/mingw-w64-x86_64.cmake" REALPATH)
+    get_filename_component(_kun_tc_abs "${CMAKE_TOOLCHAIN_FILE}"
+      ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    get_filename_component(_kun_tc_real "${_kun_tc_abs}" REALPATH)
+    string(REPLACE "\\" "/" _kun_tc_real "${_kun_tc_real}")
+    string(REPLACE "\\" "/" _kun_tc_allow_cmp "${_kun_tc_allow}")
+    set(_kun_tc_ok FALSE)
+    if(_kun_tc_real STREQUAL _kun_tc_allow_cmp)
+      set(_kun_tc_ok TRUE)
+    endif()
+    if(NOT _kun_tc_ok)
       message(FATAL_ERROR
         "Non-allowlisted CMAKE_TOOLCHAIN_FILE '${CMAKE_TOOLCHAIN_FILE}' "
         "refused: a toolchain file runs before the dependency contract "
         "and can erase the KUN_STRICT_DEPS environment intent and "
-        "FORCE-override the cache (preset toolchainFile form). Use the "
-        "in-tree cmake/mingw-w64-x86_64.cmake, or pass "
+        "FORCE-override the cache (preset toolchainFile form). Only "
+        "the in-tree cmake/mingw-w64-x86_64.cmake itself is "
+        "allowlisted (real-path identity, not a same-named file "
+        "elsewhere). Use it, or pass "
         "-DKUN_ALLOW_CUSTOM_TOOLCHAIN=ON as an explicit, greppable "
         "choice for a custom toolchain that does not touch "
         "KUN_STRICT_DEPS.")
     endif()
-    unset(_kun_tc)
+    unset(_kun_tc_allow)
+    unset(_kun_tc_ok)
+    unset(_kun_tc_abs)
+    unset(_kun_tc_real)
+    unset(_kun_tc_allow_cmp)
   endif()
   foreach(_kun_inc_var CMAKE_PROJECT_INCLUDE
       CMAKE_PROJECT_TOP_LEVEL_INCLUDES CMAKE_PROJECT_INCLUDE_BEFORE)
