@@ -1274,6 +1274,31 @@ static void test_perception_contract_r6(void) {
                       "freq upper bound inclusive");
             ASSERT_EQ(perception_frequency_ok(200.1), 0,
                       "freq above max rejected");
+            /* R14 int 频率面/周期单源/score 域 */
+            ASSERT_EQ(perception_frequency_int_ok(1), 1,
+                      "int freq lower bound inclusive");
+            ASSERT_EQ(perception_frequency_int_ok(200), 1,
+                      "int freq upper bound inclusive");
+            ASSERT_EQ(perception_frequency_int_ok(0), 0,
+                      "int freq zero rejected");
+            ASSERT_EQ(perception_frequency_int_ok(100000), 0,
+                      "int freq huge rejected no busy loop");
+            ASSERT_EQ(perception_period_us(10.0, 20.0), 100000,
+                      "period us from hz");
+            ASSERT_EQ(perception_period_us(1e-12, 20.0), 50000,
+                      "period us tiny hz falls back no overflow");
+            ASSERT_EQ(perception_period_us(100000.0, 10.0), 100000,
+                      "period us huge hz falls back");
+            ASSERT_EQ(perception_period_ms(10, 20), 100,
+                      "period ms from hz");
+            ASSERT_EQ(perception_period_ms(100000, 10), 100,
+                      "period ms huge hz falls back not zero");
+            ASSERT_EQ(perception_score_ok(0.0f), 1, "score 0 ok");
+            ASSERT_EQ(perception_score_ok(1.0f), 1, "score 1 ok");
+            ASSERT_EQ(perception_score_ok(1e30f), 0,
+                      "score huge rejected");
+            ASSERT_EQ(perception_score_ok(NAN), 0,
+                      "score NaN rejected");
             ASSERT_EQ(perception_bev_range_ok(60.0, 20.0), 1,
                       "bev range default ok");
             ASSERT_EQ(perception_bev_range_ok(1e308, 20.0), 0,
@@ -3161,6 +3186,57 @@ static void test_radar_post_merge_dedupes_and_appends(void) {
     ASSERT_EQ(out.degraded & PERCEPTION_DEGRADED_TRUNCATED, 0,
               "all-duplicate is not truncation");
     ASSERT_EQ(radar_merge_into_obstacles(NULL, &out, 2.5f), 0, "null radar → 0");
+    /* R14 雷达截断位合并传播：源已截断全重复也置位，
+     * 输入 count 超容量置位，恢复干净帧不置位。 */
+    {
+        ObstacleList main_list;
+        memset(&main_list, 0, sizeof(main_list));
+        main_list.count = 1;
+        main_list.obstacles[0].x = 10.0f;
+        ObstacleList trunc_radar;
+        memset(&trunc_radar, 0, sizeof(trunc_radar));
+        trunc_radar.count = 1;
+        trunc_radar.obstacles[0].x = 10.0f;  /* 全重复 */
+        trunc_radar.degraded = PERCEPTION_DEGRADED_TRUNCATED;
+        ASSERT_EQ(radar_merge_into_obstacles(
+                      &trunc_radar, &main_list, 2.5f), 0,
+                  "truncated radar all duplicate adds nothing");
+        ASSERT((main_list.degraded &
+                PERCEPTION_DEGRADED_TRUNCATED) != 0,
+               "source truncated bit propagates on merge");
+        memset(&main_list, 0, sizeof(main_list));
+        trunc_radar.degraded = 0;
+        trunc_radar.count = 200;  /* 超 ObstacleList 容量 */
+        for (int i = 0; i < 128; i++)
+            trunc_radar.obstacles[i].x = 30.0f;
+        ASSERT_EQ(radar_merge_into_obstacles(
+                      &trunc_radar, &main_list, 0.0f), 1,
+                  "over-capacity radar count clamped merge");
+        ASSERT((main_list.degraded &
+                PERCEPTION_DEGRADED_TRUNCATED) != 0,
+               "over-capacity radar input truncation visible");
+        memset(&main_list, 0, sizeof(main_list));
+        trunc_radar.count = 1;
+        ASSERT_EQ(radar_merge_into_obstacles(
+                      &trunc_radar, &main_list, 0.0f), 1,
+                  "clean radar merge recovers");
+        ASSERT_EQ(main_list.degraded &
+                      PERCEPTION_DEGRADED_TRUNCATED, 0,
+                  "clean merge no truncated bit");
+        /* count=65 雷达帧经转换并入空主帧（评审原形态） */
+        RadarFrame rf;
+        memset(&rf, 0, sizeof(rf));
+        rf.count = 65;
+        for (int i = 0; i < RADAR_MAX_TARGETS; i++)
+            rf.targets[i].range_m = 10.0f + (float)i;
+        ObstacleList radar_obs;
+        radar_frame_to_obstacles(&rf, 120.0, &radar_obs);
+        memset(&main_list, 0, sizeof(main_list));
+        radar_merge_into_obstacles(&radar_obs, &main_list, 0.0f);
+        ASSERT((main_list.degraded &
+                PERCEPTION_DEGRADED_TRUNCATED) != 0,
+               "65-target radar truncation survives merge");
+    }
     PASS();
 }
 

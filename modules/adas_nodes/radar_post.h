@@ -150,12 +150,29 @@ static inline uint32_t radar_merge_into_obstacles(const ObstacleList* radar,
     if (!(dedupe_radius_m >= 0.0f)) dedupe_radius_m = 0.0f;
     const float r2 = dedupe_radius_m * dedupe_radius_m;
 
+    /* R14 截断位合并传播：源雷达帧已截断（量测超
+     * RADAR_MAX_TARGETS）时主帧即部分证据，TRUNCATED
+     * 位无条件并入——不以 added>0 为条件（全重复但
+     * 源已截断仍是部分帧，不得冒充完整场景）。输入
+     * count 超 ObstacleList 容量同置位，超容量目标
+     * 不静默丢弃。 */
+    if ((radar->degraded & PERCEPTION_DEGRADED_TRUNCATED) ||
+        radar->count > RADAR_OBSTACLE_CAPACITY ||
+        out->count > RADAR_OBSTACLE_CAPACITY) {
+        out->degraded = (uint8_t)(out->degraded |
+                                  PERCEPTION_DEGRADED_TRUNCATED);
+    }
     uint32_t added = 0;
     for (uint32_t i = 0; i < radar->count && i < RADAR_OBSTACLE_CAPACITY; i++) {
         const Obstacle* cand = &radar->obstacles[i];
 
         int duplicate = 0;
-        for (uint32_t k = 0; k < out->count; k++) {
+        /* 去重扫描只读容量内槽位；added 追加后 count
+         * 增长，扫描界随当前 count（封顶容量）。 */
+        const uint32_t scan_count =
+            out->count < RADAR_OBSTACLE_CAPACITY
+                ? out->count : (uint32_t)RADAR_OBSTACLE_CAPACITY;
+        for (uint32_t k = 0; k < scan_count; k++) {
             const Obstacle* have = &out->obstacles[k];
             const float dx = cand->x - have->x;
             const float dy = cand->y - have->y;

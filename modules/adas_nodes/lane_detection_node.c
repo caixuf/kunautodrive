@@ -34,6 +34,7 @@
 #include "discovery.h"
 #include "logger.h"
 #include <cjson/cJSON.h>
+#include "perception_params.h"  /* R14 params 入口单源 */
 
 #include <math.h>
 #include <pthread.h>
@@ -246,9 +247,7 @@ static int lane_detection_execute(TaskBase* task) {
     /* R13 频率纵深：域外（params 入口已拒绝，此处防
      * 直调/内存损坏）回默认 10Hz，极小值不强转溢出
      * 近乎永睡、极大值不忙等。 */
-    long period_us = perception_frequency_ok(g.frequency_hz)
-        ? (long)(1000000.0 / g.frequency_hz)
-        : 100000L;  /* default 10 Hz */
+    long period_us = perception_period_us(g.frequency_hz, 10.0);
 
     while (!task->should_stop) {
         usleep((unsigned long)period_us);
@@ -407,59 +406,24 @@ static int lane_detection_init(MessageBus* bus, Transport* transport,
     g.lane_width = 3.5;
     g.lane_count = 2;
 
-    /* R13 params 入口（契约 §11，与 perception/bev 同
-     * 口径）：非空须合法 JSON 对象、键不重复、只认
-     * frequency_hz 且 [1,200]Hz。旧口径任意值静默接受
-     * ——0.5Hz 帧间恒判陈旧、1e-12 period 强转溢出
-     * 近乎永睡、拼错键静默回默认。写错 init 失败点名，
-     * 在订阅/广告之前拒绝。 */
-    if (params_json && params_json[0] != '\0') {
+    /* R13 params 入口（契约 §11，R14 迁共享单源）：
+     * 非空须合法 JSON 对象、键不重复、只认
+     * frequency_hz 且 [1,200]Hz，写错 init 失败
+     * 点名，在订阅/广告之前拒绝。 */
+    {
         static const char* const kKnown[] = { "frequency_hz" };
-        const char* end = NULL;
-        cJSON* p = cJSON_ParseWithOpts(params_json, &end, 1);
-        if (!p || !cJSON_IsObject(p)) {
-            LOG_ERROR("lane_detection",
-                      "params_json must be a JSON object: %.64s",
-                      params_json);
-            cJSON_Delete(p);
+        cJSON* p = NULL;
+        if (!perception_params_parse_object(
+                "lane_detection", params_json, kKnown,
+                sizeof(kKnown) / sizeof(kKnown[0]), &p))
             return -1;
+        if (p) {
+            int ok = perception_params_frequency(
+                "lane_detection", p, "frequency_hz",
+                &g.frequency_hz);
+            cJSON_Delete(p);
+            if (!ok) return -1;
         }
-        int ok = 1;
-        for (cJSON* c = p->child; c && ok; c = c->next) {
-            if (!c->string ||
-                !perception_param_key_known(
-                    c->string, kKnown,
-                    sizeof(kKnown) / sizeof(kKnown[0]))) {
-                LOG_ERROR("lane_detection", "unknown params key: %s",
-                          c->string ? c->string : "(null)");
-                ok = 0;
-                break;
-            }
-            for (cJSON* d = c->next; d; d = d->next) {
-                if (d->string && strcmp(c->string, d->string) == 0) {
-                    LOG_ERROR("lane_detection",
-                              "duplicate params key: %s", c->string);
-                    ok = 0;
-                    break;
-                }
-            }
-        }
-        cJSON* j = cJSON_GetObjectItemCaseSensitive(p, "frequency_hz");
-        if (ok && j) {
-            if (!cJSON_IsNumber(j) ||
-                !perception_param_number_ok(
-                    j->valuedouble, PERCEPTION_FREQ_MIN_HZ,
-                    PERCEPTION_FREQ_MAX_HZ, 0, 0) ||
-                !perception_frequency_ok(j->valuedouble)) {
-                LOG_ERROR("lane_detection",
-                          "params frequency_hz out of range/type");
-                ok = 0;
-            } else {
-                g.frequency_hz = j->valuedouble;
-            }
-        }
-        cJSON_Delete(p);
-        if (!ok) return -1;
     }
 
     /* Subscribe to road geometry and vehicle state.

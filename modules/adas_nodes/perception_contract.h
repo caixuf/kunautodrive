@@ -247,10 +247,16 @@
  *      必须真接线（perception 的 frequency_hz/
  *      dbscan_min_pts/lm_max_age_us 曾被静默忽略），
  *      接不上的键不许进已知键表冒充支持。频率下界
- *      （R12）：frequency_hz/lidar_rate_hz ∈[1,200]Hz
+ *      （R12，R14 铺满全部出口）：frequency_hz/
+ *      lidar_rate_hz/publish_hz/fps/scan_hz ∈[1,200]Hz
  *      ——health 窗 1s，<1Hz 周期必超窗、节点在帧间
- *      恒判 -1，且 bev double 频率 1e-12 时 period
- *      强转溢出/近乎永睡，init 失败点名不静默接受。
+ *      恒判 -1，且 double 频率 1e-12 时 period 强转
+ *      溢出/近乎永睡、int 频率 100000 时 period 塌缩
+ *      忙等，init 失败点名不静默接受。perception/
+ *      bev/lane/inference/traffic_light/traversability/
+ *      stereo_camera/lidar_driver 八出口同口径，周期
+ *      换算单源 perception_period_us/ms（域外纵深回
+ *      默认，不产溢出/零周期）。
  *      量程类键同理有量级下界（lidar/radar max_range
  *      ≥1m、dbscan_eps≥0.01m、fov≥1°），极小正数
  *      把全部量测判量程外发确证空帧与写错同形。
@@ -611,6 +617,37 @@ static inline int perception_floats_finite(const float* v, size_t n) {
 static inline int perception_frequency_ok(double hz) {
     return isfinite(hz) && hz >= PERCEPTION_FREQ_MIN_HZ &&
            hz <= PERCEPTION_FREQ_MAX_HZ;
+}
+/* R14 int 频率面同口径：publish_hz/fps/scan_hz 等
+ * int 键与 double frequency_hz 同域 [1,200]，上界
+ * 防 period 塌缩忙等（100000Hz 时 period_us=10、
+ * period_ms=0），下界防永睡。 */
+static inline int perception_frequency_int_ok(int hz) {
+    return perception_frequency_ok((double)hz);
+}
+/* R14 周期换算单源：域外频率纵深回默认（默认本身
+ * 域外回 10Hz），不产溢出/零/负周期。各出口
+ * set_params/execute 不许再手抄 1e6/hz 公式分叉。 */
+static inline long perception_period_us(double hz,
+                                        double fallback_hz) {
+    double use = perception_frequency_ok(hz) ? hz
+               : perception_frequency_ok(fallback_hz)
+                     ? fallback_hz : 10.0;
+    return (long)(1000000.0 / use);
+}
+static inline long perception_period_ms(int hz,
+                                        int fallback_hz) {
+    int use = perception_frequency_int_ok(hz) ? hz
+            : perception_frequency_int_ok(fallback_hz)
+                  ? fallback_hz : 10;
+    return 1000L / (long)use;
+}
+/* R14 postprocess score 域：BoundingBox3D.score 是
+ * 已归一置信度 [0,1]（非热图毛值），超域/非有限
+ * 是模型损坏，整帧拒绝不直入 Obstacle.confidence
+ * （score=1e30 钳/直发假目标与热图毛值同族）。 */
+static inline int perception_score_ok(float score) {
+    return isfinite(score) && score >= 0.0f && score <= 1.0f;
 }
 static inline int perception_bev_range_ok(double range_x,
                                           double range_y_half) {

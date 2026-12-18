@@ -5,6 +5,7 @@
 
 #include "obstacle_detection_postprocess.h"
 #include "road_geometry.h"
+#include "perception_contract.h"  /* R14 score/heading/截断单源 */
 
 #include <algorithm>
 #include <cmath>
@@ -105,15 +106,56 @@ std::vector<Point2D> GetBoxVertices2D(const BoundingBox3D& box) {
     return pts;
 }
 
+/* R14 候选值域门：score 已归一 [0,1]、heading 量级帽、
+ * det 字段域（perception_det_domain_ok 单源，world_y 以
+ * 车体系 y 代入更严）。任一超域整帧拒绝——有限极大
+ * score/速度/尺寸不钳成貌似合理假目标。heading 先过
+ * 量级帽、归一化后才进 det 域 ±π 判定。 */
+bool CandidateDomainOk(const BoundingBox3D& box) {
+    if (!perception_score_ok(box.score)) return false;
+    if (!perception_heading_ok((double)box.heading)) return false;
+    double heading_norm = 0.0;
+    if (!perception_heading_normalize((double)box.heading,
+                                      &heading_norm))
+        return false;
+    if (box.class_id < 0 || box.class_id > 3) return false;
+    return perception_det_domain_ok(
+        box.x, box.y, box.vx, box.vy, box.width, box.length,
+        box.score, box.y, box.z, box.height,
+        (float)heading_norm) != 0;
+}
+
 } // namespace
 
 ObstacleDetectionPostprocess::ObstacleDetectionPostprocess() = default;
 
 bool ObstacleDetectionPostprocess::Init(const PostprocessConfig& config) {
-    config_ = config;
-    if (config_.track_match_dist_m <= 0.0f) {
-        config_.track_match_dist_m = 2.5f;
+    /* R14 配置域门：阈值/容量/外参/车道几何写错
+     * Init 失败，不静默回默认或带病上岗。max_output
+     * 超 ObstacleList 128 槽旧口径 Populate 越界写；
+     * sensor_yaw 极大旧口径 Transform while 死循环。 */
+    if (!perception_score_ok(config.score_threshold) ||
+        !perception_score_ok(config.nms_iou_threshold) ||
+        config.max_candidates < 1 || config.max_candidates > 4096 ||
+        config.max_output_boxes < 1 || config.max_output_boxes > 128 ||
+        !std::isfinite(config.track_match_dist_m) ||
+        config.track_match_dist_m <= 0.0f ||
+        config.track_match_dist_m > 100.0f ||
+        !std::isfinite(config.extrinsic.sensor_dx) ||
+        !std::isfinite(config.extrinsic.sensor_dy) ||
+        !std::isfinite(config.extrinsic.sensor_dz) ||
+        std::abs(config.extrinsic.sensor_dx) > 100.0f ||
+        std::abs(config.extrinsic.sensor_dy) > 100.0f ||
+        std::abs(config.extrinsic.sensor_dz) > 100.0f ||
+        !perception_heading_ok((double)config.extrinsic.sensor_yaw) ||
+        !perception_road_geometry_ok(
+            (double)config.default_lane_geo.num_lanes,
+            config.default_lane_geo.lane_width) ||
+        (config.default_lane_geo.road_oneway != 0 &&
+         config.default_lane_geo.road_oneway != 1)) {
+        return false;
     }
+    config_ = config;
     active_tracks_.clear();
     next_track_id_ = 1;
     latency_ms_ = 0.0;
@@ -219,91 +261,128 @@ void ObstacleDetectionPostprocess::ApplyNMS(std::vector<BoundingBox3D>& candidat
     candidates = std::move(selected);
 }
 
-void ObstacleDetectionPostprocess::ExtractCandidates(const inference::TensorOutput& output,
-                                                   std::vector<BoundingBox3D>& candidates,
-                                                   LaneGeometry& extracted_lane_geo) {
+bool ObstacleDetectionPostprocess::ExtractCandidates(
+        const inference::TensorOutput& output,
+        std::vector<BoundingBox3D>& candidates,
+        LaneGeometry& extracted_lane_geo,
+        bool& truncated) {
     candidates.clear();
-    extracted_lane_geo = config_.default_lane_geo;
+    truncated = false;
+    /* 入参车道几何为基底（Process 显式 lane_geo 不得被默认覆盖）。 */
 
-    // 1. Check for standard 3D bounding box tensor ("boxes_3d", "detections", or "boxes")
+    /* 1. boxes 张量：缺席/形状损坏是模型失败（整帧
+     * 拒绝），不冒充确证空场景。布局只认 7/9/11 列，
+     * rank 只认 [N,F] 或 [1,N,F]，数据元素数须与
+     * 形状逐字对账（旧口径 rank>=2 截读、数据不足
+     * 越界读、n_feats<7 造默认盒）。 */
     const inference::Tensor* boxes_tensor = output.GetTensor("boxes_3d");
     if (!boxes_tensor) boxes_tensor = output.GetTensor("detections");
     if (!boxes_tensor) boxes_tensor = output.GetTensor("boxes");
     if (!boxes_tensor && output.Size() > 0) boxes_tensor = output.GetTensor(0);
+    if (!boxes_tensor) return false;
 
-    if (boxes_tensor && boxes_tensor->Rank() >= 2) {
-        const auto& shape = boxes_tensor->Shape();
-        int64_t n_boxes = shape[shape.size() - 2];
-        int64_t n_feats = shape.back();
-        const float* data = boxes_tensor->RawData();
+    const auto& shape = boxes_tensor->Shape();
+    int64_t n_boxes = 0;
+    int64_t n_feats = 0;
+    if (shape.size() == 2) {
+        n_boxes = shape[0];
+        n_feats = shape[1];
+    } else if (shape.size() == 3 && shape[0] == 1) {
+        n_boxes = shape[1];
+        n_feats = shape[2];
+    } else {
+        return false;
+    }
+    if (n_boxes < 0 || (n_feats != 7 && n_feats != 9 && n_feats != 11))
+        return false;
+    if (n_boxes > 0 &&
+        boxes_tensor->Data().size() !=
+            static_cast<size_t>(n_boxes) *
+                static_cast<size_t>(n_feats))
+        return false;
+    const float* data = boxes_tensor->RawData();
+    if (n_boxes > 0 && !data) return false;
 
-        for (int64_t i = 0; i < n_boxes; ++i) {
-            const float* row = data + i * n_feats;
-            BoundingBox3D box;
-            if (n_feats >= 11) {
-                // Layout: [x, y, z, width, length, height, heading, vx, vy, score, class_id]
-                box.x = row[0];
-                box.y = row[1];
-                box.z = row[2];
-                box.width = row[3];
-                box.length = row[4];
-                box.height = row[5];
-                box.heading = row[6];
-                box.vx = row[7];
-                box.vy = row[8];
-                box.score = row[9];
-                box.class_id = static_cast<int>(std::round(row[10]));
-            } else if (n_feats >= 9) {
-                // Layout: [x, y, z, width, length, height, heading, score, class_id]
-                box.x = row[0];
-                box.y = row[1];
-                box.z = row[2];
-                box.width = row[3];
-                box.length = row[4];
-                box.height = row[5];
-                box.heading = row[6];
-                box.score = row[7];
-                box.class_id = static_cast<int>(std::round(row[8]));
-            } else if (n_feats >= 7) {
-                box.x = row[0];
-                box.y = row[1];
-                box.z = row[2];
-                box.width = row[3];
-                box.length = row[4];
-                box.height = row[5];
-                box.score = row[6];
-                box.class_id = 0;
-            }
-            candidates.push_back(box);
+    /* 超 max_candidates 截断显形（truncated 回填）；
+     * 超容量行仍逐行过 score/heading/class 毛值门，
+     * 毒行不被截断吞掉整帧放行（同 bev_post R14）。 */
+    if (n_boxes > config_.max_candidates) truncated = true;
+    candidates.reserve(static_cast<size_t>(
+        std::min<int64_t>(n_boxes, config_.max_candidates)));
+    for (int64_t i = 0; i < n_boxes; ++i) {
+        const float* row = data + i * n_feats;
+        BoundingBox3D box;
+        float class_raw = 0.0f;
+        if (n_feats == 11) {
+            box.x = row[0]; box.y = row[1]; box.z = row[2];
+            box.width = row[3]; box.length = row[4];
+            box.height = row[5]; box.heading = row[6];
+            box.vx = row[7]; box.vy = row[8];
+            box.score = row[9]; class_raw = row[10];
+        } else if (n_feats == 9) {
+            box.x = row[0]; box.y = row[1]; box.z = row[2];
+            box.width = row[3]; box.length = row[4];
+            box.height = row[5]; box.heading = row[6];
+            box.score = row[7]; class_raw = row[8];
+        } else {  /* 7 列无 heading/速度/class */
+            box.x = row[0]; box.y = row[1]; box.z = row[2];
+            box.width = row[3]; box.length = row[4];
+            box.height = row[5]; box.score = row[6];
         }
+        /* class 毛值先验后 cast：round(1e30) 强转 UB。 */
+        if (!std::isfinite(class_raw) ||
+            class_raw != std::round(class_raw) ||
+            class_raw < 0.0f || class_raw > 3.0f)
+            return false;
+        box.class_id = static_cast<int>(class_raw);
+        /* score/heading 毛值全行扫描（含低分行与超
+         * 容量行）：NaN score 旧口径穿透 FilterByScore
+         * （NaN<threshold 为假）直入 confidence。 */
+        if (!perception_score_ok(box.score) ||
+            !perception_heading_ok((double)box.heading))
+            return false;
+        if (i < config_.max_candidates)
+            candidates.push_back(box);
     }
 
-    // 2. Extract lane geometry tensor if available ("lane_geometry", "lanes")
+    /* 2. lane geometry 张量（可选）：在场须形状/数据
+     * 对账且系数有限，损坏不静默回默认车道。 */
     const inference::Tensor* lane_t = output.GetTensor("lane_geometry");
     if (!lane_t) lane_t = output.GetTensor("lanes");
-    if (lane_t && lane_t->Rank() >= 2) {
-        const auto& shape = lane_t->Shape();
-        int64_t num_lanes = shape[shape.size() - 2];
-        int64_t num_coeffs = shape.back();
+    if (lane_t) {
+        const auto& lshape = lane_t->Shape();
+        if (lshape.size() != 2) return false;
+        const int64_t num_lanes = lshape[0];
+        const int64_t num_coeffs = lshape[1];
+        if (!perception_road_geometry_ok(
+                (double)num_lanes,
+                extracted_lane_geo.lane_width) ||
+            num_coeffs < 1 || num_coeffs > 16 ||
+            lane_t->Data().size() !=
+                static_cast<size_t>(num_lanes) *
+                    static_cast<size_t>(num_coeffs))
+            return false;
+        const float* l_data = lane_t->RawData();
+        if (!l_data) return false;
+        for (size_t i = 0; i < lane_t->Data().size(); ++i)
+            if (!std::isfinite(l_data[i])) return false;
         extracted_lane_geo.num_lanes = static_cast<int>(num_lanes);
         extracted_lane_geo.lane_polynomials.clear();
-
-        const float* l_data = lane_t->RawData();
         for (int64_t i = 0; i < num_lanes; ++i) {
-            std::vector<float> coeffs(l_data + i * num_coeffs, l_data + (i + 1) * num_coeffs);
+            std::vector<float> coeffs(l_data + i * num_coeffs,
+                                      l_data + (i + 1) * num_coeffs);
             extracted_lane_geo.lane_polynomials.push_back(coeffs);
         }
-
-        // Infer lane width from distance between lane lines if 2 lanes
-        if (num_lanes >= 2 && num_coeffs >= 1) {
-            float c0_left = extracted_lane_geo.lane_polynomials[0][0];
-            float c0_right = extracted_lane_geo.lane_polynomials[1][0];
-            double dist = std::abs(c0_left - c0_right);
-            if (dist > 1.0 && dist < 10.0) {
+        if (num_lanes >= 2) {
+            double dist = std::abs(
+                (double)extracted_lane_geo.lane_polynomials[0][0] -
+                (double)extracted_lane_geo.lane_polynomials[1][0]);
+            if (dist > 1.0 && dist < 10.0 &&
+                perception_road_geometry_ok((double)num_lanes, dist))
                 extracted_lane_geo.lane_width = dist;
-            }
         }
     }
+    return true;
 }
 
 void ObstacleDetectionPostprocess::FilterByScore(std::vector<BoundingBox3D>& candidates, float threshold) {
@@ -313,37 +392,56 @@ void ObstacleDetectionPostprocess::FilterByScore(std::vector<BoundingBox3D>& can
         }), candidates.end());
 }
 
-void ObstacleDetectionPostprocess::TransformToEgoFrame(std::vector<BoundingBox3D>& boxes,
-                                                     const ExtrinsicParams& ext) {
-    if (std::abs(ext.sensor_dx) < 1e-4f &&
+bool ObstacleDetectionPostprocess::TransformToEgoFrame(
+        std::vector<BoundingBox3D>& boxes,
+        const ExtrinsicParams& ext) {
+    /* R14 heading 有界：外参 yaw 与每盒 heading 先过
+     * 量级帽，归一化走 remainder O(1) 单源。旧口径
+     * float 极大角 while 减 2π 不变真死循环，且外参
+     * 为零时早返回、极大 heading 原样直入出口。
+     * 变换后坐标/速度仍须有限（旋转不放大，纵深）。 */
+    if (!perception_heading_ok((double)ext.sensor_yaw) ||
+        !std::isfinite(ext.sensor_dx) ||
+        !std::isfinite(ext.sensor_dy) ||
+        !std::isfinite(ext.sensor_dz))
+        return false;
+    const bool identity =
+        std::abs(ext.sensor_dx) < 1e-4f &&
         std::abs(ext.sensor_dy) < 1e-4f &&
         std::abs(ext.sensor_dz) < 1e-4f &&
-        std::abs(ext.sensor_yaw) < 1e-4f) {
-        return;
-    }
-
-    float cos_yaw = std::cos(ext.sensor_yaw);
-    float sin_yaw = std::sin(ext.sensor_yaw);
+        std::abs(ext.sensor_yaw) < 1e-4f;
+    const float cos_yaw = std::cos(ext.sensor_yaw);
+    const float sin_yaw = std::sin(ext.sensor_yaw);
 
     for (auto& box : boxes) {
-        float ego_x = box.x * cos_yaw - box.y * sin_yaw + ext.sensor_dx;
-        float ego_y = box.x * sin_yaw + box.y * cos_yaw + ext.sensor_dy;
-        float ego_z = box.z + ext.sensor_dz;
-
-        float ego_vx = box.vx * cos_yaw - box.vy * sin_yaw;
-        float ego_vy = box.vx * sin_yaw + box.vy * cos_yaw;
-
-        float ego_heading = box.heading + ext.sensor_yaw;
-        while (ego_heading > M_PI) ego_heading -= 2.0f * M_PI;
-        while (ego_heading < -M_PI) ego_heading += 2.0f * M_PI;
-
-        box.x = ego_x;
-        box.y = ego_y;
-        box.z = ego_z;
-        box.vx = ego_vx;
-        box.vy = ego_vy;
-        box.heading = ego_heading;
+        if (!perception_heading_ok((double)box.heading))
+            return false;
+        double heading_norm = 0.0;
+        if (!perception_heading_normalize(
+                (double)box.heading + (double)ext.sensor_yaw,
+                &heading_norm))
+            return false;
+        if (!identity) {
+            const float ego_x = box.x * cos_yaw - box.y * sin_yaw +
+                                ext.sensor_dx;
+            const float ego_y = box.x * sin_yaw + box.y * cos_yaw +
+                                ext.sensor_dy;
+            const float ego_z = box.z + ext.sensor_dz;
+            const float ego_vx = box.vx * cos_yaw - box.vy * sin_yaw;
+            const float ego_vy = box.vx * sin_yaw + box.vy * cos_yaw;
+            if (!std::isfinite(ego_x) || !std::isfinite(ego_y) ||
+                !std::isfinite(ego_z) || !std::isfinite(ego_vx) ||
+                !std::isfinite(ego_vy))
+                return false;
+            box.x = ego_x;
+            box.y = ego_y;
+            box.z = ego_z;
+            box.vx = ego_vx;
+            box.vy = ego_vy;
+        }
+        box.heading = (float)heading_norm;
     }
+    return true;
 }
 
 void ObstacleDetectionPostprocess::AssignLaneAndHint(std::vector<BoundingBox3D>& boxes,
@@ -428,17 +526,36 @@ void ObstacleDetectionPostprocess::UpdateTracking(std::vector<BoundingBox3D>& bo
         }), active_tracks_.end());
 }
 
-void ObstacleDetectionPostprocess::PopulateObstacleList(const std::vector<BoundingBox3D>& boxes,
-                                                       ObstacleList& out_list,
-                                                       uint32_t frame_id,
-                                                       uint64_t timestamp_us) {
+bool ObstacleDetectionPostprocess::PopulateObstacleList(
+        const std::vector<BoundingBox3D>& boxes,
+        ObstacleList& out_list,
+        uint32_t frame_id,
+        uint64_t timestamp_us,
+        bool truncated) {
     std::memset(&out_list, 0, sizeof(ObstacleList));
     out_list.frame_id = frame_id;
     out_list.timestamp_us = timestamp_us;
 
-    uint32_t count = static_cast<uint32_t>(std::min(
-        boxes.size(), static_cast<size_t>(config_.max_output_boxes)));
+    /* R14 截断显形 + 容量纵深：上限封顶 ObstacleList
+     * 128 槽（config 已验 [1,128]，此处防直调改配），
+     * 超容量置 TRUNCATED 位不与确证全集同形；写入前
+     * 全盒过值域门，超容量毒盒不被截断吞掉。 */
+    const size_t cap = std::min<size_t>(
+        config_.max_output_boxes > 0
+            ? static_cast<size_t>(config_.max_output_boxes) : 0,
+        sizeof(out_list.obstacles) / sizeof(out_list.obstacles[0]));
+    for (const auto& box : boxes) {
+        if (!CandidateDomainOk(box)) {
+            out_list.count = 0;
+            return false;
+        }
+    }
+    const uint32_t count =
+        static_cast<uint32_t>(std::min(boxes.size(), cap));
     out_list.count = count;
+    if (truncated || boxes.size() > cap)
+        out_list.degraded = (uint8_t)(
+            out_list.degraded | PERCEPTION_DEGRADED_TRUNCATED);
 
     for (uint32_t i = 0; i < count; ++i) {
         const auto& src = boxes[i];
@@ -478,6 +595,7 @@ void ObstacleDetectionPostprocess::PopulateObstacleList(const std::vector<Boundi
         dst.height = src.height;
         dst.heading = src.heading;
     }
+    return true;
 }
 
 bool ObstacleDetectionPostprocess::Process(const inference::TensorOutput& model_output,
@@ -495,28 +613,53 @@ bool ObstacleDetectionPostprocess::Process(const inference::TensorOutput& model_
                                           uint64_t timestamp_us) {
     auto start_time = std::chrono::high_resolution_clock::now(); /* wall-clock-prof */
 
-    // 1. Extract candidates and lane geometry
+    /* 失败语义：整帧拒绝返回 false 且 out count 清零，
+     * 不发确证空帧假清（契约 §1 同口径）。 */
+    auto fail = [&]() {
+        std::memset(&out_list, 0, sizeof(ObstacleList));
+        out_list.frame_id = frame_id;
+        out_list.timestamp_us = timestamp_us;
+        auto end_time = std::chrono::high_resolution_clock::now();
+        latency_ms_ = std::chrono::duration<double, std::milli>(
+                          end_time - start_time).count();
+        if (latency_ms_ <= 0.0) latency_ms_ = 0.01;
+        return false;
+    };
+    if (!std::isfinite(ego_y) || std::abs(ego_y) > 1000000.0 ||
+        !perception_road_geometry_ok((double)lane_geo.num_lanes,
+                                     lane_geo.lane_width) ||
+        (lane_geo.road_oneway != 0 && lane_geo.road_oneway != 1))
+        return fail();
+
     std::vector<BoundingBox3D> candidates;
     LaneGeometry active_lane_geo = lane_geo;
-    ExtractCandidates(model_output, candidates, active_lane_geo);
+    bool truncated = false;
+    if (!ExtractCandidates(model_output, candidates,
+                           active_lane_geo, truncated))
+        return fail();
 
-    // 2. Confidence threshold filtering
     FilterByScore(candidates, config_.score_threshold);
 
-    // 3. 3D / BEV NMS suppression
-    ApplyNMS(candidates, config_.nms_iou_threshold, config_.use_3d_iou, config_.class_independent_nms);
+    /* 过滤后候选全字段值域门（NMS 前，NaN 几何不进
+     * IoU 排序）；低分行 score/heading 已在 Extract
+     * 全行扫描。 */
+    for (const auto& box : candidates)
+        if (!CandidateDomainOk(box)) return fail();
 
-    // 4. Sensor -> Ego vehicle frame coordinate transformation
-    TransformToEgoFrame(candidates, config_.extrinsic);
+    ApplyNMS(candidates, config_.nms_iou_threshold,
+             config_.use_3d_iou, config_.class_independent_nms);
 
-    // 5. Lane calculation and ego/adjacent match hint
+    if (!TransformToEgoFrame(candidates, config_.extrinsic))
+        return fail();
+    /* 变换后纵深复核（外参平移可把 x/y/z 推超域）。 */
+    for (const auto& box : candidates)
+        if (!CandidateDomainOk(box)) return fail();
+
     AssignLaneAndHint(candidates, active_lane_geo, ego_y);
-
-    // 6. Multi-frame tracking ID association
     UpdateTracking(candidates);
-
-    // 7. Fill ObstacleList struct
-    PopulateObstacleList(candidates, out_list, frame_id, timestamp_us);
+    if (!PopulateObstacleList(candidates, out_list, frame_id,
+                              timestamp_us, truncated))
+        return fail();
 
     auto end_time = std::chrono::high_resolution_clock::now(); /* wall-clock-prof */
     latency_ms_ = std::chrono::duration<double, std::milli>(end_time - start_time).count();

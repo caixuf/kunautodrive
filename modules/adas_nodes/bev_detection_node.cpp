@@ -57,6 +57,7 @@
 #undef LOG_FATAL
 #include "logger.h"
 #include <cjson/cJSON.h>
+#include "perception_params.h"  /* R14 params 入口单源 */
 
 #include <stdlib.h>
 #include <string.h>
@@ -258,51 +259,15 @@ static int parse_expect_param(cJSON* p, const char* key,
 static int parse_params_object(const char* params_json,
                                const char* const* known,
                                size_t n_known, cJSON** out) {
-    *out = NULL;
-    if (!params_json || params_json[0] == '\0') return 1;
-    const char* end = NULL;
-    cJSON* p = cJSON_ParseWithOpts(params_json, &end, 1);
-    if (!p || !cJSON_IsObject(p)) {
-        LOG_ERROR("bev_detection",
-                  "params_json must be a JSON object: %.64s",
-                  params_json);
-        cJSON_Delete(p);
-        return 0;
-    }
-    for (cJSON* c = p->child; c; c = c->next) {
-        if (!c->string ||
-            !perception_param_key_known(c->string, known, n_known)) {
-            LOG_ERROR("bev_detection", "unknown params key: %s",
-                      c->string ? c->string : "(null)");
-            cJSON_Delete(p);
-            return 0;
-        }
-        for (cJSON* d = c->next; d; d = d->next) {
-            if (d->string && strcmp(c->string, d->string) == 0) {
-                LOG_ERROR("bev_detection",
-                          "duplicate params key: %s", c->string);
-                cJSON_Delete(p);
-                return 0;
-            }
-        }
-    }
-    *out = p;
-    return 1;
+    return perception_params_parse_object("bev_detection", params_json,
+                                          known, n_known, out);
 }
 /* R11 数值键：缺席保留默认，在场须 number 且量程内。 */
 static int parse_number_param(cJSON* p, const char* key,
                               double lo, double hi, int lo_exclusive,
                               int integer, double* out) {
-    cJSON* j = cJSON_GetObjectItemCaseSensitive(p, key);
-    if (!j) return 1;
-    if (!cJSON_IsNumber(j) ||
-        !perception_param_number_ok(j->valuedouble, lo, hi,
-                                    lo_exclusive, integer)) {
-        LOG_ERROR("bev_detection", "params %s out of range/type", key);
-        return 0;
-    }
-    *out = j->valuedouble;
-    return 1;
+    return perception_params_number("bev_detection", p, key, lo, hi,
+                                    lo_exclusive, integer, out);
 }
 /* R11 bool 键：只认 bool 或整数 0/1（同 expect 口径）。 */
 static int parse_bool_param(cJSON* p, const char* key, int* out) {
@@ -770,8 +735,7 @@ public:
         /* R12 频率下界纵深：<1Hz period 超 health 窗且
          * 极小值强转溢出，域外回默认 10Hz（params 入口
          * 已拒绝，此处防直调）。 */
-        period_us_ = (long)(1e6 / (perception_frequency_ok(frequency_hz)
-                                       ? frequency_hz : 10.0));
+        period_us_ = perception_period_us(frequency_hz, 10.0);
     }
 
 protected:

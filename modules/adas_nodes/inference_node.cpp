@@ -50,6 +50,7 @@
 #include "traffic_light.h"
 #include "clock_service.h"
 #include <cjson/cJSON.h>
+#include "perception_params.h"  /* R14 频率/params 入口单源 */
 #include <memory>
 #include <fstream>
 
@@ -750,8 +751,11 @@ static void cortex_build_features(double f[6]) {
 
         /* 航向误差 wrap 到 [-pi,pi]，正 = 路径朝向偏车左侧 */
         dpsi = (double)np->heading - g.ego_heading;
-        while (dpsi > M_PI)  dpsi -= 2.0 * M_PI;
-        while (dpsi < -M_PI) dpsi += 2.0 * M_PI;
+        /* R14 有界归一化单源：while 逐圈减 2π 对有限极大
+         * 角近乎死循环；非有限保持原值不伪造对齐。 */
+        double dpsi_norm = 0.0;
+        if (perception_heading_normalize(dpsi, &dpsi_norm))
+            dpsi = dpsi_norm;
 
         /* 前视曲率：沿轨迹前进 max(5m, v*0.8) 取该点 kappa */
         double lookahead = fmax(5.0, g.ego_v * 0.8);
@@ -1044,7 +1048,7 @@ public:
 
     void set_params(Transport* transport, double frequency_hz) {
         transport_ = transport;
-        period_us_ = (long)(1e6 / (frequency_hz > 0.0 ? frequency_hz : 20.0));
+        period_us_ = perception_period_us(frequency_hz, 20.0);
     }
 
 protected:
@@ -1445,14 +1449,30 @@ static int inference_init(MessageBus* bus, Transport* transport,
     g.cfg_frequency_hz = 20.0;  /* 和 control 对齐，时序滑窗需要更高帧率 */
     strncpy(g.model_path, "tools/train/model.txt", sizeof(g.model_path) - 1);
 
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
+    /* R14 params 入口（契约 §11 全出口同口径）：合法
+     * JSON 对象/键不重复/已知键表，frequency_hz
+     * [1,200]Hz init 拒绝——旧口径 1e-12 静默接受
+     * period 强转溢出近乎永睡、拼错键回默认。 */
+    {
+        static const char* const kKnown[] = {
+            "max_speed", "frequency_hz", "model_path",
+            "control_mode", "backend", "shadow_sidecar_path",
+        };
+        cJSON* p = NULL;
+        if (!perception_params_parse_object(
+                "inference", params_json, kKnown,
+                sizeof(kKnown) / sizeof(kKnown[0]), &p))
+            return -1;
         if (p) {
             cJSON* j;
+            if (!perception_params_frequency(
+                    "inference", p, "frequency_hz",
+                    &g.cfg_frequency_hz)) {
+                cJSON_Delete(p);
+                return -1;
+            }
             j = cJSON_GetObjectItemCaseSensitive(p, "max_speed");
             if (cJSON_IsNumber(j)) g.cfg_max_speed = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(p, "frequency_hz");
-            if (cJSON_IsNumber(j)) g.cfg_frequency_hz = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(p, "model_path");
             if (cJSON_IsString(j) && j->valuestring) {
                 strncpy(g.model_path, j->valuestring, sizeof(g.model_path) - 1);

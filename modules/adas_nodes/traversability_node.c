@@ -68,6 +68,7 @@
 #include "logger.h"
 #include "clock_service.h"
 #include "perception_contract.h"  /* ⑪ 出口失败语义契约 */
+#include "perception_params.h"  /* R14 频率/params 入口单源 */
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -660,7 +661,7 @@ static void publish_debug_if_due(Transport* transport) {
 static int traversability_execute(TaskBase* task) {
     pthread_setname_np(pthread_self(), "traversable");
 
-    long period_us = 1000000L / (g.publish_hz > 0 ? g.publish_hz : 10);
+    long period_us = perception_period_us((double)g.publish_hz, 10.0);
 
     /* 栅格维度（不变，循环外算） */
     int grid_w = (int)(g.x_range_m / g.cell_size_m);
@@ -972,9 +973,33 @@ static int traversability_init(MessageBus* bus, Transport* transport,
     g.free_log_thr         = -6;
     snprintf(g.output_topic, sizeof(g.output_topic), "perception/traversability");
 
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
+    /* R14 params 入口（契约 §11 全出口同口径）：
+     * publish_hz int [1,200]Hz init 拒绝，旧口径
+     * 100000 时 period 10us 忙等、0/负回默认掩盖
+     * 写错。已知键表与本节点实际消费键对账。 */
+    {
+        static const char* const kKnown[] = {
+            "enable", "min_range", "max_range", "stride",
+            "camera_height_m", "camera_tilt_deg", "ground_tol_m",
+            "obstacle_height_m", "cell_size_m", "x_range_m",
+            "y_range_m", "v_fov_deg", "min_corridor_width_m",
+            "publish_hz", "output_topic", "ransac_iters",
+            "ransac_inlier_m", "grid_decay", "grid_decay_speed_k",
+            "occ_log_step", "free_log_step", "occ_log_thr",
+            "free_log_thr",
+        };
+        cJSON* p = NULL;
+        if (!perception_params_parse_object(
+                "traversability", params_json, kKnown,
+                sizeof(kKnown) / sizeof(kKnown[0]), &p))
+            return -1;
         if (p) {
+            if (!perception_params_frequency_int(
+                    "traversability", p, "publish_hz",
+                    &g.publish_hz)) {
+                cJSON_Delete(p);
+                return -1;
+            }
             cJSON* j;
             j = cJSON_GetObjectItemCaseSensitive(p, "enable");
             if (cJSON_IsNumber(j)) g.enabled = j->valueint;
@@ -1002,8 +1027,6 @@ static int traversability_init(MessageBus* bus, Transport* transport,
             if (cJSON_IsNumber(j)) g.v_fov_deg = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(p, "min_corridor_width_m");
             if (cJSON_IsNumber(j)) g.min_corridor_width_m = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(p, "publish_hz");
-            if (cJSON_IsNumber(j)) g.publish_hz = j->valueint;
             j = cJSON_GetObjectItemCaseSensitive(p, "output_topic");
             if (cJSON_IsString(j) && j->valuestring) {
                 strncpy(g.output_topic, j->valuestring, sizeof(g.output_topic) - 1);

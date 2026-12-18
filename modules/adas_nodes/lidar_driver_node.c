@@ -59,6 +59,7 @@
 #include "logger.h"
 #include "clock_service.h"
 #include "perception_contract.h"  /* ⑪ 出口失败语义契约 */
+#include "perception_params.h"  /* R14 频率/params 入口单源 */
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -257,7 +258,7 @@ static int read_lidar_frame(Point3D* points, int max_points, int frame_budget_ms
 static int lidar_execute(TaskBase* task) {
     pthread_setname_np(pthread_self(), "lidar_drv");
 
-    long period_ms = 1000L / (g.scan_hz > 0 ? g.scan_hz : 10);
+    long period_ms = perception_period_ms(g.scan_hz, 10);
 
     while (!task->should_stop) {
         if (!g.enabled) {
@@ -385,9 +386,26 @@ static int lidar_init(MessageBus* bus, Transport* transport,
     snprintf(g.output_topic, sizeof(g.output_topic), "perception/obstacles");
 
     /* cJSON 参数解析（替代手写 parse_*，CLAUDE.md 规范唯一合法入口） */
-    if (params_json) {
-        cJSON* root = cJSON_Parse(params_json);
+    /* R14 params 入口（契约 §11 全出口同口径）：
+     * scan_hz int [1,200] init 拒绝，旧口径 100000
+     * 时 period_ms=0 忙等、0/负回默认掩盖写错。 */
+    {
+        static const char* const kKnown[] = {
+            "serial_port", "baud_rate", "enable", "scan_hz",
+            "dbscan_eps", "dbscan_min_pts", "ground_z_thresh",
+            "max_points", "max_range_m", "dry_run", "output_topic",
+        };
+        cJSON* root = NULL;
+        if (!perception_params_parse_object(
+                "lidar_driver", params_json, kKnown,
+                sizeof(kKnown) / sizeof(kKnown[0]), &root))
+            return -1;
         if (root) {
+            if (!perception_params_frequency_int(
+                    "lidar_driver", root, "scan_hz", &g.scan_hz)) {
+                cJSON_Delete(root);
+                return -1;
+            }
             cJSON* j;
             snprintf(g.serial_port, sizeof(g.serial_port), "%s", "/dev/ttyUSB1");
             if ((j = cJSON_GetObjectItem(root, "serial_port")) && cJSON_IsString(j))
@@ -398,9 +416,6 @@ static int lidar_init(MessageBus* bus, Transport* transport,
             g.enabled = 1;
             if ((j = cJSON_GetObjectItem(root, "enable")) && cJSON_IsNumber(j))
                 g.enabled = j->valueint;
-            g.scan_hz = 10;
-            if ((j = cJSON_GetObjectItem(root, "scan_hz")) && cJSON_IsNumber(j))
-                g.scan_hz = j->valueint;
             g.dbscan_eps = (float)2.0;
             if ((j = cJSON_GetObjectItem(root, "dbscan_eps")) && cJSON_IsNumber(j))
                 g.dbscan_eps = (float)j->valuedouble;

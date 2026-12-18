@@ -161,6 +161,18 @@ static void test_post_truncate(void) {
     CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 3, 1, 2, 3.5, 0,
                                        &truncated) == 3);
     CHECK(truncated == 0);
+    /* R14 超容量毒 det 不被截断吞掉：第 129 位 vx=1e30
+     * 整帧 -1 且 count 清零，修复后 129 合法恢复截断。 */
+    dets[128].vx = 1.0e30f;
+    truncated = 99;
+    CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 129, 1, 2, 3.5, 0,
+                                       &truncated) == -1);
+    CHECK(ol.count == 0);
+    CHECK(truncated == 0);
+    dets[128].vx = 0.0f;
+    CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 129, 1, 2, 3.5, 0,
+                                       &truncated) == BEV_POST_MAX_DET);
+    CHECK(truncated == 1);
     printf("PASS test_post_truncate (%d)\n", n);
 }
 

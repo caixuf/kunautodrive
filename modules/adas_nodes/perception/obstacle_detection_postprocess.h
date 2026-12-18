@@ -154,13 +154,14 @@ public:
                          bool class_independent = false);
 
 private:
-    void ExtractCandidates(const inference::TensorOutput& output,
+    bool ExtractCandidates(const inference::TensorOutput& output,
                            std::vector<BoundingBox3D>& candidates,
-                           LaneGeometry& extracted_lane_geo);
+                           LaneGeometry& extracted_lane_geo,
+                           bool& truncated);
 
     void FilterByScore(std::vector<BoundingBox3D>& candidates, float threshold);
 
-    void TransformToEgoFrame(std::vector<BoundingBox3D>& boxes, const ExtrinsicParams& ext);
+    bool TransformToEgoFrame(std::vector<BoundingBox3D>& boxes, const ExtrinsicParams& ext);
 
     void AssignLaneAndHint(std::vector<BoundingBox3D>& boxes,
                            const LaneGeometry& lane_geo,
@@ -168,10 +169,11 @@ private:
 
     void UpdateTracking(std::vector<BoundingBox3D>& boxes);
 
-    void PopulateObstacleList(const std::vector<BoundingBox3D>& boxes,
+    bool PopulateObstacleList(const std::vector<BoundingBox3D>& boxes,
                               ObstacleList& out_list,
                               uint32_t frame_id,
-                              uint64_t timestamp_us);
+                              uint64_t timestamp_us,
+                              bool truncated);
 
     PostprocessConfig config_;
     double latency_ms_{0.0};

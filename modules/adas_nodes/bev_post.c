@@ -36,11 +36,10 @@ int bev_post_to_obstacle_list_ex(void* list,
         ol->count = 0;
         return -1;
     }
-    if (n_dets > BEV_POST_MAX_DET) {
-        if (truncated_out)
-            *truncated_out = (uint32_t)(n_dets - BEV_POST_MAX_DET);
-        n_dets = BEV_POST_MAX_DET;
-    }
+    /* R14 超容量值域门：先对全部 n_dets 过值域门再
+     * 截断——毒 det 在第 129 位不得被截断吞掉整帧
+     * 放行，与原生 decode 超容量峰值域外整帧 -1
+     * 同口径。截断计数只在整帧合法时回填。 */
     for (int i = 0; i < n_dets; ++i) {
         const BevPostDet* d = &dets[i];
         if (!perception_det_domain_ok(
@@ -50,6 +49,11 @@ int bev_post_to_obstacle_list_ex(void* list,
             ol->count = 0;
             return -1;
         }
+    }
+    if (n_dets > BEV_POST_MAX_DET) {
+        if (truncated_out)
+            *truncated_out = (uint32_t)(n_dets - BEV_POST_MAX_DET);
+        n_dets = BEV_POST_MAX_DET;
     }
     ol->frame_id = frame_id;
 
