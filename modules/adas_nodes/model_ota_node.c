@@ -93,6 +93,8 @@ static struct {
     int        previous_idx;  /* -1 = 无 */
 
     pthread_mutex_t reg_mutex;
+    pthread_mutex_t cmd_mutex;  /* 命令级串行化：总线回调与命令文件轮询
+                                 * 两个入口共用，事务不得交错（⑯ R2） */
 
     /* A-B 测试 */
     int     ab_enabled;
@@ -121,8 +123,19 @@ static struct {
     char last_error[192];              /* 最近一次失败原因，status 下发 */
     char last_result[96];              /* 最近一次命令结果，modelctl 等 ack */
     long cmd_seq;                      /* 已处理命令序号（ack 对账） */
-    long last_cmd_seq;                 /* 最近命令携带的 seq（0=无） */
+    long last_cmd_seq;                 /* 最近命令携带的 seq（数字形态，0=无） */
+    char last_cmd_token[64];           /* 最近命令 seq token（字符串形态） */
     int  registry_corrupt;             /* 启动时 registry 解析失败（不覆盖） */
+    int  txn_inconsistent;             /* runtime/registry 账实不符未恢复 */
+    /* inference reload 确认链：activated/rollback 只在 inference 回发
+     * reload_ack 且 id+sha 对账后才置 last_result（⑯ R2） */
+    int  reload_pending;
+    char pending_id[OTA_ID_LEN];
+    char pending_sha256[65];
+    char pending_result[96];           /* 确认后置入 last_result 的值 */
+    long pending_deadline;             /* Unix 秒，超时置 reload_unconfirmed */
+    int  reload_confirmed_count;
+    int  reload_ack_mismatch_count;
 } g;
 
 /* ─────────────────────────────────────────────────────────── */
@@ -172,27 +185,35 @@ static int registry_save_locked(void) {
     buf[len + 1] = '\0';
     free(str);
     int rc = ota_atomic_write(g.registry_path, buf, len + 1);
-    if (rc != 0)
+    if (rc < 0)
         LOG_ERROR("model_ota", "registry atomic write failed: %s (%s)",
                   g.registry_path, strerror(errno));
+    else if (rc > 0)
+        LOG_ERROR("model_ota", "registry committed but dir fsync failed "
+                  "(durability unproven): %s", g.registry_path);
     free(buf);
-    return rc;
+    return rc < 0 ? -1 : 0;  /* rc==1 已提交，不得按未提交回滚 */
 }
 
+static void registry_mark_corrupt(const char* why) {
+    g.registry_corrupt = 1;
+    LOG_ERROR("model_ota", "registry corrupt (%s), NOT overwriting: %s",
+              why, g.registry_path);
+}
+
+/* 语义校验（⑯ R2）：旧实现只验 JSON 语法——空文件/{} /schema 不符/
+ * versions 非数组都不算 corrupt，会造 initial 覆盖 previous 历史。
+ * 现任一语义非法即 corrupt：不覆盖、health 降级、等人工修复。
+ * 允许缺 sha256（仓内旧 registry）、previous 为空。 */
 static void registry_load(void) {
     FILE* f = fopen(g.registry_path, "r");
     if (!f) return;  /* 不存在 = 首次启动，正常 */
 
-    /* 读取整个文件到缓冲（上限 1MiB，防畸形大文件） */
     fseek(f, 0, SEEK_END);
     long fsize = ftell(f);
     if (fsize <= 0 || fsize > 1024 * 1024) {
         fclose(f);
-        if (fsize > 1024 * 1024) {
-            g.registry_corrupt = 1;
-            LOG_ERROR("model_ota", "registry too large (%ld bytes), refusing: %s",
-                      fsize, g.registry_path);
-        }
+        registry_mark_corrupt(fsize == 0 ? "empty file" : "bad size");
         return;
     }
     rewind(f);
@@ -208,72 +229,118 @@ static void registry_load(void) {
 
     cJSON* root = cJSON_Parse(buf);
     free(buf);
-    if (!root) {
-        /* 半截/损坏 registry：明确报错并标记，init 不得造 initial 覆盖它
-         * （previous 历史还在文件里等人工修复），health 降级可见。 */
-        g.registry_corrupt = 1;
-        LOG_ERROR("model_ota",
-                  "registry corrupt (JSON parse failed), NOT overwriting: %s",
-                  g.registry_path);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        registry_mark_corrupt("JSON parse failed / not an object");
+        return;
+    }
+    cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "schema");
+    if (!cJSON_IsString(j) || !j->valuestring ||
+        strcmp(j->valuestring, "flowengine-ota-registry v1") != 0) {
+        cJSON_Delete(root);
+        registry_mark_corrupt("schema mismatch");
+        return;
+    }
+    cJSON* versions = cJSON_GetObjectItemCaseSensitive(root, "versions");
+    if (!cJSON_IsArray(versions)) {
+        cJSON_Delete(root);
+        registry_mark_corrupt("versions not an array");
         return;
     }
 
     char cur_id[OTA_ID_LEN] = {0};
     char prev_id[OTA_ID_LEN] = {0};
-
-    cJSON* j;
     j = cJSON_GetObjectItemCaseSensitive(root, "current_id");
-    if (cJSON_IsString(j) && j->valuestring)
+    if (cJSON_IsString(j) && j->valuestring) {
+        if (strlen(j->valuestring) >= OTA_ID_LEN) goto corrupt_semantic;
         strncpy(cur_id, j->valuestring, OTA_ID_LEN - 1);
+    } else if (j) goto corrupt_semantic;
     j = cJSON_GetObjectItemCaseSensitive(root, "previous_id");
-    if (cJSON_IsString(j) && j->valuestring)
+    if (cJSON_IsString(j) && j->valuestring) {
+        if (strlen(j->valuestring) >= OTA_ID_LEN) goto corrupt_semantic;
         strncpy(prev_id, j->valuestring, OTA_ID_LEN - 1);
+    } else if (j) goto corrupt_semantic;
+    if (cur_id[0] && prev_id[0] && strcmp(cur_id, prev_id) == 0)
+        goto corrupt_semantic;
 
-    cJSON* ab = cJSON_GetObjectItemCaseSensitive(root, "ab_test");
-    if (cJSON_IsObject(ab)) {
-        j = cJSON_GetObjectItemCaseSensitive(ab, "enabled");
-        if (cJSON_IsBool(j)) g.ab_enabled = cJSON_IsTrue(j) ? 1 : 0;
-        j = cJSON_GetObjectItemCaseSensitive(ab, "ratio");
-        if (cJSON_IsNumber(j)) g.ab_ratio = (float)j->valuedouble;
-        j = cJSON_GetObjectItemCaseSensitive(ab, "model_b_path");
-        if (cJSON_IsString(j) && j->valuestring)
-            strncpy(g.model_b_path, j->valuestring, OTA_PATH_LEN - 1);
+    {
+        cJSON* ab = cJSON_GetObjectItemCaseSensitive(root, "ab_test");
+        if (cJSON_IsObject(ab)) {
+            j = cJSON_GetObjectItemCaseSensitive(ab, "enabled");
+            if (cJSON_IsBool(j)) g.ab_enabled = cJSON_IsTrue(j) ? 1 : 0;
+            j = cJSON_GetObjectItemCaseSensitive(ab, "ratio");
+            if (cJSON_IsNumber(j)) {
+                if (!isfinite(j->valuedouble)) goto corrupt_semantic;
+                double r = j->valuedouble;
+                if (r < 0.0 || r > 1.0) {
+                    LOG_ERROR("model_ota", "registry ab ratio %.3f clamped", r);
+                    r = r < 0.0 ? 0.0 : 1.0;
+                }
+                g.ab_ratio = (float)r;
+            }
+            j = cJSON_GetObjectItemCaseSensitive(ab, "model_b_path");
+            if (cJSON_IsString(j) && j->valuestring) {
+                if (strlen(j->valuestring) >= OTA_PATH_LEN)
+                    goto corrupt_semantic;
+                strncpy(g.model_b_path, j->valuestring, OTA_PATH_LEN - 1);
+            }
+        }
     }
 
-    cJSON* versions = cJSON_GetObjectItemCaseSensitive(root, "versions");
-    if (cJSON_IsArray(versions)) {
+    {
         int nv = cJSON_GetArraySize(versions);
-        if (nv > OTA_MAX_VERSIONS) nv = OTA_MAX_VERSIONS;
+        if (nv > OTA_MAX_VERSIONS) goto corrupt_semantic;
         for (int i = 0; i < nv; i++) {
             cJSON* v = cJSON_GetArrayItem(versions, i);
-            if (!cJSON_IsObject(v)) continue;
+            if (!cJSON_IsObject(v)) goto corrupt_semantic;
             OtaVersion* ov = &g.versions[g.version_count];
             memset(ov, 0, sizeof(*ov));
             j = cJSON_GetObjectItemCaseSensitive(v, "id");
-            if (cJSON_IsString(j) && j->valuestring)
-                strncpy(ov->id, j->valuestring, OTA_ID_LEN - 1);
+            if (!cJSON_IsString(j) || !j->valuestring || !j->valuestring[0] ||
+                strlen(j->valuestring) >= OTA_ID_LEN)
+                goto corrupt_semantic;
+            strncpy(ov->id, j->valuestring, OTA_ID_LEN - 1);
+            for (int k = 0; k < g.version_count; k++)
+                if (strcmp(g.versions[k].id, ov->id) == 0)
+                    goto corrupt_semantic;  /* 重复 id */
             j = cJSON_GetObjectItemCaseSensitive(v, "path");
-            if (cJSON_IsString(j) && j->valuestring)
-                strncpy(ov->path, j->valuestring, OTA_PATH_LEN - 1);
+            if (!cJSON_IsString(j) || !j->valuestring || !j->valuestring[0] ||
+                strlen(j->valuestring) >= OTA_PATH_LEN)
+                goto corrupt_semantic;
+            strncpy(ov->path, j->valuestring, OTA_PATH_LEN - 1);
             j = cJSON_GetObjectItemCaseSensitive(v, "sha256");
-            if (cJSON_IsString(j) && j->valuestring &&
-                strlen(j->valuestring) == 64)
+            if (j) {
+                if (!cJSON_IsString(j) || !j->valuestring ||
+                    strlen(j->valuestring) != 64)
+                    goto corrupt_semantic;
                 strncpy(ov->sha256, j->valuestring, 64);
+            }
             j = cJSON_GetObjectItemCaseSensitive(v, "loaded_at");
             if (cJSON_IsNumber(j)) ov->loaded_at = (long)j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(v, "active");
             if (cJSON_IsBool(j)) ov->active = cJSON_IsTrue(j) ? 1 : 0;
-            if (ov->id[0] != '\0') g.version_count++;
+            g.version_count++;
         }
     }
-
     cJSON_Delete(root);
 
-    /* 重建 current/previous 索引 */
     for (int i = 0; i < g.version_count; i++) {
         if (cur_id[0]  && strcmp(g.versions[i].id, cur_id)  == 0) g.current_idx  = i;
         if (prev_id[0] && strcmp(g.versions[i].id, prev_id) == 0) g.previous_idx = i;
     }
+    if ((cur_id[0] && g.current_idx < 0) ||
+        (prev_id[0] && g.previous_idx < 0)) {
+        registry_mark_corrupt("current/previous id not in versions");
+        g.version_count = 0;
+        g.current_idx = g.previous_idx = -1;
+    }
+    return;
+
+corrupt_semantic:
+    cJSON_Delete(root);
+    registry_mark_corrupt("semantic validation failed");
+    g.version_count = 0;
+    g.current_idx = g.previous_idx = -1;
 }
 
 /* ─────────────────────────────────────────────────────────── */
@@ -290,6 +357,10 @@ static void ota_set_error(const char* fmt, ...) {
     pthread_mutex_lock(&g.reg_mutex);
     strncpy(g.last_error, buf, sizeof(g.last_error) - 1);
     g.last_error[sizeof(g.last_error) - 1] = '\0';
+    /* 失败必须覆盖 last_result：同 id 先成功后失败时，旧 activated:<id>
+     * 残留会让 modelctl ack 假成功（⑯ R2 H2 亲跑实锤）。 */
+    strncpy(g.last_result, "failed", sizeof(g.last_result) - 1);
+    g.last_result[sizeof(g.last_result) - 1] = '\0';
     g.reject_count++;
     pthread_mutex_unlock(&g.reg_mutex);
     LOG_ERROR("model_ota", "%s", buf);
@@ -302,16 +373,16 @@ static void ota_set_error(const char* fmt, ...) {
 static int ota_store_model(const char* src, const char* sha256,
                            char* store_path_out, size_t cap) {
     char dir[OTA_PATH_LEN + 32];
-    if (snprintf(dir, sizeof(dir), "%s/.ota_store", g.model_root) >= (int)sizeof(dir))
+    if (ota_store_dir_prepare(g.model_root, dir, sizeof(dir)) != 0)
         return -1;
-    if (mkdir(dir, 0755) != 0 && errno != EEXIST) return -1;
     if (snprintf(store_path_out, cap, "%s/%s.txt", dir, sha256) >= (int)cap)
         return -1;
     char existing[65] = {0};
     if (ota_sha256_file(store_path_out, existing) == 0 &&
         strcmp(existing, sha256) == 0)
         return 0;  /* 已有同内容副本 */
-    return ota_atomic_copy(src, store_path_out, sha256, NULL);
+    int rc = ota_atomic_copy(src, store_path_out, sha256, NULL);
+    return rc < 0 ? -1 : 0;  /* rc==1 已提交、耐久性未证 */
 }
 
 /* 允许加载的路径：模型根目录内，或 runtime 文件本身（rollback initial）。
@@ -325,16 +396,180 @@ static int ota_path_allowed(const char* path) {
     return 0;
 }
 
+/* ── 事务 intent 记录（跨重启恢复，⑯ R2）──────────────────────
+ * 激活顺序：store → intent 落盘 → runtime 原子替换 → registry 落盘
+ * → 删 intent。崩溃/registry 失败后重启靠 intent 裁决：
+ *   runtime==intent 且 registry current==intent → 已提交，删 intent
+ *   runtime==registry current → 未走到替换/已恢复，删 intent
+ *   其余 → 从 current store 副本原子恢复 runtime，删 intent；
+ *   恢复失败 → txn_inconsistent，health -1，保留 intent 等人工。
+ * intent 文件在 registry 同目录：<registry_path>.intent.json */
+static void ota_intent_path(char* out, size_t cap) {
+    snprintf(out, cap, "%s.intent.json", g.registry_path);
+}
+
+static int ota_intent_write(const char* id, const char* store_path,
+                            const char* sha256) {
+    char ipath[OTA_PATH_LEN + 32];
+    ota_intent_path(ipath, sizeof(ipath));
+    cJSON* root = cJSON_CreateObject();
+    if (!root) return -1;
+    cJSON_AddStringToObject(root, "schema", "flowengine-ota-intent v1");
+    cJSON_AddStringToObject(root, "id", id);
+    cJSON_AddStringToObject(root, "store_path", store_path);
+    cJSON_AddStringToObject(root, "sha256", sha256);
+    char* str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!str) return -1;
+    int rc = ota_atomic_write(ipath, str, strlen(str));
+    free(str);
+    return rc < 0 ? -1 : 0;
+}
+
+static void ota_intent_clear(void) {
+    char ipath[OTA_PATH_LEN + 32];
+    ota_intent_path(ipath, sizeof(ipath));
+    unlink(ipath);
+}
+
+/* 从 current 版本的 store 副本恢复 runtime。成功 0。 */
+static int ota_restore_runtime_from_current(void) {
+    if (g.current_idx < 0) return -1;
+    const char* src = g.versions[g.current_idx].path;
+    const char* sha = g.versions[g.current_idx].sha256;
+    if (!src[0] || !sha[0]) return -1;
+    /* 源就是 runtime 本身（旧 initial）时无可恢复副本 */
+    char rp[PATH_MAX], rr[PATH_MAX];
+    if (realpath(src, rp) && realpath(g.runtime_model_path, rr) &&
+        strcmp(rp, rr) == 0)
+        return -1;
+    int rc = ota_atomic_copy(src, g.runtime_model_path, sha, NULL);
+    return rc < 0 ? -1 : 0;
+}
+
+/* init 期事务恢复：registry_load 之后、model_a 加载之前调用。 */
+static void ota_txn_recover(void) {
+    char runtime_sha[65] = {0};
+    int have_runtime = ota_sha256_file(g.runtime_model_path, runtime_sha) == 0;
+    const char* cur_sha = (g.current_idx >= 0)
+                          ? g.versions[g.current_idx].sha256 : "";
+
+    char ipath[OTA_PATH_LEN + 32];
+    ota_intent_path(ipath, sizeof(ipath));
+    FILE* f = fopen(ipath, "r");
+    if (!f) {
+        /* 无 intent 但账实不符（promote 直写 runtime/手工替换）：
+         * 尝试从 current store 恢复，失败则 inconsistent + health -1，
+         * 不再只打日志报健康（⑯ R2）。 */
+        if (cur_sha[0] && (!have_runtime || strcmp(runtime_sha, cur_sha) != 0)) {
+            if (ota_restore_runtime_from_current() == 0) {
+                LOG_ERROR("model_ota",
+                          "runtime hash != registry current '%s'; "
+                          "restored runtime from store",
+                          g.versions[g.current_idx].id);
+                strncpy(g.last_error,
+                        "runtime restored from store after hash mismatch",
+                        sizeof(g.last_error) - 1);
+            } else {
+                g.txn_inconsistent = 1;
+                LOG_ERROR("model_ota",
+                          "runtime hash != registry current '%s' and "
+                          "restore failed; health degraded",
+                          g.versions[g.current_idx].id);
+                strncpy(g.last_error,
+                        "runtime hash mismatch vs registry current",
+                        sizeof(g.last_error) - 1);
+            }
+        }
+        return;
+    }
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    cJSON* root = cJSON_Parse(buf);
+    char intent_sha[65] = {0};
+    char intent_id[OTA_ID_LEN] = {0};
+    if (root) {
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+        if (cJSON_IsString(j) && j->valuestring &&
+            strlen(j->valuestring) == 64)
+            strncpy(intent_sha, j->valuestring, 64);
+        j = cJSON_GetObjectItemCaseSensitive(root, "id");
+        if (cJSON_IsString(j) && j->valuestring)
+            strncpy(intent_id, j->valuestring, OTA_ID_LEN - 1);
+        cJSON_Delete(root);
+    }
+    if (!intent_sha[0]) {
+        g.txn_inconsistent = 1;
+        LOG_ERROR("model_ota", "corrupt OTA intent record kept: %s", ipath);
+        strncpy(g.last_error, "corrupt OTA intent record",
+                sizeof(g.last_error) - 1);
+        return;
+    }
+    if (have_runtime && strcmp(runtime_sha, intent_sha) == 0 &&
+        cur_sha[0] && strcmp(cur_sha, intent_sha) == 0) {
+        LOG_INFO("model_ota", "OTA intent '%s' already committed; clearing",
+                 intent_id);
+        ota_intent_clear();
+        return;
+    }
+    if (have_runtime && cur_sha[0] && strcmp(runtime_sha, cur_sha) == 0) {
+        LOG_INFO("model_ota",
+                 "OTA intent '%s' never reached runtime; clearing", intent_id);
+        ota_intent_clear();
+        return;
+    }
+    /* 未提交的 runtime 替换（或 runtime 损坏）：回滚到 registry current */
+    if (ota_restore_runtime_from_current() == 0) {
+        LOG_ERROR("model_ota",
+                  "interrupted OTA activation '%s' rolled back to "
+                  "registry current '%s'",
+                  intent_id,
+                  g.current_idx >= 0 ? g.versions[g.current_idx].id : "none");
+        strncpy(g.last_error,
+                "interrupted OTA activation rolled back at startup",
+                sizeof(g.last_error) - 1);
+        ota_intent_clear();
+    } else {
+        g.txn_inconsistent = 1;
+        LOG_ERROR("model_ota",
+                  "interrupted OTA activation '%s' cannot roll back; "
+                  "intent kept, health degraded", intent_id);
+        strncpy(g.last_error,
+                "interrupted OTA activation cannot roll back",
+                sizeof(g.last_error) - 1);
+    }
+}
+
 /* ─────────────────────────────────────────────────────────── */
 /*  状态发布                                                    */
 /* ─────────────────────────────────────────────────────────── */
 
 static void publish_status(void) {
+    /* reload 确认超时裁决：inference 长时间不回 ack，pending 不得
+     * 永久挂着冒充进行中（modelctl 默认 10s 先超时 rc=1）。 */
+    pthread_mutex_lock(&g.reg_mutex);
+    if (g.reload_pending && g.pending_deadline > 0 &&
+        (long)time(NULL) > g.pending_deadline) {
+        g.reload_pending = 0;
+        snprintf(g.last_result, sizeof(g.last_result),
+                 "reload_unconfirmed:%s", g.pending_id);
+        snprintf(g.last_error, sizeof(g.last_error),
+                 "inference did not confirm reload of '%s' in time",
+                 g.pending_id);
+        g.reject_count++;
+        LOG_ERROR("model_ota", "%s", g.last_error);
+    }
+    pthread_mutex_unlock(&g.reg_mutex);
+
     /* 快照后解锁再发布：旧实现无锁读 current/versions 与激活竞态。 */
     char cur_id[OTA_ID_LEN], prev_id[OTA_ID_LEN], cur_sha[65];
     char last_error[192], last_result[96];
     int version_count, reload_count, rollback_count, reject_count;
-    int ab_enabled, registry_corrupt;
+    int ab_enabled, registry_corrupt, txn_inconsistent, reload_pending;
+    int reload_confirmed_count, reload_ack_mismatch_count;
+    char last_cmd_token[64], pending_id[OTA_ID_LEN];
     float ab_ratio;
     long ab_a, ab_b, cmd_seq, last_cmd_seq;
     pthread_mutex_lock(&g.reg_mutex);
@@ -356,7 +591,13 @@ static void publish_status(void) {
     ab_b = g.ab_count_b;
     cmd_seq = g.cmd_seq;
     last_cmd_seq = g.last_cmd_seq;
+    snprintf(last_cmd_token, sizeof(last_cmd_token), "%s", g.last_cmd_token);
     registry_corrupt = g.registry_corrupt;
+    txn_inconsistent = g.txn_inconsistent;
+    reload_pending = g.reload_pending;
+    snprintf(pending_id, sizeof(pending_id), "%s", g.pending_id);
+    reload_confirmed_count = g.reload_confirmed_count;
+    reload_ack_mismatch_count = g.reload_ack_mismatch_count;
     pthread_mutex_unlock(&g.reg_mutex);
 
     cJSON* root = cJSON_CreateObject();
@@ -377,6 +618,14 @@ static void publish_status(void) {
     cJSON_AddStringToObject(root, "last_result", last_result);
     cJSON_AddStringToObject(root, "last_error", last_error);
     cJSON_AddBoolToObject(root, "registry_corrupt", registry_corrupt);
+    cJSON_AddStringToObject(root, "last_cmd_token", last_cmd_token);
+    cJSON_AddBoolToObject(root, "txn_inconsistent", txn_inconsistent);
+    cJSON_AddBoolToObject(root, "reload_pending", reload_pending);
+    cJSON_AddStringToObject(root, "pending_id", pending_id);
+    cJSON_AddNumberToObject(root, "reload_confirmed_count",
+                            reload_confirmed_count);
+    cJSON_AddNumberToObject(root, "reload_ack_mismatch_count",
+                            reload_ack_mismatch_count);
 
     char* str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -414,14 +663,32 @@ static void publish_status(void) {
  * expected_sha256 可为 NULL（rollback 用 registry 记录的哈希传入）。
  */
 static int activate_version(const char* id, const char* path,
-                            const char* expected_sha256) {
-    if (!id || !id[0] || !path || !path[0]) {
-        ota_set_error("activate rejected: missing id/path");
+                            const char* expected_sha256,
+                            const char* result_prefix) {
+    if (!id || !id[0] || strlen(id) >= OTA_ID_LEN ||
+        !path || !path[0] || strlen(path) >= OTA_PATH_LEN) {
+        ota_set_error("activate rejected: missing/oversize id/path");
         return -1;
     }
     if (!ota_path_allowed(path)) {
         ota_set_error("activate rejected: path outside model root '%s': %s",
                       g.model_root, path);
+        return -1;
+    }
+    /* 淘汰预检：满表且无可淘汰槽（全是 current/previous）时在动
+     * runtime 之前拒绝。旧实现 slot 初值 0 可淘汰在用版本（⑯ R2）。 */
+    pthread_mutex_lock(&g.reg_mutex);
+    int known_id = 0, evictable = 0;
+    for (int i = 0; i < g.version_count; i++) {
+        if (strcmp(g.versions[i].id, id) == 0) known_id = 1;
+        if (i != g.current_idx && i != g.previous_idx) evictable = 1;
+    }
+    int full_no_evict = !known_id &&
+                        g.version_count >= OTA_MAX_VERSIONS && !evictable;
+    pthread_mutex_unlock(&g.reg_mutex);
+    if (full_no_evict) {
+        ota_set_error("activate rejected: version table full, "
+                      "no evictable slot (all current/previous)");
         return -1;
     }
     /* ① 严格校验：临时模型上验，不碰现有状态。TinyMLP 约 1.3MB，放堆上。 */
@@ -452,8 +719,9 @@ static int activate_version(const char* id, const char* path,
         free(probe);
         return -1;
     }
-    /* ③ 内容寻址存储（回滚源不可变）→ 原子落盘 runtime，边拷边验哈希。
-     * 源在校验后被换/改，复制哈希在此兜底。 */
+    /* ③ 内容寻址存储 → 先验 store 副本（校验对象与将落盘对象同源）
+     * → intent 落盘 → 原子落盘 runtime。旧实现复制后才验 runtime，
+     * 源被换成垃圾时垃圾已落 runtime、旧模型已毁（⑯ R2）。 */
     char store_path[OTA_PATH_LEN];
     if (ota_store_model(path, actual_sha, store_path, sizeof(store_path)) != 0) {
         ota_set_error("activate failed: store model %s: %s",
@@ -461,27 +729,33 @@ static int activate_version(const char* id, const char* path,
         free(probe);
         return -1;
     }
-    if (ota_atomic_copy(store_path, g.runtime_model_path,
-                        actual_sha, NULL) != 0) {
+    if (tiny_mlp_load(probe, store_path) != 0) {
+        ota_set_error("activate failed: stored model invalid: %s", store_path);
+        free(probe);
+        return -1;
+    }
+    if (ota_intent_write(id, store_path, actual_sha) != 0) {
+        ota_set_error("activate failed: cannot write OTA intent for '%s'", id);
+        free(probe);
+        return -1;
+    }
+    int copy_rc = ota_atomic_copy(store_path, g.runtime_model_path,
+                                  actual_sha, NULL);
+    if (copy_rc < 0) {
+        ota_intent_clear();
         ota_set_error("activate failed: atomic copy %s -> %s: %s",
                       store_path, g.runtime_model_path, strerror(errno));
         free(probe);
         return -1;
     }
-    /* 校验的必须是落盘的那份内容：哈希一致才证明 probe 与 runtime 同源。
-     * 无 expected 时以实测哈希为准记录；probe 校验与复制之间源被换成
-     * 另一份合法模型时，actual 与 probe 内容可能不同——再验 runtime 本身。 */
-    if (tiny_mlp_load(probe, g.runtime_model_path) != 0) {
-        ota_set_error("activate failed: runtime model invalid after copy: %s",
-                      g.runtime_model_path);
-        free(probe);
-        return -1;
-    }
+    if (copy_rc > 0)
+        LOG_ERROR("model_ota",
+                  "runtime committed but dir fsync failed (durability unproven)");
 
     /* ④⑤ 锁内构造新状态 → registry 落盘 → 成功才提交内存状态。
-     * registry 写失败则内存状态原样保留（runtime 已是新模型但 registry/
-     * current 仍旧：报错可见，重启后 registry 与 runtime 哈希对账能发现；
-     * 不发 reload 信号，inference 继续用旧模型，不假成功）。 */
+     * registry 写失败：从旧 current 的 store 副本恢复 runtime 并删
+     * intent（事务回滚）；恢复也失败则保留 intent + txn_inconsistent，
+     * 重启恢复/人工裁决，health -1。绝不「runtime 新、账旧、报健康」。 */
     pthread_mutex_lock(&g.reg_mutex);
     int old_current = g.current_idx;
     int old_previous = g.previous_idx;
@@ -493,15 +767,28 @@ static int activate_version(const char* id, const char* path,
     int evicting = 0;
     if (slot < 0) {
         if (g.version_count >= OTA_MAX_VERSIONS) {
-            slot = 0;
-            for (int i = 1; i < g.version_count; i++)
-                if (i != g.previous_idx && i != g.current_idx &&
+            for (int i = 0; i < g.version_count; i++) {
+                if (i == g.current_idx || i == g.previous_idx) continue;
+                if (slot < 0 ||
                     g.versions[i].loaded_at < g.versions[slot].loaded_at)
                     slot = i;
+            }
             evicting = 1;
         } else {
             slot = g.version_count;
         }
+    }
+    if (slot < 0) {  /* 预检后状态变化的兜底：回滚 runtime */
+        pthread_mutex_unlock(&g.reg_mutex);
+        if (ota_restore_runtime_from_current() == 0) ota_intent_clear();
+        else {
+            pthread_mutex_lock(&g.reg_mutex);
+            g.txn_inconsistent = 1;
+            pthread_mutex_unlock(&g.reg_mutex);
+        }
+        ota_set_error("activate rejected: no evictable version slot");
+        free(probe);
+        return -1;
     }
     saved_slot = g.versions[slot];
     int saved_current_active = old_current >= 0 ? g.versions[old_current].active : 0;
@@ -521,27 +808,49 @@ static int activate_version(const char* id, const char* path,
     if (!evicting && slot == old_count) g.version_count = old_count + 1;
 
     if (registry_save_locked() != 0) {
-        /* 回滚内存状态 */
         g.versions[slot] = saved_slot;
         if (old_current >= 0) g.versions[old_current].active = saved_current_active;
         g.current_idx = old_current;
         g.previous_idx = old_previous;
         g.version_count = old_count;
         pthread_mutex_unlock(&g.reg_mutex);
-        ota_set_error("activate failed: registry write failed for '%s' "
-                      "(runtime copied but NOT activated, no reload sent)", id);
+        if (ota_restore_runtime_from_current() == 0) {
+            ota_intent_clear();
+            ota_set_error("activate failed: registry write failed for '%s'; "
+                          "runtime rolled back, no reload sent", id);
+        } else {
+            pthread_mutex_lock(&g.reg_mutex);
+            g.txn_inconsistent = 1;
+            pthread_mutex_unlock(&g.reg_mutex);
+            ota_set_error("activate failed: registry write failed for '%s' "
+                          "and runtime rollback failed; intent kept, "
+                          "health degraded", id);
+        }
         free(probe);
         return -1;
     }
+    ota_intent_clear();
     g.model_a = *probe;
     g.reload_count++;
     int reload_no = g.reload_count;
-    snprintf(g.last_result, sizeof(g.last_result), "activated:%s", id);
+    /* 确认链：last_result 先 pending_reload，inference 回 ack 对账后
+     * 才置 activated:/rollback:（⑯ R2，ack 证 inference 已换模型）。 */
+    g.reload_pending = 1;
+    strncpy(g.pending_id, id, OTA_ID_LEN - 1);
+    g.pending_id[OTA_ID_LEN - 1] = '\0';
+    strncpy(g.pending_sha256, actual_sha, 64);
+    g.pending_sha256[64] = '\0';
+    snprintf(g.pending_result, sizeof(g.pending_result),
+             "%s:%s", result_prefix, id);
+    g.pending_deadline = (long)time(NULL) + 30;
+    snprintf(g.last_result, sizeof(g.last_result), "pending_reload:%s", id);
     g.last_error[0] = '\0';
     pthread_mutex_unlock(&g.reg_mutex);
     free(probe);
 
-    /* 发正确 reload 字段（布尔 true），inference/bev 都认这个。 */
+    /* 发正确 reload 字段（布尔 true）+ id/sha 供 inference 对账回 ack。
+     * publish 失败不假成功：置 reload_failed，modelctl rc=1。 */
+    int publish_rc = -1;
     cJSON* sig_root = cJSON_CreateObject();
     if (sig_root) {
         cJSON_AddBoolToObject(sig_root, "reload", 1);
@@ -550,18 +859,33 @@ static int activate_version(const char* id, const char* path,
         cJSON_AddStringToObject(sig_root, "sha256", actual_sha);
         char* sig_s = cJSON_PrintUnformatted(sig_root);
         if (sig_s && g.transport)
-            transport_publish(g.transport, "model_ota/active",
-                              (const uint8_t*)sig_s, (uint32_t)strlen(sig_s) + 1);
+            publish_rc = transport_publish(
+                g.transport, "model_ota/active",
+                (const uint8_t*)sig_s, (uint32_t)strlen(sig_s) + 1);
         free(sig_s);
         cJSON_Delete(sig_root);
     }
-    LOG_INFO("model_ota", "activated version '%s' from %s sha256=%.12s (reload #%d)",
+    if (publish_rc != 0) {
+        ota_set_error("activate committed '%s' but reload publish failed "
+                      "(rc=%d); inference NOT confirmed", id, publish_rc);
+        /* ota_set_error 把 last_result 置 failed；恢复更具体的形态 */
+        pthread_mutex_lock(&g.reg_mutex);
+        g.reload_pending = 0;
+        snprintf(g.last_result, sizeof(g.last_result),
+                 "reload_failed:%s", id);
+        pthread_mutex_unlock(&g.reg_mutex);
+        publish_status();
+        return -1;
+    }
+    LOG_INFO("model_ota",
+             "activated version '%s' from %s sha256=%.12s (reload #%d, "
+             "awaiting inference ack)",
              id, path, actual_sha, reload_no);
     publish_status();
     return 0;
 }
 
-static void handle_cmd(const char* json) {
+static void handle_cmd_locked(const char* json) {
     if (!json || json[0] == '\0') return;
 
     cJSON* root = cJSON_Parse(json);
@@ -580,13 +904,30 @@ static void handle_cmd(const char* json) {
     strncpy(cmd, j_cmd->valuestring, sizeof(cmd) - 1);
     cmd[sizeof(cmd) - 1] = '\0';
 
-    /* 命令序号对账：modelctl 带 seq 等 ack，status 回 last_cmd_seq。 */
+    /* 命令序号对账：seq 可为唯一 token 字符串（modelctl 现行）或数字
+     * （旧调用方）。超长 token 拒绝，不截断对账（⑯ R2）。命令一开始
+     * 置 last_result=pending:<cmd>，旧终态不得被本命令 ack 冒用。 */
     long seq = 0;
+    char seq_token[64] = {0};
     cJSON* j_seq = cJSON_GetObjectItemCaseSensitive(root, "seq");
-    if (cJSON_IsNumber(j_seq)) seq = (long)j_seq->valuedouble;
+    if (cJSON_IsNumber(j_seq)) {
+        seq = (long)j_seq->valuedouble;
+        snprintf(seq_token, sizeof(seq_token), "%ld", seq);
+    } else if (cJSON_IsString(j_seq) && j_seq->valuestring) {
+        if (strlen(j_seq->valuestring) >= sizeof(seq_token)) {
+            ota_set_error("command rejected: seq token oversize");
+            cJSON_Delete(root);
+            publish_status();
+            return;
+        }
+        strncpy(seq_token, j_seq->valuestring, sizeof(seq_token) - 1);
+    }
     pthread_mutex_lock(&g.reg_mutex);
     g.cmd_seq++;
     if (seq > 0) g.last_cmd_seq = seq;
+    strncpy(g.last_cmd_token, seq_token, sizeof(g.last_cmd_token) - 1);
+    g.last_cmd_token[sizeof(g.last_cmd_token) - 1] = '\0';
+    snprintf(g.last_result, sizeof(g.last_result), "pending:%s", cmd);
     pthread_mutex_unlock(&g.reg_mutex);
 
     /* "cmd":"load" */
@@ -596,28 +937,43 @@ static void handle_cmd(const char* json) {
         char sha[65] = {0};
         cJSON* j;
         j = cJSON_GetObjectItemCaseSensitive(root, "id");
-        if (cJSON_IsString(j) && j->valuestring)
-            strncpy(id, j->valuestring, OTA_ID_LEN - 1);
-        j = cJSON_GetObjectItemCaseSensitive(root, "path");
-        if (cJSON_IsString(j) && j->valuestring)
-            strncpy(path, j->valuestring, OTA_PATH_LEN - 1);
-        j = cJSON_GetObjectItemCaseSensitive(root, "sha256");
         if (cJSON_IsString(j) && j->valuestring) {
-            if (strlen(j->valuestring) != 64) {
-                ota_set_error("load rejected: sha256 must be 64 hex chars");
+            if (strlen(j->valuestring) >= OTA_ID_LEN) {
+                ota_set_error("load rejected: id oversize");
                 cJSON_Delete(root);
                 publish_status();
                 return;
             }
-            strncpy(sha, j->valuestring, 64);
+            strncpy(id, j->valuestring, OTA_ID_LEN - 1);
         }
+        j = cJSON_GetObjectItemCaseSensitive(root, "path");
+        if (cJSON_IsString(j) && j->valuestring) {
+            if (strlen(j->valuestring) >= OTA_PATH_LEN) {
+                ota_set_error("load rejected: path oversize");
+                cJSON_Delete(root);
+                publish_status();
+                return;
+            }
+            strncpy(path, j->valuestring, OTA_PATH_LEN - 1);
+        }
+        /* sha256 必填：缺省即绕过内容绑定 gate（⑯ R2）。现网唯一
+         * 生产者 modelctl 已带 sha，不误伤。 */
+        j = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+        if (!cJSON_IsString(j) || !j->valuestring ||
+            strlen(j->valuestring) != 64) {
+            ota_set_error("load rejected: sha256 required (64 hex chars)");
+            cJSON_Delete(root);
+            publish_status();
+            return;
+        }
+        strncpy(sha, j->valuestring, 64);
         cJSON_Delete(root);
         if (path[0] == '\0') {
             ota_set_error("load rejected: missing path");
             publish_status();
             return;
         }
-        activate_version(id, path, sha[0] ? sha : NULL);
+        activate_version(id, path, sha, "activated");
         publish_status();
         return;
     }
@@ -645,7 +1001,8 @@ static void handle_cmd(const char* json) {
             return;
         }
         if (activate_version(prev_id, prev_path,
-                             prev_sha[0] ? prev_sha : NULL) != 0) {
+                             prev_sha[0] ? prev_sha : NULL,
+                             "rollback") != 0) {
             LOG_ERROR("model_ota", "rollback to version '%s' failed", prev_id);
             publish_status();
             return;
@@ -653,7 +1010,8 @@ static void handle_cmd(const char* json) {
         pthread_mutex_lock(&g.reg_mutex);
         g.rollback_count++;
         int rb_no = g.rollback_count;
-        snprintf(g.last_result, sizeof(g.last_result), "rollback:%s", prev_id);
+        /* last_result 由 inference ack 确认链置 rollback:<id>，
+         * 此处不提前报成功（⑯ R2）。 */
         pthread_mutex_unlock(&g.reg_mutex);
         LOG_INFO("model_ota", "rollback to version '%s' (rollback #%d)",
                  prev_id, rb_no);
@@ -672,8 +1030,15 @@ static void handle_cmd(const char* json) {
         j = cJSON_GetObjectItemCaseSensitive(root, "ratio");
         if (cJSON_IsNumber(j)) ratio = (float)j->valuedouble;
         j = cJSON_GetObjectItemCaseSensitive(root, "model_b_path");
-        if (cJSON_IsString(j) && j->valuestring)
+        if (cJSON_IsString(j) && j->valuestring) {
+            if (strlen(j->valuestring) >= OTA_PATH_LEN) {
+                ota_set_error("ab_test rejected: model_b_path oversize");
+                cJSON_Delete(root);
+                publish_status();
+                return;
+            }
             strncpy(mb_path, j->valuestring, OTA_PATH_LEN - 1);
+        }
         cJSON_Delete(root);
 
         if (!isfinite(ratio) || ratio < 0.0f || ratio > 1.0f) {
@@ -717,6 +1082,7 @@ static void handle_cmd(const char* json) {
         int save_rc = registry_save_locked();
         snprintf(g.last_result, sizeof(g.last_result),
                  "ab_test:%s", enable ? "on" : "off");
+        if (save_rc == 0) g.last_error[0] = '\0';
         pthread_mutex_unlock(&g.reg_mutex);
         free(probe);
         if (save_rc != 0)
@@ -737,6 +1103,74 @@ static void handle_cmd(const char* json) {
 
     ota_set_error("unknown command rejected: %.80s", json);
     cJSON_Delete(root);
+    publish_status();
+}
+
+/* 双入口串行化（⑯ R2）：总线回调 on_ota_cmd 与命令文件轮询
+ * poll_cmd_file 共用 cmd_mutex，整个命令处理（含激活事务）不交错。
+ * activate/publish_status/ota_set_error 只锁 reg_mutex，无递归。 */
+static void handle_cmd(const char* json) {
+    pthread_mutex_lock(&g.cmd_mutex);
+    handle_cmd_locked(json);
+    pthread_mutex_unlock(&g.cmd_mutex);
+}
+
+/* inference reload 确认（⑯ R2）：id+sha 与 pending 对账才置终态；
+ * 不匹配只计数+日志，不动 last_result（防伪造/陈旧 ack 冒充成功）。 */
+static void on_reload_ack(const Message* msg, void* user_data) {
+    (void)user_data;
+    if (!msg) return;
+    uint32_t n = msg->data_size;
+    if (n == 0 || n > 4096) return;
+    char buf[4097];
+    memcpy(buf, message_bus_message_data(msg), n);
+    buf[n] = '\0';
+    cJSON* root = cJSON_Parse(buf);
+    if (!root) return;
+    char id[OTA_ID_LEN] = {0};
+    char sha[65] = {0};
+    char reason[96] = {0};
+    cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "id");
+    if (cJSON_IsString(j) && j->valuestring)
+        strncpy(id, j->valuestring, OTA_ID_LEN - 1);
+    j = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+    if (cJSON_IsString(j) && j->valuestring)
+        strncpy(sha, j->valuestring, 64);
+    j = cJSON_GetObjectItemCaseSensitive(root, "reason");
+    if (cJSON_IsString(j) && j->valuestring)
+        strncpy(reason, j->valuestring, sizeof(reason) - 1);
+    int ok = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "ok")) ? 1 : 0;
+    cJSON_Delete(root);
+
+    pthread_mutex_lock(&g.reg_mutex);
+    int match = g.reload_pending && id[0] &&
+                strcmp(id, g.pending_id) == 0 &&
+                strcmp(sha, g.pending_sha256) == 0;
+    if (!match) {
+        g.reload_ack_mismatch_count++;
+        pthread_mutex_unlock(&g.reg_mutex);
+        LOG_ERROR("model_ota",
+                  "reload_ack mismatch ignored (id='%s' ok=%d)", id, ok);
+        return;
+    }
+    g.reload_pending = 0;
+    if (ok) {
+        strncpy(g.last_result, g.pending_result, sizeof(g.last_result) - 1);
+        g.last_result[sizeof(g.last_result) - 1] = '\0';
+        g.last_error[0] = '\0';
+        g.reload_confirmed_count++;
+        LOG_INFO("model_ota", "inference confirmed reload: %s",
+                 g.last_result);
+    } else {
+        snprintf(g.last_result, sizeof(g.last_result),
+                 "reload_failed:%s", id);
+        snprintf(g.last_error, sizeof(g.last_error),
+                 "inference reload failed for '%s': %s",
+                 id, reason[0] ? reason : "unknown");
+        g.reject_count++;
+        LOG_ERROR("model_ota", "%s", g.last_error);
+    }
+    pthread_mutex_unlock(&g.reg_mutex);
     publish_status();
 }
 
@@ -797,38 +1231,39 @@ static void poll_cmd_file(void) {
         return;
     }
     if (st.st_size == 0) return;  /* 已清空 */
-    /* mtime 秒粒度同秒命令会丢：叠加 size+inode 变化判定。 */
-    if (st.st_mtime == g.cmd_file_mtime &&
-        st.st_size == g.cmd_file_size &&
-        st.st_ino == g.cmd_file_ino)
-        return;
-    g.cmd_file_mtime = st.st_mtime;
-    g.cmd_file_size = st.st_size;
-    g.cmd_file_ino = st.st_ino;
-
     if (st.st_size > 4096) {
-        ota_set_error("cmd file rejected: oversize %ld bytes", (long)st.st_size);
+        if (st.st_mtime != g.cmd_file_mtime || st.st_ino != g.cmd_file_ino) {
+            g.cmd_file_mtime = st.st_mtime;
+            g.cmd_file_ino = st.st_ino;
+            ota_set_error("cmd file rejected: oversize %ld bytes",
+                          (long)st.st_size);
+        }
         return;  /* 不清空：留现场，modelctl ack 超时能感知失败 */
     }
-    int fd = open(g.cmd_file, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return;
+    /* claim-by-rename（⑯ R2）：先把命令文件改名认领再处理。旧实现
+     * 处理后截断同一 inode，处理期间 modelctl 写入的新命令会被截断
+     * 误清（ack 超时才发现）。认领后新命令落在原路径，下轮处理。 */
+    char claimed[OTA_PATH_LEN + 32];
+    snprintf(claimed, sizeof(claimed), "%s.processing.%ld",
+             g.cmd_file, (long)getpid());
+    if (rename(g.cmd_file, claimed) != 0) return;  /* 竞态下轮再看 */
+    struct stat cst;
+    if (!ota_cmd_file_trusted(claimed, &cst)) {
+        ota_set_error("cmd file rejected after claim: untrusted: %s",
+                      claimed);
+        unlink(claimed);
+        return;
+    }
+    int fd = open(claimed, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) { unlink(claimed); return; }
     char cmd_buf[4097] = {0};
     ssize_t n = read(fd, cmd_buf, sizeof(cmd_buf) - 1);
     close(fd);
-    if (n <= 0) return;
-    cmd_buf[n] = '\0';
-    handle_cmd(cmd_buf);
-    /* 处理后清空（截断同一 inode）：防重启重放。失败命令也清——结果已
-     * 进 status last_error/last_result，留着会在下次启动被当陈旧命令
-     * 忽略并报错，不如当场清掉以 ack 为准。 */
-    fd = open(g.cmd_file, O_WRONLY | O_TRUNC | O_NOFOLLOW);
-    if (fd >= 0) close(fd);
-    struct stat st2;
-    if (stat(g.cmd_file, &st2) == 0) {
-        g.cmd_file_mtime = st2.st_mtime;
-        g.cmd_file_size = 0;
-        g.cmd_file_ino = st2.st_ino;
+    if (n > 0) {
+        cmd_buf[n] = '\0';
+        handle_cmd(cmd_buf);
     }
+    unlink(claimed);  /* 结果已进 status，以 ack 为准；防重启重放 */
 }
 
 /* ─────────────────────────────────────────────────────────── */
@@ -836,8 +1271,15 @@ static void poll_cmd_file(void) {
 /* ─────────────────────────────────────────────────────────── */
 
 static void run_ab_inference(void) {
-    if (!g.ab_enabled || !g.has_fusion) return;
-    if (!g.model_a.loaded && !g.model_b_loaded) return;
+    /* 状态快照进 reg_mutex：旧实现 ab_enabled/current/model_b_path/
+     * ab_step 锁外读与命令入口竞态（⑯ R2 双入口面）。 */
+    pthread_mutex_lock(&g.reg_mutex);
+    int ab_enabled = g.ab_enabled;
+    int a_loaded = g.model_a.loaded;
+    int b_loaded = g.model_b_loaded;
+    pthread_mutex_unlock(&g.reg_mutex);
+    if (!ab_enabled || !g.has_fusion) return;
+    if (!a_loaded && !b_loaded) return;
 
     float x4[4] = {
         (float)g.ego_v,
@@ -874,19 +1316,26 @@ static void run_ab_inference(void) {
     int use_a = ((g.ab_step % 100) < (long)(g.ab_ratio * 100.0f));
     if (use_a) g.ab_count_a++; else g.ab_count_b++;
 
+    char cur_id_buf[OTA_ID_LEN];
+    char model_b_path_buf[OTA_PATH_LEN];
+    long ab_step_snap = g.ab_step;
+    snprintf(cur_id_buf, sizeof(cur_id_buf), "%s",
+             g.current_idx >= 0 ? g.versions[g.current_idx].id : "a");
+    snprintf(model_b_path_buf, sizeof(model_b_path_buf), "%s",
+             g.model_b_path);
     pthread_mutex_unlock(&g.reg_mutex);
 
     /* 发布对比结果 */
-    const char* cur_id = (g.current_idx >= 0) ? g.versions[g.current_idx].id : "a";
+    const char* cur_id = cur_id_buf;
     cJSON* ar_root = cJSON_CreateObject();
-    cJSON_AddNumberToObject(ar_root, "step", g.ab_step);
+    cJSON_AddNumberToObject(ar_root, "step", ab_step_snap);
     cJSON_AddStringToObject(ar_root, "use", use_a ? "A" : "B");
     cJSON* a_obj = cJSON_CreateObject();
     cJSON_AddStringToObject(a_obj, "id", cur_id);
     cJSON_AddNumberToObject(a_obj, "speed", na >= 1 ? (double)ya[0] : 0.0);
     cJSON_AddItemToObject(ar_root, "a", a_obj);
     cJSON* b_obj = cJSON_CreateObject();
-    cJSON_AddStringToObject(b_obj, "path", g.model_b_path);
+    cJSON_AddStringToObject(b_obj, "path", model_b_path_buf);
     cJSON_AddNumberToObject(b_obj, "speed", nb >= 1 ? (double)yb[0] : 0.0);
     cJSON_AddItemToObject(ar_root, "b", b_obj);
     cJSON_AddNumberToObject(ar_root, "delta",
@@ -959,6 +1408,7 @@ static const TaskInterface ota_vtable = {
 
 static const char* s_inputs[]  = {
     "model_ota/cmd",
+    "model_ota/reload_ack",
     "fusion/localization",
     NULL
 };
@@ -1027,6 +1477,7 @@ static int ota_init(MessageBus* bus, Transport* transport,
     }
 
     pthread_mutex_init(&g.reg_mutex, NULL);
+    pthread_mutex_init(&g.cmd_mutex, NULL);
 
     /* 陈旧命令文件：启动前预置的命令不执行（崩溃重放/预置攻击面）。
      * 记录其指纹，poll 只处理启动后新写入的命令；不清空他人文件，
@@ -1052,8 +1503,29 @@ static int ota_init(MessageBus* bus, Transport* transport,
         }
     }
 
+    /* 残留 claim 文件（上次处理中崩溃）：不执行、报错删除。ack 超时
+     * 已告知调用方未确认，重放会把陈旧命令当新命令（⑯ R2）。 */
+    {
+        char claimed[OTA_PATH_LEN + 32];
+        snprintf(claimed, sizeof(claimed), "%s.processing.%ld",
+                 g.cmd_file, (long)getpid());
+        struct stat cst;
+        if (lstat(claimed, &cst) == 0) {
+            LOG_ERROR("model_ota",
+                      "removing stale claimed cmd file at startup: %s",
+                      claimed);
+            unlink(claimed);
+            strncpy(g.last_error, "stale claimed cmd file at startup removed",
+                    sizeof(g.last_error) - 1);
+        }
+    }
+
     /* 加载持久化注册表（若存在） */
     registry_load();
+
+    /* 事务恢复（⑯ R2）：intent 裁决/账实对账在 model_a 加载之前，
+     * 恢复失败置 txn_inconsistent，health -1，不报假健康。 */
+    if (!g.registry_corrupt) ota_txn_recover();
 
     /* 初始化 model_a 为当前 runtime 模型（严格校验，坏模型不报 loaded） */
     if (tiny_mlp_load(&g.model_a, g.runtime_model_path) == 0) {
@@ -1061,22 +1533,6 @@ static int ota_init(MessageBus* bus, Transport* transport,
     } else {
         LOG_ERROR("model_ota", "runtime model invalid/missing: %s",
                   g.runtime_model_path);
-    }
-
-    /* registry 与 runtime 内容对账：激活事务在 registry 写失败时 runtime
-     * 已换新模型，重启在此发现哈希不一致并报错，不静默当一致。 */
-    if (g.current_idx >= 0 && g.versions[g.current_idx].sha256[0]) {
-        char runtime_sha[65] = {0};
-        if (ota_sha256_file(g.runtime_model_path, runtime_sha) != 0 ||
-            strcmp(runtime_sha, g.versions[g.current_idx].sha256) != 0) {
-            LOG_ERROR("model_ota",
-                      "runtime model hash != registry current '%s' "
-                      "(interrupted activation or tampering)",
-                      g.versions[g.current_idx].id);
-            strncpy(g.last_error,
-                    "runtime hash mismatch vs registry current",
-                    sizeof(g.last_error) - 1);
-        }
     }
 
     /* 注册表为空且未损坏才造 initial；损坏时绝不覆盖（保 previous 历史）。
@@ -1114,11 +1570,26 @@ static int ota_init(MessageBus* bus, Transport* transport,
         }
     }
 
-    /* 恢复 A-B 测试模型 B */
-    if (g.model_b_path[0] != '\0')
-        g.model_b_loaded = (tiny_mlp_load(&g.model_b, g.model_b_path) == 0) ? 1 : 0;
+    /* 恢复 A-B 测试模型 B：registry 里的 model_b_path 也须过路径
+     * 收紧，旧实现恢复时不校验、任意路径可被加载（⑯ R2）。 */
+    if (g.model_b_path[0] != '\0') {
+        if (!ota_path_allowed(g.model_b_path)) {
+            LOG_ERROR("model_ota",
+                      "registry model_b_path outside model root, "
+                      "not loading: %s", g.model_b_path);
+            g.ab_enabled = 0;
+            strncpy(g.last_error,
+                    "registry model_b_path outside model root",
+                    sizeof(g.last_error) - 1);
+        } else {
+            g.model_b_loaded =
+                (tiny_mlp_load(&g.model_b, g.model_b_path) == 0) ? 1 : 0;
+            if (!g.model_b_loaded) g.ab_enabled = 0;
+        }
+    }
 
     transport_subscribe(transport, "model_ota/cmd",        on_ota_cmd, NULL);
+    transport_subscribe(transport, "model_ota/reload_ack", on_reload_ack, NULL);
     transport_subscribe(transport, "fusion/localization",  on_fusion,  NULL);
     transport_advertise(transport, "model_ota/active",     0x4F544101u);
     transport_advertise(transport, "model_ota/status",     0x4F544102u);
@@ -1192,6 +1663,7 @@ static void ota_cleanup(void) {
             LOG_ERROR("model_ota", "registry write failed at cleanup");
     }
     pthread_mutex_destroy(&g.reg_mutex);
+    pthread_mutex_destroy(&g.cmd_mutex);
     LOG_INFO("model_ota", "cleanup done");
 }
 
@@ -1199,6 +1671,7 @@ static void ota_cleanup(void) {
  * 不再恒 0 假绿。 */
 static int ota_health(void) {
     if (g.registry_corrupt) return -1;
+    if (g.txn_inconsistent) return -1;
     if (!g.model_a.loaded) return -1;
     return 0;
 }

@@ -492,6 +492,8 @@ class E2ETrainingToolsTest(unittest.TestCase):
                         "schema_version": "flowengine.e2e_closed_loop.v1",
                         "created_unix_ms": int(time.time() * 1000),
                         "evaluator_result": "PASS",
+                        "model_sha256": hashlib.sha256(
+                            b"artifact-model\n").hexdigest(),
                         "scenarios": {
                             "cruise": {"result": "PASS", "metrics": {"progress": 88.0, "final_v": 12.0}},
                             "lead": {"result": "PASS", "metrics": {"progress": 60.0, "final_v": 6.0}},
@@ -584,6 +586,8 @@ class E2ETrainingToolsTest(unittest.TestCase):
                     "schema_version": "flowengine.e2e_closed_loop.v1",
                     "created_unix_ms": int(time.time() * 1000),
                     "evaluator_result": "PASS",
+                    "model_sha256": hashlib.sha256(
+                        b"artifact-model\n").hexdigest(),
                     "scenarios": {
                         "cruise": {"result": "PASS"},
                         "lead": {"result": "PASS"},

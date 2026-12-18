@@ -44,6 +44,7 @@
 #undef LOG_FATAL
 #include "logger.h"
 #include "tiny_mlp.h"
+#include "ota_txn.h"  /* ota_sha256_file：reload 前核对模型内容（⑯ R2） */
 #include "onnx_backend.h"
 #include "sdsc_cortex.h"
 #include "sdsc_adas_adapter.h"
@@ -103,6 +104,10 @@ struct InferenceContext {
 
     /* OTA 热重载: model_ota/active 收到 "reload" 信号时置 1 */
     volatile int reload_flag{0};
+    /* 待确认 reload 的 id/sha（model_mutex 保护）：重载后回发
+     * model_ota/reload_ack，model_ota 对账才报 activated（⑯ R2） */
+    char pending_reload_id[64]{};
+    char pending_reload_sha256[65]{};
 
     /* v1 特征: 最新 ego 状态（来自 fusion/localization） */
     double ego_x{0}, ego_y{0}, ego_v{0}, ego_heading{0}, ego_yaw_rate{0};
@@ -353,10 +358,50 @@ static void on_model_ota_active(const Message* msg, void* user_data) {
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (root) {
         cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "reload");
-        if (cJSON_IsBool(j) && cJSON_IsTrue(j))
+        if (cJSON_IsBool(j) && cJSON_IsTrue(j)) {
+            pthread_mutex_lock(&g.model_mutex);
+            g.pending_reload_id[0] = '\0';
+            g.pending_reload_sha256[0] = '\0';
+            cJSON* jid = cJSON_GetObjectItemCaseSensitive(root, "id");
+            if (cJSON_IsString(jid) && jid->valuestring) {
+                strncpy(g.pending_reload_id, jid->valuestring,
+                        sizeof(g.pending_reload_id) - 1);
+                g.pending_reload_id[sizeof(g.pending_reload_id) - 1] = '\0';
+            }
+            cJSON* jsha = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+            if (cJSON_IsString(jsha) && jsha->valuestring) {
+                strncpy(g.pending_reload_sha256, jsha->valuestring,
+                        sizeof(g.pending_reload_sha256) - 1);
+                g.pending_reload_sha256[sizeof(g.pending_reload_sha256) - 1] = '\0';
+            }
+            pthread_mutex_unlock(&g.model_mutex);
             g.reload_flag = 1;
+        }
         cJSON_Delete(root);
     }
+}
+
+/* 回发 reload 确认：ok=true 只在新模型真加载进推理状态后发；
+ * cortex 忽略/维度不支持/加载失败/sha 不符都发 ok=false 带 reason，
+ * model_ota 据此置 reload_failed，ack 不再只证 OTA 受理（⑯ R2）。 */
+static void publish_reload_ack(Transport* transport, const char* id,
+                               const char* sha256, bool ok,
+                               const char* reason, int reload_count) {
+    if (!transport || !id[0]) return;  /* 无 id 的旧信号无从对账 */
+    cJSON* root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "id", id);
+    cJSON_AddStringToObject(root, "sha256", sha256);
+    cJSON_AddBoolToObject(root, "ok", ok);
+    cJSON_AddStringToObject(root, "reason", reason);
+    cJSON_AddNumberToObject(root, "reload_count", reload_count);
+    char* str = cJSON_PrintUnformatted(root);
+    if (str) {
+        transport_publish(transport, "model_ota/reload_ack",
+                          (const uint8_t*)str, (uint32_t)strlen(str) + 1);
+        free(str);
+    }
+    cJSON_Delete(root);
 }
 
 /* ── v3: 红绿灯状态回调 ─────────────────────────────────────── */
@@ -1060,8 +1105,28 @@ protected:
             if (g.reload_flag) {
                 g.reload_flag = 0;
                 pthread_mutex_lock(&g.model_mutex);
-                if (g.use_cortex) {
+                char ack_id[64];
+                char ack_sha[65];
+                strncpy(ack_id, g.pending_reload_id, sizeof(ack_id) - 1);
+                ack_id[sizeof(ack_id) - 1] = '\0';
+                strncpy(ack_sha, g.pending_reload_sha256, sizeof(ack_sha) - 1);
+                ack_sha[sizeof(ack_sha) - 1] = '\0';
+                bool ack_ok = false;
+                const char* ack_reason = "load_failed";
+                /* 内容对账：信号带 sha 时，model_path 当前文件必须就是
+                 * 激活的那份，否则不重载（防 runtime 被换后误报确认）。 */
+                char file_sha[65] = {0};
+                bool sha_mismatch = ack_sha[0] &&
+                    (ota_sha256_file(g.model_path, file_sha) != 0 ||
+                     strcmp(file_sha, ack_sha) != 0);
+                if (sha_mismatch) {
+                    ack_reason = "sha_mismatch";
+                    LOG_WARN("inference",
+                             "OTA reload rejected: %s sha256 != signal sha256",
+                             g.model_path);
+                } else if (g.use_cortex) {
                     /* cortex 拓扑编译期内固化（bin → C11 头），无运行时文件可热载 */
+                    ack_reason = "cortex_ignored";
                     LOG_INFO("inference", "OTA reload ignored: cortex topology is compile-time fixed");
                 } else if (path_has_suffix(g.model_path, ".onnx")) {
                     OnnxBackend nb{};
@@ -1079,6 +1144,8 @@ protected:
                                       ? V3_DIM : V2_DIM;
                         g.frame_head = 0;
                         g.frame_count = 0;
+                        ack_ok = true;
+                        ack_reason = "ok";
                         LOG_INFO("inference", "OTA hot-reload #%d ONNX from %s (in=%d out=%d)",
                                  g.reload_count, g.model_path, g.onnx.in_dim, g.onnx.out_dim);
                     } else {
@@ -1089,6 +1156,7 @@ protected:
                     TinyMLP new_model;
                     if (tiny_mlp_load(&new_model, g.model_path) == 0) {
                         if (!dims_supported(new_model.in_dim, new_model.out_dim)) {
+                            ack_reason = "dims_unsupported";
                             LOG_WARN("inference", "OTA hot-reload 维度不支持: in=%d out=%d (%s)",
                                      new_model.in_dim, new_model.out_dim, g.model_path);
                         } else {
@@ -1099,6 +1167,8 @@ protected:
                             g.frame_dim = (g.model.in_dim == 23 || g.model.in_dim == 115) ? V3_DIM : V2_DIM;
                             g.frame_head = 0;
                             g.frame_count = 0;
+                            ack_ok = true;
+                            ack_reason = "ok";
                             LOG_INFO("inference", "OTA hot-reload #%d from %s (in=%d hid=%d out=%d)",
                                      g.reload_count, g.model_path,
                                      g.model.in_dim, g.model.hid_dim, g.model.out_dim);
@@ -1107,7 +1177,10 @@ protected:
                         LOG_WARN("inference", "OTA hot-reload failed: %s", g.model_path);
                     }
                 }
+                int ack_reload_count = g.reload_count;
                 pthread_mutex_unlock(&g.model_mutex);
+                publish_reload_ack(transport_, ack_id, ack_sha, ack_ok,
+                                   ack_reason, ack_reload_count);
             }
 
             if (!g.has_fusion) continue;
@@ -1387,6 +1460,7 @@ static const char* s_outputs[] = {
     "inference/trajectory",
     "inference/assist",       /* plan_assist 模式 */
     "inference/raw_cmd",      /* direct_ctrl 模式 */
+    "model_ota/reload_ack",   /* OTA reload 确认（⑯ R2） */
     nullptr
 };
 
@@ -1560,6 +1634,7 @@ static int inference_init(MessageBus* bus, Transport* transport,
     transport_subscribe(transport, "road/traffic_lights", on_traffic_lights, nullptr);
     transport_subscribe(transport, "road/geometry", on_road_geometry, nullptr);
     transport_advertise(transport, "inference/trajectory", 0x1F5E2A10u);
+    transport_advertise(transport, "model_ota/reload_ack", 0x4F544104u);
     if (g.control_mode >= CTRL_MODE_PLAN_ASSIST)
         transport_advertise(transport, "inference/assist", 0x1F5E2A11u);
     if (g.control_mode >= CTRL_MODE_DIRECT)

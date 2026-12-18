@@ -241,6 +241,31 @@ int main(void) {
     CHECK(ota_atomic_write(bad_reg, new_reg, strlen(new_reg)) != 0,
           "neg10: registry write to bad dir fails loudly");
 
+    /* 12 store 目录防符号链接（⑯ R2）：预置 .ota_store 链接指向根外
+     * 拒绝；正常目录准备成功且 realpath 恰在根内。 */
+    {
+        char store_dir[PATH_MAX], outside[PATH_MAX], link_path[PATH_MAX];
+        snprintf(outside, sizeof(outside), "%s/outside", g_dir);
+        mkdir(outside, 0755);
+        if (snprintf(link_path, sizeof(link_path), "%s/.ota_store", models) >= (int)sizeof(link_path)) return 2;
+        if (symlink(outside, link_path) != 0) { perror("symlink"); return 2; }
+        CHECK(ota_store_dir_prepare(models, store_dir, sizeof(store_dir)) != 0,
+              "neg12: symlinked .ota_store dir rejected");
+        unlink(link_path);
+        CHECK(ota_store_dir_prepare(models, store_dir, sizeof(store_dir)) == 0,
+              "positive: .ota_store dir prepared");
+        struct stat sst;
+        CHECK(lstat(store_dir, &sst) == 0 && S_ISDIR(sst.st_mode),
+              "positive: .ota_store is a real directory");
+        /* 普通文件占位同样拒绝 */
+        char models2[PATH_MAX];
+        snprintf(models2, sizeof(models2), "%s/models2", g_dir);
+        mkdir(models2, 0755);
+        write_file("models2/.ota_store", "not a dir\n");
+        CHECK(ota_store_dir_prepare(models2, store_dir, sizeof(store_dir)) != 0,
+              "neg12b: regular file as .ota_store rejected");
+    }
+
     free(m);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

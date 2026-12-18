@@ -30,6 +30,7 @@ Scenario matrix:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -339,6 +340,17 @@ def main() -> int:
     if not model_path.exists():
         raise SystemExit(f"model not found: {model_path}")
 
+    # 评估前绑模型内容哈希：closed_loop PASS 只对这份文件有效，
+    # promote 门禁核对（⑯ R2，旧版不绑哈希、PASS 可对应另一份模型）。
+    def _sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    model_sha256_before = _sha256(model_path)
+
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     for s in scenarios:
         if s not in SCENARIO_GATES:
@@ -362,6 +374,9 @@ def main() -> int:
             dagger_n = sum(1 for _ in open(args.dagger_out))
 
     print_report(str(model_path), results)
+    if _sha256(model_path) != model_sha256_before:
+        print("  ✗ 模型文件在评估期间被替换，结论作废")
+        all_pass = False
     overall = "PASS" if all_pass else "FAIL"
     print(f"  总体: {overall}")
     if args.dagger_out:
@@ -372,6 +387,7 @@ def main() -> int:
         "model": str(model_path),
         "created_unix_ms": int(time.time() * 1000),
         "evaluator_result": overall,
+        "model_sha256": model_sha256_before,
         "scenarios": results,
     }
     if args.output:

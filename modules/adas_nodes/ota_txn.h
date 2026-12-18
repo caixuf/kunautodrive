@@ -15,7 +15,9 @@
  *   - ota_cmd_file_trusted：命令文件属主/权限校验（同 uid、非组/其他可写、
  *     非符号链接）
  *
- * 全部失败返回 -1 且不产生部分结果；不打日志（调用方负责报错口径）。
+ * 返回口径：0=成功且耐久；1=已 rename 提交但目录 fsync 失败（内容已是
+ * 新的、耐久性未证，调用方不得按「未提交」回滚内存状态，⑯ R2）；
+ * -1=未提交、目标保持原样。不打日志（调用方负责报错口径）。
  */
 #ifndef FLOWENGINE_OTA_TXN_H
 #define FLOWENGINE_OTA_TXN_H
@@ -209,7 +211,7 @@ static inline int ota_atomic_write(const char* dst, const void* data, size_t n) 
     if (close(fd) != 0) { fd = -1; goto out; }
     fd = -1;
     if (rename(tmp, dst) != 0) goto out;
-    if (ota__fsync_parent_dir(dst) != 0) return -1;  /* 已 rename，落盘耐久性未证 */
+    if (ota__fsync_parent_dir(dst) != 0) return 1;  /* 已提交，耐久性未证 */
     return 0;
 out:;
     int saved = errno;
@@ -270,7 +272,7 @@ static inline int ota_atomic_copy(const char* src, const char* dst,
     fo = -1;
     if (rename(tmp, dst) != 0) goto out;
     close(fi);
-    if (ota__fsync_parent_dir(dst) != 0) return -1;
+    if (ota__fsync_parent_dir(dst) != 0) return 1;  /* 已提交，耐久性未证 */
     return 0;
 out:;
     int saved = errno;
@@ -285,6 +287,28 @@ out:;
 
 /* path（须存在）realpath 后是否位于 root（须存在）之内（含 root 本身）。
  * 符号链接逃逸在此被 realpath 摊平后拒绝。 */
+/* 内容寻址存储目录 <root>/.ota_store 的安全准备：预置符号链接指向
+ * 根外时拒绝（旧 mkdir EEXIST 即接受，store 文件会落到根外，⑯ R2）。
+ * 成功把目录路径写入 dir_out 返回 0。 */
+static inline int ota_store_dir_prepare(const char* root, char* dir_out,
+                                        size_t cap) {
+    if (!root || !root[0] || !dir_out) return -1;
+    if (snprintf(dir_out, cap, "%s/.ota_store", root) >= (int)cap) return -1;
+    struct stat st;
+    if (lstat(dir_out, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) return -1;  /* 符号链接/普通文件全拒 */
+    } else {
+        if (mkdir(dir_out, 0755) != 0 && errno != EEXIST) return -1;
+        if (lstat(dir_out, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    }
+    /* realpath 必须恰为 <root_real>/.ota_store，防中间层链接逃逸 */
+    char rr[PATH_MAX], rd[PATH_MAX], expect[PATH_MAX];
+    if (!realpath(root, rr) || !realpath(dir_out, rd)) return -1;
+    if (snprintf(expect, sizeof(expect), "%s/.ota_store", rr) >= (int)sizeof(expect))
+        return -1;
+    return strcmp(rd, expect) == 0 ? 0 : -1;
+}
+
 static inline int ota_path_under_root(const char* path, const char* root) {
     if (!path || !root || !path[0] || !root[0]) return 0;
     char rp[PATH_MAX], rr[PATH_MAX];

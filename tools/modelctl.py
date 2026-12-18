@@ -83,11 +83,17 @@ def atomic_copy_verified(source: Path, dest: Path, expected_sha256: str) -> str:
             )
         os.chmod(tmp, 0o644)
         os.replace(tmp, dest)
-        dir_fd = os.open(str(dest.parent), os.O_RDONLY)
+        # replace 后目录 fsync 失败 = 已提交、耐久性未证，不得抛错让
+        # 调用方以为未落盘（⑯ R2，与 ota_txn.h 返回码 1 同口径）。
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+            dir_fd = os.open(str(dest.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as e:
+            print(f"warning: {dest} committed but dir fsync failed "
+                  f"(durability unproven): {e}", file=sys.stderr)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -305,6 +311,13 @@ def cmd_promote(args: argparse.Namespace) -> int:
     source = model_file_for_artifact(artifact_dir, manifest)
     if not source.exists():
         raise SystemExit(f"error: model file not found: {source}")
+    data_src = source.with_suffix(".onnx.data") if source.suffix == ".onnx" else None
+
+    # 哈希在 gate 前算：gate 判完再算，gate 期间换文件会被绑成
+    # 「评估对象」（⑯ R2）。非 force 时复制期望哈希取评估绑定值。
+    source_sha256_before = sha256_file(source)
+    data_sha256_before = (sha256_file(data_src)
+                          if data_src is not None and data_src.exists() else None)
 
     # ── 晋级门禁（Phase 2.2）──
     gate_errors = promote_gate(artifact_dir, force=getattr(args, "force", False))
@@ -317,9 +330,21 @@ def cmd_promote(args: argparse.Namespace) -> int:
             "to refresh shadow_eval.json, or use --force to override (not recommended)."
         )
 
-    # 内容哈希绑定：门禁判的是评估时那份文件，落盘的必须是同一份。
-    # gate 前算哈希、复制时边拷边验、落盘后复算，评估后换文件在此被拒。
-    source_sha256 = sha256_file(source)
+    # 内容哈希绑定：非 force 时期望哈希 = shadow_eval 绑定值（gate 已
+    # 验当前文件与它一致）；force 时绑 gate 前现算值。复制边拷边验、
+    # 落盘复算，评估后/gate 中换文件在此被拒。
+    if getattr(args, "force", False):
+        source_sha256 = source_sha256_before
+        data_sha256 = data_sha256_before
+    else:
+        shadow = {}
+        try:
+            shadow = json.loads(
+                (artifact_dir / "shadow_eval.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+        source_sha256 = shadow.get("model_sha256") or source_sha256_before
+        data_sha256 = shadow.get("model_data_sha256") or data_sha256_before
     try:
         atomic_copy_verified(source, runtime_model, source_sha256)
     except (OSError, ValueError) as e:
@@ -328,13 +353,12 @@ def cmd_promote(args: argparse.Namespace) -> int:
     # ONNX 外置权重：torch.onnx.export 可能把权重写 model.onnx.data
     #（实测 23→64→32 模型 14KB 权重外置）。不拷则 runtime 加载报
     # "External data path does not exist"。文件名保持 .onnx.data 后缀。
-    if source.suffix == ".onnx":
-        data_src = source.with_suffix(".onnx.data")
-        if data_src.exists():
+    if data_src is not None and data_src.exists():
+        if True:
             try:
                 atomic_copy_verified(
                     data_src, runtime_model.with_suffix(".onnx.data"),
-                    sha256_file(data_src))
+                    data_sha256)
             except (OSError, ValueError) as e:
                 print(f"error: promote .onnx.data copy failed: {e}",
                       file=sys.stderr)
@@ -447,6 +471,30 @@ def promote_gate(artifact_dir: Path, force: bool = False) -> list[str]:
                             f"{limit:.2f} {unit}"
                         )
 
+    # ONNX 外置权重绑定（⑯ R2）：.onnx.data 是模型本体的一部分，
+    # 评估只绑 .onnx 时换 data 文件等于换模型。存在 data 即要求
+    # shadow_eval 带 model_data_sha256 且与当前文件一致。
+    manifest_d = load_manifest(artifact_dir)
+    model_file_d = model_file_for_artifact(artifact_dir, manifest_d)
+    if model_file_d.suffix == ".onnx":
+        data_file_d = model_file_d.with_suffix(".onnx.data")
+        if data_file_d.exists():
+            shadow_d = {}
+            try:
+                shadow_d = json.loads(
+                    shadow_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+            eval_data_sha = shadow_d.get("model_data_sha256") if isinstance(shadow_d, dict) else None
+            if not eval_data_sha:
+                errors.append(
+                    "shadow_eval.json 缺 model_data_sha256 — .onnx.data "
+                    "未绑评估内容，无法确认评估对象即当前权重。重新评估")
+            elif sha256_file(data_file_d) != eval_data_sha:
+                errors.append(
+                    ".onnx.data 内容与影子评估不一致 (sha256 mismatch) — "
+                    "评估后权重被替换，重新评估")
+
     # 闭环安全评估门禁（Phase 0 — 2026-08）。
     # 影子 MAE 只衡量"像不像 teacher"，不衡量"能不能用"。模型会倒车/横漂/冲路沿/
     # 撞车时，必须由 eval_closed_loop.py 的闭环场景判定 FAIL。缺失/过期/覆盖不全
@@ -485,6 +533,22 @@ def promote_gate(artifact_dir: Path, force: bool = False) -> list[str]:
             missing = [s for s in PROMOTE_CLOSED_LOOP_SCENARIOS if s not in scenarios]
             if missing:
                 errors.append(f"闭环评估覆盖不全，缺场景: {missing}")
+            # 闭环结论绑模型内容（⑯ R2）：旧版不绑哈希，PASS 可对应
+            # 另一份模型。缺哈希/不符按 require 拒绝。
+            closed_sha = closed.get("model_sha256")
+            if not closed_sha:
+                errors.append(
+                    "closed_loop_eval.json 缺 model_sha256 — 闭环结论未绑"
+                    "模型内容，无法确认评估对象即当前文件。重新跑闭环评估")
+            else:
+                model_file_c = model_file_for_artifact(
+                    artifact_dir, load_manifest(artifact_dir))
+                if not model_file_c.exists():
+                    errors.append(f"模型文件不存在: {model_file_c}")
+                elif sha256_file(model_file_c) != closed_sha:
+                    errors.append(
+                        "模型内容与闭环评估不一致 (sha256 mismatch) — "
+                        "评估后文件被替换，重新跑闭环评估")
 
     # 场景矩阵不退化 hook：baseline 存在才启用（Phase 1 交付后自动生效）。
     # baseline 缺失时明示跳过而不是静默通过——但不算拒绝理由（该门禁归 CI）。
@@ -721,11 +785,13 @@ OTA_STATUS_FILE = Path(os.environ.get("FLOW_OTA_STATUS_FILE",
                                       "/tmp/flow_ota_status.json"))
 
 
-def _ota_write_cmd(payload: dict) -> int:
-    """原子写 OTA 命令（mkstemp+rename，JSON 序列化防引号注入），带 seq
-    供 ack 对账。返回 seq。写完不等于执行成功——调用方须等 ack。"""
+def _ota_write_cmd(payload: dict) -> str:
+    """原子写 OTA 命令（mkstemp+rename，JSON 序列化防引号注入），带唯一
+    seq token 供 ack 对账。旧 seq=毫秒时间戳同毫秒并发串话（⑯ R2）。
+    返回 token。写完不等于执行成功——调用方须等 ack。"""
+    import secrets
     import tempfile
-    seq = int(time.time() * 1000)
+    seq = f"{time.time_ns()}-{os.getpid()}-{secrets.token_hex(4)}"
     payload = {**payload, "seq": seq}
     fd, tmp_name = tempfile.mkstemp(prefix="flow_ota_cmd.",
                              dir=str(OTA_CMD_FILE.parent))
@@ -744,10 +810,15 @@ def _ota_write_cmd(payload: dict) -> int:
     return seq
 
 
-def _ota_wait_ack(seq: int, timeout_s: float, expect_prefix: str) -> int:
-    """等 model_ota_node 在 status 文件确认本 seq 的执行结果。
-    成功（last_cmd_seq==seq 且 last_result 以 expect_prefix 开头）返回 0；
-    节点报错/超时返回 1——命令写出去不算成功，不假成功。"""
+def _ota_wait_ack(seq: str, timeout_s: float, expect_prefix: str,
+                  expect_sha256: str | None = None) -> int:
+    """等 model_ota_node 在 status 文件确认本 token 的执行结果。
+
+    成功须同时：last_cmd_token==seq、last_result 以 expect_prefix 开头、
+    last_error 为空、（给定时期望）current_sha256 一致。pending* 继续
+    等（事务/inference 确认中）；failed/reload_failed/reload_unconfirmed
+    立即失败。同 id 旧 activated 残留 + last_error 非空不得假成功
+    （⑯ R2 H2）。节点报错/超时返回 1，不假成功。"""
     deadline = time.time() + timeout_s
     last_seen = None
     while time.time() < deadline:
@@ -757,16 +828,26 @@ def _ota_wait_ack(seq: int, timeout_s: float, expect_prefix: str) -> int:
             status = None
         if isinstance(status, dict):
             last_seen = status
-            if int(status.get("last_cmd_seq", 0)) == seq:
+            token = status.get("last_cmd_token")
+            if token is None:  # 旧节点回退数字 seq 字符串比对
+                token = str(status.get("last_cmd_seq", ""))
+            if str(token) == str(seq):
                 result = str(status.get("last_result", ""))
-                if result.startswith(expect_prefix):
+                if result.startswith("pending"):
+                    time.sleep(0.1)
+                    continue
+                if (result.startswith(expect_prefix)
+                        and not status.get("last_error")
+                        and (expect_sha256 is None
+                             or status.get("current_sha256") == expect_sha256)):
                     print(f"OTA ack ok: {result} "
                           f"current={status.get('current_id')} "
                           f"reload_count={status.get('reload_count')}")
                     return 0
                 print(f"error: OTA command failed: "
                       f"last_result={result!r} "
-                      f"last_error={status.get('last_error')!r}",
+                      f"last_error={status.get('last_error')!r} "
+                      f"current_sha256={status.get('current_sha256')!r}",
                       file=sys.stderr)
                 return 1
         time.sleep(0.1)
@@ -777,7 +858,8 @@ def _ota_wait_ack(seq: int, timeout_s: float, expect_prefix: str) -> int:
 
 
 def _ota_dispatch(payload: dict, args: argparse.Namespace,
-                  expect_prefix: str) -> int:
+                  expect_prefix: str,
+                  expect_sha256: str | None = None) -> int:
     seq = _ota_write_cmd(payload)
     if getattr(args, "no_wait", False):
         print("WARNING: --no-wait: command queued but UNCONFIRMED; "
@@ -785,7 +867,7 @@ def _ota_dispatch(payload: dict, args: argparse.Namespace,
               file=sys.stderr)
         return 0
     return _ota_wait_ack(seq, float(getattr(args, "wait_timeout", 10.0)),
-                         expect_prefix)
+                         expect_prefix, expect_sha256)
 
 
 def cmd_ota_push(args: argparse.Namespace) -> int:
@@ -796,14 +878,25 @@ def cmd_ota_push(args: argparse.Namespace) -> int:
     现在默认要求 path 所在目录是可验证 artifact（有 manifest.json）且
     promote_gate 放行；`--force` 保留人工逃生口（会打印被覆盖的原因）。
     命令带内容 sha256，节点激活时验哈希；默认等节点 ack 才报成功。
+
+    ⑯ R2：path 必须就是 manifest 绑定的模型文件——旧实现 gate 验
+    artifact 的 model.txt、payload 却推同目录任意 evil.txt（验 A 推 B，
+    可靠性席亲跑 rc=0）。payload sha 非 force 取评估绑定值。
     """
     path = Path(args.path)
     if not path.exists():
         raise SystemExit(f"error: model file not found: {path}")
 
     artifact_dir = path.parent
+    manifest = load_manifest(artifact_dir)
+    gate_errors: list[str] = []
     if (artifact_dir / "manifest.json").is_file():
-        gate_errors = promote_gate(artifact_dir)
+        bound = model_file_for_artifact(artifact_dir, manifest)
+        if path.resolve() != bound.resolve():
+            gate_errors.append(
+                f"push 路径 {path} 不是 manifest 绑定模型文件 {bound} — "
+                f"gate 评估对象与推送对象必须同一文件（验 A 推 B 拒绝）")
+        gate_errors += promote_gate(artifact_dir)
     else:
         gate_errors = [
             f"{artifact_dir} 不是可验证 artifact（缺 manifest.json）—— 无法确认它"
@@ -818,6 +911,21 @@ def cmd_ota_push(args: argparse.Namespace) -> int:
             print("error: OTA push blocked by promote gate", file=sys.stderr)
             return 1
 
+    if args.force:
+        payload_sha256 = sha256_file(path)
+    else:
+        shadow = {}
+        try:
+            shadow = json.loads(
+                (artifact_dir / "shadow_eval.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+        payload_sha256 = shadow.get("model_sha256") if isinstance(shadow, dict) else None
+        if not payload_sha256:
+            print("error: shadow_eval.json 缺 model_sha256，拒绝 push",
+                  file=sys.stderr)
+            return 1
+
     version_id = args.id or path.stem
     # 绝对路径：节点 cwd 与 modelctl cwd 可能不同，相对路径会指错文件；
     # 节点侧另有 model_root 收紧校验。
@@ -825,9 +933,10 @@ def cmd_ota_push(args: argparse.Namespace) -> int:
         "cmd": "load",
         "id": version_id,
         "path": str(path.resolve()),
-        "sha256": sha256_file(path),
+        "sha256": payload_sha256,
     }
-    return _ota_dispatch(payload, args, f"activated:{version_id}")
+    return _ota_dispatch(payload, args, f"activated:{version_id}",
+                         expect_sha256=payload_sha256)
 
 
 def cmd_ota_rollback(args: argparse.Namespace) -> int:

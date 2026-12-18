@@ -7,6 +7,10 @@
   - atomic_copy_verified 哈希不符中止、目标保持原样
   - OTA 命令带 sha256+seq、JSON 序列化（引号注入不成立）
   - ack 超时/节点报错时 modelctl 返回非 0（不假成功）
+  - R2: ota push 验 A 推 B（同目录 evil 兄弟文件）拒绝且不写命令
+  - R2: 同 id 失败 status（failed+last_error / 旧 activated 残留）ack rc=1
+  - R2: pending→activated 两段 ack、seq token 唯一
+  - R2: closed_loop 缺哈希/哈希不符、onnx.data 缺哈希/不符 gate 拒绝
 """
 import hashlib
 import json
@@ -44,6 +48,7 @@ def _write_artifact(work: Path, model_text: str, eval_sha: str | None) -> Path:
     (art / "closed_loop_eval.json").write_text(json.dumps({
         "created_unix_ms": int(time.time() * 1000),
         "evaluator_result": "PASS",
+        "model_sha256": hashlib.sha256(model_text.encode()).hexdigest(),
         "scenarios": {name: {"result": "PASS"}
                       for name in modelctl.PROMOTE_CLOSED_LOOP_SCENARIOS},
     }), encoding="utf-8")
@@ -103,30 +108,212 @@ class TestOtaAck(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             status = Path(tmp) / "status.json"
             with mock.patch.object(modelctl, "OTA_STATUS_FILE", status):
-                rc = modelctl._ota_wait_ack(123, 0.3, "activated:")
+                rc = modelctl._ota_wait_ack("tok-1", 0.3, "activated:")
             self.assertEqual(rc, 1)
 
     def test_ack_error_is_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             status = Path(tmp) / "status.json"
             status.write_text(json.dumps({
-                "last_cmd_seq": 42, "last_result": "activated:old",
+                "last_cmd_token": "tok-2", "last_result": "activated:old",
                 "last_error": "activate rejected: hash mismatch",
             }), encoding="utf-8")
             with mock.patch.object(modelctl, "OTA_STATUS_FILE", status):
-                rc = modelctl._ota_wait_ack(42, 1.0, "activated:new")
+                rc = modelctl._ota_wait_ack("tok-2", 1.0, "activated:new")
             self.assertEqual(rc, 1)
 
     def test_ack_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             status = Path(tmp) / "status.json"
+            sha = "b" * 64
             status.write_text(json.dumps({
-                "last_cmd_seq": 42, "last_result": "activated:new",
-                "current_id": "new", "reload_count": 3,
+                "last_cmd_token": "tok-3", "last_result": "activated:new",
+                "last_error": "", "current_id": "new",
+                "current_sha256": sha, "reload_count": 3,
             }), encoding="utf-8")
             with mock.patch.object(modelctl, "OTA_STATUS_FILE", status):
-                rc = modelctl._ota_wait_ack(42, 1.0, "activated:new")
+                rc = modelctl._ota_wait_ack("tok-3", 1.0, "activated:new",
+                                            expect_sha256=sha)
             self.assertEqual(rc, 0)
+
+    def test_ack_same_id_failure_not_fake_success(self):
+        """R2 H2: 同 id 先成功后失败，旧 activated:<id> 残留 +
+        last_error 非空（或 last_result=failed）ack 必须 rc=1。"""
+        for result in ("activated:v1", "failed", "reload_failed:v1",
+                       "reload_unconfirmed:v1"):
+            with tempfile.TemporaryDirectory() as tmp:
+                status = Path(tmp) / "status.json"
+                status.write_text(json.dumps({
+                    "last_cmd_token": "tok-4", "last_result": result,
+                    "last_error": "activate rejected: garbage",
+                    "current_id": "v1", "current_sha256": "c" * 64,
+                }), encoding="utf-8")
+                with mock.patch.object(modelctl, "OTA_STATUS_FILE", status):
+                    rc = modelctl._ota_wait_ack(
+                        "tok-4", 1.0, "activated:v1",
+                        expect_sha256="c" * 64)
+                self.assertEqual(rc, 1, result)
+
+    def test_ack_pending_then_activated(self):
+        """R2: pending_reload 期间继续等，终态 activated 才 rc=0。"""
+        import threading
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp) / "status.json"
+            sha = "d" * 64
+            status.write_text(json.dumps({
+                "last_cmd_token": "tok-5",
+                "last_result": "pending_reload:v2", "last_error": "",
+            }), encoding="utf-8")
+
+            def flip():
+                _time.sleep(0.35)
+                status.write_text(json.dumps({
+                    "last_cmd_token": "tok-5",
+                    "last_result": "activated:v2", "last_error": "",
+                    "current_id": "v2", "current_sha256": sha,
+                    "reload_count": 1,
+                }), encoding="utf-8")
+            threading.Thread(target=flip, daemon=True).start()
+            with mock.patch.object(modelctl, "OTA_STATUS_FILE", status):
+                rc = modelctl._ota_wait_ack("tok-5", 3.0, "activated:v2",
+                                            expect_sha256=sha)
+            self.assertEqual(rc, 0)
+
+    def test_seq_tokens_unique(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd_file = Path(tmp) / "cmd.json"
+            with mock.patch.object(modelctl, "OTA_CMD_FILE", cmd_file):
+                a = modelctl._ota_write_cmd({"cmd": "status"})
+                b = modelctl._ota_write_cmd({"cmd": "status"})
+            self.assertNotEqual(a, b)
+
+
+class TestOtaPushBinding(unittest.TestCase):
+    def _push_args(self, path, force=False):
+        import argparse
+        return argparse.Namespace(path=str(path), id=None, force=force,
+                                  no_wait=False, wait_timeout=1.0)
+
+    def test_push_sibling_evil_file_rejected(self):
+        """R2 H1: gate 验 model.txt、payload 推同目录 evil.txt 拒绝，
+        且不得写出命令文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            text = "model\n"
+            sha = hashlib.sha256(text.encode()).hexdigest()
+            art = _write_artifact(work, text, sha)
+            evil = art / "evil.txt"
+            evil.write_text("evil-model\n", encoding="utf-8")
+            cmd_file = work / "cmd.json"
+            with mock.patch.object(modelctl, "OTA_CMD_FILE", cmd_file):
+                rc = modelctl.cmd_ota_push(self._push_args(evil))
+            self.assertEqual(rc, 1)
+            self.assertFalse(cmd_file.exists())
+
+    def test_push_bound_file_payload_sha_is_eval_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            text = "model\n"
+            sha = hashlib.sha256(text.encode()).hexdigest()
+            art = _write_artifact(work, text, sha)
+            cmd_file = work / "cmd.json"
+            status = work / "status.json"
+            # 节点 ack 模拟：命令写入后回 activated + current_sha256
+            orig_write = modelctl._ota_write_cmd
+
+            def write_and_ack(payload):
+                token = orig_write(payload)
+                status.write_text(json.dumps({
+                    "last_cmd_token": token,
+                    "last_result": "activated:model",
+                    "last_error": "", "current_id": "model",
+                    "current_sha256": sha, "reload_count": 1,
+                }), encoding="utf-8")
+                return token
+            with mock.patch.object(modelctl, "OTA_CMD_FILE", cmd_file), \
+                    mock.patch.object(modelctl, "OTA_STATUS_FILE", status), \
+                    mock.patch.object(modelctl, "_ota_write_cmd",
+                                      write_and_ack):
+                rc = modelctl.cmd_ota_push(self._push_args(art / "model.txt"))
+            self.assertEqual(rc, 0)
+            payload = json.loads(cmd_file.read_text(encoding="utf-8"))
+            self.assertEqual(payload["sha256"], sha)
+            self.assertEqual(payload["path"],
+                             str((art / "model.txt").resolve()))
+
+
+class TestGateHashBindingR2(unittest.TestCase):
+    def test_closed_loop_missing_hash_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = "model\n"
+            sha = hashlib.sha256(text.encode()).hexdigest()
+            art = _write_artifact(Path(tmp), text, sha)
+            closed = json.loads(
+                (art / "closed_loop_eval.json").read_text(encoding="utf-8"))
+            del closed["model_sha256"]
+            (art / "closed_loop_eval.json").write_text(
+                json.dumps(closed), encoding="utf-8")
+            errors = modelctl.promote_gate(art)
+            self.assertTrue(
+                any("closed_loop" in e and "model_sha256" in e
+                    for e in errors), errors)
+
+    def test_closed_loop_hash_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = "model\n"
+            sha = hashlib.sha256(text.encode()).hexdigest()
+            art = _write_artifact(Path(tmp), text, sha)
+            closed = json.loads(
+                (art / "closed_loop_eval.json").read_text(encoding="utf-8"))
+            closed["model_sha256"] = "0" * 64
+            (art / "closed_loop_eval.json").write_text(
+                json.dumps(closed), encoding="utf-8")
+            errors = modelctl.promote_gate(art)
+            self.assertTrue(any("闭环" in e for e in errors), errors)
+
+    def _onnx_artifact(self, work, data_sha_in_shadow):
+        import time
+        art = work / "models" / "onnx_v001"
+        art.mkdir(parents=True)
+        (art / "model.onnx").write_bytes(b"onnx-bytes")
+        (art / "model.onnx.data").write_bytes(b"weights-v1")
+        (art / "manifest.json").write_text(json.dumps({
+            "backend": "onnx", "model_path": "model.onnx",
+        }), encoding="utf-8")
+        shadow = {
+            "schema": "flowengine.shadow_eval.v1",
+            "created_unix_ms": int(time.time() * 1000),
+            "evaluator_result": "PASS",
+            "shadow_speed_mae": 0.1, "shadow_n": 100,
+            "shadow_steer_mae": 0.01,
+            "model_sha256": hashlib.sha256(b"onnx-bytes").hexdigest(),
+        }
+        if data_sha_in_shadow is not None:
+            shadow["model_data_sha256"] = data_sha_in_shadow
+        (art / "shadow_eval.json").write_text(
+            json.dumps(shadow), encoding="utf-8")
+        return art
+
+    def test_onnx_data_missing_hash_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            art = self._onnx_artifact(Path(tmp), None)
+            errors = modelctl.promote_gate(art)
+            self.assertTrue(
+                any("model_data_sha256" in e for e in errors), errors)
+
+    def test_onnx_data_hash_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            art = self._onnx_artifact(Path(tmp), "0" * 64)
+            errors = modelctl.promote_gate(art)
+            self.assertTrue(
+                any("onnx.data" in e for e in errors), errors)
+
+    def test_onnx_data_matching_hash_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_sha = hashlib.sha256(b"weights-v1").hexdigest()
+            art = self._onnx_artifact(Path(tmp), data_sha)
+            self.assertEqual(modelctl.promote_gate(art), [])
 
 
 if __name__ == "__main__":
