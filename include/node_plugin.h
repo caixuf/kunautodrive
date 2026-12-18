@@ -95,8 +95,11 @@ typedef struct NodePlugin {
      *     自有线程退出并回收自派生子进程——派生进程不得
      *     daemonize/脱组长驻，stop/cleanup 后残留后代会被
      *     launcher 按孤儿 TERM→KILL 记账（multi/dlopen 同口径）。
-     *   - dlopen 模式钩子同进程同步调用，楔死无看门狗（multi
-     *     靠进程组 SIGKILL 兜底），钩子必须限时返回。 */
+     *   - 钩子同进程同步调用，宿主看门狗计时（⑥ R7）：dlopen/
+     *     node_get_plugin/init/start/stop/cleanup 超时未返回
+     *     （FLOW_LAUNCHER_HOOK_TIMEOUT_SEC 缺省 30s，0=显式
+     *     禁用）宿主点名 node/hook 并以 124 非零退出，不永久
+     *     挂死；合法慢钩子须调大超时。Windows 无看门狗。 */
 
     /**
      * 初始化: 注入基础设施，解析 params_json，注册 topic 订阅/发布。

@@ -56,6 +56,7 @@
 #include "param_registry.h"   /* param_count() — 启动日志报告已注册参数数 */
 #include "clock_service.h"
 #include "error_codes.h"
+#include "hook_watchdog.h"
 
 /* ── 节点描述 ──────────────────────────────────────────────── */
 
@@ -223,7 +224,10 @@ static int node_call_init(NodeDesc* nd, MessageBus* bus,
         g_lifecycle_violation = true;
         return -1;
     }
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, nd->name, "init()");
     int rc = nd->plugin->init(bus, transport, discovery, scheduler, params);
+    hook_watchdog_disarm(&wd);
     if (rc == 0) node_lifecycle_transition(nd, LC_INITED, "init ok");
     return rc;
 }
@@ -237,7 +241,10 @@ static int node_call_start(NodeDesc* nd) {
         g_lifecycle_violation = true;
         return -1;
     }
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, nd->name, "start()");
     int rc = nd->plugin->start();
+    hook_watchdog_disarm(&wd);
     if (rc == 0) {
         node_lifecycle_transition(nd, LC_STARTED, "start ok");
         nd->started = true;
@@ -257,7 +264,10 @@ static void node_call_stop(NodeDesc* nd) {
         g_lifecycle_violation = true;
         return;
     }
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, nd->name, "stop()");
     nd->plugin->stop();
+    hook_watchdog_disarm(&wd);
     nd->started = false;
     node_lifecycle_transition(nd, LC_STOPPED, "stop");
 }
@@ -272,22 +282,33 @@ static void node_call_cleanup(NodeDesc* nd) {
         g_lifecycle_violation = true;
         return;
     }
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, nd->name, "cleanup()");
     nd->plugin->cleanup();
+    hook_watchdog_disarm(&wd);
     nd->plugin = NULL;  /* 置空防二次 cleanup 摸到已释放插件状态 */
     node_lifecycle_transition(nd, LC_CLEANED, "cleanup");
 }
 
-/* 收尾 audit：progression 泄漏（停在 STARTED/SPAWNED/READY）或
- * 任一非法转移都使退出非零；计数打日志作验收证据。CONFIGURED
- * 是合法终点（必需失败后未尝试的节点/ spawn 失败节点），不误报。 */
+/* 收尾 audit：progression 泄漏（停在任一非终态 LOADED/INITED/
+ * STARTED/STOPPED/SPAWNED/READY/EXITED）或任一非法转移都使退出
+ * 非零；全集计数打日志作验收证据（⑥ R7 架构席 G1：此前只查
+ * STARTED/SPAWNED/READY，停在 INITED 未 cleanup 照样 leaked=0，
+ * dlclose 拒绝也只剩日志）。CONFIGURED/PARKED/REPLAY_DISABLED/
+ * CLEANED/UNLOADED/REAPED 是合法终点（未尝试/parked/replay/
+ * 已回收），不误报。早退路径同样跑 audit 留证据。 */
 static bool lifecycle_audit(const char* mode) {
     int counts[LC_REAPED + 1] = {0};
     int leaked = 0;
     for (int i = 0; i < g_node_count; i++) {
         counts[g_nodes[i].lifecycle]++;
-        if (g_nodes[i].lifecycle == LC_STARTED ||
+        if (g_nodes[i].lifecycle == LC_LOADED ||
+            g_nodes[i].lifecycle == LC_INITED ||
+            g_nodes[i].lifecycle == LC_STARTED ||
+            g_nodes[i].lifecycle == LC_STOPPED ||
             g_nodes[i].lifecycle == LC_SPAWNED ||
-            g_nodes[i].lifecycle == LC_READY) {
+            g_nodes[i].lifecycle == LC_READY ||
+            g_nodes[i].lifecycle == LC_EXITED) {
             leaked++;
             LOG_ERROR("launcher",
                       "node '%s' lifecycle leaked in %s at %s shutdown",
@@ -297,10 +318,15 @@ static bool lifecycle_audit(const char* mode) {
     }
     LOG_INFO("launcher",
              "lifecycle audit (%s): configured=%d parked=%d replay=%d "
-             "cleaned=%d unloaded=%d reaped=%d leaked=%d violation=%d",
+             "loaded=%d inited=%d started=%d stopped=%d cleaned=%d "
+             "unloaded=%d spawned=%d ready=%d exited=%d reaped=%d "
+             "leaked=%d violation=%d",
              mode, counts[LC_CONFIGURED], counts[LC_PARKED],
-             counts[LC_REPLAY_DISABLED], counts[LC_CLEANED],
-             counts[LC_UNLOADED], counts[LC_REAPED], leaked,
+             counts[LC_REPLAY_DISABLED], counts[LC_LOADED],
+             counts[LC_INITED], counts[LC_STARTED], counts[LC_STOPPED],
+             counts[LC_CLEANED], counts[LC_UNLOADED],
+             counts[LC_SPAWNED], counts[LC_READY], counts[LC_EXITED],
+             counts[LC_REAPED], leaked,
              g_lifecycle_violation ? 1 : 0);
     return leaked == 0 && !g_lifecycle_violation;
 }
@@ -864,6 +890,12 @@ static int start_settle_sec_cached(void) {
     return cached;
 }
 
+/* 监督降级标志（⑥ R5/R7）：容量/快照/subreaper/注入面任一环节
+ * 无法保证全集监督时置位，退出契约非零收尾。定义提前到注入面
+ * 之前：注入 token 拼写错误/超长截断同样置降级（R7 两席 G4，
+ * 此前只 WARN 不生效，注入测试会假绿）。 */
+static bool g_supervision_degraded = false;
+
 #if !defined(_WIN32)
 /* 监督降级故障注入（⑥ R6，可靠性席 G2：降级路径此前只有代码审查
  * 证据）。FLOW_LAUNCHER_TEST_INJECT 逗号分隔，取值：
@@ -874,7 +906,9 @@ static int start_settle_sec_cached(void) {
  *   group-unknown   进程组状态模拟 GROUP_UNKNOWN（拒绝整组信号）
  * 注入面刻意只朝 fail-closed 方向：每项都置监督降级并使退出非零，
  * 无法用它伪造成功；生产误设此 env 的后果是 launcher 非零退出并
- * 点名注入项，不会静默放行。未知 token WARN 不生效。 */
+ * 点名注入项，不会静默放行。未知 token / 空 token / 超长截断
+ * 置监督降级非零（⑥ R7 两席 G4：拼写错误时证据静默不存在而
+ * 测试照绿，与「误设必非零」口径差一格）。token 两侧空白容忍。 */
 enum {
     INJECT_SUBREAPER = 1 << 0,
     INJECT_PROC = 1 << 1,
@@ -888,9 +922,21 @@ static int test_inject_flags(void) {
     cached = 0;
     const char* env = getenv("FLOW_LAUNCHER_TEST_INJECT");
     if (!env || !env[0]) return cached;
+    if (strlen(env) >= 256) {
+        LOG_ERROR("launcher",
+                  "FLOW_LAUNCHER_TEST_INJECT too long (%zu chars) — "
+                  "refusing truncated parse, supervision degraded, "
+                  "exit will be nonzero", strlen(env));
+        g_supervision_degraded = true;
+        return cached;
+    }
     char buf[256];
     snprintf(buf, sizeof(buf), "%s", env);
     for (char* tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        char* tail = tok + strlen(tok);
+        while (tail > tok && (tail[-1] == ' ' || tail[-1] == '\t'))
+            *--tail = '\0';
         if (strcmp(tok, "subreaper") == 0) cached |= INJECT_SUBREAPER;
         else if (strcmp(tok, "proc") == 0) cached |= INJECT_PROC;
         else if (strcmp(tok, "snapshot-alloc") == 0)
@@ -898,10 +944,13 @@ static int test_inject_flags(void) {
         else if (strcmp(tok, "alloc") == 0) cached |= INJECT_ALLOC;
         else if (strcmp(tok, "group-unknown") == 0)
             cached |= INJECT_GROUP_UNKNOWN;
-        else
-            LOG_WARN("launcher",
-                     "FLOW_LAUNCHER_TEST_INJECT token '%s' unknown "
-                     "— ignored", tok);
+        else {
+            LOG_ERROR("launcher",
+                      "FLOW_LAUNCHER_TEST_INJECT token '%s' unknown "
+                      "— supervision degraded, exit will be nonzero",
+                      tok);
+            g_supervision_degraded = true;
+        }
     }
     if (cached)
         LOG_WARN("launcher",
@@ -913,6 +962,18 @@ static int test_inject_flags(void) {
 static bool test_inject_enabled(int flag) {
     return (test_inject_flags() & flag) != 0;
 }
+#else
+/* Windows 桩（⑥ R7 可靠性席 G3）：注入面是 POSIX 监督面，Windows
+ * 恒 false；桩使任何守卫外调用点都能编译，不靠调用点恰好都在
+ * !WIN32 块内这一巧合。 */
+enum {
+    INJECT_SUBREAPER = 1 << 0,
+    INJECT_PROC = 1 << 1,
+    INJECT_SNAPSHOT_ALLOC = 1 << 2,
+    INJECT_ALLOC = 1 << 3,
+    INJECT_GROUP_UNKNOWN = 1 << 4
+};
+static bool test_inject_enabled(int flag) { (void)flag; return false; }
 #endif /* !_WIN32 */
 
 #if !defined(_WIN32)
@@ -938,12 +999,9 @@ typedef struct {
     uint64_t starttime;
 } ProcInfo;
 
-/* 监督降级标志（⑥ R5）：容量/快照/subreaper 任一环节无法保证
- * 全集监督时置位，退出契约非零收尾——不许容量满了还退 0 藏孤儿
- * （R4 两席 H1：登记表 256 满后静默漏管、快照 8192 截断无标志）。
- * 登记表与快照改为动态扩容，正常路径无固定上限；只有内存分配
- * 失败 / /proc 不可读才降级，且降级必须进退出码。 */
-static bool g_supervision_degraded = false;
+/* 登记表与快照动态扩容，正常路径无固定上限；只有内存分配失败 /
+ * /proc 不可读才降级（g_supervision_degraded 定义见注入面之前），
+ * 且降级必须进退出码——不许容量满了还退 0 藏孤儿（R4 两席 H1）。 */
 static bool g_descendant_abandoned = false;
 
 static ProcInfo* g_proc_snapshot = NULL;
@@ -1127,29 +1185,63 @@ __attribute__((unused))
 #endif
 static bool launcher_register_exempt_child(pid_t pid,
                                            uint64_t starttime) {
+    /* starttime=0 不登记：通配豁免对 pid 复用者永久成立（⑥ R7
+     * 两席 G2）。身份读不到就置降级，不发通配通行证。 */
+    if (!starttime) {
+        LOG_ERROR("launcher",
+                  "exempt child pid=%d registered without starttime "
+                  "— refusing wildcard exemption, supervision "
+                  "degraded", (int)pid);
+        g_supervision_degraded = true;
+        return false;
+    }
     return register_launcher_child(pid, starttime, true);
+}
+
+/* 组长回收时失效所有权登记：条目永不失效时组长 pid 被后代复用，
+ * 该后代在 record/adopted/signal 四面全被当组长跳过、孤儿逃逸
+ * 且可退 0（⑥ R7 两席 G2）。 */
+static void unregister_launcher_child(pid_t pid, uint64_t starttime) {
+    for (int i = 0; i < MAX_LAUNCHER_CHILDREN; i++) {
+        LauncherChild* c = &g_launcher_children[i];
+        if (c->active && !c->exempt && c->pid == pid &&
+            c->starttime == starttime)
+            c->active = false;
+    }
 }
 
 static bool is_exempt_child(pid_t pid, uint64_t starttime) {
     for (int i = 0; i < MAX_LAUNCHER_CHILDREN; i++) {
         const LauncherChild* c = &g_launcher_children[i];
         if (c->active && c->exempt && c->pid == pid &&
-            (!c->starttime || !starttime || c->starttime == starttime))
+            c->starttime && starttime && c->starttime == starttime)
             return true;
     }
     return false;
 }
 
-static bool is_node_leader_pid(pid_t pid) {
-    /* 登记表是 spawn 时的显式记录（主判据）；节点表 pid 是交叉核对
-     * （登记发生在 launch_node_process 内、caller 赋值 nd->pid 之前，
-     * 两表任一命中即组长，不把组长误认成收养孤儿）。 */
+static bool is_node_leader_pid(pid_t pid, uint64_t starttime) {
+    /* 身份双绑（⑥ R7 两席 G2）：登记表与节点表都比 pid+starttime，
+     * 组长死后 pid 被后代复用不再冒充组长逃逸监督。starttime=0
+     * （spawn 时 /proc 读不到）只在组长未回收时 pid 单绑——未回收
+     * 进程的 pid 不会被复用（僵尸仍占 pid），回收后单绑自动失效；
+     * 该形态 spawn 时已置监督降级。登记表条目在 reap 时失效，
+     * 节点表靠 reaped 标志同口径。复杂度有界：登记表 ≤64、节点
+     * ≤32 均为常数上限，不随进程数增长（架构席 G3 剩余面）。 */
     for (int i = 0; i < MAX_LAUNCHER_CHILDREN; i++) {
         const LauncherChild* c = &g_launcher_children[i];
-        if (c->active && !c->exempt && c->pid == pid) return true;
+        if (c->active && !c->exempt && c->pid == pid &&
+            c->starttime && starttime && c->starttime == starttime)
+            return true;
     }
-    for (int i = 0; i < g_node_count; i++)
-        if (g_nodes[i].pid == pid) return true;
+    for (int i = 0; i < g_node_count; i++) {
+        const NodeDesc* nd = &g_nodes[i];
+        if (nd->pid != pid) continue;
+        if (nd->leader_starttime && starttime &&
+            nd->leader_starttime == starttime)
+            return true;
+        if (!nd->leader_starttime && !nd->reaped) return true;
+    }
     return false;
 }
 
@@ -1263,7 +1355,7 @@ static TrackedDescendant* descendant_find(pid_t pid, uint64_t starttime,
 }
 
 static void track_descendant(pid_t pid, uint64_t starttime, int node_idx) {
-    if (pid <= 0 || pid == getpid() || is_node_leader_pid(pid)) return;
+    if (pid <= 0 || pid == getpid() || is_node_leader_pid(pid, starttime)) return;
     if (is_exempt_child(pid, starttime)) return;
     TrackedDescendant* existing = descendant_find(pid, starttime, true);
     if (existing) {
@@ -1352,7 +1444,7 @@ static void record_descendants(bool force) {
     for (int i = 0; i < g_proc_count; i++) {
         const ProcInfo* pi = &g_proc_snapshot[i];
         if (pi->pid == getpid() || pi->state == 'Z') continue;
-        if (is_node_leader_pid(pi->pid)) continue;
+        if (is_node_leader_pid(pi->pid, pi->starttime)) continue;
         if (pi->ppid == getpid()) {
             if (is_exempt_child(pi->pid, pi->starttime)) continue;
             /* 所有权契约：未登记的直系子进程只能是节点派生后代，
@@ -1412,7 +1504,7 @@ static void reap_adopted_zombies(void) {
     for (int i = 0; i < g_proc_count; i++) {
         const ProcInfo* pi = &g_proc_snapshot[i];
         if (pi->ppid == getpid() && pi->state == 'Z' &&
-            !is_node_leader_pid(pi->pid)) {
+            !is_node_leader_pid(pi->pid, pi->starttime)) {
             int status;
             (void)waitpid(pi->pid, &status, WNOHANG);
         }
@@ -1486,7 +1578,7 @@ static bool adopted_children_live(void) {
     for (int i = 0; i < g_proc_count; i++) {
         const ProcInfo* pi = &g_proc_snapshot[i];
         if (pi->ppid == getpid() && pi->state != 'Z' &&
-            !is_node_leader_pid(pi->pid) &&
+            !is_node_leader_pid(pi->pid, pi->starttime) &&
             !is_exempt_child(pi->pid, pi->starttime))
             return true;
     }
@@ -1509,7 +1601,7 @@ static int signal_adopted_children(int sig) {
     for (int i = 0; i < n; i++) {
         const ProcInfo* pi = &g_proc_snapshot[i];
         if (pi->ppid == getpid() && pi->state != 'Z' &&
-            !is_node_leader_pid(pi->pid) &&
+            !is_node_leader_pid(pi->pid, pi->starttime) &&
             !is_exempt_child(pi->pid, pi->starttime)) {
             pids[m] = pi->pid;
             starts[m] = pi->starttime;
@@ -1534,7 +1626,7 @@ static bool adopted_untracked_live(void) {
     for (int i = 0; i < g_proc_count; i++) {
         const ProcInfo* pi = &g_proc_snapshot[i];
         if (pi->ppid != getpid() || pi->state == 'Z' ||
-            is_node_leader_pid(pi->pid) ||
+            is_node_leader_pid(pi->pid, pi->starttime) ||
             is_exempt_child(pi->pid, pi->starttime))
             continue;
         if (!descendant_find(pi->pid, pi->starttime, true))
@@ -1602,7 +1694,6 @@ static void escalate_orphaned_descendants(StartLedger* led,
 #else
 /* 非 Linux POSIX：无 subreaper//proc，后代监督退回进程组，
  * 保证边界按平台分档明说（multi/dlopen 均然）。 */
-static bool g_supervision_degraded = false;
 static bool g_descendant_abandoned = false;
 static bool g_proc_snapshot_truncated = false;
 static void record_descendants(bool force) { (void)force; }
@@ -1796,6 +1887,10 @@ static int run_dlopen_mode(int duration, int stagger_ms,
         /* RTLD_LAZY:   推迟解析, 让 .so 能从主进程继承 net_transport* 等符号 */
         attempted++;
         int dlflags = RTLD_LAZY | RTLD_GLOBAL;
+        /* dlopen 构造器/dlsym/node_get_plugin 同样可楔死，看门狗
+         * 覆盖整个加载段（⑥ R7），validate 后 disarm。 */
+        HookWatchdog load_wd;
+        hook_watchdog_arm(&load_wd, nd->name, "dlopen/get_plugin");
         nd->lib_handle = dlopen(nd->library, dlflags);
         const char* strict_lib = getenv("FLOW_LAUNCHER_STRICT_LIBRARY");
         bool strict_library = strict_lib && strcmp(strict_lib, "1") == 0;
@@ -1851,6 +1946,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                      nd->library, dlerr ? dlerr : "(unknown)");
             nd->failed = true;
             ledger_fail(&led, nd, why);
+            hook_watchdog_disarm(&load_wd);
             continue;
         }
         node_lifecycle_transition(nd, LC_LOADED, "dlopen ok");
@@ -1864,6 +1960,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             ledger_fail(&led, nd, why);
             dlclose(nd->lib_handle); nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "no symbol");
+            hook_watchdog_disarm(&load_wd);
             continue;
         }
 
@@ -1880,6 +1977,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             nd->plugin = NULL;
             dlclose(nd->lib_handle); nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "validate fail");
+            hook_watchdog_disarm(&load_wd);
             continue;
         }
         if (vrc == 1) {
@@ -1889,6 +1987,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                      nd->library, NODE_PLUGIN_API_VERSION);
         }
 
+        hook_watchdog_disarm(&load_wd);
         if (nd->plugin->name && strcmp(nd->plugin->name, nd->name) != 0)
             LOG_WARN("launcher",
                      "node '%s': plugin reports name '%s' (%s) — possible "
@@ -1931,6 +2030,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 #if !defined(_WIN32)
         (void)close_descendant_sweep(&led, shutdown_timeout_sec());
 #endif
+        (void)lifecycle_audit("dlopen");
         return ERR_INTERNAL;
     }
 
@@ -1972,6 +2072,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 #if !defined(_WIN32)
         (void)close_descendant_sweep(&led, shutdown_timeout_sec());
 #endif
+        (void)lifecycle_audit("dlopen");
         return ERR_NOT_FOUND;
     }
     if (loaded == 0 && !(replay && replay->enabled)) {
@@ -1982,6 +2083,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 #if !defined(_WIN32)
         (void)close_descendant_sweep(&led, shutdown_timeout_sec());
 #endif
+        (void)lifecycle_audit("dlopen");
         return ERR_NOT_FOUND;
     }
 
@@ -2013,11 +2115,13 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             snprintf(why, sizeof(why), "start() returned %d", start_rc);
             nd->failed = true;
             ledger_fail(&led, nd, why);
-            if (nd->optional) {
-                node_call_stop(nd);
-                node_call_cleanup(nd);
-                nd->plugin = NULL;
-            }
+            /* start 失败不分必需/可选一律 stop+cleanup（契约
+             * node_plugin.h；⑥ R7 两席 H1：必需路径此前只在
+             * 关停循环 stop started 节点，start-failed 节点
+             * INITED 直接 cleanup，部分启动线程没收到 stop）。 */
+            node_call_stop(nd);
+            node_call_cleanup(nd);
+            nd->plugin = NULL;
             continue;
         }
         nd->started = true;
@@ -2041,6 +2145,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 #if !defined(_WIN32)
         (void)close_descendant_sweep(&led, shutdown_timeout_sec());
 #endif
+        (void)lifecycle_audit("dlopen");
         return ERR_INTERNAL;
     }
 
@@ -2059,6 +2164,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 #if !defined(_WIN32)
         (void)close_descendant_sweep(&led, shutdown_timeout_sec());
 #endif
+        (void)lifecycle_audit("dlopen");
         return ERR_INTERNAL;
     }
     /* 摘要计数与真实 started 对账：loaded 含 start 失败的可选节点，
@@ -2079,6 +2185,7 @@ static int run_dlopen_mode(int duration, int stagger_ms,
 #if !defined(_WIN32)
         (void)close_descendant_sweep(&led, shutdown_timeout_sec());
 #endif
+        (void)lifecycle_audit("dlopen");
         return ERR_NOT_FOUND;
     }
     if (led.optional_failed > 0)
@@ -2239,10 +2346,13 @@ static pid_t launch_node_process(NodeDesc* nd, const char* self_exe,
         ProcInfo info;
         nd->leader_starttime =
             read_proc_info(pid, &info) ? info.starttime : 0;
-        if (!nd->leader_starttime)
-            LOG_WARN("launcher",
-                     "node '%s' leader starttime unreadable — "
-                     "pgid-reuse identity check degraded", nd->name);
+        if (!nd->leader_starttime) {
+            LOG_ERROR("launcher",
+                      "node '%s' leader starttime unreadable — "
+                      "identity check degraded to pid-only until "
+                      "reap, exit will be nonzero", nd->name);
+            g_supervision_degraded = true;
+        }
     }
 #endif
     /* 所有权登记（spawn 点断言）：launcher 唯一 fork 点在此登记
@@ -2286,6 +2396,7 @@ static void reap_one_shutdown(StartLedger* led, NodeDesc* nd) {
     pid_t done = waitpid(nd->pid, &status, WNOHANG);
     if (done != nd->pid && !(done < 0 && errno == ECHILD)) return;
     nd->reaped = true;
+    unregister_launcher_child(nd->pid, nd->leader_starttime);
     node_lifecycle_transition(nd, LC_EXITED, "waitpid");
     node_lifecycle_transition(nd, LC_REAPED, "waitpid");
     (void)poll_node_ready(nd);  /* 回执可能已在 pipe 里，先读再关 */
@@ -2329,7 +2440,58 @@ static void reap_one_shutdown(StartLedger* led, NodeDesc* nd) {
 typedef struct {
     pid_t    pid;
     uint64_t starttime;
+    bool     used;
 } SweepSeen;
+/* seen 哈希集（⑥ R7 架构席 G3）：此前每轮候选对 seen 线性扫，
+ * 后代上万时每 50ms 一轮 O(后代×seen) 二次项。开放寻址哈希
+ * pid+starttime 摊还 O(1)；扩容失败置降级并按 newcomer 处理
+ * （续宽限仍受总上限封顶）。 */
+static unsigned sweep_seen_hash(pid_t pid, uint64_t starttime) {
+    uint64_t x = (uint64_t)(unsigned)pid * 2654435761ULL ^ starttime;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
+    return (unsigned)x;
+}
+static bool sweep_seen_contains(const SweepSeen* seen, int cap,
+                                pid_t pid, uint64_t starttime) {
+    if (!seen || cap <= 0) return false;
+    unsigned mask = (unsigned)(cap - 1);
+    unsigned h = sweep_seen_hash(pid, starttime) & mask;
+    while (seen[h].used) {
+        if (seen[h].pid == pid && seen[h].starttime == starttime)
+            return true;
+        h = (h + 1) & mask;
+    }
+    return false;
+}
+/* 返回 false = 扩容失败（调用方置降级）。 */
+static bool sweep_seen_add(SweepSeen** seen_io, int* cap_io,
+                           int* count_io, pid_t pid,
+                           uint64_t starttime) {
+    if ((*count_io + 1) * 10 > *cap_io * 7) {
+        int new_cap = *cap_io ? *cap_io * 2 : 128;
+        SweepSeen* grown = calloc((size_t)new_cap, sizeof(*grown));
+        if (!grown) return false;
+        for (int i = 0; i < *cap_io; i++) {
+            if (!(*seen_io)[i].used) continue;
+            unsigned mask = (unsigned)(new_cap - 1);
+            unsigned h = sweep_seen_hash((*seen_io)[i].pid,
+                                         (*seen_io)[i].starttime) & mask;
+            while (grown[h].used) h = (h + 1) & mask;
+            grown[h] = (*seen_io)[i];
+        }
+        free(*seen_io);
+        *seen_io = grown;
+        *cap_io = new_cap;
+    }
+    unsigned mask = (unsigned)(*cap_io - 1);
+    unsigned h = sweep_seen_hash(pid, starttime) & mask;
+    while ((*seen_io)[h].used) h = (h + 1) & mask;
+    (*seen_io)[h].pid = pid;
+    (*seen_io)[h].starttime = starttime;
+    (*seen_io)[h].used = true;
+    (*count_io)++;
+    return true;
+}
 #define SWEEP_MAX_GENERATIONS 64
 
 static int close_descendant_sweep(StartLedger* led, int timeout_sec) {
@@ -2368,35 +2530,19 @@ static int close_descendant_sweep(StartLedger* led, int timeout_sec) {
                 } else {
                     const ProcInfo* pi = &g_proc_snapshot[i];
                     if (pi->ppid != getpid() || pi->state == 'Z' ||
-                        is_node_leader_pid(pi->pid) ||
+                        is_node_leader_pid(pi->pid, pi->starttime) ||
                         is_exempt_child(pi->pid, pi->starttime))
                         continue;
                     pid = pi->pid;
                     starttime = pi->starttime;
                 }
-                bool known = false;
-                for (int j = 0; j < seen_count; j++)
-                    if (seen[j].pid == pid &&
-                        seen[j].starttime == starttime) {
-                        known = true;
-                        break;
-                    }
-                if (known) continue;
+                if (sweep_seen_contains(seen, seen_cap, pid,
+                                        starttime))
+                    continue;
                 new_batch = true;
-                if (seen_count >= seen_cap) {
-                    int new_cap = seen_cap ? seen_cap * 2 : 64;
-                    SweepSeen* grown = realloc(
-                        seen, (size_t)new_cap * sizeof(*grown));
-                    if (!grown) {
-                        g_supervision_degraded = true;
-                        continue;
-                    }
-                    seen = grown;
-                    seen_cap = new_cap;
-                }
-                seen[seen_count].pid = pid;
-                seen[seen_count].starttime = starttime;
-                seen_count++;
+                if (!sweep_seen_add(&seen, &seen_cap, &seen_count,
+                                    pid, starttime))
+                    g_supervision_degraded = true;
             }
         }
 #endif
@@ -2653,6 +2799,7 @@ static int reap_exited_children(StartLedger* led, uint64_t start_us,
         pid_t done = waitpid(nd->pid, &status, WNOHANG);
         if (done != nd->pid) continue;
         nd->reaped = true;
+        unregister_launcher_child(nd->pid, nd->leader_starttime);
         node_lifecycle_transition(nd, LC_EXITED, "waitpid");
         node_lifecycle_transition(nd, LC_REAPED, "waitpid");
         reaped++;
@@ -2898,12 +3045,14 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                   "attempted) — not reporting a partial pipeline as started",
                   attempted_spawn, eligible);
         shutdown_children(&led);
+        (void)lifecycle_audit("multi");
         return ERR_INTERNAL;
     }
     if (interrupted) {
         LOG_ERROR("launcher", "interrupted during startup settle — "
                   "not reporting a partial pipeline as started");
         shutdown_children(&led);
+        (void)lifecycle_audit("multi");
         return ERR_INTERNAL;
     }
     if (led.required_failed > 0) {
@@ -2912,6 +3061,7 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                   "to launch [%s] — shutting down the rest",
                   led.required_failed, led.required_names);
         shutdown_children(&led);
+        (void)lifecycle_audit("multi");
         return ERR_INTERNAL;
     }
     /* 摘要计数与真实存活对账：started 含已死的可选子进程，此前
@@ -2939,6 +3089,7 @@ static int run_multi_process_mode(int duration, int stagger_ms,
                   "%d optional failed [%s]) — refusing to idle as if running",
                   g_node_count, started, led.optional_failed,
                   led.optional_names);
+        (void)lifecycle_audit("multi");
         return ERR_NOT_FOUND;
     }
     int ready_now = 0;
@@ -3423,13 +3574,15 @@ int main(int argc, char** argv) {
                  * 停在 INITED/STARTED 就 dlclose 是 use-after-unload 面，
                  * 点名且不卸载（进程退出回收），不静默。 */
                 if (g_nodes[i].lifecycle != LC_CLEANED &&
-                    g_nodes[i].lifecycle != LC_UNLOADED)
+                    g_nodes[i].lifecycle != LC_UNLOADED) {
                     LOG_ERROR("launcher",
                               "node '%s' dlclose refused in lifecycle "
-                              "%s — leaving library mapped",
+                              "%s — leaving library mapped, exit "
+                              "will be nonzero",
                               g_nodes[i].name,
                               lifecycle_name(g_nodes[i].lifecycle));
-                else
+                    g_lifecycle_violation = true;
+                } else
                     dlclose(g_nodes[i].lib_handle);
                 g_nodes[i].lib_handle = NULL;
             }
@@ -3438,6 +3591,7 @@ int main(int argc, char** argv) {
         LOG_INFO("launcher", "shutdown complete");
     }
 
+    if (g_lifecycle_violation && nodes_rc == 0) nodes_rc = 1;
     clock_detach_shm();
     log_shutdown();
     return nodes_rc == 0 ? 0 : 1;

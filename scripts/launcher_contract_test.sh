@@ -45,13 +45,23 @@ cat > "$TMP/fake_plugin.c" <<'EOF'
  *            15=300 setsid grandchildren ignoring SIGTERM (capacity)
  *            16=setsid grandchild forks ignoring child on SIGTERM
  *            17=fork-on-TERM chain (each gen delays 0.7s, forks
- *               next gen on SIGTERM, last gen ignores SIGTERM) */
+ *               next gen on SIGTERM, last gen ignores SIGTERM)
+ *            18=init wedge (pause forever in init)
+ * FAKE_HOOK_TRACE=<file> 时每钩子追加一行 init/start/stop/cleanup */
 #ifndef FAKE_MODE
 #define FAKE_MODE 0
 #endif
+static void hook_trace(const char* hook) {
+    const char* tf = getenv("FAKE_HOOK_TRACE");
+    if (!tf) return;
+    FILE* f = fopen(tf, "a");
+    if (f) { fprintf(f, "%s\n", hook); fclose(f); }
+}
 static int fake_init(MessageBus* b, Transport* t, DiscoveryManager* d,
                      Scheduler* s, const char* p) {
     (void)b; (void)t; (void)d; (void)s; (void)p;
+    hook_trace("init");
+    if (FAKE_MODE == 18) { for (;;) pause(); }
     return FAKE_MODE == 1 ? 3 : 0;
 }
 static void chain_handler(int sig) {
@@ -98,6 +108,7 @@ static void late_fork_handler(int sig) {
     _exit(0);  /* A 死于关停 TERM，B 临终成孤儿（末扫闭环面） */
 }
 static int fake_start(void) {
+    hook_trace("start");
     if (FAKE_MODE == 15) {
         const char* pf = getenv("FAKE_GRANDCHILD_PIDFILE");
         for (int i = 0; i < 300; i++) {
@@ -168,9 +179,10 @@ static int fake_start(void) {
     return FAKE_MODE == 2 ? 7 : 0;
 }
 static void fake_stop(void) {
+    hook_trace("stop");
     if (FAKE_MODE == 6) { for (;;) pause(); }
 }
-static void fake_cleanup(void) {}
+static void fake_cleanup(void) { hook_trace("cleanup"); }
 static NodePlugin s_plugin = {
     .api_version = FAKE_MODE == 3 ? 99u : NODE_PLUGIN_API_VERSION,
     .name = "fake", .version = "0.0.1", .description = "contract fake",
@@ -179,7 +191,7 @@ static NodePlugin s_plugin = {
 };
 NODE_PLUGIN_EXPORT NodePlugin* node_get_plugin(void) { return &s_plugin; }
 EOF
-for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do
+for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do
     cc -shared -fPIC -DFAKE_MODE=$m -I"$ROOT/include" \
        "$TMP/fake_plugin.c" -o "$TMP/fake$m.so" || {
         echo "FAIL: cannot build fake plugin mode $m"; exit 1; }
@@ -191,7 +203,7 @@ SLOWFAIL="$TMP/fake8.so"; SLOWOK="$TMP/fake9.so"; DYING="$TMP/fake10.so"
 SETSID_WEDGE="$TMP/fake11.so"; SETSID_OK="$TMP/fake12.so"
 ZOMBIE_GC="$TMP/fake13.so"; SETSID_DYING="$TMP/fake14.so"
 MANY_SETSID="$TMP/fake15.so"; LATE_FORK="$TMP/fake16.so"
-CHAIN="$TMP/fake17.so"
+CHAIN="$TMP/fake17.so"; INITWEDGE="$TMP/fake18.so"
 MISSING="$TMP/does_not_exist.so"
 
 # mkconfig <file> <node-json>...  每节点: name|library|extra-json-fragment
@@ -984,6 +996,98 @@ if [ $rc -ne 0 ] && grep -q "group state unknown" \
 else
     FAIL=$((FAIL+1)); echo "FAIL inject_group_unknown_refused (rc=$rc)"
     tail -5 "$TMP/out_inject_group.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# ── R7: 必需 start 失败钩子序列 init,start,stop,cleanup（H1）──
+# alpha(good)+broken(start fail)：序列须为
+# init,init,start,start,stop,cleanup,stop,cleanup
+# （broken 立即 stop+cleanup，alpha 关停 stop+cleanup）
+logdir="$TMP/logs_r7_startfail"; mkdir -p "$logdir"
+FAKE_HOOK_TRACE="$TMP/r7_trace.txt" FLOW_LOG_DIR="$logdir" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_startfail.json" --duration 1 \
+    > "$TMP/out_r7_startfail.log" 2>&1
+rc=$?
+seq_got=$(paste -sd, "$TMP/r7_trace.txt" 2>/dev/null)
+if [ $rc -ne 0 ] && \
+   [ "$seq_got" = "init,init,start,start,stop,cleanup,stop,cleanup" ]; then
+    PASS=$((PASS+1)); echo "PASS r7_required_start_fail_hook_sequence (rc=$rc seq=$seq_got)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r7_required_start_fail_hook_sequence (rc=$rc seq=$seq_got)"
+    tail -5 "$TMP/out_r7_startfail.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R7: 早退路径跑 lifecycle audit（必需缺库：alpha cleaned/ghost configured）
+if grep -q "lifecycle audit (dlopen):.*cleaned=1.*leaked=0" \
+        "$TMP/out_dlopen_missing_required.log"; then
+    PASS=$((PASS+1)); echo "PASS r7_early_exit_lifecycle_audit"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r7_early_exit_lifecycle_audit"
+    grep "lifecycle" "$TMP/out_dlopen_missing_required.log" | sed 's/^/    /'
+fi
+
+# R7: 注入 token 拼写错误 → 降级非零（不假绿）
+logdir="$TMP/logs_r7_inject_typo"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT=subreaperr \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+    > "$TMP/out_r7_inject_typo.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && grep -q "token 'subreaperr' unknown" \
+        "$TMP/out_r7_inject_typo.log"; then
+    PASS=$((PASS+1)); echo "PASS r7_inject_unknown_token_degraded (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r7_inject_unknown_token_degraded (rc=$rc)"
+    tail -5 "$TMP/out_r7_inject_typo.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R7: 注入 env 超长（尾部合法 token 不许截断后静默）→ 非零
+logdir="$TMP/logs_r7_inject_long"; mkdir -p "$logdir"
+long_inject=$(python3 -c "print('x'*300 + ',subreaper')")
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT="$long_inject" \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+    > "$TMP/out_r7_inject_long.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && grep -q "TEST_INJECT too long" \
+        "$TMP/out_r7_inject_long.log"; then
+    PASS=$((PASS+1)); echo "PASS r7_inject_overlong_degraded (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r7_inject_overlong_degraded (rc=$rc)"
+    tail -5 "$TMP/out_r7_inject_long.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R7: dlopen init 楔死看门狗（2s 超时有界非零，不永久挂）
+mkconfig "$TMP/c_initwedge.json" "alpha|$INITWEDGE|"
+logdir="$TMP/logs_r7_initwedge"; mkdir -p "$logdir"
+t0=$(date +%s)
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=2 \
+    timeout -k 5s 20 "$LAUNCHER" "$TMP/c_initwedge.json" --duration 1 \
+    > "$TMP/out_r7_initwedge.log" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+if [ $rc -eq 124 ] && [ $elapsed -lt 10 ] && \
+   grep -q "hook-watchdog.*alpha.*init() wedged" \
+        "$TMP/out_r7_initwedge.log"; then
+    PASS=$((PASS+1)); echo "PASS r7_dlopen_init_watchdog (rc=$rc elapsed=${elapsed}s)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r7_dlopen_init_watchdog (rc=$rc elapsed=${elapsed}s)"
+    tail -5 "$TMP/out_r7_initwedge.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R7: dlopen stop 楔死看门狗（mode6 stop pause，2s 超时）
+mkconfig "$TMP/c_stopwedge.json" "alpha|$WEDGE_STOP|"
+logdir="$TMP/logs_r7_stopwedge"; mkdir -p "$logdir"
+t0=$(date +%s)
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=2 \
+    timeout -k 5s 20 "$LAUNCHER" "$TMP/c_stopwedge.json" --duration 1 \
+    > "$TMP/out_r7_stopwedge.log" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+if [ $rc -eq 124 ] && [ $elapsed -lt 12 ] && \
+   grep -q "hook-watchdog.*alpha.*stop() wedged" \
+        "$TMP/out_r7_stopwedge.log"; then
+    PASS=$((PASS+1)); echo "PASS r7_dlopen_stop_watchdog (rc=$rc elapsed=${elapsed}s)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r7_dlopen_stop_watchdog (rc=$rc elapsed=${elapsed}s)"
+    tail -5 "$TMP/out_r7_stopwedge.log" 2>/dev/null | sed 's/^/    /'
 fi
 
 echo "launcher contract: $PASS passed, $FAIL failed"

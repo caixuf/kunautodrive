@@ -48,6 +48,7 @@
 #include "adas_msgs_gen.h"
 #include "stats_bridge.h"
 #include "ipc_channel.h"
+#include "hook_watchdog.h"
 
 static volatile int g_running = 1;
 
@@ -60,6 +61,70 @@ typedef enum {
     HOST_CONFIGURED = 0, HOST_LOADED, HOST_INITED,
     HOST_STARTED, HOST_STOPPED, HOST_CLEANED
 } HostLifecycle;
+/* 钩子 wrapper（⑥ R7 架构席 G4）：此前 lifecycle 只是变量赋值+
+ * stop 前一处检查（检查后照样调 stop），不是守卫。现在与
+ * launcher 同口径：前置状态不对拒绝执行钩子并记 violation，
+ * 钩子全程看门狗计时（楔死有界非零退出）。 */
+static const char* g_host_node_name = "?";
+static bool g_host_violation = false;
+static int host_call_init(HostLifecycle* lc, NodePlugin* plugin,
+                          MessageBus* bus, Transport* transport,
+                          DiscoveryManager* discovery,
+                          Scheduler* scheduler, const char* params) {
+    if (*lc != HOST_LOADED) {
+        LOG_ERROR("node_host", "node '%s' init() refused in "
+                  "lifecycle %d", g_host_node_name, (int)*lc);
+        g_host_violation = true;
+        return -1;
+    }
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, g_host_node_name, "init()");
+    int rc = plugin->init(bus, transport, discovery, scheduler, params);
+    hook_watchdog_disarm(&wd);
+    if (rc == 0) *lc = HOST_INITED;
+    return rc;
+}
+static int host_call_start(HostLifecycle* lc, NodePlugin* plugin) {
+    if (*lc != HOST_INITED) {
+        LOG_ERROR("node_host", "node '%s' start() refused in "
+                  "lifecycle %d", g_host_node_name, (int)*lc);
+        g_host_violation = true;
+        return -1;
+    }
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, g_host_node_name, "start()");
+    int rc = plugin->start();
+    hook_watchdog_disarm(&wd);
+    if (rc == 0) *lc = HOST_STARTED;
+    return rc;
+}
+static void host_call_stop(HostLifecycle* lc, NodePlugin* plugin) {
+    /* STARTED 正常 stop；INITED 是 start 失败后的 stop。 */
+    if (*lc != HOST_STARTED && *lc != HOST_INITED) {
+        LOG_ERROR("node_host", "node '%s' stop() refused in "
+                  "lifecycle %d", g_host_node_name, (int)*lc);
+        g_host_violation = true;
+        return;
+    }
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, g_host_node_name, "stop()");
+    plugin->stop();
+    hook_watchdog_disarm(&wd);
+    *lc = HOST_STOPPED;
+}
+static void host_call_cleanup(HostLifecycle* lc, NodePlugin* plugin) {
+    if (*lc != HOST_STOPPED && *lc != HOST_INITED) {
+        LOG_ERROR("node_host", "node '%s' cleanup() refused in "
+                  "lifecycle %d", g_host_node_name, (int)*lc);
+        g_host_violation = true;
+        return;
+    }
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, g_host_node_name, "cleanup()");
+    plugin->cleanup();
+    hook_watchdog_disarm(&wd);
+    *lc = HOST_CLEANED;
+}
 static void sig_handler(int sig) { (void)sig; g_running = 0; }
 
 /* 在 config 中按名字查找节点。返回索引, 未找到返回 -1。 */
@@ -94,6 +159,8 @@ static void apply_qos(MessageBus* bus, const ProcessConfig* pc) {
 static void* load_plugin_lib(const char* library, const char* node_name) {
     /* 与 flow_launcher run_dlopen_mode 保持一致的 dlopen flags */
     int dlflags = RTLD_LAZY | RTLD_GLOBAL;
+    HookWatchdog wd;
+    hook_watchdog_arm(&wd, node_name, "dlopen");
     void* h = dlopen(library, dlflags);
     const char* strict_lib = getenv("FLOW_LAUNCHER_STRICT_LIBRARY");
     if (!h && !(strict_lib && strcmp(strict_lib, "1") == 0)) {
@@ -108,6 +175,7 @@ static void* load_plugin_lib(const char* library, const char* node_name) {
                      "loaded FALLBACK '%s' instead — verify this is the "
                      "intended build", node_name, library, alt);
     }
+    hook_watchdog_disarm(&wd);
     return h;
 }
 
@@ -130,6 +198,7 @@ int main(int argc, char** argv) {
     }
     const char* config_path = argv[1];
     const char* node_name   = argv[2];
+    g_host_node_name = node_name;
     int duration            = argc > 3 ? atoi(argv[3]) : 0;
 
     /* 按模块名写独立日志文件：/tmp/flow_logs/{node_name}.log
@@ -242,7 +311,10 @@ int main(int argc, char** argv) {
         goto teardown;
     }
 
+    HookWatchdog get_wd;
+    hook_watchdog_arm(&get_wd, node_name, "node_get_plugin()");
     NodePlugin* plugin = get_fn();
+    hook_watchdog_disarm(&get_wd);
     /* ABI + 生命周期钩子校验与 launcher dlopen 模式共用一份口径
      * （此前本模式不查 api_version、两边都不查函数指针）。 */
     char verr[256];
@@ -266,8 +338,9 @@ int main(int argc, char** argv) {
                  "wrong/stale library loaded for this node",
                  node_name, plugin->name, pc->library_path);
     HostLifecycle lifecycle = HOST_LOADED;  /* dlopen+校验已通过 */
-    int init_rc = plugin->init(bus, transport, discovery, scheduler,
-                     pc->params[0] ? pc->params : NULL);
+    int init_rc = host_call_init(&lifecycle, plugin, bus, transport,
+                                 discovery, scheduler,
+                                 pc->params[0] ? pc->params : NULL);
     if (init_rc != 0) {
         LOG_ERROR("node_host", "node '%s' init() returned %d",
                   node_name, init_rc);
@@ -277,22 +350,18 @@ int main(int argc, char** argv) {
         exit_code = 1;
         goto teardown;
     }
-    lifecycle = HOST_INITED;
 
-    int start_rc = plugin->start();
+    int start_rc = host_call_start(&lifecycle, plugin);
     if (start_rc != 0) {
         LOG_ERROR("node_host", "node '%s' start() returned %d",
                   node_name, start_rc);
         /* start 失败仍 stop+cleanup：插件可能已部分启动线程。 */
-        plugin->stop();
-        lifecycle = HOST_STOPPED;
-        plugin->cleanup();
-        lifecycle = HOST_CLEANED;
+        host_call_stop(&lifecycle, plugin);
+        host_call_cleanup(&lifecycle, plugin);
         dlclose(lib);
         exit_code = 1;
         goto teardown;
     }
-    lifecycle = HOST_STARTED;
     /* readiness 回执：launcher --multi 靠它做依赖 settle 与摘要
      * settle（init+start 成功才算 started，pid 存活不算证据）。
      * 直跑 host 无此 env 时无操作。写后立即关，插件派生的
@@ -346,17 +415,10 @@ int main(int argc, char** argv) {
 
     /* 优雅停止 */
     if (stats_ch) { ipc_channel_close(stats_ch); stats_ch = NULL; }
-    if (lifecycle != HOST_STARTED) {
-        LOG_ERROR("node_host",
-                  "node '%s' stop() in unexpected lifecycle %d",
-                  node_name, (int)lifecycle);
-        exit_code = 1;
-    }
-    plugin->stop();
-    lifecycle = HOST_STOPPED;
+    host_call_stop(&lifecycle, plugin);
     sleep(1);
-    plugin->cleanup();
-    lifecycle = HOST_CLEANED;
+    host_call_cleanup(&lifecycle, plugin);
+    if (g_host_violation && exit_code == 0) exit_code = 1;
     dlclose(lib);
     LOG_INFO("node_host", "node '%s' stopped", node_name);
 
