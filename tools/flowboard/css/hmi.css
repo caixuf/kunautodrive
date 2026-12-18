@@ -175,3 +175,57 @@
   text-align:center;
   padding:4px;
 }
+
+/* ── F1-C4 打磨：层级/密度/五态 ─────────────────────────────
+ * 主读数（速度/意图）大、行标签弱、数值亮；四格等高、标题带
+ * 左色条；状态色与 F0-C3 五态同口径（ok 绿只属 live，body
+ * [data-freshness] 在 style.css 把 ok 转状态色，这里补 val/tag）。 */
+.hmi-sec{transition:border-color .2s ease,background .2s ease}
+.hmi-sec:hover{border-color:#3d4a5f;background:#0c1220}
+.hmi-sec-title{font-size:12px;color:var(--text);border-bottom:none;padding-bottom:2px}
+.hmi-sec-title::before{content:"";width:3px;height:13px;border-radius:2px;background:linear-gradient(180deg,#00e5b0,#58a6ff);flex-shrink:0}
+.hmi-speed b{font-size:40px;letter-spacing:-.5px}
+.hmi-row{font-size:12px}
+.hmi-row b{font-size:12px;max-width:62%;text-align:right}
+.hmi-chip{font-size:11px;padding:2px 8px;max-width:100%;overflow:hidden;text-overflow:ellipsis;transition:background .2s ease,color .2s ease,border-color .2s ease}
+.hmi-intent{font-size:19px;line-height:1.25}
+.hmi-bars{grid-template-columns:auto 1fr 38px;gap:4px 7px;font-size:11px}
+.hmi-bars-note{grid-column:2/4;color:var(--text-dim);white-space:nowrap}
+.hmi-bars-note b{color:#79c0ff}
+.hmi-lead{font-size:11px;gap:6px 10px}
+.hmi-lead b{font-size:12px}
+.hmi-fresh-tag{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hmi-fresh-tag.tone-warn{color:#f0c674}
+.hmi-fresh-tag.tone-crit,.hmi-fresh-tag.tone-bad{color:#ff7b72}
+.hmi-fresh-tag.tone-unknown{color:#c9d1d9}
+.hmi-fresh-tag.tone-demo{color:#bc8cff}
+.hmi-val.tone-ok{color:var(--success)}
+.hmi-val.tone-warn{color:#ffa94d}
+.hmi-val.tone-bad,.hmi-val.tone-crit{color:#ff7b72}
+.hmi-val.tone-info{color:#79c0ff}
+.hmi-val.tone-unknown{color:#c9d1d9}
+.hmi-val.tone-demo{color:#bc8cff}
+.hmi-val.tone-idle{color:var(--text-dim)}
+.hmi-odd-items{display:flex;flex-wrap:wrap;gap:4px;font-size:11px;color:var(--text-faint)}
+.hmi-alerts{font-size:12px;padding:7px 10px}
+.hmi-alert-chip{font-size:11.5px;padding:2px 9px;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.hmi-alert-chip.tone-crit{color:#fff;border-color:var(--danger);background:#7a1a1a}
+@media (max-width:1100px){
+  /* 900×700：两列四格，速度/意图不缩水，行值不溢出 */
+  .hmi-grid{gap:8px}
+  .hmi-sec{padding:9px 11px}
+  .hmi-speed b{font-size:34px}
+}
+@media (prefers-reduced-motion:reduce){
+  .hmi-alerts.tone-bad{animation:none}
+  .hmi-sec,.hmi-chip{transition:none}
+}
+/* 目视返修：诊断 ok 绿字随五态转色（不只芯片）；栅格/轨迹画布
+ * 限高，避免四格被感知列撑出下半截空黑。 */
+body[data-freshness="stale"] .hmi-val.tone-ok{color:#d8b26a}
+body[data-freshness="unknown"] .hmi-val.tone-ok{color:#9aa4ae}
+body[data-freshness="disconnected"] .hmi-val.tone-ok{color:#c98a8a}
+body[data-freshness="demo"] .hmi-val.tone-ok{color:#bc8cff}
+.hmi-occ-canvas{width:min(100%,152px)}
+.hmi-traj-canvas{width:min(100%,264px);max-height:88px}
+.hmi-bars-note{grid-column:1/4}

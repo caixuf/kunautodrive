@@ -9,7 +9,7 @@ import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/cor
 import { selectCurrentMotionSegment } from './vis/math/Trajectory.js';
 import { mapToRoadNetwork } from './showcase/sceneAdapter.js';
 import { toTopo } from './mapPreview.js';
-import { computeDrivingStatus } from './vis/hud/DrivingStatus.js';
+import { computeDrivingStatus, freshnessPresentation } from './vis/hud/DrivingStatus.js';
 import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
@@ -832,10 +832,14 @@ function _renderFreshness(result, opts) {
   } else if (result.state === 'demo') {
     _dhChip('dh-diag', '演示数据', 'demo');
   }
+  _updateHudFreshLabel();
   var renderKey = result.state + ':' + Math.round(result.dataAgeSec || 0);
   if (renderKey !== _lastFreshnessRenderKey) {
     _lastFreshnessRenderKey = renderKey;
     _renderNodeStatus();
+    /* 非 live 且无新帧时，HMI 横幅/诊断的数据年龄也要随 tick 走，
+     * 不许停在切换瞬间的值装新鲜。1Hz 量级，限流在 updateHmi 内。 */
+    if (result.state !== 'live') updateHmi(true);
   }
   // 状态切换时同步重渲染 HUD/HMI 文案面（「全部正常/前方畅通」类
   // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
@@ -2019,7 +2023,8 @@ function updateHmi(force) {
   if (!force && now - _lastHmiMs < _HMI_MS) return;
   _lastHmiMs = now;
   try {
-    updateHmiPanel(body, buildHmiState(topoData, _freshnessResult && _freshnessResult.state));
+    /* 传整个判读结果（含数据年龄），HMI 横幅/诊断与 pill 同口径。 */
+    updateHmiPanel(body, buildHmiState(topoData, _freshnessResult));
   } catch (e) {
     reportDiag('hmi', e);
   }
@@ -2044,12 +2049,23 @@ function toggleDriveHud() { setDriveHud(!driveHudOn, null); }
  * 非 ok 文案（告警类）不加限定——告警在陈旧时同样要醒目。 */
 function _dhFreshLabel(label, tone) {
   if (tone !== 'ok' || !label) return label;
-  var st = _freshnessResult && _freshnessResult.state;
-  if (st === 'stale' || st === 'disconnected' || st === 'unknown') {
-    return '最后已知·' + label;
-  }
-  if (st === 'demo') return '演示·' + label;
-  return label;
+  /* 无判读结果按 unknown 限定，不裸报绿（freshnessPresentation 单处口径）。 */
+  return freshnessPresentation(_freshnessResult).prefix + label;
+}
+
+/* 速度主读数旁的新鲜度限定：冻结速度必须就近标最后已知+年龄，
+ * 不能只靠诊断芯片/侧栏 pill 暗示。live 时隐藏，不占版面。 */
+function _updateHudFreshLabel() {
+  var el = document.getElementById('dh-fresh');
+  if (!el) return;
+  var pres = freshnessPresentation(_freshnessResult);
+  var show = pres.state !== 'live';
+  var text = show ? (pres.shortLabel || pres.label) : '';
+  if (el._prevText !== text) { el._prevText = text; el.textContent = text; }
+  var cls = 'dh-fresh tone-' + pres.tone;
+  if (el._prevCls !== cls) { el._prevCls = cls; el.className = cls; }
+  var disp = show ? '' : 'none';
+  if (el._prevDisp !== disp) { el._prevDisp = disp; el.style.display = disp; }
 }
 
 function _dhChip(id, text, tone) {
@@ -2175,18 +2191,49 @@ function updateDriveHud(force) {
   if (!hud) return;
 
   var st = computeDrivingStatus(topoData && topoData.metrics);
+  _updateHudFreshLabel();
   if (!st.hasData) {
-    // 无数据时绿色语义芯片不许停留在初始 HTML 的「前方畅通/μ=1.00」：
-    // 明确降为 idle 占位（demo/断连无数据面同样适用）。
-    _dhChip('dh-risk', '—', 'idle');
-    _dhChip('dh-mu', 'μ=—', 'idle');
+    /* 无数据：整条 HUD 回诚实占位，不许残留上一帧冻结值或初始
+     * HTML 的假值（前方畅通/μ=1.00/LANE_FOLLOW）装活。 */
+    _ldSet('dh-kmh', '--');
+    _ldSet('dh-ms', '-- m/s');
+    _ldSet('dh-target', '目标 --');
+    _dhWidth('dh-speed-fill', 0);
+    var tick0 = document.getElementById('dh-target-tick');
+    if (tick0) tick0.style.display = 'none';
+    _dhChip('dh-beh', '未决策', 'idle');
+    _dhChip('dh-ctl', '—', 'idle');
+    _dhChip('dh-risk', '前车未知', 'idle');
+    _dhChip('dh-mu', 'μ=--', 'idle');
+    _dhChip('dh-odd', 'ODD 未知', 'idle');
+    _ldSet('dh-scenario-stage', '场景 --');
+    _ldSet('dh-src', '源: 未知');
+    _ldSet('dh-gap', '--');
+    _ldSet('dh-ttc', '--');
+    _ldSet('dh-lane', '--');
+    _ldSet('dh-steer', '--');
+    _ldSet('dh-att', 'P -- · R --');
+    _dhWidth('dh-thr', 0);
+    _dhWidth('dh-brk', 0);
+    _dhWidth('dh-ttc-fill', 0);
+    ['dh-tl', 'dh-tor', 'dh-incident', 'dh-loc-mode', 'dh-bev-count', 'dh-p2p-stages']
+      .forEach(function(id) {
+        var el = document.getElementById(id);
+        if (el) { el.style.display = 'none'; el._prevDisp = 'none'; }
+      });
+    var oddBox0 = document.getElementById('dh-odd-items');
+    if (oddBox0 && oddBox0.dataset.sig !== '') {
+      oddBox0.dataset.sig = '';
+      oddBox0.textContent = '环境明细 --';
+    }
     _applyHudTone(hud, 'tone-idle');
     _syncHudHeightVar();
     return;
   }
 
   /* 速度区：km/h 大字 + m/s 小字（仿真/日志都用 m/s，方便对照） */
-  _ldSet('dh-kmh', st.speedKmh === null ? '--' : Math.max(0, st.speedKmh).toFixed(0));
+  /* 速度带符号：倒车显负 km/h 与 m/s 一致，不钳 0 装静止。 */
+  _ldSet('dh-kmh', st.speedKmh === null ? '--' : st.speedKmh.toFixed(0));
   _ldSet('dh-ms', st.speed === null ? '-- m/s' : st.speed.toFixed(1) + ' m/s');
   var cruise = st.cruiseSpeed;
   var scale = Math.max(cruise || 0, st.speed || 0, 1) * 1.15;
@@ -2250,16 +2297,18 @@ function updateDriveHud(force) {
   }
 
   /* 踏板 + 方向盘 + M5 姿态与附着系数微仪表 */
-  _dhWidth('dh-thr', st.throttle);
-  _dhWidth('dh-brk', st.brake);
-  _ldSet('dh-steer', (st.steerDeg >= 0 ? '+' : '') + st.steerDeg.toFixed(1) + '°');
-  _ldSet('dh-att', st.attitudeText || 'P +0.0° · R +0.0°');
-  _dhChip('dh-mu', _dhFreshLabel(st.muText || 'μ=1.00', st.isSlippery ? 'warn' : 'ok'), st.isSlippery ? 'warn' : 'ok');
+  _dhWidth('dh-thr', st.throttle === null ? 0 : st.throttle);
+  _dhWidth('dh-brk', st.brake === null ? 0 : st.brake);
+  _ldSet('dh-steer', st.steerDeg === null ? '--'
+    : (st.steerDeg >= 0 ? '+' : '') + st.steerDeg.toFixed(1) + '°');
+  _ldSet('dh-att', st.attitudeText || 'P -- · R --');
+  var muTone = st.muScale === null ? 'idle' : (st.isSlippery ? 'warn' : 'ok');
+  _dhChip('dh-mu', _dhFreshLabel(st.muText || 'μ=--', muTone), muTone);
   var muEl = document.getElementById('dh-mu');
-  if (muEl && st.isSlippery) muEl.classList.add('dh-mu-alert');
+  if (muEl) muEl.classList.toggle('dh-mu-alert', !!st.isSlippery);
 
   /* M5 规划场景/阶段徽章 + 定位模态 + P2P 4阶段进度 + BEV 感知目标数 */
-  _ldSet('dh-scenario-stage', st.scenarioStageText || 'LANE_FOLLOW · CRUISE');
+  _ldSet('dh-scenario-stage', st.scenarioStageText === '--' ? '场景 --' : st.scenarioStageText);
   var locEl = document.getElementById('dh-loc-mode');
   if (locEl) {
     if (st.p2p && st.p2p.locLabel) {
@@ -2304,10 +2353,14 @@ function updateDriveHud(force) {
   _dhChip('dh-risk', _dhFreshLabel(st.risk.label, st.risk.tone), st.risk.tone);
   _ldSet('dh-src', '源: ' + st.perceptionSource);
   var lead = st.lead;
-  _ldSet('dh-gap', lead ? lead.gap.toFixed(1) + ' m' : '—');
-  _ldSet('dh-ttc', (lead && Number.isFinite(lead.ttc)) ? lead.ttc.toFixed(1) + ' s' : '∞');
-  _ldSet('dh-lane', st.lane ? (st.lane.index + '/' + st.lane.count) : '--');
-  _dhWidth('dh-ttc-fill', (lead && Number.isFinite(lead.ttc)) ? lead.ttc / _DH_TTC_FULL_S : 1);
+  _ldSet('dh-gap', lead ? lead.gap.toFixed(1) + ' m' : '--');
+  /* 无前车 TTC 未知（--）；有前车未接近才是 ∞。风险条同理：
+   * 未知归零，不许满格绿装安全。 */
+  _ldSet('dh-ttc', !lead ? '--'
+    : (Number.isFinite(lead.ttc) ? lead.ttc.toFixed(1) + ' s' : '∞'));
+  _ldSet('dh-lane', st.lane ? ('L' + (st.lane.index + 1) + '/' + st.lane.count) : '--');
+  _dhWidth('dh-ttc-fill', !lead ? 0
+    : (Number.isFinite(lead.ttc) ? lead.ttc / _DH_TTC_FULL_S : 1));
 
   /* ODD 环境提示 */
   _dhChip('dh-odd', _dhFreshLabel(st.odd.label, st.odd.tone), st.odd.tone);
@@ -2316,7 +2369,7 @@ function updateDriveHud(force) {
     var sig = st.odd.items.map(function(it) { return it.tone + ':' + it.label; }).join('|');
     if (oddEl.dataset.sig !== sig) {
       oddEl.dataset.sig = sig;
-      oddEl.textContent = '';
+      oddEl.textContent = st.odd.items.length ? '' : '环境明细 --';
       st.odd.items.forEach(function(it) {
         var span = document.createElement('span');
         span.className = 'tone-' + it.tone;
@@ -2331,7 +2384,12 @@ function updateDriveHud(force) {
   if (st.tor && st.tor.state && st.tor.state !== 'OFF') {
     tones.push(st.tor.tone);
   }
-  var frame = tones.indexOf('bad') >= 0 ? 'tone-bad' : (tones.indexOf('warn') >= 0 ? 'tone-warn' : 'tone-ok');
+  /* 非 live 时整条边框不报 ok 绿：demo 紫、其余中性（状态色由
+   * body[data-freshness] 边框规则给），告警 warn/bad 照常压过。 */
+  var freshState = freshnessPresentation(_freshnessResult).state;
+  var frame = tones.indexOf('bad') >= 0 ? 'tone-bad'
+    : (tones.indexOf('warn') >= 0 ? 'tone-warn'
+    : (freshState === 'demo' ? 'tone-demo' : (freshState === 'live' ? 'tone-ok' : 'tone-idle')));
   if (st.tor && st.tor.state === 'TOR_REQUESTED') frame += ' tor-alert';
   else if (st.tor && st.tor.state === 'MRM') frame += ' tor-mrm';
   _applyHudTone(hud, frame);

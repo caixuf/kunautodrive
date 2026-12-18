@@ -22,8 +22,8 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('空 topo 不抛错', !!a && !!b);
   eq('空 topo hasData=false', a.hasData, false);
   eq('空 topo 速度 null', a.driving.speedKmh, null);
-  eq('空 topo 意图占位', a.planning.intent, '—');
-  eq('空 topo 感知计数 0', a.perception.percCount, 0);
+  eq('空 topo 意图未知', a.planning.intent, '意图未知');
+  eq('空 topo 感知计数 null（--，不编造 0）', a.perception.percCount, null);
   eq('空 topo occupancy null', a.perception.occupancy, null);
 }
 
@@ -45,12 +45,12 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       bev: { count: 3 },
     },
   };
-  const s = buildHmiState(topo);
+  const s = buildHmiState(topo, 'live');
   ok('满数据 hasData=true', s.hasData === true);
   ok('速度 km/h ≈ 36', Math.abs(s.driving.speedKmh - 36) < 1e-9);
   eq('巡航目标 km/h = 43（12*3.6=43.2→显示层负责取整，这里保留精度）', Math.round(s.driving.cruiseKmh), 43);
   eq('行为标签 巡航', s.driving.behavior.label, '巡航');
-  eq('车道 1/3', s.driving.laneText, '1/3');
+  eq('车道 L2/3（1-based 与车道梯同口径）', s.driving.laneText, 'L2/3');
   eq('机动码 cruise', s.driving.maneuver, 'cruise');
   eq('意图 车道保持', s.planning.intent, '车道保持');
   eq('感知计数 2', s.perception.percCount, 2);
@@ -70,7 +70,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       control_debug: { mode: 'MANEUVER', speed: 5, hazard: false },
     },
   };
-  const s = buildHmiState(topo);
+  const s = buildHmiState(topo, 'live');
   eq('左变道 机动码', s.driving.maneuver, 'left');
   eq('左变道 意图', s.planning.intent, '向左变道');
   eq('左变道 行为标签', s.driving.behavior.label, '左变道');
@@ -169,7 +169,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       control_debug: { mode: 'TRACK', speed: 5, hazard: false },
       tor: { state: 'ACTIVE' },
     },
-  });
+  }, 'live');
   eq('L3 激活级别 ok', s.alerts.level, 'ok');
   ok('含 L3 激活', s.alerts.items.some((it) => it.label.includes('L3 激活')));
   eq('左变道 blinker left', s.driving.blinker, 'left');
@@ -273,16 +273,16 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       scene: { ego: { x: 0, y: 0, heading: 0, speed: 5 } },
       control_debug: { mode: 'TRACK', speed: 5, hazard: false },
     },
-  });
+  }, 'live');
   eq('正常级别 ok', okS.alerts.level, 'ok');
   ok('显示全部正常', okS.alerts.items.some((it) => it.label.includes('全部正常')));
-  const emptyS = buildHmiState({});
-  eq('无数据 → 无告警项', emptyS.alerts.items.length, 0);
+  const emptyS = buildHmiState({}, 'live');
+  ok('无数据 → 明示暂无驾驶数据', emptyS.alerts.items.some((it) => it.label === '暂无驾驶数据'));
 }
 
 
-/* ── 17. 新鲜度降级（F0-C3 R3）：非 live 时「全部正常」类文案加
- * 最后已知/演示限定并转状态色调，不许底色转色文案仍报喜 ── */
+/* ── 17. 新鲜度五态（F0-C3/F1-C4）：非 live 横幅首 chip 明示最后已知
+ * +年龄，绿色语义项撤下不裸报喜；缺省 unknown 不默认 live ── */
 {
   const topo = {
     metrics: {
@@ -293,21 +293,57 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   const liveS = buildHmiState(topo, 'live');
   eq('live 全部正常 ok', liveS.alerts.level, 'ok');
   ok('live 文案无限定', liveS.alerts.items.some((it) => it.label === '全部正常' && it.tone === 'ok'));
-  const staleS = buildHmiState(topo, 'stale');
+  const staleS = buildHmiState(topo, { state: 'stale', dataAgeSec: 42 });
   eq('stale 级别 warn', staleS.alerts.level, 'warn');
-  ok('stale 文案最后已知限定', staleS.alerts.items.some((it) => it.label === '最后已知·全部正常' && it.tone === 'warn'));
-  ok('stale 无裸全部正常', !staleS.alerts.items.some((it) => it.label === '全部正常'));
+  eq('stale 首 chip 最后已知+年龄', staleS.alerts.items[0].label, '最后已知 · 数据陈旧 42秒');
+  ok('stale 无裸全部正常', !staleS.alerts.items.some((it) => it.label.includes('全部正常')));
+  eq('stale 诊断新鲜度行', staleS.diag.freshnessLabel, '最后已知 · 数据陈旧 42秒');
   const unkS = buildHmiState(topo, 'unknown');
   eq('unknown 级别 unknown（灰，不借琥珀）', unkS.alerts.level, 'unknown');
-  ok('unknown 文案限定+灰调', unkS.alerts.items.some((it) => it.label === '最后已知·全部正常' && it.tone === 'unknown'));
+  ok('unknown 首 chip 校验中', unkS.alerts.items[0].label.includes('数据校验中'));
   const discS = buildHmiState(topo, 'disconnected');
   eq('disconnected 级别 bad', discS.alerts.level, 'bad');
-  ok('disconnected 文案限定', discS.alerts.items.some((it) => it.label === '最后已知·全部正常' && it.tone === 'bad'));
+  ok('disconnected 首 chip 连接断开', discS.alerts.items[0].label.includes('连接断开'));
   const demoS = buildHmiState(topo, 'demo');
   eq('demo 级别 demo（紫）', demoS.alerts.level, 'demo');
-  ok('demo 文案演示限定', demoS.alerts.items.some((it) => it.label === '演示·全部正常' && it.tone === 'demo'));
+  ok('demo 首 chip 演示数据', demoS.alerts.items[0].label === '演示数据');
   const defS = buildHmiState(topo);
-  eq('缺省新鲜度按 live', defS.alerts.level, 'ok');
+  eq('缺省新鲜度 unknown（不默认 live）', defS.freshness.state, 'unknown');
+  ok('缺省不裸报全部正常', !defS.alerts.items.some((it) => it.label === '全部正常'));
+  /* 告警项在 stale 时保留，状态 chip 在前 */
+  const warnStale = buildHmiState({
+    metrics: { scene: { ego: { x: 0, y: 0, heading: 0, speed: 5 } },
+      control_debug: { mode: 'SAFE', speed: 5, hazard: true } },
+  }, 'stale');
+  ok('stale 保留安全介入告警', warnStale.alerts.items.some((it) => it.label.includes('安全介入')));
+  eq('stale+warn 首 chip 仍是新鲜度', warnStale.alerts.items[0].tone, 'warn');
+}
+
+/* ── 18. F1-C4 诚实空值：哨兵/缺失不编造 ── */
+{
+  const s = buildHmiState({
+    metrics: {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: -2 } },
+      behavior: { state: 'U_TURN', committed_lane: null, target_lane: null,
+        left_gap: -1, right_gap: -1 },
+    },
+  }, 'live');
+  ok('倒车 speedKmh 带符号', Math.abs(s.driving.speedKmh + 7.2) < 1e-9);
+  eq('间隙哨兵 -1 → null（不显 -1.0m）', s.planning.leftGapM, null);
+  eq('右间隙哨兵 → null', s.planning.rightGapM, null);
+  eq('left_ok 缺失 → null 三态', s.planning.leftOk, null);
+  eq('committed_lane null 不编造车道 0', s.planning.currentLane, -1);
+  eq('无前车 TTC --（不显 ∞）', s.driving.leadTtcText, '--');
+  eq('无前车距 --', s.driving.leadGapText, '--');
+  eq('真值计数缺失 null', s.perception.gtCount, null);
+  eq('L3 事件缺失 null', s.diag.l3Count, null);
+  eq('感知源未知', s.perception.source, '未知');
+  eq('踏板缺失 null', s.driving.throttle, null);
+  eq('方向缺失 null', s.driving.steerDeg, null);
+  const emptyArr = buildHmiState({ metrics: { scene: { ego: { x: 0, y: 0, speed: 1 },
+    entities: [], perception_entities: [] }, l3_events: [] } }, 'live');
+  eq('空数组计数真 0', emptyArr.perception.gtCount, 0);
+  eq('空 l3_events 真 0', emptyArr.diag.l3Count, 0);
 }
 
 done();

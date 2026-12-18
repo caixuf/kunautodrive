@@ -72,7 +72,7 @@ const fullTopo = {
     bev: { count: 3 },
   },
 };
-updateHmiPanel(body, buildHmiState(fullTopo));
+updateHmiPanel(body, buildHmiState(fullTopo, 'live'));
 eq('速度写 hmi-speed-kmh', _els['hmi-speed-kmh'].textContent, '36');
 eq('行为写 hmi-beh', _els['hmi-beh'].textContent, '巡航');
 eq('行为 tone 正常', _els['hmi-beh'].className, 'hmi-chip tone-ok');
@@ -103,7 +103,7 @@ let threw = false;
 try { updateHmiPanel(body, buildHmiState({})); } catch (_) { threw = true; }
 ok('空状态不抛错', !threw);
 eq('空状态速度占位', _els['hmi-speed-kmh'].textContent, '--');
-eq('空状态意图占位', _els['hmi-intent'].textContent, '—');
+eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
 
 /* 4. 规划意图增强：车道梯 / 并道 / 间隙 / 轨迹 canvas 不抛错 */
 {
@@ -178,10 +178,32 @@ eq('空状态意图占位', _els['hmi-intent'].textContent, '—');
   }));
   eq('巡航 blinker 隐藏', _els['hmi-blinker'].style.display, 'none');
 
-  // 空数据 → 告警占位 '—'，无 chip
+  // 空数据 → 横幅明示校验中 + 暂无驾驶数据，不裸报喜
   updateHmiPanel(body, buildHmiState({}));
-  eq('空告警占位', _els['hmi-alerts'].textContent, '—');
-  eq('空告警无 chip', (_els['hmi-alerts']._children || []).length, 0);
+  ok('空数据横幅有 chip', (_els['hmi-alerts']._children || []).length >= 1);
+  ok('空数据横幅含暂无/校验中', (_els['hmi-alerts']._children || [])
+    .some((c) => c.textContent.includes('暂无驾驶数据') || c.textContent.includes('校验中')));
+  eq('空数据感知计数 --', _els['hmi-perc-count'].textContent, '--');
+  eq('空数据方向 --', _els['hmi-steer'].textContent, '--');
+  eq('空数据 TTC --', _els['hmi-ttc'].textContent, '--');
+  eq('空数据间隙 ? —（不编造 ✗-1.0m）', _els['hmi-gaps'].textContent, '左 ? — · 右 ? —');
+  ok('空数据新鲜度 tag 可见', _els['hmi-fresh-tag'].style.display !== 'none'
+    && _els['hmi-fresh-tag'].textContent.includes('校验中'));
+}
+
+/* 7. stale 态：横幅首 chip 最后已知+年龄、标题 tag、诊断行同口径 */
+{
+  updateHmiPanel(body, buildHmiState(fullTopo, { state: 'stale', dataAgeSec: 42 }));
+  const chips = _els['hmi-alerts']._children || [];
+  ok('stale 横幅首 chip 最后已知+年龄', chips.length >= 1
+    && chips[0].textContent === '最后已知 · 数据陈旧 42秒');
+  ok('stale 无裸全部正常 chip', !chips.some((c) => c.textContent === '全部正常'));
+  eq('stale 标题 tag（短标）', _els['hmi-fresh-tag'].textContent, '最后已知 · 42秒');
+  eq('stale 诊断新鲜度行', _els['hmi-fresh'].textContent, '最后已知 · 数据陈旧 42秒');
+  eq('stale 行为加最后已知限定', _els['hmi-beh'].textContent, '最后已知·巡航');
+  updateHmiPanel(body, buildHmiState(fullTopo, 'live'));
+  eq('live 回正 tag 隐藏', _els['hmi-fresh-tag'].style.display, 'none');
+  eq('live 行为无限定', _els['hmi-beh'].textContent, '巡航');
 }
 
 done();

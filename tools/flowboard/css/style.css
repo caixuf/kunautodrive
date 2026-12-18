@@ -412,7 +412,7 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 #drive-hud .dh-odd-items .tone-ok{color:#8b949e}
 #drive-hud .dh-odd-items .tone-warn{color:#ffa94d}
 #drive-hud .dh-odd-items .tone-bad{color:#ff7b72;font-weight:700}
-@media (max-width:1100px){#drive-hud .dh-odd{display:none}#stats-view{display:none!important}}
+@media (max-width:1100px){#stats-view{display:none!important}} /* F1-C3: ODD 不再小窗隐藏，见文末 HUD 响应式 */
 @media (max-width:860px){#drive-hud .dh-pedals{grid-template-columns:auto 50px auto 50px auto auto}#drive-hud .dh-lead{min-width:0}}
 .game-hud-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;text-transform:uppercase;letter-spacing:.08em;color:#58a6ff;font-weight:800}
 .game-hud-title b{font-size:9px;color:#3fb950;text-align:right}
@@ -633,3 +633,61 @@ body.scene3d-fullpage #scene3d-card{position:fixed;inset:0;z-index:900;border:no
 body.scene3d-fullpage #scene3d-card .card-body{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:center;gap:6px}
+/* ── F1-C3 驾驶 HUD 打磨：层级 + 小窗不裁切 ───────────────────
+ * 旧版小窗把 ODD 整列 display:none、flex 不换行 + overflow:hidden
+ * 右裁切。现口径：主读数（速度）最大、风险/TTC/ODD 永不丢，
+ * 次要芯片（场景/BEV/驾驶模式/姿态）分级隐藏，列可收缩可换行。
+ * 1920 定宽 1240 居中不空不挤；900 列宽预算 112+240+178+104
+ * + 间距 < 场景宽 874，单行成立。 */
+#drive-hud{width:min(1240px,calc(100% - 28px));flex-wrap:wrap;justify-content:space-between;overflow:visible}
+#drive-hud .dh-speed{flex:0 0 168px;min-width:0}
+#drive-hud .dh-main{flex:1 1 340px;min-width:0}
+#drive-hud .dh-lead{flex:0 1 252px;min-width:0}
+#drive-hud .dh-odd{flex:0 1 176px;min-width:0}
+#drive-hud .dh-speed-main{display:flex;align-items:baseline;gap:6px}
+#drive-hud .dh-speed b{font-size:34px}
+#drive-hud .dh-speed-main span{font-size:11px;color:#8b949e;font-weight:600}
+#drive-hud .dh-fresh{display:inline-block;padding:1px 8px;border-radius:999px;font-size:10.5px;font-weight:700;white-space:nowrap;border:1px solid transparent}
+#drive-hud .dh-fresh.tone-warn{background:#332a16;border-color:#8a6d2f;color:#f0c674}
+#drive-hud .dh-fresh.tone-crit{background:#5a1616;border-color:#f85149;color:#ffdcd7}
+#drive-hud .dh-fresh.tone-unknown{background:#21262d;border-color:#484f58;color:#c9d1d9}
+#drive-hud .dh-fresh.tone-demo{background:#2a1a4d;border-color:#6e40c9;color:#bc8cff}
+#drive-hud .dh-chip{transition:background .2s ease,color .2s ease,border-color .2s ease}
+#drive-hud .dh-lead-grid b{font-size:12.5px}
+#drive-hud .dh-ttc-val{font-size:14px!important}
+#drive-hud.tone-demo{border-color:#6e40c9;box-shadow:0 10px 32px #000c,0 0 0 1px #6e40c955,0 0 22px #6e40c940}
+body[data-freshness="stale"] #drive-hud{border-color:#8a6d2f}
+body[data-freshness="disconnected"] #drive-hud{border-color:#7a3a3a}
+body[data-freshness="unknown"] #drive-hud{border-color:#484f58}
+@media (max-width:1180px){
+  #drive-hud{width:calc(100% - 16px)}
+  #drive-hud .dh-speed{flex-basis:132px}
+  #drive-hud .dh-speed b{font-size:27px}
+  #drive-hud .dh-main{flex-basis:280px}
+  #drive-hud .dh-lead{flex-basis:205px}
+  #drive-hud .dh-odd{flex-basis:128px}
+  #drive-hud .dh-speed,#drive-hud .dh-col{padding:0 10px}
+  /* 次要芯片先让位，主读数/风险/TTC/ODD 不丢 */
+  #dh-scenario-stage,#dh-bev-count{display:none!important}
+  #drive-hud .dh-pedals{grid-template-columns:auto 44px auto 44px auto auto auto auto auto}
+}
+@media (max-width:900px){
+  #drive-hud{left:8px;right:8px;width:auto;transform:none;bottom:8px;padding:6px 2px}
+  #drive-hud .dh-speed{flex-basis:112px}
+  #drive-hud .dh-speed b{font-size:24px}
+  #drive-hud .dh-main{flex-basis:240px}
+  #drive-hud .dh-lead{flex-basis:178px}
+  #drive-hud .dh-odd{flex-basis:104px}
+  #drive-hud .dh-chip{font-size:10px;padding:1px 7px}
+  #dh-att,.dh-att-label,#dh-drv,#dh-src{display:none!important}
+  #drive-hud .dh-pedals{grid-template-columns:auto 38px auto 38px auto auto auto}
+  #drive-hud .dh-odd-items{font-size:9.5px;gap:2px 6px}
+}
+@media (max-width:640px){
+  /* 极窄：决策/踏板整行换到第二排，速度+风险+ODD 仍同排可见 */
+  #drive-hud .dh-main{order:4;flex-basis:100%;border-left:none;border-top:1px solid #21262d;padding-top:5px}
+}
+@media (prefers-reduced-motion:reduce){
+  #drive-hud.tone-bad,#drive-hud.tor-alert,#drive-hud.tor-mrm{animation:none}
+  #drive-hud .dh-chip{transition:none}
+}

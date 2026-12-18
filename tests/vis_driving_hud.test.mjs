@@ -14,7 +14,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ok, eq, done } from './test-utils.mjs';
 import {
-  behaviorInfo, controlModeInfo, findLeadVehicle, ttcRisk, oddInfo, torInfo, deriveP2PStatus, computeDrivingStatus,
+  behaviorInfo, controlModeInfo, findLeadVehicle, ttcRisk, oddInfo, torInfo, deriveP2PStatus,
+  computeDrivingStatus, freshnessPresentation, numOrNull,
 } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -97,13 +98,13 @@ eq('no env → ODD 未知', oddInfo({}).label, 'ODD 未知');
 
 console.log('\n=== driving HUD: torInfo ===\n');
 
-eq('tor undefined → L3 关闭', torInfo(undefined).label, 'L3 关闭');
+eq('tor undefined → L3 未知（不编造关闭）', torInfo(undefined).label, 'L3 未知');
 eq('tor undefined tone → idle', torInfo(undefined).tone, 'idle');
 eq('tor null state → empty', torInfo(null).state, '');
 eq('tor null countdown_s → 0', torInfo(null).countdown_s, 0);
 eq('tor null reason → empty', torInfo(null).reason, '');
 ok('tor null dms → null', torInfo(null).dms === null);
-eq('tor empty object → L3 关闭', torInfo({}).label, 'L3 关闭');
+eq('tor empty object → L3 未知', torInfo({}).label, 'L3 未知');
 eq('tor OFF → L3 关闭', torInfo({ state: 'OFF' }).label, 'L3 关闭');
 eq('tor OFF tone → idle', torInfo({ state: 'OFF' }).tone, 'idle');
 eq('tor READY → L3 就绪', torInfo({ state: 'READY' }).label, 'L3 就绪');
@@ -173,7 +174,7 @@ console.log('\n=== driving HUD: computeDrivingStatus ===\n');
   const st = computeDrivingStatus(undefined);
   ok('undefined metrics → hasData false, no throw', st.hasData === false && st.speed === null);
   eq('undefined metrics → behavior 未决策', st.behavior.label, '未决策');
-  eq('undefined metrics → tor L3 关闭', st.tor.label, 'L3 关闭');
+  eq('undefined metrics → tor L3 未知', st.tor.label, 'L3 未知');
   eq('undefined metrics → odd ODD 未知', st.odd.label, 'ODD 未知');
 }
 {
@@ -243,7 +244,7 @@ const mod = read('tools/flowboard/js/vis/hud/DrivingStatus.js');
 for (const id of ['drive-hud', 'dh-kmh', 'dh-beh', 'dh-ctl', 'dh-risk', 'dh-gap', 'dh-ttc', 'dh-thr', 'dh-brk', 'dh-odd', 'dh-tor', 'dh-incident', 'incident-timeline']) {
   ok('index.html has #' + id, html.includes('id="' + id + '"'));
 }
-ok('app.js imports computeDrivingStatus', /import \{ computeDrivingStatus \} from '\.\/vis\/hud\/DrivingStatus\.js'/.test(app));
+ok('app.js imports computeDrivingStatus', /import \{ computeDrivingStatus[^}]*\} from '\.\/vis\/hud\/DrivingStatus\.js'/.test(app));
 ok('app.js calls updateDriveHud from updateAll', /updateDriveHud\(false\)/.test(app));
 ok('app.js handles st.tor', app.includes('st.tor'));
 ok('app.js handles /api/incident/trace', app.includes('/api/incident/trace'));
@@ -331,6 +332,89 @@ ok('index.html has traffic-light HUD #dh-tl', html.includes('id="dh-tl"'));
   }).trafficLight;
   ok('trafficLight falls back to live scene.entities type=tl',
     Boolean(liveEntityTl && liveEntityTl.visible && liveEntityTl.has_left_arrow && liveEntityTl.label.includes('←绿')));
+}
+
+console.log('\n=== driving HUD: F1-C3 freshness five-state presentation ===\n');
+{
+  eq('live label', freshnessPresentation('live').label, '实时数据');
+  eq('live no prefix', freshnessPresentation('live').prefix, '');
+  const stale = freshnessPresentation({ state: 'stale', dataAgeSec: 75 });
+  eq('stale label with age', stale.label, '最后已知 · 数据陈旧 1分15秒');
+  eq('stale tone warn (amber)', stale.tone, 'warn');
+  eq('stale prefix', stale.prefix, '最后已知·');
+  eq('disconnected tone crit (red, not amber)', freshnessPresentation('disconnected').tone, 'crit');
+  ok('disconnected label last-known', freshnessPresentation('disconnected').label.includes('连接断开'));
+  eq('unknown tone grey', freshnessPresentation('unknown').tone, 'unknown');
+  eq('demo tone violet + prefix', freshnessPresentation('demo').tone + freshnessPresentation('demo').prefix, 'demo演示·');
+  eq('missing freshness → unknown, never live', freshnessPresentation(null).state, 'unknown');
+  eq('garbage freshness → unknown', freshnessPresentation('LIVE-ish').state, 'unknown');
+  ok('numOrNull null/empty/bool → null', numOrNull(null) === null && numOrNull('') === null && numOrNull(true) === null);
+  eq('numOrNull numeric string', numOrNull('3.5'), 3.5);
+}
+
+console.log('\n=== driving HUD: F1-C3 honest empty / boundaries ===\n');
+{
+  const st = computeDrivingStatus({});
+  ok('empty metrics hasData false', st.hasData === false);
+  ok('empty throttle/brake/steer null (not fake 0)',
+    st.throttle === null && st.brake === null && st.steerDeg === null);
+  eq('empty mu unknown', st.muText, 'μ=--');
+  eq('empty attitude unknown', st.attitudeText, 'P -- · R --');
+  eq('empty scenario unknown (not LANE_FOLLOW)', st.scenarioStageText, '--');
+  eq('empty perception source unknown (not 真值)', st.perceptionSource, '未知');
+  eq('empty risk unknown (not 前方畅通)', st.risk.label, '前车未知');
+  eq('empty risk tone idle', st.risk.tone, 'idle');
+  ok('empty-object ego is not data', computeDrivingStatus({ scene: { ego: {} } }).hasData === false);
+}
+{
+  /* 有实体面且本车道无前车 → 才许报前方畅通 */
+  const st = computeDrivingStatus({ scene: { ego: egoEast, entities: [{ type: 'ego', ...egoEast }] } });
+  eq('entity surface + no lead → 前方畅通', st.risk.label, '前方畅通');
+  const st2 = computeDrivingStatus({ scene: { ego: egoEast } });
+  eq('ego but no entity surface → 前车未知', st2.risk.label, '前车未知');
+}
+{
+  /* TTC 分级边界：恰 1.5 caution、恰 3.0 safe、gap 恰 2 不 danger */
+  eq('ttc exactly 1.5 → caution', ttcRisk({ ttc: 1.5, gap: 15, closing: 10 }).level, 'caution');
+  eq('ttc just under 1.5 → danger', ttcRisk({ ttc: 1.499, gap: 15, closing: 10 }).level, 'danger');
+  eq('ttc exactly 3.0 → safe', ttcRisk({ ttc: 3.0, gap: 30, closing: 10 }).level, 'safe');
+  eq('gap exactly 2 closing → not danger by gap', ttcRisk({ ttc: 10, gap: 2, closing: 0.2 }).level, 'safe');
+  /* ODD 能见度边界：150 warn / 400 ok */
+  eq('visibility 149 → 超出', oddInfo({ visibility_m: 149 }).label, '超出 ODD');
+  eq('visibility 150 → 边缘', oddInfo({ visibility_m: 150 }).label, 'ODD 边缘');
+  eq('visibility 399 → 边缘', oddInfo({ visibility_m: 399 }).label, 'ODD 边缘');
+  eq('visibility 400 → 内', oddInfo({ visibility_m: 400 }).label, 'ODD 内');
+  /* 权威 ODD：in_odd 缺失不编造超出 */
+  eq('odd metric without in_odd → 未知', oddInfo(null, { visibility_m: 1000 }).label, 'ODD 未知');
+  eq('odd in_odd true + violations → 超出',
+    oddInfo(null, { in_odd: true, violations: ['weather'] }).label, '超出 ODD');
+}
+{
+  /* 倒车速度带符号；车道越界不显示 */
+  const st = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: -2 } },
+    behavior: { state: 'U_TURN', committed_lane: 4, lane_count: 4 },
+  });
+  ok('reverse speedKmh signed', near(st.speedKmh, -7.2));
+  ok('committed_lane == lane_count → lane null', st.lane === null);
+}
+
+console.log('\n=== driving HUD: F1-C3 small-window layout contract ===\n');
+{
+  ok('CSS never hides ODD column', !/\.dh-odd\{display:none\}/.test(css));
+  ok('HUD wraps instead of cropping', /#drive-hud\{[^}]*flex-wrap:wrap/.test(css));
+  ok('HUD width capped with margin', css.includes('width:min(1240px,calc(100% - 28px))'));
+  ok('secondary chips hide first at <=1180', css.includes('#dh-scenario-stage,#dh-bev-count{display:none!important}'));
+  ok('900 breakpoint keeps lead/odd bases', css.includes('#drive-hud .dh-lead{flex-basis:178px}')
+    && css.includes('#drive-hud .dh-odd{flex-basis:104px}'));
+  ok('index has dh-fresh last-known label', html.includes('id="dh-fresh"'));
+  ok('index initial placeholders honest (no fake clear/mu/scenario)',
+    !html.includes('id="dh-risk" class="dh-chip tone-ok">前方畅通')
+    && !html.includes('>μ=1.00<') && !html.includes('>LANE_FOLLOW · CRUISE<'));
+  const pkg = JSON.parse(read('package.json'));
+  ok('vis_driving_hud wired into hmi:check gate',
+    pkg.scripts['hmi:check'].includes('tests/vis_driving_hud.test.mjs'));
+  ok('hmi:check reached from vis:check:all', pkg.scripts['vis:check:all'].includes('npm run hmi:check'));
 }
 
 done();

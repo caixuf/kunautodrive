@@ -14,6 +14,46 @@
  * 掉头返程朝 −x 也成立），方向向量只走 Coord.forwardENU。
  */
 import { forwardENU } from '../math/Coord.js';
+import { formatDataAge } from '../../freshness.js';
+
+/**
+ * 新鲜度五态 → HUD/HMI 共用呈现（F0-C3 口径，单处实现）：
+ * live 绿 / stale 琥珀 / disconnected 红 / unknown 灰 / demo 紫。
+ * 入参可为状态字符串或 freshness 结果对象 {state, dataAgeSec}；
+ * 缺失/未知一律按 unknown（证据不足不报绿），不默认 live。
+ * label 是冻结值的就近限定语：非 live 时速度等主读数旁必须可见，
+ * 不能只靠远处 pill/诊断芯片暗示。prefix 供绿色语义文案加限定。
+ */
+export function freshnessPresentation(freshness) {
+  const state = typeof freshness === 'string' ? freshness
+    : (freshness && typeof freshness.state === 'string' ? freshness.state : '');
+  const ageSec = freshness && typeof freshness === 'object' ? freshness.dataAgeSec : null;
+  const ageText = formatDataAge(ageSec);
+  switch (state) {
+    case 'live':
+      return { state, label: '实时数据', shortLabel: '', tone: TONE.OK, prefix: '', ageText, lastKnown: false };
+    case 'stale':
+      return { state, label: '最后已知 · 数据陈旧' + (ageText ? ' ' + ageText : ''),
+        shortLabel: '最后已知' + (ageText ? ' · ' + ageText : ''),
+        tone: TONE.WARN, prefix: '最后已知·', ageText, lastKnown: true };
+    case 'disconnected':
+      return { state, label: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
+        shortLabel: '最后已知 · 断连',
+        tone: 'crit', prefix: '最后已知·', ageText, lastKnown: true };
+    case 'demo':
+      return { state, label: '演示数据', shortLabel: '演示数据', tone: 'demo', prefix: '演示·', ageText, lastKnown: false };
+    default:
+      return { state: 'unknown', label: '数据校验中 · 最后已知', shortLabel: '校验中 · 最后已知',
+        tone: 'unknown', prefix: '最后已知·', ageText, lastKnown: true };
+  }
+}
+
+/** 数值字段诚实读取：缺失/null/空串/非有限 → null，不填假默认值。 */
+export function numOrNull(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
 
 /** 色调：HUD 用 CSS class `tone-<tone>` 上色 */
 export const TONE = Object.freeze({
@@ -69,18 +109,19 @@ export function controlModeInfo(mode, hazard) {
  *   - "DRIVER_TAKEOVER": label "驾驶员接管", tone TONE.INFO
  *   - "MRM": label "MRM 风险减速", tone TONE.BAD
  *   - "READY": label "L3 就绪", tone TONE.IDLE
- *   - "OFF" 或其他: label "L3 关闭", tone TONE.IDLE
+ *   - "OFF": label "L3 关闭"; 缺失/未知 state: label "L3 未知"（不编造关闭）
  */
 export function torInfo(tor) {
   if (!tor || typeof tor !== 'object') {
-    return { state: '', label: 'L3 关闭', tone: TONE.IDLE, countdown_s: 0, reason: '', dms: null };
+    /* 无 tor 字段 ≠ L3 已关闭：没数据就说未知，不编造关闭态。 */
+    return { state: '', label: 'L3 未知', tone: TONE.IDLE, countdown_s: 0, reason: '', dms: null };
   }
   const state = typeof tor.state === 'string' ? tor.state.trim().toUpperCase() : '';
   const countdown_s = Math.max(0, num(tor.countdown_s, 0));
   const reason = typeof tor.reason === 'string' ? tor.reason : '';
   const dms = tor.dms && typeof tor.dms === 'object' ? tor.dms : null;
 
-  let label = 'L3 关闭';
+  let label = 'L3 未知';
   let tone = TONE.IDLE;
 
   if (state === 'ACTIVE') {
@@ -98,8 +139,11 @@ export function torInfo(tor) {
   } else if (state === 'READY') {
     label = 'L3 就绪';
     tone = TONE.IDLE;
-  } else {
+  } else if (state === 'OFF') {
     label = 'L3 关闭';
+    tone = TONE.IDLE;
+  } else {
+    label = 'L3 未知';
     tone = TONE.IDLE;
   }
 
@@ -214,11 +258,15 @@ export function oddInfo(scene, oddMetric) {
     const l = LIGHTING_LABELS[String(s.lighting || '').toLowerCase()];
     if (l) items.push({ label: l[0], tone: l[1] });
 
-    const inOdd = !!oddMetric.in_odd;
-    if (inOdd && viols.length === 0) {
+    /* in_odd 缺失 ≠ 超出：只有显式 false / 有 violations 才判超出，
+     * 显式 true 且无 violations 才判域内，其余证据不足报未知。 */
+    if (viols.length > 0 || oddMetric.in_odd === false) {
+      return { items, tone: TONE.BAD, label: '超出 ODD' };
+    }
+    if (oddMetric.in_odd === true) {
       return { items, tone: TONE.OK, label: 'ODD 域内' };
     }
-    return { items, tone: TONE.BAD, label: '超出 ODD' };
+    return { items, tone: TONE.IDLE, label: 'ODD 未知' };
   }
 
   // 优雅降级：基于 scene 粗糙推断
@@ -425,36 +473,64 @@ export function computeDrivingStatus(metrics) {
   if (typeof pd.driver_mode === 'string' && pd.driver_mode) driverMode = pd.driver_mode;
   else if (typeof m.driver_mode === 'string') driverMode = m.driver_mode;
 
-  /* M5: 6-DOF 姿态角、路面附着系数、规划场景/阶段与 BEV 感知目标数 */
-  const pitch = num(ego && ego.pitch, 0);
-  const roll = num(ego && ego.roll, 0);
-  const pitchDeg = pitch * 180 / Math.PI;
-  const rollDeg = roll * 180 / Math.PI;
-  const pitchStr = (pitchDeg >= 0 ? '+' : '') + pitchDeg.toFixed(1) + '°';
-  const rollStr = (rollDeg >= 0 ? '+' : '') + rollDeg.toFixed(1) + '°';
-  const attitudeText = `P ${pitchStr} · R ${rollStr}`;
+  /* M5: 6-DOF 姿态角、路面附着系数、规划场景/阶段与 BEV 感知目标数。
+   * 诚实口径：字段缺失一律 null / '--'，不填 μ=1.00、姿态 0°、
+   * LANE_FOLLOW·CRUISE 这类假默认值（无数据装有数据是假成功）。 */
+  const pitch = numOrNull(ego && ego.pitch);
+  const roll = numOrNull(ego && ego.roll);
+  const pitchDeg = pitch === null ? null : pitch * 180 / Math.PI;
+  const rollDeg = roll === null ? null : roll * 180 / Math.PI;
+  const degText = (d) => (d === null ? '--' : (Math.abs(d) < 0.05 ? '+0.0°' : (d > 0 ? '+' : '') + d.toFixed(1) + '°'));
+  const attitudeText = `P ${degText(pitchDeg)} · R ${degText(rollDeg)}`;
 
-  const muScale = num(ego && ego.mu_scale, num(scene && scene.mu_scale, 1.0));
-  const muText = `μ=${muScale.toFixed(2)}`;
-  const isSlippery = muScale < 0.7;
+  const muScale = numOrNull(ego && ego.mu_scale) !== null
+    ? numOrNull(ego && ego.mu_scale) : numOrNull(scene && scene.mu_scale);
+  const muText = muScale === null ? 'μ=--' : `μ=${muScale.toFixed(2)}`;
+  const isSlippery = muScale !== null && muScale < 0.7;
 
-  const activeScenario = (pd && pd.active_scenario) || 'LANE_FOLLOW';
-  const activeStage = (pd && pd.active_stage) || 'CRUISE';
-  const scenarioStageText = `${activeScenario} · ${activeStage}`;
+  const activeScenario = (pd && typeof pd.active_scenario === 'string' && pd.active_scenario) || null;
+  const activeStage = (pd && typeof pd.active_stage === 'string' && pd.active_stage) || null;
+  const scenarioStageText = (activeScenario || activeStage)
+    ? `${activeScenario || '--'} · ${activeStage || '--'}` : '--';
 
-  const bevCount = num(m.bev && m.bev.count, null);
+  const bevRaw = numOrNull(m.bev && m.bev.count);
+  const bevCount = bevRaw !== null && bevRaw >= 0 ? Math.round(bevRaw) : null;
   const bevText = bevCount !== null ? `BEV: ${bevCount}` : '';
   const p2p = deriveP2PStatus(m);
 
+  /* 踏板/方向：缺失为 null（显示层显 -- / 空条），不冒充 0。 */
+  const throttleRaw = numOrNull(cd.throttle) !== null ? numOrNull(cd.throttle) : numOrNull(ego && ego.throttle);
+  const brakeRaw = numOrNull(cd.brake) !== null ? numOrNull(cd.brake) : numOrNull(ego && ego.brake);
+  const steerRaw = numOrNull(cd.steer) !== null ? numOrNull(cd.steer) : numOrNull(ego && ego.steer);
+
+  /* 前车风险诚实分级：没有 ego / 没有任何实体列表时是「未知」，
+   * 不是「前方畅通」；有实体面且本车道无前车才报畅通。 */
+  const hasEntitySurface = Array.isArray(scene.perception_entities) || Array.isArray(scene.entities);
+  const risk = (!ego || !hasEntitySurface)
+    ? { level: 'unknown', label: '前车未知', tone: TONE.IDLE }
+    : ttcRisk(lead);
+  const perceptionSource = perceived ? '感知'
+    : (Array.isArray(scene.entities) && scene.entities.length ? '真值' : '未知');
+
+  const hasData = !!(
+    (ego && (numOrNull(ego.speed) !== null || numOrNull(ego.x) !== null))
+    || (m.behavior && typeof m.behavior.state === 'string' && m.behavior.state)
+    || (m.control_debug && (typeof m.control_debug.mode === 'string' && m.control_debug.mode
+        || numOrNull(m.control_debug.speed) !== null))
+    || (m.tor && typeof m.tor.state === 'string' && m.tor.state)
+    || (m.odd && Object.keys(m.odd).length > 0)
+    || activeScenario || activeStage
+    || (Array.isArray(m.l3_events) && m.l3_events.length > 0));
+
   return {
-    hasData: !!(ego || m.control_debug || m.behavior || m.tor || m.odd || m.l3_events || m.planning_debug),
+    hasData,
     speed,
     speedKmh: speed === null ? null : speed * 3.6,
     cruiseSpeed: num(beh.target_speed, num(pd.command_speed, null)),
     commandSpeed: num(cd.target_speed, null),
-    throttle: Math.max(0, Math.min(1, num(cd.throttle, num(ego && ego.throttle, 0)))),
-    brake: Math.max(0, Math.min(1, num(cd.brake, num(ego && ego.brake, 0)))),
-    steerDeg: num(cd.steer, num(ego && ego.steer, 0)) * 180 / Math.PI,
+    throttle: throttleRaw === null ? null : Math.max(0, Math.min(1, throttleRaw)),
+    brake: brakeRaw === null ? null : Math.max(0, Math.min(1, brakeRaw)),
+    steerDeg: steerRaw === null ? null : steerRaw * 180 / Math.PI,
     pitchDeg,
     rollDeg,
     attitudeText,
@@ -469,14 +545,16 @@ export function computeDrivingStatus(metrics) {
     behavior: behaviorInfo(beh.state),
     control: controlModeInfo(cd.mode, !!cd.hazard),
     driverMode,
-    lane: laneCount > 0 && committed >= 0 ? { index: committed, count: laneCount } : null,
+    lane: laneCount > 0 && committed >= 0 && committed < laneCount
+      ? { index: committed, count: laneCount } : null,
     lead,
-    risk: ttcRisk(lead),
-    perceptionSource: perceived ? '感知' : '真值',
+    risk,
+    perceptionSource,
     trafficLight: trafficLightInfo(scene),
     odd: oddInfo(scene, m.odd),
     tor: torInfo(m.tor),
     l3Events: l3EventsInfo(m.l3_events),
+    l3EventsKnown: Array.isArray(m.l3_events),
     p2p,
   };
 }

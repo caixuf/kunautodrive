@@ -12,7 +12,7 @@
  *
  * 纯观察者：只陈述可观测量，不做任何控制决策；缺字段一律降级为占位符，绝不抛错。
  */
-import { computeDrivingStatus } from './DrivingStatus.js';
+import { computeDrivingStatus, freshnessPresentation, numOrNull } from './DrivingStatus.js';
 import { forwardENU } from '../math/Coord.js';
 
 /** behavior FSM key → HMI 机动码（用于意图文本与转向指示） */
@@ -32,8 +32,9 @@ const INTENT_BY_MANEUVER = {
   cruise: '车道保持', blocked: '受阻停车', emergency: '紧急处置', '': '—',
 };
 
+/* 计数诚实口径：数组缺失 → null（显示 --），空数组才是真 0。 */
 function _count(arr) {
-  return Array.isArray(arr) ? arr.length : 0;
+  return Array.isArray(arr) ? arr.length : null;
 }
 
 /** base64 → Uint8Array。浏览器用 atob，Node 用 Buffer；都没有则返回 null。 */
@@ -55,10 +56,10 @@ function _decodeB64(s) {
 
 /**
  * @param {object} topo  monitor 透传的拓扑对象（含 metrics）
- * @param {string} [freshness]  前端新鲜度判读（live/stale/disconnected/
- *   unknown/demo，见 js/freshness.js）。非 live 时绿色语义文案
- *   （全部正常/L3 激活）降级为「最后已知·…」并转对应色调——底色
- *   转色但文案仍报「全部正常」是假成功。缺省按 live 处理（旧调用方）。
+ * @param {string|object} [freshness]  前端新鲜度判读（状态字符串或
+ *   {state, dataAgeSec} 结果对象，见 js/freshness.js）。非 live 时
+ *   告警横幅首 chip 明示最后已知+数据年龄、绿色语义项不再裸报喜。
+ *   缺省按 unknown 处理（证据不足不报绿，不默认 live）。
  * @returns {object} 规范化 HMI 状态
  */
 export function buildHmiState(topo, freshness) {
@@ -68,11 +69,13 @@ export function buildHmiState(topo, freshness) {
 
   /* ── 驾驶核心 ── */
   const maneuver = MANEUVER_BY_KEY[st.behavior && st.behavior.key] || '';
-  const laneText = st.lane ? `${st.lane.index}/${st.lane.count}` : '--';
+  /* 车道统一 1-based（L2/4），与规划区车道梯同口径，不再 2/4 与 L3/4 打架。 */
+  const laneText = st.lane ? `L${st.lane.index + 1}/${st.lane.count}` : '--';
   const leadGapText = st.lead && Number.isFinite(st.lead.gap)
-    ? `${st.lead.gap.toFixed(1)} m` : '—';
-  const leadTtcText = st.lead && Number.isFinite(st.lead.ttc)
-    ? `${st.lead.ttc.toFixed(1)} s` : '∞';
+    ? `${st.lead.gap.toFixed(1)} m` : '--';
+  /* 无前车 TTC 是未知（--），不是 ∞；有前车且未接近才是 ∞。 */
+  const leadTtcText = !st.lead ? '--'
+    : (Number.isFinite(st.lead.ttc) ? `${st.lead.ttc.toFixed(1)} s` : '∞');
   const cruiseKmh = Number.isFinite(st.cruiseSpeed) ? st.cruiseSpeed * 3.6 : null;
   const tl = st.trafficLight && st.trafficLight.visible ? st.trafficLight : null;
 
@@ -111,22 +114,26 @@ export function buildHmiState(topo, freshness) {
    * 全部来自 metrics.behavior（behavior_planner 真实输出）+ scene.trajectory_path，
    * 不在前端重算规划，只做相对坐标归约（见下）。 */
   const mb = metrics.behavior || {};
-  const laneCountPlan = Number.isFinite(Number(mb.lane_count)) ? Number(mb.lane_count)
+  /* null 安全：Number(null)===0 会把缺失编造成车道 0，一律走 numOrNull。 */
+  const laneCountPlan = numOrNull(mb.lane_count) !== null ? numOrNull(mb.lane_count)
     : (st.lane ? st.lane.count : 0);
-  const currentLane = (Number(mb.committed_lane) >= 0) ? Number(mb.committed_lane)
-    : (st.lane ? st.lane.index : -1);
-  const targetLane = (Number(mb.target_lane) >= 0) ? Number(mb.target_lane) : -1;
+  const currentLane = (numOrNull(mb.committed_lane) !== null && numOrNull(mb.committed_lane) >= 0)
+    ? numOrNull(mb.committed_lane) : (st.lane ? st.lane.index : -1);
+  const targetLane = (numOrNull(mb.target_lane) !== null && numOrNull(mb.target_lane) >= 0)
+    ? numOrNull(mb.target_lane) : -1;
   let laneChangeDir = '';
   if (targetLane >= 0 && currentLane >= 0 && targetLane !== currentLane) {
     laneChangeDir = targetLane > currentLane ? 'right' : 'left';
   } else if (maneuver === 'left' || maneuver === 'right') {
     laneChangeDir = maneuver;
   }
-  const routeLaneGoal = Number.isFinite(Number(mb.route_lane_goal)) ? Number(mb.route_lane_goal) : -1;
-  let distToLaneDropM = Number(mb.dist_to_lane_drop_m);
-  if (!Number.isFinite(distToLaneDropM) || distToLaneDropM < 0 || distToLaneDropM > 5000) distToLaneDropM = null;
-  const leftGapM = Number.isFinite(Number(mb.left_gap)) ? Number(mb.left_gap) : null;
-  const rightGapM = Number.isFinite(Number(mb.right_gap)) ? Number(mb.right_gap) : null;
+  const routeLaneGoal = numOrNull(mb.route_lane_goal) !== null ? numOrNull(mb.route_lane_goal) : -1;
+  let distToLaneDropM = numOrNull(mb.dist_to_lane_drop_m);
+  if (distToLaneDropM === null || distToLaneDropM < 0 || distToLaneDropM > 5000) distToLaneDropM = null;
+  /* 间隙 -1 是后端「无间隙」哨兵，不是 -1.0m：负值一律未知。 */
+  const gapOrNull = (v) => { const n = numOrNull(v); return n !== null && n >= 0 ? n : null; };
+  const leftGapM = gapOrNull(mb.left_gap);
+  const rightGapM = gapOrNull(mb.right_gap);
 
   /* 轨迹片段：世界 ENU → ego 相对（前向 fwd / 右向 right / 速度 v），供面板画 mini path。 */
   let traj = null;
@@ -157,7 +164,7 @@ export function buildHmiState(topo, freshness) {
   /* ── 态势 / 诊断 ── */
   const tor = st.tor || { state: '', label: 'L3 关闭', tone: 'idle' };
   const odd = st.odd || { label: '—', tone: 'idle', items: [] };
-  const l3Count = _count(st.l3Events);
+  const l3Count = st.l3EventsKnown ? _count(st.l3Events) : null;
 
   /* ── 告警聚合（安全 HMI 顶栏）：TOR/MRM > 降级 > 故障 > 控制告警 > 碰撞风险
    * > 受阻 > ODD > L3 事件。只陈述可观测量，按严重度取最高。 ── */
@@ -200,24 +207,24 @@ export function buildHmiState(topo, freshness) {
     st.l3Events.slice(0, 3).forEach((ev) => pushAlert(ev.label || ev.type || '事件', ev.tone || 'warn'));
   }
   if (!alertItems.length && st.hasData) alertItems.push({ label: '全部正常', tone: 'ok' });
+  if (!st.hasData) alertItems.push({ label: '暂无驾驶数据', tone: 'unknown' });
 
-  /* 新鲜度降级（单处）：非 live 时 ok 语义项只是最后已知/演示值，
-   * 文案加限定、色调转状态色（stale 琥珀 warn / unknown 灰 /
-   * disconnected 红 bad / demo 紫）；告警项（warn/bad）不降级。 */
-  const fresh = freshness || 'live';
-  if (fresh !== 'live') {
-    const toneByFresh = { stale: 'warn', unknown: 'unknown', disconnected: 'bad', demo: 'demo' };
-    const prefix = fresh === 'demo' ? '演示·' : '最后已知·';
-    for (const it of alertItems) {
-      if (it.tone === 'ok') {
-        it.label = prefix + it.label;
-        it.tone = toneByFresh[fresh] || 'unknown';
-      }
+  /* 新鲜度降级（单处，五态与 F0-C3 同口径）：
+   * - 横幅首 chip 明示状态+数据年龄（冻结值就近限定，不靠远处 pill）；
+   * - 非 live 时纯绿色语义项（全部正常/L3 激活）撤下，状态 chip 已
+   *   说明一切，告警项（warn/bad）保留醒目；
+   * - 各区 ok 文案加最后已知/演示限定（freshLabel）。 */
+  const fresh = freshnessPresentation(freshness);
+  const freshState = fresh.state;
+  if (freshState !== 'live') {
+    for (let i = alertItems.length - 1; i >= 0; i--) {
+      if (alertItems[i].tone === 'ok') alertItems.splice(i, 1);
     }
+    alertItems.unshift({ label: fresh.label, tone: fresh.tone === 'crit' ? 'bad' : fresh.tone });
   }
 
-  const freshLabel = (label, tone) => (fresh !== 'live' && tone === 'ok' && label)
-    ? (fresh === 'demo' ? '演示·' : '最后已知·') + label : label;
+  const freshLabel = (label, tone) => (freshState !== 'live' && tone === 'ok' && label)
+    ? fresh.prefix + label : label;
 
   let alertLevel = 'ok';
   if (alertItems.some((it) => it.tone === 'bad')) alertLevel = 'bad';
@@ -231,8 +238,10 @@ export function buildHmiState(topo, freshness) {
 
   return {
     hasData: !!st.hasData,
+    freshness: fresh,
     driving: {
-      speedKmh: Number.isFinite(st.speedKmh) ? Math.max(0, st.speedKmh) : null,
+      /* 速度带符号：倒车显负值，与 m/s 同口径，不钳成 0 装静止。 */
+      speedKmh: Number.isFinite(st.speedKmh) ? st.speedKmh : null,
       speed: Number.isFinite(st.speed) ? st.speed : null,
       cruiseKmh,
       commandSpeed: Number.isFinite(st.commandSpeed) ? st.commandSpeed : null,
@@ -242,11 +251,11 @@ export function buildHmiState(topo, freshness) {
       scenarioStageText: st.scenarioStageText || '--',
       maneuver,
       laneText,
-      throttle: Number.isFinite(st.throttle) ? st.throttle : 0,
-      brake: Number.isFinite(st.brake) ? st.brake : 0,
-      steerDeg: Number.isFinite(st.steerDeg) ? st.steerDeg : 0,
-      attitudeText: st.attitudeText || 'P +0.0° · R +0.0°',
-      muText: st.muText || 'μ=1.00',
+      throttle: Number.isFinite(st.throttle) ? st.throttle : null,
+      brake: Number.isFinite(st.brake) ? st.brake : null,
+      steerDeg: Number.isFinite(st.steerDeg) ? st.steerDeg : null,
+      attitudeText: st.attitudeText || 'P -- · R --',
+      muText: st.muText || 'μ=--',
       isSlippery: !!st.isSlippery,
       trafficLight: tl ? { label: tl.label, tone: tl.tone } : null,
       risk: st.risk ? { ...st.risk, label: freshLabel(st.risk.label, st.risk.tone) } : { label: '—', tone: 'idle' },
@@ -263,7 +272,7 @@ export function buildHmiState(topo, freshness) {
       occupancy: occ,
     },
     planning: {
-      intent: INTENT_BY_MANEUVER[maneuver] || '—',
+      intent: INTENT_BY_MANEUVER[maneuver] && maneuver ? INTENT_BY_MANEUVER[maneuver] : '意图未知',
       behaviorLabel: (st.behavior && st.behavior.label) || '未决策',
       stageText: st.scenarioStageText || '--',
       p2pText,
@@ -275,17 +284,20 @@ export function buildHmiState(topo, freshness) {
       distToLaneDropM,
       leftGapM,
       rightGapM,
-      leftOk: !!mb.left_ok,
-      rightOk: !!mb.right_ok,
+      /* 变道可行三态：字段缺失为 null（?），不编造 ✗。 */
+      leftOk: typeof mb.left_ok === 'boolean' ? mb.left_ok : null,
+      rightOk: typeof mb.right_ok === 'boolean' ? mb.right_ok : null,
       blocked: !!mb.blocked,
       travBlocked: !!mb.trav_blocked,
-      upcomingOwnLanes: Number.isFinite(Number(mb.upcoming_own_lanes)) ? Number(mb.upcoming_own_lanes) : -1,
+      upcomingOwnLanes: numOrNull(mb.upcoming_own_lanes) !== null ? numOrNull(mb.upcoming_own_lanes) : -1,
       traj,
     },
     diag: {
-      locLabel: p2p.locLabel || '—',
+      freshnessLabel: fresh.label,
+      freshnessTone: fresh.tone,
+      locLabel: freshLabel(p2p.locLabel || '—', p2p.locTone),
       locTone: p2p.locTone || 'idle',
-      torLabel: freshLabel(tor.label || 'L3 关闭', tor.tone),
+      torLabel: freshLabel(tor.label || 'L3 未知', tor.tone),
       torTone: tor.tone || 'idle',
       torState: tor.state || '',
       l3Count,
