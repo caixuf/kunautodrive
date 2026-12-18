@@ -27,8 +27,11 @@
  *   net_transport_start(t);
  *
  * ── 入站信任契约（④ 第一刀 + R2，2026-12-18）────────────
- * 跨机默认不信任入站。TCP 对端无认证（无 TLS/令牌），因此入站帧
- * 必须同时过三道门才 publish 到本地总线：
+ * 跨机默认不信任入站。未配置 PSK 时 TCP 对端无认证；配置
+ * PSK（FLOW_NET_AUTH_PSK 或 net_transport_set_auth_psk）后，
+ * 建连先做双向 HMAC-SHA256 挑战-应答（R7），未通过的
+ * peer 不投递入站帧、也不接收桥接出站。无论是否认证，
+ * 入站帧还必须同时过三道门才 publish 到本地总线：
  *   1. 帧头校验：type 必须为 PUBLISH、payload_kind 必须为 INLINE、
  *      endian_marker 只接受 0/本地序、topic/sender 必须 NUL 结尾且
  *      字符合法、type_id/schema 不丢弃——已注册类型做 schema 兼容
@@ -54,7 +57,8 @@
  *   3. 敏感 topic：含 control/cmd 段的 topic 默认拒绝跨机注入；
  *      transport_subscribe 订阅敏感 topic 不自动放行（本地订阅
  *      不是跨机授权），只能经显式 allow API 或环境变量开启，
- *      且启动日志明示该未认证注入面已打开。
+ *      且启动日志明示该注入面已打开（未配 PSK 时即未认证
+ *      注入面；配了 PSK 也只证明持钥，不区分节点身份）。
  * 拒绝一律计数（NetTransportStats.msgs_rejected_*），不静默。
  * 连接面：上限 32、per-peer 半帧超时回收（默认半帧 10s；
  * 入站另有空闲超时默认 60s，FLOW_NET_PEER_IDLE_TIMEOUT_MS
@@ -98,10 +102,19 @@
  * 健康但长期空闲的连接被手动 connect 回收重建。自动
  * 对账不 churn 空闲连接，静默死亡由 keepalive 判死
  * （约 60s）后对账重连，此窗口为最终口径。
- * 信任模型边界：白名单只限制「能注入哪些 topic」，不证明对端
- * 身份；同局域网攻击者仍可连上监听端口注入白名单内 topic、
- * 洪水占满连接上限。bind 默认收紧为 127.0.0.1，跨机部署必须
- * 显式传网卡地址或 "0.0.0.0" 并自行承担该暴露面。
+ * 认证能力边界（R7 第一刀）：PSK 双向挑战-应答只证明
+ * 对端在建连时刻持有同一预共享密钥——防未认证注入与
+ * 假服务器收数据，nonce 防重放；它不加密、不做逐帧
+ * 完整性，握手后链路窃听/劫持不在保护内，discovery
+ * 信标仍未认证（伪造 HELLO 仍可触发连接尝试，但拿不到
+ * 数据面），同 PSK 的节点之间不区分身份。TLS/逐帧 AEAD、
+ * discovery 签名登记后续。混部口径：双方必须同配同一
+ * PSK；只配一侧时连接被拒绝/关闭，不降级明文。
+ * 未配 PSK 时信任模型不变：白名单只限制「能注入哪些
+ * topic」，不证明对端身份；同局域网攻击者仍可连上监听
+ * 端口注入白名单内 topic、洪水占满连接上限。bind 默认
+ * 收紧为 127.0.0.1，跨机部署必须显式传网卡地址或
+ * "0.0.0.0" 并自行承担该暴露面。
  */
 
 #include "message_bus.h"
@@ -125,6 +138,11 @@ extern "C" {
  * 半帧超时取其 1/6（默认 60s/10s）。 */
 #define NET_PEER_IDLE_TIMEOUT_MS    60000
 #define NET_CONNECT_TIMEOUT_MS      2000
+/* PSK 认证（R7）：长度下限防弱口令误配，上限防环境变量
+ * 误塞大文件；握手超时与 connect 同口径 2s。 */
+#define NET_AUTH_PSK_MIN_LEN        16
+#define NET_AUTH_PSK_MAX_LEN        128
+#define NET_AUTH_TIMEOUT_MS         2000
 /* 单 peer 单周期 drain 预算：合法帧洪水不得无界持 peers_mutex。 */
 #define NET_DRAIN_MAX_FRAMES_PER_CYCLE 64
 #define NET_DRAIN_MAX_BYTES_PER_CYCLE  (512u * 1024u)
@@ -171,6 +189,20 @@ int net_transport_start(NetworkTransport* t);
  * 在途 connect 被中止并向全部等待者报失败。
  */
 void net_transport_stop(NetworkTransport* t);
+
+/**
+ * 配置 TCP 数据面 PSK 认证（R7 双向 HMAC-SHA256 挑战-应答）。
+ * 只能在未启动（create 后 start 前，或 stop 后）调用；
+ * 运行期调用返回 -1，不静默降级/换钥。psk 长度须在
+ * [NET_AUTH_PSK_MIN_LEN, NET_AUTH_PSK_MAX_LEN]，NULL/空/
+ * 超界返回 -1 且不清除已有配置（无清除 API，防误降级）。
+ * 亦可经环境变量 FLOW_NET_AUTH_PSK 在 create 时配置，
+ * env 值非法时 create 直接失败（fail-closed）。
+ * 双方须同配同一 PSK；只配一侧连接被拒，不降级明文。
+ * 边界：只证明持钥，不加密、不逐帧完整性、不区分同钥
+ * 节点身份，discovery 仍未认证（见文件头能力边界）。
+ */
+int net_transport_set_auth_psk(NetworkTransport* t, const char* psk);
 
 /* ══════════════════════════════════════════════════════════ */
 /* 桥接控制                                                    */
@@ -275,7 +307,8 @@ typedef struct {
     uint64_t connects_failed;        /**< connect 失败（含超时/拒绝/非运行态） */
     uint64_t connects_dropped_not_running; /**< 非运行态自动建连被丢弃（R4） */
     uint64_t connects_departed_closed; /**< 离开拓扑的自动出站/关联入站 peer 被对账回收（R5/R6） */
-    uint64_t connects_flap_backoffs;   /**< 短命断开按失败记账退避次数（R5） */
+    uint64_t connects_flap_backoffs;   /**< 短命断开/短命 departed 按失败记账退避次数（R5/R7） */
+    uint64_t auth_rejected;            /**< PSK 握手失败/超时被拒连接数（R7） */
 } NetTransportStats;
 
 void net_transport_get_stats(NetworkTransport* t, NetTransportStats* stats);

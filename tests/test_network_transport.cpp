@@ -12,6 +12,7 @@
 #include "discovery_internal.h"
 #include "serializer.h"
 #include "transport.h"
+#include "../src/cpp/net_auth.h"
 
 #include <atomic>
 #include <chrono>
@@ -1486,17 +1487,61 @@ int main(void) {
                              &NetTransportStats::connects_departed_closed,
                              1, 1000),
                   "departed close not counted");
+            /* R7 flap departed 记账：首次建连即成功
+             * （failures=0）短命 departed 旧实现不留记忆，
+             * 立即 HELLO 可约 1Hz 重连。现按一次 flap
+             * 记账：计数 +1 且重入首连被退避延迟。 */
+            CHECK(wait_stats(q,
+                             &NetTransportStats::connects_flap_backoffs,
+                             1, 1000),
+                  "r7 short-lived departed not flap-accounted");
+            {
+                auto rejoin_t0 = std::chrono::steady_clock::now();
+                discovery_handle_packet(dm_q, hello.data(),
+                                        hello.size(), &from_peer);
+                bool rejoined = false;
+                long long rejoin_ms = 0;
+                for (int i = 0; i < 400; i++) {
+                    if (accepts.load() > 1) {
+                        rejoined = true;
+                        rejoin_ms =
+                            std::chrono::duration_cast<
+                                std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() -
+                                rejoin_t0).count();
+                        break;
+                    }
+                    usleep(10000);
+                }
+                CHECK(rejoined, "r7 rejoin never connected");
+                CHECK(rejoin_ms >= 250,
+                      "r7 departed flap backoff not delaying rejoin");
+            }
+            /* 再次 GOODBYE：departed 后不重连（原口径） */
+            discovery_handle_packet(dm_q, bye_pkt.data(),
+                                    bye_pkt.size(), &from_peer);
+            bool departed2 = false;
+            for (int i = 0; i < 400; i++) {
+                if (net_transport_connection_count(q) == 0) {
+                    departed2 = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(departed2, "r7 second departed not reclaimed");
             usleep(1500000);
-            CHECK(accepts.load() == 1,
+            CHECK(accepts.load() == 2,
                   "reconnected to departed peer");
             /* 抖动：复活后连上即断，退避记忆记账，
              * 不形成无退避重连风暴 */
             flap_mode = true;
+            NetTransportStats flap_st{};
+            net_transport_get_stats(q, &flap_st);
             discovery_handle_packet(dm_q, hello.data(), hello.size(),
                                     &from_peer);
             CHECK(wait_stats(q,
                              &NetTransportStats::connects_flap_backoffs,
-                             2, 8000),
+                             flap_st.connects_flap_backoffs + 2, 8000),
                   "flap backoff memory never engaged");
             int accepts_at_backoff = accepts.load();
             usleep(1500000);
@@ -1751,6 +1796,246 @@ int main(void) {
             std::printf("[test] no non-loopback IPv4, "
                         "r6 pin/inbound segment skipped\n");
         }
+    }
+
+    /* ── R7: 入站关联时序残窗 ────────────────────────────── */
+    {
+        std::string local_ip;
+        struct ifaddrs* ifs = nullptr;
+        if (getifaddrs(&ifs) == 0) {
+            for (auto* ifa = ifs; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr ||
+                    ifa->ifa_addr->sa_family != AF_INET ||
+                    (ifa->ifa_flags & IFF_LOOPBACK))
+                    continue;
+                char buf[INET_ADDRSTRLEN] = {};
+                auto* sin = (struct sockaddr_in*)ifa->ifa_addr;
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf,
+                              sizeof(buf))) {
+                    local_ip = buf;
+                    break;
+                }
+            }
+            freeifaddrs(ifs);
+        }
+        if (!local_ip.empty()) {
+            /* 入站先于 HELLO 连入，节点在同一对账周期内
+             * joined 又 departed：旧实现关联永远打不上，
+             * 连接无限期保留（可靠性席探针 3/3）。 */
+            MessageBus* bus_u = message_bus_create("net_test_u");
+            DiscoveryManager* dm_u =
+                discovery_create("zzz_r7self", CAP_SUBSCRIBER);
+            NetworkTransport* u =
+                net_transport_create("0.0.0.0", 17860, bus_u, dm_u);
+            CHECK(u != nullptr && net_transport_start(u) == 0,
+                  "start u");
+            auto raw_connect_ip = [](const std::string& ip,
+                                     uint16_t port) {
+                int fd = socket(AF_INET, SOCK_STREAM, 0);
+                if (fd < 0) return -1;
+                struct sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(port);
+                inet_pton(AF_INET, ip.c_str(), &addr.sin_addr);
+                if (connect(fd, (struct sockaddr*)&addr,
+                            sizeof(addr)) < 0) {
+                    close(fd);
+                    return -1;
+                }
+                return fd;
+            };
+            int early_fd = raw_connect_ip(local_ip, 17860);
+            CHECK(early_fd >= 0, "r7 early inbound connect");
+            int unknown_fd = raw_connect_ip("127.0.0.1", 17860);
+            CHECK(unknown_fd >= 0, "r7 unknown inbound connect");
+            bool two_conns = false;
+            for (int i = 0; i < 200; i++) {
+                if (net_transport_connection_count(u) == 2) {
+                    two_conns = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(two_conns, "r7 inbound conns not accepted");
+            BeaconOpts peer; peer.name = "aaa_r7peer";
+            peer.pid = 4307; peer.port = 17861;
+            struct sockaddr_in from_peer{};
+            from_peer.sin_family = AF_INET;
+            from_peer.sin_port = htons(5504);
+            inet_pton(AF_INET, local_ip.c_str(), &from_peer.sin_addr);
+            auto hello = build_beacon(peer);
+            BeaconOpts bye = peer; bye.type = 2;
+            auto bye_pkt = build_beacon(bye);
+            /* HELLO+GOODBYE 同窗口，不等对账周期 */
+            discovery_handle_packet(dm_u, hello.data(), hello.size(),
+                                    &from_peer);
+            discovery_handle_packet(dm_u, bye_pkt.data(),
+                                    bye_pkt.size(), &from_peer);
+            bool early_closed = false;
+            for (int i = 0; i < 500; i++) {
+                struct pollfd pfd = { early_fd, POLLIN, 0 };
+                if (poll(&pfd, 1, 10) > 0 &&
+                    (pfd.revents & (POLLHUP | POLLERR))) {
+                    early_closed = true;
+                    break;
+                }
+                char c;
+                ssize_t n = recv(early_fd, &c, 1, MSG_DONTWAIT);
+                if (n == 0) { early_closed = true; break; }
+                usleep(10000);
+            }
+            CHECK(early_closed,
+                  "r7 early inbound retained after departed");
+            CHECK(wait_stats(
+                      u, &NetTransportStats::connects_departed_closed,
+                      1, 1000),
+                  "r7 early inbound close not counted");
+            bool one_left = false;
+            for (int i = 0; i < 200; i++) {
+                if (net_transport_connection_count(u) == 1) {
+                    one_left = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(one_left, "r7 unknown inbound wrongly reclaimed");
+            close(early_fd);
+            close(unknown_fd);
+            net_transport_stop(u);
+            net_transport_destroy(u);
+            discovery_destroy(dm_u);
+            message_bus_destroy(bus_u);
+        } else {
+            std::printf("[test] no non-loopback IPv4, "
+                        "r7 inbound timing segment skipped\n");
+        }
+    }
+
+    /* ── R7: PSK 双向挑战-应答 ───────────────────────────── */
+    {
+        /* 标准向量背书（FIPS 180-4 / RFC 4231），非自产自验 */
+        uint8_t digest[32];
+        kun_net_auth::sha256((const uint8_t*)"abc", 3, digest);
+        const uint8_t sha_abc[32] = {
+            0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,
+            0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+            0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,
+            0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
+        CHECK(std::memcmp(digest, sha_abc, 32) == 0,
+              "sha256 abc vector mismatch");
+        uint8_t hkey[20];
+        std::memset(hkey, 0x0b, sizeof(hkey));
+        kun_net_auth::hmac_sha256(hkey, 20,
+                                  (const uint8_t*)"Hi There", 8,
+                                  digest);
+        const uint8_t hmac_tc1[32] = {
+            0xb0,0x34,0x4c,0x61,0xd8,0xdb,0x38,0x53,
+            0x5c,0xa8,0xaf,0xce,0xaf,0x0b,0xf1,0x2b,
+            0x88,0x1d,0xc2,0x00,0xc9,0x83,0x3d,0xa7,
+            0x26,0xe9,0x37,0x6c,0x2e,0x32,0xcf,0xf7};
+        CHECK(std::memcmp(digest, hmac_tc1, 32) == 0,
+              "hmac-sha256 RFC4231 case1 mismatch");
+
+        const char* kPsk = "r7-test-psk-0123456789abcdef";
+        std::atomic<int> auth_received{0};
+        MessageBus* bus_v = message_bus_create("net_test_v");
+        MessageBus* bus_w = message_bus_create("net_test_w");
+        /* env 非法值 fail-closed：create 失败不退回明文 */
+        setenv("FLOW_NET_AUTH_PSK", "short", 1);
+        CHECK(net_transport_create("127.0.0.1", 17870, bus_v,
+                                   nullptr) == nullptr,
+              "invalid env psk silently downgraded");
+        /* env 合法值在 create 时启用（v 走 env，w 走 API） */
+        setenv("FLOW_NET_AUTH_PSK", kPsk, 1);
+        NetworkTransport* v =
+            net_transport_create("127.0.0.1", 17870, bus_v, nullptr);
+        unsetenv("FLOW_NET_AUTH_PSK");
+        NetworkTransport* w =
+            net_transport_create("127.0.0.1", 17871, bus_w, nullptr);
+        CHECK(v != nullptr && w != nullptr, "create v/w");
+        /* 弱/空 PSK 拒绝且不清除；运行期换钥拒绝（下方） */
+        CHECK(net_transport_set_auth_psk(w, "short") != 0,
+              "short psk accepted");
+        CHECK(net_transport_set_auth_psk(w, nullptr) != 0,
+              "null psk accepted");
+        CHECK(net_transport_set_auth_psk(w, kPsk) == 0,
+              "set psk w failed");
+        CHECK(net_transport_bridge_topic(v, "net/auth") == 0,
+              "bridge auth topic");
+        CHECK(net_transport_allow_inbound_topic(w, "net/auth") == 0,
+              "allow auth topic");
+        message_bus_subscribe(bus_w, "net/auth", count_cb,
+                              &auth_received);
+        CHECK(net_transport_start(v) == 0 &&
+              net_transport_start(w) == 0, "start v/w");
+        CHECK(net_transport_set_auth_psk(v, kPsk) != 0,
+              "runtime psk change accepted");
+        /* 同钥：握手后正常投递 */
+        CHECK(net_transport_connect(v, "127.0.0.1", 17871) == 0,
+              "same-psk connect failed");
+        CHECK(message_bus_publish(bus_v, "net/auth", "net_test",
+                                  "secret", 6) == 0,
+              "auth publish failed");
+        CHECK(wait_until(auth_received, 1, 3000),
+              "same-psk frame not delivered");
+
+        /* raw 未认证注入：收到挑战后直接发帧冒充应答，
+         * 被拒关连接、零投递、计数。 */
+        int raw = raw_connect(17871);
+        CHECK(raw >= 0, "auth raw connect failed");
+        char challenge[36];
+        ssize_t cn = recv(raw, challenge, sizeof(challenge), 0);
+        CHECK(cn == 36 && std::memcmp(challenge, "KNA1", 4) == 0,
+              "auth challenge not received");
+        CHECK(send_all(raw, build_frame("net/auth", "evil",
+                                        [](Message&) {})),
+              "auth raw frame send failed");
+        CHECK(conn_closed_by_server(raw),
+              "unauthenticated raw conn not closed");
+        close(raw);
+        usleep(200000);
+        CHECK(auth_received.load() == 1,
+              "unauthenticated frame delivered");
+        CHECK(wait_stats(w, &NetTransportStats::auth_rejected,
+                         1, 2000),
+              "auth reject not counted");
+
+        /* 错钥客户端：connect 据实失败 */
+        MessageBus* bus_x = message_bus_create("net_test_x");
+        NetworkTransport* x =
+            net_transport_create("127.0.0.1", 17872, bus_x, nullptr);
+        CHECK(x != nullptr, "create x");
+        CHECK(net_transport_set_auth_psk(
+                  x, "wrong-psk-0123456789abcdef00") == 0,
+              "set wrong psk failed");
+        CHECK(net_transport_start(x) == 0, "start x");
+        CHECK(net_transport_connect(x, "127.0.0.1", 17871) != 0,
+              "wrong-psk connect false success");
+        usleep(200000);
+        CHECK(auth_received.load() == 1,
+              "wrong-psk frame delivered");
+
+        /* 单侧配置：auth 客户端连明文服务器不降级 */
+        MessageBus* bus_y = message_bus_create("net_test_y");
+        NetworkTransport* y =
+            net_transport_create("127.0.0.1", 17873, bus_y, nullptr);
+        CHECK(y != nullptr && net_transport_start(y) == 0,
+              "start y");
+        CHECK(net_transport_connect(x, "127.0.0.1", 17873) != 0,
+              "auth client downgraded to plaintext server");
+
+        net_transport_stop(x);
+        net_transport_destroy(x);
+        net_transport_stop(y);
+        net_transport_destroy(y);
+        net_transport_stop(v);
+        net_transport_stop(w);
+        net_transport_destroy(v);
+        net_transport_destroy(w);
+        message_bus_destroy(bus_v);
+        message_bus_destroy(bus_w);
+        message_bus_destroy(bus_x);
+        message_bus_destroy(bus_y);
     }
 
     std::printf("network transport boundary tests: PASS\n");
