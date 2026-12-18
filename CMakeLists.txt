@@ -188,7 +188,9 @@ if(NOT CJSON_FOUND)
     FetchContent_Declare(
         cjson
         GIT_REPOSITORY https://github.com/DaveGamble/cJSON.git
-        GIT_TAG        v1.7.17
+        # 锁 SHA 不锁 tag 名：v1.7.17 轻量 tag 指向此 commit（ls-remote 核实
+        # 2026-12-18），tag 被上游挪动时干净构建不许静默换版。
+        GIT_TAG        87d8f0961a01bf09bef98ff89bae9fdec42181ee
         GIT_SHALLOW    TRUE
     )
     set(ENABLE_CJSON_TEST   OFF CACHE BOOL "" FORCE)
@@ -228,8 +230,9 @@ endif()
 #      插件侧对应 ${FLOWENGINE_BUILD}/_deps/flowcoro-src，同一位置）
 #   4. third_party/flowcoro (vendored)
 #   5. FetchContent 从 GitHub 拉取锁定 rev（需要网络，见 KUN_FLOWCORO_PINNED_REV）
-# 选定后把真实路径写进 ${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt，插件
-# configure 时读它校验自己选的 include 来源一致，不一致 FATAL（见插件 CMake）。
+# 选定后把 source+rev+dirty 写进 ${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt，
+# 插件 configure 时读它对账：记录缺失/来源不一致/同路径内容已变都 FATAL
+# （契约见 cmake/KunDepContract.cmake）。
 # =============================================================================
 # 关闭 flowcoro 自身的测试/示例/文档，只编译核心库
 set(FLOWCORO_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
@@ -242,9 +245,9 @@ if(WIN32)
     set(FLOWENGINE_COMPAT_WIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include/compat_win" CACHE PATH "" FORCE)
 endif()
 
-# 锁版本：2026-12-18 基线实际拉取的 main rev（ls-remote 核实与远端 main 一致）。
-# 不锁 GIT_TAG main —— 上游一推新提交，干净构建就静默换版，红绿不可复现。
-set(KUN_FLOWCORO_PINNED_REV "aaac885e673e01b6f21037a47930ef744668d26b")
+# 依赖契约（记录落盘/pin 校验/strict/opt-out）与锁定 rev 单源定义在
+# cmake/KunDepContract.cmake，主/插件/Lanelet2 共用，不许各写一份。
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/KunDepContract.cmake)
 
 set(KUN_FLOWCORO_SOURCE_DIR "" CACHE PATH
     "Explicit flowcoro source tree (must contain include/flowcoro/rt_executor.h and CMakeLists.txt); empty = auto-detect")
@@ -309,26 +312,18 @@ if(NOT EXISTS "${flowcoro_SOURCE_DIR}/include/flowcoro/rt_executor.h"
         "with -DKUN_FLOWCORO_SOURCE_DIR= (empty) or delete CMakeCache.txt.")
 endif()
 
-# 来源汇总 + 落盘给插件校验：同级检出顶替锁定 rev 时，路径与实际 git rev
-# 必须在 configure 日志里可见，偏斜不许静默。
+# 来源汇总 + 落盘给插件校验：记录绑内容（source+rev+dirty），同级检出
+# 顶替锁定 rev、或两次 configure 之间同路径被 pull/改脏，都必须可见可拦，
+# 偏斜不许静默。pin 不符 WARNING 明示未用锁定版，KUN_STRICT_DEPS=ON 时
+# FATAL（见 cmake/KunDepContract.cmake）。
 get_filename_component(_FLOWCORO_REAL "${flowcoro_SOURCE_DIR}" REALPATH)
-set(_FLOWCORO_REV "unknown (not a git checkout)")
-find_program(_KUN_GIT git)
-if(_KUN_GIT AND EXISTS "${_FLOWCORO_REAL}/.git")
-    execute_process(
-        COMMAND ${_KUN_GIT} -C "${_FLOWCORO_REAL}" rev-parse HEAD
-        OUTPUT_VARIABLE _FLOWCORO_REV OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET)
-    execute_process(
-        COMMAND ${_KUN_GIT} -C "${_FLOWCORO_REAL}" status --porcelain
-        OUTPUT_VARIABLE _FLOWCORO_DIRTY OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET)
-    if(_FLOWCORO_DIRTY)
-        string(APPEND _FLOWCORO_REV " (dirty working tree)")
-    endif()
-endif()
-message(STATUS "flowcoro source: ${_FLOWCORO_REAL} [${_FLOWCORO_ORIGIN}] rev=${_FLOWCORO_REV} pinned=${KUN_FLOWCORO_PINNED_REV}")
-file(WRITE "${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt" "${_FLOWCORO_REAL}\n")
+kun_dep_git_state("${_FLOWCORO_REAL}" _FLOWCORO_REV _FLOWCORO_DIRTY)
+message(STATUS "flowcoro source: ${_FLOWCORO_REAL} [${_FLOWCORO_ORIGIN}] rev=${_FLOWCORO_REV} dirty=${_FLOWCORO_DIRTY} pinned=${KUN_FLOWCORO_PINNED_REV}")
+kun_dep_check_pin("flowcoro" "${_FLOWCORO_REAL}" "${_FLOWCORO_REV}"
+    "${_FLOWCORO_DIRTY}" "${KUN_FLOWCORO_PINNED_REV}" "${CMAKE_BINARY_DIR}/_deps")
+kun_dep_write_record("${CMAKE_BINARY_DIR}/kun_flowcoro_source.txt"
+    "${_FLOWCORO_REAL}" "${_FLOWCORO_REV}" "${_FLOWCORO_DIRTY}"
+    "${KUN_FLOWCORO_PINNED_REV}" "${_FLOWCORO_ORIGIN}")
 set(KUN_FLOWCORO_RESOLVED_SOURCE_DIR "${_FLOWCORO_REAL}" CACHE INTERNAL
     "flowcoro source tree actually used by the main build" FORCE)
 

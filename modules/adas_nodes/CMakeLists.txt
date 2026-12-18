@@ -37,9 +37,11 @@ endif()
 message(STATUS "FlowEngine root:  ${FLOW_ROOT}")
 message(STATUS "FlowEngine build: ${FLOWENGINE_BUILD}")
 
-# D2-03 Prefer A: Lanelet2 standalone (core/io/projection)
-include(${FLOW_ROOT}/cmake/Lanelet2Standalone.cmake)
-kun_add_lanelet2()
+# 依赖契约（记录对账/pin 校验/strict/opt-out）：与主工程共用单源定义。
+# KUN_BUILD_ROLE=plugins 让 Lanelet2Standalone 知道自己在插件侧，需要与
+# 主构建记录对账（主侧只落盘）。
+set(KUN_BUILD_ROLE "plugins")
+include(${FLOW_ROOT}/cmake/KunDepContract.cmake)
 
 # Phase 6: Jolt Physics standalone 3D rigid-body backend
 include(${FLOW_ROOT}/cmake/JoltPhysics.cmake)
@@ -66,8 +68,9 @@ endif()
 #   1. ../flowcoro/include  2. ../flowcoro-main/include
 #   3. ${FLOWENGINE_BUILD}/_deps/flowcoro-src/include（主构建 FetchContent 缓存）
 #   4. third_party/flowcoro/include
-# 选定后与主构建落盘的 ${FLOWENGINE_BUILD}/kun_flowcoro_source.txt 校验：
-# 来源不一致 = 主/插件编了不同 flowcoro，ABI 偏斜风险，FATAL 不许静默。
+# 选定后与主构建落盘的 ${FLOWENGINE_BUILD}/kun_flowcoro_source.txt 对账
+# （source+rev+dirty）：记录缺失/来源不一致/内容已变 = ABI 偏斜风险，
+# FATAL 不许静默；显式 opt-out 见 KUN_ALLOW_UNVERIFIED_FLOWCORO。
 # 找不到也必须 configure 期报错，绝不静默空 include 推迟到编译期。
 set(KUN_FLOWCORO_SOURCE_DIR "" CACHE PATH
     "Explicit flowcoro source tree (same variable as the main project); empty = auto-detect")
@@ -75,6 +78,31 @@ set(FLOWCORO_INCLUDE_DIR "" CACHE PATH
     "Explicit flowcoro include dir (must contain flowcoro/rt_executor.h); empty = auto-detect")
 set(_FLOWCORO_SELECTED_SRC "")
 set(_FLOWCORO_ORIGIN "")
+# 双显式变量同时给且指向不同树 = 配置自相矛盾，直接报冲突并指明清哪个；
+# 指向同一棵树则明示冗余。旧行为是 KUN_FLOWCORO_SOURCE_DIR 静默优先，
+# FLOWCORO_INCLUDE_DIR 被吞，用户以为自己指的那棵生效了。
+if(KUN_FLOWCORO_SOURCE_DIR AND FLOWCORO_INCLUDE_DIR)
+    get_filename_component(_kun_fc_a "${KUN_FLOWCORO_SOURCE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    get_filename_component(_kun_fc_b_inc "${FLOWCORO_INCLUDE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    get_filename_component(_kun_fc_b "${_kun_fc_b_inc}" DIRECTORY)
+    get_filename_component(_kun_fc_a_real "${_kun_fc_a}" REALPATH)
+    get_filename_component(_kun_fc_b_real "${_kun_fc_b}" REALPATH)
+    if(NOT _kun_fc_a_real STREQUAL _kun_fc_b_real)
+        message(FATAL_ERROR
+            "Conflicting explicit flowcoro overrides: "
+            "KUN_FLOWCORO_SOURCE_DIR='${_kun_fc_a_real}' vs "
+            "FLOWCORO_INCLUDE_DIR='${_kun_fc_b_inc}' (source "
+            "'${_kun_fc_b_real}'). They must name the same flowcoro tree; "
+            "clear one with -DKUN_FLOWCORO_SOURCE_DIR= or "
+            "-DFLOWCORO_INCLUDE_DIR= (empty), or delete CMakeCache.txt in "
+            "the plugin build dir if a stale cache entry is the culprit.")
+    endif()
+    message(STATUS
+        "flowcoro explicit overrides agree (KUN_FLOWCORO_SOURCE_DIR and "
+        "FLOWCORO_INCLUDE_DIR both name ${_kun_fc_a_real}); one is redundant.")
+endif()
 if(KUN_FLOWCORO_SOURCE_DIR)
     get_filename_component(KUN_FLOWCORO_SOURCE_DIR "${KUN_FLOWCORO_SOURCE_DIR}"
         ABSOLUTE BASE_DIR "${FLOW_ROOT}")
@@ -134,34 +162,24 @@ endif()
 get_filename_component(_FLOWCORO_SELECTED_REAL "${_FLOWCORO_SELECTED_SRC}" REALPATH)
 set(FLOWCORO_INCLUDE_DIR "${_FLOWCORO_SELECTED_REAL}/include")
 
-# 主/插件来源一致性校验（偏斜 = 硬错误）：主构建 configure 时把实际用的
-# flowcoro 真实路径写进 kun_flowcoro_source.txt。老主构建没有这个文件时
-# 只能 WARNING 无法校验 —— 重新 configure 主构建即可生成。
-set(_KUN_MAIN_FLOWCORO_RECORD "${FLOWENGINE_BUILD}/kun_flowcoro_source.txt")
-if(EXISTS "${_KUN_MAIN_FLOWCORO_RECORD}")
-    file(STRINGS "${_KUN_MAIN_FLOWCORO_RECORD}" _KUN_MAIN_FLOWCORO_SRC LIMIT_COUNT 1)
-    get_filename_component(_KUN_MAIN_FLOWCORO_REAL "${_KUN_MAIN_FLOWCORO_SRC}" REALPATH)
-    if(NOT _FLOWCORO_SELECTED_REAL STREQUAL _KUN_MAIN_FLOWCORO_REAL)
-        message(FATAL_ERROR
-            "flowcoro source skew: plugins selected '${_FLOWCORO_SELECTED_REAL}' "
-            "[${_FLOWCORO_ORIGIN}] but the main build in '${FLOWENGINE_BUILD}' "
-            "used '${_KUN_MAIN_FLOWCORO_REAL}' (recorded in "
-            "kun_flowcoro_source.txt). Building plugins against a different "
-            "flowcoro than libflowengine_core risks silent ABI skew. Fix: pass "
-            "-DKUN_FLOWCORO_SOURCE_DIR=${_KUN_MAIN_FLOWCORO_REAL} to the plugin "
-            "configure, or reconfigure the main build with the flowcoro you "
-            "want both sides to use.")
-    endif()
-    message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} [${_FLOWCORO_ORIGIN}, matches main build]")
-else()
-    message(WARNING
-        "Cannot verify flowcoro source consistency: "
-        "${_KUN_MAIN_FLOWCORO_RECORD} not found (main build configured before "
-        "this check existed, or FLOWENGINE_BUILD points at the wrong dir). "
-        "Plugins selected '${_FLOWCORO_SELECTED_REAL}' [${_FLOWCORO_ORIGIN}]. "
-        "Re-run the main project configure to record its flowcoro source.")
-    message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} [${_FLOWCORO_ORIGIN}, unverified vs main build]")
-endif()
+# 主/插件来源一致性校验（偏斜 = 硬错误）：主构建把 source+rev+dirty 落盘
+# 到 kun_flowcoro_source.txt，插件在此对账 —— 记录缺失（老主构建/FLOWENGINE_BUILD
+# 指错）FATAL 不许 WARNING 放行，同路径被 pull/改脏 rev/dirty 对不上也 FATAL。
+# 唯一放行口是显式 -DKUN_ALLOW_UNVERIFIED_FLOWCORO=ON（本地联调，WARNING
+# 明示未校验）。pin 不符 WARNING 明示未用锁定版，strict 时 FATAL。
+kun_dep_git_state("${_FLOWCORO_SELECTED_REAL}" _FLOWCORO_REV _FLOWCORO_DIRTY)
+kun_dep_verify_against_record("flowcoro"
+    "${FLOWENGINE_BUILD}/kun_flowcoro_source.txt"
+    "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}" "${_FLOWCORO_DIRTY}")
+kun_dep_check_pin("flowcoro" "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}"
+    "${_FLOWCORO_DIRTY}" "${KUN_FLOWCORO_PINNED_REV}" "${FLOWENGINE_BUILD}/_deps")
+message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} [${_FLOWCORO_ORIGIN}] rev=${_FLOWCORO_REV} dirty=${_FLOWCORO_DIRTY} pinned=${KUN_FLOWCORO_PINNED_REV}")
+
+# D2-03 Prefer A: Lanelet2 standalone (core/io/projection)。放在 flowcoro
+# 对账之后：记录类错误先报 flowcoro（根因更常见），Lanelet2 再与主构建
+# kun_lanelet2_source.txt 对账 enabled/source/rev。
+include(${FLOW_ROOT}/cmake/Lanelet2Standalone.cmake)
+kun_add_lanelet2()
 
 include_directories(
     ${FLOW_ROOT}/include
