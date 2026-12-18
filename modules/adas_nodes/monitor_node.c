@@ -1540,7 +1540,7 @@ static void export_dashboard_json(void) {
      * 这里把 degrade 等级/原因码（稳定字符串）+ 逐节点心跳健康导出到
      * metrics.degrade，让 Black-box 门禁能按名字断言。 */
     {
-        const int64_t now_ms = (int64_t)(clock_now_us() / 1000ULL);
+        const int64_t now_ms = (int64_t)(clock_now_monotonic_wall_us() / 1000ULL); /* 与 supervisor 心跳同一时基 */
         const DegradeState* ds = degrade_global_state();
         const int lvl = (int)ds->degrade_level;
         cJSON* dg = cJSON_AddObjectToObject(metrics, "degrade");
@@ -2611,7 +2611,7 @@ static int monitor_execute(TaskBase* task) {
                 if (state_index >= 0)
                     g.pem_health_state[state_index].status = health[i].status;
             }
-            degrade_supervisor_tick(now_us / 1000);
+            degrade_supervisor_tick((int64_t)(clock_now_monotonic_wall_us() / 1000));
             DegradeState* degrade = degrade_global_state();
             if (degrade->degrade_level != g.pem_last_degrade_level ||
                 degrade->degrade_reason != g.pem_last_degrade_reason) {
@@ -2828,7 +2828,7 @@ static int monitor_execute(TaskBase* task) {
         export_dashboard_json();
 
         /* §11.2: degrade supervisor tick — 检查各节点心跳超时，自动递进降级 */
-        degrade_supervisor_tick(clock_now_us() / 1000);
+        degrade_supervisor_tick((int64_t)(clock_now_monotonic_wall_us() / 1000));
 
         /* Publish stats via IPC bridge for flowmond */
         if (g.stats_ch) {

@@ -537,7 +537,7 @@ protected:
              * safety_control 掉线时没有任何机制发现，而它正是最后一层保护。
              * 名字用 "safety_control_node" 与 reason_for_node 的映射对齐。 */
             degrade_supervisor_record_heartbeat("safety_control_node",
-                                                (int64_t)(clock_now_us() / 1000));
+                                                (int64_t)(clock_now_monotonic_wall_us() / 1000));
             std::string topic;
             Message msg;
             if (cmd_bridge.try_take_any(&topic, &msg)) {
@@ -632,7 +632,7 @@ protected:
                 /* 行驶中数据超时 > 2s → L3，并由安全闸门主动下发制动，
                  * 不能只等待一个可能永远不会再来的 raw_cmd。 */
                 degrade_set_level_at(DEGRADE_L3, DEGRADE_REASON_HEARTBEAT,
-                                     (int64_t)(now_us / 1000));
+                                     (int64_t)(clock_now_monotonic_wall_us() / 1000));
                 health_record_error("safety_control", "raw command timeout");
                 ControlCmd emergency_stop;
                 emergency_stop.brake = 1.0;

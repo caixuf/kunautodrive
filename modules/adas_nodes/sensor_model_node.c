@@ -492,7 +492,7 @@ static int sensor_model_execute(TaskBase* task) {
         /* L3-P2 看门狗：感知链源头。掉线时报 sensor_timeout 而不是
          * control_timeout（后者会把人指向错误的层）。 */
         degrade_supervisor_record_heartbeat("sensor_model_node",
-                                            (int64_t)(clock_now_us() / 1000));
+                                            (int64_t)(clock_now_monotonic_wall_us() / 1000));
         usleep((unsigned long)period_us);
         if (task->should_stop) break;
 

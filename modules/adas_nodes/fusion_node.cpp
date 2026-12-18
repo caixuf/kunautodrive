@@ -173,7 +173,7 @@ protected:
             if (should_stop()) break;
 
             /* §11.2: heartbeat 上报 — monitor_node 的 degrade_supervisor_tick 据此检测超时 */
-            degrade_supervisor_record_heartbeat("fusion_node", clock_now_us() / 1000);
+            degrade_supervisor_record_heartbeat("fusion_node", (int64_t)(clock_now_monotonic_wall_us() / 1000));
 
             const Message* lidar_msg = message_buffer_latest(lidar_buf_);
 
@@ -592,11 +592,10 @@ protected:
                 }
             } else {
                 g.disagree_s = 0.0;
-                const DegradeState* ds = degrade_global_state();
-                if (ds && ds->degrade_level > DEGRADE_L0 &&
-                    ds->degrade_reason == DEGRADE_REASON_LOCALIZATION) {
-                    degrade_clear();
-                }
+                /* 恢复分权：fusion 只清自己触发的 localization 记账，
+                 * 不许一刀切清掉 collision/心跳类降级（旧 degrade_clear）。 */
+                degrade_recover_reason(DEGRADE_REASON_LOCALIZATION,
+                    (int64_t)(clock_now_monotonic_wall_us() / 1000));
             }
 
             /* ── 发布融合结果 (cJSON + 世界坐标) ── */

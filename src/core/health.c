@@ -198,16 +198,23 @@ int health_get_all(HealthSnapshot* out, int max_count) {
 
 int health_get(const char* name, HealthSnapshot* out) {
     if (!name || !out) return -1;
-    HealthSnapshot snap[1];
-    if (health_get_all(snap, 1) <= 0) return -1;
-    if (strcmp(snap[0].name, name) != 0) return -1;
-    *out = snap[0];
-    return 0;
+    /* 旧实现只取第 1 条快照比名字，非首位节点永远查不到（审计 H1）。 */
+    HealthSnapshot snaps[HEALTH_MAX_NODES];
+    int n = health_get_all(snaps, HEALTH_MAX_NODES);
+    for (int i = 0; i < n; i++) {
+        if (strcmp(snaps[i].name, name) == 0) {
+            *out = snaps[i];
+            return 0;
+        }
+    }
+    return -1;
 }
 
 bool health_is_all_ok(void) {
     HealthSnapshot snaps[HEALTH_MAX_NODES];
     int n = health_get_all(snaps, HEALTH_MAX_NODES);
+    /* 空表不是"全部健康"，是"没人上报"——旧实现返回 true 是假绿（H2）。 */
+    if (n <= 0) return false;
     for (int i = 0; i < n; i++) {
         if (snaps[i].status != HEALTH_OK) return false;
     }

@@ -574,7 +574,7 @@ protected:
             g.cycle++;
 
             /* §11.2: heartbeat 上报 — monitor_node 的 degrade_supervisor_tick 据此检测超时 */
-            degrade_supervisor_record_heartbeat("control_node", clock_now_us() / 1000);
+            degrade_supervisor_record_heartbeat("control_node", (int64_t)(clock_now_monotonic_wall_us() / 1000));
 
             /* 热重载：每帧从 param_registry 重新读取参数，支持 flowctl param set 运行时修改 */
             g.kp = param_get_float("control.pid_kp");
@@ -873,8 +873,16 @@ protected:
                     g.integral = 0;
                     if (stalled) {
                         g.mrm_stall_us += CONTROL_DT_S * 1e6;
-                        if (g.mrm_stall_us > 3000000.0) {
-                            degrade_clear();
+                        if (g.mrm_stall_us > DEGRADE_STALL_RECOVERY_MS * 1000.0) {
+                            /* 停稳门禁：localization/manual 不清、死节点挡恢复，
+                             * 被拒时保持降级（下周期重试），不无条件 clear。 */
+                            if (!degrade_recover_stalled(
+                                    (int64_t)(clock_now_monotonic_wall_us() / 1000))) {
+                                g.mrm_stall_us = 0;
+                                LOG_WARN("control",
+                                         "MRM stall recovery REFUSED by degrade gate (reason=%d) - staying degraded",
+                                         ds->degrade_reason);
+                            }
                             g.mrm_stall_us = 0;
                             g.integral = 0;
                             LOG_WARN("control",
@@ -891,8 +899,16 @@ protected:
                      * 碰撞后 safety_control 设 L2，车已停但降级永不解锁。 */
                     if (stalled) {
                         g.mrm_stall_us += CONTROL_DT_S * 1e6;
-                        if (g.mrm_stall_us > 3000000.0) {
-                            degrade_clear();
+                        if (g.mrm_stall_us > DEGRADE_STALL_RECOVERY_MS * 1000.0) {
+                            /* 停稳门禁：localization/manual 不清、死节点挡恢复，
+                             * 被拒时保持降级（下周期重试），不无条件 clear。 */
+                            if (!degrade_recover_stalled(
+                                    (int64_t)(clock_now_monotonic_wall_us() / 1000))) {
+                                g.mrm_stall_us = 0;
+                                LOG_WARN("control",
+                                         "MRM stall recovery REFUSED by degrade gate (reason=%d) - staying degraded",
+                                         ds->degrade_reason);
+                            }
                             g.mrm_stall_us = 0;
                             g.integral = 0;
                             LOG_WARN("control",
