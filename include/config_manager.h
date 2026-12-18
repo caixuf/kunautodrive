@@ -123,6 +123,24 @@ const char* config_params_known_key_at(int index);  /* 越界返回 NULL */
 bool config_params_key_is_known(const char* key);
 
 /**
+ * params 顶层键绑节点表只读视图（⑤ R6）：存量 pipeline 实测的
+ * 节点→顶层 params 键集。config_load 对表内节点的顶层已知键做
+ * 归属校验——单归属键写错节点（control 的 pid_kp 进
+ * behavior_planner）或嵌套通用键（kind/topic）写到顶层，失败
+ * 点名归属节点，不静默落默认值；多归属通用键（frequency_hz
+ * 等）写到表外节点 WARN 放行（存量没写不等于不消费）。
+ * 未知新键仍 WARN 放行（节点新消费键不误杀，
+ * 补进存量时同步补表）；表外节点只走全局拼写门。表与存量
+ * 节点-键对双向对账由 test_new_modules 漂移门禁钉住。
+ * node_key_count 对表外节点返回 -1（与表内空集 0 区分）。
+ */
+int config_params_node_count(void);
+const char* config_params_node_at(int index);  /* 越界返回 NULL */
+int config_params_node_key_count(const char* node);
+const char* config_params_node_key_at(const char* node, int index);
+bool config_params_key_belongs_to_node(const char* node, const char* key);
+
+/**
  * 释放配置
  * @param config 配置结构体指针
  */

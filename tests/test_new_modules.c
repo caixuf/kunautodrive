@@ -19,6 +19,8 @@
 #include "param_registry.h"
 #include "param_bridge.h"
 #include "config_manager.h"
+#include "msg_schema.h"
+#include "auto_tuner.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1452,7 +1454,17 @@ static void test_param_r3_hot_refcount(void) {
     ASSERT(param_register_float_hot("r3.clamped", 99.0, 0.0, 10.0, "c") != 0,
            "clamped hot register returns error");
     ASSERT(param_is_hot_reload("r3.clamped"), "clamped entry is consumed => hot");
-    ASSERT_EQ(param_disable_hot_reload("r3.clamped"), 0, "release clamped claim");
+    /* R6：owned 声明匿名 disable 动不了，须出示 token 释放 */
+    ASSERT(param_disable_hot_reload("r3.clamped") != 0,
+           "anonymous disable must not release owned claim");
+    ASSERT(param_is_hot_reload("r3.clamped"), "owned claim survives anon disable");
+    uint64_t tok = 0;
+    ASSERT_EQ(param_register_float_hot_owned("r3.clamped", 10.0, 0.0, 10.0,
+                                             "c", "r3", &tok), 0,
+              "re-register owned returns token");
+    ASSERT(tok != 0, "token issued");
+    ASSERT_EQ(param_disable_hot_reload_owned("r3.clamped", tok), 0,
+              "release clamped claim with token");
     PASS();
 }
 
@@ -1642,9 +1654,20 @@ static void test_param_r4_register_hot_idempotent(void) {
               "register hot 2 (re-init)");
     ASSERT_EQ(param_register_float_hot("r4.hot", 1.0, 0.0, 10.0, "c"), 0,
               "register hot 3 (re-init)");
-    ASSERT_EQ(param_disable_hot_reload("r4.hot"), 0, "single disable");
+    /* R6：匿名 disable 动不了 owned 声明；同 owner 取回 token 释放 */
+    ASSERT(param_disable_hot_reload("r4.hot") != 0,
+           "anonymous disable must not release owned claim");
+    ASSERT(param_is_hot_reload("r4.hot"), "owned claim survives anon disable");
+    uint64_t tok = 0, tok2 = 0;
+    ASSERT_EQ(param_register_float_hot_owned("r4.hot", 1.0, 0.0, 10.0, "c",
+                                             "r4", &tok), 0, "owned token");
+    ASSERT_EQ(param_register_float_hot_owned("r4.hot", 1.0, 0.0, 10.0, "c",
+                                             "r4", &tok2), 0, "owned token again");
+    ASSERT(tok != 0 && tok == tok2, "same owner idempotent same token");
+    ASSERT_EQ(param_disable_hot_reload_owned("r4.hot", tok), 0,
+              "single owned release");
     ASSERT(!param_is_hot_reload("r4.hot"),
-           "one disable after repeated register_hot must go cold (no leak)");
+           "one release after repeated register_hot must go cold (no leak)");
     ASSERT(param_disable_hot_reload("r4.hot") != 0,
            "disable with no claim must error");
     /* 释放后可重新声明 */
@@ -1656,7 +1679,10 @@ static void test_param_r4_register_hot_idempotent(void) {
     ASSERT_EQ(param_disable_hot_reload("r4.hot"), 0, "disable enable claim");
     ASSERT(param_is_hot_reload("r4.hot"),
            "register claim must keep hot after enable released");
-    ASSERT_EQ(param_disable_hot_reload("r4.hot"), 0, "disable register claim");
+    ASSERT_EQ(param_register_float_hot_owned("r4.hot", 1.0, 0.0, 10.0, "c",
+                                             "r4", &tok), 0, "owned token 2");
+    ASSERT_EQ(param_disable_hot_reload_owned("r4.hot", tok), 0,
+              "release register claim with token");
     ASSERT(!param_is_hot_reload("r4.hot"), "cold after both claims released");
     PASS();
 }
@@ -1824,21 +1850,45 @@ static void test_param_r5_get_entry_snapshot(void) {
 /* 漂移门禁辅助：递归收集 params 全部键（顶层+嵌套） */
 static char g_r5_stock_keys[512][64];
 static int g_r5_stock_key_count = 0;
+static int g_r5_collect_overflow = 0;
+/* 节点-顶层键对（R6 绑键表双向对账） */
+static char g_r6_stock_pairs[512][128];
+static int g_r6_stock_pair_count = 0;
+static void r6_collect_pair(const char* node_name, const char* key) {
+    char pair[128];
+    if (snprintf(pair, sizeof(pair), "%s\x1f%s", node_name, key) >=
+        (int)sizeof(pair)) { g_r5_collect_overflow = 1; return; }
+    for (int i = 0; i < g_r6_stock_pair_count; i++)
+        if (strcmp(g_r6_stock_pairs[i], pair) == 0) return;
+    if (g_r6_stock_pair_count >= 512) { g_r5_collect_overflow = 1; return; }
+    snprintf(g_r6_stock_pairs[g_r6_stock_pair_count++], 128, "%s", pair);
+}
 static void r5_collect_keys(const cJSON* node) {
     if (cJSON_IsObject(node)) {
         const cJSON* child;
         cJSON_ArrayForEach(child, node) {
+            /* 注释子树整棵跳过，与 check_params_keys 同口径
+             * （R6：旧收集递归进注释值，_comment 写成对象时
+             * config_load 放行、门禁假红）。 */
             if (child->string &&
-                strcmp(child->string, "_comment") != 0 &&
-                strncmp(child->string, "_comment_", 9) != 0 &&
-                strcmp(child->string, "_governance") != 0) {
+                (strcmp(child->string, "_comment") == 0 ||
+                 strncmp(child->string, "_comment_", 9) == 0 ||
+                 strcmp(child->string, "_governance") == 0))
+                continue;
+            if (child->string) {
+                if (strlen(child->string) >= 64)
+                    g_r5_collect_overflow = 1;
                 int seen = 0;
                 for (int i = 0; i < g_r5_stock_key_count; i++)
                     if (strcmp(g_r5_stock_keys[i], child->string) == 0)
                         seen = 1;
-                if (!seen && g_r5_stock_key_count < 512)
-                    snprintf(g_r5_stock_keys[g_r5_stock_key_count++], 64,
-                             "%s", child->string);
+                if (!seen) {
+                    if (g_r5_stock_key_count >= 512)
+                        g_r5_collect_overflow = 1;
+                    else
+                        snprintf(g_r5_stock_keys[g_r5_stock_key_count++],
+                                 64, "%s", child->string);
+                }
             }
             r5_collect_keys(child);
         }
@@ -1865,8 +1915,14 @@ static void test_config_r5_known_keys_drift_gate(void) {
     ASSERT(config_params_known_key_at(n) == NULL, "at(n) NULL");
     ASSERT(!config_params_key_is_known("pid_kpp"), "typo not known");
     ASSERT(!config_params_key_is_known(NULL), "NULL not known");
-    /* 定位存量 config 目录（CTest 在 build/ 下跑，仓库根在上一级） */
+    /* 定位存量 config 目录：CMake 传源目录（R6，不绑 cwd 猜测；
+     * out-of-tree 构建/工作目录变化不再假红），相对路径兜底。 */
+#ifdef KUN_SOURCE_DIR
+    const char* dirs[] = {KUN_SOURCE_DIR "/config", "config",
+                          "../config", "../../config"};
+#else
     const char* dirs[] = {"config", "../config", "../../config"};
+#endif
     const char* dir = NULL;
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
         char probe[256];
@@ -1877,6 +1933,8 @@ static void test_config_r5_known_keys_drift_gate(void) {
     DIR* d = opendir(dir);
     ASSERT(d != NULL, "opendir stock config");
     g_r5_stock_key_count = 0;
+    g_r5_collect_overflow = 0;
+    g_r6_stock_pair_count = 0;
     int files = 0;
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL) {
@@ -1906,13 +1964,32 @@ static void test_config_r5_known_keys_drift_gate(void) {
         const cJSON* procs = cJSON_GetObjectItemCaseSensitive(root, "processes");
         const cJSON* proc;
         cJSON_ArrayForEach(proc, procs) {
+            const cJSON* jname =
+                cJSON_GetObjectItemCaseSensitive(proc, "name");
+            const char* node_name =
+                (jname && cJSON_IsString(jname)) ? jname->valuestring : "?";
             const cJSON* prm = cJSON_GetObjectItemCaseSensitive(proc, "params");
+            const cJSON* top = NULL;
+            cJSON* pj = NULL;
             if (cJSON_IsObject(prm)) {
-                r5_collect_keys(prm);
+                top = prm;
             } else if (cJSON_IsString(prm) && prm->valuestring) {
-                cJSON* pj = cJSON_Parse(prm->valuestring);
-                if (pj) { r5_collect_keys(pj); cJSON_Delete(pj); }
+                pj = cJSON_Parse(prm->valuestring);
+                top = pj;
             }
+            if (top) {
+                r5_collect_keys(top);
+                const cJSON* child;
+                cJSON_ArrayForEach(child, top) {
+                    if (!child->string) continue;
+                    if (strcmp(child->string, "_comment") == 0 ||
+                        strncmp(child->string, "_comment_", 9) == 0 ||
+                        strcmp(child->string, "_governance") == 0)
+                        continue;
+                    r6_collect_pair(node_name, child->string);
+                }
+            }
+            if (pj) cJSON_Delete(pj);
         }
         cJSON_Delete(root);
         files++;
@@ -1933,6 +2010,226 @@ static void test_config_r5_known_keys_drift_gate(void) {
         ASSERT(seen, "known key '%s' no longer in stock pipelines "
                      "(remove it from kKnownParamsKeys)", k);
     }
+    ASSERT(!g_r5_collect_overflow,
+           "drift gate collect overflow (raise caps, do not truncate)");
+    /* R6 节点绑键表双向对账：存量节点-顶层键对全在表内，
+     * 表内对全在存量出现（manual_drive 空集除外，其节点须在表）。 */
+    int nn = config_params_node_count();
+    ASSERT(nn >= 32, "node binding table populated (%d)", nn);
+    ASSERT(config_params_node_key_count("manual_drive") == 0,
+           "manual_drive empty key set in table");
+    ASSERT(config_params_node_key_count("no_such_node_r6") == -1,
+           "unknown node -> -1");
+    for (int i = 0; i < g_r6_stock_pair_count; i++) {
+        char node_name[64], key[64];
+        const char* sep = strchr(g_r6_stock_pairs[i], '\x1f');
+        ASSERT(sep != NULL, "pair format");
+        snprintf(node_name, sizeof(node_name), "%.*s",
+                 (int)(sep - g_r6_stock_pairs[i]), g_r6_stock_pairs[i]);
+        snprintf(key, sizeof(key), "%s", sep + 1);
+        ASSERT(config_params_key_belongs_to_node(node_name, key),
+               "stock pair %s/%s missing from node binding table "
+               "(add it to kNodeParamsKeys)", node_name, key);
+    }
+    for (int i = 0; i < nn; i++) {
+        const char* node_name = config_params_node_at(i);
+        ASSERT(node_name != NULL, "node at %d", i);
+        int kc = config_params_node_key_count(node_name);
+        for (int j = 0; j < kc; j++) {
+            const char* key = config_params_node_key_at(node_name, j);
+            char pair[128];
+            snprintf(pair, sizeof(pair), "%s\x1f%s", node_name, key);
+            int seen = 0;
+            for (int t = 0; t < g_r6_stock_pair_count; t++)
+                if (strcmp(g_r6_stock_pairs[t], pair) == 0) seen = 1;
+            ASSERT(seen, "binding pair %s/%s no longer in stock "
+                         "(remove it from kNodeParamsKeys)",
+                   node_name, key);
+        }
+    }
+    PASS();
+}
+
+
+/* ── ⑤ R6：节点绑键 / hot owner / flow_registry 重名 / auto_tuner ── */
+
+static void test_config_r6_node_key_binding(void) {
+    TEST("config R6: params top-level keys bound to node");
+    char path[108];
+    snprintf(path, sizeof(path), "/tmp/flow_cfg_r6_%ld.json", (long)getpid());
+    /* 键拼对写错节点：control 的 pid_kp 进 behavior_planner 须失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"behavior_planner\","
+        "\"library_path\":\"x\",\"params\":{\"pid_kp\":1.0}}]}");
+    ASSERT(config_load(path) == NULL,
+           "pid_kp under behavior_planner must fail (wrong node)");
+    /* 字符串形态同样绑键 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"behavior_planner\","
+        "\"library_path\":\"x\",\"params\":\"{\\\"pid_kp\\\":1.0}\"}]}");
+    ASSERT(config_load(path) == NULL,
+           "string-form pid_kp under behavior_planner must fail");
+    /* 嵌套通用键写到顶层须失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"control\",\"library_path\":\"x\","
+        "\"params\":{\"kind\":\"x\"}}]}");
+    ASSERT(config_load(path) == NULL,
+           "nested-only key kind at top level must fail");
+    /* 空集节点写单归属已知键须失败 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"manual_drive\","
+        "\"library_path\":\"x\",\"params\":{\"pid_kp\":1.0}}]}");
+    ASSERT(config_load(path) == NULL,
+           "single-owner key under manual_drive (empty set) must fail");
+    /* 多归属通用键写到表外节点 WARN 放行（monitor 真消费
+     * frequency_hz、存量没写，pem_smoke 生成配置实测形态） */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"monitor\",\"library_path\":\"x\","
+        "\"params\":{\"mode\":\"production\",\"frequency_hz\":2}}]}");
+    LauncherConfig* gcfg = config_load(path);
+    ASSERT(gcfg != NULL, "generic frequency_hz under monitor must load");
+    config_free(gcfg);
+    /* 本节点键合法 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"control\",\"library_path\":\"x\","
+        "\"params\":{\"pid_kp\":1.0,\"target_speed\":9.0}}]}");
+    LauncherConfig* cfg = config_load(path);
+    ASSERT(cfg != NULL, "control own keys must load");
+    config_free(cfg);
+    /* 未知新键（节点代码新消费、未进存量）WARN 放行不误杀 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"behavior_planner\","
+        "\"library_path\":\"x\",\"params\":{\"acc_standoff\":5.0}}]}");
+    cfg = config_load(path);
+    ASSERT(cfg != NULL, "unknown new key under known node must load (WARN)");
+    config_free(cfg);
+    /* 表外节点只走全局门 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"my_custom_node\","
+        "\"library_path\":\"x\",\"params\":{\"pid_kp\":1.0}}]}");
+    cfg = config_load(path);
+    ASSERT(cfg != NULL, "unknown node keeps global gate only");
+    config_free(cfg);
+    unlink(path);
+    PASS();
+}
+
+static void r6_cb(const char* name, ParamValue o, ParamValue n, void* ud) {
+    (void)name; (void)o; (void)n; (void)ud;
+}
+
+static void test_param_r6_hot_owner(void) {
+    TEST("param R6: hot owned claims need token to release");
+    ASSERT_EQ(param_register_float("r6.owned", 1.0, 0.0, 10.0, "c"), 0, "reg");
+    uint64_t tok_a = 0, tok_b = 0;
+    ASSERT_EQ(param_enable_hot_reload_owned("r6.owned", "owner_a", &tok_a),
+              0, "owned a");
+    ASSERT_EQ(param_enable_hot_reload_owned("r6.owned", "owner_b", &tok_b),
+              0, "owned b");
+    ASSERT(tok_a != 0 && tok_b != 0 && tok_a != tok_b, "distinct tokens");
+    /* 匿名 disable 动不了 owned 声明 */
+    ASSERT(param_disable_hot_reload("r6.owned") != 0,
+           "anon disable must not release owned");
+    ASSERT(param_is_hot_reload("r6.owned"), "still hot");
+    /* 错 token 释放被拒、声明保留 */
+    ASSERT_EQ(param_disable_hot_reload_owned("r6.owned", tok_a ^ 0xFF),
+              ERR_PERM, "wrong token refused");
+    ASSERT(param_is_hot_reload("r6.owned"), "claim survives wrong token");
+    ASSERT_EQ(param_disable_hot_reload_owned("r6.owned", tok_a), 0,
+              "release a");
+    ASSERT(param_is_hot_reload("r6.owned"), "b claim keeps hot");
+    ASSERT_EQ(param_disable_hot_reload_owned("r6.owned", tok_b), 0,
+              "release b");
+    ASSERT(!param_is_hot_reload("r6.owned"), "cold after both released");
+    /* 回调注销须出示注册 user_data */
+    int marker = 0;
+    ASSERT_EQ(param_set_callback("r6.owned", r6_cb, &marker), 0, "cb reg");
+    ASSERT_EQ(param_set_callback("r6.owned", NULL, NULL), ERR_PERM,
+              "unregister with wrong user_data refused");
+    ASSERT(param_is_hot_reload("r6.owned"), "callback claim survives");
+    ASSERT_EQ(param_set_callback("r6.owned", NULL, &marker), 0,
+              "unregister with owner user_data");
+    ASSERT(!param_is_hot_reload("r6.owned"), "cold after cb unregister");
+    PASS();
+}
+
+static void test_flow_registry_r6_conflicts(void) {
+    TEST("flow_registry R6: duplicate registration conflicts refused");
+    const char* in1[] = {"vehicle/state", NULL};
+    const char* in2[] = {"sensor/lidar", NULL};
+    ASSERT_EQ(flow_registry_register_task("r6_task", "d", "liba.so",
+                                          in1, NULL, NULL), 0, "task reg");
+    ASSERT_EQ(flow_registry_register_task("r6_task", "d2", "liba.so",
+                                          in1, NULL, NULL), 0,
+              "identical task re-register idempotent");
+    ASSERT_EQ(flow_registry_register_task("r6_task", "d", "libb.so",
+                                          in1, NULL, NULL), ERR_BUSY,
+              "different plugin refused");
+    ASSERT_EQ(flow_registry_register_task("r6_task", "d", "liba.so",
+                                          in2, NULL, NULL), ERR_BUSY,
+              "different inputs refused");
+    const TaskMeta* t = flow_registry_get_task("r6_task");
+    ASSERT(t && strcmp(t->plugin, "liba.so") == 0 &&
+           t->input_count == 1 &&
+           strcmp(t->inputs[0], "vehicle/state") == 0,
+           "original task preserved after conflicts");
+    /* topic：0/NULL 未指定可补齐，已指定冲突拒绝 */
+    ASSERT_EQ(flow_registry_register_topic("r6/topic", 0, NULL), 0,
+              "topic unspecified");
+    TopicQos qos;
+    memset(&qos, 0, sizeof(qos));
+    qos.depth = 8;
+    ASSERT_EQ(flow_registry_register_topic("r6/topic", 0x1234, &qos), 0,
+              "topic fill type/qos");
+    ASSERT_EQ(flow_registry_register_topic("r6/topic", 0x9999, &qos),
+              ERR_BUSY, "topic type conflict refused");
+    ASSERT_EQ(flow_registry_register_topic("r6/topic", 0, NULL), 0,
+              "topic unspecified again idempotent");
+    const TopicMeta* tm = flow_registry_get_topic("r6/topic");
+    ASSERT(tm && tm->type_id == 0x1234 && tm->qos.depth == 8,
+           "original topic preserved");
+    /* plugin / schema 冲突 */
+    const char* tasks[] = {"r6_task", NULL};
+    ASSERT_EQ(flow_registry_register_plugin("r6_plugin", NULL, NULL, NULL),
+              0, "plugin unspecified");
+    ASSERT_EQ(flow_registry_register_plugin("r6_plugin", "liba.so",
+                                            tasks, NULL), 0,
+              "plugin fill path/tasks");
+    ASSERT_EQ(flow_registry_register_plugin("r6_plugin", "libb.so",
+                                            tasks, NULL), ERR_BUSY,
+              "plugin path conflict refused");
+    ASSERT_EQ(flow_registry_register_schema("r6/topic", 64, "R6Frame"), 0,
+              "schema reg");
+    ASSERT_EQ(flow_registry_register_schema("r6/topic", 64, "R6Frame"), 0,
+              "schema identical idempotent");
+    ASSERT_EQ(flow_registry_register_schema("r6/topic", 128, "R6Frame"),
+              ERR_BUSY, "schema size conflict refused");
+    ASSERT_EQ(msg_schema_register("r6/msg", 32, "R6Msg"), 0, "msg schema");
+    ASSERT_EQ(msg_schema_register("r6/msg", 32, "R6Msg"), 0,
+              "msg schema idempotent");
+    ASSERT_EQ(msg_schema_register("r6/msg", 64, "R6Msg"), ERR_BUSY,
+              "msg schema conflict refused");
+    PASS();
+}
+
+static void test_auto_tuner_r6_contract(void) {
+    TEST("auto_tuner R6: duplicate/validation contract");
+    auto_tuner_init(NULL);
+    ASSERT_EQ(auto_tuner_register("r6_node", TUNE_CONSERVATIVE, 10.0, 100.0),
+              0, "register");
+    ASSERT_EQ(auto_tuner_register("r6_node", TUNE_CONSERVATIVE, 10.0, 100.0),
+              0, "identical re-register idempotent");
+    ASSERT_EQ(auto_tuner_register("r6_node", TUNE_AGGRESSIVE, 10.0, 100.0),
+              ERR_BUSY, "different strategy refused");
+    ASSERT_EQ(auto_tuner_register("r6_node", TUNE_CONSERVATIVE, 10.0, 50.0),
+              ERR_BUSY, "different max_hz refused");
+    ASSERT(auto_tuner_register("r6_bad", TUNE_CONSERVATIVE, NAN, 100.0) != 0,
+           "NaN init_hz refused");
+    ASSERT(auto_tuner_register("r6_bad", TUNE_CONSERVATIVE, 200.0, 100.0) != 0,
+           "init>max refused");
+    ASSERT(auto_tuner_register("r6_name_way_too_long_for_entry_xx",
+                               TUNE_CONSERVATIVE, 10.0, 100.0) != 0,
+           "overlong name refused, not truncated");
     PASS();
 }
 
@@ -2022,6 +2319,10 @@ int main(void) {
     test_config_r5_nested_params_keys();
     test_param_r5_get_entry_snapshot();
     test_config_r5_known_keys_drift_gate();
+    test_config_r6_node_key_binding();
+    test_param_r6_hot_owner();
+    test_flow_registry_r6_conflicts();
+    test_auto_tuner_r6_contract();
 
     /* ── Summary ────────────────────────────── */
     printf("\n╔════════════════════════════════╗\n");

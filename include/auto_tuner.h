@@ -18,6 +18,17 @@
  *   auto_tuner_register("perception", TUNE_CONSERVATIVE, 10.0, 100.0);
  *   // 在每个周期后调用
  *   double new_freq = auto_tuner_tick("perception", scheduler, task_id);
+ *
+ * 权威与接线口径（⑤ R6 对账明说）：本调优器当前无生产调用方
+ * （launcher/节点均未接，grep 实测零调用），是实验面而非已生效
+ * 机制——不得宣称 pipeline 频率在被自动调优。tick 调频直接写
+ * scheduler 的 RateControl、不经 param_registry：频率权威是
+ * scheduler 侧 RateControl，param 系统里没有对应参数、bridge
+ * SET 也改不了它；接生产前须先定案频率归 param 还是 scheduler
+ * 单一权威。快照 auto_tuner_get_all 是唯一观测面。
+ * 注册契约：同名同策略同 max_hz 幂等，不同 ERR_BUSY 保留原
+ * 条目；超长名/NaN/越界频率 ERR_INVALID_PARAM；二次 init
+ * 配置不同 stderr 出声保留首份配置。
  */
 
 #include "scheduler.h"

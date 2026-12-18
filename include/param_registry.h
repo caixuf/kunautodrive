@@ -25,13 +25,18 @@
  *     轮询账——param_enable_hot_reload() 声明逐帧 param_get_*() 轮询，
  *       param_disable_hot_reload() 撤销（消费方停轮询时必须调）。
  *     hot_reload = 回调账 || 轮询账，任一账撤销后回执随之降级，
- *     不许注销后仍回 applied=hot。轮询账分两份：enable/disable 是
- *     引用计数（每次 enable 一份声明、必须配一次 disable，多消费方
- *     共用一参时一份撤销不误降级）；param_register_float_hot 的声明
- *     每参数至多一份、重复注册（节点 re-init）幂等不累加，enable 账
- *     空时一次 disable 释放它、之后可重新 register_hot 声明。多个
- *     独立消费方各自声明须用 enable/disable，不要靠重复 register_hot
- *     计数。无声明时 disable 报错不静默。SET 后回调在锁外被调用 /
+ *     不许注销后仍回 applied=hot。轮询账分两份：匿名 enable/disable
+ *     是引用计数（每次 enable 一份声明、必须配一次 disable，多消费
+ *     方共用一参时一份撤销不误降级）；owned 声明绑 owner+token
+ *     （R6）：param_register_float_hot 的声明 owner=参数名前缀、
+ *     每参数至多一份、重复注册（节点 re-init）幂等不累加，
+ *     param_enable_hot_reload_owned 是多消费方各自一份。owned
+ *     声明释放必须出示 token（param_disable_hot_reload_owned），
+ *     匿名 disable 动不了别人的 owned 声明——随手 disable 把回执
+ *     打回 restart-required 不再可能。token 防误释放、非认证
+ *     边界（同进程无隔离）。无匿名声明时匿名 disable 报错不静默。
+ *     回调注销同样须出示注册时的 user_data，不符 ERR_PERM。
+ *     SET 后回调在锁外被调用 /
  *     下一帧轮询读到新值，bridge 回 "OK <value> applied=hot"；applied
  *     判定与写值在同一临界区完成（param_apply_set），无 TOCTOU。
  *     applied=hot 是声明级语义：证明有消费方声明运行时消费，不证明
@@ -145,17 +150,25 @@ int param_register_string(const char* name, const char* default_val, const char*
 /**
  * 注册 hot 回调（单槽）。cb=NULL 注销并清回调账（无轮询账时回执降级
  * 为 restart-required）。槽位已被不同回调占用返回 ERR_BUSY，不静默覆盖；
- * 同一回调+user_data 重复注册幂等。注销/更换与在途派发串行：返回后
+ * 同一回调+user_data 重复注册幂等。注销（cb=NULL）须出示注册时
+ * 的 user_data，不符 ERR_PERM 不生效。注销/更换与在途派发串行：返回后
  * 无回调再引用旧 user_data（回调内自注销除外，见头契约）；嵌套
  * 派发中注销/更换祖先帧回调返回 ERR_BUSY 不生效。
  */
 int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data);
 
 /** 注册 float 参数并声明逐帧轮询消费（真实节点 init 用；失败记
- * stderr+计数）。声明每参数至多一份、重复调用幂等不累加引用
- * （节点 re-init 安全）；停轮询用 param_disable_hot_reload 释放。 */
+ * stderr+计数）。声明是 owned 声明（owner=参数名前缀），每参数
+ * 至多一份、重复调用幂等不累加引用（节点 re-init 安全）。
+ * 本入口不返回 token；要释放声明用 owned 版。 */
 int param_register_float_hot(const char* name, double default_val,
                              double min_val, double max_val, const char* desc);
+/** 同上并返回释放凭据 token（同 owner 重复调用返回同一 token）。
+ * 停轮询时 param_disable_hot_reload_owned(name, token) 释放。 */
+int param_register_float_hot_owned(const char* name, double default_val,
+                                   double min_val, double max_val,
+                                   const char* desc, const char* owner,
+                                   uint64_t* token_out);
 
 /** 累计注册失败次数（调用方忽略返回值时 launcher 据此告警）。 */
 int param_registration_error_count(void);
@@ -218,11 +231,19 @@ int param_count(void);
     param_list_all_checked((buf), (max), sizeof(ParamEntry), \
                            PARAM_REGISTRY_ABI_VERSION)
 
-/** 声明逐帧轮询消费（轮询账引用计数 +1，每次 enable 须配一次 disable）。 */
+/** 声明逐帧轮询消费（匿名轮询账引用计数 +1，每次 enable 须配
+ * 一次匿名 disable；匿名账动不了 owned 声明）。 */
 int param_enable_hot_reload(const char* name);
-/** 撤销一份轮询声明（引用计数 -1，归零且无回调账时回执降级；
- *  无声明可撤销返回 ERR_INVALID_PARAM，不静默）。 */
+/** 撤销一份匿名轮询声明（引用计数 -1，归零且无其他账时回执
+ * 降级；无匿名声明返回 ERR_INVALID_PARAM，不静默、也不释放
+ * 别人的 owned 声明）。 */
 int param_disable_hot_reload(const char* name);
+/** owned 轮询声明：绑 owner 名并返回 token，同 owner 幂等。
+ * 每参数至多 4 份 owned 声明，满了 ERR_OVERFLOW。 */
+int param_enable_hot_reload_owned(const char* name, const char* owner,
+                                  uint64_t* token_out);
+/** 释放 owned 声明：token 不符 ERR_PERM 且声明保留。 */
+int param_disable_hot_reload_owned(const char* name, uint64_t token);
 
 /* ══════════════════════════════════════════════════════════ */
 /* Export                                                      */

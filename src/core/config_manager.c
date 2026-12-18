@@ -29,6 +29,8 @@
  * 内层变体不再零检查静默落默认；嵌套深度上限 8 层，超限明确失败。
  * 已知键表含存量嵌套键（pem_runtime 内层等），与存量 pipeline 的
  * 双向对账由 test_new_modules 漂移门禁钉住（config_params_known_*）。
+ * 顶层键绑节点（R6）：已知键写错节点/嵌套通用键写到顶层失败
+ * 点名归属；未知新键 WARN 放行、未知节点只走全局门（见绑键表）。
  * 重复 JSON 键、尾随垃圾、processes 缺失/为空同样失败。
  * 缺省值只在字段缺席时使用，字段在场但写错必须暴露。
  * 注意与 ⑥ 分支合并时：其新增字段（optional/has_* 等）须同步进
@@ -139,6 +141,234 @@ static const char* const kKnownParamsKeys[] = {
     "width", "x_range_m", "y_range_m", "yaw_damping",
 };
 
+
+/* params 键绑节点（R6）：已知键表是全局并集时，键拼对了但写错节点
+ * （把 control 的 pid_kp 写进 behavior_planner 的 params）仍静默落
+ * 默认值——正是本模块病根的残面。下表是存量 pipeline 实测的
+ * 节点→顶层 params 键集（31 节点 208 对 + manual_drive 空集），
+ * 与存量双向对账由漂移门禁钉住（config_params_node_*）。
+ * 判定口径：节点在表内且顶层键是单归属已知键（只属于一个
+ * 节点，如 control 的 pid_kp）、却写到别的节点 → 失败点名
+ * 归属；嵌套内层通用键 kind/topic 等写到顶层同样失败（只在
+ * 嵌套层合法）。多归属通用键（frequency_hz/enable/mode 等，
+ * 多个节点都消费、存量未必每个节点都写——monitor 消费
+ * frequency_hz 但存量 pipeline 没给它写）写到表外节点只 WARN
+ * 放行，不误杀真实消费。未知新键（不在全局表）仍
+ * WARN 放行——节点代码新消费的键（如 behavior 的 acc_standoff
+ * 未进存量 pipeline）不误杀，补进存量时同步补本表。节点不在
+ * 表内（新节点/自定义 pipeline）只走全局拼写门，不绑键。
+ * 新键进存量 pipeline 的流程：补全局表 + 补本表对应节点，
+ * 漂移门禁双向对账会替这步把关。 */
+static const char* const kNodeKeys_actuator[] = {
+    "backend", "dry_run", "enable", "esc_channel",
+    "gpio_esc_pin", "gpio_steer_pin", "i2c_addr", "i2c_bus",
+    "pwm_freq_hz", "steer_channel", "steering_scale", "throttle_scale",
+    "watchdog_timeout_s",
+};
+static const char* const kNodeKeys_behavior_planner[] = {
+    "target_speed",
+};
+static const char* const kNodeKeys_bev_detection[] = {
+    "enable", "frequency_hz", "model_path", "use_sensor_input",
+};
+static const char* const kNodeKeys_control[] = {
+    "k_v_lat", "k_vy", "k_vy_damp", "lat_kd_heading",
+    "lat_kp", "ldw_cooldown", "ldw_min_speed", "ldw_threshold",
+    "mpc_horizon", "pid_kd", "pid_ki", "pid_kp",
+    "scenario_file", "steer_min_clamp", "target_speed", "wheelbase",
+    "yaw_damping",
+};
+static const char* const kNodeKeys_data_recorder[] = {
+    "frequency_hz", "output_path",
+};
+static const char* const kNodeKeys_flowsim[] = {
+    "frequency_hz", "init_speed", "physics_model", "random_seed",
+    "scenario_file", "target_speed",
+};
+static const char* const kNodeKeys_fusion[] = {
+    "frequency_hz",
+};
+static const char* const kNodeKeys_gps_driver[] = {
+    "baud_rate", "dry_run", "enable", "publish_hz",
+    "serial_port",
+};
+static const char* const kNodeKeys_imu_driver[] = {
+    "baud_rate", "dry_run", "enable", "gravity",
+    "sample_hz", "serial_port",
+};
+static const char* const kNodeKeys_inference[] = {
+    "backend", "control_mode", "frequency_hz", "max_speed",
+    "model_path",
+};
+static const char* const kNodeKeys_lane_detection[] = {
+    "frequency_hz",
+};
+static const char* const kNodeKeys_learner[] = {
+    "batch_size", "buffer_size", "full_finetune", "lr",
+    "model_path", "save_interval", "save_path", "train_hz",
+};
+static const char* const kNodeKeys_lidar_driver[] = {
+    "baud_rate", "dbscan_eps", "dbscan_min_pts", "dry_run",
+    "enable", "ground_z_thresh", "max_points", "max_range_m",
+    "output_topic", "scan_hz", "serial_port",
+};
+static const char* const kNodeKeys_model_ota[] = {
+    "ab_ratio", "poll_interval_ms", "registry_path", "runtime_model_path",
+    "status_hz",
+};
+static const char* const kNodeKeys_monitor[] = {
+    "export_scene", "mode", "retain_mb", "retain_segments",
+    "rotate_mb", "rotate_sec", "state_file",
+};
+static const char* const kNodeKeys_navigation[] = {
+    "rate_hz", "scenario_file",
+};
+static const char* const kNodeKeys_object_tracker[] = {
+    "rate_hz",
+};
+static const char* const kNodeKeys_odd_monitor[] = {
+    "allowed_weather", "frequency_hz", "loc_max_age_ms", "odd_min_visibility_m",
+    "route_max_age_ms", "scenario_file",
+};
+static const char* const kNodeKeys_pem_collector[] = {
+    "driving_speed_mps", "emit_hz", "max_step_m", "pem_runtime",
+    "region", "retain_mb", "retain_segments", "rotate_mb",
+    "rotate_sec",
+};
+static const char* const kNodeKeys_perception[] = {
+    "dbscan_eps", "dbscan_min_pts", "frequency_hz", "lidar_max_range_m",
+    "lm_max_age_us", "mode",
+};
+static const char* const kNodeKeys_perception_fusion[] = {
+    "enable", "input_a_topic", "input_b_topic", "max_age_ms",
+    "merge_dist", "output_topic", "publish_hz",
+};
+static const char* const kNodeKeys_planning[] = {
+    "highway_speed_mps", "max_accel", "max_speed", "ref_path_length_m",
+    "scenario_file", "target_speed",
+};
+static const char* const kNodeKeys_prediction[] = {
+    "rate_hz",
+};
+static const char* const kNodeKeys_safety_control[] = {
+    "low_speed_steer", "max_steer", "max_throttle", "time_headway",
+};
+static const char* const kNodeKeys_sensor_model[] = {
+    "enable_radar", "enable_simple_occlusion", "lidar_azimuth_rays", "lidar_channels",
+    "lidar_fov_deg", "lidar_height_m", "lidar_max_range_m", "lidar_mode",
+    "lidar_noise_rel", "lidar_rate_hz", "lidar_vfov_max_deg", "lidar_vfov_min_deg",
+    "obs_noise_std_m", "radar_fov_deg", "radar_max_range_m", "radar_rate_hz",
+};
+static const char* const kNodeKeys_slam[] = {
+    "algo", "dry_run", "enable", "heading_obs_min_disp",
+    "initial_heading", "initial_x", "initial_y", "publish_hz",
+    "use_imu", "use_lidar",
+};
+static const char* const kNodeKeys_stereo_camera[] = {
+    "baseline_m", "device_id", "dry_run", "enable",
+    "fov_deg", "fps", "height", "jpeg_quality",
+    "width",
+};
+static const char* const kNodeKeys_stereo_vision[] = {
+    "dbscan_eps", "dbscan_min_pts", "enable", "ground_z_thresh",
+    "max_range", "min_cluster_size", "min_range", "output_topic",
+    "stride",
+};
+static const char* const kNodeKeys_tor_manager[] = {
+    "frequency_hz", "mrm_decel_mps2", "mrm_settle_s", "scenario_file",
+    "startup_grace_s", "tor_countdown_s", "tor_odd_exit_dwell_s", "tor_odd_reenter_dwell_s",
+};
+static const char* const kNodeKeys_traversability[] = {
+    "camera_height_m", "camera_tilt_deg", "cell_size_m", "enable",
+    "ground_tol_m", "max_range", "min_corridor_width_m", "min_range",
+    "obstacle_height_m", "output_topic", "publish_hz", "stride",
+    "v_fov_deg", "x_range_m", "y_range_m",
+};
+static const char* const kNodeKeys_waypoint_follower[] = {
+    "cruise_speed", "lookahead_m", "loop", "obstacle_slow_dist",
+    "obstacle_stop_dist", "plan_hz", "waypoints_file",
+};
+static const char* const kNodeKeys_manual_drive[] = { NULL };
+typedef struct {
+    const char* node;
+    const char* const* keys;
+    int key_count;
+} NodeParamsKeys;
+static const NodeParamsKeys kNodeParamsKeys[] = {
+    { "actuator", kNodeKeys_actuator, 13 },
+    { "behavior_planner", kNodeKeys_behavior_planner, 1 },
+    { "bev_detection", kNodeKeys_bev_detection, 4 },
+    { "control", kNodeKeys_control, 17 },
+    { "data_recorder", kNodeKeys_data_recorder, 2 },
+    { "flowsim", kNodeKeys_flowsim, 6 },
+    { "fusion", kNodeKeys_fusion, 1 },
+    { "gps_driver", kNodeKeys_gps_driver, 5 },
+    { "imu_driver", kNodeKeys_imu_driver, 6 },
+    { "inference", kNodeKeys_inference, 5 },
+    { "lane_detection", kNodeKeys_lane_detection, 1 },
+    { "learner", kNodeKeys_learner, 8 },
+    { "lidar_driver", kNodeKeys_lidar_driver, 11 },
+    { "manual_drive", kNodeKeys_manual_drive, 0 },
+    { "model_ota", kNodeKeys_model_ota, 5 },
+    { "monitor", kNodeKeys_monitor, 7 },
+    { "navigation", kNodeKeys_navigation, 2 },
+    { "object_tracker", kNodeKeys_object_tracker, 1 },
+    { "odd_monitor", kNodeKeys_odd_monitor, 6 },
+    { "pem_collector", kNodeKeys_pem_collector, 9 },
+    { "perception", kNodeKeys_perception, 6 },
+    { "perception_fusion", kNodeKeys_perception_fusion, 7 },
+    { "planning", kNodeKeys_planning, 6 },
+    { "prediction", kNodeKeys_prediction, 1 },
+    { "safety_control", kNodeKeys_safety_control, 4 },
+    { "sensor_model", kNodeKeys_sensor_model, 16 },
+    { "slam", kNodeKeys_slam, 10 },
+    { "stereo_camera", kNodeKeys_stereo_camera, 9 },
+    { "stereo_vision", kNodeKeys_stereo_vision, 9 },
+    { "tor_manager", kNodeKeys_tor_manager, 8 },
+    { "traversability", kNodeKeys_traversability, 15 },
+    { "waypoint_follower", kNodeKeys_waypoint_follower, 7 },
+};
+
+static const NodeParamsKeys* find_node_params_keys(const char* node) {
+    if (!node) return NULL;
+    for (size_t i = 0; i < sizeof(kNodeParamsKeys) / sizeof(kNodeParamsKeys[0]); i++)
+        if (strcmp(node, kNodeParamsKeys[i].node) == 0)
+            return &kNodeParamsKeys[i];
+    return NULL;
+}
+
+static bool node_owns_params_key(const NodeParamsKeys* nk, const char* key) {
+    for (int i = 0; i < nk->key_count; i++)
+        if (strcmp(key, nk->keys[i]) == 0) return true;
+    return false;
+}
+
+/* 节点绑键表只读暴露（R6 漂移门禁双向对账存量节点-键对）。 */
+int config_params_node_count(void) {
+    return (int)(sizeof(kNodeParamsKeys) / sizeof(kNodeParamsKeys[0]));
+}
+
+const char* config_params_node_at(int index) {
+    if (index < 0 || index >= config_params_node_count()) return NULL;
+    return kNodeParamsKeys[index].node;
+}
+
+int config_params_node_key_count(const char* node) {
+    const NodeParamsKeys* nk = find_node_params_keys(node);
+    return nk ? nk->key_count : -1;
+}
+
+const char* config_params_node_key_at(const char* node, int index) {
+    const NodeParamsKeys* nk = find_node_params_keys(node);
+    if (!nk || index < 0 || index >= nk->key_count) return NULL;
+    return nk->keys[index];
+}
+
+bool config_params_key_belongs_to_node(const char* node, const char* key) {
+    const NodeParamsKeys* nk = find_node_params_keys(node);
+    return nk && key && node_owns_params_key(nk, key);
+}
+
 static char ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
 }
@@ -177,7 +407,7 @@ static int edit_distance_le2(const char* a, const char* b) {
  * 深度上限防病态嵌套爆栈，超限明确失败不静默跳过。 */
 #define PARAMS_KEY_MAX_DEPTH 8
 static int check_params_keys(const cJSON* params_obj, const char* path,
-                             int depth);
+                             int depth, const char* node_name);
 /* params 值下钻：对象查键，数组逐元素下钻，标量无键可查。 */
 static int check_params_value(const cJSON* value, const char* path,
                               int depth) {
@@ -186,7 +416,7 @@ static int check_params_value(const cJSON* value, const char* path,
         return -1;
     }
     if (cJSON_IsObject(value))
-        return check_params_keys(value, path, depth);
+        return check_params_keys(value, path, depth, NULL);
     if (cJSON_IsArray(value)) {
         int idx = 0;
         const cJSON* item;
@@ -200,7 +430,7 @@ static int check_params_value(const cJSON* value, const char* path,
 }
 
 static int check_params_keys(const cJSON* params_obj, const char* path,
-                             int depth) {
+                             int depth, const char* node_name) {
     if (depth > PARAMS_KEY_MAX_DEPTH) {
         cfg_err(path, "params nesting too deep (refusing to skip inner keys)");
         return -1;
@@ -239,6 +469,56 @@ static int check_params_keys(const cJSON* params_obj, const char* path,
          * near_key 未置）放行；仅大小写不同（near_key 已置）是拼写
          * 错误，落入下方失败分支（阈值判定对 0 恒成立）。 */
         if (near_dist == 0 && !near_key) {
+            /* 节点绑键（R6）：顶层已知键须属于本节点。写错节点
+             * （control 的 pid_kp 进 behavior_planner）或嵌套通用键
+             * （kind/topic）写到顶层，节点都不会消费、静默落默认
+             * ——失败点名归属，不 WARN 放行。未知新键不在此列
+             * （下方 WARN 路径），节点新消费键不误杀。 */
+            if (depth == 0 && node_name) {
+                const NodeParamsKeys* nk = find_node_params_keys(node_name);
+                if (nk && !node_owns_params_key(nk, k)) {
+                    char owners[160] = "";
+                    for (size_t i = 0; i < sizeof(kNodeParamsKeys) /
+                                            sizeof(kNodeParamsKeys[0]); i++) {
+                        if (!node_owns_params_key(&kNodeParamsKeys[i], k))
+                            continue;
+                        size_t used = strlen(owners);
+                        snprintf(owners + used, sizeof(owners) - used,
+                                 "%s%s", used ? "/" : "",
+                                 kNodeParamsKeys[i].node);
+                        if (strlen(owners) > sizeof(owners) - 40) break;
+                    }
+                    int owner_count = 0;
+                    for (size_t i = 0; i < sizeof(kNodeParamsKeys) /
+                                            sizeof(kNodeParamsKeys[0]); i++)
+                        if (node_owns_params_key(&kNodeParamsKeys[i], k))
+                            owner_count++;
+                    if (owner_count > 1) {
+                        /* 多归属通用键：别的节点也可能真消费
+                         * （存量没写不等于不消费），WARN 放行。 */
+                        fprintf(stderr, "[config] WARN %s: generic "
+                                        "params key '%s' not in stock "
+                                        "key set of '%s' (owners: %s)\n",
+                                p, k, node_name, owners);
+                    } else {
+                        char msg[320];
+                        if (owners[0])
+                            snprintf(msg, sizeof(msg),
+                                     "params key '%s' belongs to node "
+                                     "%s, not '%s' (node would silently "
+                                     "use its default)",
+                                     k, owners, node_name);
+                        else
+                            snprintf(msg, sizeof(msg),
+                                     "params key '%s' is a nested-only "
+                                     "key, not a top-level key of '%s' "
+                                     "(node would silently use its "
+                                     "default)", k, node_name);
+                        cfg_err(p, msg);
+                        return -1;
+                    }
+                }
+            }
             /* 已知键放行，但其嵌套内层键仍须过门（见下方递归）。 */
             goto recurse;
         }
@@ -621,7 +901,7 @@ LauncherConfig* config_load(const char* config_file) {
                 char pp[96];
                 snprintf(pp, sizeof(pp), "%s.params", path);
                 if (cJSON_IsObject(jprm)) {
-                    if (check_params_keys(jprm, pp, 0) < 0) CFG_FAIL();
+                    if (check_params_keys(jprm, pp, 0, pc->name) < 0) CFG_FAIL();
                     char* ps = cJSON_PrintUnformatted(jprm);
                     if (!ps) { cfg_err(pp, "cannot serialize params object"); CFG_FAIL(); }
                     if (strlen(ps) >= sizeof(pc->params)) {
@@ -648,7 +928,7 @@ LauncherConfig* config_load(const char* config_file) {
                     /* 字符串形态同样查重复键与键名拼写（R3：此前
                      * {"pid_kp":1,"pid_kp":999} 静默加载取第一个）。 */
                     if (pok && (check_duplicate_keys(pj, pp) < 0 ||
-                                check_params_keys(pj, pp, 0) < 0)) {
+                                check_params_keys(pj, pp, 0, pc->name) < 0)) {
                         cJSON_Delete(pj);
                         CFG_FAIL();   /* 具体原因已由检查函数点名 */
                     }

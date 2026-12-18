@@ -14,6 +14,16 @@
  *       (const char*[]){"perception/obstacles","perception/ego_state",NULL}, NULL);
  *   flowctl list tasks   → 从这里查
  *   dashboard JSON       → flow_registry_export_json()
+ *
+ * 重名注册契约（⑤ R6，与 param 注册同口径）：同名同身份幂等；
+ * 未指定字段（NULL/空/type_id=0/qos 全零）可补齐——launcher 以
+ * type_id=0 登记 topic 名不会覆盖真实类型；已指定字段冲突
+ * （task 的 plugin/inputs/outputs/params、topic 的 type_id/qos、
+ * plugin 的 path/tasks/types、schema 的 struct_size/type_name）
+ * 返回 ERR_BUSY 且保留原条目、stderr 点名，不静默覆盖。
+ * description 是展示元数据，最后写入者胜。超长 name/path/list
+ * 条目拒绝不截断（截断会撞名）。serializer 类型缓存是
+ * serializer 注册表的镜像，权威在 serializer 侧。
  */
 
 #include "serializer.h"

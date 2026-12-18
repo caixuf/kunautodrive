@@ -22,12 +22,24 @@ static ParamEntry    g_params[PARAM_MAX_ENTRIES];
 /* 轮询账引用计数（与 g_params 同下标；不进 ParamEntry 免再动 ABI）。
  * hot_polling = refs>0 的派生投影，enable/disable 增减 refs。 */
 static int           g_polling_refs[PARAM_MAX_ENTRIES];
-/* register_float_hot 的声明账（R4）：每参数至多一份、幂等——节点
- * re-init 重复 register_hot 不再每次 +1 泄漏声明（旧实现 disable
- * 一次仍 hot、消费方已停回执仍 applied=hot）。多消费方各自声明
- * 走 enable/disable 引用计数；register_hot 只保证「至少一份」。
- * hot_polling = (g_polling_refs>0 || 本账) 的派生投影。 */
-static int           g_register_hot_claim[PARAM_MAX_ENTRIES];
+/* owned 轮询声明账（R6 owner token）：每份声明绑 owner 名 + token，
+ * 释放必须出示 token——任一调用方随手 disable 不再能把别人的
+ * 声明打掉、回执打回 restart-required。register_float_hot 的
+ * 声明是 owner=参数名前缀（节点名）的一份 owned 声明，每参数
+ * 至多一份、重复注册幂等返回同一 token（R4 防 re-init 泄漏的
+ * 语义保留）；enable_hot_reload_owned 是多消费方各自一份。
+ * 匿名 enable/disable 只动匿名引用计数账（g_polling_refs），
+ * 动不了 owned 声明。token 是防误释放的凭据、不是认证边界
+ * （同进程 API 本就无隔离），生成只保证唯一非零。
+ * hot_polling = (匿名 refs>0 || 任一 owned 声明在场) 的投影。 */
+#define PARAM_HOT_OWNER_LEN   32
+#define PARAM_HOT_MAX_OWNERS  4
+typedef struct {
+    char     owner[PARAM_HOT_OWNER_LEN];
+    uint64_t token;   /* 0 = 空槽 */
+} HotClaim;
+static HotClaim      g_hot_claims[PARAM_MAX_ENTRIES][PARAM_HOT_MAX_OWNERS];
+static uint64_t      g_hot_token_seq = 0;
 static int           g_param_count = 0;
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* 回调派发锁：并发 SET 的写值+回调串行，保证回调顺序=写值顺序。
@@ -85,14 +97,46 @@ static bool dispatch_ancestor_frame(const char* name) {
 /* hot 两账投影重算（调用方持 g_mutex）。 */
 static void refresh_hot_locked(ParamEntry* e) {
     int idx = (int)(e - g_params);
-    e->hot_polling = g_polling_refs[idx] > 0 || g_register_hot_claim[idx];
+    bool owned = false;
+    for (int i = 0; i < PARAM_HOT_MAX_OWNERS; i++)
+        if (g_hot_claims[idx][i].token != 0) owned = true;
+    e->hot_polling = g_polling_refs[idx] > 0 || owned;
     e->hot_reload = e->hot_polling || e->hot_callback;
+}
+
+/* owned 声明增删（调用方持 g_mutex）。同 owner 重复声明幂等
+ * 返回原 token 不占新槽；槽满 ERR_OVERFLOW 不静默。 */
+static int hot_claim_acquire_locked(ParamEntry* e, const char* owner,
+                                    uint64_t* token_out) {
+    int idx = (int)(e - g_params);
+    HotClaim* free_slot = NULL;
+    for (int i = 0; i < PARAM_HOT_MAX_OWNERS; i++) {
+        HotClaim* c = &g_hot_claims[idx][i];
+        if (c->token != 0 && strcmp(c->owner, owner) == 0) {
+            if (token_out) *token_out = c->token;
+            return ERR_OK;
+        }
+        if (c->token == 0 && !free_slot) free_slot = c;
+    }
+    if (!free_slot) return ERR_OVERFLOW;
+    uint64_t token = (++g_hot_token_seq) * 0x9E3779B97F4A7C15ULL ^
+                     (uint64_t)(idx + 1);
+    if (token == 0) token = 1;
+    snprintf(free_slot->owner, PARAM_HOT_OWNER_LEN, "%s", owner);
+    free_slot->token = token;
+    if (token_out) *token_out = token;
+    refresh_hot_locked(e);
+    return ERR_OK;
+}
+
+static bool hot_owner_valid(const char* owner) {
+    return owner && owner[0] && strlen(owner) < PARAM_HOT_OWNER_LEN;
 }
 
 static ParamEntry* create_param(const char* name) {
     if (g_param_count >= PARAM_MAX_ENTRIES) return NULL;
     g_polling_refs[g_param_count] = 0;
-    g_register_hot_claim[g_param_count] = 0;
+    memset(g_hot_claims[g_param_count], 0, sizeof(g_hot_claims[0]));
     ParamEntry* e = &g_params[g_param_count++];
     memset(e, 0, sizeof(*e));
     snprintf(e->name, PARAM_NAME_LEN, "%s", name);
@@ -275,13 +319,22 @@ int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data
         rc = ERR_NOT_FOUND;
     } else if (nested &&
                (e->on_change != cb ||
-                e->change_user_data != (cb ? user_data : NULL)) &&
+                (cb && e->change_user_data != user_data)) &&
                dispatch_ancestor_frame(name)) {
         fprintf(stderr, "[param] set_callback('%s') from nested callback "
                         "while its callback is an ancestor dispatch frame "
                         "— refusing (ERR_BUSY), retry after dispatch "
                         "unwinds\n", name);
         rc = ERR_BUSY;
+    } else if (!cb && e->on_change &&
+               e->change_user_data != user_data) {
+        /* 注销须出示注册时的 user_data（R6 owner 校验）：随手传
+         * NULL 注销别人的回调会把 hot 账打掉、回执降级。注册时
+         * user_data=NULL 的回调仍以 NULL 注销（存量口径不变）。 */
+        fprintf(stderr, "[param] set_callback('%s', NULL) user_data "
+                        "does not match registered owner — refusing "
+                        "(ERR_PERM)\n", name);
+        rc = ERR_PERM;
     } else if (cb && e->on_change &&
                (e->on_change != cb || e->change_user_data != user_data)) {
         fprintf(stderr, "[param] callback slot for '%s' already occupied, refusing to overwrite\n", name);
@@ -300,24 +353,46 @@ int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data
 /* 真实节点 init：注册 + 声明逐帧轮询一步完成。注册失败已由
  * reg_fail 出声计数；轮询声明只在注册成功（或幂等）时置位，
  * 钳制注册（ERR_INVALID_PARAM 但条目已建）也置位——值在被消费。 */
-int param_register_float_hot(const char* name, double def, double min, double max,
-                             const char* desc) {
+int param_register_float_hot_owned(const char* name, double def, double min,
+                                   double max, const char* desc,
+                                   const char* owner, uint64_t* token_out) {
+    if (token_out) *token_out = 0;
+    if (!hot_owner_valid(owner))
+        return reg_fail(name, ERR_INVALID_PARAM, "invalid hot owner");
     int claimable = 0;
     int rc = register_float_impl(name, def, min, max, desc, &claimable);
     /* 只在新建/幂等/钳制时置轮询账；注册冲突（改范围/类型）时不
-     * 置——冲突方未必真消费，置了就是假 hot。声明账每参数至多一
-     * 份且幂等（R4）：节点 re-init 重复 register_hot 不再每次 +1
-     * 泄漏；disable 释放后再次 register_hot 可重新声明。 */
+     * 置——冲突方未必真消费，置了就是假 hot。声明绑 owner 且
+     * 幂等（R4/R6）：同 owner 重复 register_hot 返回同一 token
+     * 不泄漏；释放须 param_disable_hot_reload_owned 出示 token，
+     * 匿名 disable 动不了这份声明。 */
     if (claimable && name) {
         pthread_mutex_lock(&g_mutex);
         ParamEntry* e = find_param(name);
-        if (e && !g_register_hot_claim[e - g_params]) {
-            g_register_hot_claim[e - g_params] = 1;
-            refresh_hot_locked(e);
-        }
+        int crc = e ? hot_claim_acquire_locked(e, owner, token_out)
+                    : ERR_NOT_FOUND;
         pthread_mutex_unlock(&g_mutex);
+        if (crc != ERR_OK && rc == ERR_OK) rc = crc;
     }
     return rc;
+}
+
+int param_register_float_hot(const char* name, double def, double min, double max,
+                             const char* desc) {
+    /* owner 取参数名前缀（节点名，如 control.pid_kp -> control）；
+     * 无前缀时用 "register"。token 不返回——要释放这份声明的
+     * 消费方用 owned 版拿 token，或以同 owner 调 owned 版取回。 */
+    char owner[PARAM_HOT_OWNER_LEN] = "register";
+    if (name) {
+        const char* dot = strchr(name, '.');
+        if (dot && dot > name &&
+            (size_t)(dot - name) < sizeof(owner)) {
+            memcpy(owner, name, (size_t)(dot - name));
+            owner[dot - name] = '\0';
+        }
+    }
+    return param_register_float_hot_owned(name, def, min, max, desc,
+                                          owner, NULL);
 }
 
 /* ── Get ─────────────────────────────────────────────────── */
@@ -619,12 +694,12 @@ int param_count(void) {
     return n;
 }
 
-/* 轮询账（R3 引用计数 + R4 register_hot 单例账）：每次 enable 是
- * 一份声明、配一次 disable，多消费方共用一参时一份撤销不误降级；
- * register_float_hot 的声明每参数至多一份、重复注册幂等不泄漏，
- * enable 账空时 disable 释放它。两账皆空且无回调账时 hot_reload
- * 落下，bridge 回执降级 restart-required。无声明时 disable 报错
- * ——账目对不上必须暴露，不静默当成功。 */
+/* 轮询账：匿名 enable/disable 引用计数 + owned 声明（R6）。
+ * 匿名账每次 enable 一份、配一次 disable，多消费方一份撤销不
+ * 误降级；但匿名 disable 只动匿名账——owned 声明（register_hot
+ * 与 enable_owned）必须出示 token 释放，任一调用方随手 disable
+ * 把别人的声明打掉正是 R5 两席点名的残面。无匿名声明时匿名
+ * disable 报错（即使 owned 声明在场），账目对不上必须暴露。 */
 int param_enable_hot_reload(const char* name) {
     if (!name) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
@@ -647,16 +722,53 @@ int param_disable_hot_reload(const char* name) {
     } else if (g_polling_refs[e - g_params] > 0) {
         g_polling_refs[e - g_params]--;
         refresh_hot_locked(e);
-    } else if (g_register_hot_claim[e - g_params]) {
-        /* enable 账已空时 disable 释放 register_hot 的单例声明
-         * （R4）：消费方停轮询后回执降级，之后 re-register_hot
-         * 可重新声明。 */
-        g_register_hot_claim[e - g_params] = 0;
-        refresh_hot_locked(e);
     } else {
-        fprintf(stderr, "[param] disable_hot_reload('%s') with no polling "
-                        "claim held — enable/disable unbalanced\n", name);
+        fprintf(stderr, "[param] disable_hot_reload('%s') with no "
+                        "anonymous polling claim held — owned claims "
+                        "need param_disable_hot_reload_owned(token)\n",
+                name);
         rc = ERR_INVALID_PARAM;
+    }
+    pthread_mutex_unlock(&g_mutex);
+    return rc;
+}
+
+/* owned 声明：同 owner 幂等返回同一 token；释放出示 token，
+ * token 不符 ERR_PERM 且声明保留。owner 名只作账目标识。 */
+int param_enable_hot_reload_owned(const char* name, const char* owner,
+                                  uint64_t* token_out) {
+    if (!name || !hot_owner_valid(owner) || !token_out)
+        return ERR_INVALID_PARAM;
+    *token_out = 0;
+    pthread_mutex_lock(&g_mutex);
+    ParamEntry* e = find_param(name);
+    int rc = e ? hot_claim_acquire_locked(e, owner, token_out)
+               : ERR_NOT_FOUND;
+    pthread_mutex_unlock(&g_mutex);
+    return rc;
+}
+
+int param_disable_hot_reload_owned(const char* name, uint64_t token) {
+    if (!name || token == 0) return ERR_INVALID_PARAM;
+    pthread_mutex_lock(&g_mutex);
+    ParamEntry* e = find_param(name);
+    int rc = ERR_PERM;
+    if (!e) {
+        rc = ERR_NOT_FOUND;
+    } else {
+        int idx = (int)(e - g_params);
+        for (int i = 0; i < PARAM_HOT_MAX_OWNERS; i++) {
+            if (g_hot_claims[idx][i].token == token) {
+                memset(&g_hot_claims[idx][i], 0, sizeof(HotClaim));
+                refresh_hot_locked(e);
+                rc = ERR_OK;
+                break;
+            }
+        }
+        if (rc != ERR_OK)
+            fprintf(stderr, "[param] disable_hot_reload_owned('%s') "
+                            "token does not match any claim — "
+                            "refusing (ERR_PERM)\n", name);
     }
     pthread_mutex_unlock(&g_mutex);
     return rc;

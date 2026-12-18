@@ -30,6 +30,52 @@ static int          g_schema_count = 0;
 
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+
+/* ── 重名注册契约（R6）──────────────────────────────────────
+ * 与 param 注册同口径：同名同身份幂等；未指定字段（NULL/空/
+ * type_id=0/qos 全零）可补齐；已指定字段冲突返回 ERR_BUSY 且
+ * 保留原条目、stderr 点名——不再静默覆盖改类型/改插件/改
+ * schema。description 是展示元数据，最后写入者胜（明说）。
+ * serializer 类型缓存是 serializer 注册表的镜像，权威在
+ * serializer 侧，本表只跟随通知、不独立判定冲突。 */
+static bool str_unspecified(const char* v) { return !v || !v[0]; }
+
+/* 身份列表比对：new 为 NULL/空 = 未指定（可保留旧值）；
+ * old 为空而 new 非空 = 补齐；两者非空须逐项相同。返回
+ * 0=一致或可补齐（*fill=1 表示需写入 new），-1=冲突。 */
+static int io_list_check(char old_list[][FLOW_REGISTRY_NAME_LEN],
+                         int old_count, const char** new_list,
+                         int* fill) {
+    *fill = 0;
+    int new_count = 0;
+    if (new_list) while (new_list[new_count]) new_count++;
+    if (new_count == 0) return 0;
+    if (new_count > FLOW_REGISTRY_MAX_IO) return -1;
+    for (int i = 0; i < new_count; i++)
+        if (strlen(new_list[i]) >= FLOW_REGISTRY_NAME_LEN) return -1;
+    if (old_count == 0) { *fill = 1; return 0; }
+    if (old_count != new_count) return -1;
+    for (int i = 0; i < new_count; i++)
+        if (strcmp(old_list[i], new_list[i]) != 0) return -1;
+    return 0;
+}
+
+static void io_list_fill(char list[][FLOW_REGISTRY_NAME_LEN], int* count,
+                         const char** src) {
+    *count = 0;
+    if (!src) return;
+    for (int i = 0; src[i] && *count < FLOW_REGISTRY_MAX_IO; i++)
+        snprintf(list[(*count)++], FLOW_REGISTRY_NAME_LEN, "%s", src[i]);
+}
+
+static int registry_conflict(const char* kind, const char* name,
+                             const char* field) {
+    fprintf(stderr, "[flow_registry] %s '%s' already registered with "
+                    "different %s — refusing to overwrite (ERR_BUSY)\n",
+            kind, name, field);
+    return ERR_BUSY;
+}
+
 /* ══════════════════════════════════════════════════════════ */
 /* Task Registry                                              */
 /* ══════════════════════════════════════════════════════════ */
@@ -43,12 +89,33 @@ int flow_registry_register_task(const char* name, const char* description,
 
     pthread_mutex_lock(&g_mutex);
 
-    /* Check for duplicates */
+    if (strlen(name) >= FLOW_REGISTRY_NAME_LEN ||
+        (plugin && strlen(plugin) >= FLOW_REGISTRY_PATH_LEN))
+        return ERR_INVALID_PARAM;
     for (int i = 0; i < g_task_count; i++) {
         if (strcmp(g_tasks[i].name, name) == 0) {
-            /* Update existing */
-            if (description) snprintf(g_tasks[i].description, 256, "%s", description);
-            if (plugin) snprintf(g_tasks[i].plugin, FLOW_REGISTRY_PATH_LEN, "%s", plugin);
+            TaskMeta* t = &g_tasks[i];
+            int fill_in = 0, fill_out = 0, fill_param = 0;
+            const char* bad = NULL;
+            if (!str_unspecified(plugin) && !str_unspecified(t->plugin) &&
+                strcmp(t->plugin, plugin) != 0) bad = "plugin";
+            else if (io_list_check(t->inputs, t->input_count, inputs,
+                                   &fill_in) < 0) bad = "inputs";
+            else if (io_list_check(t->outputs, t->output_count, outputs,
+                                   &fill_out) < 0) bad = "outputs";
+            else if (io_list_check(t->params, t->param_count, params,
+                                   &fill_param) < 0) bad = "params";
+            if (bad) {
+                pthread_mutex_unlock(&g_mutex);
+                return registry_conflict("task", name, bad);
+            }
+            if (description)
+                snprintf(t->description, 256, "%s", description);
+            if (!str_unspecified(plugin) && str_unspecified(t->plugin))
+                snprintf(t->plugin, FLOW_REGISTRY_PATH_LEN, "%s", plugin);
+            if (fill_in) io_list_fill(t->inputs, &t->input_count, inputs);
+            if (fill_out) io_list_fill(t->outputs, &t->output_count, outputs);
+            if (fill_param) io_list_fill(t->params, &t->param_count, params);
             pthread_mutex_unlock(&g_mutex);
             return 0;
         }
@@ -106,11 +173,35 @@ int flow_registry_register_topic(const char* name, uint32_t type_id,
                                  const TopicQos* qos) {
     if (!name) return ERR_INVALID_PARAM;
 
+    if (strlen(name) >= FLOW_REGISTRY_NAME_LEN)
+        return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     for (int i = 0; i < g_topic_count; i++) {
         if (strcmp(g_topics[i].name, name) == 0) {
-            g_topics[i].type_id = type_id;
-            if (qos) g_topics[i].qos = *qos;
+            TopicMeta* t = &g_topics[i];
+            /* type_id=0 / qos=NULL 或全零 = 未指定，可补齐；
+             * 已指定且不同 = 冲突（launcher 以 0/NULL 登记
+             * topic 名不覆盖真实类型/QoS）。 */
+            bool qos_specified = qos && (qos->depth != 0 ||
+                qos->policy != 0 || qos->reliability != 0 ||
+                qos->deadline_ms != 0 || qos->lifespan_ms != 0 ||
+                qos->transport != 0);
+            bool old_qos_specified = t->qos.depth != 0 ||
+                t->qos.policy != 0 || t->qos.reliability != 0 ||
+                t->qos.deadline_ms != 0 || t->qos.lifespan_ms != 0 ||
+                t->qos.transport != 0;
+            const char* bad = NULL;
+            if (type_id != 0 && t->type_id != 0 &&
+                t->type_id != type_id) bad = "type_id";
+            else if (qos_specified && old_qos_specified &&
+                     memcmp(&t->qos, qos, sizeof(TopicQos)) != 0)
+                bad = "qos";
+            if (bad) {
+                pthread_mutex_unlock(&g_mutex);
+                return registry_conflict("topic", name, bad);
+            }
+            if (type_id != 0 && t->type_id == 0) t->type_id = type_id;
+            if (qos_specified && !old_qos_specified) t->qos = *qos;
             pthread_mutex_unlock(&g_mutex);
             return 0;
         }
@@ -222,11 +313,18 @@ int flow_registry_register_schema(const char* topic, size_t struct_size,
                                   const char* type_name) {
     if (!topic || !type_name || struct_size == 0) return ERR_INVALID_PARAM;
 
+    if (strlen(topic) >= sizeof(g_schemas[0].topic) ||
+        strlen(type_name) >= sizeof(g_schemas[0].type_name))
+        return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     for (int i = 0; i < g_schema_count; i++) {
         if (strcmp(g_schemas[i].topic, topic) == 0) {
-            g_schemas[i].struct_size = struct_size;
-            snprintf(g_schemas[i].type_name, sizeof(g_schemas[i].type_name), "%s", type_name);
+            if (g_schemas[i].struct_size != struct_size ||
+                strcmp(g_schemas[i].type_name, type_name) != 0) {
+                pthread_mutex_unlock(&g_mutex);
+                return registry_conflict("schema", topic,
+                                         "struct_size/type_name");
+            }
             pthread_mutex_unlock(&g_mutex);
             return 0;
         }
@@ -277,10 +375,29 @@ int flow_registry_register_plugin(const char* name, const char* path,
                                   const char** tasks, const char** types) {
     if (!name) return ERR_INVALID_PARAM;
 
+    if (strlen(name) >= FLOW_REGISTRY_NAME_LEN ||
+        (path && strlen(path) >= FLOW_REGISTRY_PATH_LEN))
+        return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     for (int i = 0; i < g_plugin_count; i++) {
         if (strcmp(g_plugins[i].name, name) == 0) {
-            if (path) snprintf(g_plugins[i].path, FLOW_REGISTRY_PATH_LEN, "%s", path);
+            PluginMeta* pl = &g_plugins[i];
+            int fill_tasks = 0, fill_types = 0;
+            const char* bad = NULL;
+            if (!str_unspecified(path) && !str_unspecified(pl->path) &&
+                strcmp(pl->path, path) != 0) bad = "path";
+            else if (io_list_check(pl->tasks, pl->task_count, tasks,
+                                   &fill_tasks) < 0) bad = "tasks";
+            else if (io_list_check(pl->types, pl->type_count, types,
+                                   &fill_types) < 0) bad = "types";
+            if (bad) {
+                pthread_mutex_unlock(&g_mutex);
+                return registry_conflict("plugin", name, bad);
+            }
+            if (!str_unspecified(path) && str_unspecified(pl->path))
+                snprintf(pl->path, FLOW_REGISTRY_PATH_LEN, "%s", path);
+            if (fill_tasks) io_list_fill(pl->tasks, &pl->task_count, tasks);
+            if (fill_types) io_list_fill(pl->types, &pl->type_count, types);
             pthread_mutex_unlock(&g_mutex);
             return 0;
         }

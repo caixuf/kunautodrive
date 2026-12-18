@@ -1075,6 +1075,9 @@ target_link_libraries(test_new_modules flowengine_core m)
 add_dependencies(test_new_modules msg_codegen)
 target_include_directories(test_new_modules PRIVATE ${GEN_DIR}
                                                     modules/adas_nodes)
+# 漂移门禁定位存量 config/ 用源目录，不绑 CTest cwd 猜测（⑤ R6）
+target_compile_definitions(test_new_modules PRIVATE
+    KUN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 add_test(NAME new_module_tests COMMAND test_new_modules)
 set_tests_properties(new_module_tests PROPERTIES TIMEOUT 10)
