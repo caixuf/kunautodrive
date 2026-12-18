@@ -169,7 +169,7 @@ static void test_traffic_density_serialize_when_disabled(void) {
 
 /* ── Test: D3-3 时段 / 区域窗解析 + 非法窗跳过 + 序列化不丢字段 ── */
 static void test_traffic_density_parse_windows(void) {
-    TEST("traffic_density: time_windows/zones 解析，非法窗跳过，序列化保留");
+    TEST("traffic_density: time_windows/zones 解析，序列化保留；非法窗拒绝（R6）");
     const char* path = "/tmp/_td_windows.json";
     write_file(path,
         "{\"name\":\"td_windows\",\"actors\":[],"
@@ -177,9 +177,7 @@ static void test_traffic_density_parse_windows(void) {
             "\"cars_per_km\":12,"
             "\"time_windows\":["
                 "{\"start\":0,\"end\":30,\"multiplier\":0.5},"
-                "{\"start\":30,\"end\":60,\"multiplier\":1.5},"
-                "{\"start\":60,\"end\":50,\"multiplier\":2.0},"
-                "{\"start\":70,\"end\":80}"
+                "{\"start\":30,\"end\":60,\"multiplier\":1.5}"
             "],"
             "\"zones\":["
                 "{\"start\":0,\"end\":100,\"multiplier\":2.0}"
@@ -190,7 +188,7 @@ static void test_traffic_density_parse_windows(void) {
     if (!sc) { unlink(path); return; }
 
     ASSERT(sc->traffic_density.time_window_count == 2,
-           "invalid windows (end<start / missing multiplier) must be skipped, got %d",
+           "two valid windows expected, got %d",
            sc->traffic_density.time_window_count);
     ASSERT(sc->traffic_density.time_windows[0].start == 0.0 &&
            sc->traffic_density.time_windows[0].end == 30.0 &&
@@ -213,6 +211,28 @@ static void test_traffic_density_parse_windows(void) {
         free(js);
     }
     scenario_free(sc);
+
+    /* ⑩ R6: 在场非法窗拒绝加载，不静默跳窗——end<start、缺字段、
+     * multiplier 巨值、zone 巨跨度四形态。 */
+    const char* bad_windows[] = {
+        "{\"start\":60,\"end\":50,\"multiplier\":2.0}",
+        "{\"start\":70,\"end\":80}",
+        "{\"start\":0,\"end\":30,\"multiplier\":1e308}",
+        "{\"start\":-1e308,\"end\":1e308,\"multiplier\":2.0}",
+    };
+    for (size_t bi = 0; bi < sizeof(bad_windows) / sizeof(bad_windows[0]);
+         bi++) {
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "{\"name\":\"td_badwin\",\"actors\":[],"
+                 "\"traffic_density\":{\"cars_per_km\":12,"
+                 "\"time_windows\":[%s]}}", bad_windows[bi]);
+        write_file(path, buf);
+        ScenarioConfig* bad = scenario_load(path);
+        ASSERT(bad == NULL,
+               "invalid density window %zu must refuse load", bi);
+        if (bad) scenario_free(bad);
+    }
     unlink(path);
     PASS();
 }

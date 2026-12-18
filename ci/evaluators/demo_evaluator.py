@@ -2954,7 +2954,7 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
     # max_duration_s=1e308 旧口径直接 defeats fault 窗口门（run_s 巨值
     # 使远期 fault 照常放行）；density 五字段 1e308 钳 INT_MAX 进 spawn。
     _crit0 = scenario.get("pass_criteria")
-    if _crit0 is not None:
+    if "pass_criteria" in scenario:  # ⑩ R6: null 在场与 loader 同拒，不当缺失
         if not isinstance(_crit0, dict):
             issues.append("pass_criteria is not an object")
         else:
@@ -2962,7 +2962,7 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
                                  ("min_avg_speed_mps", 0.0, 55.0),
                                  ("min_distance_m", 0.0, 1e6)):
                 _v = _crit0.get(_k)
-                if _v is not None and (isinstance(_v, bool) or
+                if _k in _crit0 and (isinstance(_v, bool) or
                                        not isinstance(_v, (int, float)) or
                                        not (_lo < float(_v) <= _hi
                                             if _k == "max_duration_s"
@@ -2973,7 +2973,7 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
                                   f"pass_criteria.{_k} {_v!r} out of "
                                   f"range [{_lo},{_hi}]")
     _td = scenario.get("traffic_density")
-    if _td is not None:
+    if "traffic_density" in scenario:  # ⑩ R6: null 在场与 loader 同拒
         if not isinstance(_td, dict):
             issues.append("traffic_density is not an object")
         else:
@@ -2985,7 +2985,7 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
                     ("npc_speed_mps", 0.0, 55.0, False),
                     ("pedestrian_ratio", 0.0, 1.0, False)):
                 _v = _td.get(_k)
-                if _v is None:
+                if _k not in _td:
                     continue
                 if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
                         or not (_lo <= float(_v) <= _hi) \
@@ -2993,6 +2993,38 @@ def scenario_declaration_issues(scenario: dict | None) -> list[str]:
                     issues.append(f"traffic_density.{_k} {_v!r} out of "
                                   f"range [{_lo},{_hi}]"
                                   + (" (integer)" if _int else ""))
+        # ⑩ R6: density 窗数值面与 loader/traffic_density_window_valid
+        # 同口径——multiplier=1e308、zone start=-1e308/end=1e308 旧口径
+        # 照常进配置，combined scale 相乘溢出 inf。帽：start/end
+        # [0,1e6]（时段 s / 区域 m 共用）、multiplier [0,100]。
+        if isinstance(_td, dict):
+            for _wk in ("time_windows", "zones"):
+                if _wk not in _td:
+                    continue
+                _wins = _td.get(_wk)
+                if not isinstance(_wins, list):
+                    issues.append(f"traffic_density.{_wk} is not an array")
+                    continue
+                for _wi, _w in enumerate(_wins):
+                    if not isinstance(_w, dict):
+                        issues.append(
+                            f"traffic_density.{_wk}[{_wi}] is not an object")
+                        continue
+                    _vals = {}
+                    for _k, _hi in (("start", 1e6), ("end", 1e6),
+                                    ("multiplier", 100.0)):
+                        _v = _w.get(_k)
+                        if _k not in _w or isinstance(_v, bool) or \
+                                not isinstance(_v, (int, float)) or \
+                                not (0.0 <= float(_v) <= _hi):
+                            issues.append(
+                                f"traffic_density.{_wk}[{_wi}].{_k} {_v!r} "
+                                f"out of range [0,{_hi:g}]")
+                        else:
+                            _vals[_k] = float(_v)
+                    if len(_vals) == 3 and _vals["end"] < _vals["start"]:
+                        issues.append(
+                            f"traffic_density.{_wk}[{_wi}] end < start")
     _fault = scenario.get("fault_injection")
     if _fault is not None:
         # ⑩ R5: 空/纯空白串与 loader/flowsim 同口径 = 未声明（旧
@@ -3060,7 +3092,11 @@ def parse_fault_spec(spec: str) -> tuple[list[dict], str | None]:
             return [], f"rule {seg!r} has an invalid topic"
         timing = []
         for _p in parts[1:]:
-            if not _p.isdigit() or len(_p) > 10 or int(_p) > 86400000:
+            # ⑩ R6: ASCII 数字集——str.isdigit() 放行 Unicode 数字
+            # （阿拉伯-印度数字 int() 照转），与 C 侧两处口径分叉。
+            if not _p or len(_p) > 10 or \
+                    any(c not in "0123456789" for c in _p) or \
+                    int(_p) > 86400000:
                 return [], f"rule {seg!r} has invalid timing {_p!r} " \
                            "(want digits, <=86400000)"
             timing.append(int(_p))
@@ -3681,7 +3717,18 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     if invariant_match.group(12) is not None:
                         _by_rule = [int(x) for x in
                                     invariant_match.group(12).split(",")]
-                        if len(_by_rule) != len(_rules):
+                        if sum(_by_rule) != int(invariant_match.group(8)):
+                            # ⑩ R6: 总和与 fault_dropped 对账——
+                            # by_rule=5,5 而总数 0 时沉默 topic 靠
+                            # 伪造归因假过（架构席亲跑）。
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: marker "
+                                "fault_dropped_by_rule sums to "
+                                f"{sum(_by_rule)} but fault_dropped="
+                                f"{invariant_match.group(8)} — per-rule "
+                                "attribution contradicts the total")
+                            _by_rule = None
+                        elif len(_by_rule) != len(_rules):
                             failures.append(
                                 "INCONCLUSIVE [fault occurrence]: marker "
                                 "fault_dropped_by_rule has "
@@ -3709,12 +3756,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                     _pubs.append(
                                         (_tm, float(_tp.get("pub", 0) or 0)))
                         _pubs.sort()
-                        # 基线：触发前 10s 内 pub 有增长（本来在动）
+                        # 基线临近性（⑩ R6）：pub 增长区间须结束在
+                        # 触发前 2.5s 内。旧口径触发前 10s 内曾增长
+                        # 即算基线——topic 触发前 7s 已沉默、dropped=0
+                        # 仍判发生（两席亲跑），是沉默假过的时间变体：
+                        # 证明曾经活过 ≠ 证明死于 fault。
                         _pre = [(t, pub) for t, pub in _pubs
-                                if _after - 10.0 <= t <= _after]
-                        _baseline = (len(_pre) >= 2
-                                     and _pre[-1][0] - _pre[0][0] >= 0.5
-                                     and _pre[-1][1] > _pre[0][1])
+                                if t <= _after]
+                        _baseline = any(
+                            _pre[_j][1] > _pre[_j - 1][1]
+                            and _pre[_j][0] >= _after - 2.5
+                            for _j in range(1, len(_pre)))
                         # 尾窗端点：起点样本取 <= 尾窗起点之末样本
                         # （不早于触发前 0.26s，防触发前增长误判），
                         # 终点取 <= fault 末端之末样本（永久取末样本）。
@@ -3757,9 +3809,10 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 "INCONCLUSIVE [fault occurrence]: topic "
                                 f"{_r['topic']} was silent in the fault "
                                 "window but showed no publishing baseline "
-                                "before the trigger — a topic that never "
-                                "published cannot prove the declared "
-                                "fault occurred")
+                                "immediately before the trigger — a topic "
+                                "that never published, or had already "
+                                "gone silent before the trigger, cannot "
+                                "prove the declared fault occurred")
                         else:
                             failures.append(
                                 "INCONCLUSIVE [fault occurrence]: no "

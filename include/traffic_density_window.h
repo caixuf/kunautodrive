@@ -33,7 +33,13 @@ static inline int traffic_density_window_valid(const TrafficDensityWindow* w) {
     if (!isfinite(w->start) || !isfinite(w->end) || !isfinite(w->multiplier))
         return 0;
     if (w->end < w->start) return 0;
-    if (w->multiplier < 0.0) return 0;
+    /* ⑩ R6 量程帽：multiplier=1e308 / start=-1e308,end=1e308 旧口径
+     * 照常合法，combined scale 两窗相乘溢出 inf 进 spawn。start/end
+     * 时段(s)/区域(m)共用 [0,1e6]，multiplier [0,100]（组合 ≤1e4
+     * 恒有限）；evaluator 声明检查同口径。 */
+    if (w->start < 0.0 || w->start > 1e6) return 0;
+    if (w->end < 0.0 || w->end > 1e6) return 0;
+    if (w->multiplier < 0.0 || w->multiplier > 100.0) return 0;
     return 1;
 }
 

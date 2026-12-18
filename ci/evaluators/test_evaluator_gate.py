@@ -1074,6 +1074,70 @@ def run_all_checks() -> int:
           not any("fault occurrence" in x or "not reconcilable" in x
                   for x in _f36), str(_f36)[:300])
 
+    print("\n[37] ⑩ R6 负例：基线临近/by_rule 总和/density 窗/null/语法")
+    # 早停 topic：pub 仅 0->1s 增长、触发 8s 前已沉默 7s、dropped=0
+    _f37 = _score34(_scn_fault,
+                    _fault_samples(lambda i: min(i, 1) * 10),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("topic silent long before trigger cannot prove fault",
+          any("no publishing baseline" in x for x in _f37), str(_f37)[:300])
+    # 临近增长对照：7->8s 仍增长后停滞 -> 成立
+    _f37 = _score34(_scn_fault,
+                    _fault_samples(lambda i: min(i, 8) * 10),
+                    _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("growth immediately before trigger proves fault",
+          not any("fault occurrence" in x for x in _f37), str(_f37)[:300])
+    # by_rule 总和与总数矛盾：5,5 vs fault_dropped=0，沉默第二条
+    _f37 = _score34(_scn36, _samples36, _log_with(
+        _marker36.replace("fault_dropped=5", "fault_dropped=0")
+                 .replace("fault_dropped_by_rule=5,0",
+                          "fault_dropped_by_rule=5,5")))
+    check("by_rule sum contradicting total is INCONCLUSIVE",
+          any("sums to" in x for x in _f37), str(_f37)[:300])
+    # density 窗巨值 / null 字段 / Unicode 数字 timing
+    for _label, _scn37 in [
+            ("density window multiplier 1e308",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": {"time_windows": [
+                  {"start": 0, "end": 30, "multiplier": 1e308}]}}),
+            ("density zone giant span",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": {"zones": [
+                  {"start": -1e308, "end": 1e308, "multiplier": 2.0}]}}),
+            ("density window missing multiplier",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": {"time_windows": [
+                  {"start": 0, "end": 30}]}}),
+            ("pass_criteria null field",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "pass_criteria": {"max_duration_s": None}}),
+            ("traffic_density null field",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": {"cars_per_km": None}}),
+            ("traffic_density null block",
+             {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+              "traffic_density": None}),
+            ("fault unicode digits",
+             {"name": "decl", "duration_s": 20,
+              "fault_injection": "sensor/lidar:\u0668\u0660\u0660\u0660",
+              "actors": [{"id": 0, "type": "car"}]})]:
+        _f37 = _score34(_scn37, _one_car, _log_with(
+            "[INV] summary total=0 scenario=decl actors=1 roads=2\n"))
+        check(f"declaration with {_label} is INCONCLUSIVE",
+              any("not reconcilable" in x for x in _f37), str(_f37)[:300])
+    # 合法 density 窗不误报
+    _f37 = _score34(
+        {"name": "decl", "actors": [{"id": 0, "type": "car"}],
+         "traffic_density": {"cars_per_km": 12,
+                             "time_windows": [{"start": 0, "end": 30,
+                                               "multiplier": 0.5}],
+                             "zones": [{"start": 0, "end": 100,
+                                        "multiplier": 2.0}]}},
+        _one_car, _log_with(
+            "[INV] summary total=0 scenario=decl actors=1 roads=2\n"))
+    check("legal density windows not flagged",
+          not any("not reconcilable" in x for x in _f37), str(_f37)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

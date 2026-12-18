@@ -123,9 +123,16 @@ int fault_inject_init(const char* spec, uint64_t start_us) {
     int n = 0;
     char* save = NULL;
     for (char* seg = strtok_r(buf, ";", &save); seg; seg = strtok_r(NULL, ";", &save)) {
-        /* 允许空白分隔，便于 shell/CI 里换行书写 */
+        /* 允许段首尾空白分隔（⑩ R6 三方定案：段外空白容忍、
+         * 段内空白拒绝；旧口径尾随空格 evaluator/flowsim 容忍、
+         * 此处 timing 带空格拒绝，口径分叉）。 */
         while (*seg == ' ' || *seg == '\t') seg++;
         if (!*seg) continue;
+        {
+            size_t sl = strlen(seg);
+            while (sl > 0 && (seg[sl - 1] == ' ' || seg[sl - 1] == '\t'))
+                seg[--sl] = '\0';
+        }
         if (n >= FAULT_INJECT_MAX_RULES) {
             LOG_WARN("fault_inject", "rule table full (%d), ignoring rest of spec",
                      FAULT_INJECT_MAX_RULES);

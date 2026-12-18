@@ -391,26 +391,30 @@ static void resolve_map_reference(cJSON* scenario, const char* scenario_path) {
 /* ── 公共 API ─────────────────────────────────────────────── */
 
 /* D3-3：解析 traffic_density 的时段 / 区域窗数组。
- * 元素 {start, end, multiplier}；单条非法（缺字段/end<start/负倍率）跳过，
- * 不让一个坏窗口阻塞整个场景加载（与 traffic_density 其余字段同策略）。 */
+ * 元素 {start, end, multiplier}。⑩ R6: 在场即严格——非数组/非对象/
+ * 缺字段/非数值/超量程（multiplier>100、start/end 出 [0,1e6]）/
+ * 超容量一律返回 -1 拒绝加载，不再静默跳窗（声明的窗没生效而场景
+ * 照常 PASS 与 density 其余字段 fail-closed 口径不一致，两席亲跑
+ * multiplier=1e308 照常进配置）。arr 缺席（NULL）返回 0。 */
 static int parse_density_windows(const cJSON* arr,
                                  TrafficDensityWindow* out, int cap) {
-    if (!cJSON_IsArray(arr) || !out || cap <= 0) return 0;
+    if (!arr) return 0;
+    if (!cJSON_IsArray(arr) || !out || cap <= 0) return -1;
     int n = 0;
     const cJSON* item = NULL;
     cJSON_ArrayForEach(item, arr) {
-        if (n >= cap) break;
-        if (!cJSON_IsObject(item)) continue;
+        if (n >= cap) return -1;
+        if (!cJSON_IsObject(item)) return -1;
         const cJSON* j_start = cJSON_GetObjectItemCaseSensitive(item, "start");
         const cJSON* j_end   = cJSON_GetObjectItemCaseSensitive(item, "end");
         const cJSON* j_mult  = cJSON_GetObjectItemCaseSensitive(item, "multiplier");
         if (!cJSON_IsNumber(j_start) || !cJSON_IsNumber(j_end) ||
-            !cJSON_IsNumber(j_mult)) continue;
+            !cJSON_IsNumber(j_mult)) return -1;
         TrafficDensityWindow w = {
             j_start->valuedouble, j_end->valuedouble, j_mult->valuedouble };
         /* 合法性判据与运行时 scale 共用（include/traffic_density_window.h），
          * 不再各写一套"负倍率怎么办"。 */
-        if (!traffic_density_window_valid(&w)) continue;
+        if (!traffic_density_window_valid(&w)) return -1;
         out[n++] = w;
     }
     return n;
@@ -758,13 +762,19 @@ ScenarioConfig* scenario_load(const char* path) {
                       "of range in '%s' — refusing", path);
             scenario_free(sc); cJSON_Delete(root); return NULL;
         }
-        /* D3-3：时段 / 区域密度窗（可选；解析失败 = 用基线密度） */
+        /* D3-3：时段 / 区域密度窗（可选；在场非法拒绝，见上） */
         sc->traffic_density.time_window_count = parse_density_windows(
             cJSON_GetObjectItemCaseSensitive(jtd, "time_windows"),
             sc->traffic_density.time_windows, SCENARIO_MAX_DENSITY_WINDOWS);
         sc->traffic_density.zone_count = parse_density_windows(
             cJSON_GetObjectItemCaseSensitive(jtd, "zones"),
             sc->traffic_density.zones, SCENARIO_MAX_DENSITY_WINDOWS);
+        if (sc->traffic_density.time_window_count < 0 ||
+            sc->traffic_density.zone_count < 0) {
+            LOG_ERROR("scenario", "traffic_density window out of "
+                      "range in '%s' — refusing", path);
+            scenario_free(sc); cJSON_Delete(root); return NULL;
+        }
     }
 
     /* route（可选）：导航路线主动变道指令，按 trigger_x 触发，与障碍物无关。
