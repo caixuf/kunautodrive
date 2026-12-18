@@ -730,6 +730,56 @@ def run_all_checks() -> int:
     check("score does not FAIL on lane-center targets",
           not any("off-grid" in x for x in _f_og_ok), str(_f_og_ok)[:240])
 
+    print("\n[32] ⑩ 世界完整性：invariant marker 缺失 / 声明 actor 没进世界必须 FAIL")
+    import os as _os
+    import tempfile as _tf
+    _prev_pipe = _os.environ.get("FLOW_PIPELINE")
+    _os.environ["FLOW_PIPELINE"] = str(ROOT / "config" / "pipeline.json")
+    _scn32 = {"actors": [{"type": "car"}, {"type": "car"}, {"type": "pedestrian"}]}
+    _samples32 = [_mk(10 + i * 3, -1.75, 12.0, 0.0, i * 0.25) for i in range(20)]
+    for _s in _samples32:
+        _s["metrics"]["scene"]["entities"] = [
+            {"id": 1, "type": "car", "x": 40.0, "y": -1.75},
+            {"id": 2, "type": "car", "x": 60.0, "y": -1.75},
+            {"id": 3, "type": "pedestrian", "x": 30.0, "y": 3.0},
+        ]
+    with _tf.NamedTemporaryFile("w", suffix=".log", delete=False) as _lf:
+        _lf.write("[INV] summary total=0 (spatial+motion+temporal)\n")
+        _log_ok = Path(_lf.name)
+    _f32, _, _s32 = de.score(_samples32, _log_ok, criteria=dict(_ZERO_CRIT),
+                             scenario_name="world-ok", expected_edges=[],
+                             road=None, scenario=_scn32)
+    check("marker present + all declared actors in world → no world-integrity FAIL",
+          not any("world integrity" in x or "flowsim_invariant_marker" in x
+                  for x in _f32), str(_f32)[:240])
+    check("observed entity peak recorded in summary",
+          _s32.get("observed_entity_max_by_layer") == {"vehicle": 2, "vru": 1, "static": 0},
+          str(_s32.get("observed_entity_max_by_layer")))
+    _f32b, _, _ = de.score(_samples32, ROOT / "does-not-exist.log",
+                           criteria=dict(_ZERO_CRIT), scenario_name="world-nolog",
+                           expected_edges=[], road=None, scenario=_scn32)
+    check("missing [INV] marker FAILs (flowsim may not have run)",
+          any("flowsim_invariant_marker" in x for x in _f32b), str(_f32b)[:240])
+    _samples32c = [_mk(10 + i * 3, -1.75, 12.0, 0.0, i * 0.25) for i in range(20)]
+    for _s in _samples32c:
+        _s["metrics"]["scene"]["entities"] = [
+            {"id": 1, "type": "car", "x": 40.0, "y": -1.75},
+        ]
+    _f32c, _, _ = de.score(_samples32c, _log_ok, criteria=dict(_ZERO_CRIT),
+                           scenario_name="world-short", expected_edges=[],
+                           road=None, scenario=_scn32)
+    check("declared actors missing from world FAIL (vehicle + vru)",
+          sum("world integrity" in x for x in _f32c) == 2, str(_f32c)[:300])
+    _f32d, _, _ = de.score(_samples32, ROOT / "does-not-exist.log",
+                           criteria=dict(_ZERO_CRIT), scenario_name="world-synth",
+                           expected_edges=[], road=None, scenario=None)
+    check("synthetic samples without declared scenario are exempt from marker gate",
+          not any("flowsim_invariant_marker" in x for x in _f32d), str(_f32d)[:240])
+    if _prev_pipe is None:
+        _os.environ.pop("FLOW_PIPELINE", None)
+    else:
+        _os.environ["FLOW_PIPELINE"] = _prev_pipe
+
     print(f"\n{'='*52}")
     print(f"gate self-test: {_passed} passed, {_failed} failed")
     print(f"{'='*52}")

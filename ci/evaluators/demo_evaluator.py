@@ -3322,6 +3322,16 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
     invariant_match = re.search(r"\[INV\]\s*summary\s*total=(\d+)", log_text)
     if not invariant_match:
         invariant_match = re.search(r"\[INVARIANT_FAILED\]\s*total=(\d+)", log_text)
+    if not invariant_match and isinstance(scenario, dict) and pipeline_has_node("flowsim"):
+        # ⑩ 第一刀：声明了场景且 pipeline 有 flowsim，invariant summary
+        # marker 却缺失 = flowsim 没跑完/init 拒绝/cleanup 没走到/日志丢了。
+        # 旧行为无 else 放行，空/降级世界照样可能 PASS。无法判定 ≠ 通过。
+        # 前置 scenario 声明：合成样本单测（scenario=None）不适用此门。
+        failures.append(
+            "INCONCLUSIVE [flowsim_invariant_marker]: [INV] summary marker missing "
+            "from launcher log — flowsim may not have run, init may have been "
+            "refused, or the log was lost; world integrity is unverified"
+        )
     if invariant_match and int(invariant_match.group(1)) > 0:
         failures.append(
             f"flowsim invariant failed: total={invariant_match.group(1)} "
@@ -4336,6 +4346,35 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     f"{declared_actor_vehicles} declared actors) — the spawn count "
                     f"is not corroborated by scene/frame truth"
                 )
+    # ── ⑩ 世界完整性：声明 actor 必须真的进世界（entities 对账）──
+    # 场景声明的 actors[] 按层与 scene/frame 真值实体的全程峰值对账：
+    # 某层峰值 < 声明数 = 有 actor 没 spawn 进世界（加载降级/空世界假绿）。
+    # 取峰值不用末帧：NPC 会 recycle/消失，末帧偏低不代表没进过世界。
+    # traffic_density 补给只会让峰值更高，不影响下限判定。
+    observed_entity_max_by_layer: dict[str, int] = {"vehicle": 0, "vru": 0, "static": 0}
+    for m in series:
+        layer_counts: dict[str, int] = {"vehicle": 0, "vru": 0, "static": 0}
+        for e in m.get("entities") or []:
+            if not isinstance(e, dict):
+                continue
+            layer = TRUTH_LAYER_FOR_TYPE.get(str(e.get("type", "")).lower())
+            if layer in layer_counts:
+                layer_counts[layer] += 1
+        for layer, n in layer_counts.items():
+            if n > observed_entity_max_by_layer[layer]:
+                observed_entity_max_by_layer[layer] = n
+    if isinstance(scenario, dict):
+        for layer in ("vehicle", "vru", "static"):
+            declared_n = scenario_layer_counts.get(layer, 0)
+            observed_n = observed_entity_max_by_layer[layer]
+            if declared_n > 0 and observed_n < declared_n:
+                failures.append(
+                    f"world integrity: scenario declares {declared_n} {layer} actor(s) "
+                    f"but scene/frame truth never held more than {observed_n} {layer} "
+                    f"entit{'y' if observed_n == 1 else 'ies'} — declared actors did "
+                    f"not all enter the world (degraded/empty world?)"
+                )
+
     # ── 方向三：NPC 变道/加塞完成可观测 ──
     # 场景声明 expect_npc_lane_change ⇒ 必须看到 scene.npc.lane_changes_completed>=1。
     # 只看 ai_state 曾经等于 LaneChange 会漏掉"置了状态但一帧中止"的旧缺陷
@@ -4706,6 +4745,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         "liveness": {k: {"unique": v["unique"], "dead": v["dead"]}
                      for k, v in liveness.items()},
         "scenario_actor_counts": scenario_layer_counts,
+        # ⑩ 世界完整性对账的观测侧（全程峰值，按层）。
+        "observed_entity_max_by_layer": observed_entity_max_by_layer,
         # D3-2: traffic_density 自动补给结果（0 = 场景未声明，或声明了但没落进世界）。
         # 记进 summary 使 baseline/回归能覆盖"密度场景真的补给了 NPC"这件事。
         "traffic_density_cars_per_km": declared_cars_per_km,

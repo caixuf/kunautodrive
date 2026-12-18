@@ -3780,6 +3780,24 @@ static const char* s_outputs[] = {
 
 extern NodePlugin s_plugin;
 
+/* physics_model 合法集（⑩ 第一刀 fail-closed）：未知值/不可用模型一律拒绝
+ * 启动，不再静默落 kinematic —— 拼写错误跑出的世界不是声明的世界。 */
+static bool physics_model_known(const char* m) {
+    return m && (strcmp(m, "kinematic") == 0 || strcmp(m, "dynamic") == 0 ||
+                 strcmp(m, "pacejka") == 0 || strcmp(m, "jolt3d") == 0);
+}
+static bool physics_model_available(const char* m) {
+    if (!physics_model_known(m)) return false;
+    if (strcmp(m, "jolt3d") == 0) {
+#if defined(FLOW_HAS_JOLT) && FLOW_HAS_JOLT
+        return true;
+#else
+        return false;
+#endif
+    }
+    return true;
+}
+
 static int flowsim_init(MessageBus* bus, Transport* transport,
                         DiscoveryManager* discovery, Scheduler* scheduler,
                         const char* params_json) {
@@ -3807,10 +3825,16 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
     g.ai_cfg.same_lane_tol = 2.0;
     g.ai_cfg.look_ahead = 80.0;
 
-    /* 解析 params_json */
-    if (params_json) {
+    /* 解析 params_json。声明了 params 却解析失败 = 配置坏了，拒绝启动，
+     * 不再静默用默认值跑一个没声明过的世界（⑩ fail-closed）。 */
+    if (params_json && params_json[0] != '\0') {
         cJSON* p = cJSON_Parse(params_json);
-        if (p) {
+        if (!p || !cJSON_IsObject(p)) {
+            LOG_ERROR("flowsim", "params_json is not a valid JSON object — refusing to start with defaults");
+            if (p) cJSON_Delete(p);
+            return -1;
+        }
+        {
             cJSON* j;
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "init_speed")) && cJSON_IsNumber(j))
                 g.init_speed = j->valuedouble;
@@ -3826,9 +3850,29 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                 g.start_s = j->valuedouble;
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "start_d")) && cJSON_IsNumber(j))
                 g.start_d = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "scenario_file")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "scenario_file"))) {
+                if (!cJSON_IsString(j) || !j->valuestring) {
+                    LOG_ERROR("flowsim", "scenario_file must be a string — refusing to start");
+                    cJSON_Delete(p);
+                    return -1;
+                }
                 strncpy(g.scenario_file, j->valuestring, sizeof(g.scenario_file) - 1);
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "physics_model")) && cJSON_IsString(j)) {
+            }
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "physics_model"))) {
+                if (!cJSON_IsString(j) || !j->valuestring ||
+                    !physics_model_known(j->valuestring)) {
+                    LOG_ERROR("flowsim",
+                              "unknown physics_model '%s' (valid: kinematic/dynamic/pacejka/jolt3d) — refusing to start",
+                              cJSON_IsString(j) && j->valuestring ? j->valuestring : "(non-string)");
+                    cJSON_Delete(p);
+                    return -1;
+                }
+                if (!physics_model_available(j->valuestring)) {
+                    LOG_ERROR("flowsim",
+                              "physics_model=jolt3d requested but this build has no FLOW_HAS_JOLT — refusing to silently run kinematic");
+                    cJSON_Delete(p);
+                    return -1;
+                }
                 strncpy(g.physics_model, j->valuestring, sizeof(g.physics_model) - 1);
                 g.physics_model[sizeof(g.physics_model) - 1] = '\0';
                 if (strcmp(g.physics_model, "dynamic") == 0) {
@@ -3839,13 +3883,9 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                              "(Pacejka 魔术公式轮胎；峰值受 μ·Fz 限制，可模拟湿滑路面，"
                              "见 CALIBRATION_GUIDE.md)");
                 } else if (strcmp(g.physics_model, "jolt3d") == 0) {
-#if defined(FLOW_HAS_JOLT) && FLOW_HAS_JOLT
+                    /* 可用性已在上方 physics_model_available 校验（无 Jolt 拒绝启动） */
                     LOG_INFO("flowsim", "physics_model=jolt3d selected "
                              "(Jolt 3D 6-DOF 刚体 + 四轮独立悬架 + Pacejka 联合滑移)");
-#else
-                    LOG_WARN("flowsim", "physics_model=jolt3d requested without FLOW_HAS_JOLT; falling back to kinematic");
-                    std::snprintf(g.physics_model, sizeof(g.physics_model), "%s", "kinematic");
-#endif
                 }
             }
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "enable_poisson_traffic")) && cJSON_IsBool(j))
@@ -3885,9 +3925,17 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
         }
     }
     if (!g.scenario) {
-        LOG_WARN("flowsim", "scenario_load failed for '%s' — using defaults",
-                 g.scenario_file[0] ? g.scenario_file : "(none)");
-        /* 分配一个空场景，ego 用默认值 */
+        if (g.scenario_file[0] != '\0') {
+            /* 声明了场景却加载失败（文件不存在/坏 JSON/字段非法）：拒绝启动。
+             * 旧行为 WARN 后跑空世界 return 0，判据可能照样绿（⑩ 第一刀）。 */
+            LOG_ERROR("flowsim",
+                      "scenario_load failed for '%s' — refusing to start an empty/default world",
+                      g.scenario_file);
+            return -1;
+        }
+        /* 未声明 scenario_file 是显式无场景模式（手动/单测），保留默认空世界，
+         * 但把口径说清：这不是任何场景的证据。 */
+        LOG_WARN("flowsim", "no scenario_file configured — default empty world (not a scenario run)");
         g.scenario = (ScenarioConfig*)calloc(1, sizeof(ScenarioConfig));
         g.scenario->ego.x = 0.0;
         g.scenario->ego.y = -1.75;
@@ -3993,7 +4041,9 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                     LOG_INFO("flowsim", "central route built: %d segments, %.0fm total",
                              g.route.count(), g.route.total_length());
                 } else {
-                    LOG_WARN("flowsim", "route build failed — NPC lane-follow off (straight fallback)");
+                    LOG_ERROR("flowsim",
+                              "route build failed (A* and endpoint-chain both) — refusing to run a road network with no route");
+                    return -1;
                 }
                 /* 压路建筑剔除（隧道上方建筑/数据瑕疵不参与碰撞） */
                 filter_buildings_over_roads();
@@ -4009,7 +4059,16 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                          "  2) 离线自检: ctest -R road_network (build/modules/adas_nodes)"
                          "  3) 库格式: file lib/libesminiRMLib.so 应为 ELF",
                          g.scenario_file);
+                LOG_ERROR("flowsim",
+                          "esmini road network failed to load for '%s' — refusing to run a degraded world",
+                          g.scenario_file);
+                return -1;
             }
+        } else {
+            LOG_ERROR("flowsim",
+                      "scenario→xodr conversion failed for '%s' — refusing to run without a road network",
+                      g.scenario_file);
+            return -1;
         }
     }
 
@@ -4415,7 +4474,15 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
 
     if (const char* env_pm = std::getenv("FLOWSIM_PHYSICS_MODEL")) {
         if (env_pm[0] != '\0') {
+            if (!physics_model_available(env_pm)) {
+                LOG_ERROR("flowsim",
+                          "FLOWSIM_PHYSICS_MODEL='%s' is unknown or unavailable in this build "
+                          "(valid: kinematic/dynamic/pacejka/jolt3d) — refusing to start",
+                          env_pm);
+                return -1;
+            }
             std::snprintf(g.physics_model, sizeof(g.physics_model), "%s", env_pm);
+            LOG_INFO("flowsim", "physics_model overridden by env: %s", g.physics_model);
         }
     }
 #if defined(FLOW_HAS_JOLT) && FLOW_HAS_JOLT
@@ -4450,8 +4517,10 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
     }
 #else
     if (strcmp(g.physics_model, "jolt3d") == 0) {
-        LOG_WARN("flowsim", "physics_model=jolt3d unavailable without FLOW_HAS_JOLT; using kinematic");
-        std::snprintf(g.physics_model, sizeof(g.physics_model), "%s", "kinematic");
+        /* params/env 两路都已校验可用性，走到这里说明口径被绕过 —— 拒绝，
+         * 不静默 kinematic（⑩ fail-closed）。 */
+        LOG_ERROR("flowsim", "physics_model=jolt3d unavailable without FLOW_HAS_JOLT — refusing to silently run kinematic");
+        return -1;
     }
 #endif
 
@@ -4467,8 +4536,14 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
     if (g.deterministic_dump_path[0]) {
         g.deterministic_dump = fopen(g.deterministic_dump_path, "w");
         if (!g.deterministic_dump) {
-            LOG_WARN("flowsim", "cannot open deterministic dump '%s'",
-                     g.deterministic_dump_path);
+            /* 声明了 dump 却打不开：确定性门禁的证据面不存在，拒绝启动
+             * 而不是 WARN 后让门禁靠文件缺失兜底（⑩ fail-closed）。 */
+            LOG_ERROR("flowsim", "cannot open deterministic dump '%s' — refusing to start",
+                      g.deterministic_dump_path);
+            flowsim_destroy(g.task_wrapper);
+            g.task_wrapper = nullptr;
+            s_plugin.taskbase = nullptr;
+            return -1;
         } else {
             LOG_INFO("flowsim", "deterministic dump → %s", g.deterministic_dump_path);
         }
