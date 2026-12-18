@@ -1,4 +1,6 @@
 #include "task_interface.h"
+#include "task_lifecycle_internal.h"
+#include "scheduler.h"
 #include "message_bus.h"
 #include "error_codes.h"
 #include "clock_service.h"
@@ -12,7 +14,19 @@
 
 /* ── 生命周期单一真相源（契约见 task_interface.h 文件头）────────
  * TaskBase.state 为唯一权威，转移表在此裁决；反射状态机 sm 只是
- * 投影，镜像被拒显式计数+日志，决策永不读 sm.current。 */
+ * 投影，镜像被拒显式计数后强制对齐，决策永不读 sm.current。
+ *
+ * 锁序（全局）：scheduler mutex > lifecycle_mutex > task mutex；
+ * trigger_mutex 只在 scheduler mutex 之下或单独持有，持 trigger
+ * 时可读 task mutex，不得反向。execute/cleanup/join/等 lease
+ * 一律在 lifecycle_mutex 外；SM 镜像回调与 initialize 在
+ * lifecycle_mutex 下运行，禁止重入生命周期 API。 */
+
+bool task_abi_valid(const TaskBase* task) {
+    return task && task->magic == TASK_BASE_MAGIC &&
+           task->abi_version == TASK_BASE_ABI_VERSION &&
+           task->struct_size == (uint32_t)sizeof(TaskBase);
+}
 
 const char* task_state_name(TaskState state) {
     switch (state) {
@@ -57,9 +71,21 @@ static EventId task_state_to_event(TaskState new_state) {
     }
 }
 
+static StateId task_state_to_sm(TaskState state) {
+    switch (state) {
+        case TASK_STATE_INITIALIZED: return SM_STATE_INITIALIZED;
+        case TASK_STATE_RUNNING:     return SM_STATE_RUNNING;
+        case TASK_STATE_STOPPING:    return SM_STATE_STOPPING;
+        case TASK_STATE_STOPPED:     return SM_STATE_STOPPED;
+        case TASK_STATE_ERROR:       return SM_STATE_ERROR;
+        default:                     return SM_STATE_UNKNOWN;
+    }
+}
+
 /* Caller must hold task->lifecycle_mutex.  SM callbacks (guard/entry)
  * run under it: they must not call lifecycle APIs (task_start/stop/
- * transition) re-entrantly.  No in-tree task registers such callbacks. */
+ * restart/transition) re-entrantly.  No in-tree task registers such
+ * callbacks. */
 static int transition_locked(TaskBase* task, TaskState new_state) {
     pthread_mutex_lock(&task->mutex);
     TaskState old = task->state;
@@ -75,26 +101,43 @@ static int transition_locked(TaskBase* task, TaskState new_state) {
         return ERR_ILLEGAL_TRANSITION;
     }
     task->state = new_state;
+    /* Own-thread ownership ends at terminal landing: the thread is
+     * done, so the task may be registered to a scheduler or
+     * restarted without a stale dual-driver refusal.  Scheduler
+     * ownership (DISPATCH/OBSERVE) survives terminal states until
+     * unregister/destroy. */
+    if ((new_state == TASK_STATE_STOPPED || new_state == TASK_STATE_ERROR) &&
+        task->drive_owner == TASK_DRIVE_OWN_THREAD)
+        task->drive_owner = TASK_DRIVE_NONE;
     pthread_mutex_unlock(&task->mutex);
 
     /* Mirror into the reflective SM (projection only).  The standard
      * table (③) lacks INITIALIZED->STOPPED and STOPPING->ERROR, so a
-     * mirror rejection there is expected until ③ completes the table;
-     * count and log it instead of silently forking. */
+     * mirror rejection there is expected until ③ completes the table.
+     * R2: after counting the rejection, force-align the projection to
+     * the authoritative state so sm.current never lags/forks; the
+     * reject counter stays as the acceptance signal for ③.  Forced
+     * alignment does not run SM entry callbacks (projection only). */
     if (task->sm_enabled) {
         EventId ev = task_state_to_event(new_state);
         if (ev != SM_EVENT_NONE) {
             int rc = statem_send_event_ex(&task->sm, ev, task);
-            if (rc != ERR_OK) {
+            StateId want = task_state_to_sm(new_state);
+            if (rc != ERR_OK || task->sm.current != want) {
                 pthread_mutex_lock(&task->mutex);
                 task->sm_mirror_reject_count++;
                 uint32_t rejects = task->sm_mirror_reject_count;
                 pthread_mutex_unlock(&task->mutex);
                 fprintf(stderr,
                         "[task] '%s': SM mirror %s -> %s rejected rc=%d "
-                        "(mirror reject #%u; TaskState remains authoritative)\n",
+                        "(mirror reject #%u; projection force-aligned, "
+                        "TaskState remains authoritative)\n",
                         task->config.name, task_state_name(old),
                         task_state_name(new_state), rc, rejects);
+                task->sm.previous = task_state_to_sm(old);
+                task->sm.current = want;
+                task->sm.last_event = ev;
+                task->sm.entered_at_us = clock_now_monotonic_wall_us();
             }
         }
     }
@@ -102,7 +145,7 @@ static int transition_locked(TaskBase* task, TaskState new_state) {
 }
 
 int task_transition_state(TaskBase* task, TaskState new_state) {
-    if (!task) return ERR_INVALID_PARAM;
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&task->lifecycle_mutex);
     int rc = transition_locked(task, new_state);
     pthread_mutex_unlock(&task->lifecycle_mutex);
@@ -110,11 +153,200 @@ int task_transition_state(TaskBase* task, TaskState new_state) {
 }
 
 void task_note_execution_result(TaskBase* task, int ret) {
-    if (!task) return;
+    if (!task_abi_valid(task)) return;
     pthread_mutex_lock(&task->mutex);
     task->stats.execution_count++;
     if (ret != 0) task->stats.error_count++;
     pthread_mutex_unlock(&task->mutex);
+}
+
+/* ── Drive ownership ──────────────────────────────────── */
+
+int task_drive_claim(TaskBase* task, TaskDriveOwner owner,
+                     void* scheduler_ref, int entry_id) {
+    if (!task_abi_valid(task) || !scheduler_ref) return ERR_INVALID_PARAM;
+    if (owner != TASK_DRIVE_SCHEDULER_DISPATCH &&
+        owner != TASK_DRIVE_SCHEDULER_OBSERVE) return ERR_INVALID_PARAM;
+    pthread_mutex_lock(&task->lifecycle_mutex);
+    if (task->drive_owner != TASK_DRIVE_NONE) {
+        TaskDriveOwner cur = task->drive_owner;
+        pthread_mutex_unlock(&task->lifecycle_mutex);
+        fprintf(stderr,
+                "[task] '%s': drive ownership already held (%d), "
+                "refusing second driver (%d)\n",
+                task->config.name, (int)cur, (int)owner);
+        return ERR_BUSY;
+    }
+    task->drive_owner = owner;
+    task->drive_owner_ref = scheduler_ref;
+    task->drive_entry_id = entry_id;
+    pthread_mutex_unlock(&task->lifecycle_mutex);
+    return 0;
+}
+
+void task_drive_release(TaskBase* task, void* scheduler_ref) {
+    if (!task_abi_valid(task)) return;
+    pthread_mutex_lock(&task->lifecycle_mutex);
+    if ((task->drive_owner == TASK_DRIVE_SCHEDULER_DISPATCH ||
+         task->drive_owner == TASK_DRIVE_SCHEDULER_OBSERVE) &&
+        task->drive_owner_ref == scheduler_ref) {
+        task->drive_owner = TASK_DRIVE_NONE;
+        task->drive_owner_ref = NULL;
+        task->drive_entry_id = -1;
+    }
+    pthread_cond_broadcast(&task->lifecycle_cv);
+    pthread_mutex_unlock(&task->lifecycle_mutex);
+}
+
+TaskDriveOwner task_get_drive_owner(TaskBase* task) {
+    if (!task_abi_valid(task)) return TASK_DRIVE_NONE;
+    pthread_mutex_lock(&task->lifecycle_mutex);
+    TaskDriveOwner owner = task->drive_owner;
+    pthread_mutex_unlock(&task->lifecycle_mutex);
+    return owner;
+}
+
+/* ── Dispatch lease ───────────────────────────────────── */
+
+int task_dispatch_claim(TaskBase* task, void* scheduler_ref) {
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
+    pthread_mutex_lock(&task->lifecycle_mutex);
+    if (task->drive_owner != TASK_DRIVE_SCHEDULER_DISPATCH ||
+        task->drive_owner_ref != scheduler_ref) {
+        pthread_mutex_unlock(&task->lifecycle_mutex);
+        return ERR_BUSY;
+    }
+    pthread_mutex_lock(&task->mutex);
+    TaskState state = task->state;
+    bool should_stop = task->should_stop;
+    uint32_t in_flight = task->dispatch_in_flight;
+    pthread_mutex_unlock(&task->mutex);
+
+    if (in_flight > 0) {
+        pthread_mutex_unlock(&task->lifecycle_mutex);
+        return ERR_BUSY;
+    }
+    if (should_stop ||
+        (state != TASK_STATE_INITIALIZED && state != TASK_STATE_RUNNING)) {
+        /* Stop won the race (or terminal): execute must not run.
+         * Not counted as an illegal-transition attempt by the task;
+         * the scheduler counts the dropped dispatch. */
+        pthread_mutex_unlock(&task->lifecycle_mutex);
+        return ERR_ILLEGAL_TRANSITION;
+    }
+    if (state == TASK_STATE_INITIALIZED) {
+        int rc = transition_locked(task, TASK_STATE_RUNNING);
+        if (rc != 0) {
+            pthread_mutex_unlock(&task->lifecycle_mutex);
+            return rc;
+        }
+    }
+    pthread_mutex_lock(&task->mutex);
+    task->dispatch_in_flight = 1;
+    task->dispatch_thread = pthread_self();
+    task->dispatch_thread_valid = true;
+    pthread_mutex_unlock(&task->mutex);
+    pthread_mutex_unlock(&task->lifecycle_mutex);
+    return 0;
+}
+
+int task_ensure_initialized(TaskBase* task) {
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
+    pthread_mutex_lock(&task->mutex);
+    bool done = task->initialize_done;
+    pthread_mutex_unlock(&task->mutex);
+    if (done) return 0;
+
+    /* Lease (or start claim) guarantees a single initializer. */
+    int ret = 0;
+    if (task->vtable && task->vtable->initialize)
+        ret = task->vtable->initialize(task);
+    if (ret != 0) {
+        fprintf(stderr, "[task] '%s': initialize failed ret=%d, "
+                "landing ERROR (cleanup not called)\n",
+                task->config.name, ret);
+        task_note_execution_result(task, ret);
+        task_transition_state(task, TASK_STATE_ERROR);
+        return ret < 0 ? ret : ERR_INTERNAL;
+    }
+    pthread_mutex_lock(&task->mutex);
+    task->initialize_done = true;
+    pthread_mutex_unlock(&task->mutex);
+    return 0;
+}
+
+void task_dispatch_release(TaskBase* task, int exec_ret, bool ran_execute) {
+    if (!task_abi_valid(task)) return;
+
+    if (ran_execute) task_note_execution_result(task, exec_ret);
+
+    pthread_mutex_lock(&task->lifecycle_mutex);
+    pthread_mutex_lock(&task->mutex);
+    TaskState state = task->state;
+    bool initialize_done = task->initialize_done;
+    pthread_mutex_unlock(&task->mutex);
+
+    /* Landing: error always lands ERROR (never masked by STOPPING);
+     * success while STOPPING lands STOPPED; a claimed-but-not-run
+     * dispatch (gate denial / stop raced in) while STOPPING also
+     * lands STOPPED so task_stop never waits on a dangling state. */
+    TaskState target = TASK_STATE_UNKNOWN;
+    if (ran_execute && exec_ret != 0 &&
+        (state == TASK_STATE_RUNNING || state == TASK_STATE_STOPPING))
+        target = TASK_STATE_ERROR;
+    else if (state == TASK_STATE_STOPPING)
+        target = TASK_STATE_STOPPED;
+
+    if (target != TASK_STATE_UNKNOWN && initialize_done &&
+        task->vtable && task->vtable->cleanup) {
+        /* Cleanup outside lifecycle_mutex, lease still held so a
+         * concurrent task_stop keeps waiting for the landing. */
+        pthread_mutex_unlock(&task->lifecycle_mutex);
+        task->vtable->cleanup(task);
+        pthread_mutex_lock(&task->lifecycle_mutex);
+        pthread_mutex_lock(&task->mutex);
+        task->initialize_done = false;
+        pthread_mutex_unlock(&task->mutex);
+    }
+
+    if (target != TASK_STATE_UNKNOWN) {
+        pthread_mutex_lock(&task->mutex);
+        TaskState cur = task->state;
+        pthread_mutex_unlock(&task->mutex);
+        if (cur == TASK_STATE_RUNNING || cur == TASK_STATE_STOPPING)
+            transition_locked(task, target);
+    }
+
+    pthread_mutex_lock(&task->mutex);
+    if (task->dispatch_in_flight > 0) task->dispatch_in_flight--;
+    task->dispatch_thread_valid = false;
+    pthread_mutex_unlock(&task->mutex);
+    pthread_cond_broadcast(&task->lifecycle_cv);
+    pthread_mutex_unlock(&task->lifecycle_mutex);
+}
+
+int task_lifecycle_reset(TaskBase* task) {
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
+    pthread_mutex_lock(&task->lifecycle_mutex);
+    pthread_mutex_lock(&task->mutex);
+    TaskState state = task->state;
+    pthread_mutex_unlock(&task->mutex);
+    if (state != TASK_STATE_STOPPED && state != TASK_STATE_ERROR) {
+        pthread_mutex_unlock(&task->lifecycle_mutex);
+        return ERR_ILLEGAL_TRANSITION;
+    }
+    int rc = transition_locked(task, TASK_STATE_INITIALIZED);
+    if (rc == 0) {
+        pthread_mutex_lock(&task->mutex);
+        task->should_stop = false;
+        task->initialize_done = false;
+        task->thread_join_claimed = false;
+        if (task->drive_owner == TASK_DRIVE_OWN_THREAD)
+            task->drive_owner = TASK_DRIVE_NONE;
+        pthread_mutex_unlock(&task->mutex);
+    }
+    pthread_mutex_unlock(&task->lifecycle_mutex);
+    return rc;
 }
 
 /* ── Thread entry ─────────────────────────────────────── */
@@ -122,82 +354,93 @@ void task_note_execution_result(TaskBase* task, int ret) {
 static void* task_thread_fn(void* arg) {
     TaskBase* task = (TaskBase*)arg;
 
-    /* 设置线程名（调试友好 — 统一由基础设施层收口，各节点无需再手动 setname）*/
     flow_pal_thread_set_current_name(task->config.name);
 
-    /* State is already RUNNING: task_start claimed it atomically before
-     * pthread_create, so a stop racing initialize is seen below instead
-     * of being dropped by an INITIALIZED early-return. */
-    int final_ret = 0;
-    bool ran_execute = false;
-
-    if (task->vtable && task->vtable->initialize) {
-        int ret = task->vtable->initialize(task);
-        if (ret != 0) {
-            task_note_execution_result(task, ret);
-            task_transition_state(task, TASK_STATE_ERROR);
-            return NULL;
-        }
-    }
-
+    /* initialize already ran synchronously in task_start; state is
+     * RUNNING.  A stop racing thread creation is seen via
+     * should_stop/STOPPING and execute is skipped, cleanup still runs. */
     pthread_mutex_lock(&task->mutex);
-    /* 运行时长用 monotonic 墙钟：仿真时钟冻结/快进不得扭曲时长口径。 */
     task->stats.start_time = clock_now_monotonic_wall_us();
     bool stop_requested = task->should_stop ||
                           task->state == TASK_STATE_STOPPING;
     pthread_mutex_unlock(&task->mutex);
 
+    int final_ret = 0;
+    bool ran_execute = false;
     if (!stop_requested && task->vtable && task->vtable->execute) {
         ran_execute = true;
         final_ret = task->vtable->execute(task);
         task_note_execution_result(task, final_ret);
     }
 
-    if (task->vtable && task->vtable->cleanup) {
+    pthread_mutex_lock(&task->mutex);
+    bool initialize_done = task->initialize_done;
+    pthread_mutex_unlock(&task->mutex);
+    if (initialize_done && task->vtable && task->vtable->cleanup)
         task->vtable->cleanup(task);
-    }
 
     pthread_mutex_lock(&task->mutex);
+    task->initialize_done = false;
     uint64_t end = clock_now_monotonic_wall_us();
     if (task->stats.start_time > 0 && end > task->stats.start_time)
         task->stats.total_run_time += end - task->stats.start_time;
     TaskState cur = task->state;
     pthread_mutex_unlock(&task->mutex);
 
-    /* 落点：execute/initialize 失败 -> ERROR（含 STOPPING 期间出错，
-     * 错误不被停机吞掉）；正常结束/停机 -> STOPPED。已在终态
-     * （execute 自行转移）则吸收，不再二次转移。 */
     if (cur == TASK_STATE_RUNNING || cur == TASK_STATE_STOPPING) {
         task_transition_state(task, (ran_execute && final_ret != 0)
                                         ? TASK_STATE_ERROR
                                         : TASK_STATE_STOPPED);
     }
-
     return NULL;
 }
 
 /* ── Public API ───────────────────────────────────────── */
 
-int task_base_init(TaskBase* task, const TaskInterface* vtable, const TaskConfig* config) {
-    if (!task || !vtable || !config) return ERR_INVALID_PARAM;
+int task_base_init(TaskBase* task, const TaskInterface* vtable,
+                   const TaskConfig* config) {
+    if (!task || !config) return ERR_INVALID_PARAM;
+
+    if (task->magic == TASK_BASE_MAGIC) {
+        if (!task_abi_valid(task)) {
+            fprintf(stderr, "[task_base_init] ABI mismatch "
+                    "(version/size), refusing to touch old-layout task\n");
+            return ERR_INVALID_PARAM;
+        }
+        /* Re-init of a live task would memset its mutexes/lease:
+         * refuse while running, registered, or holding a lease. */
+        pthread_mutex_lock(&task->lifecycle_mutex);
+        pthread_mutex_lock(&task->mutex);
+        bool live = task->state == TASK_STATE_RUNNING ||
+                    task->state == TASK_STATE_STOPPING ||
+                    task->dispatch_in_flight > 0 ||
+                    task->thread_joinable ||
+                    task->drive_owner != TASK_DRIVE_NONE;
+        pthread_mutex_unlock(&task->mutex);
+        pthread_mutex_unlock(&task->lifecycle_mutex);
+        if (live) {
+            fprintf(stderr, "[task_base_init] '%s': task still live/"
+                    "registered, refusing re-init\n", task->config.name);
+            return ERR_BUSY;
+        }
+        statem_cleanup(&task->sm);
+        pthread_cond_destroy(&task->lifecycle_cv);
+        pthread_mutex_destroy(&task->mutex);
+        pthread_mutex_destroy(&task->lifecycle_mutex);
+    }
 
     memset(task, 0, sizeof(*task));
     task->vtable = vtable;
     task->config = *config;
     task->state  = TASK_STATE_INITIALIZED;
+    task->drive_entry_id = -1;
 
-    /* Initialize reflective state machine (projection only).
-     * 注意必须传 task->config.name（本结构体内的副本）而非 config->name：
-     * statem_init 把 task_name 当指针存下来不做拷贝，而各节点的 TaskConfig
-     * 都是 xxx_init() 里的栈变量，init 返回后 config->name 即为野指针，
-     * 工作线程打 trace 日志时会 stack-use-after-return。 */
+    /* Reflective SM (projection only).  statem_init copies the name
+     * into its own buffer, so the stack config name is safe. */
     statem_init(&task->sm, SM_TABLE_STANDARD,
                 SM_STATE_INITIALIZED, task->config.name);
-    task->sm_enabled = true;  /* enabled by default */
-    /* Enable trace by default for easy debugging */
+    task->sm_enabled = true;
     task->sm.trace_enabled = true;
-    /* Mirror rejections are logged/counted by transition_locked itself;
-     * REJECT keeps the SM from double-logging the same event. */
     statem_set_illegal_policy(&task->sm, SM_ILLEGAL_REJECT);
 
     if (pthread_mutex_init(&task->mutex, NULL) != 0) return ERR_INTERNAL;
@@ -205,22 +448,73 @@ int task_base_init(TaskBase* task, const TaskInterface* vtable, const TaskConfig
         pthread_mutex_destroy(&task->mutex);
         return ERR_INTERNAL;
     }
+    if (pthread_cond_init(&task->lifecycle_cv, NULL) != 0) {
+        pthread_mutex_destroy(&task->lifecycle_mutex);
+        pthread_mutex_destroy(&task->mutex);
+        return ERR_INTERNAL;
+    }
+    /* Handshake last: magic present means sync primitives are live. */
+    task->abi_version = TASK_BASE_ABI_VERSION;
+    task->struct_size = (uint32_t)sizeof(TaskBase);
+    task->magic = TASK_BASE_MAGIC;
     return 0;
 }
 
-void task_base_destroy(TaskBase* task) {
-    if (!task) return;
-    /* Caller must have stopped the task; destroying with a live thread
-     * was already undefined before this change. */
-    pthread_mutex_destroy(&task->lifecycle_mutex);
+int task_base_destroy(TaskBase* task) {
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
+
+    pthread_mutex_lock(&task->lifecycle_mutex);
+    pthread_mutex_lock(&task->mutex);
+    bool live = task->state == TASK_STATE_RUNNING ||
+                task->state == TASK_STATE_STOPPING ||
+                task->dispatch_in_flight > 0 ||
+                task->thread_joinable;
+    TaskDriveOwner owner = task->drive_owner;
+    void* owner_ref = task->drive_owner_ref;
+    int entry_id = task->drive_entry_id;
+    pthread_mutex_unlock(&task->mutex);
+    pthread_mutex_unlock(&task->lifecycle_mutex);
+    if (live) {
+        fprintf(stderr, "[task_base_destroy] '%s': task still live, "
+                "refusing destroy (stop it first)\n", task->config.name);
+        return ERR_BUSY;
+    }
+
+    /* Unregister first so no scheduler entry dangles into freed
+     * sync primitives; this also releases drive ownership. */
+    if ((owner == TASK_DRIVE_SCHEDULER_DISPATCH ||
+         owner == TASK_DRIVE_SCHEDULER_OBSERVE) && owner_ref && entry_id >= 0)
+        scheduler_unregister_task((Scheduler*)owner_ref, entry_id);
+
+    pthread_mutex_lock(&task->lifecycle_mutex);
+    pthread_mutex_lock(&task->mutex);
+    live = task->state == TASK_STATE_RUNNING ||
+           task->state == TASK_STATE_STOPPING ||
+           task->dispatch_in_flight > 0 || task->thread_joinable;
+    if (!live) {
+        task->state = TASK_STATE_UNKNOWN;
+        task->magic = 0;
+    }
+    pthread_mutex_unlock(&task->mutex);
+    pthread_mutex_unlock(&task->lifecycle_mutex);
+    if (live) return ERR_BUSY;
+
+    statem_cleanup(&task->sm);
+    pthread_cond_destroy(&task->lifecycle_cv);
     pthread_mutex_destroy(&task->mutex);
+    pthread_mutex_destroy(&task->lifecycle_mutex);
+    return 0;
 }
 
 int task_start(TaskBase* task) {
-    if (!task) return ERR_INVALID_PARAM;
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
+    if (!task->vtable || !task->vtable->execute) {
+        fprintf(stderr, "[task_start] '%s': no execute(), refusing "
+                "fake start\n", task->config.name);
+        return ERR_INVALID_PARAM;
+    }
 
     pthread_mutex_lock(&task->lifecycle_mutex);
-
     pthread_mutex_lock(&task->mutex);
     TaskState s = task->state;
     pthread_mutex_unlock(&task->mutex);
@@ -232,35 +526,55 @@ int task_start(TaskBase* task) {
         return ERR_BUSY;
     }
     if (s != TASK_STATE_INITIALIZED) {
-        /* STOPPED/ERROR 终态吸收、UNKNOWN 未初始化：显式拒绝，
-         * 复活只能走 task_restart / 重新 task_base_init。 */
         int rc = transition_locked(task, TASK_STATE_RUNNING);
         pthread_mutex_unlock(&task->lifecycle_mutex);
         return rc;
     }
+    if (task->drive_owner == TASK_DRIVE_SCHEDULER_DISPATCH) {
+        pthread_mutex_unlock(&task->lifecycle_mutex);
+        fprintf(stderr, "[task_start] '%s': scheduler-driven task, "
+                "refusing own-thread start (dual driver)\n",
+                task->config.name);
+        return ERR_BUSY;
+    }
+    if (task->drive_owner == TASK_DRIVE_NONE)
+        task->drive_owner = TASK_DRIVE_OWN_THREAD;
 
     pthread_mutex_lock(&task->mutex);
     task->should_stop = false;
     task->thread_join_claimed = false;
+    bool initialize_done = task->initialize_done;
     pthread_mutex_unlock(&task->mutex);
 
-    /* Claim RUNNING before creating the thread: concurrent start sees
-     * RUNNING (ERR_BUSY), concurrent stop sees a joinable lifecycle. */
+    /* Synchronous initialize: failure is reported to the caller and
+     * lands ERROR, never a fake Started.  Runs under lifecycle_mutex
+     * (claim serialization); initialize must not re-enter lifecycle
+     * APIs.  Cleanup is not called on initialize failure. */
+    if (!initialize_done && task->vtable->initialize) {
+        int ret = task->vtable->initialize(task);
+        if (ret != 0) {
+            fprintf(stderr, "[task_start] '%s': initialize failed ret=%d, "
+                    "landing ERROR\n", task->config.name, ret);
+            task_note_execution_result(task, ret);
+            transition_locked(task, TASK_STATE_ERROR);
+            pthread_mutex_unlock(&task->lifecycle_mutex);
+            return ret < 0 ? ret : ERR_INTERNAL;
+        }
+    }
+    pthread_mutex_lock(&task->mutex);
+    task->initialize_done = true;
+    pthread_mutex_unlock(&task->mutex);
+
     int rc = transition_locked(task, TASK_STATE_RUNNING);
     if (rc != 0) {
         pthread_mutex_unlock(&task->lifecycle_mutex);
         return rc;
     }
 
-    /* ── Phase 2: Build thread attributes with scheduling + affinity ── */
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
 
-    /* Priority scheduling must be explicit or the attr policy is
-     * silently ignored (inherit).  SCHED_FIFO needs privilege: if the
-     * attr or the create is refused, fall back loudly, never log a
-     * policy that did not take effect. */
     bool want_fifo = task->config.priority >= TASK_PRIORITY_HIGH;
     bool fifo_armed = false;
     if (want_fifo) {
@@ -277,7 +591,6 @@ int task_start(TaskBase* task) {
         }
     }
 
-    /* The PAL preserves Linux affinity and reports it unavailable elsewhere. */
     if (task->config.cpu_affinity_mask != 0 &&
         flow_pal_has_capability(FLOW_PAL_CAP_THREAD_AFFINITY)) {
         if (flow_pal_thread_attr_set_affinity(&attr, task->config.cpu_affinity_mask) != 0) {
@@ -303,6 +616,11 @@ int task_start(TaskBase* task) {
     if (ret != 0) {
         fprintf(stderr, "[task_start] pthread_create failed for '%s': %s\n",
                 task->config.name, strerror(ret));
+        /* initialize succeeded, so cleanup runs before ERROR landing. */
+        if (task->vtable->cleanup) task->vtable->cleanup(task);
+        pthread_mutex_lock(&task->mutex);
+        task->initialize_done = false;
+        pthread_mutex_unlock(&task->mutex);
         transition_locked(task, TASK_STATE_ERROR);
         pthread_mutex_unlock(&task->lifecycle_mutex);
         return ERR_INTERNAL;
@@ -319,106 +637,134 @@ int task_start(TaskBase* task) {
                fifo_armed ? "FIFO" : "OTHER",
                (unsigned long)task->config.cpu_affinity_mask);
     }
-
     return 0;
 }
 
 int task_stop(TaskBase* task) {
-    if (!task) return ERR_INVALID_PARAM;
-
-    pthread_t to_join;
-    bool join_needed = false;
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&task->lifecycle_mutex);
+
+    /* Self-stop can neither join nor wait for itself: explicit busy,
+     * state untouched, external thread must stop the task. */
     pthread_mutex_lock(&task->mutex);
-    TaskState s = task->state;
+    bool self_dispatch = task->dispatch_thread_valid &&
+                         pthread_equal(pthread_self(), task->dispatch_thread);
+    bool self_thread = task->thread_joinable &&
+                       pthread_equal(pthread_self(), task->thread);
     pthread_mutex_unlock(&task->mutex);
-
-    if (s == TASK_STATE_UNKNOWN) {
-        int rc = transition_locked(task, TASK_STATE_STOPPED);
+    if (self_dispatch || self_thread) {
         pthread_mutex_unlock(&task->lifecycle_mutex);
-        return rc;
+        fprintf(stderr, "[task_stop] '%s': self-stop refused (ERR_BUSY)\n",
+                task->config.name);
+        return ERR_BUSY;
     }
 
-    if (s == TASK_STATE_INITIALIZED) {
-        /* Never started: explicit terminal, no thread to join.  A later
-         * start must go through task_restart / re-init. */
-        int rc = transition_locked(task, TASK_STATE_STOPPED);
-        pthread_mutex_unlock(&task->lifecycle_mutex);
-        return rc;
-    }
+    for (;;) {
+        pthread_mutex_lock(&task->mutex);
+        TaskState s = task->state;
+        bool joinable = task->thread_joinable;
+        bool join_claimed = task->thread_join_claimed;
+        uint32_t in_flight = task->dispatch_in_flight;
+        pthread_t to_join = task->thread;
+        pthread_mutex_unlock(&task->mutex);
 
-    if (s == TASK_STATE_RUNNING) {
-        int rc = transition_locked(task, TASK_STATE_STOPPING);
-        if (rc != 0) {
+        if (s == TASK_STATE_UNKNOWN || s == TASK_STATE_INITIALIZED) {
+            int rc = transition_locked(task, TASK_STATE_STOPPED);
             pthread_mutex_unlock(&task->lifecycle_mutex);
             return rc;
         }
-    }
-
-    pthread_mutex_lock(&task->mutex);
-    task->should_stop = true;
-    bool join_claimed = task->thread_join_claimed;
-    if (task->thread_joinable) {
-        /* Claim the join exactly once: concurrent stop cannot double-join. */
-        task->thread_joinable = false;
-        task->thread_join_claimed = true;
-        to_join = task->thread;
-        join_needed = true;
-    }
-    pthread_mutex_unlock(&task->mutex);
-    pthread_mutex_unlock(&task->lifecycle_mutex);
-
-    if (!join_needed) {
-        if (s == TASK_STATE_STOPPING && join_claimed) {
-            /* Another stop is joining the worker thread. */
-            return ERR_BUSY;
+        if (s == TASK_STATE_RUNNING) {
+            int rc = transition_locked(task, TASK_STATE_STOPPING);
+            if (rc != 0) {
+                pthread_mutex_unlock(&task->lifecycle_mutex);
+                return rc;
+            }
+            pthread_mutex_lock(&task->mutex);
+            task->should_stop = true;
+            pthread_mutex_unlock(&task->mutex);
+            continue;
         }
-        if (s == TASK_STATE_RUNNING || s == TASK_STATE_STOPPING) {
-            /* Scheduler-driven task (no own thread): land STOPPED here.
-             * A worker mid-execute sees the terminal state afterwards;
-             * its failure transition is then rejected and counted. */
-            return task_transition_state(task, TASK_STATE_STOPPED);
+        if (s == TASK_STATE_STOPPING) {
+            pthread_mutex_lock(&task->mutex);
+            task->should_stop = true;
+            pthread_mutex_unlock(&task->mutex);
         }
-        /* STOPPED/ERROR with the thread already reaped: idempotent. */
+
+        /* STOPPING / STOPPED / ERROR: reap thread, wait lease, or
+         * finalize a scheduler-driven task with nothing in flight.
+         * thread_join_claimed doubles as the finalize claim so
+         * concurrent stops wait instead of double-join/cleanup. */
+        if (joinable && !join_claimed) {
+            pthread_mutex_lock(&task->mutex);
+            task->thread_joinable = false;
+            task->thread_join_claimed = true;
+            pthread_mutex_unlock(&task->mutex);
+            pthread_mutex_unlock(&task->lifecycle_mutex);
+            pthread_join(to_join, NULL);
+            pthread_mutex_lock(&task->lifecycle_mutex);
+            pthread_cond_broadcast(&task->lifecycle_cv);
+            continue;
+        }
+        if (join_claimed && s == TASK_STATE_STOPPING) {
+            /* Another stop is joining/finalizing; wait for landing. */
+            pthread_cond_wait(&task->lifecycle_cv, &task->lifecycle_mutex);
+            continue;
+        }
+        if (in_flight > 0) {
+            /* Dispatch lease held: execute (and its ERROR landing)
+             * completes before stop returns. */
+            pthread_cond_wait(&task->lifecycle_cv, &task->lifecycle_mutex);
+            continue;
+        }
+        if (s == TASK_STATE_STOPPING) {
+            pthread_mutex_lock(&task->mutex);
+            task->thread_join_claimed = true; /* finalize claim */
+            bool initialize_done = task->initialize_done;
+            pthread_mutex_unlock(&task->mutex);
+            if (initialize_done && task->vtable && task->vtable->cleanup) {
+                pthread_mutex_unlock(&task->lifecycle_mutex);
+                task->vtable->cleanup(task);
+                pthread_mutex_lock(&task->lifecycle_mutex);
+                pthread_mutex_lock(&task->mutex);
+                task->initialize_done = false;
+                pthread_mutex_unlock(&task->mutex);
+            }
+            pthread_mutex_lock(&task->mutex);
+            TaskState cur = task->state;
+            pthread_mutex_unlock(&task->mutex);
+            if (cur == TASK_STATE_STOPPING)
+                transition_locked(task, TASK_STATE_STOPPED);
+            pthread_cond_broadcast(&task->lifecycle_cv);
+            pthread_mutex_unlock(&task->lifecycle_mutex);
+            return 0;
+        }
+        /* STOPPED/ERROR, thread reaped, no lease: idempotent. */
+        pthread_mutex_unlock(&task->lifecycle_mutex);
         return 0;
     }
-
-    /* Join outside lifecycle_mutex: the worker needs it for its final
-     * transition to STOPPED/ERROR. */
-    pthread_join(to_join, NULL);
-
-    pthread_mutex_lock(&task->mutex);
-    s = task->state;
-    pthread_mutex_unlock(&task->mutex);
-    if (s == TASK_STATE_STOPPING) {
-        /* Defensive: worker always lands terminal; never leave STOPPING
-         * dangling after its thread is gone. */
-        task_transition_state(task, TASK_STATE_STOPPED);
-    }
-    return 0;
 }
 
 int task_restart(TaskBase* task) {
-    if (!task) return ERR_INVALID_PARAM;
-
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
+    if (task_get_drive_owner(task) == TASK_DRIVE_SCHEDULER_DISPATCH) {
+        fprintf(stderr, "[task_restart] '%s': scheduler-driven task, "
+                "refusing own-thread restart (dual driver)\n",
+                task->config.name);
+        return ERR_BUSY;
+    }
     int rc = task_stop(task);
     if (rc != 0) return rc;
-
-    /* STOPPED/ERROR -> INITIALIZED is the only way out of a terminal
-     * state (terminal absorption), then the normal start claim. */
-    rc = task_transition_state(task, TASK_STATE_INITIALIZED);
+    rc = task_lifecycle_reset(task);
     if (rc != 0) return rc;
-
     pthread_mutex_lock(&task->mutex);
     task->restart_count++;
     pthread_mutex_unlock(&task->mutex);
-
     return task_start(task);
 }
 
 TaskState task_get_state(TaskBase* task) {
-    if (!task) return TASK_STATE_UNKNOWN;
+    if (!task_abi_valid(task)) return TASK_STATE_UNKNOWN;
     pthread_mutex_lock(&task->mutex);
     TaskState s = task->state;
     pthread_mutex_unlock(&task->mutex);
@@ -426,21 +772,27 @@ TaskState task_get_state(TaskBase* task) {
 }
 
 const TaskStats* task_get_stats(TaskBase* task) {
-    if (!task) return NULL;
+    if (!task_abi_valid(task)) return NULL;
     return &task->stats;
 }
 
-void task_update_heartbeat(TaskBase* task) {
-    if (!task) return;
+int task_get_stats_snapshot(TaskBase* task, TaskStats* out) {
+    if (!task_abi_valid(task) || !out) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&task->mutex);
-    /* 判死口径 monotonic 墙钟：仿真暂停不得让心跳永不过期，
-     * 快进不得误判超时（③ 拥有判死阈值，本层只供时基）。 */
+    *out = task->stats;
+    pthread_mutex_unlock(&task->mutex);
+    return 0;
+}
+
+void task_update_heartbeat(TaskBase* task) {
+    if (!task_abi_valid(task)) return;
+    pthread_mutex_lock(&task->mutex);
     task->stats.last_heartbeat = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&task->mutex);
 }
 
 bool task_should_stop(TaskBase* task) {
-    if (!task) return true;
+    if (!task_abi_valid(task)) return true;
     pthread_mutex_lock(&task->mutex);
     bool s = task->should_stop;
     pthread_mutex_unlock(&task->mutex);
@@ -448,12 +800,12 @@ bool task_should_stop(TaskBase* task) {
 }
 
 void task_set_custom_config(TaskBase* task, void* config) {
-    if (!task) return;
+    if (!task_abi_valid(task)) return;
     task->config.custom_config = config;
 }
 
 void* task_get_custom_config(TaskBase* task) {
-    if (!task) return NULL;
+    if (!task_abi_valid(task)) return NULL;
     return task->config.custom_config;
 }
 
@@ -474,7 +826,12 @@ static void task_sub_callback(const Message* msg, void* user_data) {
 }
 
 int task_subscribe(TaskBase* task, struct MessageBus* bus, const char* topic) {
-    if (!task || !bus || !topic) return ERR_INTERNAL;
+    if (!task_abi_valid(task) || !bus || !topic) return ERR_INVALID_PARAM;
+    if (!task->vtable || !task->vtable->on_message) {
+        fprintf(stderr, "[task_subscribe] '%s': no on_message, "
+                "refusing dead subscription\n", task->config.name);
+        return ERR_INVALID_PARAM;
+    }
 
     TaskSubCtx* ctx = (TaskSubCtx*)malloc(sizeof(TaskSubCtx));
     if (!ctx) return ERR_INTERNAL;

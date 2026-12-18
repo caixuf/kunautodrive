@@ -12,6 +12,8 @@
 #include "node_plugin.h"
 #include "task_interface.h"
 #include "scheduler.h"
+#include "task_lifecycle_internal.h"
+#include "error_codes.h"
 #include "transport.h"
 #include "logger.h"
 #include <stdio.h>
@@ -53,19 +55,29 @@ int node_start_managed(NodePlugin* plugin, Scheduler* sched) {
         return -1;
     }
 
-    /* 仅 v2+ 插件且显式设置了 taskbase 才走托管路径。
-     * 旧插件 taskbase 为 NULL，应继续使用自管的 start() 线程路径。 */
-    if (plugin->api_version < NODE_PLUGIN_API_VERSION || !plugin->taskbase) {
+    /* 仅当前 ABI 插件且显式设置了 taskbase 才走托管路径。旧版
+     * 插件嵌入的 TaskBase 布局更小，解引用新字段即越界：显式
+     * 拒绝，旧插件继续使用自管的 start() 线程路径。 */
+    if (plugin->api_version != NODE_PLUGIN_API_VERSION || !plugin->taskbase) {
         LOG_WARN("node_plugin",
-                 "%s: managed mode requires api_version>=%u and plugin->taskbase set",
-                 plugin->name ? plugin->name : "?", NODE_PLUGIN_API_VERSION);
-        return -1;
+                 "%s: managed mode requires api_version==%u and plugin->taskbase set (got %u)",
+                 plugin->name ? plugin->name : "?", NODE_PLUGIN_API_VERSION,
+                 plugin->api_version);
+        return ERR_INVALID_PARAM;
+    }
+    if (!task_abi_valid(plugin->taskbase)) {
+        LOG_WARN("node_plugin",
+                 "%s: taskbase magic/ABI handshake failed, refusing managed start",
+                 plugin->name ? plugin->name : "?");
+        return ERR_INVALID_PARAM;
     }
 
-    /* 1) 注册到调度器：获得 RateControl / LatencyTracker / ResourceQuota 元数据 */
-    int tid = scheduler_register_task(sched, plugin->taskbase, plugin->name);
+    /* 1) 注册到调度器（OBSERVE：execute 由自有线程跑，调度器只
+     *    做 choreo 唤醒/统计，worker 永不派发，杜绝双驱动）。 */
+    int tid = scheduler_register_task_ex(sched, plugin->taskbase, plugin->name,
+                                         SCHEDULER_DRIVE_OBSERVE);
     if (tid < 0) {
-        LOG_WARN("node_plugin", "%s: scheduler_register_task failed (%d)",
+        LOG_WARN("node_plugin", "%s: scheduler_register_task_ex failed (%d)",
                  plugin->name ? plugin->name : "?", tid);
         return tid;
     }
@@ -76,13 +88,21 @@ int node_start_managed(NodePlugin* plugin, Scheduler* sched) {
      *    scheduler_start() 启动后台监控线程，定期检查任务延迟和健康状态。 */
     int rc = task_start(plugin->taskbase);
     if (rc != 0) {
-        LOG_WARN("node_plugin", "%s: task_start failed (%d)",
+        LOG_WARN("node_plugin", "%s: task_start failed (%d), rolling back registration",
                  plugin->name ? plugin->name : "?", rc);
+        scheduler_unregister_task(sched, tid);
         return rc;
     }
 
     /* 3) 翻开调度器运行标志（幂等：多个托管节点共享同一调度器，首节点启动） */
-    scheduler_start(sched);
+    rc = scheduler_start(sched);
+    if (rc != 0) {
+        LOG_WARN("node_plugin", "%s: scheduler_start failed (%d), rolling back",
+                 plugin->name ? plugin->name : "?", rc);
+        task_stop(plugin->taskbase);
+        scheduler_unregister_task(sched, tid);
+        return rc;
+    }
 
     /* 4) 为每个输入 topic 注册 choreo 触发：当消息到达该 topic 时，
      *    scheduler 的 choreo_trigger_callback 唤醒该任务。
@@ -92,7 +112,11 @@ int node_start_managed(NodePlugin* plugin, Scheduler* sched) {
      *    实现真正的数据驱动调度。 */
     if (plugin->input_topics) {
         for (int t = 0; plugin->input_topics[t]; t++) {
-            scheduler_choreo_trigger_on(sched, tid, plugin->input_topics[t]);
+            rc = scheduler_choreo_trigger_on(sched, tid, plugin->input_topics[t]);
+            if (rc != 0)
+                LOG_WARN("node_plugin", "%s: choreo trigger '%s' failed (%d)",
+                         plugin->name ? plugin->name : "?",
+                         plugin->input_topics[t], rc);
         }
     }
 

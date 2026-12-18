@@ -1,4 +1,7 @@
 #include "scheduler.h"
+#include "task_lifecycle_internal.h"
+#include "task_manager.h"
+#include "node_plugin.h"
 #include "error_codes.h"
 
 #include <pthread.h>
@@ -161,6 +164,7 @@ static void test_choreo_accounting_and_shedding(void) {
     CHECK(scheduler_record_execution(scheduler, quota_id, 1) == 0,
           "record quota-limited dispatch");
 
+    CHECK(scheduler_start(scheduler) == 0, "start choreo scheduler");
     int payload = 1;
     message_bus_publish(bus, "overload/low", "test", &payload, sizeof(payload));
     message_bus_publish(bus, "overload/critical", "test", &payload, sizeof(payload));
@@ -193,8 +197,9 @@ static void test_choreo_accounting_and_shedding(void) {
     CHECK(quota_choreo.triggers_missed == 1,
           "quota-denied choreo trigger is reported as missed");
 
-    message_bus_destroy(bus);
+    scheduler_stop(scheduler);
     scheduler_destroy(scheduler);
+    message_bus_destroy(bus);
 }
 
 
@@ -367,33 +372,700 @@ static void test_double_start_and_stopping_error(void) {
     CHECK(task.stats.error_count == 1, "stopping error counted");
     CHECK(task.sm_mirror_reject_count >= 1,
           "SM mirror gap counted explicitly, not silent");
+    CHECK(task.sm.current == SM_STATE_ERROR,
+          "SM projection force-aligned to authoritative ERROR");
     CHECK(task_stop(&task) == 0, "stop on ERROR idempotent");
     task_base_destroy(&task);
 }
 
-/* 未初始化（UNKNOWN）任务不调度、不启停。 */
+/* 未初始化（UNKNOWN magic）任务 fail-closed：不注册、不启停。 */
 static void test_unknown_task_never_dispatched(void) {
     TaskBase task;
     memset(&task, 0, sizeof(task));
     task.vtable = &lifecycle_vtable;
     snprintf(task.config.name, sizeof(task.config.name), "unknown");
-    pthread_mutex_init(&task.mutex, NULL);
-    pthread_mutex_init(&task.lifecycle_mutex, NULL);
 
     Scheduler* scheduler = make_scheduler();
     CHECK(scheduler != NULL, "create unknown scheduler");
     if (!scheduler) return;
-    CHECK(scheduler_register_task(scheduler, &task, "unknown") >= 0,
-          "register unknown task");
+    CHECK(scheduler_register_task(scheduler, &task, "unknown") ==
+              ERR_INVALID_PARAM,
+          "UNKNOWN-magic task registration refused");
+    CHECK(task_start(&task) == ERR_INVALID_PARAM, "UNKNOWN task cannot start");
+    CHECK(task_stop(&task) == ERR_INVALID_PARAM, "UNKNOWN task cannot stop");
+    CHECK(task_get_state(&task) == TASK_STATE_UNKNOWN, "UNKNOWN state reported");
+    CHECK(task_base_destroy(&task) == ERR_INVALID_PARAM,
+          "UNKNOWN task destroy refused");
+    scheduler_destroy(scheduler);
+}
+
+/* ── ② 第一刀 R2：lease / 所有权 / choreo / ABI ───────────── */
+
+static pthread_mutex_t gate_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
+static int gate_entered;
+static int gate_release;
+static atomic_int gate_ret;
+
+static int run_gated(TaskBase* task) {
+    (void)task;
+    atomic_fetch_add(&lifecycle_runs, 1);
+    pthread_mutex_lock(&gate_mutex);
+    gate_entered = 1;
+    pthread_cond_broadcast(&gate_cv);
+    while (!gate_release)
+        pthread_cond_wait(&gate_cv, &gate_mutex);
+    pthread_mutex_unlock(&gate_mutex);
+    return atomic_load(&gate_ret);
+}
+static const TaskInterface gated_vtable = { .execute = run_gated };
+
+static void gate_reset(int ret) {
+    pthread_mutex_lock(&gate_mutex);
+    gate_entered = 0;
+    gate_release = 0;
+    pthread_mutex_unlock(&gate_mutex);
+    atomic_store(&gate_ret, ret);
+    atomic_store(&lifecycle_runs, 0);
+}
+static void gate_wait_entered(void) {
+    pthread_mutex_lock(&gate_mutex);
+    while (!gate_entered)
+        pthread_cond_wait(&gate_cv, &gate_mutex);
+    pthread_mutex_unlock(&gate_mutex);
+}
+static void gate_open(void) {
+    pthread_mutex_lock(&gate_mutex);
+    gate_release = 1;
+    pthread_cond_broadcast(&gate_cv);
+    pthread_mutex_unlock(&gate_mutex);
+}
+
+typedef struct { TaskBase* task; int result; atomic_int done; } StopArgs;
+static void* stop_thread(void* arg) {
+    StopArgs* a = (StopArgs*)arg;
+    a->result = task_stop(a->task);
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+/* 硬伤1: dispatch lease 与 stop 二选一；STOPPING 出错落 ERROR。 */
+static void test_dispatch_lease_stop_race(void) {
+    Scheduler* scheduler = make_scheduler();
+    CHECK(scheduler != NULL, "create lease scheduler");
+    if (!scheduler) return;
+    TaskBase task;
+    init_task(&task, &gated_vtable, TASK_PRIORITY_NORMAL, "lease");
+    CHECK(scheduler_register_task(scheduler, &task, "lease") >= 0,
+          "register lease task");
+    gate_reset(7);
+
+    RunLoopArgs rl = { .scheduler = scheduler, .result = -1 };
+    pthread_t rl_thread;
+    CHECK(pthread_create(&rl_thread, NULL, run_loop, &rl) == 0,
+          "lease run loop");
+    gate_wait_entered();  /* execute in flight, lease held */
+
+    StopArgs sa = { .task = &task, .result = -1 };
+    atomic_init(&sa.done, 0);
+    pthread_t st_thread;
+    CHECK(pthread_create(&st_thread, NULL, stop_thread, &sa) == 0,
+          "lease stop thread");
+    for (int i = 0; i < 500 && task_get_state(&task) != TASK_STATE_STOPPING; i++)
+        usleep(1000);
+    CHECK(task_get_state(&task) == TASK_STATE_STOPPING,
+          "stop transitions to STOPPING while execute in flight");
+    usleep(30000);
+    CHECK(atomic_load(&sa.done) == 0,
+          "task_stop waits for dispatch lease release");
+    gate_open();
+    pthread_join(st_thread, NULL);
+    CHECK(sa.result == 0, "lease stop returns success");
+    CHECK(task_get_state(&task) == TASK_STATE_ERROR,
+          "execute error during STOPPING lands ERROR, not STOPPED");
+    CHECK(atomic_load(&lifecycle_runs) == 1, "gated execute ran once");
+
+    scheduler_stop(scheduler);
+    pthread_join(rl_thread, NULL);
+    CHECK(run_loop_for(scheduler, 40000) == 0, "lease scheduler restart");
+    CHECK(atomic_load(&lifecycle_runs) == 1,
+          "ERROR task not redispatched after lease race");
+    scheduler_destroy(scheduler);
+    CHECK(task_base_destroy(&task) == 0, "destroy lease task");
+}
+
+/* 硬伤2: scheduler 启停原子 claim，并发 start/stop/run_loop。 */
+static pthread_barrier_t test_barrier;
+typedef struct { Scheduler* scheduler; int result; } StartArgs;
+static void* start_thread(void* arg) {
+    StartArgs* a = (StartArgs*)arg;
+    pthread_barrier_wait(&test_barrier);
+    a->result = scheduler_start(a->scheduler);
+    return NULL;
+}
+static void* sched_stop_thread(void* arg) {
+    pthread_barrier_wait(&test_barrier);
+    scheduler_stop((Scheduler*)arg);
+    return NULL;
+}
+
+static void test_scheduler_concurrent_lifecycle(void) {
+    Scheduler* empty = make_scheduler();
+    CHECK(empty != NULL, "create empty scheduler");
+    if (empty) {
+        CHECK(scheduler_run_loop(empty) == ERR_NOT_FOUND,
+              "run_loop with no tasks is explicit error, not fake success");
+        scheduler_destroy(empty);
+    }
+
+    Scheduler* scheduler = make_scheduler();
+    CHECK(scheduler != NULL, "create lifecycle scheduler");
+    if (!scheduler) return;
+    TaskBase task;
+    init_task(&task, &lifecycle_vtable, TASK_PRIORITY_NORMAL, "lc");
+    CHECK(scheduler_register_task(scheduler, &task, "lc") >= 0, "register lc");
     atomic_store(&lifecycle_runs, 0);
     atomic_store(&lifecycle_ret, 0);
-    CHECK(run_loop_for(scheduler, 40000) == 0, "unknown run loop exits");
-    CHECK(atomic_load(&lifecycle_runs) == 0, "UNKNOWN task never dispatched");
-    CHECK(task_start(&task) == ERR_ILLEGAL_TRANSITION,
-          "UNKNOWN task cannot start");
+
+    enum { NSTART = 8 };
+    StartArgs starts[NSTART];
+    pthread_t threads[NSTART];
+    pthread_barrier_init(&test_barrier, NULL, NSTART);
+    for (int i = 0; i < NSTART; i++) {
+        starts[i].scheduler = scheduler;
+        starts[i].result = -99;
+        pthread_create(&threads[i], NULL, start_thread, &starts[i]);
+    }
+    for (int i = 0; i < NSTART; i++) pthread_join(threads[i], NULL);
+    pthread_barrier_destroy(&test_barrier);
+    for (int i = 0; i < NSTART; i++)
+        CHECK(starts[i].result == 0, "concurrent scheduler_start idempotent");
+
+    RunLoopArgs rl1 = { .scheduler = scheduler, .result = -99 };
+    RunLoopArgs rl2 = { .scheduler = scheduler, .result = -99 };
+    pthread_t t1, t2;
+    pthread_create(&t1, NULL, run_loop, &rl1);
+    pthread_create(&t2, NULL, run_loop, &rl2);
+    usleep(60000);
+
+    enum { NSTOP = 4 };
+    pthread_t stop_threads[NSTOP];
+    pthread_barrier_init(&test_barrier, NULL, NSTOP);
+    for (int i = 0; i < NSTOP; i++)
+        pthread_create(&stop_threads[i], NULL, sched_stop_thread, scheduler);
+    for (int i = 0; i < NSTOP; i++) pthread_join(stop_threads[i], NULL);
+    pthread_barrier_destroy(&test_barrier);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    int busy = (rl1.result == ERR_BUSY) + (rl2.result == ERR_BUSY);
+    int ok = (rl1.result == 0) + (rl2.result == 0);
+    CHECK(busy == 1 && ok == 1,
+          "concurrent run_loop: exactly one wins, other ERR_BUSY");
+    CHECK(atomic_load(&lifecycle_runs) > 0, "lifecycle task dispatched");
+
+    unsigned before = atomic_load(&lifecycle_runs);
+    CHECK(run_loop_for(scheduler, 50000) == 0, "run_loop after concurrent stop");
+    CHECK(atomic_load(&lifecycle_runs) > before,
+          "dispatch resumes after concurrent lifecycle churn");
     scheduler_destroy(scheduler);
-    pthread_mutex_destroy(&task.lifecycle_mutex);
-    pthread_mutex_destroy(&task.mutex);
+    task_stop(&task);
+    CHECK(task_base_destroy(&task) == 0, "destroy lc task");
+}
+
+/* 硬伤4: 双驱动所有权 + 重复注册 + 托管模式 OBSERVE。 */
+static void test_dual_driver_ownership(void) {
+    Scheduler* scheduler = make_scheduler();
+    Scheduler* other = make_scheduler();
+    CHECK(scheduler != NULL && other != NULL, "create owner schedulers");
+    if (!scheduler || !other) return;
+    TaskBase task;
+    init_task(&task, &blocking_vtable, TASK_PRIORITY_NORMAL, "owned");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+
+    int id = scheduler_register_task(scheduler, &task, "owned");
+    CHECK(id >= 0, "register dispatch-owned");
+    CHECK(task_start(&task) == ERR_BUSY,
+          "scheduler-driven task refuses own-thread start");
+    CHECK(scheduler_register_task(scheduler, &task, "owned-again") == ERR_BUSY,
+          "duplicate registration refused");
+    CHECK(scheduler_register_task(other, &task, "owned-other") == ERR_BUSY,
+          "second scheduler registration refused");
+    CHECK(scheduler_unregister_task(scheduler, id) == 0, "unregister owned");
+    CHECK(scheduler_unregister_task(scheduler, id) == ERR_NOT_FOUND,
+          "double unregister explicit");
+
+    int oid = scheduler_register_task_ex(scheduler, &task, "owned",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    CHECK(oid >= 0, "register observe-owned");
+    CHECK(task_start(&task) == 0, "observe task starts own thread");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+    CHECK(run_loop_for(scheduler, 50000) == 0, "observe run loop");
+    CHECK(atomic_load(&blocking_entries) == 1,
+          "worker never dispatches OBSERVE task (no dual driver)");
+    CHECK(task_stop(&task) == 0, "stop observe task");
+    scheduler_destroy(scheduler);
+    scheduler_destroy(other);
+    CHECK(task_base_destroy(&task) == 0, "destroy owned task");
+
+    /* Managed mode: old ABI refused, current ABI observe+own thread. */
+    Scheduler* managed_sched = make_scheduler();
+    TaskBase managed_task;
+    init_task(&managed_task, &blocking_vtable, TASK_PRIORITY_NORMAL, "managed");
+    atomic_store(&blocking_entries, 0);
+    NodePlugin plugin;
+    memset(&plugin, 0, sizeof(plugin));
+    plugin.name = "managed";
+    plugin.taskbase = &managed_task;
+    plugin.api_version = 2;
+    CHECK(node_start_managed(&plugin, managed_sched) == ERR_INVALID_PARAM,
+          "old-ABI (v2) plugin refused managed mode");
+    plugin.api_version = NODE_PLUGIN_API_VERSION;
+    CHECK(node_start_managed(&plugin, managed_sched) == 0,
+          "current-ABI managed start");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+    CHECK(atomic_load(&blocking_entries) == 1, "managed execute on own thread");
+    CHECK(task_get_drive_owner(&managed_task) ==
+              TASK_DRIVE_SCHEDULER_OBSERVE,
+          "managed task drive owner is OBSERVE");
+    CHECK(task_stop(&managed_task) == 0, "stop managed task");
+    scheduler_stop(managed_sched);
+    scheduler_destroy(managed_sched);
+    CHECK(task_base_destroy(&managed_task) == 0, "destroy managed task");
+}
+
+/* 硬伤3: choreo 陈旧触发、丢失唤醒、多 waiter、unregister 唤醒。 */
+typedef struct {
+    Scheduler* scheduler;
+    int task_id;
+    uint64_t timeout_us;
+    int result;
+} WaitArgs;
+static void* wait_thread(void* arg) {
+    WaitArgs* a = (WaitArgs*)arg;
+    a->result = scheduler_choreo_wait(a->scheduler, a->task_id, a->timeout_us);
+    return NULL;
+}
+
+static void test_choreo_stale_and_waiters(void) {
+    SchedulerConfig config = SCHEDULER_CONFIG_DEFAULT;
+    config.worker_thread_count = 1;
+    Scheduler* scheduler = scheduler_create(&config);
+    MessageBus* bus = message_bus_create("choreo-r2-test");
+    CHECK(scheduler != NULL && bus != NULL, "create choreo r2");
+    if (!scheduler || !bus) return;
+    TaskBase task;
+    init_task(&task, &blocking_vtable, TASK_PRIORITY_NORMAL, "choreo-obs");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int id = scheduler_register_task_ex(scheduler, &task, "choreo-obs",
+                                        SCHEDULER_DRIVE_OBSERVE);
+    CHECK(id >= 0, "register choreo observe");
+    scheduler_set_choreo_bus(scheduler, bus);
+    CHECK(scheduler_choreo_trigger_on(scheduler, id, "r2/topic") == 0,
+          "trigger on r2/topic");
+    CHECK(scheduler_choreo_trigger_on(scheduler, id, "r2/topic2") == 0,
+          "second trigger topic on same entry");
+    CHECK(task_start(&task) == 0, "start choreo observe task");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+
+    int payload = 1;
+    /* Publish while stopped: dropped+missed, never queued stale. */
+    message_bus_publish(bus, "r2/topic", "test", &payload, sizeof(payload));
+    usleep(10000);
+    CHECK(scheduler_start(scheduler) == 0, "start choreo scheduler");
+    CHECK(scheduler_choreo_wait(scheduler, id, 60000) == -1,
+          "no stale trigger after start");
+    message_bus_publish(bus, "r2/topic2", "test", &payload, sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, id, 1000000) == 0,
+          "second topic wakes waiter");
+
+    /* Pending then stop/start: cleared, not delivered stale. */
+    message_bus_publish(bus, "r2/topic", "test", &payload, sizeof(payload));
+    usleep(10000);
+    scheduler_stop(scheduler);
+    CHECK(scheduler_start(scheduler) == 0, "restart choreo scheduler");
+    CHECK(scheduler_choreo_wait(scheduler, id, 60000) == -1,
+          "pending trigger cleared by stop, no stale wakeup");
+
+    /* Exactly one of two waiters consumes one trigger. */
+    WaitArgs w1 = { scheduler, id, 400000, -99 };
+    WaitArgs w2 = { scheduler, id, 400000, -99 };
+    pthread_t wt1, wt2;
+    pthread_create(&wt1, NULL, wait_thread, &w1);
+    pthread_create(&wt2, NULL, wait_thread, &w2);
+    usleep(50000);
+    message_bus_publish(bus, "r2/topic", "test", &payload, sizeof(payload));
+    pthread_join(wt1, NULL);
+    pthread_join(wt2, NULL);
+    CHECK((w1.result == 0) + (w2.result == 0) == 1 &&
+          (w1.result == -1) + (w2.result == -1) == 1,
+          "one trigger consumed by exactly one waiter");
+
+    /* Stop broadcasts to all blocked waiters. */
+    WaitArgs w3 = { scheduler, id, 0, -99 };
+    WaitArgs w4 = { scheduler, id, 0, -99 };
+    pthread_create(&wt1, NULL, wait_thread, &w3);
+    pthread_create(&wt2, NULL, wait_thread, &w4);
+    usleep(50000);
+    scheduler_stop(scheduler);
+    pthread_join(wt1, NULL);
+    pthread_join(wt2, NULL);
+    CHECK(w3.result == -2 && w4.result == -2,
+          "stop wakes all choreo waiters with -2");
+
+    /* Unregister wakes waiter. */
+    CHECK(scheduler_start(scheduler) == 0, "restart for unregister wake");
+    WaitArgs w5 = { scheduler, id, 0, -99 };
+    pthread_create(&wt1, NULL, wait_thread, &w5);
+    usleep(50000);
+    CHECK(scheduler_unregister_task(scheduler, id) == 0, "unregister choreo");
+    pthread_join(wt1, NULL);
+    CHECK(w5.result == -2, "unregister wakes waiter with -2");
+
+    scheduler_stop(scheduler);
+    scheduler_destroy(scheduler);
+    message_bus_destroy(bus);
+    CHECK(task_stop(&task) == 0, "stop choreo task");
+    CHECK(task_base_destroy(&task) == 0, "destroy choreo task");
+}
+
+/* choreo rate 门 + shed 不烧 rate 槽（消费顺序）。 */
+static void test_choreo_rate_and_shed_order(void) {
+    Scheduler* scheduler = make_scheduler();
+    MessageBus* bus = message_bus_create("choreo-rate-test");
+    CHECK(scheduler != NULL && bus != NULL, "create choreo rate");
+    if (!scheduler || !bus) return;
+    TaskBase task;
+    init_task(&task, &blocking_vtable, TASK_PRIORITY_LOW, "choreo-rate");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int id = scheduler_register_task_ex(scheduler, &task, "choreo-rate",
+                                        SCHEDULER_DRIVE_OBSERVE);
+    CHECK(id >= 0, "register choreo rate");
+    scheduler_set_choreo_bus(scheduler, bus);
+    CHECK(scheduler_choreo_trigger_on(scheduler, id, "r2/rate") == 0,
+          "trigger r2/rate");
+    CHECK(scheduler_set_params(scheduler, id, TASK_PRIORITY_LOW, 0, 5.0) == 0,
+          "set 5Hz rate");
+    CHECK(scheduler_set_execution_budget(scheduler, id, 100) == 0,
+          "set budget");
+    CHECK(task_start(&task) == 0, "start choreo rate task");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+    CHECK(scheduler_start(scheduler) == 0, "start rate scheduler");
+    int payload = 1;
+
+    /* Overrun arms shed; first trigger shed, rate slot untouched. */
+    CHECK(scheduler_record_execution(scheduler, id, 200) == 0, "arm shed");
+    message_bus_publish(bus, "r2/rate", "test", &payload, sizeof(payload));
+    usleep(10000);
+    SchedulerTaskStats stats;
+    scheduler_get_task_stats(scheduler, id, &stats);
+    CHECK(stats.shed_count == 1, "first trigger shed once");
+    message_bus_publish(bus, "r2/rate", "test", &payload, sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, id, 500000) == 0,
+          "shed trigger did not burn rate slot");
+
+    /* Rate gate: immediate second trigger missed, later one fires. */
+    message_bus_publish(bus, "r2/rate", "test", &payload, sizeof(payload));
+    usleep(10000);
+    ChoreoStats cs;
+    scheduler_get_choreo_stats(scheduler, id, &cs);
+    uint64_t missed_before = cs.triggers_missed;
+    CHECK(missed_before >= 2, "rate-denied trigger counted missed");
+    usleep(250000);
+    message_bus_publish(bus, "r2/rate", "test", &payload, sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, id, 500000) == 0,
+          "trigger fires after rate period");
+
+    scheduler_stop(scheduler);
+    scheduler_destroy(scheduler);
+    message_bus_destroy(bus);
+    CHECK(task_stop(&task) == 0, "stop rate task");
+    CHECK(task_base_destroy(&task) == 0, "destroy rate task");
+}
+
+/* CHOREO 派发模式：无触发不派发，触发派发，停机触发不陈旧。 */
+static void test_choreo_dispatch_mode(void) {
+    SchedulerConfig config = SCHEDULER_CONFIG_DEFAULT;
+    config.worker_thread_count = 1;
+    config.mode = SCHEDULER_MODE_CHOREO;
+    Scheduler* scheduler = scheduler_create(&config);
+    MessageBus* bus = message_bus_create("choreo-dispatch-test");
+    CHECK(scheduler != NULL && bus != NULL, "create choreo dispatch");
+    if (!scheduler || !bus) return;
+    TaskBase task;
+    init_task(&task, &lifecycle_vtable, TASK_PRIORITY_NORMAL, "choreo-disp");
+    int id = scheduler_register_task(scheduler, &task, "choreo-disp");
+    CHECK(id >= 0, "register choreo dispatch");
+    scheduler_set_choreo_bus(scheduler, bus);
+    CHECK(scheduler_choreo_trigger_on(scheduler, id, "r2/disp") == 0,
+          "trigger r2/disp");
+    atomic_store(&lifecycle_runs, 0);
+    atomic_store(&lifecycle_ret, 0);
+
+    RunLoopArgs rl = { .scheduler = scheduler, .result = -1 };
+    pthread_t thread;
+    pthread_create(&thread, NULL, run_loop, &rl);
+    usleep(60000);
+    CHECK(atomic_load(&lifecycle_runs) == 0,
+          "choreo dispatch: no trigger, no dispatch");
+    int payload = 1;
+    message_bus_publish(bus, "r2/disp", "test", &payload, sizeof(payload));
+    for (int i = 0; i < 200 && atomic_load(&lifecycle_runs) == 0; i++)
+        usleep(1000);
+    CHECK(atomic_load(&lifecycle_runs) >= 1, "choreo trigger dispatches");
+    scheduler_stop(scheduler);
+    pthread_join(thread, NULL);
+    unsigned runs = atomic_load(&lifecycle_runs);
+    message_bus_publish(bus, "r2/disp", "test", &payload, sizeof(payload));
+    usleep(10000);
+    CHECK(run_loop_for(scheduler, 50000) == 0, "choreo dispatch restart");
+    CHECK(atomic_load(&lifecycle_runs) == runs,
+          "stopped-period trigger not dispatched stale");
+    scheduler_destroy(scheduler);
+    message_bus_destroy(bus);
+    task_stop(&task);
+    CHECK(task_base_destroy(&task) == 0, "destroy choreo dispatch task");
+}
+
+/* initialize 语义 + 无 execute 拒绝。 */
+static atomic_uint init_calls;
+static atomic_uint cleanup_calls;
+static atomic_int init_ret;
+static int run_init_task(TaskBase* task) {
+    (void)task;
+    atomic_fetch_add(&lifecycle_runs, 1);
+    return 0;
+}
+static int init_fn(TaskBase* task) {
+    (void)task;
+    atomic_fetch_add(&init_calls, 1);
+    return atomic_load(&init_ret);
+}
+static void cleanup_fn(TaskBase* task) {
+    (void)task;
+    atomic_fetch_add(&cleanup_calls, 1);
+}
+static const TaskInterface init_vtable = {
+    .initialize = init_fn, .execute = run_init_task, .cleanup = cleanup_fn
+};
+static const TaskInterface no_execute_vtable = { .initialize = init_fn };
+
+static void test_initialize_semantics(void) {
+    TaskBase task;
+    init_task(&task, &init_vtable, TASK_PRIORITY_NORMAL, "initfail");
+    atomic_store(&init_calls, 0);
+    atomic_store(&cleanup_calls, 0);
+    atomic_store(&lifecycle_runs, 0);
+    atomic_store(&init_ret, -5);
+    CHECK(task_start(&task) == -5,
+          "initialize failure returned explicitly by task_start");
+    CHECK(task_get_state(&task) == TASK_STATE_ERROR,
+          "initialize failure lands ERROR");
+    CHECK(atomic_load(&lifecycle_runs) == 0, "execute not run after init fail");
+    CHECK(atomic_load(&cleanup_calls) == 0,
+          "cleanup not called on initialize failure");
+
+    atomic_store(&init_ret, 0);
+    CHECK(task_restart(&task) == 0, "restart after init failure");
+    for (int i = 0; i < 200 && atomic_load(&lifecycle_runs) == 0; i++)
+        usleep(1000);
+    CHECK(task_stop(&task) == 0, "stop init task");
+    CHECK(atomic_load(&init_calls) == 2, "initialize once per lifecycle");
+    CHECK(atomic_load(&cleanup_calls) == 1,
+          "cleanup after successful initialize");
+    CHECK(task_base_destroy(&task) == 0, "destroy init task");
+
+    TaskBase noexec;
+    init_task(&noexec, &no_execute_vtable, TASK_PRIORITY_NORMAL, "noexec");
+    CHECK(task_start(&noexec) == ERR_INVALID_PARAM,
+          "no-execute task_start refused");
+    CHECK(task_get_state(&noexec) == TASK_STATE_INITIALIZED,
+          "no-execute refusal leaves state INITIALIZED");
+    CHECK(task_base_destroy(&noexec) == 0, "destroy noexec");
+
+    /* Scheduler dispatch: initialize once, cleanup on stop. */
+    Scheduler* scheduler = make_scheduler();
+    CHECK(scheduler != NULL, "create init dispatch scheduler");
+    if (!scheduler) return;
+    TaskBase dtask;
+    init_task(&dtask, &init_vtable, TASK_PRIORITY_NORMAL, "initdisp");
+    atomic_store(&init_calls, 0);
+    atomic_store(&cleanup_calls, 0);
+    atomic_store(&lifecycle_runs, 0);
+    atomic_store(&init_ret, 0);
+    CHECK(scheduler_register_task(scheduler, &dtask, "initdisp") >= 0,
+          "register init dispatch");
+    CHECK(run_loop_for(scheduler, 60000) == 0, "init dispatch run");
+    CHECK(atomic_load(&lifecycle_runs) > 1, "dispatch executes repeatedly");
+    CHECK(atomic_load(&init_calls) == 1,
+          "scheduler initialize exactly once across dispatches");
+    CHECK(task_stop(&dtask) == 0, "stop init dispatch task");
+    CHECK(atomic_load(&cleanup_calls) == 1,
+          "scheduler-driven cleanup on stop");
+    scheduler_destroy(scheduler);
+    CHECK(task_base_destroy(&dtask) == 0, "destroy init dispatch task");
+
+    /* Scheduler dispatch initialize failure: ERROR, no execute. */
+    Scheduler* scheduler2 = make_scheduler();
+    TaskBase ftask;
+    init_task(&ftask, &init_vtable, TASK_PRIORITY_NORMAL, "initdispfail");
+    atomic_store(&lifecycle_runs, 0);
+    atomic_store(&init_ret, -3);
+    int fid = scheduler_register_task(scheduler2, &ftask, "initdispfail");
+    CHECK(fid >= 0, "register init fail dispatch");
+    CHECK(run_loop_for(scheduler2, 60000) == 0, "init fail run");
+    CHECK(task_get_state(&ftask) == TASK_STATE_ERROR,
+          "dispatch initialize failure lands ERROR");
+    CHECK(atomic_load(&lifecycle_runs) == 0,
+          "dispatch execute not run after init fail");
+    SchedulerTaskStats fstats;
+    scheduler_get_task_stats(scheduler2, fid, &fstats);
+    CHECK(fstats.dispatch_count == 0,
+          "init-failed dispatch not counted as executed dispatch");
+    scheduler_destroy(scheduler2);
+    CHECK(task_base_destroy(&ftask) == 0, "destroy init fail task");
+    atomic_store(&init_ret, 0);
+}
+
+/* ABI 握手 + init/destroy 守卫 + SM 强制对齐。 */
+static void test_abi_and_destroy_guards(void) {
+    TaskBase task;
+    init_task(&task, &blocking_vtable, TASK_PRIORITY_NORMAL, "guard");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    task.struct_size += 8;
+    CHECK(task_start(&task) == ERR_INVALID_PARAM,
+          "struct_size handshake mismatch refused");
+    task.struct_size -= 8;
+    CHECK(task_start(&task) == 0, "start guard task");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+    CHECK(task_base_destroy(&task) == ERR_BUSY,
+          "destroy of running task refused");
+    TaskConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.name, sizeof(cfg.name), "guard");
+    CHECK(task_base_init(&task, &blocking_vtable, &cfg) == ERR_BUSY,
+          "re-init of running task refused");
+    CHECK(task_stop(&task) == 0, "stop guard task");
+    CHECK(task_base_destroy(&task) == 0, "destroy stopped task");
+    CHECK(task_base_destroy(&task) == ERR_INVALID_PARAM,
+          "double destroy explicit");
+    CHECK(task_base_init(&task, &blocking_vtable, &cfg) == 0,
+          "re-init after destroy");
+    CHECK(task_stop(&task) == 0, "stop INITIALIZED task");
+    CHECK(task.sm.current == SM_STATE_STOPPED,
+          "SM projection force-aligned INITIALIZED->STOPPED");
+    CHECK(task.sm_mirror_reject_count >= 1, "mirror reject counted");
+    CHECK(task_base_destroy(&task) == 0, "destroy guard task again");
+}
+
+/* task_manager 通知按实际落点。 */
+static TaskState notify_old;
+static TaskState notify_new;
+static atomic_uint notify_count;
+static void record_notify(const char* name, TaskState old_s, TaskState new_s,
+                          void* user_data) {
+    (void)name; (void)user_data;
+    notify_old = old_s;
+    notify_new = new_s;
+    atomic_fetch_add(&notify_count, 1);
+}
+
+static void test_manager_notify_actual(void) {
+    TaskManager* mgr = task_manager_create();
+    CHECK(mgr != NULL, "create manager");
+    if (!mgr) return;
+    task_manager_set_event_callback(mgr, record_notify, NULL);
+    TaskBase task;
+    init_task(&task, &blocking_vtable, TASK_PRIORITY_NORMAL, "mgrtask");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 5);
+    atomic_store(&notify_count, 0);
+    CHECK(task_manager_register(mgr, &task, "mgrtask") == 0, "manager register");
+    CHECK(task_manager_register(mgr, &task, "mgrtask2") == ERR_BUSY,
+          "manager duplicate task refused");
+    CHECK(task_manager_start_task(mgr, "mgrtask") == 0, "manager start");
+    CHECK(notify_new == TASK_STATE_RUNNING, "notify actual RUNNING");
+    for (int i = 0; i < 200 && atomic_load(&blocking_entries) == 0; i++)
+        usleep(1000);
+    CHECK(task_manager_stop_task(mgr, "mgrtask") == 0, "manager stop");
+    CHECK(notify_new == TASK_STATE_ERROR,
+          "notify actual ERROR landing, not assumed STOPPED");
+    CHECK(task_manager_unregister(mgr, "mgrtask") == 0, "manager unregister");
+    CHECK(task_base_destroy(&task) == 0, "destroy manager task");
+
+    TaskBase ftask;
+    init_task(&ftask, &init_vtable, TASK_PRIORITY_NORMAL, "mgrinitfail");
+    atomic_store(&init_ret, -5);
+    CHECK(task_manager_register(mgr, &ftask, "mgrinitfail") == 0,
+          "manager register initfail");
+    CHECK(task_manager_start_task(mgr, "mgrinitfail") == -5,
+          "manager start surfaces initialize failure");
+    CHECK(notify_new == TASK_STATE_ERROR,
+          "notify actual ERROR on initialize failure");
+    atomic_store(&init_ret, 0);
+    CHECK(task_manager_unregister(mgr, "mgrinitfail") == 0,
+          "manager unregister initfail");
+    CHECK(task_base_destroy(&ftask) == 0, "destroy manager initfail");
+    task_manager_destroy(mgr);
+}
+
+/* quota 拒绝 latch + worker shed/rate 消费顺序。 */
+static void test_quota_latch_and_gate_order(void) {
+    Scheduler* scheduler = make_scheduler();
+    CHECK(scheduler != NULL, "create quota scheduler");
+    if (!scheduler) return;
+    TaskBase task;
+    init_task(&task, &lifecycle_vtable, TASK_PRIORITY_NORMAL, "quota1");
+    int id = scheduler_register_task(scheduler, &task, "quota1");
+    CHECK(id >= 0, "register quota1");
+    ResourceQuota quota = { .max_execution_count = 1 };
+    CHECK(scheduler_set_quota(scheduler, id, &quota) == 0, "set quota 1");
+    atomic_store(&lifecycle_runs, 0);
+    atomic_store(&lifecycle_ret, 0);
+    CHECK(run_loop_for(scheduler, 80000) == 0, "quota run");
+    CHECK(atomic_load(&lifecycle_runs) == 1, "quota allows exactly one");
+    SchedulerTaskStats stats;
+    scheduler_get_task_stats(scheduler, id, &stats);
+    CHECK(stats.quota_denied_count == 1,
+          "quota denial counted once per episode, not per scan spin");
+    scheduler_destroy(scheduler);
+    task_stop(&task);
+    CHECK(task_base_destroy(&task) == 0, "destroy quota task");
+
+    /* Rate denial must not consume the armed shed. */
+    Scheduler* scheduler2 = make_scheduler();
+    TaskBase low;
+    init_task(&low, &slow_low_vtable, TASK_PRIORITY_LOW, "gateorder");
+    int lid = scheduler_register_task(scheduler2, &low, "gateorder");
+    CHECK(lid >= 0, "register gateorder");
+    CHECK(scheduler_set_execution_budget(scheduler2, lid, 100) == 0,
+          "set gateorder budget");
+    CHECK(scheduler_set_params(scheduler2, lid, TASK_PRIORITY_LOW, 0, 2.0) == 0,
+          "set gateorder 2Hz");
+    atomic_store(&low_runs, 0);
+    CHECK(run_loop_for(scheduler2, 120000) == 0, "gateorder first run");
+    scheduler_get_task_stats(scheduler2, lid, &stats);
+    CHECK(stats.dispatch_count == 1, "gateorder dispatched once");
+    CHECK(stats.budget_overrun_count == 1, "gateorder overrun armed shed");
+    CHECK(stats.shed_count == 0,
+          "rate-denied scans did not consume shed");
+    CHECK(scheduler_set_params(scheduler2, lid, TASK_PRIORITY_LOW, 0, 0) == 0,
+          "clear gateorder rate");
+    CHECK(run_loop_for(scheduler2, 80000) == 0, "gateorder second run");
+    scheduler_get_task_stats(scheduler2, lid, &stats);
+    CHECK(stats.shed_count >= 1, "shed consumed on next eligible dispatch");
+    CHECK(stats.dispatch_count > 1, "dispatch resumes after shed");
+    scheduler_destroy(scheduler2);
+    task_stop(&low);
+    CHECK(task_base_destroy(&low) == 0, "destroy gateorder task");
 }
 
 int main(void) {
@@ -404,6 +1076,16 @@ int main(void) {
     test_scheduler_stop_start_resumes();
     test_double_start_and_stopping_error();
     test_unknown_task_never_dispatched();
+    test_dispatch_lease_stop_race();
+    test_scheduler_concurrent_lifecycle();
+    test_dual_driver_ownership();
+    test_choreo_stale_and_waiters();
+    test_choreo_rate_and_shed_order();
+    test_choreo_dispatch_mode();
+    test_initialize_semantics();
+    test_abi_and_destroy_guards();
+    test_manager_notify_actual();
+    test_quota_latch_and_gate_order();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);

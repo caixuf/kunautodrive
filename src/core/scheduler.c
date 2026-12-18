@@ -2,13 +2,27 @@
  * scheduler.c — 任务调度器实现 (FlowEngine Phase 2)
  *
  * 组件:
- *   - RateControl: 频率限制（原子操作）
+ *   - RateControl: 频率限制（CAS 原子）
  *   - LatencyTracker: 环形缓冲 P50/P99 延迟统计
  *   - ResourceQuota: 资源配额追踪
  *   - Scheduler: 多任务注册/参数管理
+ *
+ * R2 收口（② 第一刀两席必须改）：
+ *   - 派发持 task dispatch lease，stop 与 dispatch 二选一；
+ *   - 调度器启停生命周期状态机串行化 start/stop/run_loop；
+ *   - choreo 触发查 running、stop/unregister 清 pending 并广播，
+ *     wait 复查 active/epoch/running/状态，无陈旧触发/丢失唤醒；
+ *   - 注册 claim 驱动所有权，重复注册/双驱动显式拒绝；
+ *   - 门控消费顺序：peek 不消费，lease claim 后才 rate/shed/quota
+ *     消费，拒绝不烧配额。
+ *
+ * 锁序：lifecycle_mutex > scheduler mutex > task lifecycle_mutex
+ * > task mutex；trigger_mutex 在 scheduler mutex 之下或单独持有
+ * （持 trigger 可读 task 状态，不得反向取 scheduler mutex）。
  */
 
 #include "scheduler.h"
+#include "task_lifecycle_internal.h"
 #include "message_bus.h"
 #include "error_codes.h"
 #include "clock_service.h"
@@ -28,29 +42,30 @@
 void rate_control_init(RateControl* rc, double max_hz) {
     if (!rc) return;
     rc->max_frequency_hz = max_hz;
-    if (max_hz > 0.0) {
-        rc->period_us = (uint64_t)(1000000.0 / max_hz);
-    } else {
-        rc->period_us = 0;
-    }
-    rc->last_run_us = 0;
+    rc->period_us = (max_hz > 0.0) ? (uint64_t)(1000000.0 / max_hz) : 0;
+    __atomic_store_n(&rc->last_run_us, 0, __ATOMIC_RELEASE);
+}
+
+bool rate_control_ready(const RateControl* rc) {
+    if (!rc || rc->period_us == 0) return true;
+    uint64_t now = clock_now_monotonic_wall_us();
+    uint64_t last = __atomic_load_n(&rc->last_run_us, __ATOMIC_ACQUIRE);
+    return last == 0 || (now - last) >= rc->period_us;
 }
 
 bool rate_control_acquire(RateControl* rc) {
     if (!rc || rc->period_us == 0) return true;  /* no limit */
-
-    /* Dispatch pacing is a freshness decision: monotonic wall clock,
-     * never the simulation clock (frozen sim time would wedge the gate,
-     * fast-forward would burst it). */
-    uint64_t now = clock_now_monotonic_wall_us();
-    /* Simple check: if enough time has passed, allow */
-    if (rc->last_run_us == 0 || (now - rc->last_run_us) >= rc->period_us) {
-        /* Use atomic swap/comparison — here we just update */
-        /* In single-producer scenarios this is safe without atomics */
-        rc->last_run_us = now;
-        return true;
+    /* Monotonic wall clock, never simulation time.  CAS loop so
+     * concurrent acquirers cannot both consume the same slot. */
+    for (;;) {
+        uint64_t now = clock_now_monotonic_wall_us();
+        uint64_t last = __atomic_load_n(&rc->last_run_us, __ATOMIC_ACQUIRE);
+        if (last != 0 && (now - last) < rc->period_us) return false;
+        if (__atomic_compare_exchange_n(&rc->last_run_us, &last, now,
+                                        false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            return true;
     }
-    return false;
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -59,21 +74,15 @@ bool rate_control_acquire(RateControl* rc) {
 
 void latency_tracker_record(LatencyTracker* lt, uint64_t latency_us) {
     if (!lt) return;
-    if (lt->count < LATENCY_BUFFER_SIZE) {
-        lt->recent[lt->head] = latency_us;
-        lt->head = (lt->head + 1) % LATENCY_BUFFER_SIZE;
-        lt->count++;
-    } else {
-        lt->recent[lt->head] = latency_us;
-        lt->head = (lt->head + 1) % LATENCY_BUFFER_SIZE;
-    }
+    lt->recent[lt->head] = latency_us;
+    lt->head = (lt->head + 1) % LATENCY_BUFFER_SIZE;
+    if (lt->count < LATENCY_BUFFER_SIZE) lt->count++;
     lt->sample_total += latency_us;
     lt->sample_count++;
     if (lt->min_us == 0 || latency_us < lt->min_us) lt->min_us = latency_us;
     if (latency_us > lt->max_us) lt->max_us = latency_us;
 }
 
-/* Simple quicksort for computing percentiles */
 static int cmp_u64(const void* a, const void* b) {
     uint64_t ua = *(const uint64_t*)a;
     uint64_t ub = *(const uint64_t*)b;
@@ -90,20 +99,15 @@ LatencyStats latency_tracker_stats(LatencyTracker* lt) {
     s.sample_count = lt->sample_count;
     s.avg_us = (lt->sample_count > 0) ? lt->sample_total / lt->sample_count : 0;
 
-    /* Copy ring buffer to linear array for sorting */
     uint64_t sorted[LATENCY_BUFFER_SIZE];
     uint32_t n = lt->count;
-    /* Unroll circular buffer: from (head - count) mod N to (head - 1) mod N */
     uint32_t start = (lt->head + LATENCY_BUFFER_SIZE - n) % LATENCY_BUFFER_SIZE;
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < n; i++)
         sorted[i] = lt->recent[(start + i) % LATENCY_BUFFER_SIZE];
-    }
 
     qsort(sorted, n, sizeof(uint64_t), cmp_u64);
-
     s.p50_us = sorted[(uint32_t)(n * 0.50)];
     s.p99_us = sorted[(uint32_t)(n * 0.99)];
-
     return s;
 }
 
@@ -124,7 +128,8 @@ bool resource_usage_check(const ResourceUsage* ru) {
     if (ru->quota.max_cpu_time_us > 0 &&
         ru->cpu_time_used_us >= ru->quota.max_cpu_time_us) return false;
     if (ru->quota.max_memory_bytes > 0 &&
-        ru->allocated_bytes >= ru->quota.max_memory_bytes) return false;
+        __atomic_load_n(&ru->allocated_bytes, __ATOMIC_ACQUIRE) >=
+            ru->quota.max_memory_bytes) return false;
     return true;
 }
 
@@ -133,49 +138,71 @@ bool resource_usage_check(const ResourceUsage* ru) {
 /* ══════════════════════════════════════════════════════════ */
 
 #define SCHED_MAX_TASKS 128
+#define SCHED_MAX_TRIGGER_TOPICS 8
+#define SCHED_MAX_SUBSCRIBED_TOPICS 64
 
 typedef struct {
     TaskBase*       task;
     char            name[64];
     int             id;
+    SchedulerDriveMode drive_mode;
     LatencyTracker  latency;
     RateControl     rate_control;
     ResourceUsage   resource;
     SchedulerTaskStats runtime_stats;
-    bool            active;
-    atomic_bool     executing;           /**< 执行中 claim（防止同 task 多 worker 并发） */
-    bool            shed_next_low_dispatch; /**< Budget overrun: shed one LOW dispatch */
+    atomic_bool     active;
+    atomic_bool     executing;           /**< 执行中 claim（防同 task 多 worker） */
+    bool            shed_next_low_dispatch;
+    bool            quota_denied_latched; /**< quota 拒绝只计一次/ episode */
     uint64_t        last_reported_overruns;
 
-    /* Choreo mode */
-    char            trigger_topic[64];   /**< 触发的 topic（空=无） */
-    bool            choreo_triggered;    /**< 是否有待处理的触发 */
-    uint64_t        wake_epoch;         /**< stop/unregister 时递增，唤醒 waiter */
-    pthread_cond_t  trigger_cv;          /**< 触发条件变量 */
-    pthread_mutex_t trigger_mutex;       /**< 保护 trigger_cv */
+    /* Choreo mode: pending/wake_epoch protected by trigger_mutex;
+     * writers also hold scheduler mutex except choreo_wait consume
+     * (OBSERVE entries only, never worker-dispatched). */
+    char            trigger_topics[SCHED_MAX_TRIGGER_TOPICS][64];
+    int             trigger_topic_count;
+    bool            choreo_triggered;
+    uint64_t        wake_epoch;
+    pthread_cond_t  trigger_cv;
+    pthread_mutex_t trigger_mutex;
     ChoreoStats     choreo_stats;
 } SchedTaskEntry;
+
+typedef enum {
+    SCHED_LC_STOPPED = 0,
+    SCHED_LC_STARTING,
+    SCHED_LC_RUNNING,
+    SCHED_LC_STOPPING
+} SchedulerLifecycle;
 
 struct Scheduler {
     SchedulerConfig  config;
     SchedTaskEntry   entries[SCHED_MAX_TASKS];
     int              entry_count;
     pthread_mutex_t  mutex;
-    bool             running;
-    bool             started_once; /**< start 后 stop 再 start 须可恢复 */
+    atomic_bool      running;
+    bool             started_once;        /**< under lifecycle_mutex */
+    SchedulerLifecycle lifecycle_state;   /**< under lifecycle_mutex */
+    pthread_mutex_t  lifecycle_mutex;
+    pthread_cond_t   lifecycle_cv;
+    pthread_t        lifecycle_owner;
+    bool             lifecycle_owner_valid;
+    bool             stop_workers_joined; /**< under lifecycle_mutex */
     pthread_t*       workers;
     uint32_t         worker_count;
-    pthread_mutex_t  worker_mutex;    /**< Serializes worker joins */
-    pthread_cond_t   worker_cv;       /**< Waits for an in-progress worker join */
+    pthread_mutex_t  worker_mutex;
+    pthread_cond_t   worker_cv;
+    bool             workers_claimed;     /**< run_loop slot, worker_mutex */
     bool             workers_creating;
     bool             workers_joining;
-    pthread_t        monitor_thread;   /**< 监控线程 ID，用于安全 join */
-    bool             monitor_active;   /**< 监控线程是否活跃 */
-    pthread_mutex_t  monitor_mutex;   /**< monitor 线程可取消等待的互斥锁 */
-    pthread_cond_t   monitor_cv;      /**< monitor 线程可取消等待的条件变量 */
-
-    /* Choreo: topic → task mapping for trigger routing */
-    MessageBus*      choreo_bus;         /**< 用于注册触发回调的总线 */
+    pthread_t        monitor_thread;
+    bool             monitor_active;      /**< under lifecycle_mutex */
+    atomic_uint      monitor_epoch;
+    pthread_mutex_t  monitor_mutex;
+    pthread_cond_t   monitor_cv;
+    MessageBus*      choreo_bus;          /**< under mutex; must outlive triggers */
+    char             subscribed_topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
+    int              subscribed_topic_count; /**< under mutex */
 };
 
 static TaskPriority entry_priority(const SchedTaskEntry* entry) {
@@ -185,25 +212,31 @@ static TaskPriority entry_priority(const SchedTaskEntry* entry) {
         ? priority : TASK_PRIORITY_NORMAL;
 }
 
-/* Lifecycle gate (② contract): only INITIALIZED/RUNNING tasks may be
- * dispatched.  STOPPED/ERROR are terminal-absorbing, STOPPING is on its
- * way out, UNKNOWN was never task_base_init'ed.  Checked before quota/
- * shed/rate so terminal tasks consume nothing. */
-static bool entry_dispatchable(SchedTaskEntry* entry) {
-    if (!entry->task || !entry->task->vtable ||
-        !entry->task->vtable->execute) {
+/* Peek only (authoritative claim is task_dispatch_claim under the
+ * task lifecycle mutex): terminal/stopping/unknown/no-execute tasks
+ * are never dispatched and consume no quota/shed/rate. */
+static bool entry_dispatchable_peek(SchedTaskEntry* entry) {
+    if (!entry->task || !task_abi_valid(entry->task) ||
+        !entry->task->vtable || !entry->task->vtable->execute)
         return false;
-    }
     TaskState state = task_get_state(entry->task);
-    if (state != TASK_STATE_INITIALIZED && state != TASK_STATE_RUNNING) {
+    if (state != TASK_STATE_INITIALIZED && state != TASK_STATE_RUNNING)
         return false;
-    }
     return !task_should_stop(entry->task);
 }
 
-/* sched->mutex must be held.  A dispatch can only be contained after it
- * returns; forcibly stopping an arbitrary node callback is not safe. */
-static void record_execution_locked(SchedTaskEntry* entry, uint64_t elapsed_us) {
+/* OBSERVE wake gate: own thread must actually be RUNNING, otherwise
+ * the trigger would sit pending and fire stale after a later start. */
+static bool entry_wakeable_peek(SchedTaskEntry* entry) {
+    if (!entry->task || !task_abi_valid(entry->task)) return false;
+    return task_get_state(entry->task) == TASK_STATE_RUNNING &&
+           !task_should_stop(entry->task);
+}
+
+/* sched->mutex must be held.  count_execution=false when the worker
+ * already reserved quota execution_count at dispatch time. */
+static void record_execution_locked(SchedTaskEntry* entry, uint64_t elapsed_us,
+                                    bool count_execution) {
     SchedulerTaskStats* stats = &entry->runtime_stats;
     stats->dispatch_count++;
     stats->total_execution_us += elapsed_us;
@@ -211,7 +244,7 @@ static void record_execution_locked(SchedTaskEntry* entry, uint64_t elapsed_us) 
     if (elapsed_us > stats->max_execution_us)
         stats->max_execution_us = elapsed_us;
 
-    entry->resource.execution_count++;
+    if (count_execution) entry->resource.execution_count++;
     entry->resource.cpu_time_used_us += elapsed_us;
 
     if (stats->execution_budget_us > 0 &&
@@ -225,57 +258,86 @@ static void record_execution_locked(SchedTaskEntry* entry, uint64_t elapsed_us) 
 /* sched->mutex must be held. */
 static bool consume_low_priority_shed_locked(SchedTaskEntry* entry) {
     if (!entry->shed_next_low_dispatch ||
-        entry_priority(entry) != TASK_PRIORITY_LOW) {
+        entry_priority(entry) != TASK_PRIORITY_LOW)
         return false;
-    }
     entry->shed_next_low_dispatch = false;
     entry->runtime_stats.shed_count++;
     return true;
 }
 
-/* Exactly one caller owns a worker join/free sequence.  scheduler_stop() and
- * the thread blocked in scheduler_run_loop() may race at shutdown. */
-static void scheduler_join_workers(Scheduler* sched) {
-    pthread_t* workers;
-    uint32_t worker_count;
+static bool entry_has_topic(const SchedTaskEntry* entry, const char* topic) {
+    for (int i = 0; i < entry->trigger_topic_count; i++)
+        if (strcmp(entry->trigger_topics[i], topic) == 0) return true;
+    return false;
+}
 
+/* Clear pending + epoch++ + broadcast all waiters.  Caller may hold
+ * sched->mutex (lock order sched > trigger). */
+static void entry_wake_all(SchedTaskEntry* entry, bool clear_pending) {
+    pthread_mutex_lock(&entry->trigger_mutex);
+    if (clear_pending) entry->choreo_triggered = false;
+    entry->wake_epoch++;
+    pthread_cond_broadcast(&entry->trigger_cv);
+    pthread_mutex_unlock(&entry->trigger_mutex);
+}
+
+/* Exactly one caller owns a worker join/free sequence.  A worker
+ * stopping its own scheduler joins everyone except itself and
+ * reports incomplete; the run_loop caller completes the join. */
+static bool scheduler_join_workers(Scheduler* sched) {
     pthread_mutex_lock(&sched->worker_mutex);
-    while (sched->workers_creating || sched->workers_joining) {
+    while (sched->workers_creating || sched->workers_joining)
         pthread_cond_wait(&sched->worker_cv, &sched->worker_mutex);
-    }
     if (!sched->workers) {
         pthread_mutex_unlock(&sched->worker_mutex);
-        return;
+        return true;
     }
     sched->workers_joining = true;
-    workers = sched->workers;
-    worker_count = sched->worker_count;
+    pthread_t* workers = sched->workers;
+    uint32_t worker_count = sched->worker_count;
     pthread_mutex_unlock(&sched->worker_mutex);
 
+    bool self_in_workers = false;
     for (uint32_t i = 0; i < worker_count; i++) {
-        pthread_join(workers[i], NULL);
+        if (pthread_equal(pthread_self(), workers[i]))
+            self_in_workers = true;
+        else
+            pthread_join(workers[i], NULL);
     }
-    free(workers);
 
     pthread_mutex_lock(&sched->worker_mutex);
-    if (sched->workers == workers) {
-        sched->workers = NULL;
-        sched->worker_count = 0;
+    bool complete = !self_in_workers;
+    if (complete) {
+        if (sched->workers == workers) {
+            sched->workers = NULL;
+            sched->worker_count = 0;
+        }
+        free(workers);
     }
     sched->workers_joining = false;
     pthread_cond_broadcast(&sched->worker_cv);
     pthread_mutex_unlock(&sched->worker_mutex);
+    return complete;
+}
+
+/* Complete a STOPPING transition once workers+monitor are done. */
+static void scheduler_finalize_stop(Scheduler* sched) {
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    if (sched->lifecycle_state == SCHED_LC_STOPPING &&
+        sched->stop_workers_joined && !sched->monitor_active) {
+        sched->lifecycle_state = SCHED_LC_STOPPED;
+        sched->lifecycle_owner_valid = false;
+        pthread_cond_broadcast(&sched->lifecycle_cv);
+    }
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
 }
 
 Scheduler* scheduler_create(const SchedulerConfig* config) {
     Scheduler* s = (Scheduler*)calloc(1, sizeof(Scheduler));
     if (!s) return NULL;
 
-    if (config) {
-        s->config = *config;
-    } else {
-        s->config = (SchedulerConfig)SCHEDULER_CONFIG_DEFAULT;
-    }
+    if (config) s->config = *config;
+    else s->config = (SchedulerConfig)SCHEDULER_CONFIG_DEFAULT;
 
     if (s->config.worker_thread_count == 0) {
         long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
@@ -283,19 +345,59 @@ Scheduler* scheduler_create(const SchedulerConfig* config) {
     }
 
     pthread_mutex_init(&s->mutex, NULL);
+    pthread_mutex_init(&s->lifecycle_mutex, NULL);
+    pthread_cond_init(&s->lifecycle_cv, NULL);
     pthread_mutex_init(&s->worker_mutex, NULL);
     pthread_cond_init(&s->worker_cv, NULL);
     pthread_mutex_init(&s->monitor_mutex, NULL);
     pthread_cond_init(&s->monitor_cv, NULL);
-    s->running = false;
+    atomic_init(&s->running, false);
+    atomic_init(&s->monitor_epoch, 0);
+    s->lifecycle_state = SCHED_LC_STOPPED;
     return s;
 }
 
 void scheduler_destroy(Scheduler* sched) {
     if (!sched) return;
-    if (sched->running) scheduler_stop(sched);
+    scheduler_stop(sched);
+
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    bool stopped = sched->lifecycle_state == SCHED_LC_STOPPED;
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
+    if (!stopped) {
+        /* Destroy from a worker/monitor thread cannot join itself;
+         * leak loudly instead of freeing under live threads. */
+        fprintf(stderr, "[scheduler] destroy while shutdown incomplete "
+                "(called from own thread?), refusing to free\n");
+        return;
+    }
     scheduler_join_workers(sched);
+
+    /* Release drive ownership + wake waiters before freeing entries,
+     * so tasks can restart/register elsewhere after destroy. */
+    TaskBase* tasks[SCHED_MAX_TASKS];
+    int task_count = 0;
+    pthread_mutex_lock(&sched->mutex);
+    for (int i = 0; i < sched->entry_count; i++) {
+        SchedTaskEntry* e = &sched->entries[i];
+        if (atomic_load(&e->active)) {
+            atomic_store(&e->active, false);
+            entry_wake_all(e, true);
+            if (e->task) tasks[task_count++] = e->task;
+        }
+    }
+    int entry_count = sched->entry_count;
+    pthread_mutex_unlock(&sched->mutex);
+    for (int i = 0; i < task_count; i++)
+        task_drive_release(tasks[i], sched);
+    for (int i = 0; i < entry_count; i++) {
+        pthread_cond_destroy(&sched->entries[i].trigger_cv);
+        pthread_mutex_destroy(&sched->entries[i].trigger_mutex);
+    }
+
     pthread_mutex_destroy(&sched->mutex);
+    pthread_mutex_destroy(&sched->lifecycle_mutex);
+    pthread_cond_destroy(&sched->lifecycle_cv);
     pthread_mutex_destroy(&sched->worker_mutex);
     pthread_cond_destroy(&sched->worker_cv);
     pthread_mutex_destroy(&sched->monitor_mutex);
@@ -308,37 +410,39 @@ void scheduler_destroy(Scheduler* sched) {
 typedef struct {
     Scheduler* sched;
     uint64_t   period_us;
+    unsigned   epoch;
 } SchedMonitorArgs;
 
 static void* scheduler_monitor_fn(void* arg) {
     SchedMonitorArgs* ma = (SchedMonitorArgs*)arg;
     Scheduler* sched = ma->sched;
     uint64_t period_us = ma->period_us;
+    unsigned epoch = ma->epoch;
     free(ma);
 
     flow_pal_thread_set_current_name("sched-mon");
 
-    /* 用条件变量定时等待而非 usleep：scheduler_stop 发信号后能立即退出，
-     * 避免在 usleep(5s) 中间被 join 卡住最多 5 秒（CI 超时失败的根因之一）。 */
-    struct timespec ts;
-    while (sched->running) {
+    while (atomic_load(&sched->running) &&
+           atomic_load(&sched->monitor_epoch) == epoch) {
+        struct timespec ts;
         flow_pal_clock_gettime_realtime(&ts);
-        uint64_t ns = (uint64_t)ts.tv_nsec + (uint64_t)period_us * 1000ULL;
+        uint64_t ns = (uint64_t)ts.tv_nsec + period_us * 1000ULL;
         ts.tv_sec  += (time_t)(ns / 1000000000ULL);
         ts.tv_nsec  = (long)(ns % 1000000000ULL);
 
         pthread_mutex_lock(&sched->monitor_mutex);
         int rc = 0;
-        while (sched->running && rc != ETIMEDOUT)
+        while (atomic_load(&sched->running) &&
+               atomic_load(&sched->monitor_epoch) == epoch && rc != ETIMEDOUT)
             rc = pthread_cond_timedwait(&sched->monitor_cv, &sched->monitor_mutex, &ts);
         pthread_mutex_unlock(&sched->monitor_mutex);
-        if (!sched->running) break;
+        if (!atomic_load(&sched->running) ||
+            atomic_load(&sched->monitor_epoch) != epoch) break;
 
         pthread_mutex_lock(&sched->mutex);
         for (int i = 0; i < sched->entry_count; i++) {
             SchedTaskEntry* e = &sched->entries[i];
-            if (!e->active) continue;
-
+            if (!atomic_load(&e->active)) continue;
             LatencyStats ls = latency_tracker_stats(&e->latency);
             if (ls.avg_us > 50000ULL) {
                 printf("[scheduler] WARN: %s avg_latency=%luus p99=%luus samples=%lu\n",
@@ -359,80 +463,132 @@ static void* scheduler_monitor_fn(void* arg) {
         }
         pthread_mutex_unlock(&sched->mutex);
     }
+    /* Monitor-thread self-stop leaves finalization to here. */
+    scheduler_finalize_stop(sched);
     return NULL;
 }
 
 int scheduler_start(Scheduler* sched) {
     if (!sched) return ERR_INVALID_PARAM;
-    if (sched->running) return 0;  /* idempotent: shared by managed nodes */
-    sched->running = true;
+
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    for (;;) {
+        if (sched->lifecycle_state == SCHED_LC_RUNNING) {
+            pthread_mutex_unlock(&sched->lifecycle_mutex);
+            return 0;  /* idempotent: shared by managed nodes */
+        }
+        if (sched->lifecycle_state == SCHED_LC_STOPPED) break;
+        if (sched->lifecycle_owner_valid &&
+            pthread_equal(pthread_self(), sched->lifecycle_owner)) {
+            pthread_mutex_unlock(&sched->lifecycle_mutex);
+            return ERR_BUSY;  /* re-entrant start during own transition */
+        }
+        pthread_cond_wait(&sched->lifecycle_cv, &sched->lifecycle_mutex);
+    }
+    sched->lifecycle_state = SCHED_LC_STARTING;
+    sched->lifecycle_owner = pthread_self();
+    sched->lifecycle_owner_valid = true;
     sched->started_once = true;
+    sched->stop_workers_joined = false;
+    atomic_store(&sched->running, true);
+    unsigned epoch = atomic_fetch_add(&sched->monitor_epoch, 1) + 1;
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
 
-    /* 启动后台监控线程：周期性检查所有任务的延迟，超阈值时告警 */
     SchedMonitorArgs* ma = (SchedMonitorArgs*)malloc(sizeof(SchedMonitorArgs));
-    if (!ma) {
-        sched->running = false;
+    pthread_t monitor_thread;
+    bool created = false;
+    if (ma) {
+        ma->sched = sched;
+        ma->period_us = 5000000ULL;
+        ma->epoch = epoch;
+        created = pthread_create(&monitor_thread, NULL,
+                                 scheduler_monitor_fn, ma) == 0;
+        if (!created) free(ma);
+    }
+    if (!created) {
+        pthread_mutex_lock(&sched->lifecycle_mutex);
+        atomic_store(&sched->running, false);
+        sched->lifecycle_state = SCHED_LC_STOPPED;
+        sched->lifecycle_owner_valid = false;
+        pthread_cond_broadcast(&sched->lifecycle_cv);
+        pthread_mutex_unlock(&sched->lifecycle_mutex);
         return ERR_INTERNAL;
     }
-    ma->sched = sched;
-    ma->period_us = 5000000ULL;  /* 5s 周期 */
-    if (pthread_create(&sched->monitor_thread, NULL, scheduler_monitor_fn, ma) != 0) {
-        free(ma);
-        sched->running = false;
-        return ERR_INTERNAL;
-    }
-    sched->monitor_active = true;
 
-    printf("[scheduler] Started with %u tasks, %u worker threads (mode=%s)\n",
-           sched->entry_count, sched->config.worker_thread_count,
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    sched->monitor_thread = monitor_thread;
+    sched->monitor_active = true;
+    sched->lifecycle_state = SCHED_LC_RUNNING;
+    sched->lifecycle_owner_valid = false;
+    pthread_cond_broadcast(&sched->lifecycle_cv);
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
+
+    pthread_mutex_lock(&sched->mutex);
+    int entry_count = sched->entry_count;
+    pthread_mutex_unlock(&sched->mutex);
+    printf("[scheduler] Started with %d tasks, %u worker threads (mode=%s)\n",
+           entry_count, sched->config.worker_thread_count,
            sched->config.mode == SCHEDULER_MODE_CHOREO ? "CHOREO" : "CLASSIC");
     return 0;
 }
 
-void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus) {
-    if (!sched) return;
-    sched->choreo_bus = bus;
-}
-
 void scheduler_stop(Scheduler* sched) {
-    if (!sched || !sched->running) return;
-    sched->running = false;
+    if (!sched) return;
 
-    /* 唤醒 monitor 线程：它可能在 pthread_cond_timedwait 中等待最长 5s，
-     * 不发信号的话 scheduler_stop 会被 pthread_join 卡住直到超时。 */
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    for (;;) {
+        if (sched->lifecycle_state == SCHED_LC_STOPPED) {
+            pthread_mutex_unlock(&sched->lifecycle_mutex);
+            return;
+        }
+        if (sched->lifecycle_state == SCHED_LC_RUNNING) break;
+        if (sched->lifecycle_state == SCHED_LC_STOPPING &&
+            sched->lifecycle_owner_valid &&
+            pthread_equal(pthread_self(), sched->lifecycle_owner)) {
+            pthread_mutex_unlock(&sched->lifecycle_mutex);
+            return;  /* own stop already in progress */
+        }
+        /* STARTING or another thread's STOPPING: wait it out. */
+        pthread_cond_wait(&sched->lifecycle_cv, &sched->lifecycle_mutex);
+    }
+    sched->lifecycle_state = SCHED_LC_STOPPING;
+    sched->lifecycle_owner = pthread_self();
+    sched->lifecycle_owner_valid = true;
+    sched->stop_workers_joined = false;
+    atomic_store(&sched->running, false);
+    pthread_t monitor_thread = sched->monitor_thread;
+    bool monitor_active = sched->monitor_active;
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
+
     pthread_mutex_lock(&sched->monitor_mutex);
-    pthread_cond_signal(&sched->monitor_cv);
+    pthread_cond_broadcast(&sched->monitor_cv);
     pthread_mutex_unlock(&sched->monitor_mutex);
 
-    /* Wake all choreo waiters so they can exit.  Entries stay registered
-     * (active is registration, not run state): a later scheduler_start /
-     * run_loop must resume dispatching the same tasks instead of
-     * reporting Started while dispatching nothing.  The wake epoch is
-     * what tells a waiter this stop happened. */
+    /* Wake all choreo waiters and clear pending triggers: no stale
+     * wakeup may survive into the next start.  Entries stay
+     * registered so a later start/run_loop resumes them. */
     pthread_mutex_lock(&sched->mutex);
     for (int i = 0; i < sched->entry_count; i++) {
         SchedTaskEntry* e = &sched->entries[i];
-        if (e->active) {
-            pthread_mutex_lock(&e->trigger_mutex);
-            e->wake_epoch++;
-            pthread_cond_signal(&e->trigger_cv);
-            pthread_mutex_unlock(&e->trigger_mutex);
-        }
+        if (atomic_load(&e->active)) entry_wake_all(e, true);
     }
     pthread_mutex_unlock(&sched->mutex);
 
-    /* Join monitor thread before joining workers */
-    if (sched->monitor_active) {
-        pthread_join(sched->monitor_thread, NULL);
-        sched->monitor_active = false;
-    }
+    if (monitor_active && !pthread_equal(pthread_self(), monitor_thread))
+        pthread_join(monitor_thread, NULL);
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    sched->monitor_active = false;
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
 
-    scheduler_join_workers(sched);
-
+    bool workers_joined = scheduler_join_workers(sched);
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    sched->stop_workers_joined = workers_joined;
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
+    scheduler_finalize_stop(sched);
     printf("[scheduler] Stopped\n");
 }
 
-/* ── Worker thread: CLASSIC mode round-robin ──────────────── */
+/* ── Worker thread: CLASSIC/CHOREO dispatch ───────────────── */
 
 typedef struct {
     Scheduler* sched;
@@ -449,59 +605,125 @@ static void* scheduler_worker_fn(void* arg) {
     snprintf(tname, sizeof(tname), "sched-w%d", wid);
     flow_pal_thread_set_current_name(tname);
 
-    /* Round-robin index: each worker starts at a different offset. */
-    int start_idx = (int)(wid % (uint32_t)(sched->entry_count > 0 ? sched->entry_count : 1));
+    pthread_mutex_lock(&sched->mutex);
+    int start_idx = sched->entry_count > 0
+        ? (int)(wid % (uint32_t)sched->entry_count) : 0;
+    pthread_mutex_unlock(&sched->mutex);
 
-    while (sched->running) {
+    while (atomic_load(&sched->running)) {
         bool any_ran = false;
 
         pthread_mutex_lock(&sched->mutex);
         int n = sched->entry_count;
-        /* Priority is a scheduler policy, not a forced preemption mechanism:
-         * a long callback still runs to completion.  Scanning CRITICAL to LOW
-         * ensures the next available worker selects control work before
-         * another non-critical callback.  The rotating start index preserves
-         * fairness within one priority band. */
         for (int priority = TASK_PRIORITY_CRITICAL;
-             priority >= TASK_PRIORITY_LOW && sched->running; priority--) {
-            for (int j = 0; j < n && sched->running; j++) {
+             priority >= TASK_PRIORITY_LOW && atomic_load(&sched->running);
+             priority--) {
+            for (int j = 0; j < n && atomic_load(&sched->running); j++) {
                 int idx = (start_idx + j) % n;
                 SchedTaskEntry* e = &sched->entries[idx];
 
-                if (!e->active || !e->task ||
-                    entry_priority(e) != (TaskPriority)priority) {
+                if (!atomic_load(&e->active) ||
+                    e->drive_mode != SCHEDULER_DRIVE_DISPATCH ||
+                    entry_priority(e) != (TaskPriority)priority)
                     continue;
+                if (sched->config.mode == SCHEDULER_MODE_CHOREO) {
+                    pthread_mutex_lock(&e->trigger_mutex);
+                    bool pending = e->choreo_triggered;
+                    pthread_mutex_unlock(&e->trigger_mutex);
+                    if (!pending) continue;
                 }
-
-                if (!entry_dispatchable(e)) continue;
-
+                /* Peek gates consume nothing. */
+                if (!entry_dispatchable_peek(e)) continue;
                 if (!resource_usage_check(&e->resource)) {
-                    e->runtime_stats.quota_denied_count++;
+                    if (!e->quota_denied_latched) {
+                        e->runtime_stats.quota_denied_count++;
+                        e->quota_denied_latched = true;
+                    }
                     continue;
                 }
+                e->quota_denied_latched = false;
+                if (!rate_control_ready(&e->rate_control)) continue;
 
-                if (consume_low_priority_shed_locked(e)) continue;
-
-                /* RateControl gating */
-                if (!rate_control_acquire(&e->rate_control)) continue;
-
-                /* Claim: 同一 task 不可被多 worker 并发 execute */
                 bool expected = false;
-                if (!atomic_compare_exchange_strong(&e->executing, &expected, true)) {
+                if (!atomic_compare_exchange_strong(&e->executing,
+                                                    &expected, true))
+                    continue;
+                TaskBase* task = e->task;
+                pthread_mutex_unlock(&sched->mutex);
+
+                /* Authoritative claim: lease + state, atomic vs stop.
+                 * Nothing has been consumed yet if this fails. */
+                if (task_dispatch_claim(task, sched) != 0) {
+                    pthread_mutex_lock(&sched->mutex);
+                    atomic_store(&e->executing, false);
                     continue;
                 }
 
-                /* Grab a reference before unlocking */
-                TaskBase* task = e->task;
+                /* Consume gates only now, in order rate -> shed ->
+                 * quota reserve.  A denial releases the lease and
+                 * burns nothing beyond the gate that denied. */
+                pthread_mutex_lock(&sched->mutex);
+                bool gate_denied = false;
+                if (!atomic_load(&e->active) ||
+                    !atomic_load(&sched->running)) {
+                    gate_denied = true;
+                } else if (!rate_control_acquire(&e->rate_control)) {
+                    gate_denied = true;  /* choreo pending retained */
+                } else if (consume_low_priority_shed_locked(e)) {
+                    if (sched->config.mode == SCHEDULER_MODE_CHOREO) {
+                        pthread_mutex_lock(&e->trigger_mutex);
+                        e->choreo_triggered = false;
+                        e->choreo_stats.triggers_missed++;
+                        pthread_mutex_unlock(&e->trigger_mutex);
+                    }
+                    gate_denied = true;
+                } else if (!resource_usage_check(&e->resource)) {
+                    e->runtime_stats.quota_denied_count++;
+                    if (sched->config.mode == SCHEDULER_MODE_CHOREO) {
+                        pthread_mutex_lock(&e->trigger_mutex);
+                        e->choreo_triggered = false;
+                        e->choreo_stats.triggers_missed++;
+                        pthread_mutex_unlock(&e->trigger_mutex);
+                    }
+                    gate_denied = true;
+                }
+                if (gate_denied) {
+                    pthread_mutex_unlock(&sched->mutex);
+                    task_dispatch_release(task, 0, false);
+                    pthread_mutex_lock(&sched->mutex);
+                    atomic_store(&e->executing, false);
+                    continue;
+                }
+                e->resource.execution_count++;  /* quota reserve */
+                if (sched->config.mode == SCHEDULER_MODE_CHOREO) {
+                    pthread_mutex_lock(&e->trigger_mutex);
+                    e->choreo_triggered = false;
+                    pthread_mutex_unlock(&e->trigger_mutex);
+                }
                 LatencyTracker* lt = &e->latency;
                 pthread_mutex_unlock(&sched->mutex);
 
-                /* Scheduler-driven lifecycle: first dispatch claims
-                 * INITIALIZED -> RUNNING.  If the task raced into a
-                 * terminal state, the transition is rejected and the
-                 * dispatch is dropped, never executed. */
-                if (task_get_state(task) == TASK_STATE_INITIALIZED &&
-                    task_transition_state(task, TASK_STATE_RUNNING) != 0) {
+                if (task_ensure_initialized(task) != 0) {
+                    /* Refund quota reserve; initialize failure already
+                     * landed ERROR inside ensure. */
+                    pthread_mutex_lock(&sched->mutex);
+                    if (e->resource.execution_count > 0)
+                        e->resource.execution_count--;
+                    pthread_mutex_unlock(&sched->mutex);
+                    task_dispatch_release(task, 0, false);
+                    pthread_mutex_lock(&sched->mutex);
+                    atomic_store(&e->executing, false);
+                    continue;
+                }
+                if (task_get_state(task) == TASK_STATE_STOPPING ||
+                    task_should_stop(task)) {
+                    /* Stop raced in after claim: do not execute,
+                     * release lands STOPPED (+cleanup). */
+                    pthread_mutex_lock(&sched->mutex);
+                    if (e->resource.execution_count > 0)
+                        e->resource.execution_count--;
+                    pthread_mutex_unlock(&sched->mutex);
+                    task_dispatch_release(task, 0, false);
                     pthread_mutex_lock(&sched->mutex);
                     atomic_store(&e->executing, false);
                     continue;
@@ -512,50 +734,65 @@ static void* scheduler_worker_fn(void* arg) {
                 uint64_t dt = clock_now_monotonic_wall_us() - t0;
                 any_ran = true;
 
-                /* execute 返回值必须入账：失败 -> error_count+1 且落
-                 * ERROR 终态（此后不再调度）；停机竞态下 STOPPING ->
-                 * STOPPED。拒绝都由 task_transition_state 显式计数。 */
-                task_note_execution_result(task, exec_ret);
-                if (exec_ret != 0) {
-                    task_transition_state(task, TASK_STATE_ERROR);
-                } else if (task_get_state(task) == TASK_STATE_STOPPING) {
-                    task_transition_state(task, TASK_STATE_STOPPED);
-                }
+                task_dispatch_release(task, exec_ret, true);
 
                 pthread_mutex_lock(&sched->mutex);
                 latency_tracker_record(lt, dt);
-                record_execution_locked(e, dt);
+                record_execution_locked(e, dt, false);
                 atomic_store(&e->executing, false);
             }
         }
         pthread_mutex_unlock(&sched->mutex);
         if (n > 0) start_idx = (start_idx + 1) % n;
-
-        /* If no task was ready, sleep briefly to avoid busy-waiting */
-        if (!any_ran) {
-            flow_pal_sleep_us(1000);  /* 1ms */
-        }
+        if (!any_ran) flow_pal_sleep_us(1000);
     }
-
     return NULL;
 }
 
 int scheduler_run_loop(Scheduler* sched) {
     if (!sched) return ERR_INVALID_PARAM;
-    if (sched->running) return ERR_BUSY;
-    if (sched->entry_count == 0) {
-        printf("[scheduler] No tasks registered, run_loop returns immediately\n");
-        return 0;
+
+    pthread_mutex_lock(&sched->worker_mutex);
+    if (sched->workers_claimed || sched->workers_creating ||
+        sched->workers_joining || sched->workers) {
+        pthread_mutex_unlock(&sched->worker_mutex);
+        return ERR_BUSY;
+    }
+    sched->workers_claimed = true;
+    pthread_mutex_unlock(&sched->worker_mutex);
+
+    pthread_mutex_lock(&sched->mutex);
+    int entry_count = sched->entry_count;
+    pthread_mutex_unlock(&sched->mutex);
+    if (entry_count == 0) {
+        pthread_mutex_lock(&sched->worker_mutex);
+        sched->workers_claimed = false;
+        pthread_cond_broadcast(&sched->worker_cv);
+        pthread_mutex_unlock(&sched->worker_mutex);
+        fprintf(stderr, "[scheduler] run_loop with no tasks registered\n");
+        return ERR_NOT_FOUND;
     }
 
-    if (scheduler_start(sched) != 0) return ERR_INTERNAL;
+    int rc = scheduler_start(sched);
+    if (rc != 0) {
+        pthread_mutex_lock(&sched->worker_mutex);
+        sched->workers_claimed = false;
+        pthread_cond_broadcast(&sched->worker_cv);
+        pthread_mutex_unlock(&sched->worker_mutex);
+        return rc;
+    }
+
     uint32_t nw = sched->config.worker_thread_count;
     if (nw == 0) nw = 1;
-    if (nw > (uint32_t)sched->entry_count) nw = (uint32_t)sched->entry_count;
+    if (nw > (uint32_t)entry_count) nw = (uint32_t)entry_count;
 
     pthread_t* workers = (pthread_t*)calloc(nw, sizeof(pthread_t));
     if (!workers) {
         scheduler_stop(sched);
+        pthread_mutex_lock(&sched->worker_mutex);
+        sched->workers_claimed = false;
+        pthread_cond_broadcast(&sched->worker_cv);
+        pthread_mutex_unlock(&sched->worker_mutex);
         return ERR_INTERNAL;
     }
 
@@ -566,17 +803,14 @@ int scheduler_run_loop(Scheduler* sched) {
     pthread_mutex_unlock(&sched->worker_mutex);
 
     printf("[scheduler] run_loop: %u worker(s) for %d tasks (mode=%s)\n",
-           nw, sched->entry_count,
+           nw, entry_count,
            sched->config.mode == SCHEDULER_MODE_CHOREO ? "CHOREO" : "CLASSIC");
 
     bool worker_create_failed = false;
     for (uint32_t i = 0; i < nw; i++) {
-        if (!sched->running) break;
+        if (!atomic_load(&sched->running)) break;
         WorkerArgs* wa = (WorkerArgs*)malloc(sizeof(WorkerArgs));
-        if (!wa) {
-            worker_create_failed = true;
-            break;
-        }
+        if (!wa) { worker_create_failed = true; break; }
         wa->sched = sched;
         wa->worker_id = i;
         if (pthread_create(&workers[i], NULL, scheduler_worker_fn, wa) != 0) {
@@ -596,67 +830,142 @@ int scheduler_run_loop(Scheduler* sched) {
 
     if (worker_create_failed) {
         scheduler_stop(sched);
+        scheduler_join_workers(sched);
+        pthread_mutex_lock(&sched->lifecycle_mutex);
+        sched->stop_workers_joined = true;
+        pthread_mutex_unlock(&sched->lifecycle_mutex);
+        scheduler_finalize_stop(sched);
+        pthread_mutex_lock(&sched->worker_mutex);
+        sched->workers_claimed = false;
+        pthread_cond_broadcast(&sched->worker_cv);
+        pthread_mutex_unlock(&sched->worker_mutex);
         return ERR_INTERNAL;
     }
 
-    /* Block until scheduler_stop() is called.  It may perform this join; the
-     * helper serializes both callers and avoids a double pthread_join. */
-    scheduler_join_workers(sched);
-    sched->running = false;
-
+    /* Block until scheduler_stop().  It may perform the join; the
+     * helper serializes both callers.  Finalize here too: a worker
+     * self-stop leaves completion to this caller. */
+    bool joined = scheduler_join_workers(sched);
+    if (joined) {
+        pthread_mutex_lock(&sched->lifecycle_mutex);
+        if (sched->lifecycle_state == SCHED_LC_STOPPING)
+            sched->stop_workers_joined = true;
+        pthread_mutex_unlock(&sched->lifecycle_mutex);
+        scheduler_finalize_stop(sched);
+    }
+    pthread_mutex_lock(&sched->worker_mutex);
+    sched->workers_claimed = false;
+    pthread_cond_broadcast(&sched->worker_cv);
+    pthread_mutex_unlock(&sched->worker_mutex);
     return 0;
 }
 
-int scheduler_register_task(Scheduler* sched, TaskBase* task, const char* name) {
+/* ── Registration ─────────────────────────────────────────── */
+
+int scheduler_register_task_ex(Scheduler* sched, TaskBase* task,
+                               const char* name, SchedulerDriveMode mode) {
     if (!sched || !task) return ERR_INVALID_PARAM;
+    if (mode != SCHEDULER_DRIVE_DISPATCH && mode != SCHEDULER_DRIVE_OBSERVE)
+        return ERR_INVALID_PARAM;
+    if (!task_abi_valid(task)) {
+        fprintf(stderr, "[scheduler] register: task not task_base_init'ed "
+                "(magic/ABI), refusing\n");
+        return ERR_INVALID_PARAM;
+    }
 
     pthread_mutex_lock(&sched->mutex);
+    for (int i = 0; i < sched->entry_count; i++) {
+        if (atomic_load(&sched->entries[i].active) &&
+            sched->entries[i].task == task) {
+            pthread_mutex_unlock(&sched->mutex);
+            fprintf(stderr, "[scheduler] register: task '%s' already "
+                    "registered (id=%d), duplicate refused\n",
+                    task->config.name, i);
+            return ERR_BUSY;
+        }
+    }
     if (sched->entry_count >= SCHED_MAX_TASKS) {
         pthread_mutex_unlock(&sched->mutex);
-        return ERR_INVALID_PARAM;
+        return ERR_OVERFLOW;
     }
 
     int id = sched->entry_count;
     SchedTaskEntry* e = &sched->entries[id];
     memset(e, 0, sizeof(*e));
     e->task = task;
-    e->id   = id;
-    e->active = true;
+    e->id = id;
+    e->drive_mode = mode;
+    atomic_init(&e->active, false);
     atomic_init(&e->executing, false);
-    if (name) snprintf(e->name, sizeof(e->name), "%s", name);
+    snprintf(e->name, sizeof(e->name), "%s",
+             name ? name : task->config.name);
     rate_control_init(&e->rate_control, task->config.max_frequency_hz);
     pthread_mutex_init(&e->trigger_mutex, NULL);
     pthread_cond_init(&e->trigger_cv, NULL);
-    sched->entry_count++;
 
+    /* Claim drive ownership before publishing the entry: a task
+     * with an existing driver is refused, never dual-driven. */
+    int rc = task_drive_claim(task,
+        mode == SCHEDULER_DRIVE_DISPATCH ? TASK_DRIVE_SCHEDULER_DISPATCH
+                                         : TASK_DRIVE_SCHEDULER_OBSERVE,
+        sched, id);
+    if (rc != 0) {
+        pthread_cond_destroy(&e->trigger_cv);
+        pthread_mutex_destroy(&e->trigger_mutex);
+        memset(e, 0, sizeof(*e));
+        pthread_mutex_unlock(&sched->mutex);
+        return rc;
+    }
+    atomic_store(&e->active, true);
+    sched->entry_count++;
     pthread_mutex_unlock(&sched->mutex);
     return id;
 }
 
-int scheduler_unregister_task(Scheduler* sched, int task_id) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) return ERR_INVALID_PARAM;
+int scheduler_register_task(Scheduler* sched, TaskBase* task, const char* name) {
+    return scheduler_register_task_ex(sched, task, name,
+                                      SCHEDULER_DRIVE_DISPATCH);
+}
 
+int scheduler_unregister_task(Scheduler* sched, int task_id) {
+    if (!sched) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&sched->mutex);
+    if (task_id < 0 || task_id >= sched->entry_count ||
+        !atomic_load(&sched->entries[task_id].active)) {
+        pthread_mutex_unlock(&sched->mutex);
+        return ERR_NOT_FOUND;
+    }
     SchedTaskEntry* e = &sched->entries[task_id];
-    e->active = false;
-    pthread_mutex_lock(&e->trigger_mutex);
-    e->wake_epoch++;
-    pthread_cond_signal(&e->trigger_cv);
-    pthread_mutex_unlock(&e->trigger_mutex);
+    atomic_store(&e->active, false);
+    entry_wake_all(e, true);  /* clear pending, wake all waiters */
+    TaskBase* task = e->task;
     pthread_mutex_unlock(&sched->mutex);
+    task_drive_release(task, sched);
     return 0;
+}
+
+static SchedTaskEntry* entry_active_locked(Scheduler* sched, int task_id) {
+    if (task_id < 0 || task_id >= sched->entry_count) return NULL;
+    SchedTaskEntry* e = &sched->entries[task_id];
+    return atomic_load(&e->active) ? e : NULL;
 }
 
 int scheduler_set_params(Scheduler* sched, int task_id,
                          TaskPriority prio, uint64_t cpu_mask,
                          double max_freq_hz) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) return ERR_INVALID_PARAM;
-
+    if (!sched) return ERR_INVALID_PARAM;
+    if (prio < TASK_PRIORITY_LOW || prio > TASK_PRIORITY_CRITICAL ||
+        !(max_freq_hz >= 0.0) || max_freq_hz > 1e9)
+        return ERR_INVALID_PARAM;
     pthread_mutex_lock(&sched->mutex);
-    SchedTaskEntry* e = &sched->entries[task_id];
-    e->task->config.priority         = prio;
+    SchedTaskEntry* e = entry_active_locked(sched, task_id);
+    if (!e) {
+        pthread_mutex_unlock(&sched->mutex);
+        return ERR_NOT_FOUND;
+    }
+    e->task->config.priority = prio;
     e->task->config.cpu_affinity_mask = cpu_mask;
-    e->task->config.max_frequency_hz  = max_freq_hz;
+    e->task->config.max_frequency_hz = max_freq_hz;
     rate_control_init(&e->rate_control, max_freq_hz);
     pthread_mutex_unlock(&sched->mutex);
     return 0;
@@ -664,43 +973,45 @@ int scheduler_set_params(Scheduler* sched, int task_id,
 
 int scheduler_set_quota(Scheduler* sched, int task_id,
                         const ResourceQuota* quota) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) return ERR_INVALID_PARAM;
-
+    if (!sched) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&sched->mutex);
-    resource_usage_init(&sched->entries[task_id].resource, quota);
+    SchedTaskEntry* e = entry_active_locked(sched, task_id);
+    if (!e) {
+        pthread_mutex_unlock(&sched->mutex);
+        return ERR_NOT_FOUND;
+    }
+    resource_usage_init(&e->resource, quota);
+    e->quota_denied_latched = false;
     pthread_mutex_unlock(&sched->mutex);
     return 0;
 }
 
 int scheduler_set_execution_budget(Scheduler* sched, int task_id,
                                    uint64_t budget_us) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) {
-        return ERR_INVALID_PARAM;
-    }
-
+    if (!sched) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&sched->mutex);
-    SchedTaskEntry* entry = &sched->entries[task_id];
-    entry->runtime_stats.execution_budget_us = budget_us;
-    if (budget_us == 0)
-        entry->shed_next_low_dispatch = false;
+    SchedTaskEntry* e = entry_active_locked(sched, task_id);
+    if (!e) {
+        pthread_mutex_unlock(&sched->mutex);
+        return ERR_NOT_FOUND;
+    }
+    e->runtime_stats.execution_budget_us = budget_us;
+    if (budget_us == 0) e->shed_next_low_dispatch = false;
     pthread_mutex_unlock(&sched->mutex);
     return 0;
 }
 
 int scheduler_record_execution(Scheduler* sched, int task_id,
                                uint64_t elapsed_us) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) {
-        return ERR_INVALID_PARAM;
-    }
-
+    if (!sched) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&sched->mutex);
-    SchedTaskEntry* entry = &sched->entries[task_id];
-    if (!entry->active) {
+    SchedTaskEntry* e = entry_active_locked(sched, task_id);
+    if (!e) {
         pthread_mutex_unlock(&sched->mutex);
-        return ERR_INVALID_PARAM;
+        return ERR_NOT_FOUND;
     }
-    latency_tracker_record(&entry->latency, elapsed_us);
-    record_execution_locked(entry, elapsed_us);
+    latency_tracker_record(&e->latency, elapsed_us);
+    record_execution_locked(e, elapsed_us, true);
     pthread_mutex_unlock(&sched->mutex);
     return 0;
 }
@@ -709,153 +1020,292 @@ void scheduler_get_task_stats(Scheduler* sched, int task_id,
                               SchedulerTaskStats* stats) {
     if (!stats) return;
     memset(stats, 0, sizeof(*stats));
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) return;
-
+    if (!sched) return;
     pthread_mutex_lock(&sched->mutex);
-    *stats = sched->entries[task_id].runtime_stats;
+    if (task_id >= 0 && task_id < sched->entry_count)
+        *stats = sched->entries[task_id].runtime_stats;
     pthread_mutex_unlock(&sched->mutex);
 }
 
 LatencyTracker* scheduler_get_latency(Scheduler* sched, int task_id) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) return NULL;
-    return &sched->entries[task_id].latency;
+    if (!sched) return NULL;
+    pthread_mutex_lock(&sched->mutex);
+    LatencyTracker* lt = (task_id >= 0 && task_id < sched->entry_count)
+        ? &sched->entries[task_id].latency : NULL;
+    pthread_mutex_unlock(&sched->mutex);
+    return lt;
 }
 
 RateControl* scheduler_get_rate_control(Scheduler* sched, int task_id) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) return NULL;
-    return &sched->entries[task_id].rate_control;
+    if (!sched) return NULL;
+    pthread_mutex_lock(&sched->mutex);
+    RateControl* rc = (task_id >= 0 && task_id < sched->entry_count)
+        ? &sched->entries[task_id].rate_control : NULL;
+    pthread_mutex_unlock(&sched->mutex);
+    return rc;
 }
 
 int scheduler_task_count(Scheduler* sched) {
-    return sched ? sched->entry_count : 0;
+    if (!sched) return 0;
+    pthread_mutex_lock(&sched->mutex);
+    int count = 0;
+    for (int i = 0; i < sched->entry_count; i++)
+        if (atomic_load(&sched->entries[i].active)) count++;
+    pthread_mutex_unlock(&sched->mutex);
+    return count;
 }
 
 /* ══════════════════════════════════════════════════════════ */
 /* Choreo 模式: 数据流驱动                                    */
 /* ══════════════════════════════════════════════════════════ */
 
-/* Callback: when a message arrives on a trigger topic, wake the task */
 static void choreo_trigger_callback(const Message* msg, void* user_data) {
     Scheduler* sched = (Scheduler*)user_data;
-    if (!sched || sched->config.mode != SCHEDULER_MODE_CHOREO) return;
-
-    /* Find all tasks triggered by this topic */
+    if (!sched || !msg) return;
     pthread_mutex_lock(&sched->mutex);
+    /* Recheck running under the mutex: scheduler_stop clears
+     * pending under the same mutex after flipping running, so a
+     * callback racing stop either queues before the clear (and is
+     * cleared) or sees !running and drops.  No stale pending. */
+    bool running = atomic_load(&sched->running);
     for (int i = 0; i < sched->entry_count; i++) {
         SchedTaskEntry* e = &sched->entries[i];
-        if (!e->active || e->trigger_topic[0] == '\0') continue;
-        if (strcmp(e->trigger_topic, msg->topic) != 0) continue;
+        if (!atomic_load(&e->active) || !entry_has_topic(e, msg->topic))
+            continue;
 
-        /* Terminal/stopping tasks are not woken: no dispatch after
-         * STOPPED/ERROR, and the miss is counted, not silent. */
-        if (!entry_dispatchable(e)) {
+        /* Stopped scheduler: triggers are dropped and counted,
+         * never queued stale for the next start. */
+        if (!running) {
+            pthread_mutex_lock(&e->trigger_mutex);
             e->choreo_stats.triggers_missed++;
+            pthread_mutex_unlock(&e->trigger_mutex);
             continue;
         }
-
+        bool deliverable = e->drive_mode == SCHEDULER_DRIVE_OBSERVE
+            ? entry_wakeable_peek(e) : entry_dispatchable_peek(e);
+        if (!deliverable) {
+            pthread_mutex_lock(&e->trigger_mutex);
+            e->choreo_stats.triggers_missed++;
+            pthread_mutex_unlock(&e->trigger_mutex);
+            continue;
+        }
         if (!resource_usage_check(&e->resource)) {
             e->runtime_stats.quota_denied_count++;
+            pthread_mutex_lock(&e->trigger_mutex);
             e->choreo_stats.triggers_missed++;
+            pthread_mutex_unlock(&e->trigger_mutex);
             continue;
         }
-
+        /* Rate peek before shed so a shed trigger burns no rate
+         * slot; OBSERVE wake consumes the slot (wake = execution
+         * start), DISPATCH leaves consumption to the worker. */
+        if (!rate_control_ready(&e->rate_control)) {
+            pthread_mutex_lock(&e->trigger_mutex);
+            e->choreo_stats.triggers_missed++;
+            pthread_mutex_unlock(&e->trigger_mutex);
+            continue;
+        }
         if (consume_low_priority_shed_locked(e)) {
+            pthread_mutex_lock(&e->trigger_mutex);
             e->choreo_stats.triggers_missed++;
+            pthread_mutex_unlock(&e->trigger_mutex);
+            continue;
+        }
+        if (e->drive_mode == SCHEDULER_DRIVE_OBSERVE &&
+            !rate_control_acquire(&e->rate_control)) {
+            pthread_mutex_lock(&e->trigger_mutex);
+            e->choreo_stats.triggers_missed++;
+            pthread_mutex_unlock(&e->trigger_mutex);
             continue;
         }
 
-        /* Wake the waiting task */
         pthread_mutex_lock(&e->trigger_mutex);
-        e->choreo_triggered = true;
-        e->choreo_stats.triggers_fired++;
-        pthread_cond_signal(&e->trigger_cv);
+        if (e->choreo_triggered) {
+            e->choreo_stats.triggers_missed++;  /* coalesced */
+        } else {
+            e->choreo_triggered = true;
+            e->choreo_stats.triggers_fired++;
+            pthread_cond_broadcast(&e->trigger_cv);
+        }
         pthread_mutex_unlock(&e->trigger_mutex);
     }
     pthread_mutex_unlock(&sched->mutex);
 }
 
-int scheduler_choreo_trigger_on(Scheduler* sched, int task_id, const char* topic) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count || !topic) return ERR_INVALID_PARAM;
-
-    SchedTaskEntry* e = &sched->entries[task_id];
-    snprintf(e->trigger_topic, sizeof(e->trigger_topic), "%s", topic);
-
-    /* Subscribe to the trigger topic on the choreo bus */
-    if (sched->choreo_bus) {
-        message_bus_subscribe(sched->choreo_bus, topic,
-                              choreo_trigger_callback, sched);
+/* Ensure exactly one bus subscription per topic for this scheduler,
+ * however many entries trigger on it (duplicate subscriptions would
+ * multiply-count every trigger). */
+static int ensure_topic_subscribed(Scheduler* sched, const char* topic) {
+    pthread_mutex_lock(&sched->mutex);
+    MessageBus* bus = sched->choreo_bus;
+    if (!bus) {
+        pthread_mutex_unlock(&sched->mutex);
+        return 0;  /* subscribed when a bus is set */
     }
+    for (int i = 0; i < sched->subscribed_topic_count; i++) {
+        if (strcmp(sched->subscribed_topics[i], topic) == 0) {
+            pthread_mutex_unlock(&sched->mutex);
+            return 0;
+        }
+    }
+    if (sched->subscribed_topic_count >= SCHED_MAX_SUBSCRIBED_TOPICS) {
+        pthread_mutex_unlock(&sched->mutex);
+        return ERR_OVERFLOW;
+    }
+    int slot = sched->subscribed_topic_count++;
+    snprintf(sched->subscribed_topics[slot],
+             sizeof(sched->subscribed_topics[slot]), "%s", topic);
+    pthread_mutex_unlock(&sched->mutex);
 
-    printf("[scheduler:choreo] task '%s' triggered by topic '%s'\n",
-           e->name, topic);
+    if (message_bus_subscribe(bus, topic, choreo_trigger_callback, sched) != 0) {
+        pthread_mutex_lock(&sched->mutex);
+        /* Roll back the claim (swap-remove). */
+        for (int i = 0; i < sched->subscribed_topic_count; i++) {
+            if (strcmp(sched->subscribed_topics[i], topic) == 0) {
+                sched->subscribed_topic_count--;
+                if (i != sched->subscribed_topic_count)
+                    memcpy(sched->subscribed_topics[i],
+                           sched->subscribed_topics[sched->subscribed_topic_count],
+                           sizeof(sched->subscribed_topics[i]));
+                break;
+            }
+        }
+        pthread_mutex_unlock(&sched->mutex);
+        return ERR_INTERNAL;
+    }
+    return 0;
+}
+
+void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus) {
+    if (!sched) return;
+    char topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
+    int topic_count = 0;
+    pthread_mutex_lock(&sched->mutex);
+    if (sched->choreo_bus == bus) {
+        pthread_mutex_unlock(&sched->mutex);
+        return;
+    }
+    sched->choreo_bus = bus;
+    sched->subscribed_topic_count = 0;
+    for (int i = 0; i < sched->entry_count && topic_count < SCHED_MAX_SUBSCRIBED_TOPICS; i++) {
+        SchedTaskEntry* e = &sched->entries[i];
+        if (!atomic_load(&e->active)) continue;
+        for (int t = 0; t < e->trigger_topic_count; t++) {
+            bool seen = false;
+            for (int k = 0; k < topic_count; k++)
+                if (strcmp(topics[k], e->trigger_topics[t]) == 0) seen = true;
+            if (!seen && topic_count < SCHED_MAX_SUBSCRIBED_TOPICS)
+                snprintf(topics[topic_count++], 64, "%s", e->trigger_topics[t]);
+        }
+    }
+    pthread_mutex_unlock(&sched->mutex);
+    for (int i = 0; i < topic_count; i++) {
+        if (ensure_topic_subscribed(sched, topics[i]) != 0)
+            fprintf(stderr, "[scheduler:choreo] subscribe '%s' failed\n",
+                    topics[i]);
+    }
+}
+
+int scheduler_choreo_trigger_on(Scheduler* sched, int task_id, const char* topic) {
+    if (!sched || !topic || topic[0] == '\0' || strlen(topic) >= 64)
+        return ERR_INVALID_PARAM;
+
+    pthread_mutex_lock(&sched->mutex);
+    SchedTaskEntry* e = entry_active_locked(sched, task_id);
+    if (!e) {
+        pthread_mutex_unlock(&sched->mutex);
+        return ERR_NOT_FOUND;
+    }
+    if (!entry_has_topic(e, topic)) {
+        if (e->trigger_topic_count >= SCHED_MAX_TRIGGER_TOPICS) {
+            pthread_mutex_unlock(&sched->mutex);
+            return ERR_OVERFLOW;
+        }
+        snprintf(e->trigger_topics[e->trigger_topic_count++],
+                 sizeof(e->trigger_topics[0]), "%s", topic);
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "%s", e->name);
+    pthread_mutex_unlock(&sched->mutex);
+
+    int rc = ensure_topic_subscribed(sched, topic);
+    if (rc != 0) return rc;
+    printf("[scheduler:choreo] task '%s' triggered by topic '%s'\n", name, topic);
     return 0;
 }
 
 int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count) return -2;
+    if (!sched) return -2;
+    pthread_mutex_lock(&sched->mutex);
+    SchedTaskEntry* e = entry_active_locked(sched, task_id);
+    pthread_mutex_unlock(&sched->mutex);
+    if (!e) return -2;
+    if (e->drive_mode != SCHEDULER_DRIVE_OBSERVE) return -2;
 
-    SchedTaskEntry* e = &sched->entries[task_id];
+    struct timespec deadline;
+    bool has_deadline = timeout_us > 0;
+    if (has_deadline) {
+        flow_pal_clock_gettime_realtime(&deadline);
+        uint64_t ns = (uint64_t)deadline.tv_nsec + timeout_us * 1000ULL;
+        deadline.tv_sec  += (time_t)(ns / 1000000000ULL);
+        deadline.tv_nsec  = (long)(ns % 1000000000ULL);
+    }
 
     pthread_mutex_lock(&e->trigger_mutex);
-
-    /* Stopped scheduler (started once, not running): explicit -2,
-     * same as the old active=false behaviour, but entries survive
-     * for the next start.  Before the first start, waiting is allowed
-     * (legacy choreo-only usage). */
-    if (sched->started_once && !sched->running) {
-        pthread_mutex_unlock(&e->trigger_mutex);
-        return -2;
-    }
-    if (!e->active) {
-        pthread_mutex_unlock(&e->trigger_mutex);
-        return -2;
-    }
-
-    /* If already triggered, consume and return immediately */
-    if (e->choreo_triggered) {
-        e->choreo_triggered = false;
-        pthread_mutex_unlock(&e->trigger_mutex);
-        return 0;
-    }
-
     uint64_t epoch0 = e->wake_epoch;
-    if (timeout_us == 0) {
-        /* Infinite wait */
-        while (!e->choreo_triggered && e->active &&
-               e->wake_epoch == epoch0) {
+    for (;;) {
+        /* Recheck every wakeup: stop/unregister (epoch/active),
+         * scheduler running, and task state.  Pending flag makes
+         * trigger-before-wait and broadcast races lossless; exactly
+         * one waiter consumes each trigger. */
+        if (!atomic_load(&sched->running) || !atomic_load(&e->active) ||
+            e->wake_epoch != epoch0) {
+            e->choreo_triggered = false;
+            pthread_mutex_unlock(&e->trigger_mutex);
+            return -2;
+        }
+        if (!entry_wakeable_peek(e)) {
+            e->choreo_triggered = false;
+            pthread_mutex_unlock(&e->trigger_mutex);
+            return -2;
+        }
+        if (e->choreo_triggered) {
+            e->choreo_triggered = false;
+            pthread_mutex_unlock(&e->trigger_mutex);
+            return 0;
+        }
+        int rc;
+        if (has_deadline) {
+            rc = pthread_cond_timedwait(&e->trigger_cv, &e->trigger_mutex,
+                                        &deadline);
+            if (rc == ETIMEDOUT) {
+                /* Final recheck before declaring timeout. */
+                if (e->choreo_triggered && atomic_load(&sched->running) &&
+                    atomic_load(&e->active) && e->wake_epoch == epoch0 &&
+                    entry_wakeable_peek(e)) {
+                    e->choreo_triggered = false;
+                    pthread_mutex_unlock(&e->trigger_mutex);
+                    return 0;
+                }
+                e->choreo_stats.wait_timeouts++;
+                pthread_mutex_unlock(&e->trigger_mutex);
+                return -1;
+            }
+        } else {
             pthread_cond_wait(&e->trigger_cv, &e->trigger_mutex);
         }
-    } else {
-        /* Timed wait */
-        struct timespec ts;
-        flow_pal_clock_gettime_realtime(&ts);
-        uint64_t ns = ts.tv_nsec + timeout_us * 1000;
-        ts.tv_sec  += (time_t)(ns / 1000000000ULL);
-        ts.tv_nsec  = (long)(ns % 1000000000ULL);
-
-        int ret = 0;
-        while (!e->choreo_triggered && e->active &&
-               e->wake_epoch == epoch0 && ret == 0) {
-            ret = pthread_cond_timedwait(&e->trigger_cv, &e->trigger_mutex, &ts);
-        }
-        if (ret == ETIMEDOUT) {
-            e->choreo_stats.wait_timeouts++;
-            pthread_mutex_unlock(&e->trigger_mutex);
-            return ERR_INVALID_PARAM;
-        }
     }
-
-    if (!e->active || e->wake_epoch != epoch0) {
-        pthread_mutex_unlock(&e->trigger_mutex);
-        return -2;  /* Stopped / unregistered while waiting */
-    }
-
-    e->choreo_triggered = false;
-    pthread_mutex_unlock(&e->trigger_mutex);
-    return 0;
 }
 
 void scheduler_get_choreo_stats(Scheduler* sched, int task_id, ChoreoStats* stats) {
-    if (!sched || task_id < 0 || task_id >= sched->entry_count || !stats) return;
-    *stats = sched->entries[task_id].choreo_stats;
+    if (!sched || !stats) return;
+    memset(stats, 0, sizeof(*stats));
+    pthread_mutex_lock(&sched->mutex);
+    SchedTaskEntry* e = (task_id >= 0 && task_id < sched->entry_count)
+        ? &sched->entries[task_id] : NULL;
+    pthread_mutex_unlock(&sched->mutex);
+    if (!e) return;
+    pthread_mutex_lock(&e->trigger_mutex);
+    *stats = e->choreo_stats;
+    pthread_mutex_unlock(&e->trigger_mutex);
 }

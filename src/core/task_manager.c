@@ -1,4 +1,5 @@
 #include "task_manager.h"
+#include "task_lifecycle_internal.h"
 #include "error_codes.h"
 #include <stdlib.h>
 #include <string.h>
@@ -29,13 +30,21 @@ static void notify_event(TaskManager* mgr, const char* name,
         mgr->event_callback(name, old_s, new_s, mgr->event_user_data);
 }
 
+/* Notify the task's actual landing state, never the assumed one:
+ * a fast one-shot may already be STOPPED, an initialize failure
+ * lands ERROR, a stopping execute error lands ERROR not STOPPED.
+ * No state change (e.g. ERR_BUSY refusal) means no event. */
+static void notify_actual(TaskManager* mgr, const char* name,
+                          TaskBase* task, TaskState old_s) {
+    TaskState actual = task_get_state(task);
+    if (actual != old_s) notify_event(mgr, name, old_s, actual);
+}
+
 /* ── Monitor thread ───────────────────────────────────── */
 
 static void* monitor_thread_fn(void* arg) {
     TaskManager* mgr = (TaskManager*)arg;
 
-    /* 用条件变量定时等待而非 sleep(5)：task_manager_stop_monitor 发信号后能立即退出，
-     * 避免在 sleep(5s) 中间被 pthread_join 卡住最多 5 秒（CI 超时失败的根因之一）。 */
     while (mgr->is_running) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -50,39 +59,58 @@ static void* monitor_thread_fn(void* arg) {
         pthread_mutex_unlock(&mgr->monitor_mutex);
         if (!mgr->is_running) break;
 
+        /* Snapshot under lock; restart (join+start) and event
+         * callbacks run outside mgr->mutex so they cannot deadlock
+         * against manager queries from the callback. */
+        typedef struct { char name[64]; TaskBase* task; } Snap;
+        Snap snaps[64];
+        int snap_count = 0;
         pthread_mutex_lock(&mgr->mutex);
         TaskNode* node;
         TAILQ_FOREACH(node, &mgr->task_list, entries) {
-            TaskBase* task = node->task;
-            if (!task) continue;
+            if (snap_count >= 64) break;
+            snprintf(snaps[snap_count].name, 64, "%s", node->name);
+            snaps[snap_count].task = node->task;
+            snap_count++;
+        }
+        pthread_mutex_unlock(&mgr->mutex);
 
+        for (int i = 0; i < snap_count; i++) {
+            TaskBase* task = snaps[i].task;
+            if (!task) continue;
             TaskState cur = task_get_state(task);
 
-            if (cur == TASK_STATE_ERROR && task->config.auto_restart) {
-                if (task->restart_count < task->config.max_restart_count) {
-                    fprintf(stderr, "[TaskManager] Task '%s' in ERROR, restarting...\n", node->name);
-                    TaskState old = cur;
-                    task_restart(task);
-                    notify_event(mgr, node->name, old, TASK_STATE_RUNNING);
-                }
+            if (cur == TASK_STATE_ERROR && task->config.auto_restart &&
+                task->restart_count < task->config.max_restart_count) {
+                fprintf(stderr, "[TaskManager] Task '%s' in ERROR, restarting...\n",
+                        snaps[i].name);
+                int rrc = task_restart(task);
+                if (rrc != 0)
+                    fprintf(stderr, "[TaskManager] Task '%s' restart failed (%d), "
+                            "state=%s\n", snaps[i].name, rrc,
+                            task_state_name(task_get_state(task)));
+                notify_actual(mgr, snaps[i].name, task, cur);
+                continue;
             }
 
-            /* heartbeat check */
             if (cur == TASK_STATE_RUNNING && task->config.heartbeat_interval > 0) {
-                uint64_t hb = task->stats.last_heartbeat;
-                if (hb > 0) {
+                TaskStats stats;
+                if (task_get_stats_snapshot(task, &stats) == 0 &&
+                    stats.last_heartbeat > 0) {
                     struct timespec ts2;
                     clock_gettime(CLOCK_MONOTONIC, &ts2);
                     uint64_t now = (uint64_t)ts2.tv_sec * 1000000ULL
                                  + (uint64_t)ts2.tv_nsec / 1000ULL;
-                    uint64_t interval_us = (uint64_t)task->config.heartbeat_interval * 1000000ULL;
-                    if (now - hb > interval_us * 3) {
-                        fprintf(stderr, "[TaskManager] Task '%s' heartbeat timeout\n", node->name);
+                    uint64_t interval_us =
+                        (uint64_t)task->config.heartbeat_interval * 1000000ULL;
+                    if (now > stats.last_heartbeat &&
+                        now - stats.last_heartbeat > interval_us * 3) {
+                        fprintf(stderr, "[TaskManager] Task '%s' heartbeat timeout\n",
+                                snaps[i].name);
                     }
                 }
             }
         }
-        pthread_mutex_unlock(&mgr->mutex);
     }
     return NULL;
 }
@@ -130,16 +158,24 @@ void task_manager_destroy(TaskManager* mgr) {
 /* ── Register / unregister ────────────────────────────── */
 
 int task_manager_register(TaskManager* mgr, TaskBase* task, const char* name) {
-    if (!mgr || !task || !name) return ERR_NOT_FOUND;
+    if (!mgr || !task || !name) return ERR_INVALID_PARAM;
+    if (!task_abi_valid(task)) return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&mgr->mutex);
     if (find_node(mgr, name)) {
         pthread_mutex_unlock(&mgr->mutex);
-        return ERR_NOT_FOUND; /* duplicate */
+        return ERR_BUSY; /* duplicate name */
+    }
+    TaskNode* existing;
+    TAILQ_FOREACH(existing, &mgr->task_list, entries) {
+        if (existing->task == task) {
+            pthread_mutex_unlock(&mgr->mutex);
+            return ERR_BUSY; /* same task, second manager entry */
+        }
     }
 
     TaskNode* node = (TaskNode*)calloc(1, sizeof(TaskNode));
-    if (!node) { pthread_mutex_unlock(&mgr->mutex); return ERR_NOT_FOUND; }
+    if (!node) { pthread_mutex_unlock(&mgr->mutex); return ERR_NOMEM; }
     node->task = task;
     snprintf(node->name, sizeof(node->name), "%s", name);
     TAILQ_INSERT_TAIL(&mgr->task_list, node, entries);
@@ -158,10 +194,12 @@ int task_manager_unregister(TaskManager* mgr, const char* name) {
     pthread_mutex_lock(&mgr->mutex);
     TaskNode* node = find_node(mgr, name);
     if (!node) { pthread_mutex_unlock(&mgr->mutex); return ERR_NOT_FOUND; }
-
-    task_stop(node->task);
     TAILQ_REMOVE(&mgr->task_list, node, entries);
     mgr->task_count--;
+    pthread_mutex_unlock(&mgr->mutex);
+
+    /* Join outside mgr->mutex: stop may block on execute/lease. */
+    task_stop(node->task);
 
     DepEntry* dep = node->deps;
     while (dep) {
@@ -170,7 +208,6 @@ int task_manager_unregister(TaskManager* mgr, const char* name) {
         dep = next;
     }
     free(node);
-    pthread_mutex_unlock(&mgr->mutex);
     return 0;
 }
 
@@ -198,7 +235,7 @@ int task_manager_start_task(TaskManager* mgr, const char* name) {
 
     TaskState old = task_get_state(node->task);
     int ret = task_start(node->task);
-    if (ret == 0) notify_event(mgr, name, old, TASK_STATE_RUNNING);
+    notify_actual(mgr, name, node->task, old);
     return ret;
 }
 
@@ -212,7 +249,7 @@ int task_manager_stop_task(TaskManager* mgr, const char* name) {
 
     TaskState old = task_get_state(node->task);
     int ret = task_stop(node->task);
-    if (ret == 0) notify_event(mgr, name, old, TASK_STATE_STOPPED);
+    notify_actual(mgr, name, node->task, old);
     return ret;
 }
 
@@ -226,7 +263,7 @@ int task_manager_restart_task(TaskManager* mgr, const char* name) {
 
     TaskState old = task_get_state(node->task);
     int ret = task_restart(node->task);
-    if (ret == 0) notify_event(mgr, name, old, TASK_STATE_RUNNING);
+    notify_actual(mgr, name, node->task, old);
     return ret;
 }
 

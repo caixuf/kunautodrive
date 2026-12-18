@@ -34,6 +34,31 @@ extern "C" {
  * 时基：判死/新鲜度/心跳/运行时长一律 monotonic 墙钟
  * （clock_now_monotonic_wall_us）；仿真时钟只管场景逻辑。
  * 健康/降级判死权威在 ③，本层不另设判死阈值。
+ *
+ * ── R2 收口（2026-12-18，两席 8.4/8.2 必须改）──────────────
+ * - SM 投影镜像被拒后强制对齐 sm.current 到权威状态（拒绝计数
+ *   保留），投影永不滞后分叉；强制对齐不跑 SM entry 回调。
+ * - magic/abi_version/struct_size 握手：未经 task_base_init 的
+ *   TaskBase（UNKNOWN magic）一切启停/转移/注册 fail-closed 拒绝，
+ *   不锁未初始化的 mutex、不调度。TaskBase 布局变更须递增
+ *   TASK_BASE_ABI_VERSION 并同步插件 ABI（NODE_PLUGIN_API_VERSION）。
+ * - 双驱动所有权：execute() 只能由一个驱动方调用——自有线程
+ *   （task_start）或调度器 worker（scheduler 注册 DISPATCH）。
+ *   托管模式注册为 OBSERVE（只唤醒/统计，不派发），自有线程执行。
+ *   所有权冲突显式 ERR_BUSY，重复注册显式拒绝。
+ * - dispatch lease：调度器派发前在 lifecycle_mutex 下原子 claim
+ *   （状态检查+INITIALIZED->RUNNING+in-flight 租约），task_stop 与
+ *   dispatch 二选一；stop 等租约释放后才返回，STOPPING 期间
+ *   execute 出错落 ERROR 不被 STOPPED 掩盖。
+ * - initialize 语义：每生命周期至多一次，成功后才 execute；
+ *   失败落 ERROR 且不调 cleanup（initialize 须自 unwind 部分
+ *   初始化）；cleanup 只在 initialize 成功后、落终态前调用。
+ *   task_start 同步跑 initialize，失败显式返回错误（不报假成功）；
+ *   无 execute 的 vtable task_start 直接拒绝。
+ * - lifecycle_mutex 持锁范围契约：只串行化状态转移/启停 claim/
+ *   lease 记账；SM 镜像回调与 initialize 在其下运行，禁止在
+ *   initialize/SM 回调里重入 task_start/stop/restart/转移 API；
+ *   execute/cleanup/join/等租约一律在锁外。
  */
 typedef enum {
     TASK_STATE_UNKNOWN = 0,
@@ -43,6 +68,25 @@ typedef enum {
     TASK_STATE_STOPPED,
     TASK_STATE_ERROR
 } TaskState;
+
+/** TaskBase 布局 ABI 版本：字段增删/语义变更必须递增。 */
+#define TASK_BASE_ABI_VERSION 2u
+/** task_base_init 写入的魔数；无魔数 = 未初始化，fail-closed。 */
+#define TASK_BASE_MAGIC 0x5441534Bu /* "TASK" */
+
+/**
+ * execute() 驱动所有权（双驱动防线）。同一时刻至多一个驱动方：
+ * - OWN_THREAD：task_start 派生的自有线程；
+ * - SCHEDULER_DISPATCH：调度器 worker 派发（classic/choreo 派发）；
+ * - SCHEDULER_OBSERVE：已注册到调度器仅作 choreo 唤醒/统计，
+ *   execute 仍由自有线程跑（托管模式），调度器永不派发它。
+ */
+typedef enum {
+    TASK_DRIVE_NONE = 0,
+    TASK_DRIVE_OWN_THREAD,
+    TASK_DRIVE_SCHEDULER_DISPATCH,
+    TASK_DRIVE_SCHEDULER_OBSERVE
+} TaskDriveOwner;
 
 /**
  * 任务优先级
@@ -115,6 +159,19 @@ typedef struct TaskBase {
     bool thread_join_claimed;        /**< 已有 stop claim 了 join（防双 join） */
     uint32_t transition_reject_count;/**< 非法转移被拒次数（显式入账） */
     uint32_t sm_mirror_reject_count; /**< SM 投影镜像被拒次数（③ 表缺边） */
+
+    /* ── R2 收口（尾部追加，布局变更已递增 ABI 版本）──────── */
+    uint32_t magic;                  /**< TASK_BASE_MAGIC，init 写入/destroy 清除 */
+    uint32_t abi_version;            /**< TASK_BASE_ABI_VERSION 握手 */
+    uint32_t struct_size;            /**< sizeof(TaskBase) 握手 */
+    TaskDriveOwner drive_owner;      /**< execute 驱动所有权（见上） */
+    void* drive_owner_ref;           /**< SCHEDULER_* 时为 Scheduler* */
+    int drive_entry_id;              /**< SCHEDULER_* 时的 entry id，-1=无 */
+    uint32_t dispatch_in_flight;     /**< 调度器 dispatch lease 计数（0/1） */
+    pthread_t dispatch_thread;       /**< 持 lease 的 worker（自停检测） */
+    bool dispatch_thread_valid;
+    bool initialize_done;            /**< 本生命周期 initialize 已成功 */
+    pthread_cond_t lifecycle_cv;     /**< lease 释放/join 完成广播 */
 } TaskBase;
 
 /**
@@ -190,36 +247,45 @@ typedef struct TaskInterface {
 } TaskInterface;
 
 /**
- * 任务基类构造函数
- * @param task 任务指针
- * @param vtable 虚函数表指针
- * @param config 任务配置
- * @return 0成功，非0失败
+ * 任务基类构造函数。写入 magic/ABI 握手并置 INITIALIZED。
+ * vtable 可为 NULL（占位任务），但 task_start/调度派发会因
+ * 无 execute 显式拒绝。对仍在运行/被调度器注册/持 lease 的
+ * 任务重复 init 显式 ERR_BUSY（不 memset 活任务）；终态或
+ * 已 destroy 的任务可重新 init。
+ * @return 0 成功；ERR_INVALID_PARAM 空指针；ERR_BUSY 任务仍活着
  */
 int task_base_init(TaskBase* task, const TaskInterface* vtable, const TaskConfig* config);
 
 /**
- * 任务基类析构函数
- * @param task 任务指针
+ * 任务基类析构函数。仍 RUNNING/STOPPING、持 dispatch lease、
+ * 自有线程未 join 时显式 ERR_BUSY 且不销毁任何同步原语；
+ * 仍注册在调度器时先自动注销（防 entry 悬空）再销毁。
+ * 成功后 magic 清除，重复 destroy 显式 ERR_INVALID_PARAM。
+ * @return 0 成功；ERR_BUSY 任务仍活着；ERR_INVALID_PARAM 未初始化
  */
-void task_base_destroy(TaskBase* task);
+int task_base_destroy(TaskBase* task);
 
 /**
- * 启动任务 - 创建线程执行任务
+ * 启动任务 - 同步 initialize（每生命周期一次）后创建线程执行。
  * 仅 INITIALIZED 可启动（原子 claim 到 RUNNING 后再建线程，
- * 并发双 start 不会建两个线程）。
- * @return 0 成功；ERR_BUSY 已 RUNNING/STOPPING；
- *         ERR_ILLEGAL_TRANSITION 终态/UNKNOWN（终态须 task_restart）
+ * 并发双 start 不会建两个线程）。无 execute 直接拒绝；
+ * initialize 失败落 ERROR 并显式返回错误，不建线程、不调 cleanup。
+ * 驱动所有权为 SCHEDULER_DISPATCH 的任务拒绝自有线程启动。
+ * @return 0 成功；ERR_BUSY 已 RUNNING/STOPPING/调度器驱动；
+ *         ERR_ILLEGAL_TRANSITION 终态/UNKNOWN（终态须 task_restart）；
+ *         ERR_INVALID_PARAM 未初始化/无 execute
  */
 int task_start(TaskBase* task);
 
 /**
  * 停止任务
- * INITIALIZED -> STOPPED（无线程）；RUNNING -> STOPPING 后 join，
- * 线程落点 STOPPED（execute 正常）或 ERROR（execute/initialize 失败，
- * 含 STOPPING 期间出错）；STOPPED/ERROR 幂等返回 0 并回收未 join 线程。
- * @return 0 成功；ERR_BUSY 并发 stop 已在 join 中；
- *         ERR_ILLEGAL_TRANSITION UNKNOWN
+ * INITIALIZED -> STOPPED（无线程）；RUNNING -> STOPPING 后 join
+ * 自有线程 / 等 dispatch lease 释放，落点 STOPPED（execute 正常）
+ * 或 ERROR（execute 出错，含 STOPPING 期间，不被停机掩盖）；
+ * STOPPED/ERROR 幂等返回 0 并回收未 join 线程。并发 stop 等
+ * 首个 stop 完成同返 0；从 execute 线程内自停显式 ERR_BUSY
+ * （不可 join/等自己），调用方须在外部线程 stop。
+ * @return 0 成功；ERR_BUSY 自停；ERR_ILLEGAL_TRANSITION UNKNOWN
  */
 int task_stop(TaskBase* task);
 
@@ -239,20 +305,7 @@ TaskState task_get_state(TaskBase* task);
 /** 状态名（日志用，永不返回 NULL） */
 const char* task_state_name(TaskState state);
 
-/**
- * 请求一次生命周期转移（调度器等基础设施用）。
- * 合法转移表见文件头契约；非法转移显式返回
- * ERR_ILLEGAL_TRANSITION、状态不变、transition_reject_count+1，
- * 不许静默吞。SM 投影镜像失败只计数+日志，不回滚权威状态。
- * @return 0 成功；ERR_ILLEGAL_TRANSITION 非法；ERR_INVALID_PARAM 空指针
- */
-int task_transition_state(TaskBase* task, TaskState new_state);
 
-/**
- * 入账一次 execute 结果：execution_count+1，ret!=0 时 error_count+1。
- * 供调度器 worker 与任务线程共用，避免错误计数口径分叉。
- */
-void task_note_execution_result(TaskBase* task, int ret);
 
 /**
  * 查询：任务能否从当前状态接收指定事件？
@@ -284,11 +337,16 @@ static inline void task_dump_sm(const TaskBase* task) {
 }
 
 /**
- * 获取任务统计信息
- * @param task 任务基类指针
- * @return 统计信息指针
+ * 获取任务统计信息指针（兼容旧调用；指向内部可变结构，
+ * 并发读无同步保证，新代码用 task_get_stats_snapshot）。
  */
 const TaskStats* task_get_stats(TaskBase* task);
+
+/** 统计快照（持锁拷贝）。@return 0 成功，ERR_INVALID_PARAM 未初始化 */
+int task_get_stats_snapshot(TaskBase* task, TaskStats* out);
+
+/** 当前 execute 驱动所有权（未初始化返回 TASK_DRIVE_NONE）。 */
+TaskDriveOwner task_get_drive_owner(TaskBase* task);
 
 /**
  * 更新心跳时间（monotonic 墙钟，判死口径；不用仿真时钟）

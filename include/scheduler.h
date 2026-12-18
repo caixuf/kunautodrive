@@ -46,9 +46,13 @@ void rate_control_init(RateControl* rc, double max_hz);
 /**
  * Try to acquire execution permission.
  * Returns true if enough time has elapsed since last run.
- * Atomically updates last_run_us if granted.
+ * Atomically (CAS) updates last_run_us if granted; safe to call
+ * concurrently on the same RateControl.
  */
 bool rate_control_acquire(RateControl* rc);
+
+/** Peek without consuming: would rate_control_acquire() grant now? */
+bool rate_control_ready(const RateControl* rc);
 
 /* ── Latency Tracker ──────────────────────────────────────── */
 
@@ -64,7 +68,9 @@ typedef struct {
     uint64_t  max_us;                       /**< Maximum observed */
 } LatencyTracker;
 
-/** Record a latency sample (thread-safe). */
+/** Record a latency sample. Not internally synchronized: scheduler
+ *  entries are recorded/read under the scheduler mutex; external
+ *  holders of scheduler_get_latency() must not race dispatch. */
 void latency_tracker_record(LatencyTracker* lt, uint64_t latency_us);
 
 /** Get latency statistics. */
@@ -157,8 +163,12 @@ void scheduler_destroy(Scheduler* scheduler);
 
 /**
  * Start scheduler monitoring; scheduler_run_loop() creates worker threads.
- * Idempotent while running.  After scheduler_stop(), starting again
- * resumes with the same registered entries (stop does not unregister).
+ * Lifecycle is serialized by an internal state machine
+ * (STOPPED/STARTING/RUNNING/STOPPING): concurrent start calls wait
+ * for the in-flight transition and are idempotent while RUNNING.
+ * After scheduler_stop(), starting again resumes with the same
+ * registered entries (stop does not unregister, but clears pending
+ * choreo triggers so no stale wakeup survives a restart).
  */
 int scheduler_start(Scheduler* sched);
 
@@ -174,9 +184,18 @@ int scheduler_start(Scheduler* sched);
  * its own dedicated thread.
  *
  * Dispatch lifecycle gate: only INITIALIZED/RUNNING tasks are executed
- * (first dispatch claims INITIALIZED -> RUNNING).  STOPPED/ERROR are
+ * (first dispatch claims INITIALIZED -> RUNNING under a dispatch
+ * lease; task_stop and dispatch are mutually exclusive, stop waits
+ * for an in-flight execute and its landing).  STOPPED/ERROR are
  * terminal and never dispatched again; execute() returning non-zero
- * lands the task in ERROR.  May be called again after a stop.
+ * lands the task in ERROR (including during STOPPING).  Gate order
+ * per dispatch: lifecycle peek -> quota peek -> rate peek -> lease
+ * claim -> rate acquire -> shed consume -> quota reserve, so a
+ * denied dispatch consumes nothing it did not use.  In CHOREO mode
+ * workers dispatch only entries with a pending trigger.
+ * Concurrent run_loop calls: one wins, others get ERR_BUSY.
+ * No registered tasks: ERR_NOT_FOUND (never a fake success).
+ * May be called again after a stop.
  *
  * @param sched  Scheduler with registered tasks
  * @return 0 on success, error code on failure
@@ -187,13 +206,40 @@ int scheduler_run_loop(Scheduler* sched);
 void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus);
 
 /** Stop the scheduler and join its monitor and worker threads.
- * Registered entries survive: a later start/run_loop resumes them. */
+ * Registered entries survive: a later start/run_loop resumes them.
+ * Pending choreo triggers are cleared and all waiters woken (-2).
+ * Concurrent stops wait for the in-flight stop.  Calling stop from
+ * a worker/monitor thread initiates shutdown without joining itself;
+ * the run_loop caller (or a later stop) completes it. */
 void scheduler_stop(Scheduler* sched);
 
-/** Register a task with the scheduler. Returns internal task ID. */
+/**
+ * How the scheduler may drive a registered task's execute():
+ * - DISPATCH: scheduler workers call execute() (classic/choreo
+ *   dispatch).  The task must not also run an own thread.
+ * - OBSERVE: execute() runs on the task's own thread (managed
+ *   mode); the scheduler only routes choreo wakeups and accounts
+ *   statistics.  Workers never dispatch OBSERVE entries.
+ * Registration claims drive ownership on the task; a task with an
+ * existing driver (own thread or another scheduler) or a duplicate
+ * registration in the same scheduler is rejected with ERR_BUSY.
+ * Unregister/destroy releases the claim.
+ */
+typedef enum {
+    SCHEDULER_DRIVE_DISPATCH = 0,
+    SCHEDULER_DRIVE_OBSERVE  = 1
+} SchedulerDriveMode;
+
+/** Register a DISPATCH task. Returns internal task ID or error <0. */
 int scheduler_register_task(Scheduler* sched, TaskBase* task, const char* name);
 
-/** Unregister a task. */
+/** Register with explicit drive mode. Returns task ID or error <0. */
+int scheduler_register_task_ex(Scheduler* sched, TaskBase* task,
+                               const char* name, SchedulerDriveMode mode);
+
+/** Unregister a task: clears pending triggers, wakes waiters,
+ *  releases drive ownership. In-flight execute completes first
+ *  (lease); the entry is never dispatched again. */
 int scheduler_unregister_task(Scheduler* sched, int task_id);
 
 /**
@@ -242,13 +288,16 @@ LatencyTracker* scheduler_get_latency(Scheduler* sched, int task_id);
 /** Get the rate controller for a registered task. */
 RateControl* scheduler_get_rate_control(Scheduler* sched, int task_id);
 
-/** Get the number of registered tasks. */
+/** Get the number of currently registered (active) tasks. */
 int scheduler_task_count(Scheduler* sched);
 
 /* ── Choreo 模式: 数据流驱动 ─────────────────────────────── */
 
 /**
  * 注册 topic 触发关系：当 topic 上有消息发布时，自动唤醒 task。
+ * 一个 entry 可注册多个 topic（上限 8，重复注册幂等，超限
+ * ERR_OVERFLOW）；总线订阅失败显式返回错误。触发投递过
+ * running/状态/quota/rate/shed 门，拒绝计 triggers_missed。
  *
  * Choreo 模式下，task 不需要轮询——它在 condition_variable 上等待，
  * 直到上游 publish 触发它执行。
@@ -261,13 +310,18 @@ int scheduler_task_count(Scheduler* sched);
 int scheduler_choreo_trigger_on(Scheduler* sched, int task_id, const char* topic);
 
 /**
- * Choreo 模式下 task 的执行入口。
- * task 在 execute() 中调用此函数，阻塞等待触发信号。
+ * Choreo 等待入口（仅 OBSERVE/自有线程任务）：task 在 execute()
+ * 中调用，阻塞等待触发信号。DISPATCH 任务由 worker 在触发时
+ * 直接派发，不得调用本函数（显式 -2）。
+ * 触发只在调度器 RUNNING 且任务 RUNNING 时投递；stop/unregister
+ * 清除 pending 并广播唤醒全部 waiter，重启后无陈旧触发；
+ * 等待醒来后复查 active/epoch/running/任务状态，丢失唤醒由
+ * pending 标志兜底（先触发后等待同样消费）。
  *
  * @param sched    调度器
  * @param task_id  任务 ID
  * @param timeout_us 超时（微秒, 0=无限等待）
- * @return 0=触发, -1=超时, -2=停止
+ * @return 0=触发, -1=超时, -2=停止/注销/状态不可等待
  */
 int scheduler_choreo_wait(Scheduler* sched, int task_id, uint64_t timeout_us);
 
