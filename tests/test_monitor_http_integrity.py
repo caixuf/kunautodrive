@@ -958,6 +958,27 @@ def main() -> int:
             #     else 体不归该分支；分支后公共尾巴不归
             #     上一分支。POST/GET 按分支头是否落在
             #     POST 块内判定，不再数深度。
+            # R9（R8 两席 8.9/8.9）再收六格：⑥path 比较
+            #   全集——只认 strcmp(path,字面) 双向 canonical
+            #   形态（反向 bool 中转同认），strncmp/strcasecmp/
+            #   memcmp/别名变量/path[i] 字符比较/switch/goto
+            #   一律 problems，静态前缀 strncmp 三处逐字登记；
+            #   dispatch 内每个 /api/ 字面必须是 strcmp 实参。
+            #   ⑦无归属段——dispatch 扣分支头/body/else/bool
+            #   赋值后剩余段（序言/公共尾巴/else-if 非路径体/
+            #   goto 标签段）同口径扫副作用，命中 problems。
+            #   ⑧单语句定界按语句结构（for/while/do/if/switch
+            #   头后语句整段），不再首个分号截断。
+            #   ⑨全局表——文件作用域初始化器引用污染/未知
+            #   函数的全局名登记为污染 callable，dispatch
+            #   引用即副作用；间接调用 (*x)()/x->f()/x.f()
+            #   默认副作用。⑩安全名单语义——write/fprintf/
+            #   printf/fputs/fflush/fclose/close/memset/
+            #   pthread_cond_signal 是写面原语，只许出现在
+            #   逐名登记的现存 IO/日志/生命周期函数内，新
+            #   helper 里出现即污染；dispatch 段内 close 只
+            #   认 close(fd) 响应面、memset/memcpy 只认本地
+            #   数组/&本地目标，写任意 fd/FILE/ms 即副作用。
             # 危险原语/未登记外部调用污染所在函数，再沿
             # 调用+回调边传递；dispatch 分支 body（扣嵌套）
             # 触到污染即副作用分支。POST 副作用集须恰等于
@@ -1012,6 +1033,35 @@ def main() -> int:
             }
             _KEYWORDS = {"if", "for", "while", "return", "sizeof",
                          "defined", "else", "switch"}
+            # 写面原语语义（R9）：名字在 _SAFE_EXTERNAL 里只
+            # 表示已知，不表示只读。下列名字只许出现在逐名
+            # 登记的现存函数内（响应 IO/stderr 日志/连接与
+            # 进程生命周期/出参初始化），新 helper 里出现
+            # 即污染所在函数——write(g_log_fd)/fprintf(g_fp)
+            # 不再按名当只读。dispatch 段内另有更严口径，
+            # 见 _seg_effect。
+            _WRITE_ALLOWED = {
+                "write": {"safe_write", "exec_python_tool",
+                          "server_thread_fn"},
+                "fprintf": {"env_sec_clamped", "server_thread_fn",
+                            "monitor_server_create",
+                            "monitor_server_inject_dashboard_json"},
+                "printf": {"server_thread_fn",
+                           "monitor_server_stop"},
+                "fputs": {"dispatch_request"},
+                "fflush": {"dispatch_request"},
+                "fclose": {"read_file", "dispatch_request"},
+                "close": {"exec_collect", "exec_python_tool",
+                          "exec_incident_trace", "guard_403",
+                          "finish_response", "dispatch_request",
+                          "close_after_drain", "handle_client",
+                          "server_thread_fn"},
+                "memset": {"readiness_snapshot", "gzip_compress",
+                           "exec_collect",
+                           "monitor_server_get_freshness_stats"},
+                "pthread_cond_signal": {
+                    "monitor_server_inject_dashboard_json"},
+            }
 
             def _strip_c(text, keep_strings):
                 out = []
@@ -1061,6 +1111,59 @@ def main() -> int:
                             return i
                     i += 1
                 return len(code) - 1
+
+            def _stmt_end(code, j):
+                # 单条语句的结束位置（不含尾随空白）：花括号
+                # 块、if/for/while/switch 头后语句、do-while、
+                # else 链都按结构定界，不被 for 头内分号截断
+                # （R9：无花括号 for 体曾把副作用截到段外）。
+                while j < len(code) and code[j] in " \t\r\n":
+                    j += 1
+                if j >= len(code):
+                    return j
+                if code[j] == "{":
+                    return _match_delim(code, j, "{", "}") + 1
+                m = _re.match(r"(if|for|while|switch)\s*\(",
+                              code[j:])
+                if m:
+                    open_i = code.index("(", j)
+                    close_i = _match_delim(code, open_i, "(", ")")
+                    end = _stmt_end(code, close_i + 1)
+                    if m.group(1) == "if":
+                        k = end
+                        while k < len(code) and \
+                                code[k] in " \t\r\n":
+                            k += 1
+                        if _re.match(r"else\b", code[k:]):
+                            return _stmt_end(code, k + 4)
+                    return end
+                if _re.match(r"do\b", code[j:]):
+                    end = _stmt_end(code, j + 2)
+                    k = end
+                    while k < len(code) and code[k] in " \t\r\n":
+                        k += 1
+                    if _re.match(r"while\s*\(", code[k:]):
+                        open_i = code.index("(", k)
+                        close_i = _match_delim(
+                            code, open_i, "(", ")")
+                        semi = code.find(";", close_i)
+                        return semi + 1 if semi >= 0 else len(code)
+                    return end
+                # 普通语句：深度 0 的分号收尾（初始化器花括号
+                # 内的分号不算）。
+                depth, i = 0, j
+                while i < len(code):
+                    c = code[i]
+                    if c in "([{":
+                        depth += 1
+                    elif c in ")]}":
+                        if depth == 0:
+                            return i
+                        depth -= 1
+                    elif c == ";" and depth == 0:
+                        return i + 1
+                    i += 1
+                return len(code)
 
             def _split_args(seg):
                 # seg 为括号内文本（保留字符串版），按顶层逗号切。
@@ -1157,6 +1260,67 @@ def main() -> int:
                 if "dispatch_request" not in funcs:
                     return set(), set(), set(), set(), \
                         ["dispatch_request 未找到"]
+                # 文件作用域变量全集（R9 全局表）：引用全局
+                # 状态的函数默认污染（敏感路由表除外），
+                # write(g_log_fd)/fprintf(g_fp)/全局计数器
+                # 不再按名当只读。初始化器引用先记账，污染
+                # 传播后判定污染 callable（见下）。
+                _masked = list(code)
+                for _a, _b in funcs.values():
+                    for _i in range(_a, _b):
+                        if _masked[_i] != "\n":
+                            _masked[_i] = " "
+                _masked = _re.sub(
+                    r"(?m)^#[^\n]*",
+                    lambda m: " " * len(m.group(0)),
+                    "".join(_masked))
+                _globals, _global_inits = set(), {}
+                # 按花括号深度切文件作用域语句：结构体字段
+                # 不是全局变量，敏感表/全局表初始化器整段
+                # 是一条语句。
+                _stmts, _depth, _cur = [], 0, []
+                for _ch in _masked:
+                    _cur.append(_ch)
+                    if _ch == "{":
+                        _depth += 1
+                    elif _ch == "}":
+                        _depth -= 1
+                    elif _ch == ";" and _depth == 0:
+                        _stmts.append("".join(_cur))
+                        _cur = []
+                for _chunk in _stmts:
+                    _decl = _chunk.strip().rstrip(";").strip()
+                    if not _decl or _decl.startswith(
+                            ("typedef", "struct", "enum",
+                             "union")):
+                        continue
+                    if not _re.match(
+                            r"(static|const|extern|volatile|"
+                            r"unsigned|signed|int|char|long|"
+                            r"short|float|double|bool|size_t|"
+                            r"ssize_t|FILE|pid_t|uint\w+|int\w+|"
+                            r"[A-Z]\w*)\b", _decl):
+                        continue
+                    _lhs, _, _rhs = _decl.partition("=")
+                    _dm = _re.search(
+                        r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)",
+                        _lhs)
+                    if _dm:
+                        _gname = _dm.group(1)
+                    elif "(" in _lhs or ")" in _lhs:
+                        continue  # 函数原型/宏残段
+                    else:
+                        _nm = _re.search(
+                            r"([A-Za-z_]\w*)\s*"
+                            r"(?:\[[^\]]*\])?\s*$", _lhs)
+                        if not _nm:
+                            continue
+                        _gname = _nm.group(1)
+                    _globals.add(_gname)
+                    if _rhs:
+                        _global_inits[_gname] = _re.findall(
+                            r"\b([A-Za-z_]\w*)\b", _rhs)
+                _globals.discard("kSensitiveRoutes")
                 # 调用边 + 回调引用边 + 原语/未登记污染。
                 edges, tainted = {}, set()
                 for fname, (a, b) in funcs.items():
@@ -1169,6 +1333,35 @@ def main() -> int:
                             continue
                         if cname in funcs:
                             es.add(cname)
+                        elif cname in _WRITE_ALLOWED and \
+                                fname not in _WRITE_ALLOWED[cname]:
+                            # 写面原语只许登记函数内出现（R9）；
+                            # 例外：fd/FILE 家族作用于本函数
+                            # 本地声明的 fd/FILE（open/fopen
+                            # 自有句柄的 close/write），参数
+                            # fd、全局、成员目标一律污染——
+                            # 新 IO helper 须逐名登记。
+                            _args = _call_args(
+                                body_str, body, cm.start())
+                            _tgt = _args[0] if _args else ""
+                            _local_fd = cname in (
+                                "write", "fprintf", "fputs",
+                                "fflush", "fclose", "close") and \
+                                _re.fullmatch(
+                                    r"[A-Za-z_]\w*", _tgt) and \
+                                _re.search(
+                                    r"(?m)(?:^|[;{]\s*)"
+                                    r"(?:static\s+|const\s+)*"
+                                    r"(?:[A-Za-z_]\w*\s*\*?\s+)+"
+                                    + _tgt
+                                    + r"\s*(?:\[[^\]]*\])?\s*"
+                                      r"(?:=|;|,)",
+                                    body_str[:cm.start()])
+                            _local_mem = cname == "memset" and \
+                                _re.fullmatch(
+                                    r"&[A-Za-z_]\w*", _tgt)
+                            if not (_local_fd or _local_mem):
+                                tainted.add(fname)
                         elif _is_primitive(cname, body_str, body,
                                            cm.start()):
                             tainted.add(fname)
@@ -1181,6 +1374,9 @@ def main() -> int:
                         rname = rm.group(1)
                         if rname in funcs and rname != fname:
                             es.add(rname)
+                        elif rname in _globals:
+                            # 引用全局状态默认污染（R9）。
+                            tainted.add(fname)
                     edges[fname] = es
                 changed = True
                 while changed:
@@ -1192,6 +1388,19 @@ def main() -> int:
                         if es & tainted:
                             tainted.add(fname)
                             changed = True
+                # 全局表污染 callable（R9）：初始化器引用
+                # 污染函数或未知小写标识（未知 callable）的
+                # 全局名，dispatch 引用即副作用。
+                tainted_globals = set()
+                for _gname, _rhs_ids in _global_inits.items():
+                    if any(i in tainted or (
+                            i not in funcs
+                            and i not in _SAFE_EXTERNAL
+                            and i not in _KEYWORDS
+                            and not i.isupper()
+                            and i not in ("true", "false", "NULL"))
+                           for i in _rhs_ids):
+                        tainted_globals.add(_gname)
                 da, db = funcs["dispatch_request"]
                 dbody, dbody_str = code[da:db], code_str[da:db]
                 # POST 块定界（分支头落在块内即 POST 路由）。
@@ -1212,6 +1421,8 @@ def main() -> int:
                         dbody_str):
                     ps = _re.findall(
                         r'strcmp\(path,\s*"([^"]+)"\)', bm.group(2))
+                    ps += _re.findall(
+                        r'strcmp\("([^"]+)",\s*path\)', bm.group(2))
                     if ps:
                         bool_paths.setdefault(
                             bm.group(1), set()).update(ps)
@@ -1238,13 +1449,7 @@ def main() -> int:
                     j = close_i + 1
                     while j < len(dbody) and dbody[j] in " \t\r\n":
                         j += 1
-                    if j < len(dbody) and dbody[j] == "{":
-                        body_end = _match_delim(
-                            dbody, j, "{", "}") + 1
-                    else:
-                        semi = dbody.find(";", j)
-                        body_end = semi + 1 if semi >= 0 \
-                            else len(dbody)
+                    body_end = _stmt_end(dbody, j)
                     # else 体（非 else-if）单独定界：其副作用
                     # 对所有非本路径执行，无分支归属，见下。
                     else_span = None
@@ -1257,14 +1462,7 @@ def main() -> int:
                         while e < len(dbody) and \
                                 dbody[e] in " \t\r\n":
                             e += 1
-                        if e < len(dbody) and dbody[e] == "{":
-                            else_span = (e, _match_delim(
-                                dbody, e, "{", "}") + 1)
-                        else:
-                            semi = dbody.find(";", e)
-                            else_span = (e, semi + 1
-                                         if semi >= 0
-                                         else len(dbody))
+                        else_span = (e, _stmt_end(dbody, e))
                     branches.append({
                         "head": (im.start(), close_i + 1),
                         "body": (j, body_end),
@@ -1277,28 +1475,110 @@ def main() -> int:
                 # 分支全集：dispatch 内每个 path 字面比较必须
                 # 有归属（分支头条件 / bool 中转赋值 / 同路径
                 # 分支体内复查），否则是吞段或表驱动绕过。
-                for lm in _re.finditer(
-                        r'strcmp\(path,\s*"([^"]+)"\)', dbody_str):
-                    p = lm.group(1)
-                    if any(s <= lm.start() < e
-                           for s, e in bool_spans):
+                for _pat in (r'strcmp\(path,\s*"([^"]+)"\)',
+                             r'strcmp\("([^"]+)",\s*path\)'):
+                    for lm in _re.finditer(_pat, dbody_str):
+                        p = lm.group(1)
+                        if any(s <= lm.start() < e
+                               for s, e in bool_spans):
+                            continue
+                        owner = [br for br in branches
+                                 if br["head"][0] <= lm.start()
+                                 < br["head"][1]]
+                        if owner:
+                            continue
+                        inner = [br for br in branches
+                                 if br["body"][0] <= lm.start()
+                                 < br["body"][1]
+                                 and p in br["paths"]]
+                        if not inner:
+                            problems.append(
+                                f"path 比较无分支归属: {p}")
+                # path 比较全集（R9）：只认 strcmp(path,字面)
+                # 双向 canonical 形态；静态前缀 strncmp 三处
+                # 逐字登记、strchr(path,'?') 剥 query 一处。
+                # strncmp/strcasecmp/strncasecmp/memcmp 等换
+                # 拼写、别名变量比较、非字面比较一律 problems，
+                # 整条路由不再隐形。
+                _aliases = set(_re.findall(
+                    r"\b([A-Za-z_]\w*)\s*=\s*"
+                    r"(?:\([^)]*\)\s*)?path\s*"
+                    r"(?:\+\s*\d+)?\s*;", dbody_str))
+                _static_prefix = {
+                    ("strncmp", '"/js/"', "4"),
+                    ("strncmp", '"/css/"', "5"),
+                    ("strncmp", '"/tools/"', "7"),
+                }
+                _cmp_spans = []
+                for cm in _re.finditer(
+                        r"\b(strcmp|strncmp|strcasecmp|"
+                        r"strncasecmp|memcmp|bcmp|strstr|"
+                        r"strcasestr|strchr|strrchr|strpbrk|"
+                        r"strspn|strcspn)\s*\(", dbody):
+                    _args = _call_args(dbody_str, dbody,
+                                       cm.start())
+                    if not _args:
                         continue
-                    owner = [br for br in branches
-                             if br["head"][0] <= lm.start()
-                             < br["head"][1]]
-                    if owner:
+                    _pathish = [a for a in _args
+                                if a == "path" or a in _aliases
+                                or _re.fullmatch(
+                                    r"path\s*\+.*", a)
+                                or _re.fullmatch(
+                                    r"&\s*path\b.*", a)]
+                    if not _pathish:
                         continue
-                    inner = [br for br in branches
-                             if br["body"][0] <= lm.start()
-                             < br["body"][1]
-                             and p in br["paths"]]
-                    if not inner:
+                    _open = dbody.index("(", cm.start())
+                    _span = (cm.start(), _match_delim(
+                        dbody, _open, "(", ")") + 1)
+                    _lit = [a for a in _args
+                            if _re.fullmatch(r'"[^"]*"', a)]
+                    if cm.group(1) == "strcmp" and \
+                            _pathish == ["path"] and len(_lit) == 1 \
+                            and len(_args) == 2:
+                        _cmp_spans.append(_span)
+                    elif (cm.group(1),
+                          _args[1] if len(_args) > 1 else "",
+                          _args[2] if len(_args) > 2 else "") \
+                            in _static_prefix and \
+                            _args[0] == "path":
+                        _cmp_spans.append(_span)
+                    elif cm.group(1) == "strchr" and \
+                            _args == ["path", "'?'"]:
+                        _cmp_spans.append(_span)
+                    else:
                         problems.append(
-                            f"path 比较无分支归属: {p}")
-                for lm in _re.finditer(r"strcmp\(path,", dbody):
-                    if not _re.match(r'strcmp\(path,\s*"',
-                                     dbody_str[lm.start():]):
-                        problems.append("dispatch 非字面 path 比较")
+                            "dispatch 非 canonical path 比较: "
+                            + cm.group(1))
+                # dispatch 内每个 /api/ 字面必须是上面
+                # canonical 比较的实参（表驱动/helper 传参
+                # 形态在此现形）。
+                for lm in _re.finditer(r'"(/api/[^"]*)"',
+                                       dbody_str):
+                    if not any(s <= lm.start() < e
+                               for s, e in _cmp_spans):
+                        problems.append(
+                            "dispatch /api/ 字面非 strcmp 实参: "
+                            + lm.group(1))
+                # path[i] 字符比较只许 path[0] 判空与
+                # path[plen] 写 NUL、声明 path[512]；goto/
+                # switch 在 dispatch 一律非 canonical。
+                for lm in _re.finditer(
+                        r"\bpath\s*\[\s*([^\]]*)\]", dbody):
+                    _idx = lm.group(1).strip()
+                    if _idx in ("0", "plen"):
+                        continue
+                    if _idx == "512" and dbody[
+                            max(0, lm.start() - 5):
+                            lm.start()].endswith("char "):
+                        continue
+                    problems.append(
+                        f"dispatch 非 canonical path 下标: {_idx}")
+                if _re.search(r"\*\s*\(\s*path\s*\+", dbody):
+                    problems.append("dispatch *(path+N) 比较")
+                if _re.search(r"\bgoto\b", dbody):
+                    problems.append("dispatch 出现 goto")
+                if _re.search(r"\bswitch\s*\(", dbody):
+                    problems.append("dispatch 出现 switch")
                 # dispatch 外的 /api/ 字面：只许敏感表与 guard
                 # 已知两处，表驱动 handler 在此现形。
                 for lm in _re.finditer(r'"(/api/[^"]*)"', code_str):
@@ -1312,6 +1592,70 @@ def main() -> int:
                         continue
                     problems.append(
                         f"dispatch 外 /api/ 字面: {lm.group(1)}")
+                # dispatch 本地数组名（memset/memcpy 目标
+                # 语义判定用，R9）。
+                _local_arrays = set(_re.findall(
+                    r"(?m)(?:^|[;{]\s*)(?:static\s+)?[A-Za-z_]"
+                    r"[\w\s\*]*?\b([A-Za-z_]\w*)\s*"
+                    r"\[[^\]]*\]\s*(?:=|;)", dbody))
+                def _seg_effect_name(s0, e0):
+                    seg, seg_str = dbody[s0:e0], dbody_str[s0:e0]
+                    # 间接调用默认副作用（R9 全局表/函数指针）。
+                    if _re.search(
+                            r"\(\s*\*\s*[A-Za-z_]\w*\s*\)\s*\("
+                            r"|\b[A-Za-z_]\w*\s*(?:->|\.)\s*"
+                            r"[A-Za-z_]\w*\s*\(", seg):
+                        return "indirect-call"
+                    for cm in _re.finditer(
+                            r"\b([A-Za-z_]\w*)\s*\(", seg):
+                        cname = cm.group(1)
+                        if cname in tainted_globals:
+                            return cname
+                        if cname in _WRITE_ALLOWED or \
+                                cname == "memcpy":
+                            # dispatch 段内写面语义（R9）：
+                            # write/fprintf 等一律副作用；
+                            # close 只认 close(fd) 响应面；
+                            # memset/memcpy 只认本地数组/
+                            # &本地目标，写 ms/任意 fd 即
+                            # 副作用。
+                            if cname in ("write", "fprintf",
+                                         "printf", "fputs",
+                                         "fflush", "fclose",
+                                         "pthread_cond_signal"):
+                                return cname
+                            _args = _call_args(
+                                seg_str, seg, cm.start())
+                            _tgt = _args[0] if _args else ""
+                            if cname == "close":
+                                if _tgt != "fd":
+                                    return cname
+                                continue
+                            _base = _re.match(
+                                r"([A-Za-z_]\w*)\s*\+", _tgt)
+                            if _tgt in _local_arrays or \
+                                    _re.fullmatch(
+                                        r"&[A-Za-z_]\w*", _tgt) or \
+                                    (_base and _base.group(1)
+                                     in _local_arrays):
+                                continue
+                            return cname
+                        if cname in tainted or _is_primitive(
+                                cname, seg_str, seg,
+                                cm.start()) or (
+                                cname not in funcs
+                                and not _is_safe_external(cname)):
+                            return cname
+                    # 回调边：引用污染函数/污染全局名即副作用。
+                    for rm in _re.finditer(
+                            r"\b([A-Za-z_]\w*)\b", seg):
+                        if rm.group(1) in tainted or \
+                                rm.group(1) in tainted_globals or \
+                                rm.group(1) in _globals:
+                            return rm.group(1)
+                    return None
+                def _seg_effect(s0, e0):
+                    return _seg_effect_name(s0, e0) is not None
                 post_effect, get_effect = set(), set()
                 post_paths, get_paths = set(), set()
                 for br in branches:
@@ -1330,22 +1674,6 @@ def main() -> int:
                         cur = max(cur, ce)
                     if cur < b:
                         segs.append((cur, b))
-                    def _seg_effect(s, e):
-                        seg, seg_str = dbody[s:e], dbody_str[s:e]
-                        for cm in _re.finditer(
-                                r"\b([A-Za-z_]\w*)\s*\(", seg):
-                            cname = cm.group(1)
-                            if cname in tainted or _is_primitive(
-                                    cname, seg_str, seg,
-                                    cm.start()) or (
-                                    cname not in funcs
-                                    and not _is_safe_external(
-                                        cname)):
-                                return True
-                        # 回调边：引用污染函数名即副作用。
-                        return any(rm.group(1) in tainted
-                                   for rm in _re.finditer(
-                                       r"\b([A-Za-z_]\w*)\b", seg))
                     # 条件内副作用（如 && run_tool()）归本分支。
                     effect = _seg_effect(*br["head"]) or any(
                         _seg_effect(s, e) for s, e in segs)
@@ -1361,6 +1689,32 @@ def main() -> int:
                         get_paths |= br["paths"]
                         if effect:
                             get_effect |= br["paths"]
+                # 无归属段扫描（R9）：dispatch 扣分支头/
+                # body/else/bool 赋值后，剩余段（序言、公共
+                # 尾巴、else-if 非路径体、goto 标签段、静态
+                # 前缀分支体）同口径扫副作用——无条件调用/
+                # 预分发钩子不再静默。现存剩余段只有解析、
+                # guard、响应与静态文件面，逐名安全。
+                _owned = sorted(
+                    [(br["head"][0], br["body"][1])
+                     for br in branches]
+                    + [br["else"] for br in branches if br["else"]]
+                    + list(bool_spans))
+                _scan_from = dbody.index("{") + 1
+                _scan_to = len(dbody) - 1
+                _rest, _cur = [], _scan_from
+                for _cs, _ce in _owned:
+                    if _cur < _cs:
+                        _rest.append((_cur, min(_cs, _scan_to)))
+                    _cur = max(_cur, _ce)
+                if _cur < _scan_to:
+                    _rest.append((_cur, _scan_to))
+                for _rs, _re_ in _rest:
+                    _hit_name = _seg_effect_name(_rs, _re_)
+                    if _hit_name:
+                        problems.append(
+                            "dispatch 无归属段副作用: "
+                            + _hit_name)
                 # bool 中转赋值 RHS 副作用归其路径。
                 for bm in _re.finditer(
                         r"\b(?:bool\s+)?([A-Za-z_]\w*)\s*=\s*([^;]*);",
@@ -1368,19 +1722,12 @@ def main() -> int:
                     ps = set(_re.findall(
                         r'strcmp\(path,\s*"([^"]+)"\)',
                         bm.group(2)))
+                    ps |= set(_re.findall(
+                        r'strcmp\("([^"]+)",\s*path\)',
+                        bm.group(2)))
                     if not ps:
                         continue
-                    seg, seg_str = (dbody[bm.start():bm.end()],
-                                    dbody_str[bm.start():bm.end()])
-                    hit = any(
-                        cm.group(1) in tainted or _is_primitive(
-                            cm.group(1), seg_str, seg, cm.start())
-                        or (cm.group(1) not in funcs
-                            and not _is_safe_external(cm.group(1)))
-                        for cm in _re.finditer(
-                            r"\b([A-Za-z_]\w*)\s*\(", seg)
-                        if cm.group(1) != "strcmp")
-                    if hit:
+                    if _seg_effect(bm.start(), bm.end()):
                         if post_span and post_span[0] <= \
                                 bm.start() < post_span[1]:
                             post_effect |= ps
@@ -1407,9 +1754,12 @@ def main() -> int:
             # 分支全集对账（R8）：GET/POST 分支路径全集须与
             # dispatch 字面比较全集一致（/ 与 /index.html
             # 静态面除外），吞段的新路由在此现形。
+            _disp_src = _src[_src.index(
+                "static bool dispatch_request"):]
             _lit_all = set(_re.findall(
-                r'strcmp\(path,\s*"(/api/[^"]+)"\)',
-                _src[_src.index("static bool dispatch_request"):]))
+                r'strcmp\(path,\s*"(/api/[^"]+)"\)', _disp_src))
+            _lit_all |= set(_re.findall(
+                r'strcmp\("(/api/[^"]+)",\s*path\)', _disp_src))
             if {p for p in (_post_all | _get_all)
                     if p.startswith("/api/")} != _lit_all:
                 failures.append(
@@ -1539,6 +1889,140 @@ def main() -> int:
                  "static void run_tool(void) { size_t n = 0;"
                  " char* b = read_file(\"x\", &n); free(b); }\n",
                  _get_branch, _stream_anchor, False),
+                # R9 两席残口形态：path 比较换拼写、无归属
+                # 段、for 定界、全局表、写面语义。
+                ("strcasecmp-branch", _fork_helper,
+                 '    if (strcasecmp(path, "/api/newtool") == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("memcmp-branch", _fork_helper,
+                 '    if (memcmp(path, "/api/newtool", 13) == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("strncmp-api-branch", _fork_helper,
+                 '    if (strncmp(path, "/api/newtool", 13) == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("reverse-bool-transit", _fork_helper,
+                 '    bool _nt = strcmp("/api/newtool", path)'
+                 " == 0;\n"
+                 "    if (_nt) { run_tool();"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("path-alias-branch", _fork_helper,
+                 "    const char* _p = path;\n"
+                 '    if (strcmp(_p, "/api/newtool") == 0) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("global-fn-ptr",
+                 _fork_helper
+                 + "static void (*g_h)(void) = run_tool;\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " (*g_h)(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("global-struct-table",
+                 _fork_helper
+                 + "static const struct { void (*fn)(void); }"
+                   " g_tbl[] = {{run_tool}};\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " g_tbl[0].fn(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("unattributed-unconditional", _fork_helper,
+                 "    run_tool();\n"
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("else-if-nonpath", _fork_helper,
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }"
+                 " else if (ms) { run_tool();"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("goto-tail", _fork_helper,
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " goto newtool_tail; }\n"
+                 "    goto newtool_done;\n"
+                 "newtool_tail: run_tool();"
+                 " return finish_response(fd,"
+                 " client_keep_alive);\n"
+                 "newtool_done: ;\n"
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("prologue-path-index", _fork_helper,
+                 "    if (path[5] == 'n') { run_tool(); }\n"
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("for-nobrace-branch", _fork_helper,
+                 '    if (strcmp(path, "/api/newtool") == 0)'
+                 " for (int i = 0; i < 1; i++) run_tool();\n",
+                 _stream_anchor, True),
+                ("write-global-helper",
+                 "static int g_log_fd;\n"
+                 "static void run_tool(void) {"
+                 " write(g_log_fd, \"x\", 1); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("fprintf-global-helper",
+                 "static FILE* g_fp;\n"
+                 "static void run_tool(void) {"
+                 " fprintf(g_fp, \"x\"); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("close-listen-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " close(ms->listen_fd);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("memset-ms-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " memset(ms, 0, 1);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("switch-path-index", _fork_helper,
+                 "    switch (path[5]) { case 'n': run_tool();"
+                 " break; default: break; }\n"
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("helper-arg-route",
+                 _fork_helper
+                 + "static bool route_is(const char* p,"
+                   " const char* r) {"
+                   " return strcmp(p, r) == 0; }\n",
+                 '    if (route_is(path, "/api/newtool")) {'
+                 " run_tool(); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("reverse-strcmp-readonly", "",
+                 '    if (strcmp("/api/newtool", path) == 0) {'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
+                ("close-fd-readonly", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " close(fd); return false; }\n",
+                 _stream_anchor, False),
+                ("memcpy-local-readonly", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " char buf[8]; memcpy(buf, path, 1);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
             ):
                 _mut = _src.replace(
                     "\nstatic bool dispatch_request(",
