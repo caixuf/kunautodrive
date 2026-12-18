@@ -88,16 +88,72 @@ body[data-workspace="perf"] .ws-observe-analyze{display:none!important}
 .pill-dead{background:linear-gradient(135deg,#330d0d,#4d1a1a);color:#f85149;border:1px solid#5c1a1a}
 .pill-warn{background:linear-gradient(135deg,#33220d,#4d351a);color:#d29922;border:1px solid#5c401a}
 .pill-alert{background:linear-gradient(135deg,#4d1a1a,#5c1010);color:#fff;border:1px solid#f85149;animation:alertPulse 0.8s infinite}
-/* 数据新鲜度（F0-C3）：详情行 + 拓扑徽标 + 陈旧降级，与 pill 同口径 */
+/* 数据新鲜度（F0-C3）：详情行 + 拓扑徽标 + 陈旧降级，与 pill 同口径。
+ * 状态色专属：live 绿 / stale 琥珀黄 / disconnected 红 / unknown 灰 /
+ * demo 紫，互不借用（demo 不许绿、断连不许与陈旧同色）。 */
+.pill-disconnected{background:linear-gradient(135deg,#4d1a1a,#5c1010);color:#ff7b72;border:1px solid#f85149}
+.pill-unknown{background:#21262d;color:#c9d1d9;border:1px solid#484f58}
+.pill-demo{background:linear-gradient(135deg,#2a1a4d,#3a2566);color:#bc8cff;border:1px solid#6e40c9}
 .freshness-detail{font-size:11px;line-height:1.5;color:#8b949e;overflow-wrap:anywhere}
 .freshness-detail.freshness-live{color:#3fb950}
-.freshness-detail.freshness-stale,.freshness-detail.freshness-disconnected{color:#f0c674}
-.freshness-detail.freshness-unknown{color:#d29922}
-.freshness-detail.freshness-demo{color:#f0c674}
-.freshness-badge{margin-left:auto;padding:2px 10px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;background:linear-gradient(135deg,#33220d,#4d351a);color:#f0c674;border:1px solid#5c401a}
-.freshness-badge.freshness-unknown{background:#21262d;color:#d29922;border-color:#30363d}
+.freshness-detail.freshness-stale{color:#f0c674}
+.freshness-detail.freshness-disconnected{color:#ff7b72}
+.freshness-detail.freshness-unknown{color:#c9d1d9}
+.freshness-detail.freshness-demo{color:#bc8cff}
+/* 徽标贴标题左侧（margin-right:auto 把折叠钮推回右端），避开右上角
+ * StatsView FPS 浮层（fixed top-right z9999），全屏陈旧也能看全。 */
+.freshness-badge{margin-right:auto;position:relative;z-index:2;padding:2px 10px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;background:linear-gradient(135deg,#33220d,#4d351a);color:#f0c674;border:1px solid#5c401a}
+.freshness-badge.freshness-disconnected{background:linear-gradient(135deg,#4d1a1a,#5c1010);color:#ff7b72;border-color:#f85149}
+.freshness-badge.freshness-unknown{background:#21262d;color:#c9d1d9;border-color:#484f58}
 #topo.is-stale svg{filter:saturate(.22) brightness(.78)}
 #topo.is-stale{box-shadow:inset 0 0 0 1px #5c401a}
+/* 主数据面降级（body[data-freshness] 消费）：陈旧/断连/校验中时场景
+ * 去饱和、HUD/HMI 绿色语义芯片与数值转琥珀灰（断连更灰红），不许
+ * 「L3 激活/前方畅通/ODD 域内」原样绿着配冻结数据。降级保留可读性，
+ * 不压黑。 */
+#scene3d canvas{transition:filter .45s ease}
+#hmi-body{transition:filter .45s ease}
+body[data-freshness="stale"] #scene3d canvas{filter:saturate(.48) brightness(.94)}
+body[data-freshness="disconnected"] #scene3d canvas{filter:saturate(.26) brightness(.88)}
+body[data-freshness="unknown"] #scene3d canvas{filter:saturate(.68) brightness(.97)}
+body[data-freshness="stale"] #hmi-body{filter:saturate(.5)}
+body[data-freshness="disconnected"] #hmi-body{filter:saturate(.3)}
+body[data-freshness="unknown"] #hmi-body{filter:saturate(.65)}
+body[data-freshness="stale"] #drive-hud .dh-chip.tone-ok,
+body[data-freshness="unknown"] #drive-hud .dh-chip.tone-ok,
+body[data-freshness="stale"] .hmi-chip.tone-ok,
+body[data-freshness="unknown"] .hmi-chip.tone-ok,
+body[data-freshness="stale"] .hmi-alert-chip.tone-ok,
+body[data-freshness="unknown"] .hmi-alert-chip.tone-ok{background:#332a16;border-color:#8a6d2f;color:#d8b26a}
+body[data-freshness="disconnected"] #drive-hud .dh-chip.tone-ok,
+body[data-freshness="disconnected"] .hmi-chip.tone-ok,
+body[data-freshness="disconnected"] .hmi-alert-chip.tone-ok{background:#2d2126;border-color:#7a3a3a;color:#c98a8a}
+body[data-freshness="stale"] #drive-hud .dh-odd-items .tone-ok,
+body[data-freshness="unknown"] #drive-hud .dh-odd-items .tone-ok{color:#d8b26a}
+body[data-freshness="disconnected"] #drive-hud .dh-odd-items .tone-ok{color:#c98a8a}
+body[data-freshness="stale"] .hmi-alerts.tone-ok,
+body[data-freshness="unknown"] .hmi-alerts.tone-ok{border-color:#8a6d2f;background:#332a16}
+body[data-freshness="disconnected"] .hmi-alerts.tone-ok{border-color:#7a3a3a;background:#2d2126}
+body[data-freshness="stale"] #drive-hud .dh-speed b,
+body[data-freshness="stale"] #drive-hud .dh-lead-grid b,
+body[data-freshness="stale"] #drive-hud .dh-pedals b,
+body[data-freshness="unknown"] #drive-hud .dh-speed b,
+body[data-freshness="unknown"] #drive-hud .dh-lead-grid b,
+body[data-freshness="unknown"] #drive-hud .dh-pedals b{color:#d8c9a3}
+body[data-freshness="disconnected"] #drive-hud .dh-speed b,
+body[data-freshness="disconnected"] #drive-hud .dh-lead-grid b,
+body[data-freshness="disconnected"] #drive-hud .dh-pedals b{color:#b8a3a3}
+body[data-freshness="stale"] #drive-hud .dh-thr>i,
+body[data-freshness="unknown"] #drive-hud .dh-thr>i{background:linear-gradient(90deg,#8a6d2f,#d8b26a)}
+body[data-freshness="disconnected"] #drive-hud .dh-thr>i{background:linear-gradient(90deg,#7a3a3a,#c98a8a)}
+body[data-freshness="stale"] #lane-diag-hud .ld-verdict,
+body[data-freshness="unknown"] #lane-diag-hud .ld-verdict{background:#332a16;color:#d8b26a}
+body[data-freshness="disconnected"] #lane-diag-hud .ld-verdict{background:#2d2126;color:#c98a8a}
+/* 3D 陈旧横幅（scene3d-msg 顶部 pill，不遮画面主体） */
+#scene3d-msg.freshness-banner{top:12px!important;left:50%;transform:translateX(-50%);z-index:30;padding:6px 16px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.4px;white-space:nowrap;backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,.45)}
+#scene3d-msg.freshness-banner.tone-warn{background:rgba(77,42,10,.88);border:1px solid#d29922;color:#ffd166}
+#scene3d-msg.freshness-banner.tone-crit{background:rgba(90,22,22,.9);border:1px solid#f85149;color:#ffdcd7}
+#scene3d-msg.freshness-banner.tone-unknown{background:rgba(33,38,45,.9);border:1px solid#484f58;color:#c9d1d9}
 @keyframes alertPulse{0%,100%{opacity:1}50%{opacity:0.5}}
 .card{background:linear-gradient(180deg,#111820,#0d1117);border:1px solid#1a1f2b;border-radius:12px;overflow:hidden;transition:border-color .2s, box-shadow .2s, transform .2s;flex-shrink:0}
 .card:hover{border-color:#252d3a}
@@ -247,6 +303,9 @@ body[data-workspace="perf"] .ws-observe-analyze{display:none!important}
 #drive-hud .dh-chip.tone-info{background:#0c2d6b;border-color:#388bfd66;color:#79c0ff}
 #drive-hud .dh-chip.tone-warn{background:#4d2a0a;border-color:#d2992288;color:#ffa94d}
 #drive-hud .dh-chip.tone-bad{background:#5a1616;border-color:#f85149;color:#ffdcd7}
+#drive-hud .dh-chip.tone-crit{background:#7a1a1a;border-color:#ff7b72;color:#fff;box-shadow:0 0 0 1px #f8514966,0 0 14px #f8514955}
+#drive-hud .dh-chip.tone-demo{background:#2a1a4d;border-color:#6e40c9;color:#bc8cff}
+#drive-hud .dh-odd-items .tone-crit{color:#ff7b72;font-weight:700}
 #drive-hud .dh-chip.tone-idle{background:#161b22;border-color:#30363d;color:#6e7681}
 #drive-hud .dh-pedals{display:grid;grid-template-columns:auto 60px auto 60px auto auto auto auto auto;align-items:center;gap:3px 6px;font-size:10px}
 #drive-hud .dh-pedals b,#drive-hud .dh-lead-grid b{color:#f0f6fc;font:700 11px 'JetBrains Mono',ui-monospace,monospace;font-variant-numeric:tabular-nums}
@@ -463,4 +522,8 @@ body.scene3d-fullpage #main{padding:0;overflow:hidden}
 body.scene3d-fullpage #scene3d-card{position:fixed;inset:0;z-index:900;border:none;border-radius:0;margin:0;height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d-card .card-body{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d{height:100vh;min-height:100vh}
-body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:center;gap:6px}
+body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:center;gap:6px}body[data-freshness="demo"] #drive-hud .dh-chip.tone-ok,
+body[data-freshness="demo"] .hmi-chip.tone-ok,
+body[data-freshness="demo"] .hmi-alert-chip.tone-ok{background:#2a1a4d;border-color:#6e40c9;color:#bc8cff}
+body[data-freshness="demo"] .hmi-alerts.tone-ok{border-color:#6e40c9;background:#2a1a4d}
+body[data-freshness="demo"] #drive-hud .dh-odd-items .tone-ok{color:#bc8cff}

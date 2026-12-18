@@ -31,13 +31,42 @@
 // 仿真 scene.t_us 与拓扑 timestamp 在活链路上每包/每秒级推进，3.5s
 // 冻结窗对正常抖动留了足够余量，又能在数秒内揭穿残留数据。边界口径
 // 与旧超时一致：恰好等于阈值不判陈旧（> 阈值才判），age_sec 同理。
+//
+// 「变化」不等于「推进」（R2）：
+//   · timestamp 是墙钟，活链路上应以约 1 秒/秒推进。推进证据按段校验：
+//     一段观察窗（≥250ms）内 Δtimestamp/Δnow ≥ 0.5 才算推进——下限取
+//     真实速率的一半，给 timestamp 量化（整秒更新）与后端 0.5Hz 刷新
+//     留余量，又能揭穿「旧 3600s 后 +1ms 抖动」这类假自愈（速率 0.001
+//     量级）；段长下限 250ms 揭穿「+1ms/1ms」瞬时假速率，须持续推进
+//     满一段才报绿。段内速率不达标满 1s 则换段重测，冻结后恢复推进的
+//     活链路最多多等一段（≤1s）即可自愈，不被冻结期稀释速率永久误杀。
+//     墙钟年龄仍超阈值时（时钟偏斜或残留追赶），跳变式大步前进
+//     （速率 >2.5）不算自愈证据，须再有一段约真实速率的持续推进；
+//     跳到当前时刻（墙钟年龄新鲜）则直接算新数据。
+//   · scene.t_us 是仿真时钟，只许单调递增越过历史高水位才算推进；
+//     两值 toggling 回到旧高水位不算。场景重启回退（跌破高水位一半）
+//     只许一次，之后须持续单调推进超过冻结阈值才恢复额度，且回退后须重新递增
+//     才报绿——toggling 周期短于阈值会被额度卡死，长于阈值则在
+//     两次「推进」之间先被冻结判读打回 stale，无法永久假绿。
+//   · 在场信号须各自有推进证据才报 live：timestamp 推进而 t_us 自始
+//     冻结时只报 unknown（校验中），冻结超阈值转 stale，不留假绿窗。
+//   · 信号中途消失（载荷不再带该字段）即清其基线、不再计入判读：
+//     消失本身不判陈旧（另一信号可独立证明新鲜），但信号重现时须
+//     重新观察推进，不拿消失前的基线冒充，也不会因旧冻结计时不清
+//     而永久 stale。
 // ═══════════════════════════════════════════════════════════════
 
 export var FRESHNESS_STALE_THRESHOLD_MS = 3500;
 
 function _num(v) {
-  var n = Number(v);
-  return Number.isFinite(n) ? n : null;
+  // 只接受真数字与非空数字串：null/布尔/空串经 Number() 强转会变成 0，
+  // 把「无信号」伪装成「信号值为 0」，必须拒绝。
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    var n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 /**
@@ -47,7 +76,7 @@ function _num(v) {
  * scene.t_us 在 metrics.scene.t_us（SSE 侧正则提取的同一位置）。
  */
 export function extractFreshnessSample(d) {
-  if (!d || typeof d !== 'object') return null;
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
   var scene = (d.metrics && typeof d.metrics === 'object' && d.metrics.scene) || {};
   var tsRaw = _num(d.timestamp);
   var tsSec = null;
@@ -66,8 +95,26 @@ export function extractFreshnessSample(d) {
 }
 
 function _signal() {
-  return { value: null, firstSeenAt: null, lastAdvanceAt: null, everAdvanced: false };
+  return {
+    value: null,        // 最近一帧原始值
+    valueSec: null,     // timestamp 归一化秒（t_us 不用）
+    firstSeenAt: null,  // 本基线首次出现（或重启回退）的本地时刻
+    lastAdvanceAt: null,
+    everAdvanced: false,
+    peak: null,         // 历史高水位：推进须越过它，toggling 回旧值不算
+    anchorValue: null,  // timestamp 速率段锚点（秒）
+    anchorAt: null,
+    lastRollbackAt: null,
+    monotonicSince: null, // 本轮持续单调推进的起始时刻（回退额度恢复依据）
+  };
 }
+
+// timestamp 速率段参数（依据见文件头）：段长下限 / 速率下限 /
+// 段失败换段窗 / 墙钟仍过期时可接受的自愈速率上限。
+var TS_SEGMENT_MIN_MS = 250;
+var TS_RATE_MIN = 0.5;
+var TS_SEGMENT_FAIL_MS = 1000;
+var TS_SKEW_RATE_MAX = 2.5;
 
 /**
  * 推进跟踪器。observe() 每收到一帧载荷调用一次；tick() 由本地定时器
@@ -84,26 +131,112 @@ export function createFreshnessTracker(opts) {
   var lastResultAt = null;
   var lastAdvanceAt = null;  // 任一信号最近一次真正推进的本地时刻
   var firstFrameAt = null;   // 首帧（非 demo）到达的本地时刻
+  var awaitingSince = null;  // reset/连接后尚无首帧的起始时刻（静默超时判读）
 
   function _resetSignals() {
     ts = _signal(); tus = _signal();
     lastAdvanceAt = null; firstFrameAt = null;
   }
 
-  // 记录一个信号的本帧值，返回本帧是否推进。
-  // 首次出现不算推进（没有对照）；值变化（含 t_us 因场景重启回退、
-  // timestamp 因新数据源跳变）算推进——冻结的定义是「不变」，不是
-  // 「必须单调递增」，新一轮运行的时钟回退是活数据而非陈旧。
-  function _track(sig, value, nowMs) {
-    if (value === null) return false;
-    if (sig.value === null) {
-      sig.value = value; sig.firstSeenAt = nowMs;
+  // 信号消失：清基线（口径见文件头）。保留 lastRollbackAt——消失重现
+  // 不应刷新重启回退额度，否则 toggling 可借消失绕过额度。
+  function _clearSignal(sig) {
+    var fresh = _signal();
+    fresh.lastRollbackAt = sig.lastRollbackAt;
+    fresh.monotonicSince = sig.monotonicSince;
+    return fresh;
+  }
+
+  // 回退额度：首次回退允许；之后须先持续单调推进超过阈值才恢复。
+  // 只按「距上次回退的时间」恢复会被周期 toggling 绕过（回退→跳回
+  // →等额度→再回退），持续单调要求则让 toggling 永远攒不够额度。
+  function _rollbackAllowed(sig, nowMs) {
+    return sig.lastRollbackAt === null ||
+      (sig.monotonicSince !== null && nowMs - sig.monotonicSince > thresholdMs);
+  }
+
+  // 允许的重启回退：新基线，须重新观察推进才报绿。
+  function _applyRollback(sig, nowMs) {
+    sig.lastRollbackAt = nowMs;
+    sig.monotonicSince = nowMs;
+    sig.firstSeenAt = nowMs;
+    sig.lastAdvanceAt = null;
+    sig.everAdvanced = false;
+  }
+
+  // timestamp 推进跟踪：按段校验速率（依据见文件头），返回本帧是否
+  // 构成推进证据。首次出现/回退/抖动/慢爬都不算推进。
+  function _trackTimestamp(value, nowMs, wallNowMs) {
+    if (value === null) { ts = _clearSignal(ts); return false; }
+    var vSec = Math.abs(value) > 1e12 ? value / 1000 : value;
+    if (ts.value === null) {
+      ts.value = value; ts.valueSec = vSec; ts.firstSeenAt = nowMs;
+      ts.peak = vSec; ts.anchorValue = vSec; ts.anchorAt = nowMs;
       return false;
     }
-    if (value !== sig.value) {
-      sig.value = value; sig.lastAdvanceAt = nowMs; sig.everAdvanced = true;
+    var prevSec = ts.valueSec;
+    ts.value = value; ts.valueSec = vSec;
+    if (vSec < prevSec) {
+      // 时钟回退：额度内按数据源切换/重启处理（新基线重新校验）；
+      // 额度外只换速率段锚点，高水位保留，toggling 回旧值不算推进。
+      if (_rollbackAllowed(ts, nowMs)) {
+        _applyRollback(ts, nowMs);
+        ts.peak = vSec;
+      } else {
+        ts.monotonicSince = null;
+      }
+      ts.anchorValue = vSec; ts.anchorAt = nowMs;
+      return false;
+    }
+    if (vSec === prevSec) return false; // 冻结帧，段锚点不动
+    if (ts.monotonicSince === null) ts.monotonicSince = nowMs;
+    var elapsedMs = nowMs - ts.anchorAt;
+    var deltaSec = vSec - ts.anchorValue;
+    var rate = elapsedMs > 0 ? deltaSec / (elapsedMs / 1000) : 0;
+    var wallAgeSec = (typeof wallNowMs === 'number' && Number.isFinite(wallNowMs) && vSec > 1e9)
+      ? wallNowMs / 1000 - vSec : null;
+    var validated = elapsedMs >= TS_SEGMENT_MIN_MS && deltaSec > 0 &&
+      rate >= TS_RATE_MIN && vSec > ts.peak &&
+      // 墙钟仍过期时跳变追赶不算自愈，须约真实速率持续推进（文件头）。
+      !(wallAgeSec !== null && wallAgeSec * 1000 > thresholdMs && rate > TS_SKEW_RATE_MAX);
+    if (vSec > ts.peak) ts.peak = vSec;
+    if (validated) {
+      ts.everAdvanced = true; ts.lastAdvanceAt = nowMs;
+      ts.anchorValue = vSec; ts.anchorAt = nowMs;
       return true;
     }
+    if (elapsedMs >= TS_SEGMENT_FAIL_MS) {
+      // 本段速率不达标（抖动/慢爬/跳变追赶）：换段重测，活链路恢复
+      // 推进后下一段即可自愈，假推进则每段都过不了。
+      ts.anchorValue = vSec; ts.anchorAt = nowMs;
+    }
+    return false;
+  }
+
+  // scene.t_us 推进跟踪：单调递增越过高水位才算推进；重启回退只许
+  // 一次（额度间隔 > 阈值）且须跌破高水位一半，回退后须重新递增。
+  function _trackTus(value, nowMs) {
+    if (value === null) { tus = _clearSignal(tus); return false; }
+    if (tus.value === null) {
+      tus.value = value; tus.firstSeenAt = nowMs; tus.peak = value;
+      return false;
+    }
+    var prev = tus.value;
+    tus.value = value;
+    if (value > prev && tus.monotonicSince === null) tus.monotonicSince = nowMs;
+    if (value > tus.peak) {
+      tus.peak = value;
+      tus.everAdvanced = true; tus.lastAdvanceAt = nowMs;
+      return true;
+    }
+    if (value < prev && value < tus.peak / 2 && _rollbackAllowed(tus, nowMs)) {
+      _applyRollback(tus, nowMs);
+      tus.peak = value;
+    } else if (value < prev) {
+      tus.monotonicSince = null;
+    }
+    // 其余情形（不变 / 回到旧高水位 / 额度外回退）都不算推进，
+    // 冻结计时继续走，超阈值判 stale。
     return false;
   }
 
@@ -135,21 +268,43 @@ export function createFreshnessTracker(opts) {
     return lastResult;
   }
 
+  // 无信号帧（null/非对象/空拓扑）共用口径：证据缺席不是数据变新鲜，
+  // 已判 stale/disconnected/demo 时保留原判读（年龄继续增长），
+  // 不许洗回 unknown；尚无判读时报 unknown，静默超阈值转 stale。
+  function _noSignalResult(nowMs, sample) {
+    if (state === 'stale' || state === 'disconnected' || state === 'demo') {
+      var prevAge = lastResult && lastResult.dataAgeSec;
+      var grown = (typeof prevAge === 'number' && lastResultAt !== null)
+        ? prevAge + Math.max(0, nowMs - lastResultAt) / 1000 : prevAge;
+      return _result(state, lastResult ? lastResult.reason : 'no-advance',
+        typeof grown === 'number' ? grown : (sample ? sample.ageSec : null), false,
+        { sample: sample || null,
+          reasons: lastResult && lastResult.reasons ? lastResult.reasons : undefined }, nowMs);
+    }
+    if (awaitingSince === null && firstFrameAt === null) awaitingSince = nowMs;
+    if (awaitingSince !== null && nowMs - awaitingSince > thresholdMs) {
+      return _result('stale', 'no-data', (nowMs - awaitingSince) / 1000, false,
+        { sample: sample || null, reasons: ['no-data'] }, nowMs);
+    }
+    return _result('unknown', sample ? 'no-freshness-signal' : 'no-data',
+      sample ? sample.ageSec : null, false, { sample: sample || null }, nowMs);
+  }
+
   function observe(d, nowMs, wallNowMs) {
     var sample = extractFreshnessSample(d);
-    if (!sample) {
-      return _result('unknown', 'no-data', null, false, null, nowMs);
-    }
+    if (!sample) return _noSignalResult(nowMs, null);
     if (sample.source === 'demo') {
       // 演示数据不参与 live 判读，也不留推进基线：切回真链路时
       // 必须重新观察推进，不能拿 demo 时刻的基线冒充。
       _resetSignals();
+      awaitingSince = null;
       return _result('demo', 'demo', null, false, { sample: sample }, nowMs);
     }
     if (firstFrameAt === null) firstFrameAt = nowMs;
+    awaitingSince = null;
 
-    var tsAdvanced = _track(ts, sample.timestampRaw, nowMs);
-    var tusAdvanced = _track(tus, sample.sceneTus, nowMs);
+    var tsAdvanced = _trackTimestamp(sample.timestampRaw, nowMs, wallNowMs);
+    var tusAdvanced = _trackTus(sample.sceneTus, nowMs);
     var advanced = tsAdvanced || tusAdvanced;
     if (advanced) lastAdvanceAt = nowMs;
 
@@ -215,24 +370,13 @@ export function createFreshnessTracker(opts) {
     // 无陈旧证据，但也要有推进证据才许报 live：
     // 本帧是否带信号（不是历史上有没有）：空拓扑帧不带任何信号。
     var hasSignal = sample.timestampRaw !== null || sample.sceneTus !== null;
-    if (!hasSignal && state === 'stale') {
-      // 无信号帧（后端偶发下发空拓扑：无 timestamp/t_us）不许把已判
-      // 陈旧洗回 unknown——证据缺席不是数据变新鲜了。
-      var prevAge = lastResult && lastResult.dataAgeSec;
-      var grown = (typeof prevAge === 'number' && lastResultAt !== null)
-        ? prevAge + Math.max(0, nowMs - lastResultAt) / 1000 : prevAge;
-      return _result('stale', lastResult ? lastResult.reason : 'no-advance',
-        typeof grown === 'number' ? grown : sample.ageSec, false,
-        { sample: sample, reasons: lastResult && lastResult.reasons ? lastResult.reasons : ['no-advance'] }, nowMs);
-    }
-    if (!hasSignal) {
-      // 载荷不带 timestamp/t_us：只有后端自报可依，不足以报绿。
-      return _result('unknown', 'no-freshness-signal', sample.ageSec, false,
-        { sample: sample }, nowMs);
-    }
-    if (!ts.everAdvanced && !tus.everAdvanced) {
-      // 首帧宽限窗：还没观察到任何推进。年龄/墙钟都新鲜也只报
-      // unknown（校验中），下一帧推进即转 live，冻结则在阈值后转 stale。
+    if (!hasSignal) return _noSignalResult(nowMs, sample);
+    // 在场信号须各自有推进证据才报 live：任一在场信号自始未推进
+    // （如 timestamp 推进、t_us 冻结）只报 unknown 校验中，冻结超
+    // 阈值由上面判 stale——不留单信号假绿窗。
+    var tsOk = sample.timestampRaw === null || ts.everAdvanced;
+    var tusOk = sample.sceneTus === null || tus.everAdvanced;
+    if (!tsOk || !tusOk) {
       return _result('unknown', 'awaiting-advance', sample.ageSec, false,
         { sample: sample }, nowMs);
     }
@@ -255,6 +399,13 @@ export function createFreshnessTracker(opts) {
       return _result('disconnected', 'link-down', discAge, false, null, nowMs);
     }
     if (firstFrameAt === null) {
+      // reset/连接后 SSE 通但静默无首帧：从起始时刻计时，超阈值判
+      // stale，不许永久 unknown。起始时刻未记时以首次 tick 为准。
+      if (awaitingSince === null) awaitingSince = nowMs;
+      if (nowMs - awaitingSince > thresholdMs) {
+        return _result('stale', 'no-data', (nowMs - awaitingSince) / 1000,
+          false, { reasons: ['no-data'] }, nowMs);
+      }
       return _result('unknown', 'no-data', null, false, null, nowMs);
     }
     var sinceAdvance = lastAdvanceAt !== null ? lastAdvanceAt : firstFrameAt;
@@ -277,17 +428,26 @@ export function createFreshnessTracker(opts) {
     return tick(nowMs, false);
   }
 
-  function reset() {
+  function reset(nowMs) {
     _resetSignals();
     state = 'unknown';
     lastResult = null;
     lastResultAt = null;
+    awaitingSince = typeof nowMs === 'number' ? nowMs : null;
+  }
+
+  // 连接开始（尚无首帧）记起始时刻，供静默超时判读；已有数据时不
+  // 覆盖（如 SSE 270s 无感续订不重置判读）。
+  function markConnecting(nowMs) {
+    if (firstFrameAt === null && awaitingSince === null &&
+        typeof nowMs === 'number') awaitingSince = nowMs;
   }
 
   return {
     observe: observe,
     tick: tick,
     markDisconnected: markDisconnected,
+    markConnecting: markConnecting,
     reset: reset,
     getState: function () { return state; },
     getLastResult: function () { return lastResult; },
@@ -311,14 +471,14 @@ export function freshnessReasonText(reason) {
     'advancing': 'timestamp 与仿真时钟推进中',
     'backend-stale': '后端自报数据陈旧',
     'age-sec': '数据年龄超阈值',
-    'timestamp-frozen': 'timestamp 未推进',
-    'scene-tus-frozen': '仿真时钟 t_us 未推进',
+    'timestamp-frozen': 'timestamp 未有效推进',
+    'scene-tus-frozen': '仿真时钟 t_us 未有效推进',
     'timestamp-old': 'timestamp 已过期',
     'no-advance': '超时未收到推进的新数据',
     'link-down': '连接断开',
     'awaiting-advance': '校验数据推进中',
     'no-freshness-signal': '载荷无新鲜度信号',
-    'no-data': '尚无数据',
+    'no-data': '超时未收到数据',
     'demo': '演示数据，非实时链路',
   };
   return String(reason || '').split('+').map(function (r) {
