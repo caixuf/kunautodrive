@@ -2044,6 +2044,203 @@ static void test_set_choreo_bus_switch_isolates_schedulers(void) {
           task_base_destroy(&task2) == 0, "destroy isolate observes");
 }
 
+
+/* ── ② R8：回调世代身份 + 注销死 topic prune ─────────────── */
+
+typedef struct {
+    Scheduler* scheduler;
+    MessageBus* target;
+    atomic_int armed;
+} SwitchInCallbackArgs;
+
+static void switch_in_callback(const Message* msg, void* user_data) {
+    (void)msg;
+    SwitchInCallbackArgs* args = (SwitchInCallbackArgs*)user_data;
+    if (atomic_exchange(&args->armed, 0))
+        scheduler_set_choreo_bus(args->scheduler, args->target);
+}
+
+/* Reviewer morphology: the user callback (subscribed first)
+ * switches the choreo bus A->B (then A->NULL) on the dispatch
+ * thread; the choreo subscription later in the same dispatch
+ * snapshot must not fire after the switch returns -- its
+ * generation is stale.  fired/missed both stay put. */
+static void test_set_choreo_bus_switch_in_callback(void) {
+    Scheduler* scheduler = make_scheduler();
+    MessageBus* bus_a = message_bus_create("set-bus-cb-a");
+    MessageBus* bus_b = message_bus_create("set-bus-cb-b");
+    CHECK(scheduler != NULL && bus_a != NULL && bus_b != NULL,
+          "create set-bus-callback");
+    if (!scheduler || !bus_a || !bus_b) return;
+    TaskBase observe;
+    init_task(&observe, &blocking_vtable, TASK_PRIORITY_NORMAL,
+              "bus-cb-obs");
+    atomic_store(&blocking_entries, 0);
+    atomic_store(&lifecycle_ret, 0);
+    int oid = scheduler_register_task_ex(scheduler, &observe,
+                                         "bus-cb-obs",
+                                         SCHEDULER_DRIVE_OBSERVE);
+    CHECK(oid >= 0, "register bus-callback observe");
+    SwitchInCallbackArgs args = { .scheduler = scheduler,
+                                  .target = bus_b, .armed = 0 };
+    /* User callback first: dispatch reaches it before the choreo
+     * subscription created by set_choreo_bus below. */
+    CHECK(message_bus_subscribe(bus_a, "r8/topic",
+                                switch_in_callback, &args) == 0,
+          "subscribe switch-in-callback user callback");
+    CHECK(scheduler_choreo_trigger_on(scheduler, oid, "r8/topic") == 0,
+          "trigger r8/topic");
+    CHECK(task_start(&observe) == 0, "start bus-callback observe");
+    CHECK(scheduler_start(scheduler) == 0, "start bus-callback scheduler");
+    scheduler_set_choreo_bus(scheduler, bus_a);
+
+    int payload = 1;
+    ChoreoStats before, after;
+    /* A->B inside the dispatch: snapshot choreo callback drops. */
+    scheduler_get_choreo_stats(scheduler, oid, &before);
+    atomic_store(&args.armed, 1);
+    message_bus_publish(bus_a, "r8/topic", "test", &payload,
+                        sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, oid, 200000) == -1,
+          "no pending trigger from stale snapshot after A->B");
+    scheduler_get_choreo_stats(scheduler, oid, &after);
+    CHECK(after.triggers_fired == before.triggers_fired &&
+          after.triggers_missed == before.triggers_missed,
+          "snapshot callback does not fire after in-callback A->B");
+    check_one_trigger(scheduler, oid, bus_b, "r8/topic",
+                      "bus B triggers after in-callback switch");
+    check_no_trigger(scheduler, oid, bus_a, "r8/topic",
+                     "bus A silent after in-callback switch");
+
+    /* A->NULL inside the dispatch: same stale-snapshot drop. */
+    scheduler_set_choreo_bus(scheduler, bus_a);
+    args.target = NULL;
+    scheduler_get_choreo_stats(scheduler, oid, &before);
+    atomic_store(&args.armed, 1);
+    message_bus_publish(bus_a, "r8/topic", "test", &payload,
+                        sizeof(payload));
+    CHECK(scheduler_choreo_wait(scheduler, oid, 200000) == -1,
+          "no pending trigger from stale snapshot after A->NULL");
+    scheduler_get_choreo_stats(scheduler, oid, &after);
+    CHECK(after.triggers_fired == before.triggers_fired &&
+          after.triggers_missed == before.triggers_missed,
+          "snapshot callback does not fire after in-callback A->NULL");
+    scheduler_set_choreo_bus(scheduler, bus_a);
+    check_one_trigger(scheduler, oid, bus_a, "r8/topic",
+                      "bus A triggers after NULL round trip");
+
+    scheduler_stop(scheduler);
+    scheduler_destroy(scheduler);
+    message_bus_destroy(bus_a);
+    message_bus_destroy(bus_b);
+    CHECK(task_stop(&observe) == 0, "stop bus-callback observe");
+    CHECK(task_base_destroy(&observe) == 0, "destroy bus-callback observe");
+}
+
+/* Publish and check one entry's fired/missed delta (DISPATCH
+ * entries cannot choreo_wait; stats are the accounting). */
+static void check_publish_delta(Scheduler* scheduler, int task_id,
+                                MessageBus* bus, const char* topic,
+                                uint64_t fired_delta,
+                                uint64_t missed_delta,
+                                const char* message) {
+    ChoreoStats before, after;
+    int payload = 1;
+    scheduler_get_choreo_stats(scheduler, task_id, &before);
+    message_bus_publish(bus, topic, "test", &payload, sizeof(payload));
+    usleep(100000);  /* bus dispatch is async; let it land */
+    scheduler_get_choreo_stats(scheduler, task_id, &after);
+    CHECK(after.triggers_fired == before.triggers_fired + fired_delta &&
+          after.triggers_missed == before.triggers_missed + missed_delta,
+          message);
+}
+
+/* Reviewer morphology: 9 entries x 8 topics = 72 desired topics,
+ * ledger capped at 64; unregistering one entry left its 8 dead
+ * topics subscribed and occupying the cap, so the 8 overflow
+ * topics could never subscribe on the current bus (only a bus
+ * switch recovered).  Prune must detach dead topics and free
+ * the cap for live ones, without detaching a topic another
+ * active entry still uses. */
+static void test_unregister_prunes_dead_topics(void) {
+    Scheduler* scheduler = make_scheduler();
+    MessageBus* bus = message_bus_create("prune-dead-topics");
+    CHECK(scheduler != NULL && bus != NULL, "create prune-dead-topics");
+    if (!scheduler || !bus) return;
+    enum { NTASKS = 9, NTOPICS = 8 };
+    TaskBase tasks[NTASKS + 2];
+    int ids[NTASKS + 2];
+    char name[64], topic[64];
+    for (int i = 0; i < NTASKS; i++) {
+        snprintf(name, sizeof(name), "prune-%d", i);
+        init_task(&tasks[i], &blocking_vtable, TASK_PRIORITY_NORMAL, name);
+        ids[i] = scheduler_register_task(scheduler, &tasks[i], name);
+        CHECK(ids[i] >= 0, "register prune task");
+        for (int t = 0; t < NTOPICS; t++) {
+            snprintf(topic, sizeof(topic), "r8/t%02d", i * NTOPICS + t);
+            CHECK(scheduler_choreo_trigger_on(scheduler, ids[i],
+                                              topic) == 0,
+                  "trigger prune topic before bus");
+        }
+    }
+    CHECK(scheduler_start(scheduler) == 0, "start prune scheduler");
+    scheduler_set_choreo_bus(scheduler, bus);  /* 64 subscribed, 8 overflow */
+
+    check_publish_delta(scheduler, ids[8], bus, "r8/t71", 0, 0,
+                        "overflow topic t71 not subscribed at cap");
+    check_publish_delta(scheduler, ids[7], bus, "r8/t63", 1, 0,
+                        "topic t63 subscribed at cap");
+
+    /* Unregister frees t00-t07; same-bus retry must now subscribe
+     * the overflow topics t64-t71 (live set is exactly 64). */
+    CHECK(scheduler_unregister_task(scheduler, ids[0]) == 0,
+          "unregister first prune task");
+    scheduler_set_choreo_bus(scheduler, bus);  /* same-bus retry */
+    check_publish_delta(scheduler, ids[8], bus, "r8/t71", 1, 0,
+                        "overflow topic subscribes after unregister prune");
+    check_publish_delta(scheduler, ids[0], bus, "r8/t00", 0, 0,
+                        "dead topic t00 detached after prune");
+
+    /* Churn: unregister another entry, a brand-new topic must
+     * subscribe instead of ERR_OVERFLOW from dead ledger entries. */
+    CHECK(scheduler_unregister_task(scheduler, ids[1]) == 0,
+          "unregister second prune task");
+    init_task(&tasks[9], &blocking_vtable, TASK_PRIORITY_NORMAL, "prune-new");
+    ids[9] = scheduler_register_task(scheduler, &tasks[9], "prune-new");
+    CHECK(ids[9] >= 0, "register prune-new task");
+    CHECK(scheduler_choreo_trigger_on(scheduler, ids[9], "r8/new") == 0,
+          "new topic subscribes after unregister churn");
+    check_publish_delta(scheduler, ids[9], bus, "r8/new", 1, 0,
+                        "new topic triggers after churn");
+
+    /* Shared topic: two entries, unregister one -- the survivor's
+     * subscription must not be pruned. */
+    init_task(&tasks[10], &blocking_vtable, TASK_PRIORITY_NORMAL,
+              "prune-shared");
+    ids[10] = scheduler_register_task(scheduler, &tasks[10], "prune-shared");
+    CHECK(ids[10] >= 0, "register prune-shared task");
+    CHECK(scheduler_choreo_trigger_on(scheduler, ids[10], "r8/new") == 0,
+          "shared topic trigger_on");
+    scheduler_stop(scheduler);   /* clear pending */
+    CHECK(scheduler_start(scheduler) == 0, "restart prune scheduler");
+    check_publish_delta(scheduler, ids[10], bus, "r8/new", 1, 0,
+                        "shared topic triggers survivor entry");
+    CHECK(scheduler_unregister_task(scheduler, ids[9]) == 0,
+          "unregister one shared-topic entry");
+    scheduler_stop(scheduler);
+    CHECK(scheduler_start(scheduler) == 0, "restart prune scheduler 2");
+    check_publish_delta(scheduler, ids[10], bus, "r8/new", 1, 0,
+                        "shared topic still subscribed after peer unregister");
+    check_publish_delta(scheduler, ids[9], bus, "r8/new", 0, 0,
+                        "unregistered shared entry untouched");
+
+    scheduler_stop(scheduler);
+    scheduler_destroy(scheduler);
+    message_bus_destroy(bus);
+    for (int i = 0; i < NTASKS + 2; i++)
+        CHECK(task_base_destroy(&tasks[i]) == 0, "destroy prune task");
+}
+
 int main(void) {
     test_classic_priority_and_shedding();
     test_choreo_accounting_and_shedding();
@@ -2075,6 +2272,8 @@ int main(void) {
     test_set_choreo_bus_same_bus_retry();
     test_set_choreo_bus_switch_unsubscribes();
     test_set_choreo_bus_switch_isolates_schedulers();
+    test_set_choreo_bus_switch_in_callback();
+    test_unregister_prunes_dead_topics();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);

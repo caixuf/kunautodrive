@@ -50,6 +50,18 @@
  *     同 bus/topic 的其他调度器订阅不受影响；退订在 scheduler
  *     mutex 外等在途回调（回调取该锁，持锁退订即死锁），
  *     全程 choreo_sub_mutex 串行。
+ * R8 收口（两席 8.9/8.9）：
+ *   - 回调绑 bus 世代身份：每 topic 订阅一个世代上下文
+ *     （sched+bus+generation）作 user_data，切换先 bump 世代，
+ *     dispatch 线程上用户回调内切换后同消息快照里排在后面的
+ *     choreo 回调认出世代已 stale 直接丢弃不计数（退订撤不回
+ *     已快照回调）；上下文退役后挂账到 destroy 才回收，覆盖
+ *     已快照回调寿命，退订身份随之是上下文指针；
+ *   - 注销死 topic prune：unregister / trigger_on ensure /
+ *     同 bus set 前把无 active entry 使用的账面 topic 退订并
+ *     移出账面释放 64 cap，账面与 live desired 集同源，注销
+ *     churn 不再让新 topic 永久订不上；仍被其他 active entry
+ *     使用的 topic 不 detach。
  * R3 收口（两席 8.7/8.5）:
  *   - DISPATCH execute 中 unregister 显式 ERR_BUSY 无副作用；
  *     OBSERVE 运行中注销只 detach，转 DISPATCH 被 task 侧
@@ -221,6 +233,30 @@ typedef enum {
     SCHED_LC_STOPPING
 } SchedulerLifecycle;
 
+/* R8: per-topic subscription identity.  The context is the
+ * bus user_data: it binds the callback to the bus generation it
+ * subscribed under, so a callback already snapshotted by an
+ * in-flight dispatch (unsubscribe_ex exempts the dispatch
+ * thread itself from the in-flight wait, so switching inside a
+ * user callback cannot retract the choreo callback queued
+ * behind it in the same message) can recognize itself as stale
+ * after the switch and drop without counting.  Contexts are
+ * retired onto a list and freed only at destroy, covering the
+ * lifetime of any snapshotted callback; generation 0 is the
+ * invalidated sentinel (pruned / rolled back).  generation and
+ * bus are read/written under sched->mutex. */
+typedef struct ChoreoSubCtx {
+    Scheduler*          sched;
+    MessageBus*         bus;
+    uint64_t            generation;  /**< under sched->mutex; 0 = retired */
+    struct ChoreoSubCtx* next;       /**< retired list, under sched->mutex */
+} ChoreoSubCtx;
+
+typedef struct {
+    char          topic[64];
+    ChoreoSubCtx* ctx;
+} ChoreoSubSlot;
+
 struct Scheduler {
     SchedulerConfig  config;
     SchedTaskEntry   entries[SCHED_MAX_TASKS];
@@ -256,8 +292,10 @@ struct Scheduler {
     pthread_mutex_t  monitor_mutex;
     pthread_cond_t   monitor_cv;
     MessageBus*      choreo_bus;          /**< under mutex; must outlive triggers */
+    uint64_t         choreo_generation;   /**< under mutex; bumped on every bus switch */
+    ChoreoSubCtx*    choreo_ctxs;         /**< under mutex; all contexts, freed at destroy */
     pthread_mutex_t  choreo_sub_mutex;    /**< serializes set_choreo_bus/ensure whole operation */
-    char             subscribed_topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
+    ChoreoSubSlot    subscribed_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
     int              subscribed_topic_count; /**< under mutex */
 };
 
@@ -508,6 +546,7 @@ Scheduler* scheduler_create(const SchedulerConfig* config) {
     atomic_init(&s->destroying, false);
     atomic_init(&s->destroy_sealed, false);
     atomic_init(&s->monitor_epoch, 0);
+    s->choreo_generation = 1;  /* 0 is the retired-context sentinel */
     s->lifecycle_state = SCHED_LC_STOPPED;
     return s;
 }
@@ -698,6 +737,17 @@ static bool scheduler_destroy_impl(Scheduler* sched) {
     sched->destroy_inflight--;
     pthread_mutex_unlock(&sched->lifecycle_mutex);
 
+    /* Retired subscription contexts live until here: a callback
+     * snapshotted by an in-flight dispatch may still dereference
+     * its context after the switch/prune that retired it.  The
+     * pre-free handshake above waited for every entered callback
+     * to leave.  (Publish after destroy returns remains the S8
+     * bus-lifetime contract.) */
+    while (sched->choreo_ctxs) {
+        ChoreoSubCtx* ctx = sched->choreo_ctxs;
+        sched->choreo_ctxs = ctx->next;
+        free(ctx);
+    }
     pthread_mutex_destroy(&sched->mutex);
     pthread_mutex_destroy(&sched->lifecycle_mutex);
     pthread_cond_destroy(&sched->lifecycle_cv);
@@ -1272,6 +1322,9 @@ static int scheduler_register_task_impl(Scheduler* sched, TaskBase* task, const 
                                       SCHEDULER_DRIVE_DISPATCH);
 }
 
+/* Defined with the choreo subscription ledger below. */
+static void prune_dead_topics_locked(Scheduler* sched);
+
 static int scheduler_unregister_task_impl(Scheduler* sched, int task_id) {
     if (!sched) return ERR_INVALID_PARAM;
     /* R4: lifecycle held across flip+release+rollback so destroy
@@ -1324,6 +1377,19 @@ static int scheduler_unregister_task_impl(Scheduler* sched, int task_id) {
         return rc;
     }
     pthread_mutex_unlock(&sched->lifecycle_mutex);
+    /* R8 prune: topics only this entry used are detached and
+     * their cap slots freed, so unregister churn cannot fill
+     * the 64-topic ledger with dead topics and refuse live
+     * ones.  After lifecycle_mutex is released: prune
+     * unsubscribes, which waits for in-flight callbacks, and
+     * the callback wrapper takes lifecycle_mutex to count
+     * itself in flight -- pruning under it would deadlock.
+     * This caller is api_inflight-counted for its whole call,
+     * so a racing destroy's pre-free handshake waits for the
+     * prune to finish before freeing. */
+    pthread_mutex_lock(&sched->choreo_sub_mutex);
+    prune_dead_topics_locked(sched);
+    pthread_mutex_unlock(&sched->choreo_sub_mutex);
     return 0;
 }
 
@@ -1468,9 +1534,23 @@ static int scheduler_task_count_impl(Scheduler* sched) {
 static void choreo_trigger_callback(const Message* msg, void* user_data);
 
 static void choreo_trigger_callback_impl(const Message* msg, void* user_data) {
-    Scheduler* sched = (Scheduler*)user_data;
-    if (!sched || !msg) return;
+    ChoreoSubCtx* ctx = (ChoreoSubCtx*)user_data;
+    if (!ctx || !msg) return;
+    Scheduler* sched = ctx->sched;
     pthread_mutex_lock(&sched->mutex);
+    /* R8 generation identity: a callback snapshotted by an
+     * in-flight dispatch before a bus switch (the dispatch
+     * thread switching inside an earlier user callback is
+     * exempt from unsubscribe_ex's in-flight wait, so the
+     * switch returns with this callback still queued in the
+     * same message) or before a prune must not fire for the
+     * old bus/topic.  Drop without counting: it is not a
+     * trigger the current bus delivered, fired or missed. */
+    if (ctx->generation != sched->choreo_generation ||
+        ctx->bus != sched->choreo_bus) {
+        pthread_mutex_unlock(&sched->mutex);
+        return;
+    }
     /* Recheck running under the mutex: scheduler_stop clears
      * pending under the same mutex after flipping running, so a
      * callback racing stop either queues before the clear (and is
@@ -1533,6 +1613,120 @@ static void choreo_trigger_callback_impl(const Message* msg, void* user_data) {
     pthread_mutex_unlock(&sched->mutex);
 }
 
+/* Detach one ledger slot's subscription from bus by
+ * (topic, callback, context) identity -- another scheduler on
+ * the same bus/topic has a different context and keeps its
+ * subscription.  Caller must NOT hold sched->mutex:
+ * unsubscribe_ex waits for in-flight dispatch callbacks of
+ * this subscription, and the choreo callback takes that mutex
+ * (the dispatch thread itself is exempt from the wait; its
+ * snapshotted callback drops on the generation check).
+ * Returns false only when unsubscribe keeps reporting success
+ * without detaching (pathological bus): the caller keeps the
+ * slot on the books and retries later. */
+static bool detach_choreo_slot(MessageBus* bus, const ChoreoSubSlot* slot,
+                               const char* what) {
+    int removed = 0;
+    while (message_bus_unsubscribe_ex(bus, slot->topic,
+                                      choreo_trigger_callback,
+                                      slot->ctx) == 0) {
+        removed++;
+        if (removed > MSG_BUS_MAX_SUBSCRIBERS) break;
+    }
+    if (removed > MSG_BUS_MAX_SUBSCRIBERS) {
+        fprintf(stderr,
+                "[scheduler:choreo] unsubscribe '%s' (%s) did not "
+                "detach; keeping it on the books for retry\n",
+                slot->topic, what);
+        return false;
+    }
+    if (removed == 0) {
+        /* Ledger claimed a subscription the bus does not have
+         * (already detached out of band): the desired end state
+         * holds, but say so rather than silently papering over
+         * the divergence. */
+        fprintf(stderr,
+                "[scheduler:choreo] unsubscribe '%s' (%s): no "
+                "matching subscription (already detached)\n",
+                slot->topic, what);
+    } else if (removed > 1) {
+        fprintf(stderr,
+                "[scheduler:choreo] removed %d duplicate "
+                "subscriptions for '%s' (%s)\n",
+                removed, slot->topic, what);
+    }
+    return true;
+}
+
+/* R8 prune: detach ledger topics no active entry uses any more
+ * and free their cap slots.  Without this, unregister churn
+ * accumulates dead subscriptions until the 64-topic cap is
+ * full of dead topics and every live/new topic is refused on
+ * the current bus (only a bus switch recovered).  A topic
+ * another active entry still triggers on is never detached.
+ * Caller holds choreo_sub_mutex for the whole operation (the
+ * ledger snapshot, the lock-free unsubscribes, and any failure
+ * restore are one serialized unit against ensure/switch);
+ * sched->mutex is only held for the snapshot/restore, never
+ * across unsubscribe (in-flight callback deadlock, above).
+ * Dead contexts are invalidated before detaching so a
+ * snapshotted callback drops even if a new entry re-registers
+ * the topic right after; a detach that refuses restores the
+ * slot with its generation revalidated for retry. */
+static void prune_dead_topics_locked(Scheduler* sched) {
+    ChoreoSubSlot dead[SCHED_MAX_SUBSCRIBED_TOPICS];
+    int dead_count = 0;
+    pthread_mutex_lock(&sched->mutex);
+    MessageBus* bus = sched->choreo_bus;
+    int kept = 0;
+    for (int i = 0; i < sched->subscribed_topic_count; i++) {
+        ChoreoSubSlot slot = sched->subscribed_slots[i];
+        bool desired = false;
+        for (int e = 0; e < sched->entry_count && !desired; e++) {
+            SchedTaskEntry* entry = &sched->entries[e];
+            if (atomic_load(&entry->active) &&
+                entry_has_topic(entry, slot.topic))
+                desired = true;
+        }
+        if (desired) {
+            sched->subscribed_slots[kept++] = slot;
+        } else {
+            slot.ctx->generation = 0;  /* snapshot callbacks drop */
+            dead[dead_count++] = slot;
+        }
+    }
+    sched->subscribed_topic_count = kept;
+    pthread_mutex_unlock(&sched->mutex);
+    if (dead_count == 0) return;
+    if (!bus) {
+        /* Ledger slots with no published bus should not exist
+         * (NULL detach empties the ledger); the contexts are
+         * already invalidated, say so and drop the slots. */
+        fprintf(stderr, "[scheduler:choreo] pruned %d dead topic(s) "
+                        "with no bus published\n", dead_count);
+        return;
+    }
+    ChoreoSubSlot failed[SCHED_MAX_SUBSCRIBED_TOPICS];
+    int failed_count = 0;
+    for (int i = 0; i < dead_count; i++)
+        if (!detach_choreo_slot(bus, &dead[i], "prune"))
+            failed[failed_count++] = dead[i];
+    if (failed_count > 0) {
+        pthread_mutex_lock(&sched->mutex);
+        for (int i = 0; i < failed_count; i++) {
+            /* Still subscribed on the current bus: revalidate
+             * its generation and put it back on the books
+             * (space is guaranteed: prune removed it under
+             * choreo_sub_mutex, no ensure interleaved). */
+            failed[i].ctx->generation = sched->choreo_generation;
+            failed[i].ctx->bus = sched->choreo_bus;
+            sched->subscribed_slots[sched->subscribed_topic_count++] =
+                failed[i];
+        }
+        pthread_mutex_unlock(&sched->mutex);
+    }
+}
+
 /* Ensure exactly one bus subscription per topic for this scheduler,
  * however many entries trigger on it (duplicate subscriptions would
  * multiply-count every trigger).
@@ -1547,60 +1741,105 @@ static int ensure_topic_subscribed_locked(Scheduler* sched, const char* topic) {
     /* Caller is api_inflight-counted (set_choreo_bus/trigger_on);
      * destroying check and slot claim under sched->mutex, whole
      * operation under choreo_sub_mutex (lock order sub > sched). */
-    pthread_mutex_lock(&sched->mutex);
-    if (sched_destroying(sched)) {
-        pthread_mutex_unlock(&sched->mutex);
-        return ERR_BUSY;
-    }
-    MessageBus* bus = sched->choreo_bus;
-    if (!bus) {
-        pthread_mutex_unlock(&sched->mutex);
-        return 0;  /* subscribed when a bus is set */
-    }
-    for (int i = 0; i < sched->subscribed_topic_count; i++) {
-        if (strcmp(sched->subscribed_topics[i], topic) == 0) {
-            pthread_mutex_unlock(&sched->mutex);
-            return 0;
-        }
-    }
-    if (sched->subscribed_topic_count >= SCHED_MAX_SUBSCRIBED_TOPICS) {
-        pthread_mutex_unlock(&sched->mutex);
-        return ERR_OVERFLOW;
-    }
-    int slot = sched->subscribed_topic_count++;
-    snprintf(sched->subscribed_topics[slot],
-             sizeof(sched->subscribed_topics[slot]), "%s", topic);
-    pthread_mutex_unlock(&sched->mutex);
-
-    if (message_bus_subscribe(bus, topic, choreo_trigger_callback, sched) != 0) {
+    ChoreoSubCtx* ctx = (ChoreoSubCtx*)calloc(1, sizeof(ChoreoSubCtx));
+    if (!ctx) return ERR_INTERNAL;
+    for (;;) {
         pthread_mutex_lock(&sched->mutex);
-        /* Roll back the claim (swap-remove). */
-        for (int i = 0; i < sched->subscribed_topic_count; i++) {
-            if (strcmp(sched->subscribed_topics[i], topic) == 0) {
-                sched->subscribed_topic_count--;
-                if (i != sched->subscribed_topic_count)
-                    memcpy(sched->subscribed_topics[i],
-                           sched->subscribed_topics[sched->subscribed_topic_count],
-                           sizeof(sched->subscribed_topics[i]));
-                break;
-            }
+        if (sched_destroying(sched)) {
+            pthread_mutex_unlock(&sched->mutex);
+            free(ctx);
+            return ERR_BUSY;
         }
+        MessageBus* bus = sched->choreo_bus;
+        if (!bus) {
+            pthread_mutex_unlock(&sched->mutex);
+            free(ctx);
+            return 0;  /* subscribed when a bus is set */
+        }
+        ChoreoSubSlot stale;
+        bool have_stale = false;
+        for (int i = 0; i < sched->subscribed_topic_count; i++) {
+            if (strcmp(sched->subscribed_slots[i].topic, topic) != 0)
+                continue;
+            ChoreoSubCtx* slot_ctx = sched->subscribed_slots[i].ctx;
+            if (slot_ctx->generation == sched->choreo_generation &&
+                slot_ctx->bus == bus) {
+                pthread_mutex_unlock(&sched->mutex);
+                free(ctx);
+                return 0;  /* already subscribed, current generation */
+            }
+            /* Stale ledger slot (should not happen: switch and
+             * prune remove/revalidate every slot they touch).
+             * Invalidate and detach it, then subscribe fresh --
+             * never report success on a dead subscription. */
+            stale = sched->subscribed_slots[i];
+            stale.ctx->generation = 0;
+            sched->subscribed_topic_count--;
+            if (i != sched->subscribed_topic_count)
+                sched->subscribed_slots[i] =
+                    sched->subscribed_slots[sched->subscribed_topic_count];
+            have_stale = true;
+            break;
+        }
+        if (have_stale) {
+            pthread_mutex_unlock(&sched->mutex);
+            fprintf(stderr, "[scheduler:choreo] stale ledger slot "
+                            "for '%s', detaching and resubscribing\n",
+                    topic);
+            detach_choreo_slot(bus, &stale, "stale ledger");
+            continue;
+        }
+        if (sched->subscribed_topic_count >= SCHED_MAX_SUBSCRIBED_TOPICS) {
+            pthread_mutex_unlock(&sched->mutex);
+            free(ctx);
+            return ERR_OVERFLOW;
+        }
+        ctx->sched = sched;
+        ctx->bus = bus;
+        ctx->generation = sched->choreo_generation;
+        ctx->next = sched->choreo_ctxs;
+        sched->choreo_ctxs = ctx;
+        int slot = sched->subscribed_topic_count++;
+        snprintf(sched->subscribed_slots[slot].topic,
+                 sizeof(sched->subscribed_slots[slot].topic), "%s", topic);
+        sched->subscribed_slots[slot].ctx = ctx;
         pthread_mutex_unlock(&sched->mutex);
-        return ERR_INTERNAL;
+
+        if (message_bus_subscribe(bus, topic, choreo_trigger_callback,
+                                  ctx) != 0) {
+            pthread_mutex_lock(&sched->mutex);
+            ctx->generation = 0;  /* retired, never subscribed */
+            /* Roll back the claim (swap-remove). */
+            for (int i = 0; i < sched->subscribed_topic_count; i++) {
+                if (sched->subscribed_slots[i].ctx == ctx) {
+                    sched->subscribed_topic_count--;
+                    if (i != sched->subscribed_topic_count)
+                        sched->subscribed_slots[i] =
+                            sched->subscribed_slots
+                                [sched->subscribed_topic_count];
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&sched->mutex);
+            return ERR_INTERNAL;
+        }
+        /* Destroy may have claimed while subscribe was in flight
+         * (outside the mutex): the subscription stays (callback
+         * drops while destroying, and is correct again if the
+         * attempt fails), but this call reports BUSY rather than a
+         * success landing in a destroying scheduler. */
+        pthread_mutex_lock(&sched->mutex);
+        bool destroying = sched_destroying(sched);
+        pthread_mutex_unlock(&sched->mutex);
+        return destroying ? ERR_BUSY : 0;
     }
-    /* Destroy may have claimed while subscribe was in flight
-     * (outside the mutex): the subscription stays (callback
-     * drops while destroying, and is correct again if the
-     * attempt fails), but this call reports BUSY rather than a
-     * success landing in a destroying scheduler. */
-    pthread_mutex_lock(&sched->mutex);
-    bool destroying = sched_destroying(sched);
-    pthread_mutex_unlock(&sched->mutex);
-    return destroying ? ERR_BUSY : 0;
 }
 
 static int ensure_topic_subscribed(Scheduler* sched, const char* topic) {
     pthread_mutex_lock(&sched->choreo_sub_mutex);
+    /* Free cap held by dead topics before judging overflow:
+     * unregister churn must not refuse a live topic. */
+    prune_dead_topics_locked(sched);
     int rc = ensure_topic_subscribed_locked(sched, topic);
     pthread_mutex_unlock(&sched->choreo_sub_mutex);
     return rc;
@@ -1611,10 +1850,10 @@ static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
     char topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
     int topic_count = 0;
     int topic_overflow = 0;
-    char old_topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
-    int old_topic_count = 0;
-    char failed_topics[SCHED_MAX_SUBSCRIBED_TOPICS][64];
-    int failed_topic_count = 0;
+    ChoreoSubSlot old_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
+    int old_slot_count = 0;
+    ChoreoSubSlot failed_slots[SCHED_MAX_SUBSCRIBED_TOPICS];
+    int failed_slot_count = 0;
     /* Serialize the whole detach+publish+subscribe operation
      * against concurrent set_choreo_bus/trigger_on ensures: the
      * old-bus unsubscribes, bus publish, slot-table reset, and
@@ -1630,19 +1869,33 @@ static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
     }
     MessageBus* old_bus = sched->choreo_bus;
     bool switching = old_bus != bus;
-    if (switching && old_bus) {
-        /* The slot table is the ledger of topics actually
-         * subscribed on old_bus (ensure claims a slot only for a
-         * subscription it makes, and rolls the claim back on
-         * failure; choreo_sub_mutex excludes an in-flight claim
-         * here).  Snapshot it: these, not the entry topic list,
-         * are what must be detached -- entry topics that never
-         * subscribed (overflow, refused ensure, unregistered
-         * entry) have nothing on the old bus, and subscribed
-         * topics whose entry went away still do. */
-        old_topic_count = sched->subscribed_topic_count;
-        memcpy(old_topics, sched->subscribed_topics,
-               sizeof(old_topics[0]) * (size_t)old_topic_count);
+    if (switching) {
+        /* Bump the generation before detaching (R8): every
+         * context subscribed under the old generation is stale
+         * from here on, including a callback already snapshotted
+         * by the dispatch that is switching us from inside a
+         * user callback -- unsubscribe cannot retract that one,
+         * the generation check drops it.  Slots that refuse to
+         * detach are revalidated to the new generation below
+         * (their subscription on the still-published old bus
+         * stays live and on the books). */
+        if (++sched->choreo_generation == 0)
+            sched->choreo_generation = 1;  /* 0 is the sentinel */
+        if (old_bus) {
+            /* The slot table is the ledger of topics actually
+             * subscribed on old_bus (ensure claims a slot only
+             * for a subscription it makes, and rolls the claim
+             * back on failure; choreo_sub_mutex excludes an
+             * in-flight claim here).  Snapshot it: these, not
+             * the entry topic list, are what must be detached --
+             * entry topics that never subscribed (overflow,
+             * refused ensure, unregistered entry) have nothing
+             * on the old bus, and subscribed topics whose entry
+             * went away still do. */
+            old_slot_count = sched->subscribed_topic_count;
+            memcpy(old_slots, sched->subscribed_slots,
+                   sizeof(old_slots[0]) * (size_t)old_slot_count);
+        }
     }
     pthread_mutex_unlock(&sched->mutex);
 
@@ -1654,7 +1907,7 @@ static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
          * detached nothing, and concurrent alternating switches
          * accumulated one subscription per switch, so the ledger
          * and the real subscriptions diverged.  Unsubscribe by
-         * (topic, callback, user_data) identity so another
+         * (topic, callback, context) identity so another
          * scheduler subscribed to the same topic on the same bus
          * keeps its subscription; the bare callback-only
          * unsubscribe would remove the first match, possibly
@@ -1671,54 +1924,31 @@ static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
          * for the duration of this call (it is dereferenced
          * here); while published it must outlive triggers, as
          * before. */
-        for (int i = 0; i < old_topic_count; i++) {
-            int removed = 0;
-            while (message_bus_unsubscribe_ex(
-                       old_bus, old_topics[i],
-                       choreo_trigger_callback, sched) == 0) {
-                removed++;
-                if (removed > MSG_BUS_MAX_SUBSCRIBERS) break;
-            }
-            if (removed > MSG_BUS_MAX_SUBSCRIBERS) {
-                /* Unsubscribe keeps reporting success without
-                 * detaching: do not publish the new bus on top of
-                 * a live old subscription.  The topic stays in
-                 * the ledger below and a retry re-attempts. */
-                fprintf(stderr,
-                        "[scheduler:choreo] unsubscribe '%s' from old "
-                        "bus did not detach; switch refused\n",
-                        old_topics[i]);
-                memcpy(failed_topics[failed_topic_count++], old_topics[i],
-                       sizeof(failed_topics[0]));
-            } else if (removed == 0) {
-                /* Ledger claimed a subscription the bus does not
-                 * have (already detached out of band): the
-                 * desired end state -- no subscription on the old
-                 * bus -- already holds, but say so rather than
-                 * silently papering over the divergence. */
-                fprintf(stderr,
-                        "[scheduler:choreo] unsubscribe '%s' from old "
-                        "bus: no matching subscription (already "
-                        "detached)\n", old_topics[i]);
-            } else if (removed > 1) {
-                fprintf(stderr,
-                        "[scheduler:choreo] removed %d duplicate "
-                        "subscriptions for '%s' from old bus\n",
-                        removed, old_topics[i]);
-            }
-        }
+        for (int i = 0; i < old_slot_count; i++)
+            if (!detach_choreo_slot(old_bus, &old_slots[i], "switch"))
+                failed_slots[failed_slot_count++] = old_slots[i];
+    }
+
+    if (!switching && bus) {
+        /* Same-bus retry (R6) also prunes first (R8): dead
+         * topics freed here are what lets the overflow topics
+         * collected below subscribe within the cap. */
+        prune_dead_topics_locked(sched);
     }
 
     pthread_mutex_lock(&sched->mutex);
     if (switching) {
-        /* Ledger now matches reality: every old topic is detached
-         * except any that refused, which stay on the books. */
-        sched->subscribed_topic_count = failed_topic_count;
-        if (failed_topic_count > 0)
-            memcpy(sched->subscribed_topics, failed_topics,
-                   sizeof(failed_topics[0]) *
-                       (size_t)failed_topic_count);
-        if (failed_topic_count > 0) {
+        /* Ledger now matches reality: every old slot is detached
+         * except any that refused, which stay on the books with
+         * their generation revalidated (still subscribed on the
+         * still-published old bus). */
+        sched->subscribed_topic_count = failed_slot_count;
+        for (int i = 0; i < failed_slot_count; i++) {
+            failed_slots[i].ctx->generation = sched->choreo_generation;
+            failed_slots[i].ctx->bus = old_bus;
+            sched->subscribed_slots[i] = failed_slots[i];
+        }
+        if (failed_slot_count > 0) {
             pthread_mutex_unlock(&sched->mutex);
             pthread_mutex_unlock(&sched->choreo_sub_mutex);
             fprintf(stderr, "[scheduler] set_choreo_bus refused: "
@@ -1728,12 +1958,14 @@ static void scheduler_set_choreo_bus_impl(Scheduler* sched, MessageBus* bus) {
         if (sched_destroying(sched)) {
             /* Destroy claimed while detaching: refuse to publish
              * into a destroying scheduler.  The old bus stays
-             * published with an empty ledger, so if the attempt
-             * fails and the scheduler revives, a same-bus retry
-             * re-ensures every topic (R6); if destruction
-             * completes, the subscriptions are already detached.
-             * Retrying the switch itself after a revive works
-             * the same way (empty ledger, nothing to detach). */
+             * published with an empty ledger (generation already
+             * bumped, so snapshotted old callbacks drop), so if
+             * the attempt fails and the scheduler revives, a
+             * same-bus retry re-ensures every topic (R6); if
+             * destruction completes, the subscriptions are
+             * already detached.  Retrying the switch itself
+             * after a revive works the same way (empty ledger,
+             * nothing to detach). */
             pthread_mutex_unlock(&sched->mutex);
             pthread_mutex_unlock(&sched->choreo_sub_mutex);
             fprintf(stderr, "[scheduler] set_choreo_bus refused: "
@@ -2151,8 +2383,9 @@ void scheduler_get_choreo_stats(Scheduler* sched, int task_id,
  * of acting on a scheduler being freed.  (Publish after destroy
  * has returned remains the bus-lifetime contract, S8.) */
 static void choreo_trigger_callback(const Message* msg, void* user_data) {
-    Scheduler* sched = (Scheduler*)user_data;
-    if (!sched || !msg) return;
+    ChoreoSubCtx* ctx = (ChoreoSubCtx*)user_data;
+    if (!ctx || !msg) return;
+    Scheduler* sched = ctx->sched;
     sched_api_enter(sched);
     choreo_trigger_callback_impl(msg, user_data);
     sched_api_leave(sched);

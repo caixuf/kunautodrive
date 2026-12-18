@@ -249,9 +249,15 @@ int scheduler_run_loop(Scheduler* sched);
  * another scheduler on the same bus/topic is untouched -- and
  * only then publishes the new bus and subscribes there: after
  * a switch returns, the old bus no longer triggers this
- * scheduler, round trips (A->B->A, A->NULL->A) and concurrent
- * alternating switches never stack duplicate subscriptions,
- * and the subscription ledger matches the real subscriptions.
+ * scheduler -- including a choreo callback already snapshotted
+ * by the dispatch that switched from inside an earlier user
+ * callback on the old bus (each subscription carries its bus
+ * generation; a stale-generation callback drops without
+ * counting as fired or missed) -- round trips (A->B->A,
+ * A->NULL->A) and concurrent alternating switches never stack
+ * duplicate subscriptions, and the subscription ledger
+ * matches the real subscriptions and the live desired topic
+ * set (dead topics are pruned, below).
  * The old bus must stay alive for the duration of a switch
  * call (it is unsubscribed from), and a published bus must
  * outlive triggers.  A switch that races a destroy attempt
@@ -305,7 +311,13 @@ int scheduler_register_task_ex(Scheduler* sched, TaskBase* task,
  *  DISPATCH task with execute in flight: ERR_BUSY, zero side
  *  effects (stop the task / wait, then retry).  OBSERVE task
  *  running its own thread: detach succeeds, but the task cannot
- *  be claimed DISPATCH until that thread ends and is reaped. */
+ *  be claimed DISPATCH until that thread ends and is reaped.
+ *  Trigger topics no remaining active entry uses are
+ *  unsubscribed and their subscription-cap slots freed
+ *  (prune; also run before trigger_on ensure and same-bus
+ *  set_choreo_bus retry), so unregister churn cannot fill the
+ *  64-topic ledger with dead topics and refuse live ones; a
+ *  topic another active entry still uses stays subscribed. */
 int scheduler_unregister_task(Scheduler* sched, int task_id);
 
 /**
