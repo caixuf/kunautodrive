@@ -1932,6 +1932,110 @@ def run_all_checks() -> int:
           any("INCONCLUSIVE [fault occurrence]" in x for x in _f47),
           str(_f47)[:300])
 
+    print("\n[48] ⑩ R17 负例：offset 轴证据定位相对化")
+    # R16 只把 offset 轴相对化进越界判定（_tm_rel 喂
+    # _tm_bad），_pubs 仍存原始时间值：均匀 unix/微秒/
+    # 单调/平移轴上尾窗增长整段落到 fault 窗外，
+    # dropped>0 时 topic 明明持续发布却判发生成立——
+    # 正是 (c) 双写者形态换了时间轴原点（两席亲跑）；
+    # 同一根因使 offset 轴 stall+baseline 路径恒死
+    # （只能靠 dropped）。生产路径 score() 在 t_demo
+    # 回填前跑，monitor 样本正是 timestamp-only offset
+    # 轴。相对化须覆盖全部消费面：基线/尾窗/段扫描
+    # 与越界判定同用相对轴（原点=样本集最早样本，
+    # 与 main 首帧 t_demo 归一化同口径）。
+    _grow48 = [(0, 0), (7, 70), (8, 80), (9, 80), (10, 80),
+               (11, 120), (12, 120), (15, 120), (19, 120)]
+    # 对照：elapsed 原轴尾窗增长 + dropped>0 照常 FAIL
+    _f48 = _score34(_scn47, _fault_custom(_grow48),
+                    _log_with(_marker.format(src="scenario",
+                                             drop=5, df=0)))
+    check("elapsed-axis tail growth FAILs despite dropped>0",
+          any("kept publishing" in x for x in _f48),
+          str(_f48)[:300])
+    for _label48, _off48 in [
+            ("unix seconds", 1700000000.0),
+            ("monotonic 500000", 500000.0),
+            ("elapsed shifted +100", 100.0),
+            ("elapsed shifted +23", 23.0),
+            ("elapsed shifted +22.5", 22.5)]:
+        _f48 = _score34(
+            _scn47,
+            _fault_custom([(_off48 + _t, _p)
+                           for _t, _p in _grow48]),
+            _log_with(_marker.format(src="scenario",
+                                     drop=5, df=0)))
+        check(f"{_label48} axis tail growth FAILs despite dropped>0",
+              any("kept publishing" in x for x in _f48),
+              str(_f48)[:300])
+    # 微秒 unix 轴同形态
+    _f48 = _score34(
+        _scn47,
+        _fault_custom([((1700000000.0 + _t) * 1000000.0, _p)
+                       for _t, _p in _grow48]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("microsecond unix axis tail growth FAILs despite dropped>0",
+          any("kept publishing" in x for x in _f48),
+          str(_f48)[:300])
+    # 永久 fault offset 轴同形态
+    _f48 = _score34(
+        _scn_fault,
+        _fault_custom([(1700000000.0 + _t, _p)
+                       for _t, _p in _grow48]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("permanent fault unix-axis tail growth FAILs",
+          any("kept publishing" in x for x in _f48),
+          str(_f48)[:300])
+    # 段扫描相对化：offset 轴尾窗重置+重涨同样 FAIL
+    _regrow48 = [(0, 0), (7, 70), (8, 80), (9, 80), (10, 100),
+                 (11, 0), (12, 90), (15, 90), (19, 90)]
+    _f48 = _score34(
+        _scn47,
+        _fault_custom([(1700000000.0 + _t, _p)
+                       for _t, _p in _regrow48]),
+        _log_with(_marker.format(src="scenario", drop=5, df=0)))
+    check("unix-axis tail reset+regrowth FAILs despite dropped>0",
+          any("kept publishing" in x for x in _f48),
+          str(_f48)[:300])
+    # stall+baseline 两条腿在 offset 轴上都活：真停滞
+    # dropped=0 靠基线+停滞成立，不只靠 dropped
+    for _label48, _pairs48 in [
+            ("unix seconds",
+             [(1700000000.0 + _t, _p) for _t, _p in _base45]),
+            ("microsecond unix",
+             [((1700000000.0 + _t) * 1000000.0, _p)
+              for _t, _p in _base45]),
+            ("elapsed shifted +100",
+             [(100.0 + _t, _p) for _t, _p in _base45])]:
+        _f48 = _score34(_scn47, _fault_custom(_pairs48),
+                        _log_with(_marker.format(src="scenario",
+                                                 drop=0, df=0)))
+        check(f"{_label48} axis stall+baseline proves fault",
+              not any("fault occurrence" in x for x in _f48),
+              str(_f48)[:300])
+    # 基线定位相对化：offset 轴触发前已沉默同样无基线
+    _silent48 = [(0, 0), (6, 60), (7, 60), (8, 60), (10, 60),
+                 (12, 60), (19, 60)]
+    _f48 = _score34(
+        _scn47,
+        _fault_custom([(1700000000.0 + _t, _p)
+                       for _t, _p in _silent48]),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("unix-axis pre-trigger silence has no baseline",
+          any("no publishing baseline" in x for x in _f48),
+          str(_f48)[:300])
+    # 对照不误杀：offset 轴 fault 结束后恢复增长成立
+    _recover48 = [(0, 0), (7, 70), (8, 80), (9, 80), (10, 80),
+                  (12, 80), (15, 120), (19, 120)]
+    _f48 = _score34(
+        _scn47,
+        _fault_custom([(1700000000.0 + _t, _p)
+                       for _t, _p in _recover48]),
+        _log_with(_marker.format(src="scenario", drop=0, df=0)))
+    check("unix-axis post-fault recovery proves fault",
+          not any("fault occurrence" in x for x in _f48),
+          str(_f48)[:300])
+
     if _prev_pipe is None:
         _os.environ.pop("FLOW_PIPELINE", None)
     else:

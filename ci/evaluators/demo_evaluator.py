@@ -1760,7 +1760,10 @@ def _sample_time_identity(sample: dict) -> float | None:
     timestamp 原点未知（已历秒/unix 秒/单调微秒），须与
     样本集时间轴同尺度对账后才判越界，均匀 unix 轴不
     因原点大被误杀、elapsed 轴混入 unix 样本则整条
-    INCONCLUSIVE。
+    INCONCLUSIVE。⑩ R17: 相对化同时进证据定位——
+    offset 轴 _pubs 存相对值，基线/尾窗/段扫描与越界
+    判定同用相对轴，只归一判定面不归一定位面照样删
+    证据。
     """
     return _sample_time_identity_source(sample)[0]
 
@@ -3929,6 +3932,21 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     # 声明时长时绝对帽 86400 之外再查轴断裂：
                     # 主轴首个 >30s 空洞之后的证据与样本集
                     # 脱节，不靠绝对帽放行 t=999。
+                    # ⑩ R17: 相对化须覆盖全部消费面——R16
+                    # 只把 _tm_rel 喂越界判定，_pubs 仍存
+                    # 原始值，offset 轴尾窗增长整段落到
+                    # fault 窗外、dropped>0 判发生成立（双
+                    # 写者形态换原点），stall+baseline 路径
+                    # 恒死（两席亲跑）。生产路径 score() 在
+                    # t_demo 回填前跑，monitor 样本正是
+                    # timestamp-only offset 轴。现 _pubs 存
+                    # 相对值，基线/尾窗/段扫描与越界判定
+                    # 同用相对轴。原点口径钉死：样本集最早
+                    # 样本（全来源，含非证据样本）即 demo
+                    # 起点锚，与 main 首帧 t_demo 归一化同
+                    # 口径；含 t_demo 来源使混合轴原点被拉
+                    # 回域内、timestamp 证据整批越界
+                    # INCONCLUSIVE，不跨帧对齐冒充。
                     _run_domain, _domain_declared = \
                         _fault_runtime_domain_s(
                             scenario, criteria, expected_duration_s)
@@ -4029,7 +4047,13 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                             _tm_bad:
                                         _pub_bad = True
                                         continue
-                                    _pubs.append((_tm, _pub_val))
+                                    # ⑩ R17: 存相对值——offset
+                                    # 轴证据定位与越界判定同
+                                    # 用相对轴（见上原点口径），
+                                    # 原始值进 _pubs 会让基线/
+                                    # 尾窗/段扫描整段落到
+                                    # fault 窗外删证据。
+                                    _pubs.append((_tm_rel, _pub_val))
                         _pubs.sort()
                         if _pub_bad:
                             failures.append(
