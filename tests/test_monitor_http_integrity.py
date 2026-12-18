@@ -1825,12 +1825,20 @@ def main() -> int:
                 # 同口径（R21）：左值文法只认裸名时
                 # memcpy 中转面无兜底整段逃逸，单源
                 # 文法子集即全部消费面共同边界。
+                # 函数指针 declarator 中转
+                # void* (*fp)(void*)=ident（R24）
+                # 同认：名字后 declarator 尾巴
+                # )(形参表) 不挡赋值提取，语句
+                # 表达式 callee 中转不因 declarator
+                # 文法子集把 fp 当未知名字。
                 _out = {}
                 for _am in _re.finditer(
                         r"(?<![\w.])([A-Za-z_]\w*)\s*"
                         r"(?:(?:\)\s*)+(\[[^\]]*\]\s*)?"
                         r"(?:\)\s*)*|"
                         r"(\[[^\]]*\]\s*)(?:\)\s*)*)?"
+                        r"(?:\)\s*\((?:[^()]|"
+                        r"\([^()]*\))*\)\s*)?"
                         r"(?:<<|>>|[-+*/%&|^])?=(?!=)",
                         inner):
                     _name = _am.group(1)
@@ -2225,19 +2233,41 @@ def main() -> int:
                     # 末表达式中转名按复合段内逐条赋值
                     # 代入（R20），与容器根 env 同口径，
                     # 复合体内多语句不因中转洗白。
-                    _inner = _e[2:-2] if _e.endswith("})") \
-                        and _match_delim(
-                            _e, 0, "(", ")") == len(_e) - 1 \
-                        else _e[2:].rstrip(" })")
-                    _parts = _stmt_parts(_inner)
-                    if not _parts:
-                        return []
-                    _assigns = _stmt_assignments(_inner)
-                    _leaves = []
-                    for _variant in _expand_relay(
-                            _parts[-1], _assigns):
-                        _leaves += _value_leaves(_variant)
-                    return _leaves
+                    # 语句表达式作子表达式（callee
+                    # ({ident;})(ms)/下标/成员尾巴，
+                    # R24）不是整值：匹配闭合后仍有
+                    # 尾巴时落回顶层逗号/三元切分，
+                    # 整段作单叶子交 callee 名集/
+                    # 身份链判定，不在内部分号处
+                    # 截断成垃圾叶子整段逃逸。
+                    _close = _match_delim(
+                        _e, 0, "(", ")")
+                    _pd = 0
+                    for _ch in _e:
+                        if _ch == "(":
+                            _pd += 1
+                        elif _ch == ")":
+                            _pd -= 1
+                            if _pd == 0:
+                                break
+                    if _pd == 0 and _close < len(_e) - 1:
+                        pass  # 子表达式，落回下方切分
+                    else:
+                        _inner = _e[2:-2] if \
+                            _e.endswith("})") and \
+                            _close == len(_e) - 1 \
+                            else _e[2:].rstrip(" })")
+                        _parts = _stmt_parts(_inner)
+                        if not _parts:
+                            return []
+                        _assigns = _stmt_assignments(
+                            _inner)
+                        _leaves = []
+                        for _variant in _expand_relay(
+                                _parts[-1], _assigns):
+                            _leaves += _value_leaves(
+                                _variant)
+                        return _leaves
                 while _e.startswith("(") and _match_delim(
                         _e, 0, "(", ")") == len(_e) - 1:
                     _e = _e[1:-1].strip()
@@ -2345,6 +2375,27 @@ def main() -> int:
                         return text[start:_i].strip()
                 return text[start:].strip()
 
+            def _balanced_rhs_groups(body, matches,
+                                     rhs_group):
+                # RHS 平衡提取单源（R24）：赋值正则
+                # [^;]+ 在语句表达式内部分号处
+                # 截断，q=({ident;})(ms) 只剩
+                # ({ident 整段不进值叶子判定；
+                # 元素/解引用/交换/cast/括号/复合
+                # /标量七面共用平衡提取，RHS 止于
+                # 顶层分号/未匹配闭合符。返回
+                # (组元组 + RHS 起点,) 列表，组
+                # 下标为原组号减一。
+                _out = []
+                for _m in matches:
+                    _groups = list(_m.groups())
+                    _start = _m.start(rhs_group)
+                    _groups[rhs_group - 1] = \
+                        _balanced_expr(body, _start)
+                    _out.append(
+                        tuple(_groups) + (_start,))
+                return _out
+
             def _comma_split(code):
                 # 顶层逗号语句切分（R14）：ps[0]=ms, qs[0]=ms;
                 # 与 int f=0, g=fd; 的后半截被前一匹配的
@@ -2406,6 +2457,14 @@ def main() -> int:
                 # 叶子与复合字面量叶子递归判定；本地结构
                 # 体字段数据拷贝（d = {ms->y}）不算。
                 for _leaf in _value_leaves(leaf):
+                    # callee 名判定先于复合字面量
+                    # 分支（R24）：语句表达式 callee
+                    # ({ident;})(ms) 含 { 但不是复合
+                    # 字面量，按 { 抢先判定整段漏。
+                    if _call_leaf_names(
+                            _leaf, alias_returning) & \
+                            alias_returning:
+                        return True
                     if "{" in _leaf:
                         _b = _leaf.index("{")
                         _inner = _leaf[_b + 1:_match_delim(
@@ -2417,10 +2476,6 @@ def main() -> int:
                                _initializer_leaves(_inner)):
                             return True
                         continue
-                    if _call_leaf_name(
-                            _leaf, alias_returning) in \
-                            alias_returning:
-                        return True
                     _id = _identity_chain(_leaf)
                     if not _id:
                         continue
@@ -2462,6 +2517,10 @@ def main() -> int:
                         for _variant in _expand_relay(
                             _parts[-1], _assigns))
                 for _leaf in _value_leaves(_src):
+                    if _call_leaf_names(
+                            _leaf, alias_returning) & \
+                            alias_returning:
+                        return True
                     if "{" in _leaf:
                         _b = _leaf.index("{")
                         _inner = _leaf[_b + 1:_match_delim(
@@ -2481,7 +2540,8 @@ def main() -> int:
                         return True
                 return False
 
-            def _is_primitive(name, seg_str, seg_code, pos):
+            def _is_primitive(name, seg_str, seg_code, pos,
+                              args=None):
                 if name in _PRIMITIVES:
                     return True
                 if _re.fullmatch(r"exec[lv]p?e?", name) or \
@@ -2489,7 +2549,9 @@ def main() -> int:
                     return True
                 if name in ("fopen", "freopen"):
                     # 只认字面只读 mode；变量/拼接/"r+" 全污染。
-                    args = _call_args(seg_str, seg_code, pos)
+                    if args is None:
+                        args = _call_args(
+                            seg_str, seg_code, pos)
                     mode_i = 1 if name == "fopen" else 2
                     return not (args and len(args) > mode_i and
                                 _re.fullmatch(r'"r[bt]?"',
@@ -2497,7 +2559,9 @@ def main() -> int:
                 if name in ("open", "openat"):
                     # 只认字面 O_RDONLY(|只读修饰)；变量 flags、
                     # O_CREAT 等写标志、表达式全污染。
-                    args = _call_args(seg_str, seg_code, pos)
+                    if args is None:
+                        args = _call_args(
+                            seg_str, seg_code, pos)
                     flag_i = 1 if name == "open" else 2
                     if not args or len(args) <= flag_i:
                         return True
@@ -2516,7 +2580,11 @@ def main() -> int:
                 return (name in _SAFE_EXTERNAL or name in _KEYWORDS
                         or name in _typedef_names
                         or name in ("fopen", "freopen",
-                                    "open", "openat"))
+                                    "open", "openat",
+                                    "_Generic",
+                                    "__builtin_choose_expr",
+                                    "__builtin_types_"
+                                    "compatible_p"))
 
             def _is_capability(name):
                 # 能力型名字全集（R10+R11）：登记表 + 家族
@@ -2722,24 +2790,167 @@ def main() -> int:
                 "read_file", "gzip_compress",
             }
 
-            def _call_leaf_name(leaf, alias_returning):
-                # 值叶子调用名单源（R21+R22+R23）：普通
-                # 调用、declarator 归一剥掉单标识符实参
-                # 括号的形态（ident(ms)->ident ms、
-                # malloc(n)->malloc n、getenv(n) 同）、
-                # 括号包裹被调用名（(ident)(ms) 归一
-                # 后 (ident) ms、((ident))(ms) 原文）、
-                # 括号内取址/解引用被调用名
-                # （(&ident)(ms)/((&ident))(ms)/
-                # (*ident)(ms)，归一形态同）同口径
-                # 识别——归一改变 token 形态后按字面
-                # 调用文法对账，known helper/getter/
-                # 自有调用整段不进判定。取址/cast/下标/
-                # 指针算术包裹的调用叶子
-                # （&((char*)ident(ms))[0]）剥包裹层
-                # 后认内层调用名，与裸调用同口径；
-                # (&malloc)(1)/(*malloc)(1) 按名认
-                # 自有，不靠未知调用兜底误报。
+            def _match_open(code, close_i):
+                # 与 _match_delim 对偶的反向平衡扫描
+                # （R24）：包裹 callee 的开括号定位，
+                # 只扫括号定界符保性能。
+                _depth = 0
+                for _m in _re.finditer(r"[()]", code[:close_i + 1][::-1]):
+                    if _m.group(0) == ")":
+                        _depth += 1
+                    else:
+                        _depth -= 1
+                        if _depth == 0:
+                            return close_i - _m.start()
+                return None
+
+            def _callee_leaf_names(expr, _depth=0):
+                # callee 值叶子名集单源（R24）：被调用
+                # 表达式本身是值叶子表达式时按
+                # _value_leaves 同一文法取全部可能
+                # 被调用名——逗号末操作数 (0,ident)、
+                # 三元/GNU 三元分支 (1?ident:malloc)/
+                # (ident?:ident)、语句表达式末语句
+                # ({ident;})、赋值 (fp=ident)、
+                # _Generic 关联分支、choose_expr
+                # 分支、取址/解引用/cast/函数指针
+                # cast 包裹与裸名同口径。混合分支
+                # 名集取并集（任一分支是 known
+                # helper 即进别名判定、全分支自有
+                # 才算自有），未命名分支（成员/
+                # 下标/未知表达式）以 None 占位，
+                # 不因另一分支自有整段洗白。单源
+                # 函数的文法子集就是全部消费面的
+                # 共同边界（R20-R23 同病），callee
+                # 位置须与值叶子文法同源。
+                if _depth > 64:
+                    return {None}
+                _e = expr.strip()
+                if not _e:
+                    return {None}
+                _e = _re.sub(r"^__extension__\b\s*", "", _e)
+                _gm = _re.match(
+                    r"(_Generic|__builtin_choose_expr)\s*\(",
+                    _e)
+                if _gm and _match_delim(
+                        _e, _gm.end() - 1, "(", ")") == \
+                        len(_e) - 1:
+                    _args = _split_args(
+                        _e[_gm.end():-1])
+                    _names = set()
+                    if _gm.group(1) == "_Generic":
+                        for _a in _args[1:]:
+                            _am = _re.match(
+                                r"(?:default|[^:]+?)\s*:\s*"
+                                r"(.+)$", _a.strip(),
+                                _re.S)
+                            _names |= _callee_leaf_names(
+                                _am.group(1) if _am else _a,
+                                _depth + 1)
+                    else:
+                        for _a in _args[1:3]:
+                            _names |= _callee_leaf_names(
+                                _a, _depth + 1)
+                    return _names or {None}
+                _leaves = _value_leaves(_e)
+                if len(_leaves) != 1 or _leaves[0] != _e:
+                    _names = set()
+                    for _lf in _leaves:
+                        _names |= _callee_leaf_names(
+                            _lf, _depth + 1)
+                    return _names or {None}
+                # 单叶子剥包裹层：&* 前缀/外层括号/
+                # cast/函数指针 cast，剥后重进值
+                # 叶子判定（包裹内逗号/三元/语句
+                # 表达式不因外层括号落空）。
+                while True:
+                    _e = _e.strip()
+                    _e = _re.sub(
+                        r"^__extension__\b\s*", "", _e)
+                    if _e[:1] in ("&", "*") and \
+                            not _e.startswith("&&"):
+                        _e = _e[1:].strip()
+                        continue
+                    if _e.startswith("({"):
+                        break
+                    if _e.startswith("(") and \
+                            _match_delim(
+                                _e, 0, "(", ")") == \
+                            len(_e) - 1:
+                        _e = _e[1:-1].strip()
+                        continue
+                    _sc = _strip_cast_prefix(_e)
+                    if _sc is not None and _sc:
+                        _e = _sc.strip()
+                        continue
+                    if _e.startswith("("):
+                        # 函数指针 cast 前缀
+                        # (void*(*)(void*))ident 与
+                        # 内置 cast 同口径剥离：括号
+                        # 内是型名文法（含 * 或型名
+                        # 词）且后跟表达式才剥，
+                        # (0,ident) 逗号表达式不误剥
+                        # （已由值叶子先行拆分）。
+                        _close = _match_delim(
+                            _e, 0, "(", ")")
+                        _inner = _e[1:_close].strip()
+                        _rest = _e[_close + 1:].strip()
+                        if _rest and (
+                                "*" in _inner or
+                                _re.fullmatch(
+                                    r"[A-Za-z_][\w\s]*",
+                                    _inner) and
+                                _inner.split()[0] in (
+                                    "void", "char", "int",
+                                    "long", "short",
+                                    "unsigned", "signed",
+                                    "float", "double",
+                                    "bool", "_Bool",
+                                    "struct", "union",
+                                    "enum", "const",
+                                    "volatile",
+                                    "restrict") or
+                                _inner in _typedef_names):
+                            _e = _rest
+                            continue
+                    break
+                _leaves = _value_leaves(_e)
+                if len(_leaves) != 1 or _leaves[0] != _e:
+                    _names = set()
+                    for _lf in _leaves:
+                        _names |= _callee_leaf_names(
+                            _lf, _depth + 1)
+                    return _names or {None}
+                if _re.fullmatch(r"[A-Za-z_]\w*", _e):
+                    return {_e}
+                # callee 本身是调用表达式（链式
+                # 调用 ident(ms)(x)）：按内层调用
+                # 名 fail-safe，与裸调用同口径。
+                _names = _call_leaf_names(_e, _depth=_depth + 1)
+                return _names or {None}
+
+            def _call_leaf_names(leaf, alias_returning=frozenset(), _depth=0):
+                # 值叶子调用名集单源（R21-R24）：
+                # 普通调用、declarator 归一剥掉单
+                # 标识符实参括号的形态（ident(ms)
+                # ->ident ms）、括号/取址/解引用
+                # 包裹被调用名、callee 值叶子包裹
+                # （(0,ident)(ms)/(1?ident:ident)
+                # (ms)/({ident;})(ms) 及归一形态
+                # (0,ident) ms）同口径识别——归一
+                # 改变 token 形态后按字面调用文法
+                # 对账，known helper/getter/自有
+                # 调用整段不进判定。取址/cast/
+                # 下标/指针算术包裹的调用叶子
+                # （&((char*)ident(ms))[0]）剥包裹
+                # 层后认内层调用名集，与裸调用同
+                # 口径；(&malloc)(1)/(*malloc)(1)/
+                # (0,malloc)(1) 按名认自有，不靠
+                # 未知调用兜底误报。非调用叶子回
+                # 空集，调用但 callee 未命名回
+                # {None}。
+                if _depth > 64:
+                    return {None}
                 _lf = leaf.strip()
                 while _lf:
                     if _lf[:1] in ("&", "*") and \
@@ -2779,18 +2990,229 @@ def main() -> int:
                     r"(?:\(\s*[&*]*\s*)*([A-Za-z_]\w*)"
                     r"(?:\s*\))*\s*\(",
                     _lf)
-                if _cm:
-                    return _cm.group(1)
+                if _cm and _cm.group(1) not in (
+                        "_Generic",
+                        "__builtin_choose_expr"):
+                    return {_cm.group(1)}
                 _nm = _re.fullmatch(
                     r"(?:\(\s*[&*]*\s*)*([A-Za-z_]\w*)"
                     r"(?:\s*\))*\s+([A-Za-z_]\w*)",
                     _lf)
                 if _nm and (_nm.group(1) in
                             alias_returning or
+                            _nm.group(1) in
+                            _ALIAS_RETURNING_EXTERNAL or
                             _nm.group(1) in _OWNED_CALLS or
                             _nm.group(1) == "fdopen"):
-                    return _nm.group(1)
-                return None
+                    return {_nm.group(1)}
+                if "(" not in _lf:
+                    # 归一形态 callee 值叶子 +
+                    # 单标识符实参：(0,ident) ms
+                    # 的实参括号已被归一剥掉，
+                    # 只剩 callee 括号段 + 裸名。
+                    _nm2 = _re.fullmatch(
+                        r"(.+\))\s+([A-Za-z_]\w*)",
+                        _lf, _re.S)
+                    if _nm2:
+                        return _callee_leaf_names(
+                            _nm2.group(1), _depth + 1)
+                    return set()
+                # 实参括号定位：匹配到叶子末尾的
+                # 开括号即实参段，其前整段是
+                # callee 表达式，过 callee 值
+                # 叶子名集判定。归一形态
+                # (0,ident) ms 实参是尾随裸名。
+                for _i, _ch in enumerate(_lf):
+                    if _ch == "(" and _i > 0 and \
+                            _match_delim(
+                                _lf, _i, "(", ")") == \
+                            len(_lf) - 1:
+                        return _callee_leaf_names(
+                            _lf[:_i], _depth + 1)
+                _nm2 = _re.fullmatch(
+                    r"(.+\))\s+([A-Za-z_]\w*)",
+                    _lf, _re.S)
+                if _nm2:
+                    return _callee_leaf_names(
+                        _nm2.group(1), _depth + 1)
+                return set()
+
+            def _call_arg_list(leaf):
+                # 调用实参表（R24）：裸调用/包裹
+                # callee/归一单标识符实参同口径
+                # 取实参，fdopen 自有 fd 判定不
+                # 因 callee 包裹把 callee 括号段
+                # 误认实参段。
+                _lf = leaf.strip()
+                for _i, _ch in enumerate(_lf):
+                    if _ch == "(" and _i > 0 and \
+                            _match_delim(
+                                _lf, _i, "(", ")") == \
+                            len(_lf) - 1:
+                        return _split_args(
+                            _lf[_i + 1:-1])
+                _nm2 = _re.fullmatch(
+                    r".+\)\s+([A-Za-z_]\w*)",
+                    _lf, _re.S)
+                if _nm2:
+                    return [_nm2.group(1)]
+                _cm = _re.match(
+                    r"[A-Za-z_]\w*\s*\(", _lf)
+                if _cm:
+                    _open = _cm.end() - 1
+                    return _split_args(_lf[
+                        _open + 1:_match_delim(
+                            _lf, _open, "(", ")")])
+                return []
+
+            def _wrapped_calls(seg, seg_str=None):
+                # 包裹 callee 调用扫描单源（R24）：
+                # )( 相邻即 callee 括号段 + 实参
+                # 段，callee 过值叶子名集判定，
+                # 返回 [(名集, 实参表, 起点)]。
+                # safe 名按名放行不短路写目标
+                # 语义（R23 残口）：(*memcpy)/
+                # (&memcpy)/(memcpy)/(1?memcpy:
+                # memcpy) 写 ms 与裸 memcpy 同
+                # 口径进 capability 目标判定，
+                # 本地目标不误报；包裹 primitive/
+                # write/unknown 同理进名字判定，
+                # 不因换包裹拼写整段绕过。cast
+                # (size_t)(x)、控制条件相邻
+                # if (x) (memcpy)(...)、函数指针
+                # declarator void (*fp)(void) 与
+                # 抽象 declarator (*)(void*) 不是
+                # 调用，不误认；_Generic/
+                # choose_expr 前缀 callee 整段
+                # 进名集（关联分支不只认末操作
+                # 数）。helper/dispatch/宏/memcpy
+                # 身份装入四面共用同一扫描。
+                if not _re.search(r"\)\s*\(", seg):
+                    return []
+                _out = []
+                for _m in _re.finditer(r"\)\s*\(", seg):
+                    _close = _m.start()
+                    _arg_open = _m.end() - 1
+                    _callee_open = _match_open(
+                        seg, _close)
+                    if _callee_open is None:
+                        continue
+                    _before = seg[:_callee_open].rstrip()
+                    if _re.search(
+                            r"\b(?:if|while|for|switch|"
+                            r"sizeof)$", _before):
+                        continue
+                    _callee_expr = seg[
+                        _callee_open:_close + 1]
+                    _arg_close = _match_delim(
+                        seg, _arg_open, "(", ")")
+                    _args = _split_args(
+                        (seg_str or seg)[
+                            _arg_open + 1:_arg_close]) \
+                        if _arg_close > _arg_open else []
+                    # 函数指针 declarator/抽象
+                    # declarator：(*fp)(型名表) 且
+                    # 前文是型名上下文（void*/
+                    # void/typedef/型名收尾）是
+                    # 声明不是调用；实参是表达式
+                    # （ms/b/8）或前文是语句位置
+                    # （;/=/return）照认调用。
+                    _inner = _callee_expr[1:-1].strip()
+                    if _re.fullmatch(
+                            r"\*+\s*(?:[A-Za-z_]\w*)?",
+                            _inner):
+                        def _type_like(_a):
+                            _a = _a.strip()
+                            if _a in ("void", "..."):
+                                return True
+                            if _a in _typedef_names:
+                                return True
+                            if _re.search(
+                                    r"\(\s*\*\s*"
+                                    r"[A-Za-z_]\w*\s*\)"
+                                    r"\s*\(", _a):
+                                return True
+                            _tm2 = _re.fullmatch(
+                                r"(?:(?:const|volatile|"
+                                r"restrict|unsigned|"
+                                r"signed|long|short|"
+                                r"int|char|void|float|"
+                                r"double|bool|_Bool|"
+                                r"struct\s+\w+|union\s+"
+                                r"\w+|enum\s+\w+|"
+                                r"[A-Za-z_]\w*_t|"
+                                r"[A-Z]\w*)\s+)*"
+                                r"(?:const|volatile|"
+                                r"restrict|unsigned|"
+                                r"signed|long|short|"
+                                r"int|char|void|float|"
+                                r"double|bool|_Bool|"
+                                r"struct\s+\w+|union\s+"
+                                r"\w+|enum\s+\w+|"
+                                r"[A-Za-z_]\w*_t|"
+                                r"[A-Z]\w*)"
+                                r"(?:\s*\*+\s*"
+                                r"(?:[A-Za-z_]\w*)?)?"
+                                r"(?:\s*\[[^\]]*\])?",
+                                _a)
+                            return bool(_tm2) and (
+                                "*" in _a or
+                                _a.split()[0] in (
+                                    "void", "char",
+                                    "int", "long",
+                                    "short", "unsigned",
+                                    "signed", "float",
+                                    "double", "bool",
+                                    "_Bool", "struct",
+                                    "union", "enum",
+                                    "const", "volatile",
+                                    "restrict") or
+                                _a.endswith("_t") or
+                                _a[:1].isupper())
+                        _last_m = _re.search(
+                            r"([A-Za-z_]\w*)$", _before)
+                        _last = _last_m.group(1) \
+                            if _last_m else ""
+                        if (not _args or all(
+                                _type_like(_a)
+                                for _a in _args if _a)) \
+                                and (_before.endswith("*")
+                                     or _last in (
+                                         "void", "char",
+                                         "int", "long",
+                                         "short",
+                                         "unsigned",
+                                         "signed",
+                                         "float",
+                                         "double", "bool",
+                                         "_Bool", "struct",
+                                         "union", "enum",
+                                         "typedef",
+                                         "static",
+                                         "extern") or
+                                     _last in
+                                     _typedef_names or
+                                     _last.endswith("_t")):
+                            continue
+                    if _strip_cast_prefix(
+                            seg[_callee_open:]) \
+                            is not None:
+                        continue
+                    _prefix = _re.search(
+                        r"\b(_Generic|"
+                        r"__builtin_choose_expr)\s*$",
+                        _before)
+                    if _prefix:
+                        _names = _callee_leaf_names(
+                            _prefix.group(1) +
+                            _callee_expr)
+                    else:
+                        _names = _callee_leaf_names(
+                            _callee_expr)
+                    _out.append((
+                        _names, _args, _callee_open))
+                return _out
+
 
             def _ext_getter_local(leaf, name, roots):
                 # 外部 getter 实参只引用本地自有则结果
@@ -2968,11 +3390,14 @@ def main() -> int:
                     _container_ms.append((
                         _cm0.group(1), bool(_cm0.group(2)),
                         body[_brace + 1:_close]))
-                _element_ms = list(_re.finditer(
-                    r"\b([A-Za-z_]\w*)"
-                    r"((?:\s*\[[^\]]*\]"
-                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)+)"
-                    r"\s*=(?!=)\s*((?:\(\{.*?\}\)|[^;]+));", body))
+                _element_ms = _balanced_rhs_groups(
+                    body, _re.finditer(
+                        r"\b([A-Za-z_]\w*)"
+                        r"((?:\s*\[[^\]]*\]"
+                        r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)+)"
+                        r"\s*=(?!=)\s*"
+                        r"((?:\(\{.*?\}\)|[^;]+));",
+                        body), 3)
                 # 解引用存入与复合赋值装入（R13+R14）：
                 # *ps=ms/*(ps+1)=ms/*fds=fd/*pp=ms 与
                 # fds[0]+=fd/f+=fd 左值换拼写、赋值换
@@ -2981,8 +3406,9 @@ def main() -> int:
                 # *((void**)(ps+1))=ms、下标交换装入
                 # 0[ps]=ms/0[hs].m=ms、cast/括号元素
                 # ((void**)ps)[0]=ms/(ps)[0]=ms/(h).m=ms。
-                _deref_ms = list(_re.finditer(
-                    _deref_store_pat(), body))
+                _deref_ms = _balanced_rhs_groups(
+                    body, _re.finditer(
+                        _deref_store_pat(), body), 3)
                 # 性能门控：无下标交换/cast 元素形态提示
                 # 不扫全函数体（变异自测 170 形态各跑
                 # 一遍分析器，单次时长须守 CTest 超时）。
@@ -2992,38 +3418,53 @@ def main() -> int:
                         ("[ " + _a) in body or
                         ("[\t" + _a) in body
                         for _a in arrays)
-                _swap_ms = list(_re.finditer(
-                    _swap_load_pat(), body)) \
+                _swap_ms = _balanced_rhs_groups(
+                    body, _re.finditer(
+                        _swap_load_pat(), body), 6) \
                     if _swap_hint else []
                 _paren_hint = _re.search(
                     r"\)\s*(?:\[|\.|->)", body)
-                _cast_elem_ms = list(_re.finditer(
-                    _cast_elem_pat(), body)) \
+                _cast_elem_ms = _balanced_rhs_groups(
+                    body, _re.finditer(
+                        _cast_elem_pat(), body), 3) \
                     if _paren_hint else []
-                _paren_elem_ms = list(_re.finditer(
-                    r"(?<![\w])\(\s*([A-Za-z_]\w*)"
-                    r"((?:\s*\[[^\]]*\]"
-                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
-                    r"\s*\)"
-                    r"((?:\s*\[[^\]]*\]"
-                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)+)"
-                    r"\s*(?:<<|>>|[-+*/%&|^])?=(?!=)"
-                    r"\s*((?:\(\{.*?\}\)|[^;]+));",
-                    body)) if _paren_hint else []
-                _compound_ms = list(_re.finditer(
-                    r"\b([A-Za-z_]\w*)"
-                    r"((?:\s*\[[^\]]*\]"
-                    r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
-                    r"\s*(?:<<|>>|[-+*/%&|^])=(?!=)"
-                    r"\s*((?:\(\{.*?\}\)|[^;]+));", body))
+                _paren_elem_ms = _balanced_rhs_groups(
+                    body, _re.finditer(
+                        r"(?<![\w])\(\s*([A-Za-z_]\w*)"
+                        r"((?:\s*\[[^\]]*\]"
+                        r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
+                        r"\s*\)"
+                        r"((?:\s*\[[^\]]*\]"
+                        r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)+)"
+                        r"\s*(?:<<|>>|[-+*/%&|^])?=(?!=)"
+                        r"\s*((?:\(\{.*?\}\)|[^;]+));",
+                        body), 4) if _paren_hint else []
+                _compound_ms = _balanced_rhs_groups(
+                    body, _re.finditer(
+                        r"\b([A-Za-z_]\w*)"
+                        r"((?:\s*\[[^\]]*\]"
+                        r"|\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
+                        r"\s*(?:<<|>>|[-+*/%&|^])=(?!=)"
+                        r"\s*((?:\(\{.*?\}\)|[^;]+));",
+                        body), 3)
+                # memcpy 身份装入认包裹 callee
+                # （R24）：(*memcpy)(ps,&ms) 与裸
+                # memcpy 同口径进身份账，capability
+                # 目标判定认本地 ps 不等于身份装入
+                # 可洗白。
                 _memcpy_args = [
                     _call_args(body_str, body, _mm.start())
                     for _mm in _re.finditer(
                         r"\b(?:memcpy|memmove)\s*\(", body)]
-                _assign_ms = list(_re.finditer(
-                    r"\b([A-Za-z_]\w*)\s*=(?!=)"
-                    r"\s*((?:\(\{.*?\}\)|[^;]+));",
-                    body))
+                _memcpy_args += [
+                    _wargs for _wnames, _wargs, _wpos
+                    in _wrapped_calls(body, body_str)
+                    if _wnames & {"memcpy", "memmove"}]
+                _assign_ms = _balanced_rhs_groups(
+                    body, _re.finditer(
+                        r"\b([A-Za-z_]\w*)\s*=(?!=)"
+                        r"\s*((?:\(\{.*?\}\)|[^;]+));",
+                        body), 2)
                 # 通用间接装入（R16）：容器表达式文法
                 # （任意层括号/&*/三元/逗号容器）与多
                 # 层解引用 cast 存入按容器根解析标记，
@@ -3048,11 +3489,11 @@ def main() -> int:
                 _points_to = {}
                 for _am0 in _assign_ms:
                     _pid = _identity_chain(
-                        _rhs_trim(_am0.group(2)))
+                        _rhs_trim(_am0[1]))
                     if _pid and _pid[1] in locals_ and \
                             (_pid[0].startswith("&") or
                              _pid[1] in arrays):
-                        _points_to[_am0.group(1)] = _pid[1]
+                        _points_to[_am0[0]] = _pid[1]
                 def _load_alias(rhs, lhs_bracket,
                                 ext_local_ok=False):
                     # 装入 RHS 身份判定（R13 单源）：值叶子
@@ -3067,6 +3508,20 @@ def main() -> int:
                              alias_returning)):
                         return False
                     for _leaf in _value_leaves(_rhs_trim(rhs)):
+                        # callee 名判定先于复合字面量
+                        # 分支（R24，同容器叶子面）。
+                        _lns = _call_leaf_names(
+                            _leaf, alias_returning)
+                        if any(
+                                _ln in alias_returning
+                                and not (
+                                    ext_local_ok and
+                                    _ext_getter_local(
+                                        _leaf, _ln,
+                                        params | alias |
+                                        globals_))
+                                for _ln in _lns):
+                            return True
                         if "{" in _leaf:
                             _b = _leaf.index("{")
                             _inner = _leaf[_b + 1:_match_delim(
@@ -3078,15 +3533,6 @@ def main() -> int:
                                    _initializer_leaves(_inner)):
                                 return True
                             continue
-                        _ln = _call_leaf_name(
-                            _leaf, alias_returning)
-                        if _ln in alias_returning and not (
-                                ext_local_ok and
-                                _ext_getter_local(
-                                    _leaf, _ln,
-                                    params | alias |
-                                    globals_)):
-                            return True
                         _id = _identity_chain(_leaf)
                         if _id and (
                                 (lhs_bracket and
@@ -3144,18 +3590,18 @@ def main() -> int:
                         # 式 RHS、元素复合字面量 hs[0]=(struct
                         # H){ms}、条件内赋值 if((ps[0]=ms))
                         # 都算身份装入；d.x=ms->y 数据拷贝不算。
-                        _ename = _em.group(1)
+                        _ename = _em[0]
                         if _ename in locals_ and _load_alias(
-                                _em.group(3),
-                                "[" in _em.group(2)):
+                                _em[2],
+                                "[" in _em[1]):
                             _mark_alias(_ename)
                     for _dm0 in _deref_ms:
                         # 解引用存入（R13+R14）：*ps=ms、
                         # *(ps+1)=ms、*fds=fd、*pp=ms、
                         # *(void**)ps=ms。
-                        _dname = _dm0.group(1)
+                        _dname = _dm0[0]
                         if _dname in locals_ and _load_alias(
-                                _dm0.group(3), True):
+                                _dm0[2], True):
                             _mark_alias(_dname)
                     for _swm in _swap_ms:
                         # 下标交换装入（R14）：0[ps]=ms 与
@@ -3164,35 +3610,35 @@ def main() -> int:
                         # 是已登记数组（a[q]=ms 的 q 是
                         # 下标不误标，i[ps]=ms 的 ps 是
                         # 数组照标）。
-                        _sname = _swm.group(3)
+                        _sname = _swm[2]
                         if _sname in locals_ and (
-                                _is_int_lit(_swm.group(1))
+                                _is_int_lit(_swm[0])
                                 or (_sname in arrays and
-                                    not _swm.group(2).strip()
-                                    and not _swm.group(4)
+                                    not _swm[1].strip()
+                                    and not _swm[3]
                                     .strip())) and \
                                 _load_alias(
-                                    _swm.group(6), True):
+                                    _swm[5], True):
                             _mark_alias(_sname)
                     for _cem in _cast_elem_ms:
                         # cast/括号元素装入（R14）：
                         # ((void**)ps)[0]=ms/(ps)[0]=ms。
-                        _cename = _cem.group(1)
+                        _cename = _cem[0]
                         if _cename in locals_ and \
                                 _load_alias(
-                                    _cem.group(3),
-                                    "[" in _cem.group(2)):
+                                    _cem[2],
+                                    "[" in _cem[1]):
                             _mark_alias(_cename)
                     for _pem in _paren_elem_ms:
                         # 括号链装入（R14）：(h).m=ms/
                         # (hs[0]).m=ms 与直达链同口径，
                         # (d).x=ms->y 数据拷贝不算。
-                        _pename = _pem.group(1)
+                        _pename = _pem[0]
                         if _pename in locals_ and \
                                 _load_alias(
-                                    _pem.group(4),
-                                    "[" in (_pem.group(2) +
-                                            _pem.group(3))):
+                                    _pem[3],
+                                    "[" in (_pem[1] +
+                                            _pem[2])):
                             _mark_alias(_pename)
                     for _groots, _gbr, _grhs, _gids, \
                             _garrow in _generic_ms:
@@ -3205,11 +3651,11 @@ def main() -> int:
                     for _cm1 in _compound_ms:
                         # 复合赋值装入（R13）：fds[0]+=fd、
                         # f|=fd 与直达赋值同口径。
-                        _cname1 = _cm1.group(1)
+                        _cname1 = _cm1[0]
                         if _cname1 in locals_ and _load_alias(
-                                _cm1.group(3),
-                                "[" in _cm1.group(2) or
-                                not _cm1.group(2)):
+                                _cm1[2],
+                                "[" in _cm1[1] or
+                                not _cm1[1]):
                             _mark_alias(_cname1)
                     # memcpy 身份一跳（R11+R12+R13）：&标量
                     # 目标与容器本体目标此后都是别名，
@@ -3231,7 +3677,8 @@ def main() -> int:
                                  "[" in _did[2]) and _src_ok:
                             _mark_alias(_did[1])
                     for _am in _assign_ms:
-                        _name, _rhs = _am.group(1), _am.group(2)
+                        _name, _rhs = _am[0], _am[1]
+                        _rhs_start = _am[2]
                         if _name not in locals_:
                             continue
                         _call = _re.search(
@@ -3257,9 +3704,9 @@ def main() -> int:
                              (alias_returning |
                               _OWNED_CALLS |
                               {"fdopen"})) or
-                            _call_leaf_name(
+                            _call_leaf_names(
                                 _rhs_trim(_rhs),
-                                alias_returning) in
+                                alias_returning) &
                             (alias_returning |
                              _OWNED_CALLS | {"fdopen"}) or
                             _re.fullmatch(
@@ -3269,17 +3716,11 @@ def main() -> int:
                             _leaves = _value_leaves(
                                 _rhs_trim(_rhs))
                             _lnames = [
-                                _call_leaf_name(
+                                _call_leaf_names(
                                     _lf, alias_returning)
                                 for _lf in _leaves]
                             def _fdopen_owned(_lf):
-                                _op = _lf.find("(")
-                                if _op < 0:
-                                    return False
-                                _a = _split_args(_lf[
-                                    _op + 1:_match_delim(
-                                        _lf, _op,
-                                        "(", ")")])
+                                _a = _call_arg_list(_lf)
                                 return bool(_a) and bool(
                                     _re.fullmatch(
                                         r"[A-Za-z_]\w*",
@@ -3288,25 +3729,34 @@ def main() -> int:
                             _roots = (params | alias |
                                       globals_)
                             if _leaves and any(
-                                    (_ln in alias_returning
-                                     and not
-                                     _ext_getter_local(
-                                         _lf, _ln, _roots))
-                                    or (_ln == "fdopen" and
-                                        not _fdopen_owned(
-                                            _lf))
-                                    for _lf, _ln in zip(
+                                    any(
+                                        (_ln in
+                                         alias_returning
+                                         and not
+                                         _ext_getter_local(
+                                             _lf, _ln,
+                                             _roots))
+                                        or (_ln == "fdopen"
+                                            and not
+                                            _fdopen_owned(
+                                                _lf))
+                                        for _ln in _lns)
+                                    for _lf, _lns in zip(
                                         _leaves, _lnames)):
                                 alias.add(_name)
                                 owned.discard(_name)
                                 continue
                             if _leaves and all(
-                                    _ln in _OWNED_CALLS or
-                                    _ext_getter_local(
-                                        _lf, _ln, _roots) or
-                                    (_ln == "fdopen" and
-                                     _fdopen_owned(_lf))
-                                    for _lf, _ln in zip(
+                                    _lns and all(
+                                        _ln in _OWNED_CALLS
+                                        or _ext_getter_local(
+                                            _lf, _ln, _roots)
+                                        or (_ln == "fdopen"
+                                            and
+                                            _fdopen_owned(
+                                                _lf))
+                                        for _ln in _lns)
+                                    for _lf, _lns in zip(
                                         _leaves, _lnames)):
                                 owned.add(_name)
                                 continue
@@ -3332,7 +3782,7 @@ def main() -> int:
                                     "getenv":
                                 _a = _call_args(
                                     body_str, body,
-                                    _am.start(2) +
+                                    _rhs_start +
                                     _call.start()) or []
                                 _aids = set(_re.findall(
                                     r"\b([A-Za-z_]\w*)\b",
@@ -3353,7 +3803,7 @@ def main() -> int:
                             continue
                         if _call and _call.group(1) == "fdopen":
                             _a = _call_args(body_str, body,
-                                            _am.start(2)
+                                            _rhs_start
                                             + _call.start())
                             if _a and _re.fullmatch(
                                     r"[A-Za-z_]\w*", _a[0]) and \
@@ -3419,9 +3869,12 @@ def main() -> int:
                         return True
                 # 自有调用结果作目标（snprintf(read_file())
                 # 类）算本地；未知/getter 调用结果不算。
-                _cm = _re.match(r"([A-Za-z_]\w*)\s*\(", _e)
-                if _cm:
-                    return _cm.group(1) in _OWNED_CALLS
+                # 包裹 callee 自有调用（(0,malloc)(1)/
+                # _Generic 分支 malloc）同口径，全
+                # 分支自有才算本地（R24）。
+                _cnames = _call_leaf_names(_e)
+                if _cnames:
+                    return _cnames <= _OWNED_CALLS
                 # 下标交换/cast 元素本地目标（R14）：
                 # free(0[a])/free(((void**)a)[0]) 本地
                 # 数组/自有容器不误杀，别名容器不放行。
@@ -3680,27 +4133,26 @@ def main() -> int:
                 return False
 
             def _indirect_call_hit(seg):
-                # 间接调用全形态（R10+R11）：被调用表达式非
-                # 普通标识符（下标/成员/解引用/括号成员链）
-                # 即副作用，(ms->handler)() 不逃逸。
-                # 解引用已知名字（R23）：(*malloc)(1)/
-                # (*getenv)("X") 被调用名可静态判定，
-                # 与 _call_leaf_name 按名判定同口径，
-                # 不靠未知兜底误报自有调用；未知解引用
-                # 名/非裸名解引用仍默认副作用。
-                for _dm in _re.finditer(
-                        r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)\s*\(",
-                        seg):
-                    if _dm.group(1) not in _OWNED_CALLS \
-                            and _dm.group(1) not in \
-                            _SAFE_EXTERNAL and \
-                            _dm.group(1) not in \
-                            _ALIAS_RETURNING_EXTERNAL:
+                # 间接调用全形态（R10+R11+R24）：
+                # 被调用表达式未命名（成员/下标/
+                # 解引用成员链/未知分支）即副作用，
+                # (ms->handler)() 不逃逸。包裹
+                # callee 名集可静态判定
+                # （(*malloc)(1)/(*memcpy)(a,b)/
+                # (0,ident)(ms)）时不按 indirect
+                # 一刀污染，交名字判定面按
+                # capability/write/primitive/未知
+                # 语义判定——safe 名写目标不短路、
+                # 本地目标不误报（R23 残口）；
+                # 未知包裹名由包裹扫描在调用方
+                # 按未知名字污染，declarator/cast
+                # 已在包裹扫描内排除。
+                for _wnames, _wargs, _wpos in \
+                        _wrapped_calls(seg):
+                    if not _wnames or None in _wnames:
                         return True
                 return bool(_re.search(
-                    r"\(\s*\*(?!\s*[A-Za-z_]\w*\s*\)\s*\()"
-                    r"[^)]*\)\s*\("
-                    r"|\b[A-Za-z_]\w*(?:\s*(?:->|\.)\s*"
+                    r"\b[A-Za-z_]\w*(?:\s*(?:->|\.)\s*"
                     r"[A-Za-z_]\w*|\s*\[[^\]]*\])+\s*\("
                     r"|(?:->|\.)\s*[A-Za-z_]\w*"
                     r"(?:\s*\[[^\]]*\])?\s*\)+\s*\("
@@ -4020,7 +4472,12 @@ def main() -> int:
                             [_call_args(_bd, _bd, m.start())
                              for m in _re.finditer(
                                  r"\b(?:memcpy|memmove)"
-                                 r"\s*\(", _bd)])
+                                 r"\s*\(", _bd)] +
+                            [_wargs for _wnames, _wargs,
+                             _wpos in _wrapped_calls(
+                                 _bd, _bd)
+                             if _wnames &
+                             {"memcpy", "memmove"}])
                         _ret_cache[_fn] = (_bd, _params,
                                            _rets, _raw)
                     _alias = set()
@@ -4046,9 +4503,9 @@ def main() -> int:
                             for _leaf in _value_leaves(
                                     _rhs_trim(_erhs)):
                                 _id = _identity_chain(_leaf)
-                                if _call_leaf_name(
+                                if _call_leaf_names(
                                         _leaf,
-                                        _alias_returning) in \
+                                        _alias_returning) & \
                                         _alias_returning or \
                                         ("{" in _leaf and
                                          _container_leaf_alias(
@@ -4101,9 +4558,9 @@ def main() -> int:
                                  _call.group(1) in
                                  (_alias_returning |
                                   _OWNED_CALLS)) or
-                                _call_leaf_name(
+                                _call_leaf_names(
                                     _rhs_trim(_rhs),
-                                    _alias_returning) in
+                                    _alias_returning) &
                                 (_alias_returning |
                                  _OWNED_CALLS) or
                                 _re.fullmatch(
@@ -4114,7 +4571,7 @@ def main() -> int:
                                 _leaves = _value_leaves(
                                     _rhs_trim(_rhs))
                                 _lnames = [
-                                    _call_leaf_name(
+                                    _call_leaf_names(
                                         _lf,
                                         _alias_returning)
                                     for _lf in _leaves]
@@ -4128,25 +4585,30 @@ def main() -> int:
                                         "->" in _id[2] or
                                         _id[1] in _roots)
                                 if _leaves and any(
-                                        (_ln in
-                                         _alias_returning
-                                         and not
-                                         _ext_getter_local(
-                                             _lf, _ln,
-                                             _roots)) or
+                                        any(
+                                            _ln in
+                                            _alias_returning
+                                            and not
+                                            _ext_getter_local(
+                                                _lf, _ln,
+                                                _roots)
+                                            for _ln in _lns)
+                                        or
                                         _leaf_id_alias(_lf)
-                                        for _lf, _ln in zip(
+                                        for _lf, _lns in zip(
                                             _leaves,
                                             _lnames)):
                                     _alias.add(_name)
                                     continue
                                 if _leaves and all(
-                                        _ln in
-                                        _OWNED_CALLS or
-                                        _ext_getter_local(
-                                            _lf, _ln,
-                                            _roots)
-                                        for _lf, _ln in zip(
+                                        _lns and all(
+                                            _ln in
+                                            _OWNED_CALLS or
+                                            _ext_getter_local(
+                                                _lf, _ln,
+                                                _roots)
+                                            for _ln in _lns)
+                                        for _lf, _lns in zip(
                                             _leaves,
                                             _lnames)):
                                     continue
@@ -4187,9 +4649,9 @@ def main() -> int:
                     # 实现自写三元切分漏 GNU 条件与
                     # 语句表达式，换落点整段不进判定。
                     for _leaf in _value_leaves(_expr):
-                        if _call_leaf_name(
+                        if _call_leaf_names(
                                 _leaf,
-                                _alias_returning) in \
+                                _alias_returning) & \
                                 _alias_returning:
                             return True
                         _id = _identity_chain(_leaf)
@@ -4298,6 +4760,55 @@ def main() -> int:
                             tainted.add(fname)
                         elif not _is_safe_external(cname):
                             tainted.add(fname)
+                    # 包裹 callee 调用（R24）：名集逐名
+                    # 按裸调用同一判定——safe 名写目标
+                    # （(*memcpy)(ms,b,8)）进 capability
+                    # 目标判定不按名短路，本地目标不
+                    # 误报；包裹 write/primitive/未知
+                    # 名同口径，未命名分支由 indirect
+                    # 面污染。
+                    for _wnames, _wargs, _wpos in \
+                            _wrapped_calls(body, body_str):
+                        for cname in _wnames:
+                            if cname is None or \
+                                    cname == fname:
+                                continue
+                            if cname in funcs:
+                                es.add(cname)
+                            elif cname in _WRITE_ALLOWED \
+                                    and fname not in \
+                                    _WRITE_ALLOWED[cname]:
+                                _tgt = _wargs[0] \
+                                    if _wargs else ""
+                                _local_fd = cname in (
+                                    "write", "fprintf",
+                                    "fputs", "fflush",
+                                    "fclose", "close") \
+                                    and _is_local_target(
+                                        _tgt, _ctx)
+                                _local_mem = \
+                                    cname == "memset" and \
+                                    _is_local_target(
+                                        _tgt, _ctx)
+                                if not (_local_fd or
+                                        _local_mem):
+                                    tainted.add(fname)
+                            elif _is_capability(cname) \
+                                    and fname not in \
+                                    _CAPABILITY_ALLOWED.get(
+                                        cname, ()):
+                                if not \
+                                        _capability_local_ok(
+                                            cname, _wargs,
+                                            _ctx):
+                                    tainted.add(fname)
+                            elif _is_primitive(
+                                    cname, body_str, body,
+                                    _wpos, _wargs):
+                                tainted.add(fname)
+                            elif not _is_safe_external(
+                                    cname):
+                                tainted.add(fname)
                     # 状态直写（R10）：成员/解引用/下标赋值
                     # 不经调用也是副作用，新 helper 写
                     # ms->running 即污染；现存写面逐名登记。
@@ -4373,6 +4884,31 @@ def main() -> int:
                                             _cn not in funcs
                                             and not
                                             _is_safe_external(_cn)):
+                                    _hit = True
+                                    break
+                        if not _hit:
+                            # 包裹 callee 宏体（R24）：
+                            # (*memcpy)(...)/包裹未知/
+                            # primitive 与裸调用同口径，
+                            # safe 名不按名短路。
+                            for _wnames, _wargs, _wpos \
+                                    in _wrapped_calls(
+                                        _mcode, _mbody):
+                                if any(
+                                        _cn is None or
+                                        _cn in tainted or
+                                        _cn in
+                                        _WRITE_ALLOWED or
+                                        _is_capability(_cn)
+                                        or _is_primitive(
+                                            _cn, _mbody,
+                                            _mcode, _wpos,
+                                            _wargs) or (
+                                            _cn not in funcs
+                                            and not
+                                            _is_safe_external(
+                                                _cn))
+                                        for _cn in _wnames):
                                     _hit = True
                                     break
                         if not _hit and set(_re.findall(
@@ -4671,6 +5207,50 @@ def main() -> int:
                                 cname not in funcs
                                 and not _is_safe_external(cname)):
                             return cname
+                    # 包裹 callee 调用（R24）：dispatch
+                    # 段内 (*memcpy)(ms,b,8) 与裸
+                    # memcpy 同口径进写目标判定，
+                    # safe 名不按名短路、本地目标
+                    # 不误报；包裹 write/primitive/
+                    # 未知/污染名同判定。
+                    for _wnames, _wargs, _wpos in \
+                            _wrapped_calls(seg, seg_str):
+                        for cname in _wnames:
+                            if cname is None:
+                                return "indirect-call"
+                            if cname in tainted_globals:
+                                return cname
+                            if cname in _WRITE_ALLOWED \
+                                    or _is_capability(
+                                        cname):
+                                if cname in (
+                                        "write", "fprintf",
+                                        "printf", "fputs",
+                                        "fflush", "fclose",
+                                        "pthread_cond_"
+                                        "signal"):
+                                    return cname
+                                _tgt = _wargs[0] \
+                                    if _wargs else ""
+                                if cname == "close":
+                                    if _tgt != "fd":
+                                        return cname
+                                    continue
+                                if _capability_local_ok(
+                                        cname, _wargs,
+                                        _dctx):
+                                    continue
+                                return cname
+                            if cname in tainted or \
+                                    _is_primitive(
+                                        cname, seg_str,
+                                        seg, _wpos,
+                                        _wargs) or (
+                                        cname not in funcs
+                                        and not
+                                        _is_safe_external(
+                                            cname)):
+                                return cname
                     # 回调边：引用污染函数/污染全局名/污染宏
                     # （R11 对象式宏引用点）即副作用。
                     for rm in _re.finditer(
@@ -6429,6 +7009,95 @@ def main() -> int:
                 ("return-nospace-malloc-local-readonly",
                  "static void* mk(void){ return(malloc(1)); }\n"
                  "static void run_tool(void) { void* q=mk(); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                # R24 两席残口：callee 值叶子/
+                # safe 名写目标语义。
+                ("comma-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(0,ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(1?ident:ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("gnu-tern-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(ident?:ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=({ident;})(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-callee-container",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; ps[0]=({ident;})(ms); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("mixed-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(1?(void*(*)(void*))malloc:ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-getenv-owned",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(0,getenv)(\"X\"); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-callee-return",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void* pick(void* x){ return(0,ident)(x); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-callee-return",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void* pick(void* x){ return({ident;})(x); }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("generic-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=_Generic(1,int:ident,default:malloc)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("cast-fnptr-callee-owned",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=((void*(*)(void*))ident)(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("deref-memcpy-ms",
+                 "static void run_tool(MonitorServer* ms) { char b[8]; (*memcpy)(ms, b, 8); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("paren-memcpy-ms",
+                 "static void run_tool(MonitorServer* ms) { char b[8]; (memcpy)(ms, b, 8); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-memcpy-ms",
+                 "static void run_tool(MonitorServer* ms) { char b[8]; (1?memcpy:memcpy)(ms, b, 8); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("deref-fread-ms",
+                 "static void run_tool(MonitorServer* ms) { (*fread)(ms, 1, 8, stdin); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("wrapped-memcpy-identity",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; (*memcpy)(ps, &ms, sizeof(ms)); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-system",
+                 "static void run_tool(void) { (0,system)(\"id\"); }\n",
+                 _get_branch, _stream_anchor, True),
+                ("comma-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(0,malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("tern-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(1?malloc:malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("stmt-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=({malloc;})(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("deref-memcpy-local-readonly",
+                 "static void run_tool(void) { char a[8]; char b[8]; (*memcpy)(a, b, 8); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("tern-memcpy-local-readonly",
+                 "static void run_tool(void) { char a[8]; char b[8]; (1?memcpy:memcpy)(a, b, 8); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("generic-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=_Generic(1,default:malloc)(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("stmt-relay-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=({void* (*fp)(size_t)=malloc; fp;})(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("fp-decl-local-readonly",
+                 "static void run_tool(void) { void* (*fp)(size_t)=malloc; (void)fp; }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
