@@ -1005,11 +1005,18 @@ def main() -> int:
             块注释不可嵌套（第一个 #> 即结束，内层 <# 出现
             即非 canonical，嵌套藏清空/OFF 不再整段剥掉）；
             智能引号是字符串定界符（代码位置出现即非
-            canonical，ASCII 字符串/注释内字面不误报）；
+            canonical，异类 ASCII 字符串/注释内字面不误报）；
             运算符/词紧贴的 # 注释（=#/,#/+#/|#/]#/1#）
             撇号不再脱同步，紧贴 # 后同行带引号/反引号/
             strict 等提及一律 fail-closed（参数本体
-            -DFOO=a#b 无提及形态不误报）。"""
+            -DFOO=a#b 无提及形态不误报）。
+            R18 可靠性：引号按类闭合（单引号类 ASCII +
+            U+2018–U+201B、双引号类 ASCII + U+201C–
+            U+201E，类内任意成员可闭合另一成员开启的
+            字符串、双写转义同口径，智能成员作定界符
+            开或闭一律非 canonical）；换行符全集 CR /
+            LF / CRLF（行注释在 CR 处结束、here-string
+            开头行尾/结尾行首、反引号续行同口径）。"""
 
             probs = []
 
@@ -1047,39 +1054,82 @@ def main() -> int:
                 注释）；智能引号 U+2018–U+201B/U+201C–
                 U+201E 是 PowerShell 字符串定界符，代码位置
                 出现报非 canonical 并按对应引号状态消费
-                （ASCII 字符串与注释内的智能引号是字面，
-                不报）；行注释判定补全——# 紧贴运算符/词
-                （=#/,#/+#/|#/]#/$x=1#）同样是注释起始，
-                其后撇号不再脱同步，但紧贴 # 与参数本体
-                （-DFOO=a#b）词法上不可分，同行其后带
-                引号/反引号/变量/strict/toolchain 等提及
-                一律 fail-closed 报（canonical 注释在 #
-                前留空白），无提及的紧贴 # 按注释剥到
-                行尾，-DFOO=a#b 对照不误报。"""
+                （异类 ASCII 字符串与注释内的智能引号是
+                字面，不报）；行注释判定补全——# 紧贴
+                运算符/词（=#/,#/+#/|#/]#/$x=1#）同样是
+                注释起始，其后撇号不再脱同步，但紧贴 #
+                与参数本体（-DFOO=a#b）词法上不可分，
+                同行其后带引号/反引号/变量/strict/
+                toolchain 等提及一律 fail-closed 报
+                （canonical 注释在 # 前留空白），无提及
+                的紧贴 # 按注释剥到行尾，-DFOO=a#b
+                对照不误报。
+                R18 可靠性：引号状态机按类闭合——单引号
+                类 = ASCII ' + U+2018–U+201B、双引号类
+                = ASCII " + U+201C–U+201E，类内任意成员
+                可闭合另一成员开启的字符串（'x’ 运行时
+                即闭合，R17 只认同族闭合可把反引号
+                toolchain/OFF 整段藏进扫描器眼中的
+                字符串），类内双写（''/’’/'’/"" 等）是
+                转义引号同口径；智能成员作定界符（开或
+                闭、含双写转义）一律报非 canonical，
+                异类智能引号字面保留不误报。换行符全集
+                CR / LF / CRLF（规格 §2.2.2）：行注释在
+                CR 处结束（R17 只认 \n，CR 后反引号代码
+                整段当注释放行），here-string 开头行尾/
+                结尾行首、反引号续行统一认三形态；
+                here-string 定界符同按引号类（智能成员
+                开/闭一律报并按类消费，不靠未闭合兜底）。"""
                 out, i, n = [], 0, len(text)
                 in_single = in_double = False
                 single_smart = double_smart = False
+                _SQ = "'\u2018\u2019\u201a\u201b"
+                _DQ = '"\u201c\u201d\u201e'
+
+                def _smart_delim() -> None:
+                    probs.append(
+                        f"{label} smart quote string "
+                        "delimiter (non-canonical, "
+                        "fail-closed)")
+
                 while i < n:
                     ch = text[i]
                     if in_single:
-                        out.append(ch)
-                        if single_smart and ch in \
-                                "\u2018\u2019\u201a\u201b":
-                            in_single = single_smart = False
-                        elif not single_smart and ch == "'":
-                            if i + 1 < n and text[i + 1] == "'":
-                                out.append("'")
+                        if ch in _SQ:
+                            if i + 1 < n and text[i + 1] in _SQ:
+                                # 类内双写 = 转义引号，不闭合。
+                                if not single_smart and (
+                                        ch != "'"
+                                        or text[i + 1] != "'"):
+                                    _smart_delim()
+                                out.append(ch)
+                                out.append(text[i + 1])
                                 i += 2
                                 continue
-                            in_single = False
+                            if not single_smart and ch != "'":
+                                _smart_delim()
+                            in_single = single_smart = False
+                            out.append("'")
+                            i += 1
+                            continue
+                        out.append(ch)
                         i += 1
                         continue
                     if in_double:
-                        if (double_smart and ch in
-                                "\u201c\u201d\u201e") or \
-                                (not double_smart and ch == '"'):
+                        if ch in _DQ:
+                            if i + 1 < n and text[i + 1] in _DQ:
+                                if not double_smart and (
+                                        ch != '"'
+                                        or text[i + 1] != '"'):
+                                    _smart_delim()
+                                out.append(ch)
+                                out.append(text[i + 1])
+                                i += 2
+                                continue
+                            if not double_smart and ch != '"':
+                                _smart_delim()
                             in_double = double_smart = False
-                            out.append(ch)
+                            out.append('"')
                             i += 1
                             continue
                     elif text.startswith("<#", i):
@@ -1105,20 +1155,25 @@ def main() -> int:
                                     "fail-closed)")
                             j += 2
                         out.append("".join(
-                            "\n" if c == "\n" else " "
+                            "\n" if c in "\r\n" else " "
                             for c in text[i:j]))
                         i = j
                         continue
                     elif ch == "@" and i + 1 < n \
-                            and text[i + 1] in "\"'":
-                        # here-string（R16）：开头 @' / @" 须
-                        # 是行尾（其后只许空白），结尾定界符
-                        # 须在行首。整段消费成空字面量 +
-                        # 等量换行，内容撇号不脱同步。
-                        quote = text[i + 1]
-                        eol = text.find("\n", i)
-                        if eol < 0:
-                            eol = n
+                            and text[i + 1] in _SQ + _DQ:
+                        # here-string（R16/R18）：开头 @' / @"
+                        # 须是行尾（其后只许空白，行尾认
+                        # CR/LF/CRLF），结尾定界符须在行首
+                        # （行首同口径）。定界符按引号类：
+                        # 智能成员开/闭一律报非 canonical，
+                        # 类内任意成员可闭合。整段消费成空
+                        # 字面量 + 等量换行，内容撇号不脱同步。
+                        _open = text[i + 1]
+                        quote = "'" if _open in _SQ else '"'
+                        if _open != quote:
+                            _smart_delim()
+                        _eol_m = re.search(r"[\r\n]", text[i:])
+                        eol = i + _eol_m.start() if _eol_m else n
                         if text[i + 2:eol].strip():
                             probs.append(
                                 f"{label} malformed here-string "
@@ -1127,17 +1182,23 @@ def main() -> int:
                             out.append(ch)
                             i += 1
                             continue
-                        close = text.find(
-                            "\n" + quote + "@", eol)
-                        if close < 0:
+                        _cls = _SQ if quote == "'" else _DQ
+                        _close_m = re.search(
+                            r"(?:\r\n|\r|\n)([" +
+                            re.escape(_cls) + r"])@",
+                            text[eol:])
+                        if _close_m is None:
                             probs.append(
                                 f"{label} unterminated "
                                 "here-string (unscannable, "
                                 "fail-closed)")
                             content, j = text[eol:n], n
                         else:
-                            content = text[eol:close]
-                            j = close + 3
+                            if _close_m.group(1) != quote:
+                                _smart_delim()
+                            content = text[
+                                eol:eol + _close_m.start()]
+                            j = eol + _close_m.end()
                         # 内容扫描按去反引号后的运行时文本
                         # （--tool`chain 拼回原名）；双引号
                         # here-string 的子表达式 $(...) 可
@@ -1172,8 +1233,8 @@ def main() -> int:
                                 '"' + " ".join(_toks) + '"')
                         else:
                             out.append("''")
-                        out.append("\n" * (
-                            content.count("\n") + 1))
+                        out.append("\n" * (len(re.findall(
+                            r"\r\n|\r|\n", content)) + 1))
                         i = j
                         continue
                     elif ch == "'":
@@ -1189,25 +1250,19 @@ def main() -> int:
                         i += 1
                         continue
                     elif ch in "\u2018\u2019\u201a\u201b":
-                        # 智能单引号（R17）：PowerShell 字符串
-                        # 定界符，代码位置出现报非 canonical，
-                        # 按单引号状态消费（其内 ASCII 撇号是
-                        # 字面，不脱同步）。
-                        probs.append(
-                            f"{label} smart quote string "
-                            "delimiter (non-canonical, "
-                            "fail-closed)")
+                        # 智能单引号（R17/R18）：PowerShell
+                        # 字符串定界符，代码位置出现报非
+                        # canonical，按单引号类状态消费
+                        # （类内 ASCII 撇号同样闭合）。
+                        _smart_delim()
                         in_single = single_smart = True
                         out.append("'")
                         i += 1
                         continue
                     elif ch in "\u201c\u201d\u201e":
-                        # 智能双引号（R17）：同上，按可扩展
-                        # 字符串状态消费。
-                        probs.append(
-                            f"{label} smart quote string "
-                            "delimiter (non-canonical, "
-                            "fail-closed)")
+                        # 智能双引号（R17/R18）：同上，按
+                        # 双引号类可扩展字符串状态消费。
+                        _smart_delim()
                         in_double = double_smart = True
                         out.append('"')
                         i += 1
@@ -1222,9 +1277,12 @@ def main() -> int:
                         # toolchain 等提及一律 fail-closed，
                         # 无提及形态（-DFOO=a#b、,# done）
                         # 不误报。注释原样保留，不进引号状态。
-                        j = text.find("\n", i)
-                        if j < 0:
-                            j = n
+                        # 行尾认 CR/LF/CRLF 全集（R18）：注释
+                        # 在 CR 处结束，其后代码照常扫描。
+                        _j = [p for p in (text.find("\n", i),
+                                          text.find("\r", i))
+                              if p >= 0]
+                        j = min(_j) if _j else n
                         if i > 0 and text[i - 1] not in \
                                 " \t\r\n;{}()|&<>\ufeff" and \
                                 re.search(
@@ -1244,11 +1302,13 @@ def main() -> int:
                         continue
                     if ch == "`" and i + 1 < n:
                         nxt = text[i + 1]
-                        if nxt == "\n" or (nxt == "\r"
-                                            and i + 2 < n
-                                            and text[i + 2] == "\n"):
+                        if nxt in "\r\n":
+                            # 续行认 CR/LF/CRLF 全集（R18）。
                             out.append("`\n")  # 续行，逻辑行拼接
-                            i += 3 if nxt == "\r" else 2
+                            i += 3 if (nxt == "\r"
+                                       and i + 2 < n
+                                       and text[i + 2] == "\n") \
+                                else 2
                             continue
                         if in_double and nxt == "u" \
                                 and i + 2 < n and text[i + 2] == "{":
@@ -2373,7 +2433,45 @@ def main() -> int:
                 'cmake --preset x @strictArgs\n',
                 '<# outer <# inner #> '
                 '$strictArgs = @("-DKUN_STRICT_DEPS=OFF") #>\n'
-                'cmake --preset x @strictArgs\n']:
+                'cmake --preset x @strictArgs\n',
+                # R18 可靠性：引号类跨成员闭合（ASCII 开、
+                # 智能闭，运行时字符串已结束，其后反引号
+                # toolchain/OFF 真执行）；CR 结束行注释，
+                # CR 后反引号代码真执行；here-string
+                # 智能成员作结尾定界符。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "Write-Host 'x\u2019\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n'
+                "Write-Host 'y'\n",
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "Write-Host 'x\u201a\n"
+                '$cfgArgs = @("-DKUN_STRICT_`DEPS=OFF") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n'
+                "Write-Host 'y'\n",
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'Write-Host "x\u201d\n'
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n'
+                'Write-Host "y"\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '# comment\r'
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '# comment\r'
+                '$cfgArgs = @("-DKUN_STRICT_`DEPS=OFF") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$x = @'\nhello\n\u2019@\n"
+                '$cfgArgs = @("--tool`chain=evil.cmake") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner missed bypass form: {bad_ps1!r}")
@@ -2445,9 +2543,9 @@ def main() -> int:
                 'Place WinLibs under: $winlibs\n"@\n'
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 'cmake --preset x @strictArgs\n',
-                # R17：参数本体 #、空格注释撇号、ASCII
-                # 字符串/注释内智能引号字面、紧贴 # 无
-                # 提及形态不误报。
+                # R17/R18：参数本体 #、空格注释撇号、异类
+                # ASCII 字符串/注释内智能引号字面、紧贴 #
+                # 无提及形态不误报。
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 '$cfgArgs = @("-DFOO=a#b") + $strictArgs\n'
                 'cmake @cfgArgs\n',
@@ -2457,8 +2555,22 @@ def main() -> int:
                 "$y = 1 # it's fine\n"
                 'cmake --preset x @strictArgs\n',
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
-                '$msg = "curly \u201cquote\u201d and '
-                '\u2018x\u2019"\n'
+                '$msg = "curly \u2018quote\u2019"\n'
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$msg = 'curly \u201cquote\u201d'\n"
+                'cmake --preset x @strictArgs\n',
+                # R18：CR/CRLF 基线、CR 注释后合法代码、
+                # 类内双写转义不误报。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\r'
+                'cmake --preset x @strictArgs\r',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\r\n'
+                'cmake --preset x @strictArgs\r\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "# it's fine\r"
+                'cmake --preset x @strictArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$x = 'it''s'\n"
                 'cmake --preset x @strictArgs\n',
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 "# a \u201csmart\u201d comment, it's fine\n"
