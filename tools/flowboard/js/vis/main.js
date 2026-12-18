@@ -9,11 +9,11 @@
  *            closeNPCDetail, setPerfTier } from './vis/main.js';
  */
 
-import { createRenderer, createComposer, renderFrame, resize, getRendererInfo, resetRendererInfo, setComposerGTAOPassEnabled, setResolutionScale, getResolutionScale, isSoftwareRenderer, setBloomTech, tierSpec, getComposerPassState, refreshMaterialsForShadowToggle, disposeComposer, attachContextLossHandlers } from './core/Renderer.js';
+import { createRenderer, createComposer, renderFrame, resize, getRendererInfo, resetRendererInfo, setComposerGTAOPassEnabled, setResolutionScale, getResolutionScale, resetResolutionScale, isSoftwareRenderer, setBloomTech, tierSpec, isPerfTier, DEFAULT_PERF_TIER, getComposerPassState, refreshMaterialsForShadowToggle, disposeComposer, attachContextLossHandlers } from './core/Renderer.js';
 import { createCameraRig } from './core/CameraRig.js';
 import { createLighting, updateSunShadow } from './core/Lighting.js';
 import { createSkyEnv } from './core/SkyEnv.js';
-import { PerfMonitor } from './core/PerfMonitor.js';
+import { PerfMonitor, PHM_DEFAULTS, ReportFailureTracker } from './core/PerfMonitor.js';
 import { createSceneDirector } from './director/SceneDirector.js';
 import { initModels } from './view/VehicleView.js';
 import { createStatsView, resolveStatsVisibility, STATS_STORAGE_KEY } from './view/StatsView.js';
@@ -81,8 +81,9 @@ let _minimap = null;
  *   low    — 极速原生渲染（直接前向 + 硬件 MSAA），关阴影，DPR 1（软件渲染安全兜底）
  *   ultra  — 同 low，再压低渲染分辨率（0.5x）由 CSS 放大，最后兜底
  * 自动降级由独立 watchdog（PerfMonitor，setInterval 不依赖 rAF）驱动。 */
-let _perfTier = 'medium';       // 当前生效档位（PHM 可在此与上限之间自动调）
-let _perfCeiling = 'medium';    // 用户选定的上限档位（PHM 绝不越过）
+let _perfTier = DEFAULT_PERF_TIER;    // 当前生效档位（PHM 可在此与上限之间自动调）
+let _perfCeiling = DEFAULT_PERF_TIER; // 用户选定的上限档位（PHM 绝不越过）
+let _perfSpec = tierSpec(DEFAULT_PERF_TIER);  // 生效档规格缓存（渲染循环消费）
 let _perfSource = 'default';    // default | user | phm | software
 let _perfMonitor = null;
 let _contextLost = false;
@@ -91,6 +92,7 @@ let _rafId = 0;
 let _resizeObserver = null;
 let _canvas = null;
 let _lastReportTs = 0;   // 上报节流：每 5s 最多上报一次可视化健康
+const _reportFailures = new ReportFailureTracker();  // 上报失败计数/限频告警
 
 /** 暴露 scene 对象（app.js 直接 import scene3d）*/
 export let scene3d = null;
@@ -101,7 +103,7 @@ export let scene3d = null;
  *  在 _applyPerfTier 与 setCameraMode 两处调用，保证切档/切视角后状态一致。 */
 function _syncPostProc() {
   if (!_composer) return;
-  const spec = tierSpec(_perfTier, window.devicePixelRatio);
+  const spec = _perfSpec;
   const bev = !!( _cameraRig && _cameraRig.isBev() );
   // GTAO 开关 = 档位规格 ∧ 非 BEV（正交与 GTAO 不兼容）；low/ultra
   // 整条 composer 旁路，规格里 gtao 本就为 false。
@@ -147,6 +149,7 @@ export function init3DScene(canvas) {
     });
   } catch (err) {
     console.error('[vis] WebGL renderer creation failed:', err);
+    _cleanupFailedInit();   // 清半成品状态，init 失败可重试
     _showInitError('WebGL 不可用: ' + err.message);
     return null;
   }
@@ -166,6 +169,7 @@ export function init3DScene(canvas) {
     _bakeEnvironment(_renderer, _scene);
   } catch (err) {
     console.error('[vis] Scene init failed:', err);
+    _cleanupFailedInit();
     _showInitError('场景初始化失败: ' + err.message);
     return null;
   }
@@ -206,11 +210,7 @@ export function init3DScene(canvas) {
   // 55fps×10 窗+15s 冷却升、死区不动作、上限不越用户选择）。
   _perfMonitor = new PerfMonitor({
     windowMs: 1000,
-    lowFps: 30,
-    highFps: 55,
-    downgradeWindows: 3,
-    upgradeWindows: 10,
-    upgradeCooldownMs: 15000,
+    ...PHM_DEFAULTS,   // 阈值单一真相源（PerfMonitor.PHM_DEFAULTS）
     getTierState: () => ({ tier: _perfTier, ceiling: _perfCeiling }),
     onTierChange: _onPhmTierChange,
     onReport: _onPhmReport,
@@ -265,6 +265,21 @@ export function init3DScene(canvas) {
   console.log('[vis] ego:', _director.getStore().ego);
 
   return _scene;
+}
+
+/** init 中途失败清理：旧实现 _scene/_renderer 半成品残留，
+ * 幂等守卫 `if (_scene && _renderer)` 让重试永远返回坏场景。 */
+function _cleanupFailedInit() {
+  if (_detachContextHandlers) { _detachContextHandlers(); _detachContextHandlers = null; }
+  if (_skyEnv) { try { _skyEnv.dispose(); } catch (_e) { /* 清理不抛 */ } _skyEnv = null; }
+  if (_cameraRig) { try { _cameraRig.dispose(); } catch (_e) { /* 同上 */ } _cameraRig = null; }
+  if (_director) { try { _director.dispose(); } catch (_e) { /* 同上 */ } _director = null; }
+  if (_renderer) { try { _renderer.dispose(); } catch (_e) { /* 同上 */ } _renderer = null; }
+  _scene = null;
+  scene3d = null;
+  _lights = null;
+  _ready = false;
+  _contextLost = false;
 }
 
 /** 烘焙环境贴图并赋给 scene.environment。
@@ -361,14 +376,18 @@ function _startRenderLoop() {
 
   function loop(timestamp) {
     _rafId = requestAnimationFrame(loop);
-    if (_contextLost) return;  // 上下文丢失期间不渲染、不喂 PHM
+    if (_contextLost || _renderPaused) {
+      /* 不渲染、不喂 PHM；StatsView 仍更新并标暂停/陈旧，
+       * 不拿暂停前的 FPS 冒充当前帧率。 */
+      if (_perfMonitor) _perfMonitor.setActive(false);
+      if (_statsView && _statsView.isVisible()) {
+        _statsView.update(_renderer, getPerfState());
+      }
+      return;
+    }
 
     // 标签页隐藏时跳过渲染（节省 GPU）
     if (document.hidden) return;
-    if (_renderPaused) {
-      if (_perfMonitor) _perfMonitor.setActive(false);
-      return;
-    }
     // observe 工作区不可见时降帧到 10fps（Analyze/Operate 工作区）
     const isObserve = document.body.getAttribute('data-workspace') !== 'analyze' &&
                       document.body.getAttribute('data-workspace') !== 'operate';
@@ -403,10 +422,10 @@ function _startRenderLoop() {
       // 不再单独调 _director.getVehicleView().update(store, now)。
       _director.tickAnimation(now);
 
-      // 太阳阴影相机跟随 ego（仅当开启阴影时）
-      if (_renderer && _renderer.shadowMap && _renderer.shadowMap.enabled) {
-        updateSunShadow(_lights, store.ego);
-      }
+      /* 太阳光源跟随 ego（唯一写者，见 Lighting 所有权口径）。
+       * 无论阴影开关都更新：方向光方向由 position 决定，关阴影
+       * 时光向也不能停在旧位置。SkyEnv.tick 只写方向不写位置。 */
+      updateSunShadow(_lights, store.ego);
 
       _cameraRig.update(store.ego, roadGroup, now);
 
@@ -419,18 +438,14 @@ function _startRenderLoop() {
       _skyEnv.tick(Math.min(1, rawDtSec), activeCam);
 
       // BEV（正交）GTAO 由 _syncPostProc 关掉（正交不兼容），但保留
-      // Bloom+SMAA → 车道线/车灯在 BEV 下也有辉光。low/ultra 仍走旁路。
-      const noPost = _perfTier === 'low' || _perfTier === 'ultra';
+      // Bloom+SMAA → 车道线/车灯在 BEV 下也有辉光。后处理开关
+      // 消费规格表 spec.postProcess，不手写档位名。
       /* 每帧渲染前手动清零一次 draw call / 三角形计数。
        * renderer.info.autoReset 已在 createRenderer 里关掉（见那里的注释）：
        * 开后处理时 composer 内部每趟 pass 各调一次 renderer.render()，若让 three
        * 自动清零，本帧结束时只剩最后一趟 OutputPass 的 1 draw / 1 tri。 */
       _renderer.info.reset();
-      if (noPost) {
-        _renderer.render(_scene, activeCam);
-      } else {
-        renderFrame(_renderer, _composer, _scene, activeCam);
-      }
+      renderFrame(_renderer, _composer, _scene, activeCam, _perfSpec);
       _frameCount++;
       if (_perfMonitor) {
         _perfMonitor.tickFrame();   // 供给 PHM watchdog 采样
@@ -440,7 +455,7 @@ function _startRenderLoop() {
       // 小地图是独立 Canvas 的完整重绘；它不需要与 60/120Hz 3D 同步。
       // 固定 30Hz 可消除它与 WebGL/DOM 同帧重绘造成的主线程尖峰。
       if (_minimap && now - _lastMinimapDrawMs >= MINIMAP_INTERVAL_MS) {
-        _minimap.draw(store);
+        _minimap.draw(store, document.body.getAttribute('data-freshness') || 'unknown');
         _lastMinimapDrawMs = now;
       }
 
@@ -465,6 +480,7 @@ if (typeof window !== 'undefined') {
     get scene() { return _scene; },
     get renderer() { return _renderer; },
     get camera() { return _cameraRig ? _cameraRig.getActiveCamera() : null; },
+    get cameraRig() { return _cameraRig; },
     get director() { return _director; },
     get ready() { return _ready; },
     get frameCount() { return _frameCount; },
@@ -484,6 +500,19 @@ if (typeof window !== 'undefined') {
     /** 环境状态读数（请求 vs 生效时段/天气、真实光照/雾参数） */
     get envState() { return _skyEnv ? _skyEnv.getState() : null; },
     get cameraMode() { return _cameraRig ? _cameraRig.getMode() : null; },
+    get cameraTransitioning() { return _cameraRig ? _cameraRig.isTransitioning() : false; },
+    get sunState() {
+      if (!_lights || !_lights.sun) return null;
+      const sun = _lights.sun;
+      return {
+        position: { x: sun.position.x, y: sun.position.y, z: sun.position.z },
+        target: { x: sun.target.position.x, y: sun.target.position.y, z: sun.target.position.z },
+        direction: (sun.userData && sun.userData.sunDirection) || null,
+        intensity: sun.intensity,
+      };
+    },
+    dispose3D() { dispose3D(); return 'disposed'; },
+    init3DScene() { return init3DScene(_canvas) ? 'reinitialized' : 'init failed'; },
     get statsVisible() { return _statsView ? _statsView.isVisible() : false; },
     toggleStats() { return togglePerfOverlay(); },
     /** 获取当前场景状态 */
@@ -575,10 +604,9 @@ if (typeof window !== 'undefined') {
       if (_cameraRig) _cameraRig.reset(this.roadGroup);
       return 'camera reset';
     },
-    /** 设置相机模式 */
+    /** 设置相机模式（走统一入口，按钮高亮同步不许绕过） */
     setCameraMode(mode) {
-      if (_cameraRig) _cameraRig.setMode(mode);
-      return 'camera mode: ' + mode;
+      return setCameraMode(mode) ? 'camera mode: ' + mode : 'invalid camera mode: ' + mode;
     },
     /** 显示当前渲染器配置 */
     get rendererConfig() {
@@ -707,11 +735,54 @@ export function setLaneDiagVisible(on) {
 
 // scene3d 已在模块顶部 export let 声明，init3DScene 里赋值
 
-/** 切换视角 */
+/** 同步相机按钮高亮：所有切相机路径（按钮/键盘/游戏接管/地图
+ * 预览/BEV 视图切换）统一经 setCameraMode 在此同步，杜绝程序化
+ * 切相机后按钮还停在旧模式的 desync。 */
+function _syncCameraButtons(mode) {
+  document.querySelectorAll('[data-cam]').forEach((btn) => {
+    const on = btn.getAttribute('data-cam') === mode;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('[data-view]').forEach((btn) => {
+    const on = btn.getAttribute('data-view') === (mode === 'bev' ? 'bev' : '3d');
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+let _camHintTimer = 0;
+/** BEV 是正交视图类型切换、瞬切无过渡：给显式 UI 提示说明，
+ * 不让用户把瞬切误读成卡顿/跳变 bug。 */
+function _showBevHint() {
+  const parent = (_canvas && _canvas.parentElement) || document.body;
+  let el = document.getElementById('vis-cam-hint');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'vis-cam-hint';
+    el.setAttribute('role', 'status');
+    el.style.cssText = 'position:absolute;left:50%;bottom:14px;transform:translateX(-50%);' +
+      'background:rgba(13,17,23,0.85);color:#c9d1d9;font:11px system-ui,sans-serif;' +
+      'padding:4px 10px;border-radius:999px;border:1px solid rgba(110,118,129,0.4);' +
+      'z-index:6;pointer-events:none;white-space:nowrap';
+    if (window.getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
+    parent.appendChild(el);
+  }
+  el.textContent = 'BEV 正交鸟瞰（视图类型切换，瞬切无过渡）';
+  el.style.display = '';
+  if (_camHintTimer) clearTimeout(_camHintTimer);
+  _camHintTimer = setTimeout(() => { el.style.display = 'none'; }, 2000);
+}
+
+/** 切换视角（唯一入口） */
 export function setCameraMode(mode) {
-  if (_cameraRig) _cameraRig.setMode(mode);
+  if (!_cameraRig) return false;
+  if (!_cameraRig.setMode(mode)) return false;
+  _syncCameraButtons(mode);
   _syncPostProc();   // BEV 切走 GTAO，其余视角按档位恢复
   _applySceneStyle(mode);  // BEV 升级 SR 科技风，其余视角恢复写实风
+  if (mode === 'bev') _showBevHint();
+  return true;
 }
 
 /** 应用场景风格：BEV（升级后的 SR 视角）用科技风，其余视角保持写实风。
@@ -766,12 +837,17 @@ function _syncPerfTier() {
  * 那样手动选档后永久 pause 自动调档（选了 high 卡死也不自救）。
  */
 export function setPerfTier(tier) {
-  if (!tier || !['low', 'medium', 'high', 'ultra'].includes(tier)) return false;
+  if (!isPerfTier(tier)) return false;
   _perfCeiling = tier;
   _perfTier = tier;
   _perfSource = 'user';
-  if (_perfMonitor) _perfMonitor.resume();
+  if (_perfMonitor) {
+    _perfMonitor.resume();
+    /* 改档/改上限重置 PHM 计数 + 短宽限，残留计数不许一窗打回 */
+    _perfMonitor.notifyTierConfigChange();
+  }
   _applyPerfTier(tier);
+  _syncPerfTierUI();   // 渲染器未就绪时 UI 也要同步，不留假标签
   _syncPerfTier();
   return true;
 }
@@ -783,6 +859,7 @@ export function setPerfTier(tier) {
  */
 export function getPerfState() {
   const spec = tierSpec(_perfTier, window.devicePixelRatio);
+  _perfSpec = spec;
   return {
     tier: _perfTier,
     ceiling: _perfCeiling,
@@ -794,11 +871,15 @@ export function getPerfState() {
       height: _renderer.domElement.height,
     } : null,
     shadowMapEnabled: _renderer ? !!_renderer.shadowMap.enabled : null,
-    shadowSize: _lights && _lights.sun ? _lights.sun.shadow.mapSize.x : null,
+    /* 无阴影档 shadowSize 以规格为准报 0，不报残留的旧 mapSize */
+    shadowSize: spec.shadow && _lights && _lights.sun
+      ? _lights.sun.shadow.mapSize.x : 0,
     resScale: getResolutionScale(),
     postProcessActive: spec.postProcess && !!_composer,
-    passes: getComposerPassState(_composer),
+    passes: getComposerPassState(_composer, spec),
     contextLost: _contextLost,
+    renderPaused: _renderPaused,
+    report: _reportFailures.snapshot(),
     phm: _perfMonitor ? _perfMonitor.snapshot() : null,
   };
 }
@@ -810,9 +891,11 @@ function _syncPerfTierUI() {
   if (sel && sel.value !== _perfTier) sel.value = _perfTier;
   const el = document.getElementById('perf-tier-state');
   if (el) {
-    el.textContent = _perfTier === _perfCeiling
-      ? ''
-      : `自动${_perfSource === 'phm' ? '调档' : '降档'} · 上限 ${_perfCeiling}`;
+    el.textContent = _perfTier !== _perfCeiling
+      ? `自动${_perfSource === 'phm' ? '调档' : '降档'} · 上限 ${_perfCeiling}`
+      : _perfSource === 'software'
+        ? `软件渲染 · 上限 ${_perfCeiling}（可手动升档）`
+        : '';
     el.title = `当前生效 ${_perfTier}，用户上限 ${_perfCeiling}，来源 ${_perfSource}；帧率恢复后自动升回上限`;
   }
   if (sel) {
@@ -823,8 +906,9 @@ function _syncPerfTierUI() {
 /* 应用性能档位到渲染器/灯光/后处理。参数全部来自 tierSpec 单一
  * 真相源；low/ultra 禁用整个 composer 走直渲旁路（真正的降级）。 */
 function _applyPerfTier(tier) {
-  if (!_renderer || !_lights || !_lights.sun) return;
   const spec = tierSpec(tier, window.devicePixelRatio);
+  _perfSpec = spec;
+  if (!_renderer || !_lights || !_lights.sun) return;
   const sun = _lights.sun;
 
   /* 阴影开关翻转必须重编译材质，否则已编译程序仍按旧状态渲染 */
@@ -880,6 +964,9 @@ function _onPhmReport(stats) {
       source: _perfSource,
       drawCalls: stats.drawCalls,
       jank: stats.jank,
+      active: stats.active !== false,
+      hidden: !!stats.hidden,
+      paused: !!stats.paused,
       ts: Date.now(),
     });
     fetch('/api/vis/health', {
@@ -887,8 +974,26 @@ function _onPhmReport(stats) {
       headers: { 'Content-Type': 'application/json' },
       body,
       keepalive: true,   // 页面关闭时仍尽量送达
-    }).catch(() => { /* 后端不可达时静默，不影响渲染 */ });
-  } catch (e) { /* 忽略 */ }
+    }).then((res) => {
+      if (res && res.ok) { _reportFailures.recordSuccess(); return; }
+      const err = new Error('vis health report HTTP ' + (res ? res.status : 'no response'));
+      if (_reportFailures.recordFailure(performance.now(), err)) {
+        console.warn('[vis] health report failing:', err.message,
+          'consecutive failures:', _reportFailures.snapshot().consecutiveFailures);
+      }
+    }).catch((err) => {
+      /* 失败计数 + 限频告警，不静默吞掉（后端挂了要能从控制台/
+       * getPerfState().report 看出来），但不影响渲染。 */
+      if (_reportFailures.recordFailure(performance.now(), err)) {
+        console.warn('[vis] health report failing:', err && err.message,
+          'consecutive failures:', _reportFailures.snapshot().consecutiveFailures);
+      }
+    });
+  } catch (e) {
+    if (_reportFailures.recordFailure(performance.now(), e)) {
+      console.warn('[vis] health report failing:', e && e.message);
+    }
+  }
 }
 
 /** 调试相机（占位，Phase 3 实现） */
@@ -970,6 +1075,7 @@ export function getPerceptionMode() {
  */
 export function dispose3D() {
   if (_rafId) { cancelAnimationFrame(_rafId); _rafId = 0; }
+  if (_camHintTimer) { clearTimeout(_camHintTimer); _camHintTimer = 0; }
   if (_perfMonitor) { _perfMonitor.dispose(); _perfMonitor = null; }
   if (_resizeObserver) { _resizeObserver.disconnect(); _resizeObserver = null; }
   if (_detachContextHandlers) { _detachContextHandlers(); _detachContextHandlers = null; }
@@ -977,15 +1083,42 @@ export function dispose3D() {
   if (_minimap) { _minimap.dispose(); _minimap = null; }
   if (_skyEnv) { _skyEnv.dispose(); _skyEnv = null; }
   if (_cameraRig) { _cameraRig.dispose(); _cameraRig = null; }
+  if (_director) { try { _director.dispose(); } catch (_e) { /* 释放不抛 */ } _director = null; }
+  if (_lights && _lights.sun && _lights.sun.shadow && _lights.sun.shadow.map) {
+    _lights.sun.shadow.map.dispose();
+    _lights.sun.shadow.map = null;
+  }
   if (_composer) { disposeComposer(_composer); _composer = null; }
   if (_renderer) { _renderer.dispose(); _renderer = null; }
+  /* 横幅/提示 DOM 清理 */
+  for (const id of ['vis-context-lost', 'vis-cam-hint']) {
+    const el = document.getElementById(id);
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+  /* 状态全复位：残留档位/暂停/分辨率缩放不许毒化下一次 init */
+  resetResolutionScale();
+  _renderPaused = false;
+  _perfTier = DEFAULT_PERF_TIER;
+  _perfCeiling = DEFAULT_PERF_TIER;
+  _perfSource = 'default';
+  _perfSpec = tierSpec(DEFAULT_PERF_TIER);
+  _userEnvOverride = null;
+  _lastTopoData = null;
+  _lastMinimapDrawMs = 0;
+  _lastReportTs = 0;
+  _reportFailures.reset();
+  _frameCount = 0;
+  _lastRenderErr = null;
   _scene = null;
   scene3d = null;
-  _director = null;
   _lights = null;
   _ready = false;
   _contextLost = false;
   _lastEnvironmentKey = '';
+  /* aria/按钮与复位后状态一致 */
+  _syncStatsButtons();
+  _syncCameraButtons('chase');
+  _syncPerfTierUI();
 }
 
 if (typeof window !== 'undefined') {

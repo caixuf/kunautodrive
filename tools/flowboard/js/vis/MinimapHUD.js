@@ -29,11 +29,33 @@ const DEFAULT_RANGE = 120;  // 显示范围（ENU 米，半宽）
  * 空态文案，不编造道路。行人点保留（旧实现跳过 pedestrian，
  * 小地图上行人恰是需要看见的弱势参与者，改用小点区分）。
  */
-export function buildMinimapModel(store, range = DEFAULT_RANGE) {
-  const ego = store && store.ego && Number.isFinite(store.ego.x) && Number.isFinite(store.ego.y)
+/** edge 几何校验：nodes 至少 2 个有限数值点且有非零长度段，
+ * 才算「有路」。旧实现 edges.length>0 就算有路，[{},{}] 假边也
+ * 报有路、画出来是空图还不进空态。 */
+export function isValidMinimapEdge(edge) {
+  if (!edge || !Array.isArray(edge.nodes) || edge.nodes.length < 2) return false;
+  const pts = edge.nodes.filter((pt) => Array.isArray(pt) && pt.length >= 2 &&
+    typeof pt[0] === 'number' && Number.isFinite(pt[0]) &&
+    typeof pt[1] === 'number' && Number.isFinite(pt[1]));
+  if (pts.length < 2) return false;
+  for (let i = 1; i < pts.length; i++) {
+    if (Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]) > 1e-6) return true;
+  }
+  return false;
+}
+
+export function buildMinimapModel(store, range = DEFAULT_RANGE, freshness = 'live') {
+  /* range/heading 有限守卫：NaN range 让全部实体被过滤还报正常；
+   * heading 非有限时车头朝上无从谈起，按等待自车数据空态。 */
+  const safeRange = Number.isFinite(range) && range > 0
+    ? Math.max(30, Math.min(2000, range)) : DEFAULT_RANGE;
+  range = safeRange;
+  const ego = store && store.ego && Number.isFinite(store.ego.x) &&
+    Number.isFinite(store.ego.y) && Number.isFinite(store.ego.heading)
     ? store.ego : null;
   const edges = store && store.roadNetwork && Array.isArray(store.roadNetwork.edges)
     ? store.roadNetwork.edges : [];
+  const validEdgeCount = edges.reduce((n, e) => n + (isValidMinimapEdge(e) ? 1 : 0), 0);
   const entities = [];
   if (ego && store && Array.isArray(store.entities)) {
     for (const e of store.entities) {
@@ -42,11 +64,22 @@ export function buildMinimapModel(store, range = DEFAULT_RANGE) {
       entities.push({ x: e.x, y: e.y, type: e.type || 'obstacle' });
     }
   }
-  const hasRoads = edges.length > 0;
+  const hasRoads = validEdgeCount > 0;
   let emptyReason = null;
   if (!ego) emptyReason = '等待自车数据';
   else if (!hasRoads && entities.length === 0) emptyReason = '暂无路网数据';
-  return { ego, hasRoads, entities, emptyReason, range };
+  /* stale 降级口径：最后已知标注（画布去饱和由 draw 配色 + CSS
+   * body[data-freshness] filter 双路保证，标签文案在此单源）。 */
+  const fresh = ['live', 'stale', 'disconnected', 'unknown', 'demo'].includes(freshness)
+    ? freshness : 'unknown';
+  const stale = fresh === 'stale' || fresh === 'disconnected' || fresh === 'unknown';
+  const label = emptyReason
+    ? (stale ? `地图 · 最后已知 · 无数据` : '地图 · 无数据')
+    : fresh === 'demo' ? `地图 · 演示 ±${range}m`
+    : stale ? `地图 · 最后已知 ±${range}m`
+    : `地图 · ±${range}m`;
+  return { ego, hasRoads, validEdgeCount, entities, emptyReason, range,
+           freshness: fresh, stale, label };
 }
 
 const W = 220;   // canvas 物理像素宽（px）
@@ -90,14 +123,15 @@ export function createMinimapHUD(container) {
   }
 
   // ── 主绘制函数（每帧调用）──
-  function draw(store) {
+  function draw(store, freshness) {
     if (!_visible) return;
-    const model = buildMinimapModel(store, _range);
+    const model = buildMinimapModel(store, _range, freshness);
     const ego = model.ego;
     const cx = ego ? ego.x : 0;
     const cy = ego ? ego.y : 0;
-    const h = (ego && ego.heading) || 0;
-    label.textContent = model.emptyReason ? '地图 · 无数据' : `地图 · ±${_range}m`;
+    const h = ego ? ego.heading : 0;
+    if (label.textContent !== model.label) label.textContent = model.label;
+    label.style.color = model.stale ? '#f0b429' : '';
 
     ctx.clearRect(0, 0, W, H);
 
@@ -106,7 +140,7 @@ export function createMinimapHUD(container) {
     ctx.fillRect(0, 0, W, H);
 
     if (model.emptyReason) {
-      ctx.fillStyle = '#8b949e';
+      ctx.fillStyle = '#c9d1d9';  // 空态文案对比度可读（旧 #8b949e 在深底偏糊）
       ctx.font = '12px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(model.emptyReason, W / 2, H / 2);
@@ -127,7 +161,10 @@ export function createMinimapHUD(container) {
     drawRoadNetwork2D(ctx, store.roadNetwork,
       (x, y) => toCanvas(x, y, cx, cy, h),
       {
-        asphalt: '#253246', edgeColor: '#44546d', dividerColor: '#8392aa',
+        /* stale 去饱和配色（与 CSS filter 同向，canvas 内先降一层） */
+        asphalt: model.stale ? '#23272e' : '#253246',
+        edgeColor: model.stale ? '#3d434c' : '#44546d',
+        dividerColor: model.stale ? '#6e7681' : '#8392aa',
         pxPerMeter: Math.min(W, H) / (2 * _range),
         egoX: cx, egoY: cy, range: _range,
       });
@@ -145,7 +182,8 @@ export function createMinimapHUD(container) {
       const [px, py] = toCanvas(e.x, e.y, cx, cy, h);
       if (Math.abs(px) > W / 2 + 8 || Math.abs(py) > H / 2 + 8) continue;
       const isPed = e.type === 'pedestrian';
-      ctx.fillStyle = e.type === 'vehicle' ? '#f7a825' : isPed ? '#ff7b72' : '#a0b4c8';
+      ctx.fillStyle = model.stale ? '#8b949e'
+        : e.type === 'vehicle' ? '#f7a825' : isPed ? '#ff7b72' : '#a0b4c8';
       ctx.beginPath();
       ctx.arc(px, py, isPed ? 2.2 : 3.5, 0, Math.PI * 2);
       ctx.fill();
@@ -156,7 +194,7 @@ export function createMinimapHUD(container) {
       const arrowLen = 9, arrowW = 5;
 
       // 车身矩形（箭头尖端朝 -y = canvas 向上）
-      ctx.fillStyle = '#3fb950';
+      ctx.fillStyle = model.stale ? '#6e7681' : '#3fb950';
       ctx.fillRect(-arrowW / 2, -arrowLen * 0.3, arrowW, arrowLen * 0.8);
 
       // 箭头头部三角
@@ -165,11 +203,11 @@ export function createMinimapHUD(container) {
       ctx.lineTo(-arrowW * 0.8, -arrowLen * 0.3);
       ctx.lineTo(arrowW * 0.8, -arrowLen * 0.3);
       ctx.closePath();
-      ctx.fillStyle = '#5cff7a';
+      ctx.fillStyle = model.stale ? '#9aa4ae' : '#5cff7a';
       ctx.fill();
 
       // 速度圆圈（外环，绕 ego 中心 = 坐标原点）
-      ctx.strokeStyle = '#3fb950';
+      ctx.strokeStyle = model.stale ? '#6e7681' : '#3fb950';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(0, 0, 7, 0, Math.PI * 2);

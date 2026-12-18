@@ -5,13 +5,14 @@
  * 参数映射。跑法：node --import ./tests/support/three-preload.mjs \
  *   tests/vis_render_hud.test.mjs
  */
-import { PhmController, perfTierRank } from '../tools/flowboard/js/vis/core/PerfMonitor.js';
-import { tierSpec, PERF_TIER_SPECS } from '../tools/flowboard/js/vis/core/Renderer.js';
-import { resolveEnvironmentParams } from '../tools/flowboard/js/vis/core/SkyEnv.js';
+import { PhmController, perfTierRank, PHM_DEFAULTS, ReportFailureTracker } from '../tools/flowboard/js/vis/core/PerfMonitor.js';
+import { tierSpec, PERF_TIER_SPECS, isPerfTier, setResolutionScale, getResolutionScale, resetResolutionScale, getComposerPassState } from '../tools/flowboard/js/vis/core/Renderer.js';
+import { resolveEnvironmentParams, nightDimming } from '../tools/flowboard/js/vis/core/SkyEnv.js';
+import { sunPositionForEgo, updateSunShadow, SUN_SHADOW_RADIUS } from '../tools/flowboard/js/vis/core/Lighting.js';
 import { followPose, transitionEase, CAMERA_MODES } from '../tools/flowboard/js/vis/core/CameraRig.js';
-import { resolveStatsVisibility } from '../tools/flowboard/js/vis/view/StatsView.js';
-import { buildMinimapModel } from '../tools/flowboard/js/vis/MinimapHUD.js';
-import { computeDrivingStatus, applyFreshnessToStatus } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
+import { resolveStatsVisibility, statsViewportMode, resolveStatsEffectiveVisibility } from '../tools/flowboard/js/vis/view/StatsView.js';
+import { buildMinimapModel, isValidMinimapEdge } from '../tools/flowboard/js/vis/MinimapHUD.js';
+import { computeDrivingStatus, applyFreshnessToStatus, muTone, hasValidEgo, normalizeFreshness, behaviorInfo, oddInfo } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
 
 let pass = 0, fail = 0;
 function ok(name, cond, extra = '') {
@@ -163,10 +164,10 @@ function near(a, b, eps = 1e-9) { return Math.abs(a - b) <= eps; }
   ok('无 store 空态等待自车', buildMinimapModel(null).emptyReason === '等待自车数据');
   ok('无 ego 不拿原点冒充', buildMinimapModel({ entities: [{ x: 0, y: 0 }] }).emptyReason === '等待自车数据');
   ok('有 ego 无路网无实体诚实空态',
-    buildMinimapModel({ ego: { x: 0, y: 0 }, entities: [] }).emptyReason === '暂无路网数据');
+    buildMinimapModel({ ego: { x: 0, y: 0, heading: 0 }, entities: [] }).emptyReason === '暂无路网数据');
   const m = buildMinimapModel({
     ego: { x: 0, y: 0, heading: 0 },
-    roadNetwork: { edges: [{}, {}] },
+    roadNetwork: { edges: [{ nodes: [[-50, 0], [50, 0]] }, { nodes: [[0, -50], [0, 50]] }] },
     entities: [
       { x: 10, y: 0, type: 'vehicle' },
       { x: NaN, y: 0, type: 'vehicle' },
@@ -207,6 +208,217 @@ function near(a, b, eps = 1e-9) { return Math.abs(a - b) <= eps; }
              entities: [{ x: 12, y: 0, type: 'vehicle', speed: 0, vx: 0, vy: 0 }] },
   }, 'stale');
   ok('stale 不洗白碰撞风险 bad', danger.risk.tone === 'bad');
+}
+
+
+/* ── R2 M1 太阳位置所有权：ego(5000,·) 光源 ≈ ego + dir×120 ── */
+{
+  const dir = { x: 0.6, y: 0.8, z: 0 };
+  const placed = sunPositionForEgo({ x: 5000, y: 200, z: 0 }, dir);
+  ok('M1 ego x=5000 光源跟随 ego 不回原点',
+    near(placed.position[0], 5000 + 0.6 * SUN_SHADOW_RADIUS, 1e-6) &&
+    near(placed.position[1], 0.8 * SUN_SHADOW_RADIUS, 1e-6) &&
+    near(placed.target[0], 5000) && near(placed.target[2], 200));
+  ok('M1 夜晚 dir.y<0 钳低角度不翻面',
+    sunPositionForEgo({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 }).position[1] > 0);
+  ok('M1 非有限 ego/dir 返回 null 不写 NaN',
+    sunPositionForEgo({ x: NaN, y: 0 }, dir) === null &&
+    sunPositionForEgo({ x: 0, y: 0 }, { x: NaN, y: 1, z: 0 }) === null);
+  const sun = { position: { x: 0, y: 0, z: 0, set(x, y, z) { this.x = x; this.y = y; this.z = z; } },
+    target: { position: { x: 0, y: 0, z: 0, set(x, y, z) { this.x = x; this.y = y; this.z = z; } },
+              updateMatrixWorld() {} },
+    shadow: { camera: { updateProjectionMatrix() {} } },
+    userData: { sunDirection: dir } };
+  ok('M1 updateSunShadow 集成探针 ego(5000) 光源≈ego+dir×120',
+    updateSunShadow({ sun }, { x: 5000, y: 0, z: 0 }) === true &&
+    near(sun.position.x, 5000 + 72, 1e-6) && near(sun.target.position.x, 5000));
+  ok('M1 毒化 ego 不动光源', updateSunShadow({ sun }, { x: Infinity, y: 0 }) === false &&
+    near(sun.position.x, 5000 + 72, 1e-6));
+}
+
+/* ── R2 M2 原型链键毒化 ── */
+{
+  for (const key of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+    const spec = tierSpec(key, 2);
+    ok(`M2 tierSpec('${key}') 回退 medium 不毒化`,
+      spec.tier === 'medium' && Number.isFinite(spec.pixelRatio) && spec.shadowSize === 2048);
+    const env = resolveEnvironmentParams(key, key, 20000);
+    ok(`M2 environment('${key}') 回退 noon/clear 全有限`,
+      env.timeOfDay === 'noon' && env.weather === 'clear' &&
+      Number.isFinite(env.angle) && Number.isFinite(env.sunIntensity) &&
+      Number.isFinite(env.fogDensity) && Number.isFinite(env.envIntensity));
+  }
+  ok('M2 isPerfTier 原型键为假', !isPerfTier('constructor') && isPerfTier('high'));
+  ok('M2 behaviorInfo CONSTRUCTOR 不取原型链',
+    behaviorInfo('CONSTRUCTOR').label === 'CONSTRUCTOR' && behaviorInfo('__proto__').tone === 'info');
+  const odd = oddInfo({ weather: 'constructor', lighting: 'toString' }, null);
+  ok('M2 oddInfo 原型键天气/时段不产 undefined 标签',
+    odd.items.every((it) => typeof it.label === 'string' && it.label.length > 0));
+  ok('M2 setResolutionScale NaN 自愈回 1',
+    setResolutionScale(null, null, NaN) === 1 && getResolutionScale() === 1);
+  setResolutionScale(null, null, 0.5);
+  ok('M2 resetResolutionScale 复位', resetResolutionScale() === 1 && getResolutionScale() === 1);
+  ok('M2 夜晚 envIntensity 压暗到 0.12',
+    near(nightDimming(1).envIntensity, 0.12) && nightDimming(0).envIntensity === 1 &&
+    nightDimming(NaN).envIntensity === 1 &&
+    resolveEnvironmentParams('night', 'clear', 20000).ambientIntensity <
+    resolveEnvironmentParams('noon', 'clear', 20000).ambientIntensity * 0.3);
+}
+
+/* ── R2 M3 PHM 计数残留 ── */
+{
+  const mk = () => new PhmController({ warmupMs: 0 });
+  // ultra 到界低帧计数清零：升档后一窗不误降
+  let phm = mk();
+  for (let i = 1; i <= 10; i++) phm.sample({ fps: 5, nowMs: i * 1000, tier: 'ultra', ceiling: 'high' });
+  ok('M3 ultra 到界低帧计数清零', phm.snapshot().consecutiveLow === 0);
+  ok('M3 升回 low 后第一低窗不误降',
+    phm.sample({ fps: 5, nowMs: 11000, tier: 'low', ceiling: 'high' }) === null);
+  // 上限到界高帧计数清零：降档后不绕过迟滞升回
+  phm = mk();
+  for (let i = 1; i <= 15; i++) phm.sample({ fps: 90, nowMs: i * 1000, tier: 'medium', ceiling: 'medium' });
+  ok('M3 上限到界高帧计数清零', phm.snapshot().consecutiveHigh === 0);
+  let up = null;
+  for (let i = 16; i <= 24; i++) up = phm.sample({ fps: 90, nowMs: i * 1000, tier: 'low', ceiling: 'medium' }) || up;
+  ok('M3 降档后仍需满 10 窗才升', up === null);
+  // resetCounts + 宽限
+  phm = mk();
+  phm.sample({ fps: 5, nowMs: 1000, tier: 'high', ceiling: 'high' });
+  phm.sample({ fps: 5, nowMs: 2000, tier: 'high', ceiling: 'high' });
+  phm.resetCounts(2000, 2000);
+  ok('M3 resetCounts 清计数', phm.snapshot().consecutiveLow === 0);
+  ok('M3 宽限内不判定', phm.sample({ fps: 5, nowMs: 3000, tier: 'high', ceiling: 'high' }) === null &&
+    phm.snapshot().consecutiveLow === 0);
+  ok('M3 宽限后重新计数', phm.sample({ fps: 5, nowMs: 5000, tier: 'high', ceiling: 'high' }) === null &&
+    phm.snapshot().consecutiveLow === 1);
+  ok('M5 PHM 阈值单源', PHM_DEFAULTS.lowFps === 30 && PHM_DEFAULTS.highFps === 55 &&
+    new PhmController().snapshot().downgradeWindows === PHM_DEFAULTS.downgradeWindows);
+}
+
+/* ── R2 M4 相机非有限守卫 ── */
+{
+  const pose = followPose('chase', { x: NaN, y: Infinity, z: NaN }, NaN);
+  ok('M4 followPose 非有限输入全有限输出',
+    pose.pos.every(Number.isFinite) && pose.look.every(Number.isFinite));
+  ok('M4 transitionEase NaN 回 0', transitionEase(NaN) === 0);
+}
+
+/* ── R2 M5/M6 读数与上报 ── */
+{
+  const passes = getComposerPassState(
+    { passes: [{ enabled: true, constructor: { name: 'RenderPass' } }] },
+    tierSpec('low', 1));
+  ok('M5 low 档 passes 标注 bypassed', passes[0].bypassed === true &&
+    passes[0].effectiveEnabled === false && passes[0].enabled === true);
+  const passesHigh = getComposerPassState(
+    { passes: [{ enabled: true, constructor: { name: 'RenderPass' } }] },
+    tierSpec('high', 1));
+  ok('M5 high 档 passes 不 bypass', passesHigh[0].bypassed === false &&
+    passesHigh[0].effectiveEnabled === true);
+  const tracker = new ReportFailureTracker({ warnIntervalMs: 60000 });
+  ok('M6 首次失败告警', tracker.recordFailure(0, new Error('down')) === true);
+  ok('M6 限频内不重复告警但计数', tracker.recordFailure(1000, new Error('down')) === false &&
+    tracker.snapshot().consecutiveFailures === 2);
+  ok('M6 限频过后再次告警', tracker.recordFailure(61000, new Error('down')) === true);
+  tracker.recordSuccess();
+  ok('M6 成功清零连续失败', tracker.snapshot().consecutiveFailures === 0 &&
+    tracker.snapshot().totalFailures === 3);
+}
+
+/* ── R2 M8/M9 有效 ego / μ / freshness ── */
+{
+  const badEgo = computeDrivingStatus({
+    scene: { ego: { x: NaN, y: 0, heading: 0, speed: 10 }, entities: [] },
+  }, 'live');
+  ok('M8 坐标非有限 ego 不报畅通绿', badEgo.risk.tone === 'idle' && badEgo.risk.label === '前方未知');
+  const noHeading = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, speed: 10 }, entities: [] },
+  }, 'live');
+  ok('M8 无 heading 不报畅通绿', noHeading.risk.tone === 'idle');
+  ok('M8 hasValidEgo 判定', hasValidEgo({ x: 0, y: 0, heading: 0 }) &&
+    !hasValidEgo({ x: 0, y: 0 }) && !hasValidEgo(null));
+  ok('M8 muTone 未知 idle/湿滑 warn/良好 ok',
+    muTone(null) === 'idle' && muTone(NaN) === 'idle' && muTone('0.9') === 'idle' &&
+    muTone(0) === 'idle' && muTone(0.5) === 'warn' && muTone(0.9) === 'ok');
+  const muStr = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, heading: 0, mu_scale: '0.9' }, entities: [] },
+  }, 'live');
+  ok('M8 μ 字符串不收、μ=— idle', muStr.muText === 'μ=—' && muStr.muTone === 'idle');
+  const muOk = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, heading: 0, mu_scale: 0.9 }, entities: [] },
+  }, 'stale');
+  ok('M9 stale μ 降级加前缀不报绿', muOk.muTone === 'warn' && muOk.muText.startsWith('最后已知·μ='));
+  const infoStale = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10 }, entities: [] },
+    behavior: { state: 'FOLLOW' },
+  }, 'stale');
+  ok('M9 info 语义 stale 加最后已知前缀',
+    infoStale.behavior.label.startsWith('最后已知·') && infoStale.behavior.tone === 'info');
+  ok('M9 空/非法 freshness 按 unknown',
+    normalizeFreshness('') === 'unknown' && normalizeFreshness('bogus') === 'unknown' &&
+    normalizeFreshness(null) === 'unknown' && normalizeFreshness('live') === 'live');
+  const emptyFresh = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10 }, entities: [] },
+  }, '');
+  ok('M9 显式空 freshness 不报绿', emptyFresh.freshness === 'unknown' &&
+    emptyFresh.risk.tone === 'idle' && emptyFresh.risk.label.startsWith('最后已知·'));
+  const bogusFresh = applyFreshnessToStatus(
+    computeDrivingStatus({ scene: { ego: { x: 0, y: 0, heading: 0 }, entities: [] } }, 'live'),
+    'constructor');
+  ok('M9 非法 freshness apply 按 unknown', bogusFresh.freshness === 'unknown' &&
+    bogusFresh.risk.tone === 'idle');
+}
+
+/* ── R2 M10 StatsView 小窗 ── */
+{
+  ok('M10 小窗 compact 判定', statsViewportMode(900) === 'compact' &&
+    statsViewportMode(1100) === 'compact' && statsViewportMode(1101) === 'full' &&
+    statsViewportMode(NaN) === 'full');
+  const small = resolveStatsEffectiveVisibility({ visible: true, viewportWidth: 900 });
+  ok('M10 小窗打开态有效可见（紧凑形态）', small.visible === true && small.compact === true);
+  const smallOff = resolveStatsEffectiveVisibility({ visible: false, viewportWidth: 900 });
+  ok('M10 小窗关闭态不可见', smallOff.visible === false);
+}
+
+/* ── R2 M11 小地图几何/range/heading/stale ── */
+{
+  ok('M11 假边不算有路', !isValidMinimapEdge({}) && !isValidMinimapEdge({ nodes: [[0, 0]] }) &&
+    !isValidMinimapEdge({ nodes: [[0, 0], [0, 0]] }) &&
+    !isValidMinimapEdge({ nodes: [['0', '0'], ['1', '1']] }) &&
+    isValidMinimapEdge({ nodes: [[0, 0], [10, 0]] }));
+  const fake = buildMinimapModel({
+    ego: { x: 0, y: 0, heading: 0 },
+    roadNetwork: { edges: [{}, {}] }, entities: [],
+  });
+  ok('M11 只有假边进诚实空态', fake.hasRoads === false && fake.emptyReason === '暂无路网数据');
+  const real = buildMinimapModel({
+    ego: { x: 0, y: 0, heading: 0 },
+    roadNetwork: { edges: [{ nodes: [[-50, 0], [50, 0]] }] }, entities: [],
+  });
+  ok('M11 真实 edge 算有路', real.hasRoads === true && real.validEdgeCount === 1 &&
+    real.emptyReason === null);
+  const nanRange = buildMinimapModel({
+    ego: { x: 0, y: 0, heading: 0 },
+    roadNetwork: { edges: [{ nodes: [[-50, 0], [50, 0]] }] },
+    entities: [{ x: 10, y: 0, type: 'vehicle' }],
+  }, NaN);
+  ok('M11 NaN range 回退默认不吞实体', nanRange.range === 120 && nanRange.entities.length === 1);
+  const nanHeading = buildMinimapModel({
+    ego: { x: 0, y: 0, heading: NaN },
+    roadNetwork: { edges: [{ nodes: [[-50, 0], [50, 0]] }] }, entities: [],
+  });
+  ok('M11 heading 非有限进等待空态', nanHeading.emptyReason === '等待自车数据');
+  const staleMap = buildMinimapModel({
+    ego: { x: 0, y: 0, heading: 0 },
+    roadNetwork: { edges: [{ nodes: [[-50, 0], [50, 0]] }] }, entities: [],
+  }, 120, 'stale');
+  ok('M11/⑥ stale 小地图最后已知标注', staleMap.stale === true &&
+    staleMap.label.includes('最后已知'));
+  const bogusFresh = buildMinimapModel({
+    ego: { x: 0, y: 0, heading: 0 },
+    roadNetwork: { edges: [{ nodes: [[-50, 0], [50, 0]] }] }, entities: [],
+  }, 120, 'bogus');
+  ok('M11 非法 freshness 按 unknown 降级', bogusFresh.freshness === 'unknown' && bogusFresh.stale);
 }
 
 console.log(`\n=== vis_render_hud: ${pass} pass, ${fail} fail ===`);

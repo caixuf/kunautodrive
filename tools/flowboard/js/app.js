@@ -2038,19 +2038,9 @@ function setDriveHud(on, opts) {
 
 function toggleDriveHud() { setDriveHud(!driveHudOn, null); }
 
-/* 绿色语义（tone-ok）芯片文案随新鲜度降级：陈旧/断连/校验中时
- * 「前方畅通/L3 激活」只是最后已知值，文案加限定、颜色由
- * style.css body[data-freshness] 同步转色；demo 加演示限定。
- * 非 ok 文案（告警类）不加限定——告警在陈旧时同样要醒目。 */
-function _dhFreshLabel(label, tone) {
-  if (tone !== 'ok' || !label) return label;
-  var st = _freshnessResult && _freshnessResult.state;
-  if (st === 'stale' || st === 'disconnected' || st === 'unknown') {
-    return '最后已知·' + label;
-  }
-  if (st === 'demo') return '演示·' + label;
-  return label;
-}
+/* 新鲜度降级单口径：computeDrivingStatus(metrics, freshness) 纯函数层
+ * 统一加最后已知前缀/降色（DrivingStatus.applyFreshnessToStatus），
+ * app.js 不再外层 _dhFreshLabel 二次加工，避免双口径/双前缀。 */
 
 function _dhChip(id, text, tone) {
   var el = document.getElementById(id);
@@ -2174,7 +2164,8 @@ function updateDriveHud(force) {
   var hud = document.getElementById('drive-hud');
   if (!hud) return;
 
-  var st = computeDrivingStatus(topoData && topoData.metrics);
+  var st = computeDrivingStatus(topoData && topoData.metrics,
+    _freshnessResult ? _freshnessResult.state : 'unknown');
   if (!st.hasData) {
     // 无数据时绿色语义芯片不许停留在初始 HTML 的「前方畅通/μ=1.00」：
     // 明确降为 idle 占位（demo/断连无数据面同样适用）。
@@ -2201,8 +2192,8 @@ function updateDriveHud(force) {
       (st.commandSpeed !== null ? ' · 指令 ' + (st.commandSpeed * 3.6).toFixed(0) : ''));
 
   /* 决策 / 控制 / 驾驶模式 chip */
-  _dhChip('dh-beh', _dhFreshLabel(st.behavior.label, st.behavior.tone), st.behavior.tone);
-  _dhChip('dh-ctl', _dhFreshLabel(st.control.label, st.control.tone), st.control.tone);
+  _dhChip('dh-beh', st.behavior.label, st.behavior.tone);
+  _dhChip('dh-ctl', st.control.label, st.control.tone);
   var tlEl = document.getElementById('dh-tl');
   if (tlEl) {
     if (st.trafficLight && st.trafficLight.visible) {
@@ -2220,7 +2211,7 @@ function updateDriveHud(force) {
   if (torEl) {
     if (st.tor && st.tor.state && st.tor.state !== 'OFF') {
       torEl.style.display = '';
-      _dhChip('dh-tor', _dhFreshLabel(st.tor.label, st.tor.tone), st.tor.tone);
+      _dhChip('dh-tor', st.tor.label, st.tor.tone);
       if (st.tor.state === 'TOR_REQUESTED') torEl.classList.add('dh-tor-alert');
       else if (st.tor.state === 'MRM') torEl.classList.add('dh-tor-mrm');
     } else {
@@ -2254,9 +2245,10 @@ function updateDriveHud(force) {
   _dhWidth('dh-brk', st.brake);
   _ldSet('dh-steer', (st.steerDeg >= 0 ? '+' : '') + st.steerDeg.toFixed(1) + '°');
   _ldSet('dh-att', st.attitudeText || 'P +0.0° · R +0.0°');
-  _dhChip('dh-mu', _dhFreshLabel(st.muText || 'μ=1.00', st.isSlippery ? 'warn' : 'ok'), st.isSlippery ? 'warn' : 'ok');
+  /* μ 未知 idle 不报绿、无 1.00 fallback（纯函数 muTone 单源） */
+  _dhChip('dh-mu', st.muText, st.muTone);
   var muEl = document.getElementById('dh-mu');
-  if (muEl && st.isSlippery) muEl.classList.add('dh-mu-alert');
+  if (muEl) muEl.classList.toggle('dh-mu-alert', !!st.isSlippery);
 
   /* M5 规划场景/阶段徽章 + 定位模态 + P2P 4阶段进度 + BEV 感知目标数 */
   _ldSet('dh-scenario-stage', st.scenarioStageText || 'LANE_FOLLOW · CRUISE');
@@ -2301,7 +2293,7 @@ function updateDriveHud(force) {
   }
 
   /* 前车 / TTC */
-  _dhChip('dh-risk', _dhFreshLabel(st.risk.label, st.risk.tone), st.risk.tone);
+  _dhChip('dh-risk', st.risk.label, st.risk.tone);
   _ldSet('dh-src', '源: ' + st.perceptionSource);
   var lead = st.lead;
   _ldSet('dh-gap', lead ? lead.gap.toFixed(1) + ' m' : '—');
@@ -2310,7 +2302,7 @@ function updateDriveHud(force) {
   _dhWidth('dh-ttc-fill', (lead && Number.isFinite(lead.ttc)) ? lead.ttc / _DH_TTC_FULL_S : 1);
 
   /* ODD 环境提示 */
-  _dhChip('dh-odd', _dhFreshLabel(st.odd.label, st.odd.tone), st.odd.tone);
+  _dhChip('dh-odd', st.odd.label, st.odd.tone);
   var oddEl = document.getElementById('dh-odd-items');
   if (oddEl) {
     var sig = st.odd.items.map(function(it) { return it.tone + ':' + it.label; }).join('|');

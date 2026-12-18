@@ -22,9 +22,12 @@ export const CAMERA_TRANSITION_MS = 600;
  * heading 为已平滑航向；ez 为 three z（=-ENU y，调用方换算）。
  */
 export function followPose(mode, ego, heading) {
-  const ex = ego ? ego.x : 0;
-  const ez = ego ? -(ego.y) : 0; // exempt: ENU→THREE 换算实现本身
+  /* 非有限输入守卫：NaN ego/heading 不许进位姿（旧实现 NaN 直达
+   * camera.position，之后所有过渡起点全 NaN、画面永久丢失）。 */
+  const ex = ego && Number.isFinite(ego.x) ? ego.x : 0;
+  const ez = ego && Number.isFinite(ego.y) ? -(ego.y) : 0; // exempt: ENU→THREE 换算实现本身
   const eg = ego && Number.isFinite(ego.z) ? ego.z : 0;
+  heading = Number.isFinite(heading) ? heading : 0;
   const fwdX = Math.cos(heading); // exempt: 相机相对 ego 位姿
   const fwdZ = -Math.sin(heading); // exempt: 相机相对 ego 位姿
   switch (mode) {
@@ -61,7 +64,7 @@ export function followPose(mode, ego, heading) {
 
 /** 过渡缓动（smoothstep）：0→1 两端速度为零，切换不顿挫。 */
 export function transitionEase(t) {
-  const x = Math.max(0, Math.min(1, t));
+  const x = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0;
   return x * x * (3 - 2 * x);
 }
 
@@ -137,10 +140,20 @@ export function createCameraRig(canvas) {
   let _orbitPrevEgo = null;
 
   function update(ego, roadGroup, now) {
-    let ex = ego ? ego.x : 0;
-    const ez = ego ? -(ego.y) : 0;
-    const ehRaw = ego ? ego.heading || 0 : 0;
-    const eg = ego ? ego.z || 0 : 0;
+    let ex = ego && Number.isFinite(ego.x) ? ego.x : 0;
+    const ez = ego && Number.isFinite(ego.y) ? -(ego.y) : 0;
+    const ehRaw = ego && Number.isFinite(ego.heading) ? ego.heading : 0;
+    const eg = ego && Number.isFinite(ego.z) ? ego.z : 0;
+    /* 毒化自愈：相机位姿/平滑航向一旦非有限，重置到 ego 附近，
+     * 不让 NaN 沿过渡与 OrbitControls 永久传播。 */
+    if (!Number.isFinite(camera.position.x) || !Number.isFinite(camera.position.y) ||
+        !Number.isFinite(camera.position.z)) {
+      camera.position.set(ex - 9, eg + 3, ez);
+      _transition = null;
+      _lastLook = null;
+    }
+    if (!Number.isFinite(_camSH)) { _camSH = ehRaw; _camInit = true; }
+    if (_lastLook && _lastLook.some((v) => !Number.isFinite(v))) _lastLook = null;
     const mapTargetX = ego && Number.isFinite(ego.mapViewTargetX) ? ego.mapViewTargetX : ex;
     const mapTargetZ = ego && Number.isFinite(ego.mapViewTargetY) ? -ego.mapViewTargetY : ez;
     const mapTargetY = ego && Number.isFinite(ego.mapViewTargetZ) ? ego.mapViewTargetZ : eg;
@@ -149,15 +162,13 @@ export function createCameraRig(canvas) {
     /* 帧间 dt：调用方传 performance.now()（毫秒）。旧实现把毫秒差
      * 直接当秒，dt 恒被钳到 0.1，heading 平滑系数恒为 0.70/帧，
      * 与帧率强耦合（144Hz 转向跟随比 30Hz 快近 5 倍）。统一换算秒。 */
-    const tMs = (now != null && now > 0) ? now : 0;
+    const tMs = (Number.isFinite(now) && now > 0) ? now : _camLastT;
     const dt = _camLastT > 0 ? Math.min(0.1, Math.max(0.001, (tMs - _camLastT) / 1000)) : 0.016;
     _camLastT = tMs;
     if (!_camInit) { _camSH = ehRaw; _camInit = true; }
     const alpha = 1 - Math.exp(-12 * dt);
-    /* heading 最短角插值 */
-    let dh = ehRaw - _camSH;
-    while (dh > Math.PI) dh -= 2 * Math.PI;
-    while (dh < -Math.PI) dh += 2 * Math.PI;
+    /* heading 最短角插值（atan2 归一，大角度差也不逐圈 while） */
+    const dh = Math.atan2(Math.sin(ehRaw - _camSH), Math.cos(ehRaw - _camSH)); // exempt: 航向差最短角归一，非朝向→rotationY 换算
     _camSH += dh * alpha;
     const sEH = _camSH;
 
@@ -249,6 +260,9 @@ export function createCameraRig(canvas) {
           needsControlSnap = false;
         }
         orbitControls.update();
+        /* 拖拽后同步 _lastLook：切回跟随模式的过渡起点必须是
+         * 当前注视点，旧实现停留在进入 map 前的旧值导致过渡跳变。 */
+        _lastLook = [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z];
         break;
       }
       case 'orbit': {
@@ -289,6 +303,7 @@ export function createCameraRig(canvas) {
         }
         _orbitPrevEgo = { x: ex, y: eg, z: ez };
         orbitControls.update();
+        _lastLook = [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z];
         break;
       }
     }
@@ -305,16 +320,20 @@ export function createCameraRig(canvas) {
      * 当前相机位姿只换目标）不插值。过渡起点取上一帧实际位姿，
      * 起点时刻取上一帧时间，首个新帧即推进一帧的量。 */
     if (followPose(mode, null, 0) || mode === 'map') {
-      _transition = {
-        startMs: _camLastT,
-        fromPos: [camera.position.x, camera.position.y, camera.position.z],
-        fromLook: _lastLook ? [..._lastLook]
-          : [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z],
-      };
+      const fromPos = [camera.position.x, camera.position.y, camera.position.z];
+      const fromLook = (_lastLook && _lastLook.every(Number.isFinite)) ? [..._lastLook]
+        : [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z];
+      _transition = (fromPos.every(Number.isFinite) && fromLook.every(Number.isFinite))
+        ? { startMs: _camLastT, fromPos, fromLook }
+        : null;  // 起点毒化时瞬切到位，不插值 NaN
     } else {
       _transition = null;
     }
-    if (prevMode === 'bev') camera.up.set(0, 1, 0);
+    /* top/bev 的 up 是车头前向：切 orbit/map/跟随时必须复位 (0,1,0)，
+     * 旧实现只复位 bev，top→orbit 画面滚转且 OrbitControls 极轴错位。 */
+    if (prevMode === 'bev' || prevMode === 'top' || mode === 'orbit' || mode === 'map') {
+      camera.up.set(0, 1, 0);
+    }
     orbitControls.enabled = (mode === 'map' || mode === 'orbit') && !_transition;
     orbitControls.enableRotate = (mode !== 'map');
     return true;
@@ -325,8 +344,13 @@ export function createCameraRig(canvas) {
 
   function dispose() {
     if (typeof orbitControls.dispose === 'function') orbitControls.dispose();
+    orbitControls.enabled = false;
     _transition = null;
     _orbitPrevEgo = null;
+    _lastLook = null;
+    _camInit = false;
+    _camLastT = 0;
+    camera.up.set(0, 1, 0);
   }
 
   /* 当前活动相机：BEV 模式用正交相机，其余用透视相机。渲染循环据此选择
@@ -355,7 +379,7 @@ export function createCameraRig(canvas) {
   /* 更新正交相机视锥：按画布宽高比与可视范围（userData.viewMeters）计算，
    * 使纵向始终覆盖 viewMeters 米、横向随比例扩展，俯视比例不拉伸。 */
   function resize(w, h) {
-    const aspect = (h && h > 0) ? w / h : 1;
+    const aspect = (Number.isFinite(w) && Number.isFinite(h) && h > 0) ? w / h : 1;
     const m = bevCamera.userData.viewMeters || 150;
     bevCamera.top = m / 2;
     bevCamera.bottom = -m / 2;
@@ -366,6 +390,7 @@ export function createCameraRig(canvas) {
 
   function reset(roadGroup) {
     _transition = null;
+    camera.up.set(0, 1, 0);
     // mapControls 已合并到 orbitControls，无需重复 reset
     needsControlSnap = (mode === 'map' || mode === 'orbit');
     mapAutoFollow = (mode === 'map');

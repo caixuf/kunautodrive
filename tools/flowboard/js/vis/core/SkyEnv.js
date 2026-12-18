@@ -28,7 +28,7 @@ const TIME_SLOTS = {
   day:       { angle: 0.25,  label: 'day',      skyTop: 0x1d4ed8, skyBot: 0x60a5fa, horizonColor: 0xbfdbfe, sunColor: 0xffffff, moonColor: 0xdde8f0, sunIntensity: 2.2,  fogDensity: 0.0007, ambIntensity: 0.85, nightFactor: 0.0 },
   afternoon: { angle: 0.36,  label: 'afternoon',skyTop: 0x2563eb, skyBot: 0x93c5fd, horizonColor: 0xffedd5, sunColor: 0xfff5db, moonColor: 0xdde8f0, sunIntensity: 2.0,  fogDensity: 0.0016, ambIntensity: 0.75, nightFactor: 0.0 },
   dusk:      { angle: 0.46,  label: 'dusk',     skyTop: 0x311042, skyBot: 0x9d174d, horizonColor: 0xf43f5e, sunColor: 0xff5400, moonColor: 0xdde8f0, sunIntensity: 1.2,  fogDensity: 0.0035, ambIntensity: 0.50, nightFactor: 0.15 },
-  night:     { angle: 0.72,  label: 'night',    skyTop: 0x050814, skyBot: 0x0f172a, horizonColor: 0x1e293b, sunColor: 0x1e293b, moonColor: 0xe0e7ff, sunIntensity: 0.15, fogDensity: 0.0055, ambIntensity: 0.35, nightFactor: 1.0 },
+  night:     { angle: 0.72,  label: 'night',    skyTop: 0x050814, skyBot: 0x0f172a, horizonColor: 0x1e293b, sunColor: 0x1e293b, moonColor: 0xe0e7ff, sunIntensity: 0.15, fogDensity: 0.0055, ambIntensity: 0.14, nightFactor: 1.0 },
 };
 
 // ═══════════════════════════════════════════════════════════
@@ -76,9 +76,24 @@ function _lerpHex(a, b, t) {
  * 密度封顶 1.73/30（等效能见度下限 30m），防后端低能见度与天气
  * 倍率双重叠加把画面糊成纯色。
  */
+/**
+ * 夜晚压暗纯映射：nightFactor 0→1 时环境贴图强度 1→0.12。
+ * scene.environment 是白天烘的 PMREM，不随夜晚压暗的话地面/树冠
+ * 等 PBR 材质夜里仍吃满白天环境光——天空黑了地面还亮的真因。
+ */
+export function nightDimming(nightFactor) {
+  const nf = Number.isFinite(nightFactor)
+    ? Math.max(0, Math.min(1, nightFactor)) : 0;
+  return { nightFactor: nf, envIntensity: 1 - 0.88 * nf };
+}
+
 export function resolveEnvironmentParams(timeOfDay, weather, visibilityM) {
-  const appliedTime = TIME_SLOTS[timeOfDay] ? timeOfDay : 'noon';
-  const appliedWeather = WEATHER_MODES[weather] ? weather : 'clear';
+  /* hasOwn 守卫：'constructor' 等原型链键不是时段/天气，旧实现取到
+   * Object 构造器后 angle=undefined，NaN 沿过渡状态机毒化全部光照。 */
+  const appliedTime = (typeof timeOfDay === 'string' && Object.hasOwn(TIME_SLOTS, timeOfDay))
+    ? timeOfDay : 'noon';
+  const appliedWeather = (typeof weather === 'string' && Object.hasOwn(WEATHER_MODES, weather))
+    ? weather : 'clear';
   const t = TIME_SLOTS[appliedTime];
   const w = WEATHER_MODES[appliedWeather];
   const vis = Number.isFinite(visibilityM) && visibilityM > 0 ? visibilityM : null;
@@ -103,6 +118,7 @@ export function resolveEnvironmentParams(timeOfDay, weather, visibilityM) {
     cloudDensity: w.cloudDensity,
     cloudDarkness: w.cloudDarkness,
     nightFactor: t.nightFactor || 0,
+    envIntensity: nightDimming(t.nightFactor || 0).envIntensity,
     rainRate: w.rainRate,
     snowRate: w.snowRate,
   };
@@ -465,21 +481,24 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   let _lightningFlash = 0.0;
 
   // ── 太阳与月亮方向计算 ──
-  function _setSunPosition(angle) {
-    const a = angle * TAU;
+  function _setSunDirection(angle) {
+    const safeAngle = Number.isFinite(angle) ? angle : 0.25;
+    const a = safeAngle * TAU;
     const r = 120;
     const x = Math.cos(a) * r;
     const y = Math.sin(a) * r;
     const z = 35;
-    sun.position.set(x, Math.max(y, -15), z);
+    /* 所有权钉死：SkyEnv 只写方向（天空 uniform + sunDirection），
+     * 绝不写 sun.position——光源位置唯一写者是
+     * Lighting.updateSunShadow（ego + 方向×120）。旧实现在这里把
+     * sun.position 写回原点附近绝对坐标，且 tick 顺序在
+     * updateSunShadow 之后，ego 远离原点时阴影光源离车数公里。 */
     skyMat.uniforms.uSunDirection.value.set(x, y, z).normalize();
-    /* 太阳方向单一真相源：Lighting.updateSunShadow 沿此方向放光源，
-     * 阴影方向与天空太阳盘一致，不再被固定偏移覆盖。 */
     const _dl = Math.hypot(x, y, z) || 1;
     sun.userData.sunDirection = { x: x / _dl, y: y / _dl, z: z / _dl };
 
     // 月亮处于太阳反面偏南偏高处
-    const ma = (angle + 0.5) * TAU;
+    const ma = (safeAngle + 0.5) * TAU;
     const mx = Math.cos(ma) * r;
     const my = Math.max(15, Math.sin(ma) * r * 0.85);
     const mz = -50;
@@ -509,7 +528,37 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
       cloudDensity: params.cloudDensity,
       cloudDarkness: params.cloudDarkness,
       nightFactor: params.nightFactor,
+      envIntensity: params.envIntensity,
     };
+  }
+
+  /* 环境贴图强度随夜晚压暗（地面/树冠等 PBR 材质的夜亮真因）。
+   * three 新版有 scene.environmentIntensity 直接用；旧版遍历材质
+   * envMapIntensity（原值缓存 userData，只在变化>0.02 或每秒补刷
+   * 时遍历，覆盖夜里新建的材质）。 */
+  let _appliedEnvIntensity = null;
+  let _envApplyElapsed = 0;
+  function _applyEnvIntensity(value, force = false) {
+    const v = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
+    if (!force && _appliedEnvIntensity !== null &&
+        Math.abs(v - _appliedEnvIntensity) < 0.02) return;
+    _appliedEnvIntensity = v;
+    if ('environmentIntensity' in scene) {
+      scene.environmentIntensity = v;
+      return;
+    }
+    const seen = new Set();
+    scene.traverse((o) => {
+      const mats = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+      for (const m of mats) {
+        if (!m || seen.has(m) || typeof m.envMapIntensity !== 'number') continue;
+        seen.add(m);
+        if (m.userData.__kunEnvBase === undefined) {
+          m.userData.__kunEnvBase = Number.isFinite(m.envMapIntensity) ? m.envMapIntensity : 1;
+        }
+        m.envMapIntensity = m.userData.__kunEnvBase * v;
+      }
+    });
   }
 
   function _writeCurrent() {
@@ -522,11 +571,12 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     skyMat.uniforms.uCloudDensity.value = c.cloudDensity;
     skyMat.uniforms.uCloudDarkness.value = c.cloudDarkness;
     skyMat.uniforms.uNightFactor.value = c.nightFactor;
-    _setSunPosition(c.angle);
+    _setSunDirection(c.angle);
     sun.color.copy(c.sunColor);
     sun.intensity = c.sunIntensity;
     ambient.intensity = c.ambientIntensity;
     if (hemi) hemi.intensity = c.hemiIntensity;
+    _applyEnvIntensity(c.envIntensity);
     if (scene.fog) {
       scene.fog.density = c.fogDensity;
       scene.fog.color.copy(c.skyBot);
@@ -553,8 +603,18 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     c.sunColor.lerp(t.sunColor, alpha);
     c.moonColor.lerp(t.moonColor, alpha);
     for (const k of ['sunIntensity', 'ambientIntensity', 'hemiIntensity',
-                     'fogDensity', 'cloudDensity', 'cloudDarkness', 'nightFactor']) {
+                     'fogDensity', 'cloudDensity', 'cloudDarkness', 'nightFactor',
+                     'envIntensity']) {
       c[k] += (t[k] - c[k]) * alpha;
+    }
+    /* NaN 自愈：任一状态被毒化（非法输入/外部写入）直接 snap 到
+     * 目标，不让 NaN 沿指数趋近永久传播（NaN 永远趋近不了）。 */
+    const numericKeys = ['angle', 'sunIntensity', 'ambientIntensity', 'hemiIntensity',
+      'fogDensity', 'cloudDensity', 'cloudDarkness', 'nightFactor', 'envIntensity'];
+    if (numericKeys.some((k) => !Number.isFinite(c[k]) || !Number.isFinite(t[k]))) {
+      _current = _paramsToCurrent(_target);
+      _writeCurrent();
+      return;
     }
     /* 足够接近直接 snap，避免无限趋近的残余漂移 */
     if (Math.abs(dAngle) < 0.0005 &&
@@ -600,7 +660,7 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   /** 设置天气（8 大天气模式） */
   function setWeather(mode) {
     _requestedWeather = mode;
-    _weather = WEATHER_MODES[mode] ? mode : 'clear';
+    _weather = (typeof mode === 'string' && Object.hasOwn(WEATHER_MODES, mode)) ? mode : 'clear';
     _applyTimeSlot(_timeOfDay);
     return _weather;
   }
@@ -626,6 +686,7 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
       targetFogDensity: _target ? _target.fogDensity : null,
       cloudDensity: _current ? _current.cloudDensity : null,
       nightFactor: _current ? _current.nightFactor : null,
+      envIntensity: _current ? _current.envIntensity : null,
       rainRate: rainCount, snowRate: snowCount,
       sunDirection: (sun.userData && sun.userData.sunDirection) || null,
     };
@@ -648,9 +709,16 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     if (activeCam && _camera !== activeCam) {
       _camera = activeCam;
     }
-    const delta = dt || 0.016;
+    const delta = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 1) : 0.016;
     _elapsedTime += delta;
     _stepTransition(delta);
+    /* 夜里新建材质（路网重建/树重建）envMapIntensity 默认为 1，
+     * 每秒补刷一次压暗；白天 envIntensity=1 无需遍历。 */
+    _envApplyElapsed += delta;
+    if (_envApplyElapsed >= 1 && _current && _current.envIntensity < 0.98) {
+      _envApplyElapsed = 0;
+      _applyEnvIntensity(_current.envIntensity, true);
+    }
     skyMat.uniforms.uTime.value = _elapsedTime;
 
     // 天空穹顶跟随相机，使地平线在长路段保持稳定
@@ -658,8 +726,8 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
       sky.position.copy(_camera.position);
     }
 
-    const t = TIME_SLOTS[_timeOfDay] || TIME_SLOTS.noon;
-    const w = WEATHER_MODES[_weather] || WEATHER_MODES.clear;
+    const t = Object.hasOwn(TIME_SLOTS, _timeOfDay) ? TIME_SLOTS[_timeOfDay] : TIME_SLOTS.noon;
+    const w = Object.hasOwn(WEATHER_MODES, _weather) ? WEATHER_MODES[_weather] : WEATHER_MODES.clear;
 
     // ── 雷暴天气闪电控制器 ──
     if (_weather === 'storm') {
@@ -829,6 +897,7 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   function getAmbient() { return ambient; }
 
   function dispose() {
+    _applyEnvIntensity(1, true);  // 环境强度复位，不毒化下一次 init
     scene.remove(sky);
     scene.remove(ambient);
     skyGeo.dispose();

@@ -25,6 +25,12 @@
 
 export const PERF_TIER_LADDER = Object.freeze(['ultra', 'low', 'medium', 'high']);
 
+/** PHM 阈值单一真相源：main.js 不再手写一份 30/55/3/10/15000。 */
+export const PHM_DEFAULTS = Object.freeze({
+  lowFps: 30, highFps: 55, downgradeWindows: 3, upgradeWindows: 10,
+  upgradeCooldownMs: 15000, warmupMs: 6000,
+});
+
 /** 档位在阶梯中的序号（越大画质越高）；非法档位返回 -1。 */
 export function perfTierRank(tier) {
   return PERF_TIER_LADDER.indexOf(tier);
@@ -35,9 +41,11 @@ export function perfTierRank(tier) {
  * 不碰 DOM/定时器，时钟由调用方注入（nowMs），可确定性单测。
  */
 export class PhmController {
-  constructor({ lowFps = 30, highFps = 55, downgradeWindows = 3,
-                upgradeWindows = 10, upgradeCooldownMs = 15000,
-                warmupMs = 6000 } = {}) {
+  constructor({ lowFps = PHM_DEFAULTS.lowFps, highFps = PHM_DEFAULTS.highFps,
+                downgradeWindows = PHM_DEFAULTS.downgradeWindows,
+                upgradeWindows = PHM_DEFAULTS.upgradeWindows,
+                upgradeCooldownMs = PHM_DEFAULTS.upgradeCooldownMs,
+                warmupMs = PHM_DEFAULTS.warmupMs } = {}) {
     this.lowFps = lowFps;
     this.highFps = highFps;
     this.downgradeWindows = downgradeWindows;
@@ -48,13 +56,28 @@ export class PhmController {
     this._consecutiveHigh = 0;
     this._lastDowngradeMs = -Infinity;
     this._startedMs = null;
+    this._graceUntilMs = -Infinity;
     this.jankWindows = 0;
   }
 
   reset(nowMs) {
     this._consecutiveLow = 0;
     this._consecutiveHigh = 0;
+    this._graceUntilMs = -Infinity;
+    this._lastDowngradeMs = -Infinity;
+    this.jankWindows = 0;
     this._startedMs = Number.isFinite(nowMs) ? nowMs : null;
+  }
+
+  /** 用户改档/改上限后调用：清计数 + 短宽限。旧实现计数残留——在
+   * ultra 攒满的低帧计数会在用户手动升档后第一窗就把档位打回去，
+   * 在上限攒满的高帧计数会在降档后绕过迟滞立刻升回。 */
+  resetCounts(nowMs, graceMs = 2000) {
+    this._consecutiveLow = 0;
+    this._consecutiveHigh = 0;
+    if (Number.isFinite(nowMs) && Number.isFinite(graceMs) && graceMs > 0) {
+      this._graceUntilMs = nowMs + graceMs;
+    }
   }
 
   /** 当前计数快照（状态读数用，不改变状态）。 */
@@ -89,6 +112,11 @@ export class PhmController {
       this._consecutiveHigh = 0;
       return null;
     }
+    if (Number.isFinite(nowMs) && nowMs < this._graceUntilMs) {
+      this._consecutiveLow = 0;
+      this._consecutiveHigh = 0;
+      return null;
+    }
     if (Number.isFinite(nowMs) && this._startedMs !== null &&
         nowMs - this._startedMs < this.warmupMs) {
       this._consecutiveLow = 0;
@@ -100,9 +128,12 @@ export class PhmController {
     if (rank < 0 || ceilRank < 0 || !Number.isFinite(fps)) return null;
 
     if (fps < this.lowFps) {
-      this._consecutiveLow++;
       this._consecutiveHigh = 0;
       this.jankWindows++;
+      /* 已到最低档：计数清零不累积（到界封顶），否则残留计数在
+       * 用户升档/改上限后一窗即触发误降。 */
+      if (rank === 0) { this._consecutiveLow = 0; return null; }
+      this._consecutiveLow = Math.min(this._consecutiveLow + 1, this.downgradeWindows);
       if (this._consecutiveLow >= this.downgradeWindows && rank > 0) {
         this._consecutiveLow = 0;
         this._lastDowngradeMs = Number.isFinite(nowMs) ? nowMs : 0;
@@ -115,8 +146,10 @@ export class PhmController {
     }
 
     if (fps > this.highFps) {
-      this._consecutiveHigh++;
       this._consecutiveLow = 0;
+      /* 已达上限：高帧计数清零不累积，防降档后绕过 10 窗迟滞升回。 */
+      if (rank >= ceilRank) { this._consecutiveHigh = 0; return null; }
+      this._consecutiveHigh = Math.min(this._consecutiveHigh + 1, this.upgradeWindows);
       const cooled = !Number.isFinite(nowMs) ||
         nowMs - this._lastDowngradeMs >= this.upgradeCooldownMs;
       if (this._consecutiveHigh >= this.upgradeWindows && cooled && rank < ceilRank) {
@@ -174,6 +207,11 @@ export class PerfMonitor {
   setActive(active) { this._active = !!active; }
   isActive() { return this._active; }
 
+  /** 用户改档/改上限：PHM 计数重置 + 短宽限（见 PhmController）。 */
+  notifyTierConfigChange(graceMs = 2000) {
+    this._phm.resetCounts(performance.now(), graceMs);
+  }
+
   /** 上报用 draw calls（渲染循环每帧写入最近一帧真值）。 */
   setDrawCalls(n) { if (Number.isFinite(n)) this._drawCalls = n; }
 
@@ -204,7 +242,13 @@ export class PerfMonitor {
     this._fps = fps;
 
     if (this._onReport) {
-      this._onReport({ fps, frames, drawCalls: this._drawCalls, jank: this._phm.jankWindows });
+      /* 非活跃/隐藏/暂停也上报但带标志：隐藏页 fps≈0 是 rAF 暂停
+       * 不是性能崩塌，后端必须能区分，不许把 0fps 当真卡顿。 */
+      this._onReport({
+        fps, frames, drawCalls: this._drawCalls, jank: this._phm.jankWindows,
+        active: this._active, paused: this._paused,
+        hidden: typeof document !== 'undefined' && !!document.hidden,
+      });
     }
 
     const state = this._getTierState ? this._getTierState() : null;
@@ -217,5 +261,43 @@ export class PerfMonitor {
     if (!action) return;
     if (this._onTierChange) this._onTierChange(action);
     else if (action.action === 'downgrade' && this._onDowngrade) this._onDowngrade(action.fps);
+  }
+}
+
+/**
+ * 健康上报失败计数（纯状态机）：fetch 失败不许静默吞掉——计数、
+ * 限频告警（默认 60s 最多 warn 一次，带累计次数），成功清零。
+ */
+export class ReportFailureTracker {
+  constructor({ warnIntervalMs = 60000 } = {}) {
+    this._warnIntervalMs = warnIntervalMs;
+    this._failures = 0;
+    this._totalFailures = 0;
+    this._lastWarnMs = -Infinity;
+    this._lastError = null;
+  }
+  /** @returns {boolean} 本次是否应输出告警 */
+  recordFailure(nowMs, err) {
+    this._failures++;
+    this._totalFailures++;
+    this._lastError = err ? String(err.message || err) : 'unknown';
+    const now = Number.isFinite(nowMs) ? nowMs : 0;
+    if (now - this._lastWarnMs >= this._warnIntervalMs) {
+      this._lastWarnMs = now;
+      return true;
+    }
+    return false;
+  }
+  recordSuccess() { this._failures = 0; this._lastError = null; }
+  reset() {
+    this._failures = 0; this._totalFailures = 0;
+    this._lastWarnMs = -Infinity; this._lastError = null;
+  }
+  snapshot() {
+    return {
+      consecutiveFailures: this._failures,
+      totalFailures: this._totalFailures,
+      lastError: this._lastError,
+    };
   }
 }

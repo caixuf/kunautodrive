@@ -28,8 +28,17 @@ export const PERF_TIER_SPECS = Object.freeze({
 });
 
 /** 档位规格 + 按设备 DPR 算出的实际像素比。非法档位回退 medium 并标注。 */
+export const DEFAULT_PERF_TIER = 'medium';
+
+/** 查表一律 Object.hasOwn 守卫：'constructor'/'__proto__' 等原型链键
+ * 不是档位，旧实现 PERF_TIER_SPECS['constructor'] 取到 Object 构造器
+ * （truthy），展开后全字段 undefined、pixelRatio=NaN 毒化渲染器。 */
+export function isPerfTier(tier) {
+  return typeof tier === 'string' && Object.hasOwn(PERF_TIER_SPECS, tier);
+}
+
 export function tierSpec(tier, devicePixelRatio) {
-  const spec = PERF_TIER_SPECS[tier] || PERF_TIER_SPECS.medium;
+  const spec = isPerfTier(tier) ? PERF_TIER_SPECS[tier] : PERF_TIER_SPECS[DEFAULT_PERF_TIER];
   const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
   return { ...spec, requestedTier: tier, pixelRatio: Math.min(dpr, spec.dprCap) };
 }
@@ -40,8 +49,11 @@ export function createRenderer(canvas) {
   });
   /* 默认 DPR = 1.0，保证集显和各类高分屏下 100fps+ 极速流畅。
    * 高性能独显设备可通过 setPerfTier('high') 恢复高 DPR 与高级后处理。 */
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.0));
-  renderer.shadowMap.enabled = false;
+  /* 初始值从规格表出（默认档 medium），不另写一份初始参数与规格漂移；
+   * 软件渲染降档与用户选档随后经 _applyPerfTier 覆盖。 */
+  const initialSpec = tierSpec(DEFAULT_PERF_TIER, window.devicePixelRatio);
+  renderer.setPixelRatio(initialSpec.pixelRatio);
+  renderer.shadowMap.enabled = initialSpec.shadow;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   /* r152+：outputColorSpace 替代 outputEncoding */
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -113,7 +125,7 @@ export function createComposer(renderer, scene, camera) {
   // 注意：分辨率必须与 renderer 的受限 DPR 对齐（min(dpr,1.5)），否则高分屏下
   // SMAA 在器渲染目标之上更高的原始 DPR 分辨率跑，额外增加整屏开销。
   if (THREE.SMAAPass) {
-    const cappedDpr = Math.min(window.devicePixelRatio || 1, 1.0);
+    const cappedDpr = tierSpec(DEFAULT_PERF_TIER, window.devicePixelRatio).pixelRatio;
     composer.addPass(new THREE.SMAAPass(
       Math.max(1, window.innerWidth * cappedDpr),
       Math.max(1, window.innerHeight * cappedDpr)
@@ -123,9 +135,10 @@ export function createComposer(renderer, scene, camera) {
   return composer;
 }
 
-/** 渲染一帧 */
-export function renderFrame(renderer, composer, scene, camera) {
-  if (composer) composer.render();
+/** 渲染一帧。spec 给定时后处理开关以规格表为准（low/ultra 即使
+ * composer 存在也直渲旁路），渲染循环不再手写档位名判断。 */
+export function renderFrame(renderer, composer, scene, camera, spec = null) {
+  if (composer && (!spec || spec.postProcess)) composer.render();
   else renderer.render(scene, camera);
 }
 
@@ -161,6 +174,8 @@ export function setComposerGTAOPassEnabled(composer, enabled) {
 
 /** 调整大小 */
 export function resize(renderer, composer, camera, width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+  if (!Number.isFinite(_resScale) || _resScale <= 0) _resScale = 1;  // NaN 毒化自愈
   /* ultra 档：渲染到缩放后的分辨率（如 0.5x），CSS 仍拉伸到全屏。
    * setSize 第三参 updateStyle=false 保证 canvas 由 CSS 100% 拉伸，
    * 避免覆盖 layout 的固定尺寸。 */
@@ -183,7 +198,9 @@ let _resScale = 1;
 export function setResolutionScale(renderer, composer, scale) {
   /* 兼容旧签名 setResolutionScale(renderer, scale) */
   if (typeof composer === 'number') { scale = composer; composer = null; }
-  _resScale = Math.max(0.2, Math.min(1, scale));
+  /* 非有限 scale 不许进状态：Math.max/min 夹不住 NaN，旧实现一旦写入
+   * NaN，后续每帧 resize 尺寸全 NaN 且无自愈路径。非法回退 1。 */
+  _resScale = Number.isFinite(scale) ? Math.max(0.2, Math.min(1, scale)) : 1;
   if (renderer && renderer.domElement) {
     const canvas = renderer.domElement;
     const container = canvas.parentElement;
@@ -197,14 +214,25 @@ export function setResolutionScale(renderer, composer, scale) {
   return _resScale;
 }
 
-export function getResolutionScale() { return _resScale; }
+export function getResolutionScale() {
+  if (!Number.isFinite(_resScale) || _resScale <= 0) _resScale = 1;
+  return _resScale;
+}
+
+/** dispose 时把模块级分辨率缩放复位，避免 ultra 残留毒化下一次 init。 */
+export function resetResolutionScale() { _resScale = 1; return _resScale; }
 
 /** composer 各 pass 的实际开关状态（状态读数/验收用，不猜标签）。 */
-export function getComposerPassState(composer) {
+export function getComposerPassState(composer, spec = null) {
   if (!composer || !composer.passes) return null;
+  /* low/ultra 整条 composer 被直渲旁路：pass 自身 enabled=true 不等于
+   * 本帧在跑，读数必须标注 bypassed/effectiveEnabled 防误读。 */
+  const bypassed = !!(spec && !spec.postProcess);
   return composer.passes.map((p) => ({
     name: (p.constructor && p.constructor.name) || 'pass',
     enabled: p.enabled !== false,
+    bypassed,
+    effectiveEnabled: p.enabled !== false && !bypassed,
   }));
 }
 

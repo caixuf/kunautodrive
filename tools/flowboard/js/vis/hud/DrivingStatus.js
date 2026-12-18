@@ -40,7 +40,7 @@ const BEHAVIOR_LABELS = {
 export function behaviorInfo(state) {
   const key = typeof state === 'string' ? state.trim().toUpperCase() : '';
   if (!key || key === 'NA') return { key: '', label: '未决策', tone: TONE.IDLE };
-  const hit = BEHAVIOR_LABELS[key];
+  const hit = Object.hasOwn(BEHAVIOR_LABELS, key) ? BEHAVIOR_LABELS[key] : null;
   return hit ? { key, label: hit[0], tone: hit[1] } : { key, label: key, tone: TONE.INFO };
 }
 
@@ -122,6 +122,7 @@ export function findLeadVehicle(ego, entities, opts = {}) {
   if (!ego || !Array.isArray(entities)) return null;
   const ex = num(ego.x, NaN), ey = num(ego.y, NaN);
   if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null;
+  if (!Number.isFinite(num(ego.heading, NaN))) return null;  // 无航向无前方
   const [fx, fy] = forwardENU(num(ego.heading, 0));
   const halfLane = num(opts.laneWidth, 3.5) / 2;
   const horizon = num(opts.horizon, 150);
@@ -169,9 +170,15 @@ const WEATHER_LABELS = {
   fog: ['雾', TONE.BAD], sandstorm: ['沙尘', TONE.BAD],
 };
 const LIGHTING_LABELS = {
-  dawn: ['拂晓', TONE.OK], day: ['白天', TONE.OK], afternoon: ['午后', TONE.OK],
+  dawn: ['拂晓', TONE.OK], morning: ['清晨', TONE.OK], noon: ['正午', TONE.OK],
+  day: ['白天', TONE.OK], afternoon: ['午后', TONE.OK],
   dusk: ['黄昏', TONE.WARN], night: ['夜间', TONE.WARN],
 };
+/* 查表一律 hasOwn：'constructor' 等原型链键不是标签，旧实现取到
+ * Object 构造器后 label=undefined，芯片文案变空/undefined。 */
+function _label(table, key) {
+  return (typeof key === 'string' && Object.hasOwn(table, key)) ? table[key] : null;
+}
 const TONE_RANK = { ok: 0, idle: 0, info: 0, warn: 1, bad: 2 };
 
 const ODD_VIOLATION_LABELS = {
@@ -196,7 +203,7 @@ export function oddInfo(scene, oddMetric) {
     const items = [];
     const viols = Array.isArray(oddMetric.violations) ? oddMetric.violations : [];
     for (const v of viols) {
-      items.push({ label: ODD_VIOLATION_LABELS[v] || String(v), tone: TONE.BAD });
+      items.push({ label: _label(ODD_VIOLATION_LABELS, v) || String(v), tone: TONE.BAD });
     }
 
     const vis = num(oddMetric.visibility_m !== undefined ? oddMetric.visibility_m : s.visibility_m, NaN);
@@ -207,11 +214,11 @@ export function oddInfo(scene, oddMetric) {
     }
 
     const wStr = String(oddMetric.weather || s.weather || '').toLowerCase();
-    const w = WEATHER_LABELS[wStr];
+    const w = _label(WEATHER_LABELS, wStr);
     if (w && !viols.includes('weather')) {
       items.push({ label: w[0], tone: w[1] });
     }
-    const l = LIGHTING_LABELS[String(s.lighting || '').toLowerCase()];
+    const l = _label(LIGHTING_LABELS, String(s.lighting || '').toLowerCase());
     if (l) items.push({ label: l[0], tone: l[1] });
 
     const inOdd = !!oddMetric.in_odd;
@@ -223,9 +230,9 @@ export function oddInfo(scene, oddMetric) {
 
   // 优雅降级：基于 scene 粗糙推断
   const items = [];
-  const w = WEATHER_LABELS[String(s.weather || '').toLowerCase()];
+  const w = _label(WEATHER_LABELS, String(s.weather || '').toLowerCase());
   if (w) items.push({ label: w[0], tone: w[1] });
-  const l = LIGHTING_LABELS[String(s.lighting || '').toLowerCase()];
+  const l = _label(LIGHTING_LABELS, String(s.lighting || '').toLowerCase());
   if (l) items.push({ label: l[0], tone: l[1] });
   const vis = num(s.visibility_m, NaN);
   if (Number.isFinite(vis)) {
@@ -234,7 +241,7 @@ export function oddInfo(scene, oddMetric) {
     items.push({ label: '能见度 ' + txt, tone });
   }
   if (items.length === 0) return { items, tone: TONE.IDLE, label: 'ODD 未知' };
-  const worst = items.reduce((r, it) => Math.max(r, TONE_RANK[it.tone] || 0), 0);
+  const worst = items.reduce((r, it) => Math.max(r, Object.hasOwn(TONE_RANK, it.tone) ? TONE_RANK[it.tone] : 0), 0);
   if (worst >= 2) return { items, tone: TONE.BAD, label: '超出 ODD' };
   if (worst === 1) return { items, tone: TONE.WARN, label: 'ODD 边缘' };
   return { items, tone: TONE.OK, label: 'ODD 内' };
@@ -345,6 +352,7 @@ export function trafficLightInfo(scene) {
   if (!ego || !rawLights.length) return null;
   const ex = num(ego.x, NaN), ey = num(ego.y, NaN);
   if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null;
+  if (!Number.isFinite(num(ego.heading, NaN))) return null;  // 无航向无前方
   const [fx, fy] = forwardENU(num(ego.heading, 0));
 
   let best = null;
@@ -401,21 +409,54 @@ export function trafficLightInfo(scene) {
 }
 
 /**
+ * μ 色调纯函数：只收有限数值。未知/非有限/非数值/≤0 一律 idle
+ * （不知道附着系数不许报绿）；<0.7 路面湿滑 warn；其余 ok。
+ * app.js 只消费 status.muTone，不再自己用 isSlippery 推 ok 绿。
+ */
+export function muTone(mu) {
+  if (typeof mu !== 'number' || !Number.isFinite(mu) || mu <= 0) return TONE.IDLE;
+  return mu < 0.7 ? TONE.WARN : TONE.OK;
+}
+
+/** 有效 ego：坐标与航向都有限才有「前方」概念。 */
+export function hasValidEgo(ego) {
+  return !!ego && Number.isFinite(num(ego.x, NaN)) &&
+    Number.isFinite(num(ego.y, NaN)) && Number.isFinite(num(ego.heading, NaN));
+}
+
+const FRESHNESS_STATES = Object.freeze(['live', 'stale', 'disconnected', 'unknown', 'demo']);
+
+/** 新鲜度归一：空/非法一律 unknown（不许默认 live 报绿）。 */
+export function normalizeFreshness(freshness) {
+  return FRESHNESS_STATES.includes(freshness) ? freshness : 'unknown';
+}
+
+/**
  * 新鲜度降级（纯函数）：非 live 时绿色语义（tone ok）一律降级并加
  * 限定前缀，与 HmiModel 同口径（stale/disconnected→最后已知·+warn，
  * unknown→最后已知·+idle，demo→演示·+info）。warn/bad 本就是告警
- * 语义，不因陈旧而洗白或加重。app.js 现走 body[data-freshness] CSS
- * + _dhFreshLabel 外层降级、不传 freshness，行为不变；新消费者传
- * freshness 即在模型层拿到一致结果，stale 不报绿活。
+ * 语义，不因陈旧而洗白或加重。app.js 传真实 freshness 消费本层，
+ * 不再外层 _dhFreshLabel 双口径；CSS 只负责整面去饱和转色。
  */
 export function applyFreshnessToStatus(status, freshness) {
-  const fresh = freshness || 'live';
-  if (!status || fresh === 'live') return { ...status, freshness: fresh };
+  const fresh = normalizeFreshness(freshness);
+  if (!status || typeof status !== 'object') return { freshness: fresh };
+  if (fresh === 'live') return { ...status, freshness: fresh };
   const prefix = fresh === 'demo' ? '演示·' : '最后已知·';
   const tone = fresh === 'unknown' ? TONE.IDLE : fresh === 'demo' ? TONE.INFO : TONE.WARN;
-  const degrade = (item) => (item && item.tone === TONE.OK
-    ? { ...item, label: prefix + item.label, tone } : item);
-  return {
+  /* ok 降级转色；info 语义（跟车/机动）同样加最后已知前缀限定，
+   * 色调保留 info（陈旧的跟车不是告警，但也不许冒充实时状态）；
+   * warn/bad 本就是告警，不洗白也不加重。 */
+  const degrade = (item) => {
+    if (!item || typeof item.label !== 'string') return item;
+    if (item.tone === TONE.OK) return { ...item, label: prefix + item.label, tone };
+    if (item.tone === TONE.INFO) {
+      return { ...item, label: prefix + item.label,
+               tone: fresh === 'unknown' ? TONE.IDLE : item.tone };
+    }
+    return item;
+  };
+  const out = {
     ...status,
     freshness: fresh,
     behavior: degrade(status.behavior),
@@ -424,10 +465,13 @@ export function applyFreshnessToStatus(status, freshness) {
     odd: status.odd ? { ...degrade(status.odd),
       items: (status.odd.items || []).map(degrade) } : status.odd,
     tor: degrade(status.tor),
-    trafficLight: status.trafficLight && status.trafficLight.tone === TONE.OK
-      ? { ...status.trafficLight, label: prefix + status.trafficLight.label, tone }
-      : status.trafficLight,
+    trafficLight: status.trafficLight ? degrade(status.trafficLight) : status.trafficLight,
   };
+  if (status.muTone === TONE.OK) {
+    out.muTone = tone;
+    if (typeof status.muText === 'string') out.muText = prefix + status.muText;
+  }
+  return out;
 }
 
 /**
@@ -466,10 +510,14 @@ export function computeDrivingStatus(metrics, freshness) {
   const rollStr = (rollDeg >= 0 ? '+' : '') + rollDeg.toFixed(1) + '°';
   const attitudeText = `P ${pitchStr} · R ${rollStr}`;
 
-  /* μ 无数据不许编造 1.00（旧默认把「不知道」显示成「路面良好」） */
-  const muScale = num(ego && ego.mu_scale, num(scene && scene.mu_scale, null));
+  /* μ 只收有限数值：字符串/NaN/缺失一律未知，不许编造 1.00
+   * （旧默认把「不知道」显示成「路面良好」并报绿）。 */
+  const muRaw = ego && typeof ego.mu_scale === 'number' ? ego.mu_scale
+    : (scene && typeof scene.mu_scale === 'number' ? scene.mu_scale : null);
+  const muScale = (muRaw !== null && Number.isFinite(muRaw) && muRaw > 0) ? muRaw : null;
   const muText = muScale === null ? 'μ=—' : `μ=${muScale.toFixed(2)}`;
-  const isSlippery = muScale !== null && muScale < 0.7;
+  const muToneValue = muTone(muScale);
+  const isSlippery = muToneValue === TONE.WARN;
 
   const activeScenario = (pd && pd.active_scenario) || 'LANE_FOLLOW';
   const activeStage = (pd && pd.active_stage) || 'CRUISE';
@@ -493,6 +541,7 @@ export function computeDrivingStatus(metrics, freshness) {
     attitudeText,
     muScale,
     muText,
+    muTone: muToneValue,
     isSlippery,
     activeScenario,
     activeStage,
@@ -504,8 +553,10 @@ export function computeDrivingStatus(metrics, freshness) {
     driverMode,
     lane: laneCount > 0 && committed >= 0 ? { index: committed, count: laneCount } : null,
     lead,
-    /* 无 ego 时「前方畅通」是编造：没有自车就没有前方概念，降 idle 未知 */
-    risk: ego ? ttcRisk(lead) : { level: 'unknown', label: '前方未知', tone: TONE.IDLE },
+    /* 无有效 ego（坐标/航向非有限）时「前方畅通」是编造：没有
+     * 自车位姿就没有前方概念，降 idle 未知，不报畅通绿。 */
+    risk: hasValidEgo(ego) ? ttcRisk(lead)
+      : { level: 'unknown', label: '前方未知', tone: TONE.IDLE },
     perceptionSource: perceived ? '感知' : '真值',
     trafficLight: trafficLightInfo(scene),
     odd: oddInfo(scene, m.odd),
@@ -513,6 +564,10 @@ export function computeDrivingStatus(metrics, freshness) {
     l3Events: l3EventsInfo(m.l3_events),
     p2p,
   };
-  return freshness ? applyFreshnessToStatus(status, freshness)
-                   : { ...status, freshness: 'live' };
+  /* freshness 显式传入（含空/非法）按 normalizeFreshness 归一，
+   * 空/非法→unknown；完全省略才按 live（HmiModel 等旧调用方，
+   * 其自身另做降级）。app.js 已传真实 freshness，不走省略分支。 */
+  return arguments.length >= 2
+    ? applyFreshnessToStatus(status, freshness)
+    : { ...status, freshness: 'live' };
 }

@@ -9,7 +9,9 @@
  *   - 开关入口：观察页工具栏「性能」按钮 / 展厅与地图预览控制条同名
  *     按钮 / 观察页 P 键；按钮 aria-pressed 与面板状态同步；
  *   - 隐藏时 update() 直接返回，零 DOM 写入，不白耗帧预算；
- *   - 小窗（≤1100px）CSS 仍强制收起，避免遮挡 HUD（既有口径保留）。
+ *   - 小窗（≤1100px）不再 CSS 强制隐藏（旧口径点「性能」无任何
+ *     反馈、aria/isVisible 与实际可见不一致）：改紧凑形态贴右下，
+ *     不遮顶部 HUD，视口判定纳入本模块（statsViewportMode）。
  *
  * 显示内容：FPS / ms / 档位（含 PHM 自动调档标注）/ Draw / Tri /
  * Geo / Tex / Cache。Geo/Tex 是 three info.memory 的**计数**不是字节，
@@ -33,6 +35,24 @@ export function resolveStatsVisibility({ search = '', stored = null } = {}) {
   if (stored === '1') return true;
   if (stored === '0') return false;
   return false;
+}
+
+export const STATS_SMALL_WINDOW_MAX = 1100;
+
+/** 视口形态纯判定：小窗 compact（紧凑贴右下），大窗 full。 */
+export function statsViewportMode(viewportWidth) {
+  return Number.isFinite(viewportWidth) && viewportWidth <= STATS_SMALL_WINDOW_MAX
+    ? 'compact' : 'full';
+}
+
+/**
+ * 有效可见性纯判定：用户意图 × 视口形态。小窗允许紧凑显示，
+ * 故 effective 与 intent 一致；aria/isVisible/update 零写入三者
+ * 统一以 effective 为准，不再出现「开着但 CSS 藏了」的分叉。
+ */
+export function resolveStatsEffectiveVisibility({ visible = false, viewportWidth } = {}) {
+  const mode = statsViewportMode(viewportWidth);
+  return { visible: !!visible, mode, compact: mode === 'compact' };
 }
 
 export function createStatsView({ visible = false } = {}) {
@@ -71,6 +91,7 @@ export function createStatsView({ visible = false } = {}) {
   };
 
   let _visible = false;
+  let _mode = 'full';
   let lastTime = performance.now();
   let frameCount = 0;
   let lastUpdate = 0;
@@ -96,8 +117,36 @@ export function createStatsView({ visible = false } = {}) {
     return String(Math.round(n));
   }
 
+  function _applyViewport() {
+    const width = typeof window !== 'undefined' ? window.innerWidth : undefined;
+    const eff = resolveStatsEffectiveVisibility({ visible: _visible, viewportWidth: width });
+    _mode = eff.mode;
+    container.dataset.viewport = _mode;
+    if (eff.compact) {
+      container.style.top = 'auto';
+      container.style.bottom = '8px';
+      container.style.right = '8px';
+      container.style.fontSize = '10px';
+      container.style.minWidth = '112px';
+      container.style.padding = '6px 8px';
+    } else {
+      container.style.top = '8px';
+      container.style.bottom = 'auto';
+      container.style.right = '8px';
+      container.style.fontSize = '11px';
+      container.style.minWidth = '132px';
+      container.style.padding = '8px 10px';
+    }
+    return eff;
+  }
+  const _onResize = () => { _applyViewport(); };
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('resize', _onResize);
+  }
+
   function setVisible(on) {
     _visible = !!on;
+    _applyViewport();
     container.style.display = _visible ? '' : 'none';
     container.setAttribute('aria-hidden', _visible ? 'false' : 'true');
     /* 重新打开时重置采样窗，避免把隐藏期间的帧数算成假 FPS */
@@ -107,7 +156,13 @@ export function createStatsView({ visible = false } = {}) {
     return _visible;
   }
 
-  function isVisible() { return _visible; }
+  function isVisible() {
+    return resolveStatsEffectiveVisibility({
+      visible: _visible,
+      viewportWidth: typeof window !== 'undefined' ? window.innerWidth : undefined,
+    }).visible;
+  }
+  function viewportMode() { return _mode; }
   function toggle() { return setVisible(!_visible); }
 
   /**
@@ -128,13 +183,18 @@ export function createStatsView({ visible = false } = {}) {
     lastTime = now;
     lastUpdate = now;
 
-    rows.fps.style.color = fps >= 50 ? '#3fb950' : fps >= 30 ? '#d29922' : '#f85149';
-    rows.fps.textContent = String(fps);
-    rows.ms.textContent = String(ms);
+    /* 暂停/上下文丢失时标陈旧：不拿暂停前的 FPS 冒充当前帧率 */
+    const paused = !!(perfState && (perfState.renderPaused || perfState.contextLost));
+    rows.fps.style.color = paused ? '#d29922'
+      : fps >= 50 ? '#3fb950' : fps >= 30 ? '#d29922' : '#f85149';
+    rows.fps.textContent = paused ? '暂停' : String(fps);
+    rows.ms.textContent = paused ? '—' : String(ms);
     if (perfState && perfState.tier) {
-      rows.tier.textContent = perfState.tier === perfState.ceiling
+      const base = perfState.tier === perfState.ceiling
         ? perfState.tier
         : `${perfState.tier}（上限 ${perfState.ceiling}）`;
+      rows.tier.textContent = paused
+        ? `${base}（${perfState.contextLost ? '上下文丢失' : '已暂停'}）` : base;
     }
 
     if (renderer && renderer.info) {
@@ -148,9 +208,14 @@ export function createStatsView({ visible = false } = {}) {
   }
 
   function dispose() {
+    if (typeof window !== 'undefined' && window.removeEventListener) {
+      window.removeEventListener('resize', _onResize);
+    }
+    _visible = false;
+    container.setAttribute('aria-hidden', 'true');
     if (container.parentNode) container.parentNode.removeChild(container);
   }
 
   setVisible(visible);
-  return { dom: container, update, dispose, setVisible, isVisible, toggle };
+  return { dom: container, update, dispose, setVisible, isVisible, toggle, viewportMode };
 }
