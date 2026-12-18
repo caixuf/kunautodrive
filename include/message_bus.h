@@ -227,13 +227,17 @@ int message_bus_publish_loaned(MessageBus* bus, const char* topic,
 /** Return the bus's ShmArena (for >4KB zero-copy payloads). */
 ShmArena* message_bus_arena(MessageBus* bus);
 
-/** Loan a writable buffer from the bus's ShmArena (for >4KB zero-copy publish). */
+/** Loan a writable buffer from the bus's ShmArena (for >4KB zero-copy publish).
+ * 发出的 ref 在 bus 内登记；待 commit 的 loan 上限 4096，满时
+ * ERR_OVERFLOW。loan 须 commit 一次（成功即销账，失败可重试）。 */
 int message_bus_loan_begin(MessageBus* bus, uint32_t size,
                            ShmPayloadRef* out_ref, void** out_ptr);
 
 /** Commit a buffer loaned via message_bus_loan_begin() onto the bus.
  * ptr 必须与 loan_begin 返回的指针一致（与 ref 解析地址核对），
- * 拿真 ref 配任意 ptr 返回 ERR_INVALID_PARAM，内容不投递。 */
+ * ref 必须与 loan_begin 登记逐字段一致（size/seq_end 伪造放大、
+ * 未登记、已消费的重复 commit 均 ERR_INVALID_PARAM 不投递）。
+ * actual_size 不得超过 loan 实际分配大小。 */
 int message_bus_loan_commit(MessageBus* bus, const char* topic,
                             const char* sender, const char* type_name,
                             const ShmPayloadRef* ref, const void* ptr,
@@ -419,7 +423,10 @@ typedef enum {
 /** Topic QoS 配置 (DDS 风格) */
 typedef struct {
     QosReliability reliability;  /**< 可靠性: best_effort / reliable */
-    uint32_t       depth;        /**< 队列深度 */
+    uint32_t       depth;        /**< 在途硬帽：预留+排队+分发中，三策略同口径。
+                                  *   DROP_OLDEST 满时驱逐最旧排队消息腾名额；
+                                  *   若名额全在回调中无可驱逐，发布返回
+                                  *   ERR_OVERFLOW（不超额入队）。0=默认容量。 */
     QosPolicy      policy;       /**< 溢出策略 */
     uint32_t       deadline_ms;  /**< 截止时间 (ms)，超时告警。0=不设置 */
     uint32_t       lifespan_ms;  /**< 消息生存期 (ms)，过期丢弃。0=永不过期 */

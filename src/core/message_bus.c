@@ -33,7 +33,7 @@
 /* 发布热路径 topic 查找缓存的槽位数（直接映射；必须是 2 的幂）。 */
 #define BUS_TOPIC_CACHE_SLOTS 64
 
-/* ── QoS 决策位（打包进 topic_entries[].qos_flags，热路径免锁读） ──
+/* ── QoS 决策位（打包进 topic_entries[].qos_packed 高 32 位，热路径免锁读） ──
  * 仅发布端做 depth 判断需要这几个位；lifespan 在 dispatch 侧读 qos 结构。
  * 默认（无任何位）= QOS_DROP_OLDEST + best_effort。 */
 #define QOS_FLAG_RELIABLE    (1u << 0)   /**< reliability == QOS_RELIABLE → 等效 QOS_BLOCK */
@@ -42,17 +42,44 @@
 
 /* ── Subscriber entry ─────────────────────────────────── */
 
+/* seqlock 读者（分发快照/count_active_subscribers）不持 sub_mutex，
+ * 写者持锁修改：字段若是 plain，读者与写者并发读写同一对象在 C11
+ * 下是数据竞争 UB（TSAN 必报），seqlock 校验只能丢弃撕裂快照、
+ * 不能使竞争本身合法。故订阅表全部字段原子化：topic 按 8 字节块
+ * 原子存取（64B=8 块），撕裂读只会得到混合 topic，随后被 seq
+ * 校验丢弃重试；callback/user_data/active/sub_count 同为原子。 */
+#define SUB_TOPIC_CHUNKS (MSG_BUS_MAX_TOPIC_LEN / 8)
 typedef struct {
-    char            topic[MSG_BUS_MAX_TOPIC_LEN];
-    MessageCallback callback;
-    void*           user_data;
-    bool            active;
+    atomic_uint_fast64_t topic_chunks[SUB_TOPIC_CHUNKS];
+    _Atomic(MessageCallback) callback;
+    _Atomic(void*)           user_data;
+    atomic_bool              active;
     atomic_int      in_flight;  /**< 当前在途分发回调数：dispatch_message 持有
                                   *   快照期间 +1，回调返回后 -1。unsubscribe_ex
                                   *   等到 0 才放行，防止回调访问已释放的 user_data
                                   *   （协程 awaitable 在 await_resume 反注册后即析构）。
                                   *   改为原子：多分发线程并发快照时须原子增减。*/
 } SubEntry;
+
+static void sub_topic_store(SubEntry* e, const char* topic) {
+    char buf[MSG_BUS_MAX_TOPIC_LEN] = {0};
+    size_t n = strlen(topic);
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    memcpy(buf, topic, n);
+    for (int i = 0; i < SUB_TOPIC_CHUNKS; i++) {
+        uint64_t w;
+        memcpy(&w, buf + i * 8, 8);
+        atomic_store_explicit(&e->topic_chunks[i], w, memory_order_relaxed);
+    }
+}
+static void sub_topic_load(const SubEntry* e, char out[MSG_BUS_MAX_TOPIC_LEN]) {
+    for (int i = 0; i < SUB_TOPIC_CHUNKS; i++) {
+        uint64_t w = atomic_load_explicit(
+            (atomic_uint_fast64_t*)&e->topic_chunks[i], memory_order_relaxed);
+        memcpy(out + i * 8, &w, 8);
+    }
+    out[MSG_BUS_MAX_TOPIC_LEN - 1] = '\0';
+}
 
 typedef struct {
     char             topic[MSG_BUS_MAX_TOPIC_LEN];
@@ -228,7 +255,7 @@ struct MessageBus {
 
     /* Pub/Sub subscribers */
     SubEntry   subs[MSG_BUS_MAX_SUBSCRIBERS];
-    int        sub_count;
+    atomic_int sub_count;
     pthread_mutex_t sub_mutex;   /**< 写锁：subscribe/unsubscribe 修改订阅表 + 等待在途 */
     pthread_cond_t  sub_cv;   /**< 通知 unsubscribe_ex 在途分发已结束（配合 in_flight）*/
     atomic_uint subs_seq;      /**< 订阅表 seqlock：偶数=稳定，奇数=正在写。
@@ -279,7 +306,8 @@ struct MessageBus {
         TopicStats stats;              /**< 对外可见统计（读时合并无锁字段） */
         LatencyRing lat_ring;          /**< 兼容字段：读时合并各线程环后写入（勿在热路径直写） */
         atomic_uint_fast64_t prev_publish_us;  /**< 上一次发布时间戳（用于频率估算，无锁 CAS 更新） */
-        atomic_uint pending_count;     /**< 当前在途（已入队未分发）消息数（原子，热路径免锁） */
+        atomic_uint pending_count;     /**< 在途预算占用：预留+排队+分发中（原子，热路径免锁） */
+        atomic_uint dispatching_count; /**< 正在回调中的消息数：DROP_OLDEST 无可驱逐判定 */
         bool       active;
         /* ── 分发侧无锁累积（各分发线程原子更新，读时合并到 stats）── */
         atomic_uint_fast64_t deliver_count;       /**< 累计投递次数 */
@@ -294,8 +322,9 @@ struct MessageBus {
         atomic_uint_fast64_t last_publish_us;   /**< 最近发布时间 */
         atomic_uint_fast64_t freq_mhz;          /**< 估算发布频率，定点 1e-3 Hz（无锁） */
         atomic_uint drop_count;                 /**< 累计丢弃（含驱逐/满/过载）次数 */
-        atomic_uint depth_eff;                  /**< 有效队列深度（QoS 配置时写入，热路径免锁读） */
-        atomic_uint qos_flags;                  /**< QoS 决策位打包（见 QOS_FLAG_*，热路径免锁读） */
+        atomic_uint_fast64_t qos_packed;        /**< depth(低32)+QOS_FLAG_*(高32) 单原子：
+                                                 *   分开两原子时并发 set_topic_qos 可读到
+                                                 *   新 depth+旧 policy 混合配置 */
     } topic_entries[BUS_MAX_TOPIC_ENTRIES];
     atomic_int topic_count;
     pthread_mutex_t topic_mutex;
@@ -335,6 +364,19 @@ struct MessageBus {
 
     /* >4KB 大消息零拷贝共享内存 Arena */
     ShmArena* arena;
+
+    /* loan 注册表：loan_begin 发出的 ref 在此登记，loan_commit 必须
+     * 与登记逐字段一致才放行。ref 是调用方拷贝，size/seq_end 都可
+     * 伪造放大（可靠性席亲跑：8192 loan 改 size=1MiB 照常投递，
+     * 消费者按 data_size 读出分配之外）；arena 侧 is_valid 只查
+     * offset+size 不超容量，绑不住本次分配 extent。登记表是唯一
+     * 权威。state: 0=空槽 1=已发出待 commit 2=commit 进行中。 */
+    struct {
+        ShmPayloadRef ref;
+        int state;
+    }* loans;
+    int loans_cap;
+    pthread_mutex_t loan_mutex;
 };
 
 /* 分配一块 Message：优先复用池块，池空才 malloc（避免每条 64KB 分配） */
@@ -398,34 +440,57 @@ static void bus_tls_free_current(void) {
     tls_api_stack = NULL; tls_api_depth = 0; tls_api_cap = 0;
     tls_cb_stack = NULL;  tls_cb_depth = 0;  tls_cb_cap = 0;
 }
+static void bus_tls_free_key(void* unused) {
+    (void)unused;
+    bus_tls_free_current();
+}
 static pthread_key_t  tls_cleanup_key;
 static pthread_once_t tls_cleanup_once = PTHREAD_ONCE_INIT;
+static bool           tls_cleanup_ok;
 static void bus_tls_cleanup_init(void) {
-    pthread_key_create(&tls_cleanup_key,
-                       (void (*)(void*))bus_tls_free_current);
+    int rc = pthread_key_create(&tls_cleanup_key, bus_tls_free_key);
+    if (rc != 0) {
+        LOG_ERROR("message_bus",
+                  "pthread_key_create failed (%d): TLS stacks may leak "
+                  "per thread", rc);
+        return;
+    }
+    tls_cleanup_ok = true;
     atexit(bus_tls_free_current);
 }
 static void bus_tls_ensure_cleanup(void) {
     pthread_once(&tls_cleanup_once, bus_tls_cleanup_init);
-    if (!pthread_getspecific(tls_cleanup_key))
-        pthread_setspecific(tls_cleanup_key, (void*)1);
+    if (!tls_cleanup_ok) return;
+    if (!pthread_getspecific(tls_cleanup_key)) {
+        int rc = pthread_setspecific(tls_cleanup_key, (void*)1);
+        if (rc != 0) {
+            static atomic_bool warned;
+            if (!atomic_exchange(&warned, true))
+                LOG_ERROR("message_bus",
+                          "pthread_setspecific failed (%d): TLS stacks "
+                          "may leak per thread", rc);
+        }
+    }
 }
 
-static void bus_cb_push(MessageBus* bus, int kind, const void* entry) {
+static bool bus_cb_push(MessageBus* bus, int kind, const void* entry) {
     bus_tls_ensure_cleanup();
     if (tls_cb_depth == tls_cb_cap) {
         int ncap = tls_cb_cap ? tls_cb_cap * 2 : 16;
         BusCbFrame* ns = (BusCbFrame*)realloc(tls_cb_stack,
                                               (size_t)ncap * sizeof(*ns));
         if (!ns) {
+            /* OOM 时绝不执行回调：帧未入栈则自注销等待条件包含自己，
+             * 永久挂起。调用方据 false 跳过回调（fail-closed）。 */
             LOG_ERROR("message_bus", "callback frame stack OOM: "
-                      "self-unsubscribe tracking degraded");
-            return;
+                      "callback skipped");
+            return false;
         }
         tls_cb_stack = ns;
         tls_cb_cap = ncap;
     }
     tls_cb_stack[tls_cb_depth++] = (BusCbFrame){ bus, kind, entry };
+    return true;
 }
 
 static void bus_cb_pop(MessageBus* bus, int kind, const void* entry) {
@@ -567,8 +632,12 @@ static void subs_write_end(MessageBus* bus)   { atomic_fetch_add(&bus->subs_seq,
  * 从每消息热路径移到 subscribe/unsubscribe 时调用，避免分发线程扫描订阅表。 */
 static void update_subscriber_count(MessageBus* bus, const char* topic) {
     int c = 0;
-    for (int i = 0; i < bus->sub_count; i++)
-        if (bus->subs[i].active && topic_match(bus->subs[i].topic, topic)) c++;
+    int n = atomic_load(&bus->sub_count);
+    for (int i = 0; i < n; i++) {
+        char t[MSG_BUS_MAX_TOPIC_LEN];
+        sub_topic_load(&bus->subs[i], t);
+        if (atomic_load(&bus->subs[i].active) && topic_match(t, topic)) c++;
+    }
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++)
         if (topic_entry_matches(bus->topic_entries[i].topic, topic))
@@ -595,8 +664,13 @@ static int count_active_subscribers(MessageBus* bus, const char* topic) {
             return 0;
         }
         c = 0;
-        for (int i = 0; i < bus->sub_count; i++)
-            if (bus->subs[i].active && topic_match(bus->subs[i].topic, topic)) c++;
+        int n = atomic_load(&bus->sub_count);
+        for (int i = 0; i < n; i++) {
+            char t[MSG_BUS_MAX_TOPIC_LEN];
+            sub_topic_load(&bus->subs[i], t);
+            if (atomic_load(&bus->subs[i].active) && topic_match(t, topic))
+                c++;
+        }
         if (atomic_load(&bus->subs_seq) == s1) return c;
     }
 }
@@ -674,8 +748,8 @@ static int bus_topic_entry(MessageBus* bus, const char* resolved_topic) {
             bus->topic_entries[ti].qos.policy = QOS_DROP_OLDEST;
             bus->topic_entries[ti].stats.subscriber_count =
                 (uint32_t)count_active_subscribers(bus, resolved_topic);
-            atomic_store(&bus->topic_entries[ti].depth_eff, MSG_BUS_QUEUE_SIZE);
-            atomic_store(&bus->topic_entries[ti].qos_flags, 0u);
+            atomic_store(&bus->topic_entries[ti].qos_packed,
+                         (uint64_t)MSG_BUS_QUEUE_SIZE);
             atomic_store_explicit(&bus->topic_count, tc + 1, memory_order_release);
         } else if (!atomic_exchange(&bus->topic_table_full_warned, true)) {
             LOG_ERROR("message_bus",
@@ -811,15 +885,19 @@ static void bus_qos_drop_count(MessageBus* bus, int ti, const char* topic,
                  topic, what, depth, (unsigned long)dc);
 }
 
-/* DROP_OLDEST 驱逐一条并对账 pending/drop 计数。被驱逐消息的 pending
- * 是其过门时预留的名额，此处递减与之配平。返回是否真驱逐到。 */
-static bool bus_evict_oldest(MessageBus* bus, int ti, const char* topic) {
+/* DROP_OLDEST 驱逐一条并对账 drop 计数。pending 不递减：被驱逐
+ * 消息的名额直接转移给本次发布（gate 凭此返回成功），不再释放
+ * 后 CAS 重抢——重抢时名额可被其它发布者先拿走，本次发布只能
+ * 再驱逐一条，一条 publish 连带驱逐多条、drop 量不可预测。
+ * 入队失败时 bus_enqueue 递减 pending，与转移名额配平。 */
+static bool bus_evict_oldest(MessageBus* bus, int ti, const char* topic,
+                             bool transfer_slot) {
     if (ti < 0) return false;
     if (!rb_evict_oldest_topic_all(bus->shards, &bus->pool,
                                    MSG_BUS_DISPATCH_THREADS, topic))
         return false;
     typeof(bus->topic_entries[0])* e = &bus->topic_entries[ti];
-    atomic_fetch_sub(&e->pending_count, 1);
+    if (!transfer_slot) atomic_fetch_sub(&e->pending_count, 1);
     uint64_t dc = atomic_fetch_add(&e->drop_count, 1) + 1;
     atomic_fetch_add(&bus->stat_dropped, 1);
     if (dc % 100 == 1)
@@ -835,8 +913,9 @@ static int bus_qos_gate(MessageBus* bus, int ti, const char* topic) {
     int block_waits = 0;    /* BLOCK 已等待毫秒数 */
     int evict_retries = 0;  /* DROP_OLDEST 无可驱逐时的短重试 */
     for (;;) {
-        uint32_t depth = atomic_load(&e->depth_eff);
-        uint32_t qf    = atomic_load(&e->qos_flags);
+        uint64_t packed = atomic_load(&e->qos_packed);
+        uint32_t depth = (uint32_t)packed;
+        uint32_t qf    = (uint32_t)(packed >> 32);
         uint32_t pending = atomic_load(&e->pending_count);
         if (pending < depth) {
             /* CAS 预留：并发发布者只有一个能抢到最后一个名额。 */
@@ -866,15 +945,27 @@ static int bus_qos_gate(MessageBus* bus, int ti, const char* topic) {
             block_waits++;
             continue;
         }
-        /* QOS_DROP_OLDEST：驱逐一条最旧排队消息腾名额后重试预留。
-         * 无可驱逐（pending 全是分发中回调或刚预留未入队者）时短重试
-         * 等预留者入队；仍无则超额预留一条——分发中消息不在队列里、
-         * 无从驱逐，旧语义同样入队，超额量以并发发布者数为界且随
-         * 分发完成回落，不静默丢弃。 */
-        if (bus_evict_oldest(bus, ti, topic)) continue;
-        if (++evict_retries > 25) {
-            atomic_fetch_add(&e->pending_count, 1);
-            return 0;
+        /* QOS_DROP_OLDEST：depth 是在途硬帽（预留+排队+分发中，
+         * 与 DROP_LATEST/BLOCK 同口径）。驱逐一条最旧排队消息，
+         * 其名额转移给本次发布。无可驱逐时分两种：
+         * - pending 全在回调中（dispatching==pending）：分发中消息
+         *   无从驱逐，立即 ERR_OVERFLOW 明说，不再超额预留——旧
+         *   实现超额量以并发发布者数为界无硬帽，depth=1 顺序发布
+         *   实际存活 depth+分发线程数（两席亲跑实锤）。
+         * - 有预留未入队者：短重试等其入队后可驱逐，仍无则
+         *   ERR_OVERFLOW。 */
+        /* pending>depth（depth 被调小）时驱逐只降计数不转移名额，
+         * 回到循环重新判定，直到 pending<=depth 才允许转移——否则
+         * 持续发布下 pending 永远停在旧 depth 之上。 */
+        if (bus_evict_oldest(bus, ti, topic, pending <= depth)) {
+            if (pending <= depth) return 0;
+            continue;
+        }
+        if (atomic_load(&e->dispatching_count) >= pending ||
+            ++evict_retries > 25) {
+            bus_qos_drop_count(bus, ti, topic,
+                               "QOS_DROP_OLDEST no evictable", depth);
+            return ERR_OVERFLOW;
         }
         flow_pal_sleep_us(200);
     }
@@ -961,10 +1052,13 @@ static void dispatch_message(MessageBus* bus, Message* msg, int tid) {
      * 运行无 lifespan（默认 0），此路径被跳过，热路径不加 topic_mutex。
      * 命中时用 msg->topic_idx 免锁定位条目；lifespan 是低频显式开关，qos 的
      * 并发改写属可接受的良性竞争。 */
-    if (atomic_load(&bus->has_lifespan_topics) &&
-        msg->type == MSG_TYPE_PUBLISH && msg->timestamp_us > 0 &&
-        msg->topic_idx >= 0 && msg->topic_idx < atomic_load(&bus->topic_count)) {
-        typeof(bus->topic_entries[0])* e = &bus->topic_entries[msg->topic_idx];
+    typeof(bus->topic_entries[0])* entry =
+        (msg->type == MSG_TYPE_PUBLISH && msg->topic_idx >= 0 &&
+         msg->topic_idx < atomic_load(&bus->topic_count))
+            ? &bus->topic_entries[msg->topic_idx] : NULL;
+    if (entry) atomic_fetch_add(&entry->dispatching_count, 1);
+    if (atomic_load(&bus->has_lifespan_topics) && entry) {
+        typeof(bus->topic_entries[0])* e = entry;
         TopicQos* q = &e->qos;
         if (q->lifespan_ms > 0) {
             /* lifespan 衡量消息在队列里"真实"滞留时长，须用墙钟时间：
@@ -982,6 +1076,7 @@ static void dispatch_message(MessageBus* bus, Message* msg, int tid) {
                              (unsigned long)dc);
                 }
                 atomic_fetch_sub(&e->pending_count, 1);
+                atomic_fetch_sub(&e->dispatching_count, 1);
                 return; /* message expired — skip dispatch entirely */
             }
         }
@@ -1010,12 +1105,16 @@ retry_snapshot:
     snap_count = 0;
     uint32_t s1;
     while ((s1 = atomic_load(&bus->subs_seq)) & 1u) { /* 写者进行中，自旋 */ }
-    for (int i = 0; i < bus->sub_count; i++) {
+    int sub_n = atomic_load(&bus->sub_count);
+    for (int i = 0; i < sub_n; i++) {
         SubEntry* s = &bus->subs[i];
-        if (!s->active) continue;
-        if (topic_match(s->topic, msg->topic)) {
+        if (!atomic_load(&s->active)) continue;
+        char t[MSG_BUS_MAX_TOPIC_LEN];
+        sub_topic_load(s, t);
+        if (topic_match(t, msg->topic)) {
             atomic_fetch_add(&s->in_flight, 1);
-            snap[snap_count++] = (CbSnap){ s->callback, s->user_data, s };
+            snap[snap_count++] = (CbSnap){
+                atomic_load(&s->callback), atomic_load(&s->user_data), s };
         }
     }
     if (atomic_load(&bus->subs_seq) != s1) {
@@ -1061,7 +1160,10 @@ retry_snapshot:
     }
 
     for (int i = 0; i < snap_count; i++) {
-        bus_cb_push(bus, BUS_CB_PLAIN, snap[i].src);
+        if (!bus_cb_push(bus, BUS_CB_PLAIN, snap[i].src)) {
+            atomic_fetch_add(&bus->stat_dropped, 1);
+            continue;
+        }
         snap[i].cb(msg, snap[i].ud);
         bus_cb_pop(bus, BUS_CB_PLAIN, snap[i].src);
         atomic_fetch_add(&bus->stat_delivered, 1);
@@ -1083,11 +1185,11 @@ retry_snapshot:
     /* Per-topic tracking: decrement in-flight count + update delivery stats.
      * 全部改为无锁：pending_count 与各计数原子，latency 样本推入当前分发线程
      * 自己的环（lat_ring_t[tid]），读时再合并——避免 N 个分发线程争抢 topic_mutex。 */
-    if (msg->type == MSG_TYPE_PUBLISH &&
-        msg->topic_idx >= 0 && msg->topic_idx < atomic_load(&bus->topic_count)) {
-        typeof(bus->topic_entries[0])* e = &bus->topic_entries[msg->topic_idx];
+    if (entry) {
+        typeof(bus->topic_entries[0])* e = entry;
         /* Message left the queue — free one slot of in-flight budget */
         atomic_fetch_sub(&e->pending_count, 1);
+        atomic_fetch_sub(&e->dispatching_count, 1);
 
         if (delivered > 0) {
             atomic_fetch_add(&e->deliver_count, (uint64_t)delivered);
@@ -1198,9 +1300,14 @@ static void* dispatch_thread_fn(void* arg) {
                 reply.type      = MSG_TYPE_REPLY;
                 reply.topic_idx = -1;
                 reply.timestamp_us = clock_now_monotonic_wall_us();
-                bus_cb_push(bus, BUS_CB_SVC, found);
-                handler(msg, &reply, handler_ud);
-                bus_cb_pop(bus, BUS_CB_SVC, found);
+                if (bus_cb_push(bus, BUS_CB_SVC, found)) {
+                    handler(msg, &reply, handler_ud);
+                    bus_cb_pop(bus, BUS_CB_SVC, found);
+                } else {
+                    /* 帧栈 OOM：不执行 handler，下方 reply 校验以
+                     * data_size=0 放行会冒充空回复，改显式内部错误。 */
+                    reply.data_size = MSG_INLINE_MAX_SIZE + 1;
+                }
                 /* handler 可把 sender 填满 64 字节无 NUL：请求方按 C
                  * 字符串读会越界，强制终止（身份字段回正同族）。 */
                 reply.sender[MSG_BUS_MAX_SENDER_LEN - 1] = '\0';
@@ -1277,6 +1384,8 @@ static void bus_teardown(MessageBus* bus) {
         shm_arena_destroy(bus->arena, true);
         bus->arena = NULL;
     }
+    free(bus->loans);
+    pthread_mutex_destroy(&bus->loan_mutex);
     free(bus);
 }
 
@@ -1292,6 +1401,8 @@ MessageBus* message_bus_create(const char* bus_name) {
     pthread_mutex_init(&bus->sub_mutex, NULL);
     pthread_cond_init(&bus->sub_cv, NULL);
     atomic_init(&bus->subs_seq, 0);
+    atomic_init(&bus->sub_count, 0);
+    pthread_mutex_init(&bus->loan_mutex, NULL);
     pthread_mutex_init(&bus->zc_mutex, NULL);
     pthread_cond_init(&bus->zc_cv, NULL);
     pthread_mutex_init(&bus->svc_mutex, NULL);
@@ -1594,8 +1705,9 @@ int message_bus_subscribe(MessageBus* bus, const char* topic,
      * 无限延期（持续流量下旧 unsubscribe 永不返回）。排空前宁可追加
      * 新槽位，表满则如实 ERR_OVERFLOW。 */
     SubEntry* e = NULL;
-    for (int i = 0; i < bus->sub_count; i++) {
-        if (!bus->subs[i].active &&
+    int sub_n = atomic_load(&bus->sub_count);
+    for (int i = 0; i < sub_n; i++) {
+        if (!atomic_load(&bus->subs[i].active) &&
             atomic_load(&bus->subs[i].in_flight) == 0) {
             e = &bus->subs[i];
             break;
@@ -1603,25 +1715,26 @@ int message_bus_subscribe(MessageBus* bus, const char* topic,
     }
 
     if (!e) {
-        if (bus->sub_count >= MSG_BUS_MAX_SUBSCRIBERS) {
+        if (sub_n >= MSG_BUS_MAX_SUBSCRIBERS) {
             LOG_WARN("message_bus", "SUB_OVERFLOW: topic '%s' cb=%p ud=%p — subscriber table "
                      "full (%d/%d), subscription dropped!",
                      topic, (void*)callback, user_data,
-                     bus->sub_count, MSG_BUS_MAX_SUBSCRIBERS);
+                     sub_n, MSG_BUS_MAX_SUBSCRIBERS);
             subs_write_end(bus);
             pthread_mutex_unlock(&bus->sub_mutex);
             bus_api_leave(bus);
             return ERR_OVERFLOW;
         }
-        e = &bus->subs[bus->sub_count++];
+        e = &bus->subs[sub_n];
+        atomic_store(&bus->sub_count, sub_n + 1);
     }
 
-    copy_cstr(e->topic, MSG_BUS_MAX_TOPIC_LEN, topic);
-    e->callback  = callback;
-    e->user_data = user_data;
+    sub_topic_store(e, topic);
+    atomic_store(&e->callback, callback);
+    atomic_store(&e->user_data, user_data);
     /* in_flight 绝不重置：复用门已保证其为 0，但 seqlock 快照回滚等
      * 瞬态增减仍与本槽位配平，重置会让计数变负绕过等待。 */
-    e->active    = true;
+    atomic_store(&e->active, true);
     update_subscriber_count(bus, topic);
     subs_write_end(bus);
     pthread_mutex_unlock(&bus->sub_mutex);
@@ -1645,12 +1758,15 @@ static int unsubscribe_impl(MessageBus* bus, const char* topic,
     int found_idx = -1;
     pthread_mutex_lock(&bus->sub_mutex);
     subs_write_begin(bus);
-    for (int i = 0; i < bus->sub_count; i++) {
+    int sub_n = atomic_load(&bus->sub_count);
+    for (int i = 0; i < sub_n; i++) {
         SubEntry* s = &bus->subs[i];
-        if (s->active && strcmp(s->topic, topic) == 0 &&
-            s->callback == callback &&
-            (!match_user_data || s->user_data == user_data)) {
-            s->active = false;
+        char t[MSG_BUS_MAX_TOPIC_LEN];
+        sub_topic_load(s, t);
+        if (atomic_load(&s->active) && strcmp(t, topic) == 0 &&
+            atomic_load(&s->callback) == callback &&
+            (!match_user_data || atomic_load(&s->user_data) == user_data)) {
+            atomic_store(&s->active, false);
             found_idx = i;
             break;
         }
@@ -1947,7 +2063,7 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
     pthread_mutex_unlock(&bus->zc_mutex);
 
     for (int i = 0; i < snap_count; i++) {
-        bus_cb_push(bus, BUS_CB_ZC, snap[i].src);
+        if (!bus_cb_push(bus, BUS_CB_ZC, snap[i].src)) continue;
         snap[i].cb(resolved_topic, sender ? sender : "", msg_id, ts,
                    data, data_size, snap[i].ud);
         bus_cb_pop(bus, BUS_CB_ZC, snap[i].src);
@@ -2022,9 +2138,10 @@ int message_bus_set_topic_qos(MessageBus* bus, const char* topic,
     for (int i = 0; i < atomic_load(&bus->topic_count); i++) {
         if (topic_entry_matches(bus->topic_entries[i].topic, topic)) {
             bus->topic_entries[i].qos = *qos;
-            atomic_store(&bus->topic_entries[i].depth_eff,
-                         qos->depth > 0 ? qos->depth : MSG_BUS_QUEUE_SIZE);
-            atomic_store(&bus->topic_entries[i].qos_flags, qf);
+            atomic_store(&bus->topic_entries[i].qos_packed,
+                         ((uint64_t)qf << 32) |
+                         (qos->depth > 0 ? qos->depth
+                                         : MSG_BUS_QUEUE_SIZE));
             if (qos->lifespan_ms > 0)
                 atomic_store(&bus->has_lifespan_topics, true);
             pthread_mutex_unlock(&bus->topic_mutex);
@@ -2039,9 +2156,9 @@ int message_bus_set_topic_qos(MessageBus* bus, const char* topic,
         copy_cstr(bus->topic_entries[idx].topic, MSG_BUS_MAX_TOPIC_LEN, topic);
         bus->topic_entries[idx].active = true;
         bus->topic_entries[idx].qos = *qos;
-        atomic_store(&bus->topic_entries[idx].depth_eff,
-                     qos->depth > 0 ? qos->depth : MSG_BUS_QUEUE_SIZE);
-        atomic_store(&bus->topic_entries[idx].qos_flags, qf);
+        atomic_store(&bus->topic_entries[idx].qos_packed,
+                     ((uint64_t)qf << 32) |
+                     (qos->depth > 0 ? qos->depth : MSG_BUS_QUEUE_SIZE));
         if (qos->lifespan_ms > 0)
             atomic_store(&bus->has_lifespan_topics, true);
         atomic_store_explicit(&bus->topic_count, tc + 1, memory_order_release);
@@ -2143,8 +2260,8 @@ int message_bus_topic_is_full(MessageBus* bus, const char* topic) {
     pthread_mutex_lock(&bus->topic_mutex);
     for (int i = 0; i < atomic_load(&bus->topic_count); i++) {
         if (topic_entry_matches(bus->topic_entries[i].topic, topic)) {
-            uint32_t depth =
-                atomic_load(&bus->topic_entries[i].depth_eff);
+            uint32_t depth = (uint32_t)atomic_load(
+                &bus->topic_entries[i].qos_packed);
             full = atomic_load(&bus->topic_entries[i].pending_count) >= depth
                        ? 1 : 0;
             break;
@@ -2301,6 +2418,11 @@ ShmArena* message_bus_arena(MessageBus* bus) {
     return arena;
 }
 
+/* loan 注册表上限：待 commit 的 loan 正常只是 begin→填充→commit
+ * 的短暂窗口，上限防 begin 不 commit 无界积压。满时 loan_begin
+ * 显式 ERR_OVERFLOW，不静默丢登记（丢了 commit 必被拒、更误导）。 */
+#define BUS_MAX_OUTSTANDING_LOANS 4096
+
 int message_bus_loan_begin(MessageBus* bus, uint32_t size,
                            ShmPayloadRef* out_ref, void** out_ptr) {
     if (!bus || !out_ref || !out_ptr || size == 0 ||
@@ -2308,11 +2430,70 @@ int message_bus_loan_begin(MessageBus* bus, uint32_t size,
         return ERR_INVALID_PARAM;
     if (!bus_api_enter(bus)) return ERR_BUSY;
     int ret = 0;
-    if (!bus->arena ||
-        shm_arena_alloc(bus->arena, size, 8u, out_ref, out_ptr) != 0)
+    pthread_mutex_lock(&bus->loan_mutex);
+    int slot = -1;
+    for (int i = 0; i < bus->loans_cap; i++)
+        if (bus->loans[i].state == 0) { slot = i; break; }
+    if (slot < 0 && bus->loans_cap < BUS_MAX_OUTSTANDING_LOANS) {
+        int ncap = bus->loans_cap ? bus->loans_cap * 2 : 64;
+        if (ncap > BUS_MAX_OUTSTANDING_LOANS)
+            ncap = BUS_MAX_OUTSTANDING_LOANS;
+        void* nl = realloc(bus->loans,
+                           (size_t)ncap * sizeof(*bus->loans));
+        if (nl) {
+            bus->loans = nl;
+            for (int i = bus->loans_cap; i < ncap; i++)
+                bus->loans[i].state = 0;
+            slot = bus->loans_cap;
+            bus->loans_cap = ncap;
+        }
+    }
+    if (slot < 0) {
+        LOG_ERROR("message_bus",
+                  "loan registry full (%d outstanding): loan_begin "
+                  "rejected", bus->loans_cap);
         ret = ERR_OVERFLOW;
+    } else if (!bus->arena ||
+               shm_arena_alloc(bus->arena, size, 8u, out_ref,
+                               out_ptr) != 0) {
+        ret = ERR_OVERFLOW;
+    } else {
+        bus->loans[slot].ref = *out_ref;
+        bus->loans[slot].state = 1;
+    }
+    pthread_mutex_unlock(&bus->loan_mutex);
     bus_api_leave(bus);
     return ret;
+}
+
+/* claim 一条已登记 loan：ref 须与登记逐字段一致。成功 claim 后
+ * state=2 防并发重复 commit 同一 loan；commit 失败由
+ * loan_release_claim 退回待 commit 可重试，成功由 loan_consume
+ * 销账。返回槽位号，-1=未登记/不一致/已在 commit 中。 */
+static int bus_loan_claim(MessageBus* bus, const ShmPayloadRef* ref) {
+    int slot = -1;
+    pthread_mutex_lock(&bus->loan_mutex);
+    for (int i = 0; i < bus->loans_cap; i++) {
+        if (bus->loans[i].state != 1) continue;
+        const ShmPayloadRef* r = &bus->loans[i].ref;
+        if (r->arena_id == ref->arena_id &&
+            r->generation == ref->generation &&
+            r->offset == ref->offset && r->size == ref->size &&
+            r->flags == ref->flags && r->seq_end == ref->seq_end) {
+            bus->loans[i].state = 2;
+            slot = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&bus->loan_mutex);
+    return slot;
+}
+static void bus_loan_settle(MessageBus* bus, int slot, bool consumed) {
+    if (slot < 0) return;
+    pthread_mutex_lock(&bus->loan_mutex);
+    if (slot < bus->loans_cap && bus->loans[slot].state == 2)
+        bus->loans[slot].state = consumed ? 0 : 1;
+    pthread_mutex_unlock(&bus->loan_mutex);
 }
 
 int message_bus_loan_commit(MessageBus* bus, const char* topic,
@@ -2324,6 +2505,15 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
         return ERR_INVALID_PARAM;
     if (!bus_api_enter(bus)) return ERR_BUSY;
 
+    /* ref 必须与 loan_begin 登记逐字段一致：size/seq_end 伪造放大
+     * 在此被拒（actual_size<=ref->size 只验调用方自报的两个数）。
+     * 未登记（含已消费的重复 commit）同样拒绝。 */
+    int loan_slot = bus_loan_claim(bus, ref);
+    if (loan_slot < 0) {
+        bus_api_leave(bus);
+        return ERR_INVALID_PARAM;
+    }
+
     uint32_t msg_type_id = 0, msg_schema_hash = 0;
     uint8_t msg_schema_ver = 0;
     if (type_name) {
@@ -2331,6 +2521,7 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
         if (!te) {
             LOG_ERROR("message_bus",
                       "loan_commit: unknown type_name '%s'", type_name);
+            bus_loan_settle(bus, loan_slot, false);
             bus_api_leave(bus);
             return ERR_NOT_FOUND;
         }
@@ -2346,6 +2537,7 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
         bus->arena ? shm_arena_resolve(bus->arena, ref) : NULL;
     if (!resolved_ptr || resolved_ptr != ptr ||
         !shm_arena_is_valid(bus->arena, ref)) {
+        bus_loan_settle(bus, loan_slot, false);
         bus_api_leave(bus);
         return ERR_INVALID_PARAM;
     }
@@ -2358,6 +2550,7 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
     int ti = bus_topic_entry(bus, resolved_topic);
     Message* msg = msg_alloc(bus);
     if (!msg) {
+        bus_loan_settle(bus, loan_slot, false);
         bus_api_leave(bus);
         return ERR_NOMEM;
     }
@@ -2385,11 +2578,13 @@ int message_bus_loan_commit(MessageBus* bus, const char* topic,
     int gate = bus_qos_gate(bus, ti, resolved_topic);
     if (gate != 0) {
         msg_pool_push(&bus->pool, msg);
+        bus_loan_settle(bus, loan_slot, false);
         bus_api_leave(bus);
         return gate;
     }
     int ret = bus_enqueue(bus, msg, ti, resolved_topic, msg_ts);
     if (ret != 0) msg_pool_push(&bus->pool, msg);
+    bus_loan_settle(bus, loan_slot, ret == 0);
     bus_api_leave(bus);
     return ret;
 }

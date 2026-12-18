@@ -870,6 +870,86 @@ static void test_bus_loan_commit_forged_ptr(void) {
     PASS();
 }
 
+
+/* R3 负例：loan size 伪造 + DROP_OLDEST 硬帽（两席亲跑形态） */
+
+static void test_bus_loan_commit_forged_size(void) {
+    TEST("bus loan_commit forged ref.size rejected, retry ok");
+    MessageBus* bus = message_bus_create("test_loan_fsize");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/loanfs", capture_cb, &c);
+    ShmPayloadRef ref;
+    void* ptr = NULL;
+    ASSERT_EQ(message_bus_loan_begin(bus, 8192, &ref, &ptr), 0, "loan");
+    memset(ptr, 'B', 8192);
+    /* 伪造 size 放大 128 倍：旧实现 rc=0 投递 data_size=1MiB，
+     * 消费者按 data_size 读出 8KB 分配之外。 */
+    ShmPayloadRef forged = ref;
+    forged.size = 1024u * 1024u;
+    forged.seq_end += forged.size - ref.size;
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanfs", "t", NULL,
+                                      &forged, ptr, forged.size),
+              ERR_INVALID_PARAM, "forged size must reject");
+    /* 只放大 actual_size（ref 不动）同样拒绝 */
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanfs", "t", NULL,
+                                      &ref, ptr, 1024u * 1024u),
+              ERR_INVALID_PARAM, "oversize actual must reject");
+    usleep(50000);
+    pthread_mutex_lock(&c.m);
+    int count = c.count;
+    pthread_mutex_unlock(&c.m);
+    ASSERT_EQ(count, 0, "forged size must not be delivered");
+    /* 拒绝后真 size 仍可提交（claim 退回待 commit） */
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanfs", "t", NULL,
+                                      &ref, ptr, 8192),
+              0, "real commit after rejects");
+    block_wait_entered(&c, 1);
+    /* 成功销账后重复 commit 同一 loan 拒绝 */
+    ASSERT_EQ(message_bus_loan_commit(bus, "t/loanfs", "t", NULL,
+                                      &ref, ptr, 8192),
+              ERR_INVALID_PARAM, "double commit must reject");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_bus_drop_oldest_hard_cap(void) {
+    TEST("bus DROP_OLDEST depth=1 hard cap, no over-reserve");
+    MessageBus* bus = message_bus_create("test_drop_oldest_cap");
+    TopicQos q = { .reliability = QOS_BEST_EFFORT, .depth = 1,
+                   .policy = QOS_DROP_OLDEST,
+                   .transport = TRANSPORT_INTRA };
+    ASSERT_EQ(message_bus_set_topic_qos(bus, "t/docap", &q), 0, "qos");
+    BlockCtx c = BLOCK_CTX_INIT;
+    message_bus_subscribe(bus, "t/docap", block_cb, &c);
+    int v = 1;
+    ASSERT_EQ(message_bus_publish(bus, "t/docap", "t", &v, sizeof(v)),
+              0, "first publish");
+    block_wait_entered(&c, 1);  /* 回调阻塞：pending=1=depth 全在分发中 */
+    /* 旧实现顺序 publish 全部 rc=0 超额入队，存活 depth+分发线程。
+     * 硬帽口径：无可驱逐（全在回调中）立即 ERR_OVERFLOW。 */
+    int successes = 0, overflows = 0;
+    for (int i = 0; i < 20; i++) {
+        int rc = message_bus_publish(bus, "t/docap", "t", &v, sizeof(v));
+        if (rc == 0) successes++;
+        else if (rc == ERR_OVERFLOW) overflows++;
+    }
+    ASSERT_EQ(successes, 0, "no over-reserve successes");
+    ASSERT_EQ(overflows, 20, "all overflow explicitly");
+    ASSERT_EQ(message_bus_topic_pending(bus, "t/docap"), 1,
+              "pending stays at depth");
+    block_release(&c);
+    for (int i = 0; i < 100 &&
+         message_bus_topic_pending(bus, "t/docap") != 0; i++)
+        usleep(10000);
+    ASSERT_EQ(message_bus_topic_pending(bus, "t/docap"), 0,
+              "pending drains");
+    /* 排空后恢复可发布（拒绝后仍可用） */
+    ASSERT_EQ(message_bus_publish(bus, "t/docap", "t", &v, sizeof(v)),
+              0, "publish after drain");
+    message_bus_destroy(bus);
+    PASS();
+}
+
 typedef struct {
     MessageBus* bus;
     volatile int unsub_done;
@@ -1712,6 +1792,8 @@ int main(void) {
     test_bus_loan_commit_accounting();
     test_bus_qos_concurrent_reservation();
     test_bus_loan_commit_forged_ptr();
+    test_bus_loan_commit_forged_size();
+    test_bus_drop_oldest_hard_cap();
     test_bus_cross_callback_unsubscribe_waits();
     test_bus_slot_generation_isolation();
     test_bus_tls_deep_nesting_destroy();
