@@ -593,6 +593,40 @@ int discovery_unadvertise(DiscoveryManager* dm, const char* topic) {
     return 0;
 }
 
+int discovery_count_advertised(DiscoveryManager* dm, const char* topic) {
+    if (!dm || !topic) return -1;
+    int count = 0;
+    pthread_mutex_lock(&dm->topo_mutex);
+    for (uint32_t i = 0; i < dm->my_topic_count; i++)
+        if (strcmp(dm->my_topics[i].topic, topic) == 0) count++;
+    pthread_mutex_unlock(&dm->topo_mutex);
+    return count;
+}
+
+int discovery_unadvertise_matching(DiscoveryManager* dm, const char* topic,
+                                   uint32_t type_id, double frequency_hz) {
+    if (!dm || !topic) return -1;
+    int rc = -1;
+    pthread_mutex_lock(&dm->topo_mutex);
+    /* 从尾部找：本世新增条目 append 在尾部，既有同名条目在前，
+     * 删最后一条匹配不误删既有声明（⑯ R11）。 */
+    for (uint32_t i = dm->my_topic_count; i-- > 0;) {
+        if (strcmp(dm->my_topics[i].topic, topic) == 0 &&
+            dm->my_topics[i].type_id == type_id &&
+            dm->my_topics[i].frequency_hz == frequency_hz) {
+            if (i < dm->my_topic_count - 1) {
+                memmove(&dm->my_topics[i], &dm->my_topics[i + 1],
+                        (dm->my_topic_count - i - 1) * sizeof(TopicAdvert));
+            }
+            dm->my_topic_count--;
+            rc = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&dm->topo_mutex);
+    return rc;
+}
+
 const TopologyGraph* discovery_get_topology(DiscoveryManager* dm) {
     return dm ? &dm->topology : NULL;
 }

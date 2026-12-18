@@ -151,14 +151,21 @@ static pthread_mutex_t g_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
  * cleanup 后 stop 会锁已 destroy 的 taskbase mutex、init 前
  * stop 锁零初始化 mutex，都是 UB 面。cleanup 后 start 同理
  * 拒绝，不再拿已 free 的 sample_buf/已 destroy 的 mutex 跑。 */
-static int g_learner_run_state;
+static _Atomic int g_learner_run_state;  /* health 无 lifecycle 锁读（R11） */
 /* 本世 init 在 discovery 里新增的 learner/status 条目数
  * （transport_advertise 内部一条 + 本节点显式一条，⑯ R10）：
  * discovery_advertise 只追加不去重，旧实现每 init/cleanup
  * 循环净增两条，终填满 DISC_MAX_TOPICS_PER_NODE。cleanup/
  * 回滚按此计数 discovery_unadvertise 逐条撤销。lifecycle
  * 锁内读写。 */
-static int g_discovery_advertised;
+static int g_disc_internal_added;   /* transport 内部条目真实新增 0/1 */
+static int g_disc_explicit_added;   /* 显式条目真实新增 0/1 */
+static double g_disc_explicit_freq; /* 显式条目 frequency_hz（撤销匹配键） */
+/* 退订失败锁存（⑯ R11 可靠性 G3）：残留回调指向本节点状态，
+ * 失败只 WARN 不进账时 health 仍报绿。锁存后 health 恒 -1
+ * 直到进程重启——transport_unsubscribe 现仅空参失败、实际
+ * 不可达，真失败时宁可显形不假装干净。 */
+static _Atomic long g_unsubscribe_failures;
 /* save 结果字段 atomic（⑯ R9）：execute 周期保存写、cleanup final
  * save 写、health/status 读，此前只锁了读侧（input 锁）写侧无锁，
  * TSan 必报。放 g 外避免 memset 原子对象；init 时清零。 */
@@ -882,7 +889,9 @@ static int learner_unsubscribe_all(Transport* transport) {
     int failures = 0;
     for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
         if (transport_unsubscribe(transport, subs[i].topic, subs[i].cb) != 0) {
-            LOG_WARN("learner", "unsubscribe %s failed", subs[i].topic);
+            LOG_ERROR("learner", "unsubscribe %s failed (residual callback latched)",
+                      subs[i].topic);
+            atomic_fetch_add(&g_unsubscribe_failures, 1);
             failures++;
         }
     }
@@ -895,10 +904,20 @@ static int learner_unsubscribe_all(Transport* transport) {
  * 条目只追加不去重，必须逐条撤销防填满。 */
 static void learner_unadvertise_discovery(void) {
     if (g.discovery) {
-        for (int i = 0; i < g_discovery_advertised; i++)
-            discovery_unadvertise(g.discovery, "learner/status");
+        /* 只撤销本世真实新增（⑯ R11 两席 G1）：满额时新增 0 条
+         * 就一条不删，既有 learner/status 声明不被误删；匹配
+         * type+freq 且删最后一条，不动更早的既有同名条目。 */
+        if (g_disc_explicit_added &&
+            discovery_unadvertise_matching(g.discovery, "learner/status",
+                                           0x4C524E53u, g_disc_explicit_freq) != 0)
+            LOG_WARN("learner", "explicit discovery entry already gone");
+        if (g_disc_internal_added &&
+            discovery_unadvertise_matching(g.discovery, "learner/status",
+                                           0x4C524E53u, 0) != 0)
+            LOG_WARN("learner", "internal discovery entry already gone");
     }
-    g_discovery_advertised = 0;
+    g_disc_internal_added = 0;
+    g_disc_explicit_added = 0;
 }
 
 static int learner_subscribe_and_task_init(Transport* transport,
@@ -911,26 +930,37 @@ static int learner_subscribe_and_task_init(Transport* transport,
     sub_failures += transport_subscribe(transport, "planning/trajectory", on_planning, NULL) != 0;
     sub_failures += transport_subscribe(transport, "perception/obstacles", on_obstacles, NULL) != 0;
     sub_failures += transport_subscribe(transport, "control/cmd",          on_control_cmd, NULL) != 0;
+    /* transport_advertise 内部 discovery_advertise 忽略返回值
+     * （满额新增 0 条仍返 0），真实新增只能靠前后计数差
+     * （⑯ R11 两席 G1：旧实现无条件记 1，满额 cleanup 误删
+     * 一条既有 learner/status）。discovery 为空时计数 -1，
+     * 差值按 0 处理。 */
+    int disc_before = discovery_count_advertised(discovery, "learner/status");
     if (sub_failures == 0 &&
         transport_advertise(transport, "learner/status", 0x4C524E53u) != 0)
         sub_failures++;
+    int disc_after = discovery_count_advertised(discovery, "learner/status");
+    g_disc_internal_added =
+        (disc_before >= 0 && disc_after > disc_before) ? 1 : 0;
     if (sub_failures != 0) {
         LOG_ERROR("learner", "subscribe/advertise failed (%d of 5)", sub_failures);
         learner_unsubscribe_all(transport);
+        learner_unadvertise_discovery();
         free(g.sample_buf);
         g.sample_buf = NULL;
         pthread_mutex_destroy(&g.buf_mutex);
         pthread_mutex_destroy(&g.model_mutex);
         return -1;
     }
-    /* transport_advertise 内部已 discovery_advertise 一条；
-     * 显式再一条带 train_hz。两条都记账，cleanup 逐条撤销。 */
-    g_discovery_advertised = 1;
+    /* 显式再一条带 train_hz；只有真成功才记账（⑯ R11）。 */
+    g_disc_explicit_freq = g.cfg_train_hz;
     if (discovery_advertise(discovery, "learner/status", 0x4C524E53u,
-                            CAP_PUBLISHER, g.cfg_train_hz) != 0)
+                            CAP_PUBLISHER, g.cfg_train_hz) != 0) {
         LOG_WARN("learner", "discovery_advertise learner/status failed (topology only)");
-    else
-        g_discovery_advertised++;
+        g_disc_explicit_added = 0;
+    } else {
+        g_disc_explicit_added = 1;
+    }
 
     /* 托管模式：初始化嵌入的 TaskBase 并挂上 vtable。s_plugin.taskbase 在
      * 静态初始化里已指向 &g.taskbase，故此处只需填好其内容。max_frequency_hz
@@ -979,8 +1009,9 @@ static int learner_init(MessageBus* bus, Transport* transport,
         return -1;
     }
     g_accepting_inputs = 0;
-    g_learner_run_state = 0;
-    g_discovery_advertised = 0;
+    atomic_store(&g_learner_run_state, 0);
+    g_disc_internal_added = 0;
+    g_disc_explicit_added = 0;
     atomic_store(&g_save_failures, 0);
     atomic_store(&g_save_durability_failures, 0);
     atomic_store(&g_last_save_failed, 0);
@@ -1013,12 +1044,12 @@ static int learner_start(void) {
         pthread_mutex_unlock(&g_lifecycle_mutex);
         return -1;
     }
-    if (g_learner_run_state == 1) {
+    if (atomic_load(&g_learner_run_state) == 1) {
         LOG_WARN("learner", "start while running: idempotent no-op");
         pthread_mutex_unlock(&g_lifecycle_mutex);
         return 0;
     }
-    if (g_learner_run_state == 2) {
+    if (atomic_load(&g_learner_run_state) == 2) {
         LOG_ERROR("learner", "start after stop rejected; cleanup+init to restart");
         pthread_mutex_unlock(&g_lifecycle_mutex);
         return -1;
@@ -1027,12 +1058,12 @@ static int learner_start(void) {
     if (rc != 0) {
         /* 可能已注册调度器再 task_start 失败：毒化为已停态，
          * 重试 start 会重复注册，须 cleanup+init（⑯ R10）。 */
-        g_learner_run_state = 2;
+        atomic_store(&g_learner_run_state, 2);
         LOG_WARN("learner", "node_start_managed failed: %d", rc);
         pthread_mutex_unlock(&g_lifecycle_mutex);
         return rc;
     }
-    g_learner_run_state = 1;
+    atomic_store(&g_learner_run_state, 1);
     LOG_INFO("learner", "started (managed) [state=%s]",
              statem_state_name(&g.sm, g.sm.current));
     node_announce_self(g.transport, &s_plugin);
@@ -1047,12 +1078,18 @@ static void learner_stop(void) {
     pthread_mutex_lock(&g_lifecycle_mutex);
     /* 入口守卫（⑯ R10）：未 init/未 start/重复 stop 一律 no-op，
      * 不锁零初始化或已 destroy 的 taskbase mutex。 */
-    if (!g_learner_initialized || g_learner_run_state != 1) {
+    if (!g_learner_initialized || atomic_load(&g_learner_run_state) != 1) {
         pthread_mutex_unlock(&g_lifecycle_mutex);
         return;
     }
     task_stop(&g.taskbase);
-    g_learner_run_state = 2;
+    atomic_store(&g_learner_run_state, 2);
+    /* stop 后不再收帧（⑯ R11 两席 G2）：旧实现 accepting 仍 1，
+     * 回调继续落账、health 在源新鲜时仍报 0。原地 restart
+     * 已显式拒绝，accepting 只由下一次 init 恢复。 */
+    pthread_mutex_lock(&g_input_mutex);
+    g_accepting_inputs = 0;
+    pthread_mutex_unlock(&g_input_mutex);
     pthread_mutex_unlock(&g_lifecycle_mutex);
 }
 
@@ -1079,7 +1116,7 @@ static void learner_cleanup(void) {
      * execute 不取 lifecycle 锁，持锁 join 不死锁。未 start
      * 时 taskbase 为 INITIALIZED 态 task_stop 直接返回 0。 */
     task_stop(&g.taskbase);
-    g_learner_run_state = 0;
+    atomic_store(&g_learner_run_state, 0);
     learner_unadvertise_discovery();
     task_base_destroy(&g.taskbase);
     /* 退出前最后保存一次 */
@@ -1127,6 +1164,10 @@ static int learner_health(void) {
     uint64_t planning_rx_us = g.planning_rx_us;
     pthread_mutex_unlock(&g_input_mutex);
     if (!initialized || !loaded) return -1;
+    /* health 绑运行态（⑯ R11 两席 G2）：未 start/已 stop 的
+     * 节点不在学，源再新鲜也不报绿。 */
+    if (atomic_load(&g_learner_run_state) != 1) return -1;
+    if (atomic_load(&g_unsubscribe_failures) > 0) return -1;
     if (save_failed) return -1;
     uint64_t now_us = clock_now_monotonic_wall_us();
     if (init_wall_us != 0 && now_us >= init_wall_us &&
