@@ -21,6 +21,7 @@
 #include "adas_msgs_gen.h"
 #include "clock_service.h"
 #include "scenario_loader.h"
+#include <cjson/cJSON.h>
 #include "nmea_parser.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1234,7 +1235,9 @@ static void test_scenario_load_map_id_traversal(void) {
 static void test_scenario_load_route_chain_missing_road(void) {
     unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
     const char* map_path = _write_fixture("kun9_map",
-        "{\"roads\":[{\"id\":\"r0\",\"lanes\":[{\"id\":\"r0.lane.1\","
+        "{\"roads\":[{\"id\":\"r0\",\"centerline\":[[0,0],[100,0]],"
+
+        "\"lanes\":[{\"id\":\"r0.lane.1\","
         "\"direction\":1,\"index\":1,\"width\":3.5,"
         "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}]}");
     char map_abs[256];
@@ -1446,7 +1449,9 @@ static void test_scenario_load_candidate_and_landmarks(void) {
      * map_file 相对名只在 cwd 存在。用绝对路径同样走第 3 候选。 */
     char map_json[8192];
     int off = snprintf(map_json, sizeof(map_json),
-                       "{\"roads\":[{\"id\":\"r0\",\"lanes\":[{\"id\":\"r0.lane.1\","
+                       "{\"roads\":[{\"id\":\"r0\",\"centerline\":[[0,0],[100,0]],"
+
+                       "\"lanes\":[{\"id\":\"r0.lane.1\","
                        "\"direction\":1,\"index\":1,\"width\":3.5,"
                        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}],"
                        "\"landmarks\":{\"traffic_lights\":[");
@@ -1579,7 +1584,9 @@ static void test_scenario_load_r3_hardening(void) {
     remove(path);
 
     const char* map_path = _write_fixture("kun9_lm_small_map",
-        "{\"roads\":[{\"id\":\"r0\",\"lanes\":[{\"id\":\"r0.lane.1\","
+        "{\"roads\":[{\"id\":\"r0\",\"centerline\":[[0,0],[100,0]],"
+
+        "\"lanes\":[{\"id\":\"r0.lane.1\","
         "\"direction\":1,\"index\":1,\"width\":3.5,"
         "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}],"
         "\"landmarks\":{\"traffic_lights\":["
@@ -1706,7 +1713,9 @@ static void test_scenario_load_r4_hardening(void) {
     remove(path);
 
     const char* map_path = _write_fixture("kun9_dup_map",
-        "{\"roads\":[{\"id\":\"r0\",\"lanes\":[{\"id\":\"r0.lane.1\","
+        "{\"roads\":[{\"id\":\"r0\",\"centerline\":[[0,0],[100,0]],"
+
+        "\"lanes\":[{\"id\":\"r0.lane.1\","
         "\"direction\":1,\"index\":1,\"width\":3.5,"
         "\"centerline\":[[0,0],[100,0]],\"successors\":[]}],"
         "\"lanes\":[]}]}");
@@ -1809,7 +1818,8 @@ static void test_scenario_load_r5_hardening(void) {
 
     path = _write_fixture("dup_lane_edge",
         "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
-        "{\"id\":0,\"nodes\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":0,\"nodes\":[[0,0],[100,0]],"
+        "\"centerline\":[[0,0],[100,0]],\"lanes\":["
         "{\"id\":\"a\"},{\"id\":\"a\"}]}]},\"actors\":[]}");
     TEST("duplicate lane id in embedded edge -> load fails");
     ASSERT(scenario_load(path) == NULL, "duplicate lane id must fail");
@@ -1817,20 +1827,170 @@ static void test_scenario_load_r5_hardening(void) {
 
     path = _write_fixture("dup_lane_norm_edge",
         "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
-        "{\"id\":0,\"nodes\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":0,\"nodes\":[[0,0],[100,0]],"
+        "\"centerline\":[[0,0],[100,0]],\"lanes\":["
         "{\"id\":1},{\"id\":\"1\"}]}]},\"actors\":[]}");
-    TEST("lane id 1 vs \"1\" (normalized dup) -> load fails");
+    TEST("numeric lane id (router registers strings only) -> load fails");
     ASSERT(scenario_load(path) == NULL,
            "canonical duplicate lane id must fail");
     remove(path);
 
     path = _write_fixture("lane_cl_zero_edge",
         "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
-        "{\"id\":0,\"nodes\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":0,\"nodes\":[[0,0],[100,0]],"
+        "\"centerline\":[[0,0],[100,0]],\"lanes\":["
         "{\"id\":\"a\",\"centerline\":[[0,0],[0,0]]}]}]},\"actors\":[]}");
     TEST("zero lane centerline in embedded edge -> load fails");
     ASSERT(scenario_load(path) == NULL,
            "lane geometry downstream consumes must be validated");
+    remove(path);
+    PASS();
+}
+
+
+/* ── ⑨ R6（两席 8.9/8.9）：逐字段几何记账 + 消费契约 + 坐标量程 ──
+ * R5 两席亲跑：map 双几何一短一长 degraded=0 干净加载；loader 放行
+ * router/world 消费不了的形态（numeric lanes 只有 centerline、
+ * numeric lane id、lane 无 centerline 且 road 无 centerline、只有
+ * lane centerline 的 road）；1e308 坐标干净加载。 */
+static void test_scenario_load_r6_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    char map_abs[256];
+    ScenarioConfig* sc;
+
+    TEST("map good nodes + zero centerline -> DEGRADED, not clean");
+    sc = _load_with_map("kun9_r6_dual_map",
+        "{\"roads\":[{\"id\":\"r1\",\"nodes\":[[0,0],[100,0]],"
+        "\"centerline\":[[0,0],[0,0]],\"lanes\":["
+        "{\"id\":\"r1.lane.1\",\"centerline\":[[0,0],[100,0]]}]}]}",
+        map_abs, sizeof(map_abs));
+    ASSERT(sc != NULL, "map stub sibling should load degraded");
+    ASSERT(sc->load_degraded,
+           "short sibling polyline must not be masked by long one");
+    ASSERT(strstr(sc->load_degraded_reason, "1 short road polyline") != NULL,
+           "reason must count per-field: %s", sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(map_abs);
+
+    TEST("map zero nodes + good centerline -> DEGRADED, not clean");
+    sc = _load_with_map("kun9_r6_dual2_map",
+        "{\"roads\":[{\"id\":\"r1\",\"nodes\":[[0,0],[0,0]],"
+        "\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"r1.lane.1\",\"centerline\":[[0,0],[100,0]]}]}]}",
+        map_abs, sizeof(map_abs));
+    ASSERT(sc != NULL && sc->load_degraded,
+           "zero nodes (world prefers nodes) must degrade");
+    scenario_free(sc);
+    remove(map_abs);
+
+    TEST("map length_m-only road -> degraded, reason not stub-mislabeled");
+    sc = _load_with_map("kun9_r6_decl_map",
+        "{\"roads\":[{\"id\":\"r1\",\"lanes\":2,\"length_m\":100}]}",
+        map_abs, sizeof(map_abs));
+    ASSERT(sc != NULL && sc->load_degraded,
+           "declared-only map road must degrade");
+    ASSERT(strstr(sc->load_degraded_reason,
+                  "1 declared-only") != NULL &&
+           strstr(sc->load_degraded_reason,
+                  "0 short road polyline") != NULL,
+           "reason must split declared vs stub: %s",
+           sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(map_abs);
+
+    TEST("map numeric lanes + centerline only -> nodes synthesized");
+    sc = _load_with_map("kun9_r6_numlanes_map",
+        "{\"roads\":[{\"id\":\"r1\",\"lanes\":2,"
+        "\"centerline\":[[0,0],[100,0]]}]}",
+        map_abs, sizeof(map_abs));
+    /* candidate-path warn degrades every _load_with_map fixture; the
+     * geometry itself must not add a degenerate/short reason. */
+    ASSERT(sc != NULL &&
+           strstr(sc->load_degraded_reason, "degenerate") == NULL,
+           "map numeric lanes + centerline is consumable via injection");
+    ASSERT(sc->road_network_json &&
+           strstr(sc->road_network_json, "\"nodes\"") != NULL,
+           "injection must synthesize nodes for router synth lanes");
+    scenario_free(sc);
+    remove(map_abs);
+
+    TEST("map numeric lane id -> load fails");
+    sc = _load_with_map("kun9_r6_numlaneid_map",
+        "{\"roads\":[{\"id\":\"r1\",\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":1,\"centerline\":[[0,0],[100,0]]}]}]}",
+        map_abs, sizeof(map_abs));
+    ASSERT(sc == NULL, "router registers string lane ids only");
+    remove(map_abs);
+
+    TEST("map lane w/o centerline + road w/o centerline -> load fails");
+    sc = _load_with_map("kun9_r6_lanenocl_map",
+        "{\"roads\":[{\"id\":\"r1\",\"nodes\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"r1.lane.1\"}]}]}",
+        map_abs, sizeof(map_abs));
+    ASSERT(sc == NULL,
+           "router fallback missing = zero-length lane at origin");
+    remove(map_abs);
+
+    TEST("map lane-centerline-only road (world drops) -> load fails");
+    sc = _load_with_map("kun9_r6_laneonly_map",
+        "{\"roads\":[{\"id\":\"r1\",\"lanes\":["
+        "{\"id\":\"r1.lane.1\",\"centerline\":[[0,0],[100,0]]}]}]}",
+        map_abs, sizeof(map_abs));
+    ASSERT(sc == NULL, "world_engine reads nodes/centerline only");
+    remove(map_abs);
+
+    const char* path = _write_fixture("numlanes_cl_only",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"centerline\":[[0,0],[100,0]]}]},"
+        "\"actors\":[]}");
+    TEST("embedded numeric lanes + centerline only -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "router synth lanes need nodes endpoints, no injection here");
+    remove(path);
+
+    path = _write_fixture("laneonly_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":[{\"id\":\"a\","
+        "\"centerline\":[[0,0],[100,0]]}]}]},\"actors\":[]}");
+    TEST("embedded lane-centerline-only edge -> load fails");
+    ASSERT(scenario_load(path) == NULL, "world drops lane-only edge");
+    remove(path);
+
+    path = _write_fixture("dup_lane_cross_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"dup\",\"centerline\":[[0,0],[100,0]]}]},"
+        "{\"id\":1,\"centerline\":[[100,0],[200,0]],\"lanes\":["
+        "{\"id\":\"dup\",\"centerline\":[[100,0],[200,0]]}]}]},"
+        "\"actors\":[]}");
+    TEST("embedded duplicate lane id across edges -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "lane ids are global in the router graph");
+    remove(path);
+
+    path = _write_fixture("huge_coord_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[0,0],[1e308,1e308]]}]},"
+        "\"actors\":[]}");
+    TEST("1e308 coordinate -> load fails (magnitude cap)");
+    ASSERT(scenario_load(path) == NULL,
+           "finite is not enough: coordinate magnitude must be capped");
+    remove(path);
+
+    sc = _load_with_map("kun9_r6_huge_map",
+        "{\"roads\":[{\"id\":\"r1\",\"lanes\":2,"
+        "\"nodes\":[[0,0],[1e308,1e308]]}]}",
+        map_abs, sizeof(map_abs));
+    TEST("map 1e308 coordinate -> load fails");
+    ASSERT(sc == NULL, "map entry same magnitude cap");
+    remove(map_abs);
+
+    path = _write_fixture("huge_z_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[0,0,0],[100,0,1e6]]}]},"
+        "\"actors\":[]}");
+    TEST("1e6 z coordinate -> load fails");
+    ASSERT(scenario_load(path) == NULL, "z magnitude capped too");
     remove(path);
     PASS();
 }
@@ -1879,29 +2039,20 @@ static void test_scenario_stock_drift_gate(void) {
         size_t rd = fread(buf, 1, (size_t)len, fp);
         fclose(fp);
         buf[rd] = '\0';
-        /* Top-level key check, not strstr: a comment mentioning
-         * "map_file" must not skip an embedded scenario (R5 arch G2).
-         * Cheap scan for the key at line start-ish positions is still
-         * text; use brace-depth tracking over the raw buffer. */
+        /* Real parse, not text scan (R6 arch G3): a top-level string
+         * VALUE "map_file" (e.g. {"name":"map_file"}) must not skip
+         * an embedded scenario, and an escaped key must not slip
+         * past. cJSON top-level key lookup is the ground truth the
+         * loader itself uses. Unparseable stock file = gate failure
+         * via ok<embedded below, not a silent skip. */
         bool declares_map = false;
         {
-            int depth = 0; bool in_str = false, esc = false;
-            for (size_t i = 0; buf[i]; i++) {
-                char ch = buf[i];
-                if (in_str) {
-                    if (esc) esc = false;
-                    else if (ch == '\\') esc = true;
-                    else if (ch == '"') in_str = false;
-                    continue;
-                }
-                if (ch == '"') {
-                    if (depth == 1 &&
-                        (strncmp(buf + i, "\"map_file\"", 10) == 0 ||
-                         strncmp(buf + i, "\"map_id\"", 8) == 0))
-                        declares_map = true;
-                    in_str = true;
-                } else if (ch == '{' || ch == '[') depth++;
-                else if (ch == '}' || ch == ']') depth--;
+            cJSON* doc = cJSON_Parse(buf);
+            if (doc) {
+                declares_map =
+                    cJSON_GetObjectItemCaseSensitive(doc, "map_file") ||
+                    cJSON_GetObjectItemCaseSensitive(doc, "map_id");
+                cJSON_Delete(doc);
             }
         }
         free(buf);
@@ -1937,6 +2088,11 @@ static void test_scenario_stock_drift_gate(void) {
     ASSERT(strstr(degraded_names, "suite.json(") != NULL &&
            strstr(degraded_names, "right_turn_side_parking.json(") != NULL,
            "degraded identity drifted: %s", degraded_names);
+    /* Reason pinned too, not just names (R6 arch G3): suite degrades
+     * on scenarios truncation, side_parking on declared geometry. */
+    ASSERT(strstr(degraded_names, "scenarios") != NULL &&
+           strstr(degraded_names, "length_m/curvature_profile only") != NULL,
+           "degraded reason drifted: %s", degraded_names);
     PASS();
 #else
     printf("⏭ SKIP (dirent gate POSIX only)\n");
@@ -2224,6 +2380,7 @@ int main(void) {
     test_scenario_load_r3_hardening();
     test_scenario_load_r4_hardening();
     test_scenario_load_r5_hardening();
+    test_scenario_load_r6_hardening();
     test_scenario_stock_drift_gate();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */
