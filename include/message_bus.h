@@ -166,6 +166,16 @@ typedef struct MessageBus MessageBus;
  * 创建消息总线并启动后台分发线程
  * @param bus_name 总线名称（仅用于调试标识）
  * @return 总线指针，失败返回 NULL
+ *
+ * 故障注入（仅供测试，生产勿设）：环境变量
+ * FLOW_MSG_BUS_CB_OOM_INJECT=<n> 在**每次 create 时重读**，语义是
+ * per-bus——每个新建 bus 各自把前 n 次回调帧入栈模拟为 OOM 失败
+ * （plain 回调跳过并记 dropped、zero_copy 不计通知数、service
+ * handler 不执行且请求方得 ERR_INTERNAL），同进程多 bus 时总跳过
+ * 数随 bus 数放大，不是进程级一次性计数。n 只接受纯十进制数字
+ * 1..1000000（不认符号/空白/尾随字符，与仓内其它 env 严格口径
+ * 一致）；未设或空串为关，非法值打 ERROR 并禁用注入，合法开启时
+ * create 打 WARN 点名，不静默改变行为。
  */
 MessageBus* message_bus_create(const char* bus_name);
 

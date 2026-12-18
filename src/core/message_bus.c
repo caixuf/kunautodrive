@@ -394,9 +394,9 @@ struct MessageBus {
     pthread_mutex_t loan_mutex;
     /* cb 帧栈 OOM 故障注入（默认 0=关）：create 时读
      * FLOW_MSG_BUS_CB_OOM_INJECT=<n>，前 n 次 bus_cb_push 模拟
-     * realloc 失败。R3/R4 两轮 OOM 跳过记账只有代码审查、无注入
-     * 实测（可靠性席 R4）；注入面显式开启才生效且 create 打 WARN，
-     * 不静默改变生产行为。 */
+     * realloc 失败。per-bus 语义与严格格式契约见 message_bus.h
+     * message_bus_create 登记（R6：可靠性席 G2 注入面只在 .c 注释、
+     * per-bus 重装未登记；架构席 env 解析口径不一致一并收）。 */
     atomic_int cb_oom_inject_remaining;
 };
 
@@ -495,8 +495,14 @@ static void bus_tls_ensure_cleanup(void) {
 }
 
 static bool bus_cb_push(MessageBus* bus, int kind, const void* entry) {
-    if (atomic_load(&bus->cb_oom_inject_remaining) > 0 &&
-        atomic_fetch_sub(&bus->cb_oom_inject_remaining, 1) > 0) {
+    /* 注入计数只在为正时 CAS 递减：恰好跳过 n 次且计数不打负
+     * （旧 load+fetch_sub 双步并发边界可越过 0，架构席 R5 登记）。 */
+    int inj = atomic_load(&bus->cb_oom_inject_remaining);
+    while (inj > 0 &&
+           !atomic_compare_exchange_weak(&bus->cb_oom_inject_remaining,
+                                         &inj, inj - 1)) {
+    }
+    if (inj > 0) {
         LOG_ERROR("message_bus", "callback frame stack OOM "
                   "(injected): callback skipped");
         return false;
@@ -1446,9 +1452,15 @@ MessageBus* message_bus_create(const char* bus_name) {
     {
         const char* inj = getenv("FLOW_MSG_BUS_CB_OOM_INJECT");
         if (inj && inj[0]) {
-            char* end = NULL;
-            long n = strtol(inj, &end, 10);
-            if (end && *end == '\0' && n > 0 && n <= 1000000) {
+            /* 严格纯数字 1..1000000：strtol 会吃前导空白与 '+' 号，
+             * 与仓内其它 env 全拒口径分叉（架构席 R5），逐字符校验。 */
+            long n = 0;
+            bool ok = true;
+            for (const char* p = inj; *p; p++) {
+                if (*p < '0' || *p > '9') { ok = false; break; }
+                if (n <= 1000000) n = n * 10 + (*p - '0');
+            }
+            if (ok && n > 0 && n <= 1000000) {
                 atomic_store(&bus->cb_oom_inject_remaining, (int)n);
                 LOG_WARN("message_bus",
                          "FLOW_MSG_BUS_CB_OOM_INJECT=%ld: first %ld "

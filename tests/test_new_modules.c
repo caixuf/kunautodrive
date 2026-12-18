@@ -1240,6 +1240,51 @@ static void test_bus_cb_oom_injection_accounting(void) {
     PASS();
 }
 
+static void test_bus_cb_oom_inject_env_contract(void) {
+    TEST("bus cb OOM inject env strict format + per-bus reload");
+    int v = 7;
+    /* 非法形态一律禁用：符号/空白/0/超上限/尾随垃圾，回调照常跑 */
+    const char* bad[] = {" 2", "+2", "2 ", "0", "-3", "abc", "2x",
+                         "1000001", "99999999999999999999", "\t1"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        setenv("FLOW_MSG_BUS_CB_OOM_INJECT", bad[i], 1);
+        MessageBus* bus = message_bus_create("test_cb_oom_badenv");
+        unsetenv("FLOW_MSG_BUS_CB_OOM_INJECT");
+        message_bus_subscribe_zero_copy(bus, "t/cboombad",
+                                        counting_zc_cb, NULL);
+        g_zc_calls = 0;
+        ASSERT_EQ(message_bus_publish_zero_copy(bus, "t/cboombad", "t",
+                                                &v, sizeof(v)),
+                  1, "invalid inject env '%s' disabled", bad[i]);
+        ASSERT_EQ(g_zc_calls, 1, "callback runs, env '%s'", bad[i]);
+        message_bus_destroy(bus);
+    }
+    /* per-bus 重装（头文件登记语义）：同 env 下两个 bus 各跳过首个 */
+    setenv("FLOW_MSG_BUS_CB_OOM_INJECT", "1", 1);
+    MessageBus* b1 = message_bus_create("test_cb_oom_perbus1");
+    MessageBus* b2 = message_bus_create("test_cb_oom_perbus2");
+    unsetenv("FLOW_MSG_BUS_CB_OOM_INJECT");
+    message_bus_subscribe_zero_copy(b1, "t/cboompb", counting_zc_cb, NULL);
+    message_bus_subscribe_zero_copy(b2, "t/cboompb", counting_zc_cb, NULL);
+    g_zc_calls = 0;
+    ASSERT_EQ(message_bus_publish_zero_copy(b1, "t/cboompb", "t",
+                                            &v, sizeof(v)),
+              0, "bus1 first callback injected skip");
+    ASSERT_EQ(message_bus_publish_zero_copy(b2, "t/cboompb", "t",
+                                            &v, sizeof(v)),
+              0, "bus2 first callback injected skip (per-bus)");
+    ASSERT_EQ(g_zc_calls, 0, "both buses skipped once each");
+    ASSERT_EQ(message_bus_publish_zero_copy(b1, "t/cboompb", "t",
+                                            &v, sizeof(v)),
+              1, "bus1 recovered");
+    ASSERT_EQ(message_bus_publish_zero_copy(b2, "t/cboompb", "t",
+                                            &v, sizeof(v)),
+              1, "bus2 recovered");
+    message_bus_destroy(b1);
+    message_bus_destroy(b2);
+    PASS();
+}
+
 typedef struct {
     MessageBus* bus;
     volatile int unsub_done;
@@ -2090,6 +2135,7 @@ int main(void) {
     test_bus_qos_timing_concurrent_flip();
     test_bus_loan_hash_full_registry();
     test_bus_cb_oom_injection_accounting();
+    test_bus_cb_oom_inject_env_contract();
     test_bus_cross_callback_unsubscribe_waits();
     test_bus_slot_generation_isolation();
     test_bus_tls_deep_nesting_destroy();
