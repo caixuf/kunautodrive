@@ -219,6 +219,7 @@ int main(int argc, char** argv) {
 
     McapMessage msg;
     int last_report = 0;
+    int replay_error = 0;
 
     while (g_running) {
         int ret = mcap_reader_next(g_reader, &msg);
@@ -233,7 +234,11 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        if (ret < 0) break;
+        if (ret < 0) {
+            LOG_ERROR("replay", "MCAP truncated/corrupt — replay aborted");
+            replay_error = 1;
+            break;
+        }
 
         /* ── 速度控制: 等待到正确的时间 ── */
         if (g_reader->base_time_ns > 0) {
@@ -288,5 +293,5 @@ int main(int argc, char** argv) {
     printf("  DBSCAN: %d obstacles detected\n", g_dbscan_detections);
     printf("  Frenet: %d trajectories planned\n", g_frenet_plans);
 
-    return 0;
+    return replay_error ? 1 : 0;
 }

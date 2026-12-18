@@ -5,15 +5,25 @@
  * @file bag.h
  * @brief 消息录制与回放（Bag）
  *
- * 文件格式 v2（带类型安全 + 索引）：
+ * 文件格式 v4（记录完整性契约，2026-12-18 ⑧ 第一刀）：
  *   [Header: magic("FLB_") 4B | version 4B | msg_count 8B | duration_us 8B |
- *            index_offset 8B | reserved 32B]
- *   [Records: type_id(4B)|schema_ver(1B)|endian(1B)|ts(8B)|topic_len(1B)|
- *             topic(N)|data_size(4B)|data(N)] × msg_count
- *   [Index: entry_count(8B) | entries[topic(64B)|count(8B)|first_off(8B)|last_off(8B)] |
- *            crc32(4B)]
+ *            index_offset 8B | reserved 32B] — 64B
+ *   [Records: type_id(4B)|schema_hash(4B)|schema_ver(1B)|endian(1B)|ts(8B)|
+ *             topic_len(1B)|topic(N)|data_size(4B)|data(N)] × msg_count
+ *   [Index: entry_count(8B) |
+ *           entries[topic(64B)|count(8B)|first_off(8B)|last_off(8B)|
+ *                   type_id(4B)|schema_hash(4B)|schema_ver(1B)] |
+ *           crc32(4B)] — crc32 为 IEEE CRC-32，覆盖 entry_count+entries 全部字节
  *
- * 向后兼容：reader 自动检测旧格式（前 4 字节 ≠ "FLB_"），fallback 到 legacy 解析。
+ * 兼容口径（reader 按 version 分发，写读一致）：
+ *   v4 = 当前格式，索引含 schema_hash 且 CRC 真算真验，索引计数和须等于
+ *        header msg_count，文件长度须与索引末尾精确吻合，否则 open 失败。
+ *   v3 = 旧 writer 实际写出的布局（record 含 schema_hash，但索引条目漏写
+ *        schema_hash、CRC 写死 0）；reader 按实际布局解析（索引 schema_hash
+ *        按 0，record 内 schema_hash 不受影响），旧文件可读回。
+ *   v2 = record 与索引均无 schema_hash，按 0 处理。
+ *   legacy = 前 4 字节 ≠ "FLB_" 的最旧格式。
+ *   未知 version / 截断 / CRC 不符一律显式失败，不冒充正常 EOF。
  *
  * 录制：
  *   BagWriter* w = bag_writer_open("out.bag");
@@ -55,10 +65,26 @@ int bag_writer_write(BagWriter* w, const Message* msg);
  */
 int bag_writer_attach(BagWriter* w, MessageBus* bus);
 
+/** Writer 三计数：入队 / 真落盘（fwrite 完整写出）/ 丢弃，互不冒充。 */
+typedef struct {
+    uint64_t enqueued;     /**< 成功入 ring 的记录数 */
+    uint64_t written;      /**< 字节已完整 fwrite 到文件的记录数 */
+    uint64_t dropped;      /**< ring 满 / 超大 / 写错误后被拒的记录数 */
+    uint64_t bytes_written;/**< flush 线程完整写出的记录字节数（不含 header/index） */
+    int      write_error;  /**< 首个写错误码（0=无，负数见 error_codes.h） */
+} BagWriterStats;
+
+/** 查询 writer 当前三计数（close 前可调）。0 成功，负数错误。 */
+int bag_writer_stats(BagWriter* w, BagWriterStats* stats);
+
 /**
- * 停止录制并关闭文件
+ * 停止录制并关闭文件。所有 fwrite/fflush/fsync/fclose 均查返回值。
+ * @return 0 全部落盘；负数 = 写失败（文件不可信，勿当完整录制用）
  */
-void bag_writer_close(BagWriter* w);
+int bag_writer_close(BagWriter* w);
+
+/** 同 bag_writer_close，并把最终三计数写回 stats（可为 NULL）。 */
+int bag_writer_close_with_stats(BagWriter* w, BagWriterStats* stats);
 
 /* ── Reader ───────────────────────────────────────────── */
 
@@ -198,6 +224,26 @@ int bag_reader_get_topics(BagReader* r, char topics[][64], int max_count,
  */
 int bag_reader_get_type_info(BagReader* r, const char* topic,
                              uint32_t* type_id, uint8_t* schema_ver);
+
+/** 同上，并输出索引中的 schema_hash（v2/v3 索引无此字段，按 0）。 */
+int bag_reader_get_type_info_ex(BagReader* r, const char* topic,
+                                uint32_t* type_id, uint32_t* schema_hash,
+                                uint8_t* schema_ver);
+
+/** 索引条目逐字段视图（往返断言 / 完整性核对用）。 */
+typedef struct {
+    char     topic[64];
+    uint64_t count;
+    uint64_t first_offset;
+    uint64_t last_offset;
+    uint32_t type_id;
+    uint32_t schema_hash;
+    uint8_t  schema_version;
+} BagIndexInfo;
+
+/** 按 topic 取索引条目。0 成功，负数 = 未找到/无索引。 */
+int bag_reader_get_index_entry(BagReader* r, const char* topic,
+                               BagIndexInfo* entry);
 
 /**
  * 关闭 bag 文件

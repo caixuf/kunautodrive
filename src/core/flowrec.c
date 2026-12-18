@@ -22,7 +22,7 @@
 #define FLOWREC_MAX_PREBUFFER_BYTES (512ULL * 1024ULL * 1024ULL)
 #define FLOWREC_BAG_HEADER_BYTES 64ULL
 #define FLOWREC_BAG_INDEX_FIXED_BYTES 12ULL
-#define FLOWREC_BAG_INDEX_ENTRY_BYTES 93ULL
+#define FLOWREC_BAG_INDEX_ENTRY_BYTES 97ULL /* v4: +schema_hash */
 
 typedef enum {
     FLOWREC_TRIGGER_ALWAYS_ON,
@@ -445,7 +445,20 @@ static void free_prebuffer(FlowrecCollector* collector) {
 
 static void close_writer(FlowrecCollector* collector) {
     if (!collector->writer) return;
-    bag_writer_close(collector->writer);
+    /* close 返回状态 + 三计数对账：入队未落盘的不许继续算 messages_written */
+    BagWriterStats stats;
+    int rc = bag_writer_close_with_stats(collector->writer, &stats);
+    if (stats.written < stats.enqueued) {
+        uint64_t lost = stats.enqueued - stats.written;
+        collector->messages_dropped += lost;
+        collector->messages_written =
+            collector->messages_written >= lost
+                ? collector->messages_written - lost : 0;
+    }
+    if (rc != 0) {
+        collector->write_errors++;
+        set_collector_error(collector, "Bag writer close failed (records may be lost)");
+    }
     collector->writer = NULL;
     collector->opened_us = 0;
     collector->estimated_file_bytes = 0;
@@ -544,7 +557,7 @@ static int open_writer(FlowrecCollector* collector, uint64_t now_us) {
     }
     collector->writer = bag_writer_open(path);
     if (!collector->writer) {
-        set_collector_error(collector, "could not open Bag v2 output");
+        set_collector_error(collector, "could not open Bag output");
         collector->write_errors++;
         return ERR_IO;
     }
@@ -566,8 +579,9 @@ static bool indexed_topic_exists(const FlowrecCollector* collector, const char* 
 
 static uint64_t record_size(const Message* message) {
     size_t topic_len = strnlen(message->topic, MSG_BUS_MAX_TOPIC_LEN - 1);
-    return 4ULL + 1ULL + 1ULL + 8ULL + 1ULL + (uint64_t)topic_len + 4ULL +
-           (uint64_t)message->data_size;
+    /* v4 record: type_id+schema_hash+schema_ver+endian+ts+tlen+topic+dsize+data */
+    return 4ULL + 4ULL + 1ULL + 1ULL + 8ULL + 1ULL + (uint64_t)topic_len +
+           4ULL + (uint64_t)message->data_size;
 }
 
 static bool should_rotate(const FlowrecCollector* collector, const Message* message,
@@ -598,7 +612,7 @@ static int write_message(FlowrecCollector* collector, const Message* message,
     if (bag_writer_write(collector->writer, message) != 0) {
         collector->messages_dropped++;
         collector->write_errors++;
-        set_collector_error(collector, "Bag v2 writer dropped a record");
+        set_collector_error(collector, "Bag writer dropped a record");
         return ERR_IO;
     }
     if (!indexed_topic_exists(collector, message->topic) &&

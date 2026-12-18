@@ -188,11 +188,14 @@ McapWriter* mcap_writer_open(const char* path, const char* profile) {
     w->fp = fopen(path, "wb");
     if (!w->fp) { free(w); return NULL; }
 
-    /* Magic */
-    fwrite(MCAP_MAGIC, MCAP_MAGIC_LEN, 1, w->fp);
-
     snprintf(w->profile, sizeof(w->profile), "%s", profile ? profile : "x-json");
-    write_header(w);
+    /* Magic + Header 写失败显式 open 失败，不留半成品 writer */
+    if (fwrite(MCAP_MAGIC, 1, MCAP_MAGIC_LEN, w->fp) != MCAP_MAGIC_LEN ||
+        write_header(w) != 0) {
+        fclose(w->fp);
+        free(w);
+        return NULL;
+    }
 
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -204,7 +207,8 @@ McapWriter* mcap_writer_open(const char* path, const char* profile) {
 uint16_t mcap_writer_register_channel(McapWriter* w, const char* topic,
                                       const char* schema_name,
                                       const char* schema_json) {
-    if (!w || w->channel_count >= MCAP_MAX_CHANNELS) return 0;
+    if (!w || !topic || !schema_name || !schema_json ||
+        w->channel_count >= MCAP_MAX_CHANNELS) return 0;
 
     McapChannel* ch = &w->channels[w->channel_count];
     ch->id         = (uint16_t)(w->channel_count + 1);
@@ -214,12 +218,12 @@ uint16_t mcap_writer_register_channel(McapWriter* w, const char* topic,
     snprintf(ch->schema_name, sizeof(ch->schema_name), "%s", schema_name);
     snprintf(ch->encoding, sizeof(ch->encoding), "json");
 
-    /* Write Schema record */
-    write_schema(w, ch->schema_id, schema_name, "jsonschema", schema_json);
+    /* Schema/Channel 任一写失败返回 0 号 id 显式失败，不登记半成品 channel */
+    if (write_schema(w, ch->schema_id, schema_name, "jsonschema",
+                     schema_json) != 0)
+        return 0;
     w->schema_count++;
-
-    /* Write Channel record */
-    write_channel_record(w, ch);
+    if (write_channel_record(w, ch) != 0) return 0;
 
     w->channel_count++;
     return ch->id;
@@ -259,13 +263,11 @@ int mcap_writer_close(McapWriter** pw) {
     if (!pw || !*pw) return -1;
     McapWriter* w = *pw;
 
-    write_footer(w);
-
-    /* Trailing magic */
-    fwrite(MCAP_MAGIC, MCAP_MAGIC_LEN, 1, w->fp);
-
-    /* Stats flush */
-    fflush(w->fp);
+    int rc = 0;
+    if (write_footer(w) != 0) rc = -1;
+    if (fwrite(MCAP_MAGIC, 1, MCAP_MAGIC_LEN, w->fp) != MCAP_MAGIC_LEN)
+        rc = -1;
+    if (fflush(w->fp) != 0) rc = -1;
     uint64_t total_bytes = (uint64_t)ftell(w->fp);
 
     printf("\n[McapWriter] %s: %"PRIu64" bytes, %u channels\n",
@@ -276,10 +278,10 @@ int mcap_writer_close(McapWriter** pw) {
                w->channels[i].message_count);
     }
 
-    fclose(w->fp);
+    if (fclose(w->fp) != 0) rc = -1;
     free(w);
     *pw = NULL;
-    return 0;
+    return rc;
 }
 
 /* ── 便捷: 构造简单 JSON 消息 ─────────────────────────────── */

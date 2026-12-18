@@ -3,6 +3,8 @@
 #include "error_codes.h"
 #include "message_bus.h"
 #include "transport.h"
+#include "mcap_reader.h"
+#include "mcap_writer.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -63,6 +65,11 @@ static void cleanup_artifacts(void) {
     unlink(ARTIFACT_DIR "/ipc.bag");
     unlink(ARTIFACT_DIR "/nonmono.bag");
     unlink(ARTIFACT_DIR "/large.bag");
+    unlink(ARTIFACT_DIR "/integrity.bag");
+    unlink(ARTIFACT_DIR "/truncated.bag");
+    unlink(ARTIFACT_DIR "/corrupt.bag");
+    unlink(ARTIFACT_DIR "/roundtrip.mcap");
+    unlink(ARTIFACT_DIR "/truncated.mcap");
     rmdir(ARTIFACT_DIR);
 }
 
@@ -580,6 +587,228 @@ static void test_replay_large_payload(void) {
     PASS();
 }
 
+
+/* ── ⑧ 记录完整性契约 ─────────────────────────────────────── */
+
+static void write_typed_record(BagWriter* writer, const char* topic,
+                               uint64_t ts_us, int value,
+                               uint32_t type_id, uint32_t schema_hash,
+                               uint8_t schema_ver) {
+    Message msg;
+    memset(&msg, 0, sizeof(msg));
+    snprintf(msg.topic, sizeof(msg.topic), "%s", topic);
+    snprintf(msg.sender, sizeof(msg.sender), "test_writer");
+    msg.timestamp_us = ts_us;
+    msg.type = MSG_TYPE_PUBLISH;
+    msg.type_id = type_id;
+    msg.schema_hash = schema_hash;
+    msg.schema_version = schema_ver;
+    msg.endian_marker = 0x12;
+    msg.data_size = sizeof(value);
+    memcpy(msg.data, &value, sizeof(value));
+    ASSERT(bag_writer_write(writer, &msg) == 0, "typed write failed");
+}
+
+static long file_size_of(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? (long)st.st_size : -1;
+}
+
+static int copy_prefix(const char* src, const char* dst, long bytes) {
+    FILE* in = fopen(src, "rb");
+    FILE* out = fopen(dst, "wb");
+    if (!in || !out) { if (in) fclose(in); if (out) fclose(out); return -1; }
+    char buf[4096];
+    long left = bytes;
+    while (left > 0) {
+        size_t want = left > (long)sizeof(buf) ? sizeof(buf) : (size_t)left;
+        size_t got = fread(buf, 1, want, in);
+        if (got == 0 || fwrite(buf, 1, got, out) != got) {
+            fclose(in); fclose(out); return -1;
+        }
+        left -= (long)got;
+    }
+    fclose(in);
+    return fclose(out);
+}
+
+static void test_index_roundtrip_and_counts(void) {
+    TEST("bag v4 index fields + enqueued/written/played agree");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/integrity.bag";
+    BagWriter* writer = bag_writer_open(path);
+    ASSERT(writer != NULL, "open failed");
+    write_typed_record(writer, "t/alpha", 1000000ULL, 1, 0xAAAA0001u, 0x11112222u, 3);
+    write_typed_record(writer, "t/beta",  1100000ULL, 2, 0xBBBB0002u, 0x33334444u, 5);
+    write_typed_record(writer, "t/alpha", 1200000ULL, 3, 0xAAAA0001u, 0x11112222u, 3);
+    BagWriterStats stats;
+    ASSERT(bag_writer_close_with_stats(writer, &stats) == ERR_OK,
+           "close must report success only when fully written");
+    ASSERT(stats.enqueued == 3 && stats.written == 3 && stats.dropped == 0,
+           "counts enqueued=%llu written=%llu dropped=%llu",
+           (unsigned long long)stats.enqueued,
+           (unsigned long long)stats.written,
+           (unsigned long long)stats.dropped);
+
+    BagReader* reader = bag_reader_open(path);
+    ASSERT(reader != NULL, "reader open failed (v4 CRC/index validation)");
+    BagIndexInfo alpha, beta;
+    ASSERT(bag_reader_get_index_entry(reader, "t/alpha", &alpha) == ERR_OK,
+           "alpha index missing");
+    ASSERT(bag_reader_get_index_entry(reader, "t/beta", &beta) == ERR_OK,
+           "beta index missing");
+    ASSERT(strcmp(alpha.topic, "t/alpha") == 0 && alpha.count == 2 &&
+           alpha.type_id == 0xAAAA0001u && alpha.schema_hash == 0x11112222u &&
+           alpha.schema_version == 3,
+           "alpha index fields misaligned: count=%llu type=0x%x hash=0x%x ver=%u",
+           (unsigned long long)alpha.count, alpha.type_id,
+           alpha.schema_hash, alpha.schema_version);
+    ASSERT(beta.count == 1 && beta.type_id == 0xBBBB0002u &&
+           beta.schema_hash == 0x33334444u && beta.schema_version == 5,
+           "beta index fields misaligned");
+    ASSERT(alpha.first_offset == 64 && beta.first_offset > alpha.first_offset &&
+           alpha.last_offset > beta.first_offset &&
+           beta.last_offset == beta.first_offset,
+           "index offsets wrong: a[%llu,%llu] b[%llu,%llu]",
+           (unsigned long long)alpha.first_offset,
+           (unsigned long long)alpha.last_offset,
+           (unsigned long long)beta.first_offset,
+           (unsigned long long)beta.last_offset);
+    uint32_t type_id = 0, schema_hash = 0;
+    uint8_t schema_ver = 0;
+    ASSERT(bag_reader_get_type_info_ex(reader, "t/beta", &type_id,
+                                       &schema_hash, &schema_ver) == ERR_OK &&
+           type_id == 0xBBBB0002u && schema_hash == 0x33334444u &&
+           schema_ver == 5, "type_info_ex mismatch");
+
+    BagReplayOptions options;
+    memset(&options, 0, sizeof(options));
+    options.publish_fn = noop_publish_cb;
+    uint64_t played = 0;
+    ASSERT(bag_reader_play_with_options(reader, &options, &played) == ERR_OK,
+           "replay failed");
+    ASSERT(played == stats.written,
+           "three-way count mismatch: written=%llu played=%llu",
+           (unsigned long long)stats.written, (unsigned long long)played);
+    bag_reader_close(reader);
+    PASS();
+}
+
+static void test_truncated_and_corrupt_bag_rejected(void) {
+    TEST("truncated/corrupt bag rejected, not clean EOF");
+    ensure_artifact_dir();
+    const char* src = ARTIFACT_DIR "/integrity.bag";
+    long size = file_size_of(src);
+    ASSERT(size > 100, "source bag missing");
+
+    /* 截掉索引尾巴 */
+    const char* trunc_path = ARTIFACT_DIR "/truncated.bag";
+    ASSERT(copy_prefix(src, trunc_path, size - 10) == 0, "copy failed");
+    BagReader* reader = bag_reader_open(trunc_path);
+    ASSERT(reader == NULL, "index-truncated bag must fail open");
+    if (reader) bag_reader_close(reader);
+
+    /* 记录区中截断（索引整体缺失） */
+    ASSERT(copy_prefix(src, trunc_path, 90) == 0, "copy failed");
+    reader = bag_reader_open(trunc_path);
+    ASSERT(reader == NULL, "record-truncated bag must fail open");
+    if (reader) bag_reader_close(reader);
+
+    /* 索引字节翻转 -> CRC 不符 */
+    const char* corrupt_path = ARTIFACT_DIR "/corrupt.bag";
+    ASSERT(copy_prefix(src, corrupt_path, size) == 0, "copy failed");
+    FILE* fp = fopen(corrupt_path, "r+b");
+    ASSERT(fp != NULL, "open corrupt copy failed");
+    ASSERT(fseek(fp, size - 6, SEEK_SET) == 0, "seek failed");
+    int byte = fgetc(fp);
+    ASSERT(byte != EOF && fseek(fp, size - 6, SEEK_SET) == 0, "read failed");
+    ASSERT(fputc(byte ^ 0xFF, fp) != EOF, "flip failed");
+    ASSERT(fclose(fp) == 0, "close failed");
+    reader = bag_reader_open(corrupt_path);
+    ASSERT(reader == NULL, "CRC-corrupt bag must fail open");
+    if (reader) bag_reader_close(reader);
+    PASS();
+}
+
+#if !defined(_WIN32)
+static void test_write_failure_dev_full(void) {
+    TEST("bag write failure (/dev/full) explicit, counts show loss");
+    BagWriter* writer = bag_writer_open("/dev/full");
+    if (!writer) { PASS(); return; }  /* open 期即失败也算显式失败 */
+    static uint8_t payload[8192];
+    memset(payload, 0x5A, sizeof(payload));
+    Message msg;
+    memset(&msg, 0, sizeof(msg));
+    snprintf(msg.topic, sizeof(msg.topic), "t/full");
+    snprintf(msg.sender, sizeof(msg.sender), "test_writer");
+    msg.type = MSG_TYPE_PUBLISH;
+    msg.data_size = sizeof(payload);
+    msg.payload_kind = MSG_PAYLOAD_LOANED;
+    msg._loaned_data = payload;
+    int write_errors = 0;
+    for (int i = 0; i < 200; i++) {
+        msg.timestamp_us = 1000000ULL + (uint64_t)i * 1000ULL;
+        if (bag_writer_write(writer, &msg) != 0) write_errors++;
+    }
+    BagWriterStats stats;
+    int rc = bag_writer_close_with_stats(writer, &stats);
+    ASSERT(rc != ERR_OK, "close to /dev/full must not report success");
+    ASSERT(stats.written < stats.enqueued || stats.dropped > 0 ||
+           write_errors > 0,
+           "loss invisible: enqueued=%llu written=%llu dropped=%llu",
+           (unsigned long long)stats.enqueued,
+           (unsigned long long)stats.written,
+           (unsigned long long)stats.dropped);
+    PASS();
+}
+#endif
+
+static void test_mcap_roundtrip_and_truncation(void) {
+    TEST("mcap roundtrip counts + truncation is error not EOF");
+    ensure_artifact_dir();
+    const char* path = ARTIFACT_DIR "/roundtrip.mcap";
+    McapWriter* writer = mcap_writer_open(path, "x-json");
+    ASSERT(writer != NULL, "mcap open failed");
+    uint16_t ch = mcap_writer_register_channel(writer, "t/mcap", "T", "{}");
+    ASSERT(ch >= 1, "channel register failed");
+    for (int i = 0; i < 3; i++) {
+        char json[32];
+        int len = snprintf(json, sizeof(json), "{\"v\":%d}", i);
+        ASSERT(mcap_writer_write_msg(writer, ch,
+                                     1000000000ULL + (uint64_t)i * 1000000ULL,
+                                     json, (uint32_t)len) == 0,
+               "mcap write failed");
+    }
+    ASSERT(mcap_writer_close(&writer) == 0, "mcap close failed");
+
+    McapReader* reader = mcap_reader_open(path);
+    ASSERT(reader != NULL, "mcap reader open failed");
+    McapMessage msg;
+    int count = 0, rc = 0;
+    while ((rc = mcap_reader_next(reader, &msg)) == 1) {
+        ASSERT(strcmp(msg.topic, "t/mcap") == 0, "topic mismatch");
+        count++;
+    }
+    ASSERT(rc == 0, "clean mcap must end with EOF rc=0, got %d", rc);
+    ASSERT(count == 3, "expected 3 mcap messages, got %d", count);
+    mcap_reader_close(reader);
+
+    /* 截掉 footer+尾 magic：next 必须报错，不许当播完 */
+    long size = file_size_of(path);
+    ASSERT(size > 40, "mcap file too small");
+    const char* trunc_path = ARTIFACT_DIR "/truncated.mcap";
+    ASSERT(copy_prefix(path, trunc_path, size - 20) == 0, "copy failed");
+    reader = mcap_reader_open(trunc_path);
+    if (reader) {
+        int seen = 0;
+        while ((rc = mcap_reader_next(reader, &msg)) == 1) seen++;
+        ASSERT(rc == -1,
+               "truncated mcap must error (seen=%d rc=%d)", seen, rc);
+        mcap_reader_close(reader);
+    }
+    PASS();
+}
+
 int main(void) {
     cleanup_artifacts();
     ensure_artifact_dir();
@@ -590,6 +819,12 @@ int main(void) {
     test_replay_large_payload();
     test_replay_ipc_transport_boundary();
     test_flowctl_play_validation();
+    test_index_roundtrip_and_counts();
+    test_truncated_and_corrupt_bag_rejected();
+#if !defined(_WIN32)
+    test_write_failure_dev_full();
+#endif
+    test_mcap_roundtrip_and_truncation();
     cleanup_artifacts();
 
     if (g_failed != 0) {
