@@ -1517,6 +1517,148 @@ static void test_param_r3_bridge_concurrent(void) {
     PASS();
 }
 
+
+/* ── ⑤ R4：params 变体键 / 嵌套祖先注销 / register_hot 幂等 ── */
+
+static void test_config_r4_params_key_variants(void) {
+    TEST("config R4: _pid_kp/PID_KP params variants rejected");
+    char path[108];
+    snprintf(path, sizeof(path), "/tmp/flow_cfg_r4_%ld.json", (long)getpid());
+    /* 下划线前缀变体：旧实现整类跳过、零警告静默落默认值 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"_pid_kp\":1.0}}]}");
+    ASSERT(config_load(path) == NULL, "_pid_kp must fail, not silently default");
+    /* 大小写变体：旧实现编辑距离 6 只 WARN 放行 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"PID_KP\":1.0}}]}");
+    ASSERT(config_load(path) == NULL, "PID_KP case variant must fail");
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":\"{\\\"Cruise_Speed\\\":2.0}\"}]}");
+    ASSERT(config_load(path) == NULL, "Cruise_Speed case variant must fail");
+    /* 注释白名单在 params 内仍放行 */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"_comment\":\"n\",\"_comment_gain\":\"n\","
+        "\"_governance\":\"n\",\"pid_kp\":1.0}}]}");
+    LauncherConfig* cfg = config_load(path);
+    ASSERT(cfg != NULL, "comment whitelist keys in params must load");
+    config_free(cfg);
+    /* 远离已知集的下划线新键 WARN 放行（可见，不静默） */
+    write_temp_config(path,
+        "{\"processes\":[{\"name\":\"a\",\"library_path\":\"x\","
+        "\"params\":{\"_brand_new_widget_gain\":3}}]}");
+    cfg = config_load(path);
+    ASSERT(cfg != NULL, "far unknown _key must load with WARN");
+    config_free(cfg);
+    unlink(path);
+    PASS();
+}
+
+static int g_r4_ancestor_unreg_rc = 999;
+static int g_r4_unrelated_unreg_rc = 999;
+static void r4_b_cb(const char* name, ParamValue o, ParamValue n, void* ud) {
+    (void)name; (void)o; (void)n; (void)ud;
+    /* B 回调里注销祖先帧 A：必须 ERR_BUSY 且不生效 */
+    g_r4_ancestor_unreg_rc = param_set_callback("r4.a", NULL, NULL);
+    /* 无关参数嵌套注销不受影响 */
+    g_r4_unrelated_unreg_rc = param_set_callback("r4.c", NULL, NULL);
+}
+static void r4_a_cb(const char* name, ParamValue o, ParamValue n, void* ud) {
+    (void)name; (void)o; (void)n; (void)ud;
+    param_set_float("r4.b", 2.0);   /* 嵌套 SET B */
+}
+static int g_r4_self_unreg_rc = 999;
+static void r4_self_cb(const char* name, ParamValue o, ParamValue n, void* ud) {
+    (void)o; (void)n; (void)ud;
+    g_r4_self_unreg_rc = param_set_callback(name, NULL, NULL);
+}
+static int g_r4_reentry_guard = 0;
+static int g_r4_reentry_unreg_rc = 999;
+static void r4_reentry_cb(const char* name, ParamValue o, ParamValue n,
+                          void* ud) {
+    (void)o; (void)n; (void)ud;
+    if (!g_r4_reentry_guard) {
+        g_r4_reentry_guard = 1;
+        param_set_float(name, 3.0);   /* 同名重入：祖先+栈顶两份 */
+    } else {
+        /* 内层注销：祖先帧同名仍在执行，必须 ERR_BUSY */
+        g_r4_reentry_unreg_rc = param_set_callback(name, NULL, NULL);
+    }
+}
+
+static void test_param_r4_nested_ancestor_unregister(void) {
+    TEST("param R4: nested ancestor unregister ERR_BUSY");
+    ASSERT_EQ(param_register_float("r4.a", 1.0, 0.0, 10.0, "c"), 0, "reg a");
+    ASSERT_EQ(param_register_float("r4.b", 1.0, 0.0, 10.0, "c"), 0, "reg b");
+    ASSERT_EQ(param_register_float("r4.c", 1.0, 0.0, 10.0, "c"), 0, "reg c");
+    ASSERT_EQ(param_set_callback("r4.a", r4_a_cb, NULL), 0, "cb a");
+    ASSERT_EQ(param_set_callback("r4.b", r4_b_cb, NULL), 0, "cb b");
+    ASSERT_EQ(param_set_callback("r4.c", r4_self_cb, NULL), 0, "cb c");
+    g_r4_ancestor_unreg_rc = g_r4_unrelated_unreg_rc = 999;
+    ASSERT_EQ(param_set_float("r4.a", 2.0), 0, "set a");
+    ASSERT_EQ(g_r4_ancestor_unreg_rc, ERR_BUSY,
+              "ancestor unregister must be refused");
+    ASSERT(param_is_hot_reload("r4.a"),
+           "ancestor callback must survive refused unregister");
+    ASSERT_EQ(g_r4_unrelated_unreg_rc, 0,
+              "unrelated nested unregister must succeed");
+    ASSERT(!param_is_hot_reload("r4.c"), "r4.c cold after nested unregister");
+    /* unwind 后回调外注销 A 正常 */
+    ASSERT_EQ(param_set_callback("r4.a", NULL, NULL), 0, "unreg a outside");
+    ASSERT(!param_is_hot_reload("r4.a"), "r4.a cold after outside unregister");
+    ASSERT_EQ(param_set_callback("r4.b", NULL, NULL), 0, "unreg b");
+    /* 自注销（栈顶唯一一份）仍放行 */
+    ASSERT_EQ(param_register_float("r4.self", 1.0, 0.0, 10.0, "c"), 0, "reg self");
+    ASSERT_EQ(param_set_callback("r4.self", r4_self_cb, NULL), 0, "cb self");
+    g_r4_self_unreg_rc = 999;
+    ASSERT_EQ(param_set_float("r4.self", 2.0), 0, "set self");
+    ASSERT_EQ(g_r4_self_unreg_rc, 0, "self unregister must succeed");
+    ASSERT(!param_is_hot_reload("r4.self"), "cold after self unregister");
+    /* 同名重入内层注销：祖先帧同名，ERR_BUSY */
+    ASSERT_EQ(param_register_float("r4.re", 1.0, 0.0, 10.0, "c"), 0, "reg re");
+    ASSERT_EQ(param_set_callback("r4.re", r4_reentry_cb, NULL), 0, "cb re");
+    g_r4_reentry_guard = 0;
+    g_r4_reentry_unreg_rc = 999;
+    ASSERT_EQ(param_set_float("r4.re", 2.0), 0, "set re");
+    ASSERT_EQ(g_r4_reentry_unreg_rc, ERR_BUSY,
+              "reentrant same-name unregister must be refused");
+    ASSERT(param_is_hot_reload("r4.re"), "reentry callback must survive");
+    ASSERT_EQ(param_set_callback("r4.re", NULL, NULL), 0, "unreg re outside");
+    PASS();
+}
+
+static void test_param_r4_register_hot_idempotent(void) {
+    TEST("param R4: register_float_hot idempotent claim");
+    ASSERT_EQ(param_register_float_hot("r4.hot", 1.0, 0.0, 10.0, "c"), 0,
+              "register hot 1");
+    ASSERT(param_is_hot_reload("r4.hot"), "hot after register");
+    /* 节点 re-init 重复注册：不得累加声明 */
+    ASSERT_EQ(param_register_float_hot("r4.hot", 1.0, 0.0, 10.0, "c"), 0,
+              "register hot 2 (re-init)");
+    ASSERT_EQ(param_register_float_hot("r4.hot", 1.0, 0.0, 10.0, "c"), 0,
+              "register hot 3 (re-init)");
+    ASSERT_EQ(param_disable_hot_reload("r4.hot"), 0, "single disable");
+    ASSERT(!param_is_hot_reload("r4.hot"),
+           "one disable after repeated register_hot must go cold (no leak)");
+    ASSERT(param_disable_hot_reload("r4.hot") != 0,
+           "disable with no claim must error");
+    /* 释放后可重新声明 */
+    ASSERT_EQ(param_register_float_hot("r4.hot", 1.0, 0.0, 10.0, "c"), 0,
+              "re-register hot after disable");
+    ASSERT(param_is_hot_reload("r4.hot"), "hot again after re-register");
+    /* enable 账与 register 账并存：disable 先释放 enable 账 */
+    ASSERT_EQ(param_enable_hot_reload("r4.hot"), 0, "enable claim");
+    ASSERT_EQ(param_disable_hot_reload("r4.hot"), 0, "disable enable claim");
+    ASSERT(param_is_hot_reload("r4.hot"),
+           "register claim must keep hot after enable released");
+    ASSERT_EQ(param_disable_hot_reload("r4.hot"), 0, "disable register claim");
+    ASSERT(!param_is_hot_reload("r4.hot"), "cold after both claims released");
+    PASS();
+}
+
 static void test_config_strict(void) {
     TEST("config strict: typos/enums/types rejected with field name");
     char path[108];
@@ -1683,6 +1825,9 @@ int main(void) {
     test_param_r3_hot_refcount();
     test_config_r3_params_keys();
     test_param_r3_bridge_concurrent();
+    test_config_r4_params_key_variants();
+    test_param_r4_nested_ancestor_unregister();
+    test_param_r4_register_hot_idempotent();
 
     /* ── Summary ────────────────────────────── */
     printf("\n╔════════════════════════════════╗\n");

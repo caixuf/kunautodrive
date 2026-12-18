@@ -25,9 +25,13 @@
  *     轮询账——param_enable_hot_reload() 声明逐帧 param_get_*() 轮询，
  *       param_disable_hot_reload() 撤销（消费方停轮询时必须调）。
  *     hot_reload = 回调账 || 轮询账，任一账撤销后回执随之降级，
- *     不许注销后仍回 applied=hot。轮询账是引用计数：每次 enable 是
- *     一份声明、必须配一次 disable，多消费方共用一参时一份撤销不
- *     误降级；无声明时 disable 报错不静默。SET 后回调在锁外被调用 /
+ *     不许注销后仍回 applied=hot。轮询账分两份：enable/disable 是
+ *     引用计数（每次 enable 一份声明、必须配一次 disable，多消费方
+ *     共用一参时一份撤销不误降级）；param_register_float_hot 的声明
+ *     每参数至多一份、重复注册（节点 re-init）幂等不累加，enable 账
+ *     空时一次 disable 释放它、之后可重新 register_hot 声明。多个
+ *     独立消费方各自声明须用 enable/disable，不要靠重复 register_hot
+ *     计数。无声明时 disable 报错不静默。SET 后回调在锁外被调用 /
  *     下一帧轮询读到新值，bridge 回 "OK <value> applied=hot"；applied
  *     判定与写值在同一临界区完成（param_apply_set），无 TOCTOU。
  *     applied=hot 是声明级语义：证明有消费方声明运行时消费，不证明
@@ -42,7 +46,10 @@
  *   注销/更换回调（param_set_callback）与派发同走派发锁：注销返回
  *   后保证无在途回调引用旧 user_data，调用方此时才可释放它；唯一
  *   例外是回调内自注销（不等待自己，返回后当前这次回调仍在执行，
- *   user_data 须活到本次回调返回）。
+ *   user_data 须活到本次回调返回）。嵌套派发中注销/更换祖先帧的
+ *   回调（A 回调里 SET B、B 回调里注销 A）返回 ERR_BUSY 且不生效
+ *   ——祖先帧还在执行，须等派发 unwind 后在回调外重试；嵌套注销
+ *   无关参数不受影响。
  * 注册契约：同名同类型同 default/min/max 重复注册幂等（保留现值）；
  *   改类型或改 default/min/max 返回错误，不静默覆盖。min>max、NaN/Inf、
  *   超长/非法字符 name（只许 [A-Za-z0-9_.-]）、超长 desc/string 一律
@@ -135,11 +142,14 @@ int param_register_string(const char* name, const char* default_val, const char*
  * 注册 hot 回调（单槽）。cb=NULL 注销并清回调账（无轮询账时回执降级
  * 为 restart-required）。槽位已被不同回调占用返回 ERR_BUSY，不静默覆盖；
  * 同一回调+user_data 重复注册幂等。注销/更换与在途派发串行：返回后
- * 无回调再引用旧 user_data（回调内自注销除外，见头契约）。
+ * 无回调再引用旧 user_data（回调内自注销除外，见头契约）；嵌套
+ * 派发中注销/更换祖先帧回调返回 ERR_BUSY 不生效。
  */
 int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data);
 
-/** 注册 float 参数并声明逐帧轮询消费（真实节点 init 用；失败记 stderr+计数）。 */
+/** 注册 float 参数并声明逐帧轮询消费（真实节点 init 用；失败记
+ * stderr+计数）。声明每参数至多一份、重复调用幂等不累加引用
+ * （节点 re-init 安全）；停轮询用 param_disable_hot_reload 释放。 */
 int param_register_float_hot(const char* name, double default_val,
                              double min_val, double max_val, const char* desc);
 

@@ -16,10 +16,14 @@
  * 未知字段（R2）：顶层/process/scheduler/scheduling/resources/topic/qos
  * 各层一律失败点名——字段名拼写（schedular/proceses）不得静默回默认
  * 模式/0 进程。白名单仅 _comment/_comment_* 与 _governance。
- * params 内层（R3）：键名拼写是调参最常写错处。节点 schema 不在
- * config 层，故不做封闭白名单：与已知键（存量 pipeline 实测键集）
- * 编辑距离 ≤2 的未知键按拼写错误失败点名并给建议（pid_kpp→pid_kp）；
- * 距离更远的未知键 WARN 点名放行（新节点新键可扩展，不静默）。
+ * params 内层（R3，R4 补变体面）：键名拼写是调参最常写错处。节点
+ * schema 不在 config 层，故不做封闭白名单：与已知键（存量 pipeline
+ * 实测键集）编辑距离 ≤2 的未知键按拼写错误失败点名并给建议
+ * （pid_kpp→pid_kp）；距离更远的未知键 WARN 点名放行（新节点新键
+ * 可扩展，不静默）。下划线前缀不整类放行：params 内仅
+ * _comment/_comment_* 与 _governance 是注释白名单，_pid_kp 这类
+ * 前缀变体与普通键同走拼写门。近似比对大小写不敏感：PID_KP 与
+ * 已知键仅大小写不同同样按拼写错误失败，不 WARN 放行落默认值。
  * params 字符串形态的重复键同样递归拒绝（对象形态由根检查覆盖）。
  * 重复 JSON 键、尾随垃圾、processes 缺失/为空同样失败。
  * 缺省值只在字段缺席时使用，字段在场但写错必须暴露。
@@ -126,7 +130,13 @@ static const char* const kKnownParamsKeys[] = {
     "width", "x_range_m", "y_range_m", "yaw_damping",
 };
 
-/* 编辑距离（封顶 >2 即返回 3，拼写门只关心 ≤2）。 */
+static char ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+/* 编辑距离（封顶 >2 即返回 3，拼写门只关心 ≤2）。大小写不敏感：
+ * PID_KP 距 pid_kp 为 0（仅大小写不同），调用方据此按拼写错误
+ * 失败——节点按小写键取值，大写变体静默落默认值正是病根（R4）。 */
 static int edit_distance_le2(const char* a, const char* b) {
     size_t la = strlen(a), lb = strlen(b);
     if (la > lb + 2 || lb > la + 2) return 3;
@@ -137,7 +147,7 @@ static int edit_distance_le2(const char* a, const char* b) {
         cur[0] = (int)i;
         int row_min = cur[0];
         for (size_t j = 1; j <= lb; j++) {
-            int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            int cost = ascii_lower(a[i - 1]) == ascii_lower(b[j - 1]) ? 0 : 1;
             int v = prev[j] + 1;
             if (cur[j - 1] + 1 < v) v = cur[j - 1] + 1;
             if (prev[j - 1] + cost < v) v = prev[j - 1] + cost;
@@ -158,9 +168,14 @@ static int check_params_keys(const cJSON* params_obj, const char* path) {
     cJSON_ArrayForEach(child, params_obj) {
         if (!child->string) continue;
         const char* k = child->string;
-        if (k[0] == '_') continue;   /* _comment 等注释键 */
+        /* 注释白名单只认 _comment/_comment_* 与 _governance（与顶层
+         * 同口径）；其余下划线前缀键（_pid_kp）不整类放行，与普通
+         * 键同走下方拼写门——整类跳过正是 R3 残留的静默落默认。 */
+        if (strcmp(k, "_comment") == 0 ||
+            strncmp(k, "_comment_", 9) == 0 ||
+            strcmp(k, "_governance") == 0) continue;
         int ident = (k[0] >= 'a' && k[0] <= 'z') ||
-                    (k[0] >= 'A' && k[0] <= 'Z');
+                    (k[0] >= 'A' && k[0] <= 'Z') || k[0] == '_';
         for (const char* c = k; ident && *c; c++)
             ident = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
                     (*c >= '0' && *c <= '9') || *c == '_';
@@ -173,11 +188,16 @@ static int check_params_keys(const cJSON* params_obj, const char* path) {
         const char* near_key = NULL;
         int near_dist = 3;
         for (size_t i = 0; i < sizeof(kKnownParamsKeys) / sizeof(kKnownParamsKeys[0]); i++) {
-            if (strcmp(k, kKnownParamsKeys[i]) == 0) { near_dist = 0; break; }
+            if (strcmp(k, kKnownParamsKeys[i]) == 0) {
+                near_dist = 0; near_key = NULL; break;   /* 逐字命中 */
+            }
             int d = edit_distance_le2(k, kKnownParamsKeys[i]);
             if (d < near_dist) { near_dist = d; near_key = kKnownParamsKeys[i]; }
         }
-        if (near_dist == 0) continue;
+        /* near_dist==0 有两种：与已知键逐字相同（上方 strcmp 命中，
+         * near_key 未置）放行；仅大小写不同（near_key 已置）是拼写
+         * 错误，落入下方失败分支（阈值判定对 0 恒成立）。 */
+        if (near_dist == 0 && !near_key) continue;
         /* 短键距离天然小（k 距 lr 为 2），阈值随长度收紧防误伤：
          * len<5 只拦距离 1，len>=5 拦距离 <=2。 */
         int typo_thresh = strlen(k) >= 5 ? 2 : 1;

@@ -22,12 +22,29 @@ static ParamEntry    g_params[PARAM_MAX_ENTRIES];
 /* 轮询账引用计数（与 g_params 同下标；不进 ParamEntry 免再动 ABI）。
  * hot_polling = refs>0 的派生投影，enable/disable 增减 refs。 */
 static int           g_polling_refs[PARAM_MAX_ENTRIES];
+/* register_float_hot 的声明账（R4）：每参数至多一份、幂等——节点
+ * re-init 重复 register_hot 不再每次 +1 泄漏声明（旧实现 disable
+ * 一次仍 hot、消费方已停回执仍 applied=hot）。多消费方各自声明
+ * 走 enable/disable 引用计数；register_hot 只保证「至少一份」。
+ * hot_polling = (g_polling_refs>0 || 本账) 的派生投影。 */
+static int           g_register_hot_claim[PARAM_MAX_ENTRIES];
 static int           g_param_count = 0;
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* 回调派发锁：并发 SET 的写值+回调串行，保证回调顺序=写值顺序。
  * 同线程嵌套 SET（回调里再 SET）用 thread-local 深度跳过重复获取。 */
 static pthread_mutex_t g_dispatch_mutex = PTHREAD_MUTEX_INITIALIZER;
 static __thread int  g_dispatch_depth = 0;
+/* 在途回调派发栈（R4）：记录本线程当前正执行的回调参数名（栈底→
+ * 栈顶）。嵌套注销只看 depth>0 分不清自注销与祖先帧注销：SET A
+ * 回调内嵌套 SET B、B 回调里注销 A 时 A 帧还在栈下层，立即返回
+ * 后调用方释放 user_data，A 帧继续执行即悬垂。派发栈让
+ * param_set_callback 能区分：栈顶且仅一份=自注销（契约例外）；
+ * 祖先帧（非栈顶或同名多份）注销/更换返回 ERR_BUSY 不生效，
+ * 须等派发 unwind 后在回调外重试。栈溢出时保守拒绝嵌套注销。 */
+#define PARAM_DISPATCH_STACK_MAX 128
+static __thread char g_dispatch_stack[PARAM_DISPATCH_STACK_MAX][PARAM_NAME_LEN];
+static __thread int  g_dispatch_stack_len = 0;
+static __thread int  g_dispatch_stack_overflow = 0;
 static int           g_registration_errors = 0;
 
 /* 注册失败可见性：调用方普遍忽略返回值（节点 init），失败必须自己出声。 */
@@ -53,9 +70,29 @@ static ParamEntry* find_param(const char* name) {
     return NULL;
 }
 
+/* 目标参数回调是否在本线程派发栈的祖先帧（非栈顶，或同名多份
+ * 在途）——是则嵌套注销/更换必须拒绝（R4）。栈溢出时保守判是。 */
+static bool dispatch_ancestor_frame(const char* name) {
+    if (g_dispatch_stack_overflow > 0) return true;
+    int occ = 0;
+    for (int i = 0; i < g_dispatch_stack_len; i++)
+        if (strcmp(g_dispatch_stack[i], name) == 0) occ++;
+    if (occ > 1) return true;
+    return occ == 1 &&
+           strcmp(g_dispatch_stack[g_dispatch_stack_len - 1], name) != 0;
+}
+
+/* hot 两账投影重算（调用方持 g_mutex）。 */
+static void refresh_hot_locked(ParamEntry* e) {
+    int idx = (int)(e - g_params);
+    e->hot_polling = g_polling_refs[idx] > 0 || g_register_hot_claim[idx];
+    e->hot_reload = e->hot_polling || e->hot_callback;
+}
+
 static ParamEntry* create_param(const char* name) {
     if (g_param_count >= PARAM_MAX_ENTRIES) return NULL;
     g_polling_refs[g_param_count] = 0;
+    g_register_hot_claim[g_param_count] = 0;
     ParamEntry* e = &g_params[g_param_count++];
     memset(e, 0, sizeof(*e));
     snprintf(e->name, PARAM_NAME_LEN, "%s", name);
@@ -222,7 +259,13 @@ int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data
      * 返回后无回调再引用旧 user_data。回调内自注销时本线程已持派发
      * 锁（depth>0），跳过获取不自死锁——当前这次回调仍在执行，
      * user_data 须活到本次回调返回（头契约明说）。锁序与 apply_set
-     * 一致：dispatch -> g_mutex。 */
+     * 一致：dispatch -> g_mutex。
+     * 嵌套祖先帧（R4）：目标参数的回调正在本线程派发栈的非栈顶
+     * 位置（或同名多份在途）时，注销/更换立即返回会让祖先帧在
+     * 调用方释放 user_data 后继续执行——返回 ERR_BUSY 且不生效，
+     * 须等派发 unwind 后在回调外重试。与当前状态完全相同的重复
+     * 注册是无操作，放行。无关参数的嵌套注销不受影响（本线程持
+     * 派发锁，其他线程不可能正在派发它）。 */
     int nested = g_dispatch_depth > 0;
     if (!nested) pthread_mutex_lock(&g_dispatch_mutex);
     pthread_mutex_lock(&g_mutex);
@@ -230,6 +273,15 @@ int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data
     int rc = ERR_OK;
     if (!e) {
         rc = ERR_NOT_FOUND;
+    } else if (nested &&
+               (e->on_change != cb ||
+                e->change_user_data != (cb ? user_data : NULL)) &&
+               dispatch_ancestor_frame(name)) {
+        fprintf(stderr, "[param] set_callback('%s') from nested callback "
+                        "while its callback is an ancestor dispatch frame "
+                        "— refusing (ERR_BUSY), retry after dispatch "
+                        "unwinds\n", name);
+        rc = ERR_BUSY;
     } else if (cb && e->on_change &&
                (e->on_change != cb || e->change_user_data != user_data)) {
         fprintf(stderr, "[param] callback slot for '%s' already occupied, refusing to overwrite\n", name);
@@ -238,7 +290,7 @@ int param_set_callback(const char* name, ParamChangeCallback cb, void* user_data
         e->on_change = cb;
         e->change_user_data = cb ? user_data : NULL;
         e->hot_callback = cb != NULL;
-        e->hot_reload = e->hot_polling || e->hot_callback;
+        refresh_hot_locked(e);
     }
     pthread_mutex_unlock(&g_mutex);
     if (!nested) pthread_mutex_unlock(&g_dispatch_mutex);
@@ -252,9 +304,19 @@ int param_register_float_hot(const char* name, double def, double min, double ma
                              const char* desc) {
     int claimable = 0;
     int rc = register_float_impl(name, def, min, max, desc, &claimable);
-    /* 只在新建/幂等/钳制时置轮询账（取一份引用计数声明）；注册冲突
-     * （改范围/类型）时不置——冲突方未必真消费，置了就是假 hot。 */
-    if (claimable) param_enable_hot_reload(name);
+    /* 只在新建/幂等/钳制时置轮询账；注册冲突（改范围/类型）时不
+     * 置——冲突方未必真消费，置了就是假 hot。声明账每参数至多一
+     * 份且幂等（R4）：节点 re-init 重复 register_hot 不再每次 +1
+     * 泄漏；disable 释放后再次 register_hot 可重新声明。 */
+    if (claimable && name) {
+        pthread_mutex_lock(&g_mutex);
+        ParamEntry* e = find_param(name);
+        if (e && !g_register_hot_claim[e - g_params]) {
+            g_register_hot_claim[e - g_params] = 1;
+            refresh_hot_locked(e);
+        }
+        pthread_mutex_unlock(&g_mutex);
+    }
     return rc;
 }
 
@@ -396,7 +458,21 @@ int param_apply_set(const char* name, ParamValue val, bool* applied_hot) {
     }
     pthread_mutex_unlock(&g_mutex);
 
-    if (rc == ERR_OK && p.cb) p.cb(p.name, p.old_val, p.new_val, p.user_data);
+    if (rc == ERR_OK && p.cb) {
+        /* 入派发栈供嵌套注销区分自注销/祖先帧（R4，见栈定义处）。 */
+        int pushed = 0;
+        if (g_dispatch_stack_len < PARAM_DISPATCH_STACK_MAX) {
+            snprintf(g_dispatch_stack[g_dispatch_stack_len],
+                     PARAM_NAME_LEN, "%s", p.name);
+            g_dispatch_stack_len++;
+            pushed = 1;
+        } else {
+            g_dispatch_stack_overflow++;
+        }
+        p.cb(p.name, p.old_val, p.new_val, p.user_data);
+        if (pushed) g_dispatch_stack_len--;
+        else g_dispatch_stack_overflow--;
+    }
     g_dispatch_depth--;
     if (!nested) pthread_mutex_unlock(&g_dispatch_mutex);
     return rc;
@@ -535,18 +611,19 @@ int param_count(void) {
     return n;
 }
 
-/* 轮询账引用计数（R3）：每次 enable 是一份声明、配一次 disable；
- * 多消费方共用一参时一份撤销不误降级。refs 归零且无回调账时
- * hot_reload 落下，bridge 回执降级 restart-required。无声明时
- * disable 报错——账目对不上必须暴露，不静默当成功。 */
+/* 轮询账（R3 引用计数 + R4 register_hot 单例账）：每次 enable 是
+ * 一份声明、配一次 disable，多消费方共用一参时一份撤销不误降级；
+ * register_float_hot 的声明每参数至多一份、重复注册幂等不泄漏，
+ * enable 账空时 disable 释放它。两账皆空且无回调账时 hot_reload
+ * 落下，bridge 回执降级 restart-required。无声明时 disable 报错
+ * ——账目对不上必须暴露，不静默当成功。 */
 int param_enable_hot_reload(const char* name) {
     if (!name) return ERR_INVALID_PARAM;
     pthread_mutex_lock(&g_mutex);
     ParamEntry* e = find_param(name);
     if (e) {
         g_polling_refs[e - g_params]++;
-        e->hot_polling = true;
-        e->hot_reload = true;
+        refresh_hot_locked(e);
     }
     pthread_mutex_unlock(&g_mutex);
     return e ? ERR_OK : ERR_NOT_FOUND;
@@ -559,15 +636,19 @@ int param_disable_hot_reload(const char* name) {
     int rc = ERR_OK;
     if (!e) {
         rc = ERR_NOT_FOUND;
-    } else if (g_polling_refs[e - g_params] <= 0) {
+    } else if (g_polling_refs[e - g_params] > 0) {
+        g_polling_refs[e - g_params]--;
+        refresh_hot_locked(e);
+    } else if (g_register_hot_claim[e - g_params]) {
+        /* enable 账已空时 disable 释放 register_hot 的单例声明
+         * （R4）：消费方停轮询后回执降级，之后 re-register_hot
+         * 可重新声明。 */
+        g_register_hot_claim[e - g_params] = 0;
+        refresh_hot_locked(e);
+    } else {
         fprintf(stderr, "[param] disable_hot_reload('%s') with no polling "
                         "claim held — enable/disable unbalanced\n", name);
         rc = ERR_INVALID_PARAM;
-    } else {
-        if (--g_polling_refs[e - g_params] == 0) {
-            e->hot_polling = false;
-            e->hot_reload = e->hot_callback;
-        }
     }
     pthread_mutex_unlock(&g_mutex);
     return rc;
