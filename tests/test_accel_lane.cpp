@@ -3,6 +3,7 @@
 #include "road_speed_policy.h"
 #include "trajectory_validity.h"
 #include "frenet_failure_policy.h"
+#include "json_int_policy.h"
 
 #include <limits>
 
@@ -304,12 +305,33 @@ static void test_polyline_kappa_strict() {
           "strict kappa NaN with NaN horizon");
     CHECK(std::isnan(flowengine::polyline_max_kappa_strict(nullptr, sy, 4, 40.0)),
           "strict kappa NaN with null points");
-    /* 弯道：两口径一致且为正 */
-    const double bx[] = {0.0, 10.0, 20.0};
-    const double by[] = {0.0, 0.0, 10.0};
-    const double ks = flowengine::polyline_max_kappa_strict(bx, by, 3, 20.0);
-    CHECK(ks > 0.01 && ks == flowengine::polyline_max_kappa(bx, by, 3, 20.0),
+    /* 弯道：两口径一致且为正（5m 名义采样形态；旧夹具
+     * 14.1m 对角段已超出 R4 采样密度契约） */
+    const double bx[] = {0.0, 5.0, 10.0};
+    const double by[] = {0.0, 0.0, 5.0};
+    const double ks = flowengine::polyline_max_kappa_strict(bx, by, 3, 10.0);
+    CHECK(ks > 0.01 && ks == flowengine::polyline_max_kappa(bx, by, 3, 10.0),
           "curved polyline strict and lenient kappa agree");
+    /* 采样密度门（R4）：40m 跳变段凑满覆盖、kappa=0 放行归位
+     * 是评审实锤形态；生产者名义 5m，horizon 内单段 >10m 拒 */
+    const double jx[] = {0.0, 10.0, 50.0};
+    const double jy[] = {0.0, 0.0, 0.0};
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(jx, jy, 3, 40.0)),
+          "strict kappa NaN on 40m jump segment inside horizon");
+    /* 首段即超 horizon 的稀疏采样同样拒，不靠 evaluated 偶然兜底 */
+    const double fx[] = {0.0, 50.0, 55.0, 60.0};
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(fx, jy, 4, 40.0)),
+          "strict kappa NaN when first segment exceeds horizon");
+    /* 回折点列：回走长度不许计入覆盖 */
+    const double rx[] = {0.0, 10.0, 20.0, 10.0, 0.0, -10.0};
+    const double ry[] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    CHECK(std::isnan(flowengine::polyline_max_kappa_strict(rx, ry, 6, 40.0)),
+          "strict kappa NaN on backtracking polyline");
+    /* 名义 5m 采样直道仍真 0；段长恰 10m（2 倍名义）放行 */
+    const double dx[] = {0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0};
+    const double dy[] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(flowengine::polyline_max_kappa_strict(dx, dy, 9, 40.0) == 0.0,
+          "nominal 5m sampling strict kappa is true zero");
 }
 
 struct TestTrajPoint {
@@ -441,6 +463,167 @@ static void test_frenet_failure_policy() {
           "null frenet output fails");
 }
 
+static void test_topology_assessment_single_source() {
+    using flowengine::assess_topology;
+    using flowengine::adj_outward_forbidden_by_topology;
+    /* 双向 8 车道 legal 4..7 own=4。upcoming>=own 契约外形态：
+     * R3 时 accel 判未知、adj 判无缩减放行、dbg 报 known；
+     * 现单源 trusted=false，adj 外移禁、accel 同步未知。 */
+    auto a = assess_topology(true, 4, 240.0, 4, 7);
+    CHECK(!a.trusted && !a.drop_known,
+          "upcoming >= own is untrusted in single-source assessment");
+    CHECK(adj_outward_forbidden_by_topology(a, 5, 240.0),
+          "adj outward forbidden on out-of-contract upcoming");
+    a = assess_topology(true, 7, 240.0, 4, 7);
+    CHECK(!a.trusted && adj_outward_forbidden_by_topology(a, 5, 240.0),
+          "upcoming far above own also untrusted for adj");
+    /* 确认无缩减：可信且 adj 放行 */
+    a = assess_topology(true, -1, -1.0, 4, 7);
+    CHECK(a.trusted && !a.drop_known &&
+              !adj_outward_forbidden_by_topology(a, 5, -1.0),
+          "confirmed no drop trusts and allows adj outward");
+    /* 已知缩减到 2（幸存 <=5）：窗内目标 6 超幸存集禁，
+     * 目标在幸存集内（current 4->5）放行，窗外不钳 */
+    a = assess_topology(true, 2, 240.0, 4, 7);
+    CHECK(a.trusted && a.drop_known && a.max_surviving_lane == 5,
+          "known drop assessment surviving lane");
+    CHECK(adj_outward_forbidden_by_topology(a, 5, 240.0),
+          "adj outward beyond surviving set forbidden in lookahead");
+    CHECK(!adj_outward_forbidden_by_topology(a, 4, 240.0),
+          "adj outward within surviving set allowed");
+    CHECK(!adj_outward_forbidden_by_topology(a, 5, 301.0),
+          "adj outward beyond lookahead window not clamped");
+    /* 不新鲜/值损坏：不可信禁外移 */
+    a = assess_topology(false, -1, -1.0, 4, 7);
+    CHECK(!a.trusted && adj_outward_forbidden_by_topology(a, 5, -1.0),
+          "stale topology untrusted for adj");
+    a = assess_topology(true, 999, 240.0, 4, 7);
+    CHECK(!a.trusted && adj_outward_forbidden_by_topology(a, 5, 240.0),
+          "corrupt upcoming untrusted for adj");
+    /* 单向路 legal 0..1 own=2：upcoming=1 缩减可信，=2 契约外 */
+    a = assess_topology(true, 1, 100.0, 0, 1);
+    CHECK(a.trusted && a.drop_known && a.max_surviving_lane == 0,
+          "oneway drop assessment");
+    a = assess_topology(true, 2, 100.0, 0, 1);
+    CHECK(!a.trusted, "oneway upcoming == own untrusted");
+    /* accel 与 assessment 同结论（upcoming>=own 形态） */
+    auto in = base_out();
+    in.current_idx = 5;
+    in.upcoming_own_lanes = 4;
+    in.dist_to_lane_drop_m = 240.0;
+    auto d = flowengine::decide_accel_lane(in);
+    CHECK(d.topology_unknown && d.target_lane == 5,
+          "accel agrees with assessment on out-of-contract upcoming");
+}
+
+static void test_json_int_policy() {
+    using flowengine::json_int_in_range;
+    using flowengine::json_int_or;
+    using flowengine::json_u32_or;
+    int out = -7;
+    CHECK(json_int_in_range(8.0, 1, 64, out) && out == 8,
+          "valid lane_count parses");
+    /* 评审实锤形态：1e308 旧口径强转 UB，现量程先行拒绝且
+     * 不写 out（调用方保留旧值） */
+    out = -7;
+    CHECK(!json_int_in_range(1e308, 1, 64, out) && out == -7,
+          "1e308 rejected before cast, out untouched");
+    CHECK(!json_int_in_range(-1e308, -1, 1000000, out),
+          "negative overflow rejected");
+    CHECK(!json_int_in_range(2.9, 1, 64, out),
+          "fractional value not truncated into validity");
+    CHECK(!json_int_in_range(std::numeric_limits<double>::quiet_NaN(),
+                             0, 1, out),
+          "NaN rejected");
+    CHECK(!json_int_in_range(std::numeric_limits<double>::infinity(),
+                             0, 1, out),
+          "Inf rejected");
+    CHECK(json_int_or(1e308, 1, 64, 0) == 0,
+          "corrupt ref lane_count falls back to sentinel 0");
+    CHECK(json_int_or(2.0, 0, 1, 0) == 0,
+          "oneway=2 out of domain falls back");
+    CHECK(json_int_or(-1.0, -1, 64, -1) == -1, "target_lane -1 valid");
+    CHECK(json_u32_or(42.0, 0) == 42u, "valid obs id parses");
+    CHECK(json_u32_or(1e308, 0) == 0u, "overflow obs id falls back");
+    CHECK(json_u32_or(-1.0, 0) == 0u, "negative obs id falls back");
+    CHECK(json_u32_or(1.5, 0) == 0u, "fractional obs id falls back");
+}
+
+static void test_frenet_tracker_hysteresis() {
+    using flowengine::FrenetFailureTracker;
+    /* 间歇失败形态（评审实锤）：90% 失败夹单帧成功，封顶沿
+     * 原锚衰减到 0，不因偶发成功回到起始速度。20Hz 帧距
+     * 50ms，起始 15m/s，6s 后封顶应为 0。 */
+    FrenetFailureTracker tr;
+    double cap = tr.on_failure(0, 15.0, 15.0);
+    CHECK(tr.degraded && cap == 15.0, "tracker anchors on first failure");
+    for (int frame = 1; frame <= 140; ++frame) {
+        const uint64_t now_us = (uint64_t)frame * 50000ULL;
+        if (frame % 10 == 0) {
+            cap = tr.on_success(now_us, 15.0);
+            CHECK(cap >= 0.0 && tr.degraded,
+                  "single success does not clear degraded state");
+        } else {
+            cap = tr.on_failure(now_us, 15.0, 15.0);
+        }
+    }
+    CHECK(cap == 0.0, "intermittent failure cap decays to stop");
+    CHECK(tr.total_failures > 100, "intermittent failures all counted");
+    /* 持续成功达标才恢复：25 帧且跨度 >=1s（先一帧失败清
+     * 间歇期残留的恢复计数） */
+    tr.on_failure(150ULL * 50000ULL, 15.0, 15.0);
+    bool recovered = false;
+    uint64_t t = 200ULL * 50000ULL;
+    for (int i = 0; i < 24; ++i) {
+        cap = tr.on_success(t + (uint64_t)i * 50000ULL, 15.0, &recovered);
+        CHECK(cap >= 0.0 && !recovered,
+              "recovery observation still caps before threshold");
+    }
+    cap = tr.on_success(t + 24ULL * 50000ULL, 15.0, &recovered);
+    CHECK(cap == -1.0 && recovered && !tr.degraded &&
+              tr.consecutive_failures == 0,
+          "sustained success recovers and clears counters");
+    /* 恢复后未降级成功帧不压速 */
+    CHECK(tr.on_success(t + 30ULL * 50000ULL, 15.0) == -1.0,
+          "clean success frame uncapped");
+    /* 帧数达标但跨度不足（高频突发）不恢复 */
+    FrenetFailureTracker burst;
+    burst.on_failure(0, 10.0, 10.0);
+    for (int i = 0; i < 30; ++i)
+        cap = burst.on_success(1000ULL + (uint64_t)i * 1000ULL, 10.0);
+    CHECK(burst.degraded && cap >= 0.0,
+          "burst successes without time span do not recover");
+    /* 观察期内再失败清恢复计数、锚点不重置 */
+    FrenetFailureTracker tr2;
+    tr2.on_failure(0, 15.0, 15.0);
+    for (int i = 1; i <= 10; ++i)
+        tr2.on_success((uint64_t)i * 50000ULL, 15.0);
+    CHECK(tr2.recovery_successes == 10, "recovery successes counted");
+    cap = tr2.on_failure(600000ULL, 15.0, 15.0);
+    CHECK(tr2.recovery_successes == 0 && cap == 13.5,
+          "failure during observation keeps original anchor decay");
+    /* 跨模式 clear 后再失败重新打锚 */
+    tr2.clear();
+    CHECK(!tr2.degraded && tr2.cap_mps == -1.0, "clear resets degraded");
+    cap = tr2.on_failure(1000000ULL, 8.0, 15.0);
+    CHECK(cap == 8.0, "failure after clear re-anchors at current speed");
+    /* 降级剖面：cap=0 停车剖面空间衰减，低速段不蠕行 */
+    using flowengine::frenet_fallback_profile_speed;
+    CHECK(frenet_fallback_profile_speed(0.0, 15.0, 0.0) == 15.0,
+          "profile starts at ego speed");
+    CHECK(frenet_fallback_profile_speed(0.0, 15.0, 45.0) == 0.0,
+          "profile reaches stop within braking distance");
+    CHECK(frenet_fallback_profile_speed(0.0, 2.0, 5.0) == 0.0,
+          "low speed profile stops short, no creep");
+    CHECK(frenet_fallback_profile_speed(10.0, 15.0, 100.0) == 10.0,
+          "profile settles at cap");
+    CHECK(frenet_fallback_profile_speed(15.0, 10.0, 50.0) == 15.0,
+          "unbound cap does not force deceleration");
+    CHECK(frenet_fallback_profile_speed(
+              std::numeric_limits<double>::quiet_NaN(), 10.0, 0.0) == 10.0,
+          "NaN cap treated as stop profile");
+}
+
 int main() {
     test_hold_and_step();
     test_release();
@@ -452,6 +635,9 @@ int main() {
     test_trajectory_finite();
     test_topology_value_domain();
     test_frenet_failure_policy();
+    test_topology_assessment_single_source();
+    test_json_int_policy();
+    test_frenet_tracker_hysteresis();
     if (g_fails) {
         std::fprintf(stderr, "FAIL accel lane (%d)\n", g_fails);
         return 1;

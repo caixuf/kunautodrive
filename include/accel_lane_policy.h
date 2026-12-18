@@ -77,6 +77,61 @@ inline bool accel_topology_values_valid(double upcoming_raw, double dist_m) {
     return dist_m >= 0.0 && dist_m <= kTopologyMaxDropDistM;
 }
 
+/**
+ * 拓扑可信判定单源（accel/adj 超车门/debug 共用，R4）。
+ *
+ * R3 前三处各判各的：accel 把 upcoming>=own_lanes（契约外）
+ * 按未知钳外移，adj 门却要求 upcoming<own 才算缩减、同一
+ * 形态判「无缩减」放行外移，dbg_topology_known 还报 true
+ * ——同一帧三个结论。现收成一次 assessment：
+ * - trusted：新鲜且字段齐（known）+ 值域合法 + upcoming<own
+ *   （-1 确认无缩减或 0..own-1 缩减目标）。upcoming>=own 是
+ *   生产者契约外数据，不是「确认无缩减」，trusted=false，
+ *   一切启发式外移 fail-closed。显式 lane_drop 并线/路线
+ *   靠右不走本判定（既有例外，见 behavior）。
+ * - drop_known：trusted 且 upcoming>=0（前方确有缩减）。
+ * - max_surviving_lane：drop_known 时幸存集最外车道（内侧
+ *   连续集假设，见 decide_accel_lane 登记），否则 legal_last。
+ * legal_first/legal_last 由调用方按当前路段模型给出（双向
+ * lc/2..lc-1，单向 0..lc-1），own=legal_last-legal_first+1
+ * 与 accel 内部 lane_count-legal_first 同口径。
+ */
+struct TopologyAssessment {
+    bool trusted{false};
+    bool drop_known{false};
+    int max_surviving_lane{-1};
+};
+
+inline TopologyAssessment assess_topology(bool known, int upcoming_own_lanes,
+                                          double dist_to_lane_drop_m,
+                                          int legal_first, int legal_last) {
+    TopologyAssessment a;
+    a.max_surviving_lane = legal_last;
+    const int own_lanes = legal_last - legal_first + 1;
+    if (own_lanes <= 0) return a;
+    a.trusted = known &&
+        accel_topology_values_valid((double)upcoming_own_lanes,
+                                    dist_to_lane_drop_m) &&
+        upcoming_own_lanes < own_lanes;
+    a.drop_known = a.trusted && upcoming_own_lanes >= 0;
+    if (a.drop_known)
+        a.max_surviving_lane = legal_first + upcoming_own_lanes - 1;
+    return a;
+}
+
+/* adj 超车外移拓扑门：与 accel holding 同一禁区。拓扑不可信
+ * （含 upcoming>=own 契约外形态）禁外移；已知缩减且在前视窗
+ * 内、目标超出幸存集禁外移。窗外（dist>300，生产者前视上限）
+ * 幸存集内/外都不钳——缩减信息本身只覆盖 300m。 */
+inline constexpr double kAdjDropLookaheadM = 300.0;
+inline bool adj_outward_forbidden_by_topology(
+        const TopologyAssessment& a, int current_idx,
+        double dist_to_lane_drop_m) {
+    if (!a.trusted) return true;
+    return a.drop_known && !(dist_to_lane_drop_m > kAdjDropLookaheadM) &&
+           (current_idx + 1) > a.max_surviving_lane;
+}
+
 inline int accel_outer_lane(int lane_count) {
     if (lane_count <= 0) return 0;
     return lane_count - 1;
@@ -102,23 +157,19 @@ inline AccelLaneDecision decide_accel_lane(const AccelLaneInput& in) {
     if (in.current_idx < legal_first || in.current_idx >= in.lane_count) return d;
     d.active = true;
     const int outer = accel_outer_lane(in.lane_count);
-    const int own_lanes = in.lane_count - legal_first;
-    /* 值域复核（解析层已查一遍，策略层不信任调用方）：值损坏或
-     * upcoming>=own_lanes（生产者契约只发缩减目标或 -1，>=own
-     * 不是「确认无缩减」而是契约外数据）一律按拓扑未知
-     * fail-closed，不洗成无缩减放行外移。 */
-    d.topology_unknown = !in.topology_known ||
-        !accel_topology_values_valid((double)in.upcoming_own_lanes,
-                                     in.dist_to_lane_drop_m) ||
-        in.upcoming_own_lanes >= own_lanes;
+    /* 拓扑可信单源判定（assess_topology）：值域复核（解析层
+     * 已查一遍，策略层不信任调用方）+ upcoming>=own 契约外
+     * 一律按拓扑未知 fail-closed，与 adj 门/dbg 同一结论。 */
+    const TopologyAssessment topo = assess_topology(
+        in.topology_known, in.upcoming_own_lanes,
+        in.dist_to_lane_drop_m, legal_first, outer);
+    d.topology_unknown = !topo.trusted;
     /* upcoming 表明本向车道将变少（含缩到 0 条）且距离不在禁区外
      * （距离未知/NaN 时 !(dist>250) 为真，按禁区处理，fail-closed）
      * 即禁外移。upcoming 不小于当前本向车道数不是缩减，不触发；
      * upcoming=-1 且拓扑已知是确认无缩减。拓扑未知时 upcoming/dist
      * 不可信，drop_zone 不置位，靠 topology_unknown 单独钳外移。 */
-    const bool drop_known = !d.topology_unknown &&
-                            in.upcoming_own_lanes >= 0 &&
-                            in.upcoming_own_lanes < own_lanes;
+    const bool drop_known = topo.drop_known;
     d.drop_zone = drop_known &&
                   !(in.dist_to_lane_drop_m > kAccelLaneDropForbiddenM);
     /* 缩减后幸存的最外车道：已知前方缩减时（lookahead 内），目标
@@ -132,8 +183,7 @@ inline AccelLaneDecision decide_accel_lane(const AccelLaneInput& in) {
      * 可能偏一格；flowsim upcoming 只报个数，身份信息不在契约内，
      * 修此项须先扩 geometry 契约。已在消失车道上时 holding 只
      * 保持不内移，内移靠显式 lane_drop 分支（120m）接管。 */
-    const int max_surviving_lane = drop_known
-        ? legal_first + in.upcoming_own_lanes - 1 : outer;
+    const int max_surviving_lane = topo.max_surviving_lane;
     if (in.speed_mps < in.cruise_mps * 0.85) {
         d.holding = true;
         int toward = outer;

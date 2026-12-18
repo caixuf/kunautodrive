@@ -42,6 +42,7 @@
 #include "road_speed_policy.h"
 #include "accel_lane_policy.h"
 #include "merge_back_policy.h"
+#include "json_int_policy.h"
 #include <cjson/cJSON.h>
 
 #include <stdlib.h>
@@ -554,7 +555,7 @@ static void on_tracked_objects(const Message* msg, void* user_data) {
                 /* ID */
                 g.obs_id[i] = 0;
                 if ((j = cJSON_GetObjectItemCaseSensitive(obj, "id")) && cJSON_IsNumber(j))
-                    g.obs_id[i] = (uint32_t)j->valuedouble;
+                    g.obs_id[i] = flowengine::json_u32_or(j->valuedouble, 0);
 
                 /* lane_id：从世界系 y 计算（含单向路 side_offset，与 planning/perception 同源） */
                 {
@@ -718,9 +719,22 @@ static void on_road_geometry(const Message* msg, void* user_data) {
         cJSON_IsNumber(item) && std::isfinite(item->valuedouble) &&
         item->valuedouble > 0.5 && item->valuedouble <= 10.0)
         g.lane_width = item->valuedouble;
-    if ((item = cJSON_GetObjectItem(root, "oneway")))     g.road_oneway = item->valueint;
+    /* oneway/road_id 量程先行（json_int_policy.h）：旧口径
+     * valueint/(int)valuedouble 先强转后查值域，1e308 在检查
+     * 前已是 UB，2.9 截断成合法值。损坏值保留旧模型。 */
+    if ((item = cJSON_GetObjectItem(root, "oneway"))) {
+        int ow = 0;
+        if (cJSON_IsBool(item)) g.road_oneway = cJSON_IsTrue(item) ? 1 : 0;
+        else if (cJSON_IsNumber(item) &&
+                 flowengine::json_int_in_range(item->valuedouble, 0, 1, ow))
+            g.road_oneway = ow;
+    }
     item = cJSON_GetObjectItemCaseSensitive(root, "road_id");
-    if (cJSON_IsNumber(item)) g.road_id = (int)item->valuedouble;
+    if (cJSON_IsNumber(item)) {
+        int rid = 0;
+        if (flowengine::json_int_in_range(item->valuedouble, -1, 1000000, rid))
+            g.road_id = rid;
+    }
     item = cJSON_GetObjectItemCaseSensitive(root, "enable_uturn");
     if (cJSON_IsBool(item)) g.enable_uturn = cJSON_IsTrue(item) ? 1 : 0;
     else if (cJSON_IsNumber(item)) g.enable_uturn = item->valuedouble != 0.0 ? 1 : 0;
@@ -841,9 +855,19 @@ static void on_ref_path(const Message* msg, void* user_data) {
             cJSON* jlc = point ? cJSON_GetObjectItemCaseSensitive(point, "lane_count") : nullptr;
             cJSON* jow = point ? cJSON_GetObjectItemCaseSensitive(point, "oneway") : nullptr;
             cJSON* jlw = point ? cJSON_GetObjectItemCaseSensitive(point, "lane_width") : nullptr;
-            raw_road_id[out_n] = cJSON_IsNumber(jr) ? (int)jr->valuedouble : -1;
-            raw_lane_count[out_n] = cJSON_IsNumber(jlc) ? (int)jlc->valuedouble : 0;
-            raw_oneway[out_n] = cJSON_IsNumber(jow) ? (int)jow->valuedouble : 0;
+            /* 逐点整数字段量程先行：lane_count=1e308 旧口径在
+             * ref_topology_at 值域检查前已强转 UB。损坏值落哨兵
+             * （road_id=-1/lane_count=0/oneway=0），消费层按拓扑
+             * 不可用处理，不洗成合法路段。 */
+            raw_road_id[out_n] = cJSON_IsNumber(jr)
+                ? flowengine::json_int_or(jr->valuedouble, -1, 1000000, -1) : -1;
+            raw_lane_count[out_n] = cJSON_IsNumber(jlc)
+                ? flowengine::json_int_or(jlc->valuedouble, 1, 64, 0) : 0;
+            raw_oneway[out_n] = cJSON_IsBool(jow)
+                ? (cJSON_IsTrue(jow) ? 1 : 0)
+                : (cJSON_IsNumber(jow)
+                       ? flowengine::json_int_or(jow->valuedouble, 0, 1, 0)
+                       : 0);
             raw_lane_width[out_n] = cJSON_IsNumber(jlw) ? jlw->valuedouble : 0.0;
             out_n++;
         }
@@ -944,7 +968,9 @@ static void on_navigation_path(const Message* msg, void* user_data) {
         !cJSON_IsString(jstep) || !jstep->valuestring ||
         strcmp(jstep->valuestring, "lane_change") == 0;
     if (is_lane_change && cJSON_IsNumber(jlane)) {
-        const int lane = (int)jlane->valuedouble;
+        /* 量程先行：1e308 强转 UB、2.9 截断成 lane2 均拒，
+         * 损坏目标按无目标（-1）处理。 */
+        const int lane = flowengine::json_int_or(jlane->valuedouble, -1, 64, -1);
         g.route_lane_goal = (lane >= 0) ? lane : -1;
         const int eff_road = (g.tick_road_id >= 0) ? g.tick_road_id : g.road_id;
         g.route_lane_goal_road = (lane >= 0 && (g.has_road_geometry || g.tick_road_id >= 0))
@@ -1571,7 +1597,18 @@ protected:
                 g.ref_last_wall_us != 0 &&
                 g.ref_last_wall_us <= now_wall_us &&
                 now_wall_us - g.ref_last_wall_us <= 1000000ULL;
-            g.dbg_topology_known = topology_known;
+            /* 拓扑可信单源判定（accel_lane_policy.h assess_topology）：
+             * accel/adj/dbg 共用同一结论。upcoming>=own 契约外
+             * 形态 trusted=false，三处一致 fail-closed（R3 时
+             * accel 钳、adj 放、dbg 报 known）。dbg 字段语义随之
+             * 收窄为「可信」而非仅「新鲜且字段齐」；计数定义未变，
+             * gate_schema 保持 2。显式 lane_drop 并线仍用最后已知
+             * 拓扑（下方 max_legal_after_drop），不在此列。 */
+            const flowengine::TopologyAssessment topo =
+                flowengine::assess_topology(
+                    topology_known, g.upcoming_own_lanes,
+                    g.dist_to_lane_drop_m, legal_first, legal_last);
+            g.dbg_topology_known = topo.trusted;
             g.dbg_ref_fresh = ref_fresh;
 
             const int max_legal_after_drop = (g.upcoming_own_lanes > 0)
@@ -1619,7 +1656,7 @@ protected:
             accel_in.cooldown_active = g.cooldown > 0.0;
             /* 缩减拓扑喂给 accel 策略：250m 禁区内禁 holding 外移；
              * 拓扑未知（geometry 缺失/超龄）同样禁外移 */
-            accel_in.topology_known = topology_known;
+            accel_in.topology_known = topo.trusted;
             accel_in.upcoming_own_lanes = g.upcoming_own_lanes;
             accel_in.dist_to_lane_drop_m = g.dist_to_lane_drop_m;
             const flowengine::AccelLaneDecision accel =
@@ -1720,21 +1757,13 @@ protected:
              * 只钳 adj 竞选，不动 right_ok——显式右转并线/路线靠右
              * 不受此门影响（路线例外与 lane_drop 防线一致）。 */
             {
-                const int own_lanes_now = legal_last - legal_first + 1;
-                const int max_surviving_adj =
-                    (topology_known && g.upcoming_own_lanes >= 0)
-                        ? std::min(legal_last,
-                                   legal_first + g.upcoming_own_lanes - 1)
-                        : legal_last;
-                const bool drop_in_lookahead = topology_known &&
-                    g.upcoming_own_lanes >= 0 &&
-                    g.upcoming_own_lanes < own_lanes_now &&
-                    !(g.dist_to_lane_drop_m > 300.0);
+                /* 与 accel 同一 assessment：upcoming>=own 契约外
+                 * 时 adj 外移同样禁（旧口径 drop_in_lookahead
+                 * 要求 upcoming<own，该形态被判无缩减放行）。 */
                 const bool adj_outward_forbidden = current_legal &&
                     !route_holding && !route_needs_right &&
-                    (!topology_known ||
-                     (drop_in_lookahead &&
-                      (current_idx + 1) > max_surviving_adj));
+                    flowengine::adj_outward_forbidden_by_topology(
+                        topo, current_idx, g.dist_to_lane_drop_m);
                 if (adj_idx == current_idx + 1 && adj_outward_forbidden) {
                     g.cnt_adj_outward_blocked++;
                     if (left_ok) {
