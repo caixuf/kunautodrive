@@ -1700,8 +1700,10 @@ def main() -> int:
                 pass
             for _m in re.finditer(
                     r"(?:^|[\s;|&({!])(?:/\S+/)?"
-                    r"(rev|base64|base32|xxd|tr|sed|gsed|"
-                    r"openssl|awk|gawk|mawk)\b([^\n;|&]*)",
+                    r"(rev|base64|base32|basenc|xxd|tr|"
+                    r"sed|gsed|dd|cut|tail|head|grep|"
+                    r"egrep|fgrep|openssl|awk|gawk|mawk)"
+                    r"\b([^\n;|&]*)",
                     _text):
                 _cmd, _args = _m.group(1), _m.group(2)
                 if _cmd == "rev":
@@ -1713,6 +1715,151 @@ def main() -> int:
                         _descs.append(
                             ("b64" if _cmd == "base64"
                              else "b32", None))
+                elif _cmd == "basenc":
+                    # basenc 同义解码（R36 可靠性）：
+                    # basenc --base64 -d 与 base64 -d
+                    # 同语义，变换集只认 base64 名
+                    # 换命令名整段逃逸。
+                    if re.search(
+                            r"(?:^|\s)(?:-[A-Za-z]*[dD]"
+                            r"[A-Za-z]*|--decode)\b",
+                            _args):
+                        if "--base32hex" in _args:
+                            _descs.append(("b32hex", None))
+                        elif "--base32" in _args:
+                            _descs.append(("b32", None))
+                        elif "--base16" in _args:
+                            _descs.append(("hex", None))
+                        elif "--z85" in _args:
+                            _descs.append(("z85", None))
+                        else:
+                            _descs.append(("b64", None))
+                elif _cmd == "dd":
+                    # dd conv 大小写变换（R36 可靠性）：
+                    # dd conv=ucase 自带变换落盘，
+                    # sink 只认 dd 消费 stdin、上游
+                    # 按原文判定整段逃逸。
+                    _conv = re.search(
+                        r"\bconv=([A-Za-z,]+)", _args)
+                    if _conv:
+                        _cs = _conv.group(1).split(",")
+                        if "ucase" in _cs:
+                            _descs.append(
+                                ("upper", None))
+                        if "lcase" in _cs:
+                            _descs.append(
+                                ("lower", None))
+                        if "swab" in _cs:
+                            _descs.append(
+                                ("swab", None))
+                elif _cmd == "cut":
+                    # cut 字段/字符切分变换（R36 可靠
+                    # 性）：echo XKUN…=OFF | cut -c2-
+                    # 直管道切掉前缀正是赋值行，函数
+                    # sink 面认 cut、直管道变换面
+                    # 不认整段逃逸。
+                    _words = [shell_norm(_w).strip("\"'")
+                              for _w in
+                              _shell_words(_args)]
+                    _mode, _spec, _delim = None, None, "\t"
+                    _comp, _wi = False, 0
+                    while _wi < len(_words):
+                        _w = _words[_wi]
+                        if re.fullmatch(
+                                r"[;|&()<>]+", _w):
+                            break
+                        if _w.startswith("-d") and \
+                                _w != "-d":
+                            _delim = _w[2:3]
+                        elif _w == "-d":
+                            if _wi + 1 < len(_words):
+                                _wi += 1
+                                _delim = _words[_wi]
+                        _cm2 = re.fullmatch(
+                            r"-([cbf])(.+)?", _w)
+                        if _cm2 and _cm2.group(1) in \
+                                "cbf":
+                            _mode = _cm2.group(1)
+                            if _cm2.group(2):
+                                _spec = _cm2.group(2)
+                            elif _wi + 1 < len(_words):
+                                _wi += 1
+                                _spec = _words[_wi]
+                        elif _w.startswith(
+                                ("--characters=",
+                                 "--bytes=",
+                                 "--fields=")):
+                            _mode = _w[2]
+                            _spec = _w.split("=", 1)[1]
+                        elif _w in ("--characters",
+                                    "--bytes",
+                                    "--fields"):
+                            _mode = _w[2]
+                            if _wi + 1 < len(_words):
+                                _wi += 1
+                                _spec = _words[_wi]
+                        elif _w.startswith(
+                                "--delimiter="):
+                            _delim = _w.split("=", 1)[1]
+                        elif _w == "--complement":
+                            _comp = True
+                        elif _w == "-s" or \
+                                _w == "--only-delimited":
+                            pass
+                        _wi += 1
+                    if _mode in ("c", "b", "f") and \
+                            _spec:
+                        _descs.append(("cut", (
+                            _mode, _spec, _delim,
+                            _comp)))
+                elif _cmd in ("tail", "head"):
+                    # tail/head 截取变换（R36 同族）：
+                    # tail -c +2 切前缀、head -c N
+                    # 截尾与 cut 同语义。
+                    _words = [shell_norm(_w).strip("\"'")
+                              for _w in
+                              _shell_words(_args)]
+                    _spec, _wi = None, 0
+                    while _wi < len(_words):
+                        _w = _words[_wi]
+                        _cm2 = re.fullmatch(
+                            r"-([cn])(.+)?", _w)
+                        if _cm2:
+                            if _cm2.group(2):
+                                _spec = (_cm2.group(1),
+                                         _cm2.group(2))
+                            elif _wi + 1 < len(_words):
+                                _wi += 1
+                                _spec = (_cm2.group(1),
+                                         _words[_wi])
+                        elif _w.startswith(
+                                ("--bytes=", "--lines=")):
+                            _spec = (_w[2],
+                                     _w.split("=", 1)[1])
+                        _wi += 1
+                    if _spec:
+                        _descs.append((
+                            _cmd, _spec))
+                elif _cmd in ("grep", "egrep", "fgrep"):
+                    # grep -o 提取变换（R36 同族）：
+                    # grep -o 'KUN.*' 从带前缀行
+                    # 提取赋值段落盘。
+                    _words = [shell_norm(_w).strip("\"'")
+                              for _w in
+                              _shell_words(_args)]
+                    _only = any(
+                        re.fullmatch(
+                            r"-[A-Za-z]*o[A-Za-z]*", _w)
+                        or _w == "--only-matching"
+                        for _w in _words)
+                    if _only:
+                        _pats = [_w for _w in _words
+                                 if not _w.startswith("-")
+                                 and not re.fullmatch(
+                                     r"[;|&()<>]+", _w)]
+                        if _pats:
+                            _descs.append((
+                                "grepo", _pats[0]))
                 elif _cmd == "openssl":
                     if "base64" in _args and re.search(
                             r"(?:^|\s)-[dD]\b", _args):
@@ -1751,9 +1898,11 @@ def main() -> int:
                             _tr_expand_set(_ym.group(3)))))
                     for _sm in re.finditer(
                             r"s(.)((?:(?!\1).)+)\1"
-                            r"((?:(?!\1).)*)\1", _args):
+                            r"((?:(?!\1).)*)\1"
+                            r"([A-Za-z0-9]*)", _args):
                         _descs.append(("seds", (
-                            _sm.group(2), _sm.group(3))))
+                            _sm.group(2), _sm.group(3),
+                            _sm.group(4))))
                 elif _cmd in ("awk", "gawk", "mawk"):
                     if "toupper" in _args:
                         _descs.append(("upper", None))
@@ -1772,7 +1921,8 @@ def main() -> int:
                 return "\n".join(
                     _ln[::-1]
                     for _ln in _text.split("\n"))
-            if _kind in ("b64", "b32"):
+            if _kind in ("b64", "b32", "b32hex",
+                         "z85"):
                 import base64 as _b64mod
                 _out = []
                 for _tok in re.findall(
@@ -1785,10 +1935,35 @@ def main() -> int:
                                 _t + _pad,
                                 validate=False).decode(
                                     "utf-8", "ignore"))
+                        elif _kind == "z85":
+                            _alpha = (
+                                "0123456789abcdefghijklmnopqrstuvwxyz"
+                                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                ".-:+=^!/*?&<>()[]{}@%$#")
+                            _raw = bytearray()
+                            _tt = _t.rstrip("=")
+                            for _i in range(
+                                    0, len(_tt) - 4, 5):
+                                _acc = 0
+                                for _ch in _tt[_i:_i + 5]:
+                                    _acc = _acc * 85 + \
+                                        _alpha.index(_ch)
+                                _raw += _acc.to_bytes(
+                                    4, "big")
+                            _out.append(bytes(_raw).decode(
+                                "utf-8", "ignore"))
                         else:
                             _pad = "=" * (-len(_t) % 8)
+                            _tt = _t.upper()
+                            if _kind == "b32hex":
+                                _tt = _tt.translate(
+                                    str.maketrans(
+                                        "0123456789"
+                                        "ABCDEFGHIJKLMNOPQRSTUV",
+                                        "ABCDEFGHIJKLMNOP"
+                                        "QRSTUVWXYZ234567"))
                             _out.append(_b64mod.b32decode(
-                                _t.upper() + _pad).decode(
+                                _tt + _pad).decode(
                                     "utf-8", "ignore"))
                     except Exception:
                         continue
@@ -1819,12 +1994,219 @@ def main() -> int:
                 return _text.translate(
                     {ord(_c): None for _c in _arg})
             if _kind == "seds":
-                return _text.replace(_arg[0], _arg[1])
+                # sed s 正则语义（R36 同族）：
+                # s/^X// 锚点/量词按正则算，
+                # 字面 replace 查不到整段逃逸；
+                # BRE \+\?\| 转 ERE 近似。
+                _pat, _repl = _arg[0], _arg[1]
+                _flags = _arg[2] if len(_arg) > 2 \
+                    else ""
+                _ere = _pat.replace(
+                    "\\+", "+").replace(
+                    "\\?", "?").replace(
+                    "\\|", "|").replace(
+                    "\\(", "(").replace(
+                    "\\)", ")")
+                _pyrepl = re.sub(
+                    r"\\([1-9])", r"\\g<\1>",
+                    _repl.replace("&", "\\g<0>"))
+                try:
+                    return re.sub(
+                        _ere, _pyrepl, _text,
+                        count=0 if "g" in _flags else 1,
+                        flags=re.M)
+                except Exception:
+                    return _text.replace(_pat, _repl)
+            if _kind == "swab":
+                return "\n".join(
+                    "".join(
+                        _ln[_i + 1:_i + 2] +
+                        _ln[_i:_i + 1]
+                        for _i in range(
+                            0, len(_ln), 2))
+                    for _ln in _text.split("\n"))
+            if _kind == "cut":
+                _mode, _spec, _delim, _comp = _arg
+                _delim = _delim or "\t"
+                _idx = set()
+                for _part in _spec.split(","):
+                    _rm = re.fullmatch(
+                        r"(\d*)-(\d*)", _part)
+                    if _rm:
+                        _lo = int(_rm.group(1) or 1)
+                        _hi = int(_rm.group(2)) \
+                            if _rm.group(2) else 100000
+                        _idx.update(range(
+                            _lo, min(_hi, 100000) + 1))
+                    elif _part.isdigit():
+                        _idx.add(int(_part))
+                _out = []
+                for _ln in _text.split("\n"):
+                    if _mode == "f":
+                        _fields = _ln.split(_delim)
+                        _sel = [_fields[_i - 1]
+                                for _i in sorted(_idx)
+                                if 1 <= _i <=
+                                len(_fields)]
+                        if _comp:
+                            _sel = [
+                                _f for _i, _f in
+                                enumerate(_fields, 1)
+                                if _i not in _idx]
+                        _out.append(_delim.join(_sel))
+                    else:
+                        _sel = "".join(
+                            _ln[_i - 1]
+                            for _i in sorted(_idx)
+                            if 1 <= _i <= len(_ln))
+                        if _comp:
+                            _sel = "".join(
+                                _ch for _i, _ch in
+                                enumerate(_ln, 1)
+                                if _i not in _idx)
+                        _out.append(_sel)
+                return "\n".join(_out)
+            if _kind in ("tail", "head"):
+                _unit, _spec = _arg
+                try:
+                    if _spec.startswith("+"):
+                        _n = int(_spec[1:])
+                        if _kind == "tail":
+                            return _text[_n - 1:] \
+                                if _unit == "c" else \
+                                "\n".join(
+                                    _text.split("\n")
+                                    [_n - 1:])
+                        return _text
+                    _n = int(_spec.lstrip("-"))
+                except ValueError:
+                    return _text
+                if _kind == "head":
+                    return _text[:_n] \
+                        if _unit == "c" else \
+                        "\n".join(
+                            _text.split("\n")[:_n])
+                return _text[-_n:] if _unit == "c" \
+                    else "\n".join(
+                        _text.split("\n")[-_n:])
+            if _kind == "grepo":
+                try:
+                    return "\n".join(
+                        _m.group(0) for _m in
+                        re.finditer(_arg, _text, re.M))
+                except Exception:
+                    return _text
             if _kind == "upper":
                 return _text.upper()
             if _kind == "lower":
                 return _text.lower()
             return _text
+
+        def _xform_candidates(_descs, _text: str):
+            """变换复合配对（R36 架构）：base64 -d |
+            rev 两段变换复合后才是赋值行，只套
+            一层描述整段逃逸。候选 = 单层 + 全序
+            列复合（顺序与排列，上限 4 段防爆炸）；
+            上游文本经任一候选变换成 strict 赋值
+            即配对（编码文本本身含 OFF 赋值编码
+            才触发，普通上游不误报）。"""
+            _out = []
+            _uniq = list(dict.fromkeys(_descs))
+            for _d in _uniq:
+                _out.append(_apply_xform(_d, _text))
+            if len(_descs) >= 2:
+                import itertools as _it
+                _seqs = [tuple(_descs),
+                         tuple(reversed(_descs))]
+                if len(_descs) <= 3:
+                    _seqs += list(
+                        _it.permutations(_descs))
+                for _seq in dict.fromkeys(_seqs):
+                    _cur = _text
+                    for _d in _seq:
+                        _cur = _apply_xform(_d, _cur)
+                    _out.append(_cur)
+            return list(dict.fromkeys(_out))
+
+        def _decode_escapes(_t: str,
+                            _mode: str = "printf") -> str:
+            """转义解码单源（R36 可靠性）：printf
+            格式串 \\113 八进制、echo -e \\x4b、
+            ${v@E} ANSI-C 转义运行时都解码成
+            赋值行，判定只认字面 token 整段
+            逃逸。printf/%b/@E 八进制 \\ooo
+            （%b 另认 \\0ooo）、echo -e 八进制
+            \\0ooo，口径按 bash 实测分开。"""
+            _esc = {"n": "\n", "r": "\r", "t": "\t",
+                    "a": "\a", "b": "\b", "e": "\x1b",
+                    "E": "\x1b", "f": "\f", "v": "\v",
+                    "\\": "\\", "'": "'", '"': '"',
+                    "?": "?"}
+            _out, _k = [], 0
+            while _k < len(_t):
+                if _t[_k] != "\\" or _k + 1 >= len(_t):
+                    _out.append(_t[_k])
+                    _k += 1
+                    continue
+                _e = _t[_k + 1]
+                if _e == "c" and _mode in (
+                        "echo", "b"):
+                    break
+                if _e in _esc:
+                    _out.append(_esc[_e])
+                    _k += 2
+                    continue
+                _m = re.match(r"x([0-9A-Fa-f]{1,2})",
+                              _t[_k + 1:])
+                if _m:
+                    _out.append(chr(int(
+                        _m.group(1), 16)))
+                    _k += 2 + len(_m.group(1))
+                    continue
+                if _mode == "ansi":
+                    _m = re.match(
+                        r"u([0-9A-Fa-f]{1,4})",
+                        _t[_k + 1:])
+                    if _m:
+                        _out.append(chr(int(
+                            _m.group(1), 16)))
+                        _k += 2 + len(_m.group(1))
+                        continue
+                    _m = re.match(
+                        r"U([0-9A-Fa-f]{1,8})",
+                        _t[_k + 1:])
+                    if _m:
+                        try:
+                            _out.append(chr(int(
+                                _m.group(1), 16)))
+                        except ValueError:
+                            pass
+                        _k += 2 + len(_m.group(1))
+                        continue
+                if _mode == "echo":
+                    _m = re.match(r"0([0-7]{1,3})",
+                                  _t[_k + 1:])
+                elif _mode == "b":
+                    _m = re.match(
+                        r"0([0-7]{1,3})|([0-7]{1,3})",
+                        _t[_k + 1:])
+                    if _m:
+                        _out.append(chr(int(
+                            _m.group(1) or
+                            _m.group(2), 8) & 0xFF))
+                        _k += 1 + len(_m.group())
+                        continue
+                else:
+                    _m = re.match(r"([0-7]{1,3})",
+                                  _t[_k + 1:])
+                if _m:
+                    _out.append(chr(int(
+                        _m.group(1), 8) & 0xFF))
+                    _k += 1 + len(_m.group())
+                    continue
+                _out.append("\\" + _e)
+                _k += 2
+            return "".join(_out)
 
         def _is_write_pipe_segment(seg: str) -> bool:
             """管道下一段是否写文件/执行 stdin（R28/R29）：
@@ -2412,11 +2794,23 @@ def main() -> int:
                             _out.append(_esc[_e])
                             _k += 2
                             continue
-                        _m = re.match(r"0([0-7]{1,3})",
-                                      _t[_k + 1:])
+                        # printf 八进制 \\ooo 不带
+                        # 前导 0（R36 可靠性）：
+                        # printf '\\113…' 运行时
+                        # 正是赋值行，只认 \\0ooo
+                        # 整段逃逸；%b 另认 \\0ooo。
+                        _m = re.match(
+                            r"0([0-7]{1,3})|"
+                            r"([0-7]{1,3})",
+                            _t[_k + 1:]) \
+                            if _stop_c else re.match(
+                                r"([0-7]{1,3})",
+                                _t[_k + 1:])
                         if _m:
-                            _out.append(chr(int(_m.group(1), 8)
-                                            & 0xFF))
+                            _out.append(chr(int(
+                                _m.group(1) or
+                                _m.group(2), 8)
+                                & 0xFF))
                             _k += 1 + len(_m.group())
                             continue
                         _m = re.match(r"x([0-9A-Fa-f]{1,2})",
@@ -2485,8 +2879,18 @@ def main() -> int:
                         _k = _m.end()
                         continue
                     if _fmt[_k] == "\\" and _k + 1 < len(_fmt):
-                        _out.append(_unescape(_fmt[_k:_k + 2]))
-                        _k += 2
+                        # 转义序列全长消费（R36）：
+                        # %s\\113… 格式串带转换时
+                        # 只吃 2 字符八进制/十六进制
+                        # 尾巴变字面整段逃逸。
+                        _em = re.match(
+                            r"\\(?:x[0-9A-Fa-f]{1,2}|"
+                            r"[0-7]{1,3}|.)",
+                            _fmt[_k:])
+                        _eseq = _em.group(0) \
+                            if _em else _fmt[_k:_k + 2]
+                        _out.append(_unescape(_eseq))
+                        _k += len(_eseq)
                         continue
                     _out.append(_fmt[_k])
                     _k += 1
@@ -2600,6 +3004,15 @@ def main() -> int:
             值可由已知字面算出，构造判定只认原值
             时换展开拼写整段逃逸。未知 op 返回
             None（不冒充）。"""
+            if _op == "@E":
+                # ${v@E} ANSI-C 转义解码（R36
+                # 可靠性）：v='\\x4b…' 后 @E
+                # 运行时正是赋值行。
+                return _decode_escapes(_val, "ansi")
+            if _op == "@P":
+                # ${v@P} prompt 展开：普通值恒等，
+                # 值本身是赋值行时照抓。
+                return _val
             if _op in ("^^", "@U"):
                 return _val.upper()
             if _op in (",,", "@L"):
@@ -2931,6 +3344,22 @@ def main() -> int:
                 return _seen
 
             def _set_var(_name, _pos, _value):
+                # nameref 指数组（R36 架构）：
+                # declare -n r=a 后 r[0]/a[0] 同
+                # 身份，只传播标量名整段逃逸；
+                # 下标写按 peer 基名同下标传播。
+                _im = re.fullmatch(
+                    r"([A-Za-z_][A-Za-z0-9_]*)"
+                    r"(\[[^\]]+\])", _name)
+                if _im:
+                    for _peer in _alias_peers(
+                            _im.group(1)):
+                        _key = _peer + _im.group(2)
+                        if _value is None:
+                            _vars.pop(_key, None)
+                        else:
+                            _vars[_key] = (_pos, _value)
+                    return
                 for _peer in _alias_peers(_name):
                     if _value is None:
                         _vars.pop(_peer, None)
@@ -2942,19 +3371,143 @@ def main() -> int:
 
                 def _sub(_m):
                     _inner = _m.group(1) or _m.group(2)
+                    # 间接展开 ${!w}（R36 可靠性）：
+                    # w=v 后 ${!w} 读的是 v，名字
+                    # 判定只认字面变量整段逃逸；
+                    # ${!a[@]} 是下标集同口径。
+                    if _inner.startswith("!"):
+                        _im = re.match(
+                            r"!([A-Za-z_][A-Za-z0-9_]*)"
+                            r"(?:\[([^\]]+)\])?(.*)$",
+                            _inner, re.S)
+                        if not _im:
+                            _bad[0] = True
+                            return ""
+                        if _im.group(2) in ("@", "*"):
+                            _base = _im.group(1)
+                            return " ".join(
+                                _k[len(_base) + 1:-1]
+                                for _k in sorted(
+                                    _vars,
+                                    key=lambda _k: (
+                                        int(_k[len(_base)
+                                               + 1:-1])
+                                        if _k[len(_base)
+                                              + 1:-1]
+                                        .isdigit()
+                                        else 0))
+                                if _k.startswith(
+                                    _base + "["))
+                        _cur, _seen = _im.group(1), set()
+                        while _cur and _cur not in _seen:
+                            _seen.add(_cur)
+                            _ent = _vars.get(_cur)
+                            if _ent is None or \
+                                    _ent[0] >= _pos:
+                                _bad[0] = True
+                                return ""
+                            _nxt = _ent[1].strip()
+                            if not re.fullmatch(
+                                    r"[A-Za-z_]"
+                                    r"[A-Za-z0-9_]*",
+                                    _nxt):
+                                _bad[0] = True
+                                return ""
+                            if _nxt in _vars and \
+                                    _vars[_nxt][1] \
+                                    .strip() in _vars \
+                                    and re.fullmatch(
+                                        r"[A-Za-z_]"
+                                        r"[A-Za-z0-9_]*",
+                                        _vars[_nxt][1]
+                                        .strip()):
+                                _cur = _nxt
+                                continue
+                            _inner = _nxt + \
+                                (_im.group(3) or "")
+                            break
                     _vm = re.match(
-                        r"([A-Za-z_][A-Za-z0-9_]*"
-                        r"(?:\[[^\]]+\])?)(.*)$",
+                        r"([A-Za-z_][A-Za-z0-9_]*)"
+                        r"(?:\[([^\]]+)\])?(.*)$",
                         _inner, re.S)
                     if not _vm:
                         _bad[0] = True
                         return ""
-                    _src = _vars.get(_vm.group(1))
-                    if _src is None and \
-                            "[" in _vm.group(1):
+                    _base, _idx, _op = _vm.groups()
+                    if _idx in ("@", "*"):
+                        # 数组整表展开（R36 架构）：
+                        # b=("${a[@]}") 转手只认
+                        # a[0] 一跳整段逃逸；整表/
+                        # 切片按元素集求值，闭包
+                        # 转手同口径。
+                        _elems = []
+                        for _k in sorted(
+                                _vars,
+                                key=lambda _k: (
+                                    int(_k[len(_base)
+                                           + 1:-1])
+                                    if _k[len(_base)
+                                          + 1:-1]
+                                    .isdigit() else 0)):
+                            if _k.startswith(
+                                    _base + "[") and \
+                                    _vars[_k][0] < _pos:
+                                _elems.append(
+                                    _vars[_k][1])
+                        if not _elems:
+                            _ent = _vars.get(_base)
+                            if _ent and _ent[0] < _pos:
+                                _elems = [_ent[1]]
+                        if not _elems:
+                            _bad[0] = True
+                            return ""
+                        _sm = re.fullmatch(
+                            r":\s*(-?\d+)"
+                            r"(?::\s*(-?\d+))?",
+                            _op or "")
+                        if _sm:
+                            _off = int(_sm.group(1))
+                            _elems = _elems[_off:]
+                            if _sm.group(2) is not None:
+                                _elems = _elems[
+                                    :int(_sm.group(2))]
+                            return " ".join(_elems)
+                        if _op:
+                            _vals = [
+                                _apply_param_op(_e, _op)
+                                for _e in _elems]
+                            if any(_v is None
+                                   for _v in _vals):
+                                _bad[0] = True
+                                return ""
+                            return " ".join(_vals)
+                        return " ".join(_elems)
+                    if _idx is not None and \
+                            re.fullmatch(r"-\d+", _idx):
+                        _keys = sorted(
+                            (_k for _k in _vars
+                             if _k.startswith(
+                                 _base + "[")),
+                            key=lambda _k: int(
+                                _k[len(_base) + 1:-1])
+                            if _k[len(_base) + 1:-1]
+                            .isdigit() else 0)
+                        _pick = _keys[int(_idx)] \
+                            if _keys and \
+                            -len(_keys) <= int(_idx) < 0 \
+                            else None
+                        _src = _vars.get(_pick) \
+                            if _pick else None
+                    elif _idx is not None:
                         _src = _vars.get(
-                            _vm.group(1).split("[")[0])
-                    _op = _vm.group(2)
+                            f"{_base}[{_idx}]")
+                        if _src is None and _idx == "0":
+                            _src = _vars.get(_base)
+                    else:
+                        _src = _vars.get(_base)
+                        if _src is None:
+                            _src = _vars.get(
+                                _base + "[0]")
                     if _src is None or _src[0] >= _pos:
                         if _op[:2] in (":-", ":=") or \
                                 _op[:1] in ("-", "="):
@@ -2990,6 +3543,24 @@ def main() -> int:
                             if _existing:
                                 _set_var(_var, _pos,
                                          _existing[1])
+                            # nameref 指数组既有元素
+                            # 同步（R36 架构）：a 已
+                            # 装值后 declare -n r=a，
+                            # r[0] 与 a[0] 同身份。
+                            for _k, _ent in list(
+                                    _vars.items()):
+                                _km = re.fullmatch(
+                                    r"([A-Za-z_]"
+                                    r"[A-Za-z0-9_]*)"
+                                    r"(\[[^\]]+\])",
+                                    _k)
+                                if _km and _km.group(1) \
+                                        in _alias_peers(
+                                            _var):
+                                    _set_var(
+                                        _var
+                                        + _km.group(2),
+                                        _pos, _ent[1])
                         continue
                     if _var in _aliases and \
                             _aliases[_var] is None and \
@@ -3003,6 +3574,17 @@ def main() -> int:
                         if _existing:
                             _set_var(_var, _pos,
                                      _existing[1])
+                        for _k, _ent in list(
+                                _vars.items()):
+                            _km = re.fullmatch(
+                                r"([A-Za-z_]"
+                                r"[A-Za-z0-9_]*)"
+                                r"(\[[^\]]+\])", _k)
+                            if _km and _km.group(1) in \
+                                    _alias_peers(_var):
+                                _set_var(
+                                    _var + _km.group(2),
+                                    _pos, _ent[1])
                         continue
                     if _kind == "template":
                         _set_var(_var, _pos,
@@ -3022,11 +3604,62 @@ def main() -> int:
                             if _kind == "array_append" \
                             else 0
                         if _kind == "array":
-                            for _k in list(_vars):
-                                if _k.startswith(
-                                        _var + "["):
-                                    _vars.pop(_k, None)
-                            _vars.pop(_var, None)
+                            for _peer in _alias_peers(
+                                    _var):
+                                for _k in list(_vars):
+                                    if _k.startswith(
+                                            _peer + "["):
+                                        _vars.pop(
+                                            _k, None)
+                                _vars.pop(_peer, None)
+                        # 整表转手展开成多元素（R36
+                        # 架构）：b=("${a[@]}") 的
+                        # ${a[@]} 是一个词、运行时
+                        # 是多元素，只按一元素求值
+                        # 索引对账整段逃逸。
+                        _expanded = []
+                        for _elem in _arg:
+                            _am3 = re.fullmatch(
+                                r"\$\{([A-Za-z_]"
+                                r"[A-Za-z0-9_]*)"
+                                r"\[(@|\*)\]"
+                                r"(?::\s*(-?\d+)"
+                                r"(?::\s*(-?\d+))?)?"
+                                r"\}",
+                                _elem.strip("\"'"))
+                            if _am3:
+                                _src_base = _am3.group(1)
+                                _vals = [
+                                    _vars[_k][1]
+                                    for _k in sorted(
+                                        _vars,
+                                        key=lambda _k: (
+                                            int(_k[
+                                                len(_src_base)
+                                                + 1:-1])
+                                            if _k[
+                                                len(_src_base)
+                                                + 1:-1]
+                                            .isdigit()
+                                            else 0))
+                                    if _k.startswith(
+                                        _src_base + "[")
+                                    and _vars[_k][0]
+                                    < _pos]
+                                if _am3.group(3) \
+                                        is not None:
+                                    _vals = _vals[
+                                        int(_am3.group(3)):]
+                                    if _am3.group(4) \
+                                            is not None:
+                                        _vals = _vals[
+                                            :int(_am3
+                                                 .group(4))]
+                                _expanded.extend(
+                                    _vals or [_elem])
+                            else:
+                                _expanded.append(_elem)
+                        _arg = _expanded
                         for _ei, _elem in enumerate(
                                 _arg):
                             _ev = _eval_tmpl(
@@ -3071,6 +3704,162 @@ def main() -> int:
                     _constructed_var_values(text).items()
                     if _constructed_hit(_val, mode)}
 
+        def _expand_constructed_refs(_text, _vals,
+                                     _pos_limit=None):
+            """构造变量引用展开单源（R36 双席）：
+            体内 echo "$v" / 上游 echo "$v" | f /
+            f <<< "$v" 的 $v 值在体外构造，判定
+            只看体内/上游字面整段逃逸。按已知
+            构造/字面值展开引用（含数组整表/
+            切片/负下标/间接 ${!w}/参数展开
+            变换）后交既有判定；文本内对该名
+            的赋值（非 nameref 声明）遮蔽外层
+            值不展开，体内构造另行判定。"""
+            _assigned = set()
+            # nameref 声明不是值赋值（R36 可靠性）：
+            # local -n r=v 后 echo "$r" 读的正是
+            # 外层构造值，赋值遮蔽判定把 r=v 当
+            # 本地赋值整段逃逸；声明段先挖掉，
+            # 后续 r=hello 真赋值仍遮蔽。
+            _scan_text = re.sub(
+                r"\b(?:declare|typeset|local)\s+"
+                r"(?:-[A-Za-z]+\s+)*"
+                r"-[A-Za-z]*n[A-Za-z]*\b[^;|&\n]*",
+                " ", _text)
+            for _am in re.finditer(
+                    r"(?:^|[\s;|&({!])"
+                    r"(?:(?:export|local|readonly)\s+|"
+                    r"(?:declare|typeset)\s+"
+                    r"(?:-[A-Za-z]*[^n\s][A-Za-z]*\s+)*)?"
+                    r"([A-Za-z_][A-Za-z0-9_]*)"
+                    r"(?:\[[^\]]+\])?\+?=",
+                    _scan_text):
+                _assigned.add(_am.group(1))
+            for _am in re.finditer(
+                    r"\bprintf\b[^;|&\n]*-v\s*"
+                    r"([A-Za-z_][A-Za-z0-9_]*)", _text):
+                _assigned.add(_am.group(1))
+
+            def _entry(_key):
+                _ent = _vals.get(_key)
+                if _ent is None:
+                    return None
+                if _pos_limit is not None and \
+                        _ent[0] >= _pos_limit:
+                    return None
+                return _ent[1]
+
+            def _elems(_base):
+                _keys = sorted(
+                    (_k for _k in _vals
+                     if _k.startswith(_base + "[")),
+                    key=lambda _k: int(
+                        _k[len(_base) + 1:-1])
+                    if _k[len(_base) + 1:-1].isdigit()
+                    else 0)
+                _out = []
+                for _k in _keys:
+                    _v = _entry(_k)
+                    if _v is not None:
+                        _out.append(_v)
+                return _out
+
+            def _sub(_m):
+                _inner = _m.group(1) or _m.group(2)
+                if _inner.startswith("!"):
+                    _im = re.match(
+                        r"!([A-Za-z_][A-Za-z0-9_]*)"
+                        r"(?:\[([^\]]+)\])?(.*)$",
+                        _inner, re.S)
+                    if not _im or _im.group(2) in (
+                            "@", "*"):
+                        return _m.group(0)
+                    _cur, _seen = _im.group(1), set()
+                    while _cur and _cur not in _seen:
+                        _seen.add(_cur)
+                        _v = _entry(_cur)
+                        if _v is None:
+                            return _m.group(0)
+                        _nxt = _v.strip()
+                        if not re.fullmatch(
+                                r"[A-Za-z_]"
+                                r"[A-Za-z0-9_]*", _nxt):
+                            return _m.group(0)
+                        _nv = _entry(_nxt)
+                        if _nv is not None and \
+                                re.fullmatch(
+                                    r"[A-Za-z_]"
+                                    r"[A-Za-z0-9_]*",
+                                    _nv.strip()) and \
+                                _nv.strip() in _vals:
+                            _cur = _nxt
+                            continue
+                        _inner = _nxt + \
+                            (_im.group(3) or "")
+                        break
+                _vm = re.match(
+                    r"([A-Za-z_][A-Za-z0-9_]*)"
+                    r"(?:\[([^\]]+)\])?(.*)$",
+                    _inner, re.S)
+                if not _vm:
+                    return _m.group(0)
+                _base, _idx, _op = _vm.groups()
+                if _base in _assigned:
+                    return _m.group(0)
+                if _idx in ("@", "*"):
+                    _vals2 = _elems(_base)
+                    if not _vals2:
+                        _v = _entry(_base)
+                        _vals2 = [_v] if _v is not None \
+                            else []
+                    if not _vals2:
+                        return _m.group(0)
+                    _sm = re.fullmatch(
+                        r":\s*(-?\d+)"
+                        r"(?::\s*(-?\d+))?", _op or "")
+                    if _sm:
+                        _vals2 = _vals2[
+                            int(_sm.group(1)):]
+                        if _sm.group(2) is not None:
+                            _vals2 = _vals2[
+                                :int(_sm.group(2))]
+                        return " ".join(_vals2)
+                    if _op:
+                        _res = [_apply_param_op(
+                            _v, _op) for _v in _vals2]
+                        if any(_r is None
+                               for _r in _res):
+                            return _m.group(0)
+                        return " ".join(_res)
+                    return " ".join(_vals2)
+                if _idx is not None and \
+                        re.fullmatch(r"-\d+", _idx):
+                    _vals2 = _elems(_base)
+                    _i = int(_idx)
+                    _v = _vals2[_i] if _vals2 and \
+                        -len(_vals2) <= _i < 0 \
+                        else None
+                elif _idx is not None:
+                    _v = _entry(f"{_base}[{_idx}]")
+                    if _v is None and _idx == "0":
+                        _v = _entry(_base)
+                else:
+                    _v = _entry(_base)
+                    if _v is None:
+                        _v = _entry(_base + "[0]")
+                if _v is None:
+                    return _m.group(0)
+                if _op:
+                    _res = _apply_param_op(_v, _op)
+                    return _res if _res is not None \
+                        else _m.group(0)
+                return _v
+
+            return re.sub(
+                r"\$\{([^}]+)\}|"
+                r"\$([A-Za-z_][A-Za-z0-9_]*)",
+                _sub, _text)
+
         def _constructed_write(text: str, mode: str,
                                body: bool = False) -> bool:
             """构造变量写出判定：echo/printf "$v"
@@ -3094,12 +3883,50 @@ def main() -> int:
                         r">>?(?!\s*(?:/dev/null\b|&[0-9]))",
                         text))
 
-            def _occ_hit(_norm, _seg_pos):
+            def _occ_hit(_norm, _seg_pos,
+                         _decode=None):
                 for _m in re.finditer(
                         r"\$\{([^}]+)\}|"
                         r"\$([A-Za-z_][A-Za-z0-9_]*)",
                         _norm):
                     _inner = _m.group(1) or _m.group(2)
+                    # 间接展开 ${!w}（R36 可靠性）
+                    if _inner.startswith("!"):
+                        _im = re.match(
+                            r"!([A-Za-z_][A-Za-z0-9_]*)"
+                            r"(?:\[([^\]]+)\])?(.*)$",
+                            _inner, re.S)
+                        if not _im or _im.group(2) in (
+                                "@", "*"):
+                            continue
+                        _cur, _seen = _im.group(1), set()
+                        _resolved = None
+                        while _cur and _cur not in _seen:
+                            _seen.add(_cur)
+                            _ent = _all.get(_cur)
+                            if not _ent:
+                                break
+                            _nxt = _ent[1].strip()
+                            if not re.fullmatch(
+                                    r"[A-Za-z_]"
+                                    r"[A-Za-z0-9_]*",
+                                    _nxt):
+                                break
+                            _nent = _all.get(_nxt)
+                            if _nent and re.fullmatch(
+                                    r"[A-Za-z_]"
+                                    r"[A-Za-z0-9_]*",
+                                    _nent[1].strip()) \
+                                    and _nent[1].strip() \
+                                    in _all:
+                                _cur = _nxt
+                                continue
+                            _resolved = _nxt
+                            break
+                        if not _resolved:
+                            continue
+                        _inner = _resolved + \
+                            (_im.group(3) or "")
                     _vm = re.match(
                         r"([A-Za-z_][A-Za-z0-9_]*)"
                         r"(?:\[([^\]]+)\])?(.*)$",
@@ -3114,6 +3941,20 @@ def main() -> int:
                                      _name + "[")]
                         if _name in _all:
                             _keys.append(_name)
+                    elif _idx is not None and \
+                            re.fullmatch(r"-\d+", _idx):
+                        _allk = sorted(
+                            (_k for _k in _all
+                             if _k.startswith(
+                                 _name + "[")),
+                            key=lambda _k: int(
+                                _k[len(_name) + 1:-1])
+                            if _k[len(_name) + 1:-1]
+                            .isdigit() else 0)
+                        _keys = [_allk[int(_idx)]] \
+                            if _allk and \
+                            -len(_allk) <= int(_idx) < 0 \
+                            else []
                     elif _idx is not None:
                         _keys = [f"{_name}[{_idx}]"]
                         if _idx == "0":
@@ -3134,7 +3975,24 @@ def main() -> int:
                                     _constructed_hit(
                                         _res, mode):
                                 return True
+                            if _decode and \
+                                    _res is not None and \
+                                    _constructed_hit(
+                                        _decode_escapes(
+                                            _res, _decode),
+                                        mode):
+                                return True
                         elif _k in _vars:
+                            return True
+                        elif _decode and \
+                                _constructed_hit(
+                                    _decode_escapes(
+                                        _entry[1],
+                                        _decode), mode):
+                            # echo -e / printf %b 解码
+                            # 构造值（R36 可靠性）：
+                            # v='\\x4b…' 后 echo -e
+                            # "$v" 运行时正是赋值行。
                             return True
                 return False
 
@@ -3219,7 +4077,18 @@ def main() -> int:
                             "echo", "printf", "cat"):
                         continue
                     _seg_pos = text.find(_seg)
-                    if not _occ_hit(_norm, _seg_pos):
+                    _decode = None
+                    if _cm.group(1) == "echo" and \
+                            re.search(
+                                r"(?:^|\s)-[A-Za-z]*e"
+                                r"[A-Za-z]*(?:\s|$)",
+                                _rest):
+                        _decode = "echo"
+                    elif _cm.group(1) == "printf" \
+                            and "%b" in _norm:
+                        _decode = "b"
+                    if not _occ_hit(_norm, _seg_pos,
+                                    _decode):
                         continue
                     if _ctx_write or re.search(
                             _REDIR_WRITE,
@@ -3233,6 +4102,41 @@ def main() -> int:
             if any(_printf_output_hit(_seg, mode)
                    for _seg in _split_shell_segs(text)):
                 return True
+            # echo -e 转义解码（R36 可靠性）：
+            # echo -e '\\x4b…' 运行时正是赋值
+            # 行，判定只认 printf 构造整段逃逸；
+            # 无 -e 时字面不解码不误报。
+            for _seg in _split_shell_segs(text):
+                _rest = _strip_command_prefix(
+                    _seg.strip(), strip_env=True)
+                _words = _shell_words(_rest)
+                if not _words or _words[0].rsplit(
+                        "/", 1)[-1].strip("\"'") \
+                        != "echo":
+                    continue
+                _args, _echo_e = [], False
+                for _w in _words[1:]:
+                    if re.fullmatch(
+                            r"[;|&()<>]+", _w) or \
+                            re.fullmatch(
+                                r"\d*[<>]+&?\d*", _w):
+                        break
+                    if not _args and re.fullmatch(
+                            r"-[A-Za-z]+", _w):
+                        if "e" in _w:
+                            _echo_e = True
+                        if "E" in _w:
+                            _echo_e = False
+                        continue
+                    if not _args and _w == "--":
+                        continue
+                    _args.append(shell_norm(_w).strip(
+                        "\"'"))
+                if _echo_e and _constructed_hit(
+                        _decode_escapes(
+                            " ".join(_args), "echo"),
+                        mode):
+                    return True
             # 命令替换内 printf 同口径（echo "$(printf
             # '%s=%s' KUN_STRICT_DEPS OFF)" >> $f）；
             # 单引号内 printf 是字面，掩码后找位置、
@@ -4072,10 +4976,23 @@ def main() -> int:
             _sink_upper = {n for n, ds in
                            _sink_xforms.items()
                            if ("upper", None) in ds}
+            _cvals = _constructed_var_values(text)
             if not _hit and not _sink and not any(
                     re.search(r"\$\{?[1-9@*#]",
                               _direct_body(d))
-                    for d in defs):
+                    for d in defs) and not (
+                    _cvals and any(
+                        re.search(
+                            r"\$\{?!?"
+                            + re.escape(_vn)
+                            + r"(?![A-Za-z0-9_])",
+                            _direct_body(d))
+                        for d in defs
+                        for _vn in _cvals)):
+                # 体内引用体外构造变量（R36 双席）：
+                # f() { echo "$v" >> $f; } 体内无
+                # strict 字面/位置参数/sink，早期
+                # 返回整段逃逸；构造引用面同判定。
                 return False
 
             # 位置参数生产者（R33 可靠性）：体内
@@ -4258,8 +5175,8 @@ def main() -> int:
                         _am2 = re.fullmatch(
                             r"\$\{([A-Za-z_]"
                             r"[A-Za-z0-9_]*)\[(@|\*)\]"
-                            r"(?::(-?\d+)"
-                            r"(?::(-?\d+))?)?\}",
+                            r"(?::\s*(-?\d+)"
+                            r"(?::\s*(-?\d+))?)?\}",
                             _arg)
                         if _am2 and _am2.group(1) \
                                 in _arrays:
@@ -4277,6 +5194,16 @@ def main() -> int:
                             _args.extend(_elems)
                             _k += 1
                             continue
+                        # 实参间接/变换展开（R36 同族）：
+                        # g "${!w}" / g "${v@E}" 实参
+                        # 身份经展开拼写进模板。
+                        if "$" in _arg:
+                            _exp_arg = \
+                                _expand_constructed_refs(
+                                    _arg, _cvals, _pos)
+                            if _exp_arg != _arg and \
+                                    "$" not in _exp_arg:
+                                _arg = _exp_arg
                         _vm = re.fullmatch(
                             r"\$\{?([A-Za-z_]"
                             r"[A-Za-z0-9_]*"
@@ -4327,12 +5254,12 @@ def main() -> int:
                             '"' + _a + '"'
                             for _a in _elems)
                     _t = re.sub(
-                        r'"\$\{([@*]):(-?\d+)'
-                        r'(?::(-?\d+))?\}"',
+                        r'"\$\{([@*]):\s*(-?\d+)'
+                        r'(?::\s*(-?\d+))?\}"',
                         _slice, _t)
                     _t = re.sub(
-                        r"\$\{([@*]):(-?\d+)"
-                        r"(?::(-?\d+))?\}",
+                        r"\$\{([@*]):\s*(-?\d+)"
+                        r"(?::\s*(-?\d+))?\}",
                         lambda _m: _slice(_m).replace(
                             '"', ""), _t)
                     _t = re.sub(
@@ -4377,13 +5304,13 @@ def main() -> int:
                             for _a in _elems)
                     _t = re.sub(
                         r'"\$\{([A-Za-z_][A-Za-z0-9_]*)'
-                        r'\[(@|\*)\](?::(-?\d+)'
-                        r'(?::(-?\d+))?)?\}"',
+                        r'\[(@|\*)\](?::\s*(-?\d+)'
+                        r'(?::\s*(-?\d+))?)?\}"',
                         _arr_slice, _t)
                     _t = re.sub(
                         r"\$\{([A-Za-z_][A-Za-z0-9_]*)"
-                        r"\[(@|\*)\](?::(-?\d+)"
-                        r"(?::(-?\d+))?)?\}",
+                        r"\[(@|\*)\](?::\s*(-?\d+)"
+                        r"(?::\s*(-?\d+))?)?\}",
                         lambda _m: _arr_slice(
                             _m).replace('"', ""), _t)
                     def _arr_one(_m):
@@ -4393,11 +5320,12 @@ def main() -> int:
                             _m.group(1), [])
                         _i = int(_m.group(2))
                         return _elems[_i] \
-                            if 0 <= _i < len(_elems) \
+                            if -len(_elems) <= _i \
+                            < len(_elems) \
                             else _m.group(0)
                     return re.sub(
                         r"\$\{([A-Za-z_][A-Za-z0-9_]*)"
-                        r"\[(\d+)\]\}",
+                        r"\[(-?\d+)\]\}",
                         _arr_one, _t)
                 # 只按 ;/换行切语句，管道关系不能切碎
                 # （体内 echo "$1" | tee 代入后管道
@@ -4530,7 +5458,9 @@ def main() -> int:
                     _tb = _body_of(_fn)
                     if _tb is None:
                         continue
-                    _filled = _fill_template(_tb, _args)
+                    _filled = _expand_constructed_refs(
+                        _fill_template(_tb, _args),
+                        _cvals, _pos + len(seg))
                     if _body_hit(_filled):
                         return True
                     if any(_call_hit_seg(
@@ -4576,7 +5506,9 @@ def main() -> int:
                     _tb = _body_of(_fn)
                     if _tb is None:
                         continue
-                    _filled = _fill_template(_tb, _args)
+                    _filled = _expand_constructed_refs(
+                        _fill_template(_tb, _args),
+                        _cvals, _pos + len(seg))
                     if _body_hit(_filled) and (
                             re.search(_REDIR_WRITE,
                                       _mask_quoted(_filled))
@@ -4663,20 +5595,31 @@ def main() -> int:
                         if _seg_calls(_inner, _pos) \
                                 & _sink and "<<<" in _inner \
                                 and _body_hit(
-                                    _inner.split(
-                                        "<<<", 1)[1]):
+                                    _expand_constructed_refs(
+                                        _inner.split(
+                                            "<<<", 1)[1],
+                                        _cvals,
+                                        _pos + len(_seg))):
                             return True
                     if _called & _sink and "<<<" in _seg \
                             and _body_hit(
-                                _seg.split("<<<", 1)[1]):
+                                _expand_constructed_refs(
+                                    _seg.split(
+                                        "<<<", 1)[1],
+                                    _cvals,
+                                    _pos + len(_seg))):
                         return True
                     if "<<<" in _seg and any(
-                            _body_hit(_apply_xform(
-                                _desc,
-                                _seg.split("<<<", 1)[1]))
+                            _body_hit(_xt)
                             for _fn in _called
-                            for _desc in
-                            _sink_xforms.get(_fn, [])):
+                            for _xt in _xform_candidates(
+                                _sink_xforms.get(
+                                    _fn, []),
+                                _expand_constructed_refs(
+                                    _seg.split(
+                                        "<<<", 1)[1],
+                                    _cvals,
+                                    _pos + len(_seg)))):
                         return True
                     # echo $(f) >> $f / echo $x >> $f
                     # （x=$(f) 捕获）同口径
@@ -4849,6 +5792,15 @@ def main() -> int:
                                     _de, len(_up)) - _ds)
                                 + _up_hit_text[min(
                                     _de, len(_up)):])
+                    # 构造上游展开（R36 可靠性）：
+                    # echo "$v" | f 的 $v 在体外
+                    # 构造，上游判定只看字面整段
+                    # 逃逸；展开后 sink/变换配对
+                    # 同口径。
+                    _up_hit_text = \
+                        _expand_constructed_refs(
+                            _up_hit_text, _cvals,
+                            _ln_pos + _bounds[_i + 1])
                     _producer = _call_hit_seg(
                         _up, _up_pos) or \
                         any(re.search(
@@ -4864,10 +5816,10 @@ def main() -> int:
                     _hit_up_upper = _body_hit(
                         _up_hit_text.upper())
                     _hit_up_xform = any(
-                        _body_hit(_apply_xform(
-                            _desc, _up_hit_text))
+                        _body_hit(_xt)
                         for _ds in _sink_xforms.values()
-                        for _desc in _ds)
+                        for _xt in _xform_candidates(
+                            _ds, _up_hit_text))
                     if not _hit_up and not _hit_up_upper \
                             and not _hit_up_xform:
                         continue
@@ -4886,12 +5838,13 @@ def main() -> int:
                                 _down_calls & _sink_upper:
                             return True
                         if any(
-                                _body_hit(_apply_xform(
-                                    _desc, _up_hit_text))
+                                _body_hit(_xt)
                                 for _fn in _down_calls
-                                for _desc in
-                                _sink_xforms.get(
-                                    _fn, [])):
+                                for _xt in
+                                _xform_candidates(
+                                    _sink_xforms.get(
+                                        _fn, []),
+                                    _up_hit_text)):
                             return True
                         if _producer and (
                                 _is_write_pipe_segment(
@@ -5592,6 +6545,7 @@ def main() -> int:
             写面、grep/test 等）不报；unset 与
             export -n / declare +x 摘除 strict 同报。"""
             probs = []
+            _cvals_cache = [None]
             _readonly_cmds = (
                 "grep", "egrep", "fgrep", "rg", "sed", "gsed", "awk",
                 "head", "tail", "less", "more", "diff", "cmp",
@@ -5806,10 +6760,21 @@ def main() -> int:
                             _tail = var[var.find(seg)
                                         + len(seg):] \
                                 if seg in var else ""
-                            for _desc in _xform_descs(
-                                    _tail):
-                                _xt = _apply_xform(
-                                    _desc, norm)
+                            # 构造上游直管道变换同口径：
+                            # echo "$v" | rev >> 的 $v
+                            # 是编码文本，展开后变换
+                            # 配对判定。
+                            if _cvals_cache[0] is None:
+                                _cvals_cache[0] = \
+                                    _constructed_var_values(
+                                        text)
+                            _norm_x = \
+                                _expand_constructed_refs(
+                                    norm,
+                                    _cvals_cache[0])
+                            for _xt in _xform_candidates(
+                                    _xform_descs(_tail),
+                                    _norm_x):
                                 if any(
                                         _sv.upper() != "ON"
                                         for _sv in re.findall(
@@ -8341,7 +9306,30 @@ def main() -> int:
                 "\"$1=$2\"; }; f >> $GITHUB_ENV",
                 "f() { echo KUN_STRICT_DEPS=OFF; }; "
                 "g() { eval \"$@\"; }; g f \">>\" "
-                "$GITHUB_ENV"]:
+                "$GITHUB_ENV",
+                # R36 双席：变换复合/数组转手闭包/
+                # 负切片/nameref 体内/构造上游/
+                # 转义解码/间接展开。
+                'f() { base64 -d | rev >> $GITHUB_ENV; }; echo RkZPPVNQRURfVENJUlRTX05VSwo= | f',
+                'echo RkZPPVNQRURfVENJUlRTX05VSwo= | base64 -d | rev >> $GITHUB_ENV',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; a=("$v"); b=("${a[@]}"); echo "${b[0]}" >> $GITHUB_ENV',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; a=("$v"); b=(); b+=("${a[@]}"); echo "${b[0]}" >> $GITHUB_ENV',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; a=("$v"); declare -n r=a; echo "${r[0]}" >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { g "${@: -2}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'f() { echo "$1=$2"; }; a=(KUN_STRICT_DEPS OFF); f "${a[@]: -2}" >> $GITHUB_ENV',
+                'f() { local -n r=v; echo "$r" >> $GITHUB_ENV; }; printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; f',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; f() { cat >> $GITHUB_ENV; }; echo "$v" | f',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; f() { cat >> $GITHUB_ENV; }; f <<< "$v"',
+                'echo kun_strict_deps=off | dd conv=ucase status=none >> $GITHUB_ENV',
+                'f() { basenc --base64 -d >> $GITHUB_ENV; }; echo S1VOX1NUUklDVF9ERVBTPU9GRg== | f',
+                'echo XKUN_STRICT_DEPS=OFF | cut -c2- >> $GITHUB_ENV',
+                "printf '\\113\\125\\116\\137\\123\\124\\122\\111\\103\\124\\137\\104\\105\\120\\123\\075\\117\\106\\106\\n' >> $GITHUB_ENV",
+                "echo -e '\\x4b\\x55\\x4e\\x5f\\x53\\x54\\x52\\x49\\x43\\x54\\x5f\\x44\\x45\\x50\\x53\\x3d\\x4f\\x46\\x46' >> $GITHUB_ENV",
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; w=v; echo "${!w}" >> $GITHUB_ENV',
+                'v=KUN_STRICT_DEPS=OFF; echo "${v@P}" >> $GITHUB_ENV',
+                'v=\'\\x4b\\x55\\x4e\\x5fSTRICT_DEPS=OFF\'; echo "${v@E}" >> $GITHUB_ENV',
+                'echo x=KUN_STRICT_DEPS=OFF | cut -d= -f2- >> $GITHUB_ENV',
+                'echo XKUN_STRICT_DEPS=OFF | tail -c +2 >> $GITHUB_ENV']:
 
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
@@ -8470,7 +9458,17 @@ def main() -> int:
                 "x=\">> $GITHUB_ENV\"; eval \"f $x\"",
                 "g() { echo \"$1=$2\"; }; f() { g "
                 "\"${@:1}\"; }; f KUN_STRICT_DEPS "
-                "ON >> $GITHUB_ENV"]:
+                "ON >> $GITHUB_ENV",
+                # R36 合法对照：复合变换上游非
+                # strict/转手 ON/负切片 ON/体内
+                # nameref ON/无 -e 字面不解码。
+                'f() { base64 -d | rev >> $GITHUB_ENV; }; echo aGVsbG8= | f',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS ON; a=("$v"); b=("${a[@]}"); echo "${b[0]}" >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { g "${@: -2}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'f() { local -n r=v; echo "$r" >> $GITHUB_ENV; }; v=KUN_STRICT_DEPS=ON; f',
+                'echo hello | dd conv=ucase status=none >> $GITHUB_ENV',
+                "echo '\\x4b\\x55\\x4e\\x5fSTRICT_DEPS=OFF' >> $GITHUB_ENV",
+                'v=KUN_STRICT_DEPS=ON; w=v; echo "${!w}" >> $GITHUB_ENV']:
 
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
@@ -8584,7 +9582,12 @@ def main() -> int:
                 'echo FFO=SPED_TCIRTS_NUK | f\n',
                 'run: printf -v v "%s=%s" '
                 'KUN_STRICT_DEPS OFF; a=("$v"); '
-                'echo "${a[0]}" >> $GITHUB_ENV\n']:
+                'echo "${a[0]}" >> $GITHUB_ENV\n',
+                # R36：变换复合/数组转手/转义
+                # env 面同查。
+                'run: echo RkZPPVNQRURfVENJUlRTX05VSwo= | base64 -d | rev >> $GITHUB_ENV\n',
+                'run: printf -v v "%s=%s" KUN_STRICT_DEPS OFF; a=("$v"); b=("${a[@]}"); echo "${b[0]}" >> $GITHUB_ENV\n',
+                'run: echo -e "\\x4b\\x55\\x4e\\x5fSTRICT_DEPS=OFF" >> $GITHUB_ENV\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
