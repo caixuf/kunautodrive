@@ -133,9 +133,10 @@ struct SafetyContext {
      * cleanup 退订注销 / re-init 先退旧订以此为准。 */
     int subscribed_count{0};
     bool service_registered{false};
-    /* BusQueueBridge（raw 主输入）订阅是否成立：不成立 health
-     * 必须显形，看门狗制动兜底不等于节点健康。 */
-    std::atomic<int> bridge_ok{1};
+    /* BusQueueBridge（raw 主输入）订阅是否成立（⑭ R8）：初值 0，
+     * run() 内桥构造成功才置 1；不成立 health 必须显形，看门狗
+     * 制动兜底不等于节点健康。 */
+    std::atomic<int> bridge_ok{0};
 };
 
 SafetyContext g;
@@ -924,6 +925,7 @@ protected:
             }
             co_await sleep_us(5000);  /* 5ms 轮询节拍（消息驱动 → 固定周期） */
         }
+        g.bridge_ok.store(0);  /* R8：run 退出桥即销毁，health 不得残留绿 */
         LOG_INFO("safety_control", "safety gate stopped");
     }
 
@@ -1387,7 +1389,7 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
     g.automation_stop.store(0);
     g.mrm_active.store(false);
     g.traj_evidence_packed.store(0);
-    g.bridge_ok.store(1);
+    g.bridge_ok.store(0);  /* R8：桥在 run() 构造，init 不得预置绿 */
     health_init();
     health_register("safety_control",
                     (HealthCapability)(HEALTH_CAP_CONTROL | HEALTH_CAP_SAFETY_CRITICAL));
@@ -1540,12 +1542,14 @@ void safety_cleanup() {
     }
     /* 退订/注销服务并等待在途回调完成（⑭ R7）：dlclose 安全。 */
     safety_unsubscribe_all();
+    g.bridge_ok.store(0);
     s_plugin.taskbase = nullptr;
     LOG_INFO("safety_control", "cleanup done");
 }
 
 int safety_health() {
-    return (g.task_wrapper && g.bridge_ok.load()) ? 0 : -1;
+    return safety_bridge_health_ok(g.task_wrapper != nullptr,
+                                   g.bridge_ok.load()) ? 0 : -1;
 }
 
 NodePlugin s_plugin = {

@@ -258,6 +258,16 @@ static inline int safety_manual_downstream_healthy(
            now_us - started_us <= SAFETY_MANUAL_DOWNSTREAM_GRACE_US;
 }
 
+/* bridge 健康口径（⑭ R8）：bridge_ok 初值与 init 复位均为 0，
+ * 只有 run() 内 BusQueueBridge 构造成功才置 1，run 退出/cleanup
+ * 清 0。旧实现初值/init 均置 1，init 完成到 run 构造桥之间
+ * health 报绿但 raw 主输入尚未订阅（绿窗）；未 init/已 cleanup
+ * 时 control health 同样报绿。健康 = 任务在场且桥成立，两者
+ * 缺一即 -1（fail-closed）。 */
+static inline int safety_bridge_health_ok(int task_present, int bridge_ok) {
+    return (task_present && bridge_ok) ? 1 : 0;
+}
+
 /* 机动证据原子对打包：bool 与时间戳两个 atomic 非原子对，读者可读到
  * 旧 true + 新时间戳把豁免新鲜化。打包进单个 atomic<uint64_t>：
  * (wall_us<<1)|maneuver，wall_us 为 monotonic 微秒（远小于 2^63）。 */

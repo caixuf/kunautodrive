@@ -1011,6 +1011,86 @@ static void test_safety_r7_init_rollback_unsubscribe(void) {
     PASS();
 }
 
+
+/* ⑭ R8：失败订阅不得覆写既有 route 登记 + bridge 健康绿窗。
+ * 真实形态：共享 transport 上同 topic 已有订阅者，bus 订阅表
+ * 填满（256）后第二订阅者订阅失败——旧实现先覆写 route 单槽、
+ * 失败回滚清 NULL，既有订阅者的登记被销毁，legacy 退订退化为
+ * callback-only（同 cb 多 user_data 退错一个）。本负例同 cb 双
+ * user_data 区分精确退订：route 登记的是 count1，legacy 退订
+ * 必须只退 count1、count2 照常收；callback-only 回退会退掉先
+ * 注册的 count2。拒绝后仍可用：释放一槽后失败者重订阅成功。 */
+static void r8_count_cb(const Message* msg, void* user_data) {
+    (void)msg;
+    (*(int*)user_data)++;
+}
+static void r8_dummy_cb(const Message* msg, void* user_data) {
+    (void)msg; (void)user_data;
+}
+static void test_safety_r8_failed_subscribe_route_bridge(void) {
+    TEST("safety R8: failed subscribe keeps route + bridge health");
+    /* bridge 健康口径四向：任务/桥缺一不健康 */
+    ASSERT_EQ(safety_bridge_health_ok(0, 0), 0, "no task no bridge");
+    ASSERT_EQ(safety_bridge_health_ok(0, 1), 0, "bridge flag alone not healthy");
+    ASSERT_EQ(safety_bridge_health_ok(1, 0), 0, "init done bridge not built");
+    ASSERT_EQ(safety_bridge_health_ok(1, 1), 1, "task + bridge healthy");
+
+    MessageBus* bus = message_bus_create("r8_route");
+    ASSERT(bus != NULL, "bus create");
+    Transport* tr = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(tr != NULL, "transport create");
+    int count1 = 0, count2 = 0, count_b = 0;
+    /* count2 先注册（callback-only 回退会先退它），count1 经
+     * transport 注册并登记 route。 */
+    ASSERT_EQ(message_bus_subscribe(bus, "r8/shared", r8_count_cb, &count2),
+              0, "pre-existing same-cb subscriber");
+    ASSERT_EQ(transport_subscribe(tr, "r8/shared", r8_count_cb, &count1),
+              0, "route-registered subscriber");
+    static int fill_ids[254];
+    for (int i = 0; i < 254; i++)
+        ASSERT_EQ(message_bus_subscribe(bus, "r8/fill", r8_dummy_cb,
+                                        &fill_ids[i]),
+                  0, "fill bus subscriber table");
+    /* 表满（2+254=256）：第二订阅者失败且不得动 route 登记 */
+    ASSERT(transport_subscribe(tr, "r8/shared", r8_count_cb, &count_b) != 0,
+           "full-table subscribe must fail with rc");
+    const char payload[] = "x";
+    message_bus_publish(bus, "r8/shared", "r8_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && (count1 == 0 || count2 == 0); i++)
+        usleep(10000);
+    ASSERT_EQ(count1, 1, "existing subscriber still receives after failure");
+    ASSERT_EQ(count2, 1, "same-cb subscriber still receives");
+    ASSERT_EQ(count_b, 0, "failed subscriber receives nothing");
+    /* legacy 退订靠 route 登记精确退 count1，不误退 count2 */
+    ASSERT_EQ(transport_unsubscribe(tr, "r8/shared", r8_count_cb), 0,
+              "legacy unsubscribe via intact route");
+    message_bus_publish(bus, "r8/shared", "r8_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && count2 < 2; i++) usleep(10000);
+    usleep(50000);
+    ASSERT_EQ(count1, 1, "route-registered subscriber exactly removed");
+    ASSERT_EQ(count2, 2, "same-cb other user_data not wrongly removed");
+    /* 拒绝后仍可用：释放一槽，失败者重订阅成功并收到 */
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r8/fill", r8_dummy_cb,
+                                         &fill_ids[0]),
+              0, "free one subscriber slot");
+    ASSERT_EQ(transport_subscribe(tr, "r8/shared", r8_count_cb, &count_b),
+              0, "resubscribe after failure ok");
+    message_bus_publish(bus, "r8/shared", "r8_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && count_b == 0; i++) usleep(10000);
+    ASSERT_EQ(count_b, 1, "resubscribed callback fires");
+    ASSERT_EQ(transport_unsubscribe_ex(tr, "r8/shared", r8_count_cb, &count_b),
+              0, "cleanup unsubscribe b");
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r8/shared", r8_count_cb,
+                                         &count2),
+              0, "cleanup unsubscribe count2");
+    transport_destroy(tr);
+    message_bus_destroy(bus);
+    PASS();
+}
+
 /* ⑭ R6 负例：manual 改发 raw_cmd 经 safety 出口后的下游存活口径。
  * safety 缺席时 raw 无人消费，manual 不得报健康假装驾驶。 */
 static void test_safety_r6_manual_downstream(void) {
@@ -3191,6 +3271,7 @@ int main(void) {
     test_safety_r4_shape_grace_brake_range();
     test_safety_r5_vstate_fields_writer();
     test_safety_r7_init_rollback_unsubscribe();
+    test_safety_r8_failed_subscribe_route_bridge();
     test_safety_r6_manual_downstream();
     test_pwm_nonfinite_fail_closed();
 

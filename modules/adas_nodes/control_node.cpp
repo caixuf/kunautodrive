@@ -95,9 +95,10 @@ struct ControlContext {
     /* 已成功订阅数（⑭ R7）：init 部分失败回滚 / cleanup 退订 /
      * re-init 先退旧订以此计数为准，订阅表 kControlSubs 单源。 */
     int subscribed_count{0};
-    /* BusQueueBridge 订阅是否成立（⑭ R7）：桥订阅失败时 fusion/
-     * trajectory 唤醒面残缺，health 必须显形不得报绿。 */
-    std::atomic<int> bridge_ok{1};
+    /* BusQueueBridge 订阅是否成立（⑭ R7/R8）：初值 0，run() 内
+     * 桥构造成功才置 1；桥未成立时 fusion/trajectory 唤醒面残缺
+     * 或尚不存在，health 必须显形不得报绿。 */
+    std::atomic<int> bridge_ok{0};
     DiscoveryManager* discovery{nullptr};
     Scheduler*        scheduler{nullptr};
 
@@ -1629,6 +1630,7 @@ protected:
             }
         }
 
+        g.bridge_ok.store(0);  /* R8：run 退出桥即销毁，health 不得残留绿 */
         LOG_INFO("control", "stopped (%u cycles, final speed=%.1f m/s)",
                  g.cycle, g.current_speed);
         statem_send_event(&g.sm, SM_EVENT_STOP, NULL);
@@ -1756,7 +1758,7 @@ static int control_init(MessageBus* bus, Transport* transport,
     g.last_ref_path_us.store(0);
     g.mrm_active.store(0);
     g.automation_stop.store(0);
-    g.bridge_ok.store(1);
+    g.bridge_ok.store(0);  /* R8：桥在 run() 构造，init 不得预置绿 */
     g.last_ctrl_us = 0;
 
     g.stuck_timer = 0.0;
@@ -2000,13 +2002,15 @@ static void control_cleanup(void) {
     }
     /* 退订并等待在途回调完成（⑭ R7）：cleanup 后 dlclose 安全。 */
     control_unsubscribe_all();
+    g.bridge_ok.store(0);
     s_plugin.taskbase = nullptr;
     statem_cleanup(&g.sm);
     LOG_INFO("control", "cleanup done");
 }
 
 static int control_health(void) {
-    return g.bridge_ok.load() ? 0 : -1;
+    return safety_bridge_health_ok(g.task_wrapper != nullptr,
+                                   g.bridge_ok.load()) ? 0 : -1;
 }
 
 /* ── 导出入口 ────────────────────────────────────────────────── */

@@ -428,33 +428,41 @@ int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data) {
     if (!t || !topic || !callback) return ERR_INVALID_PARAM;
 
+    /* route 只取快照、不先写槽（⑭ R8）：旧实现先把 route 单槽覆写
+     * 为新订阅者再调 bus，bus 满表失败时回滚把槽清成 NULL——同
+     * topic 既有订阅者（共享 transport 下 safety/control 同订是
+     * 真实形态）的 route 登记被销毁，legacy 退订退化为
+     * callback-only 匹配（同 cb 多 user_data 可能退错一个），IPC
+     * 中继通道关闭所有权也丢。失败订阅必须对 route 零副作用：
+     * bus 成功后才写槽。 */
     pthread_mutex_lock(&t->mutex);
-    TopicRoute* r = find_or_create_route(t, topic);
-    if (!r) { pthread_mutex_unlock(&t->mutex); return ERR_INVALID_PARAM; }
-    r->is_subscriber  = true;
-    r->local_cb       = callback;
-    r->local_user_data = user_data;
-    r->route = determine_route(t, topic);
-    RouteType route_snapshot = r->route;
+    RouteType route_snapshot = determine_route(t, topic);
     pthread_mutex_unlock(&t->mutex);
 
     /* Subscribe to local bus (always, as fallback)。rc 必须传播
      * （⑭ R7）：旧实现吞掉 message_bus_subscribe 的返回值恒报 0，
      * 订阅表满等失败时调用方 init 的 rc 全查形同虚设——防线订阅
-     * 静默不存在还报启动成功。失败时回滚 route 登记。 */
+     * 静默不存在还报启动成功。 */
     int bus_rc = message_bus_subscribe(t->bus, topic, callback, user_data);
     if (bus_rc != 0) {
-        pthread_mutex_lock(&t->mutex);
-        if (r->local_cb == callback && r->local_user_data == user_data) {
-            r->is_subscriber = false;
-            r->local_cb = NULL;
-            r->local_user_data = NULL;
-        }
-        pthread_mutex_unlock(&t->mutex);
         LOG_ERROR("transport", "subscribe '%s' failed on local bus rc=%d",
                   topic, bus_rc);
         return bus_rc;
     }
+
+    pthread_mutex_lock(&t->mutex);
+    TopicRoute* r = find_or_create_route(t, topic);
+    if (!r) {
+        /* route 表满：退掉刚成立的 bus 订阅，不留无登记的孤儿回调。 */
+        pthread_mutex_unlock(&t->mutex);
+        (void)message_bus_unsubscribe_ex(t->bus, topic, callback, user_data);
+        return ERR_INVALID_PARAM;
+    }
+    r->is_subscriber   = true;
+    r->local_cb        = callback;
+    r->local_user_data = user_data;
+    r->route           = route_snapshot;
+    pthread_mutex_unlock(&t->mutex);
 
     /* For IPC policy/routes, set up IPC subscriber.
      * Slow open done outside lock; result written back under lock. */
