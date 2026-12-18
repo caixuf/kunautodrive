@@ -81,8 +81,8 @@ var TS0 = WALL0 / 1000;
 /* ── 3. age_sec 超阈值（stale:false 谎报）→ stale ── */
 {
   var t3 = createFreshnessTracker();
-  t3.observe(frame({ timestamp: TS0, t_us: 1 }), 0, WALL0);
-  var r = t3.observe(frame({ timestamp: TS0 + 1, t_us: 2, age_sec: 12 }), 1000, WALL0 + 1000);
+  t3.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  var r = t3.observe(frame({ timestamp: TS0 + 1, t_us: 2000000, age_sec: 12 }), 1000, WALL0 + 1000);
   eq('age_sec=12 超阈值 → stale（哪怕信号在推进）', r.state, 'stale');
   ok('原因含 age-sec', r.reason.indexOf('age-sec') >= 0);
   eq('数据年龄取 age_sec', r.dataAgeSec, 12);
@@ -91,10 +91,10 @@ var TS0 = WALL0 / 1000;
 /* ── 4. 后端 stale:true → stale ── */
 {
   var t4 = createFreshnessTracker();
-  t4.observe(frame({ timestamp: TS0, t_us: 1 }), 0, WALL0);
-  var live = t4.observe(frame({ timestamp: TS0 + 1, t_us: 2 }), 1000, WALL0 + 1000);
+  t4.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  var live = t4.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000);
   eq('先 live', live.state, 'live');
-  var r4 = t4.observe(frame({ timestamp: TS0 + 2, t_us: 3, stale: true, age_sec: 8 }), 2000, WALL0 + 2000);
+  var r4 = t4.observe(frame({ timestamp: TS0 + 2, t_us: 3000000, stale: true, age_sec: 8 }), 2000, WALL0 + 2000);
   eq('后端 stale:true → stale', r4.state, 'stale');
   eq('后端判陈旧帧不重置超时', r4.shouldResetTimeout, false);
 }
@@ -102,13 +102,13 @@ var TS0 = WALL0 / 1000;
 /* ── 5. timestamp 推进、scene.t_us 冻结（monitor 活仿真死）→ stale ── */
 {
   var t5 = createFreshnessTracker();
-  t5.observe(frame({ timestamp: TS0, t_us: 5000 }), 0, WALL0);
-  var okLive = t5.observe(frame({ timestamp: TS0 + 1, t_us: 6000 }), 1000, WALL0 + 1000);
+  t5.observe(frame({ timestamp: TS0, t_us: 5000000 }), 0, WALL0);
+  var okLive = t5.observe(frame({ timestamp: TS0 + 1, t_us: 6000000 }), 1000, WALL0 + 1000);
   eq('双信号推进 live', okLive.state, 'live');
   // 之后 t_us 冻住，timestamp 继续走
-  var mid = t5.observe(frame({ timestamp: TS0 + 3, t_us: 6000 }), 3000, WALL0 + 3000);
+  var mid = t5.observe(frame({ timestamp: TS0 + 3, t_us: 6000000 }), 3000, WALL0 + 3000);
   eq('t_us 冻结 2s（阈值内）仍 live', mid.state, 'live');
-  var dead = t5.observe(frame({ timestamp: TS0 + 5, t_us: 6000 }), 5000, WALL0 + 5000);
+  var dead = t5.observe(frame({ timestamp: TS0 + 5, t_us: 6000000 }), 5000, WALL0 + 5000);
   eq('t_us 冻结超阈值 → stale', dead.state, 'stale');
   ok('原因含 scene-tus-frozen', dead.reason.indexOf('scene-tus-frozen') >= 0);
 }
@@ -124,23 +124,23 @@ var TS0 = WALL0 / 1000;
 
   var t6b = createFreshnessTracker();
   // 后端时钟慢 60s，但数据持续推进：首帧判 stale，推进后自愈为 live
-  t6b.observe(frame({ timestamp: TS0 - 60, t_us: 1 }), 0, WALL0);
-  var healed = t6b.observe(frame({ timestamp: TS0 - 59, t_us: 2 }), 1000, WALL0 + 1000);
+  t6b.observe(frame({ timestamp: TS0 - 60, t_us: 1000000 }), 0, WALL0);
+  var healed = t6b.observe(frame({ timestamp: TS0 - 59, t_us: 2000000 }), 1000, WALL0 + 1000);
   eq('时钟偏斜但持续推进 → live（墙钟证据作废）', healed.state, 'live');
 }
 
 /* ── 7. 断连 / 静默超时 / 恢复 ── */
 {
   var t7 = createFreshnessTracker();
-  t7.observe(frame({ timestamp: TS0, t_us: 1 }), 0, WALL0);
-  t7.observe(frame({ timestamp: TS0 + 1, t_us: 2 }), 1000, WALL0 + 1000);
+  t7.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  t7.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000);
   var silent = t7.tick(1000 + THR + 1, true);
   eq('静默超阈值无推进 → stale', silent.state, 'stale');
   eq('静默原因 no-advance', silent.reason, 'no-advance');
   var disc = t7.markDisconnected(6000);
   eq('链路断开 → disconnected（与 stale 区分）', disc.state, 'disconnected');
   // 重连后拿到推进的新数据 → 回 live
-  var back = t7.observe(frame({ timestamp: TS0 + 7, t_us: 9000 }), 7000, WALL0 + 7000);
+  var back = t7.observe(frame({ timestamp: TS0 + 7, t_us: 9000000 }), 7000, WALL0 + 7000);
   eq('恢复推进 → 回 live', back.state, 'live');
   eq('恢复帧重置超时', back.shouldResetTimeout, true);
   // 重连后还是同一份冻结数据 → 立刻 stale，不因重连洗白
@@ -154,22 +154,22 @@ var TS0 = WALL0 / 1000;
 /* ── 8. 边界：恰好等于阈值不判陈旧 ── */
 {
   var t8 = createFreshnessTracker();
-  t8.observe(frame({ timestamp: TS0, t_us: 1 }), 0, WALL0);
-  var atEdge = t8.observe(frame({ timestamp: TS0, t_us: 1, age_sec: 3.5 }), THR, WALL0 + THR);
+  t8.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  var atEdge = t8.observe(frame({ timestamp: TS0, t_us: 1000000, age_sec: 3.5 }), THR, WALL0 + THR);
   ok('冻结恰好 3.5s + age_sec 恰好 3.5 → 不判 stale', atEdge.state !== 'stale');
-  var pastEdge = t8.observe(frame({ timestamp: TS0, t_us: 1, age_sec: 3.5 }), THR + 1, WALL0 + THR + 1);
+  var pastEdge = t8.observe(frame({ timestamp: TS0, t_us: 1000000, age_sec: 3.5 }), THR + 1, WALL0 + THR + 1);
   eq('冻结 3.5s+1ms → stale', pastEdge.state, 'stale');
 
   var t8b = createFreshnessTracker();
-  t8b.observe(frame({ timestamp: TS0, t_us: 1 }), 0, WALL0);
-  var ageEdge = t8b.observe(frame({ timestamp: TS0 + 1, t_us: 2, age_sec: 3.5 }), 1000, WALL0 + 1000);
+  t8b.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  var ageEdge = t8b.observe(frame({ timestamp: TS0 + 1, t_us: 2000000, age_sec: 3.5 }), 1000, WALL0 + 1000);
   eq('age_sec 恰好 3.5 → live', ageEdge.state, 'live');
-  var agePast = t8b.observe(frame({ timestamp: TS0 + 2, t_us: 3, age_sec: 3.51 }), 2000, WALL0 + 2000);
+  var agePast = t8b.observe(frame({ timestamp: TS0 + 2, t_us: 3000000, age_sec: 3.51 }), 2000, WALL0 + 2000);
   eq('age_sec 3.51 → stale', agePast.state, 'stale');
 
   var t8c = createFreshnessTracker();
-  t8c.observe(frame({ timestamp: TS0, t_us: 1 }), 0, WALL0);
-  t8c.observe(frame({ timestamp: TS0 + 1, t_us: 2 }), 1000, WALL0 + 1000);
+  t8c.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  t8c.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000);
   eq('tick 静默恰好 3.5s 不判 stale', t8c.tick(1000 + THR, true).state, 'live');
   eq('tick 静默 3.5s+1ms 判 stale', t8c.tick(1000 + THR + 1, true).state, 'stale');
 }
@@ -256,9 +256,9 @@ var TS0 = WALL0 / 1000;
 
   // t_us 小幅 toggling（6000↔5000）：回到旧高水位不算推进，超阈值 stale
   var ttog = createFreshnessTracker();
-  ttog.observe(frame({ timestamp: TS0, t_us: 5000 }), 0, WALL0);
-  eq('toggling 前 live', ttog.observe(frame({ timestamp: TS0 + 1, t_us: 6000 }), 1000, WALL0 + 1000).state, 'live');
-  var togVals = [5000, 6000, 5000, 6000];
+  ttog.observe(frame({ timestamp: TS0, t_us: 5000000 }), 0, WALL0);
+  eq('toggling 前 live', ttog.observe(frame({ timestamp: TS0 + 1, t_us: 6000000 }), 1000, WALL0 + 1000).state, 'live');
+  var togVals = [5000000, 6000000, 5000000, 6000000];
   var togLast = null;
   for (var k = 0; k < togVals.length; k++) {
     togLast = ttog.observe(frame({ timestamp: TS0 + 2 + k, t_us: togVals[k] }),
@@ -354,8 +354,8 @@ var TS0 = WALL0 / 1000;
   eq('stale 后 observe(array) 仍 stale', t9e.observe([], 9000, WALL0 + 9000).state, 'stale');
 
   var t9f = createFreshnessTracker();
-  t9f.observe(frame({ timestamp: TS0, t_us: 1 }), 0, WALL0);
-  t9f.observe(frame({ timestamp: TS0 + 1, t_us: 2 }), 1000, WALL0 + 1000);
+  t9f.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  t9f.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000);
   t9f.markDisconnected(2000);
   eq('disconnected 后 observe(null) 仍 disconnected', t9f.observe(null, 3000, WALL0 + 3000).state, 'disconnected');
 }
@@ -370,15 +370,17 @@ var TS0 = WALL0 / 1000;
   eq('t_us "" 拒绝', extractFreshnessSample({ metrics: { scene: { t_us: '' } } }).sceneTus, null);
   eq('数字串仍接受', extractFreshnessSample({ metrics: { scene: { t_us: '123' } } }).sceneTus, 123);
 
-  // t_us 冻结判 stale 后信号消失、timestamp 推进 → 回 live（不永久 stale）；
-  // t_us 重现须重新观察推进
+  // t_us 冻结判 stale 后信号消失：缺席宽限内墓碑仍阻挡，ts 单独
+  // 推进不许报 live；缺席超过宽限（数据源改版）后 ts 可独立 live
+  // （不永久 stale）；同值重现续算冻结直接 stale，推进后自愈。
   var t14 = createFreshnessTracker();
-  t14.observe(frame({ timestamp: TS0, t_us: 5000 }), 0, WALL0);
-  t14.observe(frame({ timestamp: TS0 + 1, t_us: 6000 }), 1000, WALL0 + 1000);
-  eq('t_us 冻结 stale', t14.observe(frame({ timestamp: TS0 + 5, t_us: 6000 }), 5000, WALL0 + 5000).state, 'stale');
-  eq('t_us 消失后 ts 推进回 live', t14.observe(frame({ timestamp: TS0 + 6 }), 6000, WALL0 + 6000).state, 'live');
-  eq('t_us 重现旧值 unknown 重新校验', t14.observe(frame({ timestamp: TS0 + 7, t_us: 6000 }), 7000, WALL0 + 7000).state, 'unknown');
-  eq('t_us 重现后递增 live', t14.observe(frame({ timestamp: TS0 + 8, t_us: 7000 }), 8000, WALL0 + 8000).state, 'live');
+  t14.observe(frame({ timestamp: TS0, t_us: 5000000 }), 0, WALL0);
+  t14.observe(frame({ timestamp: TS0 + 1, t_us: 6000000 }), 1000, WALL0 + 1000);
+  eq('t_us 冻结 stale', t14.observe(frame({ timestamp: TS0 + 5, t_us: 6000000 }), 5000, WALL0 + 5000).state, 'stale');
+  eq('t_us 消失宽限内仍 stale 不洗白', t14.observe(frame({ timestamp: TS0 + 6 }), 6000, WALL0 + 6000).state, 'stale');
+  eq('t_us 缺席超宽限后 ts 独立 live', t14.observe(frame({ timestamp: TS0 + 10 }), 10000, WALL0 + 10000).state, 'live');
+  eq('t_us 同值重现续算冻结 stale', t14.observe(frame({ timestamp: TS0 + 11, t_us: 6000000 }), 11000, WALL0 + 11000).state, 'stale');
+  eq('t_us 重现后真推进 live', t14.observe(frame({ timestamp: TS0 + 12, t_us: 7000000 }), 12000, WALL0 + 12000).state, 'live');
 }
 
 /* ── R2-10b. 真仿真正常推进与暂停恢复不误伤 ── */
@@ -414,6 +416,169 @@ var TS0 = WALL0 / 1000;
   treset.reset(60000);
   eq('reset 后首帧 unknown', treset.observe(frame({ timestamp: TS0 + 60, t_us: 2000000 }), 60000, WALL0 + 60000).state, 'unknown');
   eq('reset 后推进 live', treset.observe(frame({ timestamp: TS0 + 61, t_us: 3000000 }), 61000, WALL0 + 61000).state, 'live');
+}
+
+/* ── R3-M1. t_us 速率下限：慢爬不许永久 live，慢放/高负载不误伤 ── */
+{
+  // P1 探针：仅 t_us +1µs/秒（timestamp 同步慢爬无关，单信号口径
+  // 用 ts 正常推进陪跑）30s 全程不许 live，超阈值 stale
+  var tcrawl = createFreshnessTracker();
+  tcrawl.observe(frame({ timestamp: TS0, t_us: 500000000 }), 0, WALL0);
+  var crawlStates = [];
+  for (var ci = 1; ci <= 30; ci++) {
+    crawlStates.push(tcrawl.observe(
+      frame({ timestamp: TS0 + ci, t_us: 500000000 + ci }),
+      ci * 1000, WALL0 + ci * 1000).state);
+  }
+  ok('t_us +1µs/秒慢爬 30s 永不 live', crawlStates.indexOf('live') < 0);
+  eq('t_us 慢爬最终 stale', crawlStates[29], 'stale');
+
+  // P1 探针：timestamp 真推进 + t_us +1µs/3秒，永久不许 live
+  var tcrawl3 = createFreshnessTracker();
+  tcrawl3.observe(frame({ timestamp: TS0, t_us: 500000000 }), 0, WALL0);
+  var crawl3States = [];
+  for (var cj = 1; cj <= 10; cj++) {
+    crawl3States.push(tcrawl3.observe(
+      frame({ timestamp: TS0 + cj * 3, t_us: 500000000 + cj }),
+      cj * 3000, WALL0 + cj * 3000).state);
+  }
+  ok('ts 推进 + t_us +1µs/3秒永不 live', crawl3States.indexOf('live') < 0);
+  eq('ts 推进 + t_us 慢爬 stale', crawl3States[9], 'stale');
+
+  // 先 live 后转慢爬：冻结计时不被慢爬重置，超阈值 stale
+  var tdecay = createFreshnessTracker();
+  tdecay.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  eq('慢爬前 live', tdecay.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000).state, 'live');
+  var decayStates = [];
+  for (var ck = 1; ck <= 6; ck++) {
+    decayStates.push(tdecay.observe(
+      frame({ timestamp: TS0 + 1 + ck, t_us: 2000000 + ck }),
+      1000 + ck * 1000, WALL0 + 1000 + ck * 1000).state);
+  }
+  eq('live 后转 +1µs/秒慢爬超阈值 stale', decayStates[5], 'stale');
+
+  // 慢放合法：0.1× 与 0.02× 实时都应 live（下限 0.01×）
+  var tslomo = createFreshnessTracker();
+  tslomo.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  eq('0.1× 慢放 live', tslomo.observe(frame({ timestamp: TS0 + 1, t_us: 1100000 }), 1000, WALL0 + 1000).state, 'live');
+  eq('0.1× 慢放持续 live', tslomo.observe(frame({ timestamp: TS0 + 2, t_us: 1200000 }), 2000, WALL0 + 2000).state, 'live');
+  var tslomo2 = createFreshnessTracker();
+  tslomo2.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  eq('0.02× 慢放 live', tslomo2.observe(frame({ timestamp: TS0 + 1, t_us: 1020000 }), 1000, WALL0 + 1000).state, 'live');
+
+  // 0.005× 低于下限：不报绿，超阈值 stale
+  var ttooslow = createFreshnessTracker();
+  ttooslow.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  eq('0.005× 低于下限 unknown', ttooslow.observe(frame({ timestamp: TS0 + 1, t_us: 1005000 }), 1000, WALL0 + 1000).state, 'unknown');
+  eq('0.005× 超阈值 stale', ttooslow.observe(frame({ timestamp: TS0 + 4, t_us: 1020000 }), 4000, WALL0 + 4000).state, 'stale');
+
+  // 高负载成簇推进：t_us 每 2s 跳 0.5s 仿真量、簇间冻结帧，
+  // 段速率 0.25× 达标，冻结间隔 < 阈值，全程 live 不误伤
+  var tburst = createFreshnessTracker();
+  tburst.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  eq('成簇推进首簇 live', tburst.observe(frame({ timestamp: TS0 + 0.5, t_us: 1500000 }), 500, WALL0 + 500).state, 'live');
+  eq('簇间冻结 1.5s 仍 live', tburst.observe(frame({ timestamp: TS0 + 2, t_us: 1500000 }), 2000, WALL0 + 2000).state, 'live');
+  eq('第二簇推进 live', tburst.observe(frame({ timestamp: TS0 + 2.5, t_us: 2000000 }), 2500, WALL0 + 2500).state, 'live');
+  eq('簇间冻结再 1.5s 仍 live', tburst.observe(frame({ timestamp: TS0 + 4, t_us: 2000000 }), 4000, WALL0 + 4000).state, 'live');
+
+  // 步长抖动：增量忽大忽小（0 / 300ms / 50ms 仿真量），段摊平达标
+  var tjitter = createFreshnessTracker();
+  tjitter.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  tjitter.observe(frame({ timestamp: TS0 + 0.1, t_us: 1000000 }), 100, WALL0 + 100);
+  eq('抖动步长段达标 live', tjitter.observe(frame({ timestamp: TS0 + 0.3, t_us: 1300000 }), 300, WALL0 + 300).state, 'live');
+  eq('抖动小步后仍 live', tjitter.observe(frame({ timestamp: TS0 + 1, t_us: 1350000 }), 1000, WALL0 + 1000).state, 'live');
+
+  // 暂停后小步恢复：首步段速率被冻结期稀释不达标，下一段自愈
+  var tresume = createFreshnessTracker();
+  tresume.observe(frame({ timestamp: TS0, t_us: 1000000 }), 0, WALL0);
+  tresume.observe(frame({ timestamp: TS0 + 1, t_us: 2000000 }), 1000, WALL0 + 1000);
+  eq('暂停冻结 stale', tresume.observe(frame({ timestamp: TS0 + 6, t_us: 2000000 }), 6000, WALL0 + 6000).state, 'stale');
+  tresume.observe(frame({ timestamp: TS0 + 7, t_us: 2010000 }), 7000, WALL0 + 7000);
+  eq('小步恢复下一段自愈 live', tresume.observe(frame({ timestamp: TS0 + 8, t_us: 3010000 }), 8000, WALL0 + 8000).state, 'live');
+}
+
+/* ── R3-M2. presence toggling：消失保留墓碑，同值重现续算冻结 ── */
+{
+  // P2 探针：t_us 冻结在场 3s → 缺席 1 帧 → 同值重现，循环不许
+  // 周期报 live，最终 stale
+  var ttog2 = createFreshnessTracker();
+  ttog2.observe(frame({ timestamp: TS0, t_us: 5000000 }), 0, WALL0);
+  eq('toggling 前 live', ttog2.observe(frame({ timestamp: TS0 + 1, t_us: 6000000 }), 1000, WALL0 + 1000).state, 'live');
+  eq('t_us 冻结 3s 阈值内 live', ttog2.observe(frame({ timestamp: TS0 + 4, t_us: 6000000 }), 4000, WALL0 + 4000).state, 'live');
+  eq('冻结后缺席 1 帧不许 ts 单独 live', ttog2.observe(frame({ timestamp: TS0 + 4.1 }), 4100, WALL0 + 4100).state, 'unknown');
+  eq('同值重现续算冻结超阈值 stale', ttog2.observe(frame({ timestamp: TS0 + 5, t_us: 6000000 }), 5000, WALL0 + 5000).state, 'stale');
+  eq('再缺席仍 stale', ttog2.observe(frame({ timestamp: TS0 + 5.1 }), 5100, WALL0 + 5100).state, 'stale');
+  eq('再同值重现仍 stale', ttog2.observe(frame({ timestamp: TS0 + 6, t_us: 6000000 }), 6000, WALL0 + 6000).state, 'stale');
+
+  // 从未推进的 t_us 消失：不许 ts 单独 live，重现同值续算
+  var tnever = createFreshnessTracker();
+  tnever.observe(frame({ timestamp: TS0, t_us: 777000 }), 0, WALL0);
+  eq('t_us 未推进 unknown', tnever.observe(frame({ timestamp: TS0 + 1, t_us: 777000 }), 1000, WALL0 + 1000).state, 'unknown');
+  eq('未推进 t_us 消失不许 ts 单独 live', tnever.observe(frame({ timestamp: TS0 + 2 }), 2000, WALL0 + 2000).state, 'unknown');
+  eq('未推进 t_us 同值重现续算 stale', tnever.observe(frame({ timestamp: TS0 + 4, t_us: 777000 }), 4000, WALL0 + 4000).state, 'stale');
+
+  // 长缺席 toggling：缺席超宽限 ts 可 live，但同值重现仍续算 stale
+  var tlong = createFreshnessTracker();
+  tlong.observe(frame({ timestamp: TS0, t_us: 5000000 }), 0, WALL0);
+  tlong.observe(frame({ timestamp: TS0 + 1, t_us: 6000000 }), 1000, WALL0 + 1000);
+  tlong.observe(frame({ timestamp: TS0 + 4, t_us: 6000000 }), 4000, WALL0 + 4000);
+  eq('冻结后缺席宽限内 stale', tlong.observe(frame({ timestamp: TS0 + 5 }), 5000, WALL0 + 5000).state, 'stale');
+  eq('缺席超宽限 ts 独立 live', tlong.observe(frame({ timestamp: TS0 + 9 }), 9000, WALL0 + 9000).state, 'live');
+  eq('长缺席后同值重现仍 stale', tlong.observe(frame({ timestamp: TS0 + 10, t_us: 6000000 }), 10000, WALL0 + 10000).state, 'stale');
+
+  // 缺席期仿真真在跑：重现值按缺席时长推进，段速率达标自愈 live
+  var trun = createFreshnessTracker();
+  trun.observe(frame({ timestamp: TS0, t_us: 5000000 }), 0, WALL0);
+  trun.observe(frame({ timestamp: TS0 + 1, t_us: 6000000 }), 1000, WALL0 + 1000);
+  trun.observe(frame({ timestamp: TS0 + 2 }), 2000, WALL0 + 2000);
+  eq('缺席期推进后重现 live', trun.observe(frame({ timestamp: TS0 + 6, t_us: 11000000 }), 6000, WALL0 + 6000).state, 'live');
+
+  // 刚推进过的 t_us 短暂缺席（字段抖动）不打断 live
+  var tdrop = createFreshnessTracker();
+  tdrop.observe(frame({ timestamp: TS0, t_us: 5000000 }), 0, WALL0);
+  tdrop.observe(frame({ timestamp: TS0 + 1, t_us: 6000000 }), 1000, WALL0 + 1000);
+  eq('推进后短暂缺席仍 live', tdrop.observe(frame({ timestamp: TS0 + 1.5 }), 1500, WALL0 + 1500).state, 'live');
+  eq('缺席后推进重现 live', tdrop.observe(frame({ timestamp: TS0 + 2, t_us: 7000000 }), 2000, WALL0 + 2000).state, 'live');
+}
+
+/* ── R3-M3. 回退额度「持续单调」真 enforced：冻结清 monotonicSince ── */
+{
+  // P3 探针：回退 → 微增 → 冻结 4s → 再回退，额度不许恢复
+  var tm3 = createFreshnessTracker();
+  tm3.observe(frame({ timestamp: TS0, t_us: 9000000 }), 0, WALL0);
+  tm3.observe(frame({ timestamp: TS0 + 1, t_us: 10000000 }), 1000, WALL0 + 1000);
+  eq('首次回退 unknown', tm3.observe(frame({ timestamp: TS0 + 2, t_us: 1000 }), 2000, WALL0 + 2000).state, 'unknown');
+  tm3.observe(frame({ timestamp: TS0 + 3, t_us: 2000 }), 3000, WALL0 + 3000);
+  var m3Frozen = null;
+  for (var mi = 4; mi <= 7; mi++) {
+    m3Frozen = tm3.observe(frame({ timestamp: TS0 + mi, t_us: 2000 }), mi * 1000, WALL0 + mi * 1000);
+  }
+  eq('微增后冻结 4s stale', m3Frozen.state, 'stale');
+  var m3Again = tm3.observe(frame({ timestamp: TS0 + 8, t_us: 500 }), 8000, WALL0 + 8000);
+  ok('冻结后再次回退不许按重启放行（非 unknown 校验窗）', m3Again.state === 'stale');
+  eq('额度外回退后微增仍 stale', tm3.observe(frame({ timestamp: TS0 + 9, t_us: 1500 }), 9000, WALL0 + 9000).state, 'stale');
+
+  // 静默版：回退 → 真推进 → 静默无帧 6s → 再回退，额度同样不恢复
+  var tm3b = createFreshnessTracker();
+  tm3b.observe(frame({ timestamp: TS0, t_us: 9000000 }), 0, WALL0);
+  tm3b.observe(frame({ timestamp: TS0 + 1, t_us: 10000000 }), 1000, WALL0 + 1000);
+  tm3b.observe(frame({ timestamp: TS0 + 2, t_us: 1000 }), 2000, WALL0 + 2000);
+  eq('回退后真推进 live', tm3b.observe(frame({ timestamp: TS0 + 3, t_us: 1001000 }), 3000, WALL0 + 3000).state, 'live');
+  var m3bAgain = tm3b.observe(frame({ timestamp: TS0 + 9, t_us: 500 }), 9000, WALL0 + 9000);
+  ok('静默后再次回退不许按重启放行', m3bAgain.state !== 'unknown');
+
+  // 合法持续单调（重复帧间隔 < 1.5s 不打断）后二次重启仍放行
+  var tm3c = createFreshnessTracker();
+  tm3c.observe(frame({ timestamp: TS0, t_us: 9000000 }), 0, WALL0);
+  tm3c.observe(frame({ timestamp: TS0 + 1, t_us: 9500000 }), 1000, WALL0 + 1000);
+  tm3c.observe(frame({ timestamp: TS0 + 2, t_us: 1000 }), 2000, WALL0 + 2000);
+  tm3c.observe(frame({ timestamp: TS0 + 3, t_us: 500000 }), 3000, WALL0 + 3000);
+  tm3c.observe(frame({ timestamp: TS0 + 3.5, t_us: 500000 }), 3500, WALL0 + 3500);
+  tm3c.observe(frame({ timestamp: TS0 + 4, t_us: 1000000 }), 4000, WALL0 + 4000);
+  tm3c.observe(frame({ timestamp: TS0 + 5, t_us: 1500000 }), 5000, WALL0 + 5000);
+  tm3c.observe(frame({ timestamp: TS0 + 6, t_us: 2000000 }), 6000, WALL0 + 6000);
+  eq('持续单调后二次重启 unknown', tm3c.observe(frame({ timestamp: TS0 + 7, t_us: 1000 }), 7000, WALL0 + 7000).state, 'unknown');
+  eq('二次重启递增 live', tm3c.observe(frame({ timestamp: TS0 + 8, t_us: 500000 }), 8000, WALL0 + 8000).state, 'live');
 }
 
 done();

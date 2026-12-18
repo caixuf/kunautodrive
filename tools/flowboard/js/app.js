@@ -751,6 +751,7 @@ function _set3DStaleMessage(show, text, tone) {
  * 同一份 _freshnessResult，保证各处口径一致：陈旧时不许任何一处报绿。 */
 function _renderFreshness(result, opts) {
   opts = opts || {};
+  var prevState = _freshnessResult && _freshnessResult.state;
   _freshnessResult = result;
   document.body.setAttribute('data-freshness', result.state);
   var wm = document.getElementById('demo-watermark');
@@ -786,6 +787,8 @@ function _renderFreshness(result, opts) {
   } else if (result.state === 'demo') {
     setConnStatus('demo', '● 演示模式');
     detailText = '演示数据，非实时链路';
+    badgeText = '演示数据';
+    degraded = true; // 拓扑去饱和紫调（style.css body[data-freshness=demo]）
     _set3DStaleMessage(false);
   } else { // unknown：证据不足不报绿
     setConnStatus('unknown', '● 校验数据中');
@@ -814,7 +817,7 @@ function _renderFreshness(result, opts) {
     _dhChip('dh-diag', '数据陈旧' + (ageText ? ' ' + ageText : ''),
       (typeof result.dataAgeSec === 'number' && result.dataAgeSec > 30) ? 'crit' : 'warn');
   } else if (result.state === 'unknown') {
-    _dhChip('dh-diag', '数据校验中', 'warn');
+    _dhChip('dh-diag', '数据校验中', 'unknown');
   } else if (result.state === 'disconnected') {
     _dhChip('dh-diag', '连接断开', 'crit');
   } else if (result.state === 'demo') {
@@ -824,6 +827,13 @@ function _renderFreshness(result, opts) {
   if (renderKey !== _lastFreshnessRenderKey) {
     _lastFreshnessRenderKey = renderKey;
     _renderNodeStatus();
+  }
+  // 状态切换时同步重渲染 HUD/HMI 文案面（「全部正常/前方畅通」类
+  // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
+  // updateAll 不跑，只靠 tick 改 pill 会留下文案残影。
+  if (prevState !== result.state) {
+    updateDriveHud(true);
+    updateHmi(true);
   }
   return result;
 }
@@ -845,17 +855,20 @@ function applyLiveStatus(d) {
 
 /* 数据入口统一收编：空拓扑帧（无节点）不许清空最后已知拓扑。
  * 后端偶发下发空帧时保留上一帧节点降级呈现（新鲜度判读会把状态
- * 打到 unknown/stale，节点 alive 同步降级）；只有「信号在推进且
- * 当前判读 live」的空帧才按真空拓扑接受（系统确实无节点）。
+ * 打到 unknown/stale，节点 alive 同步降级）；只有「本帧信号在推进
+ * 且本帧判读 live」的空帧才按真空拓扑接受（系统确实无节点）。
+ * 调用方必须先 applyLiveStatus(d) 拿到本帧判读再传入——用上一帧
+ * 判读决定本帧去留会让真空拓扑/空帧洗白都错位一帧（R3-M4）。
  * demo 数据不走这里（doSimulate 直接赋值）。 */
-function _adoptTopoData(d) {
+function _adoptTopoData(d, freshnessResult) {
   if (!d || typeof d !== 'object') return d;
   var prevNodes = (topoData && topoData.nodes) || [];
   var empty = !Array.isArray(d.nodes) || d.nodes.length === 0;
   if (!empty || !prevNodes.length || d.source === 'demo') return d;
   var sample = extractFreshnessSample(d);
   var hasSignal = sample && (sample.timestampRaw !== null || sample.sceneTus !== null);
-  if (hasSignal && _freshnessResult && _freshnessResult.state === 'live') return d;
+  if (hasSignal && freshnessResult && freshnessResult.state === 'live' &&
+      freshnessResult.advanced) return d;
   var held = {};
   for (var k in d) held[k] = d[k];
   held.nodes = prevNodes;
@@ -1595,7 +1608,12 @@ function startSSE() {
   if (sseRenewTimer) { clearTimeout(sseRenewTimer); sseRenewTimer = null; }
   if (_dataStaleTimer) { clearInterval(_dataStaleTimer); _dataStaleTimer = null; }
 
-  setConnStatus('warn', '● 连接中...');
+  // 已有新鲜度判读（live/stale/demo）时不许连接中 pill 覆盖它：
+  // pill 必须与 badge/横幅同口径，链路重连不洗掉陈旧结论。
+  if (!_freshnessResult || _freshnessResult.state === 'unknown' ||
+      _freshnessResult.state === 'disconnected') {
+    setConnStatus('warn', '● 连接中...');
+  }
   _freshness.markConnecting(performance.now());
   eventSource = new EventSource(serverUrl+'/api/stream');
 
@@ -1649,13 +1667,15 @@ function startSSE() {
         _latestSseRaw = null;
         if (!raw) return;
         var t0 = performance.now();
-        try { topoData = _adoptTopoData(JSON.parse(raw)); }
+        var parsed;
+        try { parsed = JSON.parse(raw); }
         catch(err) {
           console.warn('[SSE] JSON parse failed:', err.message, 'data length:', raw ? raw.length : 0, 'first 200 chars:', (raw || '').slice(0, 200));
           return;
         }
+        // 先判读本帧再收编拓扑：空帧去留用本帧结果，不用上一帧。
+        topoData = _adoptTopoData(parsed, applyLiveStatus(parsed));
         updateAll();
-        applyLiveStatus(topoData);
         var rafMs = performance.now() - t0;
         _updateDiagChip(_latestSseGapMs, sseGapMs, rafMs, _sseBurstDrops);
       });
@@ -1686,20 +1706,19 @@ function startSSE() {
 
 function tryReconnect() {
   if (paused) { reconnectTimer = setTimeout(tryReconnect, _reconnectDelay); return; }
-  setConnStatus('warn','● 重连中...');
+  setConnStatus('disconnected','● 重连中...');
   fetch(serverUrl+'/api/topology')
     .then(function(r) { return r.json(); })
     .then(function(d) {
-      topoData = _adoptTopoData(d);
+      topoData = _adoptTopoData(d, applyLiveStatus(d));
       updateAll();
-      applyLiveStatus(d);
       connectRetries = 0;
       _reconnectDelay = 2000;
       startSSE();
     })
     .catch(function() {
       _reconnectDelay = Math.min(_reconnectDelay * 2, _maxReconnectDelay);
-      setConnStatus('warn','● 重连 ('+Math.round(_reconnectDelay/1000)+'秒后)');
+      setConnStatus('disconnected','● 重连 ('+Math.round(_reconnectDelay/1000)+'秒后)');
       reconnectTimer = setTimeout(tryReconnect, _reconnectDelay);
     });
 }
@@ -1751,9 +1770,9 @@ async function doConnect() {
   try {
     // 并行：/api/topology + startSSE 同时发，不串行等
     var r = await fetch(serverUrl+'/api/topology');
-    topoData = _adoptTopoData(await r.json());
+    var topoJson = await r.json();
+    topoData = _adoptTopoData(topoJson, applyLiveStatus(topoJson));
     updateAll();
-    applyLiveStatus(topoData);
     connectRetries = 0;
     _reconnectDelay = 2000;
     _originFallbackTried = false;
@@ -1921,7 +1940,7 @@ function updateHmi(force) {
   if (!force && now - _lastHmiMs < _HMI_MS) return;
   _lastHmiMs = now;
   try {
-    updateHmiPanel(body, buildHmiState(topoData));
+    updateHmiPanel(body, buildHmiState(topoData, _freshnessResult && _freshnessResult.state));
   } catch (e) {
     reportDiag('hmi', e);
   }
@@ -1939,6 +1958,20 @@ function setDriveHud(on, opts) {
 }
 
 function toggleDriveHud() { setDriveHud(!driveHudOn, null); }
+
+/* 绿色语义（tone-ok）芯片文案随新鲜度降级：陈旧/断连/校验中时
+ * 「前方畅通/L3 激活」只是最后已知值，文案加限定、颜色由
+ * style.css body[data-freshness] 同步转色；demo 加演示限定。
+ * 非 ok 文案（告警类）不加限定——告警在陈旧时同样要醒目。 */
+function _dhFreshLabel(label, tone) {
+  if (tone !== 'ok' || !label) return label;
+  var st = _freshnessResult && _freshnessResult.state;
+  if (st === 'stale' || st === 'disconnected' || st === 'unknown') {
+    return '最后已知·' + label;
+  }
+  if (st === 'demo') return '演示·' + label;
+  return label;
+}
 
 function _dhChip(id, text, tone) {
   var el = document.getElementById(id);
@@ -1971,7 +2004,7 @@ function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
     return;
   }
   if (fr && fr.state === 'unknown') {
-    _dhChip('dh-diag', '数据校验中', 'warn');
+    _dhChip('dh-diag', '数据校验中', 'unknown');
     return;
   }
   if (fr && fr.state === 'disconnected') {
@@ -2064,6 +2097,10 @@ function updateDriveHud(force) {
 
   var st = computeDrivingStatus(topoData && topoData.metrics);
   if (!st.hasData) {
+    // 无数据时绿色语义芯片不许停留在初始 HTML 的「前方畅通/μ=1.00」：
+    // 明确降为 idle 占位（demo/断连无数据面同样适用）。
+    _dhChip('dh-risk', '—', 'idle');
+    _dhChip('dh-mu', 'μ=—', 'idle');
     _applyHudTone(hud, 'tone-idle');
     _syncHudHeightVar();
     return;
@@ -2085,8 +2122,8 @@ function updateDriveHud(force) {
       (st.commandSpeed !== null ? ' · 指令 ' + (st.commandSpeed * 3.6).toFixed(0) : ''));
 
   /* 决策 / 控制 / 驾驶模式 chip */
-  _dhChip('dh-beh', st.behavior.label, st.behavior.tone);
-  _dhChip('dh-ctl', st.control.label, st.control.tone);
+  _dhChip('dh-beh', _dhFreshLabel(st.behavior.label, st.behavior.tone), st.behavior.tone);
+  _dhChip('dh-ctl', _dhFreshLabel(st.control.label, st.control.tone), st.control.tone);
   var tlEl = document.getElementById('dh-tl');
   if (tlEl) {
     if (st.trafficLight && st.trafficLight.visible) {
@@ -2104,7 +2141,7 @@ function updateDriveHud(force) {
   if (torEl) {
     if (st.tor && st.tor.state && st.tor.state !== 'OFF') {
       torEl.style.display = '';
-      _dhChip('dh-tor', st.tor.label, st.tor.tone);
+      _dhChip('dh-tor', _dhFreshLabel(st.tor.label, st.tor.tone), st.tor.tone);
       if (st.tor.state === 'TOR_REQUESTED') torEl.classList.add('dh-tor-alert');
       else if (st.tor.state === 'MRM') torEl.classList.add('dh-tor-mrm');
     } else {
@@ -2138,7 +2175,7 @@ function updateDriveHud(force) {
   _dhWidth('dh-brk', st.brake);
   _ldSet('dh-steer', (st.steerDeg >= 0 ? '+' : '') + st.steerDeg.toFixed(1) + '°');
   _ldSet('dh-att', st.attitudeText || 'P +0.0° · R +0.0°');
-  _dhChip('dh-mu', st.muText || 'μ=1.00', st.isSlippery ? 'warn' : 'ok');
+  _dhChip('dh-mu', _dhFreshLabel(st.muText || 'μ=1.00', st.isSlippery ? 'warn' : 'ok'), st.isSlippery ? 'warn' : 'ok');
   var muEl = document.getElementById('dh-mu');
   if (muEl && st.isSlippery) muEl.classList.add('dh-mu-alert');
 
@@ -2185,7 +2222,7 @@ function updateDriveHud(force) {
   }
 
   /* 前车 / TTC */
-  _dhChip('dh-risk', st.risk.label, st.risk.tone);
+  _dhChip('dh-risk', _dhFreshLabel(st.risk.label, st.risk.tone), st.risk.tone);
   _ldSet('dh-src', '源: ' + st.perceptionSource);
   var lead = st.lead;
   _ldSet('dh-gap', lead ? lead.gap.toFixed(1) + ' m' : '—');
@@ -2194,7 +2231,7 @@ function updateDriveHud(force) {
   _dhWidth('dh-ttc-fill', (lead && Number.isFinite(lead.ttc)) ? lead.ttc / _DH_TTC_FULL_S : 1);
 
   /* ODD 环境提示 */
-  _dhChip('dh-odd', st.odd.label, st.odd.tone);
+  _dhChip('dh-odd', _dhFreshLabel(st.odd.label, st.odd.tone), st.odd.tone);
   var oddEl = document.getElementById('dh-odd-items');
   if (oddEl) {
     var sig = st.odd.items.map(function(it) { return it.tone + ':' + it.label; }).join('|');

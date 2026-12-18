@@ -280,4 +280,34 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('无数据 → 无告警项', emptyS.alerts.items.length, 0);
 }
 
+
+/* ── 17. 新鲜度降级（F0-C3 R3）：非 live 时「全部正常」类文案加
+ * 最后已知/演示限定并转状态色调，不许底色转色文案仍报喜 ── */
+{
+  const topo = {
+    metrics: {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 5 } },
+      control_debug: { mode: 'TRACK', speed: 5, hazard: false },
+    },
+  };
+  const liveS = buildHmiState(topo, 'live');
+  eq('live 全部正常 ok', liveS.alerts.level, 'ok');
+  ok('live 文案无限定', liveS.alerts.items.some((it) => it.label === '全部正常' && it.tone === 'ok'));
+  const staleS = buildHmiState(topo, 'stale');
+  eq('stale 级别 warn', staleS.alerts.level, 'warn');
+  ok('stale 文案最后已知限定', staleS.alerts.items.some((it) => it.label === '最后已知·全部正常' && it.tone === 'warn'));
+  ok('stale 无裸全部正常', !staleS.alerts.items.some((it) => it.label === '全部正常'));
+  const unkS = buildHmiState(topo, 'unknown');
+  eq('unknown 级别 unknown（灰，不借琥珀）', unkS.alerts.level, 'unknown');
+  ok('unknown 文案限定+灰调', unkS.alerts.items.some((it) => it.label === '最后已知·全部正常' && it.tone === 'unknown'));
+  const discS = buildHmiState(topo, 'disconnected');
+  eq('disconnected 级别 bad', discS.alerts.level, 'bad');
+  ok('disconnected 文案限定', discS.alerts.items.some((it) => it.label === '最后已知·全部正常' && it.tone === 'bad'));
+  const demoS = buildHmiState(topo, 'demo');
+  eq('demo 级别 demo（紫）', demoS.alerts.level, 'demo');
+  ok('demo 文案演示限定', demoS.alerts.items.some((it) => it.label === '演示·全部正常' && it.tone === 'demo'));
+  const defS = buildHmiState(topo);
+  eq('缺省新鲜度按 live', defS.alerts.level, 'ok');
+}
+
 done();

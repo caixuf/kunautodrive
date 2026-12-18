@@ -55,9 +55,13 @@ function _decodeB64(s) {
 
 /**
  * @param {object} topo  monitor 透传的拓扑对象（含 metrics）
+ * @param {string} [freshness]  前端新鲜度判读（live/stale/disconnected/
+ *   unknown/demo，见 js/freshness.js）。非 live 时绿色语义文案
+ *   （全部正常/L3 激活）降级为「最后已知·…」并转对应色调——底色
+ *   转色但文案仍报「全部正常」是假成功。缺省按 live 处理（旧调用方）。
  * @returns {object} 规范化 HMI 状态
  */
-export function buildHmiState(topo) {
+export function buildHmiState(topo, freshness) {
   const metrics = (topo && topo.metrics) || {};
   const st = computeDrivingStatus(metrics);
   const scene = metrics.scene || {};
@@ -195,10 +199,31 @@ export function buildHmiState(topo) {
   if (Array.isArray(st.l3Events)) {
     st.l3Events.slice(0, 3).forEach((ev) => pushAlert(ev.label || ev.type || '事件', ev.tone || 'warn'));
   }
+  if (!alertItems.length && st.hasData) alertItems.push({ label: '全部正常', tone: 'ok' });
+
+  /* 新鲜度降级（单处）：非 live 时 ok 语义项只是最后已知/演示值，
+   * 文案加限定、色调转状态色（stale 琥珀 warn / unknown 灰 /
+   * disconnected 红 bad / demo 紫）；告警项（warn/bad）不降级。 */
+  const fresh = freshness || 'live';
+  if (fresh !== 'live') {
+    const toneByFresh = { stale: 'warn', unknown: 'unknown', disconnected: 'bad', demo: 'demo' };
+    const prefix = fresh === 'demo' ? '演示·' : '最后已知·';
+    for (const it of alertItems) {
+      if (it.tone === 'ok') {
+        it.label = prefix + it.label;
+        it.tone = toneByFresh[fresh] || 'unknown';
+      }
+    }
+  }
+
+  const freshLabel = (label, tone) => (fresh !== 'live' && tone === 'ok' && label)
+    ? (fresh === 'demo' ? '演示·' : '最后已知·') + label : label;
+
   let alertLevel = 'ok';
   if (alertItems.some((it) => it.tone === 'bad')) alertLevel = 'bad';
   else if (alertItems.some((it) => it.tone === 'warn')) alertLevel = 'warn';
-  if (!alertItems.length && st.hasData) alertItems.push({ label: '全部正常', tone: 'ok' });
+  else if (alertItems.some((it) => it.tone === 'unknown')) alertLevel = 'unknown';
+  else if (alertItems.some((it) => it.tone === 'demo')) alertLevel = 'demo';
 
   /* 转向/双闪指示：由机动 + MRM 派生（前端无原始灯控字段，只表达意图）。 */
   const blinker = (maneuver === 'left' || maneuver === 'right') ? maneuver
@@ -211,8 +236,8 @@ export function buildHmiState(topo) {
       speed: Number.isFinite(st.speed) ? st.speed : null,
       cruiseKmh,
       commandSpeed: Number.isFinite(st.commandSpeed) ? st.commandSpeed : null,
-      behavior: st.behavior || { label: '未决策', tone: 'idle', key: '' },
-      control: st.control || { label: '—', tone: 'idle' },
+      behavior: st.behavior ? { ...st.behavior, label: freshLabel(st.behavior.label, st.behavior.tone) } : { label: '未决策', tone: 'idle', key: '' },
+      control: st.control ? { ...st.control, label: freshLabel(st.control.label, st.control.tone) } : { label: '—', tone: 'idle' },
       driverMode: st.driverMode || '—',
       scenarioStageText: st.scenarioStageText || '--',
       maneuver,
@@ -224,7 +249,7 @@ export function buildHmiState(topo) {
       muText: st.muText || 'μ=1.00',
       isSlippery: !!st.isSlippery,
       trafficLight: tl ? { label: tl.label, tone: tl.tone } : null,
-      risk: st.risk || { label: '—', tone: 'idle' },
+      risk: st.risk ? { ...st.risk, label: freshLabel(st.risk.label, st.risk.tone) } : { label: '—', tone: 'idle' },
       leadGapText,
       leadTtcText,
       blinker,
@@ -260,11 +285,11 @@ export function buildHmiState(topo) {
     diag: {
       locLabel: p2p.locLabel || '—',
       locTone: p2p.locTone || 'idle',
-      torLabel: tor.label || 'L3 关闭',
+      torLabel: freshLabel(tor.label || 'L3 关闭', tor.tone),
       torTone: tor.tone || 'idle',
       torState: tor.state || '',
       l3Count,
-      oddLabel: odd.label || '—',
+      oddLabel: freshLabel(odd.label || '—', odd.tone),
       oddTone: odd.tone || 'idle',
       oddItems: Array.isArray(odd.items) ? odd.items.slice() : [],
     },
