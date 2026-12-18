@@ -974,6 +974,15 @@ def main() -> int:
                     return None
                 return shell_norm(m.group(2)), j + 1
             out, i, n = [], 0, len(s)
+            def _empty_tok(a, b):
+                # 独立空引号是真实空参数（R29 双席）：
+                # mapfile -d '' NAME / read -p '' NAME /
+                # getopts '' NAME 归一剥掉空引号后 token
+                # 数变了，目标名判定把 NAME 当选项实参
+                # 跳过整段逃逸。独立空词保留 "" 占位；
+                # cm''ake 这类词内拼接仍零宽消失。
+                return (a == 0 or s[a - 1] in " \t;&|()<>") and \
+                    (b >= n or s[b] in " \t;&|()<>")
             _ansi_simple = {"a": "\a", "b": "\b", "e": "\x1b",
                             "E": "\x1b", "f": "\f", "n": "\n",
                             "r": "\r", "t": "\t", "v": "\v",
@@ -982,6 +991,11 @@ def main() -> int:
             while i < n:
                 c = s[i]
                 if c == "$" and s[i + 1:i + 2] == "'":
+                    if s[i + 2:i + 3] == "'" and \
+                            _empty_tok(i, i + 3):
+                        out.append('""')
+                        i += 3
+                        continue
                     i += 2
                     while i < n and s[i] != "'":
                         if s[i] != "\\" or i + 1 >= n:
@@ -1030,11 +1044,20 @@ def main() -> int:
                     if j < 0:
                         out.append(s[i + 1:])
                         break
-                    out.append(s[i + 1:j])
+                    if j == i + 1 and _empty_tok(i, j + 1):
+                        out.append('""')
+                    else:
+                        out.append(s[i + 1:j])
                     i = j + 1
                     continue
                 if c == '"' or (c == "$" and s[i + 1:i + 2] == '"'):
-                    i += 2 if c == "$" else 1
+                    _dq = 2 if c == "$" else 1
+                    if s[i + _dq:i + _dq + 1] == '"' and \
+                            _empty_tok(i, i + _dq + 1):
+                        out.append('""')
+                        i += _dq + 1
+                        continue
+                    i += _dq
                     while i < n and s[i] != '"':
                         if s[i] == "$" and s[i + 1:i + 2] == "{":
                             _pw = _param_word_at(i)
@@ -1157,10 +1180,19 @@ def main() -> int:
                 r"\$[^\s]+)\s+",
                 _p + r"nice\b\s*(?:(?:-n\s*\S+|"
                 r"--adjustment(?:=|\s+)\S+|-[0-9]+|--)\s+)?",
-                _p + r"sudo\b\s+(?:(?:-[ughpCTURD]\s*\S+|"
+                # sudo 无参长选项（--login/--shell/
+                # --non-interactive/--preserve-env[=list]）
+                # 不在表内时命令位置停在选项上整段逃逸
+                # （R29 可靠性）；长选项通用消费、带参
+                # 长选项消费实参、短簇按尾字是否带参区分。
+                _p + r"sudo\b\s+(?:(?:"
                 r"--(?:user|group|host|prompt|close-from|"
-                r"command-timeout|other-user|chroot|chdir)"
-                r"(?:=|\s+)\S+|-[A-Za-z]+|--)\s+)*",
+                r"command-timeout|other-user|chroot|chdir|"
+                r"role|type|login-class)(?:=|\s+)\S+|"
+                r"--[A-Za-z][A-Za-z-]*(?:=\S+)?|"
+                r"-[A-Za-z]*[ughpCTURDrtc]\S+|"
+                r"-[A-Za-z]*[ughpCTURDrtc]\s+\S+|"
+                r"-[A-Za-z]+|--)\s+)*",
                 _p + r"doas\b\s+(?:(?:-[uC]\s*\S+|"
                 r"-[A-Za-z]+|--)\s+)*",
                 _p + r"stdbuf\b\s+(?:(?:-[ioe]\s*\S+|"
@@ -1177,8 +1209,13 @@ def main() -> int:
                 _p + r"chrt\b\s*(?:(?:-[A-Za-z]+|"
                 r"--[A-Za-z-]+(?:=\S+)?|--)\s+)*"
                 r"(?:(?:[0-9]+|\$[^\s]+)\s+)?",
+                # flock 文件在 -c 之前（flock /tmp/lock
+                # -c cmd）此前只认 flock -c 整段逃逸
+                # （R29 架构）。
                 _p + r"flock\b\s+(?:(?:-w\s*\S+|"
-                r"--wait(?:=|\s+)\S+|-[A-Za-z]+|--)\s+)*-c\s+",
+                r"--wait(?:=|\s+)\S+|-[A-Za-z]+|"
+                r"--[A-Za-z-]+(?:=\S+)?|--)\s+)*"
+                r"(?:[^\s;|&]+\s+)?-c\s+",
                 _p + r"flock\b\s+(?:(?:-w\s*\S+|"
                 r"--wait(?:=|\s+)\S+|-[A-Za-z]+|--)\s+)*"
                 r"[^\s;|&]+\s+",
@@ -1191,11 +1228,15 @@ def main() -> int:
                 r"-[A-Za-z]+|--[A-Za-z-]+(?:=\S+)?|--)\s+)*",
                 _p + r"prlimit\b\s*(?:(?:--[A-Za-z-]+=\S+|"
                 r"--verbose|--)\s+)*",
+                # setarch 选项可在 arch 之后
+                # （setarch x86_64 -R cmd，R29 可靠性）。
                 _p + r"setarch\b\s+(?:(?:-[A-Za-z]+|"
                 r"--[A-Za-z0-9-]+(?:=\S+)?|--)\s+)*"
                 r"(?:(?:x86_64|i[3-6]86|aarch64|arm\w*|"
                 r"ppc64\w*|s390x|riscv64|mips\w*|sparc\w*|"
-                r"alpha|hppa\w*|ia64|loongarch64)\s+)?",
+                r"alpha|hppa\w*|ia64|loongarch64)\s+)?"
+                r"(?:(?:-[A-Za-z]+|"
+                r"--[A-Za-z0-9-]+(?:=\S+)?|--)\s+)*",
                 _p + r"linux(?:32|64)\b\s*(?:(?:-[A-Za-z]+|"
                 r"--[A-Za-z-]+|--)\s+)*",
                 _p + r"pkexec\b\s*(?:(?:--user(?:=|\s+)\S+|"
@@ -1228,21 +1269,66 @@ def main() -> int:
                 r"--(?:replace|delimiter|eof|max-args|max-lines|"
                 r"max-procs|max-chars|arg-file)(?:=|\s+)\S+|"
                 r"-[A-Za-z0-9]+|--[A-Za-z-]+(?:=\S+)?|--)\s+)*",
-                _p + r"exec\b\s*(?:(?:-a\s*\S+|-[cl]+|--)\s+)*",
+                # exec 后跟重定向是持久重定向不是
+                # wrapper（exec >>$f，R29 架构），
+                # 只在后跟命令词时剥。
+                _p + r"exec\b\s*(?:(?:-a\s*\S+|-[cl]+|--)\s+)*"
+                r"(?=[A-Za-z_$/\"'])",
                 _p + r"command\b\s*(?:(?:-p|--)\s+)*",
                 _p + r"time\b\s*(?:(?:-[of]\s*\S+|"
                 r"--(?:output|format)(?:=|\s+)\S+|-[A-Za-z]+|"
                 r"--[A-Za-z-]+(?:=\S+)?|--)\s+)*",
                 _p + r"coproc\b\s*"
-                r"(?:[A-Za-z_][A-Za-z0-9_]*\s+(?=\{))?",
-                _p + r"parallel\b\s*(?:(?:-[A-Za-z]\s*\S+|"
-                r"--[A-Za-z-]+(?:=\S+|\s+\S+)?|--)\s+)*",
+                r"(?:[A-Za-z_][A-Za-z0-9_]*\s+(?=[{(]))?",
+                # parallel 无参长选项贪吃下一 token
+                # （--will-cite $y 被当实参吞掉，R29
+                # 可靠性）：带参长/短选项消费实参，
+                # 无参选项只消费自身。
+                _p + r"parallel\b\s*(?:(?:"
+                r"--(?:jobs|max-args|max-procs|max-lines|"
+                r"max-chars|delimiter|colsep|tagstring|"
+                r"halt|timeout|delay|retries|sshlogin|"
+                r"sshloginfile|workdir|env|joblog|results|"
+                r"header|arg-file|arg-sep|arg-file-sep|"
+                r"block|recstart|recend|regexp|"
+                r"compress-program|transferfile|return|"
+                r"basefile|load|memfree|nice|trim|rpl|"
+                r"parens|slf|sshdelay|trc|tmuxpane|"
+                r"total-jobs|replace|eof|halt-on-error|"
+                r"max-fail|ssh|cat|bf|files|results)"
+                r"(?:=\S+|\s+\S+)|"
+                r"--[A-Za-z-]+(?:=\S+)?|"
+                r"-[A-Za-z]*[jndSaIELPls]\S+|"
+                r"-[A-Za-z]*[jndSaIELPls]\s+\S+|"
+                r"-[A-Za-z]+|--)\s+)*",
                 _p + r"chroot\b\s+(?:(?:--[A-Za-z-]+"
                 r"(?:=\S+|\s+\S+)?|-[A-Za-z]+|--)\s+)*"
                 r"[^\s;|&]+\s+",
-                _p + r"(?:valgrind|strace|ltrace)\b\s*"
-                r"(?:(?:-[A-Za-z]\s*\S+|--[A-Za-z-]+"
-                r"(?:=\S+)?|--)\s+)*",
+                # strace/ltrace 单字母无参选项吞命令词
+                # （strace -f $y 的 $y 被当 -f 实参，
+                # R29 可靠性）：短簇按尾字是否带参区分，
+                # valgrind 长选项以 = 带参为主。
+                _p + r"strace\b\s*(?:(?:"
+                r"--(?:output|trace|string-limit|user|"
+                r"attach|columns|kill|debug|trace-path|"
+                r"trace-fds|status|inject|fault|abbrev|"
+                r"syscall-limit)(?:=\S+|\s+\S+)|"
+                r"--[A-Za-z-]+(?:=\S+)?|"
+                r"-[A-Za-z]*[eopsuabEIPSUX]\S+|"
+                r"-[A-Za-z]*[eopsuabEIPSUX]\s+\S+|"
+                r"-[A-Za-z]+|--)\s+)*",
+                _p + r"ltrace\b\s*(?:(?:"
+                r"--(?:output|library|symbol|indent|"
+                r"align|output-separator|debug|filter|"
+                r"user|attach|string-limit)"
+                r"(?:=\S+|\s+\S+)|"
+                r"--[A-Za-z-]+(?:=\S+)?|"
+                r"-[A-Za-z]*[eopsuaAxlD]\S+|"
+                r"-[A-Za-z]*[eopsuaAxlD]\s+\S+|"
+                r"-[A-Za-z]+|--)\s+)*",
+                _p + r"valgrind\b\s*(?:(?:"
+                r"--[A-Za-z-]+(?:=\S+)?|-[A-Za-z]+|"
+                r"--)\s+)*",
                 _p + r"setpriv\b\s*(?:(?:--[A-Za-z-]+"
                 r"(?:=\S+|\s+\S+)?|-[A-Za-z]+|--)\s+)*",
                 _p + r"sg\b\s+(?:[^\s;|&]+\s+)?"
@@ -1255,6 +1341,37 @@ def main() -> int:
                 r"firejail|catchsegv)\b\s*"
                 r"(?:(?:-[A-Za-z]+|--[A-Za-z-]+(?:=\S+)?|"
                 r"--)\s+)*",
+                # docker/podman run|exec 镜像/容器后才是
+                # 命令（docker run -e FOO=bar alpine $y，
+                # R29 可靠性）；ssh 主机后才是命令。
+                _p + r"(?:docker|podman|nerdctl)\b\s+"
+                r"(?:run|exec|create)\b\s+"
+                r"(?:(?:--(?:env|volume|publish|name|"
+                r"workdir|user|network|platform|"
+                r"entrypoint|mount|label|add-host|dns|"
+                r"memory|cpus|hostname|expose|link|"
+                r"restart|runtime|security-opt|cap-add|"
+                r"cap-drop|device|group-add|health-cmd|"
+                r"ip|mac-address|pull|stop-timeout|"
+                r"sysctl|tmpfs|ulimit|volumes-from|"
+                r"env-file|iidfile|cidfile|detach-keys|"
+                r"log-driver|log-opt|storage-opt|"
+                r"annotation|arch|os|variant|secret|"
+                r"config|network-alias|domainname|"
+                r"dns-option|dns-search|extra-host|gpus|"
+                r"namespace|image|container|context|"
+                r"host|config-dir|log-level)"
+                r"(?:=\S+|\s+\S+)|"
+                r"--[A-Za-z-]+(?:=\S+)?|"
+                r"-[A-Za-z]*[evpwulmha]\S+|"
+                r"-[A-Za-z]*[evpwulmha]\s+\S+|"
+                r"-[A-Za-z]+|--)\s+)*"
+                r"[^\s;|&]+\s+",
+                _p + r"ssh\b\s+(?:(?:"
+                r"-[A-Za-z]*[piloFJbcmSWDLeIQB]\S+|"
+                r"-[A-Za-z]*[piloFJbcmSWDLeIQB]\s+\S+|"
+                r"-[A-Za-z0-9]+|--)\s+)*"
+                r"[^\s;|&]+\s+",
                 _p + r"(?:builtin|eval|nohup)\b\s*",
                 r"(?:then|do|else|elif|if|while|until)\b\s*",
             ]
@@ -1314,15 +1431,53 @@ def main() -> int:
                     return rest
                 rest = rest[m.end():].lstrip()
 
+        def _sed_writes(args: str) -> bool:
+            """sed 写面（R28/R29 双席）：-i 原地改、
+            w/W 写命令、s///w 旗标、e 执行命令、
+            -f 脚本文件（内容不可核实）都写/执行；
+            只认 -i 时 sed -n 'w /tmp/f' 整段逃逸。"""
+            if re.search(r"(?:^|\s)-[A-Za-z]*i(?:\.|\s|$)|"
+                         r"--in-place|(?:^|\s)-[A-Za-z]*f\b|"
+                         r"--file(?:=|\s)", args):
+                return True
+            if re.search(r"(?:^|[/\s;{'\";])[wW]\s+\S", args):
+                return True
+            if re.search(r"(?:^|[/\s;{'\";])e\s+\S", args):
+                return True
+            # s<delim>...<delim>...<delim>flags 含 w
+            for _m in re.finditer(
+                    r"s([^A-Za-z0-9\s\\])"
+                    r"(?:\\.|(?!\1).)*\1"
+                    r"(?:\\.|(?!\1).)*\1"
+                    r"([A-Za-z0-9]*)", args):
+                if "w" in _m.group(2):
+                    return True
+            return False
+
+        def _awk_writes(rest: str, args: str) -> bool:
+            return bool(
+                ">>" in rest
+                or re.search(r"\b(?:print|printf)\b[^}]*>",
+                             rest)
+                or "system(" in rest
+                or re.search(r"-i\s+inplace|--in-place|"
+                             r"(?:^|\s)-[A-Za-z]*f\b|"
+                             r"--file(?:=|\s)", args))
+
         def _is_write_pipe_segment(seg: str) -> bool:
-            """管道下一段是否写文件/执行 stdin（R28 双席）：
+            """管道下一段是否写文件/执行 stdin（R28/R29）：
             写面只认 tee 时 echo … | cat >> $GITHUB_ENV /
             | dd of=$f / | sponge $f / printf … | sh
-            整段逃逸（bash 实测真写入/真执行）。管道段
-            先剥 wrapper（含 env/timeout 带参形态）再按
-            命令语义判定：tee/sponge 落盘、dd of= 落盘、
-            cat 带重定向落盘、sh/python 等无 -c 时执行
-            stdin、sed -i / awk 重定向写文件。"""
+            整段逃逸；只认无 -c 解释器时 python3 -c /
+            perl -e / node -e 读 stdin 落盘整段逃逸；
+            install/cp/mv 以 /dev/stdin 为源落盘、sed
+            w 写命令同族（R29 双席，bash 实测真写入）。
+            管道段先剥 wrapper（含 env/timeout 带参）
+            再按命令语义判定。解释器带代码参数按写面
+            fail-closed：上游带 strict 赋值/超上界赋值
+            形态时代码可读 stdin 写任意文件，纯打印
+            上游不触发本判定（调用方口径）。tee/dd
+            目标恰 /dev/null 不算写面。"""
             rest = _strip_command_prefix(
                 seg.strip().lstrip("&").strip(),
                 strip_env=True)
@@ -1333,37 +1488,65 @@ def main() -> int:
             if not _cm:
                 return False
             cmd, args = _cm.group(1), _cm.group(2)
+            _toks = [t for t in re.split(r"[\s;&|()<>]+", args)
+                     if t]
             if cmd in ("tee", "sponge"):
-                return True
+                _tgts = [t for t in _toks
+                         if not t.startswith("-")]
+                return bool(_tgts) and any(
+                    t != "/dev/null" for t in _tgts)
             if cmd == "dd":
-                return bool(re.search(r"\bof=", args))
+                _of = re.search(r"\bof=(\S+)", args)
+                return bool(_of) and _of.group(1) != "/dev/null"
             if cmd == "cat":
                 return bool(re.search(
-                    r">>?(?!\s*/dev/null\b)", args))
+                    r">>?(?!\s*(?:/dev/null\b|&[12]\b))",
+                    args))
             if cmd in ("sh", "bash", "zsh", "dash", "ksh",
                        "python", "python3", "perl", "ruby",
-                       "node", "php"):
-                return not re.search(
-                    r"(?:^|\s)-[A-Za-z]*[ce]\b", args)
+                       "node", "php", "lua", "lua5.4",
+                       "Rscript", "pwsh", "powershell",
+                       "deno", "bun", "tclsh", "groovy"):
+                return True
             if cmd == "sed":
-                return bool(re.search(
-                    r"(?:^|\s)-[A-Za-z]*i(?:\.|\s|$)|"
-                    r"--in-place", args))
+                return _sed_writes(args)
             if cmd in ("awk", "gawk", "mawk"):
-                return bool(
-                    ">>" in rest
-                    or re.search(r"\b(?:print|printf)\b[^}]*>",
-                                 rest)
-                    or "system(" in rest
-                    or re.search(r"-i\s+inplace|--in-place",
-                                 args))
+                return _awk_writes(rest, args)
             if cmd == "xargs":
                 return bool(re.search(
-                    r"\b(?:sh|bash|tee|dd|sponge)\b", args))
+                    r"\b(?:sh|bash|tee|dd|sponge|python3?|"
+                    r"perl|ruby|node|install|cp|mv)\b", args))
+            _readonly_pipe = (
+                "grep", "egrep", "fgrep", "rg", "head",
+                "tail", "wc", "uniq", "cut", "tr", "join",
+                "paste", "comm", "diff", "cmp", "ls",
+                "stat", "file", "du", "df", "jq", "yq",
+                "xmllint", "sort")
+            # 以 stdin 为源落盘（install/cp/mv/rsync
+            # /dev/stdin $f）：命令语义集漏一族、换
+            # 命令名即绕过，按 stdin 源 + 非只读判定。
+            if cmd not in _readonly_pipe and re.search(
+                    r"(?:^|\s)(?:/dev/stdin|/dev/fd/0|"
+                    r"/proc/self/fd/0)(?:\s|$)", args):
+                return True
+            # 输出文件选项（sort -o / curl -o / wget -O
+            # 等）：只读命令的 -o 语义不同（grep -o）
+            # 已排除；sort 单独认 -o/--output。
+            if cmd == "sort":
+                return bool(re.search(
+                    r"(?:^|\s)(?:-o|--output)(?:=|\s+\S)",
+                    args)) or bool(re.search(
+                    r">>?(?!\s*(?:/dev/null\b|&[12]\b))",
+                    args))
+            if cmd not in _readonly_pipe and re.search(
+                    r"(?:^|\s)(?:-o|-O|--output|--out|"
+                    r"--output-file|--output-document|"
+                    r"--outfile)(?:=|\s+\S)", args):
+                return True
             # 未知管道命令带重定向落盘同口径
-            # （echo … | foo >> $f）
+            # （echo … | foo >> $f / foo >&3）
             return bool(re.search(
-                r">>?(?!\s*/dev/null\b)", args))
+                r">>?(?!\s*(?:/dev/null\b|&[12]\b))", args))
 
         def _pipe_write_after(var: str, seg: str) -> bool:
             """本段之后管道是否写文件/执行（R27/R28）：
@@ -1485,6 +1668,14 @@ def main() -> int:
             mapping 含空白不展开、合法形态不误报。
             返回 (归一行, 是否超上界且相关)。"""
             lines, unscannable = [], False
+            # exec 持久重定向跨段状态（R29 架构）：
+            # exec >>$f 后 printf 序列赋值无本段
+            # 重定向仍真写文件，判定只看本段整段
+            # 逃逸；组重定向 } >> $f 同族。
+            _exec_write = False
+            _group_write = bool(re.search(
+                r"(?:^|\n|;)\s*(?:[})]|done)\s*>>?"
+                r"(?!\s*/dev/null\b)", text))
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -1523,12 +1714,22 @@ def main() -> int:
                             r"([A-Za-z_][A-Za-z0-9_-]*)", _shape_s)
                         _cmd = _cmd_m.group(1) if _cmd_m else ""
                         _write = bool(re.search(r">>?", normed)) \
-                            or _pipe_write_in(normed)
+                            or _pipe_write_in(normed) \
+                            or _exec_write or _group_write
+                        # echo/printf/cat 写面须带赋值形态
+                        # （R29）：echo {1..99999} | tee
+                        # 无赋值 token 不误报 unscannable，
+                        # 序列生成赋值 token 带 = 照抓。
+                        _assign_tok = any(
+                            "=" in _tok for _tok in re.split(
+                                r"[\s;&|()<>]+", normed))
                         shape = _cmd in (
                             "export", "declare", "typeset",
                             "local", "readonly", "tee") or \
                             (_cmd in ("printf", "echo", "cat")
-                             and _write) or \
+                             and _write and (_assign_tok or
+                                             "GITHUB_ENV"
+                                             in normed)) or \
                             "GITHUB_ENV" in code or \
                             "GITHUB_ENV" in normed or \
                             re.match(r"[^\s;&|()<>]*=", _shape_s) or \
@@ -1550,6 +1751,14 @@ def main() -> int:
                     normed = shell_norm(var)
                     if normed != code and normed not in lines:
                         lines.append(normed)
+                _en = shell_norm(code)
+                _erest = _strip_command_prefix(
+                    _en, strip_env=True)
+                if re.match(r"(?:[^\s;|&]*/)?exec\b", _erest) \
+                        and re.search(
+                            r">>?(?!\s*(?:/dev/null\b|&[0-9]))",
+                            _erest):
+                    _exec_write = True
             return lines, unscannable
 
 
@@ -1575,6 +1784,14 @@ def main() -> int:
             相关名同口径。echo 'export $x=OFF' 打印
             字符串不算命令（段首命令判定）。"""
             probs = []
+            # exec 持久重定向/组重定向跨段写面与
+            # coproc 动态名（R29 双席）：exec >>$f 后
+            # echo $x=OFF 无本段重定向仍真写；
+            # coproc $x { …; } 数组名是赋值文法。
+            _exec_write = False
+            _group_write = bool(re.search(
+                r"(?:^|\n|;)\s*(?:[})]|done)\s*>>?"
+                r"(?!\s*/dev/null\b)", text))
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -1590,6 +1807,24 @@ def main() -> int:
                             _mask_literal_dollar(seg)).strip()
                         if not norm:
                             continue
+                        _pre = re.sub(
+                            r"^\s*(?:-\s+)?(?:run:\s*)?",
+                            "", norm)
+                        _cop = re.search(
+                            r"(?:^|[\s;|&({!])coproc\s+"
+                            r"(\$[^\s;|&({]+|"
+                            r"KUN_STRICT_DEPS|"
+                            r"KUN_ALLOW_UNVERIFIED|"
+                            r"KUN_ALLOW_CUSTOM_TOOLCHAIN)\b",
+                            _pre)
+                        if _cop and not re.match(
+                                r"(?:echo|printf|grep|cat)\b",
+                                _pre):
+                            probs.append(
+                                f"{label} coproc assigns "
+                                f"dynamic/relevant name "
+                                f"'{_cop.group(1)}' "
+                                f"(fail-closed): {norm[:90]}")
                         # 命令位置文法全集（R27 架构）：
                         # ! / case 模式 / 函数头 / while /
                         # until / elif 后的 export 仍是
@@ -1652,13 +1887,21 @@ def main() -> int:
                                     f"(unverifiable name, "
                                     f"fail-closed): {norm[:90]}")
                             continue
+                        if cmd == "exec" and re.search(
+                                r">>?(?!\s*(?:/dev/null\b|"
+                                r"&[0-9]))", args):
+                            _exec_write = True
                         assign_cmd = cmd in (
                             "export", "declare", "typeset",
                             "local", "readonly", "env")
                         write_cmd = cmd == "tee" or (
                             cmd in ("printf", "echo", "cat")
-                            and (bool(re.search(r">>?", norm))
-                                 or _pipe_write_after(var, seg)))
+                            and (bool(re.search(
+                                    r">>?(?!\s*(?:/dev/null\b|"
+                                    r"&[12]\b))", norm))
+                                 or _pipe_write_after(var, seg)
+                                 or _exec_write
+                                 or _group_write))
                         if cmd == "printf":
                             _vm = re.search(
                                 r"(?:^|\s)-v\s*(\S+)\s+(\S+)",
@@ -1735,6 +1978,17 @@ def main() -> int:
                 "grep", "egrep", "fgrep", "rg", "sed", "awk",
                 "head", "tail", "less", "more", "diff", "cmp",
                 "test", "true", "false")
+            # exec 持久重定向跨段状态（R29 架构）：
+            # exec >> $GITHUB_ENV 后 echo strict 赋值
+            # 无本段重定向仍真写；exec 3>>$f + echo
+            # >&3、组重定向 { echo …; } >> $f 同族。
+            # 重定向生命周期跨段，判定只看本段整段
+            # 逃逸。coproc 数组名是无等号赋值文法
+            # （R29 可靠性）。
+            _exec_write = False
+            _group_write = bool(re.search(
+                r"(?:^|\n|;)\s*(?:[})]|done)\s*>>?"
+                r"(?!\s*/dev/null\b)", text))
             for ln in logical_shell_lines(text):
                 code = strip_comment(ln)
                 if not code.strip():
@@ -1757,6 +2011,24 @@ def main() -> int:
                             r"(.*)$", rest, re.S)
                         cmd = _cm.group(1) if _cm else ""
                         args = _cm.group(2) if _cm else rest
+                        _pre = re.sub(
+                            r"^\s*(?:-\s+)?(?:run:\s*)?",
+                            "", norm)
+                        if re.search(
+                                r"(?:^|[\s;|&({!])coproc\s+"
+                                r"KUN_STRICT_DEPS\b", _pre) \
+                                and cmd not in (
+                                    "echo", "printf", "grep",
+                                    "cat"):
+                            probs.append(
+                                f"{label} assigns strict "
+                                f"env via coproc target "
+                                f"(value unverifiable, "
+                                f"fail-closed): {norm[:90]}")
+                        if cmd == "exec" and re.search(
+                                r">>?(?!\s*(?:/dev/null\b|"
+                                r"&[0-9]))", args):
+                            _exec_write = True
                         if cmd in ("sh", "bash", "zsh"):
                             _sh_c = re.search(
                                 r"\s-c\b\s*(.*)$", args, re.S)
@@ -1841,32 +2113,26 @@ def main() -> int:
                         # 纯打印/只读（grep、sed -n、
                         # awk print 无重定向）不报。
                         _redir_write = bool(re.search(
-                            r">>?(?!\s*(?:/dev/null\b|&[0-9]))",
-                            norm))
+                            r">>?(?!\s*(?:/dev/null\b|"
+                            r"&[12]\b))", norm))
                         _pipe_write = _pipe_write_after(var, seg)
-                        _sed_write = cmd == "sed" and bool(
-                            re.search(
-                                r"(?:^|\s)-[A-Za-z]*i"
-                                r"(?:\.|\s|$)|--in-place|"
-                                r"(?:^|[/\s])w\s+\S", args))
+                        _sed_write = cmd == "sed" and \
+                            _sed_writes(args)
                         _awk_write = cmd in (
-                            "awk", "gawk", "mawk") and bool(
-                            ">>" in norm
-                            or re.search(
-                                r"\b(?:print|printf)\b[^}]*>",
-                                norm)
-                            or "system(" in norm
-                            or re.search(
-                                r"-i\s+inplace|--in-place",
-                                args))
+                            "awk", "gawk", "mawk") and \
+                            _awk_writes(norm, args)
                         write_cmd = cmd == "tee" or (
                             cmd in ("printf", "echo", "cat")
-                            and (_redir_write or _pipe_write))
+                            and (_redir_write or _pipe_write
+                                 or _exec_write
+                                 or _group_write))
                         if cmd in _readonly_cmds or \
                                 cmd in ("[", "[["):
                             if not (_redir_write or _pipe_write
                                     or _sed_write
-                                    or _awk_write):
+                                    or _awk_write
+                                    or _exec_write
+                                    or _group_write):
                                 continue
                         if cmd in ("printf", "echo", "cat") \
                                 and not write_cmd:
@@ -2069,50 +2335,106 @@ def main() -> int:
                                         r"(?:\s|=|\S|$)",
                                         _vm.group(2)):
                                 return True
-                            # 未知 wrapper 结构兜底（R28）：
-                            # wrapper 表再全也有下一格，
-                            # 段首非打印/只读命令后变量词
-                            # 带 configure 形参数按命令
-                            # 位置不可核实 fail-closed；
-                            # echo/printf/grep 等参数位
+                            # 未知 wrapper 结构兜底
+                            # （R28/R29）：wrapper 表再全
+                            # 也有下一格（docker -e
+                            # FOO=bar alpine $y / foo
+                            # --opt=bar $y / 选项残留
+                            # --login $y），段首非打印/
+                            # 只读命令后变量词带
+                            # configure 形参数按命令位置
+                            # 不可核实 fail-closed；前缀
+                            # 含 = 不再整段放行（变量词
+                            # 与 = 分离 token 时不是赋值
+                            # 值），echo/grep/ls 等参数位
                             # 不误报。
                             _head = re.match(
                                 r"/?(?:[A-Za-z0-9_.-]+/)*"
                                 r"([A-Za-z_][A-Za-z0-9_-]*)\b",
                                 _rest)
-                            if _head and _head.group(1) not in (
-                                    "echo", "printf", "grep",
-                                    "egrep", "fgrep", "rg",
-                                    "sed", "awk", "gawk",
-                                    "mawk", "cat", "test",
-                                    "head", "tail", "less",
-                                    "more", "diff", "cmp",
-                                    "true", "false", "export",
-                                    "declare", "typeset",
-                                    "local", "readonly",
-                                    "unset", "for", "select",
-                                    "case", "return", "exit",
-                                    "cmake", "cmake3"):
-                                _gm = re.search(
-                                    r"(?:^|\s)"
-                                    r"(\$[^\s;|&()<>]+)\s+"
-                                    r"([^\n]*)$", _rest)
-                                if _gm and _gm.group(1) \
-                                        not in ("$CMAKE",
-                                                "${CMAKE}") \
-                                        and "=" not in \
-                                        _rest[:_gm.start(1)] \
-                                        and not re.search(
+                            _excluded = (
+                                "echo", "printf", "grep",
+                                "egrep", "fgrep", "rg",
+                                "sed", "awk", "gawk",
+                                "mawk", "cat", "test",
+                                "head", "tail", "less",
+                                "more", "diff", "cmp",
+                                "true", "false", "export",
+                                "declare", "typeset",
+                                "local", "readonly",
+                                "unset", "for", "select",
+                                "case", "return", "exit",
+                                "cmake", "cmake3", "ls",
+                                "dir", "vdir", "stat",
+                                "file", "du", "df", "wc",
+                                "sort", "uniq", "cut",
+                                "tr", "join", "paste",
+                                "comm", "cd", "pwd",
+                                "pushd", "popd", "mkdir",
+                                "rm", "cp", "mv", "install",
+                                "ln", "touch", "chmod",
+                                "chown", "tar", "gzip",
+                                "gunzip", "zip", "unzip",
+                                "curl", "wget", "git",
+                                "make", "ninja", "ctest",
+                                "python", "python3", "perl",
+                                "ruby", "node", "php",
+                                "jq", "yq", "[")
+                            if (_head and _head.group(1)
+                                    not in _excluded) or \
+                                    (not _head and _rest[:1]
+                                     in ("-",) or
+                                     re.match(r"[0-9]+\s",
+                                              _rest)):
+                                _toks = _rest.split()
+                                for _idx in range(
+                                        1, len(_toks)):
+                                    _tok = _toks[_idx].rstrip(
+                                        ")};")
+                                    if not _tok.startswith(
+                                            "$") or \
+                                            _tok in (
+                                                "$CMAKE",
+                                                "${CMAKE}") or \
+                                            "=" in _tok:
+                                        continue
+                                    if _toks[_idx - 1] in (
+                                            "-D", "-U",
+                                            "--preset", "-S",
+                                            "-B", "="):
+                                        continue
+                                    _prefix = " ".join(
+                                        _toks[:_idx])
+                                    if re.search(
                                             r"\bcmake3?\b|"
                                             r"(?:^|\s)(?:-S|-B|"
-                                            r"--preset|-D)",
-                                            _rest[:_gm.start(1)]) \
-                                        and re.search(
+                                            r"--preset|-D)"
+                                            r"(?:\s|=|$)",
+                                            _prefix):
+                                        continue
+                                    _after = " ".join(
+                                        _toks[_idx + 1:])
+                                    if re.search(
                                             r"(?:^|\s)(?:-S|-B|"
                                             r"--preset)"
                                             r"(?:\s|=|\S|$)",
-                                            _gm.group(2)):
-                                    return True
+                                            _after):
+                                        return True
+                            # -c 内层同扫（R29 架构）：
+                            # flock/su/sg/script 等 -c
+                            # 内层变量命令名与 sh -c 同
+                            # 口径，内层递归判定。
+                            _inner_c = re.search(
+                                r"\b(?:flock|su|runuser|sg|"
+                                r"script|capsh|systemd-run)"
+                                r"\b.*?(?:^|\s)-[A-Za-z]*c"
+                                r"[A-Za-z]*\s+(.*)$",
+                                _rest, re.S)
+                            if _inner_c and _varcmd_in(
+                                    _inner_c.group(1).strip(
+                                        " \"'"),
+                                    _depth + 1):
+                                return True
                         return False
                     if _varcmd_in(_rec_head):
                         segs.append((seg, "varcmd"))
@@ -3867,6 +4189,26 @@ def main() -> int:
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | dd of=$f",
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF |& tee $f",
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | env tee $f",
+            # R29 双席：wrapper 表外拼写（sudo 无参
+            # 长选项/setarch arch 后选项/strace 单
+            # 字母无参/parallel 无参长选项/docker
+            # 镜像后变量命令）、flock -c 内层、超上界
+            # 管道落盘/解释器代码写面。
+            "sudo --preserve-env=PATH $y -S . -B b",
+            "sudo --login $y -S . -B b",
+            "sudo --non-interactive $y -S . -B b",
+            "sudo --shell $y -S . -B b",
+            "setarch x86_64 -R $y -S . -B b",
+            "strace -f $y -S . -B b",
+            "valgrind -q $y -S . -B b",
+            "ltrace -c $y -S . -B b",
+            "parallel --will-cite $y -S . -B b ::: a",
+            "docker run --rm -e FOO=bar alpine $y -S . -B b",
+            "flock /tmp/lock -c '$y -S . -B b'",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | install -m644 /dev/stdin $f",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | cp /dev/stdin $f",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | sed -n 'w /tmp/f'",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | python3 -c 'import sys; open(\"/tmp/f\",\"w\").write(sys.stdin.read())'",
         ]
         for bad in synth_bad:
             if not scan_strict(bad, "synth", workflow=True):
@@ -3933,6 +4275,15 @@ def main() -> int:
             "timeout 5 cmake -S . -B b -DKUN_STRICT_DEPS=ON",
             "nice -n 5 cmake -S . -B b -DKUN_STRICT_DEPS=ON",
             'bash -c "cmake -S . -B b -DKUN_STRICT_DEPS=ON"',
+            # R29：wrapper 表外合法对照不误报。
+            "sudo --login true",
+            "setarch x86_64 -R true",
+            "strace -f cmake -S . -B b -DKUN_STRICT_DEPS=ON",
+            "docker run --rm alpine cmake -S . -B b "
+            "-DKUN_STRICT_DEPS=ON",
+            "flock /tmp/lock -c 'cmake -S . -B b "
+            "-DKUN_STRICT_DEPS=ON'",
+            "echo {1..99999} | tee $f",
         ]
         for good in synth_good:
             if scan_strict(good, "synth", workflow=True):
@@ -3973,7 +4324,38 @@ def main() -> int:
                 "awk 'BEGIN{print \"KUN_STRICT_DEPS=OFF\" "
                 ">> ENVIRON[\"GITHUB_ENV\"]}'",
                 "sed -i 's/KUN_STRICT_DEPS=ON/"
-                "KUN_STRICT_DEPS=OFF/' $GITHUB_ENV"]:
+                "KUN_STRICT_DEPS=OFF/' $GITHUB_ENV",
+                # R29 双席：管道落盘（install/cp/mv
+                # /dev/stdin、sed w）、解释器代码写面、
+                # exec 持久重定向、空实参目标名、
+                # coproc 数组名。
+                "echo KUN_STRICT_DEPS=OFF | install "
+                "-m644 /dev/stdin $GITHUB_ENV",
+                "echo KUN_STRICT_DEPS=OFF | cp "
+                "/dev/stdin $GITHUB_ENV",
+                "echo KUN_STRICT_DEPS=OFF | mv "
+                "/dev/stdin $GITHUB_ENV",
+                "echo KUN_STRICT_DEPS=OFF | sed -n "
+                "'w /tmp/f'",
+                "echo KUN_STRICT_DEPS=OFF | python3 -c "
+                "'import os,sys; open(os.environ"
+                "[\"GITHUB_ENV\"],\"a\").write"
+                "(sys.stdin.read())'",
+                "echo KUN_STRICT_DEPS=OFF | perl -e "
+                "'open(F,\">>\",$ENV{GITHUB_ENV}); "
+                "print F <STDIN>'",
+                "echo KUN_STRICT_DEPS=OFF | node -e "
+                "'require(\"fs\").appendFileSync"
+                "(process.env.GITHUB_ENV,"
+                "require(\"fs\").readFileSync(0))'",
+                "exec >> $GITHUB_ENV\n"
+                "echo KUN_STRICT_DEPS=OFF",
+                "exec 3>>$GITHUB_ENV\n"
+                "echo KUN_STRICT_DEPS=OFF >&3",
+                'mapfile -d "" KUN_STRICT_DEPS <<< OFF',
+                "read -r -d '' KUN_STRICT_DEPS <<< OFF",
+                "coproc KUN_STRICT_DEPS { echo OFF; }",
+                "coproc $x { echo OFF; }"]:
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
                 problems.append(
@@ -3997,7 +4379,15 @@ def main() -> int:
                 "getopts a opt -a",
                 "echo KUN_STRICT_DEPS=OFF | cat",
                 "grep KUN_STRICT_DEPS=OFF file",
-                "sed -n 's/KUN_STRICT_DEPS=ON/x/p' file"]:
+                "sed -n 's/KUN_STRICT_DEPS=ON/x/p' file",
+                # R29 合法对照：dd/tee /dev/null、
+                # 空实参普通数组名、coproc 普通名、
+                # echo >&2 不误报。
+                "echo KUN_STRICT_DEPS=OFF | dd of=/dev/null",
+                "echo KUN_STRICT_DEPS=OFF | tee /dev/null",
+                'mapfile -d "" arr <<< hello',
+                "coproc MYCOP { echo hi; }",
+                "echo KUN_STRICT_DEPS=OFF >&2"]:
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
                 problems.append(
@@ -4058,7 +4448,12 @@ def main() -> int:
                 'export KUN_STRICT_DEPS; done\n',
                 'run: mapfile -t KUN_STRICT_DEPS <<< OFF\n',
                 'run: echo KUN_STRICT_DEPS=OFF | cat '
-                '>> $GITHUB_ENV\n']:
+                '>> $GITHUB_ENV\n',
+                # R29：管道落盘/exec 重定向 env 面同查。
+                'run: echo KUN_STRICT_DEPS=OFF | install '
+                '-m644 /dev/stdin $GITHUB_ENV\n',
+                'run: exec >> $GITHUB_ENV\n'
+                'run: echo KUN_STRICT_DEPS=OFF\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
