@@ -653,7 +653,7 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .analyze-empty .t{font-size:12px;font-weight:700;color:#c9d1d9}
 .analyze-empty .h{font-size:11px;color:#8b949e;margin-top:4px;line-height:1.6}
 .inc-table{width:100%;border-collapse:collapse;font-size:11px}
-.inc-table thead th{background:#0d1117;color:#8b949e;text-align:left;padding:5px 6px;border-bottom:1px solid #21262d;z-index:2;white-space:nowrap}
+.inc-table thead th{position:sticky;top:0;background:#0d1117;z-index:1;background:#0d1117;color:#8b949e;text-align:left;padding:5px 6px;border-bottom:1px solid #21262d;z-index:2;white-space:nowrap}
 .inc-table td{padding:4px 6px;border-bottom:1px solid #11161f;white-space:nowrap;font-family:'JetBrains Mono',monospace}
 .inc-table tbody tr{cursor:pointer}
 .inc-table tbody tr:hover{background:#111a2b}

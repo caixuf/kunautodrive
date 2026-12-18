@@ -80,7 +80,7 @@ export function updateCharts(data) {
   var nowPub, nowDel, nowLat, p99Lat;
 
   if (chartTopic) {
-    var ts = (m.topics || []).filter(function(t) {
+    var ts = (m.topics || []).filter(Boolean).filter(function(t) {
       return (t.topic || t.name || '') === chartTopic;
     });
     if (ts.length) {
@@ -121,8 +121,10 @@ export function updateCharts(data) {
     chartHistory.latency.push({ v: nowLat, p99: p99Lat, t: nowMs });
     chartHistory.frames.push({ v: dd, raw: nowDel, t: nowMs });
 
-    chartPrevPub = nowPub;
-    chartPrevDel = nowDel;
+    if (!(chartTopic && nowPub === 0 && nowDel === 0 && chartPrevPub === -1)) {
+      chartPrevPub = nowPub;
+      chartPrevDel = nowDel;
+    }
     chartLastSampleMs = nowMs;
 
     ['rate', 'latency', 'frames'].forEach(function(a) {
@@ -170,8 +172,9 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   }
   var vals = data.map(function(d) { return d.v != null ? d.v : d; });
   var scale = chartScale(vals, data.map(function(d) { return d.p99; }));
-  var maxV = scale.max, minV = 0, range = maxV || 1;
-  var latest = vals[vals.length - 1], avg = vals.reduce(function(a, b) { return a + b; }, 0) / vals.length;
+  var latest = vals[vals.length - 1];
+  var maxV = Math.max(scale.max, latest * 1.1), minV = 0, range = maxV || 1;
+  var latest2 = latest, avg = vals.reduce(function(a, b) { return a + b; }, 0) / vals.length;
   var ys = h / range;
   var tEnd = data[data.length - 1].t || Date.now();
   var tStart = tEnd - chartHistory.maxLen * 1000;
@@ -247,7 +250,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
   if (vals.some(function(v) { return v > maxV; }) || data.some(function(d) { return d.p99 > maxV; })) {
     ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'right';
-    ctx.textAlign = 'left'; ctx.fillText('▲ 超量程钳制', pad.l + 6, pad.t + 14); ctx.textAlign = 'right';
+    ctx.textAlign = 'left'; ctx.fillText('▲ 超量程钳制', pad.l + 6, pad.t + 28); ctx.textAlign = 'right';
   }
   if (_chartFreshness === 'stale' || _chartFreshness === 'disconnected') {
     ctx.strokeStyle = _chartFreshness === 'stale' ? '#d29922' : '#f85149';
@@ -261,7 +264,8 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   c.onmousemove = function(e) {
     var rect = c.getBoundingClientRect(), mx = e.clientX - rect.left, my = e.clientY - rect.top;
     if (mx < pad.l || mx > W - pad.r) { document.getElementById(tooltipId).style.display = 'none'; return; }
-    var idx = Math.round((mx - pad.l) / xs);
+    var idx = 0, best = 1e9;
+    data.forEach(function(d, i) { var dd = Math.abs(xOf(d, i) - mx); if (dd < best) { best = dd; idx = i; } });
     if (idx < 0 || idx >= data.length) { document.getElementById(tooltipId).style.display = 'none'; return; }
     var d = data[idx], v = d.v != null ? d.v : d, tt = document.getElementById(tooltipId);
     tt.textContent = '';
@@ -280,8 +284,8 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     agoEl.textContent = agoSec + 's 前';
     tt.appendChild(agoEl);
     tt.style.display = 'block';
-    tt.style.left = Math.min(pad.l + idx * xs + 10, W - 120) + 'px';
-    tt.style.top = Math.max(pad.t + (maxV - v) * ys - 30, 4) + 'px';
+    tt.style.left = Math.min(xOf(d, idx) + 10, W - 120) + 'px';
+    tt.style.top = Math.max(pad.t + (maxV - Math.min(maxV, v)) * ys - 30, 4) + 'px';
   };
   c.onmouseleave = function() { document.getElementById(tooltipId).style.display = 'none'; };
 }

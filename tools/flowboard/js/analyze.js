@@ -68,7 +68,7 @@ export function sortTopics(list) {
 
 export function summarizeTopics(list) {
   list = (list || []).filter(Boolean);
-  var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, nosub: 0, unknownSubs: 0, maxLatUs: 0, reliable: 0 };
+  var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, nosub: 0, unknownSubs: 0, covered: 0, maxLatUs: 0, reliable: 0 };
   (list || []).forEach(function (t) {
     s.count++;
     s.pub += num(t.pub); s.del += num(t.del);
@@ -86,7 +86,7 @@ export function summarizeTopics(list) {
     var subs = num(t.subs);
     if (num(t.pub) > 0 && subs > 0) {
       var exp = num(t.pub) * subs;
-      expected += exp; delivered += Math.max(0, Math.min(num(t.del), exp)); // 逐话题钳制，超额不抵消
+      s.covered++; expected += exp; delivered += Math.max(0, Math.min(num(t.del), exp)); // 逐话题钳制，超额不抵消
     }
   });
   s.ratio = expected > 0 ? Math.min(1, delivered / expected) : null;
@@ -117,6 +117,7 @@ export function summarizeEndpoints(list) {
 // 帧采样去重判读：计数器全同且模式/延迟未变 = 静默重复帧。
 // 静默帧最多每 heartbeatMs 记一条（标注静默），不许刷屏冒充活动。
 export function frameSampleDecision(prev, cur, nowMs, heartbeatMs) {
+  if (!cur) return { record: false, silent: true, reset: false };
   if (!prev) return { record: true, silent: false, reset: false };
   var reset = cur.pub < prev.pub || cur.del < prev.del || cur.drop < prev.drop;
   var changed = reset || cur.pub !== prev.pub || cur.del !== prev.del ||
@@ -129,6 +130,7 @@ export function frameSampleDecision(prev, cur, nowMs, heartbeatMs) {
 }
 
 export function frameDelta(prev, cur) {
+  if (!cur) return { pub: 0, del: 0, drop: 0 };
   if (!prev) return { dPub: 0, dDel: 0, dDrop: 0, reset: false };
   function d(a, b) { return b >= a ? b - a : 0; } // 逐计数器回退报 0，不编造增量
   return {

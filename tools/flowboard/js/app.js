@@ -3106,7 +3106,7 @@ function updateTopicStats() {
   var sum = summarizeTopics(ts);
   _summaryChips('qos-summary', ts.length ? [
     { value: String(sum.count), label: '话题' },
-    { value: sum.ratio === null ? '—' : ((sum.ratio < 1 && sum.ratio * 100 >= 99.95) ? '99.9' : (sum.ratio * 100).toFixed(1)) + '%', label: '投递率(' + (sum.count - sum.nosub - sum.unknownSubs) + '/' + sum.count + '话题)', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok' },
+    { value: sum.ratio === null ? '—' : ((sum.ratio < 1 && sum.ratio * 100 >= 99.95) ? '99.9' : (sum.ratio * 100).toFixed(1)) + '%', label: '投递率(' + sum.covered + '/' + sum.count + '话题)', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok' },
     { value: fmtCount(sum.drop), label: '总丢包', tone: sum.drop ? 'bad' : 'ok' },
     { value: fmtCount(sum.deadline), label: '截止超时', tone: sum.deadline ? 'bad' : 'ok' },
     { value: fmtLatUs(sum.maxLatUs), label: '最大平均延迟', tone: 'warn' },
@@ -3172,7 +3172,7 @@ function updateTopicStats() {
     c[2].textContent = fmtCount(t.pub || 0);
     c[3].textContent = fmtCount(t.del || 0);
     var ratio = deliveryRatio(t);
-    c[4].textContent = ratio === null ? ((t.pub || 0) > 0 ? (t.subs == null ? '未知' : '无订阅') : '—') : (ratio * 100).toFixed(1) + '%';
+    c[4].textContent = ratio === null ? ((t.pub || 0) > 0 ? (t.subs == null ? '未知' : '无订阅') : '—') : ((ratio < 1 && ratio * 100 >= 99.95) ? '99.9' : (ratio * 100).toFixed(1)) + '%';
     c[4].style.color = ratio === null ? '#484f58' : ratio < 0.9 ? '#f85149' : ratio < 0.99 ? '#d29922' : '#3fb950';
     c[5].textContent = fmtCount(t.drop || 0);
     c[5].style.color = (t.drop || 0) > 0 ? '#f85149' : '#3fb950';
@@ -3191,7 +3191,7 @@ function updateTopicStats() {
 }
 
 function updateProcessTopics() {
-  var endpoints = (topoData.endpoints || []).filter(function(e) { return topicMatches(e.topic || ''); });
+  var endpoints = (topoData.endpoints || []).filter(Boolean).filter(function(e) { return topicMatches(e.topic || ''); });
   if (!endpoints.length) {
     (topoData.nodes || []).forEach(function(n) {
       (n.topics || []).forEach(function(t) {
@@ -3240,7 +3240,7 @@ function updateProcessTopics() {
   var seen = {};
   var lastNode = null, groupIdx = -1, _prevMatrixNode = null;
   endpoints.slice().sort(function(a, b) {
-    return (a.node || '').localeCompare(b.node || '') || (a.topic || '').localeCompare(b.topic || '');
+    return (a.node || '').localeCompare(b.node || '') || (a.topic || '').localeCompare(b.topic || '') || (a.role || '').localeCompare(b.role || '');
   }).forEach(function(e, idx) {
     if (e.node !== lastNode) { groupIdx++; lastNode = e.node; }
     var key = (e.node || '') + '|' + (e.topic || '') + '|' + (e.role || '') + '|' + (e.type_id || '') + '|' + idx;
@@ -3286,6 +3286,12 @@ function updateProcessTopics() {
     cache.freqText.style.color = freq > 0 ? '#3fb950' : '#484f58';
     cache.barFill.style.width = (freq > 0 && sum.maxFreq > 0 ? Math.min(100, Math.log10(1 + freq) / Math.log10(1 + sum.maxFreq) * 100) : 0) + '%';
   });
+  var ptOrder = Object.keys(seen).join(',');
+  var ptBox = document.getElementById('process-topics');
+  if (ptBox && ptBox.dataset.order !== ptOrder) {
+    ptBox.dataset.order = ptOrder;
+    Object.keys(seen).forEach(function(k) { if (_ptRowCache[k]) tbody.appendChild(_ptRowCache[k].tr); });
+  }
   Object.keys(_ptRowCache).forEach(function(k) {
     if (!seen[k]) { var r = _ptRowCache[k].tr; if (r.parentNode) r.parentNode.removeChild(r); delete _ptRowCache[k]; }
   });
