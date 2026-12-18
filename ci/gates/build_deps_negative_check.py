@@ -1024,9 +1024,61 @@ def main() -> int:
             $/引号/#/反引号/空白仍占位；-C 元素起始
             任意后缀都算 cache 脚本（不要求 .cmake
             后缀），-U glob 按 fnmatch 判定是否能清
-            KUN_STRICT_DEPS。"""
+            KUN_STRICT_DEPS。
+            R20 可靠性：here-string 内容扫描的 -U 同
+            fnmatch 口径——R19 的 glob 判定只进了
+            forbidden_search，here-string 提及扫描还停在
+            -U 含 KUN 字面旧口径，here-string 元素
+            -U* 整段零 problems 放行。forbidden 判定
+            单源化（定义前移至 normalize_backticks
+            之前），here-string 内容按运行时解码后
+            直接复用同一判定函数，引号元素与
+            here-string 元素同结论；-UOTHER_* 清不到
+            strict 的 here-string 对照不误报。"""
 
             probs = []
+
+            # forbidden 判定单源（R19/R20）：--toolchain /
+            # -C 元素、-U glob、toolchain/project-include/
+            # opt-out 提及的判定只此一份，cfgArgs/cmake
+            # 使用行与 here-string 内容扫描共用——R19
+            # glob 判定只落 forbidden_search 一处消费面、
+            # here-string 扫描停在旧口径的残口由此根治。
+            # -C 判定不要求路径字符集 + .cmake 后缀：
+            # cmake -C 连写任意文件名（-Cevil /
+            # -C:evil.cmake 同样 preload），元素起始
+            # （引号/空白/括号/逗号/拼接符之后）的 -C
+            # 一律算 cache 元素；-DCMAKE_C_COMPILER 以
+            # -D 起始、-DFOO=-Cbar 值区 -C 前是 =，
+            # 均不误伤。-U glob 按 fnmatch 判定能否清
+            # KUN_STRICT_DEPS（-U* / -U?UN_STRICT_DEPS /
+            # -U[K]UN_STRICT_DEPS / 分开元素 "-U","*" /
+            # 转义 glob 字符归一回字面后同口径）；
+            # -UOTHER_* 等清不到 strict 的 glob 不误报。
+            forbidden_elem = re.compile(
+                r"CMAKE_TOOLCHAIN_FILE|CMAKE_PROJECT_(?:TOP_LEVEL_)?"
+                r"INCLUDES?(?:_BEFORE)?|-U\s*\S*KUN|"
+                r"KUN_ALLOW_(?:UNVERIFIED|CUSTOM)|"
+                r"--toolchain\b|"
+                r"(?:^|[\s\"'(,+;{])-C",
+                re.IGNORECASE)
+
+            def forbidden_search(s: str) -> bool:
+                if forbidden_elem.search(s):
+                    return True
+                for _m in re.finditer(
+                        r"(?:^|[\s\"'(,+;{])-U\s*"
+                        r"([^\s\"',)]*)", s):
+                    _pat = _m.group(1)
+                    if not _pat:
+                        _m2 = re.match(
+                            r"[\s\"',)]*([^\s\"',)]+)",
+                            s[_m.end():])
+                        _pat = _m2.group(1) if _m2 else ""
+                    if _pat and fnmatch.fnmatchcase(
+                            "KUN_STRICT_DEPS", _pat.upper()):
+                        return True
+                return False
 
             def normalize_backticks(text: str) -> str:
                 """反引号转义归一（R15 双席）：PowerShell 转义符
@@ -1098,7 +1150,13 @@ def main() -> int:
                 反引号）与空白/控制字符留占位（它们
                 恢复会改变语句/引号/注释/插值结构），
                 其余 ASCII 标点（斜杠/点/反斜杠/冒号/等号等）
-                恢复字面，判定对运行时值算。"""
+                恢复字面，判定对运行时值算。
+                R20 可靠性：here-string 内容扫描的
+                -U/-C/toolchain 判定复用单源
+                forbidden_search（fnmatch glob 口径），
+                不再停在 -U 含 KUN 字面的旧正则——
+                here-string 元素 -U* 与引号元素
+                "-U*" 同结论，-UOTHER_* 不误报。"""
                 out, i, n = [], 0, len(text)
                 in_single = in_double = False
                 single_smart = double_smart = False
@@ -1248,16 +1306,19 @@ def main() -> int:
                             _hs = re.sub(
                                 r"`u\{([0-9a-fA-F]+)\}",
                                 _hs_dec, _hs)
+                        # R20：-U glob / -C / toolchain 等
+                        # forbidden 判定复用单源
+                        # forbidden_search（与引号元素同
+                        # 口径），不再各写一份正则——
+                        # here-string -U* 与引号 "-U*"
+                        # 运行时同值、判定同结论。
+                        _hs_runtime = _hs.replace("`", "")
                         if re.search(
                                 r"strictArgs|cfgArgs|"
-                                r"KUN_STRICT_|"
-                                r"KUN_ALLOW_(?:UNVERIFIED|CUSTOM)|"
-                                r"CMAKE_TOOLCHAIN_FILE|"
-                                r"CMAKE_PROJECT_|--toolchain|"
-                                r"Env:KUN|-U\s*\S*KUN|"
-                                r"(?:^|[\s\"'(,+;{])-C",
-                                _hs.replace("`", ""),
-                                re.IGNORECASE | re.MULTILINE) or (
+                                r"KUN_STRICT_|Env:KUN",
+                                _hs_runtime,
+                                re.IGNORECASE | re.MULTILINE) or \
+                                forbidden_search(_hs_runtime) or (
                                 quote == '"' and "$(" in content):
                             probs.append(
                                 f"{label} here-string carries "
@@ -1452,49 +1513,6 @@ def main() -> int:
                 r"['\"]cfg['\"]\s*\+|"
                 r"KUN_STRICT_['\"]\s*\+|\+\s*['\"]DEPS['\"]",
                 re.IGNORECASE)
-            # --toolchain / -C 元素（R13 可靠性 H1）：cfgArgs 里
-            # "--toolchain=evil.cmake"、"--toolchain" 分开元素、
-            # "-C","evil.cmake" 此前只认 CMAKE_TOOLCHAIN_FILE
-            # 拼写全放行，toolchain/cache 脚本可在契约前擦 env
-            # + FORCE opt-in 自证。R19 可靠性：-C 判定不再要求
-            # 路径字符集 + .cmake 后缀——cmake -C 连写任意
-            # 文件名（-Cevil / -C:evil.cmake 同样 preload），
-            # 且转义分隔符归一后与明文同形；元素起始（引号/
-            # 空白/括号/逗号/拼接符之后）的 -C 一律算 cache
-            # 元素。-DCMAKE_C_COMPILER 以 -D 起始、不含元素
-            # 起始的 -C，不误伤；-DFOO=-Cbar 值区 -C 前是 =
-            # 不是元素起始，同样不误伤。
-            forbidden_elem = re.compile(
-                r"CMAKE_TOOLCHAIN_FILE|CMAKE_PROJECT_(?:TOP_LEVEL_)?"
-                r"INCLUDES?(?:_BEFORE)?|-U\s*\S*KUN|"
-                r"KUN_ALLOW_(?:UNVERIFIED|CUSTOM)|"
-                r"--toolchain\b|"
-                r"(?:^|[\s\"'(,+;{])-C",
-                re.IGNORECASE)
-
-            def forbidden_search(s: str) -> bool:
-                """forbidden 判定全集（R19）：正则面之外，
-                -U glob 按 fnmatch 判定能否清掉
-                KUN_STRICT_DEPS（-U* / -U?UN_STRICT_DEPS /
-                -U[K]UN_STRICT_DEPS / 分开元素 "-U","*"
-                此前只认含 KUN 字面全放行；转义 glob
-                字符归一回字面后同口径）。-UOTHER_*
-                等清不到 strict 的 glob 不误报。"""
-                if forbidden_elem.search(s):
-                    return True
-                for _m in re.finditer(
-                        r"(?:^|[\s\"'(,+;{])-U\s*"
-                        r"([^\s\"',)]*)", s):
-                    _pat = _m.group(1)
-                    if not _pat:
-                        _m2 = re.match(
-                            r"[\s\"',)]*([^\s\"',)]+)",
-                            s[_m.end():])
-                        _pat = _m2.group(1) if _m2 else ""
-                    if _pat and fnmatch.fnmatchcase(
-                            "KUN_STRICT_DEPS", _pat.upper()):
-                        return True
-                return False
             def strip_comment(stmt: str) -> str:
                 # 行尾注释（引号外 #）不进判定（R13 架构 G3：
                 # 注释提及 strictArgs 曾误报）；引号内 # 保留。
@@ -2585,6 +2603,39 @@ def main() -> int:
                 'cmake @cfgArgs\n',
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 '$cfgArgs = @("-U`u{2a}") + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                # R20 可靠性：here-string 元素 -U glob
+                # （内容扫描旧口径只认含 KUN 字面，-U*
+                # 整段零 problems 放行；与引号元素同
+                # fnmatch 口径后全抓）。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-U*\n"@) + $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$cfgArgs = @(@'\n-U*\n'@) + $strictArgs\n"
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-U`u{2a}\n"@) '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-`u{55}*\n"@) '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-U[K]UN_STRICT_DEPS\n"@) '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-U ?UN_STRICT_DEPS\n"@) '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake @strictArgs @"\n-U*\n"@\n',
+                # R20 对照：here-string -Cevil 本就被抓，
+                # 单源化后不许回退。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-Cevil\n"@) + $strictArgs\n'
                 'cmake @cfgArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
@@ -2707,6 +2758,16 @@ def main() -> int:
                 'cmake @cfgArgs\n',
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 '$cfgArgs = @("-U", "OTHER_VAR") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                # R20：here-string -UOTHER_* 清不到
+                # strict，fnmatch 口径不误报。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-UOTHER_*\n"@) '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                "$cfgArgs = @(@'\n-UOTHER_*\n'@) "
                 '+ $strictArgs\n'
                 'cmake @cfgArgs\n']:
             if ps1_strict_problems(good_ps1, "synth.ps1"):
