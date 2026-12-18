@@ -13,6 +13,7 @@
  */
 
 #include <math.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,6 +77,41 @@ static inline int safety_param_in_range(double value, double lo_exclusive,
  * 已切 monotonic），合并时以 ③ 为准，⑭ 的停稳恢复门只读其 age。 */
 #define SAFETY_STATE_FRESH_US 500000ULL   /**< fusion 状态新鲜窗（墙钟） */
 #define SAFETY_MRM_FRESH_US 1000000ULL    /**< tor mrm_request 心跳新鲜窗（20Hz 发布） */
+/** supervisor 心跳新鲜上限（ms）：③ 判死口径 500ms 超时 + 150ms 确认去抖。
+ *  ⑭ 停稳恢复门读 age 时用此具名值，禁止再手抄 650；合并 ③ 时迁到
+ *  degrade_ladder 单源（本分支不改 ③ 文件，避免合并冲突面扩大）。 */
+#define SAFETY_HEARTBEAT_FRESH_MAX_AGE_MS 650LL
+/** 看门狗启动宽限（us）：safety 先于 control/fusion 就绪时，首帧 rule
+ *  到达前状态未知（无法证明停稳）不得在 2s 超时点直接升 L3 把启动抖动
+ *  放大成 MRM/OFF 锁存链。量化依据：四份 pipeline 里 safety_control 均排
+ *  在 control 之后（dlopen stagger 5ms、multi 300ms/节点，safety 与
+ *  control 相邻差一拍），tor 自身 startup_grace_s=2.0；5s 覆盖负载抖动
+ *  且有界——宽限内仍无首帧，超时照常升 L3（control 真缺席不放行）。
+ *  新鲜状态已证明运动中（|speed|>0.5）时不享宽限，立即按超时判。 */
+#define SAFETY_STARTUP_GRACE_US 5000000ULL
+/** 日志限频间隔（us）：恢复被门挡住等持续状态不得每控制周期刷屏。 */
+#define SAFETY_LOG_RATE_LIMIT_US 5000000ULL
+
+/** 启动宽限是否生效：首帧未到 + 宽限窗内 + 未证明运动中。 */
+static inline int safety_startup_grace_active(unsigned long long now_us,
+                                              unsigned long long run_start_us,
+                                              int ever_received_rule,
+                                              int state_fresh, double speed) {
+    if (ever_received_rule || run_start_us == 0 || now_us < run_start_us)
+        return 0;
+    if (now_us - run_start_us >= SAFETY_STARTUP_GRACE_US) return 0;
+    /* 新鲜状态证明运动中：不是启动歧义，超时立即判，不享宽限 */
+    if (state_fresh && isfinite(speed) && fabs(speed) > 0.5) return 0;
+    return 1;
+}
+
+/** 限频日志是否到期：last_log_us==0（从未打）或间隔已满；时钟回拨到期。 */
+static inline int safety_log_rate_limit_due(unsigned long long now_us,
+                                            unsigned long long last_log_us,
+                                            unsigned long long interval_us) {
+    if (last_log_us == 0 || now_us < last_log_us) return 1;
+    return (now_us - last_log_us) >= interval_us;
+}
 #define SAFETY_MANEUVER_EVIDENCE_US 500000ULL
 /** 机动分类口径单源：control 分类器与 safety 证据共用，禁止两处手抄漂移。 */
 #define SAFETY_MANEUVER_KAPPA_ABS 0.12
@@ -120,11 +156,15 @@ int safety_timeout_watchdog_poll(SafetyTimeoutWatchdog* wd,
                                  int state_fresh, double speed,
                                  unsigned long long timeout_us);
 
-/* ── TOR/MRM automation_stop 锁存转移（⑭ R2）───────────────────────
+/* ── TOR/MRM automation_stop 锁存转移（⑭ R2，R3 收紧）──────────────
  * 0=正常 1=接管释放 2=MRM 制动下限 3=OFF 全刹锁存。
  * 锁存只能被显式信号解除：空消息 {}、缺字段、旧版 active=false 都不得
  * 清掉 1/3（旧实现 tor 死后一份空消息即永久解除 OFF 锁存恢复自动驾驶）。
- * automation_stop=false 且 state=ACTIVE 才回 0；旧版 active=false 只清 2。 */
+ * automation_stop=false 且 state=ACTIVE 才回 0；旧版 active=false 只清 2。
+ * R3：OFF 锁存（3）单调——除 false+ACTIVE 外任何消息（含矛盾的
+ * takeover=true、takeover+state=OFF）都不得把 3 降回 1/2 释放全刹；
+ * 进入侧 state=OFF 优先于 takeover（矛盾信号取最 restrictive，
+ * tor 正常发布二者不会同现）。 */
 /* static inline：control 与 safety 两个 .so 共用同一份转移（同
  * safety_degrade_speed_limit 的理由），不依赖链接关系。 */
 static inline int safety_automation_stop_next(int current,
@@ -132,10 +172,14 @@ static inline int safety_automation_stop_next(int current,
                                               int takeover, int state_off,
                                               int state_active,
                                               int has_active, int active_true) {
+    /* OFF 锁存单调：唯一出口 false+ACTIVE，矛盾 takeover 不得降级释放 */
+    if (current == 3) {
+        return (has_stop && !stop_true && state_active) ? 0 : 3;
+    }
     if (has_stop) {
         if (stop_true) {
+            if (state_off) return 3;   /* OFF 优先于 takeover（矛盾取最严） */
             if (takeover) return 1;
-            if (state_off) return 3;
             return 2;
         }
         return state_active ? 0 : current;
@@ -146,6 +190,26 @@ static inline int safety_automation_stop_next(int current,
     }
     return current;
 }
+/** tor 消息形态校验（⑭ R3）：只有携带可识别 tor 字段的消息才算 tor
+ *  心跳、才许刷新 mrm_wall_us。空 {}、垃圾字段、字段类型错误
+ *  （active="yes"、automation_stop=1）都不是 tor 流量——旧实现任何可
+ *  解析 JSON 都刷心跳，tor 死后空消息以 >1Hz 到达即可把陈旧升级
+ *  喂活永不触发，与空消息清锁存同族。state 须是 tor 状态机已知值，
+ *  未知字符串不算。旧版 tor 只发 active（bool）仍算形态合格。 */
+static inline int safety_mrm_state_is_known(const char* state) {
+    if (!state) return 0;
+    return strcmp(state, "OFF") == 0 || strcmp(state, "ACTIVE") == 0 ||
+           strcmp(state, "TOR_REQUESTED") == 0 ||
+           strcmp(state, "DRIVER_TAKEOVER") == 0 ||
+           strcmp(state, "MRM") == 0;
+}
+static inline int safety_mrm_message_is_tor_shaped(int has_active_bool,
+                                                   int has_stop_bool,
+                                                   int has_takeover_bool,
+                                                   int state_known) {
+    return has_active_bool || has_stop_bool || has_takeover_bool || state_known;
+}
+
 /** mrm 心跳陈旧（tor 曾发布后死亡）：当前为 0 时升级为 2（MRM 下限）；
  *  已锁存 1/3 保持；从未收到（pipeline 无 tor）不升级。 */
 static inline int safety_automation_stop_effective(int current,
@@ -221,7 +285,8 @@ SafetyArbiterCmd safety_arbiter_apply(const SafetyArbiterCmd* rule_cmd,
  *   model_conf < conf_min（或 NaN）→ 直接返回规则命令并标记干预。
  * 规则主干本身无置信度概念，传 1.0；模型用 inference 的 pred_conf。
  * conf_min == 0 表示关闭置信度门（仅旧入口 safety_arbiter_apply 用）；
- * conf_min 非有限或 >1 视为配置不可信，整帧回退规则（不得静默关门）。
+ * conf_min 非有限、<0 或 >1 视为配置不可信，整帧回退规则（不得静默
+ * 关门——负值与 NaN 同罪，配置层已拒 <=0，仲裁层口径须一致）。
  */
 SafetyArbiterCmd safety_arbiter_apply_ex(const SafetyArbiterCmd* rule_cmd,
                                          const SafetyArbiterCmd* model_cmd,

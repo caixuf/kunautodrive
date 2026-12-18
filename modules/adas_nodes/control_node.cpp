@@ -162,6 +162,7 @@ struct ControlContext {
     double stuck_timer{0};          /* 近乎静止的累计时间 (秒) */
     double speed_zero_timer{0};     /* 全域速度死锁: 无论 y 位置, 速度持续为0的累计时间 (秒) */
     double mrm_stall_us{0};         /* MRM 停稳累计时长 (us)，停稳 3s 自动恢复降级 */
+    uint64_t last_recover_blocked_log_us{0}; /* 恢复被挡日志限频戳（墙钟） */
 
     uint32_t cycle{0};
 
@@ -201,14 +202,22 @@ struct ControlContext {
 
 ControlContext g;
 
-/* 停稳恢复门（⑭ R2，对齐 ③ recover 门禁口径）：旧实现停稳 3s 无条件
- * degrade_clear()——不看原因、清心跳表，死节点也能被清掉，与 ③ 的
- * 按来源记账/恢复分权正面冲突。本分支没有 ③ 的 degrade_recover_stalled
- * API（③ 文件不在本刀范围），先在调用侧加门，合并时以 ③ 的
- * degrade_recover_stalled(now) 替换本函数体、门逻辑不变：
+/* 停稳恢复门（⑭ R2 对齐 ③ recover 门禁口径，R3 钉死合并顺序）：
+ * 旧实现停稳 3s 无条件 degrade_clear()——不看原因、清心跳表，死节点
+ * 也能被清掉，与 ③ 的按来源记账/恢复分权正面冲突。本分支没有 ③ 的
+ * degrade_recover_stalled API（③ 文件不在本刀范围），先在调用侧加门。
+ *
+ * ⚠️ 合并顺序（两席 R2 硬项，不得单独合并宣称对齐完成）：本函数体内
+ * 仍是无条件 degrade_clear()（清全部等级+心跳表），collision 原因时
+ * 不查心跳表直接全清——在本分支单 reason 模型内自洽，但 ③ 已改按
+ * 来源记账。⑭ 必须与 ③ 同批合并（或 ③ 先合），合并时当场以 ③ 的
+ * degrade_recover_stalled(now) 替换本函数体，并回归「collision 停稳
+ * 不清心跳类降级」；⑭ 先于 ③ 单独合并 = 把 degrade_clear 以"已对齐"
+ * 名义带回主线、③ 门禁被绕回，禁止。
  *  - collision 原因：停稳即可恢复（MRM 完成清 collision，③ 同口径）；
- *  - 其余原因：supervisor 表非空且全部节点心跳新鲜（未 timed_out/lost）
- *    才许清；死节点在场时拒绝并保持降级（fail-closed，车保持停稳）。
+ *  - 其余原因：supervisor 表非空且全部节点心跳新鲜（未 timed_out/lost
+ *    且 age <= SAFETY_HEARTBEAT_FRESH_MAX_AGE_MS）才许清；死节点在场
+ *    时拒绝并保持降级（fail-closed，车保持停稳）。
  * 心跳表时基在本分支是逻辑时钟（③ 已切 monotonic），age 用同一口径读。
  * 多进程模式下本进程表可能只有自己——跨进程可见性是 ③ 登记项。 */
 static bool degrade_recover_stalled_gated(int degrade_reason) {
@@ -219,13 +228,27 @@ static bool degrade_recover_stalled_gated(int degrade_reason) {
         if (n <= 0) return false;  /* 空表不新鲜 */
         for (int i = 0; i < n; i++) {
             if (nodes[i].timed_out || nodes[i].lost || nodes[i].age_ms < 0 ||
-                nodes[i].age_ms > 650) {
+                nodes[i].age_ms > SAFETY_HEARTBEAT_FRESH_MAX_AGE_MS) {
                 return false;
             }
         }
     }
     degrade_clear();
     return true;
+}
+
+/* 恢复被门挡住是持续状态：限频打日志（首打 + 每 5s），不得每控制
+ * 周期（20Hz）刷屏淹没真故障。恢复成功时清戳，下一段被挡重新首打。 */
+static void log_recover_blocked(int level, int reason) {
+    const uint64_t now_us = clock_now_monotonic_wall_us();
+    if (!safety_log_rate_limit_due(now_us, g.last_recover_blocked_log_us,
+                                   SAFETY_LOG_RATE_LIMIT_US)) {
+        return;
+    }
+    g.last_recover_blocked_log_us = now_us;
+    LOG_WARN("control",
+             "MRM auto-recover(L%d) blocked: heartbeat not all fresh (reason=%d)",
+             level, reason);
 }
 
 static double steer_limit_for_speed(double speed_mps, double max_lateral_accel_mps2) {
@@ -916,14 +939,13 @@ protected:
                                     degrade_action.degrade_reason)) {
                                 g.mrm_stall_us = 0;
                                 g.integral = 0;
+                                g.last_recover_blocked_log_us = 0;
                                 LOG_WARN("control",
                                          "MRM auto-recover(L3): stalled 3s at spd=%.1f — degrade cleared",
                                          g.current_speed);
                             } else {
                                 /* 死节点在场：保持降级与停稳计时，恢复后重试 */
-                                LOG_WARN("control",
-                                         "MRM auto-recover(L3) blocked: heartbeat not all fresh (reason=%d)",
-                                         degrade_action.degrade_reason);
+                                log_recover_blocked(3, degrade_action.degrade_reason);
                             }
                         }
                     } else {
@@ -940,13 +962,12 @@ protected:
                                     degrade_action.degrade_reason)) {
                                 g.mrm_stall_us = 0;
                                 g.integral = 0;
+                                g.last_recover_blocked_log_us = 0;
                                 LOG_WARN("control",
                                          "MRM auto-recover(L2): stalled 3s at spd=%.1f — degrade cleared",
                                          g.current_speed);
                             } else {
-                                LOG_WARN("control",
-                                         "MRM auto-recover(L2) blocked: heartbeat not all fresh (reason=%d)",
-                                         degrade_action.degrade_reason);
+                                log_recover_blocked(2, degrade_action.degrade_reason);
                             }
                         }
                     } else {
@@ -1532,10 +1553,18 @@ static void on_mrm_request(const Message* msg, void* user_data) {
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
     cJSON* a = cJSON_GetObjectItemCaseSensitive(root, "active");
-    if (cJSON_IsBool(a)) g.mrm_active = cJSON_IsTrue(a) ? 1 : 0;
     cJSON* stop = cJSON_GetObjectItemCaseSensitive(root, "automation_stop");
     cJSON* tk = cJSON_GetObjectItemCaseSensitive(root, "takeover");
     cJSON* st = cJSON_GetObjectItemCaseSensitive(root, "state");
+    /* tor 形态门（⑭ R3，与 safety 同口径）：空 {}/垃圾/类型错误不是
+     * tor 流量，整帧忽略，不动 mrm_active/锁存。 */
+    if (!safety_mrm_message_is_tor_shaped(
+            cJSON_IsBool(a), cJSON_IsBool(stop), cJSON_IsBool(tk),
+            cJSON_IsString(st) && safety_mrm_state_is_known(st->valuestring))) {
+        cJSON_Delete(root);
+        return;
+    }
+    if (cJSON_IsBool(a)) g.mrm_active = cJSON_IsTrue(a) ? 1 : 0;
     /* 与 safety 同口径锁存转移（纯逻辑单源）：空消息/缺字段不得解除
      * 停驶，解除只认 automation_stop=false + state=ACTIVE。control 只
      * 消费"是否停驶"，但状态机必须与 safety 一致，否则两边分叉。 */

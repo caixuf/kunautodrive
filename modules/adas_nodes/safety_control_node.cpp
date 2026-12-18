@@ -240,16 +240,21 @@ void on_fusion(const Message* msg, void*) {
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
-    /* 状态有限性门：空 {} 不得置 has_state；v 缺失/非有限（1e999→Inf）
-     * 整帧拒绝且不刷新新鲜度——Inf 车速曾使 TTC/gap 比较恒假绕过防护，
-     * 陈旧低速曾长期满足机动 4m/s 门。x/y/z/heading 在场时同样须有限。 */
+    /* 状态内容有效性门：空 {} 不得置 has_state；x/y/v/heading 必填且
+     * 有限（fusion 三个发布点均带全四字段），缺字段整帧拒绝且不刷新
+     * 新鲜度——只发 {"v":0} 的流量曾让陈旧位姿长期"新鲜"（⑪⑫ 内容
+     * 新鲜度同口径）。v 另查物理范围 [-50,100]：1e308 有限但不可信，
+     * Inf 车速曾使 TTC/gap 比较恒假绕过防护。z 在场时须有限。 */
     cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "v");
-    bool ok = cJSON_IsNumber(jv) && std::isfinite(jv->valuedouble);
-    const char* opt_keys[] = {"x", "y", "z", "heading"};
-    for (const char* k : opt_keys) {
+    bool ok = cJSON_IsNumber(jv) && std::isfinite(jv->valuedouble) &&
+              jv->valuedouble >= -50.0 && jv->valuedouble <= 100.0;
+    const char* req_keys[] = {"x", "y", "heading"};
+    for (const char* k : req_keys) {
         cJSON* j = cJSON_GetObjectItemCaseSensitive(root, k);
-        if (j && (!cJSON_IsNumber(j) || !std::isfinite(j->valuedouble))) ok = false;
+        if (!cJSON_IsNumber(j) || !std::isfinite(j->valuedouble)) ok = false;
     }
+    cJSON* jz = cJSON_GetObjectItemCaseSensitive(root, "z");
+    if (jz && (!cJSON_IsNumber(jz) || !std::isfinite(jz->valuedouble))) ok = false;
     if (!ok) { cJSON_Delete(root); return; }
     pthread_mutex_lock(&g.state_mutex);
     cJSON* j;
@@ -292,11 +297,20 @@ void on_mrm_request(const Message* msg, void*) {
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
     cJSON* a = cJSON_GetObjectItemCaseSensitive(root, "active");
-    bool active = cJSON_IsBool(a) && cJSON_IsTrue(a);
-    if (cJSON_IsBool(a)) g.mrm_active.store(active);
     cJSON* stop = cJSON_GetObjectItemCaseSensitive(root, "automation_stop");
     cJSON* tk = cJSON_GetObjectItemCaseSensitive(root, "takeover");
     cJSON* st = cJSON_GetObjectItemCaseSensitive(root, "state");
+    /* tor 形态门（⑭ R3）：空 {}/垃圾字段/类型错误不是 tor 流量，整帧
+     * 忽略——不刷心跳、不动锁存。旧实现任何可解析 JSON 都刷
+     * mrm_wall_us，tor 死后空消息 >1Hz 即可喂活陈旧升级永不触发。 */
+    if (!safety_mrm_message_is_tor_shaped(
+            cJSON_IsBool(a), cJSON_IsBool(stop), cJSON_IsBool(tk),
+            cJSON_IsString(st) && safety_mrm_state_is_known(st->valuestring))) {
+        cJSON_Delete(root);
+        return;
+    }
+    bool active = cJSON_IsBool(a) && cJSON_IsTrue(a);
+    if (cJSON_IsBool(a)) g.mrm_active.store(active);
     /* 锁存转移走纯逻辑：空消息/缺字段/旧版 active=false 不得清 1/3，
      * 解除只认 automation_stop=false + state=ACTIVE。 */
     g.automation_stop.store(safety_automation_stop_next(
@@ -644,6 +658,9 @@ protected:
         /* 到达新鲜度/看门狗按 monotonic 墙钟（时基口径见 safety_arbiter.h）：
          * sim 冻结时逻辑时钟停走不得让陈旧/超时永不触发。 */
         uint64_t last_msg_us = clock_now_monotonic_wall_us();
+        const uint64_t run_start_us = last_msg_us;
+        bool ever_received_rule = false;  /* 首帧 rule 到达后启动宽限结束 */
+        bool startup_grace_warned = false;
         SafetyFaultInjection fault_injection;
         safety_fault_injection_init(&fault_injection,
                                     params_.fault_inject_raw_cmd_timeout,
@@ -698,6 +715,7 @@ protected:
                     continue;
                 }
                 if (is_rule) {
+                    ever_received_rule = true;
                     arbiter.last_rule_cmd = parsed;
                     arbiter.last_rule_cmd_us = now_us;
                 } else {
@@ -797,8 +815,24 @@ protected:
                 safety_timeout_watchdog_on_recovered(&timeout_watchdog);
             }
             /* moving fail-closed：状态不新鲜无法证明停稳，按运动中判超时
-             * （control+fusion 双死旧实现永不超时）。新鲜停稳才豁免。 */
-            if (safety_timeout_watchdog_poll(&timeout_watchdog, now_us, last_msg_us,
+             * （control+fusion 双死旧实现永不超时）。新鲜停稳才豁免。
+             * 启动宽限（⑭ R3）：首帧 rule 未到且在 5s 宽限窗内、又未
+             * 证明运动中时，只告警不升 L3——safety 先于 control/fusion
+             * 就绪的启动抖动不得放大成 MRM/OFF 锁存链；宽限有界，
+             * 到期仍无首帧照常升 L3，新鲜状态证明运动中立即判。 */
+            const bool in_startup_grace = safety_startup_grace_active(
+                now_us, run_start_us, ever_received_rule ? 1 : 0,
+                state_is_fresh() ? 1 : 0, cur_speed);
+            if (in_startup_grace && !startup_grace_warned &&
+                now_us - last_msg_us > 2000000ULL) {
+                startup_grace_warned = true;
+                LOG_WARN("safety_control",
+                         "startup grace: no rule cmd yet (%.0fms), "
+                         "suppressing L3 until first frame or grace expiry",
+                         (double)(now_us - run_start_us) / 1000.0);
+            }
+            if (!in_startup_grace &&
+                safety_timeout_watchdog_poll(&timeout_watchdog, now_us, last_msg_us,
                                              state_is_fresh(), cur_speed,
                                              2000000ULL)) {
                 /* 行驶中数据超时 > 2s → L3，并由安全闸门主动下发制动，

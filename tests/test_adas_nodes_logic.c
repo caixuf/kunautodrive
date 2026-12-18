@@ -568,7 +568,7 @@ static void test_arbiter_conf_gate(void) {
     ASSERT_NEAR(out.throttle, 0.8, 1e-6, "high confidence within envelope accepts model");
     ASSERT_EQ(intervened, 0, "no intervention when accepted");
 
-    /* conf_min<=0 关闭置信度门（旧行为） */
+    /* conf_min==0 关闭置信度门（旧入口兼容；负值是配置不可信，见 R3） */
     out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.0, 0.0, &intervened);
     ASSERT_NEAR(out.throttle, 0.8, 1e-6, "conf gate off must accept model throttle");
 
@@ -755,6 +755,86 @@ static void test_automation_stop_latch_r2(void) {
     unsigned long long packed = safety_evidence_pack(1, 123456789ULL);
     ASSERT_EQ(safety_evidence_maneuver(packed), 1, "evidence pack maneuver");
     ASSERT(safety_evidence_wall_us(packed) == 123456789ULL, "evidence pack timestamp");
+    PASS();
+}
+
+/* ⑭ R3 负例：两席 R2 亲跑/代码亲核绕过路径必须被拒。 */
+static void test_safety_r3_tor_shape_grace_conf(void) {
+    TEST("safety R3: tor 形态门 + OFF 锁存单调 + 启动宽限 + conf_min 负值 + 日志限频");
+    /* tor 形态：空/垃圾/类型错误不算心跳，合法字段才算 */
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,0,0), 0,
+              "empty/garbage mrm must not refresh tor heartbeat");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,0,0,0), 1,
+              "legacy active-only tor is shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1,0,0), 1,
+              "automation_stop bool is shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0,0,1), 1,
+              "known state string is shaped");
+    ASSERT_EQ(safety_mrm_state_is_known("ACTIVE"), 1, "ACTIVE known");
+    ASSERT_EQ(safety_mrm_state_is_known("OFF"), 1, "OFF known");
+    ASSERT_EQ(safety_mrm_state_is_known("DRIVER_TAKEOVER"), 1, "TAKEOVER known");
+    ASSERT_EQ(safety_mrm_state_is_known("garbage"), 0, "unknown state not tor");
+    ASSERT_EQ(safety_mrm_state_is_known(NULL), 0, "NULL state not tor");
+    ASSERT_EQ(safety_mrm_state_is_known("active"), 0, "case-sensitive state");
+
+    /* OFF 锁存单调：矛盾 takeover 不得把 3 降回 1 释放全刹 */
+    ASSERT_EQ(safety_automation_stop_next(3, 1,1, 1,0,0, 1,0), 3,
+              "takeover msg must not clear OFF latch");
+    ASSERT_EQ(safety_automation_stop_next(3, 1,1, 1,1,0, 1,0), 3,
+              "takeover+OFF keeps OFF latch");
+    ASSERT_EQ(safety_automation_stop_next(3, 1,1, 0,0,0, 1,1), 3,
+              "MRM msg must not downgrade OFF latch");
+    ASSERT_EQ(safety_automation_stop_next(3, 1,0, 0,0,1, 1,0), 0,
+              "false+ACTIVE is the only OFF exit");
+    /* 进入侧矛盾信号取最严：takeover+state=OFF -> 3 不是 1 */
+    ASSERT_EQ(safety_automation_stop_next(0, 1,1, 1,1,0, 1,0), 3,
+              "takeover+OFF entry resolves to OFF (most restrictive)");
+    ASSERT_EQ(safety_automation_stop_next(1, 1,1, 1,1,0, 1,0), 3,
+              "takeover state + OFF entry escalates to OFF");
+
+    /* 启动宽限：首帧前窗内抑制、到期不抑制、首帧后不抑制、
+     * 新鲜状态证明运动中不享宽限 */
+    const unsigned long long t0 = 10000000ULL;
+    ASSERT_EQ(safety_startup_grace_active(t0 + 3000000ULL, t0, 0, 0, 0.0), 1,
+              "startup grace suppresses L3 before first frame");
+    ASSERT_EQ(safety_startup_grace_active(t0 + SAFETY_STARTUP_GRACE_US, t0, 0, 0, 0.0), 0,
+              "grace expiry: absent control still escalates");
+    ASSERT_EQ(safety_startup_grace_active(t0 + 3000000ULL, t0, 1, 0, 0.0), 0,
+              "after first frame no grace");
+    ASSERT_EQ(safety_startup_grace_active(t0 + 3000000ULL, t0, 0, 1, 5.0), 0,
+              "proven moving gets no grace");
+    ASSERT_EQ(safety_startup_grace_active(t0 + 3000000ULL, t0, 0, 1, 0.1), 1,
+              "fresh stalled within grace");
+    ASSERT_EQ(safety_startup_grace_active(t0 - 1, t0, 0, 0, 0.0), 0,
+              "clock rollback no grace");
+
+    /* conf_min 负值不得静默关门（评审探针 conf_min=-1,conf=0 采纳油门） */
+    SafetyArbiterCmd rule = make_cmd(0.5, 0.0, 0.0, 1);
+    SafetyArbiterCmd model = make_cmd(0.8, 0.0, 0.0, 1);
+    int intervened = 0;
+    SafetyArbiterCmd out = safety_arbiter_apply_ex(
+        &rule, &model, 1, 0, 0.0, -1.0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6,
+                "negative conf_min must fall back, not disable gate");
+    ASSERT_EQ(intervened, 1, "negative conf_min counts as intervention");
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.0, -0.001, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "any negative conf_min falls back");
+    /* conf_min==0 旧入口关门语义保留 */
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.0, 0.0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.8, 1e-6, "conf_min==0 legacy gate-off kept");
+
+    /* 日志限频：首打、窗内抑制、到期再打、回拨到期 */
+    ASSERT_EQ(safety_log_rate_limit_due(1000000ULL, 0, SAFETY_LOG_RATE_LIMIT_US), 1,
+              "first blocked log due");
+    ASSERT_EQ(safety_log_rate_limit_due(2000000ULL, 1000000ULL,
+                                        SAFETY_LOG_RATE_LIMIT_US), 0,
+              "within rate-limit window suppressed");
+    ASSERT_EQ(safety_log_rate_limit_due(1000000ULL + SAFETY_LOG_RATE_LIMIT_US,
+                                        1000000ULL, SAFETY_LOG_RATE_LIMIT_US), 1,
+              "after window due again");
+    ASSERT_EQ(safety_log_rate_limit_due(500ULL, 1000000ULL,
+                                        SAFETY_LOG_RATE_LIMIT_US), 1,
+              "clock rollback due");
     PASS();
 }
 
@@ -2890,6 +2970,7 @@ int main(void) {
     test_arbiter_r2_range_and_light_brake();
     test_timeout_watchdog_latch_r2();
     test_automation_stop_latch_r2();
+    test_safety_r3_tor_shape_grace_conf();
     test_pwm_nonfinite_fail_closed();
 
     printf("\n═══ Trajectory Swept Collision Check (W3) ═══\n");

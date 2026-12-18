@@ -94,8 +94,9 @@ SafetyArbiterCmd safety_arbiter_apply_ex(const SafetyArbiterCmd* rule_cmd,
 
     /* 0. 置信度门（方向四）：模型自评不足 → 回退规则主干，算一次干预。
      *    NaN 视为不可判定（拒绝）；conf_min==0 关闭此门（仅旧入口）；
-     *    conf_min 非有限/>1 是配置不可信，整帧回退，不得静默关门。 */
-    if (!isfinite(conf_min) || conf_min > 1.0 ||
+     *    conf_min 非有限/<0/>1 是配置不可信，整帧回退，不得静默关门
+     *    （负值曾使 model_conf<conf_min 恒假，置信度门被静默关闭）。 */
+    if (!isfinite(conf_min) || conf_min < 0.0 || conf_min > 1.0 ||
         (conf_min > 0.0 && (!isfinite(model_conf) || model_conf < conf_min))) {
         if (out_intervened) *out_intervened = 1;
         return *rule_cmd;
