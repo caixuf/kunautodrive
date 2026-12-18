@@ -152,7 +152,10 @@ def cmake_glob_clears_strict(pat: str) -> bool:
     （含反斜杠）字面——本地 cmake 3.28 实测逐项对账：
     [^X]/[!X]/[]K]/[K-]/[-K]/[K-M] 清，[^K]/[!K]/[^]K]/
     [A-J]/\\K/[[:alpha:]]/[Z-A] 不清。变量名大小写敏感，
-    调用方按各自口径决定是否先 upper。"""
+    pattern 必须按运行时大小写原样喂入，调用方不许
+    upper/lower 归一（R22 双席：ps1 面 .upper() 把
+    [^k] 抬成 [^K]，小写取反类整段逃逸、[a-z] 反向
+    误报——宿主语言大小写不敏感不等于被判参数不敏感）。"""
     out, i, n = [], 0, len(pat)
     while i < n:
         ch = pat[i]
@@ -742,9 +745,18 @@ def main() -> int:
                     # shell 转义 glob（-U KUN_\* 传给 cmake 的是
                     # 字面 KUN_*）：去转义后按 cmake glob 语义
                     # 判定（R8 可靠性 G1、R21 取反拼写对账）。
-                    pat_unesc = pat.replace("\\*", "*") \
-                        .replace("\\?", "?")
-                    if cmake_glob_clears_strict(pat_unesc):
+                    # R22 可靠性：转义是通用 \X -> X，不只
+                    # \*/\?——-U\[^X]UN… / -U\KUN… /
+                    # -U[^X]UN_STRICT_DEP\S 运行时 pattern
+                    # 与明文同值，只解两字符整段逃逸。引号
+                    # 已剥、无法区分单引号内字面反斜杠时按
+                    # fail-safe 解（合法 -UOTHER_* 不受影响）。
+                    # pattern 含 $/反引号（变量/命令替换展开
+                    # 不可核实）与 ps1 面同口径 fail-closed：
+                    # -U$pat 展开值可以是任意 glob。
+                    pat_unesc = re.sub(r"\\(.)", r"\1", pat)
+                    if "$" in pat or "`" in pat \
+                            or cmake_glob_clears_strict(pat_unesc):
                         probs.append(
                             f"{label} configure unsets strict "
                             f"(-U {pat}): {seg[:90]}")
@@ -1101,7 +1113,17 @@ def main() -> int:
             值回填成引号元素而非空字面量，分开元素
             "-U","*" 任一半换 here-string 元素同结论，
             裸 -U 元素（下一元素不在同一表达式、或为
-            splat/变量）fail-closed。"""
+            splat/变量）fail-closed。
+            R22 双席：判定输入不许被调用方改样——
+            pattern 按运行时大小写原样判定（.upper()
+            把 [^k]/[^a-z]/[!k] 小写取反类抬成清不到
+            的大写类整段逃逸，[a-z]/kun_strict_deps
+            反向误报；cmake 变量名大小写敏感）；裸
+            -U 邻接 pattern 为 splat（cmake "-U"
+            @strictArgs/@cfgArgs）fail-closed，邻接
+            跳过集不许吃掉 splat 的 @ 把 pattern 洗成
+            变量名（数组字面量 @("OTHER_VAR") 仍按
+            元素判定，清无关变量不误报）。"""
 
             probs = []
 
@@ -1155,10 +1177,30 @@ def main() -> int:
                         # 符/数组括号看下一元素（@("-U") +
                         # @("*")、@("-U") + $strictArgs
                         # 同口径，pattern 是 splat/变量即
-                        # 不可核实）。
-                        _m2 = re.match(
-                            r"[\s\"',)+@(]*(" + _tok + r"+)",
-                            s[_m.end():])
+                        # 不可核实）。R22 架构：跳过集不许
+                        # 含 @——cmake "-U" @strictArgs 的
+                        # @ 被吃掉后 pattern 退化为变量名
+                        # strictArgs 做 glob 判定恒不清，
+                        # 运行时 -U 吞掉展开的第一个元素
+                        # （-DKUN_STRICT_DEPS=ON）strict
+                        # 永不设置。数组字面量 @(...) 是
+                        # 元素容器照常剥开看元素；@ 后不
+                        # 跟 ( 即 splat，pattern 不可核实
+                        # fail-closed（@strictArgs/@cfgArgs
+                        # 不因名字已知放行）。
+                        _rest = s[_m.end():]
+                        while True:
+                            _rest = _rest.lstrip(" \t\"',)+")
+                            if _rest.startswith("@("):
+                                _rest = _rest[2:]
+                                continue
+                            if _rest.startswith("("):
+                                _rest = _rest[1:]
+                                continue
+                            break
+                        if _rest.startswith("@"):
+                            return True  # splat 当 pattern
+                        _m2 = re.match("(" + _tok + r"+)", _rest)
                         _pat = _m2.group(1) if _m2 else ""
                     if not _pat and _hs:
                         # here-string 内容孤立扫描时裸 -U
@@ -1169,9 +1211,28 @@ def main() -> int:
                             or "@" in _pat \
                             or "\ue000" in _pat:
                         return True  # 裸 -U / pattern 不可核实
-                    if cmake_glob_clears_strict(_pat.upper()):
+                    # R22 双席：pattern 原样判定不许 upper
+                    # ——cmake 变量名大小写敏感，[^k]
+                    # 取反排除小写 k、大写 K 照样匹配
+                    # 真清，upper 后变 [^K] 恰好不清；
+                    # [a-z]/kun_strict_deps 清不到 strict
+                    # 也不许被 upper 误报。与 shell 面
+                    # 同口径（shell 调用方本就不 upper）。
+                    if cmake_glob_clears_strict(_pat):
                         return True
                 return False
+
+            def safe_unset_pat(pat: str) -> bool:
+                # R22：清不到 strict 的 -U pattern 本身不是
+                # strict 提及残留——-Ukun_strict_deps 的
+                # pattern 是小写名，cmake 大小写敏感清不
+                # 到 KUN_STRICT_DEPS，不许被大小写不敏感
+                # 的提及/kun 残留判定误报（upper 误报的
+                # 另一面）。pattern 含 $/@/占位（展开不可
+                # 核实）或真能清 strict 时不豁免。
+                return bool(pat) and "$" not in pat \
+                    and "@" not in pat and "\ue000" not in pat \
+                    and not cmake_glob_clears_strict(pat)
 
             def normalize_backticks(text: str) -> str:
                 """反引号转义归一（R15 双席）：PowerShell 转义符
@@ -1406,9 +1467,31 @@ def main() -> int:
                         # here-string -U* 与引号 "-U*"
                         # 运行时同值、判定同结论。
                         _hs_runtime = _hs.replace("`", "")
+                        # R22：内容整段是清不到 strict 的
+                        # -U pattern（-Ukun_strict_deps）或
+                        # 分开元素的 pattern 本体
+                        # （kun_strict_deps/kun_strict_*，
+                        # glob 判定不清 strict）时，KUN 提及
+                        # 不算残留；strictArgs/cfgArgs/
+                        # Env:KUN 提及照报，能清 strict 的
+                        # pattern 由 forbidden_search 照抓。
+                        _hs_trim = _hs_runtime.strip()
+                        _hs_m = re.fullmatch(
+                            r"-U\s*(\S+)", _hs_trim)
+                        _hs_safe = bool(
+                            (_hs_m and safe_unset_pat(
+                                _hs_m.group(1)))
+                            or (re.fullmatch(
+                                r"[A-Za-z0-9_*?\[\]^!,-]+",
+                                _hs_trim)
+                                and safe_unset_pat(_hs_trim)))
+                        _hs_mention = (
+                            r"strictArgs|cfgArgs|Env:KUN"
+                            if _hs_safe else
+                            r"strictArgs|cfgArgs|"
+                            r"KUN_STRICT_|Env:KUN")
                         if re.search(
-                                r"strictArgs|cfgArgs|"
-                                r"KUN_STRICT_|Env:KUN",
+                                _hs_mention,
                                 _hs_runtime,
                                 re.IGNORECASE | re.MULTILINE) or \
                                 forbidden_search(_hs_runtime, _hs=True) or (
@@ -1678,6 +1761,7 @@ def main() -> int:
                 前缀垃圾、=ON;OFF、Trim 后缀、大小写变体
                 全在此列。"""
                 ok, bad, residual, i, n = 0, False, [], 0, len(text)
+                prev_inner = ""
                 while i < n:
                     ch = text[i]
                     if ch in "\"'":
@@ -1694,8 +1778,34 @@ def main() -> int:
                         if kun_elem.fullmatch(inner):
                             ok += 1
                         elif "kun_strict_deps" in inner.lower():
-                            bad = True
-                        residual.append(" ")
+                            # R22：整元素是清不到 strict 的
+                            # -U pattern（-Ukun_strict_deps）
+                            # 或分开元素 pattern 本体（前一
+                            # 元素/裸 token 是 -U）不算残留；
+                            # -Dkun_strict_deps=ON 等非 -U
+                            # 提及照报。
+                            _im = re.fullmatch(
+                                r"-U\s*(\S+)", inner.strip())
+                            _bare_u = bool(re.search(
+                                r"(?:^|[\s(\[,+])-U\s*$",
+                                "".join(residual)))
+                            if not ((_im and safe_unset_pat(
+                                        _im.group(1)))
+                                    or ((prev_inner == "-U"
+                                         or _bare_u)
+                                        and re.fullmatch(
+                                            r"[A-Za-z0-9_*?"
+                                            r"\[\]^!,-]+",
+                                            inner.strip())
+                                        and safe_unset_pat(
+                                            inner.strip()))):
+                                bad = True
+                        prev_inner = inner.strip()
+                        # 引号 "-U" 元素在残留面留标记，供
+                        # 其后裸 pattern token 邻接判定。
+                        residual.append(
+                            " \x01-U\x01 "
+                            if inner.strip() == "-U" else " ")
                         i = j + 1 if j < n else n
                     else:
                         residual.append(ch)
@@ -1717,6 +1827,15 @@ def main() -> int:
                     r"(?=$|\s)")
                 rest, cnt = tok.subn(" ", rest)
                 ok += cnt
+                # R22：裸 -U pattern token（-Ukun_strict_deps
+                # / -U kun_strict_deps / 引号 "-U" 后裸
+                # pattern）清不到 strict 时不算残留。
+                def _sub_safe_unset(_m):
+                    return " " if safe_unset_pat(
+                        _m.group(1)) else _m.group(0)
+                rest = re.sub(
+                    r"(?:(?<![^\s(\[,+])-U\s*|\x01-U\x01\s+)"
+                    r"([^\s]+)", _sub_safe_unset, rest)
                 if "kun_strict_deps" in rest.lower():
                     bad = True
                 return ok, bad
@@ -2090,6 +2209,17 @@ def main() -> int:
             "KUN_STRICT_DEPS=OFF cmake -S . -B b -DKUN_STRICT_DEPS=ON",
             # R9 残面：转义 glob、cmake3/$CMAKE 命令名。
             r"cmake -S . -B b -DKUN_STRICT_DEPS=ON -U KUN_\*",
+            # R22 可靠性：通用反斜杠转义（只解 \*/\? 时
+            # 整段逃逸）与变量/命令替换 pattern 不可核实。
+            r"cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            r"-U\[^X]UN_STRICT_DEPS",
+            r"cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            r"-U\KUN_STRICT_DEPS",
+            r"cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            r"-U[^X]UN_STRICT_DEP\S",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U$pat",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U $pat",
+            'cmake -S . -B b -DKUN_STRICT_DEPS=ON -U"$pat"',
             "cmake3 -S . -B b",
             "$CMAKE -S . -B b",
             "${CMAKE} -S . -B b",
@@ -2106,6 +2236,14 @@ def main() -> int:
             # R8 合法形态不误报：-U 无关变量、引号 ON、已知 toolchain。
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON -UOTHER_VAR",
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON -U 'OTHER_*'",
+            # R22：大小写敏感合法 pattern（排除 K / 小写
+            # 类清不到 strict）不误报，shell/ps1 同口径。
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U[^K]UN_STRICT_DEPS",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-U[a-z]UN_STRICT_DEPS",
+            "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
+            "-Ukun_strict_deps",
             'cmake -S . -B b "-DKUN_STRICT_DEPS=ON"',
             "cmake -S . -B b -DKUN_STRICT_DEPS=ON "
             "-DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake",
@@ -2800,7 +2938,35 @@ def main() -> int:
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 '$cfgArgs = @("-U[K,]UN_STRICT_DEPS") '
                 '+ $strictArgs\n'
-                'cmake @cfgArgs\n']:
+                'cmake @cfgArgs\n',
+                # R22 双席：小写取反类（pattern 被 upper
+                # 抬成大写类整段逃逸），引号/here-string/
+                # 分开元素全抓；裸 -U pattern 为 splat
+                # （邻接跳过集吃 @ 洗成变量名）全抓。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U[^k]UN_STRICT_DEPS") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U[^a-z]UN_STRICT_DEPS") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U[!k]UN_STRICT_DEPS") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @(@"\n-U[^k]UN_STRICT_DEPS\n"@) '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U", "[^k-m]UN_STRICT_DEPS") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake "-U" @strictArgs\n',
+                '$cfgArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                'cmake "-U" @cfgArgs\n']:
             if not ps1_strict_problems(bad_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner missed bypass form: {bad_ps1!r}")
@@ -2949,7 +3115,31 @@ def main() -> int:
                 '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
                 '$cfgArgs = @(@"\n-U\n"@, "OTHER_VAR") '
                 '+ $strictArgs\n'
-                'cmake @cfgArgs\n']:
+                'cmake @cfgArgs\n',
+                # R22：大小写敏感合法 pattern（[^Kk] 排除
+                # 大小写 K、[a-z]/小写名清不到 strict，
+                # upper 口径下反向误报）与分开元素经数组
+                # 字面量清无关变量、cmake 双 splat 正常
+                # 使用，均不误报。
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U[^Kk]UN_STRICT_DEPS") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U[a-z]UN_STRICT_DEPS") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-Ukun_strict_deps") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-U") + @("OTHER_VAR") '
+                '+ $strictArgs\n'
+                'cmake @cfgArgs\n',
+                '$strictArgs = @("-DKUN_STRICT_DEPS=ON")\n'
+                '$cfgArgs = @("-S", ".") + $strictArgs\n'
+                'cmake @strictArgs @cfgArgs\n']:
             if ps1_strict_problems(good_ps1, "synth.ps1"):
                 problems.append(
                     f"ps1 scanner false-positive: {good_ps1!r} "
