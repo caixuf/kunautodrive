@@ -183,7 +183,20 @@ Scheduler* scheduler_create(const SchedulerConfig* config);
  * attempt fails, a waiter takes over the retry (each caller
  * attempts at most once).  Destroy from a worker/monitor thread
  * cannot join itself: it leaks loudly and a later external
- * destroy retries.  If drive release fails after sealing, the
+ * destroy retries.  Destroy while a choreo detach wait is in
+ * flight (a bus switch/prune unsubscribing and waiting for an
+ * in-flight dispatch) is refused loudly without taking the
+ * claim: the scheduler stays fully usable, the switch/prune
+ * settles normally, and destroy is retried afterwards.  This
+ * includes destroy called from a user callback in the very
+ * dispatch the detach is waiting on -- taking the claim there
+ * would ring the pre-free handshake (which waits for the
+ * detach caller to leave) against the detach wait (which
+ * waits for this dispatch to return).  Symmetrically, a
+ * detach that would start after a destroy claim is held is
+ * deferred instead of waiting (its slot stays on the books,
+ * a switch does not publish), so claim and detach wait never
+ * overlap.  If drive release fails after sealing, the
  * scheduler is terminal (all entries refuse) and only a destroy
  * retry is allowed. */
 void scheduler_destroy(Scheduler* scheduler);
@@ -277,7 +290,12 @@ int scheduler_run_loop(Scheduler* sched);
  * the switch publishes, and a switch superseded by a
  * concurrent publish abandons its own publish (last publish
  * wins).  Once concurrent calls settle, each desired topic
- * has exactly one subscription on the published bus. */
+ * has exactly one subscription on the published bus.  A
+ * scheduler_destroy() call that arrives while such a detach
+ * wait is in flight -- including from a user callback in the
+ * dispatch being waited on -- is refused loudly without
+ * taking the destroy claim (see scheduler_destroy); the
+ * switch/prune settles and destroy is retried afterwards. */
 void scheduler_set_choreo_bus(Scheduler* sched, MessageBus* bus);
 
 /** Stop the scheduler and join its monitor and worker threads.

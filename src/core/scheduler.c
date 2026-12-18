@@ -71,6 +71,17 @@
  *     回来对账：窗口内新订阅下一轮 detach 后才发布、失败槽
  *     恢复账面或进 orphan 账重试、被并发切换抢先发布则放弃
  *     本次发布（最后发布者胜，settle 恰一份）。
+ * R10 收口（两席 9.0/8.9）：
+ *   - detach 等待与回调内 destroy 不成环：detach 的
+ *     in_flight 等待登记 detach_waiters，destroy claim 与
+ *     detach 等待入口在 lifecycle_mutex 下互斥判定——已有
+ *     detach 在等 dispatch 时 destroy 显式拒绝（不取 claim、
+ *     调度器保持可用、settle 后重试），destroy 已 claim 后
+ *     新 detach 不再进入等待（槽恢复账面/进 orphan 账、
+ *     切换不发布）。pre-free 握手等全部已进入 API 离开，
+ *     其中正包括等这个 dispatch 的 detach 调用，回调内
+ *     destroy 若取 claim 等握手即与 detach 互等成环；终局
+ *     API 同样要对「等待者正是被等待的 dispatch」对账。
  * R3 收口（两席 8.7/8.5）:
  *   - DISPATCH execute 中 unregister 显式 ERR_BUSY 无副作用；
  *     OBSERVE 运行中注销只 detach，转 DISPATCH 被 task 侧
@@ -291,6 +302,7 @@ struct Scheduler {
     atomic_bool      destroy_sealed;      /**< entries collected; terminal, destroy-retry only */
     int              destroy_inflight;    /**< under lifecycle_mutex; threads inside destroy */
     int              api_inflight;        /**< under lifecycle_mutex; threads inside any public API (R5 pre-free handshake) */
+    int              detach_waiters;      /**< under lifecycle_mutex; threads in a choreo detach in-flight wait (R10: destroy claim refused while >0) */
     bool             destroy_done;        /**< under lifecycle_mutex; winner finished, pre-free */
     pthread_t        destroy_owner;       /**< under lifecycle_mutex */
     bool             destroy_owner_valid; /**< under lifecycle_mutex */
@@ -604,6 +616,31 @@ static bool scheduler_destroy_impl(Scheduler* sched) {
                 pthread_cond_broadcast(&sched->lifecycle_cv);
                 pthread_mutex_unlock(&sched->lifecycle_mutex);
                 return false;  /* own attempt already failed loudly */
+            }
+            if (sched->detach_waiters > 0) {
+                /* R10: a choreo detach (switch/prune) is waiting
+                 * for an in-flight dispatch to finish.  Taking
+                 * the claim here can deadlock: the pre-free
+                 * handshake waits for every entered API caller
+                 * to leave, including that detach caller, while
+                 * the detach waits for the dispatch -- and if
+                 * this destroy call is itself made from a user
+                 * callback in that dispatch, each side waits on
+                 * the other forever.  Refuse loudly without
+                 * taking the claim (scheduler stays fully
+                 * usable, the detach settles normally); retry
+                 * destroy after the switch/prune settles.  The
+                 * detach entry gate is the mirror image: once a
+                 * destroy claim is held, no new detach wait
+                 * starts (detach_choreo_slot defers), so claim
+                 * and detach wait can never overlap. */
+                sched->destroy_inflight--;
+                pthread_cond_broadcast(&sched->lifecycle_cv);
+                pthread_mutex_unlock(&sched->lifecycle_mutex);
+                fprintf(stderr, "[scheduler] destroy refused: "
+                        "choreo detach wait in flight, retry "
+                        "after switch/prune settles\n");
+                return false;
             }
             atomic_store(&sched->destroying, true);
             sched->destroy_owner = pthread_self();
@@ -1653,12 +1690,39 @@ static void choreo_trigger_callback_impl(const Message* msg, void* user_data) {
  * lock across the wait deadlocks against the very dispatch
  * being waited on (R9; the dispatch thread itself is exempt
  * from the wait, its snapshotted callback drops on the
- * generation check).  Returns false only when unsubscribe
- * keeps reporting success without detaching (pathological
- * bus): the caller keeps the slot on the books and retries
- * later. */
-static bool detach_choreo_slot(MessageBus* bus, const ChoreoSubSlot* slot,
+ * generation check).  Returns false when unsubscribe keeps
+ * reporting success without detaching (pathological bus), or
+ * when the wait is deferred because a destroy claim landed
+ * first (R10, below): the caller keeps the slot on the books
+ * (restore/orphan reconcile) and retries later. */
+static bool detach_choreo_slot(Scheduler* sched, MessageBus* bus,
+                               const ChoreoSubSlot* slot,
                                const char* what) {
+    /* R10 detach/destroy gate, mirror of the destroy claim
+     * check: registering as a detach waiter and checking for
+     * a destroy claim are one lifecycle_mutex unit, as are
+     * taking the claim and checking detach_waiters, so a
+     * detach in-flight wait and a destroy claim can never
+     * overlap.  Without this, a destroy called from a user
+     * callback in the dispatch being waited on takes the
+     * claim and its pre-free handshake waits for this detach
+     * caller to leave, while this wait waits for that
+     * dispatch to return -- a deterministic ring.  If destroy
+     * claimed first, defer: do not enter the wait at all, the
+     * slot reconciles back onto the books (still subscribed,
+     * generation revalidated) or the orphan books, a switch
+     * does not publish, and the handshake can proceed. */
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    if (sched_destroying(sched)) {
+        pthread_mutex_unlock(&sched->lifecycle_mutex);
+        fprintf(stderr,
+                "[scheduler:choreo] detach '%s' (%s) deferred: "
+                "destroy in flight, slot kept on the books\n",
+                slot->topic, what);
+        return false;
+    }
+    sched->detach_waiters++;
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
     int removed = 0;
     while (message_bus_unsubscribe_ex(bus, slot->topic,
                                       choreo_trigger_callback,
@@ -1666,6 +1730,10 @@ static bool detach_choreo_slot(MessageBus* bus, const ChoreoSubSlot* slot,
         removed++;
         if (removed > MSG_BUS_MAX_SUBSCRIBERS) break;
     }
+    pthread_mutex_lock(&sched->lifecycle_mutex);
+    sched->detach_waiters--;
+    pthread_cond_broadcast(&sched->lifecycle_cv);
+    pthread_mutex_unlock(&sched->lifecycle_mutex);
     if (removed > MSG_BUS_MAX_SUBSCRIBERS) {
         fprintf(stderr,
                 "[scheduler:choreo] unsubscribe '%s' (%s) did not "
@@ -1706,7 +1774,7 @@ static void detach_batch_outside_sub_lock(
     if (count == 0 || !bus) return;
     pthread_mutex_unlock(&sched->choreo_sub_mutex);
     for (int i = 0; i < count; i++)
-        if (!detach_choreo_slot(bus, &slots[i], what))
+        if (!detach_choreo_slot(sched, bus, &slots[i], what))
             failed[(*failed_count)++] = slots[i];
     pthread_mutex_lock(&sched->choreo_sub_mutex);
 }
@@ -1788,8 +1856,8 @@ static void retry_orphan_detaches(Scheduler* sched) {
     int failed_count = 0;
     pthread_mutex_unlock(&sched->choreo_sub_mutex);
     for (int i = 0; i < count; i++)
-        if (!detach_choreo_slot(orphans[i].bus, &orphans[i].slot,
-                                "orphan retry"))
+        if (!detach_choreo_slot(sched, orphans[i].bus,
+                                &orphans[i].slot, "orphan retry"))
             failed[failed_count++] = orphans[i];
     pthread_mutex_lock(&sched->choreo_sub_mutex);
     if (failed_count > 0) {

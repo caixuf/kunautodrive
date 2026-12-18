@@ -2253,7 +2253,8 @@ static void test_unregister_prunes_dead_topics(void) {
 typedef enum {
     R9_CB_UNREGISTER = 0,
     R9_CB_TRIGGER_ON,
-    R9_CB_SET_BUS
+    R9_CB_SET_BUS,
+    R10_CB_DESTROY
 } R9CallbackAction;
 
 typedef struct {
@@ -2286,6 +2287,9 @@ static void r9_gated_callback(const Message* msg, void* user_data) {
         break;
     case R9_CB_SET_BUS:
         scheduler_set_choreo_bus(args->scheduler, args->target_bus);
+        break;
+    case R10_CB_DESTROY:
+        scheduler_destroy(args->scheduler);
         break;
     }
     atomic_store(&args->action_rc, rc);
@@ -2520,6 +2524,153 @@ static void test_detach_wait_releases_sub_mutex(void) {
     }
 }
 
+/* ── ② R10：detach 等待与回调内 destroy 不成环 ───────────── */
+
+/* Reviewer morphology: an external switch/prune detach waits
+ * for the in-flight dispatch, and the gated user callback in
+ * that dispatch calls scheduler_destroy.  Destroy's pre-free
+ * handshake waits for every entered API caller to leave --
+ * including the detach caller -- while the detach waits for
+ * this dispatch to return: taking the destroy claim there is
+ * a deterministic ring (timeout 124 before the fix).  Destroy
+ * must refuse loudly without taking the claim, the scheduler
+ * stays usable, the switch/prune settles, and a later
+ * external destroy succeeds. */
+typedef struct {
+    Scheduler* scheduler;
+    atomic_int done;
+} R10DestroyArgs;
+
+static void* r10_destroy_thread(void* arg) {
+    R10DestroyArgs* args = (R10DestroyArgs*)arg;
+    scheduler_destroy(args->scheduler);
+    atomic_store(&args->done, 1);
+    return NULL;
+}
+
+static void test_detach_wait_vs_callback_destroy(void) {
+    /* Form 1: external switch A->B detach waits the dispatch;
+     * the gated callback destroys.  Both return, settle on B
+     * with exactly one subscription, scheduler still usable,
+     * external destroy (fixture) then succeeds. */
+    {
+        R9Fixture f;
+        if (!r9_fixture_init(&f, "r10-switch-destroy")) return;
+        R9GatedArgs cb = { .scheduler = f.scheduler,
+                           .action = R10_CB_DESTROY };
+        CHECK(message_bus_subscribe(f.bus_a, "r9/topic",
+                                    r9_gated_callback, &cb) == 0,
+              "subscribe r10 gated callback form1");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[0],
+                                          "r9/topic") == 0,
+              "r10 form1 trigger topic");
+        scheduler_set_choreo_bus(f.scheduler, f.bus_a);
+        R9ExternalArgs ext = { .scheduler = f.scheduler,
+                               .target_bus = f.bus_b, .task_id = -1 };
+        r9_run_gated_race(f.bus_a, "r9/topic", &cb, &ext,
+                          "external switch + callback destroy "
+                          "both return");
+        check_one_trigger(f.scheduler, f.ids[0], f.bus_b, "r9/topic",
+                          "scheduler usable, settle B exactly one "
+                          "after refused callback destroy");
+        check_no_trigger(f.scheduler, f.ids[0], f.bus_a, "r9/topic",
+                         "bus A silent after refused callback "
+                         "destroy");
+        r9_fixture_destroy(&f);  /* external destroy retry succeeds */
+    }
+
+    /* Form 2: external unregister prune detach waits the
+     * dispatch; the gated callback destroys.  Both return,
+     * the pruned topic is detached, the survivor still
+     * triggers, external destroy then succeeds. */
+    {
+        R9Fixture f;
+        if (!r9_fixture_init(&f, "r10-prune-destroy")) return;
+        R9GatedArgs cb = { .scheduler = f.scheduler,
+                           .action = R10_CB_DESTROY };
+        CHECK(message_bus_subscribe(f.bus_a, "r9/topic",
+                                    r9_gated_callback, &cb) == 0,
+              "subscribe r10 gated callback form2");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[0],
+                                          "r9/topic") == 0,
+              "r10 form2 trigger topic");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[1],
+                                          "r9/topic2") == 0,
+              "r10 form2 trigger topic2");
+        scheduler_set_choreo_bus(f.scheduler, f.bus_a);
+        R9ExternalArgs ext = { .scheduler = f.scheduler,
+                               .task_id = f.ids[0] };
+        r9_run_gated_race(f.bus_a, "r9/topic", &cb, &ext,
+                          "external prune + callback destroy "
+                          "both return");
+        CHECK(atomic_load(&ext.rc) == 0,
+              "external unregister succeeds in destroy race");
+        check_publish_delta(f.scheduler, f.ids[0], f.bus_a, "r9/topic",
+                            0, 0, "pruned topic detached after "
+                            "refused callback destroy");
+        check_one_trigger(f.scheduler, f.ids[1], f.bus_a, "r9/topic2",
+                          "survivor triggers after refused "
+                          "callback destroy");
+        r9_fixture_destroy(&f);
+    }
+
+    /* Form 3: external destroy arrives while an external
+     * switch detach waits a parked dispatch.  Destroy must
+     * return refused promptly (not wait for the gate, not
+     * take the claim); after the callback releases, the
+     * switch settles and a destroy retry succeeds. */
+    {
+        R9Fixture f;
+        if (!r9_fixture_init(&f, "r10-destroy-switch")) return;
+        R9GatedArgs cb = { .scheduler = f.scheduler,
+                           .task_id = f.ids[0], .topic = "r9/topic2",
+                           .action = R9_CB_TRIGGER_ON };
+        CHECK(message_bus_subscribe(f.bus_a, "r9/topic",
+                                    r9_gated_callback, &cb) == 0,
+              "subscribe r10 gated callback form3");
+        CHECK(scheduler_choreo_trigger_on(f.scheduler, f.ids[0],
+                                          "r9/topic") == 0,
+              "r10 form3 trigger topic");
+        scheduler_set_choreo_bus(f.scheduler, f.bus_a);
+        int payload = 1;
+        atomic_store(&cb.armed, 1);
+        message_bus_publish(f.bus_a, "r9/topic", "test", &payload,
+                            sizeof(payload));
+        for (int i = 0; i < 5000 && !atomic_load(&cb.entered); i++)
+            usleep(1000);
+        CHECK(atomic_load(&cb.entered), "r10 form3 callback parked");
+        R9ExternalArgs ext = { .scheduler = f.scheduler,
+                               .target_bus = f.bus_b, .task_id = -1 };
+        pthread_t switch_thread;
+        CHECK(pthread_create(&switch_thread, NULL,
+                             r9_external_thread, &ext) == 0,
+              "spawn r10 form3 switch thread");
+        usleep(300000);  /* switch reaches the detach wait */
+        CHECK(!atomic_load(&ext.done),
+              "switch detach waits parked dispatch");
+        R10DestroyArgs dargs = { .scheduler = f.scheduler };
+        pthread_t destroy_thread;
+        CHECK(pthread_create(&destroy_thread, NULL,
+                             r10_destroy_thread, &dargs) == 0,
+              "spawn r10 form3 destroy thread");
+        pthread_join(destroy_thread, NULL);
+        CHECK(atomic_load(&dargs.done) && !atomic_load(&ext.done),
+              "destroy refused promptly during detach wait");
+        atomic_store(&cb.release, 1);
+        pthread_join(switch_thread, NULL);
+        for (int i = 0; i < 5000 && !atomic_load(&cb.done); i++)
+            usleep(1000);
+        CHECK(atomic_load(&ext.done) && atomic_load(&cb.done),
+              "switch and callback settle after refused destroy");
+        check_one_trigger(f.scheduler, f.ids[0], f.bus_b, "r9/topic",
+                          "settle B exactly one after refused "
+                          "external destroy");
+        check_one_trigger(f.scheduler, f.ids[0], f.bus_b, "r9/topic2",
+                          "window topic on B after refused "
+                          "external destroy");
+        r9_fixture_destroy(&f);  /* destroy retry succeeds */
+    }
+}
 
 int main(void) {
     test_classic_priority_and_shedding();
@@ -2555,6 +2706,7 @@ int main(void) {
     test_set_choreo_bus_switch_in_callback();
     test_unregister_prunes_dead_topics();
     test_detach_wait_releases_sub_mutex();
+    test_detach_wait_vs_callback_destroy();
 
     if (failures != 0) {
         fprintf(stderr, "scheduler overload tests: %d failure(s)\n", failures);
