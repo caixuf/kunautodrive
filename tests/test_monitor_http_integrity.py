@@ -991,6 +991,20 @@ def main() -> int:
             #   类型、非 static 函数指针、struct 类型表、
             #   函数内 static 状态全登记；⑮间接调用全形态
             #   ——下标/成员/解引用被调用表达式默认副作用。
+            # R11（R10 两席 8.9/8.9）再收七格：⑯左值拼写
+            #   全集——cast/下标成员/指针算术/解引用括号换
+            #   拼写仍是状态写，目标先剥 cast/括号按基名
+            #   身份判定；⑰容器别名——本地数组/结构体元素
+            #   装参数/成员身份、memcpy(&标量,&成员) 一跳
+            #   不洗白；⑱返回成员指针——helper 返回参数
+            #   成员地址/参数派生指针，调用结果即别名来源，
+            #   解引用写不跨界洗白；⑲宏体——#define 宏体
+            #   同口径扫副作用，对象式宏藏语句引用即污染；
+            #   ⑳安全名单 mutating 名字——__atomic_*/fread/
+            #   fseek/cJSON_Add*/inet_pton/strtod 等按目标
+            #   语义判定，不再按名当只读；㉑括号成员间接
+            #   调用 (ms->handler)()；㉒attribute 全局声明
+            #   剥 __attribute__((...)) 后登记。
             # 危险原语/未登记外部调用污染所在函数，再沿
             # 调用+回调边传递；dispatch 分支 body（扣嵌套）
             # 触到污染即副作用分支。POST 副作用集须恰等于
@@ -1144,6 +1158,23 @@ def main() -> int:
                 "vsnprintf": {"appendf_dyn"},
                 "sprintf": set(), "strcpy": set(),
                 "strncpy": set(), "strcat": set(),
+                # R11：安全名单内 mutating 名字按目标语义
+                # 判定（见 _capability_local_ok），只许本地
+                # 自有目标或逐名登记的现存函数。
+                "fread": {"read_file"}, "fseek": {"read_file"},
+                "ftell": {"read_file"}, "inet_pton": set(),
+                "strtod": set(), "clock_gettime": set(),
+                "poll": set(), "select": set(), "qsort": set(),
+                "deflate": {"gzip_compress"},
+                "deflateInit2": {"gzip_compress"},
+                "deflateEnd": {"gzip_compress"},
+                "va_start": {"appendf_dyn"},
+                "va_copy": {"appendf_dyn"},
+                "FD_SET": set(), "FD_ZERO": set(),
+                "__atomic_add_fetch": {"exec_acquire",
+                                       "exec_release"},
+                "__atomic_sub_fetch": {"exec_acquire",
+                                       "exec_release"},
             }
             # 状态直写登记（R10）：成员/解引用/下标赋值不经
             # 调用也是副作用。现存函数里写参数成员/出参的
@@ -1155,7 +1186,7 @@ def main() -> int:
                 "build_sse_json_dyn", "client_thread_fn",
                 "dashboard_schema_ok", "ensure_heap_buf",
                 "exec_collect", "exec_incident_trace",
-                "exec_python_tool", "gzip_compress",
+                "exec_python_tool", "fresh_bump", "gzip_compress",
                 "handle_client", "handle_sse", "header_value",
                 "json_safe_str", "monitor_server_create",
                 "monitor_server_destroy",
@@ -1173,40 +1204,28 @@ def main() -> int:
                 "server_thread_fn", "sse_flatten_payload",
             }
 
+            _STRIP_RE = _re.compile(
+                r"/\*.*?\*/|/\*.*|//[^\n]*"
+                r'|"(?:\\.|[^"\\])*"'
+                r"|'(?:\\.|[^'\\])*'",
+                _re.S)
+
             def _strip_c(text, keep_strings):
-                out = []
-                i = 0
-                while i < len(text):
-                    if text.startswith("/*", i):
-                        j = text.find("*/", i + 2)
-                        j = len(text) if j < 0 else j + 2
-                        out.append("".join(
-                            "\n" if c == "\n" else " "
-                            for c in text[i:j]))
-                        i = j
-                    elif text.startswith("//", i):
-                        j = text.find("\n", i)
-                        j = len(text) if j < 0 else j
-                        out.append(" " * (j - i))
-                        i = j
-                    elif text[i] in "\"'":
-                        q = text[i]
-                        j = i + 1
-                        while j < len(text):
-                            if text[j] == "\\":
-                                j += 2
-                                continue
-                            if text[j] == q:
-                                j += 1
-                                break
-                            j += 1
-                        seg = text[i:j]
-                        out.append(seg if keep_strings else "".join(
-                            "\n" if c == "\n" else " " for c in seg))
-                        i = j
+                # 注释/字符串剥离（保长保行）：正则 token 扫描
+                # （R11 性能，86 变异形态各跑一遍分析器）。
+                def _blank(seg):
+                    return "".join(
+                        "\n" if c == "\n" else " " for c in seg)
+                out, last = [], 0
+                for _m in _STRIP_RE.finditer(text):
+                    out.append(text[last:_m.start()])
+                    _seg = _m.group(0)
+                    if keep_strings and _seg[0] in "\"'":
+                        out.append(_seg)
                     else:
-                        out.append(text[i])
-                        i += 1
+                        out.append(_blank(_seg))
+                    last = _m.end()
+                out.append(text[last:])
                 return "".join(out)
 
             def _match_delim(code, i, open_c, close_c):
@@ -1352,6 +1371,70 @@ def main() -> int:
                         or name in ("fopen", "freopen",
                                     "open", "openat"))
 
+            def _is_capability(name):
+                # 能力型名字全集（R10+R11）：登记表 + 家族
+                # 形态 __atomic_*/__sync_*/cJSON_Add*，新名字
+                # 不靠逐个枚举才进语义判定。
+                return name in _CAPABILITY_ALLOWED or \
+                    name.startswith(("__atomic_", "__sync_",
+                                     "cJSON_Add"))
+
+            def _capability_local_ok(name, args, ctx):
+                # 目标语义（R11）：mutating 名字作用于本地
+                # 自有目标才不算副作用；出参/流/成员目标
+                # 一律污染。waitpid/join/detach 无本地豁免。
+                if name in ("waitpid", "pthread_join",
+                            "pthread_detach"):
+                    return False
+                if not args:
+                    return False
+                if name == "fread":
+                    return _is_local_target(args[0], ctx) and \
+                        len(args) > 3 and \
+                        _is_local_target(args[3], ctx)
+                if name == "read":
+                    return _is_local_target(args[0], ctx) and \
+                        len(args) > 1 and \
+                        _is_local_target(args[1], ctx)
+                if name in ("inet_pton",):
+                    return len(args) > 2 and \
+                        _is_local_target(args[2], ctx)
+                if name in ("strtod", "clock_gettime"):
+                    # 出参：NULL 或 &本地才算只读面。
+                    _i = 1
+                    return len(args) > _i and (
+                        args[_i] in ("NULL", "0") or
+                        _is_local_target(args[_i], ctx))
+                if name == "select":
+                    return all(
+                        a in ("NULL", "0") or
+                        _is_local_target(a, ctx)
+                        for a in args[1:5]) and len(args) > 1
+                if name == "FD_SET":
+                    return len(args) > 1 and \
+                        _is_local_target(args[1], ctx)
+                return _is_local_target(args[0], ctx)
+
+            def _strip_attributes(text):
+                # 剥 __attribute__((...))/__declspec(...)
+                # （R11）：声明名提取不被 attribute 尾巴带偏。
+                if "__attribute__" not in text and \
+                        "__declspec" not in text:
+                    return text
+                out, i = [], 0
+                while i < len(text):
+                    _m = _re.match(
+                        r"__(?:attribute__|declspec)\s*\(",
+                        text[i:])
+                    if _m:
+                        _open = i + _m.end() - 1
+                        i = _match_delim(text, _open, "(", ")") + 1
+                        out.append(" ")
+                    else:
+                        out.append(text[i])
+                        i += 1
+                return "".join(out)
+
             _OWNED_CALLS = {
                 "open", "fopen", "malloc", "calloc",
                 "cJSON_CreateArray", "cJSON_CreateObject",
@@ -1360,11 +1443,7 @@ def main() -> int:
                 "read_file", "gzip_compress",
             }
 
-            def _func_ctx(body, body_str, sig_params, globals_):
-                # 参数/本地/别名/自有四集（R10）：本地句柄例外
-                # 只认初始化来源为自有（open/fopen/malloc/
-                # read_file/本地数组派生），参数/成员/全局拷贝
-                # 一跳别名不洗白。sig_params 为形参文本。
+            def _sig_params(sig_params):
                 params = set()
                 for _p in _split_args(sig_params):
                     _ids = _re.findall(r"[A-Za-z_]\w*", _p)
@@ -1375,6 +1454,18 @@ def main() -> int:
                         params.add(_ids[-1])
                     elif _ids and "*" in _p:
                         params.add(_ids[-1])
+                return params
+
+            def _func_ctx(body, body_str, sig_params, globals_,
+                          alias_returning=frozenset()):
+                # 参数/本地/别名/自有四集（R10）：本地句柄例外
+                # 只认初始化来源为自有（open/fopen/malloc/
+                # read_file/本地数组派生），参数/成员/全局拷贝
+                # 一跳别名不洗白。sig_params 为形参文本。
+                # R11：容器元素装参数/成员身份、memcpy(&标量,
+                # &成员)、返回成员指针的调用结果，都是别名
+                # 来源，容器一跳/跨函数一跳不洗白。
+                params = _sig_params(sig_params)
                 locals_, arrays = set(), set()
                 for _dm in _re.finditer(
                         r"(?:^|[;{(\n]\s*)"
@@ -1397,20 +1488,96 @@ def main() -> int:
                     locals_.add(_dm.group(1))
                 locals_ -= params
                 alias, owned = set(), set(arrays)
+                # 匹配列表预计算（R11 性能）：86 变异形态各跑
+                # 一遍分析器，regex 扫描不随传播轮次重复。
+                _container_ms = list(_re.finditer(
+                    r"\b([A-Za-z_]\w*)\s*"
+                    r"(\[[^\]]*\])?\s*=\s*\{([^}]*)\}", body))
+                _element_ms = list(_re.finditer(
+                    r"\b([A-Za-z_]\w*)\s*"
+                    r"(\[[^\]]*\]|->\s*[A-Za-z_]\w*"
+                    r"|\.[A-Za-z_]\w*)\s*=(?!=)\s*"
+                    r"(&?\s*[A-Za-z_]\w*"
+                    r"(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
+                    r"\s*;", body))
+                _memcpy_args = [
+                    _call_args(body_str, body, _mm.start())
+                    for _mm in _re.finditer(
+                        r"\b(?:memcpy|memmove)\s*\(", body)]
+                _assign_ms = list(_re.finditer(
+                    r"\b([A-Za-z_]\w*)\s*=(?!=)\s*([^;]+);",
+                    body))
                 # 赋值/初始化传播：RHS 引用参数/成员/全局/别名
                 # 即别名；RHS 是自有调用或只引用本地即自有。
                 for _ in range(4):
-                    for _am in _re.finditer(
-                            r"\b([A-Za-z_]\w*)\s*=(?!=)\s*([^;]+);",
-                            body):
+                    # 容器别名（R11）：本地数组/结构体初始化器
+                    # 或元素赋值装入参数/成员/全局身份，容器
+                    # 本身即别名（close(fds[0])/a[0]->running
+                    # 不再算本地自有）。数据拷贝（下标 RHS/
+                    # 数值/字符串）不算身份装入。
+                    for _cm in _container_ms:
+                        _cname = _cm.group(1)
+                        if _cname not in locals_:
+                            continue
+                        for _el in _split_args(_cm.group(3)):
+                            # 数组元素装成员身份算别名；本地
+                            # 结构体字段数据拷贝不算（字段值
+                            # 拷贝 ubiquitous，身份装入只认
+                            # 裸参数/全局/别名元素）。
+                            if _re.fullmatch(
+                                    r"&?\s*[A-Za-z_]\w*"
+                                    r"(?:\s*(?:->|\.)\s*"
+                                    r"[A-Za-z_]\w*)*", _el) and (
+                                    ("->" in _el and _cm.group(2))
+                                    or set(_re.findall(
+                                        r"[A-Za-z_]\w*", _el)) & (
+                                        params | alias | globals_)
+                                    and "->" not in _el
+                                    and "." not in _el):
+                                alias.add(_cname)
+                                owned.discard(_cname)
+                    for _em in _element_ms:
+                        _ename, _erhs = _em.group(1), _em.group(3)
+                        _subscript = _em.group(2).startswith("[")
+                        if _ename in locals_ and (
+                                ("->" in _erhs and _subscript)
+                                or (set(_re.findall(
+                                    r"[A-Za-z_]\w*", _erhs)) & (
+                                    params | alias | globals_)
+                                    and "->" not in _erhs
+                                    and "." not in _erhs)):
+                            alias.add(_ename)
+                            owned.discard(_ename)
+                    # memcpy(&标量, &成员/参数) 身份一跳（R11）：
+                    # 目标标量此后是别名，close(f) 不洗白。
+                    # 数组数据拷贝不算（char buf 填数据仍自有）。
+                    for _ma in _memcpy_args:
+                        if not _ma or len(_ma) < 2:
+                            continue
+                        _dm = _re.fullmatch(
+                            r"&\s*([A-Za-z_]\w*)", _ma[0])
+                        if _dm and _dm.group(1) in locals_ and (
+                                "->" in _ma[1] or set(_re.findall(
+                                    r"[A-Za-z_]\w*", _ma[1])) & (
+                                    params | alias | globals_)):
+                            alias.add(_dm.group(1))
+                            owned.discard(_dm.group(1))
+                    for _am in _assign_ms:
                         _name, _rhs = _am.group(1), _am.group(2)
                         if _name not in locals_:
                             continue
                         _call = _re.search(
                             r"\b([A-Za-z_]\w*)\s*\(", _rhs)
+                        if _call and _call.group(1) in \
+                                alias_returning:
+                            # 返回成员指针（R11）：调用结果是
+                            # 参数派生别名，*p 写/free(p) 污染。
+                            alias.add(_name)
+                            owned.discard(_name)
+                            continue
                         if _call and _call.group(1) in _OWNED_CALLS:
                             owned.add(_name)
-                            alias.discard(_name)
+                            pass  # 别名粘性（R11）：同名多作用域赋值不洗白
                             continue
                         if _call and _call.group(1) == "fdopen":
                             _a = _call_args(body_str, body,
@@ -1420,7 +1587,7 @@ def main() -> int:
                                     r"[A-Za-z_]\w*", _a[0]) and \
                                     _a[0] in owned:
                                 owned.add(_name)
-                                alias.discard(_name)
+                                pass  # 别名粘性（R11）：同名多作用域赋值不洗白
                             else:
                                 alias.add(_name)
                             continue
@@ -1436,7 +1603,7 @@ def main() -> int:
                                     r"(?:\s*[+\-]\s*\w+)?\s*",
                                     _rhs) and _rhs_ids <= locals_:
                             owned.add(_name)
-                            alias.discard(_name)
+                            pass  # 别名粘性（R11）：同名多作用域赋值不洗白
                 return params, locals_, arrays, alias, owned
 
             def _is_local_target(expr, ctx):
@@ -1459,49 +1626,117 @@ def main() -> int:
                 # 不在此列。
                 return _base in locals_ and _e == _base
 
-            def _state_write_hit(seg, ctx):
-                # 成员/解引用/下标赋值与 ++/--（R10）：目标
-                # 基名是参数/别名/未知即状态写；本地结构体
-                # 字段、本地数组、本地自有指针不误杀。
+            def _target_classify(expr, ctx):
+                # 左值目标分类（R11）：剥 cast/括号/解引用后
+                # 按基名身份判定。返回 True=状态写（基名是
+                # 参数/别名/未知且经成员/下标/解引用/算术
+                # 间接），本地结构体字段/本地数组/本地自有
+                # 指针不误杀；普通变量赋值不是状态写。
                 params, locals_, arrays, alias, owned = ctx
-                def _bad_base(base):
-                    return base in params or base in alias or \
-                        base not in locals_
-                for _m in _re.finditer(
-                        r"\b([A-Za-z_]\w*)\s*(?:->|\.)\s*"
-                        r"[A-Za-z_]\w*(?:\s*\[[^\]]*\])?\s*"
-                        r"(?:\+\+|--|[-+*/%&|^]?=(?![=]))", seg):
-                    if _m.group(0).rstrip().endswith("=") and \
-                            len(_m.group(0)) >= 2 and \
-                            _m.group(0)[-2] in "<>!":
+                e = expr.strip()
+                e = _re.sub(r"^(?:return|else|do)\b\s*", "", e)
+                indirect = False
+                for _ in range(12):
+                    e = e.strip()
+                    if e.startswith("*"):
+                        indirect = True
+                        e = e[1:]
                         continue
-                    if _bad_base(_m.group(1)):
-                        return True
+                    if e.startswith("("):
+                        _close = _match_delim(e, 0, "(", ")")
+                        _inner = e[1:_close].strip()
+                        _rest = e[_close + 1:].strip()
+                        if _rest.startswith(("->", ".", "[")):
+                            # (ms+0)->x / (*ms).x / ((T*)ms)[0]
+                            indirect = True
+                            e = _inner
+                            continue
+                        if not _rest:
+                            e = _inner
+                            continue
+                        if _re.fullmatch(
+                                r"(?:const\s+|unsigned\s+|"
+                                r"signed\s+|struct\s+\w+\s+|"
+                                r"enum\s+\w+\s+)*"
+                                r"[A-Za-z_]\w*(?:\s*\*+)?",
+                                _inner):
+                            e = _rest  # cast 前缀剥掉
+                            continue
+                        e = _inner
+                        continue
+                    break
+                _m = _re.match(r"([A-Za-z_]\w*)", e)
+                if not _m:
+                    return indirect
+                _base, _rest = _m.group(1), e[_m.end():].strip()
+                if _rest.startswith("("):
+                    # *helper(...) 解引用写：调用结果身份
+                    # 未知即状态写，自有调用（malloc 等）除外。
+                    return indirect and _base not in _OWNED_CALLS
+                if _rest.startswith(("->", ".", "[")):
+                    indirect = True
+                if not indirect:
+                    return False
+                return _base in params or _base in alias or \
+                    _base not in locals_
+
+            def _lhs_before(seg, pos):
+                # 赋值/后缀 ++ 的左值文本：向左平衡括号/
+                # 下标扫描，停在语句/逗号/三元边界。
+                _depth, _i = 0, pos
+                while _i > 0:
+                    _c = seg[_i - 1]
+                    if _c in ")]":
+                        _depth += 1
+                    elif _c in "([{":
+                        if _depth == 0:
+                            break
+                        _depth -= 1
+                    elif _depth == 0 and _c not in (
+                            " \t\r\n") and not (
+                            _c.isalnum() or _c in "_.*&+-<>"):
+                        break
+                    _i -= 1
+                return seg[_i:pos]
+
+            def _state_write_hit(seg, ctx):
+                # 成员/解引用/下标赋值与 ++/--（R10+R11）：
+                # cast/下标成员/指针算术/解引用括号换拼写
+                # 仍是状态写，目标分类见 _target_classify。
                 for _m in _re.finditer(
-                        r"(?:^|[;{}(,]\s*|\breturn\s+)"
-                        r"\*\s*([A-Za-z_]\w*)\s*"
-                        r"(?:\+\+|--|[-+*/%&|^]?=(?![=]))", seg):
-                    if _bad_base(_m.group(1)):
+                        r"(?<![=!<>+\-*/%&|^])"
+                        r"(?:<<|>>|[-+*/%&|^])?=(?!=)", seg):
+                    if _target_classify(
+                            _lhs_before(seg, _m.start()), ctx):
                         return True
-                for _m in _re.finditer(
-                        r"\b([A-Za-z_]\w*)\s*\[[^\]]*\]\s*"
-                        r"(?:\+\+|--|[-+*/%&|^]?=(?![=]))", seg):
-                    if _bad_base(_m.group(1)):
+                for _m in _re.finditer(r"\+\+|--", seg):
+                    # 后缀：左值在前；前缀：目标在后。普通
+                    # 变量 ++ 不是状态写（全局另有引用判定）。
+                    if _target_classify(
+                            _lhs_before(seg, _m.start()), ctx):
                         return True
-                for _m in _re.finditer(
-                        r"(?:\+\+|--)\s*(?:\*\s*)?"
-                        r"([A-Za-z_]\w*)\s*(?:->|\.|\[)", seg):
-                    if _bad_base(_m.group(1)):
+                    _after = seg[_m.end():_m.end() + 120]
+                    _am = _re.match(
+                        r"\s*((?:\(\s*\*\s*[A-Za-z_]\w*\s*\)"
+                        r"|\(\s*[A-Za-z_][\w\s\*]*\)\s*"
+                        r"|\*\s*)?[A-Za-z_]\w*"
+                        r"(?:\s*(?:->|\.)\s*[A-Za-z_]\w*"
+                        r"|\s*\[[^\]]*\])*)", _after)
+                    if _am and _target_classify(_am.group(1), ctx):
                         return True
                 return False
 
             def _indirect_call_hit(seg):
-                # 间接调用全形态（R10）：被调用表达式非普通
-                # 标识符（下标/成员/解引用/成员链）即副作用。
+                # 间接调用全形态（R10+R11）：被调用表达式非
+                # 普通标识符（下标/成员/解引用/括号成员链）
+                # 即副作用，(ms->handler)() 不逃逸。
                 return bool(_re.search(
                     r"\(\s*\*[^)]*\)\s*\("
                     r"|\b[A-Za-z_]\w*(?:\s*(?:->|\.)\s*"
-                    r"[A-Za-z_]\w*|\s*\[[^\]]*\])+\s*\(",
+                    r"[A-Za-z_]\w*|\s*\[[^\]]*\])+\s*\("
+                    r"|(?:->|\.)\s*[A-Za-z_]\w*"
+                    r"(?:\s*\[[^\]]*\])?\s*\)+\s*\("
+                    r"|\]\s*\)+\s*\(",
                     seg))
 
             def _effect_sets(text):
@@ -1551,7 +1786,10 @@ def main() -> int:
                         _stmts.append("".join(_cur))
                         _cur = []
                 for _chunk in _stmts:
-                    _decl = _chunk.strip().rstrip(";").strip()
+                    # attribute 剥离（R11）：static int g
+                    # __attribute__((used)); 名字照常登记。
+                    _decl = _strip_attributes(
+                        _chunk).strip().rstrip(";").strip()
                     if not _decl or _decl.startswith("typedef") \
                             or (_re.search(r"\btypedef\b", _decl)
                                 and "=" not in _decl):
@@ -1636,6 +1874,65 @@ def main() -> int:
                             _global_inits[_gname] = _re.findall(
                                 r"\b([A-Za-z_]\w*)\b", _rhs)
                 _globals.discard("kSensitiveRoutes")
+                # 返回成员指针（R11）：helper 返回参数成员
+                # 地址/参数派生指针/全局地址，调用结果即
+                # 别名来源（_func_ctx 赋值传播消费）；返回
+                # 自有调用/本地/字面不算。传递闭包迭代。
+                _alias_returning = set()
+                _func_params = {}
+                for _fn, (_a, _b) in funcs.items():
+                    _bd = code[_a:_b]
+                    _func_params[_fn] = _sig_params(
+                        _bd[_bd.index("(") + 1:
+                            _match_delim(_bd, _bd.index("("),
+                                         "(", ")")])
+                for _ in range(4):
+                    for _fn, (_a, _b) in funcs.items():
+                        if _fn in _alias_returning:
+                            continue
+                        for _rm in _re.finditer(
+                                r"\breturn\s+([^;]+);",
+                                code[_a:_b]):
+                            _expr = _rm.group(1).strip()
+                            _call = _re.search(
+                                r"\b([A-Za-z_]\w*)\s*\(",
+                                _expr)
+                            if _call and _call.group(1) in \
+                                    _alias_returning:
+                                _alias_returning.add(_fn)
+                                break
+                            if _call:
+                                continue
+                            # 只认指针身份形态：&成员/成员链/
+                            # 裸参数/(T*)链/参数±字面量；算术/
+                            # 比较/整数 cast 返回值不是别名
+                            # （sse_flatten 返回长度不误伤）。
+                            if _re.fullmatch(
+                                    r"(?:\(\s*[A-Za-z_][\w\s]*"
+                                    r"\*+\s*\)\s*)?&?\s*"
+                                    r"[A-Za-z_]\w*"
+                                    r"(?:\s*(?:->|\.)\s*\w+"
+                                    r"|\s*\[[^\]]*\])*"
+                                    r"(?:\s*[+\-]\s*\d+)?",
+                                    _expr) and (
+                                    "->" in _expr or set(
+                                        _re.findall(
+                                            r"[A-Za-z_]\w*",
+                                            _expr)) & (
+                                        _func_params[_fn]
+                                        | _globals)):
+                                _alias_returning.add(_fn)
+                                break
+                # 宏体（R11）：#define 宏体同口径扫副作用，
+                # 对象式宏把语句藏进宏体、引用点只剩裸名
+                # 不再逃逸。续行先拼合，注释已剥。
+                _macros = {}
+                _joined = _re.sub(r"\\\n", " ", code_str)
+                for _dm in _re.finditer(
+                        r"(?m)^\s*#\s*define\s+"
+                        r"([A-Za-z_]\w*)(?:\([^)]*\))?"
+                        r"\s+(.*)$", _joined):
+                    _macros[_dm.group(1)] = _dm.group(2)
                 # 调用边 + 回调引用边 + 原语/未登记污染。
                 edges, tainted, _ctxs = {}, set(), {}
                 for fname, (a, b) in funcs.items():
@@ -1644,7 +1941,8 @@ def main() -> int:
                                 _match_delim(body, body.index("("),
                                              "(", ")")]
                     _ctx = _func_ctx(body, body_str, _sig,
-                                     _globals)
+                                     _globals,
+                                     _alias_returning)
                     _ctxs[fname] = _ctx
                     es = set()
                     for cm in _re.finditer(r"\b([A-Za-z_]\w*)\s*\(",
@@ -1672,24 +1970,18 @@ def main() -> int:
                                 _is_local_target(_tgt, _ctx)
                             if not (_local_fd or _local_mem):
                                 tainted.add(fname)
-                        elif cname in _CAPABILITY_ALLOWED and \
+                        elif _is_capability(cname) and \
                                 fname not in \
-                                _CAPABILITY_ALLOWED[cname]:
-                            # 能力型名字（R10）：目标非本地
-                            # 自有即污染；waitpid/join/detach
-                            # 无本地目标豁免。
+                                _CAPABILITY_ALLOWED.get(cname, ()):
+                            # 能力型名字（R10+R11）：目标非本地
+                            # 自有即污染，目标位置按名字语义
+                            # （fread 流/inet_pton 出参/strtod
+                            # endptr/atomic 指针/cJSON_Add
+                            # 对象）；waitpid/join/detach 无豁免。
                             _args = _call_args(
                                 body_str, body, cm.start())
-                            _tgt = _args[0] if _args else ""
-                            _local_ok = cname not in (
-                                "waitpid", "pthread_join",
-                                "pthread_detach") and \
-                                _is_local_target(_tgt, _ctx)
-                            if cname == "read" and _local_ok:
-                                _local_ok = len(_args) > 1 and \
-                                    _is_local_target(
-                                        _args[1], _ctx)
-                            if not _local_ok:
+                            if not _capability_local_ok(
+                                    cname, _args or [], _ctx):
                                 tainted.add(fname)
                         elif _is_primitive(cname, body_str, body,
                                            cm.start()):
@@ -1710,7 +2002,8 @@ def main() -> int:
                             r"\bstatic\s+(?!const\b)"
                             r"[A-Za-z_][\w\s\*]*?\b"
                             r"([A-Za-z_]\w*)\s*"
-                            r"(?:\[[^\]]*\])?\s*(?:=|;)", body):
+                            r"(?:\[[^\]]*\])?\s*(?:=|;)",
+                            _strip_attributes(body)):
                         if fname != "dispatch_request":
                             tainted.add(fname)
                     # 间接调用全形态（R10）：下标/成员/解引用
@@ -1739,6 +2032,69 @@ def main() -> int:
                         if es & tainted:
                             tainted.add(fname)
                             changed = True
+                # 宏体副作用判定（R11）：宏体含状态写/原语/
+                # 写面/能力型/未登记调用/全局或污染函数引用
+                # 即污染宏，helper 引用即污染、dispatch 段
+                # 引用即副作用。与 helper 污染迭代到不动点。
+                _empty_ctx = (set(), set(), set(), set(), set())
+                _macro_code = {k: _strip_c(v, False)
+                               for k, v in _macros.items()}
+                _effectful_macros = set()
+                for _ in range(4):
+                    _new_macro = False
+                    for _mname, _mbody in _macros.items():
+                        if _mname in _effectful_macros:
+                            continue
+                        _mcode = _macro_code[_mname]
+                        _hit = _state_write_hit(
+                            _mcode, _empty_ctx) or \
+                            _indirect_call_hit(_mcode)
+                        if not _hit:
+                            for _cm in _re.finditer(
+                                    r"\b([A-Za-z_]\w*)\s*\(",
+                                    _mcode):
+                                _cn = _cm.group(1)
+                                if _cn in tainted or \
+                                        _cn in _WRITE_ALLOWED or \
+                                        _is_capability(_cn) or \
+                                        _is_primitive(
+                                            _cn, _mbody, _mcode,
+                                            _cm.start()) or (
+                                            _cn not in funcs
+                                            and not
+                                            _is_safe_external(_cn)):
+                                    _hit = True
+                                    break
+                        if not _hit and set(_re.findall(
+                                r"[A-Za-z_]\w*", _mcode)) & (
+                                _globals | _effectful_macros):
+                            _hit = True
+                        if _hit:
+                            _effectful_macros.add(_mname)
+                            _new_macro = True
+                    _new_taint = False
+                    for _fn, (_a, _b) in funcs.items():
+                        if _fn == "dispatch_request" or \
+                                _fn in tainted:
+                            continue
+                        if set(_re.findall(
+                                r"[A-Za-z_]\w*",
+                                code[_a:_b])) & _effectful_macros:
+                            tainted.add(_fn)
+                            _new_taint = True
+                    _changed = True
+                    while _changed:
+                        _changed = False
+                        for _fn, _es in edges.items():
+                            if _fn == "dispatch_request" or \
+                                    _fn in tainted:
+                                continue
+                            if _es & tainted:
+                                tainted.add(_fn)
+                                _changed = True
+                                _new_taint = True
+                    if not _new_macro and not _new_taint:
+                        break
                 # 全局表污染 callable（R9）：初始化器引用
                 # 污染函数或未知小写标识（未知 callable）的
                 # 全局名，dispatch 引用即副作用。
@@ -1965,7 +2321,8 @@ def main() -> int:
                             r"\bstatic\s+(?!const\b)"
                             r"[A-Za-z_][\w\s\*]*?\b"
                             r"[A-Za-z_]\w*\s*"
-                            r"(?:\[[^\]]*\])?\s*(?:=|;)", seg):
+                            r"(?:\[[^\]]*\])?\s*(?:=|;)",
+                            _strip_attributes(seg)):
                         return "static-local"
                     for cm in _re.finditer(
                             r"\b([A-Za-z_]\w*)\s*\(", seg):
@@ -1973,7 +2330,7 @@ def main() -> int:
                         if cname in tainted_globals:
                             return cname
                         if cname in _WRITE_ALLOWED or \
-                                cname in _CAPABILITY_ALLOWED:
+                                _is_capability(cname):
                             # dispatch 段内写面/能力型语义
                             # （R9+R10）：write/fprintf 等一律
                             # 副作用；close 只认 close(fd)；
@@ -1994,16 +2351,8 @@ def main() -> int:
                                 if _tgt != "fd":
                                     return cname
                                 continue
-                            if cname in ("waitpid",
-                                         "pthread_join",
-                                         "pthread_detach"):
-                                return cname
-                            if _is_local_target(_tgt, _dctx):
-                                if cname == "read" and not (
-                                        len(_args) > 1 and
-                                        _is_local_target(
-                                            _args[1], _dctx)):
-                                    return cname
+                            if _capability_local_ok(
+                                    cname, _args or [], _dctx):
                                 continue
                             return cname
                         if cname in tainted or _is_primitive(
@@ -2012,12 +2361,14 @@ def main() -> int:
                                 cname not in funcs
                                 and not _is_safe_external(cname)):
                             return cname
-                    # 回调边：引用污染函数/污染全局名即副作用。
+                    # 回调边：引用污染函数/污染全局名/污染宏
+                    # （R11 对象式宏引用点）即副作用。
                     for rm in _re.finditer(
                             r"\b([A-Za-z_]\w*)\b", seg):
                         if rm.group(1) in tainted or \
                                 rm.group(1) in tainted_globals or \
-                                rm.group(1) in _globals:
+                                rm.group(1) in _globals or \
+                                rm.group(1) in _effectful_macros:
                             return rm.group(1)
                     return None
                 def _seg_effect(s0, e0):
@@ -2519,6 +2870,182 @@ def main() -> int:
                 ("snprintf-local-readonly", "",
                  '    if (strcmp(path, "/api/newtool") == 0) {'
                  ' char buf[8]; snprintf(buf, sizeof(buf), "x");'
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, False),
+                # R11 两席残口形态：左值拼写全集、容器别名、
+                # 返回成员指针、宏体、安全名单 mutating 名字、
+                # 括号间接调用、attribute 全局。
+                ("deref-member-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " (*ms).running = false; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("subscript-member-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " ms[0].running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("cast-subscript-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " ((char*)ms)[0] = 0;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("cast-member-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " ((MonitorServer*)ms)->running = false; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("arith-member-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " (ms+0)->running = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("arith-deref-helper",
+                 "static void run_tool(bool* p) {"
+                 " *(p+0) = false; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(&ms->running);"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("array-alias-state",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " MonitorServer* a[1] = {ms};"
+                 " a[0]->running = false; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("array-alias-close",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " int fds[1] = {ms->listen_fd};"
+                 " close(fds[0]); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("array-alias-free",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " void* ps[1] = {ms}; free(ps[0]); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("memcpy-alias-close",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " int f; memcpy(&f, &ms->listen_fd,"
+                 " sizeof(f)); close(f); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-member-direct",
+                 "static bool* nt_h(MonitorServer* ms) {"
+                 " return &ms->running; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " *nt_h(ms) = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("return-member-local",
+                 "static bool* nt_h(MonitorServer* ms) {"
+                 " return &ms->running; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " bool* p = nt_h(ms); *p = false;"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("object-macro-branch",
+                 "#define NT_STOP ms->running = false\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " NT_STOP; return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("object-macro-helper",
+                 "#define NT_STOP ms->running = false\n"
+                 "static void run_tool(MonitorServer* ms) {"
+                 " NT_STOP; }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("atomic-member-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " __atomic_add_fetch(&ms->counter, 1, 0); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("fread-member-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 ' FILE* f = fopen("/tmp/x", "r");'
+                 " fread(ms->buf, 1, 8, f); fclose(f); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("fseek-member-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 " fseek(ms->fp, 0, 0); }\n",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("cjson-add-member-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 ' cJSON_AddStringToObject(ms->root, "k",'
+                 ' "v"); }\n',
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("inet-pton-member-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 ' inet_pton(2, "1.2.3.4", &ms->addr); }\n',
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("strtod-out-member-helper",
+                 "static void run_tool(MonitorServer* ms) {"
+                 ' strtod("1.5", &ms->endp); }\n',
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " run_tool(ms); return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("paren-indirect-branch", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " (ms->handler)();"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("paren-indirect-subscript", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " (ms->handlers[0])();"
+                 " return finish_response(fd,"
+                 " client_keep_alive); }\n",
+                 _stream_anchor, True),
+                ("attribute-global",
+                 "static int g_counter"
+                 " __attribute__((used));\n"
+                 "static void run_tool(void) { g_counter++; }\n",
+                 _get_branch, _stream_anchor, True),
+                ("atomic-local-readonly",
+                 "static void run_tool(void) { int c = 0;"
+                 " __atomic_add_fetch(&c, 1, 0); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("cast-local-array-readonly", "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " char buf[8]; ((char*)buf)[0] = 1;"
+                 ' snprintf(buf, sizeof(buf), "x");'
                  " return finish_response(fd,"
                  " client_keep_alive); }\n",
                  _stream_anchor, False),
