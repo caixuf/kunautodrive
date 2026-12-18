@@ -1076,6 +1076,108 @@ def main() -> int:
             it = iter(hay)
             return all(ch in it for ch in needle)
 
+        def _has_cmd_subst(s: str) -> bool:
+            """命令/进程替换是否真执行（R27 架构）：
+            echo $(cmake …) / printf '%s' "$(cmake …)" /
+            echo `cmake …` 运行时真跑 cmake，echo/printf
+            前缀跳过在替换内容之前整段不进扫描；单引号
+            内 $( / 反引号是字面、转义 \\$ / \\` 不执行，
+            $((…)) 是算术不是命令替换。"""
+            in_s = in_d = False
+            i = 0
+            while i < len(s):
+                ch = s[i]
+                if ch == "\\" and not in_s:
+                    i += 2
+                    continue
+                if ch == "'" and not in_d:
+                    in_s = not in_s
+                elif ch == '"' and not in_s:
+                    in_d = not in_d
+                elif not in_s:
+                    if s[i:i + 2] == "$(" and \
+                            s[i:i + 3] != "$((":
+                        return True
+                    if ch == "`" or s[i:i + 2] in ("<(", ">("):
+                        return True
+                i += 1
+            return False
+
+        def _mask_literal_dollar(seg: str) -> str:
+            """单引号/转义的 $ 是字面不是变量展开
+            （export '$x=OFF' 运行时非法标识符不赋值），
+            归一前掩码防误报；双引号内 $ 照常展开。
+            sh -c/eval 的引号内是内层 shell 代码、$ 在
+            内层展开，不掩码（R26 口径抽共享）。"""
+            if re.search(r"\b(?:sh|bash|zsh)\b[^;|&]*"
+                         r"\s-c\b|\beval\b", seg):
+                return seg
+            masked, in_s, in_d, i = [], False, False, 0
+            while i < len(seg):
+                ch = seg[i]
+                if ch == "\\" and not in_s and \
+                        seg[i + 1:i + 2] == "$":
+                    masked.append("\x01")
+                    i += 2
+                    continue
+                if ch == "'" and not in_d:
+                    in_s = not in_s
+                elif ch == '"' and not in_s:
+                    in_d = not in_d
+                elif ch == "$" and in_s:
+                    masked.append("\x01")
+                    i += 1
+                    continue
+                masked.append(ch)
+                i += 1
+            return "".join(masked)
+
+        def _strip_command_prefix(s: str) -> str:
+            """剥命令位置前缀找段首真命令（R27 架构）：
+            wrapper 剥离表是命令位置文法的子集时，
+            ! export / case … *) export / f() { export /
+            while/until/elif export 整段逃逸（bash 实测
+            真导出）。剥 YAML 前缀、复合命令关键字、
+            wrapper、前置赋值、括号/花括号/否定、case
+            模式头与函数定义头，循环到真命令为止；
+            echo 'then export …' 的 then 在 echo 参数
+            位、不在段首，不剥不误报。"""
+            rest = re.sub(r"^\s*(?:-\s+)?(?:run:\s*)?", "", s)
+            while True:
+                m = re.match(
+                    r"(?:builtin|command|eval|time|nice|exec|"
+                    r"nohup|sudo|coproc|then|do|else|elif|if|"
+                    r"while|until)\b\s*(?:-[A-Za-z]+\s+)*",
+                    rest) \
+                    or re.match(
+                        r"function\s+[A-Za-z_][A-Za-z0-9_-]*"
+                        r"\s*(?:\(\s*\))?\s*", rest) \
+                    or re.match(
+                        r"[A-Za-z_][A-Za-z0-9_-]*\s*"
+                        r"\(\s*\)\s*", rest) \
+                    or re.match(
+                        r"case\b[^;|&]*?\bin\b[^;|&]*?\)\s*",
+                        rest) \
+                    or re.match(r"[^\s;|&(){}=]+\s*\)\s*", rest) \
+                    or re.match(
+                        r"[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+",
+                        rest) \
+                    or re.match(r"[{\(\[!]\s*", rest)
+                if not m:
+                    return rest
+                rest = rest[m.end():].lstrip()
+
+        def _pipe_tee_after(var: str, seg: str) -> bool:
+            """本段是否经管道写 tee（R27 架构）：只看
+            本段之后、下一条命令之前的管道，不被同行
+            后续命令的 tee 误伤纯打印段。"""
+            idx = var.find(seg)
+            tail = var[idx + len(seg):] if idx >= 0 else ""
+            tail = tail.split(";")[0]
+            return bool(re.search(
+                r"\|\s*(?:builtin\s+|command\s+|sudo\s+)?"
+                r"(?:[^\s|]*/)?tee\b", tail))
+
         def shell_expanded_lines(text: str) -> tuple[list[str], bool]:
             """全部 shell 行 brace 展开 + 词值归一后同扫
             （R25 双席）：展开触发不许按标记子串——
@@ -1125,37 +1227,35 @@ def main() -> int:
                         # token 的左值含 brace（名字由
                         # 展开生成），或赋值打头。无关大
                         # brace（echo/for 无重定向）不误报。
-                        _shape_s = re.sub(
-                            r"^\s*(?:-\s+)?(?:run:\s*)?", "",
-                            normed)
-                        while True:
-                            _wm = re.match(
-                                r"(?:builtin|command|eval|time|"
-                                r"nice|exec|nohup|sudo|env|then|"
-                                r"do|else)\b\s*"
-                                r"(?:-[A-Za-z]+\s+)*", _shape_s) \
-                                or re.match(
-                                    r"[A-Za-z_][A-Za-z0-9_]*="
-                                    r"[^\s]*\s+", _shape_s) \
-                                or re.match(r"[{\(\[]\s*",
-                                            _shape_s)
-                            if not _wm:
-                                break
-                            _shape_s = _shape_s[_wm.end():].lstrip()
+                        # R27 架构：复合命令上下文（! /
+                        # case 模式 / 函数头 / while 等）
+                        # 与管道 tee 写面同口径——printf
+                        # 序列赋值 | tee $f 此前形态判定
+                        # 只认重定向不认管道写面整段逃逸；
+                        # 无赋值 token 的 echo 大 brace |
+                        # tee 仍不误报（靠左值含 brace 的
+                        # 赋值 token 判定，不靠 tee 本身）。
+                        _shape_s = _strip_command_prefix(normed)
                         _cmd_m = re.match(
+                            r"/?(?:[A-Za-z0-9_.-]+/)*"
                             r"([A-Za-z_][A-Za-z0-9_-]*)", _shape_s)
                         _cmd = _cmd_m.group(1) if _cmd_m else ""
+                        _write = bool(re.search(r">>?", normed)) \
+                            or bool(re.search(
+                                r"\|\s*(?:builtin\s+|command\s+|"
+                                r"sudo\s+)?(?:[^\s|]*/)?tee\b",
+                                normed))
                         shape = _cmd in (
                             "export", "declare", "typeset",
                             "local", "readonly", "tee") or \
                             (_cmd in ("printf", "echo", "cat")
-                             and re.search(r">>?", normed)) or \
+                             and _write) or \
                             "GITHUB_ENV" in code or \
                             "GITHUB_ENV" in normed or \
                             re.match(r"[^\s;&|()<>]*=", _shape_s) or \
                             ((_cmd not in ("printf", "echo",
                                            "cat")
-                              or re.search(r">>?", normed))
+                              or _write)
                              and any(
                                  "=" in _tok and
                                  "{" in _tok.split("=", 1)[0]
@@ -1188,8 +1288,10 @@ def main() -> int:
             opt-out 名字面在场时整文查已报）。确定性
             名字 ${x:-FOO}=OFF 归一后左值无 $、不误报；
             ${x:-KUN_STRICT_DEPS}=OFF 归一后明文同扫。
-            printf/echo/cat/tee 只在带重定向时查（写
-            $GITHUB_ENV/间接文件），无重定向只是打印。
+            printf/echo/cat/tee 只在带重定向/管道 tee 时查
+            （写 $GITHUB_ENV/间接文件），纯打印不查。
+            复合命令上下文（! / case / 函数头 / while /
+            until / elif）同口径（R27 架构）。
             printf -v 动态名、declare -n nameref 绑
             相关名同口径。echo 'export $x=OFF' 打印
             字符串不算命令（段首命令判定）。"""
@@ -1205,64 +1307,18 @@ def main() -> int:
                         variants.append(_exp)
                 for var in variants:
                     for seg in split_commands(var):
-                        # 单引号/转义的 $ 是字面不是变量
-                        # 展开（export '$x=OFF' /
-                        # export '${x:-...=OFF}' 运行时是
-                        # 非法标识符、不赋值），归一前
-                        # 掩码防误报；双引号内 $ 照常展开。
-                        # sh -c/eval 的引号内是内层 shell
-                        # 代码、$ 在内层展开，不掩码。
-                        if re.search(
-                                r"\b(?:sh|bash|zsh)\b[^;|&]*"
-                                r"\s-c\b|\beval\b", seg):
-                            norm = shell_norm(seg).strip()
-                            _masked = None
-                        else:
-                            _masked = []
-                        _in_s, _in_d, _i = False, False, 0
-                        while _masked is not None and _i < len(seg):
-                            _c = seg[_i]
-                            if _c == "\\" and not _in_s and \
-                                    seg[_i + 1:_i + 2] == "$":
-                                _masked.append("\x01")
-                                _i += 2
-                                continue
-                            if _c == "'" and not _in_d:
-                                _in_s = not _in_s
-                            elif _c == '"' and not _in_s:
-                                _in_d = not _in_d
-                            elif _c == "$" and _in_s:
-                                _masked.append("\x01")
-                                _i += 1
-                                continue
-                            _masked.append(_c)
-                            _i += 1
-                        if _masked is not None:
-                            norm = shell_norm(
-                                "".join(_masked)).strip()
+                        norm = shell_norm(
+                            _mask_literal_dollar(seg)).strip()
                         if not norm:
                             continue
-                        body = re.sub(
-                            r"^(?:-\s+)?(?:run:\s*)?", "", norm)
-                        # 剥 wrapper/前置赋值找段首命令；
-                        # eval/builtin/command/time 后仍是
-                        # 同一赋值命令。
-                        rest = body
-                        while True:
-                            _wm = re.match(
-                                r"(?:builtin|command|eval|time|"
-                                r"nice|exec|nohup|sudo|then|do|"
-                                r"else)\b\s*"
-                                r"(?:-[A-Za-z]+\s+)*", rest) \
-                                or re.match(
-                                    r"[A-Za-z_][A-Za-z0-9_]*="
-                                    r"[^\s]*\s+", rest) \
-                                or re.match(r"[{\(\[]\s*",
-                                            rest)
-                            if not _wm:
-                                break
-                            rest = rest[_wm.end():].lstrip()
+                        # 命令位置文法全集（R27 架构）：
+                        # ! / case 模式 / 函数头 / while /
+                        # until / elif 后的 export 仍是
+                        # 同一赋值命令，wrapper 表子集
+                        # 整段逃逸。
+                        rest = _strip_command_prefix(norm)
                         _cm = re.match(
+                            r"/?(?:[A-Za-z0-9_.-]+/)*"
                             r"([A-Za-z_][A-Za-z0-9_-]*)\b(.*)$",
                             rest, re.S)
                         if not _cm:
@@ -1282,7 +1338,8 @@ def main() -> int:
                             "local", "readonly", "env")
                         write_cmd = cmd == "tee" or (
                             cmd in ("printf", "echo", "cat")
-                            and bool(re.search(r">>?", norm)))
+                            and (bool(re.search(r">>?", norm))
+                                 or _pipe_tee_after(var, seg)))
                         if cmd == "printf":
                             _vm = re.search(
                                 r"(?:^|\s)-v\s*(\S+)\s+(\S+)",
@@ -1331,8 +1388,128 @@ def main() -> int:
                                 f"fail-closed): {norm[:90]}")
             return list(dict.fromkeys(probs))
 
+        def strict_env_assignment_problems(
+                text: str, label: str) -> list[str]:
+            """strict env 赋值判定铺到脚本面（R27 可靠性）。
+
+            env_override_problems 只对 workflow 文件调用，
+            脚本只走 scan_strict：export
+            ${x:-KUN_STRICT_DEPS=OFF}（乃至明文 export
+            KUN_STRICT_DEPS=OFF）后接转发 token，scan 面
+            整段零 problems，转发值真为 OFF，env/cache
+            对账看到 env OFF + cache OFF 一致不兜。判定
+            函数单源了、消费面没单源——入口全集按扫描
+            文件清单对账，不按函数调用点对账。明文/
+            归一后 strict 赋值（plain/export/declare/
+            typeset/local/readonly/env/eval/sh -c 内层/
+            复合命令上下文/写文件面）值非字面 ON 一律
+            报；转发习语豁免：值恰为 ${KUN_STRICT_DEPS}
+            本身（恒等转发）或归一为 ON 的
+            ${KUN_STRICT_DEPS:-ON} 默认 ON、条件转发
+            strict_arg="-DKUN_STRICT_DEPS=${...}"（左值
+            不是 strict 名）不误报，存量脚本零误报为
+            验收线。纯打印/只读命令（echo/printf 无
+            写面、grep/test 等）不报；unset 与
+            export -n / declare +x 摘除 strict 同报。"""
+            probs = []
+            _readonly_cmds = (
+                "grep", "egrep", "fgrep", "rg", "sed", "awk",
+                "head", "tail", "less", "more", "diff", "cmp",
+                "test", "true", "false")
+            for ln in logical_shell_lines(text):
+                code = strip_comment(ln)
+                if not code.strip():
+                    continue
+                variants = [code]
+                if "{" in code:
+                    _exp = brace_expand(code)
+                    if _exp is not None and _exp != code:
+                        variants.append(_exp)
+                for var in variants:
+                    for seg in split_commands(var):
+                        norm = shell_norm(
+                            _mask_literal_dollar(seg)).strip()
+                        if not norm:
+                            continue
+                        rest = _strip_command_prefix(norm)
+                        _cm = re.match(
+                            r"/?(?:[A-Za-z0-9_.-]+/)*"
+                            r"([A-Za-z_][A-Za-z0-9_-]*|\[\[?)\b"
+                            r"(.*)$", rest, re.S)
+                        cmd = _cm.group(1) if _cm else ""
+                        args = _cm.group(2) if _cm else rest
+                        if cmd in ("sh", "bash", "zsh"):
+                            _sh_c = re.search(
+                                r"\s-c\b\s*(.*)$", args, re.S)
+                            if _sh_c:
+                                probs += \
+                                    strict_env_assignment_problems(
+                                        _sh_c.group(1), label)
+                                continue
+                        if cmd in _readonly_cmds or \
+                                cmd in ("[", "[["):
+                            continue
+                        write_cmd = cmd == "tee" or (
+                            cmd in ("printf", "echo", "cat")
+                            and (bool(re.search(r">>?", norm))
+                                 or _pipe_tee_after(var, seg)))
+                        if cmd in ("printf", "echo", "cat") \
+                                and not write_cmd:
+                            continue
+                        for _tok in re.split(
+                                r"[\s;&|()<>]+", norm):
+                            _tok = _tok.rstrip("}`")
+                            if cmd == "unset" and \
+                                    _tok == "KUN_STRICT_DEPS":
+                                probs.append(
+                                    f"{label} unsets strict env "
+                                    f"(forwarding dies silently): "
+                                    f"{norm[:90]}")
+                                continue
+                            if cmd in ("export", "declare",
+                                       "typeset", "local") and \
+                                    _tok == "KUN_STRICT_DEPS" and \
+                                    re.search(
+                                        r"(?:^|\s)(?:-[A-Za-z]*n"
+                                        r"[A-Za-z]*|\+x)\b", args):
+                                probs.append(
+                                    f"{label} unexports strict "
+                                    f"env: {norm[:90]}")
+                                continue
+                            if write_cmd and \
+                                    _tok == "KUN_STRICT_DEPS" and \
+                                    "<<" in norm:
+                                probs.append(
+                                    f"{label} heredoc-writes "
+                                    f"strict env (value on "
+                                    f"following line, "
+                                    f"unverifiable): {norm[:90]}")
+                                continue
+                            _m = re.match(
+                                r"KUN_STRICT_DEPS"
+                                r"(\[[^\]]*\])?(\+)?=(.*)$",
+                                _tok)
+                            if not _m:
+                                continue
+                            _val = _m.group(3).rstrip("}`")
+                            if not _m.group(1) and \
+                                    not _m.group(2) and (
+                                        _val.upper() == "ON"
+                                        or _val in (
+                                            "$KUN_STRICT_DEPS",
+                                            "${KUN_STRICT_DEPS}")):
+                                continue
+                            if _m.group(2) and not _val:
+                                continue
+                            probs.append(
+                                f"{label} shell-assigns strict "
+                                f"env to '{_val}' (only ON / "
+                                f"default-ON forwarding "
+                                f"allowed): {norm[:90]}")
+            return list(dict.fromkeys(probs))
+
         def configure_segments(text: str,
-                               expand_brace: bool = True) -> list[tuple[str, bool]]:
+                               expand_brace: bool = True) -> list[tuple[str, object]]:
             logical, buf = [], ""
             for ln in text.splitlines():
                 s_ = ln.strip()
@@ -1357,8 +1534,17 @@ def main() -> int:
                     # echo} 藏命令名，未展开判定整段漏检；
                     # {echo,cmake} 展开后是 echo 命令、照常
                     # 跳过。展开超上界 fail-closed 交调用方报。
+                    # echo/printf 跳过不得盖命令替换
+                    # （R27 架构）：echo $(cmake …) /
+                    # printf '%s' "$(cmake …)" /
+                    # echo `cmake …` 运行时真执行，
+                    # 前缀跳过在替换内容之前整段逃逸；
+                    # 单引号内替换是字面、照常跳过。
+                    _subst = _has_cmd_subst(seg) \
+                        if expand_brace else "$(" in seg
                     if seg.startswith(
-                            ("echo ", "printf ", "throw ", "Write-Host")):
+                            ("echo ", "printf ", "throw ",
+                             "Write-Host")) and not _subst:
                         continue
                     if expand_brace:
                         expanded = brace_expand(seg)
@@ -1391,12 +1577,39 @@ def main() -> int:
                     # $'...' 字面再解一层）。ps1 引号
                     # 语义不同、不走 shell 归一。
                     rec = shell_norm(seg) if expand_brace else seg
-                    if rec.lstrip().startswith(
-                            ("echo ", "printf ", "throw ", "Write-Host")):
+                    _rec_head = re.sub(
+                        r"^\s*(?:-\s+)?(?:run:\s*)?", "", rec)
+                    if _rec_head.lstrip().startswith(
+                            ("echo ", "printf ", "throw ",
+                             "Write-Host")) and not _subst:
                         continue
                     m = re.search(
                         r"(?:\bcmake3?\b|\$\{?CMAKE\}?)(.*)$", rec)
                     if not m:
+                        # 变量命令名带 configure 形参数
+                        # fail-closed（R27 架构）：$y -S . -B b /
+                        # ${y,,} -S . -B b 命令名经变量/
+                        # 参数变换不可核实，与变量名赋值
+                        # 同口径；$CMAKE 已知名字除外
+                        # （上行已匹配）。只认命令位置
+                        # （段首/分隔符/替换/复合关键字
+                        # 后），echo $y -S . 打印不误报。
+                        _vm = re.search(
+                            r"(?:^|[;|&(){}!`]|\$\(|<\(|>\()"
+                            r"\s*(?:(?:then|do|else|elif|if|"
+                            r"while|until|time|builtin|command|"
+                            r"eval|exec|nohup|nice|sudo|coproc|env|xargs)"
+                            r"\b\s*(?:-[A-Za-z]+\s+)*|"
+                            r"[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+)*"
+                            r"(\$[^\s;|&()<>]+)\s+([^\n]*)$",
+                            _rec_head)
+                        if _vm and _vm.group(1) not in (
+                                "$CMAKE", "${CMAKE}") and \
+                                re.search(
+                                    r"(?:^|\s)(?:-S|-B|--preset)"
+                                    r"(?:\s|=|\S|$)",
+                                    _vm.group(2)):
+                            segs.append((seg, "varcmd"))
                         continue
                     args = m.group(1).strip()
                     if re.match(r"(--build|--install|--version|--help|-E\b"
@@ -1478,9 +1691,21 @@ def main() -> int:
             if not label.endswith(".ps1"):
                 probs += variable_name_assignment_problems(
                     text, label)
+                # strict env 赋值判定铺全部扫描文件面
+                # （R27 可靠性）：workflow 与脚本同调，
+                # 不只 env_override_problems 的
+                # workflow 调用点。
+                probs += strict_env_assignment_problems(
+                    text, label)
             for seg, brace_unscannable in configure_segments(
                     text,
                     expand_brace=not label.endswith(".ps1")):
+                if brace_unscannable == "varcmd":
+                    probs.append(
+                        f"{label} variable command name with "
+                        f"configure-shaped args unscannable "
+                        f"(fail-closed): {seg[:90]}")
+                    continue
                 if brace_unscannable:
                     probs.append(
                         f"{label} configure brace expansion "
@@ -1553,7 +1778,8 @@ def main() -> int:
                         probs.append(
                             f"{label} configure shell-overrides strict "
                             f"env to '{m_env.group(1)}': {seg[:90]}")
-                assigns = strict_assign.findall(norm)
+                assigns = [v.rstrip("`") for v in
+                           strict_assign.findall(norm)]
                 for val in assigns:
                     if val == "ON":
                         continue
@@ -3091,6 +3317,24 @@ def main() -> int:
             "eval export {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF",
             "time export {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF",
             "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF >> $f",
+            # R27 双席：echo/printf 跳过盖命令替换、
+            # 复合命令上下文变量名赋值、变量命令名
+            # configure 形参数、超上界管道 tee 写面。
+            "echo $(cm''ake -S . -B b -DKUN_STRICT_DEPS=OFF)",
+            "echo $(cmake -S . -B b)",
+            'printf \'%s\' "$(cmake -S . -B b '
+            '-DKUN_STRICT_DEPS=OFF)"',
+            "echo `cmake -S . -B b -DKUN_STRICT_DEPS=OFF`",
+            "! export $x=OFF",
+            "case $y in *) export $x=OFF;; esac",
+            "f() { export $x=OFF; }; f",
+            "while export $x=OFF; do break; done",
+            "until export $x=OFF; do break; done",
+            "printf '%s\\n' {J..L}{T..V}{M..O}_{R..T}{S..U}{Q..S}{H..J}{B..D}{S..U}_{C..E}{D..F}{O..Q}{R..T}=OFF | tee $f",
+            "$y -S . -B b",
+            "$y -S . -B b -DKUN_STRICT_DEPS=OFF",
+            "${y,,} -S . -B b",
+            "$y --preset x",
         ]
         for bad in synth_bad:
             if not scan_strict(bad, "synth", workflow=True):
@@ -3145,10 +3389,52 @@ def main() -> int:
             "export $x=ON",
             "export ${x:-FOO}=OFF",
             "echo cm''ake -S . -B b",
+            # R27：命令替换内 strict ON、单引号内
+            # 替换字面、echo 打印变量名与参数不误报。
+            "echo $(cmake -S . -B b -DKUN_STRICT_DEPS=ON)",
+            "echo `cmake -S . -B b -DKUN_STRICT_DEPS=ON`",
+            "echo '$(cmake -S . -B b)'",
+            "echo $y -S . -B b",
+            "$CMAKE -S . -B b -DKUN_STRICT_DEPS=ON",
         ]
         for good in synth_good:
             if scan_strict(good, "synth", workflow=True):
                 problems.append(f"scanner false-positive: {good}")
+        # R27 可靠性：strict env 赋值判定铺脚本面
+        # （scan_strict workflow=False），转发习语豁免。
+        for bad_script in [
+                "export ${x:-KUN_STRICT_DEPS=OFF}\n"
+                "cmake -S . -B b "
+                "-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS:-ON}",
+                "export KUN_STRICT_DEPS=OFF\n"
+                "cmake -S . -B b "
+                "-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS:-ON}",
+                "declare -x ${x:-KUN_STRICT_DEPS=OFF}\n"
+                "cmake -S . -B b $strict_arg",
+                'eval "export KUN_STRICT_DEPS=OFF"',
+                "sh -c 'export KUN_STRICT_DEPS=OFF'",
+                "KUN_STRICT_DEPS=OFF\n"
+                "cmake -S . -B b $strict_arg",
+                "unset KUN_STRICT_DEPS",
+                "printf '%s\\n' KUN_STRICT_DEPS=OFF | tee $f"]:
+            if not scan_strict(bad_script, "synth.sh",
+                               workflow=False):
+                problems.append(
+                    f"script scanner missed: {bad_script!r}")
+        for good_script in [
+                'export KUN_STRICT_DEPS="${KUN_STRICT_DEPS:-ON}"\n'
+                "cmake -S . -B b $strict_arg",
+                '[ -n "${KUN_STRICT_DEPS:-}" ] && '
+                'strict_arg="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"\n'
+                "cmake -S . -B b $strict_arg",
+                "echo 'export KUN_STRICT_DEPS=OFF'",
+                "export KUN_STRICT_DEPS=ON\n"
+                "cmake -S . -B b $strict_arg"]:
+            if scan_strict(good_script, "synth.sh",
+                           workflow=False):
+                problems.append(
+                    f"script scanner false-positive: "
+                    f"{good_script!r}")
         # env 层自测：flow/注释/表达式/GITHUB_ENV 覆盖必须被抓，
         # 顶层 env ON 的 block/flow 两形态都认。
         for bad_env in [
