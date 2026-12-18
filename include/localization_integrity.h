@@ -15,8 +15,11 @@
  * 改一处必须同步另一处；Python 侧先跑通再移植）。
  *
  * 返回值语义（关键）：`LocalizationIntegrity.trustworthy` = **定位结果仍可用于
- * 驾驶**，而不是"零告警"。单源陈旧时冗余正在生效、定位仍可信 → trustworthy
- * 保持 1，但 reasons 里仍如实列出该源已失效。
+ * 驾驶**，而不是"零告警"。两源不对称：GPS 只给速度/航向、LiDAR/SLAM pose
+ * 才给位置量测。GPS 陈旧而位置源新鲜 = 冗余生效，trustworthy 保持 1；
+ * 位置源（lidar 且无可用 pose）陈旧 = 无位置量测、纯惯性漂移，即使 GPS
+ * 还活着也 critical（fail-closed，2026-12-18 ⑫ 第一刀拍板口径，r157
+ * lidar 单丢必须降级；若产品口径翻为冗余可信，改 assess 一处即可）。
  */
 
 #include <stdbool.h>
@@ -45,6 +48,7 @@ extern "C" {
 #define LOC_REASON_HEADING_MISMATCH  "heading_mismatch"
 #define LOC_REASON_FILTER_GATED      "filter_gated"
 #define LOC_REASON_COVARIANCE_GROWN  "covariance_grown"
+#define LOC_REASON_INVALID_INPUT     "invalid_input"
 
 #define LOC_MAX_REASONS 8
 
@@ -52,6 +56,11 @@ typedef struct {
     /* 输入：各源龄期（ms），<0 = 该源从未到达 */
     double gps_age_ms;
     double lidar_age_ms;
+    /* 输入：SLAM pose 是否可作位置源（调用方判定：新鲜+converged+有限+
+     * cov 达标）。默认 false（memset 安全），不填 = 无 pose 冗余。 */
+    bool   pose_usable;
+    /* 输入：本拍收到非有限/非法量测（NaN 位置等）→ critical */
+    bool   input_invalid;
 
     /* 输入：交叉校验的原始量（由调用方按需算好或留空） */
     bool   has_speed_check;

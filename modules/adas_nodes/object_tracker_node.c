@@ -39,6 +39,9 @@
 #define TRACKER_DEFAULT_HZ     20.0f
 #define STATIC_SPEED_THRESHOLD 0.5f   /**< m/s below which target is candidate-static */
 #define STATIC_FRAMES_MIN      20u    /**< consecutive low-speed frames to declare static */
+/* 输入过期阈值：与定位完整性 LOC_SOURCE_STALE_MS 同口径。超龄后 misses
+ * 照常累计、轨迹 coasting 到期删除，旧目标不得无限外推续命。 */
+#define TRACKER_INPUT_STALE_MS 500.0
 
 /* ── Per-track static classification state ───────────────────── */
 typedef struct {
@@ -75,6 +78,10 @@ static struct {
     int    obs_lane_id[KTRACKER_MAX_DETS];
     int    obs_count;
     volatile int has_new_data;
+    uint64_t last_obs_wall_us;   /* perception/obstacles 到达墙钟 */
+    uint64_t last_ego_wall_us;   /* vehicle/state 到达墙钟 */
+    uint64_t init_wall_us;
+    uint32_t invalid_input_count;
 
     pthread_mutex_t mutex;
 
@@ -94,11 +101,19 @@ static void on_ego_state(const Message* msg, void* user_data) {
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
     cJSON* j;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))   g.ego_x = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "y")) && cJSON_IsNumber(j))   g.ego_y = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "z")) && cJSON_IsNumber(j))   g.ego_z = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "hdg")) && cJSON_IsNumber(j)) g.ego_heading = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "spd")) && cJSON_IsNumber(j)) g.ego_v = j->valuedouble;
+    double nx = g.ego_x, ny = g.ego_y, nz = g.ego_z, nh = g.ego_heading, nv = g.ego_v;
+    if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))   nx = j->valuedouble;
+    if ((j = cJSON_GetObjectItemCaseSensitive(root, "y")) && cJSON_IsNumber(j))   ny = j->valuedouble;
+    if ((j = cJSON_GetObjectItemCaseSensitive(root, "z")) && cJSON_IsNumber(j))   nz = j->valuedouble;
+    if ((j = cJSON_GetObjectItemCaseSensitive(root, "hdg")) && cJSON_IsNumber(j)) nh = j->valuedouble;
+    if ((j = cJSON_GetObjectItemCaseSensitive(root, "spd")) && cJSON_IsNumber(j)) nv = j->valuedouble;
+    if (!isfinite(nx) || !isfinite(ny) || !isfinite(nh)) {
+        g.invalid_input_count++;
+        cJSON_Delete(root);
+        return;
+    }
+    g.ego_x = nx; g.ego_y = ny; g.ego_z = nz; g.ego_heading = nh; g.ego_v = nv;
+    g.last_ego_wall_us = clock_now_monotonic_wall_us();
     if (!g.has_ego) {
         LOG_INFO("tracker", "Got ego from vehicle/state: x=%.1f y=%.1f hdg=%.2f v=%.1f",
                  g.ego_x, g.ego_y, g.ego_heading, g.ego_v);
@@ -125,23 +140,30 @@ static void on_obstacles(const Message* msg, void* user_data) {
 
     int n = (int)obs_list.count;
     if (n > KTRACKER_MAX_DETS) n = KTRACKER_MAX_DETS;
-    g.obs_count = n;
-
+    int kept = 0;
     for (int i = 0; i < n; i++) {
         const Obstacle* o = &obs_list.obstacles[i];
-        g.obs_bx[i]        = (double)o->x;
-        g.obs_by[i]        = (double)o->y;
-        g.obs_bz[i]        = (double)o->z;
-        g.obs_bvx[i]       = (double)o->vx;
-        g.obs_bvy[i]       = (double)o->vy;
-        g.obs_width[i]     = (double)o->width;
-        g.obs_length[i]    = (double)o->length;
-        g.obs_height[i]    = (o->height > 0.05f) ? (double)o->height : 1.5;
-        g.obs_bheading[i]  = (double)o->heading;
-        g.obs_cls[i]       = (int)o->type;
-        g.obs_confidence[i]= (double)o->confidence;
-        g.obs_lane_id[i]   = (int)o->lane_id;
+        if (!isfinite(o->x) || !isfinite(o->y) ||
+            !isfinite(o->vx) || !isfinite(o->vy)) {
+            g.invalid_input_count++;
+            continue;
+        }
+        const int k = kept++;
+        g.obs_bx[k]        = (double)o->x;
+        g.obs_by[k]        = (double)o->y;
+        g.obs_bz[k]        = (double)o->z;
+        g.obs_bvx[k]       = (double)o->vx;
+        g.obs_bvy[k]       = (double)o->vy;
+        g.obs_width[k]     = (double)o->width;
+        g.obs_length[k]    = (double)o->length;
+        g.obs_height[k]    = (o->height > 0.05f) ? (double)o->height : 1.5;
+        g.obs_bheading[k]  = (double)o->heading;
+        g.obs_cls[k]       = (int)o->type;
+        g.obs_confidence[k]= (double)o->confidence;
+        g.obs_lane_id[k]   = (int)o->lane_id;
     }
+    g.obs_count = kept;
+    g.last_obs_wall_us = clock_now_monotonic_wall_us();
 
     g.has_new_data = 1;
     pthread_mutex_unlock(&g.mutex);
@@ -243,13 +265,26 @@ static int tracker_execute(TaskBase* task) {
 
         /* Skip if no ego pose yet */
         const int has_ego = g.has_ego;
+        const uint64_t now_wall_us = clock_now_monotonic_wall_us();
+        const double input_age_ms = g.last_obs_wall_us
+            ? (double)(now_wall_us - g.last_obs_wall_us) / 1000.0 : -1.0;
+        const double ego_age_ms = g.last_ego_wall_us
+            ? (double)(now_wall_us - g.last_ego_wall_us) / 1000.0 : -1.0;
+        const int input_stale = input_age_ms < 0.0 ||
+            input_age_ms > TRACKER_INPUT_STALE_MS;
+        const int ego_stale = !has_ego || ego_age_ms < 0.0 ||
+            ego_age_ms > TRACKER_INPUT_STALE_MS;
 
         /* ── Step a: Predict ── */
         ktracker_predict(&g.kt);
 
-        /* ── Step b+c: Associate & update (only if we have ego + detections) ── */
-        if (has_data && has_ego) {
+        /* ── Step b+c: Associate & update ──
+         * 输入超龄/ego 超龄时以空检测 associate：misses 照常累计，
+         * CONFIRMED→COASTING→删除，旧目标不再无限外推 + 新鲜时间戳发布。 */
+        if (has_data && !ego_stale) {
             ktracker_associate_and_update(&g.kt, dets, n_dets);
+        } else if (input_stale || ego_stale) {
+            ktracker_associate_and_update(&g.kt, dets, 0);
         }
 
         /* ── 日志：每10帧打一次track状态 ── */
@@ -293,8 +328,16 @@ static int tracker_execute(TaskBase* task) {
 
         cJSON_AddNumberToObject(root, "frame_id",     (double)g.frame_id);
         cJSON_AddNumberToObject(root, "timestamp_us", (double)clock_now_us());
+        cJSON_AddBoolToObject(root, "degraded", input_stale || ego_stale);
+        cJSON_AddNumberToObject(root, "input_age_ms", input_age_ms);
+        cJSON_AddNumberToObject(root, "ego_age_ms", ego_age_ms);
+        cJSON_AddNumberToObject(root, "invalid_input_count",
+                                (double)g.invalid_input_count);
+        /* 置信度随输入龄期衰减，超龄清零（与 degraded 同口径） */
+        const double conf_decay = input_stale ? 0.0
+            : (input_age_ms > 0.0 ? 1.0 - input_age_ms / TRACKER_INPUT_STALE_MS : 1.0);
 
-        for (int i = 0; i < g.kt.n_tracks; i++) {
+        for (int i = 0; !ego_stale && i < g.kt.n_tracks; i++) {
             const KTrack* trk = &g.kt.tracks[i];
             if (trk->state != TRACK_CONFIRMED) continue;
 
@@ -346,7 +389,9 @@ static int tracker_execute(TaskBase* task) {
             cJSON_AddNumberToObject(obj, "width",      (double)trk->width);
             cJSON_AddNumberToObject(obj, "length",     (double)trk->length);
             cJSON_AddNumberToObject(obj, "height",     (trk->height > 0.05f) ? (double)trk->height : 1.5);
-            cJSON_AddNumberToObject(obj, "confidence", (double)trk->confidence);
+            cJSON_AddNumberToObject(obj, "confidence",
+                                    (double)trk->confidence * conf_decay);
+            cJSON_AddNumberToObject(obj, "misses", (double)trk->misses);
             cJSON_AddNumberToObject(obj, "lane_id",    -1);
             cJSON_AddBoolToObject(obj,  "is_static",   is_static);
             cJSON_AddBoolToObject(obj,  "is_on_road",  1);
@@ -400,6 +445,7 @@ static int tracker_init(MessageBus* bus, Transport* transport,
     (void)bus;
 
     memset(&g, 0, sizeof(g));
+    g.init_wall_us = clock_now_monotonic_wall_us();
     g.transport   = transport;
     g.discovery   = discovery;
     g.scheduler   = scheduler;
@@ -481,6 +527,12 @@ static void tracker_cleanup(void) {
 }
 
 static int tracker_health(void) {
+    /* 真健康：输入与 ego 都在 2s 内到过（启动宽限 5s）。旧实现恒 0。 */
+    const uint64_t now = clock_now_monotonic_wall_us();
+    if (g.init_wall_us && now - g.init_wall_us < 5000000ULL &&
+        !g.last_obs_wall_us) return 0;
+    if (!g.last_obs_wall_us || now - g.last_obs_wall_us > 2000000ULL) return 1;
+    if (!g.last_ego_wall_us || now - g.last_ego_wall_us > 2000000ULL) return 1;
     return 0;
 }
 

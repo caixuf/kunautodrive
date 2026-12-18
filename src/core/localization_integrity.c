@@ -22,10 +22,12 @@ bool localization_check_speed(double lidar_x, double lidar_y,
                               double prev_x, double prev_y, double dt,
                               double other_speed_mps, bool* ok,
                               double* out_lidar_speed) {
-    if (!ok || dt <= 0.0) return false;
+    if (!ok || !isfinite(dt) || dt <= 0.0) return false;
     /* 任一源缺失 → 无法判定（不是"通过"） */
     if (!isfinite(prev_x) || !isfinite(prev_y) || !isfinite(other_speed_mps))
         return false;
+    /* 当前帧位置非有限 = 量测本身坏了，已判定为不一致（不是弃权） */
+    if (!isfinite(lidar_x) || !isfinite(lidar_y)) { *ok = false; return true; }
 
     const double other = fabs(other_speed_mps);
     const double lidar_speed = hypot(lidar_x - prev_x, lidar_y - prev_y) / dt;
@@ -47,6 +49,7 @@ bool localization_check_heading(double lidar_x, double lidar_y,
     if (!ok) return false;
     if (!isfinite(prev_x) || !isfinite(prev_y) || !isfinite(other_heading_rad))
         return false;
+    if (!isfinite(lidar_x) || !isfinite(lidar_y)) { *ok = false; return true; }
 
     const double dx = lidar_x - prev_x;
     const double dy = lidar_y - prev_y;
@@ -79,12 +82,21 @@ void localization_assess(LocalizationIntegrity* out) {
             out->reasons[out->reason_count++] = (r);                         \
     } while (0)
 
-    if (!gps_ok && !lidar_ok) {
+    /* 位置源 = lidar 或可用 SLAM pose；GPS 不提供位置量测 */
+    const bool position_ok = lidar_ok || out->pose_usable;
+    if (!gps_ok && !position_ok) {
         LOC_ADD_REASON(LOC_REASON_ALL_SOURCES_LOST);
         out->critical = true;
     } else {
         if (!gps_ok)   LOC_ADD_REASON(LOC_REASON_GPS_STALE);
         if (!lidar_ok) LOC_ADD_REASON(LOC_REASON_LIDAR_STALE);
+        /* lidar 丢且无可用 pose：只剩 GPS 速度/航向，位置纯漂移 → critical。
+         * pose 可用时 lidar_stale 只是冗余切换，不 critical。 */
+        if (!position_ok) out->critical = true;
+    }
+    if (out->input_invalid) {
+        LOC_ADD_REASON(LOC_REASON_INVALID_INPUT);
+        out->critical = true;
     }
 
     /* 交叉校验只在两源都可用时才有意义（单源无从互校） */
@@ -99,18 +111,21 @@ void localization_assess(LocalizationIntegrity* out) {
         }
     }
 
-    if (out->has_gated_ratio && out->gated_ratio > LOC_GATED_RATIO_MAX) {
+    /* NaN 比较恒假会把坏滤波器判成健康，必须显式查有限性 */
+    if (out->has_gated_ratio &&
+        (!isfinite(out->gated_ratio) || out->gated_ratio > LOC_GATED_RATIO_MAX)) {
         LOC_ADD_REASON(LOC_REASON_FILTER_GATED);
         out->critical = true;
     }
-    if (out->has_cov_trace && out->cov_trace > LOC_COV_TRACE_MAX) {
+    if (out->has_cov_trace &&
+        (!isfinite(out->cov_trace) || out->cov_trace > LOC_COV_TRACE_MAX)) {
         LOC_ADD_REASON(LOC_REASON_COVARIANCE_GROWN);
         out->critical = true;
     }
 
 #undef LOC_ADD_REASON
 
-    /* trustworthy = 定位结果仍可用于驾驶（单源陈旧不算失败：冗余正在生效）*/
+    /* trustworthy = 定位结果仍可用于驾驶（GPS 单丢=冗余；位置源丢=critical）*/
     out->trustworthy = !out->critical;
 
     if (out->reason_count == 0) {

@@ -48,6 +48,9 @@
 #define PRED_HORIZON_S          5.0f    /**< 总时域 5.0s */
 #define PRED_MAX_KEY_OBJECTS    12u     /**< 最多输出关键动态目标数，控制 JSON 体积 < 16KB */
 #define PRED_MAX_REF_PTS        128u    /**< 参考线缓存点上限 */
+/* 输入过期阈值：与定位完整性/tracker 同口径 500ms。超龄发空 tracks +
+ * degraded，旧轨迹不得 10Hz 无限重发续命。 */
+#define PRED_INPUT_STALE_MS     500.0
 
 /* ── 参考线样点结构 ─────────────────────────────────────────── */
 typedef struct {
@@ -71,6 +74,10 @@ static struct {
     /* ── Latch: tracked objects ── */
     char*         tracks_json;
     volatile int  has_tracks;
+    uint64_t      last_tracks_wall_us;
+    uint64_t      last_ego_wall_us;
+    uint64_t      init_wall_us;
+    uint32_t      invalid_input_count;
 
     /* ── Latch: ego state (world frame) ── */
     double ego_x, ego_y, ego_v, ego_heading;
@@ -103,6 +110,7 @@ static void on_tracked_objects(const Message* msg, void* user_data) {
     if (g.tracks_json) free(g.tracks_json);
     g.tracks_json = copy;
     g.has_tracks  = 1;
+    g.last_tracks_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.mutex);
 }
 
@@ -125,7 +133,12 @@ static void on_localization(const Message* msg, void* user_data) {
         heading = j->valuedouble;
     cJSON_Delete(root);
 
+    if (!isfinite(x) || !isfinite(y) || !isfinite(v) || !isfinite(heading)) {
+        g.invalid_input_count++;
+        return;
+    }
     pthread_mutex_lock(&g.mutex);
+    g.last_ego_wall_us = clock_now_monotonic_wall_us();
     g.ego_x       = x;
     g.ego_y       = y;
     g.ego_v       = v;
@@ -377,24 +390,62 @@ static int prediction_execute(TaskBase* task) {
         const double ego_v_snap = g.ego_v;
         const double ego_h_snap = g.ego_heading;
         const int has_ego_snap = g.has_ego;
+        const uint64_t last_tracks_us = g.last_tracks_wall_us;
+        const uint64_t last_ego_us = g.last_ego_wall_us;
         pthread_mutex_unlock(&g.mutex);
 
-        if (!has_data || !tracks_copy) {
+        const uint64_t now_wall_us = clock_now_monotonic_wall_us();
+        const double input_age_ms = last_tracks_us
+            ? (double)(now_wall_us - last_tracks_us) / 1000.0 : -1.0;
+        const double ego_age_ms = last_ego_us
+            ? (double)(now_wall_us - last_ego_us) / 1000.0 : -1.0;
+        const int input_stale = !has_data || input_age_ms < 0.0 ||
+            input_age_ms > PRED_INPUT_STALE_MS;
+        const int ego_stale = !has_ego_snap || ego_age_ms < 0.0 ||
+            ego_age_ms > PRED_INPUT_STALE_MS;
+
+        /* 过期契约（钉死）：输入/ego 超龄或从未到达 → 发空 tracks +
+         * degraded，下游据此清缓存；与「确证无目标」（新鲜空帧、
+         * degraded=false）可区分。旧实现 latch 永不过期无限重发，
+         * 从未收到则静默不发，两者都让 planning 旧目标永存。 */
+        if (input_stale || ego_stale || !tracks_copy) {
             if (tracks_copy) free(tracks_copy);
+            cJSON* empty = cJSON_CreateObject();
+            cJSON_AddArrayToObject(empty, "tracks");
+            cJSON_AddNumberToObject(empty, "frame_id", (double)g.frame_id);
+            cJSON_AddNumberToObject(empty, "timestamp_us", (double)clock_now_us());
+            cJSON_AddBoolToObject(empty, "degraded", 1);
+            cJSON_AddNumberToObject(empty, "input_age_ms", input_age_ms);
+            cJSON_AddNumberToObject(empty, "ego_age_ms", ego_age_ms);
+            cJSON_AddNumberToObject(empty, "invalid_input_count",
+                                    (double)g.invalid_input_count);
+            char* ejson = cJSON_PrintUnformatted(empty);
+            if (ejson) {
+                transport_publish(g.transport, PRED_TOPIC_OUT,
+                                  ejson, (uint32_t)strlen(ejson) + 1);
+                free(ejson);
+            }
+            cJSON_Delete(empty);
+            g.frame_id++;
             continue;
         }
 
         cJSON* root = cJSON_Parse(tracks_copy);
         free(tracks_copy);
-        if (!root) continue;
+        if (!root) { g.invalid_input_count++; continue; }
+
+        /* tracker 自报 degraded 时不拿它的旧目标做预测 */
+        cJSON* j_deg = cJSON_GetObjectItemCaseSensitive(root, "degraded");
+        const int upstream_degraded = cJSON_IsBool(j_deg) && cJSON_IsTrue(j_deg);
 
         cJSON* j_objects = cJSON_GetObjectItemCaseSensitive(root, "objects");
         if (!cJSON_IsArray(j_objects)) {
+            g.invalid_input_count++;
             cJSON_Delete(root);
             continue;
         }
 
-        const int n_objects = cJSON_GetArraySize(j_objects);
+        const int n_objects = upstream_degraded ? 0 : cJSON_GetArraySize(j_objects);
         KeyObject key_objs[128];
         int n_key = 0;
 
@@ -440,7 +491,13 @@ static int prediction_execute(TaskBase* task) {
             ko.track_age = (j && cJSON_IsNumber(j)) ? j->valuedouble : 1.0;
 
             j = cJSON_GetObjectItemCaseSensitive(obj, "confidence");
-            ko.confidence = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.8;
+            /* 缺失置信度不再默认 0.8 冒充可信；随输入龄期衰减并钳 [0,1] */
+            ko.confidence = (j && cJSON_IsNumber(j) && isfinite(j->valuedouble))
+                ? j->valuedouble : 0.0;
+            if (ko.confidence < 0.0) ko.confidence = 0.0;
+            if (ko.confidence > 1.0) ko.confidence = 1.0;
+            ko.confidence *= (input_age_ms > 0.0)
+                ? (1.0 - input_age_ms / PRED_INPUT_STALE_MS) : 1.0;
 
             /* 车体系 (bx, by) -> 世界系 (wx, wy) */
             if (has_ego_snap) {
@@ -455,6 +512,11 @@ static int prediction_execute(TaskBase* task) {
                 ko.wvy = ko.bvy;
             }
 
+            if (!isfinite(ko.bx) || !isfinite(ko.by) ||
+                !isfinite(ko.bvx) || !isfinite(ko.bvy)) {
+                g.invalid_input_count++;
+                continue;
+            }
             ko.dist = hypot(ko.bx, ko.by);
             if (ko.dist > 95.0 || hypot(ko.wvx, ko.wvy) < 0.8) continue;
             key_objs[n_key++] = ko;
@@ -474,6 +536,11 @@ static int prediction_execute(TaskBase* task) {
 
         cJSON_AddNumberToObject(out_root, "frame_id",     (double)g.frame_id);
         cJSON_AddNumberToObject(out_root, "timestamp_us", (double)clock_now_us());
+        cJSON_AddBoolToObject(out_root, "degraded", upstream_degraded);
+        cJSON_AddNumberToObject(out_root, "input_age_ms", input_age_ms);
+        cJSON_AddNumberToObject(out_root, "ego_age_ms", ego_age_ms);
+        cJSON_AddNumberToObject(out_root, "invalid_input_count",
+                                (double)g.invalid_input_count);
 
         double ego_s = 0.0, ego_d = 0.0, ego_rh = 0.0;
         cartesian_to_frenet_corridor(ego_x_snap, ego_y_snap, &ego_s, &ego_d, &ego_rh);
@@ -734,6 +801,7 @@ static int prediction_init(MessageBus* bus, Transport* transport,
     (void)bus;
 
     memset(&g, 0, sizeof(g));
+    g.init_wall_us = clock_now_monotonic_wall_us();
     g.transport   = transport;
     g.discovery   = discovery;
     g.scheduler   = scheduler;
@@ -808,6 +876,11 @@ static void prediction_cleanup(void) {
 }
 
 static int prediction_health(void) {
+    const uint64_t now = clock_now_monotonic_wall_us();
+    if (g.init_wall_us && now - g.init_wall_us < 5000000ULL &&
+        !g.last_tracks_wall_us) return 0;
+    if (!g.last_tracks_wall_us || now - g.last_tracks_wall_us > 2000000ULL) return 1;
+    if (!g.last_ego_wall_us || now - g.last_ego_wall_us > 2000000ULL) return 1;
     return 0;
 }
 

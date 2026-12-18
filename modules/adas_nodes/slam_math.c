@@ -31,6 +31,7 @@ void slam_dry_run_pose(uint64_t poses_published, int publish_hz, float radius_m,
     out->cov_xx    = 0.1f;
     out->cov_yy    = 0.1f;
     out->cov_hh    = 0.05f;
-    out->converged = true;
+    /* 合成轨迹不是收敛定位：converged=false，fusion 不得当可信位置源 */
+    out->converged = false;
     out->source    = SLAM_POSE_SOURCE_SLAM;
 }

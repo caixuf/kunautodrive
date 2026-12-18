@@ -99,6 +99,22 @@ static void ekf_update_generic(EkfFusion* ekf,
                                 const double* H,    /* jacobian, m×5 row-major */
                                 const double* R,    /* noise cov, m×m row-major */
                                 int m) {
+    /* ── 非有限量测入口拦截 ──
+     * NaN innovation 的 md2=NaN，χ² 比较恒假会被当"通过"，状态随即变 NaN
+     * 且发布面曾以 diverged=false 发出 NaN 坐标。坏量测按 gated 入账拒绝，
+     * 状态保持预测值，绝不让 NaN 进状态向量。 */
+    for (int i = 0; i < m; i++) {
+        if (!isfinite(y[i])) {
+            ekf->gated_count++;
+            ekf->chi2_fail_count++;
+            if (ekf->chi2_fail_count > CHI2_MAX_CONSECUTIVE)
+                ekf->diverged = 1;
+            return;
+        }
+    }
+    for (int i = 0; i < 5; i++) {
+        if (!isfinite(ekf->x[i])) { ekf->diverged = 1; return; }
+    }
     /* ── S = H*P*Hᵀ + R ── */
     /* 计算 P*Hᵀ → 5×m, 存在 K 里临时 */
     double PHT[5 * 4]; /* max m=4 */
@@ -188,7 +204,7 @@ static void ekf_update_generic(EkfFusion* ekf,
          * update_count < 100（~5s, 20Hz）为初始收敛阶段，跳过 χ² gating。
          * 此时 P 大、innovation 大是正常现象，gating 会阻止滤波器建立正确的
          * 状态估计，导致 EKF 永远无法收敛（见 §7.2.3 的 bug 复盘）。 */
-        if (ekf->update_count >= 100 && md2 > threshold) {
+        if (!isfinite(md2) || (ekf->update_count >= 100 && md2 > threshold)) {
             ekf->chi2_fail_count++;
             /* gated_count 与 update_count 分开计：被拒的观测不是一次成功更新。
              * 混在一起会让"所有观测都被拒"在统计上完全不可见 —— 这正是上面
@@ -350,6 +366,9 @@ void ekf_fusion_predict(EkfFusion* ekf) {
     memcpy(ekf->x, x_pred, sizeof(x_pred));
     ekf->predict_count++;
 
+    for (int i = 0; i < 5; i++)
+        if (!isfinite(ekf->x[i])) ekf->diverged = 1;
+
     /* 航向归一化到 [-π, π]，防止无限累积导致下游（Frenet 规划器等）误判 */
     while (ekf->x[3] >  M_PI) ekf->x[3] -= 2.0 * M_PI;
     while (ekf->x[3] < -M_PI) ekf->x[3] += 2.0 * M_PI;
@@ -466,11 +485,15 @@ void ekf_fusion_reset(EkfFusion* ekf, double seed_x, double seed_y) {
      * 位置卡在 x≈0 而真车在 x≈530，下游 tracker/safety 障碍坐标全乱 → 假刹车）。 */
     double saved_v = ekf->x[2];
     double saved_h = ekf->x[3];
+    const double old_x = ekf->x[0], old_y = ekf->x[1];
     memset(ekf->x, 0, sizeof(ekf->x));
-    ekf->x[0] = seed_x;
-    ekf->x[1] = seed_y;
+    /* 种子非有限时绝不把 NaN 写回状态：退到旧位置（有限才用），并保持
+     * diverged 置位让发布面如实报发散，而不是 reset 后假装健康。 */
+    const int seed_ok = isfinite(seed_x) && isfinite(seed_y);
+    ekf->x[0] = seed_ok ? seed_x : (isfinite(old_x) ? old_x : 0.0);
+    ekf->x[1] = seed_ok ? seed_y : (isfinite(old_y) ? old_y : 0.0);
     ekf->x[2] = (saved_v > 0.0 && saved_v < 100.0) ? saved_v : 5.0;
-    ekf->x[3] = saved_h;
+    ekf->x[3] = isfinite(saved_h) ? saved_h : 0.0;
 
     memset(ekf->P, 0, sizeof(ekf->P));
     ekf->P[0*5 + 0] = INIT_P_POS_VAR;
@@ -478,7 +501,7 @@ void ekf_fusion_reset(EkfFusion* ekf, double seed_x, double seed_y) {
     ekf->P[2*5 + 2] = INIT_P_VEL_VAR;
     ekf->P[3*5 + 3] = INIT_P_HEAD_VAR;
     ekf->P[4*5 + 4] = INIT_P_YR_VAR;
-    ekf->diverged = 0;
+    ekf->diverged = seed_ok ? 0 : 1;
 
     /* χ² 连续失败计数也一并复位，让滤波器从干净的 slate 重启。
      * gated_count 是累计诊断量，不复位 —— 它记录整个生命周期里被拒的

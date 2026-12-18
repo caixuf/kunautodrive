@@ -58,10 +58,13 @@ REASON_SPEED_MISMATCH  = "speed_mismatch"
 REASON_HEADING_MISMATCH = "heading_mismatch"
 REASON_FILTER_GATED    = "filter_gated"
 REASON_COVARIANCE_GROWN = "covariance_grown"
+REASON_INVALID_INPUT    = "invalid_input"
 
 # 会导致"定位不可信"的原因（→ 应触发 DEGRADE_REASON_LOCALIZATION）
 CRITICAL_REASONS = (
     REASON_ALL_SOURCES_LOST,
+    REASON_LIDAR_STALE,  # 无可用 pose 时由 assess 显式判 critical（见下）
+    REASON_INVALID_INPUT,
     REASON_SPEED_MISMATCH,
     REASON_HEADING_MISMATCH,
     REASON_FILTER_GATED,
@@ -118,30 +121,36 @@ def check_heading_agreement(lidar_x, lidar_y, prev_x, prev_y,
 
 
 def assess_integrity(gps_age_ms, lidar_age_ms, speed_check, heading_check,
-                     gated_ratio, cov_trace, p=P):
+                     gated_ratio, cov_trace, p=P, pose_usable=False,
+                     input_invalid=False):
     """综合判定定位完整性。返回 (trustworthy: bool, reasons: list[str])。
 
     ⚠️ 返回值语义（关键，勿误读）：``trustworthy`` = **定位结果仍可用于驾驶**，
-    而不是"零告警"。单源陈旧（gps_stale / lidar_stale）时冗余正在生效、定位仍
-    可信 → trustworthy 为 True，但 reasons 里仍列出该源已失效（供遥测/dashboard
-    显示"当前在单源模式"）。
+    而不是"零告警"。两源不对称：GPS 只给速度/航向，lidar/SLAM pose 才给
+    位置。GPS 单丢=冗余生效 trustworthy True；lidar 丢且无可用 pose=无位置
+    量测 critical（fail-closed，r157 口径）；pose 可用时 lidar_stale 只是
+    冗余切换。reasons 如实列出失效源。
 
     判定顺序即优先级：源全丢 > 源不一致 > 滤波器不健康。
     ``reasons`` 是**全部**命中的原因（便于诊断），不只是第一个。
     """
     reasons = []
 
-    gps_ok = gps_age_ms is not None and gps_age_ms <= p["source_stale_ms"]
-    lidar_ok = lidar_age_ms is not None and lidar_age_ms <= p["source_stale_ms"]
+    gps_ok = (gps_age_ms is not None and math.isfinite(gps_age_ms)
+              and 0.0 <= gps_age_ms <= p["source_stale_ms"])
+    lidar_ok = (lidar_age_ms is not None and math.isfinite(lidar_age_ms)
+                and 0.0 <= lidar_age_ms <= p["source_stale_ms"])
+    position_ok = lidar_ok or pose_usable
 
-    if not gps_ok and not lidar_ok:
-        # 两个独立的位姿/速度源都没了 → 定位真丢（不是"某一路降级"）
+    if not gps_ok and not position_ok:
         reasons.append(REASON_ALL_SOURCES_LOST)
     else:
         if not gps_ok:
             reasons.append(REASON_GPS_STALE)
         if not lidar_ok:
             reasons.append(REASON_LIDAR_STALE)
+    if input_invalid:
+        reasons.append(REASON_INVALID_INPUT)
 
     # 交叉校验只在两源都可用时才有意义（单源无从互校）
     if gps_ok and lidar_ok:
@@ -150,12 +159,17 @@ def assess_integrity(gps_age_ms, lidar_age_ms, speed_check, heading_check,
         if heading_check is not None and not heading_check["ok"]:
             reasons.append(REASON_HEADING_MISMATCH)
 
-    if gated_ratio is not None and gated_ratio > p["gated_ratio_max"]:
+    if gated_ratio is not None and (not math.isfinite(gated_ratio)
+                                    or gated_ratio > p["gated_ratio_max"]):
         reasons.append(REASON_FILTER_GATED)
-    if cov_trace is not None and cov_trace > p["cov_trace_max"]:
+    if cov_trace is not None and (not math.isfinite(cov_trace)
+                                  or cov_trace > p["cov_trace_max"]):
         reasons.append(REASON_COVARIANCE_GROWN)
 
     critical = [r for r in reasons if r in CRITICAL_REASONS]
+    # lidar_stale 仅在无可用 pose 时 critical；pose 接管时是冗余切换
+    if position_ok:
+        critical = [r for r in critical if r != REASON_LIDAR_STALE]
     return (len(critical) == 0), reasons
 
 
@@ -221,13 +235,15 @@ def check_rules():
         if not isinstance(val, (int, float)) or val <= 0:
             fails.append(f"threshold '{key}' must be positive, got {val}")
     if not set(CRITICAL_REASONS).issubset({
-            REASON_ALL_SOURCES_LOST, REASON_SPEED_MISMATCH, REASON_HEADING_MISMATCH,
+            REASON_ALL_SOURCES_LOST, REASON_LIDAR_STALE, REASON_INVALID_INPUT,
+            REASON_SPEED_MISMATCH, REASON_HEADING_MISMATCH,
             REASON_FILTER_GATED, REASON_COVARIANCE_GROWN}):
         fails.append("CRITICAL_REASONS contains an unknown reason code")
-    # 单源陈旧不该是 critical：那正是"冗余生效"而不是"定位丢失"
-    if REASON_GPS_STALE in CRITICAL_REASONS or REASON_LIDAR_STALE in CRITICAL_REASONS:
-        fails.append("single-source staleness must NOT be critical "
-                     "(redundancy working is not a localization failure)")
+    # GPS 单丢=冗余生效不 critical；lidar 单丢无 pose=无位置量测 critical
+    if REASON_GPS_STALE in CRITICAL_REASONS:
+        fails.append("gps staleness alone must NOT be critical (lidar redundancy)")
+    if REASON_LIDAR_STALE not in CRITICAL_REASONS:
+        fails.append("lidar staleness without pose must be critical (fail-closed)")
     return fails
 
 
@@ -249,6 +265,19 @@ def run_all():
         failures.append(f"GPS loss must report gps_stale, got {reasons}")
     if REASON_SPEED_MISMATCH in reasons or REASON_HEADING_MISMATCH in reasons:
         failures.append("single source must not be cross-checked (no second source to compare)")
+
+    # lidar 单丢无 pose → critical；有 pose 接管 → 冗余
+    ok, reasons = assess_integrity(20.0, 5000.0, None, None, 0.0, 1.0)
+    if ok or REASON_LIDAR_STALE not in reasons:
+        failures.append(f"lidar loss without pose must be critical, got {ok} {reasons}")
+    ok, reasons = assess_integrity(20.0, 5000.0, None, None, 0.0, 1.0,
+                                   pose_usable=True)
+    if not ok:
+        failures.append(f"lidar loss with usable pose must stay trustworthy, got {reasons}")
+    ok, reasons = assess_integrity(20.0, 20.0, {"ok": True}, {"ok": True},
+                                   float("nan"), float("nan"))
+    if ok:
+        failures.append("NaN gated/cov must be critical, not healthy")
 
     ok, reasons = scenario_all_sources_lost()
     if ok or REASON_ALL_SOURCES_LOST not in reasons:

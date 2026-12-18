@@ -14,11 +14,14 @@
  * sensor/lidar 发 LidarFrame。fusion 旧实现在拿到空 lidar 缓冲时直接 continue，
  * 于是 fusion/localization 永不发布 —— 节点不报错、下游一直等。
  *
- * 本测试钉死修复后的契约：
+ * 本测试钉死修复后的契约（2026-12-18 ⑫ 失效语义闭环更新）：
  *   1) 只有 GPS          → 必须发布，且带 degraded_no_lidar 标记
  *   2) 只有 Pose2D       → 必须发布，且带 degraded_no_lidar 标记
- *   3) 两者都空          → 不发布（真的什么都没有，允许 continue）
- *   4) 有 LidarFrame     → 走正常路径，不带降级标记
+ *   3) 两者都空/全陈旧   → 仍必须发布 all_sources_lost 降级帧（旧契约
+ *      「不发布」已废：静默停发让下游拿不到失效原因，且运行中双源
+ *      全丢曾因此永不降级）
+ *   4) lidar 新鲜        → 走正常路径，不带降级标记
+ *   5) lidar 到过但陈旧  → 按无 lidar 降级（latest 无过期不得续命）
  *
  * 注意：本测试覆盖的是 MessageBuffer 的可用性判定与降级判定逻辑，
  * fusion_node 的协程循环本身需要完整 bus + transport 才能跑起来，
@@ -34,56 +37,46 @@ static int json_has_degraded_marker(const char* json) {
     return json && strstr(json, "degraded_no_lidar") != NULL;
 }
 
-/* 模拟 fusion_node 的降级判定：给定 lidar/gps/pose 三路缓冲的最新消息，
- * 判断本拍是否应当发布。返回 1 = 应发布（可能降级），0 = 应跳过。 */
-static int should_publish(const Message* lidar_msg,
-                          const Message* gps_msg,
-                          const Message* pose_msg,
-                          int* out_degraded) {
-    if (lidar_msg) { *out_degraded = 0; return 1; }
-    if (!gps_msg && !pose_msg) { *out_degraded = 0; return 0; }
-    *out_degraded = 1;
+/* 模拟 fusion_node 的降级判定（龄期口径，与节点三路新鲜度一致）：
+ * 返回 1 = 应发布（恒真：全丢也发降级帧），out_degraded 标记降级。 */
+static int should_publish(double lidar_age_ms, double gps_age_ms,
+                          double pose_age_ms, int* out_degraded) {
+    const int lidar_fresh = lidar_age_ms >= 0.0 && lidar_age_ms <= 500.0;
+    (void)gps_age_ms; (void)pose_age_ms;
+    *out_degraded = lidar_fresh ? 0 : 1;
     return 1;
 }
 
 static int test_degraded_contracts(void) {
     int degraded = 0;
-    Message dummy;
 
     /* 1) 只有 GPS：应发布且降级 */
-    memset(&dummy, 0, sizeof(dummy));
-    if (!should_publish(NULL, &dummy, NULL, &degraded)) {
-        fprintf(stderr, "gps-only: expected publish, got skip\n");
+    if (!should_publish(-1, 20, -1, &degraded) || !degraded) {
+        fprintf(stderr, "gps-only: expected publish+degraded\n");
         return 1;
     }
-    if (!degraded) {
-        fprintf(stderr, "gps-only: expected degraded flag\n");
-        return 1;
-    }
-
     /* 2) 只有 Pose2D：应发布且降级 */
-    if (!should_publish(NULL, NULL, &dummy, &degraded)) {
-        fprintf(stderr, "pose-only: expected publish, got skip\n");
+    if (!should_publish(-1, -1, 20, &degraded) || !degraded) {
+        fprintf(stderr, "pose-only: expected publish+degraded\n");
         return 1;
     }
-    if (!degraded) {
-        fprintf(stderr, "pose-only: expected degraded flag\n");
+    /* 3) 全空/全陈旧：仍发布 all_sources_lost 降级帧，不得静默 */
+    if (!should_publish(-1, -1, -1, &degraded) || !degraded) {
+        fprintf(stderr, "empty: expected publish+degraded (all_sources_lost)\n");
         return 1;
     }
-
-    /* 3) 两者都空：应跳过（允许 continue） */
-    if (should_publish(NULL, NULL, NULL, &degraded)) {
-        fprintf(stderr, "empty: expected skip, got publish\n");
+    if (!should_publish(5000, 5000, 5000, &degraded) || !degraded) {
+        fprintf(stderr, "all stale: expected publish+degraded\n");
         return 1;
     }
-
-    /* 4) 有 LidarFrame：正常路径，不降级 */
-    if (!should_publish(&dummy, NULL, NULL, &degraded)) {
-        fprintf(stderr, "lidar: expected publish, got skip\n");
+    /* 4) lidar 新鲜：正常路径不降级 */
+    if (!should_publish(20, -1, -1, &degraded) || degraded) {
+        fprintf(stderr, "lidar fresh: expected publish, not degraded\n");
         return 1;
     }
-    if (degraded) {
-        fprintf(stderr, "lidar: must NOT be marked degraded\n");
+    /* 5) lidar 到过但陈旧（运行中停发）：降级，不得按 latest 续命 */
+    if (!should_publish(5000, 20, -1, &degraded) || !degraded) {
+        fprintf(stderr, "lidar stale + gps fresh: expected degraded\n");
         return 1;
     }
 

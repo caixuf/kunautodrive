@@ -317,6 +317,7 @@ struct PlanningContext {
     };
     PredCutinTarget pred_cutin_targets[16];
     int             pred_cutin_count{0};
+    uint64_t        pred_cutin_rx_wall_us{0};  /* prediction/tracks 到达墙钟 */
     pthread_mutex_t pred_mutex;
 
     /* §9 轨迹拼接：上帧轨迹缓存 */
@@ -3484,8 +3485,15 @@ protected:
                             stg.n_obstacles++;
                         }
 
-                        /* M2: 消费 prediction/tracks 邻车道高概率 cut-in 目标进 ST 图 */
+                        /* M2: 消费 prediction/tracks 邻车道高概率 cut-in 目标进 ST 图。
+                         * 缓存超龄（>500ms，与 prediction 过期契约同口径）整表失效：
+                         * 预测停发后旧 cut-in 不得永久进 ST 图。 */
                         pthread_mutex_lock(&g.pred_mutex);
+                        if (g.pred_cutin_rx_wall_us == 0 ||
+                            clock_now_monotonic_wall_us() - g.pred_cutin_rx_wall_us
+                                > 500000ULL) {
+                            g.pred_cutin_count = 0;
+                        }
                         for (int p = 0; p < g.pred_cutin_count && stg.n_obstacles < STG_MAX_OBS; p++) {
                             const auto& po = g.pred_cutin_targets[p];
                             if (po.along <= 2.0 || po.along > 65.0) continue;
@@ -4104,6 +4112,16 @@ static void on_prediction_tracks(const Message* msg, void* user_data) {
         cJSON_Delete(root);
         return;
     }
+    /* prediction 自报 degraded（输入超龄发空）→ 立即清缓存，不等消费侧过期 */
+    cJSON* j_deg = cJSON_GetObjectItemCaseSensitive(root, "degraded");
+    if (cJSON_IsBool(j_deg) && cJSON_IsTrue(j_deg)) {
+        pthread_mutex_lock(&g.pred_mutex);
+        g.pred_cutin_count = 0;
+        g.pred_cutin_rx_wall_us = clock_now_monotonic_wall_us();
+        pthread_mutex_unlock(&g.pred_mutex);
+        cJSON_Delete(root);
+        return;
+    }
 
     int n = cJSON_GetArraySize(j_tracks);
     decltype(g)::PredCutinTarget targets[16];
@@ -4166,7 +4184,9 @@ static void on_prediction_tracks(const Message* msg, void* user_data) {
                 }
             }
 
-            if (along > 2.0 && along < 65.0 && rel_v > -2.0) {
+            if (std::isfinite(along) && std::isfinite(lat) &&
+                std::isfinite(rel_v) && std::isfinite(max_cutin_prob) &&
+                along > 2.0 && along < 65.0 && rel_v > -2.0) {
                 targets[count].object_id = obj_id;
                 targets[count].along = along;
                 targets[count].lat = lat;
@@ -4181,6 +4201,7 @@ static void on_prediction_tracks(const Message* msg, void* user_data) {
 
     pthread_mutex_lock(&g.pred_mutex);
     g.pred_cutin_count = count;
+    g.pred_cutin_rx_wall_us = clock_now_monotonic_wall_us();
     for (int i = 0; i < count; i++) {
         g.pred_cutin_targets[i] = targets[i];
     }

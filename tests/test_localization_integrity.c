@@ -2,7 +2,8 @@
  * 定位完整性交叉校验单测（L3-P2 冗余）。
  *
  * 覆盖三件事，与 tools/localization_integrity_sim.py 的 --run-all 逐条对应：
- *   1. 单源陈旧 = 冗余生效（trustworthy）但原因码如实上报；
+ *   1. GPS 单丢 = 冗余生效（trustworthy）；lidar 单丢无 pose = 无位置
+ *      量测 critical（fail-closed），有可用 pose 才算冗余切换；
  *   2. 两源全丢 / 两源不一致 / 滤波器被拒 → critical（应触发本地化降级）；
  *   3. 无法判定 ≠ 通过（缺源 / 低速时交叉校验一律 abstain）。
  */
@@ -57,6 +58,47 @@ static void test_single_source_loss_is_redundancy_not_failure(void) {
           "GPS loss alone is NOT all_sources_lost");
     CHECK(!has_reason(&li, LOC_REASON_SPEED_MISMATCH),
           "single source must not be cross-checked");
+}
+
+static void test_lidar_loss_without_pose_is_critical(void) {
+    /* r157 口径：lidar 单丢、GPS 还活着，但 GPS 不给位置 → 必须降级 */
+    LocalizationIntegrity li = fresh();
+    li.lidar_age_ms = 5000.0;
+    localization_assess(&li);
+    CHECK(!li.trustworthy, "lidar loss without pose must be untrustworthy");
+    CHECK(li.critical, "lidar loss without pose must be critical");
+    CHECK(has_reason(&li, LOC_REASON_LIDAR_STALE), "must report lidar_stale");
+    CHECK(!has_reason(&li, LOC_REASON_ALL_SOURCES_LOST),
+          "GPS alive is not all_sources_lost");
+    /* 有可用 SLAM pose 接管位置 → 冗余切换，不 critical */
+    li = fresh();
+    li.lidar_age_ms = 5000.0;
+    li.pose_usable = true;
+    localization_assess(&li);
+    CHECK(li.trustworthy, "lidar loss with usable pose is redundancy");
+    CHECK(!li.critical, "pose takeover must not be critical");
+    CHECK(has_reason(&li, LOC_REASON_LIDAR_STALE), "still report lidar_stale");
+}
+
+static void test_nan_filter_health_is_critical(void) {
+    LocalizationIntegrity li = fresh();
+    li.has_cov_trace = true; li.cov_trace = NAN;
+    localization_assess(&li);
+    CHECK(li.critical, "NaN cov trace must be critical, not healthy");
+    li = fresh();
+    li.has_gated_ratio = true; li.gated_ratio = NAN;
+    localization_assess(&li);
+    CHECK(li.critical, "NaN gated ratio must be critical, not healthy");
+    li = fresh();
+    li.input_invalid = true;
+    localization_assess(&li);
+    CHECK(li.critical, "invalid input frame must be critical");
+    CHECK(has_reason(&li, LOC_REASON_INVALID_INPUT), "must report invalid_input");
+    /* NaN 当前帧位置：已判定不一致，不是弃权 */
+    bool ok = true;
+    CHECK(localization_check_speed(NAN, 0.0, 0.0, 0.0, 1.0, 5.0, &ok, NULL),
+          "NaN lidar position must be judged");
+    CHECK(!ok, "NaN lidar position must be inconsistent");
 }
 
 static void test_all_sources_lost_is_critical(void) {
@@ -164,6 +206,8 @@ static void test_escalation_debounce(void) {
 int main(void) {
     test_healthy();
     test_single_source_loss_is_redundancy_not_failure();
+    test_lidar_loss_without_pose_is_critical();
+    test_nan_filter_health_is_critical();
     test_all_sources_lost_is_critical();
     test_never_arrived_source_counts_as_lost();
     test_speed_mismatch_is_critical();

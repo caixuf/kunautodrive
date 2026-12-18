@@ -62,6 +62,7 @@ void ekf_slam_init(EkfSlam* ekf, float initial_x, float initial_y, float initial
 
 void ekf_slam_predict(EkfSlam* ekf, float accel_x, float gyro_z, uint64_t current_time_us) {
     if (!ekf->initialized) return;
+    if (!isfinite(accel_x) || !isfinite(gyro_z)) return;  /* 坏 IMU 不进状态 */
 
     if (ekf->last_time_us == 0) {
         ekf->last_time_us = current_time_us;
@@ -137,6 +138,7 @@ void ekf_slam_predict(EkfSlam* ekf, float accel_x, float gyro_z, uint64_t curren
 
 void ekf_slam_update(EkfSlam* ekf, float obs_x, float obs_y, float obs_heading) {
     if (!ekf->initialized) return;
+    if (!isfinite(obs_x) || !isfinite(obs_y) || !isfinite(obs_heading)) return;
     
     float H[15] = {
         1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
@@ -227,6 +229,7 @@ void ekf_slam_update(EkfSlam* ekf, float obs_x, float obs_y, float obs_heading) 
 
 void ekf_slam_update_pos(EkfSlam* ekf, float obs_x, float obs_y) {
     if (!ekf->initialized) return;
+    if (!isfinite(obs_x) || !isfinite(obs_y)) return;
 
     /* 仅位置观测 z=[x,y]，H 取状态前两维（2×5）。
      * 复用 mat_* 工具，与 3 维观测同一套卡尔曼公式，只是维度降到 2。 */

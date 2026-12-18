@@ -204,6 +204,34 @@ static void test_gps_outage_5s_and_multipath_gate(void) {
     TEST("Case 4: GPS 遮挡 5s 横向漂移满足车道安全包络 (|dy| < 0.85m)", fabs(dy) < 0.85);
 }
 
+static void test_nan_observation_rejected(void) {
+    printf("\n=== Case 5: NaN 量测入口拦截 ===\n");
+    EkfFusion ekf;
+    ekf_fusion_init(&ekf, DT_S, NULL);
+    for (int i = 0; i < 20; i++) {
+        ekf_fusion_predict(&ekf);
+        ekf_fusion_update_lidar(&ekf, ekf.x[0], ekf.x[1], NULL);
+    }
+    const double x_before = ekf.x[0];
+    const int gated_before = ekf.gated_count;
+    ekf_fusion_update_lidar(&ekf, NAN, 0.0, NULL);
+    ekf_fusion_update_gps(&ekf, NAN, NAN, NULL);
+    ekf_fusion_update_gps_full(&ekf, INFINITY, 0.0, 5.0, 0.0);
+    TEST("Case 5: NaN/Inf 量测不污染状态", isfinite(ekf.x[0]) && isfinite(ekf.x[2])
+         && fabs(ekf.x[0] - x_before) < 1e-9);
+    TEST("Case 5: 坏量测按 gated 入账", ekf.gated_count >= gated_before + 3);
+    TEST("Case 5: GPS 航向 NaN 被门拒绝",
+         fusion_gps_heading_plausible(NAN) == 0 &&
+         fusion_gps_heading_plausible(90.0) == 1);
+    /* reset 种子 NaN 不得把 NaN 写回，且 diverged 如实保持 */
+    ekf_fusion_reset(&ekf, NAN, NAN);
+    TEST("Case 5: NaN 种子 reset 后状态有限且 diverged=1",
+         isfinite(ekf.x[0]) && isfinite(ekf.x[1]) && ekf.diverged == 1);
+    ekf_fusion_reset(&ekf, 10.0, 20.0);
+    TEST("Case 5: 有限种子 reset 清 diverged",
+         ekf.diverged == 0 && fabs(ekf.x[0] - 10.0) < 1e-9);
+}
+
 int main(void) {
     printf("EKF 融合单元测试 (dt=%.3fs, hz=%d)\n", DT_S, HZ);
     printf("Layer 1: (v,ψ) 镜像归一化\n");
@@ -213,6 +241,7 @@ int main(void) {
     test_heading_wander_to_pi();
     test_covariance_floor();
     test_gps_outage_5s_and_multipath_gate();
+    test_nan_observation_rejected();
 
     printf("\n=== 汇总: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

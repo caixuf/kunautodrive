@@ -223,7 +223,8 @@ static void test_slam_circle_pose_t0(void) {
     ASSERT_NEAR(pose.x, 10.0, 1e-4, "x should be R at t=0");
     ASSERT_NEAR(pose.y, 0.0, 1e-4, "y should be 0 at t=0");
     ASSERT_NEAR(pose.heading, M_PI / 2.0, 1e-4, "heading should be π/2 at t=0");
-    ASSERT(pose.converged, "converged should be true");
+    /* 合成 dry-run 轨迹不是收敛定位（⑫ 失效语义：converged 真实语义） */
+    ASSERT(!pose.converged, "dry-run synthetic pose must NOT claim converged");
     ASSERT(pose.source == 2u, "source should be POSE_SOURCE_SLAM=2");
     PASS();
 }

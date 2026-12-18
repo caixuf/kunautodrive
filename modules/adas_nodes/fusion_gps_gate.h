@@ -27,6 +27,13 @@ static inline int fusion_gps_observation_plausible(
     return 1;
 }
 
+/** GPS 航向有限性门：heading NaN 曾直入 EKF（速度门不查航向）。 */
+static inline int fusion_gps_heading_plausible(double gps_heading_deg)
+{
+    return isfinite(gps_heading_deg) &&
+           gps_heading_deg >= -720.0 && gps_heading_deg <= 720.0;
+}
+
 #ifdef __cplusplus
 }
 #endif

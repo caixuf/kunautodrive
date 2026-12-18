@@ -76,6 +76,10 @@
  * 最后一个观测点而非随 IMU 漂移（2026-07 审查发现，单点伪 lidar 停流的
  * 典型丢失场景）。1s = 20 帧 @20Hz（pipeline.json lidar_rate_hz=20）。 */
 #define LIDAR_STALE_US 1000000ULL
+/* IMU 陈旧阈值：超龄后旧 accel/gyro 不得每拍重复 predict（假 IMU）。 */
+#define IMU_STALE_US   500000ULL
+/* converged 的 cov 门：与 fusion pose_usable 同口径 */
+#define SLAM_CONVERGED_COV_MAX 100.0f
 
 static struct {
     Transport*        transport;
@@ -114,6 +118,9 @@ static struct {
     ImuData    last_imu;
     uint64_t   last_imu_us;
     int        have_imu;
+    uint64_t   last_lidar_applied_us;  /* 已量测更新的 lidar 帧到达时刻（去重） */
+    uint64_t   init_wall_us;
+    uint32_t   invalid_input_count;
     uint64_t   last_slam_update_us;
 
     pthread_mutex_t lock;
@@ -155,9 +162,13 @@ static void on_lidar(const Message* msg, void* user_data) {
         return;
     }
 
+    if (!isfinite(frame.x) || !isfinite(frame.y) || !isfinite(frame.z)) {
+        g.invalid_input_count++;
+        return;
+    }
     pthread_mutex_lock(&g.lock);
     g.last_lidar    = frame;
-    g.last_lidar_us = clock_now_us();
+    g.last_lidar_us = clock_now_monotonic_wall_us();
     g.have_lidar    = 1;
     g.lidar_frames_received++;
     pthread_mutex_unlock(&g.lock);
@@ -209,7 +220,13 @@ static void on_imu(const Message* msg, void* user_data) {
         return;
     }
 
-    uint64_t now = clock_now_us();
+    if (!isfinite(imu.accel_x) || !isfinite(imu.accel_y) ||
+        !isfinite(imu.accel_z) || !isfinite(imu.gyro_x) ||
+        !isfinite(imu.gyro_y) || !isfinite(imu.gyro_z)) {
+        g.invalid_input_count++;
+        return;
+    }
+    uint64_t now = clock_now_monotonic_wall_us();
 
     pthread_mutex_lock(&g.lock);
     /* on_imu 只缓存 IMU 数据，不写 g.pose_heading。状态真值唯一由 EKF 拥有，
@@ -260,15 +277,24 @@ static void ekf_slam_cleanup_impl(void) {
 }
 
 static void slam_update_ekf_slam(Pose2D* pose) {
-    uint64_t now = clock_now_us();
+    uint64_t now = clock_now_monotonic_wall_us();
 
     pthread_mutex_lock(&g.lock);
 
-    if (g.have_imu) {
+    const int imu_fresh = g.have_imu && now >= g.last_imu_us &&
+                          (now - g.last_imu_us) <= IMU_STALE_US;
+    const int lidar_fresh = g.have_lidar && now >= g.last_lidar_us &&
+                            (now - g.last_lidar_us) <= LIDAR_STALE_US;
+    if (imu_fresh) {
         ekf_slam_predict(&g.ekf_slam_state, g.last_imu.accel_x, g.last_imu.gyro_z, now);
+    } else {
+        /* IMU 超龄/缺失：零输入 predict 只传播协方差，不拿旧 accel/gyro 冒充 */
+        ekf_slam_predict(&g.ekf_slam_state, 0.0f, 0.0f, now);
     }
 
-    if (g.have_lidar && now - g.last_lidar_us <= LIDAR_STALE_US) {
+    /* 同一 lidar 帧只量测更新一次（旧实现 1s 内每拍重复 update 过自信） */
+    if (lidar_fresh && g.last_lidar_us != g.last_lidar_applied_us) {
+        g.last_lidar_applied_us = g.last_lidar_us;
         /* 航向观测：course-over-ground（航迹方向反推）。
          *
          * 单点伪 lidar 无法 scan-match，唯一诚实的独立航向观测是从连续两帧
@@ -316,12 +342,17 @@ static void slam_update_ekf_slam(Pose2D* pose) {
     pose->cov_xx    = g.pose_cov_xx;
     pose->cov_yy    = g.pose_cov_yy;
     pose->cov_hh    = g.pose_cov_hh;
-    pose->converged = true;
+    /* converged 真实语义：lidar+IMU 都新鲜、位姿有限、cov 达标才 true。
+     * 旧实现无条件 true，无输入纯漂移也被 fusion 当可信位姿。 */
+    pose->converged = lidar_fresh && imu_fresh &&
+        isfinite(pose->x) && isfinite(pose->y) && isfinite(pose->heading) &&
+        isfinite(pose->cov_xx + pose->cov_yy) &&
+        (pose->cov_xx + pose->cov_yy) < SLAM_CONVERGED_COV_MAX;
     pose->source    = POSE_SOURCE_SLAM;
 }
 
 static void slam_update_dead_reckon(Pose2D* pose) {
-    uint64_t now = clock_now_us();
+    uint64_t now = clock_now_monotonic_wall_us();
     float dt = 0.0f;
     if (g.last_slam_update_us == 0) {
         g.last_slam_update_us = now;
@@ -333,10 +364,16 @@ static void slam_update_dead_reckon(Pose2D* pose) {
 
     pthread_mutex_lock(&g.lock);
 
-    if (g.have_imu && dt > 0.0f) {
+    const int imu_fresh = g.have_imu && now >= g.last_imu_us &&
+                          (now - g.last_imu_us) <= IMU_STALE_US;
+    if (imu_fresh && dt > 0.0f) {
         g.speed += g.last_imu.accel_x * dt;
         if (g.speed >  50.0f) g.speed =  50.0f;
         if (g.speed < -10.0f) g.speed = -10.0f;
+        /* heading 由新鲜 gyro_z 积分（旧实现永不更新） */
+        g.pose_heading += g.last_imu.gyro_z * dt;
+        while (g.pose_heading >  (float)M_PI) g.pose_heading -= 2.0f * (float)M_PI;
+        while (g.pose_heading < -(float)M_PI) g.pose_heading += 2.0f * (float)M_PI;
     }
 
     if (dt > 0.0f) {
@@ -357,7 +394,9 @@ static void slam_update_dead_reckon(Pose2D* pose) {
     pose->cov_xx    = g.pose_cov_xx;
     pose->cov_yy    = g.pose_cov_yy;
     pose->cov_hh    = g.pose_cov_hh;
-    pose->converged = true;
+    /* dead reckoning 无绝对校正，永不 converged：fusion 不得把它当
+     * 可信位置源（旧实现无条件 true，协方差慢涨约 1000s 内假可信）。 */
+    pose->converged = false;
     pose->source    = POSE_SOURCE_ODOMETRY;
 
     pthread_mutex_unlock(&g.lock);
@@ -439,6 +478,7 @@ static int slam_init(MessageBus* bus, Transport* transport,
                      const char* params_json) {
     (void)bus;
     memset(&g, 0, sizeof(g));
+    g.init_wall_us = clock_now_monotonic_wall_us();
     g.transport = transport;
     g.discovery = discovery;
     g.scheduler = scheduler;
@@ -612,9 +652,13 @@ static void slam_cleanup(void) {
 static int slam_health(void) {
     if (!g.enabled) return 0;
     if (g.dry_run) return 0;
-    if (!g.use_imu) return 0;
-    time_t now = time(NULL);
-    if (g.imu_samples_received == 0 && (now - g.last_imu_time) > 5) return -1;
+    const uint64_t now = clock_now_monotonic_wall_us();
+    if (g.init_wall_us && now - g.init_wall_us < 5000000ULL &&
+        g.imu_samples_received == 0 && g.lidar_frames_received == 0) return 0;
+    if (g.use_imu &&
+        (!g.have_imu || now - g.last_imu_us > 2000000ULL)) return -1;
+    if (g.use_lidar &&
+        (!g.have_lidar || now - g.last_lidar_us > 2000000ULL)) return -1;
     return 0;
 }
 
