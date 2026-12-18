@@ -1329,17 +1329,30 @@ def main() -> int:
                 out.append(text[last:])
                 return "".join(out)
 
+            _DELIM_RE = {
+                "(": _re.compile(r"[()]"),
+                "{": _re.compile(r"[{}]"),
+                "[": _re.compile(r"[\[\]]"),
+            }
+
             def _match_delim(code, i, open_c, close_c):
                 # code 已剥字符串/注释，括号不会藏在字面量里。
+                # 正则只扫定界符（R21 性能：变异表 294 形态
+                # 各跑一遍分析器，逐字扫描撞 CTest 超时）。
+                _pat = _DELIM_RE.get(open_c)
+                if _pat is None:
+                    _pat = _re.compile(
+                        _re.escape(open_c) + "|" +
+                        _re.escape(close_c))
+                    _DELIM_RE[open_c] = _pat
                 depth = 0
-                while i < len(code):
-                    if code[i] == open_c:
+                for _m in _pat.finditer(code, i):
+                    if _m.group(0) == open_c:
                         depth += 1
-                    elif code[i] == close_c:
+                    else:
                         depth -= 1
                         if depth == 0:
-                            return i
-                    i += 1
+                            return _m.start()
                 return len(code) - 1
 
             def _stmt_end(code, j):
@@ -1488,6 +1501,7 @@ def main() -> int:
             # typedef 整数 cast 查登记表剥离，不只认
             # *_t 后缀；未登记括号表达式 (ms) 不误认。
             _typedef_names = set()
+            _local_alias_cache = {}
             # cast 前缀单源（R14+R15）：指针 cast 与整数
             # cast 同口径剥离——(void*)ms 与
             # (uintptr_t)ms/(unsigned long)ms/(int)fd
@@ -1807,10 +1821,16 @@ def main() -> int:
                 # 跟第二条语句即污染落空（R19 残口）。
                 # 返回名字 -> [(RHS, 是否元素赋值)]，
                 # 同名多赋值全保留（分支并集语义）。
+                # 括号左值 (q)=/((q))=(q)[0]= 与裸名
+                # 同口径（R21）：左值文法只认裸名时
+                # memcpy 中转面无兜底整段逃逸，单源
+                # 文法子集即全部消费面共同边界。
                 _out = {}
                 for _am in _re.finditer(
                         r"(?<![\w.])([A-Za-z_]\w*)\s*"
-                        r"(\[[^\]]*\]\s*)?"
+                        r"(?:(?:\)\s*)+(\[[^\]]*\]\s*)?"
+                        r"(?:\)\s*)*|"
+                        r"(\[[^\]]*\]\s*)(?:\)\s*)*)?"
                         r"(?:<<|>>|[-+*/%&|^])?=(?!=)",
                         inner):
                     _name = _am.group(1)
@@ -1842,7 +1862,8 @@ def main() -> int:
                     _rhs = inner[_am.end():_i].strip()
                     if _rhs:
                         _out.setdefault(_name, []).append(
-                            (_rhs, bool(_am.group(2))))
+                            (_rhs, bool(_am.group(2) or
+                                        _am.group(3))))
                 return _out
 
             def _expand_relay(expr, assigns,
@@ -2375,10 +2396,8 @@ def main() -> int:
                                _initializer_leaves(_inner)):
                             return True
                         continue
-                    _call = _re.search(
-                        r"\b([A-Za-z_]\w*)\s*\(", _leaf) \
-                        if "(" in _leaf else None
-                    if _call and _call.group(1) in \
+                    if _call_leaf_name(
+                            _leaf, alias_returning) in \
                             alias_returning:
                         return True
                     _id = _identity_chain(_leaf)
@@ -2682,6 +2701,44 @@ def main() -> int:
                 "read_file", "gzip_compress",
             }
 
+            def _call_leaf_name(leaf, alias_returning):
+                # 值叶子调用名单源（R21）：普通调用与
+                # declarator 归一剥掉单标识符实参括号
+                # 的形态（ident(ms)->ident ms、
+                # malloc(n)->malloc n、getenv(n) 同）
+                # 同口径识别——归一改变 token 形态后
+                # 按字面调用文法对账，known helper/
+                # getter/自有调用整段不进判定。
+                _lf = leaf.strip()
+                _cm = _re.match(
+                    r"\(?\s*([A-Za-z_]\w*)\s*\)?\s*\(",
+                    _lf)
+                if _cm:
+                    return _cm.group(1)
+                _nm = _re.fullmatch(
+                    r"([A-Za-z_]\w*)\s+([A-Za-z_]\w*)",
+                    _lf)
+                if _nm and (_nm.group(1) in
+                            alias_returning or
+                            _nm.group(1) in _OWNED_CALLS or
+                            _nm.group(1) == "fdopen"):
+                    return _nm.group(1)
+                return None
+
+            def _ext_getter_local(leaf, name, roots):
+                # 外部 getter 实参只引用本地自有则结果
+                # 是本地别名（R12 口径，R21 抽单源供
+                # 标量赋值/return 中转叶子判定共用）；
+                # getenv 环境别名恒算，不在此列。
+                if name not in _ALIAS_RETURNING_EXTERNAL \
+                        or name == "getenv":
+                    return False
+                _aids = set(_re.findall(
+                    r"\b([A-Za-z_]\w*)\b", leaf))
+                _aids.discard(name)
+                return "->" not in leaf and not (
+                    _aids & roots)
+
             def _sig_params(sig_params):
                 # 形参面走同一 declarator 归一（R18）：
                 # 形参尾/头 attribute（GNU 与 C23 两
@@ -2703,8 +2760,35 @@ def main() -> int:
                         params.add(_ids[-1])
                 return params
 
+            _func_ctx_cache = {}
+
             def _func_ctx(body, body_str, sig_params, globals_,
                           alias_returning=frozenset()):
+                # 函数上下文 memoize（R21 性能）：变异表
+                # 294 形态各跑一遍分析器，绝大多数函数
+                # 体逐字不变——结果是 (body, body_str,
+                # 形参, 全局集, return-alias 集, typedef
+                # 登记表) 的确定性函数，按全输入键缓存，
+                # 返回集拷贝防调用方改动污染缓存。
+                _key = (body, body_str, sig_params,
+                        frozenset(globals_),
+                        frozenset(alias_returning),
+                        tuple(sorted(_typedef_names)))
+                _hit = _func_ctx_cache.get(_key)
+                if _hit is not None:
+                    return tuple(set(_x) for _x in _hit)
+                _result = _func_ctx_uncached(
+                    body, body_str, sig_params, globals_,
+                    alias_returning)
+                if len(_func_ctx_cache) > 4096:
+                    _func_ctx_cache.clear()
+                _func_ctx_cache[_key] = tuple(
+                    frozenset(_x) for _x in _result)
+                return _result
+
+            def _func_ctx_uncached(body, body_str, sig_params,
+                                   globals_,
+                                   alias_returning=frozenset()):
                 # 参数/本地/别名/自有四集（R10）：本地句柄例外
                 # 只认初始化来源为自有（open/fopen/malloc/
                 # read_file/本地数组派生），参数/成员/全局拷贝
@@ -2902,7 +2986,8 @@ def main() -> int:
                             (_pid[0].startswith("&") or
                              _pid[1] in arrays):
                         _points_to[_am0.group(1)] = _pid[1]
-                def _load_alias(rhs, lhs_bracket):
+                def _load_alias(rhs, lhs_bracket,
+                                ext_local_ok=False):
                     # 装入 RHS 身份判定（R13 单源）：值叶子
                     # 递归（三元/逗号/语句表达式）、复合字
                     # 面量叶子、返回别名调用，元素/解引用/
@@ -2926,11 +3011,14 @@ def main() -> int:
                                    _initializer_leaves(_inner)):
                                 return True
                             continue
-                        _call = _re.search(
-                            r"\b([A-Za-z_]\w*)\s*\(",
-                            _leaf) if "(" in _leaf else None
-                        if _call and _call.group(1) in \
-                                alias_returning:
+                        _ln = _call_leaf_name(
+                            _leaf, alias_returning)
+                        if _ln in alias_returning and not (
+                                ext_local_ok and
+                                _ext_getter_local(
+                                    _leaf, _ln,
+                                    params | alias |
+                                    globals_)):
                             return True
                         _id = _identity_chain(_leaf)
                         if _id and (
@@ -3081,6 +3169,81 @@ def main() -> int:
                             continue
                         _call = _re.search(
                             r"\b([A-Za-z_]\w*)\s*\(", _rhs)
+                        # RHS 按值叶子分类（R21）：三元/
+                        # 逗号/语句表达式任一叶子是身份
+                        # 或 known return-alias 调用即
+                        # 别名，全部叶子自有（owned 调用/
+                        # 外部 getter 本地实参/fdopen 自有
+                        # fd）才 owned——按首个调用名短路
+                        # 时 q=ms?ms:malloc(1) 与
+                        # q=(malloc(2),ms) 整段洗白，容器
+                        # 叶子面照抓、标量面漏，同一判定
+                        # 两面口径不一致。owned 先行后
+                        # q=ident(ms)（归一 ident ms）同
+                        # 口径，守卫不挡 known helper；
+                        # 未知调用/数据 RHS 叶子不判，
+                        # 落回下方守卫不误杀真实基线。
+                        _need_leaf = (
+                            "?" in _rhs or "," in _rhs or
+                            "({" in _rhs or
+                            (_call and _call.group(1) in
+                             (alias_returning |
+                              _OWNED_CALLS |
+                              {"fdopen"})) or
+                            _re.fullmatch(
+                                r"\s*[A-Za-z_]\w*\s+"
+                                r"[A-Za-z_]\w*\s*", _rhs))
+                        if _need_leaf:
+                            _leaves = _value_leaves(
+                                _rhs_trim(_rhs))
+                            _lnames = [
+                                _call_leaf_name(
+                                    _lf, alias_returning)
+                                for _lf in _leaves]
+                            def _fdopen_owned(_lf):
+                                _op = _lf.find("(")
+                                if _op < 0:
+                                    return False
+                                _a = _split_args(_lf[
+                                    _op + 1:_match_delim(
+                                        _lf, _op,
+                                        "(", ")")])
+                                return bool(_a) and bool(
+                                    _re.fullmatch(
+                                        r"[A-Za-z_]\w*",
+                                        _a[0].strip())) and \
+                                    _a[0].strip() in owned
+                            _roots = (params | alias |
+                                      globals_)
+                            if _leaves and any(
+                                    (_ln in alias_returning
+                                     and not
+                                     _ext_getter_local(
+                                         _lf, _ln, _roots))
+                                    or (_ln == "fdopen" and
+                                        not _fdopen_owned(
+                                            _lf))
+                                    for _lf, _ln in zip(
+                                        _leaves, _lnames)):
+                                alias.add(_name)
+                                owned.discard(_name)
+                                continue
+                            if _leaves and all(
+                                    _ln in _OWNED_CALLS or
+                                    _ext_getter_local(
+                                        _lf, _ln, _roots) or
+                                    (_ln == "fdopen" and
+                                     _fdopen_owned(_lf))
+                                    for _lf, _ln in zip(
+                                        _leaves, _lnames)):
+                                owned.add(_name)
+                                continue
+                            if _leaves and _load_alias(
+                                    _rhs, True,
+                                    ext_local_ok=True):
+                                alias.add(_name)
+                                owned.discard(_name)
+                                continue
                         if _call and _call.group(1) in \
                                 alias_returning:
                             # 返回 identity 派生指针（R11+R12）：
@@ -3658,6 +3821,28 @@ def main() -> int:
                                       _bd)],
                         None)
                 def _local_alias_scan(_fn):
+                    # return 中转别名集 memoize（R21
+                    # 性能）：与 _func_ctx 同口径按全
+                    # 输入键缓存（函数体/形参/全局集/
+                    # return-alias 集/typedef 登记表），
+                    # 变异表逐形态不重算未变函数。
+                    _bd0, _params0, _rets0, _raw0 = \
+                        _ret_cache[_fn]
+                    _key = (_bd0, frozenset(_params0),
+                            frozenset(_globals),
+                            frozenset(_alias_returning),
+                            tuple(sorted(_typedef_names)))
+                    _hit = _local_alias_cache.get(_key)
+                    if _hit is not None:
+                        return set(_hit)
+                    _result = _local_alias_scan_uncached(_fn)
+                    if len(_local_alias_cache) > 4096:
+                        _local_alias_cache.clear()
+                    _local_alias_cache[_key] = frozenset(
+                        _result)
+                    return _result
+
+                def _local_alias_scan_uncached(_fn):
                     # 本地中转别名集（缓存原始匹配，传播
                     # 随 _alias_returning 迭代重算集合逻辑）。
                     _bd, _params, _rets, _raw = \
@@ -3759,14 +3944,11 @@ def main() -> int:
                                 continue
                             for _leaf in _value_leaves(
                                     _rhs_trim(_erhs)):
-                                _call = _re.search(
-                                    r"\b([A-Za-z_]\w*)"
-                                    r"\s*\(", _leaf) \
-                                    if "(" in _leaf else None
                                 _id = _identity_chain(_leaf)
-                                if (_call and
-                                        _call.group(1) in
-                                        _alias_returning) or \
+                                if _call_leaf_name(
+                                        _leaf,
+                                        _alias_returning) in \
+                                        _alias_returning or \
                                         ("{" in _leaf and
                                          _container_leaf_alias(
                                             _leaf,
@@ -3803,6 +3985,65 @@ def main() -> int:
                             _call = _re.search(
                                 r"\b([A-Za-z_]\w*)\s*\(",
                                 _rhs)
+                            # return 中转标量赋值按值叶子
+                            # 分类（R21，与 _func_ctx 同
+                            # 口径）：r=1?x:malloc(1)/
+                            # r=(malloc(1),x) 后 return r
+                            # 不因首个 owned 调用洗白，
+                            # r=ident(x) 归一形态同认；
+                            # 全叶子自有才不进别名集。
+                            _need_leaf = (
+                                "?" in _rhs or
+                                "," in _rhs or
+                                "({" in _rhs or
+                                (_call and
+                                 _call.group(1) in
+                                 (_alias_returning |
+                                  _OWNED_CALLS)) or
+                                _re.fullmatch(
+                                    r"\s*[A-Za-z_]\w*\s+"
+                                    r"[A-Za-z_]\w*\s*",
+                                    _rhs))
+                            if _need_leaf:
+                                _leaves = _value_leaves(
+                                    _rhs_trim(_rhs))
+                                _lnames = [
+                                    _call_leaf_name(
+                                        _lf,
+                                        _alias_returning)
+                                    for _lf in _leaves]
+                                _roots = (_params |
+                                          _alias |
+                                          _globals)
+                                def _leaf_id_alias(_lf):
+                                    _id = _identity_chain(
+                                        _lf)
+                                    return bool(_id) and (
+                                        "->" in _id[2] or
+                                        _id[1] in _roots)
+                                if _leaves and any(
+                                        (_ln in
+                                         _alias_returning
+                                         and not
+                                         _ext_getter_local(
+                                             _lf, _ln,
+                                             _roots)) or
+                                        _leaf_id_alias(_lf)
+                                        for _lf, _ln in zip(
+                                            _leaves,
+                                            _lnames)):
+                                    _alias.add(_name)
+                                    continue
+                                if _leaves and all(
+                                        _ln in
+                                        _OWNED_CALLS or
+                                        _ext_getter_local(
+                                            _lf, _ln,
+                                            _roots)
+                                        for _lf, _ln in zip(
+                                            _leaves,
+                                            _lnames)):
+                                    continue
                             if _call and _call.group(1) in \
                                     _OWNED_CALLS:
                                 continue
@@ -5925,6 +6166,66 @@ def main() -> int:
                  _get_branch, _stream_anchor, False),
                 ("owned-reassign-local-readonly",
                  "static void run_tool(void) { void* q=malloc(1); q=malloc(2); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                # R21 两席残口：RHS 值叶子/return-alias
+                # 守卫/中转括号左值。
+                ("comma-owned-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=(malloc(2), ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("comma-bare-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q; q=(malloc(2), ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-owned-a-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); int c=1; q=c?malloc(2):ms; free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-owned-b-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); int c=1; q=c?ms:malloc(2); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-fallback-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=ms?ms:malloc(1); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-decl-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q=1?ms:malloc(1); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-expr-owned-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=({malloc(1); ms;}); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-getenv-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=1?malloc(1):getenv(\"X\"); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("helper-owned-elem",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=ident(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("container-helper-elem",
+                 "static void* ident(void* x){ return x; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; ps[0]=ident(ms); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("return-tern-owned-caller",
+                 "static void* pick(void* x){ void* r=1?x:malloc(1); return r; }\n"
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=pick(ms); free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("memcpy-paren-lhs",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; int i=0; memcpy(ps, ({void*q; if(1){(q)=&ms;i++;} q;}), sizeof(ms)); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("memcpy-paren2-lhs",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; memcpy(ps, ({void*q; ((q))=&ms; q;}), sizeof(ms)); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("tern-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=1?malloc(1):malloc(2); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("comma-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=(malloc(2), malloc(3)); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("memcpy-paren-local-readonly",
+                 "static void run_tool(void) { int a[1]; int v=3; memcpy(a, ({int*q; (q)=&v; q;}), sizeof(v)); a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("make-owned-local-readonly",
+                 "static void* make(void){ return malloc(1); }\n"
+                 "static void run_tool(void) { void* q=make(); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("ext-getter-local-readonly",
+                 "static void run_tool(void) { char buf[4]; char* q=strchr(buf, 'x'); q[0]++; }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
