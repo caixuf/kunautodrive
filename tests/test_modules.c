@@ -2710,6 +2710,130 @@ static void test_scenario_load_r10_hardening(void) {
     PASS();
 }
 
+
+/* ── ⑨ R11（架构 8.9 / 可靠性 9.0）──────────────────────────────
+ * landmarks 缺席 id 默认后重复（架构 G1）、stop heading 验而不
+ * 解析 + has_left_arrow 三组放行（架构 G2）。 */
+static void test_scenario_load_r11_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    ScenarioConfig* sc;
+    const char* path;
+
+    /* Landmarks: [{id:1},{no id}] traffic + [{x},{id:0}] stop must
+     * inject with unique ids (position default avoids explicit). */
+    {
+        const char* mp = _write_fixture("kun9_r11_lm_map",
+            "{\"roads\":[{\"id\":\"r0\","
+            "\"centerline\":[[0,0],[100,0]],\"lanes\":["
+            "{\"id\":\"r0.lane.1\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}],"
+            "\"landmarks\":{"
+            "\"traffic_lights\":[{\"id\":1,\"x\":10,\"green_s\":10},"
+            "{\"x\":20,\"green_s\":10}],"
+            "\"stop_lines\":[{\"x\":30,\"heading\":1.25},"
+            "{\"id\":0,\"x\":40}],"
+            "\"construction_zones\":[{\"id\":1,\"x\":60},"
+            "{\"x\":70}]}}");
+        char mabs[256], scen[1024];
+        snprintf(mabs, sizeof(mabs), "%s", mp);
+        snprintf(scen, sizeof(scen),
+                 "{\"name\":\"r11lm\",\"duration_s\":10,"
+                 "\"map_file\":\"%s\",\"ego\":{\"x\":0,\"y\":0},"
+                 "\"actors\":[]}", mabs);
+        path = _write_fixture("r11_lm_scen", scen);
+        TEST("landmarks missing-id defaults stay unique, heading kept");
+        sc = scenario_load(path);
+        ASSERT(sc != NULL && sc->traffic_light_count == 2 &&
+               sc->traffic_lights[0].id == 1 &&
+               sc->traffic_lights[1].id != 1 &&
+               sc->stop_line_count == 2 &&
+               sc->stop_lines[0].id != 0 &&
+               sc->stop_lines[1].id == 0 &&
+               sc->stop_lines[0].heading == 1.25 &&
+               sc->construction_zone_count == 2 &&
+               sc->construction_zones[0].id == 1 &&
+               sc->construction_zones[1].id != 1,
+               "default ids must not collide; stop heading parsed "
+               "(tl=%d,%d sl=%d,%d h=%g cz=%d,%d)",
+               sc ? sc->traffic_lights[0].id : -99,
+               sc ? sc->traffic_lights[1].id : -99,
+               sc ? sc->stop_lines[0].id : -99,
+               sc ? sc->stop_lines[1].id : -99,
+               sc ? sc->stop_lines[0].heading : -99.0,
+               sc ? sc->construction_zones[0].id : -99,
+               sc ? sc->construction_zones[1].id : -99);
+        scenario_free(sc);
+        remove(path);
+        remove(mabs);
+    }
+
+    /* has_left_arrow on stop/construction: unknown key for those
+     * groups, whole group not injected; traffic keeps it. */
+    {
+        const char* mp = _write_fixture("kun9_r11_hla_map",
+            "{\"roads\":[{\"id\":\"r0\","
+            "\"centerline\":[[0,0],[100,0]],\"lanes\":["
+            "{\"id\":\"r0.lane.1\",\"index\":1,\"direction\":1,"
+            "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}],"
+            "\"landmarks\":{"
+            "\"traffic_lights\":[{\"id\":0,\"x\":10,\"green_s\":10,"
+            "\"has_left_arrow\":true,\"left_green_s\":5}],"
+            "\"stop_lines\":[{\"x\":30,\"has_left_arrow\":true}],"
+            "\"construction_zones\":[{\"x\":60,"
+            "\"has_left_arrow\":true}]}}");
+        char mabs[256], scen[1024];
+        snprintf(mabs, sizeof(mabs), "%s", mp);
+        snprintf(scen, sizeof(scen),
+                 "{\"name\":\"r11hla\",\"duration_s\":10,"
+                 "\"map_file\":\"%s\",\"ego\":{\"x\":0,\"y\":0},"
+                 "\"actors\":[]}", mabs);
+        path = _write_fixture("r11_hla_scen", scen);
+        TEST("has_left_arrow stop/construction groups not injected");
+        sc = scenario_load(path);
+        ASSERT(sc != NULL && sc->traffic_light_count == 1 &&
+               sc->traffic_lights[0].has_left_arrow &&
+               sc->stop_line_count == 0 &&
+               sc->construction_zone_count == 0,
+               "has_left_arrow is traffic-only "
+               "(tl=%d sl=%d cz=%d)",
+               sc ? sc->traffic_light_count : -1,
+               sc ? sc->stop_line_count : -1,
+               sc ? sc->construction_zone_count : -1);
+        scenario_free(sc);
+        remove(path);
+        remove(mabs);
+    }
+
+    /* Scenario-body arrays share the allocator: explicit duplicate
+     * degrades + reassigns, missing id avoids explicit. */
+    path = _write_fixture("r11_body_ids",
+        "{\"name\":\"x\",\"duration_s\":10,"
+        "\"road_network\":{\"edges\":[{\"id\":0,\"lanes\":2,"
+        "\"nodes\":[[0,0],[100,0]]}]},\"actors\":[],"
+        "\"traffic_lights\":[{\"id\":1,\"x\":10,\"green_s\":10},"
+        "{\"x\":20,\"green_s\":10},{\"id\":1,\"x\":30,"
+        "\"green_s\":10}],"
+        "\"stop_lines\":[{\"x\":40,\"heading\":-0.5}]}");
+    TEST("body traffic ids unique, dup degraded, heading parsed");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded &&
+           sc->traffic_light_count == 3 &&
+           sc->traffic_lights[0].id == 1 &&
+           sc->traffic_lights[1].id != 1 &&
+           sc->traffic_lights[2].id != 1 &&
+           sc->traffic_lights[1].id != sc->traffic_lights[2].id &&
+           sc->stop_line_count == 1 &&
+           sc->stop_lines[0].heading == -0.5,
+           "body ids unique + dup degraded (ids=%d,%d,%d h=%g)",
+           sc ? sc->traffic_lights[0].id : -99,
+           sc ? sc->traffic_lights[1].id : -99,
+           sc ? sc->traffic_lights[2].id : -99,
+           sc ? sc->stop_lines[0].heading : -99.0);
+    scenario_free(sc);
+    remove(path);
+    PASS();
+}
+
 /* ── ⑨ 存量漂移门禁（R4 架构席 G3）──────────────────────────────
  * 已知字段表是手抄副本：新增读键未登记会在存量全量加载时冒出
  * unknown degraded。把「内嵌场景全量加载 + degraded 基线」钉进
@@ -3100,6 +3224,7 @@ int main(void) {
     test_scenario_load_r8_hardening();
     test_scenario_load_r9_hardening();
     test_scenario_load_r10_hardening();
+    test_scenario_load_r11_hardening();
     test_scenario_stock_drift_gate();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */

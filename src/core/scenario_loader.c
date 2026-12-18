@@ -1704,6 +1704,11 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                 {"length", 0.0, 1e6, false},
                 {"width", 0.0, 100.0, false},
             };
+            /* x bounds differ by design: traffic x is arc length
+             * along the (unrecorded) road, hence >= 0; stop /
+             * construction x is a world coordinate, hence signed. */
+            const bool lm_is_traffic =
+                strcmp(static_fields[i].field, "traffic_lights") == 0;
             const LmField* lf = lm_traffic;
             size_t lf_n = sizeof(lm_traffic) / sizeof(lm_traffic[0]);
             if (strcmp(static_fields[i].field, "stop_lines") == 0) {
@@ -1726,7 +1731,13 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                 cJSON* child = NULL;
                 cJSON_ArrayForEach(child, ent) {
                     if (!child->string) { entries_ok = false; break; }
-                    if (strcmp(child->string, "id") == 0 ||
+                    if (strcmp(child->string, "id") == 0)
+                        continue;
+                    /* R11 arch G2: has_left_arrow is a traffic-only
+                     * field; stop/construction entries carrying it
+                     * were waved through the known-key check and
+                     * silently dropped by parse. */
+                    if (lm_is_traffic &&
                         strcmp(child->string, "has_left_arrow") == 0)
                         continue;
                     bool known = false;
@@ -1748,9 +1759,11 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
                     if (seen_id_n < 64) seen_ids[seen_id_n++] = idv;
                     if (!entries_ok) break;
                 }
-                cJSON* jla = cJSON_GetObjectItemCaseSensitive(
-                    ent, "has_left_arrow");
-                if (jla && !cJSON_IsBool(jla)) entries_ok = false;
+                if (lm_is_traffic) {
+                    cJSON* jla = cJSON_GetObjectItemCaseSensitive(
+                        ent, "has_left_arrow");
+                    if (jla && !cJSON_IsBool(jla)) entries_ok = false;
+                }
                 for (size_t k = 0; k < lf_n && entries_ok; k++) {
                     cJSON* v = cJSON_GetObjectItemCaseSensitive(
                         ent, lf[k].k);
@@ -1832,6 +1845,74 @@ static int json_int_or(ScenarioConfig* sc, cJSON* j, int dflt,
         return dflt;
     }
     return (int)v;
+}
+
+/* R11 arch G1: landmarks validation checked explicit-id duplicates
+ * only, but parse defaulted a missing id to the position index --
+ * [{id:1},{no id}] injected as ids 1,1 (actor-id collision, R9,
+ * landmarks edition). Same allocation rule as actors, shared by
+ * the three landmark groups (map-injected and scenario-body arrays
+ * go through the same parse): pre-scan explicit valid ids, a
+ * missing/invalid/duplicate id gets the position index when free,
+ * else the smallest unused non-negative id; explicit duplicates
+ * degrade visibly and the later entry is reassigned. Group caps
+ * are <= 16, well under the 64 slots. */
+typedef struct {
+    int explicit_ids[64];
+    int n_explicit;
+    int used_ids[64];
+    int n_used;
+} GroupIdAlloc;
+
+static void group_id_alloc_init(GroupIdAlloc* ga, cJSON* arr, int n) {
+    ga->n_explicit = 0;
+    ga->n_used = 0;
+    if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) {
+        cJSON* ent = cJSON_GetArrayItem(arr, i);
+        if (!cJSON_IsObject(ent)) continue;
+        long long v = 0;
+        if (json_int_value(cJSON_GetObjectItemCaseSensitive(ent, "id"),
+                           INT_MIN, INT_MAX, &v))
+            ga->explicit_ids[ga->n_explicit++] = (int)v;
+    }
+}
+
+static int group_id_alloc_next(ScenarioConfig* sc, GroupIdAlloc* ga,
+                               cJSON* ent, int position,
+                               const char* field) {
+    cJSON* j = cJSON_GetObjectItemCaseSensitive(ent, "id");
+    long long id_v = 0;
+    bool id_explicit = json_int_value(j, INT_MIN, INT_MAX, &id_v);
+    bool id_dup = false;
+    if (id_explicit)
+        for (int k = 0; k < ga->n_used; k++)
+            if (ga->used_ids[k] == (int)id_v) id_dup = true;
+    int id;
+    if (id_explicit && !id_dup) {
+        id = (int)id_v;
+    } else {
+        int cand = position;
+        for (;;) {
+            bool taken = false;
+            for (int k = 0; k < ga->n_explicit; k++)
+                if (ga->explicit_ids[k] == cand) taken = true;
+            for (int k = 0; k < ga->n_used; k++)
+                if (ga->used_ids[k] == cand) taken = true;
+            if (!taken) break;
+            cand = (cand == position && position != 0) ? 0 : cand + 1;
+            if (cand == position) cand++;
+        }
+        if (id_dup) {
+            degrade_note(sc, "%s %lld duplicated, reassigned to %d",
+                         field, id_v, cand);
+            id = cand;
+        } else {
+            id = json_int_or(sc, j, cand, INT_MIN, INT_MAX, field);
+        }
+    }
+    if (ga->n_used < 64) ga->used_ids[ga->n_used++] = id;
+    return id;
 }
 
 static int cap_array(ScenarioConfig* sc, const char* field, int n, int cap) {
@@ -3020,14 +3101,16 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jlights)) {
         int n = cJSON_GetArraySize(jlights);
         n = cap_array(sc, "traffic_lights", n, SCENARIO_MAX_TRAFFIC_LIGHTS);
+        GroupIdAlloc tl_ids;
+        group_id_alloc_init(&tl_ids, jlights, n);
         int tlw = 0, tlwskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* jl = cJSON_GetArrayItem(jlights, i);
             if (!cJSON_IsObject(jl)) { tlwskipped++; continue; }
             ScenarioTrafficLight* tl = &sc->traffic_lights[tlw++];
             cJSON* j;
-            j = cJSON_GetObjectItemCaseSensitive(jl, "id");
-            tl->id = json_int_or(sc, j, i, INT_MIN, INT_MAX, "traffic_lights[].id");
+            tl->id = group_id_alloc_next(sc, &tl_ids, jl, tlw - 1,
+                                         "traffic_lights[].id");
             j = cJSON_GetObjectItemCaseSensitive(jl, "x");
             if (cJSON_IsNumber(j)) tl->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jl, "y_lane");
@@ -3115,19 +3198,26 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jsl)) {
         int n = cJSON_GetArraySize(jsl);
         n = cap_array(sc, "stop_lines", n, SCENARIO_MAX_STOP_LINES);
+        GroupIdAlloc sl_ids;
+        group_id_alloc_init(&sl_ids, jsl, n);
         int slw = 0, slwskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* js = cJSON_GetArrayItem(jsl, i);
             if (!cJSON_IsObject(js)) { slwskipped++; continue; }
             ScenarioStopLine* sl = &sc->stop_lines[slw++];
             cJSON* j;
-            j = cJSON_GetObjectItemCaseSensitive(js, "id");
-            sl->id = json_int_or(sc, j, i, INT_MIN, INT_MAX, "stop_lines[].id");
+            sl->id = group_id_alloc_next(sc, &sl_ids, js, slw - 1,
+                                         "stop_lines[].id");
             j = cJSON_GetObjectItemCaseSensitive(js, "x");
             if (cJSON_IsNumber(j)) sl->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(js, "y");
             if (cJSON_IsNumber(j)) sl->y = j->valuedouble;
             else sl->y = 0.0;
+            /* R11 arch G2: landmarks validation range-checked
+             * heading but parse never read it -- declared value
+             * silently lost while validation vouched for it. */
+            j = cJSON_GetObjectItemCaseSensitive(js, "heading");
+            if (cJSON_IsNumber(j)) sl->heading = j->valuedouble;
         }
         sc->stop_line_count = slw;
         note_skipped(sc, "stop_lines", slwskipped);
@@ -3139,14 +3229,16 @@ ScenarioConfig* scenario_load(const char* path) {
     if (cJSON_IsArray(jcz)) {
         int n = cJSON_GetArraySize(jcz);
         n = cap_array(sc, "construction_zones", n, SCENARIO_MAX_CONSTRUCTION_ZONES);
+        GroupIdAlloc cz_ids;
+        group_id_alloc_init(&cz_ids, jcz, n);
         int czw = 0, czwskipped = 0;
         for (int i = 0; i < n; i++) {
             cJSON* jz = cJSON_GetArrayItem(jcz, i);
             if (!cJSON_IsObject(jz)) { czwskipped++; continue; }
             ScenarioConstructionZone* cz = &sc->construction_zones[czw++];
             cJSON* j;
-            j = cJSON_GetObjectItemCaseSensitive(jz, "id");
-            cz->id = json_int_or(sc, j, i, INT_MIN, INT_MAX, "construction_zones[].id");
+            cz->id = group_id_alloc_next(sc, &cz_ids, jz, czw - 1,
+                                         "construction_zones[].id");
             j = cJSON_GetObjectItemCaseSensitive(jz, "x");
             if (cJSON_IsNumber(j)) cz->x = j->valuedouble;
             j = cJSON_GetObjectItemCaseSensitive(jz, "y");
