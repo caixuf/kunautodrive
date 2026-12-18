@@ -1755,6 +1755,121 @@ def main() -> int:
                                 "[0]" if "[" in _e else "")
                 return None
 
+            def _stmt_parts(inner):
+                # 语句表达式内部切分单源（R20）：分号
+                # 切段、复合语句 } 收尾即语句边界
+                # （R19）、label 前缀剥离，容器根/值
+                # 叶子/memcpy 中转三面共用同一文法，
+                # 不再各维护一份子集。
+                _parts, _d2, _cur = [], 0, []
+                for _i2, _ch in enumerate(inner):
+                    if _ch in "([{":
+                        _d2 += 1
+                    elif _ch in ")]}":
+                        _d2 -= 1
+                    if _ch == ";" and _d2 == 0:
+                        _parts.append("".join(_cur))
+                        _cur = []
+                    else:
+                        _cur.append(_ch)
+                        if _ch == "}" and _d2 == 0:
+                            _nxt = inner[_i2 + 1:].lstrip()
+                            if _nxt and (
+                                    _nxt[0].isalpha()
+                                    or _nxt[0] in
+                                    "_({") and not _re.match(
+                                        r"(?:else|while)\b",
+                                        _nxt):
+                                _parts.append(
+                                    "".join(_cur))
+                                _cur = []
+                _parts.append("".join(_cur))
+
+                def _strip_labels(_x):
+                    while True:
+                        _lm = _re.match(
+                            r"(?:[A-Za-z_]\w*|"
+                            r"case\s+[^:;]+|"
+                            r"default)\s*:\s*", _x)
+                        if not _lm:
+                            return _x
+                        _x = _x[_lm.end():]
+                _parts = [_strip_labels(_x.strip())
+                          for _x in _parts if _x.strip()]
+                return [_x for _x in _parts if _x]
+
+            def _stmt_assignments(inner):
+                # 复合段内赋值逐条提取（R20）：任意
+                # 嵌套深度的赋值语句逐条切 RHS，
+                # RHS 止于同层分号/逗号/复合收尾，
+                # break;/default:/do-while 尾巴不进
+                # RHS。整段一条正则取 RHS 时赋值后
+                # 跟第二条语句即污染落空（R19 残口）。
+                # 返回名字 -> [(RHS, 是否元素赋值)]，
+                # 同名多赋值全保留（分支并集语义）。
+                _out = {}
+                for _am in _re.finditer(
+                        r"(?<![\w.])([A-Za-z_]\w*)\s*"
+                        r"(\[[^\]]*\]\s*)?"
+                        r"(?:<<|>>|[-+*/%&|^])?=(?!=)",
+                        inner):
+                    _name = _am.group(1)
+                    if _name in ("case", "default",
+                                 "goto", "return", "if",
+                                 "else", "while", "for",
+                                 "switch", "sizeof", "do"):
+                        continue
+                    _pd = _bd = 0
+                    _i = _am.end()
+                    while _i < len(inner):
+                        _ch = inner[_i]
+                        if _ch in "([":
+                            _pd += 1
+                        elif _ch in ")]":
+                            if _pd == 0:
+                                break
+                            _pd -= 1
+                        elif _ch == "{":
+                            _bd += 1
+                        elif _ch == "}":
+                            if _bd == 0:
+                                break
+                            _bd -= 1
+                        elif _pd == 0 and _bd == 0 and \
+                                _ch in ";,":
+                            break
+                        _i += 1
+                    _rhs = inner[_am.end():_i].strip()
+                    if _rhs:
+                        _out.setdefault(_name, []).append(
+                            (_rhs, bool(_am.group(2))))
+                return _out
+
+            def _expand_relay(expr, assigns,
+                              _seen=frozenset()):
+                # 中转名代入（R20）：末表达式里的中转
+                # 名按全部赋值 RHS 代入成变体集，
+                # 传递代入到不动点（seen 防环），值
+                # 叶子/memcpy 中转与容器根 env 同
+                # 口径，不只认裸名末语句。
+                for _name, _rhss in assigns.items():
+                    if _name in _seen:
+                        continue
+                    _pat = r"(?<![\w.])" + _name + r"\b"
+                    if _re.search(_pat, expr):
+                        _out = []
+                        for _rhs, _elem in _rhss:
+                            _out += _expand_relay(
+                                _re.sub(
+                                    _pat,
+                                    lambda _m, _r=_rhs:
+                                    "(" + _r + ")",
+                                    expr),
+                                assigns,
+                                _seen | {_name})
+                        return _out
+                return [expr]
+
             def _container_roots(expr, arrays=frozenset(),
                                  _depth=0):
                 # 容器根解析单源（R16）：任意层括号/cast/
@@ -1797,80 +1912,41 @@ def main() -> int:
                     if not _x.startswith("({"):
                         return None
                     _close = _match_delim(_x, 0, "(", ")")
-                    if _close == len(_x) - 1:
-                        _e = _x
-                        _inner = _e[2:-2]
-                        _parts, _d2, _cur = [], 0, []
-                        for _i2, _ch in enumerate(_inner):
-                            if _ch in "([{":
-                                _d2 += 1
-                            elif _ch in ")]}":
-                                _d2 -= 1
-                            if _ch == ";" and _d2 == 0:
-                                _parts.append("".join(_cur))
-                                _cur = []
-                            else:
-                                _cur.append(_ch)
-                                # 复合语句收尾即语句边界
-                                # （R19）：({if(1){p=ps;}
-                                # p;}) 的 } 后无分号，
-                                # 不切段末语句被整段吞掉。
-                                if _ch == "}" and _d2 == 0:
-                                    _nxt = _inner[
-                                        _i2 + 1:].lstrip()
-                                    if _nxt and (
-                                            _nxt[0].isalpha()
-                                            or _nxt[0] in
-                                            "_({") and not \
-                                            _re.match(
-                                                r"(?:else|while)"
-                                                r"\b", _nxt):
-                                        _parts.append(
-                                            "".join(_cur))
-                                        _cur = []
-                        _parts.append("".join(_cur))
-                        # label 前缀剥离（R19）：末语句/
-                        # 赋值语句带 x:/case N:/default:
-                        # 与裸语句同口径解析根。
-                        def _strip_labels(_x):
-                            while True:
-                                _lm = _re.match(
-                                    r"(?:[A-Za-z_]\w*|"
-                                    r"case\s+[^:;]+|"
-                                    r"default)\s*:\s*",
-                                    _x)
-                                if not _lm:
-                                    return _x
-                                _x = _x[_lm.end():]
-                        _parts = [_strip_labels(_x.strip())
-                                  for _x in _parts
-                                  if _x.strip()]
-                        _parts = [_x for _x in _parts if _x]
-                        if not _parts:
-                            return set()
-                        _env = {}
-                        for _part in _parts[:-1]:
-                            _am = _re.search(
-                                r"([A-Za-z_]\w*)\s*"
-                                r"(?:<<|>>|[-+*/%&|^])?="
-                                r"(?!=)\s*(.+)$", _part,
-                                _re.S)
-                            if _am:
-                                # 复合语句内赋值 RHS 带
-                                # ;} 尾（R19）：if(1){p=ps;}
-                                # 段尾不进根解析。
-                                _env[_am.group(1)] = \
+                    if _close != len(_x) - 1:
+                        return None
+                    _inner = _x[2:-2]
+                    _parts = _stmt_parts(_inner)
+                    if not _parts:
+                        return set()
+                    # env 按复合段内逐条赋值建（R20）：
+                    # if/while/switch/do 复合体内多语句
+                    # 与赋值后跟 break; 同口径，同名多
+                    # 赋值根取并集（分支语义），元素
+                    # 赋值不冒充容器本体中转。
+                    _env = {}
+                    for _name, _rhss in \
+                            _stmt_assignments(
+                                _inner).items():
+                        for _rhs, _elem in _rhss:
+                            if not _elem:
+                                _env.setdefault(
+                                    _name, set()).update(
                                     _container_roots(
-                                        _am.group(2).rstrip(
-                                            " \t\r\n;}"),
-                                        arrays, _depth + 1)
-                        _roots = _container_roots(
-                            _parts[-1], arrays, _depth + 1)
-                        _out = set()
-                        for _r in _roots:
-                            _out |= _env.get(_r, {_r})
-                        return _out
-                    return None
+                                        _rhs, arrays,
+                                        _depth + 1))
+                    _roots = _container_roots(
+                        _parts[-1], arrays, _depth + 1)
+                    _out, _seen = set(), set()
+                    _stack = list(_roots)
+                    while _stack:
+                        _r = _stack.pop()
+                        if _r in _env and \
+                                _r not in _seen:
+                            _seen.add(_r)
+                            _stack.extend(_env[_r])
+                        else:
+                            _out.add(_r)
+                    return _out
                 _sr = _stmt_expr_roots(_e)
                 if _sr is not None:
                     return _sr
@@ -2125,26 +2201,22 @@ def main() -> int:
                 if _e.startswith("({"):
                     # 完整语句表达式或被分号截断的形态
                     # （元素 RHS 正则在内部分号处截断）。
+                    # 末表达式中转名按复合段内逐条赋值
+                    # 代入（R20），与容器根 env 同口径，
+                    # 复合体内多语句不因中转洗白。
                     _inner = _e[2:-2] if _e.endswith("})") \
                         and _match_delim(
                             _e, 0, "(", ")") == len(_e) - 1 \
                         else _e[2:].rstrip(" })")
-                    _parts, _depth, _cur = [], 0, []
-                    for _ch in _inner:
-                        if _ch in "([{":
-                            _depth += 1
-                        elif _ch in ")]}":
-                            _depth -= 1
-                        if _ch == ";" and _depth == 0:
-                            _parts.append("".join(_cur))
-                            _cur = []
-                        else:
-                            _cur.append(_ch)
-                    _parts.append("".join(_cur))
-                    _parts = [p.strip() for p in _parts
-                              if p.strip()]
-                    return _value_leaves(_parts[-1]) \
-                        if _parts else []
+                    _parts = _stmt_parts(_inner)
+                    if not _parts:
+                        return []
+                    _assigns = _stmt_assignments(_inner)
+                    _leaves = []
+                    for _variant in _expand_relay(
+                            _parts[-1], _assigns):
+                        _leaves += _value_leaves(_variant)
+                    return _leaves
                 while _e.startswith("(") and _match_delim(
                         _e, 0, "(", ")") == len(_e) - 1:
                     _e = _e[1:-1].strip()
@@ -2336,42 +2408,19 @@ def main() -> int:
                         _src.endswith("})") and \
                         _match_delim(_src, 0, "(", ")") == \
                         len(_src) - 1 else _src[2:]
-                    _parts, _depth, _cur = [], 0, []
-                    for _ch in _inner:
-                        if _ch in "([{":
-                            _depth += 1
-                        elif _ch in ")]}":
-                            _depth -= 1
-                        if _ch == ";" and _depth == 0:
-                            _parts.append("".join(_cur))
-                            _cur = []
-                        else:
-                            _cur.append(_ch)
-                    _parts.append("".join(_cur))
-                    _parts = [x.strip() for x in _parts
-                              if x.strip()]
+                    _parts = _stmt_parts(_inner)
                     if not _parts:
                         return False
-                    _relay = {}
-                    for _st in _parts[:-1]:
-                        _am = _re.search(
-                            r"\b([A-Za-z_]\w*)\s*"
-                            r"(?:\[[^\]]*\])?\s*=(?!=)"
-                            r"\s*(.+)$", _st, _re.S)
-                        if _am:
-                            _relay[_am.group(1)] = \
-                                _am.group(2)
-                    _last = _parts[-1]
-                    _seen = set()
-                    while _re.fullmatch(
-                            r"[A-Za-z_]\w*", _last) and \
-                            _last in _relay and \
-                            _last not in _seen:
-                        _seen.add(_last)
-                        _last = _relay[_last].strip()
-                    return _memcpy_src_alias(
-                        _last, params, alias, globals_,
-                        alias_returning)
+                    # 中转按复合段内逐条赋值代入（R20），
+                    # 与容器根/值叶子同口径，复合体内
+                    # 多语句/while-break 不逃逸。
+                    _assigns = _stmt_assignments(_inner)
+                    return any(
+                        _memcpy_src_alias(
+                            _variant, params, alias,
+                            globals_, alias_returning)
+                        for _variant in _expand_relay(
+                            _parts[-1], _assigns))
                 for _leaf in _value_leaves(_src):
                     if "{" in _leaf:
                         _b = _leaf.index("{")
@@ -3083,7 +3132,19 @@ def main() -> int:
                             r"\b([A-Za-z_]\w*)\b", _rhs))
                         if "->" in _rhs or _rhs_ids & (
                                 params | alias | globals_):
-                            if _name not in owned:
+                            # owned 不挡后续身份赋值
+                            # （R20）：q=malloc(1); q=ms
+                            # 后 q 是别名，owned/alias
+                            # 并存时消费面 alias 优先
+                            # （_is_local_target/
+                            # _target_classify 先查
+                            # alias），不因先自有洗白。
+                            # 调用/数据 RHS（body=
+                            # read_post_body(fd,...)/
+                            # json=cJSON_Print(root)）
+                            # 是自有结果/数据拷贝，owned
+                            # 守卫保留，不误杀真实基线。
+                            if _name not in owned or                                     _load_alias(_rhs, True):
                                 alias.add(_name)
                         elif _rhs_ids & owned or \
                                 _re.fullmatch(
@@ -5811,6 +5872,59 @@ def main() -> int:
                  _get_branch, _stream_anchor, False),
                 ("alias-chain-local-readonly",
                  "static void run_tool(void) { void* a1=a2; void* a2=malloc(1); free(a1); }\n",
+                 _get_branch, _stream_anchor, False),
+                # R20 两席残口：复合段内切分/
+                # owned 重赋值。
+                ("stmt-if-multi-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; int i=0; 0[({void**p; int i=0; if(1){p=ps;i++;} p;})]=ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-block-multi-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[({void**p; int i=0; {p=ps;i++;} p;})]=ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-while-break-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[({void**p; while(1){p=ps;break;} p;})]=ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-do-while-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[({void**p; do{p=ps;}while(0); p;})]=ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-switch-break-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; 0[({void**p; switch(1){case 1: p=ps; break; default: p=0;} p;})]=ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-else-multi-container",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; int i=0; 0[({void**p; if(0){p=0;}else{p=ps;i++;} p;})]=ms; free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-value-if-multi-elem",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; int i=0; ps[0]=({void**p; if(1){p=ms;i++;} p;}); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-memcpy-if-multi",
+                 "static void run_tool(MonitorServer* ms) { void* ps[1]; int i=0; memcpy(ps, ({void*q; if(1){q=&ms;i++;} q;}), sizeof(ms)); free(ps[0]); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("owned-reassign-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q=malloc(1); q=ms; free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("owned-reassign-decl-elem",
+                 "static void run_tool(MonitorServer* ms) { void* q; q=malloc(1); q=ms; free(q); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("owned-reassign-chain-elem",
+                 "static void run_tool(MonitorServer* ms) { void* a2; void* a1=a2; a2=malloc(1); a2=ms; free(a1); }\n",
+                 _branch_ms, _stream_anchor, True),
+                ("stmt-if-multi-branch",
+                 "",
+                 '    if (strcmp(path, "/api/newtool") == 0) {'
+                 " void* ps[1]; int i=0; 0[({void**p; if(1){p=ps;i++;} p;})]=ms;"
+                 " free(ps[0]); return finish_response(fd,"
+                 " client_keep_alive); }\n", _stream_anchor, True),
+                ("stmt-if-multi-local-readonly",
+                 "static void run_tool(void) { int a[1]; int i=0; ({int*p; int i=0; if(1){p=a;i++;} p;})[0]=3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("stmt-while-break-local-readonly",
+                 "static void run_tool(void) { int a[1]; ({int*p; while(1){p=a;break;} p;})[0]=3; a[0]++; }\n",
+                 _get_branch, _stream_anchor, False),
+                ("owned-malloc-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); free(q); }\n",
+                 _get_branch, _stream_anchor, False),
+                ("owned-reassign-local-readonly",
+                 "static void run_tool(void) { void* q=malloc(1); q=malloc(2); free(q); }\n",
                  _get_branch, _stream_anchor, False),
             ):
                 _mut = _src.replace(
