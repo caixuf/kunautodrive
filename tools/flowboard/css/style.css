@@ -687,3 +687,5 @@ body[data-freshness="demo"] .analyze-card{box-shadow:inset 3px 0 0 #bc8cff}
   .analyze-scroll{max-height:220px;min-height:0}
   .analyze-badge{display:none}
 }
+.ws-analyze,.analyze-top,#charts{max-width:100%;box-sizing:border-box}
+.chart-box{max-width:100%;box-sizing:border-box}
