@@ -520,6 +520,24 @@ else()
     message(STATUS "zlib not found — monitor_server gzip disabled (install zlib1g-dev)")
 endif()
 
+# ── libzstd: MCAP zstd chunk 解压（官方 writer 默认压缩形态）──
+# 可选：找不到则 zstd chunk 显式点名拒绝，不静默丢数据。
+if(PkgConfig_FOUND)
+    pkg_check_modules(ZSTD QUIET libzstd)
+endif()
+if(NOT ZSTD_FOUND)
+    find_path(ZSTD_INCLUDE_DIRS zstd.h)
+    find_library(ZSTD_LIBRARIES NAMES zstd)
+    if(ZSTD_INCLUDE_DIRS AND ZSTD_LIBRARIES)
+        set(ZSTD_FOUND TRUE)
+    endif()
+endif()
+if(ZSTD_FOUND)
+    message(STATUS "libzstd found: enabling MCAP zstd chunk decompression")
+else()
+    message(STATUS "libzstd not found — MCAP zstd chunks will be rejected by name (install libzstd-dev)")
+endif()
+
 set(PLUGIN_SOURCES
     src/plugins/example_process.c
     src/plugins/example_task.c
@@ -569,6 +587,11 @@ endif()
 if(ZLIB_FOUND)
     target_compile_definitions(flowengine_core PUBLIC FLOWENGINE_USE_ZLIB)
     target_link_libraries(flowengine_core ZLIB::ZLIB)
+endif()
+if(ZSTD_FOUND)
+    target_compile_definitions(flowengine_core PUBLIC FLOWENGINE_USE_ZSTD)
+    target_include_directories(flowengine_core PUBLIC ${ZSTD_INCLUDE_DIRS})
+    target_link_libraries(flowengine_core ${ZSTD_LIBRARIES})
 endif()
 
 # 创建插件动态库

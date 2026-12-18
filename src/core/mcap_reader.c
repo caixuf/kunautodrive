@@ -14,10 +14,13 @@
  *   framing=2：旧私有 magic "\x89MCAP\r\n\x1a\n" + u16 字符串。
  * 两者无 data/summary CRC 保证，完整性等级 none。
  *
- * 失效语义：无压缩 chunk 真交付内层记录（头 size/CRC/时间窗
- * 先验，内层只许 Schema/Channel/Message/MessageIndex，嵌套
- * chunk 拒绝）；压缩 chunk/Attachment/未知 op 显式 -1 并点名
- * 原因（last_error），不静默跳过冒充播完；Statistics 的
+ * 失效语义：无压缩/zstd chunk 真交付内层记录（zstd 需构建期
+ * libzstd，FLOWENGINE_USE_ZSTD；头 size 上限/时间窗先验、
+ * uncompressed_crc 非零真验、=0 按规范未提供不验，内层只许
+ * Schema/Channel/Message，内层 MessageIndex/嵌套 chunk 拒绝）；
+ * lz4 等不支持的压缩/Attachment/未知 op 显式 -1 并点名原因
+ * （last_error），且 -1 锁存为终态（重试恒 -1，seek_start 清），
+ * 不跳过损坏段冒充播完；Statistics 的
  * chunk_count 与本趟实际 chunk 数在 Footer 对账。唯一正常 EOF
  * 是 Footer + 尾 magic + 真文件尾
  * （尾随垃圾报错）且 Statistics 对账相符。MessageIndex/
@@ -35,6 +38,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdarg.h>
+#if defined(FLOWENGINE_USE_ZSTD)
+#include <zstd.h>
+#endif
 
 #define MCAP_MAGIC_LEN 8
 #define MCAP_MAGIC_STD    "\x89MCAP0\r\n"
@@ -476,54 +482,92 @@ static int load_chunk(McapReader* r, uint64_t len64) {
         free(buf);
         return set_error(r, "chunk compression field overruns record");
     }
-    if (comp_len > 0) {
-        char name[32];
-        uint32_t n = comp_len < sizeof(name) - 1 ? comp_len
-                                                 : sizeof(name) - 1;
-        for (uint32_t i = 0; i < n; i++) {
-            uint8_t c = buf[32 + i];
-            name[i] = c >= 0x20 && c < 0x7f ? (char)c : '?';
-        }
-        name[n] = '\0';
-        free(buf);
-        return set_error(r, "unsupported MCAP chunk compression '%s' "
-                            "(only uncompressed chunks are readable; "
-                            "zstd/lz4 decompression not implemented)",
-                         name);
+    char compression[32];
+    uint32_t cn = comp_len < sizeof(compression) - 1
+                      ? comp_len : (uint32_t)sizeof(compression) - 1;
+    for (uint32_t i = 0; i < cn; i++) {
+        uint8_t c = buf[32 + i];
+        compression[i] = c >= 0x20 && c < 0x7f ? (char)c : '?';
     }
-    uint64_t records_len = r64(buf + 32);
-    if (40 + records_len != len64) {
+    compression[cn] = '\0';
+    uint64_t records_off = 32ull + comp_len + 8;
+    uint64_t records_len = r64(buf + 32 + comp_len);
+    if (records_off + records_len != len64) {
         free(buf);
         return set_error(r, "chunk records length mismatch");
     }
-    if (uncomp_size != records_len ||
-        uncomp_size > MCAP_READER_MAX_CHUNK_LEN) {
+    if (uncomp_size > MCAP_READER_MAX_CHUNK_LEN) {
         free(buf);
-        return set_error(r, "chunk uncompressed_size %llu mismatch/"
-                            "over limit",
+        return set_error(r, "chunk uncompressed_size %llu over limit",
                          (unsigned long long)uncomp_size);
     }
     if (start_ns > end_ns) {
         free(buf);
         return set_error(r, "chunk message time window inverted");
     }
-    const uint8_t* records = buf + 40;
-    if (uncomp_crc != 0 &&
-        mcap_crc32_update(0, records, (size_t)records_len) != uncomp_crc) {
+    const uint8_t* records = buf + records_off;
+    uint8_t* inner = NULL;
+    uint32_t inner_len = 0;
+    uint32_t inner_pos = 0;
+    if (comp_len == 0) {
+        if (uncomp_size != records_len) {
+            free(buf);
+            return set_error(r, "chunk uncompressed_size %llu mismatch",
+                             (unsigned long long)uncomp_size);
+        }
+        /* 不再整份拷贝内层：chunk_buf 直接持有记录缓冲，
+         * chunk_pos 从 records 偏移起消费（省一份 64MiB 上限内存） */
+        inner = buf;
+        inner_len = (uint32_t)len64;
+        inner_pos = (uint32_t)records_off;
+        buf = NULL;
+    } else if (comp_len == 4 && memcmp(buf + 32, "zstd", 4) == 0) {
+#if defined(FLOWENGINE_USE_ZSTD)
+        inner = (uint8_t*)malloc(uncomp_size ? (size_t)uncomp_size : 1);
+        if (!inner) {
+            free(buf);
+            return set_error(r, "chunk allocation failed");
+        }
+        size_t got = ZSTD_decompress(inner, (size_t)uncomp_size,
+                                     records, (size_t)records_len);
+        if (ZSTD_isError(got) || got != (size_t)uncomp_size) {
+            free(inner);
+            free(buf);
+            return set_error(r, "chunk zstd decompress failed "
+                                "(%s, got %llu want %llu)",
+                             ZSTD_isError(got) ? ZSTD_getErrorName(got)
+                                               : "size mismatch",
+                             (unsigned long long)(ZSTD_isError(got) ? 0 : got),
+                             (unsigned long long)uncomp_size);
+        }
+        inner_len = (uint32_t)uncomp_size;
         free(buf);
+        buf = NULL;
+#else
+        free(buf);
+        return set_error(r, "unsupported MCAP chunk compression 'zstd' "
+                            "(built without libzstd; rebuild with "
+                            "libzstd-dev for zstd chunk support)");
+#endif
+    } else {
+        free(buf);
+        return set_error(r, "unsupported MCAP chunk compression '%s' "
+                            "(only uncompressed/zstd chunks are "
+                            "readable; lz4 decompression not "
+                            "implemented)", compression);
+    }
+    /* uncompressed_crc=0 按规范表示未提供，不验（strict 靠外层
+     * 双 CRC 覆盖 chunk 字节）；非零必须真验后才交付。 */
+    if (uncomp_crc != 0 &&
+        mcap_crc32_update(0, inner + inner_pos,
+                          inner_len - inner_pos) != uncomp_crc) {
+        free(inner);
         return set_error(r, "chunk uncompressed_crc mismatch");
     }
-    uint8_t* inner = (uint8_t*)malloc(records_len ? (size_t)records_len : 1);
-    if (!inner) {
-        free(buf);
-        return set_error(r, "chunk allocation failed");
-    }
-    memcpy(inner, records, (size_t)records_len);
-    free(buf);
     chunk_clear(r);
     r->chunk_buf = inner;
-    r->chunk_len = (uint32_t)records_len;
-    r->chunk_pos = 0;
+    r->chunk_len = inner_len;
+    r->chunk_pos = inner_pos;
     r->chunk_start_ns = start_ns;
     r->chunk_end_ns = end_ns;
     r->chunks_seen++;
@@ -533,7 +577,7 @@ static int load_chunk(McapReader* r, uint64_t len64) {
 /* 消费当前 chunk 的下一条内层记录。msg 非 NULL 时交付消息，
  * NULL 时只记账（strict 预验）。1=交付一条，0=chunk 耗尽，
  * -1=损坏/不支持（last_error 点名）。内层只许 Schema/Channel/
- * Message/MessageIndex；嵌套 chunk 与其它 op 显式拒绝。 */
+ * Message；内层 MessageIndex/嵌套 chunk 与其它 op 显式拒绝。 */
 static int chunk_next(McapReader* r, McapMessage* msg) {
     while (r->chunk_pos < r->chunk_len) {
         uint32_t pos = r->chunk_pos;
@@ -550,7 +594,12 @@ static int chunk_next(McapReader* r, McapMessage* msg) {
         const uint8_t* payload = r->chunk_buf + pos + 9;
         uint32_t len = (uint32_t)len64;
         r->chunk_pos = pos + 9 + len;
-        if (op == MCAP_OP_MESSAGE_INDEX) continue;  /* 索引面跳过 */
+        if (op == MCAP_OP_MESSAGE_INDEX) {
+            /* 规范：MessageIndex 在 chunk 外、紧随 chunk；内层
+             * 出现（含垃圾 payload）是结构损坏，不跳过放行 */
+            chunk_clear(r);
+            return set_error(r, "message index record inside chunk");
+        }
         if (op == MCAP_OP_SCHEMA || op == MCAP_OP_CHANNEL) {
             uint32_t cap = op == MCAP_OP_SCHEMA ? 65536 : 4096;
             if (len64 >= cap) {
@@ -588,8 +637,8 @@ static int chunk_next(McapReader* r, McapMessage* msg) {
         }
         uint16_t ch_id = r16(payload);
         uint64_t log_ns = r64(payload + 6);
-        if ((r->chunk_start_ns != 0 || r->chunk_end_ns != 0) &&
-            (log_ns < r->chunk_start_ns || log_ns > r->chunk_end_ns)) {
+        if (log_ns < r->chunk_start_ns || log_ns > r->chunk_end_ns) {
+            /* 时间窗 0/0 配非零 log_time 同样是说谎，不豁免 */
             chunk_clear(r);
             return set_error(r, "chunk message log_time outside "
                                 "chunk time window");
@@ -953,8 +1002,7 @@ McapReader* mcap_reader_open_strict(const char* path) {
     return r;
 }
 
-int mcap_reader_next(McapReader* r, McapMessage* msg) {
-    if (!r || !msg) return -1;
+static int mcap_reader_next_impl(McapReader* r, McapMessage* msg) {
 
     for (;;) {
         if (r->chunk_buf) {
@@ -1157,6 +1205,23 @@ int mcap_reader_next(McapReader* r, McapMessage* msg) {
     }
 }
 
+int mcap_reader_next(McapReader* r, McapMessage* msg) {
+    if (!r || !msg) return -1;
+    /* 错误锁存：-1 是终态，重试恒 -1 且保留首因，不跳过损坏
+     * 段（压缩 chunk/内层垃圾等）走到干净 EOF 冒充播完。
+     * seek_start 清锁存后可重播。 */
+    if (r->failed) return -1;
+    int rc = mcap_reader_next_impl(r, msg);
+    if (rc < 0) {
+        r->failed = 1;
+        if (!r->last_error[0])
+            set_error(r, "mcap read error (corrupt/truncated file)");
+    } else if (rc == 1) {
+        r->last_error[0] = '\0';  /* 成功交付后旧错误串不残留 */
+    }
+    return rc;
+}
+
 int mcap_reader_seek_start(McapReader* r) {
     if (!r) return -1;
     if (record_fseek64(r->fp, (int64_t)(r->data_start), SEEK_SET) != 0) return -1;
@@ -1166,6 +1231,7 @@ int mcap_reader_seek_start(McapReader* r) {
     r->statistics_records = 0;
     r->chunks_seen = 0;
     chunk_clear(r);
+    r->failed = 0;
     r->last_error[0] = '\0';
     r->delivered_total = 0;
     r->delivered_min_log_ns = 0;

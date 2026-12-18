@@ -7,11 +7,16 @@
  * 分帧、更旧的私有 magic+u16 字符串。完整性：标准文件 DataEnd 的
  * data_section_crc 与 Footer summary_crc 非零时真验（覆盖范围按
  * 规范），mcap_reader_integrity 显形验到哪一层；CRC 只防损坏
- * 不防伪造。Chunk：无压缩 chunk（compression=""，官方 writer
- * 可选形态）真交付内层 Schema/Channel/Message，chunk 头的
- * uncompressed_size/CRC/时间窗先验后交付；压缩 chunk（zstd/
- * lz4 等）解压未实现，显式 -1 并经 mcap_reader_last_error
- * 点名 compression，不静默丢数据、不冒充播完。
+ * 不防伪造。Chunk：无压缩 chunk（compression=""）与 zstd
+ * chunk（构建期找到 libzstd 时，FLOWENGINE_USE_ZSTD）真交付
+ * 内层 Schema/Channel/Message；chunk 头先验 uncompressed_size
+ * 上限、时间窗与消息 log_time 对账、uncompressed_crc 非零时
+ * 真验（CRC=0 按规范表示未提供，不验、靠外层双 CRC 兜底，
+ * strict 模式外层双 CRC 必须非零）。lz4/其它压缩、或构建期
+ * 无 libzstd 时的 zstd chunk，显式 -1 并经
+ * mcap_reader_last_error 点名 compression，不静默丢数据、
+ * 不冒充播完。内层只许 Schema/Channel/Message，MessageIndex
+ * 在 chunk 外（规范），内层出现即拒绝。
  *
  * 两种打开模式：
  *   mcap_reader_open        流式：消息先交付、DataEnd/Footer 处才
@@ -128,6 +133,7 @@ typedef struct {
     uint64_t chunk_start_ns;     /**< 当前 chunk 宣称时间窗 */
     uint64_t chunk_end_ns;
     char     last_error[160];    /**< 最近一次 -1 的点名原因（无则空串） */
+    int      failed;             /**< 错误锁存：-1 后 next 恒 -1 直至 seek_start */
 
     /* 回放控制 */
     uint64_t base_time_ns;       /**< 第一条消息的时间戳 */
@@ -163,10 +169,13 @@ McapReader* mcap_reader_open_strict(const char* path);
  * @param r     reader
  * @param msg   输出消息（调用者提供内存）
  * @return      1=成功, 0=文件结束, -1=错误/不支持
- * 无压缩 chunk 内层消息照常交付（chunk 内注册的 channel 动态
- * 登记，open 时 channel 列表可能还不全）；压缩 chunk（zstd/lz4）
- * /Attachment/未知 op 显式 -1 并点名原因（mcap_reader_last_error），
- * 不静默跳过冒充播完。唯一正常 EOF 是 Footer+尾 magic+真文件尾，
+ * 无压缩/zstd chunk 内层消息照常交付（chunk 内注册的 channel
+ * 动态登记，open 时 channel 列表可能还不全）；lz4 等不支持的
+ * 压缩/Attachment/未知 op 显式 -1 并点名原因
+ * （mcap_reader_last_error），不静默跳过冒充播完。-1 是终态
+ * 锁存：其后 next 恒返回 -1（last_error 保留首因），重试不会
+ * 跳过损坏段走到干净 EOF；mcap_reader_seek_start 清锁存重播。
+ * 成功交付一条后 last_error 清空。唯一正常 EOF 是 Footer+尾 magic+真文件尾，
  * 且 Statistics（若有，含 chunk_count）与实际交付对账相符。
  * DataEnd 之前出现的新 Channel 记录（中途注册，标准允许）动态
  * 登记，channel 列表随回放增长；DataEnd 之后的新 channel 拒绝。
@@ -182,7 +191,7 @@ int mcap_reader_next(McapReader* r, McapMessage* msg);
 const char* mcap_reader_last_error(const McapReader* r);
 
 /**
- * 跳到文件开头重新回放。
+ * 跳到文件开头重新回放（清错误锁存与 last_error）。
  */
 int mcap_reader_seek_start(McapReader* r);
 
