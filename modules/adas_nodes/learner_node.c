@@ -142,6 +142,23 @@ static int g_learner_initialized;  /* 防未 cleanup 重 init 泄漏/双订阅 *
  * 全部完成后才清。锁序 lifecycle -> input -> buf；execute/health/
  * 回调不取 lifecycle，不会与 join 死锁。 */
 static pthread_mutex_t g_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* 运行态（⑯ R10 入口守卫，两席 G1）：只在 lifecycle 锁内读写。
+ * 0=未 start，1=运行中，2=已 stop（或 start 失败毒化）。
+ * start 只许 initialized 且 0 时进入；1 时幂等返回不重复注册
+ * 调度器；2 时显式拒绝（重启须 cleanup+init，taskbase 已
+ * join、调度器注册表已有旧条目，原地 restart 无契约）。
+ * stop 只在 1 时 task_stop，其余 no-op 不碰 taskbase——旧实现
+ * cleanup 后 stop 会锁已 destroy 的 taskbase mutex、init 前
+ * stop 锁零初始化 mutex，都是 UB 面。cleanup 后 start 同理
+ * 拒绝，不再拿已 free 的 sample_buf/已 destroy 的 mutex 跑。 */
+static int g_learner_run_state;
+/* 本世 init 在 discovery 里新增的 learner/status 条目数
+ * （transport_advertise 内部一条 + 本节点显式一条，⑯ R10）：
+ * discovery_advertise 只追加不去重，旧实现每 init/cleanup
+ * 循环净增两条，终填满 DISC_MAX_TOPICS_PER_NODE。cleanup/
+ * 回滚按此计数 discovery_unadvertise 逐条撤销。lifecycle
+ * 锁内读写。 */
+static int g_discovery_advertised;
 /* save 结果字段 atomic（⑯ R9）：execute 周期保存写、cleanup final
  * save 写、health/status 读，此前只锁了读侧（input 锁）写侧无锁，
  * TSan 必报。放 g 外避免 memset 原子对象；init 时清零。 */
@@ -852,29 +869,68 @@ static int learner_init_setup_locked(MessageBus* bus, Transport* transport,
  * （不冒充新鲜），任一 subscribe/advertise 失败回滚退订+释放
  * 并使 init 失败。discovery_advertise 是拓扑声明面非数据面
  * （共享 DiscoveryManager 满额是常态，⑭ 实测），失败只 WARN。 */
+/* 四路退订并查 rc（⑯ R10 可靠性 G3：旧回滚/cleanup 全忽略
+ * 退订返回值）。transport_unsubscribe 现仅空参失败，但失败
+ * 必须显形——残留回调指向即将释放的状态。返回失败数。 */
+static int learner_unsubscribe_all(Transport* transport) {
+    static const struct { const char* topic; MessageCallback cb; } subs[] = {
+        { "fusion/localization",  on_fusion },
+        { "planning/trajectory",  on_planning },
+        { "perception/obstacles", on_obstacles },
+        { "control/cmd",          on_control_cmd },
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+        if (transport_unsubscribe(transport, subs[i].topic, subs[i].cb) != 0) {
+            LOG_WARN("learner", "unsubscribe %s failed", subs[i].topic);
+            failures++;
+        }
+    }
+    return failures;
+}
+
+/* 撤销本世新增的 discovery 条目（⑯ R10）：无 transport 层
+ * unadvertise API（route 的 is_publisher 残留无害：重复
+ * advertise 幂等、publish 仍走原 route），但 discovery
+ * 条目只追加不去重，必须逐条撤销防填满。 */
+static void learner_unadvertise_discovery(void) {
+    if (g.discovery) {
+        for (int i = 0; i < g_discovery_advertised; i++)
+            discovery_unadvertise(g.discovery, "learner/status");
+    }
+    g_discovery_advertised = 0;
+}
+
 static int learner_subscribe_and_task_init(Transport* transport,
                                            DiscoveryManager* discovery) {
+    /* advertise 排最后（⑯ R10）：任一 subscribe 失败时 advertise
+     * 尚未发生，回滚面只剩退订；旧顺序 advertise 成功后
+     * subscribe 失败会残留 discovery 条目且无撤销。 */
     int sub_failures = 0;
     sub_failures += transport_subscribe(transport, "fusion/localization", on_fusion, NULL) != 0;
     sub_failures += transport_subscribe(transport, "planning/trajectory", on_planning, NULL) != 0;
     sub_failures += transport_subscribe(transport, "perception/obstacles", on_obstacles, NULL) != 0;
     sub_failures += transport_subscribe(transport, "control/cmd",          on_control_cmd, NULL) != 0;
-    sub_failures += transport_advertise(transport, "learner/status", 0x4C524E53u) != 0;
+    if (sub_failures == 0 &&
+        transport_advertise(transport, "learner/status", 0x4C524E53u) != 0)
+        sub_failures++;
     if (sub_failures != 0) {
         LOG_ERROR("learner", "subscribe/advertise failed (%d of 5)", sub_failures);
-        transport_unsubscribe(transport, "fusion/localization", on_fusion);
-        transport_unsubscribe(transport, "planning/trajectory", on_planning);
-        transport_unsubscribe(transport, "perception/obstacles", on_obstacles);
-        transport_unsubscribe(transport, "control/cmd", on_control_cmd);
+        learner_unsubscribe_all(transport);
         free(g.sample_buf);
         g.sample_buf = NULL;
         pthread_mutex_destroy(&g.buf_mutex);
         pthread_mutex_destroy(&g.model_mutex);
         return -1;
     }
+    /* transport_advertise 内部已 discovery_advertise 一条；
+     * 显式再一条带 train_hz。两条都记账，cleanup 逐条撤销。 */
+    g_discovery_advertised = 1;
     if (discovery_advertise(discovery, "learner/status", 0x4C524E53u,
                             CAP_PUBLISHER, g.cfg_train_hz) != 0)
         LOG_WARN("learner", "discovery_advertise learner/status failed (topology only)");
+    else
+        g_discovery_advertised++;
 
     /* 托管模式：初始化嵌入的 TaskBase 并挂上 vtable。s_plugin.taskbase 在
      * 静态初始化里已指向 &g.taskbase，故此处只需填好其内容。max_frequency_hz
@@ -887,12 +943,11 @@ static int learner_subscribe_and_task_init(Transport* transport,
     cfg.max_frequency_hz = 1000000.0 / 50000.0;  /* 20 Hz 采样循环 */
     cfg.enable_stats     = true;
     if (task_base_init(&g.taskbase, &learner_vtable, &cfg) != 0) {
-        /* 订阅已注册：回滚退订+释放，不留悬空回调（⑯ R8）。 */
+        /* 订阅已注册：回滚退订+撤销 discovery+释放，不留悬空
+         * 回调与残留拓扑条目（⑯ R8/R10）。 */
         LOG_WARN("learner", "task_base_init failed");
-        transport_unsubscribe(transport, "fusion/localization", on_fusion);
-        transport_unsubscribe(transport, "planning/trajectory", on_planning);
-        transport_unsubscribe(transport, "perception/obstacles", on_obstacles);
-        transport_unsubscribe(transport, "control/cmd", on_control_cmd);
+        learner_unsubscribe_all(transport);
+        learner_unadvertise_discovery();
         free(g.sample_buf);
         g.sample_buf = NULL;
         pthread_mutex_destroy(&g.buf_mutex);
@@ -924,6 +979,8 @@ static int learner_init(MessageBus* bus, Transport* transport,
         return -1;
     }
     g_accepting_inputs = 0;
+    g_learner_run_state = 0;
+    g_discovery_advertised = 0;
     atomic_store(&g_save_failures, 0);
     atomic_store(&g_save_durability_failures, 0);
     atomic_store(&g_last_save_failed, 0);
@@ -949,12 +1006,33 @@ static int learner_start(void) {
      * learner_execute()。节点不再 pthread_create 自建线程。
      * lifecycle 锁与 init/cleanup 串行（⑯ R9）。 */
     pthread_mutex_lock(&g_lifecycle_mutex);
+    /* 入口守卫（⑯ R10 架构 G1）：未 init/cleanup 后 start 显式
+     * 拒绝，不拿已释放状态注册调度器。 */
+    if (!g_learner_initialized) {
+        LOG_ERROR("learner", "start without init (or after cleanup) rejected");
+        pthread_mutex_unlock(&g_lifecycle_mutex);
+        return -1;
+    }
+    if (g_learner_run_state == 1) {
+        LOG_WARN("learner", "start while running: idempotent no-op");
+        pthread_mutex_unlock(&g_lifecycle_mutex);
+        return 0;
+    }
+    if (g_learner_run_state == 2) {
+        LOG_ERROR("learner", "start after stop rejected; cleanup+init to restart");
+        pthread_mutex_unlock(&g_lifecycle_mutex);
+        return -1;
+    }
     int rc = node_start_managed(&s_plugin, g.scheduler);
     if (rc != 0) {
+        /* 可能已注册调度器再 task_start 失败：毒化为已停态，
+         * 重试 start 会重复注册，须 cleanup+init（⑯ R10）。 */
+        g_learner_run_state = 2;
         LOG_WARN("learner", "node_start_managed failed: %d", rc);
         pthread_mutex_unlock(&g_lifecycle_mutex);
         return rc;
     }
+    g_learner_run_state = 1;
     LOG_INFO("learner", "started (managed) [state=%s]",
              statem_state_name(&g.sm, g.sm.current));
     node_announce_self(g.transport, &s_plugin);
@@ -967,7 +1045,14 @@ static void learner_stop(void) {
      * launcher 保证 stop() 在 cleanup() 前调用，故此处阻塞 join 是安全的。
      * lifecycle 锁与 cleanup 串行（⑯ R9）：execute 不取该锁，join 不死锁。 */
     pthread_mutex_lock(&g_lifecycle_mutex);
+    /* 入口守卫（⑯ R10）：未 init/未 start/重复 stop 一律 no-op，
+     * 不锁零初始化或已 destroy 的 taskbase mutex。 */
+    if (!g_learner_initialized || g_learner_run_state != 1) {
+        pthread_mutex_unlock(&g_lifecycle_mutex);
+        return;
+    }
     task_stop(&g.taskbase);
+    g_learner_run_state = 2;
     pthread_mutex_unlock(&g_lifecycle_mutex);
 }
 
@@ -987,15 +1072,15 @@ static void learner_cleanup(void) {
     g_accepting_inputs = 0;
     Transport* transport = g.transport;
     pthread_mutex_unlock(&g_input_mutex);
-    if (transport) {
-        transport_unsubscribe(transport, "fusion/localization", on_fusion);
-        transport_unsubscribe(transport, "planning/trajectory", on_planning);
-        transport_unsubscribe(transport, "perception/obstacles", on_obstacles);
-        transport_unsubscribe(transport, "control/cmd", on_control_cmd);
-    }
-    /* stop() 已 join 线程；此处再 task_stop 一次作幂等保险（STOPPED 态直接
-     * 返回 0），随后释放 TaskBase 资源（互斥锁等）。 */
+    if (transport)
+        learner_unsubscribe_all(transport);
+    /* cleanup 自带 stop（⑯ R10 可靠性 G2）：宿主未先 stop 也
+     * 先 join execute 再释放——task_stop 在 free/destroy 之前，
+     * execute 不取 lifecycle 锁，持锁 join 不死锁。未 start
+     * 时 taskbase 为 INITIALIZED 态 task_stop 直接返回 0。 */
     task_stop(&g.taskbase);
+    g_learner_run_state = 0;
+    learner_unadvertise_discovery();
     task_base_destroy(&g.taskbase);
     /* 退出前最后保存一次 */
     if (g.model.loaded && g.train_step > 0) {
