@@ -36,6 +36,7 @@
 #include "slam_math.h"
 #include "safety_arbiter.h"
 #include "transport.h"  /* ⑭ R7 init 回滚退订负例 */
+#include <pthread.h>    /* ⑭ R9 并发发布负例 */
 #include "traj_safety.h"
 #include "lidar_scan.h"
 #include "radar_model.h"
@@ -1086,6 +1087,84 @@ static void test_safety_r8_failed_subscribe_route_bridge(void) {
     ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r8/shared", r8_count_cb,
                                          &count2),
               0, "cleanup unsubscribe count2");
+    transport_destroy(tr);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑭ R9：route 预留封回滚窗投递。R8 的 bus 先订阅、route 后
+ * 登记在 route 表满时靠退订回滚，回滚窗内失败订阅仍收到投递
+ * （评审并发发布亲跑实锤）。本负例真实模式：route 表填满后
+ * 发布线程持续发新 topic、200 次订阅全部失败且零投递；另验
+ * bus 失败释放预留后槽位可被另一新 topic 复用（预留不漏容量），
+ * 拒绝后系统仍可用。 */
+static volatile int g_r9_pub_stop;
+typedef struct { MessageBus* bus; const char* topic; } R9PubArg;
+static void* r9_publisher(void* arg) {
+    R9PubArg* a = (R9PubArg*)arg;
+    const char payload[] = "x";
+    while (!g_r9_pub_stop) {
+        message_bus_publish(a->bus, a->topic, "r9_test", payload,
+                            (uint32_t)sizeof(payload));
+        usleep(100);
+    }
+    return NULL;
+}
+static void test_safety_r9_route_reservation(void) {
+    TEST("safety R9: route reservation, failed subscribe zero delivery");
+    MessageBus* bus = message_bus_create("r9_route");
+    ASSERT(bus != NULL, "bus create");
+    Transport* tr = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(tr != NULL, "transport create");
+    static int route_ids[127];
+    char topic[64];
+    for (int i = 0; i < 127; i++) {
+        snprintf(topic, sizeof(topic), "r9/route_%d", i);
+        ASSERT_EQ(transport_subscribe(tr, topic, r8_dummy_cb, &route_ids[i]),
+                  0, "fill route table to 127");
+    }
+    /* bus 订阅表填满（127+129=256）：新 topic 预留 route 后 bus
+     * 失败，预留必须释放。 */
+    static int fill_ids[129];
+    for (int i = 0; i < 129; i++)
+        ASSERT_EQ(message_bus_subscribe(bus, "r9/fill", r8_dummy_cb,
+                                        &fill_ids[i]),
+                  0, "fill bus subscriber table");
+    int count_res = 0, count_other = 0, count_third = 0;
+    ASSERT(transport_subscribe(tr, "r9/reserved", r8_count_cb,
+                               &count_res) != 0,
+           "bus-full subscribe must fail with rc");
+    /* 释放 bus 槽后另一新 topic 须能用上释放的 route 槽（第 128） */
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r9/fill", r8_dummy_cb,
+                                         &fill_ids[0]),
+              0, "free one bus slot");
+    ASSERT_EQ(transport_subscribe(tr, "r9/other", r8_count_cb, &count_other),
+              0, "released reservation slot reusable");
+    const char payload[] = "x";
+    message_bus_publish(bus, "r9/other", "r9_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && count_other == 0; i++) usleep(10000);
+    ASSERT_EQ(count_other, 1, "reused-slot subscriber receives");
+    ASSERT_EQ(count_res, 0, "bus-failed subscriber receives nothing");
+    /* route 表已满（128）：腾出 bus 余量后并发发布锤击新 topic，
+     * 订阅须在 bus 前失败、零投递（旧回滚窗会漏投）。 */
+    for (int i = 1; i <= 10; i++)
+        ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r9/fill", r8_dummy_cb,
+                                             &fill_ids[i]),
+                  0, "free bus headroom");
+    R9PubArg pub_arg = { bus, "r9/third" };
+    g_r9_pub_stop = 0;
+    pthread_t pub_th;
+    ASSERT_EQ(pthread_create(&pub_th, NULL, r9_publisher, &pub_arg), 0,
+              "publisher thread");
+    for (int i = 0; i < 200; i++)
+        ASSERT(transport_subscribe(tr, "r9/third", r8_count_cb,
+                                   &count_third) != 0,
+               "route-full subscribe must fail with rc");
+    g_r9_pub_stop = 1;
+    pthread_join(pub_th, NULL);
+    usleep(50000);
+    ASSERT_EQ(count_third, 0, "route-full failed subscriber zero delivery");
     transport_destroy(tr);
     message_bus_destroy(bus);
     PASS();
@@ -3272,6 +3351,7 @@ int main(void) {
     test_safety_r5_vstate_fields_writer();
     test_safety_r7_init_rollback_unsubscribe();
     test_safety_r8_failed_subscribe_route_bridge();
+    test_safety_r9_route_reservation();
     test_safety_r6_manual_downstream();
     test_pwm_nonfinite_fail_closed();
 

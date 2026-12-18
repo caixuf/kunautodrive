@@ -40,6 +40,11 @@ typedef struct {
     MessageCallback  local_cb;
     void*            local_user_data;
 
+    /* 预留中订阅数（⑭ R9）：新建条目在 bus 订阅成立前先占槽，
+     * >0 表示有订阅正在 bus 上成立途中。条目 topic 为空串表示
+     * 预留已释放的空槽，可被 find_or_create_route 复用。 */
+    int              pending_subscribes;
+
     /* IPC 通道（跨进程同机） */
     IpcChannel*      ipc_channel;
     void*            ipc_relay_ctx;  /* IpcRelayCtx*, freed on unsubscribe/destroy */
@@ -68,20 +73,48 @@ struct Transport {
 
 /* ── 内部辅助 ────────────────────────────────────────────── */
 
-static TopicRoute* find_or_create_route(Transport* t, const char* topic) {
+static TopicRoute* find_route(Transport* t, const char* topic) {
     for (int i = 0; i < t->route_count; i++) {
-        if (strcmp(t->routes[i].topic, topic) == 0)
+        if (t->routes[i].topic[0] != '\0' &&
+            strcmp(t->routes[i].topic, topic) == 0)
             return &t->routes[i];
+    }
+    return NULL;
+}
+
+static TopicRoute* find_or_create_route(Transport* t, const char* topic) {
+    TopicRoute* r = find_route(t, topic);
+    if (r) return r;
+    /* 复用预留释放留下的空槽（⑭ R9），不让失败订阅永久吃容量。 */
+    for (int i = 0; i < t->route_count; i++) {
+        if (t->routes[i].topic[0] == '\0') {
+            r = &t->routes[i];
+            memset(r, 0, sizeof(*r));
+            snprintf(r->topic, MSG_BUS_MAX_TOPIC_LEN, "%s", topic);
+            return r;
+        }
     }
     if (t->route_count >= TRANSPORT_MAX_TOPICS) {
         LOG_ERROR("transport", "route table full (%d); dropping topic '%s'",
                   TRANSPORT_MAX_TOPICS, topic);
         return NULL;
     }
-    TopicRoute* r = &t->routes[t->route_count++];
+    r = &t->routes[t->route_count++];
     memset(r, 0, sizeof(*r));
     snprintf(r->topic, MSG_BUS_MAX_TOPIC_LEN, "%s", topic);
     return r;
+}
+
+/* 释放一次订阅预留（调用方持 t->mutex）。预留归零且条目从未
+ * 成立（无订阅者/发布者/IPC 通道登记）时整槽清成空槽待复用；
+ * 已成立条目原样保留——并发同 topic 另一订阅已成功或 advertise
+ * 已登记时，失败者不得把别人的条目拆掉。 */
+static void release_route_reservation(TopicRoute* r) {
+    if (r->pending_subscribes > 0) r->pending_subscribes--;
+    if (r->pending_subscribes == 0 && !r->is_subscriber &&
+        !r->is_publisher && !r->ipc_channel && !r->local_cb) {
+        memset(r, 0, sizeof(*r));
+    }
 }
 
 /* IPC capacity is set by the publisher.  Use the topic's configured depth
@@ -428,15 +461,26 @@ int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data) {
     if (!t || !topic || !callback) return ERR_INVALID_PARAM;
 
-    /* route 只取快照、不先写槽（⑭ R8）：旧实现先把 route 单槽覆写
-     * 为新订阅者再调 bus，bus 满表失败时回滚把槽清成 NULL——同
-     * topic 既有订阅者（共享 transport 下 safety/control 同订是
-     * 真实形态）的 route 登记被销毁，legacy 退订退化为
-     * callback-only 匹配（同 cb 多 user_data 可能退错一个），IPC
-     * 中继通道关闭所有权也丢。失败订阅必须对 route 零副作用：
-     * bus 成功后才写槽。 */
+    /* route 预留先于 bus 订阅（⑭ R9，收 R8 架构席 G1）：R8 改成
+     * bus 成功后才写 route 单槽，失败订阅不再覆写既有登记；但
+     * 新 topic 在 route 表满时 bus 订阅先成立、再靠退订回滚，
+     * 回滚完成前的窗口内失败订阅照常收到投递（评审并发发布
+     * 亲跑 2000 次失败订阅收到 214 次）——「失败零副作用」只对
+     * 登记面成立、对投递面不成立。现在锁内先预留 route 槽
+     * （新建条目标记 pending、既有条目不覆写登记），route 满在
+     * bus 订阅前即失败、零投递；两个新 topic 并发抢最后一槽时
+     * 输家同样在 bus 前失败。bus 失败释放预留（未成立条目清成
+     * 可复用空槽，已成立条目原样保留）。 */
     pthread_mutex_lock(&t->mutex);
     RouteType route_snapshot = determine_route(t, topic);
+    TopicRoute* r = find_or_create_route(t, topic);
+    if (!r) {
+        pthread_mutex_unlock(&t->mutex);
+        LOG_ERROR("transport", "subscribe '%s' failed: route table full",
+                  topic);
+        return ERR_INVALID_PARAM;
+    }
+    r->pending_subscribes++;
     pthread_mutex_unlock(&t->mutex);
 
     /* Subscribe to local bus (always, as fallback)。rc 必须传播
@@ -445,19 +489,16 @@ int transport_subscribe(Transport* t, const char* topic,
      * 静默不存在还报启动成功。 */
     int bus_rc = message_bus_subscribe(t->bus, topic, callback, user_data);
     if (bus_rc != 0) {
+        pthread_mutex_lock(&t->mutex);
+        release_route_reservation(r);
+        pthread_mutex_unlock(&t->mutex);
         LOG_ERROR("transport", "subscribe '%s' failed on local bus rc=%d",
                   topic, bus_rc);
         return bus_rc;
     }
 
     pthread_mutex_lock(&t->mutex);
-    TopicRoute* r = find_or_create_route(t, topic);
-    if (!r) {
-        /* route 表满：退掉刚成立的 bus 订阅，不留无登记的孤儿回调。 */
-        pthread_mutex_unlock(&t->mutex);
-        (void)message_bus_unsubscribe_ex(t->bus, topic, callback, user_data);
-        return ERR_INVALID_PARAM;
-    }
+    if (r->pending_subscribes > 0) r->pending_subscribes--;
     r->is_subscriber   = true;
     r->local_cb        = callback;
     r->local_user_data = user_data;
