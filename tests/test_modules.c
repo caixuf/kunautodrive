@@ -28,6 +28,9 @@
 #include <math.h>
 #include <unistd.h>
 #include <pthread.h>
+#ifndef _WIN32
+#include <dirent.h>
+#endif
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -1607,6 +1610,193 @@ static void test_scenario_load_r3_hardening(void) {
 /* NMEA 0183 Parser Tests (real GPS sensor format)             */
 /* ══════════════════════════════════════════════════════════ */
 
+
+/* ── ⑨ R4 负例（2026-12-18 两席 8.8/8.8 必须改）──────────────────
+ * 退化几何（零长折线 / lanes:[null] / lanes:1.5）、长下划线键前缀
+ * 绕过、判定面子对象与条目层嵌套拼写、map 条目内重复键、
+ * length_m-only 声明几何 degraded、空 route_chain。 */
+static void test_scenario_load_r4_hardening(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    const char* path = _write_fixture("degenerate_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":[null],\"nodes\":[[0,0],[0,0]]}]},\"actors\":[]}");
+    TEST("zero-length polyline + lanes [null] -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "degenerate edge must not pass as a road network");
+    remove(path);
+
+    path = _write_fixture("frac_lanes",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":1.5,\"length_m\":0.001}]},\"actors\":[]}");
+    TEST("lanes 1.5 + length_m 0.001 -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "fractional lanes / sub-threshold length must fail");
+    remove(path);
+
+    path = _write_fixture("lane_count_mismatch",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"lane_count\":3,\"nodes\":[[0,0],[100,0]]}]},"
+        "\"actors\":[]}");
+    TEST("lane_count != lanes -> load fails");
+    ASSERT(scenario_load(path) == NULL, "lane_count mismatch must fail");
+    remove(path);
+
+    path = _write_fixture("length_only_edge",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"length_m\":180}]},\"actors\":[]}");
+    TEST("length_m-only edge loads DEGRADED (no downstream consumer)");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc != NULL, "length_m-only edge should load degraded");
+    ASSERT(sc->load_degraded, "declared-only geometry must mark degraded");
+    ASSERT(strstr(sc->load_degraded_reason, "no downstream") != NULL,
+           "reason must name unconsumed geometry: %s",
+           sc->load_degraded_reason);
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("empty_chain",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[0,0],[100,0]]}],"
+        "\"route_chain\":[]},\"actors\":[]}");
+    TEST("empty route_chain -> load fails");
+    ASSERT(scenario_load(path) == NULL, "empty route_chain must fail");
+    remove(path);
+
+    char long_key[256];
+    int off = snprintf(long_key, sizeof(long_key),
+        "{\"name\":\"x\",\"duration_s\":10,\"_map_file");
+    for (int i = 0; i < 41; i++) long_key[off++] = 'x';
+    snprintf(long_key + off, sizeof(long_key) - (size_t)off,
+             "\":\"nope.json\",\"actors\":[]}");
+    path = _write_fixture("long_underscore", long_key);
+    TEST("long underscore key with known prefix -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "_map_file + 41 x must fail, not silent zero-warning load");
+    remove(path);
+
+    path = _write_fixture("l3_expect_typo",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"pass_criteria\":{\"l3_expect\":{\"tor_reqested\":true}}}");
+    TEST("pass_criteria.l3_expect typo -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "l3_expect threshold typo must fail, not silent default");
+    remove(path);
+
+    path = _write_fixture("beat_typo",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"choreography\":{\"beats\":[{\"t\":1,\"actor\":1,\"actt\":\"go\"}]}}");
+    TEST("choreography.beats[] typo -> load fails");
+    ASSERT(scenario_load(path) == NULL, "beats[].actt must fail");
+    remove(path);
+
+    path = _write_fixture("etc_gate_typo",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"etc_gates\":[{\"id\":1,\"x\":10,\"y\":0,\"pass_throug\":true}]}");
+    TEST("etc_gates[] typo -> load fails");
+    ASSERT(scenario_load(path) == NULL, "etc_gates[].pass_throug must fail");
+    remove(path);
+
+    path = _write_fixture("density_window_typo",
+        "{\"name\":\"x\",\"duration_s\":10,\"actors\":[],"
+        "\"traffic_density\":{\"time_windows\":["
+        "{\"start\":0,\"end\":10,\"multipler\":2}]}}");
+    TEST("traffic_density.time_windows[] typo -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "time_windows[].multipler must fail, not silent window drop");
+    remove(path);
+
+    const char* map_path = _write_fixture("kun9_dup_map",
+        "{\"roads\":[{\"id\":\"r0\",\"lanes\":[{\"id\":\"r0.lane.1\","
+        "\"direction\":1,\"index\":1,\"width\":3.5,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}],"
+        "\"lanes\":[]}]}");
+    char map_abs[256];
+    snprintf(map_abs, sizeof(map_abs), "%s", map_path);
+    char scen[1024];
+    snprintf(scen, sizeof(scen),
+             "{\"name\":\"dup\",\"duration_s\":10,\"map_file\":\"%s\","
+             "\"ego\":{\"x\":0,\"y\":-1.75},\"actors\":[]}", map_abs);
+    path = _write_fixture("dup_map_scen", scen);
+    TEST("duplicate key inside map roads[] entry -> load fails");
+    ASSERT(scenario_load(path) == NULL,
+           "roads[] duplicate lanes key must fail, not first-wins");
+    remove(path);
+    remove(map_abs);
+    PASS();
+}
+
+/* ── ⑨ 存量漂移门禁（R4 架构席 G3）──────────────────────────────
+ * 已知字段表是手抄副本：新增读键未登记会在存量全量加载时冒出
+ * unknown degraded。把「内嵌场景全量加载 + degraded 基线」钉进
+ * test_modules（CTest 内执行），漂移即红。map 声明场景跳过
+ * （大图加载慢，52 全量由验收脚本跑）；找不到 scenarios 目录
+ * （非仓内运行）时明说跳过，不假绿。 */
+static void test_scenario_stock_drift_gate(void) {
+    unsetenv("FLOW_SCENARIO_LOAD_LENIENT");
+    TEST("stock embedded scenarios load, degraded baseline pinned");
+#ifndef _WIN32
+    const char* dirs[] = {"scenarios", "../scenarios", "../../scenarios"};
+    const char* dir = NULL;
+    const char* env_dir = getenv("FLOW_SCENARIOS_DIR");
+    if (env_dir && env_dir[0]) dir = env_dir;
+    DIR* d = NULL;
+    for (size_t i = 0; !d && i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        const char* cand = dir ? dir : dirs[i];
+        d = opendir(cand);
+        if (d) dir = cand;
+        if (dir && env_dir) break;
+    }
+    if (!d) {
+        printf("⏭ SKIP (scenarios dir not found)\n");
+        return;
+    }
+    int total = 0, embedded = 0, ok = 0, degraded = 0;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char* name = ent->d_name;
+        size_t nlen = strlen(name);
+        if (nlen < 6 || strcmp(name + nlen - 5, ".json") != 0) continue;
+        total++;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        FILE* fp = fopen(path, "rb");
+        if (!fp) continue;
+        fseek(fp, 0, SEEK_END);
+        long len = ftell(fp);
+        rewind(fp);
+        char* buf = (char*)malloc((size_t)len + 1);
+        size_t rd = fread(buf, 1, (size_t)len, fp);
+        fclose(fp);
+        buf[rd] = '\0';
+        bool declares_map = strstr(buf, "\"map_file\"") != NULL ||
+                            strstr(buf, "\"map_id\"") != NULL;
+        free(buf);
+        if (declares_map) continue;
+        embedded++;
+        ScenarioConfig* sc = scenario_load(path);
+        if (sc) {
+            ok++;
+            if (sc->load_degraded) degraded++;
+            scenario_free(sc);
+        } else {
+            printf("\n    stock scenario failed to load: %s\n", path);
+        }
+    }
+    closedir(d);
+    printf("\n    stock: total=%d embedded=%d ok=%d degraded=%d\n",
+           total, embedded, ok, degraded);
+    ASSERT(total == 52, "stock scenario count drifted: %d != 52", total);
+    ASSERT(ok == embedded, "embedded stock scenarios must all load");
+    /* 基线：suite.json scenarios 截断 + right_turn_side_parking
+     * length_m/curvature 声明几何 degraded。新增 degraded 先查
+     * 是不是字段表未登记新读键，再更新基线并说明。 */
+    ASSERT_EQ(degraded, 2, "embedded degraded baseline drifted");
+    PASS();
+#else
+    printf("⏭ SKIP (dirent gate POSIX only)\n");
+#endif
+}
+
 static void test_nmea_checksum(void) {
     TEST("nmea checksum computation");
     /* Known GPGGA sentence, checksum 0x47 */
@@ -1886,6 +2076,8 @@ int main(void) {
     test_scenario_load_malformed_entries_counted();
     test_scenario_load_candidate_and_landmarks();
     test_scenario_load_r3_hardening();
+    test_scenario_load_r4_hardening();
+    test_scenario_stock_drift_gate();
 
     /* ── NMEA 0183 Parser (real GPS format) ── */
     printf("\n═══ NMEA 0183 Parser ═══\n");

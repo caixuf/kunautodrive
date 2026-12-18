@@ -89,8 +89,9 @@ static void diag_warn(LoadDiag* diag, const char* fmt, ...) {
 
 /* ── 严格 JSON 解析：尾随垃圾 / 重复键拒绝 ────────────────────────
  * cJSON_Parse 对 "{...} GARBAGE" 照收、重复键取第一个——截断/拼接损坏
- * 的文件会被当完整场景。scenario 本体全树查重复键；map/route 文件只查
- * 顶层（roads 重复 id 已由 validate_roads 覆盖，大图全树 O(n^2) 不值）。 */
+ * 的文件会被当完整场景。scenario/map/route 三路全树查重复键（R4：map
+ * 原只查顶层，roads[] 条目内重复 lanes 键取首个无人对账；成对比较只在
+ * 单个对象内做，对象键数小，存量 8 图全树零重复键实测，不误伤）。 */
 static bool json_dup_keys(cJSON* node, int depth, int max_depth,
                           char* dup, size_t dup_cap) {
     if (!node || depth > max_depth) return false;
@@ -302,57 +303,100 @@ static bool canonical_edge_id(cJSON* eid, char* out, size_t cap) {
     return false;
 }
 
-/* edge 几何：nodes/centerline 折线（>=2 点、每点 >=2 有限数）或
- * length_m>0 或 curvature_profile（arc>0）三选一，且 lanes 必备
- * （数值 >=1 或非空数组，map 转换形态）。只有 id 的空 edge 旧实现
- * 干净加载冒充有图，下游只能 fallback（R3 两席亲跑实锤）。
- * 存量 88 edge：86 带 nodes、1 带 length_m、1 带 curvature_profile。 */
-static bool edge_geometry_ok(cJSON* edge) {
+/* edge 几何分级（R4 两席 8.8/8.8）：
+ *   1 = 真几何：nodes/centerline 折线总长 > 0.5m，下游 world_engine /
+ *       physics_world / scenario_router 实际消费的形态；
+ *   0 = 声明几何：只有 length_m / curvature_profile。下游零消费者
+ *       （grep 实测），edge 不会被建进世界——加载但 degraded 点名，
+ *       不冒充有图（存量 right_turn_side_parking 2 条此形态）；
+ *  -1 = 无效：lanes 非整数/超界/数组条目非带 id 对象、折线零长、
+ *       lane_count 与 lanes 不一致等退化形态（R3 只查在场性，
+ *       {"lanes":[null],"nodes":[[0,0],[0,0]]} 曾干净加载）。
+ * 存量 88 edge：86 带 nodes（折线最短 12.25m）、1 length_m、1 curvature；
+ * lanes 全为整数 1/2/4/8。edges 互连通性未查（登记：连通性归 router
+ * 建图 -2 与 flowsim fallback 面，loader 只保证单 edge 非退化）。 */
+#define EDGE_MIN_GEOMETRY_M 0.5
+#define EDGE_MAX_LANES 64
+static int edge_geometry_class(cJSON* edge) {
     cJSON* lanes = cJSON_GetObjectItemCaseSensitive(edge, "lanes");
-    bool lanes_ok = (cJSON_IsNumber(lanes) && isfinite(lanes->valuedouble) &&
-                     lanes->valuedouble >= 1.0) ||
-                    (cJSON_IsArray(lanes) && cJSON_GetArraySize(lanes) > 0);
-    if (!lanes_ok) return false;
+    int lane_n = -1;
+    if (cJSON_IsNumber(lanes) && isfinite(lanes->valuedouble)) {
+        double v = lanes->valuedouble;
+        if (v != floor(v) || v < 1.0 || v > EDGE_MAX_LANES) return -1;
+        lane_n = (int)v;
+    } else if (cJSON_IsArray(lanes)) {
+        lane_n = cJSON_GetArraySize(lanes);
+        if (lane_n < 1 || lane_n > EDGE_MAX_LANES) return -1;
+        cJSON* lane = NULL;
+        cJSON_ArrayForEach(lane, lanes) {
+            cJSON* lid = cJSON_IsObject(lane)
+                ? cJSON_GetObjectItemCaseSensitive(lane, "id") : NULL;
+            bool id_ok = (cJSON_IsString(lid) && lid->valuestring &&
+                          lid->valuestring[0]) ||
+                         (cJSON_IsNumber(lid) && isfinite(lid->valuedouble));
+            if (!id_ok) return -1;
+        }
+    } else {
+        return -1;
+    }
+    cJSON* lane_count = cJSON_GetObjectItemCaseSensitive(edge, "lane_count");
+    if (lane_count &&
+        !(cJSON_IsNumber(lane_count) && isfinite(lane_count->valuedouble) &&
+          lane_count->valuedouble == floor(lane_count->valuedouble) &&
+          (int)lane_count->valuedouble == lane_n))
+        return -1;
     const char* pos_fields[] = {"lane_width", "speed_limit", "length_m"};
     for (size_t i = 0; i < 3; i++) {
         cJSON* v = cJSON_GetObjectItemCaseSensitive(edge, pos_fields[i]);
         if (v && !(cJSON_IsNumber(v) && isfinite(v->valuedouble) &&
                    v->valuedouble > 0.0))
-            return false;
+            return -1;
     }
     const char* line_fields[] = {"nodes", "centerline"};
     for (size_t i = 0; i < 2; i++) {
         cJSON* pts = cJSON_GetObjectItemCaseSensitive(edge, line_fields[i]);
         if (!pts) continue;
-        if (!cJSON_IsArray(pts) || cJSON_GetArraySize(pts) < 2) return false;
+        if (!cJSON_IsArray(pts) || cJSON_GetArraySize(pts) < 2) return -1;
+        double total = 0.0, px = 0.0, py = 0.0, pz = 0.0;
+        bool first = true;
         cJSON* pt = NULL;
         cJSON_ArrayForEach(pt, pts) {
-            if (!cJSON_IsArray(pt) || cJSON_GetArraySize(pt) < 2) return false;
+            if (!cJSON_IsArray(pt) || cJSON_GetArraySize(pt) < 2) return -1;
+            double c[3] = {0.0, 0.0, 0.0};
             for (int k = 0; k < cJSON_GetArraySize(pt); k++) {
                 cJSON* coord = cJSON_GetArrayItem(pt, k);
                 if (!cJSON_IsNumber(coord) || !isfinite(coord->valuedouble))
-                    return false;
+                    return -1;
+                if (k < 3) c[k] = coord->valuedouble;
             }
+            if (!first) {
+                double dx = c[0] - px, dy = c[1] - py, dz = c[2] - pz;
+                total += sqrt(dx * dx + dy * dy + dz * dz);
+            }
+            px = c[0]; py = c[1]; pz = c[2];
+            first = false;
         }
-        return true;
+        return total > EDGE_MIN_GEOMETRY_M ? 1 : -1;
     }
     cJSON* len = cJSON_GetObjectItemCaseSensitive(edge, "length_m");
     if (cJSON_IsNumber(len) && isfinite(len->valuedouble) &&
-        len->valuedouble > 0.0)
-        return true;
+        len->valuedouble > EDGE_MIN_GEOMETRY_M)
+        return 0;
     cJSON* curv = cJSON_GetObjectItemCaseSensitive(edge, "curvature_profile");
     if (cJSON_IsArray(curv) && cJSON_GetArraySize(curv) > 0) {
+        double arc_total = 0.0;
         cJSON* seg = NULL;
         cJSON_ArrayForEach(seg, curv) {
             cJSON* arc = cJSON_IsObject(seg)
                 ? cJSON_GetObjectItemCaseSensitive(seg, "arc") : NULL;
             if (!cJSON_IsNumber(arc) || !isfinite(arc->valuedouble) ||
                 arc->valuedouble <= 0.0)
-                return false;
+                return -1;
+            arc_total += arc->valuedouble;
         }
-        return true;
+        return arc_total > EDGE_MIN_GEOMETRY_M ? 0 : -1;
     }
-    return false;
+    return -1;
 }
 
 static bool id_in_set(char (*ids)[80], int n, const char* id) {
@@ -391,10 +435,14 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
         if (!canonical_edge_id(eid, ids[i], sizeof(ids[i])))
             rc = diag_fail(diag, "road_network.edges[%d] has no valid "
                            "integer/string id", i);
-        else if (!edge_geometry_ok(edge))
+        else if (edge_geometry_class(edge) < 0)
             rc = diag_fail(diag, "road_network.edges[%d] (id %s) has no "
-                           "geometry (nodes/centerline/length_m/"
-                           "curvature_profile) or no valid lanes", i, ids[i]);
+                           "non-degenerate geometry (nodes/centerline "
+                           "polyline) or no valid lanes", i, ids[i]);
+        else if (edge_geometry_class(edge) == 0)
+            diag_warn(diag, "road_network.edges[%d] (id %s) geometry is "
+                      "length_m/curvature_profile only, no downstream "
+                      "consumer builds this edge", i, ids[i]);
     }
     for (int i = 0; i < n && rc == 0; i++)
         for (int j = i + 1; j < n; j++)
@@ -404,6 +452,8 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
                 break;
             }
     cJSON* chain = cJSON_GetObjectItemCaseSensitive(jrn, "route_chain");
+    if (rc == 0 && chain && cJSON_GetArraySize(chain) == 0)
+        rc = diag_fail(diag, "road_network.route_chain declared but empty");
     if (rc == 0 && chain) {
         cJSON* ref = NULL;
         cJSON_ArrayForEach(ref, chain) {
@@ -421,9 +471,9 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
     if (rc == 0 && npc_chains) {
         cJSON* one = NULL;
         cJSON_ArrayForEach(one, npc_chains) {
-            if (!cJSON_IsArray(one)) {
+            if (!cJSON_IsArray(one) || cJSON_GetArraySize(one) == 0) {
                 rc = diag_fail(diag, "road_network.npc_route_chains entry "
-                               "is not an array");
+                               "is not a non-empty array");
                 break;
             }
             cJSON* ref = NULL;
@@ -494,7 +544,7 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         if (!cJSON_IsString(jmap) || !jmap->valuestring || !jmap->valuestring[0])
             return diag_fail(diag, "map_file declared but not a non-empty string");
         map = load_json_candidates(scenario_path, jmap->valuestring, "map reference",
-                                   map_path, sizeof(map_path), NULL, 0, diag);
+                                   map_path, sizeof(map_path), NULL, 64, diag);
         if (!map) return -1;
     } else {
         if (!cJSON_IsString(jid) || !map_id_valid(jid->valuestring))
@@ -511,7 +561,7 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         if (!content)
             return diag_fail(diag, "map reference '%s' could not be opened", map_path);
         map = parse_json_strict(content, content_len, "map reference",
-                                map_path, 0, diag);
+                                map_path, 64, diag);
         free(content);
         if (!map) return -1;
     }
@@ -545,7 +595,7 @@ static int resolve_map_reference(cJSON* scenario, const char* scenario_path,
         char routes_path[1024] = {0};
         routes_doc = load_json_candidates(scenario_path, jroute_file->valuestring,
                                           "route file", routes_path,
-                                          sizeof(routes_path), NULL, 2, diag);
+                                          sizeof(routes_path), NULL, 64, diag);
         if (!routes_doc) goto done;
         cJSON* routes_arr = cJSON_GetObjectItemCaseSensitive(routes_doc, "routes");
         if (!cJSON_IsArray(routes_arr)) {
@@ -920,14 +970,25 @@ static void add_parking_box_fields(cJSON* obj, double x, double y, double z,
  * MAP_FILE 类全大写同样算拼写）的未知字段按拼写错误严格失败。
  * 下划线注释键（_comment 等）放行，但先剥下划线做近似检查——
  * _map_file 不许借注释前缀绕过（R3 两席亲跑实锤）。
- * 嵌套层同口径：ego / pass_criteria / traffic_density / actors[] /
- * route[] / traffic_lights[] / road_network / edges[]，判定面字段
- * （pass_criteria 阈值）拼写不再静默默认。
+ * 嵌套层同口径（R4 补齐判定面子对象与条目层）：ego / pass_criteria
+ * （含 parking_goal_expect / l3_expect / roundabout_yield 内层）/
+ * traffic_density（含 time_windows[] / zones[]）/ choreography（含
+ * beats[]）/ parking_goal / park_out / odd / odd_tags / driver /
+ * world_gen（含 custom_props[] / edge_overrides[] / exclude_zones[]）/
+ * baseline_tolerances / road / road_network / actors[] / route[] /
+ * traffic_lights[] / etc_gates[] / stop_lines[] / construction_zones[] /
+ * friction_zones[] / parking_slots[] / scenarios[]（含 trigger /
+ * actor_overrides[]）/ edges[] / cross_roads[]。
+ * 覆盖边界（明说，未覆盖不等于已查）：baseline_tolerances 内层
+ * {min_ratio|max_abs_increase}、junctions[] / buildings[] 条目内层、
+ * edges 的 elevation_profile / curvature_profile 段内层、map 文件
+ * roads[]/lanes[] 字段拼写（只查重复键+id）、odd_tags 数组内容。
  * 已知表 = loader/评估器实际读取 + 存量 52 场景实测键 + suite 键；
  * 新增读键必须同步登记，否则存量全量加载会出现 unknown degraded
  * （验收 52 场景 degraded 计数钉住漂移）。 */
 typedef enum { FK_ARRAY, FK_OBJECT, FK_STRING, FK_NUMBER, FK_BOOL,
-               FK_BOOL_OR_NUMBER, FK_NUMBER_OR_NULL } FieldKind;
+               FK_BOOL_OR_NUMBER, FK_NUMBER_OR_NULL,
+               FK_NUMBER_OR_STRING } FieldKind;
 typedef struct { const char* name; FieldKind kind; } FieldSpec;
 #define FIELD_TABLE(name) static const FieldSpec name[] =
 FIELD_TABLE(KNOWN_FIELDS) {
@@ -1019,6 +1080,127 @@ FIELD_TABLE(EDGE_FIELDS) {
     {"elevation_profile", FK_ARRAY}, {"accel_length_m", FK_NUMBER},
     {"bridge", FK_BOOL}, {"curvature_profile", FK_ARRAY},
 };
+FIELD_TABLE(PARKING_GOAL_EXPECT_FIELDS) {
+    {"expected_slot_index", FK_NUMBER}, {"max_heading_err_deg", FK_NUMBER},
+    {"max_pos_err_m", FK_NUMBER},
+};
+FIELD_TABLE(L3_EXPECT_FIELDS) {
+    {"driver_takeover", FK_BOOL}, {"mrm_stop", FK_BOOL},
+    {"odd_exit", FK_BOOL}, {"tor_requested", FK_BOOL},
+    {"tor_timeout_mrm", FK_BOOL},
+};
+FIELD_TABLE(ROUNDABOUT_YIELD_FIELDS) {
+    {"dx", FK_NUMBER}, {"entry_y", FK_NUMBER}, {"hold_s", FK_NUMBER},
+    {"x", FK_NUMBER}, {"y_max", FK_NUMBER}, {"y_min", FK_NUMBER},
+};
+FIELD_TABLE(DENSITY_WINDOW_FIELDS) {
+    {"start", FK_NUMBER}, {"end", FK_NUMBER}, {"multiplier", FK_NUMBER},
+};
+FIELD_TABLE(CHOREOGRAPHY_FIELDS) {
+    {"allow_npc_lane_change", FK_BOOL}, {"beats", FK_ARRAY},
+    {"loop_period_s", FK_NUMBER},
+};
+FIELD_TABLE(BEAT_FIELDS) {
+    {"act", FK_STRING}, {"actor", FK_NUMBER_OR_STRING},
+    {"phase", FK_STRING}, {"t", FK_NUMBER}, {"vx", FK_NUMBER},
+};
+FIELD_TABLE(ETC_GATE_FIELDS) {
+    {"heading", FK_NUMBER}, {"id", FK_NUMBER}, {"pass_through", FK_BOOL},
+    {"x", FK_NUMBER}, {"y", FK_NUMBER}, {"z", FK_NUMBER},
+};
+FIELD_TABLE(STOP_LINE_FIELDS) {
+    {"heading", FK_NUMBER}, {"id", FK_NUMBER}, {"x", FK_NUMBER},
+    {"y", FK_NUMBER},
+};
+FIELD_TABLE(CONSTRUCTION_ZONE_FIELDS) {
+    {"id", FK_NUMBER}, {"length", FK_NUMBER}, {"width", FK_NUMBER},
+    {"x", FK_NUMBER}, {"y", FK_NUMBER},
+};
+FIELD_TABLE(FRICTION_ZONE_FIELDS) {
+    {"mu_scale", FK_NUMBER}, {"surface", FK_STRING},
+    {"x_max", FK_NUMBER}, {"x_min", FK_NUMBER}, {"y_max", FK_NUMBER},
+    {"y_min", FK_NUMBER},
+};
+FIELD_TABLE(PARKING_SLOT_FIELDS) {
+    {"heading", FK_NUMBER}, {"id", FK_NUMBER}, {"length", FK_NUMBER},
+    {"type", FK_STRING}, {"width", FK_NUMBER}, {"x", FK_NUMBER},
+    {"y", FK_NUMBER}, {"z", FK_NUMBER},
+};
+FIELD_TABLE(PARKING_GOAL_FIELDS) {
+    {"enabled", FK_BOOL}, {"heading", FK_NUMBER}, {"length", FK_NUMBER},
+    {"width", FK_NUMBER}, {"x", FK_NUMBER}, {"y", FK_NUMBER},
+    {"z", FK_NUMBER},
+};
+FIELD_TABLE(PARK_OUT_FIELDS) {
+    {"corridor_width", FK_NUMBER}, {"enabled", FK_BOOL},
+    {"exit_heading", FK_NUMBER}, {"exit_x", FK_NUMBER},
+    {"exit_y", FK_NUMBER}, {"exit_z", FK_NUMBER},
+    {"slot_heading", FK_NUMBER}, {"slot_x", FK_NUMBER},
+    {"slot_y", FK_NUMBER}, {"slot_z", FK_NUMBER},
+};
+FIELD_TABLE(ODD_FIELDS) {
+    {"degraded_visibility_m", FK_NUMBER},
+    {"visibility_drop_at_s", FK_NUMBER},
+};
+FIELD_TABLE(ODD_TAGS_FIELDS) {
+    {"interaction", FK_ARRAY}, {"oracles", FK_ARRAY},
+    {"road_topology", FK_STRING}, {"weather", FK_STRING},
+};
+FIELD_TABLE(DRIVER_FIELDS) {
+    {"attention", FK_BOOL}, {"takeover_latency_s", FK_NUMBER},
+    {"will_takeover", FK_BOOL},
+};
+FIELD_TABLE(WORLD_GEN_FIELDS) {
+    {"custom_props", FK_ARRAY}, {"edge_overrides", FK_ARRAY},
+    {"exclude_zones", FK_ARRAY}, {"preset", FK_STRING},
+    {"seed", FK_NUMBER},
+};
+FIELD_TABLE(CUSTOM_PROP_FIELDS) {
+    {"auto_z", FK_BOOL}, {"collider", FK_BOOL}, {"d", FK_NUMBER},
+    {"height", FK_NUMBER}, {"id", FK_STRING}, {"kind", FK_STRING},
+    {"label", FK_STRING}, {"length", FK_NUMBER},
+    {"placement", FK_STRING}, {"road", FK_STRING}, {"s", FK_NUMBER},
+    {"width", FK_NUMBER}, {"x", FK_NUMBER}, {"y", FK_NUMBER},
+};
+FIELD_TABLE(EDGE_OVERRIDE_FIELDS) {
+    {"edge", FK_STRING}, {"speed_limit_kph", FK_NUMBER},
+    {"trees", FK_BOOL},
+};
+FIELD_TABLE(EXCLUDE_ZONE_FIELDS) {
+    {"kinds", FK_ARRAY}, {"radius", FK_NUMBER}, {"x", FK_NUMBER},
+    {"y", FK_NUMBER},
+};
+FIELD_TABLE(BASELINE_TOLERANCE_FIELDS) {
+    {"avg_speed_mps", FK_OBJECT}, {"green_phase_max_stop_s", FK_OBJECT},
+    {"lane_change_count", FK_OBJECT}, {"max_lane_error_m", FK_OBJECT},
+    {"min_road_margin_m", FK_OBJECT}, {"stagnation_duration_s", FK_OBJECT},
+    {"steer_flip_rate_hz", FK_OBJECT}, {"steer_rate_rms_per_s", FK_OBJECT},
+    {"x_delta_m", FK_OBJECT}, {"yaw_rate_rms_radps", FK_OBJECT},
+};
+FIELD_TABLE(ROAD_FIELDS) {
+    {"curve_start_x", FK_NUMBER}, {"curve_length_m", FK_NUMBER},
+    {"curve_offset_m", FK_NUMBER},
+};
+FIELD_TABLE(SCENARIO_SCRIPT_FIELDS) {
+    {"actor_overrides", FK_ARRAY}, {"baseline_tolerances", FK_OBJECT},
+    {"duration_s", FK_NUMBER}, {"enabled", FK_BOOL}, {"file", FK_STRING},
+    {"label", FK_STRING}, {"max_lane_offset_m", FK_NUMBER},
+    {"name", FK_STRING}, {"trigger", FK_OBJECT},
+};
+FIELD_TABLE(SCRIPT_TRIGGER_FIELDS) {
+    {"type", FK_STRING}, {"value", FK_NUMBER},
+};
+FIELD_TABLE(ACTOR_OVERRIDE_FIELDS) {
+    {"ai_state", FK_STRING}, {"id", FK_NUMBER},
+    {"target_offset", FK_NUMBER}, {"target_vx", FK_NUMBER},
+    {"vx", FK_NUMBER}, {"vy", FK_NUMBER},
+};
+FIELD_TABLE(CROSS_ROAD_FIELDS) {
+    {"at_s", FK_NUMBER}, {"direction", FK_NUMBER},
+    {"lane_width", FK_NUMBER}, {"lanes", FK_NUMBER},
+    {"length_m", FK_NUMBER}, {"name", FK_STRING},
+    {"speed_limit", FK_NUMBER},
+};
 
 /* 大小写不敏感编辑距离（上限 2 提前退出）：MAP_FILE 与 map_file
  * 距离 0，按拼写错误失败，不再只 degraded。 */
@@ -1045,6 +1227,26 @@ static int edit_distance_le2(const char* a, const char* b) {
     return prev[lb];
 }
 
+
+/* 已知字段名作前缀的延长键（map_filexxxx…）：编辑距离超上限/超 2 都
+ * 抓不住，长下划线键曾借此静默放行零警告（R4 可靠性席亲跑）。
+ * 已知名前缀延长一律按拼写绕过；短名（<4）不做前缀判定防误伤。 */
+static const char* known_prefix_of(const char* key, const FieldSpec* specs,
+                                   size_t n_specs) {
+    size_t klen = strlen(key);
+    for (size_t i = 0; i < n_specs; i++) {
+        size_t nlen = strlen(specs[i].name);
+        if (nlen < 4 || klen <= nlen) continue;
+        size_t j = 0;
+        while (j < nlen &&
+               tolower((unsigned char)key[j]) ==
+                   tolower((unsigned char)specs[i].name[j]))
+            j++;
+        if (j == nlen) return specs[i].name;
+    }
+    return NULL;
+}
+
 static bool field_kind_ok(FieldKind kind, const cJSON* v) {
     switch (kind) {
         case FK_ARRAY:  return cJSON_IsArray(v);
@@ -1058,6 +1260,9 @@ static bool field_kind_ok(FieldKind kind, const cJSON* v) {
         case FK_NUMBER_OR_NULL:
             return cJSON_IsNull(v) ||
                    (cJSON_IsNumber(v) && isfinite(v->valuedouble));
+        case FK_NUMBER_OR_STRING:
+            return cJSON_IsString(v) ||
+                   (cJSON_IsNumber(v) && isfinite(v->valuedouble));
     }
     return false;
 }
@@ -1070,6 +1275,7 @@ static const char* field_kind_name(FieldKind kind) {
         case FK_BOOL: return "bool";
         case FK_BOOL_OR_NUMBER: return "bool/number";
         case FK_NUMBER_OR_NULL: return "number/null";
+        case FK_NUMBER_OR_STRING: return "number/string";
     }
     return "?";
 }
@@ -1100,6 +1306,7 @@ static int check_fields(cJSON* obj, const char* path,
                     break;
                 }
             }
+            if (!near) near = known_prefix_of(stripped, specs, n_specs);
             if (near) {
                 diag_fail(diag, "field '%s' looks like a misspelling of "
                           "'%s%s%s'", full, path, path[0] ? "." : "", near);
@@ -1140,6 +1347,7 @@ static int check_fields(cJSON* obj, const char* path,
                 break;
             }
         }
+        if (!near) near = known_prefix_of(key, specs, n_specs);
         if (near) {
             diag_fail(diag, "unknown field '%s' looks like a misspelling of "
                       "'%s%s%s'", full, path, path[0] ? "." : "", near);
@@ -1153,7 +1361,7 @@ static int check_fields(cJSON* obj, const char* path,
 
 static int check_array_items(cJSON* root, const char* field,
                              const FieldSpec* specs, size_t n_specs,
-                             LoadDiag* diag) {
+                             bool strict_types, LoadDiag* diag) {
     cJSON* arr = cJSON_GetObjectItemCaseSensitive(root, field);
     if (!cJSON_IsArray(arr)) return 0;
     int rc = 0;
@@ -1163,11 +1371,25 @@ static int check_array_items(cJSON* root, const char* field,
         if (cJSON_IsObject(item)) {
             char path[64];
             snprintf(path, sizeof(path), "%s[%d]", field, idx);
-            if (check_fields(item, path, specs, n_specs, true, diag) != 0) rc = -1;
+            if (check_fields(item, path, specs, n_specs, strict_types, diag) != 0) rc = -1;
         }
         idx++;
     }
     return rc;
+}
+
+/* 子对象字段校验：container.field 是对象才查（缺失/非对象由上层
+ * 类型表管），path_prefix 只用于点名路径。 */
+static int check_sub_object(cJSON* container, const char* path_prefix,
+                            const char* field, const FieldSpec* specs,
+                            size_t n_specs, bool strict_types,
+                            LoadDiag* diag) {
+    if (!cJSON_IsObject(container)) return 0;
+    cJSON* obj = cJSON_GetObjectItemCaseSensitive(container, field);
+    if (!cJSON_IsObject(obj)) return 0;
+    char path[96];
+    snprintf(path, sizeof(path), "%s.%s", path_prefix, field);
+    return check_fields(obj, path, specs, n_specs, strict_types, diag);
 }
 
 /* @return 0=通过；-1=拼写近似/类型错误（顶层或嵌套）。 */
@@ -1184,6 +1406,18 @@ static int check_top_level_fields(cJSON* root, LoadDiag* diag) {
          FIELD_COUNT(TRAFFIC_DENSITY_FIELDS), false},
         {"road_network", ROAD_NETWORK_FIELDS,
          FIELD_COUNT(ROAD_NETWORK_FIELDS), true},
+        {"choreography", CHOREOGRAPHY_FIELDS,
+         FIELD_COUNT(CHOREOGRAPHY_FIELDS), true},
+        {"parking_goal", PARKING_GOAL_FIELDS,
+         FIELD_COUNT(PARKING_GOAL_FIELDS), true},
+        {"park_out", PARK_OUT_FIELDS, FIELD_COUNT(PARK_OUT_FIELDS), true},
+        {"odd", ODD_FIELDS, FIELD_COUNT(ODD_FIELDS), true},
+        {"odd_tags", ODD_TAGS_FIELDS, FIELD_COUNT(ODD_TAGS_FIELDS), true},
+        {"driver", DRIVER_FIELDS, FIELD_COUNT(DRIVER_FIELDS), true},
+        {"world_gen", WORLD_GEN_FIELDS, FIELD_COUNT(WORLD_GEN_FIELDS), true},
+        {"baseline_tolerances", BASELINE_TOLERANCE_FIELDS,
+         FIELD_COUNT(BASELINE_TOLERANCE_FIELDS), true},
+        {"road", ROAD_FIELDS, FIELD_COUNT(ROAD_FIELDS), true},
     };
     for (size_t i = 0; i < FIELD_COUNT(nested); i++) {
         cJSON* obj = cJSON_GetObjectItemCaseSensitive(root, nested[i].field);
@@ -1192,20 +1426,115 @@ static int check_top_level_fields(cJSON* root, LoadDiag* diag) {
                          nested[i].strict_types, diag) != 0)
             rc = -1;
     }
-    if (check_array_items(root, "actors", ACTOR_FIELDS,
-                          FIELD_COUNT(ACTOR_FIELDS), diag) != 0)
+    /* 判定面子对象内层（R4）：阈值拼写不再静默默认。 */
+    cJSON* pc = cJSON_GetObjectItemCaseSensitive(root, "pass_criteria");
+    if (check_sub_object(pc, "pass_criteria", "parking_goal_expect",
+                         PARKING_GOAL_EXPECT_FIELDS,
+                         FIELD_COUNT(PARKING_GOAL_EXPECT_FIELDS), true,
+                         diag) != 0)
         rc = -1;
-    if (check_array_items(root, "route", ROUTE_FIELDS,
-                          FIELD_COUNT(ROUTE_FIELDS), diag) != 0)
+    if (check_sub_object(pc, "pass_criteria", "l3_expect",
+                         L3_EXPECT_FIELDS, FIELD_COUNT(L3_EXPECT_FIELDS),
+                         true, diag) != 0)
         rc = -1;
-    if (check_array_items(root, "traffic_lights", TRAFFIC_LIGHT_FIELDS,
-                          FIELD_COUNT(TRAFFIC_LIGHT_FIELDS), diag) != 0)
+    if (check_sub_object(pc, "pass_criteria", "roundabout_yield",
+                         ROUNDABOUT_YIELD_FIELDS,
+                         FIELD_COUNT(ROUNDABOUT_YIELD_FIELDS), true,
+                         diag) != 0)
         rc = -1;
+    const struct { const char* field; const FieldSpec* specs; size_t n; }
+    arrays[] = {
+        {"actors", ACTOR_FIELDS, FIELD_COUNT(ACTOR_FIELDS)},
+        {"route", ROUTE_FIELDS, FIELD_COUNT(ROUTE_FIELDS)},
+        {"traffic_lights", TRAFFIC_LIGHT_FIELDS,
+         FIELD_COUNT(TRAFFIC_LIGHT_FIELDS)},
+        {"etc_gates", ETC_GATE_FIELDS, FIELD_COUNT(ETC_GATE_FIELDS)},
+        {"stop_lines", STOP_LINE_FIELDS, FIELD_COUNT(STOP_LINE_FIELDS)},
+        {"construction_zones", CONSTRUCTION_ZONE_FIELDS,
+         FIELD_COUNT(CONSTRUCTION_ZONE_FIELDS)},
+        {"friction_zones", FRICTION_ZONE_FIELDS,
+         FIELD_COUNT(FRICTION_ZONE_FIELDS)},
+        {"parking_slots", PARKING_SLOT_FIELDS,
+         FIELD_COUNT(PARKING_SLOT_FIELDS)},
+        {"scenarios", SCENARIO_SCRIPT_FIELDS,
+         FIELD_COUNT(SCENARIO_SCRIPT_FIELDS)},
+    };
+    for (size_t i = 0; i < FIELD_COUNT(arrays); i++) {
+        if (check_array_items(root, arrays[i].field, arrays[i].specs,
+                              arrays[i].n, true, diag) != 0)
+            rc = -1;
+    }
+    /* traffic_density 窗条目：与父对象同契约，类型错 degraded 不阻塞，
+     * 拼写近似仍失败。 */
+    cJSON* td = cJSON_GetObjectItemCaseSensitive(root, "traffic_density");
+    if (cJSON_IsObject(td)) {
+        if (check_array_items(td, "time_windows", DENSITY_WINDOW_FIELDS,
+                              FIELD_COUNT(DENSITY_WINDOW_FIELDS), false,
+                              diag) != 0)
+            rc = -1;
+        if (check_array_items(td, "zones", DENSITY_WINDOW_FIELDS,
+                              FIELD_COUNT(DENSITY_WINDOW_FIELDS), false,
+                              diag) != 0)
+            rc = -1;
+    }
+    cJSON* choreo = cJSON_GetObjectItemCaseSensitive(root, "choreography");
+    if (cJSON_IsObject(choreo) &&
+        check_array_items(choreo, "beats", BEAT_FIELDS,
+                          FIELD_COUNT(BEAT_FIELDS), true, diag) != 0)
+        rc = -1;
+    cJSON* wg = cJSON_GetObjectItemCaseSensitive(root, "world_gen");
+    if (cJSON_IsObject(wg)) {
+        if (check_array_items(wg, "custom_props", CUSTOM_PROP_FIELDS,
+                              FIELD_COUNT(CUSTOM_PROP_FIELDS), true,
+                              diag) != 0)
+            rc = -1;
+        if (check_array_items(wg, "edge_overrides", EDGE_OVERRIDE_FIELDS,
+                              FIELD_COUNT(EDGE_OVERRIDE_FIELDS), true,
+                              diag) != 0)
+            rc = -1;
+        if (check_array_items(wg, "exclude_zones", EXCLUDE_ZONE_FIELDS,
+                              FIELD_COUNT(EXCLUDE_ZONE_FIELDS), true,
+                              diag) != 0)
+            rc = -1;
+    }
+    /* scenarios[] 脚本内层：trigger / actor_overrides[] / 基线表。 */
+    cJSON* scripts = cJSON_GetObjectItemCaseSensitive(root, "scenarios");
+    if (cJSON_IsArray(scripts)) {
+        int idx = 0;
+        cJSON* js = NULL;
+        cJSON_ArrayForEach(js, scripts) {
+            if (cJSON_IsObject(js)) {
+                char parent[48];
+                snprintf(parent, sizeof(parent), "scenarios[%d]", idx);
+                if (check_sub_object(js, parent, "trigger",
+                                     SCRIPT_TRIGGER_FIELDS,
+                                     FIELD_COUNT(SCRIPT_TRIGGER_FIELDS),
+                                     true, diag) != 0)
+                    rc = -1;
+                if (check_sub_object(js, parent, "baseline_tolerances",
+                                     BASELINE_TOLERANCE_FIELDS,
+                                     FIELD_COUNT(BASELINE_TOLERANCE_FIELDS),
+                                     true, diag) != 0)
+                    rc = -1;
+                if (check_array_items(js, "actor_overrides",
+                                      ACTOR_OVERRIDE_FIELDS,
+                                      FIELD_COUNT(ACTOR_OVERRIDE_FIELDS),
+                                      true, diag) != 0)
+                    rc = -1;
+            }
+            idx++;
+        }
+    }
     cJSON* jrn = cJSON_GetObjectItemCaseSensitive(root, "road_network");
-    if (cJSON_IsObject(jrn) &&
-        check_array_items(jrn, "edges", EDGE_FIELDS,
-                          FIELD_COUNT(EDGE_FIELDS), diag) != 0)
-        rc = -1;
+    if (cJSON_IsObject(jrn)) {
+        if (check_array_items(jrn, "edges", EDGE_FIELDS,
+                              FIELD_COUNT(EDGE_FIELDS), true, diag) != 0)
+            rc = -1;
+        if (check_array_items(jrn, "cross_roads", CROSS_ROAD_FIELDS,
+                              FIELD_COUNT(CROSS_ROAD_FIELDS), true,
+                              diag) != 0)
+            rc = -1;
+    }
     return rc;
 }
 
