@@ -6,6 +6,7 @@
 // are now ES module exports; HTML calls them through window.flowboard.
 
 import { safeCall, reportDiag } from './utils.js';
+import { chartScale, fmtAxis, counterRate, emptyState } from './analyze.js';
 
 // Live topology data (Phase 4.9: no longer read from window.topoData).
 let _topoData = { nodes: [], metrics: {} };
@@ -15,9 +16,22 @@ export function setTopoData(d) { _topoData = d || _topoData; }
 // State
 // ════════════════════════════════════════════════════════════════
 
-var chartHistory = { rate: [], latency: [], frames: [], maxLen: 90 };
+var chartHistory = { rate: [], latency: [], frames: [], maxLen: 60 };
 var chartPrevPub = -1, chartPrevDel = -1, chartTopic = '';
 var chartLastSampleMs = 0;
+var _chartFreshness = 'unknown';
+var _lastDraw = null;
+export function setChartFreshness(state, ageMs) {
+  _chartFreshness = state || 'unknown';
+  var badge = document.getElementById('charts-badge');
+  if (badge) {
+    var map = { live: ['实时', 'ok'], stale: ['数据陈旧', 'warn'], disconnected: ['已断连', 'bad'], demo: ['演示模式', 'demo'] };
+    var m = map[_chartFreshness] || ['校验中', 'warn'];
+    badge.textContent = m[0];
+    badge.className = 'analyze-badge tone-' + m[1];
+  }
+  if (_lastDraw) _lastDraw();
+}
 
 // ════════════════════════════════════════════════════════════════
 // Initialization
@@ -37,6 +51,15 @@ export function initCharts() {
   // Set up chart topic selector
   var topicSel = document.getElementById('chart-topic');
   if (topicSel && chartTopic) topicSel.value = chartTopic;
+  // 容器尺寸变化（窗口缩放/工作区切换/侧栏折叠）立即按新尺寸重绘，
+  // 不等下一采样周期——旧实现 canvas 尺寸与容器脱节，曲线只占左半。
+  if (typeof ResizeObserver !== 'undefined') {
+    var ro = new ResizeObserver(function() { if (_lastDraw) _lastDraw(); });
+    ['ch-rate', 'ch-lat', 'ch-frames'].forEach(function(id) {
+      var c = document.getElementById(id);
+      if (c && c.parentElement) ro.observe(c.parentElement);
+    });
+  }
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -83,16 +106,16 @@ export function updateCharts(data) {
   var elapsed = (chartLastSampleMs > 0) ? Math.max(0.05, (nowMs - chartLastSampleMs) / 1000) : 1;
   chartLastSampleMs = nowMs;
 
-  var dp = chartPrevPub >= 0 ? Math.max(0, (nowPub - chartPrevPub) / elapsed) : 0;
-  var dd = chartPrevDel >= 0 ? Math.max(0, (nowDel - chartPrevDel) / elapsed) : 0;
+  var dp = counterRate(chartPrevPub, nowPub, elapsed);
+  var dd = counterRate(chartPrevDel, nowDel, elapsed);
 
   // 只在数据变化时 push，前 2 次强制推送保证 ≥2 个点不显示 "Waiting for data"。
   // updateCharts 挂在 requestAnimationFrame（~60fps）下，但 SSE 数据每秒只到 ~10 次。
   // 无条件 push 会让 60fps * 90s = 5400 个点里只有 ~900 个非零点，图表被 0 淹没。
   if (chartHistory.rate.length < 2 || nowPub !== chartPrevPub || nowDel !== chartPrevDel) {
-    chartHistory.rate.push({ v: dp, raw: nowPub });
-    chartHistory.latency.push({ v: nowLat, p99: p99Lat });
-    chartHistory.frames.push({ v: dd, raw: nowDel });
+    chartHistory.rate.push({ v: dp, raw: nowPub, t: nowMs });
+    chartHistory.latency.push({ v: nowLat, p99: p99Lat, t: nowMs });
+    chartHistory.frames.push({ v: dd, raw: nowDel, t: nowMs });
 
     chartPrevPub = nowPub;
     chartPrevDel = nowDel;
@@ -102,9 +125,12 @@ export function updateCharts(data) {
     });
   }
 
-  drawChart('ch-rate', 'tt-rate', chartHistory.rate, '#58a6ff', '发布速率' + suf, 'msg/s');
-  drawChart('ch-lat', 'tt-lat', chartHistory.latency, '#d29922', '延迟' + suf, 'µs');
-  drawChart('ch-frames', 'tt-frames', chartHistory.frames, '#3fb950', '投递速率' + suf, 'msg/s');
+  _lastDraw = function() {
+    drawChart('ch-rate', 'tt-rate', chartHistory.rate, '#58a6ff', '发布速率' + suf, 'msg/s');
+    drawChart('ch-lat', 'tt-lat', chartHistory.latency, '#d29922', '延迟 avg/p99' + suf, 'µs');
+    drawChart('ch-frames', 'tt-frames', chartHistory.frames, '#3fb950', '投递速率' + suf, 'msg/s');
+  };
+  _lastDraw();
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -114,7 +140,8 @@ export function updateCharts(data) {
 function drawChart(canvasId, tooltipId, data, color, title, unit) {
   var c = document.getElementById(canvasId);
   if (!c) return;
-  var box = c.parentElement, W = box.clientWidth, H = box.clientHeight;
+  var box = c.parentElement, rect = box.getBoundingClientRect();
+  var W = Math.round(rect.width), H = Math.round(rect.height);
   // Fallback to CSS dimensions if client rect is zero (e.g. element hidden)
   if (W < 10) W = parseInt(box.style.width) || 280;
   if (H < 10) H = parseInt(box.style.height) || 240;
@@ -127,14 +154,18 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   bg.addColorStop(0, '#0d1117'); bg.addColorStop(1, '#090c10');
   ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
   if (!data || data.length < 2) {
-    ctx.fillStyle = '#30363d'; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText('等待数据...', W / 2, H / 2);
+    var es = emptyState('charts', _chartFreshness, false);
+    ctx.fillStyle = '#c9d1d9'; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(es.title, W / 2, H / 2 - 8);
+    ctx.fillStyle = '#8b949e'; ctx.font = '10px system-ui';
+    ctx.fillText('运行仿真产生总线流量后按秒采样', W / 2, H / 2 + 12);
     ctx.fillStyle = '#8b949e'; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
     ctx.fillText(title, pad.l, pad.t - 10);
     return;
   }
   var vals = data.map(function(d) { return d.v != null ? d.v : d; });
-  var maxV = Math.max.apply(null, vals.concat([1])), minV = Math.min.apply(null, vals.concat([0])), range = (maxV - minV) || 1;
+  var scale = chartScale(vals, data.map(function(d) { return d.p99; }));
+  var maxV = scale.max, minV = 0, range = maxV || 1;
   var latest = vals[vals.length - 1], avg = vals.reduce(function(a, b) { return a + b; }, 0) / vals.length;
   var xs = w / Math.max(data.length - 1, 1), ys = h / range;
   // Grid
@@ -144,7 +175,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     var y = pad.t + (h * i) / yTicks;
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
     ctx.fillStyle = '#484f58'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-    ctx.fillText(Math.round(maxV - (range * i) / yTicks).toLocaleString(), pad.l - 8, y + 3);
+    ctx.fillText(fmtAxis(maxV - (range * i) / yTicks), pad.l - 8, y + 3);
   }
   // Avg line
   var avgY = pad.t + (maxV - avg) * ys;
@@ -187,9 +218,13 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   }
   // Time hints
   ctx.fillStyle = '#30363d'; ctx.font = '8px system-ui'; ctx.textAlign = 'right';
-  ctx.fillText('now', W - pad.r, pad.t + h + 12);
+  ctx.fillText('现在', W - pad.r, pad.t + h + 12);
   ctx.textAlign = 'left';
-  ctx.fillText(data.length + 's ago', pad.l, pad.t + h + 12);
+  var spanSec = (data[0].t && data[data.length - 1].t)
+    ? Math.max(1, Math.round((data[data.length - 1].t - data[0].t) / 1000)) : data.length;
+  ctx.fillText('-' + spanSec + 's', pad.l, pad.t + h + 12);
+  ctx.textAlign = 'center';
+  ctx.fillText('窗口 ' + chartHistory.maxLen + 's · ' + data.length + ' 采样', pad.l + w / 2, pad.t + h + 12);
   // Big value
   ctx.fillStyle = color; ctx.font = 'bold 22px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(Math.round(latest).toLocaleString(), W - pad.r, pad.t + 18);
@@ -198,6 +233,13 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.fillText(title, pad.l, pad.t - 10);
   ctx.fillStyle = '#484f58'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
+  if (_chartFreshness === 'stale' || _chartFreshness === 'disconnected') {
+    ctx.fillStyle = _chartFreshness === 'stale' ? 'rgba(210,153,34,.10)' : 'rgba(248,81,73,.10)';
+    ctx.fillRect(pad.l, pad.t, w, h);
+    ctx.fillStyle = _chartFreshness === 'stale' ? '#d29922' : '#f85149';
+    ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(_chartFreshness === 'stale' ? '数据陈旧 · 最后已知曲线' : '已断连 · 最后已知曲线', pad.l + w / 2, pad.t + 14);
+  }
   // Hover
   c.onmousemove = function(e) {
     var rect = c.getBoundingClientRect(), mx = e.clientX - rect.left, my = e.clientY - rect.top;
@@ -205,10 +247,22 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     var idx = Math.round((mx - pad.l) / xs);
     if (idx < 0 || idx >= data.length) { document.getElementById(tooltipId).style.display = 'none'; return; }
     var d = data[idx], v = d.v != null ? d.v : d, tt = document.getElementById(tooltipId);
-    var html = '<b>' + title + '</b> ' + Math.round(v).toLocaleString() + ' ' + unit;
-    if (d.p99 != null) html += '<br><span style="color:#f85149">p99 ' + Math.round(d.p99) + ' µs</span>';
-    html += '<br><span style="color:#484f58">' + (data.length - idx) + 's ago</span>';
-    tt.innerHTML = html; tt.style.display = 'block';
+    tt.textContent = '';
+    var bEl = document.createElement('b'); bEl.textContent = title;
+    tt.appendChild(bEl);
+    tt.appendChild(document.createTextNode(' ' + Math.round(v).toLocaleString() + ' ' + unit));
+    if (d.p99 != null) {
+      tt.appendChild(document.createElement('br'));
+      var pEl = document.createElement('span'); pEl.style.color = '#f85149';
+      pEl.textContent = 'p99 ' + Math.round(d.p99) + ' µs';
+      tt.appendChild(pEl);
+    }
+    tt.appendChild(document.createElement('br'));
+    var agoEl = document.createElement('span'); agoEl.style.color = '#484f58';
+    var agoSec = d.t ? Math.max(0, Math.round((Date.now() - d.t) / 1000)) : (data.length - idx);
+    agoEl.textContent = agoSec + 's 前';
+    tt.appendChild(agoEl);
+    tt.style.display = 'block';
     tt.style.left = Math.min(pad.l + idx * xs + 10, W - 120) + 'px';
     tt.style.top = Math.max(pad.t + (maxV - v) * ys - 30, 4) + 'px';
   };
@@ -228,7 +282,10 @@ function populateTopicSelector() {
   var exist = [];
   for (var i = 1; i < sel.options.length; i++) exist.push(sel.options[i].value);
   if (exist.join(',') === topics.join(',')) return;
-  sel.innerHTML = '<option value="">全部话题</option>';
+  sel.textContent = '';
+  var allOpt = document.createElement('option');
+  allOpt.value = ''; allOpt.textContent = '全部话题';
+  sel.appendChild(allOpt);
   topics.forEach(function(n) {
     var o = document.createElement('option');
     o.value = n;
