@@ -180,13 +180,27 @@ static void hook_watchdog_disarm(HookWatchdog* wd) { (void)wd; }
  * 代码，与构造器同族；全部 dlclose 调用点（launcher 加载失败/
  * init 失败/收尾，node_host 五处）统一经此 helper，析构楔死
  * 有界 _exit(124) 点名，不在关停末端永久挂。Windows arm 为
- * 无看门狗 WARN 桩，dlclose 本身照常执行，边界明说。 */
+ * 无看门狗 WARN 桩，dlclose 本身照常执行，边界明说。
+ * 嵌套契约（⑥ R9 两席 G1）：调用方不得在外层看门狗仍 armed
+ * 时调本 helper——两计时器同超时、外层先起算必先触发，析构
+ * 楔死会被误报成外层 hook 楔死，且 dlclose 预算被加载段已
+ * 耗时吃掉（合法慢 dlopen+合法慢 dlclose 各自在预算内也会被
+ * 外层总计时杀掉）。加载失败路径须先 disarm 外层再 dlclose，
+ * dlclose 独享完整预算与点名。
+ * 返回值（⑥ R9 架构席 G2）：rc 非零在此点名（dlerror 取因），
+ * 收尾路径调用方另须把 rc 进 violation/退出码，不得忽略。 */
 static int hook_watchdog_dlclose(const char* node, void* handle) {
     if (!handle) return 0;
     HookWatchdog wd;
     hook_watchdog_arm(&wd, node, "dlclose");
     int rc = dlclose(handle);
     hook_watchdog_disarm(&wd);
+    if (rc != 0) {
+        const char* err = dlerror();
+        fprintf(stderr,
+                "[hook-watchdog] node '%s' dlclose failed (rc=%d): %s\n",
+                node ? node : "?", rc, err ? err : "(unknown)");
+    }
     return rc;
 }
 

@@ -49,6 +49,9 @@ cat > "$TMP/fake_plugin.c" <<'EOF'
  *            18=init wedge (pause forever in init)
  *            19=destructor wedge (pause forever in dlclose dtor)
  *            21=init fail + destructor wedge
+ *            22=bad abi + destructor wedge (nested watchdog)
+ *            23=no node_get_plugin symbol + destructor wedge
+ *            24=slow ctor 1.5s + bad abi + slow dtor 1s
  * FAKE_HOOK_TRACE=<file> 时每钩子追加一行 init/start/stop/cleanup */
 #ifndef FAKE_MODE
 #define FAKE_MODE 0
@@ -186,19 +189,29 @@ static void fake_stop(void) {
 }
 static void fake_cleanup(void) { hook_trace("cleanup"); }
 static NodePlugin s_plugin = {
-    .api_version = FAKE_MODE == 3 ? 99u : NODE_PLUGIN_API_VERSION,
+    .api_version = (FAKE_MODE == 3 || FAKE_MODE == 22 || FAKE_MODE == 24) ? 99u : NODE_PLUGIN_API_VERSION,
     .name = "fake", .version = "0.0.1", .description = "contract fake",
     .init = fake_init, .start = fake_start, .stop = fake_stop,
     .cleanup = FAKE_MODE == 4 ? NULL : fake_cleanup,
 };
+#if FAKE_MODE != 23
 NODE_PLUGIN_EXPORT NodePlugin* node_get_plugin(void) { return &s_plugin; }
-#if FAKE_MODE == 19 || FAKE_MODE == 21
+#endif
+#if FAKE_MODE == 24
+__attribute__((constructor)) static void fake_slow_ctor(void) {
+    usleep(1500000);  /* 合法慢 dlopen：吃掉外层预算大半 */
+}
+__attribute__((destructor)) static void fake_slow_dtor(void) {
+    usleep(1000000);  /* 合法慢 dlclose：各自在 2s 预算内 */
+}
+#endif
+#if FAKE_MODE == 19 || FAKE_MODE == 21 || FAKE_MODE == 22 || FAKE_MODE == 23
 __attribute__((destructor)) static void fake_dtor_wedge(void) {
     for (;;) pause();  /* dlclose 析构楔死（R8 H1 原形态） */
 }
 #endif
 EOF
-for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 21; do
+for m in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 21 22 23 24; do
     cc -shared -fPIC -DFAKE_MODE=$m -I"$ROOT/include" \
        "$TMP/fake_plugin.c" -o "$TMP/fake$m.so" || {
         echo "FAIL: cannot build fake plugin mode $m"; exit 1; }
@@ -212,6 +225,8 @@ ZOMBIE_GC="$TMP/fake13.so"; SETSID_DYING="$TMP/fake14.so"
 MANY_SETSID="$TMP/fake15.so"; LATE_FORK="$TMP/fake16.so"
 CHAIN="$TMP/fake17.so"; INITWEDGE="$TMP/fake18.so"
 DTORWEDGE="$TMP/fake19.so"; INITFAIL_DTOR="$TMP/fake21.so"
+BADABI_DTOR="$TMP/fake22.so"; NOSYMBOL_DTOR="$TMP/fake23.so"
+SLOWLOAD_DTOR="$TMP/fake24.so"
 MISSING="$TMP/does_not_exist.so"
 
 # mkconfig <file> <node-json>...  每节点: name|library|extra-json-fragment
@@ -1179,6 +1194,73 @@ if [ $rc -eq 0 ] && grep -q "HOOK_TIMEOUT_SEC=' 2' invalid" \
 else
     FAIL=$((FAIL+1)); echo "FAIL r8_watchdog_env_strict_digits (rc=$rc)"
     tail -5 "$TMP/out_r8_wd_env.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R9: 嵌套看门狗 — 坏 ABI + 析构楔死须点名 dlclose（非 dlopen/get_plugin）
+mkconfig "$TMP/c_badabi_dtor.json" "alpha|$BADABI_DTOR|"
+logdir="$TMP/logs_r9_badabi_dtor"; mkdir -p "$logdir"
+t0=$(date +%s)
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=2 \
+    timeout -k 5s 20 "$LAUNCHER" "$TMP/c_badabi_dtor.json" --duration 1 \
+    > "$TMP/out_r9_badabi_dtor.log" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+if [ $rc -eq 124 ] && [ $elapsed -lt 12 ] && \
+   grep -q "hook-watchdog.*alpha.*dlclose wedged" \
+        "$TMP/out_r9_badabi_dtor.log" && \
+   ! grep -q "dlopen/get_plugin wedged" "$TMP/out_r9_badabi_dtor.log"; then
+    PASS=$((PASS+1)); echo "PASS r9_badabi_dtor_names_dlclose (rc=$rc elapsed=${elapsed}s)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r9_badabi_dtor_names_dlclose (rc=$rc elapsed=${elapsed}s)"
+    tail -5 "$TMP/out_r9_badabi_dtor.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R9: 嵌套看门狗 — 无符号 + 析构楔死须点名 dlclose
+mkconfig "$TMP/c_nosymbol_dtor.json" "alpha|$NOSYMBOL_DTOR|"
+logdir="$TMP/logs_r9_nosymbol_dtor"; mkdir -p "$logdir"
+t0=$(date +%s)
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=2 \
+    timeout -k 5s 20 "$LAUNCHER" "$TMP/c_nosymbol_dtor.json" --duration 1 \
+    > "$TMP/out_r9_nosymbol_dtor.log" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+if [ $rc -eq 124 ] && [ $elapsed -lt 12 ] && \
+   grep -q "hook-watchdog.*alpha.*dlclose wedged" \
+        "$TMP/out_r9_nosymbol_dtor.log" && \
+   ! grep -q "dlopen/get_plugin wedged" "$TMP/out_r9_nosymbol_dtor.log"; then
+    PASS=$((PASS+1)); echo "PASS r9_nosymbol_dtor_names_dlclose (rc=$rc elapsed=${elapsed}s)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r9_nosymbol_dtor_names_dlclose (rc=$rc elapsed=${elapsed}s)"
+    tail -5 "$TMP/out_r9_nosymbol_dtor.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R9: 合法慢 dlopen(1.5s)+合法慢 dlclose(1s) 各自在 2s 预算内，
+# 不得被外层总计时杀（rc 非 124；坏 ABI 本身非零）
+mkconfig "$TMP/c_slowload.json" "alpha|$SLOWLOAD_DTOR|"
+logdir="$TMP/logs_r9_slowload"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_HOOK_TIMEOUT_SEC=2 \
+    timeout -k 5s 20 "$LAUNCHER" "$TMP/c_slowload.json" --duration 1 \
+    > "$TMP/out_r9_slowload.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ] && [ $rc -ne 124 ] && \
+   ! grep -q "wedged" "$TMP/out_r9_slowload.log"; then
+    PASS=$((PASS+1)); echo "PASS r9_slow_load_slow_dlclose_not_killed (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r9_slow_load_slow_dlclose_not_killed (rc=$rc)"
+    tail -5 "$TMP/out_r9_slowload.log" 2>/dev/null | sed 's/^/    /'
+fi
+
+# R9: 纯空白注入 env 与空 env 同口径放行（好节点退 0）
+logdir="$TMP/logs_r9_inject_ws"; mkdir -p "$logdir"
+FLOW_LOG_DIR="$logdir" FLOW_LAUNCHER_TEST_INJECT=" " \
+    timeout -k 5s 30 "$LAUNCHER" "$TMP/c_good.json" --duration 1 \
+    > "$TMP/out_r9_inject_ws.log" 2>&1
+rc=$?
+if [ $rc -eq 0 ]; then
+    PASS=$((PASS+1)); echo "PASS r9_inject_whitespace_only_ok (rc=$rc)"
+else
+    FAIL=$((FAIL+1)); echo "FAIL r9_inject_whitespace_only_ok (rc=$rc)"
+    tail -5 "$TMP/out_r9_inject_ws.log" 2>/dev/null | sed 's/^/    /'
 fi
 
 echo "launcher contract: $PASS passed, $FAIL failed"

@@ -922,6 +922,15 @@ static int test_inject_flags(void) {
     cached = 0;
     const char* env = getenv("FLOW_LAUNCHER_TEST_INJECT");
     if (!env || !env[0]) return cached;
+    /* 纯空白 env 与空 env 同口径（⑥ R9 架构席 G3）：两者都是
+     * 「没写注入项」，脚本 FLOW_LAUNCHER_TEST_INJECT="$MAYBE"
+     * 带空格不该非零。含逗号的空白段（" , "）仍是空 token
+     * 降级，不在此放行。 */
+    {
+        const char* p = env;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) return cached;
+    }
     if (strlen(env) >= 256) {
         LOG_ERROR("launcher",
                   "FLOW_LAUNCHER_TEST_INJECT too long (%zu chars) — "
@@ -1256,6 +1265,18 @@ static bool is_node_leader_pid(pid_t pid, uint64_t starttime) {
          * 未登记直系后代。身份读不到与 spawn 侧同口径置监督
          * 降级，不默认非组长去信号它。 */
         if (!starttime && !nd->reaped) {
+            /* 置降级须点名（⑥ R9 架构席 G4）：此前无日志，
+             * /proc 一次解析失败整轮非零收尾却找不到原因。
+             * 本函数在扫描中高频调用，只首次点名防刷屏。 */
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                LOG_WARN("launcher",
+                         "node '%s' leader pid=%d identity "
+                         "(starttime) unreadable — supervision "
+                         "degraded, exit will be nonzero",
+                         nd->name, (int)pid);
+            }
             g_supervision_degraded = true;
             return true;
         }
@@ -1976,10 +1997,12 @@ static int run_dlopen_mode(int duration, int stagger_ms,
                      nd->library, NODE_PLUGIN_SYMBOL);
             nd->failed = true;
             ledger_fail(&led, nd, why);
+            /* 先 disarm 外层再 dlclose（⑥ R9 两席 G1 嵌套看门狗）：
+             * 否则析构楔死被误报 dlopen/get_plugin 且预算被吞。 */
+            hook_watchdog_disarm(&load_wd);
             hook_watchdog_dlclose(nd->name, nd->lib_handle);
             nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "no symbol");
-            hook_watchdog_disarm(&load_wd);
             continue;
         }
 
@@ -1994,10 +2017,10 @@ static int run_dlopen_mode(int duration, int stagger_ms,
             nd->failed = true;
             ledger_fail(&led, nd, why);
             nd->plugin = NULL;
+            hook_watchdog_disarm(&load_wd);  /* R9 G1: 同 no-symbol */
             hook_watchdog_dlclose(nd->name, nd->lib_handle);
             nd->lib_handle = NULL;
             node_lifecycle_transition(nd, LC_UNLOADED, "validate fail");
-            hook_watchdog_disarm(&load_wd);
             continue;
         }
         if (vrc == 1) {
@@ -3603,9 +3626,16 @@ int main(int argc, char** argv) {
                               g_nodes[i].name,
                               lifecycle_name(g_nodes[i].lifecycle));
                     g_lifecycle_violation = true;
-                } else
-                    hook_watchdog_dlclose(g_nodes[i].name,
-                                          g_nodes[i].lib_handle);
+                } else if (hook_watchdog_dlclose(g_nodes[i].name,
+                                                 g_nodes[i].lib_handle)
+                           != 0) {
+                    /* dlclose rc 进账（⑥ R9 架构席 G2）：helper 已
+                     * 点名，收尾失败不得退 0 静默。 */
+                    LOG_ERROR("launcher",
+                              "node '%s' dlclose failed — exit "
+                              "will be nonzero", g_nodes[i].name);
+                    g_lifecycle_violation = true;
+                }
                 g_nodes[i].lib_handle = NULL;
             }
         }

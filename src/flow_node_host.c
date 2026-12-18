@@ -139,7 +139,13 @@ static void host_dlclose_checked(HostLifecycle lc, void* lib) {
         g_host_violation = true;
         return;
     }
-    hook_watchdog_dlclose(g_host_node_name, lib);
+    if (hook_watchdog_dlclose(g_host_node_name, lib) != 0) {
+        /* dlclose rc 进账（⑥ R9 架构席 G2）：helper 已点名，
+         * 收尾失败记 violation 进退出码。 */
+        LOG_ERROR("node_host", "node '%s' dlclose failed — exit "
+                  "will be nonzero", g_host_node_name);
+        g_host_violation = true;
+    }
 }
 static void sig_handler(int sig) { (void)sig; g_running = 0; }
 
@@ -435,12 +441,16 @@ int main(int argc, char** argv) {
     sleep(1);
     host_call_cleanup(&lifecycle, plugin);
     host_dlclose_checked(lifecycle, lib);
-    if (g_host_violation && exit_code == 0) exit_code = 1;
-    /* 看门狗线程创建失败进退出码（⑥ R8 G2） */
-    if (hook_watchdog_arm_failed() && exit_code == 0) exit_code = 1;
     LOG_INFO("node_host", "node '%s' stopped", node_name);
 
 teardown:
+    /* violation/arm 失败统一在此进退出码（⑥ R9 可靠性席 G2）：
+     * 此前只在正常收尾查，goto teardown 的失败路径靠 exit_code
+     * 本就为 1 兜底——将来新增「失败后降级退 0」路径会静默漏。
+     * 一处收口，所有路径同口径。 */
+    if ((g_host_violation || hook_watchdog_arm_failed()) &&
+        exit_code == 0)
+        exit_code = 1;
     scheduler_stop(scheduler);  scheduler_destroy(scheduler);
     transport_stop(transport);  transport_destroy(transport);
     discovery_stop(discovery);  discovery_destroy(discovery);
