@@ -220,19 +220,38 @@ static inline int safety_wheelbase_in_range(double wheelbase) {
     return safety_param_in_range(wheelbase, 0.0, SAFETY_WHEELBASE_MAX_M);
 }
 
-/* ── control/cmd 单写者冲突锁存（⑭ R5，manual 共存第一刀）──────
- * 出口唯一权威只在自动驾驶管线内成立：manual_drive 直发
- * control/cmd 是第二写者，与 safety_control 同管线共存时两路指令
- * 在执行器侧交替覆盖、仲裁形同虚设。机制分两层：配置层
- * topic_contract gate 禁止同一 pipeline 两个进程发布 control/cmd；
- * 运行层 manual 订阅 safety 独有的 control/cmd/text 镜像，一旦
- * 观测到 safety 在写 control/cmd 即锁存冲突、永久停发并报
- * health 失败（fail-closed 让出出口，而不是与仲裁抢写）。
- * 锁存单调：safety 停发后也不自动恢复 manual 写权，须重启
- * pipeline 重新判定谁是写者，避免两写者振荡交接。 */
+/* ── manual 单写者冲突锁存 + 下游存活（⑭ R5/R6）──────────────
+ * R6 起 manual 不再直发 control/cmd，改发 control/raw_cmd 经
+ * safety 仲裁出口（manual 管线补 safety_control，出口唯一权威
+ * 不再有游戏模式例外）。单写者面随之分两处：
+ *   - control/cmd：只有 safety 写（gate 单写者）；
+ *   - control/raw_cmd：control 与 manual 二选一（gate 单写者 +
+ *     运行层 manual 订阅 control 独有的 control/raw_cmd/text
+ *     镜像，观测到 control 在写 raw 即锁存停发让出，覆盖绕过
+ *     配置门的动态共存；manual 自己只发 raw 二进制、不发 text，
+ *     镜像到达必是 foreign writer）。
+ * 锁存单调：control 停发后也不自动恢复 manual 写权，须重启
+ * pipeline 重新判定谁是写者，避免两写者振荡交接。
+ * 下游存活：manual 订阅 safety 的 control/cmd/text 镜像证明
+ * 仲裁出口在场——safety 缺席时 raw 指令无人消费、车不动，
+ * manual 不得报健康假装在驾驶。启动宽限内（safety 可能晚于
+ * manual 就绪）暂报健康，宽限后无镜像或镜像陈旧即不健康。 */
 static inline int safety_cmd_writer_conflict_next(int latched,
                                                   int foreign_writer_seen) {
     return (latched || foreign_writer_seen) ? 1 : 0;
+}
+#define SAFETY_MANUAL_DOWNSTREAM_GRACE_US 2000000ULL  /**< 启动宽限 2s */
+#define SAFETY_MANUAL_DOWNSTREAM_FRESH_US 1000000ULL  /**< 镜像新鲜窗 1s */
+static inline int safety_manual_downstream_healthy(
+        unsigned long long now_us, unsigned long long started_us,
+        unsigned long long last_mirror_us) {
+    if (safety_arrival_is_fresh(now_us, last_mirror_us,
+                                SAFETY_MANUAL_DOWNSTREAM_FRESH_US))
+        return 1;
+    /* 从未见镜像：只在启动宽限内暂报健康；时钟回拨/未打启动戳
+     * 不享宽限（fail-closed）。 */
+    return started_us != 0 && now_us >= started_us &&
+           now_us - started_us <= SAFETY_MANUAL_DOWNSTREAM_GRACE_US;
 }
 
 /* 机动证据原子对打包：bool 与时间戳两个 atomic 非原子对，读者可读到

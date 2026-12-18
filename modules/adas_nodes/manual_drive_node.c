@@ -1,8 +1,10 @@
 /**
  * manual_drive_node.c — 终端 WASD 键盘侧车工具（游戏模式）
  *
- * 用键盘直接驾驶 ego 车辆。把按键映射成 ControlCmd 发布到 control/cmd，
- * flowsim_node 订阅它驱动 ego，无感知地替代 control_node + safety_control_node。
+ * 用键盘直接驾驶 ego 车辆。把按键映射成 ControlRaw 发布到
+ * control/raw_cmd，经 safety_control 仲裁后由 safety 独占发布
+ * control/cmd 驱动 ego（⑭ R6：游戏模式不再绕过安全包络直发出口，
+ * manual 管线含 safety_control，替代的是 control_node 规则主干）。
  *
  * 设计要点：
  *   - init() 用 termios 把 stdin 设为 raw + 非阻塞模式，保存原状态供 shutdown 恢复
@@ -14,27 +16,32 @@
  *       d/D  steering 斜坡到 +0.25 rad，松开自动回中
  *       空格  手刹：立即 brake=1.0, throttle=0
  *       q/Q  退出节点（返回 -1，shutdown 恢复终端）
- *   - 每帧用 ControlCmd_serialize 序列化 + transport_publish("control/cmd")
+ *   - 每帧用 ControlRaw_serialize 序列化 + transport_publish("control/raw_cmd")
  *   - 每帧打印 [manual] 状态行
  *
  * 话题契约：
- *   输入: control/cmd/text（safety 独有文本镜像，单写者冲突检测，⑭ R5）
- *   输出: control/cmd (ControlCmd 二进制)
+ *   输入: control/raw_cmd/text（control 独有文本镜像，raw 单写者冲突检测）
+ *         control/cmd/text（safety 文本镜像，下游仲裁出口存活证明）
+ *   输出: control/raw_cmd (ControlRaw 二进制，safety 仲裁后出口)
  *
- * 单写者（⑭ R5）：manual 是 control/cmd 第二写者，与 safety_control
- * 同管线共存时两路指令在执行器侧交替覆盖、出口仲裁形同虚设。配置层
- * topic_contract gate 禁止同一 pipeline 两个进程发布 control/cmd；
- * 运行层本节点订阅 safety 独有的 control/cmd/text，一旦观测到 safety
- * 在写出口即锁存冲突、永久停发并 health 失败（让出出口，不抢写；
- * safety 停发也不自动恢复，须重启 pipeline 重新判定写者）。
+ * 单写者（⑭ R5/R6）：control/cmd 只有 safety 写；control/raw_cmd
+ * 由 control 与 manual 二选一。配置层 topic_contract gate 按
+ * library 身份禁止同一 pipeline 两个进程发布任一单写者 topic；
+ * 运行层本节点订阅 control 独有的 control/raw_cmd/text（manual
+ * 自己只发 raw 二进制、不发 text），一旦观测到 control 在写 raw
+ * 即锁存冲突、永久停发并 health 失败（让出规则输入，不抢写；
+ * control 停发也不自动恢复，须重启 pipeline 重新判定写者）。
+ * 下游存活：safety 的 control/cmd/text 镜像证明仲裁出口在场；
+ * 宽限后无镜像/镜像陈旧 health 失败（raw 无人消费不得假装驾驶）。
  *
  * 典型 pipeline_manual.json 配置:
  *   {
  *     "name": "manual_drive",
- *     "library_path": "modules/adas_nodes/manual_drive_node.so",
+ *     "library_path": "build/lib/libmanual_drive_node.so",
  *     "auto_start": true,
- *     "subscribe": [],
- *     "publish": [{"topic": "control/cmd", "type": "ControlCmd"}]
+ *     "subscribe": ["control/raw_cmd/text", "control/cmd/text"],
+ *     "publish": [{"topic": "control/raw_cmd", "type": "ControlRaw"}]
+ *   （同管线须含 safety_control 消费 raw 并独占发布 control/cmd）
  *   }
  *
  * 编译依赖: adas_msgs_gen.h (ControlCmd_serialize)，随构建生成。
@@ -55,6 +62,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <stdatomic.h>
+#include <time.h>
 
 /* ── 常量 ─────────────────────────────────────────────────── */
 
@@ -65,9 +74,7 @@
 #define MANUAL_STEER_RATE     2.0f   /* steering 升/回中率 (rad/s) */
 #define MANUAL_STEER_MAX      0.25f  /* 物理层钳位 (rad) */
 #define MANUAL_DT             (1.0f / (float)MANUAL_TICK_HZ)
-#ifndef CONTROLCMD_TYPE_ID
-#define CONTROLCMD_TYPE_ID    0x2D95C6D2u
-#endif
+/* ControlRaw 类型 ID 以生成头为准（CONTROLRAW_TYPE_ID），不手抄。 */
 
 /* ── 节点状态 ─────────────────────────────────────────────── */
 
@@ -88,22 +95,47 @@ static struct {
     /* 当前 tick 按键状态（按住=1，松开=0） */
     int key_w, key_s, key_a, key_d;
 
-    /* control/cmd 单写者冲突锁存（⑭ R5）：观测到 safety 的
-     * control/cmd/text 即置 1 且单调不回退，manual_tick 停发。 */
-    volatile int writer_conflict;
+    /* control/raw_cmd 单写者冲突锁存（⑭ R6）：观测到 control 的
+     * control/raw_cmd/text 即置 1 且单调不回退，manual_tick 停发。
+     * 回调线程写、tick/health 线程读 → atomic，不用 volatile 冒充同步。 */
+    atomic_int writer_conflict;
+    /* safety 下游存活：control/cmd/text 镜像到达戳（monotonic us，
+     * 回调写 health 读 → atomic）；started_us 为 init 时刻（宽限锚）。 */
+    atomic_ullong last_safety_mirror_us;
+    unsigned long long started_us;
+    /* 最近一帧 raw 发布是否成功（序列化/transport rc）：失败 health
+     * 不得报绿；后续成功帧恢复。 */
+    atomic_int publish_ok;
 } g;
 
-/* safety 在写 control/cmd 的证据：其独有文本镜像 control/cmd/text
- * 到达（manual 自己从不发该 topic）。锁存后停发让出出口。 */
-static void on_foreign_cmd_text(const Message* msg, void* user_data) {
+static unsigned long long manual_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000ULL +
+           (unsigned long long)ts.tv_nsec / 1000ULL;
+}
+
+/* control 在写 control/raw_cmd 的证据：其独有文本镜像
+ * control/raw_cmd/text 到达（manual 自己从不发该 topic）。
+ * 锁存后停发让出规则输入。 */
+static void on_foreign_raw_text(const Message* msg, void* user_data) {
     (void)msg; (void)user_data;
-    if (!g.writer_conflict) {
-        g.writer_conflict = safety_cmd_writer_conflict_next(g.writer_conflict, 1);
+    int prev = atomic_load(&g.writer_conflict);
+    if (!prev) {
+        atomic_store(&g.writer_conflict,
+                     safety_cmd_writer_conflict_next(prev, 1));
         LOG_ERROR("manual_drive",
-                  "control/cmd writer conflict: safety_control is publishing "
-                  "(control/cmd/text seen); manual_drive stops publishing "
-                  "control/cmd permanently (restart pipeline to re-arbitrate)");
+                  "control/raw_cmd writer conflict: control is publishing "
+                  "(control/raw_cmd/text seen); manual_drive stops publishing "
+                  "control/raw_cmd permanently (restart pipeline to re-arbitrate)");
     }
+}
+
+/* safety 在消费 raw 并写出口的证据：control/cmd/text 镜像到达。
+ * 只打存活戳，不作冲突判定（safety 是预期下游）。 */
+static void on_safety_cmd_text(const Message* msg, void* user_data) {
+    (void)msg; (void)user_data;
+    atomic_store(&g.last_safety_mirror_us, manual_now_us());
 }
 
 /* 终端原状态保存（shutdown 时恢复） */
@@ -214,27 +246,45 @@ static int manual_tick(void) {
     if (g.steering < -MANUAL_STEER_MAX) g.steering = -MANUAL_STEER_MAX;
     if (g.steering >  MANUAL_STEER_MAX) g.steering =  MANUAL_STEER_MAX;
 
-    /* 单写者冲突锁存（⑭ R5）：safety 在写出口时 manual 停发，
-     * 不与仲裁抢写；状态行保留让操作者看见为何无响应。 */
-    if (g.writer_conflict) {
+    /* 单写者冲突锁存（⑭ R6）：control 在写 raw 时 manual 停发，
+     * 不与规则主干抢输入；状态行保留让操作者看见为何无响应。 */
+    if (atomic_load(&g.writer_conflict)) {
         fprintf(stderr, "[manual] writer conflict latched: not publishing\n");
         return 0;
     }
 
-    /* 序列化 + 发布 ControlCmd */
-    ControlCmd bin;
-    memset(&bin, 0, sizeof(bin));
-    bin.seq            = g.seq++;
-    bin.throttle       = g.throttle;
-    bin.brake          = g.brake;
-    bin.steering       = g.steering;
-    bin.gear           = GEAR_DRIVE;
-    bin.emergency_stop = (g.brake > 0.95f) ? true : false;
+    /* 序列化 + 发布 ControlRaw（经 safety 仲裁出口，不直发 cmd）。
+     * 序列化/发布 rc 全查：失败置 publish_ok=0 使 health 显形，
+     * 不得静默丢帧还报健康。 */
+    ControlRaw raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.seq        = g.seq++;
+    raw.throttle   = g.throttle;
+    raw.brake      = g.brake;
+    raw.steering   = g.steering;
+    raw.speed      = 0.0f;   /* manual 无 ego 速度源，safety 用 fusion 状态 */
+    raw.target     = 0.0f;
+    raw.error      = 0.0f;
+    raw.cte        = 0.0f;
+    snprintf(raw.mode, sizeof(raw.mode), "MANUAL");
+    raw.confidence = 1.0f;   /* 操作者指令：规则主干口径 */
+    raw.turn_signal = 0;
+    raw.hazard     = (g.brake > 0.95f);
+    raw.gear       = GEAR_DRIVE;
 
-    uint8_t sbuf[32];
+    uint8_t sbuf[64];
     size_t  slen = sizeof(sbuf);
-    ControlCmd_serialize(&bin, sbuf, &slen);
-    transport_publish(g.transport, "control/cmd", sbuf, (uint32_t)slen);
+    int rc = ControlRaw_serialize(&raw, sbuf, &slen);
+    if (rc == 0)
+        rc = transport_publish(g.transport, "control/raw_cmd",
+                               sbuf, (uint32_t)slen);
+    if (rc != 0) {
+        if (atomic_exchange(&g.publish_ok, 0))
+            LOG_ERROR("manual_drive",
+                      "control/raw_cmd publish failed rc=%d", rc);
+    } else {
+        atomic_store(&g.publish_ok, 1);
+    }
 
     fprintf(stderr, "[manual] throttle=%.2f brake=%.2f steer=%.3f\n",
             g.throttle, g.brake, g.steering);
@@ -260,8 +310,8 @@ static const TaskInterface manual_vtable = {
 
 /* ── NodePlugin 生命周期 ──────────────────────────────────── */
 
-static const char* s_inputs[]  = { "control/cmd/text", NULL };
-static const char* s_outputs[] = { "control/cmd", NULL };
+static const char* s_inputs[]  = { "control/raw_cmd/text", "control/cmd/text", NULL };
+static const char* s_outputs[] = { "control/raw_cmd", NULL };
 static NodePlugin  s_plugin;
 
 static int manual_init(MessageBus* bus, Transport* transport,
@@ -270,6 +320,10 @@ static int manual_init(MessageBus* bus, Transport* transport,
     (void)bus; (void)params_json;
 
     memset(&g, 0, sizeof(g));
+    atomic_init(&g.writer_conflict, 0);
+    atomic_init(&g.last_safety_mirror_us, 0);
+    atomic_init(&g.publish_ok, 1);
+    g.started_us = manual_now_us();
     g.transport = transport;
     g.discovery = discovery;
     g.scheduler = scheduler;
@@ -280,16 +334,30 @@ static int manual_init(MessageBus* bus, Transport* transport,
                  "keyboard input may not work in this environment");
     }
 
-    /* 单写者冲突检测（⑭ R5）：订阅 safety 独有文本镜像。manual
-     * 管线里无发布者时订阅悬空是预期形态（config allow_hung_subs
-     * 登记），safety 被误加进同一管线时第一帧镜像即锁存停发。 */
-    transport_subscribe(transport, "control/cmd/text",
-                        on_foreign_cmd_text, NULL);
-
-    /* 注册为 control/cmd 发布者 */
-    transport_advertise(transport, "control/cmd", CONTROLCMD_TYPE_ID);
-    discovery_advertise(discovery, "control/cmd", CONTROLCMD_TYPE_ID,
-                        CAP_PUBLISHER, MANUAL_TICK_HZ);
+    /* 订阅/广播 rc 全查（⑭ R6）：冲突检测订阅失败 = 单写者防线
+     * 不存在，下游存活订阅失败 = 无从证明 safety 在场，任一失败
+     * init 直接失败（fail-closed），不得带病启动还报健康。
+     * manual 管线里 raw_cmd/text 无发布者时订阅本身仍成功（悬空
+     * 是预期形态，config allow_hung_subs 登记），rc 失败指订阅
+     * 机制本身拒绝，与有无发布者无关。 */
+    if (transport_subscribe(transport, "control/raw_cmd/text",
+                            on_foreign_raw_text, NULL) != 0 ||
+        transport_subscribe(transport, "control/cmd/text",
+                            on_safety_cmd_text, NULL) != 0 ||
+        transport_advertise(transport, "control/raw_cmd",
+                            CONTROLRAW_TYPE_ID) != 0) {
+        LOG_ERROR("manual_drive",
+                  "subscribe/advertise failed; refusing to start without "
+                  "writer-conflict/downstream-liveness detection");
+        terminal_restore();
+        return -1;
+    }
+    /* discovery 只是拓扑声明（共享容量满时失败），不作致命门，
+     * 但失败须出声，不得静默。 */
+    if (discovery_advertise(discovery, "control/raw_cmd",
+                            CONTROLRAW_TYPE_ID, CAP_PUBLISHER,
+                            MANUAL_TICK_HZ) != 0)
+        LOG_WARN("manual_drive", "discovery advertise control/raw_cmd failed");
 
     /* 托管模式：初始化嵌入的 TaskBase 并挂上 vtable */
     TaskConfig cfg;
@@ -300,6 +368,7 @@ static int manual_init(MessageBus* bus, Transport* transport,
     cfg.enable_stats     = true;
     if (task_base_init(&g.taskbase, &manual_vtable, &cfg) != 0) {
         LOG_WARN("manual_drive", "task_base_init failed");
+        terminal_restore();
         return -1;
     }
 
@@ -338,16 +407,24 @@ static void manual_cleanup(void) {
 }
 
 static int manual_health(void) {
-    /* 冲突锁存即不健康：出口已被 safety 接管，manual 名存实亡，
-     * 不得继续报健康掩盖双写者配置错误。 */
-    return g.writer_conflict ? -1 : 0;
+    /* 冲突锁存即不健康：规则输入已被 control 接管，manual 名存
+     * 实亡，不得继续报健康掩盖双写者配置错误。发布失败同理。
+     * 下游 safety 镜像宽限后仍缺席/陈旧：raw 无人消费、车不动，
+     * 报不健康而不是假装在驾驶。 */
+    if (atomic_load(&g.writer_conflict)) return -1;
+    if (!atomic_load(&g.publish_ok)) return -1;
+    if (!safety_manual_downstream_healthy(
+            manual_now_us(), g.started_us,
+            atomic_load(&g.last_safety_mirror_us)))
+        return -1;
+    return 0;
 }
 
 static NodePlugin s_plugin = {
     .api_version   = NODE_PLUGIN_API_VERSION,
     .name          = "manual_drive",
     .version       = "1.0.0",
-    .description   = "Terminal WASD keyboard driver (publishes control/cmd)",
+    .description   = "Terminal WASD keyboard driver (publishes control/raw_cmd via safety)",
     .input_topics  = s_inputs,
     .output_topics = s_outputs,
     .init          = manual_init,

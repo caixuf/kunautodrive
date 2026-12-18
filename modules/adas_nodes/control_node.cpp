@@ -42,6 +42,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -123,8 +124,8 @@ struct ControlContext {
     double current_speed{0};
     double target_speed{0};
     int    has_target_speed{0};  /* trajectory 回调是否已设置 target_speed */
-    volatile int mrm_active{0};  /* L3-P1：safety/mrm_request.active → 纵向目标 0（车道内停）*/
-    volatile int automation_stop{0}; /* TOR 接管/MRM/OFF：纵向目标 0，自动化真停 */
+    std::atomic<int> mrm_active{0};  /* L3-P1：safety/mrm_request.active → 纵向目标 0（车道内停）*/
+    std::atomic<int> automation_stop{0}; /* TOR 接管/MRM/OFF：纵向目标 0，自动化真停 */
     double ego_x{0}, ego_y{0}, ego_z{0};
     double road_grade{0.0};
     double lane_d{0};          /* 从 trajectory 解析的横向偏移（Frenet d） */
@@ -146,17 +147,21 @@ struct ControlContext {
     maneuver::ManeuverTracker       mv_tracker;   /* 通用机动跟随器（弧长推进 + 挡位 + 横向） */
     maneuver::ManeuverTrackerParams mv_params;    /* 热重载调参（control.mv_*） */
 
-    volatile int has_fusion{0};
-    volatile int has_planning{0};
-    uint64_t last_fusion_us{0};    /* fusion 通道存活戳（合法帧到达时刻）；
+    /* 回调线程写、execute 线程读的标志与时间戳一律 atomic（⑭ R6）：
+     * volatile 不提供同步，plain uint64_t 戳跨线程读写是数据竞争 UB，
+     * TSan 必抓；字段值本身仍是普通 double（既有架构），戳的
+     * release/acquire 至少保证"戳新鲜 ⇒ 该帧字段已写入"的可见性。 */
+    std::atomic<int> has_fusion{0};
+    std::atomic<int> has_planning{0};
+    std::atomic<uint64_t> last_fusion_us{0};    /* fusion 通道存活戳（合法帧到达时刻）；
                                     * 只证明通道活着，不证明 ego 字段新鲜——
                                     * 字段新鲜度看下面四个采纳戳（⑭ R5） */
-    uint64_t last_pose_us{0};      /* ego_x/y/heading 采纳时刻 */
-    uint64_t last_speed_us{0};     /* current_speed 采纳时刻 */
-    uint64_t last_grade_us{0};     /* road_grade 采纳时刻（可选字段） */
-    uint64_t last_yaw_rate_us{0};  /* ego_yaw_rate 采纳时刻（可选字段） */
-    uint64_t last_vstate_us{0};    /* monotonic timestamp of last vehicle/state message */
-    uint64_t last_planning_us{0};  /* monotonic timestamp of last planning message */
+    std::atomic<uint64_t> last_pose_us{0};      /* ego_x/y/heading 采纳时刻 */
+    std::atomic<uint64_t> last_speed_us{0};     /* current_speed 采纳时刻 */
+    std::atomic<uint64_t> last_grade_us{0};     /* road_grade 采纳时刻（可选字段） */
+    std::atomic<uint64_t> last_yaw_rate_us{0};  /* ego_yaw_rate 采纳时刻（可选字段） */
+    std::atomic<uint64_t> last_vstate_us{0};    /* monotonic timestamp of last vehicle/state message */
+    std::atomic<uint64_t> last_planning_us{0};  /* monotonic timestamp of last planning message */
 
     /* LDW 车道偏离预警 */
     double ldw_threshold{0.5};            /* 横向偏离阈值 (m)，|cte| 超此值发警告 */
@@ -186,7 +191,7 @@ struct ControlContext {
      * 不再独立订阅 road/geometry 或 road/ref_path。 */
     struct RefPt { double x, y, h, kappa, rs, l; };  /* l = Frenet 横向偏移 */
     std::vector<RefPt> ref_path;
-    uint64_t last_ref_path_us{0};
+    std::atomic<uint64_t> last_ref_path_us{0};
     pthread_mutex_t ref_path_mtx = PTHREAD_MUTEX_INITIALIZER;
 
     /* NOA Phase 3.4: 弯道曲率前馈权重提升参数。
@@ -313,7 +318,8 @@ static void on_fusion(const Message* msg, void* user_data) {
         if (!ok) { cJSON_Delete(root); return; }
         /* vehicle/state 近期到达时不覆盖（同 behavior/planning 的修复） */
         uint64_t now = clock_now_us();
-        bool vstate_recent = (g.last_vstate_us != 0 && now - g.last_vstate_us < 200000ULL);
+        const uint64_t last_vstate_us = g.last_vstate_us.load();
+        bool vstate_recent = (last_vstate_us != 0 && now - last_vstate_us < 200000ULL);
         if (!vstate_recent) {
             /* 速度尖峰过滤保留：EKF 偶尔输出 >50 m/s 尖峰，直接使用
              * 会触发 ROAD_GUARD 刹车；量程门内但超此窗只丢速度一帧，
@@ -323,25 +329,25 @@ static void on_fusion(const Message* msg, void* user_data) {
              * 清 has_fusion fail-closed，不再无限期用冻结速度。 */
             if (jv->valuedouble >= -10.0 && jv->valuedouble <= 50.0) {
                 g.current_speed = jv->valuedouble;
-                g.last_speed_us = now;
+                g.last_speed_us.store(now);
             }
             g.ego_x = jx->valuedouble;
             g.ego_y = jy->valuedouble;
             if (jz) g.ego_z = jz->valuedouble;
             if (jgrade) {
                 g.road_grade = jgrade->valuedouble;
-                g.last_grade_us = now;
+                g.last_grade_us.store(now);
             }
             g.ego_heading = jh->valuedouble;
-            g.last_pose_us = now;
+            g.last_pose_us.store(now);
             if (jyaw) {
                 g.ego_yaw_rate = jyaw->valuedouble;
-                g.last_yaw_rate_us = now;
+                g.last_yaw_rate_us.store(now);
             }
         }
         cJSON_Delete(root);
-        g.has_fusion = 1;
-        g.last_fusion_us = clock_now_us();
+        g.has_fusion.store(1);
+        g.last_fusion_us.store(clock_now_us());
     }
 }
 
@@ -385,19 +391,19 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
     if (jz) g.ego_z = jz->valuedouble;
     g.current_speed = jspd->valuedouble;
     g.ego_heading = jhdg->valuedouble;
-    g.last_pose_us = now;
-    g.last_speed_us = now;
+    g.last_pose_us.store(now);
+    g.last_speed_us.store(now);
     if (jgrade) {
         g.road_grade = jgrade->valuedouble;
-        g.last_grade_us = now;
+        g.last_grade_us.store(now);
     }
     /* 车参同步：场景 ego 块（单一事实源）→ flowsim 广播 → 此处覆盖。
      * 广播优先于 pipeline params（params.wheelbase 仅在没有广播时生效，
      * 兼容旧 pipeline_car.json RC 小车配置；新配置应写场景 ego 块）。 */
     if (jwb) g.wheelbase = jwb->valuedouble;
-    g.last_vstate_us = now;
-    g.has_fusion = 1;
-    g.last_fusion_us = now;
+    g.last_vstate_us.store(now);
+    g.has_fusion.store(1);
+    g.last_fusion_us.store(now);
     cJSON_Delete(root);
 }
 
@@ -538,9 +544,10 @@ static void on_trajectory(const Message* msg, void* user_data) {
         g.target_path_x = (double)traj.points[d_idx].x;
         g.target_path_heading = (double)traj.points[d_idx].heading;
         g.target_path_kappa = (double)traj.points[d_idx].kappa;
-        if (g.last_vstate_us == 0 || (clock_now_us() - g.last_vstate_us) > 500000ULL) {
+        const uint64_t last_vstate_us = g.last_vstate_us.load();
+        if (last_vstate_us == 0 || (clock_now_us() - last_vstate_us) > 500000ULL) {
             g.road_grade = (double)traj.points[d_idx].grade;
-            g.last_grade_us = clock_now_us();
+            g.last_grade_us.store(clock_now_us());
         }
     }
     g.target_road_center_y = g.target_path_y - g.lane_d * cos(g.target_path_heading);
@@ -567,9 +574,9 @@ static void on_trajectory(const Message* msg, void* user_data) {
     }
     pthread_mutex_unlock(&g.ref_path_mtx);
 
-    g.last_ref_path_us = clock_now_us();  /* query_ref_at 陈旧检查依赖此时间戳 */
-    g.has_planning = 1;
-    g.last_planning_us = clock_now_us();
+    g.last_ref_path_us.store(clock_now_us());  /* query_ref_at 陈旧检查依赖此时间戳 */
+    g.has_planning.store(1);
+    g.last_planning_us.store(clock_now_us());
 }
 
 /* on_ref_path 已移除：规划层通过 planning/trajectory 下发轨迹，
@@ -591,9 +598,10 @@ static bool query_ref_at(double ego_x, double ego_y,
                          double& out_h, double& out_kappa) {
     if (g.ref_path.empty()) return false;
     uint64_t now_us = clock_now_us();
-    if (g.last_ref_path_us == 0 ||
-        (now_us > g.last_ref_path_us &&
-         now_us - g.last_ref_path_us > 500000ULL)) return false;
+    const uint64_t last_ref_path_us = g.last_ref_path_us.load();
+    if (last_ref_path_us == 0 ||
+        (now_us > last_ref_path_us &&
+         now_us - last_ref_path_us > 500000ULL)) return false;
 
     pthread_mutex_lock(&g.ref_path_mtx);
     if (g.ref_path.empty()) {
@@ -716,29 +724,30 @@ protected:
             g.mv_tracker.setParams(g.mv_params);
             /* Reset stale data flags: if no message received for >1000ms, clear flag */
             uint64_t now_us = clock_now_us();
-            if (g.has_fusion   && now_us - g.last_fusion_us   > 1000000ULL) g.has_fusion   = 0;
+            if (g.has_fusion.load() && now_us - g.last_fusion_us.load() > 1000000ULL) g.has_fusion.store(0);
             /* 字段级新鲜度（⑭ R5）：通道活着 ≠ ego 字段新鲜。位姿/
              * 速度任一字段戳陈旧（速度尖峰持续丢弃、抑制期无真值
              * 续命）即清 has_fusion 走 DATA_TIMEOUT 安全减速，不用
              * 冻结字段继续闭环。可选辅助量陈旧归零（中性值），
              * 不拿旧 grade/yaw_rate 做前馈/阻尼。 */
-            if (g.has_fusion &&
-                !safety_ego_fields_fresh(now_us, g.last_pose_us, g.last_speed_us))
-                g.has_fusion = 0;
-            if (!safety_arrival_is_fresh(now_us, g.last_grade_us,
+            if (g.has_fusion.load() &&
+                !safety_ego_fields_fresh(now_us, g.last_pose_us.load(),
+                                         g.last_speed_us.load()))
+                g.has_fusion.store(0);
+            if (!safety_arrival_is_fresh(now_us, g.last_grade_us.load(),
                                          SAFETY_GRADE_FRESH_US))
                 g.road_grade = 0.0;
-            if (!safety_arrival_is_fresh(now_us, g.last_yaw_rate_us,
+            if (!safety_arrival_is_fresh(now_us, g.last_yaw_rate_us.load(),
                                          SAFETY_YAW_RATE_FRESH_US))
                 g.ego_yaw_rate = 0.0;
-            if (g.has_planning && now_us - g.last_planning_us > 1000000ULL) g.has_planning = 0;
+            if (g.has_planning.load() && now_us - g.last_planning_us.load() > 1000000ULL) g.has_planning.store(0);
 
             /* 数据陈旧时不跳过输出——发布安全减速指令，保持下游流水线畅通 */
-            if (!g.has_fusion || !g.has_planning) {
+            if (!g.has_fusion.load() || !g.has_planning.load()) {
                 /* DATA_TIMEOUT fallback: 用最后缓存的 trajectory 路径点做横向保持。
                  * 控制层不做独立车道判定——committed_lane_side 已移到 planning。 */
                 double fb_road_cx = 0.0, fb_road_c = 0.0, fb_road_heading = 0.0, fb_kappa_unused = 0.0;
-                if (g.has_fusion) {
+                if (g.has_fusion.load()) {
                     if (!query_ref_at(g.ego_x, g.ego_y, fb_road_cx, fb_road_c, fb_road_heading, fb_kappa_unused)) {
                         /* ref_path 不可用 → 保持当前位置，不自推车道参考 */
                         fb_road_cx = g.ego_x;
@@ -750,10 +759,10 @@ protected:
                  * fb_road_c 是道路中心（0），lane_d 是上次轨迹的横向偏移（如 -5.25）。
                  * 旧实现用 fb_road_c 做目标 → 车被拉向道路中心而非当前车道。
                  * 横向误差沿参考线法向投影（N-S/E-W 通用，2026-08 网格地图修复）。 */
-                double fb_target_y = (g.has_fusion && g.ref_path.size() > 0)
+                double fb_target_y = (g.has_fusion.load() && g.ref_path.size() > 0)
                                      ? fb_road_c + g.lane_d
                                      : g.ego_y;
-                if (g.has_fusion && g.ref_path.size() > 0) {
+                if (g.has_fusion.load() && g.ref_path.size() > 0) {
                     g.road_center_y = fb_road_c;
                 }
                 double fb_nx = -sin(fb_road_heading);
@@ -869,7 +878,7 @@ protected:
                 /* ref_path 不可用：回退到轨迹前视点几何，否则 heading/kappa 归零 */
                 ref_road_heading = 0.0;
                 ref_kappa = 0.0;
-                if (g.has_planning) {
+                if (g.has_planning.load()) {
                     road_cx = g.target_road_center_x;
                     road_c = g.target_road_center_y;
                     ref_road_heading = g.target_path_heading;
@@ -900,7 +909,7 @@ protected:
              * 收敛（变道/绕行），又不会在道路连接处混淆 map_ref 段偏移。 */
             double target_px = g.road_center_x + g.lane_d * ref_nx;
             double target_py = g.road_center_y + g.lane_d * ref_ny;
-            double cruise_lane_y = g.has_planning ? target_py : g.ego_y;
+            double cruise_lane_y = g.has_planning.load() ? target_py : g.ego_y;
             /* 出路沿恢复：不管有没有 planning，只要横向偏距 >> 道路范围就强制回车道。
              * 出路沿后 Frenet 仍可能输出轨迹（投影到参考线外推），让 has_planning=1，
              * 旧 recovery 不触发。必须无条件拦截。
@@ -966,7 +975,7 @@ protected:
             }
 
             double acc_target;
-            if (g.has_planning && g.has_target_speed) {
+            if (g.has_planning.load() && g.has_target_speed) {
                 acc_target = g.target_speed;  /* 纯轨迹跟随 */
             } else {
                 acc_target = 0.0;  /* 无轨迹 → 停车 */
@@ -974,7 +983,7 @@ protected:
             /* L3-P1 MRM（safety/mrm_request）：tor_manager 请求最小风险停车 →
              * 纵向目标强制 0，**保留横向跟随**（沿轨迹车道内减速停车）。
              * 与 degrade_ladder 正交（不碰其单调升级/自动清除语义）。 */
-            if (g.mrm_active || g.automation_stop) {
+            if (g.mrm_active.load() || g.automation_stop.load()) {
                 /* MRM / TOR 接管 / MRM 完成 OFF：纵向目标强制 0。
                  * 接管后自动化不再给油，OFF 后不自动起步（safety 出口同口径锁存）。 */
                 acc_target = 0.0;
@@ -1188,7 +1197,7 @@ protected:
              * 机动模式（掉头/倒车）跳过：MPC 线性化假设小转角误差动力学，
              * 满舵弧 + 倒挡在其模型域外，直接走 Stanley + kappa 前馈。 */
             bool mpc_used = false;
-            if (g.use_ltv_mpc && !g.maneuver_mode && g.has_planning && g.ref_path.size() > 1) {
+            if (g.use_ltv_mpc && !g.maneuver_mode && g.has_planning.load() && g.ref_path.size() > 1) {
                 if (!g.ltv_mpc) {
                     g.ltv_mpc = ltv_mpc_create(&g.ltv_mpc_cfg);
                 }
@@ -1411,7 +1420,7 @@ protected:
             /* 全域速度死锁恢复 */
             if (g.speed_zero_timer > SPEED_ZERO_RECOVER_S &&
                 y_from_target <= ROAD_GUARD_THRESHOLD_M &&
-                g.has_planning && g.target_speed > 1.0) {
+                g.has_planning.load() && g.target_speed > 1.0) {
                 throttle = 0.15;
                 brake    = 0.0;
                 mode     = "SPEED_ZERO_RECOVERY";
@@ -1562,7 +1571,7 @@ protected:
                 cJSON_AddBoolToObject(dbg, "mpc_used", mpc_used);
                 cJSON_AddNumberToObject(dbg, "ref_road_heading", ref_road_heading);
                 cJSON_AddNumberToObject(dbg, "y_from_target", y_from_target);
-                cJSON_AddNumberToObject(dbg, "has_planning", g.has_planning ? 1.0 : 0.0);
+                cJSON_AddNumberToObject(dbg, "has_planning", g.has_planning.load() ? 1.0 : 0.0);
                 double lookahead_dist = fmax(5.0, g.current_speed * g.lat_lookahead_gain);
                 cJSON_AddNumberToObject(dbg, "lookahead_dist", lookahead_dist);
                 char* dbg_s = cJSON_PrintUnformatted(dbg);
@@ -1597,8 +1606,10 @@ protected:
 
             if (g.cycle % 20 == 1) {
                 uint64_t _lat_now = clock_now_us();
-                uint64_t _plan_lat = (g.last_planning_us > 0) ? (_lat_now - g.last_planning_us) : 0;
-                uint64_t _fusion_lat = (g.last_fusion_us > 0) ? (_lat_now - g.last_fusion_us) : 0;
+                const uint64_t _last_plan_us = g.last_planning_us.load();
+                const uint64_t _last_fusion_us = g.last_fusion_us.load();
+                uint64_t _plan_lat = (_last_plan_us > 0) ? (_lat_now - _last_plan_us) : 0;
+                uint64_t _fusion_lat = (_last_fusion_us > 0) ? (_lat_now - _last_fusion_us) : 0;
                 LOG_INFO("control", "#%d spd=%.1f→%.1f err=%.1f thr=%.2f brk=%.2f st=%.4f d=%.2f target_y=%.2f %s lat(plan=%lums fusion=%lums)",
                          g.cycle, g.current_speed, g.target_speed,
                          error, throttle, brake, steer, g.lane_d, effective_target_y, mode,
@@ -1640,21 +1651,21 @@ static void on_mrm_request(const Message* msg, void* user_data) {
         cJSON_Delete(root);
         return;
     }
-    if (cJSON_IsBool(a)) g.mrm_active = cJSON_IsTrue(a) ? 1 : 0;
+    if (cJSON_IsBool(a)) g.mrm_active.store(cJSON_IsTrue(a) ? 1 : 0);
     /* 与 safety 同口径锁存转移（纯逻辑单源）：空消息/缺字段不得解除
      * 停驶，解除只认 automation_stop=false + state=ACTIVE。control 只
      * 消费"是否停驶"，但状态机必须与 safety 一致，否则两边分叉。 */
-    g.automation_stop = safety_automation_stop_next(
-        g.automation_stop,
+    g.automation_stop.store(safety_automation_stop_next(
+        g.automation_stop.load(),
         cJSON_IsBool(stop), cJSON_IsBool(stop) && cJSON_IsTrue(stop),
         cJSON_IsBool(tk) && cJSON_IsTrue(tk),
         cJSON_IsString(st) && strcmp(st->valuestring, "OFF") == 0,
         cJSON_IsString(st) && strcmp(st->valuestring, "ACTIVE") == 0,
-        cJSON_IsBool(a), g.mrm_active != 0);
+        cJSON_IsBool(a), g.mrm_active.load() != 0));
     cJSON_Delete(root);
 }
 
-static const char* s_inputs[]  = { TOPIC_FUSION_LOCALIZATION, TOPIC_PLANNING_TRAJECTORY, TOPIC_PLANNING_BEHAVIOR, TOPIC_SAFETY_MRM, nullptr };
+static const char* s_inputs[]  = { TOPIC_FUSION_LOCALIZATION, TOPIC_VEHICLE_STATE, TOPIC_PLANNING_TRAJECTORY, TOPIC_PLANNING_BEHAVIOR, TOPIC_SAFETY_MRM, nullptr };
 static const char* s_outputs[] = { TOPIC_CONTROL_RAW_CMD, nullptr };
 
 extern NodePlugin s_plugin;  /* 前向声明：定义在文件末尾 */
@@ -1688,15 +1699,15 @@ static int control_init(MessageBus* bus, Transport* transport,
     g.road_center_y = 0.0;
     g.driving_mode[0] = '\0';
 
-    g.has_fusion = 0;
-    g.has_planning = 0;
-    g.last_fusion_us = 0;
-    g.last_pose_us = 0;
-    g.last_speed_us = 0;
-    g.last_grade_us = 0;
-    g.last_yaw_rate_us = 0;
-    g.last_vstate_us = 0;
-    g.last_planning_us = 0;
+    g.has_fusion.store(0);
+    g.has_planning.store(0);
+    g.last_fusion_us.store(0);
+    g.last_pose_us.store(0);
+    g.last_speed_us.store(0);
+    g.last_grade_us.store(0);
+    g.last_yaw_rate_us.store(0);
+    g.last_vstate_us.store(0);
+    g.last_planning_us.store(0);
 
     g.stuck_timer = 0.0;
     g.speed_zero_timer = 0.0;
@@ -1841,25 +1852,33 @@ static int control_init(MessageBus* bus, Transport* transport,
     /* 订阅：只订阅 fusion/localization 和 planning/trajectory。
      * road/geometry 和 road/ref_path 不再独立于 planning 订阅。 */
 
-    transport_subscribe(transport, TOPIC_FUSION_LOCALIZATION, on_fusion, nullptr);
-    transport_subscribe(transport, TOPIC_VEHICLE_STATE, on_vehicle_state, nullptr);
-    transport_subscribe(transport, TOPIC_PLANNING_TRAJECTORY, on_trajectory, nullptr);
-    transport_subscribe(transport, TOPIC_PLANNING_BEHAVIOR, on_planning_behavior, nullptr);  /* 转向灯意图 */
-    transport_subscribe(transport, TOPIC_SAFETY_MRM, on_mrm_request, nullptr);  /* L3-P1 MRM 请求 */
-    transport_advertise(transport, TOPIC_CONTROL_RAW_CMD, CONTROLRAW_TYPE_ID);
-    transport_advertise(transport, TOPIC_CONTROL_DEBUG, 0u);  /* JSON text */
-    transport_advertise(transport, TOPIC_CONTROL_CTE, 0u);    /* JSON text */
-    transport_advertise(transport, TOPIC_CONTROL_LDW, 0u);    /* JSON text */
-
-    discovery_advertise(discovery, TOPIC_FUSION_LOCALIZATION, 0xF0ED10C0u,
-                        CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, TOPIC_PLANNING_TRAJECTORY, 0x3A7B1C2Du,
-                        CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, TOPIC_PLANNING_BEHAVIOR, 0u,
-                        CAP_SUBSCRIBER, 0);  /* 转向灯意图 */
-    discovery_advertise(discovery, TOPIC_CONTROL_RAW_CMD, CONTROLRAW_TYPE_ID,
-                        CAP_PUBLISHER, 100.0);
-    discovery_advertise(discovery, TOPIC_CONTROL_DEBUG, 0u, CAP_PUBLISHER, 2.0);
+    /* 订阅/广播 rc 全查（⑭ R6）：任一关键订阅失败 = 输入面残缺，
+     * init 直接失败，不得带病启动后靠 DATA_TIMEOUT 假装在控制。 */
+    if (transport_subscribe(transport, TOPIC_FUSION_LOCALIZATION, on_fusion, nullptr) != 0 ||
+        transport_subscribe(transport, TOPIC_VEHICLE_STATE, on_vehicle_state, nullptr) != 0 ||
+        transport_subscribe(transport, TOPIC_PLANNING_TRAJECTORY, on_trajectory, nullptr) != 0 ||
+        transport_subscribe(transport, TOPIC_PLANNING_BEHAVIOR, on_planning_behavior, nullptr) != 0 ||
+        transport_subscribe(transport, TOPIC_SAFETY_MRM, on_mrm_request, nullptr) != 0 ||
+        transport_advertise(transport, TOPIC_CONTROL_RAW_CMD, CONTROLRAW_TYPE_ID) != 0 ||
+        transport_advertise(transport, TOPIC_CONTROL_DEBUG, 0u) != 0 ||
+        transport_advertise(transport, TOPIC_CONTROL_CTE, 0u) != 0 ||
+        transport_advertise(transport, TOPIC_CONTROL_LDW, 0u) != 0) {
+        LOG_ERROR("control", "subscribe/advertise failed; refusing to start");
+        return -1;
+    }
+    /* discovery 拓扑声明 best-effort（dlopen 单进程共享容量 32，
+     * 后启动节点可能已满）：失败 WARN 显形，不作致命门。 */
+    if (discovery_advertise(discovery, TOPIC_FUSION_LOCALIZATION, 0xF0ED10C0u,
+                            CAP_SUBSCRIBER, 0) != 0 ||
+        discovery_advertise(discovery, TOPIC_PLANNING_TRAJECTORY, 0x3A7B1C2Du,
+                            CAP_SUBSCRIBER, 0) != 0 ||
+        discovery_advertise(discovery, TOPIC_PLANNING_BEHAVIOR, 0u,
+                            CAP_SUBSCRIBER, 0) != 0 ||
+        discovery_advertise(discovery, TOPIC_CONTROL_RAW_CMD, CONTROLRAW_TYPE_ID,
+                            CAP_PUBLISHER, 100.0) != 0 ||
+        discovery_advertise(discovery, TOPIC_CONTROL_DEBUG, 0u,
+                            CAP_PUBLISHER, 2.0) != 0)
+        LOG_WARN("control", "discovery advertise failed (topology declaration only)");
 
     /* 创建 TaskBase 包装器（托管模式） */
     TaskConfig tcfg = {};

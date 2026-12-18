@@ -954,15 +954,51 @@ static void test_safety_r5_vstate_fields_writer(void) {
                                       SAFETY_YAW_RATE_FRESH_US), 0,
               "yaw_rate older than 500ms stale -> zeroed");
 
-    /* 单写者冲突锁存：见 safety 镜像即锁存，单调不回退 */
+    /* 单写者冲突锁存：见 foreign writer 镜像即锁存，单调不回退
+     * （R6 起 foreign = control 的 control/raw_cmd/text） */
     ASSERT_EQ(safety_cmd_writer_conflict_next(0, 0), 0,
               "no foreign writer, manual may publish");
     ASSERT_EQ(safety_cmd_writer_conflict_next(0, 1), 1,
-              "safety cmd/text seen -> conflict latched");
+              "foreign raw_cmd/text seen -> conflict latched");
     ASSERT_EQ(safety_cmd_writer_conflict_next(1, 0), 1,
-              "conflict latch monotonic after safety stops");
+              "conflict latch monotonic after foreign writer stops");
     ASSERT_EQ(safety_cmd_writer_conflict_next(1, 1), 1,
               "conflict stays latched");
+    PASS();
+}
+
+/* ⑭ R6 负例：manual 改发 raw_cmd 经 safety 出口后的下游存活口径。
+ * safety 缺席时 raw 无人消费，manual 不得报健康假装驾驶。 */
+static void test_safety_r6_manual_downstream(void) {
+    TEST("safety R6: manual downstream safety-mirror liveness");
+    const unsigned long long started = 100000000ULL;
+    /* 启动宽限内无镜像：safety 可能晚就绪，暂报健康 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  started + 1000000ULL, started, 0), 1,
+              "within startup grace, no mirror yet is tolerated");
+    /* 宽限后仍无镜像：safety 缺席，不健康 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  started + SAFETY_MANUAL_DOWNSTREAM_GRACE_US + 1ULL,
+                  started, 0), 0,
+              "no safety mirror after grace -> unhealthy");
+    /* 镜像新鲜：健康（哪怕已过宽限） */
+    const unsigned long long now = started + 10000000ULL;
+    ASSERT_EQ(safety_manual_downstream_healthy(now, started, now - 100000ULL),
+              1, "fresh safety mirror -> healthy");
+    /* 镜像陈旧：safety 已死/停发，不健康 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  now, started,
+                  now - SAFETY_MANUAL_DOWNSTREAM_FRESH_US - 1ULL), 0,
+              "stale safety mirror -> unhealthy");
+    /* 未来镜像戳（时钟异常）不算新鲜，宽限也已过 -> 不健康 */
+    ASSERT_EQ(safety_manual_downstream_healthy(now, started, now + 1000000ULL),
+              0, "future mirror stamp is not fresh");
+    /* 未打启动戳不享宽限 */
+    ASSERT_EQ(safety_manual_downstream_healthy(now, 0, 0), 0,
+              "no start stamp -> no grace");
+    /* 时钟回拨不享宽限 */
+    ASSERT_EQ(safety_manual_downstream_healthy(started - 1ULL, started, 0), 0,
+              "clock rollback -> no grace");
     PASS();
 }
 
@@ -3101,6 +3137,7 @@ int main(void) {
     test_safety_r3_tor_shape_grace_conf();
     test_safety_r4_shape_grace_brake_range();
     test_safety_r5_vstate_fields_writer();
+    test_safety_r6_manual_downstream();
     test_pwm_nonfinite_fail_closed();
 
     printf("\n═══ Trajectory Swept Collision Check (W3) ═══\n");

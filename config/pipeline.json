@@ -334,6 +334,7 @@
       "auto_start": true,
       "subscribe": [
         "fusion/localization",
+        "vehicle/state",
         "planning/trajectory",
         "planning/behavior",
         "safety/mrm_request"
@@ -358,9 +359,11 @@
       "auto_start": true,
       "subscribe": [
         "control/raw_cmd",
+        "inference/raw_cmd",
         "fusion/localization",
         "perception/obstacles",
-        "safety/mrm_request"
+        "safety/mrm_request",
+        "planning/trajectory"
       ],
       "publish": [
         {

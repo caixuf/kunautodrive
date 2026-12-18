@@ -638,7 +638,10 @@ static ControlCmd arbitrate_control(const ControlCmd& rule_cmd,
     out.turn_signal = res.turn_signal;
     out.hazard      = res.hazard != 0;
     out.gear        = res.gear;
-    out.mode = intervened ? "ARBITER[OVERRIDE]" : "ARBITER[MODEL]";
+    const char* source = has_fresh_model ? "MODEL"
+        : (rule_cmd.mode.find("MANUAL") != std::string::npos ? "MANUAL" : "RULE");
+    out.mode = intervened ? "ARBITER[OVERRIDE]"
+                          : std::string("ARBITER[") + source + "]";
     if (rule_cmd.mode.find("MANEUVER") != std::string::npos) {
         out.mode += "+MANEUVER";
     }
@@ -1317,9 +1320,9 @@ EXPORT_COROUTINE_TASK(SafetyControlTask, safety_control)
 
 const char* s_inputs[] = {"control/raw_cmd", "inference/raw_cmd", TOPIC_FUSION_LOCALIZATION, TOPIC_PERCEPTION_OBSTACLES, TOPIC_SAFETY_MRM, TOPIC_PLANNING_TRAJECTORY, nullptr};
 /* control/cmd/text 是 safety 独有的文本镜像（⑭ R5 声明入册）：
- * manual_drive 订阅它做 control/cmd 单写者运行时冲突检测——
- * 观测到 safety 在写出口即锁存停发让出。旧实现发了不声明，
- * topic 契约门禁看不见这条实际发布面。 */
+ * manual_drive 订阅它做下游仲裁出口存活证明（R6 manual 改发
+ * raw 经 safety 出口，镜像缺席/陈旧 manual health 失败）。
+ * 旧实现发了不声明，topic 契约门禁看不见这条实际发布面。 */
 const char* s_outputs[] = {"control/cmd", "control/cmd/text", "safety/evidence", nullptr};
 extern NodePlugin s_plugin;
 
@@ -1384,12 +1387,18 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
         }
     }
 
-    transport_subscribe(transport, TOPIC_FUSION_LOCALIZATION, on_fusion, nullptr);
-    transport_subscribe(transport, TOPIC_PERCEPTION_OBSTACLES, on_perception_obstacles, nullptr);
-    transport_subscribe(transport, TOPIC_SAFETY_MRM, on_mrm_request, nullptr);  /* L3-P1 MRM 请求 */
-    transport_subscribe(transport, TOPIC_PLANNING_TRAJECTORY, on_trajectory_evidence, nullptr);
-    transport_advertise(transport, "control/cmd", CONTROL_CMD_TYPE_ID);
-    transport_advertise(transport, "safety/evidence", 0u);
+    /* 订阅/广播 rc 全查（⑭ R6）：状态/障碍/MRM/机动证据任一订阅
+     * 失败 = 安全包络输入残缺，init 直接失败，不得带病启动。 */
+    if (transport_subscribe(transport, TOPIC_FUSION_LOCALIZATION, on_fusion, nullptr) != 0 ||
+        transport_subscribe(transport, TOPIC_PERCEPTION_OBSTACLES, on_perception_obstacles, nullptr) != 0 ||
+        transport_subscribe(transport, TOPIC_SAFETY_MRM, on_mrm_request, nullptr) != 0 ||
+        transport_subscribe(transport, TOPIC_PLANNING_TRAJECTORY, on_trajectory_evidence, nullptr) != 0 ||
+        transport_advertise(transport, "control/cmd", CONTROL_CMD_TYPE_ID) != 0 ||
+        transport_advertise(transport, "control/cmd/text", 0u) != 0 ||
+        transport_advertise(transport, "safety/evidence", 0u) != 0) {
+        LOG_ERROR("safety_control", "subscribe/advertise failed; refusing to start");
+        return -1;
+    }
 
     /* §n: 注册 Req/Reply 服务 — 查询安全状态 */
     message_bus_register_service(bus, "safety/status", [](const Message* req, Message* rep, void*) {
@@ -1405,10 +1414,14 @@ int safety_init(MessageBus* bus, Transport* transport, DiscoveryManager* discove
         }
     }, nullptr);
 
-    discovery_advertise(discovery, "control/raw_cmd", CONTROL_RAW_TYPE_ID, CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, TOPIC_FUSION_LOCALIZATION, 0xF0ED10C0u, CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, TOPIC_PERCEPTION_OBSTACLES, OBSTACLELIST_TYPE_ID, CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, "control/cmd", CONTROL_CMD_TYPE_ID, CAP_PUBLISHER, 100.0);
+    /* discovery 拓扑声明 best-effort（dlopen 单进程共享容量 32，
+     * safety 靠后启动常已满）：失败 WARN 显形，不作致命门——
+     * 曾误作致命门把 safety 整个杀掉，smoke 实测抓到。 */
+    if (discovery_advertise(discovery, "control/raw_cmd", CONTROL_RAW_TYPE_ID, CAP_SUBSCRIBER, 0) != 0 ||
+        discovery_advertise(discovery, TOPIC_FUSION_LOCALIZATION, 0xF0ED10C0u, CAP_SUBSCRIBER, 0) != 0 ||
+        discovery_advertise(discovery, TOPIC_PERCEPTION_OBSTACLES, OBSTACLELIST_TYPE_ID, CAP_SUBSCRIBER, 0) != 0 ||
+        discovery_advertise(discovery, "control/cmd", CONTROL_CMD_TYPE_ID, CAP_PUBLISHER, 100.0) != 0)
+        LOG_WARN("safety_control", "discovery advertise failed (topology declaration only)");
 
     /* 创建 TaskBase 包装器（托管模式） */
     TaskConfig tcfg = {};
@@ -1432,7 +1445,8 @@ int safety_start() {
     /* 托管模式：注册到调度器 + 派生工作线程 + 设置 choreo trigger */
     int rc = node_start_managed(&s_plugin, g.scheduler);
     if (rc != 0) {
-        LOG_WARN("safety_control", "node_start_managed failed: %d", rc);
+        LOG_ERROR("safety_control", "node_start_managed failed: %d", rc);
+        return rc;
     }
     node_announce_self(g.transport, &s_plugin);
     LOG_INFO("safety_control", "started (managed mode)");

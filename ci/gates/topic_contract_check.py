@@ -115,6 +115,49 @@ NAME_TO_SRC = {
     "bev_detection": "modules/adas_nodes/bev_detection_node.cpp",
 }
 
+# 进程身份以 library_path 为准，不以实例 name 为准（⑭ R6）：实例名
+# 可任意改（name=my_manual + library=manual_drive_node.so），若按 name
+# 查源码，改名即可让 gate 看不见代码实发的单写者 topic，单写者门
+# 形同虚设。library 文件名归一化：去目录/扩展名/lib 前缀，再按
+# NAME_TO_SRC 精确匹配或去 _node 后缀匹配（manual_drive_node.so →
+# manual_drive，libsafety_control_node.so / safety_control_node.dll →
+# safety_control，libsensor_model.so → sensor_model）。
+# library_path 在场但归一化后不认识 → 身份未知（None），不回退到
+# name 猜测（name 正是可伪造的那一面）；无 library_path 的旧配置
+# 才回退 name。未知身份在 check_config 里显式报错，不静默跳过。
+def library_identity(proc: dict) -> str | None:
+    lib = str(proc.get("library_path") or "")
+    if not lib:
+        return None
+    stem = Path(lib.replace("\\", "/")).name
+    for suffix in (".so", ".dll", ".dylib"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    if stem.startswith("lib"):
+        stem = stem[3:]
+    if stem in NAME_TO_SRC:
+        return stem
+    if stem.endswith("_node") and stem[: -len("_node")] in NAME_TO_SRC:
+        return stem[: -len("_node")]
+    return None
+
+
+def process_identity(proc: dict) -> str | None:
+    if proc.get("library_path"):
+        return library_identity(proc)
+    name = proc.get("name")
+    return name if name in NAME_TO_SRC else None
+
+
+def process_label(proc: dict) -> str:
+    name = str(proc.get("name") or "<unnamed>")
+    ident = process_identity(proc)
+    if ident is None:
+        return f"{name}[unknown-library]"
+    return name if ident == name else f"{name}[{ident}]"
+
+
 ARR_RE = re.compile(
     r"(?:static\s+)?(?:const\s+)?char\s*\*\s*s_(inputs|outputs)\[\]\s*=\s*\{([^;]*?)\};",
     re.S,
@@ -179,12 +222,16 @@ def check_config(path: Path, macros: dict[str, str],
     profile = infer_profile(path, cfg)
     errors: list[str] = []
     for proc in cfg.get("processes") or []:
-        name = proc.get("name")
-        if not name:
+        name = process_label(proc)
+        ident = process_identity(proc)
+        if ident is None:
+            errors.append(
+                f"{path.name}:{name}: cannot resolve node identity from "
+                f"library_path {proc.get('library_path')!r} — gate refuses "
+                f"to guess from instance name"
+            )
             continue
-        rel = NAME_TO_SRC.get(name)
-        if not rel:
-            continue
+        rel = NAME_TO_SRC[ident]
         src = ROOT / rel
         if not src.exists():
             errors.append(f"{path.name}: node '{name}' source missing: {rel}")
@@ -237,39 +284,47 @@ def check_config(path: Path, macros: dict[str, str],
     return errors
 
 
-# 单写者 topic（⑭ R5）：control/cmd 是执行器出口，同一 pipeline 内
-# 两个进程发布 = 两路指令交替覆盖、safety 出口仲裁形同虚设
-# （manual_drive 第二写者与 safety_control 共存形态）。发布面按
-# JSON publish ∪ 代码 s_outputs 并集计（JSON 漏写不掩盖代码实发），
-# 同一进程重复声明不算两个写者。运行层 manual 另有
-# control/cmd/text 观测锁存停发，覆盖绕过配置门的动态共存。
-EXCLUSIVE_WRITER_TOPICS = {"control/cmd"}
+# 单写者 topic（⑭ R5/R6）：control/cmd 是执行器出口，control/raw_cmd
+# 是 safety 的规则输入——同一 pipeline 内两个进程发布任一者，都是两路
+# 指令交替覆盖（manual 直发 cmd 与 safety 共存、manual 与 control 同抢
+# raw_cmd 两种形态）。发布面按 JSON publish ∪ 代码 s_outputs 并集计
+# （JSON 漏写不掩盖代码实发），身份按 library_path 解析（改实例名
+# 绕不过），且按进程条目计数：两个同名/同库进程条目就是两个写者，
+# 不因名字相同合并成一个。运行层 manual 另订阅 control/raw_cmd/text
+# 观测 control 在写 raw 时锁存停发，覆盖绕过配置门的动态共存。
+EXCLUSIVE_WRITER_TOPICS = {"control/cmd", "control/raw_cmd"}
 
 
 def check_exclusive_writers(path: Path, macros: dict[str, str]) -> list[str]:
     cfg = json.loads(path.read_text())
-    writers: dict[str, set[str]] = {}
-    for proc in cfg.get("processes") or []:
-        name = proc.get("name")
-        if not name:
-            continue
+    writers: dict[str, list[str]] = {}
+    errors: list[str] = []
+    for idx, proc in enumerate(cfg.get("processes") or []):
+        label = f"{process_label(proc)}#{idx}"
         code_out: set[str] = set()
-        rel = NAME_TO_SRC.get(name)
-        if rel:
-            src = ROOT / rel
-            if src.exists():
+        ident = process_identity(proc)
+        if ident is not None:
+            src = ROOT / NAME_TO_SRC[ident]
+            if not src.exists():
+                errors.append(
+                    f"{path.name}:{label}: source missing: {NAME_TO_SRC[ident]}"
+                )
+            else:
                 try:
                     code_out = set(parse_code_topics(src, macros)["outputs"])
-                except ValueError:
-                    code_out = set()
+                except ValueError as exc:
+                    # 解析失败不得当作"不发布"放行（fail-open 绕过单写者门）
+                    errors.append(f"{path.name}:{label}: {exc}")
         _, json_out = json_topics(proc)
         for t in (json_out | code_out) & EXCLUSIVE_WRITER_TOPICS:
-            writers.setdefault(t, set()).add(name)
-    return [
+            writers.setdefault(t, []).append(label)
+    errors.extend(
         f"{path.name}: topic '{t}' has multiple writers {sorted(ws)} "
-        f"— control/cmd 出口必须单写者（safety 仲裁或 manual 二选一）"
+        f"— 出口/规则输入必须单写者（safety 仲裁出口、control/manual "
+        f"raw 输入二选一）"
         for t, ws in sorted(writers.items()) if len(ws) > 1
-    ]
+    )
+    return errors
 
 
 def check_publisher_existence(path: Path, macros: dict[str, str]) -> list[str]:
@@ -296,18 +351,17 @@ def check_publisher_existence(path: Path, macros: dict[str, str]) -> list[str]:
     subs: list[tuple[str, str]] = []
 
     for proc in cfg.get("processes") or []:
-        name = proc.get("name")
-        if not name:
-            continue
-        rel = NAME_TO_SRC.get(name)
+        name = process_label(proc)
+        ident = process_identity(proc)
         code_in: set[str] = set()
         code_out: set[str] = set()
-        if rel:
-            src = ROOT / rel
+        if ident is not None:
+            src = ROOT / NAME_TO_SRC[ident]
             if src.exists():
                 try:
                     code = parse_code_topics(src, macros)
-                except ValueError:
+                except ValueError as exc:
+                    errors.append(f"{path.name}:{name}: {exc}")
                     code = None
                 if code:
                     code_in = set(code["inputs"])

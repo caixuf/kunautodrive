@@ -288,6 +288,7 @@
       "auto_start": true,
       "subscribe": [
         "fusion/localization",
+        "vehicle/state",
         "planning/trajectory",
         "planning/behavior",
         "safety/mrm_request"
