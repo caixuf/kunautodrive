@@ -29,23 +29,50 @@ export var STAGES = [
  * 抢走（同层无妨）、bev_detection 被 detection 类误判等。
  * 返回 STAGES 的 key；未知节点进 'unknown'（未分组列仅在有未知时出现）。 */
 export function stageOf(name) {
-  var n = String(name == null ? '' : name).toLowerCase();
+  // 驼峰先拆词（laneDetection -> lane_detection），再按 _/- 等分隔符切 token。
+  // 短 token（sim/bev/lane/route/tor/odd/ota）只认整词：router 不进决策、
+  // quota/total 不进平台（ota 子串）、planet 不进感知（lane 子串）、
+  // modder 不进平台（odd 子串）。长词干（≥5）允许 token 前缀，
+  // 覆盖 controller/monitoring/planning 类派生名。
+  var n = String(name == null ? '' : name)
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
   if (!n) return 'unknown';
+  var tokens = n.split(/[^a-z0-9]+/).filter(Boolean);
+  function hasExact() {
+    for (var i = 0; i < arguments.length; i++)
+      if (tokens.indexOf(arguments[i]) >= 0) return true;
+    return false;
+  }
+  function hasStem() {
+    for (var i = 0; i < arguments.length; i++) {
+      var stem = arguments[i];
+      for (var j = 0; j < tokens.length; j++)
+        if (tokens[j] === stem || tokens[j].indexOf(stem) === 0) return true;
+    }
+    return false;
+  }
   // 仿真·传感
-  if (/(^|_)(flowsim|simulator|sim)(_|$)/.test(n) || n.indexOf('sensor') === 0 ||
-      n.indexOf('_sensor') >= 0 || n === 'flowsim') return 'sim';
-  // 感知：bev / lane / traversability / inference / detection 类
-  if (/perception|bev|lane|traversab|inference|detection|detect|vision|lidar|camera|radar|segmentation/.test(n)) return 'perception';
+  if (hasExact('sim') || hasStem('flowsim', 'simulator', 'sensor')) return 'sim';
+  // 感知
+  if (hasExact('bev', 'lane') ||
+      hasStem('perception', 'traversab', 'inference', 'detection', 'detect',
+              'vision', 'lidar', 'camera', 'radar', 'segmentation')) return 'perception';
   // 融合·定位
-  if (/fusion|object_tracker|tracker|localization|localisation|slam|gnss|odometry/.test(n)) return 'fusion';
+  if (hasExact('slam', 'gnss') ||
+      hasStem('fusion', 'tracker', 'localization', 'localisation', 'odometry')) return 'fusion';
   // 预测·导航
-  if (/prediction|predict|navigation|navigator|situation|forecast/.test(n)) return 'prediction';
-  // 决策·规划（behavior / behaviour / planning / planner）
-  if (/behavior|behaviour|planning|planner|decision|route/.test(n)) return 'decision';
-  // 控制·安全（control / safety / tor / guard）
-  if (/control|safety|guard|(^|_)tor(_|$)|actuat|steering|brake/.test(n)) return 'control';
-  // 平台·监控（monitor / odd / recorder / learner / ota 等已知平台类）
-  if (/monitor|odd|recorder|record|learner|learning|ota|logger|logging|diagnostic|health|watchdog|bridge|gateway|manager|platform|sysmon|telemetry/.test(n)) return 'platform';
+  if (hasStem('prediction', 'predict', 'navigation', 'navigator', 'situation', 'forecast')) return 'prediction';
+  // 决策·规划（route 只认整词，router/routing 不算）
+  if (hasExact('route') ||
+      hasStem('behavior', 'behaviour', 'planning', 'planner', 'decision')) return 'decision';
+  // 控制·安全（tor 只认整词）
+  if (hasExact('tor') ||
+      hasStem('control', 'safety', 'guard', 'actuat', 'steering', 'brake')) return 'control';
+  // 平台·监控（odd/ota 只认整词）
+  if (hasExact('odd', 'ota') ||
+      hasStem('monitor', 'recorder', 'record', 'learner', 'learning', 'logger',
+              'logging', 'diagnostic', 'health', 'watchdog', 'bridge', 'gateway',
+              'manager', 'platform', 'sysmon', 'telemetry')) return 'platform';
   return 'unknown';
 }
 
@@ -54,12 +81,12 @@ export function stageMeta(key) {
   return STAGES[STAGES.length - 1];
 }
 
-/* 话题端点角色：与 app.js endpointRoleFromCaps 同口径的纯函数版。
+/* 话题端点角色（唯一实现，app.js 以 endpointRoleFromCaps 别名 import）：
  * role 字段优先；否则 caps 位（1=pub, 2=sub）；再否则 freq>0 视为 pub。 */
 export function endpointRole(t) {
-  if (!t) return 'unknown';
-  if (t.role) return t.role;
-  var c = Number(t.caps != null ? t.caps : (t.capabilities || 0));
+  if (!t || typeof t !== 'object') return 'unknown';
+  if (t.role === 'pub' || t.role === 'sub' || t.role === 'pubsub') return t.role;
+  var c = Number(t.caps || t.capabilities || 0);
   if ((c & 1) && (c & 2)) return 'pubsub';
   if (c & 1) return 'pub';
   if (c & 2) return 'sub';
@@ -75,32 +102,41 @@ export function endpointRole(t) {
  */
 export function aggregateLinks(nodes) {
   var list = Array.isArray(nodes) ? nodes : [];
-  var pubs = {}, subs = {};
+  // Map 而非 {}：话题名/节点名叫 __proto__/constructor 时不崩、不污染原型
+  var pubs = new Map(), subs = new Map();
   list.forEach(function (node) {
     var name = node && node.name;
     if (!name) return;
-    (node.topics || []).forEach(function (t) {
+    var topics = Array.isArray(node.topics) ? node.topics : [];
+    topics.forEach(function (t) {
       var topic = t && (t.topic || t.name);
       if (!topic) return;
       var role = endpointRole(t);
-      if (role === 'pub' || role === 'pubsub') (pubs[topic] || (pubs[topic] = [])).push(name);
-      if (role === 'sub' || role === 'pubsub') (subs[topic] || (subs[topic] = [])).push(name);
+      if (role === 'pub' || role === 'pubsub') {
+        if (!pubs.has(topic)) pubs.set(topic, []);
+        if (pubs.get(topic).indexOf(name) < 0) pubs.get(topic).push(name);
+      }
+      if (role === 'sub' || role === 'pubsub') {
+        if (!subs.has(topic)) subs.set(topic, []);
+        if (subs.get(topic).indexOf(name) < 0) subs.get(topic).push(name);
+      }
     });
   });
-  var byPair = {};
-  Object.keys(pubs).sort().forEach(function (topic) {
-    var ps = pubs[topic], ss = subs[topic] || [];
+  var byPair = new Map();
+  Array.from(pubs.keys()).sort().forEach(function (topic) {
+    var ps = pubs.get(topic), ss = subs.get(topic) || [];
     ps.forEach(function (p) {
       ss.forEach(function (s) {
         if (p === s) return; // 自环排除
-        var k = p + '' + s;
-        var e = byPair[k] || (byPair[k] = { source: p, target: s, topics: [], count: 0 });
+        var k = JSON.stringify([p, s]);
+        if (!byPair.has(k)) byPair.set(k, { source: p, target: s, topics: [], count: 0 });
+        var e = byPair.get(k);
         if (e.topics.indexOf(topic) < 0) e.topics.push(topic);
       });
     });
   });
-  var out = Object.keys(byPair).sort().map(function (k) {
-    var e = byPair[k];
+  var out = Array.from(byPair.keys()).sort().map(function (k) {
+    var e = byPair.get(k);
     e.topics.sort();
     e.count = e.topics.length;
     return e;
@@ -110,9 +146,10 @@ export function aggregateLinks(nodes) {
 
 /* 节点度（聚合边入+出），布局排序与 chip 右侧小字共用。 */
 export function nodeDegrees(nodes, links) {
-  var deg = {};
-  (nodes || []).forEach(function (n) { if (n && n.name) deg[n.name] = 0; });
-  (links || []).forEach(function (l) {
+  var deg = Object.create(null);
+  (Array.isArray(nodes) ? nodes : []).forEach(function (n) { if (n && n.name) deg[n.name] = 0; });
+  (Array.isArray(links) ? links : []).forEach(function (l) {
+    if (!l) return;
     if (deg[l.source] != null) deg[l.source]++;
     if (deg[l.target] != null) deg[l.target]++;
   });
@@ -135,49 +172,70 @@ export function statusColor(alive, freshnessState) {
   }
 }
 
-/* chip 标签截断：标签 11.5px、x=22 起（边条+状态点之后），右侧话题数
- * 10px mono 右对齐于 w-8（约 6.2px/位）。可用宽 = chipW - 标签起点 22
- * - 右内边距 8 - 标签与计数间隙 8（目标 ≥6，多预留 2px 字体余量）
- * - 计数宽度（按位数，两位数多预留一位），保证标签与计数不贴死。字宽按 11.5px 保守估算
- * （DejaVu 实测上界：m/w 宽字单独计，i/l/j 窄字，余 6.9px），逐字累加
- * 而非按字符数——sensor_model 这类 m 多的名字按字符数会贴死计数。
- * 超长截断加 …，fullName 保留。窄 chip（<96）计数隐藏（渲染层 showCount
- * 同口径），只预留边条+状态点+内边距。 */
+/* chip 标签几何（渲染层与截断共用一处口径）：
+ * 左条 3px + 状态点 cx=10 r=3.5，标签 x=17 起；计数 10px mono
+ * 右对齐于 w-5（约 6.0px/位）；标签与计数间隙预留 5px。
+ * 窄 chip（<84）计数隐藏（渲染层 showCount 同口径），只预留标签起点
+ * + 右内边距。字宽按 11.5px 基准保守估算后按实际 fontSize 缩放：
+ * W/M 宽字、m/w 次宽、i/l/j 窄字、CJK 全宽（≈字号）、其余非 ASCII
+ * 按 0.85 字号——中文名/WWWWWW 不许压计数。 */
+export var TOPO_LABEL_X = 17;
+export var TOPO_COUNT_RIGHT = 5;
 function estCharWidth(ch) {
+  if (ch === 'W' || ch === 'M') return 11.4;
   if (ch === 'm' || ch === 'w') return 10.4;
   if (ch === 'i' || ch === 'l' || ch === 'j' || ch === 'I') return 3.2;
   if (ch === 'f' || ch === 't' || ch === 'r') return 4.4;
-  if (ch >= 'A' && ch <= 'Z') return 8.0;
+  if (ch === '.' || ch === ',' || ch === ':') return 3.6;
+  if (ch === '-') return 4.6;
+  if (ch >= 'A' && ch <= 'Z') return 8.2;
+  var cp = ch.codePointAt(0) || 0;
+  if (cp > 127) {
+    // CJK / 全角：约一个字号宽；其余非 ASCII（西里尔/带音标等）约 0.85 字号
+    var wide = (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf) ||
+               (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+               (cp >= 0xfe30 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60);
+    return wide ? 11.5 : 9.8;
+  }
   return 6.9; // 其余小写 / 下划线 / 数字 / …
 }
-export function truncateLabel(name, chipWidth, topicCount) {
+export function truncateLabel(name, chipWidth, topicCount, fontSize) {
   var full = String(name == null ? '' : name);
-  var digits = chipWidth >= 96 ? String(Math.max(0, topicCount | 0)).length : 0;
-  var reserve = chipWidth < 96 ? 26 : 22 + 8 + 8 + digits * 6.2;
+  var scale = (Number(fontSize) > 0 ? Number(fontSize) : 11.5) / 11.5;
+  var showCount = chipWidth >= 84;
+  var digits = showCount ? String(Math.max(0, topicCount | 0)).length : 0;
+  var reserve = showCount
+    ? TOPO_LABEL_X + TOPO_COUNT_RIGHT + 5 + digits * 6.0
+    : TOPO_LABEL_X + TOPO_COUNT_RIGHT;
   var avail = Math.max(0, chipWidth - reserve);
+  var chars = Array.from(full);
   var w = 0, i;
-  for (i = 0; i < full.length; i++) w += estCharWidth(full[i]);
+  for (i = 0; i < chars.length; i++) w += estCharWidth(chars[i]) * scale;
   if (w <= avail) return full;
-  var budget = avail - estCharWidth('…');
+  // 最小保留服从 budget：窄 chip 下不许为了保 2 字探出 chip 压计数
+  var budget = avail - estCharWidth('…') * scale;
   w = 0;
-  for (i = 0; i < full.length; i++) {
-    var cw = estCharWidth(full[i]);
-    if (w + cw > budget && i >= 2) break;
+  for (i = 0; i < chars.length; i++) {
+    var cw = estCharWidth(chars[i]) * scale;
+    if (w + cw > budget) break;
     w += cw;
   }
-  return full.slice(0, Math.max(2, i)) + '…';
+  return chars.slice(0, i).join('') + '…';
 }
 
 /**
  * layoutTopology(nodes, links, width, height)
  * 确定性分层布局：列 = 阶段（仅出现有节点的列，未分组列仅有未知时出现），
  * 列内按度降序 + 名字序。返回 {
- *   columns: [{key,label,color,x,w,count}],
- *   items: [{name, fullName, label, stage, x,y,w,h,cx,cy, degree, topicCount}],
- *   headerH, chipH, fontSize
+ *   columns: [{key,label,color,x,w,count,visibleCount,hiddenCount}],
+ *   items: [{name, fullName, label, stage, x,y,w,h,cx,cy, degree,
+ *            topicCount, showCount, isOverflow?, hiddenCount?, hiddenNames?}],
+ *   headerH, chipH, fontSize, hiddenCount
  * }
- * 全部 chip 落在 [pad, width-pad] × [headerH, height-pad] 内：
- * 空 / 单节点 / 21 节点 / 窄容器（480px）/ 极扁高度都不溢出。
+ * 不溢出保证：chipW 服从列宽（无 44px 下限顶破列宽）；行数超过
+ * 可读行数上限（chipH≥18，极扁容器≥14）时，列尾显式放 +N 溢出
+ * chip（hiddenNames 带全名），不静默裁切、不把 chip 压成不可读薄片。
+ * 全部 chip 落在 [pad, width-pad] × [headerH, height-pad] 内。
  */
 export function layoutTopology(nodes, links, width, height) {
   var list = (Array.isArray(nodes) ? nodes : []).filter(function (n) { return n && n.name; });
@@ -188,37 +246,37 @@ export function layoutTopology(nodes, links, width, height) {
   var deg = nodeDegrees(list, links || []);
 
   // 分组（保持 STAGES 顺序，未分组在最后且仅有未知时出现）
-  var groups = {};
+  var groups = Object.create(null);
   list.forEach(function (n) {
     var s = stageOf(n.name);
     (groups[s] || (groups[s] = [])).push(n);
   });
   var keys = STAGES.map(function (s) { return s.key; }).filter(function (k) { return groups[k] && groups[k].length; });
-  if (!keys.length) return { columns: [], items: [], headerH: headerH, chipH: 0, fontSize: 11.5 };
-
-  var maxRows = 1;
-  keys.forEach(function (k) { maxRows = Math.max(maxRows, groups[k].length); });
+  if (!keys.length) return { columns: [], items: [], headerH: headerH, chipH: 0, fontSize: 11.5, hiddenCount: 0 };
 
   var colGap = W < 1100 ? 6 : 10;
   var innerW = W - pad * 2;
   var colW = (innerW - colGap * (keys.length - 1)) / keys.length;
-  // chip 宽不超过列宽；宽容器下封顶，避免 chip 拉得过长
-  var chipW = Math.max(44, Math.min(colW, 180));
+  // chip 宽服从列宽（窄容器 8 列时列宽可 <44，下限不许顶破重叠）；
+  // 宽容器封顶 168 减空药丸感。
+  var chipW = Math.min(colW, 168);
 
   var availH = H - headerH - pad;
-  var rowGap = 5;
-  var chipH = Math.floor((availH - rowGap * (maxRows - 1)) / maxRows);
-  chipH = Math.max(14, Math.min(30, chipH));
-  // 极扁容器：chipH 已压到下限仍放不下时缩小行距，保证不溢出
-  if (headerH + chipH * maxRows + rowGap * (maxRows - 1) + pad > H) {
-    rowGap = Math.max(1, Math.floor((availH - chipH * maxRows) / Math.max(1, maxRows - 1)));
-    if (headerH + chipH * maxRows + rowGap * (maxRows - 1) + pad > H) {
-      chipH = Math.max(8, Math.floor((availH - rowGap * (maxRows - 1)) / maxRows));
-    }
-  }
-  var fontSize = chipH >= 24 ? 11.5 : (chipH >= 18 ? 11 : 10);
+  var rowGap = H < 100 ? 2 : 4;
+  var minChipH = H < 100 ? 14 : 18;
+  var fitRows = Math.max(1, Math.floor((availH + rowGap) / (minChipH + rowGap)));
+  // 每列可见行数：超限时最后一行让给 +N 溢出 chip
+  var maxVisibleRows = 1;
+  keys.forEach(function (k) {
+    maxVisibleRows = Math.max(maxVisibleRows, Math.min(groups[k].length, fitRows));
+  });
+  var chipH = Math.floor((availH - rowGap * (maxVisibleRows - 1)) / maxVisibleRows);
+  chipH = Math.max(minChipH, Math.min(30, chipH));
+  // 字号随 chip 宽降档：小窗（chip≈117）10.5px 保全名可辨识
+  var fontSize = chipW < 70 ? 9.5 : chipW < 100 ? 10 : chipW < 140 ? 10.5
+    : (chipH >= 24 ? 11.5 : 11);
 
-  var columns = [], items = [];
+  var columns = [], items = [], totalHidden = 0;
   keys.forEach(function (key, ci) {
     var meta = stageMeta(key);
     var colX = pad + ci * (colW + colGap);
@@ -227,27 +285,48 @@ export function layoutTopology(nodes, links, width, height) {
       if (dd) return dd;
       return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
     });
-    columns.push({ key: key, label: meta.label, color: meta.color, x: colX, w: colW, count: sorted.length });
-    // 列内垂直居中（行数少的列不贴顶，视觉重心对齐）
-    var blockH = chipH * sorted.length + rowGap * (sorted.length - 1);
+    var overflow = sorted.length > fitRows;
+    var visible = overflow ? sorted.slice(0, Math.max(0, fitRows - 1)) : sorted;
+    var hidden = overflow ? sorted.slice(visible.length) : [];
+    totalHidden += hidden.length;
+    columns.push({ key: key, label: meta.label, color: meta.color, x: colX, w: colW,
+                   count: sorted.length, visibleCount: visible.length,
+                   hiddenCount: hidden.length });
+    var rowCount = visible.length + (overflow ? 1 : 0);
+    var blockH = chipH * rowCount + rowGap * (rowCount - 1);
     var startY = headerH + Math.max(0, (availH - blockH) / 2);
-    sorted.forEach(function (n, ri) {
+    visible.forEach(function (n, ri) {
       var x = colX + (colW - chipW) / 2;
       var y = startY + ri * (chipH + rowGap);
-      var topicCount = (n.topics || []).length;
+      var topicCount = Array.isArray(n.topics) ? n.topics.length : 0;
       items.push({
         name: n.name, fullName: n.name,
-        label: truncateLabel(n.name, chipW, topicCount),
+        label: truncateLabel(n.name, chipW, topicCount, fontSize),
         stage: key, color: meta.color,
         x: x, y: y, w: chipW, h: chipH,
         cx: x + chipW / 2, cy: y + chipH / 2,
         degree: deg[n.name] || 0,
         topicCount: topicCount,
-        showCount: chipW >= 96,
+        showCount: chipW >= 84,
       });
     });
+    if (overflow) {
+      var ox = colX + (colW - chipW) / 2;
+      var oy = startY + visible.length * (chipH + rowGap);
+      items.push({
+        name: null, fullName: '+' + hidden.length + ' 个节点未显示',
+        label: truncateLabel('+' + hidden.length + ' 更多', chipW, 0, fontSize),
+        stage: key, color: meta.color,
+        x: ox, y: oy, w: chipW, h: chipH,
+        cx: ox + chipW / 2, cy: oy + chipH / 2,
+        degree: 0, topicCount: 0, showCount: false,
+        isOverflow: true, hiddenCount: hidden.length,
+        hiddenNames: hidden.map(function (n) { return n.name; }),
+      });
+    }
   });
-  return { columns: columns, items: items, headerH: headerH, chipH: chipH, fontSize: fontSize };
+  return { columns: columns, items: items, headerH: headerH, chipH: chipH,
+           fontSize: fontSize, hiddenCount: totalHidden };
 }
 
 /**
@@ -297,7 +376,9 @@ function r2(v) { return Math.round(v * 100) / 100; }
  * 全图重建，alive / 话题角色变化能刷新。确定性排序。 */
 export function topoSignature(nodes) {
   return (Array.isArray(nodes) ? nodes : []).map(function (n) {
-    var topics = (n.topics || []).map(function (t) {
+    if (!n || typeof n !== 'object') return '';
+    var topics = (Array.isArray(n.topics) ? n.topics : []).map(function (t) {
+      if (!t || typeof t !== 'object') return ':unknown';
       return (t.topic || t.name || '') + ':' + endpointRole(t);
     }).sort().join(';');
     return (n.name || '') + '|' + (n.alive === false ? '0' : '1') + '|' + topics;

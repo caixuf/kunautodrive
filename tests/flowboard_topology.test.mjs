@@ -16,7 +16,7 @@
 
 import {
   STAGES, stageOf, aggregateLinks, layoutTopology, truncateLabel,
-  statusColor, edgePath, topoSignature,
+  statusColor, edgePath, topoSignature, endpointRole,
 } from '../tools/flowboard/js/topology.js';
 import { ok, eq, done } from './test-utils.mjs';
 
@@ -46,6 +46,16 @@ Object.keys(DEMO).forEach(function (n) {
   eq('demo 节点归层 ' + n, stageOf(n), DEMO[n]);
 });
 eq('未知节点进未分组', stageOf('foobar_xyz'), 'unknown');
+// 短 token 词边界（G7）：子串误判名不进层，真实名不回归（上表 21+demo 已断言）
+eq('router 不进决策（route 子串）', stageOf('router'), 'unknown');
+eq('quota_service 不进平台（ota 子串）', stageOf('quota_service'), 'unknown');
+eq('total_station 不进平台（ota 子串）', stageOf('total_station'), 'unknown');
+eq('planet 不进感知（lane 子串）', stageOf('planet'), 'unknown');
+eq('modder 不进平台（odd 子串）', stageOf('modder'), 'unknown');
+eq('route_planner 进决策（route 整词）', stageOf('route_planner'), 'decision');
+eq('ota_manager 进平台（ota 整词）', stageOf('ota_manager'), 'platform');
+eq('bev_fusion 进感知（bev 整词）', stageOf('bev_fusion'), 'perception');
+eq('laneDetection 驼峰拆词进感知', stageOf('laneDetection'), 'perception');
 eq('空名进未分组', stageOf(''), 'unknown');
 eq('null 进未分组', stageOf(null), 'unknown');
 eq('阶段共 8 列（含未分组）', STAGES.length, 8);
@@ -125,9 +135,9 @@ var narrowItem = narrow.items.filter(function (i) { return i.name === 'behavior_
 eq('窄容器 fullName 保留', narrowItem.fullName, 'behavior_planner');
 ok('窄容器 label 已截断', narrowItem.label.endsWith('…'));
 // 小窗（900×700，拓扑容器约 874 宽）两位数话题数：标签与计数不贴死。
-// 几何模型（字宽取 11.5px 实测上界，略高于实现估算）：标签 x=22 起，
-// m/w 10.6、i/l/j 3.4、f/t/r 4.6、余 7.0px；计数 10px mono ≤6.2px/位
-// 右对齐 w-8。标签与计数间隙须 ≥6px（真机 DOM 实测另行验收）。
+// 几何模型（E3 收紧后）：标签 x=17 起、字号 10.5px（字宽取 11.5px
+// 实测上界 ×10.5/11.5 缩放，略高于实现估算）；计数 10px mono
+// ≤6.0px/位右对齐 w-5。标签与计数间隙须 ≥4px（真机 DOM 实测另行验收）。
 var smallNodes = realNames.map(function (n) {
   return { name: n, alive: true,
            topics: Array.from({ length: n === 'behavior_planner' ? 10 : 3 },
@@ -137,21 +147,29 @@ var small = layoutTopology(smallNodes, [], 874, 196);
 var bp = small.items.filter(function (i) { return i.name === 'behavior_planner'; })[0];
 eq('小窗 behavior_planner 显示计数', bp.showCount, true);
 eq('小窗 behavior_planner 计数两位数', bp.topicCount, 10);
-function labelWidthUpper(label) {
-  return label.split('').reduce(function (acc, ch) {
-    if (ch === 'm' || ch === 'w') return acc + 10.6;
-    if (ch === 'i' || ch === 'l' || ch === 'j') return acc + 3.4;
-    if (ch === 'f' || ch === 't' || ch === 'r') return acc + 4.6;
-    return acc + 7.0;
+function labelWidthUpper(label, fontSize) {
+  var scale = (fontSize || 11.5) / 11.5;
+  return Array.from(label).reduce(function (acc, ch) {
+    if (ch === 'W' || ch === 'M') return acc + 11.6 * scale;
+    if (ch === 'm' || ch === 'w') return acc + 10.6 * scale;
+    if (ch === 'i' || ch === 'l' || ch === 'j') return acc + 3.4 * scale;
+    if (ch === 'f' || ch === 't' || ch === 'r') return acc + 4.6 * scale;
+    if (ch.codePointAt(0) > 127) return acc + 11.5 * scale;
+    return acc + 7.0 * scale;
   }, 0);
 }
-var bpGap = (bp.w - 8 - 2 * 6.2) - (22 + labelWidthUpper(bp.label));
-ok('小窗标签与两位数计数间隙≥6px（模型 ' + bpGap.toFixed(1) + 'px，label=' + bp.label + '）', bpGap >= 6);
+eq('小窗字号降档 10.5', small.fontSize, 10.5);
+var bpGap = (bp.w - 5 - 2 * 6.0) - (17 + labelWidthUpper(bp.label, small.fontSize));
+ok('小窗标签与两位数计数间隙≥4px（模型 ' + bpGap.toFixed(1) + 'px，label=' + bp.label + '）', bpGap >= 4);
+// E3：小窗截断 ≤2 且保留可辨识后缀（真实话题数口径另行 probe）
+var smallTrunc = small.items.filter(function (i) { return i.label.endsWith('…'); });
+ok('小窗截断 ≤2（实际 ' + smallTrunc.length + '：' +
+   smallTrunc.map(function (i) { return i.label; }).join(',') + '）', smallTrunc.length <= 2);
 // 全部 chip 同口径不贴计数（显示计数者；含 sensor_model 这类宽字 m 名字）
 ok('小窗全部 chip 标签不贴计数', small.items.every(function (i) {
   if (!i.showCount) return true;
   var d = String(i.topicCount).length;
-  return (i.w - 8 - d * 6.2) - (22 + labelWidthUpper(i.label)) >= 6;
+  return (i.w - 5 - d * 6.0) - (17 + labelWidthUpper(i.label, small.fontSize)) >= 4;
 }));
 // 两位数比一位数多预留：同宽下截断更短
 ok('两位数计数截断更短于一位数',
@@ -232,5 +250,87 @@ ok('话题角色变化改变签名', topoSignature(sigBase) !== topoSignature([
 eq('freq 抖动不改变签名', topoSignature(sigBase), topoSignature([
   { name: 'a', alive: true, topics: [{ topic: 't/1', role: 'pub', freq: 99 }] }, sigBase[1],
 ]));
+
+// ── 8. R1 返修：溢出指示 / demo 边 / 异常输入 / 宽字截断 ──
+// G2：30 未分组 874×176 显式 +N 溢出，不静默裁切、不溢出容器
+var unk30 = layoutTopology(
+  Array.from({ length: 30 }, function (_, i) { return { name: 'mystery_' + i, alive: true, topics: [] }; }),
+  [], 874, 176);
+assertInside('30 未分组 874×176', unk30, 874, 176);
+var unkOverflow = unk30.items.filter(function (i) { return i.isOverflow; });
+eq('30 未分组有 1 个溢出 chip', unkOverflow.length, 1);
+eq('30 未分组隐藏数显式', unk30.hiddenCount, 30 - (unk30.items.length - 1));
+ok('溢出 chip 带 +N 与隐藏全名', unkOverflow[0].label.indexOf('+' + unk30.hiddenCount) === 0 &&
+   unkOverflow[0].hiddenNames.length === unk30.hiddenCount);
+// G2：100 节点混合不溢出、隐藏总数对账
+var mixed100 = layoutTopology(
+  Array.from({ length: 100 }, function (_, i) {
+    return { name: realNames[i % realNames.length] + '_' + i, alive: true, topics: [] };
+  }), [], 874, 176);
+assertInside('100 节点 874×176', mixed100, 874, 176);
+eq('100 节点可见+隐藏对账', (mixed100.items.filter(function (i) { return !i.isOverflow; }).length) + mixed100.hiddenCount, 100);
+ok('100 节点有溢出指示', mixed100.items.some(function (i) { return i.isOverflow; }));
+// G2：320px 8 列 chipW 服从列宽不重叠
+var eightCol = layoutTopology(nodesOf(realNames.concat(['mystery_box'])), [], 320, 176);
+eq('320px 8 列', eightCol.columns.length, 8);
+ok('320px chipW ≤ 列宽', eightCol.items.every(function (i) {
+  var col = eightCol.columns.filter(function (c) { return c.key === i.stage; })[0];
+  return i.w <= col.w + 0.01;
+}));
+ok('320px 相邻列 chip 不重叠', eightCol.columns.every(function (c, ci) {
+  if (ci === 0) return true;
+  var prev = eightCol.columns[ci - 1];
+  return c.x >= prev.x + prev.w - 0.01;
+}));
+assertInside('320px 8 列', eightCol, 320, 176);
+
+// G1：demo 形状（显式 role，订阅端 freq=0）聚合出边，不零边
+var demoNodes = [
+  { name: 'monitor', topics: [{ topic: 'monitor/sysmon', role: 'pub', freq: 5 }] },
+  { name: 'flowsim', topics: [{ topic: 'sim/state', role: 'pub', freq: 100 }] },
+  { name: 'sensor_sim', topics: [{ topic: 'sensor/lidar', role: 'pub', freq: 20 }, { topic: 'sensor/camera', role: 'pub', freq: 20 }] },
+  { name: 'perception', topics: [{ topic: 'sensor/lidar', role: 'sub', freq: 0 }, { topic: 'sensor/camera', role: 'sub', freq: 0 }, { topic: 'perception/detection', role: 'pub', freq: 20 }] },
+  { name: 'object_tracker', topics: [{ topic: 'perception/detection', role: 'sub', freq: 0 }, { topic: 'perception/tracked_objects', role: 'pub', freq: 20 }] },
+  { name: 'situation', topics: [{ topic: 'perception/tracked_objects', role: 'sub', freq: 0 }, { topic: 'situation/assessment', role: 'pub', freq: 10 }] },
+  { name: 'behavior', topics: [{ topic: 'situation/assessment', role: 'sub', freq: 0 }, { topic: 'behavior/command', role: 'pub', freq: 10 }] },
+  { name: 'planning', topics: [{ topic: 'behavior/command', role: 'sub', freq: 0 }, { topic: 'planning/trajectory', role: 'pub', freq: 10 }] },
+  { name: 'control', topics: [{ topic: 'planning/trajectory', role: 'sub', freq: 0 }, { topic: 'control/cmd', role: 'pub', freq: 100 }] },
+  { name: 'safety_guard', topics: [{ topic: 'control/cmd', role: 'sub', freq: 0 }, { topic: 'safety/alert', role: 'pub', freq: 10 }] },
+];
+var demoLinks = aggregateLinks(demoNodes);
+eq('demo 形状聚合边数 7（非零边）', demoLinks.length, 7);
+ok('demo sensor_sim→perception 双话题聚合', demoLinks.some(function (l) {
+  return l.source === 'sensor_sim' && l.target === 'perception' && l.count === 2;
+}));
+
+// G5：异常输入不崩（__proto__/constructor 话题名、topics 非数组、null 条目）
+var evilLinks = aggregateLinks([
+  { name: '__proto__', topics: [{ topic: '__proto__', role: 'pub' }, { topic: 'constructor', role: 'pub' }] },
+  { name: 'constructor', topics: [{ topic: '__proto__', role: 'sub' }, { topic: 'constructor', role: 'sub' }] },
+  { name: 'bad_topics', topics: 'not-an-array' },
+  { name: 'null_topics', topics: null },
+  null, { topics: [] }, { name: 'x', topics: [null, { topic: 't', role: 'bogus' }] },
+]);
+eq('__proto__/constructor 话题聚合不崩且出边', evilLinks.length, 1);
+eq('异常聚合边端点正确', evilLinks[0].source + '->' + evilLinks[0].target, '__proto__->constructor');
+eq('endpointRole 非法 role 回落 unknown', endpointRole({ role: 'bogus', freq: 0 }), 'unknown');
+eq('endpointRole null 安全', endpointRole(null), 'unknown');
+ok('topoSignature 异常输入不崩', typeof topoSignature([null, { name: 'a', topics: 'x' }, { name: 'b', topics: [null] }]) === 'string');
+ok('layoutTopology topics 非数组不崩',
+   layoutTopology([{ name: 'planning', topics: 'x' }], [], 800, 200).items.length === 1);
+
+// G8：宽字/CJK 截断服从 budget，窄 chip 不探出
+ok('WWWWWW 窄 chip 截断', truncateLabel('WWWWWW', 70, 3, 10.5).endsWith('…'));
+ok('MMMMMMMM 窄 chip 截断', truncateLabel('MMMMMMMM', 84, 3, 10.5).endsWith('…'));
+ok('中文名窄 chip 截断', truncateLabel('中文节点名称测试', 84, 3, 10.5).endsWith('…'));
+eq('chipW=44 mmmmmm 最小保留服从 budget', truncateLabel('mmmmmm', 44, 0, 9.5), 'm…');
+ok('宽字截断后模型宽不压计数', [70, 84, 96, 117].every(function (w) {
+  var label = truncateLabel('WWWWWWMMMM', w, 10, 10.5);
+  return 17 + labelWidthUpper(label, 10.5) <= w - 5 - 12 + 0.01 || w < 84;
+}));
+ok('CJK 截断后模型宽不压计数', [84, 96, 117].every(function (w) {
+  var label = truncateLabel('中文节点名称测试啊', w, 10, 10.5);
+  return 17 + labelWidthUpper(label, 10.5) <= w - 5 - 12 + 0.01;
+}));
 
 done();

@@ -105,7 +105,10 @@ body[data-workspace="perf"] .ws-observe-analyze{display:none!important}
 .freshness-badge{margin-right:auto;position:relative;z-index:2;padding:2px 10px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;background:linear-gradient(135deg,#33220d,#4d351a);color:#f0c674;border:1px solid#5c401a}
 .freshness-badge.freshness-disconnected{background:linear-gradient(135deg,#4d1a1a,#5c1010);color:#ff7b72;border-color:#f85149}
 .freshness-badge.freshness-unknown{background:#21262d;color:#c9d1d9;border-color:#484f58}
-#topo.is-stale svg{filter:saturate(.22) brightness(.78)}
+/* 降级滤镜只作用边/层标题层（E2）：状态点与 chip 标签不吃滤镜，
+ * stale 琥珀点保持真色可与离线红/未知灰目视区分，不被洗成灰 tan。 */
+#topo.is-stale .topo-edges{filter:saturate(.25) brightness(.8)}
+#topo.is-stale .topo-headers{filter:saturate(.4) brightness(.85)}
 #topo.is-stale{box-shadow:inset 0 0 0 1px #5c401a}
 /* 主数据面降级（body[data-freshness] 消费，F0-C3）：非 live 时场景
  * 去饱和、HUD/HMI 绿色语义芯片与数值转状态色——stale 琥珀、
@@ -128,7 +131,8 @@ body[data-freshness="disconnected"] #scene3d #minimap-canvas{filter:saturate(.05
 body[data-freshness="unknown"] #scene3d #minimap-canvas{filter:saturate(.15) brightness(.95)}
 body[data-freshness="demo"] #scene3d #minimap-canvas{filter:sepia(.85) hue-rotate(225deg) saturate(1.6) brightness(.95)}
 /* 拓扑图：stale/断连/校验中去饱和（#topo.is-stale），demo 紫调 */
-body[data-freshness="demo"] #topo.is-stale svg{filter:sepia(.9) hue-rotate(225deg) saturate(1.5) brightness(.9)}
+body[data-freshness="demo"] #topo.is-stale .topo-edges{filter:sepia(.9) hue-rotate(225deg) saturate(1.5) brightness(.9)}
+body[data-freshness="demo"] #topo.is-stale .topo-headers{filter:sepia(.6) hue-rotate(225deg) saturate(1.2)}
 body[data-freshness="demo"] #topo.is-stale{box-shadow:inset 0 0 0 1px #6e40c9}
 .freshness-badge.freshness-demo{background:linear-gradient(135deg,#2a1a4d,#3a2566);color:#bc8cff;border-color:#6e40c9}
 /* 卡片标题绿点（含 HMI 青绿点）：非 live 转状态色，压过内联 style */
@@ -446,12 +450,15 @@ input:focus,select:focus{border-color:#58a6ff}
 .topo-edge.is-dim{opacity:.05}
 .topo-edge-hit{fill:none;stroke:transparent;stroke-width:10;pointer-events:stroke;cursor:pointer}
 .topo-chip{cursor:pointer;outline:none;transition:opacity .18s}
-.topo-chip.is-dim{opacity:.32}
+.topo-chip.is-dim{opacity:.48}
 .topo-chip-bg{fill:#131a24;stroke:#2b3648;stroke-width:1;transition:stroke .15s,fill .15s}
 .topo-chip:hover .topo-chip-bg,.topo-chip:focus .topo-chip-bg{fill:#1a2434;stroke:#58a6ff}
 .topo-chip.is-selected .topo-chip-bg{fill:#16283f;stroke:#58a6ff;stroke-width:1.6}
 .topo-chip.is-offline{opacity:.55}
-.topo-chip.is-offline.is-dim{opacity:.25}
+.topo-chip.is-overflow{cursor:default}
+.topo-chip.is-overflow .topo-chip-bg{fill:#10151d;stroke:#3a4356;stroke-dasharray:4 3}
+.topo-chip.is-overflow .topo-chip-name{fill:#9fb0c3}
+.topo-chip.is-offline.is-dim{opacity:.42}
 .topo-chip-name{fill:#e6edf3;font-weight:500;letter-spacing:.1px}
 .topo-chip.is-offline .topo-chip-name{fill:#8b949e}
 .topo-chip-count{fill:#6e7681;font-size:10px;font-family:'JetBrains Mono',ui-monospace,monospace}
@@ -462,7 +469,7 @@ input:focus,select:focus{border-color:#58a6ff}
 .topo-tt-line{color:#9fb0c3}
 .topo-legend{position:absolute;left:0;right:0;bottom:0;height:20px;z-index:5;display:flex;
   align-items:center;justify-content:space-between;gap:8px;padding:0 10px;
-  color:#6e7681;font-size:10px;white-space:nowrap;overflow:hidden;pointer-events:none;
+  color:#9fb0c3;font-size:10px;white-space:nowrap;overflow:hidden;pointer-events:none;
   background:linear-gradient(180deg,transparent,rgba(9,12,16,.72) 40%)}
 .topo-legend span{overflow:hidden;text-overflow:ellipsis}
 .topo-reset-btn{pointer-events:auto;flex-shrink:0;background:#161b22;color:#9fb0c3;
@@ -530,12 +537,18 @@ input:focus,select:focus{border-color:#58a6ff}
 .thread-row .th-state{min-width:16px;text-align:center}
 
 /* ── Node detail panel ─────────────────────── */
-#detail-panel{position:fixed;right:-380px;top:0;width:360px;height:100vh;background:#0b0f16;border-left:1px solid#1a1f2b;z-index:50;transition:right .3s;padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
+/* 非模态 inspector（E1/E4）：无全屏压暗（与非模态矛盾），只留面板阴影；
+ * z-index 10000 压过 StatsView FPS 浮层（fixed top-right z9999，属
+ * D3/V-C8 浮层），关闭 X 不被盖住。桌面端打开时 #main 右侧让位
+ * 360px，拓扑确定性重布局，右列（平台·监控）节点可直点切换。 */
+#detail-panel{position:fixed;right:-380px;top:0;width:360px;height:100vh;height:100dvh;background:#0b0f16;border-left:1px solid#1a1f2b;z-index:10000;transition:right .3s;padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;box-shadow:-18px 0 44px rgba(0,0,0,.55)}
 #detail-panel.open{right:0}
-/* 非模态 inspector：overlay 只做视觉压暗，pointer-events:none 让点击穿透到
-   拓扑/节点列表/话题矩阵，可直接切换选中节点；关闭走面板 X、拓扑空白、Esc */
-#detail-overlay{position:fixed;inset:0;background:#0006;z-index:49;display:none;pointer-events:none}
+#detail-overlay{position:fixed;inset:0;background:transparent;z-index:9998;display:none;pointer-events:none}
 #detail-overlay.show{display:block}
+@media (min-width:901px){
+  #main{transition:padding-right .3s}
+  body.detail-open #main{padding-right:380px}
+}
 
 /* ── Export menu ──────────────────────────── */
 .dropdown{position:relative;display:inline-block}
@@ -578,7 +591,10 @@ input:focus,select:focus{border-color:#58a6ff}
   #charts{flex-direction:column;flex-wrap:nowrap}
   .chart-box{flex:1 1 auto;min-width:0;height:180px}
   #topo{height:196px}
-  #detail-panel{width:100vw;right:-100vw}
+  /* 小窗底部抽屉：限高 30vh（侧栏占顶时抽屉上方可见带约 210px，
+     拓扑 196px 整图放得下），不全屏盖图，拓扑可见可点 */
+  #detail-panel{left:0;right:0;top:auto;bottom:-46vh;width:auto;height:min(30vh,300px);border-left:none;border-top:1px solid#1a1f2b;border-radius:16px 16px 0 0;transition:bottom .3s;box-shadow:0 -18px 44px rgba(0,0,0,.55)}
+  #detail-panel.open{right:0;bottom:0}
   /* Keep scene canvases within the visible viewport so the car is never cropped.
      窄屏（手机/竖屏平板）下 #main 变矮，桌面那条 flex 填充链拿不到高度，
      会退化到 min-height。这里给足 3D 高度：旧实现靠 aspect-ratio + 480px

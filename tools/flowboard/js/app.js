@@ -13,7 +13,7 @@ import { computeDrivingStatus } from './vis/hud/DrivingStatus.js';
 import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
-import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature } from './topology.js';
+import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT } from './topology.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
 try {
@@ -26,6 +26,14 @@ try {
 function setText(id, val) {
   var el = document.getElementById(id);
   if (el) el.textContent = val;
+}
+
+/* 后端字符串拼 innerHTML 前统一转义（节点名/描述/话题名可含引号与
+ * <img onerror> 类载荷，G9）；能用 textContent 的地方优先 textContent。 */
+function escapeHtml(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 const MAP_ROUTES = {
@@ -882,15 +890,31 @@ function _adoptTopoData(d, freshnessResult) {
 function _renderNodeStatus() {
   var el = document.getElementById('node-status');
   if (!el) return;
-  var ns = topoData.nodes || [];
-  el.innerHTML = ns.map(function(n) {
+  var ns = Array.isArray(topoData.nodes) ? topoData.nodes : [];
+  el.textContent = '';
+  if (!ns.length) {
+    var empty = document.createElement('span');
+    empty.style.color = '#484f58';
+    empty.textContent = '暂无节点';
+    el.appendChild(empty);
+    return;
+  }
+  ns.forEach(function(n) {
     var ap = _alivePresentation(n);
-    var apText = n.alive === false ? (ap.icon + ' 离线')
-      : (ap.icon + ' ' + ap.short + ' · PID ' + (n.pid||'—'));
-    return '<div class="stat-row"><span>'+(n.name||'?')+'</span>'+
-      '<span style="color:'+ap.color+';cursor:pointer" onclick="flowboard.showNodeDetail(\''+(n.name||'')+'\')">'+
-      apText+'</span></div>';
-  }).join('') || '<span style="color:#484f58">暂无节点</span>';
+    var row = document.createElement('div');
+    row.className = 'stat-row';
+    var nameSpan = document.createElement('span');
+    nameSpan.textContent = n.name || '?';
+    var stateSpan = document.createElement('span');
+    stateSpan.style.color = ap.color;
+    stateSpan.style.cursor = 'pointer';
+    stateSpan.textContent = n.alive === false ? (ap.icon + ' 离线')
+      : (ap.icon + ' ' + ap.short + ' · PID ' + (n.pid || '—'));
+    stateSpan.addEventListener('click', function() { showNodeDetail(n.name); });
+    row.appendChild(nameSpan);
+    row.appendChild(stateSpan);
+    el.appendChild(row);
+  });
 }
 
 /* 节点 alive 的统一呈现：新鲜度陈旧/断连时，alive 只是最后已知值，
@@ -925,16 +949,6 @@ function topicMatches(tn) {
 }
 
 function roleClass(role) { return 'role role-'+(role||'unknown'); }
-
-function endpointRoleFromCaps(t) {
-  if (t.role) return t.role;
-  var c = Number(t.caps||t.capabilities||0);
-  if ((c&1)&&(c&2)) return 'pubsub';
-  if (c&1) return 'pub';
-  if (c&2) return 'sub';
-  if (Number(t.freq||0) > 0) return 'pub';
-  return 'unknown';
-}
 
 function saveState() {
   try {
@@ -979,7 +993,9 @@ var _topoLastSize = null;        // {w,h} 上次渲染尺寸，resize 防抖比�
 var _topoLastData = null;        // 最近一次 updateTopo 入参（resize 重布局）
 var _topoSelectedName = null;    // 选中节点名（重建保留）
 var _topoHoverName = null;       // hover/聚焦节点名（高亮优先于选中）
-var _topoDragOffsets = {};       // name -> {dx,dy} 用户拖拽微调（重置清零）
+var _topoDragOffsets = Object.create(null); // name -> {dx,dy} 拖拽微调（重置清零）
+var _topoChipSel = null;         // 当前 chip d3 selection（选中同步用）
+var _topoApplyHighlight = null;  // 当前重建的 applyHighlight 闭包
 var _TOPO_LEGEND_H = 20;         // 底部图例条预留高，节点区不被遮挡
 
 /* 新鲜度状态切换时只刷新状态点颜色（不全图重建）：
@@ -1017,24 +1033,45 @@ function initTopo() {
 }
 
 function _topoResetView() {
-  _topoDragOffsets = {};
+  _topoDragOffsets = Object.create(null);
   _topoUserZoomed = false;
   _topoTransform = null;
   if (_topoLastData) updateTopo(_topoLastData);
+}
+
+/* 选中态单处同步（G4）：chip 高亮 + aria-pressed + 高亮变淡。
+ * showNodeDetail / closeDetail 是唯一写入口，各入口（chip 点击、节点
+ * 列表、话题矩阵、线程行、Esc、X、空白）都汇到这两处，不再各写一份。 */
+function _syncTopoSelectionUI() {
+  if (_topoChipSel) {
+    _topoChipSel
+      .classed('is-selected', function(d) { return !!d.name && d.name === _topoSelectedName; })
+      .attr('aria-pressed', function(d) {
+        return d.isOverflow ? null : String(!!d.name && d.name === _topoSelectedName);
+      });
+  }
+  if (_topoApplyHighlight) _topoApplyHighlight();
 }
 
 function updateTopo(data) {
   var el = document.getElementById('topo');
   if (!el) return;
   var msg = document.getElementById('msg');
-  var nodes = (data && data.nodes) || [];
+  var nodes = (data && Array.isArray(data.nodes)) ? data.nodes : [];
   _topoLastData = data;
+  // 重建恢复键盘焦点：记下当前聚焦的 chip 名，DOM 重建后还给同名 chip
+  var _focusedChipName = null;
+  var _ae = document.activeElement;
+  if (_ae && _ae.classList && _ae.classList.contains('topo-chip')) {
+    _focusedChipName = _ae.getAttribute('data-name');
+  }
 
   if (!nodes.length) {
     // 空数据占位保留；清掉旧图，避免残影冒充当前拓扑
     el.querySelectorAll('svg,.topo-legend,.topo-tooltip').forEach(function(n) { n.remove(); });
     if (msg) { msg.textContent = '等待拓扑数据…'; msg.style.display = 'block'; }
     _topoSelectedName = null; selectedNode = null;
+    _topoChipSel = null; _topoApplyHighlight = null;
     return;
   }
   if (typeof d3 === 'undefined') {
@@ -1048,23 +1085,19 @@ function updateTopo(data) {
   _topoLastSize = { w: cw, h: ch };
   var layoutH = Math.max(60, ch - _TOPO_LEGEND_H);
 
-  var links = aggregateLinks(nodes);
+  var allLinks = aggregateLinks(nodes);
+  var layout = layoutTopology(nodes, allLinks, cw, layoutH);
+  var byName = Object.create(null);
+  nodes.forEach(function(n) { if (n && n.name) byName[n.name] = n; });
+  var itemByName = Object.create(null);
+  layout.items.forEach(function(it) { if (it.name) itemByName[it.name] = it; });
+  // 溢出隐藏节点的边不画（+N chip 已显式指示），避免端点缺失崩溃
+  var links = allLinks.filter(function(l) { return itemByName[l.source] && itemByName[l.target]; });
   topoLinks = links;
-  var layout = layoutTopology(nodes, links, cw, layoutH);
-  var byName = {};
-  nodes.forEach(function(n) { byName[n.name] = n; });
-  var itemByName = {};
-  layout.items.forEach(function(it) { itemByName[it.name] = it; });
   // 选中节点已消失则清选中；仍在则重建保留高亮
   if (_topoSelectedName && !byName[_topoSelectedName]) _topoSelectedName = null;
   selectedNode = _topoSelectedName ? byName[_topoSelectedName] : null;
   _topoHoverName = null;
-
-  // metrics.topics 真实频率索引（边 tooltip 用，有才显示、无不编造）
-  var topicFreq = {};
-  (((data.metrics || {}).topics) || []).forEach(function(t) {
-    if (t && t.topic && typeof t.freq === 'number') topicFreq[t.topic] = t.freq;
-  });
 
   function posOf(it) {
     var o = _topoDragOffsets[it.name] || { dx: 0, dy: 0 };
@@ -1081,7 +1114,7 @@ function updateTopo(data) {
   [['topo-arrow', '#5b7fa6'], ['topo-arrow-hl', '#79b8ff']].forEach(function(pair) {
     defs.append('marker').attr('id', pair[0])
       .attr('viewBox', '0 0 10 10').attr('refX', 9).attr('refY', 5)
-      .attr('markerWidth', 5).attr('markerHeight', 5).attr('orient', 'auto-start-reverse')
+      .attr('markerWidth', 6.5).attr('markerHeight', 6.5).attr('orient', 'auto-start-reverse')
       .append('path').attr('d', 'M0,0 L10,5 L0,10 z').attr('fill', pair[1]);
   });
   var g = svg.append('g');
@@ -1119,21 +1152,34 @@ function updateTopo(data) {
   }
   drawEdges();
 
-  // 节点 chip
+  // 节点 chip（溢出 +N chip 为指示件：不可选中，aria/tooltip 带隐藏全名）
   var freshState = _freshnessResult && _freshnessResult.state;
   var chipG = g.append('g').attr('class', 'topo-chips');
   var chipSel = chipG.selectAll('g.topo-chip').data(layout.items).join('g')
     .attr('class', function(d) {
+      if (d.isOverflow) return 'topo-chip is-overflow';
       var n = byName[d.name];
       return 'topo-chip' + (n.alive === false ? ' is-offline' : '') +
         (d.name === _topoSelectedName ? ' is-selected' : '');
     })
-    .attr('data-name', function(d) { return d.name; })
-    .attr('tabindex', 0).attr('role', 'button')
-    .attr('aria-label', function(d) { return d.fullName; })
+    .attr('data-name', function(d) { return d.name || ''; })
+    .attr('tabindex', 0)
+    .attr('role', function(d) { return d.isOverflow ? 'note' : 'button'; })
+    .attr('aria-pressed', function(d) {
+      return d.isOverflow ? null : String(d.name === _topoSelectedName);
+    })
+    .attr('aria-label', function(d) {
+      if (d.isOverflow) {
+        return stageMeta(d.stage).label + '另有 ' + d.hiddenCount +
+          ' 个节点未显示：' + d.hiddenNames.join('、');
+      }
+      return d.fullName + '，' + stageMeta(d.stage).label + '，' +
+        _alivePresentation(byName[d.name]).label;
+    })
     .attr('transform', function(d) {
       var p = posOf(d); return 'translate(' + p.x + ',' + p.y + ')';
     });
+  _topoChipSel = chipSel;
   chipSel.append('rect').attr('class', 'topo-chip-bg')
     .attr('width', function(d) { return d.w; }).attr('height', function(d) { return d.h; })
     .attr('rx', 7).attr('ry', 7);
@@ -1141,17 +1187,18 @@ function updateTopo(data) {
     .attr('x', 0).attr('y', 4).attr('width', 3)
     .attr('height', function(d) { return Math.max(6, d.h - 8); }).attr('rx', 1.5)
     .attr('fill', function(d) { return d.color; });
-  chipSel.append('circle').attr('class', 'topo-status-dot')
-    .attr('cx', 13).attr('cy', function(d) { return d.h / 2; }).attr('r', 3.5)
+  chipSel.filter(function(d) { return !d.isOverflow; })
+    .append('circle').attr('class', 'topo-status-dot')
+    .attr('cx', 10).attr('cy', function(d) { return d.h / 2; }).attr('r', 3.5)
     .attr('data-alive', function(d) { return byName[d.name].alive === false ? '0' : '1'; })
     .attr('fill', function(d) { return statusColor(byName[d.name].alive, freshState); });
   chipSel.append('text').attr('class', 'topo-chip-name')
-    .attr('x', 22).attr('y', function(d) { return d.h / 2; })
+    .attr('x', TOPO_LABEL_X).attr('y', function(d) { return d.h / 2; })
     .attr('dy', '0.35em').attr('font-size', layout.fontSize + 'px')
     .text(function(d) { return d.label; });
   chipSel.filter(function(d) { return d.showCount; })
     .append('text').attr('class', 'topo-chip-count')
-    .attr('x', function(d) { return d.w - 8; })
+    .attr('x', function(d) { return d.w - TOPO_COUNT_RIGHT; })
     .attr('y', function(d) { return d.h / 2; }).attr('dy', '0.35em')
     .attr('text-anchor', 'end')
     .text(function(d) { return d.topicCount; });
@@ -1188,7 +1235,7 @@ function updateTopo(data) {
         .attr('marker-end', 'url(#topo-arrow)');
       return;
     }
-    var neighbors = {};
+    var neighbors = Object.create(null);
     neighbors[focus] = true;
     links.forEach(function(l) {
       if (l.source === focus) neighbors[l.target] = true;
@@ -1201,41 +1248,54 @@ function updateTopo(data) {
         .attr('marker-end', hl ? 'url(#topo-arrow-hl)' : 'url(#topo-arrow)');
     });
   }
+  _topoApplyHighlight = applyHighlight;
   applyHighlight();
 
   function selectNode(name) {
-    if (_topoSelectedName === name) {
-      _topoSelectedName = null; selectedNode = null;
-      chipSel.classed('is-selected', false);
-      closeDetail();
-    } else {
-      _topoSelectedName = name; selectedNode = byName[name];
-      chipSel.classed('is-selected', function(d) { return d.name === name; });
-      showNodeDetail(name);
-    }
-    applyHighlight();
+    // 再点已选中 = 关闭（closeDetail 清选中）；否则 showNodeDetail 写选中
+    if (_topoSelectedName === name) closeDetail();
+    else showNodeDetail(name);
   }
 
   // ── chip 交互：hover tooltip+高亮、点击选中、键盘、拖拽微调 ──
+  // tooltip 现算（G6）：签名不变时不重建，hover 必须读当前 topoData，
+  // 不许闭包捕获重建时的 freq/描述/PID 无限期报旧值。
+  function currentNode(name) {
+    var ns = (topoData && Array.isArray(topoData.nodes)) ? topoData.nodes : [];
+    for (var i = 0; i < ns.length; i++) if (ns[i] && ns[i].name === name) return ns[i];
+    return byName[name];
+  }
+  function nodeTooltipLines(d) {
+    if (d.isOverflow) {
+      return [stageMeta(d.stage).label + ' · 另有 ' + d.hiddenCount + ' 个节点未显示',
+              d.hiddenNames.join('、')];
+    }
+    var n = currentNode(d.name) || {};
+    var topics = Array.isArray(n.topics) ? n.topics : [];
+    var pub = 0, sub = 0;
+    topics.forEach(function(t) {
+      var r = endpointRoleFromCaps(t);
+      if (r === 'pub' || r === 'pubsub') pub++;
+      if (r === 'sub' || r === 'pubsub') sub++;
+    });
+    var degree = 0;
+    aggregateLinks((topoData && topoData.nodes) || []).forEach(function(l) {
+      if (l.source === d.name || l.target === d.name) degree++;
+    });
+    var ap = _alivePresentation(n);
+    var lines = [d.fullName + '（' + stageMeta(d.stage).label + '）'];
+    if (n.description) lines.push(n.description);
+    lines.push(ap.label + ' · PID ' + (n.pid || '—') +
+      (n.version ? ' · v' + n.version : ''));
+    lines.push('发布 ' + pub + ' · 订阅 ' + sub + ' · 话题 ' + topics.length +
+      ' · 链路 ' + degree);
+    return lines;
+  }
   var dragMoved = false;
   chipSel
     .on('mouseenter', function(e, d) {
-      _topoHoverName = d.name; applyHighlight();
-      var n = byName[d.name];
-      var pub = 0, sub = 0;
-      (n.topics || []).forEach(function(t) {
-        var r = endpointRoleFromCaps(t);
-        if (r === 'pub' || r === 'pubsub') pub++;
-        if (r === 'sub' || r === 'pubsub') sub++;
-      });
-      var ap = _alivePresentation(n);
-      var lines = [d.fullName + '（' + stageMeta(d.stage).label + '）'];
-      if (n.description) lines.push(n.description);
-      lines.push(ap.label + ' · PID ' + (n.pid || '—') +
-        (n.version ? ' · v' + n.version : ''));
-      lines.push('发布 ' + pub + ' · 订阅 ' + sub + ' · 话题 ' + (n.topics || []).length +
-        ' · 链路 ' + d.degree);
-      showTooltip(lines, e.clientX, e.clientY);
+      if (!d.isOverflow) { _topoHoverName = d.name; applyHighlight(); }
+      showTooltip(nodeTooltipLines(d), e.clientX, e.clientY);
     })
     .on('mousemove', function(e, d) {
       // 跟随鼠标但不重建内容
@@ -1246,17 +1306,26 @@ function updateTopo(data) {
       tooltip.style.top = Math.max(4, y) + 'px';
     })
     .on('mouseleave', function() { _topoHoverName = null; applyHighlight(); hideTooltip(); })
-    .on('focus', function(e, d) { _topoHoverName = d.name; applyHighlight(); })
+    .on('focus', function(e, d) {
+      if (!d.isOverflow) { _topoHoverName = d.name; applyHighlight(); }
+    })
     .on('blur', function() { _topoHoverName = null; applyHighlight(); })
     .on('keydown', function(e, d) {
+      if (d.isOverflow) return;
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNode(d.name); }
     })
     .on('click', function(e, d) {
       e.stopPropagation();
       if (dragMoved) { dragMoved = false; return; }
+      if (d.isOverflow) return;
       selectNode(d.name);
     })
+    .on('dblclick', function(e) {
+      // chip 上双击不触发 svg 复位（否则先 toggle 两次再复位，语义混乱）
+      e.stopPropagation(); e.preventDefault();
+    })
     .call(d3.drag()
+      .filter(function(e, d) { return !d.isOverflow; })
       .on('start', function() { dragMoved = false; })
       .on('drag', function(e, d) {
         var o = _topoDragOffsets[d.name] || { dx: 0, dy: 0 };
@@ -1267,17 +1336,28 @@ function updateTopo(data) {
         d3.select(this).attr('transform', 'translate(' + p.x + ',' + p.y + ')');
         drawEdges();
       })
-      .on('end', function() { /* 拖后不自动重排，偏移保留至重置 */ })
+      .on('end', function() {
+        // 拖后不自动重排，偏移保留至重置；chip 外松手时 click 不落在
+        // chip 上，dragMoved 残留会吞掉下一次真点击——延时清零
+        // （同 chip 的 click 在 mouseup 后同步派发，先于此定时器消费）。
+        if (dragMoved) setTimeout(function() { dragMoved = false; }, 60);
+      })
     );
 
-  // 边 hover：话题列表 + 真实 freq（有才显示）
+  // 边 hover：话题列表 + 当前 freq 现算（有才显示，不吃重建快照）
   edgeHitSel
     .on('mouseenter', function(e, d) {
       edgeSel.filter(function(x) { return x === d; }).classed('is-hl', true)
         .attr('marker-end', 'url(#topo-arrow-hl)');
+      var freqNow = Object.create(null);
+      var mts = (topoData && topoData.metrics && Array.isArray(topoData.metrics.topics))
+        ? topoData.metrics.topics : [];
+      mts.forEach(function(t) {
+        if (t && t.topic && typeof t.freq === 'number') freqNow[t.topic] = t.freq;
+      });
       var lines = [d.source + ' → ' + d.target + '（' + d.count + ' 话题）'];
       d.topics.slice(0, 8).forEach(function(t) {
-        lines.push(t + (topicFreq[t] != null ? ' · ' + topicFreq[t] + ' Hz' : ''));
+        lines.push(t + (freqNow[t] != null ? ' · ' + freqNow[t] + ' Hz' : ''));
       });
       if (d.topics.length > 8) lines.push('…共 ' + d.topics.length + ' 个话题');
       showTooltip(lines, e.clientX, e.clientY);
@@ -1285,13 +1365,9 @@ function updateTopo(data) {
     .on('mouseleave', function() { applyHighlight(); hideTooltip(); });
 
   svg.on('click', function() {
-    // 点击拓扑空白：清选中并关详情（详情也可能由节点列表/话题矩阵打开，
-    // 此时无拓扑选中，同样要能点空白关闭）
-    if (_topoSelectedName) {
-      _topoSelectedName = null; selectedNode = null;
-      chipSel.classed('is-selected', false);
-      applyHighlight();
-    }
+    // 点击拓扑空白：与 X/Esc 同一条 closeDetail 路径（无选中也关面板，
+    // 详情可能由节点列表/话题矩阵打开；无面板无选中时 closeDetail 空转）
+    if (dragMoved) { dragMoved = false; return; }
     closeDetail();
   });
 
@@ -1308,7 +1384,10 @@ function updateTopo(data) {
     });
   svg.call(_topoZoom);
   svg.on('dblclick.zoom', null);
-  svg.on('dblclick', function(e) { e.preventDefault(); _topoResetView(); });
+  svg.on('dblclick', function(e) {
+    if (e.target.closest && e.target.closest('.topo-chip')) return;
+    e.preventDefault(); _topoResetView();
+  });
   if (_topoUserZoomed && _topoTransform) {
     svg.call(_topoZoom.transform, _topoTransform);
   }
@@ -1317,7 +1396,7 @@ function updateTopo(data) {
   var legend = document.createElement('div');
   legend.className = 'topo-legend';
   var legendText = document.createElement('span');
-  legendText.textContent = '状态点 绿=实时运行 琥珀=陈旧 红=离线/断连 紫=演示 · 右侧数字=话题数 · 悬停看链路 · 拖拽微调 · 双击复位';
+  legendText.textContent = '状态点 绿=实时 琥珀=陈旧 红=离线/断连 紫=演示 · 右侧数字=话题数 · 边宽=话题数 箭头=发布→订阅 · 悬停看链路 · 拖拽微调 · 双击空白复位';
   var resetBtn = document.createElement('button');
   resetBtn.type = 'button';
   resetBtn.className = 'topo-reset-btn';
@@ -1326,6 +1405,15 @@ function updateTopo(data) {
   legend.appendChild(legendText);
   legend.appendChild(resetBtn);
   el.appendChild(legend);
+
+  // 重建前聚焦的 chip 还原焦点（键盘操作不因签名重建丢焦点）
+  if (_focusedChipName) {
+    var again = null;
+    el.querySelectorAll('.topo-chip').forEach(function(c) {
+      if (c.getAttribute('data-name') === _focusedChipName) again = c;
+    });
+    if (again) again.focus({ preventScroll: true });
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1337,17 +1425,19 @@ function doSimulate() {
    * 自然覆盖。后台波动循环只在真 demo 态运行（见 boot 处）。 */
   topoData = {
     source: 'demo',
+    // demo 话题显式 role pub/sub（与 endpoints 同口径）：订阅端 freq=0，
+    // 靠 freq 推断会判 unknown 致拓扑零边；不恢复推断兜底，数据自带角色。
     nodes: [
-      {name:"monitor",pid:9001,alive:true,caps:0,topics:[{topic:"monitor/sysmon",freq:5}]},
-      {name:"flowsim",pid:9002,alive:true,caps:1,topics:[{topic:"sim/state",freq:100},{topic:"perception/raw",freq:20}]},
-      {name:"sensor_sim",pid:9003,alive:true,caps:1,topics:[{topic:"sensor/lidar",freq:20},{topic:"sensor/camera",freq:20},{topic:"sensor/gps",freq:10}]},
-      {name:"perception",pid:9004,alive:true,caps:9,topics:[{topic:"sensor/lidar",freq:0},{topic:"sensor/camera",freq:0},{topic:"perception/detection",freq:20}]},
-      {name:"object_tracker",pid:9005,alive:true,caps:1,topics:[{topic:"perception/detection",freq:0},{topic:"perception/tracked_objects",freq:20}]},
-      {name:"situation",pid:9006,alive:true,caps:2,topics:[{topic:"perception/tracked_objects",freq:0},{topic:"situation/assessment",freq:10}]},
-      {name:"behavior",pid:9007,alive:true,caps:2,topics:[{topic:"situation/assessment",freq:0},{topic:"behavior/command",freq:10}]},
-      {name:"planning",pid:9008,alive:true,caps:2,topics:[{topic:"behavior/command",freq:0},{topic:"planning/trajectory",freq:10}]},
-      {name:"control",pid:9009,alive:true,caps:2,topics:[{topic:"planning/trajectory",freq:0},{topic:"control/cmd",freq:100}]},
-      {name:"safety_guard",pid:9010,alive:true,caps:1,topics:[{topic:"control/cmd",freq:0},{topic:"safety/alert",freq:10}]}
+      {name:"monitor",pid:9001,alive:true,caps:0,topics:[{topic:"monitor/sysmon",role:"pub",freq:5}]},
+      {name:"flowsim",pid:9002,alive:true,caps:1,topics:[{topic:"sim/state",role:"pub",freq:100},{topic:"perception/raw",role:"pub",freq:20}]},
+      {name:"sensor_sim",pid:9003,alive:true,caps:1,topics:[{topic:"sensor/lidar",role:"pub",freq:20},{topic:"sensor/camera",role:"pub",freq:20},{topic:"sensor/gps",role:"pub",freq:10}]},
+      {name:"perception",pid:9004,alive:true,caps:9,topics:[{topic:"sensor/lidar",role:"sub",freq:0},{topic:"sensor/camera",role:"sub",freq:0},{topic:"perception/detection",role:"pub",freq:20}]},
+      {name:"object_tracker",pid:9005,alive:true,caps:1,topics:[{topic:"perception/detection",role:"sub",freq:0},{topic:"perception/tracked_objects",role:"pub",freq:20}]},
+      {name:"situation",pid:9006,alive:true,caps:2,topics:[{topic:"perception/tracked_objects",role:"sub",freq:0},{topic:"situation/assessment",role:"pub",freq:10}]},
+      {name:"behavior",pid:9007,alive:true,caps:2,topics:[{topic:"situation/assessment",role:"sub",freq:0},{topic:"behavior/command",role:"pub",freq:10}]},
+      {name:"planning",pid:9008,alive:true,caps:2,topics:[{topic:"behavior/command",role:"sub",freq:0},{topic:"planning/trajectory",role:"pub",freq:10}]},
+      {name:"control",pid:9009,alive:true,caps:2,topics:[{topic:"planning/trajectory",role:"sub",freq:0},{topic:"control/cmd",role:"pub",freq:100}]},
+      {name:"safety_guard",pid:9010,alive:true,caps:1,topics:[{topic:"control/cmd",role:"sub",freq:0},{topic:"safety/alert",role:"pub",freq:10}]}
     ],
     metrics: {
       bus:{published:1250,delivered:2480,dropped:0},
@@ -2321,7 +2411,9 @@ function updateAll() {
     safeCall('topology', function() {
       // 签名含 alive + 话题角色：小更新不全图重建，alive 变化能刷新
       var nn = topoSignature(topoData.nodes || []);
-      if (nn !== lastNodeNames) { lastNodeNames = nn; updateTopo(topoData); }
+      // 签名在 updateTopo 成功后才推进：重建抛错时下帧重试，
+      // 不许先推进签名让冻结的旧图冒充当前拓扑
+      if (nn !== lastNodeNames) { updateTopo(topoData); lastNodeNames = nn; }
     });
   }
 
@@ -2686,23 +2778,29 @@ function updateMetrics() {
     var thrArr = (sm.threads||[]);
     document.getElementById('thread-cnt').textContent = thrArr.length;
     var nodeNames = (topoData.nodes||[]).map(function(n){ return n.name||''; });
-    document.getElementById('threads-list').innerHTML = thrArr.length
+    var threadsEl = document.getElementById('threads-list');
+    threadsEl.innerHTML = thrArr.length
       ? thrArr.map(function(th) {
-          var cpuColor = th.cpu_pct > 50 ? '#f85149' : (th.cpu_pct > 20 ? '#d29922' : '#3fb950');
-          var barColor = th.cpu_pct > 50 ? '#f85149' : (th.cpu_pct > 20 ? '#d29922' : '#3fb950');
-          var barPct = Math.min(100, th.cpu_pct * 2);
+          var cpu = Number(th.cpu_pct) || 0;
+          var cpuColor = cpu > 50 ? '#f85149' : (cpu > 20 ? '#d29922' : '#3fb950');
+          var barColor = cpuColor;
+          var barPct = Math.min(100, cpu * 2);
           var stateIcon = th.state === 'R' ? '🟢' : (th.state === 'S' ? '💤' : '<svg class="ic" aria-hidden="true"><use href="#i-pause"/></svg>');
           var matchedNode = nodeNames.find(function(nm){ return nm && th.name && th.name.indexOf(nm) >= 0; });
-          var nameDisplay = matchedNode ? '<span style="color:#58a6ff">'+matchedNode+'</span>' : '<span>'+th.name+'</span>';
-          return '<div class="thread-row" onclick="flowboard.showNodeDetail(\''+(matchedNode||'')+'\')" style="cursor:'+(matchedNode?'pointer':'default')+'">'+
-            '<span class="th-state" title="'+th.state+'">'+stateIcon+'</span>'+
+          var nameDisplay = matchedNode ? '<span style="color:#58a6ff">'+escapeHtml(matchedNode)+'</span>' : '<span>'+escapeHtml(th.name)+'</span>';
+          return '<div class="thread-row" data-node="'+escapeHtml(matchedNode || '')+'" style="cursor:'+(matchedNode?'pointer':'default')+'">'+
+            '<span class="th-state" title="'+escapeHtml(th.state)+'">'+stateIcon+'</span>'+
             '<span class="th-name">'+nameDisplay+'</span>'+
-            '<span class="th-tid">TID '+th.tid+'</span>'+
-            '<span class="th-cpu" style="color:'+cpuColor+'">'+th.cpu_pct.toFixed(1)+'%</span>'+
+            '<span class="th-tid">TID '+escapeHtml(th.tid)+'</span>'+
+            '<span class="th-cpu" style="color:'+cpuColor+'">'+cpu.toFixed(1)+'%</span>'+
             '<div class="th-bar"><div class="th-bar-fill" style="width:'+barPct+'%;background:'+barColor+'"></div></div>'+
             '</div>';
         }).join('')
       : '<span style="color:#484f58">暂无线程数据</span>';
+    threadsEl.querySelectorAll('.thread-row[data-node]').forEach(function(row) {
+      var nm = row.getAttribute('data-node');
+      if (nm) row.addEventListener('click', function() { showNodeDetail(nm); });
+    });
   } else {
     document.getElementById('sysmon-card').style.display = 'none';
   }
@@ -2933,57 +3031,88 @@ function updateProcessTopics() {
 // ═══════════════════════════════════════════════════════════════
 
 function showNodeDetail(name) {
-  var n = (topoData.nodes||[]).find(function(x) { return x.name === name; });
+  var n = (Array.isArray(topoData.nodes) ? topoData.nodes : [])
+    .find(function(x) { return x && x.name === name; });
   if (!n) return;
+  // 选中态唯一写入口（G4）：所有打开路径都写 _topoSelectedName 并同步
+  // chip 高亮/aria，列表切换不再停在旧节点高亮。
+  _topoSelectedName = name;
+  selectedNode = n;
+  _syncTopoSelectionUI();
   document.getElementById('det-name').textContent = n.name;
-  var html = '<div class="stat-row"><span class="label">PID</span><span class="value">'+(n.pid||'—')+'</span></div>';
+  var html = '<div class="stat-row"><span class="label">PID</span><span class="value">'+escapeHtml(n.pid || '—')+'</span></div>';
   var apDetail = _alivePresentation(n);
-  html += '<div class="stat-row"><span class="label">状态</span><span class="value" style="color:'+apDetail.color+'">'+apDetail.label+'</span></div>';
-  if (n.description) html += '<div class="stat-row"><span class="label">描述</span><span class="value">'+n.description+'</span></div>';
-  if (n.plugin) html += '<div class="stat-row"><span class="label">插件</span><span class="value mono" style="font-size:10px">'+n.plugin+'</span></div>';
+  html += '<div class="stat-row"><span class="label">状态</span><span class="value" style="color:'+apDetail.color+'">'+escapeHtml(apDetail.label)+'</span></div>';
+  if (n.description) html += '<div class="stat-row"><span class="label">描述</span><span class="value">'+escapeHtml(n.description)+'</span></div>';
+  if (n.plugin) html += '<div class="stat-row"><span class="label">插件</span><span class="value mono" style="font-size:10px">'+escapeHtml(n.plugin)+'</span></div>';
   html += '<div style="margin-top:8px;font-weight:600;color:#8b949e;font-size:10px">话题列表</div>';
-  (n.topics||[]).forEach(function(t) {
+  (Array.isArray(n.topics) ? n.topics : []).forEach(function(t) {
+    if (!t) return;
     var role = endpointRoleFromCaps(t);
     var roleLabel = {pub:'发布',sub:'订阅',pubsub:'发/订',unknown:'—'}[role] || role;
-    html += '<div class="stat-row"><span style="color:#58a6ff;font-size:11px">'+(t.topic||t.name)+'</span><span><span class="'+roleClass(role)+'">'+roleLabel+'</span> '+(Number(t.freq||0)>0?Number(t.freq).toFixed(1)+'Hz':'')+'</span></div>';
+    html += '<div class="stat-row"><span style="color:#58a6ff;font-size:11px">'+escapeHtml(t.topic || t.name)+'</span><span><span class="'+roleClass(role)+'">'+escapeHtml(roleLabel)+'</span> '+(Number(t.freq||0)>0?Number(t.freq).toFixed(1)+'Hz':'')+'</span></div>';
   });
   // Per-topic live stats for this node
   var ts = (topoData.metrics||{}).topics||[];
-  var nodeTopics = (n.topics||[]).map(function(t) { return t.topic||t.name; });
-  var matchedTs = ts.filter(function(t) { return nodeTopics.indexOf(t.topic||t.name) >= 0; });
+  var nodeTopics = (Array.isArray(n.topics) ? n.topics : []).map(function(t) { return t && (t.topic||t.name); });
+  var matchedTs = (Array.isArray(ts) ? ts : []).filter(function(t) { return t && nodeTopics.indexOf(t.topic||t.name) >= 0; });
   if (matchedTs.length) {
     html += '<div style="margin-top:8px;font-weight:600;color:#8b949e;font-size:10px">实时统计</div>';
     matchedTs.forEach(function(t) {
-      html += '<div class="stat-row"><span style="font-size:10px">'+((t.topic||t.name).split('/').pop())+'</span><span style="font-size:10px">发:'+(t.pub||0)+' 收:'+(t.del||0)+' 延:'+(t.lat_us||0)+'µs</span></div>';
+      html += '<div class="stat-row"><span style="font-size:10px">'+escapeHtml(String(t.topic||t.name||'').split('/').pop())+'</span><span style="font-size:10px">发:'+escapeHtml(t.pub||0)+' 收:'+escapeHtml(t.del||0)+' 延:'+escapeHtml(t.lat_us||0)+'µs</span></div>';
     });
   }
   // Thread resources for this node
   var smThr = (topoData.metrics||{}).sysmon||{};
-  var thrArr = smThr.threads||[];
-  var matchThreads = thrArr.filter(function(th) { return th.name && th.name.indexOf(n.name) >= 0; });
+  var thrArr = Array.isArray(smThr.threads) ? smThr.threads : [];
+  var matchThreads = thrArr.filter(function(th) { return th && th.name && th.name.indexOf(n.name) >= 0; });
   if (matchThreads.length) {
     html += '<div style="margin-top:8px;font-weight:600;color:#8b949e;font-size:10px">线程资源</div>';
     matchThreads.forEach(function(th) {
-      var cpuColor = th.cpu_pct > 50 ? '#f85149' : (th.cpu_pct > 20 ? '#d29922' : '#3fb950');
+      var cpu = Number(th.cpu_pct) || 0;
+      var cpuColor = cpu > 50 ? '#f85149' : (cpu > 20 ? '#d29922' : '#3fb950');
       var stateIcon = th.state === 'R' ? '🟢' : (th.state === 'S' ? '💤' : '<svg class="ic" aria-hidden="true"><use href="#i-pause"/></svg>');
-      html += '<div class="stat-row"><span style="font-size:10px">'+stateIcon+' '+th.name+' (TID '+th.tid+')</span><span style="font-size:11px;font-weight:700;color:'+cpuColor+'">'+th.cpu_pct.toFixed(1)+'%</span></div>';
+      html += '<div class="stat-row"><span style="font-size:10px">'+stateIcon+' '+escapeHtml(th.name)+' (TID '+escapeHtml(th.tid)+')</span><span style="font-size:11px;font-weight:700;color:'+cpuColor+'">'+cpu.toFixed(1)+'%</span></div>';
     });
   }
   document.getElementById('det-body').innerHTML = html;
   document.getElementById('detail-panel').classList.add('open');
   document.getElementById('detail-overlay').classList.add('show');
+  // 非模态 inspector 让位（E1）：桌面端 body.detail-open 给 #main 右侧
+  // 预留面板宽，拓扑 ResizeObserver 确定性重布局，右列节点不被盖住；
+  // 小窗面板改底部抽屉，并把拓扑卡滚到抽屉上方可见区。
+  document.body.classList.add('detail-open');
+  if (window.innerWidth <= 900) {
+    // 抽屉高 min(30vh,300px)：拓扑在视口内时把主区滚到拓扑底边
+    // 落在抽屉顶边之上，整图可见可点（不只 scrollIntoView 卡片顶）。
+    var topoEl = document.getElementById('topo');
+    if (topoEl) {
+      var rect = topoEl.getBoundingClientRect();
+      var panelTop = window.innerHeight - Math.min(window.innerHeight * 0.30, 300);
+      var diff = rect.bottom - panelTop + 8;
+      if (diff > 0 && rect.top < window.innerHeight && rect.bottom > 0) {
+        var mainEl = document.getElementById('main');
+        var before = mainEl ? mainEl.scrollTop : 0;
+        if (mainEl) mainEl.scrollTop += diff;
+        var remaining = diff - ((mainEl ? mainEl.scrollTop : 0) - before);
+        if (remaining > 0) window.scrollBy(0, remaining);
+      }
+    }
+  }
 }
 
 function closeDetail() {
-  document.getElementById('detail-panel').classList.remove('open');
+  var panel = document.getElementById('detail-panel');
+  var wasOpen = panel && panel.classList.contains('open');
+  if (!wasOpen && !_topoSelectedName) return; // 无面板无选中：空转，不重建
+  panel.classList.remove('open');
   document.getElementById('detail-overlay').classList.remove('show');
-  // 关闭详情同步清拓扑选中（X / Esc / 点击空白 / 再点已选中统一语义）：
-  // 否则面板关了 chip 还高亮，再点同节点会被当成取消选中而打不开详情。
-  // 有选中才重建拓扑刷新高亮/变淡；无选中（如详情由列表打开）不重建。
-  if (_topoSelectedName) {
-    _topoSelectedName = null; selectedNode = null;
-    updateTopo(topoData);
-  }
+  document.body.classList.remove('detail-open');
+  // 关闭唯一路径（X/Esc/空白/再点已选中）：清选中并同步 UI，
+  // 不全图重建（桌面端让位回收由 ResizeObserver 重布局）。
+  _topoSelectedName = null;
+  selectedNode = null;
+  _syncTopoSelectionUI();
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2998,14 +3127,44 @@ function exportPNG() {
   var svg = document.querySelector('#topo svg');
   if (!svg) return;
   var clone = svg.cloneNode(true), w = svg.clientWidth, h = svg.clientHeight;
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
   clone.setAttribute('width', w); clone.setAttribute('height', h);
+  clone.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+  // chip/边样式在 CSS 类里，序列化 svg 不带样式表会导出黑图：
+  // 嵌入关键样式 + 背景矩形，导出与屏上同貌。
+  var styleEl = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+  styleEl.textContent =
+    '.topo-stage-label{font-size:11px;font-weight:600;letter-spacing:.4px}' +
+    '.topo-stage-count{fill:#6e7681;font-weight:400}' +
+    '.topo-col-sep{stroke:rgba(88,166,255,.08);stroke-dasharray:3 5}' +
+    '.topo-edge{fill:none;stroke:#5b7fa6;opacity:.26}' +
+    '.topo-edge.is-hl{stroke:#79b8ff;opacity:.95}' +
+    '.topo-edge.is-dim{opacity:.05}' +
+    '.topo-edge-hit{fill:none;stroke:transparent;stroke-width:10}' +
+    '.topo-chip{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}' +
+    '.topo-chip.is-dim{opacity:.48}' +
+    '.topo-chip-bg{fill:#131a24;stroke:#2b3648;stroke-width:1}' +
+    '.topo-chip.is-selected .topo-chip-bg{fill:#16283f;stroke:#58a6ff;stroke-width:1.6}' +
+    '.topo-chip.is-offline{opacity:.55}' +
+    '.topo-chip-name{fill:#e6edf3;font-weight:500;letter-spacing:.1px}' +
+    '.topo-chip.is-offline .topo-chip-name{fill:#8b949e}' +
+    '.topo-chip-count{fill:#6e7681;font-size:10px;font-family:"JetBrains Mono",ui-monospace,monospace}' +
+    'text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}';
+  clone.insertBefore(styleEl, clone.firstChild);
+  var bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+  bg.setAttribute('x', 0); bg.setAttribute('y', 0);
+  bg.setAttribute('width', w); bg.setAttribute('height', h);
+  bg.setAttribute('fill', '#090c10');
+  clone.insertBefore(bg, styleEl.nextSibling);
   var data = new XMLSerializer().serializeToString(clone);
   var canvas = document.createElement('canvas');
   canvas.width = w*2; canvas.height = h*2;
   var ctx = canvas.getContext('2d');
   var img = new Image();
   img.onload = function() {
-    ctx.drawImage(img, 0, 0);
+    ctx.fillStyle = '#090c10';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     var a = document.createElement('a');
     a.download = 'topology.png';
     a.href = canvas.toDataURL();
@@ -3367,9 +3526,9 @@ function toggleHmiCard() {
 }
 
 function resetView() {
-  var svg = document.querySelector('#topo svg');
-  if (!svg) return;
-  d3.select('#topo svg').transition().duration(500).call(d3.zoom().transform, d3.zoomIdentity);
+  // 与双击空白/复位按钮同一语义：清拖拽偏移 + 用户 zoom 状态，
+  // 重建不回弹到旧 transform（旧实现另起 d3.zoom 只动 DOM 不动状态）。
+  _topoResetView();
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -3385,20 +3544,19 @@ document.addEventListener('keydown', function(e) {
     if (svg) {
       var el2 = document.getElementById('topo');
       var tw = el2 ? el2.clientWidth : 800, th = el2 ? el2.clientHeight : 420;
-      if (_topoZoom) d3.select('#topo svg').transition().duration(500).call(_topoZoom.transform, d3.zoomIdentity.translate(tw/2, th/2).scale(0.8));
+      if (_topoZoom) {
+        _topoUserZoomed = true; // 程序化变换也算用户视图，重建保留不回弹
+        d3.select('#topo svg').transition().duration(500).call(_topoZoom.transform, d3.zoomIdentity.translate(tw/2, th/2).scale(0.8));
+      }
     }
   }
   if (e.key === 't' || e.key === 'T') { e.preventDefault(); toggleHmiCard(); }
   if (e.key === 'Escape') {
-    // Esc 关闭详情面板并清选中（非模态 inspector 的键盘关闭路径）；
-    // 面板未开且无选中时不拦截、不重建拓扑
+    // Esc 与 X/空白同一条 closeDetail 路径；无面板无选中不拦截
     var panel = document.getElementById('detail-panel');
     if (!_topoSelectedName && !(panel && panel.classList.contains('open'))) return;
     e.preventDefault();
-    selectedNode = null;
-    _topoSelectedName = null;
     closeDetail();
-    updateTopo(topoData);
   }
 });
 
