@@ -1125,6 +1125,149 @@ class L3ExpectationGateTest(unittest.TestCase):
             frames, {"tor_timeout_mrm": True, "mrm_stop": True})
         self.assertEqual(out["failures"], [], f"honoured MRM must pass: {out['failures']}")
 
+    @staticmethod
+    def _r157_frames():
+        """⑫ r157 降级链 series：健康巡航 → 注入丢弃 → loc 不可信 → L2 → MRM 停稳。"""
+        base = {"speed": 14.0, "odd_in_odd": True, "odd_violations": (),
+                "tor_state": "ACTIVE", "tor_countdown_s": 0.0,
+                "mrm_active": False, "mrm_target_speed": 0.0,
+                "degrade_level": 0, "degrade_reason_name": "none",
+                "loc_trustworthy": True, "loc_critical": False,
+                "loc_reasons": ("ok",),
+                "fault_inject_enabled": True, "fault_inject_dropped": 0,
+                "fault_inject_topics": ("sensor/lidar",)}
+        frames = [dict(base), dict(base)]
+        # 注入开始丢弃，定位尚未转不可信（龄期阈值内）
+        frames.append({**base, "fault_inject_dropped": 20})
+        # loc 转不可信 + ODD 退出 + TOR
+        bad = {**base, "odd_in_odd": False,
+               "odd_violations": ("loc_untrustworthy", "degraded"),
+               "tor_state": "TOR_REQUESTED", "tor_countdown_s": 9.0,
+               "loc_trustworthy": False, "loc_critical": True,
+               "loc_reasons": ("lidar_stale",), "fault_inject_dropped": 60}
+        frames.append(dict(bad))
+        # degrade L2 同帧原因命中
+        frames.append({**bad, "degrade_level": 2,
+                       "degrade_reason_name": "localization_lost",
+                       "fault_inject_dropped": 120})
+        # MRM 执行并停稳，末帧定位仍不可信
+        for spd in (6.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0):
+            frames.append({**bad, "degrade_level": 2,
+                           "degrade_reason_name": "localization_lost",
+                           "tor_state": "MRM", "mrm_active": True,
+                           "speed": spd, "fault_inject_dropped": 200})
+        return frames
+
+    _R157_EXPECT = {
+        "odd_exit": True, "odd_violation": "loc_untrustworthy",
+        "tor_requested": True, "mrm_stop": True,
+        "degrade_level_min": 2, "degrade_reason": "localization_lost",
+        "loc_untrustworthy": True, "loc_reason": "lidar_stale",
+        "loc_untrustworthy_final": True,
+        "inject_topic": "sensor/lidar", "inject_dropped_min": 100,
+        "inject_causal": True, "final_speed_max_mps": 1.0,
+    }
+
+    def test_r157_degrade_chain_passes(self):
+        evaluator = load_evaluator()
+        out = evaluator._evaluate_l3_expectations(
+            self._r157_frames(), dict(self._R157_EXPECT))
+        self.assertEqual(out["failures"], [],
+                         f"r157 degrade chain must pass: {out['failures']}")
+
+    def test_r157_ineffective_injection_fails(self):
+        """注入没生效（dropped 恒 0）时即使降级链齐全也不许 PASS。"""
+        evaluator = load_evaluator()
+        frames = [{**f, "fault_inject_dropped": 0}
+                  for f in self._r157_frames()]
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("fault injection" in f for f in out["failures"]),
+                        f"ineffective injection must FAIL, got {out['failures']}")
+
+    def test_r157_no_degrade_fails(self):
+        """定位不可信但 degrade 没升 L2（旧行为：静默继续行驶）必须 FAIL。"""
+        evaluator = load_evaluator()
+        frames = [{**f, "degrade_level": 0, "degrade_reason_name": "none"}
+                  for f in self._r157_frames()]
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("degrade" in f for f in out["failures"]),
+                        f"missing L2 degrade must FAIL, got {out['failures']}")
+
+    def test_r157_wrong_loc_reason_fails(self):
+        """loc 不可信但原因不是 lidar_stale（与注入无关）必须 FAIL。"""
+        evaluator = load_evaluator()
+        frames = [{**f, "loc_reasons": ("covariance_grown",)}
+                  if f["loc_trustworthy"] is False else f
+                  for f in self._r157_frames()]
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("lidar_stale" in f for f in out["failures"]),
+                        f"wrong loc reason must FAIL, got {out['failures']}")
+
+    def test_r157_pre_degraded_causality_fails(self):
+        """开局定位就不可信、注入后才丢弃：因果不成立，必须 FAIL。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        frames[0] = {**frames[0], "loc_trustworthy": False,
+                     "loc_reasons": ("lidar_stale",)}
+        frames[1] = {**frames[1], "loc_trustworthy": False,
+                     "loc_reasons": ("lidar_stale",)}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("causality" in f for f in out["failures"]),
+                        f"pre-degraded causality must FAIL, got {out['failures']}")
+
+    def test_r157_transient_loc_flicker_before_injection_ok(self):
+        """加速期 speed_mismatch 单帧 loc 闪烁不是注入失效形态，不误杀因果。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        frames[1] = {**frames[1], "loc_trustworthy": False,
+                     "loc_reasons": ("speed_mismatch",)}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertEqual(out["failures"], [],
+                         f"transient flicker must not fail causality: "
+                         f"{out['failures']}")
+
+    def test_r157_final_creep_fails(self):
+        """MRM 停过但末帧又窜起来：末速停稳断言必须 FAIL。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        frames[-1] = {**frames[-1], "speed": 5.0}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("final speed" in f for f in out["failures"]),
+                        f"final creep must FAIL, got {out['failures']}")
+
+    def test_l3_expect_unknown_key_and_bad_type_fail(self):
+        """判据键拼错/类型错静默忽略 = 判据不存在却 PASS，必须 FAIL。"""
+        evaluator = load_evaluator()
+        out = evaluator._evaluate_l3_expectations(
+            self._r157_frames(), {"degrade_level_minn": 2})
+        self.assertTrue(any("unknown key" in f for f in out["failures"]),
+                        f"unknown key must FAIL, got {out['failures']}")
+        out = evaluator._evaluate_l3_expectations(
+            self._r157_frames(), {"degrade_level_min": "2"})
+        self.assertTrue(any("must be int" in f for f in out["failures"]),
+                        f"bad type must FAIL, got {out['failures']}")
+        out = evaluator._evaluate_l3_expectations(
+            self._r157_frames(), {"inject_dropped_min": 0})
+        self.assertTrue(any(">= 1" in f for f in out["failures"]),
+                        f"vacuous threshold must FAIL, got {out['failures']}")
+
+    def test_r157_missing_degrade_telemetry_inconclusive(self):
+        evaluator = load_evaluator()
+        frames = [{k: v for k, v in f.items()
+                   if k not in ("degrade_level", "degrade_reason_name")}
+                  for f in self._r157_frames()]
+        out = evaluator._evaluate_l3_expectations(
+            frames, {"degrade_level_min": 2})
+        self.assertTrue(any("INCONCLUSIVE" in f for f in out["failures"]),
+                        f"absent degrade telemetry must be INCONCLUSIVE, "
+                        f"got {out['failures']}")
+
     def test_no_expectation_is_noop(self):
         """未声明 l3_expect 的场景（默认路径）不得产生任何判据 —— 零影响。"""
         evaluator = load_evaluator()

@@ -132,6 +132,22 @@ FAULT_MATRIX = [
                 "**不得降级**。这正是 P2「冗余」要断言的行为：单路失效不等于定位丢失",
     },
     {
+        "id": "lidar_loss_degrade",
+        "inject": "sensor/lidar:4000",
+        "level": DEGRADE_L2,
+        "reason_names": (REASON_LOCALIZATION,),
+        "odd_violation": "loc_untrustworthy",
+        "control_mode": None,
+        "loc_reasons": ("lidar_stale",),
+        "loc_trustworthy": False,
+        "observable_via": ("degrade", "loc_integrity", "inject_ack"),
+        "note": "LiDAR 单源丢失且无可用 pose（2026-12-19 用户拍板 fail-closed）："
+                "GPS 只给速度/航向、不给位置量测，fusion 判 lidar_stale（critical）"
+                "→ loc_trustworthy=false → 去抖后置 L2/localization_lost，"
+                "**必须降级**，与 gps_loss_redundancy（冗余生效不降级）成对照。"
+                "场景面同口径见 scenarios/r157_sensor_failure.json 的 l3_expect 降级链断言",
+    },
+    {
         "id": "all_sources_lost",
         "inject": "sensor/gps:4000;sensor/lidar:4000",
         "level": DEGRADE_L2,
