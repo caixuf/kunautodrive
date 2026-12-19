@@ -14,12 +14,25 @@ export function fmtCount(v) {
   return n.toLocaleString('en-US');
 }
 
-export function fmtLatUs(v) {
+// 延迟全站统一 ms（R7：QoS/帧/图表/摘要同单位，不再 µs/ms 混排）。
+// 入参仍是后端 µs；<1ms 保留 2 位小数不丢精度（如 0.38ms）。
+export function fmtLatMs(v) {
   var us = num(v);
   if (us <= 0) return '—';
-  if (us < 1000) return Math.round(us) + 'µs';
-  if (us < 100000) return (us / 1000).toFixed(2) + 'ms';
-  return (us / 1000).toFixed(1) + 'ms';
+  var ms = us / 1000;
+  if (ms < 1) return ms.toFixed(2) + 'ms';
+  if (ms < 100) return ms.toFixed(2) + 'ms';
+  return ms.toFixed(1) + 'ms';
+}
+export function fmtLatUs(v) { return fmtLatMs(v); }
+// 图表延迟轴数值（ms，小数）：轴刻度/大字/tooltip 共用，避免整数 µs 量程。
+export function latMsValue(vUs) { return num(vUs) / 1000; }
+export function fmtMsValue(ms) {
+  var n = num(ms);
+  if (n <= 0) return '0';
+  if (n < 1) return n.toFixed(2);
+  if (n < 100) return n.toFixed(1);
+  return String(Math.round(n));
 }
 
 export function fmtHz(v) {
@@ -164,18 +177,27 @@ export function emptyState(kind, freshnessState, hasFilter) {
   return base;
 }
 
-// 图表量程：包含 p99 在内取 nice 上限，p99 不许画出图外。
+// 图表量程（R7 稳健量程）：以 p90 为主量程，尖峰不撑满量程把常态曲线压贴地。
+// 例：常态 ~486、单点尖峰 10000 时量程 ~1000，尖峰钳制到顶并由调用方标注
+// 「▲ N 点超量程 · 峰值 X 已裁剪」；持续高位（p90 本身高）量程随之抬高不误裁。
+// 返回 clipped/peak 供标注，最新值是否为尖峰由调用方明示，不许静默藏峰。
 export function chartScale(values, p99s) {
-  var vals = (values || []).map(num).filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
-  var maxV = 1;
-  if (vals.length) {
-    // 窗口自适应：以 p95 为主量程，单点尖峰不压扁曲线（超量程点绘制时钳制+标注）
-    var p95 = vals[Math.max(0, Math.min(vals.length - 2, Math.floor(vals.length * 0.95)))];
-    maxV = Math.max(p95 * 1.25, vals[vals.length - 1] * 0.35, 1);
+  // 0 是真实采样（无流量期）必须入分位，滤掉 0 会让零星尖峰把量程撑满
+  var vals = (values || []).map(num).filter(function (v) { return v >= 0; }).sort(function (a, b) { return a - b; });
+  var peak = vals.length ? vals[vals.length - 1] : 0;
+  var maxV = 1, p90 = 0;
+  if (vals.length && peak > 0) {
+    p90 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.9))];
+    var median = vals[Math.floor(vals.length / 2)];
+    // p90 为主；中位兜底；样本少时含峰值不裁；p90=0（稀疏尖峰）量程含峰
+    maxV = Math.max(p90 * 1.25, median * 2); // 无 1 地板：ms 延迟常态 <1
+    if (vals.length < 8 || p90 <= 0) maxV = Math.max(maxV, peak * 1.1);
   }
   var p99vals = (p99s || []).map(num).filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
+  var p99peak = p99vals.length ? p99vals[p99vals.length - 1] : 0;
   if (p99vals.length) {
     var p99med = p99vals[Math.floor(p99vals.length / 2)];
+    // p99 中位可抬量程但封顶 3 倍主量程，p99 尖峰同样裁剪标注不压扁 avg
     maxV = Math.max(maxV, Math.min(p99med * 1.25, maxV * 3));
   }
   var pow = Math.pow(10, Math.floor(Math.log10(maxV)));
@@ -184,7 +206,9 @@ export function chartScale(values, p99s) {
   var top = nice * pow;
   var ticks = [];
   for (var i = 0; i <= 4; i++) ticks.push((top * i) / 4);
-  return { max: top, ticks: ticks };
+  var clipped = vals.filter(function (v) { return v > top; }).length +
+    p99vals.filter(function (v) { return v > top; }).length;
+  return { max: top, ticks: ticks, clipped: clipped, peak: Math.max(peak, p99peak), p90: p90 };
 }
 
 export function fmtAxis(v) {
@@ -201,4 +225,103 @@ export function counterRate(prev, cur, elapsedSec) {
   var e = Math.max(0.05, num(elapsedSec) || 1);
   if (cur < prev) return 0; // 重启首帧不编造速率
   return (cur - prev) / e;
+}
+
+// ── R7 纯逻辑：QoS 签名 / 话题消失 / 原型安全频率表 / 帧分级 / 矩阵分组筛选 ──
+
+// QoS 渲染签名：任一展示字段变化都必须变签名（deadline/lat/subs/covered 口径
+// 全入键），签名不变才许跳过重绘；过滤词与新鲜度同入键。
+export function qosSignature(topics, freshnessState, filterText) {
+  var parts = [String(freshnessState || ''), String(filterText || '')];
+  (topics || []).filter(Boolean).forEach(function (t) {
+    parts.push([
+      t.source || '', t.topic || t.name || '', num(t.pub), num(t.del), num(t.drop),
+      num(t.deadline_violations), num(t.lat_us), num(t.p99_us), num(t.freq),
+      t.subs == null ? '?' : num(t.subs),
+      t.qos_reliability || t.reliability || '',
+    ].join(':'));
+  });
+  return parts.join('|');
+}
+
+// 图表话题消失：prev 计数器置 -1（未知）而非写 0 假零；话题回归首帧
+// counterRate(-1, x)=0 不造尖峰，消失期间不 push 假零点。
+export function chartPrevAfterSample(found, nowPub, nowDel) {
+  if (!found) return { prevPub: -1, prevDel: -1, push: false };
+  return { prevPub: num(nowPub), prevDel: num(nowDel), push: true };
+}
+
+// 话题频率表：Object.create(null) 原型键安全（话题名 __proto__/constructor
+// 不污染原型、不被吞）。
+export function buildFreqByTopic(topics) {
+  var map = Object.create(null);
+  (topics || []).filter(Boolean).forEach(function (t) {
+    map[t.topic || t.name || ''] = num(t.freq);
+  });
+  return map;
+}
+
+// 帧丢包分级（C2 报警疲劳）：按本帧丢包率分级而非有丢就整行红底；
+// ageIndex 越大（越旧）强调衰减，旧行只留左色条不整行红。
+export function frameTone(dDrop, dPub, ageIndex) {
+  var drop = num(dDrop);
+  if (drop <= 0) return { level: 'none', decayed: false };
+  var rate = drop / Math.max(1, num(dPub) + drop);
+  var level = rate >= 0.01 ? 'bad' : 'warn';
+  return { level: level, decayed: num(ageIndex) >= 3, rate: rate };
+}
+
+// 端点状态：发布端无频率=失活（可找）；订阅端无频率数据是常态，
+// 明确标 sub-nofreq 与失活区分，不冒充活跃也不误报失活。
+export function endpointState(e) {
+  var role = (e && e.role) || 'unknown';
+  var freq = num(e && e.freq);
+  if ((role === 'pub' || role === 'pubsub') && freq <= 0) return 'inactive-pub';
+  if (role === 'sub' && freq <= 0) return 'sub-nofreq';
+  if (freq > 0) return 'active';
+  return 'unknown';
+}
+
+export function filterEndpoints(list, mode) {
+  var eps = (list || []).filter(Boolean);
+  if (!mode || mode === 'all') return eps.slice();
+  return eps.filter(function (e) {
+    var st = endpointState(e);
+    if (mode === 'inactive') return st === 'inactive-pub';
+    if (mode === 'active') return st === 'active';
+    if (mode === 'sub') return e.role === 'sub' || e.role === 'pubsub';
+    return true;
+  });
+}
+
+// 进程分组：组头摘要（端点/发布/订阅/失活数）+ 默认展开策略——
+// 含失活发布端的组默认展开（问题可找），其余默认折叠，首组展开作锚点；
+// 用户手动展开/折叠（overrides: node->bool）优先于默认。
+export function groupEndpoints(list, overrides) {
+  var eps = (list || []).filter(Boolean).slice().sort(function (a, b) {
+    return String(a.node || '').localeCompare(String(b.node || '')) ||
+      String(a.topic || '').localeCompare(String(b.topic || '')) ||
+      String(a.role || '').localeCompare(String(b.role || ''));
+  });
+  var groups = [], byNode = Object.create(null);
+  eps.forEach(function (e) {
+    var node = e.node || '?';
+    var g = byNode[node];
+    if (!g) {
+      g = byNode[node] = { node: node, endpoints: [], pub: 0, sub: 0, inactive: 0, active: 0 };
+      groups.push(g);
+    }
+    g.endpoints.push(e);
+    if (e.role === 'pub' || e.role === 'pubsub') g.pub++;
+    if (e.role === 'sub' || e.role === 'pubsub') g.sub++;
+    var st = endpointState(e);
+    if (st === 'inactive-pub') g.inactive++;
+    if (st === 'active') g.active++;
+  });
+  groups.forEach(function (g, i) {
+    var def = i === 0 || g.inactive > 0;
+    g.expanded = overrides && Object.prototype.hasOwnProperty.call(overrides, g.node)
+      ? !!overrides[g.node] : def;
+  });
+  return groups;
 }

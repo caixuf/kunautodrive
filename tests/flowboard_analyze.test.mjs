@@ -1,9 +1,11 @@
 // F2 分析页纯逻辑定向测试（analyze.js）
 import assert from 'node:assert/strict';
 import {
-  fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics,
+  fmtCount, fmtLatUs, fmtLatMs, latMsValue, fmtMsValue, fmtHz, deliveryRatio, topicRisk, sortTopics,
   summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta,
   emptyState, chartScale, fmtAxis, counterRate,
+  qosSignature, chartPrevAfterSample, buildFreqByTopic,
+  frameTone, endpointState, filterEndpoints, groupEndpoints,
 } from '../tools/flowboard/js/analyze.js';
 
 let pass = 0;
@@ -15,11 +17,15 @@ t('fmtCount 万/亿/千分位', () => {
   assert.equal(fmtCount(123456789), '1.23亿');
   assert.equal(fmtCount('x'), '0');
 });
-t('fmtLatUs 单位换算', () => {
+t('fmtLatMs 全站统一 ms（R7）', () => {
   assert.equal(fmtLatUs(0), '—');
-  assert.equal(fmtLatUs(283), '283µs');
-  assert.equal(fmtLatUs(28313), '28.31ms');
-  assert.equal(fmtLatUs(250000), '250.0ms');
+  assert.equal(fmtLatUs(283), '0.28ms');
+  assert.equal(fmtLatMs(381), '0.38ms');
+  assert.equal(fmtLatMs(28313), '28.31ms');
+  assert.equal(fmtLatMs(250000), '250.0ms');
+  assert.equal(latMsValue(35794), 35.794);
+  assert.equal(fmtMsValue(35.794), '35.8');
+  assert.equal(fmtMsValue(0.381), '0.38');
 });
 t('fmtHz', () => {
   assert.equal(fmtHz(0), '0');
@@ -96,14 +102,27 @@ t('emptyState 诚实文案分态', () => {
   assert.match(emptyState('frames', 'disconnected', false).hint, /断开/);
   assert.match(emptyState('charts', 'demo', false).hint, /演示数据不产生真实/);
 });
-t('chartScale 含 p99 不出图', () => {
-  const s = chartScale([10, 20], [28313]);
-  assert.ok(s.max < 28313); // p99 尖峰钳制，不压扁 avg
+t('chartScale 稳健量程尖峰裁剪（R7）', () => {
+  const s = chartScale([10, 20], [28.313]);
+  assert.ok(s.max >= 20);
   assert.equal(s.ticks.length, 5);
   assert.equal(s.ticks[4], s.max);
   assert.equal(chartScale([], []).max, 1);
   assert.ok(chartScale([94], []).max >= 94);
-  assert.ok(chartScale([35, 40, 30], [200000]).max < 1000); // p99 尖峰不压扁
+  // 486 常态 + 10000 尖峰：量程不被撑到 10k，尖峰计数裁剪并报峰值
+  const spike = chartScale([...Array(59).fill(486), 10000], []);
+  assert.ok(spike.max <= 1000, 'max=' + spike.max);
+  assert.equal(spike.clipped, 1);
+  assert.equal(spike.peak, 10000);
+  // 持续高位不误裁
+  const sustained = chartScale(Array(60).fill(9000), []);
+  assert.ok(sustained.max >= 9000);
+  assert.equal(sustained.clipped, 0);
+  // 零流量期占多数时 0 入分位，量程不被零星高值撑满
+  const zeroHeavy = chartScale([...Array(40).fill(0), ...Array(19).fill(486), 10000], []);
+  assert.ok(zeroHeavy.max <= 1000, 'zeroHeavy max=' + zeroHeavy.max);
+  // p99 尖峰（ms）不压扁 avg
+  assert.ok(chartScale([0.035, 0.04, 0.03], [200]).max < 1);
 });
 t('fmtAxis', () => {
   assert.equal(fmtAxis(28313), '28.3k');
@@ -144,3 +163,76 @@ t('R2 反例：摘要超额不抵消/风险按比率/原型键/lat抖动', () =>
   assert.deepEqual(frameDelta(null, null), {dPub:0,dDel:0,dDrop:0,reset:false});
   console.log('ok - R6 covered/null');
 }
+
+// ── R7 回归：签名键 / 消失不写假零 / 原型安全 / 帧分级 / 矩阵分组筛选 ──
+t('R7 qosSignature 任一展示字段变化都变签名', () => {
+  const base = [{ topic: 'a/b', pub: 100, del: 90, drop: 1, deadline_violations: 0, lat_us: 500, p99_us: 900, freq: 10, subs: 1 }];
+  const sig = qosSignature(base, 'live', '');
+  assert.equal(qosSignature(base.map(x => ({ ...x })), 'live', ''), sig);
+  for (const patch of [
+    { deadline_violations: 1 }, { lat_us: 501 }, { p99_us: 901 }, { subs: 2 },
+    { subs: null }, { drop: 2 }, { freq: 11 }, { source: 's2' },
+  ]) {
+    assert.notEqual(qosSignature([{ ...base[0], ...patch }], 'live', ''), sig, JSON.stringify(patch));
+  }
+  assert.notEqual(qosSignature(base, 'stale', ''), sig);
+  assert.notEqual(qosSignature(base, 'live', 'a/'), sig);
+});
+t('R7 话题消失不写假零、回归不造尖峰', () => {
+  assert.deepEqual(chartPrevAfterSample(false, 0, 0), { prevPub: -1, prevDel: -1, push: false });
+  assert.deepEqual(chartPrevAfterSample(true, 500, 450), { prevPub: 500, prevDel: 450, push: true });
+  const gone = chartPrevAfterSample(false, 0, 0);
+  assert.equal(counterRate(gone.prevPub, 5000, 1), 0); // 回归首帧速率 0
+});
+t('R7 buildFreqByTopic 原型键安全', () => {
+  const m = buildFreqByTopic([
+    { topic: '__proto__', freq: 7 }, { topic: 'constructor', freq: 3 }, { topic: 'a/b', freq: 10 }, null,
+  ]);
+  assert.equal(m['__proto__'], 7);
+  assert.equal(m['constructor'], 3);
+  assert.equal(m['a/b'], 10);
+  assert.equal({}.polluted, undefined);
+});
+t('R7 frameTone 分级与衰减', () => {
+  assert.equal(frameTone(0, 1000, 0).level, 'none');
+  assert.equal(frameTone(11, 1649, 0).level, 'warn'); // 0.66% 不整行红
+  assert.equal(frameTone(50, 1000, 0).level, 'bad');
+  assert.equal(frameTone(50, 1000, 0).decayed, false);
+  assert.equal(frameTone(50, 1000, 3).decayed, true); // 旧行衰减
+});
+t('R7 endpointState/filterEndpoints 失活可找、订阅空轨区分', () => {
+  const eps = [
+    { node: 'a', topic: 't1', role: 'pub', freq: 0 },
+    { node: 'a', topic: 't2', role: 'sub', freq: 0 },
+    { node: 'b', topic: 't3', role: 'pub', freq: 20 },
+    { node: 'b', topic: 't4', role: 'pubsub', freq: 0 },
+  ];
+  assert.equal(endpointState(eps[0]), 'inactive-pub');
+  assert.equal(endpointState(eps[1]), 'sub-nofreq');
+  assert.equal(endpointState(eps[2]), 'active');
+  assert.deepEqual(filterEndpoints(eps, 'inactive').map(e => e.topic), ['t1', 't4']);
+  assert.deepEqual(filterEndpoints(eps, 'active').map(e => e.topic), ['t3']);
+  assert.equal(filterEndpoints(eps, 'all').length, 4);
+  assert.equal(filterEndpoints(null, 'inactive').length, 0);
+});
+t('R7 groupEndpoints 默认展开策略与手动覆盖', () => {
+  const eps = [
+    { node: 'zeta', topic: 't1', role: 'pub', freq: 10 },
+    { node: 'alpha', topic: 't2', role: 'sub', freq: 0 },
+    { node: 'mid', topic: 't3', role: 'pub', freq: 0 },
+    { node: 'zeta', topic: 't4', role: 'sub', freq: 0 },
+  ];
+  const g = groupEndpoints(eps, null);
+  assert.deepEqual(g.map(x => x.node), ['alpha', 'mid', 'zeta']); // 排序不改原数组
+  assert.equal(eps[0].node, 'zeta');
+  assert.equal(g[0].expanded, true); // 首组锚点
+  assert.equal(g[1].expanded, true); // 含失活发布默认展开
+  assert.equal(g[1].inactive, 1);
+  assert.equal(g[2].expanded, false); // 健康组默认折叠
+  const g2 = groupEndpoints(eps, { zeta: true, mid: false });
+  assert.equal(g2[2].expanded, true); // 手动覆盖优先
+  assert.equal(g2[1].expanded, false);
+  const gp = groupEndpoints([{ node: '__proto__', topic: 't', role: 'pub', freq: 1 }], null);
+  assert.equal(gp.length, 1); assert.equal(gp[0].node, '__proto__');
+});
+console.log(`flowboard_analyze R7: ${pass} pass / 0 fail`);

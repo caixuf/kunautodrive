@@ -669,6 +669,28 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .frame-line .f-delta{font-weight:700}
 .frame-line.silent{opacity:.55}
 .frame-line.drop-hit{background:rgba(248,81,73,.07)}
+/* R7 C2 帧分级：warn 琥珀左条、bad 红底+左条、旧行衰减只留左条 */
+.frame-line.drop-warn{box-shadow:inset 3px 0 0 #d29922}
+.frame-line.drop-bad{background:rgba(248,81,73,.10);box-shadow:inset 3px 0 0 #f85149}
+.frame-line.drop-decayed{background:transparent}
+.frame-line.drop-warn.drop-decayed{box-shadow:inset 3px 0 0 rgba(210,153,34,.45)}
+.frame-line.drop-bad.drop-decayed{box-shadow:inset 3px 0 0 rgba(248,81,73,.55)}
+/* R7 C3 矩阵分组/失活/空轨道/频率列留白（不贴右缘） */
+.matrix-toolbar{display:flex;gap:6px;align-items:center;padding:6px 12px 0;flex-wrap:wrap}
+.matrix-toolbar select{background:#0d1117;color:#c9d1d9;border:1px solid#252d3a;padding:3px 8px;border-radius:4px;font-size:10px}
+.matrix-toolbar button{padding:3px 10px;font-size:10px}
+.matrix-toolbar .hint{font-size:10px;color:#484f58}
+.inc-table tr.matrix-group{cursor:pointer;background:#10161f}
+.inc-table tr.matrix-group td{font-weight:700;color:#e6edf3;padding:6px 8px;border-bottom:1px solid#1c2431}
+.inc-table tr.matrix-group:hover td{background:#141c28}
+.inc-table tr.matrix-group.has-inactive td{color:#ffb4ab;box-shadow:inset 3px 0 0 #f85149}
+.inc-table tr.inactive-pub td{background:rgba(248,81,73,.05)}
+.inc-table td.freq-cell,.inc-table th.freq-head{padding-right:16px}
+.inc-table td.freq-cell{min-width:168px}
+.freq-text{display:inline-block;min-width:76px;text-align:right}
+.freq-bar.sub-empty{background:repeating-linear-gradient(45deg,#161b22 0 4px,#1c2431 4px 8px);border:1px dashed #2b3648}
+.freq-bar.inactive{background:rgba(248,81,73,.14);border:1px solid rgba(248,81,73,.4)}
+.matrix-filter-empty{color:#8b949e;padding:12px!important}
 #charts{display:flex;gap:12px;flex-wrap:wrap;padding:10px 12px 12px}
 .chart-box{height:260px;flex:1 1 min(280px,100%)}
 body[data-freshness="stale"] .analyze-card{box-shadow:inset 3px 0 0 #d29922}

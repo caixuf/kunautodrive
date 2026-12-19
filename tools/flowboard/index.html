@@ -127,7 +127,7 @@
       <div class="mini-stat"><div class="val" id="m-pub">0</div><div class="lbl">已发布</div></div>
       <div class="mini-stat"><div class="val" id="m-del">0</div><div class="lbl">已投递</div></div>
       <div class="mini-stat"><div class="val" id="m-drop">0</div><div class="lbl">丢弃</div></div>
-      <div class="mini-stat"><div class="val" id="m-lat">0</div><div class="lbl">延迟 µs</div></div>
+      <div class="mini-stat"><div class="val" id="m-lat">0</div><div class="lbl">延迟 ms</div></div>
     </div></div>
   </div>
 
@@ -212,6 +212,17 @@
 
   <div class="card ws-block ws-analyze analyze-card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:#bc8cff"></span>进程 / 话题矩阵</h2><span class="analyze-badge" id="matrix-badge"></span><span class="toggle">▼</span></div>
     <div class="analyze-summary" id="matrix-summary"></div>
+    <div class="matrix-toolbar">
+      <select id="matrix-filter" onchange="flowboard.onMatrixFilterChange()" title="端点筛选">
+        <option value="all" selected>全部端点</option>
+        <option value="inactive">仅失活发布端</option>
+        <option value="active">仅活跃端点</option>
+        <option value="sub">仅订阅端</option>
+      </select>
+      <button type="button" onclick="flowboard.setMatrixExpandedAll(true)">展开全部进程</button>
+      <button type="button" onclick="flowboard.setMatrixExpandedAll(false)">折叠全部进程</button>
+      <span class="hint">默认展开含失活发布端的进程与首个进程，点组头折叠/展开</span>
+    </div>
     <div class="analyze-scroll analyze-scroll-matrix" id="process-topics"></div></div>
 
   <div class="card ws-block ws-observe" id="scene3d-card"><div class="card-header" onclick="flowboard.toggleCard(this)" style="flex-wrap:wrap;gap:6px 8px"><h2 style="flex-shrink:0"><span class="dot" style="background:#3fb950"></span>场景视图</h2><div style="display:flex;align-items:center;gap:4px;margin-left:auto" id="scene-view-btns" onclick="event.stopPropagation()"><button class="toggle-btn active" data-view="3d" onclick="flowboard.switchSceneView('3d')" style="padding:4px 12px;font-size:11px">3D</button><button class="toggle-btn" data-view="bev" onclick="flowboard.switchSceneView('bev')" style="padding:4px 12px;font-size:11px">BEV</button></div><div style="display:flex;align-items:center;gap:4px" onclick="event.stopPropagation()"><select id="perf-tier-select" onchange="flowboard.onPerfTierChange(this.value)" title="渲染画质 / 性能档位" style="background:#0d1117;color:#c9d1d9;border:1px solid #252d3a;padding:3px 6px;border-radius:4px;font-size:10px"><option value="high">🎬 极高画质 (全特效+GTAO)</option><option value="medium" selected>✨ 均衡画质 (璀璨车灯+高帧率)</option><option value="low">⚡ 极速模式 (直接渲染+省电)</option></select><select id="env-lighting" onchange="flowboard.setEnvironment()" title="时段"><option value="dawn">拂晓/日出</option><option value="day" selected>正午/白天</option><option value="afternoon">午后暖阳</option><option value="dusk">黄昏/晚霞</option><option value="night">夜晚/星空</option></select><select id="env-weather" onchange="flowboard.setEnvironment()" title="天气"><option value="clear" selected>晴朗万里</option><option value="cloudy">多云层云</option><option value="overcast">阴天遮蔽</option><option value="rain">细雨中雨</option><option value="storm">雷暴狂风</option><option value="snow">鹅毛大雪</option><option value="fog">浓雾弥漫</option><option value="sandstorm">沙尘风暴</option></select></div><div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap" id="cam-mode-btns" onclick="event.stopPropagation()"><button class="toggle-btn active" data-cam="chase" onclick="flowboard.setCameraMode('chase');_updateCamBtns(this)" title="追逐视角" style="padding:4px 10px;font-size:11px">尾随</button><button class="toggle-btn" data-cam="top" onclick="flowboard.setCameraMode('top');_updateCamBtns(this)" title="俯视" style="padding:4px 10px;font-size:11px">俯视</button><button class="toggle-btn" data-cam="orbit" onclick="flowboard.setCameraMode('orbit');_updateCamBtns(this)" title="自由轨道（拖拽旋转/滚轮缩放）" style="padding:4px 10px;font-size:11px">自由</button><button class="toggle-btn" data-cam="driver" onclick="flowboard.setCameraMode('driver');_updateCamBtns(this)" title="驾驶员视角" style="padding:4px 10px;font-size:11px">第一人称</button><button class="toggle-btn" data-cam="front" onclick="flowboard.setCameraMode('front');_updateCamBtns(this)" title="前保险杠" style="padding:4px 10px;font-size:11px">车头</button><button class="toggle-btn" data-cam="map" onclick="flowboard.setCameraMode('map');_updateCamBtns(this)" title="鸟瞰地图（拖拽平移/滚轮缩放）" style="padding:4px 10px;font-size:11px">地图</button><button class="toggle-btn" data-cam="bev" onclick="flowboard.setCameraMode('bev');_updateCamBtns(this)" title="BEV 正交鸟瞰（车头朝上，复用 3D 场景）" style="padding:4px 10px;font-size:11px">BEV</button><button class="toggle-btn" onclick="flowboard.resetMapView()" title="回到自车（地图模式拖远后用）" style="padding:4px 8px;font-size:12px">⟳</button><button class="toggle-btn" id="scene3d-fullpage-btn" onclick="flowboard.toggleSceneFullpage()" title="3D 独占整页 (F)" style="padding:4px 10px;font-size:11px"><svg class="ic" aria-hidden="true"><use href="#i-maximize"/></svg> 独占整页</button></div><span class="toggle" style="align-self:flex-start">▼</span></div>
