@@ -102,6 +102,26 @@ _OFF_CONTENT_FLICKER_MAX_FRAMES = 1
 # 联合坏帧占比 >=50%），真实闪烁密度约 6/75。
 _OFF_JOINT_FLICKER_MAX_RUN = 2
 _OFF_JOINT_FLICKER_MAX_DENSITY = 0.5
+# ⑫ R17 容忍界跨段/窗口/区间聚合：聚合容忍按 TOR 段
+# 发放时切段即放大（1 帧 ACTIVE 切三段、每段吃满
+# +2.5s，10s 倒计时约 3s 走完）；生产者重入 TOR 时
+# countdown 重置到配置值，续段入口承接旧值本身即与
+# 生产者语义矛盾。OFF 密度按整段算可被尾部好帧稀释
+# （局部交替回退 + 40 帧好尾巴），密度须按滑动窗口
+# 判；真实闪烁约 6/75、窗口 16 内至多约 4 坏帧，
+# 窗口界取 8 帧 >=4 / 16 帧 >=5 留余量，长段整体
+# 密度 >15%（真实约 8%）同判。settle 跨度只看首尾
+# 端点时同刻样本 + OFF 晚到、中间空洞/时基倒退都
+# 能冒充保持时长：停稳证据须区间完整——时基单调
+# （单步倒退 >1s 或多次倒退判无据）、相邻间隔
+# <=1.0s（名义采样 0.25s 的 4 倍）、覆盖跨度
+# （每间隔至多计 0.5s）>=0.75s。
+_TOR_COUNTDOWN_REENTRY_TOL_S = 0.5
+_MRM_SETTLE_MAX_GAP_S = 1.0
+_MRM_SETTLE_COVER_CAP_S = 0.5
+_OFF_JOINT_FLICKER_WINDOWS = ((8, 4), (16, 5))
+_OFF_JOINT_FLICKER_LONG_MIN_FRAMES = 32
+_OFF_JOINT_FLICKER_LONG_MAX_DENSITY = 0.15
 
 
 def _valid_float_domain(value, lo: float, hi: float) -> float | None:
@@ -3364,6 +3384,31 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         _settle_span = (
                             _settle_times[-1]
                             - _settle_times[0])
+                        # ⑫ R17 区间完整性：首尾跨度不证明
+                        # 保持——同刻样本 + OFF 晚到 0.75s、
+                        # 中间 100s 空洞、内点时基倒退曾
+                        # 全 PASS。时基须单调（单步倒退
+                        # >1s 或 >=2 步倒退判无据，单帧
+                        # 墙钟抖动容忍）、相邻间隔
+                        # <=1.0s、覆盖跨度（每间隔至多计
+                        # 0.5s，空洞不计入保持时长）
+                        # >=0.75s。
+                        _settle_dts = [
+                            b - a for a, b in zip(
+                                _settle_times,
+                                _settle_times[1:])]
+                        _settle_cover = sum(
+                            min(d, _MRM_SETTLE_COVER_CAP_S)
+                            for d in _settle_dts if d > 0)
+                        if _settle_dts and (
+                                min(_settle_dts) < -1.0
+                                or sum(1 for d in _settle_dts
+                                       if d < 0) >= 2
+                                or max(_settle_dts)
+                                > _MRM_SETTLE_MAX_GAP_S
+                                or _settle_cover
+                                < _MRM_SETTLE_MIN_SPAN_S):
+                            _settle_time_bad = True
                     elif any(t is not None
                              for t in _settle_times):
                         _settle_time_bad = True
@@ -3601,7 +3646,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     "process during the sampling hole is "
                     "unproven")
             elif sum(1 for d in _dts if d < 0) >= 3 \
-                    or _span < -1.0:
+                    or _span < -1.0 or min(_dts) < -1.0:
                 _agg = (
                     "INCONCLUSIVE [l3_tor_countdown_process]: "
                     "TOR frame timebase runs backwards in "
@@ -3681,6 +3726,110 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
         if _agg:
             failures.append(_agg)
             break
+    # ⑫ R17 countdown 跨段聚合 + 重入重置语义：聚合
+    # 容忍只给一份，不按 TOR 段数重复发放——1 帧
+    # ACTIVE 切开三段、每段总降幅吃满跨度+2.5s 时
+    # 10s 倒计时约 3s 走完曾 PASS。全部 TOR 段总降幅
+    # 与首末 TOR 帧总跨度（无时基按名义采样间隔数）
+    # 对账；时基跨段半缺席判过程无据。生产者重入
+    # TOR 时 countdown 重置到配置值：后续段入口不得
+    # 低于首段入口减容忍（容忍随入段采样间隔放大，
+    # 稀疏采样首样本可已走掉一个间隔），续段承接
+    # 旧值继续走与生产者语义矛盾，慢速续走同判。
+    if len(_seg_bounds) > 1:
+        _seg_cds = []
+        _seg_times = []
+        _cds_ok = True
+        for _lo, _hi in _seg_bounds:
+            _cds = [_valid_float_domain(
+                series[_k].get("tor_countdown_s"), 0.0,
+                _TOR_COUNTDOWN_MAX_S)
+                for _k in range(_lo, _hi + 1)]
+            if any(c is None for c in _cds):
+                _cds_ok = False
+                break
+            _seg_cds.append(_cds)
+            _seg_times.append([
+                _frame_time(series[_k])
+                for _k in range(_lo, _hi + 1)])
+        if _cds_ok:
+            _cross = None
+            _first_entry = _seg_cds[0][0]
+            for _s in range(1, len(_seg_bounds)):
+                _lo = _seg_bounds[_s][0]
+                _gap_allow = _TOR_COUNTDOWN_REENTRY_TOL_S
+                _t_entry = _frame_time(series[_lo])
+                _t_before = _frame_time(series[_lo - 1]) \
+                    if _lo > 0 else None
+                if _t_entry is not None \
+                        and _t_before is not None:
+                    _gap_allow = max(
+                        _gap_allow, _t_entry - _t_before)
+                if _seg_cds[_s][0] < _first_entry \
+                        - _gap_allow - 1e-6:
+                    _cross = (
+                        "L3 TOR: TOR segment starting at "
+                        f"frame {_lo} entered at countdown "
+                        f"{_seg_cds[_s][0]:.2f}s, below the "
+                        f"first TOR entry {_first_entry:.2f}s "
+                        f"minus {_gap_allow:.2f}s tolerance — "
+                        "producer resets countdown to the "
+                        "configured value on TOR re-entry, a "
+                        "segment continuing the previous "
+                        "countdown is spliced telemetry")
+                    break
+            if _cross is None:
+                _sum_drop = sum(c[0] - c[-1]
+                                for c in _seg_cds)
+                _all_times = [t for seg in _seg_times
+                              for t in seg]
+                if all(t is not None for t in _all_times):
+                    _total_span = (_seg_times[-1][-1]
+                                   - _seg_times[0][0])
+                    if _sum_drop > max(_total_span, 0.0) \
+                            + _TOR_COUNTDOWN_AGGREGATE_TOL_S \
+                            + 1e-6:
+                        _cross = (
+                            "L3 TOR: countdown aggregate "
+                            f"drop {_sum_drop:.2f}s across "
+                            f"{len(_seg_bounds)} TOR "
+                            f"segments over {_total_span:.2f}s "
+                            "total timebase span exceeds span "
+                            f"+ {_TOR_COUNTDOWN_AGGREGATE_TOL_S:g}s "
+                            "single tolerance — aggregate "
+                            "tolerance must not be re-issued "
+                            "per segment, timeout is unproven")
+                elif any(t is not None for t in _all_times):
+                    _cross = (
+                        "INCONCLUSIVE "
+                        "[l3_tor_countdown_process]: TOR "
+                        "segments carry timestamps on only "
+                        "some segments — cross-segment "
+                        "countdown rate is unproven")
+                else:
+                    _intervals = (_seg_bounds[-1][1]
+                                  - _seg_bounds[0][0])
+                    if _sum_drop > \
+                            _TOR_COUNTDOWN_NOMINAL_DT_S \
+                            * _intervals \
+                            + _TOR_COUNTDOWN_AGGREGATE_TOL_S \
+                            + 1e-6:
+                        _cross = (
+                            "L3 TOR: countdown aggregate "
+                            f"drop {_sum_drop:.2f}s across "
+                            f"{len(_seg_bounds)} "
+                            "untimestamped TOR segments over "
+                            f"{_intervals} intervals exceeds "
+                            "nominal "
+                            f"{_TOR_COUNTDOWN_NOMINAL_DT_S:g}s"
+                            "/frame + "
+                            f"{_TOR_COUNTDOWN_AGGREGATE_TOL_S:g}s "
+                            "single tolerance — aggregate "
+                            "tolerance must not be re-issued "
+                            "per segment, timeout is "
+                            "unproven")
+            if _cross:
+                failures.append(_cross)
     # ⑫ R15 tor_timeout 语义绑倒计时证据：声明超时进 MRM
     # 须有 TOR->MRM 转移、转移前 countdown 近耗尽、且该
     # TOR 段自新鲜 countdown（>2.5s）连续走完（跳变/冻结
@@ -4643,11 +4792,32 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 _bad = [i for i in range(
                     _off_after_mrm, len(series)) if _off_bad(i)]
                 _off_len = len(series) - _off_after_mrm
+                # ⑫ R17 密度窗口化：整段密度可被尾部好帧
+                # 稀释（局部交替回退 + 40 帧好尾巴曾
+                # PASS），联合坏帧密度按滑动窗口判
+                # （8 帧 >=4 / 16 帧 >=5，真实闪烁约
+                # 6/75 且窗口 16 内至多约 4）；长段整体
+                # 密度 >20% 同判，短段坏帧占比 >=40%
+                # 不靠段长门槛放行。
+                _bad_set = set(_bad)
+                _window_bad = any(
+                    sum(1 for i in range(
+                        _off_after_mrm + _w0,
+                        _off_after_mrm + _w0 + _wlen)
+                        if i in _bad_set) >= _wmax
+                    for _wlen, _wmax
+                    in _OFF_JOINT_FLICKER_WINDOWS
+                    for _w0 in range(
+                        0, _off_len - _wlen + 1))
                 if _max_bad_run(_bad) \
                         > _OFF_JOINT_FLICKER_MAX_RUN \
-                        or (_off_len >= 8 and len(_bad) >= 4
+                        or _window_bad \
+                        or (len(_bad) >= 3 and _off_len
+                            and len(_bad) / _off_len >= 0.4) \
+                        or (_off_len
+                            >= _OFF_JOINT_FLICKER_LONG_MIN_FRAMES
                             and len(_bad) / _off_len
-                            >= _OFF_JOINT_FLICKER_MAX_DENSITY):
+                            > _OFF_JOINT_FLICKER_LONG_MAX_DENSITY):
                     failures.append(
                         "L3 terminal continuity: degrade/ODD "
                         f"content rolled back at frames {_bad} "
