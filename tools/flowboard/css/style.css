@@ -942,3 +942,38 @@ body[data-freshness="demo"] .ops-node-chip.is-off{
   line-height:1.6;background:#0c1320}
 .perf-chip{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .perf-sel{max-width:min(320px,60vw)}
+
+/* ── R6 评审修复（F3/F4）── */
+/* C1 下排黑空档消除：最近输出上移贴任务面板（左列纵向栈），
+   三列等高 stretch 对齐底边；节点/话题/最近输出内容纵向
+   分布填满面板，不留列下黑档、面板内不堆空黑。 */
+.ws-operate .ops-cols{align-items:stretch}
+.ops-col-stack{display:flex;flex-direction:column;gap:12px;min-width:0}
+.ops-col-stack .ops-recent{flex:1}
+#ops-recent-output{display:flex;flex-direction:column;flex:1;justify-content:space-between}
+#ops-node-summary,#ops-topic-summary{flex:1;justify-content:space-between}
+@media (max-width:1100px){
+  #ops-node-summary,#ops-topic-summary,#ops-recent-output{justify-content:flex-start}
+  .ops-col-stack .ops-recent{flex:none}
+}
+/* 侧栏开始训练禁用态与模态框同口径去饱和灰化（状态未知不亮蓝） */
+#training-card button.primary[disabled]{
+  background:#232a33;border-color:#30363d;color:#8b949e;box-shadow:none;
+  filter:saturate(.15);opacity:.75;cursor:not-allowed}
+/* toast 不遮 modal-footer 提示：本刀模态框打开时 toast 上移，
+   底边在 footer 之上（footer 高约 64–80px，留 112px）。 */
+body:has(#training-modal.show,#ops-modal.show) #toast{
+  bottom:112px;z-index:120;max-width:min(640px,92vw)}
+/* C3 小窗半截字段明确截断线：modal-body 下缘渐隐加深 +
+   footer 顶边提亮带投影，半截字段淡出在截断线前。
+   （不用滚动吸附：打开聚焦会吸附滚动把说明顶出首屏。） */
+.modal-body{
+  -webkit-mask-image:linear-gradient(180deg,transparent 0,#000 14px,#000 calc(100% - 34px),transparent 100%);
+  mask-image:linear-gradient(180deg,transparent 0,#000 14px,#000 calc(100% - 34px),transparent 100%)}
+.modal-footer{border-top:1px solid #2a4a7a;box-shadow:0 -10px 18px rgba(0,0,0,.45)}
+/* F4 Top5 首行 PID 不截断：名称列放宽到容下长名+7 位 PID，
+   条形区让位（min-width 收窄），超长名仍省略+title 全文。 */
+.perf-top-row .nm{flex:0 1 168px}
+.perf-top-bar{min-width:24px}
+/* 节点面板脚注不独占底部空黑：与各行纵向均布 */
+#ops-node-summary .ops-panel-foot{margin-top:0}

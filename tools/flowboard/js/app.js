@@ -4204,6 +4204,12 @@ function _syncActionButtons() {
   setBtn('train-start-btn', !_trainKnown || trainRunning || _execUnknown.train,
     _execUnknown.train ? '上次提交结果未知，刷新确认状态前禁用重复提交'
       : (!_trainKnown ? '训练状态未知，已禁用开始训练（先刷新状态）' : '训练运行中，不能重复启动'));
+  // R6 侧栏「开始训练」与模态框开始按钮同口径同步外观/禁用态：
+  // 状态未知/查询失败/运行中/结果未知时去饱和禁用，不亮蓝误导
+  // （入口仍可从运维瓷砖打开控制台，侧栏刷新钮不受影响）。
+  setBtn('sidebar-train-btn', !_trainKnown || trainRunning || _execUnknown.train,
+    _execUnknown.train ? '上次提交结果未知，刷新确认状态前禁用开始训练'
+      : (!_trainKnown ? '训练状态未知/查询失败，已禁用开始训练（先点右侧刷新确认）' : '训练运行中，不能重复启动'));
   var hint = document.getElementById('train-hint');
   if (hint) hint.textContent = _execUnknown.train
     ? '上次提交结果未知：已禁用重复提交，点「刷新状态」确认后再操作。'
@@ -4594,7 +4600,7 @@ async function refreshTrainingStatus() {
     _trainErrDetail = err.detail || err.message || '';
     var st = document.getElementById('train-status');
     if (st) { st.textContent = '查询失败'; st.className = 'value tone-crit'; }
-    _setModalState('train-modal-state', '训练：状态查询失败', 'crit');
+    _setModalState('train-modal-state', '训练：状态查询失败 · 任务模型：未知', 'crit');
     _setTileStatus('ops-tile-training', '— 见任务状态', 'idle');
     _setErrDetail('train', _trainErrDetail);
     var models = document.getElementById('train-models');

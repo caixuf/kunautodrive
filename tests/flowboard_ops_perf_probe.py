@@ -137,6 +137,12 @@ def main():
               page.eval_on_selector("#train-start-btn", "e => e.disabled"))
         check("partial-shape modal state failed",
               "查询失败" in page.inner_text("#train-modal-state"))
+        check("R6 C2 failure title task-model unknown caliber",
+              "任务模型：未知" in page.inner_text("#train-modal-state"))
+        check("R6 sidebar train disabled+desaturated when status unknown",
+              page.eval_on_selector("#sidebar-train-btn", "e => e.disabled") and
+              "saturate(0.15)" in page.eval_on_selector(
+                  "#sidebar-train-btn", "e => getComputedStyle(e).filter"))
         check("tile converged short",
               page.inner_text("#ops-tile-training").strip() == "— 见任务状态")
 
@@ -149,6 +155,8 @@ def main():
             page.wait_for_timeout(300)
         check("valid idle start enabled",
               not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+        check("R6 sidebar train enabled when known idle",
+              not page.eval_on_selector("#sidebar-train-btn", "e => e.disabled"))
         page.evaluate("""() => { const s=document.getElementById('train-init');
             const o=document.createElement('option'); o.value='ghost'; o.textContent='ghost';
             s.appendChild(o); s.value='ghost';
@@ -407,6 +415,75 @@ def main():
                 page.wait_for_timeout(300)
             check(f"R5 ops shape {body} refresh re-enables",
                   not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
+        # R6 ops jobs[x].error：与 ok/running 并存判未知；仅
+        # running:false 无 ok 才明确拒绝可重试，不忽略报成功
+        state["ops_run"] = ("json", {"ok": True, "jobs": {
+            "bag_replay": {"running": True, "error": "boom"},
+            "learning_loop": {"running": False}}})
+        n0 = state["counts"].get("ops/run", 0)
+        page.click("#ops-bag-start-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        state["ops_down_on_post"] = True
+        nt0 = len(page.evaluate("window.__toasts"))
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            ts = page.evaluate("window.__toasts")
+            if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
+               page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        check("R6 ops jobs error+ok+running unknown disables, no success",
+              page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled") and
+              "已受理" not in page.inner_text("#toast"))
+        page.evaluate("flowboard.startBagReplay()")
+        page.wait_for_timeout(300)
+        check("R6 ops jobs error direct handler no 2nd POST",
+              state["counts"].get("ops/run", 0) == n0 + 1 and
+              page.eval_on_selector("#ops-confirm", "e => e.hidden"))
+        # toast 不遮 footer 提示：模态框打开时 toast 底边在 footer 之上
+        toast_geo = page.evaluate("""() => {
+            const t = document.getElementById('toast');
+            t.textContent = '操作结果未知（可能已执行），正在刷新状态确认；确认前已禁用重复提交';
+            t.classList.add('show');
+            const tr = t.getBoundingClientRect();
+            const fr = document.querySelector('#ops-modal .modal-footer').getBoundingClientRect();
+            const body = document.querySelector('#ops-modal .modal-body');
+            return { toastBottom: tr.bottom, footerTop: fr.top,
+                     snap: getComputedStyle(body).scrollSnapType,
+                     mask: getComputedStyle(body).maskImage || '' };
+          }""")
+        check("R6 toast above modal footer hint, no overlap",
+              toast_geo["toastBottom"] <= toast_geo["footerTop"])
+        print("DIAG toast_geo", toast_geo, flush=True)
+        check("R6 C3 truncation fade, no snap jump",
+              toast_geo["snap"] == "none" and
+              "linear-gradient" in toast_geo["mask"] and
+              ("34px" in toast_geo["mask"] or "transparent" in toast_geo["mask"]))
+        state["ops_down_on_post"] = False
+        state["ops_status_code"] = 200
+        page.evaluate("flowboard.refreshOpsStatus()")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        check("R6 ops jobs error refresh re-enables",
+              not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
+        # rejected 口径：running:false + error + 无 ok = 明确拒绝，可重试
+        state["ops_run"] = ("json", {"jobs": {
+            "bag_replay": {"running": False, "error": "boom"},
+            "learning_loop": {"running": False}}})
+        page.click("#ops-bag-start-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        page.click("#ops-confirm-ok"); page.wait_for_timeout(900)
+        check("R6 ops jobs error rejected not unknown, retry allowed",
+              "操作失败" in page.inner_text("#toast") and
+              not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
+        page.evaluate("flowboard.startBagReplay()"); page.wait_for_timeout(300)
+        check("R6 ops rejected confirm reopens for retry",
+              not page.eval_on_selector("#ops-confirm", "e => e.hidden"))
+        page.keyboard.press("Escape"); page.wait_for_timeout(300)
         # R5 ops 确认执行前复检：确认期间 bag 转 running，accept 不发 POST
         state["ops_run"] = ("json", {"ok": True, "message": "ok"})
         page.click("#ops-bag-start-btn"); page.wait_for_timeout(300)
@@ -474,6 +551,44 @@ def main():
                 page.wait_for_timeout(300)
             check(f"R5 train shape {body} refresh re-enables",
                   not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+        # R6 job.error 矛盾响应：与 ok/running 并存判未知禁重提
+        for payload in ({"ok": True, "job": {"running": True, "error": "boom"}},
+                        {"job": {"running": True, "error": "boom"}}):
+            state["train_start"] = ("json", payload)
+            n0 = state["counts"].get("training/start", 0)
+            page.click("#train-start-btn")
+            for _ in range(30):
+                if not page.eval_on_selector("#train-confirm", "e => e.hidden"): break
+                page.wait_for_timeout(300)
+            state["train_down_on_post"] = True
+            nt0 = len(page.evaluate("window.__toasts"))
+            page.click("#train-confirm-ok")
+            for _ in range(100):
+                ts = page.evaluate("window.__toasts")
+                if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
+                   page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            check(f"R6 train job.error {sorted(payload)} unknown disables, no success",
+                  page.eval_on_selector("#train-start-btn", "e => e.disabled") and
+                  page.eval_on_selector("#sidebar-train-btn", "e => e.disabled") and
+                  "已受理" not in page.inner_text("#toast") and
+                  "结果未知" in page.inner_text("#toast"))
+            page.evaluate("flowboard.startTraining()")
+            page.wait_for_timeout(300)
+            check(f"R6 train job.error {sorted(payload)} direct handler no 2nd POST",
+                  state["counts"].get("training/start", 0) == n0 + 1 and
+                  page.eval_on_selector("#train-confirm", "e => e.hidden"))
+            state["train_down_on_post"] = False
+            state["train_status_code"] = 200
+            state["train_status"] = {"job": {"running": False, "log_tail": []},
+                "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
+            page.evaluate("flowboard.refreshTrainingStatus()")
+            for _ in range(30):
+                if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            check(f"R6 train job.error {sorted(payload)} refresh re-enables",
+                  not page.eval_on_selector("#train-start-btn", "e => e.disabled") and
+                  not page.eval_on_selector("#sidebar-train-btn", "e => e.disabled"))
         # R5 training 确认执行前复检：确认期间转 running，accept 不发 POST
         state["train_start"] = ("json", {"ok": True})
         page.click("#train-start-btn"); page.wait_for_timeout(300)
@@ -575,6 +690,23 @@ def main():
               "本段平均 10.0%" in back["sysStats"])
         check("R5 detail shows 本段平均 caliber",
               "本段平均" in back["detail"])
+        top5 = page.evaluate("""() => { const d = flowboard._topoData();
+            d.metrics = d.metrics || {};
+            d.metrics.sysmon = { cpu_total_pct: 90, mem_used_pct: 30, load1: 1,
+              cpu_count: 8, thread_count: 10, mem_used_kb: 1024, mem_total_kb: 4096,
+              mem_available_kb: 2048, procs: [
+                {pid: 1234615, name: 'monitor_node', cpu_pct: 115.5, rss_kb: 64512, thread_count: 32},
+                {pid: 1174308, name: 'flowmond', cpu_pct: 8.9, rss_kb: 24576, thread_count: 13}],
+              threads: [] };
+            flowboard._debugSetFreshness('live');
+            flowboard._updatePerf();
+            const nm = document.querySelector('.perf-top-row .nm');
+            return { text: nm && nm.textContent,
+                     scrollW: nm && nm.scrollWidth, clientW: nm && nm.clientWidth };
+          }""")
+        check("R6 F4 Top5 first row PID not truncated",
+              top5["text"] == "monitor_node 1234615" and
+              top5["scrollW"] <= top5["clientW"] + 1)
         page.evaluate("flowboard.switchWorkspace('operate')")
         # R5 C1 断连色阶：存活灰、离线红，面板不等高
         page.evaluate("""() => { const d = flowboard._topoData();
@@ -595,8 +727,20 @@ def main():
         check("R5 C1 disconnected alive grey offline red distinct",
               chip_colors["alive"] == "rgb(154, 164, 174)" and
               chip_colors["off"] == "rgb(255, 123, 114)")
-        check("R5 C1 panels unequal height align start",
-              chip_colors["align"] == "start")
+        check("R6 C1 cols stretch align bottoms",
+              chip_colors["align"] == "stretch")
+        stack_geo = page.evaluate("""() => {
+            const q = sel => document.querySelector(sel).getBoundingClientRect();
+            const task = q('.ops-col-stack .ops-panel');
+            const recent = q('.ops-col-stack .ops-recent');
+            const node = document.querySelector('#ops-node-summary').closest('.ops-panel').getBoundingClientRect();
+            const topic = document.querySelector('#ops-topic-summary').closest('.ops-panel').getBoundingClientRect();
+            return { gap: recent.top - task.bottom,
+                     bottoms: [recent.bottom, node.bottom, topic.bottom] };
+          }""")
+        check("R6 C1 recent贴任务面板 gap=12, three bottoms aligned",
+              abs(stack_geo["gap"] - 12) <= 1 and
+              max(stack_geo["bottoms"]) - min(stack_geo["bottoms"]) <= 2)
         # 5) 焦点陷阱 + summary 可达 + 关框停轮询（ops）
         page.evaluate("flowboard.openOpsModal()")
         for _ in range(30):

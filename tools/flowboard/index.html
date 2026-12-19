@@ -105,7 +105,7 @@
       <div class="stat-row"><span class="label">状态</span><span class="value" id="train-status" style="font-size:11px">空闲</span></div>
       <div class="stat-row"><span class="label">模型</span><span class="value mono" id="train-model" style="font-size:10px">—</span></div>
       <div style="display:flex;gap:4px;margin-top:8px">
-        <button onclick="flowboard.openTrainingModal()" class="primary" style="flex:1">开始训练</button>
+        <button onclick="flowboard.openTrainingModal()" class="primary" id="sidebar-train-btn" style="flex:1" disabled title="训练状态未知/查询失败，已禁用开始训练（先点右侧刷新确认）">开始训练</button>
         <button onclick="flowboard.refreshTrainingStatus()" class="sm"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>
       </div>
     </div>
@@ -269,9 +269,12 @@
         </div>
       </div>
       <div class="ops-cols">
-        <div class="ops-panel">
-          <div class="ops-panel-title">任务状态（只读查询）<span class="ops-updated" id="ops-job-updated">尚未查询</span><button class="sm" onclick="flowboard.refreshOpsOverview()" title="刷新训练与运维任务状态">刷新</button></div>
-          <div id="ops-job-rows"><div class="ops-empty">尚未查询任务状态。</div></div>
+        <div class="ops-col-stack">
+          <div class="ops-panel">
+            <div class="ops-panel-title">任务状态（只读查询）<span class="ops-updated" id="ops-job-updated">尚未查询</span><button class="sm" onclick="flowboard.refreshOpsOverview()" title="刷新训练与运维任务状态">刷新</button></div>
+            <div id="ops-job-rows"><div class="ops-empty">尚未查询任务状态。</div></div>
+          </div>
+          <div class="ops-panel ops-recent"><div class="ops-panel-title">最近输出（只读）</div><div id="ops-recent-output"><div class="ops-empty">尚无任务输出。</div></div></div>
         </div>
         <div class="ops-panel">
           <div class="ops-panel-title">节点概况</div>
@@ -282,7 +285,6 @@
           <div id="ops-topic-summary"><div class="ops-empty">等待话题数据…</div></div>
         </div>
       </div>
-      <div class="ops-panel ops-recent"><div class="ops-panel-title">最近输出（只读）</div><div id="ops-recent-output"><div class="ops-empty">尚无任务输出。</div></div></div>
       <div class="ops-hint">建议流程：先在「观察」确认场景与新鲜度，再到「运维」执行操作（危险操作均有确认门），最后到「分析」看指标回归、「性能分析」看资源占用。侧栏卡片是快速状态入口，本页是任务全貌与操作入口。</div>
     </div>
   </div>

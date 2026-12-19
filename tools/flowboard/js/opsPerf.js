@@ -483,12 +483,34 @@ export function assertExecResponse(d, action) {
   if (d.job !== undefined) {
     var je = validateJobShape(d.job);
     if (je) return _shapeFail('执行响应 job ' + je);
-    if (d.job.error) return _rejectedFail(String(d.job.error));
   }
   if (d.jobs !== undefined) {
     var os = assertOpsStatus(d);
     if (!os.ok) return os;
   }
+  // R6 job.error 矛盾口径（job 与 jobs[x] 同）：error 与 running
+  // 在跑 / ok:true 受理 / promoted:true 成功证据并存 = 自相矛盾，
+  // 判 shape 结果未知禁重提（可能已执行，刷新确认前不许再提）；
+  // 仅 running:false 且无 ok:true 成功证据才是明确业务拒绝
+  // rejected。任一 jobs[x].error 都不许忽略报成功；多条并存时
+  // shape 优先于 rejected。
+  var jobEntries = [];
+  if (d.job !== undefined) jobEntries.push(['job', d.job]);
+  if (_isPlainObj(d.jobs)) {
+    Object.keys(d.jobs).forEach(function (k) { jobEntries.push(['jobs.' + k, d.jobs[k]]); });
+  }
+  var firstRejected = '';
+  for (var ji = 0; ji < jobEntries.length; ji++) {
+    var jName = jobEntries[ji][0], jObj = jobEntries[ji][1];
+    if (!jObj || !jObj.error) continue;
+    if (jObj.running === true || d.ok === true || d.promoted === true) {
+      return _shapeFail('执行响应自相矛盾（' + jName + '.error 与' +
+        (jObj.running === true ? '任务在跑' : '成功证据') +
+        '并存，结果未知待刷新）：' + String(jObj.error).slice(0, 120));
+    }
+    if (!firstRejected) firstRejected = String(jObj.error);
+  }
+  if (firstRejected) return _rejectedFail(firstRejected);
   if (d.models !== undefined) {
     var ts = assertTrainingStatus({ job: d.job || { running: false }, models: d.models });
     if (!ts.ok) return ts;

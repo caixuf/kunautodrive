@@ -337,7 +337,7 @@ ok('R5 exec job.error 明确拒绝 rejected', !cJobErr.ok && cJobErr.kind === 'r
 // R5 CSS 口径：断连存活灰/离线红、面板不等高、footer 非 sticky、本段平均文案在 app
 ok('R5 CSS 断连存活 chip 灰', css.includes('body[data-freshness="disconnected"] .ops-node-chip.is-alive'));
 ok('R5 CSS 离线 chip 红底', /\.ops-node-chip\.is-off,[\s\S]*?rgba\(248,81,73/.test(css));
-ok('R5 CSS 面板不等高', css.includes('.ws-operate .ops-cols{align-items:start}'));
+ok('R6 CSS 三列等高对齐底边（取代 R5 不等高口径）', css.includes('.ws-operate .ops-cols{align-items:stretch}'));
 ok('R5 CSS modal-footer 滚动流外', css.includes('.modal-footer{flex-shrink:0'));
 ok('R5 CSS 暗示条非 sticky', css.includes('.scroll-hint{position:static'));
 ok('R5 CSS pill 单行省略', css.includes('.perf-chip{white-space:nowrap'));
@@ -351,5 +351,46 @@ ok('R5 标题任务模型口径', appSrc.includes('任务模型：'));
 var idxSrc = readFileSync(new URL('../tools/flowboard/index.html', import.meta.url), 'utf8');
 ok('R5 训练动作条在 footer', idxSrc.indexOf('modal-footer') < idxSrc.indexOf('id="train-start-btn"') &&
   idxSrc.indexOf('id="train-start-btn"') < idxSrc.indexOf('id="train-confirm"'));
+
+
+// ── R6 job.error 矛盾响应：与 running/ok 证据并存判 shape 未知
+// 禁重提；仅 running:false 且无 ok:true 才 rejected；jobs[x] 同口径 ──
+var je1 = assertExecResponse({ ok: true, job: { running: true, error: 'boom' } }, 'training_start');
+ok('R6 {ok:true,job:{running:true,error}} shape 未知', !je1.ok && je1.kind === 'shape' && isUnknownOutcome('POST', je1));
+var je2 = assertExecResponse({ job: { running: true, error: 'boom' } }, 'training_start');
+ok('R6 {job:{running:true,error}} shape 未知', !je2.ok && je2.kind === 'shape' && isUnknownOutcome('POST', je2));
+var je3 = assertExecResponse({ ok: true, job: { running: false, error: 'boom' } }, 'training_start');
+ok('R6 {ok:true,job:{running:false,error}} shape 未知', !je3.ok && je3.kind === 'shape' && isUnknownOutcome('POST', je3));
+var je4 = assertExecResponse({ job: { running: false, error: 'boom' } }, 'training_start');
+ok('R6 {job:{running:false,error}} 无 ok 明确拒绝不未知', !je4.ok && je4.kind === 'rejected' && !isUnknownOutcome('POST', je4));
+var je5 = assertExecResponse({ ok: true, jobs: { bag_replay: { running: true, error: 'boom' }, learning_loop: { running: false } } }, 'bag_replay_start');
+ok('R6 ops {ok:true,jobs.bag:{running:true,error}} shape 未知', !je5.ok && je5.kind === 'shape' && isUnknownOutcome('POST', je5));
+var je6 = assertExecResponse({ jobs: { bag_replay: { running: true, error: 'boom' }, learning_loop: { running: false } } }, 'bag_replay_start');
+ok('R6 ops {jobs.bag:{running:true,error}} shape 不报成功', !je6.ok && je6.kind === 'shape');
+var je7 = assertExecResponse({ ok: true, jobs: { bag_replay: { running: false, error: 'boom' }, learning_loop: { running: false } } }, 'bag_replay_stop');
+ok('R6 ops 停止 {ok:true,jobs.bag:{running:false,error}} shape 未知', !je7.ok && je7.kind === 'shape' && isUnknownOutcome('POST', je7));
+var je8 = assertExecResponse({ jobs: { bag_replay: { running: false, error: 'boom' }, learning_loop: { running: false } } }, 'bag_replay_stop');
+ok('R6 ops 停止 {jobs.bag:{running:false,error}} 无 ok 明确拒绝', !je8.ok && je8.kind === 'rejected' && !isUnknownOutcome('POST', je8));
+var je9 = assertExecResponse({ jobs: { bag_replay: { running: false }, learning_loop: { running: true, error: 'boom' } } }, 'learning_full_start');
+ok('R6 ops learning error+在跑 shape 不忽略报成功', !je9.ok && je9.kind === 'shape');
+var je10 = assertExecResponse({ jobs: { bag_replay: { running: false, error: 'a' }, learning_loop: { running: true, error: 'b' } } }, 'bag_replay_stop');
+ok('R6 ops 多条 error shape 优先于 rejected', !je10.ok && je10.kind === 'shape');
+var je11 = assertExecResponse({ ok: true, job: { running: false, error: 'boom' } }, 'training_promote');
+ok('R6 promote {ok:true,job.error} shape 未知', !je11.ok && je11.kind === 'shape');
+var je12 = assertExecResponse({ jobs: { bag_replay: { running: true, error: 'boom' }, learning_loop: { running: false } } }, 'bag_info');
+ok('R6 bag_info jobs error+在跑 shape 不报成功', !je12.ok && je12.kind === 'shape');
+// R6 CSS/结构口径：最近输出左列栈、侧栏禁用去饱和、toast 避 footer、
+// C3 截断线+组 snap、Top5 名称列放宽
+ok('R6 CSS 最近输出左列栈贴任务面板', css.includes('.ops-col-stack{display:flex;flex-direction:column;gap:12px'));
+ok('R6 CSS 侧栏禁用去饱和', css.includes('#training-card button.primary[disabled]'));
+ok('R6 CSS toast 模态框打开上移避 footer', css.includes('body:has(#training-modal.show,#ops-modal.show) #toast'));
+ok('R6 CSS C3 截断线渐隐+footer 提亮（无 snap 吸附）', css.includes('calc(100% - 34px)') && css.includes('.modal-footer{border-top:1px solid #2a4a7a') && !css.includes('scroll-snap-type'));
+ok('R6 CSS Top5 名称列放宽不截 PID', css.includes('.perf-top-row .nm{flex:0 1 168px}'));
+ok('R6 侧栏按钮同步钩子', appSrc.includes("setBtn('sidebar-train-btn'"));
+ok('R6 C2 失败态标题带任务模型未知', appSrc.includes("'训练：状态查询失败 · 任务模型：未知'"));
+ok('R6 最近输出在左列栈内（节点面板之前）',
+  idxSrc.indexOf('ops-col-stack') < idxSrc.indexOf('ops-recent-output') &&
+  idxSrc.indexOf('ops-recent-output') < idxSrc.indexOf('ops-node-summary'));
+ok('R6 侧栏按钮初始禁用不亮蓝', /id="sidebar-train-btn"[^>]*disabled/.test(idxSrc));
 
 done();
