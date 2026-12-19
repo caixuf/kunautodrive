@@ -148,7 +148,8 @@ int main(void) {
         StereoFrame out;
         CHECK(StereoFrame_deserialize(&out, buf, len) == 0, "T5 deserialize synthetic frame");
         Point3D pts[4000];
-        int n = depth_to_points_3d(&out, pts, 4000);
+        uint32_t sampled = 0, nonfinite = 0;
+        int n = depth_to_points_3d(&out, pts, 4000, &sampled, &nonfinite);
         CHECK(n > 0, "T5 depth_to_points_3d produces points");
         /* 存在近中线点，其 X≈depth=2.0（cos 因子≈1） */
         int near_mid = 0;
@@ -170,7 +171,7 @@ int main(void) {
         /* 10 m/s：decay = 0.9*exp(-0.02*10) ≈ 0.737 */
         memset(g.grid_log, 0, sizeof g.grid_log);
         g.has_ego = 1;
-        g.last_ego.speed_mps = 10.0f;
+        g.ego_speed_mps = 10.0;
         g.grid_log[0] = 50;
         build_grid(NULL, 0, GW, GH, CELL, g.x_range_m, YR, NULL, &fc, &oc, &uc);
         int fast = g.grid_log[0];
@@ -178,7 +179,7 @@ int main(void) {
         CHECK(fast < slow, "T6 higher ego speed => faster log-odds decay");
         CHECK(fast >= 30, "T6 fast decay retains history (>= 0.3 floor)");
         g.has_ego = 0;
-        g.last_ego.speed_mps = 0.0f;
+        g.ego_speed_mps = 0.0;
     }
 
     /* ── T7: 速度自适应衰减边界 — k=0 关闭；极高速触 0.3 下界 ── */
@@ -188,19 +189,77 @@ int main(void) {
         g.grid_decay_speed_k = 0.0;
         memset(g.grid_log, 0, sizeof g.grid_log);
         g.has_ego = 1;
-        g.last_ego.speed_mps = 50.0f;
+        g.ego_speed_mps = 50.0;
         g.grid_log[0] = 50;
         build_grid(NULL, 0, GW, GH, CELL, g.x_range_m, YR, NULL, &fc, &oc, &uc);
         CHECK(g.grid_log[0] == 45, "T7 k=0 disables speed adaptation (decay=base=0.9)");
         /* 极高速 + 大 k → decay 触 0.3 下界 → 50*0.3=15 */
         g.grid_decay_speed_k = 0.5;
         memset(g.grid_log, 0, sizeof g.grid_log);
-        g.last_ego.speed_mps = 50.0f;
+        g.ego_speed_mps = 50.0;
         g.grid_log[0] = 50;
         build_grid(NULL, 0, GW, GH, CELL, g.x_range_m, YR, NULL, &fc, &oc, &uc);
         CHECK(g.grid_log[0] == 15, "T7 very fast decay clamps to 0.3 floor (50*0.3=15)");
         g.has_ego = 0;
-        g.last_ego.speed_mps = 0.0f;
+        g.ego_speed_mps = 0.0;
+    }
+
+    /* ── T8: ⑪ obstacle-only 栅格 UNKNOWN 不标 FREE + vehicle/state JSON ── */
+    {
+        ObstacleList obs;
+        memset(&obs, 0, sizeof obs);
+        obs.count = 1;
+        obs.obstacles[0].x = 3.0f;
+        obs.obstacles[0].y = 0.0f;
+        obs.obstacles[0].length = 4.6f;
+        obs.obstacles[0].width = 2.0f;
+        int fc = -1, oc = -1, uc = -1, bad = -1;
+        int n = tv_build_obstacle_grid(&obs, GW, GH, &fc, &oc, &uc, &bad);
+        CHECK(n == 1, "T8 one obstacle rasterized");
+        CHECK(fc == 0, "T8 obstacle-only proves no FREE cells");
+        CHECK(oc > 0, "T8 obstacle cells OCCUPIED");
+        CHECK(uc == GW * GH - oc, "T8 unobserved cells UNKNOWN (not FREE)");
+        /* 空障碍物列表 != 前方全通 */
+        obs.count = 0;
+        n = tv_build_obstacle_grid(&obs, GW, GH, &fc, &oc, &uc, &bad);
+        CHECK(n == 0 && fc == 0 && oc == 0 && uc == GW * GH,
+              "T8 empty obstacle list is all UNKNOWN, not all FREE");
+        /* NaN 障碍物跳过计数，不 floor(NaN) UB */
+        obs.count = 1;
+        obs.obstacles[0].x = NAN;
+        n = tv_build_obstacle_grid(&obs, GW, GH, &fc, &oc, &uc, &bad);
+        CHECK(n == 0 && bad == 1, "T8 NaN obstacle skipped+counted");
+        /* vehicle/state JSON 解析（旧 EgoState 二进制解 JSON 错配修复） */
+        double spd = -1.0;
+        CHECK(tv_parse_vehicle_state_json("{\"x\":1.0,\"spd\":7.5}", &spd) == 0
+              && fabs(spd - 7.5) < 1e-9, "T8 vehicle/state JSON spd parsed");
+        CHECK(tv_parse_vehicle_state_json("{\"x\":1.0}", &spd) != 0,
+              "T8 missing spd rejected (no garbage has_ego)");
+        CHECK(tv_parse_vehicle_state_json("not json", &spd) != 0,
+              "T8 non-JSON rejected");
+    }
+
+    /* ── T9: ⑪ R2 部分坏帧 — 全 NaN 深度统计与判定 ── */
+    {
+        StereoFrame f; memset(&f, 0, sizeof f);
+        for (int i = 0; i < 4800; i++) f.depth_data[i] = NAN;
+        f.depth_count = 4800;
+        f.fov_deg = 65.0f;
+        Point3D pts[4000];
+        uint32_t sampled = 0, nonfinite = 0;
+        int n = depth_to_points_3d(&f, pts, 4000, &sampled, &nonfinite);
+        CHECK(n == 0 && sampled > 0 && nonfinite == sampled,
+              "T9 all-NaN depth counted as nonfinite");
+        CHECK(perception_depth_frame_valid(f.depth_count, (uint32_t)n,
+                                           sampled, nonfinite) == 0,
+              "T9 all-NaN depth is bad frame (no empty-frame false clear)");
+        /* 全零无回波 = 确证空 */
+        memset(f.depth_data, 0, sizeof f.depth_data);
+        n = depth_to_points_3d(&f, pts, 4000, &sampled, &nonfinite);
+        CHECK(n == 0 && nonfinite == 0, "T9 all-zero depth has no nonfinite");
+        CHECK(perception_depth_frame_valid(f.depth_count, (uint32_t)n,
+                                           sampled, nonfinite) == 1,
+              "T9 all-zero depth is confirmed empty");
     }
 
     if (g_fail) { printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }

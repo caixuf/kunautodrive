@@ -31,6 +31,8 @@
 #include "imu_protocol.h"
 #include "dbscan_cluster.h"
 #include "perception_points.h"
+#include "perception_contract.h"
+#include "cluster_obstacle.h"  /* R19 三簇出口共用转换 */
 #include "pwm_map.h"
 #include "sensor_model_weather.h"
 #include "slam_math.h"
@@ -724,6 +726,742 @@ static void test_perception_points_max_out(void) {
     Point3D pts[2];
     ASSERT_EQ(perception_points_from_cloud(&c, pts, 2, 60.0, 1.0), 2,
               "must not write past max_out");
+    PASS();
+}
+
+
+/* ⑪ 第一刀：出口失败语义契约（perception_contract.h + perception_points 统计） */
+static void test_perception_contract_exit_decision(void) {
+    TEST("perception_contract: 空帧=确证无障碍，失败/坏帧/断流=停发");
+    /* 故障注入四项的决策面：停点云/停 vehicle/state（陈旧）、超限坏帧、
+     * 删 BEV 模型（producer 失败）都必须停发；只有全好才发（含确证空帧）。 */
+    ASSERT_EQ(perception_decide_exit(1, 1, 1), PERCEPTION_PUBLISH,
+              "fresh+valid+producer ok publishes (incl. confirmed empty)");
+    ASSERT_EQ(perception_decide_exit(0, 1, 1), PERCEPTION_DROP_STALE_INPUT,
+              "stalled input must not republish old frame");
+    ASSERT_EQ(perception_decide_exit(1, 0, 1), PERCEPTION_DROP_BAD_FRAME,
+              "bad frame must not become empty frame");
+    ASSERT_EQ(perception_decide_exit(1, 1, 0), PERCEPTION_DROP_PRODUCER_FAIL,
+              "no model / forward fail must not publish empty/passthrough");
+    PASS();
+}
+
+static void test_perception_contract_freshness_health(void) {
+    TEST("perception_contract: 新鲜度门与 health 改真");
+    ASSERT_EQ(perception_input_fresh(0, 1000000, PERCEPTION_INPUT_MAX_AGE_US), 0,
+              "never arrived is stale");
+    ASSERT_EQ(perception_input_fresh(1000000, 1400000, PERCEPTION_INPUT_MAX_AGE_US), 1,
+              "400ms old is fresh");
+    ASSERT_EQ(perception_input_fresh(1000000, 1600000, PERCEPTION_INPUT_MAX_AGE_US), 0,
+              "600ms old is stale");
+    ASSERT_EQ(perception_input_fresh(2000000, 1000000, PERCEPTION_INPUT_MAX_AGE_US), 0,
+              "clock going backwards (sim reset) is stale, fail-closed");
+    /* health: 启动宽限内 0，超宽限未发 -1，发过后超 1s -1 */
+    ASSERT_EQ(perception_health_from_last_publish(0, 1000000, 2000000), 0,
+              "startup grace");
+    ASSERT_EQ(perception_health_from_last_publish(0, 1000000, 4000000), -1,
+              "never published past grace is unhealthy");
+    ASSERT_EQ(perception_health_from_last_publish(3000000, 1000000, 3500000), 0,
+              "recent publish healthy");
+    ASSERT_EQ(perception_health_from_last_publish(3000000, 1000000, 4500000), -1,
+              "publish stalled >1s unhealthy (not forever-healthy after first frame)");
+    /* R4：无校验版 perception_timestamp_or_arrival 已删（死函数绕陈旧门），
+     * 缺失/未来分账见 R4 测试。 */
+    PASS();
+}
+
+static void test_perception_cloud_stats_bad_frame(void) {
+    TEST("perception_points_ex: 坏帧统计区分确证空场景");
+    LidarPointCloud c;
+    Point3D pts[8];
+    PerceptionCloudStats st;
+    /* 超限帧 = 契约违反 */
+    cloud_fill(&c, 2, 5.0f, 0.0f, 0.0f);
+    c.count = PERCEPTION_MAX_CLOUD_POINTS + 1u;
+    ASSERT_EQ(perception_points_from_cloud_ex(&c, pts, 8, 60.0, 1.0, &st), 0,
+              "over-capacity yields 0");
+    ASSERT_EQ(st.contract_violation, 1, "over-capacity is contract violation");
+    /* 全 NaN（含 intensity NaN）= 坏帧信号 */
+    cloud_fill(&c, 3, 5.0f, 0.0f, 0.0f);
+    c.points[0].x = NAN;
+    c.points[1].intensity = NAN;
+    c.points[2].y = INFINITY;
+    ASSERT_EQ(perception_points_from_cloud_ex(&c, pts, 8, 60.0, 1.0, &st), 0,
+              "all-nonfinite yields 0");
+    ASSERT_EQ(st.dropped_nonfinite, 3, "intensity NaN also dropped+counted");
+    ASSERT_EQ(st.dropped_range, 0, "no range drops here");
+    /* 全量程外 = 量程内确证无点（允许空帧），与坏帧可区分 */
+    cloud_fill(&c, 2, 100.0f, 0.0f, 0.0f);
+    ASSERT_EQ(perception_points_from_cloud_ex(&c, pts, 8, 60.0, 1.0, &st), 0,
+              "all out-of-range yields 0");
+    ASSERT_EQ(st.dropped_range, 2, "range drops counted");
+    ASSERT_EQ(st.contract_violation, 0, "out-of-range is not contract violation");
+    PASS();
+}
+
+/* ⑪ R2/R3：部分坏帧 / 时间戳校验 / 打标识别（两席必须改负例） */
+static void test_perception_contract_r2(void) {
+    TEST("perception_contract R2/R3: 部分坏帧/时间戳校验/打标识别");
+    /* 部分坏帧：障碍点全 NaN + 其余量程外（valid=0, nonfinite>0）= 坏帧，
+     * 旧判定在此发确证空帧假清。 */
+    ASSERT_EQ(perception_cloud_frame_valid(10, 0, 3, 0), 0,
+              "partial bad cloud (NaN + out-of-range) must not publish empty");
+    ASSERT_EQ(perception_cloud_frame_valid(10, 0, 0, 0), 1,
+              "all out-of-range is confirmed empty");
+    ASSERT_EQ(perception_cloud_frame_valid(0, 0, 0, 0), 1,
+              "empty cloud is confirmed empty");
+    ASSERT_EQ(perception_cloud_frame_valid(10, 2, 6, 0), 0,
+              "nonfinite majority is bad frame");
+    ASSERT_EQ(perception_cloud_frame_valid(10, 8, 2, 0), 1,
+              "minority nonfinite with valid points publishes");
+    ASSERT_EQ(perception_cloud_frame_valid(2049, 0, 0, 1), 0,
+              "contract violation is bad frame");
+    /* 深度同族：全 NaN 坏帧，全零无回波确证空 */
+    ASSERT_EQ(perception_depth_frame_valid(4800, 0, 1200, 1200), 0,
+              "all-NaN depth must not publish empty");
+    ASSERT_EQ(perception_depth_frame_valid(4800, 0, 1200, 0), 1,
+              "all no-return depth is confirmed empty");
+    ASSERT_EQ(perception_depth_frame_valid(0, 0, 0, 0), 0,
+              "depth_count=0 is bad frame");
+    /* R3 BEV 形态：全 NaN 云（valid=0, nonfinite=count）坏帧；
+     * 阈值内少数丢失仍发布（策略口径，靠计数/WARN 显形）。 */
+    ASSERT_EQ(perception_cloud_frame_valid(2048, 0, 2048, 0), 0,
+              "all-NaN cloud (BEV sensor form) must not publish empty");
+    ASSERT_EQ(perception_cloud_frame_valid(100, 51, 49, 0), 1,
+              "minority nonfinite publishes degraded, counted not silent");
+    ASSERT_EQ(perception_cloud_frame_valid(100, 1, 49, 0), 1,
+              "valid>0 minority nonfinite still publishes (policy bound)");
+    /* 时间戳校验（R3）：陈旧采样整帧拒绝（返回 0），不洗成到达；
+     * 未来钳到到达，界内透传，缺失用到达，到达未知拒绝。 */
+    int adjusted = -1;
+    ASSERT_EQ(perception_resolve_input_timestamp(999999999999ull, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              1000000ull, "future timestamp clamped to arrival");
+    ASSERT_EQ(adjusted, 1, "future clamp flagged");
+    ASSERT_EQ(perception_resolve_input_timestamp(1000400, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              1000000ull, "small future skew also clamped, not passed through");
+    ASSERT_EQ(perception_resolve_input_timestamp(100000, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              0ull, "stale sample (900ms old) rejected, not restamped fresh");
+    ASSERT_EQ(perception_resolve_input_timestamp(400000, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              0ull, "sample older than max_age rejected");
+    ASSERT_EQ(perception_resolve_input_timestamp(500000, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              500000ull, "sample exactly max_age old passes through");
+    ASSERT_EQ(perception_resolve_input_timestamp(900000, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              900000ull, "in-bound sample timestamp passes through");
+    ASSERT_EQ(adjusted, 0, "in-bound not flagged");
+    ASSERT_EQ(perception_resolve_input_timestamp(0, 1000000,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              1000000ull, "missing timestamp falls back to arrival");
+    ASSERT_EQ(adjusted, 1, "missing fallback flagged");
+    ASSERT_EQ(perception_resolve_input_timestamp(900000, 0,
+                                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                                 &adjusted),
+              0ull, "unknown arrival rejected fail-closed");
+    /* 打标识别：假数据命名空间 vs 雷达降级 vs 真实小 id */
+    ASSERT_EQ(perception_id_is_tagged_fake(PERCEPTION_ID_NS_GROUND_TRUTH | 42u), 1,
+              "ground-truth tagged id recognized");
+    ASSERT_EQ(perception_id_is_tagged_fake(PERCEPTION_ID_NS_BEV_PASSTHROUGH | 7u), 1,
+              "bev passthrough tagged id recognized");
+    ASSERT_EQ(perception_id_is_tagged_fake(PERCEPTION_ID_NS_LIDAR_DRY_RUN | 1u), 1,
+              "lidar dry-run tagged id recognized");
+    ASSERT_EQ(perception_id_is_tagged_fake(42u), 0, "plain id not tagged");
+    ASSERT_EQ(perception_id_is_tagged_fake(0x80000005u), 0,
+              "radar id is degraded-real, not fake");
+    ASSERT_EQ(perception_id_is_radar(0x80000005u), 1, "radar id recognized");
+    /* health 宽限语义（started=init 时刻）：无帧宽限内 0、超宽限 -1；
+     * started=0（未接线）立即 -1 —— stereo/traversability R2 接线回归面。 */
+    ASSERT_EQ(perception_health_from_last_publish(0, 0, 1000000), -1,
+              "unwired started_us is unhealthy, not grace-forever");
+    PASS();
+}
+
+/* ⑪ R4：ts 分账 / WARN 首发必报 / debug 导出格式 / BEV 形态坏帧 */
+static void test_perception_contract_r4(void) {
+    TEST("perception_contract R4: ts分账/WARN节流/debug导出/量程外凑valid");
+    int kind = -1;
+    ASSERT_EQ(perception_resolve_input_timestamp_ex(
+                  0, 1000000, PERCEPTION_INPUT_MAX_AGE_US, &kind),
+              1000000ull, "ts=0 falls back to arrival");
+    ASSERT_EQ(kind, PERCEPTION_TS_MISSING, "ts=0 counted as missing, not future");
+    ASSERT_EQ(perception_resolve_input_timestamp_ex(
+                  2000000, 1000000, PERCEPTION_INPUT_MAX_AGE_US, &kind),
+              1000000ull, "future clamped to arrival");
+    ASSERT_EQ(kind, PERCEPTION_TS_FUTURE, "future counted separately");
+    ASSERT_EQ(perception_resolve_input_timestamp_ex(
+                  900000, 1000000, PERCEPTION_INPUT_MAX_AGE_US, &kind),
+              900000ull, "in-bound passes through");
+    ASSERT_EQ(kind, PERCEPTION_TS_OK, "in-bound no adjustment");
+    /* WARN 节流：首发必报，其后每 50 次事件 */
+    ASSERT_EQ(perception_warn_due(1), 1, "first dropped event always warns");
+    ASSERT_EQ(perception_warn_due(2), 0, "second event throttled");
+    ASSERT_EQ(perception_warn_due(49), 0, "49th throttled");
+    ASSERT_EQ(perception_warn_due(50), 1, "50th warns");
+    ASSERT_EQ(perception_warn_due(100), 1, "100th warns");
+    /* debug 导出：机器可读字段齐全，缓冲不足拒绝不截断 */
+    char dbg[384];
+    int dn = perception_format_debug_json(dbg, sizeof(dbg), "perception",
+                                          50, 123456789ull, 0, 1,
+                                          7, 3, 5, 4, 2, 1, 9, 6, 8);
+    ASSERT(dn > 0, "debug json formatted");
+    ASSERT(strstr(dbg, "\"node\":\"perception\"") != NULL, "node field");
+    ASSERT(strstr(dbg, "\"dropped_nonfinite_total\":7") != NULL,
+                "dropped exported");
+    ASSERT(strstr(dbg, "\"ts_missing_count\":4") != NULL,
+                "ts missing exported separately");
+    ASSERT(strstr(dbg, "\"ts_clamp_count\":5") != NULL, "ts clamp exported");
+    ASSERT(strstr(dbg, "\"timestamp_us\":123456789") != NULL,
+                "debug sample timestamp exported (R5)");
+    ASSERT(strstr(dbg, "\"publishing\":0") != NULL,
+                "publishing flag exported, stopped visible (R5)");
+    ASSERT(strstr(dbg, "\"degraded_publishing\":1") != NULL,
+                "degraded publishing separate from primary (R6)");
+    ASSERT(strstr(dbg, "\"aux_stale_count\":9") != NULL,
+                "aux stale exported (R7)");
+    ASSERT(strstr(dbg, "\"aux_reject_count\":6") != NULL,
+                "aux reject exported (R9, bad aux not silent)");
+    ASSERT(strstr(dbg, "\"aux_never_count\":8") != NULL,
+                "aux never exported (R9, expected-absent visible)");
+    ASSERT_EQ(perception_format_debug_json(dbg, 16, "perception",
+                                           50, 123456789ull, 0, 0,
+                                           7, 3, 5, 4, 2, 1, 0, 0, 0),
+              -1, "tiny buffer rejected, not truncated");
+    /* R5 debug 周期判定：首发/到间隔/倒退必发，间隔内不发——
+     * 主循环驱动故停发期同样到期，不绑成功发帧。 */
+    ASSERT_EQ(perception_debug_due(0, 1000000), 1, "first debug due");
+    ASSERT_EQ(perception_debug_due(1000000, 1500000), 0, "within interval");
+    ASSERT_EQ(perception_debug_due(1000000, 2000000), 1, "interval reached");
+    ASSERT_EQ(perception_debug_due(2000000, 1000000), 1,
+              "clock rollback due, fail-visible");
+    /* BEV R4 形态在判定层：valid=0（量程外不算）+ nonfinite=49 坏帧 */
+    ASSERT_EQ(perception_cloud_frame_valid(100, 0, 49, 0), 0,
+              "out-of-range finite points must not fake valid");
+    PASS();
+}
+
+/* ⑪ R6：ObstacleList 整帧盖章纯函数 + 序列化往返 + z 域单源 */
+static void test_perception_contract_r6(void) {
+    TEST("perception_contract R6: source/degraded盖章/z域/往返");
+    /* degraded 位组装：完好帧 0，各事实独立置位 */
+    ASSERT_EQ(perception_degraded_bits(0, 0, 0, PERCEPTION_TS_OK, 0), 0,
+              "clean frame degraded=0");
+    ASSERT_EQ(perception_degraded_bits(3, 0, 0, PERCEPTION_TS_OK, 0),
+              PERCEPTION_DEGRADED_PARTIAL_DROP, "dropped sets partial bit");
+    ASSERT_EQ(perception_degraded_bits(0, 1, 0, PERCEPTION_TS_OK, 0),
+              PERCEPTION_DEGRADED_FAKE_SOURCE, "fake sets fake bit");
+    ASSERT_EQ(perception_degraded_bits(0, 0, 1, PERCEPTION_TS_MISSING, 0),
+              PERCEPTION_DEGRADED_MODALITY |
+                  PERCEPTION_DEGRADED_TS_UNVERIFIED,
+              "radar-only + missing ts sets both bits");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_GROUND_TRUTH), 1,
+              "GT source fake");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_BEV_PASSTHROUGH),
+              1, "passthrough source fake");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_LIDAR_DBSCAN), 0,
+              "lidar source real");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_UNKNOWN), 0,
+              "unknown not fake but not trusted either");
+    /* z/intensity 消费域单源边界 */
+    ASSERT_EQ(perception_point_domain_ok(-1.8f, 0.5f), 1, "ground in domain");
+    ASSERT_EQ(perception_point_domain_ok(PERCEPTION_Z_MAX_M, 1.0f), 1,
+              "z upper bound inclusive");
+    ASSERT_EQ(perception_point_domain_ok(1e6f, 0.5f), 0, "z=1e6 out");
+    ASSERT_EQ(perception_point_domain_ok(-20.0f, 0.5f), 0, "z=-20 out");
+    ASSERT_EQ(perception_point_domain_ok(0.0f, 255.0f), 0,
+              "intensity 255 scale out");
+    /* ObstacleList 新字段序列化往返（wire 尾部追加不串位） */
+    ObstacleList in, out;
+    memset(&in, 0, sizeof(in));
+    in.frame_id = 42; in.timestamp_us = 987654321ull; in.count = 1;
+    in.obstacles[0].id = 7; in.obstacles[0].x = 10.0f;
+    in.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    in.degraded = (uint8_t)(PERCEPTION_DEGRADED_MODALITY |
+                            PERCEPTION_DEGRADED_TS_UNVERIFIED);
+    in.dropped_nonfinite = 12345u;
+    uint8_t buf[sizeof(ObstacleList)];
+    size_t len = 0;
+    ASSERT_EQ(ObstacleList_serialize(&in, buf, &len), 0, "serialize ok");
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(ObstacleList_deserialize(&out, buf, len), 0, "deserialize ok");
+    ASSERT_EQ(out.source, PERCEPTION_SOURCE_RADAR, "source roundtrip");
+    ASSERT_EQ(out.degraded,
+              PERCEPTION_DEGRADED_MODALITY |
+                  PERCEPTION_DEGRADED_TS_UNVERIFIED,
+              "degraded roundtrip");
+    ASSERT_EQ(out.dropped_nonfinite, 12345u, "dropped roundtrip");
+    ASSERT_EQ(out.count, 1u, "count intact");
+    ASSERT(out.obstacles[0].x == 10.0f, "obstacle intact");
+    /* R7 盖章一致性反查：消费侧不只信 degraded 位 */
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        0, 0, 0), 0, "clean real frame");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_UNKNOWN,
+                                        0, 0, 0), 0,
+              "legacy unstamped not degraded by itself");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_GROUND_TRUTH,
+                                        0, 0, 0), 1,
+              "fake source without FAKE bit degraded (empty frame)");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_RADAR,
+                                        0, 0, 0), 1,
+              "radar without MODALITY bit degraded");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        0, 5, 0), 1,
+              "dropped>0 without PARTIAL bit degraded");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        PERCEPTION_DEGRADED_PARTIAL_DROP,
+                                        0, 0), 1,
+              "PARTIAL bit without dropped count inconsistent");
+    ASSERT_EQ(perception_input_degraded(200, 0, 0, 0), 1,
+              "source out of enum domain degraded");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        0xF0, 0, 0), 1,
+              "unknown degraded bits degraded");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_BEV_MODEL,
+                                        PERCEPTION_DEGRADED_FAKE_SOURCE,
+                                        0, 0), 1,
+              "BEV model GT-input fake bit degraded (R7)");
+    ASSERT_EQ(perception_stamp_inconsistent(
+                  PERCEPTION_SOURCE_BEV_MODEL,
+                  PERCEPTION_DEGRADED_FAKE_SOURCE, 0), 0,
+              "fake bit with real source is consistent");
+    ASSERT_EQ(perception_stamp_inconsistent(
+                  PERCEPTION_SOURCE_LIDAR_DRIVER,
+                  PERCEPTION_DEGRADED_FAKE_SOURCE, 0), 0,
+              "lidar dry_run fake bit consistent");
+    ASSERT_EQ(perception_source_is_fake(PERCEPTION_SOURCE_LIDAR_DRIVER),
+              0, "helper cannot tell dry_run, bit is authority");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        0, 0, 2), 1,
+              "tagged ids degraded even if stamp clean");
+    /* R8 AUX_STALE 位：组装/消费判定/一致性（新位在已知掩码内，
+     * R8 前消费方按未知位判降级，fail-closed 方向） */
+    ASSERT_EQ(perception_degraded_bits(0, 0, 0, PERCEPTION_TS_OK, 1),
+              PERCEPTION_DEGRADED_AUX_STALE, "aux stale sets aux bit");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                                        PERCEPTION_DEGRADED_AUX_STALE,
+                                        0, 0), 1,
+              "aux-stale fallback frame degraded, not clean");
+    ASSERT_EQ(perception_stamp_inconsistent(
+                  PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                  PERCEPTION_DEGRADED_AUX_STALE, 0), 0,
+              "aux bit with real source is consistent");
+    ASSERT_EQ(perception_input_degraded(PERCEPTION_SOURCE_BEV_MODEL,
+                                        PERCEPTION_DEGRADED_AUX_STALE,
+                                        0, 0), 1,
+              "bev aux fallback degraded");
+    /* R8 aux 状态单源：never/fresh/stale/推理期刚刷新/has 无戳 */
+    ASSERT_EQ(perception_aux_state(0, 0, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_NEVER, "never arrived");
+    ASSERT_EQ(perception_aux_state(1, 900000, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_FRESH, "within window fresh");
+    ASSERT_EQ(perception_aux_state(1, 100000, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_STALE, "beyond window stale");
+    ASSERT_EQ(perception_aux_state(1, 1100000, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_FRESH,
+              "arrival after iteration-now is just-arrived (R7 race)");
+    ASSERT_EQ(perception_aux_state(1, 0, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_STALE, "has without timestamp stale");
+    /* R9 未来偏斜帽：迭代内刚刷新（<=1s）新鲜，极大未来戳
+     * 不得永久新鲜（两席探针 arrival=now+1e12 形态） */
+    ASSERT_EQ(perception_aux_state(1, 2000000, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_FRESH, "future skew at cap fresh");
+    ASSERT_EQ(perception_aux_state(1, 2000001, 1000000,
+                                   PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_STALE, "future skew beyond cap stale");
+    ASSERT_EQ(perception_aux_state(1, 1000000ull + 1000000000000ull,
+                                   1000000, PERCEPTION_INPUT_MAX_AGE_US),
+              PERCEPTION_AUX_STALE, "far-future arrival not immortal");
+    /* R9 帧级标记单源 + NEVER 期望声明 */
+    {
+        PerceptionAuxFrameMark m;
+        memset(&m, 0, sizeof(m));
+        /* 期望 road、宽限内 NEVER：不置位不计数（启动排序） */
+        ASSERT_EQ(perception_aux_mark_eval(
+                      &m, 0, 0, 1000000, PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                      "road/geometry", 0, 1, 1000000,
+                      PERCEPTION_AUX_STATIC_EXPECT_GRACE_US),
+                  0, "expected never within grace falls back");
+        ASSERT_EQ(m.stamp, 0, "within grace no stamp");
+        ASSERT_EQ(m.never_countable, 0, "within grace no never count");
+        /* 超宽限仍 NEVER：置位+never 计数（生产者首帧前死
+         * 与合法缺席不再同形） */
+        ASSERT_EQ(perception_aux_mark_eval(
+                      &m, 0, 0, 1000000 + PERCEPTION_AUX_STATIC_EXPECT_GRACE_US + 1,
+                      PERCEPTION_AUX_STATIC_MAX_AGE_US, "road/geometry",
+                      0, 1, 1000000, PERCEPTION_AUX_STATIC_EXPECT_GRACE_US),
+                  0, "expected never beyond grace falls back");
+        ASSERT_EQ(m.stamp, 1, "beyond grace stamps AUX");
+        ASSERT_EQ(m.never_countable, 1, "beyond grace never countable");
+        ASSERT_EQ(m.countable, 0, "never not mixed into stale count");
+        /* 显式声明合法缺席 expect=0：永不置位 */
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 0, 0, 100000000ull,
+                                 PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                                 "road/geometry", 0, 0, 1000000,
+                                 PERCEPTION_AUX_STATIC_EXPECT_GRACE_US);
+        ASSERT_EQ(m.stamp, 0, "declared absence clean");
+        ASSERT_EQ(m.never_countable, 0, "declared absence not counted");
+        /* sensor 位姿 stamp_when_never：立即置位、不计数 */
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 0, 0, 1000000,
+                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                 "sensor/lidar", 1, 0, 0, 0);
+        ASSERT_EQ(m.stamp, 1, "truth-ego fallback stamps immediately");
+        ASSERT_EQ(m.countable + m.never_countable, 0,
+                  "truth-ego never not in stale/never counts");
+        /* STALE 一帧多路只计一次、首名保留；未来超帽同 stale */
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 1, 100000, 1000000,
+                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                 "sensor/camera", 0, 1, 0,
+                                 PERCEPTION_AUX_EXPECT_GRACE_US);
+        perception_aux_mark_eval(&m, 1, 1000000000000ull, 1000000,
+                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                 "road/geometry", 0, 1, 0,
+                                 PERCEPTION_AUX_EXPECT_GRACE_US);
+        ASSERT_EQ(m.stamp, 1, "stale stamps");
+        ASSERT_EQ(m.countable, 1, "multi-aux stale counted once/frame");
+        ASSERT(strcmp(m.name, "sensor/camera") == 0,
+               "first stale name kept for WARN");
+        /* FRESH 不动标记 */
+        memset(&m, 0, sizeof(m));
+        ASSERT_EQ(perception_aux_mark_eval(
+                      &m, 1, 900000, 1000000,
+                      PERCEPTION_INPUT_MAX_AGE_US, "sensor/camera",
+                      0, 1, 0, PERCEPTION_AUX_EXPECT_GRACE_US),
+                  1, "fresh usable");
+        ASSERT_EQ(m.stamp + m.countable + m.never_countable, 0,
+                  "fresh leaves mark clean");
+        /* R10 未来戳毒化：超帽判毒化、帽内/正常不毒化；
+         * mark 报真实偏斜量（原 age_ms=0）。节点快照清
+         * has 后时钟追上不复活——纯函数层锁毒化判定与
+         * 清后 NEVER 形态（节点清缓存靠同代际检查）。 */
+        ASSERT_EQ(perception_aux_future_poisoned(1, 2000001, 1000000),
+                  1, "future beyond cap poisoned");
+        ASSERT_EQ(perception_aux_future_poisoned(1, 2000000, 1000000),
+                  0, "future at cap not poisoned");
+        ASSERT_EQ(perception_aux_future_poisoned(1, 900000, 1000000),
+                  0, "past arrival not poisoned");
+        ASSERT_EQ(perception_aux_future_poisoned(0, 999999999, 1000000),
+                  0, "never not poisoned");
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 1, 101000000ull, 1000000,
+                                 PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                                 "road/geometry", 0, 1, 1000000,
+                                 PERCEPTION_AUX_STATIC_EXPECT_GRACE_US);
+        ASSERT_EQ(m.future_poisoned, 1, "mark flags poisoned cache");
+        ASSERT_EQ(m.age_ms, 100000ull,
+                  "poisoned mark reports real skew ms");
+        /* 清 has 后（节点动作）同一时刻按 NEVER+期望处置，
+         * 不再以旧几何 FRESH 复活 */
+        memset(&m, 0, sizeof(m));
+        ASSERT_EQ(perception_aux_mark_eval(
+                      &m, 0, 0, 101000000ull,
+                      PERCEPTION_AUX_STATIC_MAX_AGE_US,
+                      "road/geometry", 0, 1, 1000000,
+                      PERCEPTION_AUX_STATIC_EXPECT_GRACE_US),
+                  0, "cleared poison falls back, not revived");
+        ASSERT_EQ(m.never_countable, 1,
+                  "cleared poison counts as expected-never");
+        /* R10 锚为 0 fail-closed：漏设 expected_since 不再
+         * 静默回 NEVER 不可见 */
+        memset(&m, 0, sizeof(m));
+        perception_aux_mark_eval(&m, 0, 0, 1000000,
+                                 PERCEPTION_INPUT_MAX_AGE_US,
+                                 "sensor/camera", 0, 1, 0,
+                                 PERCEPTION_AUX_EXPECT_GRACE_US);
+        ASSERT_EQ(m.stamp, 1, "zero anchor stamps (fail-closed)");
+        ASSERT_EQ(m.never_countable, 1, "zero anchor never countable");
+        /* R10 期望声明严格解析 */
+        {
+            int v = 7;
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_ABSENT, 0.0, 0, &v),
+                      1, "absent expect keeps default");
+            ASSERT_EQ(v, 7, "absent expect does not write out");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_BOOL, 0.0, 0, &v),
+                      1, "bool false expect ok");
+            ASSERT_EQ(v, 0, "bool false declares absence");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_NUMBER, 1.0, 0, &v),
+                      1, "number 1 expect ok");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_NUMBER, 0.5, 0, &v),
+                      0, "number 0.5 expect rejected");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_NUMBER, -1.0, 0, &v),
+                      0, "road expect -1 rejected");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_NUMBER, -1.0, 1, &v),
+                      1, "camera expect -1 auto ok");
+            ASSERT_EQ(v, -1, "camera auto value kept");
+            ASSERT_EQ(perception_expect_parse(
+                          PERCEPTION_EXPECT_OTHER, 0.0, 1, &v),
+                      0, "string/other expect rejected");
+        }
+        /* R11 输出有限性门 + params 入口判定单源 */
+        {
+            float good[3] = {0.0f, 1.0f, -2.5f};
+            float bad_nan[3] = {0.0f, NAN, 1.0f};
+            float bad_inf[2] = {INFINITY, 0.0f};
+            ASSERT_EQ(perception_floats_finite(good, 3), 1,
+                      "finite output ok");
+            ASSERT_EQ(perception_floats_finite(bad_nan, 3), 0,
+                      "NaN output rejected");
+            ASSERT_EQ(perception_floats_finite(bad_inf, 2), 0,
+                      "Inf output rejected");
+            ASSERT_EQ(perception_floats_finite(good, 0), 0,
+                      "empty output not finite-confirmed");
+            ASSERT_EQ(perception_floats_finite(NULL, 3), 0,
+                      "null output rejected");
+            static const char* const known[] = {
+                "mode", "frequency_hz", "lm_max_age_us",
+            };
+            ASSERT_EQ(perception_param_key_known(
+                          "mode", known, 3), 1, "known key");
+            ASSERT_EQ(perception_param_key_known(
+                          "mod", known, 3), 0, "typo key rejected");
+            ASSERT_EQ(perception_param_key_known(
+                          "Mode", known, 3), 0,
+                          "case-variant key rejected");
+            ASSERT_EQ(perception_param_key_known(NULL, known, 3),
+                      0, "null key rejected");
+            ASSERT_EQ(perception_param_number_ok(
+                          10.0, 0.0, 200.0, 1, 1), 1,
+                      "freq in range integer");
+            ASSERT_EQ(perception_param_number_ok(
+                          0.0, 0.0, 200.0, 1, 1), 0,
+                      "freq zero rejected (exclusive lo)");
+            ASSERT_EQ(perception_param_number_ok(
+                          10.5, 0.0, 200.0, 1, 1), 0,
+                      "integer key fractional rejected");
+            ASSERT_EQ(perception_param_number_ok(
+                          INFINITY, 0.0, 200.0, 1, 0), 0,
+                          "1e999 Inf rejected");
+            ASSERT_EQ(perception_param_number_ok(
+                          NAN, 0.0, 200.0, 1, 0), 0,
+                          "NaN rejected");
+            ASSERT_EQ(perception_param_number_ok(
+                          1e30, 0.0, 200.0, 1, 1), 0,
+                          "huge integer key rejected no UB");
+            ASSERT_EQ(perception_param_number_ok(
+                          0.0, 0.0, 10.0, 0, 0), 1,
+                          "inclusive lo zero ok");
+            /* R12 frequency 下界/range 量级/det 值域单源 */
+            ASSERT_EQ(perception_frequency_ok(1.0), 1,
+                      "freq lower bound inclusive");
+            ASSERT_EQ(perception_frequency_ok(0.5), 0,
+                      "freq below health window rejected");
+            ASSERT_EQ(perception_frequency_ok(1e-12), 0,
+                      "freq tiny rejected no period overflow");
+            ASSERT_EQ(perception_frequency_ok(200.0), 1,
+                      "freq upper bound inclusive");
+            ASSERT_EQ(perception_frequency_ok(200.1), 0,
+                      "freq above max rejected");
+            /* R14 int 频率面/周期单源/score 域 */
+            ASSERT_EQ(perception_frequency_int_ok(1), 1,
+                      "int freq lower bound inclusive");
+            ASSERT_EQ(perception_frequency_int_ok(200), 1,
+                      "int freq upper bound inclusive");
+            ASSERT_EQ(perception_frequency_int_ok(0), 0,
+                      "int freq zero rejected");
+            ASSERT_EQ(perception_frequency_int_ok(100000), 0,
+                      "int freq huge rejected no busy loop");
+            ASSERT_EQ(perception_period_us(10.0, 20.0), 100000,
+                      "period us from hz");
+            ASSERT_EQ(perception_period_us(1e-12, 20.0), 50000,
+                      "period us tiny hz falls back no overflow");
+            ASSERT_EQ(perception_period_us(100000.0, 10.0), 100000,
+                      "period us huge hz falls back");
+            ASSERT_EQ(perception_period_ms(10, 20), 100,
+                      "period ms from hz");
+            ASSERT_EQ(perception_period_ms(100000, 10), 100,
+                      "period ms huge hz falls back not zero");
+            ASSERT_EQ(perception_score_ok(0.0f), 1, "score 0 ok");
+            ASSERT_EQ(perception_score_ok(1.0f), 1, "score 1 ok");
+            ASSERT_EQ(perception_score_ok(1e30f), 0,
+                      "score huge rejected");
+            ASSERT_EQ(perception_score_ok(NAN), 0,
+                      "score NaN rejected");
+            ASSERT_EQ(perception_bev_range_ok(60.0, 20.0), 1,
+                      "bev range default ok");
+            ASSERT_EQ(perception_bev_range_ok(1e308, 20.0), 0,
+                      "bev range huge rejected");
+            ASSERT_EQ(perception_bev_range_ok(60.0, 1e-9), 0,
+                      "bev range tiny rejected");
+            ASSERT_EQ(perception_det_domain_ok(
+                          10.0f, 0.0f, 80.0f, -80.0f, 2.0f, 4.6f,
+                          1.0f, 0.0f, 0.0f, 1.5f, 0.0f), 1,
+                      "det domain bounds inclusive");
+            ASSERT_EQ(perception_det_domain_ok(
+                          10.0f, 0.0f, 1e30f, 0.0f, 2.0f, 4.6f,
+                          0.9f, 0.0f, 0.0f, 1.5f, 0.0f), 0,
+                      "det huge velocity rejected");
+            ASSERT_EQ(perception_det_domain_ok(
+                          NAN, 0.0f, 0.0f, 0.0f, 2.0f, 4.6f,
+                          0.9f, 0.0f, 0.0f, 1.5f, 0.0f), 0,
+                      "det NaN rejected");
+            /* R13 热图毛值/heading 归一化有界/截断位 */
+            ASSERT_EQ(perception_heatmap_raw_ok(10.0f), 1,
+                      "heatmap raw bound inclusive");
+            ASSERT_EQ(perception_heatmap_raw_ok(10.1f), 0,
+                      "heatmap raw huge rejected");
+            ASSERT_EQ(perception_heatmap_raw_ok(-1e30f), 0,
+                      "heatmap raw negative huge rejected");
+            ASSERT_EQ(perception_heatmap_raw_ok(NAN), 0,
+                      "heatmap raw NaN rejected");
+            {
+                float hm[4] = {0.9f, 0.0f, 0.0f, 1e30f};
+                ASSERT_EQ(perception_heatmap_raw_scan(hm, 4), 0,
+                          "non-peak raw poison scanned");
+                hm[3] = 0.0f;
+                ASSERT_EQ(perception_heatmap_raw_scan(hm, 4), 1,
+                          "clean heatmap passes");
+                ASSERT_EQ(perception_heatmap_raw_scan(hm, 0), 0,
+                          "empty heatmap not valid");
+            }
+            ASSERT_EQ(perception_heading_ok(1000000.0), 1,
+                      "heading bound inclusive");
+            ASSERT_EQ(perception_heading_ok(1e30), 0,
+                      "heading huge rejected");
+            ASSERT_EQ(perception_heading_ok(NAN), 0,
+                      "heading NaN rejected");
+            {
+                double dh = 0.0;
+                ASSERT_EQ(perception_heading_normalize(1e12, &dh), 1,
+                          "huge dh normalized O(1) bounded");
+                ASSERT(dh >= -3.141592653589793 &&
+                       dh <= 3.141592653589793,
+                       "normalized dh in [-pi,pi]");
+                ASSERT_EQ(perception_heading_normalize(
+                              3.141592653589793, &dh), 1,
+                          "pi normalize ok");
+                ASSERT(dh > 3.14, "pi stays pi");
+                ASSERT_EQ(perception_heading_normalize(
+                              -4.71238898038469, &dh), 1,
+                          "-3pi/2 normalize ok");
+                ASSERT(dh > 1.57 && dh < 1.58,
+                       "-3pi/2 wraps to pi/2");
+                ASSERT_EQ(perception_heading_normalize(NAN, &dh), 0,
+                          "NaN dh rejected");
+                ASSERT_EQ(perception_heading_normalize(INFINITY, &dh),
+                          0, "Inf dh rejected");
+                ASSERT_EQ(perception_heading_normalize(0.0, NULL), 0,
+                          "null out rejected");
+            }
+            ASSERT_EQ(perception_degraded_bits_ex(
+                          0, 0, 0, PERCEPTION_TS_OK, 0, 1),
+                      PERCEPTION_DEGRADED_TRUNCATED,
+                      "truncated sets truncated bit");
+            ASSERT_EQ(perception_input_degraded(
+                          PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                          PERCEPTION_DEGRADED_TRUNCATED, 0, 0), 1,
+                      "truncated frame degraded not clean");
+            ASSERT_EQ(perception_stamp_inconsistent(
+                          PERCEPTION_SOURCE_LIDAR_DBSCAN,
+                          PERCEPTION_DEGRADED_TRUNCATED, 0), 0,
+                      "truncated bit known consistent");
+            /* R13 聚类截断显形：129 有效簇 -> 128 + 位 */
+            {
+                static ClusterBounds many[129];
+                memset(many, 0, sizeof(many));
+                for (int i = 0; i < 129; i++) {
+                    many[i].point_count = 3;
+                    /* R18 簇中心域 |cx|<=1000（det xy 帽）：
+                     * 间距 7m 仍不触发碎片合并、末簇 906 入域 */
+                    many[i].cx = (float)(10 + i * 7);
+                    many[i].cy = 0.0f;
+                    many[i].width = 2.0f;
+                    many[i].length = 4.0f;
+                    many[i].confidence = 0.9f;
+                }
+                PerceptionFramePose pose;
+                memset(&pose, 0, sizeof(pose));
+                pose.frame_id = 1;
+                pose.lane_count = 2;
+                pose.lane_width = 3.5;
+                ObstacleList out;
+                ASSERT_EQ(perception_clusters_to_obstacles(
+                              many, 129, &pose, &out), 128,
+                          "clusters capped at capacity");
+                ASSERT_EQ(out.count, 128, "cluster count capped");
+                ASSERT((out.degraded &
+                        PERCEPTION_DEGRADED_TRUNCATED) != 0,
+                       "cluster truncation visible");
+                ASSERT_EQ(perception_clusters_to_obstacles(
+                              many, 3, &pose, &out), 3,
+                          "clusters recover under capacity");
+                ASSERT_EQ(out.degraded &
+                              PERCEPTION_DEGRADED_TRUNCATED, 0,
+                          "no truncation bit under capacity");
+            }
+        }
+    }
+    /* R8 静态窗拆分：主输入 5s、辅助 15s，不再共用放宽 */
+    ASSERT_EQ(PERCEPTION_STATIC_INPUT_MAX_AGE_US, 5000000ull,
+              "static main-input window 5s");
+    ASSERT_EQ(PERCEPTION_AUX_STATIC_MAX_AGE_US, 15000000ull,
+              "static aux window 15s");
+    /* R8 辅助值域：位姿/camera intensity/road geometry */
+    ASSERT_EQ(perception_aux_pose_ok(100.0, -50.0, 1.8), 1,
+              "pose in domain");
+    ASSERT_EQ(perception_aux_pose_ok(1e30, 0.0, 0.0), 0,
+              "pose x=1e30 out (finite poison)");
+    ASSERT_EQ(perception_aux_pose_ok(0.0, 0.0, 1e30), 0,
+              "pose z=1e30 out");
+    ASSERT_EQ(perception_camera_intensity_ok(0.5f), 1,
+              "camera intensity upper bound inclusive");
+    ASSERT_EQ(perception_camera_intensity_ok(0.51f), 0,
+              "camera intensity above producer domain out");
+    ASSERT_EQ(perception_camera_intensity_ok(1e30f), 0,
+              "camera intensity 1e30 out");
+    ASSERT_EQ(perception_camera_intensity_ok(-0.1f), 0,
+              "camera intensity negative out");
+    ASSERT_EQ(perception_road_geometry_ok(4.0, 3.5), 1,
+              "road geometry in domain");
+    ASSERT_EQ(perception_road_geometry_ok(2.9, 3.5), 0,
+              "fractional lane_count out, no silent truncation");
+    ASSERT_EQ(perception_road_geometry_ok(0.0, 3.5), 0,
+              "lane_count 0 out");
+    ASSERT_EQ(perception_road_geometry_ok(4.0, 0.1), 0,
+              "lane_width below domain out");
+    PASS();
+}
+
+static void test_perception_clusters_timestamp_backfill(void) {
+    TEST("clusters_to_obstacles: timestamp_us 回填（sensor 恒 0 修复）");
+    ObstacleList out;
+    PerceptionFramePose pose = {7, 0.0, 0.0, 4, 3.5, 0, 0.0, 1.8, 987654321ull};
+    ClusterBounds cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.cx = 10.0f; cb.cy = 0.0f; cb.width = 0.4f; cb.length = 2.0f;
+    cb.point_count = 12; cb.confidence = 0.8f; cb.cls = CLS_VEHICLE;
+    ASSERT_EQ(perception_clusters_to_obstacles(&cb, 1, &pose, &out), 1,
+              "one obstacle");
+    ASSERT_EQ(out.timestamp_us, 987654321ull,
+              "output timestamp must be input sample time, not 0");
+    /* 确证空帧（无聚类）同样打戳 */
+    ASSERT_EQ(perception_clusters_to_obstacles(NULL, 0, &pose, &out), 0,
+              "empty confirmed frame");
+    ASSERT_EQ(out.count, 0, "empty count");
+    ASSERT_EQ(out.timestamp_us, 987654321ull, "empty frame still timestamped");
     PASS();
 }
 
@@ -2436,11 +3174,742 @@ static void test_radar_post_merge_dedupes_and_appends(void) {
     ASSERT_EQ(out.obstacles[0].confidence, 0.9f,
               "existing perception obstacle must be untouched");
 
-    /* 容量守卫 */
+    /* 容量守卫 + R13 截断显形（非重复目标被丢置位，
+     * 全重复不算截断） */
     out.count = 128;
+    out.degraded = 0;
     ASSERT_EQ(radar_merge_into_obstacles(&radar, &out, 0.0f), 0,
               "full ObstacleList (128) must not be overrun");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0,
+           "radar merge truncation visible");
+    out.degraded = 0;
+    radar.count = 1;  /* (11,0) 与已有 (10,0) 在去重半径内 */
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &out, 2.5f), 0,
+              "all-duplicate radar adds nothing");
+    ASSERT_EQ(out.degraded & PERCEPTION_DEGRADED_TRUNCATED, 0,
+              "all-duplicate is not truncation");
     ASSERT_EQ(radar_merge_into_obstacles(NULL, &out, 2.5f), 0, "null radar → 0");
+    /* R14 雷达截断位合并传播：源已截断全重复也置位，
+     * 输入 count 超容量置位，恢复干净帧不置位。 */
+    {
+        ObstacleList main_list;
+        memset(&main_list, 0, sizeof(main_list));
+        main_list.count = 1;
+        main_list.obstacles[0].x = 10.0f;
+        ObstacleList trunc_radar;
+        memset(&trunc_radar, 0, sizeof(trunc_radar));
+        trunc_radar.count = 1;
+        trunc_radar.obstacles[0].x = 10.0f;  /* 全重复 */
+        trunc_radar.degraded = PERCEPTION_DEGRADED_TRUNCATED;
+        ASSERT_EQ(radar_merge_into_obstacles(
+                      &trunc_radar, &main_list, 2.5f), 0,
+                  "truncated radar all duplicate adds nothing");
+        ASSERT((main_list.degraded &
+                PERCEPTION_DEGRADED_TRUNCATED) != 0,
+               "source truncated bit propagates on merge");
+        memset(&main_list, 0, sizeof(main_list));
+        trunc_radar.degraded = 0;
+        trunc_radar.count = 200;  /* 超 ObstacleList 容量 */
+        for (int i = 0; i < 128; i++)
+            trunc_radar.obstacles[i].x = 30.0f;
+        ASSERT_EQ(radar_merge_into_obstacles(
+                      &trunc_radar, &main_list, 0.0f), 1,
+                  "over-capacity radar count clamped merge");
+        ASSERT((main_list.degraded &
+                PERCEPTION_DEGRADED_TRUNCATED) != 0,
+               "over-capacity radar input truncation visible");
+        memset(&main_list, 0, sizeof(main_list));
+        trunc_radar.count = 1;
+        ASSERT_EQ(radar_merge_into_obstacles(
+                      &trunc_radar, &main_list, 0.0f), 1,
+                  "clean radar merge recovers");
+        ASSERT_EQ(main_list.degraded &
+                      PERCEPTION_DEGRADED_TRUNCATED, 0,
+                  "clean merge no truncated bit");
+        /* count=65 雷达帧经转换并入空主帧（评审原形态） */
+        RadarFrame rf;
+        memset(&rf, 0, sizeof(rf));
+        rf.count = 65;
+        for (int i = 0; i < RADAR_MAX_TARGETS; i++)
+            rf.targets[i].range_m = 10.0f + (float)i;
+        ObstacleList radar_obs;
+        radar_frame_to_obstacles(&rf, 120.0, &radar_obs);
+        memset(&main_list, 0, sizeof(main_list));
+        radar_merge_into_obstacles(&radar_obs, &main_list, 0.0f);
+        ASSERT((main_list.degraded &
+                PERCEPTION_DEGRADED_TRUNCATED) != 0,
+               "65-target radar truncation survives merge");
+    }
+    PASS();
+}
+
+/* R15 雷达值域门：量测超域逐个丢弃显形、merge 候选
+ * 超域拒绝计数、源帧丢弃账合并传播，干净帧恢复。 */
+static void test_radar_domain_r15(void) {
+    TEST("radar R15: 量测/候选值域门 + 丢弃账传播");
+    ObstacleList out;
+    RadarFrame f = radar_frame_one(1.0e30f, 1.0e30f, 1.0e30f,
+                                  NAN, 1u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "huge radar target must not enter ObstacleList");
+    ASSERT_EQ(out.count, 0, "huge radar frame yields no obstacle");
+    ASSERT_EQ(out.dropped_nonfinite, 1,
+              "dropped radar target counted");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "dropped radar target visible via PARTIAL_DROP");
+    f = radar_frame_one(50.0f, 0.0f, 500.0f, 6.0f, 2u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "range_rate 500 must be rejected");
+    f = radar_frame_one(201.0f, 0.0f, 0.0f, 6.0f, 3u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "range beyond range_max rejected");
+    f = radar_frame_one(50.0f, 181.0f, 0.0f, 6.0f, 4u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "azimuth beyond +-180 rejected");
+    f = radar_frame_one(50.0f, 0.0f, 0.0f, 1.0e30f, 5u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "rcs huge rejected");
+    f = radar_frame_one(1500.0f, 0.0f, 0.0f, 6.0f, 6u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 2000.0, &out), 0,
+              "range beyond det xy cap rejected");
+    f = radar_frame_one(1000.0f, 0.0f, 80.0f, 6.0f, 7u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 2000.0, &out), 1,
+              "range/rate domain boundary passes");
+    ASSERT_EQ(out.dropped_nonfinite, 0, "clean frame no drops");
+    ASSERT_EQ(out.degraded, 0, "clean frame no degraded bits");
+    memset(&f, 0, sizeof(f));
+    f.count = 2;
+    f.targets[0].range_m = 30.0f;
+    f.targets[0].rcs_dbsm = 6.0f;
+    f.targets[1].range_m = 1.0e30f;
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 1,
+              "good target survives bad sibling");
+    ASSERT_EQ(out.dropped_nonfinite, 1, "bad sibling counted");
+    ObstacleList main_list;
+    memset(&main_list, 0, sizeof(main_list));
+    ObstacleList radar;
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 3;
+    radar.obstacles[0].x = NAN;
+    radar.obstacles[0].vx = 1.0e30f;
+    radar.obstacles[0].confidence = 1.0e30f;
+    radar.obstacles[1].x = 20.0f;
+    radar.obstacles[1].confidence = 0.9f;
+    radar.obstacles[1].height = 1.5f;
+    radar.obstacles[2].x = 30.0f;
+    radar.obstacles[2].width = -1.0f;
+    radar.obstacles[2].confidence = 0.9f;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "only domain-clean radar candidate appended");
+    ASSERT_EQ(main_list.count, 1, "bad candidates not in main frame");
+    ASSERT_EQ(main_list.dropped_nonfinite, 2,
+              "bad candidates counted on merge");
+    ASSERT((main_list.degraded &
+            PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "bad candidates visible via PARTIAL_DROP");
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 1;
+    radar.obstacles[0].x = 20.0f;
+    radar.obstacles[0].confidence = 0.9f;
+    radar.obstacles[0].height = 1.5f;
+    radar.degraded = PERCEPTION_DEGRADED_PARTIAL_DROP;
+    radar.dropped_nonfinite = 3;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "clean candidate appended");
+    ASSERT_EQ(main_list.dropped_nonfinite, 3,
+              "source dropped account propagates on merge");
+    ASSERT((main_list.degraded &
+            PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "source PARTIAL_DROP propagates on merge");
+    ASSERT(perception_radar_target_ok(200.0f, 180.0f, -80.0f,
+                                      100.0f, 200.0),
+           "radar target domain boundary ok");
+    ASSERT(!perception_radar_target_ok(50.0f, 0.0f, 0.0f, 6.0f,
+                                       NAN),
+           "radar range_max NaN rejected");
+    ASSERT(perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "obstacle unknown size (0) legal");
+    ASSERT(!perception_det_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "det unknown size still rejected");
+    ASSERT(perception_lane_coeff_ok(10000.0f) &&
+           !perception_lane_coeff_ok(1.0e30f) &&
+           !perception_lane_coeff_ok(NAN),
+           "lane coeff domain boundary");
+    PASS();
+}
+
+/* R16 枚举/lane 字段域 + 雷达 range 下界 + 盖章位
+ * 合并传播：整型字段超域候选拒绝计数、近场量测
+ * 丢弃显形、源帧全位（含未知位/source 自带证据）
+ * 无条件并入主帧，干净帧恢复。 */
+static void test_radar_stamp_enum_r16(void) {
+    TEST("radar R16: enum/lane + range min + stamp merge");
+    ObstacleList out;
+    RadarFrame f = radar_frame_one(0.49f, 0.0f, 0.0f, 6.0f, 1u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "range below near-field min rejected");
+    ASSERT_EQ(out.dropped_nonfinite, 1,
+              "near-field drop counted");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "near-field drop visible");
+    f = radar_frame_one(1.0e-30f, 0.0f, 0.0f, 6.0f, 2u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "tiny positive range not ego-origin obstacle");
+    f = radar_frame_one(0.5f, 0.0f, 0.0f, 6.0f, 3u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 1,
+              "range min boundary passes");
+    ASSERT_EQ(out.degraded, 0, "boundary frame clean");
+    ASSERT(perception_obstacle_enum_lane_ok(5, 15, 1),
+           "enum/lane/hint upper boundary ok");
+    ASSERT(perception_obstacle_enum_lane_ok(0, -1, 0),
+           "unknown/unassigned/no-hint ok");
+    ASSERT(!perception_obstacle_enum_lane_ok(6, 0, 0) &&
+           !perception_obstacle_enum_lane_ok(-1, 0, 0) &&
+           !perception_obstacle_enum_lane_ok(1, 16, 0) &&
+           !perception_obstacle_enum_lane_ok(1, -2, 0) &&
+           !perception_obstacle_enum_lane_ok(1, 0, 2) &&
+           !perception_obstacle_enum_lane_ok(1, 0, -1),
+           "enum/lane/hint out of domain rejected");
+    /* merge 候选整型字段超域逐个拒绝，域界候选追加 */
+    ObstacleList main_list;
+    memset(&main_list, 0, sizeof(main_list));
+    ObstacleList radar;
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 5;
+    for (int i = 0; i < 5; i++) {
+        radar.obstacles[i].x = 20.0f + 10.0f * (float)i;
+        radar.obstacles[i].confidence = 0.9f;
+        radar.obstacles[i].height = 1.5f;
+        radar.obstacles[i].lane_id = -1;
+    }
+    radar.obstacles[0].type = (ObstacleType)99;
+    radar.obstacles[1].lane_id = 127;
+    radar.obstacles[2].obs_lane_match_hint = 127;
+    radar.obstacles[3].x = 0.0f;  /* ego 原点候选 */
+    radar.obstacles[4].type = OBJ_TYPE_SIGN;
+    radar.obstacles[4].lane_id = 15;
+    radar.obstacles[4].obs_lane_match_hint = 1;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "only enum/lane-clean candidate appended");
+    ASSERT_EQ(main_list.count, 1, "bad enum/lane candidates out");
+    ASSERT_EQ(main_list.dropped_nonfinite, 4,
+              "bad enum/lane/origin candidates counted");
+    ASSERT_EQ(main_list.obstacles[0].type, OBJ_TYPE_SIGN,
+              "domain-boundary candidate kept");
+    /* 盖章全位传播：全重复 added=0 也不洗白 */
+    memset(&main_list, 0, sizeof(main_list));
+    main_list.count = 1;
+    main_list.obstacles[0].x = 10.0f;
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 1;
+    radar.obstacles[0].x = 10.0f;
+    radar.obstacles[0].confidence = 0.9f;
+    radar.obstacles[0].height = 1.5f;
+    radar.obstacles[0].lane_id = -1;
+    radar.source = (uint8_t)PERCEPTION_SOURCE_GROUND_TRUTH;
+    radar.degraded = (uint8_t)(PERCEPTION_DEGRADED_AUX_STALE |
+                               PERCEPTION_DEGRADED_TS_UNVERIFIED |
+                               0x40u /* 未知位 */);
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 2.5f),
+              0, "all-duplicate stamp frame adds nothing");
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_FAKE_SOURCE) != 0,
+           "fake source bit补位 on merge");
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0 &&
+           (main_list.degraded &
+            PERCEPTION_DEGRADED_TS_UNVERIFIED) != 0 &&
+           (main_list.degraded & 0x40u) != 0,
+           "aux/ts/unknown stamp bits propagate on merge");
+    /* RADAR 的 MODALITY 是源描述位：正常并入主帧不
+     * 传播（恒降级防线）；非 RADAR 携带则传播。 */
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT_EQ(main_list.degraded, 0,
+              "radar modality descriptor not main-frame degrade");
+    memset(&main_list, 0, sizeof(main_list));
+    radar.source = 0;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_MODALITY) != 0,
+           "unexplained modality bit propagates on merge");
+    radar.degraded = 0;
+    memset(&main_list, 0, sizeof(main_list));
+    radar.source = 99;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_FAKE_SOURCE) != 0 &&
+           (main_list.degraded & PERCEPTION_DEGRADED_MODALITY) != 0,
+           "unknown source merged as untrusted degraded");
+    memset(&main_list, 0, sizeof(main_list));
+    radar.source = 0;
+    radar.dropped_nonfinite = 2;  /* 无 PARTIAL 位 */
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0 &&
+           main_list.dropped_nonfinite == 2,
+           "dropped account without bit补位 propagates");
+    memset(&main_list, 0, sizeof(main_list));
+    radar.dropped_nonfinite = 0;
+    radar.degraded = PERCEPTION_DEGRADED_PARTIAL_DROP;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT(main_list.dropped_nonfinite >= 1,
+           "partial bit without account keeps account>=1");
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+    radar.count = 1;
+    radar.obstacles[0].x = 0.5f;  /* range 下界域界候选 */
+    radar.obstacles[0].confidence = 0.9f;
+    radar.obstacles[0].height = 1.5f;
+    radar.obstacles[0].lane_id = -1;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "clean boundary candidate recovers");
+    ASSERT_EQ(main_list.degraded, 0, "clean merge no stamp bits");
+    /* clusters 车道几何超域回默认 + AUX 位，lane 域内 */
+    {
+        PerceptionFramePose pose = {7, 0.0, 0.0, 1000, 3.5, 0,
+                                    0.0, 1.8, 123ull};
+        ClusterBounds cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.cx = 10.0f; cb.width = 0.4f; cb.length = 2.0f;
+        cb.point_count = 12; cb.confidence = 0.8f;
+        cb.cls = CLS_VEHICLE;
+        ASSERT_EQ(perception_clusters_to_obstacles(
+                      &cb, 1, &pose, &out), 1,
+                  "cluster with bad lane geometry still mapped");
+        ASSERT(out.obstacles[0].lane_id >= -1 &&
+               out.obstacles[0].lane_id <= 15,
+               "lane_id stays in enum lane domain");
+        ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+               "bad lane geometry fallback visible");
+    }
+    PASS();
+}
+
+/* R17 盖章证据面 + 半未知编码 + clusters pose 有限门：
+ * id 打标/source=0/RADAR 缺 MODALITY 合并不得洗白，
+ * 宽/长半未知拒绝，pose NaN lane_id=-1+AUX 不 UB。 */
+static void test_radar_stamp_evidence_r17(void) {
+    TEST("radar R17: stamp evidence + half-unknown + pose gate");
+    ObstacleList main_list, radar;
+    /* 半未知宽/长：双 0 合法、双正合法、单边 0 拒绝 */
+    ASSERT(perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "double-zero unknown size legal");
+    ASSERT(perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 1.8f, 4.6f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "known size legal");
+    ASSERT(!perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 25.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f) &&
+           !perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "half-unknown size rejected");
+    /* merge 半未知候选拒绝计数，双 0 候选追加 */
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+    radar.count = 3;
+    for (int i = 0; i < 3; i++) {
+        radar.obstacles[i].x = 20.0f + 10.0f * (float)i;
+        radar.obstacles[i].confidence = 0.9f;
+        radar.obstacles[i].height = 1.5f;
+        radar.obstacles[i].lane_id = -1;
+    }
+    radar.obstacles[0].length = 25.0f;  /* w=0,l=25 */
+    radar.obstacles[1].width = 10.0f;   /* w=10,l=0 */
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "only double-zero candidate appended");
+    ASSERT_EQ(main_list.dropped_nonfinite, 2,
+              "half-unknown candidates counted");
+    /* id 打标证据：GT/dry_run 命名空间并入补 FAKE 位 */
+    const uint32_t fake_ids[2] = {
+        PERCEPTION_ID_NS_GROUND_TRUTH | 1u,
+        PERCEPTION_ID_NS_LIDAR_DRY_RUN | 1u };
+    for (int i = 0; i < 2; i++) {
+        memset(&main_list, 0, sizeof(main_list));
+        memset(&radar, 0, sizeof(radar));
+        radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+        radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+        radar.count = 1;
+        radar.obstacles[0].id = fake_ids[i];
+        radar.obstacles[0].x = 20.0f;
+        radar.obstacles[0].confidence = 0.9f;
+        radar.obstacles[0].height = 1.5f;
+        radar.obstacles[0].lane_id = -1;
+        ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+                  1, "tagged candidate appended with evidence");
+        ASSERT((main_list.degraded &
+                PERCEPTION_DEGRADED_FAKE_SOURCE) != 0,
+               "tagged id fake evidence propagates on merge");
+    }
+    /* source=0 未盖章干净候选并入补 MODALITY 不洗白 */
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 1;
+    radar.obstacles[0].x = 20.0f;
+    radar.obstacles[0].confidence = 0.9f;
+    radar.obstacles[0].height = 1.5f;
+    radar.obstacles[0].lane_id = -1;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "unknown-source candidate appended");
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_MODALITY) != 0,
+           "unknown source merged as degraded modality");
+    /* source=RADAR 缺 MODALITY 盖章不一致并入显形；
+     * 盖章一致雷达帧恢复 degraded=0 对照 */
+    memset(&main_list, 0, sizeof(main_list));
+    radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    radar.degraded = 0;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_MODALITY) != 0,
+           "radar missing modality inconsistent on merge");
+    memset(&main_list, 0, sizeof(main_list));
+    radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT_EQ(main_list.degraded, 0,
+              "consistent radar merge recovers clean");
+    /* clusters pose 有限门：ego_y/heading NaN 与巨值
+     * lane_id=-1 + AUX 位，不强转 UB、不伪造归属 */
+    ObstacleList out;
+    ClusterBounds cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.cx = 10.0f; cb.width = 0.4f; cb.length = 2.0f;
+    cb.point_count = 12; cb.confidence = 0.8f;
+    cb.cls = CLS_VEHICLE;
+    PerceptionFramePose pose = {7, NAN, 0.0, 4, 3.5, 0,
+                                0.0, 1.8, 123ull};
+    ASSERT_EQ(perception_clusters_to_obstacles(&cb, 1, &pose, &out),
+              1, "cluster mapped with bad pose");
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "NaN ego_y lane unassigned");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "NaN ego_y aux visible");
+    pose.ego_y = 0.0; pose.ego_heading = NAN;
+    ASSERT_EQ(perception_clusters_to_obstacles(&cb, 1, &pose, &out),
+              1, "cluster mapped with NaN heading");
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "NaN heading lane unassigned");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "NaN heading aux visible");
+    pose.ego_heading = 0.0; pose.ego_y = 1.0e308;
+    perception_clusters_to_obstacles(&cb, 1, &pose, &out);
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "huge ego_y lane unassigned");
+    /* 簇字段非有限逐簇丢弃计数，好簇保留 */
+    pose.ego_y = 0.0;
+    ClusterBounds pair[2];
+    memset(pair, 0, sizeof(pair));
+    pair[0] = cb; pair[0].cx = NAN;
+    pair[1] = cb;
+    ASSERT_EQ(perception_clusters_to_obstacles(pair, 2, &pose, &out),
+              1, "NaN cluster dropped, good kept");
+    ASSERT_EQ(out.dropped_nonfinite, 1,
+              "NaN cluster counted");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "NaN cluster partial visible");
+    /* 干净 pose 恢复 lane 归属、degraded=0 */
+    ASSERT_EQ(perception_clusters_to_obstacles(&cb, 1, &pose, &out),
+              1, "clean pose recovers");
+    ASSERT(out.obstacles[0].lane_id >= 0 &&
+           out.obstacles[0].lane_id <= 15,
+           "clean pose lane assigned in domain");
+    ASSERT_EQ(out.degraded, 0, "clean pose no stamp bits");
+    PASS();
+}
+
+/* R18 clusters 出口值域 + pose 量级门：簇量级域外
+ * （conf/中心/尺寸/z 跨度/半未知）逐簇丢弃计数，
+ * mount/ego_z 超量级 AUX 显形不产 inf z，碎片
+ * 合并后产出全字段域纵深复验。 */
+static void test_clusters_domain_r18(void) {
+    TEST("clusters R18: output domain + pose magnitude gate");
+    ObstacleList out;
+    ClusterBounds good;
+    memset(&good, 0, sizeof(good));
+    good.cx = 20.0f; good.width = 1.8f; good.length = 4.5f;
+    good.point_count = 50; good.confidence = 0.9f;
+    good.cls = CLS_VEHICLE;
+    PerceptionFramePose pose = {7, 0.0, 0.0, 4, 3.5, 0,
+                                0.0, 1.8, 123ull};
+    /* 干净簇对照 degraded=0 */
+    ASSERT_EQ(perception_clusters_to_obstacles(&good, 1, &pose, &out),
+              1, "clean cluster mapped");
+    ASSERT_EQ(out.degraded, 0, "clean cluster no stamp bits");
+    /* 量级域外逐簇丢弃计数，好簇保留 */
+    ClusterBounds bad[8];
+    for (int i = 0; i < 8; i++) bad[i] = good;
+    bad[0].confidence = 99.0f;
+    bad[1].confidence = -5.0f;
+    bad[2].width = 1.0e30f; bad[2].length = 1.0e30f;
+    bad[3].cx = 1.0e30f;
+    bad[4].cx = 5000.0f;
+    bad[5].max_z = 1.0e30f;
+    bad[6].width = 0.0f; bad[6].length = 25.0f;  /* 半未知 */
+    bad[7].width = 4.0f; bad[7].length = 0.0f;   /* 半未知 */
+    ClusterBounds pair[2];
+    for (int i = 0; i < 8; i++) {
+        pair[0] = bad[i]; pair[1] = good;
+        ASSERT_EQ(perception_clusters_to_obstacles(pair, 2, &pose, &out),
+                  1, "domain-bad cluster dropped, good kept");
+        ASSERT_EQ(out.dropped_nonfinite, 1,
+                  "domain-bad cluster counted");
+        ASSERT((out.degraded &
+                PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+               "domain-bad cluster partial visible");
+        ASSERT(out.obstacles[0].confidence >= 0.0f &&
+               out.obstacles[0].confidence <= 1.0f,
+               "kept obstacle confidence in domain");
+    }
+    /* 契约判定域界：conf 1.0/中心 1000/双 0 通过 */
+    ASSERT(perception_cluster_domain_ok(
+               1000.0f, -1000.0f, 0.0f, 0.0f, 1.0f,
+               -1.8f, 1.5f, 2048),
+           "cluster domain boundary legal");
+    ASSERT(!perception_cluster_domain_ok(
+               20.0f, 0.0f, 1.8f, 4.5f, 0.9f,
+               0.0f, 1.5f, 2049),
+           "cluster point_count over cloud capacity rejected");
+    /* mount 超量级：AUX 显形、z 有限不 inf、lane 未分配 */
+    pose.lidar_mount_height_m = 1.0e308;
+    ASSERT_EQ(perception_clusters_to_obstacles(&good, 1, &pose, &out),
+              1, "cluster mapped with huge mount");
+    ASSERT(isfinite(out.obstacles[0].z),
+           "huge mount does not produce inf z");
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "huge mount lane unassigned");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "huge mount aux visible");
+    pose.lidar_mount_height_m = 1.0e30;
+    perception_clusters_to_obstacles(&good, 1, &pose, &out);
+    ASSERT(isfinite(out.obstacles[0].z) &&
+           out.obstacles[0].z <= 60.0f,
+           "mount 1e30 z in domain");
+    pose.lidar_mount_height_m = -1.0;
+    perception_clusters_to_obstacles(&good, 1, &pose, &out);
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "negative mount aux visible");
+    /* ego_z 超量级同 AUX 口径 */
+    pose.lidar_mount_height_m = 1.8; pose.ego_z = 1.0e308;
+    perception_clusters_to_obstacles(&good, 1, &pose, &out);
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "huge ego_z lane unassigned");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "huge ego_z aux visible");
+    pose.ego_z = 0.0;
+    /* 碎片合并后 z 并集跨度超 height 帽：产出纵深
+     * 丢弃计数，不直入（单簇各自域内、间隙可并） */
+    ClusterBounds frag[2];
+    memset(frag, 0, sizeof(frag));
+    frag[0] = good; frag[0].length = 2.0f;
+    frag[0].min_z = -1.8f; frag[0].max_z = 3.0f;
+    frag[1] = good; frag[1].length = 2.0f;
+    frag[1].min_z = 3.5f;  frag[1].max_z = 8.0f;
+    ASSERT_EQ(perception_clusters_to_obstacles(frag, 2, &pose, &out),
+              0, "merged height over cap dropped at output gate");
+    ASSERT_EQ(out.dropped_nonfinite, 1,
+              "merged over-cap counted");
+    /* 干净 pose/cluster 恢复 degraded=0 */
+    ASSERT_EQ(perception_clusters_to_obstacles(&good, 1, &pose, &out),
+              1, "clean cluster recovers");
+    ASSERT_EQ(out.degraded, 0, "recovery no stamp bits");
+    PASS();
+}
+
+/* R19 type 回调探针：ctx 指向要返回的 type 值。 */
+static int test_cluster_type_fn(const ClusterBounds* cb,
+                                int cluster_index, void* ctx) {
+    (void)cb; (void)cluster_index;
+    return *(const int*)ctx;
+}
+
+static void test_clusters_three_exits_r19(void) {
+    TEST("clusters R19: three exits same gate");
+    ObstacleList out;
+    ClusterObstacleStats st;
+    ClusterBounds good;
+    memset(&good, 0, sizeof(good));
+    good.cx = 20.0f; good.width = 1.8f; good.length = 4.5f;
+    good.min_z = 0.0f; good.max_z = 1.5f;
+    good.point_count = 50; good.confidence = 0.9f;
+    good.cls = CLS_VEHICLE;
+
+    /* stereo 出口口径：上限 8、噪声阈值 8、帧容量 4000 */
+    ClusterObstacleOptions stereo;
+    memset(&stereo, 0, sizeof(stereo));
+    stereo.frame_id = 7;
+    stereo.max_obstacles = 8;
+    stereo.min_point_count = 8;
+    stereo.point_count_max = 4000;
+    stereo.z_offset_m = 0.0;
+    stereo.default_height_m = 1.5f;
+    /* lidar 出口口径：上限 8、噪声阈值 3、帧容量 20000、
+     * z 偏移安装高 1.8 */
+    ClusterObstacleOptions lidar = stereo;
+    lidar.min_point_count = 3;
+    lidar.point_count_max = 20000;
+    lidar.z_offset_m = 1.8;
+
+    /* 干净簇两出口对照：lidar z=min_z+1.8、stereo z=min_z */
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &lidar, &out, &st),
+              1, "lidar clean cluster mapped");
+    ASSERT(st.dropped == 0 && st.truncated == 0 && !st.aux_stale,
+           "lidar clean stats zero");
+    ASSERT_NEAR(out.obstacles[0].z, 1.8, 1e-6, "lidar z offset");
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &stereo, &out, &st),
+              1, "stereo clean cluster mapped");
+    ASSERT_NEAR(out.obstacles[0].z, 0.0, 1e-6, "stereo z no offset");
+
+    /* DBSCAN 实产半未知簇（架构席形态：16 点 x 恒定
+     * 5.0、y -1.5..1.5、eps=0.4 → w=0,l=3）：stereo
+     * 与 lidar 两出口同门拒绝计数，好簇保留。 */
+    Point3D pts[16];
+    for (int i = 0; i < 16; i++) {
+        pts[i].x = 5.0f;
+        pts[i].y = -1.5f + 0.2f * (float)i;
+        pts[i].z = 0.0f;
+        pts[i].intensity = 1.0f;
+    }
+    DbscanCluster db;
+    dbscan_init(&db, 0.4f, 3);
+    dbscan_set_ground_mode(&db, GROUND_REMOVE_NONE);
+    const int ncl = dbscan_run(&db, pts, 16);
+    ASSERT_EQ(ncl, 1, "half-unknown source cluster produced");
+    const ClusterBounds* half = dbscan_get_cluster(&db, 0);
+    ASSERT(half != NULL && half->width == 0.0f &&
+           half->length > 2.9f,
+           "dbscan half-unknown shape w=0 l~3 (w=%.2f l=%.2f)",
+           half ? (double)half->width : -1.0,
+           half ? (double)half->length : -1.0);
+    ClusterBounds pair[2];
+    pair[0] = *half; pair[1] = good;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(pair, 2, &stereo, &out, &st),
+              1, "stereo half-unknown dropped, good kept");
+    ASSERT_EQ(st.dropped, 1, "stereo half-unknown counted");
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(pair, 2, &lidar, &out, &st),
+              1, "lidar half-unknown dropped, good kept");
+    ASSERT_EQ(st.dropped, 1, "lidar half-unknown counted");
+
+    /* lidar 量级面：z=100 / z 跨度 100 / conf=99 /
+     * cls 超域逐簇拒绝计数，好簇保留 */
+    ClusterBounds bad[4];
+    for (int i = 0; i < 4; i++) bad[i] = good;
+    bad[0].min_z = 100.0f; bad[0].max_z = 101.0f;
+    bad[1].min_z = 0.0f;   bad[1].max_z = 100.0f;
+    bad[2].confidence = 99.0f;
+    bad[3].cls = (ClusterClass)99;
+    for (int i = 0; i < 4; i++) {
+        pair[0] = bad[i]; pair[1] = good;
+        memset(&out, 0, sizeof(out));
+        ASSERT_EQ(cluster_obstacles_convert(pair, 2, &lidar, &out, &st),
+                  1, "lidar domain-bad cluster dropped, good kept");
+        ASSERT_EQ(st.dropped, 1, "lidar domain-bad counted");
+        ASSERT(out.obstacles[0].z >= -10.0f &&
+               out.obstacles[0].z <= 60.0f &&
+               out.obstacles[0].height <= 6.0f,
+               "kept obstacle z/height in domain");
+    }
+
+    /* point_count 上限按出口帧容量：stereo 3000 点
+     * 干净簇合法（perception 2048 口径会误杀）、
+     * 4001 超帧容量拒绝；上限参数本身超 ABS 拒绝 */
+    ClusterBounds big = good;
+    big.point_count = 3000;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&big, 1, &stereo, &out, &st),
+              1, "stereo 3000-point cluster within frame capacity");
+    big.point_count = 4001;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&big, 1, &stereo, &out, &st),
+              0, "stereo over-capacity point_count dropped");
+    ASSERT_EQ(st.dropped, 1, "over-capacity counted");
+    ASSERT(perception_cluster_domain_ok_ex(
+               20.0f, 0.0f, 1.8f, 4.5f, 0.9f, 0.0f, 1.5f,
+               3000, 4000),
+           "domain ex frame-capacity boundary");
+    ASSERT(!perception_cluster_domain_ok_ex(
+               20.0f, 0.0f, 1.8f, 4.5f, 0.9f, 0.0f, 1.5f,
+               3000, 1000000),
+           "domain ex cap parameter itself bounded");
+
+    /* 截断显形 + 超容量毒簇不被截断吞：10 好簇
+     * 截断 2；8 好 + 1 半未知 dropped 1 truncated 0 */
+    ClusterBounds many[10];
+    for (int i = 0; i < 10; i++) {
+        many[i] = good;
+        many[i].cx = 10.0f + 3.0f * (float)i;
+    }
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(many, 10, &stereo, &out, &st),
+              8, "stereo cap 8 kept");
+    ASSERT_EQ(st.truncated, 2, "over-cap clusters truncated counted");
+    ASSERT_EQ(st.dropped, 0, "truncation is not drop");
+    many[8].width = 0.0f;  /* 半未知在超容量位 */
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(many, 9, &stereo, &out, &st),
+              8, "cap kept with poison beyond cap");
+    ASSERT_EQ(st.dropped, 1, "poison beyond cap dropped counted");
+    ASSERT_EQ(st.truncated, 0, "poison beyond cap not truncation");
+
+    /* 噪声阈值静默口径不变：pc<阈值半未知不计数 */
+    ClusterBounds noise = good;
+    noise.width = 0.0f; noise.point_count = 5;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&noise, 1, &stereo, &out, &st),
+              0, "stereo sub-threshold cluster noise-skipped");
+    ASSERT_EQ(st.dropped, 0, "noise skip not counted");
+
+    /* type 回调纵深：257 强转回绕形态拒绝、域内覆盖生效 */
+    int type_val = 257;
+    ClusterObstacleOptions with_type = stereo;
+    with_type.type_fn = test_cluster_type_fn;
+    with_type.type_ctx = &type_val;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &with_type, &out, &st),
+              0, "type callback 257 wrap rejected");
+    ASSERT_EQ(st.dropped, 1, "type wrap counted");
+    type_val = OBJ_TYPE_SIGN;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &with_type, &out, &st),
+              1, "type callback in-domain override kept");
+    ASSERT_EQ(out.obstacles[0].type, OBJ_TYPE_SIGN,
+              "type override applied");
+
+    /* z_offset 巨值纵深：按 0 计 + AUX，不产 inf z */
+    ClusterObstacleOptions bad_off = lidar;
+    bad_off.z_offset_m = 1.0e30;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &bad_off, &out, &st),
+              1, "huge z_offset cluster still mapped");
+    ASSERT(st.aux_stale, "huge z_offset aux visible");
+    ASSERT(isfinite(out.obstacles[0].z), "huge z_offset z finite");
+
+    /* perception 出口 cls 超域同门（旧口径映射 UNKNOWN
+     * 直入 degraded=0）+ 干净恢复 */
+    PerceptionFramePose pose = {7, 0.0, 0.0, 4, 3.5, 0,
+                                0.0, 1.8, 123ull};
+    ClusterBounds cls_bad = good;
+    cls_bad.cls = (ClusterClass)99;
+    ASSERT_EQ(perception_clusters_to_obstacles(&cls_bad, 1, &pose, &out),
+              0, "perception cls over-domain dropped");
+    ASSERT_EQ(out.dropped_nonfinite, 1, "perception cls counted");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "perception cls partial visible");
+    ASSERT_EQ(perception_clusters_to_obstacles(&good, 1, &pose, &out),
+              1, "clean cluster recovers all exits");
+    ASSERT_EQ(out.degraded, 0, "recovery no stamp bits");
     PASS();
 }
 
@@ -2665,6 +4134,11 @@ int main(void) {
     test_radar_post_does_not_fabricate_unknowns();
     test_radar_post_capacity_and_invalid();
     test_radar_post_merge_dedupes_and_appends();
+    test_radar_domain_r15();
+    test_radar_stamp_enum_r16();
+    test_radar_stamp_evidence_r17();
+    test_clusters_domain_r18();
+    test_clusters_three_exits_r19();
 
     printf("\n═══ Actuator PWM (ControlCmd → PWM mapping) ═══\n");
     test_pwm_throttle_full_forward();
@@ -2708,6 +4182,13 @@ int main(void) {
     test_perception_points_range_filter();
     test_perception_points_capacity_contract();
     test_perception_points_max_out();
+    test_perception_contract_exit_decision();
+    test_perception_contract_freshness_health();
+    test_perception_cloud_stats_bad_frame();
+    test_perception_contract_r2();
+    test_perception_contract_r4();
+    test_perception_contract_r6();
+    test_perception_clusters_timestamp_backfill();
     test_perception_clusters_null_and_noise();
     test_perception_clusters_type_and_geometry();
     test_perception_lane_id_oneway_side_offset();

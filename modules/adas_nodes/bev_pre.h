@@ -29,6 +29,14 @@
 #include <stddef.h>
 #include <math.h>
 
+/* cfg 量程上限（R6）：生产 cfg 只走 bev_pre_config_default，
+ * 但 cfg 将来接参数面时极端值（w=INT_MAX、range=1e308）不得
+ * 让 total=w*h*channels 溢出或矩形判定失义。超限 cfg 整体
+ * 判非法：stats 全记 nonfinite（坏帧停发），光栅化返回 0。 */
+#define BEV_PRE_MAX_DIM       1024
+#define BEV_PRE_MAX_RANGE_M   1000.0
+#define BEV_PRE_MAX_CHANNELS  64
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -52,7 +60,9 @@ typedef struct BevPreConfig {
     double range_x;        /* 前向覆盖距离 m（网格从 -range_x 到 +range_x 前向） */
     double range_y_half;   /* 单侧横向覆盖 m（y ∈ [-range_y_half, +range_y_half]） */
     double v_scale;        /* 速度归一化参考值 */
-    int    channels;       /* 输出通道数（>=3，越界自动取 3/4/…编码） */
+    int    channels;       /* 输出通道数：rasterize 要求 >=3（写 ch0-2，
+                              ch3 可选），rasterize_sensors 要求 ==6（R7
+                              下界守卫，不满足入口返回 0 不写穿缓冲） */
 } BevPreConfig;
 
 /** 世界系障碍物输入（与 perception_node 读 vehicle/state 字段一致）。 */
@@ -94,8 +104,9 @@ typedef struct BevSensorPoint {
 typedef struct BevSensorInput {
     const BevSensorPoint* points;
     int                   n_points;
-    float                 lidar_intensity;     /* 来自 sensor/lidar LidarFrame */
-    float                 camera_visibility;   /* 来自 sensor/camera LidarFrame */
+    /* R8: lidar_intensity 字段已删——光栅化从不读取（死字段，
+     * 两席探针 0/999 特征图逐字节相同），不留无消费面的输入。 */
+    float                 camera_visibility;   /* 来自 sensor/camera，域 [0,1]（R8 直调钳制） */
     float                 ego_speed;           /* 自车速度 m/s */
 } BevSensorInput;
 
@@ -111,11 +122,27 @@ typedef struct BevSensorInput {
  * @param cfg    栅格参数（H=88, W=88, range_x=60.0, range_y_half=20.0）
  * @param input  传感器输入
  * @param feat   输出浮点张量，大小至少 6 * H * W
- * @return 实际写入的 float 个数（6 * H * W）；非法输入返回 0
+ * @return 实际写入的 float 个数（6 * H * W）；cfg 非法（含
+ *         channels!=6，R7）/feat 为空返回 0
  */
 size_t bev_pre_rasterize_sensors(const BevPreConfig* cfg,
                                  const BevSensorInput* input,
                                  float* feat);
+
+/* ⑪ R4 BEV sensor 点云统计（坏帧门 valid 口径，与光栅化同源）：
+ * valid = 四字段有限、intensity∈[0,1]（R5 消费域）、
+ * z∈[PERCEPTION_Z_MIN_M,PERCEPTION_Z_MAX_M]（R6 消费域，判定
+ * 单源 perception_point_domain_ok）且 (x,y) 落在
+ * 光栅化网格内（project_cell 同一判定，矩形前置防强转 UB）；
+ * nonfinite = 任一字段非有限或 intensity/z 超域（cfg 非法时
+ * 全记 nonfinite，坏帧停发不冒充确证空）；out_of_grid = 有限但网格外
+ * （不算 valid 也不算 nonfinite）。量程外有限点凑 valid 发空帧
+ * 刷 health 的假清缩小版由此封死。任一 out 指针可为 NULL。 */
+void bev_pre_sensor_cloud_stats(const BevPreConfig* cfg,
+                                const BevSensorPoint* points, int n_points,
+                                uint32_t* valid_out,
+                                uint32_t* nonfinite_out,
+                                uint32_t* out_of_grid_out);
 
 #ifdef __cplusplus
 }

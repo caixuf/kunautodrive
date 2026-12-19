@@ -101,6 +101,8 @@
 #include "discovery.h"
 #include "logger.h"
 #include "clock_service.h"
+#include "perception_contract.h"  /* ⑪ 出口失败语义契约 */
+#include "perception_params.h"  /* R14 频率/params 入口单源 */
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -137,6 +139,8 @@ static struct {
 
     /* dry-run 提示只打一次，避免刷屏 */
     int    dry_run_warned;
+    uint64_t last_publish_wall_us;  /* ⑪ health 改真 */
+    uint64_t started_wall_us;
 
     /* 托管模式：嵌入 TaskBase，由 node_start_managed 派生线程跑 stereo_execute。
      * 取代原先自管的 pthread thread / running / should_stop 三件套。 */
@@ -295,7 +299,7 @@ static int read_stereo_frame(StereoFrame* out) {
  */
 static int stereo_execute(TaskBase* task) {
     pthread_setname_np(pthread_self(), "stereo_reader");
-    long period_us = 1000000L / (g.fps > 0 ? g.fps : 10);
+    long period_us = perception_period_us((double)g.fps, 10.0);
 
     while (!task->should_stop) {
         usleep((unsigned long)period_us);
@@ -323,6 +327,7 @@ static int stereo_execute(TaskBase* task) {
                                                release_loaned_frame, NULL);
             if (rc == 0) {
                 g.stereo_published++;
+                g.last_publish_wall_us = clock_now_monotonic_wall_us();
             } else {
                 free(buf);
                 g.frames_failed++;
@@ -379,14 +384,30 @@ static int stereo_camera_init(MessageBus* bus, Transport* transport,
     g.fov_deg      = 65.0;    /* OAK-D 水平 FOV */
     g.jpeg_quality = 70;
     g.dry_run      = 0;
+    g.started_wall_us = clock_now_monotonic_wall_us();
     g.device_id[0] = '\0';    /* 默认空字符串，多 OAK-D 时用 device_id 指定序列号 */
 
-    if (params_json) {
-        cJSON* root = cJSON_Parse(params_json);
+    /* R14 params 入口（契约 §11 全出口同口径）：
+     * fps int [1,200] init 拒绝，旧口径 1000000 时
+     * period 1us 忙等、0/负回默认掩盖写错。 */
+    {
+        static const char* const kKnown[] = {
+            "enable", "fps", "width", "height", "baseline_m",
+            "fov_deg", "jpeg_quality", "dry_run", "device_id",
+        };
+        cJSON* root = NULL;
+        if (!perception_params_parse_object(
+                "stereo_camera", params_json, kKnown,
+                sizeof(kKnown) / sizeof(kKnown[0]), &root))
+            return -1;
         if (root) {
+            if (!perception_params_frequency_int(
+                    "stereo_camera", root, "fps", &g.fps)) {
+                cJSON_Delete(root);
+                return -1;
+            }
             cJSON* j;
             g.enabled      = 1; if ((j = cJSON_GetObjectItem(root, "enable")) && cJSON_IsNumber(j)) g.enabled = j->valueint;
-            g.fps          = 10; if ((j = cJSON_GetObjectItem(root, "fps")) && cJSON_IsNumber(j)) g.fps = j->valueint;
             g.width        = 320; if ((j = cJSON_GetObjectItem(root, "width")) && cJSON_IsNumber(j)) g.width = j->valueint;
             g.height       = 240; if ((j = cJSON_GetObjectItem(root, "height")) && cJSON_IsNumber(j)) g.height = j->valueint;
             g.baseline_m   = 0.075; if ((j = cJSON_GetObjectItem(root, "baseline_m")) && cJSON_IsNumber(j)) g.baseline_m = j->valuedouble;
@@ -483,8 +504,14 @@ static int stereo_camera_health(void) {
      * 双目相机低频（10-30Hz 级），失败阈值比 IMU(1000) 小很多（10），
      * 低频相机连续失败更值得告警。 */
     if (!g.enabled) return 0;
+    /* ⑪ health 改真：dry_run 是模拟深度，降级可见 -1（StereoFrame 无
+     * source 字段，生产者 health 是当前唯一机器可读信号，见契约头）；
+     * 真实链路按最近成功发布距今判定。 */
+    if (g.dry_run) return -1;
     if (g.frames_failed > g.frames_captured && g.frames_failed > 10) return -1;
-    return 0;
+    return perception_health_from_last_publish(g.last_publish_wall_us,
+                                               g.started_wall_us,
+                                               clock_now_monotonic_wall_us());
 }
 
 static NodePlugin s_plugin = {

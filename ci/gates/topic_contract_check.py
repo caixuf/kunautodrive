@@ -70,6 +70,9 @@ SYSTEM_PUBLISHED_TOPICS = frozenset({
     "control/ldw",
     "control/debug",
     "planning/debug",
+    # ⑪ R4/R5 四出口周期发布降级计数 debug JSON（停发期照发）
+    # （不在 s_outputs 里，与 planning/debug 同先例）
+    "perception/debug",
     # flowctl CLI 注入（model_ota/cmd 来自 `flowctl ota` 等命令，不在任何节点的
     # s_outputs[]，但 model_ota_node 必须 subscribe 它才能接收指令）
     "model_ota/cmd",

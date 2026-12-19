@@ -23,6 +23,7 @@
 #include "obstacle_detection_postprocess.h"
 #include "inference_wrapper.h"
 #include "adas_msgs_gen.h"
+#include "perception_contract.h"
 
 #define TEST_CHECK(cond) \
     do { \
@@ -373,9 +374,138 @@ static void test_obstacle_list_contract_and_serialization() {
         ObstacleList truncated_list;
         TEST_CHECK(post.Process(heavy_out, truncated_list, 999, 999999));
         TEST_CHECK(truncated_list.count == 128);
+        /* R14 截断显形：部分帧不得冒充完整场景。 */
+        TEST_CHECK((truncated_list.degraded &
+                    PERCEPTION_DEGRADED_TRUNCATED) != 0);
     }
 
     printf("  [PASS] test_obstacle_list_contract_and_serialization passed\n");
+}
+
+// ============================================================================
+// Test 4b (R14): Postprocess heading/score/truncation/domain gates
+// ============================================================================
+
+static void test_postprocess_domain_r14() {
+    printf("[TEST] Running test_postprocess_domain_r14...\n");
+    PostprocessConfig cfg;
+    cfg.extrinsic.sensor_dx = 1.5f;
+    cfg.extrinsic.sensor_yaw = 0.1f;
+    ObstacleDetectionPostprocess post;
+    TEST_CHECK(post.Init(cfg));
+
+    auto make_out = [](const std::vector<float>& row) {
+        TensorOutput out;
+        out.AddTensor("boxes_3d", {1, 11}, row);
+        return out;
+    };
+    const std::vector<float> good = {
+        10.0f, 0.0f, 0.0f, 2.0f, 4.5f, 1.6f,
+        0.0f, 5.0f, 0.0f, 0.90f, 0.0f};
+    ObstacleList obs;
+    TEST_CHECK(post.Process(make_out(good), obs, 1, 1000));
+    TEST_CHECK(obs.count == 1);
+    TEST_CHECK(obs.degraded == 0);
+
+    /* heading=1e12 有限极大：整帧拒绝不挂死，count 清零。 */
+    std::vector<float> row = good;
+    row[6] = 1.0e12f;
+    TEST_CHECK(!post.Process(make_out(row), obs, 2, 2000));
+    TEST_CHECK(obs.count == 0);
+    /* heading 域内大角归一化入 [-pi,pi]。 */
+    row = good; row[6] = 100.0f;
+    TEST_CHECK(post.Process(make_out(row), obs, 3, 3000));
+    TEST_CHECK(obs.count == 1);
+    TEST_CHECK(obs.obstacles[0].heading >= -3.14159265f &&
+               obs.obstacles[0].heading <= 3.14159265f);
+    /* score 毛值/NaN 整帧拒绝，不直入 confidence。 */
+    row = good; row[9] = 1.0e30f;
+    TEST_CHECK(!post.Process(make_out(row), obs, 4, 4000));
+    TEST_CHECK(obs.count == 0);
+    row = good; row[9] = std::nan("");
+    TEST_CHECK(!post.Process(make_out(row), obs, 5, 5000));
+    /* 几何/速度毛值与 class 毛值整帧拒绝。 */
+    row = good; row[7] = 1.0e30f;
+    TEST_CHECK(!post.Process(make_out(row), obs, 6, 6000));
+    row = good; row[10] = 1.0e30f;
+    TEST_CHECK(!post.Process(make_out(row), obs, 7, 7000));
+    /* 恢复可用。 */
+    TEST_CHECK(post.Process(make_out(good), obs, 8, 8000));
+    TEST_CHECK(obs.count == 1);
+
+    /* 129 盒超输出容量：128 + TRUNCATED 位。 */
+    {
+        TensorOutput heavy;
+        std::vector<float> boxes;
+        for (int i = 0; i < 129; ++i) {
+            std::vector<float> b = {10.0f + i * 5.0f, 0.0f, 0.0f,
+                                    2.0f, 4.0f, 1.5f, 0.0f, 0.0f,
+                                    0.0f, 0.9f, 0.0f};
+            boxes.insert(boxes.end(), b.begin(), b.end());
+        }
+        heavy.AddTensor("boxes_3d", {129, 11}, boxes);
+        TEST_CHECK(post.Process(heavy, obs, 9, 9000));
+        TEST_CHECK(obs.count == 128);
+        TEST_CHECK((obs.degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0);
+    }
+    /* R15 全行全字段：超 max_candidates 行几何毒值
+     * 不被截断吞掉（评审原形态 max_candidates=4、
+     * 第 5 行 vx=1e30 score/heading/class 全干净）。 */
+    {
+        PostprocessConfig small = cfg;
+        small.max_candidates = 4;
+        TEST_CHECK(post.Init(small));
+        TensorOutput out5;
+        std::vector<float> boxes;
+        for (int i = 0; i < 5; ++i) {
+            std::vector<float> b = {10.0f + i * 5.0f, 0.0f, 0.0f,
+                                    2.0f, 4.0f, 1.5f, 0.0f, 0.0f,
+                                    0.0f, 0.9f, 0.0f};
+            if (i == 4) b[7] = 1.0e30f;
+            boxes.insert(boxes.end(), b.begin(), b.end());
+        }
+        out5.AddTensor("boxes_3d", {5, 11}, boxes);
+        TEST_CHECK(!post.Process(out5, obs, 10, 10000));
+        TEST_CHECK(obs.count == 0);
+        std::vector<float> low = good;
+        low[9] = 0.1f;
+        low[7] = 1.0e30f;
+        TensorOutput out2;
+        std::vector<float> two = good;
+        two.insert(two.end(), low.begin(), low.end());
+        out2.AddTensor("boxes_3d", {2, 11}, two);
+        TEST_CHECK(!post.Process(out2, obs, 11, 11000));
+        TEST_CHECK(obs.count == 0);
+        TEST_CHECK(post.Init(cfg));
+        TEST_CHECK(post.Process(make_out(good), obs, 12, 12000));
+        TEST_CHECK(obs.count == 1);
+    }
+    /* R15 lane 系数量级：1e30 系数整帧拒绝，
+     * 域内系数通过。 */
+    {
+        TensorOutput lane_out;
+        lane_out.AddTensor("boxes_3d", {1, 11}, good);
+        lane_out.AddTensor("lane_geometry", {2, 4},
+                           std::vector<float>{1.0e30f, 0.0f, 0.0f, 0.0f,
+                                              3.5f, 0.0f, 0.0f, 0.0f});
+        TEST_CHECK(!post.Process(lane_out, obs, 13, 13000));
+        TEST_CHECK(obs.count == 0);
+        TensorOutput lane_ok;
+        lane_ok.AddTensor("boxes_3d", {1, 11}, good);
+        lane_ok.AddTensor("lane_geometry", {2, 4},
+                          std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f,
+                                             3.5f, 0.0f, 0.0f, 0.0f});
+        TEST_CHECK(post.Process(lane_ok, obs, 14, 14000));
+        TEST_CHECK(obs.count == 1);
+    }
+    /* 配置域：容量超 128 / yaw 极大 Init 拒绝。 */
+    PostprocessConfig bad = cfg;
+    bad.max_output_boxes = 1000;
+    TEST_CHECK(!post.Init(bad));
+    bad = cfg; bad.extrinsic.sensor_yaw = 1.0e12f;
+    TEST_CHECK(!post.Init(bad));
+    TEST_CHECK(post.Init(cfg));
+    printf("  [PASS] test_postprocess_domain_r14 passed\n");
 }
 
 // ============================================================================
@@ -445,6 +575,7 @@ int main() {
     test_nms_and_filtering_correctness();
     test_coordinate_transform_and_lanes();
     test_obstacle_list_contract_and_serialization();
+    test_postprocess_domain_r14();
     test_latency_and_zero_memory_leak();
 
     printf("================================================================\n");

@@ -19,6 +19,14 @@ extern "C" {
 
 #define BEV_CNN_MAGIC 0x4E4E4342u  /* "BCNN" (0x42, 0x43, 0x4E, 0x4E) in Little-Endian */
 #define BEV_CNN_MAX_LAYERS 8
+/* ⑪ R10 模型契约（perception_contract.h §10）：load 期
+ * 校验，不合规拒绝上岗——NaN 权重→热图 NaN→decode 阈值
+ * 全假=确证空帧假清，形状与 precfg 不对账即越界读/错位
+ * 解码，都不许靠 decode 兜底。 */
+#define BEV_CNN_FORMAT_VERSION 1u
+#define BEV_CNN_MAX_CHANNELS   256u
+#define BEV_CNN_MAX_DIM        1024u  /* 与 BEV_PRE_MAX_DIM 同级 */
+#define BEV_CNN_DECODE_CHANNELS 10u   /* decode 读 ch0..9（4 类+dx/dy/w/l/vx/vy） */
 
 typedef struct BevCnnLayer {
     uint32_t in_channels;
@@ -45,10 +53,31 @@ typedef struct BevCnnModel {
 } BevCnnModel;
 
 /**
- * 加载 .bin 权重文件
+ * 加载 .bin 权重文件。R10 起 load 期验内在契约：version、
+ * 维度/通道上限、层链连续（首层 in==in_c、逐层衔接、末层
+ * out==out_c）、kernel∈{1,3} 且 padding 与之匹配（1x1→0、
+ * 3x3→1，forward 两条路径的写死假设）、stride==1（空间
+ * 尺寸不变，out_h/w 须等于 in_h/w）、activation∈{0,1,2}
+ * 且 2（sigmoid 头）只许末层 1x1、权重/bias 全有限、
+ * 文件无尾随字节。任一不合规返回 -1 且 model 清零。
  * @return 0 成功，-1 失败
  */
 int bev_cnn_load(BevCnnModel* model, const char* bin_path);
+
+/**
+ * 模型契约校验（纯函数，节点 load/OTA 后与单测共用）。
+ * precfg 非空时另对账：in_c/h/w == precfg channels/h/w、
+ * out_c == BEV_CNN_DECODE_CHANNELS、out_h/w == precfg h/w
+ * ——forward 按模型 in_h/in_w 读 precfg 尺寸的 feat 缓冲、
+ * decode 按 precfg h/w 读 10 通道热图，不对账即越界读。
+ * 含权重/bias 有限性全扫描（load 期一次，不进帧循环；
+ * forward/decode 只做廉价形状复核）。
+ * @param reason 非空时写首个不合规原因（静态字符串）
+ * @return 1 合规，0 不合规
+ */
+int bev_cnn_model_contract_ok(const BevCnnModel* model,
+                              const BevPreConfig* precfg,
+                              const char** reason);
 
 /**
  * 释放模型内存
@@ -56,10 +85,19 @@ int bev_cnn_load(BevCnnModel* model, const char* bin_path);
 void bev_cnn_free(BevCnnModel* model);
 
 /**
- * 前向推理：输入 [6, 88, 88] → 输出 [10, 88, 88]
+ * 前向推理：输入 [in_c, in_h, in_w] → 输出 [out_c, in_h, in_w]。
+ * R11 缓冲容量随调用传入：in_elems/out_elems 须分别 ≥
+ * in_c*in_h*in_w / out_c*out_h*out_w，中间缓冲 buf_elems
+ * 须 ≥ 最大中间层 out_channels*in_h*in_w，入/出/中间
+ * 缓冲不得别名重叠——容量不足在读缓冲前返回 -1。
+ * 输出有限性门：整段输出任一非有限（有限大权重溢出
+ * Inf / Inf-Inf=NaN）返回 -1，调用方按 producer_fail
+ * 停发，不许 decode 阈值全假发确证空帧。
  * @return 0 成功，-1 失败
  */
-int bev_cnn_forward(const BevCnnModel* model, const float* in_feat, float* out_feat);
+int bev_cnn_forward(const BevCnnModel* model,
+                    const float* in_feat, size_t in_elems,
+                    float* out_feat, size_t out_elems);
 
 /**
  * 多头解码：[10, 88, 88] 特征图 → BevPostDet 目标列表
@@ -69,15 +107,24 @@ int bev_cnn_forward(const BevCnnModel* model, const float* in_feat, float* out_f
  *   - 尺寸 (w, l) 与速度 (vx, vy) 头部直接读取
  *   - 100% 独立，绝不读取 vehicle/state 真值
  *
- * @return 解码出的目标数
+ * R11：out_elems 须 ≥ 10*h*w；整段输出非有限或形状/
+ * 容量不合规返回 -1（与确证空场景 0 可区分，调用方
+ * 按 producer_fail 停发）；峰值回归头非有限的目标不
+ * 产出（纵深，整段门已先行）。
+ * R13：4 类热图毛值整段扫描 |v|<=10，超域整帧 -1；
+ * 峰值超 max_dets 不静默截断——继续扫描计数，
+ * *truncated_out 回填被截目标数（可为 NULL，调用方
+ * 须据此置 TRUNCATED 位），域外峰值仍整帧 -1。
+ * @return 解码出的目标数，-1 失败
  */
 int bev_cnn_decode(const BevCnnModel* model,
-                   const float* out_feat,
+                   const float* out_feat, size_t out_elems,
                    const BevPreConfig* precfg,
                    double ego_heading,
                    double ego_y,
                    BevPostDet* dets,
-                   int max_dets);
+                   int max_dets,
+                   uint32_t* truncated_out);
 
 #ifdef __cplusplus
 }

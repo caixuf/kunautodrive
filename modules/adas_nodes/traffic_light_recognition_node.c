@@ -27,6 +27,7 @@
 #include "discovery.h"
 #include "logger.h"
 #include <cjson/cJSON.h>
+#include "perception_params.h"  /* R14 频率/params 入口单源 */
 
 #include <math.h>
 #include <pthread.h>
@@ -100,9 +101,7 @@ static void add_confidence_to_lights(cJSON* root) {
 static int tl_execute(TaskBase* task) {
     pthread_setname_np(pthread_self(), "tl_recog");
 
-    long period_us = (g.frequency_hz > 0.0)
-        ? (long)(1000000.0 / g.frequency_hz)
-        : 100000L;  /* default 10 Hz */
+    long period_us = perception_period_us(g.frequency_hz, 10.0);
 
     while (!task->should_stop) {
         usleep((unsigned long)period_us);
@@ -170,13 +169,22 @@ static int tl_recognition_init(MessageBus* bus, Transport* transport,
     g.scheduler = scheduler;
     g.frequency_hz = 10.0;
 
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
+    /* R14 params 入口（契约 §11 全出口同口径）：
+     * frequency_hz [1,200]Hz init 拒绝，旧口径 0.5Hz
+     * 帧间恒陈旧、1e-12 period 强转溢出近乎永睡。 */
+    {
+        static const char* const kKnown[] = { "frequency_hz" };
+        cJSON* p = NULL;
+        if (!perception_params_parse_object(
+                "traffic_light_recognition", params_json, kKnown,
+                sizeof(kKnown) / sizeof(kKnown[0]), &p))
+            return -1;
         if (p) {
-            cJSON* j;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "frequency_hz")) && cJSON_IsNumber(j))
-                g.frequency_hz = j->valuedouble;
+            int ok = perception_params_frequency(
+                "traffic_light_recognition", p, "frequency_hz",
+                &g.frequency_hz);
             cJSON_Delete(p);
+            if (!ok) return -1;
         }
     }
 

@@ -51,6 +51,19 @@ uint32_t perception_points_from_cloud(const LidarPointCloud* cloud,
                                       Point3D* out, uint32_t max_out,
                                       double max_range_m, double min_range_m);
 
+/** 点云守卫统计：调用方据此区分「确证空场景」与「坏帧」（见 perception_contract.h）。 */
+typedef struct {
+    int      contract_violation;  /**< count 超容量：整帧坏帧，必须停发而非发空帧 */
+    uint32_t dropped_nonfinite;   /**< x/y/z/intensity 非有限或 intensity 超 [0,1] 域被丢弃的点数 */
+    uint32_t dropped_range;       /**< 量程外被丢弃的点数 */
+} PerceptionCloudStats;
+
+/** 同 perception_points_from_cloud，另回填守卫统计（stats 可为 NULL）。 */
+uint32_t perception_points_from_cloud_ex(const LidarPointCloud* cloud,
+                                         Point3D* out, uint32_t max_out,
+                                         double max_range_m, double min_range_m,
+                                         PerceptionCloudStats* stats);
+
 /** 聚类 → Obstacle 映射所需的位姿/车道上下文。 */
 typedef struct {
     uint32_t frame_id;      /**< 输出 ObstacleList.frame_id */
@@ -61,6 +74,7 @@ typedef struct {
     int      road_oneway;   /**< 1=单向路（车道组整体偏 -N·w/2），0=双向 */
     double   ego_z;         /**< ego 世界 z（m，默认 0 向后兼容） */
     double   lidar_mount_height_m; /**< 传感器安装高度（m，min_z + mount → obs_bottom_z - ego_z） */
+    uint64_t timestamp_us;  /**< 输入帧采样时刻，回填 ObstacleList.timestamp_us（勿留 0） */
 } PerceptionFramePose;
 
 /**
