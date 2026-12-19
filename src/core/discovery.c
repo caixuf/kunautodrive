@@ -1,12 +1,21 @@
 /**
  * discovery.c — UDP 组播服务发现实现 (FlowEngine Phase 3)
+ *
+ * R13 beacon 签名（用户 2026-12-19 拍板 env-only 同钥
+ * 域分离）：配 FLOW_NET_AUTH_PSK 时发 v2 签名 beacon
+ * 并只收 v2；未配只收 v1。混部即分区，须全队同升级
+ * 同配钥。契约全文见 discovery.h。
  */
+#if defined(_WIN32)
+#define _CRT_RAND_S
+#endif
 
 #include "discovery.h"
 #include "discovery_internal.h"
 #include "ipc_channel.h"
 #include "error_codes.h"
 #include "clock_service.h"
+#include "net_auth_c.h"
 #include <cjson/cJSON.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,12 +28,34 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <errno.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #include <math.h>
 
 /* ── 协议常量 ─────────────────────────────────────────────── */
 
 #define DISC_MAGIC      0x43524944u  /* "DISC" in LE */
-#define DISC_VERSION    1
+#define DISC_VERSION_UNSIGNED 1
+#define DISC_VERSION_SIGNED   2
+/* v2 尾部：boot_id(8B BE)+seq(8B BE)+HMAC-SHA256(32B)。
+ * HMAC 覆盖 "kun-disc-auth-v1/beacon\0" || 整包此前
+ * 全部字节（magic..crc||boot_id||seq）；签名钥为域
+ * 分离子钥 HMAC(PSK,"kun-disc-auth-v1/key")，与 TCP
+ * 挑战-应答（kun-net-auth-v1 域）域分离，同 PSK 不跨
+ * 协议复用证明。 */
+#define DISC_AUTH_TAIL_SIZE 48u
+#define DISC_AUTH_KEY_DOMAIN "kun-disc-auth-v1/key"
+#define DISC_AUTH_BEACON_DOMAIN "kun-disc-auth-v1/beacon"
+#define DISC_PSK_MIN_LEN KUN_NET_AUTH_PSK_MIN_LEN
+#define DISC_PSK_MAX_LEN KUN_NET_AUTH_PSK_MAX_LEN
+/* 防重放缓存：至多 128 个 (name,pid) 身份，每身份记
+ * 当前 boot 的最大 seq + 最近 8 个旧 boot_id 墓碑。
+ * 有界即有地平线：身份数超 128 时淘汰最旧的非存活
+ * 身份、boot 代数超 8 时最旧墓碑被覆盖，此后对应
+ * 古包重放可能被当新包（见 discovery.h 明说）。 */
+#define DISC_REPLAY_MAX_IDENTITIES 128
+#define DISC_REPLAY_TOMBSTONE_BOOTS 8
 #define DISC_MSG_HELLO      0
 #define DISC_MSG_HEARTBEAT  1
 #define DISC_MSG_GOODBYE    2
@@ -79,6 +110,32 @@ struct DiscoveryManager {
 
     atomic_uint_fast64_t rejected_packets;  /* 畸形/不合规 beacon 拒绝计数 */
     atomic_uint_fast64_t rate_limited_packets; /* HELLO/QUERY 限速丢弃 */
+    atomic_uint_fast64_t auth_rejected_packets; /* 混部版本/HMAC 验不过 */
+    atomic_uint_fast64_t replay_rejected_packets; /* seq 不增/旧 boot 重放 */
+
+    /* R13 beacon 签名（env-only，create 时定死不换钥）：
+     * auth_enabled 时只发/只收 v2。auth_key 为域分离
+     * 子钥（不存 PSK 原文）；boot_id 本进程代际随机
+     * 标识；auth_seq 每发一包单调递增（原子，多线程
+     * serialize 并发安全）。 */
+    bool     auth_enabled;
+    uint8_t  auth_key[32];
+    uint64_t boot_id;
+    atomic_uint_fast64_t auth_seq;
+
+    /* 防重放缓存，topo_mutex 保护（与拓扑同锁：淘汰
+     * 判定要看身份是否存活，拆锁会有竞态窗）。 */
+    struct {
+        bool     used;
+        char     name[DISC_NODE_NAME_LEN];
+        uint32_t pid;
+        uint64_t boot_id;      /* 当前代 */
+        uint64_t max_seq;      /* 当前代已见最大 seq */
+        uint64_t tombstones[DISC_REPLAY_TOMBSTONE_BOOTS];
+        uint32_t tombstone_count;
+        uint32_t tombstone_next; /* 环形覆盖最旧墓碑 */
+        uint64_t last_seen_ms;
+    } replay_cache[DISC_REPLAY_MAX_IDENTITIES];
 
     /* 回调：cb_mutex 串行化 set 与 invoke，destroy 注销后
      * 保证无回调在跑（防 transport 回调 UAF，R2） */
@@ -105,6 +162,54 @@ static uint64_t disc_monotonic_ms(void) {
 }
 
 #define DISC_REPLY_RATE_LIMIT_PER_SEC 5
+
+/* 强随机字节（boot_id 用）：取不到即失败，配钥时
+ * create fail-closed，不用弱随机冒充代际标识。 */
+static bool disc_random_bytes(uint8_t* out, size_t len) {
+#if defined(_WIN32)
+    size_t got = 0;
+    while (got < len) {
+        unsigned int v = 0;
+        if (rand_s(&v) != 0) return false;
+        size_t chunk = len - got < sizeof(v) ? len - got : sizeof(v);
+        memcpy(out + got, &v, chunk);
+        got += chunk;
+    }
+    return true;
+#elif defined(__linux__)
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = getrandom(out + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || \
+      defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(out, len);
+    return true;
+#else
+    (void)out; (void)len;
+    return false;
+#endif
+}
+
+static void disc_put_be64(uint8_t* out, uint64_t v) {
+    for (int i = 7; i >= 0; i--) {
+        out[i] = (uint8_t)(v & 0xffu);
+        v >>= 8;
+    }
+}
+
+static uint64_t disc_get_be64(const uint8_t* in) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | in[i];
+    return v;
+}
 
 /* per-source 限速：同一源 IP 每秒 HELLO/QUERY 回复各至多
  * 5 次，超限丢弃并计数（防反射放大/printf 洪水，R2）。 */
@@ -172,9 +277,10 @@ static void disc_invoke_change_cb(DiscoveryManager* dm,
 /* ══════════════════════════════════════════════════════════ */
 
 /* beacon 线上固定部分：magic4+ver1+type1+name64+pid4+caps1+tcount2
- * = 77，尾部 ipv4(4)+port(2)+crc(4) = 10。 */
+ * = 77，尾部 ipv4(4)+port(2)+crc(4) = 10；v2 再加
+ * boot_id(8)+seq(8)+HMAC(32) = 48。 */
 #define DISC_BEACON_FIXED_SIZE 87u
-_Static_assert(DISC_BEACON_FIXED_SIZE +
+_Static_assert(DISC_BEACON_FIXED_SIZE + DISC_AUTH_TAIL_SIZE +
                DISC_MAX_TOPICS_PER_NODE * sizeof(TopicAdvert) <=
                DISC_BEACON_MAX_SIZE,
                "beacon buffer must hold DISC_MAX_TOPICS_PER_NODE topics");
@@ -193,13 +299,16 @@ static int serialize_beacon(uint8_t* buf, size_t buf_size,
 
     /* 容量不够显式失败：旧实现写满截断 topic 却照写 tcount，
      * 接收方按 tcount 校验必拒，节点静默不可发现。 */
-    size_t need = DISC_BEACON_FIXED_SIZE + tcount32 * sizeof(TopicAdvert);
+    size_t need = DISC_BEACON_FIXED_SIZE +
+                  tcount32 * sizeof(TopicAdvert) +
+                  (dm->auth_enabled ? DISC_AUTH_TAIL_SIZE : 0);
     if (buf_size < need) return ERR_OVERFLOW;
 
     size_t off = 0;
     uint32_t magic = DISC_MAGIC;
     memcpy(buf + off, &magic, 4); off += 4;
-    buf[off++] = DISC_VERSION;
+    buf[off++] = dm->auth_enabled ? DISC_VERSION_SIGNED
+                                  : DISC_VERSION_UNSIGNED;
     buf[off++] = msg_type;
     memcpy(buf + off, dm->my_name, DISC_NODE_NAME_LEN); off += DISC_NODE_NAME_LEN;
     memcpy(buf + off, &dm->my_pid, 4); off += 4;
@@ -224,7 +333,35 @@ static int serialize_beacon(uint8_t* buf, size_t buf_size,
     uint32_t crc = crc32(buf + 4, off - 4);
     memcpy(buf + off, &crc, 4); off += 4;
 
+    if (dm->auth_enabled) {
+        /* seq 单调递增，溢出即显式失败不回绕（回绕会让
+         * 新包与古包同 seq，防重放口径崩塌）。发包失败
+         * 也消耗 seq，跳号无妨。 */
+        uint64_t prev = atomic_fetch_add(&dm->auth_seq, 1);
+        if (prev >= UINT64_MAX - 1) {
+            atomic_store(&dm->auth_seq, UINT64_MAX);
+            return ERR_OVERFLOW;
+        }
+        uint64_t seq = prev + 1;
+        disc_put_be64(buf + off, dm->boot_id); off += 8;
+        disc_put_be64(buf + off, seq); off += 8;
+        uint8_t mac[32];
+        kun_net_auth_hmac_sha256_2(
+            dm->auth_key, sizeof(dm->auth_key),
+            (const uint8_t*)DISC_AUTH_BEACON_DOMAIN,
+            sizeof(DISC_AUTH_BEACON_DOMAIN), /* 含 NUL 分隔 */
+            buf, off, mac);
+        memcpy(buf + off, mac, 32); off += 32;
+    }
+
     return (int)off;
+}
+
+int discovery_serialize_beacon(DiscoveryManager* dm, uint8_t msg_type,
+                               uint8_t* buf, size_t buf_size) {
+    if (!dm || !buf) return ERR_INVALID_PARAM;
+    if (msg_type > DISC_MSG_QUERY) return ERR_INVALID_PARAM;
+    return serialize_beacon(buf, buf_size, msg_type, dm);
 }
 
 /* 字符串字段必须在定长内 NUL 结尾、非空（可选）、可打印。
@@ -244,10 +381,12 @@ static bool disc_str_valid(const char* str, size_t cap, bool allow_empty) {
 #define DISC_CAPS_KNOWN_MASK \
     (CAP_PUBLISHER | CAP_SUBSCRIBER | CAP_SERVICE | CAP_FUSION)
 
-int discovery_deserialize_beacon(const uint8_t* buf, size_t len,
-                                 uint8_t* msg_type, NodeInfo* node) {
+int discovery_deserialize_beacon_ex(const uint8_t* buf, size_t len,
+                                    uint8_t* msg_type, NodeInfo* node,
+                                    DiscoveryBeaconAuth* auth) {
     if (!buf || !msg_type || !node) return ERR_INVALID_PARAM;
     if (len < DISC_BEACON_FIXED_SIZE) return ERR_INVALID_PARAM;
+    if (auth) memset(auth, 0, sizeof(*auth));
 
     uint32_t magic;
     memcpy(&magic, buf, 4);
@@ -255,7 +394,8 @@ int discovery_deserialize_beacon(const uint8_t* buf, size_t len,
 
     size_t off = 4;
     uint8_t ver = buf[off++];
-    if (ver != DISC_VERSION) return ERR_INVALID_PARAM;
+    if (ver != DISC_VERSION_UNSIGNED && ver != DISC_VERSION_SIGNED)
+        return ERR_INVALID_PARAM;
     *msg_type = buf[off++];
     if (*msg_type > DISC_MSG_QUERY) return ERR_INVALID_PARAM;
 
@@ -280,7 +420,9 @@ int discovery_deserialize_beacon(const uint8_t* buf, size_t len,
      * ipv4(4)+port(2)+crc(4)=10，截断包越界读 6 字节。
      * 现在要求整包长度与 tcount 严格自洽，尾随字节也拒绝。 */
     size_t expected = DISC_BEACON_FIXED_SIZE +
-                      (size_t)tcount * sizeof(TopicAdvert);
+                      (size_t)tcount * sizeof(TopicAdvert) +
+                      (ver == DISC_VERSION_SIGNED
+                           ? DISC_AUTH_TAIL_SIZE : 0);
     if (len != expected) return ERR_INVALID_PARAM;
 
     node->topic_count = tcount;
@@ -309,9 +451,33 @@ int discovery_deserialize_beacon(const uint8_t* buf, size_t len,
     if (received_crc != computed_crc) {
         return ERR_INVALID_PARAM;
     }
+    off += 4;
+
+    if (auth) auth->version = ver;
+    if (ver == DISC_VERSION_SIGNED) {
+        uint64_t boot_id = disc_get_be64(buf + off); off += 8;
+        uint64_t seq = disc_get_be64(buf + off); off += 8;
+        /* boot_id/seq 为 0 不是合法代际/序号（发送方从
+         * 1 起、boot 随机非零），结构层直接拒绝。 */
+        if (boot_id == 0 || seq == 0) return ERR_INVALID_PARAM;
+        if (auth) {
+            auth->boot_id = boot_id;
+            auth->seq = seq;
+            auth->signed_len = len - 32;
+            memcpy(auth->hmac, buf + off, 32);
+        }
+    }
 
     node->alive = true;
     return 0;
+}
+
+int discovery_deserialize_beacon(const uint8_t* buf, size_t len,
+                                 uint8_t* msg_type, NodeInfo* node) {
+    /* 结构解析 only：v2 在此不验签，验签在
+     * discovery_handle_packet（须持 dm 的子钥）。 */
+    return discovery_deserialize_beacon_ex(buf, len, msg_type,
+                                           node, NULL);
 }
 
 /* ══════════════════════════════════════════════════════════ */
@@ -468,17 +634,159 @@ static void* beacon_thread_fn(void* arg) {
     return NULL;
 }
 
+/* 防重放判定 + 提交（调用前已验 HMAC：验签不过的包
+ * 绝不进缓存，否则攻击者用未来 seq 的伪造包毒化缓存
+ * 挡住合法包）。同 boot seq 必须严格递增；旧 boot
+ * （墓碑内）整包重放一律拒绝，不得当新代接受；未见
+ * 过的新 boot 接受并把旧代入墓碑。返回 0 接受、
+ * -1 重放/陈旧。topo_mutex 内判定+提交原子完成，
+ * 并发同包只有一个能过。 */
+static int disc_replay_commit(DiscoveryManager* dm,
+                              const NodeInfo* node,
+                              const DiscoveryBeaconAuth* auth) {
+    uint64_t now = disc_monotonic_ms();
+    int rc = -1;
+    pthread_mutex_lock(&dm->topo_mutex);
+    int idx = -1, empty = -1;
+    for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
+        if (!dm->replay_cache[i].used) {
+            if (empty < 0) empty = i;
+            continue;
+        }
+        if (dm->replay_cache[i].pid == node->pid &&
+            strcmp(dm->replay_cache[i].name, node->name) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        if (empty < 0) {
+            /* 缓存满：淘汰最旧的非存活身份。存活身份
+             * 至多 DISC_MAX_NODES(64) < 缓存容量(128)，
+             * 必有非存活者可淘汰；被淘汰身份的古包此后
+             * 可能被当新包——有界地平线，头文件明说。 */
+            int victim = -1;
+            for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
+                bool alive = false;
+                for (uint32_t j = 0; j < dm->topology.node_count; j++) {
+                    if (dm->topology.nodes[j].alive &&
+                        dm->topology.nodes[j].pid ==
+                            dm->replay_cache[i].pid &&
+                        strcmp(dm->topology.nodes[j].name,
+                               dm->replay_cache[i].name) == 0) {
+                        alive = true;
+                        break;
+                    }
+                }
+                if (alive) continue;
+                if (victim < 0 ||
+                    dm->replay_cache[i].last_seen_ms <
+                        dm->replay_cache[victim].last_seen_ms)
+                    victim = i;
+            }
+            empty = victim;
+        }
+        if (empty >= 0) {
+            memset(&dm->replay_cache[empty], 0,
+                   sizeof(dm->replay_cache[empty]));
+            dm->replay_cache[empty].used = true;
+            snprintf(dm->replay_cache[empty].name,
+                     DISC_NODE_NAME_LEN, "%s", node->name);
+            dm->replay_cache[empty].pid = node->pid;
+            dm->replay_cache[empty].boot_id = auth->boot_id;
+            dm->replay_cache[empty].max_seq = auth->seq;
+            dm->replay_cache[empty].last_seen_ms = now;
+            rc = 0;
+        }
+        pthread_mutex_unlock(&dm->topo_mutex);
+        return rc;
+    }
+    if (dm->replay_cache[idx].boot_id == auth->boot_id) {
+        if (auth->seq > dm->replay_cache[idx].max_seq) {
+            dm->replay_cache[idx].max_seq = auth->seq;
+            dm->replay_cache[idx].last_seen_ms = now;
+            rc = 0;
+        }
+    } else {
+        bool tombstoned = false;
+        for (uint32_t i = 0;
+             i < dm->replay_cache[idx].tombstone_count; i++) {
+            if (dm->replay_cache[idx].tombstones[i] ==
+                auth->boot_id) {
+                tombstoned = true;
+                break;
+            }
+        }
+        if (!tombstoned) {
+            /* 新代：旧代入墓碑环（覆盖最旧），seq 重新计。 */
+            uint32_t slot = dm->replay_cache[idx].tombstone_next;
+            dm->replay_cache[idx].tombstones[slot] =
+                dm->replay_cache[idx].boot_id;
+            dm->replay_cache[idx].tombstone_next =
+                (slot + 1) % DISC_REPLAY_TOMBSTONE_BOOTS;
+            if (dm->replay_cache[idx].tombstone_count <
+                DISC_REPLAY_TOMBSTONE_BOOTS)
+                dm->replay_cache[idx].tombstone_count++;
+            dm->replay_cache[idx].boot_id = auth->boot_id;
+            dm->replay_cache[idx].max_seq = auth->seq;
+            dm->replay_cache[idx].last_seen_ms = now;
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&dm->topo_mutex);
+    return rc;
+}
+
 void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
                              size_t len, const struct sockaddr_in* from) {
+    if (!dm || !buf || !from) return;
     uint8_t msg_type;
     NodeInfo node;
-    if (discovery_deserialize_beacon(buf, len, &msg_type, &node) != 0) {
+    DiscoveryBeaconAuth auth;
+    if (discovery_deserialize_beacon_ex(buf, len, &msg_type, &node,
+                                        &auth) != 0) {
         atomic_fetch_add(&dm->rejected_packets, 1);
         return;
     }
 
-    /* Skip our own messages */
+    /* R13 混部即分区：配钥只收 v2 签名包，未配钥只收
+     * v1。降级包（配钥节点收到 v1）与验不了的包
+     * （未配钥收到 v2）一律拒绝计数，不静默兼容——
+     * 全队须同升级同配钥（discovery.h 明说）。 */
+    if ((dm->auth_enabled && auth.version != DISC_VERSION_SIGNED) ||
+        (!dm->auth_enabled && auth.version != DISC_VERSION_UNSIGNED)) {
+        atomic_fetch_add(&dm->rejected_packets, 1);
+        atomic_fetch_add(&dm->auth_rejected_packets, 1);
+        return;
+    }
+    if (dm->auth_enabled) {
+        uint8_t expect[32];
+        kun_net_auth_hmac_sha256_2(
+            dm->auth_key, sizeof(dm->auth_key),
+            (const uint8_t*)DISC_AUTH_BEACON_DOMAIN,
+            sizeof(DISC_AUTH_BEACON_DOMAIN),
+            buf, auth.signed_len, expect);
+        if (!kun_net_auth_ct_equal(expect, auth.hmac, 32)) {
+            atomic_fetch_add(&dm->rejected_packets, 1);
+            atomic_fetch_add(&dm->auth_rejected_packets, 1);
+            return;
+        }
+    }
+
+    /* Skip our own messages（验签后跳过：伪造的同名包
+     * 已在上面计数，不被 own-skip 吞掉） */
     if (strcmp(node.name, dm->my_name) == 0 && node.pid == dm->my_pid) return;
+
+    /* 防重放：所有消息类型同口径（HELLO 保活幽灵、
+     * GOODBYE 踢人、QUERY 反射都靠重放）。提交在拓扑
+     * 更新之前：身份冲突/拓扑满被拒的合法包也消耗
+     * seq，下一心跳 seq 更大照常通过，不留重放窗。 */
+    if (dm->auth_enabled &&
+        disc_replay_commit(dm, &node, &auth) != 0) {
+        atomic_fetch_add(&dm->rejected_packets, 1);
+        atomic_fetch_add(&dm->replay_rejected_packets, 1);
+        return;
+    }
 
     /* Fill in source IP：以 recvaddr 为准，不信包内字段 */
     node.ipv4_address = from->sin_addr.s_addr;
@@ -522,9 +830,9 @@ void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
         case DISC_MSG_GOODBYE: {
             /* 踢人必须 name+pid+源 IP+unicast_port 四者与
              * 拓扑记录一致（R4 补绑端口）：旧实现只比 name，
-             * 一包伪造 GOODBYE 踢任意节点。CRC 不是认证，
-             * 同 IP 同 pid 同端口的冒充仍在信任边界外
-             * （见 discovery.h），但随手伪造已被挡住。 */
+             * 踢人。未配钥时 CRC 不是认证，同 IP 同 pid
+             * 同端口的冒充仍在信任边界外；配钥时 GOODBYE
+             * 另过 HMAC+防重放（见 discovery.h）。 */
             NodeInfo left;
             bool matched = false;
             pthread_mutex_lock(&dm->topo_mutex);
@@ -650,6 +958,47 @@ DiscoveryManager* discovery_create(const char* node_name, uint8_t capabilities) 
     dm->my_capabilities = capabilities;
     dm->unicast_port = DISC_DEFAULT_UNICAST_PORT;
 
+    /* R13 env-only 同钥域分离（用户拍板）：与 TCP 数据
+     * 面同读 FLOW_NET_AUTH_PSK，env 在场（含空串）即
+     * 按已配置校验，非法 create 失败 fail-closed，不
+     * 静默退回未签名。只存域分离子钥，不存 PSK 原文。
+     * 经 net_transport_set_auth_psk API 配钥的部署
+     * discovery 仍未签名（env 未设时）——明说见
+     * discovery.h/network_transport.h，须改走 env
+     * 才能让 discovery 与数据面同口径。 */
+    {
+        const char* psk_env = getenv("FLOW_NET_AUTH_PSK");
+        if (psk_env) {
+            if (!kun_net_auth_psk_valid(psk_env, DISC_PSK_MIN_LEN,
+                                        DISC_PSK_MAX_LEN)) {
+                fprintf(stderr,
+                        "[discovery] FLOW_NET_AUTH_PSK present but "
+                        "invalid (len must be %d-%d, non-blank); "
+                        "refusing to start unsigned\n",
+                        DISC_PSK_MIN_LEN, DISC_PSK_MAX_LEN);
+                free(dm);
+                return NULL;
+            }
+            kun_net_auth_hmac_sha256(
+                (const uint8_t*)psk_env, strlen(psk_env),
+                (const uint8_t*)DISC_AUTH_KEY_DOMAIN,
+                sizeof(DISC_AUTH_KEY_DOMAIN) - 1, dm->auth_key);
+            uint8_t boot_bytes[8];
+            do {
+                if (!disc_random_bytes(boot_bytes, sizeof(boot_bytes))) {
+                    fprintf(stderr,
+                            "[discovery] no strong random source for "
+                            "boot_id; refusing signed mode\n");
+                    free(dm);
+                    return NULL;
+                }
+                dm->boot_id = disc_get_be64(boot_bytes);
+            } while (dm->boot_id == 0);
+            dm->auth_enabled = true;
+        }
+    }
+    atomic_init(&dm->auth_seq, 0);
+
     pthread_mutex_init(&dm->topo_mutex, NULL);
     pthread_mutex_init(&dm->cb_mutex, NULL);
     pthread_mutex_init(&dm->rate_mutex, NULL);
@@ -659,6 +1008,8 @@ DiscoveryManager* discovery_create(const char* node_name, uint8_t capabilities) 
     /* Setup UDP multicast socket */
     dm->sock_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (dm->sock_fd < 0) {
+        volatile uint8_t* p = dm->auth_key;
+        for (size_t i = 0; i < sizeof(dm->auth_key); i++) p[i] = 0;
         free(dm);
         return NULL;
     }
@@ -686,6 +1037,8 @@ DiscoveryManager* discovery_create(const char* node_name, uint8_t capabilities) 
     atomic_init(&dm->mcast_done, 0);
     atomic_init(&dm->rejected_packets, 0);
     atomic_init(&dm->rate_limited_packets, 0);
+    atomic_init(&dm->auth_rejected_packets, 0);
+    atomic_init(&dm->replay_rejected_packets, 0);
     if (pthread_create(&dm->mcast_thread, NULL, mcast_join_fn, dm) == 0) {
         dm->mcast_thread_live = 1;
         for (int i = 0; i < 30 && !atomic_load(&dm->mcast_done); i++)
@@ -718,6 +1071,10 @@ void discovery_destroy(DiscoveryManager* dm) {
     }
 
     if (dm->sock_fd >= 0) close(dm->sock_fd);
+    {
+        volatile uint8_t* p = dm->auth_key;
+        for (size_t i = 0; i < sizeof(dm->auth_key); i++) p[i] = 0;
+    }
     pthread_mutex_destroy(&dm->topo_mutex);
     pthread_mutex_destroy(&dm->cb_mutex);
     pthread_mutex_destroy(&dm->rate_mutex);
@@ -1033,6 +1390,16 @@ uint64_t discovery_rejected_packets(const DiscoveryManager* dm) {
 uint64_t discovery_rate_limited_packets(const DiscoveryManager* dm) {
     if (!dm) return 0;
     return atomic_load(&((DiscoveryManager*)dm)->rate_limited_packets);
+}
+
+uint64_t discovery_auth_rejected_packets(const DiscoveryManager* dm) {
+    if (!dm) return 0;
+    return atomic_load(&((DiscoveryManager*)dm)->auth_rejected_packets);
+}
+
+uint64_t discovery_replay_rejected_packets(const DiscoveryManager* dm) {
+    if (!dm) return 0;
+    return atomic_load(&((DiscoveryManager*)dm)->replay_rejected_packets);
 }
 
 int discovery_find_publishers(const TopologyGraph* g, const char* topic,

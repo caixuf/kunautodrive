@@ -109,12 +109,14 @@
  * 应答只证明对端在建连时刻持有同一预共享密钥——防不
  * 知钥者在线冒充与未认证注入，nonce 防握手重放。它不
  * 加密、不做逐帧完整性，握手后链路窃听/劫持不在保护
- * 内；挑战-应答无信道绑定，中继不在保护内：discovery
- * 未认证时伪造 HELLO 可诱导本端连向攻击者，攻击者把
- * 三段握手原样中继给真服务器即可拿到数据面（注入帧
- * 被投递、下行明文可读）——「伪造 HELLO 拿不到数据
- * 面」不成立，闭环须靠 discovery 签名/TLS（登记后续，
- * R8 评估见报告）。客户端先发证明，假服务器可收割
+ * 内；挑战-应答无信道绑定，中继不在保护内。discovery
+ * 签名（R13，env-only 同钥域分离）封死伪造 HELLO
+ * 诱导建连这一前置：env 配钥时伪造/重放 beacon 被
+ * 拒、不触发 connect；但只经 API 配钥而 env 未设时
+ * discovery 仍未签名，伪造 HELLO 仍可诱导本端连向
+ * 攻击者并中继握手拿到数据面，活中继（实时转发新鲜
+ * 签名 beacon + 握手）同样不在保护内，根除须 TLS/
+ * 信道绑定（登记后续）。客户端先发证明，假服务器可收割
  * (nonce,HMAC) 离线爆破弱 PSK，故 PSK 必须是高熵随机
  * 串：长度门只防误配截断/占位（纯空白另行拒绝），
  * 不保证熵。同 PSK 的节点之间不区分身份。混部口径：
@@ -169,6 +171,7 @@
 
 #include "message_bus.h"
 #include "discovery.h"
+#include "net_auth_c.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -196,8 +199,8 @@ extern "C" {
  * 与非超时握手失败的 auth_rejected 分账（lifecycle 中
  * 止不计任一账）。未认证入站子上限为总上限一半，满
  * 时淘汰最新未认证 peer 让位。 */
-#define NET_AUTH_PSK_MIN_LEN        16
-#define NET_AUTH_PSK_MAX_LEN        128
+#define NET_AUTH_PSK_MIN_LEN        KUN_NET_AUTH_PSK_MIN_LEN
+#define NET_AUTH_PSK_MAX_LEN        KUN_NET_AUTH_PSK_MAX_LEN
 #define NET_AUTH_TIMEOUT_MS         2000
 #define NET_MAX_UNAUTH_CONNECTIONS  16
 /* 未认证淘汰宽限（R11/R12）：accept 后
@@ -268,8 +271,11 @@ void net_transport_stop(NetworkTransport* t);
  * 服务器收割证明后离线爆破）。双方须同配同一 PSK；
  * 只配一侧连接被拒，不降级明文。
  * 边界：只证明持钥，不加密、不逐帧完整性、无信道绑定
- * （中继不在保护内）、不区分同钥节点身份，discovery
- * 仍未认证（见文件头能力边界）。
+ * （中继不在保护内）、不区分同钥节点身份。discovery
+ * 签名走 env-only 同钥域分离（R13）：env 配钥时
+ * discovery 发/收 v2 签名 beacon；只经本 API 配钥而
+ * env 未设时 discovery 仍未签名，伪造 HELLO 仍可
+ * 触发建连尝试（数据面握手挡注入，中继面见文件头）。
  */
 int net_transport_set_auth_psk(NetworkTransport* t, const char* psk);
 

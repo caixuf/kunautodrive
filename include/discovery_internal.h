@@ -18,10 +18,32 @@
 extern "C" {
 #endif
 
+/** v2 签名尾部解析结果（结构层，不含验签结论）。 */
+typedef struct {
+    uint8_t  version;     /**< 1=未签名，2=签名 */
+    uint64_t boot_id;     /**< v2 发送方代际标识，非零 */
+    uint64_t seq;         /**< v2 单调序号，非零 */
+    size_t   signed_len;  /**< HMAC 覆盖的包前缀长度（len-32） */
+    uint8_t  hmac[32];
+} DiscoveryBeaconAuth;
+
 /** 严格解析 beacon：精确长度/版本/类型/字符串终止全校验。
- *  成功返回 0 并填充 msg_type/node；任何不合规返回负值。 */
+ *  成功返回 0 并填充 msg_type/node；任何不合规返回负值。
+ *  注意：结构解析 only，v2 在此不验签——验签与防重放
+ *  在 discovery_handle_packet（须持 dm 的子钥与缓存），
+ *  单独调用本函数不得当作已认证。 */
 int discovery_deserialize_beacon(const uint8_t* buf, size_t len,
                                  uint8_t* msg_type, NodeInfo* node);
+
+/** 同上，并回填签名尾部（auth 可为 NULL）。 */
+int discovery_deserialize_beacon_ex(const uint8_t* buf, size_t len,
+                                    uint8_t* msg_type, NodeInfo* node,
+                                    DiscoveryBeaconAuth* auth);
+
+/** 按 dm 当前口径序列化一包 beacon（配钥 v2 签名并
+ *  消耗一个 seq，未配钥 v1）。返回长度或负值。 */
+int discovery_serialize_beacon(DiscoveryManager* dm, uint8_t msg_type,
+                               uint8_t* buf, size_t buf_size);
 
 /** 处理一个收到的 beacon 包（recv 线程同款路径）。
  *  from 为 UDP 源地址；源 IP 以 from 为准，不信包内字段。 */

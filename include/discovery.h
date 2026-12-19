@@ -9,31 +9,54 @@
  *   组播地址 239.255.0.100:5500，消息格式：
  *     [magic:DISC(4B)|ver(1B)|type(1B)|name(64B)|pid(4B)|caps(1B)|
  *      topic_count(2B)|topics(N)|ipv4(4B)|port(2B)|crc32(4B)]
+ *     v2（配 FLOW_NET_AUTH_PSK 时）尾部再加
+ *      [boot_id(8B BE)|seq(8B BE)|HMAC-SHA256(32B)]
  *
  * 消息类型：HELLO(0)/HEARTBEAT(1)/GOODBYE(2)/QUERY(3)
  * 心跳间隔 2s，超时 10s 标记死亡
  *
- * ── 信任契约（④ 第一刀 + R2，2026-12-18）────────────────
- * CRC32 只防随机损坏、不是认证：同组播域内任何人都能伪造
- * beacon。本层靠严格校验 + 绑定收窄伪造面：精确长度、版本/
- * 类型/caps 校验、name/topic 强制 NUL 结尾、源 IP 以 recvaddr
- * 为准、GOODBYE 必须 name+pid+源 IP+unicast_port 四者与拓扑记录一致才
- * 踢人、存活节点身份绑定（同 name+pid 异源 IP 的 HELLO/
- * HEARTBEAT 拒绝并计数，不覆盖已有记录的 IP/端口；节点
- * 死亡/超时后才接受新 IP 复活，合法换 IP 最迟等超时窗口）、
- * HELLO/QUERY 回复 per-source 限速（防反射放大与 printf 洪水）、
- * HELLO 驱动自动 connect 前校验端口与地址类别（0/8、127/8、
- * 169.254/16、组播/广播不连）。
- * 边界明说：攻击者仍可伪造 HELLO 冒充新节点污染拓扑、触发
- * 对其自报单播 ip:port 的连接尝试；配了 TCP PSK 时伪造
- * HELLO 还可诱导本端连向攻击者并中继挑战-应答握手到真
- * 服务器，从而拿到数据面（无信道绑定，R8 收窄宣称）。
- * 真正的身份认证（beacon 签名/令牌）不在本刀：R8 已做
- * 设计评估（v2 尾部 HMAC+boot_id/seq 防重放、密钥耦
- * 合、混部分区口径，见 fix-net 报告 R8 节；R9 修订防
- * 重放缓存口径：每节点记最近 N 个 boot_id 墓碑，跨代
- * 整包重放不得当新 boot 接受），实现登记后续，待拍板
- * 密钥耦合与混部口径后一轮落地。
+ * ── 信任契约（④ 第一刀 + R2 + R13 签名）──────────────
+ * 两种口径，create 时由环境变量定死、运行期不换
+ * （env 须在 discovery_create 与 net_transport_create
+ * 之前设置好，两对象各读一次，事后改 env 不生效）：
+ * (a) 未配 FLOW_NET_AUTH_PSK：v1 未签名。CRC32 只防
+ * 随机损坏、不是认证，同组播域内任何人都能伪造
+ * beacon；本层靠严格校验 + 绑定收窄伪造面（精确长度、
+ * 版本/类型/caps 校验、name/topic 强制 NUL 结尾、源
+ * IP 以 recvaddr 为准、GOODBYE name+pid+源 IP+
+ * unicast_port 四绑定、存活节点身份绑定、HELLO/QUERY
+ * per-source 限速、自动 connect 前地址类别校验）。
+ * 攻击者仍可伪造 HELLO 冒充新节点污染拓扑、触发对其
+ * 自报单播 ip:port 的连接尝试。
+ * (b) 配了 FLOW_NET_AUTH_PSK（与 TCP 数据面同钥、
+ * 域分离子钥 HMAC(PSK,"kun-disc-auth-v1/key")，用户
+ * 2026-12-19 拍板 env-only）：发 v2 签名 beacon
+ * （尾部 boot_id 随机代际 + seq 单调 + HMAC 覆盖
+ * 域串与整包），只收 v2——伪造 HELLO/GOODBYE/QUERY、
+ * 篡改任一字段、错钥签名一律拒绝计数
+ * （discovery_auth_rejected_packets）。防重放按
+ * (name,pid) 记当前 boot 最大 seq + 最近 8 个旧
+ * boot_id 墓碑：同 boot seq 不增、旧 boot 整包重放
+ * 一律拒绝（discovery_replay_rejected_packets），
+ * 验签不过的包不进缓存（防未来 seq 毒化）。缓存
+ * 至多 128 身份，满时淘汰最旧非存活身份——地平线
+ * 有限：被淘汰身份/超 8 代之前的古包重放可能被当
+ * 新包，这是内存有界的明说取舍。env 在场（含空串/
+ * 纯空白/超界）即校验，非法 discovery_create 直接
+ * 失败 fail-closed，不静默退回未签名。
+ * 混部即分区（明说）：配钥节点拒 v1、未配钥节点拒
+ * v2，双方互不可见——升级必须全队同升同配钥，无
+ * 静默兼容开关。经 net_transport_set_auth_psk API
+ * 配钥而 env 未设的部署，discovery 仍是未签名口径
+ * (a)（env-only 的已知面）：要 discovery 与数据面
+ * 同口径必须改走 env。
+ * 签名边界：证明持钥者著述了 name/pid/port/topics，
+ * 不证明源 IP 归属（源 IP 仍以 recvaddr 为准、身份
+ * 绑定继续分工），同钥不区分节点身份，活中继（实时
+ * 转发新鲜 beacon）不在保护内，弱 PSK 可离线爆破
+ * 须用高熵随机串。name+pid 须全队唯一：同名同 pid
+ * 的两个活实例不同 boot 会互斥（后到代际使先到代际
+ * 进墓碑），属身份配置错误。
  * 判死口径与 ① heartbeat / ③ 健康对账：本层只管拓扑存活
  * （DISC_NODE_TIMEOUT_MS），不另设业务判死阈值。
  * 回调契约：graph 参数是拓扑副本（仅回调期间有效，不得保存
@@ -193,6 +216,14 @@ uint64_t discovery_rejected_packets(const DiscoveryManager* dm);
 
 /** 累计被 per-source 限速丢弃的 HELLO/QUERY 回复数 */
 uint64_t discovery_rate_limited_packets(const DiscoveryManager* dm);
+
+/** 累计因混部版本（配钥收 v1/未配钥收 v2）或 HMAC
+ *  验不过被拒绝的 beacon 数（同时计入 rejected 总数） */
+uint64_t discovery_auth_rejected_packets(const DiscoveryManager* dm);
+
+/** 累计因防重放（同 boot seq 不增/旧 boot 重放）被
+ *  拒绝的 beacon 数（同时计入 rejected 总数） */
+uint64_t discovery_replay_rejected_packets(const DiscoveryManager* dm);
 
 /** 本节点名（create 后不变，指针生命周期同 dm） */
 const char* discovery_my_name(const DiscoveryManager* dm);

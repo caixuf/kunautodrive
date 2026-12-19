@@ -5,24 +5,12 @@
 #include "network_transport.h"
 #include "serializer.h"
 
-/* PSK 合法性单源（R8 env/API 共用，R10 提到平台分支
- * 之前供 Windows 桩共用，删双份空白判定）：长度在
- * [MIN,MAX] 且非纯空白——空串（env 在场但未注入）与
- * 16 个空格这类占位值一律拒绝，不静默退回明文。
- * 长度门不保证熵：弱口令可被假服务器收割证明后离线
- * 爆破，部署须用高熵随机串（头文件能力边界）。 */
+/* PSK 合法性单源在 net_auth_c.h（R13：env/API/
+ * discovery 三入口共用同一判定，删双份空白判定）。 */
+#include "net_auth_c.h"
 static bool auth_psk_valid(const char* psk) {
-    if (!psk) return false;
-    size_t len = strlen(psk);
-    if (len < NET_AUTH_PSK_MIN_LEN || len > NET_AUTH_PSK_MAX_LEN)
-        return false;
-    for (size_t i = 0; i < len; i++) {
-        char c = psk[i];
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' &&
-            c != '\v' && c != '\f')
-            return true;
-    }
-    return false;  /* 纯空白占位 */
+    return kun_net_auth_psk_valid(psk, NET_AUTH_PSK_MIN_LEN,
+                                  NET_AUTH_PSK_MAX_LEN);
 }
 
 #if defined(_WIN32)
@@ -352,7 +340,7 @@ static uint64_t monotonic_ms() {
  *   server -> client: "KNA3" + proof(32)
  * proof = HMAC-SHA256(psk, domain || peer_nonce || own_nonce)，
  * client/server 域分离防反射。只证明持钥：不加密、不逐帧
- * 完整性、discovery 仍未认证（头文件能力边界）。 */
+ * 完整性；discovery 签名 env-only 同钥域分离（R13，头文件能力边界）。 */
 static constexpr size_t kAuthNonceLen = 32;
 static constexpr size_t kAuthChallengeLen = 4 + kAuthNonceLen;
 static constexpr size_t kAuthResponseLen = 4 + kAuthNonceLen + 32;

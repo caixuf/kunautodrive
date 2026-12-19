@@ -167,6 +167,13 @@ static uint32_t test_crc32(const uint8_t* data, size_t len) {
 
 struct BeaconOpts {
     uint8_t ver = 1;
+    /* R13 签名构造：ver=2 时按线上格式追加
+     * boot_id/seq/HMAC。psk 为空则尾部全零（伪造形态）；
+     * sign_raw_psk 用 PSK 原文直签（域分离负例）。 */
+    const char* psk = nullptr;
+    uint64_t boot_id = 0x1122334455667788ULL;
+    uint64_t seq = 1;
+    bool sign_raw_psk = false;
     uint8_t type = 0;              /* HELLO */
     const char* name = "peer1";
     uint32_t pid = 4242;
@@ -213,6 +220,42 @@ static std::vector<uint8_t> build_beacon(const BeaconOpts& o) {
     append(&wire_port, 2);
     uint32_t crc = test_crc32(buf.data() + 4, buf.size() - 4);
     append(&crc, 4);
+    if (o.ver == 2) {
+        auto append_be64 = [&](uint64_t v) {
+            for (int i = 7; i >= 0; i--)
+                buf.push_back((uint8_t)(v >> (i * 8)));
+        };
+        append_be64(o.boot_id);
+        append_be64(o.seq);
+        uint8_t mac[32] = {};
+        if (o.psk) {
+            uint8_t key[32];
+            if (o.sign_raw_psk) {
+                std::memset(key, 0, sizeof(key));
+                std::memcpy(key, o.psk,
+                            std::strlen(o.psk) < sizeof(key)
+                                ? std::strlen(o.psk) : sizeof(key));
+                kun_net_auth::hmac_sha256(key, std::strlen(o.psk),
+                                          buf.data(), buf.size(),
+                                          mac);
+            } else {
+                /* 镜像线上口径：域分离子钥 + 域串前缀 */
+                kun_net_auth::hmac_sha256(
+                    (const uint8_t*)o.psk, std::strlen(o.psk),
+                    (const uint8_t*)"kun-disc-auth-v1/key",
+                    sizeof("kun-disc-auth-v1/key") - 1, key);
+                std::vector<uint8_t> msg;
+                const char* dom = "kun-disc-auth-v1/beacon";
+                msg.insert(msg.end(), dom,
+                           dom + sizeof("kun-disc-auth-v1/beacon"));
+                msg.insert(msg.end(), buf.begin(), buf.end());
+                kun_net_auth::hmac_sha256(key, sizeof(key),
+                                          msg.data(), msg.size(),
+                                          mac);
+            }
+        }
+        append(mac, sizeof(mac));
+    }
     return buf;
 }
 
@@ -484,7 +527,7 @@ int main(void) {
               "trailing-byte beacon accepted");
     }
     BeaconOpts bad;
-    bad.ver = 2;
+    bad.ver = 3;  /* R13: v2 是合法签名版，坏版本改 3 */
     auto pkt = build_beacon(bad);
     CHECK(discovery_deserialize_beacon(pkt.data(), pkt.size(), &mt,
                                        &node) != 0, "bad version accepted");
@@ -3048,6 +3091,269 @@ int main(void) {
         } else {
             std::printf("[test] no non-loopback IPv4, "
                         "local-admission segment skipped\n");
+        }
+    }
+
+    /* ── R13: discovery beacon 签名（env-only 同钥域分离）── */
+    {
+        const char* kDiscPsk = "r13-disc-psk-0123456789abcdef";
+        const char* kWrongPsk = "r13-wrong-psk-0123456789abcde";
+        /* env 非法 fail-closed，拒绝后合法仍可 create */
+        setenv("FLOW_NET_AUTH_PSK", "", 1);
+        CHECK(discovery_create("r13_bad", CAP_PUBLISHER) == nullptr,
+              "empty env psk discovery silently unsigned");
+        setenv("FLOW_NET_AUTH_PSK",
+               "\v\f\v\f\v\f\v\f\v\f\v\f\v\f\v\f", 1);
+        CHECK(discovery_create("r13_bad", CAP_PUBLISHER) == nullptr,
+              "blank env psk discovery accepted");
+        setenv("FLOW_NET_AUTH_PSK", "short", 1);
+        CHECK(discovery_create("r13_bad", CAP_PUBLISHER) == nullptr,
+              "short env psk discovery accepted");
+        setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+        DiscoveryManager* dm_k =
+            discovery_create("r13_keyed", CAP_SUBSCRIBER);
+        unsetenv("FLOW_NET_AUTH_PSK");
+        CHECK(dm_k != nullptr, "keyed discovery_create failed");
+        struct sockaddr_in from_k{};
+        from_k.sin_family = AF_INET;
+        from_k.sin_port = htons(5500);
+        inet_pton(AF_INET, "10.0.0.21", &from_k.sin_addr);
+        auto signed_opts = [&](uint8_t type, uint64_t seq) {
+            BeaconOpts o;
+            o.ver = 2; o.type = type; o.name = "r13_peer";
+            o.pid = 7311; o.port = 7799; o.psk = kDiscPsk;
+            o.seq = seq;
+            return o;
+        };
+        /* 混部降级：配钥节点拒 v1 未签名 HELLO */
+        {
+            BeaconOpts o; o.name = "r13_peer"; o.pid = 7311;
+            o.port = 7799;
+            auto pkt = build_beacon(o);
+            uint64_t a0 = discovery_auth_rejected_packets(dm_k);
+            discovery_handle_packet(dm_k, pkt.data(), pkt.size(),
+                                    &from_k);
+            CHECK(!peer_alive(dm_k, "r13_peer"),
+                  "keyed discovery accepted unsigned v1 hello");
+            CHECK(discovery_auth_rejected_packets(dm_k) == a0 + 1,
+                  "v1 downgrade not counted as auth reject");
+        }
+        /* 合法签名 HELLO 入拓扑；整包重放与陈旧 seq 拒绝 */
+        auto hello10 = build_beacon(signed_opts(0, 10));
+        discovery_handle_packet(dm_k, hello10.data(),
+                                hello10.size(), &from_k);
+        CHECK(peer_alive(dm_k, "r13_peer"),
+              "signed hello not discovered");
+        {
+            uint64_t r0 = discovery_replay_rejected_packets(dm_k);
+            discovery_handle_packet(dm_k, hello10.data(),
+                                    hello10.size(), &from_k);
+            auto stale = build_beacon(signed_opts(1, 9));
+            discovery_handle_packet(dm_k, stale.data(),
+                                    stale.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 2,
+                  "replay/stale seq not rejected");
+            CHECK(peer_alive(dm_k, "r13_peer"),
+                  "peer died on replay reject");
+        }
+        /* 伪造：篡改端口（HMAC 不符）/错钥/原文直签，
+         * 且未来 seq 伪造包不毒化缓存，合法同 seq 照过 */
+        {
+            uint64_t a0 = discovery_auth_rejected_packets(dm_k);
+            auto forged = build_beacon(signed_opts(1, 11));
+            forged[forged.size() - 48 - 6] ^= 0x01; /* port 字节 */
+            /* 重算 CRC 使包过结构层，专测 HMAC 拒绝 */
+            {
+                size_t crc_off = forged.size() - 48 - 4;
+                uint32_t crc = test_crc32(forged.data() + 4,
+                                          crc_off - 4);
+                std::memcpy(forged.data() + crc_off, &crc, 4);
+            }
+            discovery_handle_packet(dm_k, forged.data(),
+                                    forged.size(), &from_k);
+            BeaconOpts wrong = signed_opts(1, 11);
+            wrong.psk = kWrongPsk;
+            auto wpkt = build_beacon(wrong);
+            discovery_handle_packet(dm_k, wpkt.data(), wpkt.size(),
+                                    &from_k);
+            BeaconOpts raw = signed_opts(1, 11);
+            raw.sign_raw_psk = true;
+            auto rpkt = build_beacon(raw);
+            discovery_handle_packet(dm_k, rpkt.data(), rpkt.size(),
+                                    &from_k);
+            BeaconOpts zero = signed_opts(1, 0);
+            auto zpkt = build_beacon(zero);
+            discovery_handle_packet(dm_k, zpkt.data(), zpkt.size(),
+                                    &from_k);
+            CHECK(discovery_auth_rejected_packets(dm_k) >= a0 + 3,
+                  "forged/wrong-key/raw-psk beacons not rejected");
+            auto legit11 = build_beacon(signed_opts(1, 11));
+            uint64_t r0 = discovery_replay_rejected_packets(dm_k);
+            discovery_handle_packet(dm_k, legit11.data(),
+                                    legit11.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0,
+                  "forged future-seq poisoned replay cache");
+            CHECK(peer_alive(dm_k, "r13_peer"),
+                  "legit seq after forgery not accepted");
+        }
+        /* 签名 GOODBYE 生效；重放 GOODBYE 与重放旧 HELLO
+         * 都不能复活/再踢 */
+        auto bye13 = build_beacon(signed_opts(2, 13));
+        discovery_handle_packet(dm_k, bye13.data(), bye13.size(),
+                                &from_k);
+        CHECK(!peer_alive(dm_k, "r13_peer"),
+              "signed goodbye did not remove peer");
+        {
+            uint64_t r0 = discovery_replay_rejected_packets(dm_k);
+            discovery_handle_packet(dm_k, bye13.data(),
+                                    bye13.size(), &from_k);
+            discovery_handle_packet(dm_k, hello10.data(),
+                                    hello10.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 2,
+                  "goodbye/hello replay not rejected");
+            CHECK(!peer_alive(dm_k, "r13_peer"),
+                  "replayed hello revived peer");
+        }
+        /* 新 boot 代际接受；旧 boot 高 seq 整包重放进
+         * 墓碑拒绝，且不毒化新代 seq */
+        {
+            BeaconOpts o = signed_opts(0, 1);
+            o.boot_id = 0x99aabbccddeeff00ULL;
+            auto pkt = build_beacon(o);
+            discovery_handle_packet(dm_k, pkt.data(), pkt.size(),
+                                    &from_k);
+            CHECK(peer_alive(dm_k, "r13_peer"),
+                  "new boot generation not accepted");
+            auto old_boot = build_beacon(signed_opts(1, 99));
+            uint64_t r0 = discovery_replay_rejected_packets(dm_k);
+            discovery_handle_packet(dm_k, old_boot.data(),
+                                    old_boot.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 1,
+                  "tombstoned boot replay accepted");
+            BeaconOpts hb = signed_opts(1, 2);
+            hb.boot_id = 0x99aabbccddeeff00ULL;
+            auto hbpkt = build_beacon(hb);
+            discovery_handle_packet(dm_k, hbpkt.data(),
+                                    hbpkt.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 1,
+                  "old-boot replay poisoned new generation");
+        }
+        /* QUERY 签名+防重放：重放不二次回复（计数面） */
+        {
+            BeaconOpts q;
+            q.ver = 2; q.type = 3; q.name = "r13_querier";
+            q.pid = 7312; q.psk = kDiscPsk; q.seq = 5;
+            auto qpkt = build_beacon(q);
+            uint64_t r0 = discovery_replay_rejected_packets(dm_k);
+            discovery_handle_packet(dm_k, qpkt.data(), qpkt.size(),
+                                    &from_k);
+            discovery_handle_packet(dm_k, qpkt.data(), qpkt.size(),
+                                    &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 1,
+                  "query replay not rejected");
+        }
+        /* 32-topic 签名包容量与结构解析 */
+        {
+            BeaconOpts many;
+            many.ver = 2; many.name = "r13_many"; many.pid = 7313;
+            many.psk = kDiscPsk; many.seq = 1;
+            many.topics.clear();
+            for (int i = 0; i < 32; i++)
+                many.topics.push_back("topic/" + std::to_string(i));
+            auto pkt = build_beacon(many);
+            CHECK(pkt.size() <= DISC_BEACON_MAX_SIZE,
+                  "32-topic signed beacon too big");
+            uint8_t mt; NodeInfo node; DiscoveryBeaconAuth au;
+            CHECK(discovery_deserialize_beacon_ex(
+                      pkt.data(), pkt.size(), &mt, &node, &au) == 0 &&
+                  au.version == 2 && au.seq == 1,
+                  "32-topic signed beacon rejected");
+            discovery_handle_packet(dm_k, pkt.data(), pkt.size(),
+                                    &from_k);
+            CHECK(peer_alive(dm_k, "r13_many"),
+                  "32-topic signed hello not discovered");
+            auto trunc = pkt;
+            trunc.pop_back();
+            CHECK(discovery_deserialize_beacon_ex(
+                      trunc.data(), trunc.size(), &mt, &node,
+                      &au) != 0,
+                  "truncated signed beacon accepted");
+        }
+        discovery_destroy(dm_k);
+
+        /* 未配钥节点拒 v2（混部另一侧），v1 照常 */
+        {
+            DiscoveryManager* dm_u =
+                discovery_create("r13_unkeyed", CAP_SUBSCRIBER);
+            CHECK(dm_u != nullptr, "unkeyed discovery_create failed");
+            auto pkt = build_beacon(signed_opts(0, 1));
+            discovery_handle_packet(dm_u, pkt.data(), pkt.size(),
+                                    &from_k);
+            CHECK(!peer_alive(dm_u, "r13_peer"),
+                  "unkeyed discovery accepted signed v2 hello");
+            CHECK(discovery_auth_rejected_packets(dm_u) >= 1,
+                  "v2-to-unkeyed not counted");
+            BeaconOpts o; o.name = "r13_peer"; o.pid = 7311;
+            o.port = 7799;
+            auto v1 = build_beacon(o);
+            discovery_handle_packet(dm_u, v1.data(), v1.size(),
+                                    &from_k);
+            CHECK(peer_alive(dm_u, "r13_peer"),
+                  "unkeyed v1 hello broken");
+            discovery_destroy(dm_u);
+        }
+
+        /* 真发送路径：keyed sender serialize 出 v2，
+         * keyed receiver handle 接受、重放拒绝、签名
+         * GOODBYE 移除；seq 逐包递增 */
+        {
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* sender =
+                discovery_create("r13_sender", CAP_PUBLISHER);
+            DiscoveryManager* receiver =
+                discovery_create("r13_receiver", CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(sender != nullptr && receiver != nullptr,
+                  "sender/receiver create failed");
+            CHECK(discovery_set_unicast_port(sender, 7798) == 0,
+                  "set sender port failed");
+            CHECK(discovery_advertise(sender, "sensor/lidar", 0,
+                                      CAP_PUBLISHER, 10.0) == 0,
+                  "sender advertise failed");
+            uint8_t buf[DISC_BEACON_MAX_SIZE];
+            int len = discovery_serialize_beacon(sender, 0, buf,
+                                                 sizeof(buf));
+            CHECK(len > 0 && buf[4] == 2,
+                  "keyed sender did not emit v2 beacon");
+            uint8_t mt; NodeInfo node; DiscoveryBeaconAuth au;
+            CHECK(discovery_deserialize_beacon_ex(
+                      buf, (size_t)len, &mt, &node, &au) == 0 &&
+                  au.seq == 1 && au.boot_id != 0,
+                  "sender beacon auth tail invalid");
+            discovery_handle_packet(receiver, buf, (size_t)len,
+                                    &from_k);
+            CHECK(peer_alive(receiver, "r13_sender"),
+                  "receiver rejected real signed hello");
+            uint64_t r0 =
+                discovery_replay_rejected_packets(receiver);
+            discovery_handle_packet(receiver, buf, (size_t)len,
+                                    &from_k);
+            CHECK(discovery_replay_rejected_packets(receiver) ==
+                      r0 + 1,
+                  "real signed hello replay accepted");
+            int blen = discovery_serialize_beacon(sender, 2, buf,
+                                                  sizeof(buf));
+            CHECK(blen > 0, "sender goodbye serialize failed");
+            CHECK(discovery_deserialize_beacon_ex(
+                      buf, (size_t)blen, &mt, &node, &au) == 0 &&
+                  au.seq == 2,
+                  "sender seq did not increment");
+            discovery_handle_packet(receiver, buf, (size_t)blen,
+                                    &from_k);
+            CHECK(!peer_alive(receiver, "r13_sender"),
+                  "real signed goodbye did not remove sender");
+            discovery_destroy(sender);
+            discovery_destroy(receiver);
         }
     }
 
