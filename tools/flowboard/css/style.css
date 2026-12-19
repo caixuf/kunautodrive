@@ -664,7 +664,8 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .inc-table .num{text-align:right}
 .inc-table .topic-ns{color:#484f58}
 .inc-table .topic-leaf{color:#58a6ff;font-weight:600}
-.freq-bar{display:inline-block;vertical-align:middle;width:118px;height:5px;border-radius:3px;background:#161b22;margin-right:6px;overflow:hidden}
+/* R12 C3 条轨与填充区分：轨面提亮+描边，低频短填充的剩余轨长可读，不与卡底同色 */
+.freq-bar{display:inline-block;vertical-align:middle;width:118px;height:7px;border-radius:3px;background:#1e2936;border:1px solid #2b3648;box-sizing:border-box;margin-right:6px;overflow:hidden}
 .freq-bar i{display:block;height:100%;background:linear-gradient(90deg,#1f6feb,#3fb950);border-radius:3px}
 .frame-line .f-ts{color:#6e7681;min-width:82px}/* R10 时间戳对比度提升 */
 .frame-line .f-interval{color:#8b949e}
@@ -690,7 +691,7 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .inc-table tr.inactive-pub td{background:rgba(248,81,73,.05)}
 .inc-table tr.unknown-pub td{background:rgba(210,153,34,.04)}
 .inc-table tr.matrix-group.has-unknown td{color:#e8c476;box-shadow:inset 3px 0 0 #d29922}
-.freq-bar.unknown{background:repeating-linear-gradient(45deg,#2a2110 0 4px,#161b22 4px 8px);border:1px dashed rgba(210,153,34,.55)}
+.freq-bar.unknown{background:repeating-linear-gradient(45deg,#3a2c12 0 4px,#1e2936 4px 8px);border:1px dashed rgba(210,153,34,.55)}
 .freq-bar.unknown i{background:repeating-linear-gradient(45deg,#d29922 0 5px,#9e6a03 5px 10px)}
 .inc-table td.freq-cell,.inc-table th.freq-head{padding-right:16px}
 .inc-table td.freq-cell{min-width:168px}
@@ -776,7 +777,7 @@ body[data-workspace="analyze"] .card:hover{transform:none}
 /* R9 F2：稀疏帧收缩/占位、部分回退、Δ追赶、筛选禁用按钮 */
 #frames.is-sparse{display:flex;flex-direction:column}
 #frames.is-sparse .frame-line,#frames.is-sparse .frame-status{flex:none}
-.frame-sparse-note{flex:1 0 auto;min-height:40px;display:flex;align-items:center;padding:8px 12px;font-size:11px;color:#8b949e;border:1px dashed #252d3a;border-radius:8px;margin:6px 8px;background:#0a0e14;line-height:1.6}/* R10 占位填充剩余高度，卡内不空黑 */
+.frame-sparse-note{flex:none;max-height:76px;min-height:40px;/* R12 C2 稀疏框占高收敛：不再撑满整卡虚线大框 */display:flex;align-items:center;padding:8px 12px;font-size:11px;color:#8b949e;border:1px dashed #252d3a;border-radius:8px;margin:6px 8px;background:#0a0e14;line-height:1.6}
 .frame-line.frame-partial{background:rgba(210,153,34,.04)}
 .frame-line .f-interval-warn{font-weight:700}
 .frame-line .f-silent{font-weight:600}

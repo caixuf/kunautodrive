@@ -6,7 +6,7 @@
 // are now ES module exports; HTML calls them through window.flowboard.
 
 import { safeCall, reportDiag } from './utils.js';
-import { chartScale, fmtAxis, counterRateOrNull, emptyState, latMsValue, fmtMsValue, chartPrevAfterSample, aggregateTopicSamples, pruneWindowPoints, placeMedianLabel, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel, sparseChartNote, chartTooltipPos } from './analyze.js';
+import { chartScale, fmtAxis, counterRateSample, chartJumpNote, emptyState, latMsValue, fmtMsValue, chartPrevAfterSample, aggregateTopicSamples, pruneWindowPoints, placeMedianLabel, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel, sparseChartNote, chartTooltipPos } from './analyze.js';
 
 // Live topology data (Phase 4.9: no longer read from window.topoData).
 let _topoData = { nodes: [], metrics: {} };
@@ -18,6 +18,7 @@ export function setTopoData(d) { _topoData = d || _topoData; }
 
 var chartHistory = { rate: [], latency: [], frames: [], maxLen: 60 };
 var chartPrevPub = -1, chartPrevDel = -1, chartTopic = '';
+var _pendingJumpPub = 0, _pendingJumpDel = 0; // R12 跳变待确认速率（持续同量级=新 regime 接受）
 var chartLastSampleMs = 0;
 var _chartFreshness = 'unknown';
 var _lastDraw = null;
@@ -30,7 +31,7 @@ export function setChartFreshness(state, ageMs) {
   // 不 push 复制点造假平台；prev 置未知避免恢复速率尖峰
   if (next === 'stale' || next === 'disconnected' || _chartFreshness === 'stale' || _chartFreshness === 'disconnected') {
     _chartGapPending = true;
-    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0;
+    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0; _pendingJumpPub = 0; _pendingJumpDel = 0;
   }
   _chartFreshness = next;
   var badge = document.getElementById('charts-badge');
@@ -131,13 +132,19 @@ export function updateCharts(data, opts) {
   // 而非冻结。之前这里用 early return 跳过 push，导致 history 永远 < 2 条，
   // 图表永久显示 "Waiting for data..."（误把"无流量"当成"无数据"）。
   var nowMs = Date.now();
-  // elapsed 以距上个采样点为准（分子是该区间增量），停滞恢复不虚高
-  var elapsed = (chartLastSampleMs > 0) ? Math.max(0.05, (nowMs - chartLastSampleMs) / 1000) : 1;
+  // elapsed 以距上个采样点为准（分子是该区间增量），停滞恢复不虚高。
+  // R12 不再 floor 0.05/默认 1 编造区间：elapsed<=0 时速率未知（null）。
+  var elapsed = (chartLastSampleMs > 0) ? (nowMs - chartLastSampleMs) / 1000 : 0;
 
   // R10 C4 首点假零修：无 prev/计数器回退时速率未知 push null（不画、
   // tooltip 不报 0），旧 counterRate 报 0 在曲线左端造假零点下坠。
-  var dp = counterRateOrNull(chartPrevPub, nowPub, elapsed);
-  var dd = counterRateOrNull(chartPrevDel, nowDel, elapsed);
+  // R12 C4 跳变帧同样 push null+jump 标记（gap 不入图、大字显最后
+  // 真实值+标注）；历史速率供跳变判据，pending 供持续流量确认。
+  var dpS = counterRateSample(chartPrevPub, nowPub, elapsed,
+    chartHistory.rate.map(function(d) { return d.gap ? null : d.v; }), _pendingJumpPub);
+  var ddS = counterRateSample(chartPrevDel, nowDel, elapsed,
+    chartHistory.frames.map(function(d) { return d.gap ? null : d.v; }), _pendingJumpDel);
+  var dp = dpS.rate, dd = ddS.rate;
 
   // 只在数据变化时 push，前 2 次强制推送保证 ≥2 个点不显示 "Waiting for data"。
   // updateCharts 挂在 requestAnimationFrame（~60fps）下，但 SSE 数据每秒只到 ~10 次。
@@ -153,10 +160,12 @@ export function updateCharts(data, opts) {
       chartHistory.frames.push({ v: null, gap: true, t: gapT });
     }
     _chartGapPending = false;
-    chartHistory.rate.push({ v: dp, raw: nowPub, t: nowMs });
+    _pendingJumpPub = dpS.pendingJumpRate;
+    _pendingJumpDel = ddS.pendingJumpRate;
+    chartHistory.rate.push({ v: dp, jump: dpS.jump, raw: nowPub, t: nowMs });
     // 延迟 avg/p99 为 0 = 无样本，push null 不画假零（与速率同口径）
     chartHistory.latency.push({ v: nowLat > 0 ? nowLat : null, p99: p99Lat > 0 ? p99Lat : null, t: nowMs });
-    chartHistory.frames.push({ v: dd, raw: nowDel, t: nowMs });
+    chartHistory.frames.push({ v: dd, jump: ddS.jump, raw: nowDel, t: nowMs });
     chartPrevPub = prevNext.prevPub;
     chartPrevDel = prevNext.prevDel;
     chartLastSampleMs = nowMs;
@@ -170,6 +179,7 @@ export function updateCharts(data, opts) {
     chartPrevPub = prevNext.prevPub;
     chartPrevDel = prevNext.prevDel;
     chartLastSampleMs = 0;
+    _pendingJumpPub = 0; _pendingJumpDel = 0;
     if (frozen) _chartGapPending = true;
   }
 
@@ -219,6 +229,12 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     ctx.fillText('运行仿真产生总线流量后按秒采样', W / 2, H / 2 + 12);
     ctx.fillStyle = '#8b949e'; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
     ctx.fillText(title, pad.l, pad.t - 10);
+    // R12 只有跳变帧、无真实速率点时明示原因，不裸显假速率大字
+    var emptyJump = chartJumpNote(data);
+    if (emptyJump.count) {
+      ctx.fillStyle = '#d29922'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'center';
+      ctx.fillText(emptyJump.text, W / 2, H / 2 + 28);
+    }
     return;
   }
   var vals = data.map(function(d) { return d.gap ? null : d.v; });
@@ -356,31 +372,47 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.fillText('-' + chartHistory.maxLen + 's', pad.l, pad.t + h + 12);
   ctx.textAlign = 'center';
   ctx.fillText('窗口 ' + chartHistory.maxLen + 's · ' + realPts.length + ' 采样', pad.l + w / 2, pad.t + h + 12);
-  // Big value
+  // Big value：latest 只取真实采样点。R12 最新帧是计数器跳变时该帧
+  // v=null 不入 realPts，大字显最后真实值并标注，不裸显假速率。
+  var jumpNote = chartJumpNote(data);
   ctx.fillStyle = color; ctx.font = 'bold 22px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(fmtChartVal(latest, unit), W - pad.r, pad.t + 18);
+  var bigNoteY = pad.t + 30;
+  if (jumpNote.latestJump) {
+    ctx.fillStyle = '#d29922'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'right';
+    ctx.fillText('跳变帧不计速率 · 上为最后真实值', W - pad.r, bigNoteY);
+    bigNoteY += 12;
+  }
   if (latest > maxV) {
     ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'right';
-    ctx.fillText('最新值超量程', W - pad.r, pad.t + 30);
+    ctx.fillText('最新值超量程', W - pad.r, bigNoteY);
   }
   // Title
   ctx.fillStyle = '#c9d1d9'; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
   ctx.fillText(title, pad.l, pad.t - 10);
   ctx.fillStyle = '#484f58'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
-  if (scale.clipped > 0) {
-    ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'left';
-    ctx.fillText('▲ ' + scale.clipped + ' 个采样点超量程 · 峰值 ' + fmtChartVal(scale.peak, unit) + ' ' + unit + ' 已裁剪',
-      pad.l + 6, pad.t + 28);
-    ctx.textAlign = 'right';
-  }
+  // 左上标注纵向堆叠：陈旧/断连、裁剪、跳变三者可同屏不重叠
+  var leftNoteY = pad.t + 14;
   if (_chartFreshness === 'stale' || _chartFreshness === 'disconnected') {
     ctx.strokeStyle = _chartFreshness === 'stale' ? '#d29922' : '#f85149';
     ctx.lineWidth = 1; ctx.setLineDash([5, 4]);
     ctx.strokeRect(pad.l + .5, pad.t + .5, w - 1, h - 1); ctx.setLineDash([]);
     ctx.fillStyle = _chartFreshness === 'stale' ? '#d29922' : '#f85149';
     ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
-    ctx.fillText(_chartFreshness === 'stale' ? '数据陈旧 · 最后已知' : '已断连 · 最后已知', pad.l + 6, pad.t + 14);
+    ctx.fillText(_chartFreshness === 'stale' ? '数据陈旧 · 最后已知' : '已断连 · 最后已知', pad.l + 6, leftNoteY);
+    leftNoteY += 14;
+  }
+  if (scale.clipped > 0) {
+    ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'left';
+    ctx.fillText('▲ ' + scale.clipped + ' 个采样点超量程 · 峰值 ' + fmtChartVal(scale.peak, unit) + ' ' + unit + ' 已裁剪',
+      pad.l + 6, leftNoteY);
+    leftNoteY += 14;
+  }
+  if (jumpNote.count && !jumpNote.latestJump) {
+    // 最新帧跳变时右上大字旁已标注；历史跳变在左上计数明示
+    ctx.fillStyle = '#d29922'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'left';
+    ctx.fillText(jumpNote.text, pad.l + 6, leftNoteY);
   }
   // Hover
   c.onmousemove = function(e) {
@@ -450,7 +482,7 @@ function populateTopicSelector() {
     _chartTopicNote = '原话题 ' + resolved.gone + ' 已消失，已回落全部话题';
     _chartTopicNoteGone = resolved.gone;
     chartTopic = '';
-    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0;
+    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0; _pendingJumpPub = 0; _pendingJumpDel = 0;
     chartHistory = { rate: [], latency: [], frames: [], maxLen: chartHistory.maxLen };
     _chartGapPending = false;
     _saveChartState();
@@ -488,6 +520,7 @@ export function onChartTopicChange() {
   _chartTopicNote = ''; _chartTopicNoteGone = ''; _renderChartTopicNote();
   chartPrevPub = -1;
   chartPrevDel = -1;
+  _pendingJumpPub = 0; _pendingJumpDel = 0;
   chartLastSampleMs = 0;
   chartHistory = { rate: [], latency: [], frames: [], maxLen: chartHistory.maxLen };
   _chartGapPending = false;

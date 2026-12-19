@@ -246,11 +246,24 @@ export function chartScale(values, p99s) {
   if (vals.length && peak > 0) {
     // R8 p90 悬崖修：索引 ceil(0.9n)-1。旧 floor(0.9n) 在 n=60、6 个尖峰时
     // 正好取到首个尖峰（索引54），量程跳 20000；新索引53 取常态值。
-    p90 = vals[Math.max(0, Math.ceil(vals.length * 0.9) - 1)];
+    // R12 C4 硬伤第二道防线：旧实现样本<8 时 maxV 含 peak*1.1 不裁，
+    // 单个重启跳变假速率（128,298，中位 769）独占 200k 量程、常态曲线
+    // 贴地、▲裁剪标注永不触发。小样本 p90 本身即峰值（n=7 时索引6），
+    // 故 n<10 且 n>=3 时 p90 改在去峰样本上取（单峰不许独占量程）；
+    // 持续高位去峰后仍是高位，不误裁。跳变帧本身由 counterRateSample
+    // 作 gap 不入图（第一道），此处保证漏网尖峰也被裁剪+标注。
+    var scaleVals = (vals.length >= 3 && vals.length < 10) ? vals.slice(0, -1) : vals;
+    p90 = scaleVals[Math.max(0, Math.ceil(scaleVals.length * 0.9) - 1)];
     var median = vals[Math.floor(vals.length / 2)];
-    // p90 为主；中位兜底；样本少时含峰值不裁；p90=0（稀疏尖峰）量程含峰
-    maxV = Math.max(p90 * 1.25, median * 2); // 无 1 地板：ms 延迟常态 <1
-    if (vals.length < 8 || p90 <= 0) maxV = Math.max(maxV, peak * 1.1);
+    // p90 为主；中位兜底。无 1 地板：ms 延迟常态 <1
+    maxV = Math.max(p90 * 1.25, median * 2);
+    if (!(maxV > 0)) {
+      // p90/中位全零（零流量期占多数）：以非零值中位定量程，零星真实
+      // 流量不被 1 地板压贴地；只有一个非零值时无常态基线可言，
+      // 量程含它（不冒充尖峰裁剪）。
+      var nz = vals.filter(function (v) { return v > 0; });
+      maxV = nz[Math.floor(nz.length / 2)] * 1.25;
+    }
   }
   var rawP99 = (p99s || []).map(function (v) { return v == null ? null : num(v); });
   var p99vals = rawP99.filter(function (v) { return v != null && v > 0; }).sort(function (a, b) { return a - b; });
@@ -301,15 +314,76 @@ export function fmtAxis(v) {
 export function counterRateOrNull(prev, cur, elapsedSec) {
   if (prev == null || num(prev) < 0) return null;
   if (num(cur) < num(prev)) return null;
+  // R12 C4 elapsed<=0/非有限：区间无定义，速率未知返回 null；
+  // 旧实现 ||1 把增量按 1s 编造成速率，大字裸显假值。
+  if (!(num(elapsedSec) > 0)) return null;
   return counterRate(prev, cur, elapsedSec);
 }
 export function counterRate(prev, cur, elapsedSec) {
   // R11 C4 内部 num() 钳制：字符串计数器 '90'<'100' 字典序为假，
   // 旧实现算出负速率；与 frameDelta 同口径先转数值再比较/相减。
   if (prev == null || num(prev) < 0) return 0;
-  var e = Math.max(0.05, num(elapsedSec) || 1);
+  if (!(num(elapsedSec) > 0)) return 0; // R12 elapsed=0 不编造速率
   if (num(cur) < num(prev)) return 0; // 重启首帧不编造速率
-  return (num(cur) - num(prev)) / e;
+  return (num(cur) - num(prev)) / num(elapsedSec);
+}
+
+// R12 C4 硬伤机制修：计数器跳变帧速率作 gap/null 不入图。
+// 口径与帧监控重启语义对齐（frameDelta/resetCounterNames）：
+// - 计数器回退（cur<prev）= 重启，帧侧标「⚠ 重启后累计」，图侧 gap；
+// - 计数器跳变（cur 暴增）= 累计不连续：重启后后端把整段累计重新
+//   上报/合并，单区间增量不是该区间真实流量（实测中位 769 msg/s
+//   时单帧增量 128,298），图侧同样 gap + 标注，大字显最后真实值。
+// 跳变判据（两条任一，正常高流量不误杀靠 pending 持续确认）：
+// (a) 相对历史：历史真实速率中位 baseline>0 且本帧速率
+//     > 8×baseline（常态波动/爬坡 2–3 倍不触发；持续高流量历史
+//     中位本身高，不触发）；
+// (b) 计数器连续性互证：单区间增量 > prev 累计本身（计数器在
+//     一个采样区间内翻倍以上，prev 只是重启后小累计、cur 已是整段
+//     累计）且速率 > 4×baseline。连续性单独不判跳变——开机初期
+//     累计小、增量>prev 是常态，须与速率异常互证才算不连续。
+// 误杀保护：跳变帧记 pendingJumpRate，下一帧速率与之同量级
+// （0.25–4 倍）且仍超阈值 = 持续新流量 regime，接受该帧速率
+// （只损失首帧一个 gap 点）；下一帧回到常态 = 一次性跳变坐实，
+// gap 保留。调用方须推进 prev 计数器到 cur（跳变帧后增量恢复正常）。
+export function counterRateSample(prev, cur, elapsedSec, historyRates, pendingJumpRate) {
+  var none = { rate: null, jump: false, pendingJumpRate: 0, rawRate: null, baseline: 0 };
+  if (prev == null || num(prev) < 0) return none; // 首点/未知基线
+  if (num(cur) < num(prev)) return none; // 回退=重启，gap（帧侧同口径）
+  if (!(num(elapsedSec) > 0)) return none; // elapsed=0 不编造
+  var delta = num(cur) - num(prev);
+  var rawRate = delta / num(elapsedSec);
+  var hist = (historyRates || []).filter(function (v) { return v != null && Number.isFinite(Number(v)) && Number(v) >= 0; })
+    .map(Number).slice(-20);
+  var baseline = 0;
+  if (hist.length) {
+    var sorted = hist.slice().sort(function (a, b) { return a - b; });
+    baseline = sorted[Math.floor(sorted.length / 2)];
+  }
+  var overHistory = baseline > 0 && rawRate > baseline * 8;
+  var breaksContinuity = baseline > 0 && rawRate > baseline * 4 &&
+    num(prev) > 0 && delta > num(prev) && num(elapsedSec) <= 2;
+  if (!overHistory && !breaksContinuity) {
+    return { rate: rawRate, jump: false, pendingJumpRate: 0, rawRate: rawRate, baseline: baseline };
+  }
+  var pending = num(pendingJumpRate);
+  if (pending > 0 && rawRate >= pending * 0.25 && rawRate <= pending * 4) {
+    // 持续同量级高流量：新 regime 坐实，接受本帧（非一次性累计跳变）
+    return { rate: rawRate, jump: false, pendingJumpRate: 0, rawRate: rawRate, baseline: baseline, regimeAccepted: true };
+  }
+  return { rate: null, jump: true, pendingJumpRate: rawRate, rawRate: rawRate, baseline: baseline };
+}
+// 图表跳变标注文案（charts 绘制与单测共用一处）：窗口内跳变帧计数 +
+// 最新点是否跳变（大字须显最后真实值并标注，不裸显假速率）。
+export function chartJumpNote(points) {
+  var pts = (points || []).filter(Boolean);
+  var n = pts.filter(function (d) { return d.jump; }).length;
+  if (!n) return { count: 0, latestJump: false, text: '' };
+  return {
+    count: n,
+    latestJump: !!(pts.length && pts[pts.length - 1].jump),
+    text: '⚠ ' + n + ' 帧计数器跳变已忽略（重启累计不连续）',
+  };
 }
 
 // ── R7 纯逻辑：QoS 签名 / 话题消失 / 原型安全频率表 / 帧分级 / 矩阵分组筛选 ──
@@ -451,6 +525,12 @@ export function annotateEndpointFreq(endpoints, freqIndex) {
   });
   return eps.map(function (e) {
     var copy = Object.assign({}, e);
+    // R12 C3 幂等：输入可以是 raw 端点，也可以是已标注副本。已标注
+    // 副本的 freq 是上轮回填值（freqFromTopic），先清掉再重新回填，
+    // 否则二轮标注把回填总频当自身频率、unknown-pub 冒充 active。
+    if (copy.freqFromTopic) {
+      copy.freq = 0; copy.freqMulti = false; copy.freqSources = [];
+    }
     copy.freqPubCount = pubByTopic[copy.topic || ''] || 0;
     copy.freqNodePubCount = pubByNodeTopic[JSON.stringify([copy.node || '', copy.topic || ''])] || 0;
     copy.freqFromTopic = false; copy.freqSameSource = false; copy.freqTopicTotal = false;
@@ -802,7 +882,10 @@ export function frameIntervalSec(prevObservedMs, curMs) {
 // 最后一次 live 观测，恢复帧 Δ=冻结时长+，正确标长间隔；页面在
 // 冻结态打开（无 live 基线）恢复帧 Δ 未知，明示中断期间累计。
 export function isFrozenFreshness(state) {
-  return state === 'stale' || state === 'disconnected';
+  // R12 C2 unknown（校验中，证据不足）一并冻结观测时刻：unknown 期间
+  // 数据是否在推进未证实，刷观测时刻会让恢复帧 Δ 缩成 ~1s 冒充一帧，
+  // 与 stale/断连同理。live/demo 是已证实推进/演示推进，照常刷新。
+  return state === 'stale' || state === 'disconnected' || state === 'unknown';
 }
 export function frameObservedMsAfter(prevObservedMs, curMs, freshnessState) {
   return isFrozenFreshness(freshnessState) ? num(prevObservedMs) : num(curMs);

@@ -15,6 +15,7 @@ import {
   counterRateOrNull, freqIsOwn, isTopicTotalBackfill, endpointStateLabel,
   collapseRepeatedFrames, isSameRestartFrame, frameIntervalSec,
   annotateEndpointFreq, isFrozenFreshness, frameObservedMsAfter, frameIntervalState, sparseChartNote, chartTooltipPos,
+  counterRateSample, chartJumpNote,
 } from '../tools/flowboard/js/analyze.js';
 
 let pass = 0;
@@ -757,3 +758,99 @@ t('R11 C4 tooltip 位置钳制不被 chart-box 裁右缘', () => {
   assert.ok(p3.top + 60 <= 200 - 4);
 });
 console.log(`flowboard_analyze R11b: ${pass} pass / 0 fail`);
+
+// ── R12 回归 ──
+t('R12 C4 重启累计跳变帧作 gap 不入图，大字口径标注', () => {
+  // 实测复现口径：常态中位 769 msg/s，重启后累计整段重报单帧增量 128,298
+  const hist = [750, 769, 800, 760, 780, 790];
+  const jump = counterRateSample(1000, 1000 + 128298, 1, hist, 0);
+  assert.equal(jump.rate, null); // gap/null 不入图，不撑爆量程
+  assert.equal(jump.jump, true);
+  assert.equal(jump.rawRate, 128298);
+  assert.equal(jump.pendingJumpRate, 128298);
+  // 下一帧增量回到常态：一次性跳变坐实，常态速率正常入图
+  const next = counterRateSample(129298, 129298 + 769, 1, hist, jump.pendingJumpRate);
+  assert.equal(next.rate, 769); assert.equal(next.jump, false);
+  assert.equal(next.pendingJumpRate, 0);
+  // 投递侧同口径：中位 5130，跳变增量 ~85 万
+  const delJump = counterRateSample(5000, 5000 + 855000, 1, [5000, 5130, 5200, 5100], 0);
+  assert.equal(delJump.rate, null); assert.equal(delJump.jump, true);
+  // 连续性互证：速率 5 倍中位（未到 8 倍）但增量 > prev 累计本身
+  const cont = counterRateSample(100, 100 + 769 * 5, 1, hist, 0);
+  assert.equal(cont.jump, true); assert.equal(cont.rate, null);
+  // 大字标注口径：最新点跳变时显最后真实值+标注，历史跳变计数明示
+  const note = chartJumpNote([{ v: 769 }, { v: null, jump: true }]);
+  assert.equal(note.count, 1); assert.equal(note.latestJump, true);
+  assert.match(note.text, /计数器跳变已忽略/);
+  assert.equal(chartJumpNote([{ v: 769 }]).text, '');
+  assert.equal(chartJumpNote([{ v: null, jump: true }, { v: 770 }]).latestJump, false);
+});
+t('R12 C4 正常高流量不误杀（持续高位/爬坡/新 regime 持续确认）', () => {
+  // 持续高流量：历史中位本身 12 万，128,298 是常态不跳变
+  const hi = counterRateSample(1000000, 1000000 + 128298, 1,
+    [120000, 125000, 128000, 122000, 126000], 0);
+  assert.equal(hi.rate, 128298); assert.equal(hi.jump, false);
+  // 爬坡 3 倍中位不触发；增量<prev 累计时 5 倍亦不触发（须 8 倍）
+  const hist = [750, 769, 800, 760, 780, 790];
+  assert.equal(counterRateSample(100000, 100000 + 769 * 3, 1, hist, 0).jump, false);
+  assert.equal(counterRateSample(100000, 100000 + 769 * 5, 1, hist, 0).jump, false);
+  // 开机初期增量>prev 累计但速率常态：连续性单独不判跳变
+  assert.equal(counterRateSample(100, 100 + 769, 1, hist, 0).rate, 769);
+  // 突发新 regime：首帧超 8 倍作 gap 待确认，次帧同量级持续则接受
+  const first = counterRateSample(100000, 100000 + 20000, 1, hist, 0);
+  assert.equal(first.jump, true); assert.equal(first.rate, null);
+  const second = counterRateSample(120000, 120000 + 21000, 1, hist, first.pendingJumpRate);
+  assert.equal(second.rate, 21000); assert.equal(second.jump, false);
+  assert.equal(second.regimeAccepted, true);
+  // 回退=重启与帧监控同口径 gap；elapsed=0 不编造速率
+  assert.equal(counterRateSample(1000, 50, 1, hist, 0).rate, null);
+  assert.equal(counterRateSample(1000, 2000, 0, hist, 0).rate, null);
+  assert.equal(counterRateOrNull(100, 250, 0), null);
+  assert.equal(counterRate(100, 250, 0), 0);
+  assert.equal(counterRate(100, 250, -1), 0);
+});
+t('R12 C4 小样本单峰不独占量程，▲裁剪标注可达', () => {
+  // R11 硬伤复现：7 采样中位 769 + 单峰 128,298，旧量程 200k 曲线贴地
+  const s = chartScale([750, 769, 800, 760, 780, 790, 128298], []);
+  assert.ok(s.max <= 2000, 'max=' + s.max);
+  assert.equal(s.clipped, 1); // 裁剪标注真实触发路径可达
+  assert.equal(s.peak, 128298);
+  const sd = chartScale([5000, 5130, 5200, 5100, 5150, 5050, 855000], []);
+  assert.ok(sd.max <= 20000, 'del max=' + sd.max);
+  assert.equal(sd.clipped, 1);
+  // 小样本持续高位不误裁：去峰后仍高位
+  const sustained = chartScale([9000, 9100, 8900, 9050, 8950], []);
+  assert.ok(sustained.max >= 9100); assert.equal(sustained.clipped, 0);
+  // 小样本常态不裁剪；单点/两点旧口径不回退
+  assert.equal(chartScale([769, 780, 760], []).clipped, 0);
+  assert.ok(chartScale([94], []).max >= 94);
+  assert.ok(chartScale([10, 20], [28.313]).max >= 20);
+  // 零流量占多数小样本：非零中位定量程不贴地
+  assert.ok(chartScale([0, 0, 0, 486], []).max >= 486);
+});
+t('R12 顺手：annotate 幂等 / unknown 冻结观测', () => {
+  const idx = buildFreqIndex([{ topic: 'x/y', source: 'other', freq: 60 }]);
+  const raw = [
+    { node: 'dead-node', topic: 'x/y', role: 'pub', freq: 0 },
+    { node: 'own-node', topic: 'x/z', role: 'pub', freq: 25 },
+  ];
+  const once = annotateEndpointFreq(raw, idx);
+  assert.equal(endpointState(once[0]), 'unknown-pub');
+  // 已标注副本再标注：回填总频先清再回填，不冒充自身活跃
+  const twice = annotateEndpointFreq(once, idx);
+  assert.equal(twice[0].freq, 60);
+  assert.equal(twice[0].freqFromTopic, true);
+  assert.equal(endpointState(twice[0]), 'unknown-pub');
+  assert.equal(freqIsOwn(twice[0]), false);
+  // 自身频率二轮标注不被清
+  assert.equal(twice[1].freq, 25);
+  assert.equal(endpointState(twice[1]), 'active');
+  // unknown 冻结观测时刻，与 stale/断连同口径
+  assert.equal(isFrozenFreshness('unknown'), true);
+  assert.equal(frameObservedMsAfter(5000, 99000, 'unknown'), 5000);
+  let obs = 0;
+  for (let t = 1000; t <= 30000; t += 1000) obs = frameObservedMsAfter(obs, t, 'unknown');
+  assert.equal(obs, 0); // unknown 态打开无基线，恢复 Δ 未知不冒充一帧
+  assert.equal(frameIntervalState(obs, 31000, true).unknown, true);
+});
+console.log(`flowboard_analyze R12: ${pass} pass / 0 fail`);
