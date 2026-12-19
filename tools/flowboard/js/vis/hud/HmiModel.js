@@ -334,6 +334,16 @@ export function malformedAlertFieldNames(metrics, mb) {
       }
     }
   }
+  /* R8 间隙 present-malformed 进告警畸形：'x'/bool/数组/超域
+   * 不许静默当间隙未知还报全部正常；哨兵 -1 是已知未知编码
+   * （不显 -1.0m 的既有口径），不算畸形不刷横幅。 */
+  for (const k of ['left_gap', 'right_gap']) {
+    if (!has(b, k)) continue;
+    const v = b[k];
+    if (v === -1) continue;
+    const n = numOrNull(v);
+    if (n === null || n < 0 || n > 500) names.push(k);
+  }
   if (badBool(b, 'blocked')) names.push('blocked');
   if (badBool(b, 'trav_blocked')) names.push('trav_blocked');
   /* R5 hazard 非 boolean → 告警畸形（'true'/1 不许静默当无危险） */
@@ -686,7 +696,19 @@ export function buildHmiState(topo, freshness) {
     allNormalBlockers.push('lead-length-malformed');
     pushAlert('前车尺寸畸形·距离未知', 'warn');
   }
-  if (st.egoLengthMalformed || st.laneWidthMalformed) {
+  /* R8 width 畸形与 length 同口径进横幅+blocker：前车 width
+   * 畸形横向重叠不可算（前车未知），ego width 畸形整面
+   * 非权威，均阻断全部正常不静默。 */
+  if (st.leadWidthMalformed) {
+    allNormalBlockers.push('lead-width-malformed');
+    pushAlert('前车尺寸畸形·距离未知', 'warn');
+  }
+  if (st.entityWidthMalformed && !st.leadWidthMalformed) {
+    allNormalBlockers.push('entity-width-malformed');
+    pushAlert('实体尺寸畸形·前车未知', 'warn');
+  }
+  if (st.egoLengthMalformed || st.laneWidthMalformed
+      || st.egoWidthMalformed) {
     allNormalBlockers.push('size-fields-malformed');
     pushAlert('自车/车道尺寸畸形·前车未知', 'warn');
   }

@@ -987,4 +987,128 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
   ok('R7 mu one source malformed unknown', st.muScale === null);
 }
 
+
+/* ── R8 工程必须改负例 ── */
+{
+  const ego = { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+    length: 4.6, width: 1.9, mu_scale: 1 };
+  const car = { type: 'car', x: 30, y: 0, vx: 5, vy: 0, length: 4.6, width: 1.9 };
+  const stOf = (scene, egoOverride) => computeDrivingStatus({
+    scene: { ego: egoOverride || ego, ...scene },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: 10 } });
+
+  /* 1 entity width present-malformed 同 length 口径 */
+  for (const w of ['x', 100, -3, true, 0]) {
+    const st = stOf({ perception_entities: [{ ...car, width: w }] });
+    ok('R8-1 lead width malformed ' + JSON.stringify(w) + ' unknown',
+      !!st.lead && st.lead.gap === null && st.lead.ttc === null
+      && st.risk.label === '前车未知' && st.leadWidthMalformed === true);
+  }
+  let st = stOf({ perception_entities: [{ ...car, width: 1.9 }] });
+  ok('R8-1 lead width valid computable', !!st.lead && st.lead.gap !== null);
+  const noWidth = { ...car }; delete noWidth.width;
+  st = stOf({ perception_entities: [noWidth] });
+  ok('R8-1 lead width missing default computable (not malformed)',
+    !!st.lead && st.lead.gap !== null && st.leadWidthMalformed === false);
+  /* ego width malformed 整面非权威 */
+  for (const w of ['wide', 100, -1]) {
+    st = stOf({ perception_entities: [car] }, { ...ego, width: w });
+    ok('R8-1 ego width malformed ' + JSON.stringify(w) + ' non-authoritative',
+      st.entityAuthoritative === false && st.lead === null
+      && st.risk.label === '前车未知' && st.egoWidthMalformed === true);
+  }
+  st = stOf({ perception_entities: [car] },
+    { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0, length: 4.6, mu_scale: 1 });
+  ok('R8-1 ego width missing default authoritative',
+    st.entityAuthoritative === true && !!st.lead && st.lead.gap !== null);
+  ok('R8-1 findLead ego width malformed gap null',
+    (() => { const l = findLeadVehicle({ ...ego, width: 'x' }, [car], {});
+      return !!l && l.gap === null && l.widthMalformed === true; })());
+
+  /* 1 横向区间重叠取严：宽车侵入不畅通、邻道窄车不误报 */
+  st = stOf({ perception_entities: [{ ...car, y: 2.0, width: 3.0 }] });
+  ok('R8-1 wide vehicle intruding (lat2.0 w3.0) is lead not clear',
+    !!st.lead && st.risk.level !== 'none' && st.lead.gap !== null);
+  st = stOf({ perception_entities: [{ ...car, y: 2.6, width: 3.0 }] });
+  ok('R8-1 wide vehicle no overlap (lat2.6 w3.0) not lead',
+    st.lead === null && st.risk.label === '前方畅通');
+  st = stOf({ perception_entities: [{ ...car, y: 3.5, width: 0.8 }] });
+  ok('R8-1 adjacent-lane narrow (lat3.5 w0.8) not false lead',
+    st.lead === null && st.risk.label === '前方畅通');
+  st = stOf({ perception_entities: [{ ...car, y: 2.2, width: 0.8 }] });
+  ok('R8-1 narrow outside lane no overlap (lat2.2 w0.8) not lead',
+    st.lead === null && st.risk.label === '前方畅通');
+  st = stOf({ perception_entities: [{ ...car, y: 1.6, width: 0.6 }] });
+  ok('R8-1 narrow center in ego lane (lat1.6) lead by half-lane',
+    !!st.lead && st.risk.level !== 'none');
+  /* 缺失 width 默认 1.9 口径明示：lat1.8 重叠算前车、lat2.0 不算 */
+  st = stOf({ perception_entities: [{ ...noWidth, y: 1.8 }] },
+    { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0, length: 4.6, mu_scale: 1 });
+  ok('R8-1 missing widths default 1.9 overlap lat1.8 lead', !!st.lead);
+  st = stOf({ perception_entities: [{ ...noWidth, y: 2.0 }] },
+    { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0, length: 4.6, mu_scale: 1 });
+  ok('R8-1 missing widths default 1.9 no overlap lat2.0 clear',
+    st.lead === null && st.risk.label === '前方畅通');
+  /* width 畸形潜在候选：lat2.5 可能宽车侵入→未知；lat6 最大宽也不重叠→不误报 */
+  st = stOf({ perception_entities: [{ ...car, y: 2.5, width: 'x' }] });
+  ok('R8-1 width malformed potential intrusion lat2.5 unknown',
+    !!st.lead && st.risk.label === '前车未知');
+  st = stOf({ perception_entities: [{ ...car, y: 6, width: 'x' }] });
+  ok('R8-1 width malformed far lat6 not false unknown',
+    st.lead === null && st.risk.label === '前方畅通');
+
+  /* 3 语义空看位姿不看 type（锁定二选一：位姿口径） */
+  for (const t of ['self', 'ego\u200b', 'vehicle', undefined]) {
+    const ent = { x: 0, y: 0, heading: 0 };
+    if (t !== undefined) ent.type = t;
+    st = stOf({ perception_entities: [ent], entities: [car] });
+    ok('R8-3 pose-only type=' + String(t) + ' semantic-empty truth fallback',
+      !!st.lead && st.perceptionSource === '真值' && st.risk.level !== 'none');
+  }
+  st = stOf({ perception_entities: [{ type: 'self', x: 0, y: 0, heading: 0 }] });
+  ok('R8-3 self pose-only no truth authoritative empty',
+    st.entityAuthoritative === true && st.perceptionSource === '感知·空'
+    && st.risk.label === '前方畅通');
+  st = stOf({ entities: [{ type: 'self', x: 0, y: 0, heading: 0 }] });
+  ok('R8-3 truth self pose-only empty', st.lead === null
+    && st.perceptionSource === '真值·空' && st.risk.label === '前方畅通');
+  for (const t of ['self', 'ego\u200b', 'mystery']) {
+    st = stOf({ perception_entities: [{ ...car, type: t }] });
+    ok('R8-3 type=' + t + ' ahead is real lead not filtered',
+      !!st.lead && st.lead.gap !== null && st.risk.level !== 'none');
+  }
+  st = stOf({ perception_entities: [
+      { type: 'self', x: 0, y: 0, heading: 0 },
+      { type: 'mystery', x: 0, y: 0, heading: 0 }],
+    entities: [car] });
+  ok('R8-3 duplicate pose entities non-authoritative not fallback',
+    st.entityAuthoritative === false && st.risk.label === '前车未知');
+  st = stOf({ perception_entities: [{ type: 'self', x: 0, y: 0, heading: 'bad' }],
+    entities: [car] });
+  ok('R8-3 pose xy heading malformed non-authoritative',
+    st.entityAuthoritative === false && st.risk.label === '前车未知');
+  st = stOf({ perception_entities: [{ type: 'self', x: 0, y: 0, heading: Math.PI }],
+    entities: [car] });
+  ok('R8-3 pose xy heading opposite non-authoritative',
+    st.entityAuthoritative === false && st.risk.label === '前车未知');
+  st = stOf({ perception_entities: [{ type: 'self', x: 0, y: 0, heading: 0, width: 'x' }],
+    entities: [car] });
+  ok('R8-3 pose entity width malformed non-authoritative',
+    st.entityAuthoritative === false && st.risk.label === '前车未知'
+    && st.entityWidthMalformed === true);
+
+  /* 可选 signal 同义词 */
+  let tl = trafficLightInfo({ ego,
+    traffic_lights: [{ x: 40, y: 0, state: 'green', remain_s: 5 }],
+    entities: [{ type: 'signal', x: 50, y: 0, state: 'red', remain_s: 5 }] });
+  ok('R8 signal synonym dual-source worst red', !!tl && tl.tone === 'bad');
+  tl = trafficLightInfo({ ego,
+    entities: [{ type: 'traffic_signal', x: 40, y: 0, state: 'amber' }] });
+  ok('R8 traffic_signal + amber synonym yellow', !!tl && tl.tone === 'warn');
+  tl = trafficLightInfo({ ego,
+    entities: [{ type: 'stop_light', x: 40, y: 0, state: 'red_light' }] });
+  ok('R8 stop_light + red_light synonym', !!tl && tl.tone === 'bad');
+}
+
 done();

@@ -1024,4 +1024,61 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     noAll(m) && stOf(m).diag.allNormalBlockers.includes('size-fields-malformed'));
 }
 
+
+/* ── R8 工程必须改负例 ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0, mu_scale: 1 },
+      perception_entities: [] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1, blocked: false,
+      left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 5, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const stOf = (m) => buildHmiState({ metrics: m }, 'live');
+  const noAll = (m) => !stOf(m).alerts.items.some((it) => it.label === '全部正常');
+  ok('R8 baseline all normal', !noAll(clone()));
+
+  let m = clone();
+  m.scene.perception_entities = [{ type: 'car', x: 30, y: 0, vx: 5, vy: 0,
+    length: 4.6, width: 'x' }];
+  ok('R8-1 lead width malformed banner+blocker gap --',
+    noAll(m) && stOf(m).diag.allNormalBlockers.includes('lead-width-malformed')
+    && stOf(m).driving.leadGapText === '--'
+    && stOf(m).alerts.items.some((it) => it.label.includes('前车尺寸畸形')));
+  m = clone(); m.scene.ego.width = 'wide';
+  m.scene.perception_entities = [{ type: 'car', x: 30, y: 0, vx: 5, vy: 0,
+    length: 4.6, width: 1.9 }];
+  ok('R8-1 ego width malformed banner+blocker',
+    noAll(m) && stOf(m).diag.allNormalBlockers.includes('size-fields-malformed')
+    && stOf(m).perception.leadText === '前车未知');
+  m = clone();
+  m.scene.perception_entities = [{ type: 'car', x: 30, y: 2.0, vx: 5, vy: 0,
+    length: 4.6, width: 3.0 }];
+  ok('R8-1 wide intruding vehicle HMI lead not clear',
+    stOf(m).perception.leadText !== '前方畅通'
+    && stOf(m).driving.leadGapText !== '--');
+  m = clone();
+  m.scene.perception_entities = [{ type: 'self', x: 0, y: 0, heading: 0 }];
+  m.scene.entities = [{ type: 'car', x: 30, y: 0, vx: 5, vy: 0, length: 4.6 }];
+  ok('R8-3 self pose semantic-empty HMI truth fallback lead',
+    stOf(m).perception.leadText !== '前方畅通'
+    && stOf(m).perception.source === '真值');
+
+  /* 可选 gap 畸形 blocker（哨兵 -1 不算畸形） */
+  m = clone(); m.behavior.left_gap = 'x';
+  ok('R8 gap left_gap malformed banner+blocker',
+    noAll(m) && stOf(m).diag.allNormalBlockers.includes('alert-fields-malformed')
+    && stOf(m).alerts.items.some((it) => it.label.includes('left_gap')));
+  m = clone(); m.behavior.right_gap = 9999;
+  ok('R8 gap right_gap over-domain malformed blocker',
+    noAll(m) && stOf(m).alerts.items.some((it) => it.label.includes('right_gap')));
+  m = clone(); m.behavior.left_gap = -1; m.behavior.right_gap = -1;
+  ok('R8 gap sentinel -1 not malformed still all normal', !noAll(m));
+  m = clone(); m.behavior.left_gap = 12.5; m.behavior.right_gap = 30;
+  ok('R8 gap valid values still all normal', !noAll(m));
+}
+
 done();

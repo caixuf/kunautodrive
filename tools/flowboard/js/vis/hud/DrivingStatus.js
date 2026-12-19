@@ -253,12 +253,57 @@ export function entityTypeNorm(ent) {
 }
 export function isEgoEntity(ent) { return entityTypeNorm(ent) === 'ego'; }
 export function isTlEntity(ent) {
+  /* R8 signal 同义词：signal/traffic_signal/stop_light 与 tl 同义，
+   * 双源合并时不许因叫法不同丢灯借绿。 */
   const t = entityTypeNorm(ent).replace(/[-_\s]+/g, '');
-  return t === 'tl' || t === 'trafficlight' || t === 'signallight';
+  return t === 'tl' || t === 'trafficlight' || t === 'signallight'
+    || t === 'signal' || t === 'trafficsignal' || t === 'stoplight';
+}
+
+/* R8 尺寸口径：width 合理域 [0.2, 8]m（行人~宽体货车），缺失
+ * 默认 1.9m（乘用车宽，明示口径：默认不是畸形）；present-but-
+ * malformed（'x'/负值/超域/bool）与 length 同罪，不许默认兜底。 */
+export const WIDTH_MIN = 0.2;
+export const WIDTH_MAX = 8;
+export const WIDTH_DEFAULT = 1.9;
+export function widthOrNull(v) { return inRange(v, WIDTH_MIN, WIDTH_MAX); }
+export function widthMalformed(v) {
+  return v !== undefined && v !== null && widthOrNull(v) === null;
 }
 
 /**
- * 本车道前车：沿车头方向投影，取 ahead>0 且 |lat| < 半车道宽 的最近者。
+ * R8 ego 位姿实体判定（不看 type）：坐标与 scene.ego 距离 ≤1.0m
+ * 且 heading 在场时与 ego 航向差 ≤0.1rad（畸形 heading 不算位姿
+ * 一致）。type='self'/'ego\u200b'/缺失/未知只要位姿就是自车，
+ * 语义上就是自车条目；反之 type='ego' 但位姿在前方 30m 不是
+ * 位姿实体（surfaceValid 另行整面非权威，不许过滤报畅通）。
+ */
+export function isEgoPoseEntity(ent, ego) {
+  if (!ent || typeof ent !== 'object' || Array.isArray(ent)) return false;
+  if (!ego || typeof ego !== 'object' || Array.isArray(ego)) return false;
+  const exx = inRange(ent.x, -1e6, 1e6), eyy = inRange(ent.y, -1e6, 1e6);
+  const gx = inRange(ego.x, -1e6, 1e6), gy = inRange(ego.y, -1e6, 1e6);
+  if (exx === null || eyy === null || gx === null || gy === null) return false;
+  if (Math.hypot(exx - gx, eyy - gy) > 1.0) return false;
+  if (_present(ent.heading)) {
+    const eh = inRange(ent.heading, -4 * Math.PI, 4 * Math.PI);
+    const gh = inRange(ego.heading, -4 * Math.PI, 4 * Math.PI);
+    if (eh === null || gh === null) return false;
+    let d = Math.abs(eh - gh) % (2 * Math.PI);
+    if (d > Math.PI) d = 2 * Math.PI - d;
+    if (d > 0.1) return false;
+  }
+  return true;
+}
+
+/**
+ * 本车道前车：沿车头方向投影，横向判定取严（安全侧取大阈值）——
+ * |lat| < max(半车道宽, (egoW+leadW)/2 横向区间重叠阈值) 的最近者。
+ * 宽车中心在邻道但车身侵入自车区间（lat 2.0/宽 3.0）必须算前车，
+ * 旧半车道口径漏报畅通；邻道窄车中心 lat 3.5、区间不重叠不误报。
+ * width 缺失默认 1.9m（明示口径）；width present-malformed 时
+ * 横向区间不可算：潜在候选（|lat| 小于最大可能重叠阈值）以
+ * lead 在场但 gap/ttc null 报前车未知，不许默认宽度报畅通。
  * ego 位姿/heading 缺失或非有限 → null（调用方据 egoPoseKnown 报未知，
  * 不许当「无前车=畅通」）。速度不可算时 closing/ttc 为 null（未知），
  * 不编造 0 速度算出假 TTC。
@@ -283,6 +328,9 @@ export function findLeadVehicle(ego, entities, opts = {}) {
   const egoLenMalformed = e0.length !== undefined && e0.length !== null
     && egoLen === null;
   const egoHalfLen = (egoLen === null ? 4.6 : egoLen) / 2;
+  const egoWidth = widthOrNull(e0.width);
+  const egoWidthMalformed = widthMalformed(e0.width);
+  const egoW = egoWidth === null ? WIDTH_DEFAULT : egoWidth;
   const evx = inRange(e0.vx, -70, 70), evy = inRange(e0.vy, -70, 70);
   const egoAlong = (evx !== null && evy !== null) ? evx * fx + evy * fy : null;
   const egoSpeed = (egoAlong !== null && egoAlong >= -15 && egoAlong <= 70)
@@ -291,13 +339,27 @@ export function findLeadVehicle(ego, entities, opts = {}) {
   let best = null;
   for (const ent of entities) {
     const e = asObj(ent);
-    if (!ent || typeof ent !== 'object' || ent === ego || isEgoEntity(ent)) continue;
+    /* R8 跳过自车条目看位姿不看 type：位姿实体（self/零宽字符
+     * ego/未知 type）不当前车；type=ego 但位姿在前方的不在此
+     * 过滤（compute 层 surfaceValid 整面非权威兜底）。 */
+    if (!ent || typeof ent !== 'object' || ent === ego
+        || isEgoEntity(ent) || isEgoPoseEntity(ent, ego)) continue;
     const exx = inRange(e.x, -1e6, 1e6), eyy = inRange(e.y, -1e6, 1e6);
     if (exx === null || eyy === null) continue;
     const dx = exx - ex, dy = eyy - ey;
     const ahead = dx * fx + dy * fy;
     const lat = -dx * fy + dy * fx;
-    if (ahead <= 0 || ahead > horizon || Math.abs(lat) >= halfLane) continue;
+    const entWidth = widthOrNull(e.width);
+    const entWidthMalformed = widthMalformed(e.width);
+    const entW = entWidth === null ? WIDTH_DEFAULT : entWidth;
+    /* 横向阈值取严：半车道与区间重叠取大者。width 畸形时真宽
+     * 可能达 WIDTH_MAX，潜在重叠阈值按最大可能算，候选不漏；
+     * ego width 畸形同理。远到最大可能也不重叠者不误报未知。 */
+    const overlapThresh = ((egoWidthMalformed ? WIDTH_MAX : egoW)
+      + (entWidthMalformed ? WIDTH_MAX : entW)) / 2;
+    const latThresh = Math.max(halfLane, overlapThresh);
+    if (ahead <= 0 || ahead > horizon || Math.abs(lat) >= latThresh) continue;
+    const widthBad = entWidthMalformed || egoWidthMalformed;
     const eLen = inRange(e.length, 0.5, 30);
     /* R7 前车 length present-but-malformed（'x'/负值/超域/bool）：
      * 默认 4.6 高估净距（货车真长 12m 时夸大 ~3.7m），lead 在场
@@ -308,7 +370,9 @@ export function findLeadVehicle(ego, entities, opts = {}) {
       && eLen === null;
     const gapSort = Math.max(0, ahead - egoHalfLen - (eLen === null ? 4.6 : eLen) / 2);
     if (best && ahead >= best._ahead) continue;
-    const gap = (lenMalformed || egoLenMalformed) ? null : gapSort;
+    /* width 畸形与 length 畸形同口径：lead 在场但 gap/ttc 不可
+     * 算（横向是否真重叠未知），风险前车未知。 */
+    const gap = (lenMalformed || egoLenMalformed || widthBad) ? null : gapSort;
     const ovx = inRange(e.vx, -70, 70), ovy = inRange(e.vy, -70, 70);
     let along = null;
     if (ovx !== null && ovy !== null) {
@@ -327,6 +391,8 @@ export function findLeadVehicle(ego, entities, opts = {}) {
       id: e.id, type: typeof e.type === 'string' && e.type ? e.type : 'obstacle',
       gap, closing, leadSpeed: along, _ahead: ahead,
       lengthMalformed: lenMalformed || egoLenMalformed,
+      widthMalformed: widthBad,
+      egoWidthMalformed, entityWidthMalformed: entWidthMalformed,
       ttc: (gap === null || closing === null) ? null
         : (closing > 0.1 ? gap / closing : Infinity),
     };
@@ -648,7 +714,11 @@ const TL_PHASE = { green: ['绿', TONE.OK], yellow: ['黄', TONE.WARN], red: ['�
 
 function _tlPhase(raw) {
   if (typeof raw !== 'string') return null;
-  return own(TL_PHASE, raw.trim().toLowerCase()) || null;
+  /* R8 相位同义词：amber=黄、red_light/green-light 等归一；
+   * 未知相位仍 null（信号未知），不借同义词编造。 */
+  const t = raw.trim().toLowerCase().replace(/[-\s]+/g, '_')
+    .replace(/_light$/, '');
+  return own(TL_PHASE, t === 'amber' ? 'yellow' : t) || null;
 }
 
 function _tlRemain(raw) {
@@ -872,6 +942,23 @@ export function computeDrivingStatus(metrics) {
     const egoEntries = arr.filter((e) => e && typeof e === 'object'
       && !Array.isArray(e) && isEgoEntity(e));
     if (egoEntries.length > 1) return false;
+    /* R8 位姿实体（不看 type）：重复 ego 位姿条目、位姿条目
+     * width 畸形、或贴在 ego 坐标上但 heading 畸形/不一致的
+     * 条目，整面非权威——它可能是被错标的本车道目标，不许
+     * 当语义空过滤掉报畅通。 */
+    const poseEntries = arr.filter((e) => isEgoPoseEntity(e, ego));
+    if (poseEntries.length > 1) return false;
+    if (poseEntries.some((e) => widthMalformed(e.width))) return false;
+    if (egoEntries.some((e) => widthMalformed(e.width))) return false;
+    const gx0 = ego ? inRange(ego.x, -1e6, 1e6) : null;
+    const gy0 = ego ? inRange(ego.y, -1e6, 1e6) : null;
+    if (gx0 !== null && gy0 !== null && arr.some((e) => {
+      if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
+      const exx = inRange(e.x, -1e6, 1e6), eyy = inRange(e.y, -1e6, 1e6);
+      return exx !== null && eyy !== null
+        && Math.hypot(exx - gx0, eyy - gy0) <= 1.0
+        && !isEgoPoseEntity(e, ego);
+    })) return false;
     if (egoEntries.length === 1) {
       const e = egoEntries[0];
       const exx = inRange(e.x, -1e6, 1e6), eyy = inRange(e.y, -1e6, 1e6);
@@ -892,7 +979,7 @@ export function computeDrivingStatus(metrics) {
       }
     }
     const others = arr.filter((e) => !(e && typeof e === 'object'
-      && !Array.isArray(e) && isEgoEntity(e)));
+      && !Array.isArray(e) && (isEgoEntity(e) || isEgoPoseEntity(e, ego))));
     return others.every((e) => e && typeof e === 'object' && !Array.isArray(e)
       && inRange(e.x, -1e6, 1e6) !== null && inRange(e.y, -1e6, 1e6) !== null);
   };
@@ -901,20 +988,23 @@ export function computeDrivingStatus(metrics) {
   let entityAuthoritative = false;
   /* R6 语义空感知面：感知面只有 ego 条目（[ego-only]）等于没
    * 看见任何目标，不许压住真值面报感知畅通——走真值兜底；
-   * ego 条目本身畸形/异位时不算语义空，整面非权威不兜底掩盖。 */
+   * ego 条目本身畸形/异位时不算语义空，整面非权威不兜底掩盖。
+   * R8 语义空看位姿不看 type（二选一锁定位姿口径）：单条
+   * ego 位姿实体（type=self/ego+零宽字符/缺失/未知均可）=
+   * 语义空走真值兜底；位姿不在 ego 处的未知 type 是真目标，
+   * 照常当前车判定，不整面误杀。 */
   const percSemanticEmpty = !!(percArr && percArr.length
-    && percArr.every((e) => e && typeof e === 'object'
-      && !Array.isArray(e) && isEgoEntity(e))
+    && percArr.every((e) => isEgoPoseEntity(e, ego))
     && surfaceValid(percArr));
-  const truthHasOthers = !!(truthArr && truthArr.some((e) => !(e
-    && typeof e === 'object' && !Array.isArray(e) && isEgoEntity(e))));
+  const truthHasOthers = !!(truthArr && truthArr.some((e) =>
+    !isEgoPoseEntity(e, ego)));
   if (percArr && percArr.length && !(percSemanticEmpty && truthHasOthers)) {
     entities = percArr;
     perceptionSource = percSemanticEmpty ? '感知·空' : '感知';
     entityAuthoritative = surfaceValid(percArr);
   } else if (truthArr && truthArr.length) {
     entities = truthArr;
-    const onlyEgo = truthArr.every((e) => e && typeof e === 'object' && isEgoEntity(e));
+    const onlyEgo = truthArr.every((e) => isEgoPoseEntity(e, ego));
     perceptionSource = onlyEgo ? '真值·空' : '真值';
     entityAuthoritative = surfaceValid(truthArr);
   } else if (percArr) {
@@ -928,10 +1018,15 @@ export function computeDrivingStatus(metrics) {
    * 整体不可信（risk 前车未知），不许挑默认继续报畅通。 */
   const egoLengthMalformed = !!(ego && _present(ego.length)
     && inRange(ego.length, 0.5, 30) === null);
+  /* R8 ego width present-malformed 与 ego length 同口径：横向
+   * 区间重叠判定不可算，整面非权威，不许默认 1.9 继续报。 */
+  const egoWidthMalformed = !!(ego && widthMalformed(ego.width));
   const laneWidthMalformed = (_present(lane.width)
       && inRange(lane.width, 1, 12) === null)
     || (_present(beh.lane_width) && inRange(beh.lane_width, 1, 12) === null);
-  if (egoLengthMalformed || laneWidthMalformed) entityAuthoritative = false;
+  if (egoLengthMalformed || laneWidthMalformed || egoWidthMalformed) {
+    entityAuthoritative = false;
+  }
   const leadRaw = findLeadVehicle(ego, entities,
     { laneWidth: laneWidthRaw === null ? 3.5 : laneWidthRaw });
   /* 非权威面/位姿不可算时 lead 一律 null：HUD/HMI 无从显示 gap/TTC
@@ -1063,8 +1158,17 @@ export function computeDrivingStatus(metrics) {
     blockedAhead,
     blockedMalformed,
     egoLengthMalformed,
+    egoWidthMalformed,
     laneWidthMalformed,
     leadLengthMalformed: !!(lead && lead.lengthMalformed),
+    /* R8 前车 width 畸形（lead 在场但横向重叠不可算）与位姿/
+     * ego 条目 width 畸形（整面非权威）分开导出，HMI 各自
+     * blocker+横幅，不静默。 */
+    leadWidthMalformed: !!(lead && lead.entityWidthMalformed),
+    entityWidthMalformed: !!(lead && lead.entityWidthMalformed)
+      || entities.some((e) => e && typeof e === 'object'
+        && !Array.isArray(e) && widthMalformed(e.width)
+        && (isEgoEntity(e) || isEgoPoseEntity(e, ego))),
     planningEmergency,
     driverMode,
     lane: (laneCount !== null && committed !== null)
