@@ -59,13 +59,14 @@ function _decodeB64(s) {
  *   unknown/demo，见 js/freshness.js）。新鲜度单源：直接传给
  *   computeDrivingStatus(metrics, freshness) 由其统一降级
  *   （ok/info 前缀+色调），本层不再第二套 freshLabel；显式传
- *   null/空/非法一律归 unknown 不报「全部正常」绿，完全省略
- *   参数才按 live（旧调用方兼容，app.js 恒显式传）。
+ *   null/空/undefined/非法一律归 unknown 不报「全部正常」绿，
+ *   完全省略参数才按 live（旧调用方兼容，app.js 恒显式传；
+ *   arguments.length 区分显式 undefined 与省略）。
  * @returns {object} 规范化 HMI 状态
  */
 export function buildHmiState(topo, freshness) {
   const metrics = (topo && topo.metrics) || {};
-  const fresh = freshness === undefined ? 'live' : normalizeFreshness(freshness);
+  const fresh = arguments.length < 2 ? 'live' : normalizeFreshness(freshness);
   const st = computeDrivingStatus(metrics, fresh);
   const scene = metrics.scene || {};
 

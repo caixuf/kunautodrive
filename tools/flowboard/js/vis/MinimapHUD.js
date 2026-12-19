@@ -44,7 +44,12 @@ export function isValidMinimapEdge(edge) {
   return false;
 }
 
-/** 绘制过滤半径倍数：与 drawRoadNetwork2D 的 range*1.5 同源。 */
+/** 绘制过滤半径倍数：与 drawRoadNetwork2D 的 range*1.5 同源。
+ * 口径登记（R4 不改）：hasRoads/绘制用 range*1.5=180m（段-圆
+ * 相交），标签报 ±range=120m 可视半宽——120~180m 间的边算
+ * 「有路」且会被画（画布边缘外裁掉），空态判定因此偏宽松；
+ * 改成 1.0 会让长边穿越/临界边在空态与绘制间反复横跳，
+ * 维持同源 1.5，标签与判定半径差在此明示。 */
 export const MINIMAP_DRAW_RANGE_FACTOR = 1.5;
 
 export function buildMinimapModel(store, range = DEFAULT_RANGE, freshness = 'live') {

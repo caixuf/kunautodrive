@@ -9,7 +9,7 @@ import { PhmController, perfTierRank, PHM_DEFAULTS, ReportFailureTracker } from 
 import { tierSpec, PERF_TIER_SPECS, isPerfTier, setResolutionScale, getResolutionScale, resetResolutionScale, getComposerPassState, renderFrame, POSTPROCESS_TUNING } from '../tools/flowboard/js/vis/core/Renderer.js';
 import { resolveEnvironmentParams, nightDimming, envIntensityNeedsApply } from '../tools/flowboard/js/vis/core/SkyEnv.js';
 import { sunPositionForEgo, updateSunShadow, SUN_SHADOW_RADIUS } from '../tools/flowboard/js/vis/core/Lighting.js';
-import { followPose, transitionEase, CAMERA_MODES, resolveEgoPose } from '../tools/flowboard/js/vis/core/CameraRig.js';
+import { followPose, transitionEase, CAMERA_MODES, resolveEgoPose, BEV_VIEW_METERS, BEV_HINT_COLLAPSE_MS, bevHintPresentation, bevEgoMarkerState } from '../tools/flowboard/js/vis/core/CameraRig.js';
 import { resolveStatsVisibility, statsViewportMode, resolveStatsEffectiveVisibility, statsPlacement } from '../tools/flowboard/js/vis/view/StatsView.js';
 import { buildMinimapModel, isValidMinimapEdge } from '../tools/flowboard/js/vis/MinimapHUD.js';
 import { edgeNodesENU, edgeIntersectsRange } from '../tools/flowboard/js/vis/math/MapProjection.js';
@@ -577,6 +577,42 @@ function near(a, b, eps = 1e-9) { return Math.abs(a - b) <= eps; }
     envIntensityNeedsApply(0.99, 1, true) === true &&
     envIntensityNeedsApply(null, 0.5) === true &&
     envIntensityNeedsApply(0.5, 0.9) === true);
+}
+
+/* ── R4 BEV ego 可辨识 / 提示条收角标 / HMI 显式 undefined ── */
+{
+  ok('R4② BEV 默认视野缩小到 90m（自车像素占比翻倍量级）',
+    BEV_VIEW_METERS === 90 && BEV_VIEW_METERS < 150);
+  ok('R4② BEV+有效 ego 显示标记环且车头朝上',
+    bevEgoMarkerState('bev', { x: 1, y: 2, heading: 0.3 }).visible === true &&
+    bevEgoMarkerState('bev', { x: 1, y: 2, heading: 0.3 }).headingUp === true);
+  ok('R4② 非 BEV 不显示标记环',
+    bevEgoMarkerState('chase', { x: 1, y: 2, heading: 0 }).visible === false);
+  ok('R4② 无效 ego 不拿中心冒充自车',
+    bevEgoMarkerState('bev', null).visible === false &&
+    bevEgoMarkerState('bev', { x: NaN, y: 0, heading: 0 }).visible === false &&
+    bevEgoMarkerState('bev', { x: '1', y: '2', heading: '0' }).visible === false);
+  ok('R4③ 提示条先完整说明、数秒后收小角标',
+    bevHintPresentation(0).collapsed === false &&
+    bevHintPresentation(BEV_HINT_COLLAPSE_MS - 1).collapsed === false &&
+    bevHintPresentation(BEV_HINT_COLLAPSE_MS).collapsed === true &&
+    bevHintPresentation(BEV_HINT_COLLAPSE_MS).label === '鸟瞰');
+  ok('R4③ 提示文案去黑话（无正交/瞬切/视图类型）',
+    !/正交|瞬切|视图类型/.test(bevHintPresentation(0).label) &&
+    bevHintPresentation(0).label.includes('车头朝上'));
+  const topo = { metrics: { scene: { ego: { x: 0, y: 0, heading: 0 }, entities: [] } } };
+  ok('R4 登记 buildHmiState 显式 undefined 归 unknown 不报绿',
+    buildHmiState(topo, undefined).freshness === 'unknown' &&
+    buildHmiState(topo, undefined).driving.risk.tone === 'idle');
+  ok('R4 登记 buildHmiState 省略参数仍按 live 兼容',
+    buildHmiState(topo).freshness === 'live');
+  ok('R4 登记 hasRoads 半径口径：179m 算有路、181m 不算（range*1.5=180）',
+    buildMinimapModel({ ego: { x: 0, y: 0, heading: 0 },
+      roadNetwork: { edges: [{ nodes: [[-10000, 179], [10000, 179]] }] },
+      entities: [] }, 120, 'live').hasRoads === true &&
+    buildMinimapModel({ ego: { x: 0, y: 0, heading: 0 },
+      roadNetwork: { edges: [{ nodes: [[-10000, 181], [10000, 181]] }] },
+      entities: [] }, 120, 'live').hasRoads === false);
 }
 
 console.log(`\n=== vis_render_hud: ${pass} pass, ${fail} fail ===`);

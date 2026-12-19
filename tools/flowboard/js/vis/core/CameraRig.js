@@ -14,6 +14,25 @@ const OrbitControls = OrbitControlsModule.OrbitControls;
  * clamp ego 的 x 边界，没必要每帧分配新对象。 */
 export const CAMERA_MODES = Object.freeze(['chase', 'top', 'driver', 'front', 'map', 'orbit', 'bev']);
 export const CAMERA_TRANSITION_MS = 600;
+/* BEV 默认纵向视野（米）：旧 150m 下自车在 327px 高场景里仅约 10px，
+ * 与轨迹虚线糊成一团一眼找不到；90m 自车约 16px，前向仍留 45m。 */
+export const BEV_VIEW_METERS = 90;
+/* BEV 提示条：切入先完整说明，数秒后收成角落小角标，不长期压路。 */
+export const BEV_HINT_COLLAPSE_MS = 3500;
+export function bevHintPresentation(elapsedMs) {
+  const collapsed = Number.isFinite(elapsedMs) && elapsedMs >= BEV_HINT_COLLAPSE_MS;
+  return collapsed
+    ? { collapsed: true, label: '鸟瞰' }
+    : { collapsed: false, label: '鸟瞰视图 · 车头朝上' };
+}
+/* BEV 自车标记可见性（纯函数）：仅 BEV 且 ego 严格有效才标，
+ * 无数据不拿画面中心冒充自车位置。BEV 相机以 ego 为中心、
+ * 车头朝上，标记环恒在画面中心、朝向三角恒朝上。 */
+export function bevEgoMarkerState(mode, ego) {
+  const strict = (v) => typeof v === 'number' && Number.isFinite(v);
+  const valid = !!(ego && strict(ego.x) && strict(ego.y) && strict(ego.heading));
+  return { visible: mode === 'bev' && valid, valid, headingUp: true };
+}
 
 /**
  * 跟随类模式的纯位姿映射（ego ENU → three 相机位姿），可单测。
@@ -104,10 +123,12 @@ export function createCameraRig(canvas) {
   /* BEV（鸟瞰）正交相机：平行投影，无透视畸变，俯视 ego 且车头朝屏幕上方
    * （heading-up，类 Tesla FSD BEV HMI）。复用同一 3D 场景，车模/道路/轨迹/
    * 感知叠层从正上方看即 BEV。初始视锥为占位，真实尺寸由 resize(w,h) 按宽高比
-   * 与 userData.viewMeters（可视范围约 150m）计算。 */
-  const bevCamera = new THREE.OrthographicCamera(-75, 75, 75, -75, 0.1, 2000);
+   * 与 userData.viewMeters（BEV_VIEW_METERS）计算。 */
+  const bevCamera = new THREE.OrthographicCamera(
+    -BEV_VIEW_METERS / 2, BEV_VIEW_METERS / 2,
+    BEV_VIEW_METERS / 2, -BEV_VIEW_METERS / 2, 0.1, 2000);
   bevCamera.position.set(0, 100, 0);
-  bevCamera.userData.viewMeters = 150;
+  bevCamera.userData.viewMeters = BEV_VIEW_METERS;
 
   let mode = 'chase';
   let needsControlSnap = false;
@@ -404,7 +425,7 @@ export function createCameraRig(canvas) {
    * 使纵向始终覆盖 viewMeters 米、横向随比例扩展，俯视比例不拉伸。 */
   function resize(w, h) {
     const aspect = (Number.isFinite(w) && Number.isFinite(h) && h > 0) ? w / h : 1;
-    const m = bevCamera.userData.viewMeters || 150;
+    const m = bevCamera.userData.viewMeters || BEV_VIEW_METERS;
     bevCamera.top = m / 2;
     bevCamera.bottom = -m / 2;
     bevCamera.left = -m * aspect / 2;

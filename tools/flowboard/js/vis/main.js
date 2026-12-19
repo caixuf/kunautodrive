@@ -10,7 +10,7 @@
  */
 
 import { createRenderer, createComposer, renderFrame, resize, getRendererInfo, resetRendererInfo, setComposerGTAOPassEnabled, setResolutionScale, getResolutionScale, resetResolutionScale, isSoftwareRenderer, setBloomTech, tierSpec, isPerfTier, DEFAULT_PERF_TIER, getComposerPassState, refreshMaterialsForShadowToggle, disposeComposer, attachContextLossHandlers } from './core/Renderer.js';
-import { createCameraRig } from './core/CameraRig.js';
+import { createCameraRig, bevEgoMarkerState, bevHintPresentation, BEV_HINT_COLLAPSE_MS } from './core/CameraRig.js';
 import { createLighting, updateSunShadow } from './core/Lighting.js';
 import { createSkyEnv } from './core/SkyEnv.js';
 import { PerfMonitor, PHM_DEFAULTS, ReportFailureTracker } from './core/PerfMonitor.js';
@@ -460,6 +460,7 @@ function _startRenderLoop() {
       updateSunShadow(_lights, store.ego);
 
       _cameraRig.update(store.ego, roadGroup, now);
+      _syncBevEgoMarker(store.ego);
 
       const activeCam = _cameraRig.getActiveCamera();
 
@@ -544,7 +545,7 @@ if (typeof window !== 'undefined') {
         intensity: sun.intensity,
       };
     },
-    dispose3D() { dispose3D(); return 'disposed'; },
+    dispose3D() { return dispose3D(); },  // 返回逐项释放失败清单（空=全释放）
     setRenderPaused(paused) { setRenderPaused(paused); return _renderPaused; },
     setSceneViewMode(mode) { return setSceneViewMode(mode); },
     get lastNonBevMode() { return _lastNonBevMode; },
@@ -790,8 +791,9 @@ function _syncCameraButtons(mode) {
 }
 
 let _camHintTimer = 0;
-/** BEV 是正交视图类型切换、瞬切无过渡：给显式 UI 提示说明，
- * 不让用户把瞬切误读成卡顿/跳变 bug。 */
+/** BEV 提示：切入时左下角完整说明（不压前向道路中心，旧顶部居中
+ * 正压在车头前方路面上），数秒后收成小角标「鸟瞰」；文案去黑话
+ * （不说正交/瞬切/视图类型）。切离 BEV 立即隐藏。 */
 function _showBevHint() {
   const parent = (_canvas && _canvas.parentElement) || document.body;
   let el = document.getElementById('vis-cam-hint');
@@ -799,27 +801,81 @@ function _showBevHint() {
     el = document.createElement('div');
     el.id = 'vis-cam-hint';
     el.setAttribute('role', 'status');
-    /* 顶部居中（新鲜度横幅下方）：旧 bottom:14 与 #drive-hud
-     * 同位置且 z6<z28，提示条被 HUD 整条盖住、DOM 有却看不见。 */
-    el.style.cssText = 'position:absolute;left:50%;top:54px;transform:translateX(-50%);' +
-      'background:rgba(13,17,23,0.92);color:#e6edf3;font:11px system-ui,sans-serif;' +
-      'padding:5px 12px;border-radius:999px;border:1px solid rgba(88,166,255,0.55);' +
-      'z-index:29;pointer-events:none;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,0.5)';
     if (window.getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
     parent.appendChild(el);
   }
-  el.textContent = 'BEV 正交鸟瞰（视图类型切换，瞬切无过渡）';
-  el.style.display = '';
-  /* BEV 态内常驻模式指示（定时消失在慢帧/截图时拍不到、用户也
-   * 无从确认当前是正交鸟瞰）；切离 BEV 由 _hideBevHint 立即隐藏。 */
-  if (_camHintTimer) { clearTimeout(_camHintTimer); _camHintTimer = 0; }
+  const apply = (pres) => {
+    el.textContent = pres.label;
+    el.dataset.collapsed = pres.collapsed ? '1' : '0';
+    el.style.cssText = 'position:absolute;left:12px;bottom:12px;' +
+      'background:rgba(13,17,23,' + (pres.collapsed ? '0.72' : '0.92') + ');color:#e6edf3;' +
+      'font:' + (pres.collapsed ? '10px' : '11px') + ' system-ui,sans-serif;font-weight:600;' +
+      'padding:' + (pres.collapsed ? '3px 8px' : '5px 12px') + ';border-radius:999px;' +
+      'border:1px solid rgba(88,166,255,' + (pres.collapsed ? '0.35' : '0.55') + ');' +
+      'z-index:29;pointer-events:none;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,0.5);' +
+      'transition:opacity .3s ease,padding .3s ease';
+    el.style.display = '';
+  };
+  apply(bevHintPresentation(0));
+  if (_camHintTimer) clearTimeout(_camHintTimer);
+  _camHintTimer = setTimeout(() => {
+    _camHintTimer = 0;
+    if (_cameraRig && _cameraRig.isBev()) apply(bevHintPresentation(BEV_HINT_COLLAPSE_MS));
+  }, BEV_HINT_COLLAPSE_MS);
 }
 
-/** 切离 BEV 立即隐藏提示，不等定时器（旧实现切走后还挂 2s）。 */
+/** 切离 BEV 立即隐藏提示与自车标记，不等定时器。 */
 function _hideBevHint() {
   if (_camHintTimer) { clearTimeout(_camHintTimer); _camHintTimer = 0; }
   const el = document.getElementById('vis-cam-hint');
   if (el) el.style.display = 'none';
+  const marker = document.getElementById('vis-bev-ego-marker');
+  if (marker) marker.style.display = 'none';
+}
+
+/** BEV 自车标记环：相机以 ego 为中心、车头朝上，标记恒在画面
+ * 中心（环+朝上三角+「自车」签），一眼定位，不靠猜轨迹虚线。
+ * 无有效 ego 不显示（不拿中心冒充）；非 live 数据环转琥珀并
+ * 标注最后已知，与新鲜度口径一致。渲染循环每帧调用，只在
+ * 状态变化时写 DOM。 */
+let _bevMarkerKey = '';
+function _syncBevEgoMarker(ego) {
+  const mode = _cameraRig ? _cameraRig.getMode() : null;
+  const st = bevEgoMarkerState(mode, ego);
+  const fresh = document.body.getAttribute('data-freshness') || 'unknown';
+  const key = st.visible ? `on|${fresh}` : 'off';
+  if (key === _bevMarkerKey) return;
+  _bevMarkerKey = key;
+  const parent = (_canvas && _canvas.parentElement) || document.body;
+  let el = document.getElementById('vis-bev-ego-marker');
+  if (!st.visible) { if (el) el.style.display = 'none'; return; }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'vis-bev-ego-marker';
+    el.setAttribute('aria-hidden', 'true');
+    if (window.getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
+    parent.appendChild(el);
+  }
+  const stale = fresh !== 'live' && fresh !== 'demo';
+  const color = stale ? '#f0b429' : '#3ee6c4';
+  el.dataset.freshness = fresh;
+  el.style.cssText = 'position:absolute;left:50%;top:50%;width:52px;height:52px;' +
+    'transform:translate(-50%,-50%);border:2px solid ' + color + ';border-radius:50%;' +
+    'box-shadow:0 0 0 2px rgba(5,10,16,0.65),0 0 18px ' + color + '66;' +
+    'z-index:27;pointer-events:none';
+  el.textContent = '';
+  const tri = document.createElement('div');
+  tri.style.cssText = 'position:absolute;left:50%;top:-11px;transform:translateX(-50%);' +
+    'width:0;height:0;border-left:7px solid transparent;border-right:7px solid transparent;' +
+    'border-bottom:11px solid ' + color + ';filter:drop-shadow(0 1px 2px rgba(0,0,0,0.8))';
+  el.appendChild(tri);
+  const tag = document.createElement('div');
+  tag.textContent = stale ? '自车·最后已知' : '自车';
+  tag.style.cssText = 'position:absolute;left:56px;top:50%;transform:translateY(-50%);' +
+    'background:rgba(5,10,16,0.88);color:' + color + ';font:700 10px system-ui,sans-serif;' +
+    'padding:2px 7px;border-radius:999px;border:1px solid ' + color + '88;white-space:nowrap';
+  el.appendChild(tag);
+  el.style.display = '';
 }
 
 /** 切换视角（唯一入口） */
@@ -1144,39 +1200,55 @@ export function getPerceptionMode() {
  * 随页面生命周期泄漏）。释放后可再次 init3DScene。
  */
 export function dispose3D() {
-  if (_rafId) { cancelAnimationFrame(_rafId); _rafId = 0; }
-  if (_camHintTimer) { clearTimeout(_camHintTimer); _camHintTimer = 0; }
-  if (_perfMonitor) { _perfMonitor.dispose(); _perfMonitor = null; }
-  if (_resizeObserver) { _resizeObserver.disconnect(); _resizeObserver = null; }
-  if (_detachContextHandlers) { _detachContextHandlers(); _detachContextHandlers = null; }
-  if (_statsView) { _statsView.dispose(); _statsView = null; }
-  if (_minimap) { _minimap.dispose(); _minimap = null; }
-  if (_skyEnv) { _skyEnv.dispose(); _skyEnv = null; }
-  if (_cameraRig) { _cameraRig.dispose(); _cameraRig = null; }
-  if (_director) { try { _director.dispose(); } catch (_e) { /* 释放不抛 */ } _director = null; }
-  if (_lights && _lights.sun && _lights.sun.shadow && _lights.sun.shadow.map) {
-    _lights.sun.shadow.map.dispose();
-    _lights.sun.shadow.map = null;
-  }
-  if (_composer) { disposeComposer(_composer); _composer = null; }
+  /* 逐项 try 守卫（非原子）：任一项释放抛错只记该项、继续释放
+   * 其余并照常全复位——旧实现中段抛错会跳过后面全部清理，
+   * 残留档位/DOM 毒化下一次 init。失败项收集后统一 warn。 */
+  const failures = [];
+  const step = (name, fn) => {
+    try { fn(); } catch (e) { failures.push(name + ': ' + (e && e.message)); }
+  };
+  step('raf', () => { if (_rafId) { cancelAnimationFrame(_rafId); _rafId = 0; } });
+  step('camHintTimer', () => { if (_camHintTimer) { clearTimeout(_camHintTimer); _camHintTimer = 0; } });
+  step('perfMonitor', () => { if (_perfMonitor) { _perfMonitor.dispose(); _perfMonitor = null; } });
+  step('resizeObserver', () => { if (_resizeObserver) { _resizeObserver.disconnect(); _resizeObserver = null; } });
+  step('contextHandlers', () => { if (_detachContextHandlers) { _detachContextHandlers(); _detachContextHandlers = null; } });
+  step('statsView', () => { if (_statsView) { _statsView.dispose(); _statsView = null; } });
+  step('minimap', () => { if (_minimap) { _minimap.dispose(); _minimap = null; } });
+  step('skyEnv', () => { if (_skyEnv) { _skyEnv.dispose(); _skyEnv = null; } });
+  step('cameraRig', () => { if (_cameraRig) { _cameraRig.dispose(); _cameraRig = null; } });
+  step('director', () => { if (_director) { _director.dispose(); _director = null; } });
+  step('shadowMap', () => {
+    if (_lights && _lights.sun && _lights.sun.shadow && _lights.sun.shadow.map) {
+      _lights.sun.shadow.map.dispose();
+      _lights.sun.shadow.map = null;
+    }
+  });
+  step('composer', () => { if (_composer) { disposeComposer(_composer); _composer = null; } });
   /* PMREM 环境贴图 + RT 释放（旧实现只 dispose 生成器，纹理泄漏） */
-  if (_scene && _scene.environment) {
-    if (typeof _scene.environment.dispose === 'function') _scene.environment.dispose();
-    _scene.environment = null;
-  }
-  if (_scene && _scene.userData && _scene.userData.__kunEnvRT) {
-    const rt = _scene.userData.__kunEnvRT;
-    if (rt && typeof rt.dispose === 'function') rt.dispose();
-    _scene.userData.__kunEnvRT = null;
-  }
-  if (_renderer) { _renderer.dispose(); _renderer = null; }
-  /* 横幅/提示 DOM 清理 */
-  for (const id of ['vis-context-lost', 'vis-cam-hint']) {
-    const el = document.getElementById(id);
-    if (el && el.parentNode) el.parentNode.removeChild(el);
-  }
+  step('envTexture', () => {
+    if (_scene && _scene.environment) {
+      if (typeof _scene.environment.dispose === 'function') _scene.environment.dispose();
+      _scene.environment = null;
+    }
+  });
+  step('envRT', () => {
+    if (_scene && _scene.userData && _scene.userData.__kunEnvRT) {
+      const rt = _scene.userData.__kunEnvRT;
+      if (rt && typeof rt.dispose === 'function') rt.dispose();
+      _scene.userData.__kunEnvRT = null;
+    }
+  });
+  step('renderer', () => { if (_renderer) { _renderer.dispose(); _renderer = null; } });
+  /* 横幅/提示/标记 DOM 清理 */
+  step('dom', () => {
+    for (const id of ['vis-context-lost', 'vis-cam-hint', 'vis-bev-ego-marker']) {
+      const el = document.getElementById(id);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }
+    _bevMarkerKey = '';
+  });
   /* 状态全复位：残留档位/暂停/分辨率缩放不许毒化下一次 init */
-  resetResolutionScale();
+  step('resetResolutionScale', () => resetResolutionScale());
   _renderPaused = false;
   _perfTier = DEFAULT_PERF_TIER;
   _perfCeiling = DEFAULT_PERF_TIER;
@@ -1187,7 +1259,7 @@ export function dispose3D() {
   _lastTopoData = null;
   _lastMinimapDrawMs = 0;
   _lastReportTs = 0;
-  _reportFailures.reset();
+  step('reportFailures', () => _reportFailures.reset());
   _frameCount = 0;
   _lastRenderErr = null;
   _scene = null;
@@ -1197,9 +1269,13 @@ export function dispose3D() {
   _contextLost = false;
   _lastEnvironmentKey = '';
   /* aria/按钮与复位后状态一致 */
-  _syncStatsButtons();
-  _syncCameraButtons('chase');
-  _syncPerfTierUI();
+  step('syncStatsButtons', () => _syncStatsButtons());
+  step('syncCameraButtons', () => _syncCameraButtons('chase'));
+  step('syncPerfTierUI', () => _syncPerfTierUI());
+  if (failures.length) {
+    console.warn('[vis] dispose3D 部分释放失败（其余已释放并复位）:', failures.join('; '));
+  }
+  return failures;
 }
 
 if (typeof window !== 'undefined') {
