@@ -60,9 +60,14 @@ export function getMapDataFetchError(mapId) {
 function _noteMapError(mapId, code, message) {
   _mapFetchError = { mapId: mapId || '', code, message: String(message || ''), at: Date.now() };
 }
-/* 带超时的 fetch：旧版无超时，后端挂起时 _inflight 永不释放、
- * 地图永远停在无 lane_data 且无失败信号。超时记 FETCH_TIMEOUT。 */
-function _fetchWithTimeout(url, opts) {
+/* 带超时的 fetch+json（R4 超时覆盖 body）：旧版 _fetchWithTimeout
+ * 在响应头到达时就 finally 清计时器，r.json() 读 body 阶段挂起
+ * 永不超时、_inflight 永不释放。现 fetch 与 body 解析同在一个
+ * 超时窗内：AbortController 中止底层请求，Promise.race 保证
+ * 即便宿主 json() 不响应 abort 信号也在时限内 reject
+ * FETCH_TIMEOUT。HTTP 非 2xx 抛带 code 的错误（HTTP_<status>），
+ * 调用方统一记诊断，不许静默回 null。 */
+export function fetchMapJsonWithTimeout(url, opts, timeoutMs = MAP_FETCH_TIMEOUT_MS) {
   if (typeof globalThis.fetch !== 'function') {
     const err = new Error('fetch 不可用（无网络宿主）');
     err.code = 'FETCH_UNSUPPORTED';
@@ -70,15 +75,36 @@ function _fetchWithTimeout(url, opts) {
   }
   const controller = (typeof globalThis.AbortController !== 'undefined')
     ? new globalThis.AbortController() : null;
-  const timer = controller
-    ? setTimeout(() => controller.abort(), MAP_FETCH_TIMEOUT_MS) : null;
-  return globalThis.fetch(url, controller ? { ...opts, signal: controller.signal } : opts)
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      if (controller) { try { controller.abort(); } catch { /* 忽略 */ } }
+      const err = new Error('地图拉取超时（' + timeoutMs + 'ms，含响应体读取）');
+      err.code = 'FETCH_TIMEOUT';
+      reject(err);
+    }, timeoutMs);
+  });
+  const work = Promise.resolve()
+    .then(() => globalThis.fetch(url,
+      controller ? { ...opts, signal: controller.signal } : opts))
+    .then((r) => {
+      if (!r || !r.ok) {
+        const err = new Error('地图接口返回 ' + (r ? r.status : '无响应'));
+        err.code = 'HTTP_' + (r ? r.status : 'NO_RESPONSE');
+        throw err;
+      }
+      return r.json();
+    });
+  return Promise.race([work, timeout])
     .finally(() => { if (timer) clearTimeout(timer); });
 }
 function _fetchErrorCode(err) {
   if (err && err.code) return err.code;
   if (err && err.name === 'AbortError') return 'FETCH_TIMEOUT';
   return 'FETCH_FAILED';
+}
+function _clearMapError(mapId) {
+  if (_mapFetchError && _mapFetchError.mapId === mapId) _mapFetchError = null;
 }
 
 const LARGE_MAP_ROAD_LIMIT = 50000;
@@ -327,17 +353,10 @@ export function mapDataForScenario(scenarioName) {
    * 吞成「拉取失败」（旧 mergeSegmentRoads 未定义 nodes 就这样被
    * 静默吞掉）——标记 fetch 阶段错误，其余原样抛出显式暴露。 */
   const fetchStage = (p) => p.catch((err) => { err.__mapFetchStage = true; throw err; });
-  fetchStage(_fetchWithTimeout('/api/map/preview', {
+  fetchStage(fetchMapJsonWithTimeout('/api/map/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: id }),
-  }).then((r) => {
-    if (!r || !r.ok) {
-      const err = new Error('map preview HTTP ' + (r ? r.status : 'NO_RESPONSE'));
-      err.code = 'HTTP_' + (r ? r.status : 'NO_RESPONSE');
-      throw err;
-    }
-    return r.json();
   }))
     .then((res) => {
       if (token !== _fetchToken) return; // 已被更新的请求取代
@@ -345,7 +364,7 @@ export function mapDataForScenario(scenarioName) {
         _data = buildIndex(res.map, res.routes);
         _loadedMapId = id;
         _failedAt.delete(id);
-        if (_mapFetchError && _mapFetchError.mapId === id) _mapFetchError = null;
+        _clearMapError(id);
       } else {
         _failedAt.set(id, Date.now());
         _noteMapError(id, 'INVALID_MAP', 'map preview 响应缺 map 对象');
@@ -375,6 +394,7 @@ export function mapDataForScenario(scenarioName) {
 /** 测试/预览直连：已有 map 对象时免 fetch 注入（mapPreview 用）。 */
 export function setMapData(mapId, map) {
   _fetchToken++; // 在途 fetch 响应作废，不许覆盖直连注入
+  _segGeneration++; // 在途段响应作废：同 mapId 重新注入也不许旧段合并进新数据
   _inflight = false;
   _inflightId = null;
   if (!mapId || !map || typeof map !== 'object') {
@@ -385,7 +405,7 @@ export function setMapData(mapId, map) {
   }
   _data = buildIndex(map);
   _loadedMapId = mapId;
-  if (_mapFetchError && _mapFetchError.mapId === mapId) _mapFetchError = null;
+  _clearMapError(mapId);
   return _data;
 }
 
@@ -399,27 +419,36 @@ export function setMapData(mapId, map) {
 
 let _segIndex = null;        // {mapId, index} 段索引按 map 键控（旧实现跨 map 复用）
 let _loadedSegs = new Set(); // 已加载段键 `${mapId}:${idx}`
+let _segGeneration = 0;      // 段代次：reset/直连注入/切图后旧段响应作废
 
-/** 拉取并缓存段索引（index.json，segment=-1）。失败返回 null（走走廊兜底）。 */
+/** 拉取并缓存段索引（index.json，segment=-1）。失败返回 null
+ * （走走廊兜底）并记诊断：HTTP 非 2xx / 响应形状无效同样记
+ * （旧版 r.ok 为假直接回 null 无诊断，段接口 500 时徽标无信号、
+ * 排查无据）。成功清同 map 错误。代次守卫：reset/切图后旧
+ * 响应不许复活段索引。 */
 export function fetchSegmentIndex(mapId) {
   if (!mapId) return Promise.resolve(null);
   if (_segIndex && _segIndex.mapId === mapId) return Promise.resolve(_segIndex.index);
-  return _fetchWithTimeout('/api/map/segment', {
+  const generation = _segGeneration;
+  return fetchMapJsonWithTimeout('/api/map/segment', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId, segment: -1 }),
   })
-    .then((r) => (r && r.ok ? r.json() : null))
-    .catch((err) => {
-      _noteMapError(mapId, _fetchErrorCode(err), (err && err.message) || err);
-      return null; // 仅 fetch/JSON 阶段失败回退走廊，诊断已记录
-    })
     .then((res) => {
+      if (generation !== _segGeneration) return null; // 已被 reset/切图取代
       if (res && res.ok && res.map && res.map.n_segments) {
         _segIndex = { mapId, index: res.map };
+        _clearMapError(mapId);
         return res.map;
       }
+      _noteMapError(mapId, 'INVALID_MAP', '段索引响应缺 n_segments');
       return null;
+    })
+    .catch((err) => {
+      if (generation !== _segGeneration) return null;
+      _noteMapError(mapId, _fetchErrorCode(err), (err && err.message) || err);
+      return null; // 仅 fetch/JSON 阶段失败回退走廊，诊断已记录
     });
 }
 
@@ -427,34 +456,50 @@ export function fetchSegmentIndex(mapId) {
  *  返回 Promise<bool>：true=成功合并；false=段不存在或 fetch 失败
  *  （忽略，走走廊兜底，可重试）。合并阶段的编程错误不吞：Promise
  *  reject 原样暴露（旧版 mergeSegmentRoads 引用未定义 nodes 抛
- *  ReferenceError，被 catch 吞成 false，段加载永远静默失败）。 */
+ *  ReferenceError，被 catch 吞成 false，段加载永远静默失败）。
+ *  R4：HTTP 非 2xx/形状无效记诊断（旧版静默 false）；代次守卫
+ *  （reset/setMapData 同 mapId 重注入/切图后旧段不合并进新
+ *  数据，旧版只查 _loadedMapId，同 id 重注入时旧段照样合并）；
+ *  成功清同 map 错误。 */
 export function loadSegment(mapId, idx) {
   const segKey = mapId + ':' + idx;
   if (!_data || _loadedMapId !== mapId || _loadedSegs.has(segKey)) return Promise.resolve(false);
   _loadedSegs.add(segKey);
-  return _fetchWithTimeout('/api/map/segment', {
+  const generation = _segGeneration;
+  const dataAtStart = _data;
+  return fetchMapJsonWithTimeout('/api/map/segment', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId, segment: idx }),
   })
-    .then((r) => (r && r.ok ? r.json() : null))
-    .catch((err) => {
-      _noteMapError(mapId, _fetchErrorCode(err), (err && err.message) || err);
-      return null; // 仅 fetch/JSON 阶段失败可重试，诊断已记录
-    })
     .then((res) => {
-      if (!(res && res.ok && res.map && Array.isArray(res.map.roads))) {
-        _loadedSegs.delete(segKey);   // 失败可重试
+      if (generation !== _segGeneration || _data !== dataAtStart ||
+          _loadedMapId !== mapId) {
+        _loadedSegs.delete(segKey); // 期间 reset/切图/重注入：旧段作废可重试
         return false;
       }
-      if (_loadedMapId !== mapId) { _loadedSegs.delete(segKey); return false; } // 期间切图：不合并进新图
+      if (!(res && res.ok && res.map && Array.isArray(res.map.roads))) {
+        _loadedSegs.delete(segKey);   // 失败可重试
+        _noteMapError(mapId, 'INVALID_MAP', '段响应缺 roads 数组');
+        return false;
+      }
       try {
         mergeSegmentRoads(res.map.roads);
       } catch (err) {
         _loadedSegs.delete(segKey);
+        if (err && typeof err === 'object') err.__segMergeError = true;
         throw err; // 编程错误显式暴露，不伪装成段不存在
       }
+      _clearMapError(mapId);
       return true;
+    })
+    .catch((err) => {
+      if (err && err.__segMergeError) throw err;
+      _loadedSegs.delete(segKey);
+      if (generation === _segGeneration) {
+        _noteMapError(mapId, _fetchErrorCode(err), (err && err.message) || err);
+      }
+      return false; // fetch/JSON/HTTP 阶段失败可重试，诊断已记录
     });
 }
 
@@ -493,5 +538,6 @@ export function resetMapData() {
   _data = null;
   _segIndex = null;
   _loadedSegs = new Set();
+  _segGeneration++; // 在途段/段索引响应作废，不许复活已清状态
   _mapFetchError = null; // 诊断复位
 }

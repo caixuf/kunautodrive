@@ -79,7 +79,9 @@ console.log('--- V-C7 性能门禁 ---');
 
   const compileMs = minMs(() => compileWorld(rnStraight(), { seed: 7 }));
   console.log(`  INFO  compileWorld 直道600m min ${compileMs.toFixed(2)}ms`);
-  ok('compileWorld 直道 < 100ms（min-of-5）', compileMs < 100, compileMs.toFixed(2));
+  /* R4 收紧：本地 min 约 1.5ms，阈值 100→50ms 仍留 30 倍余量
+   * 抗共享机负载，只拦量级回归。 */
+  ok('compileWorld 直道 < 50ms（min-of-5，R4 收紧）', compileMs < 50, compileMs.toFixed(2));
 
   /* 合成 OSM 大图量级：40 边网格 2400m（真实 OSM 实测见证据包，
    * 门禁内用确定性合成图拦量级回归）。 */
@@ -96,7 +98,9 @@ console.log('--- V-C7 性能门禁 ---');
   console.log(`  INFO  compileWorld 合成40边网格 min ${bigMs.toFixed(1)}ms ` +
     `poles=${bigLayout.poles.length} trees=${bigLayout.trees.length} ` +
     `buildings=${bigLayout.buildings.length}`);
-  ok('合成大图编译 < 2000ms（min-of-3，量级门禁）', bigMs < 2000, bigMs.toFixed(1));
+  /* R4 收紧：本地 min 约 210ms、共享机 load~100 时约 144-400ms，
+   * 2000→1200ms 仍留 3 倍余量。 */
+  ok('合成大图编译 < 1200ms（min-of-3，R4 收紧）', bigMs < 1200, bigMs.toFixed(1));
   ok('合成大图 world_hash 16 hex', /^[0-9a-f]{16}$/.test(bigLayout.world_hash));
 
   /* 大图上限：超上限显式降级不挂死（郑东 42516 路实测 >90s） */
@@ -111,6 +115,31 @@ console.log('--- V-C7 性能门禁 ---');
   ok('大图超上限显式降级 + 警告 + 不挂死',
      hugeMs < 500 && hugeLayout.poles.length === 0 &&
      hugeLayout.diagnostics.warnings.some(w => w.includes('超本地编译上限')));
+
+  /* 长边预算（R4）：单边 200km 旧版生成万级条目约 304ms 且
+   * 渲染爆炸，现总长度超限显式降级、预扫描早退近零成本。 */
+  const longRn = { edges: [{ id: 0, name: 'long', type: 'urban', lanes: 2,
+    lane_width: 3.5, oneway: false, length: 200000,
+    nodes: [[0, 0, 0], [200000, 0, 0]] }] };
+  const longMs = minMs(() => compileWorld(longRn, { seed: 1 }), 3);
+  const longLayout = compileWorld(longRn, { seed: 1 });
+  console.log(`  INFO  compileWorld 单边200km降级 min ${longMs.toFixed(1)}ms`);
+  ok('长边总长度超限降级 + 警告 + 不挂死',
+     longMs < 100 && longLayout.poles.length === 0 &&
+     longLayout.diagnostics.warnings.some(w => w.includes('总长度超本地编译上限')),
+     longMs.toFixed(1));
+  /* 节点预算：单边 20 万节点旧版约 1.4s 量级，现降级早退。 */
+  const denseNodes = [];
+  for (let i = 0; i < 200000; i++) denseNodes.push([i * 0.1, 0, 0]);
+  const denseRn = { edges: [{ id: 0, name: 'dense', type: 'urban', lanes: 2,
+    lane_width: 3.5, oneway: false, length: 20000, nodes: denseNodes }] };
+  const denseMs = minMs(() => compileWorld(denseRn, { seed: 1 }), 3);
+  const denseLayout = compileWorld(denseRn, { seed: 1 });
+  console.log(`  INFO  compileWorld 单边20万节点降级 min ${denseMs.toFixed(1)}ms`);
+  ok('节点超限降级 + 警告 + 不挂死',
+     denseMs < 100 && denseLayout.poles.length === 0 &&
+     denseLayout.diagnostics.warnings.some(w => w.includes('总节点数超本地编译上限')),
+     denseMs.toFixed(1));
 
   const bigHashMs = minMs(() => { for (let i = 0; i < 50; i++) roadNetworkHash(bigRn); });
   console.log(`  INFO  roadNetworkHash 40边命中 50 次 min ${bigHashMs.toFixed(2)}ms`);

@@ -70,10 +70,13 @@ function _unbindWorker(worker) {
 /* 熔断降级：terminate + 全部 pending reject + 冷却。调用方随后走
  * 同步同契约路径（processTopologyAsync 见无 worker 直接同步）。 */
 function _tripCircuit(worker, code, message) {
-  /* D1 身份校验（R3）：旧 worker 的迟到 onerror/超时不许误杀
-   * 新 worker 的 pending/状态。worker 已不是当前实例时整件事
-   * 与当前桥无关，直接忽略（terminate 时已解绑，此为双保险）。 */
-  if (worker && _worker && worker !== _worker) return false;
+  /* D1 身份校验（R3，R4 补 _worker=null）：旧 worker 的迟到
+   * onerror/超时不许误杀新 worker 的 pending/状态，也包括
+   * terminate 后 _worker 已为 null 的窗口——旧版守卫要求
+   * _worker 非空才校验，null 窗口旧 onerror 仍会熔断记失败、
+   * 写降级原因、拒绝（可能已属新一轮的）pending。严格身份：
+   * 不是当前实例整件事忽略（terminate 解绑为双保险）。 */
+  if (!worker || worker !== _worker) return false;
   _failureCount++;
   _degradedReason = code + ': ' + message;
   _degradedUntil = _nowMs() + WORKER_CIRCUIT_COOLDOWN_MS;
@@ -183,12 +186,30 @@ export function getPendingWorkerCount() {
 }
 
 /**
- * 异步处理拓扑载荷。opts.timeoutMs 覆盖默认超时（<=0 表示用默认）；
- * opts.fallbackToSync=true 时 worker 失败/超时改走同步同契约处理，
- * 而不是 reject（调用方明确选择降级，不静默）。
+ * 异步处理拓扑载荷。opts.timeoutMs 覆盖默认超时（<=0 表示用默认）。
+ * 同步兜底口径 opts.syncFallback：
+ * - 'always'（或旧 opts.fallbackToSync=true）：worker 失败/超时
+ *   改走同步同契约处理而非 reject；
+ * - 'unsupported'：仅环境根本不支持 Worker 时同步处理；worker
+ *   已拉起但超时/出错则 reject，不在主线程重算整份载荷——超时
+ *   恰因载荷大或 Worker 卡死，主线程重算是最差时机（审计路径
+ *   用此档，降级由徽标明示、旧审计按时效窗过期）；
+ * - 'never'（缺省）：失败一律 reject。
  */
 export function processTopologyAsync(payload, opts = {}) {
+  const syncFallback = (opts && opts.syncFallback) ||
+    (opts && opts.fallbackToSync ? 'always' : 'never');
   if (!isWorkerSupported()) {
+    /* 熔断冷却中（worker 曾拉起后超时/出错）：除 'always' 档外
+     * 不在主线程重算，reject 明示降级。环境根本不支持或 worker
+     * 拉起失败（WORKER_INIT_FAILED，从未运行）才走同步路径。 */
+    const degradedCode = _degradedReason.split(':')[0];
+    if (syncFallback !== 'always' && degradedCode &&
+        degradedCode !== 'WORKER_INIT_FAILED') {
+      const err = new Error('Worker degraded: ' + _degradedReason);
+      err.code = 'WORKER_DEGRADED';
+      return Promise.reject(err);
+    }
     return Promise.resolve(syncProcessTopology(payload));
   }
   const timeoutMs = (opts && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0)
@@ -213,7 +234,7 @@ export function processTopologyAsync(payload, opts = {}) {
         '; all pending rejected, degraded to sync');
     }
   });
-  if (opts && opts.fallbackToSync) {
+  if (syncFallback === 'always') {
     return request.catch(() => syncProcessTopology(payload));
   }
   return request;

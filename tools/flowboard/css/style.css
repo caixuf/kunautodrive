@@ -236,6 +236,12 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
    * 诊断按钮下方，不与工具栏/图层条重叠、不压底部 HUD、
    * 不压画面中心标签（R3）。transform 须 !important 覆盖内联。 */
   #scene3d-msg.freshness-banner{top:96px!important;left:12px!important;transform:none!important;font-size:11px;padding:5px 12px;max-width:calc(100% - 24px);box-sizing:border-box;white-space:normal;text-align:left}
+  /* 组合态统一排布（V-C7 R4）：车道诊断面板占左列（left:14
+   * top:90 宽306）时，横幅改锚诊断面板右侧上方，诊断徽标由
+   * WorldDiagBadge 实测排布落横幅下方——左列诊断、右列横幅+
+   * 徽标，三者互不叠压（旧版横幅 top:96 left:12 与诊断面板、
+   * 徽标三方同位互盖）。 */
+  #scene3d:has(#lane-diag-hud.active) #scene3d-msg.freshness-banner{left:332px!important;max-width:calc(100% - 346px)}
   /* 车辆状态徽标（V-C3，fixed bottom:64px）小窗压住全宽 HUD：
    * 抬到 HUD 上方（HUD 高约 110px + 间距），标签/HUD 都可读。 */
   [id^="vehicle-state-badge-"]{bottom:148px!important;max-width:calc(100vw - 24px)!important}

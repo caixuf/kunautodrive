@@ -23,7 +23,11 @@ import { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBri
 import { getWorldLayoutFetchError } from './model/WorldLayoutClient.js';
 import { getDeadReckonRejectedCount, getDeadReckonRejectedRecent } from './core/DeadReckon.js';
 import { buildWorldDiagModel } from './hud/WorldDiag.js';
-import { getMapDataFetchError } from './model/MapData.js';
+import { createWorldDiagBadge } from './hud/WorldDiagBadge.js';
+import { getMapDataFetchError, resolveMapId } from './model/MapData.js';
+import { createTopologyAuditScheduler, auditContentKey }
+  from './core/TopologyAudit.js';
+import { resetDeadReckonRejected } from './core/DeadReckon.js';
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
 let _scene = null;
@@ -152,6 +156,7 @@ export function init3DScene(canvas) {
     _skyEnv.setCamera(_cameraRig.camera);
     _director = createSceneDirector(_scene);
     _director.init();
+    resetWorldDiagnostics(); // 重 init 不带旧徽标/审计/拒绝计数
     /* 烘焙 PMREM 环境贴图：把当前 scene（天空色 + hemisphere 灯光渐变）
      * 烘成预滤波 mipmap 环境贴图，赋给 scene.environment。
      * 低金属度车漆（metalness=0.15）+ clearcoat 清漆层依赖 envMap
@@ -284,82 +289,108 @@ function _initResizeObserver(canvas) {
   ro.observe(container);
 }
 
-/* ── 世界模型诊断徽标（V-C7 R2 用户可见面）─────────────────────
- * diagnostics warnings/dropped、权威 layout 拉取失败、坏样本拒绝
- * 计数、Worker 熔断降级——任一异常才显示；正常 fallback 编译
- * （无权威 hash、diagnostics 干净）不打扰。文本只报计数与代码，
- * 详情放 title。 */
-let _worldDiagWrap = null;
-let _worldDiagBadge = null;
-let _worldDiagDetail = null;
-let _worldDiagText = '';
-let _worldDiagDetailsKey = '';
-let _worldDiagExpanded = false;
+/* ── 世界模型诊断徽标（V-C7 R2 用户可见面，R4 统一排布）────
+ * diagnostics warnings/dropped、权威 layout 拉取失败、地图错误、
+ * 坏样本拒绝计数、Worker 熔断降级、审计丢弃实体（时效窗内）——
+ * 任一异常才显示；正常 fallback 编译不打扰。渲染/展开/排布在
+ * hud/WorldDiagBadge.js：位置按横幅/车道诊断/时间轴/HUD/小地图
+ * 实测矩形统一派生，组合态不叠压（R3 写死 top:92 与小窗横幅、
+ * 车道诊断面板同位互盖）。 */
+let _worldDiagBadgeCtl = null;
+let _worldDiagLayoutCache = null;
+let _worldDiagLayoutAt = 0;
+function _relRect(el, hostRect) {
+  if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+  const style = (typeof getComputedStyle === 'function')
+    ? getComputedStyle(el) : null;
+  if (style && (style.display === 'none' || style.visibility === 'hidden')) return null;
+  const r = el.getBoundingClientRect();
+  if (!r || (r.width === 0 && r.height === 0)) return null;
+  return { left: r.left - hostRect.left, top: r.top - hostRect.top,
+    right: r.right - hostRect.left, bottom: r.bottom - hostRect.top,
+    width: r.width, height: r.height };
+}
+function _worldDiagLayoutEnv(host) {
+  const hostRect = host.getBoundingClientRect();
+  const bannerEl = document.getElementById('scene3d-msg');
+  const laneEl = document.getElementById('lane-diag-hud');
+  const timelineEl = document.getElementById('incident-timeline');
+  const hudEl = document.getElementById('drive-hud');
+  const minimapEl = document.getElementById('minimap-pip');
+  return {
+    sceneWidth: hostRect.width,
+    sceneHeight: hostRect.height,
+    banner: (bannerEl && bannerEl.classList &&
+        bannerEl.classList.contains('freshness-banner'))
+      ? _relRect(bannerEl, hostRect) : null,
+    laneDiag: (laneEl && laneEl.classList &&
+        laneEl.classList.contains('active'))
+      ? _relRect(laneEl, hostRect) : null,
+    timeline: _relRect(timelineEl, hostRect),
+    hud: (hudEl && !(hudEl.classList && hudEl.classList.contains('hidden')))
+      ? _relRect(hudEl, hostRect) : null,
+    minimap: _relRect(minimapEl, hostRect),
+    badgeHeight: (() => {
+      const b = document.getElementById('world-diag-badge');
+      const h = b ? b.getBoundingClientRect().height : 0;
+      return h > 0 ? h : 32;
+    })(),
+  };
+}
 function _updateWorldDiagBadge(store) {
   if (typeof document === 'undefined' || !document.body) return;
-  /* fetch 错误按当前请求 hash 过滤、拒绝计数只报近 30s 窗口、
-   * Worker sync-unsupported/恢复验证中同样上徽标（R3）。 */
+  const host = document.getElementById('scene3d') || document.body;
+  if (!_worldDiagBadgeCtl) {
+    _worldDiagBadgeCtl = createWorldDiagBadge(document, host);
+  }
+  /* fetch 错误按当前请求 hash 过滤、地图错误按当前场景 map
+   * 过滤（R4：旧版 mapError 不过滤，上一场景地图失败挂到当前
+   * 场景徽标）、拒绝计数只报近 30s 窗口、审计丢弃计数带时效
+   * 窗、Worker sync-unsupported/恢复验证中同样上徽标。 */
+  const audit = store && store.workerTopology;
   const model = buildWorldDiagModel({
     diagnostics: store && store.worldDiagnostics,
     fetchError: getWorldLayoutFetchError(
       store ? store.worldLayoutRequestedHash : undefined),
-    mapError: getMapDataFetchError(),
+    mapError: getMapDataFetchError(
+      resolveMapId(store ? store.scenarioName : '') || ''),
     rejectedRecent: getDeadReckonRejectedRecent(),
     worker: getWorkerBridgeState(),
-    droppedEntities: store && store.workerTopology
-      ? store.workerTopology.droppedEntities : 0,
+    droppedEntities: audit ? audit.droppedEntities : 0,
+    droppedEntitiesAgeMs: audit && Number.isFinite(audit.at)
+      ? Date.now() - audit.at : Infinity,
   });
-  const detailsKey = model.details.join('\n');
-  if (model.text === _worldDiagText && detailsKey === _worldDiagDetailsKey &&
-      _worldDiagWrap) return;
-  _worldDiagText = model.text;
-  _worldDiagDetailsKey = detailsKey;
-  if (!_worldDiagWrap) {
-    const host = document.getElementById('scene3d') || document.body;
-    _worldDiagWrap = document.createElement('div');
-    _worldDiagWrap.id = 'world-diag-wrap';
-    /* 小窗三层不互遮（R3）：徽标置左上、游戏/车道诊断按钮下方，
-     * 避开顶部新鲜度横幅与底部 HUD/事故时间轴；文本换行不截断
-     * （旧 bottom:132 + nowrap ellipsis 与 HUD 重叠且详情不可达）。 */
-    _worldDiagWrap.style.cssText = 'position:absolute;top:92px;left:14px;z-index:29;' +
-      'max-width:min(calc(100% - 28px),440px);font:11px/1.5 system-ui,sans-serif';
-    _worldDiagBadge = document.createElement('button');
-    _worldDiagBadge.id = 'world-diag-badge';
-    _worldDiagBadge.type = 'button';
-    _worldDiagBadge.setAttribute('aria-expanded', 'false');
-    _worldDiagBadge.setAttribute('aria-controls', 'world-diag-detail');
-    _worldDiagBadge.style.cssText = 'display:block;max-width:100%;padding:5px 10px;' +
-      'border-radius:6px;background:rgba(46,32,8,0.88);' +
-      'border:1px solid rgba(210,153,34,0.65);color:#e3b341;' +
-      'font:inherit;text-align:left;cursor:pointer;pointer-events:auto;' +
-      'white-space:normal;word-break:break-word';
-    _worldDiagDetail = document.createElement('div');
-    _worldDiagDetail.id = 'world-diag-detail';
-    _worldDiagDetail.style.cssText = 'display:none;margin-top:4px;padding:7px 10px;' +
-      'border-radius:6px;background:rgba(13,17,23,0.94);' +
-      'border:1px solid rgba(210,153,34,0.45);color:#e6edf3;' +
-      'white-space:normal;word-break:break-word;max-height:40vh;overflow:auto';
-    _worldDiagBadge.addEventListener('click', () => {
-      _worldDiagExpanded = !_worldDiagExpanded;
-      _worldDiagBadge.setAttribute('aria-expanded', String(_worldDiagExpanded));
-      _worldDiagDetail.style.display = _worldDiagExpanded ? '' : 'none';
-    });
-    _worldDiagWrap.appendChild(_worldDiagBadge);
-    _worldDiagWrap.appendChild(_worldDiagDetail);
-    host.appendChild(_worldDiagWrap);
+  if (!model.text) { _worldDiagBadgeCtl.update(model, null); return; }
+  /* 排布实测节流 250ms：每帧 getBoundingClientRect/getComputedStyle
+   * 会强制回流；面板开关/横幅出现最迟 250ms 跟随，徽标文本
+   * 变化时立即重测。 */
+  const nowMs = Date.now();
+  if (!_worldDiagLayoutCache || nowMs - _worldDiagLayoutAt > 250) {
+    _worldDiagLayoutCache = _worldDiagLayoutEnv(host);
+    _worldDiagLayoutAt = nowMs;
   }
-  _worldDiagWrap.style.display = model.text ? '' : 'none';
-  _worldDiagBadge.textContent = model.text ? model.text + (_worldDiagExpanded ? ' ▾' : ' ▸ 详情') : '';
-  _worldDiagBadge.title = model.details.join('\n');
-  _worldDiagDetail.textContent = '';
-  for (const line of model.details) {
-    const row = document.createElement('div');
-    row.textContent = '· ' + line;
-    _worldDiagDetail.appendChild(row);
+  _worldDiagBadgeCtl.update(model, _worldDiagLayoutCache);
+}
+
+/** diagnostics 全面复位（R4 dispose 面）：徽标 DOM/展开态、审计
+ * 调度（在途结果作废）、拒绝计数、store 审计结果一并清，
+ * 切场景/重 init/HMR 不带旧降级。director.dispose 另清 store
+ * 与拒绝计数；本函数供 main 生命周期与探针调用。 */
+export function resetWorldDiagnostics() {
+  if (_worldDiagBadgeCtl) {
+    _worldDiagBadgeCtl.dispose();
+    _worldDiagBadgeCtl = null;
   }
-  if (!model.text) _worldDiagExpanded = false;
-  _worldDiagBadge.setAttribute('aria-expanded', String(_worldDiagExpanded));
-  _worldDiagDetail.style.display = _worldDiagExpanded && model.text ? '' : 'none';
+  _worldDiagLayoutCache = null;
+  _worldDiagLayoutAt = 0;
+  _auditScheduler.reset();
+  _lastAuditPayload = null;
+  _lastHalfOpenTryMs = 0;
+  resetDeadReckonRejected();
+  if (_director) {
+    const store = _director.getStore();
+    if (store) store.workerTopology = null;
+  }
 }
 
 /** 渲染循环 */
@@ -529,7 +560,10 @@ if (typeof window !== 'undefined') {
         entities: [],
       } } };
       const before = getWorkerBridgeState();
-      const result = await processTopologyAsync(payload);
+      /* 探针载荷极小，显式同步兜底保持探针口径（降级时返回
+       * 同步结果 + mode 明示）；生产审计路径不用此档。 */
+      const result = await processTopologyAsync(payload,
+        { fallbackToSync: true });
       return { before, after: getWorkerBridgeState(),
                ok: !!(result && result.ok), roadHash: result && result.roadHash };
     },
@@ -557,7 +591,8 @@ if (typeof window !== 'undefined') {
         } : null,
         fetchError: getWorldLayoutFetchError(
           store ? store.worldLayoutRequestedHash : undefined),
-        mapError: getMapDataFetchError(),
+        mapError: getMapDataFetchError(
+          resolveMapId(store ? store.scenarioName : '') || ''),
         rejectedSamples: getDeadReckonRejectedCount(),
         rejectedRecent: getDeadReckonRejectedRecent(),
         worker: getWorkerBridgeState(),
@@ -715,48 +750,52 @@ export function resize3D(width, height) {
   if (_cameraRig && _cameraRig.resize) _cameraRig.resize(width, height);
 }
 
-/* ── Worker 生产接线（R3 真接线口径）────────────────────────
- * 路网引用/场景变化时把拓扑载荷经 processTopologyAsync 送
+/* ── Worker 生产接线（R3 真接线，R4 调度口径）────────────────
+ * 路网/实体内容变化时把拓扑载荷经 processTopologyAsync 送
  * Worker 做指纹+实体去重审计，结果写 store.workerTopology 供
- * 徽标/探针消费；降级时同步同契约（fallbackToSync 明示选择，
- * 徽标常驻到半开成功帧）。逐帧实体流不走 Worker：结构化克隆
- * 全帧的成本高于审计收益且会延迟导演帧路径——导演同步更新
- * 不等待审计，审计只在路网变化与半开恢复时触发（有界成本）。 */
-let _lastAuditRn = null;
-let _lastAuditScenario = '';
+ * 徽标/探针消费。调度在 core/TopologyAudit.js：内容键 hash
+ * （场景+路网内容+实体签名）触发、单飞合并最新、1s 节流、
+ * 20s 周期复审（徽标计数时效窗 30s 内不断档）。Worker 超时/
+ * 出错不主线程重算（syncFallback:'unsupported'，仅环境不
+ * 支持 Worker 时同步），失败旧审计不刷新时间戳、计数过期
+ * 清零，降级由 Worker 徽标明示。逐帧实体流本身不等待审计，
+ * 导演同步更新不被审计阻塞。 */
 let _lastAuditPayload = null;
-let _auditSeq = 0;
 let _lastHalfOpenTryMs = 0;
+const _auditScheduler = createTopologyAuditScheduler({
+  process: (payload) => processTopologyAsync(payload,
+    { syncFallback: 'unsupported' }),
+  onResult: (result, meta) => {
+    if (!_director) return;
+    _director.getStore().workerTopology = {
+      roadHash: result && result.roadHash ? result.roadHash : '',
+      droppedEntities: result && Number.isFinite(result.droppedEntities)
+        ? result.droppedEntities : 0,
+      scenarioName: meta.scenario || '',
+      mode: getWorkerBridgeState().mode,
+      at: Date.now(),
+    };
+  },
+  onError: () => { /* 降级徽标 + 时效窗过期明示，不伪造审计结果 */ },
+});
 function _auditTopologyViaWorker(topoData, force) {
   if (!_director || !topoData || typeof topoData !== 'object') return;
   const frame = (topoData.metrics && topoData.metrics.scene) || topoData.scene || topoData;
   if (!frame || typeof frame !== 'object') return;
   const rn = frame.road_network || frame.roads || null;
   const scenario = frame.scenario_name || '';
-  if (!force && rn && rn === _lastAuditRn && scenario === _lastAuditScenario) return;
+  const entities = Array.isArray(frame.entities) ? frame.entities : [];
   if (!rn && !force) return;
-  _lastAuditRn = rn;
-  _lastAuditScenario = scenario;
   const payload = { metrics: { scene: {
     scenario_name: scenario,
     road_network: rn,
     ego: frame.ego || null,
-    entities: Array.isArray(frame.entities) ? frame.entities : [],
+    entities,
     trajectory_path: frame.trajectory_path || null,
   } } };
   _lastAuditPayload = payload;
-  const seq = ++_auditSeq;
-  processTopologyAsync(payload, { fallbackToSync: true }).then((result) => {
-    if (seq !== _auditSeq || !_director) return; // 只认最新审计
-    _director.getStore().workerTopology = {
-      roadHash: result && result.roadHash ? result.roadHash : '',
-      droppedEntities: result && Number.isFinite(result.droppedEntities)
-        ? result.droppedEntities : 0,
-      scenarioName: scenario,
-      mode: getWorkerBridgeState().mode,
-      at: Date.now(),
-    };
-  }).catch(() => { /* fallbackToSync 已兜底，此处仅防未预期拒绝 */ });
+  _auditScheduler.submit(
+    auditContentKey(scenario, rn, entities), payload, { scenario }, !!force);
 }
 
 /** 每帧更新（app.js 调用） */

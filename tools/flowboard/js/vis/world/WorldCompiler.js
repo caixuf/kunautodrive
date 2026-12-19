@@ -25,6 +25,48 @@ import { getTopology } from '../model/TopologyModel.js';
 import { roadNetworkHash } from '../store/SceneStore.js';
 
 export const MAX_COMPILE_EDGES = 600;
+/* 多维编译预算（R4）：只限边数挡不住单边爆炸——1 条 200km 长边
+ * 生成 1 万杆/2.2 万树/1.2 万楼（本地实测 304ms 且渲染条目
+ * 爆炸），1 条 50 万节点边编译 3.6s（spine 采样与路带判定随
+ * 节点数涨）。总长度/总节点任一超限同边数超限口径显式降级
+ * 空设施+警告等权威 layout。阈值依据：合成 40 边网格总长
+ * 96km 编译约 210ms 须放行；10 万节点约 491ms 为可接受上限
+ * 量级。预扫描先数节点（数组长度 O(1)/边）超限直接降级不扫
+ * 坐标，节点在预算内才逐段累长度且超限早退，预扫描成本有界。 */
+export const MAX_COMPILE_TOTAL_LENGTH_M = 120000;
+export const MAX_COMPILE_NODES = 120000;
+
+function _compileBudgetExceeded(edges) {
+  if (edges.length > MAX_COMPILE_EDGES) {
+    return '路网边数 ' + edges.length + ' 超本地编译上限 ' + MAX_COMPILE_EDGES;
+  }
+  let totalNodes = 0;
+  for (const edge of edges) {
+    totalNodes += (edge && Array.isArray(edge.nodes)) ? edge.nodes.length : 0;
+    if (totalNodes > MAX_COMPILE_NODES) {
+      return '路网总节点数超本地编译上限 ' + MAX_COMPILE_NODES;
+    }
+  }
+  let totalLength = 0;
+  for (const edge of edges) {
+    if (!edge || !Array.isArray(edge.nodes)) continue;
+    let prev = null;
+    for (const n of edge.nodes) {
+      const x = Array.isArray(n) ? _strictNum(n[0]) : _strictNum(n && n.x);
+      const y = Array.isArray(n) ? _strictNum(n[1]) : _strictNum(n && n.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) { prev = null; continue; }
+      if (prev) {
+        totalLength += Math.hypot(x - prev[0], y - prev[1]);
+        if (totalLength > MAX_COMPILE_TOTAL_LENGTH_M) {
+          return '路网总长度超本地编译上限 ' +
+            MAX_COMPILE_TOTAL_LENGTH_M + 'm';
+        }
+      }
+      prev = [x, y];
+    }
+  }
+  return '';
+}
 
 const PRESET_PROFILES = {
   urban_arterial: {
@@ -376,9 +418,10 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
    * >90s 未完成，权威 layout 到达前同步 resolve 会挂死页面。
    * 超上限显式降级为空设施布局 + diagnostics 警告（徽标可见），
    * 等权威 layout 上图；不假装编译成功。 */
-  if (edges.length > MAX_COMPILE_EDGES) {
-    diagnostics.warnings.push('路网边数 ' + edges.length + ' 超本地编译上限 ' +
-      MAX_COMPILE_EDGES + '，跳过 fallback 编译等待权威布局');
+  const budgetExceeded = _compileBudgetExceeded(edges);
+  if (budgetExceeded) {
+    diagnostics.warnings.push(budgetExceeded +
+      '，跳过 fallback 编译等待权威布局');
     const sig1 = _fnv1aStr(`${cfg.preset}|${cfg.seed}|${roadNetworkHash(roadNetwork)}|large`);
     const sig2 = _fnv1aStr(`${roadNetworkHash(roadNetwork)}|${edges.length}|${cfg.seed}`,
       4242424242);

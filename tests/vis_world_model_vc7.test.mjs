@@ -10,10 +10,17 @@ import {
   resolveWorldLayout, fetchWorldLayout, clearWorldLayoutCache,
   getWorldLayoutFetchError,
 } from '../tools/flowboard/js/vis/model/WorldLayoutClient.js';
-import { roadNetworkHash, invalidateRoadNetworkHash, contentSignature, worldGenFingerprint } from '../tools/flowboard/js/vis/store/SceneStore.js';
+import { roadNetworkHash, invalidateRoadNetworkHash, contentSignature, worldGenFingerprint,
+  WG_FINGERPRINT_MAX_DEPTH } from '../tools/flowboard/js/vis/store/SceneStore.js';
 import { selectBuildingsForPreview, resetMapData, setMapData, mapDataForScenario,
-  loadSegment, getMapDataFetchError, fetchSegmentIndex } from '../tools/flowboard/js/vis/model/MapData.js';
-import { buildWorldDiagModel } from '../tools/flowboard/js/vis/hud/WorldDiag.js';
+  loadSegment, getMapDataFetchError, fetchSegmentIndex, fetchMapJsonWithTimeout }
+  from '../tools/flowboard/js/vis/model/MapData.js';
+import { buildWorldDiagModel, worldDiagBadgeLabel, fetchErrorShortZh,
+  DROPPED_ENTITIES_WINDOW_MS } from '../tools/flowboard/js/vis/hud/WorldDiag.js';
+import { computeWorldDiagLayout, createWorldDiagBadge }
+  from '../tools/flowboard/js/vis/hud/WorldDiagBadge.js';
+import { createTopologyAuditScheduler, auditContentKey, entitiesSignature }
+  from '../tools/flowboard/js/vis/core/TopologyAudit.js';
 import { decideEgoFeed } from '../tools/flowboard/js/vis/core/EgoFeed.js';
 import { formatHudSpeed, speedFillFraction } from '../tools/flowboard/js/vis/hud/DriveHudSpeed.js';
 import { walkFromJunction } from '../tools/flowboard/js/vis/model/TopologyModel.js';
@@ -703,6 +710,390 @@ console.log('--- 8. R3 必须改回归 ---');
      mapDataForScenario('bigcoord').edges.length === 1);
   resetMapData();
 }
+
+console.log('--- 9. R4 必须改回归 ---');
+{
+  /* ── 小窗组合态统一排布：900×700 场景区约 872×354 实测矩形 ── */
+  const R = (left, top, width, height) =>
+    ({ left, top, width, height, right: left + width, bottom: top + height });
+  const scene = { sceneWidth: 872, sceneHeight: 354, badgeHeight: 32,
+    hud: R(14, 219, 844, 121), minimap: R(642, 10, 220, 160) };
+  const overlaps = (a, b) => a && b && a.left < b.right && a.right > b.left &&
+    a.top < b.bottom && a.bottom > b.top;
+  const badgeRect = (l) => R(l.left, l.top, l.maxWidth, 32);
+  const detailRect = (l) => R(l.left, l.top + 36, l.maxWidth, l.detailMaxHeight);
+  const checkCombo = (name, env) => {
+    const l = computeWorldDiagLayout({ ...scene, ...env });
+    const obstacles = [env.banner, env.laneDiag, env.timeline,
+      scene.hud, scene.minimap].filter(Boolean);
+    const bad = obstacles.some((o) => overlaps(badgeRect(l), o) ||
+      overlaps(detailRect(l), o));
+    ok('R4 组合排布不叠压：' + name, !bad && l.detailMaxHeight >= 28,
+       JSON.stringify(l));
+    return l;
+  };
+  const banner = R(12, 96, 260, 28);
+  const lane = R(14, 90, 306, 170);
+  const timeline = R(44, 145, 784, 64);
+  checkCombo('stale 横幅+降级展开', { banner });
+  checkCombo('车道诊断+降级', { laneDiag: lane });
+  checkCombo('事故时间轴+降级', { timeline });
+  checkCombo('stale+车道诊断（横幅锚诊断右侧）',
+    { banner: R(332, 96, 260, 28), laneDiag: lane });
+  checkCombo('stale+时间轴+降级', { banner, timeline });
+  checkCombo('无组合默认左列', {});
+
+  /* ── 展开箭头同步：假 DOM 点击后箭头/aria/详情同帧一致 ── */
+  const fakeEl = () => ({
+    children: [], style: {}, attrs: {}, listeners: {}, textContent: '',
+    id: '', type: '', title: '',
+    setAttribute(k, v) { this.attrs[k] = v; },
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    appendChild(c) { this.children.push(c); c.parentNode = this; },
+    remove() { this.removed = true; },
+  });
+  const fakeDoc = { createElement: () => fakeEl() };
+  const host = fakeEl();
+  const ctl = createWorldDiagBadge(fakeDoc, host);
+  const model = { text: '世界模型降级 · 警告1', details: ['编译警告：x'] };
+  ctl.update(model, { ...scene, banner });
+  const els = ctl.elements;
+  ok('R4 徽标收起箭头 ▸ 详情 + aria=false',
+     els.badge.textContent.endsWith('▸ 详情') &&
+     els.badge.attrs['aria-expanded'] === 'false' &&
+     els.detail.style.display === 'none', els.badge.textContent);
+  els.badge.listeners.click();
+  ok('R4 点击展开箭头同步 ▾ 收起 + aria=true + 详情可见',
+     els.badge.textContent.endsWith('▾ 收起') &&
+     els.badge.attrs['aria-expanded'] === 'true' &&
+     els.detail.style.display === '' && ctl.expanded === true,
+     els.badge.textContent);
+  els.badge.listeners.click();
+  ok('R4 点击收起箭头同步回 ▸',
+     els.badge.textContent.endsWith('▸ 详情') && ctl.expanded === false);
+  ok('R4 badgeLabel 纯函数同源', worldDiagBadgeLabel('t', true) === 't ▾ 收起' &&
+     worldDiagBadgeLabel('t', false) === 't ▸ 详情' &&
+     worldDiagBadgeLabel('', true) === '');
+  ctl.dispose();
+  ok('R4 徽标 dispose 移除 DOM + 复位展开态',
+     els.wrap.removed === true && ctl.expanded === false && !ctl.visible);
+
+  /* ── droppedEntities 时效窗 + 文案准确/中文 ── */
+  const fresh = buildWorldDiagModel({ droppedEntities: 3,
+    droppedEntitiesAgeMs: 5000, worker: { mode: 'worker' } });
+  ok('R4 审计计数时效窗内上徽标', fresh.text.includes('丢弃重复/无效实体3'));
+  const staleAudit = buildWorldDiagModel({ droppedEntities: 3,
+    droppedEntitiesAgeMs: DROPPED_ENTITIES_WINDOW_MS + 1000,
+    worker: { mode: 'worker' } });
+  ok('R4 审计计数过期清零不上徽标', staleAudit.text === '', staleAudit.text);
+  ok('R4 INVALID_LAYOUT 短文案准确（校验拒绝非拉取失败）',
+     fetchErrorShortZh('INVALID_LAYOUT').includes('校验未通过') &&
+     !fetchErrorShortZh('INVALID_LAYOUT').includes('拉取失败') &&
+     fetchErrorShortZh('FETCH_FAILED').includes('拉取失败'));
+  const zhBadge = buildWorldDiagModel({
+    fetchError: { code: 'FETCH_FAILED', message: 'Failed to fetch' },
+    mapError: { code: 'HTTP_500', message: 'map preview HTTP 500' },
+    worker: { mode: 'sync-degraded',
+      degradedReason: 'WORKER_TIMEOUT: Worker topology request timed out' },
+  });
+  ok('R4 警告全中文（英文 message 不直出、代码对账保留）',
+     !zhBadge.text.includes('FETCH_FAILED') &&
+     zhBadge.details.every((d) => !d.includes('Failed to fetch') &&
+       !d.includes('timed out')) &&
+     zhBadge.details.some((d) => d.includes('代码 FETCH_FAILED')) &&
+     zhBadge.details.some((d) => d.includes('拓扑处理超时')),
+     JSON.stringify(zhBadge));
+
+  /* ── HUD 负小值 ── */
+  const negSmall = formatHudSpeed(-0.04, false);
+  ok('R4 HUD 负小值归一 0（无 -0.0、无假倒车）',
+     negSmall.kmhText === '0' && negSmall.msText === '0.0 m/s',
+     JSON.stringify(negSmall));
+  const negTiny = formatHudSpeed(-0.001, true);
+  ok('R4 HUD stale 负小值 0.0 + 最后已知',
+     negTiny.msText === '0.0 m/s · 最后已知', negTiny.msText);
+  ok('R4 HUD 真倒车仍带符号+倒车',
+     formatHudSpeed(-0.5, false).msText.includes('-0.5 m/s · 倒车'));
+
+  /* ── E1 全数组条目校验 + null 回归 + 量级上界 ── */
+  const baseLayout = () => ({ world_hash: 'h', poles: [{ x: 1, y: 2 }],
+    trees: [{ x: 3, y: 4 }], barriers: { posts: [{ x: 5, y: 6 }],
+      spans: [{ x: 7, y: 8, len: 3 }] },
+    piers: [{ x: 1, y: 1 }], signs: [{ x: 2, y: 2 }],
+    furniture: [{ x: 3, y: 3 }], buildings: [{ x: 4, y: 4, height: 20 }],
+    props: [{ x: 5, y: 5 }] });
+  ok('R4 E1 全数组合法通过', validateAuthoritativeLayout(baseLayout(), 'h') === '');
+  for (const k of ['poles', 'trees', 'piers', 'signs', 'furniture',
+                   'buildings', 'props']) {
+    const l = baseLayout(); l[k] = [null];
+    ok('R4 E1 null 条目拒绝：' + k, validateAuthoritativeLayout(l, 'h') !== '');
+  }
+  const lPost = baseLayout(); lPost.barriers.posts = [null];
+  ok('R4 E1 null 条目拒绝：barriers.posts',
+     validateAuthoritativeLayout(lPost, 'h') !== '');
+  const lSpan = baseLayout(); lSpan.barriers.spans = [null];
+  ok('R4 E1 null 条目拒绝：barriers.spans',
+     validateAuthoritativeLayout(lSpan, 'h') !== '');
+  const lHuge = baseLayout(); lHuge.trees = [{ x: 1e12, y: 0 }];
+  ok('R4 E1 坐标量级上界拒绝', validateAuthoritativeLayout(lHuge, 'h') !== '');
+  const lHuge2 = baseLayout(); lHuge2.buildings = [{ x: 0, y: -2e6 }];
+  ok('R4 E1 可选数组量级上界拒绝', validateAuthoritativeLayout(lHuge2, 'h') !== '');
+  const lBadSize = baseLayout(); lBadSize.barriers.spans = [{ x: 1, y: 1, len: -3 }];
+  ok('R4 E1 坏尺寸拒绝', validateAuthoritativeLayout(lBadSize, 'h') !== '');
+  const lArr = baseLayout(); lArr.props = [[1, 2]];
+  ok('R4 E1 数组条目拒绝', validateAuthoritativeLayout(lArr, 'h') !== '');
+
+  /* ── 编译多维预算：总长度/节点超限降级 ── */
+  const longEdge = compileWorld({ edges: [{ id: 0, name: 'long', type: 'urban',
+    lanes: 2, lane_width: 3.5, length: 200000,
+    nodes: [[0, 0, 0], [200000, 0, 0]] }] }, { seed: 1 });
+  ok('R4 编译总长度超限降级+警告',
+     longEdge.poles.length === 0 &&
+     longEdge.diagnostics.warnings.some((w) => w.includes('总长度超本地编译上限')),
+     longEdge.diagnostics.warnings.join('|'));
+  const manyNodes = [];
+  for (let i = 0; i < 200000; i++) manyNodes.push([i * 0.1, 0, 0]);
+  const nodeHeavy = compileWorld({ edges: [{ id: 0, name: 'dense', type: 'urban',
+    lanes: 2, lane_width: 3.5, length: 20000, nodes: manyNodes }] }, { seed: 1 });
+  ok('R4 编译总节点超限降级+警告',
+     nodeHeavy.poles.length === 0 &&
+     nodeHeavy.diagnostics.warnings.some((w) => w.includes('总节点数超本地编译上限')));
+  const withinBudget = compileWorld(rnStraight(), { seed: 1 });
+  ok('R4 预算内正常编译不降级', withinBudget.poles.length > 0 &&
+     withinBudget.diagnostics.warnings.length === 0);
+
+  /* ── Worker 审计调度：内容键/单飞合并/节流/复审/reset ── */
+  const rnA = rnStraight();
+  const keyA = auditContentKey('s', rnA, [{ id: 1, type: 'car', x: 1, y: 2 }]);
+  const keyB = auditContentKey('s', rnA, [{ id: 1, type: 'car', x: 1, y: 2 },
+    { id: 1, type: 'car', x: 9, y: 9 }]);
+  ok('R4 审计内容键实体变化敏感', keyA !== keyB);
+  ok('R4 实体签名 ego 不入表口径',
+     entitiesSignature([{ id: 0, type: 'ego', x: 5, y: 5 }]) !==
+     entitiesSignature([]) &&
+     entitiesSignature([{ id: 1, type: 'car', x: 1, y: 2 }]) ===
+     entitiesSignature([{ id: 1, type: 'car', x: 1, y: 2 }]));
+  {
+    let clock = 0;
+    const timers = [];
+    const calls = [];
+    const results = [];
+    let release = null;
+    const sched = createTopologyAuditScheduler({
+      process: (payload) => {
+        calls.push(payload.tag);
+        return new Promise((res) => { release = () => res({ tag: payload.tag }); });
+      },
+      onResult: (r) => results.push(r.tag),
+      now: () => clock,
+      setTimer: (fn, ms) => { timers.push({ fn, at: clock + ms }); return timers.length; },
+      clearTimer: () => {},
+      minIntervalMs: 1000, reviewIntervalMs: 20000,
+    });
+    sched.submit('k1', { tag: 'a' });
+    sched.submit('k2', { tag: 'b' }); // 在途合并
+    sched.submit('k3', { tag: 'c' }); // 只留最新
+    ok('R4 审计单飞： 在途只发一份', calls.length === 1 && sched.hasPending);
+    release(); await Promise.resolve(); await Promise.resolve();
+    /* 节流窗内待审不立即发，定时器到点补发最新 */
+    ok('R4 审计节流：窗内不补发', calls.length === 1 && timers.length === 1);
+    clock = 1000; timers[0].fn();
+    ok('R4 审计合并补发最新（跳过中间态）',
+       calls.length === 2 && calls[1] === 'c', calls.join(','));
+    release(); await Promise.resolve(); await Promise.resolve();
+    ok('R4 审计结果序 a→c', results.join(',') === 'a,c', results.join(','));
+    ok('R4 内容未变未到复审期不重审', sched.submit('k3', { tag: 'c2' }) === false);
+    clock = 1000 + 20001;
+    ok('R4 到复审期同内容重审（时效不断档）',
+       sched.submit('k3', { tag: 'c3' }) === true);
+    sched.reset();
+    ok('R4 审计 reset 清待审/在途态', !sched.hasPending && !sched.inFlight);
+  }
+
+  /* ── D1 _worker=null 窗口旧 onerror 不熔断 ── */
+  {
+    const inst = [];
+    globalThis.Worker = class FakeWorkerR4 {
+      constructor() { inst.push(this); this.terminated = false; }
+      postMessage(msg) {
+        setTimeout(() => this.onmessage && this.onmessage({
+          data: { id: msg.id, success: true, result: processTopologyPayload(msg.payload) },
+        }), 5);
+      }
+      terminate() { this.terminated = true; }
+    };
+    terminateWorkerBridge(); initWorkerBridge();
+    const w = inst[inst.length - 1];
+    const savedOnError = w.onerror;
+    terminateWorkerBridge(); // _worker=null 窗口
+    const failuresBefore = getWorkerBridgeState().failureCount;
+    savedOnError(new Error('late error after terminate'));
+    ok('R4 D1 _worker=null 旧 onerror 不熔断不记失败',
+       getWorkerBridgeState().failureCount === failuresBefore &&
+       getWorkerBridgeState().mode !== 'sync-degraded',
+       JSON.stringify(getWorkerBridgeState()));
+    /* 超时不主线程重算：syncFallback unsupported + 载荷 getter 计数 */
+    initWorkerBridge();
+    const w2 = inst[inst.length - 1];
+    w2.postMessage = () => {}; // 永不回
+    let payloadReads = 0;
+    const countingPayload = {};
+    Object.defineProperty(countingPayload, 'metrics', {
+      get() { payloadReads++; return { scene: { entities: [] } }; },
+    });
+    let timeoutCode = '';
+    try {
+      await processTopologyAsync(countingPayload,
+        { timeoutMs: 40, syncFallback: 'unsupported' });
+    } catch (e) { timeoutCode = e.code; }
+    ok('R4 Worker 超时 reject 且不主线程重算载荷',
+       timeoutCode === 'WORKER_TIMEOUT' && payloadReads === 0,
+       'code=' + timeoutCode + ' reads=' + payloadReads);
+    let degradedCode = '';
+    try {
+      await processTopologyAsync(countingPayload,
+        { timeoutMs: 40, syncFallback: 'unsupported' });
+    } catch (e) { degradedCode = e.code; }
+    ok('R4 熔断冷却期审计档 reject 不同步重算',
+       degradedCode === 'WORKER_DEGRADED' && payloadReads === 0,
+       'code=' + degradedCode + ' reads=' + payloadReads);
+    delete globalThis.Worker;
+    terminateWorkerBridge();
+  }
+
+  /* ── MapData 段 HTTP 诊断/成功清/代次/body 超时 ── */
+  {
+    resetMapData();
+    setMapData('segmap', { road_network: { roads: [
+      { id: 'r1', centerline: [[0, 0, 0], [100, 0, 0]], lanes: [] },
+    ], junctions: [], buildings: [] } });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: false, status: 500,
+      json: async () => ({}) });
+    const segFail = await loadSegment('segmap', 0);
+    ok('R4 段 HTTP 500 记诊断（不静默 false）',
+       segFail === false && getMapDataFetchError('segmap') &&
+       getMapDataFetchError('segmap').code === 'HTTP_500');
+    ok('R4 mapError 按 map 过滤', getMapDataFetchError('other') === null);
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({
+      ok: true, map: { roads: [
+        { id: 'r2', centerline: [[0, 50, 0], [100, 50, 0]], lanes: [] }] } }) });
+    const segOk = await loadSegment('segmap', 0);
+    ok('R4 段成功合并 + 清同 map 错误',
+       segOk === true && getMapDataFetchError('segmap') === null &&
+       mapDataForScenario('segmap').edges.length === 2);
+    /* 代次：段在途时同 mapId 重注入，旧段不合并进新数据 */
+    let releaseSeg = null;
+    globalThis.fetch = () => new Promise((res) => {
+      releaseSeg = () => res({ ok: true, json: async () => ({
+        ok: true, map: { roads: [
+          { id: 'stale-road', centerline: [[0, 99, 0], [100, 99, 0]], lanes: [] }] } }) });
+    });
+    const pendingSeg = loadSegment('segmap', 1);
+    await new Promise((r) => setTimeout(r, 10)); // fetch 已发出、在途
+    setMapData('segmap', { road_network: { roads: [
+      { id: 'fresh', centerline: [[0, 0, 0], [100, 0, 0]], lanes: [] },
+    ], junctions: [], buildings: [] } });
+    releaseSeg();
+    const staleSegResult = await pendingSeg;
+    ok('R4 loadSegment 代次：旧段不合并进重注入数据',
+       staleSegResult === false &&
+       mapDataForScenario('segmap').edges.every((e) => e.name !== 'stale-road'));
+    /* 段索引 HTTP 诊断 + 成功清 */
+    globalThis.fetch = async () => ({ ok: false, status: 503,
+      json: async () => ({}) });
+    const idxFail = await fetchSegmentIndex('segmap');
+    ok('R4 段索引 HTTP 503 记诊断',
+       idxFail === null && getMapDataFetchError('segmap').code === 'HTTP_503');
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({
+      ok: true, map: { n_segments: 2 } }) });
+    const idxOk = await fetchSegmentIndex('segmap');
+    ok('R4 段索引成功 + 清错误',
+       idxOk && idxOk.n_segments === 2 && getMapDataFetchError('segmap') === null);
+    /* body 超时：响应头到、json 永不回（且不响应 abort） */
+    globalThis.fetch = async () => ({ ok: true,
+      json: () => new Promise(() => {}) });
+    let bodyTimeoutCode = '';
+    try {
+      await fetchMapJsonWithTimeout('/api/map/segment', { method: 'POST' }, 40);
+    } catch (e) { bodyTimeoutCode = e.code; }
+    ok('R4 fetch 超时覆盖 body 读取', bodyTimeoutCode === 'FETCH_TIMEOUT',
+       bodyTimeoutCode);
+    globalThis.fetch = origFetch;
+    resetMapData();
+  }
+
+  /* ── diagnostics dispose 清拒绝/审计 ── */
+  {
+    resetDeadReckonRejected();
+    updateDeadReckon(null, null, null, null);
+    const d = createSceneDirector(new THREE.Scene());
+    d.init();
+    d.getStore().workerTopology = { droppedEntities: 5, at: Date.now() };
+    d.dispose();
+    ok('R4 director dispose 清拒绝计数 + 审计结果',
+       getDeadReckonRejectedCount() === 0 &&
+       d.getStore().workerTopology === null);
+  }
+
+  /* ── hash64 两半断言：内容变化两半都变 ── */
+  {
+    const halves = (h) => [h.slice(-16, -8), h.slice(-8)];
+    const w1 = compileWorld(rnStraight(), { seed: 42 }).world_hash;
+    const rnMoved = rnStraight();
+    rnMoved.edges[0].nodes = [[0, 10, 0], [600, 10, 0]];
+    const w2 = compileWorld(rnMoved, { seed: 42 }).world_hash;
+    ok('R4 world_hash 两半均随内容变化',
+       halves(w1)[0] !== halves(w2)[0] && halves(w1)[1] !== halves(w2)[1],
+       w1 + ' vs ' + w2);
+    const r1 = roadNetworkHash(rnStraight());
+    const r2 = roadNetworkHash(rnMoved);
+    ok('R4 roadNetworkHash 两半均随内容变化',
+       halves(r1)[0] !== halves(r2)[0] && halves(r1)[1] !== halves(r2)[1],
+       r1 + ' vs ' + r2);
+    const t1 = processTopologyPayload({ metrics: { scene: {
+      road_network: rnStraight(), entities: [] } } }).roadHash;
+    const t2 = processTopologyPayload({ metrics: { scene: {
+      road_network: rnMoved, entities: [] } } }).roadHash;
+    ok('R4 worker roadHash 两半均随内容变化',
+       halves(t1)[0] !== halves(t2)[0] && halves(t1)[1] !== halves(t2)[1],
+       t1 + ' vs ' + t2);
+    const g1 = worldGenFingerprint({ seed: 1, preset: 'urban_arterial' });
+    const g2 = worldGenFingerprint({ seed: 2, preset: 'urban_arterial' });
+    ok('R4 worldGen 指纹两半均随内容变化',
+       halves(g1)[0] !== halves(g2)[0] && halves(g1)[1] !== halves(g2)[1],
+       g1 + ' vs ' + g2);
+  }
+
+  /* ── 指纹 getter 兜底 / 深度与量化登记 ── */
+  {
+    const evil = { seed: 1 };
+    Object.defineProperty(evil, 'boom', {
+      enumerable: true, get() { throw new Error('getter boom'); },
+    });
+    let fpEvil = '';
+    let threw = false;
+    try { fpEvil = worldGenFingerprint(evil); } catch { threw = true; }
+    ok('R4 指纹 getter 抛错兜底不炸', !threw && fpEvil.startsWith('wg_'), fpEvil);
+    ok('R4 指纹 getter 兜底稳定且其余键敏感',
+       worldGenFingerprint(evil) === fpEvil &&
+       worldGenFingerprint({ seed: 2, boom: 1 }) !== fpEvil);
+    const deep = (depth, leaf) => {
+      let v = { leaf };
+      for (let i = 0; i < depth; i++) v = { child: v };
+      return v;
+    };
+    ok('R4 指纹深度内差异可检出',
+       worldGenFingerprint(deep(10, 1)) !== worldGenFingerprint(deep(10, 2)));
+    ok('R4 指纹超深度差异同指纹（登记边界 ' + WG_FINGERPRINT_MAX_DEPTH + '）',
+       worldGenFingerprint(deep(WG_FINGERPRINT_MAX_DEPTH + 10, 1)) ===
+       worldGenFingerprint(deep(WG_FINGERPRINT_MAX_DEPTH + 10, 2)));
+    ok('R4 指纹数字量化 0.001 登记边界',
+       worldGenFingerprint({ v: 1.0001 }) === worldGenFingerprint({ v: 1.0002 }) &&
+       worldGenFingerprint({ v: 1.001 }) !== worldGenFingerprint({ v: 1.002 }));
+  }
+}
+
 
 console.log(`\n--- 总结: ${pass} pass, ${fail} fail ---`);
 process.exit(fail ? 1 : 0);

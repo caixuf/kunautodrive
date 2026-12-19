@@ -48,36 +48,88 @@ export function getWorldLayoutFetchError(hash) {
   return _lastFetchError;
 }
 
-/* 权威 layout 核心数组校验（E1）：poles/trees/barriers.posts/spans
- * 必须存在且为数组、条目为带有限 x/y 的对象；可选数组
- * （piers/signs/furniture/buildings/props）出现则必须是数组。
- * 旧版只查 poles 存在，world_hash 缺失也照单全收并按请求 hash
- * 缓存——错世界设施上图且徽标无信号。 */
+/* 权威 layout 全数组条目校验（E1，R4 补全）：核心数组
+ * poles/trees/barriers.posts/spans 必须存在；可选数组
+ * piers/signs/furniture/buildings/props 出现则必须是数组。
+ * 全部数组逐条校验：条目须为非 null 对象（null/数组/原始值
+ * 回归面——旧版只查 poles/trees 条目，barriers 与可选数组里
+ * 的 null 条目照单上图，渲染层读 .x 直接抛错或落原点）、
+ * x/y 严格有限数字且量级 ≤1e6m（与 MapData 坐标上界同口径，
+ * 1e308 有限但上图即爆炸）、z/heading 出现则有限、尺寸字段
+ * （len/length/width/depth/height/radius）出现则有限且在
+ * [0,1e5]。总条目数设预算，防异常大 layout 校验/渲染挂死。 */
+export const LAYOUT_COORD_LIMIT_M = 1e6;
+export const LAYOUT_MAX_ENTRIES = 1000000;
 const _CORE_ARRAYS = ['poles', 'trees'];
 const _OPTIONAL_ARRAYS = ['piers', 'signs', 'furniture', 'buildings', 'props'];
+const _SIZE_FIELDS = ['len', 'length', 'width', 'depth', 'height', 'radius'];
+function _validateLayoutEntries(name, arr) {
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return 'layout ' + name + '[] 含非对象条目（下标 ' + i + '）';
+    }
+    if (typeof item.x !== 'number' || !Number.isFinite(item.x) ||
+        typeof item.y !== 'number' || !Number.isFinite(item.y)) {
+      return 'layout ' + name + '[] 含坏条目（坐标非有限，下标 ' + i + '）';
+    }
+    if (Math.abs(item.x) > LAYOUT_COORD_LIMIT_M ||
+        Math.abs(item.y) > LAYOUT_COORD_LIMIT_M) {
+      return 'layout ' + name + '[] 含超界坐标（量级超 ' +
+        LAYOUT_COORD_LIMIT_M + 'm，下标 ' + i + '）';
+    }
+    if (item.z !== undefined &&
+        (typeof item.z !== 'number' || !Number.isFinite(item.z) ||
+         Math.abs(item.z) > 1e5)) {
+      return 'layout ' + name + '[] 含坏 z（下标 ' + i + '）';
+    }
+    if (item.heading !== undefined &&
+        (typeof item.heading !== 'number' || !Number.isFinite(item.heading))) {
+      return 'layout ' + name + '[] 含坏 heading（下标 ' + i + '）';
+    }
+    for (const f of _SIZE_FIELDS) {
+      const v = item[f];
+      if (v !== undefined &&
+          (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1e5)) {
+        return 'layout ' + name + '[] 含坏尺寸 ' + f + '（下标 ' + i + '）';
+      }
+    }
+  }
+  return '';
+}
 export function validateAuthoritativeLayout(layout, hash) {
   if (!layout || typeof layout !== 'object' || Array.isArray(layout)) return 'layout 不是对象';
   if (layout.world_hash !== hash) {
     return 'layout world_hash ' + String(layout.world_hash) + ' != requested ' + hash;
   }
+  let totalEntries = 0;
   for (const k of _CORE_ARRAYS) {
     if (!Array.isArray(layout[k])) return 'layout 缺核心数组 ' + k + '[]';
-    for (const item of layout[k]) {
-      if (!item || typeof item !== 'object' ||
-          typeof item.x !== 'number' || !Number.isFinite(item.x) ||
-          typeof item.y !== 'number' || !Number.isFinite(item.y)) {
-        return 'layout ' + k + '[] 含坏条目（坐标非有限）';
-      }
-    }
+    totalEntries += layout[k].length;
+    const bad = _validateLayoutEntries(k, layout[k]);
+    if (bad) return bad;
   }
   if (!layout.barriers || typeof layout.barriers !== 'object' ||
+      Array.isArray(layout.barriers) ||
       !Array.isArray(layout.barriers.posts) || !Array.isArray(layout.barriers.spans)) {
     return 'layout 缺核心数组 barriers.posts/spans[]';
   }
+  totalEntries += layout.barriers.posts.length + layout.barriers.spans.length;
+  const badPosts = _validateLayoutEntries('barriers.posts', layout.barriers.posts);
+  if (badPosts) return badPosts;
+  const badSpans = _validateLayoutEntries('barriers.spans', layout.barriers.spans);
+  if (badSpans) return badSpans;
   for (const k of _OPTIONAL_ARRAYS) {
-    if (layout[k] !== undefined && !Array.isArray(layout[k])) {
+    if (layout[k] === undefined) continue;
+    if (!Array.isArray(layout[k])) {
       return 'layout 可选数组 ' + k + ' 类型错误';
     }
+    totalEntries += layout[k].length;
+    const bad = _validateLayoutEntries(k, layout[k]);
+    if (bad) return bad;
+  }
+  if (totalEntries > LAYOUT_MAX_ENTRIES) {
+    return 'layout 总条目 ' + totalEntries + ' 超预算 ' + LAYOUT_MAX_ENTRIES;
   }
   return '';
 }

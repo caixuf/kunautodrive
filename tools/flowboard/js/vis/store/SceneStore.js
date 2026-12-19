@@ -164,11 +164,20 @@ export function contentSignature(value) {
   try { return ser(value); } catch { return '[unserializable:' + typeof value + ']'; }
 }
 
-/** world_gen 增量指纹（R3 消每帧 stringify）：遍历时逐值混入双
- * FNV，不建大字符串、不分配中间数组；共享引用每处展开、真环记
- * cycle 标记。roadNetworkHash 校验戳与 fallback key 每帧走这里，
- * 成本为 O(节点数) 数值运算，远低于 JSON.stringify 全量序列化。
- * 同引用改内容仍可检出（每帧重走指纹，不按引用缓存结果）。 */
+/** world_gen 增量指纹（R3 消每帧 stringify，R4 getter 兜底+
+ * 深度/量化口径登记）：遍历时逐值混入双 FNV，不建大字符串、
+ * 不分配中间数组；共享引用每处展开、真环记 cycle 标记。
+ * roadNetworkHash 校验戳与 fallback key 每帧走这里，成本为
+ * O(节点数) 数值运算，远低于 JSON.stringify 全量序列化。
+ * 同引用改内容仍可检出（每帧重走指纹，不按引用缓存结果）。
+ * 已知量化/深度边界（登记，非缺陷掩盖）：
+ * - 数字按 0.001 量化混入：差 <0.001 的 world_gen 数值改动
+ *   指纹不变（配置量级下无渲染差异）；
+ * - 嵌套深度超 WG_FINGERPRINT_MAX_DEPTH 的子树记深度标记，
+ *   仅在该深度以下不同的配置指纹相同；
+ * - 抛错 getter 的键记 unreadable 标记混入（键名仍入混），
+ *   其余键照常参与指纹——旧版 getter 抛错直接炸穿每帧
+ *   hash/resolve 路径。 */
 const _wgKeyHash = new Map(); // 键名 -> 预混值，避免每帧逐字混键
 function _keyMix(k) {
   let v = _wgKeyHash.get(k);
@@ -196,6 +205,7 @@ function _strMix(str) {
  * 传递，避免每值分配数组/闭包（2000 props 时分配是主成本）。
  * 含环子树不入缓存（指纹依赖入口，防误复用）。 */
 const _wgNodeCache = new WeakMap(); // node -> {keys, vals, childH1, childH2, h1, h2, isArray}
+export const WG_FINGERPRINT_MAX_DEPTH = 64;
 const _pairH1 = new Array(80).fill(0);
 const _pairH2 = new Array(80).fill(0);
 const _pairTainted = new Array(80).fill(false);
@@ -222,9 +232,13 @@ function _wgPrim(v, depth) {
   else { step(17); step(String(v).length); }
   _pairH1[depth] = h1; _pairH2[depth] = h2; _pairTainted[depth] = false;
 }
+function _wgRead(obj, key) {
+  try { return { ok: true, value: obj[key] }; }
+  catch { return { ok: false, value: undefined }; }
+}
 function _wgNode(v, ancestors, validated, depth) {
   if (!v || typeof v !== 'object') { _wgPrim(v, depth); return; }
-  if (depth > 64) {
+  if (depth > WG_FINGERPRINT_MAX_DEPTH) {
     _pairH1[depth] = 18; _pairH2[depth] = 19; _pairTainted[depth] = true; return;
   }
   if (ancestors.includes(v)) {
@@ -244,7 +258,9 @@ function _wgNode(v, ancestors, validated, depth) {
     if (valid) {
       for (let i = 0; i < keys.length; i++) {
         if (keys[i] !== cached.keys[i]) { valid = false; break; }
-        const cur = v[keys[i]];
+        const read = _wgRead(v, keys[i]);
+        if (!read.ok) { valid = false; break; }
+        const cur = read.value;
         if (cur !== cached.vals[i] &&
             (!cur || typeof cur !== 'object' ||
              !cached.vals[i] || typeof cached.vals[i] !== 'object')) {
@@ -279,7 +295,19 @@ function _wgNode(v, ancestors, validated, depth) {
   step(Array.isArray(v) ? 20 : 21);
   step(keys.length);
   for (let i = 0; i < keys.length; i++) {
-    const cur = v[keys[i]];
+    const read = _wgRead(v, keys[i]);
+    if (!read.ok) {
+      /* getter 抛错兜底：记 unreadable 标记（含键名）继续其余键，
+       * 不炸穿每帧路径；含不可读键的子树不入节点缓存（tainted），
+       * getter 恢复后指纹随之恢复可检出。 */
+      tainted = true;
+      vals[i] = undefined;
+      childH1[i] = 2147483646; childH2[i] = 2147483645;
+      step(_keyMix(keys[i]));
+      step(childH1[i]); step(childH2[i]);
+      continue;
+    }
+    const cur = read.value;
     vals[i] = cur;
     _wgNode(cur, ancestors, validated, depth + 1);
     if (_pairTainted[depth + 1]) tainted = true;
@@ -298,7 +326,13 @@ function _wgNode(v, ancestors, validated, depth) {
 }
 export function worldGenFingerprint(value) {
   if (value === null || value === undefined) return '';
-  _wgNode(value, [], new Set(), 0);
+  try {
+    _wgNode(value, [], new Set(), 0);
+  } catch {
+    /* Proxy/Object.keys 抛错等极端宿主：稳定兜底指纹不炸帧路径
+     * （不同不可读配置可能同指纹，属登记边界）。 */
+    return 'wg_unreadable';
+  }
   return 'wg_' + _pairH1[0].toString(16).padStart(8, '0') +
     _pairH2[0].toString(16).padStart(8, '0');
 }

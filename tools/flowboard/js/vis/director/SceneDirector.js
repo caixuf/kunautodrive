@@ -38,6 +38,7 @@ import {
   tickDeadReckon, _dr,
   updateEntityDeadReckon, tickEntityDeadReckon, getEntitySmooth,
   pruneEntities, resetEntities, setDeadReckonFrozen,
+  resetDeadReckonRejected,
 } from '../core/DeadReckon.js';
 import * as ViewRegistry from '../core/ViewRegistry.js';
 import { createLayer } from '../core/Layer.js';
@@ -721,8 +722,12 @@ export function createSceneDirector(scene) {
     disposed = true;
     store.reset(); // 诊断/layout/freshness 复位，不带进下一实例
     requestedLayoutHash = '';
-    /* 清理全局 DeadReckon 实体与冻结态，不把上一场景状态带进下一实例。 */
+    /* 清理全局 DeadReckon 实体/冻结态/拒绝计数，不把上一场景
+     * 状态带进下一实例（R4：拒绝计数旧版只在 initDeadReckon
+     * 复位，dispose 后新实例徽标继承旧拒绝数）。审计/徽标态
+     * 由 main.resetWorldDiagnostics 清（调度器与 DOM 在 main）。 */
     resetEntities();
+    resetDeadReckonRejected();
     setDeadReckonFrozen(false);
     rootLayer.dispose();
   }
