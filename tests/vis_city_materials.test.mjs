@@ -278,14 +278,14 @@ function geoTris(geo) {
   let pitCast = null;
   treeScene.traverse((o) => {
     if (!o.isInstancedMesh) return;
-    if (o.material && o.material.transparent) pitCast = o.castShadow;
+    if (o.name === 'tree-pit') pitCast = o.castShadow; // R7 土坑台座（旧 AO 盘）
     // 树冠簇 = flatShading 材质的 instanced mesh
     if (o.material && o.material.flatShading) canopyTris += geoTris(o.geometry) * o.count;
   });
   const perTree = canopyTris / treeView.getStats().trees;
   ok('真实树冠三角面/棵=' + perTree.toFixed(0) + ' ≤ 簇数×80',
     perTree <= treeView.getStats().clustersPerTree * 80 + 1);
-  eq('树池 AO 盘 castShadow 关', pitCast, false);
+  eq('树池土坑台座 castShadow 关', pitCast, false);
 }
 
 function spy(obj) {
@@ -1010,11 +1010,11 @@ function sharedAssetInScene(scene) {
   };
   const redHalos = halos();
   ok('信号灯红相位 halo 恰一亮（' + redHalos.join(',') + '）',
-    redHalos.filter((v) => v > 0.2).length === 1);
+    redHalos.filter((v) => v > 0.1).length === 1 && Math.max(...redHalos) === 0.13); // R7 halo 0.13 精确口径
   tl.update(tlEnt('green'));
   const greenHalos = halos();
   ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
-    greenHalos.filter((v) => v > 0.2).length === 1
+    greenHalos.filter((v) => v > 0.1).length === 1 && Math.max(...greenHalos) === 0.13
     && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
   {
     // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内，背面不漏光
@@ -1249,6 +1249,135 @@ function sharedAssetInScene(scene) {
     (gCounts['garage-stall-pad'] || 0) > 10
     && (gCounts['garage-stall-pad-alt'] || 0) > 10);
   gv.clear();
+}
+
+// ── R7 必须改 ──
+{
+  // 工程 signTextLayout 闭环：长文本换行/截断省略/非有限回退/NaN 测量
+  const m7 = (line, fs) => [...line].reduce(
+    (w, ch) => w + fs * (ch.charCodeAt(0) > 127 ? 1 : 0.55), 0);
+  const long = signTextLayout('这是一块非常非常长的中文指示牌文字需要换行或者截断处理啊啊啊',
+    200, 80, 54, m7, 14, 10);
+  ok('R7 signText 长文本换行装进面宽面高（fs=' + long.fontSize
+    + ' lines=' + long.lines.length + '）',
+    long.lines.length >= 2
+    && long.lines.every((l) => m7(l, long.fontSize) <= 200 - 28)
+    && long.lineHeight * long.lines.length <= 80 - 20);
+  const trunc = signTextLayout('一二三四五六七八九十'.repeat(20), 180, 60, 48, m7, 14, 10);
+  ok('R7 signText 超长截断省略号闭环',
+    trunc.lines[trunc.lines.length - 1].endsWith('…')
+    && trunc.lines.every((l) => m7(l, trunc.fontSize) <= 180 - 28)
+    && trunc.lineHeight * trunc.lines.length <= 60 - 20);
+  for (const [w, h, fs] of [[NaN, 100, 40], [200, Infinity, 40], [200, 100, NaN], ['x', null, undefined]]) {
+    const lay = signTextLayout('abc长文本', w, h, fs, () => NaN);
+    ok('R7 signText 非有限回退有限字号（' + lay.fontSize + '）',
+      Number.isFinite(lay.fontSize) && lay.fontSize >= 6
+      && lay.lines.every((l) => typeof l === 'string'));
+  }
+  const nanLay = signTextLayout('hello world hello world', 120, 60, 36, () => Infinity);
+  ok('R7 signText NaN/Infinity 测量不产 NaN', Number.isFinite(nanLay.fontSize));
+
+  // V-C2 四角铺装扇面+圆角路缘（真源：人行道净空截断露地面，非 verge）
+  const cScene = new THREE.Scene();
+  createConnectorView(cScene).build({ edges: [
+    { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+    { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+    { id: 's', type: 'urban', name: 's', lanes: 4, lane_width: 3.5, nodes: [[0, -160, 0], [0, 0, 0]] },
+    { id: 'n', type: 'urban', name: 'n', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [0, 160, 0]] },
+  ] });
+  let apron = null, cornerCurb = null, guide7 = null;
+  cScene.traverse((o) => {
+    if (o.name === 'junction-corner-apron') apron = o;
+    if (o.name === 'junction-corner-curb') cornerCurb = o;
+    if (o.name === 'turn-guide-dashes') guide7 = o;
+  });
+  ok('R7 路口四角铺装扇面在场', !!apron && apron.geometry.attributes.position.count >= 36);
+  ok('R7 路口四角圆角路缘在场', !!cornerCurb && cornerCurb.geometry.attributes.position.count >= 36);
+  if (apron) {
+    const pos = apron.geometry.attributes.position;
+    let quadrants = new Set();
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i);
+      if (Math.abs(x) > 7 && Math.abs(z) > 7) quadrants.add(Math.sign(x) + ',' + Math.sign(z));
+    }
+    eq('R7 扇面覆盖四象限角部', quadrants.size, 4);
+  }
+  if (guide7) {
+    const m = new THREE.Matrix4(), v = new THREE.Vector3();
+    let minCore = Infinity;
+    for (let i = 0; i < guide7.count; i++) {
+      guide7.getMatrixAt(i, m); v.setFromMatrixPosition(m);
+      minCore = Math.min(minCore, Math.hypot(v.x, v.z));
+    }
+    ok('R7 导流弧中央断开不织网（最近 dash 距中心 ' + minCore.toFixed(1) + 'm）',
+      guide7.count >= 4 && minCore >= 4.8);
+  }
+  // 沥青蓝灰非近黑
+  const asp = SCENE.asphalt;
+  ok('R7 沥青蓝灰提亮（0x' + asp.toString(16) + '）',
+    ((asp >> 16) & 255) >= 0x60 && (asp & 255) > ((asp >> 16) & 255));
+
+  // V-C5 楼基础台座并入 roofs 批（实例数 > 楼体数）+ 裙楼
+  const bScene = new THREE.Scene();
+  createBuildingView(bScene).build(roadNetwork, { perfTier: 'high' });
+  let bodiesN = 0, roofsN = 0;
+  bScene.traverse((o) => {
+    if (!o.isInstancedMesh) return;
+    if (o.name.startsWith('building-bodies-')) bodiesN += o.count;
+    if (o.name.startsWith('building-roofs-')) roofsN += o.count;
+  });
+  ok('R7 楼基础/铺装实例在场（roofs ' + roofsN + ' > bodies ' + bodiesN + '）',
+    bodiesN > 0 && roofsN >= bodiesN * 2);
+
+  // V-C6 ETC 相机支架/立柱贴牌背；TL 背面面板/倒计时真实或不显
+  const e7 = new THREE.Scene();
+  const etc7 = createETCGateView(e7);
+  etc7.update({ entities: [{ type: 'etc_gate', id: 31, x: 100, y: 0, heading: 0, state: 'closed' }] });
+  const eNames = {};
+  let post7 = null, panel7 = null;
+  e7.traverse((o) => {
+    if (o.name) eNames[o.name] = (eNames[o.name] || 0) + 1;
+    if (o.name === 'etc-island-sign-post') post7 = o;
+    if (o.name === 'etc-parking-sign') panel7 = o;
+  });
+  ok('R7 ETC 相机盒支架在场', (eNames['etc-cam-bracket'] || 0) >= 2);
+  ok('R7 ETC 立柱贴牌背间隙收敛（dx=' + (post7 && panel7
+    ? (post7.position.x - panel7.position.x).toFixed(2) : '?') + '）',
+    !!post7 && !!panel7 && post7.position.x - panel7.position.x <= 0.16
+    && post7.position.x > panel7.position.x);
+  etc7.clear();
+
+  const t7 = new THREE.Scene();
+  const tl7 = createTrafficLightView(t7);
+  tl7.update({ entities: [{ type: 'tl', id: 32, x: 50, y: 6, heading: 0, state: 'green', remain_s: 0 }] });
+  const tNames7 = {};
+  let cd7 = null;
+  t7.traverse((o) => {
+    if (o.name) tNames7[o.name] = (tNames7[o.name] || 0) + 1;
+    if (o.name === 'signal-countdown') cd7 = o;
+  });
+  ok('R7 TL 背面面板/检修门框在场',
+    (tNames7['signal-back-panel'] || 0) >= 1 && (tNames7['signal-back-door-frame'] || 0) >= 1);
+  if (cd7) {
+    eq('R7 TL 倒计时 remain=0 不显 00', cd7.visible, false);
+    tl7.update({ entities: [{ type: 'tl', id: 32, x: 50, y: 6, heading: 0, state: 'green', remain_s: 12 }] });
+    eq('R7 TL 倒计时真实剩余显示', cd7.visible, true);
+  }
+  tl7.clear();
+
+  // 车库车位垫环氧细节 shader 在场
+  const g7 = new THREE.Scene();
+  const gv7 = createGarageView(g7);
+  gv7.build({ edges: [{ id: 0, type: 'garage_hall', name: 'garage_hall',
+    lanes: 2, lane_width: 3.5, nodes: [[0, -10.5, -4.5], [130, -10.5, -4.5]] }] }, {});
+  let padDetail = false;
+  g7.traverse((o) => {
+    if (o.name === 'garage-stall-pad' && o.material
+      && o.material.customProgramCacheKey
+      && o.material.customProgramCacheKey() === 'city-detail') padDetail = true;
+  });
+  ok('R7 车库车位垫环氧细节在场', padDetail);
+  gv7.clear();
 }
 
 done();

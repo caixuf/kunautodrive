@@ -435,12 +435,13 @@ export function makeEpoxyTexture() {
     ctx.arc(x, y, 14 + hash01(i, 89, 3) * 36, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
     ctx.fill();
   }
-  _speckle(ctx, 256, 1800, ['rgba(255,255,255,0.06)', 'rgba(0,0,0,0.09)'], 97, 0.5, 1.4);
-  ctx.fillStyle = 'rgba(16,20,25,0.8)';
-  ctx.fillRect(0, 0, 3, 256);
-  ctx.fillRect(128, 0, 3, 256);
-  ctx.fillRect(0, 0, 256, 3);
-  ctx.fillRect(0, 128, 256, 3);
+  _speckle(ctx, 256, 700, ['rgba(255,255,255,0.05)', 'rgba(0,0,0,0.06)'], 97, 0.5, 1.2); // R7 环氧细噪收敛
+  // R7 伸缩缝软化：旧 α0.8/3px 硬格读作瓷砖缝，环氧应是同色微缝
+  ctx.fillStyle = 'rgba(16,20,25,0.42)';
+  ctx.fillRect(0, 0, 2, 256);
+  ctx.fillRect(128, 0, 2, 256);
+  ctx.fillRect(0, 0, 256, 2);
+  ctx.fillRect(0, 128, 256, 2);
   return _finish(key, c);
 }
 
@@ -477,9 +478,11 @@ export function makeWearTexture(strong = false) {
   };
   // 低频大斑（半径 55..140px，跨 tile 边界靠 wrap 镜像补画保持无缝）：
   // 暗斑（修补/油渍/轮迹带）与亮斑（骨料泛白）交替，追尾距离可辨
-  for (let i = 0; i < 30; i++) {
+  // R7 大尺度软斑：低频斑半径再放大（tile 10m 时单斑 5..12m），
+  // 中频小斑与 speckle 麻点是近景"砂纸感"真源，整体退场（见下）。
+  for (let i = 0; i < 22; i++) {
     const x = hash01(i, 101, 1) * 256, y = hash01(i, 101, 2) * 256;
-    const r = 55 + hash01(i, 101, 3) * 85;
+    const r = 72 + hash01(i, 101, 3) * 82;
     const dark = i % 3 !== 2;
     const v = dark
       ? (strong ? 62 : 95) + Math.floor(hash01(i, 101, 4) * (strong ? 48 : 60))
@@ -490,14 +493,14 @@ export function makeWearTexture(strong = false) {
       softBlob(x + ox, y + oy, r, v, a);
     }
   }
-  // 中频小斑补层次，仍软边
-  for (let i = 0; i < 44; i++) {
+  // 中频斑只留大半径低 alpha 补层次（R7：旧 44 斑 r16..46 +
+  // 1400 speckle α0.42 在追尾近景读作麻点/砂纸，全部去掉）。
+  for (let i = 0; i < 14; i++) {
     const x = hash01(i, 107, 1) * 256, y = hash01(i, 107, 2) * 256;
-    const r = 16 + hash01(i, 107, 3) * 30;
-    const v = (strong ? 84 : 110) + Math.floor(hash01(i, 107, 4) * (strong ? 56 : 70));
-    softBlob(x, y, r, v, strong ? 0.44 : 0.36);
+    const r = 38 + hash01(i, 107, 3) * 42;
+    const v = (strong ? 96 : 118) + Math.floor(hash01(i, 107, 4) * (strong ? 52 : 62));
+    softBlob(x, y, r, v, strong ? 0.30 : 0.24);
   }
-  _speckle(ctx, 256, 1400, ['rgba(105,105,105,0.42)', 'rgba(255,255,255,0.45)'], 103, 0.5, 1.4);
   return _finish(key, c);
 }
 

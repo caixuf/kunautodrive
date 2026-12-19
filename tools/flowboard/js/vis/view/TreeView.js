@@ -10,13 +10,13 @@
  *   - 纳入 vis:check（SceneDirector 注册）
  */
 
-import { getStdMaterial, disposeOwned } from '../core/AssetFactory.js';
+import { disposeOwned } from '../core/AssetFactory.js';
 import { EDGE_TYPE, isGarageOrRampEdge } from '../core/Constants.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { pointInPolygonXZ, worldToThree } from '../math/Coord.js';
 import {
-  canopyClusterCount, canopyClusters, canopyDetail, makeBarkTexture, makeFoliageTexture, makeSoftDiscTexture,
+  canopyClusterCount, canopyClusters, canopyDetail, makeBarkTexture, makeFoliageTexture,
 } from '../utils/ProceduralMaterials.js';
 
 const TREE_SPACING = 30;
@@ -200,8 +200,10 @@ export function createTreeView(scene) {
     const trunkGeo = new THREE.CylinderGeometry(TRUNK_R * 0.72, TRUNK_R * 1.45, TRUNK_H, 7);
     const branchGeo = new THREE.CylinderGeometry(0.035, 0.075, 1.5, 5);
     branchGeo.translate(0, 0.75, 0);
-    const pitGeo = new THREE.CircleGeometry(1.5, 20);
-    pitGeo.rotateX(-Math.PI / 2);
+    // R7 树池落地：旧版只有 AO 柔边盘，树干直插草地无土坑/缘石过渡
+    // （verge 消除后更明显）。改土坑台座圆柱（顶面种植土、侧面缘石
+    // 感），同 1 批 InstancedMesh 不增 draw，AO 靠真实阴影。
+    const pitGeo = new THREE.CylinderGeometry(0.88, 1.02, 0.16, 18);
     // 簇几何：二十面体顶点确定性扰动 + flatShading，读作叶团而非光球。
     const canopyGeo = THREE.IcosahedronGeometry
       ? new THREE.IcosahedronGeometry(1, canopyDetail(N))
@@ -226,14 +228,14 @@ export function createTreeView(scene) {
     // 接触阴影/AO 接地盘：深色半透明，树不再漂浮（自有材质，clear 释放）
     // R3 AO 柔边低对比：径向渐隐 alpha 纹理 + opacity 0.42→0.30，
     // 不再是硬边深色圆盘贴在草地上。
-    const pitMat = new THREE.MeshBasicMaterial({
-      color: 0x232b1e, transparent: true, opacity: 0.30, depthWrite: false,
-      map: makeSoftDiscTexture(),
+    const pitMat = new THREE.MeshStandardMaterial({
+      color: COLOR_PIT, roughness: 1.0, metalness: 0, map: makeBarkTexture(),
     });
 
     const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, N);
     const branchMesh = new THREE.InstancedMesh(branchGeo, trunkMat, N * 3);
     const pitMesh = new THREE.InstancedMesh(pitGeo, pitMat, N);
+    pitMesh.name = 'tree-pit';
     // 每层簇一个 InstancedMesh（层间色相靠 instanceColor，不增材质数）
     const canopyMeshes = [];
     for (let ci = 0; ci < clustersPerTree; ci++) {
@@ -257,7 +259,7 @@ export function createTreeView(scene) {
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(s.x, s.py + 0.04, s.z); // Coord: sampled THREE coordinates
+      dummy.position.set(s.x, s.py + 0.05, s.z); // R7 土坑台座半入地，顶面 +0.13m
       dummy.rotation.set(0, rotY, 0);
       dummy.scale.set(crownScale, 1, crownScale);
       dummy.updateMatrix();

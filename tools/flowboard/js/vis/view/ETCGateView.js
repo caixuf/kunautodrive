@@ -39,7 +39,7 @@ function _signPanel(text, w, h, bgCss, fgCss, frameMat) {
     try {
       const tex = makeSignTexture(text, bgCss, fgCss, fgCss, {
         width: 512, height: Math.max(64, Math.round(512 * h / w)),
-        fontSize: Math.round(512 * h / w * 0.52), borderWidth: 6,
+        fontSize: Math.round(512 * h / w * 0.46), borderWidth: 6, // R7 首行边距：字号预留上下呼吸
       });
       faceMat = new THREE.MeshStandardMaterial({
         map: tex, emissiveMap: tex, emissive: SCENE.etcSignFg,
@@ -370,13 +370,29 @@ export function createETCGateView(scene) {
     g.add(screenBezel);
     const screenFace = _signPanel('沪A·88888\nETC 通行', 0.60, 0.32, _css(SCENE.etcScreenBg), _css(SCENE.etcScreenFg), darkMetalMat);
     screenFace.name = 'etc-screen-face';
-    screenFace.position.set(-1.14, 1.38, 1.88);
+    screenFace.position.set(-1.16, 1.38, 1.88); // R7 屏面在边框前，首行不被框沿切
     g.add(screenFace);
 
+    // R7 相机盒支架：旧版相机盒悬在识别屏上方、与立柱无可见连接，
+    // 背向机位读作漂浮黑盒。加立柱→相机盒横臂+安装板+遮光罩。
+    const camArm = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.05, 0.06), poleMat);
+    camArm.name = 'etc-cam-bracket';
+    camArm.position.set(-1.02, 1.60, 1.83);
+    g.add(camArm);
+    const camMount = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.22, 0.20), darkMetalMat);
+    camMount.name = 'etc-cam-bracket';
+    camMount.position.set(-0.92, 1.62, 1.80);
+    g.add(camMount);
     const camHousing = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.16), poleMat);
+    camHousing.name = 'etc-cam-housing';
     camHousing.position.set(-1.02, 1.68, 1.78);
     camHousing.rotation.y = 0.25;
     g.add(camHousing);
+    const camHood = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.03, 0.18), darkMetalMat);
+    camHood.name = 'etc-cam-hood';
+    camHood.position.set(-1.16, 1.78, 1.76);
+    camHood.rotation.z = 0.18;
+    g.add(camHood);
 
     const camLens = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.06, 8), lensMat);
     camLens.rotation.z = Math.PI / 2;
@@ -392,21 +408,25 @@ export function createETCGateView(scene) {
     // 旧版立柱与牌同 x、z 落在牌宽内，正面看柱身切进牌面
     const signPost = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 2.7, 10), poleMat);
     signPost.name = 'etc-island-sign-post';
-    signPost.position.set(1.10, 1.35, 1.88);
+    signPost.position.set(1.00, 1.35, 1.88); // R7 立柱贴牌背（旧 x=1.10 与牌背留 0.15m 空隙）
     signPost.castShadow = true;
     g.add(signPost);
     const postBase = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.10, 12), darkMetalMat);
-    postBase.position.set(1.10, 0.21, 1.88);
+    postBase.position.set(1.00, 0.21, 1.88);
     g.add(postBase);
     const signPanel = _signPanel('ETC 停车场', 1.45, 0.48, _css(SCENE.etcSignGreen), _css(SCENE.etcSignFg), poleMat);
     signPanel.name = 'etc-parking-sign';
-    signPanel.position.set(0.92, 2.42, 1.30);
+    signPanel.position.set(0.86, 2.42, 1.30);
     g.add(signPanel);
     for (const by of [2.28, 2.56]) {
-      const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.05, 0.05), poleMat);
+      const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.07, 0.07), poleMat);
       bracket.name = 'etc-sign-bracket';
-      bracket.position.set(1.01, by, 1.88);
+      bracket.position.set(0.94, by, 1.88);
       g.add(bracket);
+      const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.09, 10), darkMetalMat);
+      collar.name = 'etc-sign-bracket';
+      collar.position.set(1.00, by, 1.88);
+      g.add(collar);
     }
 
     scene.add(g);

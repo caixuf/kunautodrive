@@ -21,7 +21,7 @@ import { mergeGeometries } from '../math/GeometryMerge.js';
 import { SCENE } from '../theme/tokens.js';
 import { ASPHALT_TILE_M, getAsphaltTexture, getAsphaltNormalTexture } from './RoadView.js';
 import {
-  applyWorldDetail, makeConcreteTexture, makeWearTexture,
+  applyWorldDetail, makeConcreteTexture, makeCurbTexture, makePavingTexture, makeWearTexture,
 } from '../utils/ProceduralMaterials.js';
 
 /* 配色全部来自 theme/tokens.js（P3 设计 token 单一事实源）。
@@ -540,6 +540,8 @@ export function createConnectorView(scene) {
     const stopInstances = [];     // {x, z, rotY, len, w}
     const guideInstances = [];    // {x, z, rotY, len, w} 转向引导虚线
     const arrowInstances = [];    // {x, z, rotY, len, w} 地面导向箭头与人行预告菱形
+    const apronPos = [];          // R7 路口四角人行道铺装扇面（合并三角）
+    const cornerCurbPos = [];     // R7 四角圆角路缘带（合并三角）
 
     for (let ci = 0; ci < centers.length; ci++) {
       const c = centers[ci];
@@ -668,6 +670,90 @@ export function createConnectorView(scene) {
       const tooComplex = c.mergedFork ? arms.length >= 9 : arms.length >= 6;
       const inOtherJunction = (wx, wz) =>
         topo && topo.nearOtherJunction ? topo.nearOtherJunction(ci, c.level, wx, wz, 0.5) : false;
+
+
+      /* R7 四角橄榄矩形面真源与修复：R6 删 verge 后四角仍在——
+       * 真源是人行道/路缘带被路口净空（splitSpineByClearance）截断，
+       * 相邻两臂的人行道带在象限角部留出矩形缺口，露出深橄榄地面，
+       * 与灰色人行道硬直角相接。修复：相邻臂人行道带求交填铺装
+       * 扇面（内角圆角 r=1.6m）+ 沿内缘圆角路缘带，连接两臂
+       * 人行道并给斑马线落点（路缘过渡），四角不再露地面。 */
+      if (!tooComplex && isCrossJunction && Math.abs(baseY) < 0.6) {
+        const armDirs = arms.filter((a) => !isTunnelEdge(a.edge)).map((a) => {
+          const w = walkFromJunction(a.pts, a.fromEnd, c.x, c.z, exitR);
+          const dl = Math.hypot(w.ux, w.uz) || 1;
+          return { ux: w.ux / dl, uz: w.uz / dl, hw: a.hw || 3.5 };
+        }).sort((a, b) => Math.atan2(a.uz, a.ux) - Math.atan2(b.uz, b.ux)); // exempt: 象限排序
+        const lineIntersect = (a1, d1, a2, d2) => {
+          // 线1: c + p1*s1*d1 + u1*t；线2 同理。p=(-uz,ux)，s=朝向对方臂符号
+          const p1x = -a1.uz, p1z = a1.ux, p2x = -a2.uz, p2z = a2.ux;
+          const s1 = Math.sign(p1x * a2.ux + p1z * a2.uz) || 1;
+          const s2 = Math.sign(p2x * a1.ux + p2z * a1.uz) || 1;
+          const q1x = c.x + p1x * s1 * d1, q1z = c.z + p1z * s1 * d1;
+          const q2x = c.x + p2x * s2 * d2, q2z = c.z + p2z * s2 * d2;
+          const det = a1.ux * (-a2.uz) - a1.uz * (-a2.ux);
+          if (Math.abs(det) < 1e-6) return null;
+          const tt = ((q2x - q1x) * (-a2.uz) - (q2z - q1z) * (-a2.ux)) / det;
+          return { x: q1x + a1.ux * tt, z: q1z + a1.uz * tt };
+        };
+        const pushTriPos = (arr, a, b, cc, y) => {
+          arr.push(a.x, y, a.z, b.x, y, b.z, cc.x, y, cc.z);
+        };
+        for (let ai = 0; ai < armDirs.length; ai++) {
+          const a1 = armDirs[ai];
+          const a2 = armDirs[(ai + 1) % armDirs.length];
+          const dot = Math.max(-1, Math.min(1, a1.ux * a2.ux + a1.uz * a2.uz));
+          const ang = Math.acos(dot);
+          if (ang < 0.7 || ang > 2.4) continue;
+          // 外缘放大到 hw+6 与两臂人行道截断端重叠相接（首版 hw+3.05
+          // 扇面成孤岛、四周仍露橄榄带，放大图验收发现）
+          const in1 = a1.hw + 0.35, out1 = a1.hw + 6.0;
+          const in2 = a2.hw + 0.35, out2 = a2.hw + 6.0;
+          const vii = lineIntersect(a1, in1, a2, in2);
+          const vio = lineIntersect(a1, in1, a2, out2);
+          const voo = lineIntersect(a1, out1, a2, out2);
+          const voi = lineIntersect(a1, out1, a2, in2);
+          if (!vii || !vio || !voo || !voi) continue;
+          // 内角圆角：沿两内边各退 r，二次贝塞尔弧（控制点=vii）
+          const r = 1.6;
+          const toward = (from, to, dist) => {
+            const dx = to.x - from.x, dz = to.z - from.z;
+            const l = Math.hypot(dx, dz) || 1;
+            const m = Math.min(dist, l * 0.8);
+            return { x: from.x + (dx / l) * m, z: from.z + (dz / l) * m };
+          };
+          const arcA = toward(vii, vio, r);
+          const arcB = toward(vii, voi, r);
+          const arcPts = [];
+          for (let k = 0; k <= 5; k++) {
+            const tt = k / 5, uu = 1 - tt;
+            arcPts.push({
+              x: uu * uu * arcA.x + 2 * uu * tt * vii.x + tt * tt * arcB.x,
+              z: uu * uu * arcA.z + 2 * uu * tt * vii.z + tt * tt * arcB.z,
+            });
+          }
+          const poly = [...arcPts, voi, voo, vio];
+          let gx = 0, gz = 0;
+          for (const q of poly) { gx += q.x; gz += q.z; }
+          const centroid = { x: gx / poly.length, z: gz / poly.length };
+          for (let k = 0; k < poly.length; k++) {
+            pushTriPos(apronPos, centroid, poly[k], poly[(k + 1) % poly.length], baseY + 0.095);
+          }
+          // 圆角路缘带：沿 vio→弧→voi 内缘，宽 0.18m 向路口内侧
+          const curbLine = [vio, ...arcPts, voi];
+          for (let k = 0; k + 1 < curbLine.length; k++) {
+            const pA = curbLine[k], pB = curbLine[k + 1];
+            const inOff = (q) => {
+              const dx = vii.x - q.x, dz = vii.z - q.z;
+              const l = Math.hypot(dx, dz) || 1;
+              return { x: q.x + (dx / l) * 0.18, z: q.z + (dz / l) * 0.18 };
+            };
+            const iA = inOff(pA), iB = inOff(pB);
+            pushTriPos(cornerCurbPos, pA, pB, iB, baseY + 0.145);
+            pushTriPos(cornerCurbPos, pA, iB, iA, baseY + 0.145);
+          }
+        }
+      }
 
       if (paintFurniture) {
       for (let ai = 0; ai < arms.length; ai++) {
@@ -848,9 +934,40 @@ export function createConnectorView(scene) {
       group.add(mesh);
     }
 
+    if (apronPos.length) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(apronPos, 3));
+      geo.computeVertexNormals();
+      const mat = new THREE.MeshStandardMaterial({
+        color: SCENE.sidewalk, roughness: 0.92, metalness: 0,
+        side: THREE.DoubleSide, polygonOffset: true,
+        polygonOffsetFactor: 0.5, polygonOffsetUnits: 1,
+      });
+      applyWorldDetail(mat, makePavingTexture(), { tileM: 2.4, strength: 0.95 });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = 'junction-corner-apron';
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    }
+    if (cornerCurbPos.length) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(cornerCurbPos, 3));
+      geo.computeVertexNormals();
+      const mat = new THREE.MeshStandardMaterial({
+        color: SCENE.curb, roughness: 0.78, metalness: 0,
+        side: THREE.DoubleSide, polygonOffset: true,
+        polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+      });
+      applyWorldDetail(mat, makeCurbTexture(), { tileM: 2, strength: 0.9 });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = 'junction-corner-curb';
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    }
+
     if (crossInstances.length) {
       const geo = getBox(1, 0.02, 1);
-      const mat = _makeMarkMat(CROSSWALK_COLOR, 0.88, 1.7); // R6 斑马磨损可见
+      const mat = _makeMarkMat(CROSSWALK_COLOR, 0.80, 3.2); // R7 斑马磨损大尺度软斑可辨、不碎
       const mesh = new THREE.InstancedMesh(geo, mat, crossInstances.length);
       mesh.renderOrder = 4;
       const dummy = new THREE.Object3D();
@@ -887,7 +1004,7 @@ export function createConnectorView(scene) {
     // 转向引导虚线（白，左转专用）：左转弯导流线，与停止线同高防 z-fight
     if (guideInstances.length) {
       const geo = getBox(1, 0.02, 1);
-      const mat = _makeMarkMat(MERGE_LINE_COLOR, 0.82, 1.9); // R6 导流磨损可见
+      const mat = _makeMarkMat(MERGE_LINE_COLOR, 0.72, 3.0); // R7 导流磨损大尺度
       const mesh = new THREE.InstancedMesh(geo, mat, guideInstances.length);
       mesh.name = 'turn-guide-dashes';
       const dummy = new THREE.Object3D();
@@ -1124,12 +1241,17 @@ export function createConnectorView(scene) {
         z: pts[i - 1].z + (pts[i].z - pts[i - 1].z) * f,
       };
     };
-    const DASH_ON = 1.1, DASH_PERIOD = 2.4; // R6 中央导流理顺：疏虚线，四弧交叉处不再织成白网
+    const DASH_ON = 0.95, DASH_PERIOD = 2.2; // R7 疏虚线
     for (let s0 = 0; s0 + 0.6 <= total; s0 += DASH_PERIOD) {
       const s1 = Math.min(s0 + DASH_ON, total);
       if (s1 - s0 < 0.6) break;
       const a = atArc(s0), b = atArc(s1);
       const mx = (a.x + b.x) / 2, mz = (a.z + b.z) / 2;
+      /* R7 四弧不织网：中央冲突区（距路口中心 < coreR）整段断开，
+       * 四条左转弧只在各自象限外侧出现、互不交叉；旧版四弧在中心
+       * 两两相交读作白网。待转框完整闭合承担中央引导。 */
+      if (center && exitR > 0 &&
+          Math.hypot(mx - center.x, mz - center.z) < Math.min(5.6, Math.max(2.6, exitR * 0.48))) continue; // 小路口按比例缩核
       if (hasClipPoly &&
           !pointInPolygonXZ(mx, mz, smoothPoly) &&
           !pointNearArmAsphalt(mx, mz, fa) &&
@@ -1146,14 +1268,16 @@ export function createConnectorView(scene) {
 
   /** 左转待转区虚线框（GB 5768.3 5.18）：沿左转车道从斑马线内缘向路口前探，预留中心冲突净空 */
   function _drawLeftWaitingZone(bx, y, bz, ux, uz, rx, rz, laneW, distFromCenter, exitR, out) {
-    const coreClear = Math.max(5.5, exitR * 0.5); // R6 待转区收短让出中央冲突净空
-    const boxLen = Math.min(3.8, distFromCenter - coreClear);
+    const coreClear = Math.max(6.0, exitR * 0.55); // R7 与导流弧中央断开同半径
+    const boxLen = Math.min(4.6, distFromCenter - coreClear);
     if (boxLen < 2.2) return;
     const halfBoxW = Math.min(laneW * 0.42, 1.55);
     const rotFwd = directionToRotationY(ux, uz);
     const rotStop = rotFwd + Math.PI / 2;
-    const dash = 0.6;
-    const step = 1.5; // R6 待转虚线疏化，与导流弧分工不重叠织网
+    /* R7 待转框完整：侧边密虚线（0.9 实/0.45 空）+ 前端停止线 +
+     * 后端横线闭合，旧版 0.6/1.5 疏点+无后线读作残框碎片。 */
+    const dash = 0.9;
+    const step = 1.35;
     for (const side of [-1, 1]) {
       const lat = side * halfBoxW;
       for (let s = 0; s < boxLen - 0.35; s += step) {
@@ -1170,7 +1294,7 @@ export function createConnectorView(scene) {
         });
       }
     }
-    // 前端左转待转停止线
+    // 前端左转待转停止线 + 后端闭合横线（框完整可读）
     out.push({
       x: bx + ux * boxLen,
       z: bz + uz * boxLen,
@@ -1178,6 +1302,12 @@ export function createConnectorView(scene) {
       rotY: rotStop,
       len: halfBoxW * 2,
       w: 0.18,
+    });
+    out.push({
+      x: bx, z: bz, y,
+      rotY: rotStop,
+      len: halfBoxW * 2,
+      w: 0.14,
     });
   }
 

@@ -55,7 +55,7 @@ function _applySignalMaterials(materials, lensKind, state) {
     if (mat.map) mat.color.setHex(lit ? SCENE.tlCountdownFace : SCENE.tlDimDiffuse);
     // 状态辉光层与亮灯同步：远距/逆光下相位一眼可读，熄灯零辉光不误读
     const halo = mat.userData && mat.userData.haloMat;
-    if (halo) halo.opacity = lit ? 0.24 : 0.0; // R6 辉光收敛，白芯已压、相位靠本色盘
+    if (halo) halo.opacity = lit ? 0.13 : 0.0; // R7 辉光再收，白芯不靠辉光叠白
     if (mat.userData && mat.userData.lensKind) {
       const targetTex = lit ? mat.userData.activeTex : mat.userData.dimTex;
       if (targetTex && mat.map !== targetTex) {
@@ -72,16 +72,18 @@ function _addThreeSideVisor(parent, y, zCenter, housingMat) {
    * R5 侧翼外移收短：旧侧翼 z=±0.165、深 0.20m，斜视角下翼板
    * 正好切进圆形透镜读作黑竖切；现 z=±0.20（透镜半径 0.145
    * 之外留 5cm 间隙）、深 0.14m，遮阳不切光。 */
-  const top = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.026, 0.42), housingMat);
+  // R7 遮阳罩不探出：顶檐深 0.26→0.18、前缘 x=-0.41→-0.32，
+  // 与侧翼前缘齐平（旧版顶檐探出背板轮廓、侧面读作黑舌）。
+  const top = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.026, 0.42), housingMat);
   top.name = 'signal-visor-top';
-  top.position.set(-0.28, y + 0.185, zCenter);
-  top.rotation.z = 0.14; // R6 前缘下倾，遮阳罩轮廓正面可读、不切透镜
+  top.position.set(-0.23, y + 0.185, zCenter);
+  top.rotation.z = 0.10;
   const leftW = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.30, 0.022), housingMat);
   leftW.name = 'signal-visor-side';
-  leftW.position.set(-0.23, y + 0.02, zCenter - 0.20);
+  leftW.position.set(-0.22, y + 0.02, zCenter - 0.20);
   const rightW = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.30, 0.022), housingMat);
   rightW.name = 'signal-visor-side';
-  rightW.position.set(-0.23, y + 0.02, zCenter + 0.20);
+  rightW.position.set(-0.22, y + 0.02, zCenter + 0.20);
   parent.add(top, leftW, rightW);
 }
 
@@ -110,6 +112,13 @@ function _buildBackplateAssembly(width, height, zCenter, backplateMat, borderMat
  * 散热槽与底部线缆格兰，全部在背板后方（x>0.14） protrude。 */
 function _addHousingBack(parent, zCenter, housingMat, trimMat) {
   const ribMat = trimMat;
+  // R7 背面提亮对比：背板内衬浅灰蓝面板，筋/门/散热在其上可读
+  // （旧版黑背板+黑门+细筋，背面整块纯黑、检修门不可读）。
+  const panelMat = getStdMaterial(SCENE.tlBackPanel, 0.62, 0.30);
+  const panel = new THREE.Mesh(new THREE.BoxGeometry(0.03, HEAD_H * 0.96, 0.40), panelMat);
+  panel.name = 'signal-back-panel';
+  panel.position.set(0.15, HEAD_CENTER_Y, zCenter);
+  parent.add(panel);
   for (const dz of [-0.16, 0.16]) {
     const rib = new THREE.Mesh(new THREE.BoxGeometry(0.05, HEAD_H * 0.92, 0.045), ribMat);
     rib.name = 'signal-back-rib';
@@ -121,7 +130,13 @@ function _addHousingBack(parent, zCenter, housingMat, trimMat) {
   hRib.position.set(0.165, HEAD_CENTER_Y + HEAD_H * 0.32, zCenter);
   parent.add(hRib);
   // 检修门：门板 + 两铰链 + 锁扣
-  const door = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.72, 0.26), housingMat);
+  const doorMat = getStdMaterial(SCENE.tlDoor, 0.58, 0.32);
+  const doorFrame = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.78, 0.32),
+    getStdMaterial(SCENE.tlVent, 0.7, 0.2));
+  doorFrame.name = 'signal-back-door-frame';
+  doorFrame.position.set(0.172, HEAD_CENTER_Y - 0.12, zCenter);
+  parent.add(doorFrame);
+  const door = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.72, 0.26), doorMat);
   door.name = 'signal-back-door';
   door.position.set(0.175, HEAD_CENTER_Y - 0.12, zCenter);
   parent.add(door);
@@ -137,7 +152,8 @@ function _addHousingBack(parent, zCenter, housingMat, trimMat) {
   parent.add(latch);
   // 散热槽：门上方 4 道横槽
   for (let i = 0; i < 4; i++) {
-    const vent = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.022, 0.24), ribMat);
+    const vent = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.028, 0.24),
+      getStdMaterial(SCENE.tlVent, 0.7, 0.2)); // R7 散热槽深色刻在浅面板上
     vent.name = 'signal-back-vent';
     vent.position.set(0.18, HEAD_CENTER_Y + 0.38 + i * 0.055, zCenter);
     parent.add(vent);
@@ -159,6 +175,10 @@ export function createTrafficLightView(scene) {
     const dimTex = makeSignalLensTexture(lensKind, colorKey, false);
 
     const mat = createEmissiveMaterial(colorHex, 0.05);
+    // R7 压白芯：emissiveIntensity 2.0 为既有测试锁定口径不动，
+    // 改压 emissive 色本身（×0.45）+ 透镜纹理本色加深，亮灯读作
+    // 饱和本色盘而非白芯（旧版 emissive×map 双亮冲白）。
+    if (mat.emissive && mat.emissive.multiplyScalar) mat.emissive.multiplyScalar(0.45);
     mat.userData = { lensKind, activeTex, dimTex };
     if (dimTex) {
       mat.color.setHex(SCENE.tlCountdownFace);
@@ -277,7 +297,9 @@ export function createTrafficLightView(scene) {
 
     // 背板顶部国标辅标（“← 左转 | 直行 ●”）
     if (typeof document !== 'undefined') {
-      const capTex = makeSignTexture('← 左转  |  机动车主灯 ●', '#0f1620', '#ffffff', '#e2e8f0', {
+      const css = (hex) => '#' + hex.toString(16).padStart(6, '0');
+      const capTex = makeSignTexture('← 左转  |  机动车主灯 ●',
+        css(SCENE.tlCapBg), css(SCENE.tlCapFg), css(SCENE.tlCapBorder), {
         width: 320, height: 64, fontSize: 24, borderWidth: 3,
       });
       const capBoard = new THREE.Mesh(
@@ -304,6 +326,7 @@ export function createTrafficLightView(scene) {
     if (typeof document !== 'undefined') {
       const cdMat = new THREE.MeshBasicMaterial({ color: SCENE.tlCountdownFace });
       countdownMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.56), cdMat);
+      countdownMesh.name = 'signal-countdown';
       countdownMesh.position.set(-0.04, HEAD_CENTER_Y + 0.08, MAIN_Z + 0.68);
       countdownMesh.rotation.y = -Math.PI / 2;
       countdownMesh.visible = false;
@@ -341,20 +364,23 @@ export function createTrafficLightView(scene) {
     }
 
     if (entry.countdownMesh) {
-      const hasMainRem = typeof ent.remain_s === 'number' && Number.isFinite(ent.remain_s);
-      const hasLeftRem = hasLeft && typeof ent.left_remain_s === 'number' && Number.isFinite(ent.left_remain_s);
+      // R7 倒计时真实或不显：remain<=0 旧版显 '00' 假倒计时；
+      // 无正剩余秒一律隐藏，不显 00/-- 占位。
+      const hasMainRem = typeof ent.remain_s === 'number' && Number.isFinite(ent.remain_s) && ent.remain_s > 0;
+      const hasLeftRem = hasLeft && typeof ent.left_remain_s === 'number' && Number.isFinite(ent.left_remain_s) && ent.left_remain_s > 0;
       if (!hasMainRem && !hasLeftRem) {
         entry.countdownMesh.visible = false;
       } else {
+        // 只画有真实剩余秒的行，缺失行不占位显 '--'
         const rows = [];
-        if (hasLeft) {
-          const lSec = hasLeftRem ? Math.ceil(Math.max(0, ent.left_remain_s)) : -1;
+        if (hasLeftRem) {
           const lCol = String(leftState != null ? leftState : state || 'red').toLowerCase();
-          rows.push({ prefix: '←', sec: lSec, color: lCol === 'flashing_green' ? 'green' : lCol });
+          rows.push({ prefix: '←', sec: Math.ceil(ent.left_remain_s), color: lCol === 'flashing_green' ? 'green' : lCol });
         }
-        const mSec = hasMainRem ? Math.ceil(Math.max(0, ent.remain_s)) : -1;
-        const mCol = String(state || 'red').toLowerCase();
-        rows.push({ prefix: hasLeft ? '●' : '', sec: mSec, color: mCol === 'flashing_green' ? 'green' : mCol });
+        if (hasMainRem) {
+          const mCol = String(state || 'red').toLowerCase();
+          rows.push({ prefix: hasLeft ? '●' : '', sec: Math.ceil(ent.remain_s), color: mCol === 'flashing_green' ? 'green' : mCol });
+        }
         const key = `${hasLeft ? 1 : 0}|` + rows.map(r => `${r.prefix}:${r.sec}:${r.color}`).join(';');
         if (key !== entry.cdKey) {
           /* Countdown textures change every second; do not use the global

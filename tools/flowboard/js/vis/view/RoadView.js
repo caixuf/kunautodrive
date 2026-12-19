@@ -127,11 +127,12 @@ function _buildAsphaltTextures() {
   const heightMap = new Float32Array(SIZE * SIZE);
   for (let y = 0; y < SIZE; y++) {
     for (let x = 0; x < SIZE; x++) {
-      const fine = (hash2(x, y, 1) - 0.5) * 30;
-      const med = (hash2(x >> 1, y >> 1, 7) - 0.5) * 18;
-      const coarse = (hash2(x >> 3, y >> 3, 19) - 0.5) * 10;
-      // 稀疏高光石英碎石点，增强近景微表面颗粒质感
-      const spark = hash2(x, y, 31) > 0.965 ? 16 : (hash2(x, y, 43) < 0.04 ? -14 : 0);
+      // R7 去麻点：逐像素细噪 ±15 + 石英 spark 是近景砂纸感真源；
+      // 沥青颗粒改由 2px/8px 平滑骨料承担，逐像素只留微幅。
+      const fine = (hash2(x, y, 1) - 0.5) * 7;
+      const med = (hash2(x >> 1, y >> 1, 7) - 0.5) * 13;
+      const coarse = (hash2(x >> 3, y >> 3, 19) - 0.5) * 12;
+      const spark = hash2(x >> 1, y >> 1, 31) > 0.985 ? 7 : 0;
       const delta = fine + med + coarse + spark;
       const pi = (y * SIZE + x) * 4;
       const r = Math.max(170, Math.min(255, Math.round(232 + delta)));
@@ -1582,9 +1583,12 @@ export function createRoadView(scene) {
         const strips = [
           { off: roadHw + SHOULDER_W + CURB_W * 0.5, hw: CURB_W * 0.5, y: Y_CURB, pad: 0.25, out: curbGeos },
           { off: roadHw + SHOULDER_W + CURB_W + SIDEWALK_W * 0.5, hw: SIDEWALK_W * 0.5, y: Y_SIDEWALK, pad: 0.35, out: sidewalkGeos },
-          /* R6 消除路口四角橄榄矩形板：verge 草带在路口净空边界
-           * 被截成矩形板、与地面草色对不上，四角各一块。草带整段
-           * 不再生成，人行道外直接接地面绿化（对色收边）。 */
+          /* R6 撤回口径（R7 复核）：verge 草带删除后四角橄榄矩形
+           * 面仍在——真源不是 verge，是人行道/路缘被路口净空截断后
+           * 四角露出地面（ConnectorView 角部铺装扇面补齐，见该文件）。
+           * verge 副作用：人行道外缘直切草地无过渡，补外缘路缘带
+           * （与内路缘同材质）作 sidewalk→grass 落地过渡。 */
+          { off: roadHw + SHOULDER_W + CURB_W + SIDEWALK_W + CURB_W * 0.5, hw: CURB_W * 0.5, y: Y_CURB, pad: 0.25, out: curbGeos },
         ];
         for (const seg of roadMarkSpine) {
           for (const side of [-1, 1]) {
@@ -1874,7 +1878,7 @@ export function createRoadView(scene) {
         color: ASPHALT_COLOR,
         map: _asphaltTex,
         normalMap: _asphaltNormal,
-        normalScale: new THREE.Vector2(0.4, 0.4),
+        normalScale: new THREE.Vector2(0.22, 0.22), // R7 法线收敛，近景不再砂纸
         roughness: 0.88,
         metalness: 0.02,
         side: THREE.DoubleSide,
@@ -1959,7 +1963,7 @@ export function createRoadView(scene) {
         depthWrite: false,
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
       });
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.55 }); // R5 白线降磨损保可辨
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 3.5, strength: 0.62 }); // R7 白线磨损大尺度可辨
       _whiteLineMat = mat;
       addMergedByTile(whiteLineGeos, mat, 3);
     }
@@ -1978,7 +1982,7 @@ export function createRoadView(scene) {
       });
       // R3 双黄降饱和加灰：shader desat 向灰度收 38% + 灰磨损
       // （token 色值不动，观感去荧光黄）
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 3.5, strength: 0.6, desat: 0.30 }); // R5 双黄降磨损/少降饱和保可辨
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 4.5, strength: 0.68, desat: 0.34 }); // R7 双黄磨损可辨+降饱和
       _yellowLineMat = mat;
       addMergedByTile(yellowLineGeos, mat, 3);
     }

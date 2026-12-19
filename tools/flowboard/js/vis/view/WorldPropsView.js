@@ -86,10 +86,12 @@ export function createWorldPropsView(scene) {
       const [ftx, , ftz] = worldToThree((s.x || 0) - fx * 0.03, (s.y || 0) - fy * 0.03, s.z || 0);
       const rotY = headingToRotationY(heading);
 
-      // 杆顶停在牌面下沿（牌心 2.35、半径 0.42），不穿过数字
-      dummy.position.set(tx, ty + 0.95, tz);
+      // R7 立柱接牌背：旧版杆顶 1.9m、牌底 2.02m，牌面悬空 0.12m
+      // 且背板近黑。杆顶升至牌心 2.35m 与背板/脊筋相接（杆在牌后，
+      // 正面不穿数字），背板改 etcSignBack 灰蓝+脊筋边框感。
+      dummy.position.set(tx, ty + 1.175, tz);
       dummy.rotation.set(0, rotY, 0);
-      dummy.scale.set(1, 1.9 / 2.6, 1);
+      dummy.scale.set(1, 2.35 / 2.6, 1);
       dummy.updateMatrix();
       posts.setMatrixAt(i, dummy.matrix);
       dummy.scale.set(1, 1, 1);
@@ -136,11 +138,25 @@ export function createWorldPropsView(scene) {
       faceMesh.rotation.y = rotY - Math.PI * 0.5;
       group.add(faceMesh);
 
-      const backMat = getStdMaterial(SCENE.tlHousing, 0.65, 0.25);
-      const backMesh = new THREE.Mesh(getBox(0.04, 0.66, 0.66), backMat);
+      const backMat = getStdMaterial(SCENE.etcSignBack, 0.55, 0.35);
+      const backMesh = new THREE.Mesh(getBox(0.04, 0.70, 0.70), backMat);
+      backMesh.name = 'world-sign-back';
       backMesh.position.set(tx, ty + 2.35, tz);
       backMesh.rotation.y = rotY;
       group.add(backMesh);
+      // 背板脊筋（竖筋+横筋，牌背不再整块纯黑板）
+      const ribMat = getStdMaterial(SCENE.etcSignBackRib, 0.5, 0.4);
+      const [btx, , btz] = worldToThree((s.x || 0) + fx * 0.045, (s.y || 0) + fy * 0.045, s.z || 0);
+      const spine = new THREE.Mesh(getBox(0.03, 0.62, 0.09), ribMat);
+      spine.name = 'world-sign-back-rib';
+      spine.position.set(btx, ty + 2.35, btz);
+      spine.rotation.y = rotY;
+      group.add(spine);
+      const cross = new THREE.Mesh(getBox(0.03, 0.09, 0.62), ribMat);
+      cross.name = 'world-sign-back-rib';
+      cross.position.set(btx, ty + 2.35, btz);
+      cross.rotation.y = rotY;
+      group.add(cross);
     }
     posts.instanceMatrix.needsUpdate = true;
     group.add(posts);

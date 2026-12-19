@@ -599,8 +599,8 @@ export function createGarageView(scene) {
       hallGroup.add(floorMesh);
 
       const aisleMat = applyWorldDetail(new THREE.MeshStandardMaterial({
-        color: SCENE.garageAisle, roughness: 0.6, metalness: 0.05,
-      }), makeEpoxyTexture(), { tileM: 6, strength: 0.8 });
+        color: SCENE.garageAisle, roughness: 0.42, metalness: 0.02, // R7 行车道环氧微反光
+      }), makeEpoxyTexture(), { tileM: 6, strength: 0.85 });
       const aisleMesh = new THREE.Mesh(new THREE.BoxGeometry(totalLen - 0.5, 0.012, 7.0), aisleMat);
       aisleMesh.position.set(centerS, -0.014, 0);
       aisleMesh.receiveShadow = true;
@@ -649,7 +649,7 @@ export function createGarageView(scene) {
       hallGroup.add(southCoping);
 
       // 南侧墙面蓝色导视色带 + 底部黄黑警示踢脚线
-      const wallZoneMat = getStdMaterial(SCENE.signBlueBg, 0.55, 0.08);
+      const wallZoneMat = getStdMaterial(SCENE.garageWallBand, 0.55, 0.08); // R7 降饱和
       const southBand = new THREE.Mesh(new THREE.BoxGeometry(totalLen - 0.2, 0.38, 0.03), wallZoneMat);
       southBand.position.set(centerS, 1.35, hallHalfW - wallThick * 0.5 - 0.015);
       hallGroup.add(southBand);
@@ -1153,10 +1153,12 @@ export function createGarageView(scene) {
         for (const parity of [0, 1]) {
           const centers = padCenters.filter((_, i) => i % 2 === parity);
           if (!centers.length) continue;
-          const padMat = new THREE.MeshStandardMaterial({
+          // R7 车位垫环氧质感：旧版纯色平垫读作塑料板，现同地坪
+          // 环氧细节（伸缩缝/细噪世界采样）+ 低粗糙微反光。
+          const padMat = applyWorldDetail(new THREE.MeshStandardMaterial({
             color: parity ? SCENE.garageStallZoneAlt : SCENE.garageStallZone,
-            roughness: 0.52, metalness: 0.06,
-          });
+            roughness: 0.38, metalness: 0.02,
+          }), makeEpoxyTexture(), { tileM: 6, strength: 0.85 });
           const padInst = new THREE.InstancedMesh(
             new THREE.BoxGeometry(2.38, 0.008, 5.2), padMat, centers.length * 2);
           padInst.name = parity ? 'garage-stall-pad-alt' : 'garage-stall-pad';

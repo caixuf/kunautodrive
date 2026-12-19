@@ -436,11 +436,16 @@ export function createBuildingView(scene) {
     const dummy = new THREE.Object3D();
     const buildBatch = function(slotList, facadeMat, roofMat, podiumFacadeMat = null, isNear = false) {
       if (!slotList.length) return;
-      const tallSlots = slotList.filter(s => s.height > 28);
+      /* R7 落地基础：旧版仅 >28m 有裙楼，中低层楼体窗格直达地面、
+       * 无基础/铺装/接触层，读作浮空楼板（tl-front 棕楼、etc 裙楼
+       * 底带悬空感）。现近/中排全部裙楼（>14m），且每栋基础台座+
+       * 外铺装板并入 roofs 批（同几何同材质，不增 draw call）。 */
+      const tallSlots = slotList.filter(s => s.height > (isNear ? 14 : 28));
 
       const bodies = new THREE.InstancedMesh(bodyGeo, facadeMat, slotList.length);
-      // 屋顶女儿墙 + 机房同材质同几何，合并一个 InstancedMesh（机房索引排在女儿墙后）
-      const roofs = new THREE.InstancedMesh(roofGeo, roofMat, slotList.length + tallSlots.length);
+      // 屋顶女儿墙 + 机房 + 基础台座 + 铺装板同批（索引：女儿墙/机房/台座/铺装）
+      const roofs = new THREE.InstancedMesh(roofGeo, roofMat,
+        slotList.length + tallSlots.length + slotList.length * 2);
 
       let podiums = null;
       if (tallSlots.length > 0) {
@@ -451,16 +456,27 @@ export function createBuildingView(scene) {
       const tintColor = new THREE.Color();
 
       slotList.forEach((slot, i) => {
+        // R7 基础台座（入地 0.35m 防缝 + 出地 0.55m 勒脚）与外铺装板
+        const baseMul = slot.height > 14 ? 1.16 : 1.0;
+        dummy.position.set(slot.x, slot.y + 0.10, slot.z);
+        dummy.rotation.set(0, slot.rotation, 0);
+        dummy.scale.set(slot.depth * baseMul + 0.7, 0.9, slot.width * baseMul + 0.7);
+        dummy.updateMatrix();
+        roofs.setMatrixAt(slotList.length + tallSlots.length + i, dummy.matrix);
+        dummy.position.set(slot.x, slot.y + 0.03, slot.z);
+        dummy.scale.set(slot.depth * baseMul + 3.2, 0.12, slot.width * baseMul + 3.2);
+        dummy.updateMatrix();
+        roofs.setMatrixAt(slotList.length + tallSlots.length + slotList.length + i, dummy.matrix);
         // 株间色调漂移：同变体楼也不整排同脸（instanceColor 乘子）
         const seedV = slot.seed != null ? slot.seed : 0.5;
         tintColor.setRGB(0.86 + seedV * 0.18, 0.88 + seedV * 0.14, 0.92 + (1 - seedV) * 0.12);
         bodies.setColorAt(i, tintColor);
-        if (slot.height > 28) {
-          const pH = Math.min(6, slot.height * 0.14);
+        if (slot.height > (isNear ? 14 : 28)) {
+          const pH = Math.min(5, Math.max(3.2, slot.height * 0.14));
           const tH = slot.height - pH;
 
           // 裙楼 (Podium 阶梯体量)
-          dummy.position.set(slot.x, slot.y + pH / 2, slot.z);
+          dummy.position.set(slot.x, slot.y + pH / 2 - 0.15, slot.z); // R7 裙楼入台座 0.15m 无缝
           dummy.rotation.set(0, slot.rotation, 0);
           dummy.scale.set(slot.depth * 1.16, pH, slot.width * 1.16);
           dummy.updateMatrix();

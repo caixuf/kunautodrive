@@ -163,16 +163,77 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize) {
  * @returns {{fontSize:number, lines:string[], lineHeight:number}}
  */
 export function signTextLayout(text, width, height, fontSize, measure, padX = 14, padY = 10) {
-  const lines = String(text == null ? '' : text).split('\n');
-  const maxW = Math.max(8, width - padX * 2);
-  const maxH = Math.max(8, height - padY * 2);
-  let fs = Math.max(8, Math.floor(Math.min(fontSize, maxH / (lines.length * 1.18))));
-  for (let guard = 0; guard < 64 && fs > 8; guard++) {
-    const widest = Math.max(...lines.map((l) => measure(l, fs) || 0));
+  /* R7 保证闭环：旧版 fs 下限 8 停缩、超宽仍返回溢出布局；
+   * 非有限 width/height/fontSize/measure 产出 NaN 字号；
+   * 长文本无换行/截断。现：非有限入参拒绝并回退安全缺省；
+   * fs 可继续缩至 6；仍超宽按字换行；行数超高截断加省略号；
+   * 返回恒有限且每行实测宽 <= 面宽-边距、整块高 <= 面高-边距
+   * （measure 本身返回非有限时按 0.6em/字估宽回退）。 */
+  const finitePos = (v, dflt) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : dflt);
+  const W = finitePos(width, 256);
+  const H = finitePos(height, 192);
+  const FS0 = finitePos(fontSize, 54);
+  const pX = Math.min(W / 4, Math.max(0, finitePos(padX, 14)));
+  const pY = Math.min(H / 4, Math.max(0, finitePos(padY, 10)));
+  const maxW = Math.max(8, W - pX * 2);
+  const maxH = Math.max(8, H - pY * 2);
+  const rawLines = String(text == null ? '' : text).split('\n');
+  const safeMeasure = (line, fs) => {
+    let w = NaN;
+    try { w = typeof measure === 'function' ? measure(line, fs) : NaN; } catch (_e) { w = NaN; }
+    if (typeof w !== 'number' || !Number.isFinite(w) || w < 0) {
+      w = [...line].length * fs * 0.6; // 非有限测量回退估宽，不产 NaN
+    }
+    return w;
+  };
+  const MIN_FS = 6;
+  const wrapAt = (fs) => {
+    const out = [];
+    for (const raw of rawLines) {
+      if (safeMeasure(raw, fs) <= maxW) { out.push(raw); continue; }
+      let cur = '';
+      for (const ch of raw) {
+        if (cur && safeMeasure(cur + ch, fs) > maxW) { out.push(cur); cur = ch; }
+        else cur += ch;
+      }
+      out.push(cur);
+    }
+    return out;
+  };
+  // 先缩字号（不换行优先，保持牌面原行结构）；缩到可读下限
+  // （原字号 40%）仍超宽则换行，不把长文本缩成 6px 蚂蚁字。
+  const wrapFs = Math.max(10, Math.floor(FS0 * 0.4));
+  let fs = Math.max(MIN_FS, Math.floor(Math.min(FS0, maxH / (rawLines.length * 1.18))));
+  for (let guard = 0; guard < 80 && fs > wrapFs; guard++) {
+    const widest = Math.max(...rawLines.map((l) => safeMeasure(l, fs)));
     if (widest <= maxW) break;
-    fs = Math.max(8, Math.floor(fs * (maxW / widest)));
-    if (widest <= maxW) break;
+    const next = Math.max(wrapFs, Math.floor(fs * (maxW / widest)));
+    fs = next < fs ? next : fs - 1;
   }
+  let lines = rawLines;
+  if (Math.max(...lines.map((l) => safeMeasure(l, fs))) > maxW) {
+    lines = wrapAt(fs); // 缩到底仍超宽 → 按字换行
+  }
+  // 行数超高：继续缩字号装行数，缩到底仍超 → 截断 + 省略号
+  while (lines.length * fs * 1.18 > maxH && fs > MIN_FS) {
+    fs = Math.max(MIN_FS, Math.floor(maxH / (lines.length * 1.18)));
+    lines = wrapAt(fs);
+    if (lines.length * fs * 1.18 <= maxH) break;
+    if (fs <= MIN_FS) break;
+  }
+  const maxLines = Math.max(1, Math.floor(maxH / (fs * 1.18)));
+  if (lines.length > maxLines) {
+    lines = lines.slice(0, maxLines);
+    let last = lines[lines.length - 1] || '';
+    while (last && safeMeasure(last + '…', fs) > maxW) last = [...last].slice(0, -1).join('');
+    lines[lines.length - 1] = last + '…';
+  }
+  // 单字仍超宽的极端窄面：截断该行至可装（保证闭环断言恒成立）
+  lines = lines.map((l) => {
+    let s = l;
+    while (s && safeMeasure(s, fs) > maxW) s = [...s].slice(0, -1).join('');
+    return s;
+  });
   return { fontSize: fs, lines, lineHeight: fs * 1.18 };
 }
 
@@ -200,7 +261,7 @@ export function makeSignTexture(text, bg, fg, border, opts = {}) {
   const layout = signTextLayout(text, width, height, fontSize, (line, fs) => {
     ctx.font = `bold ${fs}px ${FONT_SIGN}`;
     return ctx.measureText(line).width;
-  }, Math.max(10, borderWidth + 8), Math.max(8, borderWidth + 4));
+  }, Math.max(12, borderWidth + 10), Math.max(14, borderWidth + 10)); // R7 首行边距
   ctx.font = `bold ${layout.fontSize}px ${FONT_SIGN}`;
   const blockH = layout.lineHeight * layout.lines.length;
   layout.lines.forEach((line, i) => {
@@ -264,9 +325,11 @@ export function makeStripeTexture(color1, color2, opts = {}) {
 const SIGNAL_COLOR_CSS = {
   // dim 为未亮灯盘：R5 降饱和向灰收（旧值纯色暗红/暗黄/暗绿，
   // 日光下未亮灯也读作亮着的彩色盘，干扰相位判读）
-  red:    { core: '#ff4242', glow: '#ff1a1a', dim: '#2a1a1a' },
-  yellow: { core: '#ffc633', glow: '#ff9d00', dim: '#2a2416' },
-  green:  { core: '#2eff8a', glow: '#00d966', dim: '#16241c' },
+  // R7 压白芯：core 本色加深饱和（旧 #2eff8a 等近白亮色与
+  // emissive 叠加冲成白盘），亮灯靠饱和度而非亮度白芯判读。
+  red:    { core: '#e62626', glow: '#c21414', dim: '#2a1a1a' },
+  yellow: { core: '#f0a500', glow: '#d98a00', dim: '#2a2416' },
+  green:  { core: '#12b85c', glow: '#0a9a4a', dim: '#16241c' },
 };
 
 function _putCachedTex(key, tex) {
@@ -352,8 +415,8 @@ export function makeSignalLensTexture(kind, colorKey, active = true) {
     ctx.fillStyle = grad;
     drawShape();
     ctx.beginPath();
-    ctx.arc(50, 48, 7, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255,255,255,0.38)';
+    ctx.arc(50, 48, 5, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.16)'; // R7 高光点收小收淡
     ctx.fill();
 
     // 细微 LED 像素点阵纹理（增强近景工程质感）
