@@ -601,24 +601,24 @@ function _adaptSu7LightNodes(group) {
       typeof group.add === 'function') {
     var mkSeg = function(name, z, width, colorHex) {
       var seg = new THREE.Mesh(
-        new THREE.PlaneGeometry(width, 0.09),
+        new THREE.PlaneGeometry(width, 0.07),
         new THREE.MeshBasicMaterial({
           color: colorHex, transparent: true, opacity: 0,
           side: THREE.DoubleSide, depthWrite: false,
         }));
       seg.name = name;
       seg.rotation.y = Math.PI / 2;
-      seg.position.set(-2.56, 0.72, z);
+      seg.position.set(-2.54, 0.80, z);
       seg.renderOrder = 13;
       seg.visible = false;
       group.add(seg);
       return seg;
     };
     group.userData.rearLampSegments = {
-      brakeL: mkSeg('rear_segment_brake_L', -0.42, 0.52, 0xff1a1a),
-      brakeR: mkSeg('rear_segment_brake_R', 0.42, 0.52, 0xff1a1a),
-      turnL: mkSeg('rear_segment_turn_L', -0.82, 0.24, 0xffb300),
-      turnR: mkSeg('rear_segment_turn_R', 0.82, 0.24, 0xffb300),
+      brakeL: mkSeg('rear_segment_brake_L', -0.38, 0.44, 0xff1a1a),
+      brakeR: mkSeg('rear_segment_brake_R', 0.38, 0.44, 0xff1a1a),
+      turnL: mkSeg('rear_segment_turn_L', -0.74, 0.20, 0xffb300),
+      turnR: mkSeg('rear_segment_turn_R', 0.74, 0.20, 0xffb300),
     };
   }
 
