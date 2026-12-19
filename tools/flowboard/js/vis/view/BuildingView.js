@@ -32,11 +32,12 @@ export const BUILDING_BASE_TIERS = Object.freeze([
   // （草纹调制后与周边地面同色系），expand/topY 沿 R14 口径。
   { expand: 4.6, topY: 0.03, rgb: [0.49, 0.54, 0.41] },  // 绿化板橄榄（对齐地面）
 ]);
-/* R15 草板材质色：0x7d8a68 经草纹调制（strength 0.55，纹理
- * 均值约 0.66/0.72/0.60 → 混合因子约 0.81/0.85/0.78）后约
- * (0.40,0.46,0.32)，与地面基底 groundBase (0.42,0.45,0.34)
- * 同色系微绿，板面不再是深绿矩形。 */
-export const BUILDING_GRASS_PLATE_COLOR = 0x7d8a68;
+/* R17 草板色拉近：0x8a9774 经草纹调制（strength 0.8，混合
+ * 因子约 0.73/0.78/0.72）后约 (0.39,0.46,0.33)，与地面
+ * 基底 groundBase (0.42,0.45,0.34) 逐通道差 ≤0.03，分区
+ * 边界靠宽羽化过渡而非色差读出（R16 色 0x7d8a68 在
+ * strength 0.8 下偏暗约 0.06）。 */
+export const BUILDING_GRASS_PLATE_COLOR = 0x8a9774;
 import { disposeOwned, tagSharedAsset } from '../core/AssetFactory.js';
 
 const SPACING = { high: 55, medium: 80, low: 120 };
@@ -607,11 +608,11 @@ export function createBuildingView(scene) {
         transparent: true, depthWrite: false,
         polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
       });
-      // R16 草板细颗粒+宽羽化：tile 6→3.5m 草纹颗粒可辨、
-      // strength 0.55→0.8、feather 0.12→0.20 且边缘噪声
-      // 扰动（applyFeatheredGrassPlate），消平板直边
+      // R17 草面分区噪声扭曲+宽羽化：feather 0.20→0.34，
+      // 边缘距离两档值噪声扭曲（applyFeatheredGrassPlate），
+      // 分区与地面宽渐变过渡、无几何直边
       applyFeatheredGrassPlate(plateMat, makeGrassTexture(),
-        { tileM: 3.5, strength: 0.8, feather: 0.20 });
+        { tileM: 3.5, strength: 0.8, feather: 0.34 });
       const plates = new THREE.InstancedMesh(plateGeo, plateMat, boxSlots.length);
       plates.name = 'building-grass-plate';
       boxSlots.forEach((slot, i) => {

@@ -26,6 +26,13 @@ export const CITY_PERF_BUDGET = Object.freeze({
   groundDrawCalls: 1,        // 地面恒 1 mesh
   streetlightDrawCalls: 6,   // 杆/底座/悬臂/灯头/透镜/辉光
   barrierTrisPerPost: 39,    // 桩12+双横梁24+反光片摊销3（每4桩一枚12面）
+  // R17 记账：沥青轮迹按 edge.lane_width 分桶材质（laneWearBucketKey），
+  // draw = 500m tile 数 × 实际桶数（主路/匝道各一份材质/桶，程序共享
+  // 同一 shader 缓存键）；合成场景恒 1 桶，权威图实测桶为
+  // {3.2, 2.75} 等少数离散值。总 Tri 口径：StatsView Tri 为全场景
+  // 已提交三角（含地面分段/护栏实例/树冠近远批），单组件预算只锁
+  // 本组件增量（树=簇数×detail 面数、护栏=39/桩），不与总 Tri 混算。
+  laneWearBucketsTypical: 2, // 权威图 lane_width 离散值个数（陆家嘴 3.2/2.75）
 });
 
 /** 确定性哈希 → [0,1)。同输入同输出，场景重建不闪烁。 */
@@ -97,13 +104,18 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
     const jx = (hash01(seed, i, 11) - 0.5) * 0.55;
     const jz = (hash01(seed, i, 23) - 0.5) * 0.55;
     const jr = (0.80 + hash01(seed, i, 37) * 0.42) * (0.84 + v * 0.36); // R10 株间体量差：整排大小可辨
+    const isBottom = [1, 2, 4, 7].includes(i);
     return {
       dx: c.dx + jx,
-      // R16 底簇（i=1/2/4/7）dy 抖动加大，逐株冠底轮廓互异
-      dy: c.dy + (hash01(seed, i, 41) - 0.5) * ([1, 2, 4, 7].includes(i) ? 0.58 : 0.42),
+      // R17 底簇 droop 方差：底簇 dy 抖动 0.58→0.92、sy 逐簇
+      // 哈希错开（±0.14），冠底高低/压扁逐株互异，closeup
+      // 锯齿可辨而非整排同一水平切线（几何 droop 见 TreeView，
+      // 下半球提亮见 applyCanopyShade/treeTint）。
+      dy: c.dy + (hash01(seed, i, 41) - 0.5) * (isBottom ? 0.92 : 0.42),
       dz: c.dz + jz,
       r: c.r * jr,
-      sy: c.sy,
+      sy: c.sy + (isBottom ? (hash01(seed, i, 59) - 0.5) * 0.28 : 0),
+      droop: isBottom ? 0.35 + hash01(seed, i, 61) * 0.65 : hash01(seed, i, 61) * 0.25,
       // R11 簇倾斜：x/z 双轴确定性倾角（±0.38rad），底面不水平
       tiltX: (hash01(seed, i, 43) - 0.5) * 0.76,
       tiltZ: (hash01(seed, i, 47) - 0.5) * 0.76,
@@ -120,7 +132,9 @@ export function treeTint(variant, clusterIdx) {
    * 同一棵树冠内有受光面/背光面层次，不再整团同明度读作实心球；
    * 株间色相靠 warm 拉开（黄绿株 R↑B↓、深绿株 R↓B↑）。
    * 通道钳 [0.62,1.28] 防极端株冲白/死黑。 */
-  const shade = [1.04, 0.82, 0.91, 1.13, 0.76, 0.97, 1.08, 0.94, 1.10][clusterIdx % 9];
+  // R17 下半球提亮：底簇 shade 0.82/0.76→0.93/0.88，冠底不再
+  // 死黑一团、叶簇层次在 closeup 可辨（仍低于顶簇保受光序）。
+  const shade = [1.04, 0.93, 0.96, 1.13, 0.88, 0.97, 1.08, 0.99, 1.10][clusterIdx % 9];
   const clamp = (x) => Math.min(1.28, Math.max(0.62, x));
   return [
     clamp((0.86 + warm) * shade),
@@ -977,7 +991,7 @@ export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, d
  * 与地面橄榄色差读作色块拼贴。现独立平面批：世界 XZ 采样
  * 草纹（尺度恒定）、本地坐标边缘 smoothstep 羽化 alpha，
  * 材质 color 由调用方对齐地面橄榄。feather 为本地半宽占比
- * （0.12 ≈ 板边 12% 渐隐）。 */
+ * （R17 调用方 0.34 宽羽化 + 噪声扭曲边缘，见下）。 */
 export function applyFeatheredGrassPlate(material, texture, { tileM = 6, strength = 0.55, feather = 0.12 } = {}) {
   if (!material || !texture) return material;
   material.onBeforeCompile = (shader) => {
@@ -991,20 +1005,29 @@ export function applyFeatheredGrassPlate(material, texture, { tileM = 6, strengt
       '#include <begin_vertex>',
       '#include <begin_vertex>\n     vCityPlateLocal = position.xz;',
       'begin_vertex plate local');
-    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT
+    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL
       + 'varying vec2 vCityPlateLocal;\nuniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\nuniform float cityPlateFeather;\n'
       + shader.fragmentShader,
       '#include <map_fragment>',
       `#include <map_fragment>
        vec3 cityGrass = texture2D(cityDetailMap, vCityWorldPos.xz / cityDetailTile).rgb;
        diffuseColor.rgb *= mix(vec3(1.0), cityGrass, cityDetailStrength);
-       // R16 羽化边缘噪声扰动：羽化带宽随世界草纹明暗起伏，
-       // 板边不再一条几何直边渐隐（平板直边真源），边缘呈
-       // 草丛式不规则过渡；扰动量 ±45% 羽化宽。
+       // R17 草面分区噪声扭曲+宽羽化：边缘距离先被两档世界
+       // 值噪声（2.6m 草丛团 + 0.9m 细锯齿）扭曲，板边呈
+       // 不规则草丛轮廓而非几何直边；羽化带再随草纹明暗
+       // 起伏（调用方 feather 0.20→0.34 宽羽化），分区色
+       // 与地面之间是宽渐变带不是色块直切。
+       float cityWarp = cityValueNoise(vCityWorldPos.xz / 2.6)
+         + 0.55 * cityValueNoise(vCityWorldPos.xz / 0.9 + 13.0);
        float cityWobble = 0.55 + 0.9 * cityGrass.g;
        vec2 cityEdge = vec2(0.5) - abs(vCityPlateLocal);
-       float cityFeather = smoothstep(0.0, cityPlateFeather * cityWobble, min(cityEdge.x, cityEdge.y));
-       diffuseColor.a *= cityFeather;`,
+       float cityEdgeDist = min(cityEdge.x, cityEdge.y)
+         + (cityWarp - 0.775) * cityPlateFeather * 0.85;
+       float cityFeather = smoothstep(0.0, cityPlateFeather * cityWobble, cityEdgeDist);
+       diffuseColor.a *= cityFeather;
+       // R17 中尺度明暗（7.5m 草团）：远景草板不读作平色块
+       float cityMid = cityValueNoise(vCityWorldPos.xz / 7.5 + 41.0);
+       diffuseColor.rgb *= 0.94 + 0.12 * cityMid;`,
       'map_fragment plate');
   };
   material.customProgramCacheKey = () => 'city-grass-plate';
@@ -1019,7 +1042,13 @@ export function applyDualScaleGround(material) {
     shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL + shader.fragmentShader,
       '#include <map_fragment>',
       `#ifdef USE_MAP
-         vec4 cityBase = texture2D(map, vMapUv);
+         // R17 分区噪声扭曲：采样坐标被 18m 世界值噪声域扭曲，
+         // 地面分区/tile 边界不再轴对齐直边；色拉近见下方
+         // 向明度收敛，远景中尺度明暗见 cityMidFar。
+         vec2 cityWarp = vec2(
+           cityValueNoise(vCityWorldPos.xz / 18.0),
+           cityValueNoise(vCityWorldPos.xz / 18.0 + 23.0)) - 0.5;
+         vec4 cityBase = texture2D(map, vMapUv + cityWarp * 0.028);
          // 宏观/细颗粒采样带斜切偏移，破除轴对齐 tile 矩形感；对比收敛防噪声毯
          // R3 鸟瞰重复纹：宏观层再放大尺度（0.061→0.023，色斑 ~40 倍 tile）
          // 并加强斜切，鸟瞰下 tile 周期被大尺度色斑/斜向采样打散；
@@ -1031,7 +1060,19 @@ export function applyDualScaleGround(material) {
            * mix(vec3(0.82), cityMacro.rgb * 1.34, 0.46)
            * mix(vec3(0.94), cityMeso.rgb * 1.14, 0.30)
            * mix(vec3(1.0), cityFine.rgb * 1.08, 0.22);
+         // R17 分区色拉近：向自身明度收 18%，相邻分区色差
+         // 收窄、边界靠宽羽化过渡而非色块对撞
+         float cityGroundLuma = dot(cityGround, vec3(0.299, 0.587, 0.114));
+         cityGround = mix(cityGround, vec3(cityGroundLuma), 0.18);
          diffuseColor.rgb *= cityGround;
+         // R17 远景中尺度明暗：9m/23m 两档值噪声不随距离淡出
+         // （近景颗粒 cityGrain 35-75m 淡出后远草面仍有明暗
+         // 团块，不读作一整片平绿）
+         float cityMidFar = cityValueNoise(vCityWorldPos.xz / 9.0 + 7.0) * 0.6
+           + cityValueNoise(vCityWorldPos.xz / 23.0 + 19.0) * 0.4;
+         diffuseColor.rgb *= 0.93 + 0.14 * cityMidFar;
+         diffuseColor.rgb = mix(diffuseColor.rgb,
+           diffuseColor.rgb * vec3(1.04, 1.01, 0.92), cityMidFar * 0.30);
          // R16 前景草面细颗粒：合成地面 tile 160m，前景十余米
          // 只占 tile 一角、噪声近恒定读作平板。世界坐标值噪声
          // 两档（0.55m 草茬 + 2.3m 草团）调制明暗与黄绿，
@@ -1053,15 +1094,19 @@ export function applyDualScaleGround(material) {
 }
 
 
-/** R16 车道对齐磨损调制（纯函数，shader 同公式单测锁）：
+/** R16/R17 车道对齐磨损调制（纯函数，shader 同公式单测锁）：
  * latM 为距道路中心线横向距离（ribbon UV u×8m 还原），
- * 车道边界在 lat ≡ 0 (mod laneWidth)、车道中心在半宽处。
+ * phaseOffsetM 为路面半宽 mod 车道宽（奇数车道/权威半宽时
+ * 左缘对齐车道边界，边界在 lat+phase ≡ 0 (mod laneWidth)），
+ * 车道中心在半宽处。laneWidthM 必须传 edge.lane_width 真值
+ * （R17 分桶，见 laneWearBucketKey），写死 3.5 会令 3.2m
+ * 权威图轮迹逐车道漂移、与标线错位。
  * 轮迹（中心 ±0.8m）暗化约 8%、车道中心提亮约 3.6%、
  * 标线旁路肩侧微亮 1.8%——磨损结构与车道对齐，替代随机
  * 云团斑（top wisps 真源）。 */
-export function laneWearModulation(latM, laneWidthM = 3.5) {
+export function laneWearModulation(latM, laneWidthM = 3.5, phaseOffsetM = 0) {
   const lw = laneWidthM > 0 ? laneWidthM : 3.5;
-  const phase = ((latM / lw) % 1 + 1) % 1;
+  const phase = (((latM + phaseOffsetM) / lw) % 1 + 1) % 1;
   const centerDist = Math.abs(phase - 0.5) * lw; // 0=车道中心
   const wheel = Math.exp(-((centerDist - 0.8) ** 2) / (2 * 0.30 ** 2));
   const center = Math.exp(-(centerDist ** 2) / (2 * 0.42 ** 2));
@@ -1070,20 +1115,80 @@ export function laneWearModulation(latM, laneWidthM = 3.5) {
   return 1 - 0.11 * wheel + 0.045 * center + 0.018 * edge;
 }
 
-/** R16 沥青车道磨损 shader：ribbon UV（u=横向/8m、v=弧长/8m，
+/** R17 轮迹分桶键（纯函数）：lane_width 量化到 0.01m、
+ * 相位偏移量化到 0.01m 后作材质桶键——同宽同相位的 edge
+ * 共用一份材质，异宽（2.75/3.2/3.5…）各一份，轮迹周期
+ * 恒等于真实车道宽。非法/越界 lane_width 回退 3.5/0，
+ * 不产生 NaN 桶。API：RoadView 按 edge 分桶收集几何，
+ * 每桶调 applyLaneWear(mat, tex, {laneWidthM, phaseOffsetM})。 */
+export function laneWearBucketKey(laneWidthM, phaseOffsetM = 0) {
+  const lw = Number(laneWidthM);
+  const okLw = Number.isFinite(lw) && lw > 0.5 && lw <= 10 ? lw : 3.5;
+  const ph = Number(phaseOffsetM);
+  const okPh = Number.isFinite(ph) ? ((ph % okLw) + okLw) % okLw : 0;
+  return okLw.toFixed(2) + ':' + okPh.toFixed(2);
+}
+
+/** R17 纵向轮迹深度（纯函数，shader 同结构单测锁）：弧长
+ * sM 处深度 = 22m 格点哈希值噪声 smoothstep 插值，逐车道
+ * 错相。R16 用 floor(s/22) 阶跃哈希，22m 处深度跳变读作
+ * 横向接缝；插值后处处连续（单测锁跨界差分）。 */
+export function laneWearDepthAt(sM, laneIdx = 0) {
+  const hash = (seg) => {
+    const v = Math.sin(seg * 127.1 + laneIdx * 311.7) * 43758.5453; // exempt: 哈希噪声非坐标偏移
+    return v - Math.floor(v);
+  };
+  const segF = (Number(sM) || 0) / 22.0;
+  const seg = Math.floor(segF);
+  const f = segF - seg;
+  const u = f * f * (3 - 2 * f);
+  return 0.78 + 0.38 * (hash(seg) + (hash(seg + 1) - hash(seg)) * u);
+}
+
+/** R17 树冠下半球提亮 + 近景叶簇锯齿调制：几何本地 y
+ * （簇半径≈1）越低越亮（+16%），冠底不再死黑；世界坐标
+ * 0.45m 值噪声近距调制明暗，closeup 叶缘锯齿可辨。
+ * API：TreeView 对树冠材质调一次，近/远批共用。 */
+export function applyCanopyShade(material) {
+  if (!material) return material;
+  material.onBeforeCompile = (shader) => {
+    _injectWorldVaryings(shader);
+    shader.vertexShader = _replaceOrThrow(
+      'varying float vCityCanopyY;\n' + shader.vertexShader,
+      '#include <begin_vertex>',
+      '#include <begin_vertex>\n     vCityCanopyY = position.y;',
+      'begin_vertex canopy y');
+    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL
+      + 'varying float vCityCanopyY;\n' + shader.fragmentShader,
+      '#include <map_fragment>',
+      `#include <map_fragment>
+       float cityLower = smoothstep(0.25, -0.95, vCityCanopyY);
+       diffuseColor.rgb *= 1.0 + cityLower * 0.16;
+       float cityLeafJag = cityValueNoise(vCityWorldPos.xz * 2.2
+         + vCityWorldPos.y * 1.7);
+       float cityLeafFade = 1.0 - smoothstep(18.0, 45.0, length(vViewPosition));
+       diffuseColor.rgb *= 1.0 + (cityLeafJag - 0.5) * 0.22 * cityLeafFade;`,
+      'map_fragment canopy shade');
+  };
+  material.customProgramCacheKey = () => 'city-canopy-shade';
+  return material;
+}
+
+/** R16/R17 沥青车道磨损 shader：ribbon UV（u=横向/8m、v=弧长/8m，
  * RoadView.ribbonGeo 口径）还原横向位置做轮迹/中心调制，
  * 纵向强度随弧长慢变（逐车道相位不同，轮迹不整段等深）；
  * 随机磨损纹理只作 26m 大尺度极低对比明暗叠加。无 map
  * （Node 桩）时退回世界细节口径不崩。 */
-export function applyLaneWear(material, texture, { laneWidthM = 3.5, uvTileM = 8 } = {}) {
+export function applyLaneWear(material, texture, { laneWidthM = 3.5, phaseOffsetM = 0, uvTileM = 8 } = {}) {
   if (!material || !texture) return material;
   material.onBeforeCompile = (shader) => {
     _injectWorldVaryings(shader);
     shader.uniforms.cityDetailMap = { value: texture };
     shader.uniforms.cityLaneWidth = { value: laneWidthM };
+    shader.uniforms.cityLanePhase = { value: phaseOffsetM };
     shader.uniforms.cityUvTile = { value: uvTileM };
     shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL
-      + 'uniform sampler2D cityDetailMap;\nuniform float cityLaneWidth;\nuniform float cityUvTile;\n'
+      + 'uniform sampler2D cityDetailMap;\nuniform float cityLaneWidth;\nuniform float cityLanePhase;\nuniform float cityUvTile;\n'
       + shader.fragmentShader,
       '#include <map_fragment>',
       `#include <map_fragment>
@@ -1095,15 +1200,24 @@ export function applyLaneWear(material, texture, { laneWidthM = 3.5, uvTileM = 8
        diffuseColor.rgb *= mix(vec3(1.0), cityWear, 0.55) * 0.74;
        #ifdef USE_MAP
        float cityLat = vMapUv.x * cityUvTile;
-       float cityPhase = fract(cityLat / cityLaneWidth);
+       // R17 相位编码：lat+半宽偏移后取模，奇数车道/权威
+       // 半宽下车道边界仍落在 phase=0（见 laneWearModulation）
+       float cityPhase = fract((cityLat + cityLanePhase) / cityLaneWidth);
        float cityCenterDist = abs(cityPhase - 0.5) * cityLaneWidth;
        float cityWheel = exp(-pow(cityCenterDist - 0.8, 2.0) / 0.18);
        float cityCenter = exp(-pow(cityCenterDist, 2.0) / 0.3528);
        float cityEdge = exp(-pow(cityLaneWidth * 0.5 - cityCenterDist, 2.0) / 0.1568);
-       // 纵向慢变：弧长 v×8m / 22m 值噪声，逐车道相位错开
-       float cityLaneIdx = floor(cityLat / cityLaneWidth);
-       float citySeg = floor(vMapUv.y * cityUvTile / 22.0);
-       float cityLong = fract(sin(dot(vec2(citySeg, cityLaneIdx), vec2(127.1, 311.7))) * 43758.5453);
+       // R17 纵向值噪声插值：22m 格点哈希 smoothstep 插值
+       // （laneWearDepthAt 同结构），消 R16 floor 阶跃在
+       // 22m 处的横向深度接缝；逐车道相位错开
+       float cityLaneIdx = floor((cityLat + cityLanePhase) / cityLaneWidth);
+       float citySegF = vMapUv.y * cityUvTile / 22.0;
+       float citySeg = floor(citySegF);
+       float citySegU = fract(citySegF);
+       citySegU = citySegU * citySegU * (3.0 - 2.0 * citySegU);
+       float cityHash0 = fract(sin(dot(vec2(citySeg, cityLaneIdx), vec2(127.1, 311.7))) * 43758.5453);
+       float cityHash1 = fract(sin(dot(vec2(citySeg + 1.0, cityLaneIdx), vec2(127.1, 311.7))) * 43758.5453);
+       float cityLong = mix(cityHash0, cityHash1, citySegU);
        float cityDepth = 0.78 + 0.38 * cityLong;
        float cityLaneMod = 1.0 - 0.11 * cityWheel * cityDepth
          + 0.045 * cityCenter + 0.018 * cityEdge;

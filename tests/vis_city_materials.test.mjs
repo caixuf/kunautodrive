@@ -13,7 +13,8 @@ import {
 import {
   CITY_PERF_BUDGET, applyDualScaleGround, applyLaneWear, applyWorldDetail, applyWorldFacade,
   canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear, CANOPY_NEAR_MAX,
-  facadeVariantForSeed, laneWearModulation,
+  facadeVariantForSeed, laneWearModulation, laneWearBucketKey, laneWearDepthAt,
+  applyCanopyShade,
   facadeWindowLit, groundRepeatForSize, hash01, makeFacadeTexture,
   makePavingTexture, makeWearTexture, treeTint, clearProceduralTextureCache,
   STOREFRONT_TILE_M, STOREFRONT_BAYS, STOREFRONT_DOOR_BAY,
@@ -32,7 +33,7 @@ import { createBarrierView } from '../tools/flowboard/js/vis/view/BarrierView.js
 import { createStreetFurnitureView } from '../tools/flowboard/js/vis/view/StreetFurnitureView.js';
 import { createWorldPropsView } from '../tools/flowboard/js/vis/view/WorldPropsView.js';
 import { createTreeView } from '../tools/flowboard/js/vis/view/TreeView.js';
-import { createBuildingView, BUILDING_BASE_TIERS } from '../tools/flowboard/js/vis/view/BuildingView.js';
+import { createBuildingView, BUILDING_BASE_TIERS, BUILDING_GRASS_PLATE_COLOR } from '../tools/flowboard/js/vis/view/BuildingView.js';
 import { createStreetlightView } from '../tools/flowboard/js/vis/view/StreetlightView.js';
 import { createGroundView } from '../tools/flowboard/js/vis/view/GroundView.js';
 import { createRoadView } from '../tools/flowboard/js/vis/view/RoadView.js';
@@ -2480,6 +2481,169 @@ function sharedAssetInScene(scene) {
   }
   ok('R16 草板羽化边缘噪声扰动（cityWobble）',
     !!plate && frag.includes('cityWobble') && frag.includes('cityFeather'));
+}
+
+
+// ── R17 lane_width 分桶轮迹 / 纵向连续 / 草面分区 / 冠底 ──
+{
+  // lw × 车道数矩阵：每车道中心提亮、中心±0.8m 轮迹暗化、
+  // 边界微亮——轮迹周期恒等于真实 lane_width（2.75/3.2/
+  // 3.5 × 2/4/6 车道，含奇数车道相位偏移校验）
+  let matrixOk = true; let worst = '';
+  for (const lw of [2.75, 3.2, 3.5]) {
+    for (const lanes of [2, 3, 4, 6]) {
+      const hw = lanes * lw / 2;
+      const phase = ((hw % lw) + lw) % lw;
+      for (let k = 0; k < lanes; k++) {
+        const c = -hw + (k + 0.5) * lw;
+        const center = laneWearModulation(c, lw, phase);
+        const wheelL = laneWearModulation(c - 0.8, lw, phase);
+        const wheelR = laneWearModulation(c + 0.8, lw, phase);
+        const bound = laneWearModulation(-hw + k * lw, lw, phase);
+        if (!(center > 1.02 && wheelL < 0.96 && wheelR < 0.96
+          && bound > 1.0 && bound < center)) {
+          matrixOk = false;
+          worst = `lw=${lw} lanes=${lanes} k=${k} c=${center.toFixed(3)}`
+            + ` w=${wheelL.toFixed(3)}/${wheelR.toFixed(3)} b=${bound.toFixed(3)}`;
+        }
+      }
+    }
+  }
+  ok('R17 轮迹车道中心对齐矩阵（lw 2.75/3.2/3.5×2/3/4/6车道 ' + worst + '）', matrixOk);
+  ok('R17 分桶键（异宽异桶/同宽同桶/非法回退）',
+    laneWearBucketKey(3.2, 0) !== laneWearBucketKey(3.5, 0)
+    && laneWearBucketKey(3.2, 0) === laneWearBucketKey(3.20, 3.2)
+    && laneWearBucketKey(2.75, 1.375) !== laneWearBucketKey(2.75, 0)
+    && laneWearBucketKey(NaN) === laneWearBucketKey(3.5, 0)
+    && laneWearBucketKey(99) === laneWearBucketKey(3.5, 0));
+  // 纵向连续性：22m 格界两侧差分 + 全程步进差分上界
+  let maxStep = 0;
+  for (let lane = 0; lane < 4; lane++) {
+    for (let sM = 0; sM < 220; sM += 0.05) {
+      maxStep = Math.max(maxStep,
+        Math.abs(laneWearDepthAt(sM + 0.05, lane) - laneWearDepthAt(sM, lane)));
+    }
+  }
+  const cross22 = Math.abs(laneWearDepthAt(22.001, 1) - laneWearDepthAt(21.999, 1));
+  ok('R17 纵向值噪声插值连续（maxStep/0.05m=' + maxStep.toFixed(4)
+    + '，22m跨界差=' + cross22.toFixed(5) + '，无阶跃接缝）',
+    maxStep < 0.01 && cross22 < 0.001);
+  const laneMat2 = new THREE.MeshStandardMaterial({ map: makeWearTexture(true) });
+  applyLaneWear(laneMat2, makeWearTexture(true),
+    { laneWidthM: 3.2, phaseOffsetM: 1.6, uvTileM: 8 });
+  const lfs2 = shaderStub();
+  laneMat2.onBeforeCompile(lfs2);
+  ok('R17 轮迹 shader 相位+纵向插值（cityLanePhase/mix双哈希）',
+    lfs2.fragmentShader.includes('cityLanePhase')
+    && lfs2.fragmentShader.includes('cityHash0')
+    && lfs2.fragmentShader.includes('mix(cityHash0, cityHash1')
+    && lfs2.uniforms.cityLaneWidth.value === 3.2
+    && lfs2.uniforms.cityLanePhase.value === 1.6);
+}
+{
+  // 真构建分桶：主路 2.75/3.2/3.5 + 匝道 3.2/2.75 各成桶
+  const mixed = { edges: [
+    { id: 0, type: 'urban', name: 'a', lanes: 2, lane_width: 2.75, nodes: [[0, 0, 0], [200, 0, 0]] },
+    { id: 1, type: 'urban', name: 'b', lanes: 4, lane_width: 3.2, nodes: [[0, 60, 0], [200, 60, 0]] },
+    { id: 2, type: 'urban', name: 'c', lanes: 6, lane_width: 3.5, nodes: [[0, 120, 0], [200, 120, 0]] },
+    { id: 3, type: 'ramp_curve', name: 'ramp_d', lanes: 1, lane_width: 3.2, nodes: [[0, 180, 0], [200, 180, 0]] },
+    { id: 4, type: 'ramp_curve', name: 'ramp_e', lanes: 2, lane_width: 2.75, nodes: [[0, 240, 0], [200, 240, 0]] },
+  ] };
+  const mScene = new THREE.Scene();
+  const mv = createRoadView(mScene);
+  mv.build(mixed);
+  const buckets = mv.getStats().laneWearBuckets || [];
+  const has = (kind, lw) => buckets.some((b) => b.kind === kind
+    && Math.abs(b.laneWidthM - lw) < 1e-9 && b.geos > 0);
+  const matNames = new Set();
+  mScene.traverse((o) => { if (o.material && o.material.name) matNames.add(o.material.name); });
+  ok('R17 真构建分桶（buckets=' + JSON.stringify(buckets.map((b) => b.kind + b.laneWidthM))
+    + ' mats=' + [...matNames].join(',') + '）',
+    has('road', 2.75) && has('road', 3.2) && has('road', 3.5)
+    && has('ramp', 3.2) && has('ramp', 2.75)
+    && matNames.has('asphalt-lw3.20') && matNames.has('ramp-lw3.20')
+    && matNames.has('asphalt-lw2.75'));
+  mv.build(mixed); // 分桶重建不崩（多材质 disposeOwned）
+  ok('R17 分桶重建不崩', (mv.getStats().laneWearBuckets || []).length >= 5);
+}
+{
+  // 草面分区：扭曲+宽羽化+色拉近+远景中尺度
+  const bScene = new THREE.Scene();
+  createBuildingView(bScene).build(roadNetwork, { perfTier: 'high' });
+  let plate = null;
+  bScene.traverse((o) => { if (o.name === 'building-grass-plate') plate = o; });
+  let frag = ''; let feather = null;
+  if (plate && plate.material.onBeforeCompile) {
+    const fake = { vertexShader: '#include <begin_vertex>',
+      fragmentShader: '#include <map_fragment>', uniforms: {} };
+    plate.material.onBeforeCompile(fake);
+    frag = fake.fragmentShader;
+    feather = fake.uniforms.cityPlateFeather && fake.uniforms.cityPlateFeather.value;
+  }
+  const pc = BUILDING_GRASS_PLATE_COLOR;
+  const rgb = [((pc >> 16) & 255) / 255, ((pc >> 8) & 255) / 255, (pc & 255) / 255];
+  const mod = [rgb[0] * 0.73, rgb[1] * 0.78, rgb[2] * 0.72];
+  const ground = [0.42, 0.45, 0.34];
+  const maxDiff = Math.max(...mod.map((v, i) => Math.abs(v - ground[i])));
+  ok('R17 草板噪声扭曲宽羽化色拉近（feather=' + feather
+    + ' 色差max=' + maxDiff.toFixed(3) + '）',
+    frag.includes('cityWarp') && frag.includes('cityEdgeDist')
+    && frag.includes('cityMid') && feather >= 0.34 && maxDiff <= 0.035);
+  const gMat2 = new THREE.MeshStandardMaterial({ map: makeWearTexture() });
+  applyDualScaleGround(gMat2);
+  const gfs2 = shaderStub();
+  gMat2.onBeforeCompile(gfs2);
+  ok('R17 地面分区扭曲+色拉近+远景中尺度（cityWarp/cityMidFar）',
+    gfs2.fragmentShader.includes('cityWarp')
+    && gfs2.fragmentShader.includes('cityMidFar')
+    && gfs2.fragmentShader.includes('cityGroundLuma'));
+}
+{
+  // 冠底 droop 方差 + 下半球提亮
+  const bottomDy = []; const droops = [];
+  for (let vi = 0; vi < 20; vi++) {
+    const cls = canopyClusters(vi / 19, 9);
+    for (const i of [1, 2, 4, 7]) { bottomDy.push(cls[i].dy); droops.push(cls[i].droop); }
+  }
+  const mean = bottomDy.reduce((a, b) => a + b, 0) / bottomDy.length;
+  const sd = Math.sqrt(bottomDy.reduce((a, b) => a + (b - mean) ** 2, 0) / bottomDy.length);
+  ok('R17 底簇 droop 方差（dy sd=' + sd.toFixed(3)
+    + ' droop ' + Math.min(...droops).toFixed(2) + '..' + Math.max(...droops).toFixed(2) + '）',
+    sd > 0.22 && Math.max(...droops) - Math.min(...droops) > 0.4);
+  ok('R17 下半球提亮（底簇 tint 抬升且仍低于顶簇）',
+    treeTint(0.5, 4)[1] > 0.82 && treeTint(0.5, 1)[1] > 0.86
+    && treeTint(0.5, 3)[1] > treeTint(0.5, 4)[1]);
+  const cMat = new THREE.MeshStandardMaterial({ map: makeWearTexture() });
+  applyCanopyShade(cMat);
+  const cfs = shaderStub();
+  cMat.onBeforeCompile(cfs);
+  ok('R17 冠底提亮shader（cityLower/cityLeafJag）',
+    cfs.fragmentShader.includes('cityLower')
+    && cfs.fragmentShader.includes('cityLeafJag')
+    && cfs.vertexShader.includes('vCityCanopyY'));
+  // 几何 droop 方差：底顶点 y 分布拉开（非水平切面）
+  const tScene2 = new THREE.Scene();
+  const tv2 = createTreeView(tScene2);
+  tv2.build(roadNetwork);
+  let canopy2 = null;
+  tScene2.traverse((o) => {
+    if (o.isInstancedMesh && o.name.startsWith('tree-canopy-') && !canopy2) canopy2 = o;
+  });
+  let minY = 0; const bottomYs = [];
+  if (canopy2) {
+    const pos = canopy2.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      minY = Math.min(minY, pos.getY(i));
+      if (pos.getY(i) < -0.6) bottomYs.push(pos.getY(i));
+    }
+  }
+  const bMean = bottomYs.reduce((a, b) => a + b, 0) / Math.max(1, bottomYs.length);
+  const bSd = Math.sqrt(bottomYs.reduce((a, b) => a + (b - bMean) ** 2, 0)
+    / Math.max(1, bottomYs.length));
+  ok('R17 冠底几何锯齿（minY=' + minY.toFixed(2) + ' 底顶点sd=' + bSd.toFixed(3)
+    + ' n=' + bottomYs.length + '）',
+    !!canopy2 && minY < -1.15 && bSd > 0.12 && bottomYs.length >= 8);
+  tv2.clear();
 }
 
 done();

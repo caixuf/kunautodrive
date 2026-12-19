@@ -34,7 +34,7 @@ import { computeSubsurfaceCutouts, isAuthoritativeMap, setGroundAuthoritativeMod
 import { SCENE } from '../theme/tokens.js';
 import { MARKING } from '../theme/roadStyle.js';
 import {
-  applyLaneWear, applyWorldDetail, makeConcreteTexture, makeCurbTexture,
+  applyLaneWear, applyWorldDetail, laneWearBucketKey, makeConcreteTexture, makeCurbTexture,
   makeGrassTexture, makePavingTexture, makeWearTexture,
 } from '../utils/ProceduralMaterials.js';
 
@@ -240,8 +240,8 @@ export function createRoadView(scene) {
    * real 风 emissiveIntensity=0（不发光，保持写实）；SR/BEV 风抬高配合 Bloom 辉光。 */
   let _whiteLineMat = null;
   let _yellowLineMat = null;
-  let _asphaltMat = null;
-  let _rampMat = null;
+  let _asphaltMats = []; // R17 按 lane_width 分桶的沥青材质（天气调参全桶同步）
+  let _rampMats = [];
 
   // 确保纹理已生成
   _buildAsphaltTextures();
@@ -1824,7 +1824,26 @@ export function createRoadView(scene) {
       }
     }
 
-    const roadGeos = [];
+    // R17 轮迹分桶：主路/匝道几何按 edge.lane_width + 相位
+    // （半宽 mod 车道宽）分桶，每桶一份材质（uniform 车道宽
+    // = 真实值）。R16 写死主路 3.5/匝道 3.0，3.2m 权威图
+    // 轮迹逐车道漂移 0.3m/车道、与标线错位。相位偏移令
+    // 奇数车道/权威半宽下边界仍对齐 phase=0。
+    const roadBuckets = new Map();
+    const rampBuckets = new Map();
+    const pushBucket = (map, geos, edge, fallbackLw) => {
+      if (!geos.length) return;
+      const lwRaw = Number(edge.lane_width);
+      const lw = Number.isFinite(lwRaw) && lwRaw > 0.5 && lwRaw <= 10 ? lwRaw : fallbackLw;
+      const axis = _axisByEdgeId && _axisByEdgeId.get(String(edge.id));
+      const hw = (axis && axis.halfWidth > 0)
+        ? axis.halfWidth : ((Number(edge.lanes) || DEFAULT_LANES) * lw) / 2;
+      const phase = ((hw % lw) + lw) % lw;
+      const key = laneWearBucketKey(lw, phase);
+      let b = map.get(key);
+      if (!b) { b = { geos: [], laneWidthM: lw, phaseOffsetM: phase }; map.set(key, b); }
+      for (const g of geos) b.geos.push(g);
+    };
     const shoulderGeos = [];
     const curbGeos = [];
     const sidewalkGeos = [];
@@ -1832,7 +1851,6 @@ export function createRoadView(scene) {
     const soilGeos = [];  // R8 城市路 verge 土草带（SCENE.vergeSoil）
     const whiteLineGeos = [];
     const yellowLineGeos = [];
-    const rampGeos = [];
     const tunnelGeos = [];
 
     // 收集所有主路 edge 的 spine（用于汇入区检测）
@@ -1847,7 +1865,7 @@ export function createRoadView(scene) {
       if (result.tunnel) {
         for (const g of result.roadGeos) tunnelGeos.push(g);
       } else {
-        for (const g of result.roadGeos) roadGeos.push(g);
+        pushBucket(roadBuckets, result.roadGeos, edge, LANE_WIDTH);
       }
       for (const g of result.shoulderGeos) shoulderGeos.push(g);
       for (const g of result.curbGeos) curbGeos.push(g);
@@ -1866,7 +1884,7 @@ export function createRoadView(scene) {
       if (!isRampEdge(edge)) continue;
       const nodes = parseNodes(edge);
       const result = buildRamp(edge, nodes);
-      for (const g of result.roadGeos) rampGeos.push(g);
+      pushBucket(rampBuckets, result.roadGeos, edge, RAMP_LANE_W); // R17 匝道同分桶（真 lane_width，非写死 3.0）
       for (const g of result.shoulderGeos) shoulderGeos.push(g);
       for (const g of result.whiteGeos) whiteLineGeos.push(g);
 
@@ -1875,7 +1893,8 @@ export function createRoadView(scene) {
       if (result.spine && result.spine.length >= 2) {
         for (const ms of mainRoadSpines) {
           const transition = buildRampTransition(edge, result.spine, result.cum, ms);
-          for (const g of transition.roadGeos) roadGeos.push(g);
+          // 过渡段梯形路面属主路车道宽桶（taper UV 横向同口径）
+          pushBucket(roadBuckets, transition.roadGeos, ms.edge, LANE_WIDTH);
           if (transition.roadGeos.length) stats.rampTransitions++;
           for (const g of transition.whiteGeos) {
             whiteLineGeos.push(g);
@@ -1888,7 +1907,11 @@ export function createRoadView(scene) {
     // ── 合并 + 上材质 ──
 
     // 主路路面：沥青 PBR（由 GroundView 正向 +4/+8 退让底面深度，路面仅用极小负偏移 -0.5/-1，绝不吞噬上方轨迹/感知层）
-    if (roadGeos.length) {
+    // R17 每 lane_width 桶一份材质：draw = tile 数 × 桶数
+    // （合成场景 1 桶不变，权威图少数离散宽），shader 程序
+    // 共享同一缓存键、仅 uniform 不同。stats 记账供单测/证据。
+    _asphaltMats = [];
+    for (const b of roadBuckets.values()) {
       const mat = new THREE.MeshStandardMaterial({
         color: ASPHALT_COLOR,
         map: _asphaltTex,
@@ -1899,16 +1922,16 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      // R16 车道对齐轮迹磨损（ribbon UV 横向还原，轮迹暗/
-      // 车道中心亮），随机斑只剩大尺度极低对比（见
-      // ProceduralMaterials.applyLaneWear / makeWearTexture）
-      applyLaneWear(mat, makeWearTexture(true), { laneWidthM: LANE_WIDTH, uvTileM: ASPHALT_TILE_M });
-      _asphaltMat = mat;
-      addMergedByTile(roadGeos, mat, 1);
+      applyLaneWear(mat, makeWearTexture(true),
+        { laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM, uvTileM: ASPHALT_TILE_M });
+      mat.name = 'asphalt-lw' + b.laneWidthM.toFixed(2);
+      _asphaltMats.push(mat);
+      addMergedByTile(b.geos, mat, 1);
     }
 
-    // 匝道路面（略浅色）
-    if (rampGeos.length) {
+    // 匝道路面（略浅色，R17 同分桶：真 lane_width）
+    _rampMats = [];
+    for (const b of rampBuckets.values()) {
       const mat = new THREE.MeshStandardMaterial({
         color: RAMP_COLOR,
         map: _asphaltTex,
@@ -1919,10 +1942,20 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      applyLaneWear(mat, makeWearTexture(true), { laneWidthM: RAMP_LANE_W, uvTileM: ASPHALT_TILE_M }); // R16 匝道同口径轮迹
-      _rampMat = mat;
-      addMergedByTile(rampGeos, mat, 1);
+      applyLaneWear(mat, makeWearTexture(true),
+        { laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM, uvTileM: ASPHALT_TILE_M });
+      mat.name = 'ramp-lw' + b.laneWidthM.toFixed(2);
+      _rampMats.push(mat);
+      addMergedByTile(b.geos, mat, 1);
     }
+    stats.laneWearBuckets = [
+      ...[...roadBuckets.values()].map((b) => ({
+        kind: 'road', laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM, geos: b.geos.length,
+      })),
+      ...[...rampBuckets.values()].map((b) => ({
+        kind: 'ramp', laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM, geos: b.geos.length,
+      })),
+    ];
 
     // 隧道/地道路面（暗色、无标线：俯视读作地下走廊，不斜穿街区抢眼）
     if (tunnelGeos.length) {
@@ -2029,16 +2062,11 @@ export function createRoadView(scene) {
   function update(store) {
     if (!store || !store.env) return;
     const weather = store.env.weather;
-    if (weather === 'rain' || weather === 'storm') {
-      if (_asphaltMat) { _asphaltMat.roughness = 0.32; _asphaltMat.metalness = 0.08; }
-      if (_rampMat) { _rampMat.roughness = 0.32; _rampMat.metalness = 0.08; }
-    } else if (weather === 'snow') {
-      if (_asphaltMat) { _asphaltMat.roughness = 0.65; _asphaltMat.metalness = 0.05; }
-      if (_rampMat) { _rampMat.roughness = 0.65; _rampMat.metalness = 0.05; }
-    } else {
-      if (_asphaltMat) { _asphaltMat.roughness = 0.88; _asphaltMat.metalness = 0.02; }
-      if (_rampMat) { _rampMat.roughness = 0.85; _rampMat.metalness = 0.02; }
-    }
+    const [aR, aM, rR, rM] = (weather === 'rain' || weather === 'storm')
+      ? [0.32, 0.08, 0.32, 0.08]
+      : weather === 'snow' ? [0.65, 0.05, 0.65, 0.05] : [0.88, 0.02, 0.85, 0.02];
+    for (const m of _asphaltMats) { m.roughness = aR; m.metalness = aM; }
+    for (const m of _rampMats) { m.roughness = rR; m.metalness = rM; }
   }
 
   return { build, update, getRoadGroup, isBuilt, getStats, setMarkingEmissive };

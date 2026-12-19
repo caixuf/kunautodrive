@@ -16,7 +16,7 @@ import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { pointInPolygonXZ, worldToThree } from '../math/Coord.js';
 import {
-  canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear,
+  applyCanopyShade, canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear,
   CANOPY_NEAR_MAX,
   makeBarkTexture, makeFoliageTexture, makeSoilTexture,
 } from '../utils/ProceduralMaterials.js';
@@ -242,14 +242,16 @@ export function createTreeView(scene) {
         // 切向错位：沿两正交方向小幅偏移，顶点不再落在规则球面格点
         const tx = (hash3(vx, vy, vz, 2) - 0.5) * 0.22;
         const tz = (hash3(vx, vy, vz, 3) - 0.5) * 0.22;
-        // R16 破冠底直切：下半球顶点纵向锯齿下垂加大
-        // （0.34→0.55，0.75 时前景簇拉巨三角已回退）+ 向内收分（taper），冠底轮廓呈
-        // 叶簇锯齿而非水平切面；straight 机位验收。
-        const droopK = vy < -0.25
+        // R17 底簇 droop 方差：下半球顶点下垂量逐顶点哈希
+        // 拉开方差（droopK^1.6 使多数顶点小垂、少数深垂
+        // 0.62，closeup 锯齿深浅互异可辨；均匀 0.75 曾拉
+        // 巨三角，方差分布下深垂顶点稀疏不成片）+ taper
+        // 内收随 droop 同步，冠底轮廓呈叶簇锯齿。
+        const droopK = vy < -0.15
           ? (Math.abs(Math.round(vx * 173 + vz * 211)) % 23) / 23
           : 0;
-        const droop = 1 + droopK * 0.55;
-        const taper = vy < -0.25 ? 1 - droopK * 0.18 : 1;
+        const droop = 1 + Math.pow(droopK, 1.6) * 0.62;
+        const taper = vy < -0.15 ? 1 - droopK * 0.22 : 1;
         pos.setXYZ(vi, (vx * jitter + tx) * taper, vy * jitter * droop,
           (vz * jitter + tz) * taper);
       }
@@ -302,6 +304,7 @@ export function createTreeView(scene) {
       color: COLOR_CANOPY, roughness: 0.95, metalness: 0,
       map: makeFoliageTexture(), flatShading: false, // R14 平滑法线破刻面
     });
+    applyCanopyShade(canopyMat); // R17 下半球提亮+近景叶簇锯齿调制
     // 接触阴影/AO 接地盘：深色半透明，树不再漂浮（自有材质，clear 释放）
     // R3 AO 柔边低对比：径向渐隐 alpha 纹理 + opacity 0.42→0.30，
     // 不再是硬边深色圆盘贴在草地上。
@@ -373,11 +376,13 @@ export function createTreeView(scene) {
         const cosR = Math.cos(rotY), sinR = Math.sin(rotY); // exempt: 树冠簇局部偏移旋转，非道路放置
         dummy.position.set(
           s.x + (cl.dx * cosR - cl.dz * sinR) * crownScale,
-          s.py + trunkH + cl.dy * crownScale,
+          // R17 底簇 droop 方差落位：droop 大的底簇整体下沉
+          s.py + trunkH + (cl.dy - (cl.droop || 0) * 0.18) * crownScale,
           s.z + (cl.dx * sinR + cl.dz * cosR) * crownScale,
         ); // Coord: sampled THREE coordinates
         dummy.rotation.set(cl.tiltX || 0, rotY + ci * 1.13, cl.tiltZ || 0); // R11 簇倾斜，冠底不平切
-        dummy.scale.set(cl.r * crownScale, cl.r * cl.sy * crownScale, cl.r * crownScale);
+        dummy.scale.set(cl.r * crownScale,
+          cl.r * cl.sy * (1 + (cl.droop || 0) * 0.14) * crownScale, cl.r * crownScale);
         dummy.updateMatrix();
         const lod = nearFlags[i] ? 'near' : 'far';
         const slotIdx = canopyCursor[lod]++;
