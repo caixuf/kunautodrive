@@ -792,3 +792,8 @@ body[data-freshness="stale"] #minimap-label,body[data-freshness="disconnected"] 
 .game-hud-title{margin-bottom:4px}
 .game-hud-grid{line-height:1.4}
 .game-lights,#game-alert,.game-keys{margin-top:4px}
+/* R3d 小窗小地图标签不截断 stale 后缀 + 独占横幅避工具栏 */
+@media (max-width:1100px){
+  #minimap-label{font-size:8px;left:5px;right:28px;padding:2px 6px;letter-spacing:0}
+  body.scene3d-fullpage #scene3d-msg.freshness-banner{top:182px!important}
+}
