@@ -464,13 +464,36 @@ static _Thread_local BusCbFrame* tls_cb_stack;
 static _Thread_local int         tls_cb_depth;
 static _Thread_local int         tls_cb_cap;
 
+/* Snapshot pin stack (merge wave2 01b x 02 integration fix):
+ * dispatch snapshots pin every matched entry (in_flight++) BEFORE
+ * invoking any callback, and release the pins only after ALL
+ * callbacks return.  An unsubscribe issued from an earlier callback
+ * in the same dispatch for a later (not yet invoked) or earlier
+ * (already returned) snapshot entry therefore waits on a pin that
+ * only this thread can release -- self-deadlock (02 choreo bus
+ * switch inside a user callback hit exactly this).  The exemption
+ * must count this thread's enclosing snapshot pins for the entry:
+ * that is precisely this thread's contribution to in_flight (the
+ * executing callback frame is a subset of its pin, so counting
+ * frame+pin would over-exempt and reopen the cross-thread UAF).
+ * Safety of returning early for a pending entry comes from the
+ * dispatch loop re-checking active/identity before invocation:
+ * an entry unsubscribed before its turn is skipped, never called
+ * with freed user_data.  Slot reuse cannot resurrect it meanwhile
+ * because reuse requires in_flight==0 and the pin holds it >=1. */
+static _Thread_local BusCbFrame* tls_pin_stack;
+static _Thread_local int         tls_pin_depth;
+static _Thread_local int         tls_pin_cap;
+
 /* TLS 动态栈须在线程退出时释放，否则每线程泄漏一份（ASAN/LSan 实锤）。
  * pthread_key 析构覆盖工作线程，atexit 覆盖主线程返回路径。 */
 static void bus_tls_free_current(void) {
     free(tls_api_stack);
     free(tls_cb_stack);
+    free(tls_pin_stack);
     tls_api_stack = NULL; tls_api_depth = 0; tls_api_cap = 0;
     tls_cb_stack = NULL;  tls_cb_depth = 0;  tls_cb_cap = 0;
+    tls_pin_stack = NULL; tls_pin_depth = 0; tls_pin_cap = 0;
 }
 static void bus_tls_free_key(void* unused) {
     (void)unused;
@@ -549,11 +572,47 @@ static void bus_cb_pop(MessageBus* bus, int kind, const void* entry) {
     }
 }
 
-static int bus_cb_self_count(MessageBus* bus, int kind, const void* entry) {
+/* Push one pin per snapshot entry before invoking callbacks.
+ * OOM: caller must skip the whole fan-out (fail-closed) rather
+ * than run callbacks whose unsubscribe could self-deadlock. */
+static bool bus_snap_pin_push(MessageBus* bus, int kind,
+                              const void* const* entries, int count) {
+    if (count <= 0) return true;
+    bus_tls_ensure_cleanup();
+    if (tls_pin_depth + count > tls_pin_cap) {
+        int ncap = tls_pin_cap ? tls_pin_cap : 16;
+        while (ncap < tls_pin_depth + count) ncap *= 2;
+        BusCbFrame* ns = (BusCbFrame*)realloc(
+            tls_pin_stack, (size_t)ncap * sizeof(*ns));
+        if (!ns) {
+            LOG_ERROR("message_bus", "snapshot pin stack OOM: "
+                      "fan-out skipped");
+            return false;
+        }
+        tls_pin_stack = ns;
+        tls_pin_cap = ncap;
+    }
+    for (int i = 0; i < count; i++)
+        tls_pin_stack[tls_pin_depth++] = (BusCbFrame){ bus, kind, entries[i] };
+    return true;
+}
+
+static void bus_snap_pin_pop(int count) {
+    /* Pins nest strictly (dispatch fan-outs are stack-disciplined
+     * on one thread), so pop is a plain depth rewind. */
+    if (count > 0) tls_pin_depth -= count;
+}
+
+/* This thread's in_flight contribution for one entry = enclosing
+ * snapshot pins.  Unsubscribe waits only for the excess, i.e.
+ * other threads' pins/callbacks. */
+static int bus_unsub_self_count(MessageBus* bus, int kind,
+                                const void* entry) {
     int n = 0;
-    for (int i = 0; i < tls_cb_depth; i++)
-        if (tls_cb_stack[i].bus == bus && tls_cb_stack[i].kind == kind &&
-            tls_cb_stack[i].entry == entry)
+    for (int i = 0; i < tls_pin_depth; i++)
+        if (tls_pin_stack[i].bus == bus &&
+            tls_pin_stack[i].kind == kind &&
+            tls_pin_stack[i].entry == entry)
             n++;
     return n;
 }
@@ -1347,7 +1406,24 @@ retry_snapshot:
         msg->_shm_ptr = NULL;
     }
 
-    for (int i = 0; i < snap_count; i++) {
+    const void* pin_entries[MSG_BUS_MAX_SUBSCRIBERS];
+    for (int i = 0; i < snap_count; i++) pin_entries[i] = snap[i].src;
+    bool pins_ok = bus_snap_pin_push(bus, BUS_CB_PLAIN, pin_entries,
+                                     snap_count);
+    if (!pins_ok && snap_count > 0) {
+        atomic_fetch_add(&bus->stat_dropped, (uint64_t)snap_count);
+        if (entry) atomic_fetch_add(&entry->drop_count,
+                                     (uint64_t)snap_count);
+    }
+    for (int i = 0; pins_ok && i < snap_count; i++) {
+        /* Unsubscribed before its turn (e.g. by an earlier callback
+         * in this same dispatch): skip, never invoke.  Identity
+         * check guards against any future slot-reuse change; today
+         * reuse is already blocked by this snapshot's pin. */
+        if (!atomic_load(&snap[i].src->active) ||
+            atomic_load(&snap[i].src->callback) != snap[i].cb ||
+            atomic_load(&snap[i].src->user_data) != snap[i].ud)
+            continue;
         if (!bus_cb_push(bus, BUS_CB_PLAIN, snap[i].src)) {
             /* OOM 跳过记账与 QoS 丢弃同口径：全局+topic 两账都记，
              * 只记全局时 topic drop_count 与实际丢弃对不上。 */
@@ -1372,6 +1448,7 @@ retry_snapshot:
         pthread_cond_broadcast(&bus->sub_cv);
         pthread_mutex_unlock(&bus->sub_mutex);
     }
+    if (pins_ok) bus_snap_pin_pop(snap_count);
 
     /* Per-topic tracking: decrement in-flight count + update delivery stats.
      * 全部改为无锁：pending_count 与各计数原子，latency 样本推入当前分发线程
@@ -1496,7 +1573,10 @@ static void* dispatch_thread_fn(void* arg) {
                 reply.type      = MSG_TYPE_REPLY;
                 reply.topic_idx = -1;
                 reply.timestamp_us = clock_now_monotonic_wall_us();
-                if (bus_cb_push(bus, BUS_CB_SVC, found)) {
+                const void* svc_pin = found;
+                bool svc_pinned = bus_snap_pin_push(bus, BUS_CB_SVC,
+                                                    &svc_pin, 1);
+                if (svc_pinned && bus_cb_push(bus, BUS_CB_SVC, found)) {
                     handler(msg, &reply, handler_ud);
                     bus_cb_pop(bus, BUS_CB_SVC, found);
                 } else {
@@ -1533,6 +1613,7 @@ static void* dispatch_thread_fn(void* arg) {
                 pthread_mutex_lock(&bus->svc_mutex);
                 pthread_cond_broadcast(&bus->svc_cv);
                 pthread_mutex_unlock(&bus->svc_mutex);
+                if (svc_pinned) bus_snap_pin_pop(1);
             }
             msg_pool_push(&bus->pool, msg);
         } else {
@@ -2018,7 +2099,7 @@ static int unsubscribe_impl(MessageBus* bus, const char* topic,
 
     if (found_idx >= 0) {
         SubEntry* s = &bus->subs[found_idx];
-        int self = bus_cb_self_count(bus, BUS_CB_PLAIN, s);
+        int self = bus_unsub_self_count(bus, BUS_CB_PLAIN, s);
         while (atomic_load(&s->in_flight) > self)
             pthread_cond_wait(&bus->sub_cv, &bus->sub_mutex);
     }
@@ -2200,7 +2281,7 @@ int message_bus_unregister_service(MessageBus* bus, const char* topic) {
     }
     /* 等在途 handler 返回后才放行（只豁免本线程正在跑的该 handler）。 */
     if (found) {
-        int self = bus_cb_self_count(bus, BUS_CB_SVC, found);
+        int self = bus_unsub_self_count(bus, BUS_CB_SVC, found);
         while (atomic_load(&found->in_flight) > self)
             pthread_cond_wait(&bus->svc_cv, &bus->svc_mutex);
     }
@@ -2262,7 +2343,7 @@ int message_bus_unsubscribe_zero_copy(MessageBus* bus, const char* topic,
     /* 等在途回调返回才放行（只豁免本线程正在跑的该回调）：旧实现
      * 摘除即返回，快照已取的回调随后仍以已释放的 user_data 被调用。 */
     if (found) {
-        int self = bus_cb_self_count(bus, BUS_CB_ZC, found);
+        int self = bus_unsub_self_count(bus, BUS_CB_ZC, found);
         while (atomic_load(&found->in_flight) > self)
             pthread_cond_wait(&bus->zc_cv, &bus->zc_mutex);
     }
@@ -2316,8 +2397,25 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
     }
     pthread_mutex_unlock(&bus->zc_mutex);
 
+    const void* zc_pin_entries[MSG_BUS_MAX_SUBSCRIBERS];
+    for (int i = 0; i < snap_count; i++) zc_pin_entries[i] = snap[i].src;
+    bool zc_pins_ok = bus_snap_pin_push(bus, BUS_CB_ZC, zc_pin_entries,
+                                        snap_count);
+    if (!zc_pins_ok && snap_count > 0)
+        atomic_fetch_add(&bus->stat_dropped, (uint64_t)snap_count);
     int zc_delivered = 0;
-    for (int i = 0; i < snap_count; i++) {
+    for (int i = 0; zc_pins_ok && i < snap_count; i++) {
+        /* Same skip-if-unsubscribed-before-its-turn rule as plain
+         * dispatch; zc active/identity are plain fields under
+         * zc_mutex (unsubscribe waiters release it in cond_wait,
+         * and a same-thread earlier-callback unsubscribe has
+         * already returned via pin exemption, so no deadlock). */
+        pthread_mutex_lock(&bus->zc_mutex);
+        bool zc_live = snap[i].src->active &&
+                       snap[i].src->callback == snap[i].cb &&
+                       snap[i].src->user_data == snap[i].ud;
+        pthread_mutex_unlock(&bus->zc_mutex);
+        if (!zc_live) continue;
         if (!bus_cb_push(bus, BUS_CB_ZC, snap[i].src)) {
             atomic_fetch_add(&bus->stat_dropped, 1);  /* OOM 跳过显形 */
             continue;
@@ -2335,6 +2433,7 @@ int message_bus_publish_zero_copy(MessageBus* bus, const char* topic,
         pthread_cond_broadcast(&bus->zc_cv);
         pthread_mutex_unlock(&bus->zc_mutex);
     }
+    if (zc_pins_ok) bus_snap_pin_pop(snap_count);
 
     /* copy 路径失败（队列满/QoS 丢弃）如实报错：旧实现吞掉 publish
      * 返回值、只报 zc 通知数，普通订阅者没收到也报成功。 */

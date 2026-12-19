@@ -1490,6 +1490,51 @@ static void test_bus_cross_callback_unsubscribe_waits(void) {
     PASS();
 }
 
+
+/* Merge wave2 01b x 02: dispatch snapshots pin every matched entry
+ * before invoking any callback.  An earlier callback unsubscribing
+ * a later snapshot entry must not wait on its own dispatch pin
+ * (self-deadlock), and the later entry must be skipped, never
+ * invoked after unsubscribe returned. */
+typedef struct {
+    MessageBus* bus;
+    volatile int first_calls;
+    volatile int later_calls;
+    volatile int unsub_rc;
+} SnapUnsubCtx;
+
+static void snap_later_cb(const Message* msg, void* ud) {
+    (void)msg;
+    SnapUnsubCtx* x = (SnapUnsubCtx*)ud;
+    x->later_calls++;
+}
+static void snap_first_cb(const Message* msg, void* ud) {
+    (void)msg;
+    SnapUnsubCtx* x = (SnapUnsubCtx*)ud;
+    x->first_calls++;
+    x->unsub_rc = message_bus_unsubscribe_ex(x->bus, "t/snapunsub",
+                                             snap_later_cb, x);
+}
+
+static void test_bus_unsubscribe_pending_snapshot_entry(void) {
+    TEST("bus earlier callback unsubscribes pending snapshot entry");
+    MessageBus* bus = message_bus_create("test_snap_unsub");
+    SnapUnsubCtx x = { bus, 0, 0, -99 };
+    /* Order matters: first subscribed is dispatched first. */
+    message_bus_subscribe(bus, "t/snapunsub", snap_first_cb, &x);
+    message_bus_subscribe(bus, "t/snapunsub", snap_later_cb, &x);
+    int v = 1;
+    message_bus_publish(bus, "t/snapunsub", "t", &v, sizeof(v));
+    for (int i = 0; i < 200 && x.first_calls == 0; i++) usleep(10000);
+    usleep(100000);  /* let dispatch reach (and skip) the later entry */
+    ASSERT_EQ(x.first_calls, 1, "first callback ran once");
+    ASSERT_EQ(x.unsub_rc, 0, "pending-entry unsubscribe rc");
+    ASSERT_EQ(x.later_calls, 0,
+              "pending snapshot entry invoked after unsubscribe");
+    message_bus_destroy(bus);
+    PASS();
+}
+
 static void test_bus_slot_generation_isolation(void) {
     TEST("bus old unsubscribe not blocked by new slot generation");
     MessageBus* bus = message_bus_create("test_slot_gen");
@@ -2288,6 +2333,7 @@ int main(void) {
     test_bus_cb_oom_injection_accounting();
     test_bus_cb_oom_inject_env_contract();
     test_bus_cross_callback_unsubscribe_waits();
+    test_bus_unsubscribe_pending_snapshot_entry();
     test_bus_slot_generation_isolation();
     test_bus_tls_deep_nesting_destroy();
     test_bus_request_remap_and_reply_sender();
