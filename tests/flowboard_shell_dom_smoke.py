@@ -7,11 +7,13 @@
   2. 1920 折叠 rail → 图标栏可见、偏好 localStorage 持久化、刷新仍 rail；
   3. 镜像 pill 与侧栏 pill 同文案/类名（miniVisible 口径：rail/drawer 可见）。
 
-playwright 不可用时打印 SKIP 并退出 0（环境缺失不假绿，日志明示）。
+playwright 不可用时打印 UNVERIFIED 并退出 2（R2：SKIP 不假绿）；
+确需本地跳过须显式 FLOWBOARD_SMOKE_ALLOW_SKIP=1，此时仍打印 UNVERIFIED。
 跑法：python3 tests/flowboard_shell_dom_smoke.py
 """
 import functools
 import http.server
+import os
 import pathlib
 import socket
 import sys
@@ -41,8 +43,8 @@ def main():
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        print("SKIP flowboard_shell_dom_smoke: playwright 未安装")
-        return 0
+        print("UNVERIFIED flowboard_shell_dom_smoke: playwright 未安装，DOM 冒烟未验")
+        return 0 if os.environ.get("FLOWBOARD_SMOKE_ALLOW_SKIP") == "1" else 2
 
     port = free_port()
     class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -62,8 +64,8 @@ def main():
                 cands = sorted(glob.glob(str(pathlib.Path.home()
                     / ".cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell")))
                 if not cands:
-                    print("SKIP flowboard_shell_dom_smoke: 无可用 chromium")
-                    return 0
+                    print("UNVERIFIED flowboard_shell_dom_smoke: 无可用 chromium，DOM 冒烟未验")
+                    return 0 if os.environ.get("FLOWBOARD_SMOKE_ALLOW_SKIP") == "1" else 2
                 browser = pw.chromium.launch(executable_path=cands[-1],
                                              args=["--use-gl=swiftshader"])
             page = browser.new_page(viewport={"width": 900, "height": 700})
@@ -94,6 +96,18 @@ def main():
                     escaped = True
                     break
             check("Tab 30 次不出抽屉", not escaped)
+            # Shift+Tab 反向同样不出界（R2）
+            escaped_rev = False
+            for _ in range(30):
+                page.keyboard.press("Shift+Tab")
+                inside = page.evaluate(
+                    "document.getElementById('sidebar').contains(document.activeElement)")
+                if not inside:
+                    escaped_rev = True
+                    break
+            check("Shift+Tab 30 次不出抽屉（反向陷阱）", not escaped_rev)
+            pref = page.evaluate("localStorage.getItem('flowboard_sidebar_collapsed')")
+            check("抽屉 toggle 不写折叠偏好", pref is None, str(pref))
             page.keyboard.press("Escape")
             page.wait_for_timeout(350)
             state = page.evaluate("""() => ({

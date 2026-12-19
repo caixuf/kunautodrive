@@ -13,7 +13,7 @@
       position: absolute; top: 12px; left: 12px; z-index: 3;
       display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
       padding: 8px 10px; border-radius: 10px;
-      background: color-mix(in srgb,var(--bg) 78%,transparent); border: 1px solid color-mix(in srgb,var(--text-muted) 35%,transparent);
+      background: color-mix(in srgb,var(--bg) 94%,transparent); border: 1px solid var(--border-soft); box-shadow: 0 6px 20px color-mix(in srgb,var(--black) 45%,transparent);
       color: var(--text); font: 12px/1.4 system-ui, sans-serif;
       backdrop-filter: blur(10px);
     }
@@ -22,7 +22,15 @@
       padding: 5px 10px; border-radius: 7px; cursor: pointer; font: inherit;
     }
     #hud button:hover { background: var(--surface-hover); }
-    #hint { color: var(--text-dim); }
+    #hint { color: var(--text-soft); font-weight: 600; }
+  #stats-view { position: fixed; bottom: 18px; right: 20px; z-index: 45; min-width: 168px; padding: 10px 12px; border-radius: 10px; background: var(--bg-raised); border: 1px solid var(--border); box-shadow: 0 12px 32px color-mix(in srgb,var(--black) 55%,transparent); color: var(--text); font: 11px/1.55 ui-monospace, monospace; }
+  #stats-view.pinned { border-color: var(--accent); }
+  #stats-view .stats-head { display: flex; justify-content: space-between; gap: 12px; cursor: move; }
+  #stats-view .stats-title { font-weight: 700; color: var(--text-strong); }
+  #stats-view .stats-row { display: flex; justify-content: space-between; gap: 18px; }
+  #stats-view .stats-label { color: var(--text-soft); }
+  #stats-view .stats-value { color: var(--text-strong); }
+  #stats-view .stats-pin { padding: 1px 7px; font-size: 10px; cursor: pointer; }
   </style>
 </head>
 <body>

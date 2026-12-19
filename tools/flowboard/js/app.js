@@ -15,7 +15,7 @@ import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
 import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
 import { UI, STATE, FONT, BREAKPOINTS } from './vis/theme/tokens.js';
-import { isWorkspace, nextSidebarState, sidebarModeForWidth, workspaceKeyTarget, freshnessPillClass, connectionPillClass } from './shell.js';
+import { isWorkspace, nextSidebarState, sidebarModeForWidth, workspaceKeyTarget, freshnessPillClass, connectionPillClass, shortRouteLabel } from './shell.js';
 
 /* localStorage 统一入口：失败显式 console.warn，不静默吞（R1） */
 function lsGet(key) {
@@ -167,8 +167,9 @@ async function refreshRouteChoices() {
   items.forEach(function (item) {
     var opt = document.createElement('option');
     opt.value = item.id == null ? '' : String(item.id);
-    opt.textContent = item.name == null ? '' : String(item.name);
-    opt.title = opt.textContent;
+    /* 闭合态短文案整行可读，全文在 option title + 下方 help 行（R2） */
+    opt.textContent = shortRouteLabel(item.name, item.draft);
+    opt.title = item.name == null ? '' : String(item.name);
     routes.appendChild(opt);
   });
   onRouteChoiceChange();
@@ -731,6 +732,8 @@ function setConnStatus(cls, text) {
   if (railDot) railDot.className = 'rail-dot pill-'+cls;
   var railStatus = document.getElementById('rail-status');
   if (railStatus) railStatus.setAttribute('aria-label', text.replace('● ', '') + '，点击展开侧栏');
+  var railText = document.getElementById('rail-status-text');
+  if (railText) railText.textContent = ({live:'已连接',warn:'陈旧',disconnected:'断开',dead:'离线',demo:'演示',unknown:'校验中'})[cls] || '校验中';
 }
 function setFreshnessPill(state, text) { setConnStatus(freshnessPillClass(state), text); }
 function setConnectionPill(processState, text) { setConnStatus(connectionPillClass(processState), text); }
@@ -1042,7 +1045,10 @@ function applySidebarState() {
 function toggleSidebar() {
   var wasDrawerOpen = _sidebarState.drawerOpen;
   _sidebarState = nextSidebarState(_sidebarState, 'toggle', window.innerWidth);
-  lsSet('flowboard_sidebar_collapsed', _sidebarState.collapsed ? '1' : '0');
+  /* 抽屉 toggle 不写宽屏折叠偏好（R2）：只有宽屏 expanded/rail 切换才持久化 */
+  if (sidebarModeForWidth(window.innerWidth, _sidebarState.collapsed) !== 'drawer') {
+    lsSet('flowboard_sidebar_collapsed', _sidebarState.collapsed ? '1' : '0');
+  }
   var mode = applySidebarState();
   if (mode === 'drawer' && _sidebarState.drawerOpen && !wasDrawerOpen) {
     var close = document.getElementById('sidebar-close');
@@ -1106,8 +1112,12 @@ function switchWorkspace(mode) {
       if (active) btn.setAttribute('aria-current', 'page');
       else btn.removeAttribute('aria-current');
       btn.tabIndex = active ? 0 : -1;
+      /* 小窗 tabs 横滚：激活 tab 滚入可视区，不被渐隐遮罩淡掉（R2） */
+      if (active && btn.scrollIntoView) btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
   }
+  if (mode === 'perf') drawPerfEmptyState();
+  if (mode === 'operate') { refreshTrainingStatus(); refreshOpsStatus(); }
   if (mode === 'observe') setTimeout(resize3D, 120);
   if (mode === 'perf') setTimeout(updatePerf, 50);
   saveState();
@@ -1821,8 +1831,9 @@ function startSSE() {
 
   // 已有新鲜度判读（live/stale/demo）时不许连接中 pill 覆盖它：
   // pill 必须与 badge/横幅同口径，链路重连不洗掉陈旧结论。
-  if (!_freshnessResult || _freshnessResult.state === 'unknown' ||
-      _freshnessResult.state === 'disconnected') {
+  /* unknown 已有专属 pill「校验数据中」（灰），连接过程 pill 不许覆盖，
+   * 否则 pill/detail/badge 三处口径不一致（R2 五态图文不符根因） */
+  if (!_freshnessResult) {
     setConnectionPill('connecting','● 连接中...');
   }
   _freshness.markConnecting(performance.now());
@@ -1907,7 +1918,7 @@ function startSSE() {
     // 链路打开 ≠ 数据新鲜：不报绿、不重置超时，等推进证据判 live。
     // 已有 live/stale 判读时不闪烁覆盖（如 270s 无感续订）。
     var st = _freshness.getState();
-    if (!_freshnessResult || st === 'disconnected' || st === 'unknown') {
+    if (!_freshnessResult) {
       setConnectionPill('connecting','● 连接中 · 校验数据');
     }
     _reconnectDelay = 2000;
@@ -2817,12 +2828,40 @@ function selectPerfThread(tid) {
   updatePerf();
 }
 
+/* 性能页未选对象/无 sysmon 时的诚实空态（标题+轴线+引导，不留黑块） */
+function drawPerfEmptyState() {
+  if (perfSelPid < 0 && perfSelTid < 0) {
+    var kind = perfMode === 'thread' ? '线程' : '进程';
+    drawPerfChart('perf-pcpu', [], UI.accent, '选中' + kind + ' CPU', '%', 100,
+      '未选择' + kind + ' · 点击左侧列表查看 CPU 曲线');
+    drawPerfChart('perf-prss', [], UI.success, '选中' + kind + '内存', 'MB', null,
+      '未选择' + kind + ' · 点击左侧列表查看内存曲线');
+  }
+  var sm = (topoData.metrics || {}).sysmon;
+  if (!sm) {
+    drawPerfChart('perf-cpu', [], UI.accent, '系统 CPU', '%', 100, '暂无系统指标 · 连接后自动填充');
+    drawPerfChart('perf-mem', [], UI.warn, '系统内存', '%', 100, '暂无系统指标 · 连接后自动填充');
+  }
+}
+function _syncPerfSummary(sm, procs, threads) {
+  setText('perf-sum-cpu', (sm.cpu_total_pct || 0).toFixed(1) + '%');
+  setText('perf-sum-mem', (sm.mem_used_pct || 0).toFixed(1) + '%');
+  setText('perf-sum-load', (sm.load1 || 0).toFixed(2));
+  setText('perf-sum-procs', procs.length + ' / ' + threads.length);
+  var top = procs.slice().sort(function(a, b) { return (b.cpu_pct || 0) - (a.cpu_pct || 0); })[0];
+  var topEl = document.getElementById('perf-sum-top');
+  if (topEl) {
+    topEl.textContent = top ? (top.name + ' · ' + (top.cpu_pct || 0).toFixed(1) + '%') : '暂无进程数据';
+    topEl.title = topEl.textContent;
+  }
+}
 function updatePerf() {
   var sm = (topoData.metrics||{}).sysmon;
-  if (!sm) return;
+  if (!sm) { drawPerfEmptyState(); return; }
   var procs = sm.procs || [];
   var threads = sm.threads || [];
   _syncPerfTabs();
+  _syncPerfSummary(sm, procs, threads);
 
   // ── 系统级时序图（保持） ──
   _perfPush(perfHistSysCpu, sm.cpu_total_pct || 0);
@@ -2843,7 +2882,7 @@ function updatePerf() {
 function updatePerfProcs(procs) {
   _renderPerfList('proc', procs);
   var sel = document.getElementById('perf-sel-name');
-  if (perfSelPid < 0) { if (sel) sel.textContent = '点击左侧进程查看其 CPU / 内存'; return; }
+  if (perfSelPid < 0) { if (sel) sel.textContent = '点击左侧进程查看其 CPU / 内存'; drawPerfEmptyState(); return; }
   var p = procs.find(function(x){ return x.pid === perfSelPid; });
   if (!p) {
     perfSelPid = -1; perfHistCpu = []; perfHistMem = [];
@@ -2853,6 +2892,7 @@ function updatePerfProcs(procs) {
   _perfPush(perfHistCpu, p.cpu_pct || 0);
   _perfPush(perfHistMem, (p.rss_kb||0)/1024);
   if (sel) sel.textContent = p.name;
+  setText('perf-pcpu-caption', p.name + ' CPU'); setText('perf-prss-caption', p.name + ' 内存');
   drawPerfChart('perf-pcpu', perfHistCpu, UI.accent, p.name+' CPU', '%', 100);
   drawPerfChart('perf-prss', perfHistMem, UI.success, p.name+' 内存', 'MB', null);
 }
@@ -2860,7 +2900,7 @@ function updatePerfProcs(procs) {
 function updatePerfThreads(threads, procs) {
   _renderPerfList('thread', threads);
   var sel = document.getElementById('perf-sel-name');
-  if (perfSelTid < 0) { if (sel) sel.textContent = '点击左侧线程查看其 CPU'; return; }
+  if (perfSelTid < 0) { if (sel) sel.textContent = '点击左侧线程查看其 CPU'; drawPerfEmptyState(); return; }
   var t = threads.find(function(x){ return x.tid === perfSelTid; });
   if (!t) {
     perfSelTid = -1; perfHistCpu = []; perfHistMem = [];
@@ -2875,12 +2915,13 @@ function updatePerfThreads(threads, procs) {
   _perfPush(perfHistCpu, t.cpu_pct || 0);
   _perfPush(perfHistMem, rss/1024);
   if (sel) sel.textContent = t.name;
+  setText('perf-pcpu-caption', t.name + ' CPU'); setText('perf-prss-caption', t.name + ' 进程内存');
   drawPerfChart('perf-pcpu', perfHistCpu, UI.violet, t.name+' CPU', '%', 100);
   drawPerfChart('perf-prss', perfHistMem, UI.success, t.name+' 进程内存', 'MB', null);
 }
 
 // 简单 Canvas 折线图（面积 + 折线 + avg，可选固定 y 轴上限）
-function drawPerfChart(canvasId, data, color, title, unit, fixedMax) {
+function drawPerfChart(canvasId, data, color, title, unit, fixedMax, emptyText) {
   var c = document.getElementById(canvasId);
   if (!c) return;
   var box = c.parentElement;
@@ -2893,8 +2934,19 @@ function drawPerfChart(canvasId, data, color, title, unit, fixedMax) {
   ctx.fillStyle = UI.textDim; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
   ctx.fillText(title, pad.l, pad.t - 10);
   if (!data || data.length < 2) {
-    ctx.fillStyle = UI.border; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText('等待数据...', W / 2, H / 2);
+    /* 空态也要有轴线/刻度（R2）：不是一整块黑，标题+网格+诚实空态文案 */
+    ctx.strokeStyle = UI.surface; ctx.lineWidth = 0.5;
+    for (var gi = 0; gi <= 4; gi++) {
+      var gy2 = pad.t + (h * gi) / 4;
+      ctx.beginPath(); ctx.moveTo(pad.l, gy2); ctx.lineTo(W - pad.r, gy2); ctx.stroke();
+      ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+      ctx.fillText(fixedMax ? String(Math.round(fixedMax * (4 - gi) / 4)) : '0', pad.l - 6, gy2 + 3);
+    }
+    ctx.strokeStyle = UI.border; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + h);
+    ctx.lineTo(W - pad.r, pad.t + h); ctx.stroke();
+    ctx.fillStyle = UI.textDim; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(emptyText || '等待数据…', pad.l + w / 2, pad.t + h / 2);
     return;
   }
   var vals = data.map(function(d){ return d.v; });
@@ -3568,6 +3620,8 @@ async function refreshTrainingStatus() {
   } catch(err) {
     document.getElementById('train-status').textContent = '离线';
     document.getElementById('train-status').style.color = UI.danger;
+    setText('ops-tile-train-state', '离线');
+    setText('ops-tile-train-log', '训练接口离线，暂无最近记录');
   }
 }
 
@@ -3579,6 +3633,24 @@ function renderTrainingStatus(d) {
   st.textContent = statusMap[statusKey] || '空闲';
   st.style.color = job.running ? UI.warn : (job.returncode===0 ? UI.success : (job.error ? UI.danger : UI.accent));
   modelEl.textContent = job.model_name || '—';
+  modelEl.title = modelEl.textContent;
+  /* 运维工作台 tile 速览与侧栏同源同步（R2 密度填充，真实状态） */
+  setText('ops-tile-train-state', st.textContent);
+  var tileModel = document.getElementById('ops-tile-train-model');
+  if (tileModel) { tileModel.textContent = modelEl.textContent; tileModel.title = modelEl.textContent; }
+  var recentModels = models.slice().sort(function(a, b) { return (b.mtime || 0) - (a.mtime || 0); })
+    .slice(0, 3).map(function(m) { return m.name; }).filter(Boolean);
+  var rmEl = document.getElementById('ops-tile-recent-models');
+  if (rmEl) {
+    rmEl.textContent = recentModels.length ? recentModels.join(' · ') : '暂无模型产物';
+    rmEl.title = rmEl.textContent;
+  }
+  var logLines = (job.log_tail || []).filter(function(x) { return String(x).trim(); });
+  var tlEl = document.getElementById('ops-tile-train-log');
+  if (tlEl) {
+    tlEl.textContent = logLines.length ? logLines[logLines.length - 1] : '暂无训练记录';
+    tlEl.title = tlEl.textContent;
+  }
   var log = (job.log_tail||[]).join('\n');
   var logEl = document.getElementById('train-log');
   if (logEl) { logEl.textContent = log || '暂无训练任务。'; logEl.scrollTop = logEl.scrollHeight; }
@@ -3736,6 +3808,16 @@ function _renderOpsJob(idPrefix, job) {
     var lines = (job && job.log_tail) || [];
     logEl.textContent = lines.length ? lines.join('\n') : ('ops-bag' === idPrefix ? '暂无 bag 回灌任务。' : '暂无学习闭环任务。');
     logEl.scrollTop = logEl.scrollHeight;
+  }
+  /* tile 速览同步：状态 + 最近一条日志（无记录诚实空态） */
+  var tileState = document.getElementById(idPrefix === 'ops-bag' ? 'ops-tile-bag-state' : 'ops-tile-learning-state');
+  if (tileState && stateEl) tileState.textContent = stateEl.textContent;
+  var tileLog = document.getElementById(idPrefix === 'ops-bag' ? 'ops-tile-bag-log' : 'ops-tile-learning-log');
+  if (tileLog) {
+    var tail = ((job && job.log_tail) || []).filter(function(x) { return String(x).trim(); });
+    tileLog.textContent = tail.length ? tail[tail.length - 1]
+      : (idPrefix === 'ops-bag' ? '暂无 bag 回灌记录' : '暂无学习闭环记录');
+    tileLog.title = tileLog.textContent;
   }
 }
 

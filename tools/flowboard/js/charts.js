@@ -128,10 +128,23 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   bg.addColorStop(0, UI.bg); bg.addColorStop(1, UI.bgDeep);
   ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
   if (!data || data.length < 2) {
-    ctx.fillStyle = UI.border; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText('等待数据...', W / 2, H / 2);
-    ctx.fillStyle = UI.textDim; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
+    /* 空态轴线（R2）：网格+坐标轴+刻度+标题，诚实等待文案，不留黑块 */
+    ctx.strokeStyle = UI.surface; ctx.lineWidth = 0.5;
+    for (var gi = 0; gi <= 4; gi++) {
+      var gy = pad.t + (h * gi) / 4;
+      ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(W - pad.r, gy); ctx.stroke();
+      ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+      ctx.fillText('0', pad.l - 8, gy + 3);
+    }
+    ctx.strokeStyle = UI.border; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + h);
+    ctx.lineTo(W - pad.r, pad.t + h); ctx.stroke();
+    ctx.fillStyle = UI.textDim; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText('等待数据…连接仿真后自动填充', pad.l + w / 2, pad.t + h / 2);
+    ctx.fillStyle = UI.text; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
     ctx.fillText(title, pad.l, pad.t - 10);
+    ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+    ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
     return;
   }
   var vals = data.map(function(d) { return d.v != null ? d.v : d; });

@@ -83,3 +83,19 @@ export function connectionPillClass(processState) {
 /** StatsView FPS 浮层（D3）：默认收起，不常驻遮挡；
  * 用户用顶栏 FPS 钮或 P 键显式打开后才显示（各工作区一致）。 */
 export const STATS_DEFAULT_VISIBLE = false;
+
+/** 路线 option 闭合态短文案（R2）：全文在 title/help，闭合态须整行可读。
+ * 「OSM 主线（最长连接道路链，21 段）」→「OSM 主线 · 21段」；
+ * 草稿保留标记；超长截断加省略号（全文仍在 title/help）。 */
+export function shortRouteLabel(name, draft) {
+  const full = String(name == null ? '' : name).trim();
+  if (!full) return '未命名路线';
+  const seg = full.match(/(\d+)\s*段/);
+  let base = full.replace(/[（(][^）)]*[）)]/g, '').replace(/\s+/g, ' ').trim();
+  if (!base) base = full;
+  let label = base;
+  if (seg && !base.includes(seg[1] + '段')) label += ' · ' + seg[1] + '段';
+  if (draft && !/草稿|未验证/.test(label)) label += ' · 草稿';
+  if (label.length > 18) label = label.slice(0, 17) + '…';
+  return label;
+}

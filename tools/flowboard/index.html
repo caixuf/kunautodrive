@@ -46,23 +46,25 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
 <div id="sidebar-scrim" hidden></div>
 <aside id="sidebar" aria-label="侧栏：连接状态、地图路线与话题过滤">
   <div class="sidebar-brand">
-    <div class="icon" style="width:36px;height:36px;border-radius:10px;background:var(--accent-strong);display:flex;align-items:center;justify-content:center;font-size:18px;color:var(--white)"><svg class="ic" style="width:18px;height:18px" aria-hidden="true"><use href="#i-zap"/></svg></div>
+    <div class="icon" style="width:36px;height:36px;border-radius:10px;background:color-mix(in srgb,var(--accent-strong) 22%,transparent);border:1px solid var(--accent-strong);display:flex;align-items:center;justify-content:center;font-size:18px;color:var(--accent)"><svg class="ic" style="width:18px;height:18px" aria-hidden="true"><use href="#i-zap"/></svg></div>
     <div>
       <div style="font-weight:700;font-size:var(--font-xl);color:var(--text-bright);letter-spacing:.2px">FlowBoard</div>
       <div style="font-size:10px;color:var(--text-faint)">自动驾驶实时监控</div>
     </div>
   </div>
   <nav id="rail-nav" aria-label="窄栏快捷入口">
-    <button type="button" class="rail-btn" id="rail-status" data-tip="连接状态（点击展开侧栏）" aria-label="连接状态，点击展开侧栏" onclick="flowboard.toggleSidebar()"><span id="rail-dot" class="rail-dot pill-unknown" aria-hidden="true"></span></button>
-    <button type="button" class="rail-btn" data-tip="展开侧栏" aria-label="展开侧栏" onclick="flowboard.toggleSidebar()"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></button>
-    <button type="button" class="rail-btn" data-tip="连接监控服务" aria-label="连接监控服务" onclick="flowboard.doConnect()"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg></button>
-    <button type="button" class="rail-btn" data-tip="地图路线（展开选择）" aria-label="地图路线，展开侧栏选择" onclick="flowboard.expandSidebarToRoute()"><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg></button>
-    <button type="button" class="rail-btn" data-tip="去运维工作台" aria-label="去运维工作台" onclick="flowboard.gotoOperate()"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg></button>
-    <a class="rail-btn" data-tip="场景展厅" aria-label="场景展厅" href="/tools/flowboard/showcase.html"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg></a>
-    <a class="rail-btn" data-tip="地图预览" aria-label="地图预览" href="/tools/flowboard/map_preview.html"><svg class="ic" aria-hidden="true"><use href="#i-eye"/></svg></a>
+    <button type="button" class="rail-btn" id="rail-status" data-tip="连接状态（点击展开侧栏）" aria-label="连接状态，点击展开侧栏" onclick="flowboard.toggleSidebar()"><span id="rail-dot" class="rail-dot pill-warn" aria-hidden="true"></span><span class="rail-label" id="rail-status-text">连接中</span></button>
+    <button type="button" class="rail-btn" data-tip="展开侧栏" aria-label="展开侧栏" onclick="flowboard.toggleSidebar()"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg><span class="rail-label">展开</span></button>
+    <span class="rail-sep" aria-hidden="true"></span>
+    <button type="button" class="rail-btn" data-tip="连接监控服务" aria-label="连接监控服务" onclick="flowboard.doConnect()"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg><span class="rail-label">连接</span></button>
+    <button type="button" class="rail-btn" data-tip="地图路线（展开选择）" aria-label="地图路线，展开侧栏选择" onclick="flowboard.expandSidebarToRoute()"><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg><span class="rail-label">路线</span></button>
+    <button type="button" class="rail-btn" data-tip="去运维工作台" aria-label="去运维工作台" onclick="flowboard.gotoOperate()"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg><span class="rail-label">运维</span></button>
+    <span class="rail-spacer" aria-hidden="true"></span>
+    <a class="rail-btn" data-tip="场景展厅" aria-label="场景展厅" href="/tools/flowboard/showcase.html"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg><span class="rail-label">展厅</span></a>
+    <a class="rail-btn" data-tip="地图预览" aria-label="地图预览" href="/tools/flowboard/map_preview.html"><svg class="ic" aria-hidden="true"><use href="#i-eye"/></svg><span class="rail-label">预览</span></a>
   </nav>
   <button type="button" id="sidebar-close" class="sidebar-close" aria-label="关闭侧栏" onclick="flowboard.closeSidebarDrawer()"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
-  <span id="conn-dot" class="pill pill-dead" style="align-self:flex-start">● 连接中...</span>
+  <span id="conn-dot" class="pill pill-warn" style="align-self:flex-start">● 连接中...</span>
   <div id="freshness-detail" class="freshness-detail" role="status">校验数据推进中</div>
   <div class="sidebar-segment" id="quick-actions">
     <button onclick="flowboard.doConnect()" class="primary-soft" style="flex:1"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg> 连接</button>
@@ -88,6 +90,18 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
     </div>
   </div>
   <div id="diag-bar" style="display:none;margin-top:4px;padding:4px 6px;border-radius:6px;background:var(--diag-bg);border:1px solid var(--pill-dead-border);color:var(--diag-text);font-size:10px;line-height:1.4;max-height:90px;overflow:auto;cursor:pointer" title="点击清除" onclick="flowboard.clearDiag()"></div>
+
+<section class="sidebar-segment" id="ops-entry" aria-label="训练与运维入口">
+    <div class="sidebar-section-title"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 训练 / 运维</div>
+    <div class="stat-row"><span class="label">训练</span><span class="value" id="train-status" style="font-size:var(--font-xs)">空闲</span></div>
+    <div class="stat-row"><span class="label">模型</span><span class="value mono" id="train-model" style="font-size:10px">—</span></div>
+    <div class="stat-row"><span class="label">Bag 回灌</span><span class="value" id="ops-bag-state" style="font-size:var(--font-xs)">空闲</span></div>
+    <div class="stat-row"><span class="label">学习闭环</span><span class="value" id="ops-learning-state" style="font-size:var(--font-xs)">空闲</span></div>
+    <div style="display:flex;gap:4px;margin-top:4px">
+      <button onclick="flowboard.gotoOperate()" class="primary-soft" style="flex:1">去运维工作台</button>
+      <button onclick="flowboard.refreshTrainingStatus();flowboard.refreshOpsStatus()" class="sm" aria-label="刷新训练与运维状态"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+    </div>
+  </section>
 
   <div class="sidebar-segment">
     <label class="field-label" for="url">监控服务地址</label><input id="url" value="" placeholder="http://127.0.0.1:8800">
@@ -118,17 +132,6 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
   </div>
   </div>
 
-  <section class="sidebar-segment" id="ops-entry" aria-label="训练与运维入口">
-    <div class="sidebar-section-title"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 训练 / 运维</div>
-    <div class="stat-row"><span class="label">训练</span><span class="value" id="train-status" style="font-size:var(--font-xs)">空闲</span></div>
-    <div class="stat-row"><span class="label">模型</span><span class="value mono" id="train-model" style="font-size:10px">—</span></div>
-    <div class="stat-row"><span class="label">Bag 回灌</span><span class="value" id="ops-bag-state" style="font-size:var(--font-xs)">空闲</span></div>
-    <div class="stat-row"><span class="label">学习闭环</span><span class="value" id="ops-learning-state" style="font-size:var(--font-xs)">空闲</span></div>
-    <div style="display:flex;gap:4px;margin-top:4px">
-      <button onclick="flowboard.gotoOperate()" class="primary-soft" style="flex:1">去运维工作台</button>
-      <button onclick="flowboard.refreshTrainingStatus();flowboard.refreshOpsStatus()" class="sm" aria-label="刷新训练与运维状态"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>
-    </div>
-  </section>
 
   <nav class="sidebar-segment" aria-label="独立页">
     <div class="sidebar-section-title"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg> 独立页</div>
@@ -198,7 +201,7 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
     <button type="button" class="ws-btn" tabindex="-1" data-ws="perf" onclick="flowboard.switchWorkspace('perf')"><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg> 性能分析</button>
     </div>
     <span class="ws-scroll-hint" aria-hidden="true">›</span>
-    <span id="conn-dot-mini" class="pill pill-unknown conn-mini">● 校验数据中</span>
+    <span id="conn-dot-mini" class="pill pill-warn conn-mini">● 连接中...</span>
     <button type="button" id="stats-toggle" class="shell-icon-btn stats-toggle" aria-pressed="false" title="FPS 浮层（P 键）" onclick="flowboard.toggleStats()">FPS</button>
   </div>
   <div id="map-preview-modal" style="display:none;position:fixed;inset:0;z-index:10000;background:color-mix(in srgb,var(--bg-deep) 55%,transparent);box-sizing:border-box">
@@ -244,7 +247,7 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
     <div class="card-body" id="hmi-body"></div>
   </div>
 
-  <div class="card ws-block ws-analyze shell-grow"><div class="card-header" onclick="flowboard.toggleCard(this)">
+  <div class="card ws-block ws-analyze"><div class="card-header" onclick="flowboard.toggleCard(this)">
     <h2 style="gap:12px"><span class="dot" style="background:var(--pink)"></span>实时图表 <span style="font-weight:400;color:var(--text-faint);letter-spacing:0;margin-left:4px">— 悬停查看数值</span></h2>
     <div style="display:flex;align-items:center;gap:6px">
       <select id="chart-topic" onchange="flowboard.onChartTopicChange()" onclick="event.stopPropagation()" style="background:var(--bg);color:var(--text);border:1px solid var(--border-soft);padding:3px 8px;border-radius:4px;font-size:10px"><option value="">全部话题</option></select>
@@ -260,7 +263,7 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
     </div>
   </div>
 
-  <div class="card ws-block ws-operate shell-grow">
+  <div class="card ws-block ws-operate">
     <div class="card-header"><h2><span class="dot" style="background:var(--violet)"></span>运维工作台</h2></div>
     <div class="card-body">
       <div class="ops-grid">
@@ -268,12 +271,24 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
           <h3><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> 学习闭环</h3>
           <p>启动模型训练、影子模式评估、自动模型上线，查看训练日志。</p>
           <ol class="ops-steps"><li>选择推理后端与初始化模型</li><li>启动训练并观察日志与模型列表</li><li>评估通过后将模型上线</li></ol>
-          <button class="primary" onclick="flowboard.openTrainingModal()">打开训练控制台</button>
+          <div class="ops-status" aria-label="学习闭环状态速览">
+            <div class="stat-row"><span class="label">训练状态</span><span class="value" id="ops-tile-train-state">未刷新</span></div>
+            <div class="stat-row"><span class="label">当前模型</span><span class="value mono ops-ellipsis" id="ops-tile-train-model">—</span></div>
+            <div class="ops-recent"><span class="ops-recent-title">最近模型</span><span id="ops-tile-recent-models">暂无模型产物</span></div>
+            <div class="ops-recent"><span class="ops-recent-title">最近日志</span><span id="ops-tile-train-log">暂无训练记录</span></div>
+          </div>
+          <button class="primary-soft" onclick="flowboard.openTrainingModal()">打开训练控制台</button>
         </div>
         <div class="ops-tile">
           <h3><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 运行操作</h3>
           <p>Bag 数据回灌、bag 信息查看、模型评估、完整学习流水线执行。</p>
           <ol class="ops-steps"><li>填写 Bag 路径并回灌或查看信息</li><li>对指定模型跑评估</li><li>需要时跑完整学习流水线</li></ol>
+          <div class="ops-status" aria-label="运行操作状态速览">
+            <div class="stat-row"><span class="label">Bag 回灌</span><span class="value" id="ops-tile-bag-state">未刷新</span></div>
+            <div class="stat-row"><span class="label">学习闭环</span><span class="value" id="ops-tile-learning-state">未刷新</span></div>
+            <div class="ops-recent"><span class="ops-recent-title">Bag 最近</span><span id="ops-tile-bag-log">暂无 bag 回灌记录</span></div>
+            <div class="ops-recent"><span class="ops-recent-title">闭环最近</span><span id="ops-tile-learning-log">暂无学习闭环记录</span></div>
+          </div>
           <button class="primary-soft" onclick="flowboard.openOpsModal()">打开运维控制台</button>
         </div>
       </div>
@@ -281,12 +296,19 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
     </div>
   </div>
 
-  <div class="card ws-block ws-perf shell-grow">
+  <div class="card ws-block ws-perf">
     <div class="card-header"><h2><span class="dot" style="background:var(--violet)"></span>性能分析 <span style="font-weight:400;color:var(--text-faint)">— 系统 / 进程 / 线程占用</span></h2></div>
     <div class="card-body perf-body">
+      <div class="perf-summary" aria-label="性能指标摘要">
+        <div class="mini-stat"><div class="val" id="perf-sum-cpu">--</div><div class="lbl">系统 CPU</div></div>
+        <div class="mini-stat"><div class="val" id="perf-sum-mem">--</div><div class="lbl">系统内存</div></div>
+        <div class="mini-stat"><div class="val" id="perf-sum-load">--</div><div class="lbl">负载 1m</div></div>
+        <div class="mini-stat"><div class="val" id="perf-sum-procs">--</div><div class="lbl">进程 / 线程</div></div>
+        <div class="mini-stat perf-sum-wide"><div class="val ops-ellipsis" id="perf-sum-top">暂无进程数据</div><div class="lbl">最高 CPU 进程</div></div>
+      </div>
       <div class="perf-sys-row">
-        <div class="chart-box perf-chart"><canvas id="perf-cpu"></canvas><div class="chart-tooltip" id="tt-perf-cpu"></div></div>
-        <div class="chart-box perf-chart"><canvas id="perf-mem"></canvas><div class="chart-tooltip" id="tt-perf-mem"></div></div>
+        <figure class="perf-figure"><figcaption class="chart-caption">系统 CPU 占用</figcaption><div class="chart-box perf-chart"><canvas id="perf-cpu"></canvas><div class="chart-tooltip" id="tt-perf-cpu"></div></div></figure>
+        <figure class="perf-figure"><figcaption class="chart-caption">系统内存占用</figcaption><div class="chart-box perf-chart"><canvas id="perf-mem"></canvas><div class="chart-tooltip" id="tt-perf-mem"></div></div></figure>
       </div>
       <div class="perf-toggle">
         <button class="perf-tab active" id="perf-tab-proc" onclick="flowboard.setPerfMode('proc')">进程</button>
@@ -300,8 +322,8 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
         </div>
         <div class="perf-col" style="flex:2">
           <div class="perf-sys-row">
-            <div class="chart-box perf-chart-lg"><canvas id="perf-pcpu"></canvas><div class="chart-tooltip" id="tt-perf-pcpu"></div></div>
-            <div class="chart-box perf-chart-lg"><canvas id="perf-prss"></canvas><div class="chart-tooltip" id="tt-perf-prss"></div></div>
+            <figure class="perf-figure"><figcaption class="chart-caption" id="perf-pcpu-caption">选中对象 CPU</figcaption><div class="chart-box perf-chart-lg"><canvas id="perf-pcpu"></canvas><div class="chart-tooltip" id="tt-perf-pcpu"></div></div></figure>
+            <figure class="perf-figure"><figcaption class="chart-caption" id="perf-prss-caption">选中对象内存</figcaption><div class="chart-box perf-chart-lg"><canvas id="perf-prss"></canvas><div class="chart-tooltip" id="tt-perf-prss"></div></div></figure>
           </div>
         </div>
       </div>
@@ -341,7 +363,7 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
         <div class="form-field"><label>隐藏层大小</label><input id="train-hidden" placeholder="使用默认值"></div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <button onclick="flowboard.startTraining()" class="primary" id="train-start-btn">开始训练</button>
+        <button onclick="flowboard.startTraining()" class="primary-soft" id="train-start-btn">开始训练</button>
         <button onclick="flowboard.refreshTrainingStatus()">刷新状态</button>
         <span class="muted" id="train-hint">PyTorch 模型通过 sidecar 运行；TinyNN 可直接推送到 C 运行时。</span>
       </div>
@@ -364,7 +386,7 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
         <div class="form-field"><label>全流程模型名(可选)</label><input id="ops-loop-name" placeholder="loop_custom_name"></div>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-        <button onclick="flowboard.startBagReplay()" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 回灌 Bag</button>
+        <button onclick="flowboard.startBagReplay()" class="primary-soft"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 回灌 Bag</button>
         <button onclick="flowboard.stopBagReplay()"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg> 停止回灌</button>
         <button onclick="flowboard.runBagInfo()">ℹ Bag 信息</button>
         <label class="muted" style="font-size:var(--font-xs)"><input type="checkbox" id="ops-eval-promote" style="width:auto;margin-right:4px">eval-only 后自动上线</label>

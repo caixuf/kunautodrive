@@ -61,13 +61,15 @@
   #main { flex: 1; width: 100vw; height: 100vh; position: relative; }
   #scene3d-canvas { display: block; width: 100%; height: 100%; }
   #topbar {
-    position: absolute; top: 0; left: 112px; right: 0; z-index: 5;
-    padding: 10px 16px; background: linear-gradient(color-mix(in srgb,var(--bg) 66.7%,transparent), transparent);
+    position: absolute; top: 12px; left: 150px; z-index: 5; max-width: min(680px, calc(100vw - 190px));
+    padding: 10px 16px; background: color-mix(in srgb,var(--bg) 90%,transparent);
+    border: 1px solid var(--border-soft); border-radius: 10px;
+    box-shadow: 0 6px 20px color-mix(in srgb,var(--black) 45%,transparent);
     pointer-events: none;
   }
   #scene-title { font-size: 18px; font-weight: 600; color: var(--white); }
-  #scene-desc { color: var(--text); margin-top: 2px; max-width: 60ch; }
-  #scene-meta { color: var(--text-dim); margin-top: 4px; font-size: 12px; }
+  #scene-desc { color: var(--text-strong); margin-top: 2px; max-width: 60ch; }
+  #scene-meta { color: var(--text-soft); margin-top: 4px; font-size: 12px; }
   #controls {
     position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
     z-index: 5; display: flex; gap: 6px;
@@ -78,12 +80,20 @@
     background: var(--surface-chip); color: var(--text); font: inherit; cursor: pointer;
   }
   .cam-btn:hover { background: var(--border); }
-  .cam-btn.active { background: var(--accent-strong); border-color: var(--accent-strong); color: var(--white); }
+  .cam-btn.active { background: color-mix(in srgb,var(--accent-strong) 24%,transparent); border-color: var(--accent-strong); color: var(--accent-text); }
   #showcase-msg {
     position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
     z-index: 6; background: color-mix(in srgb,var(--surface) 93.3%,transparent); color: var(--text);
     padding: 12px 18px; border-radius: 8px; border: 1px solid var(--border); max-width: 70ch;
   }
+  #stats-view { position: fixed; bottom: 18px; right: 20px; z-index: 45; min-width: 168px; padding: 10px 12px; border-radius: 10px; background: var(--bg-raised); border: 1px solid var(--border); box-shadow: 0 12px 32px color-mix(in srgb,var(--black) 55%,transparent); color: var(--text); font: 11px/1.55 ui-monospace, monospace; }
+  #stats-view.pinned { border-color: var(--accent); }
+  #stats-view .stats-head { display: flex; justify-content: space-between; gap: 12px; cursor: move; }
+  #stats-view .stats-title { font-weight: 700; color: var(--text-strong); }
+  #stats-view .stats-row { display: flex; justify-content: space-between; gap: 18px; }
+  #stats-view .stats-label { color: var(--text-soft); }
+  #stats-view .stats-value { color: var(--text-strong); }
+  #stats-view .stats-pin { padding: 1px 7px; font-size: 10px; cursor: pointer; }
 </style>
 <script type="importmap">
 {

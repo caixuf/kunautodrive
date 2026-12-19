@@ -229,7 +229,6 @@ export const UI = {
   rolePubsubBg: '#1f1440',
   rolePubsubBorder: '#3a1a6e',
   opsTileBg: '#0f1726',
-  opsTileBg2: '#0c1320',
   opsHintText: '#9ca7ba',
   hudBg: '#08111d',
   hudBg2: '#060b14',

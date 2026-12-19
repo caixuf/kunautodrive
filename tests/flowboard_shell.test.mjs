@@ -22,7 +22,7 @@ import { UI, STATE, STAGE, BREAKPOINTS, LAYOUT, cssVariables } from '../tools/fl
 import {
   WORKSPACES, isWorkspace, sidebarModeForWidth, nextSidebarState,
   workspaceKeyTarget, freshnessPillClass, connectionPillClass,
-  CONNECTION_PROCESS_STATES, STATS_DEFAULT_VISIBLE,
+  CONNECTION_PROCESS_STATES, STATS_DEFAULT_VISIBLE, shortRouteLabel,
 } from '../tools/flowboard/js/shell.js';
 import { STAGES, statusColor } from '../tools/flowboard/js/topology.js';
 
@@ -32,51 +32,135 @@ const read = (p) => readFileSync(resolve(ROOT, p), 'utf-8');
 console.log('=== F0-C2/F0-C1 壳层门禁 ===\n');
 
 // ── 扫描器（负例与正例共用同一实现）──
-const NAMED = ('red|blue|green|yellow|orange|purple|pink|brown|gray|grey|white|black|cyan|magenta|lime|navy|teal|olive|maroon|aqua|fuchsia|silver|gold|violet|indigo|coral|salmon|khaki|beige|ivory|turquoise|crimson|lavender|plum|orchid|tan|skyblue|darkblue|lightblue|darkgreen|lightgreen|hotpink|deeppink|tomato|orangered|royalblue|steelblue|seagreen|forestgreen|slateblue|darkred|darkorange|goldenrod|peru|sienna|chocolate|firebrick|indianred|mediumblue|midnightblue|dimgray|dimgrey|slategray|slategrey|darkgray|darkgrey|lightgray|lightgrey|whitesmoke|snow|azure|mintcream|honeydew|aliceblue|ghostwhite|floralwhite|antiquewhite|linen|oldlace|papayawhip|blanchedalmond|bisque|peachpuff|navajowhite|moccasin|cornsilk|lemonchiffon|lightyellow|palegoldenrod|darkkhaki|yellowgreen|olivedrab|lawngreen|chartreuse|greenyellow|springgreen|mediumspringgreen|palegreen|darkseagreen|mediumaquamarine|aquamarine|paleturquoise|lightcyan|darkcyan|darkturquoise|mediumturquoise|cadetblue|darkslateblue|mediumslateblue|mediumpurple|blueviolet|darkviolet|darkorchid|mediumorchid|thistle|darkmagenta|mediumvioletred|palevioletred|lightpink|mistyrose|lightcoral|rosybrown|darkgoldenrod|burlywood|wheat|sandybrown|darkslategray|darkslategrey|lightslategray|lightslategrey|lightsteelblue|powderblue|lightskyblue|deepskyblue|dodgerblue|cornflowerblue|mediumseagreen|limegreen|darkolivegreen|rebeccapurple');
-function stripBlockComments(src) { return src.replace(/\/\*[\s\S]*?\*\//g, ''); }
+const NAMED_COLORS = (
+  'aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown' +
+  ' burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue' +
+  ' darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange' +
+  ' darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise' +
+  ' darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia' +
+  ' gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo' +
+  ' ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan' +
+  ' lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue' +
+  ' lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon' +
+  ' mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue' +
+  ' mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin' +
+  ' navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen' +
+  ' paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red' +
+  ' rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue' +
+  ' slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white' +
+  ' whitesmoke yellow yellowgreen'
+).split(' ');
+const NAMED = NAMED_COLORS.join('|');
+/* 剥注释：块注释 + HTML 注释 + 整行 // 注释（死 token/裸色统计不算注释里的词） */
+function stripComments(src) {
+  return src.replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/^[ \t]*\/\/.*$/gm, '');
+}
+function stripBlockComments(src) { return stripComments(src); }
+/* 声明值里的命名色独立词：简写（border:1px solid red）、渐变
+ * （linear-gradient(red,blue)）、shadow（0 0 4px red）都抓；
+ * var(--white)/url(...) 内的词不算，--accent-red 这类连字符名不算独立词。 */
+const COLOR_PROPS = new Set(('color background background-color background-image border border-top border-right border-bottom border-left border-color border-top-color border-right-color border-bottom-color border-left-color outline outline-color box-shadow text-shadow fill stroke stop-color flood-color lighting-color caret-color accent-color text-decoration-color column-rule column-rule-color scrollbar-color backgroundColor borderColor borderTopColor borderRightColor borderBottomColor borderLeftColor outlineColor boxShadow textShadow fillStyle strokeStyle caretColor accentColor').split(' '));
+function namedColorHits(src) {
+  const hits = [];
+  const declRe = /([A-Za-z-]+)\s*[:=]\s*([^;{}]+)/g;
+  let m;
+  while ((m = declRe.exec(src)) !== null) {
+    if (!COLOR_PROPS.has(m[1])) continue;
+    const value = m[2].replace(/var\([^)]*\)/g, '').replace(/url\([^)]*\)/g, '');
+    const found = value.match(new RegExp(`(?<![\\w.-])(?:${NAMED})(?![\\w-])`, 'gi'));
+    if (found) hits.push(...found);
+  }
+  const assignRe = new RegExp(`\\.(?:color|background|backgroundColor|fillStyle|strokeStyle|borderColor)\\s*=\\s*['"](?:${NAMED})['"]`, 'gi');
+  hits.push(...(src.match(assignRe) || []));
+  const stopRe = new RegExp(`addColorStop\\([^,]+,\\s*['"](?:${NAMED})['"]\\)`, 'gi');
+  hits.push(...(src.match(stopRe) || []));
+  const setPropRe = new RegExp(`setProperty\\(\\s*['"][a-z-]+['"]\\s*,\\s*['"][^'"]*?(?<![\\w.-])(?:${NAMED})(?![\\w-])`, 'gi');
+  hits.push(...(src.match(setPropRe) || []));
+  return hits;
+}
 function bareColorHits(src) {
-  const s = stripBlockComments(src);
+  const s = stripComments(src);
   const hits = [];
   const patterns = [
     /#[0-9a-fA-F]{3,8}\b/g,
     /\brgba?\([^)]*\)/g,
     /\bhsla?\([^)]*\)/g,
     /\boklch\([^)]*\)/g,
-    new RegExp(`(?:color|background(?:-color)?|border(?:-[a-z]+)?|fill|stroke|outline|box-shadow|text-shadow)\\s*[:=]\\s*['"]?\\s*(?:${NAMED})\\b`, 'gi'),
-    new RegExp(`\\.(?:color|background|backgroundColor|fillStyle|strokeStyle|borderColor)\\s*=\\s*['"](?:${NAMED})['"]`, 'gi'),
-    new RegExp(`addColorStop\\([^,]+,\\s*['"](?:${NAMED})['"]\\)`, 'gi'),
+    /\boklab\([^)]*\)/g,
+    /\blab\([^)]*\)/g,
+    /\blch\([^)]*\)/g,
+    /\bhwb\([^)]*\)/g,
+    /\bcolor\((?![^)]*var\()/g,
   ];
   for (const re of patterns) hits.push(...(s.match(re) || []));
+  hits.push(...namedColorHits(s));
   return hits;
 }
 function isScannedPath(rel) {
-  return /^tools\/flowboard\/css\/[^/]+\.css$/.test(rel)
-    || /^tools\/flowboard\/[^/]+\.html$/.test(rel)
+  /* R2 glob 递归：css 子目录 css + 任意层 html/htm + js 子目录，
+   * 新子目录文件默认入网（vendor 第三方除外，collect 时过滤） */
+  return /^tools\/flowboard\/css\/.+\.css$/.test(rel)
+    || /^tools\/flowboard\/.+\.html?$/.test(rel)
     || /^tools\/flowboard\/js\/.+\.m?js$/.test(rel);
 }
 function collectScannedFiles() {
   const base = resolve(ROOT, 'tools/flowboard');
   return readdirSync(base, { recursive: true })
     .map((p) => 'tools/flowboard/' + String(p).split('\\').join('/'))
+    .filter((p) => !p.startsWith('tools/flowboard/vendor/'))
     .filter(isScannedPath)
     .sort();
 }
+/* var() 容空格、大小写敏感：var( --Accent ) 是未定义（定义全小写） */
+function varRefs(src) {
+  return [...src.matchAll(/var\(\s*(--[A-Za-z0-9-]+)/g)].map((m) => m[1]);
+}
 function undefinedVars(src, defined, runtimeVars) {
-  return [...new Set([...src.matchAll(/var\((--[a-z0-9-]+)/g)].map((m) => m[1]))]
+  return [...new Set(varRefs(src))]
     .filter((v) => !defined.has(v) && !runtimeVars.has(v));
 }
 function badMediaBreakpoints(src, bpValues) {
-  const media = [...src.matchAll(/@media[^{]+/g)].map((m) => m[0]).join(' ');
-  const maxes = [...media.matchAll(/max-(?:width|height):\s*(\d+)px/g)].map((m) => Number(m[1]));
-  const mins = [...media.matchAll(/min-(?:width|height):\s*(\d+)px/g)].map((m) => Number(m[1]));
-  return [
-    ...maxes.filter((v) => !bpValues.has(v)),
-    ...mins.filter((v) => !bpValues.has(v - 1)),
-  ];
+  const clean = stripComments(src);
+  const preludes = [...clean.matchAll(/@(?:media|container)[^{]+/g)].map((m) => m[0]).join(' ');
+  const bad = [];
+  for (const m of preludes.matchAll(/max-(?:width|height):\s*(\d+)px/g)) {
+    if (!bpValues.has(Number(m[1]))) bad.push(Number(m[1]));
+  }
+  for (const m of preludes.matchAll(/min-(?:width|height):\s*(\d+)px/g)) {
+    if (!bpValues.has(Number(m[1]) - 1)) bad.push(Number(m[1]));
+  }
+  /* 区间语法：(width <= 777px) 是 max 口径，(width >= 1101px) 是 min 口径，
+   * (777px >= width) 同 max，(1101px <= width) 同 min，(width: 777px) 精确须命中断点 */
+  for (const m of preludes.matchAll(/(?:width|height)\s*(<=|<)\s*(\d+)px/g)) {
+    if (!bpValues.has(Number(m[2]))) bad.push(Number(m[2]));
+  }
+  for (const m of preludes.matchAll(/(?:width|height)\s*(>=|>)\s*(\d+)px/g)) {
+    if (!bpValues.has(Number(m[2]) - 1)) bad.push(Number(m[2]));
+  }
+  for (const m of preludes.matchAll(/(\d+)px\s*(>=|>)\s*(?:width|height)/g)) {
+    if (!bpValues.has(Number(m[1]))) bad.push(Number(m[1]));
+  }
+  for (const m of preludes.matchAll(/(\d+)px\s*(<=|<)\s*(?:width|height)/g)) {
+    if (!bpValues.has(Number(m[1]) - 1)) bad.push(Number(m[1]));
+  }
+  for (const m of preludes.matchAll(/(?:^|[\s(])(?:width|height):\s*(\d+)px/g)) {
+    if (!bpValues.has(Number(m[1]))) bad.push(Number(m[1]));
+  }
+  return bad;
 }
 function badJsWidthComparisons(src) {
-  return [...src.matchAll(/inner(?:Width|Height)\s*(?:<=|>=|<|>)\s*(\d+)/g)].map((m) => m[0])
-    .concat([...src.matchAll(/matchMedia\(\s*['"][^'"]*?(\d+)px/g)].map((m) => m[0]));
+  const clean = stripComments(src);
+  const hits = [];
+  /* innerWidth/clientWidth 等与裸数值比较，两个方向都抓（777 >= innerWidth） */
+  hits.push(...[...clean.matchAll(/\b(?:innerWidth|innerHeight|clientWidth|clientHeight)\s*(?:<=|>=|<|>)\s*(\d+)/g)].map((m) => m[0]));
+  hits.push(...[...clean.matchAll(/(\d+)\s*(?:<=|>=|<|>)\s*(?:window\.)?(?:innerWidth|innerHeight|clientWidth|clientHeight)\b/g)].map((m) => m[0]));
+  /* matchMedia 单/双/反引号 + 区间语法里的 px 数值 */
+  for (const m of clean.matchAll(/matchMedia\(\s*(['"`])([^'"`]*)\1/g)) {
+    for (const px of m[2].matchAll(/(\d+)px/g)) hits.push('matchMedia:' + px[1] + 'px');
+  }
+  return hits;
 }
 
 // ── 1. token 单源与防漂移 ──
@@ -90,8 +174,8 @@ ok('color-mix 最低版本口径写明（Chrome/Edge 111+）',
 /* 例外清单：归属组件 + 上限计数。壳层文件不在清单内 = 零裸色；
  * V 面场景/纹理色登记在此，新增裸色超上限即红，逼走 token。 */
 const COLOR_EXCEPTIONS = {
-  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身', max: 130 },
-  'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 115 },
+  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身', max: 120 },
+  'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 108 },
   'tools/flowboard/js/vis/core/SkyEnv.js': { owner: 'V 天空渐变', max: 4 },
   'tools/flowboard/js/vis/utils/CanvasTextureFactory.js': { owner: 'V 纹理绘制', max: 44 },
   'tools/flowboard/js/vis/view/BuildingView.js': { owner: 'V 建筑', max: 5 },
@@ -99,13 +183,13 @@ const COLOR_EXCEPTIONS = {
   'tools/flowboard/js/vis/view/EffectView.js': { owner: 'V 特效', max: 3 },
   'tools/flowboard/js/vis/view/GroundView.js': { owner: 'V 地面', max: 7 },
   'tools/flowboard/js/vis/view/PerceptionView.js': { owner: 'V 感知', max: 4 },
-  'tools/flowboard/js/vis/view/RoadView.js': { owner: 'V 道路', max: 2 },
+  'tools/flowboard/js/vis/view/RoadView.js': { owner: 'V 道路', max: 1 },
   'tools/flowboard/js/vis/view/TrafficLightView.js': { owner: 'V 信号灯', max: 3 },
   'tools/flowboard/js/vis/view/VehicleView.js': { owner: 'V 车辆', max: 30 },
   'tools/flowboard/js/vis/view/WorldPropsView.js': { owner: 'V 街道设施', max: 7 },
 };
 const scanned = collectScannedFiles();
-ok(`裸色扫描 glob 覆盖 ${scanned.length} 文件（css/*.css + *.html + js/**/*.js）`,
+ok(`裸色扫描 glob 递归覆盖 ${scanned.length} 文件（css/**/*.css + **/*.html/.htm + js/**/*.js）`,
   scanned.length >= 60
   && scanned.includes('tools/flowboard/js/vis/hud/HmiPanel.js')
   && scanned.includes('tools/flowboard/js/vis/MinimapHUD.js')
@@ -141,7 +225,7 @@ const usedVars = new Set();
 for (const f of scanned) {
   if (f.endsWith('tokens.generated.css')) continue;
   const src = read(f);
-  for (const m of src.matchAll(/var\((--[a-z0-9-]+)/g)) usedVars.add(m[1]);
+  for (const v of varRefs(stripComments(src))) usedVars.add(v);
   const bad = undefinedVars(src, definedVars, RUNTIME_VARS);
   ok(`var() 引用均有定义 ${f}${bad.length ? ' 未定义: ' + bad.join(',') : ''}`, bad.length === 0);
 }
@@ -245,18 +329,27 @@ ok('hover 反馈（ws-btn/sidebar-link）',
   css.includes('.ws-btn:hover') && css.includes('.sidebar-link:hover'));
 ok('大卡去 hover 上浮', !/\.card:hover\{[^}]*translateY/.test(css));
 ok('aurora 静止降强（无 animation）', !css.includes('animation:auroraShift'));
-ok('primary 分级（一屏一渐变 + primary-soft 实色）',
-  css.includes('button.primary-soft{background:var(--accent-strong)')
-  && indexHtml.includes('class="primary-soft"'));
-ok('void 壳层（shell-grow 吃满 + shell-empty 引导）',
-  css.includes('.shell-grow{flex:1 1 auto') && css.includes('.shell-empty{')
-  && (indexHtml.match(/shell-grow/g) || []).length >= 3
-  && (indexHtml.match(/shell-empty/g) || []).length >= 4);
+ok('primary 分级 R2（一屏 ≤1 渐变 + ≤1 实蓝，primary-soft 淡色不计实蓝）',
+  css.includes('button.primary-soft{background:color-mix(in srgb,var(--accent-strong) 20%,transparent)')
+  && !css.includes('button.primary-soft{background:var(--accent-strong)')
+  && (indexHtml.match(/class="primary"/g) || []).length === 1
+  && indexHtml.includes('class="primary" style="width:100%;margin-top:7px"')
+  && css.includes('.ws-btn.active{\n  color:var(--white);background:var(--accent-strong);')
+  && !css.includes('.perf-tab.active{background:var(--accent-strong)')
+  && !css.includes('#game-toggle{position:absolute;left:14px;top:14px;z-index:30;background:var(--accent-strong)'));
+ok('void 真销 R2（无 shell-grow 拉伸空壳，运维/性能真实速览填充）',
+  !css.includes('.shell-grow{') && !indexHtml.includes('shell-grow')
+  && css.includes('.shell-empty{')
+  && ['ops-tile-train-state', 'ops-tile-recent-models', 'ops-tile-bag-log',
+      'perf-sum-cpu', 'perf-sum-top', 'perf-pcpu-caption']
+    .every((id) => indexHtml.includes(`id="${id}"`))
+  && appJs.includes('drawPerfEmptyState') && appJs.includes('_syncPerfSummary'));
 ok('层级对比（卡头升档 + 卡边框/底分离）',
   css.includes('.card-header h2{font-size:var(--font-md);font-weight:700;color:var(--text-strong)')
   && css.includes('border:1px solid var(--border-soft)') && css.includes('var(--surface-card-top)'));
-ok('<900 tabs 滚动 affordance（渐隐 + 箭头）',
-  css.includes('mask-image:linear-gradient(90deg') && indexHtml.includes('ws-scroll-hint'));
+ok('小窗 tabs 不淡激活 tab（无 mask 渐隐，激活滚入可视 + 箭头）',
+  !css.includes('mask-image:linear-gradient(90deg') && indexHtml.includes('ws-scroll-hint')
+  && appJs.includes("scrollIntoView({ block: 'nearest', inline: 'nearest' })"));
 ok('侧栏滚动 affordance（可见滚动条）',
   css.includes('scrollbar-width:thin') && css.includes('::-webkit-scrollbar{width:8px'));
 ok('reduced-motion 降级', css.includes('prefers-reduced-motion'));
@@ -277,8 +370,11 @@ const statsView = read('tools/flowboard/js/vis/view/StatsView.js');
 ok('D3：StatsView 默认 display:none + 隐藏跳 DOM 写',
   statsView.includes("container.style.display = 'none'")
   && statsView.includes('if (!visible) return;'));
-ok('StatsView 打开在顶栏下方（CSS 定位，不遮 FPS 钮）',
-  css.includes('#stats-view{position:fixed;top:calc(var(--nav-height) + 36px)'));
+ok('StatsView 不透明底+右下避拓扑+可拖可钉（R2）',
+  css.includes('#stats-view{position:fixed;bottom:18px;right:20px')
+  && css.includes('background:var(--bg-raised);border:1px solid var(--border)')
+  && css.includes('#stats-view .stats-label{color:var(--text-soft)}')
+  && statsView.includes('stats-pin') && statsView.includes('pointerdown'));
 ok('StatsView 中性 token 面板（无彩虹行色）',
   css.includes('#stats-view .stats-value{color:var(--text-strong)')
   && !statsView.includes('UI.accentSoft') && !statsView.includes('UI.violet'));
@@ -288,15 +384,19 @@ ok('StatsView 无实例钮有反馈（togglePerfOverlay 返回 null + toast）',
   read('tools/flowboard/js/vis/main.js').includes('if (!_statsView) return null;')
   && appJs.includes('3D 性能面板尚未初始化'));
 
-ok('rail 图标栏（状态点+入口+展开+tooltip）',
-  indexHtml.includes('id="rail-nav"') && indexHtml.includes('id="rail-dot"')
-  && indexHtml.includes('data-tip=') && css.includes('.rail-btn::after{content:attr(data-tip)')
-  && css.includes('html[data-sidebar="rail"] #rail-nav{display:flex'));
+ok('rail 全高构图（底部锚定+文字标签+状态形状冗余）',
+  indexHtml.includes('id="rail-nav"') && indexHtml.includes('rail-spacer')
+  && indexHtml.includes('id="rail-status-text"') && indexHtml.includes('rail-label')
+  && css.includes('html[data-sidebar="rail"] #rail-nav{display:flex;flex-direction:column;align-items:center;gap:var(--space-2);margin-top:var(--space-2);flex:1;width:100%}')
+  && css.includes('.rail-dot.pill-warn{border-radius:2px;transform:rotate(45deg)}')
+  && css.includes('clip-path:polygon(50% 0,100% 100%,0 100%)')
+  && appJs.includes('rail-status-text'));
 ok('rail 不再整栏 inert（图标栏可达）',
   appJs.includes('sidebar.inert = drawerClosed;'));
-ok('路线下拉全文可读（短文案+title+help 全文）',
-  indexHtml.includes('title="osm_munich · 德国慕尼黑（宝马世界/奥林匹克）"')
-  && appJs.includes('opt.title = opt.textContent')
+ok('路线下拉闭合态短文案整行可读（全文 title/help）',
+  shortRouteLabel('OSM 主线（最长连接道路链，21 段）') === 'OSM 主线 · 21段'
+  && shortRouteLabel('上匝道（草稿）', true) === '上匝道 · 草稿'
+  && appJs.includes('opt.textContent = shortRouteLabel(item.name, item.draft)')
   && appJs.includes('route.title ='));
 ok('服务地址可见标签', indexHtml.includes('<label class="field-label" for="url">监控服务地址</label>'));
 ok('pill 与详情年龄去重（pill 不带年龄）',
@@ -322,6 +422,21 @@ ok('localStorage 失败 console.warn（lsGet/lsSet 单入口）',
 ok('app 同步镜像 pill 与 rail 状态点',
   appJs.includes('conn-dot-mini') && appJs.includes('rail-dot'));
 ok('app 抽屉 inert 防焦点落入离屏控件', appJs.includes('sidebar.inert'));
+ok('unknown pill 不被连接过程 pill 覆盖（五态三处同口径）',
+  appJs.includes("if (!_freshnessResult) {\n    setConnectionPill('connecting','● 连接中...');")
+  && appJs.includes("if (!_freshnessResult) {\n      setConnectionPill('connecting','● 连接中 · 校验数据');")
+  && appJs.includes("setFreshnessPill('unknown', '● 校验数据中')"));
+ok('初始 pill 与 connecting 口径一致（warn，非 dead/unknown）',
+  indexHtml.includes('id="conn-dot" class="pill pill-warn"')
+  && indexHtml.includes('id="conn-dot-mini" class="pill pill-warn conn-mini"')
+  && connectionPillClass('connecting') === 'warn');
+ok('抽屉 toggle 不写折叠偏好（仅宽屏切换持久化）',
+  appJs.includes("if (sidebarModeForWidth(window.innerWidth, _sidebarState.collapsed) !== 'drawer') {\n    lsSet('flowboard_sidebar_collapsed'"));
+ok('侧栏滚动条可见 affordance（thumb 强对比）',
+  css.includes('#sidebar::-webkit-scrollbar-thumb{background:var(--text-faint)')
+  && css.includes('scrollbar-color:var(--text-faint) var(--bg-inset)'));
+ok('训练/运维速览在服务地址之前（首屏不截断）',
+  indexHtml.indexOf('id="ops-entry"') < indexHtml.indexOf('for="url"'));
 
 // ── 8. 负例四绕过必须变红 ──
 ok('负例1：hsl + 命名色被裸色扫描抓到',
@@ -340,5 +455,41 @@ ok('负例3：新文件默认入网（vis/hud 新文件裸色必红）',
 ok('负例4：showcase 777px 媒体查询被断点契约抓到',
   badMediaBreakpoints('@media (max-width:777px){.x{display:none}}', bpValues).join(',') === '777'
   && badJsWidthComparisons('if (window.innerWidth <= 777) {}').length === 1);
+ok('负例5：命名色简写/渐变/shadow 独立词全抓（148 全表）',
+  NAMED_COLORS.length === 148 && NAMED_COLORS.includes('rebeccapurple')
+  && NAMED_COLORS.includes('lightgoldenrodyellow') && NAMED_COLORS.includes('darkslategrey')
+  && bareColorHits('.x{border:1px solid red}').length >= 1
+  && bareColorHits('.x{background:linear-gradient(135deg,red,blue)}').length >= 2
+  && bareColorHits('.x{box-shadow:0 0 4px crimson}').length >= 1
+  && bareColorHits(".x{background:'linear-gradient(red, blue)'}").length >= 2
+  && bareColorHits('.x{color:var(--white);border:1px solid var(--accent-red)}').length === 0
+  && bareColorHits('ctx.fillStyle = UI.white; x = MARKING.yellow.color;').length === 0);
+ok('负例6：lab/lch/hwb/color() 裸色被抓，color-mix token 不误报',
+  bareColorHits('.x{color:lab(50% 20 -30)}').length >= 1
+  && bareColorHits('.x{color:lch(50% 30 120)}').length >= 1
+  && bareColorHits('.x{color:hwb(120 0% 0%)}').length >= 1
+  && bareColorHits('.x{color:color(display-p3 1 0 0)}').length >= 1
+  && bareColorHits('.x{background:color-mix(in srgb,var(--accent) 20%,transparent)}').length === 0);
+ok('负例7：glob 递归新子目录 css/html/htm 入网',
+  isScannedPath('tools/flowboard/css/sub/new.css')
+  && isScannedPath('tools/flowboard/pages/new.html')
+  && isScannedPath('tools/flowboard/pages/legacy.htm')
+  && !isScannedPath('tools/flowboard/js/vis/view/Thing.png'));
+ok('负例8：var 空格容忍 + 大小写敏感',
+  undefinedVars('.x{color:var( --accnet )}', definedVars, RUNTIME_VARS).join(',') === '--accnet'
+  && undefinedVars('.x{color:var(--Accent)}', definedVars, RUNTIME_VARS).join(',') === '--Accent'
+  && undefinedVars('.x{color:var( --accent )}', definedVars, RUNTIME_VARS).length === 0);
+ok('负例9：断点区间语法/@container/clientWidth/反引号/反向比较全抓',
+  badMediaBreakpoints('@media (width <= 777px){.x{}}', bpValues).join(',') === '777'
+  && badMediaBreakpoints('@media (777px >= width){.x{}}', bpValues).join(',') === '777'
+  && badMediaBreakpoints('@container (max-width:777px){.x{}}', bpValues).join(',') === '777'
+  && badMediaBreakpoints('@media (width <= 1100px){.x{}}', bpValues).length === 0
+  && badJsWidthComparisons('if (el.clientWidth <= 777) {}').length === 1
+  && badJsWidthComparisons('if (777 >= window.innerWidth) {}').length === 1
+  && badJsWidthComparisons('matchMedia(`(max-width: 777px)`)').length === 1
+  && badJsWidthComparisons("matchMedia('(width <= 777px)')").length === 1);
+ok('负例10：注释里的 var/命名色不算使用（死 token 剥注释）',
+  varRefs(stripComments('/* var(--accent) */ .x{color:var(--warn)}')).join(',') === '--warn'
+  && bareColorHits('/* .x{color:red} */ .y{color:var(--accent)}').length === 0);
 
 done();

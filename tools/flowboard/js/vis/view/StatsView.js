@@ -23,10 +23,50 @@ export function createStatsView() {
   // 这里只保留默认收起，打开走 setVisible。
   container.style.display = 'none';
 
+  /* 头部可拖（避让拓扑关键节点）+ 钉住钮：默认右下不遮拓扑，
+   * 拖到任意位置后钉住边框高亮；不钉也可拖，位置本次会话保留。 */
+  const head = document.createElement('div');
+  head.className = 'stats-head';
   const title = document.createElement('div');
   title.className = 'stats-title';
-  title.textContent = '渲染性能';
-  container.appendChild(title);
+  title.textContent = '渲染性能 ⠿';
+  title.title = '拖动移动面板';
+  const pin = document.createElement('button');
+  pin.type = 'button';
+  pin.className = 'stats-pin';
+  pin.textContent = '钉住';
+  pin.setAttribute('aria-pressed', 'false');
+  pin.setAttribute('aria-label', '钉住性能面板位置');
+  pin.addEventListener('click', () => {
+    const pinned = container.classList.toggle('pinned');
+    pin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
+    pin.textContent = pinned ? '已钉' : '钉住';
+  });
+  head.appendChild(title);
+  head.appendChild(pin);
+  container.appendChild(head);
+  head.addEventListener('pointerdown', (e) => {
+    if (e.target === pin) return;
+    const rect = container.getBoundingClientRect();
+    const dx = e.clientX - rect.left;
+    const dy = e.clientY - rect.top;
+    container.style.left = rect.left + 'px';
+    container.style.top = rect.top + 'px';
+    container.style.right = 'auto';
+    container.style.bottom = 'auto';
+    const move = (ev) => {
+      const x = Math.min(Math.max(0, ev.clientX - dx), window.innerWidth - rect.width);
+      const y = Math.min(Math.max(0, ev.clientY - dy), window.innerHeight - rect.height);
+      container.style.left = x + 'px';
+      container.style.top = y + 'px';
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  });
 
   const rows = {
     fps:   _createRow(container, 'FPS'),
