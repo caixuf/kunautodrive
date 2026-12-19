@@ -1748,7 +1748,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   /* 可选 linkDelay 负值/1e18 域钳位+封顶文案 */
   ok('R16 linkDelay negative clamped ok',
     linkDelayPresentation(-5000, -1, -5).tone === 'ok'
-    && linkDelayPresentation(-5000, -1, -5).label === 'DIAG 0ms');
+    && linkDelayPresentation(-5000, -1, -5).label === '链路 0ms');
   ok('R16 linkDelay huge capped bad',
     linkDelayPresentation(1e18, 0, 0).tone === 'bad'
     && linkDelayPresentation(1e18, 0, 0).label === '链路延迟超时 >60s'
@@ -1791,6 +1791,20 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   }
   eq('R17 summarizeAlerts invisible+visible ok preserved',
     summarizeAlerts([{ label: '\u200b全部正常\u2060', tone: 'ok' }]).text,
+    '正常 · 无告警');
+  /* R18-5 不可见字符集扩容：Unicode 空白全集/双向隔离/
+   * 盲文空白/韩文填充符纯 label 降 unknown，带可见保 ok */
+  for (const inv of ['\u2000\u2001\u2002\u2003\u2004\u2005',
+      '\u2006\u2007\u2008\u2009\u200a', '\u3000', '\u202f',
+      '\u205f', '\u1680', '\u2800', '\u3164', '\uffa0',
+      '\u2066\u2067\u2068\u2069']) {
+    eq('R18 summarizeAlerts invisible-label ok unknown '
+      + JSON.stringify(inv),
+      summarizeAlerts([{ label: inv, tone: 'ok' }]).text,
+      '未知 · 无法判定');
+  }
+  eq('R18 summarizeAlerts invisible+visible ok preserved',
+    summarizeAlerts([{ label: '\u3000全部正常\u2800', tone: 'ok' }]).text,
     '正常 · 无告警');
   /* R17 可选 getter/Proxy 畸形不抛错降 unknown */
   const evil = {};

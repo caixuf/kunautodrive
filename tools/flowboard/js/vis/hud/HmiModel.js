@@ -498,7 +498,7 @@ export function linkDelayPresentation(simGapMs, sseGapMs, rafMs) {
       ? secText(sse) : Math.round(sse) + 'ms'),
       tone: 'warn' };
   }
-  return { label: 'DIAG ' + raf.toFixed(0) + 'ms', tone: 'ok' };
+  return { label: '链路 ' + raf.toFixed(0) + 'ms', tone: 'ok' };
 }
 
 export function buildHmiState(topo, freshness, linkDiag) {
@@ -1076,7 +1076,7 @@ export function buildHmiState(topo, freshness, linkDiag) {
     diag: {
       freshnessLabel: fresh.label,
       freshnessTone: fresh.tone,
-      locLabel: p2p.locLabel || '—',
+      locLabel: p2p.locLabel || '定位未知',
       locTone: p2p.locTone || 'idle',
       torLabel: tor.label || 'L3 未知',
       torTone: tor.tone || 'idle',

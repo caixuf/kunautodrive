@@ -640,6 +640,20 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
       && chips()[0].className.includes('tone-unknown')
       && chips()[0].textContent === '告警项未知');
   }
+  /* R18-5 不可见字符集扩容：面板与模型同口径降 unknown */
+  for (const inv of ['\u2003\u3000', '\u202f\u205f', '\u1680',
+      '\u2800', '\u3164\uffa0', '\u2066\u2069']) {
+    st = buildHmiState(topo(), 'live');
+    st.alerts = { level: 'ok', summaryText: '正常 · 无告警',
+      items: [{ label: inv, tone: 'ok' }] };
+    updateHmiPanel(body, st);
+    ok('R18 panel invisible-label ok not normal '
+      + JSON.stringify(inv),
+      _els['hmi-alert-summary'].textContent === '未知 · 无法判定'
+      && chips().length === 1
+      && chips()[0].className.includes('tone-unknown')
+      && chips()[0].textContent === '告警项未知');
+  }
   /* R17 可选 label 长度封顶 + getter 畸形不抛错 */
   st = buildHmiState(topo(), 'live');
   st.alerts = { level: 'warn', summaryText: '',

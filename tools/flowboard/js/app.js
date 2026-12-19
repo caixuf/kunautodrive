@@ -2226,7 +2226,7 @@ function _updateDriveHudInner(snap, fresh) {
     var linkPres = _linkDiagRaw
       ? linkDelayPresentation(_linkDiagRaw.simGapMs,
           _linkDiagRaw.sseGapMs, _linkDiagRaw.rafMs)
-      : { label: 'DIAG --', tone: 'idle' };
+      : { label: '链路 --', tone: 'idle' };
     _dhChip('dh-diag', linkPres.label, linkPres.tone);
   }
   if (!st.hasData) {

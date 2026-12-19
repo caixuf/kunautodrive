@@ -43,7 +43,13 @@ export function asObj(v) {
  * 与空/空白同罪：tone 降 unknown，不许假正常。 */
 export function hasVisibleText(v) {
   if (typeof v !== 'string') return false;
-  return v.replace(/[\u0000-\u0020\u007f-\u00a0\u00ad\u0300-\u036f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufe00-\ufe0f\ufeff]/g, '') !== '';
+  /* R18 判读口径：剥 \s 全集 + Unicode White_Space（U+2000-
+   * 200A/3000/202F/205F/1680 等）/格式类 Cf（U+2066-2069
+   * 双向隔离、零宽、软连字符）/控制类 Cc/组合记号 M 类，
+   * 及无字形占位 U+2800 盲文空白、U+3164/FFA0 韩文填充符；
+   * 剥后非空才可见。模型 summarizeAlerts 与面板 _itemOf
+   * 共用此单处判读。 */
+  return v.replace(/[\s\p{White_Space}\p{Cf}\p{Cc}\p{M}\u2800\u3164\uffa0\ufffc]/gu, '') !== '';
 }
 
 /**

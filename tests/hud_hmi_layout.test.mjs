@@ -66,8 +66,47 @@ function normProp(raw) {
 function varNameOf(raw) {
   return cssUnescape(String(raw).trim());
 }
+/* R18 单位矩阵：numericVal 统一归一——绝对/字体相对长度
+ * 折 px（em/rem/ic/lh=16、ex/ch=8、cap=11.2、cm/mm/in/pt/
+ * pc/q 按 CSS 锚点）、视口 sv/dv/lv 全族与容器 cq 族按
+ * 百分比类、角度折 deg、时间折 s。表外单位解析不了
+ * fail-closed（unparseable），不许 0.1vw/-999ch 这类换单位
+ * 绕过阈值。 */
+const UNIT_PX = { px: 1, cm: 96 / 2.54, mm: 96 / 25.4, in: 96,
+  pt: 96 / 72, pc: 16, q: 96 / 101.6, em: 16, rem: 16,
+  ex: 8, rex: 8, ch: 8, rch: 8, cap: 11.2, rcap: 11.2,
+  ic: 16, ric: 16, lh: 16, rlh: 16 };
+const UNIT_VIEWPORT = ['vw', 'vh', 'vmin', 'vmax', 'svw', 'svh',
+  'svmin', 'svmax', 'dvw', 'dvh', 'dvmin', 'dvmax', 'lvw', 'lvh',
+  'lvmin', 'lvmax'];
+const UNIT_CONTAINER = ['cqw', 'cqh', 'cqmin', 'cqmax', 'cqi', 'cqb'];
+const UNIT_ANGLE = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
+const UNIT_TIME = { s: 1, ms: 0.001 };
+const UNIT_ALL = [...Object.keys(UNIT_PX), ...UNIT_VIEWPORT,
+  ...UNIT_CONTAINER, ...Object.keys(UNIT_ANGLE),
+  ...Object.keys(UNIT_TIME), '%'].sort((a, b) => b.length - a.length);
+function unitCat(unit) {
+  if (!unit) return 'number';
+  if (unit === '%') return 'pct';
+  if (UNIT_PX[unit] !== undefined) return 'px';
+  if (UNIT_VIEWPORT.includes(unit)) return 'viewport';
+  if (UNIT_CONTAINER.includes(unit)) return 'container';
+  if (UNIT_ANGLE[unit] !== undefined) return 'angle';
+  if (UNIT_TIME[unit] !== undefined) return 'time';
+  return null;
+}
+function normUnitVal(n, unit) {
+  const cat = unitCat(unit);
+  if (cat === null) return null;
+  if (cat === 'px') return { n: n * UNIT_PX[unit], unit: 'px', cat };
+  if (cat === 'angle') return { n: n * UNIT_ANGLE[unit], unit: 'deg', cat };
+  if (cat === 'time') return { n: n * UNIT_TIME[unit], unit: 's', cat };
+  return { n, unit: unit || '', cat };
+}
 function numVal(v) {
-  const m = String(v).trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px|em|rem|vh|vw)?$/i);
+  const m = String(v).trim().match(
+    new RegExp('^([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)('
+      + UNIT_ALL.join('|') + ')?$', 'i'));
   return m ? parseFloat(m[1]) : null;
 }
 function selectorExempt(norm) {
@@ -122,21 +161,44 @@ function selectorCompounds(selRaw) {
   if (cur) parts.push(cur);
   return parts;
 }
+/* R18 已知 DOM 属性模型：关键面/祖先/后代实际携带的属性
+ * （id/class/data-freshness/style/title/data-stage 等 data-*）
+ * 属性选择器目标位全相关；data-freshness 精确值只认已知
+ * 五态（banana 命不中良性），子串/前缀等算子保守相关；
+ * 非已知属性（href 等）命不中关键面良性。命名空间前缀
+ * （*|id、|class、ns|id）去前缀后同判。 */
+const KNOWN_ATTRS = ['id', 'class', 'data-freshness', 'style',
+  'title', 'role', 'aria-hidden', 'hidden'];
+const FRESHNESS_VALUES = ['live', 'stale', 'disconnected',
+  'unknown', 'demo'];
+function compoundAttrHits(compound) {
+  for (const m of compound.matchAll(
+      /\[((?:\*|[\w-]+)?\|)?([\w-]+)((?:[*^$~|]|[\u0002-\u0006])?)(?:[=\u0002-\u0006]?(?:["']([^"']*)["']|([^\]\s]+)))?\s*[is]?\]/g)) {
+    const attr = m[2];
+    const val = m[4] !== undefined ? m[4] : m[5];
+    if (attr === 'data-freshness' && val !== undefined
+        && !m[3] && !FRESHNESS_VALUES.includes(val)) continue;
+    if (KNOWN_ATTRS.includes(attr) || attr.startsWith('data-')) {
+      return true;
+    }
+  }
+  return false;
+}
 function compoundHits(compound, names) {
   /* R17 属性选择器 i/s 标志：[id="dh-kmh" i] 与裸写同命中
    * （旧正则不认尾部标志整条漏过）；裸 [id]/[class] 命中
    * 一切带 id/class 的关键面/祖先。值大小写已由
    * selectorCompounds 统一降小写保守判读。 */
-  if (/\[(id|class)\]/.test(compound)) return true;
+  if (/\[(?:(?:\*|[\w-]+)\|)?(id|class)\]/.test(compound)) return true;
   return names.some((n) => {
     /* 边界感知：.hmi-sec-title 不命中 .hmi-sec（色条 width:3px
      * 不是藏匿四格），#dh-kmh.hidden-foo 仍命中 #dh-kmh。 */
     const esc = n.replace(/[-]/g, '\\-');
     if (new RegExp('[#.]' + esc + '(?![\\w-])').test(compound)) return true;
     /* 属性选择器：= 精确 / *= 子串 / ^= $= ~= |=，值可带引号
-     * 可带 i/s 标志；子串只要与关键名有包含关系
-     * （[id*=kmh]、[id*=dh-]）即命中。 */
-    for (const m of compound.matchAll(/\[(id|class)([*^$~|]|[\u0002-\u0006])?(?:[=\u0002-\u0006]?(?:["']([^"']+)["']|([^\]\s]+)))?\s*[is]?\]/g)) {
+     * 可带 i/s 标志、命名空间前缀；子串只要与关键名有包含
+     * 关系（[id*=kmh]、[id*=dh-]）即命中。 */
+    for (const m of compound.matchAll(/\[(?:(?:\*|[\w-]+)\|)?(id|class)([*^$~|]|[\u0002-\u0006])?(?:[=\u0002-\u0006]?(?:["']([^"']+)["']|([^\]\s]+)))?\s*[is]?\]/g)) {
       const val = m[3] !== undefined ? m[3] : m[4];
       if (val === undefined) return true;
       if (['*', '^', '$', '\u0003', '\u0004', '\u0005'].includes(m[2])) {
@@ -165,7 +227,10 @@ function compoundTags(compound) {
     return splitSelectorList(wrap[1])
       .flatMap((c) => compoundTags(c.trim().toLowerCase()));
   }
-  const m = compound.match(/^([a-z][\w-]*|\*)/);
+  /* R18 命名空间：*|b / |b / ns|b 去前缀按标签判读
+   * （具名 ns 声明静态不可证，fail-closed 同标签）；
+   * *|* / |* 为任意元素。 */
+  const m = compound.match(/^(?:(?:\*|[a-z][\w-]*)\|)?([a-z][\w-]*|\*)/);
   return m ? [m[1]] : [];
 }
 function compoundClasses(compound) {
@@ -186,13 +251,38 @@ function scopeCompatible(compound) {
     || ALL_CRITICAL.includes(c) || DYNAMIC_CLASS.test(c));
   if (!classesOk) return false;
   const tags = compoundTags(compound);
-  if (!tags.length) return classes.length > 0;
+  /* R18 祖先位裸伪类/已知属性/命名空间任意元素与关键面
+   * 祖先链兼容（:first-child b、[data-freshness] b）。 */
+  if (!tags.length || tags.includes('*')) {
+    return classes.length > 0 || compound.startsWith(':')
+      || compound.startsWith('*') || compound.startsWith('|')
+      || compoundAttrHits(compound);
+  }
   return tags.some((t) => t === '*' || ANCESTOR_TAGS.includes(t));
 }
 function targetTagRelevant(compounds) {
   const target = compounds[compounds.length - 1] || '';
+  /* 伪元素目标（body::before 氛围层、::-webkit-scrollbar）
+   * 不是元素本身藏匿，只认 id/class 命中关键/祖先名
+   * （#dh-kmh::before 保守挡）才相关。 */
+  if (/::[a-z-]+/.test(target)
+      && !compoundHits(target, ALL_CRITICAL)
+      && !compoundHits(target, ANCESTORS)) return false;
   const tags = compoundTags(target);
-  if (!tags.some((t) => CRITICAL_TAGS.includes(t))) return false;
+  /* R18 目标位标签全集：关键标签 b/span/div + 祖先标签
+   * section（.hmi-sec）/main/body/html/div/span——裸
+   * section/main 打在祖先上同样整段藏匿关键面。 */
+  const tagOk = tags.some((t) => CRITICAL_TAGS.includes(t)
+    || ANCESTOR_TAGS.includes(t));
+  /* R18 裸伪类/裸属性/裸 * 目标（:first-child、*:hover、
+   * [data-freshness]、*|*）= 任意元素，作用域兼容即相关；
+   * 已知属性目标由 compoundAttrHits 判读。 */
+  const bareAny = !tags.length || tags.includes('*');
+  if (!tagOk && !bareAny) return false;
+  if (bareAny && compoundAttrHits(target)) {
+    return compounds.slice(0, -1).every(scopeCompatible);
+  }
+  if (!tagOk && !bareAny) return false;
   /* b#other / b.foo 命不中关键面：id 须命中关键/祖先名，
    * class 须为已知关键/祖先/动态类（无 class 裸标签全命中）。 */
   if (/#[\w-]+/.test(target)
@@ -203,6 +293,10 @@ function targetTagRelevant(compounds) {
       || ALL_CRITICAL.includes(c) || DYNAMIC_CLASS.test(c))) {
     return false;
   }
+  /* 裸任意元素带未知属性限定（[href]）命不中关键面；
+   * 带已知属性已在上面返回，带伪类仍任意命中。 */
+  if (bareAny && !tagOk && /\[/.test(target)
+      && !compoundAttrHits(target)) return false;
   return compounds.slice(0, -1).every(scopeCompatible);
 }
 function selectorRelevant(selRaw) {
@@ -213,9 +307,12 @@ function selectorRelevant(selRaw) {
       || compoundHits(target, ANCESTORS)) return true;
   if (target === 'body' || target === 'html'
       || target === ':root') return true;
-  /* R17 裸 * 只在作用域兼容时相关（.foo * 命不中关键面） */
-  if (target === '*') {
-    return compounds.slice(0, -1).every(scopeCompatible);
+  /* R17/R18 裸星/伪类/命名空间只在作用域兼容时相关
+   * （.foo * 命不中关键面）；已知属性目标同理。 */
+  if (target === '*' || target.startsWith('*:')
+      || target.startsWith('*|') || target.startsWith(':')
+      || compoundAttrHits(target)) {
+    return targetTagRelevant(compounds);
   }
   /* 祖先复合里出现关键 id（如 #dh-odd span）同样藏匿关键面 */
   if (compounds.some((c) => compoundHits(c, ALL_CRITICAL))) return true;
@@ -233,8 +330,10 @@ function selectorMaskRelevant(selRaw) {
   const target = compounds[compounds.length - 1] || '';
   if (target === 'body' || target === 'html'
       || target === ':root') return true;
-  if (target === '*') {
-    return compounds.slice(0, -1).every(scopeCompatible);
+  if (target === '*' || target.startsWith('*:')
+      || target.startsWith('*|') || target.startsWith(':')
+      || compoundAttrHits(target)) {
+    return targetTagRelevant(compounds);
   }
   if (compounds.some((c) => compoundHits(c, ALL_CRITICAL)
       || compoundHits(c, ANCESTORS))) return true;
@@ -312,91 +411,213 @@ function resolveVars(v, vars, depth = 0) {
   if (/\b(var|env|attr)\(/i.test(out)) return '__var_missing__';
   return out;
 }
-/* calc/min/max/clamp 简单算术求值：返回 {n, unit} 或 null。
- * 支持 + - * / 括号与嵌套 var 已展开的表达式。 */
+/* R18 值函数族统一求值：calc/min/max/clamp/abs/sign/round/
+ * mod/rem/hypot/pow/sqrt/log/exp/三角，嵌套与 calc 内嵌
+ * 函数同判；返回 {n, unit, cat}（长度已折 px、角度折 deg）
+ * 或 null（解析不了，numericVal 侧 fail-closed）。
+ * 混合类相加（100% - 28px）数值近似、类取首个非纯数类，
+ * 与旧口径一致不误伤良性 calc。 */
+const VALUE_FNS = ['calc', 'min', 'max', 'clamp', 'abs', 'sign',
+  'round', 'mod', 'rem', 'hypot', 'pow', 'sqrt', 'log', 'exp',
+  'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2'];
 function evalCalc(v) {
-  let expr = String(v).trim();
-  while (expr.startsWith('(') && expr.endsWith(')')) {
-    let depth = 0, wraps = true;
-    for (let i = 0; i < expr.length; i++) {
-      if (expr[i] === '(') depth++;
-      if (expr[i] === ')') depth--;
-      if (depth === 0 && i < expr.length - 1) { wraps = false; break; }
-    }
-    if (!wraps) break;
-    expr = expr.slice(1, -1).trim();
-  }
-  const fn = expr.match(/^(calc|min|max|clamp)\(([\s\S]*)\)$/);
-  if (fn) {
+  const src = stripOuterParens(String(v).trim());
+  let i = 0;
+  const skipWs = () => { while (src[i] === ' ') i++; };
+  const splitArgs = (inner) => {
     const parts = [];
     let depth = 0, cur = '';
-    for (const ch of fn[2]) {
+    for (const ch of inner) {
       if (ch === '(') depth++;
       if (ch === ')') depth--;
       if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; }
       else cur += ch;
     }
     parts.push(cur);
-    const vals = parts.map((x) => evalCalc(x.trim()));
-    if (vals.some((x) => x === null)) return null;
-    if (fn[1] === 'calc') return vals[0];
-    const ns = vals.map((x) => x.n);
-    const pick = fn[1] === 'min' ? Math.min(...ns)
-      : fn[1] === 'max' ? Math.max(...ns)
-        : Math.min(Math.max(ns[1], ns[0]), ns[2]);
-    return { n: pick, unit: vals[0].unit };
-  }
-  const tokens = expr.match(/(\d+\.?\d*|\.\d+)(%|px|em|rem|vh|vw|vmin|vmax)?|[()+\-*/]/g);
-  if (!tokens || tokens.join('').replace(/\s/g, '') !== expr.replace(/\s/g, '')) {
-    return null;
-  }
-  let pos = 0, unit = '';
-  const peek = () => tokens[pos];
+    return parts.map((x) => x.trim());
+  };
   function parseExpr() {
     let left = parseTerm();
-    while (peek() === '+' || peek() === '-') {
-      const op = tokens[pos++];
+    if (!left) return null;
+    for (;;) {
+      skipWs();
+      const op = src[i];
+      if (op !== '+' && op !== '-') return left;
+      /* calc 内 + / - 两侧须有空白（CSS 规范），无空白的
+       * -999ch 是带符号数已在 parseFactor 消费，不到这里。 */
+      i++;
       const right = parseTerm();
-      left = op === '+' ? left + right : left - right;
+      if (!right) return null;
+      left = { n: op === '+' ? left.n + right.n : left.n - right.n,
+        unit: left.cat !== 'number' ? left.unit : right.unit,
+        cat: left.cat !== 'number' ? left.cat : right.cat };
     }
-    return left;
   }
   function parseTerm() {
     let left = parseFactor();
-    while (peek() === '*' || peek() === '/') {
-      const op = tokens[pos++];
+    if (!left) return null;
+    for (;;) {
+      skipWs();
+      const op = src[i];
+      if (op !== '*' && op !== '/') return left;
+      i++;
       const right = parseFactor();
-      left = op === '*' ? left * right : (right === 0 ? NaN : left / right);
+      if (!right) return null;
+      const n = op === '*' ? left.n * right.n
+        : (right.n === 0 ? NaN : left.n / right.n);
+      left = { n, unit: left.cat !== 'number' ? left.unit : right.unit,
+        cat: left.cat !== 'number' ? left.cat : right.cat };
     }
-    return left;
   }
   function parseFactor() {
-    const t = tokens[pos++];
-    if (t === '(') { const v = parseExpr(); pos++; return v; }
-    if (t === '-') return -parseFactor();
-    if (t === '+') return parseFactor();
-    const m = String(t).match(/^(\d+\.?\d*|\.\d+)(%|px|em|rem|vh|vw|vmin|vmax)?$/);
-    if (!m) return NaN;
-    if (m[2]) unit = m[2];
-    let n = parseFloat(m[1]);
-    if (m[2] === 'em' || m[2] === 'rem') n *= 16;
-    return n;
+    skipWs();
+    if (src[i] === '(') {
+      i++;
+      const inner = parseExpr();
+      skipWs();
+      if (!inner || src[i] !== ')') return null;
+      i++;
+      return inner;
+    }
+    if (src[i] === '-' || src[i] === '+') {
+      const sign = src[i] === '-' ? -1 : 1;
+      i++;
+      const f = parseFactor();
+      return f ? { ...f, n: sign * f.n } : null;
+    }
+    const fnM = src.slice(i).match(/^([a-z][a-z0-9-]*)\(/);
+    if (fnM) {
+      const fn = fnM[1];
+      if (!VALUE_FNS.includes(fn)) return null;
+      let depth = 0, close = -1;
+      const open = i + fnM[0].length - 1;
+      for (let j = open; j < src.length; j++) {
+        if (src[j] === '(') depth++;
+        else if (src[j] === ')') {
+          depth--;
+          if (depth === 0) { close = j; break; }
+        }
+      }
+      if (close < 0) return null;
+      const inner = src.slice(open + 1, close);
+      i = close + 1;
+      return evalValueFn(fn, inner);
+    }
+    const numM = src.slice(i).match(new RegExp(
+      '^(\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?('
+      + UNIT_ALL.join('|') + ')?(?![\\w%])'));
+    if (!numM) return null;
+    i += numM[0].length;
+    return normUnitVal(parseFloat(numM[0]), (numM[2] || '').toLowerCase());
   }
-  const n = parseExpr();
-  if (!Number.isFinite(n) || pos !== tokens.length) return null;
-  return { n, unit };
+  function evalValueFn(fn, inner) {
+    const rawArgs = splitArgs(inner);
+    if (fn === 'round' && ['nearest', 'up', 'down', 'to-zero']
+        .includes(rawArgs[0])) {
+      const strategy = rawArgs.shift();
+      const vals = rawArgs.map((x) => evalCalc(x));
+      if (!vals.length || vals.some((x) => !x)) return null;
+      const step = vals.length > 1 ? vals[1].n : 1;
+      if (!step) return null;
+      const q = vals[0].n / step;
+      const r = strategy === 'up' ? Math.ceil(q)
+        : strategy === 'down' ? Math.floor(q)
+        : strategy === 'to-zero' ? Math.trunc(q) : Math.round(q);
+      return { ...vals[0], n: r * step };
+    }
+    const vals = rawArgs.map((x) => evalCalc(x));
+    if (!vals.length || vals.some((x) => !x)) return null;
+    const ns = vals.map((x) => x.n);
+    const base = vals.find((x) => x.cat !== 'number') || vals[0];
+    const num = (n) => ({ n, unit: '', cat: 'number' });
+    switch (fn) {
+      case 'calc': return vals.length === 1 ? vals[0] : null;
+      case 'min': return { ...base, n: Math.min(...ns) };
+      case 'max': return { ...base, n: Math.max(...ns) };
+      case 'clamp': return ns.length === 3
+        ? { ...base, n: Math.min(Math.max(ns[1], ns[0]), ns[2]) } : null;
+      case 'abs': return { ...vals[0], n: Math.abs(ns[0]) };
+      case 'sign': return num(Math.sign(ns[0]));
+      case 'round': {
+        const step = ns.length > 1 ? ns[1] : 1;
+        return step ? { ...vals[0], n: Math.round(ns[0] / step) * step }
+          : null;
+      }
+      case 'mod': return ns.length === 2 && ns[1] !== 0
+        ? { ...vals[0], n: ((ns[0] % ns[1]) + ns[1]) % ns[1] } : null;
+      case 'rem': return ns.length === 2 && ns[1] !== 0
+        ? { ...vals[0], n: ns[0] % ns[1] } : null;
+      case 'hypot': return { ...base, n: Math.hypot(...ns) };
+      case 'pow': return ns.length === 2 ? num(Math.pow(ns[0], ns[1])) : null;
+      case 'sqrt': return num(Math.sqrt(ns[0]));
+      case 'log': return num(ns.length > 1
+        ? Math.log(ns[0]) / Math.log(ns[1]) : Math.log(ns[0]));
+      case 'exp': return num(Math.exp(ns[0]));
+      case 'sin': case 'cos': case 'tan': {
+        const rad = vals[0].cat === 'angle'
+          ? ns[0] * Math.PI / 180 : ns[0];
+        return num(Math[fn](rad));
+      }
+      case 'asin': case 'acos': case 'atan':
+        return { n: Math[fn](ns[0]) * 180 / Math.PI,
+          unit: 'deg', cat: 'angle' };
+      case 'atan2': return ns.length === 2
+        ? { n: Math.atan2(ns[0], ns[1]) * 180 / Math.PI,
+            unit: 'deg', cat: 'angle' } : null;
+      default: return null;
+    }
+  }
+  const out = parseExpr();
+  skipWs();
+  if (!out || i !== src.length || !Number.isFinite(out.n)) return null;
+  return out;
 }
 function numericVal(v, vars) {
   const resolved = stripOuterParens(resolveVars(v, vars));
   if (resolved === '__var_missing__') return { missing: true };
-  const direct = numVal(resolved.replace(/[()]/g, ''));
-  if (direct !== null) {
-    const unit = (resolved.match(/(%|px|em|rem|vh|vw)\s*\)?\s*$/) || [])[1] || '';
-    return { n: (unit === 'em' || unit === 'rem') ? direct * 16 : direct, unit };
+  const direct = resolved.match(new RegExp(
+    '^([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)('
+    + UNIT_ALL.join('|') + ')?$', 'i'));
+  if (direct) {
+    return normUnitVal(parseFloat(direct[1]),
+      (direct[2] || '').toLowerCase());
   }
-  return evalCalc(resolved);
+  const calc = evalCalc(resolved);
+  if (calc) return calc;
+  /* R18 fail-closed：值函数族/带未知单位的数值解析不了按
+   * 藏匿挡（opacity:abs(0) 旧口径 null 放行）；纯关键词
+   * （auto/none/normal/inherit 等）仍返回 null 由各判读
+   * 按关键词口径处理。 */
+  if (new RegExp('\\b(' + VALUE_FNS.join('|') + ')\\(').test(resolved)
+      || /^[+-]?(\d|\.\d)/.test(resolved)) {
+    return { unparseable: true };
+  }
+  return null;
 }
-function alphaOfColor(val) {
+/* R18 位移/盒尺寸分类阈值单处判读：位移 px≥200 / %≥100 /
+ * 视口·容器≥50；盒 px<8 / %<2 / 视口·容器<0.5。 */
+function displacementHides(nv) {
+  if (!nv) return false;
+  if (nv.missing || nv.unparseable) return true;
+  if (nv.cat === 'px' || nv.cat === 'number') {
+    return Math.abs(nv.n) >= 200;
+  }
+  if (nv.cat === 'pct') return Math.abs(nv.n) >= 100;
+  if (nv.cat === 'viewport' || nv.cat === 'container') {
+    return Math.abs(nv.n) >= 50;
+  }
+  return false;
+}
+function boxHides(nv) {
+  if (!nv) return false;
+  if (nv.missing || nv.unparseable) return true;
+  if (nv.cat === 'px' || nv.cat === 'number') return Math.abs(nv.n) < 8;
+  if (nv.cat === 'pct') return nv.n < 2;
+  if (nv.cat === 'viewport' || nv.cat === 'container') return nv.n < 0.5;
+  return false;
+}
+function alphaOfColor(val, vars) {
+  val = stripOuterParens(String(val).trim());
   if (val === 'transparent') return 0;
   let m = val.match(/^#([0-9a-f]{4}|[0-9a-f]{8})$/);
   if (m) {
@@ -404,19 +625,26 @@ function alphaOfColor(val) {
     const a = hex.length === 4 ? hex[3] + hex[3] : hex.slice(6, 8);
     return parseInt(a, 16) / 255;
   }
-  /* 现代语法 rgb(255 255 255 / 1%)、hsl(.../0.01)、oklch/lab/lch */
-  m = val.match(/^(?:rgba?|hsla?|oklch|oklab|lch|lab|hwb)\(([^)]*)\)$/);
+  /* 现代语法 rgb(255 255 255 / 1%)、hsl(.../0.01)、oklch/lab/lch；
+   * R18 alpha 位 calc/var 版与裸值同判（平衡括号取内层，
+   * alpha token 走 numericVal 值函数求值，解析不了 fail-closed
+   * 按 0 挡）。 */
+  m = val.match(/^(?:rgba?|hsla?|oklch|oklab|lch|lab|hwb)\(([\s\S]*)\)$/);
   if (m) {
-    const slash = m[1].split('/');
-    if (slash.length === 2) {
-      const a = slash[1].trim();
-      return a.endsWith('%') ? parseFloat(a) / 100 : parseFloat(a);
+    const alphaTok = (a) => {
+      const nv = numericVal(a.trim(), vars);
+      if (!nv || nv.missing || nv.unparseable) return 0;
+      return nv.cat === 'pct' ? nv.n / 100 : nv.n;
+    };
+    let depth = 0, slashAt = -1;
+    for (let i = 0; i < m[1].length; i++) {
+      if (m[1][i] === '(') depth++;
+      else if (m[1][i] === ')') depth--;
+      else if (m[1][i] === '/' && depth === 0) slashAt = i;
     }
-    const parts = m[1].split(',').map((x) => x.trim());
-    if (parts.length === 4) {
-      const a = parts[3];
-      return a.endsWith('%') ? parseFloat(a) / 100 : parseFloat(a);
-    }
+    if (slashAt >= 0) return alphaTok(m[1].slice(slashAt + 1));
+    const parts = splitTopLevel(m[1]);
+    if (parts.length === 4) return alphaTok(parts[3]);
     return 1;
   }
   /* R7 color-mix 隐式百分比：color-mix(in srgb, transparent 90%,
@@ -439,7 +667,7 @@ function alphaOfColor(val) {
       const pm = part.match(/^(.*?)(?:\s+(\d+\.?\d*)%)?$/);
       const colorPart = (pm ? pm[1] : part).trim();
       const pct = pm && pm[2] !== undefined ? parseFloat(pm[2]) : null;
-      let a = alphaOfColor(colorPart);
+      let a = alphaOfColor(colorPart, vars);
       if (a === null) a = colorPart === 'transparent' ? 0 : 1;
       return { pct, alpha: a };
     }).filter((x) => x);
@@ -538,7 +766,7 @@ const MASK_COMPOSITE_KW = ['add', 'subtract', 'intersect', 'exclude',
 const ANIMATION_PROPS = ['animation', 'animation-name',
   'animation-fill-mode', 'animation-duration',
   'animation-iteration-count', 'animation-direction',
-  'animation-delay'];
+  'animation-delay', 'animation-play-state'];
 const OFFSET_PROPS = ['left', 'right', 'top', 'bottom', 'inset',
   'inset-block', 'inset-inline', 'inset-block-start',
   'inset-block-end', 'inset-inline-start', 'inset-inline-end'];
@@ -546,11 +774,23 @@ const MARGIN_PROPS = ['margin', 'margin-left', 'margin-right',
   'margin-top', 'margin-bottom', 'margin-inline', 'margin-block',
   'margin-inline-start', 'margin-inline-end', 'margin-block-start',
   'margin-block-end'];
+/* R18 guarded 属性族矩阵扩容：独立 rotate、逻辑盒尺寸、
+ * letter-spacing/line-height 文本塌缩、flex-basis+overflow
+ * 组合裁剪、padding 大位移，与既有族同罪同门。 */
+const PADDING_PROPS = ['padding', 'padding-left', 'padding-right',
+  'padding-top', 'padding-bottom', 'padding-inline',
+  'padding-block', 'padding-inline-start', 'padding-inline-end',
+  'padding-block-start', 'padding-block-end'];
+const BOX_PROPS = ['width', 'max-width', 'height', 'max-height',
+  'inline-size', 'max-inline-size', 'block-size', 'max-block-size'];
 const GUARDED_PROPS = ['display', 'visibility', 'opacity', 'color',
   'filter', '-webkit-text-fill-color', ...MASK_PROPS,
-  'font-size', 'font', 'width', 'max-width', 'height', 'max-height',
-  'transform', 'scale', 'translate', 'clip-path', 'clip',
+  'font-size', 'font', ...BOX_PROPS,
+  'transform', 'scale', 'translate', 'rotate', 'clip-path', 'clip',
   'content-visibility', 'text-indent', 'zoom',
+  'letter-spacing', 'word-spacing', 'line-height',
+  'flex-basis', 'flex', 'overflow', 'overflow-x', 'overflow-y',
+  ...PADDING_PROPS,
   ...ANIMATION_PROPS, ...OFFSET_PROPS, ...MARGIN_PROPS];
 function relevantDeclBody(body) {
   return String(body).split(';').filter((decl) => {
@@ -598,12 +838,11 @@ function maskPosHides(tokens, vars) {
     if (['left', 'right', 'center', 'top', 'bottom'].includes(t)) continue;
     const nv = numericVal(t, vars);
     if (!nv) continue;
-    if (nv.missing) return true;
-    if (nv.unit === '%' && (nv.n > 100 || nv.n < -100)) return true;
-    if ((nv.unit === 'px' || nv.unit === 'em' || nv.unit === 'rem')
-        && Math.abs(nv.n) >= 200) return true;
-    if ((nv.unit === 'vw' || nv.unit === 'vh' || nv.unit === 'vmin'
-        || nv.unit === 'vmax') && Math.abs(nv.n) >= 50) return true;
+    if (nv.missing || nv.unparseable) return true;
+    if (nv.cat === 'pct' && Math.abs(nv.n) > 100) return true;
+    if (nv.cat === 'px' && Math.abs(nv.n) >= 200) return true;
+    if ((nv.cat === 'viewport' || nv.cat === 'container')
+        && Math.abs(nv.n) >= 50) return true;
   }
   return false;
 }
@@ -613,12 +852,12 @@ function maskSizeHides(tokens, vars) {
     if (['auto', 'cover', 'contain'].includes(t)) continue;
     const nv = numericVal(t, vars);
     if (!nv) continue;
-    if (nv.missing) return true;
+    if (nv.missing || nv.unparseable) return true;
     if (nv.n === 0) return true;
-    if (nv.unit === '%' && nv.n < 2) return true;
-    if ((nv.unit === 'px' || nv.unit === 'em' || nv.unit === 'rem')
-        && nv.n < FLOOR.boxPx) return true;
-    if ((nv.unit === 'vw' || nv.unit === 'vh') && nv.n < 2) return true;
+    if (nv.cat === 'pct' && nv.n < 2) return true;
+    if (nv.cat === 'px' && nv.n < FLOOR.boxPx) return true;
+    if ((nv.cat === 'viewport' || nv.cat === 'container')
+        && nv.n < 2) return true;
   }
   return false;
 }
@@ -732,7 +971,7 @@ function maskOffsetDesc(t, vars, inset) {
   if (!nv) return null;
   if (nv.missing) return { type: 'missing' };
   return { type: (inset ? 'inset-' : '')
-      + (nv.unit === '%' ? 'pct' : 'len'),
+      + (nv.cat === 'pct' ? 'pct' : 'len'),
     n: nv.n, unit: nv.unit || '' };
 }
 function parseMaskPosition(tokens, vars) {
@@ -842,7 +1081,7 @@ function maskLayerHides(layer, vars) {
       const t = layer.size[idx] === undefined ? 'auto' : layer.size[idx];
       if (t === 'auto' || t === 'cover') return true;
       const nv = numericVal(t, vars);
-      return !!nv && !nv.missing && nv.unit === '%' && nv.n >= 100;
+      return !!nv && !nv.missing && nv.cat === 'pct' && nv.n >= 100;
     };
     for (let idx = 0; idx < 2; idx++) {
       if ((axes[idx] === 'no-repeat' || axes[idx] === 'space')
@@ -1170,65 +1409,86 @@ function animationHides(body, vars) {
     decls.push({ prop, val });
   }
   if (!decls.length) return false;
-  const specs = [];
+  /* R18 同规则 shorthand+longhand 有序拼装：shorthand 重置
+   * 全部子属性、其后 longhand 逐项覆盖（animation:hide 1s;
+   * animation-fill-mode:forwards 拼装藏匿旧口径漏过）；
+   * longhand 在 shorthand 之前被 shorthand 重置（良性序）。
+   * paused 停帧：负延迟停在中途/终帧、零延迟停首帧，
+   * fill 与否都按停帧藏匿判读。 */
   const FILL = ['forwards', 'backwards', 'both'];
   const DIR = ['reverse', 'alternate', 'alternate-reverse'];
   const NON_NAME = new Set([...FILL, ...DIR, 'none', 'normal',
     'infinite', 'running', 'paused', 'ease', 'linear', 'ease-in',
     'ease-out', 'ease-in-out', 'step-start', 'step-end',
     'initial', 'inherit', 'unset', 'revert', 'revert-layer']);
-  for (const d of decls.filter((x) => x.prop === 'animation')) {
-    for (const part of splitTopLevel(d.val)) {
-      const spec = { name: null, fill: 'none', infinite: false,
-        delay: 0, direction: 'normal' };
-      let times = 0;
-      for (const tok of flatMaskTokens(layerTokens(part))) {
-        const t = tok.replace(/^["']|["']$/g, '');
-        if (FILL.includes(t)) spec.fill = t;
-        else if (DIR.includes(t)) spec.direction = t;
-        else if (t === 'infinite') spec.infinite = true;
-        else if (/^[\d.]+m?s$/.test(t)) {
-          const sec = t.endsWith('ms') ? parseFloat(t) / 1000
-            : parseFloat(t);
-          if (times === 1) spec.delay = sec;
-          times++;
-        } else if (/^[\d.]+$/.test(t)
-            || /^(cubic-bezier|steps|linear)\(/.test(t)
-            || NON_NAME.has(t)) continue;
-        else if (!spec.name) spec.name = t;
-      }
-      if (spec.name) specs.push(spec);
-    }
-  }
-  const lastList = (prop) => {
-    const hits = decls.filter((x) => x.prop === prop);
-    return hits.length ? splitTopLevel(hits[hits.length - 1].val)
-      : null;
+  const parseTime = (t) => {
+    const nv = numericVal(stripOuterParens(t), vars);
+    return nv && nv.cat === 'time' ? nv.n : null;
   };
-  const names = lastList('animation-name');
-  if (names) {
-    const fills = lastList('animation-fill-mode') || ['none'];
-    const iters = lastList('animation-iteration-count') || ['1'];
-    const delays = lastList('animation-delay') || ['0s'];
-    const dirs = lastList('animation-direction') || ['normal'];
-    names.forEach((rawName, idx) => {
-      const name = stripOuterParens(rawName)
-        .replace(/^["']|["']$/g, '');
-      if (!name || name === 'none') return;
-      const delayTok = stripOuterParens(delays[idx % delays.length]);
-      specs.push({
-        name,
-        fill: stripOuterParens(fills[idx % fills.length]),
-        infinite: stripOuterParens(iters[idx % iters.length])
-          === 'infinite',
-        direction: stripOuterParens(dirs[idx % dirs.length]),
-        delay: /^[\d.]+m?s$/.test(delayTok)
-          ? (delayTok.endsWith('ms')
-            ? parseFloat(delayTok) / 1000 : parseFloat(delayTok)) : 0,
-      });
+  let specs = [];
+  const blankSpec = () => ({ name: null, fill: 'none',
+    infinite: false, delay: 0, duration: 0, direction: 'normal',
+    paused: false });
+  for (const d of decls) {
+    if (d.prop === 'animation') {
+      specs = [];
+      for (const part of splitTopLevel(d.val)) {
+        const spec = blankSpec();
+        let times = 0;
+        for (const tok of flatMaskTokens(layerTokens(part))) {
+          const t = tok.replace(/^["']|["']$/g, '');
+          if (FILL.includes(t)) spec.fill = t;
+          else if (DIR.includes(t)) spec.direction = t;
+          else if (t === 'infinite') spec.infinite = true;
+          else if (t === 'paused') spec.paused = true;
+          else if (t === 'running') spec.paused = false;
+          else if (/^[+-]?[\d.]+m?s$/.test(t)
+              || /^(calc|min|max|clamp|abs|round)\(/.test(t)) {
+            const sec = parseTime(t);
+            if (sec === null) continue;
+            if (times === 0) spec.duration = sec;
+            else if (times === 1) spec.delay = sec;
+            times++;
+          } else if (/^[\d.]+$/.test(t)
+              || /^(cubic-bezier|steps|linear)\(/.test(t)
+              || NON_NAME.has(t)) continue;
+          else if (!spec.name) spec.name = t;
+        }
+        specs.push(spec);
+      }
+      continue;
+    }
+    const list = splitTopLevel(d.val)
+      .map((x) => stripOuterParens(x).replace(/^["']|["']$/g, ''));
+    if (d.prop === 'animation-name') {
+      const prev = specs;
+      specs = list.map((name, idx) => ({
+        ...(prev[idx] || blankSpec()),
+        name: name === 'none' ? null : name,
+      }));
+      continue;
+    }
+    if (!specs.length) specs = [blankSpec()];
+    list.forEach((item, idx) => {
+      const spec = specs[idx % specs.length];
+      if (d.prop === 'animation-fill-mode') spec.fill = item;
+      else if (d.prop === 'animation-iteration-count') {
+        spec.infinite = item === 'infinite';
+      } else if (d.prop === 'animation-direction') {
+        spec.direction = item;
+      } else if (d.prop === 'animation-delay') {
+        const sec = parseTime(item);
+        if (sec !== null) spec.delay = sec;
+      } else if (d.prop === 'animation-duration') {
+        const sec = parseTime(item);
+        if (sec !== null) spec.duration = sec;
+      } else if (d.prop === 'animation-play-state') {
+        spec.paused = item === 'paused';
+      }
     });
   }
   for (const spec of specs) {
+    if (!spec.name) continue;
     const frames = registry[spec.name];
     if (!frames || !frames.length) continue;
     const anyHide = frames.some((f) => f.hides);
@@ -1249,12 +1509,84 @@ function animationHides(body, vars) {
     if (spec.infinite && anyHide) return true;
     if ((spec.fill === 'backwards' || spec.fill === 'both')
         && spec.delay > 0 && firstHide) return true;
+    /* R18 paused 停帧：delay<=0 时冻结在进度
+     * p=min(-delay/duration,1) 处（duration 0/缺失按终帧），
+     * 停帧处藏匿帧（offset<=p*100 的最近藏匿帧或 p>=1 终帧）
+     * 即整段不可读；delay>0 paused 未开始、非 fill 时
+     * 正常样式可见良性。 */
+    if (spec.paused && spec.delay <= 0) {
+      const progress = spec.duration > 0
+        ? Math.min(-spec.delay / spec.duration, 1) : 1;
+      /* 停帧帧位精确判读：插值中途（fade 停 50% 处
+       * opacity≈.5）不误挡，恰停藏匿帧/首帧/终帧才挡。 */
+      const at = (spec.direction === 'reverse'
+        || spec.direction === 'alternate-reverse')
+        ? 100 - progress * 100 : progress * 100;
+      if (frames.some((f) => f.hides
+          && Math.abs(f.offset - at) <= 0.001)) return true;
+      if (progress >= 1 && endHide) return true;
+      if (progress === 0 && firstHide) return true;
+    }
   }
   return false;
+}
+/* R18 函数参数平衡提取：filter/transform/clip 内 calc/var
+ * 嵌套括号参数与裸值同判（旧 [^)]* 正则在 calc( 处截断）。 */
+function fnArgsList(val, fnRe) {
+  const out = [];
+  for (const m of String(val).matchAll(fnRe)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0, close = -1;
+    for (let i = open; i < val.length; i++) {
+      if (val[i] === '(') depth++;
+      else if (val[i] === ')') {
+        depth--;
+        if (depth === 0) { close = i; break; }
+      }
+    }
+    if (close >= 0) {
+      out.push({ name: m[1] || m[0].slice(0, -1),
+        args: val.slice(open + 1, close) });
+    }
+  }
+  return out;
+}
+function angleNear90(nv) {
+  if (!nv || nv.missing || nv.unparseable) return false;
+  const deg = nv.cat === 'angle' ? nv.n : null;
+  if (deg === null) return false;
+  const mod = ((deg % 180) + 180) % 180;
+  return Math.abs(mod - 90) <= 3;
 }
 function declHidesOnce(body, vars) {
   if (String(body).includes('__variant_truncated__')) return true;
   if (declMaskHidesOnce(body, vars)) return true;
+  /* R18 flex-basis 小 + overflow 裁剪同规则组合：单独任一
+   * 良性（basis:0 内容溢出可见 / overflow:hidden 正常裁剪），
+   * 组合把关键面压到零宽且裁掉溢出才藏匿。 */
+  {
+    let basisSmall = false, overflowClip = false;
+    for (const decl of body.split(';')) {
+      const i = decl.indexOf(':');
+      if (i < 0) continue;
+      const prop = normProp(decl.slice(0, i));
+      const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
+        .replace(/!\s*important\s*$/, '').trim();
+      const val = stripOuterParens(resolveVars(rawVal, vars));
+      if (prop === 'flex-basis') {
+        if (boxHides(numericVal(rawVal, vars))) basisSmall = true;
+      } else if (prop === 'flex') {
+        const toks = flatMaskTokens(layerTokens(val));
+        const basisTok = toks[toks.length - 1];
+        if (toks.length >= 3 && basisTok
+            && boxHides(numericVal(basisTok, vars))) basisSmall = true;
+      } else if (['overflow', 'overflow-x', 'overflow-y']
+          .includes(prop)) {
+        if (/\b(hidden|clip)\b/.test(val)) overflowClip = true;
+      }
+    }
+    if (basisSmall && overflowClip) return true;
+  }
   for (const decl of body.split(';')) {
     const i = decl.indexOf(':');
     if (i < 0) continue;
@@ -1268,142 +1600,230 @@ function declHidesOnce(body, vars) {
     if (prop === 'content-visibility' && val === 'hidden') return true;
     if (prop === 'opacity' || prop === 'zoom') {
       const nv = numericVal(rawVal, vars);
-      if (nv && !nv.missing) {
-        const ratio = nv.unit === '%' ? nv.n / 100 : nv.n;
+      if (nv && (nv.missing || nv.unparseable)) return true;
+      if (nv) {
+        const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
         if (ratio < FLOOR.opacity) return true;
-      } else if (nv && nv.missing) return true;
+      }
     }
     /* R7 -webkit-text-fill-color 覆盖 color 渲染文本（Chromium），
-     * transparent/低 alpha 同样藏匿，与 color 同下限。 */
+     * transparent/低 alpha 同样藏匿，与 color 同下限。
+     * R18 alpha calc/var 版经 alphaOfColor 值函数求值同判。 */
     if (prop === 'color' || prop === '-webkit-text-fill-color') {
-      const a = alphaOfColor(val.replace(/[()]/g, (c, off, str) =>
-        (str.startsWith('color-mix') || /^(rgba?|hsla?|oklch|oklab|lch|lab|hwb)\(/.test(str)) ? c : ''));
+      const a = alphaOfColor(val, vars);
       if (a !== null && a < FLOOR.alpha) return true;
     }
     /* R8/R9 mask 藏匿由 declMaskHides 联合分析（规则级），
      * 这里不逐声明重复判读。 */
     if (prop === 'filter') {
-      const om = val.match(/opacity\(\s*([\d.]+)(%?)\s*\)/);
-      if (om && (om[2] === '%' ? parseFloat(om[1]) / 100 : parseFloat(om[1]))
-          < FLOOR.opacity) return true;
-      /* R7 brightness/contrast 近零把文本压成背景色同罪藏匿；
-       * blur 下限 8px→2px：2px 模糊已使 11px 芯片字不可读，
-       * 旧阈值漏掉 blur(2..7px) 整段。 */
-      for (const fn of ['brightness', 'contrast']) {
-        const fm = val.match(new RegExp(fn + '\\(\\s*([\\d.]+)(%?)\\s*\\)'));
-        if (fm && (fm[2] === '%' ? parseFloat(fm[1]) / 100 : parseFloat(fm[1]))
-            < FLOOR.opacity) return true;
-      }
-      const bm = val.match(/blur\(\s*([\d.]+)(px|em|rem)?\s*\)/);
-      if (bm) {
-        const px = parseFloat(bm[1]) * ((bm[2] === 'em' || bm[2] === 'rem') ? 16 : 1);
-        if (px >= 2) return true;
+      /* R18 filter 函数参数平衡提取 + numericVal 求值：
+       * opacity(calc(0))/brightness(var(--b,0))/blur(calc(4px))
+       * 与裸值同判；brightness/contrast 近零压成背景色同罪，
+       * blur ≥2px 使 11px 芯片字不可读。 */
+      for (const { name, args } of fnArgsList(val,
+          /\b(opacity|brightness|contrast|blur)\(/g)) {
+        const nv = numericVal(args.trim(), vars);
+        if (nv && (nv.missing || nv.unparseable)) return true;
+        if (!nv) continue;
+        if (name === 'blur') {
+          if (nv.cat === 'px' && nv.n >= 2) return true;
+        } else {
+          const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
+          if (ratio < FLOOR.opacity) return true;
+        }
       }
     }
     if (prop === 'text-indent') {
       const nv = numericVal(rawVal, vars);
-      if (nv && !nv.missing && nv.n <= -100) return true;
+      if (nv && (nv.missing || nv.unparseable)) return true;
+      if (nv && nv.cat === 'px' && nv.n <= -100) return true;
+      if (nv && nv.cat === 'pct' && nv.n <= -100) return true;
     }
     if (prop === 'scale') {
-      for (const t of val.split(/\s+/)) {
+      for (const t of flatMaskTokens(layerTokens(val))) {
         const nv = numericVal(t, vars);
-        if (nv && !nv.missing) {
-          const ratio = nv.unit === '%' ? nv.n / 100 : nv.n;
+        if (nv && (nv.missing || nv.unparseable)) return true;
+        if (nv) {
+          const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
           if (Math.abs(ratio) < FLOOR.scale) return true;
+        }
+      }
+    }
+    /* R18 独立 rotate 属性：rotate:x/y 90deg、rotate:1 0 0
+     * 90deg 侧翻藏匿；rotate:90deg（z 轴）文本侧立仍可读良性。 */
+    if (prop === 'rotate') {
+      const toks = flatMaskTokens(layerTokens(val));
+      const axisTok = toks.find((t) => ['x', 'y', 'z'].includes(t));
+      const angleTok = toks[toks.length - 1];
+      const nv = numericVal(angleTok, vars);
+      if (axisTok === 'x' || axisTok === 'y') {
+        if (angleNear90(nv)) return true;
+      } else if (!axisTok && toks.length === 4) {
+        const ax = numericVal(toks[0], vars);
+        const ay = numericVal(toks[1], vars);
+        if (((ax && Math.abs(ax.n) > 0.5)
+            || (ay && Math.abs(ay.n) > 0.5)) && angleNear90(nv)) {
+          return true;
         }
       }
     }
     if (prop === 'font-size' || prop === 'font') {
       const sizePart = prop === 'font'
-        ? (rawVal.match(/([\d.]+(?:px|em|rem|%|pt)?|calc\([^)]*\)|var\([^)]*\))\s*\//)
-          || rawVal.match(/(calc\([\s\S]*\)|[\d.]+(?:px|em|rem|%|pt))/))
+        ? (rawVal.match(/([\d.]+(?:[a-z%]+)?|calc\([\s\S]*?\)|var\([^)]*\))\s*\//)
+          || rawVal.match(/(calc\([\s\S]*\)|[\d.]+[a-z%]+)/))
         : null;
       const nv = numericVal(prop === 'font' ? (sizePart ? sizePart[1] : '') : rawVal, vars);
-      if (nv && !nv.missing) {
-        const px = nv.unit === '%' ? nv.n * 16 / 100
-          : (nv.unit === 'pt' ? nv.n * 96 / 72 : nv.n);
-        if (px < FLOOR.fontPx) return true;
+      if (nv && (nv.missing || nv.unparseable)) return true;
+      if (nv) {
+        /* R18 字号单位矩阵：px 折算（含 ch/ex/cap/lh）、
+         * % 按 16px 基准、视口/容器 <0.75（900 宽 <6.75px）。 */
+        if (nv.cat === 'px' && nv.n < FLOOR.fontPx) return true;
+        if (nv.cat === 'pct' && nv.n * 16 / 100 < FLOOR.fontPx) return true;
+        if ((nv.cat === 'viewport' || nv.cat === 'container')
+            && nv.n < 0.75) return true;
+        if (nv.cat === 'number' && nv.n < FLOOR.fontPx) return true;
       }
     }
-    if (['width', 'max-width', 'height', 'max-height'].includes(prop)) {
+    /* R18 盒尺寸含逻辑属性与视口单位（width:0.1vw 旧口径
+     * 排除 vw 放行）：boxHides 分类阈值单处判读。 */
+    if (BOX_PROPS.includes(prop)) {
+      if (boxHides(numericVal(rawVal, vars))) return true;
+    }
+    /* R18 文本塌缩：letter-spacing 大负值字形重叠不可读
+     * （-1px 是大字距正常微调良性，≤-6px 挡）、
+     * line-height 近零多行重叠。 */
+    if (prop === 'letter-spacing' || prop === 'word-spacing') {
       const nv = numericVal(rawVal, vars);
-      if (nv && !nv.missing && nv.unit !== '%'
-          && nv.unit !== 'vw' && nv.unit !== 'vh'
-          && Math.abs(nv.n) < FLOOR.boxPx) return true;
-      if (nv && !nv.missing && nv.unit === '%' && nv.n < 2) return true;
+      if (nv && (nv.missing || nv.unparseable)) return true;
+      if (nv && nv.cat === 'px' && nv.n <= -6) return true;
+    }
+    if (prop === 'line-height') {
+      const nv = numericVal(rawVal, vars);
+      if (nv && (nv.missing || nv.unparseable)) return true;
+      if (nv && nv.cat === 'number' && nv.n < 0.5) return true;
+      if (nv && nv.cat === 'px' && nv.n < 5) return true;
+      if (nv && nv.cat === 'pct' && nv.n < 50) return true;
     }
     if (prop === 'transform' || prop === 'translate') {
       const v = val;
-      for (const m of v.matchAll(/scale[xy3d]*\(([^)]*)\)/g)) {
-        for (const t of m[1].split(',')) {
-          const nv = numericVal(t.trim(), vars);
-          if (nv && !nv.missing) {
-            const ratio = nv.unit === '%' ? nv.n / 100 : nv.n;
-            if (Math.abs(ratio) < FLOOR.scale) return true;
+      /* R18 transform 函数族矩阵：scale* 近零 / translate*
+       * 大位移 / rotateX·Y·3d 侧翻 90° / skewX·Y 90° 塌缩 /
+       * matrix·matrix3d 单轴近零+行列式近零+平移分量，
+       * 参数平衡提取后 numericVal 求值（calc/var 同判）。 */
+      for (const { name, args } of fnArgsList(v,
+          /\b(scale[xy3d]*|translate[xy3d]*|rotate[xyz3d]*|skew[xy]?|matrix3d|matrix|perspective)\(/g)) {
+        const parts = splitTopLevel(args);
+        if (name.startsWith('scale')) {
+          for (const t of parts) {
+            const nv = numericVal(t, vars);
+            if (nv && (nv.missing || nv.unparseable)) return true;
+            if (nv) {
+              const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
+              if (Math.abs(ratio) < FLOOR.scale) return true;
+            }
+          }
+        } else if (name.startsWith('translate')) {
+          for (const t of parts) {
+            if (displacementHides(numericVal(t, vars))) return true;
+          }
+        } else if (name === 'rotatex' || name === 'rotatey') {
+          if (angleNear90(numericVal(parts[0], vars))) return true;
+        } else if (name === 'rotate3d' && parts.length === 4) {
+          const ax = numericVal(parts[0], vars);
+          const ay = numericVal(parts[1], vars);
+          if (((ax && Math.abs(ax.n) > 0.5)
+              || (ay && Math.abs(ay.n) > 0.5))
+              && angleNear90(numericVal(parts[3], vars))) return true;
+        } else if (name.startsWith('skew')) {
+          for (const t of parts) {
+            if (angleNear90(numericVal(t, vars))) return true;
+          }
+        } else if (name === 'matrix' && parts.length >= 6) {
+          const ns = parts.map((t) => numericVal(t, vars));
+          if (ns.some((x) => x && (x.missing || x.unparseable))) {
+            return true;
+          }
+          const [a, b, c, d, e, f] = ns.map((x) => (x ? x.n : NaN));
+          if (Math.abs(a) < FLOOR.scale || Math.abs(d) < FLOOR.scale) {
+            return true;
+          }
+          if (Math.abs(a * d - b * c) < FLOOR.scale * FLOOR.scale) {
+            return true;
+          }
+          if (displacementHides({ n: e, cat: 'px' })
+              || displacementHides({ n: f, cat: 'px' })) return true;
+        } else if (name === 'matrix3d' && parts.length >= 16) {
+          const ns = parts.map((t) => numericVal(t, vars));
+          if (ns.some((x) => x && (x.missing || x.unparseable))) {
+            return true;
+          }
+          const at = (idx) => (ns[idx] ? ns[idx].n : NaN);
+          if (Math.abs(at(0)) < FLOOR.scale
+              || Math.abs(at(5)) < FLOOR.scale) return true;
+          if (displacementHides({ n: at(12), cat: 'px' })
+              || displacementHides({ n: at(13), cat: 'px' })) {
+            return true;
           }
         }
       }
-      /* matrix 单轴藏匿：a 或 d 任一近零（旧口径须双零才挡） */
-      const mx = v.match(/matrix\(\s*([+-]?[\d.e]+)\s*,\s*([+-]?[\d.e]+)\s*,\s*([+-]?[\d.e]+)\s*,\s*([+-]?[\d.e]+)/);
-      if (mx && (Math.abs(parseFloat(mx[1])) < FLOOR.scale
-          || Math.abs(parseFloat(mx[4])) < FLOOR.scale)) return true;
-      const mx3 = v.match(/matrix3d\(([^)]*)\)/);
-      if (mx3) {
-        const parts = mx3[1].split(',').map((x) => parseFloat(x));
-        if (Math.abs(parts[0]) < FLOOR.scale
-            || Math.abs(parts[5]) < FLOOR.scale) return true;
-      }
-      /* translate 大位移推出视口：px>=200 / %>=100 / vw·vh>=50；
-       * 合法居中 translateX(-50%) 不挡。 */
-      for (const m of v.matchAll(/translate[xy3d]*\(([^)]*)\)/g)) {
-        for (const t of m[1].split(',')) {
-          const nv = numericVal(t.trim(), vars);
-          if (!nv || nv.missing) continue;
-          if ((nv.unit === 'px' || nv.unit === 'em' || nv.unit === 'rem')
-              && Math.abs(nv.n) >= 200) return true;
-          if (nv.unit === '%' && Math.abs(nv.n) >= 100) return true;
-          if ((nv.unit === 'vw' || nv.unit === 'vh')
-              && Math.abs(nv.n) >= 50) return true;
-        }
-      }
       if (prop === 'translate') {
-        for (const t of v.split(/\s+/)) {
-          const nv = numericVal(t, vars);
-          if (nv && !nv.missing && Math.abs(nv.n) >= 200
-              && nv.unit !== '%') return true;
-          if (nv && !nv.missing && nv.unit === '%'
-              && Math.abs(nv.n) >= 100) return true;
+        for (const t of flatMaskTokens(layerTokens(v))) {
+          if (displacementHides(numericVal(t, vars))) return true;
         }
       }
     }
     if (prop === 'clip-path') {
-      const cm = val.match(/^(?:circle|ellipse)\(\s*([\d.]+)(px|%)?/);
-      if (cm && parseFloat(cm[1]) < (cm[2] === '%' ? 10 : FLOOR.boxPx)) return true;
-      const ins = val.match(/inset\(([^)]*)\)/);
-      if (ins && ins[1].split(/\s+/).some((t) => numVal(t) !== null
-          && t.endsWith('%') && numVal(t) >= 40)) return true;
-      if (/^polygon\(\s*0[^)]*\)$/.test(val)
-          && !/[1-9]/.test(val.replace(/polygon|0/g, ''))) return true;
+      /* R18 clip 族矩阵：circle/ellipse 半径近零、inset
+       * 对边内缩和达阈值（% 和≥80 / px 和≥32，inset(60px)
+       * 整段裁掉）、rect 零面积、xywh 宽高近零、polygon
+       * 全零点。 */
+      for (const { name, args } of fnArgsList(val,
+          /\b(circle|ellipse|inset|rect|xywh|polygon)\(/g)) {
+        const toks = flatMaskTokens(layerTokens(
+          args.replace(/\bat\b[\s\S]*$/, '')));
+        if (name === 'circle' || name === 'ellipse') {
+          for (const t of toks.slice(0, name === 'circle' ? 1 : 2)) {
+            const nv = numericVal(t, vars);
+            if (nv && ((nv.cat === 'pct' && nv.n < 10)
+                || (nv.cat === 'px' && nv.n < FLOOR.boxPx))) return true;
+          }
+        } else if (name === 'inset') {
+          const vals = toks.map((t) => numericVal(t, vars))
+            .filter((x) => x && !x.missing && !x.unparseable);
+          if (vals.length) {
+            const [t0, r0 = t0, b0 = t0, l0 = r0] = vals;
+            const pairHides = (x, y) => (x.cat === 'pct'
+                && y.cat === 'pct' && x.n + y.n >= 80)
+              || (x.cat === 'px' && y.cat === 'px' && x.n + y.n >= 32);
+            if (pairHides(t0, b0) || pairHides(l0, r0)) return true;
+          }
+        } else if (name === 'rect') {
+          const vals = toks.map((t) => numericVal(t, vars))
+            .filter((x) => x && !x.missing && !x.unparseable);
+          if (vals.length === 4) {
+            const [top, right, bottom, left] = vals;
+            if (bottom.n <= top.n || right.n <= left.n) return true;
+          }
+        } else if (name === 'xywh') {
+          const vals = toks.map((t) => numericVal(t, vars))
+            .filter((x) => x && !x.missing && !x.unparseable);
+          if (vals.length === 4
+              && (boxHides(vals[2]) || boxHides(vals[3]))) return true;
+        } else if (name === 'polygon') {
+          if (!/[1-9]/.test(args.replace(/0/g, ''))) return true;
+        }
+      }
     }
     if (prop === 'clip' && /rect\(\s*0(px)?[\s,]+0(px)?[\s,]+0(px)?[\s,]+0(px)?\s*\)/.test(val)) return true;
-    /* R17 离屏定位/大位移 margin：|offset| 达阈值即推出
-     * 视口藏匿。阈值口径与 translate/mask-position 同族：
-     * 长度 ≥200px（em/rem 按 16px 折算）、百分比 ≥100%、
-     * vw/vh/vmin/vmax ≥50。正常定位（left:50% 居中、
-     * inset:0、top:14px、margin:0 auto、margin-left:auto）
-     * 均在阈值内或非数值，放行。position 本身不判
-     * （absolute 是 HUD 正常布局），只判位移量。 */
-    if (OFFSET_PROPS.includes(prop) || MARGIN_PROPS.includes(prop)) {
+    /* R17/R18 离屏定位/大位移 margin/padding：displacementHides
+     * 分类阈值（px≥200 / %≥100 / 视口·容器≥50，单位全族
+     * 折算）。正常定位（left:50% 居中、inset:0、top:14px、
+     * margin:0 auto、padding:0 14px）均在阈值内或非数值
+     * 放行。position 本身不判，只判位移量。 */
+    if (OFFSET_PROPS.includes(prop) || MARGIN_PROPS.includes(prop)
+        || PADDING_PROPS.includes(prop)) {
       for (const t of flatMaskTokens(layerTokens(val))) {
-        const nv = numericVal(t, vars);
-        if (!nv || nv.missing) continue;
-        if ((nv.unit === 'px' || nv.unit === 'em'
-            || nv.unit === 'rem' || nv.unit === '')
-            && Math.abs(nv.n) >= 200) return true;
-        if (nv.unit === '%' && Math.abs(nv.n) >= 100) return true;
-        if ((nv.unit === 'vw' || nv.unit === 'vh'
-            || nv.unit === 'vmin' || nv.unit === 'vmax')
-            && Math.abs(nv.n) >= 50) return true;
+        if (displacementHides(numericVal(t, vars))) return true;
       }
     }
   }
@@ -1756,7 +2176,8 @@ function scanCss(css) {
    * possible 并集，不许只剩 'inherit' 一词把祖先藏匿值
    * 洗掉。同规则 inherit 在 ruleVars 处同口径并入。 */
   for (const [name, vals] of Object.entries(vars.__possible)) {
-    if ((vals.some((e) => e.val === 'inherit' || e.val === 'unset'))
+    if ((vals.some((e) => ['inherit', 'unset', 'revert',
+          'revert-layer'].includes(e.val)))
         && vars[name] !== undefined) {
       addPossible(vars.__possible, name, vars[name]);
     }
@@ -1835,9 +2256,9 @@ function scanCss(css) {
          * possible 并入 root 确定值 + 既有 possible，fallback
          * 原路径保留，三路任一藏匿即挡（:root{--o:0} +
          * #dh-kmh{--o:inherit;opacity:var(--o,1)} 实测藏匿）。
-         * initial/revert* 走 fallback 路径同保留 possible。 */
-        if ((d.val === 'inherit' || d.val === 'unset')
-            && vars[d.name] !== undefined) {
+         * initial 走 fallback；revert* 同 inherit 并入祖先。 */
+        if (['inherit', 'unset', 'revert', 'revert-layer']
+            .includes(d.val) && vars[d.name] !== undefined) {
           addPossible(ruleVars.__possible, d.name, vars[d.name]);
         }
         delete ruleVars[d.name];
@@ -2202,6 +2623,83 @@ function scanCss(css) {
     '#dh-kmh{margin:0 0 0 -9999px}',
     '#dh-kmh{position:absolute;inset:0 0 0 -9999px}',
     '#dh-kmh{left:9999px}',
+    /* R18-1 选择器漏已知 DOM：已知属性/结构伪类/命名空间/
+     * 祖先标签目标位全挡 */
+    '[data-freshness]{opacity:0}',
+    '[data-freshness=stale]{opacity:0}',
+    '[data-freshness="live"]{display:none}',
+    '[style]{opacity:0}',
+    '[title]{opacity:0}',
+    '[data-stage]{opacity:0}',
+    '*:first-child{opacity:0}',
+    ':first-child{opacity:0}',
+    ':nth-child(1){opacity:0}',
+    '*:last-of-type{visibility:hidden}',
+    ':hover{opacity:0}',
+    '*|b{opacity:0}',
+    '|b{display:none}',
+    '*|*{opacity:0}',
+    '[*|id]{opacity:0}',
+    '[|class]{opacity:0}',
+    'section{opacity:0}',
+    'main{opacity:0}',
+    '[data-freshness] b{opacity:0}',
+    ':first-child b{opacity:0}',
+    'section b{opacity:0}',
+    /* R18-2 transform 未清零：旋转侧翻/独立 rotate/matrix
+     * 平移与行列式/translate 视口单位/倾斜塌缩 */
+    '#dh-kmh{transform:rotateX(90deg)}',
+    '#dh-kmh{transform:rotateY(270deg)}',
+    '#dh-kmh{transform:rotate3d(1,0,0,90deg)}',
+    '#dh-kmh{rotate:x 90deg}',
+    '#dh-kmh{rotate:1 0 0 90deg}',
+    '#dh-kmh{transform:matrix(1,0,0,1,-9999,0)}',
+    '#dh-kmh{transform:matrix(1,1,1,1,0,0)}',
+    '#dh-kmh{transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,-9999,0,0,1)}',
+    '#dh-kmh{translate:-100vw}',
+    '#dh-kmh{transform:translateX(-100svw)}',
+    '#dh-kmh{transform:skewX(90deg)}',
+    '#dh-kmh{transform:skewY(90deg)}',
+    /* R18-3 单位/逻辑属性/值函数矩阵 */
+    '#dh-kmh{width:0.1vw}',
+    '#dh-kmh{inline-size:0}',
+    '#dh-kmh{block-size:0}',
+    '#dh-kmh{max-inline-size:0}',
+    '#dh-kmh{max-block-size:0px}',
+    '#dh-kmh{font-size:0.1ch}',
+    '#dh-kmh{font-size:0.1vw}',
+    '#dh-kmh{left:-999ch}',
+    '#dh-kmh{left:-100svw}',
+    '#dh-kmh{margin-left:-100dvw}',
+    '#dh-kmh{opacity:abs(0)}',
+    '#dh-kmh{opacity:round(down,0.1)}',
+    '#dh-kmh{opacity:mod(1,1)}',
+    '#dh-kmh{opacity:sign(0)}',
+    '#dh-kmh{opacity:calc(abs(0 - 0))}',
+    '#dh-kmh{filter:opacity(calc(0))}',
+    ':root{--f:0} #dh-kmh{filter:opacity(var(--f))}',
+    '#dh-kmh{filter:brightness(calc(0))}',
+    '#dh-kmh{filter:blur(calc(4px))}',
+    '#dh-kmh{color:rgb(255 255 255 / calc(0))}',
+    ':root{--a:0} #dh-kmh{color:rgb(255 255 255 / var(--a))}',
+    '#dh-kmh{clip-path:rect(0 0 0 0)}',
+    '#dh-kmh{clip-path:inset(60px)}',
+    '#dh-kmh{clip-path:xywh(0 0 0 0)}',
+    '#dh-kmh{letter-spacing:-1em}',
+    '#dh-kmh{line-height:0}',
+    '#dh-kmh{flex-basis:0;overflow:hidden}',
+    '#dh-kmh{flex:0 0 0;overflow:clip}',
+    '#dh-kmh{padding-left:9999px}',
+    /* R18-4 animation 拼装/停帧 + CSS-wide revert 拉祖先 */
+    '@keyframes hide{to{opacity:0}} #dh-kmh{animation:hide 1s;animation-fill-mode:forwards}',
+    '@keyframes hide{to{opacity:0}} #dh-kmh{animation-name:hide;animation-duration:1s;animation-fill-mode:forwards}',
+    '@keyframes hide{to{opacity:0}} #dh-kmh{animation:hide 1s -1s paused}',
+    '@keyframes hide{from{opacity:0}to{opacity:1}} #dh-kmh{animation:hide 1s paused}',
+    '@keyframes blink{50%{opacity:0}} #dh-kmh{animation:blink 1s -0.5s paused}',
+    '@keyframes hide{to{opacity:0}} #dh-kmh{animation:hide 1s -1s;animation-play-state:paused}',
+    ':root{--o:0} #dh-kmh{--o:revert;opacity:var(--o,1)}',
+    ':root{--o:0} #dh-kmh{--o:revert-layer;opacity:var(--o,1)}',
+    ':root{--o:0} #drive-hud{--o:revert} #dh-kmh{opacity:var(--o,1)}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -2378,6 +2876,44 @@ function scanCss(css) {
     '#dh-kmh{position:absolute;left:50%;top:14px;transform:translateX(-50%)}',
     '#dh-kmh{position:absolute;inset:0;margin:0 auto}',
     '#dh-kmh{margin-left:auto;margin-bottom:10px}',
+    /* R18-1 良性：非已知属性/非已知状态值/无关祖先伪类/
+     * 未知 class 祖先标签不误挡 */
+    '[href]{opacity:0}',
+    '[data-freshness=banana]{opacity:0}',
+    '.foo :first-child{opacity:0}',
+    '#other :first-child{opacity:0}',
+    '*|em{opacity:0}',
+    'section.foo{opacity:0}',
+    'main.foo{opacity:0}',
+    /* R18-2 良性：z 轴旋转/小角度侧翻/倾斜/透视不藏匿 */
+    '#dh-kmh{transform:rotate(90deg)}',
+    '#dh-kmh{transform:rotateX(45deg)}',
+    '#dh-kmh{rotate:90deg}',
+    '#dh-kmh{rotate:z 90deg}',
+    '#dh-kmh{transform:skewX(10deg)}',
+    '#dh-kmh{transform:perspective(600px)}',
+    '#dh-kmh{transform:matrix(1,0,0,1,10,0)}',
+    /* R18-3 良性：单位/逻辑/值函数正常值不误挡 */
+    '#dh-kmh{width:10vw;inline-size:120px;block-size:20px}',
+    '#dh-kmh{min-inline-size:0;font-size:1ch}',
+    '#dh-kmh{left:-10ch;margin-left:-2dvw}',
+    '#dh-kmh{opacity:abs(0.9)}',
+    '#dh-kmh{opacity:round(0.9)}',
+    '#dh-kmh{filter:opacity(calc(0.9)) blur(calc(1px))}',
+    '#dh-kmh{color:rgb(255 255 255 / calc(0.9))}',
+    '#dh-kmh{clip-path:rect(0 100px 20px 0)}',
+    '#dh-kmh{clip-path:inset(2px)}',
+    '#dh-kmh{letter-spacing:-1px;line-height:1.35}',
+    '#dh-kmh{flex-basis:0}',
+    '#dh-kmh{overflow:hidden}',
+    '#dh-kmh{padding:0 14px}',
+    /* R18-4 良性：longhand 被 shorthand 重置/paused 良性帧/
+     * paused 正延迟无 fill/revert 良性祖先不误挡 */
+    '@keyframes hide{to{opacity:0}} #dh-kmh{animation-fill-mode:forwards;animation:hide 1s}',
+    '@keyframes fade{from{opacity:0}to{opacity:1}} #dh-kmh{animation:fade 1s -0.5s paused}',
+    '@keyframes hide{to{opacity:0}} #dh-kmh{animation:hide 1s 1s paused}',
+    ':root{--o:0.9} #dh-kmh{--o:revert;opacity:var(--o,1)}',
+    ':root{--o:0.9} #dh-kmh{--o:revert-layer;opacity:var(--o,1)}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
@@ -2733,7 +3269,7 @@ window.__maskJudge = (ncs) => {
     pg.wait_for_timeout(900)
     # 最坏样本：长标签 + 大数值 + 多芯片 + 12 车道 + 占用 0 栅格
     INJECT = 'async () => {\n      const panel = await import(\'/tools/flowboard/js/vis/hud/HmiPanel.js\');\n      const model = await import(\'/tools/flowboard/js/vis/hud/HmiModel.js\');\n      const cells = btoa(String.fromCharCode(...Array.from({length: 96}, () => 1)));\n      const topo = { metrics: {\n        scene: { ego: {x:0,y:0,heading:0,speed:33,vx:33,vy:0,pitch:0.1,roll:-0.05},\n          lane:{width:3.5,count:12}, weather:\'fog\', lighting:\'night\', visibility_m:80,\n          perception_entities:[{type:\'car\',x:140,y:0,vx:5,vy:0,length:4.6}],\n          trajectory_path:[[0,0,7],[15,1,7],[30,2,6],[45,2,6]] },\n        behavior:{state:\'EMERGENCY\',target_speed:33,committed_lane:0,target_lane:11,\n          route_lane_goal:11,lane_count:12,left_ok:true,right_ok:false,left_gap:306.24,right_gap:3.24},\n        control_debug:{mode:\'MRM\',speed:33,target_speed:33,throttle:1,brake:1,steer:-1.5},\n        planning_debug:{active_scenario:\'VALET_PARKING\',active_stage:\'PARK_OUT\',driver_mode:\'NOA:ACTIVE\'},\n        occupancy:{grid_w:12,grid_h:8,cell_size_m:0.25,frame:\'body\',origin_x:0,origin_y:0,cells_b64:cells,occupied_cells:0,free_cells:96},\n        tor:{state:\'TOR_REQUESTED\',countdown_s:9.9},\n        odd:{in_odd:false,violations:[\'visibility\',\'loc_untrustworthy\',\'weather\'],visibility_m:80},\n        bev:{count:123}, l3_events:[\'mystery_event\'],\n      }};\n      window.__layoutTopo = topo;\n      panel.updateHmiPanel(document.getElementById(\'hmi-body\'),\n        model.buildHmiState(topo, \'live\'));\n      const set=(id,t,c,show)=>{const e=document.getElementById(id);\n        if(e){e.textContent=t; if(c)e.className=c; if(show)e.style.display=\'\';}};\n      set(\'dh-kmh\',\'252\'); set(\'dh-ms\',\'70.0 m/s\');\n      set(\'dh-target\',\'目标 252 km/h · 指令 252\');\n      set(\'dh-beh\',\'紧急\',\'dh-chip tone-bad\');\n      set(\'dh-ctl\',\'MRM 最小风险\',\'dh-chip tone-bad\');\n      set(\'dh-drv\',\'领航辅助·激活\',\'dh-chip dh-chip-dim dh-chip-secondary tone-info\',1);\n      set(\'dh-tor\',\'接管请求 (9.9s)\',\'dh-chip tone-bad\',1);\n      set(\'dh-incident\',\'未知关键事件\',\'dh-chip tone-warn\',1);\n      set(\'dh-tl\',\'信号 红 99s\',\'dh-chip tone-bad\',1);\n      set(\'dh-scenario-stage\',\'代客泊车 · 泊出\',\'dh-chip dh-chip-secondary tone-idle\',1);\n      set(\'dh-loc-mode\',\'GNSS 融合定位\',\'dh-chip tone-ok\',1);\n      set(\'dh-bev-count\',\'BEV: 123\',\'dh-chip dh-chip-dim tone-idle\',1);\n      set(\'dh-diag\',\'数据陈旧 1分51秒\',\'dh-diag-text tone-warn\');\n      set(\'dh-fresh\',\'最后已知 · 1分51秒\',\'dh-fresh tone-warn\',1);\n      set(\'dh-thr-val\',\'100%\'); set(\'dh-brk-val\',\'100%\');\n      set(\'dh-steer\',\'-86.0°\'); set(\'dh-att\',\'P +45.0° · R -45.0°\');\n      set(\'dh-mu\',\'μ=0.10\',\'dh-chip tone-warn\');\n      document.getElementById(\'dh-thr\').style.width=\'100%\';\n      document.getElementById(\'dh-brk\').style.width=\'100%\';\n      set(\'dh-risk\',\'碰撞风险\',\'dh-chip tone-bad\');\n      set(\'dh-src\',\'源: 感知\'); set(\'dh-gap\',\'123 m\');\n      set(\'dh-ttc\',\'>30 s\'); set(\'dh-lane\',\'L12/12\');\n      set(\'dh-odd\',\'超出 ODD\',\'dh-chip tone-bad\');\n      document.getElementById(\'dh-odd-items\').innerHTML =\n        \'<span class="tone-bad">能见度 80m</span><span class="tone-bad">定位不可信</span>\'\n        + \'<span class="tone-bad">天气超限</span><span class="tone-warn">夜间</span>\';\n      const hud=document.getElementById(\'drive-hud\');\n      hud.classList.remove(\'fresh-unknown\'); hud.classList.add(\'fresh-live\');\n    }'
-    MEASURE = "() => {\n          const crit = {};\n          document.querySelectorAll('.hmi-sec').forEach((e,i)=>{e.id='hmi-sec-'+i;});\n          for (const id of ['dh-kmh','dh-risk','dh-odd','dh-gap','dh-ttc','hmi-speed-kmh','hmi-risk','hmi-gap','hmi-ttc','hmi-alerts','hmi-sec-0','hmi-sec-1','hmi-sec-2','hmi-sec-3']) {\n            const e = document.getElementById(id);\n            if (!e) { crit[id] = null; continue; }\n            const b = e.getBoundingClientRect(); const cs = getComputedStyle(e);\n            let chainOpacity = 1, chainOk = true, node = e;\n            let maskAlpha = 1, maskImage = 'none', maskHide = false, maskDetail = '';\n            const alphaOf = (col) => { if (!col) return 1; let mm = /rgba\\(\\s*[\\d.]+,\\s*[\\d.]+,\\s*[\\d.]+,\\s*([\\d.]+)\\s*\\)/.exec(col); if (mm) return parseFloat(mm[1]); mm = /\\/\\s*([\\d.]+)(%?)\\s*\\)/.exec(col); if (mm) return mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1]); return 1; };\n            const colorAlpha = alphaOf(cs.color); const fillAlpha = alphaOf(cs.webkitTextFillColor || cs.color);\n            while (node && node !== document.body) {\n              const ncs = getComputedStyle(node);\n              chainOpacity *= parseFloat(ncs.opacity);\n              const filt = ncs.filter || ''; const fnum = (fn) => { const mm = new RegExp(fn + '\\\\(\\\\s*([\\\\d.]+)(%|px)?\\\\s*\\\\)').exec(filt); return mm ? parseFloat(mm[1]) * (mm[2] === '%' ? 0.01 : 1) : null; }; const fOp = fnum('opacity'), fBr = fnum('brightness'), fCt = fnum('contrast'), fBl = fnum('blur');\n              if (ncs.display === 'none' || ncs.visibility === 'hidden'\n                  || ncs.visibility === 'collapse'\n                  || parseFloat(ncs.fontSize) === 0\n                  || alphaOf(ncs.color) < 0.35\n                  || alphaOf(ncs.webkitTextFillColor || ncs.color) < 0.35\n                  || (fOp !== null && fOp < 0.35)\n                  || (fBr !== null && fBr < 0.35)\n                  || (fCt !== null && fCt < 0.35)\n                  || (fBl !== null && fBl >= 2)\n                  || parseFloat(ncs.textIndent) <= -100\n                  || (ncs.clipPath && ncs.clipPath !== 'none'\n                    && /inset\\(\\s*(5\\d|[6-9]\\d|100)%/.test(ncs.clipPath))) chainOk = false;\n              const mj = window.__maskJudge(ncs);\n              if (ncs.maskImage && ncs.maskImage !== 'none') {\n                maskImage = ncs.maskImage;\n              }\n              maskAlpha = Math.min(maskAlpha, mj.alpha);\n              if (mj.hide) { maskHide = true; maskDetail = mj.detail; }\n              if (maskAlpha < 0.35) chainOk = false;\n              if (maskHide) chainOk = false;\n              const tm = /matrix\\(([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+)/.exec(ncs.transform || '');\n              if (tm && (Math.abs(parseFloat(tm[1])) < 0.05 || Math.abs(parseFloat(tm[4])) < 0.05)) chainOk = false;\n              node = node.parentElement;\n            }\n            crit[id] = {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,\n              display:cs.display, visibility:cs.visibility, color:cs.color, filter:cs.filter, clipPath:cs.clipPath,\n              opacity:parseFloat(cs.opacity), chainOpacity, chainOk, fontPx:parseFloat(cs.fontSize), colorAlpha, fillAlpha, maskAlpha, maskImage, maskHide, maskDetail,\n              text: e.textContent.trim()};\n          }\n          const r = (id) => { const e = document.getElementById(id);\n            if (!e) return null; const b = e.getBoundingClientRect();\n            return {x: b.x, y: b.y, w: b.width, h: b.height,\n              right: b.right, display: getComputedStyle(e).display}; };\n          const odd = document.querySelector('.dh-odd');\n          const oddR = odd ? odd.getBoundingClientRect() : null;\n          // 列内不重叠：HUD 可见叶元素两两 rect 交叠面积\n          const leaves = [...document.querySelectorAll(\n            '#drive-hud .dh-chip, #drive-hud .dh-pedal-label,'\n            + ' #drive-hud .dh-pedal-val, #drive-hud .dh-pedals .dh-bar,'\n            + ' #drive-hud #dh-steer, #drive-hud #dh-att,'\n            + ' #drive-hud .dh-lead-grid > *, #drive-hud .dh-odd-items span,'\n            + ' #drive-hud #dh-kmh, #drive-hud #dh-ms, #drive-hud #dh-target,'\n            + ' #drive-hud #dh-src')]\n            .filter(e => { const cs = getComputedStyle(e); const b = e.getBoundingClientRect();\n              return cs.display !== 'none' && cs.visibility !== 'hidden'\n                && parseFloat(cs.opacity) > 0 && b.width > 0 && b.height > 0; })\n            .map(e => ({id: e.id || e.className + ':' + e.textContent.slice(0,8),\n              b: e.getBoundingClientRect()}));\n          const overlaps = [];\n          for (let i = 0; i < leaves.length; i++) {\n            for (let j = i + 1; j < leaves.length; j++) {\n              const a = leaves[i].b, c = leaves[j].b;\n              const ox = Math.min(a.right, c.right) - Math.max(a.x, c.x);\n              const oy = Math.min(a.bottom, c.bottom) - Math.max(a.y, c.y);\n              if (ox > 1 && oy > 1 && ox * oy > 4) {\n                overlaps.push(leaves[i].id + ' x ' + leaves[j].id\n                  + ' ' + Math.round(ox) + 'x' + Math.round(oy));\n              }\n            }\n          }\n          const secs = [...document.querySelectorAll('.hmi-sec')].map(e =>\n            ({sw: e.scrollWidth, cw: e.clientWidth,\n              h: Math.round(e.getBoundingClientRect().height)}));\n          const banner = document.getElementById('hmi-alerts');\n          const bb = banner ? banner.getBoundingClientRect() : null;\n          const lanes = document.querySelectorAll('.hmi-lane-box');\n          return {\n            innerW: window.innerWidth, innerH: window.innerHeight,\n            docSW: document.documentElement.scrollWidth,\n            hud: r('drive-hud'), crit, overlaps,\n            odd: oddR ? {w: oddR.width, right: oddR.right,\n              display: getComputedStyle(odd).display} : null,\n            secs,\n            banner: bb ? {w: Math.round(bb.width), h: Math.round(bb.height)} : null,\n            hmiW: (document.getElementById('hmi-body')||{}).clientWidth,\n            laneBoxes: lanes.length,\n            laneTarget: lanes.length ? lanes[lanes.length-1].className : '',\n            hmiSW: (document.getElementById('hmi-body')||{}).scrollWidth,\n            hmiCW: (document.getElementById('hmi-body')||{}).clientWidth,\n            pedalStyle: (() => { const g = document.querySelector('.dh-pedal-group');\n              const bar = document.querySelector('.dh-pedal-group .dh-bar');\n              const fill = document.getElementById('dh-thr');\n              const brk = document.getElementById('dh-brk');\n              if (!g || !bar || !fill) return null;\n              return { groupBg: getComputedStyle(g).backgroundColor,\n                groupBorder: getComputedStyle(g).borderTopColor,\n                trackBg: getComputedStyle(bar).backgroundColor,\n                thrBg: getComputedStyle(fill).backgroundImage,\n                brkBg: brk ? getComputedStyle(brk).backgroundImage : '',\n                labelColor: getComputedStyle(g.querySelector('.dh-pedal-label')).color }; })(),\n            pedalGroups: [...document.querySelectorAll('.dh-pedal-group')]\n              .filter(g => getComputedStyle(g).display !== 'none')\n              .map(g => { const b = g.getBoundingClientRect();\n                return {x:b.x, right:b.right, y:b.y, bottom:b.bottom,\n                  text:g.textContent.trim()}; }),\n            diag: (() => { const e = document.getElementById('dh-diag');\n              if (!e) return null; const cs = getComputedStyle(e);\n              return {cls:e.className, font:parseFloat(cs.fontSize),\n                parent:e.parentElement ? e.parentElement.className : '',\n                text:e.textContent.trim(),\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            fresh: (() => { const e = document.getElementById('dh-fresh');\n              if (!e) return null; const b = e.getBoundingClientRect();\n              return {text:e.textContent.trim(), w:b.width, h:b.height,\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            secGaps: [...document.querySelectorAll('.hmi-sec')].map(sec => {\n              const kids = [...sec.children].filter(k => {\n                const b = k.getBoundingClientRect();\n                return getComputedStyle(k).display !== 'none' && b.height > 0; });\n              let maxGap = 0;\n              for (let i = 1; i < kids.length; i++) {\n                const gap = kids[i].getBoundingClientRect().top\n                  - kids[i-1].getBoundingClientRect().bottom;\n                if (gap > maxGap) maxGap = gap;\n              }\n              return Math.round(maxGap); }),\n            occCanvasH: Math.round((document.getElementById('hmi-occ-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trajCanvasH: Math.round((document.getElementById('hmi-traj-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trunc: (() => { const one = (id) => { const e = document.getElementById(id); return e ? {text: e.textContent.trim(), sw: e.scrollWidth, cw: e.clientWidth, truncated: e.scrollWidth > e.clientWidth + 1} : null; }; return {key: one('hmi-key-surfaces'), summary: one('hmi-alert-summary'), chips: [...document.querySelectorAll('.hmi-alert-chip')].map(e => ({text: e.textContent.trim(), sw: e.scrollWidth, cw: e.clientWidth, truncated: e.scrollWidth > e.clientWidth + 1}))}; })(),\n          };\n        }"
+    MEASURE = "() => {\n          const crit = {};\n          document.querySelectorAll('.hmi-sec').forEach((e,i)=>{e.id='hmi-sec-'+i;});\n          for (const id of ['dh-kmh','dh-risk','dh-odd','dh-gap','dh-ttc','hmi-speed-kmh','hmi-risk','hmi-gap','hmi-ttc','hmi-alerts','hmi-sec-0','hmi-sec-1','hmi-sec-2','hmi-sec-3']) {\n            const e = document.getElementById(id);\n            if (!e) { crit[id] = null; continue; }\n            const b = e.getBoundingClientRect(); const cs = getComputedStyle(e);\n            let chainOpacity = 1, chainOk = true, node = e;\n            let maskAlpha = 1, maskImage = 'none', maskHide = false, maskDetail = '';\n            const alphaOf = (col) => { if (!col) return 1; let mm = /rgba\\(\\s*[\\d.]+,\\s*[\\d.]+,\\s*[\\d.]+,\\s*([\\d.]+)\\s*\\)/.exec(col); if (mm) return parseFloat(mm[1]); mm = /\\/\\s*([\\d.]+)(%?)\\s*\\)/.exec(col); if (mm) return mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1]); return 1; };\n            const colorAlpha = alphaOf(cs.color); const fillAlpha = alphaOf(cs.webkitTextFillColor || cs.color);\n            while (node && node !== document.body) {\n              const ncs = getComputedStyle(node);\n              chainOpacity *= parseFloat(ncs.opacity);\n              const filt = ncs.filter || ''; const fnum = (fn) => { const mm = new RegExp(fn + '\\\\(\\\\s*([\\\\d.]+)(%|px)?\\\\s*\\\\)').exec(filt); return mm ? parseFloat(mm[1]) * (mm[2] === '%' ? 0.01 : 1) : null; }; const fOp = fnum('opacity'), fBr = fnum('brightness'), fCt = fnum('contrast'), fBl = fnum('blur');\n              if (ncs.display === 'none' || ncs.visibility === 'hidden'\n                  || ncs.visibility === 'collapse'\n                  || parseFloat(ncs.fontSize) === 0\n                  || alphaOf(ncs.color) < 0.35\n                  || alphaOf(ncs.webkitTextFillColor || ncs.color) < 0.35\n                  || (fOp !== null && fOp < 0.35)\n                  || (fBr !== null && fBr < 0.35)\n                  || (fCt !== null && fCt < 0.35)\n                  || (fBl !== null && fBl >= 2)\n                  || parseFloat(ncs.textIndent) <= -100\n                  || (ncs.clipPath && ncs.clipPath !== 'none'\n                    && /inset\\(\\s*(5\\d|[6-9]\\d|100)%/.test(ncs.clipPath))) chainOk = false;\n              const mj = window.__maskJudge(ncs);\n              if (ncs.maskImage && ncs.maskImage !== 'none') {\n                maskImage = ncs.maskImage;\n              }\n              maskAlpha = Math.min(maskAlpha, mj.alpha);\n              if (mj.hide) { maskHide = true; maskDetail = mj.detail; }\n              if (maskAlpha < 0.35) chainOk = false;\n              if (maskHide) chainOk = false;\n              const tm = /matrix\\(([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+)/.exec(ncs.transform || '');\n              if (tm && (Math.abs(parseFloat(tm[1])) < 0.05 || Math.abs(parseFloat(tm[4])) < 0.05)) chainOk = false;\n              node = node.parentElement;\n            }\n            crit[id] = {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,\n              display:cs.display, visibility:cs.visibility, color:cs.color, filter:cs.filter, clipPath:cs.clipPath,\n              opacity:parseFloat(cs.opacity), chainOpacity, chainOk, fontPx:parseFloat(cs.fontSize), colorAlpha, fillAlpha, maskAlpha, maskImage, maskHide, maskDetail,\n              text: e.textContent.trim()};\n          }\n          const r = (id) => { const e = document.getElementById(id);\n            if (!e) return null; const b = e.getBoundingClientRect();\n            return {x: b.x, y: b.y, w: b.width, h: b.height,\n              right: b.right, display: getComputedStyle(e).display}; };\n          const odd = document.querySelector('.dh-odd');\n          const oddR = odd ? odd.getBoundingClientRect() : null;\n          // 列内不重叠：HUD 可见叶元素两两 rect 交叠面积\n          const leaves = [...document.querySelectorAll(\n            '#drive-hud .dh-chip, #drive-hud .dh-pedal-label,'\n            + ' #drive-hud .dh-pedal-val, #drive-hud .dh-pedals .dh-bar,'\n            + ' #drive-hud #dh-steer, #drive-hud #dh-att,'\n            + ' #drive-hud .dh-lead-grid > *, #drive-hud .dh-odd-items span,'\n            + ' #drive-hud #dh-kmh, #drive-hud #dh-ms, #drive-hud #dh-target,'\n            + ' #drive-hud #dh-src')]\n            .filter(e => { const cs = getComputedStyle(e); const b = e.getBoundingClientRect();\n              return cs.display !== 'none' && cs.visibility !== 'hidden'\n                && parseFloat(cs.opacity) > 0 && b.width > 0 && b.height > 0; })\n            .map(e => ({id: e.id || e.className + ':' + e.textContent.slice(0,8),\n              b: e.getBoundingClientRect()}));\n          const overlaps = [];\n          for (let i = 0; i < leaves.length; i++) {\n            for (let j = i + 1; j < leaves.length; j++) {\n              const a = leaves[i].b, c = leaves[j].b;\n              const ox = Math.min(a.right, c.right) - Math.max(a.x, c.x);\n              const oy = Math.min(a.bottom, c.bottom) - Math.max(a.y, c.y);\n              if (ox > 1 && oy > 1 && ox * oy > 4) {\n                overlaps.push(leaves[i].id + ' x ' + leaves[j].id\n                  + ' ' + Math.round(ox) + 'x' + Math.round(oy));\n              }\n            }\n          }\n          const secs = [...document.querySelectorAll('.hmi-sec')].map(e =>\n            ({sw: e.scrollWidth, cw: e.clientWidth,\n              h: Math.round(e.getBoundingClientRect().height)}));\n          const banner = document.getElementById('hmi-alerts');\n          const bb = banner ? banner.getBoundingClientRect() : null;\n          const lanes = document.querySelectorAll('.hmi-lane-box');\n          return {\n            innerW: window.innerWidth, innerH: window.innerHeight,\n            docSW: document.documentElement.scrollWidth,\n            hud: r('drive-hud'), crit, overlaps,\n            odd: oddR ? {w: oddR.width, right: oddR.right,\n              display: getComputedStyle(odd).display} : null,\n            secs,\n            banner: bb ? {w: Math.round(bb.width), h: Math.round(bb.height)} : null,\n            hmiW: (document.getElementById('hmi-body')||{}).clientWidth,\n            laneBoxes: lanes.length,\n            laneTarget: lanes.length ? lanes[lanes.length-1].className : '',\n            hmiSW: (document.getElementById('hmi-body')||{}).scrollWidth,\n            hmiCW: (document.getElementById('hmi-body')||{}).clientWidth,\n            pedalStyle: (() => { const g = document.querySelector('.dh-pedal-group');\n              const bar = document.querySelector('.dh-pedal-group .dh-bar');\n              const fill = document.getElementById('dh-thr');\n              const brk = document.getElementById('dh-brk');\n              if (!g || !bar || !fill) return null;\n              return { groupBg: getComputedStyle(g).backgroundColor,\n                groupBorder: getComputedStyle(g).borderTopColor,\n                trackBg: getComputedStyle(bar).backgroundColor,\n                thrBg: getComputedStyle(fill).backgroundImage,\n                brkBg: brk ? getComputedStyle(brk).backgroundImage : '',\n                labelColor: getComputedStyle(g.querySelector('.dh-pedal-label')).color }; })(),\n            pedalGroups: [...document.querySelectorAll('.dh-pedal-group')]\n              .filter(g => getComputedStyle(g).display !== 'none')\n              .map(g => { const b = g.getBoundingClientRect();\n                return {x:b.x, right:b.right, y:b.y, bottom:b.bottom,\n                  text:g.textContent.trim()}; }),\n            diag: (() => { const e = document.getElementById('dh-diag');\n              if (!e) return null; const cs = getComputedStyle(e);\n              return {cls:e.className, font:parseFloat(cs.fontSize),\n                parent:e.parentElement ? e.parentElement.className : '',\n                text:e.textContent.trim(),\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            fresh: (() => { const e = document.getElementById('dh-fresh');\n              if (!e) return null; const b = e.getBoundingClientRect();\n              return {text:e.textContent.trim(), w:b.width, h:b.height,\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            secGaps: [...document.querySelectorAll('.hmi-sec')].map(sec => {\n              const kids = [...sec.children].filter(k => {\n                const b = k.getBoundingClientRect();\n                return getComputedStyle(k).display !== 'none' && b.height > 0; });\n              let maxGap = 0;\n              for (let i = 1; i < kids.length; i++) {\n                const gap = kids[i].getBoundingClientRect().top\n                  - kids[i-1].getBoundingClientRect().bottom;\n                if (gap > maxGap) maxGap = gap;\n              }\n              return Math.round(maxGap); }),\n            occCanvasH: Math.round((document.getElementById('hmi-occ-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trajCanvasH: Math.round((document.getElementById('hmi-traj-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trunc: (() => { const one = (id) => { const e = document.getElementById(id); return e ? {text: e.textContent.trim(), sw: e.scrollWidth, cw: e.clientWidth, truncated: e.scrollWidth > e.clientWidth + 1} : null; }; return {key: one('hmi-key-surfaces'), summary: one('hmi-alert-summary'), target: one('dh-target'), chips: [...document.querySelectorAll('.hmi-alert-chip')].map(e => ({text: e.textContent.trim(), sw: e.scrollWidth, cw: e.clientWidth, truncated: e.scrollWidth > e.clientWidth + 1}))}; })(),\n          };\n        }"
     pg.evaluate(INJECT)
     pg.wait_for_timeout(300)
     for w in (1920, 1440, 1180, 1024, 900, 768, 640, 480, 375):
@@ -3024,6 +3560,14 @@ for (const w of [1920, 1440, 1180, 1024, 900, 768, 640, 480, 375]) {
   ok(`${w} R4 freshness age complete not truncated`,
     !!m.fresh && m.fresh.text.includes('1分51秒') && !m.fresh.truncated
     && m.fresh.h > 0);
+  /* R18 E1 dh-target 纳入截断探针：1920/900 双宽目标行
+   * 指令值全显不 ellipsis（最坏样本 目标 252 km/h · 指令 252） */
+  if (w === 1920 || w === 900) {
+    const tg = (m.trunc || {}).target;
+    ok(`${w} R18 dh-target command value fully shown `
+      + JSON.stringify(tg),
+      !!tg && !tg.truncated && tg.text.includes('指令 252'));
+  }
   for (const id of CRITICAL) {
     const c = m.crit[id];
     ok(`${w} R5 #${id} computed color/filter/clip-path not hiding`,
