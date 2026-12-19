@@ -15,7 +15,7 @@
  *    不许陈旧数据继续报「居中正常 / 辅助驾驶仅告警」绿字。
  */
 
-import { headingBetweenPoints } from './vis/math/Coord.js';
+import { headingBetweenPoints, forwardENU } from './vis/math/Coord.js';
 
 // ── 严格数字 ──────────────────────────────────────────────────────
 export function strictNum(v) {
@@ -66,6 +66,40 @@ export var PERF_TIER_LABELS = Object.assign(Object.create(null), {
 
 export function normalizePerfTier(tier) {
   return PERF_TIERS.indexOf(tier) >= 0 ? tier : null;
+}
+
+/**
+ * 保存档恢复判读（R2）：恢复保存档不得暂停 PHM（否则回访用户自动
+ * 降档永久失效）；软件渲染时保存的高/中档不得越保护线（启动已降
+ * low，恢复 high 会顶掉帧率保护）。返回 {tier, source, text}，
+ * tier=null 表示保持当前档不恢复。
+ */
+export function perfTierRestoreDecision(savedTier, opts) {
+  var o = isObj(opts) ? opts : {};
+  var saved = normalizePerfTier(savedTier);
+  var current = normalizePerfTier(o.currentTier) || 'medium';
+  if (!saved) return { tier: null, source: 'manual', text: '' };
+  if (o.softwareRenderer === true && (saved === 'high' || saved === 'medium')) {
+    return {
+      tier: null, source: 'software',
+      text: '软件渲染帧率保护：已保持' + PERF_TIER_LABELS[current] +
+        '，未恢复保存的' + PERF_TIER_LABELS[saved] + '（可手动改档）',
+    };
+  }
+  return {
+    tier: saved, source: 'manual',
+    text: '画质：' + PERF_TIER_LABELS[saved] + '（已恢复保存档，自动降档保护仍开启）',
+  };
+}
+
+/** 请求序号守卫：快速连改时过期响应不许写状态（环境同步竞态）。 */
+export function createSeqGuard() {
+  var seq = 0;
+  return {
+    next: function () { seq += 1; return seq; },
+    isCurrent: function (n) { return n === seq; },
+    current: function () { return seq; },
+  };
 }
 
 /** 档位状态行文案：自动降档必须说清是帧率保护降的，不是用户选的。 */
@@ -138,10 +172,27 @@ export function minimapEgoState(store) {
     x: x, y: y,
     heading: heading,
     hasHeading: heading !== null,
-    /** 车头朝上时正北（ENU +y）在小地图上的方向角（canvas 弧度，
-     *  0=向右，顺时针为正）：北向相对车头顺时针转 -heading-90°。 */
-    northAngleRad: heading === null ? null : (-heading - Math.PI / 2),
+    /** 车头朝上投影下正北（ENU +y）的 canvas 向量：canvas x 沿车体
+     *  右向、y 与车头反向。heading=0（朝东）→ (-1,0) 北在左；
+     *  heading=π/2（朝北）→ (0,-1) 北在上。旧公式 -heading-π/2 再
+     *  当 ENU 角喂 forwardENU 错了 90°（R2 硬伤）。 */
+    northCanvas: heading === null ? null
+      : (function () {
+          var f = forwardENU(heading);
+          return { x: -f[0], y: -f[1] };
+        })(),
   };
+}
+
+/** 实体类别：真实 type 是 car/suv/truck/pedestrian 等，不许只认
+ *  'vehicle' 让车辆点全灰（R2 P1）。 */
+export function minimapEntityKind(type) {
+  var t = typeof type === 'string' ? type.toLowerCase() : '';
+  if (t === 'pedestrian' || t === 'person' || t === 'walker') return 'pedestrian';
+  if (['car', 'suv', 'truck', 'vehicle', 'bus', 'van', 'ego'].indexOf(t) >= 0) {
+    return 'vehicle';
+  }
+  return 'other';
 }
 
 /** 小地图实体过滤：坐标非真数字的实体不画（NaN 点会污染整帧路径）。 */
@@ -152,19 +203,51 @@ export function minimapEntities(store) {
     if (!isObj(e)) return;
     var x = strictNum(e.x), y = strictNum(e.y);
     if (x === null || y === null) return;
-    out.push({ x: x, y: y, type: typeof e.type === 'string' ? e.type : '' });
+    out.push({ x: x, y: y, type: typeof e.type === 'string' ? e.type : '',
+      kind: minimapEntityKind(e.type) });
   });
   return out;
 }
 
 /** 小地图标签随新鲜度走：陈旧/断连/演示不许只写「地图」装实时。 */
-export function minimapLabelText(freshnessState) {
-  var base = '小地图 ±120m';
+export function minimapLabelText(freshnessState, rangeM) {
+  var r = strictNum(rangeM);
+  if (r === null || r <= 0) r = 120;
+  // canvas 220×160：纵向半幅 = range，横向半幅 = range×220/160
+  var base = '小地图 纵±' + Math.round(r) + ' 横±' + Math.round(r * 1.375) + 'm';
+  if (freshnessState === 'live') return base;
   if (freshnessState === 'stale') return base + ' · 最后已知';
   if (freshnessState === 'disconnected') return base + ' · 已断开';
-  if (freshnessState === 'unknown') return base + ' · 校验中';
   if (freshnessState === 'demo') return base + ' · 演示';
-  return base;
+  // unknown / undefined / 非法一律带「校验中」限定，不许无限定装实时
+  return base + ' · 校验中';
+}
+
+/** 图层读回判读：getter 缺失/抛错/返回非布尔 = 未知，不许默认开。 */
+export function readbackLayerState(visApp, layer) {
+  var key = normalizeVisLayer(layer);
+  if (!key || !visApp || typeof visApp.getLayerVisibility !== 'function') {
+    return { known: false, on: null };
+  }
+  var v;
+  try { v = visApp.getLayerVisibility(key); } catch (_) {
+    return { known: false, on: null };
+  }
+  return typeof v === 'boolean'
+    ? { known: true, on: v } : { known: false, on: null };
+}
+
+/** 感知源读回判读：getter 缺失/抛错/非法 = 未知，不许默认 Diff。 */
+export function readbackPerceptionState(visApp) {
+  if (!visApp || typeof visApp.getPerceptionMode !== 'function') {
+    return { known: false, mode: null };
+  }
+  var v;
+  try { v = visApp.getPerceptionMode(); } catch (_) {
+    return { known: false, mode: null };
+  }
+  var m = normalizePerceptionMode(v);
+  return m ? { known: true, mode: m } : { known: false, mode: null };
 }
 
 // ── F1-C6：事故时间线 ─────────────────────────────────────────────
@@ -177,13 +260,25 @@ var INCIDENT_CATEGORIES = Object.assign(Object.create(null), {
 });
 
 export function incidentCategory(type) {
-  var t = typeof type === 'string' ? type.toLowerCase() : '';
-  if (t.indexOf('collision') >= 0) return 'collision';
-  if (t.indexOf('departure') >= 0) return 'departure';
-  if (t.indexOf('mrm') >= 0) return 'mrm';
-  if (t.indexOf('tor') >= 0) return 'tor';
+  // 词界判读：monitor/restore/torque 含 tor 子串不许误判 TOR（R2 P1）
+  var tokens = (typeof type === 'string' ? type.toLowerCase() : '')
+    .split(/[^a-z0-9]+/).filter(Boolean);
+  function has() {
+    for (var i = 0; i < arguments.length; i++) {
+      if (tokens.indexOf(arguments[i]) >= 0) return true;
+    }
+    return false;
+  }
+  if (has('collision', 'crash')) return 'collision';
+  if (has('departure', 'offroad')) return 'departure';
+  if (has('mrm')) return 'mrm';
+  if (has('tor', 'takeover')) return 'tor';
   return 'other';
 }
+
+var INCIDENT_SEVERITY = Object.assign(Object.create(null), {
+  collision: 4, departure: 3, mrm: 3, tor: 2, other: 1,
+});
 
 function incidentEventTime(ev) {
   var t = strictNum(ev.t_s);
@@ -196,14 +291,25 @@ function incidentEventTime(ev) {
  * 归一化 /api/incident/trace 载荷。脏数据（events 非数组、条目非对象、
  * type 非字符串、verdicts 混入非字符串、时间 NaN）一律降级为可呈现的
  * 空/未知，不许渲染层抛错把整个 updateAll 带崩。
- * 时间口径：事件 t_s 与 timing_samples.t 同为「仿真秒」；轴范围取
- * 样本与事件的并集并外扩，保证每个标记都落在轴内且位置真实。
+ *
+ * 时间口径（R2 逐事件判读，旧版只看 eventMin 被混钟载荷绕过）：
+ *  - timing_samples.t 是场景内相对秒，定义相对窗口。
+ *  - 事件逐个分类：落在相对窗口 +300s 容差内 = relative；远超 =
+ *    absolute（绝对仿真时钟，如 tor t_s=588444.9）。容差 300s：场景
+ *    事件晚于最后样本几分钟仍可信为相对，晚几千秒必是另一口径。
+ *  - 无样本时量级判据：事件最小时间 >86400s（一天）判 absolute；
+ *    否则 relative 且轴从事件窗口建（不从 0 拉爆）。
+ *  - displaySec 是上轴坐标：relative 事件用原秒；absolute 组保间隔
+ *    平移到相对窗口之后（mixed）或相对首事件（纯 absolute），标记
+ *    永远落轴内且组内间隔真实；跨口径间隔不冒充真实（轴中标明）。
+ *  - incident.at_s 不并入轴（口径不明会拉爆），只暴露字段。
  */
 export function normalizeIncidentTrace(trace) {
   var empty = {
     hasContent: false, hasIncident: false, status: 'pass',
     events: [], verdicts: [], incidentType: null,
     tMin: 0, tMax: 0, span: 1, timeBase: 'relative', firstEventSec: null,
+    firstDisplaySec: null, primaryEvent: null, incidentAtSec: null,
     signature: 'empty',
     primaryVerdict: '', eventCount: 0,
   };
@@ -211,7 +317,7 @@ export function normalizeIncidentTrace(trace) {
 
   var rawEvents = Array.isArray(trace.events) ? trace.events : [];
   var events = [];
-  rawEvents.forEach(function (ev) {
+  rawEvents.forEach(function (ev, idx) {
     if (!isObj(ev)) return;
     var type = typeof ev.type === 'string' && ev.type ? ev.type : 'event';
     var cat = incidentCategory(type);
@@ -223,12 +329,15 @@ export function normalizeIncidentTrace(trace) {
       label: meta.label,
       icon: meta.icon,
       tone: meta.tone,
+      severity: INCIDENT_SEVERITY[cat],
       tSec: t,
+      displaySec: null,
+      clock: t === null ? 'unknown' : 'relative',
       state: typeof ev.state === 'string' ? ev.state : '',
       reason: typeof ev.reason === 'string' ? ev.reason : '',
+      key: type + '@' + (t === null ? '?' : t) + '#' + idx,
     });
   });
-  // 有时间的按时间升序；无时间的沉底（不许冒充 t=0 的事件）
   events.sort(function (a, b) {
     if (a.tSec === null && b.tSec === null) return 0;
     if (a.tSec === null) return 1;
@@ -237,60 +346,99 @@ export function normalizeIncidentTrace(trace) {
   });
 
   var incident = isObj(trace.incident) ? trace.incident : null;
-  var incidentType = incident && typeof incident.type === 'string' ? incident.type : null;
+  var incidentType = incident && typeof incident.type === 'string' && incident.type
+    ? incident.type : null;
+  var incidentAtSec = incident ? strictNum(incident.at_s) : null;
+  // incident:{} 空对象不算事故（R2）：要有类型/时刻/原因之一
+  var incidentValid = !!incident && (!!incidentType || incidentAtSec !== null ||
+    (typeof incident.reason === 'string' && !!incident.reason));
   var verdicts = (Array.isArray(trace.verdicts) ? trace.verdicts : [])
     .filter(function (v) { return typeof v === 'string' && v; });
   var summary = isObj(trace.summary) ? trace.summary : {};
-  var hasIncident = !!incident || summary.has_incident === true;
+  var hasIncident = incidentValid || summary.has_incident === true;
   var status = summary.status === 'fail' ||
     verdicts.some(function (v) { return v.indexOf('❌') >= 0; }) ? 'fail' : 'pass';
 
-  // 时间轴范围：样本 t 是场景内相对秒，事件 t_s 可能是绝对仿真时钟
-  // （tor_manager 实测 588444.9s vs 样本 0–8s）。两口径混算会把轴
-  // 拉爆、标记全挤右缘。检测到事件时间远在样本范围之外时，轴只按
-  // 事件窗口建，展示时间改为相对首事件的 +Xs（timeBase='absolute'）。
   var sampleTimes = [];
-  (Array.isArray(trace.timing_samples) ? trace.timing_samples : []).forEach(function (s) {
-    var t = isObj(s) ? strictNum(s.t) : null;
+  (Array.isArray(trace.timing_samples) ? trace.timing_samples : []).forEach(function (sm) {
+    var t = isObj(sm) ? strictNum(sm.t) : null;
     if (t !== null) sampleTimes.push(t);
   });
-  var eventTimes = [];
-  events.forEach(function (e) { if (e.tSec !== null) eventTimes.push(e.tSec); });
-  if (incident) {
-    var at = strictNum(incident.at_s);
-    if (at !== null) eventTimes.push(at);
-  }
+  var sampleMin = sampleTimes.length ? Math.min.apply(null, sampleTimes) : null;
   var sampleMax = sampleTimes.length ? Math.max.apply(null, sampleTimes) : null;
-  var eventMin = eventTimes.length ? Math.min.apply(null, eventTimes) : null;
-  var absoluteClock = sampleMax !== null && eventMin !== null &&
-    eventMin > sampleMax + 3600;
-  var times = absoluteClock ? eventTimes : sampleTimes.concat(eventTimes);
-  var tMin = times.length ? Math.min.apply(null, times) : 0;
-  var tMax = times.length ? Math.max.apply(null, times) : 0;
-  if (absoluteClock) {
-    var pad = Math.max(5, (tMax - tMin) * 0.1);
+
+  var timed = events.filter(function (e) { return e.tSec !== null; });
+  var eventMin = timed.length
+    ? Math.min.apply(null, timed.map(function (e) { return e.tSec; })) : null;
+
+  // 逐事件口径分类
+  timed.forEach(function (e) {
+    if (sampleMax !== null) {
+      e.clock = e.tSec > sampleMax + 300 ? 'absolute' : 'relative';
+    } else {
+      e.clock = eventMin !== null && eventMin > 86400 ? 'absolute' : 'relative';
+    }
+  });
+  var relEvents = timed.filter(function (e) { return e.clock === 'relative'; });
+  var absEvents = timed.filter(function (e) { return e.clock === 'absolute'; });
+  var timeBase = absEvents.length && (relEvents.length || sampleTimes.length)
+    ? 'mixed' : (absEvents.length ? 'absolute' : 'relative');
+
+  var relMax = sampleMax;
+  relEvents.forEach(function (e) {
+    relMax = relMax === null ? e.tSec : Math.max(relMax, e.tSec);
+  });
+  var absMin = absEvents.length
+    ? Math.min.apply(null, absEvents.map(function (e) { return e.tSec; })) : null;
+  relEvents.forEach(function (e) { e.displaySec = e.tSec; });
+  absEvents.forEach(function (e) {
+    e.displaySec = timeBase === 'mixed'
+      ? (relMax === null ? 0 : relMax) + 1 + (e.tSec - absMin)
+      : (e.tSec - absMin);
+  });
+
+  var axisTimes = sampleTimes.concat(
+    timed.map(function (e) { return e.displaySec; }));
+  var tMin = axisTimes.length ? Math.min.apply(null, axisTimes) : 0;
+  var tMax = axisTimes.length ? Math.max.apply(null, axisTimes) : 0;
+  if (timeBase === 'absolute') {
+    var pad = Math.max(2, (tMax - tMin) * 0.08);
     tMin -= pad; tMax += pad;
+  } else if (timeBase === 'mixed') {
+    // 左端锚定相对窗口起点，不许 pad 出负秒
+    tMax += Math.max(2, (tMax - tMin) * 0.08);
   }
-  if (tMax - tMin < 1) { tMax = tMin + 1; } // 单点事件也要有可读的轴
+  if (tMax - tMin < 1) { tMax = tMin + 1; }
 
   var primary = verdicts.filter(function (v) { return v.indexOf('❌') >= 0; })[0] ||
     verdicts[0] || '';
-  var signature = [incidentType || '', status, events.length]
+  var primaryEvent = null;
+  events.forEach(function (e) {
+    if (!primaryEvent || e.severity > primaryEvent.severity) primaryEvent = e;
+  });
+  var signature = [incidentType || '', status, events.length, primary]
     .concat(events.map(function (e) {
       return e.type + '@' + (e.tSec === null ? '?' : e.tSec.toFixed(2)) +
-        (e.state ? ':' + e.state : '');
+        (e.state ? ':' + e.state : '') +
+        (e.reason ? ':' + e.reason : '');
     })).join('|');
 
   return {
-    hasContent: events.length > 0 || hasIncident,
+    // fail 判词即使无 events 也必须可见，不许被空态吞（R2）
+    hasContent: events.length > 0 || hasIncident || status === 'fail',
     hasIncident: hasIncident,
     status: status,
     events: events,
     verdicts: verdicts,
     incidentType: incidentType,
+    incidentAtSec: incidentAtSec,
     tMin: tMin, tMax: tMax, span: tMax - tMin,
-    timeBase: absoluteClock ? 'absolute' : 'relative',
-    firstEventSec: eventMin,
+    timeBase: timeBase,
+    firstEventSec: absMin !== null ? absMin : eventMin,
+    firstDisplaySec: timed.length
+      ? Math.min.apply(null, timed.map(function (e) { return e.displaySec; }))
+      : null,
+    primaryEvent: primaryEvent,
     signature: signature,
     primaryVerdict: primary,
     eventCount: events.length,
@@ -299,8 +447,11 @@ export function normalizeIncidentTrace(trace) {
 
 /** 事件在时间轴上的百分比位置；无时间返回 null（不画假标记）。 */
 export function incidentEventPct(model, ev) {
-  if (!model || !ev || ev.tSec === null || ev.tSec === undefined) return null;
-  var pct = ((ev.tSec - model.tMin) / model.span) * 100;
+  if (!model || !ev) return null;
+  var d = strictNum(ev.displaySec);
+  if (d === null) d = strictNum(ev.tSec);
+  if (d === null) return null;
+  var pct = ((d - model.tMin) / model.span) * 100;
   return Math.max(0, Math.min(100, pct));
 }
 
@@ -323,11 +474,35 @@ export function incidentAxisLabel(tSec) {
  */
 export function incidentEventTimeLabel(model, ev) {
   if (!ev || ev.tSec === null || ev.tSec === undefined) return '时间未知';
-  if (model && model.timeBase === 'absolute' &&
+  if (ev.clock === 'absolute' && model &&
       typeof model.firstEventSec === 'number') {
-    return '+' + (ev.tSec - model.firstEventSec).toFixed(1) + 's';
+    return '+' + (ev.tSec - model.firstEventSec).toFixed(1) + 's（仿真时钟）';
   }
   return ev.tSec.toFixed(1) + 's';
+}
+
+/** 轴三段文案（左/中/右）：左端不许出现 +-5.0s（R2 必现 bug）。 */
+export function incidentAxisLabels(model) {
+  if (!model) return { left: '--', mid: '仿真时间', right: '--' };
+  if (model.timeBase === 'absolute') {
+    var span = Math.max(0, model.tMax - (model.firstDisplaySec || 0));
+    return {
+      left: '+0.0s', mid: '仿真时钟 · 相对首事件',
+      right: '+' + span.toFixed(1) + 's',
+    };
+  }
+  if (model.timeBase === 'mixed') {
+    return {
+      left: incidentAxisLabel(model.tMin),
+      mid: '相对秒 + 仿真时钟事件（右段）',
+      right: '仿真时钟 +' +
+        Math.max(0, model.tMax - model.tMin).toFixed(1) + 's 窗口',
+    };
+  }
+  return {
+    left: incidentAxisLabel(model.tMin), mid: '仿真时间',
+    right: incidentAxisLabel(model.tMax),
+  };
 }
 
 // ── F1-C7：车道诊断判读 ───────────────────────────────────────────
@@ -337,7 +512,8 @@ var FRESH_PREFIX = Object.assign(Object.create(null), {
 });
 
 export function freshnessPrefix(state) {
-  return FRESH_PREFIX[state] || '';
+  if (state === 'live') return '';
+  return FRESH_PREFIX[state] || FRESH_PREFIX.unknown;
 }
 
 function fmtSigned(v, digits) {
@@ -358,12 +534,14 @@ export function evaluateLaneDiag(input) {
   var rn = isObj(inp.roadNetwork) ? inp.roadNetwork : {};
   var freshness = typeof inp.freshness === 'string' ? inp.freshness : 'unknown';
   var carHalfW = strictNum(inp.carHalfWidthM);
-  if (carHalfW === null || carHalfW <= 0) carHalfW = 0.9;
+  var carHalfKnown = carHalfW !== null && carHalfW > 0;
+  if (!carHalfKnown) carHalfW = 0.9;
 
   var tgt = pd ? strictNum(pd.target_lane_offset) : null;
   var egoD = pd ? strictNum(pd.ego_d) : null;
   var laneW = pd ? strictNum(pd.lane_width) : null;
-  if (laneW === null || laneW <= 0) laneW = 3.5;
+  var laneWidthKnown = laneW !== null && laneW > 0;
+  if (!laneWidthKnown) laneW = 3.5;
   var residual = (tgt !== null && egoD !== null) ? egoD - tgt : null;
 
   var hasLaneData = !!(isObj(rn.lane_data) && Object.keys(rn.lane_data).length);
@@ -372,7 +550,9 @@ export function evaluateLaneDiag(input) {
   if (nLanes === null && edge0) nLanes = strictNum(edge0.lanes);
 
   var lmX = lm ? strictNum(lm.x) : null;
-  var lmOk = !!(lm && lm.ok !== false && lmX !== null);
+  // lm.ok 必须是布尔 true（或缺失）；字符串 "false"/0 不许算 ok（R2）
+  var lmOkFlag = !!lm && (lm.ok === true || lm.ok === undefined);
+  var lmOk = !!(lmOkFlag && lmX !== null);
   var lmOffset = lmOk ? strictNum(lm.offset) : null;
   var lmRoad = lmOk ? strictNum(lm.road_id) : null;
   var lmLane = lmOk ? strictNum(lm.lane_id) : null;
@@ -380,16 +560,17 @@ export function evaluateLaneDiag(input) {
   var nB = (pl && Array.isArray(pl.boundaries)) ? pl.boundaries.length : 0;
 
   var rows = {
-    ref: tgt !== null ? fmtSigned(tgt) + ' m' : '--',
-    lat: residual !== null ? fmtSigned(residual) + ' m' : '--',
-    lattice: (hasLaneData ? 'map.json' : '启发式') + ' · ' +
-      (nLanes !== null && nLanes > 0 ? Math.round(nLanes) : '?') + ' 车道',
-    match: lmOk ? ('road ' + (lmRoad !== null ? Math.round(lmRoad) : '?')) : '无解',
+    ref: tgt !== null ? '参考偏移 ' + fmtSigned(tgt) + ' m' : '--',
+    lat: residual !== null ? '横向偏差 ' + fmtSigned(residual) + ' m' : '--',
+    lattice: (hasLaneData ? '地图车道线' : '启发式估算') + ' · ' +
+      (nLanes !== null && nLanes > 0 ? Math.round(nLanes) : '?') + ' 车道' +
+      (laneWidthKnown ? '' : ' · 车道宽按默认 3.5m 估算'),
+    match: lmOk ? ('道路 #' + (lmRoad !== null ? Math.round(lmRoad) : '?')) : '无解',
     match2: lmOk
-      ? ('lane ' + (lmLane !== null ? Math.round(lmLane) : '?') + ' / ' +
-        (lmOffset !== null ? fmtSigned(lmOffset) + ' m' : '--'))
+      ? ('车道 #' + (lmLane !== null ? Math.round(lmLane) : '?') + ' / 偏移 ' +
+        (lmOffset !== null ? fmtSigned(lmOffset) + ' m' : '未知'))
       : '--',
-    det: nB > 0 ? (nB + ' 条 · synthetic') : '无数据',
+    det: nB > 0 ? (nB + ' 条 · 合成感知') : '无数据',
   };
 
   var verdict, tone;
@@ -398,21 +579,25 @@ export function evaluateLaneDiag(input) {
   if (!pd && !lm && nB === 0) {
     verdict = '等待数据…'; tone = 'idle';
   } else if (pressLine) {
-    verdict = '自车压车道线（定位 offset ' + fmtSigned(lmOffset) + ' m）';
+    verdict = '自车压车道线（横向偏移 ' + fmtSigned(lmOffset) + ' m）';
     tone = 'bad';
   } else if (residual !== null && Math.abs(residual) > 0.5) {
     verdict = '规划横向未收敛（差 ' + fmtSigned(residual) + ' m）';
     tone = 'warn';
-  } else if (!lmOk || residual === null) {
-    // 缺权威定位或规划残差：没有证据说居中，只能说数据不足
+  } else if (!lmOk || residual === null || lmOffset === null) {
+    // 缺权威定位/偏移/规划残差：没有证据说居中，只能说数据不足
     var missing = [];
     if (!lmOk) missing.push('权威定位无解');
+    if (lmOk && lmOffset === null) missing.push('定位偏移缺失');
     if (residual === null) missing.push('规划参考缺失');
     verdict = '数据不足，无法判读居中（' + missing.join(' · ') + '）';
     tone = 'warn';
+  } else if (!laneWidthKnown || !carHalfKnown) {
+    verdict = '大致居中（车道宽/车宽为默认估算，证据不足）';
+    tone = 'warn';
   } else if (nB === 0) {
-    verdict = '车道居中正常 · 感知支路无数据';
-    tone = 'ok';
+    verdict = '车道居中 · 感知支路无数据';
+    tone = 'warn';
   } else {
     verdict = '居中正常';
     tone = 'ok';
@@ -420,7 +605,13 @@ export function evaluateLaneDiag(input) {
   if (freshness !== 'live' && tone === 'ok') tone = 'warn';
   verdict = freshnessPrefix(freshness) + verdict;
 
-  return { rows: rows, verdict: verdict, tone: tone, laneWidthM: laneW };
+  return {
+    rows: rows, verdict: verdict, tone: tone, laneWidthM: laneW,
+    laneWidthKnown: laneWidthKnown,
+    offsetM: lmOffset,
+    // 偏移相对半车道宽的比例（可视标尺用），无偏移为 null
+    offsetRatio: lmOffset !== null ? lmOffset / (laneW / 2) : null,
+  };
 }
 
 // ── F1-C7：游戏接管 HUD 判读 ──────────────────────────────────────
@@ -479,12 +670,27 @@ export function evaluateGameHud(input) {
     prev = [px, py];
   });
 
+  // 两 HUD 判读统一（R2）：传入车道诊断判读时以它为准（权威定位），
+  // 几何估算只在无诊断判读时兜底且明示口径，不许同刻一绿一警。
+  var laneDiag = isObj(inp.laneDiag) ? inp.laneDiag : null;
   var alert, alertTone;
   if (!hasEgo) {
     alert = '无自车遥测，接管状态不可判读';
     alertTone = 'warn';
-  } else if (laneDeparture) {
-    alert = '⚠ 车道偏离预警';
+  } else if (laneDiag && laneDiag.tone === 'bad') {
+    alert = '⚠ ' + laneDiag.verdict;
+    alertTone = 'bad';
+  } else if (laneDiag && laneDiag.tone === 'warn' &&
+      typeof laneDiag.verdict === 'string' &&
+      laneDiag.verdict.indexOf('压车道线') < 0 &&
+      laneDiag.verdict.indexOf('未收敛') < 0 &&
+      laneDiag.verdict.indexOf('数据不足') < 0 &&
+      laneDiag.verdict.indexOf('感知支路无数据') < 0 &&
+      laneDiag.verdict.indexOf('证据不足') < 0) {
+    alert = '⚠ ' + laneDiag.verdict;
+    alertTone = 'warn';
+  } else if (!laneDiag && laneDeparture) {
+    alert = '⚠ 车道偏离预警（几何估算）';
     alertTone = 'warn';
   } else if (moving && slipDeg !== null && slipDeg > 8) {
     alert = '⚠ 车身/移动方向不一致';
@@ -500,7 +706,8 @@ export function evaluateGameHud(input) {
   function deg(v) { return v === null ? '--' : (v * 180 / Math.PI).toFixed(1) + '°'; }
   return {
     hasEgo: hasEgo,
-    speedText: speed !== null ? speed.toFixed(1) + ' m/s' : '--',
+    speedText: speed !== null
+      ? Math.round(speed * 3.6) + ' km/h · ' + speed.toFixed(1) + ' m/s' : '--',
     headingText: deg(heading),
     motionText: deg(motion),
     slipText: slipDeg !== null ? slipDeg.toFixed(1) + '°' : '--',
@@ -557,10 +764,12 @@ export function resolveShortcut(input) {
   var inp = isObj(input) ? input : {};
   if (inp.ctrlKey || inp.metaKey || inp.altKey) return null;
   var tag = typeof inp.targetTag === 'string' ? inp.targetTag.toUpperCase() : '';
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' ||
-      inp.isContentEditable === true) return null;
   var rawKey = typeof inp.key === 'string' ? inp.key : '';
   if (!rawKey) return null;
+  // select 聚焦时 Esc 仍可退独占整页/接管（R2 P1），其余输入区放行
+  if (tag === 'SELECT' && rawKey === 'Escape') return 'escape';
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' ||
+      inp.isContentEditable === true) return null;
   var key = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
   var game = inp.gameMode === true;
 
@@ -576,6 +785,12 @@ export function resolveShortcut(input) {
     if (key === 'q') return 'game-light-left';
     if (key === 'e') return 'game-light-right';
     if (key === 'h') return 'game-light-hazard';
+    // 接管期键盘域（R2）：相机/图层/整页等全局键限制并提示，
+    // Esc 退出接管由 app 层最高优先处理。
+    if ((key >= '1' && key <= '7') ||
+        ['t', 'f', 'm', 'k', 'i', 'p', 'g'].indexOf(key) >= 0) {
+      return 'game-blocked';
+    }
   } else if (key === 'r') {
     return 'topo-reset';
   }
@@ -594,4 +809,62 @@ export function resolveShortcut(input) {
     case 'f': return inp.shiftKey ? 'browser-fullscreen' : 'toggle-fullpage';
     default: return null;
   }
+}
+
+/* ── DOM 同步行为层（fake document 可测，app.js 只调用）──
+ * doc 只需 getElementById/querySelectorAll，元素需 classList.toggle、
+ * setAttribute/removeAttribute、dataset。 */
+export function applyCameraButtons(doc, cameraMode) {
+  var view = cameraMode ? sceneViewForCamera(cameraMode) : null;
+  doc.querySelectorAll('#scene-view-btns [data-view]').forEach(function (b) {
+    var on = !!view && b.dataset.view === view;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  doc.querySelectorAll('#cam-mode-btns [data-cam]').forEach(function (b) {
+    var on = !!cameraMode && b.dataset.cam === cameraMode;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+export function applyLayerButtons(doc, visApp) {
+  VIS_LAYERS.forEach(function (layer) {
+    var btn = doc.getElementById('layer-btn-' + layer);
+    if (!btn) return;
+    var st = readbackLayerState(visApp, layer);
+    btn.classList.toggle('active', st.known && st.on);
+    btn.classList.toggle('unknown', !st.known);
+    btn.setAttribute('aria-pressed', st.known && st.on ? 'true' : 'false');
+    btn.setAttribute('aria-disabled', st.known ? 'false' : 'true');
+    btn.title = st.known
+      ? VIS_LAYER_LABELS[layer] + '图层：' + (st.on ? '开' : '关') + '（点击切换）'
+      : VIS_LAYER_LABELS[layer] + '图层：未知（3D 未就绪）';
+  });
+  var perc = readbackPerceptionState(visApp);
+  PERCEPTION_MODES.forEach(function (m) {
+    var b = doc.getElementById('perc-mode-' + m);
+    if (!b) return;
+    var on = perc.known && perc.mode === m;
+    b.classList.toggle('active', on);
+    b.classList.toggle('unknown', !perc.known);
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+    if (b.removeAttribute) b.removeAttribute('aria-pressed');
+    b.setAttribute('aria-disabled', perc.known ? 'false' : 'true');
+    if (!perc.known) b.title = '感知源：未知（3D 未就绪）';
+  });
+  return perc;
+}
+
+/** 画质事件同步下拉：返回常驻徽标文案/色调，非法档返回 null 不动 DOM。 */
+export function syncPerfSelect(doc, tier, source, badgeText) {
+  var t = normalizePerfTier(tier);
+  if (!t) return null;
+  var sel = doc.getElementById('perf-tier-select');
+  if (sel) sel.value = t;
+  return {
+    text: badgeText || perfTierStatusText(t, source),
+    tone: (source === 'phm' || source === 'software') ? 'warn' : 'ok',
+  };
 }

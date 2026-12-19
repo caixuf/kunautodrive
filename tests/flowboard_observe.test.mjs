@@ -16,9 +16,13 @@ import {
   strictNum, CAMERA_MODES, normalizeCameraMode, sceneViewForCamera,
   cameraForSceneView, normalizePerfTier, perfTierStatusText,
   normalizeEnvironment, normalizeVisLayer, normalizePerceptionMode,
-  minimapEgoState, minimapEntities, minimapLabelText,
+  minimapEgoState, minimapEntities, minimapLabelText, minimapEntityKind,
+  readbackLayerState, readbackPerceptionState,
+  perfTierRestoreDecision, createSeqGuard,
   normalizeIncidentTrace, incidentEventPct, filterIncidentEvents,
-  incidentAxisLabel, incidentEventTimeLabel, evaluateLaneDiag, evaluateGameHud, gameEntryGate,
+  incidentAxisLabel, incidentAxisLabels, incidentEventTimeLabel,
+  incidentCategory, evaluateLaneDiag, evaluateGameHud, gameEntryGate,
+  applyCameraButtons, applyLayerButtons, syncPerfSelect,
   shouldReleaseGameOn, resolveShortcut,
 } from '../tools/flowboard/js/observe.js';
 import { ok, eq, done } from './test-utils.mjs';
@@ -79,9 +83,16 @@ eq('非法感知源返回 null 不默认 diff 冒充', normalizePerceptionMode('
 // ── F1-C5 小地图 ──
 var egoOk = minimapEgoState({ ego: { x: 10, y: 20, heading: 0 } });
 ok('有真自车位置', egoOk.hasEgo && egoOk.hasHeading);
-eq('朝东时正北在小地图左侧（-90°）', Math.round(egoOk.northAngleRad * 180 / Math.PI), -90);
-var egoNorth = minimapEgoState({ ego: { x: 0, y: 0, heading: Math.PI / 2 } });
-eq('朝北时正北在正上方（-180° 等价）', Math.abs(Math.round(egoNorth.northAngleRad * 180 / Math.PI)), 180);
+// 北向 canvas 向量四向（R2 硬伤：旧公式错 90°）
+function northVec(h) {
+  var v = minimapEgoState({ ego: { x: 0, y: 0, heading: h } }).northCanvas;
+  return [Math.round(v.x * 100) / 100, Math.round(v.y * 100) / 100].join(',');
+}
+eq('朝东正北指左', northVec(0), '-1,0');
+eq('朝北正北指上', northVec(Math.PI / 2), '0,-1');
+eq('朝西正北指右', northVec(Math.PI), '1,0');
+eq('朝南正北指下', northVec(-Math.PI / 2), '0,1');
+eq('heading 缺失北向未知', minimapEgoState({ ego: { x: 1, y: 2 } }).northCanvas, null);
 ok('无 ego 不画假车', !minimapEgoState({}).hasEgo);
 ok('ego 坐标 null 不洗成原点', !minimapEgoState({ ego: { x: null, y: 0, heading: 0 } }).hasEgo);
 ok('朝向缺失单独标注', minimapEgoState({ ego: { x: 1, y: 2 } }).hasEgo &&
@@ -156,9 +167,9 @@ var absTrace = normalizeIncidentTrace({
   verdicts: [], timing_samples: [{ t: 0 }, { t: 8.15 }],
   summary: { has_incident: false, status: 'pass' },
 });
-eq('绝对时钟口径识别', absTrace.timeBase, 'absolute');
+eq('样本+绝对事件判 mixed', absTrace.timeBase, 'mixed');
 ok('绝对时钟轴只按事件窗口', absTrace.span < 60);
-eq('绝对时钟事件显示相对首事件', incidentEventTimeLabel(absTrace, absTrace.events[1]), '+3.0s');
+eq('绝对时钟事件显示相对首事件', incidentEventTimeLabel(absTrace, absTrace.events[1]), '+3.0s（仿真时钟）');
 ok('绝对时钟标记落在轴内中部', incidentEventPct(absTrace, absTrace.events[0]) > 10 &&
   incidentEventPct(absTrace, absTrace.events[0]) < 90);
 eq('相对口径事件显示原秒数', incidentEventTimeLabel(trace, trace.events[0]), '3.0s');
@@ -169,10 +180,10 @@ var laneOk = evaluateLaneDiag({
   laneMatch: { ok: true, x: 50, road_id: 1, lane_id: -1, offset: 0.05 },
   perceivedLanes: { boundaries: [{}, {}] },
   roadNetwork: { lane_data: { a: 1 }, edges: [{ lanes: 2 }] },
-  freshness: 'live',
+  freshness: 'live', carHalfWidthM: 0.9,
 });
 eq('居中正常结论', laneOk.verdict, '居中正常');
-eq('格网来源 map.json', laneOk.rows.lattice, 'map.json · 2 车道');
+eq('格网来源人话', laneOk.rows.lattice, '地图车道线 · 2 车道');
 var laneStale = evaluateLaneDiag({
   planningDebug: { target_lane_offset: 1.75, ego_d: 1.8, lane_width: 3.5 },
   laneMatch: { ok: true, x: 50, road_id: 1, lane_id: -1, offset: 0.05 },
@@ -211,7 +222,7 @@ var gameOk = evaluateGameHud({
   },
   activeTrajCount: 2, freshness: 'live',
 });
-eq('接管速度真值', gameOk.speedText, '5.0 m/s');
+eq('接管速度真值 km/h 口径', gameOk.speedText, '18 km/h · 5.0 m/s');
 eq('轨迹点只数真坐标', gameOk.trajPointsText, '4 / 2');
 eq('轨迹挡位计数', gameOk.trajGearsText, '2 / 1 / 1');
 ok('live 告警绿', gameOk.alertTone === 'ok');
@@ -269,12 +280,228 @@ var deterministic = allKeys.every(function (k) {
 });
 ok('全键路由确定性单动作', deterministic);
 
+// ══ R2 必须改回归 ══
+// F1-C2 保存档恢复不越保护线 + 环境竞态序号
+eq('软件渲染保存 high 不恢复', perfTierRestoreDecision('high',
+  { softwareRenderer: true, currentTier: 'low' }).tier, null);
+ok('软件渲染恢复文案说清保护', perfTierRestoreDecision('high',
+  { softwareRenderer: true, currentTier: 'low' }).text.includes('帧率保护'));
+eq('软件渲染保存 low 可恢复', perfTierRestoreDecision('low',
+  { softwareRenderer: true, currentTier: 'low' }).tier, 'low');
+eq('普通恢复保存档', perfTierRestoreDecision('high',
+  { softwareRenderer: false, currentTier: 'medium' }).tier, 'high');
+ok('恢复文案明示保护仍开启', perfTierRestoreDecision('high',
+  { softwareRenderer: false }).text.includes('自动降档保护仍开启'));
+var guard = createSeqGuard();
+var seq1 = guard.next(); var seq2 = guard.next();
+ok('过期环境响应被序号守卫拒绝', !guard.isCurrent(seq1) && guard.isCurrent(seq2));
+
+// F1-C5 读回三路径 + label 未知 + 实体类别
+eq('无 visApp 图层未知不默认开', readbackLayerState(null, 'buildings').known, false);
+eq('半残 visApp 无 getter 未知', readbackLayerState({ setLayerVisibility: function () {} }, 'buildings').known, false);
+eq('getter 抛错未知', readbackLayerState({ getLayerVisibility: function () { throw new Error('x'); } }, 'buildings').known, false);
+eq('getter 返回 undefined 未知不洗开', readbackLayerState({ getLayerVisibility: function () { return undefined; } }, 'buildings').known, false);
+eq('getter 真布尔读回', readbackLayerState({ getLayerVisibility: function () { return false; } }, 'buildings').on, false);
+eq('无 director 感知源未知不默认 Diff', readbackPerceptionState(null).known, false);
+eq('感知源非法读回未知', readbackPerceptionState({ getPerceptionMode: function () { return 'raw'; } }).known, false);
+eq('感知源真读回', readbackPerceptionState({ getPerceptionMode: function () { return 'gt'; } }).mode, 'gt');
+ok('label undefined 带校验中', minimapLabelText(undefined).includes('校验中'));
+ok('label 非法带校验中', minimapLabelText('bogus').includes('校验中'));
+ok('label 范围口径横纵分开', minimapLabelText('live').includes('纵±120') &&
+  minimapLabelText('live').includes('横±165'));
+ok('label setRange 更新', minimapLabelText('live', 60).includes('纵±60'));
+eq('car 是车辆点', minimapEntityKind('car'), 'vehicle');
+eq('suv 是车辆点', minimapEntityKind('suv'), 'vehicle');
+eq('truck 是车辆点', minimapEntityKind('truck'), 'vehicle');
+eq('pedestrian 行人点', minimapEntityKind('pedestrian'), 'pedestrian');
+
+// F1-C6 混钟绕过原载荷：departure 相对 + TOR 绝对 + incident.at_s 相对
+var mixed = normalizeIncidentTrace({
+  incident: { type: 'l3_tor', at_s: 6 },
+  events: [
+    { type: 'road_departure', t_s: 5 },
+    { type: 'l3_tor', t_s: 588444.9, state: 'DRIVER_TAKEOVER' },
+  ],
+  verdicts: [], timing_samples: [{ t: 0 }, { t: 8.15 }],
+  summary: { has_incident: true, status: 'fail' },
+});
+eq('混钟判 mixed', mixed.timeBase, 'mixed');
+ok('混钟轴不拉爆', mixed.span < 60);
+ok('混钟两标记都落轴内', mixed.events.every(function (e) {
+  var pct = incidentEventPct(mixed, e); return pct >= 0 && pct <= 100;
+}));
+eq('混钟相对事件标签原秒', incidentEventTimeLabel(mixed, mixed.events[0]), '5.0s');
+ok('混钟绝对事件标签带口径', incidentEventTimeLabel(mixed, mixed.events[1]).includes('仿真时钟'));
+// 无样本绝对时钟
+var noSample = normalizeIncidentTrace({
+  incident: null,
+  events: [{ type: 'l3_tor', t_s: 588444.9 }, { type: 'l3_mrm', t_s: 588447.9 }],
+  verdicts: [], timing_samples: [], summary: {},
+});
+eq('无样本绝对时钟识别', noSample.timeBase, 'absolute');
+eq('无样本轴左标签 +0.0s 不出现 +-', incidentAxisLabels(noSample).left, '+0.0s');
+ok('无样本标记落轴内', noSample.events.every(function (e) {
+  var pct = incidentEventPct(noSample, e); return pct > 0 && pct < 100;
+}));
+// 阈值带内：样本 0-8，事件 2000/3600
+var band = normalizeIncidentTrace({
+  incident: null,
+  events: [{ type: 'l3_tor', t_s: 2000 }, { type: 'l3_mrm', t_s: 3600 }],
+  verdicts: [], timing_samples: [{ t: 0 }, { t: 8 }], summary: {},
+});
+ok('阈值带事件不挤右缘', incidentEventPct(band, band.events[0]) < 50 &&
+  incidentEventPct(band, band.events[1]) > 50);
+eq('轴三段相对口径', incidentAxisLabels(trace).mid, '仿真时间');
+ok('轴左标签无 +-', !incidentAxisLabels(absTrace).left.includes('+-'));
+// fail 无 events 可见 + incident:{} 不算事故
+ok('fail 判词无 events 仍有内容', normalizeIncidentTrace({
+  incident: null, events: [], verdicts: ['❌ 盲开'],
+  timing_samples: [], summary: { status: 'fail' },
+}).hasContent);
+ok('incident 空对象不算事故', !normalizeIncidentTrace({
+  incident: {}, events: [], verdicts: [], timing_samples: [], summary: {},
+}).hasContent);
+// 分类词界 + 主事件取最严重 + key 唯一
+eq('monitor 不误判 TOR', incidentCategory('monitor_heartbeat'), 'other');
+eq('restore 不误判 TOR', incidentCategory('restore_done'), 'other');
+eq('torque 不误判 TOR', incidentCategory('torque_limit'), 'other');
+eq('l3_tor 判 TOR', incidentCategory('l3_tor'), 'tor');
+eq('主事件取最严重非最早', trace.primaryEvent.category, 'collision');
+var dupKeys = normalizeIncidentTrace({
+  incident: null,
+  events: [{ type: 'l3_tor', t_s: 3 }, { type: 'l3_tor', t_s: 3 }],
+  verdicts: [], timing_samples: [], summary: {},
+});
+ok('同 type 同时刻 key 唯一', dupKeys.events[0].key !== dupKeys.events[1].key);
+
+// F1-C7 车道静默默认 + 两 HUD 统一
+var laneDefaultGeo = evaluateLaneDiag({
+  planningDebug: { target_lane_offset: 1.75, ego_d: 1.75 },
+  laneMatch: { ok: true, x: 1, offset: 0.05 },
+  perceivedLanes: { boundaries: [{}] }, roadNetwork: {}, freshness: 'live',
+});
+ok('默认几何不报居中正常绿', laneDefaultGeo.tone === 'warn' &&
+  laneDefaultGeo.verdict.includes('证据不足'));
+ok('默认几何明示估算', laneDefaultGeo.rows.lattice.includes('默认 3.5m'));
+var laneStrFalse = evaluateLaneDiag({
+  planningDebug: { target_lane_offset: 1.75, ego_d: 1.75, lane_width: 3.5 },
+  laneMatch: { ok: 'false', x: 1, offset: 0.05 },
+  perceivedLanes: { boundaries: [{}] }, roadNetwork: {}, freshness: 'live',
+  carHalfWidthM: 0.9,
+});
+ok('lm.ok 字符串 false 不算 ok', laneStrFalse.verdict.includes('数据不足'));
+var laneNoOffset = evaluateLaneDiag({
+  planningDebug: { target_lane_offset: 1.75, ego_d: 1.75, lane_width: 3.5 },
+  laneMatch: { ok: true, x: 1, offset: null },
+  perceivedLanes: { boundaries: [{}] }, roadNetwork: {}, freshness: 'live',
+  carHalfWidthM: 0.9,
+});
+ok('offset 缺失不报居中', laneNoOffset.verdict.includes('定位偏移缺失'));
+var laneNoPerc = evaluateLaneDiag({
+  planningDebug: { target_lane_offset: 1.75, ego_d: 1.75, lane_width: 3.5 },
+  laneMatch: { ok: true, x: 1, offset: 0.05 },
+  perceivedLanes: { boundaries: [] }, roadNetwork: {}, freshness: 'live',
+  carHalfWidthM: 0.9,
+});
+eq('感知无数据不报绿', laneNoPerc.tone, 'warn');
+ok('freshness 非法带校验中限定', evaluateLaneDiag({
+  planningDebug: { target_lane_offset: 1.75, ego_d: 1.75, lane_width: 3.5 },
+  laneMatch: { ok: true, x: 1, offset: 0.05 },
+  perceivedLanes: { boundaries: [{}] }, roadNetwork: {}, freshness: 'bogus',
+  carHalfWidthM: 0.9,
+}).verdict.startsWith('校验中'));
+// 几何估算会报偏离、权威诊断居中 → 以诊断为准不打架
+var gameUnified = evaluateGameHud({
+  scene: {
+    ego: { speed: 5, heading: 0, vx: 5, vy: 0, lateral_offset: 3.4 },
+    road_network: { edges: [{ lane_width: 3.5 }] }, trajectory_path: [],
+  },
+  freshness: 'live', laneDiag: laneOk,
+});
+ok('两 HUD 统一不打架', gameUnified.alertTone === 'ok');
+var gameDiagBad = evaluateGameHud({
+  scene: {
+    ego: { speed: 5, heading: 0, vx: 5, vy: 0, lateral_offset: 1.75 },
+    road_network: { edges: [{ lane_width: 3.5 }] }, trajectory_path: [],
+  },
+  freshness: 'live', laneDiag: lanePress,
+});
+ok('诊断压线接管 HUD 同步告警', gameDiagBad.alertTone === 'bad' &&
+  gameDiagBad.alert.includes('压车道线'));
+// 接管期键盘域 + select Esc
+eq('接管中相机键限制', key('1', { gameMode: true }), 'game-blocked');
+eq('接管中 F 限制', key('f', { gameMode: true }), 'game-blocked');
+eq('接管中 T 限制', key('t', { gameMode: true }), 'game-blocked');
+eq('select 聚焦 Esc 可达', key('Escape', { targetTag: 'SELECT' }), 'escape');
+
+
+// ── DOM 同步行为层（fake document 桩）──
+function fakeEl(dataset) {
+  var classes = new Set();
+  return {
+    dataset: dataset || {}, attrs: {}, title: '', value: '',
+    classList: {
+      toggle: function (c, on) { on ? classes.add(c) : classes.delete(c); },
+      contains: function (c) { return classes.has(c); },
+    },
+    setAttribute: function (k, v) { this.attrs[k] = v; },
+    removeAttribute: function (k) { delete this.attrs[k]; },
+  };
+}
+var camBtns = ['chase', 'bev'].map(function (m) { return fakeEl({ cam: m }); });
+var viewBtns = ['3d', 'bev'].map(function (m) { return fakeEl({ view: m }); });
+var layerEls = {};
+['predictions', 'perception', 'corridor', 'buildings'].forEach(function (l) {
+  layerEls['layer-btn-' + l] = fakeEl();
+});
+['gt', 'perception', 'diff'].forEach(function (m) {
+  layerEls['perc-mode-' + m] = fakeEl();
+});
+var perfSel = fakeEl();
+var fakeDoc = {
+  querySelectorAll: function (sel) {
+    return sel.indexOf('data-view') >= 0 ? viewBtns : camBtns;
+  },
+  getElementById: function (id) {
+    return id === 'perf-tier-select' ? perfSel : (layerEls[id] || null);
+  },
+};
+applyCameraButtons(fakeDoc, null);
+ok('相机未知不预亮任何按钮', camBtns.every(function (b) {
+  return !b.classList.contains('active') && b.attrs['aria-pressed'] === 'false';
+}));
+applyCameraButtons(fakeDoc, 'bev');
+ok('BEV 相机与视图分段同步亮', camBtns[1].classList.contains('active') &&
+  viewBtns[1].classList.contains('active') && !camBtns[0].classList.contains('active'));
+applyCameraButtons(fakeDoc, cameraForSceneView('3d', 'top'));
+ok('切回 3D 恢复进 BEV 前相机（top 不在桩内则全灭）',
+  !camBtns[1].classList.contains('active') && viewBtns[0].classList.contains('active'));
+applyLayerButtons(fakeDoc, null);
+ok('无 visApp 图层全未知不亮', layerEls['layer-btn-buildings'].classList.contains('unknown') &&
+  !layerEls['layer-btn-buildings'].classList.contains('active'));
+ok('无 visApp Diff 不预亮', !layerEls['perc-mode-diff'].classList.contains('active') &&
+  layerEls['perc-mode-diff'].attrs['aria-checked'] === 'false');
+applyLayerButtons(fakeDoc, {
+  getLayerVisibility: function (k) { return k !== 'buildings'; },
+  getPerceptionMode: function () { return 'gt'; },
+});
+ok('读回建筑关/GT 亮', !layerEls['layer-btn-buildings'].classList.contains('active') &&
+  layerEls['layer-btn-predictions'].classList.contains('active') &&
+  layerEls['perc-mode-gt'].classList.contains('active'));
+var badge = syncPerfSelect(fakeDoc, 'ultra', 'phm');
+eq('画质事件同步下拉', perfSel.value, 'ultra');
+ok('自动降档徽标 warn', badge.tone === 'warn' && badge.text.includes('自动降'));
+eq('非法档不动下拉', syncPerfSelect(fakeDoc, 'bogus', 'manual'), null);
+eq('非法档后下拉保持', perfSel.value, 'ultra');
+
+
 // ── DOM 契约：aria 与状态同步落点 ──
 ok('HTML 相机按钮带 aria-pressed', html.includes('data-cam="bev"') &&
   /data-cam="chase"[^>]*aria-pressed="true"/.test(html));
 ok('HTML 画质含 ultra 兜底档', html.includes('value="ultra"'));
-ok('HTML 图层按钮带 aria-pressed', /id="layer-btn-predictions"[^>]*aria-pressed="true"/.test(html));
-ok('HTML 感知源按钮带 aria-pressed', /id="perc-mode-diff"[^>]*aria-pressed="true"/.test(html));
+ok('HTML 图层按钮初始未知态不预亮', /id="layer-btn-predictions"[^>]*aria-pressed="false"[^>]*aria-disabled="true"/.test(html));
+ok('HTML 感知源 radio 初始未知不预亮 Diff', /id="perc-mode-diff"[^>]*role="radio"[^>]*aria-checked="false"/.test(html) &&
+  html.includes('role="radiogroup"'));
 ok('HTML 事故筛选与轴刻度落点', html.includes('id="incident-filters"') &&
   html.includes('id="incident-axis"'));
 ok('HTML 工具栏状态行 aria-live', html.includes('id="scene-view-status"'));

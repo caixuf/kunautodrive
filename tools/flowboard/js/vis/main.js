@@ -83,9 +83,11 @@ let _minimap = null;
  * 自动降级由独立 watchdog（PerfMonitor，setInterval 不依赖 rAF）驱动。 */
 let _perfTier = 'medium';
 let _perfMonitor = null;
+let _perfResumeTimer = null;
 
 /** 档位变化通知 UI：自动降档/软件渲染启动不许让下拉框继续显示旧档。 */
 function _emitPerfTier(source) {
+  _perfTierSource = source || 'manual';
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent('flowboard:perf-tier', {
       detail: { tier: _perfTier, source: source || 'manual' },
@@ -94,6 +96,10 @@ function _emitPerfTier(source) {
 }
 
 export function getPerfTier() { return _perfTier; }
+let _softwareRenderer = false;
+let _perfTierSource = 'manual';
+export function isSoftwareRendererActive() { return _softwareRenderer; }
+export function getPerfTierSource() { return _perfTierSource; }
 let _lastReportTs = 0;   // 上报节流：每 5s 最多上报一次可视化健康
 
 /** 暴露 scene 对象（app.js 直接 import scene3d）*/
@@ -190,6 +196,7 @@ export function init3DScene(canvas) {
   // SwiftShader/llvmpipe 下逐像素软件计算会卡成 PPT，等 6-9s 的 PHM
   // 自动降级期间用户已经在看 PPT 了（2026-08-04 后段卡顿实测）。
   if (isSoftwareRenderer(_renderer)) {
+    _softwareRenderer = true;
     if (_perfTier !== 'low' && _perfTier !== 'ultra') {
       console.warn('[vis] software renderer detected — starting at low tier (no post-processing)');
     }
@@ -637,10 +644,17 @@ export function setCameraMode(mode) {
   if (!['chase', 'top', 'orbit', 'driver', 'front', 'map', 'bev'].includes(mode)) {
     return null;
   }
-  if (_cameraRig) _cameraRig.setMode(mode);
+  if (!_cameraRig) return null;   // vis 未就绪不许假成功（R2 M3）
+  _cameraRig.setMode(mode);
   _syncPostProc();   // BEV 切走 GTAO，其余视角按档位恢复
   _applySceneStyle(mode);  // BEV 升级 SR 科技风，其余视角恢复写实风
-  return mode;
+  return typeof _cameraRig.getMode === 'function'
+    ? _cameraRig.getMode() : mode;
+}
+
+export function getCameraMode() {
+  return _cameraRig && typeof _cameraRig.getMode === 'function'
+    ? _cameraRig.getMode() : null;
 }
 
 /** 应用场景风格：BEV（升级后的 SR 视角）用科技风，其余视角保持写实风。
@@ -664,18 +678,21 @@ function _applySceneStyle(mode) {
 
 /** 重置相机 */
 export function resetCamera() {
+  if (!_cameraRig || !_director) return false;
   if (_cameraRig && _director) {
     const store = _director.getStore();
     const roadGroup = store.isViaduct
       ? _director.getViaductView().getGroup()
       : _director.getRoadView().getRoadGroup();
     _cameraRig.reset(roadGroup);
+    return true;
   }
+  return false;
 }
 
 /** 重置 Map 视角 */
 export function resetMapView() {
-  resetCamera();
+  return resetCamera();
 }
 
 /** orbit 预览：切换左键动作（rotate/pan），键盘快捷键用（见 mapPreview.js） */
@@ -690,13 +707,28 @@ function _syncPerfTier() {
 }
 
 /** 设置性能档位 */
-export function setPerfTier(tier) {
+export function setPerfTier(tier, opts) {
   if (!tier || !['low', 'medium', 'high', 'ultra'].includes(tier)) return null;
-  _perfTier = tier;
-  _emitPerfTier('manual');
-  if (_perfMonitor) _perfMonitor.pause();   // 手动设档后暂停自动降级，避免被覆盖
+  // 先应用后发事件（R2 P1：应用抛错时 UI 不许已报新档）
   _applyPerfTier(tier);
+  _perfTier = tier;
   _syncPerfTier();
+  // 手动设档暂停自动降级须有恢复：30s 后自动 resume（R2 工程硬伤，
+  // 旧版 pause 后全仓无 resume，保存档恢复使 PHM 永久失效）。
+  // opts.keepProtection（保存档恢复）则不暂停。
+  if (_perfMonitor) {
+    if (opts && opts.keepProtection) {
+      _perfMonitor.resume();
+    } else {
+      _perfMonitor.pause();
+      if (_perfResumeTimer) clearTimeout(_perfResumeTimer);
+      _perfResumeTimer = setTimeout(() => {
+        _perfResumeTimer = null;
+        if (_perfMonitor) _perfMonitor.resume();
+      }, 30000);
+    }
+  }
+  _emitPerfTier('manual');
 
   /* 手动设档后重置分辨率，避免曾降到 ultra 的低分辨率残留 */
   if (!_renderer) return _perfTier;
@@ -794,7 +826,7 @@ export function togglePerfOverlay() {
 }
 /** 切换小地图可见性 */
 export function toggleMinimap() {
-  if (!_minimap) return false;
+  if (!_minimap) return null;   // 未初始化明示，不许报「关」假成功
   _minimap.toggle();
   return _minimap.isVisible();
 }
@@ -804,19 +836,20 @@ export function setLayerVisibility(key, val) {
   if (!['predictions', 'perception', 'corridor', 'buildings'].includes(key)) {
     return null;
   }
-  if (_director) {
-    _director.setLayerVisibility(key, val);
-  }
+  if (!_director) return null;
+  _director.setLayerVisibility(key, val);
   return getLayerVisibility(key);
 }
 
 /** M5: 获取 SR 世界模型图层可见性 */
 export function getLayerVisibility(key) {
-  if (_director) {
-    const store = _director.getStore();
-    return store && store.layerVisibility ? store.layerVisibility[key] : true;
+  if (!['predictions', 'perception', 'corridor', 'buildings'].includes(key)) {
+    return null;
   }
-  return true;
+  if (!_director) return null;   // 未就绪未知，不许默认开（R2 硬伤3）
+  const store = _director.getStore();
+  const v = store && store.layerVisibility ? store.layerVisibility[key] : null;
+  return typeof v === 'boolean' ? v : null;
 }
 
 /** 感知覆盖层数据源：gt / perception / diff（只影响覆盖层，不改世界真值） */
@@ -830,11 +863,10 @@ export function setPerceptionMode(mode) {
 }
 
 export function getPerceptionMode() {
-  if (_director) {
-    const store = _director.getStore();
-    return (store && store.perceptionMode) || 'diff';
-  }
-  return 'diff';
+  if (!_director) return null;   // 未就绪未知，不许默认 Diff
+  const store = _director.getStore();
+  const m = store && store.perceptionMode;
+  return ['gt', 'perception', 'diff'].includes(m) ? m : null;
 }
 
 if (typeof window !== 'undefined') {

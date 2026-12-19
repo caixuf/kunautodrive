@@ -253,6 +253,11 @@ export function createCameraRig(canvas) {
     return mode === 'bev';
   }
 
+  /* 当前相机模式读回（UI 同步层校验切换是否真生效，R2） */
+  function getMode() {
+    return mode;
+  }
+
   /* orbit 模式下切换左键动作：'rotate' 左键旋转 / 'pan' 左键平移。
    * 键盘切换（见 mapPreview.js），避免右键平移与浏览器上下文菜单冲突。 */
   function setOrbitLeftAction(action) {
@@ -293,5 +298,5 @@ export function createCameraRig(canvas) {
     }
   }
 
-  return { camera, update, setMode, reset, getActiveCamera, isBev, resize, setOrbitLeftAction };
+  return { camera, update, setMode, getMode, reset, getActiveCamera, isBev, resize, setOrbitLeftAction };
 }

@@ -19,8 +19,7 @@ import {
   worldToEgoCanvas,
 } from './math/MapProjection.js';
 import { selectCurrentMotionSegment, clipTrajectoryFromAnchor } from './math/Trajectory.js';
-import { minimapEgoState, minimapEntities } from '../observe.js';
-import { forwardENU } from './math/Coord.js';
+import { minimapEgoState, minimapEntities, minimapLabelText } from '../observe.js';
 
 const W = 220;   // canvas 物理像素宽（px）
 const H = 160;   // canvas 物理像素高（px）
@@ -33,8 +32,8 @@ export function createMinimapHUD(container) {
 
   const label = document.createElement('span');
   label.id = 'minimap-label';
-  label.textContent = '小地图 ±120m';
-  label.title = '小地图：车头朝上，显示范围 ±120m，N 为正北';
+  label.textContent = minimapLabelText('unknown');
+  label.title = '小地图：车头朝上，纵向 ±120m / 横向 ±165m，N 为正北';
   pip.appendChild(label);
 
   const btn = document.createElement('button');
@@ -48,6 +47,12 @@ export function createMinimapHUD(container) {
   pip.appendChild(btn);
 
   const canvas = document.createElement('canvas');
+  const legend = document.createElement('div');
+  legend.id = 'minimap-legend';
+  legend.textContent = '● 自车  ● 车辆  ● 行人';
+  legend.title = '图例：绿=自车，橙=车辆，紫=行人，灰=其它';
+  pip.appendChild(legend);
+
   canvas.id = 'minimap-canvas';
   canvas.width = W;
   canvas.height = H;
@@ -74,7 +79,9 @@ export function createMinimapHUD(container) {
     const ego = egoState.hasEgo ? store.ego : null;
     const cx = egoState.hasEgo ? egoState.x : 0;
     const cy = egoState.hasEgo ? egoState.y : 0;
-    const h = egoState.hasHeading ? egoState.heading : 0;
+    // heading 缺失不许假装朝东（R2 硬伤2）：北向上中性投影 + 明示文案，
+    // 自车画中性圆点不画箭头。h=π/2 即北向上。
+    const h = egoState.hasHeading ? egoState.heading : Math.PI / 2;
 
     ctx.clearRect(0, 0, W, H);
 
@@ -125,15 +132,25 @@ export function createMinimapHUD(container) {
     for (const e of minimapEntities(store)) {
       const [px, py] = toCanvas(e.x, e.y, cx, cy, h);
       if (Math.abs(px) > W / 2 + 8 || Math.abs(py) > H / 2 + 8) continue;
-      ctx.fillStyle = e.type === 'pedestrian' ? '#bc8cff'
-        : (e.type === 'vehicle' ? '#f7a825' : '#a0b4c8');
+      ctx.fillStyle = e.kind === 'pedestrian' ? '#bc8cff'
+        : (e.kind === 'vehicle' ? '#f7a825' : '#a0b4c8');
       ctx.beginPath();
-      ctx.arc(px, py, e.type === 'pedestrian' ? 2.5 : 3.5, 0, Math.PI * 2);
+      ctx.arc(px, py, e.kind === 'pedestrian' ? 2.5 : 3.5, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // ── Ego 箭头（车头朝上：旋转已由外层 rotate(-h) 完成，箭头恒朝上）──
-    if (ego) {
+    // ── Ego：有朝向画箭头；朝向未知画中性圆点 + 文案 ──
+    if (ego && !egoState.hasHeading) {
+      ctx.fillStyle = '#d29922';
+      ctx.beginPath();
+      ctx.arc(0, 0, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#d29922';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 8, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (ego) {
       const arrowLen = 9, arrowW = 5;
 
       // 车身矩形（箭头尖端朝 -y = canvas 向上）
@@ -160,12 +177,19 @@ export function createMinimapHUD(container) {
     // 恢复未旋转坐标系
     ctx.restore();
 
-    // 北向标：车头朝上时正北方向随航向转，标清朝向口径
-    if (egoState.northAngleRad !== null) {
+    // 朝向未知明示（不静默渲染）
+    if (egoState.hasEgo && !egoState.hasHeading) {
+      ctx.fillStyle = '#d29922';
+      ctx.font = '700 10px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('朝向未知 · 北向上', W / 2, 16);
+    }
+
+    // 北向标：canvas 向量 (-cos h, -sin h)，朝东指左、朝北指上
+    if (egoState.northCanvas) {
       const nx = W - 18, ny = 30;
-      const northVec = forwardENU(egoState.northAngleRad);
-      const dx = northVec[0] * 8;
-      const dy = northVec[1] * 8;
+      const dx = egoState.northCanvas.x * 8;
+      const dy = egoState.northCanvas.y * 8;
       ctx.strokeStyle = '#79b8ff';
       ctx.fillStyle = '#79b8ff';
       ctx.lineWidth = 1.5;
@@ -205,7 +229,14 @@ export function createMinimapHUD(container) {
     btn.setAttribute('aria-label', '显示小地图');
   }
   function toggle() { _visible ? hide() : show(); }
-  function setRange(r) { _range = r; }
+  function setRange(r) {
+    if (!(r > 0)) return;
+    _range = r;
+    const state = document.body && document.body.getAttribute('data-freshness');
+    label.textContent = minimapLabelText(state || 'unknown', _range);
+    label.title = '小地图：车头朝上，纵向 ±' + Math.round(_range) +
+      'm / 横向 ±' + Math.round(_range * 1.375) + 'm，N 为正北';
+  }
   function isVisible() { return _visible; }
 
   return { draw, show, hide, toggle, setRange, isVisible };
