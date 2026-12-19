@@ -500,13 +500,30 @@ function resolveVars(v, vars, depth = 0) {
  * 或 null（解析不了，numericVal 侧 fail-closed）。
  * 混合类相加（100% - 28px）数值近似、类取首个非纯数类，
  * 与旧口径一致不误伤良性 calc。 */
+/* R27-5 新数值函数 progress()/sibling-index()/
+ * sibling-count() 入族（Chromium 153 实机全有效：
+ * progress(0,0,1) opacity=0、progress(0px,0px,100px)=0、
+ * calc(progress(100px,0px,100px)*120px) width=120px、
+ * 首子 calc(sibling-index()-1)=0、独子
+ * calc(sibling-count()-1)=0、sibling-index() 本身=1；
+ * progress 结果钳 [0,1]、反向区间同公式、起止相等
+ * 按值>起 1/否则 0；三参须同型、sibling 带参无效）。
+ * sibling 位置静态不可知，按下限 1 求值（index-1/
+ * count-1 归零式挡、index 本身良性放行；依赖实际
+ * 更大 count 的式子如 2-count 不覆盖，证据章明示）。 */
 const VALUE_FNS = ['calc', 'calc-size', 'min', 'max', 'clamp', 'abs', 'sign',
   'round', 'mod', 'rem', 'hypot', 'pow', 'sqrt', 'log', 'exp',
-  'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2'];
+  'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2',
+  'progress', 'sibling-index', 'sibling-count'];
 function evalCalc(v, ctx) {
   const src = stripOuterParens(String(v).trim());
   let i = 0;
-  const skipWs = () => { while (src[i] === ' ') i++; };
+  /* R27-4 CSS 空白全集（空格/制表/LF/CR/FF，实机
+   * calc(0\n)/calc(0\r+\r0)/calc(\f0\f) 全有效；
+   * VT 不是 CSS 空白不认）。 */
+  const skipWs = () => {
+    while (' \t\n\r\f'.includes(src[i])) i++;
+  };
   const splitArgs = (inner) => {
     const parts = [];
     let depth = 0, cur = '';
@@ -644,10 +661,15 @@ function evalCalc(v, ctx) {
         : strategy === 'to-zero' ? Math.trunc(q) : Math.round(q);
       const eqStep = vals.length > 1
         && vals[1].equivPx !== undefined ? vals[1].equivPx : step;
+      const eqQ = vals[0].equivPx !== undefined
+        ? vals[0].equivPx / eqStep : 0;
+      const eqR = strategy === 'up' ? Math.ceil(eqQ)
+        : strategy === 'down' ? Math.floor(eqQ)
+        : strategy === 'to-zero' ? Math.trunc(eqQ)
+        : Math.round(eqQ);
       return { ...vals[0], n: r * step,
         equivPx: vals[0].equivPx !== undefined
-          ? Math.round(vals[0].equivPx / eqStep) * eqStep
-          : undefined };
+          ? eqR * eqStep : undefined };
     }
     if (fn === 'calc-size') {
       /* R24-1 calc-size(basis, sum)：basis 关键词按参考盒
@@ -675,6 +697,10 @@ function evalCalc(v, ctx) {
         n: out.equivPx !== undefined ? out.equivPx : out.n,
         equivPx: out.equivPx !== undefined
           ? out.equivPx : out.n };
+    }
+    if (fn === 'sibling-index' || fn === 'sibling-count') {
+      return inner.trim() === ''
+        ? { n: 1, unit: '', cat: 'number', equivPx: 1 } : null;
     }
     const vals = rawArgs.map((x) => evalCalc(x, ctx));
     if (!vals.length || vals.some((x) => !x)) return null;
@@ -733,6 +759,14 @@ function evalCalc(v, ctx) {
       case 'atan2': return ns.length === 2
         ? { n: Math.atan2(ns[0], ns[1]) * 180 / Math.PI,
             unit: 'deg', cat: 'angle' } : null;
+      case 'progress': {
+        if (ns.length !== 3) return null;
+        const useEq = eqs.every((x) => x !== undefined);
+        const [v, a, b] = useEq ? eqs : ns;
+        const ratio = b === a ? (v > a ? 1 : 0)
+          : (v - a) / (b - a);
+        return num(Math.min(1, Math.max(0, ratio)));
+      }
       default: return null;
     }
   }
@@ -799,7 +833,9 @@ function boxHides(nv) {
  * hz/分辨率除法式、-webkit-text-fill-color 同式 alpha 全 0，
  * 双 calc(5%) 和 10% alpha 0.1、双 calc(50%) alpha 1）；
  * 百分比走同一 mathTypeOf 判型（须 percentage，calc(0)/
- * calc(0px)/calc-size()/round() 整声明无效）+ 同一
+ * calc(0px)/calc-size()/无步长 round(50%) 整声明无效，
+ * R27 round(down,0.4%,1%)/calc(round(...)) 百分比同
+ * mathTypeOf/evalCalc 求值，实机 alpha 0/双 50% alpha 1）+ 同一
  * evalCalc/numericVal 求值，旧正则只认裸 N% 把 calc 百分比
  * 吞进颜色名按双隐式 50/50 放行。百分比可前置（calc(0%)
  * red 实机有效）；插值法可省略（裸 color-mix(red,blue)
@@ -814,8 +850,16 @@ function parseColorMix(val, vars) {
   if (!m) return null;
   const parts = splitTopLevel(m[1]);
   let stopParts = parts;
-  if (/^in\s/.test(parts[0] || '')) {
-    const toks = parts[0].split(/\s+/);
+  /* R27-2 var 插值法展开带括号包裹：in var(--sp) 展开
+   * in (srgb)、var(--m)（--m:in srgb）展开 (in srgb)、
+   * in hsl var(--h)（--h:longer hue）展开 in hsl
+   * (longer hue)——valueTokens 递归剥括号组后与裸写
+   * 同判（实机三式藏匿 alpha 0/良性 50% alpha 1；
+   * 旧 split(/\s+/) 把 (srgb)/(longer 当空间名判整
+   * 声明无效，var 含参走 initial 洗白藏匿）。 */
+  const interpToks = valueTokens(parts[0] || '');
+  if (interpToks[0] === 'in') {
+    const toks = interpToks;
     const spaces = ['srgb', 'srgb-linear', 'display-p3',
       'a98-rgb', 'prophoto-rgb', 'rec2020', 'lab', 'oklab',
       'xyz', 'xyz-d50', 'xyz-d65', 'hsl', 'hwb', 'lch',
@@ -846,9 +890,7 @@ function parseColorMix(val, vars) {
           literal = true;
           if (pct < 0 || pct > 100) return null;
         } else {
-          if (fn === 'calc-size' || /\bround\(/.test(tok)) {
-            return null;
-          }
+          if (fn === 'calc-size') return null;
           if (mathTypeOf(tok) !== 'percentage') return null;
           const nv = numericVal(tok, vars);
           if (!nv || nv.missing || nv.unparseable
@@ -1323,7 +1365,7 @@ function layerTokens(layer) {
   for (const ch of layer) {
     if (ch === '(') depth++;
     if (ch === ')') depth--;
-    if (depth === 0 && (ch === ' ' || ch === '\t')) {
+    if (depth === 0 && ' \t\n\r\f'.includes(ch)) {
       if (cur) toks.push(cur);
       cur = '';
     } else if (depth === 0 && ch === '/') {
@@ -1497,7 +1539,7 @@ function valueTokens(v) {
     if (ch === '"' || ch === "'") { quote = ch; cur += ch; }
     else if (ch === '(') { depth++; cur += ch; }
     else if (ch === ')') { depth--; cur += ch; }
-    else if (depth === 0 && /[\s,]/.test(ch)) push();
+    else if (depth === 0 && /[ \t\n\r\f,]/.test(ch)) push();
     else cur += ch;
   }
   push();
@@ -2085,7 +2127,8 @@ function mathTypeOf(tok) {
   let inCalcSize = false;
   const skipWs = () => {
     let n = 0;
-    while (src[i] === ' ' || src[i] === '\t') { i++; n++; }
+    /* R27-4 与 evalCalc 同 CSS 空白全集（LF/CR/FF） */
+    while (' \t\n\r\f'.includes(src[i])) { i++; n++; }
     return n;
   };
   const merge = (a, b) => {
@@ -2283,8 +2326,22 @@ function mathTypeOf(tok) {
       case 'clamp':
         return types.length === 3 ? merged : null;
       case 'round':
-        return types.length >= 1 && types.length <= 2
-          ? merged : null;
+        /* R27-1 无步长 round 只收 number（实机
+         * round(0.4) 有效、round(0.4px)/round(50%)
+         * 整声明无效）；带步长两参同型合并
+         * （round(down,0.4%,1%) percentage）。 */
+        return types.length === 1
+          ? (types[0] === 'number' ? 'number' : null)
+          : types.length === 2 ? merged : null;
+      case 'progress':
+        /* R27-5 三参须全同型（实机 progress(0px,0%,
+         * 100px) 无效，length/percentage 不合并），
+         * 结果 number。 */
+        return types.length === 3
+          && types.every((t) => t === types[0])
+          ? 'number' : null;
+      case 'sibling-index': case 'sibling-count':
+        return types.length === 0 ? 'number' : null;
       case 'mod': case 'rem':
         return types.length === 2 ? merged : null;
       case 'abs':
@@ -2433,7 +2490,8 @@ function isColorTok(tok) {
   /* R26 color-mix 文法同源把关：恰两 stop、插值法合法
    * （可省略默认 oklab）、stop 颜色合法、百分比裸值域
    * [0,100] 或数学函数 percentage 型（calc(0)/calc(0px)/
-   * calc-size/round 无效）、双裸百分比和零无效——无效
+   * calc-size/无步长 round 无效，带步长 round 同求值）、
+   * 双裸百分比和零无效——无效
    * 整声明丢弃回判（transparent 前写保留、单独回落
    * 不透明），不许 alpha 求值侧 fail-closed 冒充有效。 */
   if (fn === 'color-mix') {
@@ -6264,9 +6322,55 @@ function aliasVariants(val, possible) {
   }
   return variants.filter((v) => v !== String(val));
 }
+/* R27-3 注释是 token 分隔符：red 加注释加 calc(0%)
+ * 与 red calc(0%)、in 加注释加 srgb 与 in srgb 同义（实机
+ * alpha 0），注释须替换为空格而非删除（删除把两
+ * token 粘连成 redcalc/insrgb 判无效洗白藏匿）。
+ * 字符串/url() 内的注释样文本不是注释，原样保留
+ * 不误伤（实机 content/url 内含注释样文本）；
+ * 未闭合注释按 CSS 吞到 EOF。 */
+function stripCssComments(css) {
+  const src = String(css);
+  let out = '', i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < src.length) {
+        if (src[j] === '\\') j++;
+        else if (src[j] === c) { j++; break; }
+        j++;
+      }
+      out += src.slice(i, j);
+      i = j;
+    } else if (src.startsWith('/*', i)) {
+      const end = src.indexOf('*/', i + 2);
+      out += ' ';
+      i = end < 0 ? src.length : end + 2;
+    } else if (src.slice(i, i + 4).toLowerCase() === 'url('
+        && !/[\w-]/.test(src[i - 1] || '')) {
+      let j = i + 4, quote = '';
+      while (j < src.length) {
+        const d = src[j];
+        if (quote) {
+          if (d === '\\') j++;
+          else if (d === quote) quote = '';
+        } else if (d === '"' || d === "'") quote = d;
+        else if (d === ')') { j++; break; }
+        j++;
+      }
+      out += src.slice(i, j);
+      i = j;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
 function scanCss(css) {
   const bad = [];
-  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const clean = stripCssComments(css);
   const rules = parseCssRules(clean);
   /* R14/R15 变量作用域：只有无条件 :root/html/* 定义进
    * 确定表 vars（大小写保真、转义归一）；条件 at-rule 内
@@ -7276,6 +7380,44 @@ function scanCss(css) {
      * 救援不洗白（basis 位嵌套良性见 benign） */
     ['box', '#dh-kmh{width:0;width:calc(calc-size(auto, 120px))}'],
     ['box', '#dh-kmh{width:0;width:calc-size(auto, calc-size(auto, 120px))}'],
+    /* R27-1 round 百分比走 mathTypeOf/evalCalc（color+
+     * text-fill+mask，calc(round) 嵌套同判；无步长
+     * round(50%) 无效救援不洗白） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red round(down, 0.4%, 1%), blue round(down, 0.4%, 1%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red round(down, 0.4%, 1%), blue round(down, 0.4%, 1%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(round(down, 0.4%, 1%)), blue calc(round(down, 0.4%, 1%)))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red round(0.4%, 1%), blue round(0.4%, 1%))}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(color-mix(in srgb, red round(down, 0.4%, 1%), blue round(down, 0.4%, 1%)), red)}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red round(50%), blue round(50%))}'],
+    /* R27-2 var 插值法三式（in var/var 整段/in hsl var） */
+    ['opacity-color-filter', ':root{--sp:srgb} #dh-kmh{color:color-mix(in var(--sp), red calc(0%), blue calc(0%))}'],
+    ['opacity-color-filter', ':root{--m:in srgb} #dh-kmh{color:color-mix(var(--m), red calc(0%), blue calc(0%))}'],
+    ['opacity-color-filter', ':root{--h:longer hue} #dh-kmh{color:color-mix(in hsl var(--h), red calc(0%), blue calc(0%))}'],
+    ['opacity-color-filter', ':root{--sp:srgb} #dh-kmh{-webkit-text-fill-color:color-mix(in var(--sp), red calc(0%), blue calc(0%))}'],
+    /* R27-3 注释作 token 分隔符 + 字符串/url 内不误伤
+     * （后两条注释样文本若误剥会吞掉后续藏匿规则） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red/**/calc(0%), blue/**/calc(0%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in/**/srgb, red calc(0%), blue calc(0%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in/**/srgb, red/**/calc(0%), blue/**/calc(0%))}'],
+    ['opacity-color-filter', '.x{content:"/*"} #dh-kmh{opacity:0}'],
+    ['opacity-color-filter', '.x{background:url(a/*)} #dh-kmh{opacity:0}'],
+    /* R27-4 数学函数内 LF/CR/FF 空白（color/opacity/box） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(0%\n+\n0%), blue calc(0%\n+\n0%))}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(0\r+\r0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(\f0\f)}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red calc(0%\r+\r0%), blue calc(0%\r+\r0%))}'],
+    ['box', '#dh-kmh{width:calc(0px\n)}'],
+    /* R27-5 progress/sibling-index/sibling-count 求值
+     * + 无效型救援不洗白 */
+    ['opacity-color-filter', '#dh-kmh{opacity:progress(0, 0, 1)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(progress(0, 0, 1) * 100%), blue calc(progress(0, 0, 1) * 100%))}'],
+    ['box', '#dh-kmh{width:calc(progress(0px, 0px, 100px) * 100px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(sibling-index() - 1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(sibling-count() - 1)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc((sibling-index() - 1) * 100%), blue calc((sibling-index() - 1) * 100%))}'],
+    ['box', '#dh-kmh{width:calc((sibling-index() - 1) * 100px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:progress(0px, 0, 1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:sibling-index(1)}'],
   ];
   const R19_TAGGED_BENIGN = [
     ['display-visibility', '#dh-kmh{visibility:visible}'],
@@ -7779,6 +7921,32 @@ function scanCss(css) {
     ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, rgb(255 0 0 / 0) calc(50%), blue calc(50%))}'],
     ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red calc(50%), blue calc(50%))}'],
     ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:transparent;-webkit-text-fill-color:color-mix(in srgb, red calc(50%), blue calc(50%))}'],
+    /* R27-1 round 50% 良性（color+text-fill+mask+救援） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red round(down, 50.4%, 1%), blue round(down, 50.4%, 1%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red round(50%, 1%), blue round(50%, 1%))}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(color-mix(in srgb, red round(down, 50.4%, 1%), blue round(down, 50.4%, 1%)), red)}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red round(down, 50.4%, 1%), blue round(down, 50.4%, 1%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(round(down, 50.4%, 1%)), blue calc(round(down, 50.4%, 1%)))}'],
+    /* R27-2 var 插值法良性三式 + 救援 */
+    ['opacity-color-filter', ':root{--sp:srgb} #dh-kmh{color:color-mix(in var(--sp), red 50%, blue 50%)}'],
+    ['opacity-color-filter', ':root{--m:in srgb} #dh-kmh{color:color-mix(var(--m), red 50%, blue 50%)}'],
+    ['opacity-color-filter', ':root{--h:longer hue} #dh-kmh{color:color-mix(in hsl var(--h), red 50%, blue 50%)}'],
+    ['opacity-color-filter', ':root{--sp:srgb} #dh-kmh{color:transparent;color:color-mix(in var(--sp), red 50%, blue 50%)}'],
+    /* R27-3 注释分隔良性 + 字符串/url 内注释样文本 */
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in/**/srgb, red/**/50%, blue/**/50%)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:1} .x{content:"/*x*/"}'],
+    ['mask', '#dh-kmh{mask-image:none;background:url(a/*x*/b.png)}'],
+    /* R27-4 LF/CR/FF 空白良性（color/opacity/box 救援） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(50%\n+\n0%), blue calc(50%\n+\n0%))}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(0.9\r)}'],
+    ['box', '#dh-kmh{width:0;width:calc(120px\f)}'],
+    /* R27-5 progress/sibling 良性 */
+    ['opacity-color-filter', '#dh-kmh{opacity:progress(0.5, 0, 1)}'],
+    ['box', '#dh-kmh{width:0;width:calc(progress(100px, 0px, 100px) * 120px)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(progress(50px, 0px, 100px) * 100%), blue calc(progress(50px, 0px, 100px) * 100%))}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:sibling-index()}'],
+    ['box', '#dh-kmh{width:calc(sibling-count() * 120px)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(sibling-index() * 50%), blue calc(sibling-index() * 50%))}'],
   ];
   const counter = [
     '#dh-kmh{visibility:hidden!important}',
@@ -8406,10 +8574,10 @@ function scanCss(css) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
   for (const [fam, c] of R19_TAGGED_COUNTER) {
-    ok(`R26 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
+    ok(`R27 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
   }
   for (const [fam, c] of R19_TAGGED_BENIGN) {
-    ok(`R26 scanner allows benign [${fam}] ` + c,
+    ok(`R27 scanner allows benign [${fam}] ` + c,
       scanCss(c).length === 0);
   }
   /* R19-6/R20 同源双向锁：枚举族 == 标记者族（双向）、guarded
@@ -8421,14 +8589,14 @@ function scanCss(css) {
       .sort();
     const tagB = [...new Set(R19_TAGGED_BENIGN.map((x) => x[0]))]
       .sort();
-    ok('R26 coverage families == tagged counter families',
+    ok('R27 coverage families == tagged counter families',
       JSON.stringify(famIds) === JSON.stringify(tagC));
-    ok('R26 coverage families == tagged benign families',
+    ok('R27 coverage families == tagged benign families',
       JSON.stringify(famIds) === JSON.stringify(tagB));
-    ok('R26 guarded props == coverage enumeration expansion',
+    ok('R27 guarded props == coverage enumeration expansion',
       JSON.stringify(GUARDED_PROPS) === JSON.stringify(
         COVERAGE_FAMILIES.flatMap((f) => f.props)));
-    ok('R26 coverage props disjoint',
+    ok('R27 coverage props disjoint',
       new Set(GUARDED_PROPS).size === GUARDED_PROPS.length);
     const canon = COVERAGE_FAMILIES
       .map((f) => f.id + ':' + f.props.join(',')).join('|');
@@ -8437,7 +8605,7 @@ function scanCss(css) {
       digest ^= canon.charCodeAt(i);
       digest = Math.imul(digest, 0x01000193) >>> 0;
     }
-    ok('R26 coverage digest lock ' + digest.toString(16),
+    ok('R27 coverage digest lock ' + digest.toString(16),
       digest.toString(16) === 'd063e26f');
   }
   /* R19-4 direction×fill×帧形生成矩阵：4 direction ×
