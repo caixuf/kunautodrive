@@ -18,6 +18,10 @@ import {
 } from '../math/Coord.js';
 import { SCENE } from '../theme/tokens.js';
 import { makeSignTexture, makeStripeTexture } from '../utils/CanvasTextureFactory.js';
+import {
+  applyWorldDetail, makeConcreteTexture, makeEpoxyTexture, makeFoliageTexture,
+  makeWearTexture,
+} from '../utils/ProceduralMaterials.js';
 
 function _toCss(hexNum) {
   return '#' + (hexNum >>> 0).toString(16).padStart(6, '0');
@@ -271,6 +275,7 @@ export function createGarageView(scene) {
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -2,
     });
+    applyWorldDetail(padMat, makeWearTexture(), { tileM: 7, strength: 0.55 });
     const padMesh = new THREE.Mesh(new THREE.BoxGeometry(sizeX, 0.12, sizeY), padMat);
     const [tx, ty, tz] = worldToThree(cx, cy, 0.095);
     padMesh.position.set(tx, ty, tz);
@@ -293,7 +298,9 @@ export function createGarageView(scene) {
 
     // 3. 东西两端树池与灌木隔离带（x: 3205.5..3210.2 与 3233.2..3237.8，与最外侧车位留足安全净距）
     const soilMat = getStdMaterial(SCENE.soilBed, 0.95, 0.0);
-    const foliageMat = getStdMaterial(SCENE.verge, 0.82, 0.02);
+    const foliageMat = new THREE.MeshStandardMaterial({
+      color: SCENE.verge, roughness: 0.9, metalness: 0, map: makeFoliageTexture(), flatShading: true,
+    });
     const trunkMat = getStdMaterial(SCENE.soilBed, 0.88, 0.02);
     const poleMat = getStdMaterial(SCENE.poleSteel, 0.45, 0.42);
     const luminaireMat = createEmissiveMaterial(SCENE.garageLedStrip, 0.85);
@@ -591,12 +598,16 @@ export function createGarageView(scene) {
         roughness: 0.42,
         metalness: 0.08,
       });
+      // 环氧地坪伸缩缝 + 细噪（世界坐标，缝距 3m）
+      applyWorldDetail(floorMat, makeEpoxyTexture(), { tileM: 6, strength: 0.95 });
       const floorMesh = new THREE.Mesh(new THREE.BoxGeometry(totalLen, 0.24, hallHalfW * 2), floorMat);
       floorMesh.position.set(centerS, -0.14, 0);
       floorMesh.receiveShadow = true;
       hallGroup.add(floorMesh);
 
-      const aisleMat = getStdMaterial(SCENE.garageAisle, 0.78, 0.04);
+      const aisleMat = applyWorldDetail(new THREE.MeshStandardMaterial({
+        color: SCENE.garageAisle, roughness: 0.6, metalness: 0.05,
+      }), makeEpoxyTexture(), { tileM: 6, strength: 0.8 });
       const aisleMesh = new THREE.Mesh(new THREE.BoxGeometry(totalLen - 0.5, 0.012, 7.0), aisleMat);
       aisleMesh.position.set(centerS, -0.014, 0);
       aisleMesh.receiveShadow = true;
@@ -626,7 +637,9 @@ export function createGarageView(scene) {
       }
 
       // 1b. 四周结构墙体（南侧全高 + 北侧 y>0 剖切矮墙保证剖视相机无遮挡）
-      const wallMat = getStdMaterial(SCENE.garageWall, 0.85, 0.05);
+      const wallMat = applyWorldDetail(new THREE.MeshStandardMaterial({
+        color: SCENE.garageWall, roughness: 0.85, metalness: 0.05,
+      }), makeConcreteTexture(), { tileM: 4, strength: 0.8 });
       const copingMat = getStdMaterial(SCENE.rampCoping, 0.72, 0.05);
 
       // 南侧（z = +hallHalfW）全高挡土墙

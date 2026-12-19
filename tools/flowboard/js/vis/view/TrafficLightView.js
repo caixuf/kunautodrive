@@ -47,6 +47,9 @@ function _applySignalMaterials(materials, lensKind, state) {
   materials.forEach((mat, i) => {
     const lit = (i === idx && !flashingOff);
     mat.emissiveIntensity = lit ? 2.0 : 0.05;
+    // 状态辉光层与亮灯同步：远距/逆光下相位一眼可读，熄灯零辉光不误读
+    const halo = mat.userData && mat.userData.haloMat;
+    if (halo) halo.opacity = lit ? 0.34 : 0.0;
     if (mat.userData && mat.userData.lensKind) {
       const targetTex = lit ? mat.userData.activeTex : mat.userData.dimTex;
       if (targetTex && mat.map !== targetTex) {
@@ -112,6 +115,15 @@ export function createTrafficLightView(scene) {
       lens.position.set(-0.165, y, zCenter);
       lens.rotation.y = -Math.PI / 2;
       parent.add(lens);
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: colorHex, transparent: true, opacity: 0,
+        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+      });
+      mat.userData.haloMat = haloMat;
+      const halo = new THREE.Mesh(new THREE.CircleGeometry(0.30, 24), haloMat);
+      halo.position.set(-0.20, y, zCenter);
+      halo.rotation.y = -Math.PI / 2;
+      parent.add(halo);
       return { mesh: lens, mat };
     }
 

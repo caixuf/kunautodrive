@@ -1,0 +1,572 @@
+/**
+ * ProceduralMaterials.js — V-C2/V-C5/V-C6 共享程序化材质层（2026-12-19）
+ *
+ * 病根（盘点 D8）：楼体 Box UV 0..1 拉伸整张窗格图（窗随楼高变巨型条纹）、
+ * 树是两团纯色球、地面/人行道/路缘/车库地坪大面积平色，与 SU7 车模断层。
+ * 本模块提供零外部资产的程序化纹理 + 世界坐标采样 shader：
+ *   - 立面按真实米制采样（层高 3m、开间 3m），楼多高窗都一样大；
+ *   - 水平面（人行道/路缘/绿化/地坪/标线磨损）按世界 XZ 采样，接缝尺度恒定；
+ *   - 地面双尺度混合打破平铺重复。
+ * 纯函数（hash/树冠簇/变体选择/性能预算）与 DOM 解耦，可单测。
+ * 纹理全部缓存共享；无 document（Node 单测）时返回 null，材质退回纯色不崩。
+ */
+
+/* ── 性能预算口径（送评证据与单测共用同一真相源）──
+ * draw call 是静态场景的硬预算：实例化合批后与实体数量无关；
+ * 三角面随实体数线性，靠簇数分级（大图树多时自动降簇）封顶。 */
+export const CITY_PERF_BUDGET = Object.freeze({
+  treeDrawCalls: 8,          // 树干/枝干/树池 + ≤5 层树冠簇
+  canopyClustersNear: 5,     // 单树树冠簇（近景/小场景）
+  canopyClustersFar: 3,      // 单树树冠簇（大图，树数超阈值）
+  canopyFarThreshold: 1200,  // 树数超过即降簇，三角面封顶
+  canopyTrisPerCluster: 80,  // 近景 IcosahedronGeometry(r, 1) = 80 面；大图降 detail 0 = 20 面
+  facadeVariants: 3,         // 立面变体数（玻璃幕墙/混凝土框架/暖砖）
+  buildingDrawCallsMax: 14,  // 3 变体×(楼体+裙楼+屋顶机房合并) + 远景 3 + 红灯 1 + 余量
+  groundDrawCalls: 1,        // 地面恒 1 mesh
+  streetlightDrawCalls: 6,   // 杆/底座/悬臂/灯头/透镜/辉光
+});
+
+/** 确定性哈希 → [0,1)。同输入同输出，场景重建不闪烁。 */
+export function hash01(a, b, salt = 0) {
+  let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)
+    + Math.imul(salt | 0, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/** 树数 → 单树树冠簇数（大图降簇封顶三角面）。 */
+export function canopyClusterCount(treeCount) {
+  return treeCount > CITY_PERF_BUDGET.canopyFarThreshold
+    ? CITY_PERF_BUDGET.canopyClustersFar
+    : CITY_PERF_BUDGET.canopyClustersNear;
+}
+
+/** 树冠簇几何细分档：小场景（≤160 棵）detail 1（80 面/簇），大图 detail 0（20 面/簇）。 */
+export function canopyDetail(treeCount) {
+  return treeCount > 160 ? 0 : 1;
+}
+
+/**
+ * 树冠簇布局（纯函数）：相对树干顶的偏移/半径/压扁/色相档。
+ * 簇心错落成不规则冠形（非同心双球），variant 决定每棵树的姿态。
+ * 返回 [{dx,dy,dz,r,sy,tint}]，dy 为相对树干顶高度（m）。
+ */
+export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersNear) {
+  const v = Math.min(1, Math.max(0, Number(variant) || 0));
+  const seed = Math.round(v * 997);
+  const all = [
+    { dx: 0, dy: 1.55, dz: 0, r: 1.45, sy: 0.82 },
+    { dx: -0.95, dy: 0.85, dz: 0.35, r: 1.05, sy: 0.78 },
+    { dx: 0.95, dy: 0.95, dz: -0.30, r: 1.00, sy: 0.80 },
+    { dx: 0.25, dy: 2.35, dz: 0.55, r: 0.92, sy: 0.88 },
+    { dx: -0.35, dy: 1.15, dz: -0.85, r: 0.88, sy: 0.76 },
+  ];
+  return all.slice(0, Math.max(1, Math.min(all.length, count))).map((c, i) => {
+    const jx = (hash01(seed, i, 11) - 0.5) * 0.55;
+    const jz = (hash01(seed, i, 23) - 0.5) * 0.55;
+    const jr = 0.88 + hash01(seed, i, 37) * 0.28;
+    return {
+      dx: c.dx + jx,
+      dy: c.dy + (hash01(seed, i, 41) - 0.5) * 0.3,
+      dz: c.dz + jz,
+      r: c.r * jr,
+      sy: c.sy,
+      tint: treeTint(v, i),
+    };
+  });
+}
+
+/** 树冠色相/明度乘子（RGB）：下层深、上层亮，株间黄绿↔深绿漂移。 */
+export function treeTint(variant, clusterIdx) {
+  const v = Math.min(1, Math.max(0, Number(variant) || 0));
+  const layer = Math.min(1, clusterIdx / 4);
+  const warm = (v - 0.5) * 0.22;
+  return [
+    0.78 + layer * 0.30 + warm,
+    0.86 + layer * 0.26,
+    0.74 + layer * 0.20 - warm * 0.6,
+  ];
+}
+
+/** 建筑 seed → 立面变体 0/1/2（同街区混排，避免整排同脸）。 */
+export function facadeVariantForSeed(seed) {
+  const s = Math.abs(Number(seed) || 0);
+  return Math.floor(hash01(Math.round(s * 1000), 7, 3) * CITY_PERF_BUDGET.facadeVariants)
+    % CITY_PERF_BUDGET.facadeVariants;
+}
+
+/** 窗格是否亮灯（确定性，约 34%）：立面纹理与单测共用。 */
+export function facadeWindowLit(col, row, seed = 0) {
+  return hash01(col * 3 + seed * 131, row * 5 + seed * 17, 53) < 0.16;
+}
+
+/** 地面纹理重复数：tile 恒定米制，地面再大颗粒尺度不变。 */
+export function groundRepeatForSize(size, tileM = 26) {
+  return Math.max(1, Math.round((Number(size) || 0) / tileM));
+}
+
+/** 标线磨损乘子（纯函数镜像 shader 采样口径）：0.70..1.0。 */
+export function markingWearAt(x, z) {
+  const n = hash01(Math.round(x * 2), Math.round(z * 2), 71) * 0.6
+    + hash01(Math.round(x * 0.35), Math.round(z * 0.35), 73) * 0.4;
+  return 0.70 + n * 0.30;
+}
+
+/* ═══════════════ Canvas 纹理（缓存共享） ═══════════════ */
+
+const _texCache = new Map();
+
+function _canvas(size) {
+  if (typeof document === 'undefined' || !document.createElement) return null;
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  const ctx = c.getContext && c.getContext('2d');
+  if (!ctx || typeof ctx.fillRect !== 'function') return null;
+  return { c, ctx };
+}
+
+function _finish(key, canvas, anisotropy = 8) {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = anisotropy;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  _texCache.set(key, tex);
+  return tex;
+}
+
+function _speckle(ctx, size, count, colors, seed, rMin = 1, rMax = 2.4) {
+  for (let i = 0; i < count; i++) {
+    const x = hash01(i, seed, 1) * size;
+    const y = hash01(i, seed, 2) * size;
+    const r = rMin + hash01(i, seed, 3) * (rMax - rMin);
+    ctx.fillStyle = colors[Math.floor(hash01(i, seed, 4) * colors.length) % colors.length];
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
+    ctx.fill();
+  }
+}
+
+/**
+ * 立面纹理：256px = 12m×12m（4 开间 × 4 层，层高/开间各 3m）。
+ * variant 0 玻璃幕墙 / 1 混凝土框架 / 2 暖砖。世界坐标采样见 applyWorldFacade。
+ */
+export function makeFacadeTexture(variant = 0) {
+  const key = 'facade' + variant;
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(256);
+  if (!made) return null;
+  const { c, ctx } = made;
+  const palettes = [
+    { wall: '#2b3644', wall2: '#232d3a', frame: '#141c26', glass: '#6d8aa3', glass2: '#3d556b', lit: '#e8c491', spandrel: '#1d2733' },
+    { wall: '#9aa0a4', wall2: '#878e93', frame: '#5d6468', glass: '#4d6a80', glass2: '#2e4356', lit: '#ffd9a0', spandrel: '#7c8388' },
+    { wall: '#8a6a58', wall2: '#7a5c4c', frame: '#4e3a30', glass: '#54707f', glass2: '#31454f', lit: '#ffce8f', spandrel: '#6e5546' },
+  ];
+  const p = palettes[variant % palettes.length];
+  ctx.fillStyle = p.wall;
+  ctx.fillRect(0, 0, 256, 256);
+  const bay = 64; // 3m
+  for (let row = 0; row < 4; row++) {
+    for (let col = 0; col < 4; col++) {
+      const x = col * bay, y = row * bay;
+      // 墙面逐格微差 + 楼板线
+      ctx.fillStyle = hash01(col, row, variant * 9 + 5) > 0.5 ? p.wall : p.wall2;
+      ctx.fillRect(x, y, bay, bay);
+      ctx.fillStyle = p.spandrel;
+      ctx.fillRect(x, y + bay - 9, bay, 9);
+      // 窗洞（幕墙大玻璃 / 框架小窗）
+      const inset = variant === 0 ? 5 : 11;
+      const wx = x + inset, wy = y + 7, ww = bay - inset * 2, wh = bay - 22;
+      ctx.fillStyle = p.frame;
+      ctx.fillRect(wx - 2, wy - 2, ww + 4, wh + 4);
+      const lit = facadeWindowLit(col, row, variant);
+      const grad = ctx.createLinearGradient(wx, wy, wx + ww, wy + wh);
+      if (lit) {
+        grad.addColorStop(0, p.lit);
+        grad.addColorStop(1, '#c98f4e');
+      } else {
+        grad.addColorStop(0, p.glass);
+        grad.addColorStop(0.45, p.glass2);
+        grad.addColorStop(1, p.glass);
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(wx, wy, ww, wh);
+      // 玻璃斜向反光 + 竖框
+      ctx.fillStyle = 'rgba(255,255,255,0.13)';
+      ctx.beginPath();
+      ctx.moveTo(wx + ww * 0.12, wy + wh);
+      ctx.lineTo(wx + ww * 0.42, wy);
+      ctx.lineTo(wx + ww * 0.62, wy);
+      ctx.lineTo(wx + ww * 0.32, wy + wh);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = p.frame;
+      ctx.fillRect(wx + ww / 2 - 1, wy, 2, wh);
+      ctx.fillRect(wx, wy + wh * 0.62, ww, 2);
+    }
+  }
+  // 竖向明框立柱
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  for (let x = 0; x <= 256; x += bay) ctx.fillRect(x - 1, 0, 2, 256);
+  return _finish(key, c);
+}
+
+/** 裙楼商业层：通高玻璃 + 店招带（tile 12m 宽 × 12m 高，底部 4.5m 为店面）。 */
+export function makeStorefrontTexture() {
+  const key = 'storefront';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(256);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#3a424c';
+  ctx.fillRect(0, 0, 256, 256);
+  // 上部退台墙面（裙楼顶层）
+  ctx.fillStyle = '#4a545f';
+  ctx.fillRect(0, 0, 256, 130);
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < 4; col++) {
+      const wx = col * 64 + 9, wy = row * 64 + 10;
+      ctx.fillStyle = '#141c26';
+      ctx.fillRect(wx - 2, wy - 2, 50, 46);
+      const grad = ctx.createLinearGradient(wx, wy, wx + 46, wy + 42);
+      grad.addColorStop(0, facadeWindowLit(col, row, 9) ? '#ffcf8a' : '#5f87a8');
+      grad.addColorStop(1, '#2e4356');
+      ctx.fillStyle = grad;
+      ctx.fillRect(wx, wy, 46, 42);
+      ctx.fillStyle = '#141c26';
+      ctx.fillRect(wx + 22, wy, 2, 42);
+    }
+  }
+  // 店招带
+  ctx.fillStyle = '#33566b';
+  ctx.fillRect(0, 130, 256, 30);
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  for (let i = 0; i < 8; i++) ctx.fillRect(14 + i * 31, 141, 18, 7);
+  // 通高店面玻璃
+  for (let col = 0; col < 4; col++) {
+    const x = col * 64;
+    const grad = ctx.createLinearGradient(x, 160, x + 64, 256);
+    grad.addColorStop(0, '#6d93ad');
+    grad.addColorStop(0.5, '#38536b');
+    grad.addColorStop(1, '#547b96');
+    ctx.fillStyle = grad;
+    ctx.fillRect(x + 3, 160, 58, 90);
+    ctx.fillStyle = 'rgba(255,214,150,0.35)';
+    ctx.fillRect(x + 8, 205, 48, 38);
+    ctx.fillStyle = '#141c26';
+    ctx.fillRect(x, 160, 3, 96);
+    ctx.fillRect(x + 31, 160, 2, 90);
+  }
+  ctx.fillStyle = '#222a33';
+  ctx.fillRect(0, 248, 256, 8);
+  return _finish(key, c);
+}
+
+/** 屋面：防水卷材拼缝 + 设备基座色块（tile 12m）。 */
+export function makeRoofTexture() {
+  const key = 'roof';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(256);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#565d63';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) {
+      ctx.fillStyle = hash01(i, j, 61) > 0.5 ? '#596067' : '#53595f';
+      ctx.fillRect(i * 64, j * 64, 64, 64);
+    }
+  }
+  ctx.fillStyle = 'rgba(20,24,28,0.28)';
+  for (let k = 0; k <= 256; k += 64) {
+    ctx.fillRect(k - 1, 0, 2, 256);
+    ctx.fillRect(0, k - 1, 256, 2);
+  }
+  _speckle(ctx, 256, 900, ['rgba(255,255,255,0.06)', 'rgba(0,0,0,0.10)'], 67);
+  return _finish(key, c);
+}
+
+/** 人行道铺装：tile 2.4m，4×4 块 0.6m 方砖 + 接缝 + 逐砖色差。 */
+export function makePavingTexture() {
+  const key = 'paving';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(256);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#d9dde0';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) {
+      const t = hash01(i, j, 13);
+      ctx.fillStyle = t > 0.66 ? '#e4e8ea' : t > 0.33 ? '#d9dde0' : '#c9ced2';
+      ctx.fillRect(i * 64 + 2, j * 64 + 2, 60, 60);
+    }
+  }
+  ctx.fillStyle = '#7d8388';
+  for (let k = 0; k <= 256; k += 64) {
+    ctx.fillRect(k - 2, 0, 4, 256);
+    ctx.fillRect(0, k - 2, 256, 4);
+  }
+  _speckle(ctx, 256, 1400, ['rgba(255,255,255,0.07)', 'rgba(0,0,0,0.08)'], 17, 0.6, 1.6);
+  return _finish(key, c);
+}
+
+/** 路缘石：混凝土颗粒 + 分段缝（tile 2m）。 */
+export function makeCurbTexture() {
+  const key = 'curb';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(128);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#eceade';
+  ctx.fillRect(0, 0, 128, 128);
+  _speckle(ctx, 128, 700, ['rgba(255,255,255,0.10)', 'rgba(60,58,50,0.12)'], 19, 0.6, 1.8);
+  ctx.fillStyle = 'rgba(70,68,60,0.65)';
+  ctx.fillRect(0, 0, 3, 128);
+  ctx.fillRect(64, 0, 3, 128);
+  return _finish(key, c);
+}
+
+/** 草地/绿化带：多尺度绿斑 + 草叶点（tile 6m）。 */
+export function makeGrassTexture() {
+  const key = 'grass';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(256);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#b9cfa4';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 46; i++) {
+    const x = hash01(i, 29, 1) * 256, y = hash01(i, 29, 2) * 256;
+    const r = 18 + hash01(i, 29, 3) * 42;
+    ctx.fillStyle = ['rgba(150,185,120,0.55)', 'rgba(105,145,88,0.55)', 'rgba(190,205,140,0.5)'][i % 3];
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
+    ctx.fill();
+  }
+  _speckle(ctx, 256, 2600, ['rgba(210,230,175,0.55)', 'rgba(90,130,75,0.55)', 'rgba(225,230,180,0.45)'], 31, 0.6, 1.7);
+  return _finish(key, c);
+}
+
+/** 混凝土（桥墩/挡墙/ETC 岛）：模板拼缝 + 拉杆孔 + 水渍（tile 4m）。 */
+export function makeConcreteTexture() {
+  const key = 'concrete';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(256);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#e3e3de';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 2; i++) {
+    for (let j = 0; j < 2; j++) {
+      ctx.fillStyle = hash01(i, j, 43) > 0.5 ? '#eaeae5' : '#d8d8d2';
+      ctx.fillRect(i * 128, j * 128, 128, 128);
+    }
+  }
+  ctx.fillStyle = 'rgba(60,60,58,0.5)';
+  ctx.fillRect(126, 0, 3, 256);
+  ctx.fillRect(0, 126, 256, 3);
+  ctx.fillStyle = 'rgba(70,70,66,0.55)';
+  for (const [x, y] of [[64, 64], [192, 64], [64, 192], [192, 192]]) {
+    ctx.beginPath();
+    ctx.arc(x, y, 4, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
+    ctx.fill();
+  }
+  for (let i = 0; i < 12; i++) {
+    const x = hash01(i, 47, 1) * 256;
+    ctx.fillStyle = 'rgba(80,82,78,0.16)';
+    ctx.fillRect(x, hash01(i, 47, 2) * 120, 5 + hash01(i, 47, 3) * 9, 90);
+  }
+  _speckle(ctx, 256, 1100, ['rgba(255,255,255,0.07)', 'rgba(0,0,0,0.07)'], 53, 0.6, 1.7);
+  return _finish(key, c);
+}
+
+/** 树皮：竖向纵裂纹（tile 环绕树干）。 */
+export function makeBarkTexture() {
+  const key = 'bark';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(128);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#9a7a5c';
+  ctx.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 26; i++) {
+    const x = hash01(i, 59, 1) * 128;
+    ctx.fillStyle = i % 2 ? 'rgba(38,26,18,0.75)' : 'rgba(122,92,66,0.6)';
+    ctx.fillRect(x, 0, 2 + hash01(i, 59, 2) * 4, 128);
+  }
+  _speckle(ctx, 128, 420, ['rgba(150,118,84,0.4)', 'rgba(30,20,14,0.4)'], 61, 0.6, 1.6);
+  return _finish(key, c);
+}
+
+/** 叶簇：深浅叶团斑点，配 flatShading 簇几何读作 foliage 而非光球。 */
+export function makeFoliageTexture() {
+  const key = 'foliage';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(128);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#7fae72';
+  ctx.fillRect(0, 0, 128, 128);
+  _speckle(ctx, 128, 1500,
+    ['rgba(150,200,130,0.8)', 'rgba(85,140,85,0.85)', 'rgba(195,225,155,0.7)', 'rgba(55,105,62,0.85)'],
+    83, 1.2, 3.2);
+  return _finish(key, c);
+}
+
+/** 车库环氧地坪：细噪 + 伸缩缝网格（tile 6m，缝距 3m）。 */
+export function makeEpoxyTexture() {
+  const key = 'epoxy';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(256);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#c3ccd4';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 30; i++) {
+    const x = hash01(i, 89, 1) * 256, y = hash01(i, 89, 2) * 256;
+    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.07)';
+    ctx.beginPath();
+    ctx.arc(x, y, 14 + hash01(i, 89, 3) * 36, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
+    ctx.fill();
+  }
+  _speckle(ctx, 256, 1800, ['rgba(255,255,255,0.06)', 'rgba(0,0,0,0.09)'], 97, 0.5, 1.4);
+  ctx.fillStyle = 'rgba(16,20,25,0.8)';
+  ctx.fillRect(0, 0, 3, 256);
+  ctx.fillRect(128, 0, 3, 256);
+  ctx.fillRect(0, 0, 256, 3);
+  ctx.fillRect(0, 128, 256, 3);
+  return _finish(key, c);
+}
+
+/** 磨损调制图（灰度 0.68..1.0）：标线/沥青叠加，破除纯平色。 */
+export function makeWearTexture() {
+  const key = 'wear';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(256);
+  if (!made) return null;
+  const { c, ctx } = made;
+  ctx.fillStyle = '#e6e6e6';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 60; i++) {
+    const x = hash01(i, 101, 1) * 256, y = hash01(i, 101, 2) * 256;
+    const r = 8 + hash01(i, 101, 3) * 34;
+    const v = 168 + Math.floor(hash01(i, 101, 4) * 70);
+    ctx.fillStyle = `rgba(${v},${v},${v},0.55)`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
+    ctx.fill();
+  }
+  _speckle(ctx, 256, 1600, ['rgba(120,120,120,0.5)', 'rgba(255,255,255,0.5)'], 103, 0.5, 1.5);
+  return _finish(key, c);
+}
+
+/* ═══════════════ 世界坐标 shader 注入 ═══════════════ */
+
+const WORLD_VARYING_VERT = `
+varying vec3 vCityWorldPos;
+varying vec3 vCityWorldNormal;
+`;
+
+function _injectWorldVaryings(shader) {
+  shader.vertexShader = WORLD_VARYING_VERT + shader.vertexShader.replace(
+    '#include <begin_vertex>',
+    `#include <begin_vertex>
+     vec4 cityWp = vec4(transformed, 1.0);
+     vec3 cityN = normal; // 属性直读，Basic/Standard 材质通用
+     #ifdef USE_INSTANCING
+       cityWp = instanceMatrix * cityWp;
+       cityN = mat3(instanceMatrix) * cityN;
+     #endif
+     cityWp = modelMatrix * cityWp;
+     vCityWorldPos = cityWp.xyz;
+     vCityWorldNormal = normalize(mat3(modelMatrix) * cityN);`,
+  );
+}
+
+/**
+ * 立面世界米制采样：窗格大小与楼体尺寸解耦；顶面自动切屋面纹理。
+ * 材质须带 map=立面纹理；roofTexture 可空（顶面退回纯色调制）。
+ */
+export function applyWorldFacade(material, { tileM = 12, roofTexture = null } = {}) {
+  if (!material) return material;
+  material.onBeforeCompile = (shader) => {
+    _injectWorldVaryings(shader);
+    shader.uniforms.cityTileM = { value: tileM };
+    shader.uniforms.cityRoofMap = { value: roofTexture };
+    shader.uniforms.cityHasRoof = { value: roofTexture ? 1 : 0 };
+    shader.fragmentShader = (WORLD_VARYING_VERT
+      + 'uniform float cityTileM;\nuniform sampler2D cityRoofMap;\nuniform int cityHasRoof;\n'
+      + shader.fragmentShader).replace(
+      '#include <map_fragment>',
+      `#ifdef USE_MAP
+         vec3 cityAn = abs(normalize(vCityWorldNormal));
+         vec2 cityUv;
+         if (cityAn.y > 0.55) {
+           cityUv = vCityWorldPos.xz / cityTileM;
+           vec4 cityRoof = cityHasRoof == 1
+             ? texture2D(cityRoofMap, cityUv) : vec4(0.42, 0.45, 0.48, 1.0);
+           diffuseColor.rgb *= cityRoof.rgb * 1.55;
+         } else {
+           cityUv = (cityAn.x > cityAn.z
+             ? vec2(vCityWorldPos.z, vCityWorldPos.y)
+             : vec2(vCityWorldPos.x, vCityWorldPos.y)) / cityTileM;
+           diffuseColor.rgb *= texture2D(map, cityUv).rgb;
+         }
+       #endif`,
+    );
+  };
+  material.customProgramCacheKey = () => 'city-facade-' + tileM + '-' + (roofTexture ? 1 : 0);
+  return material;
+}
+
+/**
+ * 水平面世界细节叠加：按世界 XZ 采样细节纹理乘进 diffuse。
+ * strength 0..1 控制强度；tileM 为纹理代表的真实米数。
+ */
+export function applyWorldDetail(material, texture, { tileM = 4, strength = 1 } = {}) {
+  if (!material || !texture) return material;
+  material.onBeforeCompile = (shader) => {
+    _injectWorldVaryings(shader);
+    shader.uniforms.cityDetailMap = { value: texture };
+    shader.uniforms.cityDetailTile = { value: tileM };
+    shader.uniforms.cityDetailStrength = { value: strength };
+    shader.fragmentShader = (WORLD_VARYING_VERT
+      + 'uniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\n'
+      + shader.fragmentShader).replace(
+      '#include <map_fragment>',
+      `#include <map_fragment>
+       vec3 cityDetail = texture2D(cityDetailMap, vCityWorldPos.xz / cityDetailTile).rgb;
+       diffuseColor.rgb *= mix(vec3(1.0), cityDetail, cityDetailStrength);`,
+    );
+  };
+  material.customProgramCacheKey = () => 'city-detail-' + tileM + '-' + strength;
+  return material;
+}
+
+/** 地面双尺度混合：近景颗粒 + 远景宏观色块，破除单一平铺的重复感。 */
+export function applyDualScaleGround(material) {
+  if (!material) return material;
+  material.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <map_fragment>',
+      `#ifdef USE_MAP
+         vec4 cityBase = texture2D(map, vMapUv);
+         vec4 cityMacro = texture2D(map, vMapUv * 0.061 + vec2(0.37, 0.73));
+         vec4 cityFine = texture2D(map, vMapUv * 7.31 + vec2(0.19, 0.41));
+         vec3 cityGround = cityBase.rgb
+           * mix(vec3(0.82), cityMacro.rgb * 1.35, 0.55)
+           * mix(vec3(1.0), cityFine.rgb * 1.12, 0.35);
+         diffuseColor.rgb *= cityGround;
+       #endif`,
+    );
+  };
+  material.customProgramCacheKey = () => 'city-ground-dual';
+  return material;
+}
+
+/** 释放缓存纹理（测试/切场景）；生产路径纹理常驻共享，不随 rebuild 释放。 */
+export function clearProceduralTextureCache() {
+  for (const tex of _texCache.values()) tex.dispose();
+  _texCache.clear();
+}

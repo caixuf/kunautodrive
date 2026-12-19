@@ -1,16 +1,16 @@
 /**
- * GroundView.js — 地面（城市街区卫星图占位）
+ * GroundView.js — 地面（程序化地表，V-C6 2026-12-19）
  *
- * 程序化生成"俯视城市"质感的地面纹理（占位卫星图素材）：
- *   - 不再是纯草地，而是街区网格 + 建筑屋顶色块 + 绿地点缀
- *   - 未来接入真实卫星图（OSM 拉取瓦片）时只需替换 _groundTexture 的
- *     生成来源，其余构建逻辑不变
+ * 双尺度混合（近景颗粒 + 宏观色块）+ 米制 tile，破除大面积平色与平铺重复；
+ * 合成小场景用绿地/广场铺装镶嵌，不再画假街道/假屋顶与真实路网打架。
+ * 未来接入真实卫星图时只需替换纹理生成来源，其余构建逻辑不变。
  * 位置 y=-0.05（路面上方 0.10m，防 z-fight）。
  */
 
 import { SCENE } from '../theme/tokens.js';
 import { EDGE_TYPE } from '../core/Constants.js';
 import { worldToThree } from '../math/Coord.js';
+import { applyDualScaleGround, groundRepeatForSize } from '../utils/ProceduralMaterials.js';
 
 const MAX_CUTOUTS = 4;
 
@@ -176,12 +176,12 @@ function buildNaturalGroundTexture() {
       const loam = smoothNoise(x, y, 48, 71) - 0.5;
       const grain = (fineHash(x, y) - 0.5) * 7.5;
 
-      const shade = macro * 15 + meso * 9 + detail * 5 + grain;
-      const warmth = loam * 7;
+      const shade = macro * 26 + meso * 15 + detail * 8 + grain;
+      const warmth = loam * 13;
       const pi = (y * SIZE + x) * 4;
-      data[pi]     = Math.max(68, Math.min(138, Math.round(103 + shade + warmth)));
-      data[pi + 1] = Math.max(76, Math.min(146, Math.round(112 + shade - warmth * 0.25)));
-      data[pi + 2] = Math.max(58, Math.min(120, Math.round(85 + shade * 0.85 - warmth * 0.5)));
+      data[pi]     = Math.max(56, Math.min(152, Math.round(98 + shade + warmth)));
+      data[pi + 1] = Math.max(66, Math.min(158, Math.round(112 + shade - warmth * 0.25)));
+      data[pi + 2] = Math.max(46, Math.min(128, Math.round(78 + shade * 0.85 - warmth * 0.5)));
       data[pi + 3] = 255;
     }
   }
@@ -223,14 +223,14 @@ function buildCityBlockTexture() {
     }
   }
 
-  // ── 街道带：每个街区边缘一条深色带（模拟道路俯视）──
-  ctx.fillStyle = '#4a4d42';
+  // ── 步道带：街区边缘浅色步道（不再模拟假道路与真实路网重叠）──
+  ctx.fillStyle = '#8f9484';
   for (let i = 0; i <= cells; i++) {
     ctx.fillRect(0, i * CELL - 6, size, 12);   // 横街
     ctx.fillRect(i * CELL - 6, 0, 12, size);   // 竖街
   }
 
-  // ── 建筑屋顶块：每个街区随机 4~9 个灰色矩形 ──
+  // ── 广场铺装块：每个街区随机 4~9 个石材铺装矩形（材质分区）──
   for (let cy = 0; cy < cells; cy++) {
     for (let cx = 0; cx < cells; cx++) {
       const seed = (cx * 19349663 + cy * 73856093 + 17) >>> 0;
@@ -247,7 +247,7 @@ function buildCityBlockTexture() {
         const by = cy * CELL + 12 + (s % (CELL - bh - 24));
         s = (s * 1664525 + 1013904223) >>> 0;
         const roofLight = 45 + (s % 25);
-        ctx.fillStyle = `hsl(210, ${10 + (s % 12)}%, ${roofLight}%)`;
+        ctx.fillStyle = `hsl(${36 + (s % 18)}, ${12 + (s % 10)}%, ${roofLight + 8}%)`;
         ctx.fillRect(bx, by, bw, bh);
         // 屋顶阴影边（东南）
         ctx.fillStyle = 'rgba(0,0,0,0.16)';
@@ -421,6 +421,11 @@ export function createGroundView(scene) {
     const geo = _buildGroundGeometry(size, cutouts);
     const authMode = _authoritativeMapMode;
     const texture = selectTexture(authMode);
+    if (texture) {
+      // 米制 tile：自然地表 26m/块、合成镶嵌 160m/块，地面尺寸变化颗粒不变
+      const repeat = authMode ? groundRepeatForSize(size, 26) : groundRepeatForSize(size, 160);
+      texture.repeat.set(repeat, repeat);
+    }
     const mat = new THREE.MeshStandardMaterial({
       color: texture ? 0xffffff : GROUND_BASE,
       map: texture,
@@ -429,6 +434,7 @@ export function createGroundView(scene) {
       polygonOffsetFactor: 4,
       polygonOffsetUnits: 8,
     });
+    if (texture) applyDualScaleGround(mat);
     mesh = new THREE.Mesh(geo, mat);
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.y = -0.05;

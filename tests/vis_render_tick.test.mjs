@@ -238,7 +238,7 @@ function makeM5UpgradeFrame() {
     ok('天气透传到 store', store.env.weather === 'fog' && store.env.visibilityM === 60);
     const tree = ViewRegistry.get('tree');
     ok('行道树双侧实例已构建', tree?.getStats?.().trees > 0);
-    ok('精细行道树保持 3 draw calls', tree?.getStats?.().drawCalls === 3);
+    ok('多簇行道树 draw calls ≤8（预算）', tree?.getStats?.().drawCalls > 0 && tree?.getStats?.().drawCalls <= 8);
     if (store.ego) {
       ok('ego.x 约为 100', Math.abs(store.ego._simX - 100) < 5);
 

@@ -17,6 +17,9 @@
 import { getStdMaterial, createEmissiveMaterial } from '../core/AssetFactory.js';
 import { worldToThree, headingToRotationY } from '../math/Coord.js';
 import { roadHeightAt } from '../math/RoadHeight.js';
+import {
+  applyWorldDetail, makeConcreteTexture, makeWearTexture,
+} from '../utils/ProceduralMaterials.js';
 
 const N_BOOTHS = 4;
 const LANE_W = 3.5;
@@ -31,10 +34,14 @@ export function createETCGateView(scene) {
     const halfW = totalWidth / 2;
 
     // ── 共享材质 ──
-    const plazaMat    = getStdMaterial(0x1a1a1a, 0.92, 0.0);
+    const plazaMat    = applyWorldDetail(new THREE.MeshStandardMaterial({
+      color: 0x2a2d31, roughness: 0.9, metalness: 0.02,
+    }), makeWearTexture(), { tileM: 7, strength: 0.55 });
     const islandMat   = createEmissiveMaterial(0xffcc00, 0.18);
     islandMat.color.setHex(0xffcc00); islandMat.emissive.setHex(0x332200);
-    const boothMat    = getStdMaterial(0xe8e8ec, 0.55, 0.1);
+    const boothMat    = applyWorldDetail(new THREE.MeshStandardMaterial({
+      color: 0xdfe3e8, roughness: 0.5, metalness: 0.12,
+    }), makeConcreteTexture(), { tileM: 3, strength: 0.45 });
     const boothRoofMat= createEmissiveMaterial(0x2255aa, 0.18);
     boothRoofMat.color.setHex(0x2255aa); boothRoofMat.emissive.setHex(0x113355);
     const glassMat    = createEmissiveMaterial(0x0a1a2a, 0.12);
@@ -209,7 +216,9 @@ export function createETCGateView(scene) {
   function _createParkingBarrierGate() {
     const g = new THREE.Group();
 
-    const islandMat = getStdMaterial(0x3a4048, 0.8, 0.08);
+    const islandMat = applyWorldDetail(new THREE.MeshStandardMaterial({
+      color: 0x3a4048, roughness: 0.8, metalness: 0.08,
+    }), makeConcreteTexture(), { tileM: 3, strength: 0.8 });
     const hazardMat = createEmissiveMaterial(0xf5b800, 0.22);
     const cabinetMat = createEmissiveMaterial(0xf59e0b, 0.20);
     const darkMetalMat = getStdMaterial(0x1f2937, 0.45, 0.4);

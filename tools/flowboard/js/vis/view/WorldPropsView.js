@@ -77,7 +77,7 @@ export function createWorldPropsView(scene) {
     if (!Array.isArray(signs) || signs.length === 0) return;
 
     const postGeo = getCylinder(0.045, 0.05, 2.6, 8);
-    const postMat = getStdMaterial(SCENE.poleSteel, { roughness: 0.45, metalness: 0.35 });
+    const postMat = getStdMaterial(SCENE.poleSteel, 0.45, 0.35);
     const posts = new THREE.InstancedMesh(postGeo, postMat, signs.length);
     posts.name = 'world_signs_posts';
 
@@ -137,7 +137,7 @@ export function createWorldPropsView(scene) {
       faceMesh.rotation.y = rotY - Math.PI * 0.5;
       group.add(faceMesh);
 
-      const backMat = getStdMaterial(SCENE.tlHousing, { roughness: 0.65, metalness: 0.25 });
+      const backMat = getStdMaterial(SCENE.tlHousing, 0.65, 0.25);
       const backMesh = new THREE.Mesh(getBox(0.04, 0.66, 0.66), backMat);
       backMesh.position.set(tx, ty + 2.35, tz);
       backMesh.rotation.y = rotY;
@@ -160,7 +160,7 @@ export function createWorldPropsView(scene) {
     if (hydrants.length > 0) {
       const bodyGeo = getCylinder(0.14, 0.16, 0.78, 10);
       const capGeo = getCylinder(0.11, 0.14, 0.18, 10);
-      const hydMat = getStdMaterial(SCENE.hydrantRed, { roughness: 0.45, metalness: 0.2 });
+      const hydMat = getStdMaterial(SCENE.hydrantRed, 0.45, 0.2);
       const bodyInst = new THREE.InstancedMesh(bodyGeo, hydMat, hydrants.length);
       const capInst = new THREE.InstancedMesh(capGeo, hydMat, hydrants.length);
       hydrants.forEach((f, idx) => {
@@ -181,8 +181,8 @@ export function createWorldPropsView(scene) {
     if (benches.length > 0) {
       const seatGeo = getBox(1.75, 0.12, 0.56);
       const legGeo = getBox(0.12, 0.42, 0.52);
-      const seatMat = getStdMaterial(SCENE.benchWood, { roughness: 0.72, metalness: 0.05 });
-      const legMat = getStdMaterial(SCENE.poleSteel, { roughness: 0.5, metalness: 0.35 });
+      const seatMat = getStdMaterial(SCENE.benchWood, 0.72, 0.05);
+      const legMat = getStdMaterial(SCENE.poleSteel, 0.5, 0.35);
       const seatInst = new THREE.InstancedMesh(seatGeo, seatMat, benches.length);
       const legInst = new THREE.InstancedMesh(legGeo, legMat, benches.length * 2);
       benches.forEach((f, idx) => {
@@ -211,8 +211,8 @@ export function createWorldPropsView(scene) {
       const postGeo = getCylinder(0.06, 0.06, 2.35, 8);
       const roofGeo = getBox(3.4, 0.14, 1.4);
       const glassGeo = getBox(3.2, 1.85, 0.06);
-      const steelMat = getStdMaterial(SCENE.poleSteel, { roughness: 0.42, metalness: 0.35 });
-      const roofMat = getStdMaterial(SCENE.shelterRoof, { roughness: 0.58, metalness: 0.2 });
+      const steelMat = getStdMaterial(SCENE.poleSteel, 0.42, 0.35);
+      const roofMat = getStdMaterial(SCENE.shelterRoof, 0.58, 0.2);
       const glassMat = trackMat(new THREE.MeshStandardMaterial({
         color: SCENE.shelterGlass,
         roughness: 0.2,
@@ -254,13 +254,11 @@ export function createWorldPropsView(scene) {
     if (chargers.length > 0) {
       const boxGeo = getBox(0.55, 1.55, 0.38);
       const ledGeo = getBox(0.57, 0.12, 0.4);
-      const bodyMat = getStdMaterial(SCENE.evChargerBody, { roughness: 0.45, metalness: 0.25 });
-      const ledMat = getStdMaterial(SCENE.evChargerLed, {
-        roughness: 0.25,
-        metalness: 0.1,
-        emissive: SCENE.evChargerLed,
-        emissiveIntensity: 0.7,
-      });
+      const bodyMat = getStdMaterial(SCENE.evChargerBody, 0.45, 0.25);
+      const ledMat = trackMat(new THREE.MeshStandardMaterial({
+        color: SCENE.evChargerLed, roughness: 0.25, metalness: 0.1,
+        emissive: SCENE.evChargerLed, emissiveIntensity: 0.7,
+      }));
       const bodyInst = new THREE.InstancedMesh(boxGeo, bodyMat, chargers.length);
       const ledInst = new THREE.InstancedMesh(ledGeo, ledMat, chargers.length);
       chargers.forEach((f, idx) => {

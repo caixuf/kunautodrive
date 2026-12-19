@@ -13,6 +13,7 @@ import { getStdMaterial, getCylinder, getBox } from '../core/AssetFactory.js';
 import { isGarageOrRampEdge } from '../core/Constants.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { directionToRotationY, tangentToNormal, offsetAlongNormal } from '../math/Coord.js';
+import { makeSpeedSignTexture, makeStopSignTexture } from '../utils/CanvasTextureFactory.js';
 
 const SIGN_POLE_H = 2.0;
 const STOP_SIGN_RADIUS = 0.36;
@@ -30,10 +31,8 @@ export function createStreetFurnitureView(scene) {
       const c = group.children[0];
       group.remove(c);
       if (c.geometry) c.geometry.dispose();
-      if (c.material) {
-        if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
-        else c.material.dispose();
-      }
+      if (c.isInstancedMesh && c.dispose) c.dispose();
+      // 共享缓存材质/牌面纹理不释放（AssetFactory + CanvasTextureFactory 拥有）
     }
   }
 
@@ -122,7 +121,9 @@ export function createStreetFurnitureView(scene) {
     const dummy = new THREE.Object3D();
 
     // 八角 STOP 标志：八角柱 + 杆
-    const stopSignMat = getStdMaterial(0xcc2222, 0.4, 0.1);
+    const stopSignMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness: 0.35, metalness: 0.1, map: makeStopSignTexture('STOP'),
+    });
     if (stopSigns.length) {
       const poleGeo = getCylinder(0.025, 0.03, SIGN_POLE_H, 6);
       const signGeo = new THREE.CylinderGeometry(STOP_SIGN_RADIUS, STOP_SIGN_RADIUS, 0.03, 8);
@@ -147,7 +148,9 @@ export function createStreetFurnitureView(scene) {
     }
 
     // 限速圆牌：白面圆盘 + 红边
-    const speedSignMat = getStdMaterial(0xeeeeee, 0.3, 0.1);
+    const speedSignMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness: 0.3, metalness: 0.1, map: makeSpeedSignTexture(40),
+    });
     if (speedSigns.length) {
       const poleGeo = getCylinder(0.025, 0.03, SIGN_POLE_H, 6);
       const signGeo = new THREE.CylinderGeometry(SPEED_SIGN_RADIUS, SPEED_SIGN_RADIUS, 0.025, 24);
@@ -176,41 +179,46 @@ export function createStreetFurnitureView(scene) {
       const pillarGeo = getCylinder(0.04, 0.05, BUS_SHELTER_H, 6);
       const roofGeo = getBox(BUS_SHELTER_W, 0.06, BUS_SHELTER_D);
       const backGeo = getBox(BUS_SHELTER_W, BUS_SHELTER_H * 0.7, 0.03);
-      const pillarMat = getStdMaterial(0x555555, 0.6, 0.4);
-      const roofMat = getStdMaterial(0x4488aa, 0.5, 0.1);
-      const backMat = getStdMaterial(0x88aacc, 0.7, 0.0);
+      const pillarMat = getStdMaterial(0x4a5158, 0.45, 0.5);
+      const roofMat = getStdMaterial(0x353c45, 0.55, 0.25);
+      const backMat = new THREE.MeshStandardMaterial({
+        color: 0x8cb8d0, roughness: 0.15, metalness: 0.1,
+        transparent: true, opacity: 0.42, side: THREE.DoubleSide,
+      });
+      const benchMat = getStdMaterial(0x8b5a2b, 0.72, 0.05);
 
       const count = busShelters.length;
       const pillarMesh = new THREE.InstancedMesh(pillarGeo, pillarMat, count * 2);
       const roofMesh = new THREE.InstancedMesh(roofGeo, roofMat, count);
       const backMesh = new THREE.InstancedMesh(backGeo, backMat, count);
+      const benchGeo = getBox(BUS_SHELTER_W * 0.86, 0.07, 0.42);
+      const benchMesh = new THREE.InstancedMesh(benchGeo, benchMat, count);
       const dummy = new THREE.Object3D();
       busShelters.forEach((s, i) => {
         const hw = BUS_SHELTER_W / 2;
-        // 左柱
-        dummy.position.set(s.x - hw, BUS_SHELTER_H / 2, s.z);
-        dummy.rotation.set(0, 0, 0);
-        dummy.updateMatrix();
+        // 局部偏移随 rotY 旋转（旧实现柱子/背板不转，朝向 π 时整站散架）
+        const place = (lx, ly, lz) => {
+          const v = new THREE.Vector3(lx, ly, lz).applyAxisAngle(new THREE.Vector3(0, 1, 0), s.rotY);
+          dummy.position.set(s.x + v.x, v.y, s.z + v.z); // Coord: shelter local offset
+          dummy.rotation.set(0, s.rotY, 0);
+          dummy.updateMatrix();
+        };
+        place(-hw, BUS_SHELTER_H / 2, -BUS_SHELTER_D / 2);
         pillarMesh.setMatrixAt(i * 2, dummy.matrix);
-        // 右柱
-        dummy.position.set(s.x + hw, BUS_SHELTER_H / 2, s.z);
-        dummy.updateMatrix();
+        place(hw, BUS_SHELTER_H / 2, -BUS_SHELTER_D / 2);
         pillarMesh.setMatrixAt(i * 2 + 1, dummy.matrix);
-        // 顶棚
-        dummy.position.set(s.x, BUS_SHELTER_H, s.z);
-        dummy.rotation.y = s.rotY;
-        dummy.updateMatrix();
+        place(0, BUS_SHELTER_H, 0);
         roofMesh.setMatrixAt(i, dummy.matrix);
-        // 背板
-        dummy.position.set(s.x, BUS_SHELTER_H * 0.35, s.z - BUS_SHELTER_D / 2);
-        dummy.rotation.y = s.rotY;
-        dummy.updateMatrix();
+        place(0, BUS_SHELTER_H * 0.42, -BUS_SHELTER_D / 2);
         backMesh.setMatrixAt(i, dummy.matrix);
+        place(0, 0.46, -BUS_SHELTER_D / 2 + 0.28);
+        benchMesh.setMatrixAt(i, dummy.matrix);
       });
       pillarMesh.instanceMatrix.needsUpdate = true;
       roofMesh.instanceMatrix.needsUpdate = true;
       backMesh.instanceMatrix.needsUpdate = true;
-      group.add(pillarMesh, roofMesh, backMesh);
+      benchMesh.instanceMatrix.needsUpdate = true;
+      group.add(pillarMesh, roofMesh, backMesh, benchMesh);
     }
   }
 

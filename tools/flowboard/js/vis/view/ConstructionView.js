@@ -165,7 +165,7 @@ export function createConstructionView(scene) {
     group.add(post);
 
     // ── 4. 交通锥（缓冲带，带白色反光带） ──
-    const coneMat = new THREE.MeshStandardMaterial({ color: COLOR_CONE_ORANGE, roughness: 0.3, metalness: 0.5 });
+    const coneMat = new THREE.MeshStandardMaterial({ color: COLOR_CONE_ORANGE, roughness: 0.55, metalness: 0.05 });
     const coneGeo = new THREE.ConeGeometry(CONE_RADIUS, CONE_H, 12);
     const bandMat = new THREE.MeshStandardMaterial({ color: COLOR_CONE_BAND, roughness: 0.2, metalness: 0.8 });  // exempt: 交通锥反光带，非车漆
     const bandGeo = new THREE.CylinderGeometry(CONE_RADIUS * 0.88, CONE_RADIUS * 0.82, 0.08, 12);
@@ -177,6 +177,8 @@ export function createConstructionView(scene) {
     if (totalCones > 0) {
       const coneMesh = new THREE.InstancedMesh(coneGeo, coneMat, totalCones);
       const bandMesh = new THREE.InstancedMesh(bandGeo, bandMat, totalCones);
+      const baseGeo = new THREE.BoxGeometry(0.42, 0.04, 0.42);
+      const baseMesh = new THREE.InstancedMesh(baseGeo, coneMat, totalCones);
       let k = 0;
       for (let i = 0; i < coneCount; i++) {
         const cx = constructionStartX + (i + 0.5) * CONE_SPACING;
@@ -192,14 +194,19 @@ export function createConstructionView(scene) {
           dummy.position.set(cx, CONE_H * 0.55, cz);
           dummy.updateMatrix();
           bandMesh.setMatrixAt(k, dummy.matrix);
+          dummy.position.set(cx, 0.02, cz);
+          dummy.updateMatrix();
+          baseMesh.setMatrixAt(k, dummy.matrix);
           k++;
         }
       }
       coneMesh.instanceMatrix.needsUpdate = true;
       bandMesh.instanceMatrix.needsUpdate = true;
+      baseMesh.instanceMatrix.needsUpdate = true;
       coneMesh.castShadow = true;
       group.add(coneMesh);
       group.add(bandMesh);
+      group.add(baseMesh);
     }
   }
 

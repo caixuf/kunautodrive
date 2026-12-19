@@ -1,8 +1,9 @@
 /**
  * TreeView.js — 行道树（沿路两侧低模树木）
  *
- * 设计：
- *   - 3 个 InstancedMesh：树干 + 双层椭球树冠，共 3 draw call
+ * 设计（2026-12-19 V-C5 脱离棒棒糖）：
+ *   - ≤7 个 InstancedMesh：树干/枝干/树池 + 多簇不规则树冠（叶簇纹理 +
+ *     flatShading 簇几何 + 株间色相漂移），大图树多自动降簇封顶三角面
  *   - 30m 间距、道路两侧成列，并与 40m 路灯错开相位
  *   - offset = halfWidth + 3.0m（树池在路灯外侧）
  *   - 道路坐标统一消费 sampleEdgeNodes 的 THREE 坐标与 Coord 法线
@@ -14,17 +15,19 @@ import { EDGE_TYPE, isGarageOrRampEdge } from '../core/Constants.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { pointInPolygonXZ, worldToThree } from '../math/Coord.js';
+import {
+  canopyClusterCount, canopyClusters, canopyDetail, makeBarkTexture, makeFoliageTexture,
+} from '../utils/ProceduralMaterials.js';
 
 const TREE_SPACING = 30;
 const TREE_PHASE   = 5;
 const TREE_OFFSET  = 3.0;
-const TRUNK_H      = 3.2;
-const TRUNK_R      = 0.14;
-const CANOPY_R     = 1.65;
+const TRUNK_H      = 3.4;
+const TRUNK_R      = 0.16;
 
-const COLOR_TRUNK  = 0x5c3a1e;
-const COLOR_CANOPY_LOWER = 0x245f2a;
-const COLOR_CANOPY_UPPER = 0x3d8035;
+const COLOR_TRUNK  = 0x6b4a33;
+const COLOR_CANOPY = 0x4d7d45;
+const COLOR_PIT    = 0x3b2f27;
 
 /* ── 路面避让（2026-08-16 用户报障"树长在道路上"）─────────────────
  * v2 是 SUMO 单方向车道地图：每条 edge 的路面 = centerline 向行进方向
@@ -163,21 +166,18 @@ export function createTreeView(scene) {
   const group = new THREE.Group();
   scene.add(group);
 
-  let trunkMesh, lowerCanopyMesh, upperCanopyMesh;
-  let stats = { trees: 0, drawCalls: 0 };
+  let stats = { trees: 0, drawCalls: 0, clustersPerTree: 0 };
 
   function clear() {
     while (group.children.length) {
       const c = group.children[0];
       group.remove(c);
       if (c.geometry) c.geometry.dispose();
-      if (c.material) {
-        if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
-        else c.material.dispose();
-      }
+      // 材质/纹理为 AssetFactory 与 ProceduralMaterials 共享缓存，不在此释放，
+      // 否则重建后其他 view 拿到已 dispose 的共享材质。
+      if (c.isInstancedMesh && c.dispose) c.dispose();
     }
-    trunkMesh = lowerCanopyMesh = upperCanopyMesh = null;
-    stats = { trees: 0, drawCalls: 0 };
+    stats = { trees: 0, drawCalls: 0, clustersPerTree: 0 };
   }
 
   function build(roadNetwork, worldLayout = null) {
@@ -199,52 +199,105 @@ export function createTreeView(scene) {
 
     if (slots.length === 0) return;
 
-    // ── 第二遍：构建 3 个 InstancedMesh ──
+    // ── 第二遍：实例化构建（树干/枝干/树池 + 多簇树冠）──
     const N = slots.length;
-    const trunkGeo = new THREE.CylinderGeometry(TRUNK_R, TRUNK_R * 1.3, TRUNK_H, 8);
-    const lowerCanopyGeo = new THREE.SphereGeometry(CANOPY_R, 8, 6);
-    const upperCanopyGeo = new THREE.SphereGeometry(CANOPY_R * 0.82, 8, 6);
+    const clustersPerTree = canopyClusterCount(N);
+    const trunkGeo = new THREE.CylinderGeometry(TRUNK_R * 0.72, TRUNK_R * 1.45, TRUNK_H, 7);
+    const branchGeo = new THREE.CylinderGeometry(0.035, 0.075, 1.5, 5);
+    branchGeo.translate(0, 0.75, 0);
+    const pitGeo = new THREE.CircleGeometry(0.85, 14);
+    pitGeo.rotateX(-Math.PI / 2);
+    // 簇几何：二十面体顶点确定性扰动 + flatShading，读作叶团而非光球。
+    const canopyGeo = THREE.IcosahedronGeometry
+      ? new THREE.IcosahedronGeometry(1, canopyDetail(N))
+      : new THREE.SphereGeometry(1, 7, 5); // 测试 stub 无 Icosahedron 时退回低面球
+    {
+      const pos = canopyGeo.attributes.position;
+      for (let vi = 0; vi < pos.count; vi++) {
+        const vx = pos.getX(vi), vy = pos.getY(vi), vz = pos.getZ(vi);
+        const jitter = 0.86 + ((Math.abs(Math.round(vx * 91 + vy * 57 + vz * 131)) % 29) / 29) * 0.30;
+        pos.setXYZ(vi, vx * jitter, vy * jitter, vz * jitter);
+      }
+      canopyGeo.computeVertexNormals();
+    }
 
-    const trunkMat = getStdMaterial(COLOR_TRUNK, 0.8, 0.5);
-    const lowerCanopyMat = getStdMaterial(COLOR_CANOPY_LOWER, 0.78, 0.0);
-    const upperCanopyMat = getStdMaterial(COLOR_CANOPY_UPPER, 0.72, 0.0);
+    const trunkMat = new THREE.MeshStandardMaterial({
+      color: COLOR_TRUNK, roughness: 0.92, metalness: 0, map: makeBarkTexture(),
+    });
+    const canopyMat = new THREE.MeshStandardMaterial({
+      color: COLOR_CANOPY, roughness: 0.95, metalness: 0,
+      map: makeFoliageTexture(), flatShading: true,
+    });
+    const pitMat = getStdMaterial(COLOR_PIT, 1.0, 0.0);
 
-    trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, N);
-    lowerCanopyMesh = new THREE.InstancedMesh(lowerCanopyGeo, lowerCanopyMat, N);
-    upperCanopyMesh = new THREE.InstancedMesh(upperCanopyGeo, upperCanopyMat, N);
+    const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, N);
+    const branchMesh = new THREE.InstancedMesh(branchGeo, trunkMat, N * 3);
+    const pitMesh = new THREE.InstancedMesh(pitGeo, pitMat, N);
+    // 每层簇一个 InstancedMesh（层间色相靠 instanceColor，不增材质数）
+    const canopyMeshes = [];
+    for (let ci = 0; ci < clustersPerTree; ci++) {
+      canopyMeshes.push(new THREE.InstancedMesh(canopyGeo, canopyMat, N));
+    }
 
     const dummy = new THREE.Object3D();
+    const tint = new THREE.Color();
     for (let i = 0; i < N; i++) {
       const s = slots[i];
-      const heightScale = s.heightScale != null ? s.heightScale : (0.88 + s.variant * 0.24);
-      const crownScale = s.crownScale != null ? s.crownScale : (0.90 + s.variant * 0.18);
+      const variant = s.variant != null ? s.variant : 0.5;
+      const heightScale = s.heightScale != null ? s.heightScale : (0.88 + variant * 0.24);
+      const crownScale = s.crownScale != null ? s.crownScale : (0.92 + variant * 0.20);
       const trunkH = TRUNK_H * heightScale;
+      const rotY = variant * Math.PI * 2;
+
       dummy.position.set(s.x, s.py + trunkH / 2, s.z); // Coord: sampled THREE coordinates
-      dummy.rotation.set(0, s.variant * Math.PI * 2, 0);
+      dummy.rotation.set(0, rotY, 0);
       dummy.scale.set(1, heightScale, 1);
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(s.x, s.py + trunkH + 0.65, s.z); // Coord: sampled THREE coordinates
-      dummy.scale.set(crownScale, 0.78 * crownScale, crownScale);
+      dummy.position.set(s.x, s.py + 0.04, s.z); // Coord: sampled THREE coordinates
+      dummy.rotation.set(0, rotY, 0);
+      dummy.scale.set(crownScale, 1, crownScale);
       dummy.updateMatrix();
-      lowerCanopyMesh.setMatrixAt(i, dummy.matrix);
+      pitMesh.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(
-        s.x + (s.variant - 0.5) * 0.45,
-        s.py + trunkH + 2.15,
-        s.z + (0.5 - s.variant) * 0.35,
-      ); // Coord: sampled THREE coordinates
-      dummy.scale.set(0.82 * crownScale, 0.92 * crownScale, 0.82 * crownScale);
-      dummy.updateMatrix();
-      upperCanopyMesh.setMatrixAt(i, dummy.matrix);
+      // 三根主枝从树干上部斜出，撑起树冠簇（比例：枝长≈冠半径）
+      for (let b = 0; b < 3; b++) {
+        dummy.position.set(s.x, s.py + trunkH * 0.82, s.z); // Coord: sampled THREE coordinates
+        dummy.rotation.set(0.62, rotY + b * (Math.PI * 2 / 3), 0, 'YXZ');
+        dummy.scale.set(1, crownScale, 1);
+        dummy.updateMatrix();
+        branchMesh.setMatrixAt(i * 3 + b, dummy.matrix);
+      }
+      dummy.rotation.order = 'XYZ';
+
+      const clusters = canopyClusters(variant, clustersPerTree);
+      clusters.forEach((cl, ci) => {
+        // 簇偏移随树姿态旋转，避免整排树冠朝向一致
+        const cosR = Math.cos(rotY), sinR = Math.sin(rotY); // exempt: 树冠簇局部偏移旋转，非道路放置
+        dummy.position.set(
+          s.x + (cl.dx * cosR - cl.dz * sinR) * crownScale,
+          s.py + trunkH + cl.dy * crownScale,
+          s.z + (cl.dx * sinR + cl.dz * cosR) * crownScale,
+        ); // Coord: sampled THREE coordinates
+        dummy.rotation.set(0, rotY + ci * 1.13, 0);
+        dummy.scale.set(cl.r * crownScale, cl.r * cl.sy * crownScale, cl.r * crownScale);
+        dummy.updateMatrix();
+        canopyMeshes[ci].setMatrixAt(i, dummy.matrix);
+        tint.setRGB(cl.tint[0], cl.tint[1], cl.tint[2]);
+        canopyMeshes[ci].setColorAt(i, tint);
+      });
     }
-    trunkMesh.instanceMatrix.needsUpdate = true;
-    lowerCanopyMesh.instanceMatrix.needsUpdate = true;
-    upperCanopyMesh.instanceMatrix.needsUpdate = true;
-
-    group.add(trunkMesh, lowerCanopyMesh, upperCanopyMesh);
-    stats = { trees: N, drawCalls: 3 };
+    const meshes = [trunkMesh, branchMesh, pitMesh, ...canopyMeshes];
+    for (const m of meshes) {
+      m.instanceMatrix.needsUpdate = true;
+      if (m.instanceColor) m.instanceColor.needsUpdate = true;
+      m.castShadow = true;
+      m.receiveShadow = true;
+      m.frustumCulled = false; // 实例散布全图，包围球无意义（与旧实现一致）
+      group.add(m);
+    }
+    stats = { trees: N, drawCalls: meshes.length, clustersPerTree };
   }
 
   function getGroup() { return group; }

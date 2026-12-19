@@ -20,6 +20,9 @@ import { getTopology, walkFromJunction } from '../model/TopologyModel.js';
 import { mergeGeometries } from '../math/GeometryMerge.js';
 import { SCENE } from '../theme/tokens.js';
 import { ASPHALT_TILE_M, getAsphaltTexture, getAsphaltNormalTexture } from './RoadView.js';
+import {
+  applyWorldDetail, makeConcreteTexture, makeWearTexture,
+} from '../utils/ProceduralMaterials.js';
 
 /* 配色全部来自 theme/tokens.js（P3 设计 token 单一事实源）。
  * TAPER/JUNCTION 必须与 RoadView 路面同色（无缝），所以共享 SCENE.asphalt。 */
@@ -62,6 +65,8 @@ export function createConnectorView(scene) {
       polygonOffsetFactor: offsetFactor,
       polygonOffsetUnits: offsetFactor * 2,
     });
+    // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
+    applyWorldDetail(mat, makeWearTexture(), { tileM: 7, strength: 0.5 });
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -77,6 +82,7 @@ export function createConnectorView(scene) {
       polygonOffsetFactor: -2.5,
       polygonOffsetUnits: -5,
     });
+    applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.85 });
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -198,7 +204,9 @@ export function createConnectorView(scene) {
     }
     if (pierInstances.length > 0) {
       const pierGeo = getCylinder(0.6, 0.75, 1);
-      const pierMat = getStdMaterial(PIER_COLOR, 0.9, 0.0);
+      const pierMat = applyWorldDetail(
+        new THREE.MeshStandardMaterial({ color: PIER_COLOR, roughness: 0.9, metalness: 0 }),
+        makeConcreteTexture(), { tileM: 4, strength: 0.75 });
       const pierMesh = new THREE.InstancedMesh(pierGeo, pierMat, pierInstances.length);
       const dummy = new THREE.Object3D();
       pierInstances.forEach((p, i) => {
@@ -213,7 +221,9 @@ export function createConnectorView(scene) {
     }
     if (capInstances.length > 0) {
       const capGeo = getBox(1, 1, 1);
-      const capMat = getStdMaterial(PIER_COLOR, 0.92, 0.0);
+      const capMat = applyWorldDetail(
+        new THREE.MeshStandardMaterial({ color: PIER_COLOR, roughness: 0.92, metalness: 0 }),
+        makeConcreteTexture(), { tileM: 4, strength: 0.7 });
       const capMesh = new THREE.InstancedMesh(capGeo, capMat, capInstances.length);
       const dummyCap = new THREE.Object3D();
       capInstances.forEach((c, i) => {

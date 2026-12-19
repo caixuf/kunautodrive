@@ -16,6 +16,7 @@ import {
 } from '../math/Coord.js';
 import { isGarageOrRampEdge } from '../core/Constants.js';
 import { SCENE } from '../theme/tokens.js';
+import { applyWorldDetail, makeWearTexture } from '../utils/ProceduralMaterials.js';
 
 const PAINT_Y = 0.162;
 const PAINT_H = 0.018;
@@ -738,6 +739,7 @@ export function createRoadFacilityView(scene) {
         color: 0xf5f5e8, roughness: 0.65, metalness: 0,
         polygonOffset: true, polygonOffsetFactor: -2.5, polygonOffsetUnits: -5,
       });
+      applyWorldDetail(material, makeWearTexture(), { tileM: 2.5, strength: 0.8 });
       const mesh = new THREE.InstancedMesh(geometry, material, layout.marks.length);
       const dummy = new THREE.Object3D();
       layout.marks.forEach((mark, index) => {

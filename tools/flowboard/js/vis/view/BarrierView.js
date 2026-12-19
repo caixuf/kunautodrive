@@ -44,16 +44,16 @@ export function createBarrierView(scene) {
   let group = new THREE.Group();
   scene.add(group);
 
-  let postMesh, upperBeamMesh, lowerBeamMesh;
+  let postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh;
 
   function clear() {
     while (group.children.length) {
       const c = group.children[0];
       group.remove(c);
       if (c.geometry) c.geometry.dispose();
-      if (c.material) c.material.dispose();
+      if (c.isInstancedMesh && c.dispose) c.dispose();
     }
-    postMesh = upperBeamMesh = lowerBeamMesh = null;
+    postMesh = upperBeamMesh = lowerBeamMesh = reflectorMesh = null;
   }
 
   function build(roadNetwork, worldLayout = null) {
@@ -190,11 +190,29 @@ export function createBarrierView(scene) {
       dummy.updateMatrix();
       lowerBeamMesh.setMatrixAt(i, dummy.matrix);
     }
+    // 轮廓标反光片：每 4 根立柱一枚红色反光片（夜间/远距读作连续护栏）
+    const reflectorGeo = new THREE.BoxGeometry(0.10, 0.06, 0.02);
+    const reflectorMat = new THREE.MeshStandardMaterial({
+      color: 0xd62828, roughness: 0.25, metalness: 0.1,
+      emissive: 0xd62828, emissiveIntensity: 0.35,
+    });
+    const reflectorIdx = posts.map((_, i) => i).filter((i) => i % 4 === 0);
+    reflectorMesh = new THREE.InstancedMesh(reflectorGeo, reflectorMat, reflectorIdx.length);
+    reflectorIdx.forEach((pi, k) => {
+      const pp = posts[pi];
+      dummy.position.set(pp.x, BEAM_UPPER_Y + (pp.y - POST_H / 2), pp.z); // Coord: post local
+      dummy.rotation.set(0, pp.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      reflectorMesh.setMatrixAt(k, dummy.matrix);
+    });
+    reflectorMesh.instanceMatrix.needsUpdate = true;
+
     postMesh.instanceMatrix.needsUpdate = true;
     upperBeamMesh.instanceMatrix.needsUpdate = true;
     lowerBeamMesh.instanceMatrix.needsUpdate = true;
 
-    group.add(postMesh, upperBeamMesh, lowerBeamMesh);
+    group.add(postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh);
   }
 
   function getGroup() { return group; }

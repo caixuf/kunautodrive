@@ -6,8 +6,9 @@
  * 仿真侧 scene_pub.cpp 只发道路几何（edges/nodes），不发路灯数据 —— 必须
  * 3D 层从 roadNetwork.edges 自动布局。
  *
- * 设计：
- *   - 4 个 InstancedMesh：pole / arm / head / glow（共 4 draw call）
+ * 设计（2026-12-19 V-C5）：
+ *   - 6 个 InstancedMesh：杆/法兰底座/悬臂/深色灯头/发光透镜/收敛辉光
+ *   - 锥形镀锌杆 + 灯头朝下透镜，白天不再是奶油色光球
  *   - LAMP_SPACING = 40m，道路两侧交替放置
  *   - offset = halfWidth + 1.5m（路灯在路肩外）
  *   - 跳过 type='viaduct_highway' 的 edge（高架场景路灯由 ViaductView 内置）
@@ -27,31 +28,29 @@ import { getTopology } from '../model/TopologyModel.js';
 const LAMP_SPACING = 40;   // 路灯间距（米）
 const LAMP_OFFSET  = 1.5;  // 路灯距路缘外距离（米）
 const POLE_H       = 7.0;  // 杆高
-const ARM_LEN      = 1.8;  // 悬臂长度
-const HEAD_SIZE    = 0.4;  // 灯头尺寸
+const ARM_LEN      = 2.0;  // 悬臂长度
+const HEAD_LEN     = 0.78; // 灯头长（沿悬臂方向）
+const HEAD_W       = 0.30; // 灯头宽
 
-const COLOR_POLE  = 0x3a3a3a;
-const COLOR_HEAD  = 0xfff4d6;
-const COLOR_GLOW  = 0xfff4d6;
+const COLOR_POLE  = 0x4a5158;  // 镀锌钢
+const COLOR_HEAD  = 0x2c3238;  // 灯头深灰铝壳
+const COLOR_LENS  = 0xffd9a0;  // 暖白透镜
 
 export function createStreetlightView(scene) {
   let group = new THREE.Group();
   scene.add(group);
-
-  /** InstancedMesh 池（build 时一次性创建，clear 时 dispose） */
-  let poleMesh, armMesh, headMesh, glowMesh;
 
   function clear() {
     while (group.children.length) {
       const c = group.children[0];
       group.remove(c);
       if (c.geometry) c.geometry.dispose();
-      if (c.material) {
-        if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
-        else c.material.dispose();
+      if (c.isInstancedMesh && c.dispose) c.dispose();
+      // 共享缓存材质不释放；自有材质（透镜/辉光）随 userData 标记释放
+      if (c.material && c.material.userData && c.material.userData.ownedByStreetlight) {
+        c.material.dispose();
       }
     }
-    poleMesh = armMesh = headMesh = glowMesh = null;
   }
 
   function build(roadNetwork, worldLayout = null) {
@@ -213,66 +212,85 @@ export function createStreetlightView(scene) {
 
     if (slots.length === 0) return;
 
-    // ── 第二遍：构建 4 个 InstancedMesh ──
+    // ── 第二遍：构建 6 个 InstancedMesh ──
     const N = slots.length;
-    const poleGeo = new THREE.CylinderGeometry(0.08, 0.12, POLE_H, 8);
-    const armGeo  = new THREE.BoxGeometry(ARM_LEN, 0.08, 0.08);
-    const headGeo = new THREE.BoxGeometry(HEAD_SIZE, HEAD_SIZE * 0.5, HEAD_SIZE * 1.5);
-    const glowGeo = new THREE.SphereGeometry(HEAD_SIZE * 0.6, 8, 6);
+    const poleGeo = new THREE.CylinderGeometry(0.055, 0.11, POLE_H, 10);
+    const baseGeo = new THREE.CylinderGeometry(0.19, 0.24, 0.42, 10);
+    const armGeo = new THREE.CylinderGeometry(0.035, 0.05, ARM_LEN, 8);
+    armGeo.rotateZ(Math.PI / 2); // 圆柱轴向 → +X，配合 directionToRotationY
+    armGeo.translate(ARM_LEN / 2, 0, 0);
+    const headGeo = new THREE.BoxGeometry(HEAD_LEN, 0.09, HEAD_W);
+    const lensGeo = new THREE.BoxGeometry(HEAD_LEN * 0.78, 0.025, HEAD_W * 0.72);
+    const glowGeo = new THREE.SphereGeometry(0.30, 10, 8);
 
-    const poleMat = getStdMaterial(COLOR_POLE, 0.6, 0.3);
-    const armMat  = getStdMaterial(COLOR_POLE, 0.6, 0.3);
-    const headMat = getStdMaterial(COLOR_HEAD, 0.3, 0.6);
-    const glowMat = createEmissiveMaterial(COLOR_GLOW, 1.2);
+    const poleMat = getStdMaterial(COLOR_POLE, 0.42, 0.55);
+    const headMat = getStdMaterial(COLOR_HEAD, 0.45, 0.5);
+    const lensMat = createEmissiveMaterial(COLOR_LENS, 0.85);
+    lensMat.userData = { ownedByStreetlight: true };
+    const glowMat = new THREE.MeshBasicMaterial({
+      color: COLOR_LENS, transparent: true, opacity: 0.16,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    glowMat.userData = { ownedByStreetlight: true };
 
-    poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, N);
+    const poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, N);
     poleMesh.name = 'streetlight_pole';
-    armMesh  = new THREE.InstancedMesh(armGeo, armMat, N);
+    const baseMesh = new THREE.InstancedMesh(baseGeo, poleMat, N);
+    baseMesh.name = 'streetlight_base';
+    const armMesh = new THREE.InstancedMesh(armGeo, poleMat, N);
     armMesh.name = 'streetlight_arm';
-    headMesh = new THREE.InstancedMesh(headGeo, headMat, N);
+    const headMesh = new THREE.InstancedMesh(headGeo, headMat, N);
     headMesh.name = 'streetlight_head';
-    glowMesh = new THREE.InstancedMesh(glowGeo, glowMat, N);
+    const lensMesh = new THREE.InstancedMesh(lensGeo, lensMat, N);
+    lensMesh.name = 'streetlight_lens';
+    const glowMesh = new THREE.InstancedMesh(glowGeo, glowMat, N);
     glowMesh.name = 'streetlight_glow';
 
     const dummy = new THREE.Object3D();
     for (let i = 0; i < N; i++) {
       const s = slots[i];
-      // ── 杆：竖直立在路面高程（s.py，高架/引道路灯随路抬升）──
-      // 注意：sampleEdgeNodes 已做 ENU→THREE 交换，p.x / p.z 已是 THREE 坐标，
-      // 不要再调 worldToThree（会双交换让灯钻地底）
-      dummy.position.set(s.x, s.py + POLE_H / 2, s.z);
+      dummy.scale.set(1, 1, 1);
+      dummy.position.set(s.x, s.py + POLE_H / 2, s.z); // Coord: sampled THREE coordinates
       dummy.rotation.set(0, 0, 0);
       dummy.updateMatrix();
       poleMesh.setMatrixAt(i, dummy.matrix);
 
-      // ── 悬臂：从杆顶向道路方向延伸 ──
-      // 朝向道路中心 = -法线方向（路灯在路肩外，悬臂伸回路上方）
+      dummy.position.set(s.x, s.py + 0.21, s.z); // Coord: sampled THREE coordinates
+      dummy.updateMatrix();
+      baseMesh.setMatrixAt(i, dummy.matrix);
+
+      // 悬臂朝道路中心微上扬（仰角 ~6°），灯头在臂端水平
       const dirX = -s.nx * s.side;
       const dirZ = -s.nz * s.side;
-      const armRotY = directionToRotationY(dirX, dirZ);  // 旋转使 BoxGeometry 的 +X 朝向 dir
-      dummy.position.set(s.x + dirX * ARM_LEN / 2, s.py + POLE_H, s.z + dirZ * ARM_LEN / 2);
-      dummy.rotation.set(0, armRotY, 0);
+      const armRotY = directionToRotationY(dirX, dirZ);
+      dummy.position.set(s.x, s.py + POLE_H - 0.12, s.z); // Coord: sampled THREE coordinates
+      dummy.rotation.set(0, armRotY, 0.10, 'YXZ');
       dummy.updateMatrix();
       armMesh.setMatrixAt(i, dummy.matrix);
+      dummy.rotation.order = 'XYZ';
 
-      // ── 灯头：在悬臂末端，朝下照路 ──
-      dummy.position.set(s.x + dirX * ARM_LEN, s.py + POLE_H - 0.15, s.z + dirZ * ARM_LEN);
+      const headX = s.x + dirX * (ARM_LEN + HEAD_LEN * 0.28);
+      const headZ = s.z + dirZ * (ARM_LEN + HEAD_LEN * 0.28);
+      const headY = s.py + POLE_H + 0.02;
+      dummy.position.set(headX, headY, headZ); // Coord: sampled THREE coordinates
       dummy.rotation.set(0, armRotY, 0);
       dummy.updateMatrix();
       headMesh.setMatrixAt(i, dummy.matrix);
 
-      // ── 灯光辉光：在灯头位置 ──
-      dummy.position.set(s.x + dirX * ARM_LEN, s.py + POLE_H - 0.2, s.z + dirZ * ARM_LEN);
-      dummy.rotation.set(0, 0, 0);
+      dummy.position.set(headX, headY - 0.055, headZ); // Coord: sampled THREE coordinates
+      dummy.updateMatrix();
+      lensMesh.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(headX, headY - 0.12, headZ); // Coord: sampled THREE coordinates
+      dummy.scale.set(1.5, 0.55, 1.0);
       dummy.updateMatrix();
       glowMesh.setMatrixAt(i, dummy.matrix);
     }
-    poleMesh.instanceMatrix.needsUpdate = true;
-    armMesh.instanceMatrix.needsUpdate = true;
-    headMesh.instanceMatrix.needsUpdate = true;
-    glowMesh.instanceMatrix.needsUpdate = true;
-
-    group.add(poleMesh, armMesh, headMesh, glowMesh);
+    for (const m of [poleMesh, baseMesh, armMesh, headMesh, lensMesh, glowMesh]) {
+      m.instanceMatrix.needsUpdate = true;
+      m.castShadow = m !== glowMesh && m !== lensMesh;
+      group.add(m);
+    }
   }
 
   function getGroup() { return group; }

@@ -32,6 +32,10 @@ import { computeEdgeAxis, sampleCleanPolyline, offsetSpine as axisOffsetSpine, b
 import { computeSubsurfaceCutouts, isAuthoritativeMap, setGroundAuthoritativeMode } from './GroundView.js';
 import { SCENE } from '../theme/tokens.js';
 import { MARKING } from '../theme/roadStyle.js';
+import {
+  applyWorldDetail, makeConcreteTexture, makeCurbTexture, makeGrassTexture,
+  makePavingTexture, makeWearTexture,
+} from '../utils/ProceduralMaterials.js';
 
 /* 配色全部来自 theme/tokens.js（P3 设计 token 单一事实源）：
  * 路面/匝道/路肩/人行道/路缘石五级明度拉开（16→20→33→51→66%）。 */
@@ -1678,6 +1682,8 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
+      // 宏观磨损/修补斑块（世界坐标，7m 尺度）破除沥青大面积匀色
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 7, strength: 0.5 });
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }
@@ -1694,6 +1700,7 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 7, strength: 0.45 });
       _rampMat = mat;
       addMergedByTile(rampGeos, mat, 1);
     }
@@ -1712,26 +1719,34 @@ export function createRoadView(scene) {
 
     // 路肩
     if (shoulderGeos.length) {
-      addMergedByTile(shoulderGeos, new THREE.MeshStandardMaterial({
+      const shoulderMat = new THREE.MeshStandardMaterial({
         color: SHOULDER_COLOR,
         roughness: 0.85,
         metalness: 0.05,
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: 0.5, polygonOffsetUnits: 1,
-      }));
+      });
+      applyWorldDetail(shoulderMat, makeConcreteTexture(), { tileM: 4, strength: 0.7 });
+      addMergedByTile(shoulderGeos, shoulderMat);
     }
 
     // 城市路缘石、人行道和绿化带分别合批（瓦片化，见 addMergedByTile），静态路网不随帧更新。
-    const addSurface = function (geometries, color, roughness, poFactor = 0.5) {
+    const addSurface = function (geometries, color, roughness, poFactor = 0.5, detail = null) {
       if (!geometries.length) return;
-      addMergedByTile(geometries, new THREE.MeshStandardMaterial({
+      const mat = new THREE.MeshStandardMaterial({
         color, roughness, metalness: 0, side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: poFactor, polygonOffsetUnits: poFactor * 2,
-      }));
+      });
+      // 世界坐标细节：路缘分段缝/人行道方砖接缝/绿化草纹，尺度与几何无关
+      if (detail) applyWorldDetail(mat, detail.texture, detail);
+      addMergedByTile(geometries, mat);
     };
-    addSurface(curbGeos, CURB_COLOR, 0.78, -1);
-    addSurface(sidewalkGeos, SIDEWALK_COLOR, 0.92, 0.5);
-    addSurface(vergeGeos, VERGE_COLOR, 1.0, 1);
+    addSurface(curbGeos, CURB_COLOR, 0.78, -1,
+      { texture: makeCurbTexture(), tileM: 2, strength: 0.9 });
+    addSurface(sidewalkGeos, SIDEWALK_COLOR, 0.92, 0.5,
+      { texture: makePavingTexture(), tileM: 2.4, strength: 0.95 });
+    addSurface(vergeGeos, VERGE_COLOR, 1.0, 1,
+      { texture: makeGrassTexture(), tileM: 6, strength: 0.9 });
 
     // 白色车道线（材质引用存 _whiteLineMat；emissive 由 setMarkingEmissive 控制，
     //   real 风默认 0 不发光，SR/BEV 风抬高配合 Bloom 出霓虹辉光）
@@ -1746,6 +1761,7 @@ export function createRoadView(scene) {
         depthWrite: false,
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
       });
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.85 });
       _whiteLineMat = mat;
       addMergedByTile(whiteLineGeos, mat, 3);
     }
@@ -1762,6 +1778,7 @@ export function createRoadView(scene) {
         depthWrite: false,
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
       });
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.8 });
       _yellowLineMat = mat;
       addMergedByTile(yellowLineGeos, mat, 3);
     }

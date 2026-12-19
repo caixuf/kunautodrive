@@ -10,6 +10,10 @@
  */
 
 import { mergeGeometries } from '../math/GeometryMerge.js';
+import {
+  applyWorldDetail, makeBarkTexture, makeConcreteTexture, makeCurbTexture,
+  makeFoliageTexture, makeGrassTexture, makeWearTexture,
+} from '../utils/ProceduralMaterials.js';
 
 /** wrap 前瞻余量（米）：高架 deck 实际建造长度 = wrap 周期 + LOOKAHEAD，
  *  使 deck 末端始终超出当前 wrap 周期边界，消除 ego 接近周期末尾时
@@ -45,6 +49,21 @@ function _ensureMaterials() {
     }),
     curb: new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.85 }),
   };
+  // V-C6 世界坐标细节：路面磨损/混凝土模板缝/草纹/路缘分段，破除平色
+  applyWorldDetail(_mats.road, makeWearTexture(), { tileM: 7, strength: 0.5 });
+  applyWorldDetail(_mats.roadDark, makeWearTexture(), { tileM: 7, strength: 0.45 });
+  applyWorldDetail(_mats.lineWhite, makeWearTexture(), { tileM: 2.5, strength: 0.8 });
+  applyWorldDetail(_mats.lineYellow, makeWearTexture(), { tileM: 2.5, strength: 0.75 });
+  applyWorldDetail(_mats.concrete, makeConcreteTexture(), { tileM: 4, strength: 0.8 });
+  applyWorldDetail(_mats.concreteDark, makeConcreteTexture(), { tileM: 4, strength: 0.75 });
+  applyWorldDetail(_mats.grass, makeGrassTexture(), { tileM: 6, strength: 0.9 });
+  applyWorldDetail(_mats.dirt, makeGrassTexture(), { tileM: 5, strength: 0.6 });
+  applyWorldDetail(_mats.curb, makeCurbTexture(), { tileM: 2, strength: 0.9 });
+  _mats.treeTrunk.map = makeBarkTexture();
+  for (const leaf of [_mats.treeLeaf, _mats.treeLeafDark, _mats.treeLeafLight]) {
+    leaf.map = makeFoliageTexture();
+    leaf.flatShading = true;
+  }
   return _mats;
 }
 
