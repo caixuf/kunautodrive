@@ -11,6 +11,7 @@
  */
 
 import { buildHmiState, malformedAlertFields } from '../tools/flowboard/js/vis/hud/HmiModel.js';
+import { computeDrivingStatus } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
 import { ok, eq, done } from './test-utils.mjs';
 
 console.log('=== HMI 专区纯模型门禁 ===\n');
@@ -1079,6 +1080,88 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('R8 gap sentinel -1 not malformed still all normal', !noAll(m));
   m = clone(); m.behavior.left_gap = 12.5; m.behavior.right_gap = 30;
   ok('R8 gap valid values still all normal', !noAll(m));
+}
+
+/* ── R9 足迹投影横穿/斜行 + heading 未知 + 跨组件同源一致 ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0, mu_scale: 1 },
+      perception_entities: [] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1, blocked: false,
+      left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 5, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const stOf = (m) => buildHmiState({ metrics: m }, 'live');
+  const noAll = (m) => !stOf(m).alerts.items.some((it) => it.label === '全部正常');
+  const truck = { type: 'truck', x: 30, y: 4, vx: 0, vy: 5,
+    length: 12, width: 2.5, heading: Math.PI / 2 };
+
+  let m = clone(); m.scene.perception_entities = [truck];
+  ok('R9-3 HMI crossing truck lead not clear gap 26m',
+    stOf(m).perception.leadText !== '前方畅通'
+    && stOf(m).driving.leadGapText === '26 m'
+    && stOf(m).driving.risk.label !== '前方畅通');
+  m = clone();
+  m.scene.perception_entities = [{ type: 'truck', x: 20, y: 4.5, vx: 5, vy: 5,
+    length: 12, width: 2, heading: Math.PI / 4 }];
+  ok('R9-3 HMI diagonal truck lead not clear',
+    stOf(m).perception.leadText !== '前方畅通'
+    && stOf(m).driving.leadGapText === '12.8 m');
+  m = clone(); m.scene.perception_entities = [{ ...truck, y: 7.5 }];
+  ok('R9-3 HMI crossing truck beyond footprint clear',
+    stOf(m).perception.leadText === '前方畅通');
+
+  const noHead = { type: 'truck', x: 30, y: 5, vx: 5, vy: 0,
+    length: 12, width: 2.5 };
+  m = clone(); m.scene.perception_entities = [noHead];
+  ok('R9-3 HMI heading-missing long truck banner+blocker unknown',
+    noAll(m) && stOf(m).diag.allNormalBlockers.includes('lead-heading-unknown')
+    && stOf(m).alerts.items.some((it) => it.label.includes('前车航向未知'))
+    && stOf(m).perception.leadText === '前车未知'
+    && stOf(m).driving.leadGapText === '--');
+  m = clone(); m.scene.perception_entities = [{ ...noHead, heading: 'bad' }];
+  ok('R9-3 HMI heading-malformed long truck banner+blocker unknown',
+    noAll(m) && stOf(m).diag.allNormalBlockers.includes('lead-heading-unknown')
+    && stOf(m).perception.leadText === '前车未知');
+  m = clone(); m.scene.perception_entities = [{ ...noHead, y: 8 }];
+  ok('R9-3 HMI heading-missing long truck far clear no blocker',
+    stOf(m).perception.leadText === '前方畅通'
+    && !stOf(m).diag.allNormalBlockers.includes('lead-heading-unknown'));
+
+  /* R9-1 跨组件同源：同一 metrics 下 HUD 模型与 HMI 模型
+   * kmh/方向/油门/制动/L3/BEV/车道/风险逐项相等（同帧渲染
+   * 的模型层前提；app 层共享限流门见 layout 静态契约）。 */
+  m = clone();
+  m.scene.ego = { x: 0, y: 0, heading: 0, speed: -1, vx: -1, vy: 0,
+    length: 4.6, width: 1.9, mu_scale: 1, throttle: 0.37, brake: 0.12,
+    steer: -0.6 };
+  m.control_debug = { mode: 'MANEUVER', speed: -1, hazard: false,
+    throttle: 0.37, brake: 0.12, steer: -0.6 };
+  m.behavior.state = 'U_TURN';
+  m.tor = { state: 'ACTIVE' };
+  m.bev = { count: 42 };
+  m.scene.perception_entities = [{ type: 'car', x: 30, y: 0, vx: 5, vy: 0,
+    length: 4.6, width: 1.9, heading: 0 }];
+  const hud = computeDrivingStatus(m);
+  const hmi = stOf(m);
+  ok('R9-1 HUD/HMI same-source kmh/ms equal (reverse -3.6kmh)',
+    hud.speedKmh === hmi.driving.speedKmh && hud.speed === hmi.driving.speed
+    && Math.abs(hud.speedKmh + 3.6) < 1e-9);
+  ok('R9-1 HUD/HMI steer/throttle/brake equal',
+    hud.steerDeg === hmi.driving.steerDeg
+    && hud.throttle === hmi.driving.throttle
+    && hud.brake === hmi.driving.brake);
+  ok('R9-1 HUD/HMI L3 tor/BEV/lane/risk equal',
+    hud.tor.label === hmi.diag.torLabel
+    && hud.bevText === hmi.perception.bevText && hud.bevText === 'BEV: 42'
+    && ('L' + (hud.lane.index + 1) + '/' + hud.lane.count)
+      === hmi.driving.laneText
+    && hud.risk.label === hmi.driving.risk.label
+    && hud.behavior.label === hmi.driving.behavior.label
+    && hud.control.label === hmi.driving.control.label);
 }
 
 done();

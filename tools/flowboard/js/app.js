@@ -837,16 +837,15 @@ function _renderFreshness(result, opts) {
     _lastFreshnessRenderKey = renderKey;
     _renderNodeStatus();
     /* 非 live 且无新帧时，HMI 横幅/诊断的数据年龄也要随 tick 走，
-     * 不许停在切换瞬间的值装新鲜。走非 force 路径受 updateHmi 的
-     * 250ms 限流，tick 约 1Hz 时年龄照常推进（注释与代码同口径）。 */
-    if (result.state !== 'live') updateHmi(false);
+     * 不许停在切换瞬间的值装新鲜。走非 force 路径受 updateHudHmi
+     * 共享 250ms 限流，tick 约 1Hz 时年龄照常推进（注释与代码同口径）。 */
+    if (result.state !== 'live') updateHudHmi(false);
   }
   // 状态切换时同步重渲染 HUD/HMI 文案面（「全部正常/前方畅通」类
   // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
   // updateAll 不跑，只靠 tick 改 pill 会留下文案残影。
   if (prevState !== result.state) {
-    updateDriveHud(true);
-    updateHmi(true);
+    updateHudHmi(true);
     _refreshTopoStatusDots();
     // G-M1：详情面板开着时随新鲜度切换重渲染（live 打开后转 stale/
     // 断连，面板不许仍绿「运行中」）；节点已消失则 closeDetail 回收让位。
@@ -2008,12 +2007,23 @@ function updateLaneDiagHud(force) {
  * 快捷键 I 开关；URL ?hud=0 默认关闭；手动驾驶模式下由 CSS 自动让位给 game-hud。
  * ═══════════════════════════════════════════════════════════════ */
 var driveHudOn = true;
-var _lastDriveHudMs = 0;
-var _DRIVE_HUD_MS = 250;         // 4Hz：与车道诊断 HUD 同频，DOM 写入可忽略
-
-/* HMI 专区（#hmi-card）：4Hz 限流，折叠时零开销；逻辑在 HmiModel/HmiPanel。 */
-var _lastHmiMs = 0;
-var _HMI_MS = 250;
+/* R9 同页跨组件同帧：HUD 与 HMI 共用一个 4Hz 限流门、同一
+ * topoData snapshot 原子渲染。旧口径两边各 250ms 限流相位
+ * 不同，数据在动时同页 HUD 渲染帧 N、HMI 渲染帧 N+k——
+ * r8 after-stale-1920 实测 HUD -3km/h/-1.0m/s 与 HMI
+ * 2km/h/0.4m/s 同页打架（方向/油门/L3/BEV 同理）。共享门
+ * 后任一入口触发都把两边一起刷到同一帧，不存在半新半旧。 */
+var _lastHudHmiMs = 0;
+var _HUD_HMI_MS = 250;           // 4Hz：与车道诊断 HUD 同频，DOM 写入可忽略
+function updateHudHmi(force) {
+  var now = performance.now();
+  if (!force && now - _lastHudHmiMs < _HUD_HMI_MS) return;
+  _lastHudHmiMs = now;
+  var snap = topoData;
+  var fresh = _freshnessResult;
+  updateDriveHud(snap, fresh);
+  updateHmi(snap, fresh);
+}
 function _syncFreshnessRoots(state) {
   var hud = document.getElementById('drive-hud');
   if (hud) applyFreshnessRoot(hud, state);
@@ -2023,19 +2033,18 @@ function _syncFreshnessRoots(state) {
   if (hmiCard) applyFreshnessRoot(hmiCard, state);
 }
 
-function updateHmi(force) {
+/* HMI 专区（#hmi-card）：折叠时零开销；逻辑在 HmiModel/HmiPanel。
+ * 只由 updateHudHmi 以同一 snapshot 调用，不自带限流/数据源。 */
+function updateHmi(snap, fresh) {
   var body = document.getElementById('hmi-body');
   if (!body) return;
-  applyFreshnessRoot(body, freshnessPresentation(_freshnessResult).state);
+  applyFreshnessRoot(body, freshnessPresentation(fresh).state);
   var card = document.getElementById('hmi-card');
-  if (card) applyFreshnessRoot(card, freshnessPresentation(_freshnessResult).state);
+  if (card) applyFreshnessRoot(card, freshnessPresentation(fresh).state);
   if (card && card.classList.contains('collapsed')) return;
-  var now = performance.now();
-  if (!force && now - _lastHmiMs < _HMI_MS) return;
-  _lastHmiMs = now;
   try {
     /* 传整个判读结果（含数据年龄），HMI 横幅/诊断与 pill 同口径。 */
-    updateHmiPanel(body, buildHmiState(topoData, _freshnessResult));
+    updateHmiPanel(body, buildHmiState(snap, fresh));
   } catch (e) {
     reportDiag('hmi', e);
   }
@@ -2046,7 +2055,7 @@ function setDriveHud(on, opts) {
   driveHudOn = !!on;
   var hud = document.getElementById('drive-hud');
   if (hud) hud.classList.toggle('hidden', !driveHudOn);
-  if (driveHudOn) updateDriveHud(true);
+  if (driveHudOn) updateHudHmi(true);
   // HUD 隐藏后 --dh-h 要归零，事故时间轴才能落回底部
   _syncHudHeightVar();
   if (!opts || !opts.silent) toast(driveHudOn ? '驾驶态势 HUD：开' : '驾驶态势 HUD：关');
@@ -2063,11 +2072,13 @@ function _dhFreshLabel(label, tone) {
 
 /* 速度主读数旁的新鲜度限定：冻结速度必须就近标最后已知+年龄，
  * 不能只靠诊断芯片/侧栏 pill 暗示。live 时隐藏，不占版面。 */
-function _updateHudFreshLabel(hasData) {
+function _updateHudFreshLabel(hasData, fresh) {
   var el = document.getElementById('dh-fresh');
   if (!el) return;
-  /* R5 最后已知只在真有冻结值时标；unknown 只标数据校验中。 */
-  var pres = freshnessPresentation(_freshnessResult, hasData);
+  /* R5 最后已知只在真有冻结值时标；unknown 只标数据校验中。
+   * fresh 缺省（新鲜度 tick 单独刷新标签时）读当前判读。 */
+  var pres = freshnessPresentation(
+    fresh === undefined ? _freshnessResult : fresh, hasData);
   var show = pres.state !== 'live';
   var text = show ? (pres.shortLabel || pres.label) : '';
   if (el._prevText !== text) { el._prevText = text; el.textContent = text; }
@@ -2190,28 +2201,26 @@ function _dhWidth(id, frac) {
   }
 }
 
-function updateDriveHud(force) {
+function updateDriveHud(snap, fresh) {
   /* HUD 更新路径抛错不冻结整页：守卫为主（纯函数不抛错），
-   * 这里兜底只降级 HUD 自身并报 diag，其余 updateAll 照常。 */
+   * 这里兜底只降级 HUD 自身并报 diag，其余 updateAll 照常。
+   * 只由 updateHudHmi 以同一 snapshot 调用，不自带限流。 */
   try {
-    _updateDriveHudInner(force);
+    _updateDriveHudInner(snap, fresh);
   } catch (e) {
     reportDiag('hud', e);
     _dhChip('dh-diag', 'HUD 数据异常', 'crit');
   }
 }
 
-function _updateDriveHudInner(force) {
+function _updateDriveHudInner(snap, fresh) {
   if (!driveHudOn) return;
-  var now = performance.now();
-  if (!force && now - _lastDriveHudMs < _DRIVE_HUD_MS) return;
-  _lastDriveHudMs = now;
   var hud = document.getElementById('drive-hud');
   if (!hud) return;
-  applyFreshnessRoot(hud, freshnessPresentation(_freshnessResult).state);
+  applyFreshnessRoot(hud, freshnessPresentation(fresh).state);
 
-  var st = computeDrivingStatus(topoData && topoData.metrics);
-  _updateHudFreshLabel(st.hasData);
+  var st = computeDrivingStatus(snap && snap.metrics);
+  _updateHudFreshLabel(st.hasData, fresh);
   if (!st.hasData) {
     /* 无数据：整条 HUD 回诚实占位，不许残留上一帧冻结值或初始
      * HTML 的假值（前方畅通/μ=1.00/LANE_FOLLOW）装活。 */
@@ -2231,7 +2240,7 @@ function _updateDriveHudInner(force) {
     _dhChip('dh-odd', 'ODD 未知', 'idle');
     var muEl0 = document.getElementById('dh-mu');
     if (muEl0) muEl0.classList.remove('dh-mu-alert');
-    var presN = freshnessPresentation(_freshnessResult);
+    var presN = freshnessPresentation(fresh);
     if (presN.state !== 'live') _dhChip('dh-diag', presN.diagLabel || presN.shortLabel, presN.tone);
     else _dhChip('dh-diag', '等待驾驶数据', 'idle');
     _ldSet('dh-p2p-slot', '');
@@ -2297,7 +2306,7 @@ function _updateDriveHudInner(force) {
   }
   /* R5 无驾驶模式值不挂空 chip（demo 无数据尤其） */
   var drv = document.getElementById('dh-drv');
-  var drvFresh = freshnessPresentation(_freshnessResult).state;
+  var drvFresh = freshnessPresentation(fresh).state;
   if (st.driverMode && drvFresh !== 'demo' && drvFresh !== 'unknown') {
     if (drv) drv.style.display = '';
     _dhChip('dh-drv', st.driverMode,
@@ -2348,8 +2357,11 @@ function _updateDriveHudInner(force) {
     : Math.round(st.throttle * 100) + '%');
   _ldSet('dh-brk-val', st.brake === null ? '--'
     : Math.round(st.brake * 100) + '%');
+  /* 方向零点吸附与 HMI 同口径：|deg|<0.05 显 +0.0°，不一面
+   * -0.0° 一面 +0.0° 同页打架（R9 跨组件一致）。 */
   _ldSet('dh-steer', st.steerDeg === null ? '--'
-    : (st.steerDeg >= 0 ? '+' : '') + st.steerDeg.toFixed(1) + '°');
+    : (Math.abs(st.steerDeg) < 0.05 ? '+0.0°'
+      : (st.steerDeg > 0 ? '+' : '') + st.steerDeg.toFixed(1) + '°'));
   _ldSet('dh-att', st.attitudeText || 'P -- · R --');
   var muTone = st.muScale === null ? 'idle' : (st.isSlippery ? 'warn' : 'ok');
   _dhChip('dh-mu', _dhFreshLabel(st.muText || 'μ=--', muTone), muTone);
@@ -2439,7 +2451,7 @@ function _updateDriveHudInner(force) {
   }
   /* 非 live 时整条边框不报 ok 绿：demo 紫、其余中性（状态色由
    * HUD 根节点 fresh-* 边框规则给），告警 warn/bad 照常压过。 */
-  var freshState = freshnessPresentation(_freshnessResult).state;
+  var freshState = freshnessPresentation(fresh).state;
   var frame = tones.indexOf('bad') >= 0 ? 'tone-bad'
     : (tones.indexOf('warn') >= 0 ? 'tone-warn'
     : (freshState === 'demo' ? 'tone-demo' : (freshState === 'live' ? 'tone-ok' : 'tone-idle')));
@@ -2610,10 +2622,9 @@ function updateAll() {
 
   /* 车道诊断 HUD：内部按 4Hz 限流，未开启时直接 return（零开销） */
   updateLaneDiagHud(false);
-  /* 驾驶态势 HUD：同样 4Hz 限流 */
-  updateDriveHud(false);
-  /* HMI 专区：同样 4Hz 限流，折叠时零开销 */
-  updateHmi(false);
+  /* 驾驶态势 HUD + HMI 专区：共享 4Hz 门、同一 snapshot 原子
+   * 同帧渲染（R9），不许两边各渲染一帧同页打架。 */
+  updateHudHmi(false);
   /* 周期性拉取 /api/incident/trace 事故摘要（节流 3s） */
   fetchIncidentTrace(false);
 
@@ -3905,7 +3916,7 @@ function initAll() {
   // 3b. HUD 高度 → CSS 变量（事故时间轴据此避让，见 _initHudHeightObserver）
   _initHudHeightObserver();
   var hmiBody = document.getElementById('hmi-body');
-  if (hmiBody) { initHmiPanel(hmiBody); updateHmi(true); }
+  if (hmiBody) { initHmiPanel(hmiBody); updateHudHmi(true); }
 
   // 5. Restore saved UI state
   setTimeout(function() {

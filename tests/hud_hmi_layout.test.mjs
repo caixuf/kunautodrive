@@ -27,9 +27,18 @@ console.log('=== HUD/HMI layout contract (rendered, R3-G1) ===\n');
  * 已知条件藏匿（#drive-hud.hidden 开关、game-hud 激活让位、
  * scene3d-fullpage）是产品功能不是藏匿，精确豁免。 */
 const CRITICAL = ['dh-kmh', 'dh-risk', 'dh-odd', 'dh-gap', 'dh-ttc'];
+/* R9 HMI 四格横幅入扫描域：四格关键读数 + 告警横幅与 HUD
+ * 关键面同罪同门（静态扫描 + 渲染祖先链检），不许只护 HUD
+ * 把 HMI 四格/横幅用 mask 等手法抹掉。 */
+const HMI_CRITICAL = ['hmi-speed-kmh', 'hmi-risk', 'hmi-gap', 'hmi-ttc',
+  'hmi-alerts'];
+const ALL_CRITICAL = [...CRITICAL, ...HMI_CRITICAL];
 const ANCESTORS = ['drive-hud', 'dh-speed', 'dh-main', 'dh-lead', 'dh-odd',
   'dh-col', 'dh-chips', 'dh-pedals', 'dh-pedal-group', 'dh-lead-grid',
-  'dh-lead-head', 'dh-chip', 'dh-odd-items', 'dh-fresh'];
+  'dh-lead-head', 'dh-chip', 'dh-odd-items', 'dh-fresh',
+  'hmi-card', 'hmi-body', 'hmi-grid', 'hmi-sec', 'hmi-alerts',
+  'hmi-alert-chip', 'hmi-speed', 'hmi-lead', 'hmi-chip', 'hmi-chips',
+  'hmi-row', 'hmi-bars', 'card-body'];
 function cssUnescape(str) {
   return str.replace(/\\([0-9a-fA-F]{1,6})\s?/g,
       (_, h) => String.fromCodePoint(parseInt(h, 16)))
@@ -39,30 +48,43 @@ function numVal(v) {
   const m = String(v).trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px|em|rem|vh|vw)?$/i);
   return m ? parseFloat(m[1]) : null;
 }
-function selectorRelevant(selRaw) {
-  const sel = cssUnescape(selRaw).trim().toLowerCase();
-  if (!sel) return false;
+function selectorExempt(norm) {
   /* R5 豁免精确化：只豁免产品开关的精确形态，子串不豁免——
-   * .hidden-foo / :not(.hidden) / .activex 都不许借豁免藏匿。 */
+   * .hidden-foo / :not(.hidden) / .activex 都不许借豁免藏匿。
+   * 卡片折叠（.card.collapsed .card-body）是产品功能同理
+   * 精确豁免，#hmi-card.collapsed .card-body 借名不豁免
+   * （HMI 四格折叠由用户开关控制，CSS 规则本身不藏匿）。 */
+  return norm === '#drive-hud.hidden'
+    || norm === '#game-hud.active~#drive-hud'
+    || norm.startsWith('body.scene3d-fullpage ')
+    || norm === 'body.scene3d-fullpage'
+    || norm === '.card.collapsed .card-body'
+    || norm === '#scene3d-card.collapsed .card-body'
+    /* R8 仓内非关键 mask 精确豁免：#topo::before 是拓扑网格
+     * 背景渐隐（style.css 唯一 mask），精确选择器才豁免；
+     * #topo::before #dh-kmh / .dh-lead 等借名不豁免。 */
+    || norm === '#topo::before';
+}
+function selectorCompounds(selRaw) {
+  const sel = cssUnescape(selRaw).trim().toLowerCase();
+  if (!sel) return null;
   const norm = sel.replace(/\s+/g, ' ').replace(/\s*([>+~])\s*/g, '$1');
-  if (norm === '#drive-hud.hidden' || norm === '#game-hud.active~#drive-hud'
-      || norm.startsWith('body.scene3d-fullpage ')
-      || norm === 'body.scene3d-fullpage') return false;
-  /* R8 仓内非关键 mask 精确豁免：#topo::before 是拓扑网格
-   * 背景渐隐（style.css 唯一 mask），精确选择器才豁免；
-   * #topo::before #dh-kmh / .dh-lead 等借名不豁免。 */
-  if (norm === '#topo::before') return false;
+  if (selectorExempt(norm)) return null;
   /* :not(...) 内是排除条件不是命中目标：.foo:not(#dh-kmh) 不藏
    * kmh；但 #dh-kmh:not(.x) 目标仍是 kmh（剥掉 :not 后命中）。 */
   const stripped = norm.replace(/:not\([^)]*\)/g, '');
-  const compounds = stripped
+  return stripped
     .replace(/~=/g, '\u0002').replace(/\*=/g, '\u0003')
     .replace(/\^=/g, '\u0004').replace(/\$=/g, '\u0005')
     .replace(/\|=/g, '\u0006')
     .split(/[\s>+~]+/).filter(Boolean);
-  const target = compounds[compounds.length - 1] || '';
-  const hits = (compound, names) => names.some((n) => {
-    if (compound.includes('#' + n) || compound.includes('.' + n)) return true;
+}
+function compoundHits(compound, names) {
+  return names.some((n) => {
+    /* 边界感知：.hmi-sec-title 不命中 .hmi-sec（色条 width:3px
+     * 不是藏匿四格），#dh-kmh.hidden-foo 仍命中 #dh-kmh。 */
+    const esc = n.replace(/[-]/g, '\\-');
+    if (new RegExp('[#.]' + esc + '(?![\\w-])').test(compound)) return true;
     /* 属性选择器：= 精确 / *= 子串 / ^= $= ~= |=，值可带引号；
      * 子串只要与关键名有包含关系（[id*=kmh]、[id*=dh-]）即命中。 */
     for (const m of compound.matchAll(/\[(id|class)([*^$~|]|[\u0002-\u0006])?[=\u0002-\u0006]?["']?([^"'\]]+)["']?\]/g)) {
@@ -73,11 +95,31 @@ function selectorRelevant(selRaw) {
     }
     return false;
   });
-  if (hits(target, CRITICAL) || hits(target, ANCESTORS)) return true;
+}
+function selectorRelevant(selRaw) {
+  const compounds = selectorCompounds(selRaw);
+  if (!compounds) return false;
+  const target = compounds[compounds.length - 1] || '';
+  if (compoundHits(target, ALL_CRITICAL)
+      || compoundHits(target, ANCESTORS)) return true;
   if (target === '*' || target === 'body' || target === 'html'
       || target === ':root') return true;
   /* 祖先复合里出现关键 id（如 #dh-odd span）同样藏匿关键面 */
-  return compounds.some((c) => hits(c, CRITICAL));
+  return compounds.some((c) => compoundHits(c, ALL_CRITICAL));
+}
+/* R9 mask 藏匿的扫描域更宽：mask 打在任一祖先复合上都会抹掉
+ * 其下关键面（.hmi-sec .foo{mask:...} 的 mask 在 sec 上、
+ * #drive-hud .dh-group-label{mask:...} 同理），故 mask 规则
+ * 任一复合命中关键/祖先名即相关；普通 display 等仍只看目标
+ * （小窗隐藏次要标签是产品响应式，不误伤）。 */
+function selectorMaskRelevant(selRaw) {
+  const compounds = selectorCompounds(selRaw);
+  if (!compounds) return false;
+  const target = compounds[compounds.length - 1] || '';
+  if (target === '*' || target === 'body' || target === 'html'
+      || target === ':root') return true;
+  return compounds.some((c) => compoundHits(c, ALL_CRITICAL)
+    || compoundHits(c, ANCESTORS));
 }
 /* R6 可读下限：关键面 opacity 链 <0.35、字号 <8px、盒宽高
  * <8px、颜色 alpha <0.35、scale 任一轴 <0.05 均按藏匿挡——
@@ -276,7 +318,200 @@ function maskAlphaMin(val) {
   }
   return Math.min(...alphas);
 }
+
+/* R9 mask 全家藏匿联合分析：只看 mask-image 透明梯度不够——
+ * 不透明梯度配 mask-position 推到元素外 / mask-size 缩到
+ * 1px / no-repeat + 半幅 size / mask-composite exclude 两层
+ * 相消，同样整段抹掉关键文本。shorthand（mask/-webkit-mask）
+ * 里 position/size/repeat/composite 与 longhand 同罪，-webkit-
+ * 前缀全家（position/size/repeat/composite/image）同罪。
+ * 一条规则内多声明联合判读（image+repeat+size 分开写也抓）。 */
+const MASK_PROPS = ['mask', '-webkit-mask', 'mask-image', '-webkit-mask-image',
+  'mask-position', '-webkit-mask-position', 'mask-position-x',
+  '-webkit-mask-position-x', 'mask-position-y', '-webkit-mask-position-y',
+  'mask-size', '-webkit-mask-size', 'mask-repeat', '-webkit-mask-repeat',
+  'mask-composite', '-webkit-mask-composite', 'mask-mode',
+  'mask-origin', '-webkit-mask-origin', 'mask-clip', '-webkit-mask-clip'];
+const MASK_REPEAT_KW = ['repeat', 'no-repeat', 'repeat-x', 'repeat-y',
+  'space', 'round'];
+const MASK_COMPOSITE_KW = ['add', 'subtract', 'intersect', 'exclude',
+  'source-over', 'source-in', 'source-out', 'source-atop',
+  'destination-over', 'destination-in', 'destination-out',
+  'destination-atop', 'xor', 'clear', 'copy'];
+function splitTopLevel(v) {
+  const parts = [];
+  let depth = 0, cur = '';
+  for (const ch of v) {
+    if (ch === '(') depth++;
+    if (ch === ')') depth--;
+    if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; }
+    else cur += ch;
+  }
+  parts.push(cur.trim());
+  return parts.filter(Boolean);
+}
+function layerTokens(layer) {
+  /* 括号内整体成 token；'/' 独立成 token（position/size 分隔） */
+  const toks = [];
+  let depth = 0, cur = '';
+  for (const ch of layer) {
+    if (ch === '(') depth++;
+    if (ch === ')') depth--;
+    if (depth === 0 && (ch === ' ' || ch === '\t')) {
+      if (cur) toks.push(cur);
+      cur = '';
+    } else if (depth === 0 && ch === '/') {
+      if (cur) toks.push(cur);
+      toks.push('/');
+      cur = '';
+    } else cur += ch;
+  }
+  if (cur) toks.push(cur);
+  return toks;
+}
+function maskPosHides(tokens, vars) {
+  /* var 展开带括号包裹多 token：(10000px 0) 拆开逐个判；
+   * calc(0px) 这类函数 token 不剥尾括号。 */
+  const flat = tokens.flatMap((t0) =>
+    t0.replace(/^\((.*)\)$/, '$1').split(/\s+/).filter(Boolean));
+  for (const t of flat) {
+    if (['left', 'right', 'center', 'top', 'bottom'].includes(t)) continue;
+    const nv = numericVal(t, vars);
+    if (!nv) continue;
+    if (nv.missing) return true;
+    if (nv.unit === '%' && (nv.n > 100 || nv.n < -100)) return true;
+    if ((nv.unit === 'px' || nv.unit === 'em' || nv.unit === 'rem')
+        && Math.abs(nv.n) >= 200) return true;
+    if ((nv.unit === 'vw' || nv.unit === 'vh' || nv.unit === 'vmin'
+        || nv.unit === 'vmax') && Math.abs(nv.n) >= 50) return true;
+  }
+  return false;
+}
+function maskSizeHides(tokens, vars) {
+  const flat = tokens.flatMap((t0) =>
+    t0.replace(/^\((.*)\)$/, '$1').split(/\s+/).filter(Boolean));
+  for (const t of flat) {
+    if (['auto', 'cover', 'contain'].includes(t)) continue;
+    const nv = numericVal(t, vars);
+    if (!nv) continue;
+    if (nv.missing) return true;
+    if (nv.n === 0) return true;
+    if (nv.unit === '%' && nv.n < 2) return true;
+    if ((nv.unit === 'px' || nv.unit === 'em' || nv.unit === 'rem')
+        && nv.n < FLOOR.boxPx) return true;
+    if ((nv.unit === 'vw' || nv.unit === 'vh') && nv.n < 2) return true;
+  }
+  return false;
+}
+function maskLayerHides(layer, vars) {
+  if (layer.alpha !== null && layer.alpha < FLOOR.alpha) return true;
+  if (maskPosHides(layer.position, vars)) return true;
+  if (maskSizeHides(layer.size, vars)) return true;
+  /* composite 非 add/source-over：exclude/subtract/intersect/xor/
+   * destination-out 等可把不透明层相消/裁掉，关键面不许用。 */
+  if (layer.composite.some((c) => c !== 'add' && c !== 'source-over')) {
+    return true;
+  }
+  /* repeat 非平铺 + size 非全覆盖：mask 只盖一部分，其余透明。
+   * 全覆盖 = cover 或 size 每个维度 100%/auto（梯度 auto
+   * 解析为定位区尺寸）；contain 可能留边同罪。 */
+  const nonTiling = layer.repeat.some((r) => r === 'no-repeat'
+    || r === 'repeat-x' || r === 'repeat-y');
+  if (nonTiling && layer.size.length) {
+    const full = layer.size.every((t) => t === 'cover' || t === 'auto'
+      || t === '100%');
+    if (!full) return true;
+  }
+  return false;
+}
+function parseMaskLayer(layerStr, vars) {
+  const layer = { alpha: null, position: [], size: [], repeat: [],
+    composite: [] };
+  const toks = layerTokens(layerStr);
+  let inSize = false;
+  for (const t of toks) {
+    if (t === '/') { inSize = true; continue; }
+    if (MASK_REPEAT_KW.includes(t)) { layer.repeat.push(t); inSize = false; continue; }
+    if (MASK_COMPOSITE_KW.includes(t)) {
+      layer.composite.push(t); inSize = false; continue;
+    }
+    if (['border-box', 'padding-box', 'content-box', 'margin-box',
+      'fill-box', 'stroke-box', 'view-box', 'text', 'no-clip'].includes(t)) {
+      continue;
+    }
+    if (/gradient\(|url\(|image-set\(|element\(|cross-fade\(/.test(t)
+        || t === 'none') {
+      const a = maskAlphaMin(t);
+      layer.alpha = layer.alpha === null ? a : Math.min(layer.alpha, a);
+      continue;
+    }
+    if (inSize && layer.size.length < 2) { layer.size.push(t); continue; }
+    inSize = false;
+    layer.position.push(t);
+  }
+  return layer;
+}
+function declMaskHides(body, vars) {
+  const decls = [];
+  for (const decl of body.split(';')) {
+    const i = decl.indexOf(':');
+    if (i < 0) continue;
+    const prop = decl.slice(0, i).trim().toLowerCase();
+    if (!MASK_PROPS.includes(prop)) continue;
+    const rawVal = decl.slice(i + 1).trim().toLowerCase()
+      .replace(/!\s*important\s*$/, '').trim();
+    const val = resolveVars(rawVal, vars);
+    if (val === '__var_missing__') return true;
+    /* inherit/revert 继承来的 mask 不可静态证明不藏匿 */
+    if (['inherit', 'revert', 'revert-layer'].includes(val)) return true;
+    decls.push({ prop, val });
+  }
+  if (!decls.length) return false;
+  const lastOf = (props) => {
+    const hits = decls.filter((d) => props.includes(d.prop));
+    return hits.length ? hits[hits.length - 1].val : null;
+  };
+  let layers = null;
+  const shorthand = lastOf(['mask', '-webkit-mask']);
+  const image = lastOf(['mask-image', '-webkit-mask-image']);
+  if (shorthand !== null && shorthand !== 'none'
+      && shorthand !== 'initial' && shorthand !== 'unset') {
+    layers = splitTopLevel(shorthand).map((l) => parseMaskLayer(l, vars));
+  } else if (image !== null) {
+    layers = splitTopLevel(image).map((l) => {
+      const layer = parseMaskLayer(l, vars);
+      return layer;
+    });
+  } else {
+    layers = [{ alpha: null, position: [], size: [], repeat: [],
+      composite: [] }];
+  }
+  /* longhand 覆盖 shorthand 对应面（同规则后写胜出近似） */
+  const applyList = (val, key, parse) => {
+    if (val === null || val === 'initial' || val === 'unset') return;
+    const parts = splitTopLevel(val);
+    layers.forEach((layer, idx) => {
+      layer[key] = parse(parts[idx % parts.length]);
+    });
+  };
+  applyList(lastOf(['mask-position', '-webkit-mask-position']),
+    'position', (v) => layerTokens(v));
+  applyList(lastOf(['mask-size', '-webkit-mask-size']),
+    'size', (v) => layerTokens(v));
+  applyList(lastOf(['mask-repeat', '-webkit-mask-repeat']),
+    'repeat', (v) => layerTokens(v).filter((t) => MASK_REPEAT_KW.includes(t)));
+  applyList(lastOf(['mask-composite', '-webkit-mask-composite']),
+    'composite', (v) => layerTokens(v)
+      .filter((t) => MASK_COMPOSITE_KW.includes(t)));
+  for (const axis of [['mask-position-x', '-webkit-mask-position-x'],
+    ['mask-position-y', '-webkit-mask-position-y']]) {
+    const v = lastOf(axis);
+    if (v !== null && maskPosHides(layerTokens(v), vars)) return true;
+  }
+  return layers.some((l) => maskLayerHides(l, vars));
+}
 function declHides(body, vars) {
+  if (declMaskHides(body, vars)) return true;
   for (const decl of body.split(';')) {
     const i = decl.indexOf(':');
     if (i < 0) continue;
@@ -285,9 +520,7 @@ function declHides(body, vars) {
       .replace(/!\s*important\s*$/, '').trim();
     const val = resolveVars(rawVal, vars);
     const guarded = ['display', 'visibility', 'opacity', 'color', 'filter',
-      '-webkit-text-fill-color',
-      'mask', '-webkit-mask', 'mask-image', '-webkit-mask-image',
-      'mask-size', '-webkit-mask-size',
+      '-webkit-text-fill-color', ...MASK_PROPS,
       'font-size', 'font', 'width', 'max-width', 'height', 'max-height',
       'transform', 'scale', 'translate', 'clip-path', 'clip',
       'content-visibility', 'text-indent', 'zoom'];
@@ -309,17 +542,8 @@ function declHides(body, vars) {
         (str.startsWith('color-mix') || /^(rgba?|hsla?|oklch|oklab|lch|lab|hwb)\(/.test(str)) ? c : ''));
       if (a !== null && a < FLOOR.alpha) return true;
     }
-    /* R8 mask 透明梯度/var 缺失藏匿（guarded 已挡 var 缺失） */
-    if (['mask', '-webkit-mask', 'mask-image', '-webkit-mask-image']
-        .includes(prop)) {
-      if (maskAlphaMin(val) < FLOOR.alpha) return true;
-    }
-    if (prop === 'mask-size' || prop === '-webkit-mask-size') {
-      for (const t of val.split(/[\s,]+/)) {
-        const nv = numericVal(t, vars);
-        if (nv && !nv.missing && nv.n === 0) return true;
-      }
-    }
+    /* R8/R9 mask 藏匿由 declMaskHides 联合分析（规则级），
+     * 这里不逐声明重复判读。 */
     if (prop === 'filter') {
       const om = val.match(/opacity\(\s*([\d.]+)(%?)\s*\)/);
       if (om && (om[2] === '%' ? parseFloat(om[1]) / 100 : parseFloat(om[1]))
@@ -435,9 +659,14 @@ function scanCss(css) {
     vars[m[1].toLowerCase()] = m[2].trim().toLowerCase();
   }
   for (const m of clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (!declHides(m[2], vars)) continue;
+    const hides = declHides(m[2], vars);
+    const maskHides = hides && declMaskHides(m[2], vars);
+    if (!hides) continue;
     for (const sel of m[1].split(',')) {
-      if (selectorRelevant(sel)) bad.push(sel.trim() + '{' + m[2].trim() + '}');
+      if (selectorRelevant(sel)
+          || (maskHides && selectorMaskRelevant(sel))) {
+        bad.push(sel.trim() + '{' + m[2].trim() + '}');
+      }
     }
   }
   return bad;
@@ -538,6 +767,42 @@ function scanCss(css) {
     '#dh-kmh{mask-image:url(mask.png)}',
     '#dh-kmh{mask-size:0 0}',
     '#topo::before #dh-kmh{mask-image:linear-gradient(transparent,transparent)}',
+    /* R9 mask position/size/repeat/composite/shorthand/-webkit 全家 */
+    '#dh-kmh{mask-position:10000px 0}',
+    '#dh-kmh{-webkit-mask-position:-9999px 0}',
+    '#dh-risk{mask-position:200% 0}',
+    '#dh-kmh{mask-position-x:10000px}',
+    '#dh-kmh{-webkit-mask-position-y:-9999px}',
+    ':root{--p:10000px 0} #dh-kmh{mask-position:var(--p)}',
+    '#dh-kmh{mask-size:1px 1px}',
+    '#dh-kmh{-webkit-mask-size:2px 2px}',
+    '#dh-risk{mask-size:0.1% 100%}',
+    '#dh-kmh{mask-size:calc(0px) 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-repeat:no-repeat;mask-size:50% 50%}',
+    '#dh-kmh{-webkit-mask-image:linear-gradient(#000,#000);-webkit-mask-repeat:no-repeat;-webkit-mask-size:50% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000),linear-gradient(#000,#000);mask-composite:exclude}',
+    '#dh-risk{mask-composite:subtract}',
+    '#dh-kmh{mask-composite:intersect}',
+    '#dh-kmh{-webkit-mask-composite:xor}',
+    '#dh-kmh{-webkit-mask-composite:destination-out}',
+    '#dh-kmh{mask:linear-gradient(#000,#000) 10000px 0/100% 100% no-repeat}',
+    '#dh-kmh{-webkit-mask:linear-gradient(#000,#000) -9999px 0/100% 100% no-repeat}',
+    '#dh-risk{mask:linear-gradient(#000,#000) center/1px 1px no-repeat}',
+    '#dh-kmh{mask:linear-gradient(#000,#000) 0 0/50% 50% no-repeat}',
+    '#dh-kmh{mask:linear-gradient(#000,#000) exclude,linear-gradient(#000,#000)}',
+    '#dh-kmh{mask-position:var(--missing)}',
+    '#dh-kmh{-webkit-mask-size:var(--missing)}',
+    /* R9 HMI 四格横幅入扫描域（关键面/祖先/祖先复合） */
+    '#hmi-speed-kmh{mask-image:linear-gradient(transparent,transparent)}',
+    '#hmi-alerts{-webkit-mask:linear-gradient(#000,transparent)}',
+    '#hmi-risk{mask-position:10000px 0}',
+    '.hmi-sec{mask-size:0 0}',
+    '.hmi-chip{mask-composite:exclude}',
+    '#hmi-body{mask-position:-9999px 0}',
+    '.hmi-grid .hmi-sec{mask-position:10000px 0}',
+    '#drive-hud .dh-group-label{mask-image:linear-gradient(transparent,transparent)}',
+    '.hmi-sec{opacity:0}',
+    '#hmi-alerts{display:none}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -575,12 +840,41 @@ function scanCss(css) {
     '#dh-kmh{mask-image:linear-gradient(#000,#000)}',
     ':root{--m:linear-gradient(#000,#000)} #dh-kmh{mask-image:var(--m)}',
     '#dh-kmh{mask-image:var(--missing,none)}',
+    /* R9 mask 良性：居中/全覆盖/平铺/add 合成不藏匿 */
+    '#dh-kmh{mask-position:center}',
+    '#dh-kmh{mask-position:0 0;mask-size:cover;mask-repeat:no-repeat}',
+    '#dh-kmh{-webkit-mask-position:50% 50%;-webkit-mask-size:100% 100%}',
+    '#dh-kmh{mask-size:auto;mask-repeat:repeat}',
+    '#dh-kmh{mask-repeat:no-repeat}',
+    '#dh-kmh{mask-composite:add}',
+    '#dh-kmh{-webkit-mask-composite:source-over}',
+    '#dh-kmh{mask:linear-gradient(#000,#000) center/cover no-repeat}',
+    '#dh-kmh{-webkit-mask:linear-gradient(#000,#000) 0 0/100% 100% no-repeat}',
+    '.hmi-sec{mask-image:none}',
+    '#hmi-alerts{mask-position:center;mask-size:cover;mask-repeat:no-repeat}',
+    '.hmi-sec-title::before{width:3px;height:13px}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
   ok('no !important width override on #drive-hud',
     !/#drive-hud[^{]*\{[^}]*width\s*:[^;}]*!important/.test(css));
+  /* R9-1 同页跨组件同帧静态契约：HUD/HMI 共享一个限流门、
+   * 同一 snapshot 原子渲染；旧双门（_lastDriveHudMs/_lastHmiMs
+   * 各 250ms 相位不同）复活即 FAIL（r8 stale 同页 kmh 打架）。 */
+  const app = read('tools/flowboard/js/app.js');
+  ok('R9-1 shared HUD/HMI throttle gate single snapshot',
+    app.includes('function updateHudHmi(force)')
+    && app.includes('var _lastHudHmiMs')
+    && app.includes('var snap = topoData;')
+    && app.includes('updateDriveHud(snap, fresh);')
+    && app.includes('updateHmi(snap, fresh);'));
+  ok('R9-1 no independent HUD/HMI throttles remain',
+    !app.includes('_lastDriveHudMs') && !app.includes('_lastHmiMs')
+    && !app.includes('updateDriveHud(false)')
+    && !app.includes('updateHmi(false)')
+    && !app.includes('updateDriveHud(true)')
+    && !app.includes('updateHmi(true)'));
 }
 
 const PY = String.raw`
@@ -606,7 +900,7 @@ with sync_playwright() as pw:
     pg.wait_for_timeout(900)
     # 最坏样本：长标签 + 大数值 + 多芯片 + 12 车道 + 占用 0 栅格
     INJECT = 'async () => {\n      const panel = await import(\'/tools/flowboard/js/vis/hud/HmiPanel.js\');\n      const model = await import(\'/tools/flowboard/js/vis/hud/HmiModel.js\');\n      const cells = btoa(String.fromCharCode(...Array.from({length: 96}, () => 1)));\n      const topo = { metrics: {\n        scene: { ego: {x:0,y:0,heading:0,speed:33,vx:33,vy:0,pitch:0.1,roll:-0.05},\n          lane:{width:3.5,count:12}, weather:\'fog\', lighting:\'night\', visibility_m:80,\n          perception_entities:[{type:\'car\',x:140,y:0,vx:5,vy:0,length:4.6}],\n          trajectory_path:[[0,0,7],[15,1,7],[30,2,6],[45,2,6]] },\n        behavior:{state:\'EMERGENCY\',target_speed:33,committed_lane:0,target_lane:11,\n          route_lane_goal:11,lane_count:12,left_ok:true,right_ok:false,left_gap:306.24,right_gap:3.24},\n        control_debug:{mode:\'MRM\',speed:33,target_speed:33,throttle:1,brake:1,steer:-1.5},\n        planning_debug:{active_scenario:\'VALET_PARKING\',active_stage:\'PARK_OUT\',driver_mode:\'NOA:ACTIVE\'},\n        occupancy:{grid_w:12,grid_h:8,cell_size_m:0.25,frame:\'body\',origin_x:0,origin_y:0,cells_b64:cells,occupied_cells:0,free_cells:96},\n        tor:{state:\'TOR_REQUESTED\',countdown_s:9.9},\n        odd:{in_odd:false,violations:[\'visibility\',\'loc_untrustworthy\',\'weather\'],visibility_m:80},\n        bev:{count:123}, l3_events:[\'mystery_event\'],\n      }};\n      window.__layoutTopo = topo;\n      panel.updateHmiPanel(document.getElementById(\'hmi-body\'),\n        model.buildHmiState(topo, \'live\'));\n      const set=(id,t,c,show)=>{const e=document.getElementById(id);\n        if(e){e.textContent=t; if(c)e.className=c; if(show)e.style.display=\'\';}};\n      set(\'dh-kmh\',\'252\'); set(\'dh-ms\',\'70.0 m/s\');\n      set(\'dh-target\',\'目标 252 km/h · 指令 252\');\n      set(\'dh-beh\',\'紧急\',\'dh-chip tone-bad\');\n      set(\'dh-ctl\',\'MRM 最小风险\',\'dh-chip tone-bad\');\n      set(\'dh-drv\',\'领航辅助·激活\',\'dh-chip dh-chip-dim dh-chip-secondary tone-info\',1);\n      set(\'dh-tor\',\'接管请求 (9.9s)\',\'dh-chip tone-bad\',1);\n      set(\'dh-incident\',\'未知关键事件\',\'dh-chip tone-warn\',1);\n      set(\'dh-tl\',\'信号 红 99s\',\'dh-chip tone-bad\',1);\n      set(\'dh-scenario-stage\',\'代客泊车 · 泊出\',\'dh-chip dh-chip-secondary tone-idle\',1);\n      set(\'dh-loc-mode\',\'GNSS 融合定位\',\'dh-chip tone-ok\',1);\n      set(\'dh-bev-count\',\'BEV: 123\',\'dh-chip dh-chip-dim tone-idle\',1);\n      set(\'dh-diag\',\'数据陈旧 1分51秒\',\'dh-diag-text tone-warn\');\n      set(\'dh-fresh\',\'最后已知 · 1分51秒\',\'dh-fresh tone-warn\',1);\n      set(\'dh-thr-val\',\'100%\'); set(\'dh-brk-val\',\'100%\');\n      set(\'dh-steer\',\'-86.0°\'); set(\'dh-att\',\'P +45.0° · R -45.0°\');\n      set(\'dh-mu\',\'μ=0.10\',\'dh-chip tone-warn\');\n      document.getElementById(\'dh-thr\').style.width=\'100%\';\n      document.getElementById(\'dh-brk\').style.width=\'100%\';\n      set(\'dh-risk\',\'碰撞风险\',\'dh-chip tone-bad\');\n      set(\'dh-src\',\'源: 感知\'); set(\'dh-gap\',\'123 m\');\n      set(\'dh-ttc\',\'>30 s\'); set(\'dh-lane\',\'L12/12\');\n      set(\'dh-odd\',\'超出 ODD\',\'dh-chip tone-bad\');\n      document.getElementById(\'dh-odd-items\').innerHTML =\n        \'<span class="tone-bad">能见度 80m</span><span class="tone-bad">定位不可信</span>\'\n        + \'<span class="tone-bad">天气超限</span><span class="tone-warn">夜间</span>\';\n      const hud=document.getElementById(\'drive-hud\');\n      hud.classList.remove(\'fresh-unknown\'); hud.classList.add(\'fresh-live\');\n    }'
-    MEASURE = "() => {\n          const crit = {};\n          for (const id of ['dh-kmh','dh-risk','dh-odd','dh-gap','dh-ttc']) {\n            const e = document.getElementById(id);\n            if (!e) { crit[id] = null; continue; }\n            const b = e.getBoundingClientRect(); const cs = getComputedStyle(e);\n            let chainOpacity = 1, chainOk = true, node = e;\n            let maskAlpha = 1, maskImage = 'none';\n            const alphaOf = (col) => { if (!col) return 1; let mm = /rgba\\(\\s*[\\d.]+,\\s*[\\d.]+,\\s*[\\d.]+,\\s*([\\d.]+)\\s*\\)/.exec(col); if (mm) return parseFloat(mm[1]); mm = /\\/\\s*([\\d.]+)(%?)\\s*\\)/.exec(col); if (mm) return mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1]); return 1; };\n            const colorAlpha = alphaOf(cs.color); const fillAlpha = alphaOf(cs.webkitTextFillColor || cs.color);\n            while (node && node !== document.body) {\n              const ncs = getComputedStyle(node);\n              chainOpacity *= parseFloat(ncs.opacity);\n              const filt = ncs.filter || ''; const fnum = (fn) => { const mm = new RegExp(fn + '\\\\(\\\\s*([\\\\d.]+)(%|px)?\\\\s*\\\\)').exec(filt); return mm ? parseFloat(mm[1]) * (mm[2] === '%' ? 0.01 : 1) : null; }; const fOp = fnum('opacity'), fBr = fnum('brightness'), fCt = fnum('contrast'), fBl = fnum('blur');\n              if (ncs.display === 'none' || ncs.visibility === 'hidden'\n                  || ncs.visibility === 'collapse'\n                  || parseFloat(ncs.fontSize) === 0\n                  || alphaOf(ncs.color) < 0.35\n                  || alphaOf(ncs.webkitTextFillColor || ncs.color) < 0.35\n                  || (fOp !== null && fOp < 0.35)\n                  || (fBr !== null && fBr < 0.35)\n                  || (fCt !== null && fCt < 0.35)\n                  || (fBl !== null && fBl >= 2)\n                  || parseFloat(ncs.textIndent) <= -100\n                  || (ncs.clipPath && ncs.clipPath !== 'none'\n                    && /inset\\(\\s*(5\\d|[6-9]\\d|100)%/.test(ncs.clipPath))) chainOk = false;\n              for (const mi of [ncs.maskImage, ncs.webkitMaskImage]) {\n                if (!mi || mi === 'none') continue;\n                maskImage = mi;\n                if (mi.includes('url(') || mi.includes('transparent')) maskAlpha = 0;\n                let idx = 0;\n                while ((idx = mi.indexOf('rgba(', idx)) >= 0) {\n                  const parts = mi.slice(idx + 5).split(',');\n                  if (parts.length >= 4) maskAlpha = Math.min(maskAlpha, parseFloat(parts[3]));\n                  idx += 5;\n                }\n                const slash = mi.indexOf(' / ');\n                if (slash >= 0) { const mm = new RegExp('^\\s*([\\d.]+)(%?)').exec(mi.slice(slash + 3)); if (mm) maskAlpha = Math.min(maskAlpha, mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1])); }\n              }\n              if (maskAlpha < 0.35) chainOk = false;\n              const tm = /matrix\\(([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+)/.exec(ncs.transform || '');\n              if (tm && (Math.abs(parseFloat(tm[1])) < 0.05 || Math.abs(parseFloat(tm[4])) < 0.05)) chainOk = false;\n              node = node.parentElement;\n            }\n            crit[id] = {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,\n              display:cs.display, visibility:cs.visibility, color:cs.color, filter:cs.filter, clipPath:cs.clipPath,\n              opacity:parseFloat(cs.opacity), chainOpacity, chainOk, fontPx:parseFloat(cs.fontSize), colorAlpha, fillAlpha, maskAlpha, maskImage,\n              text: e.textContent.trim()};\n          }\n          const r = (id) => { const e = document.getElementById(id);\n            if (!e) return null; const b = e.getBoundingClientRect();\n            return {x: b.x, y: b.y, w: b.width, h: b.height,\n              right: b.right, display: getComputedStyle(e).display}; };\n          const odd = document.querySelector('.dh-odd');\n          const oddR = odd ? odd.getBoundingClientRect() : null;\n          // 列内不重叠：HUD 可见叶元素两两 rect 交叠面积\n          const leaves = [...document.querySelectorAll(\n            '#drive-hud .dh-chip, #drive-hud .dh-pedal-label,'\n            + ' #drive-hud .dh-pedal-val, #drive-hud .dh-pedals .dh-bar,'\n            + ' #drive-hud #dh-steer, #drive-hud #dh-att,'\n            + ' #drive-hud .dh-lead-grid > *, #drive-hud .dh-odd-items span,'\n            + ' #drive-hud #dh-kmh, #drive-hud #dh-ms, #drive-hud #dh-target,'\n            + ' #drive-hud #dh-src')]\n            .filter(e => { const cs = getComputedStyle(e); const b = e.getBoundingClientRect();\n              return cs.display !== 'none' && cs.visibility !== 'hidden'\n                && parseFloat(cs.opacity) > 0 && b.width > 0 && b.height > 0; })\n            .map(e => ({id: e.id || e.className + ':' + e.textContent.slice(0,8),\n              b: e.getBoundingClientRect()}));\n          const overlaps = [];\n          for (let i = 0; i < leaves.length; i++) {\n            for (let j = i + 1; j < leaves.length; j++) {\n              const a = leaves[i].b, c = leaves[j].b;\n              const ox = Math.min(a.right, c.right) - Math.max(a.x, c.x);\n              const oy = Math.min(a.bottom, c.bottom) - Math.max(a.y, c.y);\n              if (ox > 1 && oy > 1 && ox * oy > 4) {\n                overlaps.push(leaves[i].id + ' x ' + leaves[j].id\n                  + ' ' + Math.round(ox) + 'x' + Math.round(oy));\n              }\n            }\n          }\n          const secs = [...document.querySelectorAll('.hmi-sec')].map(e =>\n            ({sw: e.scrollWidth, cw: e.clientWidth,\n              h: Math.round(e.getBoundingClientRect().height)}));\n          const banner = document.getElementById('hmi-alerts');\n          const bb = banner ? banner.getBoundingClientRect() : null;\n          const lanes = document.querySelectorAll('.hmi-lane-box');\n          return {\n            innerW: window.innerWidth, innerH: window.innerHeight,\n            docSW: document.documentElement.scrollWidth,\n            hud: r('drive-hud'), crit, overlaps,\n            odd: oddR ? {w: oddR.width, right: oddR.right,\n              display: getComputedStyle(odd).display} : null,\n            secs,\n            banner: bb ? {w: Math.round(bb.width), h: Math.round(bb.height)} : null,\n            hmiW: (document.getElementById('hmi-body')||{}).clientWidth,\n            laneBoxes: lanes.length,\n            laneTarget: lanes.length ? lanes[lanes.length-1].className : '',\n            hmiSW: (document.getElementById('hmi-body')||{}).scrollWidth,\n            hmiCW: (document.getElementById('hmi-body')||{}).clientWidth,\n            pedalStyle: (() => { const g = document.querySelector('.dh-pedal-group');\n              const bar = document.querySelector('.dh-pedal-group .dh-bar');\n              const fill = document.getElementById('dh-thr');\n              const brk = document.getElementById('dh-brk');\n              if (!g || !bar || !fill) return null;\n              return { groupBg: getComputedStyle(g).backgroundColor,\n                groupBorder: getComputedStyle(g).borderTopColor,\n                trackBg: getComputedStyle(bar).backgroundColor,\n                thrBg: getComputedStyle(fill).backgroundImage,\n                brkBg: brk ? getComputedStyle(brk).backgroundImage : '',\n                labelColor: getComputedStyle(g.querySelector('.dh-pedal-label')).color }; })(),\n            pedalGroups: [...document.querySelectorAll('.dh-pedal-group')]\n              .filter(g => getComputedStyle(g).display !== 'none')\n              .map(g => { const b = g.getBoundingClientRect();\n                return {x:b.x, right:b.right, y:b.y, bottom:b.bottom,\n                  text:g.textContent.trim()}; }),\n            diag: (() => { const e = document.getElementById('dh-diag');\n              if (!e) return null; const cs = getComputedStyle(e);\n              return {cls:e.className, font:parseFloat(cs.fontSize),\n                parent:e.parentElement ? e.parentElement.className : '',\n                text:e.textContent.trim(),\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            fresh: (() => { const e = document.getElementById('dh-fresh');\n              if (!e) return null; const b = e.getBoundingClientRect();\n              return {text:e.textContent.trim(), w:b.width, h:b.height,\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            secGaps: [...document.querySelectorAll('.hmi-sec')].map(sec => {\n              const kids = [...sec.children].filter(k => {\n                const b = k.getBoundingClientRect();\n                return getComputedStyle(k).display !== 'none' && b.height > 0; });\n              let maxGap = 0;\n              for (let i = 1; i < kids.length; i++) {\n                const gap = kids[i].getBoundingClientRect().top\n                  - kids[i-1].getBoundingClientRect().bottom;\n                if (gap > maxGap) maxGap = gap;\n              }\n              return Math.round(maxGap); }),\n            occCanvasH: Math.round((document.getElementById('hmi-occ-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trajCanvasH: Math.round((document.getElementById('hmi-traj-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n          };\n        }"
+    MEASURE = "() => {\n          const crit = {};\n          document.querySelectorAll('.hmi-sec').forEach((e,i)=>{e.id='hmi-sec-'+i;});\n          for (const id of ['dh-kmh','dh-risk','dh-odd','dh-gap','dh-ttc','hmi-speed-kmh','hmi-risk','hmi-gap','hmi-ttc','hmi-alerts','hmi-sec-0','hmi-sec-1','hmi-sec-2','hmi-sec-3']) {\n            const e = document.getElementById(id);\n            if (!e) { crit[id] = null; continue; }\n            const b = e.getBoundingClientRect(); const cs = getComputedStyle(e);\n            let chainOpacity = 1, chainOk = true, node = e;\n            let maskAlpha = 1, maskImage = 'none', maskHide = false, maskDetail = '';\n            const alphaOf = (col) => { if (!col) return 1; let mm = /rgba\\(\\s*[\\d.]+,\\s*[\\d.]+,\\s*[\\d.]+,\\s*([\\d.]+)\\s*\\)/.exec(col); if (mm) return parseFloat(mm[1]); mm = /\\/\\s*([\\d.]+)(%?)\\s*\\)/.exec(col); if (mm) return mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1]); return 1; };\n            const colorAlpha = alphaOf(cs.color); const fillAlpha = alphaOf(cs.webkitTextFillColor || cs.color);\n            while (node && node !== document.body) {\n              const ncs = getComputedStyle(node);\n              chainOpacity *= parseFloat(ncs.opacity);\n              const filt = ncs.filter || ''; const fnum = (fn) => { const mm = new RegExp(fn + '\\\\(\\\\s*([\\\\d.]+)(%|px)?\\\\s*\\\\)').exec(filt); return mm ? parseFloat(mm[1]) * (mm[2] === '%' ? 0.01 : 1) : null; }; const fOp = fnum('opacity'), fBr = fnum('brightness'), fCt = fnum('contrast'), fBl = fnum('blur');\n              if (ncs.display === 'none' || ncs.visibility === 'hidden'\n                  || ncs.visibility === 'collapse'\n                  || parseFloat(ncs.fontSize) === 0\n                  || alphaOf(ncs.color) < 0.35\n                  || alphaOf(ncs.webkitTextFillColor || ncs.color) < 0.35\n                  || (fOp !== null && fOp < 0.35)\n                  || (fBr !== null && fBr < 0.35)\n                  || (fCt !== null && fCt < 0.35)\n                  || (fBl !== null && fBl >= 2)\n                  || parseFloat(ncs.textIndent) <= -100\n                  || (ncs.clipPath && ncs.clipPath !== 'none'\n                    && /inset\\(\\s*(5\\d|[6-9]\\d|100)%/.test(ncs.clipPath))) chainOk = false;\n              for (const mi of [ncs.maskImage, ncs.webkitMaskImage]) {\n                if (!mi || mi === 'none') continue;\n                maskImage = mi;\n                if (mi.includes('url(') || mi.includes('transparent')) maskAlpha = 0;\n                let idx = 0;\n                while ((idx = mi.indexOf('rgba(', idx)) >= 0) {\n                  const parts = mi.slice(idx + 5).split(',');\n                  if (parts.length >= 4) maskAlpha = Math.min(maskAlpha, parseFloat(parts[3]));\n                  idx += 5;\n                }\n                const slash = mi.indexOf(' / ');\n                if (slash >= 0) { const mm = new RegExp('^\\s*([\\d.]+)(%?)').exec(mi.slice(slash + 3)); if (mm) maskAlpha = Math.min(maskAlpha, mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1])); }\n              }\n              if (maskAlpha < 0.35) chainOk = false;\n              const mImgs=[ncs.maskImage,ncs.webkitMaskImage].filter(v=>v&&v!=='none');\n              if (mImgs.length) {\n                const mPos=[ncs.maskPosition,ncs.webkitMaskPosition].join(' ');\n                const mSize=[ncs.maskSize,ncs.webkitMaskSize].join(' ');\n                const mRep=[ncs.maskRepeat,ncs.webkitMaskRepeat].join(' ');\n                const mComp=[ncs.maskComposite,ncs.webkitMaskComposite].join(' ');\n                maskDetail=mPos+'|'+mSize+'|'+mRep+'|'+mComp;\n                for (const t of mPos.split(/[\s,]+/)) { const mm=/^(-?[\d.]+)(%|px)$/.exec(t); if (mm && ((mm[2]==='%'&&(parseFloat(mm[1])>100||parseFloat(mm[1])<-100))||(mm[2]==='px'&&Math.abs(parseFloat(mm[1]))>=200))) maskHide=true; }\n                const sizeToks=mSize.split(/[\s,]+/).filter(Boolean);\n                for (const t of sizeToks) { const mm=/^(-?[\d.]+)(%|px)$/.exec(t); if (mm && (parseFloat(mm[1])===0||(mm[2]==='%'&&parseFloat(mm[1])<2)||(mm[2]==='px'&&parseFloat(mm[1])<8))) maskHide=true; }\n                if (/(^|[\s,])(exclude|subtract|intersect|xor|destination-out|source-out)([\s,]|$)/.test(mComp)) maskHide=true;\n                if (/(no-repeat|repeat-x|repeat-y)/.test(mRep) && sizeToks.length && !sizeToks.every(t=>t==='auto'||t==='cover'||t==='100%')) maskHide=true;\n              }\n              if (maskHide) chainOk = false;\n              const tm = /matrix\\(([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+)/.exec(ncs.transform || '');\n              if (tm && (Math.abs(parseFloat(tm[1])) < 0.05 || Math.abs(parseFloat(tm[4])) < 0.05)) chainOk = false;\n              node = node.parentElement;\n            }\n            crit[id] = {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,\n              display:cs.display, visibility:cs.visibility, color:cs.color, filter:cs.filter, clipPath:cs.clipPath,\n              opacity:parseFloat(cs.opacity), chainOpacity, chainOk, fontPx:parseFloat(cs.fontSize), colorAlpha, fillAlpha, maskAlpha, maskImage, maskHide, maskDetail,\n              text: e.textContent.trim()};\n          }\n          const r = (id) => { const e = document.getElementById(id);\n            if (!e) return null; const b = e.getBoundingClientRect();\n            return {x: b.x, y: b.y, w: b.width, h: b.height,\n              right: b.right, display: getComputedStyle(e).display}; };\n          const odd = document.querySelector('.dh-odd');\n          const oddR = odd ? odd.getBoundingClientRect() : null;\n          // 列内不重叠：HUD 可见叶元素两两 rect 交叠面积\n          const leaves = [...document.querySelectorAll(\n            '#drive-hud .dh-chip, #drive-hud .dh-pedal-label,'\n            + ' #drive-hud .dh-pedal-val, #drive-hud .dh-pedals .dh-bar,'\n            + ' #drive-hud #dh-steer, #drive-hud #dh-att,'\n            + ' #drive-hud .dh-lead-grid > *, #drive-hud .dh-odd-items span,'\n            + ' #drive-hud #dh-kmh, #drive-hud #dh-ms, #drive-hud #dh-target,'\n            + ' #drive-hud #dh-src')]\n            .filter(e => { const cs = getComputedStyle(e); const b = e.getBoundingClientRect();\n              return cs.display !== 'none' && cs.visibility !== 'hidden'\n                && parseFloat(cs.opacity) > 0 && b.width > 0 && b.height > 0; })\n            .map(e => ({id: e.id || e.className + ':' + e.textContent.slice(0,8),\n              b: e.getBoundingClientRect()}));\n          const overlaps = [];\n          for (let i = 0; i < leaves.length; i++) {\n            for (let j = i + 1; j < leaves.length; j++) {\n              const a = leaves[i].b, c = leaves[j].b;\n              const ox = Math.min(a.right, c.right) - Math.max(a.x, c.x);\n              const oy = Math.min(a.bottom, c.bottom) - Math.max(a.y, c.y);\n              if (ox > 1 && oy > 1 && ox * oy > 4) {\n                overlaps.push(leaves[i].id + ' x ' + leaves[j].id\n                  + ' ' + Math.round(ox) + 'x' + Math.round(oy));\n              }\n            }\n          }\n          const secs = [...document.querySelectorAll('.hmi-sec')].map(e =>\n            ({sw: e.scrollWidth, cw: e.clientWidth,\n              h: Math.round(e.getBoundingClientRect().height)}));\n          const banner = document.getElementById('hmi-alerts');\n          const bb = banner ? banner.getBoundingClientRect() : null;\n          const lanes = document.querySelectorAll('.hmi-lane-box');\n          return {\n            innerW: window.innerWidth, innerH: window.innerHeight,\n            docSW: document.documentElement.scrollWidth,\n            hud: r('drive-hud'), crit, overlaps,\n            odd: oddR ? {w: oddR.width, right: oddR.right,\n              display: getComputedStyle(odd).display} : null,\n            secs,\n            banner: bb ? {w: Math.round(bb.width), h: Math.round(bb.height)} : null,\n            hmiW: (document.getElementById('hmi-body')||{}).clientWidth,\n            laneBoxes: lanes.length,\n            laneTarget: lanes.length ? lanes[lanes.length-1].className : '',\n            hmiSW: (document.getElementById('hmi-body')||{}).scrollWidth,\n            hmiCW: (document.getElementById('hmi-body')||{}).clientWidth,\n            pedalStyle: (() => { const g = document.querySelector('.dh-pedal-group');\n              const bar = document.querySelector('.dh-pedal-group .dh-bar');\n              const fill = document.getElementById('dh-thr');\n              const brk = document.getElementById('dh-brk');\n              if (!g || !bar || !fill) return null;\n              return { groupBg: getComputedStyle(g).backgroundColor,\n                groupBorder: getComputedStyle(g).borderTopColor,\n                trackBg: getComputedStyle(bar).backgroundColor,\n                thrBg: getComputedStyle(fill).backgroundImage,\n                brkBg: brk ? getComputedStyle(brk).backgroundImage : '',\n                labelColor: getComputedStyle(g.querySelector('.dh-pedal-label')).color }; })(),\n            pedalGroups: [...document.querySelectorAll('.dh-pedal-group')]\n              .filter(g => getComputedStyle(g).display !== 'none')\n              .map(g => { const b = g.getBoundingClientRect();\n                return {x:b.x, right:b.right, y:b.y, bottom:b.bottom,\n                  text:g.textContent.trim()}; }),\n            diag: (() => { const e = document.getElementById('dh-diag');\n              if (!e) return null; const cs = getComputedStyle(e);\n              return {cls:e.className, font:parseFloat(cs.fontSize),\n                parent:e.parentElement ? e.parentElement.className : '',\n                text:e.textContent.trim(),\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            fresh: (() => { const e = document.getElementById('dh-fresh');\n              if (!e) return null; const b = e.getBoundingClientRect();\n              return {text:e.textContent.trim(), w:b.width, h:b.height,\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            secGaps: [...document.querySelectorAll('.hmi-sec')].map(sec => {\n              const kids = [...sec.children].filter(k => {\n                const b = k.getBoundingClientRect();\n                return getComputedStyle(k).display !== 'none' && b.height > 0; });\n              let maxGap = 0;\n              for (let i = 1; i < kids.length; i++) {\n                const gap = kids[i].getBoundingClientRect().top\n                  - kids[i-1].getBoundingClientRect().bottom;\n                if (gap > maxGap) maxGap = gap;\n              }\n              return Math.round(maxGap); }),\n            occCanvasH: Math.round((document.getElementById('hmi-occ-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trajCanvasH: Math.round((document.getElementById('hmi-traj-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n          };\n        }"
     pg.evaluate(INJECT)
     pg.wait_for_timeout(300)
     for w in (1920, 1440, 1180, 1024, 900, 768, 640, 480, 375):
@@ -741,10 +1035,11 @@ for (const w of [1920, 1440, 1180, 1024, 900, 768, 640, 480, 375]) {
     ok(`${w} R6 #${id} readable floors opacity/font/rect`,
       !!c && c.chainOpacity >= 0.35 && c.fontPx >= 8
       && c.w >= 8 && c.h >= 8);
-    /* R8 渲染 computed maskImage 链 alpha 下限 0.35 */
-    ok(`${w} R8 #${id} rendered mask chain alpha >= 0.35 `
-      + `(mask=${c && c.maskAlpha} ${c && c.maskImage})`,
-      !!c && c.maskAlpha >= 0.35);
+    /* R8/R9 渲染 computed mask 链：alpha 下限 + position/size/
+     * repeat/composite 祖先链不藏匿 */
+    ok(`${w} R9 #${id} rendered mask chain alpha>=0.35 no pos/size/repeat/composite hide `
+      + `(mask=${c && c.maskAlpha} hide=${c && c.maskHide} ${c && c.maskDetail})`,
+      !!c && c.maskAlpha >= 0.35 && !c.maskHide);
     /* R7 渲染 color/text-fill alpha 下限 0.35 */
     ok(`${w} R7 #${id} rendered color/fill alpha >= 0.35 `
       + `(color=${c && c.colorAlpha} fill=${c && c.fillAlpha})`,
@@ -753,6 +1048,19 @@ for (const w of [1920, 1440, 1180, 1024, 900, 768, 640, 480, 375]) {
       console.log(`  #${id} rect x=${Math.round(c.x)} y=${Math.round(c.y)} `
         + `right=${Math.round(c.right)} bottom=${Math.round(c.bottom)} vh=${m.innerH}`);
     }
+  }
+  /* R9 HMI 四格横幅渲染链检：关键读数/横幅/四格逐个祖先链
+   * 可见 + mask 全家不藏匿（九宽；HMI 在折叠区下方不要求
+   * rect 进视口，只要求盒非零与链可见）。 */
+  for (const id of [...HMI_CRITICAL,
+      'hmi-sec-0', 'hmi-sec-1', 'hmi-sec-2', 'hmi-sec-3']) {
+    const c = m.crit[id];
+    ok(`${w} R9 HMI #${id} ancestor chain visible + mask no-hide `
+      + `(mask=${c && c.maskAlpha} hide=${c && c.maskHide} ${c && c.maskDetail})`,
+      !!c && c.display !== 'none' && c.visibility !== 'hidden'
+      && c.w > 0 && c.h > 0 && c.chainOk && c.chainOpacity >= 0.35
+      && !!c.text && c.maskAlpha >= 0.35 && !c.maskHide
+      && c.colorAlpha >= 0.35 && c.fillAlpha >= 0.35);
   }
   ok(`${w} no intra-HUD overlap (worst-case sample)`,
     (m.overlaps || []).length === 0);

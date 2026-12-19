@@ -703,6 +703,12 @@ export function buildHmiState(topo, freshness) {
     allNormalBlockers.push('lead-width-malformed');
     pushAlert('前车尺寸畸形·距离未知', 'warn');
   }
+  /* R9 前车航向畸形/长车航向缺失：足迹投影不可算、潜在
+   * 侵入判前车未知，横幅指名+blocker 阻断全部正常。 */
+  if (st.leadHeadingUnknown) {
+    allNormalBlockers.push('lead-heading-unknown');
+    pushAlert('前车航向未知·距离未知', 'warn');
+  }
   if (st.entityWidthMalformed && !st.leadWidthMalformed) {
     allNormalBlockers.push('entity-width-malformed');
     pushAlert('实体尺寸畸形·前车未知', 'warn');
@@ -831,8 +837,13 @@ export function buildHmiState(topo, freshness) {
       bevText: st.bevText || '—',
       bevCount: intOrNull(st.bevCount, 0, 100000),
       occupancy: occ,
+      /* R9 lead 在场但 gap 不可算（尺寸/航向未知）与 HUD 风险
+       * 同口径报前车未知，不显「距 -- · TTC --」半截读数。 */
       leadText: !st.leadComputable ? '前车未知'
-        : (st.lead ? `距 ${leadGapText} · TTC ${leadTtcText}` : '前方畅通'),
+        : (st.lead
+          ? (st.lead.gap === null || st.lead.gap === undefined
+            ? '前车未知' : `距 ${leadGapText} · TTC ${leadTtcText}`)
+          : '前方畅通'),
       oddLabel: odd.label || 'ODD 未知',
       trafficLightText: tl ? tl.label : '无信号灯数据',
       trafficLightTone: tl ? tl.tone : 'idle',

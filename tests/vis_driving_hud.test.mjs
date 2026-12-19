@@ -246,7 +246,10 @@ for (const id of ['drive-hud', 'dh-kmh', 'dh-beh', 'dh-ctl', 'dh-risk', 'dh-gap'
   ok('index.html has #' + id, html.includes('id="' + id + '"'));
 }
 ok('app.js imports computeDrivingStatus', /import \{ computeDrivingStatus[^}]*\} from '\.\/vis\/hud\/DrivingStatus\.js'/.test(app));
-ok('app.js calls updateDriveHud from updateAll', /updateDriveHud\(false\)/.test(app));
+/* R9 接线口径变更：updateAll 只调原子同帧 updateHudHmi(false)
+ * （共享限流门+同一 snapshot），不再两边各调各的。 */
+ok('app.js calls updateHudHmi from updateAll (R9 same-frame)',
+  /updateHudHmi\(false\)/.test(app) && !/updateDriveHud\(false\)/.test(app));
 ok('app.js handles st.tor', app.includes('st.tor'));
 ok('app.js handles /api/incident/trace', app.includes('/api/incident/trace'));
 ok('app.js binds shortcut I', app.includes("key === 'i'") && app.includes('toggleDriveHud()'));
@@ -1109,6 +1112,106 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
   tl = trafficLightInfo({ ego,
     entities: [{ type: 'stop_light', x: 40, y: 0, state: 'red_light' }] });
   ok('R8 stop_light + red_light synonym', !!tl && tl.tone === 'bad');
+}
+
+/* ── R9 足迹投影：横穿/斜行长车 + heading 缺失畸形 ── */
+{
+  const ego = { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+    length: 4.6, width: 1.9, mu_scale: 1 };
+  const stOf = (ents) => computeDrivingStatus({
+    scene: { ego, perception_entities: ents },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: 10 } });
+  const truck = { type: 'truck', x: 30, y: 4, vx: 0, vy: 5,
+    length: 12, width: 2.5, heading: Math.PI / 2 };
+
+  /* 横穿长车中心在邻道外 lat4：横向半幅 |sin90|*12/2=6 侵入
+   * 自车道必须算前车（旧 width 口径阈值 2.2 漏报畅通）；
+   * 纵向半幅 |cos90|*12/2+|sin90|*2.5/2=1.25，gap=30-2.3-1.25。 */
+  let l = findLeadVehicle(ego, [truck], { laneWidth: 3.5 });
+  ok('R9-3 crossing truck lat4 is lead (footprint latHalf=6)',
+    !!l && near(l.latHalf, 6, 1e-9) && near(l.longHalf, 1.25, 1e-9));
+  ok('R9-3 crossing truck gap uses longitudinal projection 26.45',
+    !!l && near(l.gap, 26.45, 1e-9) && near(l.ttc, 2.645, 1e-9));
+  let st = stOf([truck]);
+  ok('R9-3 crossing truck risk caution not clear',
+    st.risk.level === 'caution' && st.risk.label !== '前方畅通');
+  st = stOf([{ ...truck, y: 7.5 }]);
+  ok('R9-3 crossing truck lat7.5 beyond footprint not lead',
+    st.lead === null && st.risk.label === '前方畅通');
+  st = stOf([{ ...truck, y: -4, heading: -Math.PI / 2, vy: -5 }]);
+  ok('R9-3 crossing truck from other side lat-4 is lead',
+    !!st.lead && st.lead.gap !== null);
+
+  /* 斜行 45°：横/纵半幅同为 |sin45|*6+|cos45|*1=4.9497 */
+  l = findLeadVehicle(ego, [{ type: 'truck', x: 20, y: 4.5, vx: 5, vy: 5,
+    length: 12, width: 2, heading: Math.PI / 4 }], {});
+  ok('R9-3 diagonal truck lat4.5 is lead latHalf=4.9497',
+    !!l && near(l.latHalf, 4.949747, 1e-6));
+  ok('R9-3 diagonal truck gap longitudinal projection 12.75',
+    !!l && near(l.gap, 20 - 2.3 - 4.949747, 1e-6));
+  /* 斜行普通车 lat2.4：width 口径阈值 1.9 漏，足迹阈值 3.25 抓 */
+  l = findLeadVehicle(ego, [{ type: 'car', x: 25, y: 2.4, vx: 5, vy: 5,
+    length: 4.6, width: 1.9, heading: Math.PI / 4 }], {});
+  ok('R9-3 diagonal car lat2.4 is lead by footprint', !!l);
+  /* 同向长车 lat2.6 不侵入不误报；对向车足迹同同向 */
+  st = stOf([{ ...truck, y: 2.6, heading: 0, vx: 5, vy: 0 }]);
+  ok('R9-3 aligned truck lat2.6 no intrusion not lead',
+    st.lead === null && st.risk.label === '前方畅通');
+  l = findLeadVehicle(ego, [{ ...truck, y: 0, heading: Math.PI, vx: -5, vy: 0 }], {});
+  ok('R9-3 oncoming truck gap = ahead - half lengths',
+    !!l && near(l.gap, 30 - 2.3 - 6, 1e-9));
+
+  /* heading 缺失长车潜在侵入判未知：lat5 < 0.95+hypot(12,2.5)/2 */
+  const noHeadTruck = { type: 'truck', x: 30, y: 5, vx: 5, vy: 0,
+    length: 12, width: 2.5 };
+  st = stOf([noHeadTruck]);
+  ok('R9-3 heading-missing long truck lat5 potential intrusion unknown',
+    !!st.lead && st.lead.gap === null && st.lead.ttc === null
+    && st.risk.label === '前车未知' && st.leadHeadingUnknown === true);
+  st = stOf([{ ...noHeadTruck, y: 0 }]);
+  ok('R9-3 heading-missing long truck lat0 unknown gap',
+    !!st.lead && st.lead.gap === null && st.risk.label === '前车未知');
+  st = stOf([{ ...noHeadTruck, y: 8 }]);
+  ok('R9-3 heading-missing long truck lat8 beyond max projection clear',
+    st.lead === null && st.risk.label === '前方畅通'
+    && st.leadHeadingUnknown === false);
+  /* heading 畸形长车同口径；畸形普通车在道内未知、远处不误报 */
+  for (const h of ['x', true, 1e9, NaN]) {
+    st = stOf([{ ...noHeadTruck, heading: h }]);
+    ok('R9-3 heading malformed long truck ' + String(h) + ' unknown',
+      !!st.lead && st.lead.gap === null && st.risk.label === '前车未知'
+      && st.leadHeadingUnknown === true);
+  }
+  st = stOf([{ type: 'car', x: 30, y: 0, vx: 5, vy: 0, length: 4.6,
+    width: 1.9, heading: 'bad' }]);
+  ok('R9-3 heading malformed car in lane unknown',
+    !!st.lead && st.lead.gap === null && st.risk.label === '前车未知');
+  st = stOf([{ type: 'car', x: 30, y: 5, vx: 5, vy: 0, length: 4.6,
+    width: 1.9, heading: 'bad' }]);
+  ok('R9-3 heading malformed car lat5 beyond max projection clear',
+    st.lead === null && st.risk.label === '前方畅通');
+  /* 普通车 heading 缺失按同向默认（明示口径）：道内可算、
+   * lat2.2 不按潜在横穿误报（与长车口径分界锁定） */
+  st = stOf([{ type: 'car', x: 30, y: 0, vx: 5, vy: 0, length: 4.6 }]);
+  ok('R9-3 heading-missing car in lane computable default aligned',
+    !!st.lead && st.lead.gap !== null && st.leadHeadingUnknown === false);
+  st = stOf([{ type: 'car', x: 30, y: 2.2, vx: 5, vy: 0, length: 4.6 }]);
+  ok('R9-3 heading-missing car lat2.2 default aligned not lead',
+    st.lead === null && st.risk.label === '前方畅通');
+  /* length 畸形 + 横穿航向：潜在横向半幅按 L 上限 30 算候选 */
+  st = stOf([{ ...truck, y: 5, length: 'x' }]);
+  ok('R9-3 length malformed crossing lat5 potential lead unknown',
+    !!st.lead && st.lead.gap === null && st.risk.label === '前车未知');
+  /* 排序按足迹净距：斜行长车中心 30m 净距 22.75 < 同向车
+   * 中心 28m 净距 23.4，足迹更近者胜出不被中心距掩盖 */
+  l = findLeadVehicle(ego, [
+    { type: 'car', id: 'near-center', x: 28, y: 0, vx: 5, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 },
+    { type: 'truck', id: 'near-footprint', x: 30, y: 3, vx: 5, vy: 5,
+      length: 12, width: 2, heading: Math.PI / 4 }], {});
+  ok('R9-3 nearest by footprint gap not center distance',
+    !!l && l.id === 'near-footprint');
 }
 
 done();

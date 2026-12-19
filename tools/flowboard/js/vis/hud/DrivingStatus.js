@@ -296,14 +296,28 @@ export function isEgoPoseEntity(ent, ego) {
   return true;
 }
 
+/* R9 长车阈值：普通乘用车长 ≤~5.5m，货车/大巴 ≥7m；6.5m 为界。
+ * heading 缺失/畸形的长车足迹投影不可算（横穿时车长整段横在
+ * 自车道上），潜在侵入必须判未知；普通车 heading 缺失按同向
+ * 默认（明示口径，与 width/length 缺失默认同族，真链实体带
+ * heading 时走精确投影），present-malformed 则不默认、判未知。 */
+export const LONG_VEHICLE_M = 6.5;
+export const LENGTH_MAX = 30;
+
 /**
  * 本车道前车：沿车头方向投影，横向判定取严（安全侧取大阈值）——
- * |lat| < max(半车道宽, (egoW+leadW)/2 横向区间重叠阈值) 的最近者。
- * 宽车中心在邻道但车身侵入自车区间（lat 2.0/宽 3.0）必须算前车，
- * 旧半车道口径漏报畅通；邻道窄车中心 lat 3.5、区间不重叠不误报。
- * width 缺失默认 1.9m（明示口径）；width present-malformed 时
- * 横向区间不可算：潜在候选（|lat| 小于最大可能重叠阈值）以
- * lead 在场但 gap/ttc null 报前车未知，不许默认宽度报畅通。
+ * |lat| < max(半车道宽, ego 横向半幅 + 前车横向半幅) 的最近者。
+ * R9 足迹投影：前车航向差 Δ 时横向半幅 = |sinΔ|·L/2+|cosΔ|·W/2、
+ * 纵向半幅 = |cosΔ|·L/2+|sinΔ|·W/2（矩形足迹在 ego 轴上的投影）。
+ * 只看 width 时横穿长车（Δ=90°、L=12）中心在邻道 lat 4m 也被
+ * 判邻道不算前车、报畅通——车身实际整段侵入自车道；斜行同理。
+ * 纵向 gap = ahead − ego 纵向半幅 − 前车纵向半幅，横穿车纵向
+ * 半幅是 W/2 不是 L/2，旧口径把净距低估 (L−W)/2。
+ * width 缺失默认 1.9m、length 缺失默认 4.6m（明示口径）；
+ * width/length/heading present-malformed 或长车 heading 缺失时
+ * 投影不可算：潜在候选（|lat| 小于最大可能投影阈值，最大投影
+ * 半幅 = hypot(L,W)/2）以 lead 在场但 gap/ttc null 报前车未知，
+ * 不许默认尺寸/航向报畅通；远到最大投影也不侵入者不误报。
  * ego 位姿/heading 缺失或非有限 → null（调用方据 egoPoseKnown 报未知，
  * 不许当「无前车=畅通」）。速度不可算时 closing/ttc 为 null（未知），
  * 不编造 0 速度算出假 TTC。
@@ -352,27 +366,52 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     const entWidth = widthOrNull(e.width);
     const entWidthMalformed = widthMalformed(e.width);
     const entW = entWidth === null ? WIDTH_DEFAULT : entWidth;
-    /* 横向阈值取严：半车道与区间重叠取大者。width 畸形时真宽
-     * 可能达 WIDTH_MAX，潜在重叠阈值按最大可能算，候选不漏；
-     * ego width 畸形同理。远到最大可能也不重叠者不误报未知。 */
-    const overlapThresh = ((egoWidthMalformed ? WIDTH_MAX : egoW)
-      + (entWidthMalformed ? WIDTH_MAX : entW)) / 2;
-    const latThresh = Math.max(halfLane, overlapThresh);
-    if (ahead <= 0 || ahead > horizon || Math.abs(lat) >= latThresh) continue;
-    const widthBad = entWidthMalformed || egoWidthMalformed;
-    const eLen = inRange(e.length, 0.5, 30);
+    const eLen = inRange(e.length, 0.5, LENGTH_MAX);
     /* R7 前车 length present-but-malformed（'x'/负值/超域/bool）：
      * 默认 4.6 高估净距（货车真长 12m 时夸大 ~3.7m），lead 在场
      * 但 gap/ttc 不可算 → 风险未知，不许拿默认长度报安全跟随。
-     * length 缺失仍走默认（无此面，非畸形）。排序用 ahead 中心距，
-     * 畸形最近者不被更远有效者掩盖。 */
+     * length 缺失仍走默认（无此面，非畸形）。 */
     const lenMalformed = e.length !== undefined && e.length !== null
       && eLen === null;
-    const gapSort = Math.max(0, ahead - egoHalfLen - (eLen === null ? 4.6 : eLen) / 2);
-    if (best && ahead >= best._ahead) continue;
-    /* width 畸形与 length 畸形同口径：lead 在场但 gap/ttc 不可
-     * 算（横向是否真重叠未知），风险前车未知。 */
-    const gap = (lenMalformed || egoLenMalformed || widthBad) ? null : gapSort;
+    const entL = eLen === null ? 4.6 : eLen;
+    /* R9 足迹投影：航向差 Δ 决定横/纵半幅。尺寸畸形时真尺寸
+     * 可能达上限，潜在投影按上限算候选不漏；heading 畸形、或
+     * 长车 heading 缺失时 Δ 不可算，最大投影半幅 hypot(L,W)/2
+     * （Δ 取遍时投影半幅的极大值）作潜在侵入阈值，gap 不可算。 */
+    const entHeading = inRange(e.heading, -4 * Math.PI, 4 * Math.PI);
+    const headingMalformed = _present(e.heading) && entHeading === null;
+    const longVehicle = entL >= LONG_VEHICLE_M || lenMalformed;
+    const headingUnknown = headingMalformed
+      || (!_present(e.heading) && longVehicle);
+    const potL = lenMalformed ? LENGTH_MAX : entL;
+    const potW = entWidthMalformed ? WIDTH_MAX : entW;
+    let latHalf, longHalf;
+    if (headingUnknown) {
+      latHalf = Math.hypot(potL, potW) / 2;
+      longHalf = latHalf;
+    } else {
+      const d = entHeading === null ? 0 : entHeading - heading;
+      const [cdRaw, sdRaw] = forwardENU(d);
+      const sd = Math.abs(sdRaw), cd = Math.abs(cdRaw);
+      latHalf = sd * potL / 2 + cd * potW / 2;
+      longHalf = cd * potL / 2 + sd * potW / 2;
+    }
+    /* 横向阈值取严：半车道与足迹区间重叠取大者。ego width
+     * 畸形时 ego 横向半幅按 WIDTH_MAX/2 潜在算。远到最大
+     * 投影也不侵入者不误报未知。 */
+    const egoLatHalf = (egoWidthMalformed ? WIDTH_MAX : egoW) / 2;
+    const latThresh = Math.max(halfLane, egoLatHalf + latHalf);
+    if (ahead <= 0 || ahead > horizon || Math.abs(lat) >= latThresh) continue;
+    const widthBad = entWidthMalformed || egoWidthMalformed;
+    /* 排序用足迹净距（潜在净距）：横穿/斜行长车中心更远但
+     * 足迹更近时不被同向小车掩盖；畸形/未知者潜在净距最小
+     * 优先报未知，不被更远有效者掩盖。 */
+    const gapSort = Math.max(0, ahead - egoHalfLen - longHalf);
+    if (best && gapSort >= best._gapSort) continue;
+    /* width/length/heading 畸形或长车航向未知同口径：lead
+     * 在场但 gap/ttc 不可算（投影/重叠未知），风险前车未知。 */
+    const gap = (lenMalformed || egoLenMalformed || widthBad
+      || headingUnknown) ? null : gapSort;
     const ovx = inRange(e.vx, -70, 70), ovy = inRange(e.vy, -70, 70);
     let along = null;
     if (ovx !== null && ovy !== null) {
@@ -389,15 +428,17 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     const closing = (egoSpeed !== null && along !== null) ? egoSpeed - along : null;
     best = {
       id: e.id, type: typeof e.type === 'string' && e.type ? e.type : 'obstacle',
-      gap, closing, leadSpeed: along, _ahead: ahead,
+      gap, closing, leadSpeed: along, _gapSort: gapSort,
       lengthMalformed: lenMalformed || egoLenMalformed,
       widthMalformed: widthBad,
       egoWidthMalformed, entityWidthMalformed: entWidthMalformed,
+      headingMalformed, headingUnknown,
+      latHalf, longHalf,
       ttc: (gap === null || closing === null) ? null
         : (closing > 0.1 ? gap / closing : Infinity),
     };
   }
-  if (best) delete best._ahead;
+  if (best) delete best._gapSort;
   return best;
 }
 
@@ -1165,6 +1206,9 @@ export function computeDrivingStatus(metrics) {
      * ego 条目 width 畸形（整面非权威）分开导出，HMI 各自
      * blocker+横幅，不静默。 */
     leadWidthMalformed: !!(lead && lead.entityWidthMalformed),
+    /* R9 前车航向畸形/长车航向缺失：足迹投影不可算、潜在
+     * 侵入判未知，HMI 横幅+blocker 同口径不静默。 */
+    leadHeadingUnknown: !!(lead && lead.headingUnknown),
     entityWidthMalformed: !!(lead && lead.entityWidthMalformed)
       || entities.some((e) => e && typeof e === 'object'
         && !Array.isArray(e) && widthMalformed(e.width)
