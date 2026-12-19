@@ -157,6 +157,13 @@ int discovery_wait_for_deps(DiscoveryManager* dm, const char** deps,
 int discovery_create_ipc_channels(DiscoveryManager* dm, uint32_t max_depth);
 
 /**
+ * IPC channel creation counters: cumulative created vs degraded
+ * (open failed after retry). Degradation is stats-visible, not
+ * only logged. Either out pointer may be NULL.
+ */
+void discovery_ipc_stats(DiscoveryManager* dm, int* created, int* degraded);
+
+/**
  * 查找发布指定 topic 的节点。
  * @return 节点数量
  */

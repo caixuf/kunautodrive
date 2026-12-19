@@ -18,9 +18,9 @@ extern "C" {
 #endif
 
 #define SHM_ARENA_MAGIC            0x464C4152u  /* 'FLAR' */
-#define SHM_ARENA_VERSION          1u
+#define SHM_ARENA_VERSION          2u  /* v2: header carries channel epoch */
 #define SHM_ARENA_DEFAULT_CAPACITY (16u * 1024u * 1024u)  /* 16 MB */
-#define SHM_ARENA_NAME_MAX         96
+#define SHM_ARENA_NAME_MAX         128
 
 typedef struct ShmPayloadRef {
     uint32_t arena_id;    /**< Logical arena identifier */
@@ -39,16 +39,46 @@ _Static_assert(sizeof(ShmPayloadRef) == 32, "ShmPayloadRef must be 32 bytes");
 
 typedef struct ShmArena ShmArena;
 
-/** Create or recreate a named POSIX SHM arena (writer). */
+/** Create or recreate a named POSIX SHM arena (writer).
+ * Creation is serialized per name (bounded flock): concurrent
+ * creators cannot unlink each other's fresh segment; the last
+ * creator wins and earlier writers keep their (now unnamed)
+ * mapping. Names that would truncate, or capacities above the
+ * internal cap, are rejected explicitly (NULL), never silently
+ * aliased to another arena.
+ * Name contract (create and open share one gate, R6): optional
+ * single leading '/', no other '/', no backslash, no control
+ * characters, normalized length < SHM_ARENA_NAME_MAX. */
 ShmArena* shm_arena_create(const char* name, uint32_t arena_id, size_t data_capacity);
+
+/**
+ * Create/recreate an arena bound to an IPC channel epoch (writer).
+ * The epoch is stamped in the arena header; readers opened with
+ * shm_arena_open_epoch() reject an arena from another channel
+ * generation, so a payload reference from a dead publisher
+ * incarnation can never resolve against the new arena.
+ */
+ShmArena* shm_arena_create_epoch(const char* name, uint32_t arena_id,
+                                 size_t data_capacity, uint64_t epoch);
 
 /** Create an auto-named POSIX SHM arena unique to this process/instance. */
 ShmArena* shm_arena_create_auto(uint32_t arena_id, size_t data_capacity);
 
-/** Open an existing named POSIX SHM arena (reader, read-only mapping). */
+/** Open an existing named POSIX SHM arena (reader, read-only
+ * mapping). Same name contract as create (see above): names
+ * create would refuse are refused here too, not probed. */
 ShmArena* shm_arena_open(const char* name);
 
-/** Close mapping and optionally unlink the SHM object. */
+/** Open an arena only if its header epoch matches (reader). */
+ShmArena* shm_arena_open_epoch(const char* name, uint64_t epoch);
+
+/** Epoch stamped in the arena header (0 = unbound/legacy). */
+uint64_t shm_arena_epoch(const ShmArena* arena);
+
+/** Close mapping and optionally unlink the SHM object. Unlink
+ * only removes the segment if the name still points at this
+ * arena's inode, so destroying a replaced arena cannot unlink
+ * its successor. */
 void shm_arena_destroy(ShmArena* arena, bool unlink_shm);
 
 /** Return the POSIX SHM object name (e.g. "/flow_arena_..."). */

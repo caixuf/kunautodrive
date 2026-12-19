@@ -144,15 +144,24 @@ def _plant_stale_dashboard_shm() -> bool:
 
     本用例据此**自己制造复现前提**，不依赖"上一个测试刚好跑过"这种顺序运气。
     """
-    bridges = ROOT / "build" / "bin" / "test_bridges"
-    if not bridges.exists():
-        return False
-    try:
-        subprocess.run([str(bridges)], cwd=str(ROOT), env=_env_without_ld_library_path(),
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    planted = False
+    for name in ("test_bridges", "test_windows_ipc_roundtrip"):
+        # test_windows_ipc_roundtrip 最后跑：它往 dashboard 通道发布的
+        # 70KB **合法 JSON**（{"head":"ABC…"}）在进程退出后残留成段，
+        # 正是 2026-12-18 基线失败的原样前提——合法 JSON 能骗过
+        # monitor 的 cJSON 探针，只有段头身份/存活/新鲜度契约能拦。
+        binary = ROOT / "build" / "bin" / name
+        if not binary.exists():
+            continue
+        try:
+            subprocess.run([str(binary)], cwd=str(ROOT),
+                           env=_env_without_ld_library_path(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=120)
+            planted = True
+        except Exception:  # noqa: BLE001
+            pass
+    return planted
 
 
 def _alphabet_run(body: bytes) -> int:
@@ -171,8 +180,10 @@ def _alphabet_run(body: bytes) -> int:
 def _check_api_body(path: str, declared: int, body: bytes, failures: list[str]) -> None:
     """长度自洽 + 合法 JSON + 没在替陈旧 SHM 的毒负载背书。
 
-    信封字段（source/stale/age_sec）只在**走缓存路径**时要求 —— 兜底路径
-    （本地总线视图，body 以 `{"self":"flowmond"` 开头）本来就不带这三个字段。
+    信封字段：缓存路径带 source/stale/age_sec；本地兜底路径必须
+    显式标 source="local-fallback", stale=true（R2 G4），不得让
+    消费方把空的本地视图误认成 live 管线数据。两条路径都带
+    ipc_drop_count/ipc_degraded（⑦ 可见性）。
     """
     if len(body) != declared:
         failures.append(f"{path}: 实收 {len(body)} != Content-Length {declared}")
@@ -188,8 +199,12 @@ def _check_api_body(path: str, declared: int, body: bytes, failures: list[str]) 
         return
     if isinstance(payload, dict) and "source" in payload:
         for key in ("stale", "age_sec"):
-            if key not in payload:
+            if key not in payload and payload.get("source") != "local-fallback":
                 failures.append(f"{path}: 走缓存路径但缺少信封字段 '{key}'")
+        if payload.get("source") == "local-fallback" and payload.get("stale") is not True:
+            failures.append(f"{path}: local-fallback 未标 stale=true")
+        if "ipc_drop_count" not in payload or "ipc_degraded" not in payload:
+            failures.append(f"{path}: 缺少 ipc_drop_count/ipc_degraded 可见性字段")
 
 
 def _check_large_snapshot_no_truncation(port: int, topo_file: Path, failures: list[str]) -> None:

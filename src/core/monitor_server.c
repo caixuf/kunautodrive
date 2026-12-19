@@ -90,6 +90,12 @@ typedef struct {
     /* Timestamps for IPC data freshness (used by reconnect logic in flowmond) */
     uint64_t          last_dashboard_data_us;
     uint64_t          last_stats_data_us;
+    /* IPC subscriber health reported by flowmond bridges (⑦
+     * visibility for ① drop/degraded state; guarded by
+     * freshness_mutex). */
+    uint64_t          ipc_drop_count;
+    uint64_t          ipc_reconnect_count;
+    bool              ipc_degraded;
     pthread_mutex_t   freshness_mutex;
 } MonitorServer;
 
@@ -171,7 +177,7 @@ static size_t build_cached_dashboard_json_dyn(MonitorServer* ms, char** buf, siz
     pthread_mutex_lock(&ms->cached_mutex);
     size_t ret = 0;
     if (ms->cached_json && ms->cached_json_len > 1) {
-        uint64_t now_us = clock_now_us();
+        uint64_t now_us = clock_now_monotonic_wall_us();
         uint64_t age_us = (now_us > ms->cached_json_time_us)
                           ? now_us - ms->cached_json_time_us : 0;
         double age_sec = (double)age_us / 1000000.0;
@@ -195,10 +201,19 @@ static size_t build_cached_dashboard_json_dyn(MonitorServer* ms, char** buf, siz
             if (start < end && *start == '{') {
                 /* Inject source/stale/age_sec right after the opening '{' */
                 const char* src = stale ? "stale" : "live";
-                char prefix[96];
+                pthread_mutex_lock(&ms->freshness_mutex);
+                uint64_t ipc_drops = ms->ipc_drop_count;
+                uint64_t ipc_reconnects = ms->ipc_reconnect_count;
+                bool ipc_degraded = ms->ipc_degraded;
+                pthread_mutex_unlock(&ms->freshness_mutex);
+                char prefix[224];
                 int plen = snprintf(prefix, sizeof(prefix),
-                    "{\"source\":\"%s\",\"stale\":%s,\"age_sec\":%.1f,",
-                    src, stale ? "true" : "false", age_sec);
+                    "{\"source\":\"%s\",\"stale\":%s,\"age_sec\":%.1f,"
+                    "\"ipc_drop_count\":%lu,\"ipc_reconnects\":%lu,"
+                    "\"ipc_degraded\":%s,",
+                    src, stale ? "true" : "false", age_sec,
+                    (unsigned long)ipc_drops, (unsigned long)ipc_reconnects,
+                    ipc_degraded ? "true" : "false");
                 const char* body = start + 1;
                 size_t body_len = (size_t)(end - body);
                 if (plen > 0 && (size_t)plen < sizeof(prefix)) {
@@ -269,7 +284,19 @@ static size_t build_sse_json_dyn(MonitorServer* ms, char** buf, size_t* cap) {
 
     char safe[128], safe2[128];
     size_t off = 0;
-    if (!appendf_dyn(buf, cap, &off, "{\"self\":\"flowmond\",")) return 0;
+    /* Local fallback is explicitly marked: consumers must never
+     * mistake the empty local view for live pipeline data. */
+    pthread_mutex_lock(&ms->freshness_mutex);
+    uint64_t ipc_drops = ms->ipc_drop_count;
+    uint64_t ipc_reconnects = ms->ipc_reconnect_count;
+    bool ipc_degraded = ms->ipc_degraded;
+    pthread_mutex_unlock(&ms->freshness_mutex);
+    if (!appendf_dyn(buf, cap, &off,
+            "{\"self\":\"flowmond\",\"source\":\"local-fallback\","
+            "\"stale\":true,\"ipc_drop_count\":%lu,"
+            "\"ipc_reconnects\":%lu,\"ipc_degraded\":%s,",
+            (unsigned long)ipc_drops, (unsigned long)ipc_reconnects,
+            ipc_degraded ? "true" : "false")) return 0;
 
     /* Nodes + endpoints from discovery topology */
     TopologyGraph topo;
@@ -661,7 +688,7 @@ static void handle_sse(int fd, MonitorServer* ms) {
      * 数据到达后 50ms 内即可推送到浏览器。空闲时 50ms 超时用于心跳检测。
      * 堆缓冲按 payload 实际长度倍增并跨帧复用，避免 >128KB 截断及大栈帧溢出。 */
     uint64_t last_version  = 0;
-    uint64_t last_send_us  = clock_now_us();
+    uint64_t last_send_us  = clock_now_monotonic_wall_us();
 
     while (ms->running) {
         pthread_mutex_lock(&ms->cached_mutex);
@@ -682,7 +709,7 @@ static void handle_sse(int fd, MonitorServer* ms) {
                     frame[flen] = '\0';
                     if (safe_write(fd, frame, flen) != 0) break;
                     last_version = version;
-                    last_send_us  = clock_now_us();
+                    last_send_us  = clock_now_monotonic_wall_us();
                 } else {
                     usleep(50000);
                 }
@@ -698,7 +725,7 @@ static void handle_sse(int fd, MonitorServer* ms) {
             int ret = pthread_cond_timedwait(&ms->cached_cond, &ms->cached_mutex, &ts);
             /* timedwait 返回时已重新获取 mutex */
 
-            uint64_t now_us = clock_now_us();
+            uint64_t now_us = clock_now_monotonic_wall_us();
             if (ret == ETIMEDOUT) {
                 /* 50ms 空闲超时 → 检查是否需要心跳 */
                 uint64_t elapsed = now_us - last_send_us;
@@ -2221,7 +2248,7 @@ void monitor_server_inject_remote_stats(MonitorServer* ms, const StatsPacket* pk
 
     /* Update freshness timestamp for IPC reconnect detection */
     pthread_mutex_lock(&ms->freshness_mutex);
-    ms->last_stats_data_us = clock_now_us();
+    ms->last_stats_data_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&ms->freshness_mutex);
 }
 
@@ -2291,7 +2318,7 @@ void monitor_server_inject_dashboard_json(MonitorServer* ms,
         memcpy(ms->cached_json, json, len);
         ms->cached_json[len] = '\0';
         ms->cached_json_len = len;
-        ms->cached_json_time_us = clock_now_us();
+        ms->cached_json_time_us = clock_now_monotonic_wall_us();
         ms->cached_json_version++;
         pthread_cond_signal(&ms->cached_cond);  /* wake SSE handler */
     }
@@ -2300,7 +2327,7 @@ void monitor_server_inject_dashboard_json(MonitorServer* ms,
 
     /* Update freshness timestamp for IPC reconnect detection */
     pthread_mutex_lock(&ms->freshness_mutex);
-    ms->last_dashboard_data_us = clock_now_us();
+    ms->last_dashboard_data_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&ms->freshness_mutex);
 }
 
@@ -2310,8 +2337,8 @@ double monitor_server_dashboard_age_sec(MonitorServer* ms) {
     uint64_t last = ms->last_dashboard_data_us;
     pthread_mutex_unlock(&ms->freshness_mutex);
     if (last == 0) return 1e9;  /* never received data */
-    uint64_t now = clock_now_us();
-    return (double)(now - last) / 1000000.0;
+    uint64_t now = clock_now_monotonic_wall_us();
+    return now > last ? (double)(now - last) / 1000000.0 : 0.0;
 }
 
 double monitor_server_stats_age_sec(MonitorServer* ms) {
@@ -2320,6 +2347,16 @@ double monitor_server_stats_age_sec(MonitorServer* ms) {
     uint64_t last = ms->last_stats_data_us;
     pthread_mutex_unlock(&ms->freshness_mutex);
     if (last == 0) return 1e9;  /* never received data */
-    uint64_t now = clock_now_us();
-    return (double)(now - last) / 1000000.0;
+    uint64_t now = clock_now_monotonic_wall_us();
+    return now > last ? (double)(now - last) / 1000000.0 : 0.0;
+}
+
+void monitor_server_set_ipc_health(MonitorServer* ms, uint64_t drop_count,
+                                   uint64_t reconnect_count, bool degraded) {
+    if (!ms) return;
+    pthread_mutex_lock(&ms->freshness_mutex);
+    ms->ipc_drop_count = drop_count;
+    ms->ipc_reconnect_count = reconnect_count;
+    ms->ipc_degraded = degraded;
+    pthread_mutex_unlock(&ms->freshness_mutex);
 }
