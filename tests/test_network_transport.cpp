@@ -3985,6 +3985,191 @@ int main(void) {
             discovery_destroy(dm_r17q);
         }
 
+        /* ── R18: 保留区未满等待终局 ── */
+        {
+            /* 超份额等待者不占空保留槽，但缓存未满
+             * 时也不能无终局：已满保留期的非存活身份
+             * 可淘汰时，最老等待者淘汰其一准入，占用
+             * 数不变、空保留槽仍留给份额内新来源。无
+             * 可淘汰者（保留期未满）时重试仍拒绝。 */
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* dm_r18 =
+                discovery_create("r18_terminal",
+                                 CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(dm_r18 != nullptr,
+                  "r18 terminal create failed");
+            auto from_ip = [](const char* ip) {
+                struct sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(5500);
+                inet_pton(AF_INET, ip, &a.sin_addr);
+                return a;
+            };
+            auto id_opts = [&](const std::string& name,
+                               uint32_t pid, uint64_t seq,
+                               uint8_t type) {
+                BeaconOpts o;
+                o.ver = 2; o.type = type; o.name = name.c_str();
+                o.pid = pid; o.port = 7788; o.psk = kDiscPsk;
+                o.boot_id = 0x40000ULL + pid; o.seq = seq;
+                return o;
+            };
+            auto from_flood = from_ip("10.0.1.7");
+            auto from_legit = from_ip("10.0.9.9");
+            /* 单来源 QUERY 身份填满非保留区 112，拓
+             * 扑为空（QUERY 不入拓扑），保留槽全空 */
+            for (int i = 0; i < 112; i++) {
+                std::string nm = "r18_fill_" +
+                                 std::to_string(i);
+                auto pkt = build_beacon(
+                    id_opts(nm, 9000 + (uint32_t)i, 1, 3));
+                discovery_handle_packet(dm_r18, pkt.data(),
+                                        pkt.size(), &from_flood);
+            }
+            uint64_t r0 =
+                discovery_replay_rejected_packets(dm_r18);
+            /* 超份额等待者 A 先登记、B 后登记；保留
+             * 期未满无可淘汰者时 A 重试仍拒绝（不占
+             * 空保留槽） */
+            auto wait_a1 = build_beacon(
+                id_opts("r18_waiter_a", 9201, 1, 0));
+            discovery_handle_packet(dm_r18, wait_a1.data(),
+                                    wait_a1.size(), &from_flood);
+            auto wait_b1 = build_beacon(
+                id_opts("r18_waiter_b", 9202, 1, 0));
+            discovery_handle_packet(dm_r18, wait_b1.data(),
+                                    wait_b1.size(), &from_flood);
+            auto wait_a2 = build_beacon(
+                id_opts("r18_waiter_a", 9201, 2, 0));
+            discovery_handle_packet(dm_r18, wait_a2.data(),
+                                    wait_a2.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_r18) ==
+                      r0 + 3,
+                  "over-share waiter took empty reserve "
+                  "slot before any evictable identity");
+            /* 保留期满后 B 先重试不得借淘汰插队，A
+             * 以最老等待者淘汰终局准入并入拓扑；随
+             * 后 B 按序淘汰准入 */
+            discovery_test_age_replay_cache(dm_r18, 121000);
+            auto wait_b2 = build_beacon(
+                id_opts("r18_waiter_b", 9202, 2, 0));
+            discovery_handle_packet(dm_r18, wait_b2.data(),
+                                    wait_b2.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_r18) ==
+                      r0 + 4,
+                  "non-oldest waiter jumped queue via "
+                  "reserve-area eviction");
+            auto wait_a3 = build_beacon(
+                id_opts("r18_waiter_a", 9201, 3, 0));
+            discovery_handle_packet(dm_r18, wait_a3.data(),
+                                    wait_a3.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_r18) ==
+                      r0 + 4,
+                  "oldest waiter had no terminal admission "
+                  "while reserve area not full");
+            CHECK(peer_alive(dm_r18, "r18_waiter_a"),
+                  "eviction-admitted waiter not in topology");
+            auto wait_b3 = build_beacon(
+                id_opts("r18_waiter_b", 9202, 3, 0));
+            discovery_handle_packet(dm_r18, wait_b3.data(),
+                                    wait_b3.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_r18) ==
+                      r0 + 4,
+                  "next waiter not admitted in FIFO order "
+                  "via eviction terminal");
+            CHECK(peer_alive(dm_r18, "r18_waiter_b"),
+                  "second eviction-admitted waiter not in "
+                  "topology");
+            /* 淘汰准入占用数不变：份额内新来源仍可
+             * 占用空保留槽入拓扑 */
+            auto legit = build_beacon(
+                id_opts("r18_legit", 9203, 1, 0));
+            discovery_handle_packet(dm_r18, legit.data(),
+                                    legit.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_r18) ==
+                      r0 + 4,
+                  "legit new source lost reserve slot to "
+                  "eviction-terminal waiter");
+            CHECK(peer_alive(dm_r18, "r18_legit"),
+                  "reserve-admitted legit peer not in "
+                  "topology after waiter terminal");
+            /* 被淘汰的 fill_0 已不在缓存：其 seq2 以
+             * 新身份 QUERY 到达须按保留区拒绝（若仍
+             * 在缓存，已知身份 seq2 应通过） */
+            auto evicted = build_beacon(
+                id_opts("r18_fill_0", 9000, 2, 3));
+            discovery_handle_packet(dm_r18, evicted.data(),
+                                    evicted.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_r18) ==
+                      r0 + 5,
+                  "waiter terminal did not evict expired "
+                  "identity (took empty reserve slot?)");
+            discovery_destroy(dm_r18);
+        }
+        {
+            /* QUERY 不走淘汰终局：等待者已登记且可
+             * 淘汰身份存在时，QUERY 包仍拒绝且不消
+             * 耗等待名额，随后 HELLO 淘汰准入 */
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* dm_r18q =
+                discovery_create("r18_query_terminal",
+                                 CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(dm_r18q != nullptr,
+                  "r18 query terminal create failed");
+            auto from_ip = [](const char* ip) {
+                struct sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(5500);
+                inet_pton(AF_INET, ip, &a.sin_addr);
+                return a;
+            };
+            auto id_opts = [&](const std::string& name,
+                               uint32_t pid, uint64_t seq,
+                               uint8_t type) {
+                BeaconOpts o;
+                o.ver = 2; o.type = type; o.name = name.c_str();
+                o.pid = pid; o.port = 7787; o.psk = kDiscPsk;
+                o.boot_id = 0x50000ULL + pid; o.seq = seq;
+                return o;
+            };
+            auto from_flood = from_ip("10.0.1.7");
+            for (int i = 0; i < 112; i++) {
+                std::string nm = "r18q_fill_" +
+                                 std::to_string(i);
+                auto pkt = build_beacon(
+                    id_opts(nm, 9300 + (uint32_t)i, 1, 3));
+                discovery_handle_packet(dm_r18q, pkt.data(),
+                                        pkt.size(), &from_flood);
+            }
+            uint64_t rq0 =
+                discovery_replay_rejected_packets(dm_r18q);
+            auto wait1 = build_beacon(
+                id_opts("r18q_waiter", 9501, 1, 0));
+            discovery_handle_packet(dm_r18q, wait1.data(),
+                                    wait1.size(), &from_flood);
+            discovery_test_age_replay_cache(dm_r18q, 121000);
+            auto query = build_beacon(
+                id_opts("r18q_waiter", 9501, 2, 3));
+            discovery_handle_packet(dm_r18q, query.data(),
+                                    query.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_r18q) ==
+                      rq0 + 2,
+                  "QUERY packet used eviction terminal");
+            auto wait3 = build_beacon(
+                id_opts("r18q_waiter", 9501, 3, 0));
+            discovery_handle_packet(dm_r18q, wait3.data(),
+                                    wait3.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_r18q) ==
+                      rq0 + 2,
+                  "waiter lost terminal admission after "
+                  "QUERY rejection");
+            CHECK(peer_alive(dm_r18q, "r18q_waiter"),
+                  "query-terminal waiter not in topology");
+            discovery_destroy(dm_r18q);
+        }
+
         discovery_destroy(dm_k);
 
         /* 未配钥节点拒 v2（混部另一侧），v1 照常 */

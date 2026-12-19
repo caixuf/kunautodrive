@@ -71,8 +71,12 @@
  * 16 槽为保留份额，只给来源已占 <48 身份的
  * HELLO/HEARTBEAT 新身份，超份额来源重试/排到
  * 等待队列最老也不得占用空保留槽（R17 收等待例
- * 外绕份额）；缓存满时可淘汰槽才按
- * HELLO/HEARTBEAT 等待队列 FIFO 分配，轮换新身份
+ * 外绕份额）；保留区未满时超份额最老等待者改走
+ * 淘汰终局（R18）：淘汰已满保留期的非存活身份
+ * 准入、占用数不变，空保留槽仍留给份额内新来
+ * 源，等待不因缓存未满而无终局。缓存满时可淘
+ * 汰槽同样按 HELLO/HEARTBEAT 等待队列 FIFO 分
+ * 配，轮换新身份
  * 不得插队抢占等待中的合法新节点（等待须靠心跳
  * 刷新、15s 无尝试过期，单来源至多 8 个等待者）；
  * 无可淘汰者时新身份包拒绝计数、已知身份不受影
@@ -828,10 +832,15 @@ static int disc_tombstone_index(const struct DiscReplayEntry* e,
  * 额等于份额不存在，HELLO 洪水逐身份重试曾逐个
  * 填满 128）；QUERY/GOODBYE 新身份不占用保留槽
  * （保留份额留给拓扑加入型消息）。单来源洪水填
- * 不满缓存、合法新来源恒有份额。等待队列最老者
- * 优先只适用于缓存满时的可淘汰槽 FIFO 分配。缓
- * 存满时
- * 可淘汰槽按等待队列 FIFO 分配：HELLO/HEARTBEAT
+ * 不满缓存、合法新来源恒有份额。保留区未满等待
+ * 终局（R18）：超份额来源的最老等待者不占空保
+ * 留槽，改淘汰已满保留期的非存活身份准入（占
+ * 用数不变、保留份额不减）；无可淘汰者时继续等
+ * 待——拓扑至多 64 个存活身份、保留区下界 112，
+ * 非存活身份的保留期时钟不被拓扑外刷新延长，
+ * 身份不轮换复活刷新时钟时至多保留期量级出现
+ * 可淘汰者，等待有终局而非靠缓存填满。可淘汰
+ * 槽按等待队列 FIFO 分配：HELLO/HEARTBEAT
  * 新身份被拒时登记等待（靠心跳刷新、15s 过期、
  * 单来源至多 8 个），轮换新身份不得插队抢占等待
  * 中的合法新节点——错峰轮换抢占可淘汰槽的形态封
@@ -933,6 +942,32 @@ static int disc_source_occupancy_locked(
     return count;
 }
 
+/* 可淘汰身份单源判定（缓存满与保留区未满等待终
+ * 局共用，R18）：只选非存活且保留期时钟已满
+ * 120s 的最旧身份。保留期时钟只在拓扑接受时刷
+ * 新，拓扑外身份持续刷新也延长不了。无可淘汰者
+ * 返回 -1。调用方持 topo_mutex。 */
+static int disc_replay_victim_locked(DiscoveryManager* dm,
+                                     uint64_t now) {
+    int victim = -1;
+    for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
+        if (!dm->replay_cache[i].used ||
+            now < dm->replay_cache[i].retention_base_ms ||
+            now - dm->replay_cache[i].retention_base_ms <
+                DISC_REPLAY_EVICT_MIN_AGE_MS)
+            continue;
+        if (disc_identity_alive_locked(
+                dm, dm->replay_cache[i].name,
+                dm->replay_cache[i].pid))
+            continue;
+        if (victim < 0 ||
+            dm->replay_cache[i].retention_base_ms <
+                dm->replay_cache[victim].retention_base_ms)
+            victim = i;
+    }
+    return victim;
+}
+
 /* 防重放判定（调用前已验 HMAC：验签不过的包绝不
  * 进缓存，否则攻击者用未来 seq 的伪造包毒化缓存
  * 挡住合法包）。返回 0 通过、-1 重放/陈旧/新身份
@@ -1030,41 +1065,37 @@ static int disc_replay_check(DiscoveryManager* dm,
         disc_source_occupancy_locked(dm, node->ipv4_address);
     int slot = -1;
     if (empty >= 0) {
-        /* 非保留区先到先得；保留区只给公平份额内来
-         * 源的 HELLO/HEARTBEAT 新身份。超份额来源
-         * 即使已登记等待且排到最老、按心跳节奏重试
-         * 也不得占用空保留槽（R17），单来源 HELLO
+        /* 非保留区先到先得；保留区空槽只给公平份额
+         * 内来源的 HELLO/HEARTBEAT 新身份。超份额来
+         * 源即使已登记等待且排到最老、按心跳节奏重
+         * 试也不得占用空保留槽（R17），单来源 HELLO
          * 洪水逐身份重试填不满缓存；QUERY/GOODBYE
-         * 新身份不占用保留槽。等待最老者优先只在
-         * 下方缓存满淘汰分支成立。 */
+         * 新身份不占用保留槽。保留区未满等待终局
+         * （R18）：超份额最老等待者改淘汰已满保留期
+         * 的非存活身份准入，占用数不变、空保留槽
+         * 不减——等待终局不依赖缓存先被填满，无可
+         * 淘汰者时继续等待（保留期时钟不被拓扑外
+         * 刷新延长，见准入公平注释）。非最老等待者
+         * 不得借淘汰插队，QUERY/GOODBYE 不走淘汰终
+         * 局。 */
         if (used < DISC_REPLAY_MAX_IDENTITIES -
                        DISC_REPLAY_RESERVE_IDENTITIES ||
             ((msg_type == DISC_MSG_HELLO ||
               msg_type == DISC_MSG_HEARTBEAT) &&
-             source_occupancy < DISC_REPLAY_FAIR_SOURCE_MAX))
+             source_occupancy < DISC_REPLAY_FAIR_SOURCE_MAX)) {
             slot = empty;
-    } else {
-        /* 缓存满：只淘汰非存活且保留期时钟已满 120s
-         * 的最旧身份。保留期时钟只在拓扑接受时刷新，
-         * 拓扑外身份持续刷新也延长不了。槽位分配：
-         * 等待队列最老者优先；无等待者时公平份额内
-         * 来源或淘汰自身来源旧身份（自轮换）可准入，
-         * 有等待者时轮换新身份不得插队。 */
-        int victim = -1;
-        for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
-            if (now < dm->replay_cache[i].retention_base_ms ||
-                now - dm->replay_cache[i].retention_base_ms <
-                    DISC_REPLAY_EVICT_MIN_AGE_MS)
-                continue;
-            if (disc_identity_alive_locked(
-                    dm, dm->replay_cache[i].name,
-                    dm->replay_cache[i].pid))
-                continue;
-            if (victim < 0 ||
-                dm->replay_cache[i].retention_base_ms <
-                    dm->replay_cache[victim].retention_base_ms)
-                victim = i;
+        } else if ((msg_type == DISC_MSG_HELLO ||
+                    msg_type == DISC_MSG_HEARTBEAT) &&
+                   is_oldest_waiter) {
+            slot = disc_replay_victim_locked(dm, now);
         }
+    } else {
+        /* 缓存满：可淘汰身份判定与保留区未满终局共
+         * 用 disc_replay_victim_locked。槽位分配：等
+         * 待队列最老者优先；无等待者时公平份额内来
+         * 源或淘汰自身来源旧身份（自轮换）可准入，
+         * 有等待者时轮换新身份不得插队。 */
+        int victim = disc_replay_victim_locked(dm, now);
         if (victim >= 0 &&
             (is_oldest_waiter ||
              (oldest < 0 &&
