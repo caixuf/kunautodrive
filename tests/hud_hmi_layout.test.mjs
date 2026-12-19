@@ -86,9 +86,18 @@ const UNIT_VIEWPORT = ['vw', 'vh', 'vmin', 'vmax', 'svw', 'svh',
 const UNIT_CONTAINER = ['cqw', 'cqh', 'cqmin', 'cqmax', 'cqi', 'cqb'];
 const UNIT_ANGLE = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
 const UNIT_TIME = { s: 1, ms: 0.001 };
+/* R25-1 频率/分辨率单位入求值代数（实机：calc(1hz/2hz)
+ * opacity=0.5、calc(500hz/1khz)=0.5、calc(96dpi/1dppx)=1、
+ * calc(1dpi/1dpcm)=0.3937、calc(48dpi/1x)=0.5）：hz 为
+ * 频率基准（khz=1000hz），dpi 为分辨率基准（dpcm=2.54dpi、
+ * dppx=x=96dpi）。旧口径 mathTypeOf 认类型但 evalCalc
+ * UNIT_ALL 无此二族，良性同类除法 unparseable 误挡。 */
+const UNIT_FREQ = { hz: 1, khz: 1000 };
+const UNIT_RES = { dpi: 1, dpcm: 2.54, dppx: 96, x: 96 };
 const UNIT_ALL = [...Object.keys(UNIT_PX), ...UNIT_VIEWPORT,
   ...UNIT_CONTAINER, ...Object.keys(UNIT_ANGLE),
-  ...Object.keys(UNIT_TIME), '%'].sort((a, b) => b.length - a.length);
+  ...Object.keys(UNIT_TIME), ...Object.keys(UNIT_FREQ),
+  ...Object.keys(UNIT_RES), '%'].sort((a, b) => b.length - a.length);
 function unitCat(unit) {
   if (!unit) return 'number';
   if (unit === '%') return 'pct';
@@ -97,6 +106,8 @@ function unitCat(unit) {
   if (UNIT_CONTAINER.includes(unit)) return 'container';
   if (UNIT_ANGLE[unit] !== undefined) return 'angle';
   if (UNIT_TIME[unit] !== undefined) return 'time';
+  if (UNIT_FREQ[unit] !== undefined) return 'frequency';
+  if (UNIT_RES[unit] !== undefined) return 'resolution';
   return null;
 }
 /* R23-4 位移折算 equivPx：视口单位按最大产品视口
@@ -110,15 +121,21 @@ function unitCat(unit) {
 function viewportFactor(unit, ctx) {
   /* R24-2 vi=inline 轴、vb=block 轴：horizontal vi 按宽
    * 19.2/vb 按高 10.8，vertical（ctx.vertical，同规则
-   * writing-mode）互换；s/l/d 前缀同折算。 */
-  if (/^(?:[sld])?vi$/.test(unit)) {
+   * writing-mode）互换；s/l/d 前缀同折算。
+   * R25-4 容器逻辑单位 cqi/cqb 同理换轴（实机容器
+   * 1000×500：horizontal 11cqi=110/11cqb=55，vertical-rl
+   * 与 sideways-rl 互换 55/110；无容器回落小视口同轴；
+   * font-size 6cqb horizontal=30/vertical=60、6cqi
+   * vertical=30，字体上下文经 ctx.vertical 同步）。
+   * cqmin/cqmax 取两轴小/大，换轴不变。 */
+  if (/^(?:[sld])?vi$/.test(unit) || unit === 'cqi') {
     return ctx && ctx.vertical ? 10.8 : 19.2;
   }
-  if (/^(?:[sld])?vb$/.test(unit)) {
+  if (/^(?:[sld])?vb$/.test(unit) || unit === 'cqb') {
     return ctx && ctx.vertical ? 19.2 : 10.8;
   }
   if (['vh', 'svh', 'dvh', 'lvh', 'vmin', 'svmin', 'dvmin',
-      'lvmin', 'cqh', 'cqmin', 'cqb'].includes(unit)) {
+      'lvmin', 'cqh', 'cqmin'].includes(unit)) {
     return 10.8;
   }
   return 19.2;
@@ -151,6 +168,14 @@ function normUnitVal(n, unit, ctx) {
   }
   if (cat === 'time') {
     return { n: n * UNIT_TIME[unit], unit: 's', cat };
+  }
+  if (cat === 'frequency' || cat === 'resolution') {
+    /* R25-1 归一到基准单位（hz/dpi），equivPx 作同类
+     * 通用等值供除法比值/min/max/clamp 合成。 */
+    const base = n * (cat === 'frequency'
+      ? UNIT_FREQ[unit] : UNIT_RES[unit]);
+    return { n: base, unit: cat === 'frequency' ? 'hz' : 'dpi',
+      cat, equivPx: base };
   }
   if (cat === 'viewport' || cat === 'container') {
     return { n, unit, cat, equivPx: n * viewportFactor(unit, ctx) };
@@ -631,8 +656,13 @@ function evalCalc(v, ctx) {
        * equiv；sum 内 size 关键字代入 basis 求值。 */
       if (rawArgs.length !== 2) return null;
       let basisPx = 200;
+      /* R25-3 basis 关键词全集（实机 width calc-size
+       * (stretch/-webkit-fill-available,120px)=120px；
+       * content 仅 flex-basis 合法，属性适用面由
+       * isLenPctTok 按 prop 关键词表把关，此处只求值）。 */
       if (!['auto', 'min-content', 'max-content',
-          'fit-content', 'any'].includes(rawArgs[0])) {
+          'fit-content', 'stretch', '-webkit-fill-available',
+          'any', 'content'].includes(rawArgs[0])) {
         const bv = evalCalc(rawArgs[0], ctx);
         if (!bv || bv.equivPx === undefined) return null;
         basisPx = bv.equivPx;
@@ -830,6 +860,11 @@ function alphaOfColor(val, vars) {
         '(' + originAlpha + ')');
       const nv = numericVal(substituted, vars);
       if (!nv || nv.missing || nv.unparseable) return 0;
+      /* R25-2 alpha 只收 number/percentage 求值（同类
+       * 除法得 number 已入 evalCalc）；length 等错型
+       * alpha 整色无效，fail-closed 按 0（救援回判由
+       * isColorTok 同口径把关，不许 alpha=100px 洗白）。 */
+      if (nv.cat !== 'number' && nv.cat !== 'pct') return 0;
       return nv.cat === 'pct' ? nv.n / 100 : nv.n;
     }
   }
@@ -848,6 +883,7 @@ function alphaOfColor(val, vars) {
     const alphaTok = (a) => {
       const nv = numericVal(a.trim(), vars);
       if (!nv || nv.missing || nv.unparseable) return 0;
+      if (nv.cat !== 'number' && nv.cat !== 'pct') return 0;
       return nv.cat === 'pct' ? nv.n / 100 : nv.n;
     };
     let depth = 0, slashAt = -1;
@@ -1342,10 +1378,12 @@ function maskLuminanceMin(val) {
 function flatMaskTokens(tokens) {
   /* R13 递归剥多层括号：((space))/(((space no-repeat)))
    * 与裸关键词同罪；剥后仍含括号组（如 (a) (b)）逐 token
-   * 再剥，函数 token（gradient/calc）不以 '(' 开头不动。 */
-  return tokens.flatMap((t0) => stripOuterParens(t0)
-    .split(/\s+/).filter(Boolean)
-    .flatMap((t) => stripOuterParens(t).split(/\s+/).filter(Boolean))
+   * 再剥，函数 token（gradient/calc）不以 '(' 开头不动。
+   * R25-2 切分改括号深度感知（valueTokens）：梯度内
+   * rgb(0 0 0 / calc(1px / 1px)) 空格/斜杠不拆碎，
+   * alpha 除法良性梯度不误挡、藏匿梯度整 token 判读。 */
+  return tokens.flatMap((t0) => valueTokens(stripOuterParens(t0))
+    .flatMap((t) => valueTokens(stripOuterParens(t)))
     /* 嵌套 fallback shorthand 里 position/size 的 '/' 被
      * 括号包裹时 layerTokens 不切分，展平后补切（函数
      * token 内斜杠如 url(a/b) 不动）。 */
@@ -2050,10 +2088,11 @@ function mathTypeOf(tok) {
       if (cat === 'angle') return 'angle';
       if (cat === 'time') return 'time';
       if (unit === 'fr') return 'flex';
-      if (unit === 'hz' || unit === 'khz') return 'frequency';
-      if (['dpi', 'dpcm', 'dppx', 'x'].includes(unit)) {
-        return 'resolution';
-      }
+      /* R25-1 频率/分辨率类型与 evalCalc 同源
+       * （UNIT_FREQ/UNIT_RES），同类除法得 number、
+       * 跨类（hz/dpi、hz/px、number/hz）无效。 */
+      if (cat === 'frequency') return 'frequency';
+      if (cat === 'resolution') return 'resolution';
       return null;
     }
     const constM = src.slice(i)
@@ -2071,19 +2110,24 @@ function mathTypeOf(tok) {
     if (!fnM) return null;
     const fn = fnM[1];
     if (fn === 'calc-size') {
-      /* R24-1 calc-size(basis, sum) 文法（实机）：basis
-       * auto/min-content/max-content/fit-content/any 或
-       * length-percentage 式（fit-content() 式/banana
-       * 无效）；sum 须 length-percentage（size 关键字
-       * =length-percentage，size/size 得 number 无效、
-       * 裸 number/banana 无效）；嵌套 calc-size（calc
-       * 内或 sum 内）无效。结果 length-percentage，
-       * 属性适用面由 isLenPctTok 把关（仅尺寸属性）。 */
+      /* R24-1/R25-3 calc-size(basis, sum) 文法（实机
+       * 全 sizing 关键词核）：basis 关键词并集 auto/
+       * min-content/max-content/fit-content/stretch/
+       * -webkit-fill-available/any/content 或 length-
+       * percentage 式；content/available/fill-available/
+       * -moz-available/none/normal/fit-content() 式/
+       * banana 对 width 无效（content 仅 flex-basis
+       * 合法、auto 对 max-* 无效、-webkit-fill-available
+       * 对 flex-basis 无效，属性适用面由 isLenPctTok
+       * 按 prop 关键词表把关）；sum 须 length-percentage
+       * （size=size 得 number 无效、裸 number/banana
+       * 无效）；嵌套 calc-size 无效。结果 length-
+       * percentage。 */
       if (mathDepth > 0 || inCalcSize) return null;
       i += fnM[0].length;
       skipWs();
       const basisKw = src.slice(i).match(
-        /^(auto|min-content|max-content|fit-content|any)(?=[\s,)])/);
+        /^(auto|min-content|max-content|fit-content|stretch|-webkit-fill-available|any|content)(?=[\s,)])/);
       if (basisKw) {
         i += basisKw[0].length;
       } else {
@@ -2205,11 +2249,27 @@ function tokNumeric(tok) {
   return nv && !nv.missing && !nv.unparseable ? nv : null;
 }
 function isLenPctTok(tok, nonNeg, allowCalcSize) {
-  /* R24-1 calc-size 仅尺寸属性有效（实机 width/height/
-   * min-/inline/block-size/flex-basis 有效，max-
-   * margin/padding/font-size/gap/translate/left 无效
-   * 整声明丢弃）；默认不放行，尺寸属性显式传参。 */
-  if (!allowCalcSize && /calc-size\(/.test(tok)) return false;
+  /* R24-1/R25-3 calc-size 仅尺寸属性有效（实机：
+   * width/height/min-/inline/block-size/flex-basis
+   * 有效，margin/padding/font-size/gap/translate/
+   * left/flex 简写无效整声明丢弃）；basis 关键词
+   * 适用面随 prop（max-* 不收 auto、flex-basis 收
+   * content 不收 -webkit-fill-available、any 与
+   * length-percentage basis 全尺寸属性收），
+   * allowCalcSize 传该 prop 合法 basis 关键词表；
+   * 默认不放行。 */
+  if (/calc-size\(/.test(tok)) {
+    if (!allowCalcSize) return false;
+    if (Array.isArray(allowCalcSize)) {
+      const bm = String(tok).match(
+        /^calc-size\(\s*(-?[a-z][a-z-]*)\s*,/);
+      const basisUnion = ['auto', 'min-content',
+        'max-content', 'fit-content', 'stretch',
+        '-webkit-fill-available', 'content'];
+      if (bm && basisUnion.includes(bm[1])
+          && !allowCalcSize.includes(bm[1])) return false;
+    }
+  }
   if (isCalcFn(tok)) {
     if (!['length', 'percentage', 'length-percentage']
         .includes(mathTypeOf(tok))) return false;
@@ -2248,6 +2308,25 @@ function isTimeTok(tok, nonNeg) {
   const nv = tokNumeric(tok);
   return !!nv && nv.cat === 'time' && (!nonNeg || nv.n >= 0);
 }
+/* R25-2 顶层斜杠切分：alpha 分隔斜杠只认括号深度 0，
+ * calc(0px / 1px) 内的除法斜杠不切（旧 split('/')
+ * 把 alpha 除法式切成 3 段判整色无效，藏匿式被当
+ * 无效声明丢弃放行、alpha=calc(1px/1px) 救援被误挡，
+ * 实机 rgb(255 0 0/calc(0px/1px)) alpha=0、
+ * /calc(1px/1px) alpha=1）。 */
+function splitTopSlash(str) {
+  const parts = [];
+  let depth = 0, cur = '';
+  for (const ch of String(str)) {
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    if (ch === '/' && depth === 0) {
+      parts.push(cur); cur = '';
+    } else cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+}
 function isColorTok(tok) {
   if (NAMED_COLORS.has(tok)) return true;
   if (/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/
@@ -2274,10 +2353,11 @@ function isColorTok(tok) {
     const chanOk = (t) => chanKw.includes(t)
       || isNumPctTok(t, false) || isAngleTok(t)
       /* calc 通道内通道关键字（calc(r * 0)/calc(h + 0)）
-       * 代入数值后判数学类型 */
-      || (isCalcFn(t) && mathTypeOf(t.replace(
-        /\b(?:r|g|b|h|s|l|w|a|c|x|y|z|alpha)\b/g, '1'))
-        !== null);
+       * 代入数值后判数学类型，只收 number/percentage/
+       * angle（calc(1px) 通道整色无效） */
+      || (isCalcFn(t) && ['number', 'percentage', 'angle']
+        .includes(mathTypeOf(t.replace(
+          /\b(?:r|g|b|h|s|l|w|a|c|x|y|z|alpha)\b/g, '1'))));
     if (/^from\s/.test(inner0)) {
       const rest = inner0.replace(/^from\s+/, '');
       let origin = '', tail = '';
@@ -2300,22 +2380,23 @@ function isColorTok(tok) {
         tail = sp < 0 ? '' : rest.slice(sp + 1).trim();
       }
       if (!isColorTok(origin)) return false;
-      const slashParts = tail.split('/');
+      const slashParts = splitTopSlash(tail);
       if (slashParts.length > 2) return false;
       const chans = valueTokens(slashParts[0]);
       if (!chans.length || !chans.every(chanOk)) return false;
       if (slashParts.length === 2) {
         const a = slashParts[1].trim();
+        /* alpha 同 mathTypeOf 判型：alpha 关键字代入
+         * 数值后须 number/percentage（calc(alpha*0)/
+         * calc(0px/1px) 合法，calc(alpha*1px) 无效） */
         return a === 'none' || a === 'alpha'
-          || isNumPctTok(a, false)
-          || (isCalcFn(a.replace(/\balpha\b/g, '1'))
-            && mathTypeOf(a.replace(/\balpha\b/g, '1'))
-              !== null);
+          || isNumPctTok(a.replace(/\balpha\b/g, '1'),
+            false);
       }
       return true;
     }
     if (fn === 'color') {
-      const slashParts = inner0.split('/');
+      const slashParts = splitTopSlash(inner0);
       if (slashParts.length > 2) return false;
       const chans = valueTokens(slashParts[0]);
       if (chans.length < 2 || !chans.every(chanOk)) {
@@ -2328,12 +2409,16 @@ function isColorTok(tok) {
       return true;
     }
   }
-  /* R23-1 颜色通道/alpha 数学类型：rgb(.../calc(1px))
-   * 整声明无效；通道 number|percentage（hsl 色相
-   * angle|number），alpha number|percentage。 */
-  if (['rgb', 'rgba', 'hsl', 'hsla', 'hwb'].includes(fn)) {
+  /* R23-1/R25-2 颜色通道/alpha 数学类型全函数族同
+   * 口径：rgb/hsl/hwb/lab/lch/oklab/oklch 通道
+   * number|percentage（色相 angle|number），alpha
+   * number|percentage（同类除法得 number 合法、
+   * calc(1px)/calc(100px) alpha 整声明无效回判）；
+   * alpha 求值走 alphaOfColor 同一 evalCalc。 */
+  if (['rgb', 'rgba', 'hsl', 'hsla', 'hwb', 'lab', 'lch',
+      'oklab', 'oklch'].includes(fn)) {
     const inner = tok.slice(tok.indexOf('(') + 1, -1);
-    const slashParts = inner.split('/');
+    const slashParts = splitTopSlash(inner);
     if (slashParts.length > 2) return false;
     if (slashParts.length === 2) {
       const a = slashParts[1].trim();
@@ -2603,21 +2688,28 @@ function declValueValid(prop, val, rawVal) {
             || isCalcFn(t)));
     }
     case 'flex-basis': {
+      /* R25-3 实机：flex-basis sizing 关键词 auto/
+       * content/min/max/fit-content/stretch（不收
+       * -webkit-fill-available），calc-size basis 同表
+       * （content basis 合法、-webkit basis 无效）。 */
       const kw = ['auto', 'content', 'max-content',
         'min-content', 'fit-content', 'stretch'];
       return one !== null && (kw.includes(one)
         || fnNameOf(one) === 'fit-content'
-        || isLenPctTok(one, true, true));
+        || isLenPctTok(one, true, kw));
     }
     case 'flex': {
       if (v === 'none' || v === 'auto' || v === 'initial') {
         return true;
       }
+      /* R25-3 flex 简写 basis 关键词含 stretch（实机
+       * flex:1 1 stretch 合法），calc-size 简写内
+       * 无效（flex:1 calc-size(auto,0px) 不支持）。 */
       const kw = ['auto', 'content', 'max-content',
-        'min-content', 'fit-content'];
+        'min-content', 'fit-content', 'stretch'];
       const bases = toks.filter((t, idx) => kw.includes(t)
         || fnNameOf(t) === 'fit-content'
-        || (isLenPctTok(t, true, true) && tokNumeric(t)
+        || (isLenPctTok(t, true) && tokNumeric(t)
           && (tokNumeric(t).cat !== 'number'
             || (idx === toks.length - 1 && toks.length === 3
               && tokNumeric(t).n === 0))));
@@ -2627,7 +2719,7 @@ function declValueValid(prop, val, rawVal) {
         && nums.every((t) => isNumPctTok(t, true))
         && bases.every((t) => kw.includes(t)
           || fnNameOf(t) === 'fit-content'
-          || isLenPctTok(t, true, true));
+          || isLenPctTok(t, true));
     }
     case 'overflow':
       return kwListValid(v, ['visible', 'hidden', 'clip',
@@ -2833,14 +2925,22 @@ function declValueValid(prop, val, rawVal) {
       break;
   }
   if (BOX_PROPS.includes(prop)) {
-    const kw = ['auto', 'max-content', 'min-content',
-      'fit-content', 'stretch', '-webkit-fill-available',
-      'fill-available'];
-    if (prop.startsWith('max-')) kw.push('none');
-    const allowCalcSize = !prop.includes('max-');
+    /* R25-3 全 sizing 关键词实机核：盒尺寸收 auto/
+     * min/max/fit-content/stretch/-webkit-fill-
+     * available（fill-available/-moz-available/
+     * content/available/normal 不收，旧 fill-available
+     * 救援误放行已删）；max-* 不收 auto、另收 none；
+     * calc-size basis 同表（max basis auto/none 无效、
+     * stretch/-webkit/any/length basis 合法）。 */
+    const isMax = prop.includes('max-');
+    const kw = ['max-content', 'min-content',
+      'fit-content', 'stretch', '-webkit-fill-available'];
+    if (!isMax) kw.push('auto');
+    const basisKw = [...kw];
+    if (isMax) kw.push('none');
     return one !== null && (kw.includes(one)
       || fnNameOf(one) === 'fit-content'
-      || isLenPctTok(one, true, allowCalcSize));
+      || isLenPctTok(one, true, basisKw));
   }
   if (MARGIN_PROPS.includes(prop)) {
     const max = prop === 'margin' ? 4
@@ -6964,6 +7064,90 @@ function scanCss(css) {
     ['margin', '#dh-kmh{font-size:5vw;margin-left:calc(2em + 10px)}'],
     ['opacity-color-filter', '#dh-kmh{color:rgb(from red calc(r * 0) g b / 0)}'],
     ['flex-overflow', '#dh-kmh{overflow:clip;overflow-clip-margin:-11vi}'],
+    /* R25-1 频率/分辨率同类除法求值（hz/khz/dpi/dpcm/
+     * dppx/x 归一基准，跨类无效回判） */
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(0hz / 1hz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(0khz / 1hz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(0dpi / 1dpi)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(0dppx / 1x)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(0x / 1dpcm)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc((1khz - 1000hz) / 1khz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:min(calc(0hz / 1hz), 1)}'],
+    ['opacity-color-filter', '#dh-kmh{filter:opacity(calc(0dpi / 1dpi))}'],
+    ['transform', '#dh-kmh{scale:calc(0hz / 1khz)}'],
+    ['transform', '#dh-kmh{transform:scale(calc(0dppx / 1dppx))}'],
+    ['opacity-color-filter', '#dh-kmh{zoom:calc(0hz / 1hz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:calc(1hz / 1dpi)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:calc(1hz + 1khz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:calc(1 / 1hz)}'],
+    ['box', '#dh-kmh{width:0;width:calc(100hz / 1hz)}'],
+    ['margin', '#dh-kmh{margin-left:300px;margin-left:calc(300hz / 1hz)}'],
+    /* R25-2 颜色 alpha 除法传播（顶层斜杠切分，全函数
+     * 族/text-fill/light-dark/相对式同一判型求值） */
+    ['opacity-color-filter', '#dh-kmh{color:rgb(255 0 0 / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgba(255,0,0,calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:hsl(0 100% 50% / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:hwb(0 0% 0% / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:lab(50% 0 0 / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:lch(50% 0 0 / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:oklab(0.5 0 0 / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:oklch(0.5 0.1 180 / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color(srgb 1 0 0 / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(from red r g b / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:hsl(from red h s l / calc(0hz / 1hz))}'],
+    ['opacity-color-filter', '#dh-kmh{color:light-dark(rgb(255 0 0 / calc(0px / 1px)), blue)}'],
+    ['opacity-color-filter', '#dh-kmh{color:light-dark(red, rgb(0 0 255 / calc(0dpi / 1dpi)))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:rgb(255 0 0 / calc(0px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(calc(255px / 1px) 0 0 / 0)}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(255 0 0 / calc(0hz / 1hz))}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(255 0 0 / calc(0dppx / 1x))}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:rgb(255 0 0 / calc(100px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:lab(50% 0 0 / calc(100px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:rgb(from red r g b / calc(alpha * 100px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, rgb(255 0 0 / calc(0px / 1px)) 100%, blue)}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(rgb(0 0 0 / calc(0px / 1px)), rgb(0 0 0 / calc(0px / 1px)))}'],
+    /* R25-3 calc-size basis 全 sizing 关键词（stretch/
+     * -webkit-fill-available 入判读，content/available
+     * 等无效回判，basis 适用面随 prop） */
+    ['box', '#dh-kmh{width:calc-size(stretch, 0px)}'],
+    ['box', '#dh-kmh{width:calc-size(-webkit-fill-available, 0px)}'],
+    ['box', '#dh-kmh{height:calc-size(stretch, calc(size * 0))}'],
+    ['box', '#dh-kmh{inline-size:calc-size(-webkit-fill-available, 0px)}'],
+    ['box', '#dh-kmh{width:0;min-width:calc-size(stretch, 0px)}'],
+    ['box', '#dh-kmh{max-width:calc-size(stretch, 0px)}'],
+    ['box', '#dh-kmh{max-width:calc-size(min-content, 0px)}'],
+    ['box', '#dh-kmh{max-inline-size:calc-size(any, 0px)}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:calc-size(stretch, 0px);overflow:hidden}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:calc-size(content, 0px);overflow:hidden}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(content, 100px)}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(available, 100px)}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(fill-available, 100px)}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(-moz-available, 100px)}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(none, 100px)}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(normal, 100px)}'],
+    ['box', '#dh-kmh{max-width:0;max-width:calc-size(none, 100px)}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow:hidden;flex-basis:calc-size(-webkit-fill-available, 120px)}'],
+    ['box', '#dh-kmh{width:0;width:fill-available}'],
+    /* R25-4 容器逻辑单位 cqi/cqb writing-mode 换轴
+     * （同 vi/vb，字体上下文同步） */
+    ['margin', '#dh-kmh{margin-left:11cqi}'],
+    ['margin', '#dh-kmh{margin-top:19cqb}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-top:11cqb}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-left:19cqi}'],
+    ['writing-direction', '#dh-kmh{writing-mode:sideways-rl;margin-top:11cqb}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;font-size:6cqb;margin-left:2em}'],
+    ['margin', '#dh-kmh{font-size:6cqi;margin-left:2em}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;line-height:6cqb;margin-top:2lh}'],
+    ['margin', '#dh-kmh{line-height:6cqi;margin-top:2lh}'],
+    ['margin', '#dh-kmh{margin-left:calc(10cqi + 100px)}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-top:calc(10cqb + 100px)}'],
+    ['offset', '#dh-kmh{left:11cqi}'],
+    ['padding', '#dh-kmh{padding-left:11cqi}'],
+    ['gap', '#dh-kmh{gap:11cqi}'],
+    ['text-collapse', '#dh-kmh{text-indent:11cqi}'],
+    ['box', '#dh-kmh{width:0.1cqi}'],
+    ['font', '#dh-kmh{font-size:0.1cqb}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-left:5cqb;transform:translateX(110px)}'],
   ];
   const R19_TAGGED_BENIGN = [
     ['display-visibility', '#dh-kmh{visibility:visible}'],
@@ -7376,6 +7560,73 @@ function scanCss(css) {
     ['flex-overflow', '#dh-kmh{flex-basis:0;overflow:clip;overflow-clip-margin:11vi}'],
     ['box', '#dh-kmh{width:calc-size(auto, calc(size / 2))}'],
     ['opacity-color-filter', '#dh-kmh{opacity:calc(1% / 2%)}'],
+    /* R25-1 频率/分辨率同类除法良性值（跨单位归一） */
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(1hz / 2hz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(500hz / 1khz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(1khz / 2000hz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(96dpi / 192dpi)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(1dppx / 2x)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(48dpi / 1dppx)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(1dpcm / 2.54dpi)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc((1khz - 500hz) / 1khz)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(min(1khz, 500hz) / 1khz)}'],
+    ['transform', '#dh-kmh{scale:calc(1hz / 2hz)}'],
+    ['opacity-color-filter', '#dh-kmh{filter:opacity(calc(1dpi / 2dpi))}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(1hz / 1dpi)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:1;opacity:calc(0hz / 1dpi)}'],
+    ['box', '#dh-kmh{width:120px;width:calc(100hz / 1hz)}'],
+    ['box', '#dh-kmh{width:calc(100hz)}'],
+    /* R25-2 alpha 除法良性/救援（alpha=calc(1px/1px)） */
+    ['opacity-color-filter', '#dh-kmh{color:rgb(255 0 0 / calc(1px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:rgb(255 0 0 / calc(1px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:hsl(0 100% 50% / calc(1px / 2px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:lab(50% 0 0 / calc(1px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:oklch(0.5 0.1 180 / calc(1px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color(srgb 1 0 0 / calc(1px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(from red r g b / calc(1px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:light-dark(rgb(255 0 0 / calc(1px / 1px)), rgb(0 0 255 / calc(1px / 1px)))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:rgb(255 0 0 / calc(1px / 1px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(calc(255px / 1px) 0 0 / 1)}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(255 0 0 / calc(1hz / 2hz))}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(255 0 0 / calc(0px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:red;color:rgb(255 0 0 / calc(0px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, rgb(255 0 0 / calc(1px / 1px)), blue)}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(rgb(0 0 0 / calc(1px / 1px)), rgb(0 0 0 / calc(1px / 1px)))}'],
+    /* R25-3 calc-size stretch/-webkit basis 良性救援 */
+    ['box', '#dh-kmh{width:calc-size(stretch, 120px)}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(stretch, 120px)}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(-webkit-fill-available, 120px)}'],
+    ['box', '#dh-kmh{height:calc-size(stretch, 120px)}'],
+    ['box', '#dh-kmh{min-width:calc-size(stretch, 120px)}'],
+    ['box', '#dh-kmh{max-width:0;max-width:calc-size(stretch, 120px)}'],
+    ['box', '#dh-kmh{max-width:calc-size(any, 120px)}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:calc-size(content, 120px);overflow:hidden}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:calc-size(stretch, 120px);overflow:hidden}'],
+    ['box', '#dh-kmh{width:calc-size(calc(100px), 120px)}'],
+    ['box', '#dh-kmh{width:calc-size(stretch, calc(size / 2))}'],
+    ['box', '#dh-kmh{width:calc-size(content, 0px)}'],
+    ['box', '#dh-kmh{width:120px;width:calc-size(available, 0px)}'],
+    ['box', '#dh-kmh{max-width:120px;max-width:calc-size(auto, 0px)}'],
+    ['flex-overflow', '#dh-kmh{flex:1 1 stretch;overflow:hidden}'],
+    ['flex-overflow', '#dh-kmh{flex:calc-size(auto, 0px);overflow:hidden}'],
+    /* R25-4 cqi/cqb 反向误挡收口（换轴后小轴良性） */
+    ['margin', '#dh-kmh{margin-left:5cqi}'],
+    ['margin', '#dh-kmh{margin-left:11cqb}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-top:11cqi}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-left:11cqi}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-top:5cqb}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-left:5cqb}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;font-size:6cqi;margin-left:2em}'],
+    ['margin', '#dh-kmh{font-size:6cqb;margin-left:2em}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;line-height:6cqi;margin-top:2lh}'],
+    ['margin', '#dh-kmh{line-height:6cqb;margin-top:2lh}'],
+    ['margin', '#dh-kmh{margin-left:5cqi;transform:translateX(50px)}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-top:5cqb;transform:translateY(50px)}'],
+    ['box', '#dh-kmh{width:5cqi}'],
+    ['font', '#dh-kmh{font-size:5cqb}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;font-size:5cqi}'],
+    ['margin', '#dh-kmh{margin-left:11cqmin}'],
+    ['margin', '#dh-kmh{margin-left:5cqmax}'],
   ];
   const counter = [
     '#dh-kmh{visibility:hidden!important}',
@@ -8003,10 +8254,10 @@ function scanCss(css) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
   for (const [fam, c] of R19_TAGGED_COUNTER) {
-    ok(`R23 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
+    ok(`R25 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
   }
   for (const [fam, c] of R19_TAGGED_BENIGN) {
-    ok(`R23 scanner allows benign [${fam}] ` + c,
+    ok(`R25 scanner allows benign [${fam}] ` + c,
       scanCss(c).length === 0);
   }
   /* R19-6/R20 同源双向锁：枚举族 == 标记者族（双向）、guarded
@@ -8018,14 +8269,14 @@ function scanCss(css) {
       .sort();
     const tagB = [...new Set(R19_TAGGED_BENIGN.map((x) => x[0]))]
       .sort();
-    ok('R24 coverage families == tagged counter families',
+    ok('R25 coverage families == tagged counter families',
       JSON.stringify(famIds) === JSON.stringify(tagC));
-    ok('R24 coverage families == tagged benign families',
+    ok('R25 coverage families == tagged benign families',
       JSON.stringify(famIds) === JSON.stringify(tagB));
-    ok('R24 guarded props == coverage enumeration expansion',
+    ok('R25 guarded props == coverage enumeration expansion',
       JSON.stringify(GUARDED_PROPS) === JSON.stringify(
         COVERAGE_FAMILIES.flatMap((f) => f.props)));
-    ok('R24 coverage props disjoint',
+    ok('R25 coverage props disjoint',
       new Set(GUARDED_PROPS).size === GUARDED_PROPS.length);
     const canon = COVERAGE_FAMILIES
       .map((f) => f.id + ':' + f.props.join(',')).join('|');
@@ -8034,7 +8285,7 @@ function scanCss(css) {
       digest ^= canon.charCodeAt(i);
       digest = Math.imul(digest, 0x01000193) >>> 0;
     }
-    ok('R24 coverage digest lock ' + digest.toString(16),
+    ok('R25 coverage digest lock ' + digest.toString(16),
       digest.toString(16) === 'd063e26f');
   }
   /* R19-4 direction×fill×帧形生成矩阵：4 direction ×
