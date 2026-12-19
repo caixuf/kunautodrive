@@ -6,7 +6,7 @@
 // are now ES module exports; HTML calls them through window.flowboard.
 
 import { safeCall, reportDiag } from './utils.js';
-import { chartScale, fmtAxis, counterRate, emptyState, latMsValue, fmtMsValue, chartPrevAfterSample, aggregateTopicSamples, pruneWindowPoints, placeMedianLabel, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel } from './analyze.js';
+import { chartScale, fmtAxis, counterRateOrNull, emptyState, latMsValue, fmtMsValue, chartPrevAfterSample, aggregateTopicSamples, pruneWindowPoints, placeMedianLabel, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel } from './analyze.js';
 
 // Live topology data (Phase 4.9: no longer read from window.topoData).
 let _topoData = { nodes: [], metrics: {} };
@@ -134,8 +134,10 @@ export function updateCharts(data, opts) {
   // elapsed 以距上个采样点为准（分子是该区间增量），停滞恢复不虚高
   var elapsed = (chartLastSampleMs > 0) ? Math.max(0.05, (nowMs - chartLastSampleMs) / 1000) : 1;
 
-  var dp = counterRate(chartPrevPub, nowPub, elapsed);
-  var dd = counterRate(chartPrevDel, nowDel, elapsed);
+  // R10 C4 首点假零修：无 prev/计数器回退时速率未知 push null（不画、
+  // tooltip 不报 0），旧 counterRate 报 0 在曲线左端造假零点下坠。
+  var dp = counterRateOrNull(chartPrevPub, nowPub, elapsed);
+  var dd = counterRateOrNull(chartPrevDel, nowDel, elapsed);
 
   // 只在数据变化时 push，前 2 次强制推送保证 ≥2 个点不显示 "Waiting for data"。
   // updateCharts 挂在 requestAnimationFrame（~60fps）下，但 SSE 数据每秒只到 ~10 次。
@@ -152,7 +154,8 @@ export function updateCharts(data, opts) {
     }
     _chartGapPending = false;
     chartHistory.rate.push({ v: dp, raw: nowPub, t: nowMs });
-    chartHistory.latency.push({ v: nowLat, p99: p99Lat, t: nowMs });
+    // 延迟 avg/p99 为 0 = 无样本，push null 不画假零（与速率同口径）
+    chartHistory.latency.push({ v: nowLat > 0 ? nowLat : null, p99: p99Lat > 0 ? p99Lat : null, t: nowMs });
     chartHistory.frames.push({ v: dd, raw: nowDel, t: nowMs });
     chartPrevPub = prevNext.prevPub;
     chartPrevDel = prevNext.prevDel;
@@ -208,7 +211,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     data = pruneWindowPoints(data, data[data.length - 1].t, chartHistory.maxLen);
   }
   var realPts = (data || []).filter(function(d) { return d && !d.gap && d.v != null; });
-  if (!data || realPts.length < 2 || realPts.every(function(d) { return !(d.v > 0) && !(d.p99 > 0); })) {
+  if (!data || realPts.length < 1 || realPts.every(function(d) { return !(d.v > 0) && !(d.p99 > 0); })) {
     var es = emptyState('charts', _chartFreshness, false);
     ctx.fillStyle = '#c9d1d9'; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
     ctx.fillText(es.title, W / 2, H / 2 - 8);
@@ -243,11 +246,18 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     ctx.fillStyle = '#484f58'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
     ctx.fillText(fmtAxis(maxV - (range * i) / yTicks), pad.l - 8, y + 3);
   }
-  // Avg line
+  // R10 C4 稀疏采样态：<5 个真实采样点只画点+明示采样不足，不画中位线
+  // 横贯无数据区冒充趋势；中位线即使画也只跨首末真实采样 x 区间。
+  var sparse = realPts.length < 5;
+  var firstReal = realPts[0], lastReal = realPts[realPts.length - 1];
+  var dataX0 = xOf(firstReal, data.indexOf(firstReal));
+  var dataX1 = xOf(lastReal, data.indexOf(lastReal));
   var avgY = pad.t + (maxV - Math.min(maxV, median)) * ys;
-  ctx.strokeStyle = color + '44'; ctx.lineWidth = 1; ctx.setLineDash([4, 6]);
-  ctx.beginPath(); ctx.moveTo(pad.l, avgY); ctx.lineTo(W - pad.r, avgY); ctx.stroke();
-  ctx.setLineDash([]);
+  if (!sparse) {
+    ctx.strokeStyle = color + '44'; ctx.lineWidth = 1; ctx.setLineDash([4, 6]);
+    ctx.beginPath(); ctx.moveTo(dataX0, avgY); ctx.lineTo(dataX1, avgY); ctx.stroke();
+    ctx.setLineDash([]);
+  }
   ctx.fillStyle = color + '88'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
   var _p99LabelY = null;
   if (realPts.length && realPts[realPts.length - 1].p99 != null) {
@@ -255,19 +265,28 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   }
   // R8 C4⑦/R9 C4② 中位标签避让大字/裁剪区、p99 标签与曲线本体（右缘末点）
   var curveY = pad.t + (maxV - Math.min(maxV, latest)) * ys;
-  var medianLabelY = placeMedianLabel(avgY, _p99LabelY, pad.t, pad.t + h, curveY);
-  var medianText = '中位 ' + fmtChartVal(median, unit);
-  var medianW = ctx.measureText(medianText).width;
-  ctx.fillStyle = 'rgba(9,12,16,0.88)';
-  ctx.fillRect(W - pad.r - medianW - 4, medianLabelY - 10, medianW + 8, 14); // 垫底遮曲线，标签不被曲线穿字
-  ctx.fillStyle = color + '88';
-  ctx.fillText(medianText, W - pad.r, medianLabelY);
+  if (!sparse) {
+    var medianLabelY = placeMedianLabel(avgY, _p99LabelY, pad.t, pad.t + h, curveY);
+    var medianText = '中位 ' + fmtChartVal(median, unit);
+    var medianW = ctx.measureText(medianText).width;
+    ctx.fillStyle = 'rgba(9,12,16,0.88)';
+    ctx.fillRect(W - pad.r - medianW - 4, medianLabelY - 10, medianW + 8, 14); // 垫底遮曲线，标签不被曲线穿字
+    ctx.fillStyle = color + '88';
+    ctx.fillText(medianText, W - pad.r, medianLabelY);
+  } else {
+    ctx.fillStyle = '#d29922'; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
+    ctx.fillText('采样不足 · ' + realPts.length + ' 个采样点，继续采样后显示趋势/中位线', pad.l + 6, pad.t + h - 8);
+    ctx.textAlign = 'right';
+  }
   // Area/Line：gap 断点处断开分段绘制（间隙不连线、不填假平台）
   function segments(getV) {
-    var segs = [], curSeg = [];
+    var segs = [], curSeg = [], prevT = 0;
     data.forEach(function(d, i) {
       var v = getV(d);
-      if (d.gap || v == null) { if (curSeg.length) segs.push(curSeg); curSeg = []; return; }
+      if (d.gap || v == null) { if (curSeg.length) segs.push(curSeg); curSeg = []; prevT = 0; return; }
+      // R10 时间间隙 >3.5s 断段：无数据区不连线/不填面积冒充连续趋势
+      if (prevT && d.t && d.t - prevT > 3500 && curSeg.length) { segs.push(curSeg); curSeg = []; }
+      if (d.t) prevT = d.t;
       curSeg.push({ x: xOf(d, i), y: pad.t + (maxV - Math.min(maxV, v)) * ys });
     });
     if (curSeg.length) segs.push(curSeg);
@@ -286,6 +305,14 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     segPts.forEach(function(pt, i) { i === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y); });
     ctx.stroke();
   });
+  if (sparse) {
+    ctx.fillStyle = color;
+    realPts.forEach(function(d) {
+      var px = xOf(d, data.indexOf(d));
+      var py = pad.t + (maxV - Math.min(maxV, d.v)) * ys;
+      ctx.beginPath(); ctx.arc(px, py, 3, 0, Math.PI * 2); ctx.fill();
+    });
+  }
   // P99
   if (realPts[0] && realPts[0].p99 != null) {
     ctx.strokeStyle = '#f85149'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 5]);
@@ -373,6 +400,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
 // ════════════════════════════════════════════════════════════════
 
 var _chartTopicNote = '';
+var _chartTopicNoteGone = ''; // 回落 note 对应的消失话题，重现时清除 note
 var _chartTopicMissingSince = 0;
 function _renderChartTopicNote() {
   var note = document.getElementById('chart-topic-note');
@@ -387,6 +415,10 @@ function populateTopicSelector() {
   topics = Array.from(new Set(topics.filter(Boolean).map(function(t) { return t.topic || t.name || ''; }).filter(Boolean))).sort();
   // R9 C4① 以 chartTopic 为准重建（旧实现以 sel.value 为准，保存的话题
   // 不在选项里时 value=''，重建后选择丢失）；话题消失明示回落全部并同步
+  // R10 回落 note 重现清除：消失话题回来后 note 不再陈旧挂着
+  if (_chartTopicNoteGone && topics.indexOf(_chartTopicNoteGone) >= 0) {
+    _chartTopicNote = ''; _chartTopicNoteGone = '';
+  }
   var resolved = resolveChartTopic(chartTopic, topics);
   if (!resolved.fallback) _chartTopicMissingSince = 0;
   if (resolved.fallback && !_chartTopicMissingSince) _chartTopicMissingSince = Date.now();
@@ -395,6 +427,7 @@ function populateTopicSelector() {
   if (resolved.fallback && !inGrace) {
     _chartTopicMissingSince = 0;
     _chartTopicNote = '原话题 ' + resolved.gone + ' 已消失，已回落全部话题';
+    _chartTopicNoteGone = resolved.gone;
     chartTopic = '';
     chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0;
     chartHistory = { rate: [], latency: [], frames: [], maxLen: chartHistory.maxLen };
@@ -403,9 +436,10 @@ function populateTopicSelector() {
   }
   _renderChartTopicNote();
   var desired = [{ value: '', text: '全部话题' }];
-  topics.forEach(function(n) { desired.push({ value: n, text: n.split('/').pop() }); });
+  // R10 选择器全名区分：同叶名不同命名空间话题靠全名分辨，不只显叶名
+  topics.forEach(function(n) { desired.push({ value: n, text: n }); });
   if ((resolved.pending || inGrace) && chartTopic && topics.indexOf(chartTopic) < 0) {
-    desired.push({ value: chartTopic, text: chartTopic.split('/').pop() + '（等待数据）' });
+    desired.push({ value: chartTopic, text: chartTopic + '（等待数据）' });
   }
   var current = [];
   for (var i = 0; i < sel.options.length; i++) {
@@ -430,7 +464,7 @@ function populateTopicSelector() {
 
 export function onChartTopicChange() {
   chartTopic = document.getElementById('chart-topic').value;
-  _chartTopicNote = ''; _renderChartTopicNote();
+  _chartTopicNote = ''; _chartTopicNoteGone = ''; _renderChartTopicNote();
   chartPrevPub = -1;
   chartPrevDel = -1;
   chartLastSampleMs = 0;

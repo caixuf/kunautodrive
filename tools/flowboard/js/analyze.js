@@ -32,7 +32,8 @@ export function fmtMsValue(ms) {
   if (n <= 0) return '0';
   if (n < 1) return n.toFixed(2);
   if (n < 100) return n.toFixed(1);
-  return String(Math.round(n));
+  // R10 C4 延迟轴/标签不误导取整：112.5 不许显 113（刻度与真实值对不上）
+  return n % 1 ? n.toFixed(1) : String(n);
 }
 
 export function fmtHz(v) {
@@ -73,9 +74,22 @@ export function sortTopics(list) {
     var pa = deliveryRatio(a), pb = deliveryRatio(b);
     pa = pa === null ? 1 : pa; pb = pb === null ? 1 : pb;
     if (pa !== pb) return pa - pb;
-    var da = num(a.deadline_violations), db = num(b.deadline_violations);
-    if (da !== db) return db - da;
+    // R10 C1 deadline/drop 按率排序（累计计数大话题不恒压小话题高超时率）
+    var dla = num(a.pub) > 0 ? num(a.deadline_violations) / num(a.pub) : 0;
+    var dlb = num(b.pub) > 0 ? num(b.deadline_violations) / num(b.pub) : 0;
+    if (dla !== dlb) return dlb - dla;
+    var dra = num(a.pub) > 0 ? num(a.drop) / num(a.pub) : 0;
+    var drb = num(b.pub) > 0 ? num(b.drop) / num(b.pub) : 0;
+    if (dra !== drb) return drb - dra;
     if (num(b.freq) !== num(a.freq)) return num(b.freq) - num(a.freq);
+    // R10 C1 全序 tiebreak 补 pub/drop/deadline 计数：同名同源不同计数
+    // 也有确定序，输入翻转输出不变（不依赖 sort 稳定性兜底）
+    if (num(b.pub) !== num(a.pub)) return num(b.pub) - num(a.pub);
+    if (num(b.drop) !== num(a.drop)) return num(b.drop) - num(a.drop);
+    if (num(b.deadline_violations) !== num(a.deadline_violations)) {
+      return num(b.deadline_violations) - num(a.deadline_violations);
+    }
+    if (num(b.del) !== num(a.del)) return num(b.del) - num(a.del);
     // R9 C1① 全序 tiebreak：topic+source 字典序，输入序翻转输出不变
     var ta = String(a.topic || a.name || ''), tb = String(b.topic || b.name || '');
     if (ta !== tb) return ta < tb ? -1 : 1;
@@ -118,7 +132,7 @@ export function summarizeTopics(list) {
 export function summarizeEndpoints(list) {
   list = (list || []).filter(Boolean);
   var nodes = Object.create(null), topics = Object.create(null);
-  var s = { count: 0, nodes: 0, topics: 0, pub: 0, sub: 0, pubsub: 0, unknown: 0, active: 0, maxFreq: 0 };
+  var s = { count: 0, nodes: 0, topics: 0, pub: 0, sub: 0, pubsub: 0, unknown: 0, active: 0, inactive: 0, unknownActive: 0, maxFreq: 0 };
   (list || []).forEach(function (e) {
     s.count++;
     if (e.node) nodes[e.node] = true;
@@ -128,7 +142,13 @@ export function summarizeEndpoints(list) {
     else if (role === 'sub') s.sub++;
     else if (role === 'pubsub') s.pubsub++;
     else s.unknown++;
-    if (num(e.freq) > 0 && (role === 'pub' || role === 'pubsub')) s.active++;
+    // R10 C3 硬伤：话题总频回填（非同源）不得计 active——多发布端里
+    // 死端点借活端点的总频冒充活跃。active 只数自身频率>0；
+    // 总频回填单列 unknownActive，freq=0 单列 inactive，三者求和=发布端数。
+    var st = endpointState(e);
+    if (st === 'active' && (role === 'pub' || role === 'pubsub')) s.active++;
+    else if (st === 'unknown-pub') s.unknownActive++;
+    else if (st === 'inactive-pub') s.inactive++;
     if (num(e.freq) > s.maxFreq) s.maxFreq = num(e.freq);
   });
   s.nodes = Object.keys(nodes).length;
@@ -143,8 +163,8 @@ export function frameSampleDecision(prev, cur, nowMs, heartbeatMs) {
   if (!prev) return { record: true, silent: false, reset: false };
   var resetCounters = resetCounterNames(prev, cur);
   var reset = resetCounters.length > 0;
-  var changed = reset || cur.pub !== prev.pub || cur.del !== prev.del ||
-    cur.drop !== prev.drop || cur.mode !== prev.mode; // lat 抖动不构成新帧
+  var changed = reset || num(cur.pub) !== num(prev.pub) || num(cur.del) !== num(prev.del) ||
+    num(cur.drop) !== num(prev.drop) || cur.mode !== prev.mode; // lat 抖动不构成新帧；计数器字符串/数字同值不误判变化
   if (changed) return { record: true, silent: false, reset: reset, resetCounters: resetCounters };
   if (nowMs - (prev.atMs || 0) >= (heartbeatMs || 5000)) {
     return { record: true, silent: true, reset: false };
@@ -162,7 +182,9 @@ export function resetCounterNames(prev, cur) {
 }
 export function frameDelta(prev, cur) {
   if (!cur || !prev) return { dPub: 0, dDel: 0, dDrop: 0, reset: false, resetCounters: [], partialReset: false, fullReset: false };
-  function d(a, b) { return b >= a ? b - a : 0; } // 逐计数器回退报 0，不编造增量
+  // R10 C2 字符串计数器先 num() 钳制：旧 d('100','90') 字符串比较
+  // '90'>='100' 为真，算出 -10 负增量。逐计数器回退报 0，不编造增量。
+  function d(a, b) { var x = num(a), y = num(b); return y >= x ? y - x : 0; }
   var rc = resetCounterNames(prev, cur);
   // 全重启=发布与投递同时回退；单计数器回退是部分回退，其余增量仍可信
   var full = rc.indexOf('pub') >= 0 && rc.indexOf('del') >= 0;
@@ -259,12 +281,22 @@ export function chartScale(values, p99s) {
 export function fmtAxis(v) {
   var n = num(v);
   if (n >= 10000) return (n / 1000).toFixed(n >= 100000 ? 0 : 1) + 'k';
-  if (n >= 100) return String(Math.round(n));
-  if (n >= 10) return n.toFixed(n % 1 ? 1 : 0);
-  return n.toFixed(n % 1 ? 2 : 0);
+  // R10 C4 轴刻度不误导取整：112.5 显 112.5 非 113，0.075 显 0.075 非 0.08；
+  // 整数刻度仍显整数，不添无意义小数尾巴。
+  if (Number.isInteger(n)) return String(n);
+  if (n >= 10) return n.toFixed(1);
+  if (n >= 1) return String(parseFloat(n.toFixed(2)));
+  return String(parseFloat(n.toFixed(3)));
 }
 
 // 速率采样：计数器回退（重启）按新计数器计，不产生负速率。
+// R10 C4 首点/重启首帧速率未知返回 null（gap/不画），不报假 0：
+// prev 未知（-1）或计数器回退时增量无定义，画 0 是编造的假零点。
+export function counterRateOrNull(prev, cur, elapsedSec) {
+  if (prev == null || num(prev) < 0) return null;
+  if (num(cur) < num(prev)) return null;
+  return counterRate(prev, cur, elapsedSec);
+}
 export function counterRate(prev, cur, elapsedSec) {
   if (prev == null || prev < 0) return 0;
   var e = Math.max(0.05, num(elapsedSec) || 1);
@@ -343,7 +375,11 @@ export function aggregateTopicSamples(list) {
   var maxLat = 0;
   ts.forEach(function (t) {
     pub += num(t.pub); del += num(t.del);
-    // R9 C4③ avg 延迟按 del 加权（延迟在投递样本上测得），非累计 pub
+    // R9 C4③/R10 钉死语义：avg 延迟是投递样本上的均值，权重只能是
+    // del（样本数），不是 pub——pub 含无订阅/未投递消息，不产生延迟样本，
+    // 按 pub 加权会把无样本源的 lat 拉进均值。p99 是分位数不可加权合成，
+    // 取各源 max（保守上界）而非平均。del 全零时无样本，lat 取非零 max
+    // 明示存在过的延迟，不编造加权均值。
     var w = Math.max(0, num(t.del));
     latSum += num(t.lat_us) * w; latW += w;
     maxLat = Math.max(maxLat, num(t.lat_us));
@@ -373,15 +409,40 @@ export function frameTone(dDrop, dPub, ageIndex, opts) {
   return { level: level, decayed: num(ageIndex) >= 3, rate: rate };
 }
 
-// 端点状态：发布端无频率=失活（可找）；订阅端无频率数据是常态，
-// 明确标 sub-nofreq 与失活区分，不冒充活跃也不误报失活。
+// R10 C3 硬伤修：频率口径区分自身/话题总频回填。
+// freqFromTopic && !freqSameSource 的回填值是 metrics.topics 话题总频
+// （多发布端时含其他端点的流量，单发布端时来源与进程不对齐也无法归属），
+// 不能证明本端点活跃：状态 unknown-pub（活跃未知·总频推断），不计
+// active、不从失活筛选消失（筛选含 unknown 防漏检死端点）。
+// 同源回填（source===node）与端点自带 freq 才是自身频率。
+export function freqIsOwn(e) {
+  return num(e && e.freq) > 0 && !(e && e.freqFromTopic && !e.freqSameSource);
+}
+export function isTopicTotalBackfill(e) {
+  return !!(e && e.freqFromTopic && !e.freqSameSource && num(e.freq) > 0);
+}
+// 端点状态：发布端自身频率>0=活跃；总频回填>0=活跃未知；频率=0=失活
+// （总频为 0 时所有发布端确失活）；订阅端无频率是常态标 sub-nofreq。
 export function endpointState(e) {
   var role = (e && e.role) || 'unknown';
   var freq = num(e && e.freq);
-  if ((role === 'pub' || role === 'pubsub') && freq <= 0) return 'inactive-pub';
+  if (role === 'pub' || role === 'pubsub') {
+    if (freqIsOwn(e)) return 'active';
+    if (isTopicTotalBackfill(e)) return 'unknown-pub';
+    return 'inactive-pub';
+  }
   if (role === 'sub' && freq <= 0) return 'sub-nofreq';
   if (freq > 0) return 'active';
   return 'unknown';
+}
+// 状态中文标签（矩阵状态列/图例共用一处，不多处拼文案）
+export function endpointStateLabel(e) {
+  var st = endpointState(e);
+  if (st === 'active') return { state: st, text: '自身活跃', color: '#3fb950' };
+  if (st === 'unknown-pub') return { state: st, text: '活跃未知·总频推断', color: '#d29922' };
+  if (st === 'inactive-pub') return { state: st, text: '失活发布端', color: '#f85149' };
+  if (st === 'sub-nofreq') return { state: st, text: '订阅·无频率', color: '#8b949e' };
+  return { state: st, text: '未知角色', color: '#8b949e' };
 }
 
 export function filterEndpoints(list, mode) {
@@ -389,9 +450,11 @@ export function filterEndpoints(list, mode) {
   if (!mode || mode === 'all') return eps.slice();
   return eps.filter(function (e) {
     var st = endpointState(e);
-    if (mode === 'inactive') return st === 'inactive-pub';
-    // R8 与摘要「发布端活跃」同口径：只数发布端 freq>0，订阅端有 freq 不算
-    if (mode === 'active') return (e.role === 'pub' || e.role === 'pubsub') && num(e.freq) > 0;
+    // R10 失活筛选含活跃未知：总频回填的死端点不许从失活筛选消失漏检
+    if (mode === 'inactive') return st === 'inactive-pub' || st === 'unknown-pub';
+    if (mode === 'unknown') return st === 'unknown-pub';
+    // R10 与摘要同口径：活跃只数自身频率>0 的发布端，总频回填不算
+    if (mode === 'active') return st === 'active' && (e.role === 'pub' || e.role === 'pubsub');
     if (mode === 'sub') return e.role === 'sub' || e.role === 'pubsub';
     return true;
   });
@@ -403,7 +466,9 @@ export function filterEndpoints(list, mode) {
 export function groupEndpoints(list, overrides) {
   function stateRank(e) {
     var st = endpointState(e);
-    return st === 'inactive-pub' ? 0 : st === 'active' ? 1 : st === 'sub-nofreq' ? 2 : 3;
+    // 组内序：失活 > 活跃未知（可能已死）> 自身活跃 > 订阅 > 未知
+    return st === 'inactive-pub' ? 0 : st === 'unknown-pub' ? 1 :
+      st === 'active' ? 2 : st === 'sub-nofreq' ? 3 : 4;
   }
   var eps = (list || []).filter(Boolean).slice().sort(function (a, b) {
     // R9 C3① 组内失活发布端置顶：展开组首屏先见失活行，不埋在话题序里
@@ -417,7 +482,7 @@ export function groupEndpoints(list, overrides) {
     var node = e.node || '?';
     var g = byNode[node];
     if (!g) {
-      g = byNode[node] = { node: node, endpoints: [], pub: 0, sub: 0, inactive: 0, active: 0 };
+      g = byNode[node] = { node: node, endpoints: [], pub: 0, sub: 0, inactive: 0, active: 0, unknownActive: 0 };
       groups.push(g);
     }
     g.endpoints.push(e);
@@ -425,12 +490,16 @@ export function groupEndpoints(list, overrides) {
     if (e.role === 'sub' || e.role === 'pubsub') g.sub++;
     var st = endpointState(e);
     if (st === 'inactive-pub') g.inactive++;
-    // R9 C3④ g.active 与摘要/筛选同口径：只数发布端 freq>0（订阅有 freq 不算）
-    if ((e.role === 'pub' || e.role === 'pubsub') && num(e.freq) > 0) g.active++;
+    else if (st === 'unknown-pub') g.unknownActive++;
+    // R10 g.active 与摘要/筛选同口径：只数自身频率>0 的发布端，
+    // 总频回填计 unknownActive 单列（active+unknown+inactive=发布端数）
+    else if (st === 'active' && (e.role === 'pub' || e.role === 'pubsub')) g.active++;
   });
-  // R8 C3⑥ 含失活发布端的组置顶（默认首屏可见失活），组内仍按进程名序
+  // R8 C3⑥ 含失活组置顶；R10 其次含活跃未知组（可能已死），再按进程名
   groups.sort(function (a, b) {
-    return ((b.inactive > 0) - (a.inactive > 0)) || a.node.localeCompare(b.node);
+    return ((b.inactive > 0) - (a.inactive > 0)) ||
+      ((b.unknownActive > 0) - (a.unknownActive > 0)) ||
+      a.node.localeCompare(b.node);
   });
   groups.forEach(function (g, i) {
     var def = i === 0 || g.inactive > 0;
@@ -482,7 +551,13 @@ export function frameLineModel(f, older) {
     return { segs: segs, tone: { level: 'none', decayed: false }, modeChanged: false, silent: true };
   }
   if (fullReset) {
-    segs.push({ text: '⚠ 重启后累计', cls: 'f-reset', color: '#d29922' });
+    // R10 C2 同值重复重启合并/标注：连续同值合并 repeatCount（×N），
+    // 非连续同值标 restartSameCount（同值×N），不逐行复读同一组累计值
+    var repN = Math.max(1, Math.round(num(f.repeatCount) || 1));
+    var sameN = Math.max(1, Math.round(num(f.restartSameCount) || 1));
+    var resetText = '⚠ 重启后累计' +
+      (repN > 1 ? ' ×' + repN + '（同值合并）' : sameN > 1 ? '（同值×' + sameN + '）' : '');
+    segs.push({ text: resetText, cls: 'f-reset', color: '#d29922' });
     segs.push({ text: '发 ' + fmtCount(f.pub || 0), cls: 'f-delta f-weak', color: '#8b949e' });
     segs.push({ text: '收 ' + fmtCount(f.del || 0), cls: 'f-delta f-weak', color: '#8b949e' });
     segs.push({ text: '丢 ' + fmtCount(f.drop || 0), cls: 'f-delta f-weak', color: (f.drop || 0) > 0 ? '#d29922' : '#8b949e' });
@@ -515,12 +590,21 @@ export function matrixGroupClickOverride(filterMode, currentExpanded) {
   return !currentExpanded;
 }
 // C3③ 组头计数口径：筛选模式下标注（筛选后），不与全量摘要混读。
-export function fmtGroupHeader(g, filterMode) {
+export function fmtGroupHeader(g, filterMode, totals) {
   var filtered = filterMode && filterMode !== 'all';
+  // R10 组头进度：筛选时显 已见/总数 端点；失活显 失活/发布端总数，
+  // 不只给分子让人猜分母。totals 为该进程筛选前全量计数（app 传入）。
+  var seen = g.endpoints.length;
+  var total = totals && num(totals.endpoints) > 0 ? num(totals.endpoints) : seen;
+  var pubTotal = totals && num(totals.pub) > 0 ? num(totals.pub) : g.pub;
+  var inactiveTotal = totals ? num(totals.inactive) : num(g.inactive);
+  var unknownTotal = totals ? num(totals.unknownActive) : num(g.unknownActive);
   return (g.expanded ? '▾ ' : '▸ ') + g.node +
-    ' · ' + g.endpoints.length + ' 端点' + (filtered ? '（筛选后）' : '') +
+    ' · ' + (filtered && total !== seen ? seen + '/' + total : seen) + ' 端点' +
+    (filtered ? '（筛选后）' : '') +
     ' · 发布 ' + g.pub + ' · 订阅 ' + g.sub +
-    (g.inactive ? ' · ⚠ 失活发布 ' + g.inactive : '') +
+    (inactiveTotal ? ' · ⚠ 失活发布 ' + inactiveTotal + '/' + pubTotal : '') +
+    (unknownTotal ? ' · 活跃未知 ' + unknownTotal + '/' + pubTotal : '') +
     (filtered ? '（筛选中不可折叠）' : (g.expanded ? '' : '（已折叠，点击展开）'));
 }
 // C3 空态/重绘签名：端点展示字段+筛选+手动展开覆盖+新鲜度全入键。
@@ -533,14 +617,20 @@ export function matrixSignature(endpoints, filterMode, overrides, freshnessState
       return [e.node || '', e.topic || '', e.role || '', e.type_id || '',
         num(e.freq), e.freqMulti ? 1 : 0, (e.freqSources || []).slice(),
         e.freqTopicTotal ? 1 : 0, num(e.freqPubCount), e.freqSameSource ? 1 : 0,
-        e.freqFromTopic ? 1 : 0];
+        e.freqFromTopic ? 1 : 0, endpointState(e)]; // R10 状态入键，口径变化必重绘
     })]);
 }
 
 // C4⑥ 时间窗：窗外点剔除（不钳制到左缘造假平台）；断点 gap 点保留在窗内。
 export function pruneWindowPoints(points, endMs, windowSec) {
-  var start = num(endMs) - num(windowSec) * 1000;
-  return (points || []).filter(function (d) { return d && (d.t == null || d.t >= start); });
+  // R10 prune 边角：endMs/window 无效不剪（不误杀全部）；无 t 的旧点
+  // 无法定位时间轴，剪掉不许永久钉在图上；窗右端之后的未来点（时钟
+  // 回拨/串窗）剪掉；恰在窗左缘的点保留。
+  var end = num(endMs), win = num(windowSec);
+  var pts = (points || []).filter(Boolean);
+  if (!(end > 0) || !(win > 0)) return pts.slice();
+  var start = end - win * 1000;
+  return pts.filter(function (d) { return d.t != null && d.t >= start && d.t <= end; });
 }
 // C4⑦ 中位标签避让：贴顶（大字/裁剪标注区）改线下；与 p99 标签相撞时错开。
 export function placeMedianLabel(medianY, p99Y, top, bottom, curveY) {
@@ -598,8 +688,10 @@ export function frameIntervalNote(intervalSec) {
 // C2① 稀疏帧占位说明：行数少时解释为何下方空，不留空黑
 export function frameSparseNote(rowCount) {
   var n = Math.round(num(rowCount));
-  if (n <= 0 || n > 4) return '';
-  return '仅 ' + n + ' 帧采样 · 计数器推进后新帧在顶部追加，静默心跳合并计数（静默 ×N）';
+  // R10 稀疏阈值放宽到 12 行（滚动区约 14 行高）：占位说明填充剩余
+  // 高度解释空区，不留卡内/卡外空黑；行数足够时自动消失。
+  if (n <= 0 || n > 12) return '';
+  return '仅 ' + n + ' 帧采样 · 计数器推进后新帧在顶部追加，静默心跳合并计数（静默 ×N），同值重启合并计数（×N）';
 }
 
 // C2③ 连续静默帧合并（重建路径）：输入新→旧，连续 silent 折成一行
@@ -617,29 +709,63 @@ export function collapseSilentFrames(framesNewFirst) {
   return out;
 }
 
-// C3③ 频率标签：话题总频/多源 max 如实标注，不冒充单端点自身频率
+// R10 C2 重启同值判定键：累计三计数器全同才算同值重复（mode/lat 差异
+// 不掩盖计数器同值；计数器不同即标差异的新行，不合并）
+export function restartValueKey(f) {
+  if (!f) return '';
+  return JSON.stringify([num(f.pub), num(f.del), num(f.drop)]);
+}
+export function isSameRestartFrame(a, b) {
+  return !!(a && b && a.fullReset && b.fullReset &&
+    restartValueKey(a) === restartValueKey(b));
+}
+// 重建路径合并：连续静默折一行（同 collapseSilentFrames）+ 连续同值
+// 重启折一行计 repeatCount；非连续同值不折（时间线保留，靠同值×N 标注）
+export function collapseRepeatedFrames(framesNewFirst) {
+  var out = [];
+  (framesNewFirst || []).forEach(function (f) {
+    if (!f) return;
+    var last = out[out.length - 1];
+    if (f.silent && last && last.silent) return;
+    if (last && isSameRestartFrame(last, f)) {
+      // 克隆后再计数：不污染 frames 原对象，重复重建不重复累计
+      if (!last._collapsedClone) { last = Object.assign({}, last, { _collapsedClone: true }); out[out.length - 1] = last; }
+      last.repeatCount = Math.max(1, Math.round(num(last.repeatCount) || 1)) +
+        Math.max(1, Math.round(num(f.repeatCount) || 1));
+      return;
+    }
+    out.push(f);
+  });
+  return out;
+}
+// R10 C2 Δ 间隔以距上个观测样本计：静默期每次观测都刷新观测时刻，
+// 静默心跳后首帧的增量只发生在最近一次观测之后，不误标长间隔追赶。
+export function frameIntervalSec(prevObservedMs, curMs) {
+  if (!prevObservedMs || !curMs || curMs <= prevObservedMs) return 0;
+  return (curMs - prevObservedMs) / 1000;
+}
+
+// C3③/R10 频率标签：话题总频标注上表头/图例（†），行内不再逐行绿字
+// 复读「话题总频 X Hz」；行内只留 † 标记+数值，颜色由 kind 区分
+// （own 绿 / total 琥珀 / inactive 红 / sub 灰），title 保留完整口径。
 export function freqLabel(e) {
   e = e || {};
   var st = endpointState(e);
-  if (st === 'sub-nofreq') return { text: '订阅·无频率', title: '' };
-  if (st === 'inactive-pub') return { text: '失活 0 Hz', title: '' };
+  if (st === 'sub-nofreq') return { text: '订阅·无频率', title: '', kind: 'sub' };
+  if (st === 'inactive-pub') return { text: '失活 0 Hz', title: '自身频率为 0（话题总频亦为 0 或无回填），判定失活', kind: 'inactive' };
   var base = fmtHz(e.freq) + ' Hz';
-  if (e.freqTopicTotal) {
-    return { text: '话题总频 ' + base + (e.freqMulti ? '（多源max）' : ''),
-      title: '该话题有 ' + Math.max(2, Math.round(num(e.freqPubCount))) +
-        ' 个发布端，频率为话题总频（metrics.topics），非单端点频率' +
+  if (st === 'unknown-pub' || isTopicTotalBackfill(e)) {
+    return { text: '† ' + base, kind: 'total',
+      title: '† 话题总频回填（metrics.topics' +
+        (num(e.freqPubCount) > 1 ? '，该话题 ' + Math.round(num(e.freqPubCount)) + ' 个发布端' : '') +
+        '），非该端点自身频率，活跃未知' +
         (e.freqSources && e.freqSources.length ? '；来源 ' + e.freqSources.join('/') : '') };
   }
-  if (e.freqFromTopic && !e.freqSameSource) {
-    return { text: '话题总频 ' + base + (e.freqMulti ? '（多源max）' : ''),
-      title: '频率来自 metrics.topics 话题总频（来源 ' +
-        ((e.freqSources || []).join('/') || '未知') + ' 与本进程不对齐），非该端点自身频率' };
+  if (e.freqMulti && !e.freqSameSource) {
+    return { text: '† ' + base, kind: 'total',
+      title: '† 多源同名话题总频取 max（来源 ' + (e.freqSources || []).join('/') + '），非该进程自身频率，活跃未知' };
   }
-  if (e.freqMulti) {
-    return { text: base + '（多源max）',
-      title: '多源同名话题，频率取 max（来源 ' + (e.freqSources || []).join('/') + '），非该进程自身频率' };
-  }
-  return { text: base, title: '' };
+  return { text: base, title: e.freqSameSource ? '自身频率（同源回填 source=进程名）' : '自身频率', kind: 'own' };
 }
 
 // C3① 筛选模式展开/折叠全部禁用（不写 overrides 污染默认态）
@@ -662,7 +788,10 @@ export function resolveChartTopic(chartTopic, topics) {
 export function pruneHistoryForWindow(points, windowSec) {
   var pts = (points || []).filter(Boolean);
   if (!pts.length) return pts.slice();
-  var end = pts[pts.length - 1].t;
+  // R10 边角：末点是 gap/无 t 时向前找最后真实采样时刻作窗右端，
+  // 不因末点无 t 整段不剪或误剪
+  var end = 0;
+  for (var i = pts.length - 1; i >= 0; i--) { if (pts[i].t) { end = pts[i].t; break; } }
   if (!end) return pts.slice();
   return pruneWindowPoints(pts, end, windowSec);
 }
