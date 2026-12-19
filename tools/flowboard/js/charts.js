@@ -132,8 +132,11 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     for (var gi = 0; gi <= 4; gi++) {
       var gy = pad.t + (h * gi) / 4;
       ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(W - pad.r, gy); ctx.stroke();
-      ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-      ctx.fillText('0', pad.l - 8, gy + 3);
+      /* R4 Y 轴刻度去重：空态只在底轴标一次 0，不五格重复 */
+      if (gi === 4) {
+        ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+        ctx.fillText('0', pad.l - 8, gy + 3);
+      }
     }
     ctx.strokeStyle = UI.border; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + h);
@@ -153,11 +156,16 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   // Grid
   var yTicks = 4;
   ctx.strokeStyle = UI.surface; ctx.lineWidth = 0.5;
+  var seenTickLabels = {};
   for (var i = 0; i <= yTicks; i++) {
     var y = pad.t + (h * i) / yTicks;
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    /* R4 Y 轴刻度去重：小量程取整后相邻刻度同值只标一次（网格线保留） */
+    var tickLabel = Math.round(maxV - (range * i) / yTicks).toLocaleString();
+    if (seenTickLabels[tickLabel]) continue;
+    seenTickLabels[tickLabel] = true;
     ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-    ctx.fillText(Math.round(maxV - (range * i) / yTicks).toLocaleString(), pad.l - 8, y + 3);
+    ctx.fillText(tickLabel, pad.l - 8, y + 3);
   }
   // Avg line
   var avgY = pad.t + (maxV - avg) * ys;

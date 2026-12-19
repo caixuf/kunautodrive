@@ -22,7 +22,7 @@ body::before{
   from{transform:translate3d(-2%,0,0) scale(1)}
   to{transform:translate3d(2%,-1%,0) scale(1.05)}
 }
-#sidebar{width:var(--sidebar-width);background:var(--bg-sidebar);border-right:1px solid var(--border-soft);display:flex;flex-direction:column;gap:var(--space-3);padding:18px 16px;overflow-y:auto;overflow-x:hidden;z-index:10;flex-shrink:0;transition:width .25s ease,transform .25s ease;scrollbar-width:thin;scrollbar-color:var(--text-faint) var(--bg-inset)}
+#sidebar{width:var(--sidebar-width);background:var(--bg-sidebar);border-right:1px solid var(--border-soft);display:flex;flex-direction:column;gap:var(--space-3);padding:18px 16px;overflow-y:auto;overflow-x:hidden;z-index:10;flex-shrink:0;transition:width .25s ease,transform .25s ease;scrollbar-width:thin;scrollbar-color:var(--text-muted) var(--bg-inset)}
 #main{flex:1;min-width:0;overflow-y:auto;padding:var(--main-padding);display:flex;flex-direction:column;gap:14px;position:relative;z-index:1}
 .sidebar-segment{background:var(--bg-raised);border:1px solid var(--border-soft);border-radius:var(--radius-md);padding:var(--space-3);display:flex;flex-direction:column;gap:var(--space-2)}
 .input-inline{display:flex;gap:8px;align-items:center}
@@ -90,8 +90,8 @@ html[data-sidebar="rail"] #rail-nav{display:flex;flex-direction:column;align-ite
 /* 程序化焦点也可见环（抽屉关闭/菜单钮，R1） */
 #sidebar-close:focus,#sidebar-toggle:focus{outline:2px solid var(--accent);outline-offset:2px}
 /* StatsView 打开态：顶栏下方，不遮 FPS 钮；中性 token 面板 */
-/* R3: 默认抬到 HMI 卡上方（初始构图不压 HMI/拓扑关键节点），可拖可钉 */
-#stats-view{position:fixed;bottom:clamp(18px,28.2vh,304px);right:20px;z-index:45;min-width:168px;padding:10px 12px;border-radius:var(--radius-md);background:var(--bg-raised);border:1px solid var(--border);box-shadow:var(--shadow-popover);color:var(--text);font-family:var(--font-family-mono);font-size:var(--font-xs);line-height:1.55;user-select:none}
+/* R3/R4: 默认抬到 HMI 卡上方且留 ≥12px 间隙（1920×1080 bottom=324px，面板底≈756、HMI 顶≈790），可拖可钉 */
+#stats-view{position:fixed;bottom:clamp(18px,30vh,324px);right:20px;z-index:45;min-width:168px;padding:10px 12px;border-radius:var(--radius-md);background:var(--bg-raised);border:1px solid var(--border);box-shadow:var(--shadow-popover);color:var(--text);font-family:var(--font-family-mono);font-size:var(--font-xs);line-height:1.55;user-select:none}
 #stats-view.pinned{border-color:var(--accent)}
 #stats-view .stats-head{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:move;touch-action:none}
 #stats-view .stats-pin{padding:1px 7px;font-size:10px;line-height:1.5}
@@ -157,11 +157,11 @@ body[data-workspace="perf"] .ws-observe-analyze{display:none!important}
 .perf-grid{display:flex;gap:12px;flex-wrap:wrap}
 .perf-col{flex:1;min-width:220px;display:flex;flex-direction:column;gap:6px}
 .perf-subtitle{font-size:var(--font-xs);color:var(--text-dim);font-weight:600;letter-spacing:.3px}
-.perf-scroll{max-height:222px;overflow-y:auto;font-size:var(--font-xs);display:flex;flex-direction:column;gap:2px;scrollbar-width:thin;scrollbar-color:var(--text-faint) var(--bg-inset)}
+.perf-scroll{max-height:222px;overflow-y:auto;font-size:var(--font-xs);line-height:16px;display:flex;flex-direction:column;gap:2px;scrollbar-width:thin;scrollbar-color:var(--text-muted) var(--bg-inset)}
 .perf-scroll::-webkit-scrollbar,#topic-stats::-webkit-scrollbar,#frames::-webkit-scrollbar,#process-topics::-webkit-scrollbar{width:8px}
-.perf-scroll::-webkit-scrollbar-thumb,#topic-stats::-webkit-scrollbar-thumb,#frames::-webkit-scrollbar-thumb,#process-topics::-webkit-scrollbar-thumb{background:var(--text-faint);border-radius:4px}
-#topic-stats,#frames,#process-topics{scrollbar-width:thin;scrollbar-color:var(--text-faint) var(--bg-inset)}
-.perf-row{flex:0 0 26px;height:26px;min-height:26px;max-height:26px;overflow:hidden;display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:var(--radius-sm);cursor:pointer;border:1px solid transparent}
+.perf-scroll::-webkit-scrollbar-thumb,#topic-stats::-webkit-scrollbar-thumb,#frames::-webkit-scrollbar-thumb,#process-topics::-webkit-scrollbar-thumb{background:var(--text-muted);border-radius:4px}
+#topic-stats,#frames,#process-topics{scrollbar-width:thin;scrollbar-color:var(--text-muted) var(--bg-inset)}
+.perf-row{flex:0 0 26px;height:26px;min-height:26px;max-height:26px;line-height:16px;overflow:hidden;display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:var(--radius-sm);cursor:pointer;border:1px solid transparent}
 .perf-row:hover{background:var(--surface-nav)}
 .perf-row.active{background:color-mix(in srgb,var(--accent) 12%,transparent);border-color:color-mix(in srgb,var(--accent-strong) 33.3%,transparent)}
 .perf-row .pct{min-width:46px;text-align:right;font-weight:700;font-family:var(--font-family-mono)}
@@ -693,7 +693,7 @@ input:focus,select:focus{border-color:var(--accent)}
   .sidebar-close{display:inline-flex}
   #main{padding:var(--main-padding-small);gap:12px}
   .workspace-nav{padding:10px;gap:8px}
-  .ws-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--text-faint) transparent;padding-bottom:2px}
+  .ws-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--text-muted) transparent;padding-bottom:2px}
   #stats-view{right:12px;bottom:12px}
   .ws-btn{padding:7px 12px;white-space:nowrap}
   #detail-panel{left:0;right:0;top:auto;bottom:-46vh;width:auto;height:min(30vh,300px);border-left:none;border-top:1px solid var(--border-faint);border-radius:16px 16px 0 0;transition:bottom .3s;box-shadow:0 -18px 44px color-mix(in srgb,var(--black) 55%,transparent)}
@@ -727,8 +727,8 @@ input:focus,select:focus{border-color:var(--accent)}
    * 会盖掉上面给手机留的 320px（实测 390 宽时 3D 只剩 240px 高）。
    * 手机上 3D 是主内容，保持 320px。 */
 }
-::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:var(--bg-inset)}::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px;border:2px solid var(--bg-inset)}::-webkit-scrollbar-thumb:hover{background:var(--text-faint)}
-#sidebar::-webkit-scrollbar{width:10px}#sidebar::-webkit-scrollbar-thumb{background:var(--text-faint);border:2px solid var(--bg-sidebar)}#sidebar::-webkit-scrollbar-thumb:hover{background:var(--accent)}
+::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:var(--bg-inset)}::-webkit-scrollbar-thumb{background:var(--text-muted);border-radius:4px;border:2px solid var(--bg-inset)}::-webkit-scrollbar-thumb:hover{background:var(--text-dim)}
+#sidebar::-webkit-scrollbar{width:10px}#sidebar::-webkit-scrollbar-thumb{background:var(--text-muted);border:2px solid var(--bg-sidebar)}#sidebar::-webkit-scrollbar-thumb:hover{background:var(--accent)}
 /* 3D 独占整页模式（F 键或点击「独占整页」切换） */
 #scene3d-exit-fullpage{display:none;position:absolute;top:12px;left:14px;z-index:40;padding:6px 12px;border:1px solid var(--border);border-radius:8px;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(8px);color:var(--text-bright);font:12px/1.2 inherit;font-weight:600;cursor:pointer;box-shadow:0 4px 14px color-mix(in srgb,var(--black) 45%,transparent)}
 #scene3d-exit-fullpage:hover{background:var(--surface-chip);border-color:var(--accent)}

@@ -10,6 +10,17 @@
  * 4. 侧栏三态/rail 图标栏/抽屉焦点陷阱/五态 pill 真单源/连接过程态登记。
  * 5. 负例四绕过必须变红：hsl+命名色、var 拼写错、未扫描文件裸色、
  *    showcase 777px 媒体查询。
+ * R4：三元/逻辑分支引号命名色（?/||/&&/?? 分支，比较操作数不误报）、
+ *    0xRRGGBB 计数登记（V 面例外上限、壳层新增即红）、
+ *    visualViewport.width/height 入宽度表、matchMedia 变量化靠
+ *    字符串字面量断点契约兜底。系统色口径：Canvas/CanvasText/
+ *    ButtonFace 等 CSS 系统色是平台主题色（随 forced-colors 自适应），
+ *    不在 148 命名色表内、不计裸色；transparent/currentColor 同理。
+ *    登记盲区（不阻塞）：函数调用实参传命名色 paint('red')、数组元素
+ *    ['red']、变量数据流 ctx.fillStyle=c（c 来自参数）扫描器不追踪；
+ *    对抗转义类（'r'+'ed'、'\u0072ed'、模板插值拼色、fromCharCode、
+ *    0xFF_FF_FF、十进制色号、THREE.Color(1,0,0) 浮点）同样登记不阻塞，
+ *    靠 code review 与 token 消费习惯兜底，不冒充全覆盖。
  *
  * 跑法：node tests/flowboard_shell.test.mjs
  */
@@ -74,6 +85,63 @@ function stripVarUrlRefs(value) {
     /* 只剥 var(--name 与可选逗号，fallback 值保留继续扫 */
     .replace(/var\(\s*--[\w-]+\s*,?/gi, 'var(');
 }
+/* R4 三元/逻辑分支引号命名色：声明值扫描在 ?/||/&& 处截断，
+ * 分支里的 'red'（const c = ok ? 'red' : 'blue'、x || 'red'、
+ * ctx.fillStyle = ok ? 'red' : UI.x、{color: ok ? 'green' : c}）
+ * 由本函数补扫。判定只看引号字面量前一个显著 token：
+ * ?（三元真分支）/ 三元冒号（假分支，按括号深度配对，对象冒号不算）/
+ * || / && / ?? 之后的字面量是分支值；比较操作数不误报——
+ * weather === 'snow'、'snow' === weather、state === 'red' ? 1 : 2
+ * 的引号前 token 是比较符或语句头，不命中。字面量内容为精确命名色，
+ * 或含命名色词的 CSS 值串（'1px solid red'、'red !important'）命中；
+ * 普通文本串（'snow day'）不命中。 */
+function branchNamedColorHits(clean) {
+  const hits = [];
+  const tokenRe = /(['"`])((?:\\.|(?!\1)[\s\S])*?)\1|(\?\?|\?\.|\|\||&&|===|!==|==|!=|=>|[?:;{}()[\]])/g;
+  let brace = 0, paren = 0, bracket = 0;
+  const ternaryStack = [];
+  let prev = '';
+  let m;
+  while ((m = tokenRe.exec(clean)) !== null) {
+    if (m[3] !== undefined) {
+      const op = m[3];
+      if (op === '{') brace++;
+      else if (op === '}') brace = Math.max(0, brace - 1);
+      else if (op === '(') paren++;
+      else if (op === ')') paren = Math.max(0, paren - 1);
+      else if (op === '[') bracket++;
+      else if (op === ']') bracket = Math.max(0, bracket - 1);
+      else if (op === '?') ternaryStack.push({ brace, paren, bracket });
+      else if (op === ':') {
+        const top = ternaryStack[ternaryStack.length - 1];
+        if (top && top.brace === brace && top.paren === paren && top.bracket === bracket) {
+          ternaryStack.pop();
+          prev = 'ternary-colon';
+          continue;
+        }
+      } else if (op === ';') {
+        /* 语句结束清掉本层未配对三元（正则字面量里的 ? 等噪声不跨句污染） */
+        while (ternaryStack.length &&
+               ternaryStack[ternaryStack.length - 1].brace >= brace &&
+               ternaryStack[ternaryStack.length - 1].paren >= paren) ternaryStack.pop();
+      }
+      prev = op;
+      continue;
+    }
+    const content = m[2];
+    if (prev === '?' || prev === 'ternary-colon' || prev === '||' || prev === '&&' || prev === '??') {
+      const trimmed = content.trim().toLowerCase();
+      if (NAMED_COLORS.includes(trimmed)) hits.push(content.trim());
+      else if (/(?:[#%()]|\b\d+(?:px|em|rem)\b|!important|\b(?:solid|dashed|dotted|gradient)\b)/i.test(content)) {
+        const found = stripVarUrlRefs(content)
+          .match(new RegExp(`(?<![\\w.-])(?:${NAMED})(?![\\w-])`, 'gi'));
+        if (found) hits.push(...found);
+      }
+    }
+    prev = 'string';
+  }
+  return hits;
+}
 function namedColorHits(src) {
   const hits = [];
   /* HTML 非样式属性（value="snow" 天气值等）不是颜色声明，剥掉；
@@ -81,7 +149,7 @@ function namedColorHits(src) {
   const clean = src.replace(/\s(?!style=|fill=|stroke=|color=|stop-color=|flood-color=|lighting-color=)[\w-]+="[^"]*"/g, '');
   /* 声明：prop: value / prop = value（单等号赋值，===/== 比较不算声明；
    * SCREAMING 常量名不是 CSS 属性）。值在三元/逻辑/比较运算符处截断，
-   * 状态名（state:'green' 的 fallback 表达式等）不误报为裸色。 */
+   * 分支里的引号命名色由 branchNamedColorHits 补扫（比较操作数除外）。 */
   const declRe = /(--[\w-]+|[a-z][\w-]*)\s*(?::|(?<![=!<>])=(?![=>]))\s*([^;{}?]+)/g;
   let m;
   while ((m = declRe.exec(clean)) !== null) {
@@ -99,13 +167,15 @@ function namedColorHits(src) {
   for (const cm of clean.matchAll(/cssText\s*[:=]\s*(['"`])((?:(?!\1)[\s\S])*)\1/g)) {
     hits.push(...namedColorHits(cm[2]));
   }
-  const assignRe = new RegExp(`\\.(?:color|background|backgroundColor|fillStyle|strokeStyle|borderColor)\\s*=\\s*['"](?:${NAMED})['"]`, 'gi');
+  const assignRe = new RegExp(`\\.(?:color|background|backgroundColor|fillStyle|strokeStyle|borderColor)\\s*=\\s*['"\`](?:${NAMED})['"\`]`, 'gi');
   hits.push(...(clean.match(assignRe) || []));
-  const stopRe = new RegExp(`addColorStop\\([^,]+,\\s*['"](?:${NAMED})['"]\\)`, 'gi');
+  const stopRe = new RegExp(`addColorStop\\([^,]+,\\s*['"\`](?:${NAMED})['"\`]\\)`, 'gi');
   hits.push(...(clean.match(stopRe) || []));
-  /* setProperty('--x','red') 与 setProperty('color','red') 都抓 */
-  const setPropRe = new RegExp(`setProperty\\(\\s*['"][\\w-]+['"]\\s*,\\s*['"][^'"]*?(?<![\\w.-])(?:${NAMED})(?![\\w-])`, 'gi');
+  /* setProperty('--x','red') / setProperty('color',`red`) 反引号都抓；
+   * 三元分支 setProperty('--x', ok ? `red` : x) 由分支扫描抓 */
+  const setPropRe = new RegExp(`setProperty\\(\\s*['"\`][\\w-]+['"\`]\\s*,\\s*['"\`][^'"\`]*?(?<![\\w.-])(?:${NAMED})(?![\\w-])`, 'gi');
   hits.push(...(clean.match(setPropRe) || []));
+  hits.push(...branchNamedColorHits(clean));
   return hits;
 }
 function bareColorHits(src) {
@@ -123,6 +193,12 @@ function bareColorHits(src) {
     /* color(display-p3 ...) 一律裸色，含 color(display-p3 var(--x)) 不放行；
      * color-mix(in srgb,var(--x) N%,transparent) 不命中（连字符后非左括号） */
     /(?<![\w.-])color\(/gi,
+    /* R4 0xRRGGBB 计数登记：恰 6 位十六进制按 THREE 颜色口径计裸色
+     * （含引号内 "0xff0000"）；非色常量甄别——8 位 type_id/哈希
+     * （0x000000a1、"0xd712aa51"）、短位掩码/码点（0x01、0x1100）
+     * 不命中；6 位掩码（如 0x00ff00）与颜色不可区分，按色计、
+     * 壳层出现即红，确需掩码改写移位表达式或登记例外。 */
+    /\b0[xX][0-9a-fA-F]{6}\b/g,
   ];
   for (const re of patterns) hits.push(...(s.match(re) || []));
   hits.push(...namedColorHits(s));
@@ -196,13 +272,15 @@ function badMediaBreakpoints(src, bpValues) {
   for (const m of preludes.matchAll(new RegExp(String.raw`(?:^|[\s(])(?:width|height)\s*[:=]\s*(${LEN})`, 'gi'))) check(m[1], 'max');
   return bad;
 }
-function badJsWidthComparisons(src, allowBpValues) {
+function badJsWidthComparisons(src, allowBpValues, literalBpValues) {
   const clean = stripComments(src);
   const hits = [];
-  /* innerWidth/innerHeight/clientWidth/offsetWidth 等与裸数值比较：
-   * .js 内一律违规（须读 BREAKPOINTS）；html 内联脚本允许与断点等价的
-   * FOUC 预置（<=1100 / <1101），其余裸数值（含 === 精确宽度）违规。 */
-  const WIDTH_PROPS = String.raw`(?:innerWidth|innerHeight|clientWidth|clientHeight|offsetWidth|offsetHeight)`;
+  /* innerWidth/innerHeight/clientWidth/offsetWidth/visualViewport.width/
+   * height 等与裸数值比较：.js 内一律违规（须读 BREAKPOINTS）；html
+   * 内联脚本允许与断点等价的 FOUC 预置（<=1100 / <1101），其余裸数值
+   * （含 === 精确宽度）违规。解构别名（const {width}=visualViewport）
+   * 不追踪，登记盲区。 */
+  const WIDTH_PROPS = String.raw`(?:visualViewport\.(?:width|height)|innerWidth|innerHeight|clientWidth|clientHeight|offsetWidth|offsetHeight)`;
   const judge = (text, op, num, reversed) => {
     if (allowBpValues && (op === '<=' || op === '<' || op === '>=' || op === '>')) {
       /* 归一为 width 与上/下界关系后按 CSS 同口径判等价 */
@@ -221,8 +299,60 @@ function badJsWidthComparisons(src, allowBpValues) {
   /* matchMedia：参数内任何数值字面量违规——含拼接
    * ('(max-width:'+777+'px)')、模板插值 (`(max-width:${777}px)`)、
    * em/小数；读 BREAKPOINTS 的拼接无数值字面量，合法。 */
+  const matchMediaSpans = [];
   for (const m of clean.matchAll(/matchMedia\(([^;]*?)\)/g)) {
+    matchMediaSpans.push([m.index, m.index + m[0].length]);
     for (const num of m[1].matchAll(/\d+(?:\.\d+)?/g)) hits.push('matchMedia:' + num[0]);
+  }
+  const inMatchMedia = (idx) => matchMediaSpans.some(([a, b]) => idx >= a && idx < b);
+  /* R4 matchMedia 变量化兜底：const q='(max-width:777px)'; matchMedia(q)
+   * 的参数里没有数值，靠字符串字面量断点契约抓——任何引号字面量里
+   * 括号化的媒体特性 (max-width:…)/(width<=…) 数值必须命中断点
+   * （max=v、min=v-1、<=v、<v-1、>=v-1、>v，与 @media 同口径），
+   * 777 类非断点即红；命中 BREAKPOINTS 的字面量放行（变量化无法
+   * 追踪到调用点，这是登记的兜底口径，直接 matchMedia('…1100px')
+   * 仍按上条数值字面量违规、须读 BREAKPOINTS 拼接）。
+   * 内联样式串 'min-width:72px' 无括号不算媒体特性，不误报。
+   * 拼接形态 '(max-width:'+777+'px)' 与模板插值 `(max-width:${777}px)`
+   * 同契约；非字面量来源（join/fromCharCode/接口下发）登记盲区。 */
+  const judgeLiteral = (text, kind, v) => {
+    if (v === null || !Number.isFinite(v)) { hits.push(text); return; }
+    const bound = kind === 'max' ? v : kind === 'min' ? v - 1 : kind === 'lt' ? v - 1 : v;
+    if (literalBpValues && literalBpValues.has(bound)) return;
+    hits.push(text);
+  };
+  const VAL = String.raw`(?:\$\{\s*(\d+(?:\.\d+)?)\s*\}(px|em|rem)?|(${LEN}))`;
+  const valPx = (num, unit, lenExpr) => lenExpr !== undefined
+    ? evalLengthPx(lenExpr)
+    : Number(num) * (unit && unit !== 'px' ? 16 : 1);
+  for (const sm of clean.matchAll(/(['"`])((?:\\.|(?!\1)[\s\S])*?)\1/g)) {
+    if (inMatchMedia(sm.index)) continue; /* 参数内数值已由 matchMedia 扫描计数，不重复 */
+    const lit = sm[2];
+    if (!lit.includes('(')) continue;
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*max-(?:width|height)\s*:\s*${VAL}`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'max', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*min-(?:width|height)\s*:\s*${VAL}`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'min', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*(?:width|height)\s*<=\s*${VAL}`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'max', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*(?:width|height)\s*<\s*${VAL}`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'lt', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*(?:width|height)\s*>=\s*${VAL}`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'min', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*(?:width|height)\s*>\s*${VAL}`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'gt', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*${VAL}\s*>=\s*(?:width|height)`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'max', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*${VAL}\s*>\s*(?:width|height)`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'lt', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*${VAL}\s*<=\s*(?:width|height)`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'min', valPx(m[1], m[2], m[3]));
+    for (const m of lit.matchAll(new RegExp(String.raw`\(\s*${VAL}\s*<\s*(?:width|height)`, 'gi')))
+      judgeLiteral('mediaLiteral:' + m[0], 'gt', valPx(m[1], m[2], m[3]));
+  }
+  for (const m of clean.matchAll(/\(\s*(max|min)-(?:width|height)\s*:\s*['"`]\s*\+\s*(\d+(?:\.\d+)?)/g)) {
+    if (inMatchMedia(m.index)) continue;
+    judgeLiteral('mediaConcat:' + m[0], m[1] === 'max' ? 'max' : 'min', Number(m[2]));
   }
   return hits;
 }
@@ -235,22 +365,40 @@ ok('generated CSS 带 DO NOT EDIT 头',
 ok('color-mix 最低版本口径写明（Chrome/Edge 111+）',
   read('tools/flowboard/js/vis/theme/tokens.js').includes('Chrome/Edge 111+'));
 
-/* 例外清单：归属组件 + 上限计数。壳层文件不在清单内 = 零裸色；
- * V 面场景/纹理色登记在此，新增裸色超上限即红，逼走 token。 */
+/* 例外清单：归属组件 + 上限计数。壳层文件不在清单内 = 零裸色
+ * （含 0xRRGGBB 与分支命名色，壳层新增一处即红）；
+ * V 面场景/纹理/模型色与状态名登记在此，上限为实测精确值，
+ * 新增超上限即红，逼走 token 或重新登记。 */
 const COLOR_EXCEPTIONS = {
-  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身', max: 120 },
+  /* 上限 = R4 实测精确值（旧裸色 + 0xRRGGBB + 分支命名色），新增一处即红；
+   * tokens.js 209 = 120（hex/rgba/命名）+ 89（0xRRGGBB，SCENE/LANE_DIAG） */
+  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×89）', max: 209 },
   'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 108 },
-  'tools/flowboard/js/vis/core/SkyEnv.js': { owner: 'V 天空渐变', max: 4 },
+  'tools/flowboard/js/models.js': { owner: 'V glTF 模型回退几何色（0x×26）', max: 26 },
+  'tools/flowboard/js/showcase/sceneAdapter.js': { owner: 'V 场景适配信号状态名 state||green（非颜色，分支扫描登记）', max: 1 },
+  'tools/flowboard/js/utils.js': { owner: 'V 场景工具色（0x×65）', max: 65 },
+  'tools/flowboard/js/vis/core/AssetFactory.js': { owner: 'V 材质工厂（0x×2）', max: 2 },
+  'tools/flowboard/js/vis/core/Lighting.js': { owner: 'V 光照（0x×5）', max: 5 },
+  'tools/flowboard/js/vis/core/SkyEnv.js': { owner: 'V 天空渐变（0x×55）', max: 59 },
+  'tools/flowboard/js/vis/hud/DrivingStatus.js': { owner: 'V HUD 信号状态名 ||red×2（非颜色，分支扫描登记）', max: 2 },
   'tools/flowboard/js/vis/utils/CanvasTextureFactory.js': { owner: 'V 纹理绘制', max: 44 },
-  'tools/flowboard/js/vis/view/BuildingView.js': { owner: 'V 建筑', max: 5 },
-  'tools/flowboard/js/vis/view/ConstructionView.js': { owner: 'V 施工区', max: 8 },
+  'tools/flowboard/js/vis/view/BarrierView.js': { owner: 'V 护栏（0x×2）', max: 2 },
+  'tools/flowboard/js/vis/view/BuildingView.js': { owner: 'V 建筑（0x×6）', max: 11 },
+  'tools/flowboard/js/vis/view/ConstructionView.js': { owner: 'V 施工区（0x×3）', max: 11 },
   'tools/flowboard/js/vis/view/EffectView.js': { owner: 'V 特效', max: 3 },
-  'tools/flowboard/js/vis/view/GroundView.js': { owner: 'V 地面', max: 7 },
+  'tools/flowboard/js/vis/view/ETCGateView.js': { owner: 'V ETC 门架（0x×30）', max: 30 },
+  'tools/flowboard/js/vis/view/GroundView.js': { owner: 'V 地面（0x×2）', max: 9 },
   'tools/flowboard/js/vis/view/PerceptionView.js': { owner: 'V 感知', max: 4 },
+  'tools/flowboard/js/vis/view/RoadFacilityView.js': { owner: 'V 道路设施（0x×6）', max: 6 },
   'tools/flowboard/js/vis/view/RoadView.js': { owner: 'V 道路', max: 1 },
-  'tools/flowboard/js/vis/view/TrafficLightView.js': { owner: 'V 信号灯', max: 3 },
-  'tools/flowboard/js/vis/view/VehicleView.js': { owner: 'V 车辆', max: 30 },
-  'tools/flowboard/js/vis/view/WorldPropsView.js': { owner: 'V 街道设施', max: 7 },
+  'tools/flowboard/js/vis/view/StreetFurnitureView.js': { owner: 'V 街道家具（0x×6）', max: 6 },
+  'tools/flowboard/js/vis/view/StreetlightView.js': { owner: 'V 路灯（0x×3）', max: 3 },
+  'tools/flowboard/js/vis/view/TrafficLightView.js': { owner: 'V 信号灯（0x×6+标志纹理 hex×3，分支色名已收敛 COLOR_KEYS）', max: 9 },
+  'tools/flowboard/js/vis/view/TreeView.js': { owner: 'V 树木（0x×3）', max: 3 },
+  'tools/flowboard/js/vis/view/VehicleView.js': { owner: 'V 车辆（0x×28）', max: 57 },
+  'tools/flowboard/js/vis/view/ViaductView.js': { owner: 'V 高架（0x×18）', max: 18 },
+  'tools/flowboard/js/vis/view/WorldPropsView.js': { owner: 'V 街道设施（0x×2）', max: 9 },
+  'tools/flowboard/su7_render_test.html': { owner: 'V SU7 渲染测试页（0x×8）', max: 8 },
 };
 const scanned = collectScannedFiles();
 ok(`裸色扫描真默认入网覆盖 ${scanned.length} 文件（任意层含根目录 css/scss/html/js/mjs/cjs/svg，扩展名大小写不敏感）`,
@@ -321,13 +469,13 @@ for (const f of scanned.filter((x) => /\.(?:css|scss|sass|less|html?|svg)$/i.tes
     bad.length === 0);
 }
 for (const f of scanned.filter((x) => /\.(?:m?js|cjs)$/i.test(x))) {
-  const bad = badJsWidthComparisons(read(f));
+  const bad = badJsWidthComparisons(read(f), null, bpValues);
   ok(`${f} JS 宽度比较读 BREAKPOINTS（无裸数值）${bad.length ? ' 违规: ' + bad.join(' ') : ''}`,
     bad.length === 0);
 }
 /* html/svg 内联 JS 宽度比较同契约（FOUC 的断点等价式除外） */
 for (const f of scanned.filter((x) => /\.(?:html?|svg)$/i.test(x))) {
-  const bad = badJsWidthComparisons(read(f), bpValues);
+  const bad = badJsWidthComparisons(read(f), bpValues, bpValues);
   ok(`${f} 内联 JS 宽度比较无裸数值${bad.length ? ' 违规: ' + bad.join(' ') : ''}`,
     bad.length === 0);
 }
@@ -428,8 +576,13 @@ ok('void 真销 R2（无 shell-grow 拉伸空壳，运维/性能真实速览填�
   && ['ops-ov-nodes', 'ops-ov-pub', 'ops-ov-sys', 'ops-ov-conn', 'ops-ov-train']
     .every((id) => indexHtml.includes(`id="${id}"`))
   && appJs.includes('function _syncOpsOverview()')
-  /* R3 perf 底行整行可见 + 轴标签方向 */
-  && css.includes('.perf-scroll{max-height:222px') && css.includes('.perf-row{flex:0 0 26px')
+  /* R3/R4 perf 底行整行可见 + 轴标签方向：行高真锁 26px 须 line-height:16px
+   * （继承 body 1.6 时内容高 27.6px 撑破 max-height，>8 行底行半裁） */
+  && css.includes('.perf-scroll{max-height:222px') && css.includes('.perf-row{flex:0 0 26px;height:26px;min-height:26px;max-height:26px;line-height:16px')
+  && css.includes('.perf-scroll{max-height:222px;overflow-y:auto;font-size:var(--font-xs);line-height:16px')
+  /* R4 analyze Y 轴刻度去重（小量程同值只标一次 + 空态只标一次 0） */
+  && read('tools/flowboard/js/charts.js').includes('seenTickLabels')
+  && read('tools/flowboard/js/charts.js').includes('if (gi === 4)')
   && appJs.includes('ctx.fillText((maxV - (range * i) / 4).toFixed(1)')
   && !appJs.includes('ctx.fillText((minV + (range * i) / 4).toFixed(1)')
   /* R3 离线语义色统一 tile/侧栏同 danger */
@@ -460,8 +613,8 @@ const statsView = read('tools/flowboard/js/vis/view/StatsView.js');
 ok('D3：StatsView 默认 display:none + 隐藏跳 DOM 写',
   statsView.includes("container.style.display = 'none'")
   && statsView.includes('if (!visible) return;'));
-ok('StatsView 不透明底+默认不压 HMI 卡+可拖可钉（R3）',
-  css.includes('#stats-view{position:fixed;bottom:clamp(18px,28.2vh,304px);right:20px')
+ok('StatsView 不透明底+默认不压 HMI 卡且留 ≥12px 间隙+可拖可钉（R4 上移）',
+  css.includes('#stats-view{position:fixed;bottom:clamp(18px,30vh,324px);right:20px')
   && css.includes('background:var(--bg-raised);border:1px solid var(--border)')
   && css.includes('#stats-view .stats-label{color:var(--text-soft)}')
   && statsView.includes('stats-pin') && statsView.includes('pointerdown'));
@@ -522,9 +675,14 @@ ok('初始 pill 与 connecting 口径一致（warn，非 dead/unknown）',
   && connectionPillClass('connecting') === 'warn');
 ok('抽屉 toggle 不写折叠偏好（仅宽屏切换持久化）',
   appJs.includes("if (sidebarModeForWidth(window.innerWidth, _sidebarState.collapsed) !== 'drawer') {\n    lsSet('flowboard_sidebar_collapsed'"));
-ok('侧栏滚动条可见 affordance（thumb 强对比）',
-  css.includes('#sidebar::-webkit-scrollbar-thumb{background:var(--text-faint)')
-  && css.includes('scrollbar-color:var(--text-faint) var(--bg-inset)'));
+ok('滚动条 thumb 对比（R4：text-muted #6e7681 对 bg-inset 4.23:1，旧 border 1.59/text-faint 2.35）',
+  css.includes('#sidebar::-webkit-scrollbar-thumb{background:var(--text-muted)')
+  && css.includes('scrollbar-color:var(--text-muted) var(--bg-inset)')
+  && css.includes('::-webkit-scrollbar-thumb{background:var(--text-muted)')
+  && css.includes('.perf-scroll::-webkit-scrollbar-thumb,#topic-stats::-webkit-scrollbar-thumb,#frames::-webkit-scrollbar-thumb,#process-topics::-webkit-scrollbar-thumb{background:var(--text-muted)')
+  && !css.includes('scrollbar-color:var(--text-faint)')
+  && !css.includes('scrollbar-thumb{background:var(--text-faint)')
+  && !css.includes('scrollbar-thumb{background:var(--border)'));
 ok('训练/运维速览在服务地址之前（首屏不截断）',
   indexHtml.indexOf('id="ops-entry"') < indexHtml.indexOf('for="url"'));
 
@@ -649,5 +807,63 @@ ok('负例17：VAR(--nope) 函数名大小写不敏感、引用名大小写敏�
   && undefinedVars('.x{color:Var( --Accent )}', definedVars, RUNTIME_VARS).join(',') === '--Accent'
   && undefinedVars('.x{color:VAR(--accent)}', definedVars, RUNTIME_VARS).length === 0
   && varRefs('.x{color:VAR(--accent)}').join(',') === '--accent');
+
+
+ok('负例18：三元/逻辑分支引号命名色全抓（?/||/&&/??/嵌套/对象 color 键）',
+  bareColorHits("const c = ok ? 'red' : 'blue';").length >= 2
+  && bareColorHits("const c = x || 'red';").length >= 1
+  && bareColorHits("const c = x && 'red';").length >= 1
+  && bareColorHits("const c = x ?? 'red';").length >= 1
+  && bareColorHits("const c = a ? 'red' : b ? 'blue' : 'green';").length >= 3
+  && bareColorHits("rows.push({ color: st === 'flashing' ? 'green' : st });").length >= 1
+  && bareColorHits("const c = ok ? '1px solid red' : 'none';").length >= 1
+  && bareColorHits('const c = ok ? `red` : `blue`;').length >= 2);
+ok('负例18b：分支扫描不误报比较操作数（weather snow 口径）',
+  bareColorHits("if (weather === 'snow') {}").length === 0
+  && bareColorHits("if ('snow' === weather) {}").length === 0
+  && bareColorHits("if (weather !== 'snow' && weather !== 'rain') {}").length === 0
+  && bareColorHits("const s = state === 'red' ? 1 : state === 'yellow' ? 2 : 3;").length === 0
+  && bareColorHits("if (leftSt === 'green' || mainSt === 'green') tone = OK;").length === 0
+  && bareColorHits("const label = ok ? 'snow day' : 'rain day';").length === 0
+  && bareColorHits("switch (weather) { case 'snow': break; }").length === 0);
+ok('负例19：ctx.fillStyle 三元 + setProperty 反引号/三元全抓',
+  bareColorHits("ctx.fillStyle = ok ? 'red' : UI.accent;").length >= 1
+  && bareColorHits("ctx.fillStyle = ok ? UI.accent : 'blue';").length >= 1
+  && bareColorHits('ctx.fillStyle = `red`;').length >= 1
+  && bareColorHits('el.style.setProperty("--brand", `red`);').length >= 1
+  && bareColorHits('el.style.setProperty("--brand", ok ? `red` : UI.accent);').length >= 1
+  && bareColorHits("el.style.setProperty('--brand', ok ? 'red' : 'blue');").length >= 2
+  && bareColorHits('g.addColorStop(0, `red`);').length >= 1);
+ok('负例20：0xRRGGBB 计数（壳层新增即红）与非色常量甄别',
+  bareColorHits('const c = 0xff0000;').length >= 1
+  && bareColorHits('const c = 0XFF0000;').length >= 1
+  && bareColorHits('mat.color.setHex(0xffffff);').length >= 1
+  && bareColorHits('const id = "0xff0000";').length >= 1
+  && bareColorHits('const typeId = "0x000000a1"; const h = 0xd712aa51;').length === 0
+  && bareColorHits('mask |= 0x01; const cp = 0x1100;').length === 0
+  && read('tools/flowboard/js/vis/theme/tokens.js').match(/\b0[xX][0-9a-fA-F]{6}\b/g).length === 89);
+ok('负例21：visualViewport.width/height 入宽度表（正反向/===）',
+  badJsWidthComparisons('if (window.visualViewport.width <= 777) {}').length === 1
+  && badJsWidthComparisons('if (visualViewport.height < 777) {}').length === 1
+  && badJsWidthComparisons('if (777 >= visualViewport.width) {}').length === 1
+  && badJsWidthComparisons('if (visualViewport.width === 1100) {}').length === 1
+  && badJsWidthComparisons('if (visualViewport.width <= BREAKPOINTS.drawer) {}').length === 0);
+ok('负例22：matchMedia 变量化靠字符串字面量断点契约兜底',
+  badJsWidthComparisons("const q = '(max-width:777px)'; matchMedia(q);", null, bpValues).length === 1
+  && badJsWidthComparisons('const q = `(max-width:${777}px)`; matchMedia(q);', null, bpValues).length === 1
+  && badJsWidthComparisons("const q = '(max-width:' + 777 + 'px)'; matchMedia(q);", null, bpValues).length === 1
+  && badJsWidthComparisons("const q = '(width <= 777px)'; matchMedia(q);", null, bpValues).length === 1
+  && badJsWidthComparisons("const q = '(min-width:778px)'; matchMedia(q);", null, bpValues).length === 1
+  && badJsWidthComparisons("const q = '(max-width:1100px)'; matchMedia(q);", null, bpValues).length === 0
+  && badJsWidthComparisons("const q = '(min-width:1101px)'; matchMedia(q);", null, bpValues).length === 0
+  && badJsWidthComparisons("const q = '(max-width:' + BREAKPOINTS.drawer + 'px)'; matchMedia(q);", null, bpValues).length === 0
+  && badJsWidthComparisons("el.innerHTML = '<span style=\"min-width:72px\">x</span>';", null, bpValues).length === 0);
+ok('负例23：系统色口径（Canvas/ButtonFace 平台主题色不计裸色）',
+  bareColorHits('.x{color:CanvasText;background:Canvas;border-color:ButtonFace}').length === 0
+  && bareColorHits('.x{color:LinkText;outline-color:Highlight}').length === 0);
+ok('R4 TrafficLightView 活例收敛（分支色名走 COLOR_KEYS，无引号色名分支）',
+  read('tools/flowboard/js/vis/view/TrafficLightView.js').includes('COLOR_KEYS[2]')
+  && !read('tools/flowboard/js/vis/view/TrafficLightView.js').includes("? 'green'")
+  && !read('tools/flowboard/js/vis/view/TrafficLightView.js').includes("|| 'red'"));
 
 done();
