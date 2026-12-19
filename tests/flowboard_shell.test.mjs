@@ -21,6 +21,12 @@
  *    对抗转义类（'r'+'ed'、'\u0072ed'、模板插值拼色、fromCharCode、
  *    0xFF_FF_FF、十进制色号、THREE.Color(1,0,0) 浮点）同样登记不阻塞，
  *    靠 code review 与 token 消费习惯兜底，不冒充全覆盖。
+ * R5：括号分支命名色（? ('red') / || / && / ?? / 假分支的分组括号
+ *    继承分支上下文，foo('red') 调用实参仍为登记盲区不误报）、
+ *    visualViewport?.width/height 可选链入宽度表（正反向）。
+ *    登记盲区（不阻塞）：算术宽度表达式（innerWidth-16<=777、
+ *    innerWidth/2<777、(visualViewport?.width-16)<=777）扫描器只认
+ *    宽度属性与裸数值直接比较，算术/别名数据流不追踪，靠 review。
  *
  * 跑法：node tests/flowboard_shell.test.mjs
  */
@@ -94,20 +100,32 @@ function stripVarUrlRefs(value) {
  * weather === 'snow'、'snow' === weather、state === 'red' ? 1 : 2
  * 的引号前 token 是比较符或语句头，不命中。字面量内容为精确命名色，
  * 或含命名色词的 CSS 值串（'1px solid red'、'red !important'）命中；
- * 普通文本串（'snow day'）不命中。 */
+ * 普通文本串（'snow day'）不命中。
+ * R5 括号继承：分支运算符后紧跟的分组左括号穿透分支上下文
+ * （? ('red')、x || ('red')、x ?? ('red')、: ('blue')、嵌套 (('red'))）；
+ * 标识符后的左括号是函数调用（foo('red')、ok ? foo('red') : x、
+ * ok ? (foo('red')) : x），实参命名色属登记盲区、不误报——靠把
+ * 标识符/数字也记为 token 覆盖 prev 来区分分组与调用。 */
 function branchNamedColorHits(clean) {
   const hits = [];
-  const tokenRe = /(['"`])((?:\\.|(?!\1)[\s\S])*?)\1|(\?\?|\?\.|\|\||&&|===|!==|==|!=|=>|[?:;{}()[\]])/g;
+  const tokenRe = /(['"`])((?:\\.|(?!\1)[\s\S])*?)\1|(\?\?|\?\.|\|\||&&|===|!==|==|!=|=>|[?:;{}()[\]])|([A-Za-z_$][\w$]*|\d[\w.]*)/g;
   let brace = 0, paren = 0, bracket = 0;
   const ternaryStack = [];
   let prev = '';
   let m;
   while ((m = tokenRe.exec(clean)) !== null) {
+    if (m[4] !== undefined) { prev = 'word'; continue; }
     if (m[3] !== undefined) {
       const op = m[3];
       if (op === '{') brace++;
       else if (op === '}') brace = Math.max(0, brace - 1);
-      else if (op === '(') paren++;
+      else if (op === '(') {
+        paren++;
+        /* R5 分组括号继承分支上下文：prev 是分支运算符时不覆盖，
+         * 连续左括号（含嵌套）都穿透；foo('red') 的 prev 已是 word，
+         * 走到下面 prev='('，实参不命中（登记盲区不误报）。 */
+        if (prev === '?' || prev === 'ternary-colon' || prev === '||' || prev === '&&' || prev === '??') continue;
+      }
       else if (op === ')') paren = Math.max(0, paren - 1);
       else if (op === '[') bracket++;
       else if (op === ']') bracket = Math.max(0, bracket - 1);
@@ -276,11 +294,14 @@ function badJsWidthComparisons(src, allowBpValues, literalBpValues) {
   const clean = stripComments(src);
   const hits = [];
   /* innerWidth/innerHeight/clientWidth/offsetWidth/visualViewport.width/
-   * height 等与裸数值比较：.js 内一律违规（须读 BREAKPOINTS）；html
+   * height（含 R5 可选链 visualViewport?.width/height，正反向/=== 同抓）
+   * 等与裸数值比较：.js 内一律违规（须读 BREAKPOINTS）；html
    * 内联脚本允许与断点等价的 FOUC 预置（<=1100 / <1101），其余裸数值
    * （含 === 精确宽度）违规。解构别名（const {width}=visualViewport）
-   * 不追踪，登记盲区。 */
-  const WIDTH_PROPS = String.raw`(?:visualViewport\.(?:width|height)|innerWidth|innerHeight|clientWidth|clientHeight|offsetWidth|offsetHeight)`;
+   * 不追踪，登记盲区；算术宽度（innerWidth-16<=777、innerWidth/2<777、
+   * (visualViewport?.width-16)<=777）只认直接比较、不追踪算术与别名
+   * 数据流，同样登记盲区（负例登记26 锁定口径，靠 review 兜底）。 */
+  const WIDTH_PROPS = String.raw`(?:visualViewport\s*(?:\?\s*\.\s*|\.\s*)(?:width|height)|innerWidth|innerHeight|clientWidth|clientHeight|offsetWidth|offsetHeight)`;
   const judge = (text, op, num, reversed) => {
     if (allowBpValues && (op === '<=' || op === '<' || op === '>=' || op === '>')) {
       /* 归一为 width 与上/下界关系后按 CSS 同口径判等价 */
@@ -583,8 +604,12 @@ ok('void 真销 R2（无 shell-grow 拉伸空壳，运维/性能真实速览填�
   /* R4 analyze Y 轴刻度去重（小量程同值只标一次 + 空态只标一次 0） */
   && read('tools/flowboard/js/charts.js').includes('seenTickLabels')
   && read('tools/flowboard/js/charts.js').includes('if (gi === 4)')
-  && appJs.includes('ctx.fillText((maxV - (range * i) / 4).toFixed(1)')
-  && !appJs.includes('ctx.fillText((minV + (range * i) / 4).toFixed(1)')
+  /* R5 perf 选中对象内存空态 Y 轴去重同分析页口径：fixedMax=null 只底轴标一次 0 */
+  && appJs.includes('seenPerfTickLabels')
+  && appJs.includes('if (!fixedMax && gi !== 4) continue;')
+  && appJs.includes('seenPerfDataTickLabels')
+  && appJs.includes('var perfDataTickLabel = (maxV - (range * i) / 4).toFixed(1);')
+  && !appJs.includes('(minV + (range * i) / 4).toFixed(1)')
   /* R3 离线语义色统一 tile/侧栏同 danger */
   && appJs.includes('if (_tileTrain) _tileTrain.style.color = UI.danger;'));
 ok('层级对比（卡头升档 + 卡边框/底分离）',
@@ -861,6 +886,32 @@ ok('负例22：matchMedia 变量化靠字符串字面量断点契约兜底',
 ok('负例23：系统色口径（Canvas/ButtonFace 平台主题色不计裸色）',
   bareColorHits('.x{color:CanvasText;background:Canvas;border-color:ButtonFace}').length === 0
   && bareColorHits('.x{color:LinkText;outline-color:Highlight}').length === 0);
+ok('负例24：括号分支命名色继承上下文（?/||/&&/??/假分支/嵌套/CSS串）',
+  bareColorHits("const c = ok ? ('red') : ('blue');").length >= 2
+  && bareColorHits("const c = x || ('red');").length >= 1
+  && bareColorHits("const c = x && ('red');").length >= 1
+  && bareColorHits("const c = x ?? ('red');").length >= 1
+  && bareColorHits("const c = ok ? (('red')) : x;").length >= 1
+  && bareColorHits("const c = ok ? ('1px solid red') : 'none';").length >= 1
+  && bareColorHits('const c = ok ? (`red`) : x;').length >= 1);
+ok('负例24b：foo(red) 实参盲区不误报（括号前标识符=调用，非分组）',
+  bareColorHits("foo('red');").length === 0
+  && bareColorHits("paint('red'); el.setColor('blue');").length === 0
+  && bareColorHits("const c = ok ? foo('red') : x;").length === 0
+  && bareColorHits("const c = ok ? (foo('red')) : x;").length === 0
+  && bareColorHits("const c = x || foo('red');").length === 0
+  && bareColorHits("if ((weather === 'snow')) {}").length === 0);
+ok('负例25：visualViewport?.width/height 可选链入宽度表（正反向/===）',
+  badJsWidthComparisons('if (window.visualViewport?.width <= 777) {}').length === 1
+  && badJsWidthComparisons('if (visualViewport?.height < 777) {}').length === 1
+  && badJsWidthComparisons('if (777 >= visualViewport?.width) {}').length === 1
+  && badJsWidthComparisons('if (777 < window.visualViewport?.height) {}').length === 1
+  && badJsWidthComparisons('if (visualViewport?.width === 1100) {}').length === 1
+  && badJsWidthComparisons('if (visualViewport?.width <= BREAKPOINTS.drawer) {}').length === 0);
+ok('登记26：算术宽度盲区（innerWidth-16 等算术表达式不追踪，靠 review）',
+  badJsWidthComparisons('if (innerWidth - 16 <= 777) {}').length === 0
+  && badJsWidthComparisons('if (innerWidth / 2 < 777) {}').length === 0
+  && badJsWidthComparisons('if ((visualViewport?.width - 16) <= 777) {}').length === 0);
 ok('R4 TrafficLightView 活例收敛（分支色名走 COLOR_KEYS，无引号色名分支）',
   read('tools/flowboard/js/vis/view/TrafficLightView.js').includes('COLOR_KEYS[2]')
   && !read('tools/flowboard/js/vis/view/TrafficLightView.js').includes("? 'green'")

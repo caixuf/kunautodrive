@@ -2967,11 +2967,19 @@ function drawPerfChart(canvasId, data, color, title, unit, fixedMax, emptyText) 
   if (!data || data.length < 2) {
     /* 空态也要有轴线/刻度（R2）：不是一整块黑，标题+网格+诚实空态文案 */
     ctx.strokeStyle = UI.surface; ctx.lineWidth = 0.5;
+    /* R5 Y 轴刻度去重（同分析页 charts.js 口径）：选中对象内存空态
+     * fixedMax=null 时旧版五格全标 0，现只在底轴标一次 0；fixedMax
+     * 小量程取整后相邻同值只标一次（网格线保留）。 */
+    var seenPerfTickLabels = {};
     for (var gi = 0; gi <= 4; gi++) {
       var gy2 = pad.t + (h * gi) / 4;
       ctx.beginPath(); ctx.moveTo(pad.l, gy2); ctx.lineTo(W - pad.r, gy2); ctx.stroke();
+      if (!fixedMax && gi !== 4) continue;
+      var perfTickLabel = fixedMax ? String(Math.round(fixedMax * (4 - gi) / 4)) : '0';
+      if (seenPerfTickLabels[perfTickLabel]) continue;
+      seenPerfTickLabels[perfTickLabel] = true;
       ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-      ctx.fillText(fixedMax ? String(Math.round(fixedMax * (4 - gi) / 4)) : '0', pad.l - 6, gy2 + 3);
+      ctx.fillText(perfTickLabel, pad.l - 6, gy2 + 3);
     }
     ctx.strokeStyle = UI.border; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + h);
@@ -2989,12 +2997,17 @@ function drawPerfChart(canvasId, data, color, title, unit, fixedMax, emptyText) 
   var xs = w / Math.max(data.length - 1, 1), ys = h / range;
   // grid
   ctx.strokeStyle = UI.surface; ctx.lineWidth = 0.5;
+  var seenPerfDataTickLabels = {};
   for (var i = 0; i <= 4; i++) {
     var gy = pad.t + (h * i) / 4;
     ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(W - pad.r, gy); ctx.stroke();
+    /* R3 轴标签方向核正：顶部=maxV、底部=minV，与折线 y=(maxV-v) 同向；
+     * R5 同分析页去重：小量程相邻刻度同值只标一次（网格线保留） */
+    var perfDataTickLabel = (maxV - (range * i) / 4).toFixed(1);
+    if (seenPerfDataTickLabels[perfDataTickLabel]) continue;
+    seenPerfDataTickLabels[perfDataTickLabel] = true;
     ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-    /* R3 轴标签方向核正：顶部=maxV、底部=minV，与折线 y=(maxV-v) 同向 */
-    ctx.fillText((maxV - (range * i) / 4).toFixed(1), pad.l - 6, gy + 3);
+    ctx.fillText(perfDataTickLabel, pad.l - 6, gy + 3);
   }
   // avg 线
   var avgY = pad.t + (maxV - avg) * ys;
