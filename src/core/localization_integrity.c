@@ -122,3 +122,71 @@ void localization_assess(LocalizationIntegrity* out) {
 bool localization_should_escalate(double disagree_s) {
     return disagree_s >= LOC_DISAGREE_DWELL_S;
 }
+
+LocDwellAction loc_degrade_dwell_assess(LocDegradeDwell* dwell,
+                                        bool critical,
+                                        bool indoor_slam_healthy,
+                                        uint64_t now_us) {
+    if (!dwell) return LOC_DWELL_NONE;
+    /* 时间倒退守卫：now_us 契约是 monotonic 墙钟。倒退说明调用方
+     * 误接时钟源（仿真重置/混用）——两计时跨度从倒退点重起、本次
+     * 不动作，绝不让无符号下溢把健康/不一致时长算成巨大值瞬间
+     * 恢复或升级。 */
+    if (dwell->last_assess_us != 0 && now_us < dwell->last_assess_us) {
+        if (dwell->disagree_since_us != 0)
+            dwell->disagree_since_us = now_us;
+        if (dwell->healthy_since_us != 0) {
+            dwell->healthy_since_us = now_us;
+            dwell->healthy_observations = 1;
+            dwell->healthy_last_obs_us = now_us;
+        }
+        dwell->last_assess_us = now_us;
+        return LOC_DWELL_NONE;
+    }
+    /* 稀疏评估只重置健康侧：持续健康须有观测密度；不一致计时跨间隔
+     * 保留——间隔不证明 critical 消失，重置它会让 <2Hz 评估下定位
+     * 降级永不升级（fail-open，越卡越不降级）。 */
+    if (dwell->last_assess_us != 0 &&
+        now_us > dwell->last_assess_us &&
+        now_us - dwell->last_assess_us >
+            (uint64_t)(LOC_SOURCE_STALE_MS * 1000.0)) {
+        dwell->healthy_since_us = 0;
+        dwell->healthy_observations = 0;
+    }
+    dwell->last_assess_us = now_us;
+    if (critical && !indoor_slam_healthy) {
+        dwell->healthy_since_us = 0;
+        dwell->healthy_observations = 0;
+        if (dwell->disagree_since_us == 0)
+            dwell->disagree_since_us = now_us;
+        const double disagree_s =
+            (double)(now_us - dwell->disagree_since_us) / 1e6;
+        return localization_should_escalate(disagree_s)
+                   ? LOC_DWELL_ESCALATE
+                   : LOC_DWELL_NONE;
+    }
+    if (dwell->healthy_since_us == 0) {
+        dwell->healthy_since_us = now_us;
+        dwell->healthy_observations = 1;
+        dwell->healthy_last_obs_us = now_us;
+    } else if (now_us - dwell->healthy_last_obs_us >=
+               LOC_HEALTHY_MIN_OBS_INTERVAL_US) {
+        /* 计数观测须分布：簇集/同刻重复评估不计数（R6）。 */
+        dwell->healthy_observations++;
+        dwell->healthy_last_obs_us = now_us;
+    }
+    const double healthy_s =
+        (double)(now_us - dwell->healthy_since_us) / 1e6;
+    const bool healthy_dense =
+        dwell->healthy_observations >= LOC_HEALTHY_MIN_OBSERVATIONS;
+    /* 健康闪烁不清不一致计时：单帧非 critical 就清零会让 95% 占空
+     * 比 critical（900ms critical + 50ms 健康循环）永不升级，与
+     * "越卡越不降级"同族。端点两健康观测同理不清（R6 可靠性席
+     * G1：中间未观测期可全是 critical）——持续时长与观测密度
+     * 双达标才证明 critical 真消失。 */
+    if (healthy_s >= LOC_DISAGREE_CLEAR_HEALTHY_S && healthy_dense)
+        dwell->disagree_since_us = 0;
+    return (healthy_s >= LOC_RECOVERY_DWELL_S && healthy_dense)
+               ? LOC_DWELL_RECOVER
+               : LOC_DWELL_NONE;
+}

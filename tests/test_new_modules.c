@@ -3300,14 +3300,14 @@ static void test_config_r5_known_keys_drift_gate(void) {
         ASSERT(config_params_key_is_known(g_r5_stock_keys[i]),
                "stock params key '%s' missing from known table "
                "(add it to kKnownParamsKeys)", g_r5_stock_keys[i]);
-    /* 波4预登记例外（命名、非整类放行）：expected_heartbeat_nodes
-     * 属 ③ monitor，③ 未合入前存量 pipeline 无此键；geometry_max_
-     * age_ms 属 ⑧ data_recorder，节点消费但存量未写。两键先登记
-     * 进已知表+绑键表，防安全波被未知键门误判。例外须自证仍未进
-     * 存量：一旦存量出现该键，本断言变红，提示删例外恢复双向
-     * 对账，不许例外悄悄变永久。 */
+    /* 波4预登记例外（命名、非整类放行）：geometry_max_age_ms 属
+     * ⑧ data_recorder，节点消费但存量 pipeline 未写，先登记进
+     * 已知表+绑键表。例外须自证仍未进存量：一旦存量出现该键，
+     * 本断言变红，提示删例外恢复双向对账，不许例外悄悄变永久。
+     * （expected_heartbeat_nodes 例外已于波6 ③ 合入、存量 7 份
+     * pipeline 带键后删除，恢复双向对账。） */
     static const char* const kPreregisteredKeys[] = {
-        "expected_heartbeat_nodes", "geometry_max_age_ms",
+        "geometry_max_age_ms",
     };
     for (size_t e = 0; e < sizeof(kPreregisteredKeys) /
                                sizeof(kPreregisteredKeys[0]); e++) {
@@ -3373,12 +3373,11 @@ static void test_config_r5_known_keys_drift_gate(void) {
             int seen = 0;
             for (int t = 0; t < g_r6_stock_pair_count; t++)
                 if (strcmp(g_r6_stock_pairs[t], pair) == 0) seen = 1;
-            /* 波4预登记对例外（同上命名两对，进存量后删例外） */
+            /* 波4预登记对例外（同上命名一对，进存量后删例外；
+             * monitor/expected_heartbeat_nodes 已于波6删例外） */
             if (!seen &&
-                ((strcmp(node_name, "monitor") == 0 &&
-                  strcmp(key, "expected_heartbeat_nodes") == 0) ||
-                 (strcmp(node_name, "data_recorder") == 0 &&
-                  strcmp(key, "geometry_max_age_ms") == 0)))
+                (strcmp(node_name, "data_recorder") == 0 &&
+                 strcmp(key, "geometry_max_age_ms") == 0))
                 seen = 1;
             ASSERT(seen, "binding pair %s/%s no longer in stock "
                          "(remove it from kNodeParamsKeys)",

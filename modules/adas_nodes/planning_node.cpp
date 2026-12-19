@@ -2087,7 +2087,7 @@ protected:
             g.last_plan_us = _plan_now;
 
             /* §11.2: heartbeat 上报 — monitor_node 的 degrade_supervisor_tick 据此检测超时 */
-            degrade_supervisor_record_heartbeat("planning_node", clock_now_us() / 1000);
+            degrade_supervisor_record_heartbeat("planning_node", (int64_t)(clock_now_monotonic_wall_us() / 1000));
 
             if (!g.has_fusion) continue;
 

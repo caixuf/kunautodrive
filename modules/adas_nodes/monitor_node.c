@@ -1627,8 +1627,10 @@ static void export_dashboard_json(void) {
      * 这里把 degrade 等级/原因码（稳定字符串）+ 逐节点心跳健康导出到
      * metrics.degrade，让 Black-box 门禁能按名字断言。 */
     {
-        const int64_t now_ms = (int64_t)(clock_now_us() / 1000ULL);
-        const DegradeState* ds = degrade_global_state();
+        const int64_t now_ms = (int64_t)(clock_now_monotonic_wall_us() / 1000ULL); /* 与 supervisor 心跳同一时基 */
+        DegradeState ds_snap;
+        degrade_snapshot(&ds_snap);  /* 自洽投影，证据面不撕裂 */
+        const DegradeState* ds = &ds_snap;
         const int lvl = (int)ds->degrade_level;
         cJSON* dg = cJSON_AddObjectToObject(metrics, "degrade");
         cJSON_AddNumberToObject(dg, "level", lvl);
@@ -1650,6 +1652,8 @@ static void export_dashboard_json(void) {
             cJSON_AddNumberToObject(jo, "age_ms", (double)nodes[i].age_ms);
             cJSON_AddBoolToObject(jo, "timed_out", nodes[i].timed_out);
             cJSON_AddBoolToObject(jo, "lost", nodes[i].lost);
+            cJSON_AddBoolToObject(jo, "expected", nodes[i].expected);
+            cJSON_AddBoolToObject(jo, "seen", nodes[i].seen);
             cJSON_AddItemToArray(jnodes, jo);
         }
         cJSON_AddNumberToObject(dg, "timed_out_count", timed_out_count);
@@ -2699,8 +2703,12 @@ static int monitor_execute(TaskBase* task) {
                 if (state_index >= 0)
                     g.pem_health_state[state_index].status = health[i].status;
             }
-            degrade_supervisor_tick(now_us / 1000);
-            DegradeState* degrade = degrade_global_state();
+            /* 判死权威 tick：本分支与主循环分支互斥（本分支 continue），
+             * 每周期恰好 tick 一次，不是双 tick。契约见 degrade_ladder.h。 */
+            degrade_supervisor_tick((int64_t)(clock_now_monotonic_wall_us() / 1000));
+            DegradeState degrade_snap;
+            degrade_snapshot(&degrade_snap);  /* 跃迁判定与证据同代自洽 */
+            DegradeState* degrade = &degrade_snap;
             if (degrade->degrade_level != g.pem_last_degrade_level ||
                 degrade->degrade_reason != g.pem_last_degrade_reason) {
                 double values[8] = {
@@ -2915,8 +2923,9 @@ static int monitor_execute(TaskBase* task) {
         /* 收集并导出仪表盘 JSON */
         export_dashboard_json();
 
-        /* §11.2: degrade supervisor tick — 检查各节点心跳超时，自动递进降级 */
-        degrade_supervisor_tick(clock_now_us() / 1000);
+        /* §11.2: degrade supervisor tick — 检查各节点心跳超时，自动递进降级。
+         * 与 PEM 分支的 tick 互斥（那边 continue），每周期恰好一次。 */
+        degrade_supervisor_tick((int64_t)(clock_now_monotonic_wall_us() / 1000));
 
         /* Publish stats via IPC bridge for flowmond */
         if (g.stats_ch) {
@@ -2982,9 +2991,40 @@ static const char* s_outputs[] = { "pem/degrade_event", NULL };
 
 static NodePlugin s_plugin;
 
+/* R6 身份锁 + 期望注册表：本 monitor 实例 claim 的 token 与登记的
+ * 期望节点名，cleanup 时只释放/撤销自己那一份——被拒的双 monitor
+ * 无 token、无登记，清不掉在跑一方的声明与期望表。 */
+static uint64_t s_tick_period_token;
+static char s_expected_nodes[DEGRADE_MAX_NODES][DEGRADE_NODE_NAME_LEN];
+static uint64_t s_expected_tokens[DEGRADE_MAX_NODES];
+static int s_expected_node_count;
+
+/* 释放本 monitor 自己 claim 的 tick 周期声明与期望登记份额并清零
+ * 静态槽（R8）。cleanup 与 init 共用：重复 init 未 cleanup 时旧
+ * token 若被新 claim 直接覆写，旧份额永久泄漏（期望表摘不掉、
+ * 周期声明占槽），count 追加还会让清单越滚越长。init 先释放
+ * 既有份额再重新登记，静态槽与所有权宣称对齐。 */
+static void monitor_release_degrade_claims(void) {
+    if (s_tick_period_token != 0) {
+        degrade_supervisor_release_tick_period_ms(s_tick_period_token);
+        s_tick_period_token = 0;
+    }
+    for (int i = 0; i < s_expected_node_count; i++) {
+        if (s_expected_tokens[i] != 0) {
+            degrade_supervisor_release_expected_node(
+                s_expected_nodes[i], s_expected_tokens[i]);
+            s_expected_tokens[i] = 0;
+        }
+    }
+    s_expected_node_count = 0;
+}
+
 static int monitor_init(MessageBus* bus, Transport* transport,
                         DiscoveryManager* discovery, Scheduler* scheduler,
                         const char* params_json) {
+    /* 重复 init（未 cleanup）先释放上一轮自己的 degrade claim
+     * 份额并清零清单槽，防 token 覆写泄漏、清单追加（R8）。 */
+    monitor_release_degrade_claims();
     memset(&g, 0, sizeof(g));
     g.route_lane  = -1;  /* N 车道语义：-1=无导航目标，0=最左车道（有效） */
     g.bus         = bus;
@@ -3048,6 +3088,30 @@ static int monitor_init(MessageBus* bus, Transport* transport,
                 g.frequency_hz = item->valuedouble;
                 g.frequency_configured = true;
             }
+            if ((item = cJSON_GetObjectItem(root,
+                                            "expected_heartbeat_nodes")) &&
+                cJSON_IsArray(item)) {
+                /* 期望节点清单由 pipeline 配置给出（各 pipeline 在场
+                 * 节点不同，不写死代码）。只收字符串、超表/非法项
+                 * 出声不静默吞。登记动作在参数定稿后统一做。 */
+                int n_items = cJSON_GetArraySize(item);
+                for (int i = 0; i < n_items; i++) {
+                    cJSON* entry = cJSON_GetArrayItem(item, i);
+                    if (!cJSON_IsString(entry) ||
+                        entry->valuestring[0] == '\0' ||
+                        strlen(entry->valuestring) >=
+                            DEGRADE_NODE_NAME_LEN ||
+                        s_expected_node_count >= DEGRADE_MAX_NODES) {
+                        LOG_WARN("monitor",
+                                 "expected_heartbeat_nodes[%d] invalid "
+                                 "or table full — NOT watched", i);
+                        continue;
+                    }
+                    snprintf(s_expected_nodes[s_expected_node_count++],
+                             DEGRADE_NODE_NAME_LEN, "%s",
+                             entry->valuestring);
+                }
+            }
             if ((item = cJSON_GetObjectItem(root, "rotate_sec")) &&
                 cJSON_IsNumber(item) && item->valuedouble >= 1.0) {
                 g.pem_rotate_sec = (uint64_t)item->valuedouble;
@@ -3092,6 +3156,58 @@ static int monitor_init(MessageBus* bus, Transport* transport,
         }
     }
     if (g.embedded_mode && !g.frequency_configured) g.frequency_hz = 1.0;
+
+    /* 向判死权威声明 tick 周期（R4）：稀疏门相对声明周期判定。
+     * embedded 默认 1Hz tick 间隔 1000ms > 500ms 门下限，不声明则
+     * 自动恢复健康窗每 tick 重置、心跳类 L1/L2 永不自动恢复。 */
+    {
+        int64_t period_ms = (int64_t)(1000.0 / g.frequency_hz + 0.5);
+        int64_t gate_ms = 0;
+        s_tick_period_token = degrade_supervisor_claim_tick_period_ms(
+            period_ms, &gate_ms);
+        if (s_tick_period_token == 0) {
+            /* 单所有者冲突：已有声明（双 monitor/重复 init 未 cleanup）
+             * 保留原值，本声明被拒且无 token——cleanup 时也不会
+             * 清掉在跑一方的声明（R6 身份锁）。出声，不假装成功。 */
+            LOG_WARN("monitor",
+                     "degrade supervisor tick period %lldms REJECTED: "
+                     "%lldms already declared, keeping existing",
+                     (long long)period_ms,
+                     (long long)degrade_supervisor_declared_tick_period_ms());
+        } else {
+            LOG_INFO("monitor",
+                     "degrade supervisor tick period claimed: %lldms "
+                     "(sparse gate %lldms)",
+                     (long long)period_ms, (long long)gate_ms);
+        }
+    }
+    /* 期望节点注册表（R6 第二块）：从未启动/启动即崩的节点从此
+     * 可见判死，不再假健康。未配置清单必须出声——盲区不能静默。 */
+    if (s_expected_node_count == 0) {
+        LOG_WARN("monitor",
+                 "no expected_heartbeat_nodes configured: nodes that "
+                 "never start are invisible to the degrade supervisor");
+    } else {
+        const int64_t now_ms =
+            (int64_t)(clock_now_monotonic_wall_us() / 1000ULL);
+        int registered = 0;
+        for (int i = 0; i < s_expected_node_count; i++) {
+            s_expected_tokens[i] =
+                degrade_supervisor_claim_expected_node(
+                    s_expected_nodes[i], now_ms);
+            if (s_expected_tokens[i] != 0)
+                registered++;
+            else
+                LOG_WARN("monitor",
+                         "expected node '%s' registration FAILED — "
+                         "not watched", s_expected_nodes[i]);
+        }
+        LOG_INFO("monitor",
+                 "expected heartbeat nodes registered: %d/%d "
+                 "(startup grace %dms)",
+                 registered, s_expected_node_count,
+                 DEGRADE_EXPECTED_STARTUP_GRACE_MS);
+    }
 
     /* 创建 state_file 目录 */
     {
@@ -3263,6 +3379,10 @@ static void monitor_cleanup(void) {
      * 返回 0），随后释放 TaskBase 资源。sysmon / IPC 通道 / remote_stats_mutex
      * 与 taskbase 无关，保持原有清理流程不变。 */
     task_stop(&g.taskbase);
+    /* 凭 token 释放自己的 tick 周期声明、撤销自己登记的期望节点：
+     * 被拒的双 monitor 无 token/无登记，cleanup 动不了在跑一方。
+     * stop 不清——stop 后直接 start 时声明与期望表仍须生效。 */
+    monitor_release_degrade_claims();
     task_base_destroy(&g.taskbase);
     /* close 传播（⑯ R6）：只在 embedded PEM 真打开时 close 并查
      * 返回值；旧实现无条件 close（未打开时对零初始化结构调用）

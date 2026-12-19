@@ -48,6 +48,14 @@ typedef enum {
     HEALTH_ERROR    = 3,  /**< 错误 */
 } HealthStatus;
 
+/* 展示新鲜度阈值（非判死）：health 面只做展示/诊断，节点存活判死
+ * 的单一权威是 degrade_ladder 的 DEGRADE_HB_*。时基 monotonic 墙钟，
+ * 仿真暂停时展示年龄继续走，不许冻结装新鲜。波6对账：health.c
+ * 实际窗口引 ⑦ monitor_freshness.h 的 MONITOR_HEALTH_STALE_SEC /
+ * MONITOR_HEALTH_ERROR_WINDOW_SEC 单源表（各 5s，与本宏同值）；
+ * 本宏保留为 ③ 展示口径命名，不得与该表漂移。 */
+#define HEALTH_DISPLAY_STALE_US 5000000ULL
+
 /* ── 节点健康快照 ────────────────────────────────────────── */
 
 #define HEALTH_MAX_NODES 32

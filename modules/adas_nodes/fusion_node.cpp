@@ -95,7 +95,11 @@ struct FusionContext {
     bool     has_prev_lidar_z{false};
     double   prev_lidar_z{0};
     double   fused_z{0}, fused_grade{0};
-    double   disagree_s{0};
+    /* 定位去抖/恢复迟滞墙钟状态机（R3 建、R4 抽到
+     * localization_integrity 可测）：稀疏评估只重置健康侧、不重置
+     * 不一致侧——旧版两边都重置，融合环过载 <2Hz 时 critical 每
+     * 600ms 观测一次永远攒不满 dwell，越卡越不降级（fail-open）。 */
+    LocDegradeDwell loc_dwell{};
     uint32_t loc_assess_count{0};
     /* 各源**到达**时刻（不是消息内时间戳）：用于判"该源是否还在送数据"，
      * 即陈旧检测。源停了就是停了，与它最后一次报的时间无关。 */
@@ -116,6 +120,23 @@ struct FusionContext {
 };
 
 FusionContext g;
+
+/* 定位降级升级/恢复统一裁决（主分支与全源丢失分支共用，R3；
+ * 去抖状态机 R4 抽到 localization_integrity 并单测稀疏评估）：
+ * critical 持续 LOC_DISAGREE_DWELL_S 升级；非 critical（含 indoor
+ * 健康豁免）持续 LOC_RECOVERY_DWELL_S（与升级同源）才恢复，且只清
+ * 自己触发的 localization。 */
+static void loc_degrade_assess(bool critical, bool indoor_slam_healthy) {
+    const uint64_t now_us = clock_now_monotonic_wall_us();
+    const LocDwellAction action = loc_degrade_dwell_assess(
+        &g.loc_dwell, critical, indoor_slam_healthy, now_us);
+    if (action == LOC_DWELL_ESCALATE) {
+        degrade_set_level(DEGRADE_L2, DEGRADE_REASON_LOCALIZATION);
+    } else if (action == LOC_DWELL_RECOVER) {
+        degrade_recover_reason(DEGRADE_REASON_LOCALIZATION,
+                               (int64_t)(now_us / 1000));
+    }
+}
 
 /* ── Topic 订阅回调 ──────────────────────────────────────────── */
 /* 仅 push 到 MessageBuffer；协程的 select_for 内部订阅负责唤醒，无需 cond_signal。 */
@@ -173,7 +194,7 @@ protected:
             if (should_stop()) break;
 
             /* §11.2: heartbeat 上报 — monitor_node 的 degrade_supervisor_tick 据此检测超时 */
-            degrade_supervisor_record_heartbeat("fusion_node", clock_now_us() / 1000);
+            degrade_supervisor_record_heartbeat("fusion_node", (int64_t)(clock_now_monotonic_wall_us() / 1000));
 
             const Message* lidar_msg = message_buffer_latest(lidar_buf_);
 
@@ -220,15 +241,9 @@ protected:
                     loc.cov_trace = tr0;
                     localization_assess(&loc);
 
-                    /* 去抖后升级：连续 critical 累计 >= 1s（20Hz 融合节拍）*/
-                    if (loc.critical) {
-                        g.disagree_s += 1.0 / 20.0;
-                        if (localization_should_escalate(g.disagree_s)) {
-                            degrade_set_level(DEGRADE_L2, DEGRADE_REASON_LOCALIZATION);
-                        }
-                    } else {
-                        g.disagree_s = 0.0;
-                    }
+                    /* 墙钟去抖/恢复迟滞与主分支共用裁决（含非 critical
+                     * 时的恢复，旧版此分支只累计不恢复）。 */
+                    loc_degrade_assess(loc.critical, false);
 
                     double x0, y0, v0, h0, yr0, d0[5];
                     ekf_fusion_get_state(ekf_, &x0, &y0, &v0, &h0, &yr0);
@@ -435,7 +450,7 @@ protected:
 
             const uint64_t fusion_now_us = clock_now_monotonic_wall_us();
             const bool gps_stale = (!g.has_gps_ts) ||
-                (fusion_now_us > g.gps_ts_us && (fusion_now_us - g.gps_ts_us) > 500000ULL);
+                (fusion_now_us > g.gps_ts_us && (fusion_now_us - g.gps_ts_us) > (uint64_t)(LOC_SOURCE_STALE_MS * 1000.0));
             const bool slam_indoor = (lidar->z < -1.5f) || (!gps && gps_stale);
 
             /* ── GPS 速度/航向更新（室内 GNSS 拒止时退化为 LiDAR 扫描匹配里程计） ── */
@@ -586,20 +601,10 @@ protected:
              * 地下/隧道 SLAM_INDOOR 模式且 LiDAR 正常时，GPS 拒止属正常工况，不触发定位降级。 */
             const bool indoor_slam_healthy =
                 slam_indoor && lidar && !ekf_->diverged &&
-                loc.lidar_age_ms >= 0.0 && loc.lidar_age_ms <= 500.0;
-            if (loc.critical && !indoor_slam_healthy) {
-                g.disagree_s += (lidar ? 1.0 : 0.0) / 20.0;   /* 融合节拍 20Hz */
-                if (localization_should_escalate(g.disagree_s)) {
-                    degrade_set_level(DEGRADE_L2, DEGRADE_REASON_LOCALIZATION);
-                }
-            } else {
-                g.disagree_s = 0.0;
-                const DegradeState* ds = degrade_global_state();
-                if (ds && ds->degrade_level > DEGRADE_L0 &&
-                    ds->degrade_reason == DEGRADE_REASON_LOCALIZATION) {
-                    degrade_clear();
-                }
-            }
+                loc.lidar_age_ms >= 0.0 &&
+                loc.lidar_age_ms <= LOC_SOURCE_STALE_MS;
+            /* 墙钟去抖/恢复迟滞统一裁决（阈值单源 localization_integrity.h）。 */
+            loc_degrade_assess(loc.critical, indoor_slam_healthy);
 
             /* ── 发布融合结果 (cJSON + 世界坐标) ── */
             cJSON* root = cJSON_CreateObject();

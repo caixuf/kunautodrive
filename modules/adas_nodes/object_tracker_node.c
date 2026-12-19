@@ -205,7 +205,7 @@ static int tracker_execute(TaskBase* task) {
     while (!task->should_stop) {
         /* L3-P2 看门狗：跟踪层掉线 → 障碍物列表陈旧，属感知链。 */
         degrade_supervisor_record_heartbeat("object_tracker_node",
-                                            (int64_t)(clock_now_us() / 1000));
+                                            (int64_t)(clock_now_monotonic_wall_us() / 1000));
         usleep((unsigned long)period_us);
         if (task->should_stop) break;
 

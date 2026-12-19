@@ -398,7 +398,7 @@
           }
         }
       ],
-      "params": "{\"mode\":\"production\",\"rotate_sec\":300,\"rotate_mb\":100,\"retain_segments\":96,\"retain_mb\":1024}"
+      "params": "{\"mode\":\"production\",\"rotate_sec\":300,\"rotate_mb\":100,\"retain_segments\":96,\"retain_mb\":1024,\"expected_heartbeat_nodes\":[\"control_node\",\"fusion_node\",\"safety_control_node\"]}"
     },
     {
       "name": "pem_collector",

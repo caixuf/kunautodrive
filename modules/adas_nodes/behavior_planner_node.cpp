@@ -1077,7 +1077,7 @@ protected:
             /* L3-P2 看门狗：行为决策层掉线表现为"该变道不变道"这种静默退化，
              * 没有降级信号就无从发现。 */
             degrade_supervisor_record_heartbeat("behavior_planner_node",
-                                                (int64_t)(clock_now_us() / 1000));
+                                                (int64_t)(clock_now_monotonic_wall_us() / 1000));
             uint64_t t_start = clock_now_us();
 
             /* 等待感知数据就绪 */

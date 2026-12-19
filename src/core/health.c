@@ -103,7 +103,7 @@ void health_heartbeat(const char* name) {
     pthread_mutex_lock(&g_health.mutex);
     HealthEntry* e = find_entry(name);
     if (e) {
-        e->last_heartbeat_us = clock_now_us();
+        e->last_heartbeat_us = clock_now_monotonic_wall_us();
         e->total_cycles++;
     }
     pthread_mutex_unlock(&g_health.mutex);
@@ -129,7 +129,7 @@ void health_record_error(const char* name, const char* err_msg) {
     HealthEntry* e = find_entry(name);
     if (e) {
         e->error_count++;
-        e->last_error_time_us = clock_now_us();
+        e->last_error_time_us = clock_now_monotonic_wall_us();
         if (err_msg) snprintf(e->last_error, sizeof(e->last_error), "%s", err_msg);
     }
     pthread_mutex_unlock(&g_health.mutex);
@@ -150,7 +150,7 @@ int health_get_all(HealthSnapshot* out, int max_count) {
     int n = g_health.count;
     if (n > max_count) n = max_count;
 
-    uint64_t now = clock_now_us();
+    uint64_t now = clock_now_monotonic_wall_us();
     for (int i = 0; i < n; i++) {
         HealthEntry* e = &g_health.entries[i];
         HealthSnapshot* s = &out[i];
@@ -165,7 +165,12 @@ int health_get_all(HealthSnapshot* out, int max_count) {
 
         /* 延迟统计 */
         if (e->latency_count > 0) {
-            s->avg_latency_us = e->latency_total / e->latency_count;
+            /* 窗口均值：旧版 latency_total（全时累计）/ latency_count
+             * （封顶 256），样本超 256 后 avg 单调虚高、永久 DEGRADED。 */
+            uint64_t window_sum = 0;
+            for (uint32_t j = 0; j < e->latency_count; j++)
+                window_sum += e->latency_history[j];
+            s->avg_latency_us = window_sum / e->latency_count;
 
             uint64_t sorted[HL_HISTORY_SIZE];
             uint32_t start = (e->latency_head + HL_HISTORY_SIZE - e->latency_count)
@@ -178,11 +183,16 @@ int health_get_all(HealthSnapshot* out, int max_count) {
         }
 
         /* 状态判定 */
-        if (e->error_count > 0 &&
+        /* 波6语义合并：窗口阈值取 ⑦ monitor_freshness 单源表
+         * （error/stale 分开命名，与 ③ 判死正交的展示口径）；
+         * 时基回拨守卫取 ③（now 早于戳不许无符号下溢装新鲜/
+         * 装错误）。HEALTH_DISPLAY_STALE_US 与 stale 窗口同值，
+         * 见 health.h 对账注释。 */
+        if (e->error_count > 0 && now >= e->last_error_time_us &&
             now - e->last_error_time_us <
                 (uint64_t)MONITOR_HEALTH_ERROR_WINDOW_SEC * 1000000ULL) {
             s->status = HEALTH_ERROR;
-        } else if (e->last_heartbeat_us == 0 ||
+        } else if (e->last_heartbeat_us == 0 || now < e->last_heartbeat_us ||
                    now - e->last_heartbeat_us >
                        (uint64_t)MONITOR_HEALTH_STALE_SEC * 1000000ULL) {
             s->status = HEALTH_STALE;
@@ -201,16 +211,23 @@ int health_get_all(HealthSnapshot* out, int max_count) {
 
 int health_get(const char* name, HealthSnapshot* out) {
     if (!name || !out) return -1;
-    HealthSnapshot snap[1];
-    if (health_get_all(snap, 1) <= 0) return -1;
-    if (strcmp(snap[0].name, name) != 0) return -1;
-    *out = snap[0];
-    return 0;
+    /* 旧实现只取第 1 条快照比名字，非首位节点永远查不到（审计 H1）。 */
+    HealthSnapshot snaps[HEALTH_MAX_NODES];
+    int n = health_get_all(snaps, HEALTH_MAX_NODES);
+    for (int i = 0; i < n; i++) {
+        if (strcmp(snaps[i].name, name) == 0) {
+            *out = snaps[i];
+            return 0;
+        }
+    }
+    return -1;
 }
 
 bool health_is_all_ok(void) {
     HealthSnapshot snaps[HEALTH_MAX_NODES];
     int n = health_get_all(snaps, HEALTH_MAX_NODES);
+    /* 空表不是"全部健康"，是"没人上报"——旧实现返回 true 是假绿（H2）。 */
+    if (n <= 0) return false;
     for (int i = 0; i < n; i++) {
         if (snaps[i].status != HEALTH_OK) return false;
     }
