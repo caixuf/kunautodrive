@@ -4,7 +4,7 @@
 
 #include "perception_points.h"
 #include "perception_contract.h"  /* intensity/z 消费域单源（R5/R6） */
-#include "cluster_class_map.h"
+#include "cluster_obstacle.h"  /* R19 三簇出口共用转换 */
 #include "road_geometry.h"
 
 #include <math.h>
@@ -164,6 +164,41 @@ static int fragment_merge_inplace(ClusterBounds* cs, int n) {
     return n;
 }
 
+/* R19 lane 回调上下文：车体系簇中心 → 世界 y → 车道索引
+ * （最左 = 0，最右 = lc-1），反查走 road_geometry.h
+ * （含单向路 side_offset）与 planning/behavior 同源。
+ * pose/wy 不可用 lane_id=-1 + AUX 显形，不回默认位姿
+ * 伪造归属（R17 wy 有限门：簇中心巨值使 wy 非有限/
+ * 超量级时强转前封 UB）。 */
+typedef struct {
+    const PerceptionFramePose* pose;
+    int    lane_count;
+    double lane_width;
+    int    geo_ok;
+    int    pose_ok;
+    double cos_heading;
+    double sin_heading;
+} PerceptionLaneCtx;
+
+static int perception_cluster_lane_id(const ClusterBounds* cb,
+                                      int cluster_index, void* ctx,
+                                      float* world_y_out,
+                                      int* aux_stale_out) {
+    (void)cluster_index;
+    const PerceptionLaneCtx* c = (const PerceptionLaneCtx*)ctx;
+    const double wy = c->pose->ego_y + (double)cb->cx * c->sin_heading +
+                      (double)cb->cy * c->cos_heading;
+    const int wy_ok = c->pose_ok && isfinite(wy) &&
+                      fabs(wy) <= 1000000.0;
+    if (world_y_out) *world_y_out = wy_ok ? (float)wy : 0.0f;
+    if (aux_stale_out) *aux_stale_out = wy_ok ? 0 : 1;
+    if (!wy_ok) return -1;
+    return lane_idx_from_y(
+        wy, c->lane_count, c->lane_width, 0.0,
+        lane_group_side_offset(c->lane_count, c->lane_width,
+                               c->geo_ok ? c->pose->road_oneway : 0));
+}
+
 uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
                                           int n_clusters,
                                           const PerceptionFramePose* pose,
@@ -235,7 +270,9 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
          * 不毒化整帧、也不静默；碎片合并后产出另过
          * 全字段域纵深复验。 */
         const ClusterBounds* c = &clusters[ci];
-        if (!perception_cluster_domain_ok(
+        if (cluster_class_value(c) < (int)CLS_UNKNOWN ||
+            cluster_class_value(c) > (int)CLS_CYCLIST ||
+            !perception_cluster_domain_ok(
                 c->cx, c->cy, c->width, c->length,
                 c->confidence, c->min_z, c->max_z,
                 c->point_count)) {
@@ -254,72 +291,46 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
                                   PERCEPTION_DEGRADED_TRUNCATED);
     n_merged = fragment_merge_inplace(merged, n_merged);
 
-    uint32_t n = 0;
-    for (int ci = 0; ci < n_merged && n < PERCEPTION_MAX_OBSTACLES; ci++) {
-        const ClusterBounds* cb = &merged[ci];
-
-        Obstacle* ob = &out->obstacles[n];
-        ob->id    = (uint32_t)(pose->frame_id * 100u + (uint32_t)ci);
-        ob->x     = cb->cx;   /* 车体系：x 前 */
-        ob->y     = cb->cy;   /* 车体系：y 左 */
-        ob->z     = cb->min_z + (float)mount_eff;
-        ob->width  = cb->width;
-        ob->length = cb->length;
-        ob->confidence = cb->confidence;
-        ob->type  = cluster_class_to_obs_type(cb->cls);
-        {
-            const float dz_span = cb->max_z - cb->min_z;
-            ob->height = (dz_span > 0.08f) ? dz_span
-                       : ((ob->type == OBJ_TYPE_PEDESTRIAN) ? 1.7f :
-                          (ob->type == OBJ_TYPE_VEHICLE)    ? 1.5f : 1.0f);
-        }
-        ob->heading = 0.0f;
-        /* 速度由 object_tracker 的 KF 跨帧关联提供，这里恒 0 */
-
-        /* lane_id：车体系簇中心 → 世界 y → 车道索引（最左 = 0，最右 = lc-1）。
-         * 车体→世界：dy = rx·sin(h) + ry·cos(h)。
-         * 反查统一走 road_geometry.h（含单向路 side_offset），与 planning/behavior 同源。 */
-        /* R17 wy 有限门纵深：pose 已验但簇中心巨值
-         * 仍可使 wy 非有限/超量级，强转前封 UB，
-         * lane_id=-1 + AUX 位显形（同 pose 不可用）。 */
-        const double wy = pose->ego_y + (double)cb->cx * sh + (double)cb->cy * ch;
-        const int wy_ok = pose_ok && isfinite(wy) &&
-                          fabs(wy) <= 1000000.0;
-        ob->lane_id = wy_ok
-            ? (int8_t)lane_idx_from_y(
-                  wy, lc, lw, 0.0,
-                  lane_group_side_offset(lc, lw,
-                                         geo_ok ? pose->road_oneway : 0))
-            : (int8_t)-1;
-        /* R18 产出全字段域纵深：碎片合并后尺寸/z 跨度
-         * 可超单簇门（并集占地、z 并集），产出
-         * Obstacle 过 perception_obstacle_fields_
-         * domain_ok 单源复验，与 radar 产出/bev_post
-         * 出口同口径；超域逐个丢弃计数显形。world_y
-         * 只在 wy 可用时入账（pose 不可用已 AUX +
-         * lane_id=-1 显形，不连带丢弃目标）。 */
-        if (!perception_obstacle_fields_domain_ok(
-                ob->x, ob->y, ob->vx, ob->vy,
-                ob->width, ob->length, ob->confidence,
-                wy_ok ? (float)wy : 0.0f,
-                ob->z, ob->height, ob->heading,
-                ob->type, ob->lane_id,
-                ob->obs_lane_match_hint)) {
-            if (out->dropped_nonfinite < UINT32_MAX)
-                out->dropped_nonfinite++;
-            out->degraded = (uint8_t)(out->degraded |
-                                      PERCEPTION_DEGRADED_PARTIAL_DROP);
-            if (!wy_ok)
-                out->degraded = (uint8_t)(out->degraded |
-                                          PERCEPTION_DEGRADED_AUX_STALE);
-            memset(ob, 0, sizeof(*ob));  /* 拒绝槽位不留残值 */
-            continue;
-        }
-        if (!wy_ok)
-            out->degraded = (uint8_t)(out->degraded |
-                                      PERCEPTION_DEGRADED_AUX_STALE);
-        n++;
+    /* R19 转换本体走 cluster_obstacle.h 单源（与
+     * lidar_driver/stereo 同一转换同门）：簇值域复验
+     * + cls 枚举域 + 产出全字段域纵深，超域逐簇丢弃
+     * 计数。point_count 上限在此为碎片并集求和的
+     * 溢出守卫（输入簇已过 2048 帧容量预门，合并后
+     * 点数为碎片和），故传 ABS_MAX；其余字段域与
+     * 输入面逐字同口径。 */
+    PerceptionLaneCtx lane_ctx;
+    lane_ctx.pose = pose;
+    lane_ctx.lane_count = lc;
+    lane_ctx.lane_width = lw;
+    lane_ctx.geo_ok = geo_ok;
+    lane_ctx.pose_ok = pose_ok;
+    lane_ctx.cos_heading = ch;
+    lane_ctx.sin_heading = sh;
+    ClusterObstacleOptions opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.frame_id = pose->frame_id;
+    opt.max_obstacles = (int)PERCEPTION_MAX_OBSTACLES;
+    opt.min_point_count = 3;
+    opt.point_count_max = PERCEPTION_CLUSTER_POINT_COUNT_ABS_MAX;
+    opt.z_offset_m = mount_eff;
+    opt.default_height_m = 0.0f;  /* 按 type 默认高 */
+    opt.lane_fn = perception_cluster_lane_id;
+    opt.lane_ctx = &lane_ctx;
+    ClusterObstacleStats cstats;
+    const uint32_t n = cluster_obstacles_convert(
+        merged, n_merged, &opt, out, &cstats);
+    if (cstats.dropped > 0) {
+        const uint32_t room = UINT32_MAX - out->dropped_nonfinite;
+        out->dropped_nonfinite +=
+            cstats.dropped < room ? cstats.dropped : room;
+        out->degraded = (uint8_t)(out->degraded |
+                                  PERCEPTION_DEGRADED_PARTIAL_DROP);
     }
-    out->count = n;
+    if (cstats.truncated > 0)
+        out->degraded = (uint8_t)(out->degraded |
+                                  PERCEPTION_DEGRADED_TRUNCATED);
+    if (cstats.aux_stale)
+        out->degraded = (uint8_t)(out->degraded |
+                                  PERCEPTION_DEGRADED_AUX_STALE);
     return n;
 }

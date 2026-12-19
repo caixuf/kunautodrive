@@ -808,15 +808,24 @@ static inline int perception_obstacle_fields_domain_ok(
  * confidence [0,1]、z 跨度 <=det height 帽、min_z
  * 须使产出 z=min_z+mount（mount 域 [0,10]，与
  * perception params lidar_height_m 同口径）可能落入
- * z 消费域。point_count 上限为点云容量 2048（簇
- * 只能来自一帧点云，超域值碎片并集求和可溢出）。
- * 产出 Obstacle 另过全字段域纵深（合并后复验）。 */
+ * z 消费域。point_count 上限为本出口一帧点云容量
+ * （簇只能来自一帧点云，超域值碎片并集求和可溢出）：
+ * perception 云容量 2048 是默认口径，lidar_driver
+ * 缓冲可到 20000、stereo 缓冲 4000，三出口帧容量
+ * 不同，point_count 上限按出口帧容量参数化
+ * （perception_cluster_domain_ok_ex），判定本体只
+ * 写一份；上限本身须在 [3, DBSCAN 输入容量
+ * 131072] 内，调用方传巨值不得把上限架空。
+ * 产出 Obstacle 另过全字段域纵深（合并后复验）。
+ * R19 三簇出口（perception/lidar_driver/stereo）
+ * 共用 cluster_obstacle.h 同一转换过本判定。 */
 #define PERCEPTION_LIDAR_MOUNT_MAX_M 10.0
 #define PERCEPTION_CLUSTER_POINT_COUNT_MAX 2048
-static inline int perception_cluster_domain_ok(
+#define PERCEPTION_CLUSTER_POINT_COUNT_ABS_MAX 131072
+static inline int perception_cluster_domain_ok_ex(
         float cx, float cy, float width, float length,
         float confidence, float min_z, float max_z,
-        int point_count) {
+        int point_count, int point_count_max) {
     const int size_ok =
         (width == 0.0f && length == 0.0f) ||
         (width > 0.0f && width <= PERCEPTION_DET_WIDTH_MAX_M &&
@@ -836,7 +845,18 @@ static inline int perception_cluster_domain_ok(
                         (float)PERCEPTION_LIDAR_MOUNT_MAX_M &&
            min_z <= PERCEPTION_Z_MAX_M &&
            point_count >= 3 &&
-           point_count <= PERCEPTION_CLUSTER_POINT_COUNT_MAX;
+           point_count_max >= 3 &&
+           point_count_max <=
+               PERCEPTION_CLUSTER_POINT_COUNT_ABS_MAX &&
+           point_count <= point_count_max;
+}
+static inline int perception_cluster_domain_ok(
+        float cx, float cy, float width, float length,
+        float confidence, float min_z, float max_z,
+        int point_count) {
+    return perception_cluster_domain_ok_ex(
+        cx, cy, width, length, confidence, min_z, max_z,
+        point_count, PERCEPTION_CLUSTER_POINT_COUNT_MAX);
 }
 /* R15 雷达量测入口值域单源：bus 注入帧与 sensor_model
  * 生产帧同门。range 须在 [0.5, min(range_max, det xy 帽)]

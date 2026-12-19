@@ -53,7 +53,7 @@
 #include "adas_msgs_gen.h"
 #include "serial_port.h"
 #include "dbscan_cluster.h"
-#include "cluster_class_map.h"
+#include "cluster_obstacle.h"  /* R19 三簇出口共用转换 */
 #include "transport.h"
 #include "discovery.h"
 #include "logger.h"
@@ -284,42 +284,47 @@ static int lidar_execute(TaskBase* task) {
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
         g.clusters_total += (uint64_t)(n_clusters > 0 ? n_clusters : 0);
 
-        /* c. ClusterBounds → ObstacleList（最多 8 个） */
+        /* c. ClusterBounds → ObstacleList（最多 8 个）。
+         * R19 转换走 cluster_obstacle.h 单源，与
+         * perception/stereo 同门：簇值域（半未知尺寸/
+         * confidence/中心/z 跨度量级）+ cls 枚举域 +
+         * 产出全字段域纵深，超域逐簇丢弃计数；域内簇
+         * 超 8 个截断计数。旧口径字段直抄，z=100/大
+         * 跨度/半未知簇直入完好帧 degraded=0。
+         * point_count 上限按本节点点云缓冲容量。 */
         ObstacleList obs_list;
         memset(&obs_list, 0, sizeof(obs_list));
         obs_list.frame_id     = g.frame_id;
         obs_list.timestamp_us = clock_now_us();
 
-        int cnt = 0;
-        for (int i = 0; i < n_clusters && cnt < 8; i++) {
-            const ClusterBounds* cb = dbscan_get_cluster(&g.dbscan, i);
-            if (!cb) continue;
-            Obstacle* o = &obs_list.obstacles[cnt];
-            /* ⑪ dry_run 假障碍物 id 打标，下游可识别非真实检测 */
-            o->id = (uint32_t)(g.frame_id * 100u + (uint32_t)i) |
-                    (g.dry_run ? PERCEPTION_ID_NS_LIDAR_DRY_RUN : 0u);
-            o->x          = cb->cx;
-            o->y          = cb->cy;
-            o->vx         = 0.0f;                  /* 单帧无速度 */
-            o->vy         = 0.0f;
-            o->width      = cb->width;
-            o->length     = cb->length;
-            o->type       = (int8_t)cluster_class_to_obs_type(cb->cls);
-            o->confidence = cb->confidence;
-            o->z          = cb->min_z + 1.8f;
-            o->height     = (cb->max_z - cb->min_z > 0.08f) ? (cb->max_z - cb->min_z) : 1.5f;
-            o->heading    = 0.0f;
-            cnt++;
-        }
-        obs_list.count = (uint32_t)cnt;
+        ClusterObstacleOptions copt;
+        memset(&copt, 0, sizeof(copt));
+        copt.frame_id = g.frame_id;
+        /* dry_run 假障碍物 id 打标，下游可识别非真实检测 */
+        copt.id_namespace =
+            g.dry_run ? PERCEPTION_ID_NS_LIDAR_DRY_RUN : 0u;
+        copt.max_obstacles = 8;
+        copt.min_point_count = 3;
+        copt.point_count_max = g.point_buf_cap;
+        copt.z_offset_m = 1.8;
+        copt.default_height_m = 1.5f;
+        ClusterObstacleStats cstats;
+        /* DBSCAN 簇在实例内连续存放，首簇即数组首地址；
+         * n_clusters<=0 时传 NULL 走确证空帧。 */
+        const ClusterBounds* clusters = (n_clusters > 0)
+            ? dbscan_get_cluster(&g.dbscan, 0) : NULL;
+        int cnt = (int)cluster_obstacles_convert(
+            clusters, n_clusters, &copt, &obs_list, &cstats);
         /* R6 整帧盖章：source=lidar_driver；dry_run 假数据置
          * FAKE_SOURCE 位（与 id 打标、health -1 三面一致）。
-         * 点级坏点账本节点未统计，dropped_nonfinite=0 是
-         * 未统计而非确证零丢，登记后续刀。 */
+         * R19 dropped_nonfinite 为本帧簇级丢弃计数，
+         * TRUNCATED 位随超 8 簇截断显形；点级坏点账
+         * （bad_point_count 累计）仍未入帧账，登记后续刀。 */
         obs_list.source = (uint8_t)PERCEPTION_SOURCE_LIDAR_DRIVER;
-        obs_list.degraded = (uint8_t)perception_degraded_bits(
-            0, g.dry_run, 0, PERCEPTION_TS_OK, 0);
-        obs_list.dropped_nonfinite = 0;
+        obs_list.degraded = (uint8_t)perception_degraded_bits_ex(
+            cstats.dropped, g.dry_run, 0, PERCEPTION_TS_OK, 0,
+            cstats.truncated > 0);
+        obs_list.dropped_nonfinite = cstats.dropped;
         g.obstacles_published += (uint64_t)cnt;
 
         /* d. 序列化 + 发布到 output_topic（默认 perception/obstacles） */

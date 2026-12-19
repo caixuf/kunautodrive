@@ -54,7 +54,7 @@
 #include "node_plugin.h"
 #include "adas_msgs_gen.h"
 #include "dbscan_cluster.h"
-#include "cluster_class_map.h"
+#include "cluster_obstacle.h"  /* R19 三簇出口共用转换 */
 #include "tiny_mlp.h"
 #include "transport.h"
 #include "discovery.h"
@@ -136,6 +136,8 @@ static struct {
     uint32_t dropped_events;          /* 有丢失的帧数（R4 首发必报） */
     uint32_t bad_frame_count;
     uint32_t stale_drop_count;
+    uint32_t truncated_total;  /* R19 超 8 簇截断累计 */
+    uint32_t truncated_events; /* 有截断的帧数 */
     uint64_t last_debug_wall_us;      /* R5 debug 周期发布 */
 
     /* 托管模式：嵌入 TaskBase，由 node_start_managed 派生线程跑 stereo_execute。
@@ -217,6 +219,25 @@ static int classify_depth_cluster(const ClusterBounds* cb,
         OBJ_TYPE_VEHICLE, OBJ_TYPE_PEDESTRIAN, OBJ_TYPE_CYCLIST, OBJ_TYPE_UNKNOWN
     };
     return (int)cls_map[best];
+}
+
+/* R19 共用转换 type 回调：MLP 分类优先，未加载/失败
+ * 返回 -1 回退启发式类映射（转换内单源）。 */
+static int stereo_cluster_type(const ClusterBounds* cb,
+                               int cluster_index, void* ctx) {
+    (void)cluster_index;
+    return classify_depth_cluster(cb, (const StereoFrame*)ctx);
+}
+
+/* min_cluster_size（double 参数）→ 共用转换噪声阈值：
+ * point_count < min_cluster_size 跳过与 point_count <
+ * ceil(min_cluster_size) 等价；非有限/<=3 回下限 3，
+ * 巨值封顶 INT_MAX（全噪声口径与旧比较一致）。 */
+static int stereo_min_point_count(double min_cluster_size) {
+    if (!isfinite(min_cluster_size) || min_cluster_size <= 3.0)
+        return 3;
+    if (min_cluster_size >= 2147483647.0) return 2147483647;
+    return (int)ceil(min_cluster_size);
 }
 
 /* ── 订阅回调：收到 sensor/stereo ─────────────────────────── */
@@ -319,14 +340,15 @@ static void publish_debug_if_due(Transport* transport) {
     if (!perception_debug_due(g.last_debug_wall_us, now_wall_us)) return;
     g.last_debug_wall_us = now_wall_us;
     char dbg[384];
-    int dn = perception_format_debug_json(
+    int dn = perception_format_debug_json_ex(
         dbg, sizeof(dbg), "stereo_vision", g.frame_id, now_wall_us,
         perception_input_fresh(g.last_publish_wall_us, now_wall_us,
                                PERCEPTION_HEALTH_MAX_AGE_US),
         0,
         g.dropped_nonfinite_total, g.dropped_events, g.ts_clamp_count,
         g.ts_missing_count, g.bad_frame_count, g.stale_drop_count,
-        0, 0, 0 /* 无辅助缓存输入，aux 三账恒 0（R9） */);
+        0, 0, 0, /* 无辅助缓存输入，aux 三账恒 0（R9） */
+        g.truncated_total, g.truncated_events);
     if (dn > 0)
         transport_publish(transport, "perception/debug",
                           (const uint8_t*)dbg, (uint32_t)dn + 1u);
@@ -388,7 +410,7 @@ static int stereo_execute(TaskBase* task) {
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
         g.clusters_total += (uint64_t)(n_clusters > 0 ? n_clusters : 0);
 
-        /* 3. ClusterBounds → ObstacleList（最多 8 个，按点数排序取前 8） */
+        /* 3. ClusterBounds → ObstacleList（最多 8 个，R19 共用转换） */
         ObstacleList obs_list;
         memset(&obs_list, 0, sizeof(obs_list));
         obs_list.frame_id     = g.frame_id;
@@ -428,37 +450,53 @@ static int stereo_execute(TaskBase* task) {
                          nonfinite, g.dropped_nonfinite_total);
         }
 
-        int cnt = 0;
-        for (int i = 0; i < n_clusters && cnt < 8; i++) {
-            const ClusterBounds* cb = dbscan_get_cluster(&g.dbscan, i);
-            if (!cb) continue;
-            /* 小聚类视为噪声 */
-            if ((double)cb->point_count < g.min_cluster_size) continue;
-
-            Obstacle* o = &obs_list.obstacles[cnt];
-            o->id         = (uint32_t)(g.frame_id * 100u + (uint32_t)i);
-            o->x          = cb->cx;        /* 聚类中心 X（前向距离） */
-            o->y          = cb->cy;        /* 聚类中心 Y（横向距离） */
-            o->vx         = 0.0f;          /* 单帧无速度 */
-            o->vy         = 0.0f;
-            o->width      = cb->width;
-            o->length     = cb->length;
-            /* Phase 4: MLP 分类器优先,未加载则 fallback 到启发式 */
-            int mlp_type = classify_depth_cluster(cb, &frame);
-            o->type       = (mlp_type >= 0) ? (int8_t)mlp_type
-                            : (int8_t)cluster_class_to_obs_type(cb->cls);
-            o->confidence = cb->confidence;
-            o->z          = cb->min_z;
-            o->height     = (cb->max_z - cb->min_z > 0.08f) ? (cb->max_z - cb->min_z) : 1.5f;
-            o->heading    = 0.0f;
-            cnt++;
+        /* R19 转换走 cluster_obstacle.h 单源，与
+         * perception/lidar 同门：簇值域（DBSCAN 实产
+         * 半未知 w=0/l=3、confidence/中心/z 跨度量级）
+         * + cls 枚举域 + 产出全字段域纵深，超域逐簇
+         * 丢弃计数；域内簇超 8 个截断计数（输入序取
+         * 前 8，旧注释「按点数排序」与实现不符已正）。
+         * point_count 上限按本节点点云缓冲容量。 */
+        ClusterObstacleOptions copt;
+        memset(&copt, 0, sizeof(copt));
+        copt.frame_id = g.frame_id;
+        copt.max_obstacles = 8;
+        copt.min_point_count =
+            stereo_min_point_count(g.min_cluster_size);
+        copt.point_count_max = g.point_buf_cap;
+        copt.z_offset_m = 0.0;
+        copt.default_height_m = 1.5f;
+        copt.type_fn = stereo_cluster_type;
+        copt.type_ctx = &frame;
+        ClusterObstacleStats cstats;
+        const ClusterBounds* clusters = (n_clusters > 0)
+            ? dbscan_get_cluster(&g.dbscan, 0) : NULL;
+        int cnt = (int)cluster_obstacles_convert(
+            clusters, n_clusters, &copt, &obs_list, &cstats);
+        if (cstats.truncated > 0) {
+            g.truncated_total += cstats.truncated;
+            if (perception_warn_due(++g.truncated_events))
+                LOG_WARN("stereo_vision",
+                         "cluster truncation over capacity 8"
+                         " (events=%u) — publishing partial frame",
+                         g.truncated_events);
         }
-        obs_list.count = (uint32_t)cnt;
-        /* R6 整帧盖章：source=stereo，degraded 按本帧丢点/ts。 */
+        if (cstats.dropped > 0) {
+            g.dropped_nonfinite_total += cstats.dropped;
+            if (nonfinite == 0 &&
+                perception_warn_due(++g.dropped_events))
+                LOG_WARN("stereo_vision",
+                         "dropped %u domain-bad cluster(s) this frame"
+                         " (total=%u) — publishing degraded frame",
+                         cstats.dropped, g.dropped_nonfinite_total);
+        }
+        /* R6 整帧盖章：source=stereo，degraded 按本帧
+         * 丢点+簇丢弃/ts/截断组装，dropped 账合并。 */
         obs_list.source = (uint8_t)PERCEPTION_SOURCE_STEREO;
-        obs_list.degraded = (uint8_t)perception_degraded_bits(
-            nonfinite, 0, 0, frame_ts_kind, 0);
-        obs_list.dropped_nonfinite = nonfinite;
+        obs_list.degraded = (uint8_t)perception_degraded_bits_ex(
+            nonfinite + cstats.dropped, 0, 0, frame_ts_kind, 0,
+            cstats.truncated > 0);
+        obs_list.dropped_nonfinite = nonfinite + cstats.dropped;
         g.obstacles_published += (uint64_t)cnt;
 
         /* 4. 序列化 + 发布。cnt==0 也发：确证空帧清跟踪（⑪ 契约）。 */

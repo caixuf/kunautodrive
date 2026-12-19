@@ -32,6 +32,7 @@
 #include "dbscan_cluster.h"
 #include "perception_points.h"
 #include "perception_contract.h"
+#include "cluster_obstacle.h"  /* R19 三簇出口共用转换 */
 #include "pwm_map.h"
 #include "sensor_model_weather.h"
 #include "slam_math.h"
@@ -3723,6 +3724,195 @@ static void test_clusters_domain_r18(void) {
     PASS();
 }
 
+/* R19 type 回调探针：ctx 指向要返回的 type 值。 */
+static int test_cluster_type_fn(const ClusterBounds* cb,
+                                int cluster_index, void* ctx) {
+    (void)cb; (void)cluster_index;
+    return *(const int*)ctx;
+}
+
+static void test_clusters_three_exits_r19(void) {
+    TEST("clusters R19: three exits same gate");
+    ObstacleList out;
+    ClusterObstacleStats st;
+    ClusterBounds good;
+    memset(&good, 0, sizeof(good));
+    good.cx = 20.0f; good.width = 1.8f; good.length = 4.5f;
+    good.min_z = 0.0f; good.max_z = 1.5f;
+    good.point_count = 50; good.confidence = 0.9f;
+    good.cls = CLS_VEHICLE;
+
+    /* stereo 出口口径：上限 8、噪声阈值 8、帧容量 4000 */
+    ClusterObstacleOptions stereo;
+    memset(&stereo, 0, sizeof(stereo));
+    stereo.frame_id = 7;
+    stereo.max_obstacles = 8;
+    stereo.min_point_count = 8;
+    stereo.point_count_max = 4000;
+    stereo.z_offset_m = 0.0;
+    stereo.default_height_m = 1.5f;
+    /* lidar 出口口径：上限 8、噪声阈值 3、帧容量 20000、
+     * z 偏移安装高 1.8 */
+    ClusterObstacleOptions lidar = stereo;
+    lidar.min_point_count = 3;
+    lidar.point_count_max = 20000;
+    lidar.z_offset_m = 1.8;
+
+    /* 干净簇两出口对照：lidar z=min_z+1.8、stereo z=min_z */
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &lidar, &out, &st),
+              1, "lidar clean cluster mapped");
+    ASSERT(st.dropped == 0 && st.truncated == 0 && !st.aux_stale,
+           "lidar clean stats zero");
+    ASSERT_NEAR(out.obstacles[0].z, 1.8, 1e-6, "lidar z offset");
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &stereo, &out, &st),
+              1, "stereo clean cluster mapped");
+    ASSERT_NEAR(out.obstacles[0].z, 0.0, 1e-6, "stereo z no offset");
+
+    /* DBSCAN 实产半未知簇（架构席形态：16 点 x 恒定
+     * 5.0、y -1.5..1.5、eps=0.4 → w=0,l=3）：stereo
+     * 与 lidar 两出口同门拒绝计数，好簇保留。 */
+    Point3D pts[16];
+    for (int i = 0; i < 16; i++) {
+        pts[i].x = 5.0f;
+        pts[i].y = -1.5f + 0.2f * (float)i;
+        pts[i].z = 0.0f;
+        pts[i].intensity = 1.0f;
+    }
+    DbscanCluster db;
+    dbscan_init(&db, 0.4f, 3);
+    dbscan_set_ground_mode(&db, GROUND_REMOVE_NONE);
+    const int ncl = dbscan_run(&db, pts, 16);
+    ASSERT_EQ(ncl, 1, "half-unknown source cluster produced");
+    const ClusterBounds* half = dbscan_get_cluster(&db, 0);
+    ASSERT(half != NULL && half->width == 0.0f &&
+           half->length > 2.9f,
+           "dbscan half-unknown shape w=0 l~3 (w=%.2f l=%.2f)",
+           half ? (double)half->width : -1.0,
+           half ? (double)half->length : -1.0);
+    ClusterBounds pair[2];
+    pair[0] = *half; pair[1] = good;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(pair, 2, &stereo, &out, &st),
+              1, "stereo half-unknown dropped, good kept");
+    ASSERT_EQ(st.dropped, 1, "stereo half-unknown counted");
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(pair, 2, &lidar, &out, &st),
+              1, "lidar half-unknown dropped, good kept");
+    ASSERT_EQ(st.dropped, 1, "lidar half-unknown counted");
+
+    /* lidar 量级面：z=100 / z 跨度 100 / conf=99 /
+     * cls 超域逐簇拒绝计数，好簇保留 */
+    ClusterBounds bad[4];
+    for (int i = 0; i < 4; i++) bad[i] = good;
+    bad[0].min_z = 100.0f; bad[0].max_z = 101.0f;
+    bad[1].min_z = 0.0f;   bad[1].max_z = 100.0f;
+    bad[2].confidence = 99.0f;
+    bad[3].cls = (ClusterClass)99;
+    for (int i = 0; i < 4; i++) {
+        pair[0] = bad[i]; pair[1] = good;
+        memset(&out, 0, sizeof(out));
+        ASSERT_EQ(cluster_obstacles_convert(pair, 2, &lidar, &out, &st),
+                  1, "lidar domain-bad cluster dropped, good kept");
+        ASSERT_EQ(st.dropped, 1, "lidar domain-bad counted");
+        ASSERT(out.obstacles[0].z >= -10.0f &&
+               out.obstacles[0].z <= 60.0f &&
+               out.obstacles[0].height <= 6.0f,
+               "kept obstacle z/height in domain");
+    }
+
+    /* point_count 上限按出口帧容量：stereo 3000 点
+     * 干净簇合法（perception 2048 口径会误杀）、
+     * 4001 超帧容量拒绝；上限参数本身超 ABS 拒绝 */
+    ClusterBounds big = good;
+    big.point_count = 3000;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&big, 1, &stereo, &out, &st),
+              1, "stereo 3000-point cluster within frame capacity");
+    big.point_count = 4001;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&big, 1, &stereo, &out, &st),
+              0, "stereo over-capacity point_count dropped");
+    ASSERT_EQ(st.dropped, 1, "over-capacity counted");
+    ASSERT(perception_cluster_domain_ok_ex(
+               20.0f, 0.0f, 1.8f, 4.5f, 0.9f, 0.0f, 1.5f,
+               3000, 4000),
+           "domain ex frame-capacity boundary");
+    ASSERT(!perception_cluster_domain_ok_ex(
+               20.0f, 0.0f, 1.8f, 4.5f, 0.9f, 0.0f, 1.5f,
+               3000, 1000000),
+           "domain ex cap parameter itself bounded");
+
+    /* 截断显形 + 超容量毒簇不被截断吞：10 好簇
+     * 截断 2；8 好 + 1 半未知 dropped 1 truncated 0 */
+    ClusterBounds many[10];
+    for (int i = 0; i < 10; i++) {
+        many[i] = good;
+        many[i].cx = 10.0f + 3.0f * (float)i;
+    }
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(many, 10, &stereo, &out, &st),
+              8, "stereo cap 8 kept");
+    ASSERT_EQ(st.truncated, 2, "over-cap clusters truncated counted");
+    ASSERT_EQ(st.dropped, 0, "truncation is not drop");
+    many[8].width = 0.0f;  /* 半未知在超容量位 */
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(many, 9, &stereo, &out, &st),
+              8, "cap kept with poison beyond cap");
+    ASSERT_EQ(st.dropped, 1, "poison beyond cap dropped counted");
+    ASSERT_EQ(st.truncated, 0, "poison beyond cap not truncation");
+
+    /* 噪声阈值静默口径不变：pc<阈值半未知不计数 */
+    ClusterBounds noise = good;
+    noise.width = 0.0f; noise.point_count = 5;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&noise, 1, &stereo, &out, &st),
+              0, "stereo sub-threshold cluster noise-skipped");
+    ASSERT_EQ(st.dropped, 0, "noise skip not counted");
+
+    /* type 回调纵深：257 强转回绕形态拒绝、域内覆盖生效 */
+    int type_val = 257;
+    ClusterObstacleOptions with_type = stereo;
+    with_type.type_fn = test_cluster_type_fn;
+    with_type.type_ctx = &type_val;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &with_type, &out, &st),
+              0, "type callback 257 wrap rejected");
+    ASSERT_EQ(st.dropped, 1, "type wrap counted");
+    type_val = OBJ_TYPE_SIGN;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &with_type, &out, &st),
+              1, "type callback in-domain override kept");
+    ASSERT_EQ(out.obstacles[0].type, OBJ_TYPE_SIGN,
+              "type override applied");
+
+    /* z_offset 巨值纵深：按 0 计 + AUX，不产 inf z */
+    ClusterObstacleOptions bad_off = lidar;
+    bad_off.z_offset_m = 1.0e30;
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cluster_obstacles_convert(&good, 1, &bad_off, &out, &st),
+              1, "huge z_offset cluster still mapped");
+    ASSERT(st.aux_stale, "huge z_offset aux visible");
+    ASSERT(isfinite(out.obstacles[0].z), "huge z_offset z finite");
+
+    /* perception 出口 cls 超域同门（旧口径映射 UNKNOWN
+     * 直入 degraded=0）+ 干净恢复 */
+    PerceptionFramePose pose = {7, 0.0, 0.0, 4, 3.5, 0,
+                                0.0, 1.8, 123ull};
+    ClusterBounds cls_bad = good;
+    cls_bad.cls = (ClusterClass)99;
+    ASSERT_EQ(perception_clusters_to_obstacles(&cls_bad, 1, &pose, &out),
+              0, "perception cls over-domain dropped");
+    ASSERT_EQ(out.dropped_nonfinite, 1, "perception cls counted");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "perception cls partial visible");
+    ASSERT_EQ(perception_clusters_to_obstacles(&good, 1, &pose, &out),
+              1, "clean cluster recovers all exits");
+    ASSERT_EQ(out.degraded, 0, "recovery no stamp bits");
+    PASS();
+}
+
 /* 冗余核心断言：恶劣天气下雷达仍报同一目标（相机可见度会被乘性衰减，
  * 雷达只降 RCS 幅度）—— 这正是"任一模态退化时剩余模态仍能支撑安全"。 */
 static void test_radar_survives_bad_weather(void) {
@@ -3948,6 +4138,7 @@ int main(void) {
     test_radar_stamp_enum_r16();
     test_radar_stamp_evidence_r17();
     test_clusters_domain_r18();
+    test_clusters_three_exits_r19();
 
     printf("\n═══ Actuator PWM (ControlCmd → PWM mapping) ═══\n");
     test_pwm_throttle_full_forward();
