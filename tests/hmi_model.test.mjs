@@ -1806,6 +1806,24 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('R18 summarizeAlerts invisible+visible ok preserved',
     summarizeAlerts([{ label: '\u3000全部正常\u2800', tone: 'ok' }]).text,
     '正常 · 无告警');
+  /* R19-5 字符类系统核：韩文填充符 U+115F/U+1160（Lo 类
+   * Default_Ignorable）、U+2065（Cn 未赋值）、私用区 Co、
+   * 孤代理 Cs、标签字符/变体选择符（DI）纯 label 降
+   * unknown；U+FFFD 有可见字形保 ok 不误剥。 */
+  for (const inv of ['\u115f', '\u1160', '\u115f\u1160',
+      '\u2065', '\ue000', '\ud800', '\u{e0001}',
+      '\ufe0f', '\u{17b4}', '\u034f']) {
+    eq('R19 summarizeAlerts invisible-label ok unknown '
+      + JSON.stringify(inv),
+      summarizeAlerts([{ label: inv, tone: 'ok' }]).text,
+      '未知 · 无法判定');
+  }
+  eq('R19 summarizeAlerts filler+visible ok preserved',
+    summarizeAlerts([{ label: '\u115f全部正常\u1160', tone: 'ok' }]).text,
+    '正常 · 无告警');
+  eq('R19 summarizeAlerts U+FFFD visible preserved',
+    summarizeAlerts([{ label: '\ufffd', tone: 'ok' }]).text,
+    '正常 · 无告警');
   /* R17 可选 getter/Proxy 畸形不抛错降 unknown */
   const evil = {};
   Object.defineProperty(evil, 'label',

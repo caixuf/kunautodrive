@@ -2296,9 +2296,13 @@ function _updateDriveHudInner(snap, fresh) {
     tick.style.display = cruise === null ? 'none' : '';
     if (cruise !== null) tick.style.left = ((cruise / scale) * 100).toFixed(1) + '%';
   }
+  /* R19 900 目标行断行点前移：分隔符前给断行机会（ZWSP）、
+   * 分隔符后 NBSP 绑定指令段，窄列换行时 · 随指令落第二行，
+   * 不悬空行尾；宽列单行视觉不变。 */
   _ldSet('dh-target', cruise === null ? '目标 --'
     : '目标 ' + (cruise * 3.6).toFixed(0) + ' km/h' +
-      (st.commandSpeed !== null ? ' · 指令 ' + (st.commandSpeed * 3.6).toFixed(0) : ''));
+      (st.commandSpeed !== null
+        ? ' \u200b·\u00a0指令 ' + (st.commandSpeed * 3.6).toFixed(0) : ''));
 
   /* 决策 / 控制 / 驾驶模式 chip */
   _dhChip('dh-beh', _dhFreshLabel(st.behavior.label, st.behavior.tone), st.behavior.tone);

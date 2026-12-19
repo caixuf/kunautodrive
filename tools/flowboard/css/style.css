@@ -860,8 +860,9 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 /* ── R18 E1: 900 HUD 目标行指令值全显 ─────────────────────
  * 900 时 dh-speed 列 flex 压到 104px，目标行 nowrap+ellipsis
  * 把「目标 36 km/h · 指令 24」截成前半且无 title。改换行
- * 全显（word-break:keep-all 在 · 处断行，不留悬空分隔符
- * 截断），1920 列宽足够仍单行。dh-target 纳入布局门禁
+ * 全显（word-break:keep-all；R19 app.js 分隔符前 ZWSP+
+ * 后 NBSP，断行点前移、· 随指令段落行不悬空行尾），
+ * 1920 列宽足够仍单行。dh-target 纳入布局门禁
  * 截断探针 1920/900 双宽断言。 */
 #drive-hud #dh-target{white-space:normal;overflow:visible;
   text-overflow:clip;word-break:keep-all;line-height:1.35}

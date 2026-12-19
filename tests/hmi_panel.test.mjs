@@ -654,6 +654,25 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
       && chips()[0].className.includes('tone-unknown')
       && chips()[0].textContent === '告警项未知');
   }
+  /* R19-5 面板同口径：U+115F/U+1160/U+2065 纯 label 降
+   * unknown，填充符+可见保 ok。 */
+  for (const inv of ['\u115f', '\u1160', '\u2065', '\ue000']) {
+    st = buildHmiState(topo(), 'live');
+    st.alerts = { level: 'ok', summaryText: '正常 · 无告警',
+      items: [{ label: inv, tone: 'ok' }] };
+    updateHmiPanel(body, st);
+    ok('R19 panel invisible-label ok not normal '
+      + JSON.stringify(inv),
+      _els['hmi-alert-summary'].textContent === '未知 · 无法判定'
+      && chips().length === 1
+      && chips()[0].className.includes('tone-unknown'));
+  }
+  st = buildHmiState(topo(), 'live');
+  st.alerts = { level: 'ok', summaryText: '正常 · 无告警',
+    items: [{ label: '\u115f全部正常\u1160', tone: 'ok' }] };
+  updateHmiPanel(body, st);
+  ok('R19 panel filler+visible ok preserved',
+    _els['hmi-alert-summary'].textContent === '正常 · 无告警');
   /* R17 可选 label 长度封顶 + getter 畸形不抛错 */
   st = buildHmiState(topo(), 'live');
   st.alerts = { level: 'warn', summaryText: '',
