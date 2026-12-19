@@ -60,7 +60,7 @@ typedef struct {
 
     /* 诊断 */
     int    predict_count;
-    int    update_count;
+    int    update_count;     /* 累计成功更新数（生命周期诊断，reset 不清） */
     double last_innovation;  /* 最后一次更新的新息范数 */
     int    diverged;         /* 协方差是否发散 */
 
@@ -68,21 +68,37 @@ typedef struct {
     int    chi2_fail_count;  /* 连续 χ² 检验失败次数 */
     int    gated_count;      /* 累计被 χ² 拒绝的观测数。与 update_count 分开计：
                               * 混在一起会让"所有观测都被拒"在统计上不可见。 */
+    int    rejected_count;   /* 累计被入口门拒绝的非法输入数（非有限/量程外
+                              * 量测、非法 R/dt/x0/seed、毒化状态下 predict）。
+                              * 被拒时状态原样保留、update_count 不增。 */
+    int    updates_since_reset; /* 本轮（init/reset 后）成功更新数：收敛期
+                              * χ² 免检只看它。update_count 是累计诊断、
+                              * reset 不清——旧实现一字段三用（免检+诊断
+                              * +gated_ratio 分母），reset 清零后历史
+                              * gated 使 gated_ratio 假 critical。 */
+    int    gated_since_reset;   /* 本轮被 χ² 拒绝数：gated_ratio 须用
+                              * gated_since_reset/(updates_since_reset+
+                              * gated_since_reset) 分账，gated_count
+                              * 累计值只作生命周期诊断。 */
 } EkfFusion;
 
 /* ── API ────────────────────────────────────────────────────── */
 
 /**
  * 初始化 EKF 融合器。
- * @param ekf     实例
- * @param dt      预测步长 (s)，建议 0.05 (20Hz)
- * @param x0      初始状态 [x, y, v, heading, yaw_rate], 或 NULL 用默认值
+ * @param ekf     实例（NULL 安全 no-op）
+ * @param dt      预测步长 (s)，建议 0.05 (20Hz)；须有限且 ∈(0,1]，
+ *                非法时 dt=0+diverged，predict/update 全拒绝，
+ *                reset 不修复，须重新 init
+ * @param x0      初始状态 [x, y, v, heading, yaw_rate], 或 NULL 用默认值；
+ *                任一分量非有限/量程外整组回退默认值 + diverged
  */
 void ekf_fusion_init(EkfFusion* ekf, double dt, const double x0[EKF_STATE_DIM]);
 
 /**
  * 预测步: 运动学模型向前推进一步。
- * 每次传感器更新前调用一次。
+ * 每次传感器更新前调用一次。dt 非法/状态非有限时拒绝推演
+ * （diverged + rejected_count++），不扩散 NaN。
  */
 void ekf_fusion_predict(EkfFusion* ekf);
 

@@ -595,6 +595,25 @@ protected:
                 uint64_t t_dbscan_start = clock_now_us();
 
                 int n_clusters = dbscan_run(&g.dbscan, g.pts, (int)np);
+                if (n_clusters < 0) {
+                    /* DBSCAN 失败（参数/OOM）：停发本帧复用上一帧，
+                     * 不把 -1 当确证空帧发布（旧实现 clusters=nullptr
+                     * 照常 publish 空 ObstacleList，下游当无障碍） */
+                    if ((g.frame_id % 100u) == 0)
+                        LOG_WARN("perception",
+                                 "DBSCAN failed (eps=%.3f pts=%u) — reusing last frame, not publishing empty",
+                                 g.dbscan_eps, np);
+                    g.frame_id++;
+                    continue;
+                }
+                if ((g.dbscan.clusters_truncated > 0 ||
+                     g.dbscan.dropped_nonfinite > 0) &&
+                    (g.frame_id % 100u) == 0) {
+                    LOG_WARN("perception",
+                             "DBSCAN degraded: truncated=%d dropped_nonfinite=%d clusters=%d",
+                             g.dbscan.clusters_truncated,
+                             g.dbscan.dropped_nonfinite, n_clusters);
+                }
 
                 uint64_t t_dbscan_end = clock_now_us();
                 long dbscan_us = (long)(t_dbscan_end - t_dbscan_start);
@@ -754,6 +773,14 @@ static int perception_init(MessageBus* bus, Transport* transport,
         }
     }
 
+    /* eps 参数门：配错在 init 显式失败，不等每帧 dbscan -1
+     * 被当空帧（与 dbscan_run 量程 [1e-3,1000] 同口径） */
+    if (!isfinite(g.dbscan_eps) || g.dbscan_eps < 1e-3 ||
+        g.dbscan_eps > 1000.0 || g.dbscan_min_pts < 1) {
+        LOG_ERROR("perception", "invalid dbscan params eps=%.3f min_pts=%d",
+                  g.dbscan_eps, g.dbscan_min_pts);
+        return -1;
+    }
     /* Fixed seed for reproducibility — flowsim_node drives deterministic time */
     srand(42u);
     dbscan_init(&g.dbscan, (float)g.dbscan_eps, g.dbscan_min_pts);

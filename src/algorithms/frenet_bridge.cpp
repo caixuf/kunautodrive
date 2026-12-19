@@ -1,6 +1,36 @@
 /**
  * frenet_bridge.cpp — C wrapper around the open-source Frenet planner.
  * Compiles as C++ but exports a pure C API via extern "C".
+ *
+ * Failure semantics (2026-12-18 ⑮ frenet evaluation + first cut):
+ *   - Evaluation findings on the old bridge: create accepted
+ *     NaN/negative limits; set_reference_path(NULL/NaN/n<3)
+ *     crashed or silently kept the stale path; set_obstacles
+ *     crashed on NULL/negative n and plan silently truncated
+ *     obstacles past 32 (planning injects up to 128, virtual
+ *     TL walls last — a wall could be dropped without a trace);
+ *     negative/NaN width/length produced inverted bboxes the
+ *     collision check can miss; obstacle bbox arrays were
+ *     function-static, shared across handles/threads; plan
+ *     trusted rv.success and only NaN-checked x_path, s/d/speed
+ *     NaN passed through; C++ exceptions could cross the C ABI.
+ *   - First cut: full input validation, invalid set invalidates
+ *     the handle (plan returns 0, caller falls back) instead of
+ *     planning on stale state, obstacle cap raised to the
+ *     documented FRENET_MAX_OBSTACLES with explicit rejection
+ *     beyond it, per-call obstacle arrays, output validation,
+ *     exceptions contained. Registered for later cuts: 2s
+ *     single-snapshot velocity extrapolation (not time-
+ *     parameterised occupancy), axis-aligned bbox (no heading),
+ *     hardcoded hyperparameters, upstream planner internals.
+ *   - Follow-up (two-seat 8.9/8.8 general items): ego_d was
+ *     accepted up to 1000m and a trajectory converging from
+ *     d=999 was reported as success (projection error ~1km
+ *     planned as if valid); ego_d is now bound to the sampled
+ *     road corridor. Output points are validated (d within
+ *     corridor, speed within max_speed, s non-decreasing)
+ *     BEFORE any out_* write, so a rejected plan never leaves
+ *     a partial trajectory in the caller's buffers.
  */
 
 #include "frenet_bridge.h"
@@ -26,13 +56,46 @@ struct FrenetHandle {
     vector<double>                 ox, oy, ow, ol;
     vector<double>                 ovx, ovy;      /* Phase 3: obstacle velocities */
     bool                           path_set;
+    bool                           obstacles_valid;
     bool                           has_velocity;  /* Phase 3: true if vx/vy were provided */
 };
+
+namespace {
+bool finite_in(double v, double lo, double hi) {
+    return std::isfinite(v) && v >= lo && v <= hi;
+}
+bool obstacles_input_valid(const double* ox, const double* oy,
+                           const double* ow, const double* ol,
+                           const double* vx, const double* vy, int n) {
+    if (n < 0 || n > FRENET_MAX_OBSTACLES) return false;
+    if (n == 0) return true;
+    if (!ox || !oy || !ow || !ol) return false;
+    if ((vx == nullptr) != (vy == nullptr)) return false;
+    for (int i = 0; i < n; i++) {
+        if (!finite_in(ox[i], -1e6, 1e6) || !finite_in(oy[i], -1e6, 1e6))
+            return false;
+        if (!finite_in(ow[i], 1e-6, 100.0) || !finite_in(ol[i], 1e-6, 100.0))
+            return false;
+        if (vx && (!finite_in(vx[i], -100.0, 100.0) ||
+                   !finite_in(vy[i], -100.0, 100.0)))
+            return false;
+    }
+    return true;
+}
+}  // namespace
 
 extern "C" {
 
 FrenetHandle* frenet_create(double max_speed, double max_accel) {
-    FrenetHandle* fh = new FrenetHandle();
+    if (!finite_in(max_speed, 1e-6, 100.0) ||
+        !finite_in(max_accel, 1e-6, 20.0))
+        return nullptr;
+    FrenetHandle* fh = nullptr;
+    try {
+        fh = new FrenetHandle();
+    } catch (...) {
+        return nullptr;
+    }
     memset(&fh->hp, 0, sizeof(fh->hp));
     fh->hp.max_speed          = max_speed;
     fh->hp.max_accel          = max_accel;
@@ -58,43 +121,75 @@ FrenetHandle* frenet_create(double max_speed, double max_accel) {
     fh->hp.klat               = 0.8;
     fh->hp.klon               = 0.5;
     fh->path_set              = false;
+    fh->obstacles_valid       = true;  /* empty obstacle set */
+    fh->has_velocity          = false;
     return fh;
 }
 
-void frenet_set_reference_path(FrenetHandle* fh, const double* wx, const double* wy, int n) {
-    if (!fh || n < 3) return;
-    fh->wx.assign(wx, wx + n);
-    fh->wy.assign(wy, wy + n);
-    fh->path_set = true;
-}
-
-void frenet_set_obstacles(FrenetHandle* fh,
-                           const double* ox, const double* oy,
-                           const double* ow, const double* ol, int n) {
-    if (!fh) return;
-    fh->ox.assign(ox, ox + n);
-    fh->oy.assign(oy, oy + n);
-    fh->ow.assign(ow, ow + n);
-    fh->ol.assign(ol, ol + n);
-    fh->has_velocity = false;
-}
-
-void frenet_set_obstacles_v(FrenetHandle* fh,
-                            const double* ox, const double* oy,
-                            const double* ow, const double* ol,
-                            const double* vx, const double* vy, int n) {
-    if (!fh) return;
-    fh->ox.assign(ox, ox + n);
-    fh->oy.assign(oy, oy + n);
-    fh->ow.assign(ow, ow + n);
-    fh->ol.assign(ol, ol + n);
-    if (vx && vy) {
-        fh->ovx.assign(vx, vx + n);
-        fh->ovy.assign(vy, vy + n);
-        fh->has_velocity = true;
-    } else {
-        fh->has_velocity = false;
+int frenet_set_reference_path(FrenetHandle* fh, const double* wx, const double* wy, int n) {
+    if (!fh) return -1;
+    bool ok = wx && wy && n >= 3 && n <= FRENET_MAX_REF_PTS;
+    for (int i = 0; ok && i < n; i++) {
+        if (!finite_in(wx[i], -1e6, 1e6) || !finite_in(wy[i], -1e6, 1e6))
+            ok = false;
+        else if (i > 0 && std::hypot(wx[i] - wx[i - 1],
+                                     wy[i] - wy[i - 1]) < 1e-6)
+            ok = false;  /* duplicate point: spline divides by ds */
     }
+    if (!ok) {
+        fh->path_set = false;  /* never plan on the stale path */
+        return -1;
+    }
+    try {
+        fh->wx.assign(wx, wx + n);
+        fh->wy.assign(wy, wy + n);
+    } catch (...) {
+        fh->path_set = false;
+        return -1;
+    }
+    fh->path_set = true;
+    return 0;
+}
+
+int frenet_set_obstacles(FrenetHandle* fh,
+                         const double* ox, const double* oy,
+                         const double* ow, const double* ol, int n) {
+    return frenet_set_obstacles_v(fh, ox, oy, ow, ol, nullptr, nullptr, n);
+}
+
+int frenet_set_obstacles_v(FrenetHandle* fh,
+                           const double* ox, const double* oy,
+                           const double* ow, const double* ol,
+                           const double* vx, const double* vy, int n) {
+    if (!fh) return -1;
+    if (!obstacles_input_valid(ox, oy, ow, ol, vx, vy, n)) {
+        fh->obstacles_valid = false;  /* plan fails closed, no stale set */
+        return -1;
+    }
+    try {
+        if (n > 0) {
+            fh->ox.assign(ox, ox + n);
+            fh->oy.assign(oy, oy + n);
+            fh->ow.assign(ow, ow + n);
+            fh->ol.assign(ol, ol + n);
+        } else {
+            fh->ox.clear(); fh->oy.clear();
+            fh->ow.clear(); fh->ol.clear();
+        }
+        if (vx && vy && n > 0) {
+            fh->ovx.assign(vx, vx + n);
+            fh->ovy.assign(vy, vy + n);
+            fh->has_velocity = true;
+        } else {
+            fh->ovx.clear(); fh->ovy.clear();
+            fh->has_velocity = false;
+        }
+    } catch (...) {
+        fh->obstacles_valid = false;
+        return -1;
+    }
+    fh->obstacles_valid = true;
+    return 0;
 }
 
 int frenet_plan(FrenetHandle* fh,
@@ -102,7 +197,19 @@ int frenet_plan(FrenetHandle* fh,
                  double target_speed,
                  double* out_s, double* out_d, double* out_speed,
                  int max_pts) {
-    if (!fh || !fh->path_set || max_pts < 1) return 0;
+    if (!fh || !fh->path_set || !fh->obstacles_valid || max_pts < 1 ||
+        !out_s || !out_d || !out_speed)
+        return 0;
+    /* ego_d bound to the sampled corridor [-width_r, width_l]:
+     * beyond it the projection is wrong (or the vehicle is off
+     * the modelled road) and any "trajectory" converging from
+     * there is fiction — fail closed for the caller's fallback */
+    if (!finite_in(ego_s, -1e6, 1e6) ||
+        !finite_in(ego_d, -fh->hp.max_road_width_r,
+                   fh->hp.max_road_width_l) ||
+        !finite_in(ego_speed, 0.0, 100.0) ||
+        !finite_in(target_speed, 0.0, 100.0))
+        return 0;
 
     /* Build initial conditions */
     FrenetInitialConditions ic;
@@ -122,12 +229,19 @@ int frenet_plan(FrenetHandle* fh,
     ic.o_ury        = nullptr;
     ic.no           = 0;
 
-    /* Add obstacles if any */
+    /* Add obstacles if any (per-call arrays: the old function-static
+     * buffers were shared across handles and silently capped the
+     * obstacle set at 32) */
     int no = (int)fh->ox.size();
+    vector<double> llx, lly, urx, ury;
     if (no > 0) {
-        /* Allocate temp arrays for obstacle bbox corners */
-        static double llx[32], lly[32], urx[32], ury[32];
-        int actual = (no > 32) ? 32 : no;
+        int actual = no;  /* <= FRENET_MAX_OBSTACLES, enforced at set */
+        try {
+            llx.resize(actual); lly.resize(actual);
+            urx.resize(actual); ury.resize(actual);
+        } catch (...) {
+            return 0;
+        }
 
         /* Phase 3: 速度位置外推. 用 2s 预测时域把障碍物推到未来位置,
          * 这样 Frenet 规划器看到的是"障碍物将在哪里"而非"现在在哪里"。 */
@@ -145,10 +259,10 @@ int frenet_plan(FrenetHandle* fh,
             urx[i] = px + fh->ol[i] * 0.5;
             ury[i] = py + fh->ow[i] * 0.5;
         }
-        ic.o_llx = llx;
-        ic.o_lly = lly;
-        ic.o_urx = urx;
-        ic.o_ury = ury;
+        ic.o_llx = llx.data();
+        ic.o_lly = lly.data();
+        ic.o_urx = urx.data();
+        ic.o_ury = ury.data();
         ic.no    = actual;
     }
 
@@ -156,18 +270,36 @@ int frenet_plan(FrenetHandle* fh,
     FrenetReturnValues rv;
     memset(&rv, 0, sizeof(rv));
 
-    run_fot(&ic, &fh->hp, &rv);
+    try {
+        run_fot(&ic, &fh->hp, &rv);
+    } catch (...) {
+        return 0;  /* exceptions never cross the C ABI */
+    }
 
     if (!rv.success) return 0;
 
-    /* Extract trajectory points */
+    /* Validate every point BEFORE writing any output: the old
+     * code NaN-checked only x_path, passed s/d/speed through,
+     * and wrote points as it validated, so a mid-trajectory
+     * rejection left a partial trajectory in the caller's
+     * buffers. d must stay in the sampled corridor (small
+     * tolerance for quintic overshoot from a boundary ego_d),
+     * speed within max_speed, s non-decreasing. */
     int count = 0;
     for (int i = 0; i < MAX_PATH_LENGTH && count < max_pts; i++) {
         if (isnan(rv.x_path[i])) break;
+        if (!std::isfinite(rv.s[i]) ||
+            !finite_in(rv.d[i], -fh->hp.max_road_width_r - 0.5,
+                       fh->hp.max_road_width_l + 0.5) ||
+            !finite_in(rv.speeds[i], 0.0, fh->hp.max_speed + 0.1) ||
+            (i > 0 && rv.s[i] < rv.s[i - 1] - 1e-9))
+            return 0;
+        count++;
+    }
+    for (int i = 0; i < count; i++) {
         out_s[i]     = rv.s[i];
         out_d[i]     = rv.d[i];
         out_speed[i] = rv.speeds[i];
-        count++;
     }
 
     return count;

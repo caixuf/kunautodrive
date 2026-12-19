@@ -9,7 +9,7 @@ extern "C" {
 
 /**
  * GPS 多径/野值跳变前置门控：
- * 在 EKF 收敛初期（update_count < 100 时内部跳过 χ² gating）防止单帧
+ * 在 EKF 收敛初期（updates_since_reset < 100 时内部跳过 χ² gating）防止单帧
  * 70 m/s 级别 GPS 速度尖峰直接污染状态向量。
  *
  * @return 1 表示观测可信、允许喂入 EKF；0 表示野值拒绝。

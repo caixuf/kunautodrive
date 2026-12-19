@@ -7,9 +7,8 @@
  *   3. Bounding box    — fit axis-aligned box to each cluster
  *   4. Classification  — heuristic: size-based vehicle/pedestrian/unknown
  *
- * All operations are O(n) to O(n²) in the worst case but with
- * a simple grid-acceleration that makes it near O(n log n) for
- * typical LiDAR scans (n ≈ 100–2000 points after ground removal).
+ * Grid cell 自适应放大（>= eps）封顶 cell 数，邻域查询 3x3；
+ * 工作区全堆分配（旧实现栈上三块 512KB 数组叠 >1.5MB）。
  *
  * Usage:
  *   DbscanCluster db;
@@ -86,6 +85,15 @@ typedef struct {
     int   labels[DBSCAN_MAX_POINTS];
     int   n_clusters;
     ClusterBounds clusters[DBSCAN_MAX_CLUSTERS];
+
+    /* 上次 dbscan_run 诊断计数（每次 run 入口清零） */
+    int   dropped_nonfinite;      /**< 非有限/量程外被剔除点数 */
+    int   clusters_truncated;     /**< 超 MAX_CLUSTERS 被截断簇数（保留点数最大者） */
+    int   clusters_dropped_small; /**< 包围盒 <0.2x0.2m 被丢弃簇数 */
+    int   ground_removed;         /**< 本帧被地面去除删掉的点数。帽内极端
+                                   * 阈值（zcut=100/ransac_dist=10）整帧
+                                   * 删光时 nc=0 与确证无障碍同形，靠此
+                                   * 计数显形（结构尾部追加，仓外须重编） */
 } DbscanCluster;
 
 /* ── API ────────────────────────────────────────────────────── */
@@ -126,12 +134,22 @@ void dbscan_set_ransac(DbscanCluster* db, int max_iter,
                         float dist_thresh, float min_inlier_ratio);
 
 /**
- * 执行完整处理管线: 地面去除 → DBSCAN → 包围盒 → 分类。
+ * 执行完整处理管线: 剔除坏点 → 地面去除 → DBSCAN → 包围盒 → 分类。
+ *
+ * 入口先清 n_clusters：失败/早退不留上一帧陈旧簇。points 会被
+ * 原地压紧（坏点与地面点移除，顺序不保证），调用者若需原帧
+ * 请先复制。簇按点数降序存放，超 DBSCAN_MAX_CLUSTERS 时保留
+ * 点数最大者（小包围盒簇丢弃后回填补选），截断数见
+ * db->clusters_truncated。返回 -1 时调用方不得把本帧当作
+ * 「确证无障碍」发布——应停发/复用上一帧并告警；诊断计数
+ * dropped_nonfinite/clusters_truncated 须有消费方读取。
  *
  * @param db        实例
- * @param points    输入点云（会被排序，调用者可复制）
- * @param n_points  点数
- * @return          聚类数量 (0 表示无聚类或全部为噪声)
+ * @param points    输入点云（原地压紧）
+ * @param n_points  点数 [0, DBSCAN_MAX_POINTS]
+ * @return          聚类数量 [0, DBSCAN_MAX_CLUSTERS]；
+ *                  -1=参数非法（eps/min_pts/地面参数/点数/NULL）
+ *                  或 OOM，此时 n_clusters=0
  */
 int dbscan_run(DbscanCluster* db, Point3D* points, int n_points);
 

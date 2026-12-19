@@ -5,8 +5,22 @@
  * Supports successor, left-neighbor, and right-neighbor edges.
  *
  * ALGORITHM_REFACTOR_PLAN §7: 路由层 → 车道级图搜索
+ *
+ * 失败语义（2026-12-18 ⑮第二块收口）：
+ *   - lane id 域 [0, ROUTER_MAX_LANES) 唯一，域外/重复/端点
+ *     不存在的边一律显式拒绝（旧实现 A* 按 id 直接索引定长
+ *     数组，id>=8192 或负数即堆越界读写）；
+ *   - A* decrease-key 用 lazy deletion，陈旧堆条目跳过，
+ *     启发式按最小代价/距离比缩放保证 admissible（真最优）；
+ *   - 路径超 ROUTER_MAX_PATH 返回 -2，不截断冒充成功；
+ *   - JSON 建图波4统一口径：硬失败（图满/OOM/重复 id/合成截断/
+ *     解析失败）返回 -1 应弃图；不完整（无 id/坏 id lane、非法
+ *     数值回退、length_m 不一致、自环等跳过项）返回 -2，有效
+ *     子集可部分使用但须显式处理；指向图外的 successor 是
+ *     route 过滤合法形态，只计数日志。硬失败优先于不完整。
  */
 
+#define _POSIX_C_SOURCE 200809L  /* strdup（严格 -std=c11 下声明） */
 #include "scenario_router.h"
 #include "logger.h"
 #include <cjson/cJSON.h>
@@ -27,9 +41,13 @@ typedef struct {
     double f;   /* g + heuristic */
 } AstarNode;
 
-/* Simple array-based binary heap priority queue (max ROUTER_MAX_LANES) */
+/* Simple array-based binary heap priority queue.
+ * 容量由调用方保证：lazy deletion 下每次 g 改善 push 一条，
+ * push 总数 <= 1 + 边松弛次数 <= 1 + ROUTER_MAX_EDGES，
+ * 堆按此分配；push 失败必须向上传播，不许静默丢节点。 */
+#define ASTAR_HEAP_CAP (ROUTER_MAX_EDGES + 1)
 static int pq_push(AstarNode* heap, int* size, int lane_id, double g, double f) {
-    if (*size >= ROUTER_MAX_LANES) return -1;
+    if (*size >= ASTAR_HEAP_CAP) return -1;
     int i = (*size)++;
     heap[i].lane_id = lane_id;
     heap[i].g = g;
@@ -86,30 +104,30 @@ static inline int closed_set_has(uint64_t* cs, int id) {
     return (cs[id / 64] >> (id % 64)) & 1ULL;
 }
 
-/* ── Euclidean heuristic: distance from lane center to goal lane center ── */
-static double heuristic(const RouterGraph* g, int from_id, int to_id) {
-    int fi = -1, ti = -1;
-    if (g->lane_index && from_id >= 0 && from_id < ROUTER_MAX_LANES) {
-        fi = g->lane_index[from_id];
-    }
-    if (g->lane_index && to_id >= 0 && to_id < ROUTER_MAX_LANES) {
-        ti = g->lane_index[to_id];
-    }
-    /* 无索引时回退线性扫（兼容 id 超出上限的调用方） */
-    if (fi < 0 || ti < 0) {
-        for (int i = 0; i < g->lane_count; i++) {
-            if (g->lanes[i].id == from_id) fi = i;
-            if (g->lanes[i].id == to_id) ti = i;
-        }
-    }
+/* ── Admissible heuristic ─────────────────────────────────────
+ * 中心欧氏距离本身不 admissible：后继边代价=源 lane 长度，
+ * 目标 lane 很长时中心距可超过边代价，A* 会关掉次优目标。
+ * 按全图最小「边代价 / 两端中心距」比缩放（三角不等式保证
+ * h(n) <= 真实剩余代价）；存在 0 代价长跳边时比为 0，退化
+ * 为 Dijkstra，仍真最优。调用方保证 id 在域内且 lane 存在。 */
+static double lane_center_dist(const RouterLane* a, const RouterLane* b) {
+    double dx = (b->start_x + b->end_x - a->start_x - a->end_x) * 0.5;
+    double dy = (b->start_y + b->end_y - a->start_y - a->end_y) * 0.5;
+    return hypot(dx, dy);
+}
+
+static double heuristic(const RouterGraph* g, int from_id, int to_id,
+                        double scale) {
+    if (scale <= 0.0) return 0.0;
+    int fi = g->lane_index[from_id];
+    int ti = g->lane_index[to_id];
     if (fi < 0 || ti < 0) return 0.0;
-    const RouterLane* a = &g->lanes[fi];
-    const RouterLane* b = &g->lanes[ti];
-    double cx_from = (a->start_x + a->end_x) * 0.5;
-    double cy_from = (a->start_y + a->end_y) * 0.5;
-    double cx_to   = (b->start_x + b->end_x) * 0.5;
-    double cy_to   = (b->start_y + b->end_y) * 0.5;
-    return hypot(cx_to - cx_from, cy_to - cy_from);
+    return scale * lane_center_dist(&g->lanes[fi], &g->lanes[ti]);
+}
+
+static int lane_exists(const RouterGraph* g, int id) {
+    return g && g->lane_index && id >= 0 && id < ROUTER_MAX_LANES &&
+           g->lane_index[id] >= 0;
 }
 
 /* ══════════════════════════════════════════════════════════════ */
@@ -117,6 +135,7 @@ static double heuristic(const RouterGraph* g, int from_id, int to_id) {
 /* ══════════════════════════════════════════════════════════════ */
 
 void router_graph_init(RouterGraph* g) {
+    if (!g) return;
     memset(g, 0, sizeof(*g));
     g->lanes = (RouterLane*)calloc((size_t)ROUTER_MAX_LANES, sizeof(RouterLane));
     g->edges = (RouterEdge*)calloc((size_t)ROUTER_MAX_EDGES, sizeof(RouterEdge));
@@ -143,11 +162,18 @@ int router_add_lane(RouterGraph* g, int id, double start_x, double end_x,
 int router_add_lane_xy(RouterGraph* g, int id, double start_x, double end_x,
                        double start_y, double end_y,
                        int lane_idx, int road_id, double speed_limit) {
-    if (!g || id < 0) return -1;
-    if (!isfinite(start_x) || !isfinite(end_x) || !isfinite(start_y) ||
-        !isfinite(end_y) || !isfinite(speed_limit))
-        return -1;
-    if (lane_idx < -10000 || lane_idx > 10000) return -1;
+    if (!g || !g->lanes || !g->lane_index) return -1;
+    /* id 域 + 唯一性：域外 id 在 A* 定长数组上即越界，重复 id
+     * 使 lane_index/g_score 两条 lane 共用一格互相冒充。 */
+    if (id < 0 || id >= ROUTER_MAX_LANES) return -1;
+    if (g->lane_index[id] >= 0) return -1;
+    if (!isfinite(start_x) || !isfinite(end_x) ||
+        !isfinite(start_y) || !isfinite(end_y)) return -1;
+    if (!isfinite(speed_limit) || speed_limit < 0.0) return -1;
+    /* lane_idx 域 [0, ROUTER_MAX_LANE_IDX]（⑮；⑨ 的负 idx 域
+     * 与 JSON index>=0 口径冲突，取严）：JSON index 可达
+     * INT_MIN，邻边 abs 差有符号溢出 UB。 */
+    if (lane_idx < 0 || lane_idx > ROUTER_MAX_LANE_IDX) return -1;
     if (g->lane_count >= ROUTER_MAX_LANES) return -1;
     RouterLane* l = &g->lanes[g->lane_count];
     l->id = id;
@@ -159,36 +185,39 @@ int router_add_lane_xy(RouterGraph* g, int id, double start_x, double end_x,
     l->road_id = road_id;
     l->speed_limit = speed_limit;
     l->length = hypot(end_x - start_x, end_y - start_y);
-    /* id → 下标映射（id 须 < ROUTER_MAX_LANES；超出则回退线性扫，不在此建立） */
-    if (g->lane_index && id >= 0 && id < ROUTER_MAX_LANES) {
-        g->lane_index[id] = g->lane_count;
-    }
+    if (!isfinite(l->length)) return -1;  /* 坐标极端差溢出，不写入 */
+    g->lane_index[id] = g->lane_count;
     g->lane_count++;
     return 0;
 }
 
 int router_add_edge(RouterGraph* g, int from_id, int to_id, int type) {
+    if (!g || !g->edges) return -1;
+    if (type < 0 || type > 2) return -1;
+    /* 端点必须已存在：域外/幻影端点在 A* 扩张时即越界索引
+     * 或生成无几何幻影节点，先加 lane 再加边是既有调用序。 */
+    if (!lane_exists(g, from_id) || !lane_exists(g, to_id)) return -1;
     if (g->edge_count >= ROUTER_MAX_EDGES) return -1;
     RouterEdge* e = &g->edges[g->edge_count++];
     e->from_id = from_id;
     e->to_id = to_id;
     e->type = type;
-    /* cost is set later by build_topology or user */
+    e->cost = 0.0;  /* build_topology 赋值；未赋值时 0 代价合法 */
     return 0;
 }
 
-void router_build_topology(RouterGraph* g, double lane_change_penalty) {
+int router_build_topology(RouterGraph* g, double lane_change_penalty) {
+    if (!g || !g->lanes || !g->edges) return -1;
+    if (!isfinite(lane_change_penalty) || lane_change_penalty < 0.0)
+        return -1;  /* 负/NaN 代价破坏 A* 最优性，不改图 */
     /* First pass: assign costs to existing edges */
     for (int i = 0; i < g->edge_count; i++) {
         RouterEdge* e = &g->edges[i];
-        /* Find the source lane */
-        double len = 0;
-        for (int j = 0; j < g->lane_count; j++) {
-            if (g->lanes[j].id == e->from_id) {
-                len = g->lanes[j].length;
-                break;
-            }
-        }
+        /* 源 lane 长度（add_edge 已保证端点存在；查不到说明
+         * 调用方直接改了结构体，显式失败不给 0 代价幻影边） */
+        if (!lane_exists(g, e->from_id) || !lane_exists(g, e->to_id))
+            return -1;
+        double len = g->lanes[g->lane_index[e->from_id]].length;
         if (e->type == 0) {
             e->cost = len;  /* successor: length cost */
         } else {
@@ -214,7 +243,7 @@ void router_build_topology(RouterGraph* g, double lane_change_penalty) {
                     }
                 }
                 if (!found) {
-                    if (g->edge_count >= ROUTER_MAX_EDGES) return;
+                    if (g->edge_count >= ROUTER_MAX_EDGES) return -1; /* 边表满：拓扑只建一部分，显式失败 */
                     RouterEdge* e = &g->edges[g->edge_count++];
                     e->from_id = g->lanes[a].id;
                     e->to_id = g->lanes[b].id;
@@ -263,7 +292,7 @@ void router_build_topology(RouterGraph* g, double lane_change_penalty) {
                 }
             }
             if (!found_ab) {
-                if (g->edge_count >= ROUTER_MAX_EDGES) return;
+                if (g->edge_count >= ROUTER_MAX_EDGES) return -1; /* 边表满：拓扑只建一部分，显式失败 */
                 RouterEdge* e = &g->edges[g->edge_count++];
                 e->from_id = g->lanes[a].id;
                 e->to_id = g->lanes[b].id;
@@ -283,7 +312,7 @@ void router_build_topology(RouterGraph* g, double lane_change_penalty) {
                 }
             }
             if (!found_ba) {
-                if (g->edge_count >= ROUTER_MAX_EDGES) return;
+                if (g->edge_count >= ROUTER_MAX_EDGES) return -1; /* 边表满：拓扑只建一部分，显式失败 */
                 RouterEdge* e = &g->edges[g->edge_count++];
                 e->from_id = g->lanes[b].id;
                 e->to_id = g->lanes[a].id;
@@ -292,6 +321,7 @@ void router_build_topology(RouterGraph* g, double lane_change_penalty) {
             }
         }
     }
+    return 0;
 }
 
 int router_astar(const RouterGraph* g, int from_id, int to_id, RouterPath* path) {
@@ -303,6 +333,11 @@ int router_astar(const RouterGraph* g, int from_id, int to_id, RouterPath* path)
         return -1;
     path->count = 0;
     path->total_cost = 0.0;
+    if (!g->lanes || !g->edges || !g->lane_index) return -1;
+    /* 起终点必须在 id 域内且真实存在：旧实现 from==to 直接报
+     * 成功（不存在的 lane 也算到达）、域外 id 直接索引定长
+     * 数组堆越界。 */
+    if (!lane_exists(g, from_id) || !lane_exists(g, to_id)) return -1;
 
     if (from_id == to_id) {
         path->lane_ids[0] = from_id;
@@ -310,19 +345,34 @@ int router_astar(const RouterGraph* g, int from_id, int to_id, RouterPath* path)
         return 0;
     }
 
-    /* 堆分配：完整 city_grid 8192 lane 时栈上数组会超 ~250KB */
-    AstarNode* open_set = (AstarNode*)calloc((size_t)ROUTER_MAX_LANES, sizeof(AstarNode));
+    /* 边代价全图校验 + admissible 缩放比：负/NaN 代价使 A*
+     * 最优性不成立，显式失败不产次优/幻影路径。 */
+    double h_scale = 1.0;
+    for (int ei = 0; ei < g->edge_count; ei++) {
+        const RouterEdge* e = &g->edges[ei];
+        if (!isfinite(e->cost) || e->cost < 0.0) return -1;
+        if (!lane_exists(g, e->from_id) || !lane_exists(g, e->to_id))
+            return -1;
+        double d = lane_center_dist(&g->lanes[g->lane_index[e->from_id]],
+                                    &g->lanes[g->lane_index[e->to_id]]);
+        if (d > 0.0) {
+            double ratio = e->cost / d;
+            if (ratio < h_scale) h_scale = ratio;
+        }
+    }
+
+    /* 堆分配：完整 city_grid 8192 lane 时栈上数组会超 ~250KB；
+     * lazy deletion 下堆容量按 push 上界 1+边数分配。 */
+    AstarNode* open_set = (AstarNode*)calloc((size_t)ASTAR_HEAP_CAP, sizeof(AstarNode));
     double* g_score = (double*)malloc((size_t)ROUTER_MAX_LANES * sizeof(double));
     int* parent = (int*)malloc((size_t)ROUTER_MAX_LANES * sizeof(int));
-    int* in_open = (int*)malloc((size_t)ROUTER_MAX_LANES * sizeof(int));
-    if (!open_set || !g_score || !parent || !in_open) {
-        free(open_set); free(g_score); free(parent); free(in_open);
+    if (!open_set || !g_score || !parent) {
+        free(open_set); free(g_score); free(parent);
         return -1;
     }
     for (int i = 0; i < ROUTER_MAX_LANES; i++) {
-        g_score[i] = 1e15;
+        g_score[i] = INFINITY;  /* 哨兵须为 inf：有限大代价路径（>1e15）不得假报无路 */
         parent[i] = -1;
-        in_open[i] = 0;
     }
 
     /* Closed set（1KB，栈上即可） */
@@ -330,33 +380,44 @@ int router_astar(const RouterGraph* g, int from_id, int to_id, RouterPath* path)
     closed_set_init(closed_set);
 
     int open_size = 0;
-    double h0 = heuristic(g, from_id, to_id);
     g_score[from_id] = 0.0;
-    pq_push(open_set, &open_size, from_id, 0.0, h0);
-    in_open[from_id] = 1;
+    if (pq_push(open_set, &open_size, from_id, 0.0,
+                heuristic(g, from_id, to_id, h_scale)) != 0) {
+        free(open_set); free(g_score); free(parent);
+        return -1;
+    }
 
     int rc = -1;
     while (open_size > 0) {
         int current;
         double cur_g;
         if (pq_pop(open_set, &open_size, &current, &cur_g) != 0) break;
-        in_open[current] = 0;
+        if (current < 0 || current >= ROUTER_MAX_LANES) continue;  /* 防御 */
+        /* 陈旧条目（decrease-key 前的旧 g）与已关闭节点跳过：
+         * 旧实现 in_open 阻止二次 push 且扩张用堆里陈旧 cur_g，
+         * 先贵后廉的节点以贵代价扩张并关闭，路径次优。 */
+        if (closed_set_has(closed_set, current)) continue;
+        if (cur_g > g_score[current]) continue;
         closed_set_add(closed_set, current);
 
         if (current == to_id) {
-            /* Reconstruct path */
-            int stack[ROUTER_MAX_PATH];
-            int sp = 0;
+            /* 先数完整链长：超 ROUTER_MAX_PATH 显式 -2，
+             * 不截断成丢起点的半截路径冒充成功。 */
+            int len = 0;
+            for (int node = current; node >= 0; node = parent[node]) {
+                len++;
+                if (len > ROUTER_MAX_LANES) break;  /* parent 环防御 */
+            }
+            if (len > ROUTER_MAX_PATH) {
+                rc = -2;
+                break;
+            }
             int node = current;
-            while (node >= 0 && node < ROUTER_MAX_LANES &&
-                   sp < ROUTER_MAX_PATH) {
-                stack[sp++] = node;
+            for (int i = len - 1; i >= 0; i--) {
+                path->lane_ids[i] = node;
                 node = parent[node];
             }
-            /* Reverse */
-            path->count = 0;
-            for (int i = sp - 1; i >= 0 && path->count < ROUTER_MAX_PATH; i--)
-                path->lane_ids[path->count++] = stack[i];
+            path->count = len;
             path->total_cost = cur_g;
             rc = 0;
             break;
@@ -371,14 +432,21 @@ int router_astar(const RouterGraph* g, int from_id, int to_id, RouterPath* path)
             if (closed_set_has(closed_set, neighbor)) continue;
 
             double tentative_g = cur_g + e->cost;
+            if (!isfinite(tentative_g)) continue;  /* 代价和溢出 inf：不可达处理，不写 inf g_score */
             if (tentative_g >= g_score[neighbor]) continue;
 
             g_score[neighbor] = tentative_g;
             parent[neighbor] = current;
-            double h = heuristic(g, neighbor, to_id);
-            if (!in_open[neighbor]) {
-                pq_push(open_set, &open_size, neighbor, tentative_g, tentative_g + h);
-                in_open[neighbor] = 1;
+            double h = heuristic(g, neighbor, to_id, h_scale);
+            if (pq_push(open_set, &open_size, neighbor,
+                        tentative_g, tentative_g + h) != 0) {
+                /* 堆满不许静默丢节点（旧实现忽略 pq_push 失败，
+                 * 节点永久丢失却可能报无路/次优）。容量已按
+                 * push 上界分配，此处只作防御。 */
+                free(open_set); free(g_score); free(parent);
+                path->count = 0;
+                path->total_cost = 0.0;
+                return -1;
             }
         }
     }
@@ -386,11 +454,15 @@ int router_astar(const RouterGraph* g, int from_id, int to_id, RouterPath* path)
     free(open_set);
     free(g_score);
     free(parent);
-    free(in_open);
-    return rc;  /* 0=找到路径, -1=无路可达 */
+    if (rc != 0) {
+        path->count = 0;
+        path->total_cost = 0.0;
+    }
+    return rc;  /* 0=完整最优路径, -1=无路/非法, -2=路径超长 */
 }
 
 int router_lane_at(const RouterGraph* g, int road_id, int lane_idx, double x) {
+    if (!g || !g->lanes || !isfinite(x)) return -1;
     for (int i = 0; i < g->lane_count; i++) {
         const RouterLane* l = &g->lanes[i];
         if (l->road_id != road_id || l->lane_idx != lane_idx) continue;
@@ -435,6 +507,7 @@ static int strid_map_add(RouterStrIdMap* m, const char* key, int id) {
         m->cap = ncap;
     }
     m->items[m->count].key = strdup(key);
+    if (!m->items[m->count].key) return -1;
     m->items[m->count].id = id;
     m->count++;
     return 0;
@@ -537,7 +610,11 @@ static double json_polyline_length(cJSON* pts) {
 
 /* 端点相接（≤3m）才连后继。20m 的路线桥不算接上，不新加节点。 */
 #define ROUTER_ENDPOINT_SNAP_M 3.0
-#define ROUTER_SYNTH_MAX 2048
+/* 合成上限与图容量对齐：旧 2048 是合成实现细节冒充地图能力
+ * 边界，>1024 边无 lanes[] 的合法大地图整体 -1 落 fallback，
+ * 而图装得下 ROUTER_MAX_LANES（city_grid 5200 lane 已知形态）。
+ * 合成 lane 最终仍受 add_lane 的图容量/重复 id 校验兜底。 */
+#define ROUTER_SYNTH_MAX ROUTER_MAX_LANES
 
 typedef struct {
     cJSON* successors;
@@ -554,47 +631,64 @@ static int router_node_xy(cJSON* nodes, int index, double* x, double* y) {
     return json_pt_xy(cJSON_GetArrayItem(nodes, index), x, y);
 }
 
+/* 子分配全查：任一 cJSON 创建/挂载失败返回 NULL 由调用方
+ * 传播 -1。旧实现只查 CreateObject，OOM 时 lane 缺 id 被
+ * Pass1 按 skipped 跳过 rc=0、或空 lanes[] 残图冒充完整。
+ * 所有权：Add* 成功即转移（本地指针置 NULL），失败仍归本
+ * 函数，fail 路径逐个 Delete 非 NULL 者，不双重释放。 */
 static cJSON* router_make_lane(int edge_id, int index, int direction,
                                cJSON* nodes) {
-    cJSON* lane = cJSON_CreateObject();
+    /* ⑨ 全折线 centerline（反向 lane 逆序），lane 代价即折线长，
+     * 不用端点+length_m（闭环端点距 0 免费穿越、length_m 劫持
+     * 代价）；⑮ 子分配全查：任一创建/挂载失败返回 NULL 由调用
+     * 方传播硬失败，OOM 不冒充完整图。所有权：Add* 成功即转移
+     * （本地指针置 NULL），fail 路径逐个 Delete 非 NULL 者。 */
     char id[64];
     snprintf(id, sizeof id, "%d.lane.%d", edge_id, direction > 0 ? index : index + 100);
-    cJSON_AddStringToObject(lane, "id", id);
-    cJSON_AddNumberToObject(lane, "index", index);
-    cJSON_AddNumberToObject(lane, "direction", direction);
-    /* R10 both seats G1: synth centerline is the full nodes
-     * polyline (reversed for reverse lanes), not endpoints +
-     * declared length_m. The endpoints+length_m form needed a
-     * nodes-length reference exception in the length_m guard --
-     * exactly the max() reference that let user JSON hijack cost
-     * via giant nodes. Full polyline: lane cost is the polyline
-     * length itself (closed loop no longer costs 0, R7 G2) and
-     * the guard needs no synth exception. */
+    cJSON* lane = cJSON_CreateObject();
     cJSON* cl = cJSON_CreateArray();
-    int nn = cJSON_GetArraySize(nodes);
-    for (int i = 0; i < nn; i++) {
-        int src = direction > 0 ? i : nn - 1 - i;
-        cJSON_AddItemToArray(cl, cJSON_Duplicate(
-            cJSON_GetArrayItem(nodes, src), 1));
+    cJSON* succ = cJSON_CreateArray();
+    if (!lane || !cl || !succ) goto fail;
+    if (!cJSON_AddStringToObject(lane, "id", id)) goto fail;
+    if (!cJSON_AddNumberToObject(lane, "index", index)) goto fail;
+    if (!cJSON_AddNumberToObject(lane, "direction", direction)) goto fail;
+    {
+        int nn = cJSON_GetArraySize(nodes);
+        for (int i = 0; i < nn; i++) {
+            int src = direction > 0 ? i : nn - 1 - i;
+            cJSON* pt = cJSON_Duplicate(cJSON_GetArrayItem(nodes, src), 1);
+            if (!pt || !cJSON_AddItemToArray(cl, pt)) {
+                cJSON_Delete(pt);
+                goto fail;
+            }
+        }
     }
-    cJSON_AddItemToObject(lane, "centerline", cl);
-    cJSON_AddItemToObject(lane, "successors", cJSON_CreateArray());
+    if (!cJSON_AddItemToObject(lane, "centerline", cl)) goto fail;
+    cl = NULL;
+    if (!cJSON_AddItemToObject(lane, "successors", succ)) goto fail;
+    succ = NULL;
     return lane;
+fail:
+    cJSON_Delete(lane);
+    cJSON_Delete(cl);
+    cJSON_Delete(succ);
+    return NULL;
 }
 
 /** 没有 lanes[] 的边，用端点把相接的边连成车道后继。已有 lanes[] 的地图不动。
- * @return 0=完整；-1=合成 lane 超上限/内存失败，图不完整。 */
+ * @return 0=完整；-2=有跳过项（lanes 数/nodes/edge id 非法），
+ *         合成子集可用；-1=硬失败（合成超上限/OOM/建 lane
+ *         失败），旧实现静默截断仍 rc=0 报完整图。 */
 static int router_fill_endpoint_lanes(cJSON* rn) {
     cJSON* jedges = cJSON_GetObjectItemCaseSensitive(rn, "edges");
-    if (!cJSON_IsArray(jedges)) return 0;
+    if (!cJSON_IsArray(jedges)) return 0;  /* 主构建器随后显式 -1 */
 
     RouterSynthLane* synth = (RouterSynthLane*)calloc(ROUTER_SYNTH_MAX, sizeof *synth);
     if (!synth) return -1;
     int incomplete = 0;
-    int synth_truncated = 0;
     int ns = 0;
     int n_edges = cJSON_GetArraySize(jedges);
-    for (int ei = 0; ei < n_edges && ns < ROUTER_SYNTH_MAX; ei++) {
+    for (int ei = 0; ei < n_edges; ei++) {
         cJSON* edge = cJSON_GetArrayItem(jedges, ei);
         if (!cJSON_IsObject(edge)) continue;
         cJSON* jlanes = cJSON_GetObjectItemCaseSensitive(edge, "lanes");
@@ -623,12 +717,20 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
             n_fwd = n / 2;
             n_rev = n / 2;
         }
+        if (ns + n_fwd + n_rev > ROUTER_SYNTH_MAX) {
+            fprintf(stderr, "router: endpoint synth lanes exceed %d cap "
+                            "(edge %d) — partial graph refused\n",
+                    ROUTER_SYNTH_MAX, ei);
+            free(synth);
+            return -1;
+        }
         cJSON* arr = cJSON_CreateArray();
-        if (n_fwd > 0 && ns >= ROUTER_SYNTH_MAX) synth_truncated = 1;
-        for (int i = 1; i <= n_fwd && ns < ROUTER_SYNTH_MAX; i++) {
+        if (!arr) { free(synth); return -1; }
+        for (int i = 1; i <= n_fwd; i++) {
             cJSON* lane = router_make_lane(edge_id, i, 1, jnodes);
-            if (!lane) break;
-            cJSON_AddItemToArray(arr, lane);
+            if (!lane || !cJSON_AddItemToArray(arr, lane)) {
+                cJSON_Delete(lane); cJSON_Delete(arr); free(synth); return -1;
+            }
             synth[ns].successors = cJSON_GetObjectItemCaseSensitive(lane, "successors");
             snprintf(synth[ns].id, sizeof synth[ns].id, "%d.lane.%d", edge_id, i);
             synth[ns].dir = 1;
@@ -636,11 +738,11 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
             synth[ns].ex = x1; synth[ns].ey = y1;
             ns++;
         }
-        if (n_rev > 0 && ns >= ROUTER_SYNTH_MAX) synth_truncated = 1;
-        for (int i = 1; i <= n_rev && ns < ROUTER_SYNTH_MAX; i++) {
+        for (int i = 1; i <= n_rev; i++) {
             cJSON* lane = router_make_lane(edge_id, i, -1, jnodes);
-            if (!lane) break;
-            cJSON_AddItemToArray(arr, lane);
+            if (!lane || !cJSON_AddItemToArray(arr, lane)) {
+                cJSON_Delete(lane); cJSON_Delete(arr); free(synth); return -1;
+            }
             synth[ns].successors = cJSON_GetObjectItemCaseSensitive(lane, "successors");
             snprintf(synth[ns].id, sizeof synth[ns].id, "%d.lane.%d", edge_id, i + 100);
             synth[ns].dir = -1;
@@ -649,9 +751,11 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
             ns++;
         }
         cJSON_DeleteItemFromObject(edge, "lanes");
-        cJSON_AddItemToObject(edge, "lanes", arr);
+        if (!cJSON_AddItemToObject(edge, "lanes", arr)) {
+            cJSON_Delete(arr); free(synth); return -1;
+        }
     }
-    if (synth_truncated) incomplete = 1;  /* 合成 lane 超上限 = 图不完整 */
+    /* 合成超上限已在逐边预检硬失败 -1，不再静默截断。 */
     for (int a = 0; a < ns; a++) {
         for (int b = 0; b < ns; b++) {
             if (a == b || synth[a].dir != synth[b].dir) continue;
@@ -662,28 +766,42 @@ static int router_fill_endpoint_lanes(cJSON* rn) {
             const char* ia = strrchr(synth[a].id, '.');
             const char* ib = strrchr(synth[b].id, '.');
             if (!ia || !ib || strcmp(ia, ib) != 0) continue;
-            cJSON_AddItemToArray(synth[a].successors, cJSON_CreateString(synth[b].id));
+            cJSON* js = cJSON_CreateString(synth[b].id);
+            if (!js || !cJSON_AddItemToArray(synth[a].successors, js)) {
+                cJSON_Delete(js);
+                free(synth);
+                return -1;
+            }
         }
     }
     free(synth);
-    return incomplete ? -1 : 0;
+    return incomplete ? -2 : 0;
 }
 
 int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                                double lane_change_penalty, int* out_lane_count) {
     if (out_lane_count) *out_lane_count = 0;
-    if (!g || !road_net_json) return -1;
+    if (!g || !g->lanes || !g->edges || !g->lane_index || !road_net_json)
+        return -1;
+    if (!isfinite(lane_change_penalty) || lane_change_penalty < 0.0)
+        return -1;
 
     cJSON* rn = cJSON_Parse(road_net_json);
     if (!rn) return -1;
-    int incomplete = 0;   /* 建图不完整计数（无 id/重复 id/超限/加边失败） */
-    if (router_fill_endpoint_lanes(rn) != 0) incomplete++;
+    int incomplete = 0;   /* 不完整计数（跳过/未采纳项，-2） */
+    {
+        int fill_rc = router_fill_endpoint_lanes(rn);
+        if (fill_rc == -1) { cJSON_Delete(rn); return -1; }  /* 硬失败 */
+        if (fill_rc == -2) incomplete++;
+    }
     cJSON* jedges = cJSON_GetObjectItemCaseSensitive(rn, "edges");
     if (!cJSON_IsArray(jedges)) { cJSON_Delete(rn); return -1; }
 
     RouterStrIdMap strmap = {0};
     int n_edges = cJSON_GetArraySize(jedges);
     int lane_count = 0;
+    int build_rc = 0;
+    int succ_outside = 0;  /* route 过滤图外 successor（合法） */
 
     /* Pass 1：注册所有 lane（分配图 id，记录几何/road_id/direction/index） */
     for (int ei = 0; ei < n_edges; ei++) {
@@ -742,7 +860,7 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
             cJSON* jname = cJSON_GetObjectItemCaseSensitive(lane, "id");
             if (!cJSON_IsString(jname) || !jname->valuestring ||
                 !jname->valuestring[0]) {
-                /* 无 id lane 无法被 successors 引用，跳过即图不完整。 */
+                /* 无 id lane 无法被 successors 引用，跳过即不完整。 */
                 incomplete++;
                 continue;
             }
@@ -753,12 +871,12 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                 continue;
             }
             if (strid_map_find(&strmap, canon_id) >= 0) {
-                /* 重复 lane id：旧实现存两份、查找取第一个，后继边可能
-                 * 连到错的 lane。拒绝第二份并报不完整。 */
-                LOG_WARN("router", "duplicate lane id '%s' skipped",
+                /* 重复 lane id（含别名 001/1）：successors 指向
+                 * 哪条不确定，数据损坏硬失败 -1（⑮），不让后
+                 * 注册者静默顶替/错挂（⑨ 别名对账保留）。 */
+                LOG_WARN("router", "duplicate lane id '%s' — build failed",
                          jname->valuestring);
-                incomplete++;
-                continue;
+                build_rc = -1; goto done;
             }
 
             int direction = 1;
@@ -772,7 +890,7 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
             }
             int idx = li + 1;
             cJSON* jidx = cJSON_GetObjectItemCaseSensitive(lane, "index");
-            if (jidx && !json_int_range(jidx, 0, 10000, &idx)) {
+            if (jidx && !json_int_range(jidx, 0, ROUTER_MAX_LANE_IDX, &idx)) {
                 incomplete++;
                 idx = li + 1;
             }
@@ -849,36 +967,36 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                     incomplete++;
             }
 
+            /* 重复 id 已在上方 canon 对账硬失败，此处防御复查。 */
+            if (strid_map_find(&strmap, canon_id) >= 0) {
+                build_rc = -1; goto done;
+            }
             int lane_id = g->lane_count;
             if (router_add_lane_xy(g, lane_id, sx, ex, sy, ey,
-                                   idx, road_id, speed) == 0 &&
-                lane_len > g->lanes[lane_id].length)
-                g->lanes[lane_id].length = lane_len;
-            if (g->lane_count != lane_id + 1) {
-                /* 图已满（ROUTER_MAX_LANES）：不完整，报错不 return 0。 */
-                LOG_WARN("router", "lane graph full at %d lanes, remaining "
-                         "lanes dropped", g->lane_count);
-                incomplete++;
-                goto done;
+                                   idx, road_id, speed) != 0) {
+                /* 图已满/几何非法：硬失败 -1，不报假完整。 */
+                LOG_WARN("router", "lane graph full or lane rejected at "
+                         "%d lanes — build failed", g->lane_count);
+                build_rc = -1; goto done;
+            }
+            {
+                RouterLane* added = &g->lanes[g->lane_index[lane_id]];
+                if (lane_len > added->length) added->length = lane_len;
             }
             if (strid_map_add(&strmap, canon_id, lane_id) != 0) {
-                incomplete++;
-                goto done;
+                build_rc = -1; goto done;  /* OOM 硬失败 */
             }
             lane_count++;
         }
     }
 
     /* Pass 2：显式 successors（type=0）。
-     * 按 lane 字符串 id 对齐 graph_id（strid_map），不按 seq 顺序：
-     * Pass1 跳过无 id/重复 lane 后 seq 与图 id 错位，旧实现会把后续
-     * successors 全部连到别的 lane 上。 */
-    int succ_outside = 0;
-    /* Zero-length lanes (junction stubs in stock OSM maps: 1501
-     * short lane centerlines in zhengdong alone) stay traversable
-     * at ~0 cost -- that is their real geometry, and failing the
-     * build would -2 every stock map route. Counted and logged
-     * so the free traversal is visible, not silent (R8 rel G4). */
+     * 按 lane 字符串 id（canon）对齐 graph_id，不按 seq 顺序：
+     * Pass1 跳过无 id/坏 id lane 后 seq 与图 id 错位，旧实现会
+     * 把后续 successors 全部连到别的 lane 上。 */
+    /* Zero-length lanes (junction stubs in stock OSM maps) stay
+     * traversable at ~0 cost -- real geometry; counted/logged so
+     * free traversal is visible, not silent (⑨ R8). */
     int zero_len_lanes = 0;
     for (int i = 0; i < g->lane_count; i++)
         if (g->lanes[i].length <= 0.0) zero_len_lanes++;
@@ -903,7 +1021,7 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                                  sizeof(canon_id)))
                 continue;  /* Pass1 counted it incomplete */
             int graph_id = strid_map_find(&strmap, canon_id);
-            if (graph_id < 0) continue;  /* Pass1 已计数（重复/超限） */
+            if (graph_id < 0) continue;  /* Pass1 未注册（跳过项） */
 
             /* successors：字符串 id → 图 id */
             cJSON* jsucc = cJSON_GetObjectItemCaseSensitive(lane, "successors");
@@ -921,25 +1039,18 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                                               sizeof(scanon))
                         ? strid_map_find(&strmap, scanon) : -1;
                     if (tid < 0) {
-                        /* 指向图外 road（route 过滤掉的段）属合法，
-                         * 只计数汇总，不判不完整。Router alone
-                         * cannot tell route-filtered from truly
-                         * dangling; the loader is the authority and
-                         * strict-fails dangling successors in the
-                         * full map / embedded network (R7/R8), so a
-                         * dangling id here means the caller fed the
-                         * router unvalidated JSON directly. */
+                        /* 指向图外 road（route 过滤）合法，只计数；
+                         * loader 是悬空 successor 的权威校验方。 */
                         succ_outside++;
                         continue;
                     }
                     if (tid == graph_id) {
-                        /* Self-loop successor: cycle of length 1,
-                         * not connectivity (loader rejects too). */
-                        incomplete++;
+                        incomplete++;  /* 自环不是连通性 */
                         continue;
                     }
-                    if (router_add_edge(g, graph_id, tid, 0) != 0)
-                        incomplete++;
+                    if (router_add_edge(g, graph_id, tid, 0) != 0) {
+                        build_rc = -1; goto done;  /* 边表满硬失败 */
+                    }
                 }
             }
         }
@@ -957,11 +1068,15 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
             int da = (la->lane_idx >= 100) ? -1 : 1;
             int db = (lb->lane_idx >= 100) ? -1 : 1;
             if (da != db) continue;   /* 对向 lane 不互邻（禁止越线变道） */
-            long long didx = (long long)la->lane_idx - (long long)lb->lane_idx;
+            long long didx = (long long)la->lane_idx -
+                             (long long)lb->lane_idx;
             if (didx != 1 && didx != -1) continue;
-            /* 同方向相邻：a→b 与 b→a 双向 */
-            if (router_add_edge(g, a, b, 1) != 0) incomplete++;
-            if (router_add_edge(g, b, a, 2) != 0) incomplete++;
+            /* 同方向相邻双向；a/b 是 lanes[] 下标，add_edge 收
+             * lane id（⑮），边表满硬失败不静默丢边。 */
+            if (router_add_edge(g, la->id, lb->id, 1) != 0 ||
+                router_add_edge(g, lb->id, la->id, 2) != 0) {
+                build_rc = -1; goto done;
+            }
         }
     }
 
@@ -969,11 +1084,7 @@ int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
     for (int i = 0; i < g->edge_count; i++) {
         RouterEdge* e = &g->edges[i];
         if (e->type == 0) {
-            double len = 0;
-            for (int j = 0; j < g->lane_count; j++) {
-                if (g->lanes[j].id == e->from_id) { len = g->lanes[j].length; break; }
-            }
-            e->cost = len;
+            e->cost = g->lanes[g->lane_index[e->from_id]].length;
         } else {
             e->cost = lane_change_penalty;
         }
@@ -983,6 +1094,7 @@ done:
     strid_map_free(&strmap);
     cJSON_Delete(rn);
     if (out_lane_count) *out_lane_count = lane_count;
+    if (build_rc != 0) return build_rc;  /* 硬失败优先 */
     if (incomplete > 0) {
         LOG_WARN("router", "graph build INCOMPLETE: %d issue(s), %d lane(s), "
                  "%d edge(s)", incomplete, lane_count, g->edge_count);
@@ -993,6 +1105,7 @@ done:
 
 int router_lane_id_in_road(const RouterGraph* g, int road_id, int direction,
                            int lane_idx) {
+    if (!g || !g->lanes) return -1;
     int best = -1;
     for (int i = 0; i < g->lane_count; i++) {
         const RouterLane* l = &g->lanes[i];

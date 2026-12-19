@@ -399,14 +399,25 @@ static int navigation_init(MessageBus* bus, Transport* transport,
             g.ego_y = sc->ego.y;
             g.road_length_m = 3000.0;
             if (sc->duration_s > 0.0) (void)0;
+            g.graph_ready = 0;  /* reload 先摘旧图就绪标志，残图不冒充完整图 */
             if (g.lane_count > 0) {
                 router_graph_free(&g.lane_graph);  /* 防 reload 重复分配泄漏 */
                 router_graph_init(&g.lane_graph);
-                for (int i = 0; i < g.lane_count; ++i) {
-                    router_add_lane(&g.lane_graph, i, 0.0, g.road_length_m, i, 0, 22.0);
+                int graph_ok = (g.lane_count <= ROUTER_MAX_LANES);
+                for (int i = 0; graph_ok && i < g.lane_count; ++i) {
+                    if (router_add_lane(&g.lane_graph, i, 0.0, g.road_length_m,
+                                        i, 0, 22.0) != 0)
+                        graph_ok = 0;
                 }
-                router_build_topology(&g.lane_graph, 8.0);
-                g.graph_ready = 1;
+                if (graph_ok && router_build_topology(&g.lane_graph, 8.0) != 0)
+                    graph_ok = 0;
+                if (graph_ok) {
+                    g.graph_ready = 1;
+                } else {
+                    LOG_WARN("navigation",
+                             "lane graph build failed (lanes=%d) — route hops disabled",
+                             g.lane_count);
+                }
             }
             scenario_free(sc);
             g.active_goal_lane = -1;

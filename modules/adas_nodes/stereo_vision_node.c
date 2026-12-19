@@ -306,7 +306,21 @@ static int stereo_execute(TaskBase* task) {
 
         /* 2. DBSCAN 聚类 */
         int n_clusters = dbscan_run(&g.dbscan, g.point_buf, n);
-        g.clusters_total += (uint64_t)(n_clusters > 0 ? n_clusters : 0);
+        if (n_clusters < 0) {
+            if (g.frames_received % 30 == 1)
+                LOG_WARN("stereo_vision",
+                         "DBSCAN failed (eps=%.3f pts=%d) — frame skipped",
+                         g.dbscan_eps, n);
+            continue;
+        }
+        if ((g.dbscan.clusters_truncated > 0 ||
+             g.dbscan.dropped_nonfinite > 0) &&
+            g.frames_received % 30 == 1)
+            LOG_WARN("stereo_vision",
+                     "DBSCAN degraded: truncated=%d dropped_nonfinite=%d",
+                     g.dbscan.clusters_truncated,
+                     g.dbscan.dropped_nonfinite);
+        g.clusters_total += (uint64_t)n_clusters;
 
         /* 3. ClusterBounds → ObstacleList（最多 8 个，按点数排序取前 8） */
         ObstacleList obs_list;
@@ -452,6 +466,20 @@ static int stereo_vision_init(MessageBus* bus, Transport* transport,
                      "fallback to heuristic", g.cls_model_path);
             g.cls_enabled = 0;
         }
+    }
+
+    /* 配置量程门（与 perception/lidar init 同口径）：eps/min_pts
+     * 配错旧实现 init 照常成功、每帧 dbscan_run -1 跳帧，
+     * 节点活着但障碍物永不更新。显式 init 失败。 */
+    if (!isfinite(g.dbscan_eps) || g.dbscan_eps < 1.0e-3 ||
+        g.dbscan_eps > 1000.0 ||
+        g.dbscan_min_pts < 1 || g.dbscan_min_pts > DBSCAN_MAX_POINTS ||
+        !isfinite(g.ground_z_thresh) ||
+        g.ground_z_thresh < -100.0 || g.ground_z_thresh > 100.0) {
+        LOG_ERROR("stereo_vision",
+                  "invalid config eps=%.3f min_pts=%d ground_z=%.3f, abort init",
+                  g.dbscan_eps, g.dbscan_min_pts, g.ground_z_thresh);
+        return -1;
     }
 
     /* 初始化 DBSCAN */

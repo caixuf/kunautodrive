@@ -1258,6 +1258,32 @@ target_link_libraries(test_scenario_router flowengine_core)
 target_link_libraries(test_scenario_router m)
 add_test(NAME scenario_router_tests COMMAND test_scenario_router)
 set_tests_properties(scenario_router_tests PROPERTIES TIMEOUT 10)
+# DBSCAN 第一刀负例（陈旧簇/坏点/截断/边界回收）
+add_executable(test_dbscan_cluster tests/test_dbscan_cluster.c)
+target_link_libraries(test_dbscan_cluster flowengine_core m)
+add_test(NAME dbscan_cluster_tests COMMAND test_dbscan_cluster)
+set_tests_properties(dbscan_cluster_tests PROPERTIES TIMEOUT 10)
+# kalman_tracker 第一刀负例（非法 dt/参数/检测、COASTING 外推、更新失败不确认）
+add_executable(test_kalman_tracker tests/test_kalman_tracker.c)
+target_link_libraries(test_kalman_tracker flowengine_core m)
+add_test(NAME kalman_tracker_tests COMMAND test_kalman_tracker)
+set_tests_properties(kalman_tracker_tests PROPERTIES TIMEOUT 10)
+# serial_port 负例（pty：部分行保留/超长 -2 重同步/deadline；
+# 波4按 ⑰ 注册口径对齐：无条件注册、非 Linux 测试自跳过 stub，
+# 不在 CMake 层静默少注册一个测试冒充全绿）
+add_executable(test_serial_port tests/test_serial_port.c)
+target_link_libraries(test_serial_port flowengine_core)
+add_test(NAME serial_port_tests COMMAND test_serial_port)
+set_tests_properties(serial_port_tests PROPERTIES TIMEOUT 10)
+# frenet_bridge 负例（入参校验/障碍上限/陈旧状态 fail-closed；
+# 波4按 ⑰ dep 契约对齐：Eigen 守卫用 FLOWENGINE_HAVE_EIGEN，
+# 与 frenet_bridge 目标本身同守卫，ALLOW_NO_EIGEN 时同步缺席）
+if(FLOWENGINE_HAVE_EIGEN)
+    add_executable(test_frenet_bridge tests/test_frenet_bridge.cpp)
+    target_link_libraries(test_frenet_bridge frenet_bridge m)
+    add_test(NAME frenet_bridge_tests COMMAND test_frenet_bridge)
+    set_tests_properties(frenet_bridge_tests PROPERTIES TIMEOUT 30)
+endif()
 # D3-2: traffic_density scenario 契约单测
 add_executable(test_traffic_density_scenario tests/test_traffic_density_scenario.c)
 target_link_libraries(test_traffic_density_scenario flowengine_core)
@@ -1494,6 +1520,13 @@ target_include_directories(test_ltv_mpc PRIVATE src/algorithms)
 target_link_libraries(test_ltv_mpc m)
 add_test(NAME ltv_mpc_kkt COMMAND test_ltv_mpc)
 set_tests_properties(ltv_mpc_kkt PROPERTIES TIMEOUT 10)
+
+# ⑮ QP 求解核心单测（LDLᵀ 残差/稠密参考/失败语义，2026-12-18 第一刀）
+add_executable(test_pjqp tests/test_pjqp.c src/algorithms/piecewise_jerk_qp.c)
+target_include_directories(test_pjqp PRIVATE include)
+target_link_libraries(test_pjqp m)
+add_test(NAME pjqp_tests COMMAND test_pjqp)
+set_tests_properties(pjqp_tests PROPERTIES TIMEOUT 10)
 
 # D2-06 / A11: localization/lane_match 失效降级单测 (planning nearest_lane fallback)
 add_executable(test_planning_fallback_when_match_invalid modules/adas_nodes/test_planning_fallback_when_match_invalid.cpp)

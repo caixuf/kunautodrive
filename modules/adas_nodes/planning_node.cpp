@@ -23,6 +23,7 @@
 #include "traffic_light.h"
 #include "adas_msgs_gen.h"   /* ObstacleList_deserialize */
 #include "piecewise_jerk_qp.h"
+#include <cmath>  /* std::isfinite（smooth 失败降级判定） */
 #include "planning_speed_smooth.h"
 #include "planning_tl_stop.h"
 #include "road_speed_policy.h"
@@ -134,6 +135,7 @@ struct PlanningContext {
     void*         frenet{nullptr};  /* unused stub */
 #endif
     int           plan_count{0};
+    uint64_t      ref_smooth_fallback_frames{0};  /* ⑮R2/R3: pjqp_smooth_2d 失败帧数（含降级发布与跳过发布），进 planning/debug */
     double        target_speed{0.0};
 
     /* 从 fusion/localization 或 vehicle/state 解析的最新状态。
@@ -3914,6 +3916,7 @@ publish_trajectory:
                 cJSON_AddNumberToObject(dbg, "traj_swept_check_frames", (double)g.traj_swept_check_frames);
                 cJSON_AddNumberToObject(dbg, "traj_swept_static_hits", (double)g.traj_swept_static_hits);
                 cJSON_AddNumberToObject(dbg, "traj_swept_reject_frames", (double)g.traj_swept_reject_frames);
+                cJSON_AddNumberToObject(dbg, "ref_smooth_fallback_frames", (double)g.ref_smooth_fallback_frames);
                 cJSON_AddNumberToObject(dbg, "traj_swept_dynamic_frames", (double)g.traj_swept_dynamic_frames);
                 cJSON_AddNumberToObject(dbg, "traj_swept_dynamic_hits", (double)g.traj_swept_dynamic_hits);
                 cJSON_AddNumberToObject(dbg, "traj_swept_dynamic_close_frames", (double)g.traj_swept_dynamic_close_frames);
@@ -3960,10 +3963,59 @@ publish_trajectory:
                     raw_y[i] = py;
                 }
 
-                /* QP 平滑 */
+                /* QP 平滑（⑮第一刀：必须查返回码，失败时 sm_x/sm_y 未写，
+                 * 不得当有效参考线发布。降级口径：原始点全有限则退回原始线
+                 * 并告警；原始点含非有限则本帧不发布参考线。）
+                 * 注：此处仅改调用点查 rc 一处，与⑬规划线协调，勿在此
+                 * 顺手改参考线语义。 */
                 double sm_x[101], sm_y[101];
                 double w_raw = 10.0;  /* 原始点信任度，越大越贴合原始线型 */
-                pjqp_smooth_2d(sm_x, sm_y, raw_x, raw_y, w_raw, n_ref);
+                int smooth_rc = pjqp_smooth_2d(sm_x, sm_y, raw_x, raw_y,
+                                               w_raw, n_ref);
+                /* ⑮R3: 成功路径同样过量级守卫——平滑成功但坐标量级
+                 * 超 float 范围时，下方强转溢出成 inf 仍是假参考线，
+                 * 与降级路径守卫不对称（两席一般项）。 */
+                if (smooth_rc == PJQP_OK) {
+                    for (int i = 0; i < n_ref; i++) {
+                        if (!std::isfinite(sm_x[i]) ||
+                            !std::isfinite(sm_y[i]) ||
+                            std::fabs(sm_x[i]) > 3.0e38 ||
+                            std::fabs(sm_y[i]) > 3.0e38) {
+                            smooth_rc = PJQP_ERR_ITER;
+                            break;
+                        }
+                    }
+                }
+                if (smooth_rc != PJQP_OK) {
+                    /* ⑮R2: 降级计数进 planning/debug（上方 dbg 发布在本
+                     * 帧平滑之前，计数滞后一帧可见），日志限频防刷屏；
+                     * 原始点除有限外还要量级可转 float，否则降级线
+                     * 强转溢出成 inf 照样是假参考线。 */
+                    g.ref_smooth_fallback_frames++;
+                    bool raw_usable = true;
+                    for (int i = 0; i < n_ref; i++) {
+                        if (!std::isfinite(raw_x[i]) ||
+                            !std::isfinite(raw_y[i]) ||
+                            std::fabs(raw_x[i]) > 3.0e38 ||
+                            std::fabs(raw_y[i]) > 3.0e38)
+                            raw_usable = false;
+                    }
+                    if (g.ref_smooth_fallback_frames % 100 == 1)
+                        LOG_WARN("planning",
+                                 "pjqp_smooth_2d failed rc=%d -> %s "
+                                 "(fallback_frames=%llu)",
+                                 smooth_rc,
+                                 raw_usable ? "fallback to raw reference line"
+                                            : "skip reference line publish",
+                                 (unsigned long long)
+                                     g.ref_smooth_fallback_frames);
+                    if (raw_usable) {
+                        memcpy(sm_x, raw_x, sizeof(raw_x));
+                        memcpy(sm_y, raw_y, sizeof(raw_y));
+                    } else {
+                        n_ref = 0;  /* 下方填充循环与发布均跳过 */
+                    }
+                }
 
                 /* 填充参考线点，计算 heading 和曲率 */
                 for (int i = 0; i < n_ref; i++) {
@@ -4009,7 +4061,8 @@ publish_trajectory:
                 memcpy(ref_buf, &ref_count, sizeof(ref_count));
                 memcpy(ref_buf + 2, ref_pts, n_ref * sizeof(ReferenceLinePoint));
                 ref_len_bytes = 2 + n_ref * sizeof(ReferenceLinePoint);
-                transport_publish(transport_, TOPIC_PLANNING_REFERENCE_LINE, ref_buf, ref_len_bytes);
+                if (n_ref > 0)
+                    transport_publish(transport_, TOPIC_PLANNING_REFERENCE_LINE, ref_buf, ref_len_bytes);
             }
 
             if (g.plan_count % 25 == 1) {

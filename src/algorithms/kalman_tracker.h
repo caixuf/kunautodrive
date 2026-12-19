@@ -97,20 +97,32 @@ typedef struct {
     double  q_pos;              /**< 位置过程噪声方差 */
     double  q_vel;              /**< 速度过程噪声方差 */
     double  r_pos;              /**< 位置测量噪声方差 */
+
+    /* 诊断计数（结构尾部追加，仓外插件须重编） */
+    int     rejected_dets;      /**< 累计被入口门拒绝的非法检测数
+                                 * （非有限/量程外位置速度尺寸置信度等） */
+    int     rejected_frames;    /**< 累计被拒绝的整帧数（dt/参数非法、
+                                 * n_dets 负、dets NULL 而 n_dets>0） */
+    int     dropped_tracks;     /**< 累计丢弃数：轨迹表满新建被丢 +
+                                 * 状态毒化轨迹被清除 */
+    int     update_rejected;    /**< 累计 kf_update 失败数（S 非正定/
+                                 * 更新后出域）：不计 hit、不确认 */
 } KalmanTracker;
 
 /* ── API ────────────────────────────────────────────────────── */
 
 /**
  * 初始化跟踪器。
- * @param kt   实例
- * @param dt   预测步长 (s)
+ * @param kt   实例（NULL 安全 no-op）
+ * @param dt   预测步长 (s)，须有限且 ∈(0,1]；非法时 dt=0，
+ *             predict/associate 整帧拒绝计数，不静默毒化轨迹
  */
 void ktracker_init(KalmanTracker* kt, double dt);
 
 /**
- * 预测步: 所有轨迹向前推进一步。
- * 每个传感器帧调用一次（在关联更新之前）。
+ * 预测步: 所有轨迹（含 COASTING）向前推进一步。
+ * 每个传感器帧调用一次（在关联更新之前）。状态毒化/出域
+ * 轨迹在此清除计数，不以陈旧确认轨迹继续发布。
  */
 void ktracker_predict(KalmanTracker* kt);
 
@@ -120,7 +132,10 @@ void ktracker_predict(KalmanTracker* kt);
  *
  * @param kt     实例
  * @param dets   检测列表
- * @param n_dets 检测数量
+ * @param n_dets 检测数量 [0, KTRACKER_MAX_DETS]，超出部分丢弃计数；
+ *               非法检测逐个拒绝计数（rejected_dets），不建轨迹；
+ *               n_dets>0 但全部非法时整帧不推进生命周期（坏数据
+ *               不等于目标消失），n_dets==0 才是真无检测记 miss
  */
 void ktracker_associate_and_update(KalmanTracker* kt,
                                     const KTrackDetection* dets, int n_dets);
