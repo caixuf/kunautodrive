@@ -793,6 +793,78 @@ function boxHides(nv) {
   if (nv.cat === 'viewport' || nv.cat === 'container') return nv.n < 0.5;
   return false;
 }
+/* R26 color-mix 百分比求值传播：stop 百分比不止裸 N%——
+ * calc(0px/1px*100%)/calc(0%)/min/clamp/abs/hypot/mod/rem
+ * 等数学函数百分比与裸值同判（实机双 calc(0%)、0%+calc(0%)、
+ * hz/分辨率除法式、-webkit-text-fill-color 同式 alpha 全 0，
+ * 双 calc(5%) 和 10% alpha 0.1、双 calc(50%) alpha 1）；
+ * 百分比走同一 mathTypeOf 判型（须 percentage，calc(0)/
+ * calc(0px)/calc-size()/round() 整声明无效）+ 同一
+ * evalCalc/numericVal 求值，旧正则只认裸 N% 把 calc 百分比
+ * 吞进颜色名按双隐式 50/50 放行。百分比可前置（calc(0%)
+ * red 实机有效）；插值法可省略（裸 color-mix(red,blue)
+ * 默认 oklab 实机有效）；裸百分比域 [0,100]、双裸百分比
+ * 和为 0 整声明无效回落（实机 color-mix(red 0%,blue 0%)
+ * 与 in srgb 版同无效、回落不透明黑，救援位不洗白前写
+ * transparent），calc 和为 0 则有效 alpha 0。返回
+ * [{color,pct,literal}] 或 null（明确无效）。 */
+function parseColorMix(val, vars) {
+  const m = String(val).trim()
+    .match(/^color-mix\(([\s\S]*)\)$/);
+  if (!m) return null;
+  const parts = splitTopLevel(m[1]);
+  let stopParts = parts;
+  if (/^in\s/.test(parts[0] || '')) {
+    const toks = parts[0].split(/\s+/);
+    const spaces = ['srgb', 'srgb-linear', 'display-p3',
+      'a98-rgb', 'prophoto-rgb', 'rec2020', 'lab', 'oklab',
+      'xyz', 'xyz-d50', 'xyz-d65', 'hsl', 'hwb', 'lch',
+      'oklch'];
+    const polar = ['hsl', 'hwb', 'lch', 'oklch'];
+    if (toks.length === 2) {
+      if (!spaces.includes(toks[1])) return null;
+    } else if (toks.length === 4) {
+      if (!polar.includes(toks[1])
+          || !['shorter', 'longer', 'increasing',
+            'decreasing'].includes(toks[2])
+          || toks[3] !== 'hue') return null;
+    } else return null;
+    stopParts = parts.slice(1);
+  }
+  if (stopParts.length !== 2) return null;
+  const stops = [];
+  for (const part of stopParts) {
+    let color = null, pct = null, literal = false;
+    for (const tok of valueTokens(part)) {
+      const bare = tok.match(
+        /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)%$/);
+      const fn = fnNameOf(tok);
+      if (bare || (fn && VALUE_FNS.includes(fn))) {
+        if (pct !== null) return null;
+        if (bare) {
+          pct = parseFloat(bare[1]);
+          literal = true;
+          if (pct < 0 || pct > 100) return null;
+        } else {
+          if (fn === 'calc-size' || /\bround\(/.test(tok)) {
+            return null;
+          }
+          if (mathTypeOf(tok) !== 'percentage') return null;
+          const nv = numericVal(tok, vars);
+          if (!nv || nv.missing || nv.unparseable
+              || nv.cat !== 'pct') return null;
+          pct = nv.n;
+        }
+      } else if (color === null) color = tok;
+      else return null;
+    }
+    if (color === null || !isColorTok(color)) return null;
+    stops.push({ color, pct, literal });
+  }
+  if (stops.every((x) => x.literal)
+      && stops[0].pct + stops[1].pct === 0) return null;
+  return stops;
+}
 function alphaOfColor(val, vars) {
   val = stripOuterParens(String(val).trim());
   if (val === 'transparent') return 0;
@@ -897,41 +969,33 @@ function alphaOfColor(val, vars) {
     if (parts.length === 4) return alphaTok(parts[3]);
     return 1;
   }
-  /* R7 color-mix 隐式百分比：color-mix(in srgb, transparent 90%,
-   * #fff) 中 #fff 隐式 10% → alpha 0.1；双隐式各 50%；百分比
-   * 和 <100 时 alpha 再乘 sum/100（CSS Color 5 规范）。逐 stop
-   * 解析颜色 alpha（transparent/hex/rgba/命名色=1）加权求和，
-   * 不许只看显式百分比漏掉隐式那半。 */
-  m = val.match(/^color-mix\(([\s\S]*)\)$/);
-  if (m) {
-    const parts = [];
-    let depth = 0, cur = '';
-    for (const ch of m[1]) {
-      if (ch === '(') depth++;
-      if (ch === ')') depth--;
-      if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; }
-      else cur += ch;
-    }
-    parts.push(cur.trim());
-    const stops = parts.slice(1).map((part) => {
-      const pm = part.match(/^(.*?)(?:\s+(\d+\.?\d*)%)?$/);
-      const colorPart = (pm ? pm[1] : part).trim();
-      const pct = pm && pm[2] !== undefined ? parseFloat(pm[2]) : null;
-      let a = alphaOfColor(colorPart, vars);
-      if (a === null) a = colorPart === 'transparent' ? 0 : 1;
-      return { pct, alpha: a };
-    }).filter((x) => x);
-    if (stops.length === 2) {
-      let [p1, p2] = [stops[0].pct, stops[1].pct];
-      if (p1 === null && p2 === null) { p1 = 50; p2 = 50; }
-      else if (p1 === null) p1 = 100 - p2;
-      else if (p2 === null) p2 = 100 - p1;
-      const sum = p1 + p2;
-      if (sum <= 0) return 0;
-      const alpha = (stops[0].alpha * p1 + stops[1].alpha * p2) / sum;
-      return sum < 100 ? alpha * sum / 100 : alpha;
-    }
-    return null;
+  /* R7/R26 color-mix 隐式百分比 + 百分比求值：color-mix
+   * (in srgb, transparent 90%, #fff) 中 #fff 隐式 10% →
+   * alpha 0.1；双隐式各 50%；百分比和 <100 时 alpha 再乘
+   * sum/100（双 calc(5%) 和 10% → alpha 0.1，CSS Color 5
+   * 规范）。stop 百分比经 parseColorMix 同一 evalCalc 求值
+   * （calc 除法式/裸值/隐式同口径，负 calc 百分比钳 0、
+   * 隐式补额钳 0，实机 calc(-10%)+calc(50%) alpha 0.5）；
+   * 逐 stop 颜色 alpha 加权求和。无效 color-mix（双裸
+   * 0% 和零/错型百分比/非两 stop）fail-closed 按 0，
+   * 声明有效性由 isColorTok 同源 parseColorMix 把关
+   * （无效声明丢弃回判，不洗白救援）。 */
+  if (/^color-mix\(/.test(val)) {
+    const stops = parseColorMix(val, vars);
+    if (!stops) return 0;
+    const alphas = stops.map((x) => {
+      const a = alphaOfColor(x.color, vars);
+      return a === null ? (x.color === 'transparent' ? 0 : 1) : a;
+    });
+    let [p1, p2] = stops.map((x) => (x.pct === null
+      ? null : Math.max(0, x.pct)));
+    if (p1 === null && p2 === null) { p1 = 50; p2 = 50; }
+    else if (p1 === null) p1 = Math.max(0, 100 - p2);
+    else if (p2 === null) p2 = Math.max(0, 100 - p1);
+    const sum = p1 + p2;
+    if (sum <= 0) return 0;
+    const alpha = (alphas[0] * p1 + alphas[1] * p2) / sum;
+    return sum < 100 ? alpha * sum / 100 : alpha;
   }
   return null;
 }
@@ -968,10 +1032,27 @@ function maskAlphaMin(val) {
     const a = alphaOfColor(v.slice(m.index, close + 1));
     if (a !== null) alphas.push(a);
   }
-  if (v.includes('color-mix(')) {
-    const cm = v.slice(v.indexOf('color-mix('));
-    const a = alphaOfColor(cm.replace(/\)\s*$/, ')'));
-    alphas.push(a === null ? 0 : a);
+  /* R26 mask 内 color-mix 平衡括号提取最外层逐个求值
+   * （梯度 color-mix(in srgb,red calc(0%),blue calc(0%))
+   * 色标 alpha 0 整段抹掉；旧 slice 到串尾把后续色标吞进
+   * stop 解析）。嵌套 color-mix 已含在外层 alpha 内不重复。 */
+  {
+    let coveredUntil = -1;
+    for (const m of v.matchAll(/color-mix\(/g)) {
+      if (m.index < coveredUntil) continue;
+      let depth = 0, close = -1;
+      for (let i = m.index + m[0].length - 1; i < v.length; i++) {
+        if (v[i] === '(') depth++;
+        else if (v[i] === ')') {
+          depth--;
+          if (depth === 0) { close = i; break; }
+        }
+      }
+      if (close < 0) { alphas.push(0); continue; }
+      coveredUntil = close + 1;
+      const a = alphaOfColor(v.slice(m.index, close + 1));
+      alphas.push(a === null ? 0 : a);
+    }
   }
   /* R10 命名色色标（white/black 等）alpha=1，不可解析梯度
    * 才按藏匿挡（luminance 模式下黑白由亮度判读另行把关）。 */
@@ -2121,7 +2202,12 @@ function mathTypeOf(tok) {
        * 对 flex-basis 无效，属性适用面由 isLenPctTok
        * 按 prop 关键词表把关）；sum 须 length-percentage
        * （size=size 得 number 无效、裸 number/banana
-       * 无效）；嵌套 calc-size 无效。结果 length-
+       * 无效）；sum 内/数学函数内嵌套 calc-size 无效
+       * （实机 calc(calc-size(auto,120px)) 与
+       * calc-size(auto,calc-size(auto,120px)) 无效），
+       * basis 位嵌套 calc-size 实机有效
+       * （calc-size(calc-size(auto,120px),120px)
+       * =120px）。结果 length-
        * percentage。 */
       if (mathDepth > 0 || inCalcSize) return null;
       i += fnM[0].length;
@@ -2343,6 +2429,15 @@ function isColorTok(tok) {
       tok.slice(tok.indexOf('(') + 1, -1));
     return parts.length === 2
       && parts.every((x) => isColorTok(x.trim()));
+  }
+  /* R26 color-mix 文法同源把关：恰两 stop、插值法合法
+   * （可省略默认 oklab）、stop 颜色合法、百分比裸值域
+   * [0,100] 或数学函数 percentage 型（calc(0)/calc(0px)/
+   * calc-size/round 无效）、双裸百分比和零无效——无效
+   * 整声明丢弃回判（transparent 前写保留、单独回落
+   * 不透明），不许 alpha 求值侧 fail-closed 冒充有效。 */
+  if (fn === 'color-mix') {
+    return parseColorMix(tok, null) !== null;
   }
   {
     const inner0 = tok.slice(tok.indexOf('(') + 1, -1).trim();
@@ -7148,6 +7243,39 @@ function scanCss(css) {
     ['box', '#dh-kmh{width:0.1cqi}'],
     ['font', '#dh-kmh{font-size:0.1cqb}'],
     ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-left:5cqb;transform:translateX(110px)}'],
+    /* R26 color-mix 百分比 calc/除法求值 alpha 归零
+     * （color+text-fill 双通道，百分比和缩放） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(0px / 1px * 100%), blue calc(0px / 1px * 100%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(0%), blue calc(0%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red 0%, blue calc(0%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(0%), blue 0%)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(0hz / 1hz * 100%), blue calc(0hz / 1hz * 100%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(0dpi / 1dpi * 100%), blue calc(0dppx / 1x * 100%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red calc(0px / 1px * 100%), blue calc(0px / 1px * 100%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red calc(0%), blue calc(0%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red 0%, blue calc(0%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(5%), blue calc(5%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red calc(5%), blue calc(5%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red min(0%, 50%), blue min(0%, 50%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red clamp(0%, 0%, 50%), blue clamp(0%, 0%, 50%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, calc(0%) red, calc(0%) blue)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(red calc(0%), blue calc(0%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, color-mix(in srgb, red calc(0%), blue calc(0%)) calc(100%), blue calc(0%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:light-dark(color-mix(in srgb, red calc(0%), blue calc(0%)), red)}'],
+    ['opacity-color-filter', '#dh-kmh{color:rgb(from color-mix(in srgb, red calc(0%), blue calc(0%)) r g b)}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(red 0%, blue 0%)}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:transparent;-webkit-text-fill-color:color-mix(in srgb, red 0%, blue 0%)}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red calc(0), blue calc(0))}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red calc(0px), blue calc(0px))}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red calc-size(auto, 0%), blue calc-size(auto, 0%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(-10%), blue calc(-10%))}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(color-mix(in srgb, red calc(0%), blue calc(0%)), red)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, transparent calc(90%), #fff calc(10%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, rgb(255 0 0 / calc(0px / 1px)) calc(100%), blue calc(0%))}'],
+    /* R26 嵌套 calc-size 口径：数学函数/sum 内嵌套无效
+     * 救援不洗白（basis 位嵌套良性见 benign） */
+    ['box', '#dh-kmh{width:0;width:calc(calc-size(auto, 120px))}'],
+    ['box', '#dh-kmh{width:0;width:calc-size(auto, calc-size(auto, 120px))}'],
   ];
   const R19_TAGGED_BENIGN = [
     ['display-visibility', '#dh-kmh{visibility:visible}'],
@@ -7627,6 +7755,30 @@ function scanCss(css) {
     ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;font-size:5cqi}'],
     ['margin', '#dh-kmh{margin-left:11cqmin}'],
     ['margin', '#dh-kmh{margin-left:5cqmax}'],
+    /* R26 color-mix 百分比求值良性（双 50% 双通道放行、
+     * 隐式补额/裸式默认 oklab/双裸 0% 无效回落） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(50%), blue calc(50%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red calc(50%), blue calc(50%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(1px / 2px * 100%), blue calc(1px / 2px * 100%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red calc(1hz / 2hz * 100%), blue calc(1hz / 2hz * 100%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(50%), blue)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(0%), blue)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(red 50%, blue 50%)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(red, blue)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(red 0%, blue 0%)}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red 0%, blue 0%)}'],
+    ['opacity-color-filter', '#dh-kmh{color:red;color:color-mix(red 0%, blue 0%)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(100%), blue calc(100%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(150%), blue calc(150%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(-10%), blue calc(60%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, calc(50%) red, calc(50%) blue)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in oklch, red calc(50%), blue calc(50%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in hsl longer hue, red calc(50%), blue calc(50%))}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(color-mix(in srgb, red calc(50%), blue calc(50%)), red)}'],
+    ['box', '#dh-kmh{width:calc-size(calc-size(auto, 120px), 120px)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, rgb(255 0 0 / 0) calc(50%), blue calc(50%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red calc(50%), blue calc(50%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:transparent;-webkit-text-fill-color:color-mix(in srgb, red calc(50%), blue calc(50%))}'],
   ];
   const counter = [
     '#dh-kmh{visibility:hidden!important}',
@@ -8254,10 +8406,10 @@ function scanCss(css) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
   for (const [fam, c] of R19_TAGGED_COUNTER) {
-    ok(`R25 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
+    ok(`R26 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
   }
   for (const [fam, c] of R19_TAGGED_BENIGN) {
-    ok(`R25 scanner allows benign [${fam}] ` + c,
+    ok(`R26 scanner allows benign [${fam}] ` + c,
       scanCss(c).length === 0);
   }
   /* R19-6/R20 同源双向锁：枚举族 == 标记者族（双向）、guarded
@@ -8269,14 +8421,14 @@ function scanCss(css) {
       .sort();
     const tagB = [...new Set(R19_TAGGED_BENIGN.map((x) => x[0]))]
       .sort();
-    ok('R25 coverage families == tagged counter families',
+    ok('R26 coverage families == tagged counter families',
       JSON.stringify(famIds) === JSON.stringify(tagC));
-    ok('R25 coverage families == tagged benign families',
+    ok('R26 coverage families == tagged benign families',
       JSON.stringify(famIds) === JSON.stringify(tagB));
-    ok('R25 guarded props == coverage enumeration expansion',
+    ok('R26 guarded props == coverage enumeration expansion',
       JSON.stringify(GUARDED_PROPS) === JSON.stringify(
         COVERAGE_FAMILIES.flatMap((f) => f.props)));
-    ok('R25 coverage props disjoint',
+    ok('R26 coverage props disjoint',
       new Set(GUARDED_PROPS).size === GUARDED_PROPS.length);
     const canon = COVERAGE_FAMILIES
       .map((f) => f.id + ':' + f.props.join(',')).join('|');
@@ -8285,7 +8437,7 @@ function scanCss(css) {
       digest ^= canon.charCodeAt(i);
       digest = Math.imul(digest, 0x01000193) >>> 0;
     }
-    ok('R25 coverage digest lock ' + digest.toString(16),
+    ok('R26 coverage digest lock ' + digest.toString(16),
       digest.toString(16) === 'd063e26f');
   }
   /* R19-4 direction×fill×帧形生成矩阵：4 direction ×
