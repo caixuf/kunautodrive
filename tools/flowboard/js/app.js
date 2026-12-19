@@ -28,6 +28,8 @@ import {
   evaluateLaneDiag, evaluateGameHud, gameEntryGate, shouldReleaseGameOn,
   resolveShortcut, freshnessPrefix, envReadbackDecision, nextPerceptionMode,
   gameLinkDecision, releaseRetryDelayMs, GAME_CONTROL_TIMEOUT_MS,
+  fetchWithTimeout, ENV_SUBMIT_TIMEOUT_MS, ENV_READBACK_TIMEOUT_MS,
+  envSubmitTimeoutDecision,
 } from './observe.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
@@ -72,6 +74,12 @@ var _preGameCamera = null;
 
 /* 状态行双槽（R2 M1）：常驻徽标（画质降档/环境提交）与瞬时状态
  * 分离，固定占位行不跳动、不互相覆盖、长文案不 ellipsis 截结论。 */
+/* 用户动作 POST/读回统一超时（R7）：挂起连接不许让徽标/按钮永停
+ * pending。超时与取代（AbortError）分开判读见 observe.fetchWithTimeout。 */
+function fetchTimeout(url, options, timeoutMs) {
+  return fetchWithTimeout(function (u, o) { return fetch(u, o); },
+    url, options, timeoutMs);
+}
 var _perfBadge = { text: '', tone: '' };
 var _envBadge = { text: '', tone: '' };
 function _renderSceneBadges() {
@@ -280,12 +288,12 @@ async function loadIndependentMap(mapId, routeId) {
     return true;
   }
   try {
-    var response = await fetch('/api/map/preview', {
+    var response = await fetchTimeout('/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    });
+    }, 20000);
     var result = await response.json();
     if (!response.ok || !result.ok || !result.map) throw new Error('map load failed');
     INDEPENDENT_MAP_CACHE[key] = {
@@ -318,20 +326,20 @@ function applyIndependentRoadNetwork(topo) {
 async function fetchMapRoutes(mapId) {
   if (MAP_ROUTE_CACHE[mapId]) return MAP_ROUTE_CACHE[mapId];
   try {
-    var response = await fetch('/api/map/routes', {
+    var response = await fetchTimeout('/api/map/routes', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    });
+    }, 20000);
     if (!response.ok) {
       // 兼容旧服务：回退至 /api/map/preview
-      response = await fetch('/api/map/preview', {
+      response = await fetchTimeout('/api/map/preview', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({map: mapId}),
         cache: 'no-store',
-      });
+      }, 20000);
     }
     var result = await response.json();
     var apiRoutes = result && result.routes && Array.isArray(result.routes.routes)
@@ -396,11 +404,11 @@ async function runSelectedRoute() {
     return;
   }
   try {
-    var response = await fetch(serverUrl + '/api/sim/run', {
+    var response = await fetchTimeout(serverUrl + '/api/sim/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ route: item.id, map: map.value })
-    });
+    }, 20000);
     var result = await response.json();
     if (!response.ok || !result.ok) {
       toast(result.error || '仿真启动失败');
@@ -408,7 +416,8 @@ async function runSelectedRoute() {
     }
     toast('已启动路线：' + item.name + ' (PID ' + result.pid + ')');
   } catch (error) {
-    toast('仿真启动接口离线');
+    toast(error && error.name === 'TimeoutError'
+      ? '仿真启动未确认（请求超时），请查仿真状态' : '仿真启动接口离线');
     reportDiag('sim-run', error);
   }
 }
@@ -421,12 +430,12 @@ async function previewSelectedRoute() {
   var routeId = route.value;
   toast('正在主视口载入 ' + mapId + ' 地图…');
   try {
-    var response = await fetch('/api/map/preview', {
+    var response = await fetchTimeout('/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    });
+    }, 20000);
     var result = await response.json();
     if (!response.ok || !result.ok || !result.map) throw new Error(result && result.error ? result.error : 'map load failed');
     var topoData = toTopo(result.map, result.routes ? result.routes.routes : [], routeId);
@@ -805,7 +814,8 @@ async function rescueGameVehicle() {
   gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
   updateGameLightButtons();
   try {
-    var r = await fetch(serverUrl + '/api/game/rescue', { method: 'POST' });
+    var r = await fetchTimeout(serverUrl + '/api/game/rescue',
+      { method: 'POST' }, 3000);
     if (!r.ok) throw new Error('HTTP ' + r.status);
     _rescueMsgUntil = performance.now() + 3000;
     setText('game-alert', '✓ 已回到最近车道');
@@ -815,11 +825,14 @@ async function rescueGameVehicle() {
     reportDiag('game-rescue', e);
     var alertEl = document.getElementById('game-alert');
     _rescueMsgUntil = performance.now() + 3000;
+    var rescueTimeout = e && e.name === 'TimeoutError';
     if (alertEl) {
-      alertEl.textContent = '⚠ 回到车道失败，车辆未救援';
+      alertEl.textContent = rescueTimeout
+        ? '⚠ 回到车道未确认（请求超时）' : '⚠ 回到车道失败，车辆未救援';
       alertEl.classList.add('warn');
     }
-    toast('回到车道失败：救援接口不可达');
+    toast(rescueTimeout ? '回到车道未确认：救援请求超时'
+                        : '回到车道失败：救援接口不可达');
   }
 }
 
@@ -2326,11 +2339,12 @@ async function doConnect() {
     gameKeys = {};
     try {
       await waitForGameControlIdle();
-      var releaseResponse = await fetch(previousUrl + '/api/game/control', {
+      var releaseResponse = await fetchTimeout(
+        previousUrl + '/api/game/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({enabled:false})
-      });
+      }, 3000);
       if (!releaseResponse.ok) throw new Error('HTTP ' + releaseResponse.status);
     } catch (e) {
       reportDiag('game-release', e);
@@ -4160,18 +4174,19 @@ async function startTraining() {
     hidden: readOptionalInt('train-hidden')
   };
   try {
-    var r = await fetch(serverUrl+'/api/training/start', {
+    var r = await fetchTimeout(serverUrl+'/api/training/start', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify(payload)
-    });
+    }, 20000);
     var d = await r.json();
     if (!d.ok) { toast(d.error||'训练启动失败'); return; }
     toast('训练已启动');
     renderTrainingStatus({job:d.job, models:[]});
     refreshTrainingStatus();
   } catch(err) {
-    toast('训练接口离线');
+    toast(err && err.name === 'TimeoutError'
+      ? '训练启动未确认（请求超时），请查训练状态' : '训练接口离线');
   }
 }
 
@@ -4207,7 +4222,10 @@ async function setEnvironment() {
 
   try {
     _envAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    var r = await fetch(serverUrl + '/api/environment', {
+    // POST 本体超时（R7，R4 工程 P1）：只给 GET 加超时不够，POST
+    // 挂起时徽标永停「提交后端中…」。超时落未确认态（见 catch），
+    // 迟到响应被 fetchWithTimeout 丢弃不覆盖新态。
+    var r = await fetchTimeout(serverUrl + '/api/environment', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: _envAbort ? _envAbort.signal : undefined,
@@ -4215,33 +4233,38 @@ async function setEnvironment() {
         lighting: env.lighting, weather: env.weather,
         visibility_m: env.visibilityM,
       })
-    });
+    }, ENV_SUBMIT_TIMEOUT_MS);
     if (!_envSeqGuard.isCurrent(seq)) return;   // 过期响应不写状态
     if (!r.ok) throw new Error('HTTP ' + r.status);
     // 后端读回对账（R3）：GET 一致才说已确认生效，读不到/不一致
     // 降级「已提交，未确认生效」，不许把 POST 200 冒充生效
     var readback = null;
-    // 读回 GET 加 3s 超时（R4 P1）：后端挂死不许徽标永停「提交中」，
-    // 超时按未确认生效降级；控制器挂回 _envAbort，新一轮改环境可取消
+    // 读回 GET 3s 超时（R4 P1，R7 与 POST 同机制）：后端挂死不许
+    // 徽标永停「提交中」，超时按未确认生效降级；控制器挂回
+    // _envAbort，新一轮改环境可取消
     var getCtrl = typeof AbortController !== 'undefined'
       ? new AbortController() : null;
     _envAbort = getCtrl;
-    var getTimer = getCtrl
-      ? setTimeout(function () { getCtrl.abort(); }, 3000) : null;
     try {
-      var gr = await fetch(serverUrl + '/api/environment', {
+      var gr = await fetchTimeout(serverUrl + '/api/environment', {
         signal: getCtrl ? getCtrl.signal : undefined,
-      });
+      }, ENV_READBACK_TIMEOUT_MS);
       if (gr.ok) readback = await gr.json();
-    } catch (_) { readback = null; } finally {
-      if (getTimer) clearTimeout(getTimer);
-    }
+    } catch (_) { readback = null; }
     if (!_envSeqGuard.isCurrent(seq)) return;
     var decision = envReadbackDecision(env, readback);
     _envBadge = { text: decision.text, tone: decision.confirmed ? 'ok' : 'warn' };
     _renderSceneBadges();
   } catch (e) {
     if (!_envSeqGuard.isCurrent(seq)) return;
+    if (e && e.name === 'TimeoutError') {
+      // POST 超时（R7）：离开提交中态，落诚实未确认，不假成功
+      var timeoutDecision = envSubmitTimeoutDecision(env);
+      _envBadge = { text: timeoutDecision.text, tone: 'warn' };
+      _renderSceneBadges();
+      toast('环境本地已生效，提交超时，未确认生效');
+      return;
+    }
     if (e && e.name === 'AbortError') return;
     console.error('[environment] update failed', e);
     _envBadge = { text: '环境 ' + env.label + '（本地已生效，后端提交失败）', tone: 'warn' };
@@ -4252,16 +4275,17 @@ async function setEnvironment() {
 
 async function promoteTrainingModel(name) {
   try {
-    var r = await fetch(serverUrl+'/api/training/promote', {
+    var r = await fetchTimeout(serverUrl+'/api/training/promote', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({name: name})
-    });
+    }, 20000);
     var d = await r.json();
     toast(d.ok ? '已上线 '+name : (d.output||d.error||'上线失败'));
     refreshTrainingStatus();
   } catch(err) {
-    toast('上线接口离线');
+    toast(err && err.name === 'TimeoutError'
+      ? '上线未确认（请求超时），请查模型状态' : '上线接口离线');
   }
 }
 
@@ -4320,11 +4344,11 @@ async function refreshOpsStatus() {
 async function runOpsAction(action, extra) {
   var payload = Object.assign({ action: action }, extra || {});
   try {
-    var r = await fetch(serverUrl + '/api/ops/run', {
+    var r = await fetchTimeout(serverUrl + '/api/ops/run', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify(payload)
-    });
+    }, 20000);
     var d = await r.json();
     if (!d.ok) {
       setOpsOutput((d.error || '操作失败') + (d.output ? '\n' + d.output : ''));
@@ -4336,8 +4360,10 @@ async function runOpsAction(action, extra) {
     }
     refreshOpsStatus();
   } catch(err) {
-    setOpsOutput('运维接口离线');
-    toast('运维接口离线');
+    var opsTimeout = err && err.name === 'TimeoutError';
+    setOpsOutput(opsTimeout ? '运维操作未确认（请求超时），请查状态'
+                            : '运维接口离线');
+    toast(opsTimeout ? '运维操作未确认（请求超时）' : '运维接口离线');
   }
 }
 

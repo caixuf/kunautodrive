@@ -217,6 +217,9 @@ export function mapDataForScenario(scenarioName) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: id }),
+    // 挂起不许 _inflight 永锁、冷却重试永不触发（R7 同族）
+    signal: (typeof globalThis.AbortSignal !== 'undefined' && globalThis.AbortSignal.timeout)
+      ? globalThis.AbortSignal.timeout(20000) : undefined,
   })
     .then((r) => (r.ok ? r.json() : null))
     .then((res) => {
@@ -257,6 +260,8 @@ export function fetchSegmentIndex(mapId) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId, segment: -1 }),
+    signal: (typeof globalThis.AbortSignal !== 'undefined' && globalThis.AbortSignal.timeout)
+      ? globalThis.AbortSignal.timeout(20000) : undefined,
   })
     .then((r) => (r.ok ? r.json() : null))
     .then((res) => {
@@ -278,6 +283,8 @@ export function loadSegment(mapId, idx) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId, segment: idx }),
+    signal: (typeof globalThis.AbortSignal !== 'undefined' && globalThis.AbortSignal.timeout)
+      ? globalThis.AbortSignal.timeout(20000) : undefined,
   })
     .then((r) => (r.ok ? r.json() : null))
     .then((res) => {

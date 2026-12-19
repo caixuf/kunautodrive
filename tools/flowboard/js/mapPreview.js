@@ -367,6 +367,8 @@ async function boot() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
+      signal: (typeof globalThis.AbortSignal !== 'undefined' && globalThis.AbortSignal.timeout)
+        ? globalThis.AbortSignal.timeout(20000) : undefined,
     });
     const result = await response.json();
     if (!response.ok || !result.ok) throw new Error(result.error || '地图加载失败');

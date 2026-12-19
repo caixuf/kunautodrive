@@ -27,7 +27,8 @@ import {
   applyCameraButtons, applyLayerButtons, syncPerfSelect,
   shouldReleaseGameOn, resolveShortcut, envReadbackDecision,
   nextPerceptionMode, MINIMAP_COLORS, gameLinkDecision,
-  releaseRetryDelayMs,
+  releaseRetryDelayMs, fetchWithTimeout, ENV_SUBMIT_TIMEOUT_MS,
+  ENV_READBACK_TIMEOUT_MS, envSubmitTimeoutDecision,
 } from '../tools/flowboard/js/observe.js';
 import { ok, eq, done } from './test-utils.mjs';
 
@@ -722,8 +723,8 @@ ok('R4 CSS unknown 图层钮紧凑单行',
   css.includes('.vis-layer-btn.unknown{font-size:10px;padding:2px 6px'));
 ok('R4 CSS 事故轴注提亮放大',
   css.includes('#incident-axis{font-size:10.5px;color:#c9d1d9'));
-ok('R4 环境读回 GET 3s 超时接线',
-  appJs.includes('getCtrl.abort(); }, 3000)'));
+ok('R4 环境读回 GET 3s 超时接线（R7 同机制）',
+  appJs.includes('ENV_READBACK_TIMEOUT_MS'));
 ok('R4 app 表头判词走人话判读',
   appJs.includes('incidentVerdictText(model.primaryVerdict)'));
 
@@ -884,5 +885,52 @@ ok('R6 pagehide abort 在飞 enable',
 ok('R6 控制包带 generation 防旧 enable 后到',
   appJs.includes('generation: _gameGeneration') &&
   appJs.includes('_gameGeneration += 1'));
+
+// ── R7：环境 POST 本体超时 + 同族 POST 机制 ──
+eq('R7 环境 POST 超时与 GET 同级 3s', ENV_SUBMIT_TIMEOUT_MS, 3000);
+eq('R7 环境读回超时 3s', ENV_READBACK_TIMEOUT_MS, 3000);
+var envTimeout = envSubmitTimeoutDecision(envNight);
+ok('R7 超时判读未确认不假成功', !envTimeout.confirmed &&
+  envTimeout.text.includes('提交超时，未确认生效') &&
+  !envTimeout.text.includes('已确认') &&
+  !envTimeout.text.includes('提交后端中'));
+ok('R7 app.js 环境 POST 接超时机制',
+  appJs.includes('ENV_SUBMIT_TIMEOUT_MS') &&
+  appJs.includes('envSubmitTimeoutDecision(env)'));
+ok('R7 app.js 救援/释放 POST 接超时',
+  /api\/game\/rescue'[\s\S]{0,80}3000/.test(appJs) &&
+  appJs.includes("previousUrl + '/api/game/control'"));
+{
+  // 挂起 fetch（忽略 abort 信号、迟到才回）：超时先拒绝，迟到丢弃
+  var lateResolve;
+  var hanging = function () {
+    return new Promise(function (res) { lateResolve = res; });
+  };
+  var outcome = 'pending';
+  var p = fetchWithTimeout(hanging, '/api/environment',
+    { method: 'POST' }, 30);
+  p.then(function () { outcome = 'resolved'; },
+         function (e) { outcome = e.name; });
+  await new Promise(function (r) { setTimeout(r, 90); });
+  eq('R7 挂起 POST 超时触发 TimeoutError', outcome, 'TimeoutError');
+  lateResolve({ ok: true });
+  await new Promise(function (r) { setTimeout(r, 30); });
+  eq('R7 迟到响应不覆盖超时态', outcome, 'TimeoutError');
+  // 外部取代 abort 与超时分开：AbortError 静默让位
+  var ext = new AbortController();
+  var outcome2 = 'pending';
+  var p2 = fetchWithTimeout(hanging, '/api/environment',
+    { method: 'POST', signal: ext.signal }, 5000);
+  p2.then(function () { outcome2 = 'resolved'; },
+          function (e) { outcome2 = e.name; });
+  ext.abort();
+  await new Promise(function (r) { setTimeout(r, 30); });
+  eq('R7 取代 abort 是 AbortError 非超时', outcome2, 'AbortError');
+  // 快响应正常透传
+  var fast = await fetchWithTimeout(
+    function () { return Promise.resolve({ ok: true, tag: 'fast' }); },
+    '/api/environment', { method: 'POST' }, 1000);
+  eq('R7 快响应正常透传', fast.tag, 'fast');
+}
 
 done();

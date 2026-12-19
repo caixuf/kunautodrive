@@ -143,6 +143,71 @@ export function normalizeEnvironment(lighting, weather) {
 /** 环境后端读回对账（R3）：POST 200 只证明落盘；GET 读回 lighting/
  *  weather 与请求一致才许说「后端已确认生效」，读回缺失/不一致一律
  *  降级「已提交，未确认生效」，不许把提交冒充生效。 */
+export var ENV_SUBMIT_TIMEOUT_MS = 3000;
+export var ENV_READBACK_TIMEOUT_MS = 3000;
+
+/** 环境 POST 超时判读（R7）：POST 本身挂起不许徽标永停「提交后端
+ *  中…」。超时只证明客户端没等到回包，后端可能已落地也可能没收到，
+ *  诚实态是「提交超时，未确认生效」，不许报失败也不许报已确认。 */
+export function envSubmitTimeoutDecision(env) {
+  return {
+    confirmed: false,
+    text: '环境 ' + (env ? env.label : '') +
+      '（本地已生效，提交超时，未确认生效）',
+  };
+}
+
+/** 带超时的 fetch（R7 机制）：超时以 TimeoutError 拒绝并 abort 在飞
+ *  请求；外部 signal（新一轮操作取代旧请求）以 AbortError 拒绝，两者
+ *  不许混——超时要落诚实态，取代要静默让位。迟到响应（fetch 忽略
+ *  abort 信号晚回）一律丢弃，不许覆盖超时/新态冒充成功。 */
+export function fetchWithTimeout(fetchFn, url, options, timeoutMs) {
+  var opts = isObj(options) ? Object.assign({}, options) : {};
+  var external = opts.signal || null;
+  var ctrl = typeof AbortController !== 'undefined'
+    ? new AbortController() : null;
+  if (ctrl) opts.signal = ctrl.signal;
+  var ms = strictNum(timeoutMs);
+  return new Promise(function (resolve, reject) {
+    var settled = false;
+    var timer = null;
+    function cleanup() {
+      if (timer) clearTimeout(timer);
+      if (external && external.removeEventListener) {
+        external.removeEventListener('abort', onExternal);
+      }
+    }
+    function fail(err) {
+      if (settled) return;
+      settled = true; cleanup(); reject(err);
+    }
+    function abortInner() {
+      if (ctrl) { try { ctrl.abort(); } catch (_) {} }
+    }
+    function onExternal() {
+      abortInner();
+      var e = new Error('aborted'); e.name = 'AbortError'; fail(e);
+    }
+    if (external && external.aborted) { onExternal(); return; }
+    if (external && external.addEventListener) {
+      external.addEventListener('abort', onExternal);
+    }
+    if (ms !== null && ms > 0) {
+      timer = setTimeout(function () {
+        abortInner();
+        var e = new Error('fetch timeout ' + ms + 'ms');
+        e.name = 'TimeoutError'; e.code = 'FETCH_TIMEOUT'; fail(e);
+      }, ms);
+    }
+    var p;
+    try { p = fetchFn(url, opts); } catch (e) { fail(e); return; }
+    Promise.resolve(p).then(function (r) {
+      if (settled) return;
+      settled = true; cleanup(); resolve(r);
+    }, fail);
+  });
+}
+
 export function envReadbackDecision(env, payload) {
   var body = isObj(payload) ? payload : {};
   var inner = isObj(body.environment) ? body.environment
