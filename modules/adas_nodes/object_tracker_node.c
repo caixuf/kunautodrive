@@ -546,6 +546,7 @@ static int tracker_init(MessageBus* bus, Transport* transport,
             if (j) g.rate_hz = (float)j->valuedouble;
             cJSON_Delete(root);
         }
+    }
     /* 量程已由 params 契约表校验 [1,200]（波6交集，见上）；
      * 此处保留作纵深。 */
     if (!(g.rate_hz >= 1.0f) || g.rate_hz > 200.0f) {
