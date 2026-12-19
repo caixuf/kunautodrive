@@ -164,13 +164,13 @@ export function initCarMesh() {
     geo.translate(0, 0, -0.70);  // Z 居中（cabin 宽 1.40 / 2）
     return geo;
   })();
-  _carGeom.windshield = new T.BoxGeometry(0.06, 0.50, 1.44);
-  _carGeom.rearWindow = new T.BoxGeometry(0.06, 0.40, 1.34);
+  _carGeom.windshield = new T.BoxGeometry(0.06, 0.42, 1.28);
+  _carGeom.rearWindow = new T.BoxGeometry(0.06, 0.34, 1.16);
   // 宽 1.52 > cabin 1.40+bevel，避免玻璃面与 cabin 侧面共面闪烁条纹
   _carGeom.sideWindow = new T.BoxGeometry(1.55, 0.32, 1.52);
   // 前/后保险杠：带弧度感的宽体
-  _carGeom.frontBumper = new T.BoxGeometry(0.18, 0.35, 1.84, 1, 1, 4);
-  _carGeom.rearBumper = new T.BoxGeometry(0.16, 0.35, 1.84, 1, 1, 4);
+  _carGeom.frontBumper = new T.BoxGeometry(0.14, 0.22, 1.66, 1, 1, 4);
+  _carGeom.rearBumper = new T.BoxGeometry(0.14, 0.22, 1.66, 1, 1, 4);
   // 侧裙：降低视觉重心
   _carGeom.sideSkirt = new T.BoxGeometry(2.6, 0.06, 1.92, 4, 1, 1);
   // 轮胎：加宽并带胎纹环
@@ -178,39 +178,39 @@ export function initCarMesh() {
   _carGeom.tread = new T.TorusGeometry(0.33, 0.018, 6, 24);
   _carGeom.hubcap = new T.CylinderGeometry(0.18, 0.18, 0.27, 16);
   // 车灯：椭圆透镜造型（前灯加大更醒目，尾灯维持窄条不占视觉）
-  _carGeom.headlight = new T.BoxGeometry(0.10, 0.20, 0.50, 1, 1, 3);
-  _carGeom.taillight = new T.BoxGeometry(0.06, 0.16, 0.42, 1, 1, 3);
+  _carGeom.headlight = new T.BoxGeometry(0.10, 0.16, 0.44, 1, 1, 3);
+  _carGeom.taillight = new T.BoxGeometry(0.06, 0.14, 0.40, 1, 1, 3);
   _carGeom.mirror = new T.BoxGeometry(0.14, 0.2, 0.1, 1, 1, 2);
   _carGeom.doorHandle = new T.BoxGeometry(0.12, 0.04, 0.05);
-  _carGeom.grille = new T.BoxGeometry(0.05, 0.26, 1.15, 1, 1, 4);
+  _carGeom.grille = new T.BoxGeometry(0.05, 0.15, 0.92, 1, 1, 4);
   _carGeom.licensePlate = new T.BoxGeometry(0.04, 0.14, 0.42, 1, 1, 3);
-  _carGeom.antenna = new T.CylinderGeometry(0.012, 0.02, 0.16, 6);
+  _carGeom.antenna = new T.CylinderGeometry(0.012, 0.02, 0.09, 6);
   // 车轴横梁（圆柱沿 Z 连接左右轮，radius 0.04，长度与轮距一致不外露）
   _carGeom.axleBeam = new T.CylinderGeometry(0.04, 0.04, 1.78, 6);
   _carGeom.axleBeam.rotateX(Math.PI / 2);
 
   // ── SU7 标志性元素几何（贯穿式 LED 尾灯条 + 后扩散器 + 前唇 + 扰流板 + 内饰）──
   // 贯穿式 LED 尾灯条：长 1.70m，薄 0.08m 高，厚 0.04m，覆盖整个车尾
-  _carGeom.ledTailBar = new T.BoxGeometry(0.04, 0.08, 1.70);
+  _carGeom.ledTailBar = new T.BoxGeometry(0.06, 0.11, 1.64);
   // 后扩散器主体 + 前唇 splitter：薄长条
-  _carGeom.diffuser = new T.BoxGeometry(0.15, 0.02, 1.60);
-  _carGeom.splitter = new T.BoxGeometry(0.15, 0.02, 1.98);
+  _carGeom.diffuser = new T.BoxGeometry(0.15, 0.02, 1.28);
+  _carGeom.splitter = new T.BoxGeometry(0.15, 0.02, 1.76);
   _carGeom.diffuserFin = new T.BoxGeometry(0.12, 0.06, 0.01);
   // 小扰流板（lip spoiler）+ 支架
-  _carGeom.lipSpoiler = new T.BoxGeometry(0.08, 0.02, 1.60);
-  _carGeom.spoilerSupport = new T.BoxGeometry(0.03, 0.04, 0.03);
+  _carGeom.lipSpoiler = new T.BoxGeometry(0.14, 0.025, 1.40);
+  _carGeom.spoilerSupport = new T.BoxGeometry(0.04, 0.09, 0.04);
   // 高位刹车灯（中央，贴后窗下沿）
   _carGeom.highBrake = new T.BoxGeometry(0.03, 0.025, 0.60);
   // 雾灯发光球（前杠两侧）
-  _carGeom.fogSphere = new T.SphereGeometry(0.10, 16, 16);
-  _carGeom.fogHousing = new T.BoxGeometry(0.04, 0.16, 0.22);
+  _carGeom.fogSphere = new T.SphereGeometry(0.065, 16, 16);
+  _carGeom.fogHousing = new T.BoxGeometry(0.04, 0.13, 0.18);
   // 内饰：方向盘（torus）+ 座椅 + 仪表盘
   _carGeom.intWheel = new T.TorusGeometry(0.14, 0.015, 8, 20);
   _carGeom.seat = new T.BoxGeometry(0.50, 0.45, 0.35);
   _carGeom.dash = new T.BoxGeometry(0.60, 0.15, 1.50);
   _carGeom.dashScreen = new T.BoxGeometry(0.02, 0.14, 0.80);
   // 腰线 / 肩线（车身侧特征线，subtle 高亮条）
-  _carGeom.waistLine = new T.BoxGeometry(3.80, 0.01, 0.005);
+  _carGeom.waistLine = new T.BoxGeometry(3.35, 0.01, 0.005);
   _carGeom.shoulderLine = new T.BoxGeometry(1.80, 0.008, 0.005);
 }
 
@@ -219,7 +219,7 @@ export function initCarMesh() {
  */
 function _buildWheel(T) {
   var wg = new T.Group();
-  var rubberMat = new T.MeshStandardMaterial({ color: 0x111111, metalness: 0.05, roughness: 0.82 });
+  var rubberMat = new T.MeshStandardMaterial({ color: 0x1e1e1e, metalness: 0.05, roughness: 0.82 });
   // 轮轴沿车宽方向（Z）：圆柱默认轴 Y，绕 X 转 90° 后轴变 Z，胎面朝
   // 车头/车尾滚动。旧版绕 Z 转，轮轴沿车长，轮子像横着插进车身。
   var tire = new T.Mesh(_carGeom.wheel, rubberMat);
@@ -288,27 +288,31 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // ── 曲面车身（ExtrudeGeometry）：body 已含引擎盖/后备箱曲面，无需 hood/trunkDeck ──
   var body = new T.Mesh(_carGeom.body, bodyMat);
-  body.position.y = 0.52; body.castShadow = true; body.receiveShadow = true; g.add(body);
+  body.position.y = 0.56;  // 抬高 4cm 露出后轮下沿（正后不再被车身下沿吞掉）
+  body.castShadow = true; body.receiveShadow = true; g.add(body);
 
   // cabin：车顶曲面（前挡风根→车顶→后挡风根）
   var cabin = new T.Mesh(_carGeom.cabin, cabinMat);
-  cabin.position.set(0.05, 1.12, 0); cabin.castShadow = true; g.add(cabin);
+  // 车舱降高压扁（旧版偏高偏方像货车驾驶室）：纵向拉长、高度压到 0.86，
+  // 车顶约 1.29m，轿车比例。
+  cabin.position.set(0.05, 1.06, 0); cabin.scale.set(1.05, 0.86, 0.97);
+  cabin.castShadow = true; g.add(cabin);
 
   // Windshield / Rear window：玻璃薄方块，贴在 body 与 cabin 接缝处
   var ws = new T.Mesh(_carGeom.windshield, glassMat);
-  ws.position.set(1.05, 1.05, 0); ws.rotation.z = -0.55; g.add(ws);
+  ws.position.set(1.08, 1.00, 0); ws.rotation.z = -0.55; g.add(ws);
   var rw = new T.Mesh(_carGeom.rearWindow, glassMat);
-  rw.position.set(-1.00, 1.00, 0); rw.rotation.z = 0.50; g.add(rw);
+  rw.position.set(-1.03, 0.96, 0); rw.rotation.z = 0.50; g.add(rw);
   // Side windows：贴在 cabin 侧面（cabin 宽 1.40，body 宽 1.86，玻璃 1.46 略宽于 cabin 露出）
   var sideWin = new T.Mesh(_carGeom.sideWindow, glassMat);
-  sideWin.position.set(0.02, 1.15, 0); g.add(sideWin);
+  sideWin.position.set(0.02, 1.09, 0); sideWin.scale.set(1.04, 0.88, 1); g.add(sideWin);
 
   // ── 轮拱 TorusGeometry 半圆弧：圆环在 X-Y 平面（车侧面），法线朝 Z，
   //    arc=π 取上半圆罩住轮胎上沿。旧版 rotation.y 把圆环转到 Y-Z 平面，
   //    轮拱横插进车身。z 贴车身侧面（半宽约 0.97），不外飘。
   var archGeo = new T.TorusGeometry(0.42, 0.05, 8, 20, Math.PI);
   var archPositions = [
-    [1.35, 0.97], [1.35, -0.97], [-1.35, 0.97], [-1.35, -0.97]
+    [1.35, 1.00], [1.35, -1.00], [-1.35, 1.00], [-1.35, -1.00]
   ];
   for (var ai = 0; ai < 4; ai++) {
     var arch = new T.Mesh(archGeo, archMat);
@@ -321,18 +325,21 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   skirt.position.set(0, 0.12, 0); g.add(skirt);
 
   // Bumpers
-  var fb = new T.Mesh(_carGeom.frontBumper, chromeMat);
-  fb.position.set(2.2, 0.35, 0); fb.castShadow = true; g.add(fb);
-  var rb = new T.Mesh(_carGeom.rearBumper, chromeMat);
-  rb.position.set(-2.2, 0.35, 0); rb.castShadow = true; g.add(rb);
+  // 保险杠是下沿深色饰条，不是整块镀铬灰平板：收窄(1.66<车宽1.94)、
+  // 降高(0.22)、下移，后轮下沿与外侧从正后/正前都露得出来。
+  var bumperMat = new T.MeshStandardMaterial({ color: 0x232a33, roughness: 0.55, metalness: 0.3 });
+  var fb = new T.Mesh(_carGeom.frontBumper, bumperMat);
+  fb.position.set(2.20, 0.30, 0); fb.castShadow = true; g.add(fb);
+  var rb = new T.Mesh(_carGeom.rearBumper, bumperMat);
+  rb.position.set(-2.20, 0.30, 0); rb.castShadow = true; g.add(rb);
 
   // Front grille + license plate
   var grille = new T.Mesh(_carGeom.grille, blackMat);
-  grille.position.set(2.16, 0.56, 0); g.add(grille);
+  grille.position.set(2.25, 0.50, 0); g.add(grille);
   var plateF = new T.Mesh(_carGeom.licensePlate, new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 }));
-  plateF.position.set(2.19, 0.26, 0); g.add(plateF);
+  plateF.position.set(2.28, 0.30, 0); g.add(plateF);
   var plateR = plateF.clone();
-  plateR.position.set(-2.19, 0.26, 0); g.add(plateR);
+  plateR.position.set(-2.28, 0.30, 0); g.add(plateR);
 
   // Side mirrors
   var mL = new T.Mesh(_carGeom.mirror, bodyMat);
@@ -348,15 +355,15 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // Antenna
   var ant = new T.Mesh(_carGeom.antenna, chromeMat);
-  ant.position.set(-0.9, 1.36, 0); g.add(ant);
+  ant.position.set(-0.95, 1.27, 0); g.add(ant);
 
   // 自动驾驶小蓝灯 ×2（车尾左右，量产 ADS 指示灯，加大提高穿透性）
-  var adsLightGeo = new T.CylinderGeometry(0.10, 0.12, 0.12, 12);
+  var adsLightGeo = new T.CylinderGeometry(0.055, 0.065, 0.05, 12);
   var adsLightMat = new T.MeshStandardMaterial({ color: 0x3388ff, emissive: 0x2277ee, emissiveIntensity: 2.5, roughness: 0.10, metalness: 0.2 });
   function addAdsLight(z, side) {
     var m = new T.Mesh(adsLightGeo, adsLightMat);
     m.name = 'ads_indicator_' + side;
-    m.position.set(-1.75, 0.88, z);
+    m.position.set(-1.72, 0.86, z);
     g.add(m);
   }
   addAdsLight(0.48, 'L'); addAdsLight(-0.48, 'R');
@@ -368,7 +375,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   // wheelZ 0.89：胎宽 0.26，外侧面 1.02 微探出车身侧面（约 0.97），
   // 轮胎在轮拱内可见又不外飘；车身是实心挤出、无轮舱挖空，完全齐平
   // 反而把轮子埋进车身只剩拱线。
-  var axleX = 1.35, rearAxleX = -1.35, wheelY = 0.34, wheelZ = 0.89;
+  var axleX = 1.35, rearAxleX = -1.35, wheelY = 0.34, wheelZ = 0.94;
   var wheels = [];
   var frontAxle = new T.Group();
   frontAxle.position.set(axleX, wheelY, 0);
@@ -404,7 +411,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   g.userData.wheelRadius = 0.33;
 
   // Headlights with chrome bezel（lens mesh 加 name 供 _setVehicleLights 查找）
-  var hlMat = new T.MeshStandardMaterial({ color: 0xffffee, emissive: 0xffffee, emissiveIntensity: 1.7, roughness: 0.12 });
+  var hlMat = new T.MeshStandardMaterial({ color: 0xffbe55, emissive: 0xffa63d, emissiveIntensity: 1.15, roughness: 0.12 });
   var bezelMat = new T.MeshStandardMaterial({ color: 0xdddddd, metalness: 0.6, roughness: 0.25 });
   var headlightMeshes = [];
   function addHeadlight(z, side) {
@@ -412,24 +419,24 @@ export function _buildSedan(color, secondaryColor, addSpots) {
     var lens = new T.Mesh(_carGeom.headlight, hlMat);
     lens.name = 'headlight_' + side;
     headlightMeshes.push(lens);
-    var bezel = new T.Mesh(new T.BoxGeometry(0.09, 0.18, 0.46, 1, 1, 3), bezelMat);
+    var bezel = new T.Mesh(new T.BoxGeometry(0.09, 0.19, 0.47, 1, 1, 3), bezelMat);
     bezel.position.x = -0.02;
     bg.add(bezel); bg.add(lens);
-    bg.position.set(2.16, 0.58, z);
+    bg.position.set(2.24, 0.60, z);
     g.add(bg);
     return bg;
   }
-  addHeadlight(0.58, 'L'); addHeadlight(-0.58, 'R');
+  addHeadlight(0.55, 'L'); addHeadlight(-0.55, 'R');
 
   // Taillights（= 刹车灯，name brakelight_ 供 _setVehicleLights 查找）
   // SU7 标志性贯穿式 LED 尾灯条：长 1.70m 横贯车尾，左右各保留独立 brakelight_L/R 节点
   // 供 _setVehicleLights 按侧切换（实际物理是整条同时亮，但保留命名兼容现有灯光状态机）。
-  var tlMat = new T.MeshStandardMaterial({ color: 0xff1a1a, emissive: 0xff1a1a, emissiveIntensity: 1.7, roughness: 0.12 });
+  var tlMat = new T.MeshStandardMaterial({ color: 0xc40000, emissive: 0x8f0000, emissiveIntensity: 0.85, roughness: 0.12 });
   var tlBarMat = tlMat.clone();  // 贯穿条本体材质（与左右透镜同步切换）
   var brakeLightMeshes = [];
   // 贯穿 LED 条本体
   var ledBar = new T.Mesh(_carGeom.ledTailBar, tlBarMat);
-  ledBar.position.set(-2.18, 0.58, 0);
+  ledBar.position.set(-2.26, 0.66, 0);
   ledBar.name = 'brakelight_bar';
   g.add(ledBar);
   brakeLightMeshes.push(ledBar);
@@ -437,39 +444,55 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   function addTaillight(z, side) {
     var lens = new T.Mesh(_carGeom.taillight, tlMat);
     lens.name = 'brakelight_' + side;
-    lens.position.set(-2.18, 0.58, z);
+    lens.position.set(-2.26, 0.66, z);
     g.add(lens);
     brakeLightMeshes.push(lens);
   }
   addTaillight(0.58, 'L'); addTaillight(-0.58, 'R');
   // 中央高位刹车灯（贴后窗下沿，SU7 量产车配置）
-  var highBrakeMat = new T.MeshStandardMaterial({ color: 0xff0000, emissive: 0xff0000, emissiveIntensity: 1.7, roughness: 0.15 });
+  var highBrakeMat = new T.MeshStandardMaterial({ color: 0xc40000, emissive: 0x8f0000, emissiveIntensity: 0.85, roughness: 0.15 });
   var highBrake = new T.Mesh(_carGeom.highBrake, highBrakeMat);
-  highBrake.position.set(-1.95, 1.05, 0);
+  highBrake.position.set(-1.99, 0.855, 0);
   highBrake.name = 'brakelight_high';
   g.add(highBrake);
   brakeLightMeshes.push(highBrake);
 
   // Turn signals（琥珀色，四角，name turnsignal_ 供 _setVehicleLights 查找）
-  var turnMat = new T.MeshStandardMaterial({ color: 0xff8800, emissive: 0xff6600, emissiveIntensity: 2.0, roughness: 0.10 });
-  var turnGeo = new T.BoxGeometry(0.10, 0.18, 0.36, 1, 1, 2);
+  var turnMat = new T.MeshStandardMaterial({ color: 0xf96d00, emissive: 0xe85d00, emissiveIntensity: 1.1, roughness: 0.10 });
+  var turnGeo = new T.BoxGeometry(0.08, 0.13, 0.18, 1, 1, 2);
   var turnSignals = {};
   function addTurnSignal(x, z, key) {
     var m = new T.Mesh(turnGeo, turnMat);
     m.name = 'turnsignal_' + key;
-    m.position.set(x, 0.58, z);
+    m.position.set(x, x > 0 ? 0.60 : 0.66, z);
     g.add(m);
     turnSignals[key] = m;
   }
-  addTurnSignal(2.15, 0.82, 'FL');
-  addTurnSignal(2.15, -0.82, 'FR');
-  addTurnSignal(-2.16, 0.82, 'RL');
-  addTurnSignal(-2.16, -0.82, 'RR');
+  addTurnSignal(2.24, 0.84, 'FL');
+  addTurnSignal(2.24, -0.84, 'FR');
+  addTurnSignal(-2.25, 0.84, 'RL');
+  addTurnSignal(-2.25, -0.84, 'RR');
 
   // userData 供 _setVehicleLights 控制 emissiveIntensity（替代 glTF 版按名扫描的结果）
   g.userData.headlights = headlightMeshes;
   g.userData.brakeLights = brakeLightMeshes;
   g.userData.turnSignals = turnSignals;
+
+  // 后挡泥板 + 双排气：正后视角车尾下沿有轮廓（旧版后轮下沿被车身
+  // 下沿与阴影吞掉，只剩一整块平板）。
+  var flapMat = new T.MeshStandardMaterial({ color: 0x2a2f36, roughness: 0.8 });
+  [-0.94, 0.94].forEach(function(z) {
+    var flap = new T.Mesh(new T.BoxGeometry(0.04, 0.34, 0.30), flapMat);
+    flap.position.set(-1.74, 0.20, z);
+    g.add(flap);
+  });
+  var exhaustGeo = new T.CylinderGeometry(0.045, 0.045, 0.14, 12);
+  exhaustGeo.rotateZ(Math.PI / 2);
+  [-0.58, 0.58].forEach(function(z) {
+    var ex = new T.Mesh(exhaustGeo, chromeMat);
+    ex.position.set(-2.24, 0.15, z);
+    g.add(ex);
+  });
 
   // 车头灯真实照射（仅 ego 用，NPC 由 _setVehicleLights 切 emissive）
   var spotL = new T.SpotLight(0xffffee, 3.0, 60, 0.45, 0.4, 1.2);
@@ -489,39 +512,39 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   var fogHousingMat = new T.MeshStandardMaterial({ color: 0x111111, roughness: 0.7 });
   function addFogLight(z) {
     var housing = new T.Mesh(_carGeom.fogHousing, fogHousingMat);
-    housing.position.set(2.16, 0.25, z);
+    housing.position.set(2.26, 0.30, z);
     g.add(housing);
     var sphere = new T.Mesh(_carGeom.fogSphere, fogMat.clone());
-    sphere.position.set(2.18, 0.25, z);
+    sphere.position.set(2.28, 0.30, z);
     g.add(sphere);
   }
-  addFogLight(0.55); addFogLight(-0.55);
+  addFogLight(0.62); addFogLight(-0.62);
 
   // 前唇 splitter（降低视觉重心，sport package 标配）
   var splitterMat = new T.MeshStandardMaterial({ color: 0x0a0a15, roughness: 0.5, metalness: 0.7 });
   var splitter = new T.Mesh(_carGeom.splitter, splitterMat);
-  splitter.position.set(2.18, 0.13, 0);
+  splitter.position.set(2.16, 0.12, 0);
   g.add(splitter);
 
   // 后扩散器 + 5 片垂直鳍片（SU7 后保险杠标志性元素）
   var diffuser = new T.Mesh(_carGeom.diffuser, splitterMat);
-  diffuser.position.set(-2.18, 0.13, 0);
+  diffuser.position.set(-2.10, 0.09, 0);
   g.add(diffuser);
   for (var fi = -2; fi <= 2; fi++) {
     var fin = new T.Mesh(_carGeom.diffuserFin, splitterMat);
-    fin.position.set(-2.12, 0.14, fi * 0.30);
+    fin.position.set(-2.06, 0.10, fi * 0.24);
     g.add(fin);
   }
 
   // 小扰流板（lip spoiler，后备箱边缘，SU7 量产车标配）
   var spoilerMat = new T.MeshStandardMaterial({ color: 0x0a0a15, roughness: 0.3, metalness: 0.8 });
   var spoiler = new T.Mesh(_carGeom.lipSpoiler, spoilerMat);
-  spoiler.position.set(-1.85, 0.95, 0);
+  spoiler.position.set(-1.94, 0.915, 0);
   g.add(spoiler);
   // 扰流板支架 ×2
   [-0.6, 0.6].forEach(function(z) {
     var support = new T.Mesh(_carGeom.spoilerSupport, spoilerMat);
-    support.position.set(-1.85, 0.93, z);
+    support.position.set(-1.94, 0.855, z);
     g.add(support);
   });
 
@@ -612,14 +635,16 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // ── A/B/C 柱（车内视觉分隔）──
   [1.00, 0.15, -0.95].forEach(function(x) {
-    var pillar = new T.Mesh(new T.CylinderGeometry(0.03, 0.03, 1.0, 8), interiorMat);
-    pillar.position.set(x, 0.95, 0);
-    g.add(pillar);
+    [-0.66, 0.66].forEach(function(z) {
+      var pillar = new T.Mesh(new T.CylinderGeometry(0.025, 0.025, 0.58, 8), interiorMat);
+      pillar.position.set(x, 0.96, z);
+      g.add(pillar);
+    });
   });
 
   // ── 顶棚内衬 + 车顶内灯 ──
-  iBox(1.70, 0.02, 1.28, 0.05, 1.32, 0, softMat);          // 顶棚内衬
-  iBox(0.08, 0.02, 0.14, 0.30, 1.28, 0, domeMat);          // 车顶内灯
+  iBox(1.70, 0.02, 1.28, 0.05, 1.24, 0, softMat);          // 顶棚内衬
+  iBox(0.08, 0.02, 0.14, 0.30, 1.20, 0, domeMat);          // 车顶内灯
 
   // ── 内后视镜 ──
   iBox(0.03, 0.09, 0.05, 0.92, 1.06, 0, darkTrim);         // 镜杆
@@ -793,7 +818,7 @@ export function _buildObstacle(type, color) {
   makeObsLight(0.58, false, 'L'); makeObsLight(-0.58, false, 'R');
 
   // 转向灯（琥珀色，四角，name turnsignal_ 供 _setVehicleLights 查找）
-  var turnMat = new T.MeshStandardMaterial({ color: 0xff8800, emissive: 0xff6600, emissiveIntensity: 2.0, roughness: 0.10 });
+  var turnMat = new T.MeshStandardMaterial({ color: 0xf96d00, emissive: 0xe85d00, emissiveIntensity: 1.1, roughness: 0.10 });
   var turnGeo = new T.BoxGeometry(0.10, 0.18, 0.36, 1, 1, 2);
   var turnSignals = {};
   function addTruckTurn(x, z, key) {

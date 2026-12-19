@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Vehicle Lab — FlowEngine 车辆模型操控台</title>
+<title>车辆转弯实验台</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -57,7 +57,7 @@
     #wrap { flex-direction: column; }
     #stage { flex: 1 1 auto; min-height: 300px; }
     #panel {
-      width: auto; flex: none; max-height: 44dvh;
+      width: auto; flex: none; max-height: 40dvh;
       border-left: 0; border-top: 1px solid #21262d;
       padding: 10px 14px;
     }
@@ -69,8 +69,8 @@
 </head>
 <body>
 <header>
-  <h1>Vehicle Lab</h1>
-  <span class="sub">车辆模型操控台 · 纯本地 bicycle 物理，与后端 step_bicycle 公式对齐 · 无后端依赖</span>
+  <h1>车辆转弯实验台</h1>
+  <span class="sub">方向键开一辆俯视小车，看它转弯时车身会不会横着滑 · 不用连后端，打开就能开</span>
   <a href="/tools/flowboard/showcase.html">场景展厅 →</a>
 </header>
 <div id="wrap">
@@ -83,16 +83,16 @@
       <button id="btnTrail" type="button" aria-pressed="true">轨迹</button>
       <button id="btnFollow" type="button" aria-pressed="true">镜头跟随</button>
     </div>
-    <div class="row">转向角 <b id="vSteer">0.000</b> rad（前轮）</div>
+    <div class="row">前轮转向角 <b id="vSteer">0.000</b> 弧度</div>
     <div class="row">速度 <b id="vSpeed">0.00</b> m/s</div>
-    <div class="row">heading <b id="vHead">0.000</b> rad</div>
+    <div class="row">车头朝向 <b id="vHead">0.000</b> 弧度</div>
     <div class="row">横向速度 <b id="vLat">0.00</b> m/s</div>
-    <div class="row">crab 指数 <span id="crab">—</span>
-      <div class="hint">= 实际横向速度 / 车头方向横向分量<br>≈1 正常弧线 · &gt;1.5 横移（车没转就横着动）· 低速时不判读</div>
+    <div class="row">横滑指数 <span id="crab">—</span>
+      <div class="hint">≈1 说明车在正常走弧线 · &gt;1.5 说明车没转头就横着滑 · 低速时不判读</div>
     </div>
     <div class="row" id="verdict" role="status"></div>
     <details id="formula-box" open>
-    <summary class="row" style="cursor:pointer"><b>公式（与后端 step_bicycle 完全一致）</b></summary>
+    <summary class="row" style="cursor:pointer"><b>背后的算法（和后端车辆模型用同一套）</b></summary>
     <div class="formula">yaw_rate = (v/wb)·tan(steer)
 heading += yaw_rate·dt
 x += (v·cos h − hw·sin h·yaw_rate)·dt
@@ -129,9 +129,10 @@ function resizeCanvas() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   cv.dataset.cssW = rect.width;
   cv.dataset.cssH = rect.height;
-  // 视高口径收窄：短边约 13m 视野（旧 24m 车体太小），车长 4.6m 在
-  // 全屏约 300px、小窗约 120px，都明显看得清；封顶 68 防大屏过头。
-  SCALE = Math.max(18, Math.min(68, Math.min(rect.width, rect.height) / 13));
+  // 视野口径：宽约 15m / 高约 9.5m 取小者。小窗画布被底部面板压矮，
+  // 旧口径按短边/13 车只剩约 120px、四周大片空置；新口径小窗车长约
+  // 175px，全屏仍封顶 68 不过头。
+  SCALE = Math.max(18, Math.min(68, Math.min(rect.width / 15, rect.height / 9.5)));
 }
 window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
@@ -289,7 +290,7 @@ function metrics(simDt) {
   const crabEl = el('crab');
   const verdict = el('verdict');
   if (car.speed < 0.5 || Math.abs(vLatHead) < 0.05) {
-    // 低速/直行时分母趋零，crab 指数无意义——如实不判读，不报假横移。
+    // 低速/直行时分母趋零，横滑指数无意义——如实不判读，不报假横移。
     crabEl.textContent = '—';
     crabEl.className = '';
     verdict.textContent = car.speed < 0.5 ? '静止/低速：按 ↑ 加速后开始判读' : '直行中：转向后判读弧线';

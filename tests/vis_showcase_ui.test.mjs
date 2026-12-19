@@ -143,6 +143,23 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
     !modelChipText('partial', { failed: ['truck'] }).includes('蓝方块')
     && modelChipText('partial', { failed: ['truck'] }).includes('完整车模已就绪'));
   ok('degraded 文案明示蓝方块', modelChipText('degraded', {}).includes('蓝方块'));
+  // R4：sedan 已加载、SU7 挂起/失败时文案不自相矛盾——明说自车已用
+  // 轿车模型，且不再点名 SU7 未加载；其余未好模型照常点名。
+  {
+    const hung = modelChipText('partial', { ready: false, loaded: ['sedan'],
+      failed: [], pending: ['su7', 'truck'] });
+    ok('sedan 在+SU7 挂起：明说自车已用轿车模型', hung.includes('自车已用轿车模型'));
+    ok('sedan 在+SU7 挂起：不点名 SU7、仍点名卡车',
+      !hung.includes('SU7') && hung.includes('卡车'));
+    const failedSu7 = modelChipText('partial', { ready: true,
+      loaded: ['sedan', 'truck', 'suv', 'pedestrian'], failed: ['su7'], pending: [] });
+    ok('sedan 在+仅 SU7 失败：不点名 SU7、不宣称完整车模',
+      !failedSu7.includes('SU7') && failedSu7.includes('自车已用轿车模型'));
+    const su7In = modelChipText('partial', { ready: false, loaded: ['su7'],
+      failed: [], pending: ['sedan', 'truck'] });
+    ok('su7 在+sedan 挂起：完整车模口径且点名轿车',
+      su7In.includes('完整车模已就绪') && su7In.includes('轿车'));
+  }
 }
 
 // ── 4b. map_file 缺失/异形判定 + 分片串话 + fetch 超时 + 说明分层 ──
@@ -397,8 +414,25 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   ok('展厅失败卡重试按钮 nowrap 不竖排',
     showcaseHtml.includes('#msg-retry') && showcaseHtml.includes('white-space: nowrap'));
   ok('vehicle_lab 车体放大口径 + 车头标识 + 公式不折行',
-    vehicleLab.includes('/ 13') && vehicleLab.includes('车头')
+    vehicleLab.includes('/ 9.5') && vehicleLab.includes('车头')
     && vehicleLab.includes('white-space: pre;'));
+  ok('vehicle_lab 页头说人话（无 bicycle/step_bicycle/heading/crab 黑话上屏）',
+    vehicleLab.includes('车辆转弯实验台') && vehicleLab.includes('横滑指数')
+    && !vehicleLab.includes('纯本地 bicycle') && !vehicleLab.includes('crab 指数'));
+  // R4 SU7 正后视角：尾灯带必须在车尾面外（旧 -2.18 埋进车身看不见红），
+  // 保险杠收窄降高不再是整块灰平板，前灯暖黄与尾灯红区分。
+  {
+    const utils = read('tools/flowboard/js/utils.js');
+    ok('SU7 贯穿尾灯带外移到车尾面外且为红色',
+      utils.includes('ledBar.position.set(-2.26, 0.66, 0)')
+      && utils.includes('color: 0xc40000'));
+    ok('SU7 保险杠收窄降高 + 深色饰条（非镀铬灰大板）',
+      utils.includes('BoxGeometry(0.14, 0.22, 1.66')
+      && utils.includes('bumperMat'));
+    ok('SU7 前灯暖黄（与尾灯红区分）', utils.includes('emissive: 0xffa63d'));
+    ok('SU7 高位刹车灯不再悬空（贴扰流板下沿）',
+      utils.includes('highBrake.position.set(-1.99, 0.855, 0)'));
+  }
 }
 
 done();

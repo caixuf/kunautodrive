@@ -232,15 +232,24 @@ const MODEL_LABELS = { su7: 'SU7', sedan: '轿车', truck: '卡车', suv: 'SUV',
 /** 模型芯片文案（与画面一致：partial 时自车完整车模已就绪，不提蓝方块）。 */
 export function modelChipText(state, status) {
   const failed = (status && Array.isArray(status.failed)) ? status.failed : [];
+  const loaded = (status && Array.isArray(status.loaded)) ? status.loaded : [];
   if (state === 'loading') return '车辆模型加载中，当前先用简模占位…';
   if (state === 'partial') {
-    if (failed.length > 0) {
-      const names = failed.map((m) => MODEL_LABELS[m] || m).join('、');
-      return `自车完整车模已就绪；${names}模型未加载，相关车辆/行人暂用简模。`;
-    }
-    const names = modelPending(status)
+    // sedan 已加载、SU7 还没好时，自车用的就是轿车模型：明说这一点，
+    // 且不再点名 SU7 未加载——否则「完整车模已就绪；SU7 未加载」自相矛盾。
+    const selfViaSedan = loaded.includes('sedan') && !loaded.includes('su7');
+    const prefix = selfViaSedan ? '自车已用轿车模型' : '自车完整车模已就绪';
+    const named = (list) => list
+      .filter((m) => !(selfViaSedan && m === 'su7'))
       .map((m) => MODEL_LABELS[m] || m).join('、');
-    return `自车完整车模已就绪；${names || '部分'}模型仍未加载完成，相关车辆/行人暂用简模。`;
+    if (failed.length > 0) {
+      const names = named(failed);
+      if (!names) return `${prefix}，场景可正常浏览。`;
+      return `${prefix}；${names}模型未加载，相关车辆/行人暂用简模。`;
+    }
+    const names = named(modelPending(status));
+    if (!names) return `${prefix}，场景可正常浏览。`;
+    return `${prefix}；${names}模型仍未加载完成，相关车辆/行人暂用简模。`;
   }
   if (state === 'degraded') {
     return '车辆模型尚未就绪，当前是简模占位（蓝方块）。加载完成后会自动切换；也可重新加载页面，或继续用简模浏览场景。';
