@@ -690,21 +690,29 @@ export function createConnectorView(scene) {
         topo && topo.nearOtherJunction ? topo.nearOtherJunction(ci, c.level, wx, wz, 0.5) : false;
 
 
-      /* R7 四角橄榄矩形面真源 / R8 内侧深绿小楔清零 + 扇面门控：
-       * 人行道/路缘被路口净空截断后象限角部露地面。R7 扇面内缘
-       * hw+0.35 且圆角弧切掉 vii 三角，内侧留 0.35m 通长绿带 +
-       * 弧外绿楔（截图四角内侧深绿小楔）。R8：扇面内缘压到
-       * hw-0.12（入沥青下，y 低于路面只在路外露出）且多边形
-       * 含 vii 方角，绿楔几何上不存在；圆角路缘带独立沿
-       * hw+0.62 线走弧，落地读作圆角路缘+方角铺装落点。
-       * 外缘 hw+4.7 覆盖 sidewalk(hw+3.36)+verge 土带(hw+4.56)
-       * 并与两臂人行道截断端重叠（连通性由单测点采样校验，
-       * 消孤岛）；旧 hw+6 外缘在草地上切出铺装孤岛直边。
-       * 门控：两臂都 urban/OSM urban 才生成（armIsUrban）。
-       * 锐角口径：夹角 0.35..0.7rad 收外缘至 hw+3.4、圆角
-       * r=0.8 且纵向尖端钳制 ≤9m，不扎长刺；<0.35rad 视为
-       * 汇流喉道不铺扇面（明示登记，非静默漏铺）。 */
-      if (!tooComplex && isCrossJunction && Math.abs(baseY) < 0.6) {
+      /* R9 锐角扇面重做（真实面积覆盖角部）：
+       * R8 病根：锐角时两偏移线交点 vii 沿楔尖远移（30° 时 x≈29m），
+       * 再把全部顶点径向钳到 maxR 圆上，扇面被压成贴圆弧的细条，
+       * 面积≈0（0.69rad 实测 2.2m²），角部实际没铺；且 0.7 两侧
+       * outPad/圆角/钳制三处跳变（0.69 maxR16.7/面积2.2 →
+       * 0.71 maxR28.7/面积35.6）不连续。
+       * R9 口径：扇面 = 扇区（两臂方向之间）∩ 两臂外缘半平面
+       * （d_i ≤ hw_i+outPad）∩ 圆盘（半径 maxHw+9.7，24 半平面
+       * 近似），Sutherland–Hodgman 半平面裁剪——裁剪保面积，
+       * 不再顶点径向钳制。扇面 y=0.095 低于沥青 0.10、高于
+       * 人行道 0.09：路面下不可见，角部缺口/人行道带上读作
+       * 连续铺装，楔区真实覆盖面积 ≥5m²（单测采样入测）。
+       * 连续性：outPad 与路缘圆角 r 随夹角 smoothstep 连续插值
+       * （0.35→0.95rad：3.4→4.7m / 0.8→1.6m），圆盘钳制全角度
+       * 同口径，0.69/0.71 两侧 maxR 与面积连续（单测入测）。
+       * 0.35–0.39rad 口径明示：仍生成扇面（面积≥5m² 入测），
+       * 不是静默漏铺；<0.35rad 视为汇流喉道不铺（两臂近共线，
+       * 角部由两臂自身 ribbon 覆盖，单测 0.34rad 零扇面）；
+       * >2.4rad 钝角扇区不铺（对侧臂扇区承担）。
+       * 门控：两臂都 urban/OSM urban 才生成（armIsUrban）。 */
+      // R9 扇面与 isCrossJunction 解耦：0.35–0.39rad 锐角汇流
+      // cross<0.38 过不了十字门控，但角部扇面仍须生成（口径明示）
+      if (!tooComplex && arms.length >= 3 && Math.abs(baseY) < 0.6) {
         const armDirs = arms.filter((a) => !isTunnelEdge(a.edge)).map((a) => {
           const w = walkFromJunction(a.pts, a.fromEnd, c.x, c.z, exitR);
           const dl = Math.hypot(w.ux, w.uz) || 1;
@@ -727,12 +735,35 @@ export function createConnectorView(scene) {
         const pushTriPos = (arr, a, b, cc, y) => {
           arr.push(a.x, y, a.z, b.x, y, b.z, cc.x, y, cc.z);
         };
-        const clampTip = (from, to, maxLen) => {
-          const dx = to.x - from.x, dz = to.z - from.z;
-          const l = Math.hypot(dx, dz);
-          if (l <= maxLen || l < 1e-6) return to;
-          return { x: from.x + (dx / l) * maxLen, z: from.z + (dz / l) * maxLen };
+        // 半平面裁剪：保留 dot(p-c, n) ≤ lim 的部分（保面积）
+        const clipHalf = (poly, nx, nz, lim) => {
+          const out = [];
+          for (let i = 0; i < poly.length; i++) {
+            const cur = poly[i], prv = poly[(i + poly.length - 1) % poly.length];
+            const dc = (cur.x - c.x) * nx + (cur.z - c.z) * nz - lim;
+            const dp = (prv.x - c.x) * nx + (prv.z - c.z) * nz - lim;
+            if (dc <= 0) {
+              if (dp > 0) {
+                const t = dp / (dp - dc);
+                out.push({ x: prv.x + (cur.x - prv.x) * t, z: prv.z + (cur.z - prv.z) * t });
+              }
+              out.push(cur);
+            } else if (dp <= 0) {
+              const t = dp / (dp - dc);
+              out.push({ x: prv.x + (cur.x - prv.x) * t, z: prv.z + (cur.z - prv.z) * t });
+            }
+          }
+          return out;
         };
+        const clipDisk = (poly, radius) => {
+          let out = poly;
+          for (let k = 0; k < 24 && out.length; k++) {
+            const a = (k / 24) * Math.PI * 2;
+            out = clipHalf(out, Math.cos(a), Math.sin(a), radius); // exempt: 圆盘裁剪半平面法线，非道路放置偏移
+          }
+          return out;
+        };
+        const smooth01 = (t) => { const u = Math.max(0, Math.min(1, t)); return u * u * (3 - 2 * u); };
         for (let ai = 0; ai < armDirs.length; ai++) {
           const a1 = armDirs[ai];
           const a2 = armDirs[(ai + 1) % armDirs.length];
@@ -740,44 +771,43 @@ export function createConnectorView(scene) {
           const dot = Math.max(-1, Math.min(1, a1.ux * a2.ux + a1.uz * a2.uz));
           const ang = Math.acos(dot);
           if (ang < 0.35 || ang > 2.4) continue;
-          const acute = ang < 0.7;
-          const outPad = acute ? 3.4 : 4.7;
-          const in1 = a1.hw - 0.12, out1 = a1.hw + outPad;
-          const in2 = a2.hw - 0.12, out2 = a2.hw + outPad;
-          let vii = lineIntersect(a1, in1, a2, in2);
-          let vio = lineIntersect(a1, in1, a2, out2);
-          let voo = lineIntersect(a1, out1, a2, out2);
-          let voi = lineIntersect(a1, out1, a2, in2);
-          if (!vii || !vio || !voo || !voi) continue;
-          if (acute) {
-            // 锐角 vii 本身可远离中心（两偏移线交点沿楔尖外移），
-            // 全部顶点按距中心半径钳制，扇面不扎长刺
-            const maxR = Math.max(a1.hw, a2.hw) + 9.7;
-            const clampR = (q) => {
-              const dx = q.x - c.x, dz = q.z - c.z;
-              const l = Math.hypot(dx, dz);
-              return l <= maxR ? q : { x: c.x + (dx / l) * maxR, z: c.z + (dz / l) * maxR };
-            };
-            vio = clampR(clampTip(vii, vio, 9));
-            voi = clampR(clampTip(vii, voi, 9));
-            voo = clampR(clampTip(vii, voo, 11));
-            vii = clampR(vii);
-          }
-          const poly = [vii, voi, voo, vio];
+          // R9 连续参数：0.7 边界无跳变
+          const blend = smooth01((ang - 0.35) / 0.6);
+          const outPad = 3.4 + 1.3 * blend;
+          const maxR = Math.max(a1.hw, a2.hw) + 9.7;
+          // 朝向扇区内侧的法线（n1 指向 a2 侧、n2 指向 a1 侧）
+          const n1 = { x: -a1.uz, z: a1.ux };
+          if (n1.x * a2.ux + n1.z * a2.uz < 0) { n1.x = -n1.x; n1.z = -n1.z; }
+          const n2 = { x: -a2.uz, z: a2.ux };
+          if (n2.x * a1.ux + n2.z * a1.uz < 0) { n2.x = -n2.x; n2.z = -n2.z; }
+          const S = maxR + 20;
+          let poly = [
+            { x: c.x - S, z: c.z - S }, { x: c.x + S, z: c.z - S },
+            { x: c.x + S, z: c.z + S }, { x: c.x - S, z: c.z + S },
+          ];
+          poly = clipHalf(poly, n1.x, n1.z, a1.hw + outPad);
+          poly = clipHalf(poly, n2.x, n2.z, a2.hw + outPad);
+          // 扇区：cross(a1,p-c)≥0 且 cross(p-c,a2)≥0（armDirs 已 CCW 排序）
+          poly = clipHalf(poly, a1.uz, -a1.ux, 0);
+          poly = clipHalf(poly, -a2.uz, a2.ux, 0);
+          poly = clipDisk(poly, maxR);
+          if (poly.length < 3) continue;
           let gx = 0, gz = 0;
           for (const q of poly) { gx += q.x; gz += q.z; }
           const centroid = { x: gx / poly.length, z: gz / poly.length };
           for (let k = 0; k < poly.length; k++) {
             pushTriPos(apronPos, centroid, poly[k], poly[(k + 1) % poly.length], baseY + 0.095);
           }
-          // 圆角路缘带：沿 hw+0.62 内缘线走弧（与扇面方角解耦）
+          // 圆角路缘带：沿 hw+0.62 内缘线走弧；整带同样圆盘裁剪，
+          // 锐角 cii 远移时路缘带不扎出 maxR 之外（R8 clampTip
+          // 从远移的 cii 起算，路缘实际落在 20m+ 外）。
           const cIn1 = a1.hw + 0.62, cIn2 = a2.hw + 0.62;
+          const out1 = a1.hw + outPad, out2 = a2.hw + outPad;
           const cii = lineIntersect(a1, cIn1, a2, cIn2);
-          let cio = lineIntersect(a1, cIn1, a2, out2);
-          let coi = lineIntersect(a1, out1, a2, cIn2);
+          const cio = lineIntersect(a1, cIn1, a2, out2);
+          const coi = lineIntersect(a1, out1, a2, cIn2);
           if (!cii || !cio || !coi) continue;
-          if (acute) { cio = clampTip(cii, cio, 8); coi = clampTip(cii, coi, 8); }
-          const r = acute ? 0.8 : 1.6;
+          const r = 0.8 + 0.8 * blend;
           const toward = (from, to, dist) => {
             const dx = to.x - from.x, dz = to.z - from.z;
             const l = Math.hypot(dx, dz) || 1;
@@ -802,9 +832,10 @@ export function createConnectorView(scene) {
               const l = Math.hypot(dx, dz) || 1;
               return { x: q.x + (dx / l) * 0.18, z: q.z + (dz / l) * 0.18 };
             };
-            const iA = inOff(pA), iB = inOff(pB);
-            pushTriPos(cornerCurbPos, pA, pB, iB, baseY + 0.145);
-            pushTriPos(cornerCurbPos, pA, iB, iA, baseY + 0.145);
+            const quad = clipDisk([pA, pB, inOff(pB), inOff(pA)], maxR);
+            for (let m = 1; m + 1 < quad.length; m++) {
+              pushTriPos(cornerCurbPos, quad[0], quad[m], quad[m + 1], baseY + 0.145);
+            }
           }
         }
       }
@@ -1008,7 +1039,7 @@ export function createConnectorView(scene) {
       geo.setAttribute('position', new THREE.Float32BufferAttribute(cornerCurbPos, 3));
       geo.computeVertexNormals();
       const mat = new THREE.MeshStandardMaterial({
-        color: SCENE.curb, roughness: 0.78, metalness: 0,
+        color: SCENE.shoulder, roughness: 0.82, metalness: 0,
         side: THREE.DoubleSide, polygonOffset: true,
         polygonOffsetFactor: -1, polygonOffsetUnits: -2,
       });
@@ -1295,7 +1326,7 @@ export function createConnectorView(scene) {
         z: pts[i - 1].z + (pts[i].z - pts[i - 1].z) * f,
       };
     };
-    const DASH_ON = 0.95, DASH_PERIOD = 2.2; // R7 疏虚线
+    const DASH_ON = 0.95, DASH_PERIOD = 2.6; // R9 导流 tick 疏化靠拉大空档（R7 周期 2.2 仍密）
     for (let s0 = 0; s0 + 0.6 <= total; s0 += DASH_PERIOD) {
       const s1 = Math.min(s0 + DASH_ON, total);
       if (s1 - s0 < 0.6) break;
@@ -1315,7 +1346,7 @@ export function createConnectorView(scene) {
       out.push({
         x: mx, z: mz, y,
         rotY: directionToRotationY(b.x - a.x, b.z - a.z),
-        len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.15,
+        len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.13,
       });
     }
   }

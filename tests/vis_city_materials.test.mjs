@@ -1010,11 +1010,11 @@ function sharedAssetInScene(scene) {
   };
   const redHalos = halos();
   ok('信号灯红相位 halo 恰一亮（' + redHalos.join(',') + '）',
-    redHalos.filter((v) => v > 0.03).length === 1 && Math.max(...redHalos) === 0.07); // R8 halo 0.07 精确口径
+    redHalos.filter((v) => v > 0.03).length === 1 && Math.max(...redHalos) === 0.05); // R9 halo 0.05 精确口径
   tl.update(tlEnt('green'));
   const greenHalos = halos();
   ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
-    greenHalos.filter((v) => v > 0.03).length === 1 && Math.max(...greenHalos) === 0.07
+    greenHalos.filter((v) => v > 0.03).length === 1 && Math.max(...greenHalos) === 0.05
     && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
   {
     // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内，背面不漏光
@@ -1560,6 +1560,104 @@ function sharedAssetInScene(scene) {
     });
     ok('R8 车库车位垫哑光压镜面（roughness=' + padRough + ' ≥0.55）', padRough >= 0.55);
     gv.clear();
+  }
+}
+
+
+// ── R9 必须改 ──
+{
+  // 工程 V-C2 锐角扇面真实面积覆盖 + 0.7 边界连续 + 0.35–0.39 口径
+  const acuteScene = (ang) => {
+    const sc = new THREE.Scene();
+    createConnectorView(sc).build({ edges: [
+      { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+      { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+      { id: 'd', type: 'urban', name: 'd', lanes: 2, lane_width: 3.5,
+        nodes: [[0, 0, 0], [160 * Math.cos(ang), 160 * Math.sin(ang), 0]] },
+    ] });
+    let apron = null;
+    sc.traverse((o) => { if (o.name === 'junction-corner-apron') apron = o; });
+    if (!apron) return null;
+    const pos = apron.geometry.attributes.position;
+    const tris = [];
+    let maxR = 0, area = 0;
+    for (let i = 0; i + 2 < pos.count; i += 3) {
+      const tri = [0, 1, 2].map((k) => [pos.getX(i + k), pos.getZ(i + k)]);
+      tris.push(tri);
+      area += Math.abs((tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
+        - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1])) / 2;
+      for (const [x, z] of tri) maxR = Math.max(maxR, Math.hypot(x, z));
+    }
+    const inTri = (px, pz, [a, b, c]) => {
+      const d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+      if (Math.abs(d) < 1e-9) return false;
+      const l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (pz - c[1])) / d;
+      const l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (pz - c[1])) / d;
+      return l1 >= -1e-6 && l2 >= -1e-6 && l1 + l2 <= 1 + 1e-6;
+    };
+    // 楔区采样：扇区内（东臂与斜臂之间）网格点被扇面覆盖的面积估计
+    let coveredCells = 0;
+    const step = 0.5;
+    for (let x = 0; x <= 18; x += step) {
+      for (let z = -14; z <= 0; z += step) {
+        const a = Math.atan2(-z, x); // THREE z=-y，斜臂扇区在 z≤0 侧
+        if (a < 0 || a > ang) continue;
+        if (tris.some((tri) => inTri(x, z, tri))) coveredCells++;
+      }
+    }
+    return { maxR, area, wedgeArea: coveredCells * step * step };
+  };
+  for (const ang of [0.35, 0.37, 0.39, 0.5]) {
+    const r = acuteScene(ang);
+    ok('R9 锐角扇面真实覆盖（ang=' + ang + ' 楔区采样 ' + (r ? r.wedgeArea.toFixed(1) : '无')
+      + 'm² ≥5，maxR=' + (r ? r.maxR.toFixed(1) : '-') + '）',
+      !!r && r.wedgeArea >= 5 && r.maxR <= 17.2);
+  }
+  {
+    const lo = acuteScene(0.69), hi = acuteScene(0.71);
+    ok('R9 0.7 边界连续钳制（0.69 maxR/面积 ' + lo.maxR.toFixed(1) + '/' + lo.area.toFixed(1)
+      + '，0.71 ' + hi.maxR.toFixed(1) + '/' + hi.area.toFixed(1) + '）',
+      Math.abs(lo.maxR - hi.maxR) <= 0.6 && Math.abs(lo.area - hi.area) / hi.area <= 0.25);
+  }
+  eq('R9 <0.35rad 汇流喉道零扇面（口径明示）', acuteScene(0.34), null);
+
+  // 工程 ETC plinth 全落岛内包含断言
+  {
+    const eScene = new THREE.Scene();
+    const etc = createETCGateView(eScene);
+    etc.update({ entities: [{ type: 'etc_gate', id: 51, x: 100, y: 0, heading: 0, state: 'closed' }] });
+    let island = null; const plinths = [];
+    eScene.traverse((o) => {
+      if (o.name === 'etc-safety-island') island = o;
+      if (o.name === 'etc-device-plinth') plinths.push(o);
+    });
+    const ip = island.geometry.parameters;
+    const ix0 = island.position.x - ip.width / 2, ix1 = island.position.x + ip.width / 2;
+    const iz0 = island.position.z - ip.depth / 2, iz1 = island.position.z + ip.depth / 2;
+    const allIn = plinths.length === 3 && plinths.every((pl) => {
+      const pp = pl.geometry.parameters;
+      return pl.position.x - pp.width / 2 >= ix0 - 1e-9
+        && pl.position.x + pp.width / 2 <= ix1 + 1e-9
+        && pl.position.z - pp.depth / 2 >= iz0 - 1e-9
+        && pl.position.z + pp.depth / 2 <= iz1 + 1e-9;
+    });
+    ok('R9 ETC 承托垫全落岛内（' + plinths.length + ' 垫，岛 x[' + ix0 + ',' + ix1
+      + '] z[' + iz0.toFixed(2) + ',' + iz1.toFixed(2) + ']）', allIn);
+    etc.clear();
+  }
+
+  // 工程 树 draw 全 mesh 计数对账（stats 与场景 traverse 全 mesh 一致）
+  {
+    const tScene = new THREE.Scene();
+    const tv = createTreeView(tScene);
+    tv.build(roadNetwork);
+    let meshN = 0; const names = [];
+    tScene.traverse((o) => { if (o.isMesh) { meshN++; names.push(o.name); } });
+    ok('R9 树 draw 全 mesh 计数（traverse ' + meshN + ' = stats ' + tv.getStats().drawCalls
+      + ' ≤' + CITY_PERF_BUDGET.treeDrawCalls + '，全命名 ' + names.every((n) => n.startsWith('tree-')) + '）',
+      meshN === tv.getStats().drawCalls && meshN <= CITY_PERF_BUDGET.treeDrawCalls
+      && names.every((n) => n.startsWith('tree-')));
+    tv.clear();
   }
 }
 

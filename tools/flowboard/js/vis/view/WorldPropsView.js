@@ -86,10 +86,12 @@ export function createWorldPropsView(scene) {
       const [ftx, , ftz] = worldToThree((s.x || 0) - fx * 0.03, (s.y || 0) - fy * 0.03, s.z || 0);
       const rotY = headingToRotationY(heading);
 
-      // R7 立柱接牌背：旧版杆顶 1.9m、牌底 2.02m，牌面悬空 0.12m
-      // 且背板近黑。杆顶升至牌心 2.35m 与背板/脊筋相接（杆在牌后，
-      // 正面不穿数字），背板改 etcSignBack 灰蓝+脊筋边框感。
-      dummy.position.set(tx, ty + 1.175, tz);
+      // R9 限速牌杆不穿数字：旧版杆在牌心正后方、杆半径 0.045
+      // 而牌面仅前移 0.03，杆身实际穿出牌面中心压数字。现杆整体
+      // 后移 0.09m 至背板/脊筋之后，杆顶仍升至牌心与脊筋相接，
+      // 正面投影内零杆身。
+      const [ptx, , ptz] = worldToThree((s.x || 0) + fx * 0.09, (s.y || 0) + fy * 0.09, s.z || 0);
+      dummy.position.set(ptx, ty + 1.175, ptz);
       dummy.rotation.set(0, rotY, 0);
       dummy.scale.set(1, 2.35 / 2.6, 1);
       dummy.updateMatrix();

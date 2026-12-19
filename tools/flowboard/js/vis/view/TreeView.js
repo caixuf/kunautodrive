@@ -27,7 +27,7 @@ const TRUNK_R      = 0.16;
 
 const COLOR_TRUNK  = 0x6b4a33;
 const COLOR_CANOPY = 0x67785e; // R3 再降饱和灰绿（株间色相靠 treeTint 拉开）
-const COLOR_PIT    = 0x9a7c58; // R8 土色（旧深棕乘树皮纹理=黑盘）
+const COLOR_PIT    = 0x8a7a68; // R9 降饱和灰棕（R8 0x9a7c58 仍偏橙黄盘）
 
 /* ── 路面避让（2026-08-16 用户报障"树长在道路上"）─────────────────
  * v2 是 SUMO 单方向车道地图：每条 edge 的路面 = centerline 向行进方向
@@ -203,7 +203,7 @@ export function createTreeView(scene) {
     // R7 树池落地：旧版只有 AO 柔边盘，树干直插草地无土坑/缘石过渡
     // （verge 消除后更明显）。改土坑台座圆柱（顶面种植土、侧面缘石
     // 感），同 1 批 InstancedMesh 不增 draw，AO 靠真实阴影。
-    const pitGeo = new THREE.CylinderGeometry(0.74, 0.90, 0.12, 18); // R8 树池收小，不再大黑盘
+    const pitGeo = new THREE.CylinderGeometry(0.58, 0.68, 0.12, 18); // R9 树池再收半径，顶面 +0.09 与人行道齐平
     // 簇几何：二十面体顶点确定性扰动 + flatShading，读作叶团而非光球。
     const canopyGeo = THREE.IcosahedronGeometry
       ? new THREE.IcosahedronGeometry(1, canopyDetail(N))
@@ -233,7 +233,9 @@ export function createTreeView(scene) {
     });
 
     const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, N);
+    trunkMesh.name = 'tree-trunk';
     const branchMesh = new THREE.InstancedMesh(branchGeo, trunkMat, N * 3);
+    branchMesh.name = 'tree-branch';
     const pitMesh = new THREE.InstancedMesh(pitGeo, pitMat, N);
     pitMesh.name = 'tree-pit';
     /* R8 近景 7 簇映射 5 层 mesh（ci%5）：冠形填平但 draw 不增；
@@ -241,7 +243,11 @@ export function createTreeView(scene) {
     const layerCount = Math.min(5, clustersPerTree);
     const layerSizes = new Array(layerCount).fill(0);
     for (let ci = 0; ci < clustersPerTree; ci++) layerSizes[ci % layerCount] += N;
-    const canopyMeshes = layerSizes.map((n) => new THREE.InstancedMesh(canopyGeo, canopyMat, n));
+    const canopyMeshes = layerSizes.map((n, li) => {
+      const m = new THREE.InstancedMesh(canopyGeo, canopyMat, n);
+      m.name = 'tree-canopy-' + li; // R9 全 mesh 命名，draw 计数可对账
+      return m;
+    });
     const layerCursor = new Array(layerCount).fill(0);
 
     const dummy = new THREE.Object3D();

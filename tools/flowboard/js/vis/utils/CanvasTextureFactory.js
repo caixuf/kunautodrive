@@ -329,7 +329,7 @@ const SIGNAL_COLOR_CSS = {
   // emissive 叠加冲成白盘），亮灯靠饱和度而非亮度白芯判读。
   red:    { core: '#d81f1f', glow: '#a81212', dim: '#2a1a1a' },
   yellow: { core: '#e09500', glow: '#b97a00', dim: '#2a2416' },
-  green:  { core: '#0a9a4a', glow: '#077a3a', dim: '#16241c' }, // R8 本色加深，emissive 叠加不冲白芯
+  green:  { core: '#079447', glow: '#066e35', dim: '#16241c' }, // R9 绿芯本色绿，emissive 叠加不冲白芯
 };
 
 function _putCachedTex(key, tex) {

@@ -80,6 +80,13 @@ function _signPanel(text, w, h, bgCss, fgCss, frameMat) {
     rib.position.set(0.05, ry, 0);
     grp.add(rib);
   }
+  // R9 牌背结构：竖筋两道与横筋成井字，背向近景读作加强结构非平板
+  for (const rz of [-w * 0.3, w * 0.3]) {
+    const vrib = new THREE.Mesh(new THREE.BoxGeometry(0.03, h * 0.92, 0.045), ribMat);
+    vrib.name = 'etc-sign-back-vrib';
+    vrib.position.set(0.05, 0, rz);
+    grp.add(vrib);
+  }
   return grp;
 }
 
@@ -306,17 +313,24 @@ export function createETCGateView(scene) {
     island.receiveShadow = true;
     g.add(island);
 
-    // R5 警示条与岛面齐平（旧版条块比岛宽且高出岛面，读作地面黄块）
-    for (const sx of [-1.0, -0.33, 0.33, 1.0]) {
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.02, 0.84), hazardMat);
+    // R9 警示条只留岛端两道：R8 四道黄条横贯岛面读作沟槽切分，
+    // 岛面应是整块混凝土灰承托面，警示只在来车端头
+    for (const sx of [-1.62, 1.62]) {
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.02, 0.84), hazardMat);
       stripe.name = 'etc-island-stripe';
       stripe.position.set(sx, 0.165, 1.95);
       g.add(stripe);
     }
 
-    // R8 设备承托垫：机箱/识别机/牌柱各一混凝土垫座落在岛面上
-    for (const [px, pw, pz] of [[0, 0.62, 1.95], [-1.0, 0.52, 1.95], [1.15, 0.52, 2.18]]) {
-      const plinth = new THREE.Mesh(new THREE.BoxGeometry(pw, 0.07, 0.62), islandMat);
+    // R9 设备承托垫全落岛内（包含断言入测）：岛 x∈[-1.8,1.8]、
+    // z∈[1.52,2.38]；R8 牌柱垫 pz=2.18 深 0.62 → z 上沿 2.49
+    // 探出岛外 0.11m。现牌柱垫收至 pz=2.05（上沿 2.36<2.38）。
+    // 承托垫与岛同混凝土色系（略亮一档），不再异色块压岛面。
+    const plinthMat = applyWorldDetail(new THREE.MeshStandardMaterial({
+      color: SCENE.etcPlinthConcrete, roughness: 0.82, metalness: 0.06,
+    }), makeConcreteTexture(), { tileM: 3, strength: 0.7 });
+    for (const [px, pw, pz] of [[0, 0.62, 1.95], [-1.0, 0.52, 1.95], [1.15, 0.52, 2.05]]) {
+      const plinth = new THREE.Mesh(new THREE.BoxGeometry(pw, 0.07, 0.62), plinthMat);
       plinth.name = 'etc-device-plinth';
       plinth.position.set(px, 0.195, pz);
       plinth.receiveShadow = true;
@@ -431,12 +445,12 @@ export function createETCGateView(scene) {
      * 切牌面。 */
     const signPost = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 2.7, 10), poleMat);
     signPost.name = 'etc-island-sign-post';
-    signPost.position.set(1.15, 1.42, 2.22);
+    signPost.position.set(1.15, 1.42, 2.16); // R9 柱基全落岛内（z 上沿 2.34<2.38）
     signPost.castShadow = true;
     g.add(signPost);
     const postBase = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.10, 12), darkMetalMat);
     postBase.name = 'etc-sign-post-base';
-    postBase.position.set(1.15, 0.28, 2.22);
+    postBase.position.set(1.15, 0.28, 2.16);
     g.add(postBase);
     const signPanel = _signPanel('ETC 停车场', 1.45, 0.48, _css(SCENE.etcSignGreen), _css(SCENE.etcSignFg), poleMat);
     signPanel.name = 'etc-parking-sign';
@@ -444,15 +458,15 @@ export function createETCGateView(scene) {
     g.add(signPanel);
     for (const by of [2.28, 2.56]) {
       // 横臂：牌背 (x0.92,z1.55) → 立柱 (x1.15,z2.22) 斜连
-      const armLen = Math.hypot(1.15 - 0.92, 2.22 - 1.55);
+      const armLen = Math.hypot(1.15 - 0.92, 2.16 - 1.55);
       const bracket = new THREE.Mesh(new THREE.BoxGeometry(armLen, 0.07, 0.06), poleMat);
       bracket.name = 'etc-sign-bracket';
-      bracket.position.set((0.92 + 1.15) / 2, by, (1.55 + 2.22) / 2);
-      bracket.rotation.y = directionToRotationY(1.15 - 0.92, 2.22 - 1.55);
+      bracket.position.set((0.92 + 1.15) / 2, by, (1.55 + 2.16) / 2);
+      bracket.rotation.y = directionToRotationY(1.15 - 0.92, 2.16 - 1.55);
       g.add(bracket);
       const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.09, 10), darkMetalMat);
       collar.name = 'etc-sign-bracket';
-      collar.position.set(1.15, by, 2.22);
+      collar.position.set(1.15, by, 2.16);
       g.add(collar);
     }
 

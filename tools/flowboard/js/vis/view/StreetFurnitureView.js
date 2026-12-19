@@ -126,10 +126,10 @@ export function createStreetFurnitureView(scene) {
       const poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, stopSigns.length);
       const signMesh = new THREE.InstancedMesh(signGeo, stopSignMat, stopSigns.length);
       stopSigns.forEach((s, i) => {
-        // 杆顶停在牌面下沿，不再穿过数字（牌心 SIGN_POLE_H+0.1，半径 ~0.34）
-        dummy.position.set(s.x, (SIGN_POLE_H - 0.24) / 2, s.z);
+        // R9 杆顶停在牌面下沿下方 6cm，杆身不进牌面投影、不穿数字
+        dummy.position.set(s.x, (SIGN_POLE_H - 0.30) / 2, s.z);
         dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(1, (SIGN_POLE_H - 0.24) / SIGN_POLE_H, 1);
+        dummy.scale.set(1, (SIGN_POLE_H - 0.30) / SIGN_POLE_H, 1);
         dummy.updateMatrix();
         poleMesh.setMatrixAt(i, dummy.matrix);
 
@@ -141,6 +141,8 @@ export function createStreetFurnitureView(scene) {
       });
       poleMesh.instanceMatrix.needsUpdate = true;
       signMesh.instanceMatrix.needsUpdate = true;
+      poleMesh.name = 'furniture-sign-pole'; signMesh.name = 'furniture-sign-face';
+      poleMesh.name = 'furniture-speed-pole'; signMesh.name = 'furniture-speed-face';
       group.add(poleMesh, signMesh);
     }
 
@@ -154,10 +156,10 @@ export function createStreetFurnitureView(scene) {
       const poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, speedSigns.length);
       const signMesh = new THREE.InstancedMesh(signGeo, speedSignMat, speedSigns.length);
       speedSigns.forEach((s, i) => {
-        // 杆顶停在牌面下沿，不再穿过数字（牌心 SIGN_POLE_H+0.1，半径 ~0.34）
-        dummy.position.set(s.x, (SIGN_POLE_H - 0.24) / 2, s.z);
+        // R9 杆顶停在牌面下沿下方 6cm，杆身不进牌面投影、不穿数字
+        dummy.position.set(s.x, (SIGN_POLE_H - 0.30) / 2, s.z);
         dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(1, (SIGN_POLE_H - 0.24) / SIGN_POLE_H, 1);
+        dummy.scale.set(1, (SIGN_POLE_H - 0.30) / SIGN_POLE_H, 1);
         dummy.updateMatrix();
         poleMesh.setMatrixAt(i, dummy.matrix);
 

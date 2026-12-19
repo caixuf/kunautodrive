@@ -592,7 +592,7 @@ export function createGarageView(scene) {
         metalness: 0.0,
       });
       // 环氧地坪伸缩缝 + 细噪（世界坐标，缝距 3m）
-      applyWorldDetail(floorMat, makeEpoxyTexture(), { tileM: 6, strength: 0.95 });
+      applyWorldDetail(floorMat, makeEpoxyTexture(), { tileM: 6, strength: 0.6 }); // R9 油渍斑消：环氧调制收
       const floorMesh = new THREE.Mesh(new THREE.BoxGeometry(totalLen, 0.24, hallHalfW * 2), floorMat);
       floorMesh.position.set(centerS, -0.14, 0);
       floorMesh.receiveShadow = true;
@@ -600,7 +600,7 @@ export function createGarageView(scene) {
 
       const aisleMat = applyWorldDetail(new THREE.MeshStandardMaterial({
         color: SCENE.garageAisle, roughness: 0.64, metalness: 0.0, // R8 行车道哑光环氧，压镜面
-      }), makeEpoxyTexture(), { tileM: 6, strength: 0.85 });
+      }), makeEpoxyTexture(), { tileM: 6, strength: 0.55 }); // R9 行车道油渍斑消
       const aisleMesh = new THREE.Mesh(new THREE.BoxGeometry(totalLen - 0.5, 0.012, 7.0), aisleMat);
       aisleMesh.position.set(centerS, -0.014, 0);
       aisleMesh.receiveShadow = true;
@@ -1158,7 +1158,7 @@ export function createGarageView(scene) {
           const padMat = applyWorldDetail(new THREE.MeshStandardMaterial({
             color: parity ? SCENE.garageStallZoneAlt : SCENE.garageStallZone,
             roughness: 0.60, metalness: 0.0, // R8 车位垫哑光+环氧细纹质感
-          }), makeEpoxyTexture(), { tileM: 3, strength: 0.9 });
+          }), makeEpoxyTexture(), { tileM: 3, strength: 0.6 }); // R9 车位垫斑块收
           const padInst = new THREE.InstancedMesh(
             new THREE.BoxGeometry(2.38, 0.008, 5.2), padMat, centers.length * 2);
           padInst.name = parity ? 'garage-stall-pad-alt' : 'garage-stall-pad';

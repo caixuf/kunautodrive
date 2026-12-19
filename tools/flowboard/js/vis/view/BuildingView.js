@@ -470,17 +470,17 @@ export function createBuildingView(scene) {
         dummy.scale.set(slot.depth * baseMul + 0.5, 0.9, slot.width * baseMul + 0.5);
         dummy.updateMatrix();
         roofs.setMatrixAt(roofBase + i, dummy.matrix);
-        roofs.setColorAt(roofBase + i, tintColor.setRGB(1, 1, 1));
+        roofs.setColorAt(roofBase + i, tintColor.setRGB(1.12, 1.12, 1.10)); // R9 台座三级明度梯度：勒脚最亮
         dummy.position.set(slot.x, slot.y + 0.045, slot.z);
         dummy.scale.set(slot.depth * baseMul + 1.1, 0.09, slot.width * baseMul + 1.1);
         dummy.updateMatrix();
         roofs.setMatrixAt(roofBase + slotList.length + i, dummy.matrix);
-        roofs.setColorAt(roofBase + slotList.length + i, tintColor.setRGB(1.06, 1.06, 1.04));
+        roofs.setColorAt(roofBase + slotList.length + i, tintColor.setRGB(0.92, 0.92, 0.90)); // R9 步道板中档
         dummy.position.set(slot.x, slot.y + 0.015, slot.z);
         dummy.scale.set(slot.depth * baseMul + 2.0, 0.05, slot.width * baseMul + 2.0);
         dummy.updateMatrix();
         roofs.setMatrixAt(roofBase + slotList.length * 2 + i, dummy.matrix);
-        roofs.setColorAt(roofBase + slotList.length * 2 + i, tintColor.setRGB(0.52, 0.62, 0.44));
+        roofs.setColorAt(roofBase + slotList.length * 2 + i, tintColor.setRGB(0.44, 0.54, 0.37)); // R9 绿化收边最暗，三级梯度可读
         // 株间色调漂移：同变体楼也不整排同脸（instanceColor 乘子）
         const seedV = slot.seed != null ? slot.seed : 0.5;
         tintColor.setRGB(0.86 + seedV * 0.18, 0.88 + seedV * 0.14, 0.92 + (1 - seedV) * 0.12);

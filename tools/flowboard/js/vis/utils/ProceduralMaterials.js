@@ -57,10 +57,12 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
   const seed = Math.round(v * 997);
   const all = [
     { dx: 0, dy: 1.55, dz: 0, r: 1.45, sy: 0.82 },
-    { dx: -0.95, dy: 0.85, dz: 0.35, r: 1.05, sy: 0.78 },
-    { dx: 0.95, dy: 0.95, dz: -0.30, r: 1.00, sy: 0.80 },
-    { dx: 0.25, dy: 2.35, dz: 0.55, r: 0.92, sy: 0.88 },
-    { dx: -0.35, dy: 1.15, dz: -0.85, r: 0.88, sy: 0.76 },
+    // R9 底簇下垂+簇间透光缝：侧簇外移下垂，簇心间距拉开，
+    // 冠缘不再拼成实心球，缝里透天光/枝干
+    { dx: -1.12, dy: 0.62, dz: 0.42, r: 0.98, sy: 0.74 },
+    { dx: 1.12, dy: 0.72, dz: -0.36, r: 0.94, sy: 0.76 },
+    { dx: 0.28, dy: 2.42, dz: 0.60, r: 0.88, sy: 0.86 },
+    { dx: -0.42, dy: 0.92, dz: -1.00, r: 0.82, sy: 0.72 },
     // R8 近景填簇：两枚小簇补冠形凹口，近景不再五团拼盘读作刻面球组
     { dx: -0.55, dy: 1.85, dz: -0.45, r: 0.72, sy: 0.80 },
     { dx: 0.65, dy: 1.45, dz: 0.70, r: 0.70, sy: 0.78 },
@@ -84,13 +86,13 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
 export function treeTint(variant, clusterIdx) {
   const v = Math.min(1, Math.max(0, Number(variant) || 0));
   const layer = Math.min(1, clusterIdx / 4);
-  const warm = (v - 0.5) * 0.44;
+  const warm = (v - 0.5) * 0.58; // R9 株间色相再拉开（黄绿↔深绿相邻可辨）
   // R3：基色降饱和（TreeView 灰绿）后靠乘子拉开株间色相——黄绿株
   // R↑B↓、深绿株 R↓B↑，同图内相邻株可辨；层间明度差收窄弱化刻面感。
   return [
-    0.90 + layer * 0.16 + warm,
+    0.90 + layer * 0.10 + warm,
     0.99 + layer * 0.13 - Math.abs(warm) * 0.25,
-    0.92 + layer * 0.12 - warm * 0.85,
+    0.92 + layer * 0.08 - warm * 0.85,
   ];
 }
 
@@ -158,9 +160,9 @@ export function makeFacadeTexture(variant = 0) {
   if (!made) return null;
   const { c, ctx } = made;
   const palettes = [
-    { wall: '#39424c', wall2: '#323b45', frame: '#1c232c', glass: '#7d8f9c', glass2: '#4d5f6d', lit: '#d9c49a', spandrel: '#2a323c' },
-    { wall: '#a3a7a9', wall2: '#93989b', frame: '#666c70', glass: '#687d8c', glass2: '#42525f', lit: '#e6d3ab', spandrel: '#868c90' },
-    { wall: '#8f7362', wall2: '#7f6555', frame: '#55423a', glass: '#667a83', glass2: '#40525b', lit: '#e2c69c', spandrel: '#756052' },
+    { wall: '#39424c', wall2: '#323b45', frame: '#1c232c', glass: '#7d8f9c', glass2: '#4d5f6d', lit: '#b3a07c', spandrel: '#2a323c' },
+    { wall: '#a3a7a9', wall2: '#93989b', frame: '#666c70', glass: '#687d8c', glass2: '#42525f', lit: '#bcae8e', spandrel: '#868c90' },
+    { wall: '#8f7362', wall2: '#7f6555', frame: '#55423a', glass: '#667a83', glass2: '#40525b', lit: '#b7a37f', spandrel: '#756052' },
   ];
   const p = palettes[variant % palettes.length];
   ctx.fillStyle = p.wall;
@@ -177,13 +179,13 @@ export function makeFacadeTexture(variant = 0) {
       // 窗洞（幕墙大玻璃 / 框架小窗）
       const inset = variant === 0 ? 3 : 6;
       const wx = x + inset, wy = y + 4, ww = bay - inset * 2, wh = bay - 13;
-      ctx.fillStyle = p.frame;
-      ctx.fillRect(wx - 2, wy - 2, ww + 4, wh + 4);
+      ctx.fillStyle = p.frame; // R9 窗框加粗一档，亮灯窗降明度后靠框读窗洞
+      ctx.fillRect(wx - 3, wy - 3, ww + 6, wh + 6);
       const lit = facadeWindowLit(col, row, variant);
       const grad = ctx.createLinearGradient(wx, wy, wx + ww, wy + wh);
       if (lit) {
         grad.addColorStop(0, p.lit);
-        grad.addColorStop(1, '#b39a6e');
+        grad.addColorStop(1, '#8a7a5c'); // R9 亮灯窗降明度（白天暖窗不抢立面）
       } else {
         grad.addColorStop(0, p.glass);
         grad.addColorStop(0.45, p.glass2);
@@ -231,7 +233,7 @@ export function makeStorefrontTexture() {
       ctx.fillStyle = '#1c232c';
       ctx.fillRect(wx - 2, wy - 2, 24, 23);
       const grad = ctx.createLinearGradient(wx, wy, wx + 22, wy + 20);
-      grad.addColorStop(0, facadeWindowLit(col, row, 9) ? '#d9c49a' : '#728695');
+      grad.addColorStop(0, facadeWindowLit(col, row, 9) ? '#b3a07c' : '#728695'); // R9 裙楼上部亮灯窗同步降明度
       grad.addColorStop(1, '#42525f');
       ctx.fillStyle = grad;
       ctx.fillRect(wx, wy, 20, 19);
@@ -241,7 +243,8 @@ export function makeStorefrontTexture() {
   // 白块在近景读作未贴图的占位格；连续面读作整段店招底板）
   // R8 店招分缝：逐开间招牌面微差 + 竖缝 + 上下收边，整段不再一块平板
   for (let bayI = 0; bayI < 4; bayI++) {
-    ctx.fillStyle = ['#33414c', '#3a4653', '#2f3c47', '#36434f'][bayI];
+    // R9 店招逐开间明度微差拉开（相邻店招可分，不再整段同色板）
+    ctx.fillStyle = ['#2c3844', '#42505e', '#333f4b', '#4a5866'][bayI];
     ctx.fillRect(bayI * 64, 130, 64, 30);
     ctx.fillStyle = 'rgba(210,222,232,0.20)';
     ctx.fillRect(bayI * 64 + 6, 141, 52, 3);
@@ -261,18 +264,41 @@ export function makeStorefrontTexture() {
     grad.addColorStop(1, '#627683');
     ctx.fillStyle = grad;
     ctx.fillRect(x + 3, 160, 58, 90);
-    ctx.fillStyle = 'rgba(230,205,160,0.08)'; // R8 店内暖光降，不与亮灯窗叠加
-    ctx.fillRect(x + 8, 212, 48, 32);
     ctx.fillStyle = '#141c26';
     ctx.fillRect(x, 160, 3, 96);
-    ctx.fillRect(x + 31, 160, 2, 90);
-    // R8 入口分缝：每开间双扇门框+门把手+门槛，通高玻璃不再整片无入口
-    ctx.strokeStyle = 'rgba(16,24,34,0.85)';
-    ctx.lineWidth = 3;
-    ctx.strokeRect(x + 14, 188, 36, 62);
-    ctx.fillStyle = 'rgba(220,232,240,0.55)';
-    ctx.fillRect(x + 28, 216, 3, 12);
-    ctx.fillRect(x + 35, 216, 3, 12);
+    if (col === 1) {
+      // R9 入口只留少数开间（4 开间 1 入口）：双扇门+把手+门槛+
+      // 门头雨棚线；R8 每开间一扇门整排读作储物柜格口
+      ctx.fillStyle = 'rgba(230,205,160,0.10)';
+      ctx.fillRect(x + 10, 196, 44, 48);
+      ctx.strokeStyle = 'rgba(10,16,24,0.95)';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(x + 12, 184, 40, 66);
+      ctx.fillStyle = '#0e151f';
+      ctx.fillRect(x + 31, 184, 2, 66);
+      ctx.fillStyle = 'rgba(225,236,244,0.7)';
+      ctx.fillRect(x + 27, 212, 3, 14);
+      ctx.fillRect(x + 34, 212, 3, 14);
+      ctx.fillStyle = 'rgba(255,255,255,0.16)';
+      ctx.fillRect(x + 4, 176, 56, 3);
+    } else {
+      // R9 其余开间橱窗：整片展示玻璃+横向展台线+竖框分格，
+      // 无门框无把手，读作店面橱窗而非柜门
+      ctx.fillStyle = 'rgba(215,228,238,0.10)';
+      ctx.beginPath();
+      ctx.moveTo(x + 10, 250);
+      ctx.lineTo(x + 34, 164);
+      ctx.lineTo(x + 48, 164);
+      ctx.lineTo(x + 24, 250);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = 'rgba(20,28,38,0.75)';
+      ctx.fillRect(x + 6, 226, 52, 3); // 展台线
+      ctx.fillRect(x + 6, 238, 52, 10); // 展台基座
+      ctx.fillStyle = '#141c26';
+      ctx.fillRect(x + 21, 160, 2, 90);
+      ctx.fillRect(x + 42, 160, 2, 90);
+    }
   }
   ctx.fillStyle = '#222a33';
   ctx.fillRect(0, 248, 256, 8);
@@ -318,14 +344,14 @@ export function makePavingTexture() {
   for (let i = 0; i < 4; i++) {
     for (let j = 0; j < 4; j++) {
       const t = hash01(i, j, 13);
-      ctx.fillStyle = t > 0.66 ? '#e4e8ea' : t > 0.33 ? '#d9dde0' : '#c9ced2';
+      ctx.fillStyle = t > 0.66 ? '#dde1e4' : t > 0.33 ? '#d6dade' : '#ced3d7'; // R9 方砖逐砖对比压
       ctx.fillRect(i * 64 + 2, j * 64 + 2, 60, 60);
     }
   }
-  ctx.fillStyle = '#7d8388';
+  ctx.fillStyle = '#9aa0a4'; // R9 方砖缝对比压（旧深缝远景读作棋盘格）
   for (let k = 0; k <= 256; k += 64) {
-    ctx.fillRect(k - 2, 0, 4, 256);
-    ctx.fillRect(0, k - 2, 256, 4);
+    ctx.fillRect(k - 1, 0, 3, 256);
+    ctx.fillRect(0, k - 1, 256, 3);
   }
   _speckle(ctx, 256, 1400, ['rgba(255,255,255,0.07)', 'rgba(0,0,0,0.08)'], 17, 0.6, 1.6);
   return _finish(key, c);
@@ -431,6 +457,8 @@ export function makeFoliageTexture() {
   _speckle(ctx, 128, 1500,
     ['rgba(150,170,140,0.75)', 'rgba(104,128,102,0.8)', 'rgba(178,192,164,0.65)', 'rgba(84,108,88,0.8)'],
     83, 1.2, 3.2);
+  // R9 透光缝：稀疏浅色小斑模拟叶隙透光，冠面不再整片实色
+  _speckle(ctx, 128, 260, ['rgba(226,236,210,0.5)', 'rgba(200,218,188,0.45)'], 87, 0.7, 1.6);
   return _finish(key, c);
 }
 
@@ -445,7 +473,7 @@ export function makeEpoxyTexture() {
   ctx.fillRect(0, 0, 256, 256);
   for (let i = 0; i < 30; i++) {
     const x = hash01(i, 89, 1) * 256, y = hash01(i, 89, 2) * 256;
-    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.07)';
+    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.035)'; // R9 暗斑减半，车库地坪不再读作油渍斑
     ctx.beginPath();
     ctx.arc(x, y, 14 + hash01(i, 89, 3) * 36, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
     ctx.fill();
@@ -528,18 +556,18 @@ export function makeSoilTexture() {
   const made = _canvas(128);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#a8875f';
+  ctx.fillStyle = '#9a8a74'; // R9 树池土降饱和灰棕
   ctx.fillRect(0, 0, 128, 128);
   for (let i = 0; i < 22; i++) {
     const x = hash01(i, 71, 1) * 128, y = hash01(i, 71, 2) * 128;
     const r = 8 + hash01(i, 71, 3) * 20;
-    ctx.fillStyle = i % 2 ? 'rgba(122,92,62,0.35)' : 'rgba(196,164,120,0.35)';
+    ctx.fillStyle = i % 2 ? 'rgba(116,102,86,0.32)' : 'rgba(176,164,146,0.32)';
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
     ctx.fill();
   }
   _speckle(ctx, 128, 900,
-    ['rgba(90,66,44,0.55)', 'rgba(214,182,138,0.55)', 'rgba(140,108,74,0.6)'],
+    ['rgba(96,84,70,0.5)', 'rgba(196,184,164,0.5)', 'rgba(138,124,106,0.55)'],
     73, 0.6, 1.9);
   return _finish(key, c);
 }
