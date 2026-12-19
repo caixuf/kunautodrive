@@ -219,8 +219,10 @@ body[data-freshness="stale"] #hmi-occ-canvas{filter:saturate(.15) sepia(.5)}
 body[data-freshness="unknown"] #hmi-occ-canvas{filter:saturate(.12)}
 body[data-freshness="disconnected"] #hmi-occ-canvas{filter:saturate(.08) brightness(.9)}
 body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg) saturate(1.5)}
-/* 3D 陈旧横幅（scene3d-msg 顶部 pill，不遮画面主体） */
-#scene3d-msg.freshness-banner{top:12px!important;left:50%;transform:translateX(-50%);z-index:30;padding:6px 16px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.4px;white-space:nowrap;backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,.45)}
+/* 3D 陈旧横幅（scene3d-msg pill）：R3 实测 top:12px 被顶部工具栏
+ * 整条盖住（双尺寸只露边），下移到工具栏下方一行才可读；
+ * 不压底部 HUD、不压画面中心标签区。 */
+#scene3d-msg.freshness-banner{top:64px!important;left:50%;transform:translateX(-50%);z-index:30;padding:6px 16px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.4px;white-space:nowrap;backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,.45)}
 #scene3d-msg.freshness-banner.tone-warn{background:rgba(77,42,10,.88);border:1px solid#d29922;color:#ffd166}
 #scene3d-msg.freshness-banner.tone-crit{background:rgba(90,22,22,.9);border:1px solid#f85149;color:#ffdcd7}
 #scene3d-msg.freshness-banner.tone-unknown{background:rgba(33,38,45,.9);border:1px solid#484f58;color:#c9d1d9}
@@ -230,9 +232,13 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
  * top:10px+高约34px），并缩字/限宽；左侧接管/车道诊断按钮在
  * x<120px，居中横幅不与之重叠。断点与小窗收 FPS 的 1100px 一致。 */
 @media (max-width:1100px){
-  /* transform 须 !important：scene3d-msg 内联 translate(-50%,-50%)
-   * 会把横幅再上移半高，top:52px 实测仍与图层条重叠 6px。 */
-  #scene3d-msg.freshness-banner{top:52px!important;transform:translateX(-50%)!important;font-size:11px;padding:5px 12px;max-width:calc(100% - 24px);box-sizing:border-box}
+  /* 小窗工具栏变两行（高约 118px）：横幅改左上锚定、落在车道
+   * 诊断按钮下方，不与工具栏/图层条重叠、不压底部 HUD、
+   * 不压画面中心标签（R3）。transform 须 !important 覆盖内联。 */
+  #scene3d-msg.freshness-banner{top:96px!important;left:12px!important;transform:none!important;font-size:11px;padding:5px 12px;max-width:calc(100% - 24px);box-sizing:border-box;white-space:normal;text-align:left}
+  /* 车辆状态徽标（V-C3，fixed bottom:64px）小窗压住全宽 HUD：
+   * 抬到 HUD 上方（HUD 高约 110px + 间距），标签/HUD 都可读。 */
+  [id^="vehicle-state-badge-"]{bottom:148px!important;max-width:calc(100vw - 24px)!important}
 }
 @keyframes alertPulse{0%,100%{opacity:1}50%{opacity:0.5}}
 .card{background:linear-gradient(180deg,#111820,#0d1117);border:1px solid#1a1f2b;border-radius:12px;overflow:hidden;transition:border-color .2s, box-shadow .2s, transform .2s;flex-shrink:0}

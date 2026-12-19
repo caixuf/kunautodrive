@@ -71,6 +71,8 @@ const _R = 0, _G = 1, _B = 2;
 
 export function createTrajectoryView(scene) {
   const group = new THREE.Group();
+  group.name = 'vc4-trajectory';
+  group.userData.vc4 = { pointCount: 0, renderPoints: 0 };
   scene.add(group);
 
   let outerMesh = null;
@@ -164,6 +166,7 @@ export function createTrajectoryView(scene) {
 
   function clear() {
     [outerGeo, ribbonGeo, coreGeo, flowGeo].forEach(g => { if (g) g.setDrawRange(0, 0); });
+    group.userData.vc4 = { pointCount: 0, renderPoints: 0 };
   }
 
   /**
@@ -420,6 +423,10 @@ export function createTrajectoryView(scene) {
     const activePath = clipTrajectoryFromAnchor(activeSeg, ego);
     const points = _buildSmoothPoints(activePath, ego, store);
     if (points.length < 2) { clear(); return; }
+    // 探针绑定（R3）：轨迹点数挂 group.userData 供截图核对。
+    group.userData.vc4 = {
+      pointCount: cleanPath.length, renderPoints: points.length,
+    };
 
     if (pres.saturation < 1) {
       for (const pt of points) pt.rgb = desaturateRgb(pt.rgb, pres.saturation);

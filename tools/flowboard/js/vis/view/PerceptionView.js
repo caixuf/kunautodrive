@@ -24,13 +24,14 @@ import { VEHICLE_GROUND_Y } from './VehicleView.js';
 import {
   presentationOf, finiteOr, finiteOrNull, dimensionOr,
   emphasisOf, desaturateRgb, hexToRgb01,
-  boundedSample, rankPredictionBranches,
+  boundedSample, rankPredictionBranches, entityKindOf,
+  velocityVectorOf, dimensionDomainOf,
   MAX_SCAN_ENTITIES, MAX_SCAN_PERCEIVED, MAX_SCAN_FACILITIES,
   MAX_SCAN_PREDICTIONS, MAX_SCAN_POINTS,
 } from './PerceptionState.js';
 
 // ── 角标框几何常量（每实体 8 个三轴 L 角标：4 顶角 + 4 底角） ──
-const CORNER_LEN = 0.50;
+const CORNER_LEN = 0.68; // R3 前车角标加长：28m 处仍可指认
 const SEGMENTS_PER_CORNER = 3;
 const VERTS_PER_SEGMENT = 2;
 const COMPS_PER_VERT = 3;
@@ -65,10 +66,10 @@ const LIDAR_POINT_SIZE = 0.14;
 // ── 多模态预测贴地光带常量 ──
 const PRED_LIFT_M = 0.175;         // 高于全部道路标线(<=0.17m)，杜绝掠射角深度遮挡
 // 次模态概率门限在 PerceptionState.rankPredictionBranches 单处判读
-const PRIMARY_WIDTH_START = 0.28;
-const PRIMARY_WIDTH_END = 0.16;
-const SECONDARY_WIDTH_START = 0.18;
-const SECONDARY_WIDTH_END = 0.10;
+const PRIMARY_WIDTH_START = 0.38;
+const PRIMARY_WIDTH_END = 0.22;
+const SECONDARY_WIDTH_START = 0.24;
+const SECONDARY_WIDTH_END = 0.14;
 const BEV_PRED_WIDTH_SCALE = 1.8;
 const MAX_PRED_VERTS = 4096;
 const MAX_PRED_INDICES = 12288;
@@ -150,17 +151,18 @@ function _entityDims(ent) {
     case 'car': default:
       defLen = 4.6; defWid = 2.0; defH = 1.5; break;
   }
-  // 异常尺寸（NaN/负数/千米级）回退类别默认并钳制，不画巨框/倒置框。
+  // 异常尺寸（NaN/负数/千米级）回退类别默认并按类别域钳制
+  // （R3）：小汽车不许借卡车尺寸、设施不许画成幽灵大框。
+  const [maxL, maxW, maxH] = dimensionDomainOf(etype);
   return {
-    halfL: dimensionOr(ent.length, defLen, 30) * 0.5,
-    halfW: dimensionOr(ent.width, defWid, 10) * 0.5,
-    vehH: dimensionOr(ent.height, defH, 15),
+    halfL: dimensionOr(ent.length, defLen, maxL) * 0.5,
+    halfW: dimensionOr(ent.width, defWid, maxW) * 0.5,
+    vehH: dimensionOr(ent.height, defH, maxH),
   };
 }
 
 function _perceptionKind(ent) {
-  const raw = (ent && ent.type && ent.type !== 'unknown') ? ent.type : (ent && ent.kind) || (ent && ent.type) || '';
-  return String(raw).toLowerCase();
+  return entityKindOf(ent);
 }
 
 const PERCEIVABLE_DYNAMIC = new Set([
@@ -198,7 +200,7 @@ function _gatherPerceptionTargets(ego, store) {
   const includeGt = mode !== 'perception';
   const includePerception = mode !== 'gt';
   const out = [];
-  const pushDedup = (item, dedupDistM) => {
+  const pushDedup = (item, dedupDistM, source) => {
     if (!_isPerceivableObstacle(item)) return;
     // 坐标只认 number 有限数：null/''/true/数字串丢弃，不落原点。
     const x = finiteOrNull(item.x);
@@ -222,12 +224,30 @@ function _gatherPerceptionTargets(ego, store) {
         }
       }
     }
+    // heading 不编造（R3）：缺失时先由域内速度向量导出；动态
+    // 目标仍无朝向则丢弃（朝北假框比无框更误导），静态物
+    // 轴对齐绘制并标记 headingKnown=false。
+    let heading = finiteOrNull(item.heading);
+    let headingKnown = heading !== null;
+    if (!headingKnown) {
+      const vel = velocityVectorOf(item);
+      if (vel && vel.speed > 0.25) {
+        heading = headingBetweenPoints(0, 0, vel.vx, vel.vy);
+        headingKnown = true;
+      } else if (PERCEIVABLE_DYNAMIC.has(_perceptionKind(item))) {
+        return;
+      } else {
+        heading = 0;
+      }
+    }
     // 入列即清洗：下游（框/线/点云）只读这里的数值字段，
-    // 不回头读原始 item 的腐蚀值。
+    // 不回头读原始 item 的腐蚀值。_source 溯源（gt/perceived/
+    // facility）供计数探针核对幽灵框来源（R3）。
     out.push({
       ...item, x, y, z: iz,
-      heading: finiteOrNull(item.heading) ?? 0,
+      heading, headingKnown,
       _dist: dist,
+      _source: source,
     });
   };
 
@@ -235,7 +255,7 @@ function _gatherPerceptionTargets(ego, store) {
   // 去重 O(n·m) 带进每帧。真实量级几十，上限留足余量。
   if (includeGt) {
     for (const e of boundedSample(store.entities, MAX_SCAN_ENTITIES)) {
-      pushDedup(e, 0);
+      pushDedup(e, 0, 'gt');
     }
   }
   if (includePerception) {
@@ -244,27 +264,22 @@ function _gatherPerceptionTargets(ego, store) {
       const px = finiteOrNull(p.x);
       const py = finiteOrNull(p.y);
       if (px === null || py === null) continue;
-      const vx = finiteOrNull(p.vx);
-      const vy = finiteOrNull(p.vy);
-      const sp = (vx !== null && vy !== null) ? Math.hypot(vx, vy) : 0;
       const pz = finiteOrNull(p.z)
         ?? (hasRoadNet ? roadHeightAt(store, px, py, egoZ) : egoZ);
-      pushDedup({
-        ...p,
-        x: px, y: py, z: pz,
-        heading: finiteOrNull(p.heading)
-          ?? (sp > 0.25 ? headingBetweenPoints(0, 0, vx, vy)
-            : (finiteOrNull(ego.heading) ?? 0)),
-      }, 0.85);
+      // heading 缺失不在此借 ego 朝向编造（R3）：pushDedup 内
+      // 由速度向量导出或丢弃动态目标。
+      pushDedup({ ...p, x: px, y: py, z: pz }, 0.85, 'perceived');
     }
   }
-  // 感知模式只看传感器输出：装饰设施是渲染/碰撞体，不是感知目标。
-  // 设施量可能上千：有界扫描且动态目标已满时不再收静态物，
-  // 避免去重 O(n·m) 在每帧吃掉帧预算（近处动态目标优先已入列）。
-  if (mode !== 'perception' && out.length < MAX_ENTITIES) {
+  // 设施溯源（R3）：facilities 是世界装饰/碰撞体，不是感知目标。
+  // diff（默认）与 perception 模式一律不入框——旧实现把树/杆/
+  // 设施画成感知框，正是自车旁幽灵大框的来源；仅 gt 模式
+  // （用户显式看真值世界）才收，并以 _source='facility' 分开
+  // 计数。设施量可能上千：有界扫描防 O(n·m)。
+  if (mode === 'gt' && out.length < MAX_ENTITIES) {
     for (const fac of boundedSample(store.facilities, MAX_SCAN_FACILITIES)) {
       if (out.length >= MAX_ENTITIES * 2) break;
-      pushDedup(fac, 0.85);
+      pushDedup(fac, 0.85, 'facility');
     }
   }
   out.sort((a, b) => a._dist - b._dist);
@@ -285,6 +300,7 @@ export function createPerceptionView(scene) {
     depthWrite: false,
   });
   const boxMesh = new THREE.LineSegments(boxGeo, boxMat);
+  boxMesh.name = 'vc4-perception-brackets';
   boxMesh.renderOrder = 22;
   boxMesh.frustumCulled = false;
   scene.add(boxMesh);
@@ -304,6 +320,7 @@ export function createPerceptionView(scene) {
     depthWrite: false,
   });
   const wireMesh = new THREE.LineSegments(wireGeo, wireMat);
+  wireMesh.name = 'vc4-perception-wireframes';
   wireMesh.renderOrder = 23;
   wireMesh.frustumCulled = false;
   scene.add(wireMesh);
@@ -398,6 +415,7 @@ export function createPerceptionView(scene) {
     depthWrite: false,
   });
   const pointMesh = new THREE.Points(pointGeo, pointMat);
+  pointMesh.name = 'vc4-perception-points';
   pointMesh.renderOrder = 24;
   pointMesh.frustumCulled = false;
   scene.add(pointMesh);
@@ -427,12 +445,16 @@ export function createPerceptionView(scene) {
     polygonOffsetUnits: -8,
   });
   const predMesh = new THREE.Mesh(predGeo, predMat);
+  predMesh.name = 'vc4-predictions';
   predMesh.renderOrder = 25;
   predMesh.frustumCulled = false;
   predGroup.add(predMesh);
 
   function _clearPredictions() {
     predGeo.setDrawRange(0, 0);
+    predMesh.userData.branchCount = 0;
+    predMesh.userData.targetCount = 0;
+    predMesh.userData.branchVerts = 0;
   }
 
   function _findMatchedEntity(pred, store) {
@@ -593,6 +615,8 @@ export function createPerceptionView(scene) {
     const wScale = store.isBev ? BEV_PRED_WIDTH_SCALE : 1.0;
     let vCursor = 0;
     let iCursor = 0;
+    let branchCount = 0;
+    let targetCount = 0;
     const egoX = store.ego ? finiteOrNull(store.ego.x) : null;
     const egoY = store.ego ? finiteOrNull(store.ego.y) : null;
 
@@ -619,6 +643,7 @@ export function createPerceptionView(scene) {
     for (let p = 0; p < preds.length; p++) {
       const pred = preds[p];
       if (!pred || typeof pred !== 'object') continue;
+      targetCount++;
       const branches = Array.isArray(pred.branches)
         ? pred.branches
         : (Array.isArray(pred.trajectories) ? pred.trajectories : null);
@@ -657,6 +682,7 @@ export function createPerceptionView(scene) {
         const n = pts.length;
         if (n < 2) continue;
         if (vCursor + n * 2 > MAX_PRED_VERTS || iCursor + (n - 1) * 6 > MAX_PRED_INDICES) break;
+        branchCount++;
 
         const hex = PREDICTION_COLORS[mode] || PREDICTION_COLORS.default;
         const [baseR, baseG, baseB] = desaturateRgb(
@@ -738,6 +764,9 @@ export function createPerceptionView(scene) {
     predGeo.attributes.color.needsUpdate = true;
     predGeo.index.needsUpdate = true;
     predGeo.setDrawRange(0, iCursor);
+    predMesh.userData.branchVerts = vCursor;
+    predMesh.userData.branchCount = branchCount;
+    predMesh.userData.targetCount = targetCount;
   }
 
   function _updatePointCloud(ego, entities, store, pres) {
@@ -950,6 +979,16 @@ export function createPerceptionView(scene) {
     // 计数口径供探针/证据核对：gathered=去重后感知目标（gt+
     // perceived+设施，<=95m、限 128），brackets=60m 内角标数。
     boxMesh.userData.gatheredCount = count;
+    // 来源分开计数（R3 幽灵框溯源）：diff 模式 facility 必须为 0。
+    const sourceCounts = { gt: 0, perceived: 0, facility: 0 };
+    for (let i = 0; i < count; i++) {
+      const src = entities[i]._source;
+      if (src in sourceCounts) sourceCounts[src]++;
+    }
+    boxMesh.userData.sourceCounts = sourceCounts;
+    boxMesh.userData.perceptionMode = PERCEPTION_MODES.includes(store.perceptionMode)
+      ? store.perceptionMode : 'diff';
+    boxMesh.userData.nearestDist = count > 0 ? entities[0]._dist : null;
 
     // 2. 角标框只给 60m 内目标（entities 按距离排序，取前缀）：
     // 远处只留完整线框一层，分级而不是全叠。线框颜色按
@@ -982,6 +1021,7 @@ export function createPerceptionView(scene) {
 
     // 5. 更新精细 LiDAR 点云
     _updatePointCloud(ego, entities, cleanStore, pres);
+    boxMesh.userData.pointCloudSource = pointMesh.userData.pointCloudSource;
   }
 
   function clear() {
@@ -1050,7 +1090,7 @@ function _updateBrackets(ego, entities, count, store, positions) {
     const halfW = rawHalfW + 0.06;
 
     const minDim = Math.min(halfL * 2, halfW * 2);
-    const cl = Math.max(0.06, Math.min(CORNER_LEN, minDim * 0.24));
+    const cl = Math.max(0.06, Math.min(CORNER_LEN, minDim * 0.32));
     const clV = Math.max(0.04, Math.min(cl, vehH * 0.45));
 
     const entZ = finiteOrNull(ent.z)

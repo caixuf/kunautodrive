@@ -55,8 +55,9 @@ const pos = wire.geometry.attributes.position.array;
 const col = wire.geometry.attributes.color.array;
 const drawVerts = wire.geometry.drawRange.count;
 
-// car + pedestrian + bollard = 3 个感知目标；building/pier 不算
-eq('装饰建筑/桥墩不画感知框，仅 3 个真实危险目标', drawVerts, 3 * 24);
+// R3：diff 默认 facilities 一律不入框（bollard 也不算，幽灵框溯源），
+// 仅 car + pedestrian = 2 个感知目标；building/pier 更不算
+eq('diff 设施不入框，仅 2 个感知目标', drawVerts, 2 * 24);
 
 let finite = true;
 let minY = Infinity;
@@ -70,14 +71,30 @@ for (let i = 0; i < usedVerts; i += 3) {
 ok('全部线框顶点有限（无 NaN/Inf）', finite);
 ok('线框有高度（底环 < 顶环）', maxY - minY > 1.5);
 
-// 距离排序：pedestrian(6m) → bollard(8.6m) → car(12m)
+// 距离排序：pedestrian(6m) → car(12m)
 const rgb = (hex) => [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255];
 const closeRgb = (off, hex) => {
   const [r, g, b] = rgb(hex);
   return Math.abs(col[off] - r) < 1e-6 && Math.abs(col[off + 1] - g) < 1e-6 && Math.abs(col[off + 2] - b) < 1e-6;
 };
 ok('行人线框使用 percPedestrian 分类色', closeRgb(0, SCENE.percPedestrian));
-// V-C4 分级：静态物按 emphasis 退档，色相不变、亮度按比例缩放
+ok('车辆线框使用 percVehicle 分类色', closeRgb(24 * 3, SCENE.percVehicle));
+
+// 每框 12 条边：底环 4 / 顶环 4 / 竖边 4 —— 竖边两端 y 不同
+let verticalEdges = 0;
+for (let box = 0; box < 2; box++) {
+  for (let e = 0; e < 12; e++) {
+    const base = box * 72 + e * 6;
+    if (Math.abs(pos[base + 1] - pos[base + 4]) > 0.3) verticalEdges++;
+  }
+}
+eq('每框 4 条竖边（12 边完整线框）', verticalEdges, 8);
+
+// ── 感知源三态：GT / Perception / Diff ──
+store.perceptionMode = 'gt';
+view.update(store, 0);
+eq('GT 模式：真值 + 设施静态危险物分开入框', wire.geometry.drawRange.count, 3 * 24);
+// V-C4 分级：静态物（bollard，距离序第 2）按 emphasis 退档，色相不变
 {
   const [sr, sg, sb] = rgb(SCENE.percStatic);
   const off = 24 * 3;
@@ -87,22 +104,6 @@ ok('行人线框使用 percPedestrian 分类色', closeRgb(0, SCENE.percPedestri
     && Math.abs(col[off + 1] - sg * ratio) < 1e-5
     && Math.abs(col[off + 2] - sb * ratio) < 1e-5);
 }
-ok('车辆线框使用 percVehicle 分类色', closeRgb(48 * 3, SCENE.percVehicle));
-
-// 每框 12 条边：底环 4 / 顶环 4 / 竖边 4 —— 竖边两端 y 不同
-let verticalEdges = 0;
-for (let box = 0; box < 3; box++) {
-  for (let e = 0; e < 12; e++) {
-    const base = box * 72 + e * 6;
-    if (Math.abs(pos[base + 1] - pos[base + 4]) > 0.3) verticalEdges++;
-  }
-}
-eq('每框 4 条竖边（12 边完整线框）', verticalEdges, 12);
-
-// ── 感知源三态：GT / Perception / Diff ──
-store.perceptionMode = 'gt';
-view.update(store, 0);
-eq('GT 模式：只画真值 + 静态危险物', wire.geometry.drawRange.count, 3 * 24);
 
 store.perceptionMode = 'perception';
 store.perceived = [
@@ -114,7 +115,8 @@ eq('Perception 模式：只画感知输出，不画装饰设施', wire.geometry.
 
 store.perceptionMode = 'diff';
 view.update(store, 0);
-eq('Diff 模式：真值与感知合并去重（重复车只留一个）', wire.geometry.drawRange.count, 4 * 24);
+// diff：car+pedestrian+perceived 新车 = 3（重复车去重、设施不入）
+eq('Diff 模式：真值与感知合并去重（重复车只留一个）', wire.geometry.drawRange.count, 3 * 24);
 
 store.perceived = [];
 store.perceptionMode = 'diff';

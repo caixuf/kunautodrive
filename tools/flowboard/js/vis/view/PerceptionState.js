@@ -24,6 +24,7 @@
  */
 
 import { FRESHNESS_STATES, freshnessOf } from './FreshnessState.js';
+import { forwardENU } from '../math/Coord.js';
 
 export { FRESHNESS_STATES, freshnessOf };
 
@@ -65,6 +66,68 @@ export function dimensionOr(v, fallback, max) {
   return Math.min(n, max);
 }
 
+/**
+ * 实体类别单处判读：type 有效且非 unknown 时认 type，否则回退 kind
+ * （perceived 输出常用 kind 承载类别、type=unknown）。标签/感知框/
+ * 强调分级全走这里，不许一处认 kind 另一处只认 type 导致同一目标
+ * 有框无标签（R3）。
+ */
+export function entityKindOf(ent) {
+  if (!ent || typeof ent !== 'object') return '';
+  const type = typeof ent.type === 'string' ? ent.type.toLowerCase() : '';
+  if (type && type !== 'unknown') return type;
+  const kind = typeof ent.kind === 'string' ? ent.kind.toLowerCase() : '';
+  return kind || type;
+}
+
+/** 速度向量域上限（m/s）：单分量与合成模长都不许超此值。 */
+export const MAX_VELOCITY_MS = 80;
+
+/**
+ * vx/vy 速度向量清洗：两分量都须是真数、单分量与模长都在域内。
+ * 任一缺失/腐蚀/越界返回 null——半个向量或千米每秒级腐蚀值不许
+ * 触发切入警示、也不许合成标签速度（R3）。返回 {vx, vy, speed}。
+ */
+export function velocityVectorOf(ent) {
+  if (!ent || typeof ent !== 'object') return null;
+  const vx = finiteOrNull(ent.vx);
+  const vy = finiteOrNull(ent.vy);
+  if (vx === null || vy === null) return null;
+  if (Math.abs(vx) > MAX_VELOCITY_MS || Math.abs(vy) > MAX_VELOCITY_MS) return null;
+  const speed = Math.hypot(vx, vy);
+  if (speed > MAX_VELOCITY_MS) return null;
+  return { vx, vy, speed };
+}
+
+/**
+ * 类别尺寸域上限（长/宽/高，m）：感知框尺寸按类别钳制，设施/未知
+ * 物不许借千米级或卡车级尺寸画成幽灵大框（R3）。未列类别走
+ * 通用域（长 12 / 宽 4 / 高 6，覆盖一般道路构件）。
+ */
+const DIMENSION_DOMAIN = {
+  pedestrian: [1.2, 1.2, 2.2],
+  bicycle: [2.4, 1.2, 2.0], cyclist: [2.4, 1.2, 2.0],
+  motorcycle: [2.8, 1.4, 2.2],
+  car: [6.0, 2.6, 2.4], suv: [6.2, 2.7, 2.6],
+  truck: [14, 3.2, 4.5], bus: [15, 3.2, 4.2],
+  bollard: [0.6, 0.6, 1.4], wheel_stop: [0.6, 2.4, 0.6],
+  cone: [0.8, 0.8, 1.2], hydrant: [0.8, 0.8, 1.4],
+  barrier: [8, 1.2, 1.6], charger: [1.2, 1.2, 2.2],
+  ev_charger: [1.2, 1.2, 2.2], pole: [1.0, 1.0, 9],
+  tree: [3.5, 3.5, 9], planter: [8, 8, 1.5],
+  gate: [6, 1.2, 3], sign: [1.5, 2.0, 4], streetlight: [1.0, 1.0, 12],
+  speed_limit: [1.5, 2.0, 4], stop: [1.5, 2.0, 4], stop_sign: [1.5, 2.0, 4],
+  warning: [1.5, 2.0, 4], crosswalk_warn: [1.5, 2.0, 4],
+  curve_warn: [1.5, 2.0, 4], slope_warn: [1.5, 2.0, 4],
+  height_limit: [1.5, 2.0, 4], exit_sign: [1.5, 2.0, 4],
+  pier: [3, 3, 8], pillar: [3, 3, 8], wall: [12, 1.5, 6],
+  bus_shelter: [8, 3.5, 4], bench: [3, 1.5, 1.5],
+  unknown: [4, 3, 8], unknown_static: [4, 3, 8], construction: [6, 4, 6],
+};
+export function dimensionDomainOf(kind) {
+  return DIMENSION_DOMAIN[String(kind || '').toLowerCase()] || [12, 4, 6];
+}
+
 /* ── 有界输入 ────────────────────────────────────────────────────
  * 入口抽样上限：真实场景 entities/perceived 在几十量级，上限留
  * 足余量；异常/攻击性输入在入口被截到有界规模，后续去重
@@ -80,19 +143,21 @@ export const MAX_SCAN_TRAJECTORY = 512;
 export const MAX_SCAN_LABELS = 512;
 
 /**
- * 等距抽样到至多 cap 个（覆盖全数组而非只截头部，保留末元素）。
+ * 等距抽样到恰好 cap 个（覆盖全数组而非只截头部，首末元素必含）。
+ * 平滑口径（R3）：下标按 i*(n-1)/(cap-1) 均匀铺开，n 刚超 cap 时
+ * 只丢极少数点——旧 ceil 步长在 n=cap+1 时步长跳到 2、样本量
+ * 腰斩，轨迹/点云在门限两侧观感突变。成本 O(cap)，与 n 无关；
  * 非数组返回 []；长度未超限时原样返回（调用方不得原地排序它）。
  */
 export function boundedSample(arr, cap) {
   if (!Array.isArray(arr)) return [];
   const limit = Math.max(1, Math.floor(cap) || 1);
   if (arr.length <= limit) return arr;
-  const stride = Math.ceil(arr.length / limit);
-  const out = [];
-  for (let i = 0; i < arr.length; i += stride) out.push(arr[i]);
-  // 末元素是轨迹终点/最新点，意图的一部分：替换末位纳入，不超 cap。
-  if (out[out.length - 1] !== arr[arr.length - 1]) {
-    out[out.length - 1] = arr[arr.length - 1];
+  if (limit === 1) return [arr[arr.length - 1]];
+  const out = new Array(limit);
+  const last = arr.length - 1;
+  for (let i = 0; i < limit; i++) {
+    out[i] = arr[Math.round(i * last / (limit - 1))];
   }
   return out;
 }
@@ -102,10 +167,11 @@ export function boundedIndices(length, cap) {
   const n = Math.max(0, Math.floor(finiteOrNull(length)) || 0);
   const limit = Math.max(1, Math.floor(cap) || 1);
   if (n <= limit) return Array.from({ length: n }, (_, i) => i);
-  const stride = Math.ceil(n / limit);
-  const out = [];
-  for (let i = 0; i < n; i += stride) out.push(i);
-  if (out[out.length - 1] !== n - 1) out[out.length - 1] = n - 1;
+  if (limit === 1) return [n - 1];
+  const out = new Array(limit);
+  for (let i = 0; i < limit; i++) {
+    out[i] = Math.round(i * (n - 1) / (limit - 1));
+  }
   return out;
 }
 
@@ -201,7 +267,7 @@ export function emphasisOf(ent, distM) {
   const tier = confidenceTier(ent);
   if (tier === 'mid') e *= 0.78;
   else if (tier === 'low') e *= 0.55;
-  const k = String((ent && (ent.type || ent.kind)) || '').toLowerCase();
+  const k = entityKindOf(ent);
   if (!['car', 'suv', 'truck', 'bus', 'motorcycle', 'bicycle', 'cyclist', 'pedestrian'].includes(k)) {
     e *= 0.72; // 静态危险物退一档
   }
@@ -252,19 +318,40 @@ export function clampLabelSpeed(v) {
   return Math.max(LABEL_SPEED_MIN, Math.min(LABEL_SPEED_MAX, n));
 }
 
-/** 标签速度：speed 优先，缺失时由 vx/vy 合成（两者都须是真数）。 */
+/**
+ * 标签速度：speed 优先（带符号，倒车为负）；缺失时由 vx/vy 合成，
+ * 向量先过域校验，再按 heading 投影定符号——倒车/逆行目标不许
+ * 被 hypot 抹成正速度（R3）。heading 缺失时只报模长（方向未知
+ * 不编造符号）；向量越界/半缺失返回 null。
+ */
 export function labelSpeedOf(ent) {
   if (!ent) return null;
   const direct = clampLabelSpeed(ent.speed);
   if (direct !== null) return direct;
-  const vx = finiteOrNull(ent.vx);
-  const vy = finiteOrNull(ent.vy);
-  if (vx === null || vy === null) return null;
-  return clampLabelSpeed(Math.hypot(vx, vy));
+  const vel = velocityVectorOf(ent);
+  if (!vel) return null;
+  const heading = finiteOrNull(ent.heading);
+  if (heading === null || vel.speed < 1e-6) return clampLabelSpeed(vel.speed);
+  const [hfx, hfy] = forwardENU(heading);
+  const along = vel.vx * hfx + vel.vy * hfy;
+  return clampLabelSpeed(along < 0 ? -vel.speed : vel.speed);
+}
+
+/**
+ * 标签距离补偿系数：尾随相机距 ego 约 11m，标签世界尺度随
+ * (dist+11) 线性放大、封顶 2.6，使 20–60m 标签屏幕像素高
+ * 大致守恒（最小可读像素，R3）；近处不缩小。dist 未知按 1。
+ */
+export function labelScaleFactor(dist) {
+  const d = finiteOrNull(dist);
+  if (d === null || d <= 14) return 1;
+  // 37m 处系数约 2.0：纹理字高约占 sprite 高一半，实测旧系数
+  // 字高仅 ~11px 不可读（R3 真链图），新系数守 ~18px 字高。
+  return Math.min(3.2, (d + 11) / 24);
 }
 
 function _labelPriority(ent, dist) {
-  const k = String(ent.type || '').toLowerCase();
+  const k = entityKindOf(ent);
   // 距离 unknown 时按中距计：弱势者仍优先，但不冒充近处。
   let score = dist === null ? 30 : dist;
   if (VULNERABLE.has(k)) score -= 14;       // 弱势者优先占位
@@ -279,7 +366,7 @@ export function labelSecondary(ent, tier) {
   const state = typeof ent.ai_state === 'string' ? ent.ai_state.trim() : '';
   if (state) return state.slice(0, 10); // 纹理宽 256，防次级文本溢出
   const conf = confidenceOf(ent);
-  const type = String(ent.type || '').toLowerCase();
+  const type = entityKindOf(ent);
   if (conf !== null) return `${type} ${Math.round(conf * 100)}%`.trim();
   return type;
 }
@@ -299,7 +386,7 @@ export function selectLabels(entities, ego) {
   const seen = new Set();
   for (const ent of boundedSample(entities, MAX_SCAN_LABELS)) {
     if (!ent || ent.id === undefined || ent.id === null) continue;
-    const type = String(ent.type || '').toLowerCase();
+    const type = entityKindOf(ent);
     if (!LABEL_TYPES.has(type)) continue;
     const x = finiteOrNull(ent.x);
     const y = finiteOrNull(ent.y);
@@ -313,16 +400,33 @@ export function selectLabels(entities, ego) {
     const hasState = typeof ent.ai_state === 'string' && ent.ai_state.trim() !== '';
     if (speed === null && !hasState && confidenceOf(ent) === null) continue;
     const vulnerable = VULNERABLE.has(type);
-    const tier = (dist !== null && (dist <= 28 || (vulnerable && dist <= 42)))
+    // 全量档放宽到 40m（弱势者 48m）：20–40m 是前车判读区，
+    // 紧凑小字在此距离不可读（R3 要求该距离段至少 3 张可读）。
+    const tier = (dist !== null && (dist <= 40 || (vulnerable && dist <= 48)))
       ? 'full' : 'compact';
     // 紧凑档只给速度：无速度的紧凑标签是空标签，不挂。
     if (tier === 'compact' && speed === null) continue;
     cands.push({
-      ent, x, y, dist, speed, tier, vulnerable,
+      ent, x, y, dist, speed, tier, vulnerable, kind: type,
+      z: finiteOrNull(ent.z),
+      height: finiteOrNull(ent.height),
       prio: _labelPriority(ent, dist),
     });
   }
   cands.sort((a, b) => a.prio - b.prio);
+  // 空间去重（R3 注入帧实证）：真值与感知同一物理目标 id 不同，
+  // (kind,id) 去重挡不住，两张标签叠同一辆车。1.2m 内只留
+  // 优先级高者（同距时真值候选在前，稳定排序保留真值）。
+  const deduped = [];
+  for (const c of cands) {
+    const src = c.ent._labelSource;
+    if (src && deduped.some((d) => d.ent._labelSource
+        && d.ent._labelSource !== src
+        && Math.hypot(c.x - d.x, c.y - d.y) < 1.2)) continue;
+    deduped.push(c);
+  }
+  cands.length = 0;
+  cands.push(...deduped);
 
   // ego 纳入避让：自车标签占位，贴着 ego 的 NPC 标签抬高/横移，
   // 不与 ego 标签在屏幕上糊成一团（世界距避让是投影重叠的缓解层）。
@@ -359,10 +463,14 @@ export function selectLabels(entities, ego) {
     }
     placed.push({
       ent: c.ent,
+      kind: c.kind,
       x: c.x,
       y: c.y,
+      z: c.z,
+      height: c.height,
       dist: c.dist,
       tier: c.tier,
+      scaleFactor: labelScaleFactor(c.dist),
       yLift: Math.min(crowd, 3) * 0.55,
       xOffset,
       yOffset,

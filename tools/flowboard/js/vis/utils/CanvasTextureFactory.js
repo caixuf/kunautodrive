@@ -58,14 +58,14 @@ function _toTexture(canvas, wrapS = THREE.ClampToEdgeWrapping, wrapT = THREE.Cla
  * @returns {THREE.CanvasTexture}
  */
 export function makeLabelTexture(speed, aiState, opts = {}) {
-  const { width = 256, height = 64, fontSize = 28, noCache = false } = opts;
+  const { width = 256, height = 64, fontSize = 28, noCache = false, primaryText = null } = opts;
   // 车速每帧在变（20.01→20.02…），若按 speed 进缓存则每帧新增一个 key →
   // 缓存无界膨胀（浏览器 5GB 泄漏，2026-08-04 实测）。LabelView 换纹理时
   // 会 dispose 旧纹理，所以 ephemeral label 直接 noCache，不进缓存。
   if (!noCache) {
-    const key = _cacheKey('label', speed, aiState, width, height, fontSize);
+    const key = _cacheKey('label', speed, aiState, width, height, fontSize, primaryText || '');
     if (_cache.has(key)) return _cache.get(key);
-    const tex = _buildLabelTexture(speed, aiState, width, height, fontSize);
+    const tex = _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText);
     // 缓存有界保护：只缓存静态 label（speed 不变才复用）；超限丢最旧。
     if (_cache.size >= _CACHE_MAX) {
       const oldest = _cache.keys().next().value;
@@ -74,16 +74,19 @@ export function makeLabelTexture(speed, aiState, opts = {}) {
     _cache.set(key, tex);
     return tex;
   }
-  return _buildLabelTexture(speed, aiState, width, height, fontSize);
+  return _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText);
 }
 
 /** 实际构建 label 纹理（供 noCache 路径与缓存路径共用） */
-function _buildLabelTexture(speed, aiState, width, height, fontSize) {
+function _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText = null) {
   const c = _createCanvas(width, height);
   const ctx = c.getContext('2d');
 
-  // 速度文本
-  const speedText = (speed != null ? speed.toFixed(1) : '?') + ' m/s';
+  // 主文本：primaryText 替代速度（ego 标签速度单口径归 HUD，
+  // 不显示数值也不显示 '? m/s' 假缺失）；否则速度文本。
+  const speedText = primaryText
+    ? String(primaryText)
+    : (speed != null ? speed.toFixed(1) : '?') + ' m/s';
   ctx.font = `bold ${fontSize}px ${FONT_MONO}`;
   const speedW = ctx.measureText(speedText).width;
 

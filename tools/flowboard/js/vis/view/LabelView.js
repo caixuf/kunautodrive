@@ -10,8 +10,16 @@
  * - 只说真实字段：坐标/速度全走 finiteOrNull 清洗值，null/''/true/
  *   数字串坐标不落原点；ego 坐标无效不挂 ego 标签；速度显示域
  *   钳制；置信度只认 [0,1]，无则不显示。
- * - 归属可读：每张标签有引导线连到实体顶部锚点，ego 标签横移
- *   错开并以引导线归属自车，不与 NPC 标签在投影上混成一团。
+ * - 归属可读：每张标签有短引导线连到实体顶部锚点。ego 标签屏幕
+ *   锚定在车顶正上方近处（低抬高+小横移，限幅不飘到地平线贴
+ *   前车，R3），大一号 + EGO 自车主文案 + 青色底板一眼认；
+ *   NPC 标签按距离补偿世界尺度守最小可读像素。
+ * - 速度单口径：ego 标签不显示数值速度（速度唯一出处是 HUD，
+ *   平滑速度与 HUD 原始速度在突发推进时必然打架，stale 衰减
+ *   0.0 与「最后已知」更打架，R3）；stale 时 ego 标签只标
+ *   「最后已知」。NPC 速度无 HUD 对应物，照常显示（带符号）。
+ * - 遮挡治理：标签/底板/引导线 depthTest 开启，被建筑/前车
+ *   挡住的标签不穿墙假活；标签挂在实体顶上方，自身不被遮。
  * - 新鲜度一致降级：stale/disconnected/unknown 时标签去饱和转灰，
  *   但透明度有下限 + 底板加深，小窗下仍可读（降级不等于看不见）；
  *   与感知框/轨迹同口径，不单独报喜。
@@ -20,15 +28,20 @@
  */
 
 import { worldToThree, forwardENU } from '../math/Coord.js';
+import { roadHeightAt } from '../math/RoadHeight.js';
 import { makeLabelTexture } from '../utils/CanvasTextureFactory.js';
 import { SCENE } from '../theme/tokens.js';
 import {
   presentationOf, selectLabels, finiteOrNull, dimensionOr,
-  boundedSample, clampLabelSpeed, MAX_LABELS,
+  boundedSample, MAX_LABELS,
 } from './PerceptionState.js';
 
-const LABEL_SCALE_FULL = 2.6;
-const LABEL_SCALE_COMPACT = 2.1;
+const LABEL_SCALE_FULL = 3.4;
+const LABEL_SCALE_COMPACT = 2.8;
+const LABEL_SCALE_EGO = 2.9;   // ego 大一号：一眼认，不与 NPC 同档
+const LABEL_LIFT_NPC = 0.72;   // NPC 标签底边距实体顶（引导线短）
+const LABEL_LIFT_EGO = 0.38;   // ego 屏幕锚定：贴车顶，不飘地平线
+const EGO_SIDE_OFFSET_M = 1.0; // ego 横移限幅（旧 1.25+高抬高飘远）
 const CANVAS_W = 256;
 const CANVAS_H = 64;
 const MAX_LEADERS = MAX_LABELS + 1; // NPC + ego
@@ -49,14 +62,17 @@ const TINT_BY_STATE = {
 const LABEL_OPACITY_FLOOR = 0.85;
 // 底板不透明度：非 live 加深，衬托降饱和文字。
 const BACKING_OPACITY = {
-  live: 0.34, demo: 0.42, unknown: 0.55, stale: 0.64, disconnected: 0.70,
+  live: 0.58, demo: 0.62, unknown: 0.68, stale: 0.74, disconnected: 0.78,
 };
 
 function _createLabelSprite(texture) {
   const material = new THREE.SpriteMaterial({
     map: texture,
     transparent: true,
-    depthTest: false,
+    // 遮挡治理（R3）：旧 depthTest:false 让标签穿建筑/穿前车，
+    // 远处目标标签糊在近处画面上误导归属。标签在实体顶上方，
+    // 开深度测试只会被真正挡在前面的物体遮住。
+    depthTest: true,
     depthWrite: false,
     sizeAttenuation: true,
   });
@@ -95,29 +111,30 @@ export function createLabelView(scene) {
   _leaderGeo.setAttribute('position', new THREE.BufferAttribute(_leaderPos, 3));
   _leaderGeo.setDrawRange(0, 0);
   const _leaderMat = new THREE.LineBasicMaterial({
-    color: 0xffffff, transparent: true, opacity: 0.45,
-    depthTest: false, depthWrite: false,
+    color: 0xffffff, transparent: true, opacity: 0.55,
+    depthTest: true, depthWrite: false,
   });
   const _leaders = new THREE.LineSegments(_leaderGeo, _leaderMat);
   _leaders.renderOrder = 29;
   _leaders.frustumCulled = false;
   labelGroup.add(_leaders);
 
-  function _ensureLabel(key, speed, secondary) {
+  function _ensureLabel(key, speed, secondary, primaryText = null) {
     // 速度量化到 0.5 m/s 再换纹理，避免每帧重建 canvas。
+    // primaryText 非空时主文案替代速度（ego 标签速度单口径归 HUD）。
     const speedKey = speed === null ? null : Math.round(speed * 2) / 2;
-    const textKey = `${speedKey}|${secondary}`;
+    const textKey = `${speedKey}|${secondary}|${primaryText || ''}`;
     let entry = _labelMap.get(key);
     if (!entry) {
       const tex = makeLabelTexture(speedKey, secondary,
-        { width: CANVAS_W, height: CANVAS_H, noCache: true });
+        { width: CANVAS_W, height: CANVAS_H, noCache: true, primaryText, fontSize: 32 });
       const sprite = _createLabelSprite(tex);
       labelGroup.add(sprite);
       let backing = null;
       if (_backingTex) {
         backing = new THREE.Sprite(new THREE.SpriteMaterial({
           map: _backingTex, transparent: true, opacity: BACKING_OPACITY.live,
-          depthTest: false, depthWrite: false, sizeAttenuation: true,
+          depthTest: true, depthWrite: false, sizeAttenuation: true,
         }));
         backing.renderOrder = 29;
         labelGroup.add(backing);
@@ -127,7 +144,7 @@ export function createLabelView(scene) {
     } else if (entry.textKey !== textKey) {
       const old = entry.sprite.material.map;
       entry.sprite.material.map = makeLabelTexture(speedKey, secondary,
-        { width: CANVAS_W, height: CANVAS_H, noCache: true });
+        { width: CANVAS_W, height: CANVAS_H, noCache: true, primaryText, fontSize: 32 });
       entry.sprite.material.needsUpdate = true;
       if (old) old.dispose();
       entry.textKey = textKey;
@@ -151,6 +168,10 @@ export function createLabelView(scene) {
   function _clearAll() {
     for (const key of Array.from(_labelMap.keys())) _removeLabel(key);
     _leaderGeo.setDrawRange(0, 0);
+    labelGroup.userData.labelCount = 0;
+    labelGroup.userData.npcLabelCount = 0;
+    labelGroup.userData.egoLabel = false;
+    labelGroup.userData.labels = [];
   }
 
   // 小窗放大一档：900px 级窗口下标签像素数先天不足，世界尺度补偿。
@@ -159,7 +180,7 @@ export function createLabelView(scene) {
         && typeof document.documentElement.clientWidth === 'number'
         && document.documentElement.clientWidth > 0
         && document.documentElement.clientWidth < 1100) {
-      return 1.18;
+      return 1.3;
     }
     return 1;
   }
@@ -169,12 +190,14 @@ export function createLabelView(scene) {
    * offset 为世界 ENU 横移（拥挤错开 / ego 归属错开）。
    * 返回引导线端点 [labelX,labelY,labelZ, anchorX,anchorY,anchorZ]。
    */
-  function _place(entry, x, y, z, height, yLift, xOffset, yOffset, scale, pres) {
+  function _place(entry, x, y, z, height, yLift, xOffset, yOffset, scale, pres, lift = LABEL_LIFT_NPC) {
     const [tx, ty, tz] = worldToThree(x + xOffset, y + yOffset, z);
     const [ax, ay, az] = worldToThree(x, y, z);
     // 挂在实体真实高度上方（行人低、卡车高），缺失时回退 1.5m 车高。
+    // lift 是标签中心距实体顶的净空：旧 1.05m 在尾随相机下把 ego
+    // 标签投影到地平线贴前车（R2 图实证），ego 限幅 0.38、NPC 0.72。
     const h = dimensionOr(height, 1.5, 6);
-    const labelY = ty + h + 1.05 + yLift;
+    const labelY = ty + h + lift + yLift;
     const s = scale * _viewportScale();
     entry.sprite.position.set(tx, labelY, tz);
     entry.sprite.scale.set(s, s * (CANVAS_H / CANVAS_W), 1);
@@ -184,7 +207,7 @@ export function createLabelView(scene) {
     if (entry.backing) {
       entry.backing.position.set(tx, labelY, tz);
       // 底板只衬文字区（纹理内文字约占中部 60% 宽），不做大 billboard。
-      entry.backing.scale.set(s * 0.68, s * (CANVAS_H / CANVAS_W) * 0.92, 1);
+      entry.backing.scale.set(s * 0.82, s * (CANVAS_H / CANVAS_W) * 0.92, 1);
       entry.backing.material.opacity = BACKING_OPACITY[pres.state];
     }
     return [tx, labelY - s * (CANVAS_H / CANVAS_W) * 0.5, tz, ax, ay + h + 0.1, az];
@@ -200,45 +223,82 @@ export function createLabelView(scene) {
     const pres = presentationOf(store);
     const active = new Set();
     const leaderEnds = [];
+    const probeLabels = [];
 
     const ego = store.ego;
     const egoX = ego ? finiteOrNull(ego.x) : null;
     const egoY = ego ? finiteOrNull(ego.y) : null;
     if (egoX !== null && egoY !== null) {
       active.add('ego');
-      const egoSpeed = clampLabelSpeed(ego.speed);
-      const entry = _ensureLabel('ego', egoSpeed, 'ego');
-      // ego 标签沿自车右侧横移 + 抬高，与 NPC 标签错开投影位置，
-      // 引导线连回车顶锚点归属自车（不靠猜哪个标签是 ego）。
+      // 速度单口径（R3）：ego 标签不挂数值速度，HUD 是唯一出处；
+      // stale/unknown 只标「最后已知」，禁 0.0 与横幅打架。
+      const egoSecondary = pres.animate ? '' : '最后已知';
+      const entry = _ensureLabel('ego', null, egoSecondary, 'EGO 自车');
+      // ego 标签屏幕锚定：车顶上方低净空 + 右侧小横移限幅，
+      // 短引导线连回车顶（旧高抬高投影到地平线、贴着前车）。
       const heading = finiteOrNull(ego.heading);
-      let offX = 1.25;
+      let offX = EGO_SIDE_OFFSET_M;
       let offY = 0;
       if (heading !== null) {
         const [fx, fy] = forwardENU(heading);
-        offX = fy * 1.25;   // 右侧法向（ENU）
-        offY = -fx * 1.25;
+        offX = fy * EGO_SIDE_OFFSET_M;   // 右侧法向（ENU）
+        offY = -fx * EGO_SIDE_OFFSET_M;
       }
+      const egoZ = finiteOrNull(ego.z)
+        ?? roadHeightAt(store, egoX, egoY, undefined);
       leaderEnds.push(_place(entry, egoX, egoY,
-        finiteOrNull(ego.z) ?? 0, ego.height, 0.3, offX, offY,
-        LABEL_SCALE_COMPACT, pres));
+        egoZ, ego.height, 0, offX, offY,
+        LABEL_SCALE_EGO, pres, LABEL_LIFT_EGO));
+      if (entry.backing) {
+        entry.backing.material.color.setHex(SCENE.labelEgoBacking);
+      }
+      entry.sprite.userData.vc4 = {
+        key: 'ego', speed: null, secondary: egoSecondary,
+        dist: 0, tier: 'ego', scale: entry.sprite.scale.x,
+      };
+      probeLabels.push(entry.sprite.userData.vc4);
     }
 
     // 候选 = 真值 entities 优先 + 感知 perceived 补位（有界抽样后
     // 交 selectLabels 去重/限量/避让）；感知目标同样有标签可读，
     // 与感知框计数口径对得上。
     const candidates = [
-      ...boundedSample(store.entities, 384),
-      ...boundedSample(store.perceived, 128),
+      ...boundedSample(store.entities, 384)
+        .map((e) => (e && typeof e === 'object' ? { ...e, _labelSource: 'gt' } : e)),
+      ...boundedSample(store.perceived, 128)
+        .map((e) => (e && typeof e === 'object' ? { ...e, _labelSource: 'perceived' } : e)),
     ];
+    let npcCount = 0;
     for (const sel of selectLabels(candidates, ego)) {
-      const key = `${String(sel.ent.type).toLowerCase()}:${sel.ent.id}`;
+      const key = `${sel.kind}:${sel.ent.id}`;
       active.add(key);
+      npcCount++;
       const entry = _ensureLabel(key, sel.speed, sel.secondary);
+      // 标签 z 走路高（R3）：ent.z 缺失时按 roadHeightAt 落路面，
+      // 不再默认 0 埋进坡道/高架下。距离补偿守最小可读像素。
+      const entZ = sel.z ?? roadHeightAt(store, sel.x, sel.y,
+        finiteOrNull(ego && ego.z) ?? undefined);
+      const baseScale = sel.tier === 'full'
+        ? LABEL_SCALE_FULL : LABEL_SCALE_COMPACT;
       leaderEnds.push(_place(entry, sel.x, sel.y,
-        finiteOrNull(sel.ent.z) ?? 0, sel.ent.height, sel.yLift,
+        entZ, sel.height, sel.yLift,
         sel.xOffset, sel.yOffset,
-        sel.tier === 'full' ? LABEL_SCALE_FULL : LABEL_SCALE_COMPACT, pres));
+        baseScale * sel.scaleFactor, pres));
+      if (entry.backing) {
+        entry.backing.material.color.setHex(SCENE.labelBacking);
+      }
+      entry.sprite.userData.vc4 = {
+        key, speed: sel.speed, secondary: sel.secondary,
+        dist: sel.dist, tier: sel.tier, scale: entry.sprite.scale.x,
+      };
+      probeLabels.push(entry.sprite.userData.vc4);
     }
+    // 探针绑定（R3）：标签计数/明细挂 labelGroup.userData，
+    // 截图 probe 经 __vis.scene 遍历核对，不靠数像素猜。
+    labelGroup.userData.labelCount = probeLabels.length;
+    labelGroup.userData.npcLabelCount = npcCount;
+    labelGroup.userData.egoLabel = active.has('ego');
+    labelGroup.userData.labels = probeLabels;
 
     for (const key of Array.from(_labelMap.keys())) {
       if (!active.has(key)) _removeLabel(key);

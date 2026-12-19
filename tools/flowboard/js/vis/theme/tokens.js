@@ -52,6 +52,8 @@ export const SCENE = {
   labelTintUnknown: 0x9aa4ae, // 校验中灰
   labelTintStale: 0xd8b26a,   // 陈旧琥珀灰
   labelTintDisconnected: 0xc98a8a, // 断连灰红
+  labelEgoBacking: 0x7dd3fc, // ego 标签底板染色（青，与 NPC 深底区分，一眼认自车）
+  labelBacking: 0xffffff,    // NPC 标签底板原色（不染色）
   predLaneKeep: 0x00e676,     // 预测模态：车道保持（翡翠绿）
   predCutIn: 0xff9100,        // 预测模态：切入告警（琥珀橙）
   predYield: 0x2979ff,        // 预测模态：减速让行（蔚蓝）

@@ -17,7 +17,8 @@ const {
   freshnessOf, presentationOf, finiteOrNull, confidenceOf, confidenceTier,
   emphasisOf, selectLabels, MAX_LABELS, boundedSample,
   rankPredictionBranches, probabilityOf, hazardLightOn, lightsMaskOf,
-  clampLabelSpeed,
+  clampLabelSpeed, entityKindOf, velocityVectorOf, labelSpeedOf,
+  labelScaleFactor, dimensionDomainOf, boundedIndices,
 } = await import('../tools/flowboard/js/vis/view/PerceptionState.js');
 const { createLabelView } = await import('../tools/flowboard/js/vis/view/LabelView.js');
 const { createPerceptionView } = await import('../tools/flowboard/js/vis/view/PerceptionView.js');
@@ -731,5 +732,230 @@ function percStore(freshness) {
   ok('TrajectoryView 空/腐蚀 store 不崩', true);
   traj.dispose();
 }
+
+/* ── 18. R3 体验/工程必须改 ── */
+{
+  // 新鲜度优先级与 V-C3 对齐 + 停摆场景：body stale、store 滞留 live
+  globalThis.document = {
+    body: { dataset: { freshness: 'stale' } },
+    documentElement: { clientWidth: 1920 },
+    createElement: () => ({
+      width: 0, height: 0,
+      getContext: () => ({
+        beginPath() {}, roundRect() {}, rect() {}, fill() {}, stroke() {},
+        clearRect() {}, fillText() {}, strokeText() {},
+        createRadialGradient: () => ({ addColorStop() {} }),
+        measureText: () => ({ width: 60 }),
+      }),
+    }),
+  };
+  eq('停摆时 body stale 压 store live', freshnessOf({ freshness: 'live' }), 'stale');
+  ok('停摆时感知层不动画', !presentationOf({ freshness: 'live' }).animate);
+  globalThis.document.body.dataset = { freshness: 'live' };
+  eq('body live 压 store stale', freshnessOf({ freshness: 'stale' }), 'live');
+  globalThis.document.body.dataset = {};
+
+  // boundedSample 平滑：n=cap+1 不腰斩、恰好 cap、首末保留、单调
+  const smooth = boundedSample(Array.from({ length: 513 }, (_, i) => i), 512);
+  eq('抽样平滑 n=513 恰好 512', smooth.length, 512);
+  eq('抽样保留首元素', smooth[0], 0);
+  eq('抽样保留末元素', smooth[smooth.length - 1], 512);
+  ok('抽样下标单调不减', smooth.every((v, i) => i === 0 || v >= smooth[i - 1]));
+  eq('boundedIndices 平滑恰好 cap', boundedIndices(100000, 512).length, 512);
+  eq('boundedIndices 保留末下标', boundedIndices(100000, 512)[511], 99999);
+
+  // kind 回退 + 倒车速度符号 + vx/vy 域校验
+  eq('kind 回退类别', entityKindOf({ type: 'unknown', kind: 'truck' }), 'truck');
+  eq('type 有效优先', entityKindOf({ type: 'car', kind: 'truck' }), 'car');
+  const kindSel = selectLabels(
+    [{ id: 7, type: 'unknown', kind: 'car', x: 25, y: 0, speed: 6 }], { x: 0, y: 0 });
+  eq('kind 回退可挂标签', kindSel.length, 1);
+  eq('kind 标签类别', kindSel[0].kind, 'car');
+  eq('倒车速度带负号', labelSpeedOf({ heading: 0, vx: -3, vy: 0 }), -3);
+  eq('前进速度正号', labelSpeedOf({ heading: 0, vx: 3, vy: 4 }), 5);
+  eq('heading 缺失只报模长', labelSpeedOf({ vx: -3, vy: 0 }), 3);
+  eq('vx/vy 越界不合成', labelSpeedOf({ heading: 0, vx: 1e6, vy: 0 }), null);
+  eq('vx/vy 半缺失不合成', labelSpeedOf({ heading: 0, vx: 3 }), null);
+  eq('速度向量域校验', velocityVectorOf({ vx: 60, vy: 60 }), null);
+  ok('速度向量域内通过', velocityVectorOf({ vx: 3, vy: 4 }).speed === 5);
+
+  // 距离补偿 + 20-40m 全量档至少 3 张
+  eq('近处不放大', labelScaleFactor(10), 1);
+  ok('40m 距离补偿放大', labelScaleFactor(40) > 2.0);
+  ok('60m 补偿封顶', labelScaleFactor(60) <= 3.2);
+  const midSel = selectLabels([
+    { id: 1, type: 'car', x: 22, y: -3.5, speed: 7 },
+    { id: 2, type: 'car', x: 30, y: 0, speed: 7 },
+    { id: 3, type: 'car', x: 38, y: 3.5, speed: 7 },
+  ], { x: 0, y: 0 });
+  eq('20-40m 至少 3 张标签', midSel.length, 3);
+  ok('20-40m 全量档可读', midSel.every((c) => c.tier === 'full'));
+  ok('20-40m 补偿系数递增',
+    midSel[0].scaleFactor <= midSel[2].scaleFactor
+    && midSel[2].scaleFactor > 1.4);
+
+  // 类别尺寸域
+  ok('小汽车尺寸域钳制', dimensionDomainOf('car')[0] <= 6);
+  ok('设施尺寸域钳制', dimensionDomainOf('bollard')[2] <= 1.4);
+
+  // LabelView：ego 无数值速度/大一号/低净空/depthTest/探针计数
+  const scene = new THREE.Scene();
+  const view = createLabelView(scene);
+  const group = scene.children[0];
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 17, height: 1.5 };
+  store.entities = [
+    { id: 1, type: 'car', x: 28, y: 0, z: 0, heading: 0, speed: 7, height: 1.5 },
+    { id: 2, type: 'unknown', kind: 'car', x: 35, y: 3.5, heading: 0, vx: -2, vy: 0 },
+  ];
+  store.perceived = [];
+  view.update(store);
+  const sprites = group.children.filter((c) => c.isSprite && c.renderOrder === 30);
+  const egoSprite = sprites.find((sp) => sp.userData.vc4.key === 'ego');
+  ok('ego 标签存在', !!egoSprite);
+  eq('ego 标签无数值速度(单口径归 HUD)', egoSprite.userData.vc4.speed, null);
+  ok('ego 标签尺度', egoSprite.scale.x >= 2.85);
+  ok('ego 标签低净空贴车顶', egoSprite.position.y < 1.5 + 0.8);
+  ok('标签 depthTest 开启防穿墙',
+    sprites.every((sp) => sp.material.depthTest === true));
+  const leaders = group.children.find((c) => c.isLineSegments);
+  ok('引导线 depthTest 开启', leaders.material.depthTest === true);
+  eq('探针标签计数', group.userData.labelCount, 3);
+  eq('探针 NPC 标签计数', group.userData.npcLabelCount, 2);
+  const rev = sprites.find((sp) => sp.userData.vc4.key === 'car:2');
+  eq('倒车 NPC 标签负速度', rev.userData.vc4.speed, -2);
+  const dupSel = selectLabels([
+    { id: 1, type: 'car', x: 28, y: 0, speed: 7, _labelSource: 'gt' },
+    { id: 101, type: 'unknown', kind: 'car', x: 28.4, y: 0.15, speed: 7, confidence: 0.92, _labelSource: 'perceived' },
+  ], { x: 0, y: 0 });
+  eq('真值/感知同车空间去重只留一张', dupSel.length, 1);
+  const lead = sprites.find((sp) => sp.userData.vc4.key === 'car:1');
+  ok('28m 前车标签距离补偿后尺度', lead.scale.x > 3.2);
+  store.freshness = 'stale';
+  view.update(store);
+  eq('stale ego 标签标最后已知不显 0.0',
+    egoSprite.userData.vc4.secondary, '最后已知');
+  eq('stale ego 仍无数值速度', egoSprite.userData.vc4.speed, null);
+  view.dispose();
+  delete globalThis.document;
+}
+
+/* ── 19. R3 幽灵框溯源 / facilities 不入 diff / heading 不编造 ── */
+{
+  const scene = new THREE.Scene();
+  const view = createPerceptionView(scene);
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 7 };
+  store.entities = [
+    { id: 1, type: 'car', x: 28, y: 0, z: 0, heading: 0, length: 99, width: 99, height: 99 },
+    { id: 2, type: 'car', x: 20, y: 4, z: 0 }, // heading/vxvy 全缺失
+  ];
+  store.perceived = [
+    { id: 9, type: 'unknown', kind: 'car', x: 35, y: -3.5, z: 0, vx: 7, vy: 0, confidence: 0.9 },
+  ];
+  store.facilities = [
+    { id: 50, type: 'tree', x: 6, y: 5, z: 0, heading: 0, length: 4.6, width: 2, height: 4.5 },
+    { id: 51, type: 'bollard', x: 8, y: -4, z: 0, heading: 0 },
+  ];
+  const brackets = () => scene.children.find((o) => o.name === 'vc4-perception-brackets');
+  store.perceptionMode = 'diff';
+  view.update(store, 0);
+  eq('diff 模式设施不入框', brackets().userData.sourceCounts.facility, 0);
+  eq('diff 来源计数 gt', brackets().userData.sourceCounts.gt, 1);
+  eq('diff 来源计数 perceived(kind 回退)', brackets().userData.sourceCounts.perceived, 1);
+  eq('heading 缺失动态目标不画假框', brackets().userData.gatheredCount, 2);
+  eq('探针 pointCloudSource 绑定', brackets().userData.pointCloudSource, 'synthetic');
+  ok('探针 bracketCount 绑定', brackets().userData.bracketCount >= 2);
+  store.perceptionMode = 'gt';
+  view.update(store, 16);
+  ok('gt 模式设施分开计数', brackets().userData.sourceCounts.facility >= 1);
+  store.perceptionMode = 'perception';
+  view.update(store, 32);
+  eq('perception 模式只有感知源', brackets().userData.sourceCounts.gt, 0);
+  eq('perception 模式设施为 0', brackets().userData.sourceCounts.facility, 0);
+  view.dispose();
+}
+
+/* ── 20. R3 切入 vx/vy 域校验 + heading 缺失不编造 ── */
+{
+  const scene = new THREE.Scene();
+  const view = createEffectView(scene);
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 7, brake: 1.2 };
+  const cutinCount = () => scene.children[0].userData.vc4.cutin;
+  // 合法切入：旁车横向速度足够
+  store.entities = [{ id: 1, type: 'car', x: 10, y: 5, z: 0, heading: 0, speed: 7, vx: 7, vy: -3 }];
+  view.update(store, 0);
+  eq('合法切入触发警示', cutinCount(), 1);
+  // vx 越界腐蚀：不触发
+  store.entities = [{ id: 1, type: 'car', x: 10, y: 5, z: 0, heading: 0, speed: 7, vx: 1e6, vy: -3 }];
+  view.update(store, 16);
+  eq('vx 越界不触发假切入', cutinCount(), 0);
+  // vy 半缺失：不触发
+  store.entities = [{ id: 1, type: 'car', x: 10, y: 5, z: 0, heading: 0, speed: 7, vy: -3 }];
+  view.update(store, 32);
+  eq('vy 半缺失不触发假切入', cutinCount(), 0);
+  // heading+vxvy 全缺失：不编造
+  store.entities = [{ id: 1, type: 'car', x: 10, y: 5, z: 0, speed: 7 }];
+  view.update(store, 48);
+  eq('heading 缺失不编造切入', cutinCount(), 0);
+  // ego heading 缺失：切入全清 + 制动光晕隐藏
+  store.ego = { x: 0, y: 0, z: 0, speed: 7, brake: 1.2 };
+  store.entities = [{ id: 1, type: 'car', x: 10, y: 5, z: 0, heading: 0, speed: 7, vx: 7, vy: -3 }];
+  view.update(store, 64);
+  eq('ego heading 缺失切入清零', cutinCount(), 0);
+  eq('ego heading 缺失制动隐藏', scene.children[0].userData.vc4.brake, false);
+  view.dispose();
+}
+
+/* ── 21. R3 LaneDiag 签名有界全覆盖 ── */
+{
+  const scene = new THREE.Scene();
+  const view = createLaneDiagView(scene);
+  view.setVisible(true);
+  const group = scene.children[0];
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 10, y: 10, heading: 0 };
+  store.planningDebug = { ref_x: [0, 10, 20], ref_y: [10, 10, 10], lane_width: 3.5, n_lanes: 2 };
+  store.laneMatch = { x: 10, y: 10, lane_id: 1, offset: 0 };
+  // 单线 2000 点：画出抽样 512 点，改非采样点不重建、改采样点重建
+  const pts = Array.from({ length: 2000 }, (_, i) => [i * 0.05, 8]);
+  store.perceivedLanes = { frame_id: 1, boundaries: [{ pts }] };
+  store.roadNetwork = { edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }] };
+  view.update(store);
+  const rebuilds1 = group.userData.vc4.rebuilds;
+  ok('LaneDiag 探针线计数', group.userData.vc4.lineCount > 0);
+  const sampledIdx = new Set(boundedIndices(2000, 512));
+  const nonSampled = pts.findIndex((_, i) => !sampledIdx.has(i) && i > 10);
+  pts[nonSampled] = [pts[nonSampled][0], 99];
+  view.update(store);
+  eq('非采样点变化不重建(画面不变)', group.userData.vc4.rebuilds, rebuilds1);
+  pts[1000] = [pts[1000][0], 6]; // 采样点（均匀铺开必含附近点则改首点更稳）
+  pts[0] = [0, 6];
+  view.update(store);
+  ok('画出点变化触发重建', group.userData.vc4.rebuilds > rebuilds1);
+  // 200k 键 lane_data：签名迭代有界，耗时断言
+  const bigLaneData = {};
+  for (let i = 0; i < 200000; i++) {
+    bigLaneData['e' + i] = [{ centerline: [[0, 12], [20, 12]] }];
+  }
+  store.roadNetwork = {
+    edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }],
+    lane_data: bigLaneData,
+  };
+  store.roadHash = 'big';
+  const t0 = performance.now();
+  view.update(store);
+  const elapsed = performance.now() - t0;
+  ok(`200k 键签名有界耗时 ${elapsed.toFixed(1)}ms < 400ms`, elapsed < 400);
+  eq('格网只画 16 线上限内', group.userData.vc4.latticeKind, 'lane_data');
+  ok('总线数有界', group.userData.vc4.lineCount <= 16 + 4);
+  view.dispose();
+}
+
 
 done();

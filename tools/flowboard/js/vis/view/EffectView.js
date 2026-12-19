@@ -20,13 +20,14 @@ import {
   tangentToNormal,
   offsetAlongNormal,
   distanceENU,
+  headingBetweenPoints,
 } from '../math/Coord.js';
 import { roadHeightAt, roadPitchAt } from '../math/RoadHeight.js';
 import { SCENE } from '../theme/tokens.js';
 import {
   presentationOf, finiteOr, finiteOrNull, dimensionOr,
   desaturateRgb, hexToRgb01, boundedSample, hazardLightOn,
-  MAX_SCAN_ENTITIES,
+  velocityVectorOf, entityKindOf, MAX_SCAN_ENTITIES,
 } from './PerceptionState.js';
 
 const BRAKE_THRESHOLD = 0.5;
@@ -104,6 +105,7 @@ function _buildCutinChevronGeometry() {
 export function createEffectView(scene) {
   const group = new THREE.Group();
   group.name = 'effectGroup';
+  group.userData.vc4 = { brake: false, hazard: false, cutin: 0, wake: false };
   scene.add(group);
 
   const mistTex = _createSoftMistTexture();
@@ -212,8 +214,10 @@ export function createEffectView(scene) {
       brakeGlow.visible = false;
       return;
     }
+    // heading 缺失不编造朝北（R3）：车尾位置无从判定，隐藏光晕。
+    const heading = finiteOrNull(ego.heading);
+    if (heading === null) { brakeGlow.visible = false; return; }
     brakeGlow.visible = true;
-    const heading = finiteOr(ego.heading, 0);
     const [fx, fy] = forwardENU(heading);
     const rearEnuX = ego.x - fx * BRAKE_REAR_OFFSET_M;
     const rearEnuY = ego.y - fy * BRAKE_REAR_OFFSET_M;
@@ -258,7 +262,13 @@ export function createEffectView(scene) {
    * 再填对象池槽位；非 live 脉冲冻结为稳态弱警示。 */
   function _updateCutinWarning(store, now, pres) {
     const ego = store.ego;
-    const [efx, efy] = forwardENU(finiteOr(ego.heading, 0));
+    // ego heading 缺失：横向轴无从判定，不编造朝北触发假切入。
+    const egoHeading = finiteOrNull(ego.heading);
+    if (egoHeading === null) {
+      for (const slot of cutinPool) { slot.mesh.visible = false; slot.id = null; }
+      return;
+    }
+    const [efx, efy] = forwardENU(egoHeading);
     const [egoFwdX, , egoFwdZ] = worldToThree(efx, efy, 0);
     const [egoNormX, egoNormZ] = tangentToNormal(egoFwdX, egoFwdZ);
 
@@ -276,18 +286,33 @@ export function createEffectView(scene) {
       const entX = finiteOrNull(ent.x);
       const entY = finiteOrNull(ent.y);
       if (entX === null || entY === null) continue;
+      if (entityKindOf(ent) === 'ego' || entityKindOf(ent) === 'tl') continue;
       const speed = finiteOrNull(ent.speed);
       if (speed === null || speed < 0.5 || speed > 80) continue;
       const dist = distanceENU(ego.x, ego.y, entX, entY);
       if (!Number.isFinite(dist) || dist > CUTIN_MAX_DIST_M) continue;
-      const entHeading = finiteOr(ent.heading, 0);
+      // vx/vy 域校验（R3）：向量字段只要出现就必须过域——半缺失/
+      // 腐蚀/千米每秒级越界一律丢弃该候选，不回退编造、不用
+      // 越界横向速度触发假切入。完全无向量时才用 heading×speed，
+      // 且 heading 缺失同样丢弃（不编造朝北）。
+      const hasVelField = (ent.vx !== undefined && ent.vx !== null)
+        || (ent.vy !== undefined && ent.vy !== null);
+      const vel = velocityVectorOf(ent);
+      if (hasVelField && !vel) continue;
+      let entHeading = finiteOrNull(ent.heading);
+      let vx; let vy;
+      if (vel && vel.speed > 1e-3) {
+        vx = vel.vx; vy = vel.vy;
+        if (entHeading === null) {
+          // 朝向由真实速度向量导出（非编造）：警示翼贴车侧方向。
+          entHeading = headingBetweenPoints(0, 0, vx, vy);
+        }
+      } else {
+        if (entHeading === null) continue;
+        const [hfx, hfy] = forwardENU(entHeading);
+        vx = hfx * speed; vy = hfy * speed;
+      }
       const [nfx, nfy] = forwardENU(entHeading);
-      const rawVx = finiteOrNull(ent.vx);
-      const rawVy = finiteOrNull(ent.vy);
-      const hasVelVec = rawVx !== null && rawVy !== null
-        && (Math.abs(rawVx) > 1e-3 || Math.abs(rawVy) > 1e-3);
-      const vx = hasVelVec ? rawVx : nfx * speed;
-      const vy = hasVelVec ? rawVy : nfy * speed;
       const [tvx, , tvz] = worldToThree(vx, vy, 0);
       const lateralVel = tvx * egoNormX + tvz * egoNormZ;
       if (!Number.isFinite(lateralVel) || Math.abs(lateralVel) < CUTIN_LATERAL_SPEED) continue;
@@ -329,16 +354,20 @@ export function createEffectView(scene) {
   function _updateWeatherWake(ego, store, pres) {
     const weather = store.env && store.env.weather;
     const isRain = (weather === 'rain' || weather === 'storm');
-    const speed = Math.min(80, Math.abs(finiteOr(ego.speed, 0)));
+    // speed/heading 缺失不编造（R3）：无速度不喷雾、无朝向不定位。
+    const speedRaw = finiteOrNull(ego.speed);
+    const heading = finiteOrNull(ego.heading);
+    const speed = speedRaw === null ? null
+      : Math.min(80, Math.abs(speedRaw));
 
     // 水雾是运动特效：非 live 直接隐藏，不给静止的最后已知画面加动感。
-    if (!isRain || speed <= 2.0 || !pres.animate) {
+    if (!isRain || speed === null || speed <= 2.0 || heading === null
+        || !pres.animate) {
       wakeGroup.visible = false;
       return;
     }
 
     wakeGroup.visible = true;
-    const heading = finiteOr(ego.heading, 0);
     const [fx, fy] = forwardENU(heading);
     const rearEnuX = ego.x - fx * WAKE_REAR_OFFSET_M;
     const rearEnuY = ego.y - fy * WAKE_REAR_OFFSET_M;
@@ -382,6 +411,13 @@ export function createEffectView(scene) {
     _updateHazardFlash(store.ego, store, now, pres);
     _updateCutinWarning(store, now, pres);
     _updateWeatherWake(store.ego, store, pres);
+    // 探针绑定（R3）：特效可见计数挂 group.userData 供截图核对。
+    group.userData.vc4 = {
+      brake: brakeGlow.visible,
+      hazard: hazardFlash.visible,
+      cutin: cutinPool.filter((slot) => slot.mesh.visible).length,
+      wake: wakeGroup.visible,
+    };
   }
 
   return { update, clear, dispose };
