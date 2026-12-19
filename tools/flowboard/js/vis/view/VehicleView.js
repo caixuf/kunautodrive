@@ -1164,11 +1164,14 @@ export function createVehicleView(scene, renderer, modelCache) {
       // 一眼可见，侧面机位后弧在车尾之后不横穿车门。整环
       // 外扩 0.55→0.42m 收进轮廓。depthTest 恒开真遮挡。
       const geo = rearArc
-        ? new THREE.RingGeometry(0.84, 1.0, 40, 1,
+        ? new THREE.RingGeometry(0.76, 1.0, 40, 1,
             Math.PI - 0.95, 1.90)
         : new THREE.RingGeometry(0.93, 1.0, 56);
       geo.rotateX(-Math.PI / 2);
-      geo.scale(len / 2 + 0.42, 1, wid / 2 + 0.42);
+      // 后弧纵向外延 +0.95m：追尾机位后杠外 0.33m 的地面带
+      // 被车身遮挡读不到（R6 首拍实测），外延后后杠外可见
+      // 带深 ~0.85m；侧面仍在车尾之后不横穿车门。
+      geo.scale(len / 2 + (rearArc ? 0.95 : 0.42), 1, wid / 2 + 0.42);
       geo.userData = { sharedResource: true };
       _markerGeoCache.set(key, geo);
     }
@@ -1327,7 +1330,7 @@ export function createVehicleView(scene, renderer, modelCache) {
     const bodyMat = new THREE.MeshStandardMaterial({
       color, metalness: 0.25, roughness: 0.32 });
     const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x2e3d4c, metalness: 0.35, roughness: 0.28 }); // exempt: glass
+      color: 0x3a4c5e, metalness: 0.35, roughness: 0.28 }); // exempt: glass
     const extrudeProfile = (pts, width, mat) => {
       const shape = new THREE.Shape();
       shape.moveTo(pts[0][0], pts[0][1]);
@@ -1373,6 +1376,15 @@ export function createVehicleView(scene, renderer, modelCache) {
       ], d.wid - 0.42, glassMat);
     }
     group.add(body, cabin);
+    // 车顶盖板（车身色）：座舱不再一整块黑玻璃板（R6 去玩具，
+    // mesh 预算 23+1<25）。
+    if (type !== 'truck') {
+      const roofCap = new THREE.Mesh(
+        new THREE.BoxGeometry(d.len * 0.34, 0.045, d.wid - 0.52), bodyMat);
+      roofCap.position.set(-0.12, d.hgt - 0.01, 0);
+      roofCap.castShadow = true;
+      group.add(roofCap);
+    }
     // 前后保险杠收分条 + 侧裙：追尾机位有层次，不是一整块板。
     const trimMat = new THREE.MeshStandardMaterial({
       color: 0x16181c, roughness: 0.65 });
@@ -2322,7 +2334,7 @@ export function createVehicleView(scene, renderer, modelCache) {
             // distance=0 + 物理 decay=2：靠平方反比自然收敛，
             // 无 distance 硬截断边缘（R4 夜间三态无硬边）。
             const brakeLight = new THREE.PointLight(0xff1800, 0, 0, 2);
-            brakeLight.position.set(-2.62, 0.48, 0.0);
+            brakeLight.position.set(-2.85, 0.42, 0.0);
             entry.group.add(brakeLight);
             entry.brakePointLight = brakeLight;
           }
@@ -2483,9 +2495,9 @@ export function createVehicleView(scene, renderer, modelCache) {
 
         // 3. 车尾刹车地面物理点光源
         if (entry.brakePointLight) {
-          // 强度 10→4（R6）：旧值把车尾草地照成橙色光晕且
+          // 强度 10→2（R6）：旧值把车尾草地照成橙色光晕且
           // 偏一侧读成错侧转向晕；收敛后只剩车尾正后方红晕。
-          entry.brakePointLight.intensity = rigK * (ls.brake ? 4.0 : (isDim && ls.head ? 1.2 : 0.0));
+          entry.brakePointLight.intensity = rigK * (ls.brake ? 2.0 : (isDim && ls.head ? 0.8 : 0.0));
         }
 
         // 4. 铺路光毯：大白天完全隐藏，仅夜间/雾天显现自然沥青路面漫反射切线光斑
@@ -2498,7 +2510,7 @@ export function createVehicleView(scene, renderer, modelCache) {
         }
         if (entry.brakeCarpet && entry.brakeCarpet.material) {
           const brakeCarpetOp = rigK * (ls.brake
-            ? (isDim ? 0.07 + fogK * 0.04 : 0.03)
+            ? (isDim ? 0.05 + fogK * 0.03 : 0.025)
             : (isDim && ls.head ? 0.02 + fogK * 0.03 : 0.0));
           entry.brakeCarpet.material.opacity = brakeCarpetOp;
           entry.brakeCarpet.visible = brakeCarpetOp > 0.001;

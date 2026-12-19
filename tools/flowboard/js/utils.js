@@ -180,7 +180,7 @@ export function initCarMesh() {
   // 轮胎：加宽并带胎纹环
   _carGeom.wheel = new T.CylinderGeometry(0.33, 0.33, 0.26, 24);
   _carGeom.tread = new T.TorusGeometry(0.33, 0.018, 6, 24);
-  _carGeom.hubcap = new T.CylinderGeometry(0.18, 0.18, 0.27, 16);
+  _carGeom.hubcap = new T.CylinderGeometry(0.21, 0.21, 0.27, 20);
   // 车灯：椭圆透镜造型（前灯加大更醒目，尾灯维持窄条不占视觉）
   _carGeom.headlight = new T.BoxGeometry(0.10, 0.20, 0.50, 1, 1, 3);
   _carGeom.taillight = new T.BoxGeometry(0.06, 0.19, 0.42, 1, 1, 3);
@@ -254,7 +254,7 @@ function _buildWheel(T) {
   // 石墨灰细辐条+圆轮毂盘，深度与胎面齐平不外凸。
   var spokeMat = new T.MeshStandardMaterial({ color: 0x7d858f, metalness: 0.55, roughness: 0.4 }); // exempt: wheel spoke
   for (var si = 0; si < 5; si++) {
-    var spoke = new T.Mesh(new T.BoxGeometry(0.52, 0.034, 0.262), spokeMat);
+    var spoke = new T.Mesh(new T.BoxGeometry(0.40, 0.034, 0.262), spokeMat);
     spoke.rotation.z = (Math.PI * 2 / 5) * si;
     wg.add(spoke);
   }
@@ -300,7 +300,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   });
   var blackMat = new T.MeshStandardMaterial({ color: 0x111111, roughness: 0.7 });
   var chromeMat = new T.MeshStandardMaterial({ color: 0xcccccc, metalness: 0.85, roughness: 0.14, envMapIntensity: 1.2 });
-  var archMat = new T.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.85 });
+  var archMat = new T.MeshStandardMaterial({ color: 0x2a2f36, roughness: 0.85 });
 
   // ── 曲面车身（ExtrudeGeometry）：body 已含引擎盖/后备箱曲面，无需 hood/trunkDeck ──
   var body = new T.Mesh(_carGeom.body, bodyMat);
@@ -329,14 +329,6 @@ export function _buildSedan(color, secondaryColor, addSpots) {
     bp.position.set(0.12, 1.18, z);
     g.add(bp);
   });
-  // C 柱（车身色斜柱）：后挡风两侧收分，避免玻璃盒直角收尾。
-  [-0.63, 0.63].forEach(function(z) {
-    var pillar = new T.Mesh(new T.BoxGeometry(0.24, 0.32, 0.06), bodyMat);
-    pillar.position.set(-0.88, 1.14, z);
-    pillar.rotation.z = 0.42;
-    g.add(pillar);
-  });
-
   // ── 轮拱改用 TorusGeometry 半圆弧（不再是 Box）──
   // TorusGeometry(radius=0.40, tube=0.06, arc=π) → 半圆，rotation.y=π/2 让圆环面对 X 轴
   // 轮拱露出（R5）：车身半宽 0.93，旧拱 z=±0.88 埋在侧板

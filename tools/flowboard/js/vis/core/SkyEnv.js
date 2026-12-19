@@ -407,8 +407,8 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   /** 雾感知因子阈值（R6 阈值文档，与 VehicleView fogK /
    * VehicleLights 后雾灯同口径）：weather=fog 或能见度
    * ≤200m→1（浓雾：关星空/月晕、天空收敛雾色、远景降
-   * 对比）；sandstorm→0.85；storm 或 ≤500m→0.6；rain/snow
-   * 或 ≤1000m→0.35；其余 0。取天气与能见度两者较大值。 */
+   * 对比）；sandstorm→0.85；storm 或 ≤500m→0.6；rain/snow→0.35；
+   * 其余 0（>500m 能见度不设档，后端默认 1000m 为占位）。取天气与能见度两者较大值。 */
   function _computeFogFactor() {
     let f = 0;
     if (_weather === 'fog') f = 1;
@@ -418,7 +418,8 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     if (_visibilityM != null) {
       if (_visibilityM <= 200) f = Math.max(f, 1);
       else if (_visibilityM <= 500) f = Math.max(f, 0.6);
-      else if (_visibilityM <= 1000) f = Math.max(f, 0.35);
+      // >500m 不设雾因子：后端默认能见度 1000m 是占位值，
+      // 设档会让晴夜星空无故变暗（R6 首拍实测）。
     }
     return f;
   }

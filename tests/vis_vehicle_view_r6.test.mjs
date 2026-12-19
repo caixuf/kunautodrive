@@ -115,7 +115,7 @@ const egoLive = {
   arc.geometry.computeBoundingBox();
   const bb = arc.geometry.boundingBox;
   ok('R6 后弧只占车尾（bbox 全在车尾半区）',
-    bb.max.x < -1.3 && bb.min.x < -2.7);
+    bb.max.x < -1.3 && bb.min.x < -3.1);
   vv.dispose();
 }
 
@@ -291,7 +291,7 @@ const egoLive = {
     env: { lighting: 'night', isNight: true, weather: 'clear', visibilityM: 20000 } }, 1000);
   const rig = vv.getProbe().vehicles.ego.rig;
   ok('R6 刹车点光强度收敛无橙晕',
-    rig.brakePointIntensity !== null && rig.brakePointIntensity <= 4.0 &&
+    rig.brakePointIntensity !== null && rig.brakePointIntensity <= 2.0 &&
     entry.brakePointLight.position.z === 0);
   vv.dispose();
 }
