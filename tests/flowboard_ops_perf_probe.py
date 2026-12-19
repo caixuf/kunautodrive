@@ -4,6 +4,9 @@
 静态服仓库根 + Playwright route 拦截全部 /api/*（mock 绕过验证，
 非真数据验收；副作用 POST 只打拦截器，不触真后端）。
 覆盖：refresh 判定链（部分形状禁启）、init_from ghost 拒绝、
+R5 POST 200 含糊形状（{}/null/[]/"ok"/{"ok":123}）训练/ops
+各例标未知禁重提+刷新解禁、确认执行前 running/idle 复检、
+sysmon 整体消失断点+本段平均、C1 断连存活灰/离线红、
 执行 {error}/{message:failed} 不报成功、POST 断网/502 结果未知
 禁重复（promote/stop/bag_info/handler 层）+刷新恢复、旧 GET
 快照不解除未知、POST body 无 status_unknown、F4 静默断流断点
@@ -27,6 +30,7 @@ state = {
     "counts": {},
     "bodies": [],
     "hold_train_status": 0,
+    "train_down_on_post": False, "ops_down_on_post": False,
     "held": [],
 }
 fails = []
@@ -77,18 +81,27 @@ def main():
                           body=json.dumps(state["ops_status"] if state["ops_status_code"] == 200
                                           else {"ok": False, "error": "down"}))
             elif key == "training/start":
+                if state["train_down_on_post"]: state["train_status_code"] = 500
                 kind, payload = state["train_start"]
                 if kind == "abort":
                     r.abort("connectionreset")
+                elif kind == "raw":
+                    r.fulfill(status=200, content_type="application/json", body=payload)
                 else:
                     r.fulfill(status=200, content_type="application/json",
                               body=json.dumps(payload))
             elif key in ("training/promote", "ops/run"):
+                if key == "ops/run" and state["ops_down_on_post"]:
+                    state["ops_status_code"] = 500
+                if key == "training/promote" and state["train_down_on_post"]:
+                    state["train_status_code"] = 500
                 kind, payload = state["train_promote" if key == "training/promote" else "ops_run"]
                 if kind == "abort":
                     r.abort("connectionreset")
                 elif kind == "gateway":
                     r.fulfill(status=502, content_type="text/html", body="<html>Bad Gateway</html>")
+                elif kind == "raw":
+                    r.fulfill(status=200, content_type="application/json", body=payload)
                 else:
                     r.fulfill(status=200, content_type="application/json",
                               body=json.dumps(payload))
@@ -105,7 +118,7 @@ def main():
         for _ in range(60):
             if page.evaluate("!!(window.flowboard && flowboard.openTrainingModal)"):
                 break
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(1000)
         else:
             raise RuntimeError("flowboard 未就绪（120s）")
         page.wait_for_timeout(800)
@@ -133,7 +146,7 @@ def main():
         page.evaluate("flowboard.refreshTrainingStatus()")
         for _ in range(30):
             if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("valid idle start enabled",
               not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
         page.evaluate("""() => { const s=document.getElementById('train-init');
@@ -165,23 +178,23 @@ def main():
         # 4) POST 断网 -> 结果未知禁重复；状态也失败时保持禁用，恢复后刷新解禁
         state["train_start"] = ("abort", None)
         page.click("#train-start-btn"); page.wait_for_timeout(300)
-        state["train_status_code"] = 500
-        state["train_status"] = {"ok": False, "error": "down"}
+        state["train_down_on_post"] = True
         page.click("#train-confirm-ok")
         for _ in range(30):
             if any("结果未知" in t for t in page.evaluate("window.__toasts")): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("unknown outcome toast",
               any("结果未知" in t for t in page.evaluate("window.__toasts")))
         check("unknown outcome start disabled",
               page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+        state["train_down_on_post"] = False
         state["train_status_code"] = 200
         state["train_status"] = {"job": {"running": False, "log_tail": []},
                                  "models": [{"name": "m0", "backend": "torch"}]}
         page.evaluate("flowboard.refreshTrainingStatus()")
         for _ in range(30):
             if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("refresh confirms and re-enables",
               not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
         page.keyboard.press("Escape"); page.wait_for_timeout(300)
@@ -197,7 +210,7 @@ def main():
               "已启动" not in page.inner_text("#toast"))
         for _ in range(30):
             if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("ambiguous exec refresh re-enables",
               not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
 
@@ -210,25 +223,25 @@ def main():
         state["train_promote"] = ("abort", None)
         page.eval_on_selector(".promote-btn", "e => e.click()"); page.wait_for_timeout(300)
         check("promote confirm opens", not page.eval_on_selector("#train-confirm", "e => e.hidden"))
-        state["train_status_code"] = 500
-        state["train_status"] = {"ok": False, "error": "down"}
+        state["train_down_on_post"] = True
         page.click("#train-confirm-ok")
         for _ in range(30):
             if any("模型上线结果未知" in t for t in page.evaluate("window.__toasts")): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("promote unknown disables promote+start",
               page.eval_on_selector(".promote-btn", "e => e.disabled") and
               page.eval_on_selector("#train-start-btn", "e => e.disabled"))
         page.evaluate("flowboard.promoteTrainingModel('m0')"); page.wait_for_timeout(300)
         check("promote handler guard no confirm when unknown",
               page.eval_on_selector("#train-confirm", "e => e.hidden"))
+        state["train_down_on_post"] = False
         state["train_status_code"] = 200
         state["train_status"] = {"job": {"running": False, "log_tail": []},
             "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
         page.evaluate("flowboard.refreshTrainingStatus()")
         for _ in range(30):
             if not page.eval_on_selector(".promote-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("promote refresh re-enables",
               not page.eval_on_selector(".promote-btn", "e => e.disabled"))
         state["train_status_code"] = 500
@@ -236,7 +249,7 @@ def main():
         page.evaluate("flowboard.refreshTrainingStatus()")
         for _ in range(30):
             if page.eval_on_selector(".promote-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("status unknown disables promote",
               page.eval_on_selector(".promote-btn", "e => e.disabled"))
         n_promote = state["counts"].get("training/promote", 0)
@@ -288,7 +301,7 @@ def main():
             window.fetch = window.__origFetch; }""")
         for _ in range(30):
             if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("fresh confirm clears unknown",
               not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
         page.keyboard.press("Escape"); page.wait_for_timeout(300)
@@ -297,18 +310,31 @@ def main():
         page.evaluate("flowboard.openOpsModal()")
         for _ in range(30):
             if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         page.evaluate("document.getElementById('ops-bag-path').value='/tmp/demo.bag'")
         state["ops_run"] = ("gateway", None)
-        page.click("#ops-bag-start-btn"); page.wait_for_timeout(300)
-        state["ops_status_code"] = 500
-        page.click("#ops-confirm-ok")
+        page.click("#ops-bag-start-btn")
         for _ in range(30):
-            if all(page.eval_on_selector(sel, "e => e.disabled") for sel in
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        state["ops_down_on_post"] = True
+        nt0 = len(page.evaluate("window.__toasts"))
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            ts = page.evaluate("window.__toasts")
+            if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
+               all(page.eval_on_selector(sel, "e => e.disabled") for sel in
                    ["#ops-bag-start-btn", "#ops-bag-stop-btn", "#ops-bag-info-btn",
                     "#ops-eval-start-btn", "#ops-loop-start-btn", "#ops-loop-stop-btn"]):
                 break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
+        print("DIAG ops502 counts", state["counts"].get("ops/run"),
+              "toast", page.inner_text("#toast"),
+              "disabled", [page.eval_on_selector(sel, "e => e.disabled") for sel in
+                  ["#ops-bag-start-btn", "#ops-bag-stop-btn", "#ops-bag-info-btn",
+                   "#ops-eval-start-btn", "#ops-loop-start-btn", "#ops-loop-stop-btn"]],
+              "confirmHidden", page.eval_on_selector("#ops-confirm", "e => e.hidden"),
+              "output", page.inner_text("#ops-output")[:120], flush=True)
         check("ops 502 unknown disables start/stop/bag_info/eval/loop",
               all(page.eval_on_selector(sel, "e => e.disabled") for sel in
                   ["#ops-bag-start-btn", "#ops-bag-stop-btn", "#ops-bag-info-btn",
@@ -321,11 +347,12 @@ def main():
         check("ops handler guards no confirm no POST when unknown",
               page.eval_on_selector("#ops-confirm", "e => e.hidden") and
               state["counts"].get("ops/run", 0) == n_ops)
+        state["ops_down_on_post"] = False
         state["ops_status_code"] = 200
         page.evaluate("flowboard.refreshOpsStatus()")
         for _ in range(30):
             if not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         check("ops refresh re-enables bag_info/start",
               not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and
               not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
@@ -336,6 +363,130 @@ def main():
         check("bag_info {output:ERROR} no success toast",
               "已返回" not in page.inner_text("#toast"))
         page.evaluate("flowboard.refreshOpsStatus()"); page.wait_for_timeout(800)
+        page.keyboard.press("Escape"); page.wait_for_timeout(300)
+
+
+        # 4e2) R5 POST 200 含糊形状：ops 各例标未知禁重提+刷新解禁
+        shapes = ["{}", "null", "[]", '"ok"', '{"ok":123}']
+        page.evaluate("flowboard.openOpsModal()")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        page.evaluate("document.getElementById('ops-bag-path').value='/tmp/demo.bag'")
+        check("R5 ops scroll hint in footer not scroll flow",
+              page.evaluate("!!document.querySelector('#ops-modal .modal-footer .scroll-hint') && !document.querySelector('#ops-modal .modal-body .scroll-hint')"))
+        for body in shapes:
+            state["ops_run"] = ("raw", body)
+            n0 = state["counts"].get("ops/run", 0)
+            page.click("#ops-bag-start-btn")
+            for _ in range(30):
+                if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+                page.wait_for_timeout(300)
+            state["ops_down_on_post"] = True
+            nt0 = len(page.evaluate("window.__toasts"))
+            page.click("#ops-confirm-ok")
+            for _ in range(100):
+                ts = page.evaluate("window.__toasts")
+                if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
+                   page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled") and \
+                   page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            check(f"R5 ops shape {body} unknown disables, no success",
+                  page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled") and
+                  "已受理" not in page.inner_text("#toast"))
+            page.evaluate("flowboard.startBagReplay(); flowboard.runBagInfo()")
+            page.wait_for_timeout(300)
+            check(f"R5 ops shape {body} direct handler no 2nd POST",
+                  state["counts"].get("ops/run", 0) == n0 + 1 and
+                  page.eval_on_selector("#ops-confirm", "e => e.hidden"))
+            state["ops_down_on_post"] = False
+            state["ops_status_code"] = 200
+            page.evaluate("flowboard.refreshOpsStatus()")
+            for _ in range(30):
+                if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            check(f"R5 ops shape {body} refresh re-enables",
+                  not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
+        # R5 ops 确认执行前复检：确认期间 bag 转 running，accept 不发 POST
+        state["ops_run"] = ("json", {"ok": True, "message": "ok"})
+        page.click("#ops-bag-start-btn"); page.wait_for_timeout(300)
+        state["ops_status"] = {"ok": True, "jobs": {
+            "bag_replay": {"running": True, "log_tail": []},
+            "learning_loop": {"running": False, "log_tail": []}}}
+        page.evaluate("flowboard.refreshOpsStatus()"); page.wait_for_timeout(800)
+        n0 = state["counts"].get("ops/run", 0)
+        page.click("#ops-confirm-ok"); page.wait_for_timeout(600)
+        check("R5 ops confirm recheck running no POST",
+              state["counts"].get("ops/run", 0) == n0)
+        state["ops_status"] = {"ok": True, "jobs": {
+            "bag_replay": {"running": False, "log_tail": []},
+            "learning_loop": {"running": False, "log_tail": []}}}
+        page.evaluate("flowboard.refreshOpsStatus()"); page.wait_for_timeout(600)
+        page.keyboard.press("Escape"); page.wait_for_timeout(300)
+
+        # 4e3) R5 POST 200 含糊形状：training 各例标未知禁重提+刷新解禁
+        page.evaluate("flowboard.openTrainingModal()")
+        for _ in range(30):
+            if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        check("R5 train actions in footer not scroll flow",
+              page.evaluate("!!document.querySelector('#training-modal .modal-footer #train-start-btn') && !document.querySelector('#training-modal .modal-body #train-start-btn')"))
+        check("R5 train title task-model caliber",
+              "任务模型：" in page.inner_text("#train-modal-state"))
+        for body in shapes:
+            state["train_start"] = ("raw", body)
+            n0 = state["counts"].get("training/start", 0)
+            page.click("#train-start-btn")
+            for _ in range(30):
+                if not page.eval_on_selector("#train-confirm", "e => e.hidden"): break
+                page.wait_for_timeout(300)
+            state["train_down_on_post"] = True
+            nt0 = len(page.evaluate("window.__toasts"))
+            page.click("#train-confirm-ok")
+            for _ in range(100):
+                ts = page.evaluate("window.__toasts")
+                if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
+                   page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            print("DIAG trainshape", body, "n0", n0, "count",
+                  state["counts"].get("training/start"),
+                  "toast", page.inner_text("#toast"),
+                  "disabled", page.eval_on_selector("#train-start-btn", "e => e.disabled"),
+                  "confirmHidden", page.eval_on_selector("#train-confirm", "e => e.hidden"),
+                  "hint", page.inner_text("#train-hint")[:80],
+                  "errdetail", page.inner_text("#train-err-detail")[:120], flush=True)
+            check(f"R5 train shape {body} unknown disables, no success",
+                  page.eval_on_selector("#train-start-btn", "e => e.disabled") and
+                  "已受理" not in page.inner_text("#toast") and
+                  "结果未知" in page.inner_text("#toast"))
+            page.evaluate("flowboard.startTraining()")
+            page.wait_for_timeout(300)
+            check(f"R5 train shape {body} direct handler no 2nd POST",
+                  state["counts"].get("training/start", 0) == n0 + 1 and
+                  page.eval_on_selector("#train-confirm", "e => e.hidden"))
+            state["train_down_on_post"] = False
+            state["train_status_code"] = 200
+            state["train_status"] = {"job": {"running": False, "log_tail": []},
+                "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
+            page.evaluate("flowboard.refreshTrainingStatus()")
+            for _ in range(30):
+                if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            check(f"R5 train shape {body} refresh re-enables",
+                  not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+        # R5 training 确认执行前复检：确认期间转 running，accept 不发 POST
+        state["train_start"] = ("json", {"ok": True})
+        page.click("#train-start-btn"); page.wait_for_timeout(300)
+        state["train_status"] = {"job": {"running": True, "log_tail": []},
+            "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
+        page.evaluate("flowboard.refreshTrainingStatus()"); page.wait_for_timeout(800)
+        n0 = state["counts"].get("training/start", 0)
+        page.click("#train-confirm-ok"); page.wait_for_timeout(600)
+        check("R5 train confirm recheck running no POST",
+              state["counts"].get("training/start", 0) == n0)
+        state["train_status"] = {"job": {"running": False, "log_tail": []},
+            "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
+        page.evaluate("flowboard.refreshTrainingStatus()"); page.wait_for_timeout(600)
         page.keyboard.press("Escape"); page.wait_for_timeout(300)
 
         # 4f) POST body 不带 status_unknown
@@ -357,7 +508,9 @@ def main():
             flowboard._debugSetFreshness('live');
             flowboard._updatePerf();
         }""")
-        page.wait_for_timeout(100)
+        for _ in range(50):
+            if page.eval_on_selector_all(".perf-row", "els => els.length") == 2: break
+            page.wait_for_timeout(300)
         check("perf list renders rows", page.eval_on_selector_all(".perf-row", "els => els.length") == 2)
         check("perf same-name no inline tag noise",
               "同名" not in page.inner_text("#perf-list"))
@@ -375,12 +528,80 @@ def main():
         hist = page.evaluate("flowboard._perfDebug().sysCpu.map(d => d.v)")
         check("perf silent stale inserts break", None in hist)
         check("sysmon bad field explicit in strip/note", "字段异常" in sysmon_bad)
+        # R5 sysmon 整体消失：live 有→无→有，系统+选中各一断点，平均不跨段
+        # 单次 evaluate 内原子完成，防后台采样 tick 插队改计数
+        gone = page.evaluate("""() => { flowboard._debugSetFreshness('live');
+            const d = flowboard._topoData(); d.metrics = d.metrics || {};
+            const mk = cpu => ({ cpu_total_pct: cpu, mem_used_pct: 30, load1: 1,
+              cpu_count: 8, thread_count: 10, mem_used_kb: 1024, mem_total_kb: 4096,
+              mem_available_kb: 2048, procs: [
+                {pid: 111, name: 'flowmond', cpu_pct: cpu, rss_kb: 10240, thread_count: 2}],
+              threads: [] });
+            window.__mkSysmon = mk;
+            d.metrics.sysmon = mk(90);
+            flowboard._updatePerf(); flowboard._updatePerf(); flowboard._updatePerf();
+            const nullsBefore = flowboard._perfDebug().sysCpu.filter(x => x.v === null).length;
+            d.metrics.sysmon = null;
+            flowboard._perfSampleBackground(); flowboard._updatePerf();
+            flowboard._perfSampleBackground(); flowboard._updatePerf();
+            const g = flowboard._perfDebug();
+            return { nullsBefore, sysCpu: g.sysCpu, sysMem: g.sysMem,
+                     cpu: g.cpu, mem: g.mem,
+                     top: document.getElementById('perf-top').textContent };
+          }""")
+        check("R5 sysmon gone sysCpu one break, last null",
+              sum(1 for d in gone["sysCpu"] if d["v"] is None) == gone["nullsBefore"] + 1 and
+              gone["sysCpu"][-1]["v"] is None and gone["sysMem"][-1]["v"] is None)
+        check("R5 sysmon gone selected cpu/mem break null",
+              gone["cpu"][-1]["v"] is None and gone["mem"][-1]["v"] is None)
+        check("R5 sysmon gone Top5 empty explicit not black",
+              "暂无 Top5" in gone["top"])
+        back = page.evaluate("""() => { const d = flowboard._topoData();
+            d.metrics = d.metrics || {};
+            for (let i = 0; i < 5; i++) {
+              d.metrics.sysmon = window.__mkSysmon(10);
+              flowboard._updatePerf();
+            }
+            const g = flowboard._perfDebug();
+            return { sysCpu: g.sysCpu, sysStats: g.sysStats,
+                     detail: document.getElementById('perf-detail').textContent };
+          }""")
+        seg = []
+        for d in back["sysCpu"]:
+            if d["v"] is None: seg = []
+            else: seg.append(d["v"])
+        check("R5 sysmon back new segment values only",
+              len(seg) >= 3 and all(v == 10 for v in seg) and
+              "本段平均 10.0%" in back["sysStats"])
+        check("R5 detail shows 本段平均 caliber",
+              "本段平均" in back["detail"])
         page.evaluate("flowboard.switchWorkspace('operate')")
+        # R5 C1 断连色阶：存活灰、离线红，面板不等高
+        page.evaluate("""() => { const d = flowboard._topoData();
+            d.nodes = [{name:'node_a', alive:true, pid:1},
+                       {name:'node_b', alive:false, pid:2},
+                       {name:'node_c', alive:true, pid:3}];
+            d.metrics = d.metrics || {}; d.metrics.topics = [];
+            flowboard._debugSetFreshness('disconnected'); }""")
+        page.evaluate("flowboard.refreshOpsStatus()")
+        page.wait_for_timeout(300)
+        chip_colors = page.evaluate("""() => {
+            const a = document.querySelector('.ops-node-chip.is-alive');
+            const o = document.querySelector('.ops-node-chip.is-off');
+            return { alive: a && getComputedStyle(a).color,
+                     off: o && getComputedStyle(o).color,
+                     align: getComputedStyle(document.querySelector('.ops-cols')).alignItems };
+          }""")
+        check("R5 C1 disconnected alive grey offline red distinct",
+              chip_colors["alive"] == "rgb(154, 164, 174)" and
+              chip_colors["off"] == "rgb(255, 123, 114)")
+        check("R5 C1 panels unequal height align start",
+              chip_colors["align"] == "start")
         # 5) 焦点陷阱 + summary 可达 + 关框停轮询（ops）
         page.evaluate("flowboard.openOpsModal()")
         for _ in range(30):
             if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(300)
         page.mouse.click(30, 30)  # 遮罩外? 左上角遮罩点击应关闭——改点框内空白
         page.wait_for_timeout(300)
         if not page.eval_on_selector("#ops-modal", "e => e.classList.contains('show')"):

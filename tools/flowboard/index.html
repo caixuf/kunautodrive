@@ -342,7 +342,7 @@
 
 <div id="training-modal" class="modal-overlay">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="training-modal-title" data-status-endpoint="/api/training/status">
-    <div class="modal-header"><h3 id="training-modal-title">训练控制台</h3><span class="modal-state tone-idle" id="train-modal-state">训练：状态未知</span><button onclick="flowboard.closeTrainingModal()" class="sm modal-close" aria-label="关闭训练控制台"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+    <div class="modal-header"><h3 id="training-modal-title">训练控制台</h3><span class="modal-state tone-idle" id="train-modal-state">训练：状态未知 · 任务模型：未知</span><button onclick="flowboard.closeTrainingModal()" class="sm modal-close" aria-label="关闭训练控制台"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <div class="modal-body">
       <ul class="modal-intro-list"><li>用已有样本或演示采集训练新模型，开始前有确认门。</li><li>状态与日志为只读查询，不会启动任务。</li></ul>
       <details class="modal-note"><summary>注意：训练无停止按钮</summary><p>训练接口无停止端点，启动后只能等其结束或在后端处理。关闭弹窗：右上角按钮 / Esc / 点击遮罩。</p></details>
@@ -356,14 +356,16 @@
       </div>
       <div class="form-error" id="train-form-error" role="alert" hidden></div>
       <details class="err-detail" id="train-err-detail" hidden><summary>状态查询失败详情（原始报错）</summary><pre id="train-err-detail-text"></pre></details>
+      <div><div class="log-title">模型列表（上线前有确认门）</div><div id="train-models" class="model-list"><span class="muted">加载中…</span></div></div>
+      <div><div class="log-title">训练日志 <button class="sm log-copy" onclick="flowboard.copyLog('train-log')">复制</button></div><div id="train-log" class="log-box is-empty" tabindex="0" aria-label="训练日志">暂无训练任务。</div></div>
+    </div>
+    <div class="modal-footer">
+      <div class="scroll-hint" aria-hidden="true">↓ 向下滚动查看模型与日志</div>
       <div class="modal-actions">
         <button onclick="flowboard.startTraining()" class="primary" id="train-start-btn">开始训练</button>
         <button onclick="flowboard.refreshTrainingStatus()">刷新状态</button>
         <span class="muted" id="train-hint">状态与日志只读拉取，不会启动任何任务。</span>
       </div>
-      <div><div class="log-title">模型列表（上线前有确认门）</div><div id="train-models" class="model-list"><span class="muted">加载中…</span></div></div>
-      <div><div class="log-title">训练日志 <button class="sm log-copy" onclick="flowboard.copyLog('train-log')">复制</button></div><div id="train-log" class="log-box is-empty" tabindex="0" aria-label="训练日志">暂无训练任务。</div></div>
-      <div class="scroll-hint" aria-hidden="true">↓ 向下滚动查看模型与日志</div>
     </div>
     <div class="confirm-gate" id="train-confirm" role="alertdialog" aria-modal="true" aria-labelledby="train-confirm-title" hidden>
       <div class="confirm-box">
@@ -426,6 +428,8 @@
       <div><div class="log-title">Bag 日志 <button class="sm log-copy" onclick="flowboard.copyLog('ops-bag-log')">复制</button></div><div id="ops-bag-log" class="log-box is-empty" tabindex="0" aria-label="Bag 日志">暂无 bag 回灌任务。</div></div>
       <div><div class="log-title">学习闭环日志 <button class="sm log-copy" onclick="flowboard.copyLog('ops-learning-log')">复制</button></div><div id="ops-learning-log" class="log-box is-empty" tabindex="0" aria-label="学习闭环日志">暂无学习闭环任务。</div></div>
       <div><div class="log-title">操作输出 <button class="sm log-copy" onclick="flowboard.copyLog('ops-output')">复制</button></div><div id="ops-output" class="log-box log-output is-empty" tabindex="0" aria-label="操作输出">就绪。尚未执行任何操作。</div></div>
+    </div>
+    <div class="modal-footer modal-footer-hint">
       <div class="scroll-hint" aria-hidden="true">↓ 向下滚动查看三组操作与日志</div>
     </div>
     <div class="confirm-gate" id="ops-confirm" role="alertdialog" aria-modal="true" aria-labelledby="ops-confirm-title" hidden>

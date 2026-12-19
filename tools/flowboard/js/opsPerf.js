@@ -339,21 +339,40 @@ export function decodeJsonResponse(status, httpOk, text) {
     var d2 = 'HTTP ' + status + (em ? '：' + em : '');
     return { ok: false, human: humanizeApiError(d2), detail: d2, status: status, kind: 'http' };
   }
+  // R5 契约：形状异常一律 kind:'shape'+status。POST 200 含糊形状
+  // （{}/null/[]/"ok"/{"ok":123} 等）默认结果未知禁重提——请求可能
+  // 已在后端执行，只是响应无法证明。仅明确业务拒绝（ok:false 或
+  // error，且无成功证据矛盾）kind:'rejected'，不标未知可修正重试。
   if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-    var d3 = '接口返回形状异常（' + (data === null ? 'null' : typeof data) + '），缺少任务状态字段';
-    return { ok: false, human: humanizeApiError(d3), detail: d3 };
+    var d3 = '接口返回形状异常（' + (data === null ? 'null' : (Array.isArray(data) ? 'array' : typeof data)) + '），缺少任务状态字段';
+    return { ok: false, human: humanizeApiError(d3), detail: d3, status: status, kind: 'shape' };
   }
   if ('ok' in data && typeof data.ok !== 'boolean') {
     var d6 = '接口返回 ok 字段类型异常（' + typeof data.ok + '），无法确认结果';
-    return { ok: false, human: humanizeApiError(d6), detail: d6 };
+    return { ok: false, human: humanizeApiError(d6), detail: d6, status: status, kind: 'shape' };
   }
-  if (data.ok === false || (data.error !== undefined && data.error !== null && data.error !== '')) {
+  var hasError = data.error !== undefined && data.error !== null && data.error !== '';
+  if (data.ok === true && hasError) {
+    var d7 = '接口返回自相矛盾（ok:true 且带 error）：' + String(data.error).slice(0, 120);
+    return { ok: false, human: humanizeApiError(d7), detail: d7, status: status, kind: 'shape' };
+  }
+  if (data.ok === false || hasError) {
+    // ok:false 却带成功证据（job 在跑/promoted）是矛盾响应，不是明确拒绝
+    var successEvidence = data.promoted === true ||
+      (data.job && data.job.running === true) ||
+      (data.jobs && Object.keys(data.jobs).some(function (k) {
+        return data.jobs[k] && data.jobs[k].running === true;
+      }));
     var d4 = String(data.error || data.message || '后端返回 ok:false');
-    return { ok: false, human: humanizeApiError(d4), detail: d4 };
+    if (successEvidence) {
+      var d8 = '接口返回自相矛盾（拒绝信号与任务在跑并存）：' + d4.slice(0, 120);
+      return { ok: false, human: humanizeApiError(d8), detail: d8, status: status, kind: 'shape' };
+    }
+    return { ok: false, human: humanizeApiError(d4), detail: d4, status: status, kind: 'rejected' };
   }
   if (Object.keys(data).length === 0) {
     var d5 = '接口返回空对象，缺少任务状态字段';
-    return { ok: false, human: humanizeApiError(d5), detail: d5 };
+    return { ok: false, human: humanizeApiError(d5), detail: d5, status: status, kind: 'shape' };
   }
   return { ok: true, data: data };
 }
@@ -382,7 +401,10 @@ export function validateJobShape(job) {
   return '';
 }
 function _shapeFail(detail) {
-  return { ok: false, human: humanizeApiError('缺少完整任务状态字段'), detail: detail };
+  return { ok: false, human: humanizeApiError('缺少完整任务状态字段'), detail: detail, kind: 'shape' };
+}
+function _rejectedFail(detail) {
+  return { ok: false, human: humanizeApiError(detail), detail: detail, kind: 'rejected' };
 }
 export function assertTrainingStatus(d) {
   if (!_isPlainObj(d)) return _shapeFail('training/status 形状异常（非对象）');
@@ -430,15 +452,16 @@ export function assertOpsStatus(d) {
   }
   return { ok: true, jobs: d.jobs };
 }
-/* 执行（POST）响应校验（R4 按 action 分级，fail-closed）：
- * message/output/model/promoted 非空不能单独作成功证据（
- * {message:"failed…"}/{output:"ERROR"}/{model:"m0"} 均拒绝）。
- * 启动类须 ok===true 或对应 job.running===true；
- * 停止类须 ok===true 或对应 job.running===false；
- * 上线须 ok===true（或 promoted===true 布尔显式证据）；
- * bag_info 须 ok===true 或 info/bag 对象。
- * 响应里只要带 job/jobs/models，就必须先过同一形状校验，
- * 形状异常整体拒绝（不渲染、不报成功）。未知 action 拒绝。 */
+/* 执行（POST）响应校验（R4 按 action 分级，R5 契约明示）：
+ * 证据契约二选一写清：①无对应 job 时 ok===true 只证明后端
+ * 「受理」（不证明任务已 running，界面文案按受理口径、状态以
+ * 刷新为准）；②响应带对应 job 时只认该 job——启动须
+ * running===true、停止须 running===false，ok:true 与 job 矛盾
+ * （启动 job 未跑/停止 job 仍跑/ok:true 带 error/promoted:false）
+ * 一律形状异常 kind:'shape'，POST 按结果未知禁重提待刷新确认。
+ * 明确业务拒绝（ok:false/error 且无成功证据）kind:'rejected'，
+ * 不标未知。message/output/model/promoted 非空不能单独作成功
+ * 证据。响应带 job/jobs/models 须先过同一形状校验。 */
 var EXEC_START_JOBS = {
   training_start: null, bag_replay_start: 'bag_replay',
   learning_eval_start: 'learning_loop', learning_full_start: 'learning_loop',
@@ -447,15 +470,20 @@ var EXEC_STOP_JOBS = { bag_replay_stop: 'bag_replay', learning_stop: 'learning_l
 export function assertExecResponse(d, action) {
   if (!_isPlainObj(d)) return _shapeFail('执行响应形状异常（非对象）');
   if ('ok' in d && typeof d.ok !== 'boolean') return _shapeFail('执行响应 ok 字段类型异常');
-  if (d.ok === false || (d.error !== undefined && d.error !== null && d.error !== '')) {
+  var hasErr = d.error !== undefined && d.error !== null && d.error !== '';
+  if (d.ok === true && hasErr) return _shapeFail('执行响应自相矛盾（ok:true 且带 error）');
+  if (d.ok === false || hasErr) {
     var em = String(d.error || d.message || '后端返回 ok:false');
-    return { ok: false, human: humanizeApiError(em), detail: em };
+    var ev = d.promoted === true || (d.job && d.job.running === true) ||
+      (d.jobs && Object.keys(d.jobs).some(function (k) { return d.jobs[k] && d.jobs[k].running === true; }));
+    if (ev) return _shapeFail('执行响应自相矛盾（拒绝信号与任务在跑并存）：' + em.slice(0, 120));
+    return _rejectedFail(em);
   }
   // 内嵌 job/jobs/models 形状先行：坏形状不许借 ok:true 蒙混渲染
   if (d.job !== undefined) {
     var je = validateJobShape(d.job);
     if (je) return _shapeFail('执行响应 job ' + je);
-    if (d.job.error) return { ok: false, human: humanizeApiError(String(d.job.error)), detail: String(d.job.error) };
+    if (d.job.error) return _rejectedFail(String(d.job.error));
   }
   if (d.jobs !== undefined) {
     var os = assertOpsStatus(d);
@@ -480,19 +508,28 @@ export function assertExecResponse(d, action) {
   }
   if (Object.prototype.hasOwnProperty.call(EXEC_START_JOBS, act)) {
     var sj = jobFor(EXEC_START_JOBS);
-    if (d.ok === true) return { ok: true, data: d };
-    if (sj && sj.running === true) return { ok: true, data: d };
-    return _shapeFail('启动响应无明确成功证据（须 ok:true 或任务 running:true）：' +
+    if (sj) {
+      if (sj.running === true) return { ok: true, data: d };
+      return _shapeFail('启动响应带任务但未在跑（ok:true 受理与 job 矛盾，结果未知待刷新）：' +
+        JSON.stringify(d).slice(0, 160));
+    }
+    if (d.ok === true) return { ok: true, data: d }; // 受理证据
+    return _shapeFail('启动响应无明确成功证据（须 ok:true 受理或任务 running:true）：' +
       JSON.stringify(d).slice(0, 160));
   }
   if (Object.prototype.hasOwnProperty.call(EXEC_STOP_JOBS, act)) {
     var tj = jobFor(EXEC_STOP_JOBS);
-    if (d.ok === true) return { ok: true, data: d };
-    if (tj && tj.running === false) return { ok: true, data: d };
-    return _shapeFail('停止响应无明确成功证据（须 ok:true 或任务 running:false）：' +
+    if (tj) {
+      if (tj.running === false) return { ok: true, data: d };
+      return _shapeFail('停止响应带任务但仍在跑（ok:true 受理与 job 矛盾，结果未知待刷新）：' +
+        JSON.stringify(d).slice(0, 160));
+    }
+    if (d.ok === true) return { ok: true, data: d }; // 受理证据
+    return _shapeFail('停止响应无明确成功证据（须 ok:true 受理或任务 running:false）：' +
       JSON.stringify(d).slice(0, 160));
   }
   if (act === 'training_promote') {
+    if (d.promoted === false) return _shapeFail('上线响应 promoted:false 与成功信号矛盾，结果未知待刷新');
     if (d.ok === true || d.promoted === true) return { ok: true, data: d };
     return _shapeFail('上线响应无明确成功证据（须 ok:true）：' + JSON.stringify(d).slice(0, 160));
   }
@@ -505,14 +542,18 @@ export function assertExecResponse(d, action) {
   return _shapeFail('未知执行 action「' + (act || '空') + '」，已拒绝判定成功');
 }
 
-/* POST 结果未知判定（R4）：超时/断网、HTTP 5xx（含网关
- * 502/503/504）、非 JSON 响应都可能已在后端执行，须标未知
- * 禁重复提交；4xx 是明确拒绝，不标未知。GET 永不标。 */
+/* POST 结果未知判定（R4+R5）：超时/断网、HTTP 5xx（含网关
+ * 502/503/504）、非 JSON、以及 200 含糊形状 kind:'shape'
+ * （{}/null/[]/"ok"/{"ok":123}/矛盾响应）都可能已在后端执行，
+ * 默认标未知禁重复提交，刷新确认后才解禁。仅明确业务拒绝
+ * kind:'rejected'（ok:false/error 无成功证据）与 4xx 不标。
+ * GET 永不标。 */
 export function isUnknownOutcome(method, info) {
   if (String(method || '').toUpperCase() !== 'POST') return false;
   info = info || {};
+  if (info.kind === 'rejected') return false;
   if (info.timeout || info.network) return true;
-  if (info.kind === 'non-json') return true;
+  if (info.kind === 'non-json' || info.kind === 'shape') return true;
   var st = info.status;
   return typeof st === 'number' && st >= 500 && st <= 599;
 }

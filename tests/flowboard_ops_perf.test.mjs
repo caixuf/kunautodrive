@@ -300,4 +300,56 @@ ok('R4 owner tid 多条 ambiguous', ambTid.via === 'ambiguous' && ambTid.proc ==
 ok('R4 metrics mse 字符串拒绝',
   !assertTrainingStatus({ job: { running: false }, models: [{ name: 'm', metrics: { mse: 'x' } }] }).ok);
 
+
+// ── R5 POST 200 含糊形状标未知 / 明确拒绝不标 / 矛盾响应 ──
+['{}', 'null', '[]', '"ok"', '{"ok":123}', '123', 'true'].forEach(function (body) {
+  var d = decodeJsonResponse(200, true, body);
+  ok('R5 decode 含糊形状 ' + body + ' kind=shape+status', !d.ok && d.kind === 'shape' && d.status === 200);
+  ok('R5 POST 含糊形状 ' + body + ' 标结果未知', isUnknownOutcome('POST', d));
+  ok('R5 GET 含糊形状 ' + body + ' 不标未知', !isUnknownOutcome('GET', d));
+});
+var rej1 = decodeJsonResponse(200, true, '{"ok":false,"error":"bad name"}');
+ok('R5 ok:false 明确拒绝 kind=rejected', !rej1.ok && rej1.kind === 'rejected' && rej1.status === 200);
+ok('R5 ok:false 不标未知可重试', !isUnknownOutcome('POST', rej1));
+var rej2 = decodeJsonResponse(200, true, '{"error":"bad name"}');
+ok('R5 error 明确拒绝不标未知', rej2.kind === 'rejected' && !isUnknownOutcome('POST', rej2));
+var contra1 = decodeJsonResponse(200, true, '{"ok":true,"error":"boom"}');
+ok('R5 ok:true+error 矛盾 shape 标未知', contra1.kind === 'shape' && isUnknownOutcome('POST', contra1));
+var contra2 = decodeJsonResponse(200, true, '{"ok":false,"job":{"running":true}}');
+ok('R5 ok:false+job在跑 矛盾 shape 标未知', contra2.kind === 'shape' && isUnknownOutcome('POST', contra2));
+ok('R5 POST shape 直判未知', isUnknownOutcome('POST', { status: 200, kind: 'shape' }));
+ok('R5 POST rejected 直判不未知', !isUnknownOutcome('POST', { status: 200, kind: 'rejected' }));
+// 执行证据契约：无 job 时 ok:true=受理；带 job 只认 job，矛盾 shape
+ok('R5 启动 ok:true 无 job 受理通过', assertExecResponse({ ok: true }, 'training_start').ok);
+var cStart = assertExecResponse({ ok: true, job: { running: false } }, 'training_start');
+ok('R5 启动 ok:true+job未跑 矛盾 shape', !cStart.ok && cStart.kind === 'shape');
+var cStop = assertExecResponse({ ok: true, jobs: { bag_replay: { running: true }, learning_loop: { running: false } } }, 'bag_replay_stop');
+ok('R5 停止 ok:true+job仍跑 矛盾 shape', !cStop.ok && cStop.kind === 'shape');
+ok('R5 停止 ok:true 无 job 受理通过', assertExecResponse({ ok: true }, 'bag_replay_stop').ok);
+var cProm = assertExecResponse({ ok: true, promoted: false }, 'training_promote');
+ok('R5 上线 ok:true+promoted:false 矛盾 shape', !cProm.ok && cProm.kind === 'shape');
+var cRej = assertExecResponse({ ok: false, error: 'no' }, 'training_start');
+ok('R5 exec 明确拒绝 kind=rejected', !cRej.ok && cRej.kind === 'rejected');
+var cAmb = assertExecResponse({ message: 'done' }, 'training_start');
+ok('R5 exec 含糊 message kind=shape', !cAmb.ok && cAmb.kind === 'shape');
+var cJobErr = assertExecResponse({ job: { running: false, error: 'boom' } }, 'bag_replay_stop');
+ok('R5 exec job.error 明确拒绝 rejected', !cJobErr.ok && cJobErr.kind === 'rejected');
+// R5 CSS 口径：断连存活灰/离线红、面板不等高、footer 非 sticky、本段平均文案在 app
+ok('R5 CSS 断连存活 chip 灰', css.includes('body[data-freshness="disconnected"] .ops-node-chip.is-alive'));
+ok('R5 CSS 离线 chip 红底', /\.ops-node-chip\.is-off,[\s\S]*?rgba\(248,81,73/.test(css));
+ok('R5 CSS 面板不等高', css.includes('.ws-operate .ops-cols{align-items:start}'));
+ok('R5 CSS modal-footer 滚动流外', css.includes('.modal-footer{flex-shrink:0'));
+ok('R5 CSS 暗示条非 sticky', css.includes('.scroll-hint{position:static'));
+ok('R5 CSS pill 单行省略', css.includes('.perf-chip{white-space:nowrap'));
+var appSrc = readFileSync(new URL('../tools/flowboard/js/app.js', import.meta.url), 'utf8');
+ok('R5 平均口径标本段平均', appSrc.includes("'本段平均 '") && appSrc.includes("var avgText = '本段平均 '"));
+ok('R5 sysmon 消失断点钩子', appSrc.includes('_perfNoteSysmon') && appSrc.includes('_perfHadSysmon === true && !has'));
+ok('R5 列表签名建行后推进', appSrc.indexOf('_perfListSig = sig; // 建行成功后才推进签名') >
+  appSrc.indexOf('try {', appSrc.indexOf('function _renderPerfList')));
+ok('R5 确认执行前复检 ops', appSrc.includes('确认执行前复检 running/idle'));
+ok('R5 标题任务模型口径', appSrc.includes('任务模型：'));
+var idxSrc = readFileSync(new URL('../tools/flowboard/index.html', import.meta.url), 'utf8');
+ok('R5 训练动作条在 footer', idxSrc.indexOf('modal-footer') < idxSrc.indexOf('id="train-start-btn"') &&
+  idxSrc.indexOf('id="train-start-btn"') < idxSrc.indexOf('id="train-confirm"'));
+
 done();

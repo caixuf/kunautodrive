@@ -886,3 +886,59 @@ body[data-freshness="demo"] .ws-perf .perf-row.active{outline-color:#bc8cff}
   #ops-modal .modal-body{scroll-padding-bottom:56px}
 }
 .promote-btn[disabled]{opacity:.45;cursor:not-allowed}
+
+/* ── R5 评审修复（F3/F4）── */
+/* C1 断连色阶：一般数值灰降级、stale 琥珀，离线单独红，
+   存活/离线一眼可分（旧版断连时存活与离线 chip 同粉红）。 */
+body[data-freshness="disconnected"] .ws-operate .ops-stat-val{color:#9aa4ae}
+body[data-freshness="disconnected"] .ws-operate .tone-ok{color:#9aa4ae!important}
+.ops-node-chip{white-space:nowrap}
+.ops-node-chip.is-alive{color:#aeb9c6}
+body[data-freshness="stale"] .ops-node-chip.is-alive{color:#d8b26a;border-color:#5c4a1a}
+body[data-freshness="disconnected"] .ops-node-chip.is-alive{color:#9aa4ae;border-color:#3a4452;background:#10151d}
+body[data-freshness="unknown"] .ops-node-chip.is-alive{color:#9aa4ae;border-color:#3a4452}
+body[data-freshness="demo"] .ops-node-chip.is-alive{color:#bc8cff;border-color:#4a3570}
+.ops-node-chip.is-off,
+body[data-freshness="stale"] .ops-node-chip.is-off,
+body[data-freshness="disconnected"] .ops-node-chip.is-off,
+body[data-freshness="unknown"] .ops-node-chip.is-off,
+body[data-freshness="demo"] .ops-node-chip.is-off{
+  color:#ff7b72;border-color:#f85149;background:rgba(248,81,73,.14);font-weight:700}
+.ops-node-chip.is-unknown{color:#9aa4ae;border-style:dashed;background:transparent}
+/* C1 面板空洞真消除：不等高，面板随内容收尾，不再等高拉出内黑 */
+.ws-operate .ops-cols{align-items:start}
+.ws-operate .ops-panel{height:auto}
+#ops-job-rows,#ops-node-summary,#ops-topic-summary{flex:none}
+/* C2/C3 层叠根治：动作条/滚动暗示移出滚动流进 modal-footer，
+   不再 sticky 压下一字段上缘；小窗字段两列标签首屏可见 */
+.modal-footer{flex-shrink:0;border-top:1px solid #1e2a3f;background:#0b0f16;
+  padding:10px 20px 14px;display:flex;flex-direction:column;gap:6px}
+.modal-footer-hint{padding:0 20px}
+.modal-footer-hint:not(:has(.scroll-hint.show-hint)){border-top:none;padding:0}
+.scroll-hint{position:static;display:none;text-align:center;font-size:11px;
+  color:#8fb4ff;background:none;padding:2px 0;pointer-events:none}
+.scroll-hint.show-hint{display:block}
+#training-modal .modal-actions{position:static;box-shadow:none;margin-top:0}
+@media (max-width:900px){
+  #training-modal .modal-body,#ops-modal .modal-body{scroll-padding-bottom:16px;padding-bottom:18px}
+  #training-modal .scroll-hint{bottom:auto;z-index:auto}
+  .modal-footer{padding:8px 14px 12px}
+}
+/* 641–900 小窗模态框字段保持两列（900 宽足够），六标签首屏可见；
+   ≤640 才单列。 */
+@media (max-width:900px) and (min-width:641px){
+  .modal .form-grid{grid-template-columns:1fr 1fr}
+  .modal .form-grid-1{grid-template-columns:1fr}
+}
+/* 滚动残字：modal-body 上下缘渐隐，半行字淡出不留残字 */
+.modal-body{
+  -webkit-mask-image:linear-gradient(180deg,transparent 0,#000 14px,#000 calc(100% - 14px),transparent 100%);
+  mask-image:linear-gradient(180deg,transparent 0,#000 14px,#000 calc(100% - 14px),transparent 100%)}
+/* F4 P2：详情值不省略号截断（换行全显）；Top5 空态非黑洞；
+   pill 单行省略不换行撑高（悬浮 title 看全文） */
+.perf-detail .ops-stat-val{white-space:normal;overflow:visible;text-overflow:clip;
+  overflow-wrap:anywhere;font-size:13px;line-height:1.35}
+.perf-top-empty{border:1px dashed #263650;border-radius:8px;padding:12px;
+  line-height:1.6;background:#0c1320}
+.perf-chip{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.perf-sel{max-width:min(320px,60vw)}
