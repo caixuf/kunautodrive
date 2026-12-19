@@ -129,13 +129,19 @@ if (-not $SkipBuild) {
             Remove-Item -Recurse -Force $BuildDir
         }
     }
+    # strict 转发（R9）：env KUN_STRICT_DEPS 在场时主/插件 configure
+    # 同口径传 -D，与 build.sh/scripts/*.sh 一致；本地未设不 strict。
+    $strictArgs = @()
+    if ($env:KUN_STRICT_DEPS -and $env:KUN_STRICT_DEPS.Trim()) {
+        $strictArgs = @("-DKUN_STRICT_DEPS=$($env:KUN_STRICT_DEPS.Trim())")
+    }
     Write-Host "[demo] configure preset=$Preset ..."
     if ($isMingw) {
-        cmake --preset $Preset "-DCMAKE_BUILD_TYPE=$BuildType"
+        cmake --preset $Preset "-DCMAKE_BUILD_TYPE=$BuildType" @strictArgs
     } elseif ($isVs) {
-        cmake --preset $Preset -DCMAKE_BUILD_TYPE=Release
+        cmake --preset $Preset -DCMAKE_BUILD_TYPE=Release @strictArgs
     } else {
-        cmake --preset $Preset
+        cmake --preset $Preset @strictArgs
     }
     if ($LASTEXITCODE -ne 0) { throw "failed to configure KunAutoDrive" }
     Write-Host "[demo] build core ..."
@@ -148,13 +154,17 @@ if (-not $SkipBuild) {
 
     Write-Host "[demo] build node plugins ..."
     $nodesB = Join-Path $BuildDir "modules\adas_nodes"
+    $nodesS = Join-Path $Root "modules\adas_nodes"
+    $gen = if ($isVs) { "Visual Studio 17 2022" } else { "Ninja" }
+    # cfgArgs 元素只许字面字符串（gate 元素白名单 R14）：
+    # -S/-B/-G 用连写形态，值插值在字面前缀之后。
     $cfgArgs = @(
-        "-S", (Join-Path $Root "modules\adas_nodes"),
-        "-B", $nodesB,
-        "-G", $(if ($isVs) { "Visual Studio 17 2022" } else { "Ninja" }),
+        "-S$nodesS",
+        "-B$nodesB",
+        "-G$gen",
         "-DFLOWENGINE_BUILD=$BuildDir",
         "-DCMAKE_BUILD_TYPE=$BuildType"
-    )
+    ) + $strictArgs
     if ($isMingw) {
         $cfgArgs += @("-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++")
 

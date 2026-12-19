@@ -224,6 +224,18 @@ struct PlanningContext {
      * 被 ROAD_GUARD 拽停。behavior 已下发 U-turn 时跳过（掉头轨迹接管）。 */
     double        route_total_s{-1.0};   /* road_end_x（route 累计长度） */
     double        map_ref_rs0{-1.0};     /* ref_path 首点的 route_s */
+    double        map_ref_shift_d[128]{}; /* align_ref_path_step 对每个点施加的
+                                           * 参考线平移在其左法向上的分量：
+                                           * 该点坐标系 = 原路段中心线 + shift_d；
+                                           * 车道中心偏移须减去它才不双计 */
+    double        lane_ref_off[128]{};   /* lane_ref 点相对 map_ref 的横向偏移
+                                          * （已含逐点拓扑 + shift 校正），供输出
+                                          * points[].l 与控制层重建道路中心 */
+    int           lane_model_road_id{-1};  /* 横向车道模型当前锁存的 road_id / 车道数 */
+    int           lane_model_lane_count{-1};
+    int           last_ref_topo_idx{-1};   /* 本 tick ego 投影点的 map_ref 拓扑索引（lane_ref 锚点） */
+    bool          lane_anchor_taper{false}; /* 换路段时 lane_ref 从 ego 当前横向位置平滑收敛 */
+    double        lane_anchor_taper_from{0.0};
 
     /* W1 目标车道中心参考线（lane_ref）：map_ref（道路中心线）每点沿法向平移
      * target_lane_offset 得到。Frenet 参考线用它，使 FOT 坐标系中 d=0 = 目标车道
@@ -263,6 +275,9 @@ struct PlanningContext {
         uint32_t flags{0};
         int      road_id{0};
         int      lane_id{0};
+        int      match_road_id{-1}; /* llt_id/llt_offset 权威所属路段（route
+                                     * override+迟滞之后）；-1=旧生产者未带 */
+        int      match_lane_id{0};
         uint64_t last_us{0};
     } lane_match;
 
@@ -462,15 +477,6 @@ static bool has_fresh_map_ref(void) {
            clock_now_us() - g.last_map_ref_us < 500000ULL;
 }
 
-static double lane_center_offset(int lane_idx, int n_lanes, double lane_w,
-                                 int road_oneway) {
-    /* 单向路车道组整体偏到 -y 侧（见 planning_coordinates.h::lane_group_side_offset）；
-     * 双向路偏移 0，历史行为不变。 */
-    const double side_offset = planning_coord::lane_group_side_offset(
-        n_lanes, lane_w, road_oneway != 0);
-    return planning_coord::lane_center_d(lane_idx, n_lanes, lane_w, side_offset);
-}
-
 /** 按弧长找 ref_path 上最近点的 per-point lane topology 索引。 */
 static int map_ref_topology_index(double s, int n_lanes, double lane_w,
                                   int *out_lane_count, int *out_oneway,
@@ -480,7 +486,11 @@ static int map_ref_topology_index(double s, int n_lanes, double lane_w,
     double best_d = 1e18;
     for (int i = 0; i < g.map_ref_count; i++) {
         const double d = std::fabs(g.map_ref_s[i] - s);
-        if (d < best_d) { best_d = d; best = i; }
+        /* 接缝对齐会产生同 s 的旧/新路段重复点，平局取后者（新路段） */
+        if (d < best_d - 1e-9 || (std::fabs(d - best_d) <= 1e-9 && i > best)) {
+            best_d = d;
+            best = i;
+        }
     }
     const int lc = g.map_ref_lane_count[best];
     const double lw = g.map_ref_lane_width[best];
@@ -550,17 +560,208 @@ static void compute_smoothed_ref_kappa(const double* rx, const double* ry,
     for (int i = 0; i < m; i++) out_kappa[i] = raw[i];
 }
 
-static void build_lane_reference(void) {
+/* 按 lane_ref 弧长 s 插值该点的 map_ref 横向偏移（points[].l 与控制层
+ * 重建道路中心用）。lane_ref 不可用时回退 target_lane_offset。 */
+static double lane_ref_offset_at_s(double s, double fallback_offset) {
+    if (g.lane_ref_count < 2) return fallback_offset;
+    int idx = 0;
+    while (idx + 1 < g.lane_ref_count && g.lane_ref_s[idx + 1] < s) idx++;
+    if (idx >= g.lane_ref_count - 1) idx = g.lane_ref_count - 2;
+    const double s0 = g.lane_ref_s[idx], s1 = g.lane_ref_s[idx + 1];
+    const double frac = (s1 > s0) ? std::max(0.0, std::min(1.0, (s - s0) / (s1 - s0))) : 0.0;
+    return g.lane_ref_off[idx] + frac * (g.lane_ref_off[idx + 1] - g.lane_ref_off[idx]);
+}
+
+/* W1: 构建目标车道中心参考线（lane_ref）。
+ *
+ * 旧实现把整条 map_ref 统一平移一个当前车道偏移。接缝两侧路段的车道数 /
+ * 参考线偏移不同（高架 8 车道中心 y=250 ↔ 匝道 2 车道中心 y=199.66，且
+ * align_ref_path_step 已把远侧参考线平移过），统一偏移会把远侧车道中心
+ * 整体错位 10m；自车过缝时 target 一帧跳 10m，轨迹/控制随之左右摇摆。
+ *
+ * 新实现逐点用自己的 lane 拓扑计算偏移：以 ego 投影点的目标车道为锚，
+ * 沿 map_ref 向前/向后传播；换路段/换车道数时在新路段的合法车道里选
+ * 世界坐标离上一目标车道中心最近的一条（等价于沿物理车道连续），并把
+ * align_ref_path_step 的参考线平移量扣掉（lane_ref_off = lane_center_d -
+ * map_ref_shift_d）。这样 lane_ref 在 2→8 / 8→2 接缝处只保留真实车道
+ * 几何差（≤1.75m），不再出现 10m 参考系跳变。
+ * 无逐点拓扑（旧生产者）时退回统一 target_lane_offset。 */
+static void build_lane_reference(int anchor_idx, int anchor_lane) {
     g.lane_ref_count = 0;
     if (!has_fresh_map_ref() || g.map_ref_count < 2) return;
-    const double offset = g.target_lane_offset;
-    for (int i = 0; i < g.map_ref_count; i++) {
-        const int i0 = (i > 0) ? i - 1 : 0;
-        const int i1 = (i < g.map_ref_count - 1) ? i + 1 : g.map_ref_count - 1;
-        const double theta = atan2(g.map_ref_y[i1] - g.map_ref_y[i0],
-                                   g.map_ref_x[i1] - g.map_ref_x[i0]);
-        g.lane_ref_x[i] = g.map_ref_x[i] - offset * sin(theta);
-        g.lane_ref_y[i] = g.map_ref_y[i] + offset * cos(theta);
+    const int n = g.map_ref_count;
+
+    struct Topo { int lc; double lw; int ow; int rid; };
+    auto topo_of = [&](int i) -> Topo {
+        int c = g.map_ref_lane_count[i];
+        double w = g.map_ref_lane_width[i];
+        if (c < 1 || w < 1.0) {
+            c = (g.lane_count >= 1) ? g.lane_count : 2;
+            w = (g.lane_width > 1.0) ? g.lane_width : 3.5;
+            return {c, w, g.road_oneway ? 1 : 0, -1};
+        }
+        return {c, w, g.map_ref_oneway[i] ? 1 : 0, g.map_ref_road_id[i]};
+    };
+    auto normal_at = [&](int i, double& nx, double& ny) {
+        const int i0 = (i > 0) ? i - 1 : i;
+        const int i1 = (i + 1 < n) ? i + 1 : i;
+        const double tx = g.map_ref_x[i1] - g.map_ref_x[i0];
+        const double ty = g.map_ref_y[i1] - g.map_ref_y[i0];
+        const double len = hypot(tx, ty);
+        if (len < 1e-9) { nx = 0.0; ny = 1.0; return; }
+        nx = -ty / len;
+        ny = tx / len;
+    };
+    auto lane_off_at = [&](int i, const Topo& t, int lane) -> double {
+        const double side = planning_coord::lane_group_side_offset(t.lc, t.lw, t.ow != 0);
+        return planning_coord::lane_center_d(lane, t.lc, t.lw, side) - g.map_ref_shift_d[i];
+    };
+    auto lane_world = [&](int i, const Topo& t, int lane,
+                          double& wx, double& wy) {
+        double nx = 0.0, ny = 1.0;
+        normal_at(i, nx, ny);
+        const double off = lane_off_at(i, t, lane);
+        wx = g.map_ref_x[i] + off * nx;
+        wy = g.map_ref_y[i] + off * ny;
+    };
+    auto clamp_lane = [](int lane, const Topo& t) {
+        const int first = planning_coord::first_legal_lane(t.lc, t.ow != 0);
+        const int last = t.lc - 1;
+        return std::max(first, std::min(lane, last));
+    };
+    auto pick_continuous = [&](int i, const Topo& t, double ref_wx, double ref_wy) {
+        const int first = planning_coord::first_legal_lane(t.lc, t.ow != 0);
+        const int last = t.lc - 1;
+        int best_lane = first;
+        double best_d = 1e18;
+        for (int cand = first; cand <= last; ++cand) {
+            double wx = 0.0, wy = 0.0;
+            lane_world(i, t, cand, wx, wy);
+            const double d = hypot(wx - ref_wx, wy - ref_wy);
+            if (d < best_d - 1e-6 ||
+                (std::fabs(d - best_d) <= 1e-6 && cand > best_lane)) {
+                best_d = d;
+                best_lane = cand;
+            }
+        }
+        return best_lane;
+    };
+
+    const bool have_anchor_topo =
+        anchor_idx >= 0 && anchor_idx < n &&
+        g.map_ref_lane_count[anchor_idx] >= 1 &&
+        g.map_ref_lane_width[anchor_idx] > 1.0;
+    if (!have_anchor_topo) {
+        const double offset = g.target_lane_offset;
+        for (int i = 0; i < n; ++i) g.lane_ref_off[i] = offset;
+        for (int i = 0; i < n; ++i) {
+            const int i0 = (i > 0) ? i - 1 : 0;
+            const int i1 = (i < n - 1) ? i + 1 : n - 1;
+            const double theta = atan2(g.map_ref_y[i1] - g.map_ref_y[i0],
+                                       g.map_ref_x[i1] - g.map_ref_x[i0]);
+            g.lane_ref_x[i] = g.map_ref_x[i] - offset * sin(theta);
+            g.lane_ref_y[i] = g.map_ref_y[i] + offset * cos(theta);
+        }
+    } else {
+        int lane_at[128]{};
+        const Topo at = topo_of(anchor_idx);
+        const int anchor_lane_c = clamp_lane(anchor_lane >= 0 ? anchor_lane : at.lc - 1, at);
+        lane_at[anchor_idx] = anchor_lane_c;
+
+        /* 向前传播 */
+        Topo prev_t = at;
+        int prev_lane = anchor_lane_c;
+        double prev_wx = 0.0, prev_wy = 0.0;
+        lane_world(anchor_idx, at, anchor_lane_c, prev_wx, prev_wy);
+        for (int i = anchor_idx + 1; i < n; ++i) {
+            const Topo t = topo_of(i);
+            const bool changed = t.rid != prev_t.rid || t.lc != prev_t.lc ||
+                                 t.ow != prev_t.ow ||
+                                 std::fabs(t.lw - prev_t.lw) > 0.05;
+            int lane = changed ? pick_continuous(i, t, prev_wx, prev_wy)
+                               : clamp_lane(prev_lane, t);
+            lane_at[i] = lane;
+            lane_world(i, t, lane, prev_wx, prev_wy);
+            prev_t = t;
+            prev_lane = lane;
+        }
+
+        /* 向后传播（ego 后方几点；锚点已锁定） */
+        prev_t = at;
+        prev_lane = anchor_lane_c;
+        lane_world(anchor_idx, at, anchor_lane_c, prev_wx, prev_wy);
+        for (int i = anchor_idx - 1; i >= 0; --i) {
+            const Topo t = topo_of(i);
+            const bool changed = t.rid != prev_t.rid || t.lc != prev_t.lc ||
+                                 t.ow != prev_t.ow ||
+                                 std::fabs(t.lw - prev_t.lw) > 0.05;
+            int lane = changed ? pick_continuous(i, t, prev_wx, prev_wy)
+                               : clamp_lane(prev_lane, t);
+            lane_at[i] = lane;
+            lane_world(i, t, lane, prev_wx, prev_wy);
+            prev_t = t;
+            prev_lane = lane;
+        }
+
+        /* 每点偏移：先在各自拓扑网格上算 raw offset，再在拓扑切换处
+         * 做 ~12 点（CR 加密后约 15m）平滑过渡。接缝两侧车道中心常有
+         * 0.2~1.75m 几何差（如匝道 lane1 中心 y=236 ↔ 高架 lane7 237.75）；
+         * 直接阶跃会让 control 为追 1.75m 横移打一把方向（道路连接处
+         * 左右摇摆），渐进过渡则变成平顺的并线轨迹。 */
+        double raw_off[128]{};
+        for (int i = 0; i < n; ++i) {
+            const Topo t = topo_of(i);
+            raw_off[i] = lane_off_at(i, t, lane_at[i]);
+        }
+        constexpr int kTaperPts = 24;
+        double off_s[128]{};
+        off_s[0] = raw_off[0];
+        int blend_total = 0, blend_t = 0;
+        double blend_from = 0.0, blend_to = 0.0;
+        for (int i = 1; i < n; ++i) {
+            const bool jump = std::fabs(raw_off[i] - raw_off[i - 1]) > 0.5;
+            if (jump) {
+                blend_from = off_s[i - 1];
+                blend_to = raw_off[i];
+                blend_total = kTaperPts;
+                blend_t = 0;
+                off_s[i] = blend_from;
+            } else if (blend_total > 0) {
+                blend_t++;
+                double w = (double)blend_t / (double)blend_total;
+                w = w * w * (3.0 - 2.0 * w);
+                off_s[i] = blend_to + (blend_from - blend_to) * (1.0 - w);
+                if (blend_t >= blend_total) blend_total = 0;
+            } else {
+                off_s[i] = raw_off[i];
+            }
+        }
+        if (g.lane_anchor_taper && anchor_idx >= 0 && anchor_idx < n) {
+            const double to = off_s[anchor_idx];
+            const double from = g.lane_anchor_taper_from;
+            if (std::fabs(from - to) > 0.3) {
+                /* 锚点之前的点（ego 身后）也必须用同一 from：否则 map_ref
+                 * 前段用新路网格 offset（如 0）、锚点处突跳回 from（-2.0），
+                 * lane_ref 在锚点前打折产生 0.2+ 的假 kappa 尖峰 → control
+                 * 误判 MANEUVER 满舵。 */
+                for (int i = 0; i <= anchor_idx; ++i) off_s[i] = from;
+                for (int t = 0; t < kTaperPts && anchor_idx + t < n; ++t) {
+                    double w = (double)(t + 1) / (double)kTaperPts;
+                    w = w * w * (3.0 - 2.0 * w);
+                    off_s[anchor_idx + t] = to + (from - to) * (1.0 - w);
+                }
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            const double off = off_s[i];
+            g.lane_ref_off[i] = off;
+            double nx = 0.0, ny = 1.0;
+            normal_at(i, nx, ny);
+            g.lane_ref_x[i] = g.map_ref_x[i] + off * nx;
+            g.lane_ref_y[i] = g.map_ref_y[i] + off * ny;
+        }
+    }
+    for (int i = 0; i < n; i++) {
         if (i == 0) {
             g.lane_ref_s[i] = 0.0;
         } else {
@@ -569,7 +770,7 @@ static void build_lane_reference(void) {
                       g.lane_ref_y[i] - g.lane_ref_y[i - 1]);
         }
     }
-    g.lane_ref_count = g.map_ref_count;
+    g.lane_ref_count = n;
     compute_smoothed_ref_kappa(g.lane_ref_x, g.lane_ref_y, g.lane_ref_s,
                                g.lane_ref_count, g.lane_ref_kappa);
 #ifdef HAVE_FRENET
@@ -1313,9 +1514,42 @@ static void on_road_ref_path(const Message* msg, void* user_data) {
         raw_lw[raw_n] = cJSON_IsNumber(jlw) ? jlw->valuedouble : 0.0;
         raw_n++;
     }
+    double raw_shift_d[128]{};
     flowengine::align_ref_path_step(raw_x, raw_y, raw_n, g.ego_x, g.ego_y,
                                     /*taper_far_side=*/false,
-                                    /*force_far_side=*/g.on_return != 0);
+                                    /*force_far_side=*/g.on_return != 0,
+                                    raw_shift_d);
+    /* align 会把接缝远侧首点折到近侧末点坐标（同坐标重复点）。Catmull-Rom
+     * 遇到 p1==p2 会把切线/点序弄出回摆（x 反向、法向翻转），lane_ref 在
+     * 接缝前 2~3 个点被甩到 1.75m 外 → control 打满舵。压掉重复点，保留
+     * 后出现的（新路段）拓扑。 */
+    {
+        int m = 0;
+        for (int i = 0; i < raw_n; ++i) {
+            if (m > 0 &&
+                std::hypot(raw_x[i] - raw_x[m - 1], raw_y[i] - raw_y[m - 1]) < 0.25) {
+                raw_x[m - 1] = raw_x[i];
+                raw_y[m - 1] = raw_y[i];
+                raw_rid[m - 1] = raw_rid[i];
+                raw_lc[m - 1] = raw_lc[i];
+                raw_ow[m - 1] = raw_ow[i];
+                raw_lw[m - 1] = raw_lw[i];
+                raw_shift_d[m - 1] = raw_shift_d[i];
+                continue;
+            }
+            if (m != i) {
+                raw_x[m] = raw_x[i];
+                raw_y[m] = raw_y[i];
+                raw_rid[m] = raw_rid[i];
+                raw_lc[m] = raw_lc[i];
+                raw_ow[m] = raw_ow[i];
+                raw_lw[m] = raw_lw[i];
+                raw_shift_d[m] = raw_shift_d[i];
+            }
+            m++;
+        }
+        raw_n = m;
+    }
     int out_n = 0;
     if (raw_n >= 4 && raw_n <= 32) {
         /* Catmull-Rom 4x 加密（~5m 采样 → ~1.25m 平滑曲线），消除急弯/匝道折线弦差 */
@@ -1340,6 +1574,7 @@ static void on_road_ref_path(const Message* msg, void* user_data) {
                 g.map_ref_lane_count[out_n] = raw_lc[i1];
                 g.map_ref_oneway[out_n] = raw_ow[i1];
                 g.map_ref_lane_width[out_n] = raw_lw[i1];
+                g.map_ref_shift_d[out_n] = raw_shift_d[i1];
                 out_n++;
             }
         }
@@ -1350,6 +1585,7 @@ static void on_road_ref_path(const Message* msg, void* user_data) {
             g.map_ref_lane_count[out_n] = raw_lc[raw_n - 1];
             g.map_ref_oneway[out_n] = raw_ow[raw_n - 1];
             g.map_ref_lane_width[out_n] = raw_lw[raw_n - 1];
+            g.map_ref_shift_d[out_n] = raw_shift_d[raw_n - 1];
             out_n++;
         }
     } else {
@@ -1360,6 +1596,7 @@ static void on_road_ref_path(const Message* msg, void* user_data) {
             g.map_ref_lane_count[i] = raw_lc[i];
             g.map_ref_oneway[i] = raw_ow[i];
             g.map_ref_lane_width[i] = raw_lw[i];
+            g.map_ref_shift_d[i] = raw_shift_d[i];
         }
         out_n = raw_n;
     }
@@ -1552,6 +1789,12 @@ static void on_lane_match(const Message* msg, void* user_data) {
     if (j_flags && cJSON_IsNumber(j_flags)) g.lane_match.flags = (uint32_t)j_flags->valuedouble;
     if (j_road && cJSON_IsNumber(j_road)) g.lane_match.road_id = (int)j_road->valuedouble;
     if (j_lane && cJSON_IsNumber(j_lane)) g.lane_match.lane_id = (int)j_lane->valuedouble;
+    cJSON* j_mroad = cJSON_GetObjectItemCaseSensitive(root, "match_road_id");
+    cJSON* j_mlane = cJSON_GetObjectItemCaseSensitive(root, "match_lane_id");
+    g.lane_match.match_road_id = (j_mroad && cJSON_IsNumber(j_mroad))
+                                     ? (int)j_mroad->valuedouble : -1;
+    g.lane_match.match_lane_id = (j_mlane && cJSON_IsNumber(j_mlane))
+                                     ? (int)j_mlane->valuedouble : 0;
     g.lane_match.last_us = clock_now_us();
     cJSON_Delete(root);
 }
@@ -2341,11 +2584,10 @@ protected:
 
             /* ── 消费 behavior_planner 的行为指令 ──
              * behavior_planner_node 运行状态机（巡航/跟车/变道），
-             * 我们只根据 Behavior.target_lane_idx 算横向偏移。
-             * 变道完成检测由 behavior_planner 通过 ego_y 位置做。 */
+             * 我们只根据 Behavior.target_lane_idx 算横向偏移；横向坐标网格
+             * 与 behavior 同源取 ref_path 投影点的逐点车道拓扑（road_id/
+             * lane_count/oneway/lane_width）。 */
             {
-                double lane_w = g.lane_width;
-                int n_lanes = g.lane_count;
                 double ego_lane_d = g.ego_y;
                 double ego_ref_s = 0.0;
                 double ego_ref_heading = 0.0;
@@ -2353,151 +2595,150 @@ protected:
                     g.ego_x, g.ego_y, ego_ref_s, ego_lane_d,
                     nullptr, nullptr, &ego_ref_heading);
 
-                /* Per-point lane topology：按 ego 在 ref_path 上的 s 取该点的
-                 * lane_count/oneway/lane_width。分叉/跨路段时 lane_match 仍可能
-                 * 匹配到另一条几何更近的路（fork 实测 current_road_id=1、
-                 * ref_road_id=2），此时必须用 ref_path 自己的车道模型与法向，
-                 * 否则 target 会落到非车道中心（off-grid 0.89m）。 */
                 int ref_lane_count = g.lane_count;
                 int ref_oneway = g.road_oneway;
                 double ref_lane_width = g.lane_width;
                 int ref_topo_idx = -1;
-                bool ref_road_diff = false;
                 if (have_ref) {
                     ref_topo_idx = map_ref_topology_index(
                         ego_ref_s, g.lane_count, g.lane_width,
                         &ref_lane_count, &ref_oneway, &ref_lane_width);
-                    ref_road_diff =
-                        ref_topo_idx >= 0 &&
-                        g.map_ref_road_id[ref_topo_idx] >= 0 &&
-                        g.lane_match.valid &&
-                        g.lane_match.road_id >= 0 &&
-                        g.map_ref_road_id[ref_topo_idx] != g.lane_match.road_id;
                 }
-                /* 第一版 per-point 模型只在「同车道数/同单双向/同宽」时
-                 * 覆盖全局模型：分叉（fork）道路模型相同，可安全用 ref 点；
-                 * 8→2 车道缩减时硬套 ref 模型会让 target 从 -12.25 一帧跳到
-                 * -1.75（viaduct 切片 jerk 52）。跨模型切换需要 target slew，
-                 * 留给下一版；这里保持原 lane_match 行为。 */
-                const bool ref_model_override =
-                    ref_road_diff &&
-                    ref_lane_count == g.lane_count &&
-                    ref_oneway == g.road_oneway &&
-                    std::fabs(ref_lane_width - g.lane_width) < 0.05;
-                const double ref_side_offset =
-                    planning_coord::lane_group_side_offset(
-                        ref_lane_count, ref_lane_width, ref_oneway != 0);
-                auto ref_lane_center = [&](int idx) {
+                const bool point_model_ok =
+                    have_ref && ref_topo_idx >= 0 &&
+                    g.map_ref_road_id[ref_topo_idx] >= 0 &&
+                    ref_lane_count >= 1 && ref_lane_width > 1.0;
+                const int lat_lc = (ref_lane_count >= 1) ? ref_lane_count
+                                                         : (g.lane_count >= 1 ? g.lane_count : 2);
+                const double lat_lw = (ref_lane_width > 1.0) ? ref_lane_width
+                                                             : (g.lane_width > 1.0 ? g.lane_width : 3.5);
+                const int lat_oneway = point_model_ok ? ref_oneway : g.road_oneway;
+                const int lat_road = point_model_ok ? g.map_ref_road_id[ref_topo_idx] : -1;
+                const double lat_side_offset =
+                    planning_coord::lane_group_side_offset(lat_lc, lat_lw, lat_oneway != 0);
+                const double lat_shift = point_model_ok
+                    ? g.map_ref_shift_d[ref_topo_idx] : 0.0;
+                auto lat_lane_center = [&](int idx) {
                     return planning_coord::lane_center_d(
-                        idx, ref_lane_count, ref_lane_width, ref_side_offset);
+                        idx, lat_lc, lat_lw, lat_side_offset) - lat_shift;
                 };
+                g.last_ref_topo_idx = ref_topo_idx;
 
                 if (g.lane_count < 1 || g.lane_count > 16 || g.lane_width < 1.0 || g.lane_width > 10.0) {
                     LOG_WARN("planning", "lane invariant: lane_count=%d lane_width=%.1f (unreasonable)",
                              g.lane_count, g.lane_width);
                 }
 
-                /* 更新 target_lane_offset（D2-06 Prefer @ dccd907）
-                 * 变道中：行为 FSM 不变 —— 仍跟 behavior.target_lane_idx 网格中心。
-                 * 巡航/跟车：真消费 lane_match 横向权威，删除 nearest_lane 网格启发式：
-                 *   target = ego_d - llt_offset  （= 当前 lanelet 中心在 map_ref 的 d）
-                 *   门禁 |llt_offset| ≤ lane_width/2 - 0.1m（max_lane_offset_m）
-                 *   要求 valid + llt_id!=0 + 新鲜 <500ms；A11 失效才回 nearest_lane。
-                 * map_ref_count>0 时 build_lane_reference 仍平移 map_ref；=0 时
-                 * lane_ref 空，后续 d_out 直写 target（lanelet-only）。 */
-                const bool own_side_only = !g.road_oneway;
-                const double side_offset = planning_coord::lane_group_side_offset(
-                    n_lanes, lane_w, g.road_oneway != 0);
-                /* 横向变道意图唯一归 behavior：规划只消费 Behavior.target_lane_idx。
-                 * 导航 route_step lane_change 已由 behavior_planner 翻译成相邻
-                 * RIGHT/LEFT_CHANGE，规划不再自己改 target_lane_offset——否则
-                 * 会出现「behavior 显示左变道、车却向右靠」的双主人问题。 */
+                /* 更新 target_lane_offset（D2-06 真消费 lane_match，但参考系
+                 * 必须与 ref_path 逐点拓扑同一路段）：
+                 *   1) 显式变道：behavior.target_lane_idx（同一点拓扑网格）；
+                 *   2) 巡航/跟车：优先 lane_match 的 llt_id/llt_offset（仅在
+                 *      match_road_id == ref 点 road_id 且 target 落在该路
+                 *      合法车道中心 ±0.5m 内时采信），否则回退逐点车道网格
+                 *      中心 + 迟滞。
+                 * 旧实现只比较 lane_match.road_id（world_to_frenet 原始最近
+                 * 路）且跨 lane_count 直接混用 ego_d/llt_offset，接缝处
+                 * target 跳 10m → 规划左右摇摆。 */
+                const bool own_side_only = !(lat_oneway != 0);
                 if (g.has_behavior && g.current_behavior.target_lane_idx >= 0 &&
-                    g.current_behavior.target_lane_idx < n_lanes &&
-                    (g.current_behavior.command == BEH_LEFT_CHANGE || g.current_behavior.command == BEH_RIGHT_CHANGE)) {
-                    /* 显式变道：跟行为目标，并把锁存写成该车道。
-                     * 回到巡航后从这里接着滞回，不会在分界上被最近车道立刻拽回去。 */
-                    int target_idx = g.current_behavior.target_lane_idx;
-                    if (ref_model_override) {
-                        const int first = planning_coord::first_legal_lane(
-                            ref_lane_count, ref_oneway != 0);
-                        target_idx = std::max(first, std::min(target_idx, ref_lane_count - 1));
-                        g.committed_lane_idx = target_idx;
-                        g.target_lane_offset = ref_lane_center(target_idx);
-                    } else {
-                        g.committed_lane_idx = target_idx;
-                        g.target_lane_offset = lane_center_offset(
-                            g.committed_lane_idx, n_lanes, lane_w, g.road_oneway);
-                    }
+                    g.current_behavior.target_lane_idx < lat_lc &&
+                    (g.current_behavior.command == BEH_LEFT_CHANGE ||
+                     g.current_behavior.command == BEH_RIGHT_CHANGE)) {
+                    const int first = planning_coord::first_legal_lane(lat_lc, lat_oneway != 0);
+                    const int target_idx = std::max(first, std::min(
+                        (int)g.current_behavior.target_lane_idx, lat_lc - 1));
+                    g.committed_lane_idx = target_idx;
+                    g.target_lane_offset = lat_lane_center(target_idx);
+                    g.lane_model_road_id = lat_road;
+                    g.lane_model_lane_count = lat_lc;
+                    g.lane_anchor_taper = false;
                 } else {
-                    /* 巡航/跟车：lateral ref = lane_match.{llt_id, llt_offset, llt_s} */
                     const uint64_t now_us = clock_now_us();
-                    if (ref_model_override) {
-                        /* 分叉/跨路段：lane_match 可能仍匹配到另一条几何更近的
-                         * 路（fork 实测 road1 vs ref road2）。用 ref_path 逐点
-                         * 车道模型把 ego 投到该路段的合法车道中心，禁止混用
-                         * 两条路的横向偏移。 */
-                        const int cand_lane = planning_coord::nearest_lane(
-                            ego_lane_d, ref_lane_count, ref_lane_width,
-                            ref_oneway == 0, ref_side_offset);
-                        g.committed_lane_idx = planning_coord::hold_lane_index(
-                            ego_lane_d, cand_lane, g.committed_lane_idx,
-                            ref_lane_count, ref_lane_width, ref_side_offset);
-                        if (g.committed_lane_idx < 0) g.committed_lane_idx = cand_lane;
-                        g.target_lane_offset = ref_lane_center(g.committed_lane_idx);
+                    const bool model_changed =
+                        (lat_road != g.lane_model_road_id) ||
+                        (lat_lc != g.lane_model_lane_count);
+                    g.lane_model_road_id = lat_road;
+                    g.lane_model_lane_count = lat_lc;
+                    const double ego_lane_d_raw = ego_lane_d + lat_shift;
+                    int cand_lane = planning_coord::nearest_lane(
+                        ego_lane_d_raw, lat_lc, lat_lw, own_side_only, lat_side_offset);
+                    if (model_changed || g.committed_lane_idx < 0 ||
+                        g.committed_lane_idx >= lat_lc) {
+                        g.committed_lane_idx = cand_lane;
+                        /* 跨路段/跨车道模型时，新旧目标车道中心常差 0.2~1.75m
+                         * （匝道 lane1 → 高架 lane7）；若 ego 尚在旧车道，直接
+                         * 把 lane_ref 切到新中心会横甩一把方向。先让 lane_ref
+                         * 从 ego 当前位置起、在 15m 内平滑收敛到新中心。 */
                     } else {
+                        g.committed_lane_idx = planning_coord::hold_lane_index(
+                            ego_lane_d_raw, cand_lane, g.committed_lane_idx,
+                            lat_lc, lat_lw, lat_side_offset);
+                    }
+                    /* 换模型后的 lane_ref 收敛要跨多帧保持：每帧从 ego 当前横向
+                     * 位置起、15m 内收敛到新目标中心；偏差 <0.25m 才撤掉。
+                     * 只做一帧的 taper 会在下一帧被模型已更新后的直切抹掉。 */
+                    if (model_changed) {
+                        const double dev = std::fabs(
+                            ego_lane_d - lat_lane_center(g.committed_lane_idx));
+                        if (lat_road >= 0 && dev > 0.4) {
+                            g.lane_anchor_taper = true;
+                            g.lane_anchor_taper_from = ego_lane_d;
+                        } else {
+                            g.lane_anchor_taper = false;
+                        }
+                    } else if (g.lane_anchor_taper) {
+                        const double dev = std::fabs(
+                            ego_lane_d - lat_lane_center(g.committed_lane_idx));
+                        if (dev < 0.25 || lat_road < 0) {
+                            g.lane_anchor_taper = false;
+                        } else {
+                            g.lane_anchor_taper_from = ego_lane_d;
+                        }
+                    }
                     const double lw_gate = (g.lane_match.lane_width > 1.0)
-                                         ? g.lane_match.lane_width : lane_w;
+                                         ? g.lane_match.lane_width : lat_lw;
                     const double max_lane_offset_m = lw_gate * 0.5 - 0.1;
-                    /* 参考系一致性前置条件（2026-10-23 横向摇摆根因；
-                     * Prefer KAD offgrid-fix / deepen² #113 Outcome B deferred weld）：
-                     * target = ego_d − llt_offset 只在 ref 法向与 lanelet 法向**同向**
-                     * 时成立。双向路返程半幅 / 掉头中段两者反平行，误差恰为 −2·llt_offset
-                     * （随自车偏离车道中心线性放大；实测掉头中段 target 扫到 +4.08 m，
-                     * 而该路车道中心只有 ±1.75/±5.25/±8.75/±12.25）。无新鲜 map_ref
-                     * （have_ref=false）时同样无有效参考系。两种情况一律走 A11 回退。
-                     * 判据取 ref 航向 vs lane 航向（几何量，掉头窗口内恒定）——不用
-                     * 自车航向，否则掉头中自车扫过阈值会让分支来回翻转。 */
                     const double lane_heading =
                         g.ego_heading - g.lane_match.llt_heading_err_rad;
                     const bool ref_frame_ok = have_ref &&
                         planning_coord::lane_ref_aligned(ego_ref_heading, lane_heading);
+                    const int lm_road = (g.lane_match.match_road_id >= 0)
+                                        ? g.lane_match.match_road_id
+                                        : g.lane_match.road_id;
+                    const bool lm_same_road = !point_model_ok || (lm_road == lat_road);
                     const bool lane_match_fresh =
-                        ref_frame_ok &&
+                        ref_frame_ok && lm_same_road &&
                         g.lane_match.valid &&
                         (g.lane_match.llt_id != 0) &&
                         (g.lane_match.last_us != 0) &&
                         (now_us - g.lane_match.last_us < 500000ULL) &&
                         (fabs(g.lane_match.llt_offset) <= max_lane_offset_m);
-                    const double llt_target_d = ego_lane_d - g.lane_match.llt_offset;
-                    if (lane_match_fresh &&
-                        planning_coord::is_lane_d_in_legal_band(
-                            llt_target_d, n_lanes, lane_w, side_offset)) {
-                        /* 真消费：不再经 nearest_lane / lane_center_offset 取整 */
-                        g.target_lane_offset = llt_target_d;
-                        /* committed 仅作诊断/滞回；横向目标已是 lanelet 中心 */
-                        const int cand_lane = planning_coord::nearest_lane(
-                            g.target_lane_offset, n_lanes, lane_w,
-                            own_side_only, side_offset);
-                        g.committed_lane_idx = planning_coord::hold_lane_index(
-                            ego_lane_d, cand_lane, g.committed_lane_idx,
-                            n_lanes, lane_w, side_offset);
-                        /* llt_s：map_ref 在时纵向由 project 提供；lanelet-only 时
-                         * 无 centerline 几何可投，保留权威 s 供 debug / 后续刀 */
-                        (void)g.lane_match.llt_s;
-                    } else {
-                        /* A11 fallback：匹配失效/超时/越界 → 网格中心启发式 */
-                        const int cand_lane = planning_coord::nearest_lane(
-                            ego_lane_d, n_lanes, lane_w, own_side_only, side_offset);
-                        g.committed_lane_idx = planning_coord::hold_lane_index(
-                            ego_lane_d, cand_lane, g.committed_lane_idx,
-                            n_lanes, lane_w, side_offset);
-                        g.target_lane_offset = lane_center_offset(
-                            g.committed_lane_idx, n_lanes, lane_w, g.road_oneway);
+
+                    double target = lat_lane_center(g.committed_lane_idx);
+                    bool used_lane_match = false;
+                    if (lane_match_fresh) {
+                        const double llt_target_d = ego_lane_d - g.lane_match.llt_offset;
+                        if (planning_coord::is_lane_d_in_legal_band(
+                                llt_target_d + lat_shift, lat_lc, lat_lw, lat_side_offset)) {
+                            const int llt_lane = planning_coord::nearest_lane(
+                                llt_target_d + lat_shift, lat_lc, lat_lw,
+                                own_side_only, lat_side_offset);
+                            const double llt_grid = lat_lane_center(llt_lane);
+                            /* 参考几何一致才采信：路口 fillet / 接缝处
+                             * lane_match 的 lanelet 中心与 map_ref 曲线不
+                             * 同一法系，差 >0.5m 时坚持网格中心。 */
+                            if (std::fabs(llt_target_d - llt_grid) <= 0.5) {
+                                target = llt_target_d;
+                                used_lane_match = true;
+                                g.committed_lane_idx = planning_coord::hold_lane_index(
+                                    ego_lane_d_raw, llt_lane, g.committed_lane_idx,
+                                    lat_lc, lat_lw, lat_side_offset);
+                            }
+                        }
                     }
-                    }  /* !ref_model_override */
-                    /* P1: 车道内微调绕行 (Nudge)：当感知可通行走廊新鲜、未堵死且前方 25m 内
-                     * 存在局部偏置障碍时，在当前车道安全余量内施加连续横向微调。 */
+                    g.target_lane_offset = target;
+                    (void)used_lane_match;
+                    /* P1: 车道内微调绕行 (Nudge) */
                     if (g.trav_valid && (now_us - g.trav_last_us < 1000000ULL) &&
                         !g.trav_blocked && g.trav_corridor_width_m >= 2.2 &&
                         g.trav_nearest_obs_x > 0.0 && g.trav_nearest_obs_x < 25.0 &&
@@ -2506,32 +2747,27 @@ protected:
                         double nudge_d = fmax(-0.55, fmin(0.55, g.trav_corridor_center_y));
                         double nudged = g.target_lane_offset + nudge_d;
                         if (planning_coord::is_lane_d_in_legal_band(
-                                nudged, n_lanes, lane_w, side_offset)) {
+                                nudged + lat_shift, lat_lc, lat_lw, lat_side_offset)) {
                             g.target_lane_offset = nudged;
                         }
                     }
-                    /* 阶段三硬约束：双向道路非掉头状态下，目标横向偏移**必须**
-                     * 在右半幅 (d <= -1.15)，禁止进入/贴近中心双黄线的左侧
-                     * （对向车道）。旧实现只在 target<=0 时 clamp；lane_match
-                     * 把 ego 放在左车道时 target=+1.75 直接放行 → 靠右行驶
-                     * 道路上逆行压黄线（600s park_to_park_city 在 riverfront
-                     * 2 车道段实测 ego 在左车道，road departure -2.5m）。 */
-                    if (!g.road_oneway &&
+                    /* 阶段三硬约束：双向道路非掉头目标不越中心双黄线 */
+                    if (!lat_oneway &&
                         !(g.has_behavior && g.current_behavior.command == BEH_U_TURN)) {
-                        g.target_lane_offset = std::min(g.target_lane_offset, -1.15);
+                        g.target_lane_offset =
+                            std::min(g.target_lane_offset, -1.15 - lat_shift);
                     }
                 }
                 if (g.plan_count % 200 == 0) {
                     LOG_WARN("planning", "[DBG_LC] pc=%d has_beh=%d cmd=%d tgt_lane=%d n_lanes=%d offset=%.2f ego_y=%.2f",
                             g.plan_count, g.has_behavior, (int)g.current_behavior.command,
-                            (int)g.current_behavior.target_lane_idx, n_lanes, g.target_lane_offset, g.ego_y);
+                            (int)g.current_behavior.target_lane_idx, lat_lc, g.target_lane_offset, g.ego_y);
                 }
             }
-
             /* W1: 用最新 target_lane_offset 构建目标车道中心参考线（lane_ref），
              * Frenet 参考线即目标车道中心（d=0）。无新鲜 map_ref 时 lane_ref_count=0，
              * 后续回退到 map_ref/直线逻辑。 */
-            build_lane_reference();
+            build_lane_reference(g.last_ref_topo_idx, g.committed_lane_idx);
 
             /* 规划轨迹 */
             TrajectoryPoint points[64];
@@ -3081,13 +3317,19 @@ protected:
                 /* ── Frenet→Cartesian 回填：用 (s, d) 沿参考路径映射回全局 x/y/heading/kappa ── */
                 double ref_h[64] = {};
                 bool ref_valid[64] = {};
+                double l_ref_off[64] = {};
+                double l_rel_lane_ref[64] = {};
                 const int hn = n_pts <= 64 ? n_pts : 64;
                 if (g.lane_ref_count >= 2) {
                     /* 双向路双黄线硬护栏：Frenet 横向避让/微调不得越过道路中心线
-                     * 闯入对向车道（media_1794984324367_caa80166 复盘）。 */
+                     * 闯入对向车道（media_1794984324367_caa80166 复盘）。
+                     * 逐点取 lane_ref 相对 map_ref 的偏移（接缝处路段模型会变，
+                     * 不能再用单一 target_lane_offset）。 */
                     for (int i = 0; i < hn; i++) {
+                        l_ref_off[i] = lane_ref_offset_at_s(
+                            (double)points[i].s, g.target_lane_offset);
                         points[i].l = (float)planning_coord::clamp_double_yellow_lateral(
-                            g.target_lane_offset, (double)points[i].l, g.road_oneway != 0);
+                            l_ref_off[i], (double)points[i].l, g.road_oneway != 0);
                     }
                 }
                 for (int i = 0; i < hn; i++) {
@@ -3102,16 +3344,17 @@ protected:
                         ref_valid[i] = true;
                     }
                 }
-                /* TrajectoryPoint.l 坐标系契约：control_node (find_road_center / ROAD_GUARD / target_py)
-                 * 期望 points[].l 和 g.lane_d 为相对于道路中心线（map_ref）的横向偏移。
-                 * 当使用 lane_ref 时，frenet_plan 的 d_out 和 frenet_to_cartesian 的输入 l
-                 * 是相对于目标车道中心线（lane_ref，d ≈ 0）。
-                 * 回填 Cartesian 坐标后，需将 points[].l 转为相对于道路中心的绝对横向偏移，
-                 * 保持与 control_node 的接口契约一致。 */
-                if (g.lane_ref_count >= 2) {
-                    for (int i = 0; i < hn; i++) {
-                        points[i].l = (float)(g.target_lane_offset + (double)points[i].l);
-                    }
+                /* TrajectoryPoint.l 坐标系契约（2026-12 起）：l 为相对 **lane_ref**
+                 * （目标车道中心参考线）的横向偏移 d_out（即 frenet 规划输出），
+                 * 不再叠加 l_ref_off 变成相对 map_ref 的绝对偏移。
+                 * control 的 query_ref_at 用 p - l·n̂ 重建 lane_ref 中心，再加
+                 * lookahead lane_d·n̂ 得目标点 = p_local + (d_out_look - d_out_local)n̂：
+                 * 既保留 0.5s 前视（变道/避障收敛），又不会在道路连接处把
+                 * 「本地 lane_ref 位置」与「前视点另一路段的绝对 offset」混加
+                 * （旧契约在 2→8 / 8→2 接缝导致 target 跳 1~10m）。 */
+                for (int i = 0; i < hn; i++) {
+                    l_rel_lane_ref[i] = (double)points[i].l;
+                    points[i].l = (float)l_rel_lane_ref[i];
                 }
                 /* 轨迹 heading 重构：内点用对称中心差分保留变道 dl/ds 倾角并消除弯道前向弦
                  * 偏置 `-ds/(2R)`；起终点用参考切线 `ref_h` 叠加邻点横向斜率。 */
@@ -3121,7 +3364,11 @@ protected:
                         tx[i] = (double)points[i].x;
                         ty[i] = (double)points[i].y;
                         ts[i] = (double)points[i].s;
-                        tl[i] = (double)points[i].l;
+                        /* 端点 heading 修正的 dl/ds 必须是相对 lane_ref 的偏移
+                         * （lane_ref 自身几何已把接缝 taper/车道中心曲率算进
+                         * ref_h 切线）；用含 l_ref_off 的绝对 l 会把 taper 斜率
+                         * 加两遍，端点 heading 偏 ~0.25rad → 接缝处 steer 甩动。 */
+                        tl[i] = l_rel_lane_ref[i];
                         th[i] = (double)points[i].heading;
                     }
                     planning_coord::refine_trajectory_headings(

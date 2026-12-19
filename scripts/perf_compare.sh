@@ -22,8 +22,10 @@ run_config() {
 
     echo "─── $name ($build_type) ───"
 
+    local strict_arg=""
+    [ -n "${KUN_STRICT_DEPS:-}" ] && strict_arg="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
     cmake -S "$ROOT" -B "$build_dir" \
-        -DCMAKE_BUILD_TYPE="$build_type" $extra_flags \
+        -DCMAKE_BUILD_TYPE="$build_type" $extra_flags $strict_arg \
         > /dev/null 2>&1
     cmake --build "$build_dir" --target flow_launcher -j$(nproc) 2>/dev/null
 

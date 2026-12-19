@@ -148,7 +148,7 @@
 - `scripts/demo.sh`
 - `src/flow_launcher.c`：读 pipeline，`dlopen` 加载 `NodePlugin`；多进程时 exec `flow_node_host`
 - `src/flow_node_host.c`：单节点宿主，`main` 的用法是 `flow_node_host <config_path> <node_name> [duration_sec]`
-- 进程表（六份，名字以文件为准）：`config/pipeline.json`、`config/pipeline_car.json`、`config/pipeline_manual.json`、`config/pipeline_sensor.json`、`config/pipeline_cortex.json`、`config/pipeline_windows.json`
+- 进程表（七份，名字以文件为准）：`config/pipeline.json`、`config/pipeline_car.json`、`config/pipeline_manual.json`、`config/pipeline_sensor.json`、`config/pipeline_cortex.json`、`config/pipeline_windows.json`、`config/pipeline_demo.json`（demo 专用档，A1 阶段与 `pipeline.json` 行为等价）
 
 ### 01　用 C 造一个对象
 
@@ -166,7 +166,7 @@
 - `src/flow_node_host.c`
 - `modules/adas_nodes/manual_drive_node.c`：`node_get_plugin` 返回填好的 `NodePlugin`（`manual_drive`）
 - `modules/adas_nodes/flowrec_node.c`：`NODE_PLUGIN_EXPORT` 的 `node_get_plugin` 返回填好的 `NodePlugin`（`flowrec`）。`src/plugins/example_process.c` 不是这份契约的示例，它导出的是 `get_process_interface`
-- 同 00b 的六份 `config/pipeline.json`、`config/pipeline_car.json`、`config/pipeline_manual.json`、`config/pipeline_sensor.json`、`config/pipeline_cortex.json`、`config/pipeline_windows.json`
+- 同 00b 的七份 `config/pipeline.json`、`config/pipeline_car.json`、`config/pipeline_manual.json`、`config/pipeline_sensor.json`、`config/pipeline_cortex.json`、`config/pipeline_windows.json`、`config/pipeline_demo.json`
 
 ### 03　注册中心与参数系统
 

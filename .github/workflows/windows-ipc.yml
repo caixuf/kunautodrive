@@ -22,6 +22,12 @@ on:
 permissions:
   contents: read
 
+# 依赖契约 strict 口径走环境变量全 job 生效：demo/evaluator 等间接链
+# 脚本经 KUN_STRICT_DEPS 转发，不靠先行 configure 的 CMakeCache 残留
+# （⑰ R7，gate 静态断言此 env 在场且无 OFF 覆盖）。
+env:
+  KUN_STRICT_DEPS: "ON"
+
 jobs:
   windows-ipc:
     runs-on: windows-latest
@@ -45,7 +51,8 @@ jobs:
           cmake -S . -B build-win -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DFLOWENGINE_ALLOW_NO_EIGEN=ON \
-            -DFLOW_BUILD_BOOK_EXAMPLES=OFF
+            -DFLOW_BUILD_BOOK_EXAMPLES=OFF \
+            -DKUN_STRICT_DEPS=ON
 
       - name: Build Win32 IPC tests
         shell: msys2 {0}

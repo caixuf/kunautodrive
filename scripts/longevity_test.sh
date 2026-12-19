@@ -28,7 +28,9 @@ echo "╚═══════════════════════�
 # Build if needed
 if [ ! -x "$BIN" ]; then
     echo "[build] Building..."
-    cmake -S "$ROOT" -B "$ROOT/build" -DCMAKE_BUILD_TYPE=Release > /dev/null 2>&1
+    STRICT_ARG=""
+    [ -n "${KUN_STRICT_DEPS:-}" ] && STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
+    cmake -S "$ROOT" -B "$ROOT/build" -DCMAKE_BUILD_TYPE=Release $STRICT_ARG > /dev/null 2>&1
     cmake --build "$ROOT/build" --target flow_launcher -j$(nproc) 2>/dev/null
 fi
 

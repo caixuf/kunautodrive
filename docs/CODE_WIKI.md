@@ -517,7 +517,7 @@ cmake --build build -j$(nproc)
 bash build.sh release
 ```
 
-CMake 查找 flowcoro 的顺序：`../flowcoro`（与本仓库同级）→ `build/_deps/flowcoro-src` → `third_party/flowcoro` → FetchContent `https://github.com/caixuf/flowcoro.git`（`main`）。离线或钉版本时：
+CMake 查找 flowcoro 的顺序：`-DKUN_FLOWCORO_SOURCE_DIR=<flowcoro 检出目录>`（显式，写错 configure 期报错）→ `../flowcoro` → `../flowcoro-main`（与本仓库同级）→ `<构建目录>/_deps/flowcoro-src`（本构建目录的 FetchContent 缓存，与构建目录叫什么名字无关）→ `third_party/flowcoro` → FetchContent `https://github.com/caixuf/flowcoro.git`（锁定 rev，见 CMakeLists `KUN_FLOWCORO_PINNED_REV`）。插件子项目候选链与主工程严格对齐，也认同名 `-DKUN_FLOWCORO_SOURCE_DIR`（或插件专属 `-DFLOWCORO_INCLUDE_DIR=<检出目录>/include`）；主构建把实际来源写进 `<构建目录>/kun_flowcoro_source.txt`，插件选的来源与之不一致会在 configure 期 FATAL 报偏斜，找不到同样报错并列出试过的路径。离线或钉版本时：
 
 ```bash
 git clone https://github.com/caixuf/flowcoro.git ../flowcoro

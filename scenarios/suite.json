@@ -277,6 +277,20 @@
       "file": "scenarios/valet_parking.json",
       "duration_s": 35,
       "enabled": true
+    },
+    {
+      "file": "scenarios/park_to_park_city.json",
+      "duration_s": 600,
+      "enabled": true,
+      "max_lane_offset_m": 1.75,
+      "baseline_tolerances": {
+        "stagnation_duration_s": {
+          "max_abs_increase": 30.0
+        },
+        "max_lane_error_m": {
+          "max_abs_increase": 1.5
+        }
+      }
     }
   ],
   "max_lane_offset_m": 1.65

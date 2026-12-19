@@ -18,9 +18,11 @@ run_sanitizer() {
     echo "  $name Build & Test"
     echo "══════════════════════════════════════════"
 
-    # Configure
+    # Configure（strict 经环境变量转发，与 build.sh 同口径）
+    local strict_arg=""
+    [ -n "${KUN_STRICT_DEPS:-}" ] && strict_arg="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
     cmake -B "$build_dir" -S "$PROJECT_DIR" \
-        "-D${flag}=ON" \
+        "-D${flag}=ON" $strict_arg \
         -DCMAKE_BUILD_TYPE=Debug \
         -DBUILD_TESTING=ON 2>&1 | tail -3
 

@@ -26,14 +26,35 @@ fi
 # ── 2. 确保节点插件已构建（独立 cmake 子项目） ────────────────
 if [ ! -f "$BUILD_DIR/lib/libflowsim_node.so" ]; then
     echo "INFO: node plugins missing — building modules/adas_nodes ..."
+    STRICT_ARG=""
+    [ -n "${KUN_STRICT_DEPS:-}" ] && STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
     cmake -B "$BUILD_DIR/modules/adas_nodes" -S "$ROOT/modules/adas_nodes" \
-          -DFLOWENGINE_BUILD="$BUILD_DIR" >/dev/null 2>&1 \
+          -DFLOWENGINE_BUILD="$BUILD_DIR" $STRICT_ARG >/dev/null 2>&1 \
         && cmake --build "$BUILD_DIR/modules/adas_nodes" -j"$(nproc)" >/dev/null 2>&1
     if [ ! -f "$BUILD_DIR/lib/libflowsim_node.so" ]; then
         echo "FAIL: could not build node plugins"
         exit 1
     fi
 fi
+
+# ── 2.5 pipeline 配置里的插件路径写死 build/lib，按实际 BUILD_DIR 重写 ──
+# 构建目录不叫 build 时（CI/独立目录验证），原配置会去不存在的 build/lib
+# dlopen，全部插件加载失败。生成临时配置，只改 library_path 前缀，
+# 其余相对路径仍从仓库根解析（与 quickstart.sh 的重写口径一致）。
+PIPELINE_TMP="$(mktemp /tmp/launcher_smoke_pipeline.XXXXXX.json)"
+ROOT="$ROOT" BUILD_DIR="$BUILD_DIR" PIPELINE_TMP="$PIPELINE_TMP" python3 - <<'PY'
+import json, os
+with open(os.path.join(os.environ["ROOT"], "config", "pipeline.json"),
+          encoding="utf-8") as f:
+    pipeline = json.load(f)
+for process in pipeline.get("processes", []):
+    lp = process.get("library_path")
+    if isinstance(lp, str) and lp.startswith("build/lib/"):
+        process["library_path"] = os.path.join(
+            os.environ["BUILD_DIR"], "lib", lp[len("build/lib/"):])
+with open(os.environ["PIPELINE_TMP"], "w", encoding="utf-8") as f:
+    json.dump(pipeline, f)
+PY
 
 # ── 3. 运行 launcher 一小段时间 ───────────────────────────────
 # 外层 timeout 是安全网（节点插件构建后 8 节点按 300ms 错峰加载 + DURATION 运行
@@ -49,7 +70,7 @@ loaded_before=${loaded_before:-0}
 echo "INFO: running flow_launcher (duration=${DURATION}s) ..."
 # -k: launcher's SIGTERM handler may itself block on a wedged node thread;
 # without a hard kill, `timeout` can wait forever and CTest reports Timeout.
-timeout -k 5s 90 "$BUILD_DIR/bin/flow_launcher" config/pipeline.json --duration "$DURATION" \
+timeout -k 5s 90 "$BUILD_DIR/bin/flow_launcher" "$PIPELINE_TMP" --duration "$DURATION" \
     > "$LOG" 2>&1
 rc=$?
 
@@ -85,10 +106,10 @@ fi
 if [ $fail -ne 0 ]; then
     echo "───── launcher log tail ─────"
     tail -30 "$LOG"
-    rm -f "$LOG"
+    rm -f "$LOG" "$PIPELINE_TMP"
     exit 1
 fi
 
 echo "PASS: flow_launcher integration smoke test"
-rm -f "$LOG"
+rm -f "$LOG" "$PIPELINE_TMP"
 exit 0

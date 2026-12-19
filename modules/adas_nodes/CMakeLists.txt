@@ -19,9 +19,16 @@ enable_testing()
 # modules/adas_nodes/ 从项目根向上三级: modules/adas_nodes -> modules -> root
 get_filename_component(FLOW_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 
-# 允许外部传入 build 目录（主项目 build）
+# 允许外部传入 build 目录（主项目 build）。不传时默认 ${FLOW_ROOT}/build ——
+# 保留默认是为不破坏 build.sh/CI 老路径，但必须 WARNING 明示：主构建目录
+# 不叫 build 时，这个默认值会静默指向旧构建，插件会链错版 libflowengine_core。
 if(NOT DEFINED FLOWENGINE_BUILD)
     set(FLOWENGINE_BUILD "${FLOW_ROOT}/build")
+    message(WARNING
+        "FLOWENGINE_BUILD not set — defaulting to ${FLOWENGINE_BUILD}. "
+        "If the main project was built in a differently named directory, "
+        "pass -DFLOWENGINE_BUILD=<main build dir> explicitly, otherwise "
+        "plugins link against whatever stale build happens to sit there.")
 else()
     # 确保 FLOWENGINE_BUILD 是绝对路径，避免相对路径被 CMake 解析为子项目源目录下的相对路径
     get_filename_component(FLOWENGINE_BUILD "${FLOWENGINE_BUILD}" ABSOLUTE BASE_DIR "${FLOW_ROOT}")
@@ -30,9 +37,11 @@ endif()
 message(STATUS "FlowEngine root:  ${FLOW_ROOT}")
 message(STATUS "FlowEngine build: ${FLOWENGINE_BUILD}")
 
-# D2-03 Prefer A: Lanelet2 standalone (core/io/projection)
-include(${FLOW_ROOT}/cmake/Lanelet2Standalone.cmake)
-kun_add_lanelet2()
+# 依赖契约（记录对账/pin 校验/strict/opt-out）：与主工程共用单源定义。
+# KUN_BUILD_ROLE=plugins 让 Lanelet2Standalone 知道自己在插件侧，需要与
+# 主构建记录对账（主侧只落盘）。
+set(KUN_BUILD_ROLE "plugins")
+include(${FLOW_ROOT}/cmake/KunDepContract.cmake)
 
 # Phase 6: Jolt Physics standalone 3D rigid-body backend
 include(${FLOW_ROOT}/cmake/JoltPhysics.cmake)
@@ -53,21 +62,122 @@ if(WIN32)
 endif()
 
 # ── 头文件目录 ────────────────────────────────────────────────
-# flowcoro 路径优先级：1. 同级目录本地仓库 2. third_party 3. FetchContent下载
-set(_FLOWCORO_INCLUDE_CANDIDATES
-    "${FLOW_ROOT}/../flowcoro/include"
-    "${FLOW_ROOT}/../flowcoro-main/include"
-    "${FLOW_ROOT}/third_party/flowcoro/include"
-    "${FLOWENGINE_BUILD}/_deps/flowcoro-src/include"
-)
-set(FLOWCORO_INCLUDE_DIR "")
-foreach(_cand IN LISTS _FLOWCORO_INCLUDE_CANDIDATES)
-    if(EXISTS "${_cand}/flowcoro/rt_executor.h")
-        set(FLOWCORO_INCLUDE_DIR "${_cand}")
-        message(STATUS "flowcoro include: ${_cand}")
-        break()
+# flowcoro 查找顺序与主工程 CMakeLists 严格对齐（同一顺序同一集合）：
+#   0. -DKUN_FLOWCORO_SOURCE_DIR=<检出目录>（与主工程同名变量，取其 include/）
+#   0b. -DFLOWCORO_INCLUDE_DIR=<检出目录>/include（插件专属显式覆盖）
+#   1. ../flowcoro/include  2. ../flowcoro-main/include
+#   3. ${FLOWENGINE_BUILD}/_deps/flowcoro-src/include（主构建 FetchContent 缓存）
+#   4. third_party/flowcoro/include
+# 选定后与主构建落盘的 ${FLOWENGINE_BUILD}/kun_flowcoro_source.txt 对账
+# （source+rev+dirty）：记录缺失/来源不一致/内容已变 = ABI 偏斜风险，
+# FATAL 不许静默；显式 opt-out 见 KUN_ALLOW_UNVERIFIED_DEPS。
+# 找不到也必须 configure 期报错，绝不静默空 include 推迟到编译期。
+set(KUN_FLOWCORO_SOURCE_DIR "" CACHE PATH
+    "Explicit flowcoro source tree (same variable as the main project); empty = auto-detect")
+set(FLOWCORO_INCLUDE_DIR "" CACHE PATH
+    "Explicit flowcoro include dir (must contain flowcoro/rt_executor.h); empty = auto-detect")
+set(_FLOWCORO_SELECTED_SRC "")
+set(_FLOWCORO_ORIGIN "")
+# 双显式变量同时给且指向不同树 = 配置自相矛盾，直接报冲突并指明清哪个；
+# 指向同一棵树则明示冗余。旧行为是 KUN_FLOWCORO_SOURCE_DIR 静默优先，
+# FLOWCORO_INCLUDE_DIR 被吞，用户以为自己指的那棵生效了。
+if(KUN_FLOWCORO_SOURCE_DIR AND FLOWCORO_INCLUDE_DIR)
+    get_filename_component(_kun_fc_a "${KUN_FLOWCORO_SOURCE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    get_filename_component(_kun_fc_b_inc "${FLOWCORO_INCLUDE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    get_filename_component(_kun_fc_b "${_kun_fc_b_inc}" DIRECTORY)
+    get_filename_component(_kun_fc_a_real "${_kun_fc_a}" REALPATH)
+    get_filename_component(_kun_fc_b_real "${_kun_fc_b}" REALPATH)
+    if(NOT _kun_fc_a_real STREQUAL _kun_fc_b_real)
+        message(FATAL_ERROR
+            "Conflicting explicit flowcoro overrides: "
+            "KUN_FLOWCORO_SOURCE_DIR='${_kun_fc_a_real}' vs "
+            "FLOWCORO_INCLUDE_DIR='${_kun_fc_b_inc}' (source "
+            "'${_kun_fc_b_real}'). They must name the same flowcoro tree; "
+            "clear one with -DKUN_FLOWCORO_SOURCE_DIR= or "
+            "-DFLOWCORO_INCLUDE_DIR= (empty), or delete CMakeCache.txt in "
+            "the plugin build dir if a stale cache entry is the culprit.")
     endif()
-endforeach()
+    message(STATUS
+        "flowcoro explicit overrides agree (KUN_FLOWCORO_SOURCE_DIR and "
+        "FLOWCORO_INCLUDE_DIR both name ${_kun_fc_a_real}); one is redundant.")
+endif()
+if(KUN_FLOWCORO_SOURCE_DIR)
+    get_filename_component(KUN_FLOWCORO_SOURCE_DIR "${KUN_FLOWCORO_SOURCE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    if(NOT EXISTS "${KUN_FLOWCORO_SOURCE_DIR}/include/flowcoro/rt_executor.h"
+       OR NOT EXISTS "${KUN_FLOWCORO_SOURCE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR
+            "KUN_FLOWCORO_SOURCE_DIR='${KUN_FLOWCORO_SOURCE_DIR}' does not contain "
+            "include/flowcoro/rt_executor.h + CMakeLists.txt. Point it at a flowcoro "
+            "checkout, or clear it to auto-detect: re-run with "
+            "-DKUN_FLOWCORO_SOURCE_DIR= (empty) or delete CMakeCache.txt in the "
+            "plugin build dir (a stale cache entry keeps failing every reconfigure).")
+    endif()
+    set(_FLOWCORO_SELECTED_SRC "${KUN_FLOWCORO_SOURCE_DIR}")
+    set(_FLOWCORO_ORIGIN "explicit KUN_FLOWCORO_SOURCE_DIR")
+elseif(FLOWCORO_INCLUDE_DIR)
+    get_filename_component(FLOWCORO_INCLUDE_DIR "${FLOWCORO_INCLUDE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    get_filename_component(_FLOWCORO_SELECTED_SRC "${FLOWCORO_INCLUDE_DIR}" DIRECTORY)
+    if(NOT EXISTS "${FLOWCORO_INCLUDE_DIR}/flowcoro/rt_executor.h"
+       OR NOT EXISTS "${_FLOWCORO_SELECTED_SRC}/CMakeLists.txt")
+        message(FATAL_ERROR
+            "FLOWCORO_INCLUDE_DIR='${FLOWCORO_INCLUDE_DIR}' does not contain "
+            "flowcoro/rt_executor.h with a CMakeLists.txt in its parent. Point it "
+            "at a flowcoro checkout's include/ directory, or clear it to "
+            "auto-detect: re-run with -DFLOWCORO_INCLUDE_DIR= (empty) or delete "
+            "CMakeCache.txt in the plugin build dir.")
+    endif()
+    set(_FLOWCORO_ORIGIN "explicit FLOWCORO_INCLUDE_DIR")
+else()
+    # 候选链单源在 KunDepContract.cmake，与主工程共用同一函数。
+    kun_dep_flowcoro_candidates(_FLOWCORO_SRC_CANDIDATES
+        "${FLOW_ROOT}" "${FLOWENGINE_BUILD}")
+    foreach(_cand IN LISTS _FLOWCORO_SRC_CANDIDATES)
+        kun_dep_flowcoro_tree_ok("${_cand}" _cand_ok)
+        if(_cand_ok)
+            set(_FLOWCORO_SELECTED_SRC "${_cand}")
+            set(_FLOWCORO_ORIGIN "auto-detect")
+            break()
+        endif()
+    endforeach()
+    if(NOT _FLOWCORO_SELECTED_SRC)
+        string(REPLACE ";" "\n  " _FLOWCORO_TRIED "${_FLOWCORO_SRC_CANDIDATES}")
+        message(FATAL_ERROR
+            "flowcoro headers not found. Tried (each must contain "
+            "include/flowcoro/rt_executor.h + CMakeLists.txt):\n  ${_FLOWCORO_TRIED}\n"
+            "Build the main project first and pass -DFLOWENGINE_BUILD=<main build dir> "
+            "(flowcoro is fetched into <main build dir>/_deps/flowcoro-src), clone "
+            "flowcoro next to this repo, or set "
+            "-DKUN_FLOWCORO_SOURCE_DIR=<flowcoro checkout>. If a stale cache "
+            "points at a deleted tree, re-run with -DKUN_FLOWCORO_SOURCE_DIR= "
+            "-DFLOWCORO_INCLUDE_DIR= (empty) or delete CMakeCache.txt.")
+    endif()
+endif()
+get_filename_component(_FLOWCORO_SELECTED_REAL "${_FLOWCORO_SELECTED_SRC}" REALPATH)
+set(FLOWCORO_INCLUDE_DIR "${_FLOWCORO_SELECTED_REAL}/include")
+
+# 主/插件来源一致性校验（偏斜 = 硬错误）：主构建把 source+rev+dirty 落盘
+# 到 kun_flowcoro_source.txt，插件在此对账 —— 记录缺失（老主构建/FLOWENGINE_BUILD
+# 指错）FATAL 不许 WARNING 放行，同路径被 pull/改脏 rev/dirty 对不上也 FATAL。
+# 唯一放行口是显式 -DKUN_ALLOW_UNVERIFIED_DEPS=ON（本地联调，WARNING
+# 明示未校验）。pin 不符 WARNING 明示未用锁定版，strict 时 FATAL。
+kun_dep_git_state("${_FLOWCORO_SELECTED_REAL}" _FLOWCORO_REV _FLOWCORO_DIRTY _FLOWCORO_CONTENT)
+kun_dep_verify_against_record("flowcoro"
+    "${FLOWENGINE_BUILD}/kun_flowcoro_source.txt"
+    "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}" "${_FLOWCORO_DIRTY}"
+    "${_FLOWCORO_CONTENT}" "${KUN_FLOWCORO_PINNED_REV}")
+kun_dep_check_pin("flowcoro" "${_FLOWCORO_SELECTED_REAL}" "${_FLOWCORO_REV}"
+    "${_FLOWCORO_DIRTY}" "${KUN_FLOWCORO_PINNED_REV}" "${FLOWENGINE_BUILD}/_deps")
+message(STATUS "flowcoro include: ${FLOWCORO_INCLUDE_DIR} [${_FLOWCORO_ORIGIN}] rev=${_FLOWCORO_REV} dirty=${_FLOWCORO_DIRTY} pinned=${KUN_FLOWCORO_PINNED_REV}")
+
+# D2-03 Prefer A: Lanelet2 standalone (core/io/projection)。放在 flowcoro
+# 对账之后：记录类错误先报 flowcoro（根因更常见），Lanelet2 再与主构建
+# kun_lanelet2_source.txt 对账 enabled/source/rev。
+include(${FLOW_ROOT}/cmake/Lanelet2Standalone.cmake)
+kun_add_lanelet2()
 
 include_directories(
     ${FLOW_ROOT}/include
@@ -206,7 +316,39 @@ if(CJSON_FOUND)
         include_directories("${FLOWENGINE_BUILD}/_cjson_include")
     endif()
 else()
-    message(WARNING "cJSON not found — node plugins may fail at dlopen due to undefined cJSON symbols")
+    # R9 fail-closed：cJSON 缺失此前只 WARNING，插件编得过、dlopen
+    # 才爆 undefined symbol。主构建必有 cJSON（系统或 FetchContent），
+    # 插件找不到即 FLOWENGINE_BUILD 指错或主构建未 configure。
+    if(KUN_DEP_ALLOW_UNVERIFIED)
+        message(WARNING "cJSON not found — node plugins may fail at dlopen due to undefined cJSON symbols (UNVERIFIED opt-out)")
+    else()
+        message(FATAL_ERROR
+            "cJSON not found for node plugins: neither system libcjson "
+            "nor ${FLOWENGINE_BUILD}/lib/libcjson.a. Re-run the main "
+            "project configure or pass -DFLOWENGINE_BUILD=<main build "
+            "dir>; local plugin-only iteration may pass "
+            "-DKUN_ALLOW_UNVERIFIED_DEPS=ON.")
+    endif()
+endif()
+if(CJSON_FOUND)
+    # 版本 + 来源对账（R9）：与主构建 kun_cjson_source.txt 比
+    # source+version，偏斜 FATAL。include 目录口径与主侧一致：
+    # 系统 pkg-config 首个 include，或 FetchContent wrapper 目录。
+    if(CJSON_INCLUDE_DIRS)
+        list(GET CJSON_INCLUDE_DIRS 0 _CJSON_INC0)
+    else()
+        set(_CJSON_INC0 "${FLOWENGINE_BUILD}/_cjson_include")
+    endif()
+    kun_dep_parse_cjson_version("${_CJSON_INC0}/cjson/cJSON.h" _CJSON_VERSION)
+    if(_CJSON_VERSION STREQUAL "unknown" AND CJSON_VERSION)
+        set(_CJSON_VERSION "${CJSON_VERSION}")
+    endif()
+    kun_dep_check_version("cJSON" "${_CJSON_VERSION}"
+        "${KUN_CJSON_PINNED_VERSION}" "plugin selection")
+    get_filename_component(_CJSON_REAL "${_CJSON_INC0}" REALPATH)
+    kun_dep_verify_version_record("cJSON"
+        "${FLOWENGINE_BUILD}/kun_cjson_source.txt"
+        "${_CJSON_REAL}" "${_CJSON_VERSION}")
 endif()
 
 # ── 编译选项 ──────────────────────────────────────────────────
@@ -493,9 +635,24 @@ endif()
 # without downloading) — so a machine WITH libeigen3-dev installed still fell
 # back to "no Eigen". Now we probe all four sources.
 set(_EIGEN_INC "")
+set(KUN_EIGEN_SOURCE_DIR "" CACHE PATH
+    "Explicit Eigen source tree (must contain Eigen/Core); empty = auto-detect")
+if(KUN_EIGEN_SOURCE_DIR)
+    get_filename_component(KUN_EIGEN_SOURCE_DIR "${KUN_EIGEN_SOURCE_DIR}"
+        ABSOLUTE BASE_DIR "${FLOW_ROOT}")
+    if(NOT EXISTS "${KUN_EIGEN_SOURCE_DIR}/Eigen/Core")
+        message(FATAL_ERROR
+            "KUN_EIGEN_SOURCE_DIR='${KUN_EIGEN_SOURCE_DIR}' does not "
+            "contain Eigen/Core. Clear it to auto-detect: "
+            "-DKUN_EIGEN_SOURCE_DIR= (empty) or delete CMakeCache.txt.")
+    endif()
+    set(_EIGEN_INC "${KUN_EIGEN_SOURCE_DIR}")
+    message(STATUS "Eigen found (explicit KUN_EIGEN_SOURCE_DIR): ${_EIGEN_INC}")
+endif()
+if(NOT _EIGEN_INC)
 find_package(Eigen3 3.3 QUIET NO_MODULE)
 if(Eigen3_FOUND AND Eigen3_INCLUDE_DIRS)
-    set(_EIGEN_INC "${Eigen3_INCLUDE_DIRS}")
+    list(GET Eigen3_INCLUDE_DIRS 0 _EIGEN_INC)
     message(STATUS "Eigen found (system, find_package): ${_EIGEN_INC}")
 elseif(EXISTS "${FLOWENGINE_BUILD}/_deps/eigen-src/Eigen/Core")
     set(_EIGEN_INC "${FLOWENGINE_BUILD}/_deps/eigen-src")
@@ -509,7 +666,19 @@ elseif(EXISTS "/usr/include/eigen3/Eigen/Core")
 elseif(EXISTS "/usr/local/include/eigen3/Eigen/Core")
     set(_EIGEN_INC "/usr/local/include/eigen3")
     message(STATUS "Eigen found (system /usr/local/include/eigen3): ${_EIGEN_INC}")
+endif()
+endif()
+if(_EIGEN_INC)
+    kun_dep_parse_eigen_version("${_EIGEN_INC}" _EIGEN_VERSION)
+    kun_dep_check_version("Eigen" "${_EIGEN_VERSION}"
+        "${KUN_EIGEN_PINNED_VERSION}" "plugin selection")
+    get_filename_component(_EIGEN_REAL "${_EIGEN_INC}" REALPATH)
+    kun_dep_verify_version_record("Eigen"
+        "${FLOWENGINE_BUILD}/kun_eigen_source.txt"
+        "${_EIGEN_REAL}" "${_EIGEN_VERSION}")
 elseif(FLOWENGINE_ALLOW_NO_EIGEN)
+    kun_dep_verify_version_record("Eigen"
+        "${FLOWENGINE_BUILD}/kun_eigen_source.txt" "" "none")
     message(WARNING
         "Eigen NOT found but FLOWENGINE_ALLOW_NO_EIGEN=ON — planning_node builds "
         "in fallback mode (lane-keep-only; ego will never change lanes). "

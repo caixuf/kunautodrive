@@ -46,17 +46,38 @@ if [ "$PACKAGE_MODE" = true ]; then
     PREFIX="$STAGE_DIR/$RELEASE_NAME"
 fi
 
+# 构建/安装日志落临时文件：成功保持安静，失败把尾部打出来——strict
+# 拦截（pin 不符等）只见非零退出不见 FATAL 文案，发布人无从判断。
+DEPLOY_LOG="$(mktemp /tmp/kun_deploy.XXXXXX.log)"
+trap 'rm -f "$DEPLOY_LOG"; [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"' EXIT
+run_logged() {
+    local rc=0
+    "$@" > "$DEPLOY_LOG" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "FAILED (rc=$rc): $*" >&2
+        echo "--- last 50 lines of output ---" >&2
+        tail -n 50 "$DEPLOY_LOG" >&2
+        exit "$rc"
+    fi
+}
+
 echo "[1/4] Building..."
-cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCMAKE_INSTALL_PREFIX="$PREFIX" > /dev/null 2>&1
-cmake --build "$BUILD_DIR" -j$(nproc) 2>/dev/null
-cmake -S "$ROOT/modules/adas_nodes" -B "$NODES_BUILD_DIR" \
+# 发布路径依赖契约：默认 strict（pin+clean），与 CI 同口径；确需本地
+# 联调 sibling 检出时显式 KUN_STRICT_DEPS=OFF 覆盖，不许静默未校验发布。
+# export 成环境变量：KunDepContract 的 env/cache 对账靠它在场，任何
+# 形态把 cache 里的 strict 覆盖掉都会在 configure 当场 FATAL。
+export KUN_STRICT_DEPS="${KUN_STRICT_DEPS:-ON}"
+STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
+run_logged cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCMAKE_INSTALL_PREFIX="$PREFIX" "$STRICT_ARG"
+run_logged cmake --build "$BUILD_DIR" -j$(nproc)
+run_logged cmake -S "$ROOT/modules/adas_nodes" -B "$NODES_BUILD_DIR" \
     -DFLOWENGINE_BUILD="$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-    -DCMAKE_INSTALL_PREFIX="$PREFIX" > /dev/null 2>&1
-cmake --build "$NODES_BUILD_DIR" -j$(nproc) 2>/dev/null
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" "$STRICT_ARG"
+run_logged cmake --build "$NODES_BUILD_DIR" -j$(nproc)
 echo "[2/4] Installing..."
-cmake --install "$BUILD_DIR" 2>/dev/null
-cmake --install "$NODES_BUILD_DIR" 2>/dev/null
+run_logged cmake --install "$BUILD_DIR"
+run_logged cmake --install "$NODES_BUILD_DIR"
 if $STRIP; then echo "[3/4] Stripping..."; find "$PREFIX/bin" "$PREFIX/lib" -type f -executable -o -name "*.so" | xargs strip 2>/dev/null || true; else echo "[3/4] Skipping strip"; fi
 echo "[4/4] Environment..."
 cat > "$PREFIX/${PRODUCT_ID}.env" << EOF

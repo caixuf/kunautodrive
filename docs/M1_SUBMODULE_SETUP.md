@@ -17,7 +17,7 @@
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFLOWENGINE_FETCH_LANELET2=ON
 cmake --build build -j"$(nproc)"
 FLOWENGINE_FETCH_LANELET2=ON bash build.sh release   # build.sh 会把开关转给插件子项目
-# 验证：configure 输出应出现 "Lanelet2 source: …/build/_deps/lanelet2-src"，
+# 验证：configure 输出应出现 "Lanelet2 source: …/<构建目录>/_deps/lanelet2-src"，
 #      且不再出现 "Lanelet2 source not found" 那条 WARNING
 
 # 路 2（离线 / 要锁版本）：手动放源码
@@ -72,8 +72,11 @@ Lanelet2 运行时依赖（上游 README + 本仓库 `cmake/Lanelet2Standalone.c
 | 候选链查 `include/LaneletMap.h` | 查 `lanelet2_core/include/lanelet2_core/LaneletMap.h` | 上游真实布局是这样；旧草图的路径少一层、永远命中不了 |
 | 找不到就联网 clone | **显式开关** `FLOWENGINE_FETCH_LANELET2`（默认 OFF）才联网 | configure 期联网是本仓库刻意避免的失败形态（2026-10-22 三个 CI job 齐红那次，见 `ci-eigen-gate`）；默认走"源码缺失 → 编译期关闭真 ID 路径" |
 
-候选链（三级，`kun_find_lanelet2_src()`）：`third_party/lanelet2` → `build/_deps/lanelet2-src`
-（FetchContent 缓存，插件 configure 会命中它、不重复拉）→ 开关打开时联网拉 master。
+候选链（`kun_find_lanelet2_src()`）：`-DKUN_LANELET2_SOURCE_DIR=<Lanelet2 检出目录>`
+（显式，写错 configure 期报错）→ `third_party/lanelet2` → `<本构建目录>/_deps/lanelet2-src`
+→ `<主构建目录>/_deps/lanelet2-src`（`FLOWENGINE_BUILD` 指向处，插件 configure 命中它、
+不重复拉）→ 开关打开时联网拉 master。候选路径锚定构建目录而非写死的源码树 `build/`，
+所以构建目录叫什么名字都自洽。
 
 **CI 现状**：不开开关 → 编译期关闭真 ID 路径（`flowsim` 用合成 `llt_id`，行为正确）。
 要进 CI 覆盖真 ID 路径，需先给 CI 装 `libpugixml-dev` + `libgeographiclib-dev`，并接受

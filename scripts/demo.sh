@@ -2,11 +2,11 @@
 # =============================================================================
 # KunAutoDrive Demo — 一键演示脚本 (v2 — 配置驱动插件架构)
 #
-# 使用 flow_launcher + pipeline.json 启动全链路节点插件。
+# 使用 flow_launcher + pipeline_demo.json（默认 demo 档；FLOW_PIPELINE 可覆盖）启动全链路节点插件。
 # 主流程不再自动弹浏览器（WSL/无头环境）；仅 --replay 模式会自动打开仪表盘。
 #
 # 用法:
-#   bash scripts/demo.sh              # 默认 15 秒，dlopen 单进程模式
+#   bash scripts/demo.sh              # 默认旗舰场景 park_to_park_city（自动按场景 duration_s=600s 限时），dlopen 单进程模式
 #   bash scripts/demo.sh 30           # 30 秒演示
 #   bash scripts/demo.sh --multi      # fork+exec 多进程模式
 #   bash scripts/demo.sh --manual     # 游戏模式：终端 WASD 键盘直接驾驶 ego
@@ -206,7 +206,8 @@ MANUAL_MODE=false
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT/build"
 LAUNCHER_BIN="$BUILD_DIR/bin/flow_launcher"
-PIPELINE="${FLOW_PIPELINE:-$ROOT/config/pipeline.json}"
+# 默认用 demo 专用档（A3 高阶档落点）；FLOW_PIPELINE 仍可覆盖。
+PIPELINE="${FLOW_PIPELINE:-$ROOT/config/pipeline_demo.json}"
 BAG_FILE="/tmp/flow_demo_$(date +%Y%m%d_%H%M%S).bag"
 
 while [ $# -gt 0 ]; do
@@ -227,7 +228,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# ── Manual mode: 用 pipeline_manual.json 替代默认 pipeline.json ──
+# ── Manual mode: 用 pipeline_manual.json 替代默认 pipeline_demo.json ──
 # 游戏模式：删除 planning/control/safety_control/inference，新增 manual_drive
 # 节点（终端 WASD 键盘 → control/cmd）。flowsim 无感知地消费 manual_drive
 # 发布的 ControlCmd 驱动 ego。--manual 与 --scenario 可组合使用。
@@ -235,15 +236,15 @@ if [ "$MANUAL_MODE" = true ]; then
   PIPELINE="$ROOT/config/pipeline_manual.json"
 fi
 
-# ── Scenario override: patch pipeline.json's scenario_file ──
-# 未指定 --scenario 时用 DEFAULT_SCENARIO（旗舰场景），patch 进临时 pipeline.json。
+# ── Scenario override: patch pipeline_demo.json's scenario_file ──
+# 未指定 --scenario 时用 DEFAULT_SCENARIO（旗舰场景），patch 进临时 pipeline_demo.json。
 # --manual 模式下 patch 基底换成 pipeline_manual.json（flowsim 仍读 scenario_file）。
 if [ "$MANUAL_MODE" = true ]; then
   PIPELINE_ORIG="$ROOT/config/pipeline_manual.json"
 else
   # FLOW_PIPELINE 允许外部注入自定义 pipeline（如 learning_loop.py 换 inference
   # model_path 做影子评估），scenario patch 以它为基底而不是覆盖它。
-  PIPELINE_ORIG="${FLOW_PIPELINE:-$ROOT/config/pipeline.json}"
+  PIPELINE_ORIG="${FLOW_PIPELINE:-$ROOT/config/pipeline_demo.json}"
 fi
 PIPELINE_TMP=""
 cleanup_pipeline_tmp() {
@@ -389,13 +390,18 @@ elif [ -n "$BUILD_LOCK" ] && command -v flock >/dev/null 2>&1; then
   flock 9
 fi
 if [ "$SKIP_BUILD" != "1" ]; then
-  if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
+  # 依赖契约 strict 转发（与 build.sh 同口径）：KUN_STRICT_DEPS 环境变量
+  # 同时传主构建与插件，CI 里 demo.sh 不再靠 CMakeCache 残留 strict；
+  # 本地未设环境变量时不传，sibling 联调口径不变。
+  STRICT_ARG=""
+  [ -n "${KUN_STRICT_DEPS:-}" ] && STRICT_ARG="-DKUN_STRICT_DEPS=${KUN_STRICT_DEPS}"
+  if [ ! -f "$BUILD_DIR/CMakeCache.txt" ] || [ -n "$STRICT_ARG" ]; then
     echo "  First build, this may take a moment..."
     # 仅 Linux 强制 gcc（项目在 Ubuntu/CI 上以 gcc 为准）；macOS 无 gcc，用系统
     # 默认 Apple clang（C++20 协程 -std=c++20 原生支持，无需 -fcoroutines）。
     CC_ARG=""
     [ "$(uname -s)" = "Linux" ] && CC_ARG="-DCMAKE_C_COMPILER=gcc"
-    cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release $CC_ARG > /dev/null 2>&1
+    cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release $CC_ARG $STRICT_ARG > /dev/null 2>&1
   fi
 
   # 确定构建目标：flow_launcher、flow_node_host、flowmond 为核心目标；
@@ -425,7 +431,7 @@ if [ -f /usr/local/include/onnxruntime/onnxruntime_cxx_api.h ] || \
     echo "    ONNX Runtime detected — enabling HAVE_ONNXRUNTIME"
 fi
 ADAS_CFG_LOG=$(cmake -B "$BUILD_DIR/modules/adas_nodes" -S "$ROOT/modules/adas_nodes" \
-  -DFLOWENGINE_BUILD="$BUILD_DIR" $ONNX_FLAG 2>&1)
+  -DFLOWENGINE_BUILD="$BUILD_DIR" $ONNX_FLAG $STRICT_ARG 2>&1)
 ADAS_CFG_STATUS=$?
 if [ $ADAS_CFG_STATUS -ne 0 ]; then
   echo "$ADAS_CFG_LOG"
@@ -678,9 +684,100 @@ PY
 TAIL_BEH_PID=$!
 record_pid "$TAIL_BEH_PID" beh_log_watcher
 
-echo "  ┌─ FlowSim ─→ Perception ─→ Behavior ─→ Planning ─→ Control ┐"
-echo "  │  dynamics      DBSCAN        SM        Frenet       PID      │"
-echo "  └──────────────────────────────────────────────────────────────┘"
+# ── 栈行：按生效配置生成，不硬编码 ──────────────────────────
+# 口径铁律：横幅必须与实跑一致。物理/感知/控制标签一律从 pipeline JSON 读；
+# MPC 开关读 ltv_mpc_enable（control_node.cpp:1577 的真键，mpc_horizon 是死配置）。
+# 感知源标签（GT/SENSOR）由渲染器的 perception_source() 独家给出——demo.sh 不自己
+# 解析 perception.mode，否则节点默认值一改，横幅与状态栏的标签就会打架。
+PERC_SRC="$(python3 - "$PIPELINE" "$ROOT/tools/demo_status_panel.py" 2>/dev/null <<'PY'
+import importlib.util, json, sys
+try:
+    spec = importlib.util.spec_from_file_location("demo_status_panel", sys.argv[2])
+    panel = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(panel)
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+print(panel.perception_source(cfg))
+PY
+)" || true
+[ -n "$PERC_SRC" ] || PERC_SRC="GT"
+# 终端宽度：tput cols 与 COLUMNS 取较大者。stdout 非 tty 时 tput 只报 terminfo
+# 默认值（通常 80），而 bash 交互式 shell 设置的 COLUMNS 未必导出给子进程——
+# 只看 tput 会把 200 列终端当成 80 列，状态行被过度截断。COLUMNS 只在纯数字时
+# 才参与比较；两边都拿不到合法值时仍回落到 120。
+TERM_COLS="$(tput cols 2>/dev/null || echo '')"
+case "$TERM_COLS" in ''|*[!0-9]*) TERM_COLS='' ;; esac
+_cols_env="${COLUMNS:-}"
+case "$_cols_env" in ''|*[!0-9]*) _cols_env='' ;; esac
+if [ -n "$_cols_env" ]; then
+  if [ -z "$TERM_COLS" ] || [ "$(( 10#$_cols_env ))" -gt "$(( 10#$TERM_COLS ))" ]; then
+    TERM_COLS="$_cols_env"
+  fi
+fi
+case "$TERM_COLS" in ''|*[!0-9]*) TERM_COLS=120 ;; esac
+
+# ── 状态行的宽度预算 ────────────────────────────────────────────
+# 渲染器只知道自己输出的那段内容有多宽，不知道外面还套着固定前缀和末尾空格；
+# 把整行终端宽原样交给它，窄终端下状态行会超出终端宽而折行（spec §4.2
+# 「不让终端悄悄折行」），可选字段（mpc=off / bus max）也会被挤掉。
+# 所以先把固定开销量出来，只把剩下的宽度交给渲染器。
+#
+# 开销 = 前缀 + 末尾，按「显示列数」与「UTF-8 字节数」取大者：⏱ 是 3 字节
+# 但只占 1 列（East-Asian Ambiguous，本仓库按 1 列计，同 tools/driving_test.py
+# 的 _disp_width），取字节数兜底，终端把它当宽字形渲染时也不会超宽。
+# 前缀里的 %3ds 至少渲染 3 位数字，但**不截断**：秒数 ≥1000 时前缀多占 1 列
+# （显示列 999→13、1000→14、10000→15、100000→16；字节 15/16/17/18）。
+# 开销按字节上界 15 预留（真实显示宽 13，余 2 列），所以整行宽在 1000~9999 秒
+# 时 ≤ cols−1、10000~99999 秒时 ≤ cols，仅 ≥100000 秒（27.8 小时）才超 1 列。
+# demo 默认 15~30 秒，--manual 无限模式到 10000 秒之前也不触发。
+STATUS_PREFIX='  ⏱ %3ds  |  '   # 状态行前缀（printf 格式片段）
+STATUS_SUFFIX='  '               # 状态行末尾
+STATUS_OVERHEAD="$(python3 - "$ROOT/tools/demo_status_panel.py" "$STATUS_PREFIX" "$STATUS_SUFFIX" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("demo_status_panel", sys.argv[1])
+panel = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(panel)
+prefix = sys.argv[2] % 999          # %3ds → 999s（3 位秒数样本；≥1000 秒时前缀更宽）
+suffix = sys.argv[3]
+def span(text):
+    # 显示列数与 UTF-8 字节数取大者
+    return max(panel.display_width(text), len(text.encode("utf-8")))
+print(span(prefix) + span(suffix))
+PY
+)" || true
+case "$STATUS_OVERHEAD" in ''|*[!0-9]*) STATUS_OVERHEAD=0 ;; esac
+if [ "$STATUS_OVERHEAD" -eq 0 ]; then
+  # python 不可用时退回同一对字符串的 UTF-8 字节长度（字节数 >= 显示列数，
+  # 宁可少显示，也不折行）。只用 bash 内建：LC_ALL=C 下 ${#s} 按字节计，
+  # 不依赖 PATH 上的 wc/tr，PATH 坏了也不会把余量退化成 0。
+  _pre_rendered="$(printf "$STATUS_PREFIX" 999 2>/dev/null || true)"
+  _pre_bytes="$(LC_ALL=C; printf '%s' "${#_pre_rendered}")"
+  case "$_pre_bytes" in ''|*[!0-9]*) _pre_bytes=0 ;; esac
+  if [ "$_pre_bytes" -eq 0 ]; then
+    # printf 也不行时退回未展开 %3ds 的字面量长度（同样 >= 显示列数）。
+    _pre_bytes="$(LC_ALL=C; printf '%s' "${#STATUS_PREFIX}")"
+    case "$_pre_bytes" in ''|*[!0-9]*) _pre_bytes=0 ;; esac
+  fi
+  _suf_bytes="$(LC_ALL=C; printf '%s' "${#STATUS_SUFFIX}")"
+  case "$_suf_bytes" in ''|*[!0-9]*) _suf_bytes=0 ;; esac
+  STATUS_OVERHEAD=$(( _pre_bytes + _suf_bytes ))
+fi
+# 内容预算 = 终端宽 - 固定开销；窄到 <= 0 时退成 0（渲染器对 width<=0 返回空串，
+# 下面已有 "waiting for data..." 兜底），绝不给渲染器负宽度。
+STATUS_WIDTH=$(( 10#$TERM_COLS - 10#$STATUS_OVERHEAD ))
+if [ "$STATUS_WIDTH" -lt 0 ]; then
+  STATUS_WIDTH=0
+fi
+
+# 栈行盒（含上下边框）由渲染器整体输出，demo.sh 不再自己拼边框——
+# 边框宽度与内容宽度同源，不可能对不齐。
+STACK_LINES="$(python3 "$ROOT/tools/demo_status_panel.py" stack "$PIPELINE" 2>/dev/null || true)"
+if [ -n "$STACK_LINES" ]; then
+  printf '%s\n' "$STACK_LINES"
+else
+  echo "  (pipeline 读取失败，无法生成栈行；检查 config/pipeline_demo.json)"
+fi
 echo ""
 
 ELAPSED=0
@@ -733,22 +830,13 @@ while true; do
 
   # ── 主状态行 ──
   if [ -f "$JSON_FILE" ]; then
-    STATS=$(python3 -c "
-import json
-with open('$JSON_FILE') as f:
-    d=json.load(f)
-m=d.get('metrics',{})
-b=m.get('bus',{})
-l=m.get('latency',{})
-v=m.get('vehicle',{})
-beh=m.get('behavior',{})
-state=beh.get('state','?')
-lane=beh.get('committed_lane',-1)
-print(f\"pub={b.get('published',0)} del={b.get('delivered',0)} lat={l.get('avg_us',0)}us speed={v.get('speed',0):.1f}m/s beh={state} lane={lane}\")
-" 2>/dev/null)
-    printf "\r  ⏱ %3ds  |  %s  " "$ELAPSED" "$STATS"
+    # 总线延迟由渲染器从核心链 topic 的 lat_us 取，不再用 metrics.latency
+    # （那是 fusion 的 GPS 路径延迟，无 GPS 样本时恒 0，会显示成"零延迟"）。
+    STATS=$(python3 "$ROOT/tools/demo_status_panel.py" status "$JSON_FILE" "$PERC_SRC" "$STATUS_WIDTH" 2>/dev/null || true)
+    [ -n "$STATS" ] || STATS="waiting for data..."
+    printf "\r${STATUS_PREFIX}%s${STATUS_SUFFIX}" "$ELAPSED" "$STATS"
   else
-    printf "\r  ⏱ %3ds  |  waiting for data..." "$ELAPSED"
+    printf "\r${STATUS_PREFIX}waiting for data..." "$ELAPSED"
   fi
   sleep 1
   ELAPSED=$((ELAPSED + 1))
@@ -760,42 +848,14 @@ echo ""
 echo "═══ Pipeline Summary ═══"
 
 # 汇总唯一事实源 = /tmp/flow_topology.json（monitor 聚合后的公共数据源）。
-# 旧实现 grep launcher.log 的 "#N" 计数，日志格式一变就打印空值 —— demo 收尾
-# 出现 "  Simulation :  m/s" 这种半截输出。日志只作 JSON 缺失时的兜底。
-python3 - "$JSON_FILE" <<'PY' || true
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    raise SystemExit(1)
-m = d.get("metrics") or {}
-veh = m.get("vehicle") or {}
-loc = m.get("localization") or {}
-plan = m.get("planning_debug") or {}
-ctl = m.get("control_debug") or {}
-beh = m.get("behavior") or {}
-bev = m.get("bev") or {}
-sc = (m.get("scene") or {}).get("ego") or {}
-
-def f(v, nd=1, dash="?"):
-    try:
-        return f"{float(v):.{nd}f}"
-    except (TypeError, ValueError):
-        return dash
-
-print(f"  Simulation : {f(veh.get('speed', sc.get('speed')))} m/s, "
-      f"x={f(sc.get('x', plan.get('ego_x')), 0)}m z={f(sc.get('z'), 1)}m")
-print(f"  Fusion     : {loc.get('loc_mode') or 'n/a'} "
-      f"(innovation {f(loc.get('innovation'), 2)}, "
-      f"{'trustworthy' if loc.get('loc_trustworthy') else 'degraded'})")
-print(f"  Planning   : {plan.get('seq', 0)} cycles, "
-      f"{plan.get('active_scenario', '?')}/{plan.get('active_stage', '?')}, "
-      f"d={f(plan.get('ego_d'), 2)}m")
-print(f"  Control    : {ctl.get('seq', 0)} cycles, {ctl.get('mode', '?')}, "
-      f"lat_err={f(ctl.get('lat_error'), 2)}m")
-print(f"  Behavior   : {beh.get('state', '?')}, lane {beh.get('committed_lane', '?')}, "
-      f"obs {beh.get('obs_count', 0)}, BEV {bev.get('count', 0)}")
-PY
+# 收尾证据块由渲染器统一出口（tools/demo_status_panel.py summary），与状态行同源：
+# 同一套渲染器、同一份 perc_src，感知源等口径不会各说各话。
+# 但 MPC 这两处口径本就不同：横幅的 MPC 读**配置档** control.ltv_mpc_enable
+# （配置未声明则显示"节点默认"），收尾的 mpc= 读**运行时**
+# metrics.control_debug.mpc_used（这一轮是否真走了 MPC）。配置关掉而运行时
+# 回退条件成立时 control 仍可能把 mpc_used 置 true，于是横幅与收尾会不一致
+# ——那是如实呈现两个不同口径，不是 bug。
+python3 "$ROOT/tools/demo_status_panel.py" summary "$JSON_FILE" "$PERC_SRC" || true
 echo ""
 echo "  Logs       : $LOG_DIR/{launcher,flowsim,planning,control,...}.log"
 echo ""
