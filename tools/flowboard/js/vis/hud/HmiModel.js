@@ -8,7 +8,7 @@
  */
 import {
   computeDrivingStatus, freshnessPresentation, numOrNull, intOrNull,
-  formatTtc, own, asObj, speedOrNull,
+  formatTtc, own, asObj, speedOrNull, inRange,
 } from './DrivingStatus.js';
 
 /** 间隙/前车距去伪精度：≥20m 整数、<20m 一位小数；未知 --。 */
@@ -115,14 +115,27 @@ function _occupancy(metrics, scene) {
     }
   }
   if (inconsistent) { occupied = null; free = null; }
-  const complete = cellsComplete && !inconsistent;
+  /* R4 全未知栅格：cells 全 0/域外 = 没有任何已知覆盖，不完整、
+   * 不标已接入（画一整块灰冒充接入是假成功）。 */
+  const allUnknown = !!(cellsComplete && total !== null && unknownCells === total);
+  /* R4 计数缺失用 cells 实际计数补（声称缺失 ≠ 未知，实际可数）；
+   * 声称与实际不一致时仍撤下计数并明示 inconsistent。 */
+  if (cellsComplete && !inconsistent) {
+    if (occupied === null) occupied = actualOccupied;
+    if (free === null) free = actualFree;
+  }
+  const complete = cellsComplete && !inconsistent && !allUnknown;
+  const knownPct = (cellsComplete && total)
+    ? Math.round((actualOccupied + actualFree) / total * 100) : null;
   return {
     present: true,
     complete,
     inconsistent,
+    allUnknown,
+    knownPct,
     grid_w: gw,
     grid_h: gh,
-    cell_size_m: numOrNull(src.cell_size_m),
+    cell_size_m: inRange(src.cell_size_m, 0.01, 10),
     origin_x: numOrNull(src.origin_x),
     origin_y: numOrNull(src.origin_y),
     frame: typeof src.frame === 'string' && src.frame ? src.frame : 'body',
@@ -133,6 +146,54 @@ function _occupancy(metrics, scene) {
     unknownCells,
     cells: complete ? cells : null,
   };
+}
+
+/**
+ * R4 告警字段 present-but-malformed：字段在场但类型畸形（尤其畸形
+ * 真值 'true'/1/{}）时，旧口径 `=== true` 会静默当无告警——必须
+ * 明示畸形并阻断「全部正常」。缺失不算畸形（无此面），null 不算。
+ */
+export function malformedAlertFields(metrics, mb) {
+  const m = asObj(metrics);
+  const b = asObj(mb);
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+    && o[k] !== null && o[k] !== undefined;
+  const badBool = (o, k) => has(o, k) && typeof o[k] !== 'boolean';
+  let bad = false;
+  if (has(m, 'degrade')) {
+    const d = m.degrade;
+    if (typeof d !== 'object' || Array.isArray(d)) bad = true;
+    else {
+      if (badBool(d, 'active')) bad = true;
+      /* 真实后端 degrade.reason 是数值枚举码（0=none），reason_name
+       * 才是字符串；对象/数组/bool 才是畸形。 */
+      if (has(d, 'reason') && typeof d.reason !== 'string'
+          && !(typeof d.reason === 'number' && Number.isFinite(d.reason))) bad = true;
+      if (has(d, 'reason_name') && typeof d.reason_name !== 'string') bad = true;
+    }
+  }
+  if (has(m, 'safety_evidence')) {
+    const se = m.safety_evidence;
+    if (typeof se !== 'object' || Array.isArray(se)) bad = true;
+    else {
+      if (has(se, 'fault') && se.fault !== '') {
+        const f = se.fault;
+        if (typeof f !== 'string'
+            && !(typeof f === 'object' && !Array.isArray(f)
+              && (typeof f.type === 'string' || typeof f.id === 'string'))) bad = true;
+      }
+      if (has(se, 'action')) {
+        const a = se.action;
+        if (typeof a !== 'object' || Array.isArray(a)) bad = true;
+        else if (badBool(a, 'immediate_stop') || badBool(a, 'mrm_stop')
+            || badBool(a, 'disable_lane_change')) bad = true;
+      }
+    }
+  }
+  if (badBool(b, 'blocked') || badBool(b, 'trav_blocked')) bad = true;
+  const odd = asObj(m.odd);
+  if (badBool(odd, 'in_odd') || badBool(odd, 'loc_diverged')) bad = true;
+  return bad;
 }
 
 /** 车道字段校验：整数且 0 ≤ index < count，否则 -1（未知/回退）。 */
@@ -198,10 +259,12 @@ export function buildHmiState(topo, freshness) {
   const ego = (scene.ego && typeof scene.ego === 'object' && !Array.isArray(scene.ego))
     ? scene.ego : null;
   const trajPath = Array.isArray(scene.trajectory_path) ? scene.trajectory_path : [];
-  if (ego && trajPath.length >= 2) {
-    const ex = numOrNull(ego.x), ey = numOrNull(ego.y);
-    const heading = (numOrNull(ego.heading) !== null
-      && Math.abs(ego.heading) <= 4 * Math.PI) ? ego.heading : null;
+  /* R4 轨迹坐标合理域：ego/点坐标 ±1e6、相对前向 [-100,500]m、
+   * 横向 ±200m、点数 ≤2000；1e18 式畸形整条未知不画，更不许把
+   * 天文 maxF 喂给绘制层标尺循环冻结页面。 */
+  if (ego && trajPath.length >= 2 && trajPath.length <= 2000) {
+    const ex = inRange(ego.x, -1e6, 1e6), ey = inRange(ego.y, -1e6, 1e6);
+    const heading = inRange(ego.heading, -4 * Math.PI, 4 * Math.PI);
     if (ex !== null && ey !== null && heading !== null) {
       const [c, s] = forwardENU(heading);
       const pts = [];
@@ -209,10 +272,12 @@ export function buildHmiState(topo, freshness) {
       for (let i = 0; i < trajPath.length; i++) {
         const p = trajPath[i];
         if (!Array.isArray(p) || p.length < 2) { bad = true; break; }
-        const px = numOrNull(p[0]), py = numOrNull(p[1]);
+        const px = inRange(p[0], -1e6, 1e6), py = inRange(p[1], -1e6, 1e6);
         if (px === null || py === null) { bad = true; break; }
         const dx = px - ex, dy = py - ey;
-        pts.push([dx * c + dy * s, -dx * s + dy * c, speedOrNull(p[2])]);
+        const fwd = dx * c + dy * s, lat = -dx * s + dy * c;
+        if (fwd < -100 || fwd > 500 || lat < -200 || lat > 200) { bad = true; break; }
+        pts.push([fwd, lat, speedOrNull(p[2])]);
       }
       if (!bad && pts.length >= 2) {
         const clip = [];
@@ -220,7 +285,14 @@ export function buildHmiState(topo, freshness) {
           clip.push(pts[i]);
           if (pts[i][0] > 60) break;
         }
-        if (clip.length >= 2) traj = { pts: clip };
+        if (clip.length >= 2) {
+          const maxF = Math.max(...clip.map((q) => q[0]));
+          traj = {
+            pts: clip,
+            summaryText: '前向 ' + Math.max(0, Math.round(maxF)) + ' m · '
+              + clip.length + ' 点',
+          };
+        }
       }
     }
   }
@@ -281,6 +353,42 @@ export function buildHmiState(topo, freshness) {
   if (Array.isArray(st.l3Events)) {
     st.l3Events.slice(0, 3).forEach((ev) => pushAlert(ev.label || '关键事件', ev.tone || 'warn'));
   }
+  /* R4 全部正常前提补全：以下任一成立都不许「全部正常」——
+   * risk 未知、behavior warn/bad（EMERGENCY 等）、TOR/L3 未知、
+   * 栅格计数不一致/全未知、告警字段 present-but-malformed、
+   * 速度/车道缺失、μ 缺失或湿滑。warn/bad 级直接进横幅，
+   * unknown 级记 blocker 并落「状态未知 · 数据不全」。 */
+  const allNormalBlockers = [];
+  if (!st.risk || st.risk.level === 'unknown') allNormalBlockers.push('risk-unknown');
+  if (st.behavior && (st.behavior.tone === 'warn' || st.behavior.tone === 'bad')) {
+    allNormalBlockers.push('behavior-' + st.behavior.tone);
+    pushAlert('行为: ' + st.behavior.label, st.behavior.tone);
+  }
+  if (!torState || tor.label === 'L3 未知') allNormalBlockers.push('tor-unknown');
+  if (occ && occ.inconsistent) {
+    allNormalBlockers.push('occupancy-inconsistent');
+    pushAlert('占用栅格计数不一致', 'warn');
+  }
+  if (occ && occ.allUnknown) {
+    allNormalBlockers.push('occupancy-all-unknown');
+    pushAlert('占用栅格全未知', 'unknown');
+  }
+  if (malformedAlertFields(metrics, mb)) {
+    allNormalBlockers.push('alert-fields-malformed');
+    pushAlert('告警数据畸形', 'warn');
+  }
+  if (st.speed === null || st.speed === undefined) allNormalBlockers.push('speed-missing');
+  if (!st.lane) allNormalBlockers.push('lane-missing');
+  if (st.muScale === null || st.muScale === undefined) {
+    allNormalBlockers.push('mu-unknown');
+  } else if (st.isSlippery) {
+    allNormalBlockers.push('mu-slippery');
+    pushAlert('路面湿滑 ' + st.muText, 'warn');
+  }
+  if (odd.contradiction) {
+    allNormalBlockers.push('odd-contradiction');
+    pushAlert(odd.label, 'warn');
+  }
   /* M1「全部正常」须关键面齐备：前车可算 + 行为已知 + 控制已知 +
    * ODD 权威已知；缺任一面只报状态未知/数据不全，不固化假成功。 */
   const behaviorKnown = !!(st.behavior && st.behavior.key
@@ -295,9 +403,13 @@ export function buildHmiState(topo, freshness) {
   };
   const keyComplete = keySurfaces.lead && keySurfaces.behavior
     && keySurfaces.control && keySurfaces.odd;
-  if (!alertItems.length && st.hasData && keyComplete) {
+  if (!alertItems.length && st.hasData && keyComplete
+      && allNormalBlockers.length === 0) {
     alertItems.push({ label: '全部正常', tone: 'ok' });
-  } else if (!alertItems.length && st.hasData) {
+  } else if (st.hasData && (!alertItems.length
+      || (allNormalBlockers.length > 0
+        && alertItems.every((it) => it.tone === 'ok')))) {
+    /* 只有 ok chip（如 L3 激活）但前提不全：补状态未知，不借绿报喜。 */
     alertItems.push({ label: '状态未知 · 数据不全', tone: 'unknown' });
   }
   if (!st.hasData) alertItems.push({ label: '暂无驾驶数据', tone: 'unknown' });
@@ -358,8 +470,8 @@ export function buildHmiState(topo, freshness) {
       bevText: st.bevText || '—',
       bevCount: intOrNull(st.bevCount, 0, 100000),
       occupancy: occ,
-      leadText: st.lead ? `距 ${leadGapText} · TTC ${leadTtcText}`
-        : (st.leadComputable ? '前方畅通' : '前车未知'),
+      leadText: !st.leadComputable ? '前车未知'
+        : (st.lead ? `距 ${leadGapText} · TTC ${leadTtcText}` : '前方畅通'),
       oddLabel: odd.label || 'ODD 未知',
     },
     planning: {
@@ -374,6 +486,12 @@ export function buildHmiState(topo, freshness) {
       routeLaneGoal,
       targetLaneText: targetLane >= 0 ? `L${targetLane + 1}/${laneCountPlan}` : '--',
       routeLaneText: routeLaneGoal >= 0 ? `L${routeLaneGoal + 1}/${laneCountPlan}` : '--',
+      /* R4 规划文案统一格式：目标--·路线L3/4（未知 -- 不省略）。 */
+      targetRouteText: '目标'
+        + (targetLane >= 0 ? `L${targetLane + 1}/${laneCountPlan}` : '--')
+        + '·路线'
+        + (routeLaneGoal >= 0 ? `L${routeLaneGoal + 1}/${laneCountPlan}` : '--'),
+      trajSummaryText: traj ? traj.summaryText : '轨迹等待数据',
       distToLaneDropM,
       leftGapM,
       rightGapM,
@@ -403,6 +521,7 @@ export function buildHmiState(topo, freshness) {
       behaviorTone: (st.behavior && st.behavior.tone) || 'idle',
       keySurfaces,
       keyComplete,
+      allNormalBlockers,
       keySurfaceText: '前车' + (keySurfaces.lead ? '✓' : '?')
         + ' 行为' + (keySurfaces.behavior ? '✓' : '?')
         + ' 控制' + (keySurfaces.control ? '✓' : '?')

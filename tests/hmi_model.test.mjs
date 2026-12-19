@@ -10,7 +10,7 @@
  * 跑法：node --import ./tests/support/three-preload.mjs tests/hmi_model.test.mjs
  */
 
-import { buildHmiState } from '../tools/flowboard/js/vis/hud/HmiModel.js';
+import { buildHmiState, malformedAlertFields } from '../tools/flowboard/js/vis/hud/HmiModel.js';
 import { ok, eq, done } from './test-utils.mjs';
 
 console.log('=== HMI 专区纯模型门禁 ===\n');
@@ -172,7 +172,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       tor: { state: 'ACTIVE' },
     },
   }, 'live');
-  eq('L3 激活级别 ok', s.alerts.level, 'ok');
+  eq('R4 L3 激活但前提不全级别 unknown（不借绿）', s.alerts.level, 'unknown');
   ok('含 L3 激活', s.alerts.items.some((it) => it.label.includes('L3 激活')));
   eq('左变道 blinker left', s.driving.blinker, 'left');
 }
@@ -284,11 +284,14 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('关键面不全无全部正常', !okS.alerts.items.some((it) => it.label.includes('全部正常')));
   const fullS = buildHmiState({
     metrics: {
-      scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0 },
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0, mu_scale: 1 },
         perception_entities: [] },
-      behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1 },
+      behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1, blocked: false },
       control_debug: { mode: 'TRACK', speed: 5, hazard: false },
       odd: { in_odd: true, violations: [], visibility_m: 1200 },
+      tor: { state: 'READY' },
+      degrade: { active: false },
+      safety_evidence: { fault: 'none', action: { immediate_stop: false } },
     },
   }, 'live');
   eq('关键面齐备级别 ok', fullS.alerts.level, 'ok');
@@ -460,11 +463,12 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
 /* ── 20. R3 M1/M2/M4/H1/H2 负例 ── */
 {
   const base = {
-    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0 },
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0, mu_scale: 1 },
       perception_entities: [] },
-    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1 },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1, blocked: false },
     control_debug: { mode: 'TRACK', speed: 5, hazard: false },
     odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
   };
   const clone = () => JSON.parse(JSON.stringify(base));
   let m = clone(); delete m.behavior;
@@ -539,6 +543,138 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       perception_entities: [{ type: 'car', x: 40.37, y: 0, vx: 5, vy: 0, length: 4.6 }] },
     behavior: { state: 'FOLLOW', left_gap: 306.24, right_gap: 3.24 } } }, 'live');
   eq('gap >=20 integer m', s.driving.leadGapText, '36 m');
+}
+
+
+{
+  /* R4-5 全部正常前提补全：逐项阻断 */
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0, mu_scale: 1 },
+      perception_entities: [] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1, blocked: false },
+    control_debug: { mode: 'TRACK', speed: 5, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const noAll = (m) => !buildHmiState({ metrics: m }, 'live')
+    .alerts.items.some((it) => it.label === '全部正常');
+  ok('R4-5 前提齐备仍全部正常', !noAll(clone()));
+  let m = clone();
+  m.scene.perception_entities = [{ type: 'car', x: 20, y: 0 }]; /* lead speed unknown → risk unknown */
+  ok('R4-5 risk unknown → 无全部正常', noAll(m)
+    && buildHmiState({ metrics: m }, 'live').diag.allNormalBlockers.includes('risk-unknown'));
+  m = clone(); m.behavior.state = 'EMERGENCY';
+  const em = buildHmiState({ metrics: m }, 'live');
+  ok('R4-5 behavior EMERGENCY bad → 无全部正常+横幅',
+    noAll(m) && em.alerts.items.some((it) => it.label.includes('紧急') && it.tone === 'bad'));
+  m = clone(); m.behavior.state = 'YIELD';
+  ok('R4-5 behavior warn → 无全部正常', noAll(m));
+  m = clone(); delete m.tor;
+  ok('R4-5 TOR 未知 → 无全部正常', noAll(m));
+  m = clone(); m.tor = { state: 'WAT' };
+  ok('R4-5 L3 未知态 → 无全部正常', noAll(m));
+  const b64 = (arr) => Buffer.from(arr).toString('base64');
+  m = clone();
+  m.occupancy = { grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]),
+    occupied_cells: 3, free_cells: 2 };
+  const inc = buildHmiState({ metrics: m }, 'live');
+  ok('R4-5 栅格 inconsistent → 无全部正常+横幅',
+    noAll(m) && inc.alerts.items.some((it) => it.label.includes('计数不一致')));
+  const malformedCases = [
+    (x) => { x.degrade = { active: 'true' }; },
+    (x) => { x.degrade = { active: 1 }; },
+    (x) => { x.degrade = 'yes'; },
+    (x) => { x.degrade = { active: false, reason: {} }; },
+    (x) => { x.safety_evidence = { fault: 123 }; },
+    (x) => { x.safety_evidence = { fault: {} }; },
+    (x) => { x.safety_evidence = { action: { immediate_stop: 'yes' } }; },
+    (x) => { x.safety_evidence = { action: 'stop' }; },
+    (x) => { x.behavior.blocked = 'true'; },
+    (x) => { x.behavior.trav_blocked = 1; },
+    (x) => { x.odd.in_odd = 'true'; },
+  ];
+  malformedCases.forEach((fn, i) => {
+    const x = clone(); fn(x);
+    const st = buildHmiState({ metrics: x }, 'live');
+    ok(`R4-5 告警字段畸形真值 #${i} → 无全部正常+畸形横幅`,
+      noAll(x) && st.alerts.items.some((it) => it.label === '告警数据畸形'));
+  });
+  ok('R4-5 real backend degrade shape (reason numeric enum) not malformed',
+    malformedAlertFields({ degrade: { active: false, reason: 0, reason_name: 'none' } }, { blocked: false }) === false);
+  ok('R4-5 well-formed alert fields not malformed',
+    malformedAlertFields({ degrade: { active: false },
+      safety_evidence: { fault: 'none', action: { immediate_stop: false } },
+      odd: { in_odd: true } }, { blocked: false }) === false);
+  m = clone(); delete m.scene.ego.speed; delete m.control_debug.speed;
+  ok('R4-5 速度缺失 → 无全部正常', noAll(m));
+  m = clone(); delete m.behavior.committed_lane; delete m.behavior.lane_count;
+  ok('R4-5 车道缺失 → 无全部正常', noAll(m));
+  m = clone(); m.scene.ego.mu_scale = 0.4;
+  const slip = buildHmiState({ metrics: m }, 'live');
+  ok('R4-5 μ 湿滑 → 无全部正常+横幅',
+    noAll(m) && slip.alerts.items.some((it) => it.label.includes('湿滑')));
+  m = clone(); delete m.scene.ego.mu_scale;
+  ok('R4-5 μ 缺失 → 无全部正常', noAll(m));
+  m = clone(); m.odd.visibility_m = 80;
+  const contra = buildHmiState({ metrics: m }, 'live');
+  ok('R4-2 ODD 矛盾 → 无全部正常+矛盾横幅',
+    noAll(m) && contra.alerts.items.some((it) => it.label.includes('矛盾'))
+    && contra.diag.oddTone === 'warn');
+  /* R4-1 HMI 连带：混合畸形面 leadText 前车未知 */
+  m = clone();
+  m.scene.perception_entities = [{ type: 'car', x: 30, y: 0, vx: 0, vy: 0 },
+    { type: 'car', x: null, y: 0 }];
+  const mix = buildHmiState({ metrics: m }, 'live');
+  ok('R4-1 HMI mixed malformed → 前车未知 + gap/ttc --',
+    mix.perception.leadText === '前车未知'
+    && mix.driving.leadGapText === '--' && mix.driving.leadTtcText === '--'
+    && noAll(m));
+}
+{
+  /* R4-7 全未知栅格不完整 + 计数缺失用 actual */
+  const b64 = (arr) => Buffer.from(arr).toString('base64');
+  const allUnk = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: b64([0, 0, 0, 0]),
+    occupied_cells: 0, free_cells: 0 } } }, 'live').perception.occupancy;
+  ok('R4-7 all-unknown grid incomplete not connected',
+    allUnk.allUnknown === true && allUnk.complete === false && allUnk.cells === null
+    && allUnk.knownPct === 0);
+  const domainUnk = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: b64([3, 255, 9, 0]) } } },
+    'live').perception.occupancy;
+  ok('R4-7 out-of-domain all unknown incomplete', domainUnk.allUnknown === true);
+  const missingCounts = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]) } } },
+    'live').perception.occupancy;
+  ok('R4-7 missing counts filled from actual',
+    missingCounts.occupied === 1 && missingCounts.free === 2
+    && missingCounts.complete === true && missingCounts.knownPct === 75);
+  const oneMissing = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]), occupied_cells: 1 } } },
+    'live').perception.occupancy;
+  ok('R4-7 one missing count filled from actual', oneMissing.free === 2);
+}
+{
+  /* R4-6 轨迹坐标合理域 */
+  const trajOf = (path, egoExtra = {}) => buildHmiState({ metrics: {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, ...egoExtra },
+      trajectory_path: path } } }, 'live').planning.traj;
+  ok('R4-6 normal traj kept + summary',
+    !!trajOf([[0, 0, 5], [10, 0, 5], [20, 1, 5]]));
+  eq('R4-6 traj 1e18 → null', trajOf([[0, 0, 5], [1e18, 0, 5]]), null);
+  eq('R4-6 traj lateral 1e9 → null', trajOf([[0, 0, 5], [10, 1e9, 5]]), null);
+  eq('R4-6 traj forward 600 → null', trajOf([[0, 0, 5], [600, 0, 5]]), null);
+  eq('R4-6 ego 1e18 → null', trajOf([[0, 0, 5], [10, 0, 5]], { x: 1e18 }), null);
+  eq('R4-6 traj NaN point → null', trajOf([[0, 0, 5], [NaN, 0, 5]]), null);
+  const many = Array.from({ length: 2001 }, (_, i) => [i * 0.01, 0, 5]);
+  eq('R4-6 traj >2000 points → null', trajOf(many), null);
+  const s = buildHmiState({ metrics: { scene: {
+    ego: { x: 0, y: 0, heading: 0, speed: 5 },
+    trajectory_path: [[0, 0, 5], [30, 2, 5]] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 0, route_lane_goal: 2 } } }, 'live');
+  eq('R4 规划文案 目标--·路线L3/4', s.planning.targetRouteText, '目标--·路线L3/4');
+  ok('R4 traj summary text', s.planning.trajSummaryText.includes('前向 30 m'));
 }
 
 done();

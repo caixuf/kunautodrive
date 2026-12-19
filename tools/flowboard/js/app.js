@@ -2076,7 +2076,9 @@ function _updateHudFreshLabel() {
 function _dhChip(id, text, tone) {
   var el = document.getElementById(id);
   if (!el) return;
-  var cls = 'dh-chip tone-' + (tone || 'idle');
+  /* R4 diag 是次级小字行，不是主芯片：不挂 dh-chip 权重。 */
+  var cls = (id === 'dh-diag' ? 'dh-diag-text tone-' : 'dh-chip tone-')
+    + (tone || 'idle');
   if (el._prevText !== text) {
     el._prevText = text;
     el.textContent = text;
@@ -2385,7 +2387,7 @@ function _updateDriveHudInner(force) {
   /* 前车 / TTC */
   _dhChip('dh-risk', _dhFreshLabel(st.risk.label, st.risk.tone), st.risk.tone);
   _ldSet('dh-src', '源: ' + st.perceptionSource);
-  var lead = st.lead;
+  var lead = st.leadComputable ? st.lead : null; /* 非权威面不显 gap/TTC */
   _ldSet('dh-gap', lead && typeof lead.gap === 'number'
     ? (lead.gap >= 20 ? Math.round(lead.gap) + ' m' : lead.gap.toFixed(1) + ' m') : '--');
   /* TTC 单处格式化：无前车 --、不接近、>30s 封顶；风险条单色

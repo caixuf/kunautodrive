@@ -75,7 +75,7 @@ function _bar(id, frac) {
  * 只在完整性成立（cells 长度 == gw*gh）时画并返回 true；
  * 视觉权重降档：FREE 淡绿不抢主读数，OCCUPIED 红保留。
  */
-function _drawOccupancy(canvas, occ) {
+export function drawOccupancy(canvas, occ) {
   try {
     if (!canvas || !occ || !occ.cells) return false;
     const gw = occ.grid_w, gh = occ.grid_h;
@@ -141,7 +141,7 @@ function _renderLanes(container, count, current, target) {
  * 规划轨迹片段（ego 相对，前向上、右向右）：带 10m 前向标尺线与
  * 标签、自车三角+方向、终点点；倒挡段（v 已知且 <0）红色。
  */
-function _drawTrajectory(canvas, traj) {
+export function drawTrajectory(canvas, traj) {
   try {
     if (!canvas || !traj || !Array.isArray(traj.pts) || traj.pts.length < 2) return false;
     const ctx = canvas.getContext && canvas.getContext('2d');
@@ -151,11 +151,18 @@ function _drawTrajectory(canvas, traj) {
     ctx.fillStyle = 'rgba(10,13,20,0.9)';
     ctx.fillRect(0, 0, W, H);
 
+    /* R4 绘制层再守合理域：畸形点（1e18/NaN）整条不画，
+     * 标尺循环步数封顶，绝不冻结页面。 */
+    for (const p of traj.pts) {
+      if (!Array.isArray(p) || !Number.isFinite(p[0]) || !Number.isFinite(p[1])
+          || p[0] < -100 || p[0] > 500 || Math.abs(p[1]) > 200) return false;
+    }
     let maxF = 15, maxR = 5;
     for (const p of traj.pts) {
       if (p[0] > maxF) maxF = p[0];
       if (Math.abs(p[1]) > maxR) maxR = Math.abs(p[1]);
     }
+    maxF = Math.min(maxF, 500); maxR = Math.min(maxR, 200);
     const s = Math.min((W / 2 - 14) / maxR, (H - 18) / maxF);
     const px = (p) => W / 2 + p[1] * s;
     const py = (fwd) => H - 10 - Math.max(0, fwd) * s;
@@ -163,7 +170,8 @@ function _drawTrajectory(canvas, traj) {
     /* 标尺：每 10m 一条横线 + 左侧标签，中线为自车纵轴 */
     ctx.lineWidth = 1;
     ctx.font = '8px system-ui, sans-serif';
-    for (let d = 10; d <= maxF; d += 10) {
+    const step = maxF > 240 ? 50 : (maxF > 120 ? 20 : 10);
+    for (let d = step, guard = 0; d <= maxF && guard < 32; d += step, guard++) {
       const y = py(d);
       if (y < 4) break;
       ctx.strokeStyle = 'rgba(88,101,120,0.35)';
@@ -269,6 +277,7 @@ export function initHmiPanel(body) {
         ${_row('BEV', 'hmi-bev', '—')}
         ${_row('前车', 'hmi-lead-summary', '前车未知')}
         ${_row('ODD', 'hmi-perc-odd', 'ODD 未知')}
+        ${_row('栅格覆盖', 'hmi-occ-cover', '--')}
         <div class="hmi-occwrap">
           <canvas id="hmi-occ-canvas" width="120" height="150" class="hmi-occ-canvas"></canvas>
           <div class="hmi-occ-legend" id="hmi-occ-legend" style="display:none"><i class="lg-free"></i>空闲 <i class="lg-occ"></i>占用 <i class="lg-unk"></i>未知 <i class="lg-ego"></i>自车·前向上</div>
@@ -281,9 +290,10 @@ export function initHmiPanel(body) {
         <div class="hmi-intent" id="hmi-intent">意图未知</div>
         <div class="hmi-lanes" id="hmi-lanes"></div>
         <div class="hmi-lane-cap" id="hmi-lane-cap">--</div>
-        ${_row('目标 / 路线', 'hmi-target-route', '--')}
+        ${_row('目标·路线', 'hmi-target-route', '目标--·路线--')}
         <canvas id="hmi-traj-canvas" width="220" height="110" class="hmi-traj-canvas" style="display:none"></canvas>
         <div class="hmi-occ" id="hmi-traj-empty">轨迹片段：等待数据…</div>
+        ${_row('轨迹摘要', 'hmi-traj-summary', '轨迹等待数据')}
         ${_row('并道 / 缩线', 'hmi-drop', '—')}
         ${_row('变道间隙', 'hmi-gaps', '—')}
         ${_row('场景 · 阶段', 'hmi-stage', '--')}
@@ -375,23 +385,36 @@ export function updateHmiPanel(body, state) {
   {
     const occ = p.occupancy;
     const canvas = document.getElementById('hmi-occ-canvas');
-    const drew = occ ? _drawOccupancy(canvas, occ) : false;
+    const drew = occ ? drawOccupancy(canvas, occ) : false;
     if (canvas) canvas.style.display = drew ? '' : 'none';
     const legend = document.getElementById('hmi-occ-legend');
     if (legend) legend.style.display = drew ? '' : 'none';
     /* tag 以实际画出/完整性为准：画不出不许说已接入。 */
     _set('hmi-occ-tag', drew ? '占用栅格已接入'
-      : (occ ? '占用栅格数据不完整' : '占用栅格无数据'));
+      : (occ && occ.allUnknown ? '占用栅格全未知·不完整'
+        : (occ ? '占用栅格数据不完整' : '占用栅格无数据')));
+    _set('hmi-occ-cover', occ && occ.knownPct !== null && occ.knownPct !== undefined
+      ? '已知 ' + occ.knownPct + '%'
+        + (occ.cell_size_m ? ' · ' + occ.cell_size_m + ' m/cell' : '')
+      : '--');
     if (canvas) {
       canvas.className = 'hmi-occ-canvas'
         + (drew && occ && occ.occupied === 0 ? ' is-empty-occ' : '');
     }
+    /* 计数缺失用 actual 兜底明示；不一致撤下计数并明示。 */
+    const occN = occ && occ.occupied !== null && occ.occupied !== undefined
+      ? occ.occupied
+      : (occ && !occ.inconsistent ? occ.actualOccupied : null);
+    const freeN = occ && occ.free !== null && occ.free !== undefined
+      ? occ.free
+      : (occ && !occ.inconsistent ? occ.actualFree : null);
     _set('hmi-occ', occ
-      ? `占用 ${occ.occupied === null || occ.occupied === undefined ? '--' : occ.occupied}`
-        + ` / 空闲 ${occ.free === null || occ.free === undefined ? '--' : occ.free} cell`
+      ? `占用 ${occN === null || occN === undefined ? '--' : occN}`
+        + ` / 空闲 ${freeN === null || freeN === undefined ? '--' : freeN} cell`
         + (occ.unknownCells ? ` / 未知 ${occ.unknownCells}` : '')
         + ` · ${occ.grid_w || '--'}×${occ.grid_h || '--'}`
-        + (occ.inconsistent ? ' · 计数不一致' : (drew ? '' : ' · 无完整占用数据'))
+        + (occ.allUnknown ? ' · 全未知'
+          : (occ.inconsistent ? ' · 计数不一致' : (drew ? '' : ' · 无完整占用数据')))
       : '无占用数据（等待接入）');
     if (!drew && canvas && canvas.getContext) {
       try {
@@ -405,27 +428,27 @@ export function updateHmiPanel(body, state) {
   _set('hmi-intent', pl.intent || '意图未知');
   _renderLanes(document.getElementById('hmi-lanes'), pl.laneCount, pl.currentLane, pl.targetLane);
   {
-    let cap = '—';
-    if (pl.laneCount > 0 && pl.currentLane >= 0) {
-      cap = '当前 L' + (pl.currentLane + 1) + '/' + pl.laneCount;
-      if (pl.targetLane >= 0 && pl.targetLane !== pl.currentLane) {
-        cap += ' → 目标 L' + (pl.targetLane + 1) + '/' + pl.laneCount + (pl.laneChangeDir === 'left' ? ' ←' : ' →');
-      }
-      if (pl.routeLaneGoal >= 0 && pl.routeLaneGoal !== pl.targetLane) {
-        cap += ' · 路线 L' + (pl.routeLaneGoal + 1) + '/' + pl.laneCount;
-      }
-    }
+    /* R4 车道梯 cap 与目标·路线行同格式：当前Lx/y·目标Lx/y·路线Lx/y */
+    const laneTok = (idx) => (pl.laneCount > 0 && idx >= 0
+      ? 'L' + (idx + 1) + '/' + pl.laneCount : '--');
+    let cap = '当前' + laneTok(pl.currentLane)
+      + '·目标' + laneTok(pl.targetLane)
+      + (pl.targetLane >= 0 && pl.currentLane >= 0 && pl.targetLane !== pl.currentLane
+        ? (pl.laneChangeDir === 'left' ? '←' : '→') : '')
+      + '·路线' + laneTok(pl.routeLaneGoal);
+    if (!(pl.laneCount > 0)) cap = '当前--·目标--·路线--';
     _set('hmi-lane-cap', cap);
   }
-  /* 规划口径统一一组：目标/路线同行同格式 Lx/y，不再两行打架。 */
-  _set('hmi-target-route', (pl.targetLaneText || '--')
-    + ' / ' + (pl.routeLaneText || '--'));
+  /* R4 规划文案统一：目标--·路线L3/4。 */
+  _set('hmi-target-route', pl.targetRouteText
+    || ('目标' + (pl.targetLaneText || '--') + '·路线' + (pl.routeLaneText || '--')));
   {
     const trajCanvas = document.getElementById('hmi-traj-canvas');
-    const drewTraj = _drawTrajectory(trajCanvas, pl.traj);
+    const drewTraj = drawTrajectory(trajCanvas, pl.traj);
     if (trajCanvas) trajCanvas.style.display = drewTraj ? '' : 'none';
     const trajEmpty = document.getElementById('hmi-traj-empty');
     if (trajEmpty) trajEmpty.style.display = drewTraj ? 'none' : '';
+    _set('hmi-traj-summary', pl.trajSummaryText || '轨迹等待数据');
   }
   _set('hmi-drop', pl.distToLaneDropM != null
     ? '前方 ' + Math.max(0, pl.distToLaneDropM).toFixed(0) + ' m 并道'

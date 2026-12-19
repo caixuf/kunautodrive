@@ -280,3 +280,21 @@
 .hmi-row>span{flex-shrink:0}
 .hmi-row b{max-width:68%}
 #hmi-gaps{max-width:74%}
+
+/* ── R4: 感知/规划格内部黑洞真收 ─────────────────────────────
+ * 去 space-between 摊匀（那是把黑洞切碎塞进格内）；栅格/轨迹
+ * 放大居中 + 覆盖/摘要行补真实信息，行高收紧，四格自然接近等高。
+ * 新鲜度年龄完整：标题 tag 与横幅 chip 不 ellipsis 截断。 */
+.hmi-sec{justify-content:flex-start;gap:5px}
+.hmi-row{line-height:1.4}
+.hmi-occwrap{align-items:center}
+.hmi-occwrap .hmi-occ{align-self:stretch}
+.hmi-occ-canvas{width:auto;height:132px;max-width:170px;max-height:132px;object-fit:contain}
+.hmi-occ-canvas.is-empty-occ{height:104px;max-width:132px;max-height:104px;opacity:.85}
+.hmi-traj-canvas{width:100%;height:118px;max-height:118px;align-self:stretch}
+.hmi-fresh-tag{white-space:normal;overflow:visible;text-overflow:clip;text-align:right;line-height:1.3}
+.hmi-alert-chip{white-space:normal;overflow:visible;text-overflow:clip;word-break:keep-all}
+@media (max-width:900px){
+  .hmi-occ-canvas{height:116px;max-height:116px}
+  .hmi-traj-canvas{height:104px;max-height:104px}
+}

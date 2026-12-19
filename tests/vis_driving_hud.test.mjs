@@ -320,8 +320,8 @@ ok('index.html has traffic-light HUD #dh-tl', html.includes('id="dh-tl"'));
     },
   }).trafficLight;
   ok('trafficLight detects same-direction ahead TL', Boolean(tlStatus && tlStatus.visible));
-  ok('left-turn GREEN while straight RED reports ok tone + dual phases',
-    tlStatus.tone === 'ok' && tlStatus.label.includes('↑红') && tlStatus.label.includes('←绿'));
+  ok('R4 left-turn GREEN while straight RED reports BAD (worst phase, not green)',
+    tlStatus.tone === 'bad' && tlStatus.label.includes('↑红') && tlStatus.label.includes('←绿'));
 
   const liveEntityTl = computeDrivingStatus({
     scene: {
@@ -629,6 +629,63 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
   const st = computeDrivingStatus({ l3_events: 'something_happened' });
   ok('M4 string l3 hasData + known + counted',
     st.hasData && st.l3EventsKnown && st.l3Events.length === 1);
+}
+
+
+{
+  /* R4-1 混合畸形实体面：任一非 ego 坐标无效 → 非权威前车未知 */
+  const ego = { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0 };
+  const mixed = [
+    [{ type: 'car', x: 100, y: 10, vx: 0, vy: 0 }, { type: 'car', x: null, y: 0 }],
+    [{ type: 'car', x: 30, y: 0, vx: 0, vy: 0 }, { type: 'ped', x: 'bad', y: 0 }],
+    [{ type: 'car', x: 1e9, y: 0 }],
+    [null, { type: 'car', x: 100, y: 10 }],
+    [{ type: 'car', x: true, y: 0 }],
+    [{ type: 'car', x: 30, y: undefined }],
+  ];
+  mixed.forEach((ents, i) => {
+    const st = computeDrivingStatus({ scene: { ego, perception_entities: ents } });
+    ok(`R4-1 mixed malformed surface #${i} → 前车未知 not 畅通`,
+      st.risk.label === '前车未知' && st.risk.tone === 'idle'
+      && st.lead === null && st.leadComputable === false
+      && st.entityAuthoritative === false);
+  });
+  const truthMixed = computeDrivingStatus({ scene: { ego,
+    entities: [{ type: 'ego', x: 0, y: 0 }, { type: 'car', x: NaN, y: 0 }] } });
+  ok('R4-1 truth mixed malformed → 前车未知', truthMixed.risk.label === '前车未知');
+  const allValid = computeDrivingStatus({ scene: { ego,
+    perception_entities: [{ type: 'car', x: 100, y: 10, vx: 0, vy: 0 }] } });
+  ok('R4-1 all-valid surface still authoritative 畅通',
+    allValid.risk.label === '前方畅通' && allValid.entityAuthoritative === true);
+
+  /* R4-2 ODD 明细 bad + 标题矛盾降 warn，不绿压红 */
+  const contra = oddInfo(null, { in_odd: true, violations: [], visibility_m: 80, weather: 'clear' });
+  ok('R4-2 in_odd true + vis bad → 矛盾 warn not 域内 ok',
+    contra.tone === 'warn' && contra.label.includes('矛盾') && contra.contradiction === true);
+  ok('R4-2 contradiction detail ok items downgraded',
+    contra.items.every((it) => it.tone !== 'ok'));
+  const contra2 = oddInfo(null, { violations: [], weather: 'fog' });
+  ok('R4-2 in_odd missing + fog bad → 矛盾 warn',
+    contra2.tone === 'warn' && contra2.label.includes('矛盾'));
+  const contra3 = oddInfo(null, { in_odd: true, violations: [123], visibility_m: 50 });
+  ok('R4-2 malformed + bad detail → 矛盾·数据畸形 warn',
+    contra3.tone === 'warn' && contra3.label.includes('矛盾'));
+  const stillOut = oddInfo(null, { in_odd: false, violations: [], visibility_m: 80 });
+  ok('R4-2 in_odd false still 超出 bad', stillOut.tone === 'bad' && stillOut.label === '超出 ODD');
+  const fine = oddInfo(null, { in_odd: true, violations: [], visibility_m: 1200, weather: 'clear' });
+  ok('R4-2 consistent in-odd still ok', fine.tone === 'ok' && fine.label === 'ODD 域内');
+
+  /* R4-4 信号灯 tone 取最差相位 */
+  const tlOf = (state, left) => trafficLightInfo({ ego: { x: 0, y: 0, heading: 0 },
+    traffic_lights: [{ x: 30, y: 0, approach_heading: 0, state,
+      has_left_arrow: true, left_state: left }] });
+  eq('R4-4 straight red + left green → bad', tlOf('red', 'green').tone, 'bad');
+  eq('R4-4 straight green + left red → bad', tlOf('green', 'red').tone, 'bad');
+  eq('R4-4 straight green + left yellow → warn', tlOf('green', 'yellow').tone, 'warn');
+  eq('R4-4 both green → ok', tlOf('green', 'green').tone, 'ok');
+  eq('R4-4 straight green + left unknown → idle not green', tlOf('green', undefined).tone, 'idle');
+  eq('R4-4 straight unknown + left green → idle', tlOf(undefined, 'green').tone, 'idle');
+  eq('R4-4 straight unknown + left red → bad', tlOf(undefined, 'red').tone, 'bad');
 }
 
 done();

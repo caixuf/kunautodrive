@@ -11,7 +11,7 @@
  */
 
 import { buildHmiState } from '../tools/flowboard/js/vis/hud/HmiModel.js';
-import { initHmiPanel, updateHmiPanel } from '../tools/flowboard/js/vis/hud/HmiPanel.js';
+import { initHmiPanel, updateHmiPanel, drawTrajectory } from '../tools/flowboard/js/vis/hud/HmiPanel.js';
 import { ok, eq, done } from './test-utils.mjs';
 
 console.log('=== HMI 面板 DOM 层冒烟 ===\n');
@@ -21,7 +21,7 @@ const _els = {};
 const _fakeCtx = {
   fillStyle: '', strokeStyle: '', lineWidth: 0,
   clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {},
-  lineTo() {}, closePath() {}, fill() {}, stroke() {}, arc() {},
+  lineTo() {}, closePath() {}, fill() {}, stroke() {}, arc() {}, fillText() {},
 };
 function _mkEl() {
   return {
@@ -123,8 +123,8 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   let threw = false;
   try { updateHmiPanel(body, buildHmiState(planTopo)); } catch (_) { threw = true; }
   ok('规划意图绘制不抛错', !threw);
-  eq('车道梯 当前 L3/4', _els['hmi-lane-cap'].textContent.includes('当前 L3/4'), true);
-  eq('车道梯 目标 L4', _els['hmi-lane-cap'].textContent.includes('目标 L4'), true);
+  eq('R4 车道梯 当前L3/4', _els['hmi-lane-cap'].textContent.includes('当前L3/4'), true);
+  eq('R4 车道梯 目标L4/4', _els['hmi-lane-cap'].textContent.includes('目标L4/4'), true);
   eq('并道提示', _els['hmi-drop'].textContent.includes('并道'), true);
   eq('间隙提示 左 ✓', _els['hmi-gaps'].textContent.includes('左 ✓'), true);
 }
@@ -259,7 +259,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
     && lanes[11].textContent.startsWith('L12'));
   eq('gap de-precision panel', _els['hmi-gaps'].textContent, '左 ✓ 306m · 右 ✗ 3.2m');
   eq('key surfaces row', _els['hmi-key-surfaces'].textContent, '前车✓ 行为✓ 控制✓ ODD✓');
-  eq('target/route unified row', _els['hmi-target-route'].textContent, 'L12/12 / --');
+  eq('R4 target/route unified row', _els['hmi-target-route'].textContent, '目标L12/12·路线--');
   /* 栅格不一致 tag + 计数撤下 */
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
     grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 2, 0, 1]).toString('base64'),
@@ -274,6 +274,44 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
     grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 1, 1, 1]).toString('base64'),
     occupied_cells: 0, free_cells: 4 } } }, 'live'));
   ok('empty occ collapsed class', _els['hmi-occ-canvas'].className.includes('is-empty-occ'));
+}
+
+
+{
+  /* R4-7 全未知栅格 tag 不标已接入 + 计数缺失 actual 明示 */
+  updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([0, 0, 0, 0]).toString('base64'),
+    occupied_cells: 0, free_cells: 0 } } }, 'live'));
+  eq('R4-7 all-unknown occ tag', _els['hmi-occ-tag'].textContent, '占用栅格全未知·不完整');
+  ok('R4-7 all-unknown summary noted', _els['hmi-occ'].textContent.includes('全未知'));
+  ok('R4-7 all-unknown canvas hidden', _els['hmi-occ-canvas'].style.display === 'none');
+  eq('R4-7 all-unknown cover 0%', _els['hmi-occ-cover'].textContent, '已知 0%');
+  updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 2, 0, 1]).toString('base64') } } }, 'live'));
+  eq('R4-7 missing counts actual in summary',
+    _els['hmi-occ'].textContent.includes('占用 1 / 空闲 2'), true);
+  eq('R4-7 cover pct', _els['hmi-occ-cover'].textContent, '已知 75%');
+  eq('R4-7 complete occ tag connected', _els['hmi-occ-tag'].textContent, '占用栅格已接入');
+  /* R4 规划文案 + 轨迹摘要行 */
+  updateHmiPanel(body, buildHmiState({ metrics: {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5 },
+      trajectory_path: [[0, 0, 5], [30, 2, 5]] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 0, route_lane_goal: 2 },
+  } }, 'live'));
+  eq('R4 target-route 目标--·路线L3/4', _els['hmi-target-route'].textContent, '目标--·路线L3/4');
+  ok('R4 lane cap unified format',
+    _els['hmi-lane-cap'].textContent.startsWith('当前L1/4·目标--·路线L3/4'));
+  ok('R4 traj summary row', _els['hmi-traj-summary'].textContent.includes('前向 30 m'));
+  /* R4-6 绘制层 1e18 不冻结 + 标尺步数封顶 */
+  let fillTexts = 0;
+  const countingCtx = { ..._fakeCtx, fillText() { fillTexts++; } };
+  const canvas = { width: 220, height: 110, getContext: () => countingCtx };
+  eq('R4-6 drawTrajectory 1e18 → false', drawTrajectory(canvas,
+    { pts: [[0, 0, 5], [1e18, 0, 5]] }), false);
+  eq('R4-6 drawTrajectory NaN → false', drawTrajectory(canvas,
+    { pts: [[0, 0, 5], [NaN, 0, 5]] }), false);
+  const drew = drawTrajectory(canvas, { pts: [[0, 0, 5], [500, 0, 5]] });
+  ok('R4-6 ruler steps capped (fillText<=32)', drew === true && fillTexts <= 32);
 }
 
 done();

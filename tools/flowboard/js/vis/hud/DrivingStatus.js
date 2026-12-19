@@ -100,7 +100,7 @@ export function intOrNull(v, min, max) {
 }
 
 /** 合理域内的数值，域外（哨兵/畸形）→ null。 */
-function inRange(v, min, max) {
+export function inRange(v, min, max) {
   const n = numOrNull(v);
   return (n !== null && n >= min && n <= max) ? n : null;
 }
@@ -385,6 +385,18 @@ export function oddInfo(scene, oddMetric) {
     if (viols.length > 0 || om.in_odd === false) {
       return { items, tone: TONE.BAD, label: '超出 ODD', source: 'authoritative', inferred: false, malformed: violMalformed };
     }
+    /* R4：明细已有 bad（能见度<150/雾雪雷暴等）而标题结论不是超出
+     * （in_odd=true 或缺失）= 自相矛盾：标题降 warn 明示矛盾，
+     * 明细 ok 绿一并降 idle，绝不绿标题压红明细。 */
+    if (items.some((it) => it.tone === TONE.BAD)) {
+      return {
+        items: items.map((it) => (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it)),
+        tone: TONE.WARN,
+        label: violMalformed ? 'ODD 矛盾·数据畸形' : 'ODD 矛盾·明细异常',
+        source: 'authoritative', inferred: false,
+        malformed: violMalformed, contradiction: true,
+      };
+    }
     if (violMalformed) {
       return {
         items: items.map((it) => (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it)),
@@ -583,10 +595,13 @@ export function trafficLightInfo(scene) {
     const leftRem = _tlRemain(tl.left_remain_s);
     const label = `↑${main ? main[0] : '未知'}${mainRem ? ` ${mainRem}` : ''}`
       + ` · ←${left ? left[0] : '未知'}${leftRem ? ` ${leftRem}` : ''}`;
+    /* R4：tone 取主相位与左转相位的最差者——直行红 + 左转绿绝不报绿；
+     * 主相位未知时不借左转绿报 ok（直行未知 = 整体未知 idle）。 */
+    const known = [main, left].filter(Boolean).map((x) => x[1]);
     let tone = TONE.IDLE;
-    if ((left && left[1] === TONE.OK) || (main && main[1] === TONE.OK)) tone = TONE.OK;
-    else if ((left && left[1] === TONE.WARN) || (main && main[1] === TONE.WARN)) tone = TONE.WARN;
-    else if (main || left) tone = TONE.BAD;
+    if (known.includes(TONE.BAD)) tone = TONE.BAD;
+    else if (known.includes(TONE.WARN)) tone = TONE.WARN;
+    else if (main && left) tone = TONE.OK;
     return {
       visible: true, label, tone,
       state: main ? String(tl.state).toLowerCase() : '',
@@ -654,10 +669,13 @@ export function computeDrivingStatus(metrics) {
   const percArr = Array.isArray(scene.perception_entities)
     ? scene.perception_entities : null;
   const truthArr = Array.isArray(scene.entities) ? scene.entities : null;
+  /* R4：混合畸形面——任一非 ego 实体坐标无效（缺失/bool/非有限/
+   * 超合理域/条目非对象）整面非权威：那台看不见的车可能就在本车道，
+   * 不许拿其余有效实体报「前方畅通」。全有效才权威。 */
   const surfaceValid = (arr) => {
-    const others = arr.filter((e) => !(e && typeof e === 'object' && e.type === 'ego'));
-    if (!others.length) return true;
-    return others.some((e) => e && typeof e === 'object'
+    const others = arr.filter((e) => !(e && typeof e === 'object'
+      && !Array.isArray(e) && e.type === 'ego'));
+    return others.every((e) => e && typeof e === 'object' && !Array.isArray(e)
       && inRange(e.x, -1e6, 1e6) !== null && inRange(e.y, -1e6, 1e6) !== null);
   };
   let entities = [];
@@ -676,8 +694,11 @@ export function computeDrivingStatus(metrics) {
   }
   const laneWidthRaw = inRange(lane.width, 1, 12) !== null
     ? inRange(lane.width, 1, 12) : inRange(beh.lane_width, 1, 12);
-  const lead = findLeadVehicle(ego, entities,
+  const leadRaw = findLeadVehicle(ego, entities,
     { laneWidth: laneWidthRaw === null ? 3.5 : laneWidthRaw });
+  /* 非权威面/位姿不可算时 lead 一律 null：HUD/HMI 无从显示 gap/TTC
+   * 冒充已确认前车，risk 同步报前车未知。 */
+  const lead = (egoPoseKnown(ego) && entityAuthoritative) ? leadRaw : null;
 
   /* 速度/巡航/指令全走诚实读取；巡航哨兵（负值/超合理域）→ null。 */
   const speed = speedOrNull(ego && ego.speed) !== null
@@ -779,6 +800,7 @@ export function computeDrivingStatus(metrics) {
     lead,
     leadComputable,
     entityAuthoritative,
+    entityMalformed: !entityAuthoritative && entities.length > 0,
     entitySurface: perceptionSource,
     risk,
     perceptionSource,

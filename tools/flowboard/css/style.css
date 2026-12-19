@@ -792,3 +792,37 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
   #dh-mu{display:none!important}
   #drive-hud .dh-pedals{grid-template-columns:24px minmax(20px,1fr) 32px 24px minmax(20px,1fr) 32px 24px 42px}
 }
+
+/* ── R4: 踏板视觉组 / diag 次级行 / 新鲜度年龄完整 ─────────────
+ * 踏板标签+条+% 是不可拆视觉组（同 pill 内），组间留距不粘连
+ * 下一标签；diag 降为小字次级行，不与主芯片同权重；
+ * 900 新鲜度年龄完整显示（换行不 ellipsis 截断）。 */
+#drive-hud .dh-pedals{display:flex;flex-wrap:wrap;align-items:center;gap:5px 10px;width:100%;min-width:0}
+#drive-hud .dh-pedal-group{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;
+  padding:2px 7px;border-radius:999px;background:rgba(22,27,34,.72);
+  border:1px solid #21262d;white-space:nowrap}
+#drive-hud .dh-pedal-group .dh-bar{display:block;width:52px;min-width:0;height:7px;flex:0 0 auto}
+#drive-hud .dh-pedal-val{min-width:32px}
+#drive-hud .dh-diag-line{display:flex;align-items:baseline;gap:6px;min-width:0;
+  font-size:9px;line-height:1.35;color:#6e7681;opacity:.72}
+#drive-hud .dh-diag-prefix{letter-spacing:.12em;color:#57606a;flex:0 0 auto}
+#dh-diag{max-width:none;overflow:visible;text-overflow:clip;white-space:normal;
+  font-size:9.5px;font-weight:600;opacity:1;padding:0;background:none;border:none;box-shadow:none}
+#dh-diag.tone-warn{background:none;border:none;color:#cbb27a}
+#dh-diag.tone-crit,#dh-diag.tone-bad{background:none;border:none;color:#d8a3a3;box-shadow:none}
+#dh-diag.tone-ok{background:none;border:none;color:#7d8a7d}
+#dh-diag.tone-idle,#dh-diag.tone-unknown{background:none;border:none;color:#8b949e}
+#dh-diag.tone-demo{background:none;border:none;color:#bc8cff}
+#drive-hud .dh-fresh{max-width:100%;overflow:visible;text-overflow:clip;
+  white-space:normal;word-break:keep-all;line-height:1.35}
+@media (max-width:900px){
+  #drive-hud .dh-pedal-group{padding:2px 6px;gap:4px}
+  #drive-hud .dh-pedal-group .dh-bar{width:38px}
+  #drive-hud .dh-att-group{display:none!important}
+  #drive-hud .dh-fresh{font-size:10px}
+  #dh-diag{max-width:none;font-size:9.5px}
+}
+@media (max-width:420px){
+  #drive-hud .dh-pedal-group .dh-bar{width:30px}
+  #drive-hud .dh-pedals{gap:4px 7px}
+}

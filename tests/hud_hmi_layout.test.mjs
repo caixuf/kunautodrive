@@ -20,18 +20,91 @@ const read = (p) => fs.readFileSync(path.join(repo, p), 'utf8');
 
 console.log('=== HUD/HMI layout contract (rendered, R3-G1) ===\n');
 
-/* 静态反藏匿扫描：关键选择器 + display:none/visibility:hidden/opacity:0
- * （含 !important、id 选择器）一律违规。 */
+/* R4 静态反藏匿扫描：大小写不敏感 + 数值归一（0/0.0/.0/0%/00）
+ * + CSS 转义 id 解码 + 父级/祖先选择器（.dh-lead/#drive-hud/body/*）
+ * + display/visibility collapse/opacity/font-size/width/height/
+ * transform scale/clip/clip-path/content-visibility 藏匿全挡。
+ * 已知条件藏匿（#drive-hud.hidden 开关、game-hud 激活让位、
+ * scene3d-fullpage）是产品功能不是藏匿，精确豁免。 */
 const CRITICAL = ['dh-kmh', 'dh-risk', 'dh-odd', 'dh-gap', 'dh-ttc'];
+const ANCESTORS = ['drive-hud', 'dh-speed', 'dh-main', 'dh-lead', 'dh-odd',
+  'dh-col', 'dh-chips', 'dh-pedals', 'dh-pedal-group', 'dh-lead-grid',
+  'dh-lead-head'];
+function cssUnescape(str) {
+  return str.replace(/\\([0-9a-fA-F]{1,6})\s?/g,
+      (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/\\(.)/g, '$1');
+}
+function numVal(v) {
+  const m = String(v).trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px|em|rem|vh|vw)?$/i);
+  return m ? parseFloat(m[1]) : null;
+}
+function selectorRelevant(selRaw) {
+  const sel = cssUnescape(selRaw).trim().toLowerCase();
+  if (!sel) return false;
+  if (sel.includes('.hidden') || sel.includes('.active~')
+      || sel.includes('.active ~') || sel.includes('scene3d-fullpage')) return false;
+  const compounds = sel.replace(/~=/g, '=').split(/[\s>+~]+/).filter(Boolean);
+  const target = compounds[compounds.length - 1] || '';
+  const hits = (compound, names) => names.some((n) =>
+    compound.includes('#' + n) || compound.includes('.' + n)
+    || compound.includes('[id=' + n) || compound.includes('[id="' + n)
+    || compound.includes("[id='" + n) || compound.includes('[class=' + n)
+    || compound.includes('[class*=' + n));
+  if (hits(target, CRITICAL) || hits(target, ANCESTORS)) return true;
+  if (target === '*' || target === 'body' || target === 'html'
+      || target === ':root' || /(^|[.#:])(\*|body|html)(?=$|[.#:\[])/.test(target)
+        && !/[.#][a-z]/.test(target.replace(/^(body|html)/, ''))) return true;
+  /* 祖先复合里出现关键 id（如 #dh-odd span）同样藏匿关键面 */
+  return compounds.some((c) => hits(c, CRITICAL));
+}
+function declHides(body, vars) {
+  const resolveVar = (v) => {
+    const m = v.match(/^var\(\s*(--[\w-]+)\s*(?:,[^)]*)?\)$/);
+    return (m && vars && vars[m[1]] !== undefined) ? vars[m[1]] : v;
+  };
+  for (const decl of body.split(';')) {
+    const i = decl.indexOf(':');
+    if (i < 0) continue;
+    const prop = decl.slice(0, i).trim().toLowerCase();
+    const val = resolveVar(decl.slice(i + 1).trim().toLowerCase()
+      .replace(/!important\s*$/, '').trim());
+    if (prop === 'display' && val === 'none') return true;
+    if (prop === 'visibility' && (val === 'hidden' || val === 'collapse')) return true;
+    if (prop === 'content-visibility' && val === 'hidden') return true;
+    if (prop === 'opacity' && numVal(val) === 0) return true;
+    if (prop === 'scale' && numVal(val.split(/\s+/)[0]) === 0) return true;
+    if (prop === 'font-size' && numVal(val) === 0) return true;
+    if (['width', 'max-width', 'height', 'max-height'].includes(prop)
+        && numVal(val) === 0) return true;
+    if (prop === 'transform') {
+      const m = val.match(/scale[xy3d]*\(\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)/);
+      if (m && parseFloat(m[1]) === 0) return true;
+      const mx = val.match(/matrix\(\s*([+-]?[\d.]+)\s*,\s*([+-]?[\d.]+)\s*,\s*([+-]?[\d.]+)\s*,\s*([+-]?[\d.]+)/);
+      if (mx && parseFloat(mx[1]) === 0 && parseFloat(mx[4]) === 0) return true;
+    }
+    if (prop === 'clip-path') {
+      if (/^(circle|ellipse)\(\s*0/.test(val)) return true;
+      const ins = val.match(/inset\(([^)]*)\)/);
+      if (ins && ins[1].split(/\s+/).some((t) => numVal(t) !== null
+          && t.endsWith('%') && numVal(t) >= 50)) return true;
+    }
+    if (prop === 'clip' && /rect\(\s*0(px)?[\s,]+0(px)?[\s,]+0(px)?[\s,]+0(px)?\s*\)/.test(val)) return true;
+  }
+  return false;
+}
 function scanCss(css) {
   const bad = [];
   const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const vars = {};
+  for (const m of clean.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g)) {
+    vars[m[1].toLowerCase()] = m[2].trim().toLowerCase();
+  }
   for (const m of clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    const sel = m[1].trim(); const body = m[2];
-    if (!CRITICAL.some((c) => sel.includes(c))) continue;
-    if (/display\s*:\s*none/.test(body)
-        || /visibility\s*:\s*hidden/.test(body)
-        || /opacity\s*:\s*0(?![\d.])/.test(body)) bad.push(sel + '{' + body.trim() + '}');
+    if (!declHides(m[2], vars)) continue;
+    for (const sel of m[1].split(',')) {
+      if (selectorRelevant(sel)) bad.push(sel.trim() + '{' + m[2].trim() + '}');
+    }
   }
   return bad;
 }
@@ -39,16 +112,39 @@ function scanCss(css) {
   const css = read('tools/flowboard/css/style.css')
     + read('tools/flowboard/css/hmi.css');
   const bad = scanCss(css);
-  ok('G1 no hiding rule on critical dh-kmh/risk/odd/gap/ttc', bad.length === 0);
+  ok('R4 no hiding rule on critical/ancestor selectors', bad.length === 0);
   if (bad.length) console.log('  hiding rules: ' + bad.join(' | '));
-  ok('G1 scanner catches #dh-kmh visibility hidden !important',
-    scanCss('#dh-kmh{visibility:hidden!important}').length === 1);
-  ok('G1 scanner catches .dh-odd opacity 0',
-    scanCss('#drive-hud .dh-odd{opacity:0}').length === 1);
-  ok('G1 scanner catches #dh-risk display none',
-    scanCss('@media (max-width:900px){#dh-risk{display:none}}').length === 1);
-  ok('G1 scanner allows benign critical rule',
-    scanCss('#dh-ttc{font-size:14px;opacity:.9}').length === 0);
+  const counter = [
+    '#dh-kmh{visibility:hidden!important}',
+    '#drive-hud .dh-odd{opacity:0}',
+    '@media (max-width:900px){#dh-risk{display:none}}',
+    '#dh-kmh{opacity:0.0}', '#dh-kmh{opacity:.0}', '#dh-kmh{opacity:0%}',
+    '#dh-kmh{DISPLAY:NONE}', '#dh-risk{VISIBILITY:COLLAPSE}',
+    '.dh-lead{display:none}', '#drive-hud{opacity:.0}',
+    '.dh-speed{visibility:collapse}', 'body{opacity:0}',
+    '*{visibility:hidden}', '#dh-ttc{transform:scale(0)}',
+    '#dh-ttc{transform:scaleX(.0)}', '#dh-gap{font-size:0}',
+    '#dh-gap{font-size:0px}', '#dh-odd{clip-path:inset(50%)}',
+    '#dh-odd{clip:rect(0,0,0,0)}', '#dh-kmh{width:0}',
+    '#dh-kmh{max-width:0px}', '#dh-kmh{height:0.0}',
+    '#\\64 h-kmh{display:none}', '.dh-pedals{opacity:00}',
+    '#dh-risk{content-visibility:hidden}',
+    '[id=dh-kmh]{display:none}', '[class~=dh-lead]{opacity:0}',
+    '#dh-ttc{scale:0}', ':root{--hide:0} #dh-kmh{opacity:var(--hide)}',
+  ];
+  for (const c of counter) {
+    ok('R4 scanner catches ' + c, scanCss(c).length === 1);
+  }
+  const benign = [
+    '#dh-ttc{font-size:14px;opacity:.9}',
+    '#dh-att{display:none}', '#drive-hud.hidden{display:none}',
+    'body.scene3d-fullpage .ws-observe{display:none}',
+    '#dh-kmh{width:100%;transform:translateX(-50%)}',
+    '.dh-lead{min-width:0;opacity:.68}',
+  ];
+  for (const c of benign) {
+    ok('R4 scanner allows benign ' + c, scanCss(c).length === 0);
+  }
   ok('no !important width override on #drive-hud',
     !/#drive-hud[^{]*\{[^}]*width\s*:[^;}]*!important/.test(css));
 }
@@ -75,8 +171,8 @@ with sync_playwright() as pw:
     pg.goto(f"http://127.0.0.1:{port}/tools/flowboard/index.html", wait_until="load", timeout=30000)
     pg.wait_for_timeout(900)
     # 最坏样本：长标签 + 大数值 + 多芯片 + 12 车道 + 占用 0 栅格
-    INJECT = 'async () => {\n      const panel = await import(\'/tools/flowboard/js/vis/hud/HmiPanel.js\');\n      const model = await import(\'/tools/flowboard/js/vis/hud/HmiModel.js\');\n      const cells = btoa(String.fromCharCode(...Array.from({length: 96}, () => 1)));\n      const topo = { metrics: {\n        scene: { ego: {x:0,y:0,heading:0,speed:33,vx:33,vy:0,pitch:0.1,roll:-0.05},\n          lane:{width:3.5,count:12}, weather:\'fog\', lighting:\'night\', visibility_m:80,\n          perception_entities:[{type:\'car\',x:140,y:0,vx:5,vy:0,length:4.6}],\n          trajectory_path:[[0,0,7],[15,1,7],[30,2,6],[45,2,6]] },\n        behavior:{state:\'EMERGENCY\',target_speed:33,committed_lane:0,target_lane:11,\n          route_lane_goal:11,lane_count:12,left_ok:true,right_ok:false,left_gap:306.24,right_gap:3.24},\n        control_debug:{mode:\'MRM\',speed:33,target_speed:33,throttle:1,brake:1,steer:-1.5},\n        planning_debug:{active_scenario:\'VALET_PARKING\',active_stage:\'PARK_OUT\',driver_mode:\'NOA:ACTIVE\'},\n        occupancy:{grid_w:12,grid_h:8,cells_b64:cells,occupied_cells:0,free_cells:96},\n        tor:{state:\'TOR_REQUESTED\',countdown_s:9.9},\n        odd:{in_odd:false,violations:[\'visibility\',\'loc_untrustworthy\',\'weather\'],visibility_m:80},\n        bev:{count:123}, l3_events:[\'mystery_event\'],\n      }};\n      window.__layoutTopo = topo;\n      panel.updateHmiPanel(document.getElementById(\'hmi-body\'),\n        model.buildHmiState(topo, \'live\'));\n      const set=(id,t,c,show)=>{const e=document.getElementById(id);\n        if(e){e.textContent=t; if(c)e.className=c; if(show)e.style.display=\'\';}};\n      set(\'dh-kmh\',\'252\'); set(\'dh-ms\',\'70.0 m/s\');\n      set(\'dh-target\',\'目标 252 km/h · 指令 252\');\n      set(\'dh-beh\',\'紧急\',\'dh-chip tone-bad\');\n      set(\'dh-ctl\',\'MRM 最小风险\',\'dh-chip tone-bad\');\n      set(\'dh-drv\',\'领航辅助·激活\',\'dh-chip dh-chip-dim dh-chip-secondary tone-info\',1);\n      set(\'dh-tor\',\'接管请求 (9.9s)\',\'dh-chip tone-bad\',1);\n      set(\'dh-incident\',\'未知关键事件\',\'dh-chip tone-warn\',1);\n      set(\'dh-tl\',\'信号 红 99s\',\'dh-chip tone-bad\',1);\n      set(\'dh-scenario-stage\',\'代客泊车 · 泊出\',\'dh-chip dh-chip-secondary tone-idle\',1);\n      set(\'dh-loc-mode\',\'GNSS 融合定位\',\'dh-chip tone-ok\',1);\n      set(\'dh-bev-count\',\'BEV: 123\',\'dh-chip dh-chip-dim tone-idle\',1);\n      set(\'dh-diag\',\'后端延迟 2.2s\',\'dh-chip tone-warn\');\n      set(\'dh-thr-val\',\'100%\'); set(\'dh-brk-val\',\'100%\');\n      set(\'dh-steer\',\'-86.0°\'); set(\'dh-att\',\'P +45.0° · R -45.0°\');\n      set(\'dh-mu\',\'μ=0.10\',\'dh-chip tone-warn\');\n      document.getElementById(\'dh-thr\').style.width=\'100%\';\n      document.getElementById(\'dh-brk\').style.width=\'100%\';\n      set(\'dh-risk\',\'碰撞风险\',\'dh-chip tone-bad\');\n      set(\'dh-src\',\'源: 感知\'); set(\'dh-gap\',\'123 m\');\n      set(\'dh-ttc\',\'>30 s\'); set(\'dh-lane\',\'L12/12\');\n      set(\'dh-odd\',\'超出 ODD\',\'dh-chip tone-bad\');\n      document.getElementById(\'dh-odd-items\').innerHTML =\n        \'<span class="tone-bad">能见度 80m</span><span class="tone-bad">定位不可信</span>\'\n        + \'<span class="tone-bad">天气超限</span><span class="tone-warn">夜间</span>\';\n      const hud=document.getElementById(\'drive-hud\');\n      hud.classList.remove(\'fresh-unknown\'); hud.classList.add(\'fresh-live\');\n    }'
-    MEASURE = "() => {\n          const crit = {};\n          for (const id of ['dh-kmh','dh-risk','dh-odd','dh-gap','dh-ttc']) {\n            const e = document.getElementById(id);\n            if (!e) { crit[id] = null; continue; }\n            const b = e.getBoundingClientRect(); const cs = getComputedStyle(e);\n            crit[id] = {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,\n              display:cs.display, visibility:cs.visibility,\n              opacity:parseFloat(cs.opacity)};\n          }\n          const r = (id) => { const e = document.getElementById(id);\n            if (!e) return null; const b = e.getBoundingClientRect();\n            return {x: b.x, y: b.y, w: b.width, h: b.height,\n              right: b.right, display: getComputedStyle(e).display}; };\n          const odd = document.querySelector('.dh-odd');\n          const oddR = odd ? odd.getBoundingClientRect() : null;\n          // 列内不重叠：HUD 可见叶元素两两 rect 交叠面积\n          const leaves = [...document.querySelectorAll(\n            '#drive-hud .dh-chip, #drive-hud .dh-pedal-label,'\n            + ' #drive-hud .dh-pedal-val, #drive-hud .dh-pedals .dh-bar,'\n            + ' #drive-hud #dh-steer, #drive-hud #dh-att,'\n            + ' #drive-hud .dh-lead-grid > *, #drive-hud .dh-odd-items span,'\n            + ' #drive-hud #dh-kmh, #drive-hud #dh-ms, #drive-hud #dh-target,'\n            + ' #drive-hud #dh-src')]\n            .filter(e => { const cs = getComputedStyle(e); const b = e.getBoundingClientRect();\n              return cs.display !== 'none' && cs.visibility !== 'hidden'\n                && parseFloat(cs.opacity) > 0 && b.width > 0 && b.height > 0; })\n            .map(e => ({id: e.id || e.className + ':' + e.textContent.slice(0,8),\n              b: e.getBoundingClientRect()}));\n          const overlaps = [];\n          for (let i = 0; i < leaves.length; i++) {\n            for (let j = i + 1; j < leaves.length; j++) {\n              const a = leaves[i].b, c = leaves[j].b;\n              const ox = Math.min(a.right, c.right) - Math.max(a.x, c.x);\n              const oy = Math.min(a.bottom, c.bottom) - Math.max(a.y, c.y);\n              if (ox > 1 && oy > 1 && ox * oy > 4) {\n                overlaps.push(leaves[i].id + ' x ' + leaves[j].id\n                  + ' ' + Math.round(ox) + 'x' + Math.round(oy));\n              }\n            }\n          }\n          const secs = [...document.querySelectorAll('.hmi-sec')].map(e =>\n            ({sw: e.scrollWidth, cw: e.clientWidth,\n              h: Math.round(e.getBoundingClientRect().height)}));\n          const banner = document.getElementById('hmi-alerts');\n          const bb = banner ? banner.getBoundingClientRect() : null;\n          const lanes = document.querySelectorAll('.hmi-lane-box');\n          return {\n            innerW: window.innerWidth, innerH: window.innerHeight,\n            docSW: document.documentElement.scrollWidth,\n            hud: r('drive-hud'), crit, overlaps,\n            odd: oddR ? {w: oddR.width, right: oddR.right,\n              display: getComputedStyle(odd).display} : null,\n            secs,\n            banner: bb ? {w: Math.round(bb.width), h: Math.round(bb.height)} : null,\n            hmiW: (document.getElementById('hmi-body')||{}).clientWidth,\n            laneBoxes: lanes.length,\n            laneTarget: lanes.length ? lanes[lanes.length-1].className : '',\n            hmiSW: (document.getElementById('hmi-body')||{}).scrollWidth,\n            hmiCW: (document.getElementById('hmi-body')||{}).clientWidth,\n          };\n        }"
+    INJECT = 'async () => {\n      const panel = await import(\'/tools/flowboard/js/vis/hud/HmiPanel.js\');\n      const model = await import(\'/tools/flowboard/js/vis/hud/HmiModel.js\');\n      const cells = btoa(String.fromCharCode(...Array.from({length: 96}, () => 1)));\n      const topo = { metrics: {\n        scene: { ego: {x:0,y:0,heading:0,speed:33,vx:33,vy:0,pitch:0.1,roll:-0.05},\n          lane:{width:3.5,count:12}, weather:\'fog\', lighting:\'night\', visibility_m:80,\n          perception_entities:[{type:\'car\',x:140,y:0,vx:5,vy:0,length:4.6}],\n          trajectory_path:[[0,0,7],[15,1,7],[30,2,6],[45,2,6]] },\n        behavior:{state:\'EMERGENCY\',target_speed:33,committed_lane:0,target_lane:11,\n          route_lane_goal:11,lane_count:12,left_ok:true,right_ok:false,left_gap:306.24,right_gap:3.24},\n        control_debug:{mode:\'MRM\',speed:33,target_speed:33,throttle:1,brake:1,steer:-1.5},\n        planning_debug:{active_scenario:\'VALET_PARKING\',active_stage:\'PARK_OUT\',driver_mode:\'NOA:ACTIVE\'},\n        occupancy:{grid_w:12,grid_h:8,cells_b64:cells,occupied_cells:0,free_cells:96},\n        tor:{state:\'TOR_REQUESTED\',countdown_s:9.9},\n        odd:{in_odd:false,violations:[\'visibility\',\'loc_untrustworthy\',\'weather\'],visibility_m:80},\n        bev:{count:123}, l3_events:[\'mystery_event\'],\n      }};\n      window.__layoutTopo = topo;\n      panel.updateHmiPanel(document.getElementById(\'hmi-body\'),\n        model.buildHmiState(topo, \'live\'));\n      const set=(id,t,c,show)=>{const e=document.getElementById(id);\n        if(e){e.textContent=t; if(c)e.className=c; if(show)e.style.display=\'\';}};\n      set(\'dh-kmh\',\'252\'); set(\'dh-ms\',\'70.0 m/s\');\n      set(\'dh-target\',\'目标 252 km/h · 指令 252\');\n      set(\'dh-beh\',\'紧急\',\'dh-chip tone-bad\');\n      set(\'dh-ctl\',\'MRM 最小风险\',\'dh-chip tone-bad\');\n      set(\'dh-drv\',\'领航辅助·激活\',\'dh-chip dh-chip-dim dh-chip-secondary tone-info\',1);\n      set(\'dh-tor\',\'接管请求 (9.9s)\',\'dh-chip tone-bad\',1);\n      set(\'dh-incident\',\'未知关键事件\',\'dh-chip tone-warn\',1);\n      set(\'dh-tl\',\'信号 红 99s\',\'dh-chip tone-bad\',1);\n      set(\'dh-scenario-stage\',\'代客泊车 · 泊出\',\'dh-chip dh-chip-secondary tone-idle\',1);\n      set(\'dh-loc-mode\',\'GNSS 融合定位\',\'dh-chip tone-ok\',1);\n      set(\'dh-bev-count\',\'BEV: 123\',\'dh-chip dh-chip-dim tone-idle\',1);\n      set(\'dh-diag\',\'数据陈旧 1分51秒\',\'dh-diag-text tone-warn\');\n      set(\'dh-fresh\',\'最后已知 · 1分51秒\',\'dh-fresh tone-warn\',1);\n      set(\'dh-thr-val\',\'100%\'); set(\'dh-brk-val\',\'100%\');\n      set(\'dh-steer\',\'-86.0°\'); set(\'dh-att\',\'P +45.0° · R -45.0°\');\n      set(\'dh-mu\',\'μ=0.10\',\'dh-chip tone-warn\');\n      document.getElementById(\'dh-thr\').style.width=\'100%\';\n      document.getElementById(\'dh-brk\').style.width=\'100%\';\n      set(\'dh-risk\',\'碰撞风险\',\'dh-chip tone-bad\');\n      set(\'dh-src\',\'源: 感知\'); set(\'dh-gap\',\'123 m\');\n      set(\'dh-ttc\',\'>30 s\'); set(\'dh-lane\',\'L12/12\');\n      set(\'dh-odd\',\'超出 ODD\',\'dh-chip tone-bad\');\n      document.getElementById(\'dh-odd-items\').innerHTML =\n        \'<span class="tone-bad">能见度 80m</span><span class="tone-bad">定位不可信</span>\'\n        + \'<span class="tone-bad">天气超限</span><span class="tone-warn">夜间</span>\';\n      const hud=document.getElementById(\'drive-hud\');\n      hud.classList.remove(\'fresh-unknown\'); hud.classList.add(\'fresh-live\');\n    }'
+    MEASURE = "() => {\n          const crit = {};\n          for (const id of ['dh-kmh','dh-risk','dh-odd','dh-gap','dh-ttc']) {\n            const e = document.getElementById(id);\n            if (!e) { crit[id] = null; continue; }\n            const b = e.getBoundingClientRect(); const cs = getComputedStyle(e);\n            let chainOpacity = 1, chainOk = true, node = e;\n            while (node && node !== document.body) {\n              const ncs = getComputedStyle(node);\n              chainOpacity *= parseFloat(ncs.opacity);\n              if (ncs.display === 'none' || ncs.visibility === 'hidden'\n                  || ncs.visibility === 'collapse'\n                  || parseFloat(ncs.fontSize) === 0\n                  || (ncs.clipPath && ncs.clipPath !== 'none'\n                    && /inset\\(\\s*(5\\d|[6-9]\\d|100)%/.test(ncs.clipPath))) chainOk = false;\n              const tm = /matrix\\(([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+)/.exec(ncs.transform || '');\n              if (tm && parseFloat(tm[1]) === 0 && parseFloat(tm[4]) === 0) chainOk = false;\n              node = node.parentElement;\n            }\n            crit[id] = {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,\n              display:cs.display, visibility:cs.visibility,\n              opacity:parseFloat(cs.opacity), chainOpacity, chainOk,\n              text: e.textContent.trim()};\n          }\n          const r = (id) => { const e = document.getElementById(id);\n            if (!e) return null; const b = e.getBoundingClientRect();\n            return {x: b.x, y: b.y, w: b.width, h: b.height,\n              right: b.right, display: getComputedStyle(e).display}; };\n          const odd = document.querySelector('.dh-odd');\n          const oddR = odd ? odd.getBoundingClientRect() : null;\n          // 列内不重叠：HUD 可见叶元素两两 rect 交叠面积\n          const leaves = [...document.querySelectorAll(\n            '#drive-hud .dh-chip, #drive-hud .dh-pedal-label,'\n            + ' #drive-hud .dh-pedal-val, #drive-hud .dh-pedals .dh-bar,'\n            + ' #drive-hud #dh-steer, #drive-hud #dh-att,'\n            + ' #drive-hud .dh-lead-grid > *, #drive-hud .dh-odd-items span,'\n            + ' #drive-hud #dh-kmh, #drive-hud #dh-ms, #drive-hud #dh-target,'\n            + ' #drive-hud #dh-src')]\n            .filter(e => { const cs = getComputedStyle(e); const b = e.getBoundingClientRect();\n              return cs.display !== 'none' && cs.visibility !== 'hidden'\n                && parseFloat(cs.opacity) > 0 && b.width > 0 && b.height > 0; })\n            .map(e => ({id: e.id || e.className + ':' + e.textContent.slice(0,8),\n              b: e.getBoundingClientRect()}));\n          const overlaps = [];\n          for (let i = 0; i < leaves.length; i++) {\n            for (let j = i + 1; j < leaves.length; j++) {\n              const a = leaves[i].b, c = leaves[j].b;\n              const ox = Math.min(a.right, c.right) - Math.max(a.x, c.x);\n              const oy = Math.min(a.bottom, c.bottom) - Math.max(a.y, c.y);\n              if (ox > 1 && oy > 1 && ox * oy > 4) {\n                overlaps.push(leaves[i].id + ' x ' + leaves[j].id\n                  + ' ' + Math.round(ox) + 'x' + Math.round(oy));\n              }\n            }\n          }\n          const secs = [...document.querySelectorAll('.hmi-sec')].map(e =>\n            ({sw: e.scrollWidth, cw: e.clientWidth,\n              h: Math.round(e.getBoundingClientRect().height)}));\n          const banner = document.getElementById('hmi-alerts');\n          const bb = banner ? banner.getBoundingClientRect() : null;\n          const lanes = document.querySelectorAll('.hmi-lane-box');\n          return {\n            innerW: window.innerWidth, innerH: window.innerHeight,\n            docSW: document.documentElement.scrollWidth,\n            hud: r('drive-hud'), crit, overlaps,\n            odd: oddR ? {w: oddR.width, right: oddR.right,\n              display: getComputedStyle(odd).display} : null,\n            secs,\n            banner: bb ? {w: Math.round(bb.width), h: Math.round(bb.height)} : null,\n            hmiW: (document.getElementById('hmi-body')||{}).clientWidth,\n            laneBoxes: lanes.length,\n            laneTarget: lanes.length ? lanes[lanes.length-1].className : '',\n            hmiSW: (document.getElementById('hmi-body')||{}).scrollWidth,\n            hmiCW: (document.getElementById('hmi-body')||{}).clientWidth,\n            pedalGroups: [...document.querySelectorAll('.dh-pedal-group')]\n              .filter(g => getComputedStyle(g).display !== 'none')\n              .map(g => { const b = g.getBoundingClientRect();\n                return {x:b.x, right:b.right, y:b.y, bottom:b.bottom,\n                  text:g.textContent.trim()}; }),\n            diag: (() => { const e = document.getElementById('dh-diag');\n              if (!e) return null; const cs = getComputedStyle(e);\n              return {cls:e.className, font:parseFloat(cs.fontSize),\n                parent:e.parentElement ? e.parentElement.className : '',\n                text:e.textContent.trim(),\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            fresh: (() => { const e = document.getElementById('dh-fresh');\n              if (!e) return null; const b = e.getBoundingClientRect();\n              return {text:e.textContent.trim(), w:b.width, h:b.height,\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            secGaps: [...document.querySelectorAll('.hmi-sec')].map(sec => {\n              const kids = [...sec.children].filter(k => {\n                const b = k.getBoundingClientRect();\n                return getComputedStyle(k).display !== 'none' && b.height > 0; });\n              let maxGap = 0;\n              for (let i = 1; i < kids.length; i++) {\n                const gap = kids[i].getBoundingClientRect().top\n                  - kids[i-1].getBoundingClientRect().bottom;\n                if (gap > maxGap) maxGap = gap;\n              }\n              return Math.round(maxGap); }),\n            occCanvasH: Math.round((document.getElementById('hmi-occ-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trajCanvasH: Math.round((document.getElementById('hmi-traj-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n          };\n        }"
     pg.evaluate(INJECT)
     pg.wait_for_timeout(300)
     for w in (1920, 900, 640, 375):
@@ -151,6 +247,8 @@ for (const w of [1920, 900, 640, 375]) {
       !!c && c.display !== 'none' && c.visibility !== 'hidden'
       && c.opacity > 0 && c.w > 0 && c.h > 0
       && c.x >= -1 && c.right <= w + 1 && c.y >= -1 && c.bottom <= m.innerH + 1);
+    ok(`${w} R4 #${id} ancestor chain visible + text non-empty`,
+      !!c && c.chainOk && c.chainOpacity > 0 && !!c.text);
     if (c && !(c.x >= -1 && c.right <= w + 1 && c.y >= -1 && c.bottom <= m.innerH + 1)) {
       console.log(`  #${id} rect x=${Math.round(c.x)} y=${Math.round(c.y)} `
         + `right=${Math.round(c.right)} bottom=${Math.round(c.bottom)} vh=${m.innerH}`);
@@ -164,6 +262,20 @@ for (const w of [1920, 900, 640, 375]) {
   ok(`${w} HMI body no overflow`, m.hmiSW <= m.hmiCW + 1);
   ok(`${w} 12 lane boxes, target L12 highlighted`,
     m.laneBoxes === 12 && String(m.laneTarget).includes('is-target'));
+  ok(`${w} R4 pedal groups inseparable + separated`,
+    (m.pedalGroups || []).length >= 2
+    && m.pedalGroups[0].text.includes('油门')
+    && m.pedalGroups[0].text.includes('100%')
+    && m.pedalGroups[1].text.includes('制动')
+    && (m.pedalGroups[1].y > m.pedalGroups[0].y + 4
+      || m.pedalGroups[1].x - m.pedalGroups[0].right >= 6));
+  ok(`${w} R4 diag secondary line not main chip`,
+    !!m.diag && !m.diag.cls.includes('dh-chip')
+    && m.diag.parent.includes('dh-diag-line') && m.diag.font <= 10
+    && !m.diag.truncated);
+  ok(`${w} R4 freshness age complete not truncated`,
+    !!m.fresh && m.fresh.text.includes('1分51秒') && !m.fresh.truncated
+    && m.fresh.h > 0);
 }
 {
   const m = data.widths['1920'];
@@ -172,6 +284,10 @@ for (const w of [1920, 900, 640, 375]) {
     hs.length === 4 && Math.max(...hs) - Math.min(...hs) <= 2);
   ok(`1920 banner height follows content h=${m.banner && m.banner.h}`,
     !!m.banner && m.banner.h > 0 && m.banner.h <= 72);
+  ok(`1920 R4 perception/planning internal gaps small gaps=${(m.secGaps || []).join('/')}`,
+    (m.secGaps || []).length === 4 && m.secGaps[1] <= 20 && m.secGaps[2] <= 20);
+  ok(`1920 R4 occ/traj canvas enlarged occH=${m.occCanvasH} trajH=${m.trajCanvasH}`,
+    m.occCanvasH >= 100 && m.trajCanvasH >= 100);
 }
 {
   const t = data.twoSource || {};
