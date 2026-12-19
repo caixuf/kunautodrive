@@ -84,16 +84,16 @@ export function createConnectorView(scene) {
       polygonOffsetUnits: offsetFactor * 2,
     });
     // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
-    applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.72 }); // R10 与主路同口径，软斑可辨
+    applyWorldDetail(mat, makeWearTexture(true), { tileM: 8, strength: 0.88 }); // R11 与主路同口径，软斑追尾可辨
     mat.userData = { ownedByConnector: true };
     return mat;
   }
 
   /** 创建防 z-fight 路面标线材质（紧凑负偏移，避免遮挡上方规划轨迹与感知层） */
-  function _makeMarkMat(colorHex, wearStrength = 0.55, wearTileM = 2.5, desat = 0) {
+  function _makeMarkMat(colorHex, wearStrength = 0.55, wearTileM = 2.5, desat = 0, tone = 1) {
     const mat = new THREE.MeshStandardMaterial({
       color: colorHex,
-      roughness: 0.6,
+      roughness: 0.85,
       metalness: 0.0,
       // transparent：标线进透明 pass 并靠 renderOrder(3/4) 排在
       // 路口补丁(2)之后绘制；否则补丁 alpha=1 内芯后绘盖住导流虚线
@@ -104,8 +104,11 @@ export function createConnectorView(scene) {
       polygonOffsetFactor: -2.5,
       polygonOffsetUnits: -5,
     });
-    // R6 斑马/导流磨损加重（调用方传强档），停止线/箭头保中档可辨
-    applyWorldDetail(mat, makeWearTexture(), { tileM: wearTileM, strength: wearStrength, desat });
+    /* R11 tone 明度乘子走 shader：斑马 token 近白、desat 对
+     * 近白无效（灰度≈原色）前景仍纯白；tone 压明度才是真源
+     * 修复，且 material.color 保持 token 精确值（junction
+     * 测试按色值识别斑马条纹，乘 color 会打挂识别）。 */
+    applyWorldDetail(mat, makeWearTexture(), { tileM: wearTileM, strength: wearStrength, desat, tone });
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -560,6 +563,7 @@ export function createConnectorView(scene) {
     const arrowInstances = [];    // {x, z, rotY, len, w} 地面导向箭头与人行预告菱形
     const apronPos = [];          // R7 路口四角人行道铺装扇面（合并三角）
     const cornerCurbPos = [];     // R7 四角圆角路缘带（合并三角）
+    const cornerFilletPos = [];   // R11 四角沥青转角 fillet（消月牙）
 
     for (let ci = 0; ci < centers.length; ci++) {
       const c = centers[ci];
@@ -803,15 +807,73 @@ export function createConnectorView(scene) {
           for (let k = 0; k < poly.length; k++) {
             pushTriPos(apronPos, centroid, poly[k], poly[(k + 1) % poly.length], baseY + 0.095);
           }
-          // 圆角路缘带：沿 hw+0.62 内缘线走弧；整带同样圆盘裁剪，
-          // 锐角 cii 远移时路缘带不扎出 maxR 之外（R8 clampTip
-          // 从远移的 cii 起算，路缘实际落在 20m+ 外）。
+          /* R11 四角圆弧路缘贴路面边缘 + 月牙消（真源）：
+           * R10 路缘弧 r≈2.2 内缩在扇面里，弧与路面方角之间
+           * 露出铺装月牙（扇面填满方角、弧只是一条线）。
+           * 真实转角是路面边缘本身走圆弧：现以 R=4.2m 圆弧
+           * 与两臂路缘线（hw+0.62）相切，弧内侧（方角与弧
+           * 之间）铺沥青转角 fillet 覆盖扇面月牙区，路缘带
+           * 沿弧外侧贴路面边缘——弧即沥青/铺装分界，无月牙。
+           * 仅近直角/钝角（0.85–1.95rad）走 fillet；锐角
+           * 切点远移仍走 R10 小弧+钳制路径（单测口径不变）。 */
           const cIn1 = a1.hw + 0.62, cIn2 = a2.hw + 0.62;
           const out1 = a1.hw + outPad, out2 = a2.hw + outPad;
           const cii = lineIntersect(a1, cIn1, a2, cIn2);
           const cio = lineIntersect(a1, cIn1, a2, out2);
           const coi = lineIntersect(a1, out1, a2, cIn2);
           if (!cii || !cio || !coi) continue;
+          const clampCurb = (q) => {
+            const l = Math.hypot(q.x - c.x, q.z - c.z);
+            const lim = maxR - 0.25;
+            return l > lim
+              ? { x: c.x + (q.x - c.x) / l * lim, z: c.z + (q.z - c.z) / l * lim }
+              : q;
+          };
+          if (ang >= 0.85 && ang <= 1.95) {
+            const Rr = 4.2;
+            const Lt = Rr / Math.tan(ang / 2); // 切点距方角距离
+            const dirOf = (to) => {
+              const dx = to.x - cii.x, dz = to.z - cii.z;
+              const l = Math.hypot(dx, dz) || 1;
+              return { x: dx / l, z: dz / l, len: l };
+            };
+            const d1 = dirOf(cio), d2 = dirOf(coi);
+            const T1 = { x: cii.x + d1.x * Lt, z: cii.z + d1.z * Lt };
+            const T2 = { x: cii.x + d2.x * Lt, z: cii.z + d2.z * Lt };
+            const O = lineIntersect(a1, cIn1 + Rr, a2, cIn2 + Rr);
+            if (!O) continue;
+            const a0 = Math.atan2(T1.z - O.z, T1.x - O.x); // exempt: 弧插值角，非 heading
+            let da = Math.atan2(T2.z - O.z, T2.x - O.x) - a0; // exempt: 同上
+            while (da > Math.PI) da -= Math.PI * 2;
+            while (da < -Math.PI) da += Math.PI * 2;
+            const arcPts = [];
+            for (let k = 0; k <= 12; k++) {
+              const aa = a0 + da * (k / 12);
+              arcPts.push({ x: O.x + Math.cos(aa) * Rr, z: O.z + Math.sin(aa) * Rr }); // exempt: 圆弧点
+            }
+            // 沥青 fillet：方角 cii → 切点 → 弧 → 切点，扇形三角
+            const fillet = [cii, T1, ...arcPts.slice(1, -1), T2];
+            for (let k = 1; k + 1 < fillet.length; k++) {
+              pushTriPos(cornerFilletPos, fillet[0], fillet[k], fillet[k + 1], baseY + 0.108);
+            }
+            // 路缘带沿弧外侧（朝 O 侧=铺装侧）贴路面边缘
+            const end1 = { x: cii.x + d1.x * (Lt + 1.8), z: cii.z + d1.z * (Lt + 1.8) };
+            const end2 = { x: cii.x + d2.x * (Lt + 1.8), z: cii.z + d2.z * (Lt + 1.8) };
+            const curbLine = [end1, T1, ...arcPts.slice(1, -1), T2, end2];
+            for (let k = 0; k + 1 < curbLine.length; k++) {
+              const pA = curbLine[k], pB = curbLine[k + 1];
+              const ex = pB.x - pA.x, ez = pB.z - pA.z;
+              const el = Math.hypot(ex, ez) || 1;
+              let nx = -ez / el, nz = ex / el;
+              const mx = (pA.x + pB.x) / 2, mz = (pA.z + pB.z) / 2;
+              if (nx * (O.x - mx) + nz * (O.z - mz) < 0) { nx = -nx; nz = -nz; }
+              const qA = { x: pA.x + nx * 0.32, z: pA.z + nz * 0.32 };
+              const qB = { x: pB.x + nx * 0.32, z: pB.z + nz * 0.32 };
+              pushTriPos(cornerCurbPos, pA, pB, qB, baseY + 0.16);
+              pushTriPos(cornerCurbPos, pA, qB, qA, baseY + 0.16);
+            }
+            continue;
+          }
           const r = 1.0 + 1.2 * blend; // R10 圆弧半径加大，扇面转角弧线可读
           const toward = (from, to, dist) => {
             const dx = to.x - from.x, dz = to.z - from.z;
@@ -822,38 +884,26 @@ export function createConnectorView(scene) {
           const arcA = toward(cii, cio, r);
           const arcB = toward(cii, coi, r);
           const arcPts = [];
-          for (let k = 0; k <= 9; k++) { // R10 弧段加密 5→9，弧不折线化
+          for (let k = 0; k <= 9; k++) {
             const tt = k / 9, uu = 1 - tt;
             arcPts.push({
               x: uu * uu * arcA.x + 2 * uu * tt * cii.x + tt * tt * arcB.x,
               z: uu * uu * arcA.z + 2 * uu * tt * cii.z + tt * tt * arcB.z,
             });
           }
-          /* R10 锐角路缘真生成（记账真源）：锐角时 cii/cio/coi
-           * 沿楔尖远移（0.5rad 时半径 24–30m > maxR 16.7），
-           * 整带圆盘裁剪后实际为零——R9 只测扇面、路缘静默缺失。
-           * 现路缘线点径向钳到 maxR-0.25 圆上：锐角时路缘沿
-           * 扇面外缘成弧（与扇面同界），直角时各点本在圆内
-           * 钳制不触发、圆角弧原样。零口径只剩 <0.35/>2.4
-           * 同门控（见上注释+单测双零断言）。 */
-          const clampCurb = (q) => {
-            const l = Math.hypot(q.x - c.x, q.z - c.z);
-            const lim = maxR - 0.25;
-            return l > lim
-              ? { x: c.x + (q.x - c.x) / l * lim, z: c.z + (q.z - c.z) / l * lim }
-              : q;
-          };
+          /* R10 锐角路缘钳制：路缘线点径向钳到 maxR-0.25，
+           * 锐角沿扇面外缘成弧（见 R10 记录）。 */
           const curbLine = [cio, ...arcPts, coi].map(clampCurb);
           for (let k = 0; k + 1 < curbLine.length; k++) {
             const pA = curbLine[k], pB = curbLine[k + 1];
             const inOff = (q) => {
               const dx = cii.x - q.x, dz = cii.z - q.z;
               const l = Math.hypot(dx, dz) || 1;
-              return { x: q.x + (dx / l) * 0.30, z: q.z + (dz / l) * 0.30 }; // R10 路缘带加宽 0.18→0.30
+              return { x: q.x + (dx / l) * 0.30, z: q.z + (dz / l) * 0.30 };
             };
             const quad = clipDisk([pA, pB, inOff(pB), inOff(pA)], maxR);
             for (let m = 1; m + 1 < quad.length; m++) {
-              pushTriPos(cornerCurbPos, quad[0], quad[m], quad[m + 1], baseY + 0.16); // R10 路缘微抬，与扇面分层
+              pushTriPos(cornerCurbPos, quad[0], quad[m], quad[m + 1], baseY + 0.16);
             }
           }
         }
@@ -1053,6 +1103,18 @@ export function createConnectorView(scene) {
       mesh.receiveShadow = true;
       group.add(mesh);
     }
+    if (cornerFilletPos.length) {
+      // R11 沥青转角 fillet：与主路同材质同磨损，覆盖扇面
+      // 月牙区，圆弧路缘即其外缘（贴路面边缘）
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(cornerFilletPos, 3));
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, _makeAsphaltMat(JUNCTION_COLOR, -1));
+      mesh.name = 'junction-corner-fillet';
+      mesh.receiveShadow = true;
+      mesh.renderOrder = 2;
+      group.add(mesh);
+    }
     if (cornerCurbPos.length) {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(cornerCurbPos, 3));
@@ -1073,17 +1135,24 @@ export function createConnectorView(scene) {
 
     if (crossInstances.length) {
       const geo = getBox(1, 0.02, 1);
-      const mat = _makeMarkMat(CROSSWALK_COLOR, 0.95, 2.2, 0.20); // R10 斑马磨损加重+降纯白（desat 向灰收，token 锁定值不动）
+      // R11 斑马前景非纯白：tone 0.72 压明度 + 逐条明度差
+      // （0.86–1.0 确定性），磨损 tile 收小加密
+      const mat = _makeMarkMat(CROSSWALK_COLOR, 0.95, 1.8, 0.20, 0.72);
       const mesh = new THREE.InstancedMesh(geo, mat, crossInstances.length);
+      mesh.name = 'crosswalk-stripes';
       mesh.renderOrder = 4;
       const dummy = new THREE.Object3D();
+      const stripeTint = new THREE.Color();
       crossInstances.forEach((s, i) => {
         dummy.position.set(s.x, s.y, s.z);
         dummy.rotation.y = s.rotY;
         dummy.scale.set(s.len, 1, s.w);
         dummy.updateMatrix();
         mesh.setMatrixAt(i, dummy.matrix);
+        const v = 0.86 + ((i * 37) % 10) / 10 * 0.14;
+        mesh.setColorAt(i, stripeTint.setRGB(v, v, v * 0.99));
       });
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.instanceMatrix.needsUpdate = true;
       mesh.receiveShadow = true;
       group.add(mesh);

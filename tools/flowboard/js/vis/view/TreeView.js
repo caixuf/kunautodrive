@@ -200,18 +200,18 @@ export function createTreeView(scene) {
     const trunkGeo = new THREE.CylinderGeometry(TRUNK_R * 0.72, TRUNK_R * 1.45, TRUNK_H, 7);
     const branchGeo = new THREE.CylinderGeometry(0.035, 0.075, 1.5, 5);
     branchGeo.translate(0, 0.75, 0);
-    /* R10 树池方形不规则土坑：旧圆柱土盘读作圆碟贴在人行道上。
-     * 改方形土坑（1.24m 方、顶面与人行道齐平 +0.09、坑体下沉不
-     * 凸出），四角顶点确定性内收/外扩破正方形轮廓（不规则坑沿），
-     * 逐株旋转错角（见下 rotY+variant 偏移）整排不复制同一方块。
+    /* R11 树池齐平无板边：R10 方盒坑（厚 0.10）侧面在人行道
+     * 外草带上露出一圈板边，读作木板盖。现改零厚度平面土面
+     * （PlaneGeometry 旋转贴地），顶面与人行道齐平 +0.091，
+     * 无侧面即无板边；四角确定性收放破正方形、逐株错角。
      * 同 1 批 InstancedMesh 不增 draw。 */
-    const pitGeo = new THREE.BoxGeometry(1.24, 0.10, 1.24);
+    const pitGeo = new THREE.PlaneGeometry(1.24, 1.24);
+    pitGeo.rotateX(-Math.PI / 2);
     {
       const pp = pitGeo.attributes.position;
       for (let vi = 0; vi < pp.count; vi++) {
         const px = pp.getX(vi), pz = pp.getZ(vi);
         if (Math.abs(px) > 0.5 && Math.abs(pz) > 0.5) {
-          // 角点按象限确定性收放 0.86..1.08，坑沿不规则
           const k = 0.86 + ((Math.sign(px) * 3 + Math.sign(pz) * 7 + 10) % 5) * 0.055;
           pp.setX(vi, px * k); pp.setZ(vi, pz * (1.72 - k));
         }
@@ -227,7 +227,12 @@ export function createTreeView(scene) {
       for (let vi = 0; vi < pos.count; vi++) {
         const vx = pos.getX(vi), vy = pos.getY(vi), vz = pos.getZ(vi);
         const jitter = 0.92 + ((Math.abs(Math.round(vx * 91 + vy * 57 + vz * 131)) % 29) / 29) * 0.16; // R3 弱化刻面
-        pos.setXYZ(vi, vx * jitter, vy * jitter, vz * jitter);
+        // R11 冠底顶点额外纵向扰动：下半球顶点 y 逐点错落，
+        // 簇底不再是同一水平切面（平切底真源之一）
+        const droop = vy < -0.25
+          ? 1 + ((Math.abs(Math.round(vx * 173 + vz * 211)) % 23) / 23) * 0.34
+          : 1;
+        pos.setXYZ(vi, vx * jitter, vy * jitter * droop, vz * jitter);
       }
       canopyGeo.computeVertexNormals();
     }
@@ -282,7 +287,7 @@ export function createTreeView(scene) {
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(s.x, s.py + 0.04, s.z); // R10 方土坑顶面 +0.09 与人行道齐平、不凸碟
+      dummy.position.set(s.x, s.py + 0.091, s.z); // R11 零厚度土面与人行道顶面（+0.09）齐平、无板边
       dummy.rotation.set(0, rotY + variant * 0.9, 0); // 逐株错角，坑形整排不复制
       dummy.scale.set(0.92 + variant * 0.22, 1, 0.92 + (1 - variant) * 0.22);
       dummy.updateMatrix();
@@ -307,7 +312,7 @@ export function createTreeView(scene) {
           s.py + trunkH + cl.dy * crownScale,
           s.z + (cl.dx * sinR + cl.dz * cosR) * crownScale,
         ); // Coord: sampled THREE coordinates
-        dummy.rotation.set(0, rotY + ci * 1.13, 0);
+        dummy.rotation.set(cl.tiltX || 0, rotY + ci * 1.13, cl.tiltZ || 0); // R11 簇倾斜，冠底不平切
         dummy.scale.set(cl.r * crownScale, cl.r * cl.sy * crownScale, cl.r * crownScale);
         dummy.updateMatrix();
         const layer = ci % layerCount;

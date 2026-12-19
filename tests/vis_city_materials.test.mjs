@@ -15,6 +15,7 @@ import {
   canopyClusterCount, canopyClusters, canopyDetail, facadeVariantForSeed,
   facadeWindowLit, groundRepeatForSize, hash01, makeFacadeTexture,
   makePavingTexture, makeWearTexture, treeTint, clearProceduralTextureCache,
+  STOREFRONT_TILE_M, STOREFRONT_BAYS, STOREFRONT_DOOR_BAY,
 } from '../tools/flowboard/js/vis/utils/ProceduralMaterials.js';
 import { getStdMaterial, getBox, getCylinder, getPlane, disposeOwned } from '../tools/flowboard/js/vis/core/AssetFactory.js';
 import { createConnectorView } from '../tools/flowboard/js/vis/view/ConnectorView.js';
@@ -27,7 +28,7 @@ import { createBarrierView } from '../tools/flowboard/js/vis/view/BarrierView.js
 import { createStreetFurnitureView } from '../tools/flowboard/js/vis/view/StreetFurnitureView.js';
 import { createWorldPropsView } from '../tools/flowboard/js/vis/view/WorldPropsView.js';
 import { createTreeView } from '../tools/flowboard/js/vis/view/TreeView.js';
-import { createBuildingView } from '../tools/flowboard/js/vis/view/BuildingView.js';
+import { createBuildingView, BUILDING_BASE_TIERS } from '../tools/flowboard/js/vis/view/BuildingView.js';
 import { createStreetlightView } from '../tools/flowboard/js/vis/view/StreetlightView.js';
 import { createGroundView } from '../tools/flowboard/js/vis/view/GroundView.js';
 import { createRoadView } from '../tools/flowboard/js/vis/view/RoadView.js';
@@ -52,7 +53,7 @@ eq('树冠簇布局确定性', JSON.stringify(clustersA), JSON.stringify(cluster
 ok('树冠簇非同心（簇心互异）',
   new Set(clustersA.map((c) => c.dx.toFixed(2) + ',' + c.dz.toFixed(2))).size >= 4);
 ok('树冠簇半径/高度在真实行道树比例内',
-  clustersA.every((c) => c.r > 0.6 && c.r < 1.9 && c.dy > 0.4 && c.dy < 3.0));
+  clustersA.every((c) => c.r > 0.6 && c.r < 1.9 && c.dy > 0.1 && c.dy < 3.0)); // R11 底簇下垂 dy 可至 0.17
 ok('树冠色相乘子值域合理',
   [0, 0.5, 1].every((v) => [0, 2, 4].every((i) =>
     treeTint(v, i).every((ch) => ch > 0.6 && ch < 1.3))));
@@ -586,8 +587,8 @@ function sharedAssetInScene(scene) {
       minModStrong = Math.min(minModStrong, (242 * (1 - a) + v * a) / 242);
     }
   }
-  ok('strong 磨损调制深度 0.70..0.80（R8 云团对比降，实测 ' + minModStrong.toFixed(2) + '）',
-    minModStrong >= 0.70 && minModStrong <= 0.80);
+  ok('R11 strong 磨损调制深度 0.55..0.65（追尾软斑可辨，实测 ' + minModStrong.toFixed(2) + '）',
+    minModStrong >= 0.55 && minModStrong <= 0.65);
 }
 
 // ── R4：路口补丁羽化裙边 + 导流虚线整段不碎 ──
@@ -1010,11 +1011,11 @@ function sharedAssetInScene(scene) {
   };
   const redHalos = halos();
   ok('信号灯红相位 halo 恰一亮（' + redHalos.join(',') + '）',
-    redHalos.filter((v) => v > 0.02).length === 1 && Math.max(...redHalos) === 0.035); // R10 halo 0.035 精确口径
+    redHalos.filter((v) => v > 0.005).length === 1 && Math.max(...redHalos) === 0.02); // R11 halo 0.02 精确口径
   tl.update(tlEnt('green'));
   const greenHalos = halos();
   ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
-    greenHalos.filter((v) => v > 0.02).length === 1 && Math.max(...greenHalos) === 0.035
+    greenHalos.filter((v) => v > 0.005).length === 1 && Math.max(...greenHalos) === 0.02
     && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
   {
     // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内，背面不漏光
@@ -1736,14 +1737,14 @@ function sharedAssetInScene(scene) {
     let pit = null;
     tScene.traverse((o) => { if (o.name === 'tree-pit') pit = o; });
     const pp = pit && pit.geometry.parameters;
-    ok('R10 树池方形土坑（' + (pp ? pp.width + '×' + pp.depth : '?') + '，非圆碟）',
-      !!pp && pp.width >= 1.1 && pp.depth >= 1.1 && pp.height <= 0.12);
+    ok('R11 树池零厚度平面土面（' + (pp ? pp.width + '×' + pp.height : '?') + '，无板边）',
+      !!pp && pp.width >= 1.1 && pp.height >= 1.1 && pp.depth === undefined);
     tv.clear();
   }
 
   // V-C6 TL 遮阳上檐/侧翼 + 绿芯 token；车库顶灯/红管哑光
-  ok('R10 TL 绿芯信号绿 token（0x' + SCENE.tlGreen.toString(16) + '）',
-    SCENE.tlGreen === 0x0a9a4a);
+  ok('R11 TL 深信号绿 token（0x' + SCENE.tlGreen.toString(16) + '）',
+    SCENE.tlGreen === 0x0a7d33);
   {
     const tScene = new THREE.Scene();
     const tl = createTrafficLightView(tScene);
@@ -1777,6 +1778,190 @@ function sharedAssetInScene(scene) {
       + '≥0.6 / 顶灯 emissive ' + ledEmissive + '≤0.55',
       padRough >= 0.7 && pipeRough >= 0.6 && ledEmissive <= 0.55);
     gv.clear();
+  }
+}
+
+
+// ── R11 必须改 ──
+{
+  // V-C2 四角 fillet 消月牙 + 路缘贴弧 + 斑马非纯白
+  const sc = new THREE.Scene();
+  createConnectorView(sc).build({ edges: [
+    { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+    { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+    { id: 's', type: 'urban', name: 's', lanes: 4, lane_width: 3.5, nodes: [[0, -160, 0], [0, 0, 0]] },
+    { id: 'n', type: 'urban', name: 'n', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [0, 160, 0]] },
+  ] });
+  let fillet = null, curb = null, cross = null;
+  sc.traverse((o) => {
+    if (o.name === 'junction-corner-fillet') fillet = o;
+    if (o.name === 'junction-corner-curb') curb = o;
+    if (o.name === 'crosswalk-stripes') cross = o;
+  });
+  const inTri = (px, pz, a, b, c) => {
+    const d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+    if (Math.abs(d) < 1e-9) return false;
+    const l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (pz - c[1])) / d;
+    const l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (pz - c[1])) / d;
+    return l1 >= -1e-6 && l2 >= -1e-6 && l1 + l2 <= 1 + 1e-6;
+  };
+  const trisOf = (mesh) => {
+    const pos = mesh.geometry.attributes.position; const tris = [];
+    for (let i = 0; i + 2 < pos.count; i += 3) {
+      tris.push([0, 1, 2].map((k) => [pos.getX(i + k), pos.getZ(i + k)]));
+    }
+    return tris;
+  };
+  // 月牙区采样点（方角 7.62 与弧之间对角点）四象限全被沥青 fillet 覆盖
+  const fTris = fillet ? trisOf(fillet) : [];
+  let moonCovered = 0;
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+    if (fTris.some((t) => inTri(sx * 8.2, sz * 8.2, t[0], t[1], t[2]))) moonCovered++;
+  }
+  eq('R11 四角月牙区沥青 fillet 全覆盖（四象限）', moonCovered, 4);
+  // 路缘贴弧：NE 象限路缘顶点距弧心 (11.82,11.82) 在 R..R+0.35 带内有弧段顶点
+  let arcVerts = 0;
+  if (curb) {
+    const pos = curb.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i);
+      if (x > 7 && z > 7) {
+        const d = Math.hypot(x - 11.82, z - 11.82);
+        if (d >= 4.15 && d <= 4.60) arcVerts++;
+      }
+    }
+  }
+  ok('R11 圆弧路缘贴路面边缘（弧带顶点 ' + arcVerts + ' ≥12）', arcVerts >= 12);
+  // 斑马非纯白：材质明度压 + 逐条 instanceColor 差
+  let tintSpread = 0;
+  if (cross && cross.instanceColor) {
+    let mn = 1, mx = 0;
+    for (let i = 0; i < cross.count; i++) {
+      mn = Math.min(mn, cross.instanceColor.getX(i));
+      mx = Math.max(mx, cross.instanceColor.getX(i));
+    }
+    tintSpread = mx - mn;
+  }
+  let crossTone = 1;
+  if (cross && cross.material.onBeforeCompile) {
+    const fake = { vertexShader: '#include <begin_vertex>',
+      fragmentShader: '#include <map_fragment>', uniforms: {} };
+    cross.material.onBeforeCompile(fake);
+    crossTone = fake.uniforms.cityDetailTone ? fake.uniforms.cityDetailTone.value : 1;
+  }
+  ok('R11 斑马前景非纯白（tone=' + crossTone + ' ≤0.75，token 色值不变，逐条明度差 '
+    + tintSpread.toFixed(2) + '）',
+    !!cross && crossTone <= 0.75 && cross.material.color.getHex() === SCENE.crosswalk
+    && tintSpread >= 0.08);
+
+  // V-C5 裙楼大 tile 门距 + 台座梯度 + 树冠无平切底
+  ok('R11 裙楼沿街 30m 至多一门（tile ' + STOREFRONT_TILE_M + 'm，'
+    + STOREFRONT_BAYS + ' 开间仅 col=' + STOREFRONT_DOOR_BAY + ' 一门）',
+    STOREFRONT_TILE_M >= 30 && STOREFRONT_DOOR_BAY >= 0
+    && STOREFRONT_DOOR_BAY < STOREFRONT_BAYS);
+  {
+    const tiers = BUILDING_BASE_TIERS;
+    const lum = tiers.map((t) => t.rgb[0] * 0.299 + t.rgb[1] * 0.587 + t.rgb[2] * 0.114);
+    ok('R11 台座梯度可分（外扩 ' + tiers.map((t) => t.expand).join('/')
+      + '，顶高 ' + tiers.map((t) => t.topY).join('/')
+      + '，明度 ' + lum.map((v) => v.toFixed(2)).join('/') + '）',
+      tiers[2].expand - tiers[0].expand >= 3.5
+      && tiers[0].topY - tiers[2].topY >= 0.4
+      && lum[0] - lum[1] >= 0.6 && lum[1] - lum[2] >= 0.25);
+  }
+  {
+    // 冠底高低错落：多株底簇底缘 (dy-r*sy) 极差 + tilt 非零
+    let mn = Infinity, mx = -Infinity, tiltOk = true;
+    for (const v of [0, 0.25, 0.5, 0.75, 1]) {
+      for (const cl of canopyClusters(v, 7)) {
+        const bottom = cl.dy - cl.r * cl.sy;
+        mn = Math.min(mn, bottom); mx = Math.max(mx, bottom);
+        if (!(Math.abs(cl.tiltX) > 0.01 || Math.abs(cl.tiltZ) > 0.01)) tiltOk = false;
+      }
+    }
+    ok('R11 树冠无平切底（簇底极差 ' + (mx - mn).toFixed(2) + 'm，tilt 全非零）',
+      mx - mn >= 0.9 && tiltOk);
+  }
+
+  // V-C6 TL 上檐投影 + ETC 岛余量 + 车库饱和
+  {
+    const tScene = new THREE.Scene();
+    const tl = createTrafficLightView(tScene);
+    tl.update({ entities: [{ type: 'tl', id: 71, x: 50, y: 6, heading: 0, state: 'green', remain_s: 9 }] });
+    let topD = 0, topW = 0, lipH = 0, lipW = 0;
+    tScene.traverse((o) => {
+      if (o.name === 'signal-visor-top' && o.geometry.parameters) {
+        topD = Math.max(topD, o.geometry.parameters.width || 0);
+        topW = Math.max(topW, o.geometry.parameters.depth || 0);
+      }
+      if (o.name === 'signal-visor-lip' && o.geometry.parameters) {
+        lipH = Math.max(lipH, o.geometry.parameters.height || 0);
+        lipW = Math.max(lipW, o.geometry.parameters.depth || 0);
+      }
+    });
+    ok('R11 TL 遮阳上檐正面投影（深 ' + topD.toFixed(2) + '≥0.40 宽 '
+      + topW.toFixed(2) + '≥0.50 唇高 ' + lipH.toFixed(2) + ' 唇宽 ' + lipW.toFixed(2) + '）',
+      topD >= 0.40 && topW >= 0.50 && lipH >= 0.12 && lipW >= 0.50);
+    tl.clear();
+  }
+  {
+    // ETC 停车岛：承托垫四周余量 ≥0.25
+    const eScene = new THREE.Scene();
+    const etc = createETCGateView(eScene);
+    etc.update({ entities: [{ type: 'etc_gate', id: 72, x: 100, y: 0, heading: 0, state: 'closed' }] });
+    let island = null; const plinths = [];
+    eScene.traverse((o) => {
+      if (o.name === 'etc-safety-island') island = o;
+      if (o.name === 'etc-device-plinth') plinths.push(o);
+    });
+    const ip = island.geometry.parameters;
+    let minMargin = Infinity;
+    for (const pl of plinths) {
+      const pp = pl.geometry.parameters;
+      minMargin = Math.min(minMargin,
+        (pl.position.x - pp.width / 2) - (island.position.x - ip.width / 2),
+        (island.position.x + ip.width / 2) - (pl.position.x + pp.width / 2),
+        (pl.position.z - pp.depth / 2) - (island.position.z - ip.depth / 2),
+        (island.position.z + ip.depth / 2) - (pl.position.z + pp.depth / 2));
+    }
+    ok('R11 ETC 底座四周岛面余量（最小 ' + minMargin.toFixed(2) + 'm ≥0.25，'
+      + plinths.length + ' 垫）', plinths.length === 3 && minMargin >= 0.25);
+    etc.clear();
+    // etc_plaza 岛余量
+    const pScene = new THREE.Scene();
+    const plaza = createETCGateView(pScene);
+    plaza.update({ entities: [{ type: 'etc_gate', id: 73, x: 100, y: 0,
+      heading: 0, state: 'closed', gate_style: 'etc_plaza' }] });
+    const islands = [], pads = [];
+    pScene.traverse((o) => {
+      if (o.name === 'etc-plaza-island') islands.push(o);
+      if (o.name === 'etc-plaza-booth-plinth') pads.push(o);
+    });
+    let plazaMargin = Infinity;
+    islands.forEach((isl, i) => {
+      const a = isl.geometry.parameters, b = pads[i].geometry.parameters;
+      plazaMargin = Math.min(plazaMargin,
+        (a.width - b.width) / 2, (a.depth - b.depth) / 2);
+    });
+    ok('R11 etc_plaza 岛面余量（最小 ' + plazaMargin.toFixed(2) + 'm ≥0.25）',
+      islands.length === 4 && plazaMargin >= 0.25);
+    plaza.clear();
+  }
+  {
+    const sat = (hex) => {
+      const r = ((hex >> 16) & 255) / 255, g = ((hex >> 8) & 255) / 255, b = (hex & 255) / 255;
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      return mx === 0 ? 0 : (mx - mn) / mx;
+    };
+    const garageTokens = ['garageWallBand', 'garageSprinkler', 'garageHazardBand',
+      'garageStopperStripe', 'garageCenterLine', 'garageEvZone', 'signBlueBg', 'exitSignBg'];
+    const worst = Math.max(...garageTokens.map((k) => sat(SCENE[k])));
+    ok('R11 车库饱和压（8 token 最大饱和 ' + worst.toFixed(2) + ' ≤0.45）',
+      worst <= 0.45);
+    // TL 深绿：绿通道主导且蓝通道低（去青）
+    const g = (SCENE.tlGreen >> 8) & 255, b = SCENE.tlGreen & 255;
+    ok('R11 TL 深信号绿去青（G=' + g + ' B=' + b + '，B/G≤0.45）',
+      g >= 100 && b / g <= 0.45);
   }
 }
 

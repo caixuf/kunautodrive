@@ -15,7 +15,19 @@ import { mergeGeometries } from '../math/GeometryMerge.js';
 import {
   applyWorldFacade, facadeVariantForSeed, makeFacadeTexture,
   makeRoofTexture, makeStorefrontTexture,
+  STOREFRONT_TILE_M, STOREFRONT_TILE_Y_M,
 } from '../utils/ProceduralMaterials.js';
+
+/* R11 台座三级梯度单一真相源（单测锁）：旧三级外扩仅
+ * +0.5/+1.5/+2.8（单侧 0.25/0.75/1.4m）且 instanceColor
+ * 乘屋面纹理后明度差被压缩，图上读作一整块托盘。现单侧
+ * 台阶 0.6/1.5/2.6m、高差顶面 0.55/0.22/0.06、明度
+ * 暖白 1.45 → 中灰 0.60 → 深绿 0.20，梯度图上可分。 */
+export const BUILDING_BASE_TIERS = Object.freeze([
+  { expand: 1.2, topY: 0.55, rgb: [1.45, 1.38, 1.22] },  // 勒脚暖白
+  { expand: 3.0, topY: 0.22, rgb: [0.60, 0.64, 0.68] },  // 步道板中灰
+  { expand: 5.2, topY: 0.06, rgb: [0.20, 0.40, 0.20] },  // 绿化收边深绿
+]);
 import { disposeOwned, tagSharedAsset } from '../core/AssetFactory.js';
 
 const SPACING = { high: 55, medium: 80, low: 120 };
@@ -89,7 +101,11 @@ function storefrontMaterial() {
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff, roughness: 0.5, metalness: 0.1, map: makeStorefrontTexture(),
   });
-  return applyWorldFacade(mat, { tileM: 12, roofTexture: makeRoofTexture() });
+  // R11 裙楼大 tile：横向 36m 门距恒定（见 ProceduralMaterials）
+  return applyWorldFacade(mat, {
+    tileM: STOREFRONT_TILE_M, tileMY: STOREFRONT_TILE_Y_M,
+    roofTexture: makeRoofTexture(),
+  });
 }
 
 export function createBuildingView(scene) {
@@ -470,21 +486,20 @@ export function createBuildingView(scene) {
          * 勒脚暖白高 0.9（顶 +0.55）→ 步道板中灰顶 +0.16 →
          * 绿化收边深绿顶 +0.05 且外扩更宽；R9 三级明度接近、
          * 步道/绿化同高，图上读作一整块灰托盘。 */
-        dummy.position.set(slot.x, slot.y + 0.10, slot.z);
-        dummy.scale.set(slot.depth * baseMul + 0.5, 0.9, slot.width * baseMul + 0.5);
-        dummy.updateMatrix();
-        roofs.setMatrixAt(roofBase + i, dummy.matrix);
-        roofs.setColorAt(roofBase + i, tintColor.setRGB(1.30, 1.26, 1.16)); // 勒脚暖白最亮
-        dummy.position.set(slot.x, slot.y + 0.08, slot.z);
-        dummy.scale.set(slot.depth * baseMul + 1.5, 0.16, slot.width * baseMul + 1.5);
-        dummy.updateMatrix();
-        roofs.setMatrixAt(roofBase + slotList.length + i, dummy.matrix);
-        roofs.setColorAt(roofBase + slotList.length + i, tintColor.setRGB(0.74, 0.76, 0.78)); // 步道板中灰
-        dummy.position.set(slot.x, slot.y + 0.025, slot.z);
-        dummy.scale.set(slot.depth * baseMul + 2.8, 0.05, slot.width * baseMul + 2.8);
-        dummy.updateMatrix();
-        roofs.setMatrixAt(roofBase + slotList.length * 2 + i, dummy.matrix);
-        roofs.setColorAt(roofBase + slotList.length * 2 + i, tintColor.setRGB(0.26, 0.44, 0.24)); // 绿化收边深绿最暗
+        /* R11 台座梯度可分：外扩/顶高/明度走 BUILDING_BASE_TIERS
+         * （单侧台阶 0.6/1.5/2.6m），不再窄边同灰托盘。 */
+        const tierH = [0.9, 0.32, 0.12];
+        for (let ti = 0; ti < 3; ti++) {
+          const tier = BUILDING_BASE_TIERS[ti];
+          dummy.position.set(slot.x, slot.y + tier.topY - tierH[ti] / 2, slot.z);
+          dummy.scale.set(
+            slot.depth * baseMul + tier.expand, tierH[ti],
+            slot.width * baseMul + tier.expand);
+          dummy.updateMatrix();
+          roofs.setMatrixAt(roofBase + slotList.length * ti + i, dummy.matrix);
+          roofs.setColorAt(roofBase + slotList.length * ti + i,
+            tintColor.setRGB(tier.rgb[0], tier.rgb[1], tier.rgb[2]));
+        }
         // 株间色调漂移：同变体楼也不整排同脸（instanceColor 乘子）
         const seedV = slot.seed != null ? slot.seed : 0.5;
         tintColor.setRGB(0.86 + seedV * 0.18, 0.88 + seedV * 0.14, 0.92 + (1 - seedV) * 0.12);

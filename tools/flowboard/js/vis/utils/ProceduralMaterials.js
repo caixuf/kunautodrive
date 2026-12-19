@@ -55,17 +55,20 @@ export function canopyDetail(treeCount) {
 export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersNear) {
   const v = Math.min(1, Math.max(0, Number(variant) || 0));
   const seed = Math.round(v * 997);
+  /* R11 冠底无平切：R10 底簇 dy 接近（0.62/0.72/0.92）+ sy 压扁
+   * 0.72–0.76，簇底齐平读作水平切面。现底簇 dy 拉开三档
+   * （0.38/0.78/1.05 下垂错落）、sy 回到 0.84–0.90 不压扁，
+   * 且每簇带确定性 tilt（TreeView 实例旋转 x/z 倾斜），
+   * 底面法线不再水平、冠底轮廓高低起伏。 */
   const all = [
-    { dx: 0, dy: 1.55, dz: 0, r: 1.45, sy: 0.82 },
-    // R9 底簇下垂+簇间透光缝：侧簇外移下垂，簇心间距拉开，
-    // 冠缘不再拼成实心球，缝里透天光/枝干
-    { dx: -1.12, dy: 0.62, dz: 0.42, r: 0.98, sy: 0.74 },
-    { dx: 1.12, dy: 0.72, dz: -0.36, r: 0.94, sy: 0.76 },
-    { dx: 0.28, dy: 2.42, dz: 0.60, r: 0.88, sy: 0.86 },
-    { dx: -0.42, dy: 0.92, dz: -1.00, r: 0.82, sy: 0.72 },
+    { dx: 0, dy: 1.55, dz: 0, r: 1.45, sy: 0.88 },
+    { dx: -1.12, dy: 0.38, dz: 0.42, r: 0.98, sy: 0.86 },
+    { dx: 1.12, dy: 0.78, dz: -0.36, r: 0.94, sy: 0.90 },
+    { dx: 0.28, dy: 2.42, dz: 0.60, r: 0.88, sy: 0.90 },
+    { dx: -0.42, dy: 1.05, dz: -1.00, r: 0.82, sy: 0.84 },
     // R8 近景填簇：两枚小簇补冠形凹口，近景不再五团拼盘读作刻面球组
-    { dx: -0.55, dy: 1.85, dz: -0.45, r: 0.72, sy: 0.80 },
-    { dx: 0.65, dy: 1.45, dz: 0.70, r: 0.70, sy: 0.78 },
+    { dx: -0.55, dy: 1.85, dz: -0.45, r: 0.72, sy: 0.86 },
+    { dx: 0.65, dy: 1.30, dz: 0.70, r: 0.70, sy: 0.84 },
   ];
   return all.slice(0, Math.max(1, Math.min(all.length, count))).map((c, i) => {
     const jx = (hash01(seed, i, 11) - 0.5) * 0.55;
@@ -73,10 +76,13 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
     const jr = (0.80 + hash01(seed, i, 37) * 0.42) * (0.84 + v * 0.36); // R10 株间体量差：整排大小可辨
     return {
       dx: c.dx + jx,
-      dy: c.dy + (hash01(seed, i, 41) - 0.5) * 0.3,
+      dy: c.dy + (hash01(seed, i, 41) - 0.5) * 0.42,
       dz: c.dz + jz,
       r: c.r * jr,
       sy: c.sy,
+      // R11 簇倾斜：x/z 双轴确定性倾角（±0.38rad），底面不水平
+      tiltX: (hash01(seed, i, 43) - 0.5) * 0.76,
+      tiltZ: (hash01(seed, i, 47) - 0.5) * 0.76,
       tint: treeTint(v, i),
     };
   });
@@ -125,6 +131,15 @@ function _canvas(size) {
   if (typeof document === 'undefined' || !document.createElement) return null;
   const c = document.createElement('canvas');
   c.width = size; c.height = size;
+  const ctx = c.getContext && c.getContext('2d');
+  if (!ctx || typeof ctx.fillRect !== 'function') return null;
+  return { c, ctx };
+}
+
+function _canvasWH(w, h) {
+  if (typeof document === 'undefined' || !document.createElement) return null;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
   const ctx = c.getContext && c.getContext('2d');
   if (!ctx || typeof ctx.fillRect !== 'function') return null;
   return { c, ctx };
@@ -217,67 +232,73 @@ export function makeFacadeTexture(variant = 0) {
   return _finish(key, c);
 }
 
-/** 裙楼商业层：通高玻璃 + 店招带（tile 12m 宽 × 12m 高，底部 4.5m 为店面）。 */
+/* R11 裙楼大 tile 真源修复：旧 tile 12m 世界采样、每 tile 一扇
+ * 入口门，沿街每 12m 重复一门（30m 内 2–3 门读作储物柜排）。
+ * 现 tile 横向 36m（768px，12 开间×3m）竖向 12m（256px），
+ * 仅 col=5 一扇入口、其余 11 开间连续橱窗（展台/挂画/灯带
+ * 逐开间变体），世界采样下沿街门距恒 36m ≥30m，与楼体
+ * 分段无关。常量导出供单测锁门距。 */
+export const STOREFRONT_TILE_M = 36;
+export const STOREFRONT_TILE_Y_M = 12;
+export const STOREFRONT_BAYS = 12;
+export const STOREFRONT_DOOR_BAY = 5;
+
+/** 裙楼商业层：36m×12m 大 tile，12 开间仅 1 入口 + 11 连续橱窗。 */
 export function makeStorefrontTexture() {
   const key = 'storefront';
   if (_texCache.has(key)) return _texCache.get(key);
-  const made = _canvas(256);
+  const made = _canvasWH(768, 256);
   if (!made) return null;
   const { c, ctx } = made;
+  const W = 768;
   ctx.fillStyle = '#454c54';
-  ctx.fillRect(0, 0, 256, 256);
-  // 上部退台墙面（裙楼顶层）
+  ctx.fillRect(0, 0, W, 256);
+  // 上部退台墙面（裙楼顶层）：24 个 1.5m 模块窗，与立面同尺度
   ctx.fillStyle = '#565e66';
-  ctx.fillRect(0, 0, 256, 130);
+  ctx.fillRect(0, 0, W, 130);
   for (let row = 0; row < 4; row++) {
-    for (let col = 0; col < 8; col++) {
-      // 与立面同一 1.5m 模块/窗洞尺寸（inset 6、窗 20×19+框），裙楼与塔楼窗格尺度统一
+    for (let col = 0; col < 24; col++) {
       const wx = col * 32 + 6, wy = row * 32 + 4;
       ctx.fillStyle = '#1c232c';
       ctx.fillRect(wx - 2, wy - 2, 24, 23);
       const grad = ctx.createLinearGradient(wx, wy, wx + 22, wy + 20);
-      grad.addColorStop(0, facadeWindowLit(col, row, 9) ? '#9c8f74' : '#728695'); // R9 裙楼上部亮灯窗同步降明度
+      grad.addColorStop(0, facadeWindowLit(col, row, 9) ? '#9c8f74' : '#728695');
       grad.addColorStop(1, '#42525f');
       ctx.fillStyle = grad;
       ctx.fillRect(wx, wy, 20, 19);
     }
   }
-  // 店招带：连续深色招牌面 + 一条细高光线（R3 去逐字白方块，
-  // 白块在近景读作未贴图的占位格；连续面读作整段店招底板）
-  // R8 店招分缝：逐开间招牌面微差 + 竖缝 + 上下收边，整段不再一块平板
-  for (let bayI = 0; bayI < 4; bayI++) {
-    // R9 店招逐开间明度微差拉开（相邻店招可分，不再整段同色板）
-    ctx.fillStyle = ['#2c3844', '#42505e', '#333f4b', '#4a5866'][bayI];
+  // 店招带：逐开间明度变体 + 分缝（12 开间色序不重复相邻）
+  const signTones = ['#2c3844', '#42505e', '#333f4b', '#4a5866',
+    '#38434f', '#2e3a46', '#46545f', '#313d49',
+    '#3d4a57', '#2a3541', '#43515f', '#36424e'];
+  for (let bayI = 0; bayI < STOREFRONT_BAYS; bayI++) {
+    ctx.fillStyle = signTones[bayI];
     ctx.fillRect(bayI * 64, 130, 64, 30);
     ctx.fillStyle = 'rgba(210,222,232,0.20)';
     ctx.fillRect(bayI * 64 + 6, 141, 52, 3);
   }
   ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  for (let x = 0; x <= 256; x += 64) ctx.fillRect(x - 1, 130, 3, 30);
+  for (let x = 0; x <= W; x += 64) ctx.fillRect(x - 1, 130, 3, 30);
   ctx.fillStyle = 'rgba(255,255,255,0.10)';
-  ctx.fillRect(0, 130, 256, 2);
+  ctx.fillRect(0, 130, W, 2);
   ctx.fillStyle = 'rgba(0,0,0,0.35)';
-  ctx.fillRect(0, 158, 256, 2);
-  // 通高店面玻璃（R10：真 1/4 入口——4 开间仅 col=1 一扇门，
-  // 其余开间删门框/把手/竖框，改橱窗内景层次：后墙暖光、顶棚
-  // 灯带、展台高低块+陈列剪影、地面反光，读作有进深的店内空间
-  // 而非整排柜门/平板玻璃）
-  for (let col = 0; col < 4; col++) {
+  ctx.fillRect(0, 158, W, 2);
+  // 通高店面：仅 DOOR_BAY 入口，其余连续橱窗内景变体
+  for (let col = 0; col < STOREFRONT_BAYS; col++) {
     const x = col * 64;
-    // 内景后墙（暖灰，与玻璃冷色拉开进深）
     const wall = ctx.createLinearGradient(x, 160, x, 256);
     wall.addColorStop(0, '#6b6257');
     wall.addColorStop(0.55, '#57504a');
     wall.addColorStop(1, '#3d3a38');
     ctx.fillStyle = wall;
     ctx.fillRect(x + 3, 160, 58, 90);
-    // 顶棚灯带（内景顶光，横贯开间）
     ctx.fillStyle = 'rgba(240,226,196,0.55)';
     ctx.fillRect(x + 8, 166, 48, 3);
     ctx.fillStyle = 'rgba(240,226,196,0.16)';
     ctx.fillRect(x + 8, 169, 48, 7);
-    if (col === 1) {
-      // 唯一入口：内收门洞（深色门斗）+ 窄双扇玻璃门+细把手+雨棚线
+    if (col === STOREFRONT_DOOR_BAY) {
+      // 36m 内唯一入口：内收门斗 + 窄双扇玻璃门 + 细把手 + 雨棚线
       ctx.fillStyle = 'rgba(16,20,26,0.88)';
       ctx.fillRect(x + 14, 180, 36, 70);
       const door = ctx.createLinearGradient(x + 17, 184, x + 47, 250);
@@ -292,36 +313,33 @@ export function makeStorefrontTexture() {
       ctx.fillRect(x + 34, 210, 2, 12);
       ctx.fillStyle = 'rgba(255,255,255,0.20)';
       ctx.fillRect(x + 4, 174, 56, 3); // 雨棚线
-      // 门侧橱窗小展台（入口旁不空）
       ctx.fillStyle = 'rgba(30,28,26,0.85)';
       ctx.fillRect(x + 5, 228, 8, 20);
       ctx.fillRect(x + 51, 222, 8, 26);
     } else {
-      // 橱窗展台：高低两块展台 + 陈列剪影（逐开间错位），无门框把手
-      const tall = col === 0 ? 34 : col === 2 ? 26 : 38;
-      const short = col === 0 ? 20 : col === 2 ? 30 : 18;
+      // 橱窗变体：展台高低/陈列/挂画按开间 hash 变位，连续
+      // 橱窗不复制同一格（无门框/把手，不读作柜门）
+      const tall = 22 + Math.floor(hash01(col, 7, 71) * 20);
+      const short = 14 + Math.floor(hash01(col, 11, 73) * 20);
+      const swap = hash01(col, 13, 79) > 0.5;
       ctx.fillStyle = 'rgba(32,30,28,0.90)';
-      ctx.fillRect(x + 9, 250 - tall, 16, tall);
-      ctx.fillRect(x + 36, 250 - short, 19, short);
-      // 陈列物剪影（展台上小体块/立牌，暖灰与后墙分层）
+      ctx.fillRect(x + (swap ? 36 : 9), 250 - tall, 16, tall);
+      ctx.fillRect(x + (swap ? 9 : 36), 250 - short, 19, short);
       ctx.fillStyle = 'rgba(196,178,150,0.85)';
-      ctx.fillRect(x + 13, 250 - tall - 11, 8, 11);
+      ctx.fillRect(x + (swap ? 40 : 13), 250 - tall - 11, 8, 11);
       ctx.fillStyle = 'rgba(150,140,128,0.85)';
-      ctx.fillRect(x + 41, 250 - short - 14, 9, 14);
+      ctx.fillRect(x + (swap ? 14 : 41), 250 - short - 14, 9, 14);
       ctx.fillStyle = 'rgba(226,214,190,0.5)';
-      ctx.fillRect(x + 13, 250 - tall - 11, 8, 2);
-      // 后墙挂画/层板线（内景中层）
+      ctx.fillRect(x + (swap ? 40 : 13), 250 - tall - 11, 8, 2);
       ctx.strokeStyle = 'rgba(220,208,188,0.35)';
       ctx.lineWidth = 2;
-      ctx.strokeRect(x + 24, 186, 18, 22);
+      ctx.strokeRect(x + 20 + Math.floor(hash01(col, 17, 83) * 10), 186, 18, 22);
     }
-    // 地面反光带（店内地坪倒影，底部提亮）
     const floor = ctx.createLinearGradient(x, 232, x, 250);
     floor.addColorStop(0, 'rgba(210,222,232,0)');
     floor.addColorStop(1, 'rgba(210,222,232,0.22)');
     ctx.fillStyle = floor;
     ctx.fillRect(x + 3, 232, 58, 18);
-    // 玻璃面冷色罩 + 斜反光（压在内景之上，玻璃感与进深并存）
     const glass = ctx.createLinearGradient(x, 160, x + 64, 256);
     glass.addColorStop(0, 'rgba(124,144,158,0.34)');
     glass.addColorStop(0.5, 'rgba(71,91,104,0.22)');
@@ -336,12 +354,11 @@ export function makeStorefrontTexture() {
     ctx.lineTo(x + 24, 250);
     ctx.closePath();
     ctx.fill();
-    // 开间结构柱（仅柱，无竖框分格）
     ctx.fillStyle = '#141c26';
     ctx.fillRect(x, 160, 3, 96);
   }
   ctx.fillStyle = '#222a33';
-  ctx.fillRect(0, 248, 256, 8);
+  ctx.fillRect(0, 248, W, 8);
   return _finish(key, c);
 }
 
@@ -568,10 +585,10 @@ export function makeWearTexture(strong = false) {
     const r = 72 + hash01(i, 101, 3) * 82;
     const dark = i % 3 !== 2;
     const v = dark
-      ? (strong ? 92 : 110) + Math.floor(hash01(i, 101, 4) * (strong ? 52 : 55))
+      ? (strong ? 78 : 110) + Math.floor(hash01(i, 101, 4) * (strong ? 48 : 55))
       : 255;
     // R8 云团对比降：strong 暗斑 alpha 0.62→0.40，软斑只作明暗层次不读作云团
-    const a = dark ? (strong ? 0.46 : 0.42) : (strong ? 0.34 : 0.24); // R10 strong 软斑可辨（沥青图上明暗斑成片）
+    const a = dark ? (strong ? 0.60 : 0.42) : (strong ? 0.44 : 0.24); // R11 strong 软斑追尾可辨（R10 对比在追尾距离被雾/光照吃掉）
     for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) {
       if (x + ox + r < 0 || x + ox - r > 256 || y + oy + r < 0 || y + oy - r > 256) continue;
       softBlob(x + ox, y + oy, r, v, a);
@@ -583,7 +600,7 @@ export function makeWearTexture(strong = false) {
     const x = hash01(i, 107, 1) * 256, y = hash01(i, 107, 2) * 256;
     const r = 38 + hash01(i, 107, 3) * 42;
     const v = (strong ? 116 : 128) + Math.floor(hash01(i, 107, 4) * (strong ? 48 : 52));
-    softBlob(x, y, r, v, strong ? 0.26 : 0.18);
+    softBlob(x, y, r, v, strong ? 0.36 : 0.18); // R11 中频斑同步抬升，追尾前景有明暗层次
   }
   return _finish(key, c);
 }
@@ -666,15 +683,16 @@ function _injectWorldVaryings(shader) {
  * 立面世界米制采样：窗格大小与楼体尺寸解耦；顶面自动切屋面纹理。
  * 材质须带 map=立面纹理；roofTexture 可空（顶面退回纯色调制）。
  */
-export function applyWorldFacade(material, { tileM = 12, roofTexture = null } = {}) {
+export function applyWorldFacade(material, { tileM = 12, tileMY = null, roofTexture = null } = {}) {
   if (!material) return material;
   material.onBeforeCompile = (shader) => {
     _injectWorldVaryings(shader);
     shader.uniforms.cityTileM = { value: tileM };
+    shader.uniforms.cityTileMY = { value: tileMY || tileM };
     shader.uniforms.cityRoofMap = { value: roofTexture };
     shader.uniforms.cityHasRoof = { value: roofTexture ? 1 : 0 };
     shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT
-      + 'uniform float cityTileM;\nuniform sampler2D cityRoofMap;\nuniform int cityHasRoof;\n'
+      + 'uniform float cityTileM;\nuniform float cityTileMY;\nuniform sampler2D cityRoofMap;\nuniform int cityHasRoof;\n'
       + shader.fragmentShader,
       '#include <map_fragment>',
       `#ifdef USE_MAP
@@ -686,9 +704,11 @@ export function applyWorldFacade(material, { tileM = 12, roofTexture = null } = 
              ? texture2D(cityRoofMap, cityUv) : vec4(0.42, 0.45, 0.48, 1.0);
            diffuseColor.rgb *= cityRoof.rgb * 1.55;
          } else {
+           // R11 横/竖 tile 解耦：裙楼大 tile 横向 36m（门不随
+           // 12m 平铺重复）、竖向仍 12m（店面高度尺度不变）
            cityUv = (cityAn.x > cityAn.z
-             ? vec2(vCityWorldPos.z, vCityWorldPos.y)
-             : vec2(vCityWorldPos.x, vCityWorldPos.y)) / cityTileM;
+             ? vec2(vCityWorldPos.z / cityTileM, vCityWorldPos.y / cityTileMY)
+             : vec2(vCityWorldPos.x / cityTileM, vCityWorldPos.y / cityTileMY));
            diffuseColor.rgb *= texture2D(map, cityUv).rgb;
          }
        #endif`,
@@ -703,7 +723,7 @@ export function applyWorldFacade(material, { tileM = 12, roofTexture = null } = 
  * 水平面世界细节叠加：按世界 XZ 采样细节纹理乘进 diffuse。
  * strength 0..1 控制强度；tileM 为纹理代表的真实米数。
  */
-export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, desat = 0 } = {}) {
+export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, desat = 0, tone = 1 } = {}) {
   if (!material || !texture) return material;
   material.onBeforeCompile = (shader) => {
     _injectWorldVaryings(shader);
@@ -711,8 +731,9 @@ export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, d
     shader.uniforms.cityDetailTile = { value: tileM };
     shader.uniforms.cityDetailStrength = { value: strength };
     shader.uniforms.cityDetailDesat = { value: desat };
+    shader.uniforms.cityDetailTone = { value: tone };
     shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT
-      + 'uniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\nuniform float cityDetailDesat;\n'
+      + 'uniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\nuniform float cityDetailDesat;\nuniform float cityDetailTone;\n'
       + shader.fragmentShader,
       '#include <map_fragment>',
       `#include <map_fragment>
@@ -720,7 +741,8 @@ export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, d
        diffuseColor.rgb *= mix(vec3(1.0), cityDetail, cityDetailStrength);
        // desat>0 时向灰度收（双黄降饱和加灰，token 色值不动）
        float cityLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
-       diffuseColor.rgb = mix(diffuseColor.rgb, vec3(cityLuma), cityDetailDesat);`,
+       diffuseColor.rgb = mix(diffuseColor.rgb, vec3(cityLuma), cityDetailDesat);
+       diffuseColor.rgb *= cityDetailTone; // R11 明度乘子（token 色值不动）`,
       'map_fragment');
   };
   // tileM/strength 走 uniform，程序可共享同一缓存键

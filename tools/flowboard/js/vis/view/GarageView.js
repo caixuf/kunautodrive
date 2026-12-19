@@ -354,7 +354,7 @@ export function createGarageView(scene) {
     const bayMats = {
       line: new THREE.MeshBasicMaterial({ color: SCENE.lineWhite }),
       stopper: getStdMaterial(SCENE.stopperRubber, 0.85, 0.1),
-      stripe: new THREE.MeshBasicMaterial({ color: SCENE.stopperStripe }),
+      stripe: new THREE.MeshStandardMaterial({ color: SCENE.garageStopperStripe, roughness: 0.88, metalness: 0 }), // R11 去荧光黄
       evPad: new THREE.MeshStandardMaterial({
         color: SCENE.garageEvZone,
         roughness: 0.55,
@@ -609,7 +609,7 @@ export function createGarageView(scene) {
       // 行车道中心黄色虚线与直行箭头
       // R5 中央黄线降饱和（lineYellow 荧光黄在暗车库里刺眼抢戏，
       // 向灰收成标线黄；token 本身被路面测试锁定不动）
-      const centerDashMat = new THREE.MeshBasicMaterial({ color: SCENE.garageCenterLine });
+      const centerDashMat = new THREE.MeshStandardMaterial({ color: SCENE.garageCenterLine, roughness: 0.88, metalness: 0 }); // R11 非自发光，饱和随光照压
       const b1WhiteMat = new THREE.MeshBasicMaterial({ color: SCENE.lineWhite });
       const dashCount = Math.floor((length - 10) / 5);
       if (dashCount > 0) {
@@ -654,7 +654,7 @@ export function createGarageView(scene) {
       southBand.position.set(centerS, 1.35, hallHalfW - wallThick * 0.5 - 0.015);
       hallGroup.add(southBand);
 
-      const skirtYMat = new THREE.MeshBasicMaterial({ color: SCENE.garageHazardBand });
+      const skirtYMat = new THREE.MeshStandardMaterial({ color: SCENE.garageHazardBand, roughness: 0.88, metalness: 0 }); // R11 同上
       const skirtBMat = getStdMaterial(SCENE.stopperRubber, 0.85, 0.1);
       const skirtSegW = 1.5;
       const skirtCount = Math.max(2, Math.floor((totalLen - 0.4) / skirtSegW));
@@ -853,7 +853,7 @@ export function createGarageView(scene) {
 
       // 1e. 坡道口减速带（s=118, s=124）与坡底截水沟格栅（s=128.5）
       const bumpGeo = new THREE.BoxGeometry(0.45, 0.05, 0.52);
-      const bumpYMat = new THREE.MeshBasicMaterial({ color: SCENE.stopperStripe });
+      const bumpYMat = new THREE.MeshStandardMaterial({ color: SCENE.garageStopperStripe, roughness: 0.88, metalness: 0 }); // R11 去荧光黄
       const bumpBMat = getStdMaterial(SCENE.stopperRubber, 0.85, 0.1);
       const bumpXs = [118, 124].filter((s) => s < length - 3);
       if (bumpXs.length > 0) {
@@ -1182,7 +1182,7 @@ export function createGarageView(scene) {
       const b1Mats = {
         line: b1WhiteMat,
         stopper: b1StopMatFallback(SCENE),
-        stripe: new THREE.MeshBasicMaterial({ color: SCENE.stopperStripe }),
+        stripe: new THREE.MeshStandardMaterial({ color: SCENE.garageStopperStripe, roughness: 0.88, metalness: 0 }), // R11 去荧光黄
         evPad: new THREE.MeshStandardMaterial({
           color: SCENE.garageEvZone,
           roughness: 0.52,

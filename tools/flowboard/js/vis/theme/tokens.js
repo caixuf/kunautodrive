@@ -61,7 +61,8 @@ export const SCENE = {
   garageWall: 0x454d56,       // B1 剖切结构混凝土侧墙
   garageBeam: 0x39414a,       // B1 结构顶梁
   garagePillar: 0xd0d5dc,     // B1 结构方柱
-  garageHazardBand: 0xc9a24d, // 黄警示/反光（R10 降饱和）
+  garageHazardBand: 0xb3a06e, // R11 黄警示再压饱和（灰黄）
+  garageStopperStripe: 0xb8a468, // R11 车库止轮/减速带黄（旧借 stopperStripe 荧光黄 0xffcc00）
   garageLedStrip: 0xd9dee2,   // B1 顶棚 LED（R10 去冷白纯白）
   rampWall: 0x565f68,         // 敞开坡道 U 型挡墙
   rampCoping: 0x7c858e,       // 敞开坡道压顶石缘
@@ -72,19 +73,19 @@ export const SCENE = {
   parkOutBox: 0x58a6ff,       // B1 泊出起始车位框线（智驾蓝）
   /* 车库与地面停车场建筑/MEP/导视语义色 */
   garageAisle: 0x39424c,      // B1 行车道（R7 提亮：旧值近黑，与车位带只剩饱和差）
-  garageCenterLine: 0xa99a6b, // B1 中央黄线降饱和（R9 再收，向灰黄收不抢车位带）
+  garageCenterLine: 0x9d9478, // R11 中央黄线再压饱和向灰收
   garageStallZone: 0x55636f,  // B1 车位带环氧（R7 灰蓝降饱和，靠明度差分车位）
   garageStallZoneAlt: 0x5f6d79, // B1 相邻车位交替明度（R7 同步降饱和）
-  garageEvZone: 0x1f4d3a,     // EV 充电车位绿色环氧分区
+  garageEvZone: 0x33584a,     // R11 EV 分区压饱和（灰绿）
   garageDuct: 0x8d96a0,       // 镀锌风管与桥架
-  garageSprinkler: 0x9e4a44,  // 消防管红（R10 压饱和，旧 0xc93b3b 近景刺眼）
+  garageSprinkler: 0x8a5a52,  // R11 消防管再压饱和（砖灰红）
   garageGrate: 0x555d66,      // 截水沟金属格栅
-  garageGlass: 0x88c0d0,      // 电梯厅玻璃门
-  exitSignBg: 0x136f3a,       // 出口指示牌绿底
+  garageGlass: 0x7e97a3,      // R11 电梯厅玻璃压饱和
+  exitSignBg: 0x3d6650,       // R11 出口牌绿底压饱和
   exitSignFg: 0xe6fff0,       // 出口指示牌亮字
   evChargerBody: 0x2b313a,    // 充电桩机身
   evChargerLed: 0x00e676,     // 充电桩状态灯带
-  signBlueBg: 0x155799,       // P 停车场导视蓝底
+  signBlueBg: 0x3a5468,       // R11 P 导视蓝底压饱和
   soilBed: 0x77685a,          // 树池种植土（R8 土色：旧值乘树皮纹理读作黑盘）
   poleSteel: 0x5a636e,        // 灯杆/立柱钢材
   /* 交通信号灯龙门架与矢向信号灯 */
@@ -93,7 +94,7 @@ export const SCENE = {
   tlBackplateBorder: 0x9fb0bd, // R9 再压白框：反光边降灰蓝，背面提亮靠面板不靠白框
   tlRed: 0xff3030,            // 信号红
   tlYellow: 0xffbb00,         // 信号黄
-  tlGreen: 0x0a9a4a,          // 信号绿（R10 本色信号绿，旧 0x10e860 薄荷芯）
+  tlGreen: 0x0a7d33,          // R11 深信号绿（R10 0x0a9a4a 仍偏青发光，色相向纯绿收+降明度）
   percFacility: 0xffb347,     // 道路设施/树木/灯杆 3D 感知角标框（琥珀金）
   /* 程序化世界引擎构件语义色（交通标志 / 街道设施 / 场景精修地标） */
   signRed: 0xd62828,          // 禁令/停车标志交通红
@@ -124,9 +125,9 @@ export const SCENE = {
   /* 信号灯补充（R6 裸 hex token 化） */
   tlPole: 0x5a626d, tlDimDiffuse: 0x8a9099, tlCountdownFace: 0xffffff,
   /* R7 背面结构对比 + 顶部辅标牌（capTex 三 CSS 色 token 化） */
-  tlBackPanel: 0x6d7d8c, tlDoor: 0x80909f, tlVent: 0x2a333f, tlVisor: 0x55626f, // R9 背面提亮+遮阳罩灰蓝正面可见
+  tlBackPanel: 0x6d7d8c, tlDoor: 0x80909f, tlVent: 0x2a333f, tlVisor: 0x71808f, // R11 遮阳罩再提亮，正面投影与灯箱分层
   tlCapBg: 0x0f1620, tlCapFg: 0xffffff, tlCapBorder: 0xe2e8f0,
-  garageWallBand: 0x2c4a66, // B1 墙面导视带（R7 降饱和，不借 signBlueBg 高饱和蓝）
+  garageWallBand: 0x3d4c5a, // R11 墙面导视带压饱和（灰蓝，旧 0x2c4a66 近景饱和蓝带）
   vergeSoil: 0x5c6b4a,       // R8 路侧土草带（人行道外收边层次，非 verge 锁定色）
 };
 

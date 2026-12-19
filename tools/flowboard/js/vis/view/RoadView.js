@@ -1897,7 +1897,7 @@ export function createRoadView(scene) {
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
       // 宏观磨损/修补斑块（世界坐标，10m 尺度）追尾机位可见
-      applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.72 }); // R10 沥青软斑可辨（与路口补丁同口径）
+      applyWorldDetail(mat, makeWearTexture(true), { tileM: 8, strength: 0.88 }); // R11 沥青软斑追尾可辨（tile 收小+强度抬升，与路口补丁同口径）
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }
@@ -1914,7 +1914,7 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      applyWorldDetail(mat, makeWearTexture(true), { tileM: 9, strength: 0.65 }); // R10 匝道软斑同步
+      applyWorldDetail(mat, makeWearTexture(true), { tileM: 8, strength: 0.78 }); // R11 匝道软斑同步
       _rampMat = mat;
       addMergedByTile(rampGeos, mat, 1);
     }

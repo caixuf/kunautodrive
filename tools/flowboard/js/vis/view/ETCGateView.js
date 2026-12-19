@@ -168,10 +168,10 @@ export function createETCGateView(scene) {
     const poleGeo   = new THREE.CylinderGeometry(0.08, 0.10, 5.0, 10);
     const beamGeo   = new THREE.BoxGeometry(0.12, 0.12, LANE_W - 0.15);
     const signGeo   = new THREE.BoxGeometry(0.06, 0.32, (LANE_W - 0.15) * 0.75);
-    /* R10 etc_plaza 设备真落岛：旧岛 2.0×0.45 而收费亭深 1.05，
-     * 亭体两侧各探出岛外 0.30m 悬空。岛加宽至 2.7×1.35 承托
-     * 亭体+底座垫（亭 1.7×1.05 全落岛内，单测包含断言）。 */
-    const islandGeo = new THREE.BoxGeometry(2.7, 0.20, 1.35);
+    /* R11 etc_plaza 岛面四周余量：R10 岛 2.7×1.35、底座垫
+     * 1.86×1.20，侧向余量仅 0.075m 图上贴边。岛扩至
+     * 3.4×1.70，垫四周余量 x 0.77 / z 0.25m，入图可读。 */
+    const islandGeo = new THREE.BoxGeometry(3.4, 0.20, 1.70);
     const boothGeo  = new THREE.BoxGeometry(1.7, 2.3, 1.05);
     const roofGeo   = new THREE.BoxGeometry(1.85, 0.12, 1.2);
     const winGeo    = new THREE.BoxGeometry(0.04, 0.7, 0.85);
@@ -192,9 +192,9 @@ export function createETCGateView(scene) {
       island.castShadow = true; island.receiveShadow = true;
       g.add(island);
       // 岛端警示条（来车端，贴岛面）+ 亭体底座垫（底座贴合岛面）
-      const endStripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.02, 1.30), islandHazardMat);
+      const endStripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.02, 1.60), islandHazardMat);
       endStripe.name = 'etc-plaza-island-stripe';
-      endStripe.position.set(-1.18, 0.205, islandZ);
+      endStripe.position.set(-1.50, 0.205, islandZ);
       g.add(endStripe);
       const boothPlinth = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.08, 1.20),
         getStdMaterial(SCENE.etcPlinthConcrete, 0.8, 0.06));
@@ -323,21 +323,23 @@ export function createETCGateView(scene) {
     const redBarMat = createEmissiveMaterial(SCENE.etcBarRed, 0.28);
     const lensMat = createEmissiveMaterial(SCENE.etcLensBlue, 0.65);
 
-    // 1. 右侧安全岛（R8 加宽加长承托全部设备：3.6m × 0.86m，
-    // 机箱/识别机/牌柱底座全落在岛面内，旧 2.8×0.58 底座探边）
-    const island = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.16, 0.86), islandMat);
+    /* R11 安全岛四周余量入图：R10 岛 3.6×0.86，承托垫侧向
+     * 余量仅 0.12m、牌柱垫上沿余量 0.02m，图上底座贴岛边。
+     * 岛扩至 4.4×1.28（中心 z 2.00），垫四周余量
+     * ≥0.28m（牌柱垫上沿 0.28、机箱垫侧 0.28、端部 ≥0.79）。 */
+    const island = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.16, 1.28), islandMat);
     island.name = 'etc-safety-island';
-    island.position.set(0, 0.08, 1.95);
+    island.position.set(0, 0.08, 2.00);
     island.castShadow = true;
     island.receiveShadow = true;
     g.add(island);
 
     // R9 警示条只留岛端两道：R8 四道黄条横贯岛面读作沟槽切分，
     // 岛面应是整块混凝土灰承托面，警示只在来车端头
-    for (const sx of [-1.62, 1.62]) {
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.02, 0.80), hazardMat); // R10 黄警示条收窄降饱和（token 同步）
+    for (const sx of [-2.02, 2.02]) {
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.02, 1.20), hazardMat);
       stripe.name = 'etc-island-stripe';
-      stripe.position.set(sx, 0.165, 1.95);
+      stripe.position.set(sx, 0.165, 2.00);
       g.add(stripe);
     }
 
