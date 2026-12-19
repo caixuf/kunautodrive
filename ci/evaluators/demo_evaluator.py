@@ -2840,6 +2840,27 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 "injection attribution")
 
     odd_exit_frames = [f for f in series if f.get("odd_in_odd") is False]
+    # ⑫ R11：ODD 退出按连续段计（段起点 = 真实退出起点，violation
+    # 后换入不重置起点）；inject_causal 时 ODD 断言与因果锚同定义——
+    # 注入后持续退出（连续 3 帧）才算，注入前闪烁/两帧退出拼凑不算。
+    causal = bool(l3_expect.get("inject_causal"))
+    first_drop = next((i for i, f in enumerate(series)
+                       if (_frame_dropped(f) or 0) > 0), None)
+    odd_segments: list[tuple[int, int]] = []
+    _seg_start = None
+    for _i, _f in enumerate(series):
+        if _f.get("odd_in_odd") is False:
+            if _seg_start is None:
+                _seg_start = _i
+        elif _seg_start is not None:
+            odd_segments.append((_seg_start, _i - 1))
+            _seg_start = None
+    if _seg_start is not None:
+        odd_segments.append((_seg_start, len(series) - 1))
+    sustained_post_odd = [
+        seg for seg in odd_segments
+        if seg[1] - seg[0] >= 2
+        and first_drop is not None and seg[0] >= first_drop]
     tor_states = [f.get("tor_state", "") for f in series]
     tor_req_frames = [f for f in series if f.get("tor_state") == "TOR_REQUESTED"]
     takeover_frames = [f for f in series if f.get("tor_state") == "DRIVER_TAKEOVER"]
@@ -2847,7 +2868,24 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
     mrm_active_frames = [f for f in series if f.get("mrm_active") is True]
 
     # ── ① ODD 必须真的退出（由分类器判定，非强制标记）──
-    if l3_expect.get("odd_exit"):
+    if l3_expect.get("odd_exit") and causal:
+        # ⑫ R11：因果声明下断言与锚同定义。旧口径断言只查"曾经
+        # 退出"、锚取持续退出，注入前两帧退出即可拼凑整链而注入后
+        # ODD 从未退出照样 PASS。
+        if not sustained_post_odd:
+            failures.append(
+                "L3 ODD: inject_causal requires a sustained out-of-ODD "
+                "excursion (3+ consecutive frames) starting at/after "
+                f"the first injection drop (frame {first_drop}); "
+                f"out-of-ODD segments seen: {odd_segments or 'none'}")
+        elif not any(v for seg in sustained_post_odd
+                     for j in range(seg[0], seg[1] + 1)
+                     for v in (series[j].get("odd_violations") or ())):
+            failures.append(
+                "L3 ODD: sustained post-injection exit but violations[] "
+                "was empty — classifier marked out-of-ODD without a "
+                "stated reason")
+    elif l3_expect.get("odd_exit"):
         if not odd_exit_frames:
             failures.append(
                 "L3 ODD: expected an out-of-ODD excursion but odd.in_odd was never false "
@@ -2902,23 +2940,58 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
             tail = series[first_mrm:]
             # ⑫ R10：速度遥测缺失/NaN 不许读成停稳（旧 `or 0.0` +
             # NaN 比较恒假，tail 全 NaN 照样 PASS）。
-            tail_speeds = [abs(v) for f in tail
-                           if (v := _frame_speed(f)) is not None]
-            if not tail_speeds:
+            # ⑫ R11：只证"曾经慢过一帧"也不够——停稳后速度遥测
+            # 死亡、或重新加速，旧 min 口径照样 PASS。停稳须保持
+            # 到末段：首次 ≤1 m/s 之后速度须持续有效且 ≤1 m/s，
+            # 且末 3 帧真实存在并停稳（与 final_speed 同新鲜度口径）。
+            tail_speeds = [_frame_speed(f) for f in tail]
+            valid_speeds = [abs(v) for v in tail_speeds if v is not None]
+            stopped_at = next(
+                (i for i, v in enumerate(tail_speeds)
+                 if v is not None and abs(v) <= 1.0), None)
+            if not valid_speeds:
                 failures.append(
                     "INCONCLUSIVE [l3_mrm_stop]: speed telemetry absent/"
                     "invalid on every frame after mrm.active — cannot "
                     "prove MRM stopped the ego")
-            elif min(tail_speeds) > 1.0:
+            elif stopped_at is None:
                 failures.append(
                     f"L3 MRM: mrm.active engaged but ego never slowed below 1 m/s "
-                    f"(min {min(tail_speeds):.2f} m/s over {len(tail_speeds)} frames) "
-                    "— MRM request not honoured by control"
-                )
+                    f"(min {min(valid_speeds):.2f} m/s over {len(valid_speeds)} frames) "
+                    "— MRM request not honoured by control")
+            else:
+                after_stop = tail_speeds[stopped_at:]
+                if any(v is None for v in after_stop):
+                    failures.append(
+                        "INCONCLUSIVE [l3_mrm_stop]: speed telemetry "
+                        "died after MRM first slowed the ego below "
+                        "1 m/s — cannot prove ego stayed stopped")
+                elif any(abs(v) > 1.0 for v in after_stop):
+                    failures.append(
+                        "L3 MRM: ego re-accelerated above 1 m/s after "
+                        f"MRM stop (max {max(abs(v) for v in after_stop):.2f} "
+                        "m/s after first stop) — MRM did not hold the stop")
+                last3 = [_frame_speed(f) for f in series[-3:]]
+                if len(series) < 3 or any(
+                        v is None or abs(v) > 1.0 for v in last3):
+                    failures.append(
+                        "L3 MRM: last 3 frames must carry valid speed "
+                        f"telemetry at <= 1 m/s (got {last3}) — "
+                        "end-of-run stop is unproven")
 
     # ── ⑥ ODD 退出原因必须命中声明项（不是任意 violation 都算）──
     want_viol = l3_expect.get("odd_violation")
-    if want_viol:
+    if want_viol and causal:
+        # ⑫ R11：violation 须出现在注入后持续退出段内，注入前
+        # 闪烁段的 violation 不得拼凑（断言与锚同定义）。
+        viol = sorted({v for seg in sustained_post_odd
+                       for j in range(seg[0], seg[1] + 1)
+                       for v in (series[j].get("odd_violations") or ())})
+        if want_viol not in viol:
+            failures.append(
+                f"L3 ODD: expected violation {want_viol!r} on a sustained "
+                f"post-injection out-of-ODD segment, seen {viol or ['none']}")
+    elif want_viol:
         viol = sorted({v for f in odd_exit_frames
                        for v in (f.get("odd_violations") or ())})
         if want_viol not in viol:
@@ -2937,9 +3010,8 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
     want_reason = l3_expect.get("degrade_reason")
     if want_reason:
         hit = any(f.get("degrade_reason_name") == want_reason
-                  and (not level_min
-                       or ((_frame_degrade_level(f) or 0) >= level_min
-                           and _frame_degrade_level(f) is not None))
+                  and _frame_degrade_level(f) is not None
+                  and _frame_degrade_level(f) >= max(1, level_min or 1)
                   for f in series)
         if not hit:
             failures.append(
@@ -3016,9 +3088,23 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
     #   * loc 单帧闪烁（speed_mismatch 类、非声明原因、degrade L0
     #     且在 ODD 内）仍不误杀，但闪烁后必须在 first_drop 帧前
     #     （含该帧）恢复健康，否则注入时刻健康无据。
-    if l3_expect.get("inject_causal"):
-        first_drop = next((i for i, f in enumerate(series)
-                           if (_frame_dropped(f) or 0) > 0), None)
+    # ⑫ R11 补三维（两席 8.9 差项）：
+    #   * 环节间序（同帧合法）：loc 转假先于 degrade/TOR/MRM
+    #     （ODD 分类器可先于 loc 转假退出，真跑段起点 frame21 <
+    #     loc frame23，不强加 loc≤ODD），
+    #     degrade/ODD 命中先于 MRM，TOR 先于接管/MRM；TOR 可先于
+    #     degrade 命中（真链路 TOR 由 loc/ODD 触发、L2 去抖在后，
+    #     R9 真跑 TOR t=2.06 / L2 t=2.80），不强加 degrade≤TOR。
+    #     每环只锚 first_drop 下界挡不住 TOR/MRM 在 loc/degrade
+    #     之前执行的拼凑链；
+    #   * 健康证据新鲜度：最后健康帧须贴近 first_drop（≤2 帧），
+    #     其后 loc/degrade/odd 遥测空洞使健康证据过期；
+    #   * 归因证据时序：first_drop 帧 enabled 须已为真、规则 topic
+    #     须已就位（未声明 topic 时须恰一条规则），dropped 上涨
+    #     的来源证据与时序绑进归因，不只查"曾经为真"。
+    #   * ODD 持续退出段起点按真实段起点计，violation 后换入不
+    #     重置；注入前持续退出未在注入前回域，归因不成立。
+    if causal:
         # 因果锚 = 声明的 loc_reason 首次与 loc 不可信同帧（未声明原因时
         # 退化为首次 loc 不可信）。加速期 speed_mismatch 之类单帧闪烁
         # loc=false 不是注入要证明的失效形态，不拿它当锚误杀；
@@ -3055,19 +3141,87 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 "— degrade is not attributable to the injection")
         else:
             pre = series[:first_drop]
-            if not any(_healthy(f) for f in pre):
+            healthy_pre = [i for i, f in enumerate(pre) if _healthy(f)]
+            if not healthy_pre:
                 failures.append(
                     "L3 fault injection causality: no healthy frame "
                     "(loc_trustworthy=true, degrade L0, in ODD) before "
                     f"injection drops began (frame {first_drop}) — "
                     "cannot prove the injection caused it")
-            if (level_min or want_reason) and any(
-                    (_frame_degrade_level(f) or 0) > 0 for f in pre):
+            else:
+                # ⑫ R11 健康证据新鲜度：最后健康帧（含 first_drop 帧
+                # 本身的闪烁恢复）须贴近注入时刻，其后遥测空洞
+                # （loc/degrade/odd 任一 None）使证据过期——健康帧后
+                # 遥测全死 5 帧再注入，注入时刻状态无据。
+                last_healthy = max(
+                    i for i in range(first_drop + 1)
+                    if _healthy(series[i]))
+                if first_drop - last_healthy > 2:
+                    failures.append(
+                        "L3 fault injection causality: last healthy "
+                        f"frame {last_healthy} is stale at injection "
+                        f"time (first drop frame {first_drop}) — "
+                        "health at injection time is unproven")
+                # 空洞按注入前最后健康帧计：drop 帧本身健康不能
+                # 洗掉空洞——丢弃可能在空洞期间已经开始。
+                hole = [i for i in range(healthy_pre[-1] + 1, first_drop + 1)
+                        if series[i].get("loc_trustworthy") is None
+                        or _frame_degrade_level(series[i]) is None
+                        or series[i].get("odd_in_odd") is None]
+                if hole:
+                    failures.append(
+                        "L3 fault injection causality: loc/degrade/odd "
+                        f"telemetry hole at frames {hole} after the "
+                        "last healthy frame — health at injection "
+                        "time is unproven")
+            if any((_frame_degrade_level(f) or 0) > 0 for f in pre):
                 failures.append(
                     "L3 fault injection causality: degrade level > 0 "
                     "before injection drops began — system was already "
                     "degraded, degrade is not attributable to the "
                     "injection")
+            # ⑫ R11 归因证据时序：enabled/topic 须在 first_drop 帧
+            # 已就位。enabled 全程 false、或 drop 之后才翻 true，
+            # dropped 上涨来源无据，归因不成立（未声明
+            # dropped_min/topic 时因果本身同样要求）。
+            drop_frame = series[first_drop]
+            if drop_frame.get("fault_inject_enabled") is not True:
+                failures.append(
+                    "L3 fault injection causality: fault_inject.enabled "
+                    f"was not true at the first drop frame {first_drop} "
+                    f"(got {drop_frame.get('fault_inject_enabled')!r}) "
+                    "— drops cannot be attributed to the injection")
+            topics_at_drop = tuple(
+                drop_frame.get("fault_inject_topics") or ())
+            if want_topic:
+                if want_topic not in topics_at_drop:
+                    failures.append(
+                        "L3 fault injection causality: rule for topic "
+                        f"{want_topic!r} not in place at the first drop "
+                        f"frame {first_drop} (rules then: "
+                        f"{list(topics_at_drop) or 'none'})")
+            elif len(topics_at_drop) != 1:
+                failures.append(
+                    "L3 fault injection causality: exactly one "
+                    "injection rule must be in place at the first drop "
+                    f"frame {first_drop} (rules then: "
+                    f"{list(topics_at_drop) or 'none'}) — drops "
+                    "cannot be attributed")
+            # ⑫ R11 ODD 持续退出段起点：注入前开始的持续退出若未在
+            # 注入前回域（段后、first_drop 前有健康帧），注入时刻
+            # 已在域外，violation 后换入不重置段起点。
+            for seg_start, seg_end in odd_segments:
+                if seg_end - seg_start >= 2 and seg_start < first_drop \
+                        and not any(_healthy(series[j])
+                                    for j in range(seg_end + 1, first_drop)):
+                    failures.append(
+                        "L3 fault injection causality: sustained "
+                        f"out-of-ODD segment frames {seg_start}-{seg_end} "
+                        "began before injection and never returned to "
+                        "a healthy in-ODD frame before the first drop "
+                        f"(frame {first_drop}) — ODD exit is not "
+                        "attributable to the injection")
+                    break
             # loc 闪烁恢复：注入前最后一次 loc 不可信（非声明原因的
             # 闪烁）之后、first_drop 帧（含）之前必须恢复健康。
             last_pre_loc_false = max(
@@ -3082,54 +3236,76 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     "healthy frame by the first drop — health at "
                     "injection time is unproven")
             # 声明环节首次出现锚定 first_drop（同帧命中合法：采样
-            # 粒度内注入与反应可同帧）。
-            link_first: dict[str, int | None] = {}
+            # 粒度内注入与反应可同帧），且环节间有序（⑫ R11，
+            # precedence 对见下；TOR 先于 degrade 命中是真链路序）。
+            # ODD 环节取注入后持续退出段的真实段起点（与断言同
+            # 定义；闪烁段不算环节，持续段在注入前开始已由上文
+            # 段起点检查判归因不成立）。
+            link_first: dict[str, tuple[int | None, int]] = {
+                "loc untrustworthy": (first_loc_false, 0)}
             if l3_expect.get("odd_exit") or want_viol:
-                # ODD 锚取首次持续退出（连续 3 帧在域外）：真链路
-                # 加速期 loc speed_mismatch 闪烁会连带 odd 单帧/
-                # 双帧假退出（r157 真跑实锤 frame 3/13/14/16），
-                # 与 loc 闪烁同口径不误杀；持续退出在注入前发生
-                # 才是链环节拼凑。
-                link_first["ODD exit"] = next(
-                    (i for i in range(len(series) - 2)
-                     if all(series[j].get("odd_in_odd") is False
-                            for j in (i, i + 1, i + 2))
-                     and (not want_viol or any(
+                odd_link = next(
+                    (seg[0] for seg in sustained_post_odd
+                     if not want_viol or any(
                          want_viol in (series[j].get("odd_violations") or ())
-                         for j in (i, i + 1, i + 2)))),
+                         for j in range(seg[0], seg[1] + 1))),
                     None)
+                link_first["ODD exit"] = (odd_link, 1)
             if l3_expect.get("tor_requested"):
-                link_first["TOR_REQUESTED"] = next(
+                link_first["TOR_REQUESTED"] = (next(
                     (i for i, f in enumerate(series)
-                     if f.get("tor_state") == "TOR_REQUESTED"), None)
+                     if f.get("tor_state") == "TOR_REQUESTED"), None), 2)
             if l3_expect.get("driver_takeover"):
-                link_first["DRIVER_TAKEOVER"] = next(
+                link_first["DRIVER_TAKEOVER"] = (next(
                     (i for i, f in enumerate(series)
-                     if f.get("tor_state") == "DRIVER_TAKEOVER"), None)
+                     if f.get("tor_state") == "DRIVER_TAKEOVER"), None), 3)
             if l3_expect.get("tor_timeout_mrm"):
-                link_first["MRM state"] = next(
+                link_first["MRM state"] = (next(
                     (i for i, f in enumerate(series)
-                     if f.get("tor_state") == "MRM"), None)
+                     if f.get("tor_state") == "MRM"), None), 3)
             if l3_expect.get("mrm_stop"):
-                link_first["mrm.active"] = next(
+                link_first["mrm.active"] = (next(
                     (i for i, f in enumerate(series)
-                     if f.get("mrm_active") is True), None)
+                     if f.get("mrm_active") is True), None), 3)
             if level_min or want_reason:
-                link_first["degrade hit"] = next(
+                link_first["degrade hit"] = (next(
                     (i for i, f in enumerate(series)
                      if (not want_reason
                          or f.get("degrade_reason_name") == want_reason)
-                     and (not level_min
-                          or ((_frame_degrade_level(f) or 0) >= level_min
-                              and _frame_degrade_level(f) is not None))),
-                    None)
-            for link, idx in sorted(link_first.items()):
+                     and _frame_degrade_level(f) is not None
+                     and _frame_degrade_level(f) >= max(1, level_min or 1)),
+                    None), 1)
+            for link, (idx, _rank) in sorted(link_first.items()):
                 if idx is not None and idx < first_drop:
                     failures.append(
                         f"L3 fault injection causality: {link} first "
                         f"observed at frame {idx}, before injection "
                         f"drops began (frame {first_drop}) — chain "
                         "pre-dates the injection")
+            _idx = {name: idx for name, (idx, _r) in link_first.items()
+                    if idx is not None}
+            _precedence = [
+                ("loc untrustworthy", "degrade hit"),
+                ("loc untrustworthy", "TOR_REQUESTED"),
+                ("loc untrustworthy", "DRIVER_TAKEOVER"),
+                ("loc untrustworthy", "MRM state"),
+                ("loc untrustworthy", "mrm.active"),
+                ("degrade hit", "MRM state"),
+                ("degrade hit", "mrm.active"),
+                ("ODD exit", "MRM state"),
+                ("ODD exit", "mrm.active"),
+                ("TOR_REQUESTED", "DRIVER_TAKEOVER"),
+                ("TOR_REQUESTED", "MRM state"),
+                ("TOR_REQUESTED", "mrm.active"),
+            ]
+            for name_a, name_b in _precedence:
+                if name_a in _idx and name_b in _idx \
+                        and _idx[name_a] > _idx[name_b]:
+                    failures.append(
+                        "L3 fault injection causality: chain order "
+                        f"violated — {name_b} first observed at frame "
+                        f"{_idx[name_b]} before {name_a} at frame "
+                        f"{_idx[name_a]}")
             # 多规则时 dropped 全局计数无法归因（与 inject_topic
             # 同口径；未声明 topic 时因果同样不成立）。
             topics_seen = sorted({t for f in series
