@@ -124,6 +124,7 @@ export const SCENE = {
   etcLensBlue: 0x38bdf8, etcSignBack: 0x7c8a99, etcSignBackRib: 0x5b6b7c, // R7 牌背非纯黑
   /* 信号灯补充（R6 裸 hex token 化） */
   tlPole: 0x5a626d, tlDimDiffuse: 0x4c545e, // R12 未亮灯盘 diffuse 压暗，箭头不可辨
+  tlLitDiffuse: 0x14181d, // R13 亮灯 diffuse 近黑：明度只由 emissive 兑现，日光/天光不再抬 B/G 或撑明度
   tlCountdownFace: 0xffffff,
   /* R7 背面结构对比 + 顶部辅标牌（capTex 三 CSS 色 token 化） */
   tlBackPanel: 0x6d7d8c, tlDoor: 0x80909f, tlVent: 0x2a333f, tlVisor: 0x2e3742, // R12 深色薄檐：R11 浅灰厚檐读作货架层板，现深色薄檐+投影阴影

@@ -19,6 +19,7 @@ import {
   makeSignTexture,
   makeSignalLensTexture,
   makeSignalCountdownTexture,
+  SIGNAL_LENS_EMISSIVE_SCALE,
 } from '../utils/CanvasTextureFactory.js';
 
 const RED = SCENE.tlRed, YELLOW = SCENE.tlYellow, GREEN = SCENE.tlGreen;
@@ -52,7 +53,9 @@ function _applySignalMaterials(materials, lensKind, state) {
     const lit = (i === idx && !flashingOff);
     mat.emissiveIntensity = lit ? 2.0 : 0.05;
     // R5 未亮灯盘降亮：diffuse 压灰（dim 纹理已降饱和，见工厂调色）
-    if (mat.map) mat.color.setHex(lit ? SCENE.tlCountdownFace : SCENE.tlDimDiffuse);
+    // R13 亮灯 diffuse 近黑（旧白 diffuse 靠日光撑明度、天光抬 B/G；
+    // 现明度只由 emissive 中性乘子×emissiveMap 兑现，不随光照漂移）
+    if (mat.map) mat.color.setHex(lit ? SCENE.tlLitDiffuse : SCENE.tlDimDiffuse);
     // 状态辉光层与亮灯同步：远距/逆光下相位一眼可读，熄灯零辉光不误读
     const halo = mat.userData && mat.userData.haloMat;
     if (halo) halo.opacity = lit ? 0.01 : 0.0; // R12 辉光再收，像素 B/G 不被青晕抬升
@@ -206,13 +209,24 @@ export function createTrafficLightView(scene) {
     const dimTex = makeSignalLensTexture(lensKind, colorKey, false);
 
     const mat = createEmissiveMaterial(colorHex, 0.05);
-    // R7 压白芯：emissiveIntensity 2.0 为既有测试锁定口径不动，
-    // 改压 emissive 色本身（×0.45）+ 透镜纹理本色加深，亮灯读作
-    // 饱和本色盘而非白芯（旧版 emissive×map 双亮冲白）。
-    if (mat.emissive && mat.emissive.multiplyScalar) mat.emissive.multiplyScalar(0.10); // R12 emissive 口径（0.07 首版绿盘压黑回调）
+    // R13 emissive 材质链：emissiveIntensity 2.0/0.05 为既有测试
+    // 锁定口径不动。旧链 emissive=灯色×0.10 再乘 emissiveMap 同色
+    // texel，同色双乘把 emissive 压到线性 ≈0.019，亮灯明度靠
+    // diffuse 日光撑、灯面不受光即塌陷近黑（r12 盘心 G≈19）。
+    // 现 emissive 改中性灰乘子（SIGNAL_LENS_EMISSIVE_SCALE），
+    // 色相全由 emissiveMap 调色板承载，圆盘/箭头同源同乘子；
+    // 无纹理回退（无 DOM）无 emissiveMap 承载色相，保留灯色
+    // emissive 并只压至 0.5 防饱和冲白。
+    if (mat.emissive) {
+      if (activeTex && mat.emissive.setScalar) {
+        mat.emissive.setScalar(SIGNAL_LENS_EMISSIVE_SCALE);
+      } else if (mat.emissive.multiplyScalar) {
+        mat.emissive.multiplyScalar(0.5);
+      }
+    }
     mat.userData = { lensKind, activeTex, dimTex };
     if (dimTex) {
-      mat.color.setHex(SCENE.tlCountdownFace);
+      mat.color.setHex(SCENE.tlDimDiffuse);
       mat.map = dimTex;
       mat.emissiveMap = dimTex;
     }

@@ -36,7 +36,7 @@ import { createGroundView } from '../tools/flowboard/js/vis/view/GroundView.js';
 import { createRoadView } from '../tools/flowboard/js/vis/view/RoadView.js';
 import { createConstructionView } from '../tools/flowboard/js/vis/view/ConstructionView.js';
 import { groundSegmentCount } from '../tools/flowboard/js/vis/view/GroundView.js';
-import { signTextLayout, SIGNAL_LENS_PALETTE } from '../tools/flowboard/js/vis/utils/CanvasTextureFactory.js';
+import { signTextLayout, SIGNAL_LENS_PALETTE, SIGNAL_LENS_EMISSIVE_SCALE } from '../tools/flowboard/js/vis/utils/CanvasTextureFactory.js';
 import { SCENE } from '../tools/flowboard/js/vis/theme/tokens.js';
 
 console.log('=== V-C2/V-C5/V-C6 程序化材质 ===\n');
@@ -2155,6 +2155,62 @@ function sharedAssetInScene(scene) {
       && !poleInBooth && Math.min(...poleBottoms) >= 0);
     plaza.clear();
   }
+}
+
+
+// ── R13 TL 绿芯明度塌陷定点修复（emissive/透镜材质链）──
+{
+  // 真源回归：旧链 emissive=灯色×0.10×emissiveMap 同色 texel，
+  // 线性贡献 ≈0.019，亮灯靠 diffuse 日光撑，灯面不受光盘心
+  // G≈19 近黑（r12 图）。现 emissive 中性乘子+亮灯 diffuse 近黑，
+  // 渲染明度只由 emissive 兑现（r13 图盘心 G≈116、B/G≈0.32）。
+  const tScene = new THREE.Scene();
+  const tl = createTrafficLightView(tScene);
+  tl.update({ entities: [{ type: 'tl', id: 91, x: 50, y: 6, heading: 0,
+    state: 'green', has_left_arrow: true, left_state: 'green' }] });
+  const mats = [];
+  tScene.traverse((o) => {
+    const m = o.material;
+    if (m && m.userData && m.userData.lensKind && !mats.includes(m)) mats.push(m);
+  });
+  ok('R13 TL 透镜材质齐（' + mats.length + ' 枚，圆盘+箭头各三色）', mats.length === 6);
+  ok('R13 emissive 中性乘子（r=g=b=' + SIGNAL_LENS_EMISSIVE_SCALE
+    + '，色相由 emissiveMap 承载不再同色双乘）',
+    mats.every((m) => Math.abs(m.emissive.r - SIGNAL_LENS_EMISSIVE_SCALE) < 1e-9
+      && Math.abs(m.emissive.g - SIGNAL_LENS_EMISSIVE_SCALE) < 1e-9
+      && Math.abs(m.emissive.b - SIGNAL_LENS_EMISSIVE_SCALE) < 1e-9));
+  const rgb = (css) => [1, 3, 5].map((i) => parseInt(css.slice(i, i + 2), 16));
+  const [, cg, cb] = rgb(SIGNAL_LENS_PALETTE.green.core);
+  const emissiveLinG = SIGNAL_LENS_EMISSIVE_SCALE * (cg / 255) * 2.0;
+  ok('R13 绿芯 emissive 线性贡献 ' + emissiveLinG.toFixed(3)
+    + ' ∈[0.12,0.20]（旧链 ≈0.019 塌陷，防回退）且源 B/G='
+    + (cb / cg).toFixed(2) + '≤0.25',
+    emissiveLinG >= 0.12 && emissiveLinG <= 0.20 && cb / cg <= 0.25);
+  const worstLin = Math.max(...['red', 'yellow', 'green'].map((k) =>
+    SIGNAL_LENS_EMISSIVE_SCALE * (Math.max(...rgb(SIGNAL_LENS_PALETTE[k].core)) / 255) * 2.0));
+  ok('R13 三色 emissive 不冲白（最大线性 ' + worstLin.toFixed(3) + ' ≤0.32）',
+    worstLin <= 0.32);
+  const lit = mats.filter((m) => m.emissiveIntensity === 2.0);
+  const dim = mats.filter((m) => m.emissiveIntensity === 0.05);
+  ok('R13 亮灯 diffuse 近黑/未亮压灰（亮 ' + lit.length + ' 枚圆盘+箭头、未亮 '
+    + dim.length + ' 枚）',
+    lit.length === 2 && dim.length === 4
+    && lit.every((m) => m.color.getHex() === SCENE.tlLitDiffuse)
+    && dim.every((m) => m.color.getHex() === SCENE.tlDimDiffuse));
+  const lumHex = (hex) => ((hex >> 16) & 255) * 0.299
+    + ((hex >> 8) & 255) * 0.587 + (hex & 255) * 0.114;
+  ok('R13 tlLitDiffuse 明度 ' + lumHex(SCENE.tlLitDiffuse).toFixed(0)
+    + ' ≤32（日光/天光不再撑明度抬 B/G）',
+    lumHex(SCENE.tlLitDiffuse) <= 32
+    && lumHex(SCENE.tlLitDiffuse) < lumHex(SCENE.tlDimDiffuse) / 2);
+  const [, dimG] = rgb(SIGNAL_LENS_PALETTE.green.dim);
+  const dimLin = SIGNAL_LENS_EMISSIVE_SCALE * (dimG / 255) * 0.05;
+  ok('R13 未亮盘 emissive 余辉 ' + dimLin.toFixed(4) + ' ≤0.002（不可辨不回退）',
+    dimLin <= 0.002);
+  let shadeCount = 0;
+  tScene.traverse((o) => { if (o.name === 'signal-visor-shadow') shadeCount++; });
+  ok('R13 遮阳投影带保留（' + shadeCount + ' 条，圆盘+箭头各三灯）', shadeCount === 6);
+  tl.clear();
 }
 
 done();

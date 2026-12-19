@@ -329,8 +329,20 @@ export const SIGNAL_LENS_PALETTE = { // R12 导出供单测锁像素口径（圆
   // emissive 叠加冲成白盘），亮灯靠饱和度而非亮度白芯判读。
   red:    { core: '#d81f1f', glow: '#a81212', dim: '#1a1414' }, // R12 dim 贴近面罩底 #11161f，未亮箭头不可辨
   yellow: { core: '#e09500', glow: '#b97a00', dim: '#1a1711' },
-  green:  { core: '#057a14', glow: '#045c10', dim: '#121a15' }, // R12 源 B/G=0.16、G=122 明度下沉（首版 G=110+檐影压黑回调），渲染像素 B/G≤0.45 留余量
+  green:  { core: '#057a14', glow: '#045c10', dim: '#121a15' }, // R12 源 B/G=0.16、G=122（源色不变，渲染明度由下方 emissive 乘子兑现，见 R13）
 };
+
+/* R13 亮灯 emissive 中性乘子（单一事实源，圆盘/箭头/三色同口径）。
+ * 真源：旧链 emissive=灯色 token（linear G≈0.196）×0.10 再乘
+ * emissiveMap 同色 texel（G≈0.478）×intensity 2.0，emissive
+ * 线性贡献仅 ≈0.019，亮灯明度实际靠 diffuse（白×map）日光撑；
+ * 灯面不受光时（r12 图）盘心 G≈19 近黑不可读，受光时（r11 图）
+ * 天光又把 B/G 抬到 0.63。修法：emissive 改中性灰乘子、色相
+ * 全由 emissiveMap 调色板承载（不再同色双乘），亮灯 diffuse
+ * 压至近黑（SCENE.tlLitDiffuse）使渲染明度只由 emissive 决定、
+ * 不随日光漂移。乘子按 r13 tl-front 实拍像素标定：盘心
+ * G 90–130 且 B/G≤0.45（采样见 evidence R13）。 */
+export const SIGNAL_LENS_EMISSIVE_SCALE = 0.16;
 
 function _putCachedTex(key, tex) {
   if (_cache.size >= _CACHE_MAX) {
