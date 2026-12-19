@@ -12,7 +12,7 @@ import {
 } from './run_vis_smoke.mjs';
 import {
   CITY_PERF_BUDGET, applyDualScaleGround, applyWorldDetail, applyWorldFacade,
-  canopyClusterCount, canopyClusters, canopyDetail, facadeVariantForSeed,
+  canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear, facadeVariantForSeed,
   facadeWindowLit, groundRepeatForSize, hash01, makeFacadeTexture,
   makePavingTexture, makeWearTexture, treeTint, clearProceduralTextureCache,
   STOREFRONT_TILE_M, STOREFRONT_BAYS, STOREFRONT_DOOR_BAY,
@@ -45,10 +45,10 @@ console.log('=== V-C2/V-C5/V-C6 程序化材质 ===\n');
 // ── 纯函数确定性与值域 ──
 ok('hash01 确定性', hash01(3, 4, 5) === hash01(3, 4, 5));
 ok('hash01 值域 [0,1)', [0, 1, 99, -7].every((a) => hash01(a, a * 3, 1) >= 0 && hash01(a, a * 3, 1) < 1));
-eq('小场景树冠 7 簇（R8 近景填簇）', canopyClusterCount(100), 7);
+eq('小场景树冠 9 簇（R15 外围小簇破轮廓）', canopyClusterCount(100), 9);
 eq('大图树冠降 3 簇', canopyClusterCount(5000), CITY_PERF_BUDGET.canopyClustersFar);
-eq('小场景簇细节档 1', canopyDetail(100), 1);
-eq('大图簇细节档 0', canopyDetail(5000), 0);
+eq('极小近批簇细节档 2（R15 近景 detail）', canopyDetail(40), 2);
+eq('近批簇细节档 1（R15 前景树不降 0）', canopyDetail(300), 1);
 
 const clustersA = canopyClusters(0.37, 5);
 const clustersB = canopyClusters(0.37, 5);
@@ -56,7 +56,7 @@ eq('树冠簇布局确定性', JSON.stringify(clustersA), JSON.stringify(cluster
 ok('树冠簇非同心（簇心互异）',
   new Set(clustersA.map((c) => c.dx.toFixed(2) + ',' + c.dz.toFixed(2))).size >= 4);
 ok('树冠簇半径/高度在真实行道树比例内',
-  clustersA.every((c) => c.r > 0.6 && c.r < 1.9 && c.dy > 0.1 && c.dy < 3.0)); // R11 底簇下垂 dy 可至 0.17
+  clustersA.every((c) => c.r > 0.3 && c.r < 1.9 && c.dy > 0.1 && c.dy < 3.0)); // R15 外围小簇 r 可至 0.32
 ok('树冠色相乘子值域合理',
   [0, 0.5, 1].every((v) => [0, 2, 4].every((i) =>
     treeTint(v, i).every((ch) => ch > 0.6 && ch < 1.3))));
@@ -550,10 +550,12 @@ function sharedAssetInScene(scene) {
 // ── R4：磨损软斑对比度（记录 canvas 渐变停点，算实际调制深度）──
 {
   const stops = [];
+  const ellipseScales = [];
   const recCtx = new Proxy({}, {
     get: (t, k) => {
       if (k === 'getImageData') return (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h });
       if (k === 'measureText') return () => ({ width: 0 });
+      if (k === 'scale') return (sx, sy) => ellipseScales.push([sx, sy]);
       if (k === 'createRadialGradient') {
         return (x0, y0, r0, x1, y1, r1) => ({
           addColorStop: (off, col) => stops.push({ col, r: r1 }),
@@ -586,10 +588,10 @@ function sharedAssetInScene(scene) {
   clearProceduralTextureCache();
   const strongTex = makeWearTexture(true);
   ok('strong 磨损纹理非空且与默认档不同缓存', !!strongTex && strongTex !== wearTex);
-  // R14 分频口径：低频大斑（r≥70）调制收至 ≥0.80（俯视云团
-  // 收一档），中频斑（r<70）调制 ≤0.70（straight 追尾软斑
-  // 一眼可辨）；主路/补丁同纹理同 strength，top 与 straight
-  // 同一路面。按渐变半径分频实测，不再单值自证。
+  // R15 分频口径：低频大斑（r≥70）调制 ≥0.85（俯视云团收），
+  // 中频拉伸椭圆斑（单位圆渐变 r=1，scale 记录长/短轴）单斑
+  // 调制下限约 0.85（旧圆斑 0.65 俯视豹纹点阵）；straight
+  // 软斑靠大面积椭圆保留。按渐变半径分频实测。
   let lowMod = 1, midMod = 1;
   for (const { col, r } of stops) {
     const m = /^rgba\((\d+),\1,\1,([0-9.]+)\)$/.exec(col);
@@ -600,10 +602,17 @@ function sharedAssetInScene(scene) {
     if (r >= 70) lowMod = Math.min(lowMod, mod);
     else if (r > 0) midMod = Math.min(midMod, mod);
   }
-  ok('R14 strong 低频大斑调制 ' + lowMod.toFixed(2) + ' ≥0.80（top 云团收一档）',
-    lowMod >= 0.80 && lowMod < 1);
-  ok('R14 strong 中频斑调制 ' + midMod.toFixed(2) + ' ≤0.70（straight 软斑可辨）',
-    midMod <= 0.70 && midMod >= 0.55);
+  ok('R15 strong 低频大斑调制 ' + lowMod.toFixed(2) + ' ≥0.85（top 云团收）',
+    lowMod >= 0.85 && lowMod < 1);
+  ok('R15 strong 中频斑调制下限 ' + midMod.toFixed(2) + ' ≈0.85（降对比破豹纹）',
+    midMod >= 0.82 && midMod <= 0.90);
+  {
+    const elongated = ellipseScales.filter(([sx, sy]) => sx >= 55 && sx / sy >= 1.8);
+    ok('R15 中频斑路向拉伸椭圆（拉伸斑绘制 ' + elongated.length
+      + ' 次含 wrap 镜像，长轴 ' + Math.max(...ellipseScales.map((e) => e[0])).toFixed(0)
+      + 'px，长短轴比 ≥1.8）',
+      elongated.length >= 16);
+  }
 }
 
 // ── R4：路口补丁羽化裙边 + 导流虚线整段不碎 ──
@@ -1503,23 +1512,18 @@ function sharedAssetInScene(scene) {
   {
     const bScene = new THREE.Scene();
     createBuildingView(bScene).build(roadNetwork, { perfTier: 'high' });
-    let bodiesN = 0, roofsN = 0, greenEdge = 0;
+    let bodiesN = 0, roofsN = 0, grassPlate = null;
     bScene.traverse((o) => {
       if (!o.isInstancedMesh) return;
       if (o.name.startsWith('building-bodies-')) bodiesN += o.count;
-      if (o.name.startsWith('building-roofs-')) {
-        roofsN += o.count;
-        if (o.instanceColor) {
-          for (let i = 0; i < o.count; i++) {
-            const r = o.instanceColor.getX(i), g = o.instanceColor.getY(i);
-            if (g > r + 0.05) greenEdge++;
-          }
-        }
-      }
+      if (o.name.startsWith('building-roofs-')) roofsN += o.count;
+      if (o.name === 'building-grass-plate') grassPlate = o;
     });
-    ok('R8 台座三级收边（roofs ' + roofsN + ' ≥ bodies×3=' + bodiesN * 3
-      + '，绿化收边实例 ' + greenEdge + '）',
-      bodiesN > 0 && roofsN >= bodiesN * 3 && greenEdge >= bodiesN);
+    ok('R15 台座两级+草板独立批（roofs ' + roofsN + ' ≥ bodies×2=' + bodiesN * 2
+      + '，草板实例 ' + (grassPlate ? grassPlate.count : 0) + '）',
+      bodiesN > 0 && roofsN >= bodiesN * 2
+      && !!grassPlate && grassPlate.count >= bodiesN
+      && grassPlate.material.transparent && !grassPlate.material.depthWrite);
   }
   {
     const tScene = new THREE.Scene();
@@ -1532,8 +1536,8 @@ function sharedAssetInScene(scene) {
     });
     ok('R8 树池土色非黑盘（0x' + (pitMat ? pitMat.color.getHex().toString(16) : '?') + '）',
       !!pitMat && ((pitMat.color.getHex() >> 16) & 255) >= 0x80);
-    ok('R8 树冠 7 簇 draw≤8（实测 ' + drawN + '，簇/棵=' + tv.getStats().clustersPerTree + '）',
-      drawN <= CITY_PERF_BUDGET.treeDrawCalls && tv.getStats().clustersPerTree === 7);
+    ok('R15 树冠 9 簇 draw≤8（实测 ' + drawN + '，簇/棵=' + tv.getStats().clustersPerTree + '）',
+      drawN <= CITY_PERF_BUDGET.treeDrawCalls && tv.getStats().clustersPerTree === 9);
     tv.clear();
   }
 
@@ -2252,13 +2256,20 @@ function sharedAssetInScene(scene) {
   globalThis.document.createElement = prevCreate;
   const fasciaBand = rects.filter((r) => r.w >= 768 && r.h >= 18 && r.h <= 30
     && r.y > 340 && r.y < 420);
-  const pendants = rects.filter((r) => r.style === 'rgba(255,238,204,0.95)');
-  const shelves = rects.filter((r) => r.style === 'rgba(24,20,18,0.72)' && r.w >= 40);
+  const pendants = rects.filter((r) => r.style === 'rgba(255,238,204,0.78)');
+  const shelves = rects.filter((r) => r.style === 'rgba(22,30,38,0.36)' && r.w >= 30 && r.w <= 42);
   const mullions = rects.filter((r) => r.style === 'rgba(30,40,50,0.26)' && r.w === 2 && r.h > 60);
   ok('R14 裙楼连续 fascia 店招带（整幅带 ' + fasciaBand.length + ' 条）',
     fasciaBand.length >= 1);
-  ok('R14 裙楼内景吊灯/货架可辨（吊灯 ' + pendants.length + ' 盏、货架层板 '
-    + shelves.length + ' 层）', pendants.length >= 11 && shelves.length >= 22);
+  ok('R15 裙楼内景吊灯/货架降对比缩小（吊灯 ' + pendants.length + ' 盏、货架层板 '
+    + shelves.length + ' 层，层板宽 ≤42px）', pendants.length >= 11 && shelves.length >= 22);
+  {
+    // R15 fascia 字形变宽分组：fascia 带内宽 ≥20 高 ≥9 的字形块
+    const glyphs = rects.filter((r) => r.w >= 20 && r.w <= 42 && r.h >= 9 && r.h <= 12
+      && r.y > 340 && r.y < 420);
+    ok('R15 fascia 字形变宽分组（宽字形 ' + glyphs.length + ' 枚，旧细条高 7）',
+      glyphs.length >= 12);
+  }
   ok('R14 灰板拼缝弱化（竖框 alpha=0.26 共 ' + mullions.length + ' 条，旧 0.55）',
     mullions.length >= 20);
 }
@@ -2289,8 +2300,8 @@ function sharedAssetInScene(scene) {
     smoothOk && radialMax - radialMin >= 0.35);
   tv.clear();
   const tier2 = BUILDING_BASE_TIERS[2];
-  ok('R14 草地色块羽化（外层绿化板 expand=' + tier2.expand + ' topY=' + tier2.topY
-    + ' rgb=' + tier2.rgb.join('/') + ' 向地面橄榄靠拢）',
+  ok('R15 草地平板色对齐（expand=' + tier2.expand + ' topY=' + tier2.topY
+    + ' rgb=' + tier2.rgb.join('/') + ' 对齐地面橄榄）',
     tier2.expand <= 4.6 && tier2.topY <= 0.03 && tier2.rgb[0] >= 0.32);
 }
 // ── R14 V-C2 导流虚线不穿待转框 ──
@@ -2310,6 +2321,78 @@ function sharedAssetInScene(scene) {
     [inside, crossing, outside, boxLine], [box]);
   ok('R14 导流过滤清孤段保框线（保留 ' + kept.length + '/4）',
     kept.length === 2 && kept.includes(outside) && kept.includes(boxLine));
+}
+
+// ── R15 导流过滤扩斑马带 + 树冠小簇/叶纹 + 草板羽化 shader ──
+{
+  // 斑马带 OBB：基点 (10,-7) 外向 +x、带长 2.5、半宽 7
+  const zebra = { bx: 10, bz: 0, ux: 1, uz: 0, rx: 0, rz: 1, boxLen: 2.5, halfBoxW: 7 };
+  const onZebra = { kind: 'guide', x: 11.2, z: -2, rotY: 0.4, len: 1.15, w: 0.15 };
+  const crossZebra = { kind: 'guide', x: 9.6, z: 1, rotY: 0, len: 1.15, w: 0.15 };
+  const beforeZebra = { kind: 'guide', x: 7.5, z: 0, rotY: 0.3, len: 1.15, w: 0.15 };
+  const keptZ = filterGuideDashesInWaitingBoxes(
+    [onZebra, crossZebra, beforeZebra], [zebra]);
+  ok('R15 导流不压斑马带（带内/穿带清、带前保留，保留 ' + keptZ.length + '/3）',
+    keptZ.length === 1 && keptZ.includes(beforeZebra));
+  // 真实十字路口：导流 dash 中心不得落在任一斑马带半径环内
+  // （exitR 未知，用斑马条纹实例反推带心距：dash 与最近条纹
+  // 中心距 > 1.6m，旧版弧端点压带时距 < 1m）
+  const sc = new THREE.Scene();
+  createConnectorView(sc).build({ edges: [
+    { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+    { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+    { id: 's', type: 'urban', name: 's', lanes: 4, lane_width: 3.5, nodes: [[0, -160, 0], [0, 0, 0]] },
+    { id: 'n', type: 'urban', name: 'n', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [0, 160, 0]] },
+  ] });
+  let guide = null, cross = null;
+  sc.traverse((o) => {
+    if (o.name === 'turn-guide-dashes') guide = o;
+    if (o.name === 'crosswalk-stripes') cross = o;
+  });
+  const m4 = new THREE.Matrix4(); const v3 = new THREE.Vector3();
+  const stripePts = [];
+  if (cross) for (let i = 0; i < cross.count; i++) {
+    cross.getMatrixAt(i, m4); v3.setFromMatrixPosition(m4);
+    stripePts.push([v3.x, v3.z]);
+  }
+  let minGuideStripe = Infinity, guideN = 0;
+  if (guide) for (let i = 0; i < guide.count; i++) {
+    guide.getMatrixAt(i, m4); v3.setFromMatrixPosition(m4);
+    // 只看导流短段（len<2），待转框长边不计
+    const len = Math.hypot(m4.elements[0], m4.elements[2]);
+    if (len >= 2) continue;
+    guideN++;
+    for (const [sx, sz] of stripePts) {
+      minGuideStripe = Math.min(minGuideStripe, Math.hypot(v3.x - sx, v3.z - sz));
+    }
+  }
+  ok('R15 真实路口导流段离斑马条纹 ≥1.4m（实测 min='
+    + minGuideStripe.toFixed(2) + 'm，导流段 ' + guideN + '，条纹 ' + stripePts.length + '）',
+    guideN >= 4 && stripePts.length >= 8 && minGuideStripe >= 1.4);
+}
+{
+  // 树冠外围小簇破轮廓：9 簇中 ≥2 枚小半径且探出主冠包络
+  const cls = canopyClusters(0.5, 9);
+  const small = cls.filter((c) => c.r < 0.65 && Math.abs(c.dx) > 1.1);
+  ok('R15 树冠外围小簇破轮廓（小簇 ' + small.length + ' 枚，簇总数 ' + cls.length + '）',
+    cls.length === 9 && small.length >= 2);
+  ok('R15 树冠近/远 LOD 分批（原点近=近批、远=远批、小场景全近批）',
+    canopyIsNear(10, 0, 500) && !canopyIsNear(300, 0, 500) && canopyIsNear(300, 0, 100));
+  // 草板羽化 shader 注入：alpha smoothstep + 世界草纹采样
+  const bScene = new THREE.Scene();
+  createBuildingView(bScene).build(roadNetwork, { perfTier: 'high' });
+  let plate = null;
+  bScene.traverse((o) => { if (o.name === 'building-grass-plate') plate = o; });
+  let frag = '';
+  if (plate && plate.material.onBeforeCompile) {
+    const fake = { vertexShader: '#include <begin_vertex>',
+      fragmentShader: '#include <map_fragment>', uniforms: {} };
+    plate.material.onBeforeCompile(fake);
+    frag = fake.fragmentShader;
+  }
+  ok('R15 草板边缘 alpha 羽化 shader（smoothstep 羽化 + 世界草纹）',
+    !!plate && frag.includes('cityFeather') && frag.includes('smoothstep')
+    && frag.includes('diffuseColor.a'));
 }
 
 done();

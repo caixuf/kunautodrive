@@ -64,11 +64,12 @@ function armIsUrban(edge, laneData) {
   return hasLane && URBAN_OSM_TYPES.has(type);
 }
 
-/* R14 导流虚线不穿待转框：旧版导流弧与待转框同批生成互不
- * 协调，弧线穿过待转框、框内留孤段（top 图四框皆有）。现待转
- * 框登记 OBB（基点+前进/横向单位向量+长+半宽），导流 dash
- * 线段与任一框（外扩 margin）相交即整段清除——框内孤段与
- * 穿框段一并清，框外弧线不受影响。纯函数供单测锁。 */
+/* R14 导流虚线不穿待转框 + R15 过滤扩斑马带：导流弧端点在
+ * exitR+2.5，正落斑马带 [exitR+0.75, exitR+3.25] 内，弧线
+ * 首段压斑马（top 图四臂皆有）。现待转框与斑马带都登记 OBB
+ * （基点+前进/横向单位向量+长+半宽），导流 dash 线段与任一
+ * 框（外扩 margin）相交即整段清除——框内孤段、穿框段、压
+ * 斑马段一并清，框外弧线不受影响。纯函数供单测锁。 */
 export function guideDashHitsWaitingBox(dash, box, margin = 0.3) {
   if (!dash || !box) return false;
   // dash 方向由 rotY 还原：实例盒长轴 local X 经 rotY 旋转
@@ -99,6 +100,7 @@ export function createConnectorView(scene) {
   scene.add(group);
   let built = false;
   let waitingBoxes = []; // R14 待转框 OBB 注册表（build 时重置）
+  let crosswalkBoxes = []; // R15 斑马带 OBB 注册表（导流过滤扩斑马带）
 
   /** 创建与主路面无缝同质的沥青材质（带世界米制纹理/法线贴图 + DoubleSide + 紧凑 polygonOffset） */
   function _makeAsphaltMat(colorHex, offsetFactor = -1) {
@@ -157,6 +159,7 @@ export function createConnectorView(scene) {
   function build(roadNetwork, opts = null) {
     clear();
     waitingBoxes = [];
+    crosswalkBoxes = [];
     if (!roadNetwork || !roadNetwork.edges) return;
 
     const edges = roadNetwork.edges;
@@ -993,6 +996,18 @@ export function createConnectorView(scene) {
                 y: baseY + CROSS_Y, rotY, len: CROSSWALK_LENGTH, w: CROSSWALK_STRIPE_W,
               });
             }
+            // R15 登记斑马带 OBB 供导流过滤：基点=带内缘中心
+            // （wc 沿外向退半带长），u=外向，r=横向，半宽=铺装
+            // 半幅（halfSideOnly 时带心横移 paintW/2）
+            {
+              const acrossC = halfSideOnly ? paintW / 2 : 0;
+              crosswalkBoxes.push({
+                bx: wc.x + nx * acrossC - wc.ux * (CROSSWALK_LENGTH / 2),
+                bz: wc.z + nz * acrossC - wc.uz * (CROSSWALK_LENGTH / 2),
+                ux: wc.ux, uz: wc.uz, rx: nx, rz: nz,
+                boxLen: CROSSWALK_LENGTH, halfBoxW: paintW / 2,
+              });
+            }
           }
         }
 
@@ -1221,8 +1236,9 @@ export function createConnectorView(scene) {
       group.add(mesh);
     }
 
-    // R14 导流虚线不穿待转框：成批前按登记 OBB 清穿框/框内孤段
-    const guideFinal = filterGuideDashesInWaitingBoxes(guideInstances, waitingBoxes);
+    // R14 导流不穿待转框 + R15 不压斑马带：成批前按登记 OBB 清段
+    const guideFinal = filterGuideDashesInWaitingBoxes(
+      guideInstances, [...waitingBoxes, ...crosswalkBoxes]);
     // 转向引导虚线（白，左转专用）：左转弯导流线，与停止线同高防 z-fight
     if (guideFinal.length) {
       const geo = getBox(1, 0.02, 1);
@@ -1463,7 +1479,7 @@ export function createConnectorView(scene) {
         z: pts[i - 1].z + (pts[i].z - pts[i - 1].z) * f,
       };
     };
-    const DASH_ON = 1.15, DASH_PERIOD = 2.05; // R10 tick 成弧：段长+密度回升，弧线连续可读（R9 疏化后只剩散点）
+    const DASH_ON = 1.02, DASH_PERIOD = 1.5; // R15 斑马带过滤清掉弧端段后密度回调，弧线仍连续可读且段数过门（R6 先例：回调密度不改既有测试）
     for (let s0 = 0; s0 + 0.6 <= total; s0 += DASH_PERIOD) {
       const s1 = Math.min(s0 + DASH_ON, total);
       if (s1 - s0 < 0.6) break;

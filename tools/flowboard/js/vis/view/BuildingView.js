@@ -13,8 +13,8 @@ import { EDGE_TYPE, LANE_WIDTH, isGarageOrRampEdge } from '../core/Constants.js'
 import { getCityModel, initCityModelCache } from '../../models.js';
 import { mergeGeometries } from '../math/GeometryMerge.js';
 import {
-  applyWorldFacade, facadeVariantForSeed, makeFacadeTexture,
-  makeRoofTexture, makeStorefrontTexture,
+  applyFeatheredGrassPlate, applyWorldFacade, facadeVariantForSeed, makeFacadeTexture,
+  makeGrassTexture, makeRoofTexture, makeStorefrontTexture,
   STOREFRONT_TILE_M, STOREFRONT_TILE_Y_M,
 } from '../utils/ProceduralMaterials.js';
 
@@ -26,12 +26,17 @@ import {
 export const BUILDING_BASE_TIERS = Object.freeze([
   { expand: 1.2, topY: 0.55, rgb: [1.45, 1.38, 1.22] },  // 勒脚暖白
   { expand: 3.0, topY: 0.22, rgb: [0.74, 0.78, 0.82] },  // 步道板中灰
-  // R14 草地色块硬直角羽化：外层绿化板旧深绿 [0.20,0.40,0.20]
-  // 与地面橄榄色差过大、expand 5.2 大矩形硬边读作色块拼贴；
-  // 现色向地面橄榄靠拢、外扩收至 4.6、顶高 0.03 贴地减影边，
-  // 边界对比羽化（梯度明度差仍由单测锁）。
-  { expand: 4.6, topY: 0.03, rgb: [0.40, 0.52, 0.36] },  // 绿化收边橄榄绿
+  // R15 草地平板：外层绿化板拆出 roofs 合批，改独立平面批
+  // （世界草纹 + 边缘 alpha 羽化，见 applyFeatheredGrassPlate）；
+  // rgb 为板面色对齐地面橄榄 groundBase 0x6b7257 的归一值
+  // （草纹调制后与周边地面同色系），expand/topY 沿 R14 口径。
+  { expand: 4.6, topY: 0.03, rgb: [0.49, 0.54, 0.41] },  // 绿化板橄榄（对齐地面）
 ]);
+/* R15 草板材质色：0x7d8a68 经草纹调制（strength 0.55，纹理
+ * 均值约 0.66/0.72/0.60 → 混合因子约 0.81/0.85/0.78）后约
+ * (0.40,0.46,0.32)，与地面基底 groundBase (0.42,0.45,0.34)
+ * 同色系微绿，板面不再是深绿矩形。 */
+export const BUILDING_GRASS_PLATE_COLOR = 0x7d8a68;
 import { disposeOwned, tagSharedAsset } from '../core/AssetFactory.js';
 
 const SPACING = { high: 55, medium: 80, low: 120 };
@@ -464,10 +469,10 @@ export function createBuildingView(scene) {
 
       const bodies = new THREE.InstancedMesh(bodyGeo, facadeMat, slotList.length);
       // 屋顶女儿墙 + 机房 + 基础台座 + 铺装板同批（索引：女儿墙/机房/台座/铺装）
-      // R8 台座托盘过渡：实例布局 = 女儿墙 N + 机房 tall + 勒脚 N
-      // + 铺装步道板 N + 绿化收边板 N（旧版单块 +3.2m 悬挑托盘）
+      // R15 绿化板拆出独立羽化批（全场 1 draw，见 buildGrassPlates），
+      // roofs 只剩勒脚 + 步道板两级（实例布局 N + tall + 2N）
       const roofs = new THREE.InstancedMesh(roofGeo, roofMat,
-        slotList.length + tallSlots.length + slotList.length * 3);
+        slotList.length + tallSlots.length + slotList.length * 2);
 
       let podiums = null;
       if (tallSlots.length > 0) {
@@ -492,8 +497,8 @@ export function createBuildingView(scene) {
          * 步道/绿化同高，图上读作一整块灰托盘。 */
         /* R11 台座梯度可分：外扩/顶高/明度走 BUILDING_BASE_TIERS
          * （单侧台阶 0.6/1.5/2.6m），不再窄边同灰托盘。 */
-        const tierH = [0.9, 0.32, 0.06]; // R14 外层绿化板贴地薄层，减硬影边
-        for (let ti = 0; ti < 3; ti++) {
+        const tierH = [0.9, 0.32]; // R15 第三级绿化板走独立羽化平面批
+        for (let ti = 0; ti < 2; ti++) {
           const tier = BUILDING_BASE_TIERS[ti];
           dummy.position.set(slot.x, slot.y + tier.topY - tierH[ti] / 2, slot.z);
           dummy.scale.set(
@@ -589,6 +594,38 @@ export function createBuildingView(scene) {
       );
     }
     buildBatch(far, farFacade, farRoof, null, false);
+    /* R15 草地平板独立批：全场 boxSlots 一批 InstancedMesh 平面
+     * （+1 draw，预算内），世界草纹 + 边缘 alpha 羽化 + 色对齐
+     * 地面橄榄。transparent + depthWrite 关 + renderOrder 1，
+     * 羽化边透出地面而非硬直角；receiveShadow 保楼影落草面。 */
+    if (boxSlots.length) {
+      const tier2 = BUILDING_BASE_TIERS[2];
+      const plateGeo = new THREE.PlaneGeometry(1, 1);
+      plateGeo.rotateX(-Math.PI / 2);
+      const plateMat = new THREE.MeshStandardMaterial({
+        color: BUILDING_GRASS_PLATE_COLOR, roughness: 1.0, metalness: 0,
+        transparent: true, depthWrite: false,
+        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+      });
+      applyFeatheredGrassPlate(plateMat, makeGrassTexture(),
+        { tileM: 6, strength: 0.55, feather: 0.12 });
+      const plates = new THREE.InstancedMesh(plateGeo, plateMat, boxSlots.length);
+      plates.name = 'building-grass-plate';
+      boxSlots.forEach((slot, i) => {
+        const baseMul = slot.height > 14 ? 1.16 : 1.0;
+        dummy.rotation.set(0, slot.rotation, 0);
+        dummy.position.set(slot.x, slot.y + tier2.topY + 0.005, slot.z);
+        dummy.scale.set(
+          slot.depth * baseMul + tier2.expand, 1,
+          slot.width * baseMul + tier2.expand);
+        dummy.updateMatrix();
+        plates.setMatrixAt(i, dummy.matrix);
+      });
+      plates.instanceMatrix.needsUpdate = true;
+      plates.receiveShadow = true;
+      plates.renderOrder = 1;
+      group.add(plates);
+    }
     // 高层航空障碍红灯：全场合并一个 InstancedMesh
     const veryTall = boxSlots.filter((slot) => slot.height > 50);
     if (veryTall.length) {

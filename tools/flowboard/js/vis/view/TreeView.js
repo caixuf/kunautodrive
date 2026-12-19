@@ -16,7 +16,8 @@ import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { pointInPolygonXZ, worldToThree } from '../math/Coord.js';
 import {
-  canopyClusterCount, canopyClusters, canopyDetail, makeBarkTexture, makeFoliageTexture, makeSoilTexture,
+  canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear,
+  makeBarkTexture, makeFoliageTexture, makeSoilTexture,
 } from '../utils/ProceduralMaterials.js';
 
 const TREE_SPACING = 30;
@@ -226,8 +227,9 @@ export function createTreeView(scene) {
      * flatShading，面片明暗跳变消除（非索引几何直接算的仍是
      * 面法线，必须先焊接）；③叶簇纹理大斑明暗（见
      * ProceduralMaterials）。三角面不增，draw 不增。 */
+    const makeCanopyGeo = (detail) => {
     let canopyGeo = THREE.IcosahedronGeometry
-      ? new THREE.IcosahedronGeometry(1, canopyDetail(N))
+      ? new THREE.IcosahedronGeometry(1, detail)
       : new THREE.SphereGeometry(1, 7, 5); // 测试 stub 无 Icosahedron 时退回低面球
     {
       const pos = canopyGeo.attributes.position;
@@ -270,6 +272,12 @@ export function createTreeView(scene) {
       canopyGeo.dispose();
       canopyGeo = smooth;
     }
+    return canopyGeo;
+    };
+    // R15 近/远 LOD 分批（见 ProceduralMaterials 口径与局限登记）
+    const nearFlags = slots.map((s) => canopyIsNear(s.x, s.z, N));
+    const nearCount = nearFlags.filter(Boolean).length;
+    const farCount = N - nearCount;
 
     const trunkMat = new THREE.MeshStandardMaterial({
       color: COLOR_TRUNK, roughness: 0.92, metalness: 0, map: makeBarkTexture(),
@@ -291,17 +299,23 @@ export function createTreeView(scene) {
     branchMesh.name = 'tree-branch';
     const pitMesh = new THREE.InstancedMesh(pitGeo, pitMat, N);
     pitMesh.name = 'tree-pit';
-    /* R8 近景 7 簇映射 5 层 mesh（ci%5）：冠形填平但 draw 不增；
-     * 每层实例数按映射簇数预分配，填充游标逐层推进。 */
-    const layerCount = Math.min(5, clustersPerTree);
-    const layerSizes = new Array(layerCount).fill(0);
-    for (let ci = 0; ci < clustersPerTree; ci++) layerSizes[ci % layerCount] += N;
-    const canopyMeshes = layerSizes.map((n, li) => {
-      const m = new THREE.InstancedMesh(canopyGeo, canopyMat, n);
-      m.name = 'tree-canopy-' + li; // R9 全 mesh 命名，draw 计数可对账
-      return m;
-    });
-    const layerCursor = new Array(layerCount).fill(0);
+    /* R15 树冠近/远两批（各 1 InstancedMesh，draw 总数反降）：
+     * 近批 detail 1/2、远批 detail 0，9 簇全进所属批。 */
+    const canopyMeshes = [];
+    const canopyCursor = { near: 0, far: 0 };
+    const canopyMeshOf = {};
+    if (nearCount > 0) {
+      const m = new THREE.InstancedMesh(
+        makeCanopyGeo(canopyDetail(nearCount)), canopyMat, nearCount * clustersPerTree);
+      m.name = 'tree-canopy-near';
+      canopyMeshOf.near = m; canopyMeshes.push(m);
+    }
+    if (farCount > 0) {
+      const m = new THREE.InstancedMesh(
+        makeCanopyGeo(0), canopyMat, farCount * clustersPerTree);
+      m.name = 'tree-canopy-far';
+      canopyMeshOf.far = m; canopyMeshes.push(m);
+    }
 
     const dummy = new THREE.Object3D();
     const tint = new THREE.Color();
@@ -349,11 +363,11 @@ export function createTreeView(scene) {
         dummy.rotation.set(cl.tiltX || 0, rotY + ci * 1.13, cl.tiltZ || 0); // R11 簇倾斜，冠底不平切
         dummy.scale.set(cl.r * crownScale, cl.r * cl.sy * crownScale, cl.r * crownScale);
         dummy.updateMatrix();
-        const layer = ci % layerCount;
-        const slotIdx = layerCursor[layer]++;
-        canopyMeshes[layer].setMatrixAt(slotIdx, dummy.matrix);
+        const lod = nearFlags[i] ? 'near' : 'far';
+        const slotIdx = canopyCursor[lod]++;
+        canopyMeshOf[lod].setMatrixAt(slotIdx, dummy.matrix);
         tint.setRGB(cl.tint[0], cl.tint[1], cl.tint[2]);
-        canopyMeshes[layer].setColorAt(slotIdx, tint);
+        canopyMeshOf[lod].setColorAt(slotIdx, tint);
       });
     }
     const meshes = [trunkMesh, branchMesh, pitMesh, ...canopyMeshes];
@@ -365,7 +379,7 @@ export function createTreeView(scene) {
       m.frustumCulled = false; // 实例散布全图，包围球无意义（与旧实现一致）
       group.add(m);
     }
-    stats = { trees: N, drawCalls: meshes.length, clustersPerTree };
+    stats = { trees: N, drawCalls: meshes.length, clustersPerTree, nearTrees: nearCount };
   }
 
   function getGroup() { return group; }
