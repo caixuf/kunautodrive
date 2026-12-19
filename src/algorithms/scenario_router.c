@@ -326,13 +326,14 @@ int router_build_topology(RouterGraph* g, double lane_change_penalty) {
 
 int router_astar(const RouterGraph* g, int from_id, int to_id, RouterPath* path) {
     if (!g || !path) return -1;
-    /* g_score/parent/in_open are indexed by lane id: an out-of-domain
-     * id was an OOB write, not a clean "no route" (R7). */
+    /* 失败一律 count=0（⑮）：域外 id 也不留旧路径冒充。 */
+    path->count = 0;
+    path->total_cost = 0.0;
+    /* g_score/parent are indexed by lane id: an out-of-domain
+     * id was an OOB write, not a clean "no route" (⑨ R7). */
     if (from_id < 0 || from_id >= ROUTER_MAX_LANES ||
         to_id < 0 || to_id >= ROUTER_MAX_LANES)
         return -1;
-    path->count = 0;
-    path->total_cost = 0.0;
     if (!g->lanes || !g->edges || !g->lane_index) return -1;
     /* 起终点必须在 id 域内且真实存在：旧实现 from==to 直接报
      * 成功（不存在的 lane 也算到达）、域外 id 直接索引定长
