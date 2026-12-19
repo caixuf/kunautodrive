@@ -393,6 +393,9 @@
         },
         {
           "topic": "inference/raw_cmd"
+        },
+        {
+          "topic": "model_ota/reload_ack"
         }
       ],
       "params": "{\"max_speed\":20.0,\"frequency_hz\":20.0,\"model_path\":\"tools/train/model.txt\",\"control_mode\":\"shadow\"}"
@@ -490,6 +493,7 @@
       "auto_start": true,
       "subscribe": [
         "model_ota/cmd",
+        "model_ota/reload_ack",
         "fusion/localization"
       ],
       "publish": [
