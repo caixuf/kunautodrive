@@ -25,7 +25,8 @@
 
 import { edgeSampleCount as adaptiveEdgeSampleCount } from '../math/Curve.js';
 import { mergeGeometries } from '../math/GeometryMerge.js';
-import { LANE_WIDTH, DEFAULT_LANES, EDGE_TYPE, isTunnelEdge, isGarageOrRampEdge } from '../core/Constants.js';
+import { LANE_WIDTH, DEFAULT_LANES, EDGE_TYPE, isTunnelEdge, isGarageOrRampEdge, strictLaneWidth } from '../core/Constants.js';
+export { strictLaneWidth }; // R19 单一真相源在 Constants，此处转发供 ConnectorView/测试
 import { tangentToNormal, forwardENU, worldToThree } from '../math/Coord.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { disposeOwned } from '../core/AssetFactory.js';
@@ -73,6 +74,7 @@ const SAMPLES_STRAIGHT = 24;
 
 /* 匝道渲染参数 */
 const RAMP_LANE_W = 3.0;   // 匝道车道宽度略窄 (m)
+
 const RAMP_SHOULDER_W = 0.4; // 匝道路肩略窄
 const TAPER_DEFAULT_M = 90.0;
 const TAPER_MIN_M = 35.0;
@@ -840,7 +842,7 @@ export function createRoadView(scene) {
 
   function _edgeHalfW(edge) {
     return ((Number(edge.lanes) || DEFAULT_LANES)
-      * (Number(edge.lane_width) || LANE_WIDTH)) / 2;
+      * strictLaneWidth(edge)) / 2;
   }
 
   /* 全走廊半宽：合成 urban 路面外还有路肩+路缘+人行道+绿化带
@@ -1052,7 +1054,7 @@ export function createRoadView(scene) {
       vergeGeos: [], whiteGeos: [],
     };
 
-    const laneWidth = edge.lane_width || RAMP_LANE_W;
+    const laneWidth = strictLaneWidth(edge, RAMP_LANE_W);
     const rampLanes = Math.max(1, edge.lanes || 1);
     const hw = (rampLanes * laneWidth) / 2;
     const aligned = applySharedAxis(edge, spine, hw);
@@ -1220,7 +1222,7 @@ export function createRoadView(scene) {
       ? connection.joinS : Math.min(mainTotal, connection.joinS + taperLength);
     if (endS - startS < TAPER_MIN_M) return { roadGeos: [], whiteGeos: [], vergeGeos: [] };
 
-    const laneWidth = Number(main.edge.lane_width) || LANE_WIDTH;
+    const laneWidth = strictLaneWidth(main.edge);
     const edgeOffset = (Number(main.edge.lanes) || DEFAULT_LANES) * laneWidth * 0.5;
     const startWidth = connection.role === 'merge' ? laneWidth : 0;
     const endWidth = connection.role === 'merge' ? 0 : laneWidth;
@@ -1231,7 +1233,7 @@ export function createRoadView(scene) {
     const whiteGeos = boundary ? [boundary] : [];
     addGoreChevrons(whiteGeos, main.spine, main.cum, startS, endS, connection.side,
       edgeOffset, startWidth, endWidth);
-    const rampHw = (Number(rampEdge.lanes) || 1) * (Number(rampEdge.lane_width) || RAMP_LANE_W) * 0.5;
+    const rampHw = (Number(rampEdge.lanes) || 1) * strictLaneWidth(rampEdge, RAMP_LANE_W) * 0.5;
     const verge = buildRampVerge(rampSpine, main, connection, edgeOffset, rampHw, startS, endS);
     return { roadGeos: road ? [road] : [], whiteGeos, vergeGeos: verge ? [verge] : [] };
   }
@@ -1450,7 +1452,7 @@ export function createRoadView(scene) {
     const markSpine = filterSpineOutsideJunctions(spine, edge.id);
 
     const lanes = edge.lanes || DEFAULT_LANES;
-    const laneWidth = edge.lane_width || LANE_WIDTH;
+    const laneWidth = strictLaneWidth(edge);
     const hw = (lanes * laneWidth) / 2;
     const aligned = applySharedAxis(edge, spine, hw);
     const roadSpine = aligned.roadSpine;
@@ -1841,10 +1843,7 @@ export function createRoadView(scene) {
       // R18 lane_width 严格 typeof：字符串/布尔/数组不蒙混，
       // 非法回退该 kind 缺省宽；桶键与 uniform 同用 spec 量化值
       // （phase 吸附 {0,lw/2}、离群宽粗量化，见 laneWearBucketSpec）
-      const lwOk = typeof edge.lane_width === 'number'
-        && Number.isFinite(edge.lane_width)
-        && edge.lane_width > 0.5 && edge.lane_width <= 10;
-      const lw = lwOk ? edge.lane_width : fallbackLw;
+      const lw = strictLaneWidth(edge, fallbackLw); // R19 与几何层同口径
       const axis = _axisByEdgeId && _axisByEdgeId.get(String(edge.id));
       const hw = (axis && axis.halfWidth > 0)
         ? axis.halfWidth : ((Number(edge.lanes) || DEFAULT_LANES) * lw) / 2;
@@ -1857,7 +1856,10 @@ export function createRoadView(scene) {
       for (const g of geos) b.geos.push(g);
     };
     // R18 桶数硬上限：每 kind ≤ laneWearBucketsMaxPerKind，
-    // 超限时最小的离群桶并入宽最接近的保留桶（同 phase 优先），
+    // 超限时按 geos 数保留 top-max 桶，其余桶几何并入宽最
+    // 接近的保留桶（同 phase 优先）——被并几何的轮迹周期/
+    // 相位按保留桶 uniform 渲染，与自身 lane_width 有漂移
+    // （R19 注释与实现对齐：保留口径是 geos 数非离群程度），
     // 桶数不随地图 lane_width 离散值个数无界增长
     const capBuckets = (map) => {
       const max = CITY_PERF_BUDGET.laneWearBucketsMaxPerKind;
@@ -2029,6 +2031,9 @@ export function createRoadView(scene) {
       const mat = new THREE.MeshStandardMaterial({
         color, roughness, metalness: 0, side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: poFactor, polygonOffsetUnits: poFactor * 2,
+        // R19 土草带边缘 alpha 羽化需透明 pass（detail.transparent）
+        ...(detail && detail.transparent
+          ? { transparent: true, depthWrite: false } : {}),
       });
       // 世界坐标细节：路缘分段缝/人行道方砖接缝/绿化草纹，尺度与几何无关
       if (detail) applyWorldDetail(mat, detail.texture, detail);
@@ -2040,15 +2045,27 @@ export function createRoadView(scene) {
       { texture: makePavingTexture(), tileM: 2.4, strength: 0.95 });
     addSurface(vergeGeos, VERGE_COLOR, 1.0, 1,
       { texture: makeGrassTexture(), tileM: 6, strength: 0.9, grassGrain: true });
+    // R19 土草带 ribbon UV u 归一 [-1,1]（城市带半宽 0.55 /
+    // OSM 带 0.45 混合合批，逐 geo 按自身 max|u| 缩放），
+    // 供边缘 alpha 羽化 shader 按归一横向坐标溶入地面
+    for (const g of soilGeos) {
+      const uv = g.attributes && g.attributes.uv;
+      if (!uv) continue;
+      let maxU = 0;
+      for (let i = 0; i < uv.count; i++) maxU = Math.max(maxU, Math.abs(uv.getX(i)));
+      if (maxU > 1e-6) {
+        for (let i = 0; i < uv.count; i++) uv.setX(i, uv.getX(i) / maxU);
+      }
+    }
     addSurface(soilGeos, SCENE.vergeSoil, 1.0, 1, // R8 土草带
-      // R14 草地硬直角羽化：土草带亮绿与地面橄榄色差过大，
-      // 外缘直切读作硬色块；tone 压明度 + desat 向灰收 +
-      // 草纹软边斑（makeGrassTexture），边界对比羽化。
-      // R16 土草带细颗粒过渡：tile 3→2.2m、strength 抬，
-      // 人行道外缘到地面草面有颗粒过渡带而非直切
-      // R18 与地面/草板同档世界草颗粒 + 色拉近（tone/desat 收，
-      // closeup 土草带亮绿条与草板暗橄榄的缝靠颗粒连续溶入）
-      { texture: makeGrassTexture(), tileM: 3.5, strength: 0.80, tone: 0.60, desat: 0.42, grassGrain: true });
+      // R19 草缝同档收口：探针证 closeup 右前景平滑橄榄面
+      // 是地面（非草板），R18 tone 0.60 压暗土草带反而拉开
+      // 与地面均值差 (15,12,8)、草纹 strength 0.80 的 cm
+      // speckle 对地面平滑噪声颗粒差 6 倍。现基色提回
+      // tone 0.72/desat 0.34、草纹 strength 0.55 与地面新
+      // 同档草纹细节（applyDualScaleGround）对齐，外缘
+      // alpha 噪声羽化溶入地面，缝不可沿直线追踪
+      { texture: makeGrassTexture(), tileM: 3.5, strength: 0.55, tone: 0.66, desat: 0.20, grassGrain: true, ribbonEdgeFeather: true, transparent: true });
 
     // 白色车道线（材质引用存 _whiteLineMat；emissive 由 setMarkingEmissive 控制，
     //   real 风默认 0 不发光，SR/BEV 风抬高配合 Bloom 出霓虹辉光）

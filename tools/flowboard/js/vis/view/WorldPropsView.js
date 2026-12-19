@@ -69,15 +69,65 @@ export function createWorldPropsView(scene) {
     return mesh;
   }
 
+  /* R19 标志牌实例化：旧版逐牌 face+back+2 肋独立 mesh +
+   * faceMat/boardGeo 逐牌新建，权威图 419 牌 = 1677 mesh
+   * 占全场 86%、auth chase Draw 1130。现按 kind+纹理分批
+   * InstancedMesh：boardGeo/backGeo 按 kind 共享一份、
+   * faceMat 按纹理对象共享（CanvasTextureFactory 按内容
+   * 缓存，同速/同文案同纹理）、背板/肋/杆同理合批，
+   * 全场标志牌 mesh 降到个位数批。牌面朝向/位置/双面
+   * 口径与旧版逐牌一致（实例矩阵同变换）。释放：共享
+   * 几何/材质只 track 一次，disposeOwned 按资产去重 +
+   * InstancedMesh.dispose，getBox/getStdMaterial 共享
+   * 资产跳过，重建不毒化。 */
+  let lastSignStats = { signs: 0, signMeshes: 0, faceBatches: 0 };
   function _buildSigns(signs) {
-    if (!Array.isArray(signs) || signs.length === 0) return;
+    if (!Array.isArray(signs) || signs.length === 0) {
+      lastSignStats = { signs: 0, signMeshes: 0, faceBatches: 0 };
+      return;
+    }
 
     const postGeo = getCylinder(0.045, 0.05, 2.6, 8);
     const postMat = getStdMaterial(SCENE.poleSteel, 0.45, 0.35);
     const posts = new THREE.InstancedMesh(postGeo, postMat, signs.length);
     posts.name = 'world_signs_posts';
+    const backMat = getStdMaterial(SCENE.etcSignBack, 0.55, 0.35);
+    const ribMat = getStdMaterial(SCENE.etcSignBackRib, 0.5, 0.4);
 
+    // 按 kind 共享的牌面/背板几何（旧版逐牌新建 Circle/Plane/Cylinder）
+    const boardGeos = {
+      speed: trackGeo(new THREE.CircleGeometry(0.42, 24)),
+      stop: trackGeo(new THREE.CircleGeometry(0.44, 8)),
+      warn: trackGeo(new THREE.PlaneGeometry(0.76, 0.76)),
+      exit: trackGeo(new THREE.PlaneGeometry(0.95, 0.50)),
+      city: trackGeo(new THREE.PlaneGeometry(0.95, 0.56)),
+    };
+    const backGeos = {};
+    for (const [key, r, seg] of [['speed', 0.40, 24], ['stop', 0.42, 8]]) {
+      const g = trackGeo(new THREE.CylinderGeometry(r, r, 0.04, seg));
+      g.rotateZ(Math.PI / 2); // 轴沿 x（牌法线），随实例 rotY 对齐
+      backGeos[key] = g;
+    }
+    backGeos.warn = getBox(0.04, 0.72, 0.72);
+    backGeos.exit = getBox(0.04, 0.46, 0.91);
+    backGeos.city = getBox(0.04, 0.52, 0.91);
+    const spineGeo = getBox(0.03, 0.56, 0.09); // R10 脊筋收进牌径内
+    const crossGeo = getBox(0.03, 0.09, 0.56);
+
+    const faceMatByTex = new Map(); // 纹理对象 → 共享 faceMat
+    const faceBatches = new Map();  // geoKind|matKey → {geo, mat, matrices}
+    const backBatches = new Map();  // geoKind → {geo, matrices}
+    const spineMatrices = [];
+    const crossMatrices = [];
     const dummy = new THREE.Object3D();
+    const pushMatrix = (list, x, y, z, rotY) => {
+      dummy.position.set(x, y, z);
+      dummy.rotation.set(0, rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      list.push(dummy.matrix.clone());
+    };
+
     for (let i = 0; i < signs.length; i++) {
       const s = signs[i];
       const heading = Number(s.heading) || 0;
@@ -86,10 +136,7 @@ export function createWorldPropsView(scene) {
       const [ftx, , ftz] = worldToThree((s.x || 0) - fx * 0.03, (s.y || 0) - fy * 0.03, s.z || 0);
       const rotY = headingToRotationY(heading);
 
-      // R9 限速牌杆不穿数字：旧版杆在牌心正后方、杆半径 0.045
-      // 而牌面仅前移 0.03，杆身实际穿出牌面中心压数字。现杆整体
-      // 后移 0.09m 至背板/脊筋之后，杆顶仍升至牌心与脊筋相接，
-      // 正面投影内零杆身。
+      // R9 限速牌杆不穿数字：杆整体后移 0.09m 至背板/脊筋之后
       const [ptx, , ptz] = worldToThree((s.x || 0) + fx * 0.09, (s.y || 0) + fy * 0.09, s.z || 0);
       dummy.position.set(ptx, ty + 1.175, ptz);
       dummy.rotation.set(0, rotY, 0);
@@ -98,88 +145,89 @@ export function createWorldPropsView(scene) {
       posts.setMatrixAt(i, dummy.matrix);
       dummy.scale.set(1, 1, 1);
 
-      // 标识面板（正面朝向来车方向，微前移 3cm 防止与背板 z-fighting）
       const kind = s.kind || 'speed_limit';
-      let faceTex = null;
-      let faceColor = SCENE.signWhite;
-      let boardGeo = null;
+      let geoKind; let faceTex = null; let faceColor = SCENE.signWhite;
       if (kind === 'speed_limit') {
+        geoKind = 'speed';
         faceTex = makeSpeedSignTexture(s.speed_kph || 60);
-        boardGeo = trackGeo(new THREE.CircleGeometry(0.42, 24));
       } else if (kind === 'stop' || kind === 'stop_sign') {
+        geoKind = 'stop';
         faceTex = makeStopSignTexture(s.label || 'STOP');
         faceColor = SCENE.signRed;
-        boardGeo = trackGeo(new THREE.CircleGeometry(0.44, 8));
       } else if (kind === 'warning' || kind === 'crosswalk_warn' ||
                  kind === 'curve_warn' || kind === 'slope_warn') {
+        geoKind = 'warn';
         const warnLabel = s.label ||
           (kind === 'crosswalk_warn' ? 'XING'
             : kind === 'curve_warn' ? 'CURV'
             : kind === 'slope_warn' ? 'SLOPE' : '!');
         faceTex = makeWarningSignTexture(warnLabel);
         faceColor = SCENE.signYellow;
-        boardGeo = trackGeo(new THREE.PlaneGeometry(0.76, 0.76));
       } else if (kind === 'exit_sign') {
+        geoKind = 'exit';
         faceTex = makeSignTexture(s.label || 'EXIT', '#0f766e', '#ffffff', '#ccfbf1');
         faceColor = '#0f766e';
-        boardGeo = trackGeo(new THREE.PlaneGeometry(0.95, 0.50));
       } else {
+        geoKind = 'city';
         faceTex = makeSignTexture(s.label || 'CITY', '#155799', '#ffffff', '#e2e8f0');
         faceColor = SCENE.signBlueBg;
-        boardGeo = trackGeo(new THREE.PlaneGeometry(0.95, 0.56));
       }
 
-      const faceMat = trackMat(new THREE.MeshStandardMaterial({
-        map: faceTex || null,
-        color: faceTex ? 0xffffff : faceColor,
-        roughness: 0.45,
-        metalness: 0.1,
-      }));
-      const faceMesh = new THREE.Mesh(boardGeo, faceMat);
-      faceMesh.position.set(ftx, ty + 2.35, ftz);
-      faceMesh.rotation.y = rotY - Math.PI * 0.5;
-      group.add(faceMesh);
-
-      /* R10 牌背收进牌径：旧 0.70 方板对角 0.99 > 圆牌径 0.84，
-       * 方角探出圆牌轮廓（furniture 图 60 牌后露方角）。按牌形
-       * 给背板：限速圆盘 r=0.40<牌 r=0.42、STOP 八角 r=0.42、
-       * 矩形牌背板内收 4cm，全部不探出牌面投影。 */
-      const backMat = getStdMaterial(SCENE.etcSignBack, 0.55, 0.35);
-      let backGeo;
-      if (kind === 'speed_limit' || kind === 'stop' || kind === 'stop_sign') {
-        backGeo = trackGeo(new THREE.CylinderGeometry(
-          kind === 'speed_limit' ? 0.40 : 0.42,
-          kind === 'speed_limit' ? 0.40 : 0.42, 0.04, kind === 'speed_limit' ? 24 : 8));
-        backGeo.rotateZ(Math.PI / 2); // 轴沿 x（牌法线），随 mesh rotY 对齐
-      } else if (kind === 'warning' || kind === 'crosswalk_warn' ||
-                 kind === 'curve_warn' || kind === 'slope_warn') {
-        backGeo = getBox(0.04, 0.72, 0.72);
-      } else if (kind === 'exit_sign') {
-        backGeo = getBox(0.04, 0.46, 0.91);
-      } else {
-        backGeo = getBox(0.04, 0.52, 0.91);
+      // faceMat 按纹理共享（无纹理退回按色共享）；旧版逐牌新建
+      const matKey = faceTex || ('color:' + faceColor);
+      let faceMat = faceMatByTex.get(matKey);
+      if (!faceMat) {
+        faceMat = trackMat(new THREE.MeshStandardMaterial({
+          map: faceTex || null,
+          color: faceTex ? 0xffffff : faceColor,
+          roughness: 0.45,
+          metalness: 0.1,
+        }));
+        faceMatByTex.set(matKey, faceMat);
       }
-      const backMesh = new THREE.Mesh(backGeo, backMat);
-      backMesh.name = 'world-sign-back';
-      backMesh.position.set(tx, ty + 2.35, tz);
-      backMesh.rotation.y = rotY;
-      group.add(backMesh);
+      const faceKey = geoKind + '|' + (faceTex ? faceTex.uuid : matKey);
+      let faceBatch = faceBatches.get(faceKey);
+      if (!faceBatch) {
+        faceBatch = { geo: boardGeos[geoKind], mat: faceMat, matrices: [] };
+        faceBatches.set(faceKey, faceBatch);
+      }
+      // 标识面板正面朝向来车方向，微前移 3cm 防与背板 z-fighting
+      pushMatrix(faceBatch.matrices, ftx, ty + 2.35, ftz, rotY - Math.PI * 0.5);
+
+      /* R10 牌背收进牌径：背板按牌形内收，不探出牌面投影 */
+      let backBatch = backBatches.get(geoKind);
+      if (!backBatch) {
+        backBatch = { geo: backGeos[geoKind], matrices: [] };
+        backBatches.set(geoKind, backBatch);
+      }
+      pushMatrix(backBatch.matrices, tx, ty + 2.35, tz, rotY);
       // 背板脊筋（竖筋+横筋，牌背不再整块纯黑板）
-      const ribMat = getStdMaterial(SCENE.etcSignBackRib, 0.5, 0.4);
       const [btx, , btz] = worldToThree((s.x || 0) + fx * 0.045, (s.y || 0) + fy * 0.045, s.z || 0);
-      const spine = new THREE.Mesh(getBox(0.03, 0.56, 0.09), ribMat); // R10 脊筋收进牌径内
-      spine.name = 'world-sign-back-rib';
-      spine.position.set(btx, ty + 2.35, btz);
-      spine.rotation.y = rotY;
-      group.add(spine);
-      const cross = new THREE.Mesh(getBox(0.03, 0.09, 0.56), ribMat);
-      cross.name = 'world-sign-back-rib';
-      cross.position.set(btx, ty + 2.35, btz);
-      cross.rotation.y = rotY;
-      group.add(cross);
+      pushMatrix(spineMatrices, btx, ty + 2.35, btz, rotY);
+      pushMatrix(crossMatrices, btx, ty + 2.35, btz, rotY);
     }
+
+    let signMeshes = 1; // posts
+    const addBatch = (geo, mat, matrices, name) => {
+      if (!matrices.length) return;
+      const mesh = new THREE.InstancedMesh(geo, mat, matrices.length);
+      mesh.name = name;
+      matrices.forEach((m, idx) => mesh.setMatrixAt(idx, m));
+      mesh.instanceMatrix.needsUpdate = true;
+      // 实例散布全图：包围球按实例重算后恢复视锥裁剪
+      // （默认包围球在原点会整批误裁，Barrier R3/R4 先例）
+      if (mesh.computeBoundingSphere) mesh.computeBoundingSphere();
+      group.add(mesh);
+      signMeshes++;
+    };
+    for (const b of faceBatches.values()) addBatch(b.geo, b.mat, b.matrices, 'world-sign-face');
+    for (const b of backBatches.values()) addBatch(b.geo, backMat, b.matrices, 'world-sign-back');
+    addBatch(spineGeo, ribMat, spineMatrices, 'world-sign-back-rib');
+    addBatch(crossGeo, ribMat, crossMatrices, 'world-sign-back-rib');
     posts.instanceMatrix.needsUpdate = true;
+    if (posts.computeBoundingSphere) posts.computeBoundingSphere();
     group.add(posts);
+    lastSignStats = { signs: signs.length, signMeshes, faceBatches: faceBatches.size };
   }
 
   function _buildFurniture(furniture) {
@@ -425,5 +473,5 @@ export function createWorldPropsView(scene) {
   function dispose() { clear(); }
   function getGroup() { return group; }
 
-  return { build, update, clear, dispose, getGroup };
+  return { build, update, clear, dispose, getGroup, getSignStats: () => ({ ...lastSignStats }) };
 }

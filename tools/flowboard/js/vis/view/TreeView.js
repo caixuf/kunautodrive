@@ -250,14 +250,17 @@ export function createTreeView(scene) {
         const droopK = vy < -0.15
           ? (Math.abs(Math.round(vx * 173 + vz * 211)) % 23) / 23
           : 0;
-        const droop = 1 + Math.pow(droopK, 1.6) * 0.62;
-        const taper = vy < -0.15 ? 1 - droopK * 0.22 : 1;
+        // R19 冠底锐利三角尖角收一档：深垂上限 0.62→0.52、
+        // taper 内收减弱，单顶点深拉成星芒尖角的幅度封顶；
+        // 底缘错层由底簇四档高差承担（R18 口径不回退）
+        const droop = 1 + Math.pow(droopK, 1.6) * 0.52;
+        const taper = vy < -0.15 ? 1 - droopK * 0.16 : 1;
         // R18 冠底面内高低起伏：下半球按方位角三/五瓣波浪
         // 起伏底缘（同位顶点同相位不开裂），底面不再是同一
         // 水平弧面，straight 剪影底缘波浪错层
         const ang = Math.atan2(vz, vx); // exempt: 树冠几何方位角，非道路放置
         const rimWave = vy < -0.15
-          ? 1 + (0.10 * Math.sin(ang * 3 + 0.7) + 0.06 * Math.sin(ang * 5 + 1.9)) * (-vy) // exempt: 树冠底缘波浪几何，非道路偏移
+          ? 1 + (0.07 * Math.sin(ang * 3 + 0.7) + 0.04 * Math.sin(ang * 5 + 1.9)) * (-vy) // exempt: 树冠底缘波浪几何，非道路偏移
           : 1;
         pos.setXYZ(vi, (vx * jitter + tx) * taper, vy * jitter * droop * rimWave,
           (vz * jitter + tz) * taper);

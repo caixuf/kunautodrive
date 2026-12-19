@@ -33,9 +33,15 @@ export const CITY_PERF_BUDGET = Object.freeze({
   // {3.2, 2.75} 等少数离散值。总 Tri 口径：StatsView Tri 为全场景
   // 已提交三角（含地面分段/护栏实例/树冠近远批），单组件预算只锁
   // 本组件增量（树=簇数×detail 面数、护栏=39/桩），不与总 Tri 混算。
-  laneWearBucketsTypical: 2, // 权威图 lane_width 离散值个数（陆家嘴 3.2/2.75）
-  laneWearBucketsMaxPerKind: 8, // R18 硬上限：主路/匝道各 ≤8 桶，超限离群桶并入最近宽桶（RoadView）
+  // R19 删 laneWearBucketsTypical：旧值 2 只数 lane_width 离散值、
+  // 不含 phase，陆家嘴含 phase 实测 3 桶，记账口径误导；桶数真相源
+  // 为 RoadView stats.laneWearBucketCount + 三真图等值断言（3/4/2）。
+  laneWearBucketsMaxPerKind: 8, // R18 硬上限：主路/匝道各 ≤8 桶，超限按 geos 数保留、余桶并入最近宽桶（合并桶轮迹周期按保留桶 uniform，漂移明示，RoadView capBuckets）
   laneWearAsphaltMeshesMax: 64, // R18 沥青 mesh 上限口径：桶数×500m tile 占用，三真图实测入测（见 evidence R18）
+  // R19 world-sign 实例化预算：标志牌 mesh = 牌面批（kind×纹理）
+  // + 背板批（≤5 kind）+ 肋 2 + 杆 1，与牌数无关；旧版逐牌
+  // 4 mesh（陆家嘴 419 牌=1677 mesh、auth chase Draw 1130）。
+  worldSignMeshesMax: 16, // 陆家嘴真图实测个位数批入测（vis_city_materials R19）
 });
 
 /** 确定性哈希 → [0,1)。同输入同输出，场景重建不闪烁。 */
@@ -987,17 +993,28 @@ export function applyWorldFacade(material, { tileM = 12, tileMY = null, roofText
  * 水平面世界细节叠加：按世界 XZ 采样细节纹理乘进 diffuse。
  * strength 0..1 控制强度；tileM 为纹理代表的真实米数。
  */
-export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, desat = 0, tone = 1, grassGrain = false } = {}) {
+export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, desat = 0, tone = 1, grassGrain = false, ribbonEdgeFeather = false } = {}) {
   if (!material || !texture) return material;
   material.onBeforeCompile = (shader) => {
     _injectWorldVaryings(shader);
+    if (ribbonEdgeFeather) {
+      // R19 土草带外缘 alpha 羽化：ribbon UV u 已由调用方归一
+      // 到 [-1,1]（-1/+1 为带两侧缘），边缘距离 + 世界噪声
+      // 破碎溶入地面，几何直边不再可沿直线追踪（closeup 草缝）
+      shader.vertexShader = _replaceOrThrow(
+        'varying float vCityRibbonU;\n' + shader.vertexShader,
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\n     vCityRibbonU = uv.x;',
+        'begin_vertex ribbon u');
+    }
     shader.uniforms.cityDetailMap = { value: texture };
     shader.uniforms.cityDetailTile = { value: tileM };
     shader.uniforms.cityDetailStrength = { value: strength };
     shader.uniforms.cityDetailDesat = { value: desat };
     shader.uniforms.cityDetailTone = { value: tone };
     shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT
-      + (grassGrain ? CITY_NOISE_GLSL : '')
+      + ((grassGrain || ribbonEdgeFeather) ? CITY_NOISE_GLSL : '')
+      + (ribbonEdgeFeather ? 'varying float vCityRibbonU;\n' : '')
       + 'uniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\nuniform float cityDetailDesat;\nuniform float cityDetailTone;\n'
       + shader.fragmentShader,
       '#include <map_fragment>',
@@ -1008,11 +1025,16 @@ export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, d
        float cityLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(cityLuma), cityDetailDesat);
        diffuseColor.rgb *= cityDetailTone; // R11 明度乘子（token 色值不动）
+       ${ribbonEdgeFeather ? `float cityRibbonBreak = cityValueNoise(vCityWorldPos.xz / 0.35 + 47.0) * 0.65
+         + cityValueNoise(vCityWorldPos.xz / 0.9 + 13.0) * 0.35;
+       diffuseColor.a *= 1.0 - smoothstep(0.42, 1.0,
+         abs(vCityRibbonU) + (cityRibbonBreak - 0.5) * 0.55);` : ''}
        ${grassGrain ? CITY_GRASS_GRAIN_GLSL : ''}`,
       'map_fragment');
   };
   // tileM/strength 走 uniform，程序可共享同一缓存键
-  material.customProgramCacheKey = () => (grassGrain ? 'city-detail-grass' : 'city-detail');
+  material.customProgramCacheKey = () => (ribbonEdgeFeather
+    ? 'city-detail-grass-feather' : (grassGrain ? 'city-detail-grass' : 'city-detail'));
   return material;
 }
 
@@ -1074,7 +1096,16 @@ export function applyDualScaleGround(material) {
   if (!material) return material;
   material.onBeforeCompile = (shader) => {
     _injectWorldVaryings(shader);
-    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL + shader.fragmentShader,
+    // R19 地面同档草纹细节：R18 地面只有平滑值噪声颗粒，
+    // 土草带另有草纹 cm 级 speckle，closeup 缝两侧相邻像素
+    // 颗粒差 6 倍断档、右侧均值与 R17 逐位相同（颗粒未兑现
+    // 在地面侧）。现地面绿面同采样草纹（tile/strength 与
+    // 土草带同档 3.5m/0.55，35-75m 淡出防远景噪声毯），
+    // 两侧基色+颗粒真正同档。纹理缺失（Node 桩）不注入。
+    const grassTex = makeGrassTexture();
+    shader.uniforms.cityGroundGrassMap = { value: grassTex };
+    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL
+      + 'uniform sampler2D cityGroundGrassMap;\n' + shader.fragmentShader,
       '#include <map_fragment>',
       `#ifdef USE_MAP
          // R17 分区噪声扭曲：采样坐标被 18m 世界值噪声域扭曲，
@@ -1100,6 +1131,9 @@ export function applyDualScaleGround(material) {
          float cityGroundLuma = dot(cityGround, vec3(0.299, 0.587, 0.114));
          cityGround = mix(cityGround, vec3(cityGroundLuma), 0.18);
          diffuseColor.rgb *= cityGround;
+         ${grassTex ? `float cityGrassFade = 1.0 - smoothstep(35.0, 75.0, length(vViewPosition));
+         vec3 cityGrassDetail = texture2D(cityGroundGrassMap, vCityWorldPos.xz / 3.5).rgb;
+         diffuseColor.rgb *= mix(vec3(1.0), cityGrassDetail * 2.2, 0.55 * cityGrassFade);` : ''}
          // R18 世界草颗粒共享片段（与草板/土草带同档，跨缝连续）
          ${CITY_GRASS_GRAIN_GLSL}
        #endif`,
@@ -1210,11 +1244,17 @@ export function applyCanopyShade(material) {
       '#include <map_fragment>',
       `#include <map_fragment>
        float cityLower = smoothstep(0.25, -0.95, vCityCanopyY);
-       diffuseColor.rgb *= 1.0 + cityLower * 0.16;
+       diffuseColor.rgb *= 1.0 + cityLower * 0.20;
        float cityLeafJag = cityValueNoise(vCityWorldPos.xz * 2.2
          + vCityWorldPos.y * 1.7);
        float cityLeafFade = 1.0 - smoothstep(18.0, 45.0, length(vViewPosition));
-       diffuseColor.rgb *= 1.0 + (cityLeafJag - 0.5) * 0.22 * cityLeafFade;`,
+       // R19 冠底大块平坦暗刻面再收一档：焊接 UV 首见取样令
+       // 部分三角面纹理近恒定成平色块，世界坐标双档叶团噪声
+       // （0.45m + 0.18m）面内打碎，底缘错层口径不变
+       float cityLeafFine = cityValueNoise(vCityWorldPos.xz * 5.5
+         + vCityWorldPos.y * 4.2 + 23.0);
+       diffuseColor.rgb *= 1.0 + ((cityLeafJag - 0.5) * 0.26
+         + (cityLeafFine - 0.5) * 0.20) * cityLeafFade;`,
       'map_fragment canopy shade');
   };
   material.customProgramCacheKey = () => 'city-canopy-shade';

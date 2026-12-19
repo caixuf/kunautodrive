@@ -13,13 +13,13 @@
  */
 
 import { getBox, getCylinder, getStdMaterial, disposeOwned } from '../core/AssetFactory.js';
-import { LANE_WIDTH, DEFAULT_LANES, isTunnelEdge, isGarageOrRampEdge } from '../core/Constants.js';
+import { DEFAULT_LANES, isTunnelEdge, isGarageOrRampEdge } from '../core/Constants.js';
 import { worldToThree, threeToWorld, forwardENU, directionToRotationY, pointInPolygonXZ, tangentToNormal } from '../math/Coord.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology, walkFromJunction } from '../model/TopologyModel.js';
 import { mergeGeometries } from '../math/GeometryMerge.js';
 import { SCENE } from '../theme/tokens.js';
-import { ASPHALT_TILE_M, getAsphaltTexture, getAsphaltNormalTexture } from './RoadView.js';
+import { ASPHALT_TILE_M, getAsphaltTexture, getAsphaltNormalTexture, strictLaneWidth } from './RoadView.js';
 import {
   applyWorldDetail, makeConcreteTexture, makeCurbTexture, makePavingTexture, makeWearTexture,
 } from '../utils/ProceduralMaterials.js';
@@ -196,8 +196,8 @@ export function createConnectorView(scene) {
         }
         for (const [armB, armA] of pairs) {
           if (!armB || !armA || isTunnelEdge(armB.edge) || isTunnelEdge(armA.edge)) continue;
-          const hB = armB.hw || ((armB.edge.lanes || DEFAULT_LANES) * (armB.edge.lane_width || LANE_WIDTH) * 0.5);
-          const hA = armA.hw || ((armA.edge.lanes || DEFAULT_LANES) * (armA.edge.lane_width || LANE_WIDTH) * 0.5);
+          const hB = armB.hw || ((armB.edge.lanes || DEFAULT_LANES) * strictLaneWidth(armB.edge) * 0.5); // R19 严格口径同几何层
+          const hA = armA.hw || ((armA.edge.lanes || DEFAULT_LANES) * strictLaneWidth(armA.edge) * 0.5);
           if (Math.abs(hA - hB) < 0.08) continue;
           _buildLaneTaper(armB, armA, hB, hA, c);
         }
@@ -597,6 +597,24 @@ export function createConnectorView(scene) {
     const stopInstances = [];     // {x, z, rotY, len, w}
     const guideInstances = [];    // {x, z, rotY, len, w} 转向引导虚线
     const arrowInstances = [];    // {x, z, rotY, len, w} 地面导向箭头与人行预告菱形
+    // R19 路口沥青 underlay：权威图臂 ribbon 与走廊裁剪补丁
+    // 之间留三角缺口，地面绿楔穿出沥青（auth chase 车左前方
+    // 探针证：隐藏地面楔消失）。underlay 为路口多边形内缩
+    // 扇面、y=0.055（路面 0.10/人行道 0.09/路肩 0.08 之下，
+    // 土草带 0.03/地面之上）、顶点 alpha 中心 1→缘 0 羽化，
+    // 只在覆盖缺口处可见，角部草地靠羽化+内缩不读作黑盘
+    const underlayBuckets = new Map();
+    const getUnderlayBucket = (cx, cz) => {
+      const key = useTiledPatches
+        ? `${Math.floor(cx / PATCH_TILE_M)}:${Math.floor(cz / PATCH_TILE_M)}`
+        : 'all';
+      let b = underlayBuckets.get(key);
+      if (!b) {
+        b = { pos: [], uvs: [], cols: [], idx: [] };
+        underlayBuckets.set(key, b);
+      }
+      return b;
+    };
     const apronPos = [];          // R7 路口四角人行道铺装扇面（合并三角）
     const cornerCurbPos = [];     // R7 四角圆角路缘带（合并三角）
     const cornerFilletPos = [];   // R11 四角沥青转角 fillet（消月牙）
@@ -621,6 +639,7 @@ export function createConnectorView(scene) {
       if (arms.length < 2) continue;
       const exitR = c.clipRadius || c.radius;
       let smoothPoly = null;
+      let junctionPts = null;
       {
         const pts = (c.poly && c.poly.length >= 3)
           ? c.poly.map((p) => ({ x: p.x, z: p.z }))
@@ -707,6 +726,41 @@ export function createConnectorView(scene) {
           }
         }
         smoothPoly = anyPatch ? pts : null;
+        junctionPts = pts;
+      }
+      // R19 underlay 扇面（≥3 臂真实路口、近地面层级）
+      if (junctionPts && junctionPts.length >= 3 && arms.length >= 3
+          && Math.abs(baseY) < 0.6) {
+        const ub = getUnderlayBucket(c.x, c.z);
+        const pushU = (x, z, alpha) => {
+          ub.pos.push(x, baseY + 0.055, z);
+          ub.uvs.push(x * invTile, z * invTile);
+          ub.cols.push(1, 1, 1, alpha);
+          return ub.pos.length / 3 - 1;
+        };
+        // 双环 alpha：内环（0.68 缩放）alpha 0.95 近不透明盖
+        // 缺口（单环线性渐变在缺口处 alpha~0.4 仍透绿），
+        // 外环（0.88 缩放）alpha 0 羽化进角部草地/人行道
+        const centerIdx = pushU(c.x, c.z, 1);
+        const ring = (scale, alpha) => junctionPts.map((pt) => pushU(
+          c.x + (pt.x - c.x) * scale, c.z + (pt.z - c.z) * scale, alpha));
+        const innerIdx = ring(0.68, 0.95);
+        const outerIdx = ring(0.88, 0);
+        const tri = (ia, ib, ic, a, b, cc) => {
+          const ny = (b.z - a.z) * (cc.x - a.x) - (b.x - a.x) * (cc.z - a.z);
+          if (ny >= 0) ub.idx.push(ia, ib, ic);
+          else ub.idx.push(ia, ic, ib);
+        };
+        const scaled = (scale) => junctionPts.map((pt) => ({
+          x: c.x + (pt.x - c.x) * scale, z: c.z + (pt.z - c.z) * scale,
+        }));
+        const innerPts = scaled(0.68); const outerPts = scaled(0.88);
+        for (let i = 0; i < junctionPts.length; i++) {
+          const j = (i + 1) % junctionPts.length;
+          tri(centerIdx, innerIdx[i], innerIdx[j], c, innerPts[i], innerPts[j]);
+          tri(innerIdx[i], outerIdx[i], outerIdx[j], innerPts[i], outerPts[i], outerPts[j]);
+          tri(innerIdx[i], outerIdx[j], innerIdx[j], innerPts[i], outerPts[j], innerPts[j]);
+        }
       }
 
       // ── 斑马线 + 停止线 + 导向箭头 + 转向导流线（只给 ≥3 臂真实交叉口）──
@@ -967,7 +1021,7 @@ export function createConnectorView(scene) {
         if (incomingIdx.size && !incomingIdx.has(ai) && !(isOneWay && !hasApproach)) continue;
         const totalLanes = Math.max(1, Number(a.edge && a.edge.lanes) || 2);
         const apprLanes = isOneWay ? totalLanes : Math.max(1, Math.floor(totalLanes / 2));
-        const laneW = Number(a.edge && a.edge.lane_width) || (a.roadW / totalLanes);
+        const laneW = strictLaneWidth(a.edge, a.roadW / totalLanes);
         const apprW = isOneWay ? a.roadW : a.roadW * 0.5;
         const armLen = Number(a.edge && (a.edge.length_m || a.edge.length)) || armPolylineLength(a.pts) || 50;
         const edgeEntry = topo.byId ? topo.byId.get(a.edgeId) : null;
@@ -1092,7 +1146,7 @@ export function createConnectorView(scene) {
             const faOneWay = fa.edge && fa.edge.oneway === true;
             const faTotal = Math.max(1, Number(fa.edge && fa.edge.lanes) || 2);
             const faAppr = faOneWay ? faTotal : Math.max(1, Math.floor(faTotal / 2));
-            const faLaneW = Number(fa.edge && fa.edge.lane_width) || (fa.roadW / faTotal);
+            const faLaneW = strictLaneWidth(fa.edge, fa.roadW / faTotal);
             const l0 = faOneWay ? (0.5 - faAppr * 0.5) * faLaneW : 0.5 * faLaneW;
             const p0 = { x: p0Raw.x + r0x * l0, z: p0Raw.z + r0z * l0, ux: p0Raw.ux, uz: p0Raw.uz };
 
@@ -1109,7 +1163,7 @@ export function createConnectorView(scene) {
               const taOneWay = ta.edge && ta.edge.oneway === true;
               const taTotal = Math.max(1, Number(ta.edge && ta.edge.lanes) || 2);
               const taExit = taOneWay ? taTotal : Math.max(1, Math.floor(taTotal / 2));
-              const taLaneW = Number(ta.edge && ta.edge.lane_width) || (ta.roadW / taTotal);
+              const taLaneW = strictLaneWidth(ta.edge, ta.roadW / taTotal);
               const l1 = taOneWay ? (0.5 - taExit * 0.5) * taLaneW : 0.5 * taLaneW;
               const p1 = { x: p1Raw.x + r1x * l1, z: p1Raw.z + r1z * l1, ux: p1Raw.ux, uz: p1Raw.uz };
               _drawTurnGuide(p0, p1, 'left', baseY + STOP_Y, guideInstances, smoothPoly, c, exitR, fa, ta);
@@ -1128,11 +1182,14 @@ export function createConnectorView(scene) {
       if (!sharedPatchMat) {
         sharedPatchMat = _makeAsphaltMat(JUNCTION_COLOR, -1);
         // R5 羽化带走顶点 alpha（color 属性 4 分量，three r160
-        // USE_COLOR_ALPHA），带全在车行道内；depthWrite 开：透明
-        // 补丁在标线之后绘制，靠深度测试让更高标线透出
+        // USE_COLOR_ALPHA），带全在车行道内。R19 depthWrite 关：
+        // 逐臂裁剪多边形在路口中心重叠共面，旧 depthWrite 开
+        // 令重叠三角深度互斥成三角接缝线（auth chase 实测）；
+        // 标线 renderOrder 3/4 在补丁(2)之后绘制不靠补丁深度，
+        // 同色 alpha 叠加不产生色差
         sharedPatchMat.transparent = true;
         sharedPatchMat.vertexColors = true;
-        sharedPatchMat.depthWrite = true;
+        sharedPatchMat.depthWrite = false;
       }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
@@ -1142,6 +1199,31 @@ export function createConnectorView(scene) {
       geo.computeVertexNormals();
       const mesh = new THREE.Mesh(geo, sharedPatchMat);
       mesh.name = 'junction-patch';
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = true;
+      mesh.renderOrder = 2;
+      group.add(mesh);
+    }
+
+    // R19 underlay mesh（与补丁同材质口径、独立材质实例，
+    // renderOrder 2 同补丁层、标线之前）
+    let sharedUnderlayMat = null;
+    for (const bucket of underlayBuckets.values()) {
+      if (bucket.pos.length < 9) continue;
+      if (!sharedUnderlayMat) {
+        sharedUnderlayMat = _makeAsphaltMat(JUNCTION_COLOR, -1);
+        sharedUnderlayMat.transparent = true;
+        sharedUnderlayMat.vertexColors = true;
+        sharedUnderlayMat.depthWrite = false;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(bucket.uvs, 2));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(bucket.cols, 4));
+      geo.setIndex(bucket.idx);
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, sharedUnderlayMat);
+      mesh.name = 'junction-underlay';
       mesh.receiveShadow = true;
       mesh.frustumCulled = true;
       mesh.renderOrder = 2;
@@ -1727,7 +1809,7 @@ export function createConnectorView(scene) {
           : [n.x || 0, n.y || 0, n.z || 0]);
     if (nodes.length < 2) return;
 
-    const laneW = Number(edge.lane_width) || 3.5;
+    const laneW = strictLaneWidth(edge);
     const lanes = Math.max(1, Number(edge.lanes) || 2);
     const halfW = (axis && axis.ok && axis.halfWidth > 0 ? axis.halfWidth : (lanes * laneW) / 2) + 0.6;
 
@@ -1812,7 +1894,7 @@ export function createConnectorView(scene) {
           : [n.x || 0, n.y || 0, n.z || 0]);
     if (nodes.length < 2) return;
 
-    const laneW = Number(edge.lane_width) || 3.5;
+    const laneW = strictLaneWidth(edge);
     const lanes = Number(edge.lanes) || 2;
     const halfW = (axis && axis.ok && axis.halfWidth > 0 ? axis.halfWidth : (lanes * laneW) / 2) + 0.6;
     const RAMP_LEN = 30;

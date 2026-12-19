@@ -36,7 +36,7 @@ import { createTreeView } from '../tools/flowboard/js/vis/view/TreeView.js';
 import { createBuildingView, BUILDING_BASE_TIERS, BUILDING_GRASS_PLATE_COLOR } from '../tools/flowboard/js/vis/view/BuildingView.js';
 import { createStreetlightView } from '../tools/flowboard/js/vis/view/StreetlightView.js';
 import { createGroundView } from '../tools/flowboard/js/vis/view/GroundView.js';
-import { createRoadView } from '../tools/flowboard/js/vis/view/RoadView.js';
+import { createRoadView, strictLaneWidth } from '../tools/flowboard/js/vis/view/RoadView.js';
 import { setMapData, mapDataForScenario, resolveMapId } from '../tools/flowboard/js/vis/model/MapData.js';
 import { createConstructionView } from '../tools/flowboard/js/vis/view/ConstructionView.js';
 import { groundSegmentCount } from '../tools/flowboard/js/vis/view/GroundView.js';
@@ -2713,10 +2713,12 @@ function sharedAssetInScene(scene) {
     const rv = createRoadView(mScene2);
     rv.build({ edges: idx.edges, lane_data: idx.laneData, buildings: idx.buildings });
     const st = rv.getStats();
-    ok('R18 真图' + name + '桶/mesh实测（桶' + st.laneWearBucketCount
-      + '≤' + wantBuckets + '，沥青mesh' + st.asphaltMeshes + '≤' + wantMeshes
+    // R19 记账：真图桶/mesh 改等值断言（3/45、4/26、2/40），
+    // 漂移即红，不再只锁上限
+    ok('R18/R19 真图' + name + '桶/mesh等值（桶' + st.laneWearBucketCount
+      + '=' + wantBuckets + '，沥青mesh' + st.asphaltMeshes + '=' + wantMeshes
       + '≤预算' + CITY_PERF_BUDGET.laneWearAsphaltMeshesMax + '）',
-      st.laneWearBucketCount <= wantBuckets && st.asphaltMeshes <= wantMeshes
+      st.laneWearBucketCount === wantBuckets && st.asphaltMeshes === wantMeshes
       && st.asphaltMeshes <= CITY_PERF_BUDGET.laneWearAsphaltMeshesMax);
   }
   // 草颗粒同档：地面/草板/土草带共享同一 GLSL 片段 + 草板 alpha 破碎
@@ -2755,6 +2757,173 @@ function sharedAssetInScene(scene) {
   ok('R18 冠底底簇错层（底缘高差 min=' + minRange.toFixed(2)
     + ' mean=' + (sumRange / NV).toFixed(2) + 'm）',
     minRange > 0.55 && sumRange / NV > 0.9);
+}
+
+
+// ── R19 草缝同档/绿楔 underlay/冠底细噪声/world-sign 实例化/lane_width 严格几何 ──
+{
+  // 草缝：地面同档草纹细节 + 土草带边缘羽化 + UV 归一
+  const gMat4 = new THREE.MeshStandardMaterial({ map: makeWearTexture() });
+  applyDualScaleGround(gMat4);
+  const gfs4 = shaderStub(); gMat4.onBeforeCompile(gfs4);
+  ok('R19 地面同档草纹细节（cityGrassDetail 3.5m/0.55 与土草带同档）',
+    gfs4.fragmentShader.includes('cityGrassDetail')
+    && gfs4.fragmentShader.includes('cityGroundGrassMap')
+    && gfs4.fragmentShader.includes('cityGrassFade'));
+  const soilScene = new THREE.Scene();
+  createRoadView(soilScene).build(roadNetwork);
+  let soilMesh = null;
+  soilScene.traverse((o) => {
+    if (o.isMesh && o.material && o.material.color
+      && o.material.color.getHex && o.material.color.getHex() === SCENE.vergeSoil) soilMesh = o;
+  });
+  let soilFrag = ''; let soilMaxU = 0;
+  if (soilMesh) {
+    const fake = { vertexShader: '#include <begin_vertex>',
+      fragmentShader: '#include <map_fragment>', uniforms: {} };
+    soilMesh.material.onBeforeCompile(fake);
+    soilFrag = fake.fragmentShader;
+    const uv = soilMesh.geometry.attributes.uv;
+    for (let i = 0; i < uv.count; i++) soilMaxU = Math.max(soilMaxU, Math.abs(uv.getX(i)));
+  }
+  ok('R19 土草带边缘 alpha 羽化+UV归一（transparent=' + !!(soilMesh && soilMesh.material.transparent)
+    + ' max|u|=' + soilMaxU.toFixed(2) + '）',
+    !!soilMesh && soilMesh.material.transparent === true
+    && soilMesh.material.depthWrite === false
+    && soilFrag.includes('vCityRibbonU') && soilFrag.includes('cityRibbonBreak')
+    && Math.abs(soilMaxU - 1) < 0.01);
+
+  // 绿楔 underlay + 补丁 depthWrite 关（三角接缝线）
+  const connScene = new THREE.Scene();
+  // 四臂端点相交夹具（roadNetwork 为中段交叉、拓扑无路口中心）
+  createConnectorView(connScene).build({ edges: [
+    { id: 0, type: 'urban', name: 'e', lanes: 2, lane_width: 3.5, nodes: [[0, 0, 0], [120, 0, 0]] },
+    { id: 1, type: 'urban', name: 'w', lanes: 2, lane_width: 3.5, nodes: [[0, 0, 0], [-120, 0, 0]] },
+    { id: 2, type: 'urban', name: 'n', lanes: 2, lane_width: 3.5, nodes: [[0, 0, 0], [0, 120, 0]] },
+    { id: 3, type: 'urban', name: 's', lanes: 2, lane_width: 3.5, nodes: [[0, 0, 0], [0, -120, 0]] },
+  ] });
+  let underlay = null; let patch = null;
+  connScene.traverse((o) => {
+    if (o.name === 'junction-underlay') underlay = o;
+    if (o.name === 'junction-patch') patch = o;
+  });
+  let uY = null; let uAlpha = [];
+  if (underlay) {
+    const pos = underlay.geometry.attributes.position;
+    const col = underlay.geometry.attributes.color;
+    uY = pos.getY(0);
+    for (let i = 0; i < col.count; i++) uAlpha.push(col.getW(i));
+  }
+  ok('R19 路口 underlay 覆盖缺口（y=' + (uY == null ? '?' : uY.toFixed(3))
+    + ' alpha中心1/缘0，补丁depthWrite关）',
+    !!underlay && Math.abs(uY - 0.055) < 0.01
+    && uAlpha.some((a) => a === 1) && uAlpha.some((a) => Math.abs(a - 0.95) < 0.01) && uAlpha.some((a) => a === 0)
+    && !!patch && patch.material.depthWrite === false
+    && underlay.material.transparent === true);
+
+  // 冠底细噪声 + 尖角封顶（错层 minY 不回退）
+  const cMat2 = new THREE.MeshStandardMaterial({ map: makeWearTexture() });
+  applyCanopyShade(cMat2);
+  const cfs2 = shaderStub(); cMat2.onBeforeCompile(cfs2);
+  const tScene3 = new THREE.Scene();
+  createTreeView(tScene3).build(roadNetwork);
+  let canopy3 = null;
+  tScene3.traverse((o) => {
+    if (o.isInstancedMesh && o.name.startsWith('tree-canopy-') && !canopy3) canopy3 = o;
+  });
+  let minY3 = 0;
+  if (canopy3) {
+    const pos = canopy3.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) minY3 = Math.min(minY3, pos.getY(i));
+  }
+  ok('R19 冠底双档叶团噪声+尖角封顶（cityLeafFine，minY=' + minY3.toFixed(2) + '）',
+    cfs2.fragmentShader.includes('cityLeafFine')
+    && !!canopy3 && minY3 < -1.15 && minY3 > -1.85);
+
+  // world-sign 实例化：419 牌混合 kind/限速 → 个位数批
+  const manySigns = [];
+  for (let i = 0; i < 419; i++) {
+    const kinds = ['speed_limit', 'stop', 'warning', 'exit_sign', 'city_sign'];
+    manySigns.push({
+      kind: kinds[i % kinds.length], speed_kph: [30, 40, 50, 60][i % 4],
+      label: i % 5 === 3 ? 'EXIT' : (i % 5 === 4 ? 'CITY' : undefined),
+      x: i * 10, y: (i % 7) * 30, heading: (i % 4) * Math.PI / 2,
+    });
+  }
+  const signScene = new THREE.Scene();
+  const wpSign = createWorldPropsView(signScene);
+  wpSign.build(null, { signs: manySigns, furniture: [], props: [] });
+  const signStats = wpSign.getSignStats();
+  let faceInstances = 0; let signMeshCount = 0; let allInstanced = true;
+  signScene.traverse((o) => {
+    if (o.isMesh && (o.name.startsWith('world-sign') || o.name === 'world_signs_posts')) {
+      signMeshCount++;
+      if (!o.isInstancedMesh) allInstanced = false;
+      if (o.name === 'world-sign-face') faceInstances += o.count;
+    }
+  });
+  ok('R19 world-sign 实例化（419牌→' + signStats.signMeshes + '批≤预算'
+    + CITY_PERF_BUDGET.worldSignMeshesMax + '，牌面实例' + faceInstances + '）',
+    signStats.signs === 419 && signStats.signMeshes <= CITY_PERF_BUDGET.worldSignMeshesMax
+    && signMeshCount === signStats.signMeshes && allInstanced
+    && faceInstances === 419);
+  // 释放口径：共享背板材质不释放、自有牌面材质释放、重建不崩
+  let sharedSpy = null; let faceSpy = null;
+  signScene.traverse((o) => {
+    if (o.name === 'world-sign-back' && !sharedSpy) sharedSpy = spy(o.material);
+    if (o.name === 'world-sign-face' && !faceSpy) faceSpy = spy(o.material);
+  });
+  wpSign.clear();
+  ok('R19 world-sign 释放（共享不误杀/自有必释放）',
+    !!sharedSpy && !!faceSpy && sharedSpy() === 0 && faceSpy() >= 1);
+  wpSign.build(null, { signs: manySigns.slice(0, 10), furniture: [], props: [] });
+  ok('R19 world-sign clear 后重建', wpSign.getSignStats().signs === 10
+    && countMeshes(signScene) > 0);
+  wpSign.clear();
+
+  // 陆家嘴真图标志牌批数（compileWorld 真数据真构建）
+  const scenes19 = JSON.parse(readFileSync(
+    new URL('../tools/flowboard/showcase/scenes.json', import.meta.url), 'utf8'));
+  const sc19 = scenes19.scenarios.find((x) => x.name === 'osm_lujiazui_v2');
+  setMapData(resolveMapId('osm_lujiazui_v2'), sc19.map);
+  const idx19 = mapDataForScenario('osm_lujiazui_v2');
+  const authSignScene = new THREE.Scene();
+  const wpAuth = createWorldPropsView(authSignScene);
+  wpAuth.build({ edges: idx19.edges, lane_data: idx19.laneData, buildings: idx19.buildings });
+  const authStats = wpAuth.getSignStats();
+  ok('R19 陆家嘴真图标志牌个位数批（牌' + authStats.signs + '→批'
+    + authStats.signMeshes + '≤9≤预算' + CITY_PERF_BUDGET.worldSignMeshesMax + '）',
+    authStats.signs > 300 && authStats.signMeshes <= 9
+    && authStats.signMeshes <= CITY_PERF_BUDGET.worldSignMeshesMax);
+  wpAuth.clear();
+
+  // lane_width 严格口径收口几何层
+  ok('R19 strictLaneWidth 严格 typeof（字符串/布尔/数组回退、真值直通）',
+    strictLaneWidth({ lane_width: '2.75' }) === 3.5
+    && strictLaneWidth({ lane_width: true }) === 3.5
+    && strictLaneWidth({ lane_width: [2.75] }) === 3.5
+    && strictLaneWidth({ lane_width: 2.75 }) === 2.75
+    && strictLaneWidth({ lane_width: '2.75' }, 3.0) === 3.0
+    && strictLaneWidth(null) === 3.5);
+  const strScene = new THREE.Scene();
+  const strView = createRoadView(strScene);
+  strView.build({ edges: [{ id: 0, type: 'urban', name: 'strw', lanes: 2,
+    lane_width: '2.75', nodes: [[0, 0, 0], [200, 0, 0]] }] });
+  let roadWidthZ = 0;
+  strScene.traverse((o) => {
+    if (o.isMesh && o.name === 'asphalt-lw3.50') {
+      o.geometry.computeBoundingBox();
+      const bb = o.geometry.boundingBox;
+      roadWidthZ = Math.max(roadWidthZ, bb.max.z - bb.min.z);
+    }
+  });
+  const strBuckets = strView.getStats().laneWearBuckets || [];
+  ok('R19 字符串 lane_width 几何/桶同落 3.5（路面宽' + roadWidthZ.toFixed(2)
+    + 'm≈7，桶' + JSON.stringify(strBuckets.map((b) => b.laneWidthM)) + '）',
+    Math.abs(roadWidthZ - 7) < 0.05
+    && strBuckets.length === 1 && strBuckets[0].laneWidthM === 3.5);
+  ok('R19 记账 laneWearBucketsTypical 已删（口径误导）',
+    !('laneWearBucketsTypical' in CITY_PERF_BUDGET));
 }
 
 done();

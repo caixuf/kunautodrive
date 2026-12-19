@@ -33,6 +33,7 @@
  */
 
 import { sampleEdgeNodes, edgeSampleCount } from '../math/Curve.js';
+import { strictLaneWidth } from '../core/Constants.js';
 import { worldToThree, tangentToNormal, offsetAlongNormal, signedAngleBetween, radiusFromChord } from '../math/Coord.js';
 
 const LANE_WIDTH_DEFAULT = 3.5;
@@ -340,7 +341,7 @@ export function computeRoadAxis(road) {
     return { ok: false, fromLanes: false, spine: [], cum: [], halfWidth: 0, centerOffset: 0, leftEdge: [], rightEdge: [] };
   }
 
-  const laneWidth = Number(road.lane_width) || LANE_WIDTH_DEFAULT;
+  const laneWidth = strictLaneWidth(road, LANE_WIDTH_DEFAULT); // R19 严格口径同几何层
   /* 注意：laneCount 必须区分「空数组（无车道数据）」与「有车道」。computeEdgeAxis
    * 对无 lane_data 的 edge 传 lanes=[]，若用 Array.isArray(road.lanes)?len:... 会
    * 得到 0 → fallbackHw=0 → 家具按 halfWidth=0 落位直接压在路面上（实测 straight_
