@@ -1195,8 +1195,11 @@ export function createVehicleView(scene, renderer, modelCache) {
       // 深度遮挡（R5）：depthTest 恒开，远弧被车身真实遮挡，
       // 不许透明环穿透车身画线；depthWrite 关防环自遮挡排序。
       depthTest: true, depthWrite: false, side: THREE.DoubleSide,
-      polygonOffset: true, polygonOffsetFactor: -2,
-      polygonOffsetUnits: -4,
+      // polygonOffset 强拉（R6）：路面/标线层深度偏移会把贴地
+      // 环整圈吃掉（首拍追尾环不可见实测），-6/-12 保证环压
+      // 路面但仍被车身真遮挡（depthTest 恒开）。
+      polygonOffset: true, polygonOffsetFactor: -6,
+      polygonOffsetUnits: -12,
     });
     const marker = new THREE.Group();
     marker.name = 'vehicle_state_marker';
@@ -1206,6 +1209,10 @@ export function createVehicleView(scene, renderer, modelCache) {
     const rearArc = new THREE.Mesh(_markerGeometry(d.len, d.wid, true),
       mkMat());
     rearArc.name = 'vehicle_state_marker_rear_arc';
+    // 后弧微倾 -0.10rad（R6）：纯贴地弧在追尾机位被路面深度
+    // 吃掉，微倾让外缘抬离路面 ~0.3m 读成车尾地面警戒带，
+    // 侧面仍在车尾之后不横穿车门/车身。
+    rearArc.rotation.z = -0.10;
     marker.add(ring, rearArc);
     marker.userData.ring = ring;
     marker.userData.rearArc = rearArc;
