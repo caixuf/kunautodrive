@@ -86,9 +86,30 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText
   // 不显示数值也不显示 '? m/s' 假缺失）；否则速度文本。
   const speedText = primaryText
     ? String(primaryText)
-    : (speed != null ? speed.toFixed(1) : '?') + ' m/s';
+    : (speed != null ? speed.toFixed(1) : '—') + ' m/s';
+  // 次级全文不截断（R5）：总宽超画布时等比缩字号适配，
+  // 不吃字、不溢出画布被裁。缩到下限仍超宽则以最小字号
+  // 居中（调用方次级已有 48 字安全上限）。
+  let fitFont = fontSize;
+  const measure = (fs) => {
+    ctx.font = `bold ${fs}px ${FONT_MONO}`;
+    const sw = ctx.measureText(speedText).width;
+    let tw = 0;
+    if (aiState && aiState !== '') {
+      ctx.font = `${fs * 0.7}px ${FONT_SANS}`;
+      tw = ctx.measureText(aiState).width;
+    }
+    return { sw, tw, total: sw + (tw ? 16 : 0) + tw };
+  };
+  let m = measure(fitFont);
+  const maxW = width - 28;
+  if (m.total > maxW && m.total > 0) {
+    fitFont = Math.max(18, Math.floor(fontSize * maxW / m.total));
+    m = measure(fitFont);
+  }
+  fontSize = fitFont;
   ctx.font = `bold ${fontSize}px ${FONT_MONO}`;
-  const speedW = ctx.measureText(speedText).width;
+  const speedW = m.sw;
 
   // ai_state 文本
   let stateText = '';
@@ -96,7 +117,7 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText
   if (aiState && aiState !== '') {
     stateText = aiState;
     ctx.font = `${fontSize * 0.7}px ${FONT_SANS}`;
-    stateW = ctx.measureText(stateText).width;
+    stateW = m.tw;
   }
 
   // 布局计算

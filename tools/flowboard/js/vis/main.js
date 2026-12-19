@@ -471,10 +471,22 @@ function _startRenderLoop() {
       /* F0-C3 新鲜度五态（app.js 写 body[data-freshness]）：stale/
        * disconnected/unknown 时导演冻结位姿不假活推进；属性缺失
        * 按 unknown 冻结（展厅/地图预览须显式声明 demo，不默认 live）。 */
-      _director.tickAnimation(now,
-        (typeof document !== 'undefined' && document.body)
-          ? (document.body.getAttribute('data-freshness') || 'unknown')
-          : 'unknown');
+      const _freshAttr = (typeof document !== 'undefined' && document.body)
+        ? (document.body.getAttribute('data-freshness') || 'unknown')
+        : 'unknown';
+      _director.tickAnimation(now, _freshAttr);
+      // 帧绑定 DOM 同步（R5）：与五面 view 同 tick 把真 frameId
+      // 写到 body/横幅/HUD dataset，截图 probe 单次 evaluate
+      // 读到的五面+横幅+HUD 必同值；无真帧写空不编造。
+      if (typeof document !== 'undefined' && document.body) {
+        const fid = (store.frameId === null || store.frameId === undefined)
+          ? '' : String(store.frameId);
+        document.body.dataset.frameId = fid;
+        const _banner = document.getElementById('scene3d-msg');
+        if (_banner) _banner.dataset.frameId = fid;
+        const _hud = document.getElementById('drive-hud');
+        if (_hud) _hud.dataset.frameId = fid;
+      }
       _updateWorldDiagBadge(store);
 
       // 太阳阴影相机跟随 ego（仅当开启阴影时）
@@ -487,7 +499,10 @@ function _startRenderLoop() {
       const activeCam = _cameraRig.getActiveCamera();
 
       // 天空穹顶跟随相机 + 雨粒子动画（真实帧间 dt，高刷屏下速度不失真）
-      _skyEnv.tick(dtSec, activeCam);
+      // 雨效非动画冻结隐藏（R5）：stale/disconnected/unknown
+      // 雨雪粒子与闪电不假活。
+      _skyEnv.tick(dtSec, activeCam,
+        _freshAttr === 'live' || _freshAttr === 'demo');
 
       // BEV（正交）GTAO 由 _syncPostProc 关掉（正交不兼容），但保留
       // Bloom+SMAA → 车道线/车灯在 BEV 下也有辉光。low/ultra 仍走旁路。

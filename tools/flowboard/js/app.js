@@ -2199,10 +2199,10 @@ function updateDriveHud(force) {
     freshState === 'unknown';
   var dispSpeed = st.speed;
   if (speedStale) {
-    /* 与 ego 标签同口径：衰减 smoothSpeed；无锚点时显 0，
-     * 不恒显最后真值假活。 */
-    dispSpeed = (_dr && _dr.init && Number.isFinite(_dr.smoothSpeed))
-      ? _dr.smoothSpeed : 0;
+    /* 最后已知口径（R5）：显帧真值速度并标注「最后已知」，
+     * 不显死推算衰减值（旧衰减到 0 与横幅/标签打架）、不编
+     * 0.5 下限；无帧真值显 —。st.speed 即最后帧 ego 真值。 */
+    dispSpeed = Number.isFinite(st.speed) ? st.speed : null;
   }
   /* 负速口径（R3）：km/h 与 m/s 同带符号 + 倒车标注，条按绝对值。 */
   var speedFmt = formatHudSpeed(dispSpeed, speedStale);

@@ -19,6 +19,7 @@ const {
   rankPredictionBranches, probabilityOf, hazardLightOn, lightsMaskOf,
   clampLabelSpeed, entityKindOf, velocityVectorOf, labelSpeedOf, isParked,
   labelScaleFactor, dimensionDomainOf, boundedIndices,
+  frameIdOf, frameIdFromFrame, frameBindingOf, labelSecondary,
 } = await import('../tools/flowboard/js/vis/view/PerceptionState.js');
 const { createLabelView } = await import('../tools/flowboard/js/vis/view/LabelView.js');
 const { createPerceptionView } = await import('../tools/flowboard/js/vis/view/PerceptionView.js');
@@ -501,7 +502,7 @@ function percStore(freshness) {
   eq('速度数字串缺失', clampLabelSpeed('8'), null);
   const clamped = selectLabels(
     [{ id: 1, type: 'car', x: 10, y: 0, speed: 9999 }], ego);
-  eq('标签速度钳制后显示', clamped[0].speed, 80);
+  eq('R5 腐蚀速度回 null 不挂假标签', clamped.length, 0);
   const fromVel = selectLabels(
     [{ id: 1, type: 'car', x: 10, y: 0, vx: 3, vy: 4 }], ego);
   eq('感知速度由 vx/vy 合成', fromVel[0].speed, 5);
@@ -1037,7 +1038,7 @@ function percStore(freshness) {
     queue.length < 3 || queue.some((c) => c.yLift > 0
       || Math.abs(c.xOffset) + Math.abs(c.yOffset) > 0.5));
   const far38 = queue.find((c) => c.ent.id === 3);
-  if (far38) ok('38m次级诚实缩短', far38.secondary.length <= 7);
+  if (far38) eq('R5 38m次级全文不截断', far38.secondary, 'cruise_long_state');
   // 36-40m 次级可读档位
   const mid = selectLabels([
     { id: 1, type: 'car', x: 37, y: -3.5, speed: 7, ai_state: 'cruise' },
@@ -1072,8 +1073,11 @@ function percStore(freshness) {
   store.perceived = [];
   view.update(store);
   const foot = group.children.find((c) => c.name === 'vc4-ego-degraded-footprint');
-  ok('stale ego降级足迹标记可见(同生共死)', !!foot && foot.visible
-    && foot.geometry.drawRange.count === 8);
+  ok('stale ego降级锚点板可见(同生共死)', !!foot && foot.visible
+    && foot.geometry.drawRange.count > 30
+    && group.userData.egoAnchor && group.userData.egoAnchor.plate
+    && group.userData.egoAnchor.arrow
+    && group.userData.egoAnchor.length === 4.6);
   eq('stale探针egoDegradedMarker', group.userData.egoDegradedMarker, true);
   eq('标签探针帧绑定freshness', group.userData.freshness, 'stale');
   const egoSprite = group.children.find(
@@ -1164,6 +1168,85 @@ function percStore(freshness) {
   for (let k = 0; k < 20; k++) selectLabels(many, { x: 0, y: 0, z: 0 });
   const perCall = (performance.now() - t0) / 20;
   ok(`满载selectLabels ${perCall.toFixed(2)}ms/次 < 8ms`, perCall < 8);
+}
+
+
+/* ── 27. R5 frameId 真值绑定 ── */
+{
+  eq('frameIdOf 生产字段优先', frameIdOf({ frameId: 123456, t_us: 999 }), 123456);
+  eq('frameIdOf 无真帧 null 不编造', frameIdOf({}), null);
+  eq('frameIdOf 腐蚀值 null', frameIdOf({ frameId: NaN, t_us: 'x ' }), 'x');
+  eq('frameIdFromFrame scene.t_us', frameIdFromFrame({ t_us: 606849703671 }, null), 606849703671);
+  eq('frameIdFromFrame 无标识 null', frameIdFromFrame({}, { metrics: {} }), null);
+  const store = createSceneStore();
+  eq('store.frameId 默认 null', store.frameId, null);
+  store.frameId = 42;
+  eq('frameBindingOf 同值', frameBindingOf(store, { state: 'stale' }).frameId, 42);
+  store.reset();
+  eq('reset 清 frameId', store.frameId, null);
+}
+
+/* ── 28. R5 labelSpeed 腐蚀回 null / 次级不截断 ── */
+{
+  eq('speed 9999 无向量回 null 不钳 80', labelSpeedOf({ speed: 9999 }), null);
+  eq('speed -9999 无向量回 null', labelSpeedOf({ speed: -9999 }), null);
+  eq('speed 腐蚀有合法向量让位向量',
+    labelSpeedOf({ speed: 9999, vx: 7, vy: 0, heading: 0 }), 7);
+  const longState = 'pedestrian_crossing_ahead';
+  eq('次级全文不截断(远距)', labelSecondary({ ai_state: longState }, 'full', 45), longState);
+  eq('次级全文不截断(近距)', labelSecondary({ ai_state: longState }, 'full', 10), longState);
+}
+
+/* ── 29. R5 标签 z 参考校验 ── */
+{
+  const egoBadZ = { x: 0, y: 0, z: 9999 };
+  const sel = selectLabels([
+    { id: 1, type: 'car', x: 20, y: 0, z: 5, speed: 7 },
+    { id: 2, type: 'car', x: 25, y: 4, z: 9999, speed: 7 },
+    { id: 3, type: 'car', x: 30, y: -4, z: -9999, speed: 7 },
+  ], egoBadZ);
+  const byId = Object.fromEntries(sel.map((e) => [e.ent.id, e]));
+  eq('ego z 腐蚀时合法 NPC z 保留', byId[1].z, 5);
+  eq('NPC z 9999 置 null 走路高', byId[2].z, null);
+  eq('NPC z -9999 置 null', byId[3].z, null);
+}
+
+/* ── 30. R5 密帧避让 + 次级不截断 ── */
+{
+  const ego = { x: 0, y: 0, z: 0 };
+  const dense = [];
+  for (let i = 0; i < 8; i++) {
+    dense.push({ id: i + 1, type: 'car', x: 16 + i * 3.2, y: 0, z: 0,
+      heading: 0, speed: 7, vx: 7, vy: 0, ai_state: 'lane_keep_cruise' });
+  }
+  const sel = selectLabels(dense, ego);
+  ok(`密帧同车道排队保留 >=6 张 (${sel.length})`, sel.length >= 6);
+  ok('密帧次级全文不截断', sel.every((e) => e.secondary === 'lane_keep_cruise'));
+  const tiers = new Set(sel.map((e) => `${e.sideTier}/${e.liftTier}`));
+  ok(`密帧避让档位分散 (${[...tiers].join(' ')})`, tiers.size >= 3);
+  ok('密帧重叠分有界', sel.every((e) => e.overlapScore < 1.4));
+}
+
+/* ── 31. R5 LaneDiag 前键无效不漏线 ── */
+{
+  const scene = new THREE.Scene();
+  const view = createLaneDiagView(scene);
+  view.setVisible(true);
+  const group = scene.children[0];
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 10, y: 10, heading: 0 };
+  const laneData = {};
+  for (let i = 0; i < 40; i++) laneData['bad' + i] = 'not-lanes';
+  laneData.good = [{ centerline: [[0, 8], [20, 8]] }];
+  store.roadNetwork = {
+    edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }],
+    lane_data: laneData,
+  };
+  store.perceivedLanes = { frame_id: 1, boundaries: [] };
+  view.update(store);
+  eq('前40键无效仍采到有效格网线', group.userData.vc4.latticeKind, 'lane_data');
+  view.dispose();
 }
 
 

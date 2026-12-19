@@ -3,8 +3,8 @@
  * 负速（倒车）口径：km/h 与 m/s 同为带符号值并标注「倒车」，
  * 速度条按绝对值填充。旧版 km/h 钳 0、m/s 显负数，同一速度
  * 两处自相矛盾（0 km/h 却 -1.9 m/s）。
- * stale/disconnected/unknown 显衰减显示速度 +「最后已知」，
- * 与 ego 标签同口径（导演冻结衰减的 smoothSpeed）。
+ * stale/disconnected/unknown 显最后已知帧真值速度 +「最后已知」
+ * （R5：不显死推算衰减值、不编 0.5 下限；无最后已知显 —）。
  *
  * R4 负小值：|v| < 0.05 m/s（m/s 一位小数显示分辨率以下）归一
  * 为 0——旧版 -0.04 显「0 km/h / -0.0 m/s」带负号的零、且不标
@@ -17,7 +17,10 @@ export const HUD_SPEED_ZERO_EPS_MS = 0.05;
 export function formatHudSpeed(dispSpeed, stale) {
   if (dispSpeed === null || dispSpeed === undefined ||
       typeof dispSpeed !== 'number' || !Number.isFinite(dispSpeed)) {
-    return { kmhText: '--', msText: '-- m/s' };
+    // 无最后已知速度（R5）：stale 显 — 并标注，不编 0/0.5 下限。
+    return stale
+      ? { kmhText: '—', msText: '— m/s · 最后已知' }
+      : { kmhText: '--', msText: '-- m/s' };
   }
   const v = Math.abs(dispSpeed) < HUD_SPEED_ZERO_EPS_MS ? 0 : dispSpeed;
   const kmh = v * 3.6;

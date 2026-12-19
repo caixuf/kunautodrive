@@ -308,6 +308,7 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     });
 
     rainMesh = new THREE.LineSegments(geo, mat);
+    rainMesh.name = 'vc4-rain';
     rainMesh.frustumCulled = false;
     rainMesh.userData.velocities = velocities;
     rainMesh.userData.streakLen = streakLen;
@@ -382,6 +383,7 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     });
 
     snowMesh = new THREE.Points(geo, mat);
+    snowMesh.name = 'vc4-snow';
     snowMesh.frustumCulled = false;
     snowMesh.userData.speeds = speeds;
     snowMesh.userData.seeds = seeds;
@@ -516,11 +518,22 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   }
 
   // ── 每帧渲染 tick ──
-  function tick(dt, activeCam) {
+  // animate=false（stale/disconnected/unknown，R5）：雨/雪粒子
+  // 与闪电是时间驱动动画，非动画态冻结隐藏，不给最后已知画面
+  // 加假活的天气动感；天空/雾等静态环境保留。
+  function tick(dt, activeCam, animate = true) {
     if (activeCam && _camera !== activeCam) {
       _camera = activeCam;
     }
-    const delta = dt || 0.016;
+    if (rainMesh) {
+      rainMesh.visible = animate !== false;
+      rainMesh.userData.frozenHidden = animate === false;
+    }
+    if (snowMesh) {
+      snowMesh.visible = animate !== false;
+      snowMesh.userData.frozenHidden = animate === false;
+    }
+    const delta = animate === false ? 0 : (dt || 0.016);
     _elapsedTime += delta;
     skyMat.uniforms.uTime.value = _elapsedTime;
 

@@ -124,16 +124,21 @@ export function createLabelView(scene) {
   // 位姿会隐藏车体（V-C3 硬口径），旧 ego 标签于是浮空无归属。
   // 非动画态在 ego 最后已知位姿画地面足迹框+标签+引导线同生
   // 共死，显式表明「这是最后已知位置」而非假装车还在实时画面。
-  const _egoFootPos = new Float32Array(8 * 3);
+  // R5 锚点形态：旧 1px 线框矩形在 1920/900 双尺寸都看不清
+  // 归属与朝向。改为车体尺寸地面板（半透明填充）+ 粗边框带 +
+  // 车头方向箭头（chevron）+ 四角刻度，一眼认「最后已知自车
+  // 在这、朝这个方向」；heading 缺失不画箭头不编造方向。
+  // 三角形顶点预算：板 6 + 边框带 24 + 箭头 9 + 角刻度 24。
+  const _egoFootPos = new Float32Array(96 * 3);
   const _egoFootGeo = new THREE.BufferGeometry();
   _egoFootGeo.setAttribute('position',
     new THREE.BufferAttribute(_egoFootPos, 3));
   _egoFootGeo.setDrawRange(0, 0);
-  const _egoFootMat = new THREE.LineBasicMaterial({
+  const _egoFootMat = new THREE.MeshBasicMaterial({
     color: SCENE.labelTintStale, transparent: true, opacity: 0.92,
-    depthTest: true, depthWrite: false,
+    depthTest: true, depthWrite: false, side: THREE.DoubleSide,
   });
-  const _egoFootprint = new THREE.LineSegments(_egoFootGeo, _egoFootMat);
+  const _egoFootprint = new THREE.Mesh(_egoFootGeo, _egoFootMat);
   _egoFootprint.name = 'vc4-ego-degraded-footprint';
   _egoFootprint.renderOrder = 28;
   _egoFootprint.frustumCulled = false;
@@ -141,9 +146,10 @@ export function createLabelView(scene) {
   labelGroup.add(_egoFootprint);
 
   function _ensureLabel(key, speed, secondary, primaryText = null) {
-    // 速度量化到 0.5 m/s 再换纹理，避免每帧重建 canvas。
+    // 速度量化到显示分辨率 0.1 m/s 再换纹理（R5：旧 0.5 量化
+    // 把衰减中的 0.3 显示成编造的 0.5 下限，与真值对不上）。
     // primaryText 非空时主文案替代速度（ego 标签速度单口径归 HUD）。
-    const speedKey = speed === null ? null : Math.round(speed * 2) / 2;
+    const speedKey = speed === null ? null : Math.round(speed * 10) / 10;
     const textKey = `${speedKey}|${secondary}|${primaryText || ''}`;
     let entry = _labelMap.get(key);
     if (!entry) {
@@ -192,6 +198,7 @@ export function createLabelView(scene) {
     _egoFootprint.visible = false;
     _egoFootGeo.setDrawRange(0, 0);
     labelGroup.userData.egoDegradedMarker = false;
+    labelGroup.userData.egoAnchor = null;
     labelGroup.userData.labelCount = 0;
     labelGroup.userData.npcLabelCount = 0;
     labelGroup.userData.egoLabel = false;
@@ -280,32 +287,71 @@ export function createLabelView(scene) {
       leaderEnds.push(_place(entry, egoX, egoY,
         egoZ, ego.height, 0, offX, offY,
         LABEL_SCALE_EGO, pres, LABEL_LIFT_EGO, true));
-      // 降级足迹与标签同生共死（见创建处注释）。
+      // 降级锚点与标签同生共死（见创建处注释，R5 形态升级）。
       const degraded = !pres.animate;
       _egoFootprint.visible = degraded;
       if (degraded) {
-        const halfL = dimensionOr(ego.length, 4.6, 6.5) * 0.5;
-        const halfW = dimensionOr(ego.width, 2.0, 3.0) * 0.5;
-        const [hfx, hfy] = heading !== null
-          ? forwardENU(heading) : [1, 0];
-        const corners = [
-          [halfL, -halfW], [halfL, halfW],
-          [-halfL, halfW], [-halfL, -halfW],
-        ].map(([fo, ro]) => worldToThree(
+        const egoLen = dimensionOr(ego.length, 4.6, 6.5);
+        const egoWid = dimensionOr(ego.width, 2.0, 3.0);
+        const halfL = egoLen * 0.5;
+        const halfW = egoWid * 0.5;
+        const headingKnown = heading !== null;
+        const [hfx, hfy] = headingKnown ? forwardENU(heading) : [1, 0];
+        // 局部 (前向, 右向) -> ENU -> THREE；板面略抬离地防 z-fight
+        const pt = (fo, ro, lift = 0.16) => worldToThree(
           egoX + fo * hfx - ro * hfy,
-          egoY + fo * hfy + ro * hfx, egoZ + 0.14));
-        const order = [0, 1, 1, 2, 2, 3, 3, 0];
-        order.forEach((ci, i) => {
-          _egoFootPos[i * 3] = corners[ci][0];
-          _egoFootPos[i * 3 + 1] = corners[ci][1];
-          _egoFootPos[i * 3 + 2] = corners[ci][2];
-        });
+          egoY + fo * hfy + ro * hfx, egoZ + lift);
+        let vc = 0;
+        const tri = (a, b, c) => {
+          for (const q of [a, b, c]) {
+            _egoFootPos[vc++] = q[0]; _egoFootPos[vc++] = q[1];
+            _egoFootPos[vc++] = q[2];
+          }
+        };
+        const quad = (a, b, c, d) => { tri(a, b, c); tri(a, c, d); };
+        // 地面板（车体真实长宽）
+        quad(pt(halfL, -halfW), pt(halfL, halfW),
+          pt(-halfL, halfW), pt(-halfL, -halfW));
+        // 粗边框带（0.22m 宽，1920/900 都可辨认轮廓）
+        const bw = 0.22;
+        quad(pt(halfL + bw, -halfW - bw, 0.18), pt(halfL + bw, halfW + bw, 0.18),
+          pt(halfL, halfW, 0.18), pt(halfL, -halfW, 0.18));
+        quad(pt(-halfL, -halfW, 0.18), pt(-halfL, halfW, 0.18),
+          pt(-halfL - bw, halfW + bw, 0.18), pt(-halfL - bw, -halfW - bw, 0.18));
+        quad(pt(halfL, halfW, 0.18), pt(halfL + bw, halfW + bw, 0.18),
+          pt(-halfL - bw, halfW + bw, 0.18), pt(-halfL, halfW, 0.18));
+        quad(pt(-halfL, -halfW, 0.18), pt(-halfL - bw, -halfW - bw, 0.18),
+          pt(halfL + bw, -halfW - bw, 0.18), pt(halfL, -halfW, 0.18));
+        // 车头方向箭头：板面前端 chevron + 箭杆，heading 缺失不画
+        if (headingKnown) {
+          const tip = pt(halfL + 2.3, 0, 0.20);
+          // 方向引导线：箭杆从板内延伸到车头前方 2.3m，
+          // 与 EGO 标签同向，朝向一眼认（R5）。
+          quad(pt(halfL - 1.2, -0.16, 0.20), pt(halfL - 1.2, 0.16, 0.20),
+            pt(halfL + 1.55, 0.16, 0.20), pt(halfL + 1.55, -0.16, 0.20));
+          tri(pt(halfL + 1.45, -0.72, 0.20), pt(halfL + 1.45, 0.72, 0.20), tip);
+          tri(pt(halfL + 1.45, 0.72, 0.20), pt(halfL + 1.45, -0.72, 0.20), tip);
+        }
+        // 四角刻度（L 形外扩，锚点边界一眼认）
+        for (const [sf, sr] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+          const cf = sf * (halfL + 0.45); const cr = sr * (halfW + 0.45);
+          quad(pt(cf, cr, 0.19), pt(cf - sf * 0.85, cr, 0.19),
+            pt(cf - sf * 0.85, cr - sr * 0.18, 0.19), pt(cf, cr - sr * 0.18, 0.19));
+          quad(pt(cf, cr, 0.19), pt(cf, cr - sr * 0.85, 0.19),
+            pt(cf - sf * 0.18, cr - sr * 0.85, 0.19), pt(cf - sf * 0.18, cr, 0.19));
+        }
         _egoFootGeo.attributes.position.needsUpdate = true;
-        _egoFootGeo.setDrawRange(0, 8);
+        _egoFootGeo.setDrawRange(0, vc / 3);
         _egoFootMat.color.setHex(TINT_BY_STATE[pres.state]);
-        _egoFootMat.opacity = 0.92;
+        _egoFootMat.opacity = 0.62;
+        labelGroup.userData.egoAnchor = {
+          length: egoLen, width: egoWid, headingKnown,
+          heading: headingKnown ? heading : null,
+          plate: true, arrow: headingKnown, verts: vc / 3,
+        };
       } else {
         _egoFootGeo.setDrawRange(0, 0);
+        labelGroup.userData.egoAnchor = null;
       }
       labelGroup.userData.egoDegradedMarker = degraded;
       if (entry.backing) {
@@ -323,6 +369,7 @@ export function createLabelView(scene) {
       _egoFootprint.visible = false;
       _egoFootGeo.setDrawRange(0, 0);
       labelGroup.userData.egoDegradedMarker = false;
+      labelGroup.userData.egoAnchor = null;
     }
     // 候选 = 真值 entities 优先 + 感知 perceived 补位（有界抽样后
     // 交 selectLabels 去重/限量/避让）；感知目标同样有标签可读，
@@ -341,7 +388,15 @@ export function createLabelView(scene) {
       const key = `${sel.kind}:${sel.ent.id}`;
       active.add(key);
       npcCount++;
-      const entry = _ensureLabel(key, sel.speed, sel.secondary);
+      // stale 速度口径（R5）：非动画态显帧真值最后已知速度
+      // （frameSpeed，导演生产写入），不显死推算衰减值、不编
+      // 0.5 下限；无最后已知显 —（speed=null，纹理画 — m/s）。
+      const dispSpeed = pres.animate ? sel.speed : sel.frameSpeed;
+      const speedSource = pres.animate ? 'live'
+        : (dispSpeed !== null && dispSpeed !== undefined
+          ? 'lastKnown' : 'missing');
+      const entry = _ensureLabel(key,
+        dispSpeed === undefined ? null : dispSpeed, sel.secondary);
       // 标签 z 走路高（R3）：ent.z 缺失时按 roadHeightAt 落路面，
       // 不再默认 0 埋进坡道/高架下。距离补偿守最小可读像素。
       const entZ = sel.z ?? roadHeightAt(store, sel.x, sel.y,
@@ -356,8 +411,11 @@ export function createLabelView(scene) {
         entry.backing.material.color.setHex(SCENE.labelBacking);
       }
       entry.sprite.userData.vc4 = {
-        key, speed: sel.speed, secondary: sel.secondary,
+        key, speed: dispSpeed === undefined ? null : dispSpeed,
+        speedSource, secondary: sel.secondary,
         dist: sel.dist, tier: sel.tier, scale: entry.sprite.scale.x,
+        sideTier: sel.sideTier, liftTier: sel.liftTier,
+        xOffset: sel.xOffset, yOffset: sel.yOffset, yLift: sel.yLift,
       };
       probeLabels.push(entry.sprite.userData.vc4);
     }

@@ -68,10 +68,10 @@ const PRED_LIFT_M = 0.175;         // 高于全部道路标线(<=0.17m)，杜绝
 // 次模态概率门限在 PerceptionState.rankPredictionBranches 单处判读
 // R4 1920 预测存在感：旧宽 0.38/0.22 在真链图几乎看不见、
 // 更无法指认归属哪辆车；加宽+起点 flare 锚定目标车尾。
-const PRIMARY_WIDTH_START = 0.64;
-const PRIMARY_WIDTH_END = 0.38;
-const SECONDARY_WIDTH_START = 0.44;
-const SECONDARY_WIDTH_END = 0.26;
+const PRIMARY_WIDTH_START = 0.88;
+const PRIMARY_WIDTH_END = 0.50;
+const SECONDARY_WIDTH_START = 0.60;
+const SECONDARY_WIDTH_END = 0.36;
 const BEV_PRED_WIDTH_SCALE = 1.8;
 const MAX_PRED_VERTS = 4096;
 const MAX_PRED_INDICES = 12288;
@@ -82,6 +82,17 @@ const PREDICTION_COLORS = {
   cut_in_right: SCENE.predCutIn,
   yield_decel: SCENE.predYield,
   default: SCENE.predDefault,
+};
+
+// 模态形态拉开（R5 1920 可指认）：颜色之外形态也分——
+// lane_keep 实心宽带、cut_in 齿状宽窄交替、yield 横纹分段、
+// 次模态虚线间断。只靠颜色在去饱和 stale/小窗下分不开。
+const PREDICTION_STYLE = {
+  lane_keep: { form: 'solid', widthMul: 1.15 },
+  cut_in_left: { form: 'chevron', widthMul: 1.0 },
+  cut_in_right: { form: 'chevron', widthMul: 1.0 },
+  yield_decel: { form: 'banded', widthMul: 0.85 },
+  default: { form: 'solid', widthMul: 0.9 },
 };
 
 const _hexToRgb01 = hexToRgb01;
@@ -454,12 +465,16 @@ export function createPerceptionView(scene) {
   predMesh.frustumCulled = false;
   predGroup.add(predMesh);
 
-  function _clearPredictions() {
+  function _clearPredictions(store, pres) {
     predGeo.setDrawRange(0, 0);
     predMesh.userData.branchCount = 0;
     predMesh.userData.targetCount = 0;
     predMesh.userData.branchVerts = 0;
     predMesh.userData.targets = [];
+    // 清残影也刷新帧绑定（R5）：无预测帧不许探针停在旧 frameId。
+    if (store && pres) {
+      Object.assign(predMesh.userData, frameBindingOf(store, pres));
+    }
   }
 
   function _entityIndex(store) {
@@ -623,7 +638,7 @@ export function createPerceptionView(scene) {
     const showPred = !store.layerVisibility || store.layerVisibility.predictions !== false;
     if (!showPred || !Array.isArray(store.predictions) || store.predictions.length === 0) {
       predGroup.visible = false;
-      _clearPredictions();
+      _clearPredictions(store, pres);
       return;
     }
     predGroup.visible = true;
@@ -706,8 +721,11 @@ export function createPerceptionView(scene) {
         const [baseR, baseG, baseB] = desaturateRgb(
           _hexToRgb01(hex), pres.saturation);
 
-        const wStart = (isPrimary ? PRIMARY_WIDTH_START : SECONDARY_WIDTH_START) * wScale;
-        const wEnd = (isPrimary ? PRIMARY_WIDTH_END : SECONDARY_WIDTH_END) * wScale;
+        const style = PREDICTION_STYLE[mode] || PREDICTION_STYLE.default;
+        const wStart = (isPrimary ? PRIMARY_WIDTH_START : SECONDARY_WIDTH_START)
+          * wScale * style.widthMul;
+        const wEnd = (isPrimary ? PRIMARY_WIDTH_END : SECONDARY_WIDTH_END)
+          * wScale * style.widthMul;
         const probTerm = probVal === null ? 0.14 : 0.28 * Math.max(0.1, probVal);
         // stale 可读下限（R4）：预测丝带不随 pres.opacity 沉没。
         const alphaStart = readableOpacity(
@@ -721,7 +739,13 @@ export function createPerceptionView(scene) {
           objectId: pred.object_id ?? pred.id ?? null,
           matchedId: matchedEnt ? (matchedEnt.id ?? null) : null,
           mode: String(mode), prob: probVal, primary: isPrimary,
-          verts: n * 2,
+          verts: n * 2, form: style.form,
+          // 根部锚定距：丝带起点到匹配目标中心的距离，
+          // 归属可对账（起点应贴目标车尾附近）。
+          rootDistM: matchedEnt
+            ? Math.hypot(pts[0].x - (finiteOrNull(matchedEnt.x) ?? pts[0].x),
+              pts[0].z - (-(finiteOrNull(matchedEnt.y) ?? -pts[0].z)))
+            : null,
         });
 
         const baseVert = vCursor;
@@ -735,6 +759,12 @@ export function createPerceptionView(scene) {
 
           const u = i / (n - 1);
           let width = wStart + (wEnd - wStart) * u;
+          // 形态调制（R5）：chevron 齿状、banded 横纹收窄
+          if (style.form === 'chevron') {
+            width *= 0.72 + 0.55 * Math.abs(((u * 7) % 1) * 2 - 1);
+          } else if (style.form === 'banded') {
+            width *= ((u * 9) % 1) < 0.55 ? 1.0 : 0.45;
+          }
           // 起点 flare 锚定归属（R4）：丝带根部加宽贴目标车尾，
           // 多目标同框时一眼看出哪条丝带从哪辆车发出。
           if (u < 0.08) width *= 1 + 0.9 * (1 - u / 0.08);
@@ -755,7 +785,15 @@ export function createPerceptionView(scene) {
           const cr = Math.min(1.0, baseR + glowBoost);
           const cg = Math.min(1.0, baseG + glowBoost);
           const cb = Math.min(1.0, baseB + glowBoost);
-          const alpha = alphaStart * (1.0 - u * 0.90) + alphaEnd * (u * 0.90);
+          let alpha = alphaStart * (1.0 - u * 0.90) + alphaEnd * (u * 0.90);
+          // 次模态虚线间断（R5）：与主模态实心带一眼分开；
+          // 根部 8% 保持实心锚定归属不被虚线吃掉。
+          if (!isPrimary && u > 0.08 && ((u * 10) % 1) > 0.62) {
+            alpha *= 0.12;
+          }
+          if (style.form === 'banded' && ((u * 9) % 1) >= 0.55) {
+            alpha *= 0.55;
+          }
 
           const vp = vCursor * 3;
           const vc = vCursor * 4;
@@ -969,7 +1007,8 @@ export function createPerceptionView(scene) {
 
     if (egoX === null || egoY === null || !showPerc) {
       // ego 缺失/无效：预测丝带一并清掉，不留上一帧残影假活。
-      _clearPredictions();
+      _clearPredictions(store, pres);
+      Object.assign(boxMesh.userData, frameBindingOf(store, pres));
       predGroup.visible = false;
       boxMesh.visible = false;
       wireMesh.visible = false;

@@ -93,16 +93,46 @@ export function isParked(ent) {
  * 截图 probe 同一次 evaluate 读横幅/HUD/各面探针做同帧对账，
  * 不许横幅说 stale、探针是上一帧 live 的拼凑证据。
  */
-export function frameBindingOf(store, pres) {
-  let frameId = null;
-  if (store && typeof store === 'object') {
-    for (const k of ['frame_id', 'frameId', 't_us', 'seq']) {
-      const v = store[k];
-      if (typeof v === 'number' && Number.isFinite(v)) { frameId = v; break; }
-      if (typeof v === 'string' && v.trim() !== '') { frameId = v.trim(); break; }
-    }
+export function validFrameId(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  return null;
+}
+
+/**
+ * 真帧标识单处判读（R5）：生产路径 SceneDirector.update 把后端
+ * scene.t_us（或 frame_id）写入 store.frameId，五面探针/横幅/HUD
+ * DOM dataset 全读这一处同值；旧 R4 只读 store 上从未被生产写入
+ * 的字段，探针 frameId 恒 null 假绑定。无真帧标识返回 null，
+ * 不编造序号冒充同帧证据。
+ */
+export function frameIdOf(store) {
+  if (!store || typeof store !== 'object') return null;
+  for (const k of ['frameId', 'frame_id', 't_us', 'seq']) {
+    const v = validFrameId(store[k]);
+    if (v !== null) return v;
   }
-  return { freshness: pres ? pres.state : 'unknown', frameId };
+  return null;
+}
+
+/** 从后端帧提取真帧标识（导演生产写入用）：scene.t_us 优先。 */
+export function frameIdFromFrame(frame, topoData) {
+  const candidates = [
+    frame && frame.t_us, frame && frame.frame_id, frame && frame.frameId,
+    topoData && topoData.t_us,
+    topoData && topoData.metrics && topoData.metrics.t_us,
+    topoData && topoData.metrics && topoData.metrics.scene
+      && topoData.metrics.scene.t_us,
+  ];
+  for (const c of candidates) {
+    const v = validFrameId(c);
+    if (v !== null) return v;
+  }
+  return null;
+}
+
+export function frameBindingOf(store, pres) {
+  return { freshness: pres ? pres.state : 'unknown', frameId: frameIdOf(store) };
 }
 
 /** 可读下限（R4）：降级靠去饱和+横幅+冻结表达，框/轨迹/预测的
@@ -364,7 +394,9 @@ export function labelSpeedOf(ent) {
   if (rawDirect !== null && rawDirect >= LABEL_SPEED_MIN
       && rawDirect <= LABEL_SPEED_MAX) return rawDirect;
   const vel = velocityVectorOf(ent);
-  if (!vel) return clampLabelSpeed(ent.speed);
+  // 腐蚀 speed 回 null（R5 P2）：9999/-9999 无合法向量时旧实现
+  // 钳成 80/-30 编造速度挂标签；域外即缺失，不显示假数值。
+  if (!vel) return null;
   const heading = finiteOrNull(ent.heading);
   if (heading === null || vel.speed < 1e-6) return clampLabelSpeed(vel.speed);
   const [hfx, hfy] = forwardENU(heading);
@@ -406,13 +438,14 @@ function _labelPriority(ent, dist) {
 
 /** 次级文本：ai_state（真实）> 类型+置信度 > 类型。截断防溢出纹理。 */
 export function labelSecondary(ent, tier, dist = null) {
+  void dist; // R5 起次级全文不按距离截断，参数保留兼容调用方
   if (tier !== 'full') return '';
   const state = typeof ent.ai_state === 'string' ? ent.ai_state.trim() : '';
-  // 36-40m 次级可读或诚实降档（R4）：远距长次级文案缩短到
-  // 7 字内保字号，不把 10 字小字硬塞进远处标签假装可读。
-  const maxLen = (dist !== null && dist > 34) ? 7 : 10;
-  if (state) return state.length > maxLen
-    ? `${state.slice(0, maxLen - 1)}…` : state;
+  // 次级不截断（R5）：R4 远距把长次级文案截到 7 字加省略号，
+  // 密帧/远距下状态信息被吃掉还像真值。全文保留（仅 48 字
+  // 安全上限防纹理爆炸），可读性由纹理自适应字号+距离补偿
+  // 尺度守，不靠截断假装可读。
+  if (state) return state.length > 48 ? state.slice(0, 48) : state;
   const conf = confidenceOf(ent);
   const type = entityKindOf(ent);
   if (conf !== null) return `${type} ${Math.round(conf * 100)}%`.trim();
@@ -430,7 +463,11 @@ export function selectLabels(entities, ego) {
   const ex = ego ? finiteOrNull(ego.x) : null;
   const ey = ego ? finiteOrNull(ego.y) : null;
   const egoKnown = ex !== null && ey !== null;
-  const egoZ = ego ? finiteOrNull(ego.z) : null;
+  // z 参考校验（R5 P2）：ego z 本身先过绝对高程域，腐蚀参考
+  // （9999/-9999）不许把合法 NPC z 判成离谱、或放行腐蚀 z。
+  const egoZRaw = ego ? finiteOrNull(ego.z) : null;
+  const egoZ = (egoZRaw !== null && egoZRaw >= -50 && egoZRaw <= 300)
+    ? egoZRaw : null;
   const cands = [];
   const seen = new Set();
   for (const item of boundedSample(entities, MAX_SCAN_LABELS)) {
@@ -465,13 +502,19 @@ export function selectLabels(entities, ego) {
     // 标签 z 域校验（R4）：与 ego 高差 >12m 或绝对高程离谱的
     // z 是腐蚀值，置 null 走路高回退，不许标签飘上天/埋地下。
     let z = finiteOrNull(ent.z);
-    if (z !== null && ((egoZ !== null && Math.abs(z - egoZ) > 12)
-        || (egoZ === null && (z < -50 || z > 300)))) z = null;
+    if (z !== null && (z < -50 || z > 300
+        || (egoZ !== null && Math.abs(z - egoZ) > 12))) z = null;
+    const heightRaw = finiteOrNull(ent.height);
     cands.push({
       ent, x, y, dist, speed, tier, vulnerable, kind: type,
       _labelSource: labelSource || null,
       z,
-      height: finiteOrNull(ent.height),
+      // 帧真值速度（导演生产写入 frameSpeed）：stale 标签显
+      // 最后已知真值，不显死推算衰减值（R5）。
+      frameSpeed: labelSpeedOf({ speed: ent.frameSpeed,
+        vx: ent.vx, vy: ent.vy, heading: ent.heading }),
+      height: (heightRaw !== null && heightRaw > 0 && heightRaw <= 12)
+        ? heightRaw : null,
       prio: _labelPriority(ent, dist),
     });
   }
@@ -512,7 +555,6 @@ export function selectLabels(entities, ego) {
   // ego 纳入避让：自车标签占位，贴着 ego 的 NPC 标签抬高/横移，
   // 不与 ego 标签在屏幕上糊成一团（世界距避让是投影重叠的缓解层）。
   const placed = [];
-  const obstacles = egoKnown ? [{ x: ex, y: ey }] : [];
   // 屏幕空间避让（R4）：世界距不近但同方位角排队的目标（同车道
   // 前后车）投影重叠糊团，旧世界距避让看不见。按标签角宽估算
   // 投影重叠：角距 < 两标签半角宽和即视为屏幕邻居，抬高/横移
@@ -528,49 +570,121 @@ export function selectLabels(entities, ego) {
   const halfAngleOf = (dist, tier) => {
     if (dist === null) return 0;
     const baseW = tier === 'full' ? 3.6 : 3.0;
-    const w = baseW * labelScaleFactor(dist) * 0.82;
+    const w = baseW * labelScaleFactor(dist) * 0.62; // 文字区约占精灵宽六成
     return Math.atan((w / 2) / (dist + 11));
+  };
+  // 屏幕空间贪心避让（R5 密帧）：旧实现只按拥挤计数交替横移
+  // 一档，同车道排队/密帧下多张标签仍投影重叠糊团。现在对每张
+  // 候选试 (横移档 × 抬高档) 组合，按与已放置标签（含 ego 占位）
+  // 的角重叠量选最小者；横移/抬高量随距离放大守屏幕位移。
+  // 仍重叠严重且非豁免的低优先级标签才丢弃，不硬叠。
+  const placedMeta = [];
+  if (egoKnown) {
+    placedMeta.push({ x: ex, y: ey, dist: 0, tier: 'ego',
+      xOffset: 0, yOffset: 0, yLift: 0, isEgo: true });
+  }
+  const overlapScore = (c, xOff, yOff, lift) => {
+    if (!egoKnown || c.dist === null) {
+      let sc = 0;
+      for (const p of placedMeta) {
+        const d = Math.hypot(c.x + xOff - (p.x + p.xOffset),
+          c.y + yOff - (p.y + p.yOffset));
+        if (d < LABEL_CROWD_DIST_M) sc += (LABEL_CROWD_DIST_M - d);
+      }
+      return sc;
+    }
+    // 标签中心相对 ego 的方位/俯仰角（小角近似，横移垂向分量
+    // 与抬高分别映射到水平/垂直角位移）。
+    const dx = c.x - ex; const dy = c.y - ey;
+    const len = Math.hypot(dx, dy) || 1;
+    const perpX = -dy / len; const perpY = dx / len;
+    const sideM = xOff * perpX + yOff * perpY;
+    const range = c.dist + 11;
+    const az = Math.atan(sideM / range);
+    // 基础俯仰：尾随相机高于标签，同方位不同距离的标签在
+    // 屏幕上天然纵向分离，模型须计入否则密帧误判全重叠。
+    const el = Math.atan((lift - 2.5) / range);
+    const halfW = halfAngleOf(c.dist, c.tier);
+    const halfH = halfW * 0.30;
+    let score = 0;
+    for (const p of placedMeta) {
+      if (p.dist === null) continue;
+      const pdx = p.x - ex; const pdy = p.y - ey;
+      const plen = Math.hypot(pdx, pdy) || 1;
+      const pSideM = p.xOffset * (-pdy / plen) + p.yOffset * (pdx / plen);
+      const pRange = (p.dist || 0) + 11;
+      // 两标签中心方位角差（点积 acos，坐标门禁禁裸 atan2 朝向）
+      const da = p.isEgo ? Math.abs(az)
+        : angleBetween(c, p);
+      const azDiff = Math.abs(da + az - Math.atan(pSideM / pRange));
+      const elDiff = Math.abs(el - Math.atan((p.yLift - 2.5) / pRange));
+      const pHalfW = p.isEgo ? 0.045 : halfAngleOf(p.dist, p.tier);
+      const pHalfH = pHalfW * 0.30;
+      const ox = (halfW + pHalfW) - azDiff;
+      const oy = (halfH + pHalfH) - elDiff;
+      if (ox > 0 && oy > 0) {
+        score += (ox * oy) / Math.max(1e-9, halfW * halfH) * 0.25;
+      }
+      // 世界距过近额外惩罚（近处标签物理重叠）
+      const wd = Math.hypot(c.x + xOff - (p.x + p.xOffset),
+        c.y + yOff - (p.y + p.yOffset));
+      if (wd < LABEL_CROWD_DIST_M) score += (LABEL_CROWD_DIST_M - wd) * 0.5;
+    }
+    return score;
   };
   for (const c of cands) {
     if (placed.length >= MAX_LABELS) break;
     let neighbours = 0;
-    let screenNeighbours = 0;
     for (const p of placed) {
       if (Math.hypot(c.x - p.x, c.y - p.y) < LABEL_CROWD_DIST_M) neighbours++;
       else if (egoKnown && c.dist !== null && p.dist !== null
           && c.dist > 6 && p.dist > 6) {
         const da = angleBetween(c, p);
         if (da < (halfAngleOf(c.dist, c.tier)
-            + halfAngleOf(p.dist, p.tier)) * 0.92) screenNeighbours++;
+            + halfAngleOf(p.dist, p.tier)) * 0.92) neighbours++;
       }
     }
-    neighbours += screenNeighbours;
-    let egoNeighbour = 0;
-    for (const o of obstacles) {
-      if (Math.hypot(c.x - o.x, c.y - o.y) < LABEL_CROWD_DIST_M) egoNeighbour++;
-    }
-    const crowd = neighbours + egoNeighbour;
-    // 拥挤丢弃：第三个挤在同一团里的低优先级标签只会糊团；
-    // 近处弱势者豁免但有上限（同团最多 MAX_CROWD_CLUSTER 张），
-    // 豁免不是无限叠标签的通行证。
     const exempt = c.vulnerable && c.dist !== null && c.dist <= 18;
-    if (neighbours >= 2 && !(exempt && neighbours < MAX_CROWD_CLUSTER)) continue;
-    // 横移错开：沿 ego→实体方向的垂线交替偏移，缓解屏幕投影重叠；
-    // 距离 unknown 时沿 +x 垂线（+y）偏移。偏移有界，不漂离实体。
-    let xOffset = 0;
-    let yOffset = 0;
-    if (crowd > 0) {
-      const dx = egoKnown ? c.x - ex : 1;
-      const dy = egoKnown ? c.y - ey : 0;
-      const len = Math.hypot(dx, dy) || 1;
-      const side = crowd % 2 === 1 ? 1 : -1;
-      const distBoost = c.dist === null ? 1
-        : Math.max(1, Math.min(2.2, (c.dist + 11) / 24));
-      const mag = Math.min(3.4, 0.9 * Math.ceil(crowd / 2) * distBoost);
-      xOffset = (-dy / len) * side * mag;
-      yOffset = (dx / len) * side * mag;
+    // 试位：横移 0/±1/±2 档 × 抬高 0..3 档，选重叠最小；
+    // 同分偏好小偏移（不漂离实体）。
+    const dx = egoKnown ? c.x - ex : 1;
+    const dy = egoKnown ? c.y - ey : 0;
+    const len = Math.hypot(dx, dy) || 1;
+    const perpX = -dy / len; const perpY = dx / len;
+    const distBoost = c.dist === null ? 1
+      : Math.max(1, Math.min(2.6, (c.dist + 11) / 20));
+    const sideStep = 1.1 * distBoost;
+    const liftStep = 0.85 * Math.max(1, Math.min(2.0,
+      c.dist === null ? 1 : (c.dist + 11) / 26));
+    let best = null;
+    for (const sideTier of [0, 1, -1, 2, -2]) {
+      for (let liftTier = 0; liftTier <= 3; liftTier++) {
+        const xOff = perpX * sideTier * sideStep;
+        const yOff = perpY * sideTier * sideStep;
+        const lift = liftTier * liftStep;
+        const score = overlapScore(c, xOff, yOff, lift)
+          + Math.abs(sideTier) * 0.02 + liftTier * 0.02;
+        if (!best || score < best.score) {
+          best = { score, xOff, yOff, lift, sideTier, liftTier };
+        }
+      }
     }
-    placed.push({
+    // 丢弃口径：试遍档位仍严重重叠（score 高）且同团已挤，
+    // 低优先级不硬叠；豁免弱势者上限 MAX_CROWD_CLUSTER。
+    if (best.score > 1.4 && neighbours >= 2
+        && !(exempt && neighbours < MAX_CROWD_CLUSTER)) continue;
+    // 同点糊团（世界距 <3.2m 的邻居 >=2）归属本身含糊，
+    // 避让档位救不回指认，丢低优先级；同车道排队（世界距
+    // 不近、仅投影重叠）靠档位避让保留，不误杀密帧。
+    let worldNeighbours = 0;
+    for (const p of placed) {
+      if (Math.hypot(c.x - p.x, c.y - p.y) < LABEL_CROWD_DIST_M) {
+        worldNeighbours++;
+      }
+    }
+    if (worldNeighbours >= 2 && best.score > 0.30
+        && !(exempt && worldNeighbours < MAX_CROWD_CLUSTER)) continue;
+    const entry = {
       ent: c.ent,
       kind: c.kind,
       x: c.x,
@@ -579,14 +693,23 @@ export function selectLabels(entities, ego) {
       height: c.height,
       dist: c.dist,
       tier: c.tier,
-      scaleFactor: labelScaleFactor(c.dist),
-      yLift: Math.min(crowd, 3) * 0.55
-        * (c.dist === null ? 1 : Math.max(1, Math.min(1.8, (c.dist + 11) / 30))),
-      xOffset,
-      yOffset,
+      // 密帧收缩（R5）：同屏标签多时世界尺度收一档防糊团，
+      // 次级全文靠纹理自适应字号，不靠截断。
+      scaleFactor: labelScaleFactor(c.dist)
+        * (neighbours >= 3 ? 0.78 : neighbours >= 1 ? 0.9 : 1),
+      yLift: best.lift,
+      xOffset: best.xOff,
+      yOffset: best.yOff,
+      sideTier: best.sideTier,
+      liftTier: best.liftTier,
+      overlapScore: best.score,
       speed: c.speed,
+      frameSpeed: c.frameSpeed,
       secondary: labelSecondary(c.ent, c.tier, c.dist),
-    });
+    };
+    placed.push(entry);
+    placedMeta.push({ x: c.x, y: c.y, dist: c.dist, tier: c.tier,
+      xOffset: best.xOff, yOffset: best.yOff, yLift: best.lift });
   }
   return placed;
 }

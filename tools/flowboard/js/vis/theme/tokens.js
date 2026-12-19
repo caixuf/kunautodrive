@@ -55,9 +55,9 @@ export const SCENE = {
   labelEgoBacking: 0x7dd3fc, // ego 标签底板染色（青，与 NPC 深底区分，一眼认自车）
   labelBacking: 0xffffff,    // NPC 标签底板原色（不染色）
   predLaneKeep: 0x00e676,     // 预测模态：车道保持（翡翠绿）
-  predCutIn: 0xff9100,        // 预测模态：切入告警（琥珀橙）
-  predYield: 0x2979ff,        // 预测模态：减速让行（蔚蓝）
-  predDefault: 0x00e5ff,      // 预测模态：默认（科技发光青）
+  predCutIn: 0xff2d78,        // 预测模态：切入告警（品红，与琥珀标签/橙切入翼拉开，R5）
+  predYield: 0x7c4dff,        // 预测模态：减速让行（紫罗兰，与青轨迹/蓝框拉开，R5）
+  predDefault: 0xf5f7fa,      // 预测模态：默认（近白，与青轨迹拉开，R5）
   brakeGlow: 0xff2200,        // 紧急制动尾光（亮红）
   hazardOrange: 0xff4400,     // 紧急双闪（橙红）
   hazardYellow: 0xffcc00,     // 紧急双闪（警示黄）

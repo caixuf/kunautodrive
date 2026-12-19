@@ -61,6 +61,10 @@ export class SceneStore {
     // 默认 'unknown'：无新鲜度信号不许假装 live（R2）。展厅/地图预览等
     // 离线页须显式声明 body[data-freshness=demo]，主应用由 app.js 判读写入。
     this.freshness = 'unknown';
+    // 真帧标识（R5）：SceneDirector.update 从后端 scene.t_us
+    // 生产写入，五面探针/横幅/HUD 同读此值做同帧对账；
+    // 无真帧为 null，不编造序号。
+    this.frameId = null;
     this.worldDiagnostics = null;   // layout.diagnostics（warnings/dropped），诊断徽标消费
     this.worldLayoutSource = '';    // authoritative 标记（world_engine / world_compiler_fallback）
     this.worldLayoutRequestedHash = ''; // 本帧请求的权威 hash（fetch 错误按 hash 过滤）
@@ -81,6 +85,7 @@ export class SceneStore {
     this.worldLayoutRequestedHash = '';
     this.workerTopology = null;
     this.freshness = 'unknown';
+    this.frameId = null;
     this.predictions = [];
     this.frictionZones = [];
     this.parkingGoal = null;

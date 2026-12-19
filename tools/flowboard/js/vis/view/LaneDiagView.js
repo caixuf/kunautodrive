@@ -35,14 +35,15 @@ const MAX_LINES  = 16;    // 单类最多画多少条（防止异常数据把场
 const MAX_POINTS_PER_LINE = 512; // 单线点数上限（超量等距抽样）
 const DASH_SIZE  = 1.4;
 const DASH_GAP   = 1.0;
-const MAX_SCAN_KEYS = 32;        // lane_data 键扫描上限
+const MAX_SCAN_KEYS = 512;       // lane_data 键扫描上限（R5：旧 32 键前全无效时漏掉后面有效线；512 仍有界，空键廉价跳过）
 const MAX_SCAN_LANES = 64;       // 单键 lanes 扫描上限
 const MAX_SCAN_BOUNDARIES = 64;  // 感知边界扫描上限（画出仍 <= MAX_LINES）
 const MAX_SCAN_REF_POINTS = 512;  // 规划参考线画出点上限（与单线一致）
-// 签名口径（R3）：只哈希实际画出的线（每类 ≤16 条）的全部画出点，
-// 键/车道/边界迭代全部有界截断——200k 键的 lane_data 不许把
-// 每帧签名拖成 O(n) 全量枚举。未画出（未采样/超限）点的变化
-// 不触发重建，因为画面本就不变。
+// 签名口径（R3/R5）：只哈希实际画出的线（每类 ≤16 条）的全部
+// 画出点，键/车道/边界迭代全部有界截断——200k 键的 lane_data
+// 不许把每帧签名拖成 O(n) 全量枚举。未画出（未采样/超限）点
+// 的变化不触发重建，因为画面本就不变。哈希是概率判等（双
+// 32 位累加器，碰撞概率极低但非数学必然，措辞不夸大）。
 
 export function createLaneDiagView(scene) {
   const group = new THREE.Group();
@@ -298,11 +299,23 @@ export function createLaneDiagView(scene) {
     };
   }
 
-  /** 数据签名（R3 有界全覆盖）：采集与绘制同源，只哈希实际画出
-   * 的线（每类 ≤16 条）全部画出点；键迭代 for-in 早停有界，
-   * 200k 键不全量枚举。任一画出几何变化签名必变；未画出点
-   * 变化不重建（画面不变）。perceivedLanes 存在但 frame_id
-   * 缺失时不信任缓存，逐帧强制重建。 */
+  /** 数据签名（R3 有界全覆盖，R5 双哈希）：采集与绘制同源，
+   * 只哈希实际画出的线（每类 ≤16 条）全部画出点；键迭代
+   * for-in 早停有界，200k 键不全量枚举。画出几何变化时签名
+   * 以极高概率变化（双累加器碰撞可忽略，非必然保证）；未画
+   * 出点变化不重建（画面不变）。perceivedLanes 存在但
+   * frame_id 缺失时不信任缓存，逐帧强制重建。 */
+  function _hashNodes2(nodes, h) {
+    h = _mixTag(h, 31337, nodes.length);
+    for (const pt of nodes) {
+      const x = Array.isArray(pt) ? finiteOrNull(pt[0]) : null;
+      const y = Array.isArray(pt) ? finiteOrNull(pt[1]) : null;
+      h = (Math.imul(h, 65599) + (x === null ? 7919 : Math.round(x * 1000))) | 0;
+      h = (Math.imul(h, 65599) ^ (y === null ? 104729 : Math.round(y * 1000))) | 0;
+    }
+    return h;
+  }
+
   function _signature(store, pres, collected) {
     const pd = store.planningDebug || {};
     const lm = store.laneMatch || {};
@@ -333,8 +346,13 @@ export function createLaneDiagView(scene) {
     // roadHash 含 '|' 时旧 join 分区可被伪造碰撞。
     const enc = (v) => (v === null || v === undefined)
       ? 'null' : `${typeof v}:${String(v).length}:${String(v)}`;
+    let h2 = 424243;
+    if (collected.refNodes) h2 = _hashNodes2(collected.refNodes, h2);
+    lattice.lines.forEach((nodes) => { h2 = _hashNodes2(nodes, h2); });
+    if (lattice.centerNodes) h2 = _hashNodes2(lattice.centerNodes, h2);
+    collected.boundaries.forEach((nodes) => { h2 = _hashNodes2(nodes, h2); });
     return [
-      pres.state, h, lattice.kind,
+      pres.state, h, h2, lattice.kind,
       lattice.nLanes ?? 'na', lattice.laneW ?? 'na',
       lattice.edgeLanes ?? 'na', lattice.edgeLaneW ?? 'na',
       finiteOr(pd.target_lane_offset, 'na'), finiteOr(pd.ego_d, 'na'),
@@ -357,7 +375,15 @@ export function createLaneDiagView(scene) {
   }
 
   function update(store) {
-    if (!visible) return;
+    if (!visible) {
+      // 帧绑定探针每 tick 刷新（R5）：诊断层关闭/签名未变时
+      // 旧 userData 无 freshness/frameId，五面同帧对账缺一面。
+      if (store) {
+        group.userData.vc4 = { ...group.userData.vc4,
+          ...frameBindingOf(store, presentationOf(store)) };
+      }
+      return;
+    }
     if (!store) {
       // 空 store 清残留诊断线，不留上一帧几何假活。
       _releaseFrom(0);
@@ -367,7 +393,11 @@ export function createLaneDiagView(scene) {
     const pres = presentationOf(store);
     const collected = _collect(store);
     const sig = _signature(store, pres, collected);
-    if (sig === signature) return;
+    if (sig === signature) {
+      group.userData.vc4 = { ...group.userData.vc4,
+        ...frameBindingOf(store, pres) };
+      return;
+    }
     signature = sig;
     _rebuild(store, pres, collected);
   }

@@ -25,6 +25,7 @@ import { createConstructionView } from '../view/ConstructionView.js';
 import { createTreeView } from '../view/TreeView.js';
 import { createBuildingView } from '../view/BuildingView.js';
 import { createLabelView } from '../view/LabelView.js';
+import { frameIdFromFrame } from '../view/PerceptionState.js';
 import { createPerceptionView } from '../view/PerceptionView.js';
 import { createEffectView } from '../view/EffectView.js';
 import { createTrajectoryView } from '../view/TrajectoryView.js';
@@ -212,6 +213,10 @@ export function createSceneDirector(scene) {
     for (const w of v.warnings) _warnOnce(w.key, w.msg);
 
     const { frame, clean, skipRoad, skipEgo, skipEntities } = v;
+    // 真帧标识生产写入（R5）：后端 scene.t_us/frame_id 写进
+    // store.frameId，五面探针与横幅/HUD DOM 同读此值；本帧
+    // 无标识写 null，不沿用上一帧冒充同帧。
+    store.frameId = frameIdFromFrame(frame, topoData);
     let { rn } = v;
     if (Object.prototype.hasOwnProperty.call(frame, 'scenario_name')) {
       store.scenarioName = frame.scenario_name || '';
@@ -453,6 +458,10 @@ export function createSceneDirector(scene) {
         mapViewTargetY: e.map_view_target_y,
         mapViewTargetZ: e.map_view_target_z,
         ai_state: e.ai_state || e.ai || '',
+        // 帧真值速度（R5）：tick 死推算会覆盖 speed 为衰减值，
+        // stale HUD/标签显最后已知真值读 frameSpeed。
+        frameSpeed: Number.isFinite(e.speed) ? e.speed
+          : (Number.isFinite(e.spd) ? e.spd : null),
         _simX: newX,
         _visualX: newX,
         _wrapOffset: 0,
@@ -549,6 +558,8 @@ export function createSceneDirector(scene) {
           ...cleaned,
           heading: heading,
           speed: e.speed != null ? e.speed : (e.spd != null ? e.spd : speedFromVel),
+          frameSpeed: e.speed != null ? e.speed
+            : (e.spd != null ? e.spd : speedFromVel),
           length: rawLen,
           width: rawWid,
           height: rawH,
