@@ -405,7 +405,6 @@
         "vehicle/state",
         "road/geometry",
         "model_ota/active",
-        "sensor/lidar",
         "sensor/lidar_points",
         "sensor/camera"
       ],
