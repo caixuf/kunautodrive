@@ -1045,4 +1045,128 @@ ok('非demo onerror仍报断连crit',
   onerrorSrc.includes("level: 'crit'") &&
   onerrorSrc.includes('updateOnly: true'));
 
+// ── R8 必须改：别名子段段数封顶/空段洪水/emoji/2MB 有界提取 ──
+var segCount = function (d) { return d.split('；').length; };
+var hasLoneSurrogate = function (d) {
+  for (var i = 0; i < d.length; i++) {
+    var c = d.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF &&
+        !(d.charCodeAt(i + 1) >= 0xDC00 &&
+          d.charCodeAt(i + 1) <= 0xDFFF)) return true;
+    if (c >= 0xDC00 && c <= 0xDFFF &&
+        !(d.charCodeAt(i - 1) >= 0xD800 &&
+          d.charCodeAt(i - 1) <= 0xDBFF)) return true;
+  }
+  return false;
+};
+var aliasCenter = function (detailB) {
+  var c = createDiagCenter();
+  c.report({ level: 'warn', source: 'training', key: 'alias-0',
+    message: '训练状态接口离线', detail: 'detail-A',
+    toast: false, now: 0 });
+  c.report({ level: 'warn', source: 'training', key: 'alias-1',
+    message: '训练状态接口离线', detail: detailB,
+    toast: false, now: 1000 });
+  return c;
+};
+// 别名 detail 自带 20 子段：按子段计数封顶，末子段保留
+var ce1 = aliasCenter(Array.from({ length: 20 }, function (_, i) {
+  return 'sub-' + i;
+}).join('；'));
+var ce1d = ce1.activeDiags()[0].detail;
+eq('别名20子段只一行', ce1.activeDiags().length, 1);
+ok('别名20子段段数封顶8', segCount(ce1d) <= 8);
+ok('别名20子段总长封顶800', ce1d.length <= 800);
+ok('别名20子段首段保留', ce1d.startsWith('detail-A'));
+ok('别名20子段末子段保留', ce1d.includes('sub-19'));
+ok('别名20子段中段省略明示', !ce1d.includes('sub-10') &&
+  ce1d.includes('更多详情已省略'));
+// 别名 a；×2500：子段洪水同封顶
+var ce2d = aliasCenter('a；'.repeat(2500)).activeDiags()[0].detail;
+ok('别名a子段洪水段数封顶8', segCount(ce2d) <= 8);
+ok('别名a子段洪水总长封顶800', ce2d.length <= 800);
+ok('别名a子段洪水首段保留', ce2d.startsWith('detail-A'));
+ok('别名a子段洪水省略标记', ce2d.includes('更多详情已省略'));
+// 别名 ；×5000 空段洪水：无新证据，原文不动
+eq('别名空段洪水原文不动',
+  aliasCenter('；'.repeat(5000)).activeDiags()[0].detail,
+  'detail-A');
+// 首条 ；×5000 空段洪水：只落省略标记，不回 801 段分隔符
+var ce3 = createDiagCenter();
+var ce3e = ce3.report({ level: 'warn', source: 'training',
+  key: 'empty-flood', message: '训练状态接口离线',
+  detail: '；'.repeat(5000), toast: false, now: 0 });
+ok('首条空段洪水段数封顶8', segCount(ce3e.detail) <= 8);
+ok('首条空段洪水总长封顶800', ce3e.detail.length <= 800);
+ok('首条空段洪水省略标记', ce3e.detail.includes('更多详情已省略'));
+ok('首条空段洪水无分隔符串', !ce3e.detail.includes('；；'));
+// 同 key 替换/ updateOnly 空段洪水同口径（全入口段数 ≤8）
+var ce4 = createDiagCenter();
+ce4.report({ level: 'warn', source: 'training', key: 'same-empty',
+  message: '训练状态接口离线', detail: 'detail-A',
+  toast: false, now: 0 });
+var ce4e = ce4.report({ level: 'warn', source: 'training',
+  key: 'same-empty', message: '训练状态接口离线',
+  detail: '；'.repeat(5000), toast: false, now: 1000 });
+ok('同key空段洪水段数封顶8', segCount(ce4e.detail) <= 8);
+ok('同key空段洪水省略标记', ce4e.detail.includes('更多详情已省略'));
+var ce5 = createDiagCenter();
+ce5.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '连接断开，画面为最后已知状态', detail: 'SSE 断开',
+  persistent: true, now: 0 });
+var ce5e = ce5.report({ level: 'crit', source: 'freshness',
+  key: 'freshness', message: '连接断开，画面为最后已知状态',
+  detail: '；'.repeat(5000), updateOnly: true, toastSync: true,
+  toast: false, now: 1000 });
+ok('updateOnly空段洪水段数封顶8', segCount(ce5e.detail) <= 8);
+ok('updateOnly空段洪水Toast段数封顶8',
+  segCount(ce5e.toastDetail) <= 8);
+// 空段夹证据不丢：分隔符洪水后的 detail-B 仍上屏
+var ce6 = createDiagCenter();
+eq('空段夹证据保留', ce6.report({
+  level: 'warn', source: 'training', key: 'empty-evidence',
+  message: '训练状态接口离线',
+  detail: '；'.repeat(100) + 'detail-B',
+  toast: false, now: 0 }).detail, 'detail-B');
+// emoji 截断不孤代理（首条/别名，奇偶偏移都覆盖）
+var ce7 = createDiagCenter();
+var ce7e = ce7.report({ level: 'warn', source: 'training',
+  key: 'emoji-first', message: '训练状态接口离线',
+  detail: 'xx' + '😀'.repeat(1000), toast: false, now: 0 });
+ok('首条emoji总长封顶800', ce7e.detail.length <= 800);
+ok('首条emoji无孤代理', !hasLoneSurrogate(ce7e.detail));
+ok('首条emoji省略标记', ce7e.detail.includes('更多详情已省略'));
+var ce8d = aliasCenter('x' + '😀'.repeat(1000))
+  .activeDiags()[0].detail;
+ok('别名emoji总长封顶800', ce8d.length <= 800);
+ok('别名emoji无孤代理', !hasLoneSurrogate(ce8d));
+ok('别名emoji首段保留', ce8d.startsWith('detail-A'));
+// 2MB 有界提取：子段洪水/别名洪水封顶，长首段尾部证据保留
+var ce9 = createDiagCenter();
+var ce9e = ce9.report({ level: 'warn', source: 'training',
+  key: 'huge-first', message: '训练状态接口离线',
+  detail: 'a；'.repeat(1000000), toast: false, now: 0 });
+ok('首条2MB子段洪水段数封顶8', segCount(ce9e.detail) <= 8);
+ok('首条2MB子段洪水总长封顶800', ce9e.detail.length <= 800);
+ok('首条2MB子段洪水省略标记', ce9e.detail.includes('更多详情已省略'));
+var ce10d = aliasCenter('b；'.repeat(1000000))
+  .activeDiags()[0].detail;
+ok('别名2MB子段洪水段数封顶8', segCount(ce10d) <= 8);
+ok('别名2MB子段洪水总长封顶800', ce10d.length <= 800);
+ok('别名2MB子段洪水首段保留', ce10d.startsWith('detail-A'));
+var ce11 = createDiagCenter();
+var ce11e = ce11.report({ level: 'warn', source: 'training',
+  key: 'huge-tail', message: '训练状态接口离线',
+  detail: 'x'.repeat(2000000) + '；detail-B',
+  toast: false, now: 0 });
+ok('首条2MB长段总长封顶800', ce11e.detail.length <= 800);
+ok('首条2MB长段尾部detail-B保留', ce11e.detail.includes('detail-B'));
+ok('首条2MB长段省略标记', ce11e.detail.includes('更多详情已省略'));
+// 防体验回退：未超限别名子段逐字拼接、重复单段去重不变
+eq('未超限别名子段拼接保留',
+  aliasCenter('detail-B；detail-C').activeDiags()[0].detail,
+  'detail-A；detail-B；detail-C');
+eq('别名重复单段去重不变',
+  aliasCenter('detail-A').activeDiags()[0].detail, 'detail-A');
+
 done();

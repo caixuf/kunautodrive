@@ -553,6 +553,80 @@ var DETAIL_MAX_SEGMENTS = 8;
 var DETAIL_MAX_CHARS = 800;
 var DETAIL_OMITTED = '…（更多详情已省略）';
 var DETAIL_FIRST_MIN_CHARS = 200;
+/** _isTrimSpace — 与 String.trim 同口径的空白判定（有界分段用）。 */
+function _isTrimSpace(code) {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0D) ||
+    code === 0xA0 || code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200A) || code === 0x2028 ||
+    code === 0x2029 || code === 0x202F || code === 0x205F ||
+    code === 0x3000 || code === 0xFEFF;
+}
+/**
+ * _extractDetailParts — detail 有界分段提取（R8 顺手）：2MB 级
+ * 原文不整串 split（百万段数组），逐段扫描只留首 8 个非空段
+ * （wantLast 时另记末段，别名新证据），每段至多存 801 字——
+ * 封顶预算 ≤800，存更多不改变分配结果。段被截存/段数超 8
+ * 置 truncated，强制落省略标记明示丢失；空段不计数。
+ * count 只需区分 0/1/>8，首条入口数到 9 即停扫。
+ */
+function _extractDetailParts(raw, wantLast) {
+  var parts = [];
+  var count = 0;
+  var truncated = false;
+  var lastStart = 0;
+  var lastEnd = 0;
+  var pos = 0;
+  while (pos <= raw.length) {
+    var end = raw.indexOf('；', pos);
+    if (end < 0) end = raw.length;
+    var s = pos;
+    var e = end;
+    while (s < e && _isTrimSpace(raw.charCodeAt(s))) s += 1;
+    while (e > s && _isTrimSpace(raw.charCodeAt(e - 1))) e -= 1;
+    if (s < e) {
+      count += 1;
+      if (parts.length < DETAIL_MAX_SEGMENTS) {
+        if (e - s > DETAIL_MAX_CHARS + 1) truncated = true;
+        parts.push(_sliceDetailPart(
+          raw.slice(s, Math.min(e, s + DETAIL_MAX_CHARS + 1)),
+          DETAIL_MAX_CHARS + 1));
+      }
+      if (wantLast) {
+        lastStart = s;
+        lastEnd = e;
+      } else if (count > DETAIL_MAX_SEGMENTS) {
+        truncated = true;
+        break;
+      }
+    }
+    if (end === raw.length) break;
+    pos = end + 1;
+  }
+  if (count > DETAIL_MAX_SEGMENTS) truncated = true;
+  var last = '';
+  if (wantLast && count > DETAIL_MAX_SEGMENTS) {
+    if (lastEnd - lastStart > DETAIL_MAX_CHARS + 1) truncated = true;
+    last = _sliceDetailPart(
+      raw.slice(lastStart,
+        Math.min(lastEnd, lastStart + DETAIL_MAX_CHARS + 1)),
+      DETAIL_MAX_CHARS + 1);
+  }
+  return { parts: parts, count: count, last: last,
+    truncated: truncated };
+}
+/**
+ * _sliceDetailPart — 段截断不留孤代理（R8 顺手）：emoji 等
+ * 代理对被预算切半时丢掉残半，不许 detail 尾巴挂孤高代理
+ * 进渲染/复制。
+ */
+function _sliceDetailPart(part, chars) {
+  var out = part.slice(0, chars);
+  if (out.length) {
+    var code = out.charCodeAt(out.length - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) out = out.slice(0, -1);
+  }
+  return out;
+}
 /**
  * _capDetailParts — detail 封顶单源（R7 工程）：总长 ≤800、
  * 段数 ≤8（省略标记占一段），超限只留一枚省略标记，不许任一
@@ -564,6 +638,25 @@ var DETAIL_FIRST_MIN_CHARS = 200;
  * 中段+末段（别名新证据），被挤掉的中段由省略标记明示。
  */
 function _capDetailParts(parts, forceOmitted, preserveLast) {
+  // 段数封顶单源（R8 必须改）：入参每段先按「；」再拆，
+  // 任一入口塞进带分隔符的整串也按子段计数，不许整串冒充
+  // 一段绕过段数封顶；空段不计数，字面省略标记摘除后由
+  // forceOmitted 在末尾重落一枚，不叠双标记。
+  var flat = [];
+  parts.forEach(function (part) {
+    String(part == null ? '' : part).split('；')
+      .forEach(function (x) {
+        var t = x.trim();
+        if (!t) return;
+        if (t === DETAIL_OMITTED) {
+          forceOmitted = true;
+          return;
+        }
+        flat.push(t);
+      });
+  });
+  parts = flat;
+  if (!parts.length) return forceOmitted ? DETAIL_OMITTED : '';
   var joined = parts.join('；');
   if (!forceOmitted && parts.length <= DETAIL_MAX_SEGMENTS &&
       joined.length <= DETAIL_MAX_CHARS) {
@@ -619,7 +712,7 @@ function _capDetailParts(parts, forceOmitted, preserveLast) {
     allocs = allocs.concat(laterAlloc);
   }
   return kept.map(function (p, i) {
-    return p.slice(0, allocs[i]);
+    return _sliceDetailPart(p, allocs[i]);
   }).concat([DETAIL_OMITTED]).join('；');
 }
 /**
@@ -634,16 +727,21 @@ function _capDetail(detail) {
       raw.split('；').length <= DETAIL_MAX_SEGMENTS) {
     return raw;
   }
-  var parts = raw.split('；').map(function (x) { return x.trim(); })
-    .filter(Boolean);
-  if (!parts.length) return raw.slice(0, DETAIL_MAX_CHARS);
-  return _capDetailParts(parts, false, false);
+  var extracted = _extractDetailParts(raw, false);
+  // 空段洪水（R8 必须改）：全是分隔符/空白时无证据段，只落
+  // 省略标记，不许 slice 回 800 个「；」冒充 801 段 detail。
+  if (!extracted.parts.length) return DETAIL_OMITTED;
+  return _capDetailParts(
+    extracted.parts, extracted.truncated, false);
 }
 /**
- * _appendDetailSegment — 别名合并 detail 拼接（R6/R7）：新段
- * 拼入后统一封顶。已有省略标记先摘除再重封顶——首条长
- * detail 已截断带标记时，后到 detail-B 不许因标记在位被
- * 整段吞掉；重封顶先截首段保后段，标记按需重新落位。
+ * _appendDetailSegment — 别名合并 detail 拼接（R6/R7/R8）：
+ * 新段先按「；」拆子段再拼入统一封顶——别名 detail 自带
+ * 20 子段时按子段计数，不许整串当一段绕过段数封顶
+ * （a；×2500、；×5000 空段洪水同理，全空子段不拼、不动
+ * 原文）。已有省略标记先摘除再重封顶——首条长 detail 已
+ * 截断带标记时，后到 detail-B 不许因标记在位被整段吞掉；
+ * 重封顶先截首段保后段，标记按需重新落位。
  */
 function _appendDetailSegment(entry, segment) {
   var seg = String(segment == null ? '' : segment).trim();
@@ -654,9 +752,17 @@ function _appendDetailSegment(entry, segment) {
     : [];
   var hadOmitted = parts.indexOf(DETAIL_OMITTED) >= 0;
   parts = parts.filter(function (x) { return x !== DETAIL_OMITTED; });
-  if (parts.indexOf(seg) >= 0) return;
-  entry.detail = _capDetailParts(
-    parts.concat([seg]), hadOmitted, true);
+  var extracted = _extractDetailParts(seg, true);
+  if (!extracted.count) return; // 全空子段无新证据，原文不动
+  var subParts = extracted.count > DETAIL_MAX_SEGMENTS
+    ? extracted.parts.concat([extracted.last])
+    : extracted.parts;
+  if (extracted.count === 1 &&
+      parts.indexOf(subParts[0]) >= 0) {
+    return;
+  }
+  entry.detail = _capDetailParts(parts.concat(subParts),
+    hadOmitted || extracted.truncated, true);
 }
 
 // ── 4. 诊断中心（纯状态机，时钟注入） ─────────────────────────────
