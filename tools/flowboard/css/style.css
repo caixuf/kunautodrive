@@ -876,3 +876,13 @@ body[data-freshness="demo"] .ws-perf .perf-row.active{outline-color:#bc8cff}
 }
 
 #ops-job-rows,#ops-node-summary,#ops-topic-summary{display:flex;flex-direction:column;flex:1}
+
+/* ── R4 评审修复（F3/F4）── */
+@media (max-width:900px){
+  /* C2 小窗：sticky 动作条不遮字段标签/提示，滚动暗示在动作条上方可见 */
+  #training-modal .modal-body{scroll-padding-bottom:72px;padding-bottom:64px}
+  #training-modal .modal-actions{margin-top:10px;box-shadow:0 -8px 18px rgba(0,0,0,.45)}
+  #training-modal .scroll-hint{bottom:64px;z-index:3}
+  #ops-modal .modal-body{scroll-padding-bottom:56px}
+}
+.promote-btn[disabled]{opacity:.45;cursor:not-allowed}

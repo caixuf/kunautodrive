@@ -4,8 +4,11 @@
 静态服仓库根 + Playwright route 拦截全部 /api/*（mock 绕过验证，
 非真数据验收；副作用 POST 只打拦截器，不触真后端）。
 覆盖：refresh 判定链（部分形状禁启）、init_from ghost 拒绝、
-执行 {error} 不报成功、POST 断网结果未知禁重复+刷新恢复、
-acceptConfirm 防双发、焦点陷阱/Esc/回焦、关框停轮询。
+执行 {error}/{message:failed} 不报成功、POST 断网/502 结果未知
+禁重复（promote/stop/bag_info/handler 层）+刷新恢复、旧 GET
+快照不解除未知、POST body 无 status_unknown、F4 静默断流断点
+与 sysmon 异常明示、acceptConfirm 防双发、焦点陷阱/Esc/回焦、
+关框停轮询。pageerror 计 fail。
 跑法：python3 tests/flowboard_ops_perf_probe.py
 """
 import functools, glob, http.server, json, os, pathlib, sys, threading
@@ -18,7 +21,13 @@ state = {
         "bag_replay": {"running": False, "log_tail": []},
         "learning_loop": {"running": False, "log_tail": []}}},
     "train_start": ("json", {"error": "boom"}),
+    "train_promote": ("json", {"ok": True}),
+    "ops_run": ("json", {"ok": True, "message": "ok"}),
+    "ops_status_code": 200,
     "counts": {},
+    "bodies": [],
+    "hold_train_status": 0,
+    "held": [],
 }
 fails = []
 def check(name, cond):
@@ -42,22 +51,44 @@ def main():
                                      **({"executable_path": exe} if exe else {}))
         page = browser.new_page(viewport={"width": 1400, "height": 900})
         page.set_default_timeout(60000)
-        page.on("pageerror", lambda e: print("PAGEERROR", e, flush=True))
+        pageerrors = []
+        def on_pageerror(e):
+            pageerrors.append(str(e))
+            print("PAGEERROR", e, flush=True)
+        page.on("pageerror", on_pageerror)
 
         def route(r):
             url = r.request.url
             key = url.split("/api/")[-1].split("?")[0]
             state["counts"][key] = state["counts"].get(key, 0) + 1
+            if r.request.method == "POST":
+                try: state["bodies"].append((key, r.request.post_data or ""))
+                except Exception: pass
             if key == "training/status":
+                if state["hold_train_status"] > 0:
+                    state["hold_train_status"] -= 1
+                    ev = threading.Event()
+                    state["held"].append(ev)
+                    ev.wait(timeout=30)
                 r.fulfill(status=state["train_status_code"], content_type="application/json",
                           body=json.dumps(state["train_status"]))
             elif key == "ops/status":
-                r.fulfill(status=200, content_type="application/json",
-                          body=json.dumps(state["ops_status"]))
+                r.fulfill(status=state["ops_status_code"], content_type="application/json",
+                          body=json.dumps(state["ops_status"] if state["ops_status_code"] == 200
+                                          else {"ok": False, "error": "down"}))
             elif key == "training/start":
                 kind, payload = state["train_start"]
                 if kind == "abort":
                     r.abort("connectionreset")
+                else:
+                    r.fulfill(status=200, content_type="application/json",
+                              body=json.dumps(payload))
+            elif key in ("training/promote", "ops/run"):
+                kind, payload = state["train_promote" if key == "training/promote" else "ops_run"]
+                if kind == "abort":
+                    r.abort("connectionreset")
+                elif kind == "gateway":
+                    r.fulfill(status=502, content_type="text/html", body="<html>Bad Gateway</html>")
                 else:
                     r.fulfill(status=200, content_type="application/json",
                               body=json.dumps(payload))
@@ -78,6 +109,12 @@ def main():
         else:
             raise RuntimeError("flowboard 未就绪（120s）")
         page.wait_for_timeout(800)
+        page.evaluate("""() => { window.__toasts = [];
+            new MutationObserver(() => {
+              const t = document.getElementById('toast').textContent;
+              if (t && window.__toasts[window.__toasts.length-1] !== t) window.__toasts.push(t);
+            }).observe(document.getElementById('toast'),
+              {childList: true, characterData: true, subtree: true}); }""")
 
         # 1) 部分形状 {models:[]} -> 查询失败禁启，瓷砖收敛
         page.evaluate("flowboard.switchWorkspace('operate')")
@@ -127,11 +164,15 @@ def main():
 
         # 4) POST 断网 -> 结果未知禁重复；状态也失败时保持禁用，恢复后刷新解禁
         state["train_start"] = ("abort", None)
+        page.click("#train-start-btn"); page.wait_for_timeout(300)
         state["train_status_code"] = 500
         state["train_status"] = {"ok": False, "error": "down"}
-        page.click("#train-start-btn"); page.wait_for_timeout(300)
-        page.click("#train-confirm-ok"); page.wait_for_timeout(900)
-        check("unknown outcome toast", "结果未知" in page.inner_text("#toast"))
+        page.click("#train-confirm-ok")
+        for _ in range(30):
+            if any("结果未知" in t for t in page.evaluate("window.__toasts")): break
+            page.wait_for_timeout(1000)
+        check("unknown outcome toast",
+              any("结果未知" in t for t in page.evaluate("window.__toasts")))
         check("unknown outcome start disabled",
               page.eval_on_selector("#train-start-btn", "e => e.disabled"))
         state["train_status_code"] = 200
@@ -147,6 +188,194 @@ def main():
         check("esc closes training modal",
               not page.eval_on_selector("#training-modal", "e => e.classList.contains('show')"))
 
+        # 4b) R4 执行绕过负例：{message:failed} 不报成功且标未知待刷新
+        page.evaluate("flowboard.openTrainingModal()"); page.wait_for_timeout(600)
+        state["train_start"] = ("json", {"message": "failed to start"})
+        page.click("#train-start-btn"); page.wait_for_timeout(300)
+        page.click("#train-confirm-ok"); page.wait_for_timeout(900)
+        check("exec {message:failed} no success toast",
+              "已启动" not in page.inner_text("#toast"))
+        for _ in range(30):
+            if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(1000)
+        check("ambiguous exec refresh re-enables",
+              not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+
+        # 4c) R4 promote 未知/状态未知全覆盖（按钮+handler）
+        state["train_status"] = {"job": {"running": False, "log_tail": []},
+            "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
+        page.evaluate("flowboard.refreshTrainingStatus()"); page.wait_for_timeout(800)
+        check("promote btn enabled when known",
+              page.eval_on_selector(".promote-btn", "e => !e.disabled"))
+        state["train_promote"] = ("abort", None)
+        page.eval_on_selector(".promote-btn", "e => e.click()"); page.wait_for_timeout(300)
+        check("promote confirm opens", not page.eval_on_selector("#train-confirm", "e => e.hidden"))
+        state["train_status_code"] = 500
+        state["train_status"] = {"ok": False, "error": "down"}
+        page.click("#train-confirm-ok")
+        for _ in range(30):
+            if any("模型上线结果未知" in t for t in page.evaluate("window.__toasts")): break
+            page.wait_for_timeout(1000)
+        check("promote unknown disables promote+start",
+              page.eval_on_selector(".promote-btn", "e => e.disabled") and
+              page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+        page.evaluate("flowboard.promoteTrainingModel('m0')"); page.wait_for_timeout(300)
+        check("promote handler guard no confirm when unknown",
+              page.eval_on_selector("#train-confirm", "e => e.hidden"))
+        state["train_status_code"] = 200
+        state["train_status"] = {"job": {"running": False, "log_tail": []},
+            "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
+        page.evaluate("flowboard.refreshTrainingStatus()")
+        for _ in range(30):
+            if not page.eval_on_selector(".promote-btn", "e => e.disabled"): break
+            page.wait_for_timeout(1000)
+        check("promote refresh re-enables",
+              not page.eval_on_selector(".promote-btn", "e => e.disabled"))
+        state["train_status_code"] = 500
+        state["train_status"] = {"ok": False, "error": "down"}
+        page.evaluate("flowboard.refreshTrainingStatus()")
+        for _ in range(30):
+            if page.eval_on_selector(".promote-btn", "e => e.disabled"): break
+            page.wait_for_timeout(1000)
+        check("status unknown disables promote",
+              page.eval_on_selector(".promote-btn", "e => e.disabled"))
+        n_promote = state["counts"].get("training/promote", 0)
+        page.evaluate("flowboard.promoteTrainingModel('m0')"); page.wait_for_timeout(300)
+        check("status unknown promote handler no POST",
+              state["counts"].get("training/promote", 0) == n_promote and
+              page.eval_on_selector("#train-confirm", "e => e.hidden"))
+        state["train_status_code"] = 200
+        state["train_status"] = {"job": {"running": False, "log_tail": []},
+            "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
+        page.evaluate("flowboard.refreshTrainingStatus()"); page.wait_for_timeout(800)
+        page.keyboard.press("Escape"); page.wait_for_timeout(300)
+
+        # 4d) R4 旧 GET 快照不解除未知：页面内 fetch mock 控制
+        # status promise（明示绕过；route 阻塞会卡 Playwright 事件循环）
+        page.evaluate("flowboard.openTrainingModal()"); page.wait_for_timeout(600)
+        page.evaluate("""() => { window.__origFetch = window.fetch;
+            window.__heldStatus = [];
+            window.fetch = (u, o) => {
+              const url = String(u);
+              if (url.includes('/api/training/status')) {
+                return new Promise(res => window.__heldStatus.push(res));
+              }
+              if (url.includes('/api/training/start')) {
+                return Promise.reject(new TypeError('Failed to fetch'));
+              }
+              return window.__origFetch(u, o);
+            };
+            void flowboard.refreshTrainingStatus(); }""")
+        page.wait_for_timeout(500)
+        check("old status GET held", page.evaluate("window.__heldStatus.length") >= 1)
+        page.click("#train-start-btn"); page.wait_for_timeout(300)
+        page.click("#train-confirm-ok"); page.wait_for_timeout(900)
+        check("unknown forces new status GET (not dedup old)",
+              page.evaluate("window.__heldStatus.length") >= 2)
+        check("unknown start disabled while held",
+              page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+        page.evaluate("""() => { const r = window.__heldStatus.shift();
+            r(new Response(JSON.stringify({job:{running:false,log_tail:[]},
+              models:[{name:'m0',backend:'torch',promotable:true}]}),
+              {status:200, headers:{'Content-Type':'application/json'}})); }""")
+        page.wait_for_timeout(900)
+        check("old snapshot does not clear unknown",
+              page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+        page.evaluate("""() => { window.__heldStatus.splice(0).forEach(r =>
+            r(new Response(JSON.stringify({job:{running:false,log_tail:[]},
+              models:[{name:'m0',backend:'torch',promotable:true}]}),
+              {status:200, headers:{'Content-Type':'application/json'}})));
+            window.fetch = window.__origFetch; }""")
+        for _ in range(30):
+            if not page.eval_on_selector("#train-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(1000)
+        check("fresh confirm clears unknown",
+              not page.eval_on_selector("#train-start-btn", "e => e.disabled"))
+        page.keyboard.press("Escape"); page.wait_for_timeout(300)
+
+        # 4e) R4 ops 未知全覆盖：502 网关标未知，stop/bag_info/handler 全禁
+        page.evaluate("flowboard.openOpsModal()")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(1000)
+        page.evaluate("document.getElementById('ops-bag-path').value='/tmp/demo.bag'")
+        state["ops_run"] = ("gateway", None)
+        page.click("#ops-bag-start-btn"); page.wait_for_timeout(300)
+        state["ops_status_code"] = 500
+        page.click("#ops-confirm-ok")
+        for _ in range(30):
+            if all(page.eval_on_selector(sel, "e => e.disabled") for sel in
+                   ["#ops-bag-start-btn", "#ops-bag-stop-btn", "#ops-bag-info-btn",
+                    "#ops-eval-start-btn", "#ops-loop-start-btn", "#ops-loop-stop-btn"]):
+                break
+            page.wait_for_timeout(1000)
+        check("ops 502 unknown disables start/stop/bag_info/eval/loop",
+              all(page.eval_on_selector(sel, "e => e.disabled") for sel in
+                  ["#ops-bag-start-btn", "#ops-bag-stop-btn", "#ops-bag-info-btn",
+                   "#ops-eval-start-btn", "#ops-loop-start-btn", "#ops-loop-stop-btn"]))
+        n_ops = state["counts"].get("ops/run", 0)
+        page.evaluate("""() => { flowboard.startBagReplay(); flowboard.stopBagReplay();
+            flowboard.runBagInfo(); flowboard.startLearningEval();
+            flowboard.startLearningFull(); flowboard.stopLearningLoop(); }""")
+        page.wait_for_timeout(400)
+        check("ops handler guards no confirm no POST when unknown",
+              page.eval_on_selector("#ops-confirm", "e => e.hidden") and
+              state["counts"].get("ops/run", 0) == n_ops)
+        state["ops_status_code"] = 200
+        page.evaluate("flowboard.refreshOpsStatus()")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
+            page.wait_for_timeout(1000)
+        check("ops refresh re-enables bag_info/start",
+              not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and
+              not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
+        # bag_info 含糊响应 {output:ERROR} 不报成功
+        state["ops_run"] = ("json", {"output": "ERROR"})
+        page.click("#ops-bag-info-btn"); page.wait_for_timeout(300)
+        page.click("#ops-confirm-ok"); page.wait_for_timeout(900)
+        check("bag_info {output:ERROR} no success toast",
+              "已返回" not in page.inner_text("#toast"))
+        page.evaluate("flowboard.refreshOpsStatus()"); page.wait_for_timeout(800)
+        page.keyboard.press("Escape"); page.wait_for_timeout(300)
+
+        # 4f) POST body 不带 status_unknown
+        check("POST bodies strip status_unknown",
+              all("status_unknown" not in b for _, b in state["bodies"]) and
+              len(state["bodies"]) > 0)
+
+        # 4g) F4 静默断流断点 + sysmon 异常明示（真 DOM）
+        page.evaluate("""() => {
+            const d = flowboard._topoData();
+            d.metrics = d.metrics || {};
+            d.metrics.sysmon = { cpu_total_pct: 40, mem_used_pct: 30, load1: 1,
+              cpu_count: 8, thread_count: 10, mem_used_kb: 1024, mem_total_kb: 4096,
+              mem_available_kb: 2048, procs: [
+                {pid: 111, name: 'flowmond', cpu_pct: 10, rss_kb: 10240, thread_count: 2},
+                {pid: 222, name: 'flowmond', cpu_pct: 5, rss_kb: 5120, thread_count: 1}],
+              threads: [] };
+            flowboard.switchWorkspace('perf');
+            flowboard._debugSetFreshness('live');
+            flowboard._updatePerf();
+        }""")
+        page.wait_for_timeout(100)
+        check("perf list renders rows", page.eval_on_selector_all(".perf-row", "els => els.length") == 2)
+        check("perf same-name no inline tag noise",
+              "同名" not in page.inner_text("#perf-list"))
+        page.evaluate("flowboard._debugSetFreshness('stale')")  # 静默断流
+        page.wait_for_timeout(300)
+        sysmon_bad = page.evaluate("""() => { flowboard._debugSetFreshness('live');
+            const d = flowboard._topoData(); d.metrics = d.metrics || {};
+            d.metrics.sysmon = { cpu_total_pct: 'high', mem_used_pct: 30,
+              load1: 1, cpu_count: 8, procs: [
+                {pid: 111, name: 'flowmond', cpu_pct: 10, rss_kb: 10240, thread_count: 2}],
+              threads: [] };
+            flowboard._updatePerf();
+            return document.getElementById('perf-sys-strip').textContent +
+              document.getElementById('perf-note').textContent; }""")
+        hist = page.evaluate("flowboard._perfDebug().sysCpu.map(d => d.v)")
+        check("perf silent stale inserts break", None in hist)
+        check("sysmon bad field explicit in strip/note", "字段异常" in sysmon_bad)
+        page.evaluate("flowboard.switchWorkspace('operate')")
         # 5) 焦点陷阱 + summary 可达 + 关框停轮询（ops）
         page.evaluate("flowboard.openOpsModal()")
         for _ in range(30):
@@ -184,6 +413,7 @@ def main():
         page.wait_for_timeout(4600)
         check("close stops ops polling", state["counts"].get("ops/status", 0) == c1)
         check("close stops training polling", state["counts"].get("training/status", 0) == t1)
+        check("no pageerror", len(pageerrors) == 0)
         browser.close()
     srv.shutdown()
     print(f"probe done: {len(fails)} fail")

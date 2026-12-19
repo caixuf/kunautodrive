@@ -14,6 +14,7 @@ import {
   createInFlightGuard, pollDelayMs, shouldStopPolling, sortPerfByCpu,
   perfListSignature, sameNameCounts, loadTone, dropRatePct, fmtMemMB,
   memChartScale, axisMaxWithHeadroom, assertExecResponse, validateJobShape,
+  isUnknownOutcome, sysmonIssues, numOrNull, lastSegmentValues,
 } from '../tools/flowboard/js/opsPerf.js';
 import { readFileSync } from 'node:fs';
 import { ok, eq, done } from './test-utils.mjs';
@@ -217,10 +218,28 @@ ok('R3 exec {error} 拒绝', !assertExecResponse({ error: 'boom' }).ok);
 ok('R3 exec ok:"false" 拒绝', !assertExecResponse({ ok: 'false' }).ok);
 ok('R3 exec ok:"true" 拒绝', !assertExecResponse({ ok: 'true' }).ok);
 ok('R3 exec 无显式字段拒绝', !assertExecResponse({ foo: 1 }).ok);
-ok('R3 exec ok:true 通过', assertExecResponse({ ok: true }).ok);
-ok('R3 exec 合法 job 通过', assertExecResponse({ job: { running: true } }).ok);
-ok('R3 exec 非法 job 拒绝', !assertExecResponse({ job: {} }).ok);
-ok('R3 exec message 通过', assertExecResponse({ message: 'done' }).ok);
+ok('R4 exec 启动 ok:true 通过', assertExecResponse({ ok: true }, 'training_start').ok);
+ok('R4 exec 启动 job.running 通过', assertExecResponse({ job: { running: true } }, 'training_start').ok);
+ok('R4 exec 非法 job 拒绝', !assertExecResponse({ job: {} }, 'training_start').ok);
+ok('R4 exec message 不能单独作成功', !assertExecResponse({ message: 'done' }, 'training_start').ok);
+ok('R4 exec {message:failed} 启动拒绝', !assertExecResponse({ message: 'failed to start' }, 'bag_replay_start').ok);
+ok('R4 exec {output:ERROR} 启动拒绝', !assertExecResponse({ output: 'ERROR' }, 'learning_full_start').ok);
+ok('R4 exec {model:m0} 启动拒绝', !assertExecResponse({ model: 'm0' }, 'training_start').ok);
+ok('R4 exec {promoted:m0} 上线拒绝', !assertExecResponse({ promoted: 'm0' }, 'training_promote').ok);
+ok('R4 exec {job:running:false} 启动拒绝', !assertExecResponse({ job: { running: false } }, 'training_start').ok);
+ok('R4 exec jobs 对应任务未跑启动拒绝', !assertExecResponse({ jobs: { bag_replay: { running: false }, learning_loop: { running: true } } }, 'bag_replay_start').ok);
+ok('R4 exec jobs 对应任务在跑启动通过', assertExecResponse({ jobs: { bag_replay: { running: true }, learning_loop: { running: false } } }, 'bag_replay_start').ok);
+ok('R4 exec 停止 running:false 通过', assertExecResponse({ jobs: { bag_replay: { running: false }, learning_loop: { running: false } } }, 'bag_replay_stop').ok);
+ok('R4 exec 停止仍在跑拒绝', !assertExecResponse({ jobs: { bag_replay: { running: true }, learning_loop: { running: false } } }, 'bag_replay_stop').ok);
+ok('R4 exec 上线 ok:true 通过', assertExecResponse({ ok: true, promoted: 'm0' }, 'training_promote').ok);
+ok('R4 exec bag_info output 单独拒绝', !assertExecResponse({ output: 'topics: 3' }, 'bag_info').ok);
+ok('R4 exec bag_info ok:true 通过', assertExecResponse({ ok: true, output: 'topics: 3' }, 'bag_info').ok);
+ok('R4 exec 未知 action 拒绝', !assertExecResponse({ ok: true }, 'rm_rf').ok);
+ok('R4 exec 无 action 拒绝', !assertExecResponse({ ok: true }).ok);
+ok('R4 exec ok:true 带坏 job 拒绝', !assertExecResponse({ ok: true, job: { running: 'yes' } }, 'training_start').ok);
+ok('R4 exec ok:true 带坏 models 拒绝', !assertExecResponse({ ok: true, job: { running: true }, models: [{ name: 3 }] }, 'training_start').ok);
+ok('R4 exec ok:true 带坏 log_tail 拒绝', !assertExecResponse({ ok: true, job: { running: true, log_tail: [1] } }, 'training_start').ok);
+ok('R4 exec job.error 拒绝', !assertExecResponse({ job: { running: false, error: 'boom' } }, 'bag_replay_stop').ok);
 ok('R3 decode {error} 拒绝', !decodeJsonResponse(200, true, '{"error":"boom"}').ok);
 ok('R3 decode ok:"false" 拒绝', !decodeJsonResponse(200, true, '{"ok":"false","jobs":{}}').ok);
 eq('R3 签名与顺序无关',
@@ -239,5 +258,46 @@ eq('R3 数值字段异常条目丢弃', badNums.dropped, 3);
 eq('R3 数值合法条目保留', badNums.items.length, 1);
 ok('R3 jobStatus running 非 boolean 未知', jobStatus({ running: 'yes' }).key === 'unknown');
 ok('R3 validateJobShape 空对象报错', !!validateJobShape({}));
+
+// ── R4 未知结果判定 / sysmon 守卫 / 原型污染 / 签名碰撞 / 跨段平均 ──
+ok('R4 POST 502 未知', isUnknownOutcome('POST', { status: 502 }));
+ok('R4 POST 503 未知', isUnknownOutcome('POST', { status: 503 }));
+ok('R4 POST 504 未知', isUnknownOutcome('POST', { status: 504 }));
+ok('R4 POST 500 未知', isUnknownOutcome('POST', { status: 500, kind: 'http' }));
+ok('R4 POST 非JSON 未知', isUnknownOutcome('POST', { status: 200, kind: 'non-json' }));
+ok('R4 POST 400 明确拒绝不未知', !isUnknownOutcome('POST', { status: 400, kind: 'http' }));
+ok('R4 GET 500 不未知', !isUnknownOutcome('GET', { status: 500 }));
+ok('R4 POST 超时未知', isUnknownOutcome('POST', { timeout: true }));
+eq('R4 sysmon 合法无异常', sysmonIssues({ cpu_total_pct: 1, cpu_count: 8, procs: [] }).length, 0);
+ok('R4 sysmon 字符串数值异常', sysmonIssues({ cpu_total_pct: 'high' }).includes('cpu_total_pct'));
+ok('R4 sysmon 负数异常', sysmonIssues({ load1: -1 }).includes('load1'));
+ok('R4 sysmon procs 非数组异常', sysmonIssues({ procs: {} }).includes('procs'));
+eq('R4 numOrNull null', numOrNull(null), null);
+eq('R4 numOrNull 字符串', numOrNull('3'), null);
+eq('R4 numOrNull 合法', numOrNull(3), 3);
+var protoCounts = sameNameCounts([{ name: '__proto__' }, { name: '__proto__' }, { name: 'constructor' }]);
+eq('R4 sameNameCounts __proto__ 计数', protoCounts['__proto__'], 2);
+eq('R4 sameNameCounts constructor 计数', protoCounts['constructor'], 1);
+ok('R4 原型未污染', ({}).polluted === undefined && Object.prototype.polluted === undefined);
+ok('R4 签名防碰撞斜杠名',
+  perfListSignature('proc', [{ pid: 1, name: 'a/0/1//0/1' }]) !==
+  perfListSignature('proc', [{ pid: 1, name: 'a', _dupCount: 1 }]));
+eq('R4 平均不跨段', lastSegmentValues([{v:100},{v:null},{v:10},{v:20}]).join(','), '10,20');
+eq('R4 末段断点后为空', lastSegmentValues([{v:100},{v:null}]).length, 0);
+var nullNums = dedupePerfItems('proc', [
+  { pid: 1, name: 'a', cpu_pct: null, rss_kb: 1, thread_count: 1 },
+  { pid: 2, name: 'b', cpu_pct: 1, rss_kb: null, thread_count: 1 },
+  { pid: 3, name: 'c', cpu_pct: 1 },
+  { pid: 4, name: 'd', cpu_pct: 1, rss_kb: 10, thread_count: 1 },
+]);
+eq('R4 数值 null/缺失丢弃不明示画0', nullNums.dropped, 3);
+eq('R4 数值齐全保留', nullNums.items.length, 1);
+var ambTid = findThreadOwner(7, 't', [
+  { pid: 1, name: 'a', threads: [{ tid: 7 }] },
+  { pid: 2, name: 'b', threads: [{ tid: 7 }] },
+]);
+ok('R4 owner tid 多条 ambiguous', ambTid.via === 'ambiguous' && ambTid.proc === null && ambTid.count === 2);
+ok('R4 metrics mse 字符串拒绝',
+  !assertTrainingStatus({ job: { running: false }, models: [{ name: 'm', metrics: { mse: 'x' } }] }).ok);
 
 done();

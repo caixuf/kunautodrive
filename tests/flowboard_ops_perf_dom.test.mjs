@@ -1,9 +1,9 @@
 /**
  * flowboard_ops_perf_dom.test.mjs — F3/F4 真 DOM 集成门禁
  * 无头 Chromium 真执行 app.js（tests/flowboard_ops_perf_probe.py，
- * route 拦截 mock，非真数据验收）：refresh 判定链、acceptConfirm
- * 防双发/回焦、焦点陷阱、关框停轮询。替代旧源码正则契约。
- * 环境无 playwright 时明示 SKIP（不假装通过真 DOM）。
+ * route 拦截 mock，非真数据验收）。
+ * R4：无 playwright 时默认非绿（fail），只有显式豁免清单
+ * FLOWBOARD_DOM_WAIVER=1 才 SKIP 且打印豁免项，不假装通过。
  */
 import { spawnSync } from 'node:child_process';
 import { ok, done } from './test-utils.mjs';
@@ -11,13 +11,20 @@ import { ok, done } from './test-utils.mjs';
 console.log('=== F3/F4 真 DOM 集成门禁（无头 Chromium）===\n');
 var probe = spawnSync('python3', ['-c', 'import playwright'], { encoding: 'utf8' });
 if (probe.status !== 0) {
-  console.log('SKIP: 本机无 python playwright，真 DOM 探针未跑（非通过）');
-  ok('playwright 缺失明示 SKIP', true);
+  if (process.env.FLOWBOARD_DOM_WAIVER === '1') {
+    console.log('WAIVER: FLOWBOARD_DOM_WAIVER=1 显式豁免真 DOM 探针（未跑，非通过）');
+    console.log('豁免清单: flowboard_ops_perf_probe.py 全部用例');
+    ok('真 DOM 豁免已显式声明', true);
+  } else {
+    console.log('FAIL: 本机无 python playwright，真 DOM 探针未跑；' +
+      '如需豁免请显式 FLOWBOARD_DOM_WAIVER=1 并在证据包记录');
+    ok('真 DOM 探针已运行（无 playwright 非绿）', false);
+  }
 } else {
   var r = spawnSync('python3', ['tests/flowboard_ops_perf_probe.py'],
-    { encoding: 'utf8', timeout: 120000 });
+    { encoding: 'utf8', timeout: 240000 });
   process.stdout.write(r.stdout || '');
   process.stderr.write(r.stderr || '');
-  ok('真 DOM 探针全过', r.status === 0);
+  ok('真 DOM 探针全过（含 pageerror 计 fail）', r.status === 0);
 }
 done();

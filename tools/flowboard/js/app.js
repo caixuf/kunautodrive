@@ -13,7 +13,7 @@ import { computeDrivingStatus } from './vis/hud/DrivingStatus.js';
 import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
-import { escapeHtml, freshnessBadge, perfShouldSample, dedupePerfItems, pickDefaultPerf, findThreadOwner, validateTrainingForm, validateOpsForm, validateModelName, confirmSpec, jobStatus, nextFocusIndex, decodeJsonResponse, assertTrainingStatus, assertOpsStatus, assertExecResponse, humanizeApiError, createInFlightGuard, pollDelayMs, shouldStopPolling, sortPerfByCpu, perfListSignature, sameNameCounts, loadTone, dropRatePct, fmtMemMB, memChartScale, axisMaxWithHeadroom } from './opsPerf.js';
+import { escapeHtml, freshnessBadge, perfShouldSample, dedupePerfItems, pickDefaultPerf, findThreadOwner, validateTrainingForm, validateOpsForm, validateModelName, confirmSpec, jobStatus, nextFocusIndex, decodeJsonResponse, assertTrainingStatus, assertOpsStatus, assertExecResponse, humanizeApiError, createInFlightGuard, pollDelayMs, shouldStopPolling, sortPerfByCpu, perfListSignature, sameNameCounts, loadTone, dropRatePct, fmtMemMB, memChartScale, axisMaxWithHeadroom, isUnknownOutcome, sysmonIssues, numOrNull, lastSegmentValues, validateJobShape } from './opsPerf.js';
 import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
@@ -758,6 +758,12 @@ function _renderFreshness(result, opts) {
   opts = opts || {};
   var prevState = _freshnessResult && _freshnessResult.state;
   _freshnessResult = result;
+  // F4 R4：新鲜度判读处直接插断点——live→静默 stale（无新帧、
+  // updatePerf 不跑）→live 之间必须有断口，不连假线。
+  if (prevState && prevState !== result.state && typeof _perfBreakAll === 'function') {
+    _perfBreakAll();
+    _perfPrevState = result.state;
+  }
   document.body.setAttribute('data-freshness', result.state);
   var wm = document.getElementById('demo-watermark');
   var detail = document.getElementById('freshness-detail');
@@ -2608,6 +2614,29 @@ function _perfBreakAll() {
   });
 }
 var _perfPrevState = '';
+var _perfSelIdentity = { proc: null, thread: null }; // 选中身份（pid+name+owner），pid 复用换名/owner 切换插断点
+function _perfIdentityOf(kind, it, ownerProc) {
+  if (!it) return null;
+  return JSON.stringify([kind, kind === 'proc' ? it.pid : it.tid, it.name || '',
+    ownerProc ? ownerProc.pid : null]);
+}
+function _perfCheckIdentity(kind, it, ownerProc) {
+  var id = _perfIdentityOf(kind, it, ownerProc);
+  var prev = _perfSelIdentity[kind];
+  if (prev && id && prev !== id) {
+    // 同 pid/tid 身份变化（复用换名/owner 切换）：断点，不把两个对象连成一条线
+    if (perfHistCpu.length && perfHistCpu[perfHistCpu.length - 1].v !== null) _perfPush(perfHistCpu, null);
+    if (perfHistMem.length && perfHistMem[perfHistMem.length - 1].v !== null) _perfPush(perfHistMem, null);
+  }
+  if (id) _perfSelIdentity[kind] = id;
+  return id;
+}
+function _perfSelectedGone(kind) {
+  // 选中消失：插断点（不清空历史冒充新对象连续曲线）
+  if (perfHistCpu.length && perfHistCpu[perfHistCpu.length - 1].v !== null) _perfPush(perfHistCpu, null);
+  if (perfHistMem.length && perfHistMem[perfHistMem.length - 1].v !== null) _perfPush(perfHistMem, null);
+  _perfSelIdentity[kind] = null;
+}
 function _perfChartColor(base) {
   var st = _perfState();
   if (st === 'stale') return '#d8b26a';
@@ -2624,9 +2653,7 @@ function _fmtMB(kb) { return fmtMemMB((kb || 0) / 1024); }
 function _perfRowTags(kind, it, nameCounts) {
   var tags = [];
   if (it._suspect) tags.push(['疑似残留', '后端上报 RSS=0 且线程数=0，疑似残留条目；未隐藏，请以后端为准', 'tag']);
-  var same = nameCounts[it.name || '?'] || 1;
-  if (same > 1) tags.push(['同名×' + same,
-    '后端同名多条（不同 ' + (kind === 'proc' ? 'PID' : 'TID') + '），以编号区分', 'tag tag-same']);
+  // 同名区分靠行内 PID/TID + 摘要条说明，不再每行挂「同名×N」噪声标签
   if (it._thisChain) tags.push(['本链路', '后端标注为本页面服务进程', 'tag']);
   if (it._dupCount > 1) tags.push(['重复上报×' + it._dupCount,
     '后端同 ' + (kind === 'proc' ? 'PID' : 'TID') + ' 重复上报，已合并为一行', 'tag']);
@@ -2686,10 +2713,15 @@ function _renderPerfList(kind, items) {
   // 按当前顺序重排已有节点（appendChild 移动节点不销毁焦点；
   // 焦点行被移动时浏览器保留 activeElement）。不主动滚动劫持：
   // 仅选中变化且行完全不可见时才 nearest 滚动一次（见下）。
-  items.forEach(function(it) {
-    var row = _perfListRows[_perfKey(kind, it)];
-    if (row) el.appendChild(row);
-  });
+  var curOrder = Array.from(el.querySelectorAll('.perf-row'))
+    .map(function(r) { return r.getAttribute('data-key'); }).join(',');
+  var wantOrder = items.map(function(it) { return String(_perfKey(kind, it)); }).join(',');
+  if (curOrder !== wantOrder) {
+    items.forEach(function(it) {
+      var row = _perfListRows[_perfKey(kind, it)];
+      if (row) el.appendChild(row);
+    });
+  }
   items.forEach(function(it) {
     var key = _perfKey(kind, it);
     var row = _perfListRows[key]; if (!row) return;
@@ -2744,6 +2776,7 @@ function setPerfMode(mode) {
   if (mode !== 'proc' && mode !== 'thread') return;
   perfMode = mode;
   perfSelPid = -1; perfSelTid = -1;
+  _perfSelIdentity = { proc: null, thread: null };
   perfHistCpu = []; perfHistMem = [];
   _perfListSig = ''; _perfListRows = {};
   _syncPerfTabs();
@@ -2754,6 +2787,7 @@ function setPerfMode(mode) {
 function selectPerfProc(pid) {
   perfMode = 'proc';
   perfSelPid = pid; perfSelTid = -1;
+  _perfSelIdentity.proc = null;
   perfHistCpu = []; perfHistMem = [];
   _syncPerfTabs();
   updatePerf();
@@ -2762,6 +2796,7 @@ function selectPerfProc(pid) {
 function selectPerfThread(tid) {
   perfMode = 'thread';
   perfSelTid = tid; perfSelPid = -1;
+  _perfSelIdentity.thread = null;
   perfHistCpu = []; perfHistMem = [];
   _syncPerfTabs();
   updatePerf();
@@ -2775,8 +2810,7 @@ function _perfDetailCell(label, value) {
   return d;
 }
 function _histStats(arr, unit) {
-  var vals = arr.filter(function(d) { return d.v !== null && d.v !== undefined; })
-    .map(function(d) { return d.v; });
+  var vals = lastSegmentValues(arr); // 平均/最高不跨断点段
   if (!vals.length) return '—';
   if (vals.length < 3) return '当前 ' + vals[vals.length - 1].toFixed(1) + unit + ' · ' + vals.length + ' 点（积累中）';
   var avg = vals.reduce(function(a, b) { return a + b; }, 0) / vals.length;
@@ -2832,16 +2866,21 @@ function _renderPerfSysStrip(sm) {
     s.textContent = '无 sysmon 数据：后端未上报系统资源（仿真未运行或链路断开），以下图表为空态。';
     el.appendChild(s); return;
   }
+  var fp = function(v, d) { var n = numOrNull(v); return n === null ? '—' : n.toFixed(d); };
+  var fm = function(v) { var n = numOrNull(v); return n === null ? '—' : _fmtMB(n); };
   var chips = [
-    ['CPU', (sm.cpu_total_pct || 0).toFixed(1) + '%（用户程序 ' + (sm.cpu_user_pct || 0).toFixed(1) +
-      ' / 系统内核 ' + (sm.cpu_sys_pct || 0).toFixed(1) + ' / 等磁盘 ' + (sm.cpu_iowait_pct || 0).toFixed(1) + '）'],
-    ['内存', _fmtMB(sm.mem_used_kb) + ' / ' + _fmtMB(sm.mem_total_kb) + '（可用 ' + _fmtMB(sm.mem_available_kb) + '）'],
-    ['负载', (sm.load1 || 0).toFixed(2) + ' / ' + (sm.load5 || 0).toFixed(2) + ' / ' + (sm.load15 || 0).toFixed(2)],
-    ['核心', String(sm.cpu_count || '—')],
-    ['线程', String(sm.thread_count || 0)],
-    ['磁盘读写', '读 ' + ((sm.disk_read_bps || 0) / 1024).toFixed(0) + ' / 写 ' + ((sm.disk_write_bps || 0) / 1024).toFixed(0) + ' KB/s'],
-    ['监控服务内存', _fmtMB(sm.proc_rss_kb) + ((sm.pid || sm.proc_pid || sm.flowmond_pid) ? ' · PID ' + (sm.pid || sm.proc_pid || sm.flowmond_pid) : '')],
+    ['CPU', fp(sm.cpu_total_pct, 1) + '%（用户程序 ' + fp(sm.cpu_user_pct, 1) +
+      ' / 系统内核 ' + fp(sm.cpu_sys_pct, 1) + ' / 等磁盘 ' + fp(sm.cpu_iowait_pct, 1) + '）'],
+    ['内存', fm(sm.mem_used_kb) + ' / ' + fm(sm.mem_total_kb) + '（可用 ' + fm(sm.mem_available_kb) + '）'],
+    ['负载', fp(sm.load1, 2) + ' / ' + fp(sm.load5, 2) + ' / ' + fp(sm.load15, 2)],
+    ['核心', numOrNull(sm.cpu_count) === null ? '—' : String(sm.cpu_count)],
+    ['线程', numOrNull(sm.thread_count) === null ? '—' : String(sm.thread_count)],
+    ['磁盘读写', '读 ' + (numOrNull(sm.disk_read_bps) === null ? '—' : (sm.disk_read_bps / 1024).toFixed(0)) +
+      ' / 写 ' + (numOrNull(sm.disk_write_bps) === null ? '—' : (sm.disk_write_bps / 1024).toFixed(0)) + ' KB/s'],
+    ['监控服务内存', fm(sm.proc_rss_kb) + ((sm.pid || sm.proc_pid || sm.flowmond_pid) ? ' · PID ' + (sm.pid || sm.proc_pid || sm.flowmond_pid) : '')],
   ];
+  var issues = sysmonIssues(sm);
+  if (issues.length) chips.push(['字段异常', issues.join('、') + '（已显 —，不画 0）']);
   chips.forEach(function(c) {
     var chip = document.createElement('span'); chip.className = 'perf-chip';
     var b = document.createElement('b'); b.textContent = c[0] + ' ';
@@ -2858,23 +2897,29 @@ function _perfSampleBackground() {
   var st = _perfState();
   if (_perfPrevState && _perfPrevState !== st) _perfBreakAll();
   _perfPrevState = st;
-  if (!sm || !perfShouldSample(st)) return;
-  _perfPush(perfHistSysCpu, sm.cpu_total_pct || 0);
-  _perfPush(perfHistSysMem, sm.mem_used_pct || 0);
+  if (!sm || typeof sm !== 'object' || !perfShouldSample(st)) return;
+  _perfPush(perfHistSysCpu, numOrNull(sm.cpu_total_pct));
+  _perfPush(perfHistSysMem, numOrNull(sm.mem_used_pct));
   if (perfMode === 'thread') {
-    var threads = dedupePerfItems('thread', sm.threads || []).items;
+    var threads = dedupePerfItems('thread', Array.isArray(sm.threads) ? sm.threads : []).items;
     if (perfSelTid < 0) perfSelTid = pickDefaultPerf('thread', threads) || -1;
     var t = threads.find(function(x) { return x.tid === perfSelTid; });
     if (t) {
-      var owner = findThreadOwner(t.tid, t.name, dedupePerfItems('proc', sm.procs || []).items);
-      _perfPush(perfHistCpu, t.cpu_pct || 0);
-      _perfPush(perfHistMem, owner && owner.proc ? (owner.proc.rss_kb || 0) / 1024 : null);
-    }
+      var owner = findThreadOwner(t.tid, t.name,
+        dedupePerfItems('proc', Array.isArray(sm.procs) ? sm.procs : []).items);
+      _perfCheckIdentity('thread', t, owner && owner.proc);
+      _perfPush(perfHistCpu, numOrNull(t.cpu_pct));
+      _perfPush(perfHistMem, owner && owner.proc ? numOrNull(owner.proc.rss_kb) === null ? null : owner.proc.rss_kb / 1024 : null);
+    } else if (perfSelTid >= 0) _perfSelectedGone('thread');
   } else {
-    var procs = dedupePerfItems('proc', sm.procs || []).items;
+    var procs = dedupePerfItems('proc', Array.isArray(sm.procs) ? sm.procs : []).items;
     if (perfSelPid < 0) perfSelPid = pickDefaultPerf('proc', procs) || -1;
     var p = procs.find(function(x) { return x.pid === perfSelPid; });
-    if (p) { _perfPush(perfHistCpu, p.cpu_pct || 0); _perfPush(perfHistMem, (p.rss_kb || 0) / 1024); }
+    if (p) {
+      _perfCheckIdentity('proc', p, null);
+      _perfPush(perfHistCpu, numOrNull(p.cpu_pct));
+      _perfPush(perfHistMem, numOrNull(p.rss_kb) === null ? null : p.rss_kb / 1024);
+    } else if (perfSelPid >= 0) _perfSelectedGone('proc');
   }
 }
 
@@ -2887,7 +2932,8 @@ function _drawMemChart(title, emptyText) {
   drawPerfChart('perf-prss', data, _perfChartColor('#3fb950'), title, scale.unit, null, emptyText);
 }
 function updatePerf() {
-  var sm = (topoData.metrics || {}).sysmon;
+  var smRaw = (topoData.metrics || {}).sysmon;
+  var sm = (smRaw && typeof smRaw === 'object' && !Array.isArray(smRaw)) ? smRaw : null;
   _syncPerfTabs();
   _renderPerfSysStrip(sm || null);
   var note = document.getElementById('perf-note');
@@ -2908,8 +2954,8 @@ function updatePerf() {
   }
   if (_perfPrevState && _perfPrevState !== state) _perfBreakAll();
   _perfPrevState = state;
-  var procD = dedupePerfItems('proc', sm.procs || []);
-  var threadD = dedupePerfItems('thread', sm.threads || []);
+  var procD = dedupePerfItems('proc', Array.isArray(sm.procs) ? sm.procs : []);
+  var threadD = dedupePerfItems('thread', Array.isArray(sm.threads) ? sm.threads : []);
   var chainPid = sm.pid || sm.proc_pid || sm.flowmond_pid || null;
   procD.items.forEach(function(it) { it._thisChain = !!chainPid && it.pid === chainPid; });
   var procs = sortPerfByCpu(procD.items), threads = sortPerfByCpu(threadD.items);
@@ -2921,7 +2967,8 @@ function updatePerf() {
     var sameNote = Object.keys(counts).filter(function(n) { return counts[n] > 1; })
       .map(function(n) { return n + '×' + counts[n]; }).join('、');
     var idKind = perfMode === 'thread' ? 'TID' : 'PID';
-    note.textContent = _perfDupNote +
+    var smIssues = sysmonIssues(sm);
+    note.textContent = (smIssues.length ? 'sysmon 字段异常：' + smIssues.join('、') + '（已显 —，不画 0）；' : '') + _perfDupNote +
       (droppedN ? (perfMode === 'thread' ? '线程' : '进程') + '无效条目 ' + droppedN + ' 条已丢弃；' : '') +
       (sameNote ? '同名多条：' + sameNote + '（后端多' + (perfMode === 'thread' ? '线程' : '进程') + '，以 ' + idKind + ' 区分' +
         (perfMode === 'proc' ? (chainPid ? '，本链路 PID ' + chainPid : '，后端未标注哪条是本页面服务进程') : '') + '）；' : '') +
@@ -2932,13 +2979,13 @@ function updatePerf() {
   }
   // 系统时序：live/demo 追加；非实时只在无历史时种一个最后已知点
   if (sample || !perfHistSysCpu.length) {
-    _perfPush(perfHistSysCpu, sm.cpu_total_pct || 0);
-    _perfPush(perfHistSysMem, sm.mem_used_pct || 0);
+    _perfPush(perfHistSysCpu, numOrNull(sm.cpu_total_pct));
+    _perfPush(perfHistSysMem, numOrNull(sm.mem_used_pct));
   }
   drawPerfChart('perf-cpu', perfHistSysCpu, _perfChartColor('#58a6ff'),
-    '系统 CPU · 负载 ' + (sm.load1 || 0).toFixed(2), '%', 100);
+    '系统 CPU · 负载 ' + (numOrNull(sm.load1) === null ? '—' : sm.load1.toFixed(2)), '%', 100);
   var memTxt = '系统内存';
-  if (sm.mem_total_kb) memTxt += ' · ' + _fmtMB(sm.mem_used_kb) + '/' + _fmtMB(sm.mem_total_kb);
+  if (numOrNull(sm.mem_total_kb)) memTxt += ' · ' + _fmtMB(numOrNull(sm.mem_used_kb) || 0) + '/' + _fmtMB(sm.mem_total_kb);
   drawPerfChart('perf-mem', perfHistSysMem, _perfChartColor('#d29922'), memTxt, '%', 100);
 
   if (perfMode === 'thread') updatePerfThreads(threads, procs, sample);
@@ -2949,7 +2996,10 @@ function updatePerf() {
 function updatePerfProcs(procs, sample) {
   if (perfSelPid < 0 || !procs.some(function(x) { return x.pid === perfSelPid; })) {
     var picked = pickDefaultPerf('proc', procs);
-    if (picked !== null && picked !== perfSelPid) { perfSelPid = picked; perfHistCpu = []; perfHistMem = []; }
+    if (picked !== null && picked !== perfSelPid) {
+      if (perfSelPid >= 0) _perfSelectedGone('proc'); // 选中消失断点，不清史连假线
+      perfSelPid = picked;
+    }
   }
   _renderPerfList('proc', procs);
   var sel = document.getElementById('perf-sel-name');
@@ -2961,9 +3011,10 @@ function updatePerfProcs(procs, sample) {
     drawPerfChart('perf-prss', [], '#3fb950', '进程内存', 'MB', null, '暂无进程数据');
     return;
   }
+  _perfCheckIdentity('proc', p, null);
   if (sample || !perfHistCpu.length) {
-    _perfPush(perfHistCpu, p.cpu_pct || 0);
-    _perfPush(perfHistMem, (p.rss_kb || 0) / 1024);
+    _perfPush(perfHistCpu, numOrNull(p.cpu_pct));
+    _perfPush(perfHistMem, numOrNull(p.rss_kb) === null ? null : p.rss_kb / 1024);
   }
   if (sel) sel.textContent = (p.name || '?') + ' · PID ' + p.pid + (p._suspect ? '（疑似残留）' : '');
   drawPerfChart('perf-pcpu', perfHistCpu, _perfChartColor('#58a6ff'), (p.name || '?') + ' CPU', '%', 100);
@@ -2983,7 +3034,10 @@ function updatePerfProcs(procs, sample) {
 function updatePerfThreads(threads, procs, sample) {
   if (perfSelTid < 0 || !threads.some(function(x) { return x.tid === perfSelTid; })) {
     var picked = pickDefaultPerf('thread', threads);
-    if (picked !== null && picked !== perfSelTid) { perfSelTid = picked; perfHistCpu = []; perfHistMem = []; }
+    if (picked !== null && picked !== perfSelTid) {
+      if (perfSelTid >= 0) _perfSelectedGone('thread');
+      perfSelTid = picked;
+    }
   }
   _renderPerfList('thread', threads);
   var sel = document.getElementById('perf-sel-name');
@@ -2997,10 +3051,11 @@ function updatePerfThreads(threads, procs, sample) {
   }
   var owner = findThreadOwner(t.tid, t.name, procs);
   var ownerProc = owner && owner.proc ? owner.proc : null;
-  var rssKb = ownerProc ? (ownerProc.rss_kb || 0) : 0;
+  var rssKb = ownerProc ? numOrNull(ownerProc.rss_kb) : null;
+  _perfCheckIdentity('thread', t, ownerProc);
   if (sample || !perfHistCpu.length) {
-    _perfPush(perfHistCpu, t.cpu_pct || 0);
-    _perfPush(perfHistMem, ownerProc ? rssKb / 1024 : null);
+    _perfPush(perfHistCpu, numOrNull(t.cpu_pct));
+    _perfPush(perfHistMem, rssKb === null ? null : rssKb / 1024);
   }
   if (sel) sel.textContent = (t.name || '?') + ' · TID ' + t.tid;
   drawPerfChart('perf-pcpu', perfHistCpu, _perfChartColor('#bc8cff'), (t.name || '?') + ' CPU', '%', 100);
@@ -3012,7 +3067,7 @@ function updatePerfThreads(threads, procs, sample) {
     ['CPU', (t.cpu_pct || 0).toFixed(1) + '%'],
     ['状态', t.state === 'R' ? '运行 (R)' : (t.state === 'S' ? '睡眠 (S)' : '阻塞/其他 (' + (t.state || '?') + ')')],
     ['所属进程', ownerProc ? ((ownerProc.name || '?') + ' · PID ' + ownerProc.pid + (owner.via === 'name' ? '（同名唯一匹配）' : '')) : (owner && owner.via === 'ambiguous' ? '未知（同名 ' + owner.count + ' 条无法判定）' : '未知')],
-    ['所属进程内存（参考）', ownerProc ? _fmtMB(rssKb) : '—'],
+    ['所属进程内存（参考）', rssKb === null ? '—' : _fmtMB(rssKb)],
     ['CPU 时序', _histStats(perfHistCpu, '%')],
     ['重复上报', t._dupCount > 1 ? '×' + t._dupCount + ' 已合并为一行' : '无'],
     ['数据状态', _perfState() === 'live' ? '实时' : '最后已知值（' + ({stale:'数据陈旧',disconnected:'连接断开',unknown:'校验中',demo:'演示数据'}[_perfState()] || _perfState()) + '）'],
@@ -3045,7 +3100,9 @@ function drawPerfChart(canvasId, data, color, title, unit, fixedMax, emptyText) 
   var minV = 0;
   var range = (maxV - minV) || 1;
   var latest = vals[vals.length - 1];
-  var avg = vals.reduce(function(a, b) { return a + b; }, 0) / vals.length;
+  var segVals = lastSegmentValues(data); // 平均只算最后一段，不跨断点
+  var avg = segVals.length
+    ? segVals.reduce(function(a, b) { return a + b; }, 0) / segVals.length : latest;
   var n = data.length;
   var ys = h / range;
   // x 轴按采样时间定位（非等距下标）：断点/间隔如实反映
@@ -3083,7 +3140,7 @@ function drawPerfChart(canvasId, data, color, title, unit, fixedMax, emptyText) 
     return;
   }
   var avgY = pad.t + (maxV - avg) * ys;
-  if (vals.length >= 3) {
+  if (segVals.length >= 3) {
     ctx.strokeStyle = color + '44'; ctx.lineWidth = 1; ctx.setLineDash([4, 6]);
     ctx.beginPath(); ctx.moveTo(pad.l, avgY); ctx.lineTo(W - pad.r, avgY); ctx.stroke();
     ctx.setLineDash([]);
@@ -3107,12 +3164,26 @@ function drawPerfChart(canvasId, data, color, title, unit, fixedMax, emptyText) 
   var avgLabelY = avgY - 3;
   if (Math.abs(avgLabelY - curY) < 13) avgLabelY = curY + 14;
   avgLabelY = Math.min(pad.t + h, Math.max(pad.t + 8, avgLabelY));
-  if (vals.length >= 3) {
-    ctx.fillStyle = color + 'cc'; ctx.font = '9px system-ui'; ctx.textAlign = 'left';
-    ctx.fillText('平均 ' + avg.toFixed(1) + (unit || ''), pad.l + 4, avgLabelY);
+  // 标签底衬：平均/当前文字压线时仍可读（四图同口径）
+  function labelBackdrop(text, x, y, align, font) {
+    ctx.font = font;
+    var tw = ctx.measureText(text).width;
+    var bx = align === 'right' ? x - tw - 4 : x - 4;
+    ctx.fillStyle = 'rgba(9,12,16,0.82)';
+    ctx.fillRect(bx, y - 10, tw + 8, 14);
+    ctx.strokeStyle = 'rgba(120,140,165,0.35)'; ctx.lineWidth = 0.5;
+    ctx.strokeRect(bx, y - 10, tw + 8, 14);
   }
+  if (segVals.length >= 3) {
+    var avgText = '平均 ' + avg.toFixed(1) + (unit || '');
+    labelBackdrop(avgText, pad.l + 4, avgLabelY, 'left', '9px system-ui');
+    ctx.fillStyle = color + 'ee'; ctx.font = '9px system-ui'; ctx.textAlign = 'left';
+    ctx.fillText(avgText, pad.l + 4, avgLabelY);
+  }
+  var curText = '当前 ' + latest.toFixed(1) + (unit || '');
+  labelBackdrop(curText, W - pad.r + 58, curY, 'right', 'bold 10px system-ui');
   ctx.fillStyle = '#fff'; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'right';
-  ctx.fillText('当前 ' + latest.toFixed(1) + (unit || ''), W - pad.r + 58, curY);
+  ctx.fillText(curText, W - pad.r + 58, curY);
 }
 
 /* 总线计数器紧凑格式：18px 粗体 + tabular-nums 下每字符约 11px，
@@ -3724,7 +3795,8 @@ var _trainErrDetail = '', _opsErrDetail = '';
 var _trainKnown = false, _opsKnown = false;
 var _lastModels = [];
 var _trainQueriedAt = null, _opsQueriedAt = null;
-var _execUnknown = { train: false, ops: false }; // POST 超时/断网结果未知，确认前禁重复提交
+var _execUnknown = { train: false, ops: false }; // POST 结果未知，确认前禁重复提交
+var _execUnknownSince = { train: 0, ops: 0 };    // 未知时刻（performance.now），旧 GET 快照不解除
 var _execGuard = createInFlightGuard();
 var _fetchInFlight = {};
 var _statusSeq = { train: 0, ops: 0 };
@@ -3749,6 +3821,12 @@ function _setBackgroundInert(on) {
   });
 }
 function _openModal(kind, focusId) {
+  var other = kind === 'train' ? 'ops' : 'train';
+  var otherEl = document.getElementById(_modalCtx[other].overlayId);
+  if (otherEl && otherEl.classList.contains('show')) {
+    toast('请先关闭当前弹窗，再打开另一个（防跨弹窗串扰）');
+    return;
+  }
   var ctx = _modalCtx[kind];
   var overlay = document.getElementById(ctx.overlayId);
   if (!overlay) return;
@@ -3820,6 +3898,13 @@ function _initModals() {
         : (document.getElementById('ops-modal').classList.contains('show') ? 'ops' : null);
       if (!kind) return;
       var overlay = document.getElementById(_modalCtx[kind].overlayId);
+      var gate = document.getElementById(kind + '-confirm');
+      if (gate && !gate.hidden && !gate.contains(e.target)) {
+        // 确认门开着时焦点拉回门内（默认取消），不落回表单
+        var cancel = document.getElementById(kind + '-confirm-cancel');
+        if (cancel) cancel.focus();
+        return;
+      }
       if (overlay && !overlay.contains(e.target)) {
         var items = _focusables(overlay);
         if (items.length) items[0].focus();
@@ -3878,7 +3963,12 @@ function _setModalBusy(kind, busy) {
   if (!overlay) return;
   overlay.querySelectorAll('button, input, select, textarea').forEach(function(b) {
     if (b.classList.contains('modal-close')) return;
-    if (busy) { b.setAttribute('data-was-disabled', b.disabled ? '1' : ''); b.disabled = true; }
+    if (busy) {
+      if (!b.hasAttribute('data-was-disabled')) {
+        b.setAttribute('data-was-disabled', b.disabled ? '1' : '');
+      }
+      b.disabled = true;
+    }
     else if (b.hasAttribute('data-was-disabled')) {
       b.disabled = b.getAttribute('data-was-disabled') === '1';
       b.removeAttribute('data-was-disabled');
@@ -3890,7 +3980,11 @@ async function _runGuarded(kind, fn) {
   if (!_execGuard.tryAcquire(kind)) { toast('操作执行中，请勿重复提交'); return false; }
   _setModalBusy(kind, true);
   try { await fn(); return true; }
-  finally { _execGuard.release(kind); _setModalBusy(kind, false); _syncActionButtons(); }
+  finally {
+    _execGuard.release(kind); _setModalBusy(kind, false);
+    if (kind === 'train' && document.getElementById('train-backend')) syncTrainingForm();
+    _syncActionButtons();
+  }
 }
 function acceptConfirm(kind) {
   var ctx = _modalCtx[kind];
@@ -3943,30 +4037,43 @@ function _apiError(human, detail) {
 function _handleExecError(kind, err, label, refreshFn) {
   if (err && err.unknownOutcome) {
     _execUnknown[kind] = true;
+    _execUnknownSince[kind] = performance.now();
     _syncActionButtons();
-    toast(label + '结果未知（请求超时/断网，可能已执行），正在刷新状态确认；确认前已禁用重复提交');
+    toast(label + '结果未知（可能已执行），正在刷新状态确认；确认前已禁用重复提交');
     if (refreshFn) refreshFn();
     return true;
   }
   return false;
 }
-async function _fetchJson(url, opts) {
+function _fetchJson(url, opts) {
   opts = opts || {};
   var method = (opts.method || 'GET').toUpperCase();
   var key = method + ' ' + url;
-  // 同接口 GET 在途去重，防乱序覆盖；POST 由执行防重入守卫负责
-  if (method === 'GET' && _fetchInFlight[key]) return _fetchInFlight[key];
+  // 同接口 GET 在途去重，防乱序覆盖；但未知态确认刷新必须晚于
+  // POST 失败时刻：opts.freshAfter 之前的在途旧快照不去重、强制新发。
+  if (method === 'GET' && _fetchInFlight[key] &&
+      !(opts.freshAfter && _fetchInFlight[key].startedAt <= opts.freshAfter)) {
+    return _fetchInFlight[key].promise;
+  }
+  var startedAt = performance.now();
   var promise = (async function() {
     var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, opts.timeoutMs || (method === 'POST' ? 30000 : 8000)) : null;
     try {
       var fetchOpts = Object.assign({}, opts);
       delete fetchOpts.timeoutMs;
+      delete fetchOpts.freshAfter;
       if (ctrl) fetchOpts.signal = ctrl.signal;
       var r = await fetch(url, fetchOpts);
       var text = await r.text();
       var decoded = decodeJsonResponse(r.status, r.ok, text);
-      if (!decoded.ok) throw _apiError(decoded.human, decoded.detail);
+      if (!decoded.ok) {
+        var de = _apiError(decoded.human, decoded.detail);
+        de.status = decoded.status; de.kind = decoded.kind;
+        // POST 5xx/非 JSON/网关 502/503/504：可能已执行，标结果未知
+        de.unknownOutcome = isUnknownOutcome(method, decoded);
+        throw de;
+      }
       return decoded.data;
     } catch (err) {
       if (err && err.human) throw err;
@@ -3975,16 +4082,32 @@ async function _fetchJson(url, opts) {
         : (err && err.message ? err.message : '接口离线');
       var wrapped = _apiError(humanizeApiError(raw), raw);
       wrapped.isTimeout = isTimeout;
-      // POST 超时/断网：请求可能已被后端执行，结果未知
-      wrapped.unknownOutcome = method === 'POST' && (isTimeout || /failed to fetch|network|load failed/i.test(raw));
+      wrapped.unknownOutcome = isUnknownOutcome(method, {
+        timeout: isTimeout,
+        network: /failed to fetch|network|load failed/i.test(raw),
+        status: err && err.status, kind: err && err.kind,
+      });
       throw wrapped;
     } finally {
       if (timer) clearTimeout(timer);
-      if (method === 'GET') delete _fetchInFlight[key];
+      if (method === 'GET' && _fetchInFlight[key] &&
+          _fetchInFlight[key].promise === promise) delete _fetchInFlight[key];
     }
   })();
-  if (method === 'GET') _fetchInFlight[key] = promise;
+  promise._startedAt = startedAt;
+  if (method === 'GET') _fetchInFlight[key] = { promise: promise, startedAt: startedAt };
   return promise;
+}
+/* 执行守卫（handler 层，不只靠按钮 disabled）：返回拒绝原因或 ''。
+ * kind=train/ops；needKnown=false 仅 bag_info 查询类分级放行，
+ * 但结果未知时一律禁。 */
+function _execBlocked(kind, needKnown) {
+  if (_execUnknown[kind]) return '上次操作结果未知，已禁用重复提交；先刷新状态确认';
+  if (needKnown !== false) {
+    if (kind === 'train' && !_trainKnown) return '训练状态未知，已禁用；先刷新状态确认';
+    if (kind === 'ops' && !_opsKnown) return '运维状态未知，已禁用；先刷新状态确认';
+  }
+  return '';
 }
 
 function copyLog(id) {
@@ -4070,14 +4193,24 @@ function _syncActionButtons() {
   var bagRun = !!(bag && bag.running), learnRun = !!(learn && learn.running);
   setBtn('ops-bag-start-btn', !_opsKnown || bagRun || _execUnknown.ops,
     _execUnknown.ops ? '上次提交结果未知，刷新确认前禁用重复提交' : (!_opsKnown ? '运维状态未知，已禁用回灌' : 'Bag 回灌运行中，不能重复启动'));
-  setBtn('ops-bag-stop-btn', !_opsKnown || !bagRun,
-    !_opsKnown ? '运维状态未知' : 'Bag 回灌未运行，无需停止');
+  setBtn('ops-bag-stop-btn', !_opsKnown || !bagRun || _execUnknown.ops,
+    _execUnknown.ops ? '上次操作结果未知，刷新确认前禁用停止' : (!_opsKnown ? '运维状态未知' : 'Bag 回灌未运行，无需停止'));
+  setBtn('ops-bag-info-btn', _execUnknown.ops,
+    '上次操作结果未知，刷新确认前禁用查询 Bag 信息');
   setBtn('ops-eval-start-btn', !_opsKnown || learnRun || _execUnknown.ops,
     _execUnknown.ops ? '上次提交结果未知，刷新确认前禁用重复提交' : (!_opsKnown ? '运维状态未知，已禁用评估' : '学习任务运行中，不能重复启动评估'));
   setBtn('ops-loop-start-btn', !_opsKnown || learnRun || _execUnknown.ops,
     _execUnknown.ops ? '上次提交结果未知，刷新确认前禁用重复提交' : (!_opsKnown ? '运维状态未知，已禁用学习闭环' : '学习闭环运行中，不能重复启动'));
-  setBtn('ops-loop-stop-btn', !_opsKnown || !learnRun,
-    !_opsKnown ? '运维状态未知' : '学习任务未运行，无需停止');
+  setBtn('ops-loop-stop-btn', !_opsKnown || !learnRun || _execUnknown.ops,
+    _execUnknown.ops ? '上次操作结果未知，刷新确认前禁用停止' : (!_opsKnown ? '运维状态未知' : '学习任务未运行，无需停止'));
+  // 模型上线动态按钮同样受状态未知/结果未知约束
+  document.querySelectorAll('.promote-btn').forEach(function(b) {
+    if (_execGuard.isBusy('train')) return;
+    var dis = !_trainKnown || _execUnknown.train;
+    b.disabled = dis;
+    b.title = dis ? (_execUnknown.train
+      ? '上次操作结果未知，刷新确认前禁用上线' : '训练状态未知，已禁用上线；先刷新状态') : '';
+  });
 }
 function _startOperatePolling() {
   if (_operatePollTimer) return;
@@ -4099,9 +4232,17 @@ function _rebuildSection(el, sig, build) {
   var det = el.querySelector('details.err-detail');
   var wasOpen = !!(det && det.open);
   var focusSummary = !!(det && document.activeElement === det.querySelector('summary'));
-  el.setAttribute('data-sig', sig);
   el.textContent = '';
-  build(el);
+  try {
+    build(el);
+  } catch (err) {
+    // 构建异常明示且不推进签名：下轮渲染重试，不抛错断轮询
+    el.textContent = '';
+    el.appendChild(_opsEmpty('面板渲染异常：' + (err && err.message ? err.message : err) +
+      '（数据形状可能异常，已保留轮询重试）'));
+    return;
+  }
+  el.setAttribute('data-sig', sig); // build 成功后才推进签名
   var det2 = el.querySelector('details.err-detail');
   if (det2 && wasOpen) det2.open = true;
   if (det2 && focusSummary) det2.querySelector('summary').focus();
@@ -4110,14 +4251,40 @@ function renderOpsOverview(force) {
   var now = performance.now();
   if (!force && now - _opsOverviewAt < 800) return;
   _opsOverviewAt = now;
-  var nodes = Array.isArray(topoData.nodes) ? topoData.nodes : [];
-  var metrics = topoData.metrics || {};
-  var topics = Array.isArray(metrics.topics) ? metrics.topics : [];
-  var sm = metrics.sysmon || null;
+  var nodesRaw = Array.isArray(topoData.nodes) ? topoData.nodes : [];
+  var badNodes = 0;
+  var nodes = nodesRaw.filter(function(n) {
+    var okNode = n && typeof n === 'object' && !Array.isArray(n);
+    if (!okNode) badNodes += 1;
+    return okNode;
+  }).map(function(n) {
+    return {
+      name: typeof n.name === 'string' && n.name ? n.name : '?',
+      alive: n.alive === true ? true : (n.alive === false ? false : null),
+      pid: numOrNull(n.pid),
+    };
+  });
+  var metrics = (topoData.metrics && typeof topoData.metrics === 'object') ? topoData.metrics : {};
+  var topicsRaw = Array.isArray(metrics.topics) ? metrics.topics : [];
+  var badTopics = 0;
+  var topics = topicsRaw.filter(function(t) {
+    var okT = t && typeof t === 'object' && !Array.isArray(t);
+    if (!okT) badTopics += 1;
+    return okT;
+  }).map(function(t) {
+    var freq = numOrNull(t.freq), drop = numOrNull(t.drop), pub = numOrNull(t.pub);
+    if (freq === null || drop === null || pub === null) badTopics += 1;
+    return { topic: typeof t.topic === 'string' && t.topic ? t.topic : '?',
+             freq: freq, drop: drop, pub: pub };
+  });
+  var sm = (metrics.sysmon && typeof metrics.sysmon === 'object' &&
+    !Array.isArray(metrics.sysmon)) ? metrics.sysmon : null;
+  var smIssues = sm ? sysmonIssues(sm) : [];
   var alive = nodes.filter(function(n) { return n.alive === true; }).length;
   var unknownAlive = nodes.filter(function(n) { return n.alive !== true && n.alive !== false; }).length;
   var drops = topics.reduce(function(a, t) { return a + (t.drop || 0); }, 0);
   var pubs = topics.reduce(function(a, t) { return a + (t.pub || 0); }, 0);
+  // 数值异常话题不计入丢包率分母冒充 0（badTopics 面板明示）
   var dr = dropRatePct(drops, pubs);
   setText('ops-stat-nodes', nodes.length
     ? '存活 ' + alive + '/' + nodes.length + (unknownAlive ? ' · 未知 ' + unknownAlive : '') : '节点 —');
@@ -4130,13 +4297,15 @@ function renderOpsOverview(force) {
     if (!sm) sysEl.textContent = '系统 —';
     else {
       // 只染负载段：CPU/内存中性，负载按核数阈值上色
-      var lt = loadTone(sm.load1, sm.cpu_count);
+      var lt = loadTone(numOrNull(sm.load1) || 0, numOrNull(sm.cpu_count) || 1);
+      var fp0 = function(v) { var n = numOrNull(v); return n === null ? '—' : n.toFixed(0); };
       sysEl.appendChild(document.createTextNode(
-        'CPU ' + (sm.cpu_total_pct || 0).toFixed(0) + '% · 内存 ' +
-        (sm.mem_used_pct || 0).toFixed(0) + '% · '));
+        'CPU ' + fp0(sm.cpu_total_pct) + '% · 内存 ' + fp0(sm.mem_used_pct) + '% · '));
       var loadSpan = document.createElement('span');
       loadSpan.className = 'tone-' + lt;
-      loadSpan.textContent = '负载 ' + (sm.load1 || 0).toFixed(2) + '/' + (sm.cpu_count || '?') + '核';
+      loadSpan.textContent = '负载 ' + (numOrNull(sm.load1) === null ? '—' : sm.load1.toFixed(2)) +
+        '/' + (numOrNull(sm.cpu_count) === null ? '?' : sm.cpu_count) + '核' +
+        (smIssues.length ? ' · 字段异常 ' + smIssues.length : '');
       sysEl.appendChild(loadSpan);
       sysEl.title = '负载按核数判定：负载/核数 ≥1.2 过载、≥0.7 偏高；仅负载段上色';
     }
@@ -4158,7 +4327,8 @@ function renderOpsOverview(force) {
   // 瓷砖只留「— 见任务状态」，最近输出逐任务极短标注。
   var jobSig = JSON.stringify([_trainStatusError, _opsStatusError,
     _trainJob, bag, learn, _trainErrDetail, _opsErrDetail,
-    _fmtClock(_trainQueriedAt), _fmtClock(_opsQueriedAt)]);
+    _fmtClock(_trainQueriedAt), _fmtClock(_opsQueriedAt),
+    _execUnknown.train, _execUnknown.ops, _perfState()]);
   _rebuildSection(document.getElementById('ops-job-rows'), jobSig, function(jobRows) {
     if (_trainStatusError && _opsStatusError) {
       jobRows.appendChild(_opsRow('任务状态', '查询失败', 'crit'));
@@ -4185,12 +4355,21 @@ function renderOpsOverview(force) {
     }
     jobRows.appendChild(_opsRow('训练查询', _fmtClock(_trainQueriedAt), 'idle'));
     jobRows.appendChild(_opsRow('运维查询', _fmtClock(_opsQueriedAt), 'idle'));
+    var unknownKinds = [];
+    if (_execUnknown.train) unknownKinds.push('训练');
+    if (_execUnknown.ops) unknownKinds.push('运维');
+    jobRows.appendChild(_opsRow('提交保护', unknownKinds.length
+      ? unknownKinds.join('、') + '上次操作结果未知，相关按钮已禁用，刷新确认后恢复'
+      : '无结果未知操作；状态未知时启动/上线/停止自动禁用', unknownKinds.length ? 'warn' : 'idle'));
+    jobRows.appendChild(_opsRow('数据状态', _perfState() === 'live' ? '实时' : '最后已知值（' +
+      ({stale:'数据陈旧',disconnected:'连接断开',unknown:'校验中',demo:'演示数据'}[_perfState()] || _perfState()) + '）',
+      _perfState() === 'live' ? 'ok' : 'warn'));
     var foot = document.createElement('div'); foot.className = 'ops-panel-foot';
     foot.textContent = '只读查询，不启动任务；执行入口在上方瓷砖弹窗（均有确认门）。';
     jobRows.appendChild(foot);
   });
 
-  var nodeSig = JSON.stringify([_perfState(), nodes.map(function(n) {
+  var nodeSig = JSON.stringify([_perfState(), badNodes, nodes.map(function(n) {
     return [n.name, n.alive, n.pid]; })]);
   _rebuildSection(document.getElementById('ops-node-summary'), nodeSig, function(nodeBox) {
     if (!nodes.length) {
@@ -4203,20 +4382,23 @@ function renderOpsOverview(force) {
     nodeBox.appendChild(_opsRow('离线', offline.length
       ? offline.slice(0, 4).map(function(n) { return n.name || '?'; }).join('、') + (offline.length > 4 ? ' 等 ' + offline.length + ' 个' : '')
       : '无', offline.length ? 'crit' : (_perfState() === 'live' ? 'ok' : 'warn')));
-    var groups = {};
+    // Map 分组：节点名前缀 __proto__/constructor 不污染原型
+    var groups = new Map();
     nodes.forEach(function(n) {
       var g = String(n.name || '?').split(/[_\-/]/)[0] || '?';
-      groups[g] = groups[g] || { total: 0, alive: 0 };
-      groups[g].total += 1; if (n.alive === true) groups[g].alive += 1;
+      if (!groups.has(g)) groups.set(g, { total: 0, alive: 0 });
+      var gv = groups.get(g);
+      gv.total += 1; if (n.alive === true) gv.alive += 1;
     });
     var grow = document.createElement('div'); grow.className = 'ops-group-row';
-    Object.keys(groups).sort().forEach(function(g) {
+    Array.from(groups.keys()).sort().forEach(function(g) {
       var sp = document.createElement('span');
       var b = document.createElement('b'); b.textContent = g;
       sp.appendChild(b);
-      sp.appendChild(document.createTextNode(' ' + groups[g].alive + '/' + groups[g].total));
+      sp.appendChild(document.createTextNode(' ' + groups.get(g).alive + '/' + groups.get(g).total));
       grow.appendChild(sp);
     });
+    if (badNodes) nodeBox.appendChild(_opsRow('异常条目', badNodes + ' 条节点数据形状异常已丢弃', 'warn'));
     nodeBox.appendChild(grow);
     var chips = document.createElement('div'); chips.className = 'ops-node-chips';
     nodes.forEach(function(n) {
@@ -4233,8 +4415,8 @@ function renderOpsOverview(force) {
       _perfState() === 'live' ? 'ok' : 'warn'));
   });
 
-  var topicSig = JSON.stringify(topics.map(function(t) {
-    return [t.topic, Math.round((t.freq || 0) * 10), t.drop, t.pub]; }));
+  var topicSig = JSON.stringify([badTopics, topics.map(function(t) {
+    return [t.topic, t.freq === null ? null : Math.round(t.freq * 10), t.drop, t.pub]; })]);
   _rebuildSection(document.getElementById('ops-topic-summary'), topicSig, function(topicBox) {
     if (!topics.length) {
       topicBox.appendChild(_opsEmpty('等待话题数据：仿真未运行或链路未连接时无话题上报。'));
@@ -4242,12 +4424,14 @@ function renderOpsOverview(force) {
     }
     topics.slice().sort(function(a, b) { return (b.freq || 0) - (a.freq || 0); }).slice(0, 8)
       .forEach(function(t) {
-        var tr = dropRatePct(t.drop || 0, t.pub || 0);
+        var tr = (t.drop === null || t.pub === null) ? null : dropRatePct(t.drop, t.pub);
         topicBox.appendChild(_opsRow(String(t.topic || '?'),
-          (t.freq || 0).toFixed(1) + ' Hz · 丢 ' + (t.drop || 0) +
+          (t.freq === null ? '— Hz' : t.freq.toFixed(1) + ' Hz') +
+          ' · 丢 ' + (t.drop === null ? '—' : t.drop) +
           (tr !== null && tr > 0 ? '（' + tr.toFixed(1) + '%）' : ''),
           t.drop > 0 ? 'warn' : ''));
       });
+    if (badTopics) topicBox.appendChild(_opsRow('异常条目', badTopics + ' 条话题数值异常，显 — 不计 0', 'warn'));
     if (topics.length > 8) {
       topicBox.appendChild(_opsEmpty('其余 ' + (topics.length - 8) + ' 个话题频率更低，见「分析」话题 QoS。'));
     }
@@ -4260,8 +4444,9 @@ function renderOpsOverview(force) {
   function recentRow(label, job, known, err, queriedAt) {
     if (err) return [label, '查询失败（详情见任务状态）', 'idle'];
     if (!known || !job) return [label, '尚未查询', 'idle'];
-    var tail = Array.isArray(job.log_tail) ? job.log_tail : [];
-    var last = tail.length ? String(tail[tail.length - 1]) : '';
+    var tail = Array.isArray(job.log_tail)
+      ? job.log_tail.filter(function(l) { return typeof l === 'string'; }) : [];
+    var last = tail.length ? tail[tail.length - 1] : '';
     if (last) {
       return [label, last + (job.running ? '' :
         '（任务未运行，最后输出 · 查询于 ' + _fmtClock(queriedAt) + '）'), ''];
@@ -4355,13 +4540,20 @@ function syncTrainingForm() {
 
 async function refreshTrainingStatus() {
   var seq = ++_statusSeq.train;
+  var sinceAtCall = _execUnknownSince.train;
   try {
-    var d = await _fetchJson(serverUrl + '/api/training/status');
+    var req = _fetchJson(serverUrl + '/api/training/status',
+      _execUnknown.train ? { freshAfter: sinceAtCall } : {});
+    var reqStartedAt = req._startedAt || performance.now();
+    var d = await req;
     if (seq !== _statusSeq.train) return;
     var shape = assertTrainingStatus(d);
     if (!shape.ok) throw _apiError(shape.human, shape.detail);
     _trainStatusError = ''; _trainErrDetail = ''; _trainKnown = true; _trainQueriedAt = new Date();
-    if (_execUnknown.train) { _execUnknown.train = false; toast('已刷新确认训练状态，可继续操作'); }
+    // 只有晚于 POST 失败时刻发出的确认请求才能解除未知态
+    if (_execUnknown.train && reqStartedAt > _execUnknownSince.train) {
+      _execUnknown.train = false; toast('已刷新确认训练状态，可继续操作');
+    }
     _pollFailures.train = 0;
     
     _setErrDetail('train', '');
@@ -4390,9 +4582,14 @@ async function refreshTrainingStatus() {
 }
 
 function renderTrainingStatus(d) {
-  var job = (d && d.job) || {};
-  // models 缺失（null）时保留已有列表，启动成功不清模型列表
-  var models = (d && Array.isArray(d.models)) ? d.models : _lastModels;
+  var job = (d && d.job && typeof d.job === 'object' && !Array.isArray(d.job)) ? d.job : {};
+  // models 缺失（null）时保留已有列表，启动成功不清模型列表；
+  // 渲染前再过形状过滤，坏元素不进列表/下拉
+  var models = (d && Array.isArray(d.models))
+    ? d.models.filter(function(m) {
+        return m && typeof m === 'object' && typeof m.name === 'string' && m.name;
+      })
+    : _lastModels;
   _lastModels = models;
   _trainJob = job;
   var st = document.getElementById('train-status'), modelEl = document.getElementById('train-model');
@@ -4403,14 +4600,16 @@ function renderTrainingStatus(d) {
     '训练：' + js.label + (job.model_name ? ' · 模型 ' + job.model_name : ' · 暂无模型'), js.tone);
   _setTileStatus('ops-tile-training',
     js.label + (job.model_name ? ' · 模型 ' + job.model_name : ' · 暂无训练任务'), js.tone);
-  var log = (job.log_tail || []).join('\n');
+  var log = (Array.isArray(job.log_tail)
+    ? job.log_tail.filter(function(l) { return typeof l === 'string'; }) : []).join('\n');
   _logSet(document.getElementById('train-log'),
     log || (job.running ? '训练运行中，暂无日志输出。' : '暂无训练任务。开始训练前会先过确认门。'),
     !log);
   // 模型列表/下拉签名不变不重建，轮询不打断焦点
-  var modelSig = models.map(function(m) {
-    return [m.name, m.backend, m.mtime, m.promotable ? 1 : 0].join('/');
-  }).join(',');
+  var modelSig = JSON.stringify(models.map(function(m) {
+    return [m.name, m.backend, m.mtime, m.promotable ? 1 : 0,
+      m.sample_count, m.metrics || null];
+  }));
   if (modelSig !== renderTrainingStatus._modelSig) {
     renderTrainingStatus._modelSig = modelSig;
     renderModelList(models);
@@ -4427,7 +4626,19 @@ function renderTrainingStatus(d) {
         opt.textContent = String(m.name || '');
         init.appendChild(opt);
       });
-      init.value = cur;
+      if (cur && !Array.from(init.options).some(function(o) { return o.value === cur; })) {
+        // 原选初始化模型已消失：明示保留为禁用项，校验会拒绝，不静默换值
+        var gone = document.createElement('option');
+        gone.value = cur;
+        gone.textContent = cur + '（已消失，请重选）';
+        gone.disabled = true;
+        init.appendChild(gone);
+        init.value = cur;
+        init.title = '原选初始化模型「' + cur + '」已不在模型列表中，请重选';
+      } else {
+        init.value = cur;
+        init.title = '';
+      }
     }
   }
   _syncActionButtons();
@@ -4444,9 +4655,9 @@ function renderModelList(models) {
     return;
   }
   models.slice().sort(function(a, b) { return (b.mtime || 0) - (a.mtime || 0); }).forEach(function(m) {
-    var metric = m.metrics || {};
-    var loss = metric.mse != null ? (' mse ' + Number(metric.mse).toFixed(4))
-      : (metric.mae != null ? (' mae ' + Number(metric.mae).toFixed(4)) : '');
+    var metric = (m.metrics && typeof m.metrics === 'object') ? m.metrics : {};
+    var loss = (typeof metric.mse === 'number' && isFinite(metric.mse)) ? (' mse ' + metric.mse.toFixed(4))
+      : ((typeof metric.mae === 'number' && isFinite(metric.mae)) ? (' mae ' + metric.mae.toFixed(4)) : '');
     var row = document.createElement('div'); row.className = 'model-row';
     var left = document.createElement('span');
     var name = document.createElement('b'); name.style.color = '#58a6ff';
@@ -4461,7 +4672,13 @@ function renderModelList(models) {
     if (m.promotable) {
       var btn = document.createElement('button');
       btn.type = 'button';
+      btn.className = 'promote-btn';
       btn.textContent = '上线';
+      if (!_trainKnown || _execUnknown.train) {
+        btn.disabled = true;
+        btn.title = _execUnknown.train
+          ? '上次操作结果未知，刷新确认前禁用上线' : '训练状态未知，已禁用上线；先刷新状态';
+      }
       btn.setAttribute('aria-label', '上线模型 ' + String(m.name || ''));
       btn.addEventListener('click', function() { promoteTrainingModel(String(m.name || '')); });
       right.appendChild(btn);
@@ -4472,6 +4689,9 @@ function renderModelList(models) {
 }
 
 function startTraining() {
+  var blocked = _execBlocked('train');
+  if (blocked) { toast(blocked); _syncActionButtons(); return; }
+  if (_trainJob && _trainJob.running) { toast('训练运行中，不能重复启动'); return; }
   var v = validateTrainingForm({
     backend: document.getElementById('train-backend').value,
     name: document.getElementById('train-name').value,
@@ -4491,6 +4711,8 @@ function startTraining() {
 }
 
 async function _doStartTraining(payload) {
+  var blocked = _execBlocked('train');
+  if (blocked) { toast(blocked); _syncActionButtons(); return; }
   var clean = Object.assign({}, payload);
   delete clean.status_unknown;
   try {
@@ -4499,10 +4721,16 @@ async function _doStartTraining(payload) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(clean),
     });
-    var shape = assertExecResponse(d);
-    if (!shape.ok) throw _apiError(shape.human, shape.detail);
+    var shape = assertExecResponse(d, 'training_start');
+    if (!shape.ok) {
+      var se = _apiError(shape.human, shape.detail);
+      se.unknownOutcome = true; // 含糊响应可能已执行，禁重复提交待刷新确认
+      throw se;
+    }
     toast('训练已启动');
-    if (d.job) renderTrainingStatus({ job: d.job, models: Array.isArray(d.models) ? d.models : null });
+    if (d.job && !validateJobShape(d.job)) {
+      renderTrainingStatus({ job: d.job, models: Array.isArray(d.models) ? d.models : null });
+    }
     refreshTrainingStatus();
   } catch (err) {
     if (_handleExecError('train', err, '训练启动', refreshTrainingStatus)) {
@@ -4516,15 +4744,23 @@ async function _doStartTraining(payload) {
 
 function promoteTrainingModel(name) {
   if (!validateModelName(name)) { toast('模型名不合法，已拒绝上线'); return; }
+  var blocked = _execBlocked('train');
+  if (blocked) { toast(blocked); _syncActionButtons(); return; }
   _showConfirm('train', 'training_promote', { name: name }, async function(values) {
+    var blocked2 = _execBlocked('train');
+    if (blocked2) { toast(blocked2); _syncActionButtons(); return; }
     try {
       var d = await _fetchJson(serverUrl + '/api/training/promote', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: values.name }),
       });
-      var shape = assertExecResponse(d);
-      if (!shape.ok) throw _apiError(shape.human, shape.detail);
+      var shape = assertExecResponse(d, 'training_promote');
+      if (!shape.ok) {
+        var se = _apiError(shape.human, shape.detail);
+        se.unknownOutcome = true;
+        throw se;
+      }
       toast('已上线 ' + values.name);
       refreshTrainingStatus();
     } catch (err) {
@@ -4548,7 +4784,8 @@ function _renderOpsJob(idPrefix, job) {
   _setTileStatus(idPrefix === 'ops-bag' ? 'ops-tile-bag' : 'ops-tile-learning',
     js.label + (job && job.running ? '' : (idPrefix === 'ops-bag' ? ' · 暂无回灌任务' : ' · 暂无学习任务')),
     js.tone);
-  var lines = (job && job.log_tail) || [];
+  var lines = (job && Array.isArray(job.log_tail))
+    ? job.log_tail.filter(function(l) { return typeof l === 'string'; }) : [];
   _logSet(document.getElementById(idPrefix + '-log'),
     lines.length ? lines.join('\n')
       : (job && job.running ? '任务运行中，暂无日志输出。'
@@ -4580,13 +4817,19 @@ function setOpsOutput(text) {
 
 async function refreshOpsStatus() {
   var seq = ++_statusSeq.ops;
+  var sinceAtCall = _execUnknownSince.ops;
   try {
-    var d = await _fetchJson(serverUrl + '/api/ops/status');
+    var req = _fetchJson(serverUrl + '/api/ops/status',
+      _execUnknown.ops ? { freshAfter: sinceAtCall } : {});
+    var reqStartedAt = req._startedAt || performance.now();
+    var d = await req;
     if (seq !== _statusSeq.ops) return;
     var shape = assertOpsStatus(d);
     if (!shape.ok) throw _apiError(shape.human, shape.detail);
     _opsStatusError = ''; _opsErrDetail = ''; _opsKnown = true; _opsQueriedAt = new Date();
-    if (_execUnknown.ops) { _execUnknown.ops = false; toast('已刷新确认运维状态，可继续操作'); }
+    if (_execUnknown.ops && reqStartedAt > _execUnknownSince.ops) {
+      _execUnknown.ops = false; toast('已刷新确认运维状态，可继续操作');
+    }
     _pollFailures.ops = 0;
     
     _setErrDetail('ops', '');
@@ -4620,22 +4863,38 @@ async function refreshOpsStatus() {
   }
 }
 
+var OPS_ACTIONS = ['bag_replay_start', 'bag_replay_stop', 'bag_info',
+  'learning_eval_start', 'learning_full_start', 'learning_stop'];
 async function runOpsAction(action, extra) {
+  if (OPS_ACTIONS.indexOf(action) < 0) {
+    setOpsOutput('未知操作「' + action + '」，已拒绝执行。');
+    toast('未知操作，已拒绝执行');
+    return;
+  }
+  var blocked = _execBlocked('ops', action !== 'bag_info');
+  if (blocked) { toast(blocked); setOpsOutput(blocked + '。未发出请求。'); _syncActionButtons(); return; }
   var payload = Object.assign({ action: action }, extra || {});
+  delete payload.status_unknown;
   try {
     var d = await _fetchJson(serverUrl + '/api/ops/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    var shape = assertExecResponse(d);
-    if (!shape.ok) throw _apiError(shape.human, shape.detail);
-    setOpsOutput(d.message || d.output || '操作已提交（后端确认成功，未返回输出）。');
+    var shape = assertExecResponse(d, action);
+    if (!shape.ok) {
+      var se = _apiError(shape.human, shape.detail);
+      se.unknownOutcome = true;
+      throw se;
+    }
+    setOpsOutput((typeof d.message === 'string' && d.message) ||
+      (typeof d.output === 'string' && d.output) ||
+      '操作已提交（后端确认成功，未返回输出）。');
     toast(action === 'bag_info' ? 'Bag 信息查询已返回' : '操作已提交');
     refreshOpsStatus();
   } catch (err) {
     if (_handleExecError('ops', err, '操作', refreshOpsStatus)) {
-      setOpsOutput('操作结果未知（请求超时/断网，可能已执行）。已强制刷新状态，确认前禁用重复提交。');
+      setOpsOutput('操作结果未知（可能已执行）。已强制刷新状态，确认前禁用重复提交。');
       return;
     }
     setOpsOutput('操作失败：' + (err.human || humanizeApiError(err.message)) +
@@ -4657,6 +4916,16 @@ function _opsFormValues() {
 }
 
 function _opsConfirmAction(action, extraValues) {
+  var blocked = _execBlocked('ops', action !== 'bag_info');
+  if (blocked) { toast(blocked); _syncActionButtons(); return; }
+  var bagRun = !!(_opsJobs && _opsJobs.bag_replay && _opsJobs.bag_replay.running);
+  var learnRun = !!(_opsJobs && _opsJobs.learning_loop && _opsJobs.learning_loop.running);
+  if (action === 'bag_replay_start' && bagRun) { toast('Bag 回灌运行中，不能重复启动'); return; }
+  if ((action === 'learning_eval_start' || action === 'learning_full_start') && learnRun) {
+    toast('学习任务运行中，不能重复启动'); return;
+  }
+  if (action === 'bag_replay_stop' && !bagRun) { toast('Bag 回灌未运行，无需停止'); return; }
+  if (action === 'learning_stop' && !learnRun) { toast('学习任务未运行，无需停止'); return; }
   var raw = _opsFormValues();
   if (action === 'learning_full_start') raw.promote = document.getElementById('ops-loop-promote').checked;
   var v = validateOpsForm(action, raw);
@@ -4666,10 +4935,10 @@ function _opsConfirmAction(action, extraValues) {
 }
 
 function startBagReplay() { _opsConfirmAction('bag_replay_start'); }
-function stopBagReplay() {
-  _showConfirm('ops', 'bag_replay_stop', {}, function() { return runOpsAction('bag_replay_stop'); });
-}
+function stopBagReplay() { _opsConfirmAction('bag_replay_stop'); }
 function runBagInfo() {
+  var blocked = _execBlocked('ops', false);
+  if (blocked) { toast(blocked); _syncActionButtons(); return; }
   var v = validateOpsForm('bag_info', _opsFormValues());
   if (!_showFormErrors('ops', v.errors)) return;
   _showConfirm('ops', 'bag_info', v.values, function(vals) {
@@ -4679,9 +4948,7 @@ function runBagInfo() {
 }
 function startLearningEval() { _opsConfirmAction('learning_eval_start'); }
 function startLearningFull() { _opsConfirmAction('learning_full_start'); }
-function stopLearningLoop() {
-  _showConfirm('ops', 'learning_stop', {}, function() { return runOpsAction('learning_stop'); });
-}
+function stopLearningLoop() { _opsConfirmAction('learning_stop'); }
 
 async function setEnvironment() {
   var lighting = document.getElementById('env-lighting').value;
@@ -5213,6 +5480,16 @@ window.flowboard = {
   _dr: _dr,
   _topoData: function () { return topoData; },
   _freshness: function () { return _freshnessResult; },
+  _updatePerf: updatePerf,
+  _perfSampleBackground: _perfSampleBackground,
+  _perfDebug: function () {
+    return { sysCpu: perfHistSysCpu.slice(), cpu: perfHistCpu.slice(),
+      mem: perfHistMem.slice(), selPid: perfSelPid, selTid: perfSelTid,
+      identity: Object.assign({}, _perfSelIdentity) };
+  },
+  _debugSetFreshness: function (state) {
+    return _renderFreshness({ state: state, dataAgeSec: 0, reason: 'probe' });
+  },
   _auditMaterials: function () { return _auditSceneMaterials(scene3d); }
 };
 

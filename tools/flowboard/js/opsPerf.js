@@ -47,12 +47,19 @@ export function dedupePerfItems(kind, items) {
     if (typeof key !== 'number' || !isFinite(key) || key <= 0 || Math.floor(key) !== key) { dropped += 1; return; }
     // 数值字段校验：cpu/rss/线程数出现时必须是非负有限数，
     // 字符串/NaN/负数条目丢弃计数，不画假 0
-    var badNum = ['cpu_pct', 'rss_kb', 'thread_count'].some(function (f) {
-      return it[f] !== undefined && it[f] !== null &&
+    // R4：数值 null/缺失同样丢弃计数，绝不明示画 0；合并条目字段
+    // 齐全才不自相矛盾（进程须 cpu/rss/线程数，线程须 cpu）。
+    var reqNum = kind === 'proc' ? ['cpu_pct', 'rss_kb', 'thread_count'] : ['cpu_pct'];
+    var badNum = reqNum.some(function (f) {
+      return typeof it[f] !== 'number' || !isFinite(it[f]) || it[f] < 0;
+    }) || ['rss_kb', 'thread_count'].some(function (f) {
+      return it[f] !== undefined &&
         (typeof it[f] !== 'number' || !isFinite(it[f]) || it[f] < 0);
     });
     if (badNum) { dropped += 1; return; }
-    if (it.name !== undefined && typeof it.name !== 'string') { dropped += 1; return; }
+    if (typeof it.name !== 'string' || !it.name) { dropped += 1; return; }
+    if (it.state !== undefined && it.state !== null && typeof it.state !== 'string') { dropped += 1; return; }
+    if (it.threads !== undefined && it.threads !== null && !Array.isArray(it.threads)) { dropped += 1; return; }
     var prev = byKey.get(key);
     if (!prev) {
       var copy = Object.assign({}, it, { _dupCount: 1 });
@@ -87,12 +94,19 @@ export function pickDefaultPerf(kind, items) {
  * 不拿同名进程的 RSS 冒充线程内存时必须标注参考）。 */
 export function findThreadOwner(tid, threadName, procs) {
   var list = Array.isArray(procs) ? procs : [];
+  var tidMatches = [];
   for (var i = 0; i < list.length; i++) {
-    var ths = list[i].threads || [];
+    var ths = Array.isArray(list[i].threads) ? list[i].threads : [];
     for (var j = 0; j < ths.length; j++) {
-      if (ths[j] && ths[j].tid === tid) return { proc: list[i], via: 'tid' };
+      if (ths[j] && ths[j].tid === tid &&
+          !tidMatches.some(function (m) { return m.pid === list[i].pid; })) {
+        tidMatches.push(list[i]);
+      }
     }
   }
+  if (tidMatches.length === 1) return { proc: tidMatches[0], via: 'tid' };
+  // 同一 tid 被多个进程认领（pid 复用/上报错乱）：判未知不冒认
+  if (tidMatches.length > 1) return { proc: null, via: 'ambiguous', count: tidMatches.length };
   var same = list.filter(function (p) { return threadName && p.name === threadName; });
   if (same.length === 1) return { proc: same[0], via: 'name' };
   // 同名多条无法判定归属：判未知（调用方断点不画），不冒认第一条
@@ -200,7 +214,8 @@ export function confirmSpec(action, v) {
         confirmText: '确认查询',
         lines: [
           'Bag 文件：' + (v.path || '—'),
-          '副作用：向后端发起查询；该接口是否只读尚未验证，不保证无副作用。',
+          '风险等级：查询类（低）——但该接口是否只读尚未验证，不保证无副作用。',
+          '副作用：向后端发起查询；上次操作结果未知时本查询同样禁用，先刷新状态确认。',
         ],
       };
     case 'training_start':
@@ -222,7 +237,7 @@ export function confirmSpec(action, v) {
         confirmText: '确认上线',
         lines: [
           '模型：' + (v.name || '—'),
-          '副作用：该模型将成为运行时当前模型，后续仿真/推理立即改用它；回滚需重新上线旧模型。',
+          '副作用：该模型将成为运行时当前模型，后续仿真/推理立即改用它；回滚需重新上线旧模型。' + (v.status_unknown ? '警告：当前训练状态未知，已禁用上线，请先刷新状态。' : ''),
         ],
       };
     case 'bag_replay_start':
@@ -317,12 +332,12 @@ export function decodeJsonResponse(status, httpOk, text) {
   try { data = JSON.parse(body); } catch (e) {
     var first = body.split('\n')[0].slice(0, 160);
     var detail = '接口返回非 JSON（HTTP ' + status + '）：' + (first || '空响应');
-    return { ok: false, human: humanizeApiError(detail), detail: detail };
+    return { ok: false, human: humanizeApiError(detail), detail: detail, status: status, kind: 'non-json' };
   }
   if (!httpOk) {
     var em = (data && (data.error || data.message)) || '';
     var d2 = 'HTTP ' + status + (em ? '：' + em : '');
-    return { ok: false, human: humanizeApiError(d2), detail: d2 };
+    return { ok: false, human: humanizeApiError(d2), detail: d2, status: status, kind: 'http' };
   }
   if (data === null || typeof data !== 'object' || Array.isArray(data)) {
     var d3 = '接口返回形状异常（' + (data === null ? 'null' : typeof data) + '），缺少任务状态字段';
@@ -356,11 +371,14 @@ export function validateJobShape(job) {
     return '任务 log_tail 不是字符串数组';
   }
   if (job.pid !== undefined && job.pid !== null &&
-      (typeof job.pid !== 'number' || !isFinite(job.pid) || job.pid < 0)) return '任务 pid 类型异常';
-  if (job.model_name !== undefined && job.model_name !== null && typeof job.model_name !== 'string') return '任务 model_name 类型异常';
+      (typeof job.pid !== 'number' || !isFinite(job.pid) || job.pid <= 0 ||
+       Math.floor(job.pid) !== job.pid)) return '任务 pid 类型异常';
+  if (job.model_name !== undefined && job.model_name !== null &&
+      (typeof job.model_name !== 'string' || !job.model_name)) return '任务 model_name 类型异常';
   if (job.error !== undefined && job.error !== null && typeof job.error !== 'string') return '任务 error 类型异常';
   if (job.returncode !== undefined && job.returncode !== null &&
-      (typeof job.returncode !== 'number' || !isFinite(job.returncode))) return '任务 returncode 类型异常';
+      (typeof job.returncode !== 'number' || !isFinite(job.returncode) ||
+       Math.floor(job.returncode) !== job.returncode)) return '任务 returncode 类型异常';
   return '';
 }
 function _shapeFail(detail) {
@@ -384,6 +402,19 @@ export function assertTrainingStatus(d) {
     if (m.sample_count !== undefined && m.sample_count !== null &&
         (typeof m.sample_count !== 'number' || !isFinite(m.sample_count) || m.sample_count < 0)) return _shapeFail('models[' + i + '].sample_count 类型异常');
     if (m.metrics !== undefined && m.metrics !== null && !_isPlainObj(m.metrics)) return _shapeFail('models[' + i + '].metrics 类型异常');
+    if (_isPlainObj(m.metrics)) {
+      var mk = Object.keys(m.metrics);
+      for (var q = 0; q < mk.length; q++) {
+        var mv = m.metrics[mk[q]];
+        if (mv !== null && mv !== undefined && typeof mv === 'number' && !isFinite(mv)) {
+          return _shapeFail('models[' + i + '].metrics.' + mk[q] + ' 非有限数');
+        }
+        if ((mk[q] === 'mse' || mk[q] === 'mae') && mv !== null && mv !== undefined &&
+            (typeof mv !== 'number' || !isFinite(mv) || mv < 0)) {
+          return _shapeFail('models[' + i + '].metrics.' + mk[q] + ' 类型异常');
+        }
+      }
+    }
   }
   return { ok: true, job: d.job, models: d.models };
 }
@@ -399,23 +430,127 @@ export function assertOpsStatus(d) {
   }
   return { ok: true, jobs: d.jobs };
 }
-/* 执行（POST）响应校验：须显式成功（ok===true）或带合法任务/
- * 输出字段；{error}、ok:"false"、无字段对象一律拒绝，不报成功。 */
-export function assertExecResponse(d) {
+/* 执行（POST）响应校验（R4 按 action 分级，fail-closed）：
+ * message/output/model/promoted 非空不能单独作成功证据（
+ * {message:"failed…"}/{output:"ERROR"}/{model:"m0"} 均拒绝）。
+ * 启动类须 ok===true 或对应 job.running===true；
+ * 停止类须 ok===true 或对应 job.running===false；
+ * 上线须 ok===true（或 promoted===true 布尔显式证据）；
+ * bag_info 须 ok===true 或 info/bag 对象。
+ * 响应里只要带 job/jobs/models，就必须先过同一形状校验，
+ * 形状异常整体拒绝（不渲染、不报成功）。未知 action 拒绝。 */
+var EXEC_START_JOBS = {
+  training_start: null, bag_replay_start: 'bag_replay',
+  learning_eval_start: 'learning_loop', learning_full_start: 'learning_loop',
+};
+var EXEC_STOP_JOBS = { bag_replay_stop: 'bag_replay', learning_stop: 'learning_loop' };
+export function assertExecResponse(d, action) {
   if (!_isPlainObj(d)) return _shapeFail('执行响应形状异常（非对象）');
   if ('ok' in d && typeof d.ok !== 'boolean') return _shapeFail('执行响应 ok 字段类型异常');
   if (d.ok === false || (d.error !== undefined && d.error !== null && d.error !== '')) {
     var em = String(d.error || d.message || '后端返回 ok:false');
     return { ok: false, human: humanizeApiError(em), detail: em };
   }
-  if (d.ok === true) return { ok: true, data: d };
-  if (!validateJobShape(d.job)) return { ok: true, data: d };
-  if (_isPlainObj(d.jobs) && assertOpsStatus(d).ok) return { ok: true, data: d };
-  if (typeof d.message === 'string' && d.message) return { ok: true, data: d };
-  if (typeof d.output === 'string' && d.output) return { ok: true, data: d };
-  if (typeof d.promoted === 'string' && d.promoted) return { ok: true, data: d };
-  if (typeof d.model === 'string' && d.model) return { ok: true, data: d };
-  return _shapeFail('执行响应无显式成功/任务字段：' + JSON.stringify(d).slice(0, 160));
+  // 内嵌 job/jobs/models 形状先行：坏形状不许借 ok:true 蒙混渲染
+  if (d.job !== undefined) {
+    var je = validateJobShape(d.job);
+    if (je) return _shapeFail('执行响应 job ' + je);
+    if (d.job.error) return { ok: false, human: humanizeApiError(String(d.job.error)), detail: String(d.job.error) };
+  }
+  if (d.jobs !== undefined) {
+    var os = assertOpsStatus(d);
+    if (!os.ok) return os;
+  }
+  if (d.models !== undefined) {
+    var ts = assertTrainingStatus({ job: d.job || { running: false }, models: d.models });
+    if (!ts.ok) return ts;
+  }
+  if (d.message !== undefined && d.message !== null && typeof d.message !== 'string') {
+    return _shapeFail('执行响应 message 类型异常');
+  }
+  if (d.output !== undefined && d.output !== null && typeof d.output !== 'string') {
+    return _shapeFail('执行响应 output 类型异常');
+  }
+  var act = String(action || '');
+  function jobFor(map) {
+    var key = map[act];
+    if (key === null) return d.job || null;         // 训练：顶层 job
+    if (key && _isPlainObj(d.jobs)) return d.jobs[key] || null;
+    return d.job || null;
+  }
+  if (Object.prototype.hasOwnProperty.call(EXEC_START_JOBS, act)) {
+    var sj = jobFor(EXEC_START_JOBS);
+    if (d.ok === true) return { ok: true, data: d };
+    if (sj && sj.running === true) return { ok: true, data: d };
+    return _shapeFail('启动响应无明确成功证据（须 ok:true 或任务 running:true）：' +
+      JSON.stringify(d).slice(0, 160));
+  }
+  if (Object.prototype.hasOwnProperty.call(EXEC_STOP_JOBS, act)) {
+    var tj = jobFor(EXEC_STOP_JOBS);
+    if (d.ok === true) return { ok: true, data: d };
+    if (tj && tj.running === false) return { ok: true, data: d };
+    return _shapeFail('停止响应无明确成功证据（须 ok:true 或任务 running:false）：' +
+      JSON.stringify(d).slice(0, 160));
+  }
+  if (act === 'training_promote') {
+    if (d.ok === true || d.promoted === true) return { ok: true, data: d };
+    return _shapeFail('上线响应无明确成功证据（须 ok:true）：' + JSON.stringify(d).slice(0, 160));
+  }
+  if (act === 'bag_info') {
+    if (d.ok === true) return { ok: true, data: d };
+    if (_isPlainObj(d.info) || _isPlainObj(d.bag)) return { ok: true, data: d };
+    return _shapeFail('Bag 信息响应无明确成功证据（须 ok:true 或 info 对象）：' +
+      JSON.stringify(d).slice(0, 160));
+  }
+  return _shapeFail('未知执行 action「' + (act || '空') + '」，已拒绝判定成功');
+}
+
+/* POST 结果未知判定（R4）：超时/断网、HTTP 5xx（含网关
+ * 502/503/504）、非 JSON 响应都可能已在后端执行，须标未知
+ * 禁重复提交；4xx 是明确拒绝，不标未知。GET 永不标。 */
+export function isUnknownOutcome(method, info) {
+  if (String(method || '').toUpperCase() !== 'POST') return false;
+  info = info || {};
+  if (info.timeout || info.network) return true;
+  if (info.kind === 'non-json') return true;
+  var st = info.status;
+  return typeof st === 'number' && st >= 500 && st <= 599;
+}
+
+/* sysmon 数值形状守卫（R4）：字段出现时须是非负有限数
+ * （cpu_count 正整数）；异常字段列入 issues 由界面明示，
+ * 调用方对异常字段显「—」不画 0、不抛错断轮询。 */
+export function sysmonIssues(sm) {
+  if (!sm || typeof sm !== 'object' || Array.isArray(sm)) return ['sysmon 非对象'];
+  var issues = [];
+  ['cpu_total_pct', 'cpu_user_pct', 'cpu_sys_pct', 'cpu_iowait_pct',
+   'mem_used_pct', 'mem_used_kb', 'mem_total_kb', 'mem_available_kb',
+   'load1', 'load5', 'load15', 'thread_count', 'disk_read_bps',
+   'disk_write_bps', 'proc_rss_kb'].forEach(function (f) {
+    if (sm[f] !== undefined && sm[f] !== null &&
+        (typeof sm[f] !== 'number' || !isFinite(sm[f]) || sm[f] < 0)) issues.push(f);
+  });
+  if (sm.cpu_count !== undefined && sm.cpu_count !== null &&
+      (typeof sm.cpu_count !== 'number' || !isFinite(sm.cpu_count) ||
+       sm.cpu_count <= 0 || Math.floor(sm.cpu_count) !== sm.cpu_count)) issues.push('cpu_count');
+  ['procs', 'threads'].forEach(function (f) {
+    if (sm[f] !== undefined && sm[f] !== null && !Array.isArray(sm[f])) issues.push(f);
+  });
+  return issues;
+}
+export function numOrNull(v) {
+  return (typeof v === 'number' && isFinite(v) && v >= 0) ? v : null;
+}
+/* 时序最后一段数值（断点之后）：平均/最高不跨段，
+ * 静默断流前后的旧段不污染当前平均。 */
+export function lastSegmentValues(arr) {
+  var vals = [];
+  (arr || []).forEach(function (d) {
+    if (!d || d.v === null || d.v === undefined ||
+        typeof d.v !== 'number' || !isFinite(d.v)) { vals = []; return; }
+    vals.push(d.v);
+  });
+  return vals;
 }
 
 /* ── R2：执行防重入守卫 ── 同一 key 在途时重复调用直接拒绝，
@@ -448,14 +583,19 @@ export function sortPerfByCpu(items) {
 export function perfListSignature(kind, items) {
   // 与顺序无关（排序后拼接）：CPU 排名变化只重排 DOM 节点，
   // 不销毁重建，live 焦点/滚动不被劫持。含 _thisChain/_sameCount。
-  return kind + ':' + (items || []).map(function (it) {
+  // JSON 结构化防碰撞：name 含 '/' ',' 不与他行签名串扰
+  return kind + ':' + JSON.stringify((items || []).map(function (it) {
     return [kind === 'proc' ? it.pid : it.tid, it.name || '', it._suspect ? 1 : 0,
       it._dupCount || 1, it.state || '', it._thisChain ? 1 : 0,
-      it._sameCount || 1].join('/');
-  }).sort().join(',');
+      it._sameCount || 1];
+  }).sort(function (a, b) {
+    var x = JSON.stringify(a), y = JSON.stringify(b);
+    return x < y ? -1 : (x > y ? 1 : 0);
+  }));
 }
 export function sameNameCounts(items) {
-  var counts = {};
+  // 无原型对象：进程名 __proto__/constructor 不污染计数
+  var counts = Object.create(null);
   (items || []).forEach(function (it) { var n = it.name || '?'; counts[n] = (counts[n] || 0) + 1; });
   return counts;
 }
