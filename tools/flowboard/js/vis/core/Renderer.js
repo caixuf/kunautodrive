@@ -21,10 +21,22 @@ let _bloomPass = null;
  *   ultra  — 同 low，再压渲染分辨率 0.5x 由 CSS 放大，最后兜底
  */
 export const PERF_TIER_SPECS = Object.freeze({
-  high:   Object.freeze({ tier: 'high',   postProcess: true,  gtao: true,  shadow: true,  shadowSize: 4096, dprCap: 1.5, resScale: 1 }),
-  medium: Object.freeze({ tier: 'medium', postProcess: true,  gtao: false, shadow: true,  shadowSize: 2048, dprCap: 1.5, resScale: 1 }),
-  low:    Object.freeze({ tier: 'low',    postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 1 }),
-  ultra:  Object.freeze({ tier: 'ultra',  postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 0.5 }),
+  /* exposure：high 档 GTAO 全屏接触遮蔽会把天空/远景整体压灰
+   * （R2 AB 实测泛灰），以 GTAO 混合强度下调（见 POSTPROCESS_TUNING）
+   * 为主、曝光 +12% 为辅补偿；档差（GTAO/4096 阴影）不回退。 */
+  high:   Object.freeze({ tier: 'high',   postProcess: true,  gtao: true,  shadow: true,  shadowSize: 4096, dprCap: 1.5, resScale: 1, exposure: 1.12 }),
+  medium: Object.freeze({ tier: 'medium', postProcess: true,  gtao: false, shadow: true,  shadowSize: 2048, dprCap: 1.5, resScale: 1, exposure: 1.04 }),
+  low:    Object.freeze({ tier: 'low',    postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 1, exposure: 1 }),
+  ultra:  Object.freeze({ tier: 'ultra',  postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 0.5, exposure: 1 }),
+});
+
+/** 后处理调参单一真相源（R3 high 泛灰治理）：GTAO 混合 1.0→0.55
+ * 只保留接触阴影立体感、不再全屏压灰天空；Bloom 收紧阈值/强度，
+ * 只让真车灯辉光。tech（BEV/SR）仍比 real 激进一档，档差保留。 */
+export const POSTPROCESS_TUNING = Object.freeze({
+  gtaoBlendIntensity: 0.55,
+  bloomReal: Object.freeze({ strength: 0.28, radius: 0.35, threshold: 0.92 }),
+  bloomTech: Object.freeze({ strength: 0.42, radius: 0.45, threshold: 0.85 }),
 });
 
 /** 档位规格 + 按设备 DPR 算出的实际像素比。非法档位回退 medium 并标注。 */
@@ -58,8 +70,8 @@ export function createRenderer(canvas) {
   /* r152+：outputColorSpace 替代 outputEncoding */
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  /* exposure 1.0：配合 ACES tonemap，避免纯白车道线过曝辉光 */
-  renderer.toneMappingExposure = 1.0;
+  /* 曝光从规格表出（切档时 _applyPerfTier 覆盖），不另写一份。 */
+  renderer.toneMappingExposure = initialSpec.exposure;
 
   /* 🔴 renderer.info.autoReset 必须关掉，改由渲染循环每帧手动 reset 一次。
    * 原因：开后处理时走 `composer.render()`，而 EffectComposer 内部对每趟 pass
@@ -97,20 +109,21 @@ export function createComposer(renderer, scene, camera) {
   if (THREE.GTAOPass) {
     const gtao = new THREE.GTAOPass(scene, camera);
     gtao.output = THREE.GTAOPass.OUTPUT.Default;
+    /* 混合强度下调：默认 1.0 把天空/远景一并压灰（high 泛灰真因） */
+    if ('blendIntensity' in gtao) gtao.blendIntensity = POSTPROCESS_TUNING.gtaoBlendIntensity;
     composer.addPass(gtao);
   }
 
   // 3. Bloom — 仅对高亮车灯提供柔和高质感辉光，杜绝全屏过曝与光污染
   if (THREE.UnrealBloomPass) {
+    const real = POSTPROCESS_TUNING.bloomReal;
     const bloom = new THREE.UnrealBloomPass(
       new THREE.Vector2(window.innerWidth, window.innerHeight),
-      0.35,  // strength：克制细腻的汽车透镜辉光
-      0.40,  // radius：紧凑自然的边缘扩散
-      0.90   // threshold：精准过滤非发光材质
+      real.strength, real.radius, real.threshold
     );
     bloom.userData = {
-      realParams: { strength: 0.35, radius: 0.40, threshold: 0.90 },
-      techParams: { strength: 0.45, radius: 0.45, threshold: 0.85 },
+      realParams: { ...POSTPROCESS_TUNING.bloomReal },
+      techParams: { ...POSTPROCESS_TUNING.bloomTech },
     };
     _bloomPass = bloom;
     composer.addPass(bloom);
@@ -138,8 +151,18 @@ export function createComposer(renderer, scene, camera) {
 /** 渲染一帧。spec 给定时后处理开关以规格表为准（low/ultra 即使
  * composer 存在也直渲旁路），渲染循环不再手写档位名判断。 */
 export function renderFrame(renderer, composer, scene, camera, spec = null) {
-  if (composer && (!spec || spec.postProcess)) composer.render();
-  else renderer.render(scene, camera);
+  /* 正交相机（BEV）必须绕过 composer 直渲：composer 的 RenderPass/
+   * GTAOPass 在创建时绑死了透视相机，composer.render() 不接受相机
+   * 参数——旧实现 BEV+medium/high（默认档）画面停在切 BEV 前的
+   * 透视帧冻结假鸟瞰，ego 移动画面不跟随（R3 硬伤）。直渲丢
+   * Bloom/SMAA，但 BEV 标线发光靠材质 emissive 本身可读。 */
+  const ortho = !!(camera && camera.isOrthographicCamera);
+  if (composer && !ortho && (!spec || spec.postProcess)) {
+    composer.render();
+    return 'composer';
+  }
+  renderer.render(scene, camera);
+  return 'direct';
 }
 
 /** 判断是否为软件渲染（无 GPU 的 WSL/云 VM/远程桌面）。
@@ -223,11 +246,12 @@ export function getResolutionScale() {
 export function resetResolutionScale() { _resScale = 1; return _resScale; }
 
 /** composer 各 pass 的实际开关状态（状态读数/验收用，不猜标签）。 */
-export function getComposerPassState(composer, spec = null) {
+export function getComposerPassState(composer, spec = null, forceBypass = false) {
   if (!composer || !composer.passes) return null;
-  /* low/ultra 整条 composer 被直渲旁路：pass 自身 enabled=true 不等于
-   * 本帧在跑，读数必须标注 bypassed/effectiveEnabled 防误读。 */
-  const bypassed = !!(spec && !spec.postProcess);
+  /* low/ultra 整条 composer 被直渲旁路、BEV 正交同样旁路（forceBypass）：
+   * pass 自身 enabled=true 不等于本帧在跑，读数必须标注
+   * bypassed/effectiveEnabled 防误读。 */
+  const bypassed = !!(forceBypass || (spec && !spec.postProcess));
   return composer.passes.map((p) => ({
     name: (p.constructor && p.constructor.name) || 'pass',
     enabled: p.enabled !== false,

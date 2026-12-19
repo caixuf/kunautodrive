@@ -2,7 +2,7 @@
 // FlowBoard — Entry Point ES Module
 // ═══════════════════════════════════════════════════════════════
 // Imports from sub-modules
-import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode, resetCamera, resetMapView, closeNPCDetail, setPerfTier, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
+import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode, setSceneViewMode, resetCamera, resetMapView, closeNPCDetail, setPerfTier, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
 import { initCharts, updateCharts, onChartTopicChange, onChartRangeChange, setTopoData as setTopoDataChart } from './charts.js';
 import { safeCall, reportDiag, clearDiag, _auditSceneMaterials } from './utils.js';
 import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/core/DeadReckon.js';
@@ -3926,13 +3926,9 @@ document.addEventListener('keydown', function(ev) {
   if (key in _CAMERA_SHORTCUTS) {
     ev.preventDefault();
     const mode = _CAMERA_SHORTCUTS[key];
+    /* 按钮高亮由 vis/main.setCameraMode 成功时单源同步，
+     * 失败不许在这里先动高亮造成 desync。 */
     setCameraMode(mode);
-    // 同步按钮 active 状态
-    const btn = document.querySelector(`[data-cam="${mode}"]`);
-    if (btn) {
-      document.querySelectorAll('#cam-mode-btns .toggle-btn').forEach(function(b) { b.classList.remove('active'); });
-      btn.classList.add('active');
-    }
     return;
   }
 
@@ -4086,14 +4082,9 @@ window.flowboard = {
   selectPerfThread: selectPerfThread,
   // scene view switch (3D / BEV)
   switchSceneView: function (mode) {
-    document.querySelectorAll('#scene-view-btns .toggle-btn').forEach(function (b) {
-      b.classList.toggle('active', b.dataset.view === mode);
-    });
-    if (mode === '2d' || mode === 'bev') {
-      setCameraMode('bev');
-    } else {
-      setCameraMode('chase');
-    }
+    /* 先切相机成功才动按钮（失败不 desync）；'3d' 回到切 BEV 前
+     * 视角，不强制 chase。按钮高亮由 vis/main 单源同步。 */
+    return setSceneViewMode(mode);
   },
   // C.1: 3D camera controls
   setCameraMode: setCameraMode,

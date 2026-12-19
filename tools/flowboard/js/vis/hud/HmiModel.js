@@ -12,7 +12,7 @@
  *
  * 纯观察者：只陈述可观测量，不做任何控制决策；缺字段一律降级为占位符，绝不抛错。
  */
-import { computeDrivingStatus } from './DrivingStatus.js';
+import { computeDrivingStatus, normalizeFreshness } from './DrivingStatus.js';
 import { forwardENU } from '../math/Coord.js';
 
 /** behavior FSM key → HMI 机动码（用于意图文本与转向指示） */
@@ -56,18 +56,23 @@ function _decodeB64(s) {
 /**
  * @param {object} topo  monitor 透传的拓扑对象（含 metrics）
  * @param {string} [freshness]  前端新鲜度判读（live/stale/disconnected/
- *   unknown/demo，见 js/freshness.js）。非 live 时绿色语义文案
- *   （全部正常/L3 激活）降级为「最后已知·…」并转对应色调——底色
- *   转色但文案仍报「全部正常」是假成功。缺省按 live 处理（旧调用方）。
+ *   unknown/demo，见 js/freshness.js）。新鲜度单源：直接传给
+ *   computeDrivingStatus(metrics, freshness) 由其统一降级
+ *   （ok/info 前缀+色调），本层不再第二套 freshLabel；显式传
+ *   null/空/非法一律归 unknown 不报「全部正常」绿，完全省略
+ *   参数才按 live（旧调用方兼容，app.js 恒显式传）。
  * @returns {object} 规范化 HMI 状态
  */
 export function buildHmiState(topo, freshness) {
   const metrics = (topo && topo.metrics) || {};
-  const st = computeDrivingStatus(metrics);
+  const fresh = freshness === undefined ? 'live' : normalizeFreshness(freshness);
+  const st = computeDrivingStatus(metrics, fresh);
   const scene = metrics.scene || {};
 
   /* ── 驾驶核心 ── */
-  const maneuver = MANEUVER_BY_KEY[st.behavior && st.behavior.key] || '';
+  const behKey = st.behavior && st.behavior.key;
+  const maneuver = (typeof behKey === 'string' && Object.hasOwn(MANEUVER_BY_KEY, behKey))
+    ? MANEUVER_BY_KEY[behKey] : '';
   const laneText = st.lane ? `${st.lane.index}/${st.lane.count}` : '--';
   const leadGapText = st.lead && Number.isFinite(st.lead.gap)
     ? `${st.lead.gap.toFixed(1)} m` : '—';
@@ -133,9 +138,13 @@ export function buildHmiState(topo, freshness) {
   const ego = scene.ego || null;
   const trajPath = Array.isArray(scene.trajectory_path) ? scene.trajectory_path : [];
   if (ego && trajPath.length >= 2) {
-    const ex = Number(ego.x), ey = Number(ego.y);
+    /* ego 坐标严格数值（字符串坐标不强转，与 DrivingStatus 同口径） */
+    const ex = typeof ego.x === 'number' ? ego.x : NaN;
+    const ey = typeof ego.y === 'number' ? ego.y : NaN;
     if (Number.isFinite(ex) && Number.isFinite(ey)) {
-      const [c, s] = forwardENU(Number(ego.heading) || 0); // c=cos, s=sin（唯一合法入口）
+      const heading = typeof ego.heading === 'number' && Number.isFinite(ego.heading)
+        ? ego.heading : 0;
+      const [c, s] = forwardENU(heading); // c=cos, s=sin（唯一合法入口）
       const pts = [];
       for (let i = 0; i < trajPath.length; i++) {
         const p = trajPath[i];
@@ -187,10 +196,26 @@ export function buildHmiState(topo, freshness) {
   if (seAction.immediate_stop) pushAlert('紧急制动', 'bad');
   else if (seAction.mrm_stop) pushAlert('MRM 停车', 'bad');
   if (seAction.disable_lane_change) pushAlert('禁用变道', 'warn');
+  /* st 已按 freshness 降级：ok→warn 的控制项带最后已知/演示前缀，
+   * 那是陈旧限定不是控制告警，不许进告警聚合；真 warn（安全介入
+   * 等）无前缀照常进。 */
+  const controlDegraded = fresh !== 'live' && st.control &&
+    typeof st.control.label === 'string' &&
+    (st.control.label.startsWith('最后已知·') || st.control.label.startsWith('演示·'));
   if (st.control && st.control.tone === 'bad') pushAlert(st.control.label, 'bad');
-  else if (st.control && st.control.tone === 'warn') pushAlert(st.control.label, 'warn');
+  else if (st.control && st.control.tone === 'warn' && !controlDegraded) {
+    pushAlert(st.control.label, 'warn');
+  }
+  /* 同理 risk ok→warn 降级项（最后已知·前方畅通）不是碰撞告警，
+   * 不进聚合（否则占掉「全部正常」降级项、级别也被带偏）；
+   * 真 caution warn（注意前车，无前缀）照常进。 */
+  const riskDegraded = fresh !== 'live' && st.risk &&
+    typeof st.risk.label === 'string' &&
+    (st.risk.label.startsWith('最后已知·') || st.risk.label.startsWith('演示·'));
   if (st.risk && st.risk.tone === 'bad') pushAlert('碰撞风险', 'bad');
-  else if (st.risk && st.risk.tone === 'warn') pushAlert(st.risk.label, 'warn');
+  else if (st.risk && st.risk.tone === 'warn' && !riskDegraded) {
+    pushAlert(st.risk.label, 'warn');
+  }
   if (mb.blocked) pushAlert('前方受阻', 'warn');
   if (mb.trav_blocked) pushAlert('可通行受阻', 'warn');
   if (Array.isArray(oddRaw.violations) && oddRaw.violations.length) pushAlert('ODD 越界 ' + oddRaw.violations.length, 'warn');
@@ -201,23 +226,18 @@ export function buildHmiState(topo, freshness) {
   }
   if (!alertItems.length && st.hasData) alertItems.push({ label: '全部正常', tone: 'ok' });
 
-  /* 新鲜度降级（单处）：非 live 时 ok 语义项只是最后已知/演示值，
-   * 文案加限定、色调转状态色（stale 琥珀 warn / unknown 灰 /
-   * disconnected 红 bad / demo 紫）；告警项（warn/bad）不降级。 */
-  const fresh = freshness || 'live';
+  /* 告警聚合里本层自产的 ok 项（全部正常/L3 激活）按 freshness
+   * 降级；st 派生项已由 computeDrivingStatus 单源降级，不重复加前缀。 */
   if (fresh !== 'live') {
     const toneByFresh = { stale: 'warn', unknown: 'unknown', disconnected: 'bad', demo: 'demo' };
     const prefix = fresh === 'demo' ? '演示·' : '最后已知·';
     for (const it of alertItems) {
       if (it.tone === 'ok') {
         it.label = prefix + it.label;
-        it.tone = toneByFresh[fresh] || 'unknown';
+        it.tone = Object.hasOwn(toneByFresh, fresh) ? toneByFresh[fresh] : 'unknown';
       }
     }
   }
-
-  const freshLabel = (label, tone) => (fresh !== 'live' && tone === 'ok' && label)
-    ? (fresh === 'demo' ? '演示·' : '最后已知·') + label : label;
 
   let alertLevel = 'ok';
   if (alertItems.some((it) => it.tone === 'bad')) alertLevel = 'bad';
@@ -231,13 +251,14 @@ export function buildHmiState(topo, freshness) {
 
   return {
     hasData: !!st.hasData,
+    freshness: fresh,
     driving: {
       speedKmh: Number.isFinite(st.speedKmh) ? Math.max(0, st.speedKmh) : null,
       speed: Number.isFinite(st.speed) ? st.speed : null,
       cruiseKmh,
       commandSpeed: Number.isFinite(st.commandSpeed) ? st.commandSpeed : null,
-      behavior: st.behavior ? { ...st.behavior, label: freshLabel(st.behavior.label, st.behavior.tone) } : { label: '未决策', tone: 'idle', key: '' },
-      control: st.control ? { ...st.control, label: freshLabel(st.control.label, st.control.tone) } : { label: '—', tone: 'idle' },
+      behavior: st.behavior ? { ...st.behavior } : { label: '未决策', tone: 'idle', key: '' },
+      control: st.control ? { ...st.control } : { label: '—', tone: 'idle' },
       driverMode: st.driverMode || '—',
       scenarioStageText: st.scenarioStageText || '--',
       maneuver,
@@ -246,10 +267,11 @@ export function buildHmiState(topo, freshness) {
       brake: Number.isFinite(st.brake) ? st.brake : 0,
       steerDeg: Number.isFinite(st.steerDeg) ? st.steerDeg : 0,
       attitudeText: st.attitudeText || 'P +0.0° · R +0.0°',
-      muText: st.muText || 'μ=1.00',
+      muText: st.muText || 'μ=—',
+      muTone: st.muTone || 'idle',
       isSlippery: !!st.isSlippery,
       trafficLight: tl ? { label: tl.label, tone: tl.tone } : null,
-      risk: st.risk ? { ...st.risk, label: freshLabel(st.risk.label, st.risk.tone) } : { label: '—', tone: 'idle' },
+      risk: st.risk ? { ...st.risk } : { label: '—', tone: 'idle' },
       leadGapText,
       leadTtcText,
       blinker,
@@ -263,7 +285,8 @@ export function buildHmiState(topo, freshness) {
       occupancy: occ,
     },
     planning: {
-      intent: INTENT_BY_MANEUVER[maneuver] || '—',
+      intent: Object.hasOwn(INTENT_BY_MANEUVER, maneuver)
+        ? INTENT_BY_MANEUVER[maneuver] : '—',
       behaviorLabel: (st.behavior && st.behavior.label) || '未决策',
       stageText: st.scenarioStageText || '--',
       p2pText,
@@ -285,11 +308,11 @@ export function buildHmiState(topo, freshness) {
     diag: {
       locLabel: p2p.locLabel || '—',
       locTone: p2p.locTone || 'idle',
-      torLabel: freshLabel(tor.label || 'L3 关闭', tor.tone),
+      torLabel: tor.label || 'L3 关闭',
       torTone: tor.tone || 'idle',
       torState: tor.state || '',
       l3Count,
-      oddLabel: freshLabel(odd.label || '—', odd.tone),
+      oddLabel: odd.label || '—',
       oddTone: odd.tone || 'idle',
       oddItems: Array.isArray(odd.items) ? odd.items.slice() : [],
     },

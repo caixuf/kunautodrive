@@ -112,6 +112,12 @@ function num(v, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/** ego 位姿字段严格数值：字符串坐标不收（数据契约是数值，
+ * 字符串说明上游序列化已坏，强转会把坏数据洗成正常位姿）。 */
+function strictNum(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : NaN;
+}
+
 /**
  * 本车道前车：沿车头方向投影，取 ahead>0 且 |lat| < 半车道宽 的最近者。
  * gap = 车头到车尾的净距（中心距 − 两半车长）。TTC 只在接近（closing>0）时有限。
@@ -120,10 +126,10 @@ function num(v, fallback) {
  */
 export function findLeadVehicle(ego, entities, opts = {}) {
   if (!ego || !Array.isArray(entities)) return null;
-  const ex = num(ego.x, NaN), ey = num(ego.y, NaN);
+  const ex = strictNum(ego.x), ey = strictNum(ego.y);
   if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null;
-  if (!Number.isFinite(num(ego.heading, NaN))) return null;  // 无航向无前方
-  const [fx, fy] = forwardENU(num(ego.heading, 0));
+  if (!Number.isFinite(strictNum(ego.heading))) return null;  // 无航向无前方
+  const [fx, fy] = forwardENU(ego.heading);
   const halfLane = num(opts.laneWidth, 3.5) / 2;
   const horizon = num(opts.horizon, 150);
   const egoHalfLen = num(ego.length, 4.6) / 2;
@@ -350,10 +356,10 @@ export function trafficLightInfo(scene) {
     ? s.traffic_lights
     : (Array.isArray(s.entities) ? s.entities.filter((e) => e && (e.type === 'tl' || e.type === 'traffic_light')) : []);
   if (!ego || !rawLights.length) return null;
-  const ex = num(ego.x, NaN), ey = num(ego.y, NaN);
+  const ex = strictNum(ego.x), ey = strictNum(ego.y);
   if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null;
-  if (!Number.isFinite(num(ego.heading, NaN))) return null;  // 无航向无前方
-  const [fx, fy] = forwardENU(num(ego.heading, 0));
+  if (!Number.isFinite(strictNum(ego.heading))) return null;  // 无航向无前方
+  const [fx, fy] = forwardENU(ego.heading);
 
   let best = null;
   for (const tl of rawLights) {
@@ -409,19 +415,22 @@ export function trafficLightInfo(scene) {
 }
 
 /**
- * μ 色调纯函数：只收有限数值。未知/非有限/非数值/≤0 一律 idle
- * （不知道附着系数不许报绿）；<0.7 路面湿滑 warn；其余 ok。
+ * μ 色调纯函数：只收有限数值。未知/非有限/非数值/≤0/>2 一律 idle
+ * （不知道附着系数不许报绿；μ>2 物理上不存在，是上游坏数据，
+ * 旧实现 μ=999 也报 ok 绿）；<0.7 路面湿滑 warn；其余 ok。
  * app.js 只消费 status.muTone，不再自己用 isSlippery 推 ok 绿。
  */
+export const MU_MAX_PLAUSIBLE = 2;
 export function muTone(mu) {
-  if (typeof mu !== 'number' || !Number.isFinite(mu) || mu <= 0) return TONE.IDLE;
+  if (typeof mu !== 'number' || !Number.isFinite(mu) ||
+      mu <= 0 || mu > MU_MAX_PLAUSIBLE) return TONE.IDLE;
   return mu < 0.7 ? TONE.WARN : TONE.OK;
 }
 
-/** 有效 ego：坐标与航向都有限才有「前方」概念。 */
+/** 有效 ego：坐标与航向都严格有限数值才有「前方」概念（字符串坐标不收）。 */
 export function hasValidEgo(ego) {
-  return !!ego && Number.isFinite(num(ego.x, NaN)) &&
-    Number.isFinite(num(ego.y, NaN)) && Number.isFinite(num(ego.heading, NaN));
+  return !!ego && Number.isFinite(strictNum(ego.x)) &&
+    Number.isFinite(strictNum(ego.y)) && Number.isFinite(strictNum(ego.heading));
 }
 
 const FRESHNESS_STATES = Object.freeze(['live', 'stale', 'disconnected', 'unknown', 'demo']);
@@ -514,7 +523,8 @@ export function computeDrivingStatus(metrics, freshness) {
    * （旧默认把「不知道」显示成「路面良好」并报绿）。 */
   const muRaw = ego && typeof ego.mu_scale === 'number' ? ego.mu_scale
     : (scene && typeof scene.mu_scale === 'number' ? scene.mu_scale : null);
-  const muScale = (muRaw !== null && Number.isFinite(muRaw) && muRaw > 0) ? muRaw : null;
+  const muScale = (muRaw !== null && Number.isFinite(muRaw) &&
+    muRaw > 0 && muRaw <= MU_MAX_PLAUSIBLE) ? muRaw : null;
   const muText = muScale === null ? 'μ=—' : `μ=${muScale.toFixed(2)}`;
   const muToneValue = muTone(muScale);
   const isSlippery = muToneValue === TONE.WARN;

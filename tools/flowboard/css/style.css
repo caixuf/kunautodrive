@@ -426,10 +426,12 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 .game-lights button.active{background:#1f6feb;color:#fff;border-color:#58a6ff;box-shadow:0 0 8px #1f6feb88}
 .game-keys{display:grid;grid-template-columns:1fr 1fr;gap:3px 8px;margin-top:9px;padding-top:8px;border-top:1px solid #30363d;color:#8b949e;font-size:9px}
 /* ── 小地图 HUD ── */
-#minimap-pip{position:absolute;top:10px;right:10px;width:220px;height:160px;z-index:20;border-radius:8px;overflow:hidden;border:1px solid rgba(255,255,255,0.10);box-shadow:0 4px 16px rgba(0,0,0,0.55);pointer-events:none}
-#scene3d #minimap-canvas{display:block;width:220px;height:160px;transition:none}
-#minimap-label{position:absolute;top:5px;left:8px;font-size:10px;font-weight:700;letter-spacing:.04em;color:#e6edf3;background:rgba(8,12,20,0.72);padding:1px 5px;border-radius:3px;pointer-events:none;font-family:'JetBrains Mono',monospace}
-#minimap-toggle{position:absolute;top:6px;right:6px;padding:2px 7px;font-size:9px;background:rgba(0,0,0,0.55);border:1px solid rgba(255,255,255,0.22);border-radius:4px;color:#e6edf3;cursor:pointer;z-index:21;pointer-events:auto}
+/* top:54 避开右上图层条（top:10 高~36 z25）：旧 top:10 同位
+   z20，标签 pill 与 × 被图层条整条盖住看不见点不到。实底不透明。 */
+#minimap-pip{position:absolute;top:54px;right:10px;width:220px;height:160px;z-index:20;border-radius:8px;overflow:hidden;background:#080c14;border:1px solid rgba(255,255,255,0.18);box-shadow:0 4px 16px rgba(0,0,0,0.55);pointer-events:none}
+#scene3d #minimap-canvas{display:block;width:220px;height:160px;transition:none;background:#080c14}
+#minimap-label{position:absolute;top:6px;left:8px;font-size:11px;font-weight:700;letter-spacing:.04em;color:#f0f6fc;background:rgba(8,12,20,0.94);padding:2px 7px;border:1px solid rgba(255,255,255,0.22);border-radius:999px;pointer-events:none;font-family:'JetBrains Mono',monospace;z-index:2}
+#minimap-toggle{position:absolute;top:6px;right:6px;padding:3px 9px;font-size:11px;line-height:1;background:rgba(8,12,20,0.92);border:1px solid rgba(255,255,255,0.35);border-radius:4px;color:#f0f6fc;cursor:pointer;z-index:21;pointer-events:auto}
 #minimap-toggle:hover{background:rgba(255,255,255,0.08)}
 .stat-row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid#0d1117;font-size:13px}
 .stat-row .label{color:#8b949e;font-size:12px}
@@ -532,6 +534,10 @@ input:focus,select:focus{border-color:#58a6ff}
 .toggle-btn:hover{background:#161b22;color:#c9d1d9}
 .toggle-btn.active{background:#1f6feb22;border-color:#1f6feb;color:#58a6ff;font-weight:600}
 #cam-mode-btns .toggle-btn,#scene-view-btns .toggle-btn{flex:0 0 auto}
+/* 相机/视图选中高亮提亮：旧 #1f6feb22 底色太淡，选中态一眼分不清 */
+#cam-mode-btns .toggle-btn.active,#scene-view-btns .toggle-btn.active{background:rgba(31,111,235,.42);border-color:#58a6ff;color:#d6ebff;font-weight:700;box-shadow:inset 0 0 0 1px rgba(88,166,255,.55),0 0 8px rgba(88,166,255,.35)}
+/* BEV 提示条小窗下移避开新鲜度横幅（小窗横幅 top:52） */
+@media (max-width:1100px){#vis-cam-hint{top:96px!important}}
 .thread-row{display:flex;align-items:center;padding:6px 10px;border-bottom:1px solid#161b22;gap:6px;font-size:11px}
 .thread-row:hover{background:#111820}
 .thread-row .th-name{flex:1;color:#c9d1d9;font-weight:500;overflow:hidden;text-overflow:ellipsis}

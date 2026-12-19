@@ -63,6 +63,25 @@ export function followPose(mode, ego, heading) {
 }
 
 /** 过渡缓动（smoothstep）：0→1 两端速度为零，切换不顿挫。 */
+/**
+ * ego 位姿归一（纯函数）：坐标/航向严格有限数值才算有效帧；
+ * 无效帧（NaN/字符串/缺失）保持上一有效位姿，不跳原点——旧实现
+ * NaN ego 把相机钉回原点附近，数据一抖画面飞走。无历史有效帧
+ * 时才回退原点占位。z 缺失按上一有效/0（地库高度可缺省）。
+ */
+export function resolveEgoPose(ego, lastValid) {
+  const strict = (v) => typeof v === 'number' && Number.isFinite(v);
+  if (ego && strict(ego.x) && strict(ego.y) && strict(ego.heading)) {
+    return {
+      x: ego.x, y: ego.y,
+      z: strict(ego.z) ? ego.z : (lastValid ? lastValid.z : 0),
+      heading: ego.heading, valid: true,
+    };
+  }
+  if (lastValid) return { ...lastValid, valid: false };
+  return { x: 0, y: 0, z: 0, heading: 0, valid: false };
+}
+
 export function transitionEase(t) {
   const x = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0;
   return x * x * (3 - 2 * x);
@@ -138,12 +157,16 @@ export function createCameraRig(canvas) {
   // 自由视角(orbit)跟车：记录上一帧 ego 位置，按位移把 orbit 目标+相机整体平移，
   // 让用户自由环绕/缩放时仍贴着移动中的 ego，而不是钉在进入环绕时的旧位置。
   let _orbitPrevEgo = null;
+  let _lastValidEgo = null;
 
   function update(ego, roadGroup, now) {
-    let ex = ego && Number.isFinite(ego.x) ? ego.x : 0;
-    const ez = ego && Number.isFinite(ego.y) ? -(ego.y) : 0;
-    const ehRaw = ego && Number.isFinite(ego.heading) ? ego.heading : 0;
-    const eg = ego && Number.isFinite(ego.z) ? ego.z : 0;
+    /* NaN/字符串 ego 保持上一有效位姿（resolveEgoPose），不跳原点 */
+    const resolved = resolveEgoPose(ego, _lastValidEgo);
+    if (resolved.valid) _lastValidEgo = resolved;
+    let ex = resolved.x;
+    const ez = -resolved.y;
+    const ehRaw = resolved.heading;
+    const eg = resolved.z;
     /* 毒化自愈：相机位姿/平滑航向一旦非有限，重置到 ego 附近，
      * 不让 NaN 沿过渡与 OrbitControls 永久传播。 */
     if (!Number.isFinite(camera.position.x) || !Number.isFinite(camera.position.y) ||
@@ -347,6 +370,7 @@ export function createCameraRig(canvas) {
     orbitControls.enabled = false;
     _transition = null;
     _orbitPrevEgo = null;
+    _lastValidEgo = null;
     _lastLook = null;
     _camInit = false;
     _camLastT = 0;

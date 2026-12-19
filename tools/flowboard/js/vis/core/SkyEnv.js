@@ -81,6 +81,18 @@ function _lerpHex(a, b, t) {
  * scene.environment 是白天烘的 PMREM，不随夜晚压暗的话地面/树冠
  * 等 PBR 材质夜里仍吃满白天环境光——天空黑了地面还亮的真因。
  */
+/**
+ * envIntensity 是否需要真正写入：死区 0.02 只省材质遍历，
+ * 但过渡收尾（settled）必须强制对齐——旧实现收尾差 <0.02
+ * 永久不写，读数报目标值、实际停在旧值（白天回不到 1、
+ * 夜里停在 0.13），读数与画面对不上。
+ */
+export function envIntensityNeedsApply(applied, value, force = false) {
+  if (force) return true;
+  if (applied === null || applied === undefined) return true;
+  return Math.abs(value - applied) >= 0.02;
+}
+
 export function nightDimming(nightFactor) {
   const nf = Number.isFinite(nightFactor)
     ? Math.max(0, Math.min(1, nightFactor)) : 0;
@@ -540,8 +552,10 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   let _envApplyElapsed = 0;
   function _applyEnvIntensity(value, force = false) {
     const v = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
-    if (!force && _appliedEnvIntensity !== null &&
-        Math.abs(v - _appliedEnvIntensity) < 0.02) return;
+    /* scene.environmentIntensity 直写零成本，不走死区；死区只
+     * 省旧版材质遍历，且收尾 force 必须对齐（见上）。 */
+    if (!('environmentIntensity' in scene) &&
+        !envIntensityNeedsApply(_appliedEnvIntensity, v, force)) return;
     _appliedEnvIntensity = v;
     if ('environmentIntensity' in scene) {
       scene.environmentIntensity = v;
@@ -686,7 +700,10 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
       targetFogDensity: _target ? _target.fogDensity : null,
       cloudDensity: _current ? _current.cloudDensity : null,
       nightFactor: _current ? _current.nightFactor : null,
-      envIntensity: _current ? _current.envIntensity : null,
+      /* 读数报实际写入值（死区内与目标可差 <0.02），目标另报 */
+      envIntensity: _appliedEnvIntensity !== null ? _appliedEnvIntensity
+        : (_current ? _current.envIntensity : null),
+      envIntensityTarget: _current ? _current.envIntensity : null,
       rainRate: rainCount, snowRate: snowCount,
       sunDirection: (sun.userData && sun.userData.sunDirection) || null,
     };
@@ -715,7 +732,10 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     /* 夜里新建材质（路网重建/树重建）envMapIntensity 默认为 1，
      * 每秒补刷一次压暗；白天 envIntensity=1 无需遍历。 */
     _envApplyElapsed += delta;
-    if (_envApplyElapsed >= 1 && _current && _current.envIntensity < 0.98) {
+    if (_envApplyElapsed >= 1 && _current &&
+        (_current.envIntensity < 0.98 ||
+         (_appliedEnvIntensity !== null &&
+          Math.abs(_current.envIntensity - _appliedEnvIntensity) > 0.001))) {
       _envApplyElapsed = 0;
       _applyEnvIntensity(_current.envIntensity, true);
     }

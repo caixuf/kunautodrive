@@ -87,6 +87,7 @@ let _perfSpec = tierSpec(DEFAULT_PERF_TIER);  // 生效档规格缓存（渲染�
 let _perfSource = 'default';    // default | user | phm | software
 let _perfMonitor = null;
 let _contextLost = false;
+let _lastNonBevMode = 'chase';  // switchSceneView('3d') 回到切 BEV 前的视角，不强制 chase
 let _detachContextHandlers = null;
 let _rafId = 0;
 let _resizeObserver = null;
@@ -105,8 +106,9 @@ function _syncPostProc() {
   if (!_composer) return;
   const spec = _perfSpec;
   const bev = !!( _cameraRig && _cameraRig.isBev() );
-  // GTAO 开关 = 档位规格 ∧ 非 BEV（正交与 GTAO 不兼容）；low/ultra
-  // 整条 composer 旁路，规格里 gtao 本就为 false。
+  // BEV 正交整条 composer 旁路直渲（renderFrame 按相机类型判定，
+  // composer 的 pass 绑死透视相机）；GTAO 开关仍按档位同步，
+  // 切回透视时状态即正确。low/ultra 规格里 gtao 本就为 false。
   setComposerGTAOPassEnabled(_composer, spec.gtao && !bev);
 }
 
@@ -114,6 +116,21 @@ function _syncPostProc() {
 
 /** 初始化 3D 场景 */
 export function init3DScene(canvas) {
+  /* 全段失败清理：_ready 置位之后的创建段（档位/PHM/小地图/
+   * Stats/渲染循环/模型/RO）任一抛错都全复位可重试——旧实现
+   * 只清 _ready 之前的两段，后段失败 _ready=true 半成品残留，
+   * 幂等守卫让重试永远返回坏场景。 */
+  try {
+    return _init3DSceneInner(canvas);
+  } catch (err) {
+    console.error('[vis] init failed, full cleanup for retry:', err);
+    _cleanupFailedInit();
+    try { _showInitError('场景初始化失败: ' + (err && err.message)); } catch (_e) { /* 提示失败不挡复位 */ }
+    return null;
+  }
+}
+
+function _init3DSceneInner(canvas) {
   // 幂等：已初始化则跳过（app.js 可能同时调 init3DScene + switchSceneView → 各 init 一次）
   if (_scene && _renderer) return _scene;
 
@@ -228,13 +245,16 @@ export function init3DScene(canvas) {
    * 「性能」按钮与观察页 P 键，状态同步 aria-pressed。 */
   let _storedStats = null;
   try { _storedStats = window.localStorage.getItem(STATS_STORAGE_KEY); } catch (_e) { /* 隐私模式等 */ }
+  const statsAnchor = scene3dContainer || (canvas && canvas.parentElement) || null;
   _statsView = createStatsView({
     visible: resolveStatsVisibility({
       search: window.location ? window.location.search : '',
       stored: _storedStats,
     }),
+    anchor: statsAnchor,
   });
-  document.body.appendChild(_statsView.dom);
+  /* 锚定场景容器 absolute（小窗不压工具栏）；无容器才兜底 body */
+  if (!_statsView.mount(statsAnchor)) document.body.appendChild(_statsView.dom);
   _syncStatsButtons();
 
   _startRenderLoop();
@@ -260,6 +280,16 @@ export function init3DScene(canvas) {
     console.warn('[vis] Initial camera update failed:', e.message);
   }
 
+  /* 重试成功清掉上次 init 失败横幅（旧实现横幅常驻盖场景，
+   * 与已恢复的画面自相矛盾）；新鲜度横幅共用同一元素，只清
+   * data-init-error 标记的，不动 freshness-banner。 */
+  const _msgEl = document.getElementById('scene3d-msg');
+  if (_msgEl && _msgEl.getAttribute('data-init-error') === '1' &&
+      !_msgEl.classList.contains('freshness-banner')) {
+    _msgEl.removeAttribute('data-init-error');
+    _msgEl.style.display = 'none';
+    _msgEl.textContent = '';
+  }
   console.log('[vis] 3D scene initialized successfully');
   console.log('[vis] isViaduct:', _director.getStore().isViaduct);
   console.log('[vis] ego:', _director.getStore().ego);
@@ -270,16 +300,13 @@ export function init3DScene(canvas) {
 /** init 中途失败清理：旧实现 _scene/_renderer 半成品残留，
  * 幂等守卫 `if (_scene && _renderer)` 让重试永远返回坏场景。 */
 function _cleanupFailedInit() {
-  if (_detachContextHandlers) { _detachContextHandlers(); _detachContextHandlers = null; }
-  if (_skyEnv) { try { _skyEnv.dispose(); } catch (_e) { /* 清理不抛 */ } _skyEnv = null; }
-  if (_cameraRig) { try { _cameraRig.dispose(); } catch (_e) { /* 同上 */ } _cameraRig = null; }
-  if (_director) { try { _director.dispose(); } catch (_e) { /* 同上 */ } _director = null; }
-  if (_renderer) { try { _renderer.dispose(); } catch (_e) { /* 同上 */ } _renderer = null; }
+  /* 与 dispose3D 同一套全复位：档位/上限/来源/resScale/上报计数/
+   * 暂停/PHM/RO/rAF/小地图/Stats/横幅/PMREM 环境贴图全清，
+   * 失败后可干净重试，不残留半成品毒化下一次 init。 */
+  try { dispose3D(); } catch (_e) { /* 清理不抛，状态已在 dispose 内逐项复位 */ }
+  _ready = false;
   _scene = null;
   scene3d = null;
-  _lights = null;
-  _ready = false;
-  _contextLost = false;
 }
 
 /** 烘焙环境贴图并赋给 scene.environment。
@@ -291,15 +318,20 @@ function _bakeEnvironment(renderer, scene) {
     return;
   }
   const pmrem = new THREE.PMREMGenerator(renderer);
-  pmrem.compileEquirectangularShader();
-  _bakeFromScene(pmrem, scene);
+  try {
+    pmrem.compileEquirectangularShader();
+    _bakeFromScene(pmrem, scene);
+  } finally {
+    pmrem.dispose();  // 生成器本身即时释放；envRT 纹理由 dispose3D 释放
+  }
 }
 
 /** 回退：用 scene 内的天空 + 灯光烘 PMREM */
 function _bakeFromScene(pmrem, scene) {
   const envRT = pmrem.fromScene(scene, 0.04);
   scene.environment = envRT.texture;
-  pmrem.dispose();
+  scene.userData = scene.userData || {};
+  scene.userData.__kunEnvRT = envRT;  // dispose 时连 RT 一起释放
 }
 
 /** 显示初始化错误提示 */
@@ -355,7 +387,8 @@ function _onContextRestored() {
   refreshMaterialsForShadowToggle(_scene);
   _applyPerfTier(_perfTier);
   resize3D();
-  if (_perfMonitor) _perfMonitor.setActive(true);
+  /* 恢复不覆盖暂停：用户暂停中上下文恢复，PHM 仍不参与判定 */
+  if (_perfMonitor) _perfMonitor.setActive(!_renderPaused);
   console.warn('[vis] WebGL context restored — tier/resize re-applied');
 }
 
@@ -401,7 +434,6 @@ function _startRenderLoop() {
      * 则把帧率封死在 ~50fps。节流只保留给 3D 不可见的工作区。 */
     if (!isObserve && timestamp - _lastFrameTime < 100) return; // 10fps when hidden
     const rawDtSec = _lastFrameTime > 0 ? (timestamp - _lastFrameTime) / 1000 : 1 / 60;
-    const dtSec = Math.min(0.1, rawDtSec);
     _lastFrameTime = timestamp;
 
     if (!_ready) return;
@@ -432,14 +464,15 @@ function _startRenderLoop() {
       const activeCam = _cameraRig.getActiveCamera();
 
       // 天空穹顶跟随相机 + 雨粒子动画（真实帧间 dt，高刷屏下速度不失真）
-      /* 天空/环境过渡用真实帧间隔（上限 1s 防切后台跳变）：dtSec 被钳
-       * 到 0.1 是为动画稳定，低帧时若环境也用它，时段切换要十几秒
+      /* 天空/环境过渡用真实帧间隔（上限 1s 防切后台跳变）：动画 dt 被钳
+       * 到 0.1 是为动画稳定，低帧时若环境也用钳后值，时段切换要十几秒
        * 才到位，看起来像没生效。 */
       _skyEnv.tick(Math.min(1, rawDtSec), activeCam);
 
-      // BEV（正交）GTAO 由 _syncPostProc 关掉（正交不兼容），但保留
-      // Bloom+SMAA → 车道线/车灯在 BEV 下也有辉光。后处理开关
-      // 消费规格表 spec.postProcess，不手写档位名。
+      // BEV（正交）整条 composer 旁路直渲（renderFrame 按相机
+      // 类型判定）：composer 的 pass 绑死透视相机，走 composer
+      // 画面冻结在切 BEV 前的透视帧。后处理开关消费规格表
+      // spec.postProcess，不手写档位名。
       /* 每帧渲染前手动清零一次 draw call / 三角形计数。
        * renderer.info.autoReset 已在 createRenderer 里关掉（见那里的注释）：
        * 开后处理时 composer 内部每趟 pass 各调一次 renderer.render()，若让 three
@@ -512,6 +545,9 @@ if (typeof window !== 'undefined') {
       };
     },
     dispose3D() { dispose3D(); return 'disposed'; },
+    setRenderPaused(paused) { setRenderPaused(paused); return _renderPaused; },
+    setSceneViewMode(mode) { return setSceneViewMode(mode); },
+    get lastNonBevMode() { return _lastNonBevMode; },
     init3DScene() { return init3DScene(_canvas) ? 'reinitialized' : 'init failed'; },
     get statsVisible() { return _statsView ? _statsView.isVisible() : false; },
     toggleStats() { return togglePerfOverlay(); },
@@ -721,7 +757,7 @@ export function sceneReady() {
 
 export function setRenderPaused(paused) {
   _renderPaused = paused === true;
-  if (_perfMonitor) _perfMonitor.setActive(!_renderPaused);
+  if (_perfMonitor) _perfMonitor.setActive(!_renderPaused && !_contextLost);
 }
 
 /** 车道诊断叠加层开关（app.js 的 K 键 / 场景视图 checkbox / ?lanediag=1）。
@@ -744,7 +780,9 @@ function _syncCameraButtons(mode) {
     btn.classList.toggle('active', on);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
-  document.querySelectorAll('[data-view]').forEach((btn) => {
+  /* data-view 只同步场景视图按钮组：系统/线程切换也用 data-view，
+   * 全局同步会把它们的 active 一并清掉（串扰）。 */
+  document.querySelectorAll('#scene-view-btns [data-view]').forEach((btn) => {
     const on = btn.getAttribute('data-view') === (mode === 'bev' ? 'bev' : '3d');
     btn.classList.toggle('active', on);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -761,28 +799,54 @@ function _showBevHint() {
     el = document.createElement('div');
     el.id = 'vis-cam-hint';
     el.setAttribute('role', 'status');
-    el.style.cssText = 'position:absolute;left:50%;bottom:14px;transform:translateX(-50%);' +
-      'background:rgba(13,17,23,0.85);color:#c9d1d9;font:11px system-ui,sans-serif;' +
-      'padding:4px 10px;border-radius:999px;border:1px solid rgba(110,118,129,0.4);' +
-      'z-index:6;pointer-events:none;white-space:nowrap';
+    /* 顶部居中（新鲜度横幅下方）：旧 bottom:14 与 #drive-hud
+     * 同位置且 z6<z28，提示条被 HUD 整条盖住、DOM 有却看不见。 */
+    el.style.cssText = 'position:absolute;left:50%;top:54px;transform:translateX(-50%);' +
+      'background:rgba(13,17,23,0.92);color:#e6edf3;font:11px system-ui,sans-serif;' +
+      'padding:5px 12px;border-radius:999px;border:1px solid rgba(88,166,255,0.55);' +
+      'z-index:29;pointer-events:none;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,0.5)';
     if (window.getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
     parent.appendChild(el);
   }
   el.textContent = 'BEV 正交鸟瞰（视图类型切换，瞬切无过渡）';
   el.style.display = '';
-  if (_camHintTimer) clearTimeout(_camHintTimer);
-  _camHintTimer = setTimeout(() => { el.style.display = 'none'; }, 2000);
+  /* BEV 态内常驻模式指示（定时消失在慢帧/截图时拍不到、用户也
+   * 无从确认当前是正交鸟瞰）；切离 BEV 由 _hideBevHint 立即隐藏。 */
+  if (_camHintTimer) { clearTimeout(_camHintTimer); _camHintTimer = 0; }
+}
+
+/** 切离 BEV 立即隐藏提示，不等定时器（旧实现切走后还挂 2s）。 */
+function _hideBevHint() {
+  if (_camHintTimer) { clearTimeout(_camHintTimer); _camHintTimer = 0; }
+  const el = document.getElementById('vis-cam-hint');
+  if (el) el.style.display = 'none';
 }
 
 /** 切换视角（唯一入口） */
 export function setCameraMode(mode) {
   if (!_cameraRig) return false;
   if (!_cameraRig.setMode(mode)) return false;
+  if (mode !== 'bev') _lastNonBevMode = mode;
   _syncCameraButtons(mode);
-  _syncPostProc();   // BEV 切走 GTAO，其余视角按档位恢复
+  _syncPostProc();   // BEV 旁路 composer，其余视角按档位恢复
   _applySceneStyle(mode);  // BEV 升级 SR 科技风，其余视角恢复写实风
-  if (mode === 'bev') _showBevHint();
+  if (mode === 'bev') _showBevHint(); else _hideBevHint();
   return true;
+}
+
+export function getCameraMode() {
+  return _cameraRig ? _cameraRig.getMode() : null;
+}
+
+/**
+ * 场景视图切换（3D/BEV 按钮）：'3d' 回到切 BEV 前的视角
+ * （旧实现强制 chase，用户在俯视切 BEV 再切回被打回尾随）；
+ * 失败返回 false，调用方不许先动按钮高亮（desync）。
+ */
+export function setSceneViewMode(mode) {
+  if (mode === 'bev' || mode === '2d') return setCameraMode('bev');
+  if (mode === '3d') return setCameraMode(_lastNonBevMode || 'chase');
+  return false;
 }
 
 /** 应用场景风格：BEV（升级后的 SR 视角）用科技风，其余视角保持写实风。
@@ -875,8 +939,13 @@ export function getPerfState() {
     shadowSize: spec.shadow && _lights && _lights.sun
       ? _lights.sun.shadow.mapSize.x : 0,
     resScale: getResolutionScale(),
-    postProcessActive: spec.postProcess && !!_composer,
-    passes: getComposerPassState(_composer, spec),
+    /* BEV 正交直渲：后处理实际未跑，读数如实报 bypass */
+    cameraMode: _cameraRig ? _cameraRig.getMode() : null,
+    postProcessActive: spec.postProcess && !!_composer &&
+      !(_cameraRig && _cameraRig.isBev()),
+    exposure: _renderer ? _renderer.toneMappingExposure : null,
+    passes: getComposerPassState(_composer, spec,
+      !!(_cameraRig && _cameraRig.isBev())),
     contextLost: _contextLost,
     renderPaused: _renderPaused,
     report: _reportFailures.snapshot(),
@@ -925,6 +994,7 @@ function _applyPerfTier(tier) {
   /* DPR：renderer 与 composer 必须同步。旧实现只改 renderer，
    * composer 的 render target 停在旧像素比，medium/high 实际
    * 分辨率与档位规格对不上。 */
+  _renderer.toneMappingExposure = spec.exposure;
   _renderer.setPixelRatio(spec.pixelRatio);
   if (_composer && typeof _composer.setPixelRatio === 'function') {
     _composer.setPixelRatio(spec.pixelRatio);
@@ -1089,6 +1159,16 @@ export function dispose3D() {
     _lights.sun.shadow.map = null;
   }
   if (_composer) { disposeComposer(_composer); _composer = null; }
+  /* PMREM 环境贴图 + RT 释放（旧实现只 dispose 生成器，纹理泄漏） */
+  if (_scene && _scene.environment) {
+    if (typeof _scene.environment.dispose === 'function') _scene.environment.dispose();
+    _scene.environment = null;
+  }
+  if (_scene && _scene.userData && _scene.userData.__kunEnvRT) {
+    const rt = _scene.userData.__kunEnvRT;
+    if (rt && typeof rt.dispose === 'function') rt.dispose();
+    _scene.userData.__kunEnvRT = null;
+  }
   if (_renderer) { _renderer.dispose(); _renderer = null; }
   /* 横幅/提示 DOM 清理 */
   for (const id of ['vis-context-lost', 'vis-cam-hint']) {
@@ -1103,6 +1183,7 @@ export function dispose3D() {
   _perfSource = 'default';
   _perfSpec = tierSpec(DEFAULT_PERF_TIER);
   _userEnvOverride = null;
+  _lastNonBevMode = 'chase';
   _lastTopoData = null;
   _lastMinimapDrawMs = 0;
   _lastReportTs = 0;

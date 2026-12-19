@@ -10,8 +10,11 @@
  *     按钮 / 观察页 P 键；按钮 aria-pressed 与面板状态同步；
  *   - 隐藏时 update() 直接返回，零 DOM 写入，不白耗帧预算；
  *   - 小窗（≤1100px）不再 CSS 强制隐藏（旧口径点「性能」无任何
- *     反馈、aria/isVisible 与实际可见不一致）：改紧凑形态贴右下，
- *     不遮顶部 HUD，视口判定纳入本模块（statsViewportMode）。
+ *     反馈、aria/isVisible 与实际可见不一致）：改紧凑形态，
+ *     视口判定纳入本模块（statsViewportMode）；
+ *   - 锚定场景容器 absolute 左上（接管/车道诊断按钮下方），
+ *     不再 fixed 贴视口右下——旧口径小窗时压住场景工具栏，
+ *     截图里面板飘在页面右下与场景无关（R3）。
  *
  * 显示内容：FPS / ms / 档位（含 PHM 自动调档标注）/ Draw / Tri /
  * Geo / Tex / Cache。Geo/Tex 是 three info.memory 的**计数**不是字节，
@@ -55,16 +58,32 @@ export function resolveStatsEffectiveVisibility({ visible = false, viewportWidth
   return { visible: !!visible, mode, compact: mode === 'compact' };
 }
 
-export function createStatsView({ visible = false } = {}) {
+/**
+ * 面板落位纯判定：锚定场景容器时 absolute 左上（top 96 避开
+ * 接管/车道诊断两钮，左列无其他浮层；右上是图层条+小地图、
+ * 底部中央是驾驶 HUD，都不能压）。无锚点（兜底）才 fixed 右上。
+ */
+export function statsPlacement(mode, anchored) {
+  if (!anchored) {
+    return { position: 'fixed', top: '8px', left: 'auto', right: '8px', bottom: 'auto' };
+  }
+  return {
+    position: 'absolute',
+    top: mode === 'compact' ? '92px' : '96px',
+    left: '10px', right: 'auto', bottom: 'auto',
+  };
+}
+
+export function createStatsView({ visible = false, anchor = null } = {}) {
   const container = document.createElement('div');
   container.id = 'stats-view';
   container.setAttribute('role', 'status');
   container.setAttribute('aria-label', '渲染性能面板');
   container.style.cssText = `
-    position: fixed;
-    top: 8px;
-    right: 8px;
-    z-index: 9999;
+    position: absolute;
+    top: 96px;
+    left: 10px;
+    z-index: 35;
     background: rgba(13, 17, 23, 0.82);
     color: #c9d1d9;
     font-family: 'JetBrains Mono', 'Consolas', monospace;
@@ -122,17 +141,19 @@ export function createStatsView({ visible = false } = {}) {
     const eff = resolveStatsEffectiveVisibility({ visible: _visible, viewportWidth: width });
     _mode = eff.mode;
     container.dataset.viewport = _mode;
+    const anchored = !!(anchor && container.parentNode === anchor);
+    const place = statsPlacement(_mode, anchored);
+    container.style.position = place.position;
+    container.style.top = place.top;
+    container.style.left = place.left;
+    container.style.right = place.right;
+    container.style.bottom = place.bottom;
+    container.dataset.anchored = anchored ? 'scene' : 'viewport';
     if (eff.compact) {
-      container.style.top = 'auto';
-      container.style.bottom = '8px';
-      container.style.right = '8px';
       container.style.fontSize = '10px';
       container.style.minWidth = '112px';
       container.style.padding = '6px 8px';
     } else {
-      container.style.top = '8px';
-      container.style.bottom = 'auto';
-      container.style.right = '8px';
       container.style.fontSize = '11px';
       container.style.minWidth = '132px';
       container.style.padding = '8px 10px';
@@ -216,6 +237,18 @@ export function createStatsView({ visible = false } = {}) {
     if (container.parentNode) container.parentNode.removeChild(container);
   }
 
+  /** 挂到场景容器（absolute 锚定）；容器 static 时补 relative。 */
+  function mount(parent) {
+    if (!parent) return false;
+    if (typeof window !== 'undefined' && window.getComputedStyle &&
+        window.getComputedStyle(parent).position === 'static') {
+      parent.style.position = 'relative';
+    }
+    parent.appendChild(container);
+    _applyViewport();
+    return true;
+  }
+
   setVisible(visible);
-  return { dom: container, update, dispose, setVisible, isVisible, toggle, viewportMode };
+  return { dom: container, update, dispose, setVisible, isVisible, toggle, viewportMode, mount };
 }

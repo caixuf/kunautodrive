@@ -6,13 +6,15 @@
  *   tests/vis_render_hud.test.mjs
  */
 import { PhmController, perfTierRank, PHM_DEFAULTS, ReportFailureTracker } from '../tools/flowboard/js/vis/core/PerfMonitor.js';
-import { tierSpec, PERF_TIER_SPECS, isPerfTier, setResolutionScale, getResolutionScale, resetResolutionScale, getComposerPassState } from '../tools/flowboard/js/vis/core/Renderer.js';
-import { resolveEnvironmentParams, nightDimming } from '../tools/flowboard/js/vis/core/SkyEnv.js';
+import { tierSpec, PERF_TIER_SPECS, isPerfTier, setResolutionScale, getResolutionScale, resetResolutionScale, getComposerPassState, renderFrame, POSTPROCESS_TUNING } from '../tools/flowboard/js/vis/core/Renderer.js';
+import { resolveEnvironmentParams, nightDimming, envIntensityNeedsApply } from '../tools/flowboard/js/vis/core/SkyEnv.js';
 import { sunPositionForEgo, updateSunShadow, SUN_SHADOW_RADIUS } from '../tools/flowboard/js/vis/core/Lighting.js';
-import { followPose, transitionEase, CAMERA_MODES } from '../tools/flowboard/js/vis/core/CameraRig.js';
-import { resolveStatsVisibility, statsViewportMode, resolveStatsEffectiveVisibility } from '../tools/flowboard/js/vis/view/StatsView.js';
+import { followPose, transitionEase, CAMERA_MODES, resolveEgoPose } from '../tools/flowboard/js/vis/core/CameraRig.js';
+import { resolveStatsVisibility, statsViewportMode, resolveStatsEffectiveVisibility, statsPlacement } from '../tools/flowboard/js/vis/view/StatsView.js';
 import { buildMinimapModel, isValidMinimapEdge } from '../tools/flowboard/js/vis/MinimapHUD.js';
+import { edgeNodesENU, edgeIntersectsRange } from '../tools/flowboard/js/vis/math/MapProjection.js';
 import { computeDrivingStatus, applyFreshnessToStatus, muTone, hasValidEgo, normalizeFreshness, behaviorInfo, oddInfo } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
+import { buildHmiState } from '../tools/flowboard/js/vis/hud/HmiModel.js';
 
 let pass = 0, fail = 0;
 function ok(name, cond, extra = '') {
@@ -419,6 +421,162 @@ function near(a, b, eps = 1e-9) { return Math.abs(a - b) <= eps; }
     roadNetwork: { edges: [{ nodes: [[-50, 0], [50, 0]] }] }, entities: [],
   }, 120, 'bogus');
   ok('M11 非法 freshness 按 unknown 降级', bogusFresh.freshness === 'unknown' && bogusFresh.stale);
+}
+
+/* ── R3 ② BEV 正交绕过 composer（冻结假鸟瞰硬伤） ── */
+{
+  let composerCalls = 0, directCalls = 0;
+  const fakeComposer = { render() { composerCalls++; } };
+  const fakeRenderer = { render() { directCalls++; } };
+  const ortho = { isOrthographicCamera: true };
+  const persp = { isPerspectiveCamera: true };
+  ok('R3② BEV ortho+medium 档直渲不走 composer',
+    renderFrame(fakeRenderer, fakeComposer, {}, ortho, tierSpec('medium', 1)) === 'direct' &&
+    composerCalls === 0 && directCalls === 1);
+  ok('R3② BEV ortho+high 档直渲不走 composer',
+    renderFrame(fakeRenderer, fakeComposer, {}, ortho, tierSpec('high', 1)) === 'direct' &&
+    composerCalls === 0 && directCalls === 2);
+  ok('R3② 透视+medium 走 composer',
+    renderFrame(fakeRenderer, fakeComposer, {}, persp, tierSpec('medium', 1)) === 'composer' &&
+    composerCalls === 1);
+  ok('R3② 透视+low 直渲旁路',
+    renderFrame(fakeRenderer, fakeComposer, {}, persp, tierSpec('low', 1)) === 'direct');
+  const bevPasses = getComposerPassState(
+    { passes: [{ enabled: true, constructor: { name: 'RenderPass' } }] },
+    tierSpec('medium', 1), true);
+  ok('R3② BEV passes 读数标注 bypassed', bevPasses[0].bypassed === true &&
+    bevPasses[0].effectiveEnabled === false);
+  ok('R3 登记 high 泛灰调参：GTAO 混合下调+曝光补偿+档差保留',
+    POSTPROCESS_TUNING.gtaoBlendIntensity < 1 &&
+    tierSpec('high', 1).exposure > tierSpec('medium', 1).exposure &&
+    tierSpec('high', 1).gtao === true && tierSpec('high', 1).shadowSize === 4096 &&
+    POSTPROCESS_TUNING.bloomTech.strength > POSTPROCESS_TUNING.bloomReal.strength);
+}
+
+/* ── R3 ④ 相机 NaN ego 保持上一有效位姿 ── */
+{
+  const last = resolveEgoPose({ x: 500, y: 200, z: 1, heading: 0.5 }, null);
+  ok('R3④ 有效 ego 正常解析', last.valid && last.x === 500 && last.heading === 0.5);
+  const held = resolveEgoPose({ x: NaN, y: NaN, heading: NaN }, last);
+  ok('R3④ NaN ego 保持上一有效位姿不跳原点',
+    !held.valid && held.x === 500 && held.y === 200 && held.heading === 0.5);
+  const heldStr = resolveEgoPose({ x: '500', y: '200', heading: '0.5' }, last);
+  ok('R3④ 字符串坐标 ego 同样保持上一有效', !heldStr.valid && heldStr.x === 500);
+  const noHist = resolveEgoPose(null, null);
+  ok('R3④ 无历史才回退原点占位', !noHist.valid && noHist.x === 0);
+  const zMissing = resolveEgoPose({ x: 510, y: 200, heading: 0.5 }, last);
+  ok('R3④ z 缺失沿用上一有效高度', zMissing.valid && zMissing.z === 1);
+}
+
+/* ── R3 ⑥ StatsView 锚定场景容器 ── */
+{
+  const compact = statsPlacement('compact', true);
+  ok('R3⑥ 小窗锚定场景 absolute 左上避工具栏',
+    compact.position === 'absolute' && compact.left === '10px' &&
+    compact.right === 'auto' && compact.bottom === 'auto' && compact.top === '92px');
+  const full = statsPlacement('full', true);
+  ok('R3⑥ 大窗同样锚定场景不贴视口', full.position === 'absolute' && full.top === '96px');
+  ok('R3⑥ 无锚点才 fixed 兜底', statsPlacement('full', false).position === 'fixed');
+}
+
+/* ── R3 ⑩ 小地图 hasRoads 范围内可绘制几何 ── */
+{
+  const ego = { x: 0, y: 0, heading: 0 };
+  const far = buildMinimapModel({
+    ego, roadNetwork: { edges: [{ nodes: [[10000, 0], [10100, 0]] }] }, entities: [],
+  }, 120, 'live');
+  ok('R3⑩ 远边假有路探针：整段在范围外不算有路进空态',
+    far.hasRoads === false && far.validEdgeCount === 1 &&
+    far.drawableEdgeCount === 0 && far.emptyReason === '暂无路网数据');
+  const crossing = buildMinimapModel({
+    ego, roadNetwork: { edges: [{ nodes: [[-10000, 0], [10000, 0]] }] }, entities: [],
+  }, 120, 'live');
+  ok('R3⑩ 长边穿越探针：端点全在外但段穿范围算有路',
+    crossing.hasRoads === true && crossing.drawableEdgeCount === 1 &&
+    crossing.emptyReason === null);
+  const parallelOut = buildMinimapModel({
+    ego, roadNetwork: { edges: [{ nodes: [[-10000, 500], [10000, 500]] }] }, entities: [],
+  }, 120, 'live');
+  ok('R3⑩ 长边平行在范围外（500m>180m）不算有路', parallelOut.hasRoads === false);
+  const justIn = buildMinimapModel({
+    ego, roadNetwork: { edges: [{ nodes: [[-10000, 179], [10000, 179]] }] }, entities: [],
+  }, 120, 'live');
+  ok('R3⑩ 段距 179m<180m 绘制半径内算有路', justIn.hasRoads === true);
+  ok('R3⑩ 字符串节点边口径统一：模型与绘制都拒绝',
+    !isValidMinimapEdge({ nodes: [['0', '0'], ['10', '0']] }) &&
+    edgeNodesENU({ nodes: [['0', '0'], ['10', '0']] }).length === 0 &&
+    edgeNodesENU({ nodes: [[0, 0], ['bad', 0], [10, 0]] }).length === 0);
+  ok('R3⑩ edgeIntersectsRange 段-圆判定',
+    edgeIntersectsRange([[-100, 0], [100, 0]], 0, 0, 50) === true &&
+    edgeIntersectsRange([[-100, 60], [100, 60]], 0, 0, 50) === false &&
+    edgeIntersectsRange([[10, 0], [20, 0]], 0, 0, 50) === true);
+}
+
+/* ── R3 ⑧⑨ HMI freshness 单源 / hasOwn / μ ── */
+{
+  const topo = {
+    metrics: {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, mu_scale: 0.9 }, entities: [] },
+      behavior: { state: 'FOLLOW' },
+      control_debug: { mode: 'MANEUVER' },
+    },
+  };
+  const staleHmi = buildHmiState(topo, 'stale');
+  ok('R3⑧ stale info 语义加最后已知前缀（行为/控制）',
+    staleHmi.driving.behavior.label.startsWith('最后已知·') &&
+    staleHmi.driving.control.label.startsWith('最后已知·'));
+  ok('R3⑧ stale risk tone 降级不报绿',
+    staleHmi.driving.risk.tone === 'warn' &&
+    staleHmi.driving.risk.label.startsWith('最后已知·'));
+  ok('R3⑧ stale 不重复双前缀',
+    !staleHmi.driving.behavior.label.startsWith('最后已知·最后已知·') &&
+    !staleHmi.driving.risk.label.startsWith('最后已知·最后已知·'));
+  const nullHmi = buildHmiState(topo, null);
+  ok('R3⑧ freshness null 归 unknown 不报全部正常绿',
+    nullHmi.freshness === 'unknown' &&
+    !nullHmi.alerts.items.some((it) => it.label === '全部正常' && it.tone === 'ok') &&
+    nullHmi.driving.risk.tone === 'idle');
+  const discHmi = buildHmiState(topo, 'disconnected');
+  ok('R3⑧ disconnected 告警级别 bad+最后已知全部正常',
+    discHmi.alerts.level === 'bad' &&
+    discHmi.alerts.items.some((it) => it.label === '最后已知·全部正常' && it.tone === 'bad'));
+  ok('R3⑧ 省略 freshness 按 live（旧调用方）、显式 null 按 unknown',
+    buildHmiState(topo).freshness === 'live' && nullHmi.freshness === 'unknown');
+  const liveHmi = buildHmiState(topo, 'live');
+  ok('R3⑧ live 正常报全部正常/畅通',
+    liveHmi.alerts.items.some((it) => it.label === '全部正常' && it.tone === 'ok') &&
+    liveHmi.driving.risk.tone === 'ok');
+  const ctorHmi = buildHmiState({
+    metrics: { scene: { ego: { x: 0, y: 0, heading: 0 }, entities: [] },
+               behavior: { state: 'CONSTRUCTOR' } },
+  }, 'live');
+  ok('R3⑨ HmiModel 查表 hasOwn：constructor 机动不毒化',
+    ctorHmi.driving.maneuver === '' && typeof ctorHmi.planning.intent === 'string');
+  const noMuHmi = buildHmiState({
+    metrics: { scene: { ego: { x: 0, y: 0, heading: 0 }, entities: [] } },
+  }, 'live');
+  ok('R3⑨ muText 无 1.00 死 fallback', noMuHmi.driving.muText === 'μ=—' &&
+    noMuHmi.driving.muTone === 'idle');
+  ok('R3 登记 μ>2 归未知', muTone(2) === 'ok' && muTone(2.01) === 'idle' &&
+    muTone(999) === 'idle');
+  const bigMu = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, heading: 0, mu_scale: 999 }, entities: [] },
+  }, 'live');
+  ok('R3 登记 μ=999 显示 μ=— idle 不报绿', bigMu.muText === 'μ=—' && bigMu.muTone === 'idle');
+  ok('R3 登记 ego 字符串坐标严格判定',
+    !hasValidEgo({ x: '0', y: '0', heading: '0' }) &&
+    computeDrivingStatus({
+      scene: { ego: { x: '0', y: '0', heading: '0', speed: 10 }, entities: [] },
+    }, 'live').risk.tone === 'idle');
+}
+
+/* ── R3 登记 envIntensity 死区读数一致 ── */
+{
+  ok('R3 登记 envIntensity 死区内不写、收尾 force 对齐',
+    envIntensityNeedsApply(0.99, 1) === false &&
+    envIntensityNeedsApply(0.99, 1, true) === true &&
+    envIntensityNeedsApply(null, 0.5) === true &&
+    envIntensityNeedsApply(0.5, 0.9) === true);
 }
 
 console.log(`\n=== vis_render_hud: ${pass} pass, ${fail} fail ===`);

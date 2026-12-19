@@ -15,6 +15,8 @@
 
 import {
   drawRoadNetwork2D,
+  edgeIntersectsRange,
+  edgeNodesENU,
   strokePolyline,
   worldToEgoCanvas,
 } from './math/MapProjection.js';
@@ -33,16 +35,17 @@ const DEFAULT_RANGE = 120;  // 显示范围（ENU 米，半宽）
  * 才算「有路」。旧实现 edges.length>0 就算有路，[{},{}] 假边也
  * 报有路、画出来是空图还不进空态。 */
 export function isValidMinimapEdge(edge) {
-  if (!edge || !Array.isArray(edge.nodes) || edge.nodes.length < 2) return false;
-  const pts = edge.nodes.filter((pt) => Array.isArray(pt) && pt.length >= 2 &&
-    typeof pt[0] === 'number' && Number.isFinite(pt[0]) &&
-    typeof pt[1] === 'number' && Number.isFinite(pt[1]));
+  /* 与绘制层 edgeNodesENU 同口径：字符串节点/坏点整边作废 */
+  const pts = edgeNodesENU(edge);
   if (pts.length < 2) return false;
   for (let i = 1; i < pts.length; i++) {
     if (Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]) > 1e-6) return true;
   }
   return false;
 }
+
+/** 绘制过滤半径倍数：与 drawRoadNetwork2D 的 range*1.5 同源。 */
+export const MINIMAP_DRAW_RANGE_FACTOR = 1.5;
 
 export function buildMinimapModel(store, range = DEFAULT_RANGE, freshness = 'live') {
   /* range/heading 有限守卫：NaN range 让全部实体被过滤还报正常；
@@ -56,6 +59,12 @@ export function buildMinimapModel(store, range = DEFAULT_RANGE, freshness = 'liv
   const edges = store && store.roadNetwork && Array.isArray(store.roadNetwork.edges)
     ? store.roadNetwork.edges : [];
   const validEdgeCount = edges.reduce((n, e) => n + (isValidMinimapEdge(e) ? 1 : 0), 0);
+  /* hasRoads 按范围内可绘制几何判定（段-范围相交，与绘制同口径）：
+   * 远边（整段在 ±range*1.5 外）不算有路，长边穿越算有路。 */
+  const drawableEdgeCount = ego ? edges.reduce((n, e) => n +
+    (isValidMinimapEdge(e) &&
+     edgeIntersectsRange(edgeNodesENU(e), ego.x, ego.y, range * MINIMAP_DRAW_RANGE_FACTOR)
+      ? 1 : 0), 0) : 0;
   const entities = [];
   if (ego && store && Array.isArray(store.entities)) {
     for (const e of store.entities) {
@@ -64,7 +73,7 @@ export function buildMinimapModel(store, range = DEFAULT_RANGE, freshness = 'liv
       entities.push({ x: e.x, y: e.y, type: e.type || 'obstacle' });
     }
   }
-  const hasRoads = validEdgeCount > 0;
+  const hasRoads = drawableEdgeCount > 0;
   let emptyReason = null;
   if (!ego) emptyReason = '等待自车数据';
   else if (!hasRoads && entities.length === 0) emptyReason = '暂无路网数据';
@@ -78,7 +87,7 @@ export function buildMinimapModel(store, range = DEFAULT_RANGE, freshness = 'liv
     : fresh === 'demo' ? `地图 · 演示 ±${range}m`
     : stale ? `地图 · 最后已知 ±${range}m`
     : `地图 · ±${range}m`;
-  return { ego, hasRoads, validEdgeCount, entities, emptyReason, range,
+  return { ego, hasRoads, validEdgeCount, drawableEdgeCount, entities, emptyReason, range,
            freshness: fresh, stale, label };
 }
 
@@ -133,20 +142,25 @@ export function createMinimapHUD(container) {
     if (label.textContent !== model.label) label.textContent = model.label;
     label.style.color = model.stale ? '#f0b429' : '';
 
-    ctx.clearRect(0, 0, W, H);
-
-    // 背景
-    ctx.fillStyle = 'rgba(8, 12, 20, 0.82)';
+    /* 不透明实底：旧 rgba 0.82 半透明让 3D 画面透进来，
+     * 路网/空态与背景糊成一片（stale 时更分不清）。 */
+    ctx.fillStyle = model.stale ? '#14161a' : '#080c14';
     ctx.fillRect(0, 0, W, H);
 
     if (model.emptyReason) {
-      ctx.fillStyle = '#c9d1d9';  // 空态文案对比度可读（旧 #8b949e 在深底偏糊）
-      ctx.font = '12px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(model.emptyReason, W / 2, H / 2);
-      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      /* 空态实底 + 虚线内框 + 主副文案，一眼是「没数据」不是没加载完 */
+      ctx.strokeStyle = model.stale ? 'rgba(240,180,41,0.55)' : 'rgba(139,148,158,0.5)';
       ctx.lineWidth = 1;
-      ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(6.5, 6.5, W - 13, H - 13);
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#e6edf3';
+      ctx.font = '700 13px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(model.emptyReason, W / 2, H / 2 - 2);
+      ctx.fillStyle = '#8b949e';
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.fillText(model.stale ? '最后已知 · 等待数据更新' : '等待数据接入', W / 2, H / 2 + 16);
       return;
     }
 
@@ -162,9 +176,9 @@ export function createMinimapHUD(container) {
       (x, y) => toCanvas(x, y, cx, cy, h),
       {
         /* stale 去饱和配色（与 CSS filter 同向，canvas 内先降一层） */
-        asphalt: model.stale ? '#23272e' : '#253246',
-        edgeColor: model.stale ? '#3d434c' : '#44546d',
-        dividerColor: model.stale ? '#6e7681' : '#8392aa',
+        asphalt: model.stale ? '#1c1f24' : '#253246',
+        edgeColor: model.stale ? '#33383f' : '#44546d',
+        dividerColor: model.stale ? '#565e68' : '#8392aa',
         pxPerMeter: Math.min(W, H) / (2 * _range),
         egoX: cx, egoY: cy, range: _range,
       });
@@ -217,10 +231,36 @@ export function createMinimapHUD(container) {
     // 恢复未旋转坐标系
     ctx.restore();
 
-    // 边框（不随车旋转）
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+    if (model.stale) {
+      /* stale 实体降级一眼可辨：琥珀斜纹罩 + 内框 + 右下角标，
+       * 不只靠去饱和（灰路网与夜景本来就接近）。 */
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, W, H);
+      ctx.clip();
+      ctx.strokeStyle = 'rgba(240,180,41,0.10)';
+      ctx.lineWidth = 6;
+      for (let x = -H; x < W + H; x += 22) {
+        ctx.beginPath();
+        ctx.moveTo(x, H);
+        ctx.lineTo(x + H, 0);
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.strokeStyle = 'rgba(240,180,41,0.75)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(0.75, 0.75, W - 1.5, H - 1.5);
+      ctx.fillStyle = 'rgba(77,42,10,0.92)';
+      ctx.fillRect(W - 62, H - 20, 56, 14);
+      ctx.fillStyle = '#ffd166';
+      ctx.font = '700 9px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('最后已知', W - 34, H - 10);
+    } else {
+      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+    }
   }
 
   function show() { _visible = true; pip.style.display = ''; }
