@@ -2449,42 +2449,42 @@ static int behavior_init(MessageBus* bus, Transport* transport,
     /* ── 参数注册（默认值用 g.<字段>，即上面解析后的值，不用硬编码字面量，
      *    否则会把 params_json 解析到的值盖掉）。逐帧 param_get_float 重读
      *    见 BehaviorTask::run()，三处都通才能 `flowctl param set` 生效。 */
-    param_register_float("behavior.cruise_speed",          g.cfg_cruise_speed,     1.0, 50.0,
+    param_register_float_hot("behavior.cruise_speed",          g.cfg_cruise_speed,     1.0, 50.0,
                          "巡航目标速度 m/s（速度决策唯一来源，control 不再有 cruise_speed）");
-    param_register_float("behavior.acc_standoff",      g.acc_standoff,      0.5, 20.0,
+    param_register_float_hot("behavior.acc_standoff",      g.acc_standoff,      0.5, 20.0,
                          "ACC 静止安全余量 (m)");
-    param_register_float("behavior.acc_time_headway",  g.acc_time_headway,  0.5, 4.0,
+    param_register_float_hot("behavior.acc_time_headway",  g.acc_time_headway,  0.5, 4.0,
                          "ACC 时距 (s)：desired_gap = standoff + headway*v");
-    param_register_float("behavior.acc_k_gap",         g.acc_k_gap,         0.0, 2.0,
+    param_register_float_hot("behavior.acc_k_gap",         g.acc_k_gap,         0.0, 2.0,
                          "ACC 间距误差增益 (1/s)");
-    param_register_float("behavior.acc_gap_err_clamp", g.acc_gap_err_clamp, 1.0, 30.0,
+    param_register_float_hot("behavior.acc_gap_err_clamp", g.acc_gap_err_clamp, 1.0, 30.0,
                          "ACC 间距误差对目标速度的修正上限 (m/s)");
-    param_register_float("behavior.blocked_range_mult",     g.blocked_range_mult,     1.0, 10.0,
+    param_register_float_hot("behavior.blocked_range_mult",     g.blocked_range_mult,     1.0, 10.0,
                          "blocked 检测距离倍数: max(min_m, desired_gap*mult)");
-    param_register_float("behavior.blocked_range_min",      g.blocked_range_min,      5.0, 100.0,
+    param_register_float_hot("behavior.blocked_range_min",      g.blocked_range_min,      5.0, 100.0,
                          "blocked 检测最小距离 (m)");
-    param_register_float("behavior.follow_hysteresis",      g.follow_hysteresis,      1.0, 3.0,
+    param_register_float_hot("behavior.follow_hysteresis",      g.follow_hysteresis,      1.0, 3.0,
                          "FOLLOW→CRUISE 退出滞环倍数（进入紧退出松）");
-    param_register_float("behavior.min_overtake_lead_moving_mps",
+    param_register_float_hot("behavior.min_overtake_lead_moving_mps",
                          g.min_overtake_lead_moving_mps, 0.0, 5.0,
                          "前车速度低于此值视为已停住→绕行价值恒真（破静止障碍死锁）");
-    param_register_float("behavior.lane_change_timeout_s",  g.lane_change_timeout_s,  3.0, 20.0,
+    param_register_float_hot("behavior.lane_change_timeout_s",  g.lane_change_timeout_s,  3.0, 20.0,
                          "变道超时时间 (s)，超时回退 CRUISE");
-    param_register_float("behavior.lane_change_cooldown_s", g.lane_change_cooldown_s, 1.0, 10.0,
+    param_register_float_hot("behavior.lane_change_cooldown_s", g.lane_change_cooldown_s, 1.0, 10.0,
                          "变道完成后冷却 (s)，期间不变道");
-    param_register_float("behavior.lc_gap_mult",            g.lc_gap_mult,            1.0, 5.0,
+    param_register_float_hot("behavior.lc_gap_mult",            g.lc_gap_mult,            1.0, 5.0,
                          "目标车道前车间距阈值倍数 = min_gap*mult");
-    param_register_float("behavior.rear_safe_min_m",        g.rear_safe_min_m,        5.0, 50.0,
+    param_register_float_hot("behavior.rear_safe_min_m",        g.rear_safe_min_m,        5.0, 50.0,
                          "后向安全最小距离 (m)");
-    param_register_float("behavior.rear_safe_time_s",       g.rear_safe_time_s,       1.0, 8.0,
+    param_register_float_hot("behavior.rear_safe_time_s",       g.rear_safe_time_s,       1.0, 8.0,
                          "后向安全时距 (s)：min_rd = max(min_m, rrs*time_s)");
-    param_register_float("behavior.same_lane_tol_offset",   g.same_lane_tol_offset,   0.1, 2.0,
+    param_register_float_hot("behavior.same_lane_tol_offset",   g.same_lane_tol_offset,   0.1, 2.0,
                          "车道归属横向容差偏移 (m)：半车道宽+offset");
-    param_register_float("behavior.uturn_approach_dist_m",  g.uturn_approach_dist_m,  20.0, 200.0,
+    param_register_float_hot("behavior.uturn_approach_dist_m",  g.uturn_approach_dist_m,  20.0, 200.0,
                          "掉头触发距离阈值 (m)：ego_x 距路端此距离时触发掉头");
-    param_register_float("behavior.uturn_max_trigger_speed", g.uturn_max_trigger_speed, 3.0, 12.0,
+    param_register_float_hot("behavior.uturn_max_trigger_speed", g.uturn_max_trigger_speed, 3.0, 12.0,
                          "掉头触发速度上限 (m/s)：高于此先减速再触发，防 64 点轨迹截断");
-    param_register_float("behavior.uturn_timeout_s",        g.uturn_timeout_s,        5.0, 90.0,
+    param_register_float_hot("behavior.uturn_timeout_s",        g.uturn_timeout_s,        5.0, 90.0,
                          "掉头超时 (s)：超时回退 CRUISE");
 
     transport_subscribe(transport, TOPIC_FUSION_LOCALIZATION,         on_fusion,             nullptr);

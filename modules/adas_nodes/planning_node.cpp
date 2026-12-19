@@ -4308,17 +4308,17 @@ static int planning_init(MessageBus* bus, Transport* transport,
 
     /* 参数注册（三处之二）：默认值取上面解析后的值，不用硬编码字面量，
      * 否则会把 params_json 里的值盖掉。逐帧 param_get_float 重读见主循环。 */
-    param_register_float("planning.lane_edge_guard_m", g.cfg_lane_edge_guard_m,
+    param_register_float_hot("planning.lane_edge_guard_m", g.cfg_lane_edge_guard_m,
                          0.0, 1.0,
                          "发布轨迹横向偏移安全带外沿到车道线的余量 (m)："
                          "safe_band = lane_width/2 - ego_half_width - guard");
-    param_register_float("planning.ego_half_width_m", g.cfg_ego_half_width_m,
+    param_register_float_hot("planning.ego_half_width_m", g.cfg_ego_half_width_m,
                          0.5, 3.0,
                          "ego 车身半宽 (m)，用于计算轨迹横向偏移的安全带");
-    param_register_float("planning.model_assist", g.cfg_model_assist_gain,
+    param_register_float_hot("planning.model_assist", g.cfg_model_assist_gain,
                          0.0, 1.0,
                          "模型 → planning 软建议混合增益 (0=关闭；建议 [0,1])");
-    param_register_float("planning.model_assist_min_conf", g.cfg_model_assist_min_conf,
+    param_register_float_hot("planning.model_assist_min_conf", g.cfg_model_assist_min_conf,
                          0.0, 1.0,
                          "模型软建议最低置信度（低于此值忽略模型）");
 

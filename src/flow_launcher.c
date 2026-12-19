@@ -2272,6 +2272,12 @@ static int run_dlopen_mode(int duration, int stagger_ms,
     /* 参数服务：必须在所有 init() 之后启动 —— 节点的 param_register_* 经符号
      * interposition 写进本进程这份 registry，此刻才齐全。启动失败不致命，
      * 只是失去远程调参能力，pipeline 照跑。 */
+    /* 注册失败汇总：节点 init 普遍忽略 param_register_* 返回值，
+     * registry 已逐条 stderr+计数，此处再汇总告警不让问题沉底。 */
+    if (param_registration_error_count() > 0)
+        LOG_WARN("launcher", "%d param registration(s) failed during node init "
+                 "(see [param] lines above) — affected params may be missing/clamped",
+                 param_registration_error_count());
     ParamBridgeServer* param_srv = param_bridge_server_start(NULL);
     if (param_srv)
         LOG_INFO("launcher", "param bridge listening (%d params) — "
@@ -2997,6 +3003,12 @@ static int run_multi_process_mode(int duration, int stagger_ms,
     return 1;
 #else
     LOG_INFO("launcher", "mode: multi-process (fork+exec flow_node_host)");
+    /* registry 是进程内的：multi 模式各节点子进程各一份，launcher
+     * 这份是空的，启动 bridge 只会回空表冒充可用——明确不启动并
+     * 点名，flowctl param 在 multi 下不可用（单进程模式才有）。 */
+    LOG_WARN("launcher", "param bridge unavailable in --multi mode "
+                         "(per-process registries; use single-process "
+                         "dlopen mode for flowctl param tuning)");
     /* subreaper：孤儿后代改挂 launcher，关停/归零时扫得到；
      * 设置失败置监督降级标志非零收尾（ensure_subreaper）。 */
     ensure_subreaper("multi");

@@ -15,6 +15,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <math.h>
+#include "error_codes.h"
 
 /* ── 内部状态 ────────────────────────────────────────────── */
 
@@ -60,7 +62,16 @@ static double clamp_freq(double val, double lo, double hi) {
 /* ── 公开 API ────────────────────────────────────────────── */
 
 void auto_tuner_init(const AutoTunerConfig* config) {
-    if (g_tuner.initialized) return;
+    if (g_tuner.initialized) {
+        /* 二次 init 不静默吞新配置（R6）：配置不同必须出声，
+         * 否则调用方以为新阈值生效、实际跑旧的。 */
+        AutoTunerConfig want = config ? *config
+            : (AutoTunerConfig)AUTO_TUNER_CONFIG_DEFAULT;
+        if (memcmp(&want, &g_tuner.config, sizeof(want)) != 0)
+            fprintf(stderr, "[auto_tuner] init called again with "
+                            "different config — keeping first config\n");
+        return;
+    }
     memset(&g_tuner, 0, sizeof(g_tuner));
     pthread_mutex_init(&g_tuner.mutex, NULL);
     g_tuner.config = config ? *config : (AutoTunerConfig)AUTO_TUNER_CONFIG_DEFAULT;
@@ -69,16 +80,32 @@ void auto_tuner_init(const AutoTunerConfig* config) {
 
 int auto_tuner_register(const char* name, TuneStrategy strategy,
                         double init_hz, double max_hz) {
-    if (!name || !g_tuner.initialized) return -1;
+    /* 校验不静默（R6）：超长名截断会撞名、NaN/越界频率会让
+     * clamp 产出垃圾，一律注册期拒绝。 */
+    if (!name || !name[0] || strlen(name) >= sizeof(g_tuner.entries[0].name) ||
+        strategy < TUNE_CONSERVATIVE || strategy > TUNE_FIXED ||
+        !isfinite(init_hz) || !isfinite(max_hz) ||
+        init_hz <= 0 || max_hz < init_hz)
+        return ERR_INVALID_PARAM;
+    if (!g_tuner.initialized) return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&g_tuner.mutex);
-    if (find_entry(name)) {
+    TuneEntry* dup = find_entry(name);
+    if (dup) {
+        /* 重名同口径（R6）：同策略同频率幂等；不同 ERR_BUSY
+         * 保留原条目，不静默忽略新声明冒充成功。 */
+        int same = dup->strategy == strategy &&
+                   dup->max_node_hz == max_hz;
         pthread_mutex_unlock(&g_tuner.mutex);
-        return 0;
+        if (!same)
+            fprintf(stderr, "[auto_tuner] node '%s' already "
+                            "registered with different strategy/max_hz "
+                            "— refusing (ERR_BUSY)\n", name);
+        return same ? ERR_OK : ERR_BUSY;
     }
     if (g_tuner.count >= AUTO_TUNE_MAX_NODES) {
         pthread_mutex_unlock(&g_tuner.mutex);
-        return -1;
+        return ERR_OVERFLOW;
     }
 
     TuneEntry* e = &g_tuner.entries[g_tuner.count++];

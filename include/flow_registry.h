@@ -14,6 +14,20 @@
  *       (const char*[]){"perception/obstacles","perception/ego_state",NULL}, NULL);
  *   flowctl list tasks   → 从这里查
  *   dashboard JSON       → flow_registry_export_json()
+ *
+ * 重名注册契约（⑤ R6，与 param 注册同口径）：同名同身份幂等；
+ * 未指定字段（NULL/空/type_id=0/qos 全零）可补齐——launcher 以
+ * type_id=0 登记 topic 名不会覆盖真实类型；已指定字段冲突
+ * （task 的 plugin/inputs/outputs/params、topic 的 type_id/qos、
+ * plugin 的 path/tasks/types、schema 的 struct_size/type_name）
+ * 返回 ERR_BUSY 且保留原条目、stderr 点名，不静默覆盖。
+ * description 是展示元数据，最后写入者胜。超长 name/path/list
+ * 条目（含新注册与 description）拒绝不截断（截断会撞名），
+ * 校验在锁前、拒绝后注册表仍可用。list_* 返回总数
+ * （snprintf 口径，只写入 min(max,总数) 条，返回值>max 即
+ * 截断，调用方不得按返回值越界遍历）。serializer 类型缓存是
+ * serializer 注册表的镜像，权威在 serializer 侧；缓存满丢弃
+ * 出声计数。
  */
 
 #include "serializer.h"
@@ -106,7 +120,10 @@ typedef struct {
 int flow_registry_register_schema(const char* topic, size_t struct_size,
                                   const char* type_name);
 const FlowSchemaEntry* flow_registry_get_schema(const char* topic);
-int flow_registry_list_schemas(FlowSchemaEntry* buf, int max);
+/* list_* 统一口径（R7/R8）：返回总数，只写入 min(max,总数) 条，
+ * 返回值>max 即截断（调用方不得按返回值越界遍历）；buf=NULL,max=0
+ * 探总数不写入；max<0 或 buf=NULL 且 max>0 返回 ERR_INVALID_PARAM。 */
+int flow_registry_list_schemas(FlowSchemaEntry* buf, int max);  /* 返回总数 */
 int flow_registry_schema_count(void);
 
 /* ── Param Integration ──────────────────────────────────── */
@@ -120,7 +137,7 @@ typedef struct {
     bool        hot_reload;
 } FlowParamMeta;
 
-int  flow_registry_list_params(FlowParamMeta* buf, int max);
+int  flow_registry_list_params(FlowParamMeta* buf, int max);  /* 返回总数 */
 int  flow_registry_param_count(void);
 
 /** 注册一个插件 */
@@ -133,13 +150,16 @@ int flow_registry_register_plugin(const char* name, const char* path,
 /* ══════════════════════════════════════════════════════════ */
 
 const TaskMeta* flow_registry_get_task(const char* name);
-int flow_registry_list_tasks(TaskMeta* buf, int max);
+int flow_registry_list_tasks(TaskMeta* buf, int max);  /* 返回总数 */
+int flow_registry_task_count(void);
 
 const TopicMeta* flow_registry_get_topic(const char* name);
-int flow_registry_list_topics(TopicMeta* buf, int max);
+int flow_registry_list_topics(TopicMeta* buf, int max);  /* 返回总数 */
+int flow_registry_topic_count(void);
 
 const PluginMeta* flow_registry_get_plugin(const char* name);
-int flow_registry_list_plugins(PluginMeta* buf, int max);
+int flow_registry_list_plugins(PluginMeta* buf, int max);  /* 返回总数 */
+int flow_registry_plugin_count(void);
 
 /** 类型元信息（来自 serializer 注册通知的缓存） */
 typedef struct {
@@ -148,8 +168,13 @@ typedef struct {
     size_t   struct_size;     /**< 结构体大小 */
 } FlowTypeMeta;
 
-int flow_registry_list_types(FlowTypeMeta* buf, int max);
-int flow_registry_type_count(void);  /**< 已注册类型数 */
+int flow_registry_list_types(FlowTypeMeta* buf, int max);  /* 返回缓存总数 */
+/** 缓存内可导出类型数，与 list_types 返回值、export summary.types
+ * 及 types 数组长度同账（R8）。 */
+int flow_registry_type_count(void);
+/** 缓存满被丢弃的不同类型数（重复通知去重），export 单列
+ * summary.types_dropped；serializer 权威总数见 serializer_type_count。 */
+int flow_registry_type_dropped_count(void);
 
 /** 注册中心条目总数 */
 int flow_registry_total_count(void);
