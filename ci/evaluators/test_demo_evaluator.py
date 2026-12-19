@@ -2610,6 +2610,138 @@ class L3ExpectationGateTest(unittest.TestCase):
                          f"{out['failures']}")
 
 
+    def test_r18_tolerance_cap_cliff_density_bounds_fail(self):
+        """重入容忍封顶/段界单调、OFF 密度悬崖、settle
+        覆盖密度/倒退容忍：间隔放大容忍、段界时基倒退、
+        三档密度悬崖之间的整段回退、稀疏样本凑覆盖须
+        FAIL；合法重入与真实闪烁对照保留。"""
+        evaluator = load_evaluator()
+        expect = {"odd_exit": True, "tor_requested": True,
+                  "tor_timeout_mrm": True, "mrm_stop": True}
+        _, base = self._frames()
+
+        def head():
+            return [dict(base),
+                    {**base, "odd_in_odd": False,
+                     "odd_violations": ("visibility",)}]
+
+        def frame(state, cd=0.0, t=None, spd=0.0):
+            odd = state in ("OFF", "ACTIVE")
+            f = {**base, "odd_in_odd": odd,
+                 "odd_violations": ()
+                 if odd else ("visibility",),
+                 "tor_state": state, "tor_countdown_s": cd,
+                 "mrm_active": state == "MRM", "speed": spd}
+            if t is not None:
+                f["t_demo"] = t
+            return f
+
+        def reentry(active_t, seg2):
+            frames = head()
+            for cd, t in [(10, .25), (9, 1.25), (8, 2.25)]:
+                frames.append(frame("TOR_REQUESTED", cd, t))
+            frames.append(frame("ACTIVE", 0.0, active_t))
+            for cd, t in seg2:
+                frames.append(frame("TOR_REQUESTED", cd, t))
+            frames += [frame("MRM", 0.0, seg2[-1][1] + .25
+                             + i * .25) for i in range(5)]
+            return frames
+
+        for name, frames in {
+            # 入段间隔 8s 放大容忍、入口承接旧值
+            "gap-inflated tolerance": reentry(
+                3.25, [(2.6, 11.25), (2.5, 11.5)]),
+            "entry below cap": reentry(
+                3.25, [(7.4, 11.25), (5, 13.75),
+                       (2.5, 16.25)]),
+            # 段界时基倒退（入段前帧挪早放大间隔）
+            "boundary backwards": reentry(
+                0.1, [(2.6, 8.1), (2.5, 8.35)]),
+            "segment time reversed": reentry(
+                13.25, [(10, 0.25), (7.5, 2.75),
+                        (5, 5.25), (2.5, 7.75)]),
+        }.items():
+            out = evaluator._evaluate_l3_expectations(
+                frames, expect)
+            self.assertTrue(
+                any("TOR segment" in f or "boundary" in f
+                    for f in out["failures"]),
+                f"{name} must FAIL: {out['failures']}")
+        # 合法重入重置满值对照
+        out = evaluator._evaluate_l3_expectations(
+            reentry(3.25, [(10, 4.25), (7.5, 6.75),
+                           (5, 9.25), (2.5, 11.75)]),
+            expect)
+        self.assertEqual(out["failures"], [],
+                         f"legit re-entry must pass: "
+                         f"{out['failures']}")
+        # settle 覆盖密度/倒退容忍
+        for name, times, off_t in (
+                ("sparse dt1", [20, 21, 22, 23], 24),
+                ("sparse dt0.75",
+                 [20, 20.75, 21.5, 22.25], 23.0),
+                ("backward -0.9",
+                 [20, 20.9, 20.0, 20.75], 21.0),
+                ("backward recount",
+                 [20, 20.7, 20.0, 20.75], 21.0)):
+            frames = head() + [
+                frame("TOR_REQUESTED", cd, 2.5 * (i + 1))
+                for i, cd in enumerate((10, 7.5, 5, 2.5))]
+            frames += [frame("MRM", 0.0, t) for t in times]
+            frames += [frame("OFF", 0.0, off_t)
+                       for _ in range(3)]
+            for f in frames[-3:]:
+                f["odd_in_odd"] = False
+                f["odd_violations"] = ("visibility",)
+            out = evaluator._evaluate_l3_expectations(
+                frames, {"tor_timeout_mrm": True})
+            self.assertTrue(
+                any("settle" in f
+                    for f in out["failures"]),
+                f"settle {name} must FAIL: "
+                f"{out['failures']}")
+        # OFF 密度悬崖：三档之间的整段回退
+        for name, pattern in (
+                ("bggg 29", "BGGG" * 7 + "G"),
+                ("bggg 20", "BGGG" * 5),
+                ("bgggg 31", "BGGGG" * 6 + "G"),
+                ("bad3/10", "BBGBGGGGGG"),
+                ("bad3/15", "BGGGG" * 3)):
+            frames = self._r157_frames()
+            template = dict(frames[-1])
+            for p in pattern:
+                f = {**template, "tor_state": "OFF",
+                     "mrm_active": False, "speed": 0.0}
+                if p == "B":
+                    f = {**f, "degrade_level": 0,
+                         "degrade_reason_name": "none"}
+                frames.append(f)
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(self._R157_EXPECT))
+            self.assertTrue(
+                any("OFF flicker" in f
+                    for f in out["failures"]),
+                f"OFF {name} must FAIL: {out['failures']}")
+        # 真实闪烁密度对照保留
+        frames = self._r157_frames()
+        template = dict(frames[-1])
+        pattern = ("G" * 20 + "B" + "G" * 11 + "B" + "G"
+                   + "BB" + "G" * 9 + "B" + "G" * 22
+                   + "B" + "G" * 10)
+        for p in pattern:
+            f = {**template, "tor_state": "OFF",
+                 "mrm_active": False, "speed": 0.0}
+            if p == "B":
+                f = {**f, "degrade_level": 0,
+                     "degrade_reason_name": "none"}
+            frames.append(f)
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertEqual(out["failures"], [],
+                         f"real OFF flicker must pass: "
+                         f"{out['failures']}")
+
+
 class LateralTargetChatterTest(unittest.TestCase):
     """2026-10-22 超车摇摆故障的量化门禁（lateral_target_chatter）。
 

@@ -122,6 +122,35 @@ _MRM_SETTLE_COVER_CAP_S = 0.5
 _OFF_JOINT_FLICKER_WINDOWS = ((8, 4), (16, 5))
 _OFF_JOINT_FLICKER_LONG_MIN_FRAMES = 32
 _OFF_JOINT_FLICKER_LONG_MAX_DENSITY = 0.15
+# ⑫ R18 容忍界封顶/悬崖/密度：重入容忍随入段间隔
+# 无封顶时把 ACTIVE->入口间隔拉到 8s，入口 cd=2.6
+# 承接旧值照 PASS，间隔本身成了容忍发放机；容忍
+# 封顶 2.5s（超时守卫容忍量级），段界时基须单调
+# （前段末帧/入段前帧/入口帧倒退 >0.75s 判无据，
+# 0.75 留墙钟抖动余量，实测单帧负抖动约 0.64s）。
+# OFF 密度三档悬崖（窗口 8/16、长段 >=32、短段
+# 40%）之间 BGGG 29 帧（24%）、BGGGG 31 帧（19%）
+# 整段回退照 PASS：改全窗口统一界——任一 >=8 帧
+# 窗口坏帧 > 2 + 15% 窗口长（8 帧 >=4、16 帧 >=5
+# 与 R17 同界，长窗口连续收紧无悬崖；真实闪烁
+# 窗口超额至多约 1.9），整体密度界下探到 >=16 帧
+# >15% / >=10 帧坏帧 >=3 且 >20%。settle 覆盖
+# 每间隔计 0.5s 时 dt=1.0 稀疏样本（名义密度
+# 1/4）照样凑满覆盖：覆盖计 cap 收紧 0.375s
+# （名义间隔 1.5 倍）、相邻间隔 <=0.75s、平均
+# 间隔 <=0.5s（密度至少名义一半），覆盖按时基
+# 高水位推进计（倒退后重走不重复计覆盖），单步
+# /累计倒退容忍封顶 0.75s。
+_TOR_COUNTDOWN_REENTRY_TOL_MAX_S = 2.5
+_TOR_SEGMENT_BOUNDARY_BACK_TOL_S = 0.75
+_OFF_JOINT_FLICKER_WINDOW_ALLOWANCE = 2.0
+_OFF_JOINT_FLICKER_WINDOW_RATE = 0.15
+_OFF_JOINT_FLICKER_MID_MIN_FRAMES = 16
+_OFF_JOINT_FLICKER_SHORT_MIN_FRAMES = 10
+_MRM_SETTLE_MAX_GAP_R18_S = 0.75
+_MRM_SETTLE_COVER_CAP_R18_S = 0.375
+_MRM_SETTLE_MAX_MEAN_GAP_S = 0.5
+_MRM_SETTLE_BACK_TOL_S = 0.75
 
 
 def _valid_float_domain(value, lo: float, hi: float) -> float | None:
@@ -3397,15 +3426,36 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                             b - a for a, b in zip(
                                 _settle_times,
                                 _settle_times[1:])]
-                        _settle_cover = sum(
-                            min(d, _MRM_SETTLE_COVER_CAP_S)
-                            for d in _settle_dts if d > 0)
+                        # ⑫ R18 覆盖密度/倒退容忍：覆盖按
+                        # 时基高水位推进计，倒退后重走同一
+                        # 段时间不重复计覆盖；每间隔至多计
+                        # 0.375s、相邻间隔 <=0.75s、平均
+                        # 间隔 <=0.5s，dt=1.0 稀疏样本凑
+                        # 不满密度；单步/累计倒退 >0.75s
+                        # 判无据（墙钟抖动余量）。
+                        _settle_cover = 0.0
+                        _settle_hw = _settle_times[0]
+                        for _t in _settle_times[1:]:
+                            if _t > _settle_hw:
+                                _settle_cover += min(
+                                    _t - _settle_hw,
+                                    _MRM_SETTLE_COVER_CAP_R18_S)
+                                _settle_hw = _t
+                        _settle_back = -sum(
+                            d for d in _settle_dts if d < 0)
                         if _settle_dts and (
-                                min(_settle_dts) < -1.0
+                                min(_settle_dts)
+                                < -_MRM_SETTLE_BACK_TOL_S
+                                or _settle_back
+                                > _MRM_SETTLE_BACK_TOL_S
                                 or sum(1 for d in _settle_dts
                                        if d < 0) >= 2
                                 or max(_settle_dts)
-                                > _MRM_SETTLE_MAX_GAP_S
+                                > _MRM_SETTLE_MAX_GAP_R18_S
+                                or sum(max(d, 0.0)
+                                       for d in _settle_dts)
+                                / len(_settle_dts)
+                                > _MRM_SETTLE_MAX_MEAN_GAP_S
                                 or _settle_cover
                                 < _MRM_SETTLE_MIN_SPAN_S):
                             _settle_time_bad = True
@@ -3646,7 +3696,8 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     "process during the sampling hole is "
                     "unproven")
             elif sum(1 for d in _dts if d < 0) >= 3 \
-                    or _span < -1.0 or min(_dts) < -1.0:
+                    or _span < -1.0 or min(_dts) \
+                    < -_TOR_SEGMENT_BOUNDARY_BACK_TOL_S:
                 _agg = (
                     "INCONCLUSIVE [l3_tor_countdown_process]: "
                     "TOR frame timebase runs backwards in "
@@ -3761,10 +3812,51 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 _t_entry = _frame_time(series[_lo])
                 _t_before = _frame_time(series[_lo - 1]) \
                     if _lo > 0 else None
+                _t_prev_end = _seg_times[_s - 1][-1]
+                # ⑫ R18 段界单调：前段末帧 -> 入段前帧
+                # -> 入口帧时基倒退超抖动容忍，段界
+                # 本身即拼凑（把入段前帧时间戳挪早
+                # 还能放大下面的重入间隔容忍）。
+                _boundary = [_t_prev_end, _t_before,
+                             _t_entry]
+                _between = [
+                    _frame_time(series[_k])
+                    for _k in range(
+                        _seg_bounds[_s - 1][1], _lo + 1)]
+                _between = [t for t in _between
+                            if t is not None]
+                if all(t is not None for t in _boundary) \
+                        and (_boundary[1] < _boundary[0]
+                             - _TOR_SEGMENT_BOUNDARY_BACK_TOL_S
+                             or _boundary[2] < _boundary[1]
+                             - _TOR_SEGMENT_BOUNDARY_BACK_TOL_S
+                             or _boundary[2] < _boundary[0]
+                             - _TOR_SEGMENT_BOUNDARY_BACK_TOL_S
+                             or any(
+                                 b < a
+                                 - _TOR_SEGMENT_BOUNDARY_BACK_TOL_S
+                                 for a, b in zip(
+                                     _between,
+                                     _between[1:]))):
+                    _cross = (
+                        "INCONCLUSIVE "
+                        "[l3_tor_countdown_process]: TOR "
+                        f"segment boundary at frame {_lo} "
+                        "timebase runs backwards (previous "
+                        f"segment end {_boundary[0]:.2f}s, "
+                        f"pre-entry {_boundary[1]:.2f}s, "
+                        f"entry {_boundary[2]:.2f}s) — "
+                        "cross-segment countdown process "
+                        "is unproven")
+                    break
                 if _t_entry is not None \
                         and _t_before is not None:
-                    _gap_allow = max(
-                        _gap_allow, _t_entry - _t_before)
+                    # 重入容忍封顶：间隔再大容忍至多
+                    # 2.5s，采样空洞不发放容忍。
+                    _gap_allow = min(
+                        max(_gap_allow,
+                            _t_entry - _t_before),
+                        _TOR_COUNTDOWN_REENTRY_TOL_MAX_S)
                 if _seg_cds[_s][0] < _first_entry \
                         - _gap_allow - 1e-6:
                     _cross = (
@@ -4800,13 +4892,21 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 # 密度 >20% 同判，短段坏帧占比 >=40%
                 # 不靠段长门槛放行。
                 _bad_set = set(_bad)
+                # ⑫ R18 全窗口统一界：任一 >=8 帧窗口
+                # 坏帧 > 2 + 15% 窗口长（与 R17 的
+                # 8>=4/16>=5 同界，长窗口连续收紧，
+                # 三档悬崖之间的整段回退不再放行）。
+                _prefix = [0]
+                for _k in range(_off_len):
+                    _prefix.append(_prefix[-1] + (
+                        1 if _off_after_mrm + _k
+                        in _bad_set else 0))
                 _window_bad = any(
-                    sum(1 for i in range(
-                        _off_after_mrm + _w0,
-                        _off_after_mrm + _w0 + _wlen)
-                        if i in _bad_set) >= _wmax
-                    for _wlen, _wmax
-                    in _OFF_JOINT_FLICKER_WINDOWS
+                    _prefix[_w0 + _wlen] - _prefix[_w0]
+                    > _OFF_JOINT_FLICKER_WINDOW_ALLOWANCE
+                    + _OFF_JOINT_FLICKER_WINDOW_RATE
+                    * _wlen + 1e-9
+                    for _wlen in range(8, _off_len + 1)
                     for _w0 in range(
                         0, _off_len - _wlen + 1))
                 if _max_bad_run(_bad) \
@@ -4815,9 +4915,13 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         or (len(_bad) >= 3 and _off_len
                             and len(_bad) / _off_len >= 0.4) \
                         or (_off_len
-                            >= _OFF_JOINT_FLICKER_LONG_MIN_FRAMES
+                            >= _OFF_JOINT_FLICKER_MID_MIN_FRAMES
                             and len(_bad) / _off_len
-                            > _OFF_JOINT_FLICKER_LONG_MAX_DENSITY):
+                            > _OFF_JOINT_FLICKER_LONG_MAX_DENSITY) \
+                        or (_off_len
+                            >= _OFF_JOINT_FLICKER_SHORT_MIN_FRAMES
+                            and len(_bad) >= 3
+                            and len(_bad) / _off_len >= 0.2):
                     failures.append(
                         "L3 terminal continuity: degrade/ODD "
                         f"content rolled back at frames {_bad} "
