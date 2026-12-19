@@ -60,14 +60,15 @@ export function getModelState(type) {
   return st ? { status: st.status, detail: st.detail, attempts: st.attempts }
             : { status: 'idle', detail: '', attempts: 0 };
 }
-/** 全部车型状态快照（副本）。 */
+/** 全部车型状态快照（副本，含尚未开始加载的 idle 车型）。 */
 export function getModelStates() {
   const out = {};
-  Object.keys(_modelState).forEach(function(k) { out[k] = getModelState(k); });
+  MODEL_NAMES.forEach(function(k) { out[k] = getModelState(k); });
   return out;
 }
 /** 订阅状态变化，返回退订函数。 */
 export function subscribeModelState(fn) {
+  if (typeof fn !== 'function') return function() {};
   _modelStateListeners.add(fn);
   return function() { _modelStateListeners.delete(fn); };
 }
@@ -849,71 +850,124 @@ function _buildVehicleFromGltf(name, gltf) {
  * If GLTFLoader is unavailable, all models stay null and getModel() returns fallback.
  * Returns a promise that resolves when all models are loaded or failed.
  */
-export function initModelCache() {
-  if (_ready) return Promise.resolve();
+let _initPromise = null;
+
+/**
+ * 预加载 glTF 车模。口径：
+ *  - 并发调用共享同一 in-flight promise，绝不重复发 loader 请求；
+ *  - 已就绪后普通调用直接 resolve，不重试（failed 保持显式失败态）；
+ *  - 显式 initModelCache({ retryFailed: true }) 只重试 failed 车型
+ *    （degraded 已有备用资产可用，不重拉；ready 不重拉）；
+ *  - onModelLoaded 构建抛错（资产损坏）按该候选失败处理：有备用
+ *    候选走备用，全失败落 failed；pending 恰好归零一次，promise
+ *    永不悬挂。loader.load 同步抛错同口径。
+ */
+export function initModelCache(options) {
+  const retryFailed = !!(options && options.retryFailed === true);
+  if (_initPromise) return _initPromise;
+  if (_ready && !retryFailed) return Promise.resolve();
+
+  const names = (_ready && retryFailed)
+    ? MODEL_NAMES.filter(function(n) {
+        return _modelState[n] && _modelState[n].status === 'failed';
+      })
+    : MODEL_NAMES.slice();
+  if (!names.length) return Promise.resolve();
+
   if (window._gltfLoaderUnavailable || !THREE || !THREE.GLTFLoader) {
     window._gltfLoaderUnavailable = true;
     _ready = true;
-    MODEL_NAMES.forEach(function(name) {
+    names.forEach(function(name) {
       _cache[name] = null;
       _setModelState(name, 'failed', 'glTF loader 不可用');
     });
     return Promise.resolve();
   }
 
-  return new Promise(function(resolve) {
-    var loader = new THREE.GLTFLoader();
-    if (THREE.MeshoptDecoder && loader.setMeshoptDecoder) {
-      loader.setMeshoptDecoder(THREE.MeshoptDecoder);
-    } else {
-      console.warn('[models] MeshoptDecoder unavailable; the authorized SU7 asset will use its generated fallback');
+  _ready = false;
+  _initPromise = new Promise(function(resolve) {
+    let loader;
+    try {
+      loader = new THREE.GLTFLoader();
+      if (THREE.MeshoptDecoder && loader.setMeshoptDecoder) {
+        loader.setMeshoptDecoder(THREE.MeshoptDecoder);
+      } else {
+        console.warn('[models] MeshoptDecoder unavailable; the authorized SU7 asset will use its generated fallback');
+      }
+    } catch (e) {
+      names.forEach(function(name) {
+        _cache[name] = null;
+        _setModelState(name, 'failed', 'glTF loader 初始化失败: ' +
+          String((e && e.message) || e));
+      });
+      _ready = true;
+      resolve();
+      return;
     }
-    var pending = MODEL_NAMES.length;
 
-    function onModelLoaded(name, gltf, candidateIndex) {
-      _cache[name] = _buildVehicleFromGltf(name, gltf);
-      _setModelState(name, candidateIndex > 0 ? 'degraded' : 'ready',
-        candidateIndex > 0 ? '主资产失败，已用备用资产' : '');
+    let pending = names.length;
+    const settled = new Set();
+    function settle(name) {
+      if (settled.has(name)) return;  // 每车型恰好结算一次
+      settled.add(name);
       pending--;
       if (pending <= 0) { _ready = true; resolve(); }
     }
-
-    function onModelError(name, err) {
-      console.warn('[models] ' + name + ' load failed: ' + (err.message || err) + ' — using programmatic fallback');
-      _cache[name] = null;
-      _setModelState(name, 'failed', String((err && err.message) || err || 'load failed'));
-      pending--;
-      if (pending <= 0) { _ready = true; resolve(); }
+    function failCandidate(name, index, err) {
+      const sources = MODEL_SOURCES[name];
+      if (index + 1 < sources.length) {
+        console.warn('[models] ' + name + ' primary asset failed; trying fallback model');
+        _setModelState(name, 'loading', '主资产失败，尝试备用资产');
+        loadCandidate(name, index + 1);
+      } else {
+        console.warn('[models] ' + name + ' load failed: ' +
+          String((err && err.message) || err) + ' — using programmatic fallback');
+        _cache[name] = null;
+        _setModelState(name, 'failed',
+          String((err && err.message) || err || 'load failed'));
+        settle(name);
+      }
     }
-
     function loadCandidate(name, index) {
-      var sources = MODEL_SOURCES[name];
-      var url = sources[index];
-      if (_modelState[name]) _modelState[name].attempts = index + 1;
-      loader.load(
-        url,
-        function(g) { onModelLoaded(name, g, index); },
-        undefined,
-        function(e) {
-          if (index + 1 < sources.length) {
-            console.warn('[models] ' + name + ' primary asset failed; trying fallback model');
-            _setModelState(name, 'loading', '主资产失败，尝试备用资产');
-            if (_modelState[name]) _modelState[name].attempts = index + 1;
-            loadCandidate(name, index + 1);
-          } else {
-            onModelError(name, e);
+      const url = MODEL_SOURCES[name][index];
+      if (_modelState[name]) _modelState[name].attempts++;
+      let callbackFired = false;
+      try {
+        loader.load(
+          url,
+          function(g) {
+            if (callbackFired) return;
+            callbackFired = true;
+            try {
+              _cache[name] = _buildVehicleFromGltf(name, g);
+            } catch (e) {
+              // 资产损坏导致构建抛错：pending 必须照常推进，不许悬挂。
+              failCandidate(name, index, e);
+              return;
+            }
+            _setModelState(name, index > 0 ? 'degraded' : 'ready',
+              index > 0 ? '主资产失败，已用备用资产' : '');
+            settle(name);
+          },
+          undefined,
+          function(e) {
+            if (callbackFired) return;
+            callbackFired = true;
+            failCandidate(name, index, e);
           }
-        }
-      );
+        );
+      } catch (e) {
+        if (!callbackFired) { callbackFired = true; failCandidate(name, index, e); }
+      }
     }
 
-    for (var i = 0; i < MODEL_NAMES.length; i++) {
-      var name = MODEL_NAMES[i];
+    names.forEach(function(name) {
       _cache[name] = null;
       _setModelState(name, 'loading', '');
       loadCandidate(name, 0);
-    }
-  });
+    });
+  }).then(function() { _initPromise = null; });
+  return _initPromise;
 }
 
 /**
@@ -999,6 +1053,7 @@ export function _relinkWheelUserData(clone) {
   }
   // 灯节点引用也需重建（与 _buildVehicleFromGltf 扫描范围保持一致）
   var brakeLights = [], turnSignals = {}, headlights = [], adsIndicators = [];
+  var fogLights = [], ambientLights = [];
   clone.traverse(function(c) {
     if (!c.isMesh) return;
     var n = c.name || '';
@@ -1006,11 +1061,15 @@ export function _relinkWheelUserData(clone) {
     else if (n.indexOf('turnsignal_') === 0) turnSignals[n.substring('turnsignal_'.length)] = c;
     else if (n.indexOf('headlight_') === 0) headlights.push(c);
     else if (n.indexOf('ads_indicator') === 0) adsIndicators.push(c);
+    else if (n.indexOf('foglight_') === 0) fogLights.push(c);
+    else if (n.indexOf('ambient_') === 0) ambientLights.push(c);
   });
   if (brakeLights.length) clone.userData.brakeLights = brakeLights;
   if (Object.keys(turnSignals).length) clone.userData.turnSignals = turnSignals;
   if (headlights.length) clone.userData.headlights = headlights;
   if (adsIndicators.length) clone.userData.adsIndicators = adsIndicators;
+  if (fogLights.length) clone.userData.fogLights = fogLights;
+  if (ambientLights.length) clone.userData.ambientLights = ambientLights;
 }
 
 /**
@@ -1066,10 +1125,21 @@ function _upgradeCarPaint(model, color) {
  * @param {object} state        { brake: bool, turnL: bool, turnR: bool, head: bool }
  * @param {number} blinkPhase   闪烁相位 0..1（转向灯 1.5Hz 闪烁，VehicleView.js 传入 _animT）
  */
-export function _setVehicleLights(group, state, blinkPhase) {
+export function _setVehicleLights(group, state, blinkPhase, options) {
   if (!group || !group.userData) return;
   var ud = group.userData;
-  var blinkOn = (blinkPhase !== undefined) ? (Math.sin(blinkPhase * Math.PI * 2 * 1.5) > 0) : true;
+  state = state || {};
+  // 冻结口径：options.blinkOn 显式给出时保留最后相位（不强制常亮）；
+  // options.dimFactor<1 时小蓝灯/后雾灯/氛围灯/前雾灯同步降亮度，
+  // 不许在 stale 画面里留常亮假活光。语义主灯由调用方整体 dim。
+  var opts = options || {};
+  var dimK = (typeof opts.dimFactor === 'number' &&
+    Number.isFinite(opts.dimFactor))
+    ? Math.max(0, Math.min(1, opts.dimFactor)) : 1;
+  var blinkOn = (typeof opts.blinkOn === 'boolean') ? opts.blinkOn
+    : ((blinkPhase !== undefined &&
+        typeof blinkPhase === 'number' && Number.isFinite(blinkPhase))
+      ? (Math.sin(blinkPhase * Math.PI * 2 * 1.5) > 0) : true);
   /* The authorized SU7 has combined front/rear lamp meshes, not four
    * semantic turn-signal nodes. The mesh is grouped by its authored local Z
    * coordinate, so a turn signal changes only the corresponding real lamp
@@ -1077,6 +1147,41 @@ export function _setVehicleLights(group, state, blinkPhase) {
   // 独立后雾灯：严格仅在 state.fog（恶劣浓雾天气/雾灯信号）为 true 时点亮，转向灯绝不触发
   if (ud.rearFogLight) {
     ud.rearFogLight.visible = !!state.fog;
+    var fogMats = Array.isArray(ud.rearFogLight.material)
+      ? ud.rearFogLight.material
+      : (ud.rearFogLight.material ? [ud.rearFogLight.material] : []);
+    fogMats.forEach(function(m) {
+      if (typeof m.opacity === 'number') m.opacity = 0.95 * dimK;
+      if (typeof m.emissiveIntensity === 'number') m.emissiveIntensity = 3.0 * dimK;
+    });
+  }
+  // 前雾灯 / 氛围灯：与主灯同口径点亮与冻结降级，不常亮假活。
+  if (Array.isArray(ud.fogLights)) {
+    ud.fogLights.forEach(function(mesh) {
+      var mats = Array.isArray(mesh.material) ? mesh.material
+        : (mesh.material ? [mesh.material] : []);
+      mats.forEach(function(m) {
+        if (m.emissive && m.emissive.setHex) m.emissive.setHex(0xffdd88);
+        if (typeof m.emissiveIntensity === 'number') {
+          m.emissiveIntensity = (state.fog ? 2.2 : 0) * dimK;
+        }
+      });
+    });
+  }
+  if (Array.isArray(ud.ambientLights)) {
+    ud.ambientLights.forEach(function(mesh) {
+      var mats = Array.isArray(mesh.material) ? mesh.material
+        : (mesh.material ? [mesh.material] : []);
+      mats.forEach(function(m) {
+        if (typeof m.emissiveIntensity === 'number') {
+          if (typeof m.userData !== 'object' || !m.userData) m.userData = {};
+          if (typeof m.userData._ambientBase !== 'number') {
+            m.userData._ambientBase = m.emissiveIntensity;
+          }
+          m.emissiveIntensity = m.userData._ambientBase * dimK;
+        }
+      });
+    });
   }
 
   if (ud.su7RawLights) {
@@ -1129,14 +1234,19 @@ export function _setVehicleLights(group, state, blinkPhase) {
     }
   }
   // 自动驾驶小蓝灯（ads_indicator）：车尾左右各一，量产 ADS 标志。
-  // 常亮 + 高 emissive（穿透性蓝光），不受 brake/turn 状态影响。
-  // 每次 _setVehicleLights 调用时强制覆盖，防止材质被重置而熄灭。
+  // 实时态常亮 + 高 emissive；冻结态随 dimFactor 降亮度（最后已知
+  // 静态呈现），不许在陈旧画面里保持全亮假活。
   if (ud.adsIndicators) {
     for (var ai = 0; ai < ud.adsIndicators.length; ai++) {
-      if (ud.adsIndicators[ai].material) {
-        ud.adsIndicators[ai].material.emissive.setHex(0x4488ff);
-        ud.adsIndicators[ai].material.emissiveIntensity = 3.0;
-      }
+      var adsMesh = ud.adsIndicators[ai];
+      var adsMats = Array.isArray(adsMesh.material) ? adsMesh.material
+        : (adsMesh.material ? [adsMesh.material] : []);
+      adsMats.forEach(function(m) {
+        if (m.emissive && m.emissive.setHex) m.emissive.setHex(0x4488ff);
+        if (typeof m.emissiveIntensity === 'number') {
+          m.emissiveIntensity = 3.0 * dimK;
+        }
+      });
     }
   }
 }

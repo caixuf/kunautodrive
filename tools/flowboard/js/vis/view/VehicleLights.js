@@ -30,14 +30,21 @@ export const LIGHT_FOG        = 0x80;
  *  @param {number} brake  brake 字段（>0.05 触发刹车灯）
  *  @param {object} [env]  环境状态 { isNight, lighting, weather } 可选
  *  @returns {{brake:boolean, turnL:boolean, turnR:boolean, head:boolean, clearance:boolean, fog:boolean}} */
+function _strictNum(v) {
+  return (typeof v === 'number' && Number.isFinite(v)) ? v : 0;
+}
+
 export function deriveLightState(mask, brake, env) {
-  // 脏数据不编造灯光：非有限 mask/brake 按 0（无信号不亮灯）。
-  mask = Number.isFinite(Number(mask)) ? (Number(mask) | 0) : 0;
-  brake = Number.isFinite(Number(brake)) ? Number(brake) : 0;
-  const envDark = !!(env && (env.isNight || env.inGarage || env.lighting === 'night' || env.lighting === 'dusk' || env.lighting === 'dawn'));
-  const envLowVis = !!(env && (env.weather === 'rain' || env.weather === 'storm' || env.weather === 'snow' || env.weather === 'fog' || env.weather === 'sandstorm' || (Number.isFinite(env.visibilityM) && env.visibilityM <= 500)));
+  // 脏数据不编造灯光：非有限 mask/brake 按 0（无信号不亮灯）；
+  // 布尔/字符串不强转（true 不是掩码，'0.8' 不是刹车信号）。
+  mask = _strictNum(mask) | 0;
+  brake = _strictNum(brake);
+  const vis = (env && typeof env.visibilityM === 'number' &&
+    Number.isFinite(env.visibilityM)) ? env.visibilityM : undefined;
+  const envDark = !!(env && (env.isNight === true || env.inGarage === true || env.lighting === 'night' || env.lighting === 'dusk' || env.lighting === 'dawn'));
+  const envLowVis = !!(env && (env.weather === 'rain' || env.weather === 'storm' || env.weather === 'snow' || env.weather === 'fog' || env.weather === 'sandstorm' || (vis !== undefined && vis <= 500)));
   // 雾灯仅在浓雾、沙尘暴、雷暴大雨或能见度 <= 200m（GB 4785 交规标准）时开启，普通晴天夜间不开雾灯
-  const envFoggy = !!(env && (env.weather === 'fog' || env.weather === 'sandstorm' || env.weather === 'storm' || (Number.isFinite(env.visibilityM) && env.visibilityM <= 200)));
+  const envFoggy = !!(env && (env.weather === 'fog' || env.weather === 'sandstorm' || env.weather === 'storm' || (vis !== undefined && vis <= 200)));
 
   const hasHighBeam = !!(mask & LIGHT_HIGH_BEAM);
   const hasLowBeam = !!(mask & LIGHT_LOW_BEAM);
@@ -58,14 +65,12 @@ export function deriveLightState(mask, brake, env) {
 
 /** 判断是否触发急刹车高频双闪（GB 标准：brake > 0.6） */
 export function isEmergencyBrake(brake) {
-  const n = Number(brake);
-  return Number.isFinite(n) && n > 0.6;
+  return typeof brake === 'number' && Number.isFinite(brake) && brake > 0.6;
 }
 
 /** 判断是否触发倒车白灯（负速度、倒挡或 LIGHT_REVERSE 掩码） */
 export function isReverseLight(speed, gear, mask) {
-  const v = Number(speed);
-  const m = Number.isFinite(Number(mask)) ? (Number(mask) | 0) : 0;
-  return (Number.isFinite(v) && v < -0.1) || (gear === 'R') || (gear === -1) ||
-    !!(m & LIGHT_REVERSE);
+  const m = _strictNum(mask) | 0;
+  return (typeof speed === 'number' && Number.isFinite(speed) && speed < -0.1) ||
+    (gear === 'R') || (gear === -1) || !!(m & LIGHT_REVERSE);
 }

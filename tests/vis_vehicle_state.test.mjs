@@ -6,6 +6,7 @@
  */
 import {
   clampSteer, clampBodyAttitude, resolveFreshness, vehiclePresentation,
+  aggregateModelStates, sanitizePose, freshnessAnimates, finiteNumber,
   MAX_STEER_RAD, MAX_PITCH_RAD, MAX_ROLL_RAD,
 } from '../tools/flowboard/js/vis/view/VehicleState.js';
 import {
@@ -47,8 +48,12 @@ ok('未知状态输入不崩且不报绿',
   vehiclePresentation().showBadge);
 
 // ── 新鲜度来源优先级 ──
-ok('store 显式新鲜度优先', resolveFreshness({ storeState: 'stale', bodyState: 'live' }) === 'stale');
-ok('body data-freshness 次之', resolveFreshness({ bodyState: 'disconnected' }) === 'disconnected');
+ok('body data-freshness 为 DOM 真相优先', resolveFreshness({ storeState: 'stale', bodyState: 'live' }) === 'live');
+ok('store 新鲜度兜底', resolveFreshness({ storeState: 'stale' }) === 'stale');
+ok('展厅 demo 不被 store 默认 live 盖过',
+  resolveFreshness({ storeState: 'live', offlineDemo: true }) === 'demo');
+ok('body stale 盖过展厅 demo',
+  resolveFreshness({ bodyState: 'stale', offlineDemo: true }) === 'stale');
 ok('无判读不默认 live', resolveFreshness({}) === 'unknown');
 ok('离线页显式 demo', resolveFreshness({ offlineDemo: true }) === 'demo');
 ok('脏新鲜度值回落 unknown/demo 口径',
@@ -72,5 +77,72 @@ ok('急刹判定拒绝 Inf', !isEmergencyBrake(Infinity) && isEmergencyBrake(0.8
 ok('倒车灯：掩码/负速/脏数据',
   isReverseLight(0, 'D', LIGHT_REVERSE) && isReverseLight(-1, 'D', 0) &&
   !isReverseLight(NaN, 'D', NaN));
+
+// ── R2: 双异常双披露 + idle 单独文案 ──
+ok('failed+stale 双披露（两问题都在 label/detail）',
+  /加载失败/.test(both.label) && /陈旧/.test(both.label) &&
+  /程序化/.test(both.detail) && /最后已知/.test(both.detail) &&
+  both.issues.length === 2 && both.poseFrozen);
+const idleOnly = vehiclePresentation({ modelStatus: 'idle', freshness: 'live' });
+ok('idle 单独文案（未开始加载 ≠ 加载中）',
+  /未开始加载/.test(idleOnly.label) && !/加载中/.test(idleOnly.label));
+ok('loading 文案与 idle 可区分',
+  loading.label !== idleOnly.label && /加载中/.test(loading.label));
+
+// ── R2 H2: 聚合全部在场车型计数 ──
+const agg = aggregateModelStates([
+  { status: 'ready' }, { status: 'failed' }, { status: 'failed' },
+  { status: 'loading' }, { status: 'idle' }, { status: 'degraded' },
+  { status: 'ready', usingFallback: true }, { status: 'bogus' }, null,
+]);
+ok('聚合计数 failed/loading/idle/degraded/fallback',
+  agg.total === 8 && agg.failed === 2 && agg.loading === 1 &&
+  agg.idle === 2 && agg.degraded === 1 && agg.fallback === 1 && agg.ready === 2);
+const npcFail = vehiclePresentation({
+  freshness: 'live',
+  modelStates: [{ status: 'ready' }, { status: 'failed' }],
+});
+ok('ego ready + NPC failed 仍显式徽标计数（H2）',
+  npcFail.showBadge && /加载失败 ×1/.test(npcFail.label) && npcFail.tone === 'crit');
+const npcLoading = vehiclePresentation({
+  freshness: 'live',
+  modelStates: [{ status: 'ready' }, { status: 'loading' }, { status: 'ready', usingFallback: true }],
+});
+ok('NPC loading + fallback 双计数披露',
+  /加载中 ×1/.test(npcLoading.label) && /程序化车模降级 ×1/.test(npcLoading.label));
+const allReady = vehiclePresentation({
+  freshness: 'live',
+  modelStates: [{ status: 'ready' }, { status: 'ready' }],
+});
+ok('全 ready+live 无徽标', !allReady.showBadge && allReady.animate && !allReady.poseFrozen);
+for (const fresh of ['stale', 'disconnected', 'unknown']) {
+  ok(fresh + ' poseFrozen 且不动画', !freshnessAnimates(fresh) &&
+    vehiclePresentation({ modelStatus: 'ready', freshness: fresh }).poseFrozen);
+}
+ok('live/demo 允许位姿推进', freshnessAnimates('live') && freshnessAnimates('demo'));
+
+// ── R2: 布尔/字符串不强转编造姿态 ──
+ok('steer true/字符串不强转', clampSteer(true) === 0 && clampSteer('0.3') === 0);
+const attBool = clampBodyAttitude(true, '0.2');
+ok('pitch/roll 布尔/字符串按 0', attBool.pitch === 0 && attBool.roll === 0);
+ok('finiteNumber 严格口径',
+  finiteNumber(1.5, 9) === 1.5 && finiteNumber('1.5', 9) === 9 &&
+  finiteNumber(true, 9) === 9 && finiteNumber(NaN, 9) === 9);
+const dirtyLights = deriveLightState(true, '0.9', { isNight: 'yes', visibilityM: '100' });
+ok('灯光布尔/字符串不强转', !dirtyLights.brake && !dirtyLights.head && !dirtyLights.fog);
+ok('急刹/倒车字符串不强转',
+  !isEmergencyBrake('0.9') && !isReverseLight('-2', 'D', '64'));
+
+// ── R2: 位姿净化 NaN/Inf 不瞬移原点 ──
+ok('首帧 NaN 位姿返回 null（不摆原点）',
+  sanitizePose({ x: NaN, y: Infinity, heading: 0 }) === null);
+const lastPose = { x: 10, y: 20, heading: 0.5, z: 1, pitch: 0.1, roll: 0, steer: 0.2 };
+const kept = sanitizePose({ x: NaN, y: 25, heading: 'x', steer: true }, lastPose);
+ok('单轴 NaN 保留最后已知、有效轴更新',
+  kept.x === 10 && kept.y === 25 && kept.heading === 0.5 && kept.steer === 0.2);
+const moved = sanitizePose({ x: 11, y: 21, heading: 0.6, pitch: 9, parked_fixed: 'yes' }, lastPose);
+ok('正常位姿透传+钳制+parked 只认 true',
+  moved.x === 11 && moved.pitch === MAX_PITCH_RAD && moved.parked === false);
+ok('px/py 别名仍可用', sanitizePose({ px: 3, py: 4 }).x === 3);
 
 done();

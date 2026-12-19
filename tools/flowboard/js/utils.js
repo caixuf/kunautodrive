@@ -315,7 +315,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   // TorusGeometry(radius=0.40, tube=0.06, arc=π) → 半圆，rotation.y=π/2 让圆环面对 X 轴
   var archGeo = new T.TorusGeometry(0.40, 0.06, 8, 18, Math.PI);
   var archPositions = [
-    [1.35, 0.95], [1.35, -0.95], [-1.35, 0.95], [-1.35, -0.95]
+    [1.35, 0.88], [1.35, -0.88], [-1.35, 0.88], [-1.35, -0.88]
   ];
   for (var ai = 0; ai < 4; ai++) {
     var arch = new T.Mesh(archGeo, archMat);
@@ -361,20 +361,25 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // 自动驾驶小蓝灯 ×2（车尾左右，量产 ADS 指示灯，加大提高穿透性）
   var adsLightGeo = new T.CylinderGeometry(0.10, 0.12, 0.12, 12);
-  var adsLightMat = new T.MeshStandardMaterial({ color: 0x3388ff, emissive: 0x2277ee, emissiveIntensity: 2.5, roughness: 0.10, metalness: 0.2 });
+  var adsIndicators = [];
   function addAdsLight(z, side) {
-    var m = new T.Mesh(adsLightGeo, adsLightMat);
+    // 每侧独立材质：冻结降亮度逐车控制，不与他车共享 emissive。
+    var m = new T.Mesh(adsLightGeo, new T.MeshStandardMaterial({
+      color: 0x3388ff, emissive: 0x2277ee, emissiveIntensity: 2.5,
+      roughness: 0.10, metalness: 0.2 }));
     m.name = 'ads_indicator_' + side;
     m.position.set(-1.75, 0.88, z);
     g.add(m);
+    adsIndicators.push(m);
   }
   addAdsLight(0.48, 'L'); addAdsLight(-0.48, 'R');
+  g.userData.adsIndicators = adsIndicators;
 
   // Wheels (4) — 前轮用真实 kingpin 转向轴结构：轮胎刚性连接在 kingpin 上，
   // 转向绕各自轮心（kingpin.rotation.y，pivot 在轮心，不漂移），
   // 滚动在轮胎自身（rotation.x，cylinder axis=X）—— 两个独立自由度可同时进行，
   // 打方向时轮胎照常滚动（传动轴刚性带动），无需"锁滚动"规避冲突。
-  var axleX = 1.35, rearAxleX = -1.35, wheelY = 0.34, wheelZ = 0.95;
+  var axleX = 1.35, rearAxleX = -1.35, wheelY = 0.34, wheelZ = 0.80;
   var wheels = [];
   var frontAxle = new T.Group();
   frontAxle.position.set(axleX, wheelY, 0);
@@ -467,41 +472,49 @@ export function _buildSedan(color, secondaryColor, addSpots) {
     g.add(m);
     turnSignals[key] = m;
   }
-  addTurnSignal(2.15, 0.82, 'FL');
-  addTurnSignal(2.15, -0.82, 'FR');
-  addTurnSignal(-2.16, 0.82, 'RL');
-  addTurnSignal(-2.16, -0.82, 'RR');
+  addTurnSignal(2.15, 0.72, 'FL');
+  addTurnSignal(2.15, -0.72, 'FR');
+  addTurnSignal(-2.16, 0.72, 'RL');
+  addTurnSignal(-2.16, -0.72, 'RR');
 
   // userData 供 _setVehicleLights 控制 emissiveIntensity（替代 glTF 版按名扫描的结果）
   g.userData.headlights = headlightMeshes;
   g.userData.brakeLights = brakeLightMeshes;
   g.userData.turnSignals = turnSignals;
 
-  // 车头灯真实照射（仅 ego 用，NPC 由 _setVehicleLights 切 emissive）
-  var spotL = new T.SpotLight(0xffffee, 3.0, 60, 0.45, 0.4, 1.2);
-  spotL.position.set(2.2, 0.54, 0.55);
-  spotL.target.position.set(18, 0, 0.55);
-  spotL.castShadow = false;
-  g.add(spotL); g.add(spotL.target);
-  var spotR = new T.SpotLight(0xffffee, 3.0, 60, 0.45, 0.4, 1.2);
-  spotR.position.set(2.2, 0.54, -0.55);
-  spotR.target.position.set(18, 0, -0.55);
-  spotR.castShadow = false;
-  g.add(spotR); g.add(spotR.target);
+  // 车头灯真实照射：addSpots 真 gate。false 时绝不挂 SpotLight
+  // （fallback/NPC 多车光源爆 shader，且常亮光源在 stale 冻结态假活）；
+  // ego 真实大灯光源由 VehicleView 的 headlightSpot 统一提供并随冻结熄灭。
+  if (addSpots) {
+    var spotL = new T.SpotLight(0xffffee, 3.0, 60, 0.45, 0.4, 1.2);
+    spotL.position.set(2.2, 0.54, 0.55);
+    spotL.target.position.set(18, 0, 0.55);
+    spotL.castShadow = false;
+    g.add(spotL); g.add(spotL.target);
+    var spotR = new T.SpotLight(0xffffee, 3.0, 60, 0.45, 0.4, 1.2);
+    spotR.position.set(2.2, 0.54, -0.55);
+    spotR.target.position.set(18, 0, -0.55);
+    spotR.castShadow = false;
+    g.add(spotR); g.add(spotR.target);
+  }
 
   // ── SU7 外观套件：前雾灯 + 前唇 splitter + 后扩散器 + 鳍片 + 小扰流板 ──
   // 前雾灯：球状发光体 + 深色外壳（不含 SpotLight，避免 NPC 24 个实例光源爆 shader）
   var fogMat = new T.MeshStandardMaterial({ color: 0xffdd88, emissive: 0xffdd88, emissiveIntensity: 0, roughness: 0.10, metalness: 0.2 });
   var fogHousingMat = new T.MeshStandardMaterial({ color: 0x111111, roughness: 0.7 });
-  function addFogLight(z) {
+  var fogLights = [];
+  function addFogLight(z, side) {
     var housing = new T.Mesh(_carGeom.fogHousing, fogHousingMat);
     housing.position.set(2.16, 0.25, z);
     g.add(housing);
     var sphere = new T.Mesh(_carGeom.fogSphere, fogMat.clone());
+    sphere.name = 'foglight_' + side;
     sphere.position.set(2.18, 0.25, z);
     g.add(sphere);
+    fogLights.push(sphere);
   }
-  addFogLight(0.55); addFogLight(-0.55);
+  addFogLight(0.55, 'L'); addFogLight(-0.55, 'R');
+  g.userData.fogLights = fogLights;
 
   // 前唇 splitter（降低视觉重心，sport package 标配）
   var splitterMat = new T.MeshStandardMaterial({ color: 0x0a0a15, roughness: 0.5, metalness: 0.7 });
@@ -562,7 +575,8 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   // ── 仪表台（横贯，driver 侧凹进 + 贯穿氛围灯）──
   iBox(0.34, 0.16, 1.50, 0.68, 0.74, 0, interiorMat);                              // 主台上部
   iBox(0.02, 0.13, 1.50, 0.50, 0.74, 0, softMat);                                  // 朝向驾驶员的斜面
-  iBox(0.30, 0.006, 1.44, 0.70, 0.66, 0, new T.MeshStandardMaterial({ color: 0x2244ff, emissive: 0x2244ff, emissiveIntensity: 1.5, roughness: 0.4 })); // 氛围灯带
+  var ambientStrip = iBox(0.30, 0.006, 1.44, 0.70, 0.66, 0, new T.MeshStandardMaterial({ color: 0x2244ff, emissive: 0x2244ff, emissiveIntensity: 1.5, roughness: 0.4 })); // 氛围灯带
+  ambientStrip.name = 'ambient_light_strip';
   iBox(0.02, 0.10, 0.36, 0.60, 0.78, -0.38, gaugeMat);                            // 驾驶员液晶仪表
   iBox(0.02, 0.16, 0.40, 0.58, 0.80, 0.14, screenMat);                            // 中控悬浮大屏
   iBox(0.02, 0.10, 0.02, 0.58, 0.70, 0.14, darkTrim);                              // 中控屏支架
@@ -625,7 +639,9 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // ── 顶棚内衬 + 车顶内灯 ──
   iBox(1.70, 0.02, 1.28, 0.05, 1.32, 0, softMat);          // 顶棚内衬
-  iBox(0.08, 0.02, 0.14, 0.30, 1.28, 0, domeMat);          // 车顶内灯
+  var domeLight = iBox(0.08, 0.02, 0.14, 0.30, 1.28, 0, domeMat); // 车顶内灯
+  domeLight.name = 'ambient_dome_light';
+  g.userData.ambientLights = [ambientStrip, domeLight];
 
   // ── 内后视镜 ──
   iBox(0.03, 0.09, 0.05, 0.92, 1.06, 0, darkTrim);         // 镜杆
@@ -637,6 +653,12 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // 真实尺寸 1:1 建模，标记 realScale 让 scene3d 跳过非均匀缩放
   g.userData.realScale = true;
+  g.userData.trackHalfWidth = wheelZ;
+  g.userData.lightAnchors = {
+    brakeX: -2.20, brakeY: 0.58, brakeZ: 0.58,
+    turnFrontX: 2.17, turnRearX: -2.18, turnY: 0.58, turnZ: 0.72,
+    headX: 2.18, headY: 0.58, headZ: 0.58,
+  };
   return g;
 }
 
@@ -692,7 +714,7 @@ export function _buildObstacle(type, color) {
   // ── car：直接复用 _buildSedan 的 ExtrudeGeometry 曲面车身（同款车漆/轮拱/车灯）──
   // 这样 NPC 轿车与 ego 同等画质，避免 NPC 是方块、ego 是曲面的割裂感。
   if (type === 'car' || type === 'suv') {
-    return _buildSedan(color, color);
+    return _buildSedan(color, color, false);
   }
 
   // ── truck：保留方块货箱建模（卡车货箱本身就是方块，曲面反而失真）──
@@ -817,6 +839,12 @@ export function _buildObstacle(type, color) {
   g.userData.headlights = headlightMeshes;
   g.userData.brakeLights = brakeLightMeshes;
   g.userData.turnSignals = turnSignals;
+  g.userData.trackHalfWidth = wZ;
+  g.userData.lightAnchors = {
+    brakeX: -lightX, brakeY: 0.58, brakeZ: 0.58,
+    turnFrontX: BL / 2 - 0.02, turnRearX: -BL / 2 + 0.02, turnY: 0.85, turnZ: 1.02,
+    headX: lightX, headY: 0.58, headZ: 0.58,
+  };
 
   // 车底接触阴影（真实尺寸）
   g.add(_buildContactShadow(BL * 1.1, BW * 1.1));
