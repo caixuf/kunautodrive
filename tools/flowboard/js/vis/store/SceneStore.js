@@ -63,6 +63,8 @@ export class SceneStore {
     this.freshness = 'unknown';
     this.worldDiagnostics = null;   // layout.diagnostics（warnings/dropped），诊断徽标消费
     this.worldLayoutSource = '';    // authoritative 标记（world_engine / world_compiler_fallback）
+    this.worldLayoutRequestedHash = ''; // 本帧请求的权威 hash（fetch 错误按 hash 过滤）
+    this.workerTopology = null;     // Worker 生产接线最近审计 {roadHash,droppedEntities,at}
 
     // ── 调试 ──
     this.showLabels = true;
@@ -70,6 +72,15 @@ export class SceneStore {
   }
 
   reset() {
+    /* 诊断复位（R3）：切场景/reset 不许把上一世界的 diagnostics/
+     * layout 来源/hash/Worker 审计带进新世界，徽标会误报旧降级。 */
+    this.worldDiagnostics = null;
+    this.worldLayout = null;
+    this.worldLayoutHash = '';
+    this.worldLayoutSource = '';
+    this.worldLayoutRequestedHash = '';
+    this.workerTopology = null;
+    this.freshness = 'unknown';
     this.predictions = [];
     this.frictionZones = [];
     this.parkingGoal = null;
@@ -98,8 +109,8 @@ export function createSceneStore() {
  *  world_gen/lane_data 只看引用，中间元素替换/内容改写看不见）：
  *   - 校验戳覆盖全部元素引用：edges 及其 nodes 数组、buildings、
  *     map_junctions、lane_data 的键/车道数组/车道/centerline 引用，
- *     任一中间元素被替换即重算；world_gen 用内容签名（循环引用安全
- *     stringify），同引用改内容也重算。
+ *     任一中间元素被替换即重算；world_gen 用增量指纹（循环/共享引用安全、
+ *     不 stringify），同引用改内容也重算。
  *   - 仍不覆盖：同一对象内部坐标就地改写（引用全不变）。这类改写方
  *     必须调 invalidateRoadNetworkHash(rn) 显式失效——真实调用方：
  *     SceneDirector 在 MapData 段合并 version 变化时对 synthRN 调用
@@ -123,23 +134,173 @@ function _strictNum(v) {
   return NaN;
 }
 
-/** 循环引用安全的稳定内容签名：重复引用记 [cycle]，其余字段照常混入，
- *  两个不同的循环 world_gen 不会因同为「不可序列化」而误命中缓存。 */
+/** 循环引用安全的稳定内容签名：仅祖先链上的重复引用记 [cycle]，
+ * 共享引用（同一子对象被两处引用、非环）每处都展开——旧 WeakSet
+ * 全局 seen 把第二处共享引用也记 [cycle]，只差在第二处内容的两个
+ * world_gen 签名相同、误命中同一 fallback。键排序保证字段顺序
+ * 不同但内容相同的配置签名一致。 */
 export function contentSignature(value) {
   if (value === null || value === undefined) return '';
   if (typeof value === 'string') return value;
-  const seen = new WeakSet();
-  try {
-    return JSON.stringify(value, (k, v) => {
-      if (v && typeof v === 'object') {
-        if (seen.has(v)) return '[cycle]';
-        seen.add(v);
-      }
-      return v;
-    }) || '';
-  } catch {
-    return '[unserializable:' + typeof value + ']';
+  const ancestors = new Set();
+  const ser = (v) => {
+    if (v === null) return 'null';
+    if (v === undefined) return 'undefined';
+    const t = typeof v;
+    if (t === 'number') return Number.isFinite(v) ? String(v) : 'num:' + String(v);
+    if (t === 'boolean' || t === 'bigint') return String(v);
+    if (t === 'string') return JSON.stringify(v);
+    if (t !== 'object') return t + ':' + String(v);
+    if (ancestors.has(v)) return '"[cycle]"';
+    ancestors.add(v);
+    try {
+      if (Array.isArray(v)) return '[' + v.map(ser).join(',') + ']';
+      const keys = Object.keys(v).sort();
+      return '{' + keys.map(k => JSON.stringify(k) + ':' + ser(v[k])).join(',') + '}';
+    } finally {
+      ancestors.delete(v);
+    }
+  };
+  try { return ser(value); } catch { return '[unserializable:' + typeof value + ']'; }
+}
+
+/** world_gen 增量指纹（R3 消每帧 stringify）：遍历时逐值混入双
+ * FNV，不建大字符串、不分配中间数组；共享引用每处展开、真环记
+ * cycle 标记。roadNetworkHash 校验戳与 fallback key 每帧走这里，
+ * 成本为 O(节点数) 数值运算，远低于 JSON.stringify 全量序列化。
+ * 同引用改内容仍可检出（每帧重走指纹，不按引用缓存结果）。 */
+const _wgKeyHash = new Map(); // 键名 -> 预混值，避免每帧逐字混键
+function _keyMix(k) {
+  let v = _wgKeyHash.get(k);
+  if (v === undefined) {
+    v = 2166136261 >>> 0;
+    for (let i = 0; i < k.length; i++) v = Math.imul(v ^ k.charCodeAt(i), 16777619) >>> 0;
+    if (_wgKeyHash.size > 512) _wgKeyHash.clear();
+    _wgKeyHash.set(k, v);
   }
+  return v;
+}
+const _wgStrHash = new Map(); // 短字符串值预混（kind/preset 等重复值）
+function _strMix(str) {
+  let v = _wgStrHash.get(str);
+  if (v === undefined) {
+    v = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) v = Math.imul(v ^ str.charCodeAt(i), 16777619) >>> 0;
+    if (_wgStrHash.size > 1024) _wgStrHash.clear();
+    _wgStrHash.set(str, v);
+  }
+  return v;
+}
+/* 增量节点缓存：对象/数组节点指纹按快照校验复用（同引用深处
+ * 改值递归校验可检出）；新对象走快混路径。指纹对经深度槽位
+ * 传递，避免每值分配数组/闭包（2000 props 时分配是主成本）。
+ * 含环子树不入缓存（指纹依赖入口，防误复用）。 */
+const _wgNodeCache = new WeakMap(); // node -> {keys, vals, childH1, childH2, h1, h2, isArray}
+const _pairH1 = new Array(80).fill(0);
+const _pairH2 = new Array(80).fill(0);
+const _pairTainted = new Array(80).fill(false);
+function _wgPrim(v, depth) {
+  let h1 = 2166136261 >>> 0, h2 = 4242424242 >>> 0;
+  const step = (x0) => {
+    const x = x0 >>> 0;
+    h1 = Math.imul(h1 ^ x, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (x + 2654435769), 16777619) >>> 0;
+    h2 = (h2 ^ (h2 >>> 13)) >>> 0;
+  };
+  if (v === null) step(11);
+  else if (v === undefined) step(12);
+  else if (typeof v === 'number') {
+    step(13);
+    if (!Number.isFinite(v)) step(v !== v ? 101 : (v > 0 ? 102 : 103));
+    else {
+      step(Math.round(v * 1000));
+      if (Math.abs(v) >= 4294967) step(Math.floor(v / 4294967));
+    }
+  } else if (typeof v === 'string') {
+    step(14); step(v.length); step(_strMix(v));
+  } else if (typeof v === 'boolean') step(v ? 15 : 16);
+  else { step(17); step(String(v).length); }
+  _pairH1[depth] = h1; _pairH2[depth] = h2; _pairTainted[depth] = false;
+}
+function _wgNode(v, ancestors, validated, depth) {
+  if (!v || typeof v !== 'object') { _wgPrim(v, depth); return; }
+  if (depth > 64) {
+    _pairH1[depth] = 18; _pairH2[depth] = 19; _pairTainted[depth] = true; return;
+  }
+  if (ancestors.includes(v)) {
+    _pairH1[depth] = 19; _pairH2[depth] = 18; _pairTainted[depth] = true; return;
+  }
+  const cached = _wgNodeCache.get(v);
+  if (cached && validated.has(v)) {
+    _pairH1[depth] = cached.h1; _pairH2[depth] = cached.h2;
+    _pairTainted[depth] = false; return;
+  }
+  ancestors.push(v);
+  let tainted = false;
+  if (cached) {
+    const keys = Object.keys(v);
+    let valid = keys.length === cached.keys.length &&
+      Array.isArray(v) === cached.isArray;
+    if (valid) {
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i] !== cached.keys[i]) { valid = false; break; }
+        const cur = v[keys[i]];
+        if (cur !== cached.vals[i] &&
+            (!cur || typeof cur !== 'object' ||
+             !cached.vals[i] || typeof cached.vals[i] !== 'object')) {
+          valid = false; break;
+        }
+        if (cur && typeof cur === 'object') {
+          _wgNode(cur, ancestors, validated, depth + 1);
+          if (_pairTainted[depth + 1]) tainted = true;
+          if (_pairH1[depth + 1] !== cached.childH1[i] ||
+              _pairH2[depth + 1] !== cached.childH2[i]) { valid = false; break; }
+        }
+      }
+    }
+    if (valid && !tainted) {
+      ancestors.pop();
+      validated.add(v);
+      _pairH1[depth] = cached.h1; _pairH2[depth] = cached.h2;
+      _pairTainted[depth] = false; return;
+    }
+  }
+  const keys = Object.keys(v);
+  const vals = new Array(keys.length);
+  const childH1 = new Array(keys.length);
+  const childH2 = new Array(keys.length);
+  let h1 = 2166136261 >>> 0, h2 = 4242424242 >>> 0;
+  const step = (x0) => {
+    const x = x0 >>> 0;
+    h1 = Math.imul(h1 ^ x, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (x + 2654435769), 16777619) >>> 0;
+    h2 = (h2 ^ (h2 >>> 13)) >>> 0;
+  };
+  step(Array.isArray(v) ? 20 : 21);
+  step(keys.length);
+  for (let i = 0; i < keys.length; i++) {
+    const cur = v[keys[i]];
+    vals[i] = cur;
+    _wgNode(cur, ancestors, validated, depth + 1);
+    if (_pairTainted[depth + 1]) tainted = true;
+    childH1[i] = _pairH1[depth + 1];
+    childH2[i] = _pairH2[depth + 1];
+    step(_keyMix(keys[i]));
+    step(childH1[i]); step(childH2[i]);
+  }
+  ancestors.pop();
+  if (!tainted) {
+    _wgNodeCache.set(v, { keys, vals, childH1, childH2, h1, h2,
+      isArray: Array.isArray(v) });
+    validated.add(v);
+  }
+  _pairH1[depth] = h1; _pairH2[depth] = h2; _pairTainted[depth] = tainted;
+}
+export function worldGenFingerprint(value) {
+  if (value === null || value === undefined) return '';
+  _wgNode(value, [], new Set(), 0);
+  return 'wg_' + _pairH1[0].toString(16).padStart(8, '0') +
+    _pairH2[0].toString(16).padStart(8, '0');
 }
 
 function _refsOf(arr) {
@@ -166,12 +327,19 @@ function _rnStamp(rn) {
     nodeRefs: edges.map(e => (e && typeof e === 'object') ? e.nodes : null),
     buildingsRef: rn.buildings || null,
     buildingRefs: _refsOf(rn.buildings),
+    /* footprint/polygon 数组引用入戳（R3）：中间建筑换 footprint、
+     * 中间路口换 polygon 旧戳看不见，hash 不变不重建。 */
+    footprintRefs: (Array.isArray(rn.buildings) ? rn.buildings : [])
+      .map(b => (b && typeof b === 'object') ? (b.footprint || null) : null),
     mjRef: rn.map_junctions || rn.junctions || null,
     mjRefs: _refsOf(rn.map_junctions || rn.junctions),
+    polygonRefs: (Array.isArray(rn.map_junctions || rn.junctions)
+      ? (rn.map_junctions || rn.junctions) : [])
+      .map(j => (j && typeof j === 'object') ? (j.polygon || null) : null),
     ldRef: laneData,
     laneKeys,
     laneRefs,
-    wgSig: contentSignature(rn.world_gen),
+    wgSig: worldGenFingerprint(rn.world_gen),
   };
 }
 /* 无分配比对：缓存命中路径每帧走，不新建引用数组（大图 2000 边/
@@ -191,13 +359,20 @@ function _stampMatches(stamp, rn) {
         stamp.buildingRefs.length !== rn.buildings.length) return false;
     for (let i = 0; i < rn.buildings.length; i++) {
       if (stamp.buildingRefs[i] !== rn.buildings[i]) return false;
+      const fp = (rn.buildings[i] && typeof rn.buildings[i] === 'object')
+        ? (rn.buildings[i].footprint || null) : null;
+      if (!stamp.footprintRefs || stamp.footprintRefs[i] !== fp) return false;
     }
   } else if (Array.isArray(rn.buildings)) return false;
   const mj = rn.map_junctions || rn.junctions || null;
   if (stamp.mjRef !== mj) return false;
   if (stamp.mjRefs) {
     if (!Array.isArray(mj) || stamp.mjRefs.length !== mj.length) return false;
-    for (let i = 0; i < mj.length; i++) if (stamp.mjRefs[i] !== mj[i]) return false;
+    for (let i = 0; i < mj.length; i++) {
+      if (stamp.mjRefs[i] !== mj[i]) return false;
+      const poly = (mj[i] && typeof mj[i] === 'object') ? (mj[i].polygon || null) : null;
+      if (!stamp.polygonRefs || stamp.polygonRefs[i] !== poly) return false;
+    }
   } else if (Array.isArray(mj)) return false;
   const laneData = (rn.lane_data && typeof rn.lane_data === 'object') ? rn.lane_data : null;
   if (stamp.ldRef !== laneData) return false;
@@ -219,7 +394,7 @@ function _stampMatches(stamp, rn) {
     }
     if (li !== stamp.laneRefs.length) return false;
   }
-  return stamp.wgSig === contentSignature(rn.world_gen);
+  return stamp.wgSig === worldGenFingerprint(rn.world_gen);
 }
 
 function _mixer() {

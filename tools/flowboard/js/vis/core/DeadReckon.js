@@ -89,9 +89,28 @@ function _wrapAngle(a) {
   if (r < -Math.PI) r += 2 * Math.PI;
   return r;
 }
-/* 非有限真值拒绝计数（显式失败面：调用方可查，不静默毒化状态）。 */
+/* 非有限真值拒绝计数（显式失败面：调用方可查，不静默毒化状态）。
+ * 时效窗口（R3）：徽标只报近窗口内拒绝，历史坏样本过期自动清零
+ * 消失——旧版累计计数永不清零，一次坏帧徽标挂到页面关闭。
+ * 总计数保留供探针/测试对账。 */
 let _rejectedSamples = 0;
+const _rejectedAt = []; // 最近拒绝时间戳（ms），有界环
+export const REJECTED_WINDOW_MS = 30000;
+function _noteRejected() {
+  _rejectedSamples++;
+  _rejectedAt.push(Date.now());
+  if (_rejectedAt.length > 512) _rejectedAt.splice(0, _rejectedAt.length - 512);
+}
 export function getDeadReckonRejectedCount() { return _rejectedSamples; }
+export function getDeadReckonRejectedRecent(windowMs = REJECTED_WINDOW_MS, nowMs = Date.now()) {
+  const cutoff = nowMs - windowMs;
+  while (_rejectedAt.length && _rejectedAt[0] < cutoff) _rejectedAt.shift();
+  return _rejectedAt.length;
+}
+export function resetDeadReckonRejected() {
+  _rejectedSamples = 0;
+  _rejectedAt.length = 0;
+}
 
 export function getDeadReckonConfig() {
   return { lambdaPos: _cfg.lambdaPos, lambdaHeading: _cfg.lambdaHeading };
@@ -191,6 +210,7 @@ export function initDeadReckon() {
   _dr.smoothSpeed = 0;
   _dr.lastFrameTime = 0;
   _dr.init = false;
+  resetDeadReckonRejected(); // 诊断复位：新场景不继承旧拒绝计数
   resetEntities();
 }
 
@@ -221,7 +241,7 @@ export function updateDeadReckon(x, z, speed, heading, vx, vy, yawRate, dataTs) 
   /* 非有限真值整帧拒绝、保留最后已知锚点：NaN 一旦写入 last/smooth 状态，
    * 后续去重比较恒 false，状态永久毒化且无自愈路径。 */
   if (!_finite(x) || !_finite(z) || !_finite(speed) || !_finite(heading)) {
-    _rejectedSamples++;
+    _noteRejected();
     return false;
   }
   var now = performance.now() / 1000;
@@ -344,7 +364,7 @@ function _newState(x, y, speed, heading, now, vx, vy, dataTs) {
 export function updateEntityDeadReckon(id, x, y, speed, heading, vx, vy, dataTs) {
   if (id === null || id === undefined || !_finite(x) || !_finite(y) ||
       !_finite(speed) || !_finite(heading)) {
-    _rejectedSamples++;
+    _noteRejected();
     return false;
   }
   var now = performance.now() / 1000;

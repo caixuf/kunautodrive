@@ -43,21 +43,37 @@ function _nowMs() {
 
 /** Worker 桥状态（诊断/徽标/测试）：mode=worker|sync-degraded|sync-unsupported|uninitialized。 */
 export function getWorkerBridgeState() {
-  const degraded = !!_degradedReason && _nowMs() < _degradedUntil;
+  /* 徽标常驻（R3）：降级原因在半开重试真正成功一帧前不消失。
+   * 旧版冷却一过 mode 就变 sync-unsupported/uninitialized，徽标
+   * 先消失、恢复却未验证；init 成功也立即清原因，同样未验证。
+   * 现在 degradedReason 只在 worker 成功响应后清（见 onmessage）。 */
+  const cooling = !!_degradedReason && _nowMs() < _degradedUntil;
   return {
     mode: _worker ? 'worker'
-      : (degraded ? 'sync-degraded'
+      : (_degradedReason ? 'sync-degraded'
         : (_workerSupported === false ? 'sync-unsupported' : 'uninitialized')),
     supported: !!_worker,
     degradedReason: _degradedReason,
+    recovering: !!_worker && !!_degradedReason, // 半开已拉起、待成功帧验证
+    halfOpenReady: !!_degradedReason && !cooling && !_worker,
     failureCount: _failureCount,
     pending: _pendingCallbacks.size,
   };
+}
+function _unbindWorker(worker) {
+  if (!worker) return;
+  try { worker.onmessage = null; } catch { /* 只读宿主忽略 */ }
+  try { worker.onerror = null; } catch { /* 同上 */ }
+  try { worker.onmessageerror = null; } catch { /* 同上 */ }
 }
 
 /* 熔断降级：terminate + 全部 pending reject + 冷却。调用方随后走
  * 同步同契约路径（processTopologyAsync 见无 worker 直接同步）。 */
 function _tripCircuit(worker, code, message) {
+  /* D1 身份校验（R3）：旧 worker 的迟到 onerror/超时不许误杀
+   * 新 worker 的 pending/状态。worker 已不是当前实例时整件事
+   * 与当前桥无关，直接忽略（terminate 时已解绑，此为双保险）。 */
+  if (worker && _worker && worker !== _worker) return false;
   _failureCount++;
   _degradedReason = code + ': ' + message;
   _degradedUntil = _nowMs() + WORKER_CIRCUIT_COOLDOWN_MS;
@@ -65,8 +81,10 @@ function _tripCircuit(worker, code, message) {
   if (_worker === worker) _worker = null;
   _rejectAllPending(code, message);
   if (worker) {
+    _unbindWorker(worker);
     try { worker.terminate(); } catch { /* 已死 worker 的 terminate 失败无碍 */ }
   }
+  return true;
 }
 
 function _rejectAllPending(code, message) {
@@ -95,13 +113,19 @@ export function initWorkerBridge() {
     const workerUrl = new g.URL('../worker/TopologyWorker.js', import.meta.url);
     const worker = new g.Worker(workerUrl, { type: 'module' });
     worker.onmessage = function(e) {
+      if (_worker !== worker) return; // 旧 worker 迟到消息不误 resolve
       const data = (e && e.data) || {};
       const { id, success, result, error, code } = data;
       const cb = _pendingCallbacks.get(id);
       if (!cb) return; // 超时后迟到 / 未知 id：忽略，不误resolve 他人
       _pendingCallbacks.delete(id);
       if (cb.timer) clearTimeout(cb.timer);
-      if (success) cb.resolve(result);
+      if (success) {
+        /* 半开恢复验证通过：成功帧到达才清降级原因（徽标消失）。 */
+        _degradedReason = '';
+        _degradedUntil = 0;
+        cb.resolve(result);
+      }
       else {
         const err = new Error(error || 'Worker error');
         err.code = code || 'WORKER_ERROR';
@@ -117,13 +141,16 @@ export function initWorkerBridge() {
     worker.onmessageerror = onWorkerFailure;
     _worker = worker;
     _workerSupported = true;
-    _degradedReason = '';
-    _degradedUntil = 0;
+    /* 不在此清 _degradedReason：半开拉起 ≠ 恢复，首个成功响应
+     * 前徽标常驻「恢复验证中」（getWorkerBridgeState.recovering）。 */
     return true;
   } catch (e) {
     console.warn('[WorkerBridge] Web Worker unavailable (using sync fallback):', e.message);
     _worker = null;
     _workerSupported = false;
+    /* init 失败也进冷却：否则半开重试每帧拉起构造抛错的 worker。 */
+    if (!_degradedReason) _degradedReason = 'WORKER_INIT_FAILED: ' + e.message;
+    _degradedUntil = _nowMs() + WORKER_CIRCUIT_COOLDOWN_MS;
     return false;
   }
 }
@@ -145,6 +172,7 @@ export function terminateWorkerBridge() {
   _degradedUntil = 0;
   _rejectAllPending('WORKER_TERMINATED', 'Web Worker terminated');
   if (worker) {
+    _unbindWorker(worker); // 解绑：旧 worker 迟到 onerror 不再进桥
     try { worker.terminate(); } catch { /* 同上 */ }
   }
 }

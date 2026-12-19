@@ -230,12 +230,14 @@ export function createLabelView(scene) {
     const egoY = ego ? finiteOrNull(ego.y) : null;
     if (egoX !== null && egoY !== null) {
       active.add('ego');
-      // 速度单口径（R3）：ego 标签不挂数值速度，HUD 是唯一出处；
-      // stale/unknown 只标「最后已知」，禁 0.0 与横幅打架。
-      const egoSecondary = pres.animate ? '' : '最后已知';
+      // 速度单口径（R3 集成）：ego 标签不挂数值速度，HUD 是唯一出处；
+      // stale/unknown 只标「最后已知」，demo 明示「演示」（吸收 V-C7
+      // 次级文本意图，不恢复第二速度源），禁 0.0 与横幅打架。
+      const egoSecondary = pres.state === 'demo' ? '演示'
+        : pres.animate ? '' : '最后已知';
       const entry = _ensureLabel('ego', null, egoSecondary, 'EGO 自车');
       // ego 标签屏幕锚定：车顶上方低净空 + 右侧小横移限幅，
-      // 短引导线连回车顶（旧高抬高投影到地平线、贴着前车）。
+      // 短引导线连回车顶锚点归属自车（不靠猜哪个标签是 ego）。
       const heading = finiteOrNull(ego.heading);
       let offX = EGO_SIDE_OFFSET_M;
       let offY = 0;

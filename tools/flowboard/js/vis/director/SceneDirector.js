@@ -295,6 +295,7 @@ export function createSceneDirector(scene) {
          * 否则降级原因停在上一世界。 */
         store.worldDiagnostics = resolvedLayout ? (resolvedLayout.diagnostics || null) : null;
         store.worldLayoutSource = resolvedLayout ? (resolvedLayout.authoritative || '') : '';
+        store.worldLayoutRequestedHash = layoutHash || '';
         if (!roadChanged && nextWorldKey === lastWorldKey) return;
 
         store.worldLayout = resolvedLayout;
@@ -427,8 +428,14 @@ export function createSceneDirector(scene) {
         road_grade: (typeof e.road_grade === 'number' && isFinite(e.road_grade)) ? e.road_grade : 0,
         heading: Number.isFinite(e.heading) ? e.heading
           : (Number.isFinite(e.h) ? e.h : (store.ego ? store.ego.heading : 0)),
-        speed: Number.isFinite(e.speed) ? e.speed
-          : (Number.isFinite(e.spd) ? e.spd : 0),
+        /* 冻结态不重置显示速度（R3）：残留帧每帧 update 若把
+         * speed 写回帧真值，tick 外探针/标签会与 HUD 衰减值不一致；
+         * 保留上一帧衰减中的显示速度，tick 继续衰减到 0。 */
+        speed: (store.freshness !== "live" && store.freshness !== "demo" &&
+                store.ego && Number.isFinite(store.ego.speed))
+          ? store.ego.speed
+          : (Number.isFinite(e.speed) ? e.speed
+            : (Number.isFinite(e.spd) ? e.spd : 0)),
         steer: e.steer || 0,
         brake: e.brake || 0,
         throttle: e.throttle || 0,
@@ -604,9 +611,21 @@ export function createSceneDirector(scene) {
    * @param {number} now 当前 performance.now() 毫秒（传给 view.update 需要 simTime）
    */
   function tickAnimation(now, freshness) {
-    if (freshness !== undefined) setFreshness(freshness);
-    else _alignFrozen(); // 每帧对齐冻结态到 store 单一真相源
+    if (freshness !== undefined) {
+      /* C1 准硬伤（R3）：tick 是每帧信号通道，非法值（属性被写坏/
+       * 大小写漂移/未知新态）不许沿用上一帧 live 继续假活推进——
+       * 按 unknown 冻结对齐。setFreshness API 的非法拒绝保持现值
+       * 语义不变（显式调用方有返回值可查），两条通道口径分明。 */
+      if (FRESHNESS_STATES.includes(freshness)) setFreshness(freshness);
+      else { store.freshness = 'unknown'; _alignFrozen(); }
+    } else _alignFrozen(); // 每帧对齐冻结态到 store 单一真相源
     tickDeadReckon();
+    if (store.ego && !_dr.init &&
+        store.freshness !== 'live' && store.freshness !== 'demo') {
+      /* unknown/stale 且无 DR 锚点：ego 标签速度与 HUD 同口径显 0，
+       * 不恒显帧内最后真值（HUD 侧 DriveHudSpeed 同规则）。 */
+      store.ego.speed = 0;
+    }
     if (store.ego && _dr.init) {
       const egoZ = egoLayerReset ? undefined : store.ego.z;
       /* 帧率与时钟同步：自车、相机与 NPC 统一按仿真时间轴（_simClock）
@@ -700,6 +719,8 @@ export function createSceneDirector(scene) {
    * 未来动态切场景、HMR、单测隔离用。 */
   function dispose() {
     disposed = true;
+    store.reset(); // 诊断/layout/freshness 复位，不带进下一实例
+    requestedLayoutHash = '';
     /* 清理全局 DeadReckon 实体与冻结态，不把上一场景状态带进下一实例。 */
     resetEntities();
     setDeadReckonFrozen(false);

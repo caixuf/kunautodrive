@@ -24,12 +24,21 @@ function _strictNum(v) {
   }
   return NaN;
 }
+/* 坐标量级上界（R3 防格爆炸）：ENU 本地坐标正常在百 km 级，
+ * 1e6 m 已极宽容；超界点整点丢弃。旧版 1e12 坐标进走廊网格
+ * addSeg 按包围盒逐格填，单段就能把 Map 撑爆/卡死主线程。 */
+export const MAP_COORD_LIMIT_M = 1e6;
 function _strictPoint(p) {
   if (!Array.isArray(p)) return null;
   const x = _strictNum(p[0]), y = _strictNum(p[1]);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  if (Math.abs(x) > MAP_COORD_LIMIT_M || Math.abs(y) > MAP_COORD_LIMIT_M) return null;
   const z = _strictNum(p[2]);
-  return [x, y, Number.isFinite(z) ? z : 0];
+  return [x, y, Number.isFinite(z) && Math.abs(z) <= 1e5 ? z : 0];
+}
+function _coordInRange(x, y) {
+  return Number.isFinite(x) && Number.isFinite(y) &&
+    Math.abs(x) <= MAP_COORD_LIMIT_M && Math.abs(y) <= MAP_COORD_LIMIT_M;
 }
 
 let _loadedMapId = null;   // 已成功加载的 map id
@@ -42,6 +51,35 @@ let _inflightId = null;    // 进行中请求的目标 map id
 const RETRY_COOLDOWN_MS = 5000;
 let _failedAt = new Map();  // mapId -> 上次失败时间戳
 let _data = null;          // {junctions: Array, laneData: {roadId: lanes[]}}
+let _mapFetchError = null; // {mapId, code, message, at} 最近地图拉取/构建失败（徽标消费）
+export const MAP_FETCH_TIMEOUT_MS = 15000;
+export function getMapDataFetchError(mapId) {
+  if (mapId !== undefined && (!_mapFetchError || _mapFetchError.mapId !== mapId)) return null;
+  return _mapFetchError;
+}
+function _noteMapError(mapId, code, message) {
+  _mapFetchError = { mapId: mapId || '', code, message: String(message || ''), at: Date.now() };
+}
+/* 带超时的 fetch：旧版无超时，后端挂起时 _inflight 永不释放、
+ * 地图永远停在无 lane_data 且无失败信号。超时记 FETCH_TIMEOUT。 */
+function _fetchWithTimeout(url, opts) {
+  if (typeof globalThis.fetch !== 'function') {
+    const err = new Error('fetch 不可用（无网络宿主）');
+    err.code = 'FETCH_UNSUPPORTED';
+    return Promise.reject(err);
+  }
+  const controller = (typeof globalThis.AbortController !== 'undefined')
+    ? new globalThis.AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), MAP_FETCH_TIMEOUT_MS) : null;
+  return globalThis.fetch(url, controller ? { ...opts, signal: controller.signal } : opts)
+    .finally(() => { if (timer) clearTimeout(timer); });
+}
+function _fetchErrorCode(err) {
+  if (err && err.code) return err.code;
+  if (err && err.name === 'AbortError') return 'FETCH_TIMEOUT';
+  return 'FETCH_FAILED';
+}
 
 const LARGE_MAP_ROAD_LIMIT = 50000;
 const PREVIEW_CORRIDOR_CELL_M = 800;   // 扩大走廊范围至 800m，显示更多远处道路细节
@@ -67,10 +105,16 @@ export function selectBuildingsForPreview(buildings, roads) {
   const cell = BUILDING_CORRIDOR_M;
   const grid = new Map();
   const cellKey = (x, y) => `${Math.floor(x / cell)},${Math.floor(y / cell)}`;
+  const overflowSegs = []; // 超长段不按包围盒填格，near 时逐条查
   const addSeg = (x0, y0, x1, y1) => {
     const seg = { x0, y0, x1, y1 };
     const minX = Math.min(x0, x1), maxX = Math.max(x0, x1);
     const minY = Math.min(y0, y1), maxY = Math.max(y0, y1);
+    const cellsX = Math.floor(maxX / cell) - Math.floor(minX / cell) + 1;
+    const cellsY = Math.floor(maxY / cell) - Math.floor(minY / cell) + 1;
+    /* 格爆炸防护：单段包围盒超 4096 格（对角长段/坏坐标量级）
+     * 改走 overflow 逐条距离查，语义不变、内存有界。 */
+    if (cellsX * cellsY > 4096) { overflowSegs.push(seg); return; }
     for (let cx = Math.floor(minX / cell); cx <= Math.floor(maxX / cell); cx++) {
       for (let cy = Math.floor(minY / cell); cy <= Math.floor(maxY / cell); cy++) {
         const k = cx + ',' + cy;
@@ -104,6 +148,13 @@ export function selectBuildingsForPreview(buildings, roads) {
         }
       }
     }
+    for (const s of overflowSegs) {
+      const abx = s.x1 - s.x0, aby = s.y1 - s.y0;
+      const len2 = abx * abx + aby * aby || 1e-9;
+      const t = Math.max(0, Math.min(1, ((x - s.x0) * abx + (y - s.y0) * aby) / len2));
+      const d = Math.hypot(x - (s.x0 + abx * t), y - (s.y0 + aby * t));
+      if (d < best) best = d;
+    }
     return best < BUILDING_CORRIDOR_M;
   };
   return buildings.filter((b) => {
@@ -118,9 +169,10 @@ export function selectBuildingsForPreview(buildings, roads) {
       }
       if (!n) return false; // 质心无有限坐标：丢弃，不按 (0,0) 误判走廊
       bx = sx / n; by = sy / n;
+      if (!_coordInRange(bx, by)) return false;
     } else {
       bx = _strictNum(b.x); by = _strictNum(b.y);
-      if (!Number.isFinite(bx) || !Number.isFinite(by)) return false;
+      if (!_coordInRange(bx, by)) return false;
     }
     return near(bx, by);
   });
@@ -188,6 +240,7 @@ export function resolveMapId(scenarioName) {
  *  丢弃、剩 <2 点整边不生成，绝不落原点。lane_width 钳 (0,10]、
  *  lanes 钳 [1,12]、length_m 严格数字回退实测弧长。 */
 function _roadToEdge(r, fallbackId) {
+  if (!r || typeof r !== 'object') return null;
   const cl = Array.isArray(r.centerline) ? r.centerline : (Array.isArray(r.nodes) ? r.nodes : []);
   const nodes = [];
   for (const p of cl) {
@@ -225,9 +278,11 @@ function _roadToEdge(r, fallbackId) {
  *  + edges（road 级，scene/frame 省略静态段时供 SceneDirector 合成 roadNetwork）
  *  + buildings（OSM 建筑轮廓，BuildingView 渲染）。 */
 function buildIndex(map, routes) {
-  const rn = (map && map.road_network) || map || {};
+  const rn = (map && typeof map === 'object' && map.road_network &&
+    typeof map.road_network === 'object') ? map.road_network
+    : (map && typeof map === 'object' ? map : {});
   const roads = selectRoadsForPreview(Array.isArray(rn.roads) ? rn.roads : [],
-    Array.isArray(routes?.routes) ? routes.routes[0] : null);
+    (routes && Array.isArray(routes.routes)) ? routes.routes[0] : null);
   const laneData = Object.create(null); // road id='__proto__' 不污染原型
   const edges = [];
   for (let i = 0; i < roads.length; i++) {
@@ -272,27 +327,44 @@ export function mapDataForScenario(scenarioName) {
    * 吞成「拉取失败」（旧 mergeSegmentRoads 未定义 nodes 就这样被
    * 静默吞掉）——标记 fetch 阶段错误，其余原样抛出显式暴露。 */
   const fetchStage = (p) => p.catch((err) => { err.__mapFetchStage = true; throw err; });
-  fetchStage(fetch('/api/map/preview', {
+  fetchStage(_fetchWithTimeout('/api/map/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: id }),
-  }).then((r) => (r.ok ? r.json() : null)))
+  }).then((r) => {
+    if (!r || !r.ok) {
+      const err = new Error('map preview HTTP ' + (r ? r.status : 'NO_RESPONSE'));
+      err.code = 'HTTP_' + (r ? r.status : 'NO_RESPONSE');
+      throw err;
+    }
+    return r.json();
+  }))
     .then((res) => {
       if (token !== _fetchToken) return; // 已被更新的请求取代
-      if (res && res.ok && res.map) {
+      if (res && res.ok && res.map && typeof res.map === 'object') {
         _data = buildIndex(res.map, res.routes);
         _loadedMapId = id;
         _failedAt.delete(id);
+        if (_mapFetchError && _mapFetchError.mapId === id) _mapFetchError = null;
       } else {
         _failedAt.set(id, Date.now());
+        _noteMapError(id, 'INVALID_MAP', 'map preview 响应缺 map 对象');
       }
     })
     .catch((err) => {
+      if (token !== _fetchToken) return;
+      /* 抛错冷却（R3）：fetch 失败与 buildIndex 编程错误都记
+       * 诊断 + 进冷却。旧版编程错误原样 throw 成 unhandled
+       * rejection 且不记冷却，下一帧立刻重拉、20Hz 刷请求+刷屏；
+       * 现在显式 console.error + getMapDataFetchError 可查，
+       * 冷却后自动重试（瞬时坏数据可自恢复）。 */
+      _failedAt.set(id, Date.now());
       if (err && err.__mapFetchStage) {
-        if (token === _fetchToken) _failedAt.set(id, Date.now());
-        return;
+        _noteMapError(id, _fetchErrorCode(err), (err && err.message) || err);
+      } else {
+        _noteMapError(id, 'BUILD_FAILED', (err && err.message) || err);
+        console.error('[MapData] buildIndex failed for', id, err);
       }
-      throw err;
     })
     .finally(() => {
       if (token === _fetchToken) { _inflight = false; _inflightId = null; }
@@ -305,8 +377,16 @@ export function setMapData(mapId, map) {
   _fetchToken++; // 在途 fetch 响应作废，不许覆盖直连注入
   _inflight = false;
   _inflightId = null;
+  if (!mapId || !map || typeof map !== 'object') {
+    _data = null;
+    _loadedMapId = null;
+    _noteMapError(mapId || '', 'INVALID_MAP', 'setMapData 入参为空');
+    return null;
+  }
   _data = buildIndex(map);
   _loadedMapId = mapId;
+  if (_mapFetchError && _mapFetchError.mapId === mapId) _mapFetchError = null;
+  return _data;
 }
 
 /* 阶段4：按段加载能力（大图扩展）。
@@ -322,14 +402,18 @@ let _loadedSegs = new Set(); // 已加载段键 `${mapId}:${idx}`
 
 /** 拉取并缓存段索引（index.json，segment=-1）。失败返回 null（走走廊兜底）。 */
 export function fetchSegmentIndex(mapId) {
+  if (!mapId) return Promise.resolve(null);
   if (_segIndex && _segIndex.mapId === mapId) return Promise.resolve(_segIndex.index);
-  return fetch('/api/map/segment', {
+  return _fetchWithTimeout('/api/map/segment', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId, segment: -1 }),
   })
-    .then((r) => (r.ok ? r.json() : null))
-    .catch(() => null) // 仅 fetch/JSON 阶段失败回退走廊
+    .then((r) => (r && r.ok ? r.json() : null))
+    .catch((err) => {
+      _noteMapError(mapId, _fetchErrorCode(err), (err && err.message) || err);
+      return null; // 仅 fetch/JSON 阶段失败回退走廊，诊断已记录
+    })
     .then((res) => {
       if (res && res.ok && res.map && res.map.n_segments) {
         _segIndex = { mapId, index: res.map };
@@ -348,13 +432,16 @@ export function loadSegment(mapId, idx) {
   const segKey = mapId + ':' + idx;
   if (!_data || _loadedMapId !== mapId || _loadedSegs.has(segKey)) return Promise.resolve(false);
   _loadedSegs.add(segKey);
-  return fetch('/api/map/segment', {
+  return _fetchWithTimeout('/api/map/segment', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId, segment: idx }),
   })
-    .then((r) => (r.ok ? r.json() : null))
-    .catch(() => null) // 仅 fetch/JSON 阶段失败可重试
+    .then((r) => (r && r.ok ? r.json() : null))
+    .catch((err) => {
+      _noteMapError(mapId, _fetchErrorCode(err), (err && err.message) || err);
+      return null; // 仅 fetch/JSON 阶段失败可重试，诊断已记录
+    })
     .then((res) => {
       if (!(res && res.ok && res.map && Array.isArray(res.map.roads))) {
         _loadedSegs.delete(segKey);   // 失败可重试
@@ -376,7 +463,7 @@ export function loadSegment(mapId, idx) {
  *  合并后不触发重建——由 SceneDirector 每帧读 _data 检测 version
  *  变化 → invalidateRoadNetworkHash + roadNetworkHash 重算 → 重建。 */
 function mergeSegmentRoads(roads) {
-  if (!_data) return;
+  if (!_data || !Array.isArray(roads)) return;
   /* version+1：已有 edge 就地 Object.assign 时 roadNetworkHash 校验戳
    * 看不见，Director 靠 version 换 synthRN 对象并显式失效 hash。 */
   _data.version = (_data.version || 1) + 1;
@@ -406,4 +493,5 @@ export function resetMapData() {
   _data = null;
   _segIndex = null;
   _loadedSegs = new Set();
+  _mapFetchError = null; // 诊断复位
 }

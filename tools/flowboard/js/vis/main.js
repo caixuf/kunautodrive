@@ -21,7 +21,9 @@ import { createMinimapHUD } from './MinimapHUD.js';
 import { STYLE } from './theme/roadStyle.js';
 import { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBridgeState } from './core/WorkerBridge.js';
 import { getWorldLayoutFetchError } from './model/WorldLayoutClient.js';
-import { getDeadReckonRejectedCount } from './core/DeadReckon.js';
+import { getDeadReckonRejectedCount, getDeadReckonRejectedRecent } from './core/DeadReckon.js';
+import { buildWorldDiagModel } from './hud/WorldDiag.js';
+import { getMapDataFetchError } from './model/MapData.js';
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
 let _scene = null;
@@ -287,50 +289,77 @@ function _initResizeObserver(canvas) {
  * 计数、Worker 熔断降级——任一异常才显示；正常 fallback 编译
  * （无权威 hash、diagnostics 干净）不打扰。文本只报计数与代码，
  * 详情放 title。 */
+let _worldDiagWrap = null;
 let _worldDiagBadge = null;
+let _worldDiagDetail = null;
 let _worldDiagText = '';
+let _worldDiagDetailsKey = '';
+let _worldDiagExpanded = false;
 function _updateWorldDiagBadge(store) {
   if (typeof document === 'undefined' || !document.body) return;
-  const diag = store && store.worldDiagnostics;
-  const dropped = diag && diag.dropped ? diag.dropped : {};
-  const droppedTotal = (dropped.edges || 0) + (dropped.customProps || 0) +
-    (dropped.excludeZones || 0);
-  const warnings = diag && Array.isArray(diag.warnings) ? diag.warnings : [];
-  const fetchErr = getWorldLayoutFetchError();
-  const rejected = getDeadReckonRejectedCount();
-  const worker = getWorkerBridgeState();
-  const parts = [];
-  if (droppedTotal > 0) {
-    parts.push('丢弃 边' + (dropped.edges || 0) + '/道具' +
-      (dropped.customProps || 0) + '/排除区' + (dropped.excludeZones || 0));
-  }
-  if (warnings.length) parts.push('警告' + warnings.length);
-  if (fetchErr) parts.push('权威布局拉取失败 ' + fetchErr.code);
-  if (rejected > 0) parts.push('拒绝坏样本' + rejected);
-  if (worker.mode === 'sync-degraded') parts.push('Worker降级同步');
-  const text = parts.length ? '世界模型降级 · ' + parts.join(' · ') : '';
-  if (text === _worldDiagText && _worldDiagBadge) return;
-  _worldDiagText = text;
-  if (!_worldDiagBadge) {
+  /* fetch 错误按当前请求 hash 过滤、拒绝计数只报近 30s 窗口、
+   * Worker sync-unsupported/恢复验证中同样上徽标（R3）。 */
+  const model = buildWorldDiagModel({
+    diagnostics: store && store.worldDiagnostics,
+    fetchError: getWorldLayoutFetchError(
+      store ? store.worldLayoutRequestedHash : undefined),
+    mapError: getMapDataFetchError(),
+    rejectedRecent: getDeadReckonRejectedRecent(),
+    worker: getWorkerBridgeState(),
+    droppedEntities: store && store.workerTopology
+      ? store.workerTopology.droppedEntities : 0,
+  });
+  const detailsKey = model.details.join('\n');
+  if (model.text === _worldDiagText && detailsKey === _worldDiagDetailsKey &&
+      _worldDiagWrap) return;
+  _worldDiagText = model.text;
+  _worldDiagDetailsKey = detailsKey;
+  if (!_worldDiagWrap) {
     const host = document.getElementById('scene3d') || document.body;
-    _worldDiagBadge = document.createElement('div');
+    _worldDiagWrap = document.createElement('div');
+    _worldDiagWrap.id = 'world-diag-wrap';
+    /* 小窗三层不互遮（R3）：徽标置左上、游戏/车道诊断按钮下方，
+     * 避开顶部新鲜度横幅与底部 HUD/事故时间轴；文本换行不截断
+     * （旧 bottom:132 + nowrap ellipsis 与 HUD 重叠且详情不可达）。 */
+    _worldDiagWrap.style.cssText = 'position:absolute;top:92px;left:14px;z-index:29;' +
+      'max-width:min(calc(100% - 28px),440px);font:11px/1.5 system-ui,sans-serif';
+    _worldDiagBadge = document.createElement('button');
     _worldDiagBadge.id = 'world-diag-badge';
-    _worldDiagBadge.setAttribute('role', 'status');
-    _worldDiagBadge.style.cssText = 'position:absolute;bottom:132px;left:10px;z-index:11;' +
-      'max-width:min(92%,560px);padding:5px 10px;border-radius:6px;' +
-      'background:rgba(46,32,8,0.88);border:1px solid rgba(210,153,34,0.65);' +
-      'color:#e3b341;font:11px/1.5 system-ui,sans-serif;pointer-events:none;' +
-      'white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
-    host.appendChild(_worldDiagBadge);
+    _worldDiagBadge.type = 'button';
+    _worldDiagBadge.setAttribute('aria-expanded', 'false');
+    _worldDiagBadge.setAttribute('aria-controls', 'world-diag-detail');
+    _worldDiagBadge.style.cssText = 'display:block;max-width:100%;padding:5px 10px;' +
+      'border-radius:6px;background:rgba(46,32,8,0.88);' +
+      'border:1px solid rgba(210,153,34,0.65);color:#e3b341;' +
+      'font:inherit;text-align:left;cursor:pointer;pointer-events:auto;' +
+      'white-space:normal;word-break:break-word';
+    _worldDiagDetail = document.createElement('div');
+    _worldDiagDetail.id = 'world-diag-detail';
+    _worldDiagDetail.style.cssText = 'display:none;margin-top:4px;padding:7px 10px;' +
+      'border-radius:6px;background:rgba(13,17,23,0.94);' +
+      'border:1px solid rgba(210,153,34,0.45);color:#e6edf3;' +
+      'white-space:normal;word-break:break-word;max-height:40vh;overflow:auto';
+    _worldDiagBadge.addEventListener('click', () => {
+      _worldDiagExpanded = !_worldDiagExpanded;
+      _worldDiagBadge.setAttribute('aria-expanded', String(_worldDiagExpanded));
+      _worldDiagDetail.style.display = _worldDiagExpanded ? '' : 'none';
+    });
+    _worldDiagWrap.appendChild(_worldDiagBadge);
+    _worldDiagWrap.appendChild(_worldDiagDetail);
+    host.appendChild(_worldDiagWrap);
   }
-  _worldDiagBadge.style.display = text ? '' : 'none';
-  _worldDiagBadge.textContent = text;
-  _worldDiagBadge.title = [
-    warnings.join('\n'),
-    fetchErr ? ('fetch ' + fetchErr.code + ': ' + fetchErr.message) : '',
-    worker.degradedReason ? ('worker ' + worker.degradedReason) : '',
-    rejected ? ('dead-reckon rejected samples: ' + rejected) : '',
-  ].filter(Boolean).join('\n');
+  _worldDiagWrap.style.display = model.text ? '' : 'none';
+  _worldDiagBadge.textContent = model.text ? model.text + (_worldDiagExpanded ? ' ▾' : ' ▸ 详情') : '';
+  _worldDiagBadge.title = model.details.join('\n');
+  _worldDiagDetail.textContent = '';
+  for (const line of model.details) {
+    const row = document.createElement('div');
+    row.textContent = '· ' + line;
+    _worldDiagDetail.appendChild(row);
+  }
+  if (!model.text) _worldDiagExpanded = false;
+  _worldDiagBadge.setAttribute('aria-expanded', String(_worldDiagExpanded));
+  _worldDiagDetail.style.display = _worldDiagExpanded && model.text ? '' : 'none';
 }
 
 /** 渲染循环 */
@@ -507,11 +536,32 @@ if (typeof window !== 'undefined') {
     get workerState() { return getWorkerBridgeState(); },
     get worldDiagnostics() {
       const store = _director ? _director.getStore() : null;
+      const layout = store ? store.worldLayout : null;
+      const count = (arr) => Array.isArray(arr) ? arr.length : null;
       return {
         diagnostics: store ? store.worldDiagnostics : null,
+        /* 权威 layout 上图探针（R3）：source + 上图 hash + 请求
+         * hash + 核心数组计数同轮可查，徽标消失与之对账。 */
         source: store ? store.worldLayoutSource : '',
-        fetchError: getWorldLayoutFetchError(),
+        layoutHash: store ? store.worldLayoutHash : '',
+        requestedHash: store ? store.worldLayoutRequestedHash : '',
+        authoritativeOnMap: !!(store && layout &&
+          store.worldLayoutSource === 'world_engine' &&
+          store.worldLayoutHash &&
+          store.worldLayoutHash === store.worldLayoutRequestedHash),
+        layoutCounts: layout ? {
+          poles: count(layout.poles), trees: count(layout.trees),
+          barrierPosts: count(layout.barriers && layout.barriers.posts),
+          barrierSpans: count(layout.barriers && layout.barriers.spans),
+          signs: count(layout.signs), props: count(layout.props),
+        } : null,
+        fetchError: getWorldLayoutFetchError(
+          store ? store.worldLayoutRequestedHash : undefined),
+        mapError: getMapDataFetchError(),
         rejectedSamples: getDeadReckonRejectedCount(),
+        rejectedRecent: getDeadReckonRejectedRecent(),
+        worker: getWorkerBridgeState(),
+        workerTopology: store ? store.workerTopology : null,
         freshness: store ? store.freshness : null,
       };
     },
@@ -665,11 +715,64 @@ export function resize3D(width, height) {
   if (_cameraRig && _cameraRig.resize) _cameraRig.resize(width, height);
 }
 
+/* ── Worker 生产接线（R3 真接线口径）────────────────────────
+ * 路网引用/场景变化时把拓扑载荷经 processTopologyAsync 送
+ * Worker 做指纹+实体去重审计，结果写 store.workerTopology 供
+ * 徽标/探针消费；降级时同步同契约（fallbackToSync 明示选择，
+ * 徽标常驻到半开成功帧）。逐帧实体流不走 Worker：结构化克隆
+ * 全帧的成本高于审计收益且会延迟导演帧路径——导演同步更新
+ * 不等待审计，审计只在路网变化与半开恢复时触发（有界成本）。 */
+let _lastAuditRn = null;
+let _lastAuditScenario = '';
+let _lastAuditPayload = null;
+let _auditSeq = 0;
+let _lastHalfOpenTryMs = 0;
+function _auditTopologyViaWorker(topoData, force) {
+  if (!_director || !topoData || typeof topoData !== 'object') return;
+  const frame = (topoData.metrics && topoData.metrics.scene) || topoData.scene || topoData;
+  if (!frame || typeof frame !== 'object') return;
+  const rn = frame.road_network || frame.roads || null;
+  const scenario = frame.scenario_name || '';
+  if (!force && rn && rn === _lastAuditRn && scenario === _lastAuditScenario) return;
+  if (!rn && !force) return;
+  _lastAuditRn = rn;
+  _lastAuditScenario = scenario;
+  const payload = { metrics: { scene: {
+    scenario_name: scenario,
+    road_network: rn,
+    ego: frame.ego || null,
+    entities: Array.isArray(frame.entities) ? frame.entities : [],
+    trajectory_path: frame.trajectory_path || null,
+  } } };
+  _lastAuditPayload = payload;
+  const seq = ++_auditSeq;
+  processTopologyAsync(payload, { fallbackToSync: true }).then((result) => {
+    if (seq !== _auditSeq || !_director) return; // 只认最新审计
+    _director.getStore().workerTopology = {
+      roadHash: result && result.roadHash ? result.roadHash : '',
+      droppedEntities: result && Number.isFinite(result.droppedEntities)
+        ? result.droppedEntities : 0,
+      scenarioName: scenario,
+      mode: getWorkerBridgeState().mode,
+      at: Date.now(),
+    };
+  }).catch(() => { /* fallbackToSync 已兜底，此处仅防未预期拒绝 */ });
+}
+
 /** 每帧更新（app.js 调用） */
 export function update3D(topoData) {
   if (!_director) return;
   _lastTopoData = topoData;
   _director.update(topoData);
+  _auditTopologyViaWorker(topoData, false);
+  /* 半开恢复：冷却过后无路网变化也要重试一帧验证，徽标常驻
+   * 到成功帧消失（5s 节流防每帧拉起）。 */
+  const workerState = getWorkerBridgeState();
+  if (workerState.halfOpenReady && _lastAuditPayload &&
+      Date.now() - _lastHalfOpenTryMs > 5000) {
+    _lastHalfOpenTryMs = Date.now();
+    _auditTopologyViaWorker(_lastTopoData, true);
+  }
 }
 
 /**

@@ -114,7 +114,8 @@ export function processTopologyPayload(topoData) {
   let droppedEntities = 0;
   for (let i = 0; i < rawEntities.length; i++) {
     const ent = rawEntities[i];
-    if (!ent || typeof ent !== 'object' || ent.type === 'ego') { droppedEntities++; continue; }
+    if (ent && typeof ent === 'object' && ent.type === 'ego') continue; // ego 入实体表是常态，不计丢弃
+    if (!ent || typeof ent !== 'object') { droppedEntities++; continue; }
     if (ent.id !== null && ent.id !== undefined) {
       const key = (ent.type || 'car') + ':' + ent.id;
       if (seen.has(key)) { droppedEntities++; continue; }

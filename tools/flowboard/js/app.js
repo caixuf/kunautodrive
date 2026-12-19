@@ -6,6 +6,8 @@ import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as se
 import { initCharts, updateCharts, onChartTopicChange, onChartRangeChange, setTopoData as setTopoDataChart } from './charts.js';
 import { safeCall, reportDiag, clearDiag, _auditSceneMaterials } from './utils.js';
 import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/core/DeadReckon.js';
+import { decideEgoFeed } from './vis/core/EgoFeed.js';
+import { formatHudSpeed, speedFillFraction } from './vis/hud/DriveHudSpeed.js';
 import { selectCurrentMotionSegment } from './vis/math/Trajectory.js';
 import { mapToRoadNetwork } from './showcase/sceneAdapter.js';
 import { toTopo } from './mapPreview.js';
@@ -2196,16 +2198,19 @@ function updateDriveHud(force) {
   var speedStale = freshState === 'stale' || freshState === 'disconnected' ||
     freshState === 'unknown';
   var dispSpeed = st.speed;
-  if (speedStale && _dr && _dr.init && Number.isFinite(_dr.smoothSpeed)) {
-    dispSpeed = _dr.smoothSpeed;
+  if (speedStale) {
+    /* 与 ego 标签同口径：衰减 smoothSpeed；无锚点时显 0，
+     * 不恒显最后真值假活。 */
+    dispSpeed = (_dr && _dr.init && Number.isFinite(_dr.smoothSpeed))
+      ? _dr.smoothSpeed : 0;
   }
-  _ldSet('dh-kmh', dispSpeed === null ? '--'
-    : Math.max(0, dispSpeed * 3.6).toFixed(0));
-  _ldSet('dh-ms', dispSpeed === null ? '-- m/s'
-    : dispSpeed.toFixed(1) + ' m/s' + (speedStale ? ' · 最后已知' : ''));
+  /* 负速口径（R3）：km/h 与 m/s 同带符号 + 倒车标注，条按绝对值。 */
+  var speedFmt = formatHudSpeed(dispSpeed, speedStale);
+  _ldSet('dh-kmh', speedFmt.kmhText);
+  _ldSet('dh-ms', speedFmt.msText);
   var cruise = st.cruiseSpeed;
-  var scale = Math.max(cruise || 0, dispSpeed || 0, 1) * 1.15;
-  _dhWidth('dh-speed-fill', (dispSpeed || 0) / scale);
+  var scale = Math.max(Math.abs(cruise || 0), Math.abs(dispSpeed || 0), 1) * 1.15;
+  _dhWidth('dh-speed-fill', speedFillFraction(dispSpeed, cruise));
   var tick = document.getElementById('dh-target-tick');
   if (tick) {
     tick.style.display = cruise === null ? 'none' : '';
@@ -3686,52 +3691,20 @@ function stopLearningLoop() {
 var gpsHistory = [];
 
 function sync2DTarget() {
-  var m = (topoData.metrics || {}), scn = m.scene, v = m.vehicle || {};
-
-  /* 喂入守卫（V-C7 R2 硬伤）：x/y/speed/heading 必须严格有限数字
-   * 才喂。旧版 scn.ego.x || 0 把 null ego 落到世界原点、vehicle
-   * 缺失时 {} 兜底同样喂 (0,0)，车瞬移原点冒充真数据。坏帧整帧
-   * 不喂，DeadReckon 锚点保留最后已知（拒绝计数在 update 层）。 */
-  var finite = function(val) {
-    return typeof val === 'number' && Number.isFinite(val);
-  };
-  if (scn && scn.ego && typeof scn.ego === 'object') {
-    var egoSpeed = finite(scn.ego.speed) ? scn.ego.speed
-      : (finite(v.speed) ? v.speed : null);
-    if (!finite(scn.ego.x) || !finite(scn.ego.y) ||
-        !finite(scn.ego.heading) || egoSpeed === null) {
-      /* 经 updateDeadReckon 拒绝路径计数（诊断徽标可见），锚点不动。 */
-      updateDeadReckon(scn.ego.x, scn.ego.y, egoSpeed, scn.ego.heading);
-      return;
-    }
-    // vx/vy（世界系中心速度，含绕后轴切向分量）让死推算在掉头/急转弯时
-    // 保持正确——只用 speed·(cos,sin) 外推会丢切向项导致车尾横移。
-    // yaw_rate：heading 外推用（位置是斜坡外推、heading 是阶跃+平滑 →
-    // 平滑器跟踪斜坡无滞后、跟踪阶跃有滞后 → 位置领先朝向 → 车身横着滑。
-    // 与位置同构外推后位置/朝向完全同步，2026-08）。
-    updateDeadReckon(
-      scn.ego.x,
-      scn.ego.y,
-      egoSpeed,
-      scn.ego.heading,
-      finite(scn.ego.vx) ? scn.ego.vx : undefined,
-      finite(scn.ego.vy) ? scn.ego.vy : undefined,
-      finite(scn.ego.yaw_rate) ? scn.ego.yaw_rate : undefined,
-      (finite(scn.t_us) && scn.t_us > 0) ? scn.t_us / 1e6 : undefined
-    );
-  } else if (finite(v.x) && finite(v.y) && finite(v.speed)) {
-    // Vehicle-only payload has no heading → derive from GPS history.
-    var heading = _dr.lastHeading;
-    gpsHistory.push({ x: v.x, z: v.y * 5 });
-    if (gpsHistory.length > 60) gpsHistory.shift();
-    if (gpsHistory.length > 1) {
-      var l = gpsHistory[gpsHistory.length - 1];
-      var p = gpsHistory[gpsHistory.length - 2];
-      heading = Math.atan2(l.x - p.x, l.z - p.z);
-    }
-    if (finite(heading)) updateDeadReckon(v.x, v.y, v.speed, heading);
+  /* 喂入决策抽到 EgoFeed.decideEgoFeed 单测（R3）：严格有限才喂，
+   * 坏帧 reject 经拒绝路径计数、锚点保留最后已知，不落原点。 */
+  var decision = decideEgoFeed(topoData, {
+    lastHeading: _dr.lastHeading, gpsHistory: gpsHistory,
+  });
+  if (decision.action === 'reject') {
+    updateDeadReckon(decision.x, decision.y, decision.speed, decision.heading);
+    return;
   }
-  /* ego 与 vehicle 都无有限位姿：不喂，锚点保留最后已知。 */
+  if (decision.action === 'feed') {
+    updateDeadReckon(decision.x, decision.y, decision.speed, decision.heading,
+      decision.vx, decision.vy, decision.yawRate, decision.dataTs);
+  }
+  /* none：ego 与 vehicle 都无有限位姿，不喂，锚点保留最后已知。 */
 }
 
 // ═══════════════════════════════════════════════════════════════

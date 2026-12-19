@@ -10,7 +10,7 @@
  */
 
 import { compileWorld } from '../world/WorldCompiler.js';
-import { roadNetworkHash, contentSignature } from '../store/SceneStore.js';
+import { roadNetworkHash, worldGenFingerprint } from '../store/SceneStore.js';
 
 const _authoritativeCache = new Map(); // hash -> worldLayout JSON
 const _inFlight = new Map();           // hash -> Promise<worldLayout|null>
@@ -40,8 +40,47 @@ function _putFallback(key, value) {
   return _putLru(_fallbackCache, key, value, _FALLBACK_MAX);
 }
 
-/** 最近一次权威布局拉取失败（无失败/已成功则 null）。 */
-export function getWorldLayoutFetchError() { return _lastFetchError; }
+/** 最近一次权威布局拉取失败（无失败/已成功则 null）。
+ * 传 hash 时按 hash 过滤（R3）：上一场景 hash 的失败不许挂到
+ * 当前场景徽标上；不传保持旧口径（探针/测试看最近一次）。 */
+export function getWorldLayoutFetchError(hash) {
+  if (hash !== undefined && (!_lastFetchError || _lastFetchError.hash !== hash)) return null;
+  return _lastFetchError;
+}
+
+/* 权威 layout 核心数组校验（E1）：poles/trees/barriers.posts/spans
+ * 必须存在且为数组、条目为带有限 x/y 的对象；可选数组
+ * （piers/signs/furniture/buildings/props）出现则必须是数组。
+ * 旧版只查 poles 存在，world_hash 缺失也照单全收并按请求 hash
+ * 缓存——错世界设施上图且徽标无信号。 */
+const _CORE_ARRAYS = ['poles', 'trees'];
+const _OPTIONAL_ARRAYS = ['piers', 'signs', 'furniture', 'buildings', 'props'];
+export function validateAuthoritativeLayout(layout, hash) {
+  if (!layout || typeof layout !== 'object' || Array.isArray(layout)) return 'layout 不是对象';
+  if (layout.world_hash !== hash) {
+    return 'layout world_hash ' + String(layout.world_hash) + ' != requested ' + hash;
+  }
+  for (const k of _CORE_ARRAYS) {
+    if (!Array.isArray(layout[k])) return 'layout 缺核心数组 ' + k + '[]';
+    for (const item of layout[k]) {
+      if (!item || typeof item !== 'object' ||
+          typeof item.x !== 'number' || !Number.isFinite(item.x) ||
+          typeof item.y !== 'number' || !Number.isFinite(item.y)) {
+        return 'layout ' + k + '[] 含坏条目（坐标非有限）';
+      }
+    }
+  }
+  if (!layout.barriers || typeof layout.barriers !== 'object' ||
+      !Array.isArray(layout.barriers.posts) || !Array.isArray(layout.barriers.spans)) {
+    return 'layout 缺核心数组 barriers.posts/spans[]';
+  }
+  for (const k of _OPTIONAL_ARRAYS) {
+    if (layout[k] !== undefined && !Array.isArray(layout[k])) {
+      return 'layout 可选数组 ' + k + ' 类型错误';
+    }
+  }
+  return '';
+}
 
 /** 获取已缓存的 C++ 权威世界布局（未命中返回 null）。 */
 export function getCachedWorldLayout(hash) {
@@ -83,9 +122,11 @@ export function fetchWorldLayout(hash, onReady) {
     ? new globalThis.AbortController() : null;
   const timer = controller
     ? setTimeout(() => controller.abort(), WORLD_LAYOUT_FETCH_TIMEOUT_MS) : null;
+  let httpFailed = false;
   const promise = globalThis.fetch(url, controller ? { signal: controller.signal } : undefined)
     .then((resp) => {
       if (!resp || !resp.ok) {
+        httpFailed = true;
         if (generation === _generation) {
           _lastFetchError = { hash, code: 'HTTP_' + (resp ? resp.status : 'NO_RESPONSE'),
                               message: 'world layout fetch failed', at: Date.now() };
@@ -98,21 +139,17 @@ export function fetchWorldLayout(hash, onReady) {
       if (timer) clearTimeout(timer);
       if (generation !== _generation) return null; // clear 后在途响应作废，不复活缓存/不回调
       _inFlight.delete(hash);
-      if (!layout || !Array.isArray(layout.poles)) {
-        if (!_lastFetchError || _lastFetchError.hash !== hash) {
-          _lastFetchError = { hash, code: 'INVALID_LAYOUT',
-                              message: 'world layout missing poles[]', at: Date.now() };
-        }
+      if (httpFailed) return null; // HTTP 错误已记录，不被 INVALID_LAYOUT 覆盖
+      const invalidReason = validateAuthoritativeLayout(layout, hash);
+      if (invalidReason) {
+        /* INVALID_LAYOUT 不缓存（E1）：hash 不等/核心数组缺失的
+         * layout 不按请求 hash 也不按自带 hash 入缓存，防错世界
+         * 设施被后续 resolve 当权威命中。 */
+        _lastFetchError = { hash, code: 'INVALID_LAYOUT',
+                            message: invalidReason, at: Date.now() };
         return null;
       }
-      if (layout.world_hash && layout.world_hash !== hash) {
-        // 即使后端切了更新一轮布局，也先按各自 hash 写入缓存供匹配使用
-        _putLru(_authoritativeCache, layout.world_hash, layout, _AUTHORITATIVE_MAX);
-        _lastFetchError = { hash, code: 'HASH_MISMATCH',
-                            message: 'layout world_hash ' + layout.world_hash + ' != requested ' + hash, at: Date.now() };
-        return null;
-      }
-      _lastFetchError = null;
+      if (_lastFetchError && _lastFetchError.hash === hash) _lastFetchError = null;
       _putLru(_authoritativeCache, hash, layout, _AUTHORITATIVE_MAX);
       if (typeof onReady === 'function') onReady(layout);
       return layout;
@@ -148,9 +185,8 @@ export function resolveWorldLayout({ worldLayoutHash = '', roadNetwork = null, m
 
   const effectiveWg = worldGen || (roadNetwork && roadNetwork.world_gen) || (mapData && mapData.world_gen) || null;
   const seed = (mapData && mapData.random_seed != null) ? mapData.random_seed : null;
-  /* 内容签名（循环引用安全）：旧版循环 world_gen 统一记
-   * '__unserializable__'，不同循环配置误命中同一 fallback。 */
-  const wgSig = contentSignature(effectiveWg);
+  /* 增量指纹（循环/共享引用安全）：不同循环配置不误命中。 */
+  const wgSig = worldGenFingerprint(effectiveWg); // 增量指纹，不每帧 stringify
   const fbKey = `${roadNetworkHash(roadNetwork)}|${wgSig}|${seed != null ? seed : ''}`;
 
   const cachedFallback = _getLru(_fallbackCache, fbKey);

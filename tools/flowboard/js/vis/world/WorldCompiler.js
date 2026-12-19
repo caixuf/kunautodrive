@@ -24,6 +24,8 @@ import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { roadNetworkHash } from '../store/SceneStore.js';
 
+export const MAX_COMPILE_EDGES = 600;
+
 const PRESET_PROFILES = {
   urban_arterial: {
     poleSpacing: 40,
@@ -370,6 +372,31 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
   }
   const edges = (roadNetwork && Array.isArray(roadNetwork.edges)) ? roadNetwork.edges : [];
   const cfg = _parseWorldGen(roadNetwork, worldGen, seedOverride, diagnostics);
+  /* 大图编译上限（R3 OSM 实测）：郑东 42516 路全量 fallback 编译
+   * >90s 未完成，权威 layout 到达前同步 resolve 会挂死页面。
+   * 超上限显式降级为空设施布局 + diagnostics 警告（徽标可见），
+   * 等权威 layout 上图；不假装编译成功。 */
+  if (edges.length > MAX_COMPILE_EDGES) {
+    diagnostics.warnings.push('路网边数 ' + edges.length + ' 超本地编译上限 ' +
+      MAX_COMPILE_EDGES + '，跳过 fallback 编译等待权威布局');
+    const sig1 = _fnv1aStr(`${cfg.preset}|${cfg.seed}|${roadNetworkHash(roadNetwork)}|large`);
+    const sig2 = _fnv1aStr(`${roadNetworkHash(roadNetwork)}|${edges.length}|${cfg.seed}`,
+      4242424242);
+    return {
+      schema: 1,
+      authoritative: 'world_compiler_fallback',
+      preset: cfg.preset,
+      world_hash: sig1.toString(16).padStart(8, '0') +
+        sig2.toString(16).padStart(8, '0'),
+      buildings_source: 'skipped_large_map',
+      diagnostics,
+      sanity: { poles: 0, trees: 0, barrier_posts: 0, barrier_spans: 0,
+        piers: 0, signs: 0, furniture: 0, buildings: 0, props: 0,
+        colliders: 0, remaining_asphalt_intrusions: 0, floating_count: 0 },
+      poles: [], trees: [], barriers: { posts: [], spans: [] },
+      piers: [], signs: [], furniture: [], buildings: [], props: [],
+    };
+  }
   const profile = PRESET_PROFILES[cfg.preset] || PRESET_PROFILES.urban_arterial;
   const topo = getTopology(roadNetwork);
   const nearJunctionXZ = (tx, tz) => topo && typeof topo.nearJunction === 'function' && topo.nearJunction(tx, tz);
@@ -774,14 +801,29 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
   /* world_hash = 内容指纹：逐项混入量化坐标/朝向/种类。旧式只混计数，
    * 同数量不同布局（挪一条路、换 seed 恰好同数）hash 相同，
    * Director nextWorldKey 误判世界未变、不重建。量化到 cm 防浮点噪声。 */
-  let sig = _fnv1aStr(`${cfg.preset}|${cfg.seed}|${roadNetworkHash(roadNetwork)}`);
+  /* 真 64 位（R3）：双独立 FNV 流逐项同混全部内容。旧式高 32 位
+   * 混内容、低 32 位只混五类计数，实际熵约 32 位+计数，同计数
+   * 碰撞面远大于 64 位指纹应有水平。 */
+  let sig1 = _fnv1aStr(`${cfg.preset}|${cfg.seed}|${roadNetworkHash(roadNetwork)}`);
+  let sig2 = _fnv1aStr(`${roadNetworkHash(roadNetwork)}|${cfg.seed}|${cfg.preset}`,
+    4242424242);
+  const mixVal = (val) => {
+    sig1 = _fnv1aStep(sig1, val);
+    sig2 = _fnv1aStep(sig2, (val >>> 0) + 2654435769);
+    sig2 = (sig2 ^ (sig2 >>> 13)) >>> 0;
+  };
+  const mixStr2 = (str) => {
+    const t = String(str);
+    mixVal(t.length);
+    for (let i = 0; i < t.length; i++) mixVal(t.charCodeAt(i));
+  };
   const mixItem = (tag, x, y, z, heading, extra) => {
-    sig = _fnv1aStep(sig, Math.round(x * 100));
-    sig = _fnv1aStep(sig, Math.round(y * 100));
-    sig = _fnv1aStep(sig, Math.round((z || 0) * 100));
-    sig = _fnv1aStep(sig, Math.round((heading || 0) * 1000));
-    if (tag) sig = _fnv1aStr(tag, sig);
-    if (extra) sig = _fnv1aStr(String(extra), sig);
+    mixVal(Math.round(x * 100));
+    mixVal(Math.round(y * 100));
+    mixVal(Math.round((z || 0) * 100));
+    mixVal(Math.round((heading || 0) * 1000));
+    if (tag) mixStr2(tag);
+    if (extra) mixStr2(String(extra));
   };
   /* 字段全覆盖（R2）：尺寸/collider/种类细节任一变化 hash 必须变，
    * 否则 Director 误判世界未变、旧设施尺寸/碰撞残留。barrierPosts
@@ -806,9 +848,10 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
   for (const p of props) mixItem('prop', p.x, p.y, p.z, p.heading,
     [p.id, p.kind, p.label, p.subtitle, q(p.length), q(p.width), q(p.height),
      p.collider ? 1 : 0].join(':'));
-  const hashHex = sig.toString(16).padStart(8, '0') +
-    _fnv1aStr(`${poles.length}:${trees.length}:${buildings.length}:${props.length}:${signs.length}`)
-      .toString(16).padStart(8, '0');
+  mixStr2(`${poles.length}:${trees.length}:${barrierPosts.length}:${barrierSpans.length}:` +
+    `${piers.length}:${signs.length}:${furniture.length}:${buildings.length}:${props.length}`);
+  const hashHex = sig1.toString(16).padStart(8, '0') +
+    sig2.toString(16).padStart(8, '0');
 
   return {
     schema: 1,
