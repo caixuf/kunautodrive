@@ -518,6 +518,10 @@ static void test_r10_reference_and_id(void) {
     ASSERT(rc == 0 && lane_count == 1,
            "stock internal-space id must build (%d/%d)", rc,
            lane_count);
+    router_graph_free(&g);
+    PASS();
+}
+
 /* ── ⑮第二块负例：id 域/重复/端点/代价 fail-closed ── */
 static void test_id_domain_and_validation(void) {
     TEST("id domain/duplicate/endpoint validation");

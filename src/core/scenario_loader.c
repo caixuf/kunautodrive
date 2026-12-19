@@ -2117,6 +2117,10 @@ FIELD_TABLE(ROAD_NETWORK_FIELDS) {
     {"edges", FK_ARRAY}, {"route_chain", FK_ARRAY},
     {"cross_roads", FK_ARRAY}, {"junctions", FK_ARRAY},
     {"npc_route_chains", FK_ARRAY}, {"buildings", FK_ARRAY},
+    /* world_gen 也可挂 road_network 内（flowboard WorldCompiler
+     * 读 roadNetwork.world_gen，park_to_park_city 存量形态；
+     * 波4合并时登记，内层与顶层 world_gen 同表校验） */
+    {"world_gen", FK_OBJECT},
 };
 FIELD_TABLE(EDGE_FIELDS) {
     {"id", FK_BOOL_OR_NUMBER}, {"type", FK_STRING}, {"name", FK_STRING},
@@ -2126,6 +2130,12 @@ FIELD_TABLE(EDGE_FIELDS) {
     {"centerline", FK_ARRAY}, {"oneway", FK_BOOL},
     {"elevation_profile", FK_ARRAY}, {"accel_length_m", FK_NUMBER},
     {"bridge", FK_BOOL}, {"curvature_profile", FK_ARRAY},
+    /* lane_taper 高架楔形过渡段 {from,to,side}（flowboard
+     * RoadAxis/WorldCompiler 消费；波4合并时登记） */
+    {"lane_taper", FK_OBJECT},
+};
+FIELD_TABLE(LANE_TAPER_FIELDS) {
+    {"from", FK_NUMBER}, {"to", FK_NUMBER}, {"side", FK_NUMBER},
 };
 FIELD_TABLE(PARKING_GOAL_EXPECT_FIELDS) {
     {"expected_slot_index", FK_NUMBER}, {"max_heading_err_deg", FK_NUMBER},
@@ -2211,7 +2221,8 @@ FIELD_TABLE(CUSTOM_PROP_FIELDS) {
 };
 FIELD_TABLE(EDGE_OVERRIDE_FIELDS) {
     {"edge", FK_STRING}, {"speed_limit_kph", FK_NUMBER},
-    {"trees", FK_BOOL},
+    {"trees", FK_BOOL}, {"poles", FK_BOOL}, {"signs", FK_BOOL},
+    {"furniture", FK_BOOL}, {"barrier_inset", FK_OBJECT},
 };
 FIELD_TABLE(EXCLUDE_ZONE_FIELDS) {
     {"kinds", FK_ARRAY}, {"radius", FK_NUMBER}, {"x", FK_NUMBER},
@@ -2529,8 +2540,22 @@ static int check_top_level_fields(cJSON* root, LoadDiag* diag) {
         check_array_items(choreo, "beats", BEAT_FIELDS,
                           FIELD_COUNT(BEAT_FIELDS), true, diag) != 0)
         rc = -1;
-    cJSON* wg = cJSON_GetObjectItemCaseSensitive(root, "world_gen");
-    if (cJSON_IsObject(wg)) {
+    /* world_gen 两处挂载同口径：顶层（world_engine/monitor 读）
+     * 与 road_network 内（flowboard WorldCompiler 读）。 */
+    cJSON* jrn_wg = cJSON_GetObjectItemCaseSensitive(root, "road_network");
+    cJSON* wg_locs[2] = {
+        cJSON_GetObjectItemCaseSensitive(root, "world_gen"),
+        cJSON_IsObject(jrn_wg)
+            ? cJSON_GetObjectItemCaseSensitive(jrn_wg, "world_gen")
+            : NULL,
+    };
+    if (check_sub_object(jrn_wg, "road_network", "world_gen",
+                         WORLD_GEN_FIELDS, FIELD_COUNT(WORLD_GEN_FIELDS),
+                         true, diag) != 0)
+        rc = -1;
+    for (int wi = 0; wi < 2; wi++) {
+        cJSON* wg = wg_locs[wi];
+        if (!cJSON_IsObject(wg)) continue;
         if (check_array_items(wg, "custom_props", CUSTOM_PROP_FIELDS,
                               FIELD_COUNT(CUSTOM_PROP_FIELDS), true,
                               diag) != 0)
@@ -2581,6 +2606,22 @@ static int check_top_level_fields(cJSON* root, LoadDiag* diag) {
                               FIELD_COUNT(CROSS_ROAD_FIELDS), true,
                               diag) != 0)
             rc = -1;
+        /* edges[].lane_taper 内层 {from,to,side} 拼写同门。 */
+        cJSON* jedges_chk = cJSON_GetObjectItemCaseSensitive(jrn, "edges");
+        if (cJSON_IsArray(jedges_chk)) {
+            int ei = 0;
+            cJSON* je = NULL;
+            cJSON_ArrayForEach(je, jedges_chk) {
+                char parent[48];
+                snprintf(parent, sizeof(parent),
+                         "road_network.edges[%d]", ei++);
+                if (check_sub_object(je, parent, "lane_taper",
+                                     LANE_TAPER_FIELDS,
+                                     FIELD_COUNT(LANE_TAPER_FIELDS),
+                                     true, diag) != 0)
+                    rc = -1;
+            }
+        }
     }
     return rc;
 }
