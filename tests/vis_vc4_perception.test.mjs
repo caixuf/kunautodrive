@@ -22,6 +22,7 @@ const {
   frameIdOf, frameIdFromFrame, frameBindingOf, labelSecondary,
   validFrameId, referenceZOf, labelRectOverlapArea, labelBoardOf,
   predictionSaturationOf, gateScaleForCamDist, desaturateRgb,
+  CANVAS_SATURATION,
 } = await import('../tools/flowboard/js/vis/view/PerceptionState.js');
 const { createLabelView } = await import('../tools/flowboard/js/vis/view/LabelView.js');
 const { createPerceptionView } = await import('../tools/flowboard/js/vis/view/PerceptionView.js');
@@ -1630,8 +1631,7 @@ function percStore(freshness) {
   // 近相机门架收敛系数
   ok('R8近相机gateScale收敛/远距全尺寸',
     gateScaleForCamDist(10) <= 0.35 && gateScaleForCamDist(13) <= 0.35
-    && gateScaleForCamDist(28) === 1 && gateScaleForCamDist(60) === 1
-    && gateScaleForCamDist(null) === 1);
+    && gateScaleForCamDist(28) === 1 && gateScaleForCamDist(60) === 1);
 
   // 矩形真模型：评审反例 ego 原点航向 0、两车 (2,-10)/(2,-4)。
   // 旧 dist+9 模型零交叠但真实 sprite 复算交叠约 900px² 量级；
@@ -1772,6 +1772,70 @@ function percStore(freshness) {
     && pred.material.fog === false);
   ok('R8 gateGeo dispose释放', gateGeoDisposed);
   ok('R8 gateMat dispose释放', gateMatDisposed);
+}
+
+/* ── 39. R9 横幅避让 + 纯函数 fail-closed + 画布饱和对账 ── */
+{
+  // gateScale 距离腐蚀 fail-closed 0.30 保守（R8 旧口径回 1
+  // 全尺寸已废：腐蚀距离不许放大近相机门架）。
+  ok('R9 gateScale腐蚀距离fail-closed 0.30',
+    [null, undefined, NaN, Infinity, -Infinity, '10', true, {}]
+      .every((v) => gateScaleForCamDist(v) === 0.30));
+  ok('R9 gateScale合法距离不回归',
+    gateScaleForCamDist(12) === 0.30 && gateScaleForCamDist(13) <= 0.35 && gateScaleForCamDist(28) === 1
+    && gateScaleForCamDist(60) === 1
+    && gateScaleForCamDist(20) > 0.30 && gateScaleForCamDist(20) < 1);
+
+  // predictionSaturationOf bogus state / 腐蚀 saturation 不产 NaN
+  const bogusCases = [
+    { state: 'bogus', saturation: NaN }, { state: 'STALE' },
+    { state: 'live' }, { state: 'live', saturation: Infinity },
+    { state: 'demo', saturation: '0.8' }, {}, null, undefined,
+    { state: '__proto__', saturation: 9 }, { state: 'live', saturation: -3 },
+  ];
+  ok('R9 predictionSaturationOf bogus不产NaN且有界',
+    bogusCases.every((p) => [true, false].every((pri) => {
+      const r = predictionSaturationOf(p, pri);
+      return [r.internal, r.canvas, r.effective]
+        .every((v) => Number.isFinite(v) && v >= 0)
+        && r.effective <= 1 && r.canvas > 0 && r.canvas <= 1;
+    })));
+  const bogus = predictionSaturationOf({ state: 'bogus', saturation: NaN }, true);
+  ok('R9 bogus state按unknown补偿口径',
+    bogus.canvas === CANVAS_SATURATION.unknown
+    && Math.abs(bogus.effective - 0.70) < 1e-9);
+  ok('R9 live缺saturation回退呈现默认1不NaN',
+    predictionSaturationOf({ state: 'live' }, true).internal === 1);
+
+  // CANVAS_SATURATION 与 style.css 画布滤镜对账（单处数值双处
+  // 登记，改 CSS 不同步 JS 时此断言必红）：解析
+  // body[data-freshness="X"] #scene3d canvas{filter:saturate(N)}
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL(
+    '../tools/flowboard/css/style.css', import.meta.url), 'utf8');
+  const cssSat = {};
+  for (const m of css.matchAll(
+    /body\[data-freshness="(\w+)"\] #scene3d canvas\{filter:saturate\(([\d.]+)\)/g)) {
+    cssSat[m[1]] = Number(m[2]);
+  }
+  ok('R9 CANVAS_SATURATION与style.css对账',
+    ['stale', 'disconnected', 'unknown', 'demo'].every(
+      (st) => cssSat[st] === CANVAS_SATURATION[st])
+    && CANVAS_SATURATION.live === 1 && cssSat.live === undefined);
+
+  // 横幅小窗避让口径进测试：<=1100 横幅 top 必须在两行工具栏
+  // （高约 118px）下沿之下，车道诊断组合态 left 避左列面板；
+  // 1920 居中口径 top:64 不回归（图面证据见 vc4/r9）。
+  const small = css.slice(css.indexOf('@media (max-width:1100px)'));
+  const bannerTop = small.match(
+    /#scene3d-msg\.freshness-banner\{top:(\d+)px!important/);
+  ok('R9小窗横幅top在工具栏下沿之下(>=124px)',
+    bannerTop && Number(bannerTop[1]) >= 124);
+  ok('R9小窗车道诊断组合态横幅避左列',
+    /#scene3d:has\(#lane-diag-hud\.active\) #scene3d-msg\.freshness-banner\{left:332px!important/
+      .test(small));
+  ok('R9 1920横幅居中且在工具栏下沿之下',
+    /#scene3d-msg\.freshness-banner\{top:(7[2-9]|[89]\d|\d{3,})px!important;left:50%/.test(css));
 }
 
 done();

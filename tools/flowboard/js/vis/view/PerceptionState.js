@@ -401,11 +401,17 @@ const PRED_EFFECTIVE_SATURATION = {
   disconnected: [0.55, 0.47],
 };
 export function predictionSaturationOf(pres, isPrimary) {
-  const state = pres && pres.state ? pres.state : 'unknown';
-  const canvas = CANVAS_SATURATION[state] ?? 0.68;
+  // fail-closed（R9 P2）：bogus/缺失 state 一律按 unknown 补偿
+  // 口径，saturation 腐蚀（NaN/Inf/数字串/缺失）回退该态呈现
+  // 默认并钳 [0,1]——旧实现 bogus state + saturation 缺失产
+  // NaN 内部饱和，颜色通道被 NaN 污染整条丝带消失无探针痕迹。
+  const raw = pres && typeof pres === 'object' ? pres.state : null;
+  const state = Object.hasOwn(CANVAS_SATURATION, raw) ? raw : 'unknown';
+  const canvas = CANVAS_SATURATION[state];
   const target = PRED_EFFECTIVE_SATURATION[state];
   if (!target) {
-    const internal = pres ? pres.saturation : 0.45;
+    const internal = Math.max(0, Math.min(1,
+      finiteOr(pres && pres.saturation, PRESENTATION[state].saturation)));
     return { internal, canvas, effective: internal * canvas };
   }
   const effective = target[isPrimary ? 0 : 1];
@@ -416,10 +422,12 @@ export function predictionSaturationOf(pres, isPrimary) {
  * 爆炸（live-small 左侧近相机 rung 巨型薄荷色足球门横跨
  * 草地、透显压过 ego/前车）。camDist<=13m 缩到 0.30 下限
  * （仍留归属标记不消失），28m 外全尺寸；alpha 同系数衰减
- * 由调用方按 0.30+0.70*scale 折算。 */
+ * 由调用方按 0.30+0.70*scale 折算。距离腐蚀（NaN/Inf/null/
+ * 数字串，R9 P2）fail-closed 取 0.30 保守下限——旧实现回 1
+ * 全尺寸，腐蚀距离恰是近相机巨型门架最不该放大的情形。 */
 export function gateScaleForCamDist(camDist) {
   const d = finiteOrNull(camDist);
-  if (d === null) return 1;
+  if (d === null) return 0.30;
   return Math.max(0.30, Math.min(1, (d - 6) / 22));
 }
 

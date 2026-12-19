@@ -220,9 +220,10 @@ body[data-freshness="unknown"] #hmi-occ-canvas{filter:saturate(.12)}
 body[data-freshness="disconnected"] #hmi-occ-canvas{filter:saturate(.08) brightness(.9)}
 body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg) saturate(1.5)}
 /* 3D 陈旧横幅（scene3d-msg pill）：R3 实测 top:12px 被顶部工具栏
- * 整条盖住（双尺寸只露边），下移到工具栏下方一行才可读；
+ * 整条盖住（双尺寸只露边），下移到工具栏下方一行才可读
+ * （R9 1920 top:76、小窗 top:128，均与工具栏矩形零交叠）；
  * 不压底部 HUD、不压画面中心标签区。 */
-#scene3d-msg.freshness-banner{top:64px!important;left:50%;transform:translateX(-50%);z-index:30;padding:6px 16px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.4px;white-space:nowrap;backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,.45)}
+#scene3d-msg.freshness-banner{top:76px!important;left:50%;transform:translateX(-50%);z-index:30;padding:6px 16px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.4px;white-space:nowrap;backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,.45)}
 #scene3d-msg.freshness-banner.tone-warn{background:rgba(77,42,10,.88);border:1px solid#d29922;color:#ffd166}
 #scene3d-msg.freshness-banner.tone-crit{background:rgba(90,22,22,.9);border:1px solid#f85149;color:#ffdcd7}
 #scene3d-msg.freshness-banner.tone-unknown{background:rgba(33,38,45,.9);border:1px solid#484f58;color:#c9d1d9}
@@ -232,10 +233,13 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
  * top:10px+高约34px），并缩字/限宽；左侧接管/车道诊断按钮在
  * x<120px，居中横幅不与之重叠。断点与小窗收 FPS 的 1100px 一致。 */
 @media (max-width:1100px){
-  /* 小窗工具栏变两行（高约 118px）：横幅改左上锚定、落在车道
-   * 诊断按钮下方，不与工具栏/图层条重叠、不压底部 HUD、
-   * 不压画面中心标签（R3）。transform 须 !important 覆盖内联。 */
-  #scene3d-msg.freshness-banner{top:96px!important;left:12px!important;transform:none!important;font-size:11px;padding:5px 12px;max-width:calc(100% - 24px);box-sizing:border-box;white-space:normal;text-align:left}
+  /* 小窗工具栏变两行（高约 118px）：横幅改左上锚定并下移到
+   * 工具栏下方一行（R9：旧 top:96 在车道诊断开时 left:332
+   * 正钻进工具栏底下，900 密帧横幅被压住大半不可读、看图者
+   * 无从得知合成注入帧；top:128 落工具栏下沿之下完整可读），
+   * 不压底部 HUD、不压画面中心标签。transform 须 !important
+   * 覆盖内联。1920 口径 top:64->76 居中（R9 实测场景容器上移使横幅顶边钻进工具栏下沿约 5px，下移 12px 后零交叠）。 */
+  #scene3d-msg.freshness-banner{top:128px!important;left:12px!important;transform:none!important;font-size:11px;padding:5px 12px;max-width:calc(100% - 24px);box-sizing:border-box;white-space:normal;text-align:left}
   /* 组合态统一排布（V-C7 R4）：车道诊断面板占左列（left:14
    * top:90 宽306）时，横幅改锚诊断面板右侧上方，诊断徽标由
    * WorldDiagBadge 实测排布落横幅下方——左列诊断、右列横幅+
