@@ -118,19 +118,32 @@ export function parseIndex(manifest) {
   const entries = [];
   const problems = [];
   let bad = 0;
+  let badMapRef = 0;
   let dup = 0;
   const seenFile = new Set();
   const seenShard = new Set();
   for (const s of manifest.scenarios) {
     if (!s || typeof s.file !== 'string' || !shardUrl('', s.shard)) { bad++; continue; }
+    // map_ref 非法（非 maps/<id>.json 形）同样是坏条目：留着只会在点选时
+    // 才爆路径不合法，清单阶段就跳过并报数。
+    if (s.map_ref != null
+        && !(typeof s.map_ref === 'string'
+             && /^maps\/[A-Za-z0-9._-]+\.json$/.test(s.map_ref)
+             && !s.map_ref.includes('..'))) { badMapRef++; continue; }
     if (seenFile.has(s.file) || seenShard.has(s.shard)) { dup++; continue; }
     seenFile.add(s.file);
     seenShard.add(s.shard);
     entries.push(s);
   }
   if (bad > 0) problems.push(`清单中有 ${bad} 个条目损坏，已跳过`);
+  if (badMapRef > 0) problems.push(`清单中有 ${badMapRef} 个条目的地图引用不合法，已跳过`);
   if (dup > 0) problems.push(`清单中有 ${dup} 个重复条目，已去重`);
-  if (typeof manifest.count === 'number' && manifest.count !== manifest.scenarios.length) {
+  if ('count' in manifest
+      && (typeof manifest.count !== 'number' || !Number.isFinite(manifest.count)
+          || manifest.count < 0)) {
+    problems.push('清单 count 不是数字，请重新生成分片');
+  } else if (typeof manifest.count === 'number'
+             && manifest.count !== manifest.scenarios.length) {
     problems.push(`清单 count=${manifest.count} 与实际条目 ${manifest.scenarios.length} 不一致，请重新生成分片`);
   }
   return { entries, error: problems.length ? problems.join('；') : null };
@@ -176,23 +189,37 @@ export function sceneMetaText(entry) {
 /**
  * 车辆模型加载状态判定（蓝方块降级的诚实提示口径）：
  *  - 关键模型 su7/sedan 任一已 loaded → 自车是完整车模，绝不判 degraded：
- *    全部就绪（或其余还在加载）→ 'ready'（不提示）；
- *    已 ready 但非关键模型（truck/suv/pedestrian）失败 → 'partial'
- *    （只提示那些车辆/行人用简模，不宣称自车是蓝方块）。
+ *    整体 ready 且无失败 → 'ready'（终态，不提示）；
+ *    整体未 ready、其余还在加载且未超时 → 'pending'（非终态：芯片先不
+ *    出现，但调用方必须继续轮询——否则 truck 随后失败/挂起永远报不出
+ *    partial，这正是 R2 竞态）；
+ *    任一模型失败（含另一关键模型 sedan，NPC 轿车会用简模，不静默）
+ *    或未 ready 已超时（其余模型挂起）→ 'partial'。
  *  - 关键模型都还没 loaded：未超时 → 'loading'；
  *    ready 仍无关键模型 / 关键模型全 failed / 超时 → 'degraded'（蓝方块警告+恢复路径）。
- * status 形状见 models.js modelCacheStatus()（failed 仅在 ready 后非空）。
+ * status 形状见 models.js modelCacheStatus()（含 pending；旧形状无
+ * pending 时按全部模型推导）。
  */
 export const KEY_MODELS = ['su7', 'sedan'];
+export const ALL_MODELS = ['sedan', 'su7', 'truck', 'suv', 'pedestrian'];
+export function modelPending(status) {
+  const s = status || {};
+  if (Array.isArray(s.pending)) return s.pending;
+  if (s.ready) return [];
+  const loaded = Array.isArray(s.loaded) ? s.loaded : [];
+  const failed = Array.isArray(s.failed) ? s.failed : [];
+  return ALL_MODELS.filter((m) => !loaded.includes(m) && !failed.includes(m));
+}
 export function modelLoadState(status, elapsedMs, timeoutMs = 10000) {
   const s = status || {};
   const loaded = Array.isArray(s.loaded) ? s.loaded : [];
   const failed = Array.isArray(s.failed) ? s.failed : [];
   const keyLoaded = KEY_MODELS.some((m) => loaded.includes(m));
   if (keyLoaded) {
-    const nonKeyFailed = failed.filter((m) => !KEY_MODELS.includes(m));
-    if (s.ready && nonKeyFailed.length > 0) return 'partial';
-    return 'ready';
+    if (failed.length > 0) return 'partial';
+    if (s.ready) return 'ready';
+    if (elapsedMs >= timeoutMs) return 'partial';   // 其余模型挂起超时
+    return 'pending';
   }
   if (s.ready) return 'degraded';
   if (KEY_MODELS.every((m) => failed.includes(m))) return 'degraded';
@@ -207,9 +234,13 @@ export function modelChipText(state, status) {
   const failed = (status && Array.isArray(status.failed)) ? status.failed : [];
   if (state === 'loading') return '车辆模型加载中，当前先用简模占位…';
   if (state === 'partial') {
-    const names = failed.filter((m) => !KEY_MODELS.includes(m))
+    if (failed.length > 0) {
+      const names = failed.map((m) => MODEL_LABELS[m] || m).join('、');
+      return `自车完整车模已就绪；${names}模型未加载，相关车辆/行人暂用简模。`;
+    }
+    const names = modelPending(status)
       .map((m) => MODEL_LABELS[m] || m).join('、');
-    return `自车完整车模已就绪；${names || '部分'}模型未加载，相关车辆/行人暂用简模。`;
+    return `自车完整车模已就绪；${names || '部分'}模型仍未加载完成，相关车辆/行人暂用简模。`;
   }
   if (state === 'degraded') {
     return '车辆模型尚未就绪，当前是简模占位（蓝方块）。加载完成后会自动切换；也可重新加载页面，或继续用简模浏览场景。';
@@ -235,15 +266,15 @@ export function mapFileState(raw, shard) {
   const mapFile = raw && raw.map_file;
   if (!mapFile) return { kind: 'none', mapId: null };
   const mapId = mapIdFromFile(mapFile);
-  if (!mapId) return { kind: 'missing', mapId: null, reason: `map_file 路径异常：${mapFile}` };
+  if (!mapId) return { kind: 'missing', mapId: null, reason: `地图文件路径不对（${mapFile}）` };
   if (shard && shard.map_ref) {
     if (shard.map_ref !== `maps/${mapId}.json`) {
-      return { kind: 'missing', mapId, reason: `地图分片 ${shard.map_ref} 与 map_file（${mapId}）对不上` };
+      return { kind: 'missing', mapId, reason: `地图数据与场景对不上（场景要的是 ${mapId}）` };
     }
     return { kind: 'ref', mapId };
   }
   if (shard && shard.map_skipped) return { kind: 'skipped', mapId };
-  return { kind: 'missing', mapId, reason: `场景引用地图 ${mapId}，但分片没有地图数据（文件缺失或未重新生成）` };
+  return { kind: 'missing', mapId, reason: `场景要用的地图 ${mapId} 没有数据，文件缺失或还没重新生成` };
 }
 
 /** 分片内容与清单条目是否同一场景（防分片串话：点 A 显示 B）。 */
@@ -254,15 +285,21 @@ export function shardMatchesEntry(entry, shard) {
 /**
  * 带超时的 fetch：挂起超过 timeoutMs 主动 abort 并报人话错误，
  * 避免 pending Promise 把重选/重试永久锁死。fetchImpl 可注入便于单测。
+ * consume(response) 给定时超时覆盖到 body 读完为止（json/reader 都在
+ * 超时内）：只等到响应头就清 timer 的旧口径下，慢滴/半开的 body 会把
+ * 调用方的 Promise 缓存永久锁死、重试也重拉不了。不给 consume 时只
+ * 覆盖响应头，调用方读 body 不受保护——新代码请用 fetchJsonWithTimeout。
  */
-export async function fetchWithTimeout(fetchImpl, url, options, timeoutMs, label) {
+export async function fetchWithTimeout(fetchImpl, url, options, timeoutMs, label, consume) {
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
-    return await fetchImpl(url, { ...(options || {}), signal: ctrl ? ctrl.signal : undefined });
+    const response = await fetchImpl(url,
+      { ...(options || {}), signal: ctrl ? ctrl.signal : undefined });
+    return consume ? await consume(response) : response;
   } catch (err) {
     if (err && (err.name === 'AbortError' || (ctrl && ctrl.signal.aborted))) {
-      throw new Error(`${label || '请求'}超时（${Math.round(timeoutMs / 1000)}s 未响应），可重试`);
+      throw new Error(`${label || '请求'}超时（${timeoutMs >= 1000 ? Math.round(timeoutMs / 1000) + 's' : timeoutMs + 'ms'} 未响应），可重试`);
     }
     throw err;
   } finally {
@@ -271,18 +308,97 @@ export async function fetchWithTimeout(fetchImpl, url, options, timeoutMs, label
 }
 
 /**
+ * fetch + 读完 JSON body，整体在超时内（慢滴/半开 body 同样被 abort）。
+ * onProgress(got,total) 给定时走 reader 分块读并报进度。
+ * HTTP 非 2xx 抛带 status/body 的 Error（body 为解析出的错误信封，
+ * 解析不出为 null）；网络失败原样抛出，由 humanFetchError 转人话。
+ */
+export async function fetchJsonWithTimeout(fetchImpl, url, options, timeoutMs, label,
+                                           onProgress, totalBytesHint) {
+  return fetchWithTimeout(fetchImpl, url, options, timeoutMs, label, async (r) => {
+    let data = null;
+    let parseErr = null;
+    try {
+      if (onProgress && r.body && typeof r.body.getReader === 'function') {
+        const total = Number(r.headers && r.headers.get('content-length'))
+          || totalBytesHint || 0;
+        const reader = r.body.getReader();
+        const chunks = [];
+        let got = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          got += value.length;
+          onProgress(got, total);
+        }
+        const buf = new Uint8Array(got);
+        let off = 0;
+        for (const c of chunks) { buf.set(c, off); off += c.length; }
+        data = JSON.parse(new TextDecoder().decode(buf));
+      } else {
+        data = await r.json();
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;   // 超时由外层转人话
+      parseErr = err;
+    }
+    if (!r.ok) {
+      const e = new Error(`${label || '请求'}加载失败（HTTP ${r.status}）`);
+      e.status = r.status;
+      e.body = data;
+      throw e;
+    }
+    if (parseErr) {
+      throw new Error(`${label || '请求'}数据格式不正确，无法读取，请重试`);
+    }
+    return data;
+  });
+}
+
+/**
+ * fetch 类错误 → 人话（Failed to fetch 等英文原文绝不上屏）。
+ * label 是没拉下来的东西，如「场景分片」「地图」。
+ */
+export function humanFetchError(err, label) {
+  const what = label || '数据';
+  const msg = err && err.message ? String(err.message) : '';
+  if (/超时/.test(msg)) return msg;
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(msg)
+      || (err instanceof TypeError && !/[\u4e00-\u9fff]/.test(msg))) {
+    return `连不上服务，${what}没拉下来，请检查网络或服务是否启动后重试`;
+  }
+  if (err && err.status) return `${what}加载失败（HTTP ${err.status}），请稍后重试`;
+  if (msg && /[\u4e00-\u9fff]/.test(msg)) return msg;
+  return `${what}加载失败，请重试`;
+}
+
+/**
  * 场景说明分层：首句作人可读摘要，其余工程细节折叠。
  * 描述原文多为工程黑话墙（参数/断言/模块名），首屏只给摘要。
  */
+function stripParenParams(s) {
+  return s.replace(/（[^）]*）/g, '').replace(/\([^)]*\)/g, '')
+    .replace(/\s{2,}/g, ' ').replace(/\s+([，。；：、])/g, '$1').trim();
+}
+function truncateSummary(s, max = 90) {
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max);
+  const at = Math.max(cut.lastIndexOf('，'), cut.lastIndexOf('、'),
+                      cut.lastIndexOf('；'), cut.lastIndexOf('：'));
+  return (at >= 40 ? cut.slice(0, at) : cut).trim() + '…';
+}
 export function splitDescription(desc) {
   const text = String(desc || '').trim();
   if (!text) return { summary: '', detail: '' };
   const m = /^[^。；\n]{4,}?[。；]/.exec(text);
   if (m && m[0].length < text.length) {
     // 摘要去掉括号里的工程参数（min R≳500m 之类），原文在 detail 里完整保留。
-    const summary = m[0].replace(/（[^）]*）/g, '').replace(/\([^)]*\)/g, '').trim();
+    const summary = truncateSummary(stripParenParams(m[0]));
     return { summary: summary || m[0].trim(), detail: text.slice(m[0].length).trim() };
   }
-  if (text.length > 90) return { summary: text.slice(0, 90).trim() + '…', detail: text };
+  // 单句（无句号分隔）同样去工程参数括号并截断，原文整段进 detail 折叠。
+  const summary = truncateSummary(stripParenParams(text));
+  if (summary !== text) return { summary, detail: text };
   return { summary: text, detail: '' };
 }

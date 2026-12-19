@@ -33,8 +33,8 @@ import {
   createEnvState, envFromScene, envFromUser, envResetToScene, envPayload,
   formatBytes, shardUrl, parseIndex, filterScenarios, findSceneIndex,
   sceneMetaText, modelLoadState, modelChipText, mapFileState,
-  shardMatchesEntry, fetchWithTimeout, splitDescription,
-} from '/tools/flowboard/js/showcase/showcaseModel.js';
+  shardMatchesEntry, fetchJsonWithTimeout, humanFetchError, splitDescription,
+} from '/tools/flowboard/js/showcase/showcaseModel.js?v=20261219r3';
 
 const SHOWCASE_DIR = '/tools/flowboard/showcase';
 const INDEX_URL = SHOWCASE_DIR + '/index.json';
@@ -105,46 +105,40 @@ function timeoutForBytes(bytes) {
 function fetchJson(url, label, opts = {}) {
   if (SHARD_CACHE.has(url)) return SHARD_CACHE.get(url);
   const timeoutMs = opts.timeoutMs || 20000;
-  const p = (async () => {
-    const r = await fetchWithTimeout(fetch, url, { cache: 'no-cache' }, timeoutMs, label);
-    if (!r.ok) throw new Error(`${label} HTTP ${r.status}`);
-    if (opts.onProgress && r.body && typeof r.body.getReader === 'function') {
-      const total = Number(r.headers.get('content-length')) || opts.totalBytes || 0;
-      const reader = r.body.getReader();
-      const chunks = [];
-      let got = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        got += value.length;
-        opts.onProgress(got, total);
-      }
-      const buf = new Uint8Array(got);
-      let off = 0;
-      for (const c of chunks) { buf.set(c, off); off += c.length; }
-      return JSON.parse(new TextDecoder().decode(buf));
-    }
-    return r.json();
-  })();
+  // 超时覆盖 body 读完（fetchJsonWithTimeout）：慢滴/半开 body 也会被
+  // abort 并清缓存，重选/重试不被 pending Promise 锁死。
+  const p = fetchJsonWithTimeout(fetch, url, { cache: 'no-cache' }, timeoutMs, label,
+    opts.onProgress || null, opts.totalBytes || 0);
   SHARD_CACHE.set(url, p);
   p.catch(() => SHARD_CACHE.delete(url));   // 失败/超时清缓存，重试真的重拉，不锁死
   return p;
+}
+
+/** 地图没加载上时的降级文案：按画面实际呈现措辞（场景自带道路还在
+ *  渲染时不说「无路网」，只说地图的路网/建筑没显示）。 */
+function degradedMapText(raw, reason) {
+  const edges = raw && raw.road_network && Array.isArray(raw.road_network.edges)
+    ? raw.road_network.edges.length : 0;
+  const present = edges > 0
+    ? '画面里只有场景自带的道路，地图里的路网和建筑没显示'
+    : '画面里还没有路网';
+  return `地图数据没加载上（${reason}）。${present}；修复后重新生成分片再重试。`;
 }
 
 /** 大地图懒加载（未内联时）：经 /api/map/preview 拉权威 map。 */
 function loadSkippedMap(mapId) {
   const key = 'api-map:' + mapId;
   if (SHARD_CACHE.has(key)) return SHARD_CACHE.get(key);
-  const p = fetchWithTimeout(fetch, MAP_PREVIEW_URL, {
+  const p = fetchJsonWithTimeout(fetch, MAP_PREVIEW_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId }),
     cache: 'no-cache',
-  }, 90000, '大地图接口').then(async (r) => {
-    if (!r.ok) throw new Error('大地图接口 HTTP ' + r.status);
-    const res = await r.json();
-    if (!res || !res.ok || !res.map) throw new Error((res && res.error) || '大地图数据为空');
+  }, 90000, '大地图').then((res) => {
+    if (!res || !res.ok || !res.map) {
+      throw new Error(humanFetchError(
+        new Error((res && res.error) || ''), '大地图'));
+    }
     return res.map;
   });
   SHARD_CACHE.set(key, p);
@@ -253,17 +247,24 @@ function watchModelLoading() {
     if (dismissed) return;
     const status = modelCacheStatus();
     const state = modelLoadState(status, performance.now() - started);
-    if (state === 'ready') {
+    if (state === 'ready' && status.ready) {
       els.modelChip.style.display = 'none';
+      return;   // 终态：全部模型出结果且无失败
+    }
+    if (state === 'pending') {
+      // 关键模型已就绪、其余还在加载：芯片先不出现（不谎报），但必须
+      // 继续轮询——truck 随后失败/挂起要能报 partial，不能停在这里。
+      els.modelChip.style.display = 'none';
+      setTimeout(tick, 600);
       return;
     }
     els.modelChip.style.display = 'flex';
     els.modelChipText.textContent = modelChipText(state, status);
     document.getElementById('model-chip-reload').style.display =
       state === 'partial' ? 'none' : 'inline-block';
-    if (state === 'partial') return;   // 终态：等用户关闭，不再轮询
-    // loading/degraded 继续轮询：机器忙时模型可能只是慢，加载完成后提示
-    // 必须自愈消失，不能把一次超时永久钉成「加载失败」。
+    if (state === 'partial' && status.ready) return;   // 终态：等用户关闭
+    // loading/degraded/未 ready 的 partial 继续轮询：机器忙时模型可能
+    // 只是慢，加载完成后提示必须自愈消失/更新，不能永久钉成失败。
     setTimeout(tick, 600);
   };
   tick();
@@ -332,7 +333,7 @@ async function selectScene(i) {
 
   const shard = shardUrl(SHOWCASE_DIR, s.shard);
   if (!shard) {
-    setMsg(`场景分片路径不合法：${s.shard}`, 'error', () => selectScene(i));
+    setMsg('这个场景的数据路径不合法，请重新生成分片后重试。', 'error', () => selectScene(i));
     return;
   }
   setMsg(`加载场景 ${s.name || stem}（${formatBytes(s.shard_bytes)}）…`);
@@ -340,7 +341,7 @@ async function selectScene(i) {
     const data = await fetchJson(shard, '场景分片', { timeoutMs: timeoutForBytes(s.shard_bytes) });
     if (activeIndex !== i) return;
     if (!shardMatchesEntry(s, data)) {
-      throw new Error(`分片内容与清单对不上（清单 ${s.file}，分片 ${data && data.file}），请重新生成分片`);
+      throw new Error('场景数据与清单对不上，请重新生成分片后重试');
     }
     const mapState = mapFileState(data.raw, data);
     let map = null;
@@ -348,13 +349,13 @@ async function selectScene(i) {
       // map_file 缺失/异形：呈现骨架但明示降级，绝不静默假成功。
       presentScene(scenarioToTopoData(data.raw, null));
       commitHeader(i);
-      setMsg(`地图未加载：${mapState.reason}。当前只有场景骨架（无路网）；修复后重新生成分片再重试。`,
+      setMsg(degradedMapText(data.raw, mapState.reason),
         'error', () => selectScene(i));
       return;
     }
     if (mapState.kind === 'ref') {
       const mapUrl = shardUrl(SHOWCASE_DIR, data.map_ref);
-      if (!mapUrl) throw new Error('地图分片路径不合法：' + data.map_ref);
+      if (!mapUrl) throw new Error('地图数据路径不合法，请重新生成分片后重试');
       setMsg(`加载地图数据（${formatBytes(s.map_bytes)}）…`);
       map = await fetchJson(mapUrl, '地图分片', {
         timeoutMs: timeoutForBytes(s.map_bytes),
@@ -375,7 +376,8 @@ async function selectScene(i) {
         // 大地图失败不挡场景本身：先把无路网版本呈现出来并明说降级。
         presentScene(scenarioToTopoData(data.raw, null));
         commitHeader(i);
-        setMsg(`大地图加载失败（${err.message}），当前只有场景骨架；可重试，或改在仪表盘「地图预览」中查看。`,
+        setMsg(degradedMapText(data.raw, humanFetchError(err, '大地图'))
+          + '也可改在仪表盘「地图预览」中查看。',
           'error', () => selectScene(i));
         return;
       }
@@ -388,7 +390,7 @@ async function selectScene(i) {
     if (activeIndex !== i) return;
     console.error('[showcase] 加载/渲染场景失败:', err);
     // 标题/meta/环境保持画面上旧场景（presentedIndex），不先斩后奏。
-    setMsg(`场景「${s.name || stem}」加载失败：${err.message}。画面仍是上一个场景，可重试。`,
+    setMsg(`场景「${s.name || stem}」没加载上：${humanFetchError(err, '场景数据')}。画面仍是上一个场景，可重试。`,
       'error', () => selectScene(i));
   }
 }
@@ -466,10 +468,8 @@ function wireControls() {
 }
 
 async function bootFromFile(file) {
-  const resp = await fetchWithTimeout(fetch, '/' + String(file).replace(/^\/+/, ''),
+  const raw = await fetchJsonWithTimeout(fetch, '/' + String(file).replace(/^\/+/, ''),
     { cache: 'no-cache' }, 30000, '文件预览');
-  if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + file);
-  const raw = await resp.json();
   const mapState = mapFileState(raw, {});
   els.title.textContent = raw.name || file;
   const { summary, detail } = splitDescription(raw.description);
@@ -482,7 +482,11 @@ async function bootFromFile(file) {
   envState = envFromScene(envState, raw.lighting, raw.weather);
   presentScene(scenarioToTopoData(raw, null));
   if (mapState.kind === 'missing' || mapState.kind === 'ref' || mapState.kind === 'skipped') {
-    setWarn(`文件预览未加载地图（${mapState.mapId || raw.map_file}）：当前只有场景骨架。`);
+    const edges = raw.road_network && Array.isArray(raw.road_network.edges)
+      ? raw.road_network.edges.length : 0;
+    setWarn('文件预览没加载地图：' + (edges > 0
+      ? '画面里只有场景自带的道路，地图里的路网和建筑没显示。'
+      : '画面里还没有路网。'));
   }
   setMsg('');
 }
@@ -495,7 +499,8 @@ async function loadManifest(params) {
     manifest = await fetchJson(INDEX_URL, '场景清单', { timeoutMs: 20000 });
   } catch (err) {
     console.error('[showcase] 加载 index.json 失败:', err);
-    setMsg('加载场景清单失败（请先运行 python3 tools/build_showcase.py）：' + err.message,
+    setMsg(`场景清单没拉下来：${humanFetchError(err, '场景清单')}。`
+      + '若分片还没生成，请先运行 python3 tools/build_showcase.py。',
       'error', () => loadManifest(params));
     return;
   }
@@ -530,7 +535,7 @@ async function boot() {
       resize3D();
     } catch (err) {
       console.error('[showcase] 3D 初始化失败:', err);
-      setMsg('3D 初始化失败：' + err.message + '（请确认浏览器已启用 WebGL）', 'error',
+      setMsg('3D 没启动起来，请确认浏览器已启用 WebGL 后重新加载。', 'error',
         () => location.reload());
       return;
     }
@@ -545,7 +550,7 @@ async function boot() {
       await bootFromFile(file);
     } catch (err) {
       console.error('[showcase] 文件预览失败:', err);
-      setMsg('文件预览失败：' + err.message, 'error', () => boot());
+      setMsg(`文件预览没打开：${humanFetchError(err, '文件数据')}。`, 'error', () => boot());
     }
     return;
   }

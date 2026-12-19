@@ -166,7 +166,8 @@ export function initCarMesh() {
   })();
   _carGeom.windshield = new T.BoxGeometry(0.06, 0.50, 1.44);
   _carGeom.rearWindow = new T.BoxGeometry(0.06, 0.40, 1.34);
-  _carGeom.sideWindow = new T.BoxGeometry(1.55, 0.32, 1.46);
+  // 宽 1.52 > cabin 1.40+bevel，避免玻璃面与 cabin 侧面共面闪烁条纹
+  _carGeom.sideWindow = new T.BoxGeometry(1.55, 0.32, 1.52);
   // 前/后保险杠：带弧度感的宽体
   _carGeom.frontBumper = new T.BoxGeometry(0.18, 0.35, 1.84, 1, 1, 4);
   _carGeom.rearBumper = new T.BoxGeometry(0.16, 0.35, 1.84, 1, 1, 4);
@@ -183,9 +184,9 @@ export function initCarMesh() {
   _carGeom.doorHandle = new T.BoxGeometry(0.12, 0.04, 0.05);
   _carGeom.grille = new T.BoxGeometry(0.05, 0.26, 1.15, 1, 1, 4);
   _carGeom.licensePlate = new T.BoxGeometry(0.04, 0.14, 0.42, 1, 1, 3);
-  _carGeom.antenna = new T.CylinderGeometry(0.01, 0.01, 0.45, 6);
-  // 车轴横梁（圆柱沿 Z 连接左右轮，radius 0.04，长度 1.9）
-  _carGeom.axleBeam = new T.CylinderGeometry(0.04, 0.04, 1.9, 6);
+  _carGeom.antenna = new T.CylinderGeometry(0.012, 0.02, 0.16, 6);
+  // 车轴横梁（圆柱沿 Z 连接左右轮，radius 0.04，长度与轮距一致不外露）
+  _carGeom.axleBeam = new T.CylinderGeometry(0.04, 0.04, 1.78, 6);
   _carGeom.axleBeam.rotateX(Math.PI / 2);
 
   // ── SU7 标志性元素几何（贯穿式 LED 尾灯条 + 后扩散器 + 前唇 + 扰流板 + 内饰）──
@@ -219,35 +220,37 @@ export function initCarMesh() {
 function _buildWheel(T) {
   var wg = new T.Group();
   var rubberMat = new T.MeshStandardMaterial({ color: 0x111111, metalness: 0.05, roughness: 0.82 });
+  // 轮轴沿车宽方向（Z）：圆柱默认轴 Y，绕 X 转 90° 后轴变 Z，胎面朝
+  // 车头/车尾滚动。旧版绕 Z 转，轮轴沿车长，轮子像横着插进车身。
   var tire = new T.Mesh(_carGeom.wheel, rubberMat);
-  tire.rotation.z = Math.PI / 2;
+  tire.rotation.x = Math.PI / 2;
   tire.castShadow = true;
   wg.add(tire);
-  // 胎纹：两条环增加侧面细节
+  // 胎纹：两条环在胎面宽度方向（Z）上错开
   var treadMat = new T.MeshStandardMaterial({ color: 0x0a0a0a, metalness: 0.0, roughness: 0.95 });
   var tread1 = new T.Mesh(_carGeom.tread, treadMat);
-  tread1.rotation.x = Math.PI / 2; tread1.position.x = 0.07;
+  tread1.position.z = 0.07;
   wg.add(tread1);
-  var tread2 = tread1.clone(); tread2.position.x = -0.07;
+  var tread2 = tread1.clone(); tread2.position.z = -0.07;
   wg.add(tread2);
-  // 轮毂
+  // 轮毂（同轴向 Z）
   var hubMat = new T.MeshStandardMaterial({ color: 0xaaaaaa, metalness: 0.7, roughness: 0.25 });
   var hub = new T.Mesh(_carGeom.hubcap, hubMat);
-  hub.rotation.z = Math.PI / 2;
+  hub.rotation.x = Math.PI / 2;
   wg.add(hub);
-  // 5 辐条星形轮毂
+  // 5 辐条星形轮毂（在 X-Y 平面内绕轮轴 Z 排布）
   var spokeMat = new T.MeshStandardMaterial({ color: 0xbbbbbb, metalness: 0.6, roughness: 0.3 }); // exempt: wheel spoke
   for (var si = 0; si < 5; si++) {
     var spoke = new T.Mesh(new T.BoxGeometry(0.28, 0.035, 0.025), spokeMat);
-    spoke.rotation.z = Math.PI / 2;
-    spoke.rotation.x = (Math.PI * 2 / 5) * si;
+    spoke.rotation.z = (Math.PI * 2 / 5) * si;
     wg.add(spoke);
   }
   // 中心盖
   var cap = new T.Mesh(new T.CylinderGeometry(0.05, 0.05, 0.28, 12), hubMat);
-  cap.rotation.z = Math.PI / 2;
+  cap.rotation.x = Math.PI / 2;
   wg.add(cap);
   wg.userData.isWheel = true;
+  wg.userData.rollAxis = 'z';   // 滚动绕轮轴 Z（VehicleView 据此选 rotation.z）
   return wg;
 }
 
@@ -289,7 +292,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // cabin：车顶曲面（前挡风根→车顶→后挡风根）
   var cabin = new T.Mesh(_carGeom.cabin, cabinMat);
-  cabin.position.set(0.05, 1.15, 0); cabin.castShadow = true; g.add(cabin);
+  cabin.position.set(0.05, 1.12, 0); cabin.castShadow = true; g.add(cabin);
 
   // Windshield / Rear window：玻璃薄方块，贴在 body 与 cabin 接缝处
   var ws = new T.Mesh(_carGeom.windshield, glassMat);
@@ -298,17 +301,17 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   rw.position.set(-1.00, 1.00, 0); rw.rotation.z = 0.50; g.add(rw);
   // Side windows：贴在 cabin 侧面（cabin 宽 1.40，body 宽 1.86，玻璃 1.46 略宽于 cabin 露出）
   var sideWin = new T.Mesh(_carGeom.sideWindow, glassMat);
-  sideWin.position.set(0.02, 1.18, 0); g.add(sideWin);
+  sideWin.position.set(0.02, 1.15, 0); g.add(sideWin);
 
-  // ── 轮拱改用 TorusGeometry 半圆弧（不再是 Box）──
-  // TorusGeometry(radius=0.40, tube=0.06, arc=π) → 半圆，rotation.y=π/2 让圆环面对 X 轴
-  var archGeo = new T.TorusGeometry(0.40, 0.06, 8, 18, Math.PI);
+  // ── 轮拱 TorusGeometry 半圆弧：圆环在 X-Y 平面（车侧面），法线朝 Z，
+  //    arc=π 取上半圆罩住轮胎上沿。旧版 rotation.y 把圆环转到 Y-Z 平面，
+  //    轮拱横插进车身。z 贴车身侧面（半宽约 0.97），不外飘。
+  var archGeo = new T.TorusGeometry(0.42, 0.05, 8, 20, Math.PI);
   var archPositions = [
-    [1.35, 0.95], [1.35, -0.95], [-1.35, 0.95], [-1.35, -0.95]
+    [1.35, 0.97], [1.35, -0.97], [-1.35, 0.97], [-1.35, -0.97]
   ];
   for (var ai = 0; ai < 4; ai++) {
     var arch = new T.Mesh(archGeo, archMat);
-    arch.rotation.y = Math.PI / 2;  // 圆环从 X-Y 平面转到 Y-Z 平面，法线朝 X
     arch.position.set(archPositions[ai][0], 0.34, archPositions[ai][1]);
     g.add(arch);
   }
@@ -333,9 +336,9 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // Side mirrors
   var mL = new T.Mesh(_carGeom.mirror, bodyMat);
-  mL.position.set(1.02, 0.92, 0.98); g.add(mL);
+  mL.position.set(1.02, 0.92, 0.95); g.add(mL);
   var mR = new T.Mesh(_carGeom.mirror, bodyMat);
-  mR.position.set(1.02, 0.92, -0.98); g.add(mR);
+  mR.position.set(1.02, 0.92, -0.95); g.add(mR);
 
   // Door handles
   var dhL = new T.Mesh(_carGeom.doorHandle, chromeMat);
@@ -345,7 +348,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // Antenna
   var ant = new T.Mesh(_carGeom.antenna, chromeMat);
-  ant.position.set(-0.9, 1.4, 0.55); g.add(ant);
+  ant.position.set(-0.9, 1.36, 0); g.add(ant);
 
   // 自动驾驶小蓝灯 ×2（车尾左右，量产 ADS 指示灯，加大提高穿透性）
   var adsLightGeo = new T.CylinderGeometry(0.10, 0.12, 0.12, 12);
@@ -362,7 +365,10 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   // 转向绕各自轮心（kingpin.rotation.y，pivot 在轮心，不漂移），
   // 滚动在轮胎自身（rotation.x，cylinder axis=X）—— 两个独立自由度可同时进行，
   // 打方向时轮胎照常滚动（传动轴刚性带动），无需"锁滚动"规避冲突。
-  var axleX = 1.35, rearAxleX = -1.35, wheelY = 0.34, wheelZ = 0.95;
+  // wheelZ 0.89：胎宽 0.26，外侧面 1.02 微探出车身侧面（约 0.97），
+  // 轮胎在轮拱内可见又不外飘；车身是实心挤出、无轮舱挖空，完全齐平
+  // 反而把轮子埋进车身只剩拱线。
+  var axleX = 1.35, rearAxleX = -1.35, wheelY = 0.34, wheelZ = 0.89;
   var wheels = [];
   var frontAxle = new T.Group();
   frontAxle.position.set(axleX, wheelY, 0);

@@ -183,6 +183,13 @@ def existing_shard_files():
             for name in os.listdir(d):
                 if name.endswith(".json"):
                     found.add(os.path.join(d, name))
+    # showcase 根目录同样是生成物地盘：根下多余 .json（旧口径残留/手放的
+    # 杂文件）--check 必须报多余，生成时一并清理，不留口径外文件。
+    if os.path.isdir(OUT_DIR):
+        for name in os.listdir(OUT_DIR):
+            path = os.path.join(OUT_DIR, name)
+            if name.endswith(".json") and os.path.isfile(path):
+                found.add(path)
     if os.path.exists(INDEX_PATH):
         found.add(INDEX_PATH)
     return found

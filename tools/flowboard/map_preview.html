@@ -60,9 +60,11 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
     @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+    #msg-text { min-width: 0; }
     #msg-retry {
       display: none; border: 1px solid #30363d; background: #21262d; color: #e6edf3;
       padding: 5px 11px; border-radius: 7px; cursor: pointer;
+      white-space: nowrap; flex: none;
     }
     @media (max-width: 1100px) {
       #hud { top: 10px; left: 10px; max-width: calc(100vw - 20px); padding: 8px 10px; }
@@ -88,7 +90,7 @@
     <div id="legend" aria-label="图例">
       <span class="legend-item"><span class="swatch route"></span>选定路线（青色光带）</span>
       <span class="legend-item"><span class="swatch road"></span>道路</span>
-      <span class="legend-item"><span class="swatch building"></span>建筑（OSM 轮廓挤出）</span>
+      <span class="legend-item"><span class="swatch building"></span>建筑</span>
       <span class="legend-item"><span class="swatch ego"></span>取景中心（橙色圆环）</span>
     </div>
     <div id="msg" role="status" aria-live="polite">
@@ -100,6 +102,6 @@
   <script type="importmap">
     {"imports":{"three":"/tools/flowboard/vendor/three/three.module.js","three/addons/":"/tools/flowboard/vendor/three/jsm/"}}
   </script>
-  <script type="module" src="js/mapPreview.js?v=20261219f6"></script>
+  <script type="module" src="js/mapPreview.js?v=20261219r3"></script>
 </body>
 </html>

@@ -58,7 +58,12 @@ ok('preview zoom buttons for touch',
 ok('preview route highlight + focus ring drawn (legend matches picture)',
   previewJs.includes('drawRouteHighlight') && previewJs.includes('RingGeometry')
   && previewHtml.includes('青色光带') && previewHtml.includes('橙色圆环'));
-ok('preview fetch has timeout', previewJs.includes('fetchWithTimeout'));
+ok('preview fetch has timeout covering body', previewJs.includes('fetchJsonWithTimeout'));
+ok('preview topology fetch has timeout + retry entry',
+  previewJs.includes("'/api/topology'") && previewJs.includes('topologyError')
+  && previewJs.includes('地图已显示') && previewJs.includes('实时位置'));
+ok('preview route ribbon uses route elevation z',
+  previewJs.includes('z + 0.55') && previewJs.includes('focusZ + 0.7'));
 ok('preview retry rewires once (no reload)',
   !previewJs.includes('location.reload') && previewJs.includes('boot._wired'));
 
@@ -75,14 +80,24 @@ ok('preview retry rewires once (no reload)',
     map: { roads: new Array(2738), buildings: new Array(564) },
     renderCounts: { roads: 900, buildings: 300 },
   });
-  ok('meta 标注地图数据总量口径', meta.includes('道路 2738 条') && meta.includes('地图数据总量'));
-  ok('meta 标注画面渲染数', meta.includes('画面渲染 道路 900 条 / 建筑 300 栋'));
+  ok('meta 标注地图总量口径', meta.includes('地图里有 2738 条道路、564 栋建筑'));
+  ok('meta 标注画面显示数', meta.includes('画面中显示 900 条道路、300 栋建筑'));
+  ok('meta 路线名去黑话去重复段数',
+    routeDisplayName({ name: 'SUMO 主线（最长几何连接真实道路链，47 段）' }) === '主线路线'
+    && !meta.includes('SUMO'));
+  const meta47 = mapMetaText({
+    route: { id: 'main', name: 'SUMO 主线（最长几何连接真实道路链，47 段）',
+             road_chain: new Array(47) },
+    routeId: 'main', fellBack: false,
+    map: { roads: [1], buildings: [] }, renderCounts: null,
+  });
+  eq('meta 段数只报一次', (meta47.match(/47 段/g) || []).length, 1);
   ok('meta 回退明示', meta.includes('请求路线 nope 不存在，已回退首条'));
   const metaSame = mapMetaText({
     route: { id: 'x' }, routeId: 'x', fellBack: false,
     map: { roads: [1, 2], buildings: [] }, renderCounts: { roads: 2, buildings: 0 },
   });
-  ok('meta 渲染数一致时不重复报', !metaSame.includes('画面渲染') && !metaSame.includes('undefined'));
+  ok('meta 显示数一致时不重复报', !metaSame.includes('画面中显示') && !metaSame.includes('undefined'));
   ok('P 切换平移', shouldTogglePan({ key: 'p', targetTag: 'BODY' }));
   ok('Space 切换平移', shouldTogglePan({ key: ' ', targetTag: 'BODY' }));
   ok('repeat 不连切', !shouldTogglePan({ key: 'p', repeat: true, targetTag: 'BODY' }));
@@ -93,6 +108,12 @@ ok('preview retry rewires once (no reload)',
   const typeErr = humanMapError(new TypeError("Cannot read properties of undefined (reading 'roads')"), 'city_ring');
   ok('英文 TypeError 不原样上屏', !typeErr.includes('Cannot read') && typeErr.includes('city_ring'));
   ok('超时错误透传人话', humanMapError(new Error('地图接口超时（45s 未响应），可重试'), 'x').includes('超时'));
+  ok('Failed to fetch 转人话不误报数据格式',
+    humanMapError(new TypeError('Failed to fetch'), 'city_ring').includes('连不上地图服务'));
+  const nested = humanMapError(
+    new Error('地图加载失败（HTTP 500，请确认 flowmond 已启动）'), 'city_ring');
+  ok('失败文案不嵌套重复',
+    (nested.match(/加载失败/g) || []).length === 1 && nested.includes('HTTP 500'));
 }
 
 done();

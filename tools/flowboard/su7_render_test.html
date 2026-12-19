@@ -46,8 +46,9 @@
 </head>
 <body>
 <div id="bar">
-  <h1>SU7 程序化车模渲染测试</h1>
-  <p>utils.js <code>_buildSedan</code> 程序化 fallback 车模（非 glTF 授权资产）· 本地 vendor Three.js，离线可用 · 切换视角核对车身/车轮/灯光</p>
+  <h1>简易替身车模检查</h1>
+  <p>这是没有真实车模文件时用的简易替身车（不是小米 SU7 的真实模型），
+     用来检查车身、车轮和灯光位置对不对。点下面的按钮换角度看。</p>
   <div id="views" role="group" aria-label="视角"></div>
 </div>
 <div id="err" role="alert"></div>
@@ -66,21 +67,21 @@
   } catch (e) {
     const err = document.getElementById('err');
     err.style.display = 'block';
-    err.textContent = '车模模块加载失败（请确认页面经 flowmond/同仓静态服务托管，'
-      + 'vendor 与 js 路径可达）：' + (e && e.message ? e.message : e);
+    err.textContent = '车模没加载上：请确认页面是通过 flowmond 或同仓静态服务打开的，'
+      + '然后刷新重试。';
     console.error(e);
-    throw e;
+    // 不再 throw：错误卡已明示，pageerror 保持 0。
   }
 
   const VIEWS = {
-    front_three_quarter: { label: '前侧 3/4', pos: [7, 3.5, 9], look: [0, 0.6, 0] },
-    rear_three_quarter:  { label: '后侧 3/4', pos: [-7, 3.5, -9], look: [0, 0.6, 0] },
-    side:                { label: '侧面', pos: [0, 2, 13], look: [0, 0.6, 0] },
-    rear:                { label: '正后', pos: [-10, 2.5, 0.1], look: [0, 0.7, 0] },
-    top_front:           { label: '俯视前', pos: [4, 11, 6], look: [0, 0, 0] },
+    front_three_quarter: { label: '前侧 3/4', pos: [5.6, 2.6, 7.2], look: [0, 0.55, 0] },
+    rear_three_quarter:  { label: '后侧 3/4', pos: [-5.6, 2.6, -7.2], look: [0, 0.55, 0] },
+    side:                { label: '侧面', pos: [0, 1.6, 10.5], look: [0, 0.55, 0] },
+    rear:                { label: '正后', pos: [-8, 2.0, 0.1], look: [0, 0.6, 0] },
+    top_front:           { label: '俯视前', pos: [3.2, 9, 4.8], look: [0, 0, 0] },
   };
 
-  try {
+  if (_buildSedan) try {
     initCarMesh();
     const T = window.THREE;
     const canvas = document.getElementById('c');
@@ -91,6 +92,8 @@
     renderer.toneMappingExposure = 2.1;
     const scene = new T.Scene();
     scene.background = new T.Color(0x0d1117);
+    // 雾 + 大地面：地平线渐隐进背景，不再是 60m 平面硬切出一条直边。
+    scene.fog = new T.Fog(0x0d1117, 16, 70);
     const cam = new T.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
     scene.add(new T.AmbientLight(0xbfd4e6, 1.15));
     const dl = new T.DirectionalLight(0xffffff, 3.0);
@@ -107,7 +110,7 @@
     rim.position.set(0, 4, -10);
     scene.add(rim);
     const ground = new T.Mesh(
-      new T.PlaneGeometry(60, 60),
+      new T.CircleGeometry(90, 48),
       new T.MeshStandardMaterial({ color: 0x1a2431, roughness: 0.8, metalness: 0.1 }));
     ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
@@ -148,7 +151,14 @@
     // 兼容旧深链 #<view> 与自动化脚本的 __renderView(name)；
     // hashchange（手动改 URL / 前进后退）同步视角与按钮态。
     const setView = (name) => {
-      if (!VIEWS[name]) return;
+      if (!VIEWS[name]) {
+        // 非法 hash：按钮态与 URL 都回正到当前视角，不留对不上的状态。
+        viewsEl.querySelectorAll('button').forEach((b) =>
+          b.classList.toggle('active', b.dataset.view === current));
+        history.replaceState(null, '', '#' + current);
+        render();
+        return;
+      }
       current = name;
       viewsEl.querySelectorAll('button').forEach((b) =>
         b.classList.toggle('active', b.dataset.view === current));
@@ -160,6 +170,7 @@
     });
     const fromHash = location.hash.replace('#', '');
     if (VIEWS[fromHash]) current = fromHash;
+    else if (fromHash) history.replaceState(null, '', '#' + current);
     viewsEl.querySelectorAll('button').forEach((b) =>
       b.classList.toggle('active', b.dataset.view === current));
     resize();
@@ -167,7 +178,7 @@
   } catch (e) {
     const err = document.getElementById('err');
     err.style.display = 'block';
-    err.textContent = '渲染失败：' + (e.stack || e.message);
+    err.textContent = '车模没画出来：请确认浏览器已启用 WebGL 后刷新重试。';
     console.error(e);
   }
 </script>

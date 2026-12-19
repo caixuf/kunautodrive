@@ -5,10 +5,24 @@
  * 从 mapPreview.js 的 DOM 胶水里拆出来，门禁 vis_map_preview 直接断言。
  */
 
-/** 路线显示名：无 name 不出 undefined，回退到 id。 */
+/**
+ * 路线显示名（说人话）：数据里的名字带工程黑话与重复计数，如
+ * 「SUMO 主线（最长几何连接真实道路链，47 段）」→「主线路线」，
+ * 段数由 meta 统一报一次，名字里不再重复。无 name 回退到 id。
+ */
 export function routeDisplayName(route) {
   if (!route) return '无选定路线';
-  if (route.name) return String(route.name);
+  if (route.name) {
+    let name = String(route.name)
+      .replace(/（[^）]*）/g, '')
+      .replace(/\([^)]*\)/g, '')
+      .replace(/\bSUMO\b/gi, '')
+      .replace(/\d+\s*段/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (name === '主线') name = '主线路线';
+    if (name) return name;
+  }
   if (route.id) return `路线 ${route.id}`;
   return '未命名路线';
 }
@@ -32,11 +46,11 @@ export function mapMetaText({ route, routeId, fellBack, map, renderCounts }) {
   const buildingCount = map && Array.isArray(map.buildings) ? map.buildings.length : 0;
   const chain = route && Array.isArray(route.road_chain) ? route.road_chain.length : 0;
   let text = routeDisplayName(route)
-    + (chain ? ` · 路线 ${chain} 段` : '')
-    + ` · 道路 ${roadCount} 条 · 建筑 ${buildingCount} 栋（地图数据总量）`;
+    + (chain ? `（共 ${chain} 段）` : '')
+    + ` · 地图里有 ${roadCount} 条道路、${buildingCount} 栋建筑`;
   if (renderCounts
       && (renderCounts.roads !== roadCount || renderCounts.buildings !== buildingCount)) {
-    text += ` · 画面渲染 道路 ${renderCounts.roads} 条 / 建筑 ${renderCounts.buildings} 栋`;
+    text += `，画面中显示 ${renderCounts.roads} 条道路、${renderCounts.buildings} 栋建筑`;
   }
   if (fellBack && route) {
     text += ` · 请求路线 ${routeId} 不存在，已回退首条`;
@@ -60,14 +74,24 @@ export function shouldTogglePan(event) {
   return false;
 }
 
-/** 地图加载错误 → 人话（英文 TypeError 不原样上屏）。 */
+/**
+ * 地图加载错误 → 人话：英文原文（Failed to fetch / TypeError）不上屏，
+ * 已是完整中文句子的不嵌套包装（旧口径「加载失败（地图加载失败
+ * （HTTP 500…））」套娃）。
+ */
 export function humanMapError(error, mapId) {
   const msg = error && error.message ? String(error.message) : '';
   if (/超时/.test(msg)) return msg;
-  if (/HTTP \d+/.test(msg)) return `地图「${mapId}」加载失败（${msg}），请确认 flowmond 已启动后重试。`;
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
+    return `连不上地图服务，地图「${mapId}」没拉下来，请确认 flowmond 已启动后重试。`;
+  }
+  const http = /HTTP (\d+)/.exec(msg);
+  if (http) {
+    return `地图「${mapId}」加载失败（HTTP ${http[1]}），请确认 flowmond 已启动后重试。`;
+  }
+  if (msg && /[\u4e00-\u9fff]/.test(msg)) return msg;
   if (error instanceof TypeError || /Cannot read|undefined|null/.test(msg)) {
     return `地图「${mapId}」数据不完整或格式异常，无法预览；请确认地图文件完整后重试。`;
   }
-  if (msg && /[\u4e00-\u9fff]/.test(msg)) return msg;
   return `地图「${mapId}」加载失败，请确认 flowmond 已启动后重试。`;
 }

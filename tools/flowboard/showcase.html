@@ -147,7 +147,9 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
-  #msg-retry { display: none; }
+  #msg-text { min-width: 0; }
+  /* 重试按钮不许被长文案挤成竖排：不换行、不收缩 */
+  #msg-retry { display: none; white-space: nowrap; flex: none; }
   #showcase-warn {
     position: absolute; top: 12px; right: 14px; z-index: 7; display: none;
     align-items: center; gap: 9px; max-width: min(460px, calc(100vw - 28px));
@@ -241,7 +243,7 @@
     </div>
   </div>
   <script type="module" src="/tools/flowboard/js/bootstrap.js"></script>
-  <script type="module" src="/tools/flowboard/js/showcase/main.js?v=20261219f5"></script>
+  <script type="module" src="/tools/flowboard/js/showcase/main.js?v=20261219r3"></script>
   <script>
     (function () {
       const toggle = (force) => {

@@ -94,6 +94,7 @@
       .hover\:bg-primary\/20:hover { background-color: rgba(31,111,235,.22); }
       .hover\:text-primary:hover { color: var(--road-primary); }
       .transition-colors { transition: background-color .15s, color .15s; }
+      .lane-btn { cursor: pointer; }
       .transition-transform { transition: transform .15s; }
       button { font: inherit; cursor: pointer; }
       button:focus-visible, input:focus-visible { outline: 2px solid var(--road-primary); outline-offset: 1px; }
@@ -185,37 +186,63 @@
       }
     </style>
 
-    <script type="importmap">
-    {
-      "imports": {
-        "three": "../tools/flowboard/vendor/three/three.module.js",
-        "three/addons/": "../tools/flowboard/vendor/three/jsm/"
-      }
-    }
-    </script>
 
     <div id="scene-err" role="alert" style="display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:20;max-width:min(80ch,calc(100vw - 32px));background:rgba(13,17,23,.95);color:#ffa198;border:1px solid rgba(248,81,73,.5);border-radius:10px;padding:13px 18px;font-size:13px;line-height:1.6"></div>
     <script type="module">
-    // 相对 importmap（../tools/...）在同仓托管时成立；docs 独立托管（无 tools/）
-    // 时先兜底绝对路径 /tools/...，都失败则明示错误卡，不白屏假死。
+    // 加载方式（兜底必须真成立）：不用 importmap——旧口径相对 importmap
+    // 把裸说明符 three 钉死在 ../tools/...，docs 独立托管时即使绝对路径
+    // 的 OrbitControls.js 拉到了，它内部 import 'three' 仍被 importmap
+    // 解析回相对路径 404，兜底形同虚设。现按候选基址逐个尝试：
+    // 先相对 ../tools/...（同仓托管），再绝对 /tools/...（docs 独立托管
+    // 但根目录有 tools/）；OrbitControls 源码拉回后把 from 'three'
+    // 改写成已加载成功的那份 three 的绝对 URL，再经 Blob 导入，
+    // 不依赖任何裸说明符解析。都失败则明示错误卡，不白屏、不 throw。
     let THREE;
     let OrbitControls;
-    try {
-      THREE = await import('three');
-      ({ OrbitControls } = await import('three/addons/controls/OrbitControls.js'));
-    } catch (e1) {
-      try {
-        THREE = await import('/tools/flowboard/vendor/three/three.module.js');
-        ({ OrbitControls } = await import('/tools/flowboard/vendor/three/jsm/controls/OrbitControls.js'));
-      } catch (e2) {
-        const el = document.getElementById('scene-err');
-        el.style.display = 'block';
-        el.textContent = '3D 引擎加载失败：本页需要同仓 tools/flowboard/vendor 下的 Three.js。'
-          + '若 docs 站点独立托管，请把 vendor 一并部署或改走同仓静态服务。('
-          + (e2 && e2.message ? e2.message : e2) + ')';
-        console.error(e2);
-        throw e2;
+    async function loadThree() {
+      const bases = ['../tools/flowboard/vendor/three/',
+                     '/tools/flowboard/vendor/three/'];
+      let lastErr = null;
+      for (let i = 0; i < bases.length; i++) {
+        const base = bases[i];
+        try {
+          // 第二次尝试加查询串绕开模块缓存：相对与绝对解析到同一 URL 时，
+          // 首次 import 失败会被浏览器缓存，同 URL 重试根本不发请求。
+          const bust = i > 0 ? '?kun_fallback=1' : '';
+          const threeUrl = new URL(base + 'three.module.js', location.href).href + bust;
+          const three = await import(threeUrl);
+          const ocUrl = new URL(base + 'jsm/controls/OrbitControls.js',
+                                location.href).href + bust;
+          const res = await fetch(ocUrl);
+          if (!res.ok) throw new Error('OrbitControls HTTP ' + res.status);
+          const src = (await res.text())
+            .replace(/from\s*(['"])three\1/g, "from '" + threeUrl + "'");
+          const blobUrl = URL.createObjectURL(
+            new Blob([src], { type: 'text/javascript' }));
+          try {
+            ({ OrbitControls } = await import(blobUrl));
+          } finally {
+            URL.revokeObjectURL(blobUrl);
+          }
+          THREE = three;
+          return;
+        } catch (e) {
+          lastErr = e;
+          THREE = undefined;
+          OrbitControls = undefined;
+        }
       }
+      throw lastErr;
+    }
+    try {
+      await loadThree();
+    } catch (e) {
+      const el = document.getElementById('scene-err');
+      el.style.display = 'block';
+      el.textContent = '3D 引擎没加载上：本页需要同仓 tools/flowboard/vendor 下的 Three.js。'
+        + '若 docs 站点独立托管，请把 vendor 一并部署或改走同仓静态服务，然后刷新重试。';
+      console.error(e);
+      // 不再 throw：错误卡已明示，pageerror 保持 0。
     }
 
     let scene, camera, renderer, controls;
@@ -228,8 +255,8 @@
     let autoRotate = false;
 
     const LANE_W = 2; // 每车道宽度
-    const defaultCameraPos = new THREE.Vector3(55, 35, 85);
-    const defaultTarget = new THREE.Vector3(0, 4, 15);
+    const defaultCameraPos = THREE ? new THREE.Vector3(55, 35, 85) : null;
+    const defaultTarget = THREE ? new THREE.Vector3(0, 4, 15) : null;
 
     let frameCount = 0;
     let lastTime = performance.now();
@@ -259,8 +286,7 @@
       MAT.curb = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.8 });
     }
 
-    init();
-    animate();
+    if (THREE && OrbitControls) { init(); animate(); }
 
     function init() {
       initMaterials();

@@ -1,7 +1,7 @@
 import './bootstrap.js';
 import { init3DScene, resize3D, update3D, setCameraMode, resetMapView, setOrbitLeftAction, togglePerfOverlay, scene3d } from './vis/main.js';
-import { pickRoute, mapMetaText, shouldTogglePan, humanMapError } from './mapPreviewModel.js';
-import { fetchWithTimeout } from './showcase/showcaseModel.js';
+import { pickRoute, mapMetaText, shouldTogglePan, humanMapError } from './mapPreviewModel.js?v=20261219r3';
+import { fetchJsonWithTimeout, humanFetchError } from './showcase/showcaseModel.js?v=20261219r3';
 import { SCENE } from './vis/theme/tokens.js';
 import { headingBetweenPoints, worldToThree } from './vis/math/Coord.js';
 import { selectRoadsForPreview, selectBuildingsForPreview, isInternalRoad } from './vis/model/MapData.js';
@@ -356,7 +356,7 @@ function toTopo(map, routes, routeId) {
       map_view_target_z: egoPose.z,
       route_anchor_x: first[0],
       route_anchor_y: first[1]},
-    trajectory_path: routePath.map((point) => [point[0], point[1], 0]),
+    trajectory_path: routePath.map((point) => [point[0], point[1], point[2] || 0]),
     entities: [],
   }}};
 }
@@ -392,7 +392,9 @@ function drawRouteHighlight(routePath, focus) {
       dx /= len; dy /= len;
       const [lx, , lz] = worldToThree(pts[i][0] - dy * halfW, pts[i][1] + dx * halfW, 0);
       const [rx, , rz] = worldToThree(pts[i][0] + dy * halfW, pts[i][1] - dx * halfW, 0);
-      positions.push(lx, 0.55, lz, rx, 0.55, rz);
+      // 高程跟路线走：高架段光带贴在桥面上方，不被桥面遮住；无 z 回退地面 0.55。
+      const z = Number.isFinite(Number(pts[i][2])) ? Number(pts[i][2]) : 0;
+      positions.push(lx, z + 0.55, lz, rx, z + 0.55, rz);
       if (i > 0) {
         const a = (i - 1) * 2;
         indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
@@ -417,14 +419,15 @@ function drawRouteHighlight(routePath, focus) {
         depthWrite: false, side: THREE.DoubleSide,
       }));
     ring.rotation.x = -Math.PI / 2;
-    ring.position.set(fx, 0.7, fz);
+    const focusZ = Number.isFinite(Number(focus.z)) ? Number(focus.z) : 0;
+    ring.position.set(fx, focusZ + 0.7, fz);
     ring.renderOrder = 41;
     group.add(ring);
     const dot = new THREE.Mesh(
       new THREE.CircleGeometry(1.6, 24),
       new THREE.MeshBasicMaterial({ color: SCENE.cutinChevron, depthWrite: false, side: THREE.DoubleSide }));
     dot.rotation.x = -Math.PI / 2;
-    dot.position.set(fx, 0.7, fz);
+    dot.position.set(fx, focusZ + 0.7, fz);
     dot.renderOrder = 41;
     group.add(dot);
   }
@@ -493,20 +496,20 @@ async function boot() {
       }
       initOrbitModeSwitch(hint, panBtn);
     }
-    setMsg('加载地图 ' + mapId + '（经 /api/map/preview）…', false);
-    const response = await fetchWithTimeout(fetch, '/api/map/preview', {
+    setMsg('加载地图 ' + mapId + '…', false);
+    // 超时覆盖 body 读完（与展厅共用 fetchJsonWithTimeout）：慢滴/半开
+    // 响应同样被 abort，不会把加载卡永久钉住。
+    const result = await fetchJsonWithTimeout(fetch, '/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    }, 45000, '地图接口');
-    let result = null;
-    try { result = await response.json(); } catch (_) { /* 非 JSON 响应走下面统一报错 */ }
-    if (!response.ok || !result || !result.ok) {
-      throw new Error((result && result.error) || ('地图加载失败（HTTP ' + response.status + '，请确认 flowmond 已启动）'));
+    }, 45000, '地图');
+    if (!result || !result.ok) {
+      throw new Error((result && result.error) || '地图加载失败，请确认 flowmond 已启动后重试。');
     }
     if (!result.map || !Array.isArray(result.map.roads)) {
-      throw new Error(`地图「${mapId}」数据为空或格式异常（缺 roads），无法预览；请确认地图文件完整后重试。`);
+      throw new Error(`地图「${mapId}」数据为空或格式异常，无法预览；请确认地图文件完整后重试。`);
     }
     const availableRoutes = result.routes && Array.isArray(result.routes.routes) ? result.routes.routes : [];
     const { route, fellBack } = pickRoute(availableRoutes, routeId);
@@ -518,11 +521,13 @@ async function boot() {
         renderCounts: topo._previewCounts,
       });
     }
+    let topologyError = null;
     if (params.get('topology') === '1') {
       try {
-        const topoResp = await fetch('/api/topology', { cache: 'no-store' });
-        if (topoResp.ok) {
-          const topoData = await topoResp.json();
+        // 同样带超时（body 读完为止）：接口挂起时不能把整页钉在加载卡上。
+        const topoData = await fetchJsonWithTimeout(fetch, '/api/topology',
+          { cache: 'no-store' }, 15000, '实时位置');
+        if (topoData) {
           const simScene = topoData && topoData.metrics && topoData.metrics.scene;
           if (simScene) {
             if (simScene.ego) {
@@ -558,6 +563,7 @@ async function boot() {
           }
         }
       } catch (err) {
+        topologyError = err;
         console.warn('[map-preview] topology overlay load failed:', err);
       }
     }
@@ -565,12 +571,20 @@ async function boot() {
     const ego = topo.metrics.scene.ego;
     drawRouteHighlight(topo._previewRoutePath, {
       x: ego.map_view_target_x, y: ego.map_view_target_y,
+      z: ego.map_view_target_z,
     });
     const cameraMode = params.get('mode') || 'orbit';
     setCameraMode(cameraMode);
     resetMapView();
     resize3D();
-    setMsg('', false);
+    if (topologyError) {
+      // 地图本身已正常显示，只明示实时位置没拉到，并给重试入口，
+      // 不永停加载卡、也不假装全部成功。
+      setMsg('地图已显示，但' + humanFetchError(topologyError, '实时位置')
+        + '。可点重试重新拉取。', true);
+    } else {
+      setMsg('', false);
+    }
   } catch (error) {
     setMsg(`预览失败：${humanMapError(error, mapId)}`, true);
     if (meta) meta.textContent = '地图数据未加载，3D 区为空。修复后点重试。';

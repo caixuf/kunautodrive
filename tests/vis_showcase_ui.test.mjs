@@ -16,7 +16,8 @@ import {
   createEnvState, envFromScene, envFromUser, envResetToScene, envPayload,
   formatBytes, shardUrl, parseIndex, filterScenarios, findSceneIndex,
   sceneMetaText, modelLoadState, modelChipText, mapFileState,
-  shardMatchesEntry, fetchWithTimeout, splitDescription,
+  shardMatchesEntry, fetchWithTimeout, fetchJsonWithTimeout, humanFetchError,
+  splitDescription,
 } from '../tools/flowboard/js/showcase/showcaseModel.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -69,6 +70,16 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   ok('重复条目如实报数', /重复条目/.test(dupParsed.error || ''));
   const countParsed = parseIndex({ count: 99, scenarios: [good] });
   ok('count 与实际不一致报错', /count=99/.test(countParsed.error || ''));
+  ok('count 非数字报错', /count 不是数字/.test(
+    parseIndex({ count: '51', scenarios: [good] }).error || ''));
+  ok('count 为 null 报错', /count 不是数字/.test(
+    parseIndex({ count: null, scenarios: [good] }).error || ''));
+  const badRef = parseIndex({ count: 2, scenarios: [
+    good, { file: 'scenarios/b.json', shard: 'scenes/b.json', map_ref: '../etc/passwd.json' }] });
+  eq('非法 map_ref 条目跳过', badRef.entries.length, 1);
+  ok('非法 map_ref 如实报数', /地图引用不合法/.test(badRef.error || ''));
+  eq('合法 map_ref 保留', parseIndex({ scenarios: [
+    { ...good, map_ref: 'maps/city_grid.json' }] }).entries.length, 1);
   const entries = [
     { file: 'scenarios/straight_road.json', name: 'straight_road' },
     { file: 'scenarios/osm_munich.json', name: 'osm_munich' },
@@ -103,11 +114,29 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   eq('关键模型提前全挂不等超时',
     modelLoadState({ ready: false, loaded: [], failed: ['su7', 'sedan'] }, 100), 'degraded');
   eq('空状态按加载中', modelLoadState(null, 0), 'loading');
-  // R1 硬伤回归：关键模型已 loaded、整体未 ready、已超时 → 绝不判降级/蓝方块。
-  eq('su7 已加载+未ready+超时判 ready（硬伤回归）',
-    modelLoadState({ ready: false, loaded: ['su7'], failed: [] }, 99999), 'ready');
-  eq('sedan 已加载+超时判 ready',
-    modelLoadState({ ready: false, loaded: ['sedan'], failed: [] }, 99999), 'ready');
+  // R1 硬伤回归：关键模型已 loaded、整体未 ready → 绝不判降级/蓝方块。
+  // R2 竞态：未 ready 且未超时判非终态 pending（调用方继续轮询），
+  // 其余模型挂起超时判 partial，不再假 ready 停轮询。
+  eq('su7 已加载+未ready+未超时判 pending 非终态',
+    modelLoadState({ ready: false, loaded: ['su7'], failed: [],
+                     pending: ['sedan', 'truck', 'suv', 'pedestrian'] }, 1000), 'pending');
+  eq('su7 已加载+未ready+超时判 partial（其余挂起）',
+    modelLoadState({ ready: false, loaded: ['su7'], failed: [] }, 99999), 'partial');
+  eq('sedan 已加载+超时判 partial',
+    modelLoadState({ ready: false, loaded: ['sedan'], failed: [] }, 99999), 'partial');
+  eq('pending 随后 truck 失败判 partial',
+    modelLoadState({ ready: true, loaded: ['su7', 'sedan', 'suv', 'pedestrian'],
+                     failed: ['truck'], pending: [] }, 2000), 'partial');
+  eq('su7 在+sedan 失败并入 partial 不静默',
+    modelLoadState({ ready: true, loaded: ['su7', 'truck'],
+                     failed: ['sedan'], pending: [] }, 500), 'partial');
+  ok('partial 文案点名轿车',
+    modelChipText('partial', { ready: true, failed: ['sedan'] }).includes('轿车'));
+  ok('挂起 partial 文案点名未完成模型',
+    modelChipText('partial', { ready: false, loaded: ['su7'], failed: [],
+                               pending: ['truck'] }).includes('卡车')
+    && modelChipText('partial', { ready: false, loaded: ['su7'], failed: [],
+                                  pending: ['truck'] }).includes('仍未加载完成'));
   eq('关键在+非关键失败判 partial',
     modelLoadState({ ready: true, loaded: ['su7', 'sedan'], failed: ['truck', 'pedestrian'] }, 500), 'partial');
   ok('partial 文案不宣称蓝方块',
@@ -135,6 +164,13 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   const split = splitDescription('综合直路场景：双向 4 车道。NPC 用旧格式世界坐标，flowsim 投影。');
   eq('说明首句作摘要', split.summary, '综合直路场景：双向 4 车道。');
   ok('工程细节折叠', split.detail.includes('flowsim'));
+  const single = splitDescription(
+    '综合直路+S弯场景：3000m 双向 4 车道，前 350m/后 700m 直道（两端物理掉头），'
+    + '中段缓 S 弯（峰值横向约 ±35m，min R≳500m）。');
+  ok('单句超长摘要去工程参数括号',
+    !single.summary.includes('min R') && !single.summary.includes('两端物理掉头')
+    && single.summary.includes('双向 4 车道'));
+  ok('单句原文整段进 detail', single.detail.includes('min R'));
 }
 {
   // fetch 超时：挂起的 fetch 必须被 abort 并报人话，不锁死重试。
@@ -146,6 +182,39 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   let timeoutErr = null;
   try { await fetchWithTimeout(hanging, '/x', {}, 30, '场景分片'); } catch (e) { timeoutErr = e; }
   ok('fetch 挂起超时报错', !!timeoutErr && /超时/.test(timeoutErr.message));
+  // 负例：响应头立刻到、body 慢滴/半开永不结束 → 超时必须覆盖 body，
+  // 否则 Promise 缓存锁死、重试重拉不了。
+  const slowDrip = (url, opts) => Promise.resolve({
+    ok: true, status: 200,
+    headers: { get: () => null },
+    body: { getReader: () => ({ read: () => new Promise((_, reject) => {
+      opts.signal.addEventListener('abort', () => {
+        const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+      });
+    }) }) },
+    json: () => new Promise((_, reject) => {
+      opts.signal.addEventListener('abort', () => {
+        const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+      });
+    }),
+  });
+  let dripErr = null;
+  try {
+    await fetchJsonWithTimeout(slowDrip, '/x', {}, 30, '地图分片', () => {}, 100);
+  } catch (e) { dripErr = e; }
+  ok('body 慢滴(reader)超时报错不锁死', !!dripErr && /超时/.test(dripErr.message));
+  let jsonErr = null;
+  try { await fetchJsonWithTimeout(slowDrip, '/x', {}, 30, '场景分片'); }
+  catch (e) { jsonErr = e; }
+  ok('body 半开(json)超时报错不锁死', !!jsonErr && /超时/.test(jsonErr.message));
+  const goodJson = () => Promise.resolve({
+    ok: true, status: 200, headers: { get: () => null },
+    json: async () => ({ hello: 1 }),
+  });
+  eq('正常 json 读完返回', (await fetchJsonWithTimeout(goodJson, '/x', {}, 1000, 'x')).hello, 1);
+  ok('Failed to fetch 转人话不上屏英文',
+    !humanFetchError(new TypeError('Failed to fetch'), '场景数据').includes('Failed')
+    && humanFetchError(new TypeError('Failed to fetch'), '场景数据').includes('连不上服务'));
 }
 
 // ── 5. 分片结构契约（真实生成物）──
@@ -227,6 +296,29 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   const weird = probe('somewhere/else.json');
   ok('生成器拒绝异形 map_file 路径', weird.status !== 0
     && /路径异常/.test(weird.stderr + weird.stdout));
+  // --check 必须查 showcase 根多余 json：existing_shard_files 含根目录
+  // .json，多余文件才会进 stale 列表被 --check 报出。
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'showcase-root-'));
+    fs.mkdirSync(path.join(dir, 'scenes'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'maps'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'index.json'), '{}');
+    fs.writeFileSync(path.join(dir, 'stray.json'), '{}');
+    const code = [
+      'import importlib.util',
+      `spec = importlib.util.spec_from_file_location("bs", ${JSON.stringify(path.join(REPO, 'tools/build_showcase.py'))})`,
+      'bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)',
+      `bs.OUT_DIR = ${JSON.stringify(dir)}`,
+      `bs.SCENES_DIR = ${JSON.stringify(path.join(dir, 'scenes'))}`,
+      `bs.MAPS_DIR = ${JSON.stringify(path.join(dir, 'maps'))}`,
+      `bs.INDEX_PATH = ${JSON.stringify(path.join(dir, 'index.json'))}`,
+      'import os; print(sorted(os.path.basename(p) for p in bs.existing_shard_files()))',
+    ].join('\n');
+    const r = spawnSync('python3', ['-c', code], { encoding: 'utf-8', timeout: 60000 });
+    fs.rmSync(dir, { recursive: true, force: true });
+    ok('--check 覆盖 showcase 根多余 json', r.status === 0
+      && r.stdout.includes('stray.json'));
+  }
 }
 
 // ── 6. 页面契约（静态检查，防回潮）──
@@ -256,9 +348,13 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
     'docs/scene.html': docsScene,
     'vehicle_lab.html': vehicleLab,
   };
+  const cdnRe = /(?:src|href)\s*=\s*["']https?:\/\/|(?:import|fetch)\s*\(\s*["']https?:\/\//;
+  ok('CDN 契约正则覆盖单引号外链',
+    cdnRe.test("<script src='https://evil.example/x.js'>")
+    && cdnRe.test("await import('https://evil.example/x.js')"));
   for (const [name, html] of Object.entries(pages)) {
     ok(`${name} 无外链 CDN 资源`,
-      !/(?:src|href)\s*=\s*"https?:\/\//.test(html)
+      !cdnRe.test(html)
       && !/unpkg\.com|cdn\.jsdelivr|cdn\.tailwindcss|tailwindcss\.com|lucide/.test(
         html.replace(/<!--[^]*?-->/g, '').replace(/\/\/[^\n]*/g, '')));
   }
@@ -271,10 +367,14 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
     for (const m of docsScene.matchAll(/classList\.(?:add|remove|toggle)\('([^']+)'/g)) {
       used.add(m[1]);
     }
+    // 只在 <style> 块里查定义：JS 里的 querySelectorAll('.lane-btn')
+    // 不是 CSS 定义，旧口径全文 includes 会假阳性放过缺失类。
+    const styleText = [...docsScene.matchAll(/<style[^>]*>([^]*?)<\/style>/g)]
+      .map((m) => m[1]).join('\n');
     const missing = [...used].filter((c) => {
       // CSS 选择器里特殊字符带字面反斜杠（如 .left-1\/2），按字符串查。
       const esc = c.replace(/[^a-zA-Z0-9_-]/g, (ch) => '\\' + ch);
-      return !docsScene.includes('.' + esc) && !docsScene.includes('.' + c);
+      return !styleText.includes('.' + esc) && !styleText.includes('.' + c);
     });
     eq('docs/scene 工具类全覆盖（缺失: ' + missing.join(',') + '）', missing.length, 0);
     ok('docs/scene 含 bg-muted-foreground/text-primary-foreground 定义',
@@ -289,6 +389,16 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   ok('SU7 页动态 import 失败出错误卡 + hashchange 同步',
     su7.includes("await import('/tools/flowboard/js/utils.js')")
     && su7.includes('hashchange'));
+  ok('SU7/docs 错误卡后不 throw（pageerror 0 口径）',
+    !su7.includes('throw e') && !docsScene.includes('throw e2'));
+  ok('docs/scene 无 importmap 裸说明符钉死、兜底改写 three 引用',
+    !docsScene.includes('type="importmap"')
+    && docsScene.includes('from \'" + threeUrl'));
+  ok('展厅失败卡重试按钮 nowrap 不竖排',
+    showcaseHtml.includes('#msg-retry') && showcaseHtml.includes('white-space: nowrap'));
+  ok('vehicle_lab 车体放大口径 + 车头标识 + 公式不折行',
+    vehicleLab.includes('/ 13') && vehicleLab.includes('车头')
+    && vehicleLab.includes('white-space: pre;'));
 }
 
 done();

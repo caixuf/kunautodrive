@@ -712,7 +712,7 @@ function _setSu7LightMeshSideMaterials(meshes, side, intensity, colorHex) {
  * 转向 rotation.y 绕轴心自转（不再画弧线），滚动 rotation.z 绕轮轴自转。
  *
  * wheel.userData.rollAxis = 'z' 标记 GLTF 车轮的滚动轴，VehicleView.js 据此选
- * rotation.z（GLTF，cylinder axis=Z）或 rotation.x（程序化 _buildSedan，cylinder axis=X）。
+ * rotation.z（GLTF 与程序化 _buildSedan 同为 cylinder axis=Z，rollAxis='z'）。
  */
 function _buildVehicleFromGltf(name, gltf) {
   var group = new THREE.Group();
@@ -757,7 +757,7 @@ function _buildVehicleFromGltf(name, gltf) {
       else if (c.userData && c.userData.wheelAxle) axleWheels.push(c);
     });
     // 标记 GLTF 车轮滚动轴 = Z（cylinder axis=Z），VehicleView.js 据此用 rotation.z 滚动。
-    // 程序化 _buildSedan 的车轮没有此标记，默认走 rotation.x（cylinder axis=X）。
+    // 程序化 _buildSedan 的车轮同样带 rollAxis='z' 标记。
     [fl, fr, rl, rr].forEach(function(w) {
       if (w) {
         if (!w.userData) w.userData = {};
@@ -871,17 +871,21 @@ export function initModelCache() {
 /**
  * 只读模型缓存状态（F5-C1 降级提示用）：页面据此区分「模型加载中」
  * 与「模型加载失败、当前简模占位」，不再让蓝方块无声退化。
- * @returns {{ready: boolean, loaded: string[], failed: string[]}}
+ * @returns {{ready: boolean, loaded: string[], failed: string[], pending: string[]}}
+ * pending = 还没出结果的模型（未 ready 时非空）：调用方据此区分
+ * 「还在加载」与「已失败」，关键模型先到、其余挂起时也能报 partial。
  */
 export function modelCacheStatus() {
   var loaded = [];
   var failed = [];
+  var pending = [];
   for (var i = 0; i < MODEL_NAMES.length; i++) {
     var name = MODEL_NAMES[i];
     if (_cache[name]) loaded.push(name);
     else if (_ready) failed.push(name);
+    else pending.push(name);
   }
-  return { ready: _ready, loaded: loaded, failed: failed };
+  return { ready: _ready, loaded: loaded, failed: failed, pending: pending };
 }
 
 /**

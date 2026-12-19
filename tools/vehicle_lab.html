@@ -35,9 +35,11 @@
     border-bottom-width: 2px; border-radius: 4px; margin-right: 3px; font-size: 11.5px;
   }
   .formula {
-    font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #9aa7b4;
+    font-family: ui-monospace, Consolas, monospace; font-size: 10px; color: #9aa7b4;
     background: #0d1117; border: 1px solid #21262d; border-radius: 7px;
-    padding: 9px 11px; white-space: pre-wrap; margin-top: 6px;
+    padding: 9px 8px; margin-top: 6px;
+    /* 公式整行呈现，不腰斩换行；实在放不下横向滚动而不是折断表达式 */
+    white-space: pre; overflow-x: auto;
   }
   button {
     background: #21262d; color: #e6edf3; border: 1px solid #30363d;
@@ -61,7 +63,7 @@
     }
     #panel h2 { margin-bottom: 6px; }
     .row { margin: 4px 0; }
-    .formula { font-size: 10.5px; }
+    .formula { font-size: 10px; }
   }
 </style>
 </head>
@@ -93,8 +95,8 @@
     <summary class="row" style="cursor:pointer"><b>公式（与后端 step_bicycle 完全一致）</b></summary>
     <div class="formula">yaw_rate = (v/wb)·tan(steer)
 heading += yaw_rate·dt
-x += v·cos(h)·dt − hw·sin(h)·yaw_rate·dt
-y += v·sin(h)·dt + hw·cos(h)·yaw_rate·dt
+x += (v·cos h − hw·sin h·yaw_rate)·dt
+y += (v·sin h + hw·cos h·yaw_rate)·dt
 （中心参考 + 后轴无侧滑切向项）</div>
     </details>
   </div>
@@ -127,8 +129,9 @@ function resizeCanvas() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   cv.dataset.cssW = rect.width;
   cv.dataset.cssH = rect.height;
-  // 车长 4.6m：短边约 26m 视野时车体占屏比例合适；小窗不低于 12、大屏封顶 30。
-  SCALE = Math.max(12, Math.min(36, Math.min(rect.width, rect.height) / 24));
+  // 视高口径收窄：短边约 13m 视野（旧 24m 车体太小），车长 4.6m 在
+  // 全屏约 300px、小窗约 120px，都明显看得清；封顶 68 防大屏过头。
+  SCALE = Math.max(18, Math.min(68, Math.min(rect.width, rect.height) / 13));
 }
 window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
@@ -208,16 +211,34 @@ function drawCar() {
   wheel(-(CAR_LEN / 2 - 0.6), -wy, 0);        // 后左
   wheel(-(CAR_LEN / 2 - 0.6), wy, 0);         // 后右
 
-  /* 车头标记 */
+  /* 前挡风斜面（车舱前沿）+ 双大灯，进一步区分车头 */
+  ctx.fillStyle = '#1d4e79';
+  ctx.fillRect(1.1 * SCALE, -CAR_WID / 2 * SCALE + 3, 0.35 * SCALE, CAR_WID * SCALE - 6);
+  ctx.fillStyle = '#ffe9a8';
+  const hl = Math.max(3, 0.12 * SCALE);
+  ctx.fillRect(CAR_LEN / 2 * SCALE - hl, -CAR_WID / 2 * SCALE + 4, hl, hl * 1.6);
+  ctx.fillRect(CAR_LEN / 2 * SCALE - hl, CAR_WID / 2 * SCALE - 4 - hl * 1.6, hl, hl * 1.6);
+  /* 车头方向明确标识：车鼻外绿色三角箭头指向行进方向 + 「车头」字样 */
   ctx.fillStyle = '#3fb950';
-  ctx.fillRect(CAR_LEN / 2 * SCALE - 2, -4, 4, 8);
+  const noseX = CAR_LEN / 2 * SCALE;
+  const arrow = Math.max(10, 0.32 * SCALE);
+  ctx.beginPath();
+  ctx.moveTo(noseX + 4 + arrow, 0);
+  ctx.lineTo(noseX + 4, -arrow * 0.55);
+  ctx.lineTo(noseX + 4, arrow * 0.55);
+  ctx.closePath();
+  ctx.fill();
+  ctx.font = '600 ' + Math.max(11, Math.round(0.3 * SCALE)) + 'px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('车头', noseX + 8 + arrow, 0);
   ctx.restore();
 }
 
 function drawGrid() {
   const w = Number(cv.dataset.cssW), h = Number(cv.dataset.cssH);
   const [cx, cy] = camCenter();
-  const stepM = SCALE >= 24 ? 5 : 10;   // 网格随缩放适配，跟随镜头时按世界坐标对齐滚动
+  const stepM = SCALE >= 48 ? 2.5 : (SCALE >= 24 ? 5 : 10);   // 网格随缩放适配，跟随镜头时按世界坐标对齐滚动
   const x0 = Math.floor((cx - w / 2 / SCALE) / stepM) * stepM;
   const x1 = cx + w / 2 / SCALE;
   const y0 = Math.floor((cy - h / 2 / SCALE) / stepM) * stepM;
