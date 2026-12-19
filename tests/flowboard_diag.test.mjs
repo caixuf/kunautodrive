@@ -17,7 +17,7 @@ import {
   normalizeLevel, toastDurationMs, freshnessDiag, freshnessNote,
   formatDetailValue, nodeDetailModel, npcDetailModel,
   createDiagCenter, formatClock, matchThreadNode,
-  sourceLabelZh, humanizeDetail,
+  sourceLabelZh, humanizeDetail, copyDiagText, formatFixed,
 } from '../tools/flowboard/js/diag.js';
 import { readFileSync } from 'node:fs';
 import { ok, eq, done } from './test-utils.mjs';
@@ -453,9 +453,9 @@ eq('人话 timeout', humanizeDetail('Request timeout after 5000ms'),
   '请求已取消或超时');
 eq('人话 HTTP 长串', humanizeDetail('HTTP 503 Service Unavailable'),
   '接口返回 HTTP 503');
-eq('中文为主不误伤 timestamp',
+eq('中文为主 timestamp 人话（R4）',
   humanizeDetail('数据年龄超阈值 · timestamp 已过期'),
-  '数据年龄超阈值 · timestamp 已过期');
+  '数据年龄超阈值 · 数据时刻已过期（后端数据停滞）');
 eq('中文 SSE 注记原样', humanizeDetail('SSE 断开，2秒后重连'),
   'SSE 断开，2秒后重连');
 ok('长英文通用摘要不糊脸',
@@ -567,5 +567,109 @@ ok('_perfInt 拒 bool/null/对象守卫在位',
   /function _perfInt\(v\) \{[^}]*typeof v === 'boolean'/.test(appSrc));
 ok('_perfInt 拒空串守卫在位',
   /function _perfInt\(v\) \{[\s\S]{0,300}v\.trim\(\) === ''/.test(appSrc));
+
+
+// ── R4 必须改 ──
+// 1 同来源同文案不同 key 合并，计数/行数对账，别名 resolve
+var cm = createDiagCenter();
+cm.report({ level: 'warn', source: 'training', key: 'training-status',
+  message: '训练状态接口离线', detail: 'Failed to fetch',
+  toast: false, persistent: true, now: 0 });
+cm.report({ level: 'warn', source: 'training', key: 'training-other',
+  message: '训练状态接口离线', detail: 'Failed to fetch',
+  toast: false, persistent: true, now: 1000 });
+eq('同来源同文案不同key只一行', cm.activeDiags().length, 1);
+eq('合并后计数与行数对账', cm.counts().active, cm.activeDiags().length);
+ok('别名 key 记录', cm.activeDiags()[0].keys.includes('training-other'));
+cm.resolveKey('training-other', '恢复', 2000);
+eq('任一别名 key 可 resolve', cm.counts().active, 0);
+// 不同来源同文案不合并
+var cm2 = createDiagCenter();
+cm2.report({ level: 'warn', source: 'training', key: 'a',
+  message: '接口离线', now: 0 });
+cm2.report({ level: 'warn', source: 'ops', key: 'b',
+  message: '接口离线', now: 0 });
+eq('不同来源不合并', cm2.activeDiags().length, 2);
+// freshness 双 crit 不并存：stale crit 后 disconnected crit 取代
+var cfr = createDiagCenter();
+cfr.report({ level: 'crit', tone: 'crit', source: 'freshness',
+  key: 'freshness-stale', message: '数据陈旧 2分，画面为最后已知状态',
+  persistent: true, now: 0 });
+cfr.report({ level: 'crit', tone: 'disconnected', source: 'freshness',
+  key: 'freshness', message: '连接断开，画面为最后已知状态',
+  persistent: true, forceToast: true, now: 1000 });
+eq('双crit不并存只剩断连', cfr.activeDiags().length, 1);
+eq('只补弹一条Toast', cfr.visibleToasts(1000).length, 1);
+eq('补弹为断连文案', cfr.visibleToasts(1000)[0].toastMessage,
+  '连接断开，画面为最后已知状态');
+// forceToast + toast:false 语义收紧：不补弹不解静默
+var cft = createDiagCenter();
+var fte = cft.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '数据陈旧', persistent: true, now: 0 });
+cft.dismiss(fte.id, 100);
+cft.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '连接断开', persistent: true, forceToast: true,
+  toast: false, now: 200 });
+eq('forceToast+toast:false不解静默', cft.counts().active, 0);
+eq('forceToast+toast:false不弹', cft.visibleToasts(200).length, 0);
+// humanize 404 词界 / 中文先放行 / timestamp 人话
+eq('中文含404原样放行', humanizeDetail('训练接口返回 404，请稍后重试'),
+  '训练接口返回 404，请稍后重试');
+ok('4040不误判', !humanizeDetail('error code 4040 happened here')
+  .includes('资源加载失败'));
+eq('英文404资源失败', humanizeDetail('GET /api/x 404'),
+  '资源加载失败（接口或文件不存在）');
+ok('timestamp人话', humanizeDetail('timestamp 已过期').includes('数据时刻已过期'));
+ok('timestamp未推进人话',
+  humanizeDetail('数据年龄超阈值 · timestamp 未有效推进').includes('数据时刻未推进'));
+ok('timestamp英文词不残留',
+  !humanizeDetail('timestamp 已过期').includes('timestamp'));
+// -0.0 归零 + car 中文化
+eq('formatFixed -0.0归零', formatFixed(-0.0001, 1), '0.0');
+eq('formatFixed负值保留', formatFixed(-1.25, 1), '-1.3');
+var npcNeg = npcDetailModel({ id: 1, type: 'car', pitch: -0.00001,
+  roll: 0.00001, steer: -0.0001, brake: 0, throttle: 0 }, {});
+ok('NPC姿态无-0.0', npcNeg.rows.every(function (r) {
+  return !r.value.includes('-0.0');
+}));
+ok('NPC car中文化', npcNeg.title.includes('车辆（car）'));
+ok('NPC类型行中文化', npcNeg.rows.some(function (r) {
+  return r.label === '类型' && r.value === '车辆（car）';
+}));
+// 复制真成功判定：clipboard 失败→textarea 回退查返回值
+function fakeDoc(execResult) {
+  var ta = { value: '', style: {}, setAttribute: function () {},
+    select: function () {}, setSelectionRange: function () {},
+    remove: function () { this.removed = true; } };
+  return { createElement: function () { return ta; },
+    body: { appendChild: function () {} },
+    execCommand: function () { return execResult; }, _ta: ta };
+}
+var copyResults = [];
+copyResults.push(await copyDiagText('x', {
+  clipboard: { writeText: function () { return Promise.resolve(); } },
+  document: fakeDoc(false) }));
+copyResults.push(await copyDiagText('x', {
+  clipboard: { writeText: function () { return Promise.reject(new Error('denied')); } },
+  document: fakeDoc(true) }));
+copyResults.push(await copyDiagText('x', {
+  clipboard: { writeText: function () { return Promise.reject(new Error('denied')); } },
+  document: fakeDoc(false) }));
+copyResults.push(await copyDiagText('x', {
+  clipboard: null, document: fakeDoc(true) })); // 非安全上下文
+copyResults.push(await copyDiagText('x', {
+  clipboard: null, document: fakeDoc(false) }));
+eq('复制clipboard成功', copyResults[0], true);
+eq('复制clipboard失败回退成功', copyResults[1], true);
+eq('复制两路失败报false', copyResults[2], false);
+eq('非安全上下文textarea成功', copyResults[3], true);
+eq('非安全上下文execCommand false报失败', copyResults[4], false);
+// 源码门禁：复制失败文案 + pill 焦点守护在位
+var diagSrc = readFileSync(
+  new URL('../tools/flowboard/js/diag.js', import.meta.url), 'utf8');
+ok('复制失败文案在位', diagSrc.includes("'复制失败'"));
+ok('无假成功 then(done,done)', !diagSrc.includes('then(done, done)'));
+ok('pill焦点守护在位', diagSrc.includes('_pillFocusUntil'));
+ok('pill停靠类在位', diagSrc.includes('diag-pill-docked'));
 
 done();

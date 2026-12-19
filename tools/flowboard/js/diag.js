@@ -192,11 +192,20 @@ export function humanizeDetail(detail) {
   if (/SecurityError|QuotaExceeded|InvalidStateError|DOMException|NotAllowedError/i.test(raw)) {
     return '浏览器限制了该操作（详情见悬浮/复制）';
   }
-  if (/Failed to load resource|404|not found/i.test(raw) &&
-      !/[\u4e00-\u9fff]/.test(raw)) {
+  // timestamp 技术词人话（R4）：混排中文也须翻译，不许英文糊脸；
+  // 原文仍在 title/复制里。
+  if (/timestamp/i.test(raw)) {
+    return raw.replace(/timestamp/gi, '数据时刻')
+      .replace(/数据时刻\s*已过期/, '数据时刻已过期（后端数据停滞）')
+      .replace(/数据时刻\s*未有效推进/, '数据时刻未推进（后端数据停滞）');
+  }
+  // 中文先放行（R4）：中文文案含 404/数字不许被英文规则吞掉；
+  // 已知英文形态已在上方命中，混排尾巴不误放行。
+  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+  // 404 词界（R4）：4040/14040 等数字不误判资源不存在。
+  if (/Failed to load resource|\b404\b|\bnot found\b/i.test(raw)) {
     return '资源加载失败（接口或文件不存在）';
   }
-  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
   if (raw.length <= 40 && !/\s{2,}/.test(raw)) return raw;
   return '接口/运行异常（详情见悬浮/复制）';
 }
@@ -216,6 +225,16 @@ export function formatDetailValue(v) {
  * _finite — 只认真数值：true/[]/'  '/{} 不许被 Number() 编造成
  * 1/0/0 冒充真实字段（R1 M9）。数字字符串仍接受（后端偶发）。
  */
+/** _fmtFixed — 定点格式化归零负零：-0.0°/-0.00 不上屏（R4）。 */
+function _fmtFixed(v, digits) {
+  var t = v.toFixed(digits);
+  return /^-0(\.0+)?$/.test(t) ? t.slice(1) : t;
+}
+export function formatFixed(v, digits) {
+  var n = _finite(v);
+  return n === null ? '—' : _fmtFixed(n, digits == null ? 1 : digits);
+}
+
 function _finite(v) {
   if (v == null || typeof v === 'boolean' || typeof v === 'object') return null;
   if (typeof v === 'string' && v.trim() === '') return null;
@@ -340,7 +359,17 @@ export function npcDetailModel(entity, opts) {
     rows.push({ label: 'ID', value: String(e.id), mono: true });
   }
   var type = e.type || e.class || e.category;
-  if (type && typeof type !== 'object') rows.push({ label: '类型', value: String(type) });
+  var typeLabel = null;
+  if (type && typeof type !== 'object') {
+    var typeZh = Object.assign(Object.create(null), {
+      car: '车辆', truck: '卡车', bus: '公交车', van: '厢式车',
+      pedestrian: '行人', cyclist: '骑行者', bicycle: '自行车',
+      motorcycle: '摩托车', obstacle: '障碍物', cone: '锥桶',
+      unknown: '未知类型',
+    })[String(type).toLowerCase()];
+    typeLabel = typeZh ? typeZh + '（' + String(type) + '）' : String(type);
+    rows.push({ label: '类型', value: typeLabel });
+  }
   if (opts.sourceLabel) rows.push({ label: '数据来源', value: String(opts.sourceLabel) });
   rows.push(_dataTimeRow(opts));
   var x = _finite(e.x), y = _finite(e.y), z = _finite(e.z);
@@ -352,7 +381,7 @@ export function npcDetailModel(entity, opts) {
   var heading = _finite(e.heading != null ? e.heading : e.yaw);
   if (heading !== null) {
     var deg = ((heading * 180 / Math.PI) % 360 + 360) % 360;
-    rows.push({ label: '航向', value: deg.toFixed(0) + '°' });
+    rows.push({ label: '航向', value: _fmtFixed(deg, 0) + '°' });
   }
   var speed = _finite(e.speed != null ? e.speed : e.spd);
   if (speed !== null) {
@@ -365,10 +394,10 @@ export function npcDetailModel(entity, opts) {
       ' · vy ' + (vy === null ? '—' : vy.toFixed(1)) + ' m/s' });
   }
   var accel = _finite(e.accel != null ? e.accel : e.acceleration);
-  if (accel !== null) rows.push({ label: '加速度', value: accel.toFixed(2) + ' m/s²' });
+  if (accel !== null) rows.push({ label: '加速度', value: _fmtFixed(accel, 2) + ' m/s²' });
   var yawRate = _finite(e.yaw_rate);
   if (yawRate !== null) {
-    rows.push({ label: '横摆角速度', value: (yawRate * 180 / Math.PI).toFixed(1) + '°/s' });
+    rows.push({ label: '横摆角速度', value: _fmtFixed(yawRate * 180 / Math.PI, 1) + '°/s' });
   }
   var len = _finite(e.length), wid = _finite(e.width), hei = _finite(e.height);
   if (len !== null || wid !== null || hei !== null) {
@@ -403,9 +432,9 @@ export function npcDetailModel(entity, opts) {
       throttle = _finite(e.throttle);
   if (steer !== null || brake !== null || throttle !== null) {
     rows.push({ label: '转向/制动/油门', value:
-      (steer === null ? '—' : steer.toFixed(2)) + ' / ' +
-      (brake === null ? '—' : brake.toFixed(2)) + ' / ' +
-      (throttle === null ? '—' : throttle.toFixed(2)) });
+      (steer === null ? '—' : _fmtFixed(steer, 2)) + ' / ' +
+      (brake === null ? '—' : _fmtFixed(brake, 2)) + ' / ' +
+      (throttle === null ? '—' : _fmtFixed(throttle, 2)) });
   }
   var lights = _finite(e.lights);
   if (lights !== null) {
@@ -424,7 +453,7 @@ export function npcDetailModel(entity, opts) {
   var pitch = _finite(e.pitch), roll = _finite(e.roll);
   if (pitch !== null || roll !== null) {
     var degOf = function (v) {
-      return v === null ? '—' : (v * 180 / Math.PI).toFixed(1) + '°';
+      return v === null ? '—' : _fmtFixed(v * 180 / Math.PI, 1) + '°';
     };
     rows.push({ label: '姿态（俯仰/侧倾）',
       value: degOf(pitch) + ' / ' + degOf(roll) });
@@ -433,14 +462,14 @@ export function npcDetailModel(entity, opts) {
   if (mu !== null || grade !== null) {
     rows.push({ label: '路面附着/坡度', value:
       'μ ' + (mu === null ? '—' : mu.toFixed(2)) + ' · ' +
-      (grade === null ? '—' : (grade * 100).toFixed(1) + '%') });
+      (grade === null ? '—' : _fmtFixed(grade * 100, 1) + '%') });
   }
   var targetVx = _finite(e.target_vx), latOff = _finite(e.lateral_offset);
   if (targetVx !== null) {
     rows.push({ label: '目标速度', value: targetVx.toFixed(1) + ' m/s' });
   }
   if (latOff !== null) {
-    rows.push({ label: '横向偏移', value: latOff.toFixed(2) + ' m' });
+    rows.push({ label: '横向偏移', value: _fmtFixed(latOff, 2) + ' m' });
   }
   var conf = _finite(e.confidence != null ? e.confidence : e.score);
   if (conf !== null) {
@@ -452,7 +481,7 @@ export function npcDetailModel(entity, opts) {
     kind: 'npc',
     title: 'NPC ' + (e.id != null && e.id !== '' && typeof e.id !== 'object'
         ? String(e.id) : '') +
-      (type && typeof type !== 'object' ? ' · ' + String(type) : ''),
+      (typeLabel ? ' · ' + typeLabel : ''),
     note: freshnessNote(opts.freshnessState, opts.ageSec),
     rows: rows, sections: [],
   };
@@ -525,11 +554,32 @@ export function createDiagCenter(opts) {
     var source = String(input.source || 'app');
     var message = String(input.message == null ? '' : input.message);
     var key = String(input.key || (source + '|' + level + '|' + message));
-    var entry = entries.find(function (e) { return e.key === key && !e.resolvedAt; });
+    var hasKey = function (e) {
+      return e.key === key || (e.keys && e.keys.indexOf(key) >= 0);
+    };
+    var entry = entries.find(function (e) {
+      return hasKey(e) && !e.resolvedAt;
+    });
+    // 同来源同文案合并（R4）：不同 key 上报同一问题（如训练接口
+    // 两条路径）只留一行，展开无重复、计数与行数对账；新 key 记
+    // 为别名，任一 key resolve/updateOnly 都命中同一条目。
+    // 文案按人话摘要归一（英文原文不同但摘要同 = 同一问题）。
+    if (!entry && message) {
+      var norm = humanizeDetail(message) || message;
+      entry = entries.find(function (e) {
+        return !e.resolvedAt && e.source === source && e.message &&
+          (humanizeDetail(e.message) || e.message) === norm;
+      });
+      if (entry) {
+        entry.keys = entry.keys || [entry.key];
+        if (entry.keys.indexOf(key) < 0) entry.keys.push(key);
+      }
+    }
     var isNew = !entry;
     if (isNew) {
       entry = {
-        id: nextId++, key: key, level: level, tone: input.tone || level,
+        id: nextId++, key: key, keys: [key],
+        level: level, tone: input.tone || level,
         source: source, message: message, detail: input.detail || '',
         count: 0, firstAt: now, lastAt: now, lastReportAt: 0,
         diag: input.diag !== false, historyOnly: !!input.historyOnly,
@@ -556,6 +606,20 @@ export function createDiagCenter(opts) {
         entry.toastDetail = entry.detail;
       }
       return entry;
+    }
+    // freshness 单活（R4）：stale crit 与 disconnected crit 不并存
+    // ——状态迁移取代旧条目（转历史留痕、旧 Toast 立即收），
+    // 只补弹新状态一条。updateOnly 只刷新文案不触发取代。
+    if (source === 'freshness' && input.persistent) {
+      entries.forEach(function (e) {
+        if (e.id !== entry.id && e.source === 'freshness' &&
+            e.persistent && !e.resolvedAt) {
+          e.resolvedAt = now;
+          e.resolveNote = '状态已迁移';
+          e.toastExpiresAt = 0;
+          e.autoResolveAt = 0;
+        }
+      });
     }
     // 高频节流（M2）：5s 内同签名同级别不计数不重弹；签名变化
     // （新错误文案/详情）或级别升级立即放行。
@@ -594,7 +658,10 @@ export function createDiagCenter(opts) {
     // forceToast：同级恶化（stale crit → disconnected crit）是新
     // 状态不是复发，已读静默不许吞掉补弹（R3 E2）；解除已读让
     // 诊断行与 Toast 同步回到活跃口径。
-    if (entry.dismissedAt && !escalatedVsDismissed && !input.forceToast) {
+    // forceToast 语义收紧（R4）：toast:false 时 forceToast 无效
+    // ——不补弹也不解除已读静默；updateOnly 永不弹（上方已返回）。
+    var forceToast = !!input.forceToast && input.toast !== false;
+    if (entry.dismissedAt && !escalatedVsDismissed && !forceToast) {
       // persistent 长时静默（E8）：同级/降级不再弹，升级才重弹；
       // 非 persistent 抑制窗内不重弹，窗外复发重弹。
       suppressed = entry.persistent
@@ -646,7 +713,10 @@ export function createDiagCenter(opts) {
 
   /** resolveKey — 条件恢复（如数据回 live、上报成功）：转历史。 */
   function resolveKey(key, note, now) {
-    var e = entries.find(function (x) { return x.key === key && !x.resolvedAt; });
+    var e = entries.find(function (x) {
+      return !x.resolvedAt &&
+        (x.key === key || (x.keys && x.keys.indexOf(key) >= 0));
+    });
     if (!e) return null;
     e.resolvedAt = now != null ? now : Date.now();
     e.resolveNote = note || '';
@@ -704,22 +774,38 @@ export function createDiagCenter(opts) {
 
   function visibleToasts(now) {
     var t = now != null ? now : Date.now();
-    return entries
+    var sorted = entries
       .filter(function (e) {
         return !e.dismissedAt && !e.resolvedAt && !e.tombstone &&
           e.toastExpiresAt > t;
       })
       .sort(function (a, b) {
         return levelRank(b.level) - levelRank(a.level) || b.lastAt - a.lastAt;
-      })
-      .slice(0, maxToasts);
+      });
+    // 同来源同文案 Toast 只弹一条（R4，与诊断行合并同口径）
+    var seen = Object.create(null);
+    return sorted.filter(function (e) {
+      var k = e.source + '|' +
+        (humanizeDetail(e.toastMessage || e.message) ||
+         e.toastMessage || e.message);
+      if (seen[k]) return false;
+      seen[k] = true;
+      return true;
+    }).slice(0, maxToasts);
   }
 
   function toastOverflow(now) {
     var t = now != null ? now : Date.now();
+    var seen = Object.create(null);
     var total = entries.filter(function (e) {
-      return !e.dismissedAt && !e.resolvedAt && !e.tombstone &&
-        e.toastExpiresAt > t;
+      if (e.dismissedAt || e.resolvedAt || e.tombstone ||
+          e.toastExpiresAt <= t) return false;
+      var k = e.source + '|' +
+        (humanizeDetail(e.toastMessage || e.message) ||
+         e.toastMessage || e.message);
+      if (seen[k]) return false;
+      seen[k] = true;
+      return true;
     }).length;
     return Math.max(0, total - maxToasts);
   }
@@ -837,6 +923,58 @@ function _diagMeta(e, inHistory) {
   return meta;
 }
 
+/**
+ * copyDiagText — 复制真成功判定（R4 工程）：clipboard API 优先，
+ * 失败/不可用（非安全上下文无 navigator.clipboard）回退 textarea
+ * + execCommand 并查返回值；两路都失败返回 false，UI 显示
+ * 「复制失败」不许假成功。deps 可注入供单测（clipboard/document）。
+ */
+export function copyDiagText(text, deps) {
+  deps = deps || {};
+  var clip = deps.clipboard !== undefined ? deps.clipboard
+    : (typeof navigator !== 'undefined' ? navigator.clipboard : null);
+  var doc = deps.document !== undefined ? deps.document
+    : (typeof document !== 'undefined' ? document : null);
+  function fallback() {
+    if (!doc || !doc.createElement || !doc.body) return false;
+    var ta = doc.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    doc.body.appendChild(ta);
+    try {
+      ta.select();
+      if (ta.setSelectionRange) ta.setSelectionRange(0, text.length);
+      return !!(doc.execCommand && doc.execCommand('copy'));
+    } catch (_) {
+      return false;
+    } finally {
+      ta.remove();
+    }
+  }
+  if (clip && clip.writeText) {
+    return clip.writeText(text).then(
+      function () { return true; },
+      function () { return fallback(); });
+  }
+  return Promise.resolve(fallback());
+}
+
+function _wireCopyButton(copy, getText) {
+  copy.addEventListener('click', function () {
+    var text = getText();
+    if (text == null) return;
+    copyDiagText(text).then(function (okCopy) {
+      copy.textContent = okCopy ? '已复制' : '复制失败';
+      copy.title = okCopy ? '复制详情（原文）'
+        : '复制失败：浏览器拒绝剪贴板，请悬浮查看原文';
+      copy.setAttribute('aria-live', 'polite');
+      setTimeout(function () { copy.textContent = '复制'; }, 1800);
+    });
+  });
+}
+
 function _buildDiagRow(inHistory) {
   var row = _el('div', 'diag-row');
   var chip = _el('span', 'diag-chip');
@@ -856,27 +994,12 @@ function _buildDiagRow(inHistory) {
   var copy = _el('button', 'diag-copy', '复制');
   copy.type = 'button';
   copy.title = '复制详情（原文）';
-  copy.addEventListener('click', function () {
+  _wireCopyButton(copy, function () {
     var e = row._entry;
-    if (!e) return;
-    var text = (e.message || '') +
+    if (!e) return null;
+    return (e.message || '') +
       (e.detail ? '\n' + e.detail : '') +
       '\n来源 ' + e.source + ' · ' + formatClock(e.firstAt);
-    var done = function () {
-      copy.textContent = '已复制';
-      setTimeout(function () { copy.textContent = '复制'; }, 1500);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done, done);
-    } else {
-      var ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      try { document.execCommand('copy'); } catch (_) {}
-      ta.remove();
-      done();
-    }
   });
   row.appendChild(copy);
   var close = null;
@@ -994,11 +1117,27 @@ function _positionSummaryPill() {
   var summary = document.getElementById('diag-summary');
   if (!summary || !summary.classList.contains('has-active')) return;
   if (window.innerWidth > 900) { summary.style.bottom = ''; return; }
-  summary.style.bottom = '12px';
-  var rect = summary.getBoundingClientRect();
-  if (!rect.width) return;
+  // 不先回 12px 再抬升（R4）：逐秒重渲染会触发 transition 抖动、
+  // pill 不稳定点不中。按当前 bottom 反推贴底基准矩形再判定，
+  // bottom 只在目标变化时写入。
+  var curBottom = parseFloat(summary.style.bottom) || 12;
+  var cur = summary.getBoundingClientRect();
+  if (!cur.width) return;
+  var rect = { left: cur.left, right: cur.right, width: cur.width,
+    height: cur.height, top: cur.top + (curBottom - 12),
+    bottom: cur.bottom + (curBottom - 12) };
   var bars = document.querySelectorAll(
     '#scene3d-card .card-header, #vis-layer-bar, #drive-hud');
+  // 停靠口径（R4）：pill 固定左下停靠区（body 预留底部空间），
+  // 与拓扑图面相交时收窄+实底，不整条压图面/复位按钮。
+  var topo = document.getElementById('topo');
+  var overTopo = false;
+  if (topo) {
+    var tr = topo.getBoundingClientRect();
+    overTopo = rect.left < tr.right && rect.right > tr.left &&
+      rect.top < tr.bottom && rect.bottom > tr.top;
+  }
+  summary.classList.toggle('is-over-graph', overTopo);
   var lift = 12;
   bars.forEach(function (bar) {
     var r = bar.getBoundingClientRect();
@@ -1011,9 +1150,10 @@ function _positionSummaryPill() {
   });
   // 抬升封顶半屏，避免 pill 飞到屏幕中部挡内容
   lift = Math.min(lift, Math.floor(window.innerHeight * 0.5));
-  summary.style.bottom = lift + 'px';
+  if (Math.abs(lift - curBottom) > 1) summary.style.bottom = lift + 'px';
 }
 var _pillRaf = 0;
+var _pillFocusUntil = 0; // pill 点击后焦点守护窗（防重渲染吞焦点）
 function _schedulePillPosition() {
   if (_pillRaf) return;
   _pillRaf = requestAnimationFrame(function () {
@@ -1032,7 +1172,10 @@ function _renderDiagBar() {
     var showSummary = c.active > 0;
     summary.classList.toggle('has-active', showSummary);
     summary.className = 'diag-summary' + (showSummary ? ' has-active' : '') +
-      (c.worstLevel ? ' diag-worst-' + c.worstLevel : '');
+      (c.worstLevel ? ' diag-worst-' + c.worstLevel : '') +
+      (summary.classList.contains('is-over-graph')
+        ? ' is-over-graph' : '');
+    document.body.classList.toggle('diag-pill-docked', showSummary);
     _setText(summary, showSummary
       ? '⚠ 诊断 ' + c.active + ' 条 · ' + levelLabel(c.worstLevel) +
         (active[0] ? '：' + active[0].message : '')
@@ -1109,19 +1252,12 @@ function _buildToast() {
   var copy = _el('button', 'diag-copy', '复制');
   copy.type = 'button';
   copy.title = '复制详情（原文）';
-  copy.addEventListener('click', function () {
+  _wireCopyButton(copy, function () {
     var e = t._entry;
-    if (!e) return;
-    var text = (e.toastMessage || e.message || '') +
+    if (!e) return null;
+    return (e.toastMessage || e.message || '') +
       ((e.toastDetail || e.detail) ? '\n' + (e.toastDetail || e.detail) : '') +
       '\n来源 ' + e.source + ' · ' + formatClock(e.lastAt);
-    var done = function () {
-      copy.textContent = '已复制';
-      setTimeout(function () { copy.textContent = '复制'; }, 1500);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done, done);
-    } else { done(); }
   });
   t.appendChild(copy);
   var close = _el('button', 'diag-close', '×');
@@ -1224,14 +1360,33 @@ function _bindDiagDom() {
   // pill 避让随滚动/缩放重算（capture 抓内层滚动容器）
   window.addEventListener('scroll', _schedulePillPosition, true);
   window.addEventListener('resize', _schedulePillPosition);
-  if (summary) summary.addEventListener('click', function () {
-    var bar = document.getElementById('diag-bar');
-    if (bar) {
+  if (summary) {
+    // mousedown 不让焦点先落 pill，click 后焦点真落诊断条（R4）；
+    // 键盘 Enter/Space click 不经 mousedown，同样走下方聚焦。
+    summary.addEventListener('mousedown', function (ev) {
+      ev.preventDefault();
+    });
+    summary.addEventListener('click', function () {
+      var bar = document.getElementById('diag-bar');
+      if (!bar) return;
+      bar.setAttribute('tabindex', '-1');
       bar.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-      var t = document.getElementById('diag-history-toggle');
-      if (t) t.focus();
-    }
-  });
+      _pillFocusUntil = Date.now() + 1600;
+      var focusBar = function () {
+        if (Date.now() > _pillFocusUntil) return;
+        var ae = document.activeElement;
+        // 只在焦点被重渲染吞回 pill/body 时补聚焦，用户已 Tab
+        // 到别处不抢。
+        if (ae === summary || ae === document.body || !ae) {
+          bar.focus({ preventScroll: true });
+        }
+      };
+      bar.focus({ preventScroll: true });
+      requestAnimationFrame(focusBar);
+      setTimeout(focusBar, 120);
+      setTimeout(focusBar, 450);
+    });
+  }
 }
 
 function _renderSignature(now) {
@@ -1268,6 +1423,16 @@ export function renderDiag() {
     _lastRenderSig = sig;
     _renderDiagBar();
     _renderToasts(now);
+    // pill 焦点守护：重渲染后焦点若被吞回 pill/body，补落诊断条
+    if (Date.now() < _pillFocusUntil) {
+      var ae = document.activeElement;
+      var summaryEl = document.getElementById('diag-summary');
+      var barEl = document.getElementById('diag-bar');
+      if (barEl && (ae === summaryEl || ae === document.body || !ae)) {
+        barEl.setAttribute('tabindex', '-1');
+        barEl.focus({ preventScroll: true });
+      }
+    }
   }
   // 到期重渲染：Toast 收起 / 事件转历史，取最近唤醒时刻。
   if (_toastTimer) { clearTimeout(_toastTimer); _toastTimer = null; }
