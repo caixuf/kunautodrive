@@ -570,11 +570,21 @@ export function updateHmiPanel(body, state) {
   _val('hmi-key-surfaces', dg.keySurfaceText || '--',
     dg.keySurfaceTone || (dg.keyComplete ? 'ok' : 'unknown'));
   {
+    /* R14 汇总文案由模型单处判读（最高严重度 + 共N项 +
+     * 分级计数），面板只渲染；旧 state 无 summaryText 时
+     * 按同一词汇映射回落计数，不另造口径。 */
     const items = (state.alerts && state.alerts.items) || [];
-    const lvl = (state.alerts && state.alerts.level) || 'unknown';
+    const lvl = (state.alerts && state.alerts.level)
+      || dg.alertLevel || 'unknown';
     const lvlText = { ok: '正常', warn: '注意', bad: '告警', crit: '严重',
       unknown: '未知', demo: '演示' }[lvl] || lvl;
-    _val('hmi-alert-summary', lvlText + ' · ' + items.length + ' 项',
+    const alertN = items.filter((it) =>
+      ['crit', 'bad', 'warn'].includes(it.tone)).length;
+    _val('hmi-alert-summary',
+      dg.alertSummaryText
+        || (state.alerts && state.alerts.summaryText)
+        || (alertN > 0 ? lvlText + ' · 共' + alertN + '项'
+            : lvlText + ' · 无告警'),
       lvl === 'ok' ? 'ok' : lvl);
   }
   _val('hmi-odd', dg.oddLabel || 'ODD 未知', dg.oddTone);

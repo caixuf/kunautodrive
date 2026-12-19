@@ -44,6 +44,18 @@ function cssUnescape(str) {
       (_, h) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/\\(.)/g, '$1');
 }
+/* R14 自定义属性名大小写保真：CSS 变量名大小写敏感
+ * （--R 与 --r 是两个变量），旧扫描器整值 toLowerCase 把
+ * var(--r,space) 误消解到 :root{--R:repeat} 放行藏匿。
+ * 降小写时只降关键词/函数名，变量名（含转义形态）原样
+ * 保留，判读时再 cssUnescape 归一转义但不折大小写。 */
+function lowerKeepVarNames(v) {
+  return String(v).split(/(--(?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)/g)
+    .map((part, i) => (i % 2 === 1 ? part : part.toLowerCase())).join('');
+}
+function varNameOf(raw) {
+  return cssUnescape(String(raw).trim());
+}
 function numVal(v) {
   const m = String(v).trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px|em|rem|vh|vw)?$/i);
   return m ? parseFloat(m[1]) : null;
@@ -155,7 +167,7 @@ function resolveVars(v, vars, depth = 0) {
    * fallback 里再嵌 var 全递归）；循环引用 guard 封顶按
    * 缺失挡。展开仍带括号包裹保 calc 语义，判读侧递归剥。 */
   for (let guard = 0; guard < 32; guard++) {
-    const m = /\bvar\(/.exec(out);
+    const m = /\bvar\(/i.exec(out);
     if (!m) break;
     const open = m.index + m[0].length - 1;
     let depth2 = 0, close = -1, comma = -1;
@@ -169,8 +181,8 @@ function resolveVars(v, vars, depth = 0) {
       }
     }
     if (close < 0) return '__var_missing__';
-    const name = out.slice(open + 1,
-      comma >= 0 ? comma : close).trim();
+    const name = varNameOf(out.slice(open + 1,
+      comma >= 0 ? comma : close));
     if (!/^--[\w-]+$/.test(name)) return '__var_missing__';
     let rep;
     if (vars && vars[name] !== undefined) rep = vars[name];
@@ -179,7 +191,7 @@ function resolveVars(v, vars, depth = 0) {
     out = out.slice(0, m.index) + '(' + rep + ')'
       + out.slice(close + 1);
   }
-  if (/\bvar\(/.test(out)) return '__var_missing__';
+  if (/\bvar\(/i.test(out)) return '__var_missing__';
   return out;
 }
 /* calc/min/max/clamp 简单算术求值：返回 {n, unit} 或 null。
@@ -796,14 +808,67 @@ function maskBorderHides(decls) {
   }
   return false;
 }
+/* R14 作用域保守解析：非 :root 规则（祖先/无关选择器）里
+ * 的变量定义不消解 fallback——它可能不命中当前元素作用域，
+ * fallback 仍可能生效；同时该定义值本身也可能经继承生效。
+ * 两条路径任一藏匿即挡（并集保守），只有 :root/html 定义
+ * 与同规则定义才是确定值。同规则定义在 scanCss 处注入
+ * vars 并清掉该名 possible，不走这里。 */
+function expandVarVariants(body, vars) {
+  const possible = (vars && vars.__possible) || {};
+  let variants = [String(body)];
+  for (let iter = 0; iter < 4; iter++) {
+    const next = [];
+    let changed = false;
+    for (const v of variants) {
+      let expanded = false;
+      for (const m of v.matchAll(/\bvar\(/gi)) {
+        const open = m.index + m[0].length - 1;
+        let depth = 0, close = -1, comma = -1;
+        for (let i = open; i < v.length; i++) {
+          if (v[i] === '(') depth++;
+          else if (v[i] === ')') {
+            depth--;
+            if (depth === 0) { close = i; break; }
+          } else if (v[i] === ',' && depth === 1 && comma < 0) comma = i;
+        }
+        if (close < 0) continue;
+        const name = varNameOf(v.slice(open + 1,
+          comma >= 0 ? comma : close));
+        const vals = possible[name];
+        if (!vals || !vals.length) continue;
+        next.push(v);
+        for (const val of vals) {
+          next.push(v.slice(0, m.index) + '(' + val + ')'
+            + v.slice(close + 1));
+        }
+        expanded = true;
+        changed = true;
+        break;
+      }
+      if (!expanded) next.push(v);
+    }
+    variants = [...new Set(next)].slice(0, 32);
+    if (!changed) break;
+  }
+  return variants;
+}
 function declMaskHides(body, vars) {
+  return expandVarVariants(body, vars)
+    .some((v) => declMaskHidesOnce(v, vars));
+}
+function declHides(body, vars) {
+  return expandVarVariants(body, vars)
+    .some((v) => declHidesOnce(v, vars));
+}
+function declMaskHidesOnce(body, vars) {
   const decls = [];
   for (const decl of body.split(';')) {
     const i = decl.indexOf(':');
     if (i < 0) continue;
     const prop = decl.slice(0, i).trim().toLowerCase();
     if (!MASK_PROPS.includes(prop)) continue;
-    const rawVal = decl.slice(i + 1).trim().toLowerCase()
+    const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
       .replace(/!\s*important\s*$/, '').trim();
     const val = resolveVars(rawVal, vars);
     if (val === '__var_missing__') return true;
@@ -885,13 +950,13 @@ function declMaskHides(body, vars) {
   }
   return layers.some((l) => maskLayerHides(l, vars));
 }
-function declHides(body, vars) {
-  if (declMaskHides(body, vars)) return true;
+function declHidesOnce(body, vars) {
+  if (declMaskHidesOnce(body, vars)) return true;
   for (const decl of body.split(';')) {
     const i = decl.indexOf(':');
     if (i < 0) continue;
     const prop = decl.slice(0, i).trim().toLowerCase();
-    const rawVal = decl.slice(i + 1).trim().toLowerCase()
+    const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
       .replace(/!\s*important\s*$/, '').trim();
     const val = stripOuterParens(resolveVars(rawVal, vars));
     const guarded = ['display', 'visibility', 'opacity', 'color', 'filter',
@@ -1029,13 +1094,69 @@ function declHides(body, vars) {
 function scanCss(css) {
   const bad = [];
   const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
-  const vars = {};
-  for (const m of clean.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g)) {
-    vars[m[1].toLowerCase()] = m[2].trim().toLowerCase();
+  /* R14 变量作用域：只有 :root/html/* 规则定义进确定表
+   * vars（大小写保真、转义归一）；其它选择器（祖先/无关/
+   * @property 初值）定义进 __possible 保守并集，不消解
+   * fallback。旧口径全文件收集 + 名字降小写，祖先
+   * --r:repeat 能把 var(--r,space) 洗成良性。 */
+  const vars = { __possible: {} };
+  const rootImportant = new Set();
+  const addPossible = (name, val) => {
+    if (!vars.__possible[name]) vars.__possible[name] = [];
+    if (!vars.__possible[name].includes(val)) {
+      vars.__possible[name].push(val);
+    }
+  };
+  const parseVarDecls = (body) => {
+    const out = [];
+    for (const decl of String(body).split(';')) {
+      const dm = decl.match(/^\s*(--(?:\\.|[\w-])+)\s*:\s*([\s\S]+)$/);
+      if (!dm) continue;
+      let val = dm[2].trim();
+      const important = /!\s*important\s*$/i.test(val);
+      val = lowerKeepVarNames(
+        val.replace(/!\s*important\s*$/i, '').trim());
+      out.push({ name: varNameOf(dm[1]), val, important });
+    }
+    return out;
+  };
+  for (const m of clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selRaw = m[1].split(/[;{}]/).pop().trim();
+    const propRule = selRaw.match(/^@property\s+(--(?:\\.|[\w-])+)$/i);
+    if (propRule) {
+      const init = m[2].match(/initial-value\s*:\s*([^;}]+)/i);
+      if (init) {
+        addPossible(varNameOf(propRule[1]),
+          lowerKeepVarNames(init[1].trim()));
+      }
+      continue;
+    }
+    const selParts = selRaw.split(',')
+      .map((x) => cssUnescape(x).trim().toLowerCase());
+    const isRoot = selParts.some((x) =>
+      [':root', 'html', 'html:root', '*'].includes(x));
+    for (const d of parseVarDecls(m[2])) {
+      if (isRoot) {
+        if (rootImportant.has(d.name) && !d.important) continue;
+        vars[d.name] = d.val;
+        if (d.important) rootImportant.add(d.name);
+      } else {
+        addPossible(d.name, d.val);
+      }
+    }
   }
   for (const m of clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    const hides = declHides(m[2], vars);
-    const maskHides = hides && declMaskHides(m[2], vars);
+    /* R14 同规则变量定义是确定值（覆盖继承与 fallback）：
+     * 注入 ruleVars 并清该名 possible；其余 possible 保守
+     * 并集照旧。 */
+    const ruleVars = { ...vars,
+      __possible: { ...vars.__possible } };
+    for (const d of parseVarDecls(m[2])) {
+      ruleVars[d.name] = d.val;
+      delete ruleVars.__possible[d.name];
+    }
+    const hides = declHides(m[2], ruleVars);
+    const maskHides = hides && declMaskHides(m[2], ruleVars);
     if (!hides) continue;
     for (const sel of m[1].split(',')) {
       if (selectorRelevant(sel)
@@ -1273,6 +1394,18 @@ function scanCss(css) {
     '#dh-kmh{mask-image:var(--a,var(--b,linear-gradient(transparent,transparent)))}',
     '#dh-kmh{mask-position:var(--a,var(--b,10px 0));mask-image:linear-gradient(#000,#000);mask-repeat:no-repeat;mask-size:100% 100%}',
     '#dh-kmh{mask-size:var(--a,var(--b,40% 100%));mask-image:linear-gradient(#000,#000);mask-repeat:space;mask-position:0 0}',
+    /* R14 变量大小写保真 + 作用域保守：--R 不消解 --r 的
+     * fallback、非 root 祖先/无关定义不消解 fallback、
+     * 祖先藏匿值经继承可能生效，HUD/HMI 同罪。 */
+    ':root{--R:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    ':root{--r:repeat} .hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--R,space);mask-size:100% 100%}',
+    '.unrelated{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    '#drive-hud{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    '.hmi-sec{--r:repeat} #hmi-alerts{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    '#drive-hud{--r:space} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,repeat);mask-size:100% 100%}',
+    '.hmi-card{--c:add} #hmi-alerts{mask-image:linear-gradient(#000,#000);mask-composite:var(--c,exclude)}',
+    ':root{--o:1} #dh-kmh{opacity:var(--O,0)}',
+    ':root{--\\52:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -1385,6 +1518,15 @@ function scanCss(css) {
     '#dh-kmh{mask-image:var(--a,var(--b,none))}',
     '#dh-kmh{mask:var(--a,var(--b,none))}',
     '#dh-kmh{mask-position:var(--a,var(--b,0 0));mask-image:linear-gradient(#000,#000);mask-repeat:space;mask-size:var(--c,var(--d,100% 100%))}',
+    /* R14 良性：大小写不同名不误挡、:root/同规则定义确定
+     * 消解 fallback、祖先与 fallback 双良性、转义同名归一。 */
+    ':root{--R:space} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,repeat);mask-size:100% 100%}',
+    ':root{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    '#dh-kmh{--r:repeat;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    '.hmi-sec{--r:repeat;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    '#drive-hud{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,repeat);mask-size:100% 100%}',
+    ':root{--\\72:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    ':root{--r:repeat} .hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);

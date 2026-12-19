@@ -590,9 +590,11 @@ export function buildHmiState(topo, freshness) {
   if (odd.label === '超出 ODD') {
     const firstBad = (odd.items || []).find((it) => it.tone === 'bad'
       && !String(it.label).startsWith('ODD 明细畸形'));
+    /* R14 ODD 超出横幅与 HUD/诊断 ODD tone 同级 bad（旧 warn
+     * 横幅 + 注意汇总 + 关键面严重告警三处词汇打架）。 */
     pushAlert('超出 ODD' + (firstBad ? '·' + firstBad.label
         : (oddRaw.loc_diverged === true ? '·定位发散' : ''))
-      + (oddViols.length > 1 ? ' 等' + oddViols.length + '项' : ''), 'warn');
+      + (oddViols.length > 1 ? ' 等' + oddViols.length + '项' : ''), 'bad');
   } else if (oddRaw.loc_diverged === true) {
     pushAlert('定位发散', 'warn');
   }
@@ -802,10 +804,13 @@ export function buildHmiState(topo, freshness) {
    * 严重度排序，首 chip 即最高级。非 live 新鲜度 chip 恒首位。 */
   const hasAlertTone = alertItems.some((it) =>
     ['crit', 'bad', 'warn'].includes(it.tone));
+  /* R14 非 live（最后已知/演示/校验中）或已有告警时，全部
+   * 正常与其它 ok chip 一并撤下：旧口径豁免「全部正常」，
+   * stale 帧横幅「最后已知 + 全部正常」把冻结结论报成当前
+   * 正常。撤下后由新鲜度 chip 一处限定，不另造中性文案。 */
   if (hasAlertTone || freshState !== 'live') {
     for (let i = alertItems.length - 1; i >= 0; i--) {
-      if (alertItems[i].tone === 'ok'
-          && alertItems[i].label !== '全部正常') alertItems.splice(i, 1);
+      if (alertItems[i].tone === 'ok') alertItems.splice(i, 1);
     }
   }
   const SEV = { crit: 0, bad: 1, warn: 2, unknown: 3, demo: 4, idle: 5, info: 6, ok: 7 };
@@ -821,6 +826,29 @@ export function buildHmiState(topo, freshness) {
   else if (alertItems.some((it) => it.tone === 'demo')) alertLevel = 'demo';
   else if (alertItems.some((it) => it.tone === 'unknown')) alertLevel = 'unknown';
 
+  /* R14 严重度词汇单处映射（横幅 tone / 告警汇总 / 关键面
+   * 后缀三处共用）：crit=严重、bad=告警、warn=注意。汇总
+   * 报最高严重度 + 共N项，多级并存再附分级计数；N 只数
+   * crit/bad/warn chip（含新鲜度 chip），ok/unknown/demo
+   * 不冒充告警项数。模型出文案，面板只渲染不另判。 */
+  const SEV_LABEL = { crit: '严重', bad: '告警', warn: '注意',
+    unknown: '未知', demo: '演示', ok: '正常' };
+  const alertCounts = { crit: 0, bad: 0, warn: 0 };
+  alertItems.forEach((it) => {
+    if (Object.prototype.hasOwnProperty.call(alertCounts, it.tone)) {
+      alertCounts[it.tone] += 1;
+    }
+  });
+  const alertTotal = alertCounts.crit + alertCounts.bad + alertCounts.warn;
+  const graded = ['crit', 'bad', 'warn']
+    .filter((t) => alertCounts[t] > 0);
+  const alertSummaryText = alertTotal > 0
+    ? SEV_LABEL[alertLevel] + ' · 共' + alertTotal + '项'
+      + (graded.length > 1
+        ? '（' + graded.map((t) => SEV_LABEL[t] + alertCounts[t]).join('·') + '）'
+        : '')
+    : (SEV_LABEL[alertLevel] || '未知') + ' · 无告警';
+
   /* R13 诊断关键面 tone 不许绿压红：关键面 ✓ 只说四面数据
    * 齐备，不说系统正常。live 故障帧（故障/紧急制动/控制
    * 数据超时/超出 ODD 同屏）旧口径 keyComplete 即 ok 绿，
@@ -828,19 +856,28 @@ export function buildHmiState(topo, freshness) {
    * 含数据超时、ODD 超出 tone bad）→ 中性警告 warn +
    * 文案后缀明示；仅 warn/blocker → 中性 idle 不报绿；
    * 只有告警面全清才 ok。不完整仍 unknown。 */
-  const keySevere = alertItems.some((it) =>
-      it.tone === 'bad' || it.tone === 'crit')
-    || (st.control && st.control.tone === 'bad')
-    || odd.tone === 'bad';
+  /* R14 关键面后缀按最高严重度取词，与汇总同映射：crit 才
+   * 称严重告警，bad 只称告警（ODD 超出帧旧文案夸大一档），
+   * warn 称注意项且 tone 中性 idle 不与横幅抢级。 */
+  const keyHighest = alertCounts.crit > 0 ? 'crit'
+    : (alertCounts.bad > 0
+        || (st.control && st.control.tone === 'bad')
+        || odd.tone === 'bad') ? 'bad'
+    : alertCounts.warn > 0 ? 'warn' : null;
+  const keySevere = keyHighest === 'crit' || keyHighest === 'bad';
   const keySurfaceTone = !keyComplete ? 'unknown'
     : keySevere ? 'warn'
     : (hasAlertTone || allNormalBlockers.length > 0
         || freshState !== 'live') ? 'idle' : 'ok';
+  const keySuffix = !keyComplete || !keyHighest ? ''
+    : keyHighest === 'crit' ? '·齐备但有严重告警'
+    : keyHighest === 'bad' ? '·齐备但有告警'
+    : '·齐备但有注意项';
   const keySurfaceText = '前车' + (keySurfaces.lead ? '✓' : '?')
     + ' 行为' + (keySurfaces.behavior ? '✓' : '?')
     + ' 控制' + (keySurfaces.control ? '✓' : '?')
     + ' ODD' + (keySurfaces.odd ? '✓' : '?')
-    + (keyComplete && keySevere ? '·齐备但有严重告警' : '');
+    + keySuffix;
 
   const blinker = (maneuver === 'left' || maneuver === 'right') ? maneuver
     : (torState === 'MRM' ? 'hazard' : '');
@@ -941,12 +978,16 @@ export function buildHmiState(topo, freshness) {
       keySurfaces,
       keyComplete,
       keySurfaceTone,
+      alertSummaryText,
+      alertLevel,
       allNormalBlockers,
       keySurfaceText,
       l3Text: Array.isArray(st.l3Events) && st.l3Events.length
         ? st.l3Events.slice(0, 3).map((e) => e.label).join(' · ')
         : (st.l3EventsKnown ? '无' : '--'),
     },
-    alerts: { level: alertLevel, items: alertItems },
+    alerts: { level: alertLevel, items: alertItems,
+      summaryText: alertSummaryText,
+      counts: { ...alertCounts, total: alertTotal } },
   };
 }

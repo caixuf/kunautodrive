@@ -228,7 +228,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     .filter((it) => it.label.includes('ODD')).length === 2
     && s.alerts.items.some((it) => it.label === '超出 ODD·定位发散')
     && !s.alerts.items.some((it) => it.label.includes('驶出')));
-  eq('ODD 告警级别 warn', s.alerts.level, 'warn');
+  eq('R14 ODD 告警级别 bad（与 HUD/诊断同级）', s.alerts.level, 'bad');
 }
 
 /* ── 13. TOR 接管请求倒计时 → bad ── */
@@ -760,8 +760,8 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('R5 banner blocked single + risk converged',
     mixSt.alerts.items.filter((it) => it.label === '前方受阻').length === 1
     && mixSt.driving.risk.label === '前方受阻');
-  ok('R5 banner severity sorted warn first',
-    mixSt.alerts.items[0].tone === 'warn');
+  ok('R14 banner severity sorted bad first (ODD bad)',
+    mixSt.alerts.items[0].tone === 'bad');
   const greenOnly = clone(); greenOnly.tor = { state: 'ACTIVE' };
   ok('R5 L3 green kept when no warn',
     buildHmiState({ metrics: greenOnly }, 'live').alerts.items
@@ -1440,7 +1440,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('R13 live fault frame key tone warn not ok, text notes severe',
     h.diag.keyComplete === true
     && h.diag.keySurfaceTone === 'warn'
-    && h.diag.keySurfaceText.includes('齐备但有严重告警')
+    && h.diag.keySurfaceText.includes('齐备但有告警')
     && h.alerts.level === 'bad' && noAll(h));
   /* 单项严重源逐个降 tone：控制超时 / ODD 超出 / crit 新鲜度 */
   m = clone(); m.control_debug.mode = 'DATA_TIMEOUT';
@@ -1505,6 +1505,100 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     heading: 0, vx: 10, vy: 0, speed: 10, length: 4.6, width: 1.9 });
   ok('R13 HMI ego-entity consistent all-normal preserved',
     !noAll(stOf(m)));
+}
+
+/* ── R14 严重度三处口径统一 + 非 live 撤全部正常 ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+        length: 4.6, width: 1.9, mu_scale: 1 },
+      perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+        speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+      blocked: false, left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const stOf = (m, fresh) => buildHmiState({ metrics: m }, fresh || 'live');
+  const noAll = (h) => !h.alerts.items.some((it) => it.label === '全部正常');
+  const noOk = (h) => !h.alerts.items.some((it) => it.tone === 'ok');
+  /* ODD 超出横幅 bad（与 HUD/诊断 ODD tone 同级），汇总与
+   * 关键面后缀同词「告警」，不再 warn/注意/严重告警打架 */
+  let m = clone();
+  m.odd = { in_odd: false, violations: ['weather'] };
+  let h = stOf(m);
+  ok('R14 ODD-out banner tone bad',
+    h.alerts.items.some((it) => it.label.startsWith('超出 ODD')
+      && it.tone === 'bad')
+    && h.alerts.level === 'bad' && noAll(h));
+  eq('R14 ODD-out summary highest+total', h.alerts.summaryText,
+    '告警 · 共1项');
+  ok('R14 ODD-out key suffix bad vocab not severe',
+    h.diag.keySurfaceText.endsWith('·齐备但有告警')
+    && !h.diag.keySurfaceText.includes('严重')
+    && h.diag.keySurfaceTone === 'warn');
+  /* 汇总单级：warn 两项只报最高+共N项，不附分级括号 */
+  m = clone(); m.behavior.left_ok = false; m.behavior.right_ok = false;
+  h = stOf(m);
+  eq('R14 summary warn single-level', h.alerts.summaryText,
+    '注意 · 共2项');
+  ok('R14 key suffix warn vocab idle tone',
+    h.diag.keySurfaceText.endsWith('·齐备但有注意项')
+    && !h.diag.keySurfaceText.includes('告警')
+    && h.diag.keySurfaceTone === 'idle');
+  /* 汇总多级分级计数：crit+warn / bad+warn */
+  m = clone(); m.behavior.left_ok = false;
+  h = stOf(m, { state: 'stale', dataAgeSec: 120 });
+  eq('R14 summary crit+warn graded', h.alerts.summaryText,
+    '严重 · 共2项（严重1·注意1）');
+  ok('R14 key suffix crit severe vocab',
+    h.diag.keySurfaceText.endsWith('·齐备但有严重告警')
+    && h.diag.keySurfaceTone === 'warn' && noAll(h) && noOk(h));
+  m = clone(); m.behavior.left_ok = false;
+  m.odd = { in_odd: false, violations: ['weather'] };
+  h = stOf(m);
+  eq('R14 summary bad+warn graded', h.alerts.summaryText,
+    '告警 · 共2项（告警1·注意1）');
+  /* live 故障帧四 bad 单级汇总（旧「注意 · 2 项」口径作废） */
+  m = clone();
+  m.control_debug.mode = 'DATA_TIMEOUT';
+  m.odd = { in_odd: false, violations: ['loc_untrustworthy'] };
+  m.safety_evidence = { fault: 'system_fault',
+    action: { immediate_stop: true } };
+  h = stOf(m);
+  eq('R14 fault frame summary bad total', h.alerts.summaryText,
+    '告警 · 共4项');
+  ok('R14 fault frame counts exported',
+    h.alerts.counts.bad === 4 && h.alerts.counts.total === 4
+    && h.diag.alertSummaryText === h.alerts.summaryText);
+  /* 无告警：live 全清汇总正常+全部正常保留 */
+  h = stOf(clone());
+  eq('R14 live clear summary no-alert', h.alerts.summaryText,
+    '正常 · 无告警');
+  ok('R14 live clear all-normal preserved',
+    !noAll(h) && h.diag.keySurfaceTone === 'ok'
+    && h.diag.keySurfaceText === '前车✓ 行为✓ 控制✓ ODD✓');
+  /* 非 live 四态全部正常撤下（连 ok chip 一并），汇总只数
+   * crit/bad/warn，demo/unknown 无告警不冒充项数 */
+  const nonLive = [
+    ['stale-warn', { state: 'stale', dataAgeSec: 10 }, '注意 · 共1项'],
+    ['stale-crit', { state: 'stale', dataAgeSec: 120 }, '严重 · 共1项'],
+    ['demo', 'demo', '演示 · 无告警'],
+    ['unknown', 'unknown', '未知 · 无告警'],
+    ['disconnected', { state: 'disconnected', dataAgeSec: 75 },
+      '严重 · 共1项'],
+  ];
+  for (const [name, fresh, summ] of nonLive) {
+    const hh = stOf(clone(), fresh);
+    ok(`R14 non-live ${name} all-normal removed`,
+      noAll(hh) && noOk(hh) && hh.alerts.summaryText === summ);
+  }
+  /* 有告警 live 帧同样无全部正常/ok chip 残留 */
+  m = clone(); m.behavior.left_ok = false;
+  ok('R14 live warn frame no ok chip residue',
+    noAll(stOf(m)) && noOk(stOf(m)));
 }
 
 done();

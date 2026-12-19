@@ -258,7 +258,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   ok('M3 target L12 highlighted', lanes[11].className.includes('is-target')
     && lanes[11].textContent.startsWith('L12'));
   eq('gap de-precision panel', _els['hmi-gaps'].textContent, '左 ✓ 306m · 右 ✗ 3.2m');
-  eq('key surfaces row', _els['hmi-key-surfaces'].textContent, '前车✓ 行为✓ 控制✓ ODD✓');
+  eq('R14 key surfaces row warn suffix', _els['hmi-key-surfaces'].textContent, '前车✓ 行为✓ 控制✓ ODD✓·齐备但有注意项');
   eq('R5 route row dedup 未定', _els['hmi-target-route'].textContent, '未定');
   /* 栅格不一致 tag + 计数撤下 */
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
@@ -430,12 +430,82 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   ok('R13 panel live fault key surfaces warn tone + severe text',
     _els['hmi-key-surfaces'].className.includes('tone-warn')
     && !_els['hmi-key-surfaces'].className.includes('tone-ok')
-    && _els['hmi-key-surfaces'].textContent.includes('齐备但有严重告警'));
+    && _els['hmi-key-surfaces'].textContent.includes('齐备但有告警'));
   updateHmiPanel(body, buildHmiState(topo((m) => {
     m.behavior.left_ok = false;
   }), 'live'));
   ok('R13 panel warn-only key surfaces neutral idle tone',
     _els['hmi-key-surfaces'].className.includes('tone-idle'));
+}
+
+/* ── R14 汇总/关键面后缀面板渲染与模型同口径 ── */
+{
+  const topo = (mut) => {
+    const m = {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+          length: 4.6, width: 1.9, mu_scale: 1 },
+        perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+          speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+      behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+        blocked: false, left_ok: true, right_ok: true },
+      control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+      odd: { in_odd: true, violations: [], visibility_m: 1200 },
+      tor: { state: 'READY' },
+    };
+    if (mut) mut(m);
+    return { metrics: m };
+  };
+  const chips = () => _els['hmi-alerts']._children || [];
+  /* live 故障帧：汇总最高严重度+共N项、tone-bad，后缀告警 */
+  updateHmiPanel(body, buildHmiState(topo((m) => {
+    m.control_debug.mode = 'DATA_TIMEOUT';
+    m.odd = { in_odd: false, violations: ['loc_untrustworthy'] };
+    m.safety_evidence = { fault: 'system_fault',
+      action: { immediate_stop: true } };
+  }), 'live'));
+  eq('R14 panel fault summary text',
+    _els['hmi-alert-summary'].textContent, '告警 · 共4项');
+  ok('R14 panel fault summary tone-bad',
+    _els['hmi-alert-summary'].className.includes('tone-bad'));
+  ok('R14 panel fault key suffix bad vocab',
+    _els['hmi-key-surfaces'].textContent.endsWith('·齐备但有告警')
+    && !_els['hmi-key-surfaces'].textContent.includes('严重'));
+  ok('R14 panel ODD chip tone-bad',
+    chips().some((c) => c.textContent.startsWith('超出 ODD')
+      && c.className.includes('tone-bad')));
+  /* stale crit+warn 多级分级计数 + 无全部正常 chip */
+  updateHmiPanel(body, buildHmiState(topo((m) => {
+    m.behavior.left_ok = false;
+  }), { state: 'stale', dataAgeSec: 120 }));
+  eq('R14 panel stale graded summary',
+    _els['hmi-alert-summary'].textContent, '严重 · 共2项（严重1·注意1）');
+  ok('R14 panel stale summary tone-crit',
+    _els['hmi-alert-summary'].className.includes('tone-crit'));
+  ok('R14 panel stale no all-normal chip',
+    !chips().some((c) => c.textContent === '全部正常'));
+  ok('R14 panel stale key suffix severe vocab',
+    _els['hmi-key-surfaces'].textContent.endsWith('·齐备但有严重告警'));
+  /* warn-only 后缀注意项 + 汇总注意 */
+  updateHmiPanel(body, buildHmiState(topo((m) => {
+    m.behavior.left_ok = false;
+  }), 'live'));
+  eq('R14 panel warn summary text',
+    _els['hmi-alert-summary'].textContent, '注意 · 共1项');
+  ok('R14 panel warn key suffix note vocab',
+    _els['hmi-key-surfaces'].textContent.endsWith('·齐备但有注意项'));
+  /* demo/unknown/disconnected 非 live 无全部正常 chip */
+  for (const fresh of ['demo', 'unknown',
+      { state: 'disconnected', dataAgeSec: 75 }]) {
+    updateHmiPanel(body, buildHmiState(topo(), fresh));
+    ok(`R14 panel non-live ${fresh.state || fresh} no all-normal`,
+      !chips().some((c) => c.textContent === '全部正常'));
+  }
+  /* live 全清全部正常保留 + 汇总正常无告警 */
+  updateHmiPanel(body, buildHmiState(topo(), 'live'));
+  eq('R14 panel live clear summary',
+    _els['hmi-alert-summary'].textContent, '正常 · 无告警');
+  ok('R14 panel live clear all-normal chip preserved',
+    chips().some((c) => c.textContent === '全部正常'));
 }
 
 done();
