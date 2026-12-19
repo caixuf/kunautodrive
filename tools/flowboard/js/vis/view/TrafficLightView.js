@@ -55,7 +55,7 @@ function _applySignalMaterials(materials, lensKind, state) {
     if (mat.map) mat.color.setHex(lit ? SCENE.tlCountdownFace : SCENE.tlDimDiffuse);
     // 状态辉光层与亮灯同步：远距/逆光下相位一眼可读，熄灯零辉光不误读
     const halo = mat.userData && mat.userData.haloMat;
-    if (halo) halo.opacity = lit ? 0.02 : 0.0; // R11 辉光再收至近无，消青色发光晕
+    if (halo) halo.opacity = lit ? 0.01 : 0.0; // R12 辉光再收，像素 B/G 不被青晕抬升
     if (mat.userData && mat.userData.lensKind) {
       const targetTex = lit ? mat.userData.activeTex : mat.userData.dimTex;
       if (targetTex && mat.map !== targetTex) {
@@ -87,20 +87,34 @@ function _addThreeSideVisor(parent, y, zCenter, housingMat) {
    * 0.42、宽 0.52（探出灯箱两侧）、厚 0.04 下倾，前缘
    * 下折唇高 0.13/宽 0.52——正面读作每灯上方一条檐口
    * 投影带，侧翼深 0.40/高 0.46 与檐口齐平。 */
+  /* R12 深色薄檐阴影：R11 浅灰宽厚檐（0.52 宽/唇 0.13/
+   * 旧浅灰 tlVisor）正面读作三层货架板。现檐宽收至
+   * 0.48、厚 0.025、唇高 0.07、深色 tlVisor，檐/唇/侧翼
+   * 全 castShadow 在灯箱上投真实阴影带——檐口靠阴影可读，
+   * 不靠浅色板面。 */
   const visorMat = getStdMaterial(SCENE.tlVisor, 0.62, 0.30);
-  const top = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.04, 0.52), visorMat);
+  const top = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.025, 0.48), visorMat);
   top.name = 'signal-visor-top';
   top.position.set(-0.34, y + 0.21, zCenter);
   top.rotation.z = 0.20;
-  const lip = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.13, 0.52), visorMat);
+  const lip = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.07, 0.48), visorMat);
   lip.name = 'signal-visor-lip';
-  lip.position.set(-0.54, y + 0.16, zCenter);
-  const leftW = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.46, 0.026), visorMat);
+  lip.position.set(-0.54, y + 0.185, zCenter);
+  const leftW = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.40, 0.02), visorMat);
   leftW.name = 'signal-visor-side';
   leftW.position.set(-0.34, y + 0.01, zCenter - 0.24);
-  const rightW = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.46, 0.026), visorMat);
+  const rightW = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.40, 0.02), visorMat);
   rightW.name = 'signal-visor-side';
   rightW.position.set(-0.34, y + 0.01, zCenter + 0.24);
+  /* R12 首版檐/唇/侧翼全 castShadow 把亮灯透镜整盘压黑
+   * （图证绿盘不可判）。阴影改贴面暗带：檐下 housing 面
+   * 一条深色薄带读作檐影，透镜不被影盖。 */
+  const shade = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.09, 0.46),
+    getStdMaterial(SCENE.tlVent, 0.9, 0.1));
+  shade.name = 'signal-visor-shadow';
+  shade.position.set(-0.17, y + 0.155, zCenter);
+  parent.add(shade);
+  for (const m of [top, lip, leftW, rightW]) { m.receiveShadow = true; }
   parent.add(top, lip, leftW, rightW);
 }
 
@@ -195,7 +209,7 @@ export function createTrafficLightView(scene) {
     // R7 压白芯：emissiveIntensity 2.0 为既有测试锁定口径不动，
     // 改压 emissive 色本身（×0.45）+ 透镜纹理本色加深，亮灯读作
     // 饱和本色盘而非白芯（旧版 emissive×map 双亮冲白）。
-    if (mat.emissive && mat.emissive.multiplyScalar) mat.emissive.multiplyScalar(0.10); // R11 深信号绿（emissive 再压，无青发光）
+    if (mat.emissive && mat.emissive.multiplyScalar) mat.emissive.multiplyScalar(0.10); // R12 emissive 口径（0.07 首版绿盘压黑回调）
     mat.userData = { lensKind, activeTex, dimTex };
     if (dimTex) {
       mat.color.setHex(SCENE.tlCountdownFace);

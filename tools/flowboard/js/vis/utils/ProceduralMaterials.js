@@ -242,6 +242,17 @@ export const STOREFRONT_TILE_M = 36;
 export const STOREFRONT_TILE_Y_M = 12;
 export const STOREFRONT_BAYS = 12;
 export const STOREFRONT_DOOR_BAY = 5;
+/* R12 门距记账口径：门心在 tile 内 (5.5/12)*36=16.5m，世界
+ * 采样下同一街面门心恒在 coord ≡ 16.5 (mod 36)，门距恒 36m。
+ * 转角双门相位口径：相邻两街面分别按各自世界坐标 (x / z)
+ * 独立取相位，拐角周长上两门距离 = 两面各自到拐角距离之和，
+ * 不承诺 ≥30m（最坏相位可接近 0）；承诺的只有单街面 36m
+ * 门距。storefrontDoorPhase 供单测锁此口径，不再口头声明。 */
+export const STOREFRONT_DOOR_CENTER_M = (STOREFRONT_DOOR_BAY + 0.5) / STOREFRONT_BAYS * STOREFRONT_TILE_M;
+export function storefrontDoorPhase(coord) {
+  const m = ((coord - STOREFRONT_DOOR_CENTER_M) % STOREFRONT_TILE_M + STOREFRONT_TILE_M) % STOREFRONT_TILE_M;
+  return Math.min(m, STOREFRONT_TILE_M - m); // 到最近门心的距离
+}
 
 /** 裙楼商业层：36m×12m 大 tile，12 开间仅 1 入口 + 11 连续橱窗。 */
 export function makeStorefrontTexture() {
@@ -268,95 +279,108 @@ export function makeStorefrontTexture() {
       ctx.fillRect(wx, wy, 20, 19);
     }
   }
-  // 店招带：逐开间明度变体 + 分缝（12 开间色序不重复相邻）
-  const signTones = ['#2c3844', '#42505e', '#333f4b', '#4a5866',
-    '#38434f', '#2e3a46', '#46545f', '#313d49',
-    '#3d4a57', '#2a3541', '#43515f', '#36424e'];
-  for (let bayI = 0; bayI < STOREFRONT_BAYS; bayI++) {
-    ctx.fillStyle = signTones[bayI];
-    ctx.fillRect(bayI * 64, 130, 64, 30);
-    ctx.fillStyle = 'rgba(210,222,232,0.20)';
-    ctx.fillRect(bayI * 64 + 6, 141, 52, 3);
-  }
-  ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  for (let x = 0; x <= W; x += 64) ctx.fillRect(x - 1, 130, 3, 30);
-  ctx.fillStyle = 'rgba(255,255,255,0.10)';
+  /* R12 裙楼去黑柱米块母题：R11 每 3m 一根 #141c26 黑柱 +
+   * 深色展台块 + 米色小块，沿街读作储物柜/黑柱阵列。现店招
+   * 为整幅连续 fascia、店面为整幅连续玻璃：内景深度靠逐开间
+   * 羽化明暗（边缘渐隐、无竖柱）、货架横线与吊灯点位差异，
+   * 玻璃竖框只留 1.5m 间距 2px 细框；入口靠内收门斗+雨棚+
+   * 暖光与橱窗可分，橱窗无门框把手无展台块。 */
+  const fascia = ctx.createLinearGradient(0, 130, 0, 160);
+  fascia.addColorStop(0, '#46525e');
+  fascia.addColorStop(0.55, '#39434d');
+  fascia.addColorStop(1, '#2f3842');
+  ctx.fillStyle = fascia;
+  ctx.fillRect(0, 130, W, 30);
+  ctx.fillStyle = 'rgba(215,228,238,0.16)';
   ctx.fillRect(0, 130, W, 2);
-  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillStyle = 'rgba(0,0,0,0.38)';
   ctx.fillRect(0, 158, W, 2);
-  // 通高店面：仅 DOOR_BAY 入口，其余连续橱窗内景变体
+  // 内景后墙：整幅纵深渐变（顶棚暗→中段暖灰→地坪暗）
+  const interior = ctx.createLinearGradient(0, 160, 0, 250);
+  interior.addColorStop(0, '#4a4642');
+  interior.addColorStop(0.35, '#6a6259');
+  interior.addColorStop(0.78, '#57504a');
+  interior.addColorStop(1, '#3a3735');
+  ctx.fillStyle = interior;
+  ctx.fillRect(0, 160, W, 90);
+  // 逐开间内景深度差异：羽化明暗带（亮=浅进深/暗=深进深），
+  // 横向渐变边缘归零，相邻开间无硬竖边、无柱感
   for (let col = 0; col < STOREFRONT_BAYS; col++) {
     const x = col * 64;
-    const wall = ctx.createLinearGradient(x, 160, x, 256);
-    wall.addColorStop(0, '#6b6257');
-    wall.addColorStop(0.55, '#57504a');
-    wall.addColorStop(1, '#3d3a38');
-    ctx.fillStyle = wall;
-    ctx.fillRect(x + 3, 160, 58, 90);
-    ctx.fillStyle = 'rgba(240,226,196,0.55)';
-    ctx.fillRect(x + 8, 166, 48, 3);
-    ctx.fillStyle = 'rgba(240,226,196,0.16)';
-    ctx.fillRect(x + 8, 169, 48, 7);
-    if (col === STOREFRONT_DOOR_BAY) {
-      // 36m 内唯一入口：内收门斗 + 窄双扇玻璃门 + 细把手 + 雨棚线
-      ctx.fillStyle = 'rgba(16,20,26,0.88)';
-      ctx.fillRect(x + 14, 180, 36, 70);
-      const door = ctx.createLinearGradient(x + 17, 184, x + 47, 250);
-      door.addColorStop(0, '#5d7180');
-      door.addColorStop(1, '#3c4c58');
-      ctx.fillStyle = door;
-      ctx.fillRect(x + 17, 184, 30, 66);
-      ctx.fillStyle = '#10161e';
-      ctx.fillRect(x + 31, 184, 2, 66);
-      ctx.fillStyle = 'rgba(225,236,244,0.75)';
-      ctx.fillRect(x + 28, 210, 2, 12);
-      ctx.fillRect(x + 34, 210, 2, 12);
-      ctx.fillStyle = 'rgba(255,255,255,0.20)';
-      ctx.fillRect(x + 4, 174, 56, 3); // 雨棚线
-      ctx.fillStyle = 'rgba(30,28,26,0.85)';
-      ctx.fillRect(x + 5, 228, 8, 20);
-      ctx.fillRect(x + 51, 222, 8, 26);
-    } else {
-      // 橱窗变体：展台高低/陈列/挂画按开间 hash 变位，连续
-      // 橱窗不复制同一格（无门框/把手，不读作柜门）
-      const tall = 22 + Math.floor(hash01(col, 7, 71) * 20);
-      const short = 14 + Math.floor(hash01(col, 11, 73) * 20);
-      const swap = hash01(col, 13, 79) > 0.5;
-      ctx.fillStyle = 'rgba(32,30,28,0.90)';
-      ctx.fillRect(x + (swap ? 36 : 9), 250 - tall, 16, tall);
-      ctx.fillRect(x + (swap ? 9 : 36), 250 - short, 19, short);
-      ctx.fillStyle = 'rgba(196,178,150,0.85)';
-      ctx.fillRect(x + (swap ? 40 : 13), 250 - tall - 11, 8, 11);
-      ctx.fillStyle = 'rgba(150,140,128,0.85)';
-      ctx.fillRect(x + (swap ? 14 : 41), 250 - short - 14, 9, 14);
-      ctx.fillStyle = 'rgba(226,214,190,0.5)';
-      ctx.fillRect(x + (swap ? 40 : 13), 250 - tall - 11, 8, 2);
-      ctx.strokeStyle = 'rgba(220,208,188,0.35)';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(x + 20 + Math.floor(hash01(col, 17, 83) * 10), 186, 18, 22);
-    }
-    const floor = ctx.createLinearGradient(x, 232, x, 250);
-    floor.addColorStop(0, 'rgba(210,222,232,0)');
-    floor.addColorStop(1, 'rgba(210,222,232,0.22)');
-    ctx.fillStyle = floor;
-    ctx.fillRect(x + 3, 232, 58, 18);
-    const glass = ctx.createLinearGradient(x, 160, x + 64, 256);
-    glass.addColorStop(0, 'rgba(124,144,158,0.34)');
-    glass.addColorStop(0.5, 'rgba(71,91,104,0.22)');
-    glass.addColorStop(1, 'rgba(98,118,131,0.30)');
-    ctx.fillStyle = glass;
-    ctx.fillRect(x + 3, 160, 58, 90);
-    ctx.fillStyle = 'rgba(215,228,238,0.10)';
+    const depth = hash01(col, 23, 91); // 0 深 .. 1 浅
+    const g = ctx.createLinearGradient(x, 0, x + 64, 0);
+    const tone = depth > 0.5 ? '232,220,198' : '18,20,24';
+    const a = 0.08 + Math.abs(depth - 0.5) * 0.34; // R12 内景深度差异图上可辨（首版过平）
+    g.addColorStop(0, `rgba(${tone},0)`);
+    g.addColorStop(0.5, `rgba(${tone},${a.toFixed(3)})`);
+    g.addColorStop(1, `rgba(${tone},0)`);
+    ctx.fillStyle = g;
+    ctx.fillRect(x, 160, 64, 90);
+    // 货架横线：高度/长度逐开间变位，低对比横向层次
+    ctx.fillStyle = 'rgba(226,214,190,0.34)';
+    const shelfY = 196 + Math.floor(hash01(col, 29, 93) * 22);
+    ctx.fillRect(x + 8, shelfY, 48, 2);
+    ctx.fillStyle = 'rgba(20,20,22,0.22)';
+    ctx.fillRect(x + 12, shelfY + 12, 40, 2);
+    // 吊灯点位逐开间错位（暖光小点，非米块）
+    const lampX = x + 14 + Math.floor(hash01(col, 31, 97) * 36);
+    ctx.fillStyle = 'rgba(240,226,196,0.65)';
+    ctx.fillRect(lampX, 172, 5, 2);
+    ctx.fillStyle = 'rgba(240,226,196,0.14)';
+    ctx.fillRect(lampX - 3, 174, 11, 9);
+  }
+  // 顶棚灯带 + 柜台地坪带：整幅连续横带（不逐开间断开）
+  ctx.fillStyle = 'rgba(240,226,196,0.42)';
+  ctx.fillRect(0, 165, W, 2);
+  ctx.fillStyle = 'rgba(240,226,196,0.10)';
+  ctx.fillRect(0, 167, W, 6);
+  const counter = ctx.createLinearGradient(0, 230, 0, 250);
+  counter.addColorStop(0, 'rgba(210,222,232,0.05)');
+  counter.addColorStop(1, 'rgba(210,222,232,0.20)');
+  ctx.fillStyle = counter;
+  ctx.fillRect(0, 230, W, 20);
+  // 唯一入口：内收门斗 + 双扇玻璃门 + 雨棚 + 门头暖光
+  {
+    const x = STOREFRONT_DOOR_BAY * 64;
+    ctx.fillStyle = 'rgba(240,226,196,0.30)';
+    ctx.fillRect(x + 6, 162, 52, 5); // 门头暖光带（入口标识）
+    ctx.fillStyle = 'rgba(12,16,22,0.92)';
+    ctx.fillRect(x + 11, 176, 42, 74); // 门斗内收暗框
+    ctx.fillStyle = '#2f4353'; // 门扇唯一色（单测数门扇=2）
+    ctx.fillRect(x + 14, 180, 17, 70);
+    ctx.fillRect(x + 33, 180, 17, 70);
+    ctx.fillStyle = 'rgba(190,214,230,0.28)';
+    ctx.fillRect(x + 16, 183, 5, 64);
+    ctx.fillRect(x + 35, 183, 5, 64);
+    ctx.fillStyle = 'rgba(225,236,244,0.85)';
+    ctx.fillRect(x + 28, 208, 2, 14); // 把手
+    ctx.fillRect(x + 34, 208, 2, 14);
+    ctx.fillStyle = 'rgba(230,238,244,0.55)';
+    ctx.fillRect(x + 4, 173, 56, 3); // 雨棚线
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(x + 8, 176, 48, 2);
+  }
+  // 整幅玻璃冷罩 + 两道宽幅斜反光（跨开间连续，不逐格复制）
+  const glass = ctx.createLinearGradient(0, 160, W, 250);
+  glass.addColorStop(0, 'rgba(124,144,158,0.30)');
+  glass.addColorStop(0.5, 'rgba(71,91,104,0.18)');
+  glass.addColorStop(1, 'rgba(98,118,131,0.26)');
+  ctx.fillStyle = glass;
+  ctx.fillRect(0, 160, W, 90);
+  ctx.fillStyle = 'rgba(215,228,238,0.09)';
+  for (const bx of [90, 470]) {
     ctx.beginPath();
-    ctx.moveTo(x + 12, 250);
-    ctx.lineTo(x + 36, 164);
-    ctx.lineTo(x + 48, 164);
-    ctx.lineTo(x + 24, 250);
+    ctx.moveTo(bx, 250);
+    ctx.lineTo(bx + 90, 160);
+    ctx.lineTo(bx + 150, 160);
+    ctx.lineTo(bx + 60, 250);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = '#141c26';
-    ctx.fillRect(x, 160, 3, 96);
   }
+  // 细竖框 1.5m 间距 2px 半透明（玻璃幕墙分格，非黑柱）
+  ctx.fillStyle = 'rgba(28,36,44,0.55)';
+  for (let x = 0; x <= W; x += 32) ctx.fillRect(x - 1, 160, 2, 90);
+  ctx.fillRect(0, 160, W, 2);
   ctx.fillStyle = '#222a33';
   ctx.fillRect(0, 248, W, 8);
   return _finish(key, c);
@@ -585,10 +609,10 @@ export function makeWearTexture(strong = false) {
     const r = 72 + hash01(i, 101, 3) * 82;
     const dark = i % 3 !== 2;
     const v = dark
-      ? (strong ? 78 : 110) + Math.floor(hash01(i, 101, 4) * (strong ? 48 : 55))
+      ? (strong ? 96 : 110) + Math.floor(hash01(i, 101, 4) * (strong ? 44 : 55)) // R12 大斑明度抬升，俯视云团收
       : 255;
     // R8 云团对比降：strong 暗斑 alpha 0.62→0.40，软斑只作明暗层次不读作云团
-    const a = dark ? (strong ? 0.60 : 0.42) : (strong ? 0.44 : 0.24); // R11 strong 软斑追尾可辨（R10 对比在追尾距离被雾/光照吃掉）
+    const a = dark ? (strong ? 0.40 : 0.42) : (strong ? 0.26 : 0.24); // R12 低频大斑对比收（俯视云团），追尾软斑改由中频层承担
     for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) {
       if (x + ox + r < 0 || x + ox - r > 256 || y + oy + r < 0 || y + oy - r > 256) continue;
       softBlob(x + ox, y + oy, r, v, a);
@@ -596,11 +620,17 @@ export function makeWearTexture(strong = false) {
   }
   // 中频斑只留大半径低 alpha 补层次（R7：旧 44 斑 r16..46 +
   // 1400 speckle α0.42 在追尾近景读作麻点/砂纸，全部去掉）。
-  for (let i = 0; i < 14; i++) {
+  for (let i = 0; i < 18; i++) {
     const x = hash01(i, 107, 1) * 256, y = hash01(i, 107, 2) * 256;
-    const r = 38 + hash01(i, 107, 3) * 42;
-    const v = (strong ? 116 : 128) + Math.floor(hash01(i, 107, 4) * (strong ? 48 : 52));
-    softBlob(x, y, r, v, strong ? 0.36 : 0.18); // R11 中频斑同步抬升，追尾前景有明暗层次
+    const r = 30 + hash01(i, 107, 3) * 38;
+    const v = (strong ? 100 : 128) + Math.floor(hash01(i, 107, 4) * (strong ? 44 : 52));
+    // R12 中频斑 wrap 镜像补画消 tile 接缝（R11 中频未镜像，
+    // 跨界斑被 tile 边切断，俯视可见周期接缝）；半径收小+
+    // 对比抬升，straight 追尾前景软斑可辨、俯视不读作云团
+    for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) {
+      if (x + ox + r < 0 || x + ox - r > 256 || y + oy + r < 0 || y + oy - r > 256) continue;
+      softBlob(x + ox, y + oy, r, v, strong ? 0.42 : 0.18);
+    }
   }
   return _finish(key, c);
 }

@@ -168,10 +168,11 @@ export function createETCGateView(scene) {
     const poleGeo   = new THREE.CylinderGeometry(0.08, 0.10, 5.0, 10);
     const beamGeo   = new THREE.BoxGeometry(0.12, 0.12, LANE_W - 0.15);
     const signGeo   = new THREE.BoxGeometry(0.06, 0.32, (LANE_W - 0.15) * 0.75);
-    /* R11 etc_plaza 岛面四周余量：R10 岛 2.7×1.35、底座垫
-     * 1.86×1.20，侧向余量仅 0.075m 图上贴边。岛扩至
-     * 3.4×1.70，垫四周余量 x 0.77 / z 0.25m，入图可读。 */
-    const islandGeo = new THREE.BoxGeometry(3.4, 0.20, 1.70);
+    /* R12 etc_plaza 余量真实放大（记账）：R11 岛 3.4×1.70
+     * 垫侧余量 0.25m 仍贴边。岛扩至 4.2×2.10，垫四周余量
+     * x 1.17 / z 0.45m；相邻岛间距 3.5m，岛间仍留 1.4m
+     * 车道净空，不侵车道。 */
+    const islandGeo = new THREE.BoxGeometry(4.2, 0.20, 2.10);
     const boothGeo  = new THREE.BoxGeometry(1.7, 2.3, 1.05);
     const roofGeo   = new THREE.BoxGeometry(1.85, 0.12, 1.2);
     const winGeo    = new THREE.BoxGeometry(0.04, 0.7, 0.85);
@@ -192,9 +193,9 @@ export function createETCGateView(scene) {
       island.castShadow = true; island.receiveShadow = true;
       g.add(island);
       // 岛端警示条（来车端，贴岛面）+ 亭体底座垫（底座贴合岛面）
-      const endStripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.02, 1.60), islandHazardMat);
+      const endStripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.02, 2.00), islandHazardMat);
       endStripe.name = 'etc-plaza-island-stripe';
-      endStripe.position.set(-1.50, 0.205, islandZ);
+      endStripe.position.set(-1.92, 0.205, islandZ);
       g.add(endStripe);
       const boothPlinth = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.08, 1.20),
         getStdMaterial(SCENE.etcPlinthConcrete, 0.8, 0.06));
@@ -224,25 +225,32 @@ export function createETCGateView(scene) {
       screenFace.position.set(-0.905, 1.13, islandZ);
       g.add(screenFace);
 
-      // ETC 门架
-      const pole1 = new THREE.Mesh(poleGeo, poleMat);
-      pole1.position.set(0, 2.5, poleZ1);
+      /* R12 门架立柱同岛面不穿台阶：旧 pole1/pole2 在 x=0
+       * 正穿收费亭体与岛面（柱底 y=0 埋入岛下）。现两柱移
+       * 岛东缘 x=1.62（垫边 0.93 与岛边 2.10 之间），柱底
+       * 落岛顶 y=0.20、柱顶齐横梁 4.85；首车道 pole1 无岛
+       * 落广场地面 y=0。横梁/车道牌随柱移至 x=1.62。 */
+      const islandPoleGeo = new THREE.CylinderGeometry(0.08, 0.10, 4.65, 10);
+      const pole1 = new THREE.Mesh(i === 0 ? poleGeo : islandPoleGeo, poleMat);
+      pole1.name = 'etc-plaza-pole';
+      pole1.position.set(1.62, i === 0 ? 2.5 : 2.525, poleZ1);
       pole1.castShadow = true;
       g.add(pole1);
-      const pole2 = new THREE.Mesh(poleGeo, poleMat);
-      pole2.position.set(0, 2.5, poleZ2);
+      const pole2 = new THREE.Mesh(islandPoleGeo, poleMat);
+      pole2.name = 'etc-plaza-pole';
+      pole2.position.set(1.62, 2.525, poleZ2);
       pole2.castShadow = true;
       g.add(pole2);
       const beam = new THREE.Mesh(beamGeo, poleMat);
-      beam.position.set(0, 4.85, zCenter);
+      beam.position.set(1.62, 4.85, zCenter);
       beam.castShadow = true;
       g.add(beam);
       const laneSign = new THREE.Mesh(signGeo, signMat);
-      laneSign.position.set(0.09, 4.85, zCenter);
+      laneSign.position.set(1.71, 4.85, zCenter);
       g.add(laneSign);
       const laneFace = _signPanel('ETC 车道', (LANE_W - 0.15) * 0.7, 0.26,
         _css(SCENE.etcSignGreen), _css(SCENE.etcSignFg), poleMat);
-      laneFace.position.set(0.055, 4.85, zCenter);
+      laneFace.position.set(1.675, 4.85, zCenter);
       g.add(laneFace);
 
       // 栏杆 boom（pivot 在 pole1 端，绕 Y 抬起）
@@ -250,7 +258,7 @@ export function createETCGateView(scene) {
       const boomGeo = new THREE.BoxGeometry(0.07, 0.07, boomLen);
       boomGeo.translate(0, 0, boomLen / 2);
       const boom = new THREE.Mesh(boomGeo, boomMat);
-      boom.position.set(0, 4.45, poleZ1);
+      boom.position.set(1.62, 4.45, poleZ1); // R12 随门架柱移岛东缘
       boom.castShadow = true;
       g.add(boom);
       booms.push(boom);
@@ -323,23 +331,23 @@ export function createETCGateView(scene) {
     const redBarMat = createEmissiveMaterial(SCENE.etcBarRed, 0.28);
     const lensMat = createEmissiveMaterial(SCENE.etcLensBlue, 0.65);
 
-    /* R11 安全岛四周余量入图：R10 岛 3.6×0.86，承托垫侧向
-     * 余量仅 0.12m、牌柱垫上沿余量 0.02m，图上底座贴岛边。
-     * 岛扩至 4.4×1.28（中心 z 2.00），垫四周余量
-     * ≥0.28m（牌柱垫上沿 0.28、机箱垫侧 0.28、端部 ≥0.79）。 */
-    const island = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.16, 1.28), islandMat);
+    /* R12 安全岛余量入图再放大：R11 岛 4.4×1.28 图上底座
+     * 仍贴岛边、余量不可读。岛扩至 5.2×1.70（中心 z 2.12，
+     * z∈[1.27,2.97] 车道侧不侵入），垫四周余量 ≥0.37m
+     * （机箱垫车道侧 0.37、牌柱垫外侧 0.61、端部 ≥1.19）。 */
+    const island = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.16, 1.70), islandMat);
     island.name = 'etc-safety-island';
-    island.position.set(0, 0.08, 2.00);
+    island.position.set(0, 0.08, 2.12);
     island.castShadow = true;
     island.receiveShadow = true;
     g.add(island);
 
     // R9 警示条只留岛端两道：R8 四道黄条横贯岛面读作沟槽切分，
     // 岛面应是整块混凝土灰承托面，警示只在来车端头
-    for (const sx of [-2.02, 2.02]) {
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.02, 1.20), hazardMat);
+    for (const sx of [-2.42, 2.42]) {
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.02, 1.62), hazardMat);
       stripe.name = 'etc-island-stripe';
-      stripe.position.set(sx, 0.165, 2.00);
+      stripe.position.set(sx, 0.165, 2.12);
       g.add(stripe);
     }
 
@@ -472,9 +480,12 @@ export function createETCGateView(scene) {
      * （z=2.22，岛面加宽后仍落岛），x=1.15 在牌背之后，
      * 双横臂沿 z 把牌背与立柱连成一体——正/背机位柱身都不
      * 切牌面。 */
-    const signPost = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 2.7, 10), poleMat);
+    const signPost = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 2.42, 10), poleMat);
     signPost.name = 'etc-island-sign-post';
-    signPost.position.set(1.15, 1.42, 2.16); // R9 柱基全落岛内（z 上沿 2.34<2.38）
+    // R12 立柱同岛面不穿台阶：旧柱高 2.7/中心 1.42 柱底
+    // y=0.07 穿承托垫（顶 0.23）与岛面（顶 0.16）；现柱底
+    // 恰落垫顶 0.23，与机箱/识别机同承托面，柱顶 2.65
+    signPost.position.set(1.15, 1.44, 2.16);
     signPost.castShadow = true;
     g.add(signPost);
     const postBase = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.10, 12), darkMetalMat);

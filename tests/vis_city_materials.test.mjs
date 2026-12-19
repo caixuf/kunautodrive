@@ -16,6 +16,8 @@ import {
   facadeWindowLit, groundRepeatForSize, hash01, makeFacadeTexture,
   makePavingTexture, makeWearTexture, treeTint, clearProceduralTextureCache,
   STOREFRONT_TILE_M, STOREFRONT_BAYS, STOREFRONT_DOOR_BAY,
+  STOREFRONT_TILE_Y_M, STOREFRONT_DOOR_CENTER_M, storefrontDoorPhase,
+  makeStorefrontTexture,
 } from '../tools/flowboard/js/vis/utils/ProceduralMaterials.js';
 import { getStdMaterial, getBox, getCylinder, getPlane, disposeOwned } from '../tools/flowboard/js/vis/core/AssetFactory.js';
 import { createConnectorView } from '../tools/flowboard/js/vis/view/ConnectorView.js';
@@ -34,7 +36,7 @@ import { createGroundView } from '../tools/flowboard/js/vis/view/GroundView.js';
 import { createRoadView } from '../tools/flowboard/js/vis/view/RoadView.js';
 import { createConstructionView } from '../tools/flowboard/js/vis/view/ConstructionView.js';
 import { groundSegmentCount } from '../tools/flowboard/js/vis/view/GroundView.js';
-import { signTextLayout } from '../tools/flowboard/js/vis/utils/CanvasTextureFactory.js';
+import { signTextLayout, SIGNAL_LENS_PALETTE } from '../tools/flowboard/js/vis/utils/CanvasTextureFactory.js';
 import { SCENE } from '../tools/flowboard/js/vis/theme/tokens.js';
 
 console.log('=== V-C2/V-C5/V-C6 程序化材质 ===\n');
@@ -587,8 +589,11 @@ function sharedAssetInScene(scene) {
       minModStrong = Math.min(minModStrong, (242 * (1 - a) + v * a) / 242);
     }
   }
-  ok('R11 strong 磨损调制深度 0.55..0.65（追尾软斑可辨，实测 ' + minModStrong.toFixed(2) + '）',
-    minModStrong >= 0.55 && minModStrong <= 0.65);
+  // R12 口径：低频大斑对比收（俯视云团消）后单斑调制深度
+  // 0.70..0.80；追尾软斑可辨改由中频层（wrap 消接缝、半径
+  // 收小）+ strength 0.88 承担，图证 straight-chase r12
+  ok('R12 strong 磨损调制深度 0.70..0.80（云团收，实测 ' + minModStrong.toFixed(2) + '）',
+    minModStrong >= 0.70 && minModStrong <= 0.80);
 }
 
 // ── R4：路口补丁羽化裙边 + 导流虚线整段不碎 ──
@@ -1011,11 +1016,11 @@ function sharedAssetInScene(scene) {
   };
   const redHalos = halos();
   ok('信号灯红相位 halo 恰一亮（' + redHalos.join(',') + '）',
-    redHalos.filter((v) => v > 0.005).length === 1 && Math.max(...redHalos) === 0.02); // R11 halo 0.02 精确口径
+    redHalos.filter((v) => v > 0.005).length === 1 && Math.max(...redHalos) === 0.01); // R12 halo 0.01 精确口径
   tl.update(tlEnt('green'));
   const greenHalos = halos();
   ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
-    greenHalos.filter((v) => v > 0.005).length === 1 && Math.max(...greenHalos) === 0.02
+    greenHalos.filter((v) => v > 0.005).length === 1 && Math.max(...greenHalos) === 0.01
     && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
   {
     // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内，背面不漏光
@@ -1743,8 +1748,8 @@ function sharedAssetInScene(scene) {
   }
 
   // V-C6 TL 遮阳上檐/侧翼 + 绿芯 token；车库顶灯/红管哑光
-  ok('R11 TL 深信号绿 token（0x' + SCENE.tlGreen.toString(16) + '）',
-    SCENE.tlGreen === 0x0a7d33);
+  ok('R12 TL 深信号绿 token（0x' + SCENE.tlGreen.toString(16) + '）',
+    SCENE.tlGreen === 0x067a16);
   {
     const tScene = new THREE.Scene();
     const tl = createTrafficLightView(tScene);
@@ -1899,9 +1904,9 @@ function sharedAssetInScene(scene) {
         lipW = Math.max(lipW, o.geometry.parameters.depth || 0);
       }
     });
-    ok('R11 TL 遮阳上檐正面投影（深 ' + topD.toFixed(2) + '≥0.40 宽 '
-      + topW.toFixed(2) + '≥0.50 唇高 ' + lipH.toFixed(2) + ' 唇宽 ' + lipW.toFixed(2) + '）',
-      topD >= 0.40 && topW >= 0.50 && lipH >= 0.12 && lipW >= 0.50);
+    ok('R12 TL 深色薄檐（深 ' + topD.toFixed(2) + '≥0.40 宽 '
+      + topW.toFixed(2) + '≤0.50 唇高 ' + lipH.toFixed(2) + '≤0.08 唇宽 ' + lipW.toFixed(2) + '）',
+      topD >= 0.40 && topW <= 0.50 && topW >= 0.46 && lipH <= 0.08 && lipW <= 0.50);
     tl.clear();
   }
   {
@@ -1962,6 +1967,193 @@ function sharedAssetInScene(scene) {
     const g = (SCENE.tlGreen >> 8) & 255, b = SCENE.tlGreen & 255;
     ok('R11 TL 深信号绿去青（G=' + g + ' B=' + b + '，B/G≤0.45）',
       g >= 100 && b / g <= 0.45);
+  }
+}
+
+// ── R12 必须改 ──
+{
+  // V-C2 删穿转角直带：fillet 扩盖 hw..hw+0.62 直带 + 世界 UV 同色
+  const sc = new THREE.Scene();
+  createConnectorView(sc).build({ edges: [
+    { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+    { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+    { id: 's', type: 'urban', name: 's', lanes: 4, lane_width: 3.5, nodes: [[0, -160, 0], [0, 0, 0]] },
+    { id: 'n', type: 'urban', name: 'n', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [0, 160, 0]] },
+  ] });
+  let fillet = null;
+  sc.traverse((o) => { if (o.name === 'junction-corner-fillet') fillet = o; });
+  const inTri = (px, pz, a, b, c) => {
+    const d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+    if (Math.abs(d) < 1e-9) return false;
+    const l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (pz - c[1])) / d;
+    const l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (pz - c[1])) / d;
+    return l1 >= -1e-6 && l2 >= -1e-6 && l1 + l2 <= 1 + 1e-6;
+  };
+  const fPos = fillet ? fillet.geometry.attributes.position : null;
+  const fTris = [];
+  if (fPos) for (let i = 0; i + 2 < fPos.count; i += 3) {
+    fTris.push([0, 1, 2].map((k) => [fPos.getX(i + k), fPos.getZ(i + k)]));
+  }
+  let bandCovered = 0;
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+    if (fTris.some((t) => inTri(sx * 10.5, sz * 7.3, t[0], t[1], t[2]))
+      && fTris.some((t) => inTri(sx * 7.3, sz * 10.5, t[0], t[1], t[2]))) bandCovered++;
+  }
+  eq('R12 转角浅灰直带被 fillet 全盖（四象限）', bandCovered, 4);
+  const fUv = fillet ? fillet.geometry.attributes.uv : null;
+  let uvOk = !!fUv && fUv.count === fPos.count;
+  if (uvOk) for (let i = 0; i < fPos.count; i++) {
+    if (Math.abs(fUv.getX(i) - fPos.getX(i) / 8) > 1e-6
+      || Math.abs(fUv.getY(i) - fPos.getZ(i) / 8) > 1e-6) uvOk = false;
+  }
+  ok('R12 fillet 世界 UV 与主路同相位 + 同色同法线（无三角轮廓）',
+    uvOk && fillet.material.color.getHex() === SCENE.asphalt
+    && Math.abs(fillet.material.normalScale.x - 0.22) < 1e-9);
+
+  // V-C5 裙楼连续玻璃：纹理门扇计数=2、无黑柱、uniform 门距
+  {
+    const rects = [];
+    let curStyle = '';
+    const recCtx = new Proxy({}, {
+      get: (t, k) => {
+        if (k === 'createLinearGradient' || k === 'createRadialGradient') {
+          return () => ({ addColorStop() {} });
+        }
+        if (k === 'fillRect') return (x, y, w, h) => rects.push({ style: curStyle, x, y, w, h });
+        if (k === 'getImageData') return (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h });
+        if (k === 'measureText') return () => ({ width: 0 });
+        return () => {};
+      },
+      set: (t, k, v) => { if (k === 'fillStyle') curStyle = String(v); return true; },
+    });
+    const prevCreate = globalThis.document.createElement;
+    globalThis.document.createElement = (tag) => (tag === 'canvas'
+      ? { width: 0, height: 0, getContext: () => recCtx } : {});
+    clearProceduralTextureCache();
+    const tex = makeStorefrontTexture();
+    globalThis.document.createElement = prevCreate;
+    const doorLeaves = rects.filter((r) => r.style === '#2f4353').length;
+    const blackPillars = rects.filter((r) => r.w <= 3 && r.h >= 90
+      && /#141c26|rgba\(20,28,38/.test(r.style)).length;
+    ok('R12 裙楼纹理门计数（门扇 ' + doorLeaves + '=2 即一门，黑柱 ' + blackPillars + '=0）',
+      !!tex && doorLeaves === 2 && blackPillars === 0);
+    const bScene = new THREE.Scene();
+    const bv = createBuildingView(bScene);
+    bv.build(roadNetwork, { perfTier: 'high' });
+    let podium = null;
+    bScene.traverse((o) => {
+      if (o.isInstancedMesh && o.name === 'building-podiums-near') podium = o; // 近批裙楼才是 storefront 材质（远批 facade）
+    });
+    const fake = { vertexShader: '#include <begin_vertex>',
+      fragmentShader: '#include <map_fragment>', uniforms: {} };
+    if (podium && podium.material.onBeforeCompile) podium.material.onBeforeCompile(fake);
+    ok('R12 裙楼门距 uniform（cityTileM='
+      + (fake.uniforms.cityTileM ? fake.uniforms.cityTileM.value : '?')
+      + ' cityTileMY=' + (fake.uniforms.cityTileMY ? fake.uniforms.cityTileMY.value : '?') + '）',
+      !!podium && fake.uniforms.cityTileM.value === STOREFRONT_TILE_M
+      && fake.uniforms.cityTileMY.value === STOREFRONT_TILE_Y_M
+      && STOREFRONT_TILE_M >= 30);
+    bv.clear();
+    ok('R12 转角双门相位口径（门心 ' + STOREFRONT_DOOR_CENTER_M + 'm，'
+      + 'phase(16.5)=' + storefrontDoorPhase(16.5)
+      + ' phase(52.5)=' + storefrontDoorPhase(52.5)
+      + ' phase(0)=' + storefrontDoorPhase(0).toFixed(1) + '，两面独立相位）',
+      storefrontDoorPhase(STOREFRONT_DOOR_CENTER_M) === 0
+      && storefrontDoorPhase(STOREFRONT_DOOR_CENTER_M + 36) === 0
+      && Math.abs(storefrontDoorPhase(0) - 16.5) < 1e-9);
+  }
+
+  // V-C6 TL 像素口径 + 未亮箭头不可辨 + 深色薄檐阴影
+  {
+    const rgb = (css) => [1, 3, 5].map((i) => parseInt(css.slice(i, i + 2), 16));
+    const [cr, cg, cb] = rgb(SIGNAL_LENS_PALETTE.green.core);
+    const [, gg, gb] = rgb(SIGNAL_LENS_PALETTE.green.glow);
+    ok('R12 TL 绿源 B/G 留像素余量（core B/G=' + (cb / cg).toFixed(2)
+      + ' glow B/G=' + (gb / gg).toFixed(2) + ' ≤0.25，G=' + cg + ' 明度下沉）',
+      cb / cg <= 0.25 && gb / gg <= 0.25 && cg <= 125 && cr <= 16);
+    const lum = (css) => { const [r, g, b] = rgb(css); return (0.299 * r + 0.587 * g + 0.114 * b) / 255; };
+    const discLum = lum('#11161f');
+    const dimDiff = Math.max(...['red', 'yellow', 'green'].map(
+      (k) => Math.abs(lum(SIGNAL_LENS_PALETTE[k].dim) - discLum)));
+    ok('R12 未亮箭头不可辨（dim 与面罩底明度差 ' + dimDiff.toFixed(3) + ' ≤0.03）',
+      dimDiff <= 0.03);
+    const tScene = new THREE.Scene();
+    const tl = createTrafficLightView(tScene);
+    tl.update({ entities: [{ type: 'tl', id: 81, x: 50, y: 6, heading: 0, state: 'green', has_left_arrow: true, left_state: 'green' }] });
+    let visorDark = false, visorShadow = false, visorCount = 0;
+    tScene.traverse((o) => {
+      if (o.name && o.name.startsWith('signal-visor-')) {
+        visorCount++;
+        if (o.material.color.getHex() === SCENE.tlVisor) visorDark = true;
+        if (o.name === 'signal-visor-shadow') visorShadow = true; // 贴面檐影带（castShadow 压黑透镜已撤）
+      }
+    });
+    const vl = ((SCENE.tlVisor >> 16) & 255) * 0.299
+      + ((SCENE.tlVisor >> 8) & 255) * 0.587 + (SCENE.tlVisor & 255) * 0.114;
+    ok('R12 深色薄檐阴影（檐件 ' + visorCount + '，tlVisor 明度 ' + vl.toFixed(0)
+      + ' 深色，castShadow=' + visorShadow + '）',
+      visorCount >= 18 && visorDark && visorShadow && vl <= 70
+      && SCENE.tlCountdownFace === 0xffffff); // 亮灯 diffuse token 在场（注释吞 token 回归）
+    tl.clear();
+  }
+
+  // V-C6 ETC 岛余量放大 + 立柱落岛面
+  {
+    const eScene = new THREE.Scene();
+    const etc = createETCGateView(eScene);
+    etc.update({ entities: [{ type: 'etc_gate', id: 82, x: 100, y: 0, heading: 0, state: 'closed' }] });
+    let island = null, post = null; const plinths = [];
+    eScene.traverse((o) => {
+      if (o.name === 'etc-safety-island') island = o;
+      if (o.name === 'etc-island-sign-post') post = o;
+      if (o.name === 'etc-device-plinth') plinths.push(o);
+    });
+    const ip = island.geometry.parameters;
+    let minMargin = Infinity;
+    for (const pl of plinths) {
+      const pp = pl.geometry.parameters;
+      minMargin = Math.min(minMargin,
+        (pl.position.x - pp.width / 2) - (island.position.x - ip.width / 2),
+        (island.position.x + ip.width / 2) - (pl.position.x + pp.width / 2),
+        (pl.position.z - pp.depth / 2) - (island.position.z - ip.depth / 2),
+        (island.position.z + ip.depth / 2) - (pl.position.z + pp.depth / 2));
+    }
+    const postBottom = post.position.y - post.geometry.parameters.height / 2;
+    ok('R12 ETC 岛余量入图（岛 ' + ip.width + '×' + ip.depth
+      + '，最小余量 ' + minMargin.toFixed(2) + 'm ≥0.35，牌柱底 y='
+      + postBottom.toFixed(2) + ' 落垫顶不穿台阶）',
+      ip.width >= 5.2 && ip.depth >= 1.7 && minMargin >= 0.35
+      && Math.abs(postBottom - 0.23) < 1e-9);
+    etc.clear();
+    const pScene = new THREE.Scene();
+    const plaza = createETCGateView(pScene);
+    plaza.update({ entities: [{ type: 'etc_gate', id: 83, x: 100, y: 0,
+      heading: 0, state: 'closed', gate_style: 'etc_plaza' }] });
+    const islands = [], pads = [], poles = [], booths = [];
+    pScene.traverse((o) => {
+      if (o.name === 'etc-plaza-island') islands.push(o);
+      if (o.name === 'etc-plaza-booth-plinth') pads.push(o);
+      if (o.name === 'etc-plaza-pole') poles.push(o);
+      if (o.name === 'etc-plaza-booth') booths.push(o);
+    });
+    let plazaMargin = Infinity;
+    islands.forEach((isl, i) => {
+      const a = isl.geometry.parameters, b = pads[i].geometry.parameters;
+      plazaMargin = Math.min(plazaMargin, (a.width - b.width) / 2, (a.depth - b.depth) / 2);
+    });
+    const poleInBooth = poles.some((p) => booths.some((b) => {
+      const bp = b.geometry.parameters;
+      return Math.abs(p.position.x - b.position.x) < bp.width / 2
+        && Math.abs(p.position.z - b.position.z) < bp.depth / 2;
+    }));
+    const poleBottoms = poles.map((p) => p.position.y - p.geometry.parameters.height / 2);
+    ok('R12 etc_plaza 余量真实放大（岛 '
+      + islands[0].geometry.parameters.width + '×' + islands[0].geometry.parameters.depth
+      + '，最小余量 ' + plazaMargin.toFixed(2) + 'm ≥0.45，门架柱 '
+      + poles.length + ' 根不穿亭体，柱底 min ' + Math.min(...poleBottoms).toFixed(2) + '）',
+      islands.length === 4 && plazaMargin >= 0.45 && poles.length === 8
+      && !poleInBooth && Math.min(...poleBottoms) >= 0);
+    plaza.clear();
   }
 }
 

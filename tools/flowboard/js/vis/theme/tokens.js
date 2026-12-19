@@ -94,7 +94,7 @@ export const SCENE = {
   tlBackplateBorder: 0x9fb0bd, // R9 再压白框：反光边降灰蓝，背面提亮靠面板不靠白框
   tlRed: 0xff3030,            // 信号红
   tlYellow: 0xffbb00,         // 信号黄
-  tlGreen: 0x0a7d33,          // R11 深信号绿（R10 0x0a9a4a 仍偏青发光，色相向纯绿收+降明度）
+  tlGreen: 0x067a16,          // R12 像素口径深绿：r11 图实测绿盘像素 B/G=0.63（蓝天光放大 B 通道），源 B/G 压至 0.18、G 125→122 明度下沉
   percFacility: 0xffb347,     // 道路设施/树木/灯杆 3D 感知角标框（琥珀金）
   /* 程序化世界引擎构件语义色（交通标志 / 街道设施 / 场景精修地标） */
   signRed: 0xd62828,          // 禁令/停车标志交通红
@@ -123,9 +123,10 @@ export const SCENE = {
   etcLedGreen: 0x22c55e, etcBarWhite: 0xf8fafc, etcBarRed: 0xdc2626,
   etcLensBlue: 0x38bdf8, etcSignBack: 0x7c8a99, etcSignBackRib: 0x5b6b7c, // R7 牌背非纯黑
   /* 信号灯补充（R6 裸 hex token 化） */
-  tlPole: 0x5a626d, tlDimDiffuse: 0x8a9099, tlCountdownFace: 0xffffff,
+  tlPole: 0x5a626d, tlDimDiffuse: 0x4c545e, // R12 未亮灯盘 diffuse 压暗，箭头不可辨
+  tlCountdownFace: 0xffffff,
   /* R7 背面结构对比 + 顶部辅标牌（capTex 三 CSS 色 token 化） */
-  tlBackPanel: 0x6d7d8c, tlDoor: 0x80909f, tlVent: 0x2a333f, tlVisor: 0x71808f, // R11 遮阳罩再提亮，正面投影与灯箱分层
+  tlBackPanel: 0x6d7d8c, tlDoor: 0x80909f, tlVent: 0x2a333f, tlVisor: 0x2e3742, // R12 深色薄檐：R11 浅灰厚檐读作货架层板，现深色薄檐+投影阴影
   tlCapBg: 0x0f1620, tlCapFg: 0xffffff, tlCapBorder: 0xe2e8f0,
   garageWallBand: 0x3d4c5a, // R11 墙面导视带压饱和（灰蓝，旧 0x2c4a66 近景饱和蓝带）
   vergeSoil: 0x5c6b4a,       // R8 路侧土草带（人行道外收边层次，非 verge 锁定色）

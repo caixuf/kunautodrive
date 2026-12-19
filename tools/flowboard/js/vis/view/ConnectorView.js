@@ -75,7 +75,7 @@ export function createConnectorView(scene) {
       color: colorHex,
       map: getAsphaltTexture(),
       normalMap: getAsphaltNormalTexture(),
-      normalScale: new THREE.Vector2(0.4, 0.4),
+      normalScale: new THREE.Vector2(0.22, 0.22), // R12 与主路同口径（旧 0.4 令 fillet/补丁法线更糙、三角轮廓可辨）
       roughness: 0.88,
       metalness: 0.02,
       side: THREE.DoubleSide,
@@ -564,6 +564,7 @@ export function createConnectorView(scene) {
     const apronPos = [];          // R7 路口四角人行道铺装扇面（合并三角）
     const cornerCurbPos = [];     // R7 四角圆角路缘带（合并三角）
     const cornerFilletPos = [];   // R11 四角沥青转角 fillet（消月牙）
+    const cornerFilletUv = [];    // R12 fillet 世界 UV（旧无 UV 恒定采样成暗三角）
 
     for (let ci = 0; ci < centers.length; ci++) {
       const c = centers[ci];
@@ -851,10 +852,21 @@ export function createConnectorView(scene) {
               const aa = a0 + da * (k / 12);
               arcPts.push({ x: O.x + Math.cos(aa) * Rr, z: O.z + Math.sin(aa) * Rr }); // exempt: 圆弧点
             }
-            // 沥青 fillet：方角 cii → 切点 → 弧 → 切点，扇形三角
-            const fillet = [cii, T1, ...arcPts.slice(1, -1), T2];
+            /* R12 删穿转角浅灰直带：R11 fillet 只盖 cii→弧，
+             * 弧西南侧 hw..hw+0.62 的路肩/路缘直带仍沿两臂直穿
+             * 方角成浅灰 L 带，圆弧不是唯一分界。现 fillet 扩至
+             * 两臂路面边线交点 P 与切点垂足 A1/A2（路面边线上的
+             * 切点投影），整块盖住直带——沥青/铺装分界只剩
+             * 圆弧 + 其切线方向的直路缘。UV 按世界坐标/沥青
+             * tile 与主路同相位，材质同色同磨损，无三角轮廓。 */
+            const P = lineIntersect(a1, a1.hw, a2, a2.hw) || cii;
+            const A1 = { x: T1.x - n1.x * 0.62, z: T1.z - n1.z * 0.62 };
+            const A2 = { x: T2.x - n2.x * 0.62, z: T2.z - n2.z * 0.62 };
+            const fillet = [P, A1, T1, ...arcPts.slice(1, -1), T2, A2];
             for (let k = 1; k + 1 < fillet.length; k++) {
-              pushTriPos(cornerFilletPos, fillet[0], fillet[k], fillet[k + 1], baseY + 0.108);
+              const tri = [fillet[0], fillet[k], fillet[k + 1]];
+              pushTriPos(cornerFilletPos, tri[0], tri[1], tri[2], baseY + 0.108);
+              for (const q of tri) cornerFilletUv.push(q.x / ASPHALT_TILE_M, q.z / ASPHALT_TILE_M);
             }
             // 路缘带沿弧外侧（朝 O 侧=铺装侧）贴路面边缘
             const end1 = { x: cii.x + d1.x * (Lt + 1.8), z: cii.z + d1.z * (Lt + 1.8) };
@@ -867,8 +879,8 @@ export function createConnectorView(scene) {
               let nx = -ez / el, nz = ex / el;
               const mx = (pA.x + pB.x) / 2, mz = (pA.z + pB.z) / 2;
               if (nx * (O.x - mx) + nz * (O.z - mz) < 0) { nx = -nx; nz = -nz; }
-              const qA = { x: pA.x + nx * 0.32, z: pA.z + nz * 0.32 };
-              const qB = { x: pB.x + nx * 0.32, z: pB.z + nz * 0.32 };
+              const qA = { x: pA.x + nx * 0.24, z: pA.z + nz * 0.24 }; // R12 路缘带收窄，弧为分界非宽亮带
+              const qB = { x: pB.x + nx * 0.24, z: pB.z + nz * 0.24 };
               pushTriPos(cornerCurbPos, pA, pB, qB, baseY + 0.16);
               pushTriPos(cornerCurbPos, pA, qB, qA, baseY + 0.16);
             }
@@ -1108,6 +1120,7 @@ export function createConnectorView(scene) {
       // 月牙区，圆弧路缘即其外缘（贴路面边缘）
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(cornerFilletPos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(cornerFilletUv, 2));
       geo.computeVertexNormals();
       const mesh = new THREE.Mesh(geo, _makeAsphaltMat(JUNCTION_COLOR, -1));
       mesh.name = 'junction-corner-fillet';

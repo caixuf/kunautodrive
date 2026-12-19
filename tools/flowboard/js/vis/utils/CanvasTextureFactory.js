@@ -322,14 +322,14 @@ export function makeStripeTexture(color1, color2, opts = {}) {
 // 4. GB 14886-2016 交通信号灯光学透镜与倒计时纹理
 // ═══════════════════════════════════════════════════════════
 
-const SIGNAL_COLOR_CSS = {
+export const SIGNAL_LENS_PALETTE = { // R12 导出供单测锁像素口径（圆盘/箭头同源同色）
   // dim 为未亮灯盘：R5 降饱和向灰收（旧值纯色暗红/暗黄/暗绿，
   // 日光下未亮灯也读作亮着的彩色盘，干扰相位判读）
   // R7 压白芯：core 本色加深饱和（旧 #2eff8a 等近白亮色与
   // emissive 叠加冲成白盘），亮灯靠饱和度而非亮度白芯判读。
-  red:    { core: '#d81f1f', glow: '#a81212', dim: '#2a1a1a' },
-  yellow: { core: '#e09500', glow: '#b97a00', dim: '#2a2416' },
-  green:  { core: '#067a30', glow: '#045c26', dim: '#16241c' }, // R11 深信号绿芯（去青，emissive 叠加不冲薄荷）
+  red:    { core: '#d81f1f', glow: '#a81212', dim: '#1a1414' }, // R12 dim 贴近面罩底 #11161f，未亮箭头不可辨
+  yellow: { core: '#e09500', glow: '#b97a00', dim: '#1a1711' },
+  green:  { core: '#057a14', glow: '#045c10', dim: '#121a15' }, // R12 源 B/G=0.16、G=122 明度下沉（首版 G=110+檐影压黑回调），渲染像素 B/G≤0.45 留余量
 };
 
 function _putCachedTex(key, tex) {
@@ -357,7 +357,7 @@ export function makeSignalLensTexture(kind, colorKey, active = true) {
   const size = 128;
   const c = _createCanvas(size, size);
   const ctx = c.getContext('2d');
-  const pal = SIGNAL_COLOR_CSS[colorKey] || SIGNAL_COLOR_CSS.red;
+  const pal = SIGNAL_LENS_PALETTE[colorKey] || SIGNAL_LENS_PALETTE.red;
 
   ctx.fillStyle = '#080b10';
   ctx.fillRect(0, 0, size, size);
