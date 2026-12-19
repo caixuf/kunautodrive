@@ -4,13 +4,19 @@
  * 跑法：node --import ./tests/support/three-real-preload.mjs tests/vis_city_materials.test.mjs
  */
 import { ok, eq, done } from './test-utils.mjs';
+import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  parseTimeoutMs, createLogSink, VIS_SMOKE_TIMEOUT_MAX_MS,
+} from './run_vis_smoke.mjs';
 import {
   CITY_PERF_BUDGET, applyDualScaleGround, applyWorldDetail, applyWorldFacade,
   canopyClusterCount, canopyClusters, canopyDetail, facadeVariantForSeed,
   facadeWindowLit, groundRepeatForSize, hash01, makeFacadeTexture,
-  makePavingTexture, makeWearTexture, treeTint,
+  makePavingTexture, makeWearTexture, treeTint, clearProceduralTextureCache,
 } from '../tools/flowboard/js/vis/utils/ProceduralMaterials.js';
-import { getStdMaterial, getBox, disposeOwned } from '../tools/flowboard/js/vis/core/AssetFactory.js';
+import { getStdMaterial, getBox, getCylinder, getPlane, disposeOwned } from '../tools/flowboard/js/vis/core/AssetFactory.js';
 import { createConnectorView } from '../tools/flowboard/js/vis/view/ConnectorView.js';
 import { createRoadFacilityView } from '../tools/flowboard/js/vis/view/RoadFacilityView.js';
 import { createGarageView } from '../tools/flowboard/js/vis/view/GarageView.js';
@@ -86,6 +92,53 @@ for (const [c, r, mt] of [[-1, 0.5, 0], [0x1000000, 0.5, 0], [1.5, 0.5, 0],
   ok('getStdMaterial 边界值 0/1 可用', !!lo && !!hi
     && (typeof lo.roughness !== 'number' || lo.roughness === 0)
     && (typeof hi.metalness !== 'number' || hi.metalness === 0));
+}
+
+// ── R4：getBox/getCylinder/getPlane 值域 ──
+for (const [label, fn] of [
+  ['getBox 负宽', () => getBox(-1, 1, 1)],
+  ['getBox 零高', () => getBox(1, 0, 1)],
+  ['getBox NaN', () => getBox(NaN, 1, 1)],
+  ['getBox 超大', () => getBox(10001, 1, 1)],
+  ['getCylinder 负半径', () => getCylinder(-0.1, 0.2, 1)],
+  ['getCylinder 双零半径', () => getCylinder(0, 0, 1)],
+  ['getCylinder 零高', () => getCylinder(0.1, 0.2, 0)],
+  ['getCylinder seg 非整数', () => getCylinder(0.1, 0.2, 1, 7.5)],
+  ['getCylinder seg 过小', () => getCylinder(0.1, 0.2, 1, 2)],
+  ['getCylinder seg 过大', () => getCylinder(0.1, 0.2, 1, 129)],
+  ['getPlane 负宽', () => getPlane(-2, 1)],
+  ['getPlane Infinity', () => getPlane(1, Infinity)],
+]) {
+  let threw = false;
+  try { fn(); } catch { threw = true; }
+  ok('AssetFactory 拒绝 ' + label, threw);
+}
+
+// ── R4：smoke timeout 上界 + 日志不可写降级 + finish 落盘 ──
+eq('smoke timeout 默认 180s', parseTimeoutMs(undefined), 180000);
+eq('smoke timeout 上界值可用', parseTimeoutMs(String(VIS_SMOKE_TIMEOUT_MAX_MS)),
+  VIS_SMOKE_TIMEOUT_MAX_MS);
+for (const bad of ['abc', '0', '-5', String(VIS_SMOKE_TIMEOUT_MAX_MS + 1), '99999999999']) {
+  let threw = false;
+  try { parseTimeoutMs(bad); } catch { threw = true; }
+  ok('smoke timeout 拒绝 ' + bad, threw);
+}
+{
+  const warnings = [];
+  const badSink = createLogSink('/nonexistent-dir-vcity-r4/vis-smoke.log',
+    (m) => warnings.push(m));
+  badSink.write('透传内容不落盘\n');
+  await new Promise((r) => setTimeout(r, 80));
+  ok('smoke 日志不可写降级不崩（disabled+警告）',
+    badSink.disabled && warnings.length >= 1);
+  await badSink.close();
+  const goodPath = join(tmpdir(), 'vis-smoke-r4-test.log');
+  const goodSink = createLogSink(goodPath, (m) => warnings.push(m));
+  goodSink.write('line1\n');
+  goodSink.write('line2-tail\n');
+  await goodSink.close(); // 等 finish 后文件必须完整
+  eq('smoke 日志 close 后完整落盘', readFileSync(goodPath, 'utf8'), 'line1\nline2-tail\n');
+  ok('smoke 日志可写时不降级', !goodSink.disabled);
 }
 
 // ── 性能预算口径 ──
@@ -277,6 +330,17 @@ function sharedAssetInScene(scene) {
   ok('low 档近/远批次 castShadow 全关',
     [...lo.near, ...lo.far].length > 0
     && [...lo.near, ...lo.far].every((x) => x[1] === false));
+  // R4 podium 存在性：高层裙楼批次必须真实存在（旧断言只查 bodies/roofs，
+  // podium 缺席时 castShadow 全 true 仍空转绿）
+  bv.build(roadNetwork, { perfTier: 'high' });
+  let podiumMesh = null;
+  sc.traverse((o) => {
+    if (o.isInstancedMesh && o.name.startsWith('building-podiums-')) podiumMesh = o;
+  });
+  ok('podium 裙楼批次存在且实例数>0（' + (podiumMesh ? podiumMesh.name + '×' + podiumMesh.count : '无') + '）',
+    !!podiumMesh && podiumMesh.count > 0);
+  const podiumMatSpy = podiumMesh ? spy(podiumMesh.material) : null;
+  const podiumGeoSpy = podiumMesh ? spy(podiumMesh.geometry) : null;
   // Building clear 所有权：自有材质释放、重建不崩
   let ownSpy = null;
   sc.traverse((o) => {
@@ -287,6 +351,9 @@ function sharedAssetInScene(scene) {
   ok('Building 自有材质在场（spy 目标真实）', !!ownSpy);
   bv.clear();
   ok('Building clear 释放自有材质', ownSpy && ownSpy() >= 1);
+  // podium 材质/几何跨批次共享：disposeOwned 去重，只释放一次不误杀重建
+  eq('podium 共享材质只 dispose 一次', podiumMatSpy ? podiumMatSpy() : -1, 1);
+  eq('podium 共享几何只 dispose 一次', podiumGeoSpy ? podiumGeoSpy() : -1, 1);
   bv.build(roadNetwork, { perfTier: 'low' });
   ok('Building clear 后重建有 mesh', countMeshes(sc) > 0);
 }
@@ -425,6 +492,131 @@ function sharedAssetInScene(scene) {
   ok('端点格界邻接不外伸（maxX=' + gb.maxX.toFixed(0) + ' < 130）', gb.maxX < 130);
 }
 
+// ── R4：围裙走廊求交截断（端点距横路 10.5/12/20m）+ 单边闭环自邻接 ──
+{
+  const bounds = (scene) => {
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    const verts = [];
+    scene.traverse((o) => {
+      if (!o.isMesh || !o.geometry.attributes.position) return;
+      const pos = o.geometry.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i), z = pos.getZ(i);
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+        minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+        verts.push([x, z]);
+      }
+    });
+    return { minX, maxX, minZ, maxZ, verts };
+  };
+  // 横路 4 车道全走廊半宽 7+6.38=13.38（three 北缘 z=-13.38）；
+  // 支路端点在横路南侧 d 米。旧版 d=10.5/12/20 均判孤端外伸 90m 穿路。
+  for (const d of [10.5, 12, 20]) {
+    const sc = new THREE.Scene();
+    createRoadView(sc).build({ edges: [
+      { id: 0, type: 'urban', name: 'main', lanes: 4, lane_width: 3.5,
+        nodes: [[0, 0, 0], [600, 0, 0]] },
+      { id: 1, type: 'urban', name: 'stem', lanes: 2, lane_width: 3.5,
+        nodes: [[300, -d, 0], [300, -200, 0]] },
+    ] });
+    const b = bounds(sc);
+    ok(`围裙 d=${d}m 不穿横路走廊（minZ=${b.minZ.toFixed(1)} > -14.5）`, b.minZ > -14.5);
+    if (d === 20) {
+      // d=20 截断长度约 20-13.38-0.5=6.1m：围裙存在但止于走廊缘外
+      const apronVerts = b.verts.filter(([x, z]) => x > 295 && x < 305 && z > 13.5 && z < 19.5);
+      ok('围裙 d=20m 截断后仍外伸约 6m（顶点 ' + apronVerts.length + '）',
+        apronVerts.length > 0);
+    }
+  }
+  // 单边闭环：一条 edge 自成方形环，首尾重合认自邻接，全环不外伸
+  const loopScene = new THREE.Scene();
+  createRoadView(loopScene).build({ edges: [
+    { id: 0, type: 'urban', name: 'loop', lanes: 2, lane_width: 3.5,
+      nodes: [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0], [0, 0, 0]] },
+  ] });
+  const lb = bounds(loopScene);
+  // ENU y 0..100 → three z 0..-100，走廊外扩约 10m
+  ok('单边闭环自邻接不外伸（maxX=' + lb.maxX.toFixed(0) + ' < 125, minX='
+    + lb.minX.toFixed(0) + ' > -25, minZ=' + lb.minZ.toFixed(0) + ' > -125）',
+    lb.maxX < 125 && lb.minX > -25 && lb.minZ > -125 && lb.maxZ < 25);
+}
+
+// ── R4：磨损软斑对比度（记录 canvas 渐变停点，算实际调制深度）──
+{
+  const stops = [];
+  const recCtx = new Proxy({}, {
+    get: (t, k) => {
+      if (k === 'getImageData') return (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h });
+      if (k === 'measureText') return () => ({ width: 0 });
+      if (k === 'createRadialGradient' || k === 'createLinearGradient') {
+        return () => ({ addColorStop: (off, col) => stops.push(col) });
+      }
+      return () => {};
+    },
+    set: () => true,
+  });
+  globalThis.document.createElement = (tag) => (tag === 'canvas'
+    ? { width: 0, height: 0, getContext: () => recCtx } : {});
+  clearProceduralTextureCache();
+  const wearTex = makeWearTexture();
+  ok('磨损纹理重生成非空', !!wearTex);
+  // 暗斑中心停点 rgba(v,v,v,a)：基底 242 上的有效调制 (242(1-a)+v·a)/242
+  let minMod = 1;
+  for (const col of stops) {
+    const m = /^rgba\((\d+),\1,\1,([0-9.]+)\)$/.exec(col);
+    if (!m) continue;
+    const v = Number(m[1]), a = Number(m[2]);
+    if (v < 200 && a > 0.3) minMod = Math.min(minMod, (242 * (1 - a) + v * a) / 242);
+  }
+  ok('磨损暗斑调制深度 ≤0.78（实测 ' + minMod.toFixed(2) + '，R3 约 0.92）',
+    minMod <= 0.78);
+}
+
+// ── R4：路口补丁羽化裙边 + 导流虚线整段不碎 ──
+{
+  const sc = new THREE.Scene();
+  const cv = createConnectorView(sc);
+  cv.build({ edges: [
+    { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+    { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+    { id: 's', type: 'urban', name: 's', lanes: 4, lane_width: 3.5, nodes: [[0, -160, 0], [0, 0, 0]] },
+    { id: 'n', type: 'urban', name: 'n', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [0, 160, 0]] },
+  ] });
+  let patch = null, guide = null;
+  sc.traverse((o) => {
+    if (o.name === 'junction-patch') patch = o;
+    if (o.name === 'turn-guide-dashes') guide = o;
+  });
+  ok('路口补丁 mesh 在场', !!patch);
+  const colAttr = patch && patch.geometry.attributes.color;
+  ok('补丁顶点 alpha 属性 4 分量', !!colAttr && colAttr.itemSize === 4);
+  let aMin = 1, aMax = 0;
+  if (colAttr) {
+    for (let i = 0; i < colAttr.count; i++) {
+      aMin = Math.min(aMin, colAttr.getW(i));
+      aMax = Math.max(aMax, colAttr.getW(i));
+    }
+  }
+  ok('补丁羽化 alpha 0→1（min=' + aMin + ' max=' + aMax + '）', aMin === 0 && aMax === 1);
+  ok('补丁材质 transparent+vertexColors',
+    !!patch && patch.material.transparent && patch.material.vertexColors);
+  ok('导流虚线 mesh 在场', !!guide && guide.count >= 4);
+  const lens = [];
+  if (guide) {
+    const m = new THREE.Matrix4();
+    for (let i = 0; i < guide.count; i++) {
+      guide.getMatrixAt(i, m);
+      lens.push(Math.hypot(m.elements[0], m.elements[2]));
+    }
+  }
+  // 整段 dash 弦长约 1.2m（待转区虚线 0.65m/前端线约 3.1m 同批）；
+  // 碎片化旧版会出现大量 <0.45m 碎段
+  const fullDashes = lens.filter((l) => l >= 0.9 && l <= 1.3).length;
+  ok('导流虚线无碎片（最短 ' + Math.min(...lens).toFixed(2)
+    + 'm ≥0.45，整段 dash ' + fullDashes + ' 条）',
+    lens.length >= 4 && Math.min(...lens) >= 0.45 && fullDashes >= 4);
+}
+
 // ── R2/R3：clear() 所有权 dispose-spy（目标必须真实在场）──
 {
   // Connector：共享几何不释放、自有补丁材质释放、InstancedMesh 释放
@@ -475,9 +667,43 @@ function sharedAssetInScene(scene) {
   bv2.build(hwRn, { barriers: { posts: [], spans: [] } });
   ok('空 barriers 布局仍生成 highway 护栏', countMeshes(bsc) >= 3);
   {
-    let culled = 0; let inst = 0;
-    bsc.traverse((o) => { if (o.isInstancedMesh) { inst++; if (o.frustumCulled) culled++; } });
-    ok('Barrier InstancedMesh 关视锥裁剪（' + inst + ' 批）', inst >= 3 && culled === 0);
+    // R4 包围球恢复裁剪：每批 computeBoundingSphere 覆盖实例且 frustumCulled 开
+    let inst = 0; let culledOk = 0; let sphereOk = 0;
+    let postMesh = null; let totalTris = 0;
+    bsc.traverse((o) => {
+      if (!o.isInstancedMesh) return;
+      inst++;
+      if (o.frustumCulled) culledOk++;
+      if (o.boundingSphere && o.boundingSphere.radius > 100) sphereOk++;
+      if (o.name === 'barrier-posts') postMesh = o;
+      totalTris += geoTris(o.geometry) * o.count;
+    });
+    ok('Barrier 包围球+视锥裁剪恢复（' + inst + ' 批）',
+      inst >= 4 && culledOk === inst && sphereOk === inst);
+    ok('Barrier Tri 预算 ≤' + CITY_PERF_BUDGET.barrierTrisPerPost + '/桩（实测 '
+      + (totalTris / postMesh.count).toFixed(1) + '）',
+      totalTris / postMesh.count <= CITY_PERF_BUDGET.barrierTrisPerPost);
+    // 桩距均匀 + 侧向偏移：600m 直道两侧桩 x 间距恒 2m、|z|=半宽7+0.5
+    const postPts = [];
+    {
+      const m = new THREE.Matrix4();
+      for (let i = 0; i < postMesh.count; i++) {
+        postMesh.getMatrixAt(i, m);
+        postPts.push([m.elements[12], m.elements[14]]);
+      }
+    }
+    let spacingOk = true; let offsetOk = true;
+    for (const sideSign of [1, -1]) {
+      const xs = postPts.filter(([, z]) => Math.sign(z) === sideSign)
+        .map(([x]) => x).sort((a, b) => a - b);
+      for (let i = 1; i < xs.length; i++) {
+        if (Math.abs(xs[i] - xs[i - 1] - 2.0) > 0.02) spacingOk = false;
+      }
+      if (xs.length < 250) spacingOk = false;
+    }
+    for (const [, z] of postPts) if (Math.abs(Math.abs(z) - 7.5) > 0.02) offsetOk = false;
+    ok('Barrier 桩距均匀 2m（两侧各 >250 桩）', spacingOk);
+    ok('Barrier 桩侧向偏移恒 7.5m', offsetOk);
     // R3 桩位沿弧长插值：长直道桩位互异、横梁段数与桩数同量级
     const longScene = new THREE.Scene();
     createBarrierView(longScene).build({ edges: [{ id: 0, type: 'highway', name: 'highway',
@@ -503,6 +729,64 @@ function sharedAssetInScene(scene) {
       counts.some((c) => c > 3000));
   }
   ok('Barrier 构建+重建有 mesh', countMeshes(bsc) >= 3);
+  {
+    // spans/posts 契约：任一侧单独非空即权威，缺失侧派生
+    const countsOf = (scene) => {
+      const out = {};
+      scene.traverse((o) => { if (o.isInstancedMesh) out[o.name] = o.count; });
+      return out;
+    };
+    const spansScene = new THREE.Scene();
+    createBarrierView(spansScene).build(null, { barriers: {
+      posts: [],
+      spans: [
+        { x: 2, y: 0, z: 0, len: 4, heading: 0 },
+        { x: 6, y: 0, z: 0, len: 4, heading: 0 },
+      ],
+    } });
+    const sc1 = countsOf(spansScene);
+    ok('Barrier spans-only 派生桩（3 桩/2 梁）',
+      sc1['barrier-posts'] === 3 && sc1['barrier-beams-upper'] === 2);
+    const postsScene = new THREE.Scene();
+    createBarrierView(postsScene).build(null, { barriers: {
+      posts: [
+        { x: 0, y: 0, z: 0, heading: 0 },
+        { x: 2, y: 0, z: 0, heading: 0 },
+        { x: 4, y: 0, z: 0, heading: 0 },
+      ],
+      spans: [],
+    } });
+    const sc2 = countsOf(postsScene);
+    ok('Barrier posts-only 派生横梁（3 桩/2 梁）',
+      sc2['barrier-posts'] === 3 && sc2['barrier-beams-upper'] === 2);
+    const badScene = new THREE.Scene();
+    createBarrierView(badScene).build(null, { barriers: {
+      posts: [], spans: [{ x: 0, y: 0, z: 0, len: -1, heading: 0 }],
+    } });
+    eq('Barrier 非法 span 不生成几何', countMeshes(badScene), 0);
+    // 弯道法线归一化：R=100 圆弧高速，桩到圆心距离恒 100±7.5
+    const arcNodes = [];
+    for (let a = -30; a <= 30; a += 5) {
+      const r = a * Math.PI / 180;
+      arcNodes.push([100 * Math.cos(r), 100 * Math.sin(r), 0]);
+    }
+    const arcScene = new THREE.Scene();
+    createBarrierView(arcScene).build({ edges: [{ id: 0, type: 'highway',
+      name: 'highway', lanes: 4, lane_width: 3.5, nodes: arcNodes }] });
+    let arcPosts = null;
+    arcScene.traverse((o) => { if (o.name === 'barrier-posts') arcPosts = o; });
+    let maxDev = 0;
+    if (arcPosts) {
+      const m = new THREE.Matrix4();
+      for (let i = 0; i < arcPosts.count; i++) {
+        arcPosts.getMatrixAt(i, m);
+        const r = Math.hypot(m.elements[12], m.elements[14]);
+        maxDev = Math.max(maxDev, Math.abs(Math.abs(r - 100) - 7.5));
+      }
+    }
+    ok('Barrier 弯道桩侧向偏移恒定（法线归一化，最大偏差 '
+      + maxDev.toFixed(3) + 'm）', !!arcPosts && arcPosts.count > 20 && maxDev < 0.06);
+  }
   let reflSpy = null;
   bsc.traverse((o) => {
     if (o.isMesh && o.material && o.material.emissiveIntensity === 0.35) reflSpy = spy(o.material);
@@ -530,12 +814,21 @@ function sharedAssetInScene(scene) {
   // RoadFacility / Garage / ETC / Viaduct / TrafficLight 构建+重建
   const rfScene = new THREE.Scene();
   const rf = createRoadFacilityView(rfScene);
-  const store = { roadNetwork, entities: [{ type: 'tl', id: 1, x: 300, y: 8, heading: 0 }],
+  // 明确产标线的数据（同 vis_road_facility 夹具口径）：信号灯停止线+
+  // 斑马线+沿路箭头，marks 必须 >0，旧版 >=0 恒真断言作废
+  const rfRoad = { edges: [{ id: 0, type: 'urban', name: 'parking_exam_road',
+    lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [500, 0, 0]] }] };
+  const store = { roadNetwork: rfRoad,
+    entities: [{ type: 'tl', id: 9, x: 250, y: 8.5, stop_x: 248, stop_y: -1.75 }],
     scenarioName: 't', roadHash: 'a' };
   rf.update(store, 16);
+  ok('RoadFacility 生成标线 mesh（marks=' + rf.getStats().marks + '）',
+    countMeshes(rfScene) > 0 && rf.getStats().marks > 20
+    && rf.getStats().stopLines === 1);
   rf.update({ ...store, roadHash: 'b' }, 32);
-  ok('RoadFacility 构建+重建不崩', countMeshes(rfScene) >= 0);
+  ok('RoadFacility 重建后标线仍在', countMeshes(rfScene) > 0 && rf.getStats().marks > 20);
   rf.clear();
+  eq('RoadFacility clear 后场景空', countMeshes(rfScene), 0);
 
   const gScene = new THREE.Scene();
   const gv2 = createGarageView(gScene);
@@ -548,6 +841,30 @@ function sharedAssetInScene(scene) {
   gv2.build(garageRn, { parkingSlots: [{ x: 3200, y: -6.5, z: 0, heading: 1.57 },
     { x: 3204, y: -6.5, z: 0, heading: 1.57 }] });
   ok('Garage 构建有 mesh（' + countMeshes(gScene) + '）', countMeshes(gScene) > 5);
+  {
+    // R4 顶面体系：分缝/主梁/三排灯带/吊杆/双侧管线/支管齐全
+    const byName = {};
+    gScene.traverse((o) => {
+      if (!o.name || !o.name.startsWith('garage-')) return;
+      byName[o.name] = (byName[o.name] || 0) + (o.isInstancedMesh ? o.count : 1);
+    });
+    ok('Garage 顶板+分缝成体系（seams=' + (byName['garage-ceiling-seams'] || 0) + '）',
+      byName['garage-ceiling-slab'] === 1 && byName['garage-ceiling-seams'] >= 25
+      && byName['garage-ceiling-seam-longitudinal'] === 3);
+    ok('Garage 主次梁成体系（beams=' + (byName['garage-ceiling-beams'] || 0) + '）',
+      byName['garage-ceiling-beams'] >= 10
+      && byName['garage-ceiling-secondary-beam'] === 3);
+    ok('Garage 三排分段灯带+吊杆（diffusers=' + (byName['garage-led-diffusers'] || 0)
+      + ' hangers=' + (byName['garage-led-hangers'] || 0) + '）',
+      byName['garage-led-diffusers'] >= 100 && byName['garage-led-housing'] >= 100
+      && byName['garage-led-hangers'] >= 30);
+    ok('Garage 双侧管线成体系（duct/tray/sprinkler 各 2，支管 '
+      + (byName['garage-sprinkler-branches'] || 0) + '）',
+      byName['garage-hvac-duct'] === 2 && byName['garage-cable-tray'] === 2
+      && byName['garage-sprinkler-main'] === 2
+      && byName['garage-sprinkler-branches'] >= 8
+      && byName['garage-duct-flanges'] >= 40);
+  }
   const sharedInScene = sharedAssetInScene(gScene);
   ok('Garage 共享资产在场（spy 目标真实）', !!sharedInScene);
   const curbSpy = spy(sharedInScene);
@@ -581,9 +898,10 @@ function sharedAssetInScene(scene) {
       singletonSpy = spy(o.material);
     }
   });
+  ok('Viaduct 单例材质 spy 目标在场（非空转）', !!singletonSpy);
   vv.build({ length: 200, laneCount: 4 }); // 重建
   ok('Viaduct 重建有 mesh', countMeshes(vScene) > 5);
-  eq('Viaduct 单例材质不 dispose', singletonSpy ? singletonSpy() : 0, 0);
+  eq('Viaduct 单例材质不 dispose', singletonSpy(), 0);
 
   const tScene = new THREE.Scene();
   const tl = createTrafficLightView(tScene);
@@ -605,6 +923,16 @@ function sharedAssetInScene(scene) {
   ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
     greenHalos.filter((v) => v > 0.3).length === 1
     && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
+  {
+    // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内，背面不漏光
+    const haloMeshes = [];
+    tScene.traverse((o) => { if (o.name === 'signal-halo') haloMeshes.push(o); });
+    ok('信号灯 halo mesh 在场（' + haloMeshes.length + '）', haloMeshes.length >= 3);
+    ok('信号灯 halo FrontSide 不从背面漏',
+      haloMeshes.every((o) => o.material.side === THREE.FrontSide));
+    ok('信号灯 halo 半径 ≤0.24 不超灯箱',
+      haloMeshes.every((o) => o.geometry.parameters.radius <= 0.24));
+  }
   let haloSpy = null;
   tScene.traverse((o) => {
     const m = o.material;
@@ -677,22 +1005,26 @@ function sharedAssetInScene(scene) {
 
   const rfScene2 = new THREE.Scene();
   const rf2 = createRoadFacilityView(rfScene2);
-  const rfStore = { roadNetwork, entities: [{ type: 'tl', id: 1, x: 300, y: 8, heading: 0 }],
-    scenarioName: 't', roadHash: 'a' };
+  const rfStore = {
+    roadNetwork: { edges: [{ id: 0, type: 'urban', name: 'parking_exam_road',
+      lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [500, 0, 0]] }] },
+    entities: [{ type: 'tl', id: 9, x: 250, y: 8.5, stop_x: 248, stop_y: -1.75 }],
+    scenarioName: 't', roadHash: 'a',
+  };
   rf2.update(rfStore, 16);
+  ok('RoadFacility 标线 mesh 在场（spy 非空转）',
+    countMeshes(rfScene2) > 0 && rf2.getStats().marks > 20);
   let rfMatSpy = null;
   rfScene2.traverse((o) => {
     if (o.isMesh && o.material && !rfMatSpy) rfMatSpy = spy(o.material);
   });
-  if (rfMatSpy) {
-    rf2.clear();
-    ok('RoadFacility clear 释放自有材质', rfMatSpy() >= 1);
-  } else {
-    ok('RoadFacility 本数据无 mesh（clear 空转可接受）', countMeshes(rfScene2) === 0);
-    rf2.clear();
-  }
+  ok('RoadFacility 自有材质 spy 目标在场', !!rfMatSpy);
+  rf2.clear();
+  ok('RoadFacility clear 释放自有材质', rfMatSpy() >= 1);
+  eq('RoadFacility clear 后场景空', countMeshes(rfScene2), 0);
   rf2.update({ ...rfStore, roadHash: 'b' }, 32);
-  ok('RoadFacility clear 后重建不崩', countMeshes(rfScene2) >= 0);
+  ok('RoadFacility clear 后重建标线恢复',
+    countMeshes(rfScene2) > 0 && rf2.getStats().marks > 20);
 }
 
 done();

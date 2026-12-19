@@ -24,6 +24,7 @@ export const CITY_PERF_BUDGET = Object.freeze({
   buildingDrawCallsMax: 14,  // 3 变体×(楼体+裙楼+屋顶机房合并) + 远景 3 + 红灯 1 + 余量
   groundDrawCalls: 1,        // 地面恒 1 mesh
   streetlightDrawCalls: 6,   // 杆/底座/悬臂/灯头/透镜/辉光
+  barrierTrisPerPost: 39,    // 桩12+双横梁24+反光片摊销3（每4桩一枚12面）
 });
 
 /** 确定性哈希 → [0,1)。同输入同输出，场景重建不闪烁。 */
@@ -444,20 +445,23 @@ export function makeEpoxyTexture() {
 }
 
 /** 磨损调制图（灰度近白调制）：标线/沥青叠加，破除纯平色。
- * R3：旧版硬边圆斑 alpha 0.55 按 5m tile 平铺，近景读作矩形补丁格；
- * 改大半径径向渐变软斑（低频渐变、无硬边）+ 细颗粒，tile 接缝不可见。 */
+ * R3：硬边圆斑改大半径径向渐变软斑去补丁格；R4：软斑对比度抬升
+ * （基底 242、暗斑 v95..155 alpha 0.52、亮斑 255 alpha 0.30，
+ * 调制范围约 0.62..1.0）——R3 基底 230+暗斑 alpha 0.34 调制仅
+ * 0.88..1.0，追尾机位沥青仍读作平色。仍全软边，无硬轮廓。 */
 export function makeWearTexture() {
   const key = 'wear';
   if (_texCache.has(key)) return _texCache.get(key);
   const made = _canvas(256);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#e6e6e6';
+  ctx.fillStyle = '#f2f2f2';
   ctx.fillRect(0, 0, 256, 256);
   const softBlob = (x, y, r, v, a) => {
     if (typeof ctx.createRadialGradient === 'function') {
       const g = ctx.createRadialGradient(x, y, 0, x, y, r);
       g.addColorStop(0, `rgba(${v},${v},${v},${a})`);
+      g.addColorStop(0.55, `rgba(${v},${v},${v},${a * 0.55})`);
       g.addColorStop(1, `rgba(${v},${v},${v},0)`);
       ctx.fillStyle = g;
     } else {
@@ -467,24 +471,27 @@ export function makeWearTexture() {
     ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
     ctx.fill();
   };
-  // 低频大斑（半径 60..150px，跨 tile 边界靠 wrap 镜像补画保持无缝）
-  for (let i = 0; i < 26; i++) {
+  // 低频大斑（半径 55..140px，跨 tile 边界靠 wrap 镜像补画保持无缝）：
+  // 暗斑（修补/油渍/轮迹带）与亮斑（骨料泛白）交替，追尾距离可辨
+  for (let i = 0; i < 30; i++) {
     const x = hash01(i, 101, 1) * 256, y = hash01(i, 101, 2) * 256;
-    const r = 60 + hash01(i, 101, 3) * 90;
-    const v = 150 + Math.floor(hash01(i, 101, 4) * 80);
+    const r = 55 + hash01(i, 101, 3) * 85;
+    const dark = i % 3 !== 2;
+    const v = dark ? 95 + Math.floor(hash01(i, 101, 4) * 60) : 255;
+    const a = dark ? 0.52 : 0.30;
     for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) {
       if (x + ox + r < 0 || x + ox - r > 256 || y + oy + r < 0 || y + oy - r > 256) continue;
-      softBlob(x + ox, y + oy, r, v, 0.34);
+      softBlob(x + ox, y + oy, r, v, a);
     }
   }
   // 中频小斑补层次，仍软边
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 44; i++) {
     const x = hash01(i, 107, 1) * 256, y = hash01(i, 107, 2) * 256;
-    const r = 18 + hash01(i, 107, 3) * 30;
-    const v = 160 + Math.floor(hash01(i, 107, 4) * 70);
-    softBlob(x, y, r, v, 0.22);
+    const r = 16 + hash01(i, 107, 3) * 30;
+    const v = 110 + Math.floor(hash01(i, 107, 4) * 70);
+    softBlob(x, y, r, v, 0.36);
   }
-  _speckle(ctx, 256, 1200, ['rgba(130,130,130,0.35)', 'rgba(255,255,255,0.4)'], 103, 0.5, 1.4);
+  _speckle(ctx, 256, 1400, ['rgba(105,105,105,0.42)', 'rgba(255,255,255,0.45)'], 103, 0.5, 1.4);
   return _finish(key, c);
 }
 

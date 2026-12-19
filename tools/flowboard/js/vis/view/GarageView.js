@@ -897,14 +897,19 @@ export function createGarageView(scene) {
       const ledMat = createEmissiveMaterial(SCENE.garageLedStrip, 0.9);
       const ductMat = getStdMaterial(SCENE.garageDuct, 0.46, 0.42);
       const pipeMat = getStdMaterial(SCENE.garageSprinkler, 0.48, 0.28);
-      const beamY = Math.max(3.55, wallH - 0.35);
+      const beamY = Math.max(2.35, wallH - 0.23); // 梁顶贴顶板底面（wallH-0.06）
 
       // 顶板结构层（底面封闭车库顶，顶面承接地面广场铺装，消除俯视/环绕空白透视洞）
-      const ceilingMat = getStdMaterial(SCENE.garageWall, 0.88, 0.04);
+      // R4 顶面成体系：顶板底面带混凝土模板缝纹理（旧版共享纯色，
+      // 近景顶板是一整块无分缝的暗面），下方分缝/梁/灯带/管线同网格对齐
+      const ceilingMat = applyWorldDetail(new THREE.MeshStandardMaterial({
+        color: SCENE.garageWall, roughness: 0.88, metalness: 0.04,
+      }), makeConcreteTexture(), { tileM: 4, strength: 0.75 });
       const roofSlab = new THREE.Mesh(
         new THREE.BoxGeometry(totalLen + 0.4, 0.32, hallHalfW * 2 + wallThick + 0.2),
         ceilingMat
       );
+      roofSlab.name = 'garage-ceiling-slab';
       roofSlab.position.set(centerS, wallH + 0.10, 0);
       roofSlab.receiveShadow = true;
       roofSlab.castShadow = true;
@@ -951,36 +956,117 @@ export function createGarageView(scene) {
         hallGroup.add(ventGlass);
       }
 
-      for (let s = 8; s <= length - 6; s += 20) {
-        const beam = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.28, hallHalfW * 2 - 0.8), beamMat);
-        beam.position.set(s, beamY, 0);
-        hallGroup.add(beam);
+      /* R4 顶面体系（同一 4.2m 柱网模数对齐）：
+       * - 横向主梁每 8.4m（旧版 20m 一根，顶面大面积无结构）+ 纵向次梁 3 道
+       * - 顶板分缝：横向每 4.2m + 纵向 z=±5.8/0 暗缝条，贴板底
+       * - LED 灯带 3 排（z=-4.8/0/4.8，行车道+两侧车位）分段灯具：
+       *   深色灯槽 + 发光扩散罩 + 每 6m 吊杆（旧版 2 条无槽无杆的亮线）
+       * - 机电双侧对称：风管/电缆桥架/消防管南北各一套（旧版全挤南侧），
+       *   风管法兰每 4m、消防支管每 12m 横贯 + 喷头
+       * 全部 InstancedMesh/合并长条，新增 draw call ≤10。 */
+      const ceilObj = new THREE.Object3D();
+      const addInstanced = (name, geo, mat, positions) => {
+        if (!positions.length) return null;
+        const inst = new THREE.InstancedMesh(geo, mat, positions.length);
+        inst.name = name;
+        positions.forEach((pos, i) => {
+          ceilObj.position.set(pos[0], pos[1], pos[2]);
+          ceilObj.rotation.set(pos[3] || 0, pos[4] || 0, pos[5] || 0);
+          ceilObj.scale.set(1, 1, 1);
+          ceilObj.updateMatrix();
+          inst.setMatrixAt(i, ceilObj.matrix);
+        });
+        inst.instanceMatrix.needsUpdate = true;
+        hallGroup.add(inst);
+        return inst;
+      };
+      const slabUnderY = wallH - 0.06;
+      // 横向主梁
+      const beamPos = [];
+      for (let sPos = 4.2; sPos <= length - 2; sPos += 8.4) {
+        beamPos.push([sPos, beamY, 0]);
       }
-
-      // 双侧线性 LED 灯带（南北各一条）、镀锌风管、电缆桥架与红色消防喷淋管
+      addInstanced('garage-ceiling-beams',
+        new THREE.BoxGeometry(0.32, 0.34, hallHalfW * 2 - 0.8), beamMat, beamPos);
+      // 纵向次梁
+      for (const lz of [-5.8, 0, 5.8]) {
+        const secBeam = new THREE.Mesh(
+          new THREE.BoxGeometry(totalLen - 1, 0.26, 0.28), beamMat);
+        secBeam.name = 'garage-ceiling-secondary-beam';
+        secBeam.position.set(centerS, beamY + 0.04, lz);
+        hallGroup.add(secBeam);
+      }
+      // 顶板分缝（横向每 4.2m 与主梁错半跨 + 纵向 3 道）
+      const seamMat = getStdMaterial(SCENE.stopperRubber, 0.9, 0.05);
+      const seamPos = [];
+      for (let sPos = 2.1; sPos <= length; sPos += 4.2) {
+        seamPos.push([sPos, slabUnderY - 0.012, 0]);
+      }
+      addInstanced('garage-ceiling-seams',
+        new THREE.BoxGeometry(0.07, 0.025, hallHalfW * 2 - 0.6), seamMat, seamPos);
+      for (const lz of [-5.8, 0, 5.8]) {
+        const seam = new THREE.Mesh(
+          new THREE.BoxGeometry(totalLen - 0.6, 0.025, 0.07), seamMat);
+        seam.name = 'garage-ceiling-seam-longitudinal';
+        seam.position.set(centerS, slabUnderY - 0.012, lz);
+        hallGroup.add(seam);
+      }
+      // LED 灯带 3 排分段灯具 + 吊杆
       const mepLen = Math.max(10, length - 10);
       const mepCenterS = length * 0.5;
-      for (const lz of [-4.8, 4.8]) {
-        const ledStrip = new THREE.Mesh(new THREE.BoxGeometry(mepLen, 0.06, 0.14), ledMat);
-        ledStrip.position.set(mepCenterS, beamY - 0.18, lz);
-        hallGroup.add(ledStrip);
+      const ledY = beamY - 0.42;
+      const housingMat = getStdMaterial(SCENE.poleSteel, 0.5, 0.4);
+      const housingPos = [], diffuserPos = [], hangerPos = [];
+      for (const lz of [-4.8, 0, 4.8]) {
+        for (let sPos = 6; sPos <= length - 4; sPos += 3.0) {
+          housingPos.push([sPos, ledY, lz]);
+          diffuserPos.push([sPos, ledY - 0.045, lz]);
+        }
+        for (let sPos = 6; sPos <= length - 4; sPos += 6.0) {
+          hangerPos.push([sPos, (slabUnderY + ledY) / 2, lz]);
+        }
       }
-
-      const hvacDuct = new THREE.Mesh(new THREE.BoxGeometry(mepLen, 0.34, 0.62), ductMat);
-      hvacDuct.position.set(mepCenterS, beamY - 0.26, 6.6);
-      hallGroup.add(hvacDuct);
-
-      const cableTray = new THREE.Mesh(new THREE.BoxGeometry(mepLen, 0.08, 0.42), ductMat);
-      cableTray.position.set(mepCenterS, beamY - 0.22, 8.0);
-      hallGroup.add(cableTray);
-
-      const sprinkler = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.05, 0.05, mepLen, 8),
-        pipeMat
-      );
-      sprinkler.rotation.z = Math.PI / 2;
-      sprinkler.position.set(mepCenterS, beamY - 0.28, 9.0);
-      hallGroup.add(sprinkler);
+      addInstanced('garage-led-housing',
+        new THREE.BoxGeometry(2.8, 0.07, 0.22), housingMat, housingPos);
+      addInstanced('garage-led-diffusers',
+        new THREE.BoxGeometry(2.7, 0.03, 0.14), ledMat, diffuserPos);
+      const hangerLen = Math.max(0.1, slabUnderY - ledY);
+      addInstanced('garage-led-hangers',
+        new THREE.BoxGeometry(0.03, hangerLen, 0.03), housingMat, hangerPos);
+      // 机电双侧对称：风管 + 法兰 / 电缆桥架 / 消防主管+支管+喷头
+      const flangePos = [];
+      for (const side of [-1, 1]) {
+        const hvacDuct = new THREE.Mesh(new THREE.BoxGeometry(mepLen, 0.34, 0.62), ductMat);
+        hvacDuct.name = 'garage-hvac-duct';
+        hvacDuct.position.set(mepCenterS, beamY - 0.26, side * 6.6);
+        hallGroup.add(hvacDuct);
+        for (let sPos = 8; sPos <= length - 6; sPos += 4.0) {
+          flangePos.push([sPos, beamY - 0.26, side * 6.6]);
+        }
+        const cableTray = new THREE.Mesh(new THREE.BoxGeometry(mepLen, 0.08, 0.42), ductMat);
+        cableTray.name = 'garage-cable-tray';
+        cableTray.position.set(mepCenterS, beamY - 0.22, side * 8.0);
+        hallGroup.add(cableTray);
+        const sprinkler = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.05, 0.05, mepLen, 8), pipeMat);
+        sprinkler.name = 'garage-sprinkler-main';
+        sprinkler.rotation.z = Math.PI / 2;
+        sprinkler.position.set(mepCenterS, beamY - 0.28, side * 9.0);
+        hallGroup.add(sprinkler);
+      }
+      addInstanced('garage-duct-flanges',
+        new THREE.BoxGeometry(0.08, 0.42, 0.70), housingMat, flangePos);
+      const branchPos = [], headPos = [];
+      for (let sPos = 12; sPos <= length - 6; sPos += 12.0) {
+        branchPos.push([sPos, beamY - 0.28, 0, Math.PI / 2, 0, 0]);
+        for (const hz of [-6, -3, 0, 3, 6]) {
+          headPos.push([sPos, beamY - 0.36, hz]);
+        }
+      }
+      addInstanced('garage-sprinkler-branches',
+        new THREE.CylinderGeometry(0.035, 0.035, 18, 8), pipeMat, branchPos);
+      addInstanced('garage-sprinkler-heads',
+        new THREE.CylinderGeometry(0.045, 0.02, 0.09, 8), pipeMat, headPos);
 
       // 坡道口悬吊式 EXIT / 出口 → 导视牌
       if (length > 100) {

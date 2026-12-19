@@ -115,14 +115,18 @@ export function createTrafficLightView(scene) {
       lens.position.set(-0.165, y, zCenter);
       lens.rotation.y = -Math.PI / 2;
       parent.add(lens);
+      // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内。旧版
+      // DoubleSide 圆盘 r=0.30 宽于灯箱，从背面看辉光绕过箱体
+      // 边缘漏出，相位在背面也"亮"，与真实信号灯相反。
       const haloMat = new THREE.MeshBasicMaterial({
         color: colorHex, transparent: true, opacity: 0,
-        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.FrontSide,
       });
       mat.userData.haloMat = haloMat;
-      const halo = new THREE.Mesh(new THREE.CircleGeometry(0.30, 24), haloMat);
+      const halo = new THREE.Mesh(new THREE.CircleGeometry(0.24, 24), haloMat);
+      halo.name = 'signal-halo';
       halo.position.set(-0.20, y, zCenter);
-      halo.rotation.y = -Math.PI / 2;
+      halo.rotation.y = -Math.PI / 2; // 法线朝 -x 迎灯面，与 lens 同向
       parent.add(halo);
       return { mesh: lens, mat };
     }

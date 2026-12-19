@@ -66,7 +66,7 @@ export function createConnectorView(scene) {
       polygonOffsetUnits: offsetFactor * 2,
     });
     // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
-    applyWorldDetail(mat, makeWearTexture(), { tileM: 5, strength: 0.85 });
+    applyWorldDetail(mat, makeWearTexture(), { tileM: 8, strength: 0.95 }); // 与主路 R4 同口径，补丁无磨损色差缝
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -77,6 +77,10 @@ export function createConnectorView(scene) {
       color: colorHex,
       roughness: 0.6,
       metalness: 0.0,
+      // transparent：标线进透明 pass 并靠 renderOrder(3/4) 排在羽化
+      // 路口补丁(2)之后绘制；否则补丁 alpha=1 内芯后绘盖住导流虚线
+      // （标线 depthWrite=false 不写深度，补丁深度测试挡不住）
+      transparent: true,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -2.5,
@@ -525,7 +529,7 @@ export function createConnectorView(scene) {
         : 'all';
       let b = patchBuckets.get(key);
       if (!b) {
-        b = { pos: [], uvs: [], idx: [] };
+        b = { pos: [], uvs: [], cols: [], idx: [] };
         patchBuckets.set(key, b);
       }
       return b;
@@ -570,15 +574,17 @@ export function createConnectorView(scene) {
             raw.sort((a, b) => a.ang - b.ang);
             return raw;
           })();
-        /* 圆角化：Chaikin 2 次迭代切角，路口铺装从硬八边形变成圆角矩形
-         * （向高德路口第一眼观感对齐），凸多边形保持扇形三角化成立。 */
+        /* 轮廓贴合（R4）：Chaikin 只切 1 次 0.82/0.18 小切角——R3 两次
+         * 0.75 切角把补丁圆成大弧盘，弧边压在人行道/绿化上读作黑色
+         * 圆盘盖板。补丁边缘另加 1.4m 羽化裙边（顶点 alpha 1→0，
+         * 见下方 skirt），与路面/地面之间无硬弧边。 */
         let smooth = pts;
-        for (let iter = 0; iter < 2; iter++) {
+        {
           const next = [];
           for (let i = 0; i < smooth.length; i++) {
             const p = smooth[i], q = smooth[(i + 1) % smooth.length];
-            next.push({ x: p.x * 0.75 + q.x * 0.25, z: p.z * 0.75 + q.z * 0.25 });
-            next.push({ x: p.x * 0.25 + q.x * 0.75, z: p.z * 0.25 + q.z * 0.75 });
+            next.push({ x: p.x * 0.82 + q.x * 0.18, z: p.z * 0.82 + q.z * 0.18 });
+            next.push({ x: p.x * 0.18 + q.x * 0.82, z: p.z * 0.18 + q.z * 0.82 });
           }
           smooth = next;
         }
@@ -588,6 +594,30 @@ export function createConnectorView(scene) {
         for (const p of smooth) {
           bucket.pos.push(p.x, baseY + PATCH_Y, p.z);
           bucket.uvs.push(p.x * invTile, p.z * invTile);
+          bucket.cols.push(1, 1, 1, 1);
+        }
+        // 羽化裙边外环：沿径向外扩 1.4m，alpha 渐隐到 0
+        const skirtBase = bucket.pos.length / 3;
+        for (const p of smooth) {
+          const dx = p.x - c.x, dz = p.z - c.z;
+          const dl = Math.hypot(dx, dz) || 1;
+          const ox = p.x + (dx / dl) * 1.4, oz = p.z + (dz / dl) * 1.4;
+          bucket.pos.push(ox, baseY + PATCH_Y, oz);
+          bucket.uvs.push(ox * invTile, oz * invTile);
+          bucket.cols.push(1, 1, 1, 0);
+        }
+        for (let i = 0; i < smooth.length; i++) {
+          const j = (i + 1) % smooth.length;
+          const a = smooth[i], b = smooth[j];
+          // 绕序保证法线 +Y（与内层三角化同口径按叉积符号翻）
+          const ny = (b.z - a.z) * (a.x - c.x) - (b.x - a.x) * (a.z - c.z);
+          if (ny >= 0) {
+            bucket.idx.push(base + i, base + j, skirtBase + j,
+              base + i, skirtBase + j, skirtBase + i);
+          } else {
+            bucket.idx.push(base + i, skirtBase + j, base + j,
+              base + i, skirtBase + i, skirtBase + j);
+          }
         }
         let triangulated = false;
         if (typeof THREE !== 'undefined' && THREE.ShapeUtils && typeof THREE.ShapeUtils.triangulateShape === 'function') {
@@ -795,13 +825,23 @@ export function createConnectorView(scene) {
     let sharedPatchMat = null;
     for (const bucket of patchBuckets.values()) {
       if (bucket.pos.length < 9) continue;
-      if (!sharedPatchMat) sharedPatchMat = _makeAsphaltMat(JUNCTION_COLOR, -1);
+      if (!sharedPatchMat) {
+        sharedPatchMat = _makeAsphaltMat(JUNCTION_COLOR, -1);
+        // R4 羽化裙边走顶点 alpha（color 属性 4 分量，three r160
+        // USE_COLOR_ALPHA）；depthWrite 开：透明补丁在标线之后绘制，
+        // 靠深度测试让更高标线（导流虚线 y=0.035）透出，不被 alpha=1 内芯盖住
+        sharedPatchMat.transparent = true;
+        sharedPatchMat.vertexColors = true;
+        sharedPatchMat.depthWrite = true;
+      }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
       geo.setAttribute('uv', new THREE.Float32BufferAttribute(bucket.uvs, 2));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(bucket.cols, 4));
       geo.setIndex(bucket.idx);
       geo.computeVertexNormals();
       const mesh = new THREE.Mesh(geo, sharedPatchMat);
+      mesh.name = 'junction-patch';
       mesh.receiveShadow = true;
       mesh.frustumCulled = true;
       mesh.renderOrder = 2;
@@ -849,6 +889,7 @@ export function createConnectorView(scene) {
       const geo = getBox(1, 0.02, 1);
       const mat = _makeMarkMat(MERGE_LINE_COLOR);
       const mesh = new THREE.InstancedMesh(geo, mat, guideInstances.length);
+      mesh.name = 'turn-guide-dashes';
       const dummy = new THREE.Object3D();
       guideInstances.forEach((s, i) => {
         dummy.position.set(s.x, s.y, s.z);
@@ -1050,9 +1091,13 @@ export function createConnectorView(scene) {
         ctrl = { x: center.x + (cdx / cd) * maxR, z: center.z + (cdz / cd) * maxR };
       }
     }
-    // 二次贝塞尔采样 + 按弧长铺 1m on / 1m off 虚线，并裁剪确保 100% 落在沥青铺装内
+    // 二次贝塞尔按弧长重采样后整段铺虚线（R4）：旧版在 24 个采样段
+    // 边界处把 1m dash 切成碎片再逐片裁剪，路口内读作碎乱白点。
+    // 现以 0.1m 步长建弧长表，每条 dash（1.2m 实 + 0.8m 空）作为
+    // 单个实例按端点弦定位，长度恒定；裁剪只按 dash 中点判定，
+    // 整段保留或整段丢弃，不产生碎片。尾段不足 0.6m 不画。
     const hasClipPoly = Array.isArray(smoothPoly) && smoothPoly.length >= 3;
-    const N = 24, pts = [];
+    const N = 240, pts = [];
     for (let i = 0; i <= N; i++) {
       const t = i / N, u = 1 - t;
       pts.push({
@@ -1060,26 +1105,42 @@ export function createConnectorView(scene) {
         z: u * u * p0.z + 2 * u * t * ctrl.z + t * t * p1.z,
       });
     }
-    let acc = 0;
+    const cum = [0];
     for (let i = 1; i < pts.length; i++) {
-      const dx = pts[i].x - pts[i - 1].x, dz = pts[i].z - pts[i - 1].z;
-      const l = Math.hypot(dx, dz);
-      if (l < 1e-9) continue;
-      const segStart = acc, segEnd = acc + l;
-      for (let s0 = Math.ceil(segStart / 2) * 2; s0 < segEnd; s0 += 2) {
-        const s1 = Math.min(s0 + 1.0, segEnd);
-        const t0 = (s0 - segStart) / l, t1 = (s1 - segStart) / l;
-        const mx = (pts[i - 1].x + dx * t0 + pts[i - 1].x + dx * t1) / 2;
-        const mz = (pts[i - 1].z + dz * t0 + pts[i - 1].z + dz * t1) / 2;
-        if (hasClipPoly &&
-            !pointInPolygonXZ(mx, mz, smoothPoly) &&
-            !pointNearArmAsphalt(mx, mz, fa) &&
-            !pointNearArmAsphalt(mx, mz, ta)) {
-          continue;
-        }
-        out.push({ x: mx, z: mz, y, rotY: directionToRotationY(dx, dz), len: (s1 - s0), w: 0.15 });
+      cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z));
+    }
+    const total = cum[cum.length - 1];
+    const atArc = (sArc) => {
+      let lo = 0, hi = cum.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] < sArc) lo = mid + 1; else hi = mid;
       }
-      acc = segEnd;
+      const i = Math.max(1, lo);
+      const segLen = (cum[i] - cum[i - 1]) || 1e-9;
+      const f = Math.max(0, Math.min(1, (sArc - cum[i - 1]) / segLen));
+      return {
+        x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * f,
+        z: pts[i - 1].z + (pts[i].z - pts[i - 1].z) * f,
+      };
+    };
+    const DASH_ON = 1.2, DASH_PERIOD = 2.0;
+    for (let s0 = 0; s0 + 0.6 <= total; s0 += DASH_PERIOD) {
+      const s1 = Math.min(s0 + DASH_ON, total);
+      if (s1 - s0 < 0.6) break;
+      const a = atArc(s0), b = atArc(s1);
+      const mx = (a.x + b.x) / 2, mz = (a.z + b.z) / 2;
+      if (hasClipPoly &&
+          !pointInPolygonXZ(mx, mz, smoothPoly) &&
+          !pointNearArmAsphalt(mx, mz, fa) &&
+          !pointNearArmAsphalt(mx, mz, ta)) {
+        continue;
+      }
+      out.push({
+        x: mx, z: mz, y,
+        rotY: directionToRotationY(b.x - a.x, b.z - a.z),
+        len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.16,
+      });
     }
   }
 
@@ -1097,7 +1158,7 @@ export function createConnectorView(scene) {
       const lat = side * halfBoxW;
       for (let s = 0; s < boxLen - 0.35; s += step) {
         const s1 = Math.min(s + dash, boxLen - 0.12);
-        if (s1 - s < 0.2) break;
+        if (s1 - s < 0.5) break; // R4 尾段碎 dash 不画，与导流虚线同口径
         const sm = (s + s1) * 0.5;
         out.push({
           x: bx + ux * sm + rx * lat,

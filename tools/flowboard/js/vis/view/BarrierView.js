@@ -20,7 +20,7 @@
 
 import { getStdMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { EDGE_TYPE, isGarageOrRampEdge } from '../core/Constants.js';
-import { directionToRotationY, worldToThree, headingToRotationY } from '../math/Coord.js';
+import { directionToRotationY, worldToThree, headingToRotationY, forwardENU } from '../math/Coord.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 
@@ -58,23 +58,67 @@ export function createBarrierView(scene) {
     // R3：空 posts 不算权威布局——WorldCompiler 对非高架场景恒返回
     // barriers:{posts:[],spans:[]}，旧判定把 highway 自动护栏整段吞掉
     // （multi_light 近景无护栏，机位无辜、几何逻辑 bug）。
-    const hasAuthBarriers = !!(worldLayout && worldLayout.barriers
-      && Array.isArray(worldLayout.barriers.posts) && worldLayout.barriers.posts.length > 0);
+    /* spans/posts 契约（R4）：WorldCompiler 两者同源生成（span 由相邻
+     * post 派生），但任一侧单独非空也算权威布局，缺失侧本地派生：
+     * posts-only 按相邻桩距补横梁，spans-only 按 span 端点补桩。
+     * 两侧皆空才回退 highway 自动布局（R3 空布局吞护栏修复不回退）。 */
+    const authPosts = (worldLayout && worldLayout.barriers
+      && Array.isArray(worldLayout.barriers.posts)) ? worldLayout.barriers.posts : [];
+    const authSpans = (worldLayout && worldLayout.barriers
+      && Array.isArray(worldLayout.barriers.spans)) ? worldLayout.barriers.spans : [];
+    const hasAuthBarriers = authPosts.length > 0 || authSpans.length > 0;
     if (!hasAuthBarriers && (!roadNetwork || !roadNetwork.edges || roadNetwork.edges.length === 0)) return;
 
     const posts = [];
     const upperBeamSegs = [];
     const lowerBeamSegs = [];
     if (hasAuthBarriers) {
-      for (const p of worldLayout.barriers.posts) {
-        const [tx, ty, tz] = worldToThree(p.x || 0, p.y || 0, p.z || 0);
+      for (const p of authPosts) {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+        const [tx, ty, tz] = worldToThree(p.x, p.y, p.z || 0);
         posts.push({ x: tx, y: ty + POST_H / 2, z: tz, rotY: headingToRotationY(p.heading || 0) });
       }
-      for (const s of (worldLayout.barriers.spans || [])) {
-        const [sx, sy, sz] = worldToThree(s.x || 0, s.y || 0, s.z || 0);
+      for (const s of authSpans) {
+        if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
+        const len = Number(s.len);
+        if (!Number.isFinite(len) || len <= 0) continue;
+        const [sx, sy, sz] = worldToThree(s.x, s.y, s.z || 0);
         const rotY = headingToRotationY(s.heading || 0);
-        upperBeamSegs.push({ x: sx, z: sz, len: s.len || SEGMENT_LEN, rotY, py: sy });
-        lowerBeamSegs.push({ x: sx, z: sz, len: s.len || SEGMENT_LEN, rotY, py: sy });
+        upperBeamSegs.push({ x: sx, z: sz, len, rotY, py: sy });
+        lowerBeamSegs.push({ x: sx, z: sz, len, rotY, py: sy });
+      }
+      if (posts.length > 0 && upperBeamSegs.length === 0) {
+        // posts-only：相邻桩（同侧链，桩距 0.4..6m）补横梁段
+        for (let i = 1; i < posts.length; i++) {
+          const a = posts[i - 1], b = posts[i];
+          const len = Math.hypot(b.x - a.x, b.z - a.z);
+          if (len < 0.4 || len > 6) continue;
+          const seg = {
+            x: (a.x + b.x) / 2, z: (a.z + b.z) / 2, len,
+            rotY: directionToRotationY(b.x - a.x, b.z - a.z),
+            py: (a.y + b.y) / 2 - POST_H / 2,
+          };
+          upperBeamSegs.push(seg);
+          lowerBeamSegs.push({ ...seg });
+        }
+      }
+      if (posts.length === 0 && upperBeamSegs.length > 0) {
+        // spans-only：每 span 两端补桩，相邻 span 共享端点去重
+        const seen = new Set();
+        for (const s of authSpans) {
+          const len = Number(s.len);
+          if (!s || !Number.isFinite(s.x) || !Number.isFinite(len) || len <= 0) continue;
+          const [fx, fy] = forwardENU(s.heading || 0);
+          for (const sign of [-1, 1]) {
+            const ex = s.x + fx * sign * len / 2;
+            const ey = s.y + fy * sign * len / 2;
+            const key = ex.toFixed(2) + ',' + ey.toFixed(2);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const [tx, ty, tz] = worldToThree(ex, ey, s.z || 0);
+            posts.push({ x: tx, y: ty + POST_H / 2, z: tz, rotY: headingToRotationY(s.heading || 0) });
+          }
+        }
       }
     } else {
     /* P0（2026-08-14）：拓扑单一事实源。旧版护栏从 edge 首通铺到尾、毫无路口
@@ -118,12 +162,18 @@ export function createBarrierView(scene) {
           const s0 = spine[j - 1] || s1;
           const segLen = Math.max(1e-6, (s1.cum || 0) - (s0.cum || 0));
           const ft = Math.max(0, Math.min(1, (targetArc - (s0.cum || 0)) / segLen));
+          // 法线插值后归一化：弯道上两端法线夹角使 lerp 模长 <1，
+          // 不归一化则侧向偏移在段中点收缩、桩位向路内漂移
+          let inx = s0.nx + (s1.nx - s0.nx) * ft;
+          let inz = s0.nz + (s1.nz - s0.nz) * ft;
+          const inl = Math.hypot(inx, inz) || 1;
+          inx /= inl; inz /= inl;
           const s = {
             px: s0.px + (s1.px - s0.px) * ft,
             pz: s0.pz + (s1.pz - s0.pz) * ft,
             py: (s0.py || 0) + ((s1.py || 0) - (s0.py || 0)) * ft,
-            nx: s0.nx + (s1.nx - s0.nx) * ft,
-            nz: s0.nz + (s1.nz - s0.nz) * ft,
+            nx: inx,
+            nz: inz,
           };
 
           const x = s.px + s.nx * sideOffset;
@@ -226,10 +276,16 @@ export function createBarrierView(scene) {
     upperBeamMesh.instanceMatrix.needsUpdate = true;
     lowerBeamMesh.instanceMatrix.needsUpdate = true;
 
-    // R3：实例散布全路，InstancedMesh 默认包围球在原点，相机背向原点时
-    // 整批护栏被视锥裁掉（multi_light 近景无护栏真因之二）。
+    // R4：恢复视锥裁剪。R3 因默认包围球在原点整批关裁剪；现按实例
+    // 矩阵 computeBoundingSphere（three r160 InstancedMesh 支持），
+    // 包围球覆盖全部桩位后 frustumCulled 保持 true，离屏整批可裁。
+    postMesh.name = 'barrier-posts';
+    upperBeamMesh.name = 'barrier-beams-upper';
+    lowerBeamMesh.name = 'barrier-beams-lower';
+    reflectorMesh.name = 'barrier-reflectors';
     for (const m of [postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh]) {
-      m.frustumCulled = false;
+      if (typeof m.computeBoundingSphere === 'function') m.computeBoundingSphere();
+      m.frustumCulled = true;
     }
     group.add(postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh);
   }

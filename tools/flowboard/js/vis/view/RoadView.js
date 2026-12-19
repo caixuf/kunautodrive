@@ -227,6 +227,7 @@ export function createRoadView(scene) {
   let _totalEdges = 0;      // 当前路网总边数（大图细分与侧向几何预算分级）
   let _accessAnchors = [];  // 出入库/匝道接入口坐标（外缘实线自动留虚线开口）
   let _deadEnds = new Set(); // 无邻接孤端 'edgeIdx:start|end'（围裙判定，build 时算）
+  let _apronLimits = new Map(); // 孤端 → 围裙截断长度 m（与其它 edge 走廊求交，R4）
   let _apronAllowed = false; // 仅合成场景外伸；权威地图不外伸（R3）
   let _hasFocus = false;
   let _focusX = 0;
@@ -810,13 +811,16 @@ export function createRoadView(scene) {
     return spine;
   }
 
-  /* 孤端判定（R3 修围裙穿横路）：
-   * 旧版只数端点重合次数——T 型路口支路端点落在横路边段中部（不与
-   * 任何端点重合）被判孤端，围裙外伸 90m 穿过横路；且端点键 0.5m
-   * 网格取整在格界两侧（0.24/0.26）误判不重合。
-   * 新判定：端点与其它 edge 折线的点-边段距离 < 该 edge 半路宽+3m
-   * （路宽量级，端点停在横路路缘外也算邻接）或与其它端点距离 <1.5m
-   * 即邻接；全部用真实距离，不用网格键。权威地图整体不外伸。 */
+  /* 孤端判定 + 围裙截断（R3 邻接、R4 走廊求交）：
+   * R3：端点与其它 edge 折线的点-边段距离 < 该 edge 半路宽+3m，或与
+   * 其它端点距离 <1.5m 即邻接不外伸（T 型支路端点落在横路中部不再
+   * 穿横路；真实距离不用网格键，格界不误判）。权威地图整体不外伸。
+   * R4 余洞：端点距横路中心线 10.5/12/20m 时不算邻接，旧版一律外伸
+   * 90m 仍穿过横路。修：围裙矩形走廊（中心线外伸段 × 本边全走廊半宽，
+   * 含路肩/路缘/人行道/绿化）与其它 edge 走廊（折线段 × 其全走廊半宽）
+   * 求交，截断到首次相交前 0.5m；截断后 <2m 不外伸（不留碎 stub）。
+   * 单边闭环（一条 edge 自成环路）端点与自身非入射段相邻，认自邻接
+   * 不外伸——旧版跳过 j===i，闭环两端被判孤端向外扎 90m。 */
   function _distToSeg2D(px, py, ax, ay, bx, by) {
     const abx = bx - ax, aby = by - ay;
     const len2 = abx * abx + aby * aby || 1e-9;
@@ -825,23 +829,92 @@ export function createRoadView(scene) {
     return Math.hypot(px - (ax + t * abx), py - (ay + t * aby));
   }
 
+  function _edgeHalfW(edge) {
+    return ((Number(edge.lanes) || DEFAULT_LANES)
+      * (Number(edge.lane_width) || LANE_WIDTH)) / 2;
+  }
+
+  /* 全走廊半宽：合成 urban 路面外还有路肩+路缘+人行道+绿化带
+   * （buildEdge strips 同口径），围裙侧向带穿横路同样算穿路，
+   * 求交必须按全走廊而非仅沥青半宽。非 urban 只计路肩余量。 */
+  function _corridorHalfW(edge) {
+    const t = String(edge.type || '').toLowerCase();
+    const urban = t === EDGE_TYPE.URBAN
+      || String(edge.name || '').toLowerCase().includes('urban');
+    return _edgeHalfW(edge) + (urban
+      ? SHOULDER_W + CURB_W + SIDEWALK_W + VERGE_W : 1.2);
+  }
+
+  /* 围裙矩形（p + t·u + s·n, t∈[0,L], |s|≤ownR）首次进入其它走廊
+   * （段 a→b 的矩形缓冲：沿段坐标 w∈[0,len]、横向 |v|≤R，方头帽
+   * 比圆头保守）时的 t。约束在 (t,s) 平面是线性不等式组，最小 t
+   * 在可行域顶点取到，枚举约束线两两交点即可精确求解，不采样。 */
+  function _apronEntryT(p, u, ownR, a, b, R) {
+    const ex = b[0] - a[0], ey = b[1] - a[1];
+    const len = Math.hypot(ex, ey);
+    if (len < 1e-9) return Infinity;
+    const wx = ex / len, wy = ey / len;      // 沿段单位向量
+    const vx = -wy, vy = wx;                 // 横向单位向量
+    const nx = -u[1], ny = u[0];             // 围裙横向
+    const relx = p[0] - a[0], rely = p[1] - a[1];
+    const w0 = relx * wx + rely * wy;
+    const v0 = relx * vx + rely * vy;
+    const wt = u[0] * wx + u[1] * wy, ws = nx * wx + ny * wy;
+    const vt = u[0] * vx + u[1] * vy, vs = nx * vx + ny * vy;
+    // 约束 a·t + b·s ≤ c
+    const cons = [
+      [0, 1, ownR], [0, -1, ownR], [-1, 0, 0],
+      [vt, vs, R - v0], [-vt, -vs, R + v0],
+      [wt, ws, len - w0], [-wt, -ws, w0],
+    ];
+    let best = Infinity;
+    for (let i = 0; i < cons.length; i++) {
+      for (let j = i + 1; j < cons.length; j++) {
+        const [a1, b1, c1] = cons[i];
+        const [a2, b2, c2] = cons[j];
+        const det = a1 * b2 - a2 * b1;
+        if (Math.abs(det) < 1e-12) continue;
+        const t = (c1 * b2 - c2 * b1) / det;
+        const s = (a1 * c2 - a2 * c1) / det;
+        if (cons.every(([aa, bb, cc]) => aa * t + bb * s <= cc + 1e-9)) {
+          if (t < best) best = t;
+        }
+      }
+    }
+    return best;
+  }
+
   function _computeDeadEnds(edges) {
     const parsed = edges.map((e) => parseNodes(e));
     const dead = new Set();
+    const limits = new Map();
+    const APRON_MAX_M = 90;
     for (let i = 0; i < edges.length; i++) {
       const ns = parsed[i];
       if (!ns || ns.length < 2) continue;
       const ends = [['start', ns[0]], ['end', ns[ns.length - 1]]];
+      const closedLoop = Math.hypot(ns[0][0] - ns[ns.length - 1][0],
+        ns[0][1] - ns[ns.length - 1][1]) < 1.5;
       for (const [side, p] of ends) {
-        let adjacent = false;
+        let adjacent = closedLoop;
+        // 自邻接：端点贴自身非入射段（闭环/发卡弯回贴）认邻接。
+        // 入射段及其下一段排除——端点天然贴入射段，急弯贴第二段
+        // 也不该误判；闭环的闭合段在索引远端，不受排除影响。
+        if (!adjacent) {
+          const thresh = _edgeHalfW(edges[i]) + 3;
+          const segCount = ns.length - 1;
+          for (let k = 0; k < segCount && !adjacent; k++) {
+            if (side === 'start' && k < 2) continue;
+            if (side === 'end' && k > segCount - 3) continue;
+            if (_distToSeg2D(p[0], p[1], ns[k][0], ns[k][1],
+              ns[k + 1][0], ns[k + 1][1]) < thresh) adjacent = true;
+          }
+        }
         for (let j = 0; j < edges.length && !adjacent; j++) {
           if (j === i) continue;
           const other = parsed[j];
           if (!other || other.length < 2) continue;
-          const oe = edges[j];
-          const halfW = ((Number(oe.lanes) || DEFAULT_LANES)
-            * (Number(oe.lane_width) || LANE_WIDTH)) / 2;
-          const thresh = halfW + 3;
+          const thresh = _edgeHalfW(edges[j]) + 3;
           for (let k = 0; k < other.length - 1; k++) {
             if (_distToSeg2D(p[0], p[1], other[k][0], other[k][1],
               other[k + 1][0], other[k + 1][1]) < thresh) { adjacent = true; break; }
@@ -852,10 +925,36 @@ export function createRoadView(scene) {
             }
           }
         }
-        if (!adjacent) dead.add(i + ':' + side);
+        if (adjacent) continue;
+        const key = i + ':' + side;
+        dead.add(key);
+        // 围裙外伸方向（ENU）：start 沿首段反向、end 沿末段正向
+        const q = side === 'start' ? ns[1] : ns[ns.length - 2];
+        let ux = p[0] - q[0];
+        let uy = p[1] - q[1];
+        const ul = Math.hypot(ux, uy) || 1;
+        ux /= ul; uy /= ul;
+        const ownR = _corridorHalfW(edges[i]);
+        let entry = Infinity;
+        for (let j = 0; j < edges.length; j++) {
+          const other = parsed[j];
+          if (!other || other.length < 2) continue;
+          const R = _corridorHalfW(edges[j]);
+          const segCount = other.length - 1;
+          for (let k = 0; k < segCount; k++) {
+            // 自身入射段与围裙共线相接，排除；自身其余段参与求交
+            // （发卡弯另一臂在前方时围裙同样截断不穿自家路）
+            if (j === i && ((side === 'start' && k < 1)
+              || (side === 'end' && k > segCount - 2))) continue;
+            const t = _apronEntryT(p, [ux, uy], ownR, other[k], other[k + 1], R);
+            if (t < entry) entry = t;
+          }
+        }
+        const limit = Math.max(0, Math.min(APRON_MAX_M, entry - 0.5));
+        limits.set(key, limit < 2 ? 0 : limit);
       }
     }
-    return dead;
+    return { dead, limits };
   }
 
   function extendDeadEndApron(edge, nodes, spine, edgeIdx) {
@@ -864,25 +963,28 @@ export function createRoadView(scene) {
     const t = String(edge.type || '').toLowerCase();
     if (isGarageOrRampEdge(edge) || isTunnelEdge(edge)
       || t === EDGE_TYPE.VIADUCT_HIGHWAY || edge.bridge === true) return spine;
-    const APRON_M = 90;
-    const STEPS = 6;
-    const ext = (p, sign) => {
+    const ext = (p, sign, len) => {
       // 端部切线（由法线反推：n=(-tz,tx) → t=(nz,-nx)），沿 sign 方向外伸
       const tx = p.nz * sign, tz = -p.nx * sign;
+      const steps = Math.max(2, Math.ceil(len / 15));
       const out = [];
-      for (let i = STEPS; i >= 1; i--) {
-        const d = (APRON_M / STEPS) * i;
+      for (let i = steps; i >= 1; i--) {
+        const d = (len / steps) * i;
         out.push({ px: p.px + tx * d, py: p.py, pz: p.pz + tz * d, nx: p.nx, nz: p.nz });
       }
       return out;
     };
     let result = spine;
-    if (Math.abs(spine[0].py || 0) < 0.5 && _deadEnds.has(edgeIdx + ':start')) {
-      result = [...ext(spine[0], -1), ...result];
+    const startLen = _apronLimits.get(edgeIdx + ':start') || 0;
+    if (startLen >= 2 && Math.abs(spine[0].py || 0) < 0.5
+      && _deadEnds.has(edgeIdx + ':start')) {
+      result = [...ext(spine[0], -1, startLen), ...result];
     }
     const tail = spine[spine.length - 1];
-    if (Math.abs(tail.py || 0) < 0.5 && _deadEnds.has(edgeIdx + ':end')) {
-      result = [...result, ...ext(tail, 1).reverse()];
+    const endLen = _apronLimits.get(edgeIdx + ':end') || 0;
+    if (endLen >= 2 && Math.abs(tail.py || 0) < 0.5
+      && _deadEnds.has(edgeIdx + ':end')) {
+      result = [...result, ...ext(tail, 1, endLen).reverse()];
     }
     return result;
   }
@@ -1593,7 +1695,14 @@ export function createRoadView(scene) {
     // R3：权威地图（OSM/lane_data/多路段）不外伸围裙——真实路网断头
     // 是数据事实，外伸会穿横路/建筑；仅合成小场景为追尾机位前景外伸。
     _apronAllowed = !isAuthoritativeMap(roadNetwork);
-    _deadEnds = _apronAllowed ? _computeDeadEnds(roadNetwork.edges) : new Set();
+    if (_apronAllowed) {
+      const apron = _computeDeadEnds(roadNetwork.edges);
+      _deadEnds = apron.dead;
+      _apronLimits = apron.limits;
+    } else {
+      _deadEnds = new Set();
+      _apronLimits = new Map();
+    }
     for (const ae of roadNetwork.edges) {
       const ak = String(ae.type || '').toLowerCase();
       if (ak !== 'exit_merge' && ak !== 'right_in') continue;
@@ -1770,7 +1879,7 @@ export function createRoadView(scene) {
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
       // 宏观磨损/修补斑块（世界坐标，5m 尺度）追尾机位可见
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 11, strength: 0.72 }); // R3 低频渐变去补丁格
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 8, strength: 0.95 }); // R4 磨损对比度抬升，追尾机位软斑可辨
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }

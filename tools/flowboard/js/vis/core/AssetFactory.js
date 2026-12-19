@@ -39,19 +39,42 @@ export function disposeOwned(root) {
   for (const m of mats) m.dispose();
 }
 
+/* 几何工厂值域（R4）：尺寸须有限正数（圆柱半径允许 0=锥尖，但两端
+ * 不可同 0）、分段数须 3..128 整数。旧版负数/NaN/0 静默进缓存键
+ * 生成退化几何，画面上是消失的 mesh，排查无从下手。 */
+function _checkDim(name, v, { allowZero = false } = {}) {
+  if (!Number.isFinite(v)) {
+    throw new TypeError(`AssetFactory ${name} 需要有限数，收到 ${String(v)}`);
+  }
+  if (v < 0 || (v === 0 && !allowZero) || v > 10000) {
+    throw new RangeError(`AssetFactory ${name} 须 ${allowZero ? '[0,10000]' : '(0,10000]'}，收到 ${v}`);
+  }
+}
+
 export function getBox(w, h, d) {
+  _checkDim('getBox w', w); _checkDim('getBox h', h); _checkDim('getBox d', d);
   const key = `box_${w}_${h}_${d}`;
   if (!_geoCache.has(key)) _geoCache.set(key, _tagShared(new THREE.BoxGeometry(w, h, d)));
   return _geoCache.get(key);
 }
 
 export function getCylinder(rTop, rBot, h, seg = 8) {
+  _checkDim('getCylinder rTop', rTop, { allowZero: true });
+  _checkDim('getCylinder rBot', rBot, { allowZero: true });
+  _checkDim('getCylinder h', h);
+  if (rTop === 0 && rBot === 0) {
+    throw new RangeError('getCylinder rTop/rBot 不可同为 0');
+  }
+  if (!Number.isInteger(seg) || seg < 3 || seg > 128) {
+    throw new RangeError(`getCylinder seg 须 3..128 整数，收到 ${String(seg)}`);
+  }
   const key = `cyl_${rTop}_${rBot}_${h}_${seg}`;
   if (!_geoCache.has(key)) _geoCache.set(key, _tagShared(new THREE.CylinderGeometry(rTop, rBot, h, seg)));
   return _geoCache.get(key);
 }
 
 export function getPlane(w, h) {
+  _checkDim('getPlane w', w); _checkDim('getPlane h', h);
   const key = `plane_${w}_${h}`;
   if (!_geoCache.has(key)) _geoCache.set(key, _tagShared(new THREE.PlaneGeometry(w, h)));
   return _geoCache.get(key);
