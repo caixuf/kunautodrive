@@ -60,16 +60,31 @@
  * 前代静默超过节点超时窗后才允许旧代切换（墙钟回
  * 拨后重启的恢复路径），且已见最大代际不回退，最
  * 新代回来即翻回、旧代随即再被拒，乒乓至多每静默
- * 窗一次。身份淘汰只选非存活且保留期时钟已满
- * 120s 的身份；保留期时钟只在身份于拓扑存活时被接
- * 受包刷新，拓扑外身份持续刷新包也延长不了（R15
- * 收洪水刷新堵准入），无可淘汰者时新身份包拒绝计
- * 数、已知身份不受影响。地平线有限：身份被淘汰或
+ * 窗一次。活跃/保留期时钟与代际切换只在拓扑接受
+ * 该包后提交（R16）：身份冲突/拓扑满被拒、未匹配
+ * GOODBYE、QUERY 只消费 seq，不刷新时钟、不切换
+ * 代际，捕获冲突包流续不了活跃窗、未来代冲突包
+ * 锁不死当前代。身份淘汰只选非存活且保留期时钟
+ * 已满 120s 的身份；保留期时钟只在拓扑接受包时
+ * 刷新，拓扑外身份持续刷新包也延长不了（R15 收
+ * 洪水刷新堵准入）。新身份准入公平（R16）：末
+ * 16 槽为保留份额，来源已占 >=48 身份者不得占用
+ * （等待队列最老者除外）；缓存满时可淘汰槽按
+ * HELLO/HEARTBEAT 等待队列 FIFO 分配，轮换新身份
+ * 不得插队抢占等待中的合法新节点（等待须靠心跳
+ * 刷新、15s 无尝试过期，单来源至多 8 个等待者）；
+ * 无可淘汰者时新身份包拒绝计数、已知身份不受影
+ * 响。地平线有限：身份被淘汰或
  * 接收方重启后首见古包仍可能被当新包（幽灵靠节点
  * 超时自愈）。口径全文见 discovery.h。 */
 #define DISC_REPLAY_MAX_IDENTITIES 128
 #define DISC_REPLAY_TOMBSTONE_BOOTS 8
 #define DISC_REPLAY_EVICT_MIN_AGE_MS 120000ULL
+#define DISC_REPLAY_RESERVE_IDENTITIES 16
+#define DISC_REPLAY_FAIR_SOURCE_MAX 48
+#define DISC_REPLAY_PENDING_MAX 64
+#define DISC_REPLAY_PENDING_PER_SOURCE_MAX 8
+#define DISC_REPLAY_PENDING_EXPIRY_MS 15000ULL
 #define DISC_MSG_HELLO      0
 #define DISC_MSG_HEARTBEAT  1
 #define DISC_MSG_GOODBYE    2
@@ -102,18 +117,39 @@ struct DiscReplayEntry {
     uint64_t max_boot_id;  /* 已见最大代际序（不回退） */
     /* 旧代墓碑（按入墓顺序旧→新）：带该代已见最大
      * seq，供静默窗后旧代切换与最新代翻回时判定
-     * seq 是否真前进，见 disc_replay_commit。 */
+     * seq 是否真前进，见 disc_replay_check。 */
     struct {
         uint64_t boot_id;
         uint64_t max_seq;
     } tombstones[DISC_REPLAY_TOMBSTONE_BOOTS];
     uint32_t tombstone_count;
-    uint64_t last_seen_ms; /* 最后一次接受包的时刻 */
+    uint64_t last_seen_ms; /* 最后一次拓扑接受包的时刻
+                        * （0=从未被拓扑接受，R16） */
     /* 淘汰保留期时钟：身份首次入缓存或最后一次在拓
      * 扑存活状态下接受包的时刻。拓扑外（满/冲突被
      * 拒、已死亡）身份的接受包不刷新它，持续刷新堵
      * 不住新身份准入超过保留期。 */
     uint64_t retention_base_ms;
+    uint32_t src_ipv4; /* 准入来源（recvaddr）；拓扑接受
+                        * 复活换 IP 时更新，冲突包不改。
+                        * 准入公平份额按此计数（R16）。 */
+};
+
+/* 新身份等待者（R16 准入公平）：缓存满/保留份额不
+ * 合资格时 HELLO/HEARTBEAT 新身份登记等待，可
+ * 淘汰槽按登记顺序 FIFO 分配，轮换新身份不得插队。
+ * 靠后续心跳尝试刷新，15s 无尝试过期；单来源至多
+ * 8 个，防单来源预填队列。topo_mutex 保护。 */
+struct DiscPendingIdentity {
+    bool     used;
+    char     name[DISC_NODE_NAME_LEN];
+    uint32_t pid;
+    uint32_t src_ipv4;
+    uint64_t boot_id;
+    uint64_t max_seq;      /* 等待期间已见最大 seq（防同包重放刷新） */
+    uint64_t order;        /* 登记序号，FIFO 序 */
+    uint64_t last_attempt_ms;
+    uint32_t attempts;
 };
 
 struct DiscoveryManager {
@@ -164,6 +200,9 @@ struct DiscoveryManager {
     atomic_uint_fast64_t auth_seq;
 
     struct DiscReplayEntry replay_cache[DISC_REPLAY_MAX_IDENTITIES];
+    struct DiscPendingIdentity
+        replay_pending[DISC_REPLAY_PENDING_MAX];
+    uint64_t replay_pending_counter;
 
     /* 回调：cb_mutex 串行化 set 与 invoke，destroy 注销后
      * 保证无回调在跑（防 transport 回调 UAF，R2） */
@@ -230,7 +269,7 @@ static bool disc_random_bytes(uint8_t* out, size_t len) {
  * 随机。同一身份重启后 boot_id 严格大于上一代（进
  * 程重启跨毫秒为常态；同毫秒重启随机低位定序，极
  * 小概率更小，此时接收方在当前代静默超节点超时窗
- * 后放行切换，见 disc_replay_commit）。墙钟回拨同
+ * 后放行切换，见 disc_replay_check）。墙钟回拨同
  * 理靠静默窗恢复，不永久锁死。强随机取不到即失败，
  * 配钥 create fail-closed，不用弱随机冒充。 */
 #define DISC_BOOT_EPOCH_SHIFT 20
@@ -690,26 +729,8 @@ static void* beacon_thread_fn(void* arg) {
     return NULL;
 }
 
-/* 防重放判定 + 提交（调用前已验 HMAC：验签不过的包
- * 绝不进缓存，否则攻击者用未来 seq 的伪造包毒化缓存
- * 挡住合法包）。返回 0 接受、-1 重放/陈旧/新身份无
- * 槽。topo_mutex 内判定+提交原子完成，并发同包只有
- * 一个能过。
- *
- * 代际判定（R15 收翻回无阻尼，取代 R14 自愈翻回）：
- * boot_id 代际有序（墙钟毫秒高位 + 随机低位）。同
- * boot seq 必须严格递增。boot 大于已见最大代际 =
- * 新代，接受、旧当前代入墓碑。boot 小于已见最大代
- * 际 = 旧代：当前代在节点超时窗内有接受包（活跃）
- * 时一律拒绝——捕获的旧代包流 seq 逐个超过墓碑记
- * 录也翻不回拓扑，旧代 GOODBYE 杀不了当前代，单
- * 包有界升级为包流有界；当前代静默超过超时窗后才
- * 允许旧代切换（墙钟回拨/同毫秒重启后新代 boot 更
- * 小的恢复路径，此时拓扑本已判死），且已见最大代
- * 际不回退：最新代 seq 超过其墓碑记录回来即翻回，
- * 旧代随即在活跃窗内再被拒，乒乓至多每静默窗一
- * 次。墓碑溢出（超 8 代）的古代 boot 同样小于已见
- * 最大代际，活跃期直接拒绝，不再有回滚抖动。 */
+/* 墓碑入账：旧代带已见最大 seq，供静默窗切换/
+ * 翻回时判定 seq 是否真前进。 */
 static void disc_tombstone_push(struct DiscReplayEntry* e,
                                 uint64_t boot_id, uint64_t max_seq) {
     if (e->tombstone_count == DISC_REPLAY_TOMBSTONE_BOOTS) {
@@ -736,19 +757,24 @@ static bool disc_identity_alive_locked(const DiscoveryManager* dm,
     return false;
 }
 
-/* 接受包记账：last_seen 恒刷新（静默窗判定）；保留
- * 期时钟只在身份于拓扑存活时刷新——拓扑外身份
- * （拓扑满/冲突被拒、已死亡）的包持续刷新也延长
- * 不了保留期，洪水堵新身份准入至多保留期量级。 */
+/* 拓扑接受后记账（R16）：活跃时钟（静默窗）与保留
+ * 期时钟只在拓扑真正接受该包（HELLO/HEARTBEAT 入
+ * 表更新、GOODBYE 匹配踢人）后刷新。身份冲突/拓
+ * 扑满被拒、未匹配 GOODBYE、QUERY 只消费 seq（见
+ * disc_replay_check），不刷新时钟——捕获的冲突包
+ * 流续不了当前代活跃窗，静默窗恢复不被推迟。 */
 static void disc_replay_touch(struct DiscReplayEntry* e,
-                              uint64_t now, bool alive) {
+                              uint64_t now) {
     e->last_seen_ms = now;
-    if (alive) e->retention_base_ms = now;
+    e->retention_base_ms = now;
 }
 
 /* 切换当前代：被顶替的当前代入墓碑带已见最大 seq；
  * incoming 若在墓碑中先摘除。max_boot_id 由调用方
- * 按代际序维护（新代抬高、旧代静默切换不回退）。 */
+ * 按代际序维护（新代抬高、旧代静默切换不回退）。
+ * 只在拓扑接受后调用（disc_replay_apply_accepted）：
+ * 未来代冲突包不切换、不抬 max_boot_id，合法当前
+ * 代不被锁死（R16）。 */
 static void disc_replay_switch(struct DiscReplayEntry* e,
                                uint64_t boot_id, uint64_t seq) {
     for (uint32_t i = 0; i < e->tombstone_count; i++) {
@@ -765,115 +791,341 @@ static void disc_replay_switch(struct DiscReplayEntry* e,
     e->max_seq = seq;
 }
 
-static int disc_replay_commit(DiscoveryManager* dm,
-                              const NodeInfo* node,
-                              const DiscoveryBeaconAuth* auth) {
+/* 非当前代 seq 消费记账：更新/新建该代墓碑的已见
+ * 最大 seq，使同一包重放必被拒绝，即使该包被拓扑
+ * 拒绝或旧代活跃期拒绝。无墓碑的古代且不合资格
+ * 时不新建（防捕获古代流逐个挤掉真墓碑），其重放
+ * 在活跃期仍被代际判定拒绝。调用方持 topo_mutex。 */
+static void disc_tombstone_consume(struct DiscReplayEntry* e,
+                                   uint64_t boot_id, uint64_t seq,
+                                   bool create_if_absent) {
+    for (uint32_t i = 0; i < e->tombstone_count; i++) {
+        if (e->tombstones[i].boot_id == boot_id) {
+            if (seq > e->tombstones[i].max_seq)
+                e->tombstones[i].max_seq = seq;
+            return;
+        }
+    }
+    if (create_if_absent)
+        disc_tombstone_push(e, boot_id, seq);
+}
+
+static int disc_tombstone_index(const struct DiscReplayEntry* e,
+                                uint64_t boot_id) {
+    for (uint32_t i = 0; i < e->tombstone_count; i++)
+        if (e->tombstones[i].boot_id == boot_id) return (int)i;
+    return -1;
+}
+
+/* ── 新身份准入公平（R16）─────────────────────────
+ * 末 DISC_REPLAY_RESERVE_IDENTITIES 槽为保留份额：
+ * 来源已占 >= DISC_REPLAY_FAIR_SOURCE_MAX 身份的新
+ * 身份不得占用保留槽（等待队列最老者除外），单来
+ * 源洪水填不满缓存、合法新来源恒有份额。缓存满时
+ * 可淘汰槽按等待队列 FIFO 分配：HELLO/HEARTBEAT
+ * 新身份被拒时登记等待（靠心跳刷新、15s 过期、
+ * 单来源至多 8 个），轮换新身份不得插队抢占等待
+ * 中的合法新节点——错峰轮换抢占可淘汰槽的形态封
+ * 死，合法等待者至多等到下一个可淘汰槽（保留期
+ * 量级内）。多来源伪造源 IP 轮换/预填队列不在保
+ * 护内（签名不绑源 IP，同钥不分身份，discovery.h
+ * 明说）。以下 helper 调用方持 topo_mutex。 */
+static void disc_pending_sweep_locked(DiscoveryManager* dm,
+                                      uint64_t now) {
+    for (int i = 0; i < DISC_REPLAY_PENDING_MAX; i++) {
+        struct DiscPendingIdentity* q = &dm->replay_pending[i];
+        if (q->used &&
+            (now < q->last_attempt_ms ||
+             now - q->last_attempt_ms >
+                 DISC_REPLAY_PENDING_EXPIRY_MS))
+            q->used = false;
+    }
+}
+
+static int disc_pending_find_locked(const DiscoveryManager* dm,
+                                    const char* name,
+                                    uint32_t pid) {
+    for (int i = 0; i < DISC_REPLAY_PENDING_MAX; i++) {
+        const struct DiscPendingIdentity* q =
+            &dm->replay_pending[i];
+        if (q->used && q->pid == pid &&
+            strcmp(q->name, name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static int disc_pending_oldest_locked(const DiscoveryManager* dm) {
+    int oldest = -1;
+    for (int i = 0; i < DISC_REPLAY_PENDING_MAX; i++) {
+        const struct DiscPendingIdentity* q =
+            &dm->replay_pending[i];
+        if (!q->used) continue;
+        if (oldest < 0 ||
+            q->order < dm->replay_pending[oldest].order)
+            oldest = i;
+    }
+    return oldest;
+}
+
+/* 登记/刷新等待者。已登记则刷新尝试时刻与 seq 账；
+ * 新登记受单来源上限与表容量约束，登记不上不影
+ * 响拒绝结论本身。 */
+static void disc_pending_record_locked(
+        DiscoveryManager* dm, const NodeInfo* node,
+        const DiscoveryBeaconAuth* auth, uint64_t now) {
+    int idx = disc_pending_find_locked(dm, node->name, node->pid);
+    if (idx >= 0) {
+        struct DiscPendingIdentity* q = &dm->replay_pending[idx];
+        if (auth->boot_id > q->boot_id) {
+            q->boot_id = auth->boot_id;
+            q->max_seq = auth->seq;
+        } else if (auth->boot_id == q->boot_id &&
+                   auth->seq > q->max_seq) {
+            q->max_seq = auth->seq;
+        }
+        q->last_attempt_ms = now;
+        q->attempts++;
+        return;
+    }
+    int empty = -1, same_source = 0;
+    for (int i = 0; i < DISC_REPLAY_PENDING_MAX; i++) {
+        const struct DiscPendingIdentity* q =
+            &dm->replay_pending[i];
+        if (!q->used) {
+            if (empty < 0) empty = i;
+        } else if (q->src_ipv4 == node->ipv4_address) {
+            same_source++;
+        }
+    }
+    if (empty < 0 ||
+        same_source >= DISC_REPLAY_PENDING_PER_SOURCE_MAX)
+        return;
+    struct DiscPendingIdentity* q = &dm->replay_pending[empty];
+    memset(q, 0, sizeof(*q));
+    q->used = true;
+    snprintf(q->name, DISC_NODE_NAME_LEN, "%s", node->name);
+    q->pid = node->pid;
+    q->src_ipv4 = node->ipv4_address;
+    q->boot_id = auth->boot_id;
+    q->max_seq = auth->seq;
+    q->order = ++dm->replay_pending_counter;
+    q->last_attempt_ms = now;
+    q->attempts = 1;
+}
+
+static int disc_source_occupancy_locked(
+        const DiscoveryManager* dm, uint32_t src_ipv4) {
+    int count = 0;
+    for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++)
+        if (dm->replay_cache[i].used &&
+            dm->replay_cache[i].src_ipv4 == src_ipv4)
+            count++;
+    return count;
+}
+
+/* 防重放判定（调用前已验 HMAC：验签不过的包绝不
+ * 进缓存，否则攻击者用未来 seq 的伪造包毒化缓存
+ * 挡住合法包）。返回 0 通过、-1 重放/陈旧/新身份
+ * 无份额。topo_mutex 内判定+seq 消费原子完成，并
+ * 发同包只有一个能过。
+ *
+ * 本函数只消费 seq（当前代 max_seq / 非当前代墓碑
+ * 账），不刷新活跃/保留期时钟、不切换代际、不抬
+ * max_boot_id——那些只在拓扑接受后由
+ * disc_replay_apply_accepted 提交（R16）。拓扑被拒
+ * 的合法包 seq 照样消耗，下一心跳 seq 更大照常通
+ * 过，不留重放窗；但其时钟/代际不被污染。
+ *
+ * 代际判定（R15 收翻回无阻尼）：boot_id 代际有序
+ * （墙钟毫秒高位 + 随机低位）。同 boot seq 必须严
+ * 格递增。boot 大于已见最大代际 = 新代，通过待拓
+ * 扑接受后切换。boot 小于已见最大代际 = 旧代：当
+ * 前代在节点超时窗内有拓扑接受包（活跃）时一律
+ * 拒绝——捕获的旧代包流 seq 逐个超过墓碑记录也
+ * 翻不回拓扑，旧代 GOODBYE 杀不了当前代；当前代
+ * 静默超过超时窗后才允许旧代切换（墙钟回拨/同毫
+ * 秒重启后新代 boot 更小的恢复路径，此时拓扑本已
+ * 判死），且已见最大代际不回退：最新代回来即翻
+ * 回，旧代随即在活跃窗内再被拒，乒乓至多每静默
+ * 窗一次。墓碑溢出（超 8 代）的古代 boot 同样小于
+ * 已见最大代际，活跃期直接拒绝。 */
+static int disc_replay_check(DiscoveryManager* dm,
+                             const NodeInfo* node,
+                             const DiscoveryBeaconAuth* auth,
+                             uint8_t msg_type) {
     uint64_t now = disc_monotonic_ms();
     int rc = -1;
     pthread_mutex_lock(&dm->topo_mutex);
-    int idx = -1, empty = -1;
+    disc_pending_sweep_locked(dm, now);
+    int idx = -1, empty = -1, used = 0;
     for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
         if (!dm->replay_cache[i].used) {
             if (empty < 0) empty = i;
             continue;
         }
+        used++;
         if (dm->replay_cache[i].pid == node->pid &&
-            strcmp(dm->replay_cache[i].name, node->name) == 0) {
+            strcmp(dm->replay_cache[i].name, node->name) == 0)
             idx = i;
-            break;
-        }
     }
-    if (idx < 0) {
-        if (empty < 0) {
-            /* 缓存满：只淘汰非存活且保留期时钟已满
-             * 120s 的最旧身份。保留期时钟不被拓扑外
-             * 身份的刷新包延长（见 disc_replay_touch），
-             * 持钥洪水持续刷新也堵不住新身份准入超过
-             * 保留期（自首次入缓存/最后存活起算）。
-             * 无可淘汰者时新身份包拒绝计数（调用方计
-             * replay 拒绝），已知身份判定不受影响；
-             * 存活身份永不淘汰。 */
-            int victim = -1;
-            for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
-                if (now < dm->replay_cache[i].retention_base_ms ||
-                    now - dm->replay_cache[i].retention_base_ms <
-                        DISC_REPLAY_EVICT_MIN_AGE_MS)
-                    continue;
-                if (disc_identity_alive_locked(
-                        dm, dm->replay_cache[i].name,
-                        dm->replay_cache[i].pid))
-                    continue;
-                if (victim < 0 ||
-                    dm->replay_cache[i].retention_base_ms <
-                        dm->replay_cache[victim].retention_base_ms)
-                    victim = i;
+    if (idx >= 0) {
+        struct DiscReplayEntry* e = &dm->replay_cache[idx];
+        if (auth->boot_id == e->boot_id) {
+            if (auth->seq > e->max_seq) {
+                e->max_seq = auth->seq;
+                rc = 0;
             }
-            empty = victim;
-        }
-        if (empty >= 0) {
-            memset(&dm->replay_cache[empty], 0,
-                   sizeof(dm->replay_cache[empty]));
-            dm->replay_cache[empty].used = true;
-            snprintf(dm->replay_cache[empty].name,
-                     DISC_NODE_NAME_LEN, "%s", node->name);
-            dm->replay_cache[empty].pid = node->pid;
-            dm->replay_cache[empty].boot_id = auth->boot_id;
-            dm->replay_cache[empty].max_boot_id = auth->boot_id;
-            dm->replay_cache[empty].max_seq = auth->seq;
-            dm->replay_cache[empty].last_seen_ms = now;
-            dm->replay_cache[empty].retention_base_ms = now;
-            rc = 0;
+        } else {
+            int tomb = disc_tombstone_index(e, auth->boot_id);
+            bool seq_fresh =
+                tomb < 0 ||
+                auth->seq > e->tombstones[tomb].max_seq;
+            bool current_silent =
+                e->last_seen_ms == 0 || now < e->last_seen_ms ||
+                now - e->last_seen_ms > DISC_NODE_TIMEOUT_MS;
+            bool eligible =
+                auth->boot_id >= e->max_boot_id || current_silent;
+            if (seq_fresh) {
+                /* seq 先消费：拓扑拒绝/活跃期拒绝后同包
+                 * 重放必被拒绝。无墓碑古代不新建墓碑，
+                 * 防捕获古代流挤掉真墓碑。 */
+                disc_tombstone_consume(
+                    e, auth->boot_id, auth->seq,
+                    tomb >= 0 || auth->boot_id > e->max_boot_id ||
+                        eligible);
+                if (eligible) rc = 0;
+            }
         }
         pthread_mutex_unlock(&dm->topo_mutex);
         return rc;
     }
-    struct DiscReplayEntry* e = &dm->replay_cache[idx];
-    bool alive = disc_identity_alive_locked(dm, e->name, e->pid);
-    if (auth->boot_id == e->boot_id) {
-        if (auth->seq > e->max_seq) {
-            e->max_seq = auth->seq;
-            disc_replay_touch(e, now, alive);
-            rc = 0;
+
+    /* 新身份准入：先过等待队列 seq 账（等待期间同包
+     * 重放不得刷新等待、不得准入），再按份额/队列
+     * 判定槽位。 */
+    int pend = disc_pending_find_locked(dm, node->name, node->pid);
+    if (pend >= 0) {
+        const struct DiscPendingIdentity* q =
+            &dm->replay_pending[pend];
+        if (auth->boot_id < q->boot_id ||
+            (auth->boot_id == q->boot_id &&
+             auth->seq <= q->max_seq)) {
+            pthread_mutex_unlock(&dm->topo_mutex);
+            return -1;
         }
-    } else if (auth->boot_id > e->max_boot_id) {
-        /* 新代（代际序大于已见最大）：接受切换。 */
-        disc_replay_switch(e, auth->boot_id, auth->seq);
-        e->max_boot_id = auth->boot_id;
-        disc_replay_touch(e, now, alive);
-        rc = 0;
+    }
+    int oldest = disc_pending_oldest_locked(dm);
+    bool is_oldest_waiter = pend >= 0 && pend == oldest;
+    int source_occupancy =
+        disc_source_occupancy_locked(dm, node->ipv4_address);
+    int slot = -1;
+    if (empty >= 0) {
+        /* 非保留区先到先得；保留区只给公平份额内来
+         * 源或等待队列最老者，单来源洪水填不满。 */
+        if (used < DISC_REPLAY_MAX_IDENTITIES -
+                       DISC_REPLAY_RESERVE_IDENTITIES ||
+            source_occupancy < DISC_REPLAY_FAIR_SOURCE_MAX ||
+            is_oldest_waiter)
+            slot = empty;
     } else {
-        /* 旧代（boot <= 已见最大且非当前代；等于最大
-         * 者是静默切换后最新代翻回）。seq 须超过该代
-         * 墓碑记录（无墓碑记录的古代在静默窗后按首
-         * 见处理）；boot 小于最大者另须当前代已静默
-         * 超节点超时窗，活跃期一律拒绝——捕获包流
-         * 翻不回、旧代 GOODBYE 杀不了当前代。 */
-        int tomb = -1;
-        for (uint32_t i = 0; i < e->tombstone_count; i++) {
-            if (e->tombstones[i].boot_id == auth->boot_id) {
-                tomb = (int)i;
-                break;
-            }
+        /* 缓存满：只淘汰非存活且保留期时钟已满 120s
+         * 的最旧身份。保留期时钟只在拓扑接受时刷新，
+         * 拓扑外身份持续刷新也延长不了。槽位分配：
+         * 等待队列最老者优先；无等待者时公平份额内
+         * 来源或淘汰自身来源旧身份（自轮换）可准入，
+         * 有等待者时轮换新身份不得插队。 */
+        int victim = -1;
+        for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
+            if (now < dm->replay_cache[i].retention_base_ms ||
+                now - dm->replay_cache[i].retention_base_ms <
+                    DISC_REPLAY_EVICT_MIN_AGE_MS)
+                continue;
+            if (disc_identity_alive_locked(
+                    dm, dm->replay_cache[i].name,
+                    dm->replay_cache[i].pid))
+                continue;
+            if (victim < 0 ||
+                dm->replay_cache[i].retention_base_ms <
+                    dm->replay_cache[victim].retention_base_ms)
+                victim = i;
         }
-        bool seq_fresh = tomb < 0 ||
-                         auth->seq > e->tombstones[tomb].max_seq;
-        bool current_silent =
-            now >= e->last_seen_ms &&
-            now - e->last_seen_ms > DISC_NODE_TIMEOUT_MS;
-        if (seq_fresh &&
-            (auth->boot_id == e->max_boot_id || current_silent)) {
-            disc_replay_switch(e, auth->boot_id, auth->seq);
-            disc_replay_touch(e, now, alive);
-            rc = 0;
-        }
+        if (victim >= 0 &&
+            (is_oldest_waiter ||
+             (oldest < 0 &&
+              (source_occupancy <
+                   DISC_REPLAY_FAIR_SOURCE_MAX ||
+               dm->replay_cache[victim].src_ipv4 ==
+                   node->ipv4_address))))
+            slot = victim;
+    }
+    if (slot >= 0) {
+        struct DiscReplayEntry* e = &dm->replay_cache[slot];
+        memset(e, 0, sizeof(*e));
+        e->used = true;
+        snprintf(e->name, DISC_NODE_NAME_LEN, "%s", node->name);
+        e->pid = node->pid;
+        e->boot_id = auth->boot_id;
+        e->max_boot_id = auth->boot_id;
+        e->max_seq = auth->seq;
+        /* last_seen=0：尚未被拓扑接受，不算当前代活
+         * 跃；拓扑接受后 apply 才置位。保留期自准入
+         * 起算，拓扑外刷新不延长。 */
+        e->last_seen_ms = 0;
+        e->retention_base_ms = now;
+        e->src_ipv4 = node->ipv4_address;
+        if (pend >= 0) dm->replay_pending[pend].used = false;
+        rc = 0;
+    } else if (msg_type == DISC_MSG_HELLO ||
+               msg_type == DISC_MSG_HEARTBEAT) {
+        /* 只拓扑加入型消息登记等待；QUERY/GOODBYE 新
+         * 身份不占队列、不抢槽。 */
+        disc_pending_record_locked(dm, node, auth, now);
     }
     pthread_mutex_unlock(&dm->topo_mutex);
     return rc;
 }
 
+/* 拓扑接受后提交时钟与代际（R16）：HELLO/HEARTBEAT
+ * 入表更新、GOODBYE 匹配踢人后调用。代际切换与
+ * max_boot_id 抬升只在此发生——未来代冲突包不切
+ * 换，合法当前代不被锁死；旧代静默切换在此落账，
+ * 最新代翻回同理。并发下已有更新代际先提交时，
+ * 旧包的迟到 apply 不得切回（活跃窗守卫）。 */
+static void disc_replay_apply_accepted(
+        DiscoveryManager* dm, const NodeInfo* node,
+        const DiscoveryBeaconAuth* auth) {
+    uint64_t now = disc_monotonic_ms();
+    pthread_mutex_lock(&dm->topo_mutex);
+    for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
+        struct DiscReplayEntry* e = &dm->replay_cache[i];
+        if (!e->used || e->pid != node->pid ||
+            strcmp(e->name, node->name) != 0)
+            continue;
+        if (auth->boot_id != e->boot_id) {
+            bool current_silent =
+                e->last_seen_ms == 0 || now < e->last_seen_ms ||
+                now - e->last_seen_ms > DISC_NODE_TIMEOUT_MS;
+            if (auth->boot_id < e->max_boot_id &&
+                !current_silent) {
+                pthread_mutex_unlock(&dm->topo_mutex);
+                return;
+            }
+            disc_replay_switch(e, auth->boot_id, auth->seq);
+            if (auth->boot_id > e->max_boot_id)
+                e->max_boot_id = auth->boot_id;
+        }
+        disc_replay_touch(e, now);
+        e->src_ipv4 = node->ipv4_address;
+        break;
+    }
+    pthread_mutex_unlock(&dm->topo_mutex);
+}
+
 /* 测试钩子（discovery_internal.h，非公开 API）：把防
  * 重放缓存全部条目的两个时钟一并老化 age_ms，使
- * 120s 保留期与静默窗可确定性测试，不必真等。 */
+ * 120s 保留期与静默窗可确定性测试，不必真等。等待
+ * 队列的尝试时刻不老化（等待者靠真实心跳刷新）。 */
 void discovery_test_age_replay_cache(DiscoveryManager* dm,
                                      uint64_t age_ms) {
     if (!dm) return;
@@ -928,19 +1180,24 @@ void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
      * 已在上面计数，不被 own-skip 吞掉） */
     if (strcmp(node.name, dm->my_name) == 0 && node.pid == dm->my_pid) return;
 
-    /* 防重放：所有消息类型同口径（HELLO 保活幽灵、
-     * GOODBYE 踢人、QUERY 反射都靠重放）。提交在拓扑
-     * 更新之前：身份冲突/拓扑满被拒的合法包也消耗
-     * seq，下一心跳 seq 更大照常通过，不留重放窗。 */
+    /* Fill in source IP：以 recvaddr 为准，不信包内字段。
+     * 防重放判定要用它做准入公平份额计数（R16），故
+     * 在判定之前赋值。 */
+    node.ipv4_address = from->sin_addr.s_addr;
+
+    /* 防重放判定：所有消息类型同口径（HELLO 保活幽
+     * 灵、GOODBYE 踢人、QUERY 反射都靠重放）。判定
+     * 只消费 seq：身份冲突/拓扑满被拒的合法包 seq
+     * 照样消耗，下一心跳 seq 更大照常通过，不留重
+     * 放窗；时钟与代际切换只在拓扑接受后提交
+     * （disc_replay_apply_accepted，R16），冲突包流
+     * 续不了活跃窗、未来代冲突包锁不死当前代。 */
     if (dm->auth_enabled &&
-        disc_replay_commit(dm, &node, &auth) != 0) {
+        disc_replay_check(dm, &node, &auth, msg_type) != 0) {
         atomic_fetch_add(&dm->rejected_packets, 1);
         atomic_fetch_add(&dm->replay_rejected_packets, 1);
         return;
     }
-
-    /* Fill in source IP：以 recvaddr 为准，不信包内字段 */
-    node.ipv4_address = from->sin_addr.s_addr;
 
     uint8_t reply[DISC_BEACON_MAX_SIZE];
     switch (msg_type) {
@@ -948,6 +1205,8 @@ void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
         case DISC_MSG_HEARTBEAT: {
             bool is_new = false, revived = false;
             int upd = topology_update(dm, &node, &is_new, &revived);
+            if (upd == 0 && dm->auth_enabled)
+                disc_replay_apply_accepted(dm, &node, &auth);
             if (upd != 0) {
                 /* 拓扑已满(-1)/身份冲突劫持(-2)：不入表、不
                  * 触发 joined、不回复、不假报发现，计数（R2） */
@@ -1002,6 +1261,8 @@ void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
                 }
             }
             pthread_mutex_unlock(&dm->topo_mutex);
+            if (matched && dm->auth_enabled)
+                disc_replay_apply_accepted(dm, &node, &auth);
             if (matched) {
                 printf("[discovery:%s] '%s' left gracefully\n",
                        dm->my_name, left.name);

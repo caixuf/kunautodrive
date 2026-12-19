@@ -3339,11 +3339,16 @@ int main(void) {
             discovery_destroy(dm_r14);
         }
         {
-            /* 缓存淘汰加速：受害者身份先入缓存，洪水
-             * 127 个新身份填满 128，第 129 个新身份在
-             * 保留期内无可淘汰者被拒绝计数，受害者不
-             * 被淘汰——其古包重放仍被拒绝、合法新包
-             * 照常接受（已知身份不受洪水影响） */
+            /* 缓存淘汰加速 + 保留期刷新（R14/R15，R16
+             * 准入公平下多来源填满）：受害者先入缓存，
+             * 4 个来源各 32 个洪水身份填满 128，第 129
+             * 个新身份在保留期内无可淘汰者被拒绝登记
+             * 等待，受害者不被淘汰——古包重放仍拒绝、
+             * 合法新包照常。时钟老化 119s 后洪水全量
+             * 刷新 seq2（拓扑外刷新不延长保留期），新
+             * 身份重试仍拒；再老化 2s 后保留期满，等待
+             * 者重试准入（淘汰拓扑外洪水身份），受害者
+             * 仍在缓存、古包重放仍拒绝。 */
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
             DiscoveryManager* dm_e =
                 discovery_create("r14_evict", CAP_SUBSCRIBER);
@@ -3357,23 +3362,36 @@ int main(void) {
                 o.boot_id = 0xc000ULL + pid; o.seq = seq;
                 return o;
             };
+            auto from_ip = [](const char* ip) {
+                struct sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(5500);
+                inet_pton(AF_INET, ip, &a.sin_addr);
+                return a;
+            };
             auto victim = build_beacon(
                 id_opts("r14_victim", 7500, 5));
             discovery_handle_packet(dm_e, victim.data(),
                                     victim.size(), &from_k);
+            /* 受害者占 1 槽，洪水 127 个分 4 来源填满 */
             for (int i = 0; i < 127; i++) {
                 std::string nm = "r14_flood_" +
                                  std::to_string(i);
                 auto pkt = build_beacon(
                     id_opts(nm, 7600 + (uint32_t)i, 1));
+                char ip[32];
+                std::snprintf(ip, sizeof(ip), "10.0.%d.7",
+                              1 + i / 32);
+                auto from_f = from_ip(ip);
                 discovery_handle_packet(dm_e, pkt.data(),
-                                        pkt.size(), &from_k);
+                                        pkt.size(), &from_f);
             }
+            auto from_extra = from_ip("10.0.9.9");
             uint64_t r0 = discovery_replay_rejected_packets(dm_e);
             auto extra = build_beacon(
                 id_opts("r14_extra", 7900, 1));
             discovery_handle_packet(dm_e, extra.data(),
-                                    extra.size(), &from_k);
+                                    extra.size(), &from_extra);
             CHECK(discovery_replay_rejected_packets(dm_e) ==
                       r0 + 1,
                   "129th identity admitted by evicting "
@@ -3390,37 +3408,38 @@ int main(void) {
             CHECK(discovery_replay_rejected_packets(dm_e) ==
                       r0 + 2,
                   "known identity blocked by flood-filled cache");
-            /* R15 保留期刷新：时钟老化 119s 后洪水身份
-             * 全量刷新 seq2（拓扑外身份的接受包不刷新
-             * 保留期时钟），新身份仍被拒（119s<120s）；
-             * 再老化 2s 后保留期满，新身份准入（淘汰
-             * 拓扑外洪水身份），受害者仍在缓存、古包
-             * 重放仍拒绝。旧口径刷新延长保留期时第二
-             * 步新身份仍会被拒。 */
             discovery_test_age_replay_cache(dm_e, 119000);
             for (int i = 0; i < 127; i++) {
                 std::string nm = "r14_flood_" +
                                  std::to_string(i);
                 auto pkt = build_beacon(
                     id_opts(nm, 7600 + (uint32_t)i, 2));
+                char ip[32];
+                std::snprintf(ip, sizeof(ip), "10.0.%d.7",
+                              1 + i / 32);
+                auto from_f = from_ip(ip);
                 discovery_handle_packet(dm_e, pkt.data(),
-                                        pkt.size(), &from_k);
+                                        pkt.size(), &from_f);
             }
             auto victim7 = build_beacon(
                 id_opts("r14_victim", 7500, 7));
             discovery_handle_packet(dm_e, victim7.data(),
                                     victim7.size(), &from_k);
             uint64_t r1 = discovery_replay_rejected_packets(dm_e);
-            discovery_handle_packet(dm_e, extra.data(),
-                                    extra.size(), &from_k);
+            auto extra2 = build_beacon(
+                id_opts("r14_extra", 7900, 2));
+            discovery_handle_packet(dm_e, extra2.data(),
+                                    extra2.size(), &from_extra);
             CHECK(discovery_replay_rejected_packets(dm_e) == r1 + 1,
                   "new identity admitted before retention expiry");
             discovery_test_age_replay_cache(dm_e, 2000);
-            discovery_handle_packet(dm_e, extra.data(),
-                                    extra.size(), &from_k);
+            auto extra3 = build_beacon(
+                id_opts("r14_extra", 7900, 3));
+            discovery_handle_packet(dm_e, extra3.data(),
+                                    extra3.size(), &from_extra);
             CHECK(discovery_replay_rejected_packets(dm_e) == r1 + 1,
-                  "flood refresh extended retention, new "
-                  "identity still blocked after expiry");
+                  "flood refresh extended retention, waiter "
+                  "still blocked after expiry");
             discovery_handle_packet(dm_e, victim.data(),
                                     victim.size(), &from_k);
             CHECK(discovery_replay_rejected_packets(dm_e) == r1 + 2,
@@ -3542,6 +3561,277 @@ int main(void) {
             CHECK(discovery_replay_rejected_packets(dm_r15) == rs + 1,
                   "old generation flipped again after newest return");
             discovery_destroy(dm_r15);
+        }
+
+        /* ── R16: 冲突包不刷新活跃时钟/不切换代际 ── */
+        {
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* dm_c16 =
+                discovery_create("r16_conflict", CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(dm_c16 != nullptr, "r16 conflict create failed");
+            auto from_ip = [](const char* ip) {
+                struct sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(5500);
+                inet_pton(AF_INET, ip, &a.sin_addr);
+                return a;
+            };
+            auto from_legit = from_ip("10.0.0.31");
+            auto from_foreign = from_ip("10.0.0.99");
+            auto gen_opts = [&](uint64_t boot, uint64_t seq,
+                                uint8_t type, uint16_t port) {
+                BeaconOpts o;
+                o.ver = 2; o.type = type; o.name = "r16_peer";
+                o.pid = 7611; o.port = port; o.psk = kDiscPsk;
+                o.boot_id = boot; o.seq = seq;
+                return o;
+            };
+            /* gen1 入拓扑后 gen2 切换；老化 11s 静默窗
+             * 已过，异源 IP 重放捕获的 gen2 当前代包
+             * （身份冲突被拓扑拒绝）三轮：seq 照常消耗
+             * （同包再重放拒绝），但活跃时钟不刷新，
+             * 合法旧代恢复包仍可切换，不被捕获流推迟 */
+            for (uint64_t seq = 1; seq <= 3; seq++) {
+                auto pkt = build_beacon(
+                    gen_opts(0xe001ULL, seq, 1, 7794));
+                discovery_handle_packet(dm_c16, pkt.data(),
+                                        pkt.size(), &from_legit);
+            }
+            for (uint64_t seq = 1; seq <= 3; seq++) {
+                auto pkt = build_beacon(
+                    gen_opts(0xe002ULL, seq, 1, 7794));
+                discovery_handle_packet(dm_c16, pkt.data(),
+                                        pkt.size(), &from_legit);
+            }
+            CHECK(peer_alive(dm_c16, "r16_peer"),
+                  "r16 peer not alive on gen2");
+            discovery_test_age_replay_cache(dm_c16, 11000);
+            uint64_t rc0 =
+                discovery_replay_rejected_packets(dm_c16);
+            for (uint64_t k = 0; k < 3; k++) {
+                auto conflict = build_beacon(
+                    gen_opts(0xe002ULL, 10 + k, 1, 7794));
+                discovery_handle_packet(dm_c16, conflict.data(),
+                                        conflict.size(),
+                                        &from_foreign);
+                /* 同包再重放：seq 已消耗，必被拒绝 */
+                discovery_handle_packet(dm_c16, conflict.data(),
+                                        conflict.size(),
+                                        &from_foreign);
+            }
+            CHECK(discovery_replay_rejected_packets(dm_c16) ==
+                      rc0 + 3,
+                  "conflict packet seq not consumed");
+            auto recover = build_beacon(
+                gen_opts(0xe001ULL, 4, 1, 7794));
+            discovery_handle_packet(dm_c16, recover.data(),
+                                    recover.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_c16) ==
+                      rc0 + 3,
+                  "conflict stream refreshed activity clock, "
+                  "silence-window recovery postponed");
+            CHECK(peer_alive(dm_c16, "r16_peer"),
+                  "r16 peer died on recovery switch");
+            /* 未来代冲突包不切换代际：gen3 异端口包被
+             * 拓扑拒绝后，合法当前代（gen1 恢复代）心
+             * 跳照常，不被锁死；gen3 同包重放拒绝；
+             * gen3 以正确端口下一 seq 到达则拓扑接受
+             * 并切换 */
+            auto future_conflict = build_beacon(
+                gen_opts(0xe003ULL, 1, 1, 7793));
+            discovery_handle_packet(dm_c16, future_conflict.data(),
+                                    future_conflict.size(),
+                                    &from_legit);
+            uint64_t rc1 =
+                discovery_replay_rejected_packets(dm_c16);
+            auto legit_hb = build_beacon(
+                gen_opts(0xe001ULL, 5, 1, 7794));
+            discovery_handle_packet(dm_c16, legit_hb.data(),
+                                    legit_hb.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_c16) == rc1,
+                  "future-gen conflict packet locked out "
+                  "current generation");
+            discovery_handle_packet(dm_c16, future_conflict.data(),
+                                    future_conflict.size(),
+                                    &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_c16) ==
+                      rc1 + 1,
+                  "future-gen conflict packet replay accepted");
+            auto future_ok = build_beacon(
+                gen_opts(0xe003ULL, 2, 1, 7794));
+            discovery_handle_packet(dm_c16, future_ok.data(),
+                                    future_ok.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_c16) ==
+                      rc1 + 1,
+                  "future generation not accepted after "
+                  "topology-acceptable packet");
+            CHECK(peer_alive(dm_c16, "r16_peer"),
+                  "r16 peer died on future generation switch");
+            /* QUERY 不刷新活跃时钟：老化静默窗后捕获
+             * QUERY 当前代包到达，旧代恢复仍可切换 */
+            discovery_test_age_replay_cache(dm_c16, 11000);
+            auto query = build_beacon(
+                gen_opts(0xe003ULL, 10, 3, 7794));
+            discovery_handle_packet(dm_c16, query.data(),
+                                    query.size(), &from_legit);
+            uint64_t rc2 =
+                discovery_replay_rejected_packets(dm_c16);
+            auto recover2 = build_beacon(
+                gen_opts(0xe001ULL, 6, 1, 7794));
+            discovery_handle_packet(dm_c16, recover2.data(),
+                                    recover2.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_c16) == rc2,
+                  "query packet refreshed activity clock");
+            discovery_destroy(dm_c16);
+        }
+
+        /* ── R16: 准入保留份额 + 等待队列 FIFO ── */
+        {
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* dm_fair =
+                discovery_create("r16_fair", CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(dm_fair != nullptr, "r16 fair create failed");
+            auto from_ip = [](const char* ip) {
+                struct sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(5500);
+                inet_pton(AF_INET, ip, &a.sin_addr);
+                return a;
+            };
+            auto id_opts = [&](const std::string& name,
+                               uint32_t pid, uint64_t seq,
+                               uint8_t type) {
+                BeaconOpts o;
+                o.ver = 2; o.type = type; o.name = name.c_str();
+                o.pid = pid; o.port = 7792; o.psk = kDiscPsk;
+                o.boot_id = 0xf000ULL + pid; o.seq = seq;
+                return o;
+            };
+            auto from_flood = from_ip("10.0.1.7");
+            auto from_legit = from_ip("10.0.9.9");
+            /* 单来源洪水 127 个 QUERY 身份：非保留区
+             * 填满后保留份额拒绝其继续占用，合法新来
+             * 源 HELLO 仍可准入保留槽并入拓扑；洪水来
+             * 源轮换新身份仍被保留份额拒绝 */
+            auto victim = build_beacon(
+                id_opts("r16_victim", 7700, 5, 0));
+            discovery_handle_packet(dm_fair, victim.data(),
+                                    victim.size(), &from_flood);
+            for (int i = 0; i < 127; i++) {
+                std::string nm = "r16_flood_" +
+                                 std::to_string(i);
+                auto pkt = build_beacon(
+                    id_opts(nm, 7800 + (uint32_t)i, 1, 3));
+                discovery_handle_packet(dm_fair, pkt.data(),
+                                        pkt.size(), &from_flood);
+            }
+            uint64_t rf0 =
+                discovery_replay_rejected_packets(dm_fair);
+            auto legit = build_beacon(
+                id_opts("r16_legit", 7990, 1, 0));
+            discovery_handle_packet(dm_fair, legit.data(),
+                                    legit.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_fair) == rf0,
+                  "legit new source blocked by single-source "
+                  "flood (reserve share broken)");
+            CHECK(peer_alive(dm_fair, "r16_legit"),
+                  "legit reserve-admitted peer not in topology");
+            auto rotation = build_beacon(
+                id_opts("r16_rotation", 7991, 1, 0));
+            discovery_handle_packet(dm_fair, rotation.data(),
+                                    rotation.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_fair) ==
+                      rf0 + 1,
+                  "over-share source occupied reserve slot");
+            discovery_handle_packet(dm_fair, victim.data(),
+                                    victim.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_fair) ==
+                      rf0 + 2,
+                  "victim ancient packet accepted after flood");
+            discovery_destroy(dm_fair);
+        }
+        {
+            /* 等待队列 FIFO：多来源填满 128 后合法新
+             * 节点先登记等待，轮换新身份后登记；保留
+             * 期满出现可淘汰槽时轮换者重试不得插队，
+             * 合法等待者先准入，轮换者随后按序准入 */
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* dm_q =
+                discovery_create("r16_queue", CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(dm_q != nullptr, "r16 queue create failed");
+            auto from_ip = [](const char* ip) {
+                struct sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(5500);
+                inet_pton(AF_INET, ip, &a.sin_addr);
+                return a;
+            };
+            auto id_opts = [&](const std::string& name,
+                               uint32_t pid, uint64_t seq) {
+                BeaconOpts o;
+                o.ver = 2; o.type = 0; o.name = name.c_str();
+                o.pid = pid; o.port = 7791; o.psk = kDiscPsk;
+                o.boot_id = 0x10000ULL + pid; o.seq = seq;
+                return o;
+            };
+            for (int i = 0; i < 128; i++) {
+                std::string nm = "r16_fill_" +
+                                 std::to_string(i);
+                auto pkt = build_beacon(
+                    id_opts(nm, 8100 + (uint32_t)i, 1));
+                char ip[32];
+                std::snprintf(ip, sizeof(ip), "10.0.%d.7",
+                              1 + i / 32);
+                auto from_f = from_ip(ip);
+                discovery_handle_packet(dm_q, pkt.data(),
+                                        pkt.size(), &from_f);
+            }
+            auto from_legit = from_ip("10.0.9.9");
+            auto from_rot = from_ip("10.0.1.7");
+            uint64_t rq0 = discovery_replay_rejected_packets(dm_q);
+            auto legit1 = build_beacon(
+                id_opts("r16_waiter", 8300, 1));
+            discovery_handle_packet(dm_q, legit1.data(),
+                                    legit1.size(), &from_legit);
+            auto rot1 = build_beacon(
+                id_opts("r16_rotator", 8301, 1));
+            discovery_handle_packet(dm_q, rot1.data(),
+                                    rot1.size(), &from_rot);
+            CHECK(discovery_replay_rejected_packets(dm_q) ==
+                      rq0 + 2,
+                  "full-cache new identities not rejected");
+            /* 等待期间同包重放不得刷新等待/准入 */
+            discovery_handle_packet(dm_q, legit1.data(),
+                                    legit1.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_q) ==
+                      rq0 + 3,
+                  "pending waiter same-packet replay accepted");
+            discovery_test_age_replay_cache(dm_q, 121000);
+            auto rot2 = build_beacon(
+                id_opts("r16_rotator", 8301, 2));
+            discovery_handle_packet(dm_q, rot2.data(),
+                                    rot2.size(), &from_rot);
+            CHECK(discovery_replay_rejected_packets(dm_q) ==
+                      rq0 + 4,
+                  "rotation identity jumped pending queue");
+            auto legit2 = build_beacon(
+                id_opts("r16_waiter", 8300, 2));
+            discovery_handle_packet(dm_q, legit2.data(),
+                                    legit2.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_q) ==
+                      rq0 + 4,
+                  "oldest waiter not admitted at evictable slot");
+            auto rot3 = build_beacon(
+                id_opts("r16_rotator", 8301, 3));
+            discovery_handle_packet(dm_q, rot3.data(),
+                                    rot3.size(), &from_rot);
+            CHECK(discovery_replay_rejected_packets(dm_q) ==
+                      rq0 + 4,
+                  "next waiter not admitted in FIFO order");
+            discovery_destroy(dm_q);
         }
 
         discovery_destroy(dm_k);
