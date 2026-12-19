@@ -116,15 +116,24 @@ export function parseIndex(manifest) {
     return { entries: [], error: '清单格式不正确（缺 scenarios 数组）' };
   }
   const entries = [];
+  const problems = [];
   let bad = 0;
+  let dup = 0;
+  const seenFile = new Set();
+  const seenShard = new Set();
   for (const s of manifest.scenarios) {
     if (!s || typeof s.file !== 'string' || !shardUrl('', s.shard)) { bad++; continue; }
+    if (seenFile.has(s.file) || seenShard.has(s.shard)) { dup++; continue; }
+    seenFile.add(s.file);
+    seenShard.add(s.shard);
     entries.push(s);
   }
-  return {
-    entries,
-    error: bad > 0 ? `清单中有 ${bad} 个条目损坏，已跳过` : null,
-  };
+  if (bad > 0) problems.push(`清单中有 ${bad} 个条目损坏，已跳过`);
+  if (dup > 0) problems.push(`清单中有 ${dup} 个重复条目，已去重`);
+  if (typeof manifest.count === 'number' && manifest.count !== manifest.scenarios.length) {
+    problems.push(`清单 count=${manifest.count} 与实际条目 ${manifest.scenarios.length} 不一致，请重新生成分片`);
+  }
+  return { entries, error: problems.length ? problems.join('；') : null };
 }
 
 /** 场景列表搜索过滤（名称/文件名子串，不分大小写）。 */
@@ -158,25 +167,122 @@ export function sceneMetaText(entry) {
   parts.push(`车辆/行人 ${c.actors || 0}`);
   parts.push(`红绿灯 ${c.traffic_lights || 0}`);
   if (entry && entry.duration_s) parts.push(`时长 ${entry.duration_s}s`);
-  if (entry && entry.enabled === false) parts.push('未启用（suite 外场景）');
+  // enabled=false 只出现在 suite 内被停用的场景；suite 外场景 enabled=true 仅展示。
+  if (entry && entry.enabled === false) parts.push('已停用（suite 内 enabled=false，不参与回归）');
+  else if (entry && entry.in_suite === false) parts.push('suite 外场景（仅展示）');
   return parts.join(' · ');
 }
 
 /**
  * 车辆模型加载状态判定（蓝方块降级的诚实提示口径）：
- *  - status.ready 且 su7/sedan 至少一个 loaded → 'ready'（不提示）
- *  - 未 ready 且未超时 → 'loading'（显示加载中）
- *  - ready 但关键模型 failed，或超时仍未 ready → 'degraded'（简模占位警告+恢复路径）
- * status 形状见 models.js modelCacheStatus()。
+ *  - 关键模型 su7/sedan 任一已 loaded → 自车是完整车模，绝不判 degraded：
+ *    全部就绪（或其余还在加载）→ 'ready'（不提示）；
+ *    已 ready 但非关键模型（truck/suv/pedestrian）失败 → 'partial'
+ *    （只提示那些车辆/行人用简模，不宣称自车是蓝方块）。
+ *  - 关键模型都还没 loaded：未超时 → 'loading'；
+ *    ready 仍无关键模型 / 关键模型全 failed / 超时 → 'degraded'（蓝方块警告+恢复路径）。
+ * status 形状见 models.js modelCacheStatus()（failed 仅在 ready 后非空）。
  */
+export const KEY_MODELS = ['su7', 'sedan'];
 export function modelLoadState(status, elapsedMs, timeoutMs = 10000) {
   const s = status || {};
   const loaded = Array.isArray(s.loaded) ? s.loaded : [];
   const failed = Array.isArray(s.failed) ? s.failed : [];
-  const keyLoaded = loaded.includes('su7') || loaded.includes('sedan');
-  if (s.ready && keyLoaded) return 'ready';
-  if (s.ready && !keyLoaded) return 'degraded';
-  if (failed.includes('su7') && failed.includes('sedan')) return 'degraded';
+  const keyLoaded = KEY_MODELS.some((m) => loaded.includes(m));
+  if (keyLoaded) {
+    const nonKeyFailed = failed.filter((m) => !KEY_MODELS.includes(m));
+    if (s.ready && nonKeyFailed.length > 0) return 'partial';
+    return 'ready';
+  }
+  if (s.ready) return 'degraded';
+  if (KEY_MODELS.every((m) => failed.includes(m))) return 'degraded';
   if (elapsedMs >= timeoutMs) return 'degraded';
   return 'loading';
+}
+
+const MODEL_LABELS = { su7: 'SU7', sedan: '轿车', truck: '卡车', suv: 'SUV', pedestrian: '行人' };
+
+/** 模型芯片文案（与画面一致：partial 时自车完整车模已就绪，不提蓝方块）。 */
+export function modelChipText(state, status) {
+  const failed = (status && Array.isArray(status.failed)) ? status.failed : [];
+  if (state === 'loading') return '车辆模型加载中，当前先用简模占位…';
+  if (state === 'partial') {
+    const names = failed.filter((m) => !KEY_MODELS.includes(m))
+      .map((m) => MODEL_LABELS[m] || m).join('、');
+    return `自车完整车模已就绪；${names || '部分'}模型未加载，相关车辆/行人暂用简模。`;
+  }
+  if (state === 'degraded') {
+    return '车辆模型尚未就绪，当前是简模占位（蓝方块）。加载完成后会自动切换；也可重新加载页面，或继续用简模浏览场景。';
+  }
+  return '';
+}
+
+/**
+ * 场景分片的地图引用判定（防 map_file 缺失/异形时静默假成功）：
+ *  - raw 无 map_file → 'none'
+ *  - 有 map_ref 且与 map_file 的 map id 一致 → 'ref'
+ *  - map_skipped（大地图走接口）且 map_file 可解析 id → 'skipped'
+ *  - 其余（有 map_file 但无 ref/skipped、ref 与 map_file 对不上、
+ *    map_file 异形解析不出 id）→ 'missing'，调用方必须明示降级。
+ */
+export function mapIdFromFile(mapFile) {
+  if (!mapFile || typeof mapFile !== 'string') return null;
+  const m = /(?:^|\/)maps\/([^/]+)\/map\.json$/.exec(mapFile.replace(/\\/g, '/'));
+  return m ? m[1] : null;
+}
+
+export function mapFileState(raw, shard) {
+  const mapFile = raw && raw.map_file;
+  if (!mapFile) return { kind: 'none', mapId: null };
+  const mapId = mapIdFromFile(mapFile);
+  if (!mapId) return { kind: 'missing', mapId: null, reason: `map_file 路径异常：${mapFile}` };
+  if (shard && shard.map_ref) {
+    if (shard.map_ref !== `maps/${mapId}.json`) {
+      return { kind: 'missing', mapId, reason: `地图分片 ${shard.map_ref} 与 map_file（${mapId}）对不上` };
+    }
+    return { kind: 'ref', mapId };
+  }
+  if (shard && shard.map_skipped) return { kind: 'skipped', mapId };
+  return { kind: 'missing', mapId, reason: `场景引用地图 ${mapId}，但分片没有地图数据（文件缺失或未重新生成）` };
+}
+
+/** 分片内容与清单条目是否同一场景（防分片串话：点 A 显示 B）。 */
+export function shardMatchesEntry(entry, shard) {
+  return !!(entry && shard && typeof shard.file === 'string' && shard.file === entry.file);
+}
+
+/**
+ * 带超时的 fetch：挂起超过 timeoutMs 主动 abort 并报人话错误，
+ * 避免 pending Promise 把重选/重试永久锁死。fetchImpl 可注入便于单测。
+ */
+export async function fetchWithTimeout(fetchImpl, url, options, timeoutMs, label) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetchImpl(url, { ...(options || {}), signal: ctrl ? ctrl.signal : undefined });
+  } catch (err) {
+    if (err && (err.name === 'AbortError' || (ctrl && ctrl.signal.aborted))) {
+      throw new Error(`${label || '请求'}超时（${Math.round(timeoutMs / 1000)}s 未响应），可重试`);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * 场景说明分层：首句作人可读摘要，其余工程细节折叠。
+ * 描述原文多为工程黑话墙（参数/断言/模块名），首屏只给摘要。
+ */
+export function splitDescription(desc) {
+  const text = String(desc || '').trim();
+  if (!text) return { summary: '', detail: '' };
+  const m = /^[^。；\n]{4,}?[。；]/.exec(text);
+  if (m && m[0].length < text.length) {
+    // 摘要去掉括号里的工程参数（min R≳500m 之类），原文在 detail 里完整保留。
+    const summary = m[0].replace(/（[^）]*）/g, '').replace(/\([^)]*\)/g, '').trim();
+    return { summary: summary || m[0].trim(), detail: text.slice(m[0].length).trim() };
+  }
+  if (text.length > 90) return { summary: text.slice(0, 90).trim() + '…', detail: text };
+  return { summary: text, detail: '' };
 }

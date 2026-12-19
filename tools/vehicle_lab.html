@@ -57,7 +57,11 @@
     #panel {
       width: auto; flex: none; max-height: 44dvh;
       border-left: 0; border-top: 1px solid #21262d;
+      padding: 10px 14px;
     }
+    #panel h2 { margin-bottom: 6px; }
+    .row { margin: 4px 0; }
+    .formula { font-size: 10.5px; }
   }
 </style>
 </head>
@@ -85,12 +89,14 @@
       <div class="hint">= 实际横向速度 / 车头方向横向分量<br>≈1 正常弧线 · &gt;1.5 横移（车没转就横着动）· 低速时不判读</div>
     </div>
     <div class="row" id="verdict" role="status"></div>
-    <div class="row"><b>公式（与后端 step_bicycle 完全一致）：</b></div>
+    <details id="formula-box" open>
+    <summary class="row" style="cursor:pointer"><b>公式（与后端 step_bicycle 完全一致）</b></summary>
     <div class="formula">yaw_rate = (v/wb)·tan(steer)
 heading += yaw_rate·dt
 x += v·cos(h)·dt − hw·sin(h)·yaw_rate·dt
 y += v·sin(h)·dt + hw·cos(h)·yaw_rate·dt
 （中心参考 + 后轴无侧滑切向项）</div>
+    </details>
   </div>
 </div>
 
@@ -101,7 +107,7 @@ const HALF_WB   = WHEELBASE / 2;
 const CAR_LEN   = 4.6;
 const CAR_WID   = 2.0;
 const DT        = 1 / 60;
-const SCALE     = 14;    // px/m（CSS 像素，画布按 DPR 放大后坐标不变）
+let SCALE       = 14;    // px/m，随画布尺寸自适应（见 resizeCanvas），车体不再小得看不清
 
 let car = { x: 0, y: 0, heading: 0, speed: 0, steer: 0 };
 const keys = {};
@@ -121,6 +127,8 @@ function resizeCanvas() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   cv.dataset.cssW = rect.width;
   cv.dataset.cssH = rect.height;
+  // 车长 4.6m：短边约 26m 视野时车体占屏比例合适；小窗不低于 12、大屏封顶 30。
+  SCALE = Math.max(12, Math.min(36, Math.min(rect.width, rect.height) / 24));
 }
 window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
@@ -209,7 +217,7 @@ function drawCar() {
 function drawGrid() {
   const w = Number(cv.dataset.cssW), h = Number(cv.dataset.cssH);
   const [cx, cy] = camCenter();
-  const stepM = 10;   // 10m 一格，跟随镜头时按世界坐标对齐滚动
+  const stepM = SCALE >= 24 ? 5 : 10;   // 网格随缩放适配，跟随镜头时按世界坐标对齐滚动
   const x0 = Math.floor((cx - w / 2 / SCALE) / stepM) * stepM;
   const x1 = cx + w / 2 / SCALE;
   const y0 = Math.floor((cy - h / 2 / SCALE) / stepM) * stepM;
@@ -248,10 +256,10 @@ function drawTrail() {
 /* ── 指标（全部 textContent，不拼 innerHTML）── */
 let prevPos = { x: 0, y: 0 };
 const el = (id) => document.getElementById(id);
-function metrics() {
+function metrics(simDt) {
   const dy = car.y - prevPos.y;
   prevPos = { x: car.x, y: car.y };
-  const vLat = dy / DT;                       // 实际横向速度（y 横向）
+  const vLat = simDt > 0 ? dy / simDt : 0;    // 实际横向速度（y 横向），按本帧仿真时长归一
   const vLatHead = car.speed * Math.sin(car.heading);
   el('vSteer').textContent = car.steer.toFixed(3);
   el('vSpeed').textContent = car.speed.toFixed(2);
@@ -278,20 +286,33 @@ function metrics() {
   verdict.className = 'row ' + (crab > 1.05 ? 'bad' : 'good');
 }
 
-/* ── 主循环 ── */
-function frame() {
-  handleInput(DT);
-  step(DT);
-  if (showTrail) {
-    trail.push([car.x, car.y]);
-    if (trail.length > 4000) trail.shift();
+/* ── 主循环：固定步长累加器 ──
+ * 物理步长恒为 DT=1/60（与后端 step_bicycle 对齐），与显示器刷新率解耦：
+ * 墙钟流逝时间进累加器，攒够一个 DT 才步进；单帧最多补 0.25s，
+ * 切后台回来不瞬移。旧版每 rAF 固定步进一次，120Hz 屏上车速翻倍。 */
+let lastTs = null;
+let accumulator = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (lastTs == null) lastTs = ts;
+  accumulator += Math.min(0.25, Math.max(0, (ts - lastTs) / 1000));
+  lastTs = ts;
+  let steps = 0;
+  while (accumulator >= DT) {
+    handleInput(DT);
+    step(DT);
+    accumulator -= DT;
+    steps++;
+    if (showTrail) {
+      trail.push([car.x, car.y]);
+      if (trail.length > 4000) trail.shift();
+    }
   }
   ctx.clearRect(0, 0, Number(cv.dataset.cssW), Number(cv.dataset.cssH));
   drawGrid();
   drawTrail();
   drawCar();
-  metrics();
-  requestAnimationFrame(frame);
+  if (steps > 0) metrics(steps * DT);
 }
 
 el('btnReset').addEventListener('click', () => {
@@ -309,7 +330,9 @@ el('btnFollow').addEventListener('click', (e) => {
   e.currentTarget.setAttribute('aria-pressed', String(followCam));
 });
 
-frame();
+// 小窗默认折叠公式区，操控与判读不被挤出首屏；桌面展开。
+if (window.innerWidth <= 1100) document.getElementById('formula-box').removeAttribute('open');
+requestAnimationFrame(frame);
 </script>
 </body>
 </html>

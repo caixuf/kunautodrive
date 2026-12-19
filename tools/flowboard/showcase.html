@@ -44,7 +44,7 @@
     border: 1px solid #30363d; background: #0d1117; color: #e6edf3; width: calc(100% - 24px);
   }
   #scene-search::placeholder { color: #7d8590; }
-  #scene-count { padding: 2px 14px 6px; color: #9aa7b4; font-size: 11.5px; }
+  #scene-count { padding: 2px 14px 6px; color: #b6c2cf; font-size: 12px; }
   #scene-list { flex: 1; overflow-y: auto; padding: 4px 8px 10px; }
   .scene-item {
     display: flex; align-items: center; gap: 10px; width: 100%;
@@ -79,6 +79,7 @@
   /* 场景说明卡：实底卡片，不再把文字直接压在天空上（D9 对比度） */
   #topbar {
     position: absolute; top: 12px; left: 128px; z-index: 5;
+    transition: left .22s ease, max-width .22s ease;
     max-width: min(560px, calc(100vw - 152px));
     padding: 10px 14px 9px; border-radius: 10px;
     background: rgba(13, 17, 23, .88); border: 1px solid rgba(110,118,129,.45);
@@ -96,7 +97,17 @@
     display: none; margin-top: 2px; padding: 0; border: 0; background: none;
     color: #58a6ff; cursor: pointer; font-size: 12px;
   }
-  #scene-meta { color: #9aa7b4; margin-top: 5px; font-size: 11.5px; }
+  #scene-meta { color: #b6c2cf; margin-top: 5px; font-size: 12px; }
+  #scene-desc-detail {
+    display: none; color: #9aa7b4; margin-top: 4px; font-size: 11.5px;
+    max-height: 26vh; overflow-y: auto; white-space: pre-wrap;
+    border-top: 1px dashed #30363d; padding-top: 5px;
+  }
+  /* 侧栏打开时说明卡整体右移避让，不被切半截（小窗同样成立：300+卡宽<900） */
+  body:not(.sidebar-collapsed) #topbar {
+    left: calc(min(300px, 88vw) + 14px);
+    max-width: calc(100vw - min(300px, 88vw) - 28px);
+  }
   /* 底部控制条：相机 / 时段 / 天气 / 性能，分组带标签 */
   #controls {
     position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
@@ -106,13 +117,15 @@
     border: 1px solid rgba(110,118,129,.45); backdrop-filter: blur(10px);
   }
   .ctl-group { display: flex; gap: 5px; align-items: center; }
-  .ctl-label { color: #9aa7b4; font-size: 11.5px; margin-right: 1px; }
+  .ctl-label { color: #d3dde7; font-size: 12.5px; font-weight: 600; margin-right: 1px; }
   .cam-btn, .ctl-btn {
-    padding: 6px 11px; border: 1px solid #30363d; border-radius: 7px;
+    padding: 6px 11px; font-size: 12.5px; border: 1px solid #30363d; border-radius: 7px;
     background: #21262d; color: #e6edf3; cursor: pointer;
   }
   .cam-btn:hover, .ctl-btn:hover { background: #2d333b; }
   .cam-btn.active, .ctl-btn[aria-pressed="true"] { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  .ctl-btn:disabled { opacity: .38; cursor: default; }
+  .ctl-hint { color: #b6c2cf; font-size: 12px; }
   .ctl-select {
     padding: 6px 7px; border: 1px solid #30363d; border-radius: 7px;
     background: #21262d; color: #e6edf3; cursor: pointer; max-width: 128px;
@@ -135,6 +148,14 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
   #msg-retry { display: none; }
+  #showcase-warn {
+    position: absolute; top: 12px; right: 14px; z-index: 7; display: none;
+    align-items: center; gap: 9px; max-width: min(460px, calc(100vw - 28px));
+    background: rgba(13,17,23,.94); color: #f0c674; font-size: 12.5px;
+    padding: 9px 12px; border-radius: 9px; border: 1px solid #d2992266;
+    box-shadow: 0 6px 22px rgba(0,0,0,.4);
+  }
+  #showcase-warn .ctl-btn { padding: 2px 9px; font-size: 12px; flex: none; }
   #model-chip {
     position: absolute; right: 14px; bottom: 14px; z-index: 6; display: none;
     align-items: center; gap: 8px; max-width: min(420px, calc(100vw - 28px));
@@ -150,6 +171,7 @@
     #controls { gap: 8px; bottom: 10px; padding: 6px 8px; }
     .cam-btn, .ctl-btn { padding: 5px 9px; }
     #model-chip { bottom: auto; top: 12px; }
+    #showcase-warn { top: auto; bottom: 118px; }
   }
 </style>
 <script type="importmap">
@@ -175,10 +197,16 @@
     <div id="topbar">
       <div id="scene-title-row"><span id="scene-title">加载中…</span><span id="scene-pos"></span></div>
       <div id="scene-desc"></div>
+      <div id="scene-desc-detail" aria-label="工程细节"></div>
       <button id="desc-toggle" type="button" aria-expanded="false">展开说明</button>
       <div id="scene-meta"></div>
     </div>
     <div id="controls" aria-label="展示控制">
+      <div class="ctl-group" role="group" aria-label="场景切换">
+        <button id="scene-prev" class="ctl-btn" type="button" title="上一个场景（←）">‹ 上一个</button>
+        <button id="scene-next" class="ctl-btn" type="button" title="下一个场景（→）">下一个 ›</button>
+        <span class="ctl-hint">←/→ 切换</span>
+      </div>
       <div class="ctl-group" role="group" aria-label="相机视角">
         <button class="cam-btn active" data-cam="chase">追尾</button>
         <button class="cam-btn" data-cam="orbit">环绕</button>
@@ -201,6 +229,10 @@
       <span class="spinner" id="msg-spinner" aria-hidden="true"></span>
       <span id="msg-text"></span>
       <button id="msg-retry" class="ctl-btn" type="button">重试</button>
+    </div>
+    <div id="showcase-warn" role="alert">
+      <span id="warn-text"></span>
+      <button id="warn-close" class="ctl-btn" type="button">知道了</button>
     </div>
     <div id="model-chip" role="status">
       <span id="model-chip-text"></span>

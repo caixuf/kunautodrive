@@ -7,13 +7,16 @@
  * 由 run_vis_smoke.mjs 以 vis_ 前缀自动纳入 vis:check:smoke。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ok, eq, done } from './test-utils.mjs';
 import {
   createEnvState, envFromScene, envFromUser, envResetToScene, envPayload,
   formatBytes, shardUrl, parseIndex, filterScenarios, findSceneIndex,
-  sceneMetaText, modelLoadState,
+  sceneMetaText, modelLoadState, modelChipText, mapFileState,
+  shardMatchesEntry, fetchWithTimeout, splitDescription,
 } from '../tools/flowboard/js/showcase/showcaseModel.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -61,6 +64,11 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   eq('坏条目跳过计数', parsed.entries.length, 1);
   ok('坏条目如实报数不静默', /2 个条目损坏/.test(parsed.error || ''));
   ok('缺 scenarios 报错', parseIndex({}).error !== null);
+  const dupParsed = parseIndex({ count: 3, scenarios: [good, { ...good }, { file: 'scenarios/b.json', shard: 'scenes/b.json' }] });
+  eq('重复条目去重', dupParsed.entries.length, 2);
+  ok('重复条目如实报数', /重复条目/.test(dupParsed.error || ''));
+  const countParsed = parseIndex({ count: 99, scenarios: [good] });
+  ok('count 与实际不一致报错', /count=99/.test(countParsed.error || ''));
   const entries = [
     { file: 'scenarios/straight_road.json', name: 'straight_road' },
     { file: 'scenarios/osm_munich.json', name: 'osm_munich' },
@@ -74,7 +82,10 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
     duration_s: 45, enabled: false,
   });
   ok('地图场景 meta 不谎报道路段 0', meta.includes('路网来自地图数据') && !meta.includes('道路段 0'));
-  ok('meta 标注未启用', meta.includes('未启用'));
+  ok('meta 停用文案与事实一致（suite 内 enabled=false）',
+    meta.includes('已停用') && meta.includes('enabled=false') && !meta.includes('suite 外'));
+  ok('meta suite 外仅展示标注',
+    sceneMetaText({ counts: {}, in_suite: false, enabled: true }).includes('suite 外场景（仅展示）'));
   eq('formatBytes MB', formatBytes(29135832), '27.8 MB');
   eq('formatBytes KB', formatBytes(9216), '9.0 KB');
   eq('formatBytes 非法', formatBytes(NaN), '未知大小');
@@ -85,12 +96,56 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   console.log('\n--- 4. 模型加载/降级判定 ---');
   eq('加载中', modelLoadState({ ready: false, loaded: [], failed: [] }, 1000), 'loading');
   eq('超时未就绪判降级', modelLoadState({ ready: false, loaded: [], failed: [] }, 10001), 'degraded');
-  eq('就绪且关键模型在', modelLoadState({ ready: true, loaded: ['su7'], failed: ['truck'] }, 500), 'ready');
+  eq('就绪关键在非关键挂判 partial', modelLoadState({ ready: true, loaded: ['su7'], failed: ['truck'] }, 500), 'partial');
+  eq('就绪且全模型在判 ready', modelLoadState({ ready: true, loaded: ['su7', 'truck'], failed: [] }, 500), 'ready');
   eq('就绪但关键模型全挂判降级',
     modelLoadState({ ready: true, loaded: ['pedestrian'], failed: ['su7', 'sedan'] }, 500), 'degraded');
   eq('关键模型提前全挂不等超时',
     modelLoadState({ ready: false, loaded: [], failed: ['su7', 'sedan'] }, 100), 'degraded');
   eq('空状态按加载中', modelLoadState(null, 0), 'loading');
+  // R1 硬伤回归：关键模型已 loaded、整体未 ready、已超时 → 绝不判降级/蓝方块。
+  eq('su7 已加载+未ready+超时判 ready（硬伤回归）',
+    modelLoadState({ ready: false, loaded: ['su7'], failed: [] }, 99999), 'ready');
+  eq('sedan 已加载+超时判 ready',
+    modelLoadState({ ready: false, loaded: ['sedan'], failed: [] }, 99999), 'ready');
+  eq('关键在+非关键失败判 partial',
+    modelLoadState({ ready: true, loaded: ['su7', 'sedan'], failed: ['truck', 'pedestrian'] }, 500), 'partial');
+  ok('partial 文案不宣称蓝方块',
+    !modelChipText('partial', { failed: ['truck'] }).includes('蓝方块')
+    && modelChipText('partial', { failed: ['truck'] }).includes('完整车模已就绪'));
+  ok('degraded 文案明示蓝方块', modelChipText('degraded', {}).includes('蓝方块'));
+}
+
+// ── 4b. map_file 缺失/异形判定 + 分片串话 + fetch 超时 + 说明分层 ──
+{
+  console.log('\n--- 4b. 地图引用/串话/超时/说明 ---');
+  eq('无 map_file 为 none', mapFileState({}, {}).kind, 'none');
+  eq('ref 一致为 ref',
+    mapFileState({ map_file: '../maps/city_grid/map.json' }, { map_ref: 'maps/city_grid.json' }).kind, 'ref');
+  eq('大地图 skipped',
+    mapFileState({ map_file: '../maps/osm_zhengdong/map.json' }, { map_skipped: true }).kind, 'skipped');
+  eq('map_file 有但无 ref/skipped 判 missing（硬伤回归）',
+    mapFileState({ map_file: '../maps/ghost/map.json' }, {}).kind, 'missing');
+  eq('map_file 异形判 missing',
+    mapFileState({ map_file: 'weird/path.json' }, {}).kind, 'missing');
+  eq('ref 与 map_file 对不上判 missing',
+    mapFileState({ map_file: '../maps/a/map.json' }, { map_ref: 'maps/b.json' }).kind, 'missing');
+  ok('分片与清单一致', shardMatchesEntry({ file: 'scenarios/a.json' }, { file: 'scenarios/a.json' }));
+  ok('分片串话被拒', !shardMatchesEntry({ file: 'scenarios/a.json' }, { file: 'scenarios/b.json' }));
+  const split = splitDescription('综合直路场景：双向 4 车道。NPC 用旧格式世界坐标，flowsim 投影。');
+  eq('说明首句作摘要', split.summary, '综合直路场景：双向 4 车道。');
+  ok('工程细节折叠', split.detail.includes('flowsim'));
+}
+{
+  // fetch 超时：挂起的 fetch 必须被 abort 并报人话，不锁死重试。
+  const hanging = (url, opts) => new Promise((_, reject) => {
+    opts.signal.addEventListener('abort', () => {
+      const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+    });
+  });
+  let timeoutErr = null;
+  try { await fetchWithTimeout(hanging, '/x', {}, 30, '场景分片'); } catch (e) { timeoutErr = e; }
+  ok('fetch 挂起超时报错', !!timeoutErr && /超时/.test(timeoutErr.message));
 }
 
 // ── 5. 分片结构契约（真实生成物）──
@@ -112,7 +167,14 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
     // 地图去重：被多个场景引用的 map_ref 只能有一份文件（city_grid 双引）。
     const refs = entries.map((e) => e.map_ref).filter(Boolean);
     const uniqueRefs = new Set(refs);
-    ok('地图引用去重（引用数 >= 唯一地图数）', refs.length >= uniqueRefs.size);
+    // 真断言：city_grid 被两个场景引用，磁盘上只能有一份文件；
+    // maps/ 目录文件数 == 唯一引用数（无多余分片）。
+    eq('city_grid 双引单份', refs.filter((r) => r === 'maps/city_grid.json').length, 2);
+    const mapFiles = fs.readdirSync(path.join(SHOWCASE_DIR, 'maps'))
+      .filter((f) => f.endsWith('.json'));
+    eq('地图分片文件数 == 唯一引用数', mapFiles.length, uniqueRefs.size);
+    ok('city_grid 分片文件恰一份',
+      mapFiles.filter((f) => f === 'city_grid.json').length === 1);
     let missing = 0;
     for (const e of entries) {
       if (!fs.existsSync(path.join(SHOWCASE_DIR, e.shard))) missing++;
@@ -127,6 +189,44 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
     }
     eq('清单 shard_bytes 与实际一致', sizeMismatch, 0);
   }
+}
+
+// ── 5b. --check 挂门禁 + 生成器负例（map_file 缺失/异形必须报错退出）──
+{
+  console.log('\n--- 5b. build_showcase --check 门禁 + 负例 ---');
+  const check = spawnSync('python3', ['tools/build_showcase.py', '--check'],
+    { cwd: REPO, encoding: 'utf-8', timeout: 120000 });
+  ok('build_showcase.py --check 通过（分片/地图/index 全量比对）', check.status === 0);
+  if (check.status !== 0) console.log('        ' + (check.stderr || check.stdout || '').slice(0, 500));
+
+  // 负例探针：在临时目录造场景，map_file 缺失/异形时生成器必须非零退出。
+  const probe = (mapFile) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'showcase-probe-'));
+    fs.mkdirSync(path.join(dir, 'scenarios'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'maps'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'scenarios', 'suite.json'),
+      JSON.stringify({ scenarios: [{ file: 'scenarios/probe.json', enabled: true }] }));
+    fs.writeFileSync(path.join(dir, 'scenarios', 'probe.json'),
+      JSON.stringify({ name: 'probe', map_file: mapFile }));
+    const code = [
+      'import importlib.util, sys',
+      `spec = importlib.util.spec_from_file_location("bs", ${JSON.stringify(path.join(REPO, 'tools/build_showcase.py'))})`,
+      'bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)',
+      `bs.REPO_ROOT = ${JSON.stringify(dir)}`,
+      `bs.SCENARIOS_DIR = ${JSON.stringify(path.join(dir, 'scenarios'))}`,
+      `bs.SUITE_PATH = ${JSON.stringify(path.join(dir, 'scenarios', 'suite.json'))}`,
+      'bs.build_outputs()',
+    ].join('\n');
+    const r = spawnSync('python3', ['-c', code], { encoding: 'utf-8', timeout: 60000 });
+    fs.rmSync(dir, { recursive: true, force: true });
+    return r;
+  };
+  const missing = probe('../maps/ghost_map/map.json');
+  ok('生成器拒绝 map_file 指向不存在的地图', missing.status !== 0
+    && /不存在/.test(missing.stderr + missing.stdout));
+  const weird = probe('somewhere/else.json');
+  ok('生成器拒绝异形 map_file 路径', weird.status !== 0
+    && /路径异常/.test(weird.stderr + weird.stdout));
 }
 
 // ── 6. 页面契约（静态检查，防回潮）──
@@ -148,6 +248,47 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   const vehicleLab = read('tools/vehicle_lab.html');
   ok('vehicle_lab 画布不再固定 900px 溢出', !vehicleLab.includes('width="900"'));
   ok('vehicle_lab 无 innerHTML 拼接', !/\.innerHTML\s*=/.test(vehicleLab));
+  // CDN 契约扩面：五页都不得有外链脚本/样式（tailwind/lucide/unpkg/jsdelivr 类）。
+  const pages = {
+    'showcase.html': showcaseHtml,
+    'map_preview.html': read('tools/flowboard/map_preview.html'),
+    'su7_render_test.html': su7,
+    'docs/scene.html': docsScene,
+    'vehicle_lab.html': vehicleLab,
+  };
+  for (const [name, html] of Object.entries(pages)) {
+    ok(`${name} 无外链 CDN 资源`,
+      !/(?:src|href)\s*=\s*"https?:\/\//.test(html)
+      && !/unpkg\.com|cdn\.jsdelivr|cdn\.tailwindcss|tailwindcss\.com|lucide/.test(
+        html.replace(/<!--[^]*?-->/g, '').replace(/\/\/[^\n]*/g, '')));
+  }
+  // docs/scene 工具类覆盖：markup 用到的每个 class 都必须有本地 CSS 定义。
+  {
+    const used = new Set();
+    for (const m of docsScene.matchAll(/class="([^"]+)"/g)) {
+      for (const c of m[1].split(/\s+/)) if (c) used.add(c);
+    }
+    for (const m of docsScene.matchAll(/classList\.(?:add|remove|toggle)\('([^']+)'/g)) {
+      used.add(m[1]);
+    }
+    const missing = [...used].filter((c) => {
+      // CSS 选择器里特殊字符带字面反斜杠（如 .left-1\/2），按字符串查。
+      const esc = c.replace(/[^a-zA-Z0-9_-]/g, (ch) => '\\' + ch);
+      return !docsScene.includes('.' + esc) && !docsScene.includes('.' + c);
+    });
+    eq('docs/scene 工具类全覆盖（缺失: ' + missing.join(',') + '）', missing.length, 0);
+    ok('docs/scene 含 bg-muted-foreground/text-primary-foreground 定义',
+      docsScene.includes('.bg-muted-foreground') && docsScene.includes('.text-primary-foreground'));
+    ok('docs/scene 天空 shader uniform 名一致（无黑带）',
+      docsScene.includes('uniform vec3 topColor') && !docsScene.includes('uniform vec3 t;'));
+  }
+  ok('展厅有上一/下一按钮与警告卡',
+    showcaseHtml.includes('id="scene-prev"') && showcaseHtml.includes('id="scene-next"')
+    && showcaseHtml.includes('id="showcase-warn"'));
+  ok('vehicle_lab 固定步长累加器', vehicleLab.includes('accumulator'));
+  ok('SU7 页动态 import 失败出错误卡 + hashchange 同步',
+    su7.includes("await import('/tools/flowboard/js/utils.js')")
+    && su7.includes('hashchange'));
 }
 
 done();

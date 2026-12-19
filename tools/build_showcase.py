@@ -63,7 +63,9 @@ def dump_compact(obj):
 
 
 def ordered_scenario_files():
-    """按 suite.json 顺序返回场景文件名，未在 suite 里列出的追加在后。"""
+    """按 suite.json 顺序返回 (文件名, duration_s, enabled, in_suite)，
+    未在 suite 里列出的追加在后（in_suite=False，仅展示）。
+    suite 引用了不存在的场景文件是配置错误，报错退出，不静默跳过。"""
     files = []
     seen = set()
     if os.path.exists(SUITE_PATH):
@@ -72,14 +74,18 @@ def ordered_scenario_files():
             rel = s.get("file", "")
             name = os.path.basename(rel)
             path = os.path.join(SCENARIOS_DIR, name)
-            if name and os.path.exists(path) and name not in seen:
-                files.append((name, s.get("duration_s"), s.get("enabled", True)))
-                seen.add(name)
+            if not name or name in seen:
+                continue
+            if not os.path.exists(path):
+                raise SystemExit(
+                    "[FAIL] suite.json 引用的场景文件不存在: %s（%s）" % (rel, path))
+            files.append((name, s.get("duration_s"), s.get("enabled", True), True))
+            seen.add(name)
     # 追加 suite 未列出的其它场景（suite.json 自身除外，忽略以 . 开头的隐藏文件）
     for name in sorted(os.listdir(SCENARIOS_DIR)):
         if not name.endswith(".json") or name.startswith(".") or name == "suite.json" or name in seen:
             continue
-        files.append((name, None, True))
+        files.append((name, None, True, False))
         seen.add(name)
     return files
 
@@ -97,7 +103,7 @@ def build_outputs():
     outputs = {}
     entries = []
     map_shards = {}  # map_id -> 文本（去重：同一地图只写一份）
-    for name, duration_s, enabled in ordered_scenario_files():
+    for name, duration_s, enabled, in_suite in ordered_scenario_files():
         raw = load_json(os.path.join(SCENARIOS_DIR, name))
         stem = name[:-len(".json")]
         shard = {"file": "scenarios/" + name, "raw": raw}
@@ -105,18 +111,36 @@ def build_outputs():
         map_skipped = False
         map_file = raw.get("map_file")
         if map_file:
-            map_path = os.path.normpath(os.path.join(SCENARIOS_DIR, map_file))
+            # map_file 缺失/异形绝不静默生成无地图分片（前端会假成功）：
+            # 路径必须是 ../maps/<map_id>/map.json 形、文件必须存在、且落在
+            # 仓库 maps/ 目录内，任一不满足直接报错退出。
+            if not isinstance(map_file, str):
+                raise SystemExit(
+                    "[FAIL] %s 的 map_file 不是字符串: %r" % (name, map_file))
             map_id = map_id_from_file(map_file)
-            if os.path.isfile(map_path) and map_id:
-                if os.path.getsize(map_path) <= MAP_EMBED_MAX_BYTES:
-                    map_ref = "maps/" + map_id + ".json"
-                    if map_id not in map_shards:
-                        map_shards[map_id] = dump_compact(load_json(map_path))
-                    shard["map_ref"] = map_ref
-                else:
-                    # 大地图不内联：前端走 POST /api/map/preview 懒加载。
-                    map_skipped = True
-                    shard["map_skipped"] = True
+            if not map_id:
+                raise SystemExit(
+                    "[FAIL] %s 的 map_file 路径异常（应为 ../maps/<map_id>/map.json）: %s"
+                    % (name, map_file))
+            map_path = os.path.normpath(os.path.join(SCENARIOS_DIR, map_file))
+            maps_root = os.path.normpath(os.path.join(REPO_ROOT, "maps"))
+            if os.path.commonpath([map_path, maps_root]) != maps_root:
+                raise SystemExit(
+                    "[FAIL] %s 的 map_file 指向 maps/ 之外: %s -> %s"
+                    % (name, map_file, map_path))
+            if not os.path.isfile(map_path):
+                raise SystemExit(
+                    "[FAIL] %s 引用的地图文件不存在: %s（%s）"
+                    % (name, map_file, map_path))
+            if os.path.getsize(map_path) <= MAP_EMBED_MAX_BYTES:
+                map_ref = "maps/" + map_id + ".json"
+                if map_id not in map_shards:
+                    map_shards[map_id] = dump_compact(load_json(map_path))
+                shard["map_ref"] = map_ref
+            else:
+                # 大地图不内联：前端走 POST /api/map/preview 懒加载。
+                map_skipped = True
+                shard["map_skipped"] = True
         shard_text = dump_compact(shard)
         outputs[os.path.join(SCENES_DIR, stem + ".json")] = shard_text
         rn = raw.get("road_network") or {}
@@ -126,6 +150,7 @@ def build_outputs():
             "description": raw.get("description", ""),
             "duration_s": duration_s if duration_s is not None else raw.get("duration_s"),
             "enabled": bool(enabled),
+            "in_suite": bool(in_suite),
             "lighting": raw.get("lighting"),
             "weather": raw.get("weather"),
             "counts": {

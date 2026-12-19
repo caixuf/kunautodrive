@@ -56,8 +56,21 @@
   // 旧版从 unpkg CDN 拉 three.min.js（r160 已无 UMD，且离线必挂），
   // utils.js 内部又 import 'three' 裸说明符 → 页面直接 pageerror 白屏。
   // 现与展厅/地图预览同口径：importmap 指向本地 vendor + bootstrap 挂 window.THREE。
-  import '/tools/flowboard/js/bootstrap.js';
-  import { initCarMesh, _buildSedan } from '/tools/flowboard/js/utils.js';
+  // 用动态 import：静态 import 失败时整个模块不执行，错误卡永远出不来；
+  // 动态 import 的失败能被 catch 并明示（托管路径不对时不白屏假死）。
+  let initCarMesh;
+  let _buildSedan;
+  try {
+    await import('/tools/flowboard/js/bootstrap.js');
+    ({ initCarMesh, _buildSedan } = await import('/tools/flowboard/js/utils.js'));
+  } catch (e) {
+    const err = document.getElementById('err');
+    err.style.display = 'block';
+    err.textContent = '车模模块加载失败（请确认页面经 flowmond/同仓静态服务托管，'
+      + 'vendor 与 js 路径可达）：' + (e && e.message ? e.message : e);
+    console.error(e);
+    throw e;
+  }
 
   const VIEWS = {
     front_three_quarter: { label: '前侧 3/4', pos: [7, 3.5, 9], look: [0, 0.6, 0] },
@@ -75,24 +88,31 @@
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.shadowMap.enabled = true;
     renderer.toneMapping = T.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 2.0;
+    renderer.toneMappingExposure = 2.1;
     const scene = new T.Scene();
     scene.background = new T.Color(0x0d1117);
     const cam = new T.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
-    scene.add(new T.AmbientLight(0x4488ff, 1.0));
-    const dl = new T.DirectionalLight(0xffffff, 2.5);
+    scene.add(new T.AmbientLight(0xbfd4e6, 1.15));
+    const dl = new T.DirectionalLight(0xffffff, 3.0);
     dl.position.set(8, 12, 6);
     dl.castShadow = true;
     dl.shadow.mapSize.set(2048, 2048);
     scene.add(dl);
-    scene.add(new T.HemisphereLight(0x3366aa, 0x112244, 0.6));
+    scene.add(new T.HemisphereLight(0x9db8d6, 0x2a3442, 1.0));
+    // 背侧补光：车轮/尾灯在背光面也可辨，不糊成一团黑。
+    const fill = new T.DirectionalLight(0xdfeaf5, 1.4);
+    fill.position.set(-8, 6, -7);
+    scene.add(fill);
+    const rim = new T.DirectionalLight(0xffffff, 0.9);
+    rim.position.set(0, 4, -10);
+    scene.add(rim);
     const ground = new T.Mesh(
       new T.PlaneGeometry(60, 60),
-      new T.MeshStandardMaterial({ color: 0x141b26, roughness: 0.6, metalness: 0.3 }));
+      new T.MeshStandardMaterial({ color: 0x1a2431, roughness: 0.8, metalness: 0.1 }));
     ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
     scene.add(ground);
-    const car = _buildSedan(0x1a3a5c, 0x142e4a, true);
+    const car = _buildSedan(0x2c5f8f, 0x1d4066, true);
     scene.add(car);
 
     let current = 'front_three_quarter';
@@ -125,13 +145,19 @@
       });
       viewsEl.appendChild(btn);
     }
-    // 兼容旧深链 #<view> 与自动化脚本的 __renderView(name)。
-    window.__renderView = function (name) {
-      if (VIEWS[name]) current = name;
+    // 兼容旧深链 #<view> 与自动化脚本的 __renderView(name)；
+    // hashchange（手动改 URL / 前进后退）同步视角与按钮态。
+    const setView = (name) => {
+      if (!VIEWS[name]) return;
+      current = name;
       viewsEl.querySelectorAll('button').forEach((b) =>
         b.classList.toggle('active', b.dataset.view === current));
       render();
     };
+    window.__renderView = setView;
+    window.addEventListener('hashchange', () => {
+      setView(location.hash.replace('#', ''));
+    });
     const fromHash = location.hash.replace('#', '');
     if (VIEWS[fromHash]) current = fromHash;
     viewsEl.querySelectorAll('button').forEach((b) =>

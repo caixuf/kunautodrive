@@ -30,6 +30,7 @@
     }
     #hud button:hover { background: #2d333b; }
     #hud button[aria-pressed="true"] { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+    #hud button.zoom-btn { min-width: 40px; min-height: 36px; font-size: 17px; line-height: 1; padding: 4px 10px; }
     #hint { color: #9aa7b4; font-size: 11.5px; }
     #legend {
       position: absolute; left: 12px; bottom: 12px; z-index: 3;
@@ -40,10 +41,10 @@
     }
     .legend-item { display: inline-flex; align-items: center; gap: 5px; }
     .swatch { width: 14px; height: 4px; border-radius: 2px; display: inline-block; }
-    .swatch.route { background: #58a6ff; }
+    .swatch.route { background: #00e5ff; height: 6px; }
     .swatch.road { background: #484f58; }
     .swatch.building { background: #3d4a63; height: 10px; width: 10px; border-radius: 2px; }
-    .swatch.ego { background: #3fb950; height: 8px; width: 8px; border-radius: 50%; }
+    .swatch.ego { background: transparent; border: 3px solid #ff9100; height: 12px; width: 12px; border-radius: 50%; }
     #msg {
       position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
       z-index: 4; display: flex; align-items: center; gap: 10px;
@@ -79,14 +80,16 @@
         <button id="reset-view" type="button" title="相机回到路线取景">回到路线</button>
         <button id="pan-toggle" type="button" aria-pressed="false" title="左键拖拽在旋转 / 平移之间切换（也可按 P 或 Space）">平移模式</button>
         <button id="stats-toggle" type="button" aria-pressed="false" title="FPS / drawcall 性能浮层（默认隐藏）">性能</button>
-        <span id="hint">左键旋转 · 滚轮缩放 · 按 P/Space 切换平移</span>
+        <button id="zoom-in" class="zoom-btn" type="button" aria-label="放大" title="放大（触控可用）">＋</button>
+        <button id="zoom-out" class="zoom-btn" type="button" aria-label="缩小" title="缩小（触控可用）">－</button>
+        <span id="hint">左键旋转 · 滚轮/＋－缩放 · 按 P/Space 切换平移</span>
       </div>
     </div>
     <div id="legend" aria-label="图例">
-      <span class="legend-item"><span class="swatch route"></span>选定路线</span>
+      <span class="legend-item"><span class="swatch route"></span>选定路线（青色光带）</span>
       <span class="legend-item"><span class="swatch road"></span>道路</span>
       <span class="legend-item"><span class="swatch building"></span>建筑（OSM 轮廓挤出）</span>
-      <span class="legend-item"><span class="swatch ego"></span>取景中心（自车锚点）</span>
+      <span class="legend-item"><span class="swatch ego"></span>取景中心（橙色圆环）</span>
     </div>
     <div id="msg" role="status" aria-live="polite">
       <span class="spinner" id="msg-spinner" aria-hidden="true"></span>

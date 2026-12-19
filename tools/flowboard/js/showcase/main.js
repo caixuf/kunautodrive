@@ -32,7 +32,8 @@ import {
   LIGHTING_OPTIONS, WEATHER_OPTIONS,
   createEnvState, envFromScene, envFromUser, envResetToScene, envPayload,
   formatBytes, shardUrl, parseIndex, filterScenarios, findSceneIndex,
-  sceneMetaText, modelLoadState,
+  sceneMetaText, modelLoadState, modelChipText, mapFileState,
+  shardMatchesEntry, fetchWithTimeout, splitDescription,
 } from '/tools/flowboard/js/showcase/showcaseModel.js';
 
 const SHOWCASE_DIR = '/tools/flowboard/showcase';
@@ -61,12 +62,21 @@ const els = {
   statsToggle: document.getElementById('stats-toggle'),
   modelChip: document.getElementById('model-chip'),
   modelChipText: document.getElementById('model-chip-text'),
+  warn: document.getElementById('showcase-warn'),
+  warnText: document.getElementById('warn-text'),
+  prev: document.getElementById('scene-prev'),
+  next: document.getElementById('scene-next'),
+  descDetail: document.getElementById('scene-desc-detail'),
 };
 
 let scenarios = [];
-let activeIndex = -1;
+let activeIndex = -1;      // 最近一次请求切换的目标（竞态令牌）
+let presentedIndex = -1;   // 画面上实际呈现的场景（失败时标题/meta 与它一致）
 let envState = createEnvState();
 let retryAction = null;
+let wired = false;         // boot 重试幂等：接线只做一次
+let statsWired = false;
+let modelWatchStarted = false;
 
 /** 状态卡：kind = 'loading' | 'error' | ''（隐藏）。失败必须给重试路径。 */
 function setMsg(text, kind = 'loading', onRetry = null) {
@@ -79,36 +89,59 @@ function setMsg(text, kind = 'loading', onRetry = null) {
   els.msgRetry.style.display = onRetry ? 'inline-block' : 'none';
 }
 
-function fetchJson(url, label) {
+/** 警告卡（坏清单条目 / 深链不存在等）：独立于加载失败卡，可关闭，不互相覆盖。 */
+function setWarn(text) {
+  if (!els.warn) return;
+  els.warnText.textContent = text || '';
+  els.warn.style.display = text ? 'flex' : 'none';
+}
+
+/** 按体积给超时：小分片 15s 起，大地图分片按 MB 放宽，上限 90s。 */
+function timeoutForBytes(bytes) {
+  const mb = (Number(bytes) || 0) / (1024 * 1024);
+  return Math.min(90000, 15000 + Math.round(mb * 8000));
+}
+
+function fetchJson(url, label, opts = {}) {
   if (SHARD_CACHE.has(url)) return SHARD_CACHE.get(url);
-  const p = fetch(url, { cache: 'no-cache' }).then(async (r) => {
+  const timeoutMs = opts.timeoutMs || 20000;
+  const p = (async () => {
+    const r = await fetchWithTimeout(fetch, url, { cache: 'no-cache' }, timeoutMs, label);
     if (!r.ok) throw new Error(`${label} HTTP ${r.status}`);
+    if (opts.onProgress && r.body && typeof r.body.getReader === 'function') {
+      const total = Number(r.headers.get('content-length')) || opts.totalBytes || 0;
+      const reader = r.body.getReader();
+      const chunks = [];
+      let got = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        got += value.length;
+        opts.onProgress(got, total);
+      }
+      const buf = new Uint8Array(got);
+      let off = 0;
+      for (const c of chunks) { buf.set(c, off); off += c.length; }
+      return JSON.parse(new TextDecoder().decode(buf));
+    }
     return r.json();
-  });
+  })();
   SHARD_CACHE.set(url, p);
-  p.catch(() => SHARD_CACHE.delete(url));   // 失败清缓存，重试真的重拉
+  p.catch(() => SHARD_CACHE.delete(url));   // 失败/超时清缓存，重试真的重拉，不锁死
   return p;
 }
 
-/** 解析场景 map_file（如 ../maps/osm_zhengdong/map.json）得到 mapId。 */
-function mapIdFromFile(mapFile) {
-  if (!mapFile) return null;
-  const m = /\/maps\/([^/]+)\/map\.json$/.exec(String(mapFile).replace(/\\/g, '/'));
-  return m ? m[1] : null;
-}
-
 /** 大地图懒加载（未内联时）：经 /api/map/preview 拉权威 map。 */
-function loadSkippedMap(raw) {
-  const mapId = raw && mapIdFromFile(raw.map_file);
-  if (!mapId) return Promise.resolve(null);
+function loadSkippedMap(mapId) {
   const key = 'api-map:' + mapId;
   if (SHARD_CACHE.has(key)) return SHARD_CACHE.get(key);
-  const p = fetch(MAP_PREVIEW_URL, {
+  const p = fetchWithTimeout(fetch, MAP_PREVIEW_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId }),
     cache: 'no-cache',
-  }).then(async (r) => {
+  }, 90000, '大地图接口').then(async (r) => {
     if (!r.ok) throw new Error('大地图接口 HTTP ' + r.status);
     const res = await r.json();
     if (!res || !res.ok || !res.map) throw new Error((res && res.error) || '大地图数据为空');
@@ -185,7 +218,7 @@ function wireEnvControls() {
   els.envLighting.addEventListener('change', onChange);
   els.envWeather.addEventListener('change', onChange);
   els.envReset.addEventListener('click', () => {
-    const s = scenarios[activeIndex];
+    const s = scenarios[presentedIndex >= 0 ? presentedIndex : activeIndex];
     envState = envResetToScene(envState, s && s.lighting, s && s.weather);
     applyEnv();
   });
@@ -194,6 +227,8 @@ function wireEnvControls() {
 
 /* ── StatsView 浮层收敛（D3/V-C8 登记）：本页默认隐藏，按钮显式开关 ── */
 function wireStatsToggle() {
+  if (statsWired) return;
+  statsWired = true;
   // init3DScene 已把浮层挂到 body 且默认可见；本页先收起，不改 vis 全局默认。
   const stats = document.getElementById('stats-view');
   if (stats) stats.style.display = 'none';
@@ -205,6 +240,8 @@ function wireStatsToggle() {
 
 /* ── 车辆模型加载/降级提示（D9 蓝方块无声退化）── */
 function watchModelLoading() {
+  if (modelWatchStarted) return;
+  modelWatchStarted = true;
   const started = performance.now();
   let dismissed = false;
   document.getElementById('model-chip-dismiss').addEventListener('click', () => {
@@ -214,42 +251,43 @@ function watchModelLoading() {
   document.getElementById('model-chip-reload').addEventListener('click', () => location.reload());
   const tick = () => {
     if (dismissed) return;
-    const state = modelLoadState(modelCacheStatus(), performance.now() - started);
+    const status = modelCacheStatus();
+    const state = modelLoadState(status, performance.now() - started);
     if (state === 'ready') {
       els.modelChip.style.display = 'none';
       return;
     }
     els.modelChip.style.display = 'flex';
-    els.modelChipText.textContent = state === 'loading'
-      ? '车辆模型加载中，当前先用简模占位…'
-      : '车辆模型尚未就绪，当前是简模占位（蓝方块）。加载完成后会自动切换；也可重新加载页面，或继续用简模浏览场景。';
-    // 降级态也继续轮询：机器忙时模型可能只是慢，加载完成后提示必须自愈消失，
-    // 不能把一次超时永久钉成「加载失败」。
+    els.modelChipText.textContent = modelChipText(state, status);
+    document.getElementById('model-chip-reload').style.display =
+      state === 'partial' ? 'none' : 'inline-block';
+    if (state === 'partial') return;   // 终态：等用户关闭，不再轮询
+    // loading/degraded 继续轮询：机器忙时模型可能只是慢，加载完成后提示
+    // 必须自愈消失，不能把一次超时永久钉成「加载失败」。
     setTimeout(tick, 600);
   };
   tick();
 }
 
-/** 选中并渲染第 i 个场景（分片按需拉取，切换竞态以 activeIndex 为准）。 */
-async function selectScene(i) {
-  if (i < 0 || i >= scenarios.length) return;
-  activeIndex = i;
+/** 成功呈现后才提交标题/meta/环境/URL：加载失败时画面与文字保持旧场景一致。 */
+function commitHeader(i) {
   const s = scenarios[i];
-
+  presentedIndex = i;
   els.list.querySelectorAll('.scene-item').forEach((el) => {
     el.classList.toggle('active', Number(el.dataset.index) === i);
   });
   els.title.textContent = s.name || s.file;
   els.pos.textContent = `${i + 1} / ${scenarios.length}`;
-  els.desc.textContent = s.description || '';
+  const { summary, detail } = splitDescription(s.description);
+  els.desc.textContent = summary;
   els.desc.classList.remove('expanded');
+  if (els.descDetail) {
+    els.descDetail.textContent = detail;
+    els.descDetail.style.display = 'none';
+  }
   els.descToggle.setAttribute('aria-expanded', 'false');
   els.descToggle.textContent = '展开说明';
-  // 说明被 3 行截断时才给展开钮（scrollHeight > clientHeight）。
-  requestAnimationFrame(() => {
-    els.descToggle.style.display =
-      els.desc.scrollHeight > els.desc.clientHeight + 2 ? 'inline-block' : 'none';
-  });
+  els.descToggle.style.display = detail ? 'inline-block' : 'none';
   els.meta.textContent = sceneMetaText(s);
   envState = envFromScene(envState, s.lighting, s.weather);
   syncEnvControls();
@@ -257,31 +295,86 @@ async function selectScene(i) {
   const url = new URL(location.href);
   url.searchParams.set('scene', stem);
   history.replaceState(null, '', url);
+  if (els.prev) els.prev.disabled = i <= 0;
+  if (els.next) els.next.disabled = i >= scenarios.length - 1;
+  schedulePrefetch(i + 1);
+}
+
+/** 空闲预取下一场景分片（不含大地图），hover 时连地图一起预取。 */
+function prefetchScene(i, withMap) {
+  const s = scenarios[i];
+  if (!s) return;
+  const shard = shardUrl(SHOWCASE_DIR, s.shard);
+  if (!shard) return;
+  fetchJson(shard, '场景分片', { timeoutMs: timeoutForBytes(s.shard_bytes) })
+    .then((data) => {
+      if (withMap && data && data.map_ref) {
+        const mapUrl = shardUrl(SHOWCASE_DIR, data.map_ref);
+        if (mapUrl) fetchJson(mapUrl, '地图分片', { timeoutMs: timeoutForBytes(s.map_bytes) }).catch(() => {});
+      }
+    })
+    .catch(() => {});
+}
+
+function schedulePrefetch(i) {
+  if (i < 0 || i >= scenarios.length) return;
+  const run = () => prefetchScene(i, false);
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 4000 });
+  else setTimeout(run, 1500);
+}
+
+/** 选中并渲染第 i 个场景（分片按需拉取，切换竞态以 activeIndex 为准）。 */
+async function selectScene(i) {
+  if (i < 0 || i >= scenarios.length) return;
+  activeIndex = i;
+  const s = scenarios[i];
+  const stem = String(s.file).split('/').pop().replace(/\.json$/, '');
 
   const shard = shardUrl(SHOWCASE_DIR, s.shard);
   if (!shard) {
-    setMsg(`场景分片路径不合法：${s.shard}`, 'error');
+    setMsg(`场景分片路径不合法：${s.shard}`, 'error', () => selectScene(i));
     return;
   }
   setMsg(`加载场景 ${s.name || stem}（${formatBytes(s.shard_bytes)}）…`);
   try {
-    const data = await fetchJson(shard, '场景分片');
+    const data = await fetchJson(shard, '场景分片', { timeoutMs: timeoutForBytes(s.shard_bytes) });
     if (activeIndex !== i) return;
+    if (!shardMatchesEntry(s, data)) {
+      throw new Error(`分片内容与清单对不上（清单 ${s.file}，分片 ${data && data.file}），请重新生成分片`);
+    }
+    const mapState = mapFileState(data.raw, data);
     let map = null;
-    if (data.map_ref) {
+    if (mapState.kind === 'missing') {
+      // map_file 缺失/异形：呈现骨架但明示降级，绝不静默假成功。
+      presentScene(scenarioToTopoData(data.raw, null));
+      commitHeader(i);
+      setMsg(`地图未加载：${mapState.reason}。当前只有场景骨架（无路网）；修复后重新生成分片再重试。`,
+        'error', () => selectScene(i));
+      return;
+    }
+    if (mapState.kind === 'ref') {
       const mapUrl = shardUrl(SHOWCASE_DIR, data.map_ref);
       if (!mapUrl) throw new Error('地图分片路径不合法：' + data.map_ref);
       setMsg(`加载地图数据（${formatBytes(s.map_bytes)}）…`);
-      map = await fetchJson(mapUrl, '地图分片');
+      map = await fetchJson(mapUrl, '地图分片', {
+        timeoutMs: timeoutForBytes(s.map_bytes),
+        totalBytes: s.map_bytes,
+        onProgress: (got, total) => {
+          if (activeIndex !== i) return;
+          const pct = total > 0 ? ` ${Math.min(100, Math.round(got / total * 100))}%` : '';
+          setMsg(`加载地图数据${pct}（${formatBytes(got)} / ${formatBytes(total || s.map_bytes)}）…`);
+        },
+      });
       if (activeIndex !== i) return;
-    } else if (data.map_skipped && data.raw && data.raw.map_file) {
+    } else if (mapState.kind === 'skipped') {
       setMsg('加载大地图（经 /api/map/preview）…');
       try {
-        map = await loadSkippedMap(data.raw);
+        map = await loadSkippedMap(mapState.mapId);
       } catch (err) {
         if (activeIndex !== i) return;
         // 大地图失败不挡场景本身：先把无路网版本呈现出来并明说降级。
         presentScene(scenarioToTopoData(data.raw, null));
+        commitHeader(i);
         setMsg(`大地图加载失败（${err.message}），当前只有场景骨架；可重试，或改在仪表盘「地图预览」中查看。`,
           'error', () => selectScene(i));
         return;
@@ -289,11 +382,13 @@ async function selectScene(i) {
       if (activeIndex !== i) return;
     }
     presentScene(scenarioToTopoData(data.raw, map));
+    commitHeader(i);
     setMsg('');
   } catch (err) {
     if (activeIndex !== i) return;
     console.error('[showcase] 加载/渲染场景失败:', err);
-    setMsg(`场景加载失败：${err.message}。请确认已运行 python3 tools/build_showcase.py 生成分片。`,
+    // 标题/meta/环境保持画面上旧场景（presentedIndex），不先斩后奏。
+    setMsg(`场景「${s.name || stem}」加载失败：${err.message}。画面仍是上一个场景，可重试。`,
       'error', () => selectScene(i));
   }
 }
@@ -310,7 +405,7 @@ function buildList() {
   els.list.replaceChildren(...visible.map(({ entry: s, index: i }) => {
     const item = document.createElement('button');
     item.className = 'scene-item' + (s.enabled === false ? ' disabled-scene' : '')
-      + (i === activeIndex ? ' active' : '');
+      + (i === presentedIndex ? ' active' : '');
     item.type = 'button';
     item.dataset.index = String(i);
     item.title = s.description || s.name || s.file;
@@ -330,10 +425,12 @@ function buildList() {
     if (s.enabled === false) {
       const badge = document.createElement('span');
       badge.className = 'scene-badge';
-      badge.textContent = '未启用';
+      badge.textContent = '已停用';
       item.appendChild(badge);
     }
     item.addEventListener('click', () => selectScene(i));
+    item.addEventListener('mouseenter', () => prefetchScene(i, true));
+    item.addEventListener('focus', () => prefetchScene(i, true));
     return item;
   }));
 }
@@ -348,47 +445,98 @@ function wireControls() {
   });
   window.addEventListener('resize', () => resize3D());
   els.msgRetry.addEventListener('click', () => { if (retryAction) retryAction(); });
+  const warnClose = document.getElementById('warn-close');
+  if (warnClose) warnClose.addEventListener('click', () => setWarn(''));
+  if (els.prev) els.prev.addEventListener('click', () => selectScene(Math.max(presentedIndex - 1, 0)));
+  if (els.next) els.next.addEventListener('click', () => selectScene(Math.min(presentedIndex + 1, scenarios.length - 1)));
   els.descToggle.addEventListener('click', () => {
-    const expanded = els.desc.classList.toggle('expanded');
+    const expanded = els.descToggle.getAttribute('aria-expanded') !== 'true';
     els.descToggle.setAttribute('aria-expanded', String(expanded));
     els.descToggle.textContent = expanded ? '收起说明' : '展开说明';
+    if (els.descDetail) els.descDetail.style.display = expanded ? 'block' : 'none';
   });
   if (els.search) els.search.addEventListener('input', buildList);
   document.addEventListener('keydown', (e) => {
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') selectScene(Math.min(activeIndex + 1, scenarios.length - 1));
-    if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') selectScene(Math.max(activeIndex - 1, 0));
+    const base = presentedIndex >= 0 ? presentedIndex : activeIndex;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') selectScene(Math.min(base + 1, scenarios.length - 1));
+    if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') selectScene(Math.max(base - 1, 0));
   });
 }
 
 async function bootFromFile(file) {
-  const resp = await fetch('/' + String(file).replace(/^\/+/, ''), { cache: 'no-cache' });
+  const resp = await fetchWithTimeout(fetch, '/' + String(file).replace(/^\/+/, ''),
+    { cache: 'no-cache' }, 30000, '文件预览');
   if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + file);
   const raw = await resp.json();
+  const mapState = mapFileState(raw, {});
   els.title.textContent = raw.name || file;
-  els.desc.textContent = raw.description || '';
+  const { summary, detail } = splitDescription(raw.description);
+  els.desc.textContent = summary;
+  if (els.descDetail) {
+    els.descDetail.textContent = detail;
+    els.descDetail.style.display = 'none';
+  }
+  els.descToggle.style.display = detail ? 'inline-block' : 'none';
   envState = envFromScene(envState, raw.lighting, raw.weather);
   presentScene(scenarioToTopoData(raw, null));
+  if (mapState.kind === 'missing' || mapState.kind === 'ref' || mapState.kind === 'skipped') {
+    setWarn(`文件预览未加载地图（${mapState.mapId || raw.map_file}）：当前只有场景骨架。`);
+  }
   setMsg('');
+}
+
+/** 拉清单并进入首个/深链场景。重试只重拉清单，不重复接线/初始化 3D。 */
+async function loadManifest(params) {
+  setMsg('加载场景清单…');
+  let manifest;
+  try {
+    manifest = await fetchJson(INDEX_URL, '场景清单', { timeoutMs: 20000 });
+  } catch (err) {
+    console.error('[showcase] 加载 index.json 失败:', err);
+    setMsg('加载场景清单失败（请先运行 python3 tools/build_showcase.py）：' + err.message,
+      'error', () => loadManifest(params));
+    return;
+  }
+  const { entries, error } = parseIndex(manifest);
+  scenarios = entries;
+  if (scenarios.length === 0) {
+    setMsg('没有可展示的场景' + (error ? '：' + error : ''), 'error', () => loadManifest(params));
+    return;
+  }
+  buildList();
+  const wanted = params.get('scene');
+  const start = findSceneIndex(scenarios, wanted);
+  const warnings = [];
+  if (error) warnings.push(error);
+  if (wanted && start < 0) {
+    warnings.push(`链接指定的场景「${wanted}」不存在，已打开第一个场景。`);
+  }
+  await selectScene(start >= 0 ? start : 0);
+  // 警告走独立警告卡：不覆盖 selectScene 的加载失败重试卡。
+  if (warnings.length) setWarn(warnings.join(' '));
 }
 
 async function boot() {
   const params = new URLSearchParams(location.search);
-  wireControls();
-  wireEnvControls();
-  setMsg('初始化 3D…');
-  try {
-    init3DScene(els.canvas);
-    resize3D();
-  } catch (err) {
-    console.error('[showcase] 3D 初始化失败:', err);
-    setMsg('3D 初始化失败：' + err.message + '（请确认浏览器已启用 WebGL）', 'error',
-      () => location.reload());
-    return;
+  if (!wired) {
+    wired = true;
+    wireControls();
+    wireEnvControls();
+    setMsg('初始化 3D…');
+    try {
+      init3DScene(els.canvas);
+      resize3D();
+    } catch (err) {
+      console.error('[showcase] 3D 初始化失败:', err);
+      setMsg('3D 初始化失败：' + err.message + '（请确认浏览器已启用 WebGL）', 'error',
+        () => location.reload());
+      return;
+    }
+    wireStatsToggle();
+    watchModelLoading();
   }
-  wireStatsToggle();
-  watchModelLoading();
 
   const file = params.get('file');
   if (file) {
@@ -401,31 +549,7 @@ async function boot() {
     }
     return;
   }
-
-  setMsg('加载场景清单…');
-  let manifest;
-  try {
-    manifest = await fetchJson(INDEX_URL, '场景清单');
-  } catch (err) {
-    console.error('[showcase] 加载 index.json 失败:', err);
-    setMsg('加载场景清单失败（请先运行 python3 tools/build_showcase.py）：' + err.message,
-      'error', () => boot());
-    return;
-  }
-  const { entries, error } = parseIndex(manifest);
-  scenarios = entries;
-  if (scenarios.length === 0) {
-    setMsg('没有可展示的场景' + (error ? '：' + error : ''), 'error', () => boot());
-    return;
-  }
-  buildList();
-  const wanted = params.get('scene');
-  const start = findSceneIndex(scenarios, wanted);
-  if (wanted && start < 0) {
-    console.warn('[showcase] ?scene=' + wanted + ' 不存在，回退首个场景');
-  }
-  await selectScene(start >= 0 ? start : 0);
-  if (error) setMsg(error, 'error');
+  await loadManifest(params);
 }
 
 boot();

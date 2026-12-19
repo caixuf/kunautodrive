@@ -1,24 +1,25 @@
 <!DOCTYPE html>
-<html lang="zh-CN" class="light">
+<html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>3D 仿真道路场景</title>
     <style id="theme-vars">
 :root {
-  --road-primary: #3b82f6;
+  /* 壳色与展厅/vehicle_lab/SU7 页统一（#0d1117 家族），不再自成一套蓝灰 */
+  --road-primary: #1f6feb;
   --road-primary-foreground: #ffffff;
-  --road-background: #0f172a;
-  --road-foreground: #f1f5f9;
-  --road-card: #1e293b;
-  --road-card-foreground: #f1f5f9;
-  --road-popover: #1e293b;
-  --road-popover-foreground: #f1f5f9;
-  --road-muted: #334155;
-  --road-muted-foreground: #94a3b8;
-  --road-border: #334155;
-  --road-input: #334155;
-  --road-ring: #3b82f6;
+  --road-background: #0d1117;
+  --road-foreground: #e6edf3;
+  --road-card: #161b22;
+  --road-card-foreground: #e6edf3;
+  --road-popover: #161b22;
+  --road-popover-foreground: #e6edf3;
+  --road-muted: #21262d;
+  --road-muted-foreground: #9aa7b4;
+  --road-border: #30363d;
+  --road-input: #30363d;
+  --road-ring: #58a6ff;
   --road-radius-sm: 6px;
   --road-radius-md: 10px;
   --road-radius-lg: 14px;
@@ -37,7 +38,9 @@
       .bg-primary { background-color: var(--road-primary); }
       .text-primary { color: var(--road-primary); }
       .bg-muted { background-color: var(--road-muted); }
+      .bg-muted-foreground { background-color: var(--road-muted-foreground); }
       .text-muted-foreground { color: var(--road-muted-foreground); }
+      .text-primary-foreground { color: var(--road-primary-foreground); }
       .bg-border { background-color: var(--road-border); }
       .border-border { border-color: var(--road-border); }
       .bg-input { background-color: var(--road-input); }
@@ -85,10 +88,10 @@
       .backdrop-blur-md { backdrop-filter: blur(12px); }
       .shadow-lg { box-shadow: 0 10px 15px rgba(0,0,0,.35); }
       .shadow-xl { box-shadow: 0 20px 25px rgba(0,0,0,.4); }
-      .bg-card\/80 { background-color: rgba(30,41,59,.82); }
-      .bg-card\/90 { background-color: rgba(30,41,59,.92); }
-      .hover\:bg-muted\/80:hover { background-color: rgba(51,65,85,.8); }
-      .hover\:bg-primary\/20:hover { background-color: rgba(59,130,246,.2); }
+      .bg-card\/80 { background-color: rgba(22,27,34,.86); }
+      .bg-card\/90 { background-color: rgba(22,27,34,.94); }
+      .hover\:bg-muted\/80:hover { background-color: rgba(33,38,45,.85); }
+      .hover\:bg-primary\/20:hover { background-color: rgba(31,111,235,.22); }
       .hover\:text-primary:hover { color: var(--road-primary); }
       .transition-colors { transition: background-color .15s, color .15s; }
       .transition-transform { transition: transform .15s; }
@@ -191,9 +194,29 @@
     }
     </script>
 
+    <div id="scene-err" role="alert" style="display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:20;max-width:min(80ch,calc(100vw - 32px));background:rgba(13,17,23,.95);color:#ffa198;border:1px solid rgba(248,81,73,.5);border-radius:10px;padding:13px 18px;font-size:13px;line-height:1.6"></div>
     <script type="module">
-    import * as THREE from 'three';
-    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    // 相对 importmap（../tools/...）在同仓托管时成立；docs 独立托管（无 tools/）
+    // 时先兜底绝对路径 /tools/...，都失败则明示错误卡，不白屏假死。
+    let THREE;
+    let OrbitControls;
+    try {
+      THREE = await import('three');
+      ({ OrbitControls } = await import('three/addons/controls/OrbitControls.js'));
+    } catch (e1) {
+      try {
+        THREE = await import('/tools/flowboard/vendor/three/three.module.js');
+        ({ OrbitControls } = await import('/tools/flowboard/vendor/three/jsm/controls/OrbitControls.js'));
+      } catch (e2) {
+        const el = document.getElementById('scene-err');
+        el.style.display = 'block';
+        el.textContent = '3D 引擎加载失败：本页需要同仓 tools/flowboard/vendor 下的 Three.js。'
+          + '若 docs 站点独立托管，请把 vendor 一并部署或改走同仓静态服务。('
+          + (e2 && e2.message ? e2.message : e2) + ')';
+        console.error(e2);
+        throw e2;
+      }
+    }
 
     let scene, camera, renderer, controls;
     let skyDome;
@@ -308,7 +331,9 @@
           exponent: { value: 0.6 }
         },
         vertexShader: `varying vec3 vW; void main(){vec4 w=modelMatrix*vec4(position,1.);vW=w.xyz;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
-        fragmentShader: `uniform vec3 t;uniform vec3 b;uniform float o;uniform float e;varying vec3 vW;void main(){float h=normalize(vW+o).y;gl_FragColor=vec4(mix(b,t,max(pow(max(h,0.),e),0.)),1.);}`,
+        // uniform 名必须与 uniforms 键一致（topColor/bottomColor/offset/exponent）；
+        // 旧版 shader 里写 t/b/o/e，全零 → 天空黑带。
+        fragmentShader: `uniform vec3 topColor;uniform vec3 bottomColor;uniform float offset;uniform float exponent;varying vec3 vW;void main(){float h=normalize(vW+vec3(offset)).y;gl_FragColor=vec4(mix(bottomColor,topColor,pow(max(h,0.0),exponent)),1.0);}`,
         side: THREE.BackSide
       });
       skyDome = new THREE.Mesh(skyGeo, skyMat);

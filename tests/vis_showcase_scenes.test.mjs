@@ -93,7 +93,7 @@ function listScenarioFiles() {
     s.road_network.edges.every((e) => typeof e.length === 'number' && e.length > 0));
 }
 
-// ── 3. showcase index + 分片未过期（F5-C2 分片口径）──
+// ── 3. showcase index + 分片未过期（F5-C2 分片口径，与 build_showcase.py --check 同等强度）──
 {
   console.log('\n--- 3. showcase index/分片未过期 ---');
   if (!fs.existsSync(INDEX_JSON)) {
@@ -101,14 +101,26 @@ function listScenarioFiles() {
   } else {
     const manifest = JSON.parse(fs.readFileSync(INDEX_JSON, 'utf-8'));
     const list = Array.isArray(manifest.scenarios) ? manifest.scenarios : [];
+    const suite = JSON.parse(fs.readFileSync(path.join(SCEN_DIR, 'suite.json'), 'utf-8'));
+    const suiteByName = new Map((suite.scenarios || []).map(
+      (x) => [path.basename(x.file || ''), x]));
     ok('index 场景数 == 磁盘场景数', list.length === listScenarioFiles().length);
+    ok('index count == 条目数', manifest.count === list.length);
     ok('旧口径 scenes.json 已退役', !fs.existsSync(path.join(SHOWCASE_DIR, 'scenes.json')));
+    const seenFiles = new Set();
+    let dup = 0;
+    for (const e of list) { if (seenFiles.has(e.file)) dup++; seenFiles.add(e.file); }
+    ok('index 无重复条目', dup === 0);
+
     let stale = 0;
     const staleNames = [];
+    const expectedShards = new Set(['index.json']);
     for (const entry of list) {
       const name = path.basename(entry.file || '');
       const diskPath = path.join(SCEN_DIR, name);
       const shardPath = path.join(SHOWCASE_DIR, entry.shard || '');
+      expectedShards.add(entry.shard);
+      if (entry.map_ref) expectedShards.add(entry.map_ref);
       if (!fs.existsSync(diskPath) || !fs.existsSync(shardPath)) {
         stale++; staleNames.push(name + '(缺失)'); continue;
       }
@@ -117,12 +129,64 @@ function listScenarioFiles() {
       if (JSON.stringify(disk) !== JSON.stringify(shard.raw)) {
         stale++; staleNames.push(name);
       }
-      if (entry.map_ref && !fs.existsSync(path.join(SHOWCASE_DIR, entry.map_ref))) {
-        stale++; staleNames.push(name + '(地图分片缺失)');
+      if (shard.file !== entry.file) { stale++; staleNames.push(name + '(分片file串话)'); }
+      // index 元数据过期校验：名称/描述/计数/时段天气/字节数/enabled/in_suite。
+      const rn = disk.road_network || {};
+      const suiteEntry = suiteByName.get(name);
+      const metaOk = entry.name === (disk.name || name)
+        && entry.description === (disk.description || '')
+        && entry.lighting === (disk.lighting ?? null)
+        && entry.weather === (disk.weather ?? null)
+        && entry.counts.edges === (rn.edges || []).length
+        && entry.counts.actors === (disk.actors || []).length
+        && entry.counts.traffic_lights === (disk.traffic_lights || []).length
+        && entry.shard_bytes === fs.statSync(shardPath).size
+        && entry.enabled === (suiteEntry ? suiteEntry.enabled !== false : true)
+        && entry.in_suite === !!suiteEntry;
+      if (!metaOk) { stale++; staleNames.push(name + '(index元数据过期)'); }
+      // 地图引用一致性：raw.map_file 与分片 map_ref/map_skipped 必须对得上，
+      // 地图分片内容必须与磁盘 map.json 逐字（语义）一致。
+      if (disk.map_file) {
+        const m = /\/maps\/([^/]+)\/map\.json$/.exec(String(disk.map_file).replace(/\\/g, '/'));
+        if (!m) { stale++; staleNames.push(name + '(map_file异形)'); }
+        else if (entry.map_ref) {
+          if (entry.map_ref !== `maps/${m[1]}.json` || shard.map_ref !== entry.map_ref) {
+            stale++; staleNames.push(name + '(map_ref对不上)');
+          } else {
+            const mapShardPath = path.join(SHOWCASE_DIR, entry.map_ref);
+            const mapDiskPath = path.resolve(SCEN_DIR, disk.map_file);
+            if (!fs.existsSync(mapShardPath) || !fs.existsSync(mapDiskPath)) {
+              stale++; staleNames.push(name + '(地图分片缺失)');
+            } else {
+              const mapShard = JSON.parse(fs.readFileSync(mapShardPath, 'utf-8'));
+              const mapDisk = JSON.parse(fs.readFileSync(mapDiskPath, 'utf-8'));
+              if (JSON.stringify(mapShard) !== JSON.stringify(mapDisk)) {
+                stale++; staleNames.push(name + '(地图分片内容过期)');
+              }
+              if (entry.map_bytes !== fs.statSync(mapShardPath).size) {
+                stale++; staleNames.push(name + '(map_bytes过期)');
+              }
+            }
+          }
+        } else if (!entry.map_skipped || !shard.map_skipped) {
+          stale++; staleNames.push(name + '(map_file无ref/skipped)');
+        }
+      } else if (entry.map_ref || entry.map_skipped) {
+        stale++; staleNames.push(name + '(无map_file却有地图引用)');
       }
     }
-    ok('分片内嵌 raw 与磁盘一致（过期请重跑 build_showcase.py）', stale === 0);
-    if (stale > 0) console.log(`        ${stale} 个场景过期: ${staleNames.join(', ')}`);
+    ok('分片 raw/地图内容/index 元数据与磁盘一致（过期请重跑 build_showcase.py）', stale === 0);
+    if (stale > 0) console.log(`        ${stale} 处过期: ${staleNames.join(', ')}`);
+    // 多余分片：showcase 目录里不该有 index 未引用的文件。
+    const onDisk = [];
+    for (const sub of ['scenes', 'maps']) {
+      const dir = path.join(SHOWCASE_DIR, sub);
+      if (fs.existsSync(dir)) {
+        for (const f of fs.readdirSync(dir)) if (f.endsWith('.json')) onDisk.push(`${sub}/${f}`);
+      }
+    }
+    const extra = onDisk.filter((f) => !expectedShards.has(f));
+    ok('无多余分片' + (extra.length ? `（多余: ${extra.join(', ')}）` : ''), extra.length === 0);
   }
 }
 done();

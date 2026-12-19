@@ -1,5 +1,8 @@
 import './bootstrap.js';
-import { init3DScene, resize3D, update3D, setCameraMode, resetMapView, setOrbitLeftAction, togglePerfOverlay } from './vis/main.js';
+import { init3DScene, resize3D, update3D, setCameraMode, resetMapView, setOrbitLeftAction, togglePerfOverlay, scene3d } from './vis/main.js';
+import { pickRoute, mapMetaText, shouldTogglePan, humanMapError } from './mapPreviewModel.js';
+import { fetchWithTimeout } from './showcase/showcaseModel.js';
+import { SCENE } from './vis/theme/tokens.js';
 import { headingBetweenPoints, worldToThree } from './vis/math/Coord.js';
 import { selectRoadsForPreview, selectBuildingsForPreview, isInternalRoad } from './vis/model/MapData.js';
 
@@ -60,14 +63,14 @@ function initOrbitModeSwitch(hint, panBtn) {
     _applyOrbitMode(hint, panBtn);
   };
   window.addEventListener('keydown', function (event) {
-    const tag = event.target && event.target.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if (event.key === 'p' || event.key === 'P' || event.key === ' ') {
-      // Space 在按钮聚焦时是激活按钮，别和模式切换打架。
-      if (event.key === ' ' && tag === 'BUTTON') return;
-      event.preventDefault();
-      toggle();
-    }
+    // repeat / Ctrl+P 等组合键 / 输入框 / Space 激活按钮都不吞（纯函数判定，门禁覆盖）。
+    if (!shouldTogglePan({
+      key: event.key, repeat: event.repeat,
+      ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey,
+      targetTag: event.target && event.target.tagName,
+    })) return;
+    event.preventDefault();
+    toggle();
   });
   if (panBtn) panBtn.addEventListener('click', toggle);
   _applyOrbitMode(hint, panBtn);
@@ -331,7 +334,9 @@ function toTopo(map, routes, routeId) {
     const r = 460;
     roadNetwork.landuse = [[[fx - r, fz - r], [fx + r, fz - r], [fx + r, fz + r], [fx - r, fz + r]]];
   }
-  return {metrics: {scene: {
+  return {_previewCounts: { roads: renderEdges.length, buildings: corridorBuildings.length },
+    _previewRoutePath: routePath,
+    metrics: {scene: {
     t_us: 0,
     lighting: 'day',
     /* OSM 真实建筑（单源真相）：透传 map.buildings[]（footprint/height），
@@ -356,6 +361,77 @@ function toTopo(map, routes, routeId) {
   }}};
 }
 
+/* 选定路线高亮光带 + 取景中心圆环（本页自绘，不依赖规划轨迹的 64 点裁剪）：
+ * 图例写什么画面就有什么——青色光带沿整条路线，橙色圆环标取景中心，
+ * 与绿色点状树木在颜色和形状上都可区分。 */
+let _routeHighlight = null;
+function drawRouteHighlight(routePath, focus) {
+  const THREE = window.THREE;
+  if (!THREE || !scene3d) return;
+  if (_routeHighlight) {
+    scene3d.remove(_routeHighlight);
+    _routeHighlight.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) o.material.dispose();
+    });
+    _routeHighlight = null;
+  }
+  const group = new THREE.Group();
+  group.name = 'map-preview-route-highlight';
+  const pts = (routePath || []).filter((pt) => Array.isArray(pt) && pt.length >= 2);
+  if (pts.length >= 2) {
+    const halfW = 2.2;   // 光带半宽（m），俯视下清晰可见又不盖住道路
+    const positions = [];
+    const indices = [];
+    for (let i = 0; i < pts.length; i++) {
+      const prev = pts[Math.max(0, i - 1)];
+      const next = pts[Math.min(pts.length - 1, i + 1)];
+      let dx = next[0] - prev[0];
+      let dy = next[1] - prev[1];
+      const len = Math.hypot(dx, dy) || 1;
+      dx /= len; dy /= len;
+      const [lx, , lz] = worldToThree(pts[i][0] - dy * halfW, pts[i][1] + dx * halfW, 0);
+      const [rx, , rz] = worldToThree(pts[i][0] + dy * halfW, pts[i][1] - dx * halfW, 0);
+      positions.push(lx, 0.55, lz, rx, 0.55, rz);
+      if (i > 0) {
+        const a = (i - 1) * 2;
+        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setIndex(indices);
+    const ribbon = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+      color: SCENE.parkingBox, transparent: true, opacity: 0.55,
+      depthWrite: false, side: THREE.DoubleSide,
+    }));
+    ribbon.renderOrder = 40;
+    group.add(ribbon);
+  }
+  if (focus && Number.isFinite(focus.x) && Number.isFinite(focus.y)) {
+    const [fx, , fz] = worldToThree(focus.x, focus.y, 0);
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(7, 9.5, 48),
+      new THREE.MeshBasicMaterial({
+        color: SCENE.cutinChevron, transparent: true, opacity: 0.95,
+        depthWrite: false, side: THREE.DoubleSide,
+      }));
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(fx, 0.7, fz);
+    ring.renderOrder = 41;
+    group.add(ring);
+    const dot = new THREE.Mesh(
+      new THREE.CircleGeometry(1.6, 24),
+      new THREE.MeshBasicMaterial({ color: SCENE.cutinChevron, depthWrite: false, side: THREE.DoubleSide }));
+    dot.rotation.x = -Math.PI / 2;
+    dot.position.set(fx, 0.7, fz);
+    dot.renderOrder = 41;
+    group.add(dot);
+  }
+  scene3d.add(group);
+  _routeHighlight = group;
+}
+
 async function boot() {
   const params = new URLSearchParams(location.search);
   const mapId = params.get('map') || 'city_ring';
@@ -369,6 +445,8 @@ async function boot() {
   const resetBtn = document.getElementById('reset-view');
   const panBtn = document.getElementById('pan-toggle');
   const statsBtn = document.getElementById('stats-toggle');
+  const zoomInBtn = document.getElementById('zoom-in');
+  const zoomOutBtn = document.getElementById('zoom-out');
   const hint = document.getElementById('hint');
   const setMsg = (text, isError) => {
     if (!msg) return;
@@ -378,11 +456,22 @@ async function boot() {
     if (msgRetry) msgRetry.style.display = isError ? 'inline-block' : 'none';
     msg.style.display = text ? 'flex' : 'none';
   };
-  if (msgRetry) msgRetry.addEventListener('click', () => location.reload());
-  if (resetBtn) {
-    resetBtn.addEventListener('click', () => resetMapView());
-  }
   if (title) title.textContent = 'OSM 地图预览 · ' + mapId;
+  // 接线只做一次；重试只重拉地图，不 reload、不重复绑监听。
+  if (!boot._wired) {
+    boot._wired = true;
+    if (msgRetry) msgRetry.addEventListener('click', () => boot());
+    if (resetBtn) resetBtn.addEventListener('click', () => resetMapView());
+    // 缩放按钮（触控可用）：向 canvas 派发滚轮事件，走 OrbitControls 同一路径。
+    const zoom = (deltaY) => {
+      const canvas = document.getElementById('scene3d-canvas');
+      if (canvas) canvas.dispatchEvent(new WheelEvent('wheel', {
+        deltaY, bubbles: true, cancelable: true,
+      }));
+    };
+    if (zoomInBtn) zoomInBtn.addEventListener('click', () => zoom(-240));
+    if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => zoom(240));
+  }
   try {
     const canvas = document.getElementById('scene3d-canvas');
     if (!canvas || typeof canvas.getContext !== 'function') {
@@ -395,38 +484,40 @@ async function boot() {
     // 接线放在拉地图之前：地图加载失败时平移/性能按钮也不能是死的。
     const stats = document.getElementById('stats-view');
     if (stats) stats.style.display = 'none';
-    if (statsBtn) {
-      statsBtn.addEventListener('click', () => {
-        statsBtn.setAttribute('aria-pressed', String(togglePerfOverlay()));
-      });
+    if (!boot._controlsWired) {
+      boot._controlsWired = true;
+      if (statsBtn) {
+        statsBtn.addEventListener('click', () => {
+          statsBtn.setAttribute('aria-pressed', String(togglePerfOverlay()));
+        });
+      }
+      initOrbitModeSwitch(hint, panBtn);
     }
-    initOrbitModeSwitch(hint, panBtn);
     setMsg('加载地图 ' + mapId + '（经 /api/map/preview）…', false);
-    const response = await fetch('/api/map/preview', {
+    const response = await fetchWithTimeout(fetch, '/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    });
+    }, 45000, '地图接口');
     let result = null;
     try { result = await response.json(); } catch (_) { /* 非 JSON 响应走下面统一报错 */ }
     if (!response.ok || !result || !result.ok) {
       throw new Error((result && result.error) || ('地图加载失败（HTTP ' + response.status + '，请确认 flowmond 已启动）'));
     }
-    const availableRoutes = result.routes && Array.isArray(result.routes.routes) ? result.routes.routes : [];
-    const route = availableRoutes.find((item) => item.id === routeId) ||
-                  (availableRoutes.length ? availableRoutes[0] : null);
-    const activeRouteId = route ? route.id : routeId;
-    if (meta) {
-      const roadCount = Array.isArray(result.map.roads) ? result.map.roads.length : 0;
-      const buildingCount = Array.isArray(result.map.buildings) ? result.map.buildings.length : 0;
-      const chain = route && Array.isArray(route.road_chain) ? route.road_chain.length : 0;
-      meta.textContent = (route ? route.name : '无选定路线')
-        + (chain ? ` · 路线 ${chain} 段` : '')
-        + ` · 道路 ${roadCount} 条 · 建筑 ${buildingCount} 栋`
-        + (route && route.id !== routeId ? ` · 请求路线 ${routeId} 不存在，已回退首条` : '');
+    if (!result.map || !Array.isArray(result.map.roads)) {
+      throw new Error(`地图「${mapId}」数据为空或格式异常（缺 roads），无法预览；请确认地图文件完整后重试。`);
     }
+    const availableRoutes = result.routes && Array.isArray(result.routes.routes) ? result.routes.routes : [];
+    const { route, fellBack } = pickRoute(availableRoutes, routeId);
+    const activeRouteId = route ? route.id : routeId;
     const topo = toTopo(result.map, availableRoutes, activeRouteId);
+    if (meta) {
+      meta.textContent = mapMetaText({
+        route, routeId, fellBack, map: result.map,
+        renderCounts: topo._previewCounts,
+      });
+    }
     if (params.get('topology') === '1') {
       try {
         const topoResp = await fetch('/api/topology', { cache: 'no-store' });
@@ -471,13 +562,17 @@ async function boot() {
       }
     }
     update3D(topo);
+    const ego = topo.metrics.scene.ego;
+    drawRouteHighlight(topo._previewRoutePath, {
+      x: ego.map_view_target_x, y: ego.map_view_target_y,
+    });
     const cameraMode = params.get('mode') || 'orbit';
     setCameraMode(cameraMode);
     resetMapView();
     resize3D();
     setMsg('', false);
   } catch (error) {
-    setMsg(`预览失败：${error.message}`, true);
+    setMsg(`预览失败：${humanMapError(error, mapId)}`, true);
     if (meta) meta.textContent = '地图数据未加载，3D 区为空。修复后点重试。';
     console.error('[map-preview]', error);
   }
