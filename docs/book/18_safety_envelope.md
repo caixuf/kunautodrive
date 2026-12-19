@@ -275,8 +275,9 @@ TTC = clearance / max(0.1, closing)
 | **L3** | 立即停 | 全链路超时 > 2 s |
 
 监督者（Supervisor）按 20 Hz 滴答，检查所有节点超时，自动递进等级。恢
-复必须经 `degrade_clear()` 显式完成 —— 不允许自动降级，避免系统在 L0↔L1
-之间反复抖动。
+复按来源分权（无无条件 clear API）：心跳类靠 supervisor 健康窗、触发方
+条件消失只清自己原因、停稳满 3 s 经 `degrade_recover_stalled()` 门禁
+（死节点在场拒绝），避免系统在 L0↔L1 之间反复抖动。
 
 ### 两套互相独立的心跳监控
 

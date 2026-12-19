@@ -216,6 +216,12 @@ static int can_send(uint32_t can_id, const uint8_t* data, uint8_t dlc) {
 static void encode_throttle_frame(float throttle, float brake,
                                   int gear, int e_stop, uint8_t* out) {
     memset(out, 0, 8);
+    /* 有限性门：NaN 强转 uint16 是 UB。非有限 → 油门 0、刹车满、e_stop 置位。 */
+    if (!isfinite(throttle) || !isfinite(brake)) {
+        throttle = 0.0f;
+        brake = 1.0f;
+        e_stop = 1;
+    }
     /* 钳位到 [0,1] */
     if (throttle < 0) throttle = 0;
     if (throttle > 1) throttle = 1;
@@ -233,6 +239,7 @@ static void encode_steering_frame(float steering, uint32_t seq, uint8_t* out) {
     /* ControlCmd.steering 是弧度（control_node 产出，限幅 ±0.22 rad），
      * actuator 硬件需要归一化 [-1,1]，故先除以最大转向角再量化。 */
     const float MAX_STEER_RAD = 0.22f;
+    if (!isfinite(steering)) steering = 0.0f; /* NaN 强转 int16 是 UB，回中 */
     float steer_norm = steering / MAX_STEER_RAD;
     if (steer_norm < -1) steer_norm = -1;
     if (steer_norm >  1) steer_norm =  1;

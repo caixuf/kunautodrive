@@ -357,7 +357,7 @@
 - 现文件：[`book/18_safety_envelope.md`](book/18_safety_envelope.md)
 - `modules/adas_nodes/safety_control_node.cpp`：订阅原始控制、定位与障碍物，发布最终 `control/cmd`。声明的输入是 `control/raw_cmd`、`fusion/localization`、`perception/obstacles`。运行时的队列桥还收 `inference/raw_cmd`。没有 `vehicle/state`。5 ms（200 Hz）轮询节拍，看门狗独立于消息流
 - `modules/adas_nodes/safety_arbiter.h`，`modules/adas_nodes/safety_arbiter.c`：`safety_arbiter_apply`，60 行。优先级：降级/模型不新鲜（P1，不计入 `intervened`）> 转向包络 `0.12` rad > 规则制动 `0.10` > 模型油门上限 `0.85`。制动取 `fmax` 而非规则独赢；规则不制动时模型 `brake` 原样透传
-- `include/degrade_ladder.h`，`src/core/degrade_ladder.c`：`degrade_set_level`，`degrade_set_level_at`（粘滞，单调不减），`degrade_layer_action`（**不接收参数**），`degrade_supervisor_tick`（500 ms 触发 + 150 ms 去抖 / 2000 ms 严重 / 3000 ms 恢复），`degrade_clear`。`l1_speed_limit` 只在 L2 写 3.0、L3 写 0.0，**L1 不限速**
+- `include/degrade_ladder.h`，`src/core/degrade_ladder.c`：`degrade_set_level`，`degrade_set_level_at`（粘滞，单调不减），`degrade_layer_action`（**不接收参数**），`degrade_supervisor_tick`（500 ms 触发 + 150 ms 去抖 / 2000 ms 严重 / 3000 ms 恢复），恢复分权 `degrade_recover_reason` / `degrade_recover_stalled`（无无条件 clear）。限速单源 `degrade_layer_action` + safety 消费侧兜底（L1 8.0 / L2 3.0 / L3 0）
 - `include/health.h`，`src/core/health.c`：`health_init`，`health_register`，`health_heartbeat`。5 s `HEALTH_STALE` **仅上报不动作**，与 degrade_ladder 的心跳系统无关
 - `include/safety_evidence.h`，`src/core/safety_evidence.c`：`safety_evidence_to_json`，发布 `safety/evidence`
 - `include/safety_fault_injection.h`，`src/core/safety_fault_injection.c`：`safety_fault_injection_init`，`safety_fault_injection_start`，`safety_raw_command_timeout_expired`（`moving && last>0 && Δt>2s`）

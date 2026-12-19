@@ -37,6 +37,8 @@
 #include "sensor_model_weather.h"
 #include "slam_math.h"
 #include "safety_arbiter.h"
+#include "transport.h"  /* ⑭ R7 init 回滚退订负例 */
+#include <pthread.h>    /* ⑭ R9 并发发布负例 */
 #include "traj_safety.h"
 #include "lidar_scan.h"
 #include "radar_model.h"
@@ -65,6 +67,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>  /* usleep: R7 回滚负例等异步分发 */
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -571,7 +574,7 @@ static void test_arbiter_conf_gate(void) {
     ASSERT_NEAR(out.throttle, 0.8, 1e-6, "high confidence within envelope accepts model");
     ASSERT_EQ(intervened, 0, "no intervention when accepted");
 
-    /* conf_min<=0 关闭置信度门（旧行为） */
+    /* conf_min==0 关闭置信度门（旧入口兼容；负值是配置不可信，见 R3） */
     out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.0, 0.0, &intervened);
     ASSERT_NEAR(out.throttle, 0.8, 1e-6, "conf gate off must accept model throttle");
 
@@ -580,6 +583,794 @@ static void test_arbiter_conf_gate(void) {
                                   SAFETY_ARBITER_MODEL_CONF_MIN, &intervened);
     ASSERT_NEAR(out.throttle, 0.5, 1e-6, "NaN confidence must be rejected");
     ASSERT_EQ(intervened, 1, "NaN confidence counts as intervention");
+    PASS();
+}
+
+/* ⑭ 第一刀故障注入负例：原绕过路径必须被拒（fail-closed）。
+ * kill control（rule 陈旧）/ NaN 注入 / L1 限速的纯逻辑面在此；
+ * 节点级注入（伪机动帧 TTC、TOR 停驶）靠 safety 出口同口径代码路径，
+ * 场景级验收见 fix-safety-arbiter 报告未验证项。 */
+static void test_arbiter_nonfinite_fail_closed(void) {
+    TEST("arbiter: NaN/Inf 整帧拒绝，throttle NaN 不得变 0.85、steer NaN 不得采纳");
+    SafetyArbiterCmd rule = make_cmd(0.4, 0.0, 0.05, 1);
+    int intervened = 0;
+    /* 模型 throttle NaN：旧 fmin(NaN,cap)=cap → 油门 0.85 */
+    SafetyArbiterCmd model = make_cmd(NAN, 0.0, 0.05, 1);
+    SafetyArbiterCmd out = safety_arbiter_apply_ex(
+        &rule, &model, 1, 0, 0.95, SAFETY_ARBITER_MODEL_CONF_MIN, &intervened);
+    ASSERT_NEAR(out.throttle, 0.4, 1e-6, "model throttle NaN must fall back to rule, not 0.85");
+    ASSERT_EQ(intervened, 1, "non-finite model counts as intervention");
+    /* 模型 steer NaN：旧 delta 比较恒假 → 采纳 NaN */
+    model = make_cmd(0.8, 0.0, NAN, 1);
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.95,
+                                  SAFETY_ARBITER_MODEL_CONF_MIN, &intervened);
+    ASSERT_NEAR(out.steer, 0.05, 1e-6, "model steer NaN must fall back to rule steer");
+    ASSERT_NEAR(out.throttle, 0.4, 1e-6, "whole model frame rejected on steer NaN");
+    /* 模型 brake Inf */
+    model = make_cmd(0.8, INFINITY, 0.05, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.4, 1e-6, "model brake Inf must fall back to rule");
+    /* 规则主干 NaN：无可回退基线 → 紧急刹，不得滑行/满左打 */
+    SafetyArbiterCmd bad_rule = make_cmd(NAN, NAN, NAN, 1);
+    model = make_cmd(0.8, 0.0, 0.0, 1);
+    out = safety_arbiter_apply(&bad_rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.brake, 1.0, 1e-6, "non-finite rule must emergency brake");
+    ASSERT_NEAR(out.throttle, 0.0, 1e-6, "non-finite rule throttle must be 0");
+    ASSERT_NEAR(out.steer, 0.0, 1e-6, "non-finite rule steer must be 0, not full lock");
+    ASSERT_EQ(intervened, 1, "non-finite rule counts as intervention");
+    /* rule NULL 同样紧急刹（旧行为全零滑行） */
+    out = safety_arbiter_apply(NULL, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.brake, 1.0, 1e-6, "NULL rule must emergency brake");
+    PASS();
+}
+
+static void test_rule_stale_and_degrade_limit(void) {
+    TEST("arbiter: rule 陈旧 >=100ms 判陈旧；L1 限速 0 哨兵兜底");
+    /* kill control：rule 停发后模型帧到达时距上次 rule >=100ms → 紧急刹路径 */
+    ASSERT_EQ(safety_rule_is_stale(1000000ULL, 900001ULL), 0,
+              "rule age 99999us still fresh");
+    ASSERT_EQ(safety_rule_is_stale(1000000ULL, 900000ULL), 1,
+              "rule age exactly 100ms is stale");
+    ASSERT_EQ(safety_rule_is_stale(1000000ULL, 0ULL), 1,
+              "rule never arrived (cortex without control) is stale");
+    ASSERT_EQ(safety_rule_is_stale(500ULL, 1000ULL), 1,
+              "clock rollback is stale (fail-closed)");
+    /* L1 限速落地：action 给 0/NaN/Inf 不得不限速 */
+    ASSERT_NEAR(safety_degrade_speed_limit(1, 0.0), SAFETY_L1_SPEED_LIMIT_MPS, 1e-6,
+                "L1 with 0 sentinel must use default limit");
+    ASSERT_NEAR(safety_degrade_speed_limit(1, NAN), SAFETY_L1_SPEED_LIMIT_MPS, 1e-6,
+                "L1 with NaN limit must use default limit");
+    ASSERT_NEAR(safety_degrade_speed_limit(1, 5.0), 5.0, 1e-6,
+                "L1 explicit limit respected");
+    ASSERT_NEAR(safety_degrade_speed_limit(2, 0.0), SAFETY_L2_SPEED_LIMIT_MPS, 1e-6,
+                "L2 crawl default");
+    ASSERT_NEAR(safety_degrade_speed_limit(3, 8.0), 0.0, 1e-6, "L3 stop");
+    ASSERT_NEAR(safety_degrade_speed_limit(0, 0.0), -1.0, 1e-6, "L0 unlimited");
+    ASSERT_NEAR(safety_degrade_speed_limit(9, 8.0), 0.0, 1e-6,
+                "unknown level fail-closed stop");
+    PASS();
+}
+
+/* ⑭ R2 负例：两席亲跑绕过路径必须被拒。 */
+static void test_arbiter_r2_range_and_light_brake(void) {
+    TEST("arbiter R2: 越界整帧拒绝 + 轻刹不被模型全油门覆盖 + brake 取 max");
+    SafetyArbiterCmd rule = make_cmd(0.0, 0.04, 0.0, 1);
+    SafetyArbiterCmd model = make_cmd(0.85, 0.0, 0.0, 1);
+    int intervened = 0;
+    SafetyArbiterCmd out = safety_arbiter_apply_ex(
+        &rule, &model, 1, 0, 0.95, SAFETY_ARBITER_MODEL_CONF_MIN, &intervened);
+    ASSERT_NEAR(out.brake, 0.04, 1e-6, "light rule brake must survive (brake=max)");
+    ASSERT_NEAR(out.throttle, 0.0, 1e-6, "model throttle must not cancel light braking");
+    /* 模型 brake 更大时取模型 brake */
+    rule = make_cmd(0.5, 0.0, 0.0, 1);
+    model = make_cmd(0.5, 0.6, 0.0, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.brake, 0.6, 1e-6, "brake=max(rule,model)");
+    /* 越界模型整帧回退：brake=-1 / throttle=2 / steer=2 */
+    model = make_cmd(0.8, -1.0, 0.0, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "negative brake model must fall back");
+    ASSERT_NEAR(out.brake, 0.0, 1e-6, "negative brake must not pass through");
+    model = make_cmd(2.0, 0.0, 0.0, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "throttle>1 model must fall back");
+    model = make_cmd(0.8, 0.0, 2.0, 1);
+    out = safety_arbiter_apply(&rule, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.steer, 0.0, 1e-6, "steer out of range must fall back");
+    /* 越界 rule 无基线 → 紧急刹 */
+    SafetyArbiterCmd bad = make_cmd(0.0, -1.0, 0.0, 1);
+    out = safety_arbiter_apply(&bad, &model, 1, 0, &intervened);
+    ASSERT_NEAR(out.brake, 1.0, 1e-6, "out-of-range rule must emergency brake");
+    /* conf_min 非有限/>1 不得静默关门 */
+    model = make_cmd(0.8, 0.0, 0.0, 1);
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.95, NAN, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "NaN conf_min must fall back, not disable gate");
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.95, 2.0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "conf_min>1 must fall back");
+    /* 参数范围校验 */
+    ASSERT_EQ(safety_param_in_range(INFINITY, 0.0, 1.0), 0, "Inf param rejected");
+    ASSERT_EQ(safety_param_in_range(0.0, 0.0, 1.0), 0, "zero conf_min rejected at config");
+    ASSERT_EQ(safety_param_in_range(0.5, 0.0, 1.0), 1, "valid param accepted");
+    PASS();
+}
+
+static void test_timeout_watchdog_latch_r2(void) {
+    TEST("watchdog R2: latch 复位后第二次超时照样触发；双死 fail-closed；新鲜停稳豁免");
+    SafetyTimeoutWatchdog wd = {0};
+    /* 运动中超时触发一次，latch 内不重复 */
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd, 3000001ULL, 1000000ULL, 1, 5.0, 2000000ULL), 1,
+              "first timeout fires");
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd, 4000000ULL, 1000000ULL, 1, 5.0, 2000000ULL), 0,
+              "latched, no repeat");
+    /* 合法帧恢复复位 → 第二次超时再触发（旧 latch 一生一次） */
+    safety_timeout_watchdog_on_message(&wd);
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd, 8000001ULL, 5000000ULL, 1, 5.0, 2000000ULL), 1,
+              "second timeout after recovery fires again");
+    /* 降级恢复复位同理 */
+    safety_timeout_watchdog_on_recovered(&wd);
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd, 9000001ULL, 5000000ULL, 1, 5.0, 2000000ULL), 1,
+              "timeout after degrade recovery fires again");
+    /* 双死：状态不新鲜无法证明停稳 → 超时（旧 has_state=false 永不超时） */
+    SafetyTimeoutWatchdog wd2 = {0};
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd2, 3000001ULL, 1000000ULL, 0, 0.0, 2000000ULL), 1,
+              "unknown state must fail-closed timeout");
+    /* 陈旧低速同样不可信 */
+    SafetyTimeoutWatchdog wd3 = {0};
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd3, 3000001ULL, 1000000ULL, 0, 0.1, 2000000ULL), 1,
+              "stale low speed must not prove stalled");
+    /* 新鲜停稳豁免（红灯停发不判 L3） */
+    SafetyTimeoutWatchdog wd4 = {0};
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd4, 9000000ULL, 1000000ULL, 1, 0.1, 2000000ULL), 0,
+              "fresh stalled state exempt");
+    /* 未超时不触发 */
+    SafetyTimeoutWatchdog wd5 = {0};
+    ASSERT_EQ(safety_timeout_watchdog_poll(&wd5, 2000000ULL, 1000000ULL, 1, 5.0, 2000000ULL), 0,
+              "within timeout no fire");
+    PASS();
+}
+
+static void test_automation_stop_latch_r2(void) {
+    TEST("automation_stop R2: 空消息/缺字段不得清锁存；解除只认 false+ACTIVE；tor 陈旧升级");
+    /* OFF 锁存 3：空 {} 不解锁 */
+    ASSERT_EQ(safety_automation_stop_next(3, 0,0, 0,0,0, 0,0), 3, "empty msg keeps OFF latch");
+    /* 旧版 active=false 不解锁 */
+    ASSERT_EQ(safety_automation_stop_next(3, 0,0, 0,0,0, 1,0), 3, "legacy active=false keeps OFF");
+    ASSERT_EQ(safety_automation_stop_next(1, 0,0, 0,0,0, 1,0), 1, "legacy active=false keeps takeover");
+    /* automation_stop=false 缺 state 不解锁 */
+    ASSERT_EQ(safety_automation_stop_next(3, 1,0, 0,0,0, 1,0), 3, "false without ACTIVE keeps latch");
+    /* false + ACTIVE 解除 */
+    ASSERT_EQ(safety_automation_stop_next(3, 1,0, 0,0,1, 1,0), 0, "false+ACTIVE clears");
+    ASSERT_EQ(safety_automation_stop_next(1, 1,0, 0,0,1, 1,0), 0, "takeover reset clears");
+    /* 进入各态 */
+    ASSERT_EQ(safety_automation_stop_next(0, 1,1, 1,0,0, 1,0), 1, "takeover enters 1");
+    ASSERT_EQ(safety_automation_stop_next(0, 1,1, 0,1,0, 1,0), 3, "OFF enters 3");
+    ASSERT_EQ(safety_automation_stop_next(0, 1,1, 0,0,0, 1,1), 2, "MRM enters 2");
+    /* 旧版 active=true 进 MRM、false 清 MRM */
+    ASSERT_EQ(safety_automation_stop_next(0, 0,0, 0,0,0, 1,1), 2, "legacy active enters MRM");
+    ASSERT_EQ(safety_automation_stop_next(2, 0,0, 0,0,0, 1,0), 0, "legacy inactive clears MRM");
+    /* tor 心跳陈旧：0 升级 2，锁存保持，从未收到不升级 */
+    ASSERT_EQ(safety_automation_stop_effective(0, 1, 0), 2, "stale tor escalates to MRM floor");
+    ASSERT_EQ(safety_automation_stop_effective(3, 1, 0), 3, "stale tor keeps OFF latch");
+    ASSERT_EQ(safety_automation_stop_effective(1, 1, 0), 1, "stale tor keeps takeover");
+    ASSERT_EQ(safety_automation_stop_effective(0, 0, 0), 0, "no tor in pipeline: no escalation");
+    ASSERT_EQ(safety_automation_stop_effective(0, 1, 1), 0, "fresh tor normal");
+    /* 到达新鲜度 + 证据打包 */
+    ASSERT_EQ(safety_arrival_is_fresh(1000000ULL, 500000ULL, 500000ULL), 1, "age==window fresh");
+    ASSERT_EQ(safety_arrival_is_fresh(1000001ULL, 500000ULL, 500000ULL), 0, "age>window stale");
+    ASSERT_EQ(safety_arrival_is_fresh(1000000ULL, 0ULL, 500000ULL), 0, "never arrived stale");
+    unsigned long long packed = safety_evidence_pack(1, 123456789ULL);
+    ASSERT_EQ(safety_evidence_maneuver(packed), 1, "evidence pack maneuver");
+    ASSERT(safety_evidence_wall_us(packed) == 123456789ULL, "evidence pack timestamp");
+    PASS();
+}
+
+/* ⑭ R3 负例：两席 R2 亲跑/代码亲核绕过路径必须被拒。 */
+static void test_safety_r3_tor_shape_grace_conf(void) {
+    TEST("safety R3: tor 形态门 + OFF 锁存单调 + 启动宽限 + conf_min 负值 + 日志限频");
+    /* tor 形态：空/垃圾/类型错误不算心跳，合法字段才算 */
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
+              "empty/garbage mrm must not refresh tor heartbeat");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,0), 1,
+              "legacy active-only tor is shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1), 1,
+              "automation_stop bool is shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
+              "R4: state-only (publish_tor shape) must not feed heartbeat");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
+              "R4: takeover-only must not feed heartbeat");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
+              "R4: takeover+state without stop/active bool not shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,1), 1,
+              "real publish_mrm four-field shape accepted");
+
+    /* OFF 锁存单调：矛盾 takeover 不得把 3 降回 1 释放全刹 */
+    ASSERT_EQ(safety_automation_stop_next(3, 1,1, 1,0,0, 1,0), 3,
+              "takeover msg must not clear OFF latch");
+    ASSERT_EQ(safety_automation_stop_next(3, 1,1, 1,1,0, 1,0), 3,
+              "takeover+OFF keeps OFF latch");
+    ASSERT_EQ(safety_automation_stop_next(3, 1,1, 0,0,0, 1,1), 3,
+              "MRM msg must not downgrade OFF latch");
+    ASSERT_EQ(safety_automation_stop_next(3, 1,0, 0,0,1, 1,0), 0,
+              "false+ACTIVE is the only OFF exit");
+    /* 进入侧矛盾信号取最严：takeover+state=OFF -> 3 不是 1 */
+    ASSERT_EQ(safety_automation_stop_next(0, 1,1, 1,1,0, 1,0), 3,
+              "takeover+OFF entry resolves to OFF (most restrictive)");
+    ASSERT_EQ(safety_automation_stop_next(1, 1,1, 1,1,0, 1,0), 3,
+              "takeover state + OFF entry escalates to OFF");
+
+    /* 启动宽限：首帧前窗内抑制、到期不抑制、首帧后不抑制、
+     * 新鲜状态证明运动中不享宽限 */
+    const unsigned long long t0 = 10000000ULL;
+    ASSERT_EQ(safety_startup_grace_active(t0 + 3000000ULL, t0, 0, 0, 0.0), 1,
+              "startup grace suppresses L3 before first frame");
+    ASSERT_EQ(safety_startup_grace_active(t0 + SAFETY_STARTUP_GRACE_US, t0, 0, 0, 0.0), 0,
+              "grace expiry: absent control still escalates");
+    ASSERT_EQ(safety_startup_grace_active(t0 + 3000000ULL, t0, 1, 0, 0.0), 0,
+              "after first frame no grace");
+    ASSERT_EQ(safety_startup_grace_active(t0 + 3000000ULL, t0, 0, 1, 5.0), 0,
+              "proven moving gets no grace");
+    ASSERT_EQ(safety_startup_grace_active(t0 + 3000000ULL, t0, 0, 1, 0.1), 1,
+              "fresh stalled within grace");
+    ASSERT_EQ(safety_startup_grace_active(t0 - 1, t0, 0, 0, 0.0), 0,
+              "clock rollback no grace");
+
+    /* conf_min 负值不得静默关门（评审探针 conf_min=-1,conf=0 采纳油门） */
+    SafetyArbiterCmd rule = make_cmd(0.5, 0.0, 0.0, 1);
+    SafetyArbiterCmd model = make_cmd(0.8, 0.0, 0.0, 1);
+    int intervened = 0;
+    SafetyArbiterCmd out = safety_arbiter_apply_ex(
+        &rule, &model, 1, 0, 0.0, -1.0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6,
+                "negative conf_min must fall back, not disable gate");
+    ASSERT_EQ(intervened, 1, "negative conf_min counts as intervention");
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.0, -0.001, &intervened);
+    ASSERT_NEAR(out.throttle, 0.5, 1e-6, "any negative conf_min falls back");
+    /* conf_min==0 旧入口关门语义保留 */
+    out = safety_arbiter_apply_ex(&rule, &model, 1, 0, 0.0, 0.0, &intervened);
+    ASSERT_NEAR(out.throttle, 0.8, 1e-6, "conf_min==0 legacy gate-off kept");
+
+    /* 日志限频：首打、窗内抑制、到期再打、回拨到期 */
+    ASSERT_EQ(safety_log_rate_limit_due(1000000ULL, 0, SAFETY_LOG_RATE_LIMIT_US), 1,
+              "first blocked log due");
+    ASSERT_EQ(safety_log_rate_limit_due(2000000ULL, 1000000ULL,
+                                        SAFETY_LOG_RATE_LIMIT_US), 0,
+              "within rate-limit window suppressed");
+    ASSERT_EQ(safety_log_rate_limit_due(1000000ULL + SAFETY_LOG_RATE_LIMIT_US,
+                                        1000000ULL, SAFETY_LOG_RATE_LIMIT_US), 1,
+              "after window due again");
+    ASSERT_EQ(safety_log_rate_limit_due(500ULL, 1000000ULL,
+                                        SAFETY_LOG_RATE_LIMIT_US), 1,
+              "clock rollback due");
+    PASS();
+}
+
+/* ⑭ R4 负例：两席 R3 一般级绕过/静默面必须被拒。 */
+static void test_safety_r4_shape_grace_brake_range(void) {
+    TEST("safety R4: 形态门 bool + 宽限周期制动 + fusion 量程");
+    /* 形态门：真实 publish_mrm/旧版合格，publish_tor 误路由形态拒绝 */
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,1), 1,
+              "publish_mrm four fields shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(1,0), 1,
+              "legacy active-only shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,1), 1,
+              "automation_stop-only shaped");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
+              "state-only (publish_tor) must not refresh heartbeat");
+    ASSERT_EQ(safety_mrm_message_is_tor_shaped(0,0), 0,
+              "takeover+state without bool stop/active rejected");
+
+    /* 宽限周期制动：陈旧阈值后首发、100ms 节拍、首帧/到期/运动中停 */
+    const unsigned long long t0 = 20000000ULL;
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 50000ULL, t0, 0, 0, 0.0, 0), 0,
+              "within rule-stale window no grace brake yet");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 100001ULL, t0, 0, 0, 0.0, 0), 1,
+              "first grace brake after stale threshold");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 150000ULL, t0, 0, 0, 0.0,
+                                              t0 + 100001ULL), 0,
+              "grace brake rate-limited to 100ms");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 200001ULL, t0, 0, 0, 0.0,
+                                              t0 + 100001ULL), 1,
+              "grace brake repeats every 100ms");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 3000000ULL, t0, 1, 0, 0.0, 0), 0,
+              "after first frame no grace brake");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + SAFETY_STARTUP_GRACE_US,
+                                              t0, 0, 0, 0.0, 0), 0,
+              "grace expiry hands over to watchdog, no grace brake");
+    ASSERT_EQ(safety_startup_grace_brake_due(t0 + 3000000ULL, t0, 0, 1, 5.0, 0), 0,
+              "proven moving: watchdog path, not grace brake");
+
+    /* fusion 量程：合法位姿/UTM/多圈航向过，1e308 与越界拒 */
+    ASSERT_EQ(safety_fusion_state_in_range(100.0, -50.0, 10.0, 1.57, 1, 5.0), 1,
+              "normal fusion state in range");
+    ASSERT_EQ(safety_fusion_state_in_range(500000.0, 9300000.0, 0.0, 0.0, 0, 0.0), 1,
+              "UTM-scale coordinates in range");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 5.0, 100.0, 0, 0.0), 1,
+              "unwrapped multi-turn heading in range");
+    ASSERT_EQ(safety_fusion_state_in_range(1e308, 0.0, 0.0, 0.0, 0, 0.0), 0,
+              "x=1e308 rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, -1e308, 0.0, 0.0, 0, 0.0), 0,
+              "y=-1e308 rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 0.0, 1e308, 0, 0.0), 0,
+              "heading=1e308 rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 101.0, 0.0, 0, 0.0), 0,
+              "v above range rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, -51.0, 0.0, 0, 0.0), 0,
+              "v below range rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 0.0, 0.0, 1, 1e308), 0,
+              "z=1e308 rejected when present");
+    ASSERT_EQ(safety_fusion_state_in_range(NAN, 0.0, 0.0, 0.0, 0, 0.0), 0,
+              "NaN x rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, INFINITY, 0.0, 0, 0.0), 0,
+              "Inf v rejected");
+    PASS();
+}
+
+/* ⑭ R5 负例：两席 R4 一般级（vehicle/state 同族入口、字段新鲜度、
+ * 死参数）+ manual 第二写者共存第一刀。 */
+static void test_safety_r5_vstate_fields_writer(void) {
+    TEST("safety R5: vehicle/state 同口径 + 字段新鲜度 + 单写者锁存");
+    /* vehicle/state 入口复用 fusion 量程单源：空帧在节点层因必填
+     * 字段缺失被拒（x/y/spd/hdg 必填），此处锁量程/可选字段口径。 */
+    ASSERT_EQ(safety_fusion_state_in_range(10.0, 20.0, 8.0, 0.5, 1, 0.0), 1,
+              "legal vehicle/state truth frame in range");
+    ASSERT_EQ(safety_fusion_state_in_range(0.0, 0.0, 1e308, 0.0, 0, 0.0), 0,
+              "vehicle/state spd=1e308 rejected");
+    ASSERT_EQ(safety_fusion_state_in_range(1e308, 0.0, 0.0, 0.0, 0, 0.0), 0,
+              "vehicle/state x=1e308 rejected");
+    ASSERT_EQ(safety_optional_field_in_range(0, 1e308, -1.0, 1.0), 1,
+              "absent optional field is legal");
+    ASSERT_EQ(safety_optional_field_in_range(1, 0.05, -SAFETY_ROAD_GRADE_ABS_MAX,
+                                             SAFETY_ROAD_GRADE_ABS_MAX), 1,
+              "legal road_grade in range");
+    ASSERT_EQ(safety_optional_field_in_range(1, 1e308, -1.0, 1.0), 0,
+              "road_grade=1e308 rejected when present");
+    ASSERT_EQ(safety_optional_field_in_range(1, NAN, -10.0, 10.0), 0,
+              "yaw_rate NaN rejected when present");
+    ASSERT_EQ(safety_optional_field_in_range(1, 11.0, -SAFETY_YAW_RATE_ABS_MAX,
+                                             SAFETY_YAW_RATE_ABS_MAX), 0,
+              "yaw_rate above physical range rejected");
+    ASSERT_EQ(safety_wheelbase_in_range(0.25), 1, "RC wheelbase in range");
+    ASSERT_EQ(safety_wheelbase_in_range(2.7), 1, "real car wheelbase in range");
+    ASSERT_EQ(safety_wheelbase_in_range(1e308), 0, "wheelbase=1e308 rejected");
+    ASSERT_EQ(safety_wheelbase_in_range(0.0), 0, "wheelbase=0 rejected");
+    ASSERT_EQ(safety_wheelbase_in_range(-2.7), 0, "negative wheelbase rejected");
+    ASSERT_EQ(safety_wheelbase_in_range(INFINITY), 0, "Inf wheelbase rejected");
+
+    /* 字段新鲜度：通道活着但速度字段冻结（尖峰持续丢弃）→ 不新鲜 */
+    const unsigned long long now = 100000000ULL;
+    ASSERT_EQ(safety_ego_fields_fresh(now, now - 100000ULL, now - 100000ULL), 1,
+              "both ego fields fresh");
+    ASSERT_EQ(safety_ego_fields_fresh(now, now - 100000ULL,
+                                      now - SAFETY_EGO_FIELD_FRESH_US - 1ULL), 0,
+              "frozen speed field (spike dropped) is stale despite live channel");
+    ASSERT_EQ(safety_ego_fields_fresh(now, now - SAFETY_EGO_FIELD_FRESH_US - 1ULL,
+                                      now - 100000ULL), 0,
+              "stale pose field rejected");
+    ASSERT_EQ(safety_ego_fields_fresh(now, 0, now - 100000ULL), 0,
+              "never-adopted pose is not fresh");
+    ASSERT_EQ(safety_ego_fields_fresh(now, now - 100000ULL, 0), 0,
+              "never-adopted speed is not fresh");
+    ASSERT_EQ(safety_arrival_is_fresh(now, now - 1000000ULL,
+                                      SAFETY_GRADE_FRESH_US), 1,
+              "grade within 2s fresh");
+    ASSERT_EQ(safety_arrival_is_fresh(now, now - 3000000ULL,
+                                      SAFETY_GRADE_FRESH_US), 0,
+              "grade older than 2s stale -> zeroed");
+    ASSERT_EQ(safety_arrival_is_fresh(now, now - 600000ULL,
+                                      SAFETY_YAW_RATE_FRESH_US), 0,
+              "yaw_rate older than 500ms stale -> zeroed");
+
+    /* 单写者冲突锁存：见 foreign writer 镜像即锁存，单调不回退
+     * （R6 起 foreign = control 的 control/raw_cmd/text） */
+    ASSERT_EQ(safety_cmd_writer_conflict_next(0, 0), 0,
+              "no foreign writer, manual may publish");
+    ASSERT_EQ(safety_cmd_writer_conflict_next(0, 1), 1,
+              "foreign raw_cmd/text seen -> conflict latched");
+    ASSERT_EQ(safety_cmd_writer_conflict_next(1, 0), 1,
+              "conflict latch monotonic after foreign writer stops");
+    ASSERT_EQ(safety_cmd_writer_conflict_next(1, 1), 1,
+              "conflict stays latched");
+    PASS();
+}
+
+/* ⑭ R7：init 部分失败回滚的真实模式负例——先成功订阅 A 路，
+ * 第二路订阅失败（NULL 回调，bus 拒绝），transport 必须传播
+ * 失败 rc（旧实现吞 rc 恒报 0）；随后按回滚路径
+ * transport_unsubscribe_ex 退订 A，再发布 A 不得再进回调
+ * （残留回调 + dlclose = 跳入解除映射内存）。退订后系统仍
+ * 可用：重新订阅 A 发布能收到。 */
+static int g_r7_cb_count = 0;
+static void r7_count_cb(const Message* msg, void* user_data) {
+    (void)msg; (void)user_data;
+    g_r7_cb_count++;
+}
+static void test_safety_r7_init_rollback_unsubscribe(void) {
+    TEST("safety R7: subscribe rc propagation + rollback unsubscribe");
+    MessageBus* bus = message_bus_create("r7_rollback");
+    ASSERT(bus != NULL, "bus create");
+    Transport* tr = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(tr != NULL, "transport create");
+    g_r7_cb_count = 0;
+    ASSERT_EQ(transport_subscribe(tr, "r7/topic_a", r7_count_cb, NULL), 0,
+              "first subscribe ok");
+    ASSERT(transport_subscribe(tr, "r7/topic_b", NULL, NULL) != 0,
+                "second subscribe failure must propagate rc");
+    ASSERT_EQ(transport_unsubscribe_ex(tr, "r7/topic_a", r7_count_cb, NULL),
+              0, "rollback unsubscribe found");
+    const char payload[] = "x";
+    message_bus_publish(bus, "r7/topic_a", "r7_test", payload,
+                        (uint32_t)sizeof(payload));
+    usleep(100000);  /* bus 异步分发：等足窗口再断言无回调 */
+    ASSERT_EQ(g_r7_cb_count, 0, "no callback after rollback unsubscribe");
+    ASSERT_EQ(transport_subscribe(tr, "r7/topic_a", r7_count_cb, NULL), 0,
+              "resubscribe after rollback ok");
+    message_bus_publish(bus, "r7/topic_a", "r7_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && g_r7_cb_count == 0; i++) usleep(10000);
+    ASSERT_EQ(g_r7_cb_count, 1, "callback fires after resubscribe");
+    ASSERT_EQ(transport_unsubscribe_ex(tr, "r7/topic_a", r7_count_cb, NULL),
+              0, "cleanup unsubscribe");
+    transport_destroy(tr);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+
+/* ⑭ R8：失败订阅不得覆写既有 route 登记 + bridge 健康绿窗。
+ * 真实形态：共享 transport 上同 topic 已有订阅者，bus 订阅表
+ * 填满（256）后第二订阅者订阅失败——旧实现先覆写 route 单槽、
+ * 失败回滚清 NULL，既有订阅者的登记被销毁，legacy 退订退化为
+ * callback-only（同 cb 多 user_data 退错一个）。本负例同 cb 双
+ * user_data 区分精确退订：route 登记的是 count1，legacy 退订
+ * 必须只退 count1、count2 照常收；callback-only 回退会退掉先
+ * 注册的 count2。拒绝后仍可用：释放一槽后失败者重订阅成功。 */
+static void r8_count_cb(const Message* msg, void* user_data) {
+    (void)msg;
+    (*(int*)user_data)++;
+}
+static void r8_dummy_cb(const Message* msg, void* user_data) {
+    (void)msg; (void)user_data;
+}
+static void test_safety_r8_failed_subscribe_route_bridge(void) {
+    TEST("safety R8: failed subscribe keeps route + bridge health");
+    /* bridge 健康口径四向：任务/桥缺一不健康 */
+    ASSERT_EQ(safety_bridge_health_ok(0, 0), 0, "no task no bridge");
+    ASSERT_EQ(safety_bridge_health_ok(0, 1), 0, "bridge flag alone not healthy");
+    ASSERT_EQ(safety_bridge_health_ok(1, 0), 0, "init done bridge not built");
+    ASSERT_EQ(safety_bridge_health_ok(1, 1), 1, "task + bridge healthy");
+
+    MessageBus* bus = message_bus_create("r8_route");
+    ASSERT(bus != NULL, "bus create");
+    Transport* tr = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(tr != NULL, "transport create");
+    int count1 = 0, count2 = 0, count_b = 0;
+    /* count2 先注册（callback-only 回退会先退它），count1 经
+     * transport 注册并登记 route。 */
+    ASSERT_EQ(message_bus_subscribe(bus, "r8/shared", r8_count_cb, &count2),
+              0, "pre-existing same-cb subscriber");
+    ASSERT_EQ(transport_subscribe(tr, "r8/shared", r8_count_cb, &count1),
+              0, "route-registered subscriber");
+    static int fill_ids[254];
+    for (int i = 0; i < 254; i++)
+        ASSERT_EQ(message_bus_subscribe(bus, "r8/fill", r8_dummy_cb,
+                                        &fill_ids[i]),
+                  0, "fill bus subscriber table");
+    /* 表满（2+254=256）：第二订阅者失败且不得动 route 登记 */
+    ASSERT(transport_subscribe(tr, "r8/shared", r8_count_cb, &count_b) != 0,
+           "full-table subscribe must fail with rc");
+    const char payload[] = "x";
+    message_bus_publish(bus, "r8/shared", "r8_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && (count1 == 0 || count2 == 0); i++)
+        usleep(10000);
+    ASSERT_EQ(count1, 1, "existing subscriber still receives after failure");
+    ASSERT_EQ(count2, 1, "same-cb subscriber still receives");
+    ASSERT_EQ(count_b, 0, "failed subscriber receives nothing");
+    /* legacy 退订靠 route 登记精确退 count1，不误退 count2 */
+    ASSERT_EQ(transport_unsubscribe(tr, "r8/shared", r8_count_cb), 0,
+              "legacy unsubscribe via intact route");
+    message_bus_publish(bus, "r8/shared", "r8_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && count2 < 2; i++) usleep(10000);
+    usleep(50000);
+    ASSERT_EQ(count1, 1, "route-registered subscriber exactly removed");
+    ASSERT_EQ(count2, 2, "same-cb other user_data not wrongly removed");
+    /* 拒绝后仍可用：释放一槽，失败者重订阅成功并收到 */
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r8/fill", r8_dummy_cb,
+                                         &fill_ids[0]),
+              0, "free one subscriber slot");
+    ASSERT_EQ(transport_subscribe(tr, "r8/shared", r8_count_cb, &count_b),
+              0, "resubscribe after failure ok");
+    message_bus_publish(bus, "r8/shared", "r8_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && count_b == 0; i++) usleep(10000);
+    ASSERT_EQ(count_b, 1, "resubscribed callback fires");
+    ASSERT_EQ(transport_unsubscribe_ex(tr, "r8/shared", r8_count_cb, &count_b),
+              0, "cleanup unsubscribe b");
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r8/shared", r8_count_cb,
+                                         &count2),
+              0, "cleanup unsubscribe count2");
+    transport_destroy(tr);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑭ R9：route 预留封回滚窗投递。R8 的 bus 先订阅、route 后
+ * 登记在 route 表满时靠退订回滚，回滚窗内失败订阅仍收到投递
+ * （评审并发发布亲跑实锤）。本负例真实模式：route 表填满后
+ * 发布线程持续发新 topic、200 次订阅全部失败且零投递；另验
+ * bus 失败释放预留后槽位可被另一新 topic 复用（预留不漏容量），
+ * 拒绝后系统仍可用。 */
+static volatile int g_r9_pub_stop;
+typedef struct { MessageBus* bus; const char* topic; } R9PubArg;
+static void* r9_publisher(void* arg) {
+    R9PubArg* a = (R9PubArg*)arg;
+    const char payload[] = "x";
+    while (!g_r9_pub_stop) {
+        message_bus_publish(a->bus, a->topic, "r9_test", payload,
+                            (uint32_t)sizeof(payload));
+        usleep(100);
+    }
+    return NULL;
+}
+static void test_safety_r9_route_reservation(void) {
+    TEST("safety R9: route reservation, failed subscribe zero delivery");
+    MessageBus* bus = message_bus_create("r9_route");
+    ASSERT(bus != NULL, "bus create");
+    Transport* tr = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(tr != NULL, "transport create");
+    static int route_ids[127];
+    char topic[64];
+    for (int i = 0; i < 127; i++) {
+        snprintf(topic, sizeof(topic), "r9/route_%d", i);
+        ASSERT_EQ(transport_subscribe(tr, topic, r8_dummy_cb, &route_ids[i]),
+                  0, "fill route table to 127");
+    }
+    /* bus 订阅表填满（127+129=256）：新 topic 预留 route 后 bus
+     * 失败，预留必须释放。 */
+    static int fill_ids[129];
+    for (int i = 0; i < 129; i++)
+        ASSERT_EQ(message_bus_subscribe(bus, "r9/fill", r8_dummy_cb,
+                                        &fill_ids[i]),
+                  0, "fill bus subscriber table");
+    int count_res = 0, count_other = 0, count_third = 0;
+    ASSERT(transport_subscribe(tr, "r9/reserved", r8_count_cb,
+                               &count_res) != 0,
+           "bus-full subscribe must fail with rc");
+    /* 释放 bus 槽后另一新 topic 须能用上释放的 route 槽（第 128） */
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r9/fill", r8_dummy_cb,
+                                         &fill_ids[0]),
+              0, "free one bus slot");
+    ASSERT_EQ(transport_subscribe(tr, "r9/other", r8_count_cb, &count_other),
+              0, "released reservation slot reusable");
+    const char payload[] = "x";
+    message_bus_publish(bus, "r9/other", "r9_test", payload,
+                        (uint32_t)sizeof(payload));
+    for (int i = 0; i < 100 && count_other == 0; i++) usleep(10000);
+    ASSERT_EQ(count_other, 1, "reused-slot subscriber receives");
+    ASSERT_EQ(count_res, 0, "bus-failed subscriber receives nothing");
+    /* route 表已满（128）：腾出 bus 余量后并发发布锤击新 topic，
+     * 订阅须在 bus 前失败、零投递（旧回滚窗会漏投）。 */
+    for (int i = 1; i <= 10; i++)
+        ASSERT_EQ(message_bus_unsubscribe_ex(bus, "r9/fill", r8_dummy_cb,
+                                             &fill_ids[i]),
+                  0, "free bus headroom");
+    R9PubArg pub_arg = { bus, "r9/third" };
+    g_r9_pub_stop = 0;
+    pthread_t pub_th;
+    ASSERT_EQ(pthread_create(&pub_th, NULL, r9_publisher, &pub_arg), 0,
+              "publisher thread");
+    for (int i = 0; i < 200; i++)
+        ASSERT(transport_subscribe(tr, "r9/third", r8_count_cb,
+                                   &count_third) != 0,
+               "route-full subscribe must fail with rc");
+    g_r9_pub_stop = 1;
+    pthread_join(pub_th, NULL);
+    usleep(50000);
+    ASSERT_EQ(count_third, 0, "route-full failed subscriber zero delivery");
+    transport_destroy(tr);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+
+/* ⑭ R10：空/超长 topic 身份域。route 表以 topic[0]=='\0' 标记
+ * 预留释放的空槽，空 topic 条目与空槽不可区分、会被下一 topic
+ * 复用覆盖；超长 topic 截断存储却按全名 strcmp 查找，重复订阅
+ * 建多条 route 吃满表、publish/unsubscribe 永远匹配不上，且仅
+ * 尾部不同的两个 topic 在 bus 层碰撞。transport 全部公开入口
+ * 须在副作用前拒绝空/≥64 字节 topic（publish 侧 "*" 同拒），
+ * 63 字节边界照常可用，拒绝后系统仍可用、route 容量不被吃。 */
+static int g_r10_release_count = 0;
+static void r10_release_cb(void* data, void* user_data) {
+    (void)data; (void)user_data;
+    g_r10_release_count++;
+}
+static void test_safety_r10_topic_identity_domain(void) {
+    TEST("safety R10: empty/overlong topic identity domain");
+    MessageBus* bus = message_bus_create("r10_topic");
+    ASSERT(bus != NULL, "bus create");
+    Transport* tr = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(tr != NULL, "transport create");
+
+    char topic63[MSG_BUS_MAX_TOPIC_LEN];
+    memset(topic63, 'a', sizeof(topic63) - 1);
+    topic63[sizeof(topic63) - 1] = '\0';          /* 恰 63 字节：合法边界 */
+    char topic64[MSG_BUS_MAX_TOPIC_LEN + 1];
+    memset(topic64, 'b', sizeof(topic64) - 1);
+    topic64[sizeof(topic64) - 1] = '\0';          /* 恰 64 字节：超长 */
+    char long_a[80], long_b[80];
+    memset(long_a, 'c', 63);
+    memcpy(long_a + 63, "/a", 3);                 /* 与 long_b 仅尾部不同 */
+    memset(long_b, 'c', 63);
+    memcpy(long_b + 63, "/b", 3);
+
+    /* bus 直订空/超长 topic（本分支 bus 尚接受）：transport 的
+     * publish/unsubscribe 拒绝不得投递、也不得拆掉 bus 既有订阅。 */
+    int count_empty = 0, count_long = 0, count63 = 0;
+    ASSERT_EQ(message_bus_subscribe(bus, "", r8_count_cb, &count_empty), 0,
+              "direct bus empty-topic subscriber");
+    ASSERT_EQ(message_bus_subscribe(bus, long_a, r8_count_cb, &count_long), 0,
+              "direct bus overlong-topic subscriber");
+
+    const char payload[] = "x";
+    /* 订阅/广播拒绝零副作用：反复拒绝不吃 route 容量、不进 bus */
+    for (int i = 0; i < 200; i++) {
+        ASSERT(transport_subscribe(tr, "", r8_count_cb, &count_empty) != 0,
+               "empty topic subscribe rejected");
+        ASSERT(transport_subscribe(tr, topic64, r8_count_cb, &count_long) != 0,
+               "64-byte topic subscribe rejected");
+        ASSERT(transport_subscribe(tr, long_a, r8_count_cb, &count_long) != 0,
+               "overlong topic subscribe rejected");
+        ASSERT(transport_advertise(tr, "", 0) != 0,
+               "empty topic advertise rejected");
+        ASSERT(transport_advertise(tr, long_b, 0) != 0,
+               "overlong topic advertise rejected");
+        ASSERT(transport_advertise(tr, "*", 0) != 0,
+               "wildcard advertise rejected");
+    }
+    /* 发布拒绝零投递（含仅尾部不同的 long_b 不得碰撞 long_a） */
+    ASSERT(transport_publish(tr, "", payload, sizeof(payload)) != 0,
+           "empty topic publish rejected");
+    ASSERT(transport_publish(tr, topic64, payload, sizeof(payload)) != 0,
+           "64-byte topic publish rejected");
+    ASSERT(transport_publish(tr, long_a, payload, sizeof(payload)) != 0,
+           "overlong topic publish rejected");
+    ASSERT(transport_publish(tr, long_b, payload, sizeof(payload)) != 0,
+           "tail-differing overlong publish rejected, no collision");
+    ASSERT(transport_publish(tr, "*", payload, sizeof(payload)) != 0,
+           "wildcard publish rejected");
+    /* loaned 身份域拒绝不释放 buffer（所有权仍归调用方） */
+    char loan_buf[8] = "loan";
+    g_r10_release_count = 0;
+    ASSERT(transport_publish_loaned(tr, long_a, loan_buf, sizeof(loan_buf),
+                                    r10_release_cb, NULL) != 0,
+           "overlong publish_loaned rejected");
+    ASSERT_EQ(g_r10_release_count, 0,
+              "rejected loaned buffer not released by transport");
+    /* 退订拒绝不拆 bus 既有订阅；route_type 无效 topic 回 LOCAL */
+    ASSERT(transport_unsubscribe_ex(tr, "", r8_count_cb, &count_empty) != 0,
+           "empty topic unsubscribe_ex rejected");
+    ASSERT(transport_unsubscribe(tr, long_a, r8_count_cb) != 0,
+           "overlong topic unsubscribe rejected");
+    ASSERT_EQ(transport_route_type(tr, ""), ROUTE_LOCAL,
+              "empty topic route_type LOCAL");
+    ASSERT_EQ(transport_route_type(tr, long_a), ROUTE_LOCAL,
+              "overlong topic route_type LOCAL");
+    usleep(100000);
+    ASSERT_EQ(count_empty, 0, "no delivery to empty-topic subscriber");
+    ASSERT_EQ(count_long, 0, "no delivery to overlong-topic subscriber");
+    message_bus_publish(bus, "", "r10_test", payload, sizeof(payload));
+    message_bus_publish(bus, long_a, "r10_test", payload, sizeof(payload));
+    for (int i = 0; i < 100 && (count_empty == 0 || count_long == 0); i++)
+        usleep(10000);
+    ASSERT_EQ(count_empty, 1, "bus empty subscription intact after rejects");
+    ASSERT_EQ(count_long, 1, "bus overlong subscription intact after rejects");
+
+    /* 63 字节边界全链路可用：订阅/发布/loaned/loan_commit/退订 */
+    ASSERT_EQ(transport_subscribe(tr, topic63, r8_count_cb, &count63), 0,
+              "63-byte topic subscribe ok after rejects");
+    ASSERT_EQ(transport_advertise(tr, topic63, 0), 0,
+              "63-byte topic advertise ok");
+    ASSERT_EQ(transport_publish(tr, topic63, payload, sizeof(payload)), 0,
+              "63-byte topic publish ok");
+    for (int i = 0; i < 100 && count63 == 0; i++) usleep(10000);
+    ASSERT_EQ(count63, 1, "63-byte subscriber receives");
+    ASSERT_EQ(transport_publish_loaned(tr, topic63, loan_buf,
+                                       sizeof(loan_buf),
+                                       r10_release_cb, NULL), 0,
+              "63-byte publish_loaned ok");
+    for (int i = 0; i < 100 && count63 < 2; i++) usleep(10000);
+    ASSERT_EQ(count63, 2, "63-byte loaned delivery");
+    for (int i = 0; i < 100 && g_r10_release_count == 0; i++) usleep(10000);
+    ASSERT_EQ(g_r10_release_count, 1, "accepted loaned buffer released once");
+    TransportLoan loan;
+    ASSERT_EQ(transport_loan_begin(tr, 16, &loan), 0, "loan begin");
+    memcpy(loan.ptr, payload, sizeof(payload));
+    ASSERT(transport_loan_commit(tr, long_a, NULL, &loan,
+                                 sizeof(payload)) != 0,
+           "overlong loan_commit rejected");
+    ASSERT(loan.valid, "rejected loan_commit keeps loan valid");
+    ASSERT_EQ(transport_loan_commit(tr, topic63, NULL, &loan,
+                                    sizeof(payload)), 0,
+              "63-byte loan_commit ok after reject");
+    for (int i = 0; i < 100 && count63 < 3; i++) usleep(10000);
+    ASSERT_EQ(count63, 3, "63-byte loan_commit delivery");
+    ASSERT_EQ(transport_unsubscribe_ex(tr, topic63, r8_count_cb, &count63), 0,
+              "63-byte unsubscribe_ex ok");
+    ASSERT_EQ(transport_publish(tr, topic63, payload, sizeof(payload)), 0,
+              "publish after unsubscribe still ok");
+    usleep(50000);
+    ASSERT_EQ(count63, 3, "no delivery after unsubscribe");
+
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "", r8_count_cb, &count_empty),
+              0, "cleanup empty bus subscription");
+    /* bus 直订超长 topic 按截断身份存储（本分支 bus 旧口径），
+     * 清理须用截断名——这正是 transport 拒绝超长、不让安全面
+     * 身份落进截断域的原因。 */
+    char trunc63[MSG_BUS_MAX_TOPIC_LEN];
+    memset(trunc63, 'c', sizeof(trunc63) - 1);
+    trunc63[sizeof(trunc63) - 1] = '\0';
+    ASSERT_EQ(message_bus_unsubscribe_ex(bus, trunc63, r8_count_cb, &count_long),
+              0, "cleanup overlong bus subscription via truncated identity");
+    transport_destroy(tr);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑭ R6 负例：manual 改发 raw_cmd 经 safety 出口后的下游存活口径。
+ * safety 缺席时 raw 无人消费，manual 不得报健康假装驾驶。 */
+static void test_safety_r6_manual_downstream(void) {
+    TEST("safety R6: manual downstream safety-mirror liveness");
+    const unsigned long long started = 100000000ULL;
+    /* 启动宽限内无镜像：safety 可能晚就绪，暂报健康 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  started + 1000000ULL, started, 0), 1,
+              "within startup grace, no mirror yet is tolerated");
+    /* 宽限后仍无镜像：safety 缺席，不健康 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  started + SAFETY_MANUAL_DOWNSTREAM_GRACE_US + 1ULL,
+                  started, 0), 0,
+              "no safety mirror after grace -> unhealthy");
+    /* 镜像新鲜：健康（哪怕已过宽限） */
+    const unsigned long long now = started + 10000000ULL;
+    ASSERT_EQ(safety_manual_downstream_healthy(now, started, now - 100000ULL),
+              1, "fresh safety mirror -> healthy");
+    /* 镜像陈旧：safety 已死/停发，不健康 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  now, started,
+                  now - SAFETY_MANUAL_DOWNSTREAM_FRESH_US - 1ULL), 0,
+              "stale safety mirror -> unhealthy");
+    /* 未来镜像戳（时钟异常）不算新鲜，宽限也已过 -> 不健康 */
+    ASSERT_EQ(safety_manual_downstream_healthy(now, started, now + 1000000ULL),
+              0, "future mirror stamp is not fresh");
+    /* 未打启动戳不享宽限 */
+    ASSERT_EQ(safety_manual_downstream_healthy(now, 0, 0), 0,
+              "no start stamp -> no grace");
+    /* 时钟回拨不享宽限 */
+    ASSERT_EQ(safety_manual_downstream_healthy(started - 1ULL, started, 0), 0,
+              "clock rollback -> no grace");
+    /* R7：镜像已见后变陈旧，哪怕还在启动宽限窗内也不健康
+     * （宽限只给从未见镜像；旧实现宽限分支不看 last_mirror）。 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  started + 1500000ULL, started, started + 100000ULL),
+              0, "seen-then-stale mirror inside grace -> unhealthy");
+    /* R7：未来镜像戳在宽限窗内同样不健康（时钟异常）。 */
+    ASSERT_EQ(safety_manual_downstream_healthy(
+                  started + 500000ULL, started, started + 1500000ULL),
+              0, "future mirror stamp inside grace -> unhealthy");
+    PASS();
+}
+
+static void test_pwm_nonfinite_fail_closed(void) {
+    TEST("pwm: NaN 输入 → 制动脉宽+转向回中，不得 UB 强转");
+    int esc = 0, steer = 0;
+    pwm_map_control_cmd(NAN, 0.0, NAN, 0, 500.0, 500.0, &esc, &steer);
+    ASSERT_EQ(esc, 1000, "NaN throttle must map to full brake pulse");
+    ASSERT_EQ(steer, 1500, "NaN steer must center");
+    pwm_map_control_cmd(0.5, INFINITY, 0.1, 0, 500.0, 500.0, &esc, &steer);
+    ASSERT_EQ(esc, 1000, "Inf brake must map to full brake pulse");
+    ASSERT_EQ(steer, 1500, "non-finite frame centers steering");
     PASS();
 }
 
@@ -4170,6 +4961,20 @@ int main(void) {
     test_arbiter_steer_reject();
     test_arbiter_brake_priority();
     test_arbiter_conf_gate();
+    test_arbiter_nonfinite_fail_closed();
+    test_rule_stale_and_degrade_limit();
+    test_arbiter_r2_range_and_light_brake();
+    test_timeout_watchdog_latch_r2();
+    test_automation_stop_latch_r2();
+    test_safety_r3_tor_shape_grace_conf();
+    test_safety_r4_shape_grace_brake_range();
+    test_safety_r5_vstate_fields_writer();
+    test_safety_r7_init_rollback_unsubscribe();
+    test_safety_r8_failed_subscribe_route_bridge();
+    test_safety_r9_route_reservation();
+    test_safety_r10_topic_identity_domain();
+    test_safety_r6_manual_downstream();
+    test_pwm_nonfinite_fail_closed();
 
     printf("\n═══ Trajectory Swept Collision Check (W3) ═══\n");
     test_swept_catches_thin_obstacle_between_samples();

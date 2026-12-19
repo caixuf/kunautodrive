@@ -81,6 +81,17 @@ void transport_stop(Transport* t);
 /* 发布/订阅 — 与 message_bus 接口完全一致                    */
 /* ══════════════════════════════════════════════════════════ */
 
+/* topic 身份域（⑭ R10，与 message_bus 同口径）：topic 必须非空
+ * 且至多 MSG_BUS_MAX_TOPIC_LEN-1 字节；空/超长 topic 在全部
+ * 公开入口（advertise/publish/publish_loaned/loan_commit/
+ * subscribe/unsubscribe/unsubscribe_ex）于任何副作用之前返回
+ * ERR_INVALID_PARAM，不做截断别名——仅尾部不同的两个超长
+ * topic 不得碰撞成同一身份，空 topic 不得与 route 空槽混同。
+ * publish 侧 "*" 是订阅通配符而非可发布 topic，同样拒绝；
+ * subscribe "*" 通配订阅不受影响。transport_route_type 对
+ * 无效 topic 返回 ROUTE_LOCAL。publish_loaned 身份域拒绝时
+ * 不调用 release_fn，buffer 所有权仍归调用方。 */
+
 /**
  * 广播本节点提供此 topic（供 discovery 使用）。
  * @param type_id  消息类型 ID（0=未知）
@@ -135,7 +146,9 @@ int transport_subscribe(Transport* t, const char* topic,
 
 /** 取消订阅（回收该订阅登记的跨机入站白名单）。
  * callback 与登记不符（伪造/重复退订）返回错误且不递减
- * 订阅计数、不回收 allow（R3）。 */
+ * 订阅计数、不回收 allow（④ R3）。route 登记了本回调时
+ * 按登记 user_data 走精确退订（⑭）；同一 topic 多订阅者
+ * 共用 callback 时匹配不精确，精确退订用 _ex。 */
 int transport_unsubscribe(Transport* t, const char* topic,
                           MessageCallback callback);
 
@@ -151,6 +164,14 @@ int transport_allow_remote_inbound(Transport* t, const char* topic);
 /** 撤销一次显式跨机入站授权（只抵扣显式引用 -1，R3 分账：
  * 订阅意图/环境变量的引用不受影响；无显式引用返回错误） */
 int transport_disallow_remote_inbound(Transport* t, const char* topic);
+
+/** 精确取消订阅：按 (topic, callback, user_data) 三元组匹配，并等待
+ * 该订阅上在途回调全部完成才返回。节点 init 部分失败回滚 / cleanup
+ * 后 dlclose 前必须走此路径，否则 bus 里残留回调指针指向已卸载 .so，
+ * 后续该 topic 一发布即跳入解除映射内存（⑭ R7，⑧ R9 同族实锤）。
+ * 返回 0=找到并退订，-1=未找到。 */
+int transport_unsubscribe_ex(Transport* t, const char* topic,
+                             MessageCallback callback, void* user_data);
 
 /* ══════════════════════════════════════════════════════════ */
 /* 状态查询                                                    */

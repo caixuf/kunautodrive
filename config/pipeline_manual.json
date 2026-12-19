@@ -3,8 +3,8 @@
   "log_level": 2,
   "monitor_interval": 5,
   "enable_monitor": true,
-  "_comment_allow_hung_subs": "发布者存在性 gate (ci/gates/topic_contract_check.py) 允许此列表中的订阅无发布者：sensor/pose — manual 模式无 slam_node；planning/trajectory — manual 模式无 planning_node (WASD 接管后 publishing ControlCmd 直送 control)；safety/evidence — manual 模式无 safety_control",
-  "allow_hung_subs": ["sensor/pose", "planning/trajectory", "safety/evidence",
+  "_comment_allow_hung_subs": "发布者存在性 gate (ci/gates/topic_contract_check.py) 允许此列表中的订阅无发布者：sensor/pose — manual 模式无 slam_node；planning/trajectory/inference/raw_cmd/safety/mrm_request — manual 模式无 planning/inference/tor（safety 在场但这三路输入悬空）；control/raw_cmd/text — manual 模式无 control（manual 订阅它做 raw 单写者冲突检测，悬空是预期形态）。⑭ R6：manual 改发 control/raw_cmd 经 safety_control 仲裁出口，不再直发 control/cmd",
+  "allow_hung_subs": ["control/raw_cmd/text", "inference/raw_cmd", "sensor/pose", "planning/trajectory",
     "odd/state",
     "tor/state",
     "safety/mrm_request",
@@ -190,9 +190,35 @@
     },
     {
       "name": "manual_drive",
-      "library_path": "modules/adas_nodes/manual_drive_node.so",
+      "library_path": "build/lib/libmanual_drive_node.so",
       "auto_start": true,
-      "subscribe": [],
+      "subscribe": ["control/raw_cmd/text", "control/cmd/text"],
+      "publish": [
+        {
+          "topic": "control/raw_cmd",
+          "type": "ControlRaw",
+          "qos": {
+            "depth": 1,
+            "policy": "drop_oldest",
+            "reliability": "best_effort",
+            "deadline_ms": 50
+          }
+        }
+      ],
+      "params": "{}"
+    },
+    {
+      "name": "safety_control",
+      "library_path": "build/lib/libsafety_control_node.so",
+      "auto_start": true,
+      "subscribe": [
+        "control/raw_cmd",
+        "inference/raw_cmd",
+        "fusion/localization",
+        "perception/obstacles",
+        "safety/mrm_request",
+        "planning/trajectory"
+      ],
       "publish": [
         {
           "topic": "control/cmd",
@@ -203,9 +229,15 @@
             "reliability": "best_effort",
             "deadline_ms": 50
           }
+        },
+        {
+          "topic": "control/cmd/text"
+        },
+        {
+          "topic": "safety/evidence"
         }
       ],
-      "params": "{}"
+      "params": "{\"max_throttle\":1.0,\"max_steer\":0.25,\"low_speed_steer\":0.25,\"time_headway\":1.3}"
     },
     {
       "name": "monitor",

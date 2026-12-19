@@ -40,6 +40,11 @@ typedef struct {
     MessageCallback  local_cb;
     void*            local_user_data;
 
+    /* 预留中订阅数（⑭ R9）：新建条目在 bus 订阅成立前先占槽，
+     * >0 表示有订阅正在 bus 上成立途中。条目 topic 为空串表示
+     * 预留已释放的空槽，可被 find_or_create_route 复用。 */
+    int              pending_subscribes;
+
     /* IPC 通道（跨进程同机） */
     IpcChannel*      ipc_channel;
     void*            ipc_relay_ctx;  /* IpcRelayCtx*, freed on unsubscribe/destroy */
@@ -81,20 +86,70 @@ static void* transport_ipc_retry_fn(void* arg);
 
 /* ── 内部辅助 ────────────────────────────────────────────── */
 
-static TopicRoute* find_or_create_route(Transport* t, const char* topic) {
+/* topic 身份域（⑭ R10）：与 message_bus 契约同口径，topic 必须
+ * 非空且至多 MSG_BUS_MAX_TOPIC_LEN-1 字节。空 topic 与 route 表
+ * 空槽标记（topic[0]=='\0'，R9 预留释放）不可区分，会被下一
+ * topic 复用覆盖登记；超长 topic 在 route/bus 里截断存储、却按
+ * 全名 strcmp 查找，同一 topic 重复订阅建多条 route 吃满表、
+ * publish/unsubscribe/route_type 永远匹配不上，且仅尾部不同的
+ * 两个 topic 在 bus 层碰撞误投。transport 全部公开入口在任何
+ * 副作用（route 预留、bus 订阅/发布、discovery 广播）之前统一
+ * 拒绝，不做截断别名。publish 侧 "*" 是订阅通配符、不是可发布
+ * topic，同口径拒绝（①b 契约）。 */
+static bool transport_topic_is_valid(const char* topic) {
+    if (!topic) return false;
+    size_t len = strnlen(topic, MSG_BUS_MAX_TOPIC_LEN);
+    return len > 0 && len < MSG_BUS_MAX_TOPIC_LEN;
+}
+
+static bool transport_publish_topic_is_valid(const char* topic) {
+    return transport_topic_is_valid(topic) && strcmp(topic, "*") != 0;
+}
+
+static TopicRoute* find_route(Transport* t, const char* topic) {
+    if (!transport_topic_is_valid(topic)) return NULL;
     for (int i = 0; i < t->route_count; i++) {
-        if (strcmp(t->routes[i].topic, topic) == 0)
+        if (t->routes[i].topic[0] != '\0' &&
+            strcmp(t->routes[i].topic, topic) == 0)
             return &t->routes[i];
+    }
+    return NULL;
+}
+
+static TopicRoute* find_or_create_route(Transport* t, const char* topic) {
+    if (!transport_topic_is_valid(topic)) return NULL;
+    TopicRoute* r = find_route(t, topic);
+    if (r) return r;
+    /* 复用预留释放留下的空槽（⑭ R9），不让失败订阅永久吃容量。 */
+    for (int i = 0; i < t->route_count; i++) {
+        if (t->routes[i].topic[0] == '\0') {
+            r = &t->routes[i];
+            memset(r, 0, sizeof(*r));
+            snprintf(r->topic, MSG_BUS_MAX_TOPIC_LEN, "%s", topic);
+            return r;
+        }
     }
     if (t->route_count >= TRANSPORT_MAX_TOPICS) {
         LOG_ERROR("transport", "route table full (%d); dropping topic '%s'",
                   TRANSPORT_MAX_TOPICS, topic);
         return NULL;
     }
-    TopicRoute* r = &t->routes[t->route_count++];
+    r = &t->routes[t->route_count++];
     memset(r, 0, sizeof(*r));
     snprintf(r->topic, MSG_BUS_MAX_TOPIC_LEN, "%s", topic);
     return r;
+}
+
+/* 释放一次订阅预留（调用方持 t->mutex）。预留归零且条目从未
+ * 成立（无订阅者/发布者/IPC 通道登记）时整槽清成空槽待复用；
+ * 已成立条目原样保留——并发同 topic 另一订阅已成功或 advertise
+ * 已登记时，失败者不得把别人的条目拆掉。 */
+static void release_route_reservation(TopicRoute* r) {
+    if (r->pending_subscribes > 0) r->pending_subscribes--;
+    if (r->pending_subscribes == 0 && !r->is_subscriber &&
+        !r->is_publisher && !r->ipc_channel && !r->local_cb) {
+        memset(r, 0, sizeof(*r));
+    }
 }
 
 /* IPC capacity is set by the publisher.  Use the topic's configured depth
@@ -286,7 +341,8 @@ void transport_stop(Transport* t) {
 }
 
 int transport_advertise(Transport* t, const char* topic, uint32_t type_id) {
-    if (!t || !topic) return ERR_INVALID_PARAM;
+    if (!t || !transport_publish_topic_is_valid(topic))
+        return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&t->mutex);
     TopicRoute* r = find_or_create_route(t, topic);
@@ -333,7 +389,8 @@ int transport_advertise(Transport* t, const char* topic, uint32_t type_id) {
 
 int transport_publish(Transport* t, const char* topic,
                       const void* data, uint32_t size) {
-    if (!t || !topic) return ERR_INVALID_PARAM;
+    if (!t || !transport_publish_topic_is_valid(topic))
+        return ERR_INVALID_PARAM;
 
     /* ── L3-P2 故障注入（单点收口）─────────────────────────────
      * 全仓每个节点的发布都经由本函数（含 publish_loaned 的转发路径），
@@ -369,7 +426,9 @@ int transport_publish_loaned(Transport* t, const char* topic,
                              void* data, uint32_t size,
                              void (*release_fn)(void*, void*),
                              void* release_user_data) {
-    if (!t || !topic || !data || size == 0 || !release_fn)
+    /* 身份域拒绝不释放借用缓冲：失败时所有权仍归调用方（头文件契约）。 */
+    if (!t || !transport_publish_topic_is_valid(topic) || !data ||
+        size == 0 || !release_fn)
         return ERR_INVALID_PARAM;
 
     /* L3-P2：注入判定必须**早于**此处的 ROUTE_LOCAL 快路径 —— 后者直接走
@@ -402,7 +461,8 @@ int transport_loan_begin(Transport* t, uint32_t size, TransportLoan* out_loan) {
 
 int transport_loan_commit(Transport* t, const char* topic, const char* type_name,
                           TransportLoan* loan, uint32_t actual_size) {
-    if (!t || !t->bus || !topic || !loan || !loan->valid ||
+    if (!t || !t->bus || !transport_publish_topic_is_valid(topic) ||
+        !loan || !loan->valid ||
         actual_size == 0 || actual_size > loan->capacity) {
         return ERR_INVALID_PARAM;
     }
@@ -568,28 +628,52 @@ static void* transport_ipc_retry_fn(void* arg) {
 
 int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data) {
-    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
+    if (!t || !transport_topic_is_valid(topic) || !callback)
+        return ERR_INVALID_PARAM;
 
-    bool sensitive = net_topic_is_sensitive(topic);
-    bool want_inbound = t->net_transport &&
+    /* 波6语义合并（④ 入站分账 + ⑭ route 预留）：
+     * route 预留先于 bus 订阅（⑭ R9）：route 表满在 bus 前失败、
+     * 零投递副作用；bus 失败释放预留。bus 成功后才登记
+     * subscriber_count/local_cb 与入站 allow（④：非敏感 topic
+     * 订阅即入站意图登记 allow，敏感 topic 不自动放行跨机注入；
+     * allow 与 held 在 t->mutex 内同步置位，退订不可能插在中间）。 */
+    const bool sensitive = net_topic_is_sensitive(topic);
+    const bool want_inbound = t->net_transport &&
         (t->policy == TRANSPORT_REMOTE || t->policy == TRANSPORT_AUTO);
     bool allow_failed = false;
 
     pthread_mutex_lock(&t->mutex);
+    const RouteType route_snapshot = determine_route(t, topic);
     TopicRoute* r = find_or_create_route(t, topic);
-    if (!r) { pthread_mutex_unlock(&t->mutex); return ERR_INVALID_PARAM; }
-    r->is_subscriber  = true;
+    if (!r) {
+        pthread_mutex_unlock(&t->mutex);
+        LOG_ERROR("transport", "subscribe '%s' failed: route table full",
+                  topic);
+        return ERR_INVALID_PARAM;
+    }
+    r->pending_subscribes++;
+    pthread_mutex_unlock(&t->mutex);
+
+    /* Subscribe to local bus (always, as fallback)。rc 必须传播
+     * （⑭ R7）：订阅表满等失败不得吞掉报启动成功。 */
+    const int bus_rc = message_bus_subscribe(t->bus, topic, callback,
+                                             user_data);
+    if (bus_rc != 0) {
+        pthread_mutex_lock(&t->mutex);
+        release_route_reservation(r);
+        pthread_mutex_unlock(&t->mutex);
+        LOG_ERROR("transport", "subscribe '%s' failed on local bus rc=%d",
+                  topic, bus_rc);
+        return bus_rc;
+    }
+
+    pthread_mutex_lock(&t->mutex);
+    if (r->pending_subscribes > 0) r->pending_subscribes--;
+    r->is_subscriber = true;
     r->subscriber_count++;
-    r->local_cb       = callback;
+    r->local_cb = callback;
     r->local_user_data = user_data;
-    r->route = determine_route(t, topic);
-    /* 跨机入站白名单（R2 方向分离 + R3 分账/原子化）：非敏感
-     * topic 订阅即入站意图，登记订阅所有者的 allow；敏感
-     * topic 订阅不自动放行——actuator 本地订阅 control/cmd
-     * 不等于接受未认证跨机注入，须显式开启。
-     * 登记在 t->mutex 内完成且 held 同步置位：退订不可能插在
-     * allow 与 held 之间（R2 锁外登记的残留竞态）。held 已在
-     * 册不重复登记；上次登记失败则本次订阅重试。 */
+    r->route = route_snapshot;
     if (want_inbound && !sensitive && !r->inbound_allow_held) {
         if (net_transport_allow_inbound_subscription(
                 t->net_transport, topic) == 0) {
@@ -612,28 +696,9 @@ int transport_subscribe(Transport* t, const char* topic,
                  topic);
     }
 
-    /* Subscribe to local bus (always, as fallback) */
-    if (message_bus_subscribe(t->bus, topic, callback, user_data) != 0) {
-        /* 总线订阅失败回滚计数/allow，不留假订阅（R3） */
-        bool reclaim_allow = false;
-        pthread_mutex_lock(&t->mutex);
-        if (r->subscriber_count > 0) r->subscriber_count--;
-        if (r->subscriber_count == 0) {
-            r->is_subscriber = false;
-            reclaim_allow = r->inbound_allow_held;
-            r->inbound_allow_held = false;
-        }
-        pthread_mutex_unlock(&t->mutex);
-        if (reclaim_allow && t->net_transport)
-            net_transport_disallow_inbound_subscription(
-                t->net_transport, topic);
-        LOG_ERROR("transport", "bus subscribe '%s' failed", topic);
-        return ERR_IO;
-    }
-
     /* For IPC policy/routes, set up IPC subscriber.
      * Slow open done outside lock; result written back under lock. */
-    if ((t->policy == TRANSPORT_IPC || r->route == ROUTE_IPC)) {
+    if ((t->policy == TRANSPORT_IPC || route_snapshot == ROUTE_IPC)) {
         char ch_name[256];
         topic_to_ipc_name(topic, ch_name, sizeof(ch_name));
         IpcChannel* ipc_ch = NULL;
@@ -661,7 +726,7 @@ int transport_subscribe(Transport* t, const char* topic,
                 pthread_mutex_unlock(&t->mutex);
                 ipc_channel_close(ipc_ch);
                 free(ctx);
-                LOG_INFO("transport", "subscribe '%s' (route=%d)", topic, (int)r->route);
+                LOG_INFO("transport", "subscribe '%s' (route=%d)", topic, (int)route_snapshot);
                 return 0;
             }
             pthread_mutex_unlock(&t->mutex);
@@ -676,52 +741,92 @@ int transport_subscribe(Transport* t, const char* topic,
         }
     }
 
-    LOG_INFO("transport", "subscribe '%s' (route=%d)", topic, (int)r->route);
+    LOG_INFO("transport", "subscribe '%s' (route=%d)", topic, (int)route_snapshot);
     return 0;
 }
 
-int transport_unsubscribe(Transport* t, const char* topic,
-                          MessageCallback callback) {
-    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
-
-    /* 总线确认移除才递减计数/回收 allow（R3）：伪造/重复
-     * 退订（callback 不符）不得把真实订阅者的 allow 提前
-     * 回收。 */
-    if (message_bus_unsubscribe(t->bus, topic, callback) != 0) {
+/* 退订共同尾（波6语义合并）：bus 确认移除后才递减
+ * subscriber_count / 回收订阅 allow（④ R3，伪造/重复退订不
+ * 动账）；route 单槽只清本订阅者登记（⑭），计数归零才拆
+ * IPC 中继与 is_subscriber，尚有其他订阅者时保留通道与 allow。 */
+static int transport_unsubscribe_common(Transport* t, const char* topic,
+                                        MessageCallback callback,
+                                        void* user_data, bool exact) {
+    const int rc = exact
+        ? message_bus_unsubscribe_ex(t->bus, topic, callback, user_data)
+        : message_bus_unsubscribe(t->bus, topic, callback);
+    if (rc != 0) {
         LOG_WARN("transport",
                  "unsubscribe '%s': callback not registered, "
                  "subscriber count and inbound allow unchanged", topic);
-        return ERR_NOT_FOUND;
+        return rc;
     }
-
     bool reclaim_allow = false;
     pthread_mutex_lock(&t->mutex);
     for (int i = 0; i < t->route_count; i++) {
-        if (strcmp(t->routes[i].topic, topic) == 0) {
-            if (t->routes[i].subscriber_count > 0)
-                t->routes[i].subscriber_count--;
-            if (t->routes[i].subscriber_count == 0) {
-                t->routes[i].ipc_fallback = false;
-                if (t->routes[i].ipc_channel) {
-                    ipc_channel_close(t->routes[i].ipc_channel);
-                    t->routes[i].ipc_channel = NULL;
-                    free(t->routes[i].ipc_relay_ctx);
-                    t->routes[i].ipc_relay_ctx = NULL;
-                }
-                t->routes[i].is_subscriber = false;
-                /* 退订回收订阅所有者的入站 allow（R3 分账）：
-                 * 显式/env 引用不受影响。 */
-                reclaim_allow = t->routes[i].inbound_allow_held;
-                t->routes[i].inbound_allow_held = false;
+        if (strcmp(t->routes[i].topic, topic) != 0) continue;
+        TopicRoute* r = &t->routes[i];
+        if (r->subscriber_count > 0) r->subscriber_count--;
+        const bool own = r->local_cb == callback &&
+            (!exact || r->local_user_data == user_data);
+        if (r->subscriber_count == 0) {
+            r->ipc_fallback = false;
+            if (r->ipc_channel) {
+                ipc_channel_close(r->ipc_channel);
+                r->ipc_channel = NULL;
+                free(r->ipc_relay_ctx);
+                r->ipc_relay_ctx = NULL;
             }
-            break;
+            r->is_subscriber = false;
+            r->local_cb = NULL;
+            r->local_user_data = NULL;
+            reclaim_allow = r->inbound_allow_held;
+            r->inbound_allow_held = false;
+        } else if (own) {
+            /* 尚有其他订阅者：只清本登记，不拆通道/allow */
+            r->local_cb = NULL;
+            r->local_user_data = NULL;
         }
+        break;
     }
     pthread_mutex_unlock(&t->mutex);
     if (reclaim_allow && t->net_transport)
         net_transport_disallow_inbound_subscription(
             t->net_transport, topic);
     return 0;
+}
+
+int transport_unsubscribe_ex(Transport* t, const char* topic,
+                             MessageCallback callback, void* user_data) {
+    if (!t || !transport_topic_is_valid(topic) || !callback)
+        return ERR_INVALID_PARAM;
+    /* 精确三元组退订 + 等待在途回调完成：返回后保证没有线程
+     * 还会进入该回调，dlclose 才安全（⑭ R7）。 */
+    return transport_unsubscribe_common(t, topic, callback, user_data,
+                                        true);
+}
+
+int transport_unsubscribe(Transport* t, const char* topic,
+                          MessageCallback callback) {
+    if (!t || !transport_topic_is_valid(topic) || !callback)
+        return ERR_INVALID_PARAM;
+    /* user_data 取 route 登记值走精确退订；route 未登记本回调时
+     * 退回 callback-only 匹配（存量调用方兼容，④ 计数/allow
+     * 尾账同样走 common）。 */
+    void* user_data = NULL;
+    bool registered = false;
+    pthread_mutex_lock(&t->mutex);
+    for (int i = 0; i < t->route_count; i++) {
+        if (strcmp(t->routes[i].topic, topic) == 0 &&
+            t->routes[i].local_cb == callback) {
+            user_data = t->routes[i].local_user_data;
+            registered = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&t->mutex);
+    return transport_unsubscribe_common(t, topic, callback, user_data,
+                                        registered);
 }
 
 int transport_allow_remote_inbound(Transport* t, const char* topic) {
@@ -732,10 +837,8 @@ int transport_allow_remote_inbound(Transport* t, const char* topic) {
                   "(policy/discovery), not pretending success", topic);
         return ERR_IO;
     }
-    /* 单一权威（R4）：显式引用只记在 net 层一份账，
-     * transport 不再镜像计数——双账时直调 net API 与
-     * transport API 交错 allow/disallow 会漂移卡死。
-     * 入站放行不依赖路由表，不再为记账预留 route。 */
+    /* 单一权威（④ R4）：显式引用只记在 net 层一份账，
+     * transport 不再镜像计数。 */
     if (net_transport_allow_inbound_topic(t->net_transport, topic) != 0)
         return ERR_IO;
     LOG_WARN("transport",
@@ -760,7 +863,7 @@ int transport_disallow_remote_inbound(Transport* t, const char* topic) {
 }
 
 RouteType transport_route_type(Transport* t, const char* topic) {
-    if (!t || !topic) return ROUTE_LOCAL;
+    if (!t || !transport_topic_is_valid(topic)) return ROUTE_LOCAL;
     pthread_mutex_lock(&t->mutex);
     for (int i = 0; i < t->route_count; i++) {
         if (strcmp(t->routes[i].topic, topic) == 0) {

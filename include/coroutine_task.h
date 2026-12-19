@@ -631,9 +631,25 @@ public:
         : bus_(bus) {
         for (const char* t : topics) {
             slots_.emplace_back(std::string(t), SlotMsg{});
-            message_bus_subscribe(bus_, t, &BusQueueBridge::on_message, this);
+            /* 订阅 rc 必须显形（⑭ R7）：safety 的 raw 主输入走本桥，
+             * 旧实现吞 rc——订阅表满时桥静默无输入，节点靠看门狗
+             * 制动兜底但 health 仍报绿。失败计数经 ok() 暴露给
+             * 节点 health/日志，不得静默。 */
+            int rc = message_bus_subscribe(bus_, t,
+                                           &BusQueueBridge::on_message, this);
+            if (rc != 0) {
+                subscribe_failures_++;
+                std::fprintf(stderr,
+                             "[BusQueueBridge] subscribe '%s' failed rc=%d\n",
+                             t, rc);
+            }
         }
     }
+
+    /* 全部 topic 订阅是否成立。节点 run() 构造桥后必须查，
+     * 不成立进 health 失败 + 点名日志。 */
+    bool ok() const { return subscribe_failures_ == 0; }
+    int subscribe_failures() const { return subscribe_failures_; }
     ~BusQueueBridge() {
         for (auto& [topic, slot] : slots_) {
             (void)slot;
@@ -667,12 +683,19 @@ public:
      * 120s run 启动即断，cb=5 后永久停）。调用方检测到停滞（指令陈旧）
      * 时重建，把"永久断流"降级为"短暂停滞"。 */
     void reconnect() {
+        subscribe_failures_ = 0;
         for (auto& [t, slot] : slots_) {
             (void)slot;
             message_bus_unsubscribe_ex(bus_, t.c_str(),
                                        &BusQueueBridge::on_message, this);
-            message_bus_subscribe(bus_, t.c_str(),
-                                  &BusQueueBridge::on_message, this);
+            int rc = message_bus_subscribe(bus_, t.c_str(),
+                                           &BusQueueBridge::on_message, this);
+            if (rc != 0) {
+                subscribe_failures_++;
+                std::fprintf(stderr,
+                             "[BusQueueBridge] resubscribe '%s' failed rc=%d\n",
+                             t.c_str(), rc);
+            }
         }
         cb_count = 0;
         take_count = 0;
@@ -816,6 +839,7 @@ private:
     }
 
     MessageBus* bus_;
+    int subscribe_failures_{0};
     std::mutex  mtx_;
     std::vector<std::pair<std::string, SlotMsg>> slots_;
 

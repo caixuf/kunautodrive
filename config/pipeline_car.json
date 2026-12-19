@@ -248,6 +248,9 @@
             "reliability": "best_effort",
             "deadline_ms": 100
           }
+        },
+        {
+          "topic": "control/raw_cmd/text"
         }
       ],
       "params": "{\"pid_kp\": 300.0, \"pid_ki\": 20.0, \"pid_kd\": 40.0, \"target_speed\": 2.0, \"wheelbase\": 0.3, \"lat_kp\": 0.8, \"lat_kd_heading\": 1.35, \"yaw_damping\": 0.15, \"steer_min_clamp\": 0.02, \"ldw_threshold\": 0.3, \"ldw_min_speed\": 0.5, \"ldw_cooldown\": 2.0}"

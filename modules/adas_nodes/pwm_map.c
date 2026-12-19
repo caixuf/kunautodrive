@@ -4,6 +4,8 @@
 
 #include "pwm_map.h"
 
+#include <math.h>
+
 static int clamp_pulse(int us) {
     if (us < PWM_MIN_US) return PWM_MIN_US;
     if (us > PWM_MAX_US) return PWM_MAX_US;
@@ -15,6 +17,15 @@ void pwm_map_control_cmd(double throttle, double brake, double steering_rad,
                          double throttle_scale, double steering_scale,
                          int* esc_us, int* steer_us) {
     int esc;
+    /* 入口有限性门：NaN/Inf 强转 int 是 UB，旧实现可产出任意脉宽。
+     * 任一输入非有限 → ESC 制动脉宽（brake=1 等价）+ 转向回中，fail-closed。 */
+    if (!isfinite(throttle) || !isfinite(brake) || !isfinite(steering_rad) ||
+        !isfinite(throttle_scale) || !isfinite(steering_scale)) {
+        double scale = isfinite(throttle_scale) ? throttle_scale : 500.0;
+        if (esc_us)   *esc_us   = clamp_pulse((int)(PWM_CENTER_US - scale));
+        if (steer_us) *steer_us = PWM_CENTER_US;
+        return;
+    }
     if (e_stop) {
         esc = PWM_CENTER_US;                       /* 紧急停转：中位 */
     } else if (brake > 0.01) {
