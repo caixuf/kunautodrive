@@ -17,7 +17,7 @@ const {
   freshnessOf, presentationOf, finiteOrNull, confidenceOf, confidenceTier,
   emphasisOf, selectLabels, MAX_LABELS, boundedSample,
   rankPredictionBranches, probabilityOf, hazardLightOn, lightsMaskOf,
-  clampLabelSpeed, entityKindOf, velocityVectorOf, labelSpeedOf,
+  clampLabelSpeed, entityKindOf, velocityVectorOf, labelSpeedOf, isParked,
   labelScaleFactor, dimensionDomainOf, boundedIndices,
 } = await import('../tools/flowboard/js/vis/view/PerceptionState.js');
 const { createLabelView } = await import('../tools/flowboard/js/vis/view/LabelView.js');
@@ -783,6 +783,7 @@ function percStore(freshness) {
   eq('近处不放大', labelScaleFactor(10), 1);
   ok('40m 距离补偿放大', labelScaleFactor(40) > 2.0);
   ok('60m 补偿封顶', labelScaleFactor(60) <= 3.2);
+  ok('38m 补偿守次级可读(R4)', labelScaleFactor(38) >= 2.3);
   const midSel = selectLabels([
     { id: 1, type: 'car', x: 22, y: -3.5, speed: 7 },
     { id: 2, type: 'car', x: 30, y: 0, speed: 7 },
@@ -815,7 +816,7 @@ function percStore(freshness) {
   const egoSprite = sprites.find((sp) => sp.userData.vc4.key === 'ego');
   ok('ego 标签存在', !!egoSprite);
   eq('ego 标签无数值速度(单口径归 HUD)', egoSprite.userData.vc4.speed, null);
-  ok('ego 标签尺度', egoSprite.scale.x >= 2.85);
+  ok('ego 标签尺度收敛不压轨迹(R4)', egoSprite.scale.x >= 2.0 && egoSprite.scale.x <= 2.3);
   ok('ego 标签低净空贴车顶', egoSprite.position.y < 1.5 + 0.8);
   ok('标签 depthTest 开启防穿墙',
     sprites.every((sp) => sp.material.depthTest === true));
@@ -955,6 +956,214 @@ function percStore(freshness) {
   eq('格网只画 16 线上限内', group.userData.vc4.latticeKind, 'lane_data');
   ok('总线数有界', group.userData.vc4.lineCount <= 16 + 4);
   view.dispose();
+}
+
+
+/* ── 22. R4 工程：切入零向量/无speed/倒车/parked/kind trim ── */
+{
+  const scene = new THREE.Scene();
+  const view = createEffectView(scene);
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 7 };
+  const cutin = () => scene.children[0].userData.vc4.cutin;
+  // 零向量不回退 heading×speed 编造横向速度
+  store.entities = [{ id: 1, type: 'car', x: 10, y: 5, z: 0, heading: 0.6, speed: 9, vx: 0, vy: 0 }];
+  view.update(store, 0);
+  eq('切入零向量不回退', cutin(), 0);
+  // 无 speed 向量路径不依赖 speed
+  store.entities = [{ id: 2, type: 'car', x: 10, y: 5, z: 0, heading: 0, vx: 7, vy: -3 }];
+  view.update(store, 16);
+  eq('无speed合法向量触发切入', cutin(), 1);
+  // speed 腐蚀不压合法向量
+  store.entities = [{ id: 3, type: 'car', x: 10, y: 5, z: 0, heading: 0, speed: 'fast', vx: 7, vy: -3 }];
+  view.update(store, 32);
+  eq('speed腐蚀不压合法向量切入', cutin(), 1);
+  store.entities = [{ id: 4, type: 'car', x: 10, y: 5, z: 0, heading: 0, speed: 9999, vx: 7, vy: -3 }];
+  view.update(store, 48);
+  eq('speed越界不压合法向量切入', cutin(), 1);
+  // 倒车切入：无向量 heading×负speed 横向分量足够
+  store.entities = [{ id: 5, type: 'car', x: 10, y: 5, z: 0, heading: 0.9, speed: -4 }];
+  view.update(store, 64);
+  eq('倒车切入触发', cutin(), 1);
+  // parked 字符串类型：'false' 不误杀、布尔 true 才排除
+  store.entities = [{ id: 6, type: 'car', x: 10, y: 5, z: 0, heading: 0, speed: 7, vx: 7, vy: -3, parked: 'false' }];
+  view.update(store, 80);
+  eq("parked='false'字符串不误杀", cutin(), 1);
+  store.entities = [{ id: 7, type: 'car', x: 10, y: 5, z: 0, heading: 0, speed: 7, vx: 7, vy: -3, parked: true }];
+  view.update(store, 96);
+  eq('parked=true排除切入', cutin(), 0);
+  eq('isParked 只认布尔', isParked({ parked: 'true' }), false);
+  // kind trim/小写：' Car ' 可切入、' Ego '/' TL ' 排除
+  store.entities = [{ id: 8, type: ' Car ', x: 10, y: 5, z: 0, heading: 0, vx: 7, vy: -3 }];
+  view.update(store, 112);
+  eq("kind ' Car ' trim判读", cutin(), 1);
+  store.entities = [{ id: 9, type: ' Ego ', x: 10, y: 5, z: 0, heading: 0, vx: 7, vy: -3 }];
+  view.update(store, 128);
+  eq("kind ' Ego ' 排除", cutin(), 0);
+  ok('切入探针帧绑定', scene.children[0].userData.vc4.freshness === 'live');
+  view.dispose();
+
+  eq('entityKindOf trim小写', entityKindOf({ type: ' Truck ' }), 'truck');
+  eq('entityKindOf UNKNOWN回退kind', entityKindOf({ type: ' UNKNOWN ', kind: ' Car ' }), 'car');
+  eq('dimensionDomainOf trim', dimensionDomainOf(' Car ')[0] <= 6, true);
+}
+
+/* ── 23. R4 标签：侧滑连续/speed腐蚀/z域/屏幕避让/次级降档 ── */
+{
+  // 侧滑符号连续：along 过零时速度连续收敛不跳满幅
+  const s1 = labelSpeedOf({ heading: 0, vx: 0.1, vy: 5 });
+  const s2 = labelSpeedOf({ heading: 0, vx: -0.1, vy: 5 });
+  const s0 = labelSpeedOf({ heading: 0, vx: 0, vy: 5 });
+  ok('侧滑符号连续过零', Math.abs(s1) < 0.5 && Math.abs(s2) < 0.5
+    && s1 > 0 && s2 < 0 && s0 === 0);
+  eq('纯倒车仍满幅负号', labelSpeedOf({ heading: 0, vx: -3, vy: 0 }), -3);
+  eq('speed腐蚀让位合法向量', labelSpeedOf({ speed: 9999, heading: 0, vx: 3, vy: 0 }), 3);
+  eq('speed数字串让位合法向量', labelSpeedOf({ speed: '9', heading: 0, vx: 3, vy: 0 }), 3);
+  // z 域校验
+  const zSel = selectLabels([
+    { id: 1, type: 'car', x: 15, y: 0, z: 9999, speed: 7 },
+    { id: 2, type: 'car', x: 18, y: 4, z: 1.2, speed: 7 },
+  ], { x: 0, y: 0, z: 0 });
+  eq('标签z腐蚀置null走路高', zSel.find((c) => c.ent.id === 1).z, null);
+  eq('标签z合法保留', zSel.find((c) => c.ent.id === 2).z, 1.2);
+  // 屏幕空间避让：同方位角排队三车（世界距远、投影重叠）
+  const queue = selectLabels([
+    { id: 1, type: 'car', x: 16, y: 0, speed: 7 },
+    { id: 2, type: 'car', x: 26, y: 0.2, speed: 7 },
+    { id: 3, type: 'car', x: 38, y: 0.3, speed: 7, ai_state: 'cruise_long_state' },
+  ], { x: 0, y: 0, z: 0 });
+  ok('同方位排队标签不糊团(丢弃或错开)',
+    queue.length < 3 || queue.some((c) => c.yLift > 0
+      || Math.abs(c.xOffset) + Math.abs(c.yOffset) > 0.5));
+  const far38 = queue.find((c) => c.ent.id === 3);
+  if (far38) ok('38m次级诚实缩短', far38.secondary.length <= 7);
+  // 36-40m 次级可读档位
+  const mid = selectLabels([
+    { id: 1, type: 'car', x: 37, y: -3.5, speed: 7, ai_state: 'cruise' },
+    { id: 2, type: 'car', x: 39, y: 3.5, speed: 7, ai_state: 'follow' },
+  ], { x: 0, y: 0, z: 0 });
+  ok('36-40m全量档次级保留', mid.length === 2
+    && mid.every((c) => c.tier === 'full' && c.secondary.length > 0
+      && c.scaleFactor >= 2.2));
+}
+
+/* ── 24. R4 stale 同生共死降级标记 + 可读下限 + 预测归属 ── */
+{
+  globalThis.document = {
+    body: { dataset: {} },
+    documentElement: { clientWidth: 900 },
+    createElement: () => ({
+      width: 0, height: 0,
+      getContext: () => ({
+        beginPath() {}, roundRect() {}, rect() {}, fill() {}, stroke() {},
+        clearRect() {}, fillText() {}, strokeText() {},
+        measureText: () => ({ width: 60 }),
+      }),
+    }),
+  };
+  const scene = new THREE.Scene();
+  const view = createLabelView(scene);
+  const group = scene.children[0];
+  const store = createSceneStore();
+  store.freshness = 'stale';
+  store.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 0, height: 1.5, length: 4.6, width: 2 };
+  store.entities = [{ id: 1, type: 'car', x: 30, y: 0, z: 0, heading: 0, speed: 7, height: 1.5 }];
+  store.perceived = [];
+  view.update(store);
+  const foot = group.children.find((c) => c.name === 'vc4-ego-degraded-footprint');
+  ok('stale ego降级足迹标记可见(同生共死)', !!foot && foot.visible
+    && foot.geometry.drawRange.count === 8);
+  eq('stale探针egoDegradedMarker', group.userData.egoDegradedMarker, true);
+  eq('标签探针帧绑定freshness', group.userData.freshness, 'stale');
+  const egoSprite = group.children.find(
+    (c) => c.isSprite && c.userData.vc4 && c.userData.vc4.key === 'ego');
+  ok('900小窗ego尺度不放大压轨迹', egoSprite.scale.x <= 2.3);
+  store.freshness = 'live';
+  view.update(store);
+  eq('live足迹标记隐藏', foot.visible, false);
+  view.dispose();
+  delete globalThis.document;
+
+  // stale 框/轨迹可读下限
+  const pscene = new THREE.Scene();
+  const pview = createPerceptionView(pscene);
+  const pstore = percStore('stale');
+  pview.update(pstore, 0);
+  const brackets = pscene.children.find((o) => o.name === 'vc4-perception-brackets');
+  ok('stale角标可读下限', brackets.userData.boxOpacity >= 0.66);
+  ok('stale线框可读下限', brackets.userData.wireOpacity >= 0.60);
+  eq('感知探针帧绑定', brackets.userData.freshness, 'stale');
+  let pred = null;
+  pscene.traverse((o) => { if (o.name === 'vc4-predictions') pred = o; });
+  ok('预测归属探针', Array.isArray(pred.userData.targets));
+  pview.dispose();
+
+  const tscene = new THREE.Scene();
+  const tview = createTrajectoryView(tscene);
+  const tstore = createSceneStore();
+  tstore.freshness = 'stale';
+  tstore.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 7 };
+  tstore.trajectoryPath = [[2, 0, 7], [16, 0, 7], [32, 0.2, 7], [48, 0.4, 7]];
+  tview.update(tstore);
+  const traj = tscene.children.find((o) => o.name === 'vc4-trajectory');
+  ok('stale轨迹可读下限', traj.userData.vc4.ribbonAlphaStart >= 0.66
+    && traj.userData.vc4.ribbonAlphaEnd >= 0.34);
+  eq('轨迹探针帧绑定', traj.userData.vc4.freshness, 'stale');
+  tview.dispose();
+}
+
+/* ── 25. R4 LaneDiag 分区签名 + 继承键有界 ── */
+{
+  const scene = new THREE.Scene();
+  const view = createLaneDiagView(scene);
+  view.setVisible(true);
+  const group = scene.children[0];
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 10, y: 10, heading: 0 };
+  store.planningDebug = { ref_x: [0, 20], ref_y: [10, 10], lane_width: 3.5, n_lanes: 2 };
+  store.laneMatch = { x: 10, y: 10, lane_id: 1, offset: 0 };
+  // 同一条几何线先放格网、再挪到感知边界：分区不同必重建
+  store.roadNetwork = {
+    edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }],
+    lane_data: { e1: [{ centerline: [[0, 8], [20, 8]] }] },
+  };
+  store.perceivedLanes = { frame_id: 1, boundaries: [] };
+  view.update(store);
+  const r1 = group.userData.vc4.rebuilds;
+  store.roadNetwork = { edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }] };
+  store.perceivedLanes = { frame_id: 1, boundaries: [{ pts: [[0, 8], [20, 8]] }] };
+  view.update(store);
+  ok('线跨分区移动触发重建(分区标记)', group.userData.vc4.rebuilds > r1);
+  // 继承键有界：原型挂大量可枚举键不拖垮枚举
+  const proto = {};
+  for (let i = 0; i < 50000; i++) proto['p' + i] = [{ centerline: [[0, 12], [20, 12]] }];
+  const laneData = Object.create(proto);
+  laneData.own = [{ centerline: [[0, 9], [20, 9]] }];
+  store.roadNetwork = {
+    edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }],
+    lane_data: laneData,
+  };
+  const t0 = performance.now();
+  view.update(store);
+  const elapsed = performance.now() - t0;
+  ok(`继承键枚举有界耗时 ${elapsed.toFixed(1)}ms < 200ms`, elapsed < 200);
+  view.dispose();
+}
+
+/* ── 26. R4 满载成本 ── */
+{
+  const many = [];
+  for (let i = 0; i < 512; i++) {
+    many.push({ id: i, type: i % 7 === 0 ? 'pedestrian' : 'car',
+      x: 5 + (i % 60), y: (i % 13) - 6, z: 0, heading: 0,
+      speed: 7, vx: 7, vy: 0, confidence: 0.9 });
+  }
+  const t0 = performance.now();
+  for (let k = 0; k < 20; k++) selectLabels(many, { x: 0, y: 0, z: 0 });
+  const perCall = (performance.now() - t0) / 20;
+  ok(`满载selectLabels ${perCall.toFixed(2)}ms/次 < 8ms`, perCall < 8);
 }
 
 

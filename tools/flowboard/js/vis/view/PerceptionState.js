@@ -74,10 +74,42 @@ export function dimensionOr(v, fallback, max) {
  */
 export function entityKindOf(ent) {
   if (!ent || typeof ent !== 'object') return '';
-  const type = typeof ent.type === 'string' ? ent.type.toLowerCase() : '';
+  // trim+小写单处判读（R4）：' Car '/'UNKNOWN' 这类上游口径漂移
+  // 不许一处认一处不认；消费点禁止再读 raw type/kind。
+  const type = typeof ent.type === 'string' ? ent.type.trim().toLowerCase() : '';
   if (type && type !== 'unknown') return type;
-  const kind = typeof ent.kind === 'string' ? ent.kind.toLowerCase() : '';
+  const kind = typeof ent.kind === 'string' ? ent.kind.trim().toLowerCase() : '';
   return kind || type;
+}
+
+/** parked 只认布尔 true（R4）：'false'/'true'/1 等字符串/数字腐蚀
+ * 不许靠 truthiness 把行驶车辆误判停放、或把停放车放进切入候选。 */
+export function isParked(ent) {
+  return !!ent && ent.parked === true;
+}
+
+/**
+ * 帧绑定探针字段（R4）：各面 userData 统一挂 freshness + frameId，
+ * 截图 probe 同一次 evaluate 读横幅/HUD/各面探针做同帧对账，
+ * 不许横幅说 stale、探针是上一帧 live 的拼凑证据。
+ */
+export function frameBindingOf(store, pres) {
+  let frameId = null;
+  if (store && typeof store === 'object') {
+    for (const k of ['frame_id', 'frameId', 't_us', 'seq']) {
+      const v = store[k];
+      if (typeof v === 'number' && Number.isFinite(v)) { frameId = v; break; }
+      if (typeof v === 'string' && v.trim() !== '') { frameId = v.trim(); break; }
+    }
+  }
+  return { freshness: pres ? pres.state : 'unknown', frameId };
+}
+
+/** 可读下限（R4）：降级靠去饱和+横幅+冻结表达，框/轨迹/预测的
+ * 不透明度不许随 pres.opacity 一起沉到看不见——stale 帧仍须能
+ * 指认前车框与轨迹走向（最后已知可读，不是假活）。 */
+export function readableOpacity(base, pres, floor) {
+  return Math.max(floor, base * (pres ? pres.opacity : 1));
 }
 
 /** 速度向量域上限（m/s）：单分量与合成模长都不许超此值。 */
@@ -125,7 +157,7 @@ const DIMENSION_DOMAIN = {
   unknown: [4, 3, 8], unknown_static: [4, 3, 8], construction: [6, 4, 6],
 };
 export function dimensionDomainOf(kind) {
-  return DIMENSION_DOMAIN[String(kind || '').toLowerCase()] || [12, 4, 6];
+  return DIMENSION_DOMAIN[String(kind || '').trim().toLowerCase()] || [12, 4, 6];
 }
 
 /* ── 有界输入 ────────────────────────────────────────────────────
@@ -326,15 +358,26 @@ export function clampLabelSpeed(v) {
  */
 export function labelSpeedOf(ent) {
   if (!ent) return null;
-  const direct = clampLabelSpeed(ent.speed);
-  if (direct !== null) return direct;
+  const rawDirect = finiteOrNull(ent.speed);
+  // speed 腐蚀不压合法向量（R4）：域内 speed 优先；9999/'fast'
+  // 这类腐蚀值在有合法 vx/vy 时让位向量，无向量才钳制显示。
+  if (rawDirect !== null && rawDirect >= LABEL_SPEED_MIN
+      && rawDirect <= LABEL_SPEED_MAX) return rawDirect;
   const vel = velocityVectorOf(ent);
-  if (!vel) return null;
+  if (!vel) return clampLabelSpeed(ent.speed);
   const heading = finiteOrNull(ent.heading);
   if (heading === null || vel.speed < 1e-6) return clampLabelSpeed(vel.speed);
   const [hfx, hfy] = forwardENU(heading);
   const along = vel.vx * hfx + vel.vy * hfy;
-  return clampLabelSpeed(along < 0 ? -vel.speed : vel.speed);
+  // 侧滑符号连续（R4）：旧 along<0?-speed:+speed 在速度近垂直
+  // 航向（侧滑/横移）时符号瞬跳满幅。纵向分量占比 >=0.5 时报
+  // 全模长带符号；占比更小时线性收敛到 0，符号随 along 连续
+  // 过零，不跳变。前进/倒车纯纵向口径不变。
+  const ratio = along / vel.speed;
+  const signed = Math.abs(ratio) >= 0.5
+    ? Math.sign(ratio) * vel.speed
+    : 2 * along;
+  return clampLabelSpeed(signed);
 }
 
 /**
@@ -345,9 +388,10 @@ export function labelSpeedOf(ent) {
 export function labelScaleFactor(dist) {
   const d = finiteOrNull(dist);
   if (d === null || d <= 14) return 1;
-  // 37m 处系数约 2.0：纹理字高约占 sprite 高一半，实测旧系数
-  // 字高仅 ~11px 不可读（R3 真链图），新系数守 ~18px 字高。
-  return Math.min(3.2, (d + 11) / 24);
+  // R4 再抬一档：R3 真链 36-38m 标签次级文案在 1920 下仍糊
+  // （体验席指认），38m 系数 2.04→2.33，配合全量基尺度上调
+  // 与纹理分辨率提升守次级可读；糊团由屏幕空间避让兜底。
+  return Math.min(3.2, 1 + (d - 14) / 18);
 }
 
 function _labelPriority(ent, dist) {
@@ -361,10 +405,14 @@ function _labelPriority(ent, dist) {
 }
 
 /** 次级文本：ai_state（真实）> 类型+置信度 > 类型。截断防溢出纹理。 */
-export function labelSecondary(ent, tier) {
+export function labelSecondary(ent, tier, dist = null) {
   if (tier !== 'full') return '';
   const state = typeof ent.ai_state === 'string' ? ent.ai_state.trim() : '';
-  if (state) return state.slice(0, 10); // 纹理宽 256，防次级文本溢出
+  // 36-40m 次级可读或诚实降档（R4）：远距长次级文案缩短到
+  // 7 字内保字号，不把 10 字小字硬塞进远处标签假装可读。
+  const maxLen = (dist !== null && dist > 34) ? 7 : 10;
+  if (state) return state.length > maxLen
+    ? `${state.slice(0, maxLen - 1)}…` : state;
   const conf = confidenceOf(ent);
   const type = entityKindOf(ent);
   if (conf !== null) return `${type} ${Math.round(conf * 100)}%`.trim();
@@ -382,9 +430,17 @@ export function selectLabels(entities, ego) {
   const ex = ego ? finiteOrNull(ego.x) : null;
   const ey = ego ? finiteOrNull(ego.y) : null;
   const egoKnown = ex !== null && ey !== null;
+  const egoZ = ego ? finiteOrNull(ego.z) : null;
   const cands = [];
   const seen = new Set();
-  for (const ent of boundedSample(entities, MAX_SCAN_LABELS)) {
+  for (const item of boundedSample(entities, MAX_SCAN_LABELS)) {
+    // 包装项 {ent,_labelSource}（R4 满载成本）：LabelView 不再
+    // spread 拷贝每个实体的全部字段只为打来源标记。
+    const ent = (item && typeof item === 'object' && item.ent
+      && typeof item.ent === 'object' && item.x === undefined)
+      ? item.ent : item;
+    const labelSource = (item && item !== ent) ? item._labelSource
+      : (ent && ent._labelSource);
     if (!ent || ent.id === undefined || ent.id === null) continue;
     const type = entityKindOf(ent);
     if (!LABEL_TYPES.has(type)) continue;
@@ -406,9 +462,15 @@ export function selectLabels(entities, ego) {
       ? 'full' : 'compact';
     // 紧凑档只给速度：无速度的紧凑标签是空标签，不挂。
     if (tier === 'compact' && speed === null) continue;
+    // 标签 z 域校验（R4）：与 ego 高差 >12m 或绝对高程离谱的
+    // z 是腐蚀值，置 null 走路高回退，不许标签飘上天/埋地下。
+    let z = finiteOrNull(ent.z);
+    if (z !== null && ((egoZ !== null && Math.abs(z - egoZ) > 12)
+        || (egoZ === null && (z < -50 || z > 300)))) z = null;
     cands.push({
       ent, x, y, dist, speed, tier, vulnerable, kind: type,
-      z: finiteOrNull(ent.z),
+      _labelSource: labelSource || null,
+      z,
       height: finiteOrNull(ent.height),
       prio: _labelPriority(ent, dist),
     });
@@ -418,12 +480,31 @@ export function selectLabels(entities, ego) {
   // (kind,id) 去重挡不住，两张标签叠同一辆车。1.2m 内只留
   // 优先级高者（同距时真值候选在前，稳定排序保留真值）。
   const deduped = [];
+  // 空间网格去重（R4 满载成本）：512 候选两两 hypot 是 26 万次
+  // 开方/帧；1.2m 网格只查邻格，成本与候选密度成正比有界。
+  const grid = new Map();
   for (const c of cands) {
-    const src = c.ent._labelSource;
-    if (src && deduped.some((d) => d.ent._labelSource
-        && d.ent._labelSource !== src
-        && Math.hypot(c.x - d.x, c.y - d.y) < 1.2)) continue;
+    const src = c._labelSource;
+    let dup = false;
+    if (src) {
+      const gx = Math.floor(c.x / 1.2);
+      const gy = Math.floor(c.y / 1.2);
+      for (let ix = gx - 1; ix <= gx + 1 && !dup; ix++) {
+        for (let iy = gy - 1; iy <= gy + 1 && !dup; iy++) {
+          const cell = grid.get(`${ix},${iy}`);
+          if (!cell) continue;
+          for (const d of cell) {
+            if (d._labelSource && d._labelSource !== src
+                && Math.hypot(c.x - d.x, c.y - d.y) < 1.2) { dup = true; break; }
+          }
+        }
+      }
+    }
+    if (dup) continue;
     deduped.push(c);
+    const key = `${Math.floor(c.x / 1.2)},${Math.floor(c.y / 1.2)}`;
+    if (!grid.has(key)) grid.set(key, []);
+    grid.get(key).push(c);
   }
   cands.length = 0;
   cands.push(...deduped);
@@ -432,12 +513,38 @@ export function selectLabels(entities, ego) {
   // 不与 ego 标签在屏幕上糊成一团（世界距避让是投影重叠的缓解层）。
   const placed = [];
   const obstacles = egoKnown ? [{ x: ex, y: ey }] : [];
+  // 屏幕空间避让（R4）：世界距不近但同方位角排队的目标（同车道
+  // 前后车）投影重叠糊团，旧世界距避让看不见。按标签角宽估算
+  // 投影重叠：角距 < 两标签半角宽和即视为屏幕邻居，抬高/横移
+  // 量随距离放大（远处 0.9m 横移在屏幕上几乎不动）。
+  // 方位角差走点积 acos（坐标约定门禁禁裸 atan2 朝向计算）。
+  const angleBetween = (a, b) => {
+    const ax = a.x - ex; const ay = a.y - ey;
+    const bx = b.x - ex; const by = b.y - ey;
+    const cos = (ax * bx + ay * by)
+      / Math.max(1e-9, Math.hypot(ax, ay) * Math.hypot(bx, by));
+    return Math.acos(Math.max(-1, Math.min(1, cos)));
+  };
+  const halfAngleOf = (dist, tier) => {
+    if (dist === null) return 0;
+    const baseW = tier === 'full' ? 3.6 : 3.0;
+    const w = baseW * labelScaleFactor(dist) * 0.82;
+    return Math.atan((w / 2) / (dist + 11));
+  };
   for (const c of cands) {
     if (placed.length >= MAX_LABELS) break;
     let neighbours = 0;
+    let screenNeighbours = 0;
     for (const p of placed) {
       if (Math.hypot(c.x - p.x, c.y - p.y) < LABEL_CROWD_DIST_M) neighbours++;
+      else if (egoKnown && c.dist !== null && p.dist !== null
+          && c.dist > 6 && p.dist > 6) {
+        const da = angleBetween(c, p);
+        if (da < (halfAngleOf(c.dist, c.tier)
+            + halfAngleOf(p.dist, p.tier)) * 0.92) screenNeighbours++;
+      }
     }
+    neighbours += screenNeighbours;
     let egoNeighbour = 0;
     for (const o of obstacles) {
       if (Math.hypot(c.x - o.x, c.y - o.y) < LABEL_CROWD_DIST_M) egoNeighbour++;
@@ -457,7 +564,9 @@ export function selectLabels(entities, ego) {
       const dy = egoKnown ? c.y - ey : 0;
       const len = Math.hypot(dx, dy) || 1;
       const side = crowd % 2 === 1 ? 1 : -1;
-      const mag = Math.min(1.8, 0.9 * Math.ceil(crowd / 2));
+      const distBoost = c.dist === null ? 1
+        : Math.max(1, Math.min(2.2, (c.dist + 11) / 24));
+      const mag = Math.min(3.4, 0.9 * Math.ceil(crowd / 2) * distBoost);
       xOffset = (-dy / len) * side * mag;
       yOffset = (dx / len) * side * mag;
     }
@@ -471,11 +580,12 @@ export function selectLabels(entities, ego) {
       dist: c.dist,
       tier: c.tier,
       scaleFactor: labelScaleFactor(c.dist),
-      yLift: Math.min(crowd, 3) * 0.55,
+      yLift: Math.min(crowd, 3) * 0.55
+        * (c.dist === null ? 1 : Math.max(1, Math.min(1.8, (c.dist + 11) / 30))),
       xOffset,
       yOffset,
       speed: c.speed,
-      secondary: labelSecondary(c.ent, c.tier),
+      secondary: labelSecondary(c.ent, c.tier, c.dist),
     });
   }
   return placed;

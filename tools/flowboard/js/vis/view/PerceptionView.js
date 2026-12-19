@@ -25,13 +25,13 @@ import {
   presentationOf, finiteOr, finiteOrNull, dimensionOr,
   emphasisOf, desaturateRgb, hexToRgb01,
   boundedSample, rankPredictionBranches, entityKindOf,
-  velocityVectorOf, dimensionDomainOf,
+  velocityVectorOf, dimensionDomainOf, frameBindingOf, readableOpacity,
   MAX_SCAN_ENTITIES, MAX_SCAN_PERCEIVED, MAX_SCAN_FACILITIES,
   MAX_SCAN_PREDICTIONS, MAX_SCAN_POINTS,
 } from './PerceptionState.js';
 
 // ── 角标框几何常量（每实体 8 个三轴 L 角标：4 顶角 + 4 底角） ──
-const CORNER_LEN = 0.68; // R3 前车角标加长：28m 处仍可指认
+const CORNER_LEN = 1.05; // R4 角标再加长+随距放大：多目标框可辨
 const SEGMENTS_PER_CORNER = 3;
 const VERTS_PER_SEGMENT = 2;
 const COMPS_PER_VERT = 3;
@@ -66,10 +66,12 @@ const LIDAR_POINT_SIZE = 0.14;
 // ── 多模态预测贴地光带常量 ──
 const PRED_LIFT_M = 0.175;         // 高于全部道路标线(<=0.17m)，杜绝掠射角深度遮挡
 // 次模态概率门限在 PerceptionState.rankPredictionBranches 单处判读
-const PRIMARY_WIDTH_START = 0.38;
-const PRIMARY_WIDTH_END = 0.22;
-const SECONDARY_WIDTH_START = 0.24;
-const SECONDARY_WIDTH_END = 0.14;
+// R4 1920 预测存在感：旧宽 0.38/0.22 在真链图几乎看不见、
+// 更无法指认归属哪辆车；加宽+起点 flare 锚定目标车尾。
+const PRIMARY_WIDTH_START = 0.64;
+const PRIMARY_WIDTH_END = 0.38;
+const SECONDARY_WIDTH_START = 0.44;
+const SECONDARY_WIDTH_END = 0.26;
 const BEV_PRED_WIDTH_SCALE = 1.8;
 const MAX_PRED_VERTS = 4096;
 const MAX_PRED_INDICES = 12288;
@@ -105,7 +107,7 @@ function _createLidarSpriteTexture() {
 }
 
 function _entityDims(ent) {
-  const etype = (ent.type && ent.type !== 'unknown') ? ent.type : (ent.kind || ent.type || 'car');
+  const etype = entityKindOf(ent) || 'car'; // R4 raw kind 清除，trim/小写单处判读
   let defLen, defWid, defH;
   switch (etype) {
     case 'pedestrian':
@@ -174,8 +176,9 @@ const PERCEIVABLE_STATIC = new Set([
 ]);
 
 function _isPerceivableObstacle(ent) {
-  if (!ent || ent.type === 'ego' || ent.type === 'tl') return false;
+  if (!ent) return false;
   const k = _perceptionKind(ent);
+  if (k === 'ego' || k === 'tl') return false;
   return PERCEIVABLE_DYNAMIC.has(k) || PERCEIVABLE_STATIC.has(k);
 }
 
@@ -215,8 +218,9 @@ function _gatherPerceptionTargets(ego, store) {
         const o = out[i];
         if (Math.hypot(o.x - x, o.y - y) < dedupDistM
             && Math.abs(o.z - iz) < 2.2) {
-          if (o.type === 'unknown') {
-            if (!o.kind && (item.kind || item.type)) o.kind = item.kind || item.type;
+          if (entityKindOf(o) === 'unknown') {
+            const itemKind = entityKindOf(item);
+            if (itemKind && itemKind !== 'unknown') o.kind = itemKind;
             const ih = finiteOrNull(item.height);
             if (!(finiteOrNull(o.height) > 0) && ih !== null && ih > 0) o.height = ih;
           }
@@ -455,19 +459,31 @@ export function createPerceptionView(scene) {
     predMesh.userData.branchCount = 0;
     predMesh.userData.targetCount = 0;
     predMesh.userData.branchVerts = 0;
+    predMesh.userData.targets = [];
   }
 
-  function _findMatchedEntity(pred, store) {
-    // 有界扫描：每条预测都扫全量 entities 是 O(预测×实体)。
+  function _entityIndex(store) {
+    // 满载成本（R4）：id 索引每帧只建一次，24 条预测不再
+    // 各扫 512 实体。坐标清洗在建索引时完成。
     const entities = boundedSample(store.entities, MAX_SCAN_ENTITIES);
-    const objId = pred.object_id ?? pred.id;
-    if (objId !== undefined && objId !== null) {
-      for (let i = 0; i < entities.length; i++) {
-        const cand = entities[i];
-        if (_isPerceivableObstacle(cand) && cand.id === objId
-            && finiteOrNull(cand.x) !== null
-            && finiteOrNull(cand.y) !== null) return cand;
+    const byId = new Map();
+    for (const cand of entities) {
+      if (_isPerceivableObstacle(cand) && cand.id !== undefined
+          && cand.id !== null && finiteOrNull(cand.x) !== null
+          && finiteOrNull(cand.y) !== null && !byId.has(cand.id)) {
+        byId.set(cand.id, cand);
       }
+    }
+    return { entities, byId };
+  }
+
+  function _findMatchedEntity(pred, store, index) {
+    const entities = index ? index.entities
+      : boundedSample(store.entities, MAX_SCAN_ENTITIES);
+    const objId = pred.object_id ?? pred.id;
+    if (objId !== undefined && objId !== null && index) {
+      const hit = index.byId.get(objId);
+      if (hit) return hit;
     }
     const pwx = finiteOrNull(pred.wx);
     const pwy = finiteOrNull(pred.wy);
@@ -619,6 +635,8 @@ export function createPerceptionView(scene) {
     let targetCount = 0;
     const egoX = store.ego ? finiteOrNull(store.ego.x) : null;
     const egoY = store.ego ? finiteOrNull(store.ego.y) : null;
+    const entityIndex = _entityIndex(store);
+    const predTargets = [];
 
     // 入口有界抽样再按距排序限量 24：无界 predictions 不许先
     // 全量排序再截断。无坐标的排后面，多目标不让丝带糊成一团；
@@ -649,7 +667,7 @@ export function createPerceptionView(scene) {
         : (Array.isArray(pred.trajectories) ? pred.trajectories : null);
       if (!branches || branches.length === 0) continue;
 
-      const matchedEnt = _findMatchedEntity(pred, store);
+      const matchedEnt = _findMatchedEntity(pred, store, entityIndex);
       const predWx = finiteOrNull(pred.wx);
       const predWy = finiteOrNull(pred.wy);
       if (!matchedEnt && egoX !== null && egoY !== null
@@ -691,8 +709,20 @@ export function createPerceptionView(scene) {
         const wStart = (isPrimary ? PRIMARY_WIDTH_START : SECONDARY_WIDTH_START) * wScale;
         const wEnd = (isPrimary ? PRIMARY_WIDTH_END : SECONDARY_WIDTH_END) * wScale;
         const probTerm = probVal === null ? 0.14 : 0.28 * Math.max(0.1, probVal);
-        const alphaStart = Math.min(0.96, (isPrimary ? (0.72 + probTerm) : (0.40 + probTerm))) * pres.opacity;
-        const alphaEnd = (isPrimary ? 0.08 : 0.03) * pres.opacity;
+        // stale 可读下限（R4）：预测丝带不随 pres.opacity 沉没。
+        const alphaStart = readableOpacity(
+          Math.min(0.97, isPrimary ? (0.76 + probTerm) : (0.48 + probTerm)),
+          pres, isPrimary ? 0.62 : 0.44);
+        const alphaEnd = readableOpacity(
+          isPrimary ? 0.24 : 0.14, pres, isPrimary ? 0.18 : 0.10);
+        // 归属探针（R4）：每条丝带指认到目标 id/模态/概率，
+        // 截图 probe 能核对画面丝带属于哪辆车，不靠猜。
+        predTargets.push({
+          objectId: pred.object_id ?? pred.id ?? null,
+          matchedId: matchedEnt ? (matchedEnt.id ?? null) : null,
+          mode: String(mode), prob: probVal, primary: isPrimary,
+          verts: n * 2,
+        });
 
         const baseVert = vCursor;
         for (let i = 0; i < n; i++) {
@@ -705,6 +735,9 @@ export function createPerceptionView(scene) {
 
           const u = i / (n - 1);
           let width = wStart + (wEnd - wStart) * u;
+          // 起点 flare 锚定归属（R4）：丝带根部加宽贴目标车尾，
+          // 多目标同框时一眼看出哪条丝带从哪辆车发出。
+          if (u < 0.08) width *= 1 + 0.9 * (1 - u / 0.08);
           // 末端收尖为平滑导向箭头尖端
           if (u > 0.86) {
             const tipU = (u - 0.86) / 0.14;
@@ -767,6 +800,8 @@ export function createPerceptionView(scene) {
     predMesh.userData.branchVerts = vCursor;
     predMesh.userData.branchCount = branchCount;
     predMesh.userData.targetCount = targetCount;
+    predMesh.userData.targets = predTargets;
+    Object.assign(predMesh.userData, frameBindingOf(store, pres));
   }
 
   function _updatePointCloud(ego, entities, store, pres) {
@@ -779,7 +814,8 @@ export function createPerceptionView(scene) {
       && store.pointCloud.length > 0;
     pointMesh.userData.pointCloudSource = hasRealCloud ? 'real' : 'synthetic';
     pointMat.size = hasRealCloud ? 0.15 : 0.10;
-    pointMat.opacity = (hasRealCloud ? 0.95 : 0.62) * pres.opacity;
+    pointMat.opacity = readableOpacity(hasRealCloud ? 0.95 : 0.62,
+      pres, hasRealCloud ? 0.70 : 0.48); // stale 可读下限 R4
 
     const pushThreePt = (tx, ty, tz, r, g, b) => {
       if (pIdx >= MAX_RADAR_POINTS) return;
@@ -856,7 +892,7 @@ export function createPerceptionView(scene) {
         const faceLat = (toEgoX * normX + toEgoZ * normZ) >= 0 ? 1 : -1;
 
         const fade = Math.max(0.30, 1.0 - dist / 90) * 0.78; // 合成点整体退一档，与真实回波区分
-        const etype = ent.kind || ent.type || 'car';
+        const etype = entityKindOf(ent) || 'car'; // R4 raw kind 清除
         const isSlenderStatic = etype === 'pole' || etype === 'tree' || etype === 'bollard' ||
           etype === 'wheel_stop' || (Math.max(halfL, halfW) <= 0.65 && vehH >= 2.0);
         if (isSlenderStatic) {
@@ -967,11 +1003,13 @@ export function createPerceptionView(scene) {
     const isNight = !!(store.env && (store.env.isNight || store.env.lighting === 'night'));
     // 全层一致降级：框/线框/关联线/视场/点云同乘新鲜度透明度比。
     // live 档线框/角标立起来可辨，stale 仍按 pres 退场。
-    sweepMat.opacity = (isNight ? 0.14 : 0.22) * pres.opacity;
-    boxMat.opacity = 0.92 * pres.opacity;
-    wireMat.opacity = 0.85 * pres.opacity;
-    rayMat.opacity = 0.22 * pres.opacity;
-    sweepEdgeMat.opacity = 0.22 * pres.opacity;
+    // stale 框/轨迹可读下限（R4）：去饱和+横幅表达降级，
+    // 角标/线框不沉到指认不出前车（R3 stale 帧框几乎消失）。
+    sweepMat.opacity = readableOpacity(isNight ? 0.14 : 0.22, pres, 0.10);
+    boxMat.opacity = readableOpacity(0.98, pres, 0.66);
+    wireMat.opacity = readableOpacity(0.92, pres, 0.60);
+    rayMat.opacity = readableOpacity(0.26, pres, 0.16);
+    sweepEdgeMat.opacity = readableOpacity(0.26, pres, 0.16);
     // pointMat 透明度/点径在 _updatePointCloud 按真实/合成来源定。
 
     const entities = _gatherPerceptionTargets(ego, cleanStore);
@@ -989,6 +1027,9 @@ export function createPerceptionView(scene) {
     boxMesh.userData.perceptionMode = PERCEPTION_MODES.includes(store.perceptionMode)
       ? store.perceptionMode : 'diff';
     boxMesh.userData.nearestDist = count > 0 ? entities[0]._dist : null;
+    boxMesh.userData.boxOpacity = boxMat.opacity;
+    boxMesh.userData.wireOpacity = wireMat.opacity;
+    Object.assign(boxMesh.userData, frameBindingOf(store, pres));
 
     // 2. 角标框只给 60m 内目标（entities 按距离排序，取前缀）：
     // 远处只留完整线框一层，分级而不是全叠。线框颜色按
@@ -1090,7 +1131,9 @@ function _updateBrackets(ego, entities, count, store, positions) {
     const halfW = rawHalfW + 0.06;
 
     const minDim = Math.min(halfL * 2, halfW * 2);
-    const cl = Math.max(0.06, Math.min(CORNER_LEN, minDim * 0.32));
+    // 角标随距放大守屏幕长度（R4 多目标可辨），仍不超框边一半。
+    const cl = Math.max(0.06, Math.min(CORNER_LEN, minDim * 0.48,
+      Math.max(minDim * 0.32, dist * 0.02)));
     const clV = Math.max(0.04, Math.min(cl, vehH * 0.45));
 
     const entZ = finiteOrNull(ent.z)

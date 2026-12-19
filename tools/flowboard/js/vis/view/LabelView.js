@@ -33,17 +33,18 @@ import { makeLabelTexture } from '../utils/CanvasTextureFactory.js';
 import { SCENE } from '../theme/tokens.js';
 import {
   presentationOf, selectLabels, finiteOrNull, dimensionOr,
-  boundedSample, MAX_LABELS,
+  boundedSample, MAX_LABELS, frameBindingOf,
 } from './PerceptionState.js';
 
-const LABEL_SCALE_FULL = 3.4;
-const LABEL_SCALE_COMPACT = 2.8;
-const LABEL_SCALE_EGO = 2.9;   // ego 大一号：一眼认，不与 NPC 同档
+const LABEL_SCALE_FULL = 3.6;    // R4: 36-40m 次级可读抬一档
+const LABEL_SCALE_COMPACT = 3.0;
+const LABEL_SCALE_EGO = 2.15;   // R4 尺度收敛：ego 近相机本就大，
+                                // 旧 2.9+小窗1.3 压轨迹/前车（R3 图）
 const LABEL_LIFT_NPC = 0.72;   // NPC 标签底边距实体顶（引导线短）
 const LABEL_LIFT_EGO = 0.38;   // ego 屏幕锚定：贴车顶，不飘地平线
 const EGO_SIDE_OFFSET_M = 1.0; // ego 横移限幅（旧 1.25+高抬高飘远）
-const CANVAS_W = 256;
-const CANVAS_H = 64;
+const CANVAS_W = 320;   // R4 纹理分辨率提升，远距次级文案不糊
+const CANVAS_H = 80;
 const MAX_LEADERS = MAX_LABELS + 1; // NPC + ego
 
 // 新鲜度色调：sprite material color 乘在纹理上。live 白（原样），
@@ -119,6 +120,26 @@ export function createLabelView(scene) {
   _leaders.frustumCulled = false;
   labelGroup.add(_leaders);
 
+  // ego 降级足迹标记（R4 同生共死）：stale 首帧车辆面无最后已知
+  // 位姿会隐藏车体（V-C3 硬口径），旧 ego 标签于是浮空无归属。
+  // 非动画态在 ego 最后已知位姿画地面足迹框+标签+引导线同生
+  // 共死，显式表明「这是最后已知位置」而非假装车还在实时画面。
+  const _egoFootPos = new Float32Array(8 * 3);
+  const _egoFootGeo = new THREE.BufferGeometry();
+  _egoFootGeo.setAttribute('position',
+    new THREE.BufferAttribute(_egoFootPos, 3));
+  _egoFootGeo.setDrawRange(0, 0);
+  const _egoFootMat = new THREE.LineBasicMaterial({
+    color: SCENE.labelTintStale, transparent: true, opacity: 0.92,
+    depthTest: true, depthWrite: false,
+  });
+  const _egoFootprint = new THREE.LineSegments(_egoFootGeo, _egoFootMat);
+  _egoFootprint.name = 'vc4-ego-degraded-footprint';
+  _egoFootprint.renderOrder = 28;
+  _egoFootprint.frustumCulled = false;
+  _egoFootprint.visible = false;
+  labelGroup.add(_egoFootprint);
+
   function _ensureLabel(key, speed, secondary, primaryText = null) {
     // 速度量化到 0.5 m/s 再换纹理，避免每帧重建 canvas。
     // primaryText 非空时主文案替代速度（ego 标签速度单口径归 HUD）。
@@ -127,7 +148,7 @@ export function createLabelView(scene) {
     let entry = _labelMap.get(key);
     if (!entry) {
       const tex = makeLabelTexture(speedKey, secondary,
-        { width: CANVAS_W, height: CANVAS_H, noCache: true, primaryText, fontSize: 32 });
+        { width: CANVAS_W, height: CANVAS_H, noCache: true, primaryText, fontSize: 40 });
       const sprite = _createLabelSprite(tex);
       labelGroup.add(sprite);
       let backing = null;
@@ -144,7 +165,7 @@ export function createLabelView(scene) {
     } else if (entry.textKey !== textKey) {
       const old = entry.sprite.material.map;
       entry.sprite.material.map = makeLabelTexture(speedKey, secondary,
-        { width: CANVAS_W, height: CANVAS_H, noCache: true, primaryText, fontSize: 32 });
+        { width: CANVAS_W, height: CANVAS_H, noCache: true, primaryText, fontSize: 40 });
       entry.sprite.material.needsUpdate = true;
       if (old) old.dispose();
       entry.textKey = textKey;
@@ -168,6 +189,9 @@ export function createLabelView(scene) {
   function _clearAll() {
     for (const key of Array.from(_labelMap.keys())) _removeLabel(key);
     _leaderGeo.setDrawRange(0, 0);
+    _egoFootprint.visible = false;
+    _egoFootGeo.setDrawRange(0, 0);
+    labelGroup.userData.egoDegradedMarker = false;
     labelGroup.userData.labelCount = 0;
     labelGroup.userData.npcLabelCount = 0;
     labelGroup.userData.egoLabel = false;
@@ -175,12 +199,14 @@ export function createLabelView(scene) {
   }
 
   // 小窗放大一档：900px 级窗口下标签像素数先天不足，世界尺度补偿。
-  function _viewportScale() {
+  function _viewportScale(isEgo = false) {
     if (typeof document !== 'undefined' && document.documentElement
         && typeof document.documentElement.clientWidth === 'number'
         && document.documentElement.clientWidth > 0
         && document.documentElement.clientWidth < 1100) {
-      return 1.3;
+      // ego 近相机小窗不放大（R4：900 下旧 1.3 倍压轨迹）；
+      // NPC 远距小窗仍补偿一档但收敛到 1.18 防糊团。
+      return isEgo ? 1 : 1.18;
     }
     return 1;
   }
@@ -190,7 +216,7 @@ export function createLabelView(scene) {
    * offset 为世界 ENU 横移（拥挤错开 / ego 归属错开）。
    * 返回引导线端点 [labelX,labelY,labelZ, anchorX,anchorY,anchorZ]。
    */
-  function _place(entry, x, y, z, height, yLift, xOffset, yOffset, scale, pres, lift = LABEL_LIFT_NPC) {
+  function _place(entry, x, y, z, height, yLift, xOffset, yOffset, scale, pres, lift = LABEL_LIFT_NPC, isEgo = false) {
     const [tx, ty, tz] = worldToThree(x + xOffset, y + yOffset, z);
     const [ax, ay, az] = worldToThree(x, y, z);
     // 挂在实体真实高度上方（行人低、卡车高），缺失时回退 1.5m 车高。
@@ -198,7 +224,7 @@ export function createLabelView(scene) {
     // 标签投影到地平线贴前车（R2 图实证），ego 限幅 0.38、NPC 0.72。
     const h = dimensionOr(height, 1.5, 6);
     const labelY = ty + h + lift + yLift;
-    const s = scale * _viewportScale();
+    const s = scale * _viewportScale(isEgo);
     entry.sprite.position.set(tx, labelY, tz);
     entry.sprite.scale.set(s, s * (CANVAS_H / CANVAS_W), 1);
     entry.sprite.material.color.setHex(TINT_BY_STATE[pres.state]);
@@ -246,29 +272,69 @@ export function createLabelView(scene) {
         offX = fy * EGO_SIDE_OFFSET_M;   // 右侧法向（ENU）
         offY = -fx * EGO_SIDE_OFFSET_M;
       }
-      const egoZ = finiteOrNull(ego.z)
-        ?? roadHeightAt(store, egoX, egoY, undefined);
+      // ego z 域校验（R4）：腐蚀高程不许标签飘天/埋地，走路高。
+      const roadZ = roadHeightAt(store, egoX, egoY, undefined);
+      const egoZRaw = finiteOrNull(ego.z);
+      const egoZ = (egoZRaw !== null && egoZRaw >= -50 && egoZRaw <= 300
+        && Math.abs(egoZRaw - roadZ) <= 12) ? egoZRaw : roadZ;
       leaderEnds.push(_place(entry, egoX, egoY,
         egoZ, ego.height, 0, offX, offY,
-        LABEL_SCALE_EGO, pres, LABEL_LIFT_EGO));
+        LABEL_SCALE_EGO, pres, LABEL_LIFT_EGO, true));
+      // 降级足迹与标签同生共死（见创建处注释）。
+      const degraded = !pres.animate;
+      _egoFootprint.visible = degraded;
+      if (degraded) {
+        const halfL = dimensionOr(ego.length, 4.6, 6.5) * 0.5;
+        const halfW = dimensionOr(ego.width, 2.0, 3.0) * 0.5;
+        const [hfx, hfy] = heading !== null
+          ? forwardENU(heading) : [1, 0];
+        const corners = [
+          [halfL, -halfW], [halfL, halfW],
+          [-halfL, halfW], [-halfL, -halfW],
+        ].map(([fo, ro]) => worldToThree(
+          egoX + fo * hfx - ro * hfy,
+          egoY + fo * hfy + ro * hfx, egoZ + 0.14));
+        const order = [0, 1, 1, 2, 2, 3, 3, 0];
+        order.forEach((ci, i) => {
+          _egoFootPos[i * 3] = corners[ci][0];
+          _egoFootPos[i * 3 + 1] = corners[ci][1];
+          _egoFootPos[i * 3 + 2] = corners[ci][2];
+        });
+        _egoFootGeo.attributes.position.needsUpdate = true;
+        _egoFootGeo.setDrawRange(0, 8);
+        _egoFootMat.color.setHex(TINT_BY_STATE[pres.state]);
+        _egoFootMat.opacity = 0.92;
+      } else {
+        _egoFootGeo.setDrawRange(0, 0);
+      }
+      labelGroup.userData.egoDegradedMarker = degraded;
       if (entry.backing) {
         entry.backing.material.color.setHex(SCENE.labelEgoBacking);
       }
       entry.sprite.userData.vc4 = {
         key: 'ego', speed: null, secondary: egoSecondary,
         dist: 0, tier: 'ego', scale: entry.sprite.scale.x,
+        degradedMarker: !pres.animate,
       };
       probeLabels.push(entry.sprite.userData.vc4);
     }
 
+    if (!active.has('ego')) {
+      _egoFootprint.visible = false;
+      _egoFootGeo.setDrawRange(0, 0);
+      labelGroup.userData.egoDegradedMarker = false;
+    }
     // 候选 = 真值 entities 优先 + 感知 perceived 补位（有界抽样后
     // 交 selectLabels 去重/限量/避让）；感知目标同样有标签可读，
     // 与感知框计数口径对得上。
+    // 包装项打来源（R4 满载成本）：不再 spread 拷贝全部字段。
     const candidates = [
       ...boundedSample(store.entities, 384)
-        .map((e) => (e && typeof e === 'object' ? { ...e, _labelSource: 'gt' } : e)),
+        .map((e) => (e && typeof e === 'object'
+          ? { ent: e, _labelSource: 'gt' } : e)),
       ...boundedSample(store.perceived, 128)
-        .map((e) => (e && typeof e === 'object' ? { ...e, _labelSource: 'perceived' } : e)),
+        .map((e) => (e && typeof e === 'object'
+          ? { ent: e, _labelSource: 'perceived' } : e)),
     ];
     let npcCount = 0;
     for (const sel of selectLabels(candidates, ego)) {
@@ -301,6 +367,7 @@ export function createLabelView(scene) {
     labelGroup.userData.npcLabelCount = npcCount;
     labelGroup.userData.egoLabel = active.has('ego');
     labelGroup.userData.labels = probeLabels;
+    Object.assign(labelGroup.userData, frameBindingOf(store, pres));
 
     for (const key of Array.from(_labelMap.keys())) {
       if (!active.has(key)) _removeLabel(key);
@@ -322,6 +389,9 @@ export function createLabelView(scene) {
 
   function dispose() {
     _clearAll();
+    labelGroup.remove(_egoFootprint);
+    _egoFootGeo.dispose();
+    _egoFootMat.dispose();
     labelGroup.remove(_leaders);
     _leaderGeo.dispose();
     _leaderMat.dispose();

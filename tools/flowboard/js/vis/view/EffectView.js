@@ -27,7 +27,8 @@ import { SCENE } from '../theme/tokens.js';
 import {
   presentationOf, finiteOr, finiteOrNull, dimensionOr,
   desaturateRgb, hexToRgb01, boundedSample, hazardLightOn,
-  velocityVectorOf, entityKindOf, MAX_SCAN_ENTITIES,
+  velocityVectorOf, entityKindOf, isParked, frameBindingOf,
+  MAX_SCAN_ENTITIES,
 } from './PerceptionState.js';
 
 const BRAKE_THRESHOLD = 0.5;
@@ -282,13 +283,13 @@ export function createEffectView(scene) {
     const entities = boundedSample(store.entities, MAX_SCAN_ENTITIES);
     for (let i = 0; i < entities.length; i++) {
       const ent = entities[i];
-      if (!ent || ent.type === 'ego' || ent.type === 'tl' || ent.parked) continue;
+      // kind 单处判读 + parked 只认布尔 true（R4）：raw type
+      // ' Ego ' 不漏、parked='false' 字符串不误杀行驶车辆。
+      const kind = entityKindOf(ent);
+      if (!ent || kind === 'ego' || kind === 'tl' || isParked(ent)) continue;
       const entX = finiteOrNull(ent.x);
       const entY = finiteOrNull(ent.y);
       if (entX === null || entY === null) continue;
-      if (entityKindOf(ent) === 'ego' || entityKindOf(ent) === 'tl') continue;
-      const speed = finiteOrNull(ent.speed);
-      if (speed === null || speed < 0.5 || speed > 80) continue;
       const dist = distanceENU(ego.x, ego.y, entX, entY);
       if (!Number.isFinite(dist) || dist > CUTIN_MAX_DIST_M) continue;
       // vx/vy 域校验（R3）：向量字段只要出现就必须过域——半缺失/
@@ -301,14 +302,22 @@ export function createEffectView(scene) {
       if (hasVelField && !vel) continue;
       let entHeading = finiteOrNull(ent.heading);
       let vx; let vy;
-      if (vel && vel.speed > 1e-3) {
+      if (vel) {
+        // 向量路径不依赖 speed（R4）：无 speed/ speed 腐蚀的
+        // 感知目标凭合法 vx/vy 判切入；零向量是真实静止证据，
+        // 不许回退 heading×speed 编造横向速度（零向量不回退）。
         vx = vel.vx; vy = vel.vy;
+        if (vel.speed <= 1e-3) continue;
         if (entHeading === null) {
           // 朝向由真实速度向量导出（非编造）：警示翼贴车侧方向。
           entHeading = headingBetweenPoints(0, 0, vx, vy);
         }
       } else {
-        if (entHeading === null) continue;
+        // 无向量才 heading×speed；倒车切入（R4）：负 speed 是
+        // 真实倒车证据，域 [-30,-0.5]∪[0.5,80]，不许按前进编造。
+        const speed = finiteOrNull(ent.speed);
+        if (entHeading === null || speed === null
+            || Math.abs(speed) < 0.5 || speed > 80 || speed < -30) continue;
         const [hfx, hfy] = forwardENU(entHeading);
         vx = hfx * speed; vy = hfy * speed;
       }
@@ -416,7 +425,10 @@ export function createEffectView(scene) {
       brake: brakeGlow.visible,
       hazard: hazardFlash.visible,
       cutin: cutinPool.filter((slot) => slot.mesh.visible).length,
+      cutinIds: cutinPool.filter((slot) => slot.mesh.visible)
+        .map((slot) => slot.id),
       wake: wakeGroup.visible,
+      ...frameBindingOf(store, pres),
     };
   }
 

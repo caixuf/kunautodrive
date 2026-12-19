@@ -18,7 +18,7 @@ import { roadHeightAt } from '../math/RoadHeight.js';
 import { VEHICLE_GROUND_Y } from './VehicleView.js';
 import {
   presentationOf, finiteOrNull, desaturateRgb,
-  boundedSample, MAX_SCAN_TRAJECTORY,
+  boundedSample, MAX_SCAN_TRAJECTORY, frameBindingOf, readableOpacity,
 } from './PerceptionState.js';
 
 const TRAJ_GROUND_OFFSET = 0.08;  // 光带相对车辆贴地高度(0.10m)抬高至 0.18m，稳居路面与全部标线(<=0.17m)之上
@@ -28,25 +28,26 @@ const MAX_RENDER_POINTS = MAX_PLAN_POINTS * SPLINE_SUBDIV;
 
 /* ── 三层光带参数 ── */
 // 外层辉光（加法混合，柔和蓝光）
-const OUTER_WIDTH_START = 2.2;
-const OUTER_WIDTH_END   = 0.18;
-const OUTER_ALPHA       = 0.16;
+const OUTER_WIDTH_START = 2.6;
+const OUTER_WIDTH_END   = 0.30;
+const OUTER_ALPHA       = 0.22;
 // 主体光带（2026-08：远端不归零 —— 旧值 END=0.04/0.0 远端完全消失，
 // 轨迹只显示车头一段 + 流动亮点 → 观感"点点"。全程可见的连续轨迹线）
-const RIBBON_WIDTH_START = 0.62;
-const RIBBON_WIDTH_END   = 0.16;
-const RIBBON_ALPHA_START = 0.92;
-const RIBBON_ALPHA_END   = 0.38;
+// R4 1920 存在感：R3 真链图轨迹只剩一根细线无法指认走向，
+const RIBBON_WIDTH_START = 0.95;
+const RIBBON_WIDTH_END   = 0.34;
+const RIBBON_ALPHA_START = 0.94;
+const RIBBON_ALPHA_END   = 0.46;
 // 内亮核心线（细线，车头最亮，远端保持可见）
-const CORE_WIDTH_START = 0.14;
-const CORE_WIDTH_END   = 0.05;
+const CORE_WIDTH_START = 0.22;
+const CORE_WIDTH_END   = 0.10;
 const CORE_ALPHA_START = 1.0;
-const CORE_ALPHA_END   = 0.42;
+const CORE_ALPHA_END   = 0.50;
 
 /* 流动高亮条 */
 const FLOW_SPEED       = 12;             // m/s，流动速度
 const FLOW_SEG_LEN     = 3.0;            // 高亮段长度
-const FLOW_WIDTH       = 0.68;           // 高亮段宽度（相对主光带放大约1.1x）
+const FLOW_WIDTH       = 0.98;           // 高亮段宽度（相对主光带放大约1.1x）
 const FLOW_ALPHA       = 0.56;
 
 /* BEV（正交俯视）下的视觉补偿。
@@ -383,7 +384,9 @@ export function createTrajectoryView(scene) {
 
     /* 低档仅跳过 2.2m 宽幅外层辉光（减少软件 WebGL 像素填充压力），保留主体光带 + 内亮核心 + 流动脉冲；
      * 仅超低档（ultra）精简为单层主体光带。 */
-    const skipOuter = store.perfTier === 'low' || store.perfTier === 'ultra' || !pres.animate;
+    const skipOuter = store.perfTier === 'low' || store.perfTier === 'ultra';
+    // stale 不撤外辉光（R4 可读下限）：降级靠去饱和/冻结流光/
+    // 横幅表达，轨迹本体保留可指认亮度。
     const skipCoreAndFlow = store.perfTier === 'ultra';
 
     if (!ego || !Array.isArray(trajPath) || trajPath.length < 2) {
@@ -424,8 +427,13 @@ export function createTrajectoryView(scene) {
     const points = _buildSmoothPoints(activePath, ego, store);
     if (points.length < 2) { clear(); return; }
     // 探针绑定（R3）：轨迹点数挂 group.userData 供截图核对。
+    const ribbonAlphaStart = readableOpacity(RIBBON_ALPHA_START, pres, 0.66);
+    const ribbonAlphaEnd = readableOpacity(RIBBON_ALPHA_END, pres, 0.34);
     group.userData.vc4 = {
       pointCount: cleanPath.length, renderPoints: points.length,
+      lengthM: points.length ? points[points.length - 1].dist : 0,
+      ribbonAlphaStart, ribbonAlphaEnd,
+      ...frameBindingOf(store, pres),
     };
 
     if (pres.saturation < 1) {
@@ -438,13 +446,13 @@ export function createTrajectoryView(scene) {
 
     /* 2. 外层辉光（固定色，加法混合） */
     if (!skipOuter) {
-      _fillRibbon(outerGeo, points, OUTER_WIDTH_START, OUTER_WIDTH_END, OUTER_ALPHA, 0, false, fixedColor, undefined, wScale);
+      _fillRibbon(outerGeo, points, OUTER_WIDTH_START, OUTER_WIDTH_END, readableOpacity(OUTER_ALPHA, pres, 0.10), 0, false, fixedColor, undefined, wScale);
     } else {
       outerGeo.setDrawRange(0, 0);
     }
 
     /* 3. 主体光带（逐点颜色，平滑色彩过渡） */
-    _fillRibbon(ribbonGeo, points, RIBBON_WIDTH_START, RIBBON_WIDTH_END, RIBBON_ALPHA_START * pres.opacity, RIBBON_ALPHA_END * pres.opacity, true, fixedColor, undefined, wScale);
+    _fillRibbon(ribbonGeo, points, RIBBON_WIDTH_START, RIBBON_WIDTH_END, ribbonAlphaStart, ribbonAlphaEnd, true, fixedColor, undefined, wScale);
 
     /* 4. 内亮核心（白色偏基础色，加法混合） */
     const coreColor = [
@@ -453,7 +461,7 @@ export function createTrajectoryView(scene) {
       Math.min(1, fixedColor[2] * 0.4 + 0.6),
     ];
     if (!skipCoreAndFlow) {
-      _fillRibbon(coreGeo, points, CORE_WIDTH_START, CORE_WIDTH_END, CORE_ALPHA_START * pres.opacity, CORE_ALPHA_END * pres.opacity, false, coreColor, undefined, wScale);
+      _fillRibbon(coreGeo, points, CORE_WIDTH_START, CORE_WIDTH_END, readableOpacity(CORE_ALPHA_START, pres, 0.72), readableOpacity(CORE_ALPHA_END, pres, 0.36), false, coreColor, undefined, wScale);
     } else {
       coreGeo.setDrawRange(0, 0);
     }

@@ -27,7 +27,7 @@ import {
 import { LANE_DIAG } from '../theme/tokens.js';
 import {
   presentationOf, finiteOr, finiteOrNull, desaturateRgb, hexToRgb01,
-  boundedSample, boundedIndices,
+  boundedSample, boundedIndices, frameBindingOf,
 } from './PerceptionState.js';
 
 const LINE_LIFT = 0.19;   // 高于路面(0.10m)与全部标线(<=0.17m)，避免诊断线被道路遮挡
@@ -142,14 +142,27 @@ export function createLaneDiagView(scene) {
     return n;
   }
 
-  /** 全点哈希：画出节点的每一点都混入（量化 1mm），无效点记标记。 */
+  /** 分区标记混入（R4）：签名各分区（参考线/格网/中心线/边界）
+   * 与每条线之间混入不可与坐标值混淆的标记+计数——旧单累加器
+   * 下一条线从格网挪到边界（颜色/线型不同）哈希不变、不重建。 */
+  function _mixTag(h, tag, count) {
+    h = (Math.imul(h, 131) + tag) | 0;
+    h = (Math.imul(h, 131) + (count | 0)) | 0;
+    h = (Math.imul(h, 131) ^ 1540483477) | 0; // 哈希混入常数（非颜色）
+    return h;
+  }
+
+  /** 全点哈希：画出节点的每一点都混入（量化 1mm）；无效点先混
+   * 标记再混哨兵，不与真实坐标 7.919/104.729 撞值。 */
   function _hashNodes(nodes, h) {
-    h = (Math.imul(h, 31) + nodes.length) | 0;
+    h = _mixTag(h, 977, nodes.length);
     for (const pt of nodes) {
       const x = Array.isArray(pt) ? finiteOrNull(pt[0]) : null;
       const y = Array.isArray(pt) ? finiteOrNull(pt[1]) : null;
-      h = (Math.imul(h, 31) + (x === null ? 7919 : Math.round(x * 1000))) | 0;
-      h = (Math.imul(h, 31) + (y === null ? 104729 : Math.round(y * 1000))) | 0;
+      h = _mixTag(h, x === null ? 7919 : 17, 0);
+      h = (Math.imul(h, 31) + (x === null ? 0 : Math.round(x * 1000))) | 0;
+      h = _mixTag(h, y === null ? 104729 : 23, 0);
+      h = (Math.imul(h, 31) + (y === null ? 0 : Math.round(y * 1000))) | 0;
     }
     return h;
   }
@@ -164,11 +177,15 @@ export function createLaneDiagView(scene) {
     const laneData = roadNetwork && roadNetwork.lane_data;
     const lines = [];
     if (laneData && typeof laneData === 'object') {
+      // 继承键有界枚举（R4）：for-in 会枚举原型链可枚举键，
+      // 旧实现只对自有键计数，原型上挂 200k 继承键时整表
+      // 枚举无界。每枚举一键（自有/继承）都计数、到限即停，
+      // 总枚举量恒 <= MAX_SCAN_KEYS。
       let keysSeen = 0;
       for (const key in laneData) {
         if (keysSeen >= MAX_SCAN_KEYS || lines.length >= MAX_LINES) break;
-        if (!Object.prototype.hasOwnProperty.call(laneData, key)) continue;
         keysSeen++;
+        if (!Object.prototype.hasOwnProperty.call(laneData, key)) continue;
         const lanes = laneData[key];
         if (!Array.isArray(lanes)) continue;
         const scan = Math.min(lanes.length, MAX_SCAN_LANES);
@@ -277,6 +294,7 @@ export function createLaneDiagView(scene) {
       boundaryCount: collected.boundaries.length,
       hasRef: !!collected.refNodes,
       rebuilds: (group.userData.vc4 ? group.userData.vc4.rebuilds : 0) + 1,
+      ...frameBindingOf(store, pres),
     };
   }
 
@@ -290,15 +308,31 @@ export function createLaneDiagView(scene) {
     const lm = store.laneMatch || {};
     const pl = store.perceivedLanes || null;
     let h = 17;
+    // 分区标记（R4）：每区先混标记+线数、每线再混序号标记，
+    // 线在分区间移动/分区内重排都必变签名触发重建。
+    h = _mixTag(h, 101, collected.refNodes ? 1 : 0);
     if (collected.refNodes) h = _hashNodes(collected.refNodes, h);
     const lattice = collected.lattice;
-    for (const nodes of lattice.lines) h = _hashNodes(nodes, h);
+    h = _mixTag(h, 202, lattice.lines.length);
+    lattice.lines.forEach((nodes, i) => {
+      h = _mixTag(h, 500 + i, nodes.length);
+      h = _hashNodes(nodes, h);
+    });
+    h = _mixTag(h, 303, lattice.centerNodes ? 1 : 0);
     if (lattice.centerNodes) h = _hashNodes(lattice.centerNodes, h);
-    for (const nodes of collected.boundaries) h = _hashNodes(nodes, h);
+    h = _mixTag(h, 404, collected.boundaries.length);
+    collected.boundaries.forEach((nodes, i) => {
+      h = _mixTag(h, 700 + i, nodes.length);
+      h = _hashNodes(nodes, h);
+    });
     const heading = finiteOrNull(store.ego && store.ego.heading);
     const frameId = pl ? pl.frame_id : null;
     const frameMissing = !!pl
       && (frameId === null || frameId === undefined || frameId === '');
+    // 字符串字段类型+长度前缀编码（R4）：lane_id/frame_id/
+    // roadHash 含 '|' 时旧 join 分区可被伪造碰撞。
+    const enc = (v) => (v === null || v === undefined)
+      ? 'null' : `${typeof v}:${String(v).length}:${String(v)}`;
     return [
       pres.state, h, lattice.kind,
       lattice.nLanes ?? 'na', lattice.laneW ?? 'na',
@@ -306,10 +340,10 @@ export function createLaneDiagView(scene) {
       finiteOr(pd.target_lane_offset, 'na'), finiteOr(pd.ego_d, 'na'),
       finiteOr(pd.lane_width, 'na'), finiteOr(pd.n_lanes, 'na'),
       heading === null ? 'na' : heading.toFixed(3),
-      lm.lane_id, finiteOr(lm.offset, 'na'),
+      enc(lm.lane_id), finiteOr(lm.offset, 'na'),
       finiteOr(lm.x, 'na'), finiteOr(lm.y, 'na'),
-      frameMissing ? `noframe:${++_missingFrameTick}` : frameId,
-      store.roadHash,
+      frameMissing ? `noframe:${++_missingFrameTick}` : enc(frameId),
+      enc(store.roadHash),
     ].join('|');
   }
 
