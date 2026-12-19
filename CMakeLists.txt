@@ -1145,7 +1145,8 @@ target_include_directories(test_modules PRIVATE ${GEN_DIR})
 add_test(NAME unit_tests COMMAND test_modules)
 
 add_executable(test_scheduler_overload tests/test_scheduler_overload.c)
-target_link_libraries(test_scheduler_overload flowengine_core)
+# node_start_managed (dual-driver regression) pulls node_plugin.o -> transport -> net_transport in scheduler_cpp
+target_link_libraries(test_scheduler_overload flowengine_core scheduler_cpp)
 add_test(NAME scheduler_overload_tests COMMAND test_scheduler_overload)
 set_tests_properties(unit_tests PROPERTIES TIMEOUT 10)
 

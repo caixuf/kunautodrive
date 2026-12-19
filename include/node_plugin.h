@@ -62,12 +62,20 @@ typedef struct TaskBase          TaskBase;
  *
  * 每次 NodePlugin 结构体布局或生命周期契约发生不兼容变更时，递增此宏。
  *
- * v2 (current): 在结构体末尾追加 `TaskBase* taskbase` 字段，启用"托管模式"
- * （node_start_managed）。追加尾部字段对仅访问旧字段的 launcher 透明；新字段
- * 由 node_start_managed() 在 api_version>=2 且 taskbase!=NULL 时才解引用，
- * 因此 v1 插件（taskbase 未设置）仍可被加载并按旧路径自管线程。
+ * v2: 在结构体末尾追加 `TaskBase* taskbase` 字段，启用"托管模式"
+ * （node_start_managed）。
+ * v3 (current, 2026-12-18 ② R2): TaskBase 尾部追加 magic/ABI 握手、
+ * 驱动所有权与 dispatch lease 字段，布局与 v2 不兼容。v2 插件
+ * 嵌入的 TaskBase 尺寸更小，宿主解引用新字段即越界，故 launcher
+ * 拒绝 api_version==2（须按新头文件重编）；api_version==0 的
+ * 旧插件仍可加载自管线程，但其 taskbase 永不被宿主解引用，
+ * node_start_managed 对非当前版一律显式拒绝。TaskBase 本身另有
+ * magic/abi_version/struct_size 握手（TASK_BASE_ABI_VERSION）。
+ * v4 (current, 2026-12-18 ② R3): TaskBase 尾部追加 destroy/
+ * initialize claim 字段，布局与 v3 不兼容，launcher 拒绝
+ * api_version==3（须按新头文件重编）；其余口径同 v3。
  */
-#define NODE_PLUGIN_API_VERSION 2u
+#define NODE_PLUGIN_API_VERSION 4u
 
 /* ── 节点插件描述符 ──────────────────────────────────────────── */
 
@@ -127,7 +135,8 @@ typedef struct NodePlugin {
      * 反射式状态机）。节点无需再 pthread_create 自建线程。
      *
      * ABI 规则: 此字段为 v2 追加字段。node_start_managed() 仅在
-     * api_version>=2 且 taskbase!=NULL 时解引用；旧插件保持 NULL 即可。
+     * api_version==NODE_PLUGIN_API_VERSION 且 taskbase!=NULL 时
+     * 解引用；旧插件保持 NULL 并按自管路径运行。
      */
     TaskBase* taskbase;
 
@@ -157,9 +166,14 @@ typedef NodePlugin* (*NodeGetPluginFn)(void);
  * 以"托管模式"启动节点：把 plugin->taskbase 注册到调度器并启动其工作线程。
  *
  * 内部等价于：
- *   scheduler_register_task(sched, plugin->taskbase, plugin->name);
+ *   scheduler_register_task_ex(sched, plugin->taskbase, plugin->name,
+ *                              SCHEDULER_DRIVE_OBSERVE);
  *   task_start(plugin->taskbase);     // 真正派生 pthread 跑 vtable->execute()
  *   scheduler_start(sched);           // 翻开调度器运行标志（幂等）
+ *
+ * 驱动所有权：托管任务 execute 只由自有线程跑，调度器注册为
+ * OBSERVE（choreo 唤醒/统计），worker 永不派发它，杜绝双驱动。
+ * 任一步失败回滚注销，不留半注册 entry。
  *
  * 说明：
  *   - scheduler_start() 本身只置位不建线程；真正执行节点主循环的线程来自
