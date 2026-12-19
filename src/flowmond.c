@@ -321,7 +321,12 @@ int main(int argc, char** argv) {
     char html_path[512] = "";
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: flowmond [--port 8800] [--bind 127.0.0.1] "
+                   "[--config monitor.json] [--html-path PATH]\n");
+            return 0;
+        }
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)
             port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc)
             config_file = argv[++i];
@@ -331,6 +336,15 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
             /* Consumed by monitor_server via FLOWMOND_BIND_ADDR. */
             setenv("FLOWMOND_BIND_ADDR", argv[++i], 1);
+        }
+        else {
+            /* 未知参数 fail-closed：旧行为静默忽略，--help
+             * 会直接拉起守护进程占住 8800（2026-12-19 合并波清出三只
+             * 孤儿残留），拼错参数也静默按默认端口跑。 */
+            fprintf(stderr, "flowmond: unknown argument: %s\n"
+                    "Usage: flowmond [--port 8800] [--bind 127.0.0.1] "
+                    "[--config monitor.json] [--html-path PATH]\n", argv[i]);
+            return 2;
         }
     }
 
