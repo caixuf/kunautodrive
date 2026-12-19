@@ -1245,6 +1245,10 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
             snprintf(key, sizeof key, "ot%d", i);
             cJSON* jt = cJSON_GetObjectItem(root, key);
             if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy)) continue;
+            /* 并发回调下 truth_obs_count 可被推过上界（2026-12-19
+             * 合并波 UBSAN --multi 实测 idx=64 写穿 [64] 数组）：
+             * 写前硬界，超额真值障碍丢弃不写穿。 */
+            if (g.truth_obs_count >= g.kMaxTruthObs) break;
             const int idx = g.truth_obs_count;
             g.truth_obs_x[idx] = jx->valuedouble;
             g.truth_obs_y[idx] = jy->valuedouble;
