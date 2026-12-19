@@ -33,6 +33,8 @@ import { createGroundView } from '../tools/flowboard/js/vis/view/GroundView.js';
 import { createRoadView } from '../tools/flowboard/js/vis/view/RoadView.js';
 import { createConstructionView } from '../tools/flowboard/js/vis/view/ConstructionView.js';
 import { groundSegmentCount } from '../tools/flowboard/js/vis/view/GroundView.js';
+import { signTextLayout } from '../tools/flowboard/js/vis/utils/CanvasTextureFactory.js';
+import { SCENE } from '../tools/flowboard/js/vis/theme/tokens.js';
 
 console.log('=== V-C2/V-C5/V-C6 程序化材质 ===\n');
 
@@ -1008,11 +1010,11 @@ function sharedAssetInScene(scene) {
   };
   const redHalos = halos();
   ok('信号灯红相位 halo 恰一亮（' + redHalos.join(',') + '）',
-    redHalos.filter((v) => v > 0.3).length === 1);
+    redHalos.filter((v) => v > 0.2).length === 1);
   tl.update(tlEnt('green'));
   const greenHalos = halos();
   ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
-    greenHalos.filter((v) => v > 0.3).length === 1
+    greenHalos.filter((v) => v > 0.2).length === 1
     && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
   {
     // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内，背面不漏光
@@ -1122,6 +1124,131 @@ function sharedAssetInScene(scene) {
   rf2.update({ ...rfStore, roadHash: 'b' }, 32);
   ok('RoadFacility clear 后重建标线恢复',
     countMeshes(rfScene2) > 0 && rf2.getStats().marks > 20);
+}
+
+// ── R6 必须改回归 ──
+{
+  const countsOf = (scene) => {
+    const out = {};
+    scene.traverse((o) => { if (o.isInstancedMesh) out[o.name] = o.count; });
+    return out;
+  };
+  const hw = { edges: [{ id: 0, type: 'highway', name: 'highway', lanes: 4,
+    lane_width: 3.5, nodes: [[0, 0, 0], [600, 0, 0]] }] };
+  // 工程1：全空串权威数据回退自动护栏（旧 Number('')=0 原点假护栏）
+  const emptyScene = new THREE.Scene();
+  createBarrierView(emptyScene).build(hw, { barriers: {
+    posts: [{ x: '', y: '', z: '', heading: '' }, { x: '', y: 0 }],
+    spans: [{ x: '', y: '', len: '', heading: '' }],
+  } });
+  ok('R6 Barrier 全空串回退 highway 自动护栏',
+    (countsOf(emptyScene)['barrier-posts'] || 0) > 100);
+  // 数字串 spans 不抛错且不生成权威几何（回退自动）
+  let threw = false;
+  const strScene = new THREE.Scene();
+  try {
+    createBarrierView(strScene).build(hw, { barriers: {
+      posts: [{ x: '10', y: '0', heading: '0' }],
+      spans: [{ x: '12', y: '0', len: '4', heading: '0' }],
+    } });
+  } catch { threw = true; }
+  ok('R6 Barrier 数字串 spans 不抛且回退自动', !threw
+    && (countsOf(strScene)['barrier-posts'] || 0) > 100);
+  // 布尔/数组/对象/超量级坐标一律拒绝
+  const junkScene = new THREE.Scene();
+  createBarrierView(junkScene).build(null, { barriers: {
+    posts: [
+      { x: true, y: 0 }, { x: [1], y: 0 }, { x: { v: 1 }, y: 0 },
+      { x: 1e9, y: 0 }, { x: 0, y: -1e9 }, { x: 0, y: 0, z: 5000 },
+      { x: 0, y: 0, heading: 100 },
+    ],
+    spans: [{ x: 0, y: 0, len: true }, { x: 0, y: 0, len: [4] }],
+  } });
+  eq('R6 Barrier 布尔/数组/对象/超量级全拒绝零几何', countMeshes(junkScene), 0);
+  // 合法 number 仍权威（严格化不误伤）
+  const okScene = new THREE.Scene();
+  createBarrierView(okScene).build(null, { barriers: {
+    posts: [{ x: 0, y: 0 }, { x: 2, y: 0, z: 0, heading: 0 }],
+    spans: [],
+  } });
+  eq('R6 Barrier 合法 number 桩仍权威', countsOf(okScene)['barrier-posts'], 2);
+
+  // 工程2：牌面 measureText 适配（CJK 按 1em/字、ASCII 0.55em 估宽）
+  const measure = (line, fs) => [...line].reduce(
+    (w, ch) => w + fs * (ch.charCodeAt(0) > 127 ? 1 : 0.55), 0);
+  const lay1 = signTextLayout('ETC 停车场', 400, 169, 88, measure, 14, 10);
+  ok('R6 牌面 ETC 停车场装进面宽（fs=' + lay1.fontSize + '）',
+    measure('ETC 停车场', lay1.fontSize) <= 400 - 28 && lay1.fontSize < 88);
+  const lay2 = signTextLayout('沪A·88888\nETC 通行', 512, 273, 142, measure, 14, 10);
+  ok('R6 识别屏两行装进面宽面高（fs=' + lay2.fontSize + '）',
+    lay2.lines.length === 2
+    && lay2.lines.every((l) => measure(l, lay2.fontSize) <= 512 - 28)
+    && lay2.lineHeight * 2 <= 273 - 20);
+
+  // 体验4 ETC：立柱牌背/牌背筋/栏杆抵机/识别屏横版两行
+  const eScene = new THREE.Scene();
+  const etc = createETCGateView(eScene);
+  etc.update({ entities: [{ type: 'etc_gate', id: 21, x: 100, y: 0, heading: 0, state: 'closed' }] });
+  let post = null, panel = null, pivot = null, screen = null, backRibs = 0, backs = 0;
+  eScene.traverse((o) => {
+    if (o.name === 'etc-island-sign-post') post = o;
+    if (o.name === 'etc-parking-sign') panel = o;
+    if (o.name === 'etc-boom-pivot') pivot = o;
+    if (o.name === 'etc-screen-face') screen = o;
+    if (o.name === 'etc-sign-back-rib') backRibs++;
+    if (o.name === 'etc-sign-back') backs++;
+  });
+  ok('R6 ETC 立柱移牌背（post.x=' + (post && post.position.x)
+    + ' > panel.x=' + (panel && panel.position.x) + '）',
+    !!post && !!panel && post.position.x > panel.position.x + 0.1);
+  ok('R6 ETC 牌背边框面+加强筋在场（back=' + backs + ' rib=' + backRibs + '）',
+    backs >= 1 && backRibs >= 2);
+  ok('R6 ETC 栏杆端抵机箱（pivot.z=' + (pivot && pivot.position.z) + '）',
+    !!pivot && pivot.position.z >= 1.8);
+  ok('R6 ETC 识别屏横版两行',
+    !!screen && screen.userData.signW > screen.userData.signH
+    && screen.userData.signText.includes('\n'));
+  etc.clear();
+
+  // 体验4 信号灯背面结构 + 遮阳罩 + 光学半径
+  const tScene = new THREE.Scene();
+  const tl = createTrafficLightView(tScene);
+  tl.update({ entities: [{ type: 'tl', id: 22, x: 50, y: 6, heading: 0, state: 'red' }] });
+  const tNames = {};
+  tScene.traverse((o) => { if (o.name) tNames[o.name] = (tNames[o.name] || 0) + 1; });
+  ok('R6 信号灯背面筋/门/散热在场',
+    tNames['signal-back-rib'] >= 3 && tNames['signal-back-door'] >= 1
+    && tNames['signal-back-vent'] >= 4 && tNames['signal-back-hinge'] >= 2);
+  ok('R6 信号灯遮阳罩顶/侧翼在场',
+    tNames['signal-visor-top'] >= 3 && tNames['signal-visor-side'] >= 6);
+  tl.clear();
+
+  // 体验3 路口四角橄榄板消除：合成城市路不再生成 verge 色带
+  const rScene = new THREE.Scene();
+  createRoadView(rScene).build({ edges: [
+    { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+    { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+    { id: 's', type: 'urban', name: 's', lanes: 4, lane_width: 3.5, nodes: [[0, -160, 0], [0, 0, 0]] },
+    { id: 'n', type: 'urban', name: 'n', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [0, 160, 0]] },
+  ] });
+  let vergeMeshes = 0;
+  rScene.traverse((o) => {
+    if (o.isMesh && o.material && o.material.color
+      && o.material.color.getHex && o.material.color.getHex() === SCENE.verge) vergeMeshes++;
+  });
+  eq('R6 路口四角橄榄 verge 板消除', vergeMeshes, 0);
+
+  // 体验4 车库交替明度车位垫
+  const gScene = new THREE.Scene();
+  const gv = createGarageView(gScene);
+  gv.build({ edges: [{ id: 0, type: 'garage_hall', name: 'garage_hall',
+    lanes: 2, lane_width: 3.5, nodes: [[0, -10.5, -4.5], [130, -10.5, -4.5]] }] }, {});
+  const gCounts = countsOf(gScene);
+  ok('R6 车库交替明度车位垫两批在场（pad=' + (gCounts['garage-stall-pad'] || 0)
+    + ' alt=' + (gCounts['garage-stall-pad-alt'] || 0) + '）',
+    (gCounts['garage-stall-pad'] || 0) > 10
+    && (gCounts['garage-stall-pad-alt'] || 0) > 10);
+  gv.clear();
 }
 
 done();

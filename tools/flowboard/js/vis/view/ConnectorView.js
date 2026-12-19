@@ -66,13 +66,13 @@ export function createConnectorView(scene) {
       polygonOffsetUnits: offsetFactor * 2,
     });
     // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
-    applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 1.0 }); // 与主路 R5 同口径，补丁无磨损色差缝
+    applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.82 }); // 与主路 R6 同口径，补丁无磨损色差缝
     mat.userData = { ownedByConnector: true };
     return mat;
   }
 
   /** 创建防 z-fight 路面标线材质（紧凑负偏移，避免遮挡上方规划轨迹与感知层） */
-  function _makeMarkMat(colorHex) {
+  function _makeMarkMat(colorHex, wearStrength = 0.55, wearTileM = 2.5) {
     const mat = new THREE.MeshStandardMaterial({
       color: colorHex,
       roughness: 0.6,
@@ -86,7 +86,8 @@ export function createConnectorView(scene) {
       polygonOffsetFactor: -2.5,
       polygonOffsetUnits: -5,
     });
-    applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.55 }); // R5 标线降磨损保可辨
+    // R6 斑马/导流磨损加重（调用方传强档），停止线/箭头保中档可辨
+    applyWorldDetail(mat, makeWearTexture(), { tileM: wearTileM, strength: wearStrength });
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -380,7 +381,7 @@ export function createConnectorView(scene) {
   /** 2b. 交叉口路面补齐：在每个检测到的路口中心铺一块**真实路口多边形**。
    *  拓扑（centers/arms/折线点）来自 TopologyModel 单一事实源；
    *  标线用 walkFromJunction 径向出圈取位置与局部切线（曲路贴弯）；
-   *  polygon 圆角化（Chaikin 2 次切角）；转向导流线用 junctionData 的 turn。 */
+   *  polygon 裁进车行道走廊并集（R5）+ 内缩羽化环；转向导流线用 junctionData 的 turn。 */
   /* fork 索引（消 connectingRoads 的 O(J×F)）：郑东 12027 fork × 11763 路口
    * 全遍历 = 1.4 亿次 fromIndices。预建 Map<key, [forkIdx]>，
    * key ∈ {incoming, incoming+'_', altId, altId+'_'}；查询时按 arm.edgeId
@@ -849,7 +850,7 @@ export function createConnectorView(scene) {
 
     if (crossInstances.length) {
       const geo = getBox(1, 0.02, 1);
-      const mat = _makeMarkMat(CROSSWALK_COLOR);
+      const mat = _makeMarkMat(CROSSWALK_COLOR, 0.88, 1.7); // R6 斑马磨损可见
       const mesh = new THREE.InstancedMesh(geo, mat, crossInstances.length);
       mesh.renderOrder = 4;
       const dummy = new THREE.Object3D();
@@ -886,7 +887,7 @@ export function createConnectorView(scene) {
     // 转向引导虚线（白，左转专用）：左转弯导流线，与停止线同高防 z-fight
     if (guideInstances.length) {
       const geo = getBox(1, 0.02, 1);
-      const mat = _makeMarkMat(MERGE_LINE_COLOR);
+      const mat = _makeMarkMat(MERGE_LINE_COLOR, 0.82, 1.9); // R6 导流磨损可见
       const mesh = new THREE.InstancedMesh(geo, mat, guideInstances.length);
       mesh.name = 'turn-guide-dashes';
       const dummy = new THREE.Object3D();
@@ -1123,7 +1124,7 @@ export function createConnectorView(scene) {
         z: pts[i - 1].z + (pts[i].z - pts[i - 1].z) * f,
       };
     };
-    const DASH_ON = 1.2, DASH_PERIOD = 2.0;
+    const DASH_ON = 1.1, DASH_PERIOD = 2.4; // R6 中央导流理顺：疏虚线，四弧交叉处不再织成白网
     for (let s0 = 0; s0 + 0.6 <= total; s0 += DASH_PERIOD) {
       const s1 = Math.min(s0 + DASH_ON, total);
       if (s1 - s0 < 0.6) break;
@@ -1138,21 +1139,21 @@ export function createConnectorView(scene) {
       out.push({
         x: mx, z: mz, y,
         rotY: directionToRotationY(b.x - a.x, b.z - a.z),
-        len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.16,
+        len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.15,
       });
     }
   }
 
   /** 左转待转区虚线框（GB 5768.3 5.18）：沿左转车道从斑马线内缘向路口前探，预留中心冲突净空 */
   function _drawLeftWaitingZone(bx, y, bz, ux, uz, rx, rz, laneW, distFromCenter, exitR, out) {
-    const coreClear = Math.max(4.5, exitR * 0.42);
-    const boxLen = Math.min(5.2, distFromCenter - coreClear);
+    const coreClear = Math.max(5.5, exitR * 0.5); // R6 待转区收短让出中央冲突净空
+    const boxLen = Math.min(3.8, distFromCenter - coreClear);
     if (boxLen < 2.2) return;
     const halfBoxW = Math.min(laneW * 0.42, 1.55);
     const rotFwd = directionToRotationY(ux, uz);
     const rotStop = rotFwd + Math.PI / 2;
-    const dash = 0.65;
-    const step = 1.2;
+    const dash = 0.6;
+    const step = 1.5; // R6 待转虚线疏化，与导流弧分工不重叠织网
     for (const side of [-1, 1]) {
       const lat = side * halfBoxW;
       for (let s = 0; s < boxLen - 0.35; s += step) {

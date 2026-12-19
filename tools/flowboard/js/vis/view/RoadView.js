@@ -1582,7 +1582,9 @@ export function createRoadView(scene) {
         const strips = [
           { off: roadHw + SHOULDER_W + CURB_W * 0.5, hw: CURB_W * 0.5, y: Y_CURB, pad: 0.25, out: curbGeos },
           { off: roadHw + SHOULDER_W + CURB_W + SIDEWALK_W * 0.5, hw: SIDEWALK_W * 0.5, y: Y_SIDEWALK, pad: 0.35, out: sidewalkGeos },
-          { off: roadHw + SHOULDER_W + CURB_W + SIDEWALK_W + VERGE_W * 0.5, hw: VERGE_W * 0.5, y: Y_VERGE, pad: 0.35, out: vergeGeos },
+          /* R6 消除路口四角橄榄矩形板：verge 草带在路口净空边界
+           * 被截成矩形板、与地面草色对不上，四角各一块。草带整段
+           * 不再生成，人行道外直接接地面绿化（对色收边）。 */
         ];
         for (const seg of roadMarkSpine) {
           for (const side of [-1, 1]) {
@@ -1878,8 +1880,8 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      // 宏观磨损/修补斑块（世界坐标，5m 尺度）追尾机位可见
-      applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 1.0 }); // R5 strong 档+10m 大软斑，追尾距离可辨
+      // 宏观磨损/修补斑块（世界坐标，10m 尺度）追尾机位可见
+      applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.82 }); // R6 strong 档降强：沥青提亮后磨损不再压黑
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }

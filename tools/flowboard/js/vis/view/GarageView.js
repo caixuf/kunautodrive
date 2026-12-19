@@ -1144,6 +1144,36 @@ export function createGarageView(scene) {
         }
         divInst.instanceMatrix.needsUpdate = true;
         hallGroup.add(divInst);
+        /* R6 相邻车位交替明度垫：整排同色带读作一整条，交替
+         * 两档明度后单个车位可数、与行车道明度差也更明确。 */
+        const padCenters = [];
+        for (let i = 0; i + 1 < dividerPos.length; i++) {
+          padCenters.push((dividerPos[i] + dividerPos[i + 1]) / 2);
+        }
+        for (const parity of [0, 1]) {
+          const centers = padCenters.filter((_, i) => i % 2 === parity);
+          if (!centers.length) continue;
+          const padMat = new THREE.MeshStandardMaterial({
+            color: parity ? SCENE.garageStallZoneAlt : SCENE.garageStallZone,
+            roughness: 0.52, metalness: 0.06,
+          });
+          const padInst = new THREE.InstancedMesh(
+            new THREE.BoxGeometry(2.38, 0.008, 5.2), padMat, centers.length * 2);
+          padInst.name = parity ? 'garage-stall-pad-alt' : 'garage-stall-pad';
+          const pObj = new THREE.Object3D();
+          let pi = 0;
+          for (const sPos of centers) {
+            for (const side of [-1, 1]) {
+              pObj.position.set(sPos, 0.003, side * 6.15);
+              pObj.rotation.set(0, 0, 0);
+              pObj.updateMatrix();
+              padInst.setMatrixAt(pi++, pObj.matrix);
+            }
+          }
+          padInst.instanceMatrix.needsUpdate = true;
+          padInst.receiveShadow = true;
+          hallGroup.add(padInst);
+        }
       }
 
       // 1g. B1 地下标准垂直车位标线（2.5m × 5.3m）与止轮器（含 ego 起始车位与 EV 车位 + 车位编号）

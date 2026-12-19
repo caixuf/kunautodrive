@@ -9,7 +9,7 @@
  *   - 4 个栏杆 boom：根据 entity.state 控制抬起角度
  *
  * update(store) 扫描 entities 里 type='etc_gate' 的实体，
- *   state='open'/'closed' 或 1/0 → boom.rotation.y 抬起/落下
+ *   state='open'/'closed' 或 1/0 → boom.rotation.x 抬起/落下
  *
  * 单个 ETC 广场 mesh 内含全部 4 车道，position 取 entity.x/y。
  */
@@ -21,12 +21,16 @@ import {
   applyWorldDetail, makeConcreteTexture, makeWearTexture,
 } from '../utils/ProceduralMaterials.js';
 import { makeSignTexture } from '../utils/CanvasTextureFactory.js';
+import { SCENE } from '../theme/tokens.js';
+
+const _css = (hex) => '#' + hex.toString(16).padStart(6, '0');
 
 /* R5 实体牌面：深色边框盒 + 正面文字面（朝 -x 来车方向）。
  * 旧版标志是无字黄条/蓝条悬在横梁上，读作漂浮色块；牌面必须
  * 有框、有字、有支撑。无 DOM 时退回纯色面（测试环境）。 */
 function _signPanel(text, w, h, bgCss, fgCss, frameMat) {
   const grp = new THREE.Group();
+  grp.userData = { signText: text, signW: w, signH: h };
   const frame = new THREE.Mesh(new THREE.BoxGeometry(0.06, h + 0.08, w + 0.08), frameMat);
   frame.name = 'etc-sign-frame';
   grp.add(frame);
@@ -38,17 +42,44 @@ function _signPanel(text, w, h, bgCss, fgCss, frameMat) {
         fontSize: Math.round(512 * h / w * 0.52), borderWidth: 6,
       });
       faceMat = new THREE.MeshStandardMaterial({
-        map: tex, emissiveMap: tex, emissive: 0xffffff,
+        map: tex, emissiveMap: tex, emissive: SCENE.etcSignFg,
         emissiveIntensity: 0.38, roughness: 0.45, metalness: 0.05,
       });
     } catch (_e) { faceMat = null; }
   }
-  if (!faceMat) faceMat = createEmissiveMaterial(0x1d4ed8, 0.35);
+  if (!faceMat) faceMat = createEmissiveMaterial(SCENE.etcSignFaceFallback, 0.35);
   const face = new THREE.Mesh(new THREE.PlaneGeometry(w, h), faceMat);
   face.name = 'etc-sign-panel';
   face.position.x = -0.035;
   face.rotation.y = -Math.PI / 2;
   grp.add(face);
+  /* R6 牌背边框纹理+加强筋：对向车道看到的牌背旧版是整块空白
+   * 深色板，读作未完工黑板。背板带边框纹理与两道横筋。 */
+  let backMat = null;
+  if (typeof document !== 'undefined') {
+    try {
+      const backTex = makeSignTexture('', _css(SCENE.etcSignBack),
+        _css(SCENE.etcSignBackRib), _css(SCENE.etcDarkMetal), {
+        width: 512, height: Math.max(64, Math.round(512 * h / w)), borderWidth: 14,
+      });
+      backMat = new THREE.MeshStandardMaterial({
+        map: backTex, roughness: 0.55, metalness: 0.35,
+      });
+    } catch (_e) { backMat = null; }
+  }
+  if (!backMat) backMat = getStdMaterial(SCENE.etcSignBack, 0.55, 0.35);
+  const back = new THREE.Mesh(new THREE.PlaneGeometry(w, h), backMat);
+  back.name = 'etc-sign-back';
+  back.position.x = 0.035;
+  back.rotation.y = Math.PI / 2;
+  grp.add(back);
+  const ribMat = getStdMaterial(SCENE.etcSignBackRib, 0.5, 0.4);
+  for (const ry of [-h * 0.28, h * 0.28]) {
+    const rib = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.045, w * 0.94), ribMat);
+    rib.name = 'etc-sign-back-rib';
+    rib.position.set(0.05, ry, 0);
+    grp.add(rib);
+  }
   return grp;
 }
 
@@ -66,23 +97,23 @@ export function createETCGateView(scene) {
 
     // ── 共享材质 ──
     const plazaMat    = applyWorldDetail(new THREE.MeshStandardMaterial({
-      color: 0x2a2d31, roughness: 0.9, metalness: 0.02,
+      color: SCENE.etcPlaza, roughness: 0.9, metalness: 0.02,
     }), makeWearTexture(), { tileM: 7, strength: 0.55 });
-    const islandMat   = createEmissiveMaterial(0xffcc00, 0.18);
-    islandMat.color.setHex(0xffcc00); islandMat.emissive.setHex(0x332200);
+    const islandMat   = createEmissiveMaterial(SCENE.etcIslandYellow, 0.18);
+    islandMat.color.setHex(SCENE.etcIslandYellow); islandMat.emissive.setHex(SCENE.etcIslandEmissive);
     const boothMat    = applyWorldDetail(new THREE.MeshStandardMaterial({
-      color: 0xdfe3e8, roughness: 0.5, metalness: 0.12,
+      color: SCENE.etcBooth, roughness: 0.5, metalness: 0.12,
     }), makeConcreteTexture(), { tileM: 3, strength: 0.45 });
-    const boothRoofMat= createEmissiveMaterial(0x2255aa, 0.18);
-    boothRoofMat.color.setHex(0x2255aa); boothRoofMat.emissive.setHex(0x113355);
-    const glassMat    = createEmissiveMaterial(0x0a1a2a, 0.12);
-    glassMat.color.setHex(0x0a1a2a); glassMat.emissive.setHex(0x081020);
-    const poleMat     = getStdMaterial(0x445566, 0.35, 0.6);
-    const signMat     = createEmissiveMaterial(0x2266aa, 0.55);
-    signMat.color.setHex(0x2266aa); signMat.emissive.setHex(0x1166aa);
-    const boomMat     = createEmissiveMaterial(0xffcc00, 0.35);
-    boomMat.color.setHex(0xffcc00); boomMat.emissive.setHex(0x442200);
-    const tipMat      = createEmissiveMaterial(0xff2222, 0.9);
+    const boothRoofMat= createEmissiveMaterial(SCENE.etcBoothRoof, 0.18);
+    boothRoofMat.color.setHex(SCENE.etcBoothRoof); boothRoofMat.emissive.setHex(SCENE.etcBoothRoofEmissive);
+    const glassMat    = createEmissiveMaterial(SCENE.etcGlass, 0.12);
+    glassMat.color.setHex(SCENE.etcGlass); glassMat.emissive.setHex(SCENE.etcGlassEmissive);
+    const poleMat     = getStdMaterial(SCENE.etcPole, 0.35, 0.6);
+    const signMat     = createEmissiveMaterial(SCENE.etcSignBlue, 0.55);
+    signMat.color.setHex(SCENE.etcSignBlue); signMat.emissive.setHex(SCENE.etcSignBlueEmissive);
+    const boomMat     = createEmissiveMaterial(SCENE.etcBoomYellow, 0.35);
+    boomMat.color.setHex(SCENE.etcBoomYellow); boomMat.emissive.setHex(SCENE.etcBoomEmissive);
+    const tipMat      = createEmissiveMaterial(SCENE.etcTipRed, 0.9);
 
     // ── 广场地面 ──
     const plaza = new THREE.Mesh(
@@ -119,7 +150,7 @@ export function createETCGateView(scene) {
     g.add(megaSign);
     // R5：ETC 字面落实到标志牌正面（旧版绿条悬在牌下读作漂浮件）
     const megaFace = _signPanel('ETC 收费站', totalWidth * 0.66, 0.72,
-      '#14532d', '#ffffff', poleMat);
+      _css(SCENE.etcSignGreen), _css(SCENE.etcSignFg), poleMat);
     megaFace.position.set(-3.44, 6.85, 0);
     g.add(megaFace);
 
@@ -163,7 +194,7 @@ export function createETCGateView(scene) {
       screenBezel.name = 'etc-screen-bezel';
       screenBezel.position.set(-0.87, 1.05, islandZ);
       g.add(screenBezel);
-      const screenFace = _signPanel('ETC', 0.45, 0.18, '#052e16', '#4ade80', poleMat);
+      const screenFace = _signPanel('ETC', 0.45, 0.18, _css(SCENE.etcScreenBg), _css(SCENE.etcScreenFg), poleMat);
       screenFace.position.set(-0.905, 1.05, islandZ);
       g.add(screenFace);
 
@@ -184,7 +215,7 @@ export function createETCGateView(scene) {
       laneSign.position.set(0.09, 4.85, zCenter);
       g.add(laneSign);
       const laneFace = _signPanel('ETC 车道', (LANE_W - 0.15) * 0.7, 0.26,
-        '#14532d', '#ffffff', poleMat);
+        _css(SCENE.etcSignGreen), _css(SCENE.etcSignFg), poleMat);
       laneFace.position.set(0.055, 4.85, zCenter);
       g.add(laneFace);
 
@@ -254,17 +285,17 @@ export function createETCGateView(scene) {
     const g = new THREE.Group();
 
     const islandMat = applyWorldDetail(new THREE.MeshStandardMaterial({
-      color: 0x3a4048, roughness: 0.8, metalness: 0.08,
+      color: SCENE.etcIslandConcrete, roughness: 0.8, metalness: 0.08,
     }), makeConcreteTexture(), { tileM: 3, strength: 0.8 });
-    const hazardMat = createEmissiveMaterial(0xf5b800, 0.22);
-    const cabinetMat = createEmissiveMaterial(0xf59e0b, 0.20);
-    const darkMetalMat = getStdMaterial(0x1f2937, 0.45, 0.4);
-    const poleMat = getStdMaterial(0x64748b, 0.38, 0.45);
-    const ledRedMat = createEmissiveMaterial(0xef4444, 0.9);
-    const ledGreenMat = createEmissiveMaterial(0x22c55e, 0.9);
-    const whiteBarMat = getStdMaterial(0xf8fafc, 0.35, 0.05);
-    const redBarMat = createEmissiveMaterial(0xdc2626, 0.28);
-    const lensMat = createEmissiveMaterial(0x38bdf8, 0.65);
+    const hazardMat = createEmissiveMaterial(SCENE.etcHazard, 0.22);
+    const cabinetMat = createEmissiveMaterial(SCENE.etcCabinet, 0.20);
+    const darkMetalMat = getStdMaterial(SCENE.etcDarkMetal, 0.45, 0.4);
+    const poleMat = getStdMaterial(SCENE.etcPoleLight, 0.38, 0.45);
+    const ledRedMat = createEmissiveMaterial(SCENE.etcLedRed, 0.9);
+    const ledGreenMat = createEmissiveMaterial(SCENE.etcLedGreen, 0.9);
+    const whiteBarMat = getStdMaterial(SCENE.etcBarWhite, 0.35, 0.05);
+    const redBarMat = createEmissiveMaterial(SCENE.etcBarRed, 0.28);
+    const lensMat = createEmissiveMaterial(SCENE.etcLensBlue, 0.65);
 
     // 1. 右侧安全岛（z = +1.85m，沿道路方向 2.8m × 0.58m × 0.16m）
     const island = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.16, 0.58), islandMat);
@@ -297,8 +328,11 @@ export function createETCGateView(scene) {
 
     // 3. 红白相间起落杆（pivot 在机箱左侧 z=+1.68, y=0.92，向 -z 横跨车道 3.45m）
     const boomPivot = new THREE.Group();
-    boomPivot.position.set(0.0, 0.92, 1.68);
-    const boomLen = 3.45;
+    boomPivot.name = 'etc-boom-pivot';
+    // R6 栏杆端抵机箱：枢轴移入机箱轮廓内（机箱 z 1.70..2.06），
+    // 旧枢轴 z=1.68 与机箱留缝，近景读作栏杆悬空未接机
+    boomPivot.position.set(0.0, 0.92, 1.86);
+    const boomLen = 3.63; // 远端仍到 z=-1.77，与 R5 一致
     const segCount = 8;
     const segLen = boomLen / segCount;
     for (let i = 0; i < segCount; i++) {
@@ -307,6 +341,7 @@ export function createETCGateView(scene) {
         i % 2 === 0 ? redBarMat : whiteBarMat
       );
       seg.position.set(0, 0, -(i + 0.5) * segLen);
+      seg.name = 'etc-boom-seg';
       seg.castShadow = true;
       boomPivot.add(seg);
     }
@@ -328,11 +363,13 @@ export function createETCGateView(scene) {
     g.add(kioskPole);
 
     // R5 识别屏：边框 + 可读内容（旧版纯绿发光块无框无字）
-    const screenBezel = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.52, 0.44), darkMetalMat);
+    // R6 识别屏横版两行：旧版竖屏 0.36×0.44 塞车牌字面截断成 '88'
+    const screenBezel = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.40, 0.68), darkMetalMat);
     screenBezel.name = 'etc-screen-bezel';
     screenBezel.position.set(-1.10, 1.38, 1.88);
     g.add(screenBezel);
-    const screenFace = _signPanel('沪A·88888', 0.36, 0.44, '#052e16', '#4ade80', darkMetalMat);
+    const screenFace = _signPanel('沪A·88888\nETC 通行', 0.60, 0.32, _css(SCENE.etcScreenBg), _css(SCENE.etcScreenFg), darkMetalMat);
+    screenFace.name = 'etc-screen-face';
     screenFace.position.set(-1.14, 1.38, 1.88);
     g.add(screenFace);
 
@@ -351,21 +388,24 @@ export function createETCGateView(scene) {
      * 横梁上读作漂浮色块。改为安全岛侧单立柱 + 实体牌面：立柱
      * 落在岛上（z=+1.88，与机箱同岛），牌面朝来车方向，支架
      * 把牌背与立柱连成一体，车道内零立柱。 */
+    // R6 立柱移牌背：牌面朝 -x，立柱 x 须在牌面之后（>牌 x），
+    // 旧版立柱与牌同 x、z 落在牌宽内，正面看柱身切进牌面
     const signPost = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 2.7, 10), poleMat);
     signPost.name = 'etc-island-sign-post';
-    signPost.position.set(0.92, 1.35, 1.88);
+    signPost.position.set(1.10, 1.35, 1.88);
     signPost.castShadow = true;
     g.add(signPost);
     const postBase = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.10, 12), darkMetalMat);
-    postBase.position.set(0.92, 0.21, 1.88);
+    postBase.position.set(1.10, 0.21, 1.88);
     g.add(postBase);
-    const signPanel = _signPanel('ETC 停车场', 1.45, 0.48, '#14532d', '#ffffff', poleMat); // 框/背灰蓝金属，对向车道看牌背不读作黑板
+    const signPanel = _signPanel('ETC 停车场', 1.45, 0.48, _css(SCENE.etcSignGreen), _css(SCENE.etcSignFg), poleMat);
+    signPanel.name = 'etc-parking-sign';
     signPanel.position.set(0.92, 2.42, 1.30);
     g.add(signPanel);
     for (const by of [2.28, 2.56]) {
-      const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.62), poleMat);
+      const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.05, 0.05), poleMat);
       bracket.name = 'etc-sign-bracket';
-      bracket.position.set(0.92, by, 1.60);
+      bracket.position.set(1.01, by, 1.88);
       g.add(bracket);
     }
 

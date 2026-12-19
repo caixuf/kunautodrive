@@ -155,6 +155,27 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize) {
  * @param {number} [opts.borderWidth=5] 边框宽度
  * @returns {THREE.CanvasTexture}
  */
+/**
+ * R6 牌面文字适配：按 measureText 实测宽度把字号缩进面宽（旧版
+ * 固定字号直画，'ETC 停车场' 在 512px 面宽上溢出截断）。
+ * 支持 \n 多行：行高 1.18em，整块须装进面高。
+ * measure(line, fontSize) -> px 宽（注入便于单测）。
+ * @returns {{fontSize:number, lines:string[], lineHeight:number}}
+ */
+export function signTextLayout(text, width, height, fontSize, measure, padX = 14, padY = 10) {
+  const lines = String(text == null ? '' : text).split('\n');
+  const maxW = Math.max(8, width - padX * 2);
+  const maxH = Math.max(8, height - padY * 2);
+  let fs = Math.max(8, Math.floor(Math.min(fontSize, maxH / (lines.length * 1.18))));
+  for (let guard = 0; guard < 64 && fs > 8; guard++) {
+    const widest = Math.max(...lines.map((l) => measure(l, fs) || 0));
+    if (widest <= maxW) break;
+    fs = Math.max(8, Math.floor(fs * (maxW / widest)));
+    if (widest <= maxW) break;
+  }
+  return { fontSize: fs, lines, lineHeight: fs * 1.18 };
+}
+
 export function makeSignTexture(text, bg, fg, border, opts = {}) {
   const { width = 256, height = 192, fontSize = 54, borderWidth = 5 } = opts;
   const key = _cacheKey('sign', text, bg, fg, border, width, height, fontSize, borderWidth);
@@ -172,12 +193,20 @@ export function makeSignTexture(text, bg, fg, border, opts = {}) {
   ctx.lineWidth = borderWidth;
   ctx.strokeRect(borderWidth / 2, borderWidth / 2, width - borderWidth, height - borderWidth);
 
-  // 文字
+  // 文字：measureText 适配装进面宽/面高，多行逐行居中
   ctx.fillStyle = fg;
-  ctx.font = `bold ${fontSize}px ${FONT_SIGN}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, width / 2, height / 2);
+  const layout = signTextLayout(text, width, height, fontSize, (line, fs) => {
+    ctx.font = `bold ${fs}px ${FONT_SIGN}`;
+    return ctx.measureText(line).width;
+  }, Math.max(10, borderWidth + 8), Math.max(8, borderWidth + 4));
+  ctx.font = `bold ${layout.fontSize}px ${FONT_SIGN}`;
+  const blockH = layout.lineHeight * layout.lines.length;
+  layout.lines.forEach((line, i) => {
+    ctx.fillText(line, width / 2,
+      height / 2 - blockH / 2 + layout.lineHeight * (i + 0.5));
+  });
 
   const tex = _toTexture(c);
   _cache.set(key, tex);
@@ -250,7 +279,7 @@ function _putCachedTex(key, tex) {
 }
 
 /**
- * 创建 GB 14886-2016 400mm 信号灯透镜纹理（满盘圆灯 / 左转箭头 / 直行箭头）。
+ * 创建 GB 14886-2016 信号灯透镜纹理（光学半径 0.145m，见 TrafficLightView OPTICAL_R）（满盘圆灯 / 左转箭头 / 直行箭头）。
  * 配合 MeshStandardMaterial 的 map + emissiveMap：亮灯时仅图形区域高亮度发光，
  * 熄灯时呈深邃暗色光学孔径，清晰区分黑底面罩与箭头轮廓。
  * @param {'circle'|'left'|'straight'} kind
@@ -270,7 +299,7 @@ export function makeSignalLensTexture(kind, colorKey, active = true) {
   ctx.fillStyle = '#080b10';
   ctx.fillRect(0, 0, size, size);
 
-  // 400mm 圆形光学面罩底孔
+  // 圆形光学面罩底孔
   ctx.beginPath();
   ctx.arc(64, 64, 56, 0, Math.PI * 2);
   ctx.fillStyle = '#11161f';
@@ -314,12 +343,18 @@ export function makeSignalLensTexture(kind, colorKey, active = true) {
   };
 
   if (active) {
+    // R6 压白芯：中心即本色（旧版白芯+emissive 2.0 读作白盘），
+    // 只留一枚小高光点，透镜主体全程本色
     const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 52);
-    grad.addColorStop(0.0, '#ffffff');
-    grad.addColorStop(0.16, pal.core); // R5 白芯收小，透镜主体读作本色
+    grad.addColorStop(0.0, pal.core);
+    grad.addColorStop(0.55, pal.core);
     grad.addColorStop(1.0, pal.glow);
     ctx.fillStyle = grad;
     drawShape();
+    ctx.beginPath();
+    ctx.arc(50, 48, 7, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.38)';
+    ctx.fill();
 
     // 细微 LED 像素点阵纹理（增强近景工程质感）
     ctx.fillStyle = 'rgba(0, 0, 0, 0.10)'; // R5 LED 点阵减淡，不切碎光盘

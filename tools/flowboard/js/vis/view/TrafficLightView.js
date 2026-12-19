@@ -7,7 +7,7 @@
  *
  * 坐标/朝向约定：
  *   - 后端 heading 表示灯杆臂的指向（垂直于道路切线，指向道路中心）。
- *   - 前端本地模型：臂默认沿 -z，灯壳/灯泡默认朝 +x（向来车方向）。
+ *   - 前端本地模型：臂默认沿 -z，灯壳/透镜默认朝 -x（向来车方向，背面结构在 +x）。
  *   - 组旋转：headingToRotationY(heading - PI/2)，使臂与后端 heading 对齐。
  */
 
@@ -21,7 +21,11 @@ import {
   makeSignalCountdownTexture,
 } from '../utils/CanvasTextureFactory.js';
 
-const RED = 0xff2828, YELLOW = 0xffaa00, GREEN = 0x00ee66;
+const RED = SCENE.tlRed, YELLOW = SCENE.tlYellow, GREEN = SCENE.tlGreen;
+/* R6 光学半径单一事实源：透镜/无 DOM 回退 bezel/球面同半径，
+ * 辉光半径为其 1.45 倍且不超灯箱宽（旧版 0.145/0.145/0.115 三处漂移） */
+const OPTICAL_R = 0.145;
+const HALO_R = 0.21;
 const COLOR_KEYS = ['red', 'yellow', 'green'];
 const COLOR_HEX = [RED, YELLOW, GREEN];
 const LAMP_Y = [5.04, 4.64, 4.24];  // GB 14886 红/黄/绿竖排中心高度 (净空与视距兼顾)
@@ -48,10 +52,10 @@ function _applySignalMaterials(materials, lensKind, state) {
     const lit = (i === idx && !flashingOff);
     mat.emissiveIntensity = lit ? 2.0 : 0.05;
     // R5 未亮灯盘降亮：diffuse 压灰（dim 纹理已降饱和，见工厂调色）
-    if (mat.map) mat.color.setHex(lit ? 0xffffff : 0x8a9099);
+    if (mat.map) mat.color.setHex(lit ? SCENE.tlCountdownFace : SCENE.tlDimDiffuse);
     // 状态辉光层与亮灯同步：远距/逆光下相位一眼可读，熄灯零辉光不误读
     const halo = mat.userData && mat.userData.haloMat;
-    if (halo) halo.opacity = lit ? 0.34 : 0.0;
+    if (halo) halo.opacity = lit ? 0.24 : 0.0; // R6 辉光收敛，白芯已压、相位靠本色盘
     if (mat.userData && mat.userData.lensKind) {
       const targetTex = lit ? mat.userData.activeTex : mat.userData.dimTex;
       if (targetTex && mat.map !== targetTex) {
@@ -68,11 +72,15 @@ function _addThreeSideVisor(parent, y, zCenter, housingMat) {
    * R5 侧翼外移收短：旧侧翼 z=±0.165、深 0.20m，斜视角下翼板
    * 正好切进圆形透镜读作黑竖切；现 z=±0.20（透镜半径 0.145
    * 之外留 5cm 间隙）、深 0.14m，遮阳不切光。 */
-  const top = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.026, 0.40), housingMat);
-  top.position.set(-0.28, y + 0.175, zCenter);
+  const top = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.026, 0.42), housingMat);
+  top.name = 'signal-visor-top';
+  top.position.set(-0.28, y + 0.185, zCenter);
+  top.rotation.z = 0.14; // R6 前缘下倾，遮阳罩轮廓正面可读、不切透镜
   const leftW = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.30, 0.022), housingMat);
+  leftW.name = 'signal-visor-side';
   leftW.position.set(-0.23, y + 0.02, zCenter - 0.20);
   const rightW = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.30, 0.022), housingMat);
+  rightW.name = 'signal-visor-side';
   rightW.position.set(-0.23, y + 0.02, zCenter + 0.20);
   parent.add(top, leftW, rightW);
 }
@@ -97,6 +105,49 @@ function _buildBackplateAssembly(width, height, zCenter, backplateMat, borderMat
   return bpGroup;
 }
 
+/* R6 灯箱背面结构：旧版背面是整块黑背板，无筋/门/散热，
+ * 背向机位读作未完工黑盒。加竖筋、检修门（框+铰链+锁扣）、
+ * 散热槽与底部线缆格兰，全部在背板后方（x>0.14） protrude。 */
+function _addHousingBack(parent, zCenter, housingMat, trimMat) {
+  const ribMat = trimMat;
+  for (const dz of [-0.16, 0.16]) {
+    const rib = new THREE.Mesh(new THREE.BoxGeometry(0.05, HEAD_H * 0.92, 0.045), ribMat);
+    rib.name = 'signal-back-rib';
+    rib.position.set(0.165, HEAD_CENTER_Y, zCenter + dz);
+    parent.add(rib);
+  }
+  const hRib = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.045, 0.40), ribMat);
+  hRib.name = 'signal-back-rib';
+  hRib.position.set(0.165, HEAD_CENTER_Y + HEAD_H * 0.32, zCenter);
+  parent.add(hRib);
+  // 检修门：门板 + 两铰链 + 锁扣
+  const door = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.72, 0.26), housingMat);
+  door.name = 'signal-back-door';
+  door.position.set(0.175, HEAD_CENTER_Y - 0.12, zCenter);
+  parent.add(door);
+  for (const dy of [-0.38, 0.14]) {
+    const hinge = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.09, 0.035), ribMat);
+    hinge.name = 'signal-back-hinge';
+    hinge.position.set(0.19, HEAD_CENTER_Y + dy, zCenter - 0.145);
+    parent.add(hinge);
+  }
+  const latch = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.05, 0.09), ribMat);
+  latch.name = 'signal-back-latch';
+  latch.position.set(0.19, HEAD_CENTER_Y - 0.12, zCenter + 0.10);
+  parent.add(latch);
+  // 散热槽：门上方 4 道横槽
+  for (let i = 0; i < 4; i++) {
+    const vent = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.022, 0.24), ribMat);
+    vent.name = 'signal-back-vent';
+    vent.position.set(0.18, HEAD_CENTER_Y + 0.38 + i * 0.055, zCenter);
+    parent.add(vent);
+  }
+  const gland = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 0.09, 8), ribMat);
+  gland.name = 'signal-back-gland';
+  gland.position.set(0.10, HEAD_CENTER_Y - HEAD_H / 2 - 0.03, zCenter);
+  parent.add(gland);
+}
+
 export function createTrafficLightView(scene) {
   // entity id → { group, lamps, singleBackplate, leftGroup, leftMaterials, countdownMesh, cdKey }
   const pool = new Map();
@@ -110,14 +161,14 @@ export function createTrafficLightView(scene) {
     const mat = createEmissiveMaterial(colorHex, 0.05);
     mat.userData = { lensKind, activeTex, dimTex };
     if (dimTex) {
-      mat.color.setHex(0xffffff);
+      mat.color.setHex(SCENE.tlCountdownFace);
       mat.map = dimTex;
       mat.emissiveMap = dimTex;
     }
 
     if (activeTex) {
       // R5 圆形透镜几何（旧版方形平面靠纹理黑边装圆，斜视露方角）
-      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.145, 28), mat);
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(OPTICAL_R, 28), mat);
       lens.name = 'signal-lens';
       lens.position.set(-0.165, y, zCenter);
       lens.rotation.y = -Math.PI / 2;
@@ -130,7 +181,7 @@ export function createTrafficLightView(scene) {
         blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.FrontSide,
       });
       mat.userData.haloMat = haloMat;
-      const halo = new THREE.Mesh(new THREE.CircleGeometry(0.21, 24), haloMat); // R5 半径收至灯箱宽内，背面不漏
+      const halo = new THREE.Mesh(new THREE.CircleGeometry(HALO_R, 24), haloMat); // R5 半径收至灯箱宽内，背面不漏
       halo.name = 'signal-halo';
       halo.position.set(-0.20, y, zCenter);
       halo.rotation.y = -Math.PI / 2; // 法线朝 -x 迎灯面，与 lens 同向
@@ -140,7 +191,7 @@ export function createTrafficLightView(scene) {
 
     // 无 DOM 的 Node 单元测试环境回退：保持真实 Three 几何网格与发光材质语义
     const backingMat = getStdMaterial(SCENE.tlHousing, 0.8, 0.2);
-    const bezel = new THREE.Mesh(new THREE.CylinderGeometry(0.145, 0.145, 0.03, 16), backingMat);
+    const bezel = new THREE.Mesh(new THREE.CylinderGeometry(OPTICAL_R, OPTICAL_R, 0.03, 16), backingMat);
     bezel.rotation.z = Math.PI / 2;
     bezel.position.set(-0.16, y, zCenter);
     parent.add(bezel);
@@ -158,7 +209,7 @@ export function createTrafficLightView(scene) {
       return { mesh: shaft, mat };
     }
 
-    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.115, 16, 12), mat);
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(OPTICAL_R, 16, 12), mat);
     lamp.position.set(-0.165, y, zCenter);
     parent.add(lamp);
     return { mesh: lamp, mat };
@@ -167,7 +218,7 @@ export function createTrafficLightView(scene) {
   function _createTrafficLight() {
     const g = new THREE.Group();
 
-    const poleMat = getStdMaterial(0x5a626d, 0.42, 0.58);
+    const poleMat = getStdMaterial(SCENE.tlPole, 0.42, 0.58);
     const housingMat = getStdMaterial(SCENE.tlHousing, 0.72, 0.28);
     const backplateMat = getStdMaterial(SCENE.tlBackplate, 0.88, 0.08);
     const borderMat = getStdMaterial(SCENE.tlBackplateBorder, 0.40, 0.20);
@@ -196,6 +247,7 @@ export function createTrafficLightView(scene) {
 
     const singleBackplate = _buildBackplateAssembly(0.68, 1.50, MAIN_Z, backplateMat, borderMat);
     g.add(singleBackplate);
+    _addHousingBack(g, MAIN_Z, housingMat, poleMat);
 
     const lamps = [];
     for (let i = 0; i < 3; i++) {
@@ -221,6 +273,7 @@ export function createTrafficLightView(scene) {
     const dualCenterZ = (MAIN_Z + LEFT_Z) * 0.5;
     const dualBackplate = _buildBackplateAssembly(1.44, 1.50, dualCenterZ, backplateMat, borderMat);
     leftGroup.add(dualBackplate);
+    _addHousingBack(leftGroup, LEFT_Z, housingMat, poleMat);
 
     // 背板顶部国标辅标（“← 左转 | 直行 ●”）
     if (typeof document !== 'undefined') {
@@ -249,7 +302,7 @@ export function createTrafficLightView(scene) {
     // GA/T 508 数显倒计时屏（挂于主灯右侧横臂下）
     let countdownMesh = null;
     if (typeof document !== 'undefined') {
-      const cdMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const cdMat = new THREE.MeshBasicMaterial({ color: SCENE.tlCountdownFace });
       countdownMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.56), cdMat);
       countdownMesh.position.set(-0.04, HEAD_CENTER_Y + 0.08, MAIN_Z + 0.68);
       countdownMesh.rotation.y = -Math.PI / 2;

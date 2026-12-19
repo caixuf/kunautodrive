@@ -11,10 +11,10 @@
 
 /* ── 3D 场景调色板（number，three.js 直接用）── */
 export const SCENE = {
-  asphalt: 0x424752,      // 主路路面（R3 再提亮：R2 值近景仍读作近黑、磨损对比不足）
-  rampSurface: 0x4a505a,  // 匝道路面（随主路提亮保持明度序）
+  asphalt: 0x525966,      // 主路路面（R6 再提亮降黑：R5 值+strong 磨损叠加仍读作近黑）
+  rampSurface: 0x5d646f,  // 匝道路面（随主路提亮保持明度序）
   tunnel: 0x1b1b1d,       // 隧道/地道降级（比主路更暗的地下走廊）
-  shoulder: 0x4e5257,     // 路肩
+  shoulder: 0x585d63,     // 路肩
   sidewalk: 0x7e8286,     // 人行道
   curb: 0xa9a89e,         // 路缘石（最亮的道路家具）
   verge: 0x355d35,        // 绿化带（测试锁定值）
@@ -71,9 +71,10 @@ export const SCENE = {
   slotSelected: 0x00e5ff,     // 选定目标车位框线（高亮青）
   parkOutBox: 0x58a6ff,       // B1 泊出起始车位框线（智驾蓝）
   /* 车库与地面停车场建筑/MEP/导视语义色 */
-  garageAisle: 0x1e2228,      // B1 行车道深色沥青/混凝土
+  garageAisle: 0x232930,      // B1 行车道深色沥青/混凝土
   garageCenterLine: 0xc7a94f, // B1 中央黄线降饱和（R5，lineYellow 荧光黄在暗车库刺眼）
-  garageStallZone: 0x33414d,  // B1 车位带环氧（R5，浅于行车道使车位可读）
+  garageStallZone: 0x3d4c5c,  // B1 车位带环氧（R6 提亮，与行车道明度差拉开）
+  garageStallZoneAlt: 0x46586a, // B1 相邻车位交替明度（R6，单车位可数）
   garageEvZone: 0x1f4d3a,     // EV 充电车位绿色环氧分区
   garageDuct: 0x8d96a0,       // 镀锌风管与桥架
   garageSprinkler: 0xc93b3b,  // 消防喷淋管与消火栓箱红
@@ -108,6 +109,20 @@ export const SCENE = {
   landmarkStone: 0xb7bcc4,    // 雕塑/地标花岗岩浅灰
   benchWood: 0x8b5a2b,        // 休闲长椅防腐木棕
   plazaTile: 0x8a8f96,        // 广场石材铺装灰
+  /* ETC 收费广场/停车道闸（R6 裸 hex token 化，值与 R5 观感一致） */
+  etcPlaza: 0x2a2d31, etcIslandYellow: 0xffcc00, etcIslandEmissive: 0x332200,
+  etcBooth: 0xdfe3e8, etcBoothRoof: 0x2255aa, etcBoothRoofEmissive: 0x113355,
+  etcGlass: 0x0a1a2a, etcGlassEmissive: 0x081020, etcPole: 0x445566,
+  etcSignBlue: 0x2266aa, etcSignBlueEmissive: 0x1166aa,
+  etcBoomYellow: 0xffcc00, etcBoomEmissive: 0x442200, etcTipRed: 0xff2222,
+  etcSignFaceFallback: 0x1d4ed8, etcSignGreen: 0x14532d,
+  etcScreenBg: 0x052e16, etcScreenFg: 0x4ade80, etcSignFg: 0xffffff,
+  etcIslandConcrete: 0x3a4048, etcHazard: 0xf5b800, etcCabinet: 0xf59e0b,
+  etcDarkMetal: 0x1f2937, etcPoleLight: 0x64748b, etcLedRed: 0xef4444,
+  etcLedGreen: 0x22c55e, etcBarWhite: 0xf8fafc, etcBarRed: 0xdc2626,
+  etcLensBlue: 0x38bdf8, etcSignBack: 0x64748b, etcSignBackRib: 0x475569,
+  /* 信号灯补充（R6 裸 hex token 化） */
+  tlPole: 0x5a626d, tlDimDiffuse: 0x8a9099, tlCountdownFace: 0xffffff,
 };
 
 /* ── 车道诊断叠加层配色（诊断语义色，不参与 junction_markings 换肤锁定）──

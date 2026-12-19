@@ -7,8 +7,8 @@
  * 从 roadNetwork.edges 自动布局。
  *
  * 设计：
- *   - 3 个 InstancedMesh：1 个 post + 2 个 beam 层（上下横梁）
- *   - POST_SPACING = 3m，道路两侧对称放置
+ *   - 4 个 InstancedMesh：立柱 + 上下横梁 + 反光轮廓标
+ *   - POST_SPACING = 2m，道路两侧对称放置
  *   - offset = halfWidth + 0.5m（紧贴路肩）
  *   - 跳过 type='viaduct_highway'（高架护栏由 ViaductView 内置）
  *
@@ -68,18 +68,26 @@ export function createBarrierView(scene) {
      * （V-C5 窄回退）。过滤口径：x/y/z/heading 有限（缺省 z/heading
      * 按 0），span 另须 len 有限且 0<len≤50m（超大 len 是数据损坏，
      * 一根 4000m 横梁拉满全场比缺护栏更糟）。过滤后任一侧非空才
-     * 权威，两侧皆空回退自动布局。 */
-    const _fin = (v, dflt) => {
-      const n = (v === undefined || v === null) ? dflt : Number(v);
-      return Number.isFinite(n) ? n : null;
+     * 权威，两侧皆空回退自动布局。
+     * R6 严格类型：只认 typeof number 且有限——空串/数字串/布尔/
+     * 数组/对象一律拒绝（旧 Number(v) 把 ''→0、true→1、[]→0、
+     * '12'→12，全空串权威数据在原点生成假护栏且吞自动布局）。
+     * 坐标另加量级界：|x|,|y|≤20000m（地面尺度）、|z|≤1000m、
+     * |heading|≤4π，超界视为数据损坏。缺省 z/heading（undefined/
+     * null）仍按 0。 */
+    const _fin = (v, dflt, maxAbs) => {
+      if (v === undefined || v === null) return dflt === undefined ? null : dflt;
+      if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+      if (maxAbs !== undefined && Math.abs(v) > maxAbs) return null;
+      return v;
     };
-    const _validPost = (p) => !!p
-      && _fin(p.x) !== null && _fin(p.y) !== null
-      && _fin(p.z, 0) !== null && _fin(p.heading, 0) !== null;
+    const _validPost = (p) => !!p && typeof p === 'object' && !Array.isArray(p)
+      && _fin(p.x, undefined, 20000) !== null && _fin(p.y, undefined, 20000) !== null
+      && _fin(p.z, 0, 1000) !== null && _fin(p.heading, 0, Math.PI * 4) !== null;
     const _validSpan = (s) => {
       if (!_validPost(s)) return false;
-      const len = Number(s.len);
-      return Number.isFinite(len) && len > 0 && len <= 50;
+      const len = _fin(s.len, undefined, 50);
+      return len !== null && len > 0;
     };
     const authPosts = ((worldLayout && worldLayout.barriers
       && Array.isArray(worldLayout.barriers.posts)) ? worldLayout.barriers.posts : [])
@@ -99,7 +107,7 @@ export function createBarrierView(scene) {
         posts.push({ x: tx, y: ty + POST_H / 2, z: tz, rotY: headingToRotationY(p.heading || 0) });
       }
       for (const s of authSpans) { // 已过滤：坐标/heading 有限、len∈(0,50]
-        const len = Number(s.len);
+        const len = s.len; // R6 已过滤：number 且 0<len≤50
         const [sx, sy, sz] = worldToThree(s.x, s.y, s.z || 0);
         const rotY = headingToRotationY(s.heading || 0);
         upperBeamSegs.push({ x: sx, z: sz, len, rotY, py: sy });
@@ -128,7 +136,7 @@ export function createBarrierView(scene) {
         // spans-only：每 span 两端补桩，相邻 span 共享端点去重
         const seen = new Set();
         for (const s of authSpans) { // 已过滤，同上
-          const len = Number(s.len);
+          const len = s.len; // R6 已过滤：number 且 0<len≤50
           const [fx, fy] = forwardENU(s.heading || 0);
           for (const sign of [-1, 1]) {
             const ex = s.x + fx * sign * len / 2;
